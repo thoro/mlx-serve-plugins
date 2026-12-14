@@ -10,10 +10,7 @@ const Array = ops.Array;
 const hidden = 4096;
 const width = 14336;
 
-fn gb10(s: mlx.mlx_stream) bool {
-    return mlx.cudaAvailable() and mlx.streamOnGpuDevice(s) and
-        mlx.cudaComputeCapability(.major) == 12 and mlx.cudaComputeCapability(.minor) == 1;
-}
+const cuda = @import("cuda.zig");
 
 fn dense(l: *const Linear) bool {
     return l.s.ctx == null and l.bias.ctx == null and l.ext == null and l.rht == null and l.lora_count == 0 and
@@ -30,22 +27,14 @@ const body =
 
 const tile_m = 128;
 const tile_n = 256;
-const threads = 256;
-const shared_bytes = 4 * (tile_m + tile_n) * 32 * 2;
-var cached: ?mlx.mlx_fast_cuda_kernel = null;
-
-fn kernel() ?mlx.mlx_fast_cuda_kernel {
-    if (cached) |k| return k;
-    const ins = mlx.mlx_vector_string_new_data(&.{ "x", "gate", "up", "sig" }, 4);
-    defer _ = mlx.mlx_vector_string_free(ins);
-    const outs = mlx.mlx_vector_string_new_data(&.{"y"}, 1);
-    defer _ = mlx.mlx_vector_string_free(outs);
-    const k = mlx.mlx_fast_cuda_kernel_new("ministral3_gate_up", ins, outs, body, @embedFile("gate_up.cu"), true, shared_bytes);
-    if (k.ctx == null) return null;
-    cached = k;
-    kit.log.info("[ministral3] CUDA BF16 gate/up and SwiGLU enabled for prefill\n", .{});
-    return k;
-}
+var kernel = cuda.Kernel{
+    .name = "ministral3_gate_up",
+    .inputs = &.{ "x", "gate", "up", "sig" },
+    .body = body,
+    .header = @embedFile("gate_up.cu"),
+    .contiguous = true,
+    .shared_bytes = 4 * (tile_m + tile_n) * 32 * 2,
+};
 
 pub fn prefill(g: *Graph, x: Array, gate: *const Linear, up: *const Linear) !?Array {
     const sh = ops.shape(x);
@@ -55,8 +44,7 @@ pub fn prefill(g: *Graph, x: Array, gate: *const Linear, up: *const Linear) !?Ar
     const blocks = @divFloor(rows + tile_m - 1, tile_m);
     // Few tiles or more than one eighth extra work on the tail favor MLX.
     if (blocks < 4 or (blocks * tile_m - rows) * 8 > rows) return null;
-    if (!gb10(g.s) or !dense(gate) or !dense(up)) return null;
-    const k = kernel() orelse return null;
+    if (!cuda.gb10(g.s) or !dense(gate) or !dense(up)) return null;
 
     // Undo Linear's transpose view. The kernel reads each original [width, hidden] weight directly.
     var t = g.scope();
@@ -67,22 +55,7 @@ pub fn prefill(g: *Graph, x: Array, gate: *const Linear, up: *const Linear) !?Ar
         try t.transpose(up.w, &.{ 1, 0 }),
         try kit.blocks.mlp.fused_activations.sigmoidTableFor(g.s, .bfloat16),
     };
-    const cfg = mlx.mlx_fast_cuda_kernel_config_new();
-    defer mlx.mlx_fast_cuda_kernel_config_free(cfg);
-    try mlx.check(mlx.mlx_fast_cuda_kernel_config_add_output_arg(cfg, &.{ 1, rows, width }, 3, .bfloat16));
-    try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_grid(cfg, blocks * (2 * width / tile_n) * threads, 1, 1));
-    try mlx.check(mlx.mlx_fast_cuda_kernel_config_set_thread_group(cfg, threads, 1, 1));
-    const args = mlx.mlx_vector_array_new_data(&inputs, inputs.len);
-    defer _ = mlx.mlx_vector_array_free(args);
-    var outputs = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(outputs);
-    try mlx.check(mlx.mlx_fast_cuda_kernel_apply(&outputs, k, args, cfg, g.s));
-    var y = mlx.mlx_array_new();
-    mlx.check(mlx.mlx_vector_array_get(&y, outputs, 0)) catch |err| {
-        _ = mlx.mlx_array_free(y);
-        return err;
-    };
-    return try g.adopt(y);
+    return kernel.run(g, &inputs, &.{ 1, rows, width }, .{ blocks * (2 * width / tile_n), 1, 1 });
 }
 
 fn random(g: *Graph, shape: []const c_int, seed: u64, scale: f32) !Array {
@@ -94,7 +67,7 @@ fn random(g: *Graph, shape: []const c_int, seed: u64, scale: f32) !Array {
 test "gate_up_cuda: both projections, sigmoid and both multiplies equal MLX bit for bit on GB10" {
     const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
-    if (!gb10(s)) return error.SkipZigTest;
+    if (!cuda.gb10(s)) return error.SkipZigTest;
     var weights = Graph.init(std.testing.allocator, s);
     defer weights.deinit();
     const gate = Linear{ .w = try weights.transpose(try random(&weights, &.{ width, hidden }, 21, 0.02), &.{ 1, 0 }) };
@@ -115,12 +88,6 @@ test "gate_up_cuda: both projections, sigmoid and both multiplies equal MLX bit 
             break :blk try g.reshape(try g.sliceAxis(padded, 0, 1, 1 + m * hidden), ops.shape(x));
         } else x;
         const got = try prefill(&g, input, &gate, &up) orelse return error.PrefillDeclined;
-        const expected = try g.call(mlx.mlx_view, .{ want, mlx.mlx_dtype.uint16 });
-        const actual = try g.call(mlx.mlx_view, .{ got, mlx.mlx_dtype.uint16 });
-        const eq = try g.call(mlx.mlx_array_equal, .{ expected, actual, false });
-        try ops.eval(eq);
-        var same = false;
-        try mlx.check(mlx.mlx_array_item_bool(&same, eq));
-        try std.testing.expect(same);
+        try cuda.expectBits(&g, want, got);
     }
 }

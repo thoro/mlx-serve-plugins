@@ -229,6 +229,7 @@ test {
     _ = config;
     _ = loader;
     _ = @import("src/gate_up_cuda.zig");
+    _ = @import("src/slot_reads.zig");
     _ = attention;
     _ = @import("src/parity_test.zig");
 }

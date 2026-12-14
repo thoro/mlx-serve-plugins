@@ -36,8 +36,8 @@ pub fn stacked(parent: *Graph, q: Array, views: []const DenseKVView, seq: c_int,
         lens[i] = ops.shape(dv.k)[2];
         kv_max = @max(kv_max, lens[i]);
     }
-    const k = try padStack(g, views, true, kv_max);
-    const v = try padStack(g, views, false, kv_max);
+    const k = try stackCuda(g, views, true, kv_max) orelse try padStack(g, views, true, kv_max);
+    const v = try stackCuda(g, views, false, kv_max) orelse try padStack(g, views, false, kv_max);
     const mask = try decodeMask(g, lens[0..views.len], kv_max, seq, ops.dtype(q));
     return parent.keep(try sdpaRaw(g, q, k, v, scale, "array", mask, false));
 }
@@ -72,4 +72,59 @@ fn decodeMask(parent: *Graph, lens: []const i32, kv_max: c_int, seq: c_int, dt: 
     const limits = try g.fromSlice(i32, lim[0 .. lens.len * rows], &.{ n, 1, seq, 1 });
     const valid = try g.less(pos, limits);
     return parent.keep(try g.where(valid, try g.scalar(0, dt), try g.scalar(-std.math.inf(f32), dt)));
+}
+
+const cuda = @import("cuda.zig");
+
+var stack_kernel = cuda.Kernel{
+    .name = "ministral3_stack",
+    .inputs = &.{ "a", "b", "c", "e" },
+    .body = @embedFile("stack.cu"),
+    .contiguous = false,
+};
+
+fn stackCuda(g: *Graph, views: []const DenseKVView, keys: bool, kv_max: c_int) !?Array {
+    if (views.len < 2 or views.len > 4 or !cuda.gb10(g.s)) return null;
+    const n: c_int = @intCast(views.len);
+    var inputs: [4]Array = undefined;
+    // Unused arguments alias the last slot so every batch size uses the same kernel.
+    for (&inputs, 0..) |*x, i| {
+        const dv = views[@min(i, views.len - 1)];
+        x.* = if (keys) dv.k else dv.v;
+        const sh = ops.shape(x.*);
+        if (ops.dtype(x.*) != .bfloat16 or sh.len != 4 or sh[0] != 1 or sh[1] != 8 or sh[3] != 128) return null;
+    }
+    return stack_kernel.run(g, &inputs, &.{ n, 8, kv_max, 128 }, .{ kv_max, n, 1 });
+}
+
+test "stack_cuda: strided keys and values match MLX pad and concatenate bit for bit" {
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    if (!cuda.gb10(s)) return error.SkipZigTest;
+    for ([_][4]c_int{ .{ 512, 512, 512, 512 }, .{ 1, 23, 17, 7 }, .{ 513, 518, 991, 1023 } }) |lens| {
+        var g = Graph.init(std.testing.allocator, s);
+        defer g.deinit();
+        var views: [4]DenseKVView = undefined;
+        var longest: c_int = 0;
+        for (lens, 0..) |len, i| {
+            const cap = len + 5;
+            const size = 8 * cap * 128;
+            const flat = try g.astype(try g.sin(try g.arange(0, @floatFromInt(size + 1), 1, .float32)), .bfloat16);
+            const k = try g.reshape(try g.sliceAxis(flat, 0, 0, size), &.{ 1, 8, cap, 128 });
+            const v = try g.reshape(try g.sliceAxis(try g.neg(flat), 0, 1, size + 1), &.{ 1, cap, 8, 128 });
+            views[i] = .{
+                .k = try g.sliceAxis(k, 2, 0, len),
+                .v = try g.sliceAxis(try g.transpose(v, &.{ 0, 2, 1, 3 }), 2, 0, len),
+                .owned = false,
+            };
+            longest = @max(longest, len);
+            if (i == 0) continue;
+            const slots = views[0 .. i + 1];
+            for ([_]bool{ true, false }) |keys| {
+                const want = try padStack(&g, slots, keys, longest);
+                const got = try stackCuda(&g, slots, keys, longest) orelse return error.StackDeclined;
+                try cuda.expectBits(&g, want, got);
+            }
+        }
+    }
 }

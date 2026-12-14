@@ -19,6 +19,8 @@ position `p` is multiplied by `1 + beta * ln(1 + floor(p / window))` (`llama_4_s
 - `src/gate_up_cuda.zig` and `src/gate_up.cu` fuse the two BF16 input projections and SwiGLU during prefill
   for the 8B geometry on GB10 (sm_121). The kernel reads the original weights and keeps MLX's BF16 rounding
   at each step. Decode, small prompts, other devices and quantized projections use the existing paths.
+- `src/stack.cu` copies two to four short BF16 slot views directly into their padded K/V batches on GB10.
+  The attention mask and SDPA call stay the same. `src/cuda.zig` launches both kernels through MLX.
 - `src/parity_test.zig`, `tests/dump_ministral3_fixtures.py`: parity against mlx-lm's `mistral3` on a tiny random pack.
 
 ## Build and test
