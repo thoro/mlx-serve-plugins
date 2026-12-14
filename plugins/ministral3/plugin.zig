@@ -228,6 +228,7 @@ pub fn conformanceFixture(a: std.mem.Allocator) !kit.sdk.fixture.Fixture {
 test {
     _ = config;
     _ = loader;
+    _ = @import("src/gate_up_cuda.zig");
     _ = attention;
     _ = @import("src/parity_test.zig");
 }

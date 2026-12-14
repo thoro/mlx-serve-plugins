@@ -48,6 +48,10 @@ pub const SwiGlu = struct {
 
     pub fn forward(w: *const Weights, c: *Ctx, x: Array) !Array {
         const g = c.g;
+        if (c.mode == .prefill) {
+            if (try @import("gate_up_cuda.zig").prefill(g, x, &w.gate, &w.up)) |act|
+                return w.down.forward(g, act);
+        }
         const joined = c.mode != .batched_rows and w.rows_joined and w.gu.built() and c.rows * c.slots <= FUSED_ROWS_MAX_M;
         var gate: Array = undefined;
         var up: Array = undefined;
