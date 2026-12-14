@@ -56,8 +56,8 @@ The server loads the library from `~/.mlx-serve/plugins/` and checks its SHA-256
 For the optional mlx-lm parity fixture on a Mac, run the following from the plugin directory.
 
 ```sh
-python tests/dump_ministral3_fixtures.py --out ~/claude-tmp/ministral3-tiny   # needs mlx-lm
-MINISTRAL3_MODEL=~/claude-tmp/ministral3-tiny/pack-bf16 \
-MINISTRAL3_FIXTURE=~/claude-tmp/ministral3-tiny/fixture-bf16.safetensors \
+python tests/dump_ministral3_fixtures.py --out /tmp/ministral3-tiny   # needs mlx-lm
+MINISTRAL3_MODEL=/tmp/ministral3-tiny/pack-bf16 \
+MINISTRAL3_FIXTURE=/tmp/ministral3-tiny/fixture-bf16.safetensors \
   zig build gpu-test -Doptimize=ReleaseFast -Dmlx-lib="$mlx_lib"
 ```

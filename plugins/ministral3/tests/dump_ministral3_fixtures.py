@@ -8,8 +8,8 @@ tokens cross YaRN's window and four steps of the query temperature (`llama_4_sca
 same model with beta 0 (0.5 in the fixture, to make the step visible): the served model must sit closer to
 `logits_full` than to it.
 
-  ~/claude-tmp/mlxlm-venv/bin/python tests/dump_ministral3_fixtures.py --out ~/claude-tmp/ministral3-tiny
-  MINISTRAL3_MODEL=~/claude-tmp/ministral3-tiny/pack-bf16 MINISTRAL3_FIXTURE=~/claude-tmp/ministral3-tiny/fixture-bf16.safetensors \\
+  python tests/dump_ministral3_fixtures.py --out /tmp/ministral3-tiny
+  MINISTRAL3_MODEL=/tmp/ministral3-tiny/pack-bf16 MINISTRAL3_FIXTURE=/tmp/ministral3-tiny/fixture-bf16.safetensors \\
       zig build gpu-test -Dmlx-lib=<the server's lib/mlx/lib>
 """
 
