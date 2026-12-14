@@ -20,21 +20,39 @@ position `p` is multiplied by `1 + beta * ln(1 + floor(p / window))` (`llama_4_s
 
 ## Build and test
 
-The kit must come from the same mlx-serve build (and MLX) as the server that loads the plugin.
+Use the server's own MLX stage and build mode for both the kit and the plugin. Linux needs a host with
+the `kit` build step and outside `.so` plugin support. On CUDA, set `CUDA_HOME` to the toolkit directory
+when running GPU tests.
 
 ```sh
 # in the mlx-serve checkout the server is built from
-zig build kit
-ln -sfn "$PWD/zig-out/kit/mlx-serve-plugin-kit-<version>" <this repo>/.kit/kit
+zig build kit -Doptimize=ReleaseFast
+export MLX_SERVE_KIT="$PWD/zig-out/kit/mlx-serve-plugin-kit-<version>"
+mlx_lib="$PWD/lib/mlx/lib"
+
+# from this repository's root
+mkdir -p .kit
+ln -sfn "$MLX_SERVE_KIT" .kit/kit
 
 cd plugins/ministral3
 zig build test                                  # MLX-free config tests
-zig build -Doptimize=ReleaseFast                # zig-out/lib/libministral3.dylib
+zig build -Doptimize=ReleaseFast
+zig build gpu-test -Doptimize=ReleaseFast -Dmlx-lib="$mlx_lib"
+lib=zig-out/lib/libministral3.dylib
+if [ "$(uname -s)" = Linux ]; then lib=zig-out/lib/libministral3.so; fi
+mlx-serve plugin check "$lib" --model "$model_dir"   # set model_dir to the pack
+mlx-serve plugin install "$lib"
+```
+
+Set `"enabled": true` in `~/.mlx-serve/plugins.json` and restart with `mlx-serve --serve --model "$model_dir"`.
+The server loads the library from `~/.mlx-serve/plugins/` and checks its SHA-256 against the installed
+`ministral3.json` receipt. Reinstall after rebuilding. The catalog's `plugin.json` stays in the source tree.
+
+For the optional mlx-lm parity fixture on a Mac, run the following from the plugin directory.
+
+```sh
 python tests/dump_ministral3_fixtures.py --out ~/claude-tmp/ministral3-tiny   # needs mlx-lm
 MINISTRAL3_MODEL=~/claude-tmp/ministral3-tiny/pack-bf16 \
 MINISTRAL3_FIXTURE=~/claude-tmp/ministral3-tiny/fixture-bf16.safetensors \
-  zig build gpu-test -Dmlx-lib=<mlx-serve checkout>/lib/mlx/lib
-mlx-serve plugin check zig-out/lib/libministral3.dylib            # conformance, incl. batched rows
-mlx-serve plugin check zig-out/lib/libministral3.dylib --model <a Ministral 3 pack>
-mlx-serve plugin install zig-out/lib/libministral3.dylib
+  zig build gpu-test -Doptimize=ReleaseFast -Dmlx-lib="$mlx_lib"
 ```

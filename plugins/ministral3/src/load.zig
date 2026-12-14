@@ -18,6 +18,13 @@ const Array = mlx.mlx_array;
 const Linear = linear.Linear;
 const Joined = linear.Joined;
 
+fn quantParams(q: abi.Quant) !params.QuantParams {
+    // Dense packs have no ABI mode. The SDK represents them by bits alone.
+    var p = params.QuantParams{ .bits = q.bits, .group_size = if (q.group_size == 0) 64 else q.group_size };
+    if (q.bits != 0) p.mode = std.meta.stringToEnum(params.QuantMode, @tagName(q.mode)) orelse return error.UnsupportedQuantMode;
+    return p;
+}
+
 /// Every array handle a loaded model holds, freed together.
 pub const Owned = struct {
     list: std.ArrayList(Array) = .empty,
@@ -49,10 +56,9 @@ pub const Reader = struct {
     /// Opens over `ctx.weights` and probes the weight prefix among `prefixes` by `<prefix>.<probe>`.
     pub fn open(ctx: *const abi.LoadCtx, q: abi.Quant, prefixes: []const []const u8, probe: []const u8) !Reader {
         const src = ctx.weights orelse return error.NoWeightSource;
-        const mode = std.meta.stringToEnum(params.QuantMode, @tagName(q.mode)) orelse return error.UnsupportedQuantMode;
         return .{
             .src = src,
-            .model = .{ .bits = q.bits, .group_size = if (q.group_size == 0) 64 else q.group_size, .mode = mode },
+            .model = try quantParams(q),
             .prefix = probePrefix(src, prefixes, probe) orelse return error.MissingWeight,
             .s = .{ .ctx = ctx.stream.ctx },
         };
@@ -176,4 +182,12 @@ pub fn headOf(r: *Reader, o: *Owned, embed: Linear, hidden: u32, tied: bool) !Li
     }
     if (!tied) return error.MissingWeight;
     return embed;
+}
+
+test "load: dense packs have zero bits and only quantized packs need a mode" {
+    try std.testing.expectEqual(0, (try quantParams(.{})).bits);
+    const fp = try quantParams(.{ .bits = 4, .group_size = 32, .mode = .mxfp4 });
+    try std.testing.expectEqual(params.QuantMode.mxfp4, fp.mode);
+    try std.testing.expectEqual(32, fp.group_size);
+    try std.testing.expectError(error.UnsupportedQuantMode, quantParams(.{ .bits = 4 }));
 }
