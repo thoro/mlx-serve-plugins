@@ -4,6 +4,21 @@ This media plugin serves the [original BF16 pack](https://huggingface.co/Cloudfl
 `POST /v1/decisions`. It reads the tiktoken vocabulary, runs the server's registered Qwen4 MoE trunk,
 and scores all fields with the pack's joint head in one pass. Images use the pack's Qwen3-VL tower.
 
+## GB10 measurements
+
+On one NVIDIA DGX Spark (GB10, 128 GB unified memory, Linux CUDA), with the original BF16 pack,
+ReleaseFast and `--warmup-full`, one client sent one text question per request over loopback HTTP.
+
+| Input tokens | Effective prefill (tok/s) | Decision latency (ms) |
+|---:|---:|---:|
+| 530 | 631.5 | 839 |
+| 4,114 | 613.8 | 6,703 |
+
+Each value is the median of three requests after one warm-up at that length. Effective prefill divides
+input tokens by end-to-end time, including tokenization, the joint head and HTTP. Decisions emit no
+autoregressive tokens, so decode throughput does not apply. This run did not isolate trunk prefill,
+measure image throughput or time the live pack on Metal.
+
 ## Build and check
 
 Use Zig 0.17.1 and build the server and kit from the **same checkout and staged MLX**. Both need
