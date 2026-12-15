@@ -7,6 +7,7 @@ from a staged plugin kit linked at `.kit/kit`.
 | Plugin | Kind | Serves |
 |---|---|---|
 | [ministral3](plugins/ministral3) | model | Ministral 3 text (`mistral3` / `ministral3`) on Metal, and on CUDA (GB10, sm_121) |
+| [clef2](plugins/clef2) | media | Cloudflare Clef-2 BF16 text and image decisions on the registered Qwen4 MoE trunk |
 
 `MLX_SERVE_REF` is the mlx-serve commit the copied SDK blocks come from. `tools/copy_blocks.py` copies SDK files the kit
 does not export into a plugin, marked `copied_from`, with their imports rewired to the kit.
