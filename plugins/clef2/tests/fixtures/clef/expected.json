@@ -1,4 +1,11 @@
 {
+  "_reference": {
+    "model": "Cloudflare/clef-2",
+    "loader": "joint_schema_model.load_release_model and systemone, BF16 on NVIDIA GB10 with mapped n-gram rows",
+    "torch": "2.15.0a0+fd23299d96.nv26.11",
+    "transformers": "5.27.1",
+    "inputs": ["request.json", "negative-request.json", "image-request.json", "../robot.png"]
+  },
   "clef-2": {
     "text": {
       "model": "Cloudflare/clef-2",

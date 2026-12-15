@@ -1,5 +1,5 @@
 {
-  "model": "clef",
+  "model": "Cloudflare/clef-2",
   "state": {"customer": "Alice", "message": "My order arrived broken. Please refund it.", "order_total": 49.95},
   "questions": {
     "refund": {"type": "noul", "instructions": "Does the customer request a refund?"},

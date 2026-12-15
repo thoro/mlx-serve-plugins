@@ -4,6 +4,7 @@ const std = @import("std");
 const kit = @import("mlx_serve");
 const abi = kit.abi.media;
 const clef = @import("src/clef.zig");
+const vision = @import("src/vision.zig");
 const schema = @import("src/schema.zig");
 const decision = @import("src/job.zig");
 const Verdict = abi.Verdict;
@@ -19,7 +20,7 @@ pub const table = abi.MediaTable{
     .modality = config.modality,
     .caps = &config.caps,
     .bill_load = &config.billLoad,
-    .bill_request = &config.billRequest,
+    .bill_request = &billRequest,
     .load = &load,
     .unload = &unload,
     .step = &step,
@@ -33,13 +34,28 @@ const Job = struct {
     answer: []u8 = &.{},
 
     fn refusal(self: *Job, req: *const abi.Request, err: anyerror) Verdict {
+        if (err == error.Cancelled) return Verdict.refuse(.failed, "the client left");
         if (err == error.TooManyInputTokens) return req.refuseFmt(.unsupported, "Clef schema and state exceed the context limit", "Clef schema and state exceed the {d}-token context limit", .{@min(clef.MAX_LENGTH, self.limits.max_input_tokens)});
         return decision.refusal(req, self.limits, err, message);
     }
 };
 
+fn billRequest(dir: *const abi.PackDir, m: *const abi.Machine, body: abi.Str) callconv(.c) u64 {
+    var parsed = switch (decision.parse(gpa, body.slice(), pre)) {
+        .ok => |b| b,
+        .bad => return 0,
+    };
+    defer parsed.deinit();
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const plan = vision.planImages(arena.allocator(), parsed.parsed.value, clef.MAX_LENGTH, null) catch return 0;
+    if (plan.sources.len == 0) return 0;
+    return config.billLoad(dir, m) +| plan.budget.bytes;
+}
+
 fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
     const e = clef.Engine.load(gpa, ctx) catch |err| {
+        kit.log.err("[clef2] load failed: {s}\n", .{@errorName(err)});
         out.* = Verdict.named(.failed, @errorName(err));
         return null;
     };
@@ -75,16 +91,16 @@ fn step(ep: *anyopaque, r: *const abi.Request, progress: *const abi.Progress) ca
         .bad => |v| return v,
     };
     defer body.deinit();
-    const images = j.e.prepareImages(gpa, body.parsed.value) catch |err| return j.refusal(r, err);
+    var qs = schema.Questions.init(gpa, body.questions, j.limits.max_questions) catch |err| return j.refusal(r, err);
+    defer qs.deinit(gpa);
+    const images = j.e.prepareImages(gpa, body.parsed.value, @min(clef.MAX_LENGTH, j.limits.max_input_tokens), progress) catch |err| return j.refusal(r, err);
     defer {
         for (images) |im| gpa.free(im.pixels);
         gpa.free(images);
     }
-    var qs = schema.Questions.init(gpa, body.questions, j.limits.max_questions) catch |err| return j.refusal(r, err);
-    defer qs.deinit(gpa);
     if (progress.boundary(progress.ctx)) return Verdict.refuse(.failed, "the client left");
     const truncate = if (body.get("truncate")) |v| v.bool else true;
-    const answer = j.e.predict(gpa, r.model_id.slice(), body.state, &qs, j.limits.max_input_tokens, truncate, images) catch |err| return j.refusal(r, err);
+    const answer = j.e.predict(gpa, r.model_id.slice(), body.state, &qs, j.limits.max_input_tokens, truncate, images, progress) catch |err| return j.refusal(r, err);
     progress.report(progress.ctx, .of("decide"), 1, 1);
     gpa.free(j.answer);
     j.answer = answer;

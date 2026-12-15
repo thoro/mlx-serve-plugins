@@ -1,13 +1,18 @@
 #!/usr/bin/env bash
-# Cloudflare/clef-2 must be ready on CLEF_HTTP_URL (optional CLEF_API_KEY).
-# Only on a dedicated test server, set CLEF_MANAGE_MODEL=1 to load a cold pack and unload it if idle.
+# Use an isolated server for the whole run. Any decision can cold-load the pack.
+# CLEF_MANAGE_MODEL=1 also permits explicit load and unload.
 set -euo pipefail
+if [[ "${CLEF_DEDICATED_SERVER:-}" != 1 || -z "${CLEF_HTTP_URL:-}" ]]; then
+    echo "Set CLEF_DEDICATED_SERVER=1 and CLEF_HTTP_URL to a dedicated test server" >&2
+    exit 2
+fi
 cd "$(dirname "$0")"
-python3 - "${CLEF_HTTP_URL:-http://127.0.0.1:8080}" <<'PY'
+python3 - "$CLEF_HTTP_URL" <<'PY'
 import base64
 import json
 import os
 import sys
+import urllib.error
 import urllib.request
 from pathlib import Path
 
@@ -22,6 +27,16 @@ def request(path, body=None):
     r = urllib.request.Request(sys.argv[1].rstrip('/') + '/v1/' + path, raw, headers)
     with urllib.request.urlopen(r, timeout=300) as response:
         return json.load(response)
+
+def refuse(body, reason):
+    try:
+        request('decisions', body)
+    except urllib.error.HTTPError as error:
+        detail = error.read()
+        assert error.code == 400 and reason in detail, (error.code, detail)
+    else:
+        raise AssertionError(reason)
+    print('PASS 400', reason.decode())
 
 def label(answer):
     if answer['type'] == 'noul':
@@ -63,6 +78,11 @@ try:
         response = request('decisions', body)
         compare(response, expected[key])
         print('PASS', key, response['usage'])
+    refuse(dict(body, state='<|image_pad|>'), b'reserved vision tokens')
+    refuse(dict(body, questions={'<|vision_start|>': {'type': 'noul'}}), b'reserved vision tokens')
+    # A GIF header alone declares the oversized canvas.
+    header = b'GIF89a' + (20000).to_bytes(2, 'little') * 2 + bytes(3)
+    refuse(dict(body, images=[base64.b64encode(header).decode()]), b'source pixel limit')
 finally:
     if manage:
         request('unload-model', {'if_idle': True})

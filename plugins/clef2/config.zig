@@ -6,8 +6,7 @@ const fixture = kit.sdk.fixture;
 const ple = kit.weights.pack_index;
 const bill = kit.bill.media;
 
-// The runtime name breaks the built-in marker tie. Only our own type routes here by name.
-pub const plugin = kit.sdk.Plugin{ .name = "clef", .kind = .media, .claims = &.{"clef2"} };
+pub const plugin = kit.sdk.Plugin{ .name = "clef2", .kind = .media, .claims = &.{"clef2"} };
 pub const modality: abi.Modality = .decision;
 pub const required_file = "joint_head.safetensors";
 
@@ -18,6 +17,14 @@ pub fn claims(model_type: abi.Str, dir: *const abi.PackDir) callconv(.c) abi.Cla
     const text = readText(arena.allocator(), dir) catch return .no;
     const dtype = text.get("dtype") orelse return .no;
     return if (dtype == .string and std.mem.eql(u8, dtype.string, "bfloat16")) .by_marker else .no;
+}
+
+pub fn checkDepth(a: std.mem.Allocator, bytes: []const u8) !void {
+    var scanner = std.json.Scanner.initCompleteInput(a, bytes);
+    defer scanner.deinit();
+    while (try scanner.next() != .end_of_document) {
+        if (scanner.stackHeight() > 128) return error.ClefConfigTooDeep;
+    }
 }
 
 fn readText(a: std.mem.Allocator, dir: *const abi.PackDir) !std.json.ObjectMap {
@@ -42,7 +49,8 @@ pub fn caps(dir: *const abi.PackDir, out: *abi.MediaCaps) callconv(.c) void {
 
 pub fn billLoad(dir: *const abi.PackDir, m: *const abi.Machine) callconv(.c) u64 {
     _ = m;
-    return indexedBill(dir) catch bill.safetensorsIn(dir, "");
+    // The bill has no error channel. Leave room for other reservations in the host's u64 sum.
+    return indexedBill(dir) catch std.math.maxInt(u48);
 }
 
 fn hasTable(a: std.mem.Allocator, dir: *const abi.PackDir) bool {
@@ -55,10 +63,26 @@ fn hasTable(a: std.mem.Allocator, dir: *const abi.PackDir) bool {
 }
 
 // The index can put table shards below the root. Only discount a mapped region in its shard of record.
-fn indexedBill(dir: *const abi.PackDir) !u64 {
+pub fn indexedBill(dir: *const abi.PackDir) !u64 {
     const index = "model.safetensors.index.json";
+    const head = "joint_head.safetensors";
+    const head_bytes = dir.fileBytes(head);
+    if (head_bytes == 0) return error.IncompleteEstimate;
     const n = dir.fileBytes(index);
-    if (n == 0 or n > 64 << 20) return error.NoIndex;
+    if (n == 0) {
+        // The text fixture has a single unindexed backbone.
+        var buf: [16384]u8 = undefined;
+        var entries = dir.entries("", &buf) orelse return error.IncompleteEstimate;
+        while (entries.next()) |name| {
+            if (std.mem.eql(u8, name, index)) return error.IncompleteEstimate;
+            if (std.mem.endsWith(u8, name, ".safetensors") and !std.mem.eql(u8, name, head) and
+                !std.mem.eql(u8, name, "model.safetensors")) return error.IncompleteEstimate;
+        }
+        const backbone = dir.fileBytes("model.safetensors");
+        if (backbone == 0) return error.IncompleteEstimate;
+        return @max(try std.math.add(u64, backbone, head_bytes), bill.safetensorsIn(dir, ""));
+    }
+    if (n > 64 << 20) return error.IncompleteEstimate;
     var arena = std.heap.ArenaAllocator.init(std.heap.page_allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -68,14 +92,13 @@ fn indexedBill(dir: *const abi.PackDir) !u64 {
     var shards: std.StringHashMapUnmanaged(bool) = .empty;
     var it = owners.iterator();
     while (it.next()) |e| {
-        if (e.value_ptr.* != .string) continue;
+        if (e.value_ptr.* != .string) return error.IncompleteEstimate;
         const name = e.value_ptr.string;
         if (!ple.validFileName(name)) return error.InvalidShardName;
         const shard = try shards.getOrPut(a, name);
         if (!shard.found_existing) shard.value_ptr.* = false;
         if (ple.embeddedTensorName(e.key_ptr.*)) shard.value_ptr.* = true;
     }
-    const head = "joint_head.safetensors";
     _ = shards.remove(head);
     const buf: []u8 = if (ple.hasEmbeddedShards(owners)) try a.alloc(u8, 64 << 20) else &.{};
     const mapped = buf.len != 0 and hasTable(a, dir);
@@ -84,14 +107,15 @@ fn indexedBill(dir: *const abi.PackDir) !u64 {
     while (files.next()) |shard| {
         const name = shard.key_ptr.*;
         const size = dir.fileBytes(name);
+        if (size == 0) return error.IncompleteEstimate;
         const paged = if (mapped and shard.value_ptr.*)
             mappedBytes(dir, name, size, owners, buf) catch 0
         else
             0;
-        total +|= size - paged;
+        total = try std.math.add(u64, total, size - paged);
     }
     if (total == 0) return error.NoIndex;
-    return total +| dir.fileBytes(head);
+    return std.math.add(u64, total, head_bytes);
 }
 
 fn mappedBytes(dir: *const abi.PackDir, file: []const u8, size: u64, owners: std.json.ObjectMap, buf: []u8) !u64 {
@@ -112,12 +136,8 @@ fn mappedBytes(dir: *const abi.PackDir, file: []const u8, size: u64, owners: std
     return total;
 }
 
-pub fn billRequest(dir: *const abi.PackDir, m: *const abi.Machine, body: abi.Str) callconv(.c) u64 {
-    _ = .{ dir, m, body };
-    return 0;
-}
-
 test "clef2: the joint head marker only claims the BF16 Qwen4 MoE pack" {
+    try std.testing.expectEqualStrings("clef2", plugin.name);
     var files = [_]fixture.File{
         .{ .name = "config.json", .bytes = "{\"model_type\":\"qwen4_moe\",\"text_config\":{\"dtype\":\"bfloat16\"}}" },
         .{ .name = "joint_head_config.json", .bytes = "{}" },
@@ -199,4 +219,38 @@ test "clef2: ignore unindexed shards and count the joint head once" {
 test {
     _ = @import("src/schema.zig");
     _ = @import("src/job.zig");
+    _ = @import("src/vision.zig");
+}
+
+test "clef2: unavailable sizes never lower the admission bill" {
+    var files = [_]fixture.File{
+        .{ .name = "model.safetensors", .bytes = "backbone" },
+        .{ .name = "joint_head.safetensors", .bytes = "head" },
+        .{ .name = "model.safetensors.index.json", .bytes =
+        \\{"weight_map":{"w":"model.safetensors","b":"missing.safetensors"}}
+        },
+    };
+    const mem: fixture.MemDir = .{ .files = &files };
+    try std.testing.expectError(error.IncompleteEstimate, indexedBill(&mem.packDir()));
+    try std.testing.expect(billLoad(&mem.packDir(), &.{}) > 1 << 40);
+    files[2].bytes = "{\"weight_map\":{\"w\":\"model.safetensors\"}}";
+    files[1].bytes = "";
+    try std.testing.expectError(error.IncompleteEstimate, indexedBill(&mem.packDir()));
+    const single: fixture.MemDir = .{ .files = files[0..2] };
+    try std.testing.expect(billLoad(&single.packDir(), &.{}) > 1 << 40);
+    files[1].bytes = "head";
+    try std.testing.expectEqual(12, billLoad(&single.packDir(), &.{}));
+}
+
+test "clef2: config depth is bounded before trunk serialization" {
+    var a = std.heap.ArenaAllocator.init(std.testing.allocator);
+    defer a.deinit();
+    const depth = 300;
+    const raw = "{\"dtype\":\"bfloat16\",\"extra\":" ++ @as([depth]u8, @splat('[')) ++ "0" ++ @as([depth]u8, @splat(']')) ++ "}";
+    const mem: fixture.MemDir = .{ .files = &.{
+        .{ .name = "config.json", .bytes = raw },
+        .{ .name = "joint_head_config.json", .bytes = "{}" },
+    } };
+    try std.testing.expectEqual(abi.Claim.by_marker, claims(.of("qwen4_moe"), &mem.packDir()));
+    try std.testing.expectError(error.ClefConfigTooDeep, checkDepth(a.allocator(), raw));
 }

@@ -7,9 +7,10 @@ and scores all fields with the pack's joint head in one pass. Images use the pac
 ## Build and check
 
 Use Zig 0.17.1 and build the server and kit from the **same checkout and staged MLX**. Both need
-the outside Qwen4 trunk hook on `pr/qwen4-plugin-hook` (base `d6aeb8e6`). Linux also needs the
-[Linux outside plugin changes](https://github.com/ddalcu/mlx-serve/pull/1780) at `40fc9383`
-and `CUDA_HOME` set to the CUDA toolkit directory. Use a host with the stock in-tree Clef-1 plugin.
+the [Qwen4 trunk hook](<HOOK_PR>). The CommunityServe `MLX_SERVE_REF` pin lacks this hook.
+Use a fresh checkout with `MLX_SERVE_KIT` set as below. Linux also needs the
+[Linux outside plugin changes](https://github.com/ddalcu/mlx-serve/pull/1780) and
+`CUDA_HOME` set to the CUDA toolkit directory.
 
 ```sh
 # In the server checkout, with its platform dependencies staged
@@ -18,9 +19,9 @@ zig build kit -Doptimize=ReleaseFast
 export PATH="$PWD/zig-out/bin:$PATH"
 export MLX_SERVE_KIT="$(echo "$PWD"/zig-out/kit/mlx-serve-plugin-kit-*/)"
 
-# In the plugins repository root
+# In a fresh plugins checkout. On macOS in CommunityServe, use scripts/build.sh clef2 instead.
 mkdir -p .kit
-ln -sfn "${MLX_SERVE_KIT%/}" .kit/kit
+ln -s "${MLX_SERVE_KIT%/}" .kit/kit
 cd plugins/clef2
 zig build test
 zig build -Doptimize=ReleaseFast
@@ -37,16 +38,16 @@ as `clef2`, and run `CLEF_HTTP_URL=http://127.0.0.1:8080 bash tests/test_fixture
 ## Install and serve
 
 Run `mlx-serve plugin install "$lib"`. Set `"enabled": true` in `~/.mlx-serve/plugins.json` and restart the
-server. Reinstall after rebuilding. The installed plugin name and receipt are **clef**. The built-in Clef
-plugin claims the same joint-head marker, and the loader resolves that tie by name. The outside plugin
-claims only BF16 `qwen4_moe` packs with that marker and reports type `clef2`. Clef-1 retains type `clef`
-and uses the built-in backend. Installing this library replaces any other outside plugin installed as `clef`.
+server. Reinstall after rebuilding. The library installs as `clef2` with receipt `clef2.json`. It claims
+BF16 `qwen4_moe` packs with a joint head. Clef-1 keeps the built-in `clef` backend.
 
 Keep the original files together under `Cloudflare/clef-2` in the server's model directory. Load the pack
 on a machine with room for roughly 73 GB of resident weights plus working memory and the host page cache.
 The large n-gram table is mapped from its shards. The plugin gathers on the host and declines extra W8A8
 banks for this load only. The admission estimate counts the indexed shards and joint head once, excluding
-validated mapped payloads. Keep the pack available while the server is running.
+validated mapped payloads. A missing shard size blocks loading. Each image adds its decoded buffers and
+tower work to the request estimate, including three 16-head FP32 attention matrices over the patch grid.
+Keep the pack available while the server is running.
 
 Send this JSON to `POST /v1/decisions` on your server.
 
@@ -64,10 +65,17 @@ Send this JSON to `POST /v1/decisions` on your server.
 
 `state` can be a string, object or array. A missing, null or empty-string `instructions` uses the field id.
 `images` accepts up to 16 base64 images or data URLs. Remote URLs, video and `media_kwargs` are unsupported.
-The input limit is 16,384 tokens or the server's lower limit. The plugin truncates the state to fit by
+Each source is limited to 16,384 pixels per side, 16,777,216 pixels per image and 33,554,432 pixels per
+request. The processor resizes to at most 2,359,296 pixels per image. Reserved vision tokens in user text
+return HTTP 400. The input limit is 16,384 tokens or the server's lower limit. The plugin truncates the state to fit by
 default. Set `truncate` to `false` to reject oversized input. The image and schema tokens must fit in full.
 
-With the real pack ready, run `CLEF_HTTP_URL=http://127.0.0.1:8080 bash tests/test_clef2_decisions.sh`.
+Use a **dedicated server** for the entire live check. A decision can cold-load the pack at any time.
+
+```sh
+CLEF_DEDICATED_SERVER=1 CLEF_HTTP_URL=http://127.0.0.1:8080 bash tests/test_clef2_decisions.sh
+```
+
 It checks two text cases and a robot image against the reference labels, probabilities and token counts.
-Set `CLEF_API_KEY` for authentication. Use `CLEF_MANAGE_MODEL=1` only on a dedicated test server to let
+Set `CLEF_API_KEY` for authentication. Set `CLEF_MANAGE_MODEL=1` to let
 the script load an initially cold pack and unload it if idle.

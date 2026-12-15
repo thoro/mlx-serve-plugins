@@ -1,5 +1,5 @@
 {
-  "model": "clef",
+  "model": "Cloudflare/clef-2",
   "state": {"customer": "Bob", "message": "Please send pricing for a new enterprise plan. There are no problems with my orders and I do not want a refund."},
   "questions": {
     "refund": {"type": "noul", "instructions": "Does the customer request a refund?"},

@@ -7,6 +7,8 @@ const djson = kit.decision.json;
 const dtrunk = kit.decision.trunk;
 const model = kit.weights.load;
 const tokenizer = kit.tokenizer;
+const config_mod = @import("../config.zig");
+const Progress = kit.abi.media.Progress;
 const vision = @import("vision.zig");
 const qwen_vision = kit.vision.qwen_vision;
 const mrope = kit.vision.mrope;
@@ -45,7 +47,7 @@ fn tokens(a: Allocator, tok: *const tokenizer.Tokenizer, out: *std.ArrayList(u32
     try out.appendSlice(a, ids);
 }
 
-fn encode(a: Allocator, tok: *const tokenizer.Tokenizer, state: V, qs: []const Question, media_ids: []const u32, max_length: usize, truncate: bool) !Encoded {
+fn encode(a: Allocator, tok: *const tokenizer.Tokenizer, config: vision.Config, state: V, qs: []const Question, media_ids: []const u32, max_length: usize, truncate: bool) !Encoded {
     var schema: std.ArrayList(u32) = .empty;
     defer schema.deinit(a);
     var questions: std.ArrayList(EncodedQuestion) = .empty;
@@ -89,6 +91,8 @@ fn encode(a: Allocator, tok: *const tokenizer.Tokenizer, state: V, qs: []const Q
     defer a.free(state_text);
     const state_ids = try tok.encode(a, state_text);
     defer a.free(state_ids);
+    try config.checkText(state_ids);
+    try config.checkText(schema.items);
     if (!truncate and fixed + state_ids.len > max_length) return error.TooManyInputTokens;
     try ids.appendSlice(a, state_ids[0..@min(state_ids.len, max_length - fixed)]);
     const offset = ids.items.len;
@@ -343,6 +347,7 @@ pub const Engine = struct {
     visual_weights: model.Weights,
     tower: ?qwen_vision.QwenVision,
     gelu: mlx.mlx_closure,
+    vision_room: u64,
 
     pub fn load(a: Allocator, ctx: *const kit.abi.media.LoadCtx) !*Engine {
         const io = std.Io.Threaded.global_single_threaded.io();
@@ -353,16 +358,21 @@ pub const Engine = struct {
         errdefer a.destroy(self);
         self.allocator = a;
         self.stream = s;
+        const config_path = try std.fs.path.join(a, &.{ dir, "config.json" });
+        defer a.free(config_path);
+        const raw = try std.Io.Dir.cwd().readFileAlloc(io, config_path, a, .limited(1 << 20));
+        defer a.free(raw);
+        try config_mod.checkDepth(a, raw);
+        const resident = try config_mod.indexedBill(ctx.dir);
+        const machine = if (ctx.machine) |m| m.* else kit.abi.media.Machine{};
+        const limit = if (machine.gpu_working_set != 0) machine.gpu_working_set else machine.ram_total;
+        self.vision_room = if (limit == 0) std.math.maxInt(u64) else limit -| resident;
         self.trunk = try kit.bases.trunk.Trunk.parseVia(io, a, dir, host, "{}");
         var loaded = false;
         errdefer self.trunk.close(loaded);
         const t = &self.trunk;
         if (!std.mem.eql(u8, t.table.name.slice(), "qwen4_exp") or t.table.release_slot == null) return error.ClefUnsupportedBase;
         const shell = t.parsed.shell;
-        const config_path = try std.fs.path.join(a, &.{ dir, "config.json" });
-        defer a.free(config_path);
-        const raw = try std.Io.Dir.cwd().readFileAlloc(io, config_path, a, .limited(1 << 20));
-        defer a.free(raw);
         const cfg = try std.json.parseFromSlice(vision.Config, a, raw, .{ .ignore_unknown_fields = true });
         defer cfg.deinit();
         self.config = cfg.value;
@@ -409,6 +419,9 @@ pub const Engine = struct {
         loaded = true;
         const head = try t.weight(.head);
         if (head.scales.ctx != null or mlx.mlx_array_dtype(.{ .ctx = head.w.ctx }) != .bfloat16) return error.ClefExpectedBfloat16;
+        const embed = try t.weight(.embed);
+        if (embed.scales.ctx != null or mlx.mlx_array_dtype(.{ .ctx = embed.w.ctx }) != .bfloat16) return error.ClefExpectedBfloat16;
+        try self.config.validateIds(shell.vocab_size, mlx.getShape(.{ .ctx = embed.w.ctx }), mlx.getShape(.{ .ctx = head.w.ctx }), shell.hidden_size);
         const raw_gelu = mlx.mlx_closure_new_func_payload(&geluClosure, &self.stream, null);
         defer _ = mlx.mlx_closure_free(raw_gelu);
         self.gelu = .{};
@@ -420,6 +433,7 @@ pub const Engine = struct {
         if (self.config.vision_config != null) {
             const geometry = try self.config.geometry(shell.hidden_size);
             self.visual_weights = try model.loadWeightsOpt(io, a, dir, .{ .vision = true, .keep_key = .{ .ctx = self, .keep = vision.keep } });
+            try vision.validateTower(&self.visual_weights, geometry);
             self.tower = try qwen_vision.QwenVision.init(a, geometry, &self.visual_weights);
         }
         return self;
@@ -435,25 +449,23 @@ pub const Engine = struct {
         self.allocator.destroy(self);
     }
 
-    pub fn prepareImages(self: *const Engine, a: Allocator, request: V) ![]vision.ImageData {
+    pub fn prepareImages(self: *const Engine, a: Allocator, request: V, limit: usize, progress: *const Progress) ![]vision.ImageData {
         for ([_][]const u8{ "videos", "media_kwargs" }) |key| if (request.object.get(key)) |v| {
             if (truthy(v)) return if (std.mem.eql(u8, key, "videos")) error.ClefVideosUnsupported else error.ClefMediaOptionsUnsupported;
         };
-        const value = request.object.get("images") orelse return a.alloc(vision.ImageData, 0);
-        if (value == .null) return a.alloc(vision.ImageData, 0);
-        if (value != .array or value.array.items.len > 16) return error.ClefBadImages;
-        if (value.array.items.len != 0 and self.tower == null) return error.ClefNoVision;
-        var images: std.ArrayList(vision.ImageData) = .empty;
-        errdefer {
-            for (images.items) |im| a.free(im.pixels);
-            images.deinit(a);
+        var arena = std.heap.ArenaAllocator.init(a);
+        defer arena.deinit();
+        const plan = try vision.planImages(arena.allocator(), request, limit, progress);
+        if (plan.sources.len != 0 and self.tower == null) return error.ClefNoVision;
+        try plan.budget.checkRoom(self.vision_room);
+        const images = try a.alloc(vision.ImageData, plan.sources.len);
+        errdefer a.free(images);
+        for (plan.sources, 0..) |source, i| {
+            errdefer for (images[0..i]) |im| a.free(im.pixels);
+            try vision.checkCancelled(progress);
+            images[i] = try vision.decode(a, source);
         }
-        try images.ensureTotalCapacityPrecise(a, value.array.items.len);
-        for (value.array.items) |item| {
-            if (item != .string or item.string.len == 0) return error.ClefBadImages;
-            images.appendAssumeCapacity(try vision.decode(a, item.string));
-        }
-        return images.toOwnedSlice(a);
+        return images;
     }
 
     fn mediaTokens(self: *const Engine, a: Allocator, images: []const vision.ImageData) ![]u32 {
@@ -471,7 +483,7 @@ pub const Engine = struct {
         return out.toOwnedSlice(a);
     }
 
-    fn hidden(self: *Engine, a: Allocator, ids: []const u32, images: []const vision.ImageData) !A {
+    fn hidden(self: *Engine, a: Allocator, ids: []const u32, images: []const vision.ImageData, progress: *const Progress) !A {
         var media_ops = Ops{ .a = a, .s = self.stream };
         defer media_ops.deinit();
         const grids = try a.alloc(mrope.ImageGrid, images.len);
@@ -479,6 +491,7 @@ pub const Engine = struct {
         const embeddings = try a.alloc(A, images.len);
         defer a.free(embeddings);
         for (images, 0..) |im, i| {
+            if (i != 0) try vision.checkCancelled(progress);
             const tower = if (self.tower) |*v| v else return error.ClefNoVision;
             const shape = [_]c_int{ @intCast(im.grid_h * im.grid_w), @intCast(3 * vision.temporal * vision.patch * vision.patch) };
             const pixels = try media_ops.own(mlx.mlx_array_new_data(im.pixels.ptr, &shape, 2, .float32));
@@ -528,8 +541,8 @@ pub const Engine = struct {
         return o.own(try dtrunk.take(.{ .ctx = head.w.ctx }, index, 0, o.s));
     }
 
-    fn score(self: *Engine, a: Allocator, enc: *const Encoded, qs: []const Question, images: []const vision.ImageData) ![][]f64 {
-        const hidden_states = try self.hidden(a, enc.ids, images);
+    fn score(self: *Engine, a: Allocator, enc: *const Encoded, qs: []const Question, images: []const vision.ImageData, progress: *const Progress) ![][]f64 {
+        const hidden_states = try self.hidden(a, enc.ids, images, progress);
         defer free(hidden_states);
         return self.scoreHidden(a, enc, qs, hidden_states);
     }
@@ -639,12 +652,12 @@ pub const Engine = struct {
         return probs.toOwnedSlice(a);
     }
 
-    pub fn predict(self: *Engine, a: Allocator, model_id: []const u8, state: V, questions: *const Questions, max_input_tokens: usize, truncate: bool, images: []const vision.ImageData) ![]u8 {
+    pub fn predict(self: *Engine, a: Allocator, model_id: []const u8, state: V, questions: *const Questions, max_input_tokens: usize, truncate: bool, images: []const vision.ImageData, progress: *const Progress) ![]u8 {
         const media_ids = try self.mediaTokens(a, images);
         defer a.free(media_ids);
-        var enc = try encode(a, &self.tok, state, questions.qs, media_ids, @min(MAX_LENGTH, max_input_tokens), truncate);
+        var enc = try encode(a, &self.tok, self.config, state, questions.qs, media_ids, @min(MAX_LENGTH, max_input_tokens), truncate);
         defer enc.deinit(a);
-        const probs = try self.score(a, &enc, questions.qs, images);
+        const probs = try self.score(a, &enc, questions.qs, images, progress);
         defer {
             for (probs) |p| a.free(p);
             a.free(probs);
