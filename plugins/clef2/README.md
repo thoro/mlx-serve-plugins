@@ -100,8 +100,15 @@ Send this JSON to `POST /v1/decisions` on your server.
 `images` accepts up to 16 base64 images or data URLs. Remote URLs, video and `media_kwargs` are unsupported.
 Each source is limited to 16,384 pixels per side, 16,777,216 pixels per image and 33,554,432 pixels per
 request. The processor resizes to at most 2,359,296 pixels per image. Reserved vision tokens in user text
-return HTTP 400. The input limit is 16,384 tokens or the server's lower limit. The plugin truncates the state to fit by
-default. Set `truncate` to `false` to reject oversized input. The image and schema tokens must fit in full.
+return HTTP 400.
+
+`max_length` sets the total input budget, including the prompt, images and schema. It accepts an
+integer from 1 through the server limit (32,768 by default, set with
+`MLX_SERVE_LAYA_MAX_INPUT_TOKENS` before loading the model). Omit it for 16,384 tokens or the
+server limit if lower. Clef keeps the start of the state by default. When it drops the tail,
+`usage.truncated_tokens` counts the dropped state tokens and the server logs one warning.
+`usage.input_tokens` counts the input actually processed. Set `truncate` to `false` to get HTTP 400
+on overflow. The prompt, images and schema must always fit in full.
 
 Use a **dedicated server** for the entire live check. A decision can cold-load the pack at any time.
 
