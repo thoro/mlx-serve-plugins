@@ -1,8 +1,24 @@
 # Cloudflare Clef-2
 
-This media plugin serves the [original BF16 pack](https://huggingface.co/Cloudflare/clef-2) on
+This media plugin serves [Clef-2](https://huggingface.co/Cloudflare/clef-2) on
 `POST /v1/decisions`. It reads the tiktoken vocabulary, runs the server's registered Qwen4 MoE trunk,
 and scores all fields with the pack's joint head in one pass. Images use the pack's Qwen3-VL tower.
+
+## Checkpoints
+
+| Model ID | Trunk and LM head | Routed experts | Mapped n-gram table | Weight bill |
+|---|---|---|---|---:|
+| `Cloudflare/clef-2` | BF16 | BF16 | BF16, 40.96 GB | 72.90 GB |
+| `mlx-community/clef-2-4bit` | Affine 4-bit with 8-bit gates | Affine 4-bit | Affine 4-bit, 11.52 GB | 20.83 GB |
+| `mlx-community/clef-2-8bit` | Affine 8-bit | Affine 8-bit | Affine 8-bit, 21.76 GB | 38.34 GB |
+| `Xylolabs/clef-2-NVFP4` | BF16 | ModelOpt NVFP4 | FP8, 20.48 GB | 26.61 GB |
+
+All four use BF16 activations, vision tower and joint classifier. The MLX affine packs use groups of
+64 and keep both the input embedding and LM head packed. The plugin dequantizes only the LM-head rows
+needed for the options. Xylolabs uses ModelOpt mixed precision with 16 weights per NVFP4 group.
+It needs a server whose Qwen4 reader accepts an FP32 global scale on an embedded FP8 table.
+Other quantization methods and group sizes are declined.
+The table gives decimal GB for the tested files. The plugin calculates the bill from each pack at load time.
 
 ## GB10 measurements
 
@@ -56,10 +72,10 @@ as `clef2`, and run `CLEF_HTTP_URL=http://127.0.0.1:8080 bash tests/test_fixture
 
 Run `mlx-serve plugin install "$lib"`. Set `"enabled": true` in `~/.mlx-serve/plugins.json` and restart the
 server. Reinstall after rebuilding. The library installs as `clef2` with receipt `clef2.json`. It claims
-BF16 `qwen4_moe` packs with a joint head. Clef-1 keeps the built-in `clef` backend.
+the `qwen4_moe` layouts above with a joint head. Clef-1 keeps the built-in `clef` backend.
 
-Keep the original files together under `Cloudflare/clef-2` in the server's model directory. Load the pack
-on a machine with room for roughly 73 GB of resident weights plus working memory and the host page cache.
+Keep each pack's files together under its model ID in the server's model directory. Allow space for
+resident weights, working memory and the host page cache.
 The large n-gram table is mapped from its shards. The plugin gathers on the host and declines extra W8A8
 banks for this load only. The admission estimate counts the indexed shards and joint head once, excluding
 validated mapped payloads. A missing shard size blocks loading. Each image adds its decoded buffers and
@@ -94,5 +110,6 @@ CLEF_DEDICATED_SERVER=1 CLEF_HTTP_URL=http://127.0.0.1:8080 bash tests/test_clef
 ```
 
 It checks two text cases and a robot image against the reference labels, probabilities and token counts.
+Set `CLEF_TEST_MODEL` to select a checkpoint from the table. The default is `Cloudflare/clef-2`.
 Set `CLEF_API_KEY` for authentication. Set `CLEF_MANAGE_MODEL=1` to let
 the script load an initially cold pack and unload it if idle.

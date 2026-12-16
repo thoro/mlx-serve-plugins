@@ -10,7 +10,7 @@ const decision = @import("src/job.zig");
 const Verdict = abi.Verdict;
 pub const config = @import("config.zig");
 pub const plugin = config.plugin;
-pub const version = "0.1.0";
+pub const version = "0.2.0";
 pub const conformanceFixture = @import("src/fixture.zig").make;
 
 pub const table = abi.MediaTable{
