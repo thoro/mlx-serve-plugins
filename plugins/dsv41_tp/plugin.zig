@@ -325,8 +325,9 @@ fn distServe(_: *anyopaque, _: *const abi.Forward, _: *abi.ForwardOut) callconv(
 fn supportsTensor(p: *const abi.Parsed, hosts: u32) callconv(.c) bool {
     const c = config.of(p);
     const group = @max(c.quant_group_size, 1);
+    const out_rows = c.dsv4_o_groups * c.dsv4_o_lora_rank; // `wo_b`'s input, cut like the experts' down rows
     return hosts == 2 and c.num_attention_heads % 2 == 0 and c.dsv4_o_groups % 2 == 0 and
-        (c.moe_intermediate_size / 2) % group == 0 and c.moe_intermediate_size % 2 == 0;
+        out_rows % (2 * group) == 0 and c.moe_intermediate_size % (2 * group) == 0;
 }
 
 fn noPipeline(_: *const abi.Parsed, _: u32) callconv(.c) bool {
@@ -385,11 +386,35 @@ test "dsv41_tp: a pack splits across exactly two ranks and never by layers" {
     try testing.expect(d.supportsTensor(&p, 2));
     try testing.expect(!d.supportsTensor(&p, 3) and !d.supportsTensor(&p, 4));
     try testing.expect(!d.supportsPipeline(&p, 2));
+    // An output projection whose input is one quant group has no half.
+    @constCast(config.of(&p)).dsv4_o_lora_rank = 32;
+    try testing.expect(!d.supportsTensor(&p, 2));
 }
 
 test "dsv41_tp: the host takes this plugin's manifest" {
     const m = kit.dylib.Manifest(@This(), "pin").value;
     try testing.expect(kit.abi.dylib.negotiate(&m, "pin").isOk());
+}
+
+test "dsv41_tp: both ranks cut the fixture pack in whole quant groups" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const fx = try conformanceFixture(arena.allocator());
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    for (fx.files) |f| try td.dir.writeFile(testing.io, .{ .sub_path = f.name, .data = f.bytes });
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = path[0..try td.dir.realPath(testing.io, &path)];
+    for ([_]u32{ 0, 1 }) |rank| {
+        var w = try dsv41.loadPack(testing.io, testing.allocator, dir);
+        defer w.deinit();
+        try shard.shardExperts(&w, .{ .rank = rank, .size = 2 });
+        for ([_][]const u8{ "weight", "scales" }, [_]c_int{ 16, 1 }) |part, wide| {
+            var buf: [64]u8 = undefined;
+            const a = w.get(try std.fmt.bufPrint(&buf, "layers.0.attn.wo_b.{s}", .{part})).?;
+            try testing.expectEqual(wide, mlx.getShape(a)[1]);
+        }
+    }
 }
 
 test "dsv41_tp: each rank keeps its half of a cut tensor and all of a whole one" {

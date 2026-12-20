@@ -190,7 +190,7 @@ pub const v41_config =
     \\ "quantization": {"group_size": 64, "bits": 8},
     \\ "text_config": {"model_type": "deepseek_v41_text", "vocab_size": 96, "hidden_size": 128,
     \\  "moe_intermediate_size": 128, "num_hidden_layers": 8, "num_attention_heads": 4, "num_key_value_heads": 1,
-    \\  "head_dim": 64, "qk_rope_head_dim": 16, "q_lora_rank": 64, "o_lora_rank": 32, "o_groups": 2, "swiglu_limit": 1.0,
+    \\  "head_dim": 64, "qk_rope_head_dim": 16, "q_lora_rank": 64, "o_lora_rank": 64, "o_groups": 2, "swiglu_limit": 1.0,
     \\  "rms_norm_eps": 1e-20, "max_position_embeddings": 128, "rope_theta": 10000.0,
     \\  "rope_scaling": {"rope_type": "yarn", "factor": 4, "beta_fast": 32, "beta_slow": 1, "original_max_position_embeddings": 64},
     \\  "n_routed_experts": 8, "n_shared_experts": 1, "num_experts_per_tok": 3, "scoring_func": "sqrtsoftplus",
@@ -262,7 +262,8 @@ fn v41Layer(p: *Pack, pfx: []const u8, ratio: u8, kv: bool, ix: bool) !void {
     const ql = 64;
     const h = 4;
     const og = 2;
-    const ol = 32;
+    // A rank's half of `wo_b`'s input is one whole quant group of 64.
+    const ol = 64;
     const inter = 128;
     const e = 8;
     const ih = 8;
@@ -286,7 +287,7 @@ fn v41Layer(p: *Pack, pfx: []const u8, ratio: u8, kv: bool, ix: bool) !void {
     try p.dense(try at(&buf, pfx, "attn.attn_sink"), &.{h}, 0.5, 0, false);
     if (kv) {
         try p.dense(try at(&buf, pfx, "attn.compressor.wkv.weight"), &.{ hd, d }, 0.09, 0, true);
-        if (ratio > 1) try p.dense(try at(&buf, pfx, "null.weight"), &.{ hd, d }, 0.09, 0, true);
+        if (ratio > 1) try p.dense(try at(&buf, pfx, "attn.compressor.wgate.weight"), &.{ hd, d }, 0.09, 0, true);
         try p.norm(try at(&buf, pfx, "attn.compressor.norm.weight"), hd);
     }
     if (ix) {
