@@ -344,7 +344,7 @@ const Case = struct {
     }
 };
 
-fn depth(z: Shape) usize {
+pub fn depth(z: Shape) usize {
     return 3 + 5 + 2 + z.k / 128;
 }
 const served = &[_]Shape{

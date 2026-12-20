@@ -76,7 +76,7 @@ fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
 }
 
 /// The model of rank `d.rank` of `d.world_size`.
-fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream, d: abi.DistOps) !*Model {
+pub fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream, d: abi.DistOps) !*Model {
     const io = std.Io.Threaded.global_single_threaded.io();
     const whole = config.of(ctx.parsed);
     const sh: Shard = .{ .rank = d.rank, .size = d.world_size };
@@ -285,6 +285,8 @@ test "glm53_tp: the host takes this plugin's manifest" {
 test {
     _ = config;
     _ = @import("src/load.zig");
+    _ = @import("src/pair_test.zig");
     _ = @import("src/fp8/contract.zig");
     _ = @import("src/fp8/plan.zig");
+    _ = @import("src/fp8/split_test.zig");
 }
