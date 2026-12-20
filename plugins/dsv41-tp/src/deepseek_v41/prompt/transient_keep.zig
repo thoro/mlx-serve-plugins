@@ -1,38 +1,28 @@
-//! A wide prompt layer's attention projections' large outputs (its attention norm's rows, `wq_b`'s heads, their roped tail: [L, 5120],
-//! [L, 64, 512] and [L, 64, 64] at L rows, 1.4 GB at 16K) kept past the layer's teardown by an extra reference and handed
-//! to MLX's buffer cache at the next wide layer's start, so that layer's same arrays take those buffers back instead of
-//! new Metal allocations.
+//! A wide prompt layer's attention projections' large outputs (its attention norm's rows, `wq_b`'s heads, their roped
+//! tail) kept past the layer's teardown by an extra reference and handed to MLX's buffer cache at the next wide layer's
+//! start, so that layer's same arrays take those buffers back instead of new Metal allocations.
 //!
-//! Without it the layer's scope frees them at its end. MLX recycles a freed buffer only while its cache is under the limit, and
-//! at a wide layer's end the cache already holds the routed call's freed transients, so the projections' buffers go back
-//! to Metal and the next layer allocates them anew when it encodes them (~15 ms of host a GB). The attention stage is
-//! host-bound (177 ms of host a layer for 158 ms of GPU), and the encode of `wq_b`'s 1.07 GB output takes 19.2 ms of
-//! host a regular wide layer with the GPU idle 5.1 ms of it.
+//! Without it the layer's scope frees them at its end. MLX recycles a freed buffer only while its cache is under the limit,
+//! and at a wide layer's end the cache already holds the routed call's freed transients, so the projections' buffers go
+//! back to Metal and the next layer pays the host to allocate them anew while the GPU waits.
 //!
 //! So a wide layer with another wide one after it in the pass (`layerEnd`, at its end) takes a reference to each of those
 //! arrays of at least `min_bytes` (one per buffer: `wq_b`'s heads are a view of its output). The next wide layer, at its
 //! start (`release`), lifts MLX's cache limit, frees the references (each buffer goes to the cache, the newest there),
 //! and puts the limit back at once: MLX's next allocation trims the cache to the limit from its oldest buffers, and the
-//! layer's same-shaped arrays (the same shapes every wide layer) take these (MLX hands out a cached buffer within two
-//! pages of the size asked). The same kernels over the same inputs: only which buffer an output lands in moves, so the
-//! same words (a text gate; MLX's cache hands out used buffers already).
+//! layer's same-shaped arrays take these. Only which buffer an output lands in moves, so the words are the same.
 //!
-//! Memory: the kept arrays were alive through the layer's routed call either way (its scope held them until its end), so
-//! from the teardown to the next layer's start they add only to the tail's in-flight buffers, which the routed call's own
-//! encode already held beside them. At the next layer's start the cache is over its limit by their bytes until that
-//! layer's first allocation trims it (the layer's graph build, no allocations, the footprint's low point), and the limit
-//! itself never moves past an instant: no other freed buffer is cached beyond the limit.
-//!
-//! Measured (a1 b1 b2 a2): cold 16K +0.63%, new text +1.12%, the texts the same bytes, the bank rows and the guard's
-//! peak unchanged.
-//! copied_from: mlx-serve src/plugins/deepseek_v41/prompt/transient_keep.zig at 60ae12c3 (imports rewired to the plugin kit).
+//! Memory: the kept arrays were alive through the layer's routed call either way, so they add only to the tail's in-flight
+//! buffers. At the next layer's start the cache is over its limit by their bytes until that layer's first allocation trims
+//! it, the footprint's low point.
+//! copied_from: mlx-serve src/plugins/deepseek_v41/prompt/transient_keep.zig at 60ae12c3 (trimmed).
 
 const std = @import("std");
 const mlx = @import("mlx_serve").mlx;
 
 const A = mlx.mlx_array;
 
-/// The smallest array kept: a fresh allocation of it costs the host ~1 ms (MLX's new Metal buffer, ~15 ms a GB).
+/// The smallest array kept: under it a fresh Metal allocation costs the host little.
 pub const min_bytes: u64 = 64 << 20;
 /// Arrays a layer keeps at most (its attention norm's rows, `wq_b`'s heads, their roped tail).
 pub const max_kept = 4;
@@ -43,7 +33,7 @@ const State = struct {
     kept: [max_kept]A = undefined,
     n_kept: usize = 0,
 };
-pub const shared_state = @import("mlx_serve").util.shared.Shared(State, "dsv41_transient_keep", .{}, @This());
+pub const shared_state = @import("../../cell.zig").Cell(State, .{});
 pub inline fn ps() *State {
     return shared_state.get();
 }

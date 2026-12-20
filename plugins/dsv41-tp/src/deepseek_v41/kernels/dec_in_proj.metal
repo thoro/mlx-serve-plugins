@@ -1,17 +1,15 @@
-//! copied_from: mlx-serve src/plugins/deepseek_v41/kernels/dec_in_proj.metal at 60ae12c3 (imports rewired to the plugin kit).
+//! copied_from: mlx-serve src/plugins/deepseek_v41/kernels/dec_in_proj.metal at 60ae12c3 (trimmed).
 // dec_in_proj: the attention input of R rows of one layer in one launch. A threadgroup of D / 8 threads, a thread 8 positions of K.
 // Threadgroups in order: q_kv rows (mxfp8, RT each), weights_proj and compressor rows (bf16, RT each), one hc mix each.
 // h = rms(collapse(x, cpre), attn_norm) is made in every threadgroup from x (FUSE), else `hin` holds it.
 static_assert(RT == 4, "a threadgroup's rows are the lanes of one float4 of dots");
 constexpr int HC = 4, NMIX = (2 + HC) * HC, NT = D / 8, NSG = NT / 32;
-// NP quads of rows a threadgroup, one after the other (a free axis: a row's dot does not change), so the stream is
-// collapsed once for all of them.
-constexpr int RTP = RT * NP;
-constexpr int NGQ = NQ / RTP, NGW = NW / RTP, NGC = NC / RTP;
+constexpr int NGQ = NQ / RT, NGW = NW / RT, NGC = NC / RT;
 const uint t = thread_position_in_threadgroup.x, lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
 const int tg = threadgroup_position_in_grid.x;
-threadgroup float part[(RT * NP + 2) * R * NSG];
-threadgroup float* const ps = part + RT * NP * R * NSG;
+threadgroup float part[(RT + 2) * R * NSG];
+threadgroup float* const pa = part;
+threadgroup float* const ps = part + RT * R * NSG;
 
 if (tg >= NGQ + NGW + NGC) {
   const int m = tg - (NGQ + NGW + NGC);
@@ -63,8 +61,7 @@ if (tg >= NGQ + NGW + NGC) {
 }
 
 const bool is_q = tg < NGQ, is_w = !is_q && tg < NGQ + NGW;
-const int row00 = (is_q ? tg : (is_w ? tg - NGQ : tg - NGQ - NGW)) * RTP;
-int row0 = row00;
+const int row0 = (is_q ? tg : (is_w ? tg - NGQ : tg - NGQ - NGW)) * RT;
 uint2 wq8[RT];
 uint sc8[RT];
 uint4 wb[RT];
@@ -152,23 +149,6 @@ if (FUSE) {
   }
 }
 
-#pragma clang loop unroll(disable)
-for (int pq = 0; pq < NP; ++pq) {
-row0 = row00 + pq * RT;
-threadgroup float* const pa = part + pq * RT * R * NSG;
-if (pq > 0) {
-  if (is_q) {
-    #pragma unroll
-    for (int i = 0; i < RT; ++i) {
-      wq8[i] = *(const device uint2*)(wq + size_t(row0 + i) * (D / 4) + 2 * t);
-      sc8[i] = uint(wsc[size_t(row0 + i) * (D / 32) + t / 4]);
-    }
-  } else {
-    const device bfloat16_t* wr = is_w ? wp : cw;
-    #pragma unroll
-    for (int i = 0; i < RT; ++i) wb[i] = *(const device uint4*)(wr + size_t(row0 + i) * D + 8 * t);
-  }
-}
 // This thread's dot of each row against its 8 positions; a simdgroup's sums go to threadgroup memory a float4 at a time.
 float dv[RT][R];
 if (is_q) {
@@ -225,5 +205,4 @@ if (t < RT * R) {
   } else {
     comp[r * NC + n] = CT(a);
   }
-}
 }

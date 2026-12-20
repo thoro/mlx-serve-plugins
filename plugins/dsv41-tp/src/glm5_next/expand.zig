@@ -1,5 +1,5 @@
 //! The hyper-connection expand of mlx-serve's GLM-5-Next, which DeepSeek-V4.1's stream runs on.
-//! copied_from: mlx-serve src/plugins/glm5_next/glm5_next.zig at 60ae12c3 (these declarations only).
+//! copied_from: mlx-serve src/plugins/glm5_next/glm5_next.zig at 60ae12c3 (trimmed).
 
 const std = @import("std");
 const kernelSource = @import("../kernel_text.zig").source;
@@ -28,7 +28,6 @@ var expand_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
 /// `post * x + comb^T @ stream`, in f32, back to the stream's dtype: the new stream.
 pub fn expand(s: mlx.mlx_stream, x: mlx.mlx_array, stream: mlx.mlx_array, c: *const Collapsed) !mlx.mlx_array {
-    if (!mlx.streamIsGpu(s)) return expandOps(s, x, stream, c);
     const sh = mlx.getShape(stream);
     const dt = mlx.mlx_array_dtype(stream);
     const kern = expand_kernel orelse blk: {
@@ -64,20 +63,4 @@ pub fn expand(s: mlx.mlx_stream, x: mlx.mlx_array, stream: mlx.mlx_array, c: *co
     errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_vector_array_get(&out, ov, 0));
     return out;
-}
-
-/// `expand` as MLX ops: post * x + comb^T @ stream as f32 multiply-adds (no TF32 matmul),
-/// rounded once to the stream's dtype.
-fn expandOps(s: mlx.mlx_stream, x: mlx.mlx_array, stream: mlx.mlx_array, c: *const Collapsed) !mlx.mlx_array {
-    var sc = Scope.init(std.heap.page_allocator, s);
-    defer sc.deinit();
-    const sh = mlx.getShape(stream);
-    const sf = try sc.astype(stream, .float32);
-    var out = try sc.mul(try sc.reshape(c.post, &.{ sh[0], sh[1], HC, 1 }), try sc.reshape(try sc.astype(x, .float32), &.{ sh[0], sh[1], 1, sh[3] }));
-    for (0..HC) |j| {
-        const jc: c_int = @intCast(j);
-        const comb_j = try sc.reshape(try sc.slice(c.comb, 2, jc, jc + 1), &.{ sh[0], sh[1], HC, 1 });
-        out = try sc.add(out, try sc.mul(comb_j, try sc.slice(sf, 2, jc, jc + 1)));
-    }
-    return sc.out(try sc.astype(out, mlx.mlx_array_dtype(stream)));
 }

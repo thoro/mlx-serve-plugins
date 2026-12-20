@@ -7,6 +7,10 @@
 const std = @import("std");
 const kit = @import("mlx_serve");
 const abi = kit.abi.plugin;
+const mlx = kit.mlx;
+const dsv41 = @import("src/deepseek_v41/deepseek_v41.zig");
+const bill_mod = @import("src/deepseek_v41/bill.zig");
+const shard = @import("src/shard.zig");
 const fixture = @import("src/deepseek_v4/fixture.zig");
 pub const config = @import("config.zig");
 
@@ -24,16 +28,44 @@ pub const table = abi.ModelTable{
     .claims = &config.claims,
     .parse = &config.parse,
     .free_parsed = &config.freeParsed,
-    .bill = &bill,
+    .bill = &bill_mod.bill,
     .load = &load,
     .unload = &unload,
     .forward = &forward,
+    .release_slot = &releaseSlot,
     .cache = &.{ .layout = &layout, .state_bytes = &stateBytes },
     .weights = &.{ .keep_key = &keepNone, .resident_bytes = &residentBytes },
     .dist = &.{ .plan = &distPlan, .serve = &distServe, .supports_tensor = &supportsTensor, .supports_pipeline = &noPipeline },
 };
 
 const Verdict = abi.Verdict;
+const A = mlx.mlx_array;
+const gpa = std.heap.c_allocator;
+
+const Model = struct {
+    cfg: config.Config,
+    weights: kit.weights.resident.Weights,
+    mdl: *dsv41.Dsv41Model,
+    s: mlx.mlx_stream,
+};
+
+/// The host's collectives for this load: the copied model's sum and gather hooks reach them here.
+var dist: abi.DistOps = undefined;
+
+fn collective(comptime which: enum { sum, gather }) *const fn (A) anyerror!A {
+    return &struct {
+        fn call(x: A) anyerror!A {
+            const f = if (which == .sum) dist.all_sum else dist.all_gather;
+            var out: abi.Array = .{};
+            const v = f(dist.ctx, .{ .ctx = x.ctx }, &out);
+            if (!v.isOk()) {
+                std.log.err("dsv41-tp: the tensor {t} failed: {s}", .{ which, v.why.slice() });
+                return error.Dsv41TpCollective;
+            }
+            return .{ .ctx = out.ctx };
+        }
+    }.call;
+}
 
 fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
     const d = ctx.distOps() orelse {
@@ -44,27 +76,105 @@ fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
         out.* = Verdict.refuse(.unsupported, "dsv41-tp: serves a two-Mac tensor pair only; this tensor group is not two ranks");
         return null;
     }
-    out.* = no_model;
-    return null;
+    dist = d.*;
+    const s: mlx.mlx_stream = .{ .ctx = ctx.stream.ctx };
+    return loadModel(ctx, s, d.rank) catch |e| {
+        std.log.err("dsv41-tp: load failed: {t}", .{e});
+        out.* = switch (@as(anyerror, e)) {
+            error.OutOfMemory => Verdict.refuse(.failed, "dsv41-tp: out of memory"),
+            else => Verdict.named(.failed, @errorName(e)),
+        };
+        return null;
+    };
 }
 
-const no_model = Verdict.refuse(.unsupported, "dsv41-tp: this build has no model yet");
-
-fn bill(_: *const abi.Parsed, _: *const abi.Shape, _: *abi.Bill) callconv(.c) void {}
-
-fn unload(_: *anyopaque) callconv(.c) void {}
-
-fn forward(_: *anyopaque, _: *const abi.Forward, _: *abi.ForwardOut) callconv(.c) Verdict {
-    return no_model;
+fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream, rank: u32) !*Model {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const dir = ctx.model_dir.slice();
+    const m = try gpa.create(Model);
+    errdefer gpa.destroy(m);
+    m.cfg = config.of(ctx.parsed).*;
+    m.s = s;
+    m.weights = try dsv41.loadPack(io, gpa, dir);
+    errdefer m.weights.deinit();
+    const sh: kit.weights.shard.Shard = .{ .rank = rank, .size = 2 };
+    try shard.shardExperts(&m.weights, sh);
+    dsv41.clusterHooks().tp_sum = collective(.sum);
+    dsv41.clusterHooks().tp_gather = collective(.gather);
+    errdefer dsv41.clusterHooks().* = .{};
+    m.mdl = try dsv41.init(gpa, &m.cfg, &m.weights, s, .{ .tp = sh, .pack_dir = dir });
+    return m;
 }
 
-fn stateBytes(_: *anyopaque) callconv(.c) u64 {
-    return 0;
+fn unload(mp: *anyopaque) callconv(.c) void {
+    const m: *Model = @ptrCast(@alignCast(mp));
+    m.mdl.deinit();
+    m.weights.deinit();
+    dsv41.clusterHooks().* = .{};
+    gpa.destroy(m);
 }
 
-fn residentBytes(_: *const abi.Parsed, _: abi.Str, _: abi.Str, shards: u64, out: *u64) callconv(.c) Verdict {
-    out.* = shards;
+/// One forward on the module's one state, the same on both ranks: the host hands each rank the same ids, position
+/// and logits mode. A prompt comes whole (`Caps.whole_prompt_prefill`).
+fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) Verdict {
+    const m: *Model = @ptrCast(@alignCast(mp));
+    if (f.mode == .batched_rows or f.slots.len > 1 or f.rows == 0) return Verdict.refuse(.unsupported, "dsv41-tp: one slot's rows at a time");
+    if (f.capture_layers.len > 0) return Verdict.refuse(.unsupported, "dsv41-tp: no layer capture");
+    const ids = f.tokens.slice();
+    if (ids.len != f.rows) return Verdict.refuse(.unsupported, "dsv41-tp: the tensor route hands the ids on the host");
+    const pos: usize = if (f.positions.len > 0) f.positions.slice()[0] else 0;
+    if (pos != 0 and (m.mdl.dec_state == null or m.mdl.dec_state.?.n != pos)) return Verdict.refuse(.failed, "dsv41-tp: the position does not follow the model's state");
+    for (ids) |t| if (t >= m.cfg.vocab_size) return Verdict.refuse(.failed, "dsv41-tp: token id past the vocabulary");
+    const progress = if (f.size >= @offsetOf(abi.Forward, "progress") + @sizeOf(?*u64)) f.progress else null;
+    const logits = run(m, ids, pos, f.logits, progress) catch |e| {
+        std.log.err("dsv41-tp: the forward failed: {t}", .{e});
+        return Verdict.named(.failed, @errorName(e));
+    };
+    if (f.logits == .none) {
+        if (logits.ctx != null) _ = mlx.mlx_array_free(logits);
+    } else out.logits = .{ .ctx = logits.ctx };
     return .ok;
+}
+
+/// A fresh prompt runs as the server's own pair runs it: every id but the last in chunks, the last as a step of its own.
+fn run(m: *Model, ids: []const u32, pos: usize, want: abi.Logits, progress: ?*u64) !A {
+    const mdl = m.mdl;
+    var at: usize = 0;
+    if (pos == 0) {
+        try dsv41.reset(mdl, gpa);
+        if (want != .all_rows) {
+            try dsv41.armPrompt(mdl, ids);
+            const prefix = ids.len - 1;
+            while (at < prefix) {
+                const end = dsv41.chunkEnd(mdl, at, prefix);
+                try dsv41.extendPrompt(mdl, gpa, ids[at..end], ids.len - end);
+                at = end;
+                if (progress) |p| @atomicStore(u64, p, at, .monotonic);
+            }
+        }
+    }
+    const logits = try (if (want == .all_rows) dsv41.extendAll(mdl, gpa, ids) else dsv41.extendLast(mdl, gpa, ids[at..]));
+    if (progress) |p| @atomicStore(u64, p, ids.len, .monotonic);
+    if (want == .none) {
+        // Both ranks finish the step's collectives here: the host evaluates nothing it was not handed.
+        defer if (logits.ctx != null) {
+            _ = mlx.mlx_array_free(logits);
+        };
+        if (logits.ctx != null) try mlx.check(mlx.mlx_array_eval(logits));
+        return .{ .ctx = null };
+    }
+    defer _ = mlx.mlx_array_free(logits);
+    var o = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(o);
+    try mlx.check(mlx.mlx_reshape(&o, logits, &[_]c_int{ -1, @intCast(mdl.vocab) }, 2, m.s));
+    return o;
+}
+
+fn releaseSlot(mp: *anyopaque, slot: u32) callconv(.c) void {
+    _ = slot;
+    const m: *Model = @ptrCast(@alignCast(mp));
+    if (m.mdl.dec_state) |*st| st.deinit();
+    m.mdl.dec_state = null;
 }
 
 /// A KV source grows its compressed rows; a compressed layer that is not one reads the last source at or above it;
@@ -86,9 +196,20 @@ fn layout(p: *const abi.Parsed, span: ?*const abi.LayerSpan, out: [*]abi.LayerCa
     return n;
 }
 
+fn stateBytes(mp: *anyopaque) callconv(.c) u64 {
+    const m: *Model = @ptrCast(@alignCast(mp));
+    return if (m.mdl.dec_state) |*st| dsv41.stateBytes(st) else 0;
+}
+
 /// The plugin reads its own weights (`dsv41.loadPack`) and cuts its half itself, so the engine keeps none.
 fn keepNone(_: *const abi.Parsed, _: abi.Str) callconv(.c) bool {
     return false;
+}
+
+fn residentBytes(p: *const abi.Parsed, model_dir: abi.Str, settings_json: abi.Str, shards: u64, out: *u64) callconv(.c) Verdict {
+    _ = settings_json;
+    out.* = dsv41.residentDiskBytes(gpa, model_dir.slice(), config.of(p), shards) catch |e| return Verdict.named(.failed, @errorName(e));
+    return .ok;
 }
 
 fn distPlan(_: *const abi.Parsed, _: u32, _: [*]abi.LayerSpan, _: u32) callconv(.c) u32 {
@@ -124,6 +245,7 @@ pub fn conformanceFixture(a: std.mem.Allocator) !kit.sdk.fixture.Fixture {
 // ── tests ──
 
 const testing = std.testing;
+const pair_test = @import("src/pair_test.zig");
 
 fn noCollective(_: ?*anyopaque, _: abi.Array, _: *abi.Array) callconv(.c) Verdict {
     return Verdict.refuse(.failed, "no collective in a test");
@@ -164,7 +286,36 @@ test "dsv41-tp: a pack splits across exactly two ranks and never by layers" {
     try testing.expect(!d.supportsPipeline(&p, 2));
 }
 
+test "dsv41-tp: each rank keeps its half of a cut tensor and all of a whole one" {
+    const vals = [_]f32{ 0, 1, 2, 3, 4, 5, 6, 7 };
+    for ([_]u32{ 0, 1 }) |rank| {
+        var w = kit.weights.resident.Weights.init(testing.allocator);
+        defer w.deinit();
+        try w.put("layers.0.attn.wq_b.weight", mlx.mlx_array_new_data(&vals, &[_]c_int{ 4, 2 }, 2, .float32));
+        try w.put("layers.0.ffn.experts.w2.weight", mlx.mlx_array_new_data(&vals, &[_]c_int{ 1, 2, 4 }, 3, .float32));
+        try w.put("layers.0.ffn.gate.weight", mlx.mlx_array_new_data(&vals, &[_]c_int{ 2, 4 }, 2, .float32));
+        try shard.shardExperts(&w, .{ .rank = rank, .size = 2 });
+        const want = [_][3][]const f32{
+            .{ &.{ 0, 1, 2, 3 }, &.{ 0, 1, 4, 5 }, &vals },
+            .{ &.{ 4, 5, 6, 7 }, &.{ 2, 3, 6, 7 }, &vals },
+        };
+        for ([_][]const u8{ "layers.0.attn.wq_b.weight", "layers.0.ffn.experts.w2.weight", "layers.0.ffn.gate.weight" }, want[rank]) |name, exp| {
+            const a = w.get(name).?;
+            try mlx.check(mlx.mlx_array_eval(a));
+            try testing.expectEqualSlices(f32, exp, (mlx.mlx_array_data_float32(a) orelse return error.NoData)[0..exp.len]);
+        }
+    }
+}
+
+test "dsv41-tp: both ranks of a pair end a prompt and the steps after it on the same logits" {
+    try pair_test.run(Model, loadModel, unload, run, &dist, conformanceFixture, config);
+}
+
 test {
     _ = config;
-    _ = @import("src/deepseek_v41/engram.zig");
+    _ = @import("src/deepseek_v41/prompt/seq_split.zig");
+    _ = @import("src/wide_tail.zig");
+    _ = @import("src/deepseek_v41/prompt/hc_tiles.zig");
+    _ = @import("src/deepseek_v41/prompt/dense_tiles.zig");
+    _ = @import("src/deepseek_v41/prompt/woa_bands.zig");
 }

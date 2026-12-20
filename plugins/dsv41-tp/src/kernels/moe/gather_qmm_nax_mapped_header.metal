@@ -1,4 +1,4 @@
-//! copied_from: mlx-serve src/kernels/moe/gather_qmm_nax_mapped_header.metal at 60ae12c3 (imports rewired to the plugin kit).
+//! copied_from: mlx-serve src/kernels/moe/gather_qmm_nax_mapped_header.metal at 60ae12c3 (trimmed).
 // SPDX-License-Identifier: Apache-2.0
 // Ported from oMLX (jundot/omlx) omlx/patches/m5_gather_qmm_nax.py @ d6b2b92.
 namespace omlx_gqmm {
@@ -35,14 +35,6 @@ METAL_FUNC void sub_step_map(
   NAXTile<WT, kTN, kTK> Btile;
   if constexpr (FULL) {
     NAXTile<T, kTM, kTK> Atile;
-#ifdef MSV_NAX_MEMFED
-    static_assert(kTN == 2 && kTK == 2, "one 16 x 32 x 32 call a row fragment");
-    load_a_map<T, kTM>(Atile, xk, a_off, 0);
-    STEEL_PRAGMA_UNROLL
-    for (short mm = 0; mm < kTM; mm++) {
-      mma_half<T, WT, BKP>(Dtile.frag_at(mm, 0), Dtile.frag_at(mm, 1), Atile.frag_at(mm, 0), Atile.frag_at(mm, 1), ws);
-    }
-#else
 
     volatile int compiler_barrier;
 
@@ -57,7 +49,6 @@ METAL_FUNC void sub_step_map(
         metal::bool_constant<true>{});
 
     (void)compiler_barrier;
-#endif
   } else {
     const short2 sc = BaseNAXFrag::get_coord();
     Btile.template load<WT, BKP, 1>(ws);
@@ -66,9 +57,6 @@ METAL_FUNC void sub_step_map(
       if (mm * 16 < sgp_sm) {
         NAXTile<T, 1, kTK> Arow;
         load_a_map<T, 1>(Arow, xk, a_off, mm);
-#if MSV_NAX_FRINGE == 2
-        if (sgp_sm < 16) Arow.clear();
-#elif !defined(MSV_NAX_FRINGE)
         STEEL_PRAGMA_UNROLL
         for (short h = 0; h < 2; h++) {
           if (mm * 16 + h * 8 + sc.y >= sgp_sm) {
@@ -81,16 +69,8 @@ METAL_FUNC void sub_step_map(
             }
           }
         }
-#endif
         STEEL_PRAGMA_UNROLL
         for (short nn = 0; nn < kTN; nn += 2) {
-#if defined(MSV_NAX_MEMFED)
-          mma_half<T, WT, BKP>(Dtile.frag_at(mm, nn), Dtile.frag_at(mm, nn + 1), Arow.frag_at(0, 0), Arow.frag_at(0, 1), ws);
-#elif defined(MSV_NAX_K32)
-          BaseNAXFrag::mma2(
-              Dtile.frag_at(mm, nn), Dtile.frag_at(mm, nn + 1), Arow.frag_at(0, 0), Arow.frag_at(0, 1),
-              Btile.frag_at(nn, 0), Btile.frag_at(nn + 1, 0), Btile.frag_at(nn, 1), Btile.frag_at(nn + 1, 1));
-#else
           STEEL_PRAGMA_UNROLL
           for (short kk = 0; kk < kTK; kk++) {
             BaseNAXFrag::mma(
@@ -102,7 +82,6 @@ METAL_FUNC void sub_step_map(
                 Btile.frag_at(nn + 1, kk),
                 metal::bool_constant<true>{});
           }
-#endif
         }
       }
     }
@@ -225,15 +204,10 @@ METAL_FUNC void gather_mapped_seg(
   // whole once each holds a row.
   dispatch_bool((MAP && WHOLE) ? sgp_sm > 16 : sgp_sm == kSM, [&](auto kAlignedM) {
     for (int k = 0; k < K_it; k++) {
-#ifdef MSV_NAX_FRINGE
-      if (loads && row_live) loader.fetch(k);
-#endif
       threadgroup_barrier(mem_flags::mem_threadgroup);
       if (loads) {
         if (row_live) {
-#ifndef MSV_NAX_FRINGE
           loader.fetch(k);
-#endif
           loader.store(Ws);
         } else {
           loader.zero(Ws);
@@ -301,8 +275,7 @@ METAL_FUNC void gather_mapped_seg(
   });
 }
 
-// DEPTH 2: `gather_db`'s two loaders (`gather_db_depth2`); DEPTH 3: one buffer (`gather_db_single`). The same MMAs.
-template <typename T, typename Q, typename G, int EPI = 0, bool MAP = false, int ESC = 0, bool WEIGHTED = false, bool F32ACT = false, int DEPTH = 1>
+template <typename T, typename Q, typename G, int EPI = 0, bool MAP = false, int ESC = 0, bool WEIGHTED = false, bool F32ACT = false>
 METAL_FUNC void gather_mapped_db(
     const device T* x,
     const device uint32_t* rmap,
@@ -375,11 +348,6 @@ METAL_FUNC void gather_mapped_db(
   NAXTile<float, kTM, kTN> D;
   D.clear();
 
-  if constexpr (DEPTH == 3) {
-    gather_db_single<T, Q, G>(loader, loads, K_it, Ws, wsg, xs, x_off, m_frags, D);
-  } else if constexpr (DEPTH == 2) {
-    gather_db_depth2<T, Q, G>(loader, loads, K_it, Ws, wsg, xs, x_off, m_frags, D);
-  } else {
   if (loads) {
     loader.fetch(0);
     loader.store(Ws);
@@ -411,14 +379,6 @@ METAL_FUNC void gather_mapped_db(
               Atile.frag_at(0, 1)[h * 4 + c] = a1[c];
             }
           }
-#ifdef MSV_NAX_K32
-          STEEL_PRAGMA_UNROLL
-          for (short j = 0; j < kTN; j += 2) {
-            BaseNAXFrag::mma2(
-                D.frag_at(i, j), D.frag_at(i, j + 1), Atile.frag_at(0, 0), Atile.frag_at(0, 1),
-                Btile.frag_at(j, 0), Btile.frag_at(j + 1, 0), Btile.frag_at(j, 1), Btile.frag_at(j + 1, 1));
-          }
-#else
           STEEL_PRAGMA_UNROLL
           for (short kk = 0; kk < 2; kk++) {
             STEEL_PRAGMA_UNROLL
@@ -433,7 +393,6 @@ METAL_FUNC void gather_mapped_db(
                   metal::bool_constant<true>{});
             }
           }
-#endif
         }
       }
     }
@@ -442,7 +401,7 @@ METAL_FUNC void gather_mapped_db(
     }
     threadgroup_barrier(mem_flags::mem_threadgroup);
   }
-  }
+  
 
   if constexpr (kPair) {
     if (rows > 0) {

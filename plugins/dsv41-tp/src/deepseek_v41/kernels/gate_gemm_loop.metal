@@ -1,4 +1,4 @@
-//! copied_from: mlx-serve src/plugins/deepseek_v41/kernels/gate_gemm_loop.metal at 60ae12c3 (imports rewired to the plugin kit).
+//! copied_from: mlx-serve src/plugins/deepseek_v41/kernels/gate_gemm_loop.metal at 60ae12c3 (trimmed).
 // MLX steel's gemm_loop (mlx/backend/metal/kernels/steel/gemm/gemm_nax.h, MLX 0.32.3; turboexl3's pg2 copy,
 // kernels/pg2/gemm_loop.metal) verbatim but for its name (f3_gemm_loop) and A's and B's memory types (TA, TB): the A and
 // B tiles in the MMA's type T, each element static_cast to T as it loads (NAXFrag::load), SK 32, the 16 x 32 x 16 MMA,
@@ -30,14 +30,8 @@ METAL_FUNC void f3_mma_mem(thread F& c0, thread F& c1, const device TA* a, const
   STEEL_PRAGMA_UNROLL
   for (short i = 0; i < 8; i++) { c[i] = c0[i]; c[8 + i] = c1[i]; }
   op.run(a0, b0, c);
-#if DSV41_GEMM_MEMFED == 2
-  // A test's planted control: the destination's halves swapped.
-  STEEL_PRAGMA_UNROLL
-  for (short i = 0; i < 8; i++) { c1[i] = c[i]; c0[i] = c[8 + i]; }
-#else
   STEEL_PRAGMA_UNROLL
   for (short i = 0; i < 8; i++) { c0[i] = c[i]; c1[i] = c[8 + i]; }
-#endif
 }
 #endif
 
@@ -91,20 +85,6 @@ auto f3_gemm_loop(
 
     STEEL_PRAGMA_NO_UNROLL
     for (int kk1 = 0; kk1 < BK; kk1 += SK) {
-#ifdef DSV41_GEMM_MEMFED
-      // Full tiles of operands already in the MMA's type: no fragment is loaded.
-      if constexpr (kAlignedM && kAlignedN && !transpose_a && transpose_b && SK == 32 && TN % 2 == 0 &&
-                    f3_same<TA, T>::value && f3_same<TB, T>::value) {
-        STEEL_PRAGMA_UNROLL
-        for (short m = 0; m < TM; m++) {
-          STEEL_PRAGMA_UNROLL
-          for (short n = 0; n < TN; n += 2) {
-            f3_mma_mem(Dtile.frag_at(m, n), Dtile.frag_at(m, n + 1), A + kk1 + m * 16 * lda, lda, B + kk1 + n * 16 * ldb, ldb);
-          }
-        }
-        continue;
-      }
-#endif
 #ifdef DSV41_ROUTER_MEM16
       // The router (bf16 rows by f16 weights) and the compressor (bf16 by bf16) straight into the unit, at the 16-bit
       // operands' rate. Both are whole floats of the f32 calls' operands, so each product is exact either way and the

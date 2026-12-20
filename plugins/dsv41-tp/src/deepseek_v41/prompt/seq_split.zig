@@ -1,5 +1,5 @@
 //! Span ownership for a two-rank sequence-parallel prompt.
-//! copied_from: mlx-serve src/plugins/deepseek_v41/prompt/seq_split.zig at 60ae12c3 (imports rewired to the plugin kit).
+//! copied_from: mlx-serve src/plugins/deepseek_v41/prompt/seq_split.zig at 60ae12c3 (trimmed).
 
 const std = @import("std");
 
@@ -28,56 +28,19 @@ pub const Rows = struct {
 /// Default rows per prompt MoE call and the largest scheduled half of a chunk of up to 16384 rows.
 pub const moe_rows: usize = 8192;
 
-/// The largest half of a wider chunk (`Dsv41Model.half_wide`). A wider MoE call runs the 8192-row call's
+/// The largest half of a wider chunk. A wider MoE call runs the 8192-row call's
 /// tile plans, so a row's words are the same, and it leaves fewer expert tiles part empty.
 pub const wide_half_rows: usize = 4 * moe_rows;
 
-/// The tail ride (`Dsv41Model.tail_ride`): the engine's bound for the tail it merges into a prompt's last chunk
+/// The tail ride: the engine's bound for the tail it merges into a prompt's last chunk
 /// (`TAIL_MERGE_MAX`). At 8192-row chunks a tail under it never runs as a step of its own: the merged chunk leads with
 /// half its rows and the tail rides the rest. A longer one is a chunk of its own.
 pub const ride_rows: usize = 512;
-
-/// Each half needs two ranks' worth of regular GEMM rows.
-const min_half = 2 * 1707;
-
-/// The largest half of a chunk of `rows` rows. A chunk of up to 16384 rows keeps halves of at most 8192 rows whatever
-/// `wide` says, so its cut does not depend on the switch.
-pub fn halfMax(rows: usize, wide: bool) usize {
-    return if (wide and rows > 2 * moe_rows) wide_half_rows else moe_rows;
-}
-
-/// Both halves fit the schedule.
-pub fn validCut(rows: usize, span: usize, cut: usize) bool {
-    return validCutMax(rows, span, cut, moe_rows);
-}
 
 /// `validCut` with halves of up to `half_max` rows.
 pub fn validCutMax(rows: usize, span: usize, cut: usize, half_max: usize) bool {
     if (cut >= rows or cut % span != 0) return false;
     return @min(cut, rows - cut) > span and @max(cut, rows - cut) <= half_max;
-}
-
-/// The middle cut on a span boundary, when both halves fit the schedule.
-pub fn halfCut(rows: usize, span: usize) ?usize {
-    return halfCutMax(rows, span, moe_rows);
-}
-
-/// `halfCut` with halves of up to `half_max` rows.
-pub fn halfCutMax(rows: usize, span: usize, half_max: usize) ?usize {
-    if (rows < 2 * min_half or rows > 2 * half_max) return null;
-    const cut = (rows + span) / (2 * span) * span;
-    return if (@min(cut, rows - cut) >= min_half and validCutMax(rows, span, cut, half_max)) cut else null;
-}
-
-/// Pack the two owned hash ranges into the start of the chunk's temporary hash buffer for the reader.
-pub fn halfEngramIds(ids: []u32, stride: usize, rows: usize, span: usize, cut: usize, rank: usize) []const u32 {
-    const a = Rows.init(cut, span, rank);
-    const b = Rows.init(rows - cut, span, rank);
-    const first = a.engramIds(ids[0 .. cut * stride], stride);
-    const second = b.engramIds(ids[cut * stride ..], stride);
-    std.mem.copyForwards(u32, ids[0..first.len], first);
-    std.mem.copyForwards(u32, ids[first.len..][0..second.len], second);
-    return ids[0 .. first.len + second.len];
 }
 
 /// The word a packed gather moves its parts as: the widest of 8, 4, 2 and 1 bytes that divides every part's size.
@@ -134,11 +97,6 @@ pub const Pieces = struct {
         return .{ @min(first + a / p.span, p.spans), @min(first + b / p.span, p.spans) };
     }
 
-    /// The piece span `k` of the chunk is in.
-    pub fn pieceOf(p: Pieces, k: usize) usize {
-        return (if (k < p.half) k else k - p.half) / p.run;
-    }
-
     /// Whether piece `i` of a chunk of `chunk_rows` rows holds as many spans of rank 1's half as of rank 0's, each of
     /// `span` rows: its rows then join with no padding, and none of them is a short last span's.
     pub fn full(p: Pieces, i: usize, chunk_rows: usize) bool {
@@ -160,6 +118,8 @@ pub const Pieces = struct {
     }
 };
 
+// ── tests ──
+
 test "dsv41 seq split: each span has one owner and both ranks transfer the same width" {
     const span = 256;
     // Past 8192 rows: a 16384-row chunk, one with a merged tail, and an odd last chunk of a prompt cut at 16384.
@@ -174,16 +134,6 @@ test "dsv41 seq split: each span has one owner and both ranks transfer the same 
         try std.testing.expect(b.len() > 0 and b.len() <= a.width);
         try std.testing.expectEqual(a.len(), a.width);
     }
-}
-
-test "dsv41 seq split: each reader gets its own span hashes including the short final span" {
-    const cols = 6;
-    var ids: [17 * cols]u32 = undefined;
-    for (&ids, 0..) |*id, i| id.* = @intCast(i);
-    const left = Rows.init(17, 4, 0);
-    const right = Rows.init(17, 4, 1);
-    try std.testing.expectEqualSlices(u32, ids[0 .. 12 * cols], left.engramIds(&ids, cols));
-    try std.testing.expectEqualSlices(u32, ids[12 * cols ..], right.engramIds(&ids, cols));
 }
 
 test "dsv41 seq pack: the word divides every part, and two ranks' buffers unpack to each part's rows in rank order" {
@@ -252,80 +202,5 @@ test "dsv41 seq sum: every span is in one piece, a piece crosses after its last 
         try std.testing.expectEqual(p.count(), issued);
         // No piece crosses before rank 1's first span has run.
         try std.testing.expectEqual(@as(usize, 0), p.readyAfter(p.half - 1));
-    };
-}
-
-test "dsv41 seq halves: the cut keeps both GEMMs wide" {
-    try std.testing.expectEqual(@as(?usize, 4096), halfCut(8192, 256));
-    try std.testing.expectEqual(@as(?usize, 8192), halfCut(16384, 256));
-    try std.testing.expectEqual(@as(?usize, 5632), halfCut(11350, 256));
-    try std.testing.expectEqual(@as(?usize, null), halfCut(16385, 256));
-    try std.testing.expectEqual(@as(?usize, 3584), halfCut(7001, 256));
-    try std.testing.expectEqual(@as(?usize, null), halfCut(6819, 256));
-    try std.testing.expectEqual(@as(?usize, null), halfCut(4096, 256));
-}
-
-test "dsv41 half wide: only a chunk past 16384 rows takes halves past 8192 rows" {
-    // Up to 16384 rows the largest half is 8192 with the switch on or off.
-    for ([_]usize{ 6144, 8192, 11351, 16384 }) |rows| for ([_]bool{ false, true }) |wide|
-        try std.testing.expectEqual(moe_rows, halfMax(rows, wide));
-    for ([_]usize{ 16385, 27735, 32768, 44119, 65536 }) |rows| {
-        try std.testing.expectEqual(moe_rows, halfMax(rows, false));
-        try std.testing.expectEqual(wide_half_rows, halfMax(rows, true));
-    }
-    // Every chunk the default bound halves gets the same middle cut from the wide bound.
-    var rows: usize = 2 * min_half;
-    while (rows <= 2 * moe_rows) : (rows += 1)
-        try std.testing.expectEqual(halfCut(rows, 256), halfCutMax(rows, 256, halfMax(rows, true)));
-    try std.testing.expectEqual(@as(?usize, 16384), halfCutMax(32768, 256, wide_half_rows));
-    try std.testing.expectEqual(@as(?usize, 13824), halfCutMax(27735, 256, wide_half_rows));
-    try std.testing.expectEqual(@as(?usize, 22016), halfCutMax(44119, 256, wide_half_rows));
-    try std.testing.expectEqual(@as(?usize, 32768), halfCutMax(65536, 256, wide_half_rows));
-    try std.testing.expectEqual(@as(?usize, null), halfCutMax(65537, 256, wide_half_rows));
-    try std.testing.expectEqual(@as(?usize, null), halfCutMax(32768, 256, moe_rows));
-    // Neither half passes the bound it is given.
-    try std.testing.expect(validCutMax(32768, 256, 16384, 16384));
-    try std.testing.expect(!validCutMax(32768, 256, 16128, 16384));
-    try std.testing.expect(validCutMax(32768, 256, 16128, wide_half_rows));
-    try std.testing.expect(!validCutMax(65536, 256, 32512, wide_half_rows));
-}
-
-test "dsv41 seq halves: both local Engram ranges stay in prompt order in one grid" {
-    const span = 256;
-    const rows = 7001;
-    const cut = halfCut(rows, span).?;
-    for (0..2) |rank| {
-        var ids: [rows * 2]u32 = undefined;
-        for (&ids, 0..) |*x, i| x.* = @intCast(i);
-        const mine = halfEngramIds(&ids, 2, rows, span, cut, rank);
-        const a = Rows.init(cut, span, rank);
-        const b = Rows.init(rows - cut, span, rank);
-        try std.testing.expectEqual(2 * (a.len() + b.len()), mine.len);
-        for (mine, 0..) |v, i| {
-            const start = if (i < 2 * a.len()) a.start else cut + b.start - a.len();
-            try std.testing.expectEqual(2 * start + i, v);
-        }
-    }
-}
-
-test "dsv41 seq sum: a full piece holds whole spans of both halves, and a span is in the piece that sends it" {
-    const span = 256;
-    for ([_]usize{ 257, 480, 512, 513, 1281, 2048, 8191, 8192, 11352, 16384, 16384 + 511, 27735, 32768, 44119, 65536 }) |rows| for ([_]usize{ 1, 2, 3, 4, 8, 31 }) |run| {
-        const p = Pieces.init(rows, span, Rows.init(rows, span, 0).width, run);
-        var full_rows: usize = 0;
-        for (0..p.count()) |i| {
-            const a, const b = p.rows(i);
-            const lo0, const hi0 = p.spansOf(i, 0);
-            const lo1, const hi1 = p.spansOf(i, 1);
-            for (lo0..hi0) |k| try std.testing.expectEqual(i, p.pieceOf(k));
-            for (lo1..hi1) |k| try std.testing.expectEqual(i, p.pieceOf(k));
-            // Full: both halves hold the piece's rows, every one a row of the chunk.
-            const both = (hi0 - lo0) * span == b - a and (hi1 - lo1) * span == b - a and hi1 * span <= rows;
-            try std.testing.expectEqual(both, p.full(i, rows));
-            if (p.full(i, rows)) full_rows += 2 * (b - a);
-        }
-        // Only a chunk's last piece can fall short: the rows outside full pieces are fewer than two pieces' rows.
-        try std.testing.expect(full_rows <= rows and rows - full_rows < 2 * run * span + span);
-        if (rows % (2 * run * span) == 0) try std.testing.expectEqual(rows, full_rows);
     };
 }

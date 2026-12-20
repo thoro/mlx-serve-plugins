@@ -1,4 +1,4 @@
-//! copied_from: mlx-serve src/plugins/deepseek_v41/kernels/dec_wo_a.metal at 60ae12c3 (imports rewired to the plugin kit).
+//! copied_from: mlx-serve src/plugins/deepseek_v41/kernels/dec_wo_a.metal at 60ae12c3 (trimmed).
 // dec_wo_a: the split merge, the inverse rope and the grouped mxfp8 wo_a in one dispatch. A threadgroup owns NT
 // outputs of one wo_a group and ONE head of its HPG: it merges that head's splits (the sink, the inverse rope) into
 // threadgroup memory, contracts its rows' 512 weights against every row's head and publishes the partial sums; the last
@@ -15,7 +15,6 @@ const uint row0 = uint(g) * OL + uint(tile * NT) + sg * NR;
 
 threadgroup float4 xs[NAX ? R * PITCH / 8 : R * D4];
 threadgroup float coef[R * (S + 1)];
-if (CUT == 1) return;
 
 if constexpr (NAX) {
   const short qid = short(lane >> 2);
@@ -119,7 +118,6 @@ if constexpr (NAX) {
   // Past three rows the heads go through registers two rows at a time and the weights decode again per pass: four rows
   // at once leave a pipeline M1/M2 cap below this threadgroup.
   constexpr int MB = R <= 3 ? R : 2;
-  if (CUT == 2) return;
   // NP weight passes of NSG * NR outputs each: the head is merged once for all of them.
   #pragma clang loop unroll(disable)
   for (int ps = 0; ps < NP; ++ps) {
@@ -148,8 +146,6 @@ if constexpr (NAX) {
   }
   }
 }
-
-if (CUT == 3) return;
 // Partials cross threadgroups through L2: plain loads can hit another core's stale L1.
 metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, metal::thread_scope_device);
 threadgroup_barrier(metal::mem_flags::mem_device);

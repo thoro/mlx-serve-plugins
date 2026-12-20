@@ -1,4 +1,4 @@
-//! copied_from: mlx-serve src/plugins/deepseek_v41/kernels/dec_attn.metal at 60ae12c3 (imports rewired to the plugin kit).
+//! copied_from: mlx-serve src/plugins/deepseek_v41/kernels/dec_attn.metal at 60ae12c3 (trimmed).
 // dec_attn: decode attention partials on the tensor units. A threadgroup is one query row, one split and 16 heads: the
 // split's keys are the row's window slots, then its picks, cut into S runs of at most BK. Simdgroup j < 4 scores key
 // quarter j; each of the PSG simdgroups then owns 512 / PSG dims of P V (a dim's sum over the key blocks is the same
@@ -11,7 +11,6 @@ constexpr int RING = 1 << 24;
 constexpr int NPQ = 16 / PSG;
 
 const int p0 = meta[0], nc = meta[1], window = meta[2], cap = meta[3];
-if (CUT == 1) return;
 const int qi = int(threadgroup_position_in_grid.y);
 const int sp = int(threadgroup_position_in_grid.z);
 const int head0 = int(threadgroup_position_in_grid.x) * 16;
@@ -118,7 +117,6 @@ if (int(sg) * 32 < tile_keys) {
   }
 }
 const bool scorer = sg < 4u;
-if (CUT == 2) return;
 bool ok[2][4];
 for (short tn = 0; tn < 2; ++tn)
   for (short j = 0; j < 4; ++j) ok[tn][j] = scorer && sel[sg * 32 + tn * 16 + fn + j] >= 0;
@@ -170,8 +168,6 @@ if (row_writer && scorer) {
   red_sum[sg][fm + 8] = rs[1];
 }
 threadgroup_barrier(metal::mem_flags::mem_threadgroup);
-
-if (CUT == 3) return;
 // ---- O = P V for this simdgroup's dims over the whole tile
 const int n_ks = (tile_keys + 15) / 16;
 for (short ks = 0; ks < n_ks; ++ks) {
@@ -205,8 +201,6 @@ for (short ks = 0; ks < n_ks; ++ks) {
     }
   }
 }
-
-if (CUT == 4) return;
 for (short i = 0; i < 2; ++i) {
   const int r = fm + i * 8;
   const size_t at = (size_t(qi) * H + head0 + r) * S + sp;

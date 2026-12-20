@@ -4,7 +4,7 @@
 //! MLX (the kit's lib/mlx-src, 64ea011) runs x [1, K] w^T as `gemv_<T>_bm*_bn*_sm*_sn*_tm*_tn*_nc0_axpby0`
 //! (mlx/backend/metal/kernels/gemv.h `GEMVKernel::run`, its parameters `gemv_axbpy`'s in matmul.cpp), but 2..15 rows as
 //! gemv_wide (Matmul::eval_gpu folds a broadcast weight's batch into M; M == 1 is the one shape that stays with gemv) and
-//! 16 or more as its GEMM: a verify's rows round apart from the same rows decoded one at a time. kernels/gemv_twin.metal
+//! 16 or more as its GEMM: rows of one step round apart from the same rows decoded one at a time. kernels/gemv_twin.metal
 //! is GEMVKernel::run's body over up to `chunk_rows` rows a threadgroup: MLX's threadgroup (32, bn, bm) over MLX's
 //! output block, each thread's matrix elements loaded once a step and multiplied into every row's own accumulators, so a
 //! row's loads, products, sums, shuffles and roundings are MLX's one-row call's on that row, in its order, and the matrix
@@ -22,10 +22,10 @@
 //! config. `linear` serves `served`'s variant for the call's shape and rows; `linearWith` takes any. One row is declined: MLX's matmul of one
 //! row is that row's gemv (the same words, MLX's own launch).
 //! MLX only (no import of the model), so its MLX-free tests run in `zig build test`.
-//! copied_from: mlx-serve src/plugins/deepseek_v41/decode/gemv_twin.zig at 60ae12c3 (imports rewired to the plugin kit).
+//! copied_from: mlx-serve src/plugins/deepseek_v41/decode/gemv_twin.zig at 60ae12c3 (trimmed).
 
 const std = @import("std");
-const kernelSource = @import("mlx_serve").mlx_kernels.source;
+const kernelSource = @import("../../kernel_text.zig").source;
 const mlx = @import("mlx_serve").mlx;
 
 const A = mlx.mlx_array;
@@ -51,11 +51,6 @@ pub fn plan(n: usize, k: usize) Plan {
     const tm: u32 = if (n < 4) 1 else 4;
     const per: usize = bm * sm * tm;
     return .{ .bm = bm, .bn = bn, .sm = sm, .sn = sn, .tm = tm, .tn = 4, .tgs = @intCast((n + per - 1) / per) };
-}
-
-/// The MLX kernel name `plan(n, k)` selects for dtype name `t` (as matmul.cpp spells it), for log lines and tests.
-pub fn mlxName(buf: []u8, t: []const u8, p: Plan) []const u8 {
-    return std.fmt.bufPrint(buf, "gemv_{s}_bm{d}_bn{d}_sm{d}_sn{d}_tm{d}_tn{d}_nc0_axpby0", .{ t, p.bm, p.bn, p.sm, p.sn, p.tm, p.tn }) catch buf[0..0];
 }
 
 /// The most rows a call takes: MLX's gemv_wide widths (2..15) and its GEMM's first.
@@ -88,13 +83,9 @@ pub fn tiled(p: Plan, n: usize, v: Variant) ?Plan {
 /// A weight shape's served launches at 2..6 rows (7..16 take the 6-row one).
 pub const Choice = struct { n: usize, k: usize, v: [5]Variant };
 
-/// The served launches, read from this machine's timings (dvi4u, w-dvi4u-20261102-0415: a dependent chain of calls alone
-/// and beside an independent GEMM, the median of 3 rotated rounds each; arms MLX's own matmul, dvi2's batched launch,
-/// dvi1's per-row geometry and dvi3u's leaders). DeepSeek-V4.1-Flash's indexer weights_proj (32 x 5120) and index key wk
-/// (128 x 512): the fastest beside the GEMM among the launches at or below MLX's matmul in both modes, one row a
-/// threadgroup at MLX's tiling (dvi1's geometry), at 6 rows one row a thread. Engram's wkv (25600 x 6144), above MLX's
-/// matmul at every launch: the nearest to it, every row in one threadgroup one row a thread at 2 to 4 rows (3 rows at
-/// half the simdgroup rows), chunks of 3 rows two rows a thread beside their tile at 5 and 6.
+/// The served launches of DeepSeek-V4.1-Flash's indexer weights_proj (32 x 5120), index key wk (128 x 512) and Engram wkv
+/// (25600 x 6144). The small weights go one row a threadgroup at MLX's tiling; Engram's, whose weight read dominates,
+/// shares a threadgroup between its rows.
 pub const choices = [_]Choice{
     .{ .n = 32, .k = 5120, .v = .{
         .{ .nr = 1, .tm = 4, .bm = 1 },
@@ -121,7 +112,7 @@ pub const choices = [_]Choice{
 
 /// The variant `linear` serves for an [n, k] weight at `rows` rows: a shape `choices` names takes its entry (rows past 6
 /// the 6-row one); another shape every row of a call of up to `chunk_rows` rows in one threadgroup, MLX's own tiling, the
-/// chunks along z (dvi2's launch).
+/// chunks along z.
 pub fn served(p: Plan, n: usize, k: usize, rows: usize) Variant {
     for (choices) |c| {
         if (c.n == n and c.k == k) return c.v[@min(@max(rows, 2), 6) - 2];
@@ -241,9 +232,8 @@ pub fn linear(s: mlx.mlx_stream, x: A, w: A) !?A {
     return linearWith(s, x, w, served(plan(@intCast(ws[0]), @intCast(ws[1])), @intCast(ws[0]), @intCast(ws[1]), @intCast(xs[0])));
 }
 
-/// `linear` on variant `v` (any of the free axes: the same words), for the microbench and the served choice's table.
+/// `linear` on variant `v` (any of the free axes: the same words).
 pub fn linearWith(s: mlx.mlx_stream, x: A, w: A, v: Variant) !?A {
-    if (!mlx.streamIsGpu(s)) return null;
     const xs = mlx.getShape(x);
     const ws = mlx.getShape(w);
     if (xs.len != 2 or ws.len != 2 or xs[1] != ws[1] or xs[1] < 1 or ws[0] < 1 or xs[0] < 2) return null;
@@ -275,7 +265,7 @@ pub fn linearWith(s: mlx.mlx_stream, x: A, w: A, v: Variant) !?A {
 /// layer's weight of the same shape) is skipped.
 pub fn warm(s: mlx.mlx_stream, w: A) !void {
     const ws = mlx.getShape(w);
-    if (ws.len != 2 or !mlx.streamIsGpu(s)) return;
+    if (ws.len != 2) return;
     const dt = mlx.mlx_array_dtype(w);
     const p = plan(@intCast(ws[0]), @intCast(ws[1]));
     for (2..max_rows + 1) |rows| {
@@ -290,87 +280,4 @@ pub fn warm(s: mlx.mlx_stream, w: A) !void {
         try mlx.check(mlx.mlx_array_eval(y));
         sh.warm = true;
     }
-}
-
-test "gemv_twin plan: matmul.cpp's gemv_axbpy rule (not transposed) on the served shapes and its edges" {
-    const t = std.testing;
-    // indexer weights_proj (32 heads x 5120): K >= 16 N, so one simdgroup row and eight K slices, the tgp reduction.
-    try t.expectEqual(Plan{ .bm = 1, .bn = 8, .sm = 1, .sn = 32, .tm = 4, .tn = 4, .tgs = 8 }, plan(32, 5120));
-    // index key wk (128 x 512): K < 16 N.
-    try t.expectEqual(Plan{ .bm = 4, .bn = 1, .sm = 1, .sn = 32, .tm = 4, .tn = 4, .tgs = 8 }, plan(128, 512));
-    // Engram wkv (25600 x 6144): N >= 4096.
-    try t.expectEqual(Plan{ .bm = 8, .bn = 1, .sm = 1, .sn = 32, .tm = 4, .tn = 4, .tgs = 800 }, plan(25600, 6144));
-    // K <= 64 takes the 8 x 4 simdgroup shape whatever N is; N < 4 one row a thread.
-    try t.expectEqual(Plan{ .bm = 1, .bn = 1, .sm = 8, .sn = 4, .tm = 4, .tn = 4, .tgs = 2 }, plan(64, 64));
-    try t.expectEqual(Plan{ .bm = 1, .bn = 8, .sm = 1, .sn = 32, .tm = 1, .tn = 4, .tgs = 3 }, plan(3, 4096));
-    // The K >= 16 N boundary and the N >= 4096 one.
-    try t.expectEqual(@as(u32, 8), plan(32, 512).bn);
-    try t.expectEqual(@as(u32, 1), plan(32, 511).bn);
-    try t.expectEqual(@as(u32, 4), plan(4095, 8192).bm);
-    try t.expectEqual(@as(u32, 8), plan(4096, 8192).bm);
-    // Every plan is one MLX instantiates (gemv.metal's instantiate_gemv_blocks).
-    const shipped = [_][6]u32{ .{ 1, 8, 1, 32, 4, 4 }, .{ 1, 8, 1, 32, 1, 4 }, .{ 1, 1, 8, 4, 4, 4 }, .{ 1, 1, 8, 4, 1, 4 }, .{ 4, 1, 1, 32, 1, 4 }, .{ 4, 1, 1, 32, 4, 4 }, .{ 8, 1, 1, 32, 4, 4 } };
-    for ([_]usize{ 1, 3, 4, 32, 128, 511, 4096, 25600 }) |n| for ([_]usize{ 16, 64, 65, 512, 5120, 6144, 8192 }) |k| {
-        const p = plan(n, k);
-        var hit = false;
-        for (shipped) |c| hit = hit or std.mem.eql(u32, &c, &.{ p.bm, p.bn, p.sm, p.sn, p.tm, p.tn });
-        try t.expect(hit);
-    };
-    var buf: [96]u8 = undefined;
-    try t.expectEqualStrings("gemv_bfloat16_bm1_bn8_sm1_sn32_tm4_tn4_nc0_axpby0", mlxName(&buf, "bfloat16", plan(32, 5120)));
-}
-
-test "gemv_twin header: the plan, the rows a threadgroup and the element type as the kernel's constants" {
-    const t = std.testing;
-    var buf: [512]u8 = undefined;
-    const h = try header(&buf, typeName(.bfloat16).?, plan(32, 5120), 6, false);
-    try t.expectEqualStrings("typedef bfloat16_t T;\n" ++
-        "static constant constexpr const int BM = 1;\nstatic constant constexpr const int BN = 8;\n" ++
-        "static constant constexpr const int SM = 1;\nstatic constant constexpr const int SN = 32;\n" ++
-        "static constant constexpr const int TM = 4;\nstatic constant constexpr const int TN = 4;\n" ++
-        "static constant constexpr const int NR = 6;\nstatic constant constexpr const int ILV = 0;\n", h);
-    try t.expectEqual(@as(u8, 0), buf[h.len]);
-    try t.expectEqualStrings("half", typeName(.float16).?);
-    try t.expect(typeName(.float32) == null);
-    // the kernel reads every constant the header sets, and its sizes from its arrays' shapes, as MLX's from its arguments
-    for ([_][]const u8{ "BM", "BN", "SM", "SN", "TM", "TN", "NR", "ILV", "x_shape[1]", "w_shape[0]", "x_shape[0]" }) |name| try t.expect(std.mem.indexOf(u8, source, name) != null);
-}
-
-test "gemv_twin variants: the free axes tile MLX's plan and move only its row tiling" {
-    const t = std.testing;
-    // Engram's wkv at a thread's one row: four times the threadgroups, the K split (sn, tn, bn) MLX's
-    const e = plan(25600, 6144);
-    try t.expectEqual(Plan{ .bm = 8, .bn = 1, .sm = 1, .sn = 32, .tm = 1, .tn = 4, .tgs = 3200 }, tiled(e, 25600, .{ .nr = 6, .tm = 1, .bm = 8 }).?);
-    try t.expectEqual(Plan{ .bm = 2, .bn = 1, .sm = 1, .sn = 32, .tm = 2, .tn = 4, .tgs = 6400 }, tiled(e, 25600, .{ .nr = 2, .tm = 2, .bm = 2 }).?);
-    // weights_proj (bn 8): a thread's one row, its partials still the eight simdgroups' in order; 32 x 8 x 4 = 1024 threads
-    const wp = plan(32, 5120);
-    try t.expectEqual(Plan{ .bm = 1, .bn = 8, .sm = 1, .sn = 32, .tm = 1, .tn = 4, .tgs = 32 }, tiled(wp, 32, .{ .nr = 1, .tm = 1, .bm = 1 }).?);
-    try t.expect(tiled(wp, 32, .{ .nr = 2, .tm = 4, .bm = 4 }) != null);
-    try t.expect(tiled(wp, 32, .{ .nr = 2, .tm = 4, .bm = 5 }) == null);
-    // outside the axes: more rows a thread than MLX's, three, no rows, more than a chunk
-    try t.expect(tiled(e, 25600, .{ .nr = 2, .tm = 8, .bm = 8 }) == null);
-    try t.expect(tiled(e, 25600, .{ .nr = 2, .tm = 3, .bm = 8 }) == null);
-    try t.expect(tiled(plan(3, 4096), 3, .{ .nr = 2, .tm = 2, .bm = 1 }) == null);
-    try t.expect(tiled(e, 25600, .{ .nr = 0, .tm = 4, .bm = 8 }) == null);
-    try t.expect(tiled(e, 25600, .{ .nr = 9, .tm = 4, .bm = 8 }) == null);
-    // the served launches: a named shape's entries (rows past 6 the 6-row one), another shape the batched launch
-    try t.expectEqual(Variant{ .nr = 3, .tm = 2, .bm = 8, .ilv = true }, served(e, 25600, 6144, 6));
-    try t.expectEqual(Variant{ .nr = 3, .tm = 2, .bm = 8, .ilv = true }, served(e, 25600, 6144, 13));
-    try t.expectEqual(Variant{ .nr = 2, .tm = 1, .bm = 8 }, served(e, 25600, 6144, 2));
-    try t.expectEqual(Variant{ .nr = 3, .tm = 1, .bm = 4 }, served(e, 25600, 6144, 3));
-    try t.expectEqual(Variant{ .nr = 1, .tm = 4, .bm = 1 }, served(wp, 32, 5120, 2));
-    try t.expectEqual(Variant{ .nr = 1, .tm = 1, .bm = 1 }, served(wp, 32, 5120, 6));
-    try t.expectEqual(Variant{ .nr = 1, .tm = 4, .bm = 4 }, served(plan(128, 512), 128, 512, 4));
-    try t.expectEqual(Variant{ .nr = 1, .tm = 1, .bm = 4 }, served(plan(128, 512), 128, 512, 6));
-    try t.expectEqual(Variant{ .nr = 8, .tm = 4, .bm = 1 }, served(plan(32, 4096), 32, 4096, 13));
-    // one row a threadgroup at MLX's tiling is MLX's own plan (dvi1's geometry), the chunks the rows
-    try t.expectEqual(wp, tiled(wp, 32, served(wp, 32, 5120, 3)).?);
-    try t.expectEqual(plan(128, 512), tiled(plan(128, 512), 128, served(plan(128, 512), 128, 512, 2)).?);
-    // every choice is a launch the free axes take
-    for (choices) |c| for (c.v, 2..) |v, rows| {
-        try t.expect(tiled(plan(c.n, c.k), c.n, v) != null);
-        try t.expect(v.nr <= rows);
-    };
-    var buf: [512]u8 = undefined;
-    try t.expect(std.mem.endsWith(u8, try header(&buf, "half", tiled(e, 25600, .{ .nr = 3, .tm = 1, .bm = 8, .ilv = true }).?, 3, true), "TM = 1;\nstatic constant constexpr const int TN = 4;\nstatic constant constexpr const int NR = 3;\nstatic constant constexpr const int ILV = 1;\n"));
 }

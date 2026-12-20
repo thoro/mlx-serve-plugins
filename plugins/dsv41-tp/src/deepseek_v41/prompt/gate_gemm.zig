@@ -1,23 +1,15 @@
-//! The wide router's f32 logits as one launch of MLX's fused NAX GEMM body at this machine's tile (the pick on the M5
-//! Max).
+//! The wide router's logits as one launch of MLX's fused NAX GEMM body at this machine's tile.
 //!
-//! The model's `gateLogits` past the decode width runs `matmul(astype(x, f32), transpose(astype(gate_w, f32)))`,
-//! x bf16 [rows, 5,120] and gate_w [384, 5,120] (F16 on the pack): two casts and MLX's NAX matmul (MLX_ENABLE_TF32
-//! unset: 1), its regular fused kernel from 1,707 rows (K < 3 max(M, N)), its split K below. This runs the chain as
-//! one launch: MLX's fused NAX GEMM kernel at nt (steel/gemm/kernels/steel_gemm_fused_nax.h `gemm`, MLX 0.32.3:
-//! kernels/gate_gemm_nt.metal) and its gemm_loop (kernels/gate_gemm_loop.metal: verbatim but A's and B's memory
-//! types), reading x and gate_w in their stored types and static_casting each element to float as it loads (the values
-//! astype makes, bf16 and f16 alike: no cast passes), the statements of MLX's kernel at this machine's tile (bm 64, bn 128,
-//! bk 256, wm 2, wn 4, swizzle 1; MLX's own here is swizzle 2): each simdgroup's tile whole 16-row fragments and N pairs
-//! of 16 columns and BK whole SK 32 steps, so every output's k order is MLX's (the 16 x 32 x 16 MMA from k = 0, whatever
-//! the tile) and the words are the chain's. Measured (bf16 operands): 0 differing words at 16,383, 4,097 and 2,048 rows; per call 1.773x at 16,383 rows (the chain 2,719 us, the
-//! launch 1,536), 1.731x at 4,097 and 1.525x at 2,048. A call is taken only where MLX runs its regular kernel on the NAX
-//! path; elsewhere (fewer rows: decode's GEMV and the CED decoder's 128 rows on MLX's split K; no NAX; other shapes or
-//! types) the chain. 21 calls a 16K card, every word the chain's; cold prefill +0.65%, new text +0.21%.
-//! copied_from: mlx-serve src/plugins/deepseek_v41/prompt/gate_gemm.zig at 60ae12c3 (imports rewired to the plugin kit).
+//! The model's `gateLogits` past the decode width is `matmul(astype(x, f32), transpose(astype(gate_w, f32)))`: two casts
+//! and MLX's NAX matmul. This runs the chain as one launch: MLX's fused NAX GEMM kernel (steel_gemm_fused_nax.h `gemm`,
+//! MLX 0.32.3: kernels/gate_gemm_nt.metal) and its gemm_loop (kernels/gate_gemm_loop.metal: verbatim but A's and B's memory
+//! types), reading x and gate_w as stored and widening each element as it loads. Every output's k order is MLX's whatever
+//! the tile, so the words are the chain's. A call is taken only where MLX runs its regular kernel on the NAX path;
+//! elsewhere (fewer rows, its split K, other shapes or types) the chain runs.
+//! copied_from: mlx-serve src/plugins/deepseek_v41/prompt/gate_gemm.zig at 60ae12c3 (trimmed).
 
 const std = @import("std");
-const kernelSource = @import("mlx_serve").mlx_kernels.source;
+const kernelSource = @import("../../kernel_text.zig").source;
 const mlx = @import("mlx_serve").mlx;
 const steel = @import("mlx_steel_sources");
 
@@ -26,7 +18,7 @@ const A = mlx.mlx_array;
 const dense = @import("dense_tiles.zig");
 pub const Tile = dense.Tile;
 
-/// hgf3u's pick (w-hgf3u-20261103-1359): the widening launch at this tile.
+/// The widening launch's tile.
 pub const tile: Tile = .{ .bm = 64, .bn = 128, .bk = 256, .wm = 2, .wn = 4, .swz = 1 };
 
 pub var engaged = std.EnumSet(dense.Variant).empty;
@@ -101,42 +93,21 @@ pub fn sentinel(comptime s: []const u8) [:0]const u8 {
 /// undefines the macro, so the explicit instantiation MLX appends keeps its plain `[[kernel]]`.
 pub const header: [:0]const u8 = sentinel(inlined(&.{ steel.defines, steel.type_traits, steel.integral_constant, steel.nax }) ++ "using namespace mlx::steel;\n" ++ kernelSource("plugins/deepseek_v41/kernels/gate_gemm_loop.metal") ++ "\n#define kernel kernel, max_total_threads_per_threadgroup(WM * WN * 32)\n");
 pub const dense_header: [:0]const u8 = sentinel("#define DSV41_DENSE_BF16 1\n" ++ header);
-/// `dense_header` whose full tiles run memory-fed matrix-unit calls (gate_gemm_loop.metal `f3_mma_mem`): the same words.
-pub const dense_memfed_header: [:0]const u8 = sentinel("#define DSV41_GEMM_MEMFED 1\n" ++ dense_header);
-/// The planted control: `f3_mma_mem` hands back the destination's halves swapped.
-pub const dense_memfed_swapped_header: [:0]const u8 = sentinel("#define DSV41_GEMM_MEMFED 2\n" ++ dense_header);
-/// A test's or a bench's arm (`dropKernels` after setting it): the dense launches take `dense_memfed_header`.
-pub var memfed: bool = false;
-/// With `memfed`: the planted control's header.
-pub var memfed_swapped: bool = false;
-
-pub fn denseHeader() [:0]const u8 {
-    return if (!memfed) dense_header else if (memfed_swapped) dense_memfed_swapped_header else dense_memfed_header;
-}
-
-/// Frees the launches' kernels: the next launch builds them for `memfed`.
-pub fn dropKernels() void {
-    for (&kernels) |*slot| {
-        if (slot.*) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
-        slot.* = null;
-    }
-}
 pub const body: [:0]const u8 = sentinel(kernelSource("plugins/deepseek_v41/kernels/gate_gemm_nt.metal") ++ "\n#undef kernel\n");
-/// `Dsv41Model.combine_epi`: the dense launch's body with the prompt MoE's combine after its store
+/// The dense launch's body with the prompt MoE's combine after its store
 /// (kernels/combine_epi.metal), over `a`, `b`, the routed rows `dn` and their order `inv` (template `TOPK`).
 pub const combine_body: [:0]const u8 = sentinel(kernelSource("plugins/deepseek_v41/kernels/gate_gemm_nt.metal") ++ kernelSource("plugins/deepseek_v41/kernels/combine_epi.metal") ++ "\n#undef kernel\n");
 pub const combine_ins = [_][*:0]const u8{ "a", "b", "dn", "inv" };
 
-/// `Dsv41Model.router16`: the router's bf16 rows and f16 weights go to the unit in their own types
-/// (gate_gemm_loop.metal `DSV41_ROUTER_MEM16`, memory-fed 32-deep calls); the planted control swaps the halves.
+/// The router's bf16 rows and f16 weights go to the unit in their own types
+/// (gate_gemm_loop.metal `DSV41_ROUTER_MEM16`, memory-fed 32-deep calls).
 pub const gate16_header: [:0]const u8 = sentinel("#define DSV41_ROUTER_MEM16 1\n" ++ header);
-pub const gate16_swapped_header: [:0]const u8 = sentinel("#define DSV41_GEMM_MEMFED 2\n#define DSV41_ROUTER_MEM16 1\n" ++ header);
 
-const Kind = enum { gate, dense, combine, gate16, gate16_swapped };
-var kernels: [5]?mlx.mlx_fast_metal_kernel = @splat(null);
+const Kind = enum { gate, dense, combine };
+var kernels: [3]?mlx.mlx_fast_metal_kernel = @splat(null);
 
 fn kernel(kind: Kind) !mlx.mlx_fast_metal_kernel {
-    const slot = &kernels[@intFromEnum(kind)];
+    const slot = &kernels[@backingInt(kind)];
     if (slot.*) |k| return k;
     const ins: []const [*:0]const u8 = if (kind == .combine) &combine_ins else &.{ "a", "b" };
     const outs = [_][*:0]const u8{"y"};
@@ -145,17 +116,13 @@ fn kernel(kind: Kind) !mlx.mlx_fast_metal_kernel {
     const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
     defer _ = mlx.mlx_vector_string_free(ov);
     const name: [*:0]const u8 = switch (kind) {
-        .gate => "dsv41_gate_gemm",
-        .dense => "dsv41_dense_gemm",
-        .combine => "dsv41_combine_epi_gemm",
-        .gate16 => "dsv41_gate16_gemm",
-        .gate16_swapped => "dsv41_gate16_swapped_gemm",
+        .gate => "dsv41tp_gate_gemm",
+        .dense => "dsv41tp_dense_gemm",
+        .combine => "dsv41tp_combine_epi_gemm",
     };
     const hdr: [*:0]const u8 = switch (kind) {
         .gate => header.ptr,
-        .gate16 => gate16_header.ptr,
-        .gate16_swapped => gate16_swapped_header.ptr,
-        .dense, .combine => denseHeader().ptr,
+        .dense, .combine => dense_header.ptr,
     };
     const k = mlx.mlx_fast_metal_kernel_new(name, iv, ov, if (kind == .combine) combine_body.ptr else body.ptr, hdr, true, false);
     if (k.ctx == null) return error.GateGemmKernel;
@@ -182,19 +149,6 @@ pub fn launch(s: mlx.mlx_stream, a: A, b: A, mma: mlx.mlx_dtype, t: Tile, mnk: [
     return launchWith(s, try kernel(if (mma == .bfloat16) .dense else .gate), &.{ a, b }, mma, t, mnk, null);
 }
 
-/// `Dsv41Model.combine_epi`: the bf16 launch of `a` [M, K] by `b` [N, K] whose store then adds, to each output,
-/// the `topk` routed rows of `dn` [M topk, N] that `inv` [M topk] names, as moe_combine.metal adds them to the shared
-/// expert's output (kernels/combine_epi.metal): `[M, N]` bf16, the combine's words.
-pub fn launchCombine(s: mlx.mlx_stream, a: A, b: A, dn: A, inv: A, t: Tile, mnk: [3]u32, topk: u32) !A {
-    return launchWith(s, try kernel(.combine), &.{ a, b, dn, inv }, .bfloat16, t, mnk, topk);
-}
-
-/// The combine launch's tile: MLX's own pick on the Ultra (`steel_matmul_regular_axpby_nax`: 64 x 128 rows by
-/// columns, 128 x 64 where N > M, K step 512). Words do not depend on it.
-pub fn combineTile(m: usize, n: usize) Tile {
-    return if (n > m) .{ .bm = 128, .bn = 64, .bk = 512, .wm = 4, .wn = 2, .swz = 2 } else .{ .bm = 64, .bn = 128, .bk = 512, .wm = 2, .wn = 4, .swz = 0 };
-}
-
 fn launchWith(s: mlx.mlx_stream, kern: mlx.mlx_fast_metal_kernel, ins: []const A, mma: mlx.mlx_dtype, t: Tile, mnk: [3]u32, topk: ?u32) !A {
     const m, const n, const kd = mnk;
     const swz: u32 = @as(u32, 1) << @intCast(t.swz);
@@ -211,8 +165,8 @@ fn launchWith(s: mlx.mlx_stream, kern: mlx.mlx_fast_metal_kernel, ins: []const A
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "TB", mlx.mlx_array_dtype(ins[1])));
     if (mma == .float32) try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "OUT_R", .float32));
     const ints = [_]struct { [*:0]const u8, u32 }{
-        .{ "BM", t.bm },                         .{ "BN", t.bn },                         .{ "BK", t.bk },
-        .{ "WM", t.wm },                         .{ "WN", t.wn },                         .{ "SWZ", t.swz },
+        .{ "BM", t.bm },                        .{ "BN", t.bn },                        .{ "BK", t.bk },
+        .{ "WM", t.wm },                        .{ "WN", t.wn },                        .{ "SWZ", t.swz },
         .{ "AM", @intFromBool(m % t.bm == 0) }, .{ "AN", @intFromBool(n % t.bn == 0) }, .{ "AK", @intFromBool(kd % t.bk == 0) },
     };
     for (ints) |p| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, p[0], @intCast(p[1])));
@@ -231,47 +185,10 @@ fn launchWith(s: mlx.mlx_stream, kern: mlx.mlx_fast_metal_kernel, ins: []const A
 }
 
 /// The router's f32 logits [rows, E] for x [rows, K] by gate_w [E, K] (each in its stored float type: x bf16 and gate_w
-/// f16 on the pack) as the launch (lazy, the caller owns them); null where it declines (no NAX, fewer rows than MLX's
+/// f16 on the pack) as the launch (lazy, the caller owns them); null where it declines (fewer rows than MLX's
 /// regular kernel takes, other shapes or types: the chain).
-pub fn router(s: mlx.mlx_stream, x: A, w: A, nax: bool) !?A {
-    return routerWith(s, x, w, nax, .gate);
-}
-
-/// Router launches: `.gate` (today's), `.gate16` (`Dsv41Model.router16`) or a test's `.gate16_swapped`.
-pub const RouterKind = enum { gate, gate16, gate16_swapped };
-
-pub fn routerWith(s: mlx.mlx_stream, x: A, w: A, nax: bool, kind: RouterKind) !?A {
-    if (!nax or !mlx.streamIsGpu(s)) return null;
+pub fn router(s: mlx.mlx_stream, x: A, w: A) !?A {
     const mnk = shapeOf(x, w) orelse return null;
     if (!mlxRegular(mnk[0], mnk[1], mnk[2])) return null;
-    const k: Kind = switch (kind) {
-        .gate => .gate,
-        .gate16 => .gate16,
-        .gate16_swapped => .gate16_swapped,
-    };
-    return try launchWith(s, try kernel(k), &.{ x, w }, .float32, tile, mnk, null);
+    return try launchWith(s, try kernel(.gate), &.{ x, w }, .float32, tile, mnk, null);
 }
-
-test "gate_gemm tiles: MLX's own and the pick are exact by construction; SN must be N pairs, BK whole steps" {
-    try std.testing.expect(admitted(tile));
-    try std.testing.expect(admitted(.{ .bm = 64, .bn = 128, .bk = 256, .wm = 2, .wn = 4, .swz = 2 }));
-    try std.testing.expect(admitted(.{ .bm = 32, .bn = 384, .bk = 256, .wm = 1, .wn = 6, .swz = 2 }));
-    try std.testing.expect(!admitted(.{ .bm = 64, .bn = 64, .bk = 256, .wm = 2, .wn = 4, .swz = 2 }));
-    try std.testing.expect(!admitted(.{ .bm = 64, .bn = 128, .bk = 48, .wm = 2, .wn = 4, .swz = 2 }));
-    try std.testing.expect(!admitted(.{ .bm = 8, .bn = 128, .bk = 256, .wm = 1, .wn = 4, .swz = 2 }));
-}
-
-test "gate_gemm: MLX's regular kernel from 1,707 rows at K 5,120 and N 384; its split K below" {
-    try std.testing.expect(mlxRegular(16383, 384, 5120));
-    try std.testing.expect(mlxRegular(2048, 384, 5120));
-    try std.testing.expect(mlxRegular(1707, 384, 5120));
-    try std.testing.expect(!mlxRegular(1706, 384, 5120));
-    try std.testing.expect(!mlxRegular(128, 384, 5120));
-}
-
-test "dsv41 combine epi: the tile is MLX's Ultra pick, exact by construction" {
-    try std.testing.expectEqual(@as(u16, 64), combineTile(16384, 5120).bm);
-    try std.testing.expectEqual(@as(u16, 128), combineTile(4096, 5120).bm);
-    for ([_]usize{ 512, 4096, 16384 }) |m| try std.testing.expect(admitted(combineTile(m, 5120)));
-}
-

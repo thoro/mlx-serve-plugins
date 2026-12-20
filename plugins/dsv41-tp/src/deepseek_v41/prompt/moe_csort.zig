@@ -1,14 +1,13 @@
 //! Stable counting sort of routed prompt slots and the gate/up and down tiles of the same expert runs.
-//! copied_from: mlx-serve src/plugins/deepseek_v41/prompt/moe_csort.zig at 60ae12c3 (imports rewired to the plugin kit).
+//! copied_from: mlx-serve src/plugins/deepseek_v41/prompt/moe_csort.zig at 60ae12c3 (trimmed).
 const dz = @import("../deepseek_v41.zig");
 const mlx = @import("mlx_serve").mlx;
-const source = @import("mlx_serve").mlx_kernels.source;
+const source = @import("../../kernel_text.zig").source;
 const nax = @import("../../gather_qmm_nax.zig");
 
 const A = mlx.mlx_array;
 const Kernel = mlx.mlx_fast_metal_kernel;
 const block = 256;
-pub const max_experts = 2048;
 pub const scatter_header = "#define kernel kernel, max_total_threads_per_threadgroup(256)\n";
 pub const scatter_source = source("plugins/deepseek_v41/kernels/moe_csort.metal");
 pub const inputs = [_][*:0]const u8{ "ids", "weights", "counts" };
@@ -28,13 +27,6 @@ pub const Sorted = struct {
 pub const Widths = struct {
     gate: c_int,
     down: c_int,
-
-    pub fn forBanks(n: c_int, experts: c_int, hidden: c_int, inter: c_int, paired: bool) Widths {
-        return .{
-            .gate = nax.plan(n, experts, hidden, inter, paired).bm,
-            .down = nax.plan(n, experts, inter, hidden, false).bm,
-        };
-    }
 };
 
 var hist: ?Kernel = null;
@@ -66,7 +58,7 @@ pub fn sort(sc: *dz.Scope, x: A, idx: A, wts: A, experts: c_int, bm: Widths) !So
     const ids = try sc.reshape(try sc.astype(idx, .uint32), &.{n});
     const words = try sc.view(try sc.reshape(wts, &.{n}), .uint32);
     if (hist == null) hist = try dz.buildKernel("prefill_route_hist", &.{"ids"}, &.{"counts"}, source("kernels/moe/prefill_route_hist.metal"), "");
-    if (scatter == null) scatter = try dz.buildKernel("dsv41_moe_csort", &inputs, &outputs, scatter_source, scatter_header);
+    if (scatter == null) scatter = try dz.buildKernel("dsv41tp_moe_csort", &inputs, &outputs, scatter_source, scatter_header);
     const tmpl = [_]dz.Tmpl{ .{ .name = "E", .v = experts }, .{ .name = "TOPK", .v = k }, .{ .name = "GU", .v = bm.gate }, .{ .name = "DN", .v = bm.down } };
     var counts: [1]A = undefined;
     try apply(sc, hist.?, &.{ids}, blocks, &.{blocks * experts}, tmpl[0..1], &counts);
