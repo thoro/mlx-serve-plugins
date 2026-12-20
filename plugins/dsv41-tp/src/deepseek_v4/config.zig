@@ -1,23 +1,11 @@
 //! DeepSeek-V4-Flash's claims and parse, and the family's config both DeepSeek plugins share (V4.1 extends it).
 //! MLX-free (discovery runs it): fields are named as the engine's `ModelConfig` names them, so the module that still
 //! reads `ModelConfig` gets them one to one (`model_config.zig`).
-//! copied_from: mlx-serve src/plugins/deepseek_v4/config.zig at 60ae12c3 (imports rewired to the plugin kit).
+//! copied_from: mlx-serve src/plugins/deepseek_v4/config.zig at 60ae12c3 (trimmed).
 
 const std = @import("std");
 const abi = @import("mlx_serve").abi.plugin;
 const generation = @import("mlx_serve").generation;
-const sdk = @import("mlx_serve").sdk;
-
-pub const plugin = @import("../../sdk/plugin.zig").Plugin{
-    .name = "deepseek_v4",
-    .kind = .model,
-    .claims = &model_types,
-    .gate_models = &.{"ddalcu/DeepSeek-V4-Flash-MLX-Serve"},
-};
-
-pub const model_types = [_][]const u8{"deepseek_v4"};
-
-pub const claims = sdk.claimsByType(&model_types);
 
 pub const QuantMode = enum { affine, nvfp4, mxfp4, mxfp8, gguf };
 
@@ -477,82 +465,4 @@ pub fn freeParsed(p: *abi.Parsed) callconv(.c) void {
 
 pub fn of(p: *const abi.Parsed) *const Config {
     return @ptrCast(@alignCast(p.private.?));
-}
-
-// ── tests ──
-
-const testing = std.testing;
-const fixture = sdk.fixture;
-
-/// The release's config (0731 and later): three DSpark stages past 43 trunk layers, a per-weight quant override.
-pub const release_config =
-    \\{"architectures": ["DeepseekV4ForCausalLM"], "model_type": "deepseek_v4", "bos_token_id": 0, "eos_token_id": 1,
-    \\ "head_dim": 512, "hidden_act": "silu", "hidden_size": 4096, "index_head_dim": 128, "index_n_heads": 64,
-    \\ "index_topk": 512, "max_position_embeddings": 1048576, "moe_intermediate_size": 2048, "n_routed_experts": 256,
-    \\ "n_shared_experts": 1, "norm_topk_prob": true, "num_attention_heads": 64, "num_experts_per_tok": 6,
-    \\ "num_hidden_layers": 43, "num_hash_layers": 3, "num_key_value_heads": 1, "num_nextn_predict_layers": 3,
-    \\ "dspark_block_size": 5, "dspark_noise_token_id": 128799, "dspark_target_layer_ids": [40, 41, 42],
-    \\ "dspark_markov_rank": 256, "o_groups": 8, "o_lora_rank": 1024, "q_lora_rank": 1024, "qk_rope_head_dim": 64,
-    \\ "hc_eps": 1e-06, "hc_mult": 4, "hc_sinkhorn_iters": 20, "rms_norm_eps": 1e-06,
-    \\ "rope_scaling": {"beta_fast": 32, "beta_slow": 1, "factor": 16, "original_max_position_embeddings": 65536, "type": "yarn"},
-    \\ "rope_theta": 10000, "routed_scaling_factor": 1.5, "scoring_func": "sqrtsoftplus", "sliding_window": 128,
-    \\ "swiglu_limit": 10.0, "tie_word_embeddings": false, "topk_method": "noaux_tc", "torch_dtype": "bfloat16",
-    \\ "vocab_size": 129280, "compress_rope_theta": 160000,
-    \\ "compress_ratios": [0, 0, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 128, 4, 0, 0, 0],
-    \\ "quantization": {"group_size": 64, "bits": 8, "mode": "affine",
-    \\   "layers.0.ffn.experts.w1": {"group_size": 64, "bits": 2, "mode": "affine"}}}
-;
-
-fn parseFiles(files: []const fixture.File, stub: bool, out: *abi.Parsed) abi.Verdict {
-    const mem: fixture.MemDir = .{ .files = files };
-    const dir = mem.packDir();
-    return parse(&dir, abi.Str.of(files[0].bytes), .{}, null, stub, out);
-}
-
-test "deepseek_v4 config: the release parses into the family config and the host's facts" {
-    var p: abi.Parsed = .{};
-    try testing.expect(parseFiles(&.{.{ .name = "config.json", .bytes = release_config }}, true, &p).isOk());
-    defer freeParsed(&p);
-    const c = of(&p);
-    try testing.expectEqual(@as(u32, 3), c.dsparkStages());
-    try testing.expectEqual(@as(u8, 128), c.dsv4_compress_ratios[3]);
-    try testing.expectEqual(@as(u64, 1 << 20), p.shell.context_cap);
-    try testing.expect(p.caps.owns_decode_state and !p.caps.prefix_cache and !p.caps.batches_decode and p.caps.moe);
-    try testing.expectEqual(abi.EffortVocab.dsv4, p.chat.effort_vocab);
-    try testing.expectEqualStrings("deepseek_v4", p.chat.template_family.slice());
-    try testing.expectEqual(@as(u32, 5), p.spec.native_block);
-    try testing.expectEqual(@as(i64, 0), p.shell.bos);
-    try testing.expectEqual(@as(u32, 1), p.shell.eos_count);
-}
-
-test "deepseek_v4 config: the wild 1.0/1.0 generation signature resolves to the reference's 0.6; a tuned one stays" {
-    inline for (.{ .{ "{\"temperature\":1.0,\"top_p\":1.0}", 0.6 }, .{ "{\"temperature\":0.9,\"top_p\":1.0}", 0.9 } }) |case| {
-        var p: abi.Parsed = .{};
-        try testing.expect(parseFiles(&.{ .{ .name = "config.json", .bytes = release_config }, .{ .name = "generation_config.json", .bytes = case[0] } }, false, &p).isOk());
-        defer freeParsed(&p);
-        try testing.expectEqual(@as(f32, case[1]), p.shell.gen.temperature);
-    }
-}
-
-test "deepseek_v4 config: mlx-community's 0731 pack parses; its withdrawn preview pack is refused by name" {
-    var p: abi.Parsed = .{};
-    try testing.expect(parseFiles(&.{.{ .name = "config.json", .bytes = @embedFile("fixtures/real/mlx-community_DeepSeek-V4-Flash-0731-2.4bit-mixed.json") }}, true, &p).isOk());
-    freeParsed(&p);
-    const v = parseFiles(&.{.{ .name = "config.json", .bytes = @embedFile("fixtures/real/mlx-community_DeepSeek-V4-Flash-4bit.json") }}, true, &p);
-    try testing.expectEqualStrings("deepseek: the superseded preview checkpoint (MTP layers, no dspark_* config); use DeepSeek-V4-Flash-0731 or later", v.why.slice());
-}
-
-test "deepseek_v4 config: what the forward does not serve is refused by name, leaving nothing to free" {
-    inline for (.{
-        "{\"model_type\":\"deepseek_v4\",\"num_key_value_heads\":1,\"scoring_func\":\"softmax\"}",
-        "{\"model_type\":\"deepseek_v4\",\"num_key_value_heads\":2}",
-        "{\"model_type\":\"deepseek_v4\",\"num_key_value_heads\":1,\"num_nextn_predict_layers\":1}",
-        "{\"model_type\":\"deepseek_v4\",\"num_key_value_heads\":1,\"compress_ratios\":[256]}",
-        "{\"model_type\":\"deepseek_v4\",\"num_key_value_heads\":1,\"quantization\":{\"bits\":7}}",
-        "{\"model_type\":\"deepseek_v4\",\"num_key_value_heads\":1,\"quantization\":{\"x\":{\"mode\":\"iq2_xxs\"}}}",
-    }) |json| {
-        var p: abi.Parsed = .{};
-        const v = parseFiles(&.{.{ .name = "config.json", .bytes = json }}, true, &p);
-        try testing.expect(!v.isOk() and v.why.len > 0 and p.private == null);
-    }
 }
