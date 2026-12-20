@@ -9,10 +9,10 @@
 //! Exact: every output keeps MLX's statements (gate_gemm_loop.metal: one f32 accumulator, 16 x 32 x 16 MMAs from k = 0
 //! in SK 32 steps, one bf16 store), which MLX's regular kernel runs at each NAX device's tile (32 x 32 a simdgroup);
 //! only the tile, the grid and where an output lands change.
-//! copied_from: mlx-serve src/plugins/deepseek_v41/prompt/woa_piece.zig at 60ae12c3 (imports rewired to the plugin kit).
+//! copied_from: mlx-serve src/plugins/deepseek_v41/prompt/woa_piece.zig at 60ae12c3 (trimmed).
 
 const std = @import("std");
-const kernelSource = @import("mlx_serve").mlx_kernels.source;
+const kernelSource = @import("../../kernel_text.zig").source;
 const mlx = @import("mlx_serve").mlx;
 const ggemm = @import("gate_gemm.zig");
 
@@ -23,17 +23,8 @@ pub const Tile = ggemm.Tile;
 /// a matmul a span.
 pub const max_parts = 8;
 
-/// MLX's own pick on the Ultra at a piece's 1,024 rows by 1,024 columns (`steel_matmul_regular_axpby_nax`).
+/// MLX's own pick at a piece's 1,024 rows by 1,024 columns (`steel_matmul_regular_axpby_nax`).
 pub const tile: Tile = .{ .bm = 64, .bn = 128, .bk = 512, .wm = 2, .wn = 4, .swz = 2 };
-
-/// The tiles `DSV41_DEC_UBENCH` times (`dsv41 woa piece`); the words do not depend on the pick.
-pub const sweep = [_]Tile{
-    tile,
-    .{ .bm = 128, .bn = 64, .bk = 512, .wm = 4, .wn = 2, .swz = 2 },
-    .{ .bm = 128, .bn = 128, .bk = 512, .wm = 4, .wn = 4, .swz = 2 },
-    .{ .bm = 64, .bn = 64, .bk = 512, .wm = 2, .wn = 2, .swz = 2 },
-    .{ .bm = 64, .bn = 128, .bk = 256, .wm = 2, .wn = 4, .swz = 0 },
-};
 
 /// Exact by construction: MLX's 32 x 32 simdgroup tile and BK whole SK 32 steps.
 pub fn exact(t: Tile) bool {
@@ -41,7 +32,7 @@ pub fn exact(t: Tile) bool {
 }
 
 comptime {
-    for (sweep) |t| if (!exact(t)) @compileError("invalid wo_a piece tile");
+    if (!exact(tile)) @compileError("invalid wo_a piece tile");
 }
 
 /// The kernel text, its eight part inputs, the weight and `meta` (`[1]` uint32: the parts read). The count is an
@@ -52,14 +43,8 @@ pub const inputs = [_][*:0]const u8{ "x0", "x1", "x2", "x3", "x4", "x5", "x6", "
 pub const header = ggemm.dense_header;
 
 var cached: ?mlx.mlx_fast_metal_kernel = null;
-/// The first launch's line in the log, the engagement a pair's arm is checked by.
+/// Whether the first launch's line is in the log.
 var noted = false;
-
-/// Frees the launch's kernel: the next launch builds it for `ggemm.memfed`.
-pub fn dropKernel() void {
-    if (cached) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
-    cached = null;
-}
 
 fn kernel() !mlx.mlx_fast_metal_kernel {
     if (cached) |k| return k;
@@ -68,7 +53,7 @@ fn kernel() !mlx.mlx_fast_metal_kernel {
     defer _ = mlx.mlx_vector_string_free(iv);
     const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
     defer _ = mlx.mlx_vector_string_free(ov);
-    const k = mlx.mlx_fast_metal_kernel_new("dsv41_woa_piece", iv, ov, body.ptr, ggemm.denseHeader().ptr, true, false);
+    const k = mlx.mlx_fast_metal_kernel_new("dsv41tp_woa_piece", iv, ov, body.ptr, header.ptr, true, false);
     if (k.ctx == null) return error.WoaPieceKernel;
     cached = k;
     return k;
@@ -92,26 +77,14 @@ pub fn fits(parts: []const A, w: A, t: Tile) bool {
     return true;
 }
 
-/// The grid: tiles as MLX lays them out (`swz`), threadgroup z the group; with `gy` the group is the slow part of
-/// threadgroup y (woa_piece.metal `GY`).
-pub fn grid(t: Tile, rows: usize, n: usize, groups: usize, gy: bool) [3]c_int {
+/// The grid: tiles as MLX lays them out (`swz`), the group the slow part of threadgroup y, so a group's tiles run
+/// together (woa_piece.metal).
+pub fn grid(t: Tile, rows: usize, n: usize, groups: usize) [3]c_int {
     const swz: usize = @as(usize, 1) << @intCast(t.swz);
     const tiles_m = rows / t.bm;
     const tiles_n = n / t.bn;
     const rows_y = (tiles_m + swz - 1) / swz;
-    if (gy) return .{ @intCast(tiles_n * swz * 32), @intCast(rows_y * groups * t.wn), @intCast(t.wm) };
-    return .{ @intCast(tiles_n * swz * 32), @intCast(rows_y * t.wn), @intCast(t.wm * groups) };
-}
-
-/// `MLX_SERVE_DIAG=dsv41-woa-group-y`: the group is the slow part of threadgroup y (`grid`). Threadgroup z interleaves
-/// the groups' tiles across the cores; a group's tiles in a row of y run together. Only where a tile runs moves, so
-/// the words are the same. `.planted` is a test's control (the next group's weight).
-pub const GroupY = enum { off, on, planted };
-/// A test's or a bench's arm; null: the switch.
-pub var group_y: ?GroupY = null;
-
-pub fn groupYNow() GroupY {
-    return group_y orelse if (@import("../../../env.zig").on(.DSV41_WOA_GROUP_Y)) .on else .off;
+    return .{ @intCast(tiles_n * swz * 32), @intCast(rows_y * groups * t.wn), @intCast(t.wm) };
 }
 
 /// `parts`' grouped `wo_a` by `w` (`fits`): `[parts x rows, og x n]` bf16, lazy, the caller owns it.
@@ -125,12 +98,11 @@ pub fn launch(s: mlx.mlx_stream, parts: []const A, w: A, t: Tile) !A {
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     const ys = [_]c_int{ @intCast(rows), @intCast(groups * n) };
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &ys, ys.len, .bfloat16));
-    const gy = groupYNow();
-    const g = grid(t, rows, n, groups, gy != .off);
+    const g = grid(t, rows, n, groups);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, g[0], g[1], g[2]));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, @intCast(t.wn), @intCast(t.wm)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", .bfloat16));
-    const ints = [_]struct { [*:0]const u8, u32 }{ .{ "BM", t.bm }, .{ "BN", t.bn }, .{ "BK", t.bk }, .{ "WM", t.wm }, .{ "WN", t.wn }, .{ "SWZ", t.swz }, .{ "GY", @intFromEnum(gy) } };
+    const ints = [_]struct { [*:0]const u8, u32 }{ .{ "BM", t.bm }, .{ "BN", t.bn }, .{ "BK", t.bk }, .{ "WM", t.wm }, .{ "WN", t.wn }, .{ "SWZ", t.swz } };
     for (ints) |p| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, p[0], @intCast(p[1])));
     // The inputs past the piece's parts are bound to its last one and never read.
     const meta = mlx.mlx_array_new_data(&[_]u32{@intCast(parts.len)}, &[_]c_int{1}, 1, .uint32);
@@ -156,13 +128,13 @@ pub fn launch(s: mlx.mlx_stream, parts: []const A, w: A, t: Tile) !A {
     return y;
 }
 
-test "dsv41 woa piece tiles: MLX's tile and the sweep keep 32 x 32 simdgroup tiles; a 64-wide one is refused" {
-    for (sweep) |t| try std.testing.expect(exact(t));
+// ── tests ──
+
+test "dsv41 woa piece tiles: the tile keeps 32 x 32 simdgroup tiles; a 64-wide one is refused" {
+    try std.testing.expect(exact(tile));
     try std.testing.expect(!exact(.{ .bm = 64, .bn = 256, .bk = 512, .wm = 2, .wn = 4, .swz = 2 }));
     try std.testing.expect(!exact(.{ .bm = 128, .bn = 128, .bk = 512, .wm = 2, .wn = 4, .swz = 2 }));
     // A release piece (4 spans of 256 rows, 4 groups of 1,024 by 4,096): 16 row tiles by 8 column tiles a group.
-    const g = grid(tile, 1024, 1024, 4, false);
-    try std.testing.expectEqual([3]c_int{ 8 * 4 * 32, 4 * 4, 2 * 4 }, g);
-    // The group as the slow part of threadgroup y: the same threadgroups.
-    try std.testing.expectEqual([3]c_int{ 8 * 4 * 32, 4 * 4 * 4, 2 }, grid(tile, 1024, 1024, 4, true));
+    const g = grid(tile, 1024, 1024, 4);
+    try std.testing.expectEqual([3]c_int{ 8 * 4 * 32, 4 * 4 * 4, 2 }, g);
 }

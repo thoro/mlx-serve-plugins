@@ -49,6 +49,8 @@ const dense_tiles = @import("prompt/dense_tiles.zig");
 /// the wide router's logits as one launch of MLX's fused NAX GEMM body
 /// at this machine's tile.
 const ggemm = @import("prompt/gate_gemm.zig");
+/// woa_piece.zig: a split layer's full piece's grouped `wo_a` as one launch, stored as `wo_b`'s rows.
+const wpiece = @import("prompt/woa_piece.zig");
 /// the indexer span groups (idx_group.zig): a wide index layer's spans evaluated a group at a time past
 /// the bound, and the rows of a span each tensor rank scores.
 const igroup = @import("prompt/idx_group.zig");
@@ -3558,6 +3560,15 @@ pub fn attnOutGrouped(sc: *Scope, m: *Dsv41Model, ly: *const Layer, ob: A, dense
     return sc.res(mlx.mlx_quantized_matmul(&ro, ob, ly.wo_a.w, ly.wo_a.s, ly.wo_a.b, true, mlx.mlx_optional_int.some(@intCast(ly.wo_a.qp.group_size)), mlx.mlx_optional_int.some(@intCast(ly.wo_a.qp.bits)), ly.wo_a.qp.mode.cstr(), sc.s), &ro);
 }
 
+/// woa_piece.zig: the weight a split layer's full pieces run their grouped `wo_a` launch on, the one each span's matmul
+/// reads (`attnOutGrouped`: the chunk's dense `wo_a`, or a dense one as loaded); null where a span keeps its matmul (a
+/// quantized one under `DENSE_ROWS`, a type or shape the launch does not take).
+fn woaPieceWeight(m: *const Dsv41Model, ly: *const Layer, dense_woa: ?A, span: usize) ?A {
+    if (m.act != .bfloat16) return null;
+    const w = dense_woa orelse if (ly.wo_a.s.ctx == null) ly.wo_a.w else return null;
+    return if (wpiece.serves(w, span, wpiece.tile) and dim(w, 0) == m.cfg.dsv4_o_groups) w else null;
+}
+
 /// The most spans one piece of a split layer's attention sum holds, four of each rank's half.
 const max_piece_spans = 8;
 
@@ -4265,6 +4276,12 @@ pub fn moe(sc: *Scope, m: *const Dsv41Model, li: usize, x: A) !A {
 
 /// The most rows a rank's fused mxfp4 MoE takes (`moeFused`).
 pub const tp_moe_cap: usize = dkern.moe_fp4.max_rows;
+
+/// How many of each rank's spans one piece of a split layer's attention sum holds. Both ranks read it off the chunk's
+/// rows: a wide half's whole groups cross four at a time, a ragged piece keeps two.
+fn promptSumRun(rows: usize, span: usize, halves: bool) usize {
+    return if (halves and span == SPAN and rows >= 8192 and rows % (8 * SPAN) == 0) 4 else 2;
+}
 
 /// `x` summed over the two ranks, in `m.act`: bf16 parts as they are, one rounding of their f32 sum as the cast back
 /// makes (JACCL rounds on the CPU, so a tie can land apart); a wider part wider at decode width, so the sum rounds once.
@@ -5439,7 +5456,7 @@ fn wideAttention(sc: *Scope, m: *Dsv41Model, st: *State, sp: *const Spans, li: u
     // The chunk's spans share one dequantized `wo_a` (`DENSE_ROWS`).
     const dense_woa: ?A = if (ly.wo_a.s.ctx != null and sp.L >= DENSE_ROWS) try ly.wo_a.dense(sc, m.act) else null;
     // seq_split.zig: a split layer's attention sum in pieces (`seqSumInput`), where every span hands back its own rows.
-    const sum_run: usize = 2;
+    const sum_run = promptSumRun(sp.L, sp.span, sp.half != null);
     const pieces: ?seq_split.Pieces = if (seq) |r| seq_split.Pieces.init(sp.L, sp.span, r.width, sum_run) else null;
     // A full piece takes one `wo_b` over its spans' rows (`seqSumInputJoined`). Only an mxfp8 `wo_b`, the packs' own:
     // its quantized matmul sums a row as the dense one does at every row count, while MLX runs an affine weight of 4,
@@ -5448,6 +5465,11 @@ fn wideAttention(sc: *Scope, m: *Dsv41Model, st: *State, sp: *const Spans, li: u
     // The layer's full pieces share one dequantized `wo_b` where a piece has the rows `Lin.apply` goes dense at (lazy: a
     // chunk with no such piece never evaluates it). Built here, it runs with the first piece's `wo_b`: that stage's.
     const wob_dense: ?A = if (piece_join and ly.wo_b.denseAt(2 * sum_run * sp.span, m.act)) try ly.wo_b.dense(sc, m.act) else null;
+    // woa_piece.zig: a full piece's spans hand back their grouped heads, and the piece runs their `wo_a` as one launch
+    // on the weight their matmuls would read (`attnOutGrouped`).
+    const piece_woa: ?A = if (piece_join and 2 * sum_run <= wpiece.max_parts) woaPieceWeight(m, ly, dense_woa, sp.span) else null;
+    // Their heads are owned here until the piece's launch takes them; on an error, those it had not taken.
+    defer if (piece_woa != null) for (heads[0..n_heads], 0..) |*h, j| if (pieces.?.full(pieces.?.pieceOf(j), sp.L)) holdOwned(h, none);
     const sums = try gpa.alloc(A, if (pieces) |pc| pc.count() else 0);
     defer gpa.free(sums);
     var n_sums: usize = 0;
@@ -5533,17 +5555,23 @@ fn wideAttention(sc: *Scope, m: *Dsv41Model, st: *State, sp: *const Spans, li: u
         // joined. Heads the core handed back plain are roped and grouped here.
         if (!sh.grouped) o_k = try ssc.transpose(try ssc.reshape(try ropeTail(&ssc, m, o_k, ropeFor(m, li).inv, try ssc.i(ci(sp.p0 + lo)), 1.0), &.{ ci(hi - lo), og, -1 }), &.{ 1, 0, 2 });
         if (piece_join and pieces.?.full(pieces.?.pieceOf(k), sp.L)) {
-            // A full piece's span hands back its grouped `wo_a` rows: the piece joins and projects them.
-            heads[n_heads] = try sc.keep(ssc.out(try attnOutGrouped(&ssc, m, ly, o_k, dense_woa)));
+            // A full piece's span hands back its grouped `wo_a` rows, or with `piece_woa` its grouped heads: the piece
+            // joins and projects them.
+            heads[n_heads] = if (piece_woa == null) try sc.keep(ssc.out(try attnOutGrouped(&ssc, m, ly, o_k, dense_woa))) else ssc.out(o_k);
         } else heads[n_heads] = try sc.keep(try wideOut(&ssc, m, ly, o_k, dense_woa, seq == null));
         n_heads += 1;
         // Each piece's scatter starts at its last span. A joined piece's `wo_b` was its own stage.
         if (pieces) |pc| while (n_sums < pc.readyAfter(k)) : (n_sums += 1) {
             const joined = piece_join and pc.full(n_sums, sp.L);
             sums[n_sums] = try seqSumCross(sc, m, try sc.keep(if (joined)
-                try seqSumInputJoined(m, gpa, ly, pc, n_sums, heads[0..n_heads], wob_dense)
+                try seqSumInputJoined(m, gpa, ly, pc, n_sums, heads[0..n_heads], wob_dense, piece_woa)
             else
                 try seqSumInput(m, gpa, pc, n_sums, heads[0..n_heads])));
+            // The piece's launch holds its heads now.
+            if (joined and piece_woa != null) for (0..2) |rank| {
+                const first, const end = pc.spansOf(n_sums, rank);
+                for (heads[first..end]) |*h| holdOwned(h, none);
+            };
         };
         if (!sp_picked) {
             hold(&sp.topks[k], sh.topk);
@@ -5766,8 +5794,9 @@ fn seqSumInput(m: *Dsv41Model, gpa: std.mem.Allocator, pc: seq_split.Pieces, i: 
 
 /// `seqSumInput` of a full piece (`seq_split.Pieces.full`) from its spans' grouped `wo_a` rows `oas[k]`: joined in one
 /// copy (`regroupRows`), then one `wo_b` over the piece's rows, dense from `DENSE_ROWS` rows (`wob_dense`). Each row
-/// meets its span's own `wo_b` operands in the same order, so it gets the same words.
-pub fn seqSumInputJoined(m: *Dsv41Model, gpa: std.mem.Allocator, ly: *const Layer, pc: seq_split.Pieces, i: usize, oas: []const A, wob_dense: ?A) !A {
+/// meets its span's own `wo_b` operands in the same order, so it gets the same words. With `woa_w` (`woaPieceWeight`)
+/// `oas[k]` are the spans' grouped heads, and one launch writes their `wo_a` rows (woa_piece.zig).
+pub fn seqSumInputJoined(m: *Dsv41Model, gpa: std.mem.Allocator, ly: *const Layer, pc: seq_split.Pieces, i: usize, oas: []const A, wob_dense: ?A, woa_w: ?A) !A {
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
     var parts: [max_piece_spans]A = undefined;
@@ -5777,7 +5806,10 @@ pub fn seqSumInputJoined(m: *Dsv41Model, gpa: std.mem.Allocator, ly: *const Laye
         @memcpy(parts[n..][0 .. hi - lo], oas[lo..hi]);
         n += hi - lo;
     }
-    const rows = try sc.astype(try regroupRows(&sc, parts[0..n], true), m.act);
+    const rows = if (woa_w) |w| blk: {
+        const oa = try sc.keep(try wpiece.launch(sc.s, parts[0..n], w, wpiece.tile));
+        break :blk oa;
+    } else try sc.astype(try regroupRows(&sc, parts[0..n], true), m.act);
     const dense = wob_dense != null and ly.wo_b.denseAt(dim(rows, 0), m.act);
     const sent = try sc.astype(if (dense) try denseMatmul(&sc, rows, wob_dense.?, null) else try ly.wo_b.apply(&sc, rows), m.act);
     return sc.out(sent);
