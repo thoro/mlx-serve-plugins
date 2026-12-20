@@ -38,5 +38,8 @@ pub fn build(b: *std.Build) void {
     });
     kit_build.testHost(b, m, mlx_lib);
     const t = b.addTest(.{ .root_module = m });
-    b.step("gpu-test", "Run every test against the server's MLX").dependOn(&b.addRunArtifact(t).step);
+    const run = b.addRunArtifact(t);
+    // Never from the cache: launches that race on the GPU can pass once.
+    run.has_side_effects = true;
+    b.step("gpu-test", "Run every test against the server's MLX").dependOn(&run.step);
 }
