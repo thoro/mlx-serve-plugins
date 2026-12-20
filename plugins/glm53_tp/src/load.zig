@@ -1,6 +1,6 @@
-//! The pack as one rank holds it, under the names the KDA-hybrid trunk reads: this rank's half of every cut tensor
-//! (a whole pack is cut here, a rank pack is already), the hyper-connections and the latent's two expansions where the
-//! trunk looks for them, and each layer's experts stacked into one bank a projection.
+//! The pack as one rank holds it, for `trunk.bind`: this rank's half of every cut tensor (a whole pack is cut here, a
+//! rank pack is already), the latent's two expansions apart, and each layer's experts stacked into one bank a
+//! projection. Every other tensor keeps the release's name.
 //! copied_from: mlx-serve src/engines/mlx/load/glm_adapt.zig and src/sdk/config/model.zig at 70727897, and
 //! src/sdk/weights/glm5_cut.zig at b41c29277 (trimmed).
 
@@ -52,7 +52,6 @@ pub fn rankWeights(io: std.Io, a: std.mem.Allocator, dir: []const u8, c: *const 
     var w = try kit.weights.load.loadWeightsOpt(io, a, dir, .{ .shard_experts = true, .nocache = true, .keep_key = .{ .ctx = c, .keep = &keeps } });
     errdefer w.deinit();
     try cut(&w, sh);
-    try renameHyperConnections(&w);
     try splitLatent(&w, c, sh, s);
     try stackExperts(&w, c, s);
     return w;
@@ -98,30 +97,14 @@ pub fn cut(w: *Weights, sh: Shard) !void {
     w.tensor_parts.clearAndFree(w.allocator);
 }
 
-/// The map's names `keep` holds for, copied: a caller renames or drops them while it walks.
-fn names(w: *const Weights, a: std.mem.Allocator, comptime tail: []const u8, comptime anywhere: bool) ![][]const u8 {
+/// The map's names ending in `tail`, copied: a caller drops them while it walks.
+fn names(w: *const Weights, a: std.mem.Allocator, tail: []const u8) ![][]const u8 {
     var out: std.ArrayList([]const u8) = .empty;
     var it = w.map.keyIterator();
     while (it.next()) |k| {
-        if (if (anywhere) std.mem.indexOf(u8, k.*, tail) != null else std.mem.endsWith(u8, k.*, tail)) try out.append(a, try a.dupe(u8, k.*));
+        if (std.mem.endsWith(u8, k.*, tail)) try out.append(a, try a.dupe(u8, k.*));
     }
     return out.items;
-}
-
-/// `layers.N.hc_attn_fn` is `layers.N.attn_hc.fn` to the trunk.
-fn renameHyperConnections(w: *Weights) !void {
-    var arena = std.heap.ArenaAllocator.init(w.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    inline for (.{ "attn", "ffn" }) |which| {
-        const tag = ".hc_" ++ which ++ "_";
-        for (try names(w, a, tag, true)) |name| {
-            const at = std.mem.indexOf(u8, name, tag).?;
-            const kv = w.map.fetchRemove(name).?;
-            w.allocator.free(kv.key);
-            try w.put(try std.mem.concat(a, u8, &.{ name[0..at], "." ++ which ++ "_hc.", name[at + tag.len ..] }), kv.value);
-        }
-    }
 }
 
 /// The latent's expansion `kv_b_proj` (this rank's heads, each its key rows then its value rows) as the trunk's two
@@ -134,7 +117,7 @@ fn splitLatent(w: *Weights, c: *const Config, sh: Shard, s: mlx.mlx_stream) !voi
     const d: c_int = @intCast(c.dsa_head_dim);
     const r: c_int = @intCast(c.dsa_kv_lora_rank);
     const tail = ".kv_b_proj.weight";
-    for (try names(w, a, tail, false)) |name| {
+    for (try names(w, a, tail)) |name| {
         var g = kit.mlx_ops.Graph.init(w.allocator, s);
         defer g.deinit();
         const x = w.get(name).?;
@@ -157,10 +140,10 @@ fn stackExperts(w: *Weights, c: *const Config, s: mlx.mlx_stream) !void {
     defer arena.deinit();
     const a = arena.allocator();
     const tail = ".mlp.experts.0.gate_proj.weight";
-    for (try names(w, a, tail, false)) |first| {
+    for (try names(w, a, tail)) |first| {
         const base = first[0 .. first.len - ".0.gate_proj.weight".len];
         for ([_][]const u8{ "gate_proj", "up_proj", "down_proj" }) |proj| {
-            for ([_][]const u8{ "weight", "weight_scale_inv" }, [_][]const u8{ "weight", "scales" }) |leaf, bank_leaf| {
+            for ([_][]const u8{ "weight", "weight_scale_inv" }) |leaf| {
                 const vec = mlx.mlx_vector_array_new();
                 defer _ = mlx.mlx_vector_array_free(vec);
                 for (0..c.num_experts) |e| {
@@ -176,7 +159,7 @@ fn stackExperts(w: *Weights, c: *const Config, s: mlx.mlx_stream) !void {
                 errdefer _ = mlx.mlx_array_free(bank);
                 try mlx.check(mlx.mlx_stack_axis(&bank, vec, 0, s));
                 try mlx.check(mlx.mlx_array_eval(bank));
-                try w.put(try std.fmt.allocPrint(a, "{s}.{s}.{s}", .{ base, proj, bank_leaf }), bank);
+                try w.put(try std.fmt.allocPrint(a, "{s}.{s}.{s}", .{ base, proj, leaf }), bank);
             }
         }
     }
@@ -210,7 +193,7 @@ const testing = std.testing;
 const fixture = @import("fixture.zig");
 const config = @import("../config.zig");
 
-test "glm53_tp: each rank holds its half of the tiny pack under the trunk's names" {
+test "glm53_tp: each rank holds its half of the tiny pack" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const files = try fixture.files(arena.allocator());
@@ -232,7 +215,7 @@ test "glm53_tp: each rank holds its half of the tiny pack under the trunk's name
         for ([_]struct { []const u8, []const c_int }{
             .{ "lm_head.weight", &.{ 128, 128 } },
             .{ "model.language_model.embed_tokens.weight", &.{ 256, 128 } },
-            .{ at ++ "0.attn_hc.fn", &.{ 24, 512 } },
+            .{ at ++ "0.hc_attn_fn", &.{ 24, 512 } },
             .{ at ++ "0.self_attn.q_proj.weight", &.{ 128, 128 } },
             .{ at ++ "0.self_attn.q_conv1d.weight", &.{ 128, 1, 4 } },
             .{ at ++ "0.self_attn.f_a_proj.weight", &.{ 128, 128 } },
@@ -245,7 +228,7 @@ test "glm53_tp: each rank holds its half of the tiny pack under the trunk's name
             .{ at ++ "3.self_attn.indexer.wq_b.weight", &.{ 256, 128 } },
             .{ at ++ "3.mlp.gate.weight", &.{ 3, 128 } },
             .{ at ++ "3.mlp.experts.up_proj.weight", &.{ 3, 128, 128 } },
-            .{ at ++ "3.mlp.experts.down_proj.scales", &.{ 3, 1, 1 } },
+            .{ at ++ "3.mlp.experts.down_proj.weight_scale_inv", &.{ 3, 1, 1 } },
             .{ at ++ "3.mlp.shared_experts.down_proj.weight", &.{ 128, 128 } },
         }) |want| try testing.expectEqualSlices(c_int, want[1], mlx.getShape(w.get(want[0]) orelse return error.MissingWeight));
         for ([_][]const u8{ at ++ "4.enorm.weight", "model.visual.post_layernorm.weight", at ++ "3.mlp.experts.2.up_proj.weight" }) |gone| try testing.expect(w.get(gone) == null);

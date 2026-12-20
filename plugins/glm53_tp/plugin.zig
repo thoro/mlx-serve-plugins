@@ -13,6 +13,7 @@ const Shard = kit.weights.shard.Shard;
 const fp8 = @import("src/fp8/fp8_dynamic.zig");
 const layers = @import("src/glm/forward.zig");
 const pack = @import("src/load.zig");
+const trunk = @import("src/trunk.zig");
 const Rank = @import("src/rank.zig").Rank;
 const logitsOf = @import("src/rank.zig").logits;
 const fixture = @import("src/fixture.zig");
@@ -83,46 +84,18 @@ pub fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream, d: abi.DistOps) !*M
     const m = try gpa.create(Model);
     errdefer gpa.destroy(m);
     m.cfg = pack.rankConfig(whole, sh.size);
-    var res = kit.weights.resident.Resident.adopt(try pack.rankWeights(io, gpa, ctx.model_dir.slice(), whole, sh, s));
-    // The trunk holds its own references: the map's go once it has read them.
-    defer res.deinit();
-    const src = res.source();
-    var parsed = ctx.parsed.*;
-    parsed.private = &m.cfg;
-    // No host and no settings: neither a quant plugin nor the expert stream may take a tensor of a cut pack.
-    m.rank = .{ .dist = d, .trunk = try base.trunk.load(&.{ .model_dir = ctx.model_dir, .dir = ctx.dir, .parsed = &parsed, .stream = .{ .ctx = s.ctx }, .weights = &src }, .{}) };
-    errdefer base.host.unload(m.rank.trunk);
-    try checkWeights(m.rank.trunk);
+    var w = try pack.rankWeights(io, gpa, ctx.model_dir.slice(), whole, sh, s);
+    defer w.deinit();
+    m.rank = .{ .dist = d, .trunk = try trunk.bind(&m.cfg, &w, s) };
+    errdefer trunk.free(m.rank.trunk);
     // The stacked experts' sources stay in MLX's pool otherwise, at sizes no forward asks for.
     try mlx.check(mlx.mlx_clear_cache());
     return m;
 }
 
-/// Every FP8 projection on its 128 x 128 grid, before a forward reaches a kernel with one that is not.
-fn checkWeights(t: *const base.trunk.Model) !void {
-    for (t.layers) |*l| {
-        switch (l.mlp) {
-            .dense => |*w| try checkSwiglu(w),
-            .moe => |*w| {
-                try checkSwiglu(w);
-                try checkSwiglu(&(w.shared orelse return error.MissingWeight));
-            },
-        }
-        if (l.mixer == .dsa) inline for (.{ "q_a", "kv_a", "q_b", "o" }) |p| try checkGrid(@field(l.mixer.dsa, p));
-    }
-}
-
-fn checkSwiglu(w: anytype) !void {
-    inline for (.{ "gate", "up", "down" }) |p| try checkGrid(@field(w, p));
-}
-
-fn checkGrid(l: anytype) !void {
-    if (!fp8.claims(l.w, l.s)) return error.InvalidFp8Grid;
-}
-
 fn unload(mp: *anyopaque) callconv(.c) void {
     const m: *Model = @ptrCast(@alignCast(mp));
-    base.host.unload(m.rank.trunk);
+    trunk.free(m.rank.trunk);
     gpa.destroy(m);
 }
 

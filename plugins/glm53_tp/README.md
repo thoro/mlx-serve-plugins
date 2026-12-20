@@ -73,7 +73,8 @@ Install on both Macs, set `"enabled": true` for `glm53_tp` in `~/.mlx-serve/plug
 | Path | What it is |
 |---|---|
 | `config.zig`, `plugin.zig` | The claim, the parse, the refusals, the prompt's spans |
-| `src/load.zig` | A rank's half of the pack, under the names the kit's KDA-hybrid trunk reads |
+| `src/load.zig` | A rank's half of the pack, its experts stacked into banks |
+| `src/trunk.zig` | Those weights bound into the kit's KDA-hybrid trunk (copied, trimmed). The kit's own loader can also stream experts, which a plugin cannot link in its tests |
 | `src/rank.zig` | A rank's half of each sublayer, and the sums that join the halves |
 | `src/glm/` | The layer loop, hyper-connections and sparse attention of mlx-serve's `glm5_next` (copied, trimmed) |
 | `src/fp8/` | The FP8 kernels with their host reference and kernel contract (copied), and the two-rank split held to it |
