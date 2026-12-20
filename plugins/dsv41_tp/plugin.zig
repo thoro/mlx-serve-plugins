@@ -80,10 +80,12 @@ fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
     }
     dist = d.*;
     const s: mlx.mlx_stream = .{ .ctx = ctx.stream.ctx };
-    agreeToLoad(d.rank, readiness(ctx, s, d.rank), out) catch |e| {
+    const refused = agreeToLoad(d.rank, readiness(ctx, s, d.rank), out) catch |e| blk: {
         std.log.err("dsv41_tp: the ranks' load check failed: {t}", .{e});
         out.* = Verdict.named(.failed, @errorName(e));
+        break :blk null;
     };
+    if (refused) |r| std.log.warn("dsv41_tp: rank {d} refused the load: {s}", .{ r, out.why.slice() });
     if (!out.isOk()) return null;
     return loadModel(ctx, s, d.rank) catch |e| {
         std.log.err("dsv41_tp: load failed: {t}", .{e});
@@ -138,26 +140,26 @@ const check_words = 8;
 const check_magic: i32 = 0x44533431;
 
 /// Both ranks gather each other's readiness before either reads a weight, and refuse together by the first rank's name
-/// that is not ready: alone, one rank would load for minutes and then wait on a peer that refused.
-fn agreeToLoad(rank: u32, mine: Readiness, out: *Verdict) !void {
+/// that is not ready: alone, one rank would load for minutes and then wait on a peer that refused. Returns that rank.
+fn agreeToLoad(rank: u32, mine: Readiness, out: *Verdict) !?usize {
     const row = [check_words]i32{ check_magic, @bitCast(plan_word), 0, 0, 0, 0, @intCast(rank), @backingInt(mine) };
     var all: [2 * check_words]i32 = undefined;
     try gatherWords(&row, &all);
     for ([_][]const i32{ all[0..check_words], all[check_words..] }, 0..) |peer, i| {
         if (peer[0] != check_magic) {
             out.* = Verdict.refuse(.failed, "dsv41_tp: the other rank failed before its load (its log says why): the same pack and this plugin must be on both Macs");
-            return;
+            return null;
         }
         if (peer[1] != row[1]) {
             out.* = Verdict.refuse(.unsupported, "dsv41_tp: the two Macs run different builds of this plugin");
-            return;
+            return null;
         }
         const r = std.enums.fromInt(Readiness, peer[check_words - 1]) orelse return error.Dsv41TpLoadCheck;
         if (r == .ok) continue;
-        std.log.warn("dsv41_tp: rank {d} refused the load: {s}", .{ i, r.why() });
         out.* = .{ .code = .unsupported, .why = .of(r.why()) };
-        return;
+        return i;
     }
+    return null;
 }
 
 /// `row` of both ranks, in rank order.
@@ -466,17 +468,17 @@ fn fakeGather(comptime skew: i32) *const fn (?*anyopaque, abi.Array, *abi.Array)
 test "dsv41_tp: one rank's refusal refuses the load on both, by name, before a weight is read" {
     var out: Verdict = .ok;
     dist = .{ .rank = 0, .world_size = 2, .all_sum = &noCollective, .all_gather = fakeGather(0) };
-    try agreeToLoad(0, .ok, &out);
+    try testing.expectEqual(null, try agreeToLoad(0, .ok, &out));
     try testing.expect(out.isOk());
     // This rank is ready, the other's tables are cut for another rank.
     dist.all_gather = fakeGather(@backingInt(Readiness.wrong_part));
-    try agreeToLoad(0, .ok, &out);
+    try testing.expectEqual(1, try agreeToLoad(0, .ok, &out));
     try testing.expectEqual(Verdict.Code.unsupported, out.code);
     try testing.expect(std.mem.indexOf(u8, out.why.slice(), "EngramCutPartMismatch") != null);
-    // The other way round it is this rank that refuses; its peer reads the same row.
+    // Here it is this rank that refuses; its row is the first of the two.
     out = .ok;
     dist.all_gather = fakeGather(0);
-    try agreeToLoad(1, .no_nax, &out);
+    try testing.expectEqual(0, try agreeToLoad(1, .no_nax, &out));
     try testing.expect(std.mem.indexOf(u8, out.why.slice(), "M5 or later") != null);
 }
 
