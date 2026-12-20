@@ -13,18 +13,21 @@ rank. The last two refuse on both Macs before either reads a weight.
 **Served:** text, one request at a time. **Not served:** images, speculative decoding, the prefix cache, ablation,
 steering, streamed experts. Each turn reads its whole prompt again.
 
+There is no speculative decoding on this route. The host runs a plugin's draft rounds on rank 0 only (mlx-serve
+`src/engines/mlx/spec/wiring.zig:61`, `src/engines/mlx/plugin/driver.zig:1937`), so a drafter would leave rank 1
+behind in its sums. The plugin therefore sets no `native_drafter` and no `Caps.verify_truncates`.
+
 ## What it needs
 
-- mlx-serve main plus [#1793](https://github.com/ddalcu/mlx-serve/pull/1793) (head `08abc55df`), which loads packs whose
-  tensors are already cut for one rank. Build the server and the kit from that same tree.
-- TODO: once #1793 merges, move `MLX_SERVE_REF` to a main commit that has it. Until then `MLX_SERVE_REF` names the
-  commit the model was copied from.
+- mlx-serve main at or after `3b69b6236`, where [#1793](https://github.com/ddalcu/mlx-serve/pull/1793) merged. It loads
+  packs whose tensors are already cut for one rank. Build the server and the kit from that same tree (tested with
+  `7072789773b4`). `MLX_SERVE_REF` stays the commit the model code was copied from (`60ae12c3e`, see `NOTICE`).
 - Two Macs with an M5 or later, joined over Thunderbolt.
 
 ## Build and test
 
 ```sh
-# in an mlx-serve checkout of main with #1793 merged
+# in an mlx-serve checkout of main at or after 3b69b6236
 zig build kit -Doptimize=ReleaseFast
 ln -sfn "$PWD"/zig-out/kit/mlx-serve-plugin-kit-* <this repo>/.kit/kit
 mlx_lib="$PWD/lib/mlx/lib"

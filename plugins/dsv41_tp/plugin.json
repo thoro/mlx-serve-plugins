@@ -7,7 +7,7 @@
   "models": [
     "DeepSeek-V4.1 MLX packs the server's deepseek_v41 serves (resident experts), with an empty mlx-serve-dsv41_tp.json beside config.json on both Macs"
   ],
-  "requires_mlx_serve": "mlx-serve main with #1793 (head 08abc55df): packs already cut for one rank, LoadCtx.dist and the generic tensor route",
+  "requires_mlx_serve": "mlx-serve main at or after 3b69b6236 (#1793, which loads packs already cut for one rank), with LoadCtx.dist and the generic tensor route; tested with 7072789773b4",
   "fixture": "kit",
   "test_step": "test",
   "license": "MIT"
