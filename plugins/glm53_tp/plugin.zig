@@ -42,6 +42,7 @@ pub const table = abi.ModelTable{
 };
 
 const Verdict = abi.Verdict;
+const A = mlx.mlx_array;
 const gpa = std.heap.c_allocator;
 
 const Model = struct {
@@ -139,21 +140,35 @@ fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv
     return .ok;
 }
 
-/// The call's rows, at most one prompt launch's.
+/// The call's rows in spans of at most one prompt launch: the host's chunk is wider than the kernels take. Each span
+/// but the last is evaluated with the state it leaves, so the spans' memory does not add up and both ranks finish a
+/// span's sums before the next one's.
 fn run(m: *Model, ops: *const abi.CacheOps, f: *const abi.Forward, out: *abi.ForwardOut) !void {
     const t = m.rank.trunk;
-    if (f.rows > fp8.max_rows) return error.InvalidFp8Rows;
     var g = kit.mlx_ops.Graph.init(gpa, t.s);
     defer g.deinit();
     const ids = try g.adopt(try base.host.tokenIds(f));
-    const st: layers.Step = .{ .slots = .{ .ops = ops, .caches = f.caches.slice(), .positions = f.positions.slice() }, .eval_every = f.eval_every };
-    const h = try g.adopt(try layers.hidden(&m.rank, &st, ids));
+    const rows: c_int = @intCast(f.rows);
+    var hidden: std.ArrayList(A) = .empty;
+    defer hidden.deinit(gpa);
+    var at: c_int = 0;
+    while (at < rows) {
+        const end = @min(rows, at + fp8.max_rows);
+        const pos = [_]u32{f.positions.slice()[0] + @as(u32, @intCast(at))};
+        const st: layers.Step = .{ .slots = .{ .ops = ops, .caches = f.caches.slice(), .positions = &pos }, .eval_every = f.eval_every };
+        const h = try g.adopt(try layers.hidden(&m.rank, &st, try g.sliceAxis(ids, 1, at, end)));
+        if (end < rows) try st.slots.evalWith(h, @intCast(t.layers.len));
+        try hidden.append(gpa, h);
+        at = end;
+    }
+    const last = hidden.items[hidden.items.len - 1];
+    const all = if (f.want_hidden or f.logits == .all_rows) try g.concat(hidden.items, 1) else last;
     if (f.logits != .none) {
-        const n = mlx.getShape(h)[1];
-        const read = if (f.logits == .all_rows) h else try g.sliceAxis(h, 1, n - 1, n);
+        const n = mlx.getShape(last)[1];
+        const read = if (f.logits == .all_rows) all else try g.sliceAxis(last, 1, n - 1, n);
         out.logits = .{ .ctx = (try logitsOf(&m.rank, read)).ctx };
-    } else if (!f.want_hidden) try mlx.check(mlx.mlx_array_eval(h));
-    if (f.want_hidden) out.hidden = .{ .ctx = g.escape(h).ctx };
+    } else if (!f.want_hidden) try mlx.check(mlx.mlx_array_eval(last));
+    if (f.want_hidden) out.hidden = .{ .ctx = g.escape(all).ctx };
 }
 
 /// KDA layers keep a recurrent state; every fourth layer caches one latent row `k` and the indexer's key and pool gate
