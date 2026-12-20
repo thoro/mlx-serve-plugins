@@ -4690,7 +4690,16 @@ fn promptSumRun(rows: usize, span: usize, halves: bool) usize {
 /// `x` summed over the two ranks, in `m.act`: bf16 parts as they are, one rounding of their f32 sum as the cast back
 /// makes (JACCL rounds on the CPU, so a tie can land apart); a wider part wider at decode width, so the sum rounds once.
 pub fn tpSum(sc: *Scope, m: *const Dsv41Model, x: A) !A {
-    const part = if (mlx.mlx_array_dtype(x) == m.act or dim(x, 0) > region_rows) try sc.astype(x, m.act) else try sc.astype(x, .float32);
+    return if (dim(x, 0) > region_rows) sumAs(sc, m, x, m.act) else tpDecodeSum(sc, m, x);
+}
+
+/// `tpSum` of decode rows, however many requests they are: a part wider than `m.act` crosses in f32.
+pub fn tpDecodeSum(sc: *Scope, m: *const Dsv41Model, x: A) !A {
+    return sumAs(sc, m, x, if (mlx.mlx_array_dtype(x) == m.act) m.act else .float32);
+}
+
+fn sumAs(sc: *Scope, m: *const Dsv41Model, x: A, dt: mlx.mlx_dtype) !A {
+    const part = try sc.astype(x, dt);
     return sc.astype(try sc.keep(try clusterHooks().allSum(part)), m.act);
 }
 

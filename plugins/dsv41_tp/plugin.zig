@@ -314,8 +314,8 @@ fn handOut(m: *const Model, logits: A, want: abi.Logits) !A {
     return o;
 }
 
-/// The settings every cut of the prompt path follows from, checked at load: equal builds cut a prompt alike.
-const plan_word: u32 = @truncate(std.hash.Wyhash.hash(0, version ++ std.fmt.comptimePrint(" chunk={d}", .{dsv41.prompt_chunk})));
+/// The settings every cut of a prompt and of a batch follows from, checked at load: equal builds cut alike.
+const plan_word: u32 = @truncate(std.hash.Wyhash.hash(0, version ++ std.fmt.comptimePrint(" chunk={d} step={d}", .{ dsv41.prompt_chunk, batch.max_states })));
 
 /// A prompt's first forward, before anything is built: both ranks' rows, logits mode and ids gathered and compared. The
 /// host hands both ranks the same forward and nothing else tells a rank what the other runs, so a difference fails the
@@ -615,7 +615,7 @@ const Driven = struct {
 };
 const plugin_file = @This();
 
-test "dsv41_tp batch: every request's logits are the bytes it gets alone, at 1 to 19 requests, through ends and reuse" {
+test "dsv41_tp batch: every request's logits are the bytes it gets alone, at 1 to 35 requests, through ends and reuse" {
     try batch_test.run(Driven, fixture.v41Files, 0);
 }
 

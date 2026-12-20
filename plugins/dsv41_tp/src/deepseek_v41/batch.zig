@@ -25,8 +25,10 @@ const Scope = dsv41.Scope;
 const State = dsv41.State;
 const Split = dsv41.Split;
 
-/// The most requests one step takes: the rows the experts' launches and the decode-width sums serve.
-pub const max_states = @min(dsv41.region_rows, dsv41.tp_moe_cap);
+/// The most requests one step takes.
+pub const max_states = 32;
+/// The most rows the experts' launches and the product twins take; a wider step runs them in near-equal parts.
+const launch_rows = @min(dsv41.tp_moe_cap, gtwin.max_rows, dkern.qmv_twin.max_rows);
 
 /// What a step over several requests launches that one request's step does not.
 pub const Kernels = struct {
@@ -61,13 +63,13 @@ fn twinAgrees(gpa: std.mem.Allocator, m: *const Model, twin: *const dkern.qmv_tw
     const l = &m.layers[0].wo_b;
     if (!isMxfp8(l) or m.act != .bfloat16) return false;
     const k: usize = 4 * dim(l.w, 1);
-    const vals = try gpa.alloc(f32, max_states * k);
+    const vals = try gpa.alloc(f32, launch_rows * k);
     defer gpa.free(vals);
     var rnd: std.Random.DefaultPrng = .init(1);
     for (vals) |*v| v.* = 2 * rnd.random().float(f32) - 1;
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
-    const x = try sc.astype(try sc.keep(mlx.mlx_array_new_data(vals.ptr, &[_]c_int{ max_states, ci(k) }, 2, .float32)), .bfloat16);
+    const x = try sc.astype(try sc.keep(mlx.mlx_array_new_data(vals.ptr, &[_]c_int{ launch_rows, ci(k) }, 2, .float32)), .bfloat16);
     const each = try eachRow(&sc, l, x);
     for (dkern.qmv_twin.served_variants) |v| {
         const y = try sc.keep(try twin.linear(sc.s, try sc.slice(x, 0, 0, v.nr), l.w, l.s) orelse return false);
@@ -94,6 +96,13 @@ fn isMxfp8(l: *const dsv41.Lin) bool {
 
 /// `l` over `x`, a row a request, each row the words `l.apply` gives it alone.
 fn rowWords(sc: *Scope, m: *const Model, l: *const dsv41.Lin, x: A) !A {
+    var ys: [max_states]A = undefined;
+    var i: usize = 0;
+    while (cut(dim(x, 0), launch_rows, i)) |r| : (i += 1) ys[i] = try launchWords(sc, m, l, try sc.slice(x, 0, r[0], r[1]));
+    return sc.concat(ys[0..i], 0);
+}
+
+fn launchWords(sc: *Scope, m: *const Model, l: *const dsv41.Lin, x: A) !A {
     if (l.s.ctx == null) {
         if (try gtwin.linear(sc.s, x, l.w)) |y| return sc.keep(y);
     } else if (isMxfp8(l)) if (m.batch.twin) |*t| if (try t.linear(sc.s, x, l.w, l.s)) |y| return sc.keep(y);
@@ -241,14 +250,24 @@ fn layer(sc: *Scope, m: *Model, b: *Step, li: usize) !void {
     const x = try engramIn(sc, m, sp, li);
     var sa: Split = undefined;
     const ao = try fusedAttention(sc, m, b, li, x, &sa) orelse try rowAttention(sc, m, b, li, x, &sa);
-    const p = try ffnIn(sc, m, li, x, try dsv41.tpSum(sc, m, ao), &sa);
-    const experts = try dsv41.moeFused(sc, m, ly, p[4], p[5], p[6]) orelse blk: {
-        var ys: [max_states]A = undefined;
-        for (ys[0..sp.L], 0..) |*y, k| y.* = try dsv41.moePartial(sc, m, ly, try row(sc, p[4], k), try row(sc, p[5], k), try row(sc, p[6], k));
-        break :blk try sc.concat(ys[0..sp.L], 0);
-    };
-    dsv41.hold(&sp.xs[0], try dsv41.hcExpand(sc, p[0], try dsv41.tpSum(sc, m, experts), &.{ .pre = p[1], .post = p[2], .comb = p[3] }));
+    const p = try ffnIn(sc, m, li, x, try dsv41.tpDecodeSum(sc, m, ao), &sa);
+    const experts = try expertRows(sc, m, ly, p[4..7], launch_rows) orelse (try expertRows(sc, m, ly, p[4..7], 1)).?;
+    dsv41.hold(&sp.xs[0], try dsv41.hcExpand(sc, p[0], try dsv41.tpDecodeSum(sc, m, experts), &.{ .pre = p[1], .post = p[2], .comb = p[3] }));
     dsv41.hold(&sp.pres[0], p[1]);
+}
+
+/// This rank's experts over every row's normed input, routes and weights `h`, at most `most` rows a launch; null where the
+/// fused kernels decline several rows.
+fn expertRows(sc: *Scope, m: *const Model, ly: *const dsv41.Layer, h: *const [3]A, most: usize) !?A {
+    var ys: [max_states]A = undefined;
+    var i: usize = 0;
+    while (cut(dim(h[0], 0), most, i)) |r| : (i += 1) {
+        var part: [3]A = undefined;
+        for (h, &part) |x, *o| o.* = try sc.slice(x, 0, r[0], r[1]);
+        ys[i] = try dsv41.moeFused(sc, m, ly, part[0], part[1], part[2]) orelse
+            if (most > 1) return null else try dsv41.moePartial(sc, m, ly, part[0], part[1], part[2]);
+    }
+    return try sc.concat(ys[0..i], 0);
 }
 
 /// The stream entering layer `li`, its Engram write in it (`dsv41.spanIn`).

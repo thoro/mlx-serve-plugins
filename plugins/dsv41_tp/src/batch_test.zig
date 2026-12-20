@@ -16,11 +16,15 @@ const gpa = std.heap.c_allocator;
 
 /// The other rank holds half of what this one does in a sum, and the same rows in a gather.
 const Peer = struct {
+    /// Sums run since the last look.
+    var sums: usize = 0;
+
     fn ops(rank: u32) abi.DistOps {
         return .{ .rank = rank, .world_size = 2, .all_sum = &sum, .all_gather = &gather };
     }
 
     fn sum(_: ?*anyopaque, x: abi.Array, out: *abi.Array) callconv(.c) abi.Verdict {
+        sums += 1;
         const a: A = .{ .ctx = x.ctx };
         const half = mlx.mlx_array_new_float(0.5);
         defer _ = mlx.mlx_array_free(half);
@@ -97,15 +101,18 @@ pub fn Rig(comptime P: type) type {
             self.arena.deinit();
         }
 
-        /// The host's forward: `ids` at `slots`' `positions`, `[slots, vocab]` f32 in the arena.
+        /// The host's forward: `ids` at `slots`' `positions`, `[slots, vocab]` f32 in the arena. A decode step sums twice a
+        /// layer for up to 32 slots together, as it does for one.
         fn call(self: *Self, mode: abi.Mode, slots: []const u32, positions: []const u32, ids: []const u32) ![]const f32 {
             const f: abi.Forward = .{ .mode = mode, .rows = @intCast(if (mode == .batched_rows) 1 else ids.len), .tokens = .of(ids), .slots = .of(slots), .positions = .of(positions) };
             var out: abi.ForwardOut = .{};
+            Peer.sums = 0;
             const v = P.table.forward(self.m, &f, &out);
             if (!v.isOk()) {
                 std.debug.print("forward: {s}\n", .{v.why.slice()});
                 return error.Forward;
             }
+            if (mode != .prefill) try testing.expectEqual(2 * self.m.mdl.n_layers * ((slots.len + 31) / 32), Peer.sums);
             const a: A = .{ .ctx = out.logits.ctx };
             defer _ = mlx.mlx_array_free(a);
             try mlx.check(mlx.mlx_array_eval(a));
@@ -143,9 +150,9 @@ pub fn Rig(comptime P: type) type {
 
         /// One batched step of `live`, taken from `first` on and round: each row must be its request's own.
         fn together(self: *Self, live: []Live, first: usize) !void {
-            var slots: [32]u32 = undefined;
-            var positions: [32]u32 = undefined;
-            var ids: [32]u32 = undefined;
+            var slots: [35]u32 = undefined;
+            var positions: [35]u32 = undefined;
+            var ids: [35]u32 = undefined;
             const n = live.len;
             for (0..n) |i| {
                 const r = &live[(first + i) % n];
@@ -209,10 +216,11 @@ pub fn Rig(comptime P: type) type {
             self.release(1);
         }
 
-        /// 1, 2, 4, 16 and more requests than one step takes, of mixed lengths, their order turning from step to step.
+        /// From one request to more than a step takes, of mixed lengths, their order turning from step to step. Past 16 a
+        /// step runs some launches in parts.
         pub fn widths(self: *Self) !void {
-            for ([_]usize{ 1, 2, 4, 16, 19 }) |n| {
-                var live: [19]Live = undefined;
+            for ([_]usize{ 1, 2, 4, 16, 17, 31, 32, 35 }) |n| {
+                var live: [35]Live = undefined;
                 for (live[0..n], 0..) |*r, i| r.* = try self.start(@intCast(100 + i), i % lens.len);
                 for (0..3) |t| try self.together(live[0..n], t);
                 for (live[0..n]) |r| self.release(r.slot);

@@ -19,7 +19,7 @@ other requests wait for it.
 Each request has a decode state of its own (window, compressed rows, index keys, open pool, token history, the prompt's
 read-ahead), named by the host's slot id, made by the request's first forward and freed by `release_slot`. A step over N
 requests makes the same three kinds of exchange one request's step makes, each carrying N rows: two sums a layer, one gather
-an Engram layer, one gather for the logits. The host's `--max-concurrent` sets how many requests are live; past 16 a step
+an Engram layer, one gather for the logits. The host's `--max-concurrent` sets how many requests are live; past 32 a step
 runs as several.
 
 A request's logits do not depend on who shares its steps. Work on a request's state runs on its own. A weight is read once
