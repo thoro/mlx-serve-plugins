@@ -1,6 +1,5 @@
 //! The MoE for decode rows (R = 1..`max_rows`) over mxfp4 routed experts, in two launches: gate/up with the clamped
-//! SwiGLU and the shared expert's, then the down projections, the combine and the hc expand. `moe_up.zig` and
-//! `moe_down.zig` serve the affine 2- and 3-bit packs; this serves the pack that keeps the release's experts as shipped.
+//! SwiGLU and the shared expert's, then the down projections, the combine and the hc expand.
 //! copied_from: mlx-serve src/plugins/deepseek_v41/decode/moe_fp4.zig at 60ae12c3 (trimmed).
 
 const std = @import("std");
@@ -8,14 +7,13 @@ const mlx = @import("mlx_serve").mlx;
 const kernelSource = @import("../../kernel_text.zig").source;
 const dsv41 = @import("../deepseek_v41.zig");
 const decode = @import("decode.zig");
-const moe_up = @import("moe_up.zig");
 const params = @import("mlx_serve").quant.params;
 
 const A = mlx.mlx_array;
 
 pub const UP_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_moe_fp4_up.metal");
 pub const DOWN_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_moe_fp4_down.metal");
-pub const HEADER = moe_up.HEADER ++ kernelSource("plugins/deepseek_v41/kernels/dec_moe_fp4_header.metal");
+pub const HEADER = kernelSource("plugins/deepseek_v41/kernels/dec_moe_up_header.metal") ++ kernelSource("plugins/deepseek_v41/kernels/dec_moe_fp4_header.metal");
 /// Rows the two launches take (`moeFused`).
 pub const max_rows = dsv41.region_rows;
 
