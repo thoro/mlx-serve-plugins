@@ -1833,8 +1833,8 @@ fn wireLoaded(m: *const Dsv41Model) !void {
     try mlx.check(mlx.mlx_array_eval(o));
 }
 
-/// The arrays inside `v` (structs, optionals and arrays of them).
-fn collectArrays(gpa: std.mem.Allocator, xs: *std.ArrayList(A), v: anytype) !void {
+/// The arrays inside `v` (structs, optionals, arrays and slices of them).
+pub fn collectArrays(gpa: std.mem.Allocator, xs: *std.ArrayList(A), v: anytype) !void {
     const T = @TypeOf(v);
     if (T == A) {
         if (v.ctx != null) try xs.append(gpa, v);
@@ -1844,6 +1844,7 @@ fn collectArrays(gpa: std.mem.Allocator, xs: *std.ArrayList(A), v: anytype) !voi
         .@"struct" => |s| inline for (s.field_names) |name| try collectArrays(gpa, xs, @field(v, name)),
         .optional => if (v) |x| try collectArrays(gpa, xs, x),
         .array => for (v) |x| try collectArrays(gpa, xs, x),
+        .pointer => |p| if (p.size == .slice) for (v) |x| try collectArrays(gpa, xs, x),
         else => {},
     }
 }

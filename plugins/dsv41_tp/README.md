@@ -66,6 +66,7 @@ mlx-serve plugin install zig-out/lib/libdsv41_tp.dylib
 `gpu-test` runs the kernel, pair, batch and draft tests on an M5 or later only; elsewhere they are skipped. Its slot and refusal
 tests run everywhere, and so does "the host's weight load accepts a pack this plugin keeps nothing of", which fails with
 `NoWeightFiles` without the loader fix above.
+`DSV41TP_PROFILE=1` on rank 0 logs where a batched decode step's time goes, every 32 steps (`src/deepseek_v41/trace.zig`).
 
 `tests/test_one_slot_pin.sh "$PWD/../../.kit/kit" "$mlx_lib"` builds this version and `07234cb` and compares one request's
 logits byte for byte. Run it after any change to the decode path (M5 or later).

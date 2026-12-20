@@ -219,8 +219,8 @@ pub fn Rig(comptime P: type) type {
 
         /// From one request to more than a step takes, of mixed lengths, their order turning from step to step. Past 16 a
         /// step runs some launches in parts.
-        pub fn widths(self: *Self) !void {
-            for ([_]usize{ 1, 2, 4, 16, 17, 31, 32, 35 }) |n| {
+        pub fn widths(self: *Self, sizes: []const usize) !void {
+            for (sizes) |n| {
                 var live: [35]Live = undefined;
                 for (live[0..n], 0..) |*r, i| r.* = try self.start(@intCast(100 + i), i % lens.len);
                 for (0..3) |t| try self.together(live[0..n], t);
@@ -262,6 +262,12 @@ pub fn run(comptime P: type, comptime pack: anytype, rank: u32) !void {
     try rig.overlaps();
     try rig.runAlone();
     try rig.repeats(10);
-    try rig.widths();
+    const tracing = &rig.m.mdl.batch.trace;
+    tracing.* = null;
+    try rig.widths(&.{ 1, 2, 4, 16, 17, 31, 32, 35 });
     try rig.churn();
+    // `DSV41TP_PROFILE`: the steps that wait and the ones between them give the same bytes.
+    tracing.* = .{};
+    try rig.widths(&.{ 2, 16 });
+    try testing.expectEqual(2, tracing.*.?.waited);
 }
