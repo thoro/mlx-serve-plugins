@@ -13,5 +13,6 @@ Q q{scales, biases};
 if constexpr (SCHED == 1) {
   omlx_gqmm::gather_db<T,Q,G>(x,(const device uint8_t*)w,q,desc,y_col,y,params[0],params[1],Ws,simdgroup_index_in_threadgroup,thread_index_in_simdgroup);
 } else {
+  desc.w = uint(x_shape[0]);
   omlx_gqmm::gather_seg<T,Q,G,ALIGN_N,ALIGN_K>(x,(const device uint8_t*)w,q,desc,y_col,y,params[0],params[1],Ws,simdgroup_index_in_threadgroup,thread_index_in_simdgroup);
 }

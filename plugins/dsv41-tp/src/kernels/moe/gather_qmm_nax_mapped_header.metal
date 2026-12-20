@@ -35,20 +35,12 @@ METAL_FUNC void sub_step_map(
   NAXTile<WT, kTN, kTK> Btile;
   if constexpr (FULL) {
     NAXTile<T, kTM, kTK> Atile;
-
-    volatile int compiler_barrier;
-
+    static_assert(kTN == 2 && kTK == 2, "one 16 x 32 x 32 call a row fragment");
     load_a_map<T, kTM>(Atile, xk, a_off, 0);
-    Btile.template load<WT, BKP, 1>(ws);
-
-    tile_matmad_nax(
-        Dtile,
-        Atile,
-        metal::bool_constant<false>{},
-        Btile,
-        metal::bool_constant<true>{});
-
-    (void)compiler_barrier;
+    STEEL_PRAGMA_UNROLL
+    for (short mm = 0; mm < kTM; mm++) {
+      mma_half<T, WT, BKP>(Dtile.frag_at(mm, 0), Dtile.frag_at(mm, 1), Atile.frag_at(mm, 0), Atile.frag_at(mm, 1), ws);
+    }
   } else {
     const short2 sc = BaseNAXFrag::get_coord();
     Btile.template load<WT, BKP, 1>(ws);
@@ -58,30 +50,8 @@ METAL_FUNC void sub_step_map(
         NAXTile<T, 1, kTK> Arow;
         load_a_map<T, 1>(Arow, xk, a_off, mm);
         STEEL_PRAGMA_UNROLL
-        for (short h = 0; h < 2; h++) {
-          if (mm * 16 + h * 8 + sc.y >= sgp_sm) {
-            STEEL_PRAGMA_UNROLL
-            for (short kk = 0; kk < kTK; kk++) {
-              STEEL_PRAGMA_UNROLL
-              for (short c = 0; c < 4; c++) {
-                Arow.frag_at(0, kk)[h * 4 + c] = T(0);
-              }
-            }
-          }
-        }
-        STEEL_PRAGMA_UNROLL
         for (short nn = 0; nn < kTN; nn += 2) {
-          STEEL_PRAGMA_UNROLL
-          for (short kk = 0; kk < kTK; kk++) {
-            BaseNAXFrag::mma(
-                Dtile.frag_at(mm, nn),
-                Dtile.frag_at(mm, nn + 1),
-                Arow.frag_at(0, kk),
-                metal::bool_constant<false>{},
-                Btile.frag_at(nn, kk),
-                Btile.frag_at(nn + 1, kk),
-                metal::bool_constant<true>{});
-          }
+          mma_half<T, WT, BKP>(Dtile.frag_at(mm, nn), Dtile.frag_at(mm, nn + 1), Arow.frag_at(0, 0), Arow.frag_at(0, 1), ws);
         }
       }
     }
@@ -204,10 +174,10 @@ METAL_FUNC void gather_mapped_seg(
   // whole once each holds a row.
   dispatch_bool((MAP && WHOLE) ? sgp_sm > 16 : sgp_sm == kSM, [&](auto kAlignedM) {
     for (int k = 0; k < K_it; k++) {
+      if (loads && row_live) loader.fetch(k);
       threadgroup_barrier(mem_flags::mem_threadgroup);
       if (loads) {
         if (row_live) {
-          loader.fetch(k);
           loader.store(Ws);
         } else {
           loader.zero(Ws);

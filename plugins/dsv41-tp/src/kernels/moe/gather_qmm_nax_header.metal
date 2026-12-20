@@ -3,6 +3,7 @@
 // Ported from oMLX (jundot/omlx) omlx/patches/m5_gather_qmm_nax.py @ d6b2b92.
 // Copyright © 2025 Apple Inc. Adapted from MLX steel/gemm/nax.h.
 #include <MetalPerformancePrimitives/MetalPerformancePrimitives.h>
+#include <metal_tensor>
 #define STEEL_CONST static constant constexpr const
 #define STEEL_PRAGMA_UNROLL _Pragma("clang loop unroll(full)")
 #define STEEL_PRAGMA_NO_UNROLL _Pragma("clang loop unroll(disable)")
@@ -360,6 +361,59 @@ struct TileLoader {
   }
 };
 
+// One 32-deep sub-step of 16 full rows with the unit reading its operands itself: the activations from device memory
+// (rows K apart) and the weight tile from threadgroup memory (rows BKP apart). It runs the K steps two 16-deep fragment
+// calls run, in their order, so the words are the same; no fragment is loaded. The seg gather's sub-steps take it.
+template <typename T, typename WT, int BKP>
+METAL_FUNC void mma_mem(
+    thread metal::vec<float, 8>& c0,
+    thread metal::vec<float, 8>& c1,
+    const device T* a,
+    const int K,
+    const threadgroup WT* b) {
+  using ext_t = metal::dextents<int, 2>;
+  using str_t = metal::array<int, 2>;
+  constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+      16, 32, 32, false, true, true,
+      mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+  mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+  tensor<device T, ext_t, metal::tensor_inline> a_t((device T*)a, ext_t(32, 16), str_t{1, K});
+  tensor<threadgroup WT, ext_t, metal::tensor_inline> b_t((threadgroup WT*)b, ext_t(32, 32), str_t{1, BKP});
+  auto a0 = a_t.template slice<32, 16>(0, 0);
+  auto b0 = b_t.template slice<32, 32>(0, 0);
+  auto c = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();
+  STEEL_PRAGMA_UNROLL
+  for (short i = 0; i < 8; i++) { c[i] = c0[i]; c[8 + i] = c1[i]; }
+  op.run(a0, b0, c);
+  STEEL_PRAGMA_UNROLL
+  for (short i = 0; i < 8; i++) { c0[i] = c[i]; c1[i] = c[8 + i]; }
+}
+
+// The same sub-step where the activations are fragments already (rows through a row map, a tile's last rows): they go
+// in as the call's cooperative left operand, and the unit reads only the weight tile itself. The same words.
+template <typename T, typename WT, int BKP>
+METAL_FUNC void mma_half(
+    thread metal::vec<float, 8>& c0,
+    thread metal::vec<float, 8>& c1,
+    const thread metal::vec<T, 8>& a0,
+    const thread metal::vec<T, 8>& a1,
+    const threadgroup WT* b) {
+  using ext_t = metal::dextents<int, 2>;
+  using str_t = metal::array<int, 2>;
+  constexpr auto desc = mpp::tensor_ops::matmul2d_descriptor(
+      16, 32, 32, false, true, true,
+      mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
+  mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
+  tensor<threadgroup WT, ext_t, metal::tensor_inline> b_t((threadgroup WT*)b, ext_t(32, 32), str_t{1, BKP});
+  auto b0 = b_t.template slice<32, 32>(0, 0);
+  auto a = op.template get_left_input_cooperative_tensor<T, WT, float>();
+  auto c = op.template get_destination_cooperative_tensor<metal::remove_addrspace_t<decltype(a)>, decltype(b0), float>();
+  STEEL_PRAGMA_UNROLL
+  for (short i = 0; i < 8; i++) { a[i] = a0[i]; a[8 + i] = a1[i]; c[i] = c0[i]; c[8 + i] = c1[i]; }
+  op.run(a, b0, c);
+  STEEL_PRAGMA_UNROLL
+  for (short i = 0; i < 8; i++) { c0[i] = c[i]; c1[i] = c[8 + i]; }
+}
 
 // One 32-deep sub-step of a simdgroup's 32 x 32 block: full row blocks run
 // tile_matmad_nax; partial ones skip the 16-row fragments without rows
@@ -373,41 +427,25 @@ METAL_FUNC void sub_step(
     const short sgp_sm) {
   NAXTile<WT, kTN, kTK> Btile;
   if constexpr (FULL) {
-    NAXTile<T, kTM, kTK> Atile;
-
-    volatile int compiler_barrier;
-
-    Atile.load(xn, K);
-    Btile.template load<WT, BKP, 1>(ws);
-
-    tile_matmad_nax(
-        Dtile,
-        Atile,
-        metal::bool_constant<false>{},
-        Btile,
-        metal::bool_constant<true>{});
-
-    (void)compiler_barrier;
+    static_assert(kTN == 2 && kTK == 2, "one 16 x 32 x 32 call a row fragment");
+    STEEL_PRAGMA_UNROLL
+    for (short mm = 0; mm < kTM; mm++) {
+      mma_mem<T, WT, BKP>(Dtile.frag_at(mm, 0), Dtile.frag_at(mm, 1), xn + mm * 16 * K, K, ws);
+    }
   } else {
     Btile.template load<WT, BKP, 1>(ws);
     STEEL_PRAGMA_UNROLL
     for (short mm = 0; mm < kTM; mm++) {
       if (mm * 16 < sgp_sm) {
+        if (sgp_sm - mm * 16 >= 16) {
+          mma_mem<T, WT, BKP>(Dtile.frag_at(mm, 0), Dtile.frag_at(mm, 1), xn + mm * 16 * K, K, ws);
+          continue;
+        }
         NAXTile<T, 1, kTK> Arow;
         Arow.load_safe(xn + mm * 16 * K, K, short2(kSK, sgp_sm - mm * 16));
         STEEL_PRAGMA_UNROLL
         for (short nn = 0; nn < kTN; nn += 2) {
-          STEEL_PRAGMA_UNROLL
-          for (short kk = 0; kk < kTK; kk++) {
-            BaseNAXFrag::mma(
-                Dtile.frag_at(mm, nn),
-                Dtile.frag_at(mm, nn + 1),
-                Arow.frag_at(0, kk),
-                metal::bool_constant<false>{},
-                Btile.frag_at(nn, kk),
-                Btile.frag_at(nn + 1, kk),
-                metal::bool_constant<true>{});
-          }
+          mma_half<T, WT, BKP>(Dtile.frag_at(mm, nn), Dtile.frag_at(mm, nn + 1), Arow.frag_at(0, 0), Arow.frag_at(0, 1), ws);
         }
       }
     }
@@ -475,7 +513,10 @@ METAL_FUNC void gather_seg(
   const device T* xn = x + tm * K;
   const threadgroup WT* ws = Ws + tn * BKP;
 
-  const short fetched = sgp_sm;
+  // Only the stored rows count. The last fragment can read ahead inside the same activation matrix.
+  const short rounded = (sgp_sm + 15) & ~15;
+  const int left = int(desc.w) - row_start - tm;
+  const short fetched = rounded <= left ? rounded : sgp_sm;
   dispatch_bool(fetched == kSM, [&](auto kAlignedM) {
     for (int k = 0; k < K_it; k++) {
       threadgroup_barrier(mem_flags::mem_threadgroup);
