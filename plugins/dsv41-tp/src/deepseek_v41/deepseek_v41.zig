@@ -1210,6 +1210,57 @@ pub const ATTN_SM_SOURCE = kernelSource("plugins/deepseek_v41/kernels/attn_sm.me
 pub const ATTN_PV_SOURCE = kernelSource("plugins/deepseek_v41/kernels/attn_pv.metal");
 pub const MPP_HEADER = kernelSource("kernels/common/mpp_tensor.metal");
 
+/// A full piece's spans' attention evaluated stage by stage. A piece's sum is
+/// committed at its last span, and MLX encodes what it needs span by span: scores, softmax, heads, then the next
+/// span's, each softmax and heads launch behind a barrier (it reads what the launch before wrote). Here the piece
+/// first commits its spans' scores, then their probabilities: the launches of a stage read nothing a launch of the
+/// same stage wrote, so they share an epoch and their tails overlap. The arrays, the launches and their inputs are
+/// the same; only the order MLX encodes them in changes, so the words are the same.
+pub const AttnStages = struct {
+    /// Span k's scores and probabilities (retained; none where its attention kept none, or once its piece took them).
+    s: []A,
+    p: []A,
+    /// The span whose attention is being built.
+    k: usize = 0,
+
+    fn init(gpa: std.mem.Allocator, spans: usize) !AttnStages {
+        const s = try gpa.alloc(A, 2 * spans);
+        @memset(s, none);
+        return .{ .s = s[0..spans], .p = s[spans..] };
+    }
+    fn deinit(st: *AttnStages, gpa: std.mem.Allocator) void {
+        for (st.s) |*x| holdOwned(x, none);
+        for (st.p) |*x| holdOwned(x, none);
+        gpa.free(st.s.ptr[0 .. 2 * st.s.len]);
+    }
+    /// The gather's lazy scores and probabilities of span `k`.
+    fn keep(st: *AttnStages, s: A, p: A) void {
+        if (st.k >= st.s.len) return;
+        hold(&st.s[st.k], s);
+        hold(&st.p[st.k], p);
+    }
+    /// Spans [first, end): their scores committed, then their probabilities; the handles dropped.
+    fn commit(st: *AttnStages, gpa: std.mem.Allocator, ranges: []const [2]usize) !void {
+        var ev: std.ArrayList(A) = .empty;
+        defer ev.deinit(gpa);
+        for ([_][]A{ st.s, st.p }) |stage| {
+            ev.clearRetainingCapacity();
+            for (ranges) |r| for (stage[r[0]..@min(r[1], stage.len)]) |x| {
+                if (x.ctx != null) try ev.append(gpa, x);
+            };
+            if (ev.items.len > 0) try asyncEvalAll(ev.items);
+        }
+        for (ranges) |r| for (r[0]..@min(r[1], st.s.len)) |k| {
+            holdOwned(&st.s[k], none);
+            holdOwned(&st.p[k], none);
+        };
+    }
+};
+
+/// The position from which a full piece's spans' attention is evaluated stage by stage (`AttnStages`), as prod's
+/// pair is set; before it, span by span. Only the commit order moves, never a word.
+const attn_order_from: usize = 196608;
+
 pub const GatherAttn = struct {
     qk: mlx.mlx_fast_metal_kernel,
     sm: mlx.mlx_fast_metal_kernel,
@@ -1217,6 +1268,29 @@ pub const GatherAttn = struct {
 
     /// The query tail: `qk` over the unroped heads and their roped tail.
     qk_t: mlx.mlx_fast_metal_kernel,
+    /// A 32-head rank's scores and heads on the fragment kernels.
+    frag: ?Frag = null,
+    /// The layer's spans' scores and probabilities kept for its pieces to commit stage by stage (null outside such a
+    /// layer).
+    stages: ?*AttnStages = null,
+    pub const Frag = struct {
+        qk: mlx.mlx_fast_metal_kernel,
+        pv: mlx.mlx_fast_metal_kernel,
+
+        fn init() !Frag {
+            const qk = try buildKernel("dsv41tp_attn_qk_frag4", &.{ "q", "kw", "comp", "picks", "meta", "qt" }, &.{"s"}, acore.qk_frag4_source, MPP_HEADER);
+            errdefer _ = mlx.mlx_fast_metal_kernel_free(qk);
+            return .{ .qk = qk, .pv = try buildKernel("dsv41tp_attn_pv_frag4", &.{ "p", "kw", "comp", "picks", "meta", "periods" }, &.{"o"}, acore.pv_frag4_source, MPP_HEADER) };
+        }
+        fn deinit(k: *Frag) void {
+            _ = mlx.mlx_fast_metal_kernel_free(k.qk);
+            _ = mlx.mlx_fast_metal_kernel_free(k.pv);
+        }
+        /// Whether a span of `H` heads of `D` channels over `NK` keys takes the fragment kernels.
+        fn serves(H: usize, D: usize, NK: usize) bool {
+            return H == acore.frag_heads and D % acore.frag_tile == 0 and NK % acore.frag_tile == 0;
+        }
+    };
     pub fn init() !GatherAttn {
         const pa = std.heap.page_allocator;
         const qk = try buildKernel("dsv41tp_attn_qk", &.{ "q", "kw", "comp", "picks", "meta" }, &.{"s"}, ATTN_QK_SOURCE, MPP_HEADER);
@@ -1232,10 +1306,13 @@ pub const GatherAttn = struct {
         const pv_ins = [_][*:0]const u8{ "p", "kw", "comp", "picks", "meta", "periods" };
         const pv = try buildKernel("dsv41tp_attn_pv64", &pv_ins, &.{"o"}, pv_src.ptr, MPP_HEADER);
         errdefer _ = mlx.mlx_fast_metal_kernel_free(pv);
-        return .{ .qk = qk, .sm = sm, .qk_t = qk_t, .pv = pv };
+        var frag: ?Frag = try Frag.init();
+        errdefer if (frag) |*k| k.deinit();
+        return .{ .qk = qk, .sm = sm, .qk_t = qk_t, .pv = pv, .frag = frag };
     }
 
     pub fn deinit(self: *GatherAttn) void {
+        if (self.frag) |*k| k.deinit();
         _ = mlx.mlx_fast_metal_kernel_free(self.qk);
         _ = mlx.mlx_fast_metal_kernel_free(self.sm);
         _ = mlx.mlx_fast_metal_kernel_free(self.pv);
@@ -2784,21 +2861,32 @@ fn attnGather(sc: *Scope, m: *Dsv41Model, sink: A, q: A, qt: A, keys_w: A, wp: u
             return s.res(mlx.mlx_vector_array_get(&o, ov, 0), &o);
         }
     }.one;
-    const pv_ln = acore.launch(.{ ci(D / 64 * 128), ci(L) }, true);
+    // attn_core.zig: pv's launch, the stock four simdgroups of 16 heads or a 32-head rank's two of 32.
+    const frag: ?*const GatherAttn.Frag = if (g.frag) |*k| (if (GatherAttn.Frag.serves(H, D, NK) and acore.frag4Shape(D, og, m.cfg.dsv4_rope_head_dim)) k else null) else null;
+    const pv_ln = if (frag != null) acore.launchSgs(ci(D / acore.frag_tile), ci(L), 4) else acore.launch(.{ ci(D / 64 * 128), ci(L) }, true);
+    const pv_hs: c_int = if (frag != null) acore.frag_heads else hs;
+    // The fragment texts name their own HS and NP.
+    const pv_skip: usize = if (frag != null) 2 else 0;
+    const qk_ln = acore.launchSgs(ci(NK / acore.frag_tile), ci(L), 4);
     const scal = try sc.keep(mlx.mlx_array_new_data(&[_]f32{scale}, &[_]c_int{1}, 1, .float32));
     const p = fused: {
-        const s = if (qt.ctx != null)
+        const s = if (frag != null and qt.ctx != null) fs: {
+            var got: [1]A = .{none};
+            try runKernelAt(sc, frag.?.qk, &.{ q, keys_w, comp, picks, meta, qt }, &.{.{ .shape = &.{ ci(L), ci(H), ci(NK) }, .dt = .float32 }}, qk_ln, &.{}, &.{.{ "T", .bfloat16 }}, &got);
+            break :fs got[0];
+        } else if (qt.ctx != null)
             try run(sc, g.qk_t, &.{ q, keys_w, comp, picks, meta, qt }, &.{ ci(L), ci(H), ci(NK) }, .float32, .{ ci(NK / 64 * 128), ci(L) }, &.{ .{ .name = "HS", .v = hs }, .{ .name = "NP", .v = np } }, &.{.{ "T", .bfloat16 }}, true)
         else
             try run(sc, g.qk, &.{ q, keys_w, comp, picks, meta }, &.{ ci(L), ci(H), ci(NK) }, .float32, .{ ci(NK / 64 * 128), ci(L) }, &.{ .{ .name = "HS", .v = hs }, .{ .name = "NP", .v = np } }, &.{.{ "T", .bfloat16 }}, true);
         const pr = try run(sc, g.sm, &.{ s, picks, sink, meta, scal }, &.{ ci(L), ci(H), ci(NK) }, .float16, .{ ci(H * 32), ci(L) }, &.{.{ .name = "NJ", .v = ci((NK + 31) / 32) }}, &.{.{ "PT", .float16 }}, false);
+        if (g.stages) |stages| stages.keep(s, pr);
         break :fused pr;
     };
     const periods = if (grouped) |gr| gr.periods else scal;
     const shape: []const c_int = if (grouped != null) &.{ ci(og), ci(L), ci(H / og * D) } else &.{ ci(L), ci(H), ci(D) };
     const rd: c_int = @intCast(m.cfg.dsv4_rope_head_dim);
     var o: [1]A = .{none};
-    try runKernelAt(sc, g.pv, &.{ p, keys_w, comp, picks, meta, periods }, &.{.{ .shape = shape, .dt = m.act }}, pv_ln, &.{ .{ .name = "HS", .v = hs }, .{ .name = "NP", .v = np }, .{ .name = "GROUPED", .v = @intFromBool(grouped != null) }, .{ .name = "RD", .v = rd } }, &.{ .{ "T", .bfloat16 }, .{ "PT", .float16 }, .{ "OT", m.act } }, &o);
+    try runKernelAt(sc, if (frag) |k| k.pv else g.pv, &.{ p, keys_w, comp, picks, meta, periods }, &.{.{ .shape = shape, .dt = m.act }}, pv_ln, ([_]Tmpl{ .{ .name = "HS", .v = pv_hs }, .{ .name = "NP", .v = np }, .{ .name = "GROUPED", .v = @intFromBool(grouped != null) }, .{ .name = "RD", .v = rd } })[pv_skip..], &.{ .{ "T", .bfloat16 }, .{ "PT", .float16 }, .{ "OT", m.act } }, &o);
     return o[0];
 }
 
@@ -5523,7 +5611,15 @@ fn wideAttention(sc: *Scope, m: *Dsv41Model, st: *State, sp: *const Spans, li: u
     const hide = sp.half != null and ig_parts;
     var ig_local: A = none;
     defer holdOwned(&ig_local, none);
+    // `AttnStages`: where full pieces commit their own spans (`piece_woa`: one `wo_a` launch after a piece's heads).
+    var stages: ?AttnStages = if (piece_woa != null and m.attn_gather != null and sp.p0 >= attn_order_from) try AttnStages.init(gpa, n_spans) else null;
+    defer if (stages) |*sg| {
+        m.attn_gather.?.stages = null;
+        sg.deinit(gpa);
+    };
+    if (stages) |*sg| m.attn_gather.?.stages = sg;
     for (0..n_spans) |k| {
+        if (stages) |*sg| sg.k = k;
         const lo, const hi = sp.bounds(k);
         // A span's core intermediates are dropped once built, as in the per-span path.
         var ssc = Scope.init(gpa, m.s);
@@ -5563,6 +5659,7 @@ fn wideAttention(sc: *Scope, m: *Dsv41Model, st: *State, sp: *const Spans, li: u
         // Each piece's scatter starts at its last span. A joined piece's `wo_b` was its own stage.
         if (pieces) |pc| while (n_sums < pc.readyAfter(k)) : (n_sums += 1) {
             const joined = piece_join and pc.full(n_sums, sp.L);
+            if (stages) |*sg| try sg.commit(gpa, &.{ pc.spansOf(n_sums, 0), pc.spansOf(n_sums, 1) });
             sums[n_sums] = try seqSumCross(sc, m, try sc.keep(if (joined)
                 try seqSumInputJoined(m, gpa, ly, pc, n_sums, heads[0..n_heads], wob_dense, piece_woa)
             else

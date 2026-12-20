@@ -26,6 +26,10 @@ pub fn launch(grid: [2]c_int, three_d: bool) Launch {
     if (!three_d) return .{ .grid = .{ grid[0], grid[1], 1 }, .tg = .{ 128, 1, 1 } };
     return .{ .grid = .{ @divExact(grid[0], 4), grid[1], 4 }, .tg = .{ 32, 1, 4 } };
 }
+/// The 3D launch at `sgs` simdgroups a threadgroup: (32, 1, sgs) over `tgs` threadgroups a row.
+pub fn launchSgs(tgs: c_int, rows: c_int, sgs: c_int) Launch {
+    return .{ .grid = .{ 32 * tgs, rows, sgs }, .tg = .{ 32, 1, sgs } };
+}
 
 /// One statement `derivePv64` replaces and its DT-64 form.
 pub const Sub = struct { old: []const u8, new: []const u8 };
@@ -52,6 +56,19 @@ pub const pv64_subs = [_]Sub{
 pub fn derivePv64(a: std.mem.Allocator, stock: []const u8) (Error || error{OutOfMemory})![:0]u8 {
     return rewrite(a, stock, &pv64_subs);
 }
+
+/// The fragment kernels (kernels/attn_qk_frag.metal, attn_pv_frag.metal), for a rank of 32 heads: nothing is staged
+/// in threadgroup memory and no step waits on a barrier. A lane loads its elements of the tensor op's right operand
+/// (the keys, or the keys as values) straight from the rows they lie in, and the unit reads the left operand (the
+/// queries, the probabilities) itself; the op is 32 x 32 x 32. Each output word is attn_qk_t's / attn_pv's
+/// contraction: the same operands in the same order along the contracted axis into one f32 accumulator, then (pv) the
+/// stock epilogue. A threadgroup is four simdgroups over 128 keys (scores) or 128 columns (heads): `launchSgs` at 4.
+pub const frag_heads = 32;
+pub const frag_tile = 128;
+pub const qk_frag_source = kernelSource("plugins/deepseek_v41/kernels/attn_qk_frag.metal");
+pub const pv_frag_source = kernelSource("plugins/deepseek_v41/kernels/attn_pv_frag.metal");
+pub const qk_frag4_source = "#define DSV41_FRAG4 1\n" ++ qk_frag_source;
+pub const pv_frag4_source = "#define DSV41_FRAG4 1\n" ++ pv_frag_source;
 
 /// The grouped store rotates full groups of four adjacent channels.
 pub fn frag4Shape(d: usize, groups: usize, rope: usize) bool {
