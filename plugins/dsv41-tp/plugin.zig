@@ -166,4 +166,5 @@ test "dsv41-tp: a pack splits across exactly two ranks and never by layers" {
 
 test {
     _ = config;
+    _ = @import("src/deepseek_v41/engram.zig");
 }

@@ -1,11 +1,7 @@
 //! File access for the first prompt grid's sorted Engram rows.
-//! copied_from: mlx-serve src/plugins/deepseek_v41/prompt/engram_read.zig at 60ae12c3 (imports rewired to the plugin kit).
+//! copied_from: mlx-serve src/plugins/deepseek_v41/prompt/engram_read.zig at 60ae12c3 (trimmed).
 const std = @import("std");
 const builtin = @import("builtin");
-
-/// How a tensor pair's first grid read a table: `layer` whole on one thread through the descriptor, `mmap` through the
-/// table's kept mapping (`Table.first_mapping`); `off`: span by span by deadline.
-pub const Method = enum { off, layer, mmap };
 
 pub const Mapping = struct {
     bytes: []align(std.heap.page_size_min) const u8,

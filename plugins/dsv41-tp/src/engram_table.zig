@@ -1,5 +1,5 @@
 //! DeepSeek-V4.1 safetensors tables shared by dist-cut and the on-demand reader.
-//! copied_from: mlx-serve src/sdk/weights/engram_table.zig at 60ae12c3 (imports rewired to the plugin kit).
+//! copied_from: mlx-serve src/sdk/weights/engram_table.zig at 60ae12c3 (trimmed).
 
 const std = @import("std");
 const shard = @import("mlx_serve").weights.shard;
@@ -8,6 +8,20 @@ const Value = std.json.Value;
 const Allocator = std.mem.Allocator;
 
 pub const rows_prefix = "mlx_serve.engram_rows.";
+
+/// A safetensors header's cut (`TensorCut.parse`), from its `__metadata__`.
+pub fn cutOf(a: Allocator, meta: Value) !Cut {
+    if (meta != .object) return error.InvalidSafetensors;
+    for (meta.object.values()) |v| if (v != .string) return error.InvalidSafetensors;
+    const part = meta.object.get(Cut.part_key);
+    const list = meta.object.get(Cut.cut_key);
+    return Cut.parse(a, if (part) |v| v.string else null, if (list) |v| v.string else null);
+}
+
+/// The rows `[lo, hi)` rank `sh.rank` owns of a table of `rows`.
+pub fn rowRange(sh: shard.Shard, rows: u64) [2]u64 {
+    return .{ rows * sh.rank / sh.size, rows * (sh.rank + 1) / sh.size };
+}
 
 const Layout = struct {
     rows: u64,
@@ -56,7 +70,7 @@ pub const Spec = struct {
             const n, const cols = m.shape;
             if (i == 0 and original == null) result.rows = n;
             if (result.rows == 0 or cols == 0 or (self.configured_rows orelse result.rows) != result.rows) return error.EngramTableSize;
-            const lo, const hi = if (result.part) |p| p.rowRange(result.rows) else [2]u64{ 0, result.rows };
+            const lo, const hi = if (result.part) |p| rowRange(p, result.rows) else [2]u64{ 0, result.rows };
             const start, const end = m.data_offsets;
             if (n != hi - lo or start > end or end > payload or end - start != try std.math.mul(u64, n, elem * cols)) return error.EngramTableSize;
             for (ends[0..i], 0..) |other, j| if (start < other and result.starts[j] < end) return error.EngramTableHeader;

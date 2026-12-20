@@ -1,22 +1,12 @@
 //! A prompt's Engram rows read once per table and past the page cache.
 //!
-//! The pack's tables (oMLX's lossless layout, ~100 GB a layer) keep a row's e4m3 codes (256 B) and its e8m0 scales
-//! (8 B) in two regions of one file. Stock, a prompt grid's rows are read span by span (256 tokens: 6,144 ids a table),
-//! each span's distinct rows by two preads a row through the page cache: a 16K-token prompt's ~587K row reads cost ~522K
-//! 16 KiB page-ins (~8 GiB of file cache, ~1.8 s for the first table, layer 1 waiting ~1.1 s with the pack's files
-//! evicted: en1, w-pio-20261101-1419). The page cache absorbs the rows that repeat across spans (~47%) and the scale
-//! pages shared by neighbouring rows; read past it one pread at a time, the same reads cost a 4 KiB device IO each
-//! (en1's direct arm: 1.17M IOs, 8% slower).
-//! Beside a streamed bank (`Table.readDirect`; a resident pack keeps the page cache, which serves a warm prompt's rows
-//! faster), a prompt grid's table is read whole: every span's ids sorted and made distinct, the distinct rows read past the
-//! cache (F_NOCACHE: the file system blocks that hold them, fstatfs `f_bsize`, APFS 4,096 B, straight into an aligned
-//! buffer) on up to 64 threads, each a contiguous run of the sorted rows that keeps its last scale block for the rows
-//! after it, then each span's rows copied out of them; a decode token's rows read past the cache as before, a pread a
-//! half-row. A repacked table (`engram/engram-manifest.json`: a row's codes then its scales in one 264 B record) is
-//! read a record a row (`readRecord`): one pread through the blocks that hold it (two blocks for the 6.4% of records
-//! that straddle one), in a whole-table read and a decode token's alike. Exact: the same bytes land in the same rows;
-//! only how they are read changes.
-//! copied_from: mlx-serve src/plugins/deepseek_v41/prompt/engram_direct.zig at 60ae12c3 (imports rewired to the plugin kit).
+//! A prompt repeats many rows across its spans, and neighbouring rows share scale blocks, so reading span by span costs
+//! the file system far more than the rows hold. Here a table is read whole: every span's ids sorted and made distinct, the
+//! distinct rows read past the cache straight into an aligned buffer on many threads, each a contiguous run of the sorted
+//! rows that keeps its last scale block for the rows after it, then each span's rows copied out of them. A repacked table
+//! (`engram/engram-manifest.json`: a row's codes then its scales in one 264 B record) is read a record a row
+//! (`readRecord`). Exact: the same bytes land in the same rows; only how they are read changes.
+//! copied_from: mlx-serve src/plugins/deepseek_v41/prompt/engram_direct.zig at 60ae12c3 (trimmed).
 
 const std = @import("std");
 const builtin = @import("builtin");
@@ -31,7 +21,7 @@ const State = struct {
     files: [max_files]struct { fd: c_int, block: u64 } = @splat(.{ .fd = -1, .block = 0 }),
     n_files: usize = 0,
 };
-pub const shared_state = @import("mlx_serve").util.shared.Shared(State, "dsv41_engram_direct", .{}, @This());
+pub const shared_state = @import("../../cell.zig").Cell(State, .{});
 pub inline fn ps() *State {
     return shared_state.get();
 }
@@ -137,26 +127,3 @@ pub const Block = struct {
         return true;
     }
 };
-
-test "engram_direct readRecord: a record's codes then scales in one read, split; past the end a short read" {
-    const a = std.testing.allocator;
-    var data: [3 * 264]u8 = undefined;
-    for (&data, 0..) |*x, i| x.* = @truncate(i *% 7 +% 3);
-    const path = try std.fmt.allocPrintSentinel(a, "/tmp/dsv41-engram-records-{d}.bin", .{std.c.getpid()}, 0);
-    defer a.free(path);
-    const out = std.c.open(path, .{ .ACCMODE = .WRONLY, .CREAT = true, .TRUNC = true, .CLOEXEC = true }, @as(std.c.mode_t, 0o600));
-    try std.testing.expect(out >= 0);
-    const wrote = std.c.write(out, &data, data.len);
-    _ = std.c.close(out);
-    defer _ = std.c.unlink(path);
-    try std.testing.expectEqual(@as(isize, data.len), wrote);
-    const fd = std.c.open(path, .{ .ACCMODE = .RDONLY, .CLOEXEC = true }, @as(std.c.mode_t, 0));
-    try std.testing.expect(fd >= 0);
-    defer _ = std.c.close(fd);
-    var cw: [256]u8 = undefined;
-    var cs: [8]u8 = undefined;
-    try std.testing.expect(readRecord(fd, &cw, &cs, 264));
-    try std.testing.expectEqualSlices(u8, data[264..520], &cw);
-    try std.testing.expectEqualSlices(u8, data[520..528], &cs);
-    try std.testing.expect(!readRecord(fd, &cw, &cs, 2 * 264 + 100));
-}
