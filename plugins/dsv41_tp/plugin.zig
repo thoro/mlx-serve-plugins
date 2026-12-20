@@ -465,6 +465,41 @@ fn fakeGather(comptime skew: i32) *const fn (?*anyopaque, abi.Array, *abi.Array)
     }.call;
 }
 
+/// The host's weight load for this plugin on a tensor pair: the options `loadModelWeights` passes (mlx-serve
+/// src/sdk/config/model.zig), which the kit does not export, over the kit's own loader.
+fn hostLoad(dir: []const u8, parsed: *const abi.Parsed) !kit.weights.resident.Weights {
+    const load_weights = kit.weights.load;
+    const Keep = struct {
+        parsed: *const abi.Parsed,
+
+        fn call(ctx: *const anyopaque, key: []const u8) bool {
+            const k: *const @This() = @ptrCast(@alignCast(ctx));
+            return table.weights.keep_key.?(k.parsed, abi.Str.of(key));
+        }
+    };
+    const keep: Keep = .{ .parsed = parsed };
+    return load_weights.loadWeightsOpt(testing.io, testing.allocator, dir, .{ .keep_key = .{ .ctx = &keep, .keep = &Keep.call }, .nocache = true });
+}
+
+test "dsv41_tp: the host's weight load accepts a pack this plugin keeps nothing of" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const a = arena.allocator();
+    const fx = try conformanceFixture(a);
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    for (fx.files) |f| try td.dir.writeFile(testing.io, .{ .sub_path = f.name, .data = f.bytes });
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = path[0..try td.dir.realPath(testing.io, &path)];
+    const mem: kit.sdk.fixture.MemDir = .{ .files = fx.files };
+    var p: abi.Parsed = .{};
+    try testing.expect(config.parse(&mem.packDir(), .of(fixture.v41_config), .{}, null, false, &p).isOk());
+    defer config.freeParsed(&p);
+    var w = try hostLoad(dir, &p);
+    defer w.deinit();
+    try testing.expectEqual(0, w.count());
+}
+
 test "dsv41_tp: one rank's refusal refuses the load on both, by name, before a weight is read" {
     var out: Verdict = .ok;
     dist = .{ .rank = 0, .world_size = 2, .all_sum = &noCollective, .all_gather = fakeGather(0) };
