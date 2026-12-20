@@ -80,6 +80,12 @@ try:
         response = request('decisions', body)
         compare(response, expected[key])
         print('PASS', key, response['usage'])
+    # Lossless WebP with alpha from mlx-serve's tests/fixtures/alpha_4x4.webp.
+    webp = 'UklGRjgAAABXRUJQVlA4TCsAAAAvA8AAEBdwCh6xYPIPIvZQBQKJSWCjTicgKLpuuYC1DwoBBEARZRPR/xgAAA=='
+    raw = request('decisions', dict(body, images=[webp]))
+    assert raw['answers'].keys() == body['questions'].keys()
+    assert request('decisions', dict(body, images=['data:image/webp;base64,' + webp])) == raw
+    print('PASS WebP', raw['usage'])
     refuse(dict(body, state='<|image_pad|>'), b'reserved vision tokens')
     refuse(dict(body, questions={'<|vision_start|>': {'type': 'noul'}}), b'reserved vision tokens')
     # A GIF header alone declares the oversized canvas.

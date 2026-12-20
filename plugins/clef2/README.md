@@ -51,6 +51,10 @@ Check out the upstream commit in [`MLX_SERVE_REF`](../../MLX_SERVE_REF),
 It includes the [Qwen4 trunk hook (#1803)](https://github.com/ddalcu/mlx-serve/pull/1803)
 for host n-gram lookup and image positions. All four packs use this hook.
 
+Clef-2 links libwebp directly for image decisions. Install its development files
+(`libwebp-dev` on Debian or Ubuntu, `webp` with Homebrew on macOS) and make sure
+`pkg-config --libs libwebp` works. Keep the library available when loading the plugin.
+
 On Linux, set `CUDA_HOME` to the CUDA toolkit directory. The pin includes
 [Linux plugin support (#1780)](https://github.com/ddalcu/mlx-serve/pull/1780)
 and the NVFP4 fixes for the [FP8 n-gram scale](https://github.com/ddalcu/mlx-serve/pull/1820)
@@ -152,6 +156,7 @@ CLEF_DEDICATED_SERVER=1 CLEF_HTTP_URL=http://127.0.0.1:8080 bash tests/test_clef
 ```
 
 It checks two text cases and a robot image against the reference labels, probabilities and token counts.
+It also checks that a WebP image gives the same decision as raw base64 and as a data URL.
 Set `CLEF_TEST_MODEL` to select a checkpoint from the table. The default is `Cloudflare/clef-2`.
 Set `CLEF_API_KEY` for authentication. Set `CLEF_MANAGE_MODEL=1` to let
 the script load an initially cold pack and unload it if idle.
