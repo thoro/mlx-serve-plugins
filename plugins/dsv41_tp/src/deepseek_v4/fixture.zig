@@ -186,12 +186,12 @@ const ds_rank = 16;
 // ── DeepSeek-V4.1: tests/dump_dsv41_fixtures.py's pipe layout, without Engram; DSpark stages on request ──
 
 pub const v41_config =
-    \\{"architectures": ["DeepseekV41ForCausalLM"], "model_type": "deepseek_v41", "bos_token_id": 0, "eos_token_id": 1,
+    \\{"architectures": ["DeepseekV41ForCausalLM"], "model_type": "deepseek_v41", "bos_token_id": 256, "eos_token_id": 257, "pad_token_id": 263,
     \\ "quantization": {"group_size": 64, "bits": 8},
-    \\ "text_config": {"model_type": "deepseek_v41_text", "vocab_size": 96, "hidden_size": 128,
+    \\ "text_config": {"model_type": "deepseek_v41_text", "vocab_size": 320, "hidden_size": 128,
     \\  "moe_intermediate_size": 128, "num_hidden_layers": 8, "num_attention_heads": 4, "num_key_value_heads": 1,
     \\  "head_dim": 64, "qk_rope_head_dim": 16, "q_lora_rank": 64, "o_lora_rank": 64, "o_groups": 2, "swiglu_limit": 1.0,
-    \\  "rms_norm_eps": 1e-20, "max_position_embeddings": 128, "rope_theta": 10000.0,
+    \\  "rms_norm_eps": 1e-20, "max_position_embeddings": 4096, "rope_theta": 10000.0,
     \\  "rope_scaling": {"rope_type": "yarn", "factor": 4, "beta_fast": 32, "beta_slow": 1, "original_max_position_embeddings": 64},
     \\  "n_routed_experts": 8, "n_shared_experts": 1, "num_experts_per_tok": 3, "scoring_func": "sqrtsoftplus",
     \\  "topk_method": "noaux_tc", "norm_topk_prob": true, "routed_scaling_factor": 1.5, "sliding_window": 8,
@@ -206,7 +206,7 @@ pub fn v41Weights(a: std.mem.Allocator, seed: u64) ![]u8 {
 }
 
 const v41_d = 128;
-const v41_vocab = 96;
+const v41_vocab = 320;
 
 /// The V4.1 pipe layout with `stages` DSpark stages (`v41_dspark_keys`): stage layers and the drafter's head.
 pub fn v41WeightsWith(a: std.mem.Allocator, seed: u64, stages: usize) ![]u8 {
@@ -308,10 +308,38 @@ fn v41Layer(p: *Pack, pfx: []const u8, ratio: u8, kv: bool, ix: bool) !void {
     try p.affine(try at(&buf, pfx, "ffn.experts.down_proj"), &.{ e, d }, inter, 4, 64);
 }
 
+/// The byte vocabulary's special tokens, so a server can tokenize and chat over the pack.
+const v41_specials = [_]sdk.byte_tokenizer.Special{
+    .{ .id = 256, .content = "<｜begin▁of▁sentence｜>" },
+    .{ .id = 257, .content = "<｜end▁of▁sentence｜>" },
+    .{ .id = 258, .content = "<｜System｜>" },
+    .{ .id = 259, .content = "<｜User｜>" },
+    .{ .id = 260, .content = "<｜Assistant｜>" },
+    .{ .id = 261, .content = "<think>" },
+    .{ .id = 262, .content = "</think>" },
+    .{ .id = 263, .content = "<｜pad▁of▁sentence｜>" },
+};
+
+/// The index a release pack carries, naming every tensor of `weights` in `shard`.
+fn indexOf(a: std.mem.Allocator, shard: []const u8, weights: []const u8) ![]const u8 {
+    const header = weights[8..][0..@intCast(std.mem.readInt(u64, weights[0..8], .little))];
+    const tensors = try std.json.parseFromSliceLeaky(std.json.Value, a, header, .{});
+    var out: std.ArrayList(u8) = .empty;
+    try out.appendSlice(a, "{\"metadata\":{},\"weight_map\":{");
+    for (tensors.object.keys(), 0..) |name, i| try out.print(a, "{s}\"{s}\":\"{s}\"", .{ if (i == 0) "" else ",", name, shard });
+    try out.appendSlice(a, "}}\n");
+    return out.items;
+}
+
 pub fn v41Files(a: std.mem.Allocator, seed: u64) ![]const File {
+    const shard = "model.safetensors";
+    const weights = try v41Weights(a, seed);
     return a.dupe(File, &.{
         .{ .name = "config.json", .bytes = v41_config },
-        .{ .name = "model.safetensors", .bytes = try v41Weights(a, seed) },
+        .{ .name = "tokenizer.json", .bytes = try sdk.byte_tokenizer.json(a, &v41_specials) },
+        .{ .name = "tokenizer_config.json", .bytes = "{\"bos_token\":\"<｜begin▁of▁sentence｜>\",\"eos_token\":\"<｜end▁of▁sentence｜>\"}" },
+        .{ .name = shard, .bytes = weights },
+        .{ .name = "model.safetensors.index.json", .bytes = try indexOf(a, shard, weights) },
     });
 }
 
