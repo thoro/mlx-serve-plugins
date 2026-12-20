@@ -46,20 +46,18 @@ measure image throughput or live Metal performance.
 ## Build and check
 
 Use Zig 0.17.1 and build the server and kit from the **same checkout and staged MLX**.
-The [`clef2-plugin-base-2`](https://github.com/thoro/mlx-serve/tree/clef2-plugin-base-2) branch
-combines upstream main `cc30694fa` with the pending [Qwen4 trunk hook, #1803](https://github.com/ddalcu/mlx-serve/pull/1803)
-at `4eff53ed9`. All four packs need that hook. The `thoro/mlx-serve-plugins` repository pins
-`MLX_SERVE_REF` to [`69687073774dc7d5c3cfcada579b9a3ee5882581`](https://github.com/thoro/mlx-serve/commit/69687073774dc7d5c3cfcada579b9a3ee5882581).
+Check out the upstream commit in [`MLX_SERVE_REF`](../../MLX_SERVE_REF),
+[`4b17a0194ce5279a4f0d7176b610f4ac7b6e0ccf`](https://github.com/ddalcu/mlx-serve/commit/4b17a0194ce5279a4f0d7176b610f4ac7b6e0ccf).
+It includes the [Qwen4 trunk hook (#1803)](https://github.com/ddalcu/mlx-serve/pull/1803)
+for host n-gram lookup and image positions. All four packs use this hook.
 
-Upstream has merged [Linux plugin support, #1780](https://github.com/ddalcu/mlx-serve/pull/1780).
-On Linux, set `CUDA_HOME` to the CUDA toolkit directory. The NVFP4 loader fixes have also landed.
-[#1820](https://github.com/ddalcu/mlx-serve/pull/1820) accepts the FP32 scale on the FP8 n-gram table.
-[#1836](https://github.com/ddalcu/mlx-serve/pull/1836) and [#1844](https://github.com/ddalcu/mlx-serve/pull/1844)
-preserve stacked dense experts under both Qwen4 MTP prefixes.
+On Linux, set `CUDA_HOME` to the CUDA toolkit directory. The pin includes
+[Linux plugin support (#1780)](https://github.com/ddalcu/mlx-serve/pull/1780)
+and the NVFP4 fixes for the [FP8 n-gram scale](https://github.com/ddalcu/mlx-serve/pull/1820)
+and [stacked dense experts](https://github.com/ddalcu/mlx-serve/pull/1836)
+under [both MTP prefixes](https://github.com/ddalcu/mlx-serve/pull/1844).
 
-**CommunityServe** still pins `7fbc9abe` and kit version `26.12.3`, which lack the hook.
-To try Clef-2, set `MLX_SERVE_KIT` to the kit built below and use a fresh plugins checkout.
-CommunityServe checks its cache first and labels a supplied kit with the shared pin and version.
+Use a fresh plugins checkout so a cached kit cannot override `MLX_SERVE_KIT`.
 
 ```sh
 # In the server checkout, with its platform dependencies staged
