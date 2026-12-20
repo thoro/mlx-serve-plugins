@@ -46,6 +46,8 @@ const whole_bpt_picks: usize = 4;
 const chunk_blocks_cand: usize = 16384;
 /// Chunks a row may have: the longest row is `max_chunks * chunk_blocks_cand * bs` scores, beyond it the caller's chain.
 const max_chunks: usize = 8;
+/// The most rows a prompt launch brings (`selectWide`): a chunk half's. A wider call keeps the caller's chain.
+pub const wide_rows: usize = 16384;
 
 /// The model's shapes: picks a row, keys a block, blocks the candidate source keeps.
 pub const Geom = struct {
@@ -208,6 +210,17 @@ pub fn select(sc: *Scope, m: *const dsv41.Dsv41Model, k: *const Kernels, a: Args
 
 pub fn selectG(sc: *Scope, g: Geom, k: *const Kernels, a: Args) !?Out {
     return selectRows(sc, g, k, a, decode.max_rows);
+}
+
+/// The picks `[R, k]` of a prompt launch's rows from their scores `[R, n]`, up to `wide_rows` rows: `select`'s picks
+/// by its routes that make no candidate blocks, each reading a score once. Null where no instantiation covers `n`.
+pub fn selectWide(sc: *Scope, m: *const dsv41.Dsv41Model, k: *const Kernels, scores: A, p0: usize, ratio: usize) !?A {
+    return selectWideG(sc, Geom.of(m), k, scores, p0, ratio);
+}
+
+pub fn selectWideG(sc: *Scope, g: Geom, k: *const Kernels, scores: A, p0: usize, ratio: usize) !?A {
+    const out = (try selectRows(sc, g, k, .{ .scores = scores, .p0 = p0, .ratio = ratio }, wide_rows)) orelse return null;
+    return out.picks;
 }
 
 fn selectRows(sc: *Scope, g: Geom, k: *const Kernels, a: Args, max_rows: usize) !?Out {
