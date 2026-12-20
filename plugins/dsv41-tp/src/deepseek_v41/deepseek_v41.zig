@@ -4179,6 +4179,10 @@ fn blockPicks(sc: *Scope, m: *const Dsv41Model, li: usize, scores: A, p0: usize,
     return dkern.topk.selectWide(sc, m, &m.dec.topk.?, scores, p0, r);
 }
 
+/// `indexerQ` on the fused score and top-k kernels; null (nothing moved) where they decline. The candidate source's
+/// blocks then travel as ids `[L, kb]` i32, which only this path reads (the chain's are a bool mask).
+var idx_short_logged = false;
+
 fn indexerFused(sc: *Scope, m: *Dsv41Model, li: usize, w: A, q: A, keys: A, p0: usize, r: usize, sh: *Shared) !?A {
     const ks = &(m.dec.idx_score orelse return null);
     const kt = &(m.dec.topk orelse return null);
@@ -4188,6 +4192,16 @@ fn indexerFused(sc: *Scope, m: *Dsv41Model, li: usize, w: A, q: A, keys: A, p0: 
     if (cand.ctx != null and mlx.mlx_array_dtype(cand) != .int32) return null;
     // `idx_short`: every key the rows reach is a pick, so the picks are their reach whatever the scores; the queries
     // and weights are then never evaluated.
+    if (cand.ctx == null and dkern.idx_score.serves(q, w, keys, r)) {
+        if (try dkern.topk.reachPicks(sc, dkern.topk.Geom.of(m), kt, dim(q, 0), dim(keys, 0), p0, r)) |picks| {
+            if (made) sh.cand = none;
+            if (!idx_short_logged) {
+                idx_short_logged = true;
+                log.info("[idx-short] engaged layer={d} rows={d} keys={d}\n", .{ li, dim(q, 0), dim(keys, 0) });
+            }
+            return picks;
+        }
+    }
     const scores = (try dkern.idx_score.scores(sc, ks, q, w, keys, p0, r, if (cand.ctx != null) cand else null)) orelse return null;
     const out = (try dkern.topk.select(sc, m, kt, .{ .scores = scores, .cand = cand, .p0 = p0, .ratio = r, .made = made })) orelse
         return if (cand.ctx != null) error.Dsv41CandidateIds else null;
