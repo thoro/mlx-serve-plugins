@@ -46,6 +46,7 @@ const qtail = @import("prompt/q_tail.zig");
 const hcf = @import("prompt/hc_fuse.zig");
 const hc_tiles = @import("prompt/hc_tiles.zig");
 const hc_mix_g = @import("prompt/hc_mix_g.zig");
+const csplit = @import("prompt/comp_split.zig");
 const dense_tiles = @import("prompt/dense_tiles.zig");
 /// the wide router's logits as one launch of MLX's fused NAX GEMM body
 /// at this machine's tile.
@@ -538,6 +539,10 @@ pub const Dsv41Model = struct {
     /// This process's slice of every expert (`cfg.moe_intermediate_size` is already its width).
     tp: Shard,
     engram_ragged_used: bool = false,
+    /// A split layer's ratio-2 compressor projections of this rank's spans in one launch (comp_split.zig);
+    /// `comp_ultra`: MLX's split partitions for a GPU whose architecture ends in `d`.
+    comp_mem16: bool = false,
+    comp_ultra: bool = false,
     /// Tensor parallel: this rank's rows of the LM head (`vocabRange`). Every rank projects
     /// its part of each step's logits and the parts are gathered (`headLogits`); rank 0 still holds the whole head.
     head_part: HeadPart,
@@ -1685,6 +1690,9 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     mlx.installErrorHandler();
     try probeHcThreads(gpa, m);
     try hcFuseInit(gpa, m);
+    // MLX takes the f32 projections to the matrix unit only with TF32 on; its other split is not this one.
+    m.comp_mem16 = device.tf32Matmul();
+    m.comp_ultra = gpuUltra();
     // hcStage restarts each lane at each copy. An aligned copy visits the wide mix's flattened columns in order.
     m.resident_hc_fuse = hcf_k != null;
     try probeTopkThreads(gpa, m);
@@ -3865,6 +3873,33 @@ fn compressFused(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, proj: A, p0:
     if (p.idx_k.ctx != null) try ls.idx_k.?.append(p.idx_k, sc.s);
     if (p.comp.ctx != null) try ls.comp.?.append(p.comp, sc.s);
     return true;
+}
+
+/// The partition MLX's split takes for every span of `x` (`lens`: each span's rows, in order) through layer `li`'s
+/// ratio-2 compressor, whose kv and gate rows the loader joined in `wkv` (`poolLin`, plain bf16); null: the chain. A
+/// span of `region_rows` or fewer takes `denseF32x`'s own kernel.
+fn compPart(m: *const Dsv41Model, li: usize, x: A, lens: []const usize) ?u32 {
+    const ly = &m.layers[li];
+    if (ly.ratio <= 1 or ly.comp == null) return null;
+    const cw = &ly.comp.?;
+    if (cw.wkv.s.ctx != null or !csplit.shapeServes(x, cw.wkv.w)) return null;
+    const n: u32 = @intCast(dim(cw.wkv.w, 0));
+    const k: u32 = @intCast(dim(x, 1));
+    var part: ?u32 = null;
+    for (lens) |rows| {
+        if (rows <= region_rows) return null;
+        const p = csplit.partSize(m.comp_ultra, @intCast(rows), n, k) orelse return null;
+        if (part != null and part.? != p) return null;
+        part = p;
+    }
+    return part;
+}
+
+/// A GPU whose architecture ends in `d` (MLX's own test: `get_architecture().back()`).
+pub fn gpuUltra() bool {
+    var buf: [64]u8 = undefined;
+    const arch = device.gpuArchitecture(&buf) orelse return false;
+    return arch[arch.len - 1] == 'd';
 }
 
 /// Pooling pairs fixes the f32 addition order. Keep the span call for an open group or a short tail.
@@ -6057,6 +6092,18 @@ fn seqSpanProjection(sc: *Scope, m: *Dsv41Model, li: usize, sp: *const Spans, r:
 fn seqSpanLocal(sc: *Scope, m: *Dsv41Model, li: usize, sp: *const Spans, r: seq_split.Rows, h: A, which: SeqSpanProjection) !A {
     const first = r.start / sp.span;
     const end = (r.end + sp.span - 1) / sp.span;
+    if (which == .compress and m.comp_mem16) {
+        const lens = try sc.a.alloc(usize, end - first);
+        defer sc.a.free(lens);
+        for (lens, first..) |*n, k| {
+            const s_lo, const s_hi = sp.bounds(k);
+            n.* = s_hi - s_lo;
+        }
+        const run_lo, _ = sp.bounds(first);
+        _, const run_hi = sp.bounds(end - 1);
+        const x = try sc.slice(h, 0, run_lo - r.start, run_hi - r.start);
+        if (compPart(m, li, x, lens)) |part| return try sc.keep(try csplit.launch(sc.s, x, m.layers[li].comp.?.wkv.w, .mem16, part));
+    }
     const parts = try sc.a.alloc(A, end - first);
     defer sc.a.free(parts);
     const ly = &m.layers[li];

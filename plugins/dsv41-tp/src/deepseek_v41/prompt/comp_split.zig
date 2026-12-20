@@ -1,5 +1,5 @@
-//! A ratio-2 compressor's kv and gate projections of a wide layer's spans in one launch (`Dsv41Model.comp_mem16`,
-//! `DSV41_COMP_MEM16`). The chain projects each span apart (`compressorProjection`: the span cast to f32, MLX's matmul by
+//! A ratio-2 compressor's kv and gate projections of a wide layer's spans in one launch (`Dsv41Model.comp_mem16`).
+//! The chain projects each span apart (`compressorProjection`: the span cast to f32, MLX's matmul by
 //! the loader's joined kv and gate rows, bf16, so MLX widens them at every call), and at the release's shape
 //! (256 x 1024 x 5120) MLX takes
 //! its large-K NAX split (matmul.cpp `steel_gemm_splitk_axpby_nax`, MLX 0.32.3): K cut in partitions, each through
@@ -9,11 +9,11 @@
 //! values) or straight into the unit (`.mem16`: gate_gemm_loop.metal's 16-bit memory-fed calls, whose words are the
 //! f32 calls'). A row's words depend on the partition size alone (not the tile, not the rows beside it), which
 //! `partSize` takes from MLX's dispatch.
-//! copied_from: mlx-serve src/plugins/deepseek_v41/prompt/comp_split.zig at 60ae12c3 (imports rewired to the plugin kit).
+//! copied_from: mlx-serve src/plugins/deepseek_v41/prompt/comp_split.zig at 60ae12c3 (trimmed).
 
 const std = @import("std");
 const mlx = @import("mlx_serve").mlx;
-const kernelSource = @import("mlx_serve").mlx_kernels.source;
+const kernelSource = @import("../../kernel_text.zig").source;
 const ggemm = @import("gate_gemm.zig");
 
 const A = mlx.mlx_array;
@@ -44,7 +44,7 @@ pub fn partSize(ultra: bool, m: u32, n: u32, k: u32) ?u32 {
 }
 
 fn kernel(kind: Kind) !mlx.mlx_fast_metal_kernel {
-    const slot = &kernels[@intFromEnum(kind)];
+    const slot = &kernels[@backingInt(kind)];
     if (slot.*) |k| return k;
     const ins = [_][*:0]const u8{ "a", "b" };
     const outs = [_][*:0]const u8{"y"};
@@ -52,7 +52,7 @@ fn kernel(kind: Kind) !mlx.mlx_fast_metal_kernel {
     defer _ = mlx.mlx_vector_string_free(iv);
     const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
     defer _ = mlx.mlx_vector_string_free(ov);
-    const name: [*:0]const u8 = if (kind == .f32) "dsv41_comp_split" else "dsv41_comp16_split";
+    const name: [*:0]const u8 = if (kind == .f32) "dsv41tp_comp_split" else "dsv41tp_comp16_split";
     const hdr: [*:0]const u8 = if (kind == .f32) ggemm.header.ptr else ggemm.gate16_header.ptr;
     const k = mlx.mlx_fast_metal_kernel_new(name, iv, ov, body.ptr, hdr, true, false);
     if (k.ctx == null) return error.CompSplitKernel;
@@ -86,7 +86,7 @@ pub fn launch(s: mlx.mlx_stream, x: A, w: A, kind: Kind, part: u32) !A {
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "TA", .bfloat16));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "TB", .bfloat16));
     const ints = [_]struct { [*:0]const u8, u32 }{
-        .{ "BM", t.bm }, .{ "BN", t.bn },   .{ "BK", t.bk },                         .{ "WM", t.wm },
+        .{ "BM", t.bm }, .{ "BN", t.bn },   .{ "BK", t.bk },                        .{ "WM", t.wm },
         .{ "WN", t.wn }, .{ "SWZ", t.swz }, .{ "AM", @intFromBool(m % t.bm == 0) }, .{ "PART", part },
     };
     for (ints) |p| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, p[0], @intCast(p[1])));
@@ -106,6 +106,8 @@ pub fn launch(s: mlx.mlx_stream, x: A, w: A, kind: Kind, part: u32) !A {
     }
     return y;
 }
+
+// ── tests ──
 
 test "dsv41 comp mem16 partSize: MLX's large-K NAX split partitions" {
     // The release's span: 256 x 1024 x 5120 (three partitions on an Ultra, two elsewhere).
