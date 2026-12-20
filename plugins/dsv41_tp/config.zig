@@ -26,9 +26,9 @@ pub fn claims(t: abi.Str, config_json: abi.Str, dir: *const abi.PackDir) callcon
     return if (dir.has(marker)) .by_marker else .no;
 }
 
-/// The copied V4.1 parse, then what a pair serves: one request at a time with the prompt whole in one forward (the
-/// plugin cuts it), no prefix cache, images, DSpark, ablation or steering, none of which the generic tensor worker
-/// mirrors.
+/// The copied V4.1 parse, then what a pair serves: text, each request's prompt whole in one forward (the plugin cuts it),
+/// the live requests' decode tokens as one step (`tensor_batched`, each with a state of its own). No prefix cache, images,
+/// DSpark, ablation or steering, none of which the generic tensor worker mirrors: the host refuses or skips each by these.
 pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.Str, span: ?*const abi.LayerSpan, stub: bool, out: *abi.Parsed) callconv(.c) abi.Verdict {
     const v = v41.parse(dir, config_json, settings_json, span, stub, out);
     if (!v.isOk()) return v;
@@ -41,8 +41,9 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
     c.has_vision = false;
     out.shell.model_type = abi.Str.of(model_type);
     out.caps.cluster_plan = false;
-    out.caps.slot_state = false;
-    out.caps.batches_decode = false;
+    out.caps.slot_state = true;
+    out.caps.batches_decode = true;
+    out.caps.tensor_batched = true;
     out.caps.prefix_cache = false;
     out.caps.images = false;
     out.caps.ablation = false;
@@ -75,6 +76,22 @@ test "dsv41_tp: the shell names deepseek_v41_tp and the prompt comes whole" {
     try testing.expect(parse(&mem.packDir(), .of(fixture.v41_config), .{}, null, true, &p).isOk());
     defer freeParsed(&p);
     try testing.expectEqualStrings(model_type, p.shell.model_type.slice());
-    try testing.expect(p.caps.whole_prompt_prefill and !p.caps.cluster_plan and !p.caps.prefix_cache and !p.caps.slot_state);
+    try testing.expect(p.caps.whole_prompt_prefill and !p.caps.cluster_plan);
     try testing.expectEqualStrings("deepseek_v41", of(&p).model_type);
+}
+
+test "dsv41_tp: the caps ask the host for batched text decode and for nothing a tensor worker does not mirror" {
+    const files = [_]kit.sdk.fixture.File{ .{ .name = "config.json", .bytes = fixture.v41_config }, .{ .name = marker, .bytes = "{}" } };
+    const mem: kit.sdk.fixture.MemDir = .{ .files = &files };
+    var p: abi.Parsed = .{};
+    try testing.expect(parse(&mem.packDir(), .of(fixture.v41_config), .{}, null, true, &p).isOk());
+    defer freeParsed(&p);
+    const c = p.caps;
+    // What the host's `tensorSlots` reads (src/engines/mlx/cluster/distributed.zig): without any one of these it serves one
+    // request at a time.
+    try testing.expect(c.tensor_batched and c.batches_decode and c.owns_decode_state and c.slot_state and !c.streamed_weights);
+    // Drafts, the prefix cache, ablation and grouped prompts are refused or skipped by the host where these are off.
+    try testing.expect(!c.verify_truncates and !c.spec_rollback and !c.spec_tree and !c.drafter and !c.dflash_capture);
+    try testing.expectEqual(0, p.spec.native_stages);
+    try testing.expect(!c.prefix_cache and !c.ablation and !c.glp and !c.lora and !c.images and !c.batches_prefill);
 }

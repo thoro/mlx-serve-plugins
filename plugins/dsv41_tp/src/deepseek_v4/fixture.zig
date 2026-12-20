@@ -117,6 +117,24 @@ pub const Pack = struct {
         try p.put(try std.fmt.bufPrint(&buf, "{s}.scales", .{base}), "U8", shape[0 .. lead.len + 1], sc);
     }
 
+    /// `<base>.weight` `[lead..., in]` as MXFP4: random e2m1 codes eight to a u32 word with one e8m0 scale per 32 inputs
+    /// (`<base>.scales`, U8), values about `±sqrt(3 / in)`.
+    pub fn mxfp4(p: *Pack, base: []const u8, lead: []const u64, in: u64) !void {
+        var buf: [160]u8 = undefined;
+        const rows = count(lead);
+        var shape: [4]u64 = undefined;
+        @memcpy(shape[0..lead.len], lead);
+        const codes = try p.a.alloc(u8, rows * in / 2);
+        p.rnd.random().bytes(codes);
+        shape[lead.len] = in / 8;
+        try p.put(try std.fmt.bufPrint(&buf, "{s}.weight", .{base}), "U32", shape[0 .. lead.len + 1], codes);
+        const sc = try p.a.alloc(u8, rows * in / 32);
+        const amp: f32 = @sqrt(3.0 / @as(f32, @floatFromInt(in)));
+        for (sc) |*e| e.* = @intCast(125 + @as(i32, @intFromFloat(@round(@log2(amp)))) + p.rnd.random().intRangeAtMost(i32, 0, 1));
+        shape[lead.len] = in / 32;
+        try p.put(try std.fmt.bufPrint(&buf, "{s}.scales", .{base}), "U8", shape[0 .. lead.len + 1], sc);
+    }
+
     /// Integers in `[0, max)`, int64.
     pub fn ints(p: *Pack, name: []const u8, shape: []const u64, max: u64) !void {
         const v = try p.a.alloc(i64, count(shape));
@@ -217,10 +235,15 @@ pub fn v41WeightsWith(a: std.mem.Allocator, seed: u64, stages: usize) ![]u8 {
 const quant_rank = 64;
 
 fn v41Pack(a: std.mem.Allocator, seed: u64, vocab: u64, stages: usize, quant_heads: bool) ![]u8 {
+    var p = Pack.init(a, seed);
+    try v41Tensors(&p, vocab, stages, quant_heads);
+    return p.bytes();
+}
+
+fn v41Tensors(p: *Pack, vocab: u64, stages: usize, quant_heads: bool) !void {
     const r41 = [_]u8{ 0, 0, 2, 2, 2, 1, 1, 1 };
     const kv_sources = [_]usize{ 2, 5 };
     const index_sources = [_]usize{ 2, 5, 7 };
-    var p = Pack.init(a, seed);
     var buf: [160]u8 = undefined;
     try p.affine("embed", &.{vocab}, v41_d, 8, 64);
     // With stages the head is peaked (token 5 or 7): drafts that can agree with the trunk, so rounds accept.
@@ -230,12 +253,12 @@ fn v41Pack(a: std.mem.Allocator, seed: u64, vocab: u64, stages: usize, quant_hea
         var pfx_buf: [32]u8 = undefined;
         const kv = std.mem.indexOfScalar(usize, &kv_sources, li) != null;
         const ix = std.mem.indexOfScalar(usize, &index_sources, li) != null;
-        try v41Layer(&p, try std.fmt.bufPrint(&pfx_buf, "layers.{d}", .{li}), ratio, kv, ix);
+        try v41Layer(p, try std.fmt.bufPrint(&pfx_buf, "layers.{d}", .{li}), ratio, kv, ix);
     }
     if (stages > 0) {
         for (0..stages) |st| {
             var pfx_buf: [32]u8 = undefined;
-            try v41Layer(&p, try std.fmt.bufPrint(&pfx_buf, "mtp.{d}", .{st}), 0, false, false);
+            try v41Layer(p, try std.fmt.bufPrint(&pfx_buf, "mtp.{d}", .{st}), 0, false, false);
         }
         const last = stages - 1;
         try p.affine("mtp.0.main_proj", &.{v41_d}, v41_d * ds_targets.len, 8, 64);
@@ -245,13 +268,12 @@ fn v41Pack(a: std.mem.Allocator, seed: u64, vocab: u64, stages: usize, quant_hea
             try p.affine(try std.fmt.bufPrint(&buf, "mtp.{d}.markov_head.embed", .{last}), &.{vocab}, quant_rank, 8, 64);
             try p.affine(try std.fmt.bufPrint(&buf, "mtp.{d}.markov_head.head", .{last}), &.{vocab}, quant_rank, 8, 64);
             try p.affine(try std.fmt.bufPrint(&buf, "mtp.{d}.confidence_head.proj", .{last}), &.{1}, v41_d + quant_rank, 8, 64);
-            return p.bytes();
+            return;
         }
         try p.dense(try std.fmt.bufPrint(&buf, "mtp.{d}.markov_head.embed.weight", .{last}), &.{ vocab, ds_rank }, 0.01, 0, true);
         try p.dense(try std.fmt.bufPrint(&buf, "mtp.{d}.markov_head.head.weight", .{last}), &.{ vocab, ds_rank }, 0.01, 0, true);
         try p.dense(try std.fmt.bufPrint(&buf, "mtp.{d}.confidence_head.proj.weight", .{last}), &.{ 1, v41_d + ds_rank }, 0.1, 0, true);
     }
-    return p.bytes();
 }
 
 /// One V4.1 layer at `pfx` (`layers.N`, or `mtp.N` for a DSpark stage): `ratio` its compression, `kv` / `ix` whether
@@ -308,6 +330,79 @@ fn v41Layer(p: *Pack, pfx: []const u8, ratio: u8, kv: bool, ix: bool) !void {
     try p.affine(try at(&buf, pfx, "ffn.experts.down_proj"), &.{ e, d }, inter, 4, 64);
 }
 
+// ── the release's formats: mxfp8 projections, mxfp4 experts and the widths the fused decode kernels are written for, at the
+// smallest depth that has every kind of layer. The miniature above takes none of those kernels.
+
+pub const v41_release_config =
+    \\{"architectures": ["DeepseekV41ForCausalLM"], "model_type": "deepseek_v41", "bos_token_id": 256, "eos_token_id": 257, "pad_token_id": 263,
+    \\ "quantization": {"group_size": 32, "bits": 8},
+    \\ "text_config": {"model_type": "deepseek_v41_text", "vocab_size": 320, "hidden_size": 1024,
+    \\  "moe_intermediate_size": 2048, "num_hidden_layers": 5, "num_attention_heads": 32, "num_key_value_heads": 1,
+    \\  "head_dim": 512, "qk_rope_head_dim": 64, "q_lora_rank": 1280, "o_lora_rank": 256, "o_groups": 4, "swiglu_limit": 1.0,
+    \\  "rms_norm_eps": 1e-6, "max_position_embeddings": 4096, "rope_theta": 10000.0,
+    \\  "rope_scaling": {"rope_type": "yarn", "factor": 4, "beta_fast": 32, "beta_slow": 1, "original_max_position_embeddings": 64},
+    \\  "n_routed_experts": 4, "n_shared_experts": 1, "num_experts_per_tok": 2, "scoring_func": "sqrtsoftplus",
+    \\  "topk_method": "noaux_tc", "norm_topk_prob": true, "routed_scaling_factor": 1.5, "sliding_window": 8,
+    \\  "compress_ratios": [0, 2, 2, 1, 1], "compress_rope_theta": 40000.0, "kv_source_layer_ids": [1, 3],
+    \\  "index_source_layer_ids": [1, 3, 4], "index_n_heads": 32, "index_head_dim": 128, "index_topk": 4,
+    \\  "candidate_source_layer_id": 3, "candidate_topk_blocks": 2, "candidate_block_size": 8, "hc_mult": 4,
+    \\  "hc_sinkhorn_iters": 20, "hc_eps": 1e-6}}
+;
+
+fn v41ReleaseLayer(p: *Pack, pfx: []const u8, ratio: u8, kv: bool, ix: bool) !void {
+    const d = 1024;
+    const hd = 512;
+    const ql = 1280;
+    const h = 32;
+    const og = 4;
+    const ol = 256;
+    const inter = 2048;
+    const e = 4;
+    var buf: [160]u8 = undefined;
+    const at = struct {
+        fn f(b: []u8, pf: []const u8, name: []const u8) ![]const u8 {
+            return std.fmt.bufPrint(b, "{s}.{s}", .{ pf, name });
+        }
+    }.f;
+    try hc(p, pfx, d);
+    inline for (.{ .{ "attn_norm", d }, .{ "ffn_norm", d }, .{ "attn.q_norm", ql }, .{ "attn.kv_norm", hd } }) |n| try p.norm(try at(&buf, pfx, n[0] ++ ".weight"), n[1]);
+    inline for (.{ .{ "wq_a", ql, d }, .{ "wq_b", h * hd, ql }, .{ "wkv", hd, d }, .{ "wo_a", og * ol, h * hd / og }, .{ "wo_b", d, og * ol } }) |l| try p.mxfp8(try at(&buf, pfx, "attn." ++ l[0]), &.{l[1]}, l[2]);
+    try p.dense(try at(&buf, pfx, "attn.attn_sink"), &.{h}, 0.5, 0, false);
+    if (kv) {
+        try p.dense(try at(&buf, pfx, "attn.compressor.wkv.weight"), &.{ hd, d }, 0.03, 0, true);
+        if (ratio > 1) try p.dense(try at(&buf, pfx, "attn.compressor.wgate.weight"), &.{ hd, d }, 0.03, 0, true);
+        try p.norm(try at(&buf, pfx, "attn.compressor.norm.weight"), hd);
+    }
+    if (ix) {
+        try p.mxfp8(try at(&buf, pfx, "attn.indexer.wq_b"), &.{32 * 128}, ql);
+        try p.dense(try at(&buf, pfx, "attn.indexer.weights_proj.weight"), &.{ 32, d }, 0.03, 0, true);
+        if (kv) {
+            try p.dense(try at(&buf, pfx, "attn.indexer.wk.weight"), &.{ 128, hd }, 0.04, 0, true);
+            try p.norm(try at(&buf, pfx, "attn.indexer.k_norm.weight"), 128);
+        }
+    }
+    try p.dense(try at(&buf, pfx, "ffn.gate.weight"), &.{ e, d }, 0.03, 0, true);
+    try p.dense(try at(&buf, pfx, "ffn.gate.bias"), &.{e}, 0.3, 0, false);
+    inline for (.{ .{ "w1", inter, d }, .{ "w3", inter, d }, .{ "w2", d, inter } }) |l| try p.mxfp8(try at(&buf, pfx, "ffn.shared_experts." ++ l[0]), &.{l[1]}, l[2]);
+    inline for (.{ .{ "gate_proj", inter, d }, .{ "up_proj", inter, d }, .{ "down_proj", d, inter } }) |l| try p.mxfp4(try at(&buf, pfx, "ffn.experts." ++ l[0]), &.{ e, l[1] }, l[2]);
+}
+
+/// A pack in the release's formats (`v41_release_config`), about 200 MB: for the tests, not for a server.
+pub fn v41ReleaseFiles(a: std.mem.Allocator, seed: u64) ![]const File {
+    var p = Pack.init(a, seed);
+    try p.affine("embed", &.{v41_vocab}, 1024, 8, 64);
+    try p.affine("head", &.{v41_vocab}, 1024, 8, 64);
+    try p.norm("norm.weight", 1024);
+    for ([_]u8{ 0, 2, 2, 1, 1 }, 0..) |ratio, li| {
+        var pfx_buf: [32]u8 = undefined;
+        try v41ReleaseLayer(&p, try std.fmt.bufPrint(&pfx_buf, "layers.{d}", .{li}), ratio, li == 1 or li == 3, li == 1 or li == 3 or li == 4);
+    }
+    return a.dupe(File, &.{
+        .{ .name = "config.json", .bytes = v41_release_config },
+        .{ .name = "model.safetensors", .bytes = try p.bytes() },
+    });
+}
+
 /// The byte vocabulary's special tokens, so a server can tokenize and chat over the pack.
 const v41_specials = [_]sdk.byte_tokenizer.Special{
     .{ .id = 256, .content = "<｜begin▁of▁sentence｜>" },
@@ -341,6 +436,42 @@ pub fn v41Files(a: std.mem.Allocator, seed: u64) ![]const File {
         .{ .name = shard, .bytes = weights },
         .{ .name = "model.safetensors.index.json", .bytes = try indexOf(a, shard, weights) },
     });
+}
+
+/// `v41Files` with Engram tables at layers 1 and 3, in the repack's layout: two heads over 2- and 3-grams, whose prime
+/// buckets from 101 up make 420 and 508 rows of 32 codes and a scale.
+pub fn v41EngramFiles(a: std.mem.Allocator, seed: u64) ![]const File {
+    const keys = ", \"engram_layer_ids\": [1, 3], \"engram_num_embeddings\": [420, 508], \"engram_max_ngram_size\": 3, \"engram_vocab_size\": 101, " ++
+        "\"engram_n_heads\": 2, \"engram_head_dim\": 32, \"engram_pad_token_id\": 263, \"engram_compressed_vocab_size\": 320}}";
+    const config = try std.mem.concat(a, u8, &.{ v41_config[0 .. v41_config.len - 2], keys });
+    var p = Pack.init(a, seed);
+    try v41Tensors(&p, v41_vocab, 0, false);
+    var out: std.ArrayList(File) = .empty;
+    try out.append(a, .{ .name = "config.json", .bytes = config });
+    for ([_]u32{ 1, 3 }, [_]u64{ 420, 508 }) |li, rows| {
+        var buf: [64]u8 = undefined;
+        try p.norm(try std.fmt.bufPrint(&buf, "layers.{d}.engram.k_weight", .{li}), v41_d);
+        try p.dense(try std.fmt.bufPrint(&buf, "layers.{d}.engram.q_weight", .{li}), &.{ 4, v41_d }, 0.1, 1, true);
+        try p.dense(try std.fmt.bufPrint(&buf, "layers.{d}.engram.wkv.weight", .{li}), &.{ 5 * v41_d, 4 * 32 }, 0.15, 0, true);
+        const table = try a.alloc(u8, rows * 33);
+        for (0..rows) |r| {
+            for (table[r * 33 ..][0..32]) |*c| c.* = (@as(u8, p.rnd.random().int(u1)) << 7) | (@as(u8, p.rnd.random().intRangeAtMost(u8, 6, 8)) << 3) | p.rnd.random().int(u3);
+            table[r * 33 + 32] = 127;
+        }
+        try out.append(a, .{ .name = try std.fmt.allocPrint(a, "engram/layer{d}.bin", .{li}), .bytes = table });
+    }
+    const manifest =
+        \\{"layers":[{"layer_id":1,"file":"layer1.bin","rows":420,"record_bytes":33,"quant":{"bits":8,"group_size":32,"mode":"mxfp8","head_dim":32}},
+        \\{"layer_id":3,"file":"layer3.bin","rows":508,"record_bytes":33,"quant":{"bits":8,"group_size":32,"mode":"mxfp8","head_dim":32}}]}
+    ;
+    const map = try a.alloc(u32, v41_vocab);
+    for (map, 0..) |*v, i| v.* = std.mem.nativeToLittle(u32, @intCast(i));
+    try out.appendSlice(a, &.{
+        .{ .name = "engram/engram-manifest.json", .bytes = manifest },
+        .{ .name = "engram-token-map.u32", .bytes = std.mem.sliceAsBytes(map) },
+        .{ .name = "model.safetensors", .bytes = try p.bytes() },
+    });
+    return out.items;
 }
 
 // ── tests ──

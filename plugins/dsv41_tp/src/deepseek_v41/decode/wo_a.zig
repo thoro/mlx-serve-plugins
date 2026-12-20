@@ -28,6 +28,21 @@ pub fn build() !mlx.mlx_fast_metal_kernel {
     return dsv41.buildKernel("dsv41tp_dec_wo_a", &INS, &OUTS, SOURCE, HEADER);
 }
 
+/// The most rows `buildRows`' launches take: past them the matrix units' arm sums in another order than a lone row's.
+pub const lone_rows = nax_rows - 1;
+
+/// `SOURCE` over rows that each have a position of their own: `meta` holds one a row, not the first row's. Up to
+/// `lone_rows` of them each get the words of their own one-row launch.
+const ROWS_SOURCE = dsv41.patched(
+    dsv41.patched(SOURCE, "float(meta[0] + m);\n      const float t0 = pos * (1.0f / periods[p - ", "float(meta[m]);\n      const float t0 = pos * (1.0f / periods[p - "),
+    "float(meta[0] + m);\n      const float t0 = pos * (1.0f / periods[p]), ",
+    "float(meta[m]);\n      const float t0 = pos * (1.0f / periods[p]), ",
+);
+
+pub fn buildRows() !mlx.mlx_fast_metal_kernel {
+    return dsv41.buildKernel("dsv41tp_dec_wo_a_rows", &INS, &OUTS, ROWS_SOURCE, HEADER);
+}
+
 /// The head's width: 32 lanes of 16 channels.
 const HD = 512;
 /// Words of the arrival counter (a word per tile of every group); it counts modulo the heads of a group, so the
@@ -101,7 +116,7 @@ pub fn plan(rows: c_int, heads: c_int, splits: c_int, dim: c_int, groups: c_int,
 }
 
 /// `oa` [R, groups * o_lora] in `act` from the split partials (`pacc` [R, H, S, D] f32, `pm` and `pl` [R, H, S]),
-/// the sink [H], `meta` (int32, [0] the first row's position), the inverse rope periods and wo_a's mxfp8 words
+/// the sink [H], `meta` (int32, [0] the first row's position; for `buildRows`' kernel one a row), the inverse rope periods and wo_a's mxfp8 words
 /// `w` [groups, o_lora, K / 4] and scales [groups, o_lora, K / 32]. Null where the shapes or formats are not the kernel's.
 pub fn launch(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, rd: usize, odt: mlx.mlx_dtype, ins: [8]A, counter: A, deal: Deal) !?A {
     const ps = mlx.getShape(ins[0]);

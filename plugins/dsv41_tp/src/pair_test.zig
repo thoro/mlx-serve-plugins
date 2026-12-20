@@ -102,13 +102,14 @@ fn same(a: A, b: A) !bool {
     return std.mem.eql(u8, (mlx.mlx_array_data_uint8(a) orelse return error.NoData)[0..n], (mlx.mlx_array_data_uint8(b) orelse return error.NoData)[0..n]);
 }
 
-/// Both ranks load the fixture pack and run a prompt of three narrow spans (so its wide layers split their rows) and two
-/// steps after it through the plugin's own prompt loop `forward`. Their logits must be the same words.
+/// Both ranks load `pack` and run `program` through the plugin's own `forward` and `together`. Their logits must be the same
+/// words, and a batched step's row the words its request got alone.
 pub fn run(
     comptime Model: type,
     comptime load: anytype,
     comptime unload: anytype,
     comptime forward: anytype,
+    comptime together: anytype,
     dist: *abi.DistOps,
     comptime pack: anytype,
     comptime config: type,
@@ -117,19 +118,17 @@ pub fn run(
 
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
-    const fx = try pack(arena.allocator());
+    const files: []const kit.sdk.fixture.File = try pack(arena.allocator(), 7);
     var td = testing.tmpDir(.{});
     defer td.cleanup();
-    for (fx.files) |f| try td.dir.writeFile(testing.io, .{ .sub_path = f.name, .data = f.bytes });
+    for (files) |f| if (std.fs.path.dirname(f.name)) |sub| try td.dir.createDirPath(testing.io, sub);
+    for (files) |f| try td.dir.writeFile(testing.io, .{ .sub_path = f.name, .data = f.bytes });
     var path: [std.fs.max_path_bytes]u8 = undefined;
     const dir = path[0..try td.dir.realPath(testing.io, &path)];
-    const mem: kit.sdk.fixture.MemDir = .{ .files = fx.files };
+    const mem: kit.sdk.fixture.MemDir = .{ .files = files };
     const pd = mem.packDir();
     var p: abi.Parsed = .{};
-    const cfg_json = for (fx.files) |f| {
-        if (std.mem.eql(u8, f.name, "config.json")) break f.bytes;
-    } else return error.NoConfig;
-    try testing.expect(config.parse(&pd, .of(cfg_json), .{}, null, false, &p).isOk());
+    try testing.expect(config.parse(&pd, .of(files[0].bytes), .{}, null, false, &p).isOk());
     defer config.freeParsed(&p);
     defer Group.leave();
     var ranks: [2]*Model = undefined;
@@ -144,7 +143,9 @@ pub fn run(
     }
     var prompt: [97]u32 = undefined;
     for (&prompt, 0..) |*t, i| t.* = @intCast((i * 37 + 11) % 96);
-    var logits: [2][3]A = @splat(@splat(.{ .ctx = null }));
+    // A prompt of three narrow spans (so its wide layers split their rows) and two steps after it; a second request alone;
+    // then that request again in a third slot, its steps batched with the first's, in either order.
+    var logits: [2][9]A = @splat(@splat(.{ .ctx = null }));
     defer for (logits) |row| for (row) |a| if (a.ctx != null) {
         _ = mlx.mlx_array_free(a);
     };
@@ -155,7 +156,15 @@ pub fn run(
             Group.begin(r);
             for (out, 0..) |*o, step| {
                 if (o.ctx != null) _ = mlx.mlx_array_free(o.*);
-                o.* = if (step == 0) try forward(m, 1, &prompt, 0, .last_row, null) else try forward(m, 1, &.{@intCast(step)}, prompt.len + step - 1, .last_row, null);
+                const n: u32 = prompt.len;
+                o.* = try switch (step) {
+                    0 => forward(m, 1, &prompt, 0, .last_row, null),
+                    1, 2 => forward(m, 1, &.{@intCast(step)}, n + step - 1, .last_row, null),
+                    3, 6 => forward(m, @intCast(step), prompt[2..7], 0, .last_row, null),
+                    4, 5 => forward(m, 3, &.{@intCast(step)}, 5 + step - 4, .last_row, null),
+                    7 => together(m, &.{ 6, 1 }, &.{ 4, 3 }, .last_row),
+                    else => together(m, &.{ 1, 6 }, &.{ 4, 5 }, .last_row),
+                };
                 try mlx.check(mlx.mlx_array_eval(o.*));
             }
         }
@@ -164,4 +173,14 @@ pub fn run(
     try testing.expect(try Group.settled());
     try testing.expectEqual(Group.parts[0].items.len, Group.parts[1].items.len);
     for (logits[0], logits[1]) |a, b| try testing.expect(try same(a, b));
+    for ([_]usize{ 4, 5 }, [_]usize{ 7, 8 }, [_]c_int{ 0, 1 }) |alone, batched, at| {
+        const width = mlx.getShape(logits[0][alone])[1];
+        var row = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(row);
+        try mlx.check(mlx.mlx_slice(&row, logits[0][batched], &[_]c_int{ at, 0 }, 2, &[_]c_int{ at + 1, width }, 2, &[_]c_int{ 1, 1 }, 2, mlx.gpuStream()));
+        var own = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(own);
+        try mlx.check(mlx.mlx_contiguous(&own, row, false, mlx.gpuStream()));
+        try testing.expect(try same(logits[0][alone], own));
+    }
 }

@@ -6,7 +6,7 @@
 //! dba1be0a) and mlx-lm's deepseek_v41.py; fixtures from
 //! tests/dump_dsv41_fixtures.py.
 //!
-//! Each request has a state of its own (`State`), which every forward is handed.
+//! Each request has a state of its own (`State`), which every forward is handed; `batch.zig` runs several in one step.
 //! A chunk runs one layer at a time over all of its spans: each layer's
 //! experts are read once per chunk.
 //! copied_from: mlx-serve src/plugins/deepseek_v41/deepseek_v41.zig at 60ae12c3 (trimmed).
@@ -30,6 +30,7 @@ const system = @import("mlx_serve").system;
 const glm5 = @import("../glm5_next/expand.zig");
 const mxfp8_qmv = @import("mlx_serve").blocks.qmm.mxfp8_qmv;
 const dkern = @import("decode/decode.zig");
+const batch = @import("batch.zig");
 const device = @import("mlx_serve").mlx_device;
 const seq_split = @import("prompt/seq_split.zig");
 const chunk_plan = @import("prompt/chunk_plan.zig");
@@ -347,7 +348,7 @@ pub const Lin = struct {
     }
 
     /// Rows `ids` of the table, dequantized to `dt`.
-    fn rows(self: *const Lin, sc: *Scope, ids: A, dt: mlx.mlx_dtype) !A {
+    pub fn rows(self: *const Lin, sc: *Scope, ids: A, dt: mlx.mlx_dtype) !A {
         if (self.s.ctx == null) return sc.astype(try sc.take(self.w, ids, 0), dt);
         return sc.keep(try embedding.gatherQuantizedRows(sc.s, self.w, self.s, self.b, ids, self.qp.group_size, self.qp.bits, self.qp.mode, none, .{ .value = dt, .has_value = true }));
     }
@@ -524,6 +525,8 @@ pub const Dsv41Model = struct {
     moe_combine_kernel: mlx.mlx_fast_metal_kernel,
     /// The fused decode kernels (`decode/`).
     dec: Dec = .{},
+    /// What a step over several states adds to them (`batch.zig`).
+    batch: batch.Kernels = .{},
     /// One-token decode's routed-gather input indices (what `gather_qmm` builds
     /// from an arange per call otherwise): gate/up `[1, k]` zeros, down `[1, k]` 0..k-1.
     lhs_gu: A = none,
@@ -596,6 +599,7 @@ pub const Dsv41Model = struct {
         _ = mlx.mlx_fast_metal_kernel_free(self.engram_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(self.engram_abl_kernel);
         self.dec.deinit();
+        self.batch.deinit();
         gtwin.deinit();
         freeRegions(self);
         self.gpa.destroy(self);
@@ -723,13 +727,17 @@ fn ownRows(m: *Dsv41Model, x: A, lo: usize, hi: usize) !A {
 /// The logits `[L, vocab]` f32 of the collapsed rows `h`: the head over the final norm, or under a vocabulary split this
 /// rank's part gathered with every other rank's.
 fn headLogits(sc: *Scope, m: *const Dsv41Model, h: A) !A {
+    return headJoin(sc, m, try headOf(sc, m, h));
+}
+
+/// Every rank's head rows `part` (`headOf`) gathered into the logits `[L, vocab]` f32.
+pub fn headJoin(sc: *Scope, m: *const Dsv41Model, part: A) !A {
     const gather = clusterHooks().tp_gather orelse return error.DsvTpNotJoined;
-    const part = try headOf(sc, m, h);
     return sc.astype(try vocabJoin(sc, try sc.keep(try gather(part)), m.head_part.size, m.vocab), .float32);
 }
 
 /// The final norm and this rank's head rows (`vocabPart`), or the whole head, over the collapsed rows `h`.
-fn headOf(sc: *Scope, m: *const Dsv41Model, h: A) !A {
+pub fn headOf(sc: *Scope, m: *const Dsv41Model, h: A) !A {
     const xn = try sc.rms(h, m.norm, m.cfg.rms_norm_eps);
     return vocabPart(sc, &m.head_part, xn);
 }
@@ -1733,6 +1741,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     // The gemv twin's launches for the indexer's linears and each Engram layer's plain wkv compiled now, not in a
     // request's first step.
     try warmTwin(m);
+    m.batch = try batch.Kernels.init(gpa, m);
     log.info("deepseek_v41: {d} layers, engram {d} layers, tensor rank {d} of {d}\n", .{ n_layers, m.engrams.len, opts.tp.rank, opts.tp.size });
     return m;
 }
@@ -2647,15 +2656,14 @@ pub fn hcExpandPreNorm(sc: *Scope, m: *const Dsv41Model, x: A, y: A, sp: *const 
     return s;
 }
 
-/// Experts a router threadgroup of `ffnPreOne` takes, and its most rows: at the plain one-row step one launch is the
-/// faster, where more rows' threadgroups pass the GPU's cores.
+/// Experts a router threadgroup of `ffnPreOne` takes.
 const ffn_pre_ge: usize = 8;
-const ffn_pre_rows: usize = 1;
 
 /// The `.ffn_pre` region's outputs (the new stream, the FFN's pre, post, comb, its normed
 /// input, routes and weights) from one launch of `FFN_PRE_SOURCE` and the split beside it. False (nothing launched)
-/// where the shapes are not the kernel's: the region runs.
-fn ffnPreOne(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, y: A, sa: *const Split, out: *[7]A) !bool {
+/// where the shapes are not the kernel's: the region runs. One state's rows take it one at a time (more rows'
+/// threadgroups pass the GPU's cores), a batch of states up to `ffn_pre_counter_words`: a threadgroup is one row's.
+pub fn ffnPreOne(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, y: A, sa: *const Split, out: *[7]A) !bool {
     const k = m.dec.ffn_pre orelse return false;
     const ge = ffn_pre_ge;
     const L = dim(x, 0);
@@ -2667,7 +2675,7 @@ fn ffnPreOne(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, y: A, sa:
     const K = ly.top_k;
     const tg = m.hc_tg;
     const dt = mlx.mlx_array_dtype(x);
-    if (L < 1 or L > ffn_pre_rows or L > ffn_pre_counter_words or mix != (2 + nh) * nh or E > tg or ge * 32 > tg or D % 256 != 0 or D > 8192 or dim(ly.gate_w, 1) != D or K < 1 or K > E) return false;
+    if (L < 1 or L > ffn_pre_counter_words or mix != (2 + nh) * nh or E > tg or ge * 32 > tg or D % 256 != 0 or D > 8192 or dim(ly.gate_w, 1) != D or K < 1 or K > E) return false;
     const ng = (E + ge - 1) / ge;
     const eps = try hcEps(sc, m);
     const scal = try sc.keep(mlx.mlx_array_new_data(&[_]f32{m.cfg.router_scaling_factor}, &[_]c_int{1}, 1, .float32));
@@ -2990,6 +2998,12 @@ pub const Shared = struct {
 /// `x` normed attention input `[L, dim]` at positions [p0, p0 + L). With `pre` (the rows' projections,
 /// made over the whole chunk by `wideLayer`) the heads `[L, H, hd]` come back before `attnOut`.
 pub fn attention(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, p0: usize, sh: *Shared, pre: ?Proj) !A {
+    const y = try attentionPart(sc, m, st, li, x, p0, sh, pre);
+    return if (pre != null) y else tpSum(sc, m, y);
+}
+
+/// `attention` before the ranks' sum: this rank's groups of the output.
+pub fn attentionPart(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, p0: usize, sh: *Shared, pre: ?Proj) !A {
     const c = &m.cfg;
     const ly = &m.layers[li];
     const L = if (pre) |p| dim(p.kv, 0) else dim(x, 0);
@@ -3026,7 +3040,7 @@ pub fn attention(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, p0: us
         const o = try attnDecode(sc, m, ly, q, ls.win, comp_rows, topk, p0, scale, ropeFor(m, li).inv);
         var y: [1]A = undefined;
         try runRegion(sc, m, li, .attn_out, &.{o}, &y);
-        return tpSum(sc, m, y[0]);
+        return y[0];
     }
     const K = if (comp_rows.ctx != null) dim(topk, 1) else 0;
     const f16_core = (m.act == .bfloat16 or m.act == .float16) and dim(keys_w, 0) + K <= ATTN_SOFTMAX_MAX_COLS;
@@ -3043,8 +3057,7 @@ pub fn attention(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, p0: us
         try attnWideF32(sc, ly.sink, q, keys_w, try windowBand(sc, wp, L, window), comp_rows, topk, scale, m.act);
 
     if (pre != null) return o;
-    const y = try attnOut(sc, m, ly, ropeFor(m, li).inv, o, pos);
-    return tpSum(sc, m, y);
+    return attnOut(sc, m, ly, ropeFor(m, li).inv, o, pos);
 }
 
 /// The compressed rows the rows at [p0, p0 + L) attend and the indexer's picks among them (none at ratio 0): the
@@ -5028,22 +5041,36 @@ fn blockFused(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: *A, 
     const kp = &(m.dec.in_proj orelse return null);
     const kq = m.dec.wq_b orelse return null;
     const ly = &m.layers[li];
-    const ls = &st.layers[li];
     const L = dim(x, 0);
     const a = try dkern.in_proj.run(sc, kp, m, ly, x, pre.*) orelse return null;
     const w = try dkern.wq_b.run(sc, m, kq, ly, li, a.qa, a.kv, a.z, try dkern.wq_b.rowsAt(sc, p0, L)) orelse return null;
-    const fresh = try attnFresh(sc, m, ls, w.kv_row);
-    try ls.win.write(w.kv_row, p0, sc.s);
-    var comp_rows = none;
-    var topk = none;
+    const rows: FusedRows = .{ .q = w.q, .kv = w.kv_row, .comp = a.comp, .iw = a.iw, .iq = w.q_idx };
+    const reads = try fusedReads(sc, m, st, li, &rows, p0, sh);
+    const ao = try fusedAttnOut(sc, m, st, li, &rows, p0, reads, m.dec.wo_a_counter);
+    return try tpFfn(sc, m, li, x, try tpSum(sc, m, ao), &w.sa, pre);
+}
+
+/// A state's rows of the fused projections (`in_proj`, `wq_b`): the query heads, the window rows, and where the layer has
+/// them the compressor's rows, the index head weights and queries.
+pub const FusedRows = struct { q: A, kv: A, comp: ?A, iw: ?A, iq: ?A };
+
+/// What a state's rows attend past their window, and the window before their own rows went in.
+pub const FusedReads = struct { comp: A = none, topk: A = none, fresh: ?dkern.attn.Fresh };
+
+/// A state's window write, pool step and index picks for its rows at p0: all of the layer that moves the state.
+pub fn fusedReads(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, rows: *const FusedRows, p0: usize, sh: *Shared) !FusedReads {
+    const ly = &m.layers[li];
+    const ls = &st.layers[li];
+    var out: FusedReads = .{ .fresh = try attnFresh(sc, m, ls, rows.kv) };
+    try ls.win.write(rows.kv, p0, sc.s);
     if (ly.ratio > 0) {
-        const clen = (p0 + L) / ly.ratio;
-        if (ly.comp) |*cw| if (!try compressFused(sc, m, st, li, a.comp.?, p0)) try compressFrom(sc, m, st, li, cw, a.comp.?, p0);
-        if (ly.idx) |_| sh.topk = if (clen == 0) none else try indexerQ(sc, m, st, li, a.iw.?, w.q_idx.?, p0, sh);
-        topk = sh.topk;
-        if (clen > 0 and topk.ctx != null) comp_rows = try sc.keep(try st.layers[m.latest(li, Dsv41Model.isKvSource)].comp.?.view(clen, sc.s));
+        const clen = (p0 + dim(rows.kv, 0)) / ly.ratio;
+        if (ly.comp) |*cw| if (!try compressFused(sc, m, st, li, rows.comp.?, p0)) try compressFrom(sc, m, st, li, cw, rows.comp.?, p0);
+        if (ly.idx) |_| sh.topk = if (clen == 0) none else try indexerQ(sc, m, st, li, rows.iw.?, rows.iq.?, p0, sh);
+        out.topk = sh.topk;
+        if (clen > 0 and out.topk.ctx != null) out.comp = try sc.keep(try st.layers[m.latest(li, Dsv41Model.isKvSource)].comp.?.view(clen, sc.s));
     }
-    return try blockTail(sc, m, st, li, x, pre, p0, w.q, w.sa, comp_rows, topk, fresh);
+    return out;
 }
 
 /// The window as it is now (a handle of its own, taken before the ring's write of `kv_row`)
@@ -5055,9 +5082,9 @@ fn attnFresh(sc: *Scope, m: *const Dsv41Model, ls: *const LState, kv_row: A) !?d
     return .{ .ring = .{ .buf = try sc.keep(old), .cap = ls.win.cap, .width = ls.win.width }, .kv = kv_row };
 }
 
-/// The attention partials of `blockTail`: on the fresh-rows kernel where `fresh` holds them and it serves, else over
+/// The attention partials of `fusedAttnOut`: on the fresh-rows kernel where `fresh` holds them and it serves, else over
 /// the written window.
-fn tailPartials(sc: *Scope, m: *const Dsv41Model, ka: mlx.mlx_fast_metal_kernel, q: A, win: Ring, fresh: ?dkern.attn.Fresh, comp_rows: A, topk: A, p0: usize, scale: f32) !?dkern.attn.Partials {
+pub fn tailPartials(sc: *Scope, m: *const Dsv41Model, ka: mlx.mlx_fast_metal_kernel, q: A, win: Ring, fresh: ?dkern.attn.Fresh, comp_rows: A, topk: A, p0: usize, scale: f32) !?dkern.attn.Partials {
     if (fresh) |f| if (m.dec.attn_fresh) |kf| if (try dkern.attn.partialsFresh(sc, kf, m, q, f, comp_rows, topk, p0, scale)) |p| {
         if (!attn_fresh_logged) {
             log.info("[attn-fresh] engaged rows={d}\n", .{dim(q, 0)});
@@ -5070,30 +5097,40 @@ fn tailPartials(sc: *Scope, m: *const Dsv41Model, ka: mlx.mlx_fast_metal_kernel,
 
 var attn_fresh_logged = false;
 
-/// `blockFused` from attention on, over its rows' heads `q` and hc split `sa`: attention over the window and the picked
-/// compressed rows, attn_out and the FFN. `pre` becomes the FFN's mix.
-fn blockTail(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: *A, p0: usize, q: A, sa: Split, comp_rows: A, topk: A, fresh: ?dkern.attn.Fresh) !A {
+/// The scale of attention's scores.
+pub fn attnScale(m: *const Dsv41Model) f32 {
+    return 1.0 / @sqrt(@as(f32, @floatFromInt(m.cfg.head_dim)));
+}
+
+/// A state's attention over its window and picked compressed rows, through `attn_out`: this rank's groups of the output,
+/// before the ranks' sum. `counter`: wo_a's arrival counter (`dkern.wo_a.newCounter`), no other launch's that can run beside
+/// this one.
+pub fn fusedAttnOut(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, rows: *const FusedRows, p0: usize, reads: FusedReads, counter: A) !A {
     const ly = &m.layers[li];
     const ls = &st.layers[li];
-    const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(m.cfg.head_dim)));
+    const scale = attnScale(m);
     const inv = ropeFor(m, li).inv;
-    var oa: ?A = null;
-    if (m.dec.attn) |ka| if (m.dec.wo_a) |kw| if (try tailPartials(sc, m, ka, q, ls.win, fresh, comp_rows, topk, p0, scale)) |p| {
-        oa = try dkern.wo_a.apply(sc, m, ly, kw, m.dec.wo_a_counter, inv, try attnMeta(sc, m, q, ls.win, comp_rows, topk, p0), p.acc, p.m, p.l);
+    if (m.dec.attn) |ka| if (m.dec.wo_a) |kw| if (try tailPartials(sc, m, ka, rows.q, ls.win, reads.fresh, reads.comp, reads.topk, p0, scale)) |p| {
+        if (try dkern.wo_a.apply(sc, m, ly, kw, counter, inv, try attnMeta(sc, m, rows.q, ls.win, reads.comp, reads.topk, p0), p.acc, p.m, p.l)) |oa| return ly.wo_b.apply(sc, oa);
     };
     var ao: [1]A = undefined;
-    if (oa) |v| ao[0] = try ly.wo_b.apply(sc, v) else try runRegion(sc, m, li, .attn_out, &.{try attnDecode(sc, m, ly, q, ls.win, comp_rows, topk, p0, scale, inv)}, &ao);
-    return try tpFfn(sc, m, li, x, try tpSum(sc, m, ao[0]), &sa, pre);
+    try runRegion(sc, m, li, .attn_out, &.{try attnDecode(sc, m, ly, rows.q, ls.win, reads.comp, reads.topk, p0, scale, inv)}, &ao);
+    return ao[0];
+}
+
+/// One state's rows up to the experts: the new stream, the FFN's pre, post, comb, normed input, routes and weights.
+pub fn ffnPre(sc: *Scope, m: *const Dsv41Model, li: usize, x: A, ao: A, sa: *const Split, p: *[7]A) !void {
+    const ly = &m.layers[li];
+    if (dim(x, 0) == 1 and try ffnPreOne(sc, m, ly, x, ao, sa, p)) return;
+    if (!try ffnPreEager(sc, m, ly, x, ao, sa, p)) try runRegion(sc, m, li, .ffn_pre, &.{ x, ao, sa.pre, sa.post, sa.comb }, p);
 }
 
 /// The FFN of a stretch of rows from the summed attention output `ao`: this rank's experts over the routes,
 /// summed with the other ranks', then the hc expand. `pre` becomes the FFN's mix.
 fn tpFfn(sc: *Scope, m: *Dsv41Model, li: usize, x: A, ao: A, sa: *const Split, pre: *A) !A {
     const ly = &m.layers[li];
-    var p: [7]A = undefined; // the new stream, the FFN's pre, post, comb, normed input, routes, weights
-    if (!try ffnPreOne(sc, m, ly, x, ao, sa, &p)) {
-        if (!try ffnPreEager(sc, m, ly, x, ao, sa, &p)) try runRegion(sc, m, li, .ffn_pre, &.{ x, ao, sa.pre, sa.post, sa.comb }, &p);
-    }
+    var p: [7]A = undefined;
+    try ffnPre(sc, m, li, x, ao, sa, &p);
     pre.* = p[1];
     const fused = try moeFused(sc, m, ly, p[4], p[5], p[6]);
     const part = fused orelse try moePartial(sc, m, ly, p[4], p[5], p[6]);
@@ -5144,14 +5181,14 @@ pub fn evalAll(xs: []const A) !void {
 }
 
 /// `evalAll` committed, not waited for.
-fn asyncEvalAll(xs: []const A) !void {
+pub fn asyncEvalAll(xs: []const A) !void {
     const vec = mlx.mlx_vector_array_new_data(xs.ptr, xs.len);
     defer _ = mlx.mlx_vector_array_free(vec);
     try mlx.check(mlx.mlx_async_eval(vec));
 }
 
 /// The Engram row ids of `ids` (host hash) for the chunk, appended to the history; caller frees.
-fn engramIds(m: *const Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const u32) ![]u32 {
+pub fn engramIds(m: *const Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const u32) ![]u32 {
     const hs = &(m.hash orelse return &.{});
     const comp_ids = try gpa.alloc(u32, ids.len);
     defer gpa.free(comp_ids);
@@ -6443,11 +6480,11 @@ fn wideOut(sc: *Scope, m: *Dsv41Model, ly: *const Layer, ob: A, dense_wo_a: ?A, 
 }
 
 /// Only the inference thread touches MLX. Submit in layer order, irrespective of either reader's readiness.
-const EngramFlight = struct {
+pub const EngramFlight = struct {
     layers: []const EngramLayer,
     all: [engram.MAX_LAYERS]A = @splat(none),
 
-    fn deinit(f: *EngramFlight) void {
+    pub fn deinit(f: *EngramFlight) void {
         for (&f.all) |*x| hold(x, none);
     }
 
@@ -6502,7 +6539,7 @@ pub const Spans = struct {
     /// (`replayRows`), gathered with CED's rows in place of the whole stream.
     replay: ?*ReplayIn = null,
 
-    fn sendEngram(sp: *const Spans, li: usize) !void {
+    pub fn sendEngram(sp: *const Spans, li: usize) !void {
         const f = sp.flight orelse return;
         const pf = sp.prefetch orelse return;
         for (f.layers, 0..) |*e, ek| if (e.layer == li + 1) try f.send(pf, sp.p0, ek);
@@ -6654,7 +6691,7 @@ fn cedReplayIn(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Sp
     for ([_][]A{ sp.xs, sp.pres, sp.topks, sp.cands }) |slots| for (slots) |*s| hold(s, none);
 }
 
-fn prefetchedEngram(sc: *Scope, sp: *const Spans, e: *const EngramLayer, ek: usize, k: usize) !A {
+pub fn prefetchedEngram(sc: *Scope, sp: *const Spans, e: *const EngramLayer, ek: usize, k: usize) !A {
     const lo, const hi = sp.bounds(k);
     const pf = sp.prefetch.?;
     const raw = try sp.takeEngram(pf, ek, k);
@@ -6794,7 +6831,7 @@ fn holdOwned(slot: *A, x: A) void {
 }
 
 /// Point `slot` at `x` (a new handle), releasing what it held.
-fn hold(slot: *A, x: A) void {
+pub fn hold(slot: *A, x: A) void {
     if (slot.ctx == x.ctx) return;
     var o = mlx.mlx_array_new();
     if (x.ctx != null) _ = mlx.mlx_array_set(&o, x) else {
@@ -6805,7 +6842,7 @@ fn hold(slot: *A, x: A) void {
     slot.* = o;
 }
 
-fn appendLayerState(gpa: std.mem.Allocator, ev: *std.ArrayList(A), ls: *const LState) !void {
+pub fn appendLayerState(gpa: std.mem.Allocator, ev: *std.ArrayList(A), ls: *const LState) !void {
     try ev.append(gpa, ls.win.buf);
     if (ls.comp) |r| if (r.buf.ctx != null) try ev.append(gpa, r.buf);
     if (ls.idx_k) |r| if (r.buf.ctx != null) try ev.append(gpa, r.buf);

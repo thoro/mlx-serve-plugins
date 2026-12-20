@@ -11,13 +11,14 @@ const mlx = kit.mlx;
 const device = kit.mlx_device;
 const dsv41 = @import("src/deepseek_v41/deepseek_v41.zig");
 const engram = @import("src/deepseek_v41/engram.zig");
+const batch = @import("src/deepseek_v41/batch.zig");
 const bill_mod = @import("src/deepseek_v41/bill.zig");
 const shard = @import("src/shard.zig");
 const fixture = @import("src/deepseek_v4/fixture.zig");
 pub const config = @import("config.zig");
 
 /// Shown at install and in Settings.
-pub const version = "0.1.0";
+pub const version = "0.2.0";
 
 pub const plugin = kit.sdk.Plugin{
     .name = "dsv41_tp",
@@ -229,31 +230,74 @@ fn unload(mp: *anyopaque) callconv(.c) void {
     gpa.destroy(m);
 }
 
-/// One forward on one slot's state, the same on both ranks: the host hands each rank the same ids, position and logits
-/// mode. A prompt comes whole (`Caps.whole_prompt_prefill`).
+/// One forward, the same on both ranks: the host hands each rank the same mode, slots, ids, positions and logits mode. One
+/// slot's rows run alone (a prompt comes whole, `Caps.whole_prompt_prefill`), several slots' next tokens as one step.
 fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) Verdict {
     const m: *Model = @ptrCast(@alignCast(mp));
-    if (f.mode == .batched_rows or f.slots.len > 1 or f.rows == 0) return Verdict.refuse(.unsupported, "dsv41_tp: one slot's rows at a time");
-    if (f.capture_layers.len > 0) return Verdict.refuse(.unsupported, "dsv41_tp: no layer capture");
+    const served = unserved(f);
+    if (!served.isOk()) return served;
     const ids = f.tokens.slice();
-    if (ids.len != f.rows) return Verdict.refuse(.unsupported, "dsv41_tp: the tensor route hands the ids on the host");
-    const slot = if (f.slots.len > 0) f.slots.slice()[0] else 0;
-    const pos: usize = if (f.positions.len > 0) f.positions.slice()[0] else 0;
-    if (pos != 0 and m.at(slot, pos) == null) return Verdict.refuse(.failed, "dsv41_tp: the position does not follow the slot's state");
     for (ids) |t| if (t >= m.cfg.vocab_size) return Verdict.refuse(.failed, "dsv41_tp: token id past the vocabulary");
-    const progress = if (f.size >= @offsetOf(abi.Forward, "progress") + @sizeOf(?*u64)) f.progress else null;
-    if (pos == 0) checkRanksAgree(ids, f.logits) catch |e| {
+    const slots: []const u32 = if (f.slots.len > 0) f.slots.slice() else &.{0};
+    const positions: []const u32 = if (f.positions.len > 0) f.positions.slice() else &.{0};
+    const fresh = f.mode != .batched_rows and positions[0] == 0;
+    if (!fresh) for (slots, positions) |slot, pos| if (m.at(slot, pos) == null) return Verdict.refuse(.failed, "dsv41_tp: the position does not follow the slot's state");
+    if (fresh) checkRanksAgree(ids, f.logits) catch |e| {
         std.log.err("dsv41_tp: the ranks do not hold the same prompt: {t}", .{e});
         return Verdict.named(.failed, @errorName(e));
     };
-    const logits = run(m, slot, ids, pos, f.logits, progress) catch |e| {
-        // Some layers hold the rows and some do not: a retry at the same position must not find this state.
-        m.drop(slot);
+    const progress = if (f.size >= @offsetOf(abi.Forward, "progress") + @sizeOf(?*u64)) f.progress else null;
+    const logits = (if (f.mode == .batched_rows) runBatch(m, slots, ids, f.logits) else run(m, slots[0], ids, positions[0], f.logits, progress)) catch |e| {
+        // Some layers hold the step's rows and some do not: a retry at the same position must not find these states.
+        for (slots) |slot| m.drop(slot);
         std.log.err("dsv41_tp: the forward failed: {t}", .{e});
         return Verdict.named(.failed, @errorName(e));
     };
     out.logits = .{ .ctx = logits.ctx };
     return .ok;
+}
+
+/// `.ok` where this route serves `f`, else the refusal that names what it does not.
+fn unserved(f: *const abi.Forward) Verdict {
+    const no = struct {
+        fn no(comptime why: []const u8) Verdict {
+            return Verdict.refuse(.unsupported, "dsv41_tp: " ++ why);
+        }
+    }.no;
+    if (f.mode == .verify) return no("no speculative decoding on a tensor pair (a draft's verify forward)");
+    if (f.capture_layers.len > 0) return no("no layer capture");
+    if (f.ablation != null) return no("no directional ablation on a tensor pair");
+    if (f.media.ctx != null or f.embeds.ctx != null) return no("text only");
+    if (f.rows == 0 or f.ids.ctx != null) return no("the tensor route hands the ids on the host");
+    if (f.mode != .batched_rows) {
+        if (f.slots.len > 1 or f.positions.len > 1) return no("several slots' rows only as a batched decode step");
+        return if (f.tokens.len != f.rows) no("the tensor route hands the ids on the host") else .ok;
+    }
+    if (f.rows != 1) return no("a batched step takes one token a slot (no batched verify or prompt)");
+    if (f.slots.len == 0 or f.tokens.len != f.slots.len or f.positions.len != f.slots.len) return no("a batched step takes a token and a position a slot");
+    const slots = f.slots.slice();
+    for (slots, 0..) |s, k| if (std.mem.indexOfScalar(u32, slots[0..k], s) != null) return no("a slot twice in one batched step");
+    return .ok;
+}
+
+/// Every slot's next token, the logits `[slots, vocab]` in the host's order. Past `batch.max_states` slots the steps run one
+/// after another, cut alike on both ranks.
+fn runBatch(m: *Model, slots: []const u32, ids: []const u32, want: abi.Logits) !A {
+    var sc = dsv41.Scope.init(gpa, m.s);
+    defer sc.deinit();
+    var parts: std.ArrayList(A) = .empty;
+    defer parts.deinit(gpa);
+    var lo: usize = 0;
+    while (lo < slots.len) {
+        const hi = @min(slots.len, lo + batch.max_states);
+        var states: [batch.max_states]*dsv41.State = undefined;
+        for (slots[lo..hi], states[0 .. hi - lo]) |slot, *st| st.* = m.slots.get(slot).?;
+        // A lone slot's step is the one-slot step.
+        const y = if (hi - lo == 1) try dsv41.extendLast(m.mdl, gpa, states[0], ids[lo..hi]) else try batch.step(m.mdl, gpa, states[0 .. hi - lo], ids[lo..hi]);
+        try parts.append(gpa, try sc.keep(y));
+        lo = hi;
+    }
+    return handOut(m, sc.out(try sc.concat(parts.items, 0)), want);
 }
 
 /// `logits` (freed here) as the host takes them, `[rows, vocab]`; evaluated and dropped where it asks for none.
@@ -384,6 +428,7 @@ pub fn conformanceFixture(a: std.mem.Allocator) !kit.sdk.fixture.Fixture {
 
 const testing = std.testing;
 const pair_test = @import("src/pair_test.zig");
+const batch_test = @import("src/batch_test.zig");
 
 fn noCollective(_: ?*anyopaque, _: abi.Array, _: *abi.Array) callconv(.c) Verdict {
     return Verdict.refuse(.failed, "no collective in a test");
@@ -551,8 +596,31 @@ test "dsv41_tp: one rank's refusal refuses the load on both, by name, before a w
     try testing.expect(std.mem.indexOf(u8, out.why.slice(), "M5 or later") != null);
 }
 
-test "dsv41_tp: both ranks of a pair end a prompt and the steps after it on the same logits" {
-    try pair_test.run(Model, loadModel, unload, run, &dist, conformanceFixture, config);
+test "dsv41_tp: both ranks of a pair end prompts, steps and batched steps on the same logits" {
+    try pair_test.run(Model, loadModel, unload, run, runBatch, &dist, fixture.v41Files, config);
+}
+
+test "dsv41_tp: the same with Engram tables, whose rows a batched step reads and exchanges as one" {
+    try pair_test.run(Model, loadModel, unload, run, runBatch, &dist, fixture.v41EngramFiles, config);
+}
+
+/// What `batch_test.zig` drives of this file.
+const Driven = struct {
+    pub const Model = plugin_file.Model;
+    pub const config = plugin_file.config;
+    pub const table = plugin_file.table;
+    pub const load = loadModel;
+    pub const unload = plugin_file.unload;
+    pub const dist = &plugin_file.dist;
+};
+const plugin_file = @This();
+
+test "dsv41_tp batch: every request's logits are the bytes it gets alone, at 1 to 19 requests, through ends and reuse" {
+    try batch_test.run(Driven, fixture.v41Files, 0);
+}
+
+test "dsv41_tp batch: the same on the fused decode kernels, in the release's weight formats" {
+    try batch_test.run(Driven, fixture.v41ReleaseFiles, 1);
 }
 
 /// A model with everything a slot's state is made from and nothing a forward launches, so it needs no GPU.
@@ -635,6 +703,56 @@ fn expectWindow(st: *const dsv41.State, pos: usize, want: f32, s: mlx.mlx_stream
     for (data, 0..) |v, i| try testing.expectEqual(if (i / win.width == pos % win.cap) want else 0, v);
 }
 
+test "dsv41_tp slots: what a batched step does not serve is refused by name, with every state left as it was" {
+    var p: abi.Parsed = .{};
+    try parsedFixture(&p);
+    defer config.freeParsed(&p);
+    var mdl: dsv41.Dsv41Model = undefined;
+    var m = bareModel(&mdl, config.of(&p));
+    defer _ = mlx.mlx_stream_free(m.s);
+    defer m.slots.deinit(gpa);
+    for ([_]u32{ 5, 6 }) |slot| (try m.start(slot)).n = slot;
+    defer for ([_]u32{ 5, 6 }) |slot| releaseSlot(&m, slot);
+    const ok: abi.Forward = .{ .mode = .batched_rows, .rows = 1, .tokens = .of(&.{ 1, 2 }), .slots = .of(&.{ 5, 6 }), .positions = .of(&.{ 5, 6 }) };
+    const ablation: abi.Ablation = .{};
+    var cases: [11]struct { f: abi.Forward, why: []const u8 } = @splat(.{ .f = ok, .why = "" });
+    cases[0].f.mode = .verify;
+    cases[0].why = "speculative";
+    cases[1].f.ablation = &ablation;
+    cases[1].why = "ablation";
+    cases[2].f.capture_layers = .of(&.{1});
+    cases[2].why = "capture";
+    cases[3].f.rows = 2;
+    cases[3].f.tokens = .of(&.{ 1, 2, 3, 4 });
+    cases[3].why = "one token a slot";
+    cases[4].f.slots = .of(&.{ 5, 5 });
+    cases[4].why = "twice";
+    cases[5].f.positions = .of(&.{5});
+    cases[5].why = "a position a slot";
+    cases[6].f.mode = .decode;
+    cases[6].why = "batched decode step";
+    cases[7].f.positions = .of(&.{ 5, 7 });
+    cases[7].why = "does not follow";
+    cases[8].f.slots = .of(&.{ 5, 9 });
+    cases[8].why = "does not follow";
+    cases[9].f.tokens = .of(&.{ 1, 4096 });
+    cases[9].why = "vocabulary";
+    // A batch never starts a request, whatever the position says.
+    cases[10].f.slots = .of(&.{ 5, 9 });
+    cases[10].f.positions = .of(&.{ 5, 0 });
+    cases[10].why = "does not follow";
+    for (cases) |c| {
+        var out: abi.ForwardOut = .{};
+        const v = forward(&m, &c.f, &out);
+        try testing.expect(!v.isOk() and out.logits.ctx == null);
+        if (std.mem.indexOf(u8, v.why.slice(), c.why) == null) {
+            std.debug.print("wanted \"{s}\", got \"{s}\"\n", .{ c.why, v.why.slice() });
+            return error.WrongRefusal;
+        }
+        try testing.expect(m.slots.count() == 2 and m.at(5, 5) != null and m.at(6, 6) != null);
+    }
+}
+
 test "dsv41_tp: a prompt's first forward fails by name when the ranks hold different ids" {
     const ids = [_]u32{ 3, 1, 4, 1, 5 };
     dist = .{ .rank = 0, .world_size = 2, .all_sum = &noCollective, .all_gather = fakeGather(0) };
@@ -645,6 +763,8 @@ test "dsv41_tp: a prompt's first forward fails by name when the ranks hold diffe
 
 test {
     _ = config;
+    _ = batch;
+    _ = @import("src/deepseek_v41/decode/qmv_twin.zig");
     _ = @import("src/deepseek_v41/prompt/seq_split.zig");
     _ = @import("src/deepseek_v41/prompt/chunk_plan.zig");
     _ = @import("src/wide_tail.zig");

@@ -1,0 +1,215 @@
+//! Batched decode against each request alone, through the plugin's own table: a request's logits must be the same bytes
+//! whoever shares its steps. One rank runs here. The other rank's part of a collective is made from this rank's own, element
+//! by element, so a request's sums depend on its own row alone, as they do on a pair; `pair_test.zig` runs both ranks.
+
+const std = @import("std");
+const kit = @import("mlx_serve");
+const abi = kit.abi.plugin;
+const mlx = kit.mlx;
+const device = kit.mlx_device;
+const testing = std.testing;
+
+const A = mlx.mlx_array;
+const gpa = std.heap.c_allocator;
+
+/// The other rank holds half of what this one does in a sum, and the same rows in a gather.
+const Peer = struct {
+    fn ops(rank: u32) abi.DistOps {
+        return .{ .rank = rank, .world_size = 2, .all_sum = &sum, .all_gather = &gather };
+    }
+
+    fn sum(_: ?*anyopaque, x: abi.Array, out: *abi.Array) callconv(.c) abi.Verdict {
+        const a: A = .{ .ctx = x.ctx };
+        const half = mlx.mlx_array_new_float(0.5);
+        defer _ = mlx.mlx_array_free(half);
+        var other = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(other);
+        var o = mlx.mlx_array_new();
+        if (mlx.mlx_multiply(&other, a, half, mlx.gpuStream()) != 0 or mlx.mlx_astype(&other, other, mlx.mlx_array_dtype(a), mlx.gpuStream()) != 0 or
+            mlx.mlx_add(&o, a, other, mlx.gpuStream()) != 0) return .refuse(.failed, "sum");
+        out.* = .{ .ctx = o.ctx };
+        return .ok;
+    }
+
+    fn gather(_: ?*anyopaque, x: abi.Array, out: *abi.Array) callconv(.c) abi.Verdict {
+        const a: A = .{ .ctx = x.ctx };
+        const both = mlx.mlx_vector_array_new_data(&[_]A{ a, a }, 2);
+        defer _ = mlx.mlx_vector_array_free(both);
+        var o = mlx.mlx_array_new();
+        if (mlx.mlx_concatenate_axis(&o, both, 0, mlx.gpuStream()) != 0) return .refuse(.failed, "gather");
+        out.* = .{ .ctx = o.ctx };
+        return .ok;
+    }
+};
+
+/// The requests' prompt lengths: both parities of the ratio-2 pool, under and past the window, one past the widest
+/// decode-width call (its prompt takes the wide path).
+const lens = [16]usize{ 1, 2, 16, 40, 7, 9, 3, 12, 5, 8, 15, 4, 13, 6, 11, 10 };
+/// Steps every request is followed for past its prompt.
+const steps = 8;
+
+fn promptToken(k: usize, i: usize) u32 {
+    return @intCast((k * 31 + i * 17 + 5) % 256);
+}
+
+fn stepToken(k: usize, t: usize) u32 {
+    return @intCast((k * 13 + t * 41 + 3) % 256);
+}
+
+pub fn Rig(comptime P: type) type {
+    return struct {
+        const Self = @This();
+        arena: std.heap.ArenaAllocator,
+        td: testing.TmpDir,
+        parsed: abi.Parsed = .{},
+        m: *P.Model,
+        vocab: usize,
+        /// `alone[k][t]`: request k's logits on its own, after its prompt (t 0) and after its t-th step.
+        alone: [lens.len][steps + 1][]const f32 = undefined,
+
+        /// A pack loaded as rank `rank`.
+        pub fn open(self: *Self, comptime pack: anytype, rank: u32) !void {
+            self.arena = .init(gpa);
+            errdefer self.arena.deinit();
+            const files: []const kit.sdk.fixture.File = try pack(self.arena.allocator(), 7);
+            self.td = testing.tmpDir(.{});
+            errdefer self.td.cleanup();
+            for (files) |f| try self.td.dir.writeFile(testing.io, .{ .sub_path = f.name, .data = f.bytes });
+            var path: [std.fs.max_path_bytes]u8 = undefined;
+            const dir = path[0..try self.td.dir.realPath(testing.io, &path)];
+            const mem: kit.sdk.fixture.MemDir = .{ .files = files };
+            const pd = mem.packDir();
+            self.parsed = .{};
+            try testing.expect(P.config.parse(&pd, .of(files[0].bytes), .{}, null, false, &self.parsed).isOk());
+            errdefer P.config.freeParsed(&self.parsed);
+            P.dist.* = Peer.ops(rank);
+            const ctx: abi.LoadCtx = .{ .model_dir = .of(dir), .dir = &pd, .parsed = &self.parsed };
+            self.m = try P.load(&ctx, mlx.gpuStream(), rank);
+            self.vocab = self.m.mdl.vocab;
+        }
+
+        pub fn close(self: *Self) void {
+            P.unload(self.m);
+            P.config.freeParsed(&self.parsed);
+            self.td.cleanup();
+            self.arena.deinit();
+        }
+
+        /// The host's forward: `ids` at `slots`' `positions`, `[slots, vocab]` f32 in the arena.
+        fn call(self: *Self, mode: abi.Mode, slots: []const u32, positions: []const u32, ids: []const u32) ![]const f32 {
+            const f: abi.Forward = .{ .mode = mode, .rows = @intCast(if (mode == .batched_rows) 1 else ids.len), .tokens = .of(ids), .slots = .of(slots), .positions = .of(positions) };
+            var out: abi.ForwardOut = .{};
+            const v = P.table.forward(self.m, &f, &out);
+            if (!v.isOk()) {
+                std.debug.print("forward: {s}\n", .{v.why.slice()});
+                return error.Forward;
+            }
+            const a: A = .{ .ctx = out.logits.ctx };
+            defer _ = mlx.mlx_array_free(a);
+            try mlx.check(mlx.mlx_array_eval(a));
+            try testing.expectEqualSlices(c_int, &.{ @intCast(slots.len), @intCast(self.vocab) }, mlx.getShape(a));
+            return self.arena.allocator().dupe(f32, (mlx.mlx_array_data_float32(a) orelse return error.NoData)[0 .. slots.len * self.vocab]);
+        }
+
+        /// Request `k`'s prompt in a fresh `slot`.
+        pub fn prompt(self: *Self, slot: u32, k: usize) ![]const f32 {
+            var ids: [64]u32 = undefined;
+            for (ids[0..lens[k]], 0..) |*t, i| t.* = promptToken(k, i);
+            return self.call(.prefill, &.{slot}, &.{0}, ids[0..lens[k]]);
+        }
+
+        fn release(self: *Self, slot: u32) void {
+            P.table.release_slot.?(self.m, slot);
+        }
+
+        /// Every request on its own, one after another.
+        pub fn runAlone(self: *Self) !void {
+            for (&self.alone, 0..) |*mine, k| {
+                mine[0] = try self.prompt(1, k);
+                for (mine[1..], 0..) |*o, t| o.* = try self.call(.decode, &.{1}, &.{@intCast(lens[k] + t)}, &.{stepToken(k, t)});
+                self.release(1);
+            }
+        }
+
+        /// A live request: its slot, which of the sixteen it is, the steps it has taken.
+        const Live = struct { slot: u32, k: usize, t: usize = 0 };
+
+        fn start(self: *Self, slot: u32, k: usize) !Live {
+            try self.same(try self.prompt(slot, k), k, 0);
+            return .{ .slot = slot, .k = k };
+        }
+
+        /// One batched step of `live`, taken from `first` on and round: each row must be its request's own.
+        fn together(self: *Self, live: []Live, first: usize) !void {
+            var slots: [32]u32 = undefined;
+            var positions: [32]u32 = undefined;
+            var ids: [32]u32 = undefined;
+            const n = live.len;
+            for (0..n) |i| {
+                const r = &live[(first + i) % n];
+                slots[i] = r.slot;
+                positions[i] = @intCast(lens[r.k] + r.t);
+                ids[i] = stepToken(r.k, r.t);
+            }
+            const got = try self.call(.batched_rows, slots[0..n], positions[0..n], ids[0..n]);
+            for (0..n) |i| {
+                const r = &live[(first + i) % n];
+                r.t += 1;
+                try self.same(got[i * self.vocab ..][0..self.vocab], r.k, r.t);
+            }
+        }
+
+        fn same(self: *Self, got: []const f32, k: usize, t: usize) !void {
+            const want = self.alone[k][t];
+            if (std.mem.eql(u8, std.mem.sliceAsBytes(got), std.mem.sliceAsBytes(want))) return;
+            var worst: f32 = 0;
+            for (got, want) |a, b| worst = @max(worst, @abs(a - b));
+            std.debug.print("request {d} (prompt {d}) step {d}: not its own logits, off by up to {e}\n", .{ k, lens[k], t, worst });
+            return error.NotItsOwnLogits;
+        }
+
+        /// 1, 2, 4, 16 and more requests than one step takes, of mixed lengths, their order turning from step to step.
+        pub fn widths(self: *Self) !void {
+            for ([_]usize{ 1, 2, 4, 16, 19 }) |n| {
+                var live: [19]Live = undefined;
+                for (live[0..n], 0..) |*r, i| r.* = try self.start(@intCast(100 + i), i % lens.len);
+                for (0..3) |t| try self.together(live[0..n], t);
+                for (live[0..n]) |r| self.release(r.slot);
+                try testing.expectEqual(0, self.m.slots.count());
+            }
+        }
+
+        /// A request ends in the middle of a batch, another takes its slot id while the rest go on, and one steps alone between
+        /// two batches.
+        pub fn churn(self: *Self) !void {
+            var live: [4]Live = undefined;
+            for (&live, [_]usize{ 4, 1, 3, 2 }, 0..) |*r, k, i| r.* = try self.start(@intCast(10 + i), k);
+            for (0..2) |t| try self.together(&live, t);
+            self.release(live[1].slot);
+            try testing.expectEqual(3, self.m.slots.count());
+            var rest = [_]Live{ live[0], live[2], live[3] };
+            try self.together(&rest, 0);
+            live = .{ rest[0], try self.start(11, 5), rest[1], rest[2] };
+            try self.together(&live, 2);
+            const one = &live[2];
+            try self.same(try self.call(.decode, &.{one.slot}, &.{@intCast(lens[one.k] + one.t)}, &.{stepToken(one.k, one.t)}), one.k, one.t + 1);
+            one.t += 1;
+            try self.together(&live, 1);
+            // A prompt on a live slot id starts it over (the host's warmup slot does this).
+            live[0] = try self.start(live[0].slot, 6);
+            try self.together(&live, 3);
+            for (live) |r| self.release(r.slot);
+            try testing.expectEqual(0, self.m.slots.count());
+        }
+    };
+}
+
+pub fn run(comptime P: type, comptime pack: anytype, rank: u32) !void {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    var rig: Rig(P) = undefined;
+    try rig.open(pack, rank);
+    defer rig.close();
+    try rig.runAlone();
+    try rig.widths();
+    try rig.churn();
+}
