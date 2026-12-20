@@ -140,6 +140,18 @@ const Ops = struct {
         try self.arrays.append(self.a, out);
         return out;
     }
+    // CUDA's short-row matvec changes the rounding of the joint head.
+    // Use GEMM with beta zero to preserve the original decision probabilities.
+    fn project(self: *Ops, x: A, wt: A) !A {
+        const n = mlx.getShape(x)[0];
+        if (n < 2 or n > 8 or !mlx.cudaAvailable()) return self.binary(mlx.mlx_matmul, x, wt);
+        const zero = try self.scalar(x, 0);
+        var out = mlx.mlx_array_new();
+        errdefer free(out);
+        try mlx.check(mlx.mlx_addmm(&out, zero, x, wt, 1, 0, self.s));
+        try self.arrays.append(self.a, out);
+        return out;
+    }
     fn unary(self: *Ops, comptime f: anytype, x: A) !A {
         var out = mlx.mlx_array_new();
         errdefer free(out);
@@ -282,7 +294,7 @@ const Head = struct {
             try self.ops.arrays.append(self.ops.a, out);
             return out;
         }
-        return self.ops.binary(mlx.mlx_matmul, x, wt);
+        return self.ops.project(x, wt);
     }
     fn norm(self: Head, x: A, name: []const u8) !A {
         return self.ops.own(try dtrunk.layerNorm(x, try weight(self.weights, name, ".weight"), try weight(self.weights, name, ".bias"), 1e-5, self.ops.s));
@@ -298,7 +310,7 @@ const Head = struct {
             const x = if (i == 0) query else memory;
             const wt = try o.transpose(try o.rows(w, i * @as(usize, @intCast(d)), (i + 1) * @as(usize, @intCast(d))), &.{ 1, 0 });
             const bi = try o.rows(b, i * @as(usize, @intCast(d)), (i + 1) * @as(usize, @intCast(d)));
-            const projected = try o.own(try dtrunk.linear(x, wt, bi, o.s));
+            const projected = try o.add(try o.project(x, wt), bi);
             qkv[i] = try o.transpose(try o.reshape(projected, &.{ 1, mlx.getShape(x)[0], nh, @divExact(d, nh) }), &.{ 0, 2, 1, 3 });
         }
         var attended = mlx.mlx_array_new();

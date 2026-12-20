@@ -61,6 +61,10 @@ and the NVFP4 fixes for the [FP8 n-gram scale](https://github.com/ddalcu/mlx-ser
 and [stacked dense experts](https://github.com/ddalcu/mlx-serve/pull/1836)
 under [both MTP prefixes](https://github.com/ddalcu/mlx-serve/pull/1844).
 
+For two to eight rows, the CUDA joint head keeps its projections on GEMM.
+The [short-row CUDA path (#1899)](https://github.com/ddalcu/mlx-serve/pull/1899)
+can change the returned probabilities even when the predicted labels agree.
+
 Use a fresh plugins checkout so a cached kit cannot override `MLX_SERVE_KIT`.
 
 ```sh
