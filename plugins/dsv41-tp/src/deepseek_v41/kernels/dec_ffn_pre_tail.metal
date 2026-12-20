@@ -1,4 +1,4 @@
-//! copied_from: mlx-serve src/plugins/deepseek_v41/kernels/dec_ffn_pre_tail.metal at 60ae12c3 (imports rewired to the plugin kit).
+//! copied_from: mlx-serve src/plugins/deepseek_v41/kernels/dec_ffn_pre_tail.metal at 60ae12c3 (trimmed).
 // dec_ffn_pre, after hc_stage_head and hc_stage_load_expand: the FFN's hc stage, the router's logits and its top-k in
 // one launch, each word the three launches' (hc_stage_tail, gate, route). Roles 0 .. MIX are hc_stage_tail's. A router
 // role (MIX + 1 ..) rebuilds the normed row with role 0's own statements (the same threads, the same reduction), keeps
@@ -12,7 +12,6 @@ threadgroup T t_h[DD];
 threadgroup float t_s[TG], t_v[TOPK * (TG / 32)];
 threadgroup int t_i[TOPK * (TG / 32)];
 threadgroup bool last;
-if (CUT == 1 || (CUT == 2 && router)) return;
 if (role == 0 || router) {
   float cp[HC];
   for (int j = 0; j < HC; ++j) cp[j] = cpre[l * HC + j];
@@ -57,7 +56,6 @@ if (role == 0 || router) {
       if (lane == 0 && e0 + c < E) metal::atomic_store_explicit((device metal::atomic_float*)logits + size_t(l) * E + e0 + c, s, metal::memory_order_relaxed);
     }
   }
-  if (CUT == 3) return;
   metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, metal::thread_scope_device);
   threadgroup_barrier(metal::mem_flags::mem_device);
   if (tid == 0) {

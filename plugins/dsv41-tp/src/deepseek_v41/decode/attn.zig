@@ -26,10 +26,57 @@ const MAX_SPLITS = 8;
 const TG = 128;
 /// Simdgroups a threadgroup: four score the keys; the P V dims are dealt over all of them (4: 128 dims each, 16: 32).
 /// The words are the same on either: a dim's sum over the key blocks does not change.
-const psg: c_int = 4;
+const psg: c_int = 16;
 
 pub fn build() !mlx.mlx_fast_metal_kernel {
     return dsv41.buildKernel("dsv41tp_dec_attn", &INS, &OUTS, SOURCE, HEADER);
+}
+
+/// `SOURCE` reading a call's own window rows from `kvnew` (wq_b's `kv_row`, `[R, 512]`, the rows the ring write puts
+/// at positions p0 ..) and every older key from the ring as it was before that write: the same key words, without
+/// waiting for the write.
+pub const FRESH_SOURCE = dsv41.patched(
+    dsv41.patched(
+        dsv41.patched(SOURCE, "constexpr int RING = 1 << 24;\n", "constexpr int RING = 1 << 24;\nconstexpr int FRESH = 1 << 25;\n"),
+        "    if (t < nw) s = RING | ((lo + t) % cap);",
+        "    if (t < nw) s = lo + t >= p0 ? (FRESH | (lo + t - p0)) : (RING | ((lo + t) % cap));",
+    ),
+    "  return s >= RING ? ring + size_t(s - RING) * D : comp + size_t(metal::max(s, 0)) * D;",
+    "  return s >= FRESH ? kvnew + size_t(s - FRESH) * D : s >= RING ? ring + size_t(s - RING) * D : comp + size_t(metal::max(s, 0)) * D;",
+);
+pub const FRESH_INS = INS ++ [_][*:0]const u8{"kvnew"};
+
+pub fn buildFresh() !mlx.mlx_fast_metal_kernel {
+    return dsv41.buildKernel("dsv41tp_dec_attn_fresh", &FRESH_INS, &OUTS, FRESH_SOURCE, HEADER);
+}
+
+/// A call's window before its rows were written, and those rows (`partialsFresh`).
+pub const Fresh = struct { ring: dsv41.Ring, kv: A };
+
+/// `partials` on `FRESH_SOURCE`: `f.ring` is the window before this call's rows were written, `f.kv` those rows
+/// `[R, 512]` bf16. Null where `partials` would be, or the rows are not that.
+pub fn partialsFresh(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, m: *const dsv41.Dsv41Model, q: A, f: Fresh, comp_rows: A, topk: A, p0: usize, scale: f32) !?Partials {
+    const ks = mlx.getShape(f.kv);
+    if (ks.len != 2 or ks[0] != mlx.getShape(q)[0] or ks[1] != HD or mlx.mlx_array_dtype(f.kv) != .bfloat16) return null;
+    const scal = try sc.keep(mlx.mlx_array_new_data(&[_]f32{scale}, &[_]c_int{1}, 1, .float32));
+    return runFresh(sc, kern, m, q, f.ring, comp_rows, topk, p0, scal, f.kv);
+}
+
+/// `run` for `FRESH_SOURCE`: the same checks and launch with the call's rows as one more input.
+fn runFresh(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, m: *const dsv41.Dsv41Model, q: A, win: dsv41.Ring, comp_rows: A, topk: A, p0: usize, scal: A, kvnew: A) !?Partials {
+    if (!mlx.streamIsGpu(sc.s)) return null;
+    const qs = mlx.getShape(q);
+    if (qs.len != 3 or qs[2] != HD or @mod(qs[1], 16) != 0 or qs[0] < 1 or qs[0] > decode.max_rows) return null;
+    if (mlx.mlx_array_dtype(q) != .bfloat16 or mlx.mlx_array_dtype(win.buf) != .bfloat16 or win.width != HD) return null;
+    const K: c_int = if (comp_rows.ctx != null) dimOf(topk, 1) else 0;
+    const nc: c_int = if (K > 0) dimOf(comp_rows, 0) else 0;
+    if (K > 0 and nc == 0) return null;
+    const S = splitsFor(m.cfg.sliding_window + @as(usize, @intCast(K))) orelse return null;
+    const meta_v = [_]i32{ @intCast(p0), nc, @intCast(m.cfg.sliding_window), @intCast(win.cap) };
+    const meta = try sc.ints(&meta_v, &.{meta_v.len});
+    const comp = if (K > 0) try sc.astype(comp_rows, .bfloat16) else win.buf;
+    const ids = if (K > 0) try sc.astype(topk, .int32) else meta;
+    return try launch(sc, kern, &.{ q, win.buf, comp, ids, meta, scal, kvnew }, qs[0], qs[1], S, K);
 }
 
 /// What `attn_split_epilogue.metal` writes: each split's unnormalised weighted keys `acc` [R, H, splits, 512], its max

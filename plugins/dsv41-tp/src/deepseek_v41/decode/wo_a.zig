@@ -57,7 +57,7 @@ const nax_rows = 4;
 /// head's partial is the same sums; the heads are added in head order).
 pub const Deal = struct { nsg: u8 = NSG, np: u8 = 1 };
 /// A lone step's deal, taken where it cuts the outputs.
-const lone: Deal = .{};
+const lone: Deal = .{ .nsg = 8, .np = 4 };
 
 fn useNax(rows: c_int) bool {
     return rows >= nax_rows;

@@ -672,9 +672,15 @@ pub const Dec = struct {
     wo_a_counter: A = none,
     ffn_in: ?dkern.ffn_in.Kernels = null,
     moe_fp4: ?dkern.moe_fp4.Kernels = null,
+    /// `FFN_PRE_SOURCE`.
+    ffn_pre: ?mlx.mlx_fast_metal_kernel = null,
+    /// `dkern.attn.FRESH_SOURCE`.
+    attn_fresh: ?mlx.mlx_fast_metal_kernel = null,
+    /// `ROUTE_ONE_BARRIER_SOURCE`.
+    route_one_barrier: ?mlx.mlx_fast_metal_kernel = null,
 
     fn init(gpa: std.mem.Allocator, cfg: *const Config) !Dec {
-        var d: Dec = .{ .in_proj = try dkern.in_proj.Kernels.build(), .idx_score = try dkern.idx_score.build(), .topk = try dkern.topk.Kernels.build(), .wq_b = try dkern.wq_b.build(), .attn = try dkern.attn.build(), .wo_a = try dkern.wo_a.build(), .wo_a_counter = dkern.wo_a.newCounter(), .ffn_in = try dkern.ffn_in.build(), .moe_fp4 = try dkern.moe_fp4.build(cfg.dsv4_swiglu_limit) };
+        var d: Dec = .{ .in_proj = try dkern.in_proj.Kernels.build(), .idx_score = try dkern.idx_score.build(), .topk = try dkern.topk.Kernels.build(), .wq_b = try dkern.wq_b.build(), .attn = try dkern.attn.build(), .wo_a = try dkern.wo_a.build(), .wo_a_counter = dkern.wo_a.newCounter(), .ffn_in = try dkern.ffn_in.build(), .moe_fp4 = try dkern.moe_fp4.build(cfg.dsv4_swiglu_limit), .ffn_pre = try buildKernel("dsv41tp_dec_ffn_pre", &FFN_PRE_INS, &FFN_PRE_OUTS, FFN_PRE_SOURCE, ""), .attn_fresh = try dkern.attn.buildFresh(), .route_one_barrier = try buildKernel("dsv41tp_route_one_barrier", &.{ "logits", "bias", "scal" }, &.{ "idx", "wts" }, ROUTE_ONE_BARRIER_SOURCE, "") };
         errdefer d.deinit();
         try dkern.topk.probe(gpa, &d.topk.?, mlx.gpuStream());
         return d;
@@ -686,7 +692,7 @@ pub const Dec = struct {
         if (d.topk) |*k| k.deinit();
         if (d.moe_fp4) |k| k.deinit();
         if (d.ffn_in) |k| dkern.ffn_in.free(k);
-        inline for (.{ d.wq_b, d.attn, d.wo_a }) |k| if (k) |kern| {
+        inline for (.{ d.wq_b, d.attn, d.wo_a, d.ffn_pre, d.attn_fresh, d.route_one_barrier }) |k| if (k) |kern| {
             _ = mlx.mlx_fast_metal_kernel_free(kern);
         };
         if (d.wo_a_counter.ctx != null) _ = mlx.mlx_array_free(d.wo_a_counter);
@@ -1371,6 +1377,8 @@ pub const GATE_SOURCE = kernelSource("plugins/deepseek_v41/kernels/gate.metal");
 /// bias-picked top K (lowest index on ties), their scores normalized
 /// (NORM) and scaled.
 pub const ROUTE_SOURCE = kernelSource("plugins/deepseek_v41/kernels/route.metal");
+/// `ROUTE_SOURCE`'s picks, sums and weights with one barrier a pick.
+pub const ROUTE_ONE_BARRIER_SOURCE = kernelSource("plugins/deepseek_v41/kernels/route_one_barrier.metal");
 
 /// `x` [L, K] f32 times dense rows `w` [N, K] (any float dtype) in f32,
 /// RPS rows a simdgroup: the product the reference computes after widening w.
@@ -1418,6 +1426,14 @@ pub const HC_STAGE_X_SOURCE = HC_STAGE_HEAD ++ HC_STAGE_LOAD_EXPAND ++ HC_STAGE_
 pub const HC_STAGE_INS = [_][*:0]const u8{ "x", "cpre", "w", "fn", "scale", "base", "eps" };
 pub const HC_STAGE_X_INS = [_][*:0]const u8{ "x", "y", "spost", "scomb", "cpre", "w", "fn", "scale", "base", "eps" };
 pub const HC_STAGE_OUTS = [_][*:0]const u8{ "h_out", "z" };
+/// The FFN's hc stage (`HC_STAGE_X_SOURCE`'s head and expand), the router's logits (`GATE_SOURCE`'s
+/// lane sums) and the top-k (`ROUTE_SOURCE`'s statements) as one launch: `ffnPreOne`.
+pub const FFN_PRE_SOURCE = HC_STAGE_HEAD ++ HC_STAGE_LOAD_EXPAND ++ kernelSource("plugins/deepseek_v41/kernels/dec_ffn_pre_tail.metal");
+pub const FFN_PRE_INS = HC_STAGE_X_INS ++ [_][*:0]const u8{ "gw", "bias", "scal", "counter" };
+pub const FFN_PRE_OUTS = [_][*:0]const u8{ "h_out", "z", "x1", "logits", "idx", "wts" };
+/// Words of a launch's arrival counter: one a row, zeroed for every launch (so a launch never counts on another's
+/// words), and at least 8, under which MLX would hand the array to the kernel as a constant.
+pub const ffn_pre_counter_words = 8;
 pub const HC_STAGE_X_OUTS = [_][*:0]const u8{ "h_out", "z", "x1" };
 
 /// The hc split (pre = sigmoid + eps, post = 2 sigmoid, Sinkhorn comb; one simdgroup), then the stream collapsed with
@@ -1470,6 +1486,24 @@ pub const FP8_HEADER = kernelSource("plugins/deepseek_v41/kernels/fp8_header.met
 /// `kvRow` after its projection, one threadgroup (D threads) a row: MLX's
 /// rms_norm, the tail rope, then (QAT) the fp8 / 32 / ue8m0 round trip.
 pub const KV_ROW_SOURCE = kernelSource("plugins/deepseek_v41/kernels/kv_row.metal");
+
+/// `text` with its one `old` replaced by `new`. A compile error where `old` is not there exactly once, so an edit to
+/// the kernel a variant is cut from cannot pass unseen.
+pub fn patched(comptime text: [:0]const u8, comptime old: []const u8, comptime new: []const u8) [:0]const u8 {
+    comptime {
+        @setEvalBranchQuota(40 * text.len + 10_000);
+        if (std.mem.count(u8, text, old) != 1) @compileError("kernel text to replace is not there exactly once: " ++ old);
+        const at = std.mem.indexOf(u8, text, old).?;
+        const n = text.len - old.len + new.len;
+        var buf: [n:0]u8 = undefined;
+        @memcpy(buf[0..at], text[0..at]);
+        @memcpy(buf[at..][0..new.len], new);
+        @memcpy(buf[at + new.len .. n], text[at + old.len ..]);
+        buf[n] = 0;
+        const final = buf;
+        return &final;
+    }
+}
 
 pub fn buildKernel(name: [*:0]const u8, ins: []const [*:0]const u8, outs: []const [*:0]const u8, src: [*:0]const u8, header: [*:0]const u8) !mlx.mlx_fast_metal_kernel {
     const iv = mlx.mlx_vector_string_new_data(ins.ptr, ins.len);
@@ -2623,6 +2657,84 @@ pub fn hcExpandPreNorm(sc: *Scope, m: *const Dsv41Model, x: A, y: A, sp: *const 
     };
     return s;
 }
+
+/// Experts a router threadgroup of `ffnPreOne` takes, and its most rows: at the plain one-row step one launch is the
+/// faster, where more rows' threadgroups pass the GPU's cores.
+const ffn_pre_ge: usize = 8;
+const ffn_pre_rows: usize = 1;
+
+/// The `.ffn_pre` region's outputs (the new stream, the FFN's pre, post, comb, its normed
+/// input, routes and weights) from one launch of `FFN_PRE_SOURCE` and the split beside it. False (nothing launched)
+/// where the shapes are not the kernel's: the region runs.
+fn ffnPreOne(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, y: A, sa: *const Split, out: *[7]A) !bool {
+    const k = m.dec.ffn_pre orelse return false;
+    const ge = ffn_pre_ge;
+    const L = dim(x, 0);
+    const D = dim(x, 2);
+    const nh = m.cfg.dsv4_hc_mult;
+    const hc = &ly.hc_ffn;
+    const mix = dim(hc.fn_w, 0);
+    const E = dim(ly.gate_w, 0);
+    const K = ly.top_k;
+    const tg = m.hc_tg;
+    const dt = mlx.mlx_array_dtype(x);
+    if (L < 1 or L > ffn_pre_rows or L > ffn_pre_counter_words or mix != (2 + nh) * nh or E > tg or ge * 32 > tg or D % 256 != 0 or D > 8192 or dim(ly.gate_w, 1) != D or K < 1 or K > E) return false;
+    const ng = (E + ge - 1) / ge;
+    const eps = try hcEps(sc, m);
+    const scal = try sc.keep(mlx.mlx_array_new_data(&[_]f32{m.cfg.router_scaling_factor}, &[_]c_int{1}, 1, .float32));
+    const counter = try sc.keep(mlx.mlx_array_new_data(&std.mem.zeroes([ffn_pre_counter_words]u32), &[_]c_int{ffn_pre_counter_words}, 1, .uint32));
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(D) }, 2, dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(mix) }, 2, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, mlx.getShape(x).ptr, 3, dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(E) }, 2, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(K) }, 2, .uint32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(K) }, 2, .float32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci((mix + 1 + ng) * tg), ci(L), 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, ci(tg), 1, 1));
+    inline for (.{ .{ "TG", tg }, .{ "HC", nh }, .{ "ND", (D + tg - 1) / tg }, .{ "DD", D }, .{ "GE", ge }, .{ "NGT", ng }, .{ "TOPK", K } }) |t| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, t[0], ci(t[1])));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "NORM", m.cfg.moe_route_norm and K > 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
+    const iv = mlx.mlx_vector_array_new_data(&[_]A{ x, try sc.astype(y, dt), sa.post, sa.comb, sa.pre, ly.ffn_norm, hc.fn_w, hc.scale, hc.base, eps, ly.gate_w, ly.gate_bias, scal, counter }, 14);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, k, iv, cfg, sc.s));
+    var o: [6]A = undefined; // h_out, z, x1, logits, idx, wts
+    for (&o, 0..) |*a, i| {
+        a.* = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_vector_array_get(a, ov, i));
+        _ = try sc.keep(a.*);
+    }
+    const sp = try hcSplitWide(sc, m, o[1], eps);
+    out.* = .{ o[2], sp.pre, sp.post, sp.comb, o[0], o[4], o[5] };
+    if (!ffn_pre_one_logged) {
+        log.info("[ffn-pre-one] engaged rows={d} experts={d} router threadgroups={d}\n", .{ L, E, ng });
+        ffn_pre_one_logged = true;
+    }
+    return true;
+}
+
+var ffn_pre_one_logged = false;
+
+/// The `.ffn_pre` region's body, built eagerly, with its top-k on
+/// `ROUTE_ONE_BARRIER_SOURCE`. False (nothing launched) where it is off or the call is past `dkern.max_rows` rows.
+fn ffnPreEager(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, y: A, sa: *const Split, out: *[7]A) !bool {
+    const k = m.dec.route_one_barrier orelse return false;
+    const L = dim(x, 0);
+    if (L < 1 or L > dkern.max_rows) return false;
+    const pf = try verifyFfnHc(sc, m, x, y, sa, &ly.hc_ffn, ly.ffn_norm);
+    const r = try routeFromOn(sc, m, k, ly, try gateRows(sc, m, ly, pf.h));
+    out.* = .{ pf.x1, pf.sp.pre, pf.sp.post, pf.sp.comb, pf.h, r.idx, r.wts };
+    if (!route_one_barrier_logged) {
+        log.info("[route-one-barrier] engaged rows={d}\n", .{L});
+        route_one_barrier_logged = true;
+    }
+    return true;
+}
+
+var route_one_barrier_logged = false;
 
 fn verifyFfnHc(sc: *Scope, m: *const Dsv41Model, x: A, y: A, sp: *const Split, hc: *const Hc, w: A) !Staged {
     return hcExpandPreNorm(sc, m, x, y, sp, sp.pre, hc, w);
@@ -4931,6 +5043,7 @@ fn blockFused(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: *A, 
     const L = dim(x, 0);
     const a = try dkern.in_proj.run(sc, kp, m, ly, x, pre.*) orelse return null;
     const w = try dkern.wq_b.run(sc, m, kq, ly, li, a.qa, a.kv, a.z, try dkern.wq_b.rowsAt(sc, p0, L)) orelse return null;
+    const fresh = try attnFresh(sc, m, ls, w.kv_row);
     try ls.win.write(w.kv_row, p0, sc.s);
     var comp_rows = none;
     var topk = none;
@@ -4941,18 +5054,42 @@ fn blockFused(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: *A, 
         topk = sh.topk;
         if (clen > 0 and topk.ctx != null) comp_rows = try sc.keep(try st.layers[m.latest(li, Dsv41Model.isKvSource)].comp.?.view(clen, sc.s));
     }
-    return try blockTail(sc, m, st, li, x, pre, p0, w.q, w.sa, comp_rows, topk);
+    return try blockTail(sc, m, st, li, x, pre, p0, w.q, w.sa, comp_rows, topk, fresh);
 }
+
+/// The window as it is now (a handle of its own, taken before the ring's write of `kv_row`)
+/// and those rows, what `dkern.attn.partialsFresh` reads; null where that kernel did not build.
+fn attnFresh(sc: *Scope, m: *const Dsv41Model, ls: *const LState, kv_row: A) !?dkern.attn.Fresh {
+    if (m.dec.attn_fresh == null) return null;
+    var old = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_array_set(&old, ls.win.buf));
+    return .{ .ring = .{ .buf = try sc.keep(old), .cap = ls.win.cap, .width = ls.win.width }, .kv = kv_row };
+}
+
+/// The attention partials of `blockTail`: on the fresh-rows kernel where `fresh` holds them and it serves, else over
+/// the written window.
+fn tailPartials(sc: *Scope, m: *const Dsv41Model, ka: mlx.mlx_fast_metal_kernel, q: A, win: Ring, fresh: ?dkern.attn.Fresh, comp_rows: A, topk: A, p0: usize, scale: f32) !?dkern.attn.Partials {
+    if (fresh) |f| if (m.dec.attn_fresh) |kf| if (try dkern.attn.partialsFresh(sc, kf, m, q, f, comp_rows, topk, p0, scale)) |p| {
+        if (!attn_fresh_logged) {
+            log.info("[attn-fresh] engaged rows={d}\n", .{dim(q, 0)});
+            attn_fresh_logged = true;
+        }
+        return p;
+    };
+    return dkern.attn.partials(sc, ka, m, q, win, comp_rows, topk, p0, scale);
+}
+
+var attn_fresh_logged = false;
 
 /// `blockFused` from attention on, over its rows' heads `q` and hc split `sa`: attention over the window and the picked
 /// compressed rows, attn_out and the FFN. `pre` becomes the FFN's mix.
-fn blockTail(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: *A, p0: usize, q: A, sa: Split, comp_rows: A, topk: A) !A {
+fn blockTail(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: *A, p0: usize, q: A, sa: Split, comp_rows: A, topk: A, fresh: ?dkern.attn.Fresh) !A {
     const ly = &m.layers[li];
     const ls = &st.layers[li];
     const scale = 1.0 / @sqrt(@as(f32, @floatFromInt(m.cfg.head_dim)));
     const inv = ropeFor(m, li).inv;
     var oa: ?A = null;
-    if (m.dec.attn) |ka| if (m.dec.wo_a) |kw| if (try dkern.attn.partials(sc, ka, m, q, ls.win, comp_rows, topk, p0, scale)) |p| {
+    if (m.dec.attn) |ka| if (m.dec.wo_a) |kw| if (try tailPartials(sc, m, ka, q, ls.win, fresh, comp_rows, topk, p0, scale)) |p| {
         oa = try dkern.wo_a.apply(sc, m, ly, kw, m.dec.wo_a_counter, inv, try attnMeta(sc, m, q, ls.win, comp_rows, topk, p0), p.acc, p.m, p.l);
     };
     var ao: [1]A = undefined;
@@ -4965,7 +5102,9 @@ fn blockTail(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: *A, p
 fn tpFfn(sc: *Scope, m: *Dsv41Model, li: usize, x: A, ao: A, sa: *const Split, pre: *A) !A {
     const ly = &m.layers[li];
     var p: [7]A = undefined; // the new stream, the FFN's pre, post, comb, normed input, routes, weights
-    try runRegion(sc, m, li, .ffn_pre, &.{ x, ao, sa.pre, sa.post, sa.comb }, &p);
+    if (!try ffnPreOne(sc, m, ly, x, ao, sa, &p)) {
+        if (!try ffnPreEager(sc, m, ly, x, ao, sa, &p)) try runRegion(sc, m, li, .ffn_pre, &.{ x, ao, sa.pre, sa.post, sa.comb }, &p);
+    }
     pre.* = p[1];
     const fused = try moeFused(sc, m, ly, p[4], p[5], p[6]);
     const part = fused orelse try moePartial(sc, m, ly, p[4], p[5], p[6]);
