@@ -2,6 +2,8 @@
 # test_one_slot_pin.sh <kit dir> <mlx lib dir> [base rev] [new rev]
 # One request at a time gives the same logits, byte for byte, at both revisions: 07234cb is the one whose tokens matched the
 # server's own pair on 2026-12-20. Builds each in a temporary folder; needs an M5 or later. LENS: the prompt lengths.
+# At 2 to 7 ids 07234cb itself can differ from run to run (its wo_a launches share an arrival counter). If only those lengths
+# differ, run again.
 set -eu
 here=$(cd "$(dirname "$0")" && pwd) repo=$(git -C "$(dirname "$0")" rev-parse --show-toplevel)
 kit=$1 mlxlib=$2 base=${3:-07234cb} new=${4:-HEAD}
