@@ -66,7 +66,8 @@ fn twinAgrees(gpa: std.mem.Allocator, m: *const Model, twin: *const dkern.qmv_tw
     const vals = try gpa.alloc(f32, launch_rows * k);
     defer gpa.free(vals);
     var rnd: std.Random.DefaultPrng = .init(1);
-    for (vals) |*v| v.* = 2 * rnd.random().float(f32) - 1;
+    // Over 16 binary orders, so that a row's sum rounds: sums of like values come out exact in any order of adding.
+    for (vals) |*v| v.* = (2 * rnd.random().float(f32) - 1) * @exp2(-16 * rnd.random().float(f32));
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
     const x = try sc.astype(try sc.keep(mlx.mlx_array_new_data(vals.ptr, &[_]c_int{ launch_rows, ci(k) }, 2, .float32)), .bfloat16);
