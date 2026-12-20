@@ -155,7 +155,7 @@ pub fn run(
             Group.begin(r);
             for (out, 0..) |*o, step| {
                 if (o.ctx != null) _ = mlx.mlx_array_free(o.*);
-                o.* = if (step == 0) try forward(m, &prompt, 0, .last_row, null) else try forward(m, &.{@intCast(step)}, prompt.len + step - 1, .last_row, null);
+                o.* = if (step == 0) try forward(m, 1, &prompt, 0, .last_row, null) else try forward(m, 1, &.{@intCast(step)}, prompt.len + step - 1, .last_row, null);
                 try mlx.check(mlx.mlx_array_eval(o.*));
             }
         }

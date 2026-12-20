@@ -6,7 +6,7 @@
 //! dba1be0a) and mlx-lm's deepseek_v41.py; fixtures from
 //! tests/dump_dsv41_fixtures.py.
 //!
-//! The request's state lives on the model, so one request runs at a time.
+//! Each request has a state of its own (`State`), which every forward is handed.
 //! A chunk runs one layer at a time over all of its spans: each layer's
 //! experts are read once per chunk.
 //! copied_from: mlx-serve src/plugins/deepseek_v41/deepseek_v41.zig at 60ae12c3 (trimmed).
@@ -478,8 +478,6 @@ pub const Dsv41Model = struct {
     hash: ?engram.Hash = null,
     token_map: []u32 = &.{},
     engrams: []EngramLayer = &.{},
-    /// Each state's armed prompt and its next chunk's Engram rows read ahead (`holdPrompt`), by state gen.
-    armed: std.AutoHashMapUnmanaged(u64, Armed) = .empty,
     rope_plain: Rope,
     rope_yarn: Rope,
     attn_dec_kernel: mlx.mlx_fast_metal_kernel,
@@ -535,7 +533,6 @@ pub const Dsv41Model = struct {
     regions: []LayerRegions = &.{},
     /// Arrays made at load (casts, reshapes, stacks); freed in `deinit`.
     owned: std.ArrayList(A) = .empty,
-    dec_state: ?State = null,
     /// This process's slice of every expert (`cfg.moe_intermediate_size` is already its width).
     tp: Shard,
     engram_ragged_used: bool = false,
@@ -548,34 +545,18 @@ pub const Dsv41Model = struct {
     head_part: HeadPart,
     /// `moeFused`'s unit expand at rows 1..`tp_moe_cap` (`.pre` the zero stream): views of one, made once at load.
     tp_units: [tp_moe_cap]Split = undefined,
-    /// `dec_state`'s identity, which the armed prompt names. Set from `gens` whenever `dec_state` is replaced.
-    state_gen: u64 = 0,
-    gens: u64 = 0,
 
     /// Every rank has the prompt's ids at its first forward: the first chunk's Engram rows are read in the layout the
     /// chunk leads with before its forward is built. Only a fresh prompt starts at zero.
-    fn readFirstEngram(m: *Dsv41Model, width: usize) void {
+    fn readFirstEngram(m: *Dsv41Model, st: *State, width: usize) void {
         if (width <= region_rows or m.engrams.len == 0) return;
-        const st = &m.dec_state.?;
-        const a = armedOf(m, st) orelse return;
+        const a = if (st.armed) |*x| x else return;
         const lead = coldLead(m, st, a.prompt[0..width]);
         const first: FirstRead = if (lead == 0) .{ .rows = width, .next = nextRows(m, st, width) } else .{ .rows = lead, .next = width - lead };
         if (tryFirstGrid(m, a, first)) a.first_outer = width;
     }
 
-    /// The state `gen` is gone or armed afresh: its prompt and read-ahead go.
-    fn dropArmed(self: *Dsv41Model, gen: u64) void {
-        if (self.armed.fetchRemove(gen)) |kv| {
-            var a = kv.value;
-            a.deinit(self.gpa);
-        }
-    }
-
     pub fn deinit(self: *Dsv41Model) void {
-        if (self.dec_state) |*st| st.deinit();
-        var armed = self.armed.valueIterator();
-        while (armed.next()) |a| a.deinit(self.gpa);
-        self.armed.deinit(self.gpa);
         for (self.engrams) |*e| e.table.close();
         self.gpa.free(self.engrams);
         self.gpa.free(self.token_map);
@@ -2109,7 +2090,7 @@ pub const Ring = struct {
     }
 
     /// Rows for positions [p0, p0 + n); only the last `cap` can survive.
-    fn write(self: *Ring, x: A, p0: usize, s: S) !void {
+    pub fn write(self: *Ring, x: A, p0: usize, s: S) !void {
         const n = dim(x, 0);
         const keep_n = @min(n, self.cap);
         const first = p0 + n - keep_n;
@@ -2204,11 +2185,19 @@ pub const State = struct {
     /// True after a `Want.encode` chunk: encoder layers `[0..ced_split)` and compressed caches are up to date at `n`,
     /// while decoder layers `[ced_split..n_layers)` window rings are stale until a `cedTail` pass runs.
     decoder_stale: bool = false,
+    /// The request's prompt and its next chunk's Engram rows read ahead (`armPrompt`).
+    armed: ?Armed = null,
 
     pub fn deinit(self: *State) void {
+        self.disarm();
         for (self.layers) |*l| l.deinit();
         self.gpa.free(self.layers);
         self.hist.deinit(self.gpa);
+    }
+
+    fn disarm(self: *State) void {
+        if (self.armed) |*a| a.deinit(self.gpa);
+        self.armed = null;
     }
 };
 
@@ -5206,12 +5195,6 @@ pub const Armed = struct {
     }
 };
 
-/// `st`'s armed prompt when it is the module's live state; another state's (a rewind's) has none.
-fn armedOf(m: *const Dsv41Model, st: *const State) ?*Armed {
-    if (m.dec_state == null or st != &m.dec_state.?) return null;
-    return m.armed.getPtr(m.state_gen);
-}
-
 fn engramSequenceRows(m: *const Dsv41Model, rows: usize, span: usize) ?seq_split.Rows {
     return sequenceRows(m, rows, span);
 }
@@ -5374,7 +5357,7 @@ fn engramPrefetch(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, tables: []
     const span = m.span;
     const p0 = st.n;
     const p1 = p0 + ids.len;
-    const own = armedOf(m, st);
+    const own: ?*Armed = if (st.armed) |*a| a else null;
     const prompt: []const u32 = if (own) |a| a.prompt else &.{};
     const mine = p1 <= prompt.len and std.mem.eql(u32, ids, prompt[p0..p1]);
     const following = if (mine) prompt[p1..][0..@min(prompt.len - p1, next)] else &.{};
@@ -5455,7 +5438,7 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const 
     defer gpa.free(eng_ids);
     const prefetch: ?*engram.Prefetch = if (eng_on) try engramPrefetch(m, gpa, st, eng_tables, ids, eng_ids, next, eng_owned) else null;
     defer if (prefetch) |pf| {
-        const kept = if (armedOf(m, st)) |a| a.ahead == pf else false;
+        const kept = if (st.armed) |*a| a.ahead == pf else false;
         if (!kept) pf.finish();
     };
 
@@ -6832,36 +6815,19 @@ fn appendLayerState(gpa: std.mem.Allocator, ev: *std.ArrayList(A), ls: *const LS
     if (ls.pend_gate.ctx != null) try ev.append(gpa, ls.pend_gate);
 }
 
-/// A fresh request's empty state.
-pub fn reset(m: *Dsv41Model, gpa: std.mem.Allocator) !void {
-    const fresh = try initState(m, gpa);
-    if (m.dec_state) |*st| {
-        st.deinit();
-        m.dropArmed(m.state_gen);
-    }
-    newGen(m);
-    m.dec_state = fresh;
-}
-
-/// A fresh prompt: each chunk reads the next one's Engram rows ahead (`engramPrefetch`), and the first chunk's read starts
-/// before its forward is built. Nothing crosses: both ranks derive the same widths from the same ids.
-pub fn armPrompt(m: *Dsv41Model, prompt: []const u32) !void {
-    m.dropArmed(m.state_gen);
+/// A fresh prompt of the fresh state `st`: each chunk reads the next one's Engram rows ahead (`engramPrefetch`), and the
+/// first chunk's read starts before its forward is built. Nothing crosses: both ranks derive the same widths from the same
+/// ids.
+pub fn armPrompt(m: *Dsv41Model, st: *State, prompt: []const u32) !void {
+    st.disarm();
     if (prompt.len <= region_rows) return;
-    const own = try m.gpa.dupe(u32, prompt);
-    errdefer m.gpa.free(own);
-    try m.armed.put(m.gpa, m.state_gen, .{ .prompt = own });
-    m.readFirstEngram(chunkEnd(m, 0, prompt.len - 1));
-}
-
-fn newGen(m: *Dsv41Model) void {
-    m.gens += 1;
-    m.state_gen = m.gens;
+    st.armed = .{ .prompt = try st.gpa.dupe(u32, prompt) };
+    m.readFirstEngram(st, chunkEnd(m, 0, prompt.len - 1));
 }
 
 /// Every row's logits.
-pub fn extendAll(m: *Dsv41Model, gpa: std.mem.Allocator, ids: []const u32) !A {
-    return extendChunk(m, gpa, &m.dec_state.?, ids, .all, 0);
+pub fn extendAll(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const u32) !A {
+    return extendChunk(m, gpa, st, ids, .all, 0);
 }
 
 /// Whether a prompt chunk with more of its prompt behind it runs the encoder alone (`Want.encode`): the last chunk's
@@ -6874,14 +6840,14 @@ fn canEncodeChunk(m: *const Dsv41Model, rows: usize, rem: usize) bool {
 
 /// A prompt chunk with `rem` rows of the prompt behind it, its logits unread: the decoder's layers and the head are
 /// skipped where the last chunk's replay makes up for them.
-pub fn extendPrompt(m: *Dsv41Model, gpa: std.mem.Allocator, ids: []const u32, rem: usize) !void {
-    const out = try extendCold(m, gpa, &m.dec_state.?, ids, if (canEncodeChunk(m, ids.len, rem)) .encode else .last);
+pub fn extendPrompt(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const u32, rem: usize) !void {
+    const out = try extendCold(m, gpa, st, ids, if (canEncodeChunk(m, ids.len, rem)) .encode else .last);
     if (out.ctx != null) _ = mlx.mlx_array_free(out);
 }
 
 /// The last row's logits.
-pub fn extendLast(m: *Dsv41Model, gpa: std.mem.Allocator, ids: []const u32) !A {
-    return extendCold(m, gpa, &m.dec_state.?, ids, .last);
+pub fn extendLast(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const u32) !A {
+    return extendCold(m, gpa, st, ids, .last);
 }
 
 /// A prompt chunk of at least `LEAD_MIN` rows whose Engram rows nothing read ahead sends its first half ahead of the
@@ -6908,13 +6874,13 @@ pub fn chunkEnd(m: *const Dsv41Model, pos: usize, prefix: usize) usize {
 
 /// The rows of `st`'s armed prompt's chunk at `p1`; 0 where the chunks end there.
 fn nextRows(m: *const Dsv41Model, st: *const State, p1: usize) usize {
-    const a = armedOf(m, st) orelse return 0;
+    const a = st.armed orelse return 0;
     const prefix = a.prompt.len - 1;
     return if (p1 >= prefix) 0 else chunkEnd(m, p1, prefix) - p1;
 }
 
 fn coldLead(m: *const Dsv41Model, st: *const State, ids: []const u32) usize {
-    const a = armedOf(m, st);
+    const a = st.armed;
     if (a) |x| if (st.n == 0 and x.first_outer != 0 and x.first_outer == ids.len and std.mem.eql(u32, x.prompt[0..ids.len], ids))
         return if (x.first.rows == ids.len) 0 else x.first.rows;
     if (m.engrams.len == 0 or m.ced_split == null) return 0;

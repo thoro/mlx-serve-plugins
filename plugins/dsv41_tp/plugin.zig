@@ -49,6 +49,32 @@ const Model = struct {
     weights: kit.weights.resident.Weights,
     mdl: *dsv41.Dsv41Model,
     s: mlx.mlx_stream,
+    /// Each live request's decode state, by the slot id the host names it with on both ranks: made by its first forward
+    /// (position 0), freed by `releaseSlot`.
+    slots: std.AutoHashMapUnmanaged(u32, *dsv41.State) = .empty,
+
+    /// `slot`'s state, fresh: a forward at position 0 starts its request over.
+    fn start(m: *Model, slot: u32) !*dsv41.State {
+        m.drop(slot);
+        const st = try gpa.create(dsv41.State);
+        errdefer gpa.destroy(st);
+        st.* = try dsv41.initState(m.mdl, gpa);
+        errdefer st.deinit();
+        try m.slots.put(gpa, slot, st);
+        return st;
+    }
+
+    /// `slot`'s state where it holds exactly the `pos` tokens before a forward there; null for any other.
+    fn at(m: *const Model, slot: u32, pos: usize) ?*dsv41.State {
+        const st = m.slots.get(slot) orelse return null;
+        return if (st.n == pos) st else null;
+    }
+
+    fn drop(m: *Model, slot: u32) void {
+        const e = m.slots.fetchRemove(slot) orelse return;
+        e.value.deinit();
+        gpa.destroy(e.value);
+    }
 };
 
 /// The host's collectives for this load: the copied model's sum and gather hooks reach them here.
@@ -178,9 +204,7 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream, rank: u32) !*Model {
     const dir = ctx.model_dir.slice();
     const m = try gpa.create(Model);
     errdefer gpa.destroy(m);
-    m.cfg = config.of(ctx.parsed).*;
-    m.s = s;
-    m.weights = try dsv41.loadPack(io, gpa, dir);
+    m.* = .{ .cfg = config.of(ctx.parsed).*, .s = s, .weights = try dsv41.loadPack(io, gpa, dir), .mdl = undefined };
     errdefer m.weights.deinit();
     const sh: kit.weights.shard.Shard = .{ .rank = rank, .size = 2 };
     try shard.shardExperts(&m.weights, sh);
@@ -193,36 +217,57 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream, rank: u32) !*Model {
 
 fn unload(mp: *anyopaque) callconv(.c) void {
     const m: *Model = @ptrCast(@alignCast(mp));
+    var it = m.slots.valueIterator();
+    while (it.next()) |st| {
+        st.*.deinit();
+        gpa.destroy(st.*);
+    }
+    m.slots.deinit(gpa);
     m.mdl.deinit();
     m.weights.deinit();
     dsv41.clusterHooks().* = .{};
     gpa.destroy(m);
 }
 
-/// One forward on the module's one state, the same on both ranks: the host hands each rank the same ids, position
-/// and logits mode. A prompt comes whole (`Caps.whole_prompt_prefill`).
+/// One forward on one slot's state, the same on both ranks: the host hands each rank the same ids, position and logits
+/// mode. A prompt comes whole (`Caps.whole_prompt_prefill`).
 fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) Verdict {
     const m: *Model = @ptrCast(@alignCast(mp));
     if (f.mode == .batched_rows or f.slots.len > 1 or f.rows == 0) return Verdict.refuse(.unsupported, "dsv41_tp: one slot's rows at a time");
     if (f.capture_layers.len > 0) return Verdict.refuse(.unsupported, "dsv41_tp: no layer capture");
     const ids = f.tokens.slice();
     if (ids.len != f.rows) return Verdict.refuse(.unsupported, "dsv41_tp: the tensor route hands the ids on the host");
+    const slot = if (f.slots.len > 0) f.slots.slice()[0] else 0;
     const pos: usize = if (f.positions.len > 0) f.positions.slice()[0] else 0;
-    if (pos != 0 and (m.mdl.dec_state == null or m.mdl.dec_state.?.n != pos)) return Verdict.refuse(.failed, "dsv41_tp: the position does not follow the model's state");
+    if (pos != 0 and m.at(slot, pos) == null) return Verdict.refuse(.failed, "dsv41_tp: the position does not follow the slot's state");
     for (ids) |t| if (t >= m.cfg.vocab_size) return Verdict.refuse(.failed, "dsv41_tp: token id past the vocabulary");
     const progress = if (f.size >= @offsetOf(abi.Forward, "progress") + @sizeOf(?*u64)) f.progress else null;
     if (pos == 0) checkRanksAgree(ids, f.logits) catch |e| {
         std.log.err("dsv41_tp: the ranks do not hold the same prompt: {t}", .{e});
         return Verdict.named(.failed, @errorName(e));
     };
-    const logits = run(m, ids, pos, f.logits, progress) catch |e| {
+    const logits = run(m, slot, ids, pos, f.logits, progress) catch |e| {
+        // Some layers hold the rows and some do not: a retry at the same position must not find this state.
+        m.drop(slot);
         std.log.err("dsv41_tp: the forward failed: {t}", .{e});
         return Verdict.named(.failed, @errorName(e));
     };
-    if (f.logits == .none) {
-        if (logits.ctx != null) _ = mlx.mlx_array_free(logits);
-    } else out.logits = .{ .ctx = logits.ctx };
+    out.logits = .{ .ctx = logits.ctx };
     return .ok;
+}
+
+/// `logits` (freed here) as the host takes them, `[rows, vocab]`; evaluated and dropped where it asks for none.
+fn handOut(m: *const Model, logits: A, want: abi.Logits) !A {
+    defer _ = mlx.mlx_array_free(logits);
+    if (want == .none) {
+        // Both ranks finish the step's collectives here: the host evaluates nothing it was not handed.
+        try mlx.check(mlx.mlx_array_eval(logits));
+        return .{ .ctx = null };
+    }
+    var o = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(o);
+    try mlx.check(mlx.mlx_reshape(&o, logits, &[_]c_int{ -1, @intCast(m.mdl.vocab) }, 2, m.s));
+    return o;
 }
 
 /// The settings every cut of the prompt path follows from, checked at load: equal builds cut a prompt alike.
@@ -239,49 +284,35 @@ fn checkRanksAgree(ids: []const u32, want: abi.Logits) !void {
     if (!std.mem.eql(i32, got[0..words.len], got[words.len..])) return error.Dsv41TpRanksDisagree;
 }
 
-/// A fresh prompt runs as the server's own pair runs it: every id but the last in chunks, the last as a step of its own.
-fn run(m: *Model, ids: []const u32, pos: usize, want: abi.Logits, progress: ?*u64) !A {
+/// One slot's rows at `pos`. A fresh prompt runs as the server's own pair runs it: every id but the last in chunks, the last
+/// as a step of its own.
+fn run(m: *Model, slot: u32, ids: []const u32, pos: usize, want: abi.Logits, progress: ?*u64) !A {
     const mdl = m.mdl;
+    const st = if (pos == 0) try m.start(slot) else m.at(slot, pos) orelse return error.Dsv41TpPosition;
     var at: usize = 0;
-    if (pos == 0) {
-        try dsv41.reset(mdl, gpa);
-        if (want != .all_rows) {
-            try dsv41.armPrompt(mdl, ids);
-            const prefix = ids.len - 1;
-            while (at < prefix) {
-                const end = dsv41.chunkEnd(mdl, at, prefix);
-                try dsv41.extendPrompt(mdl, gpa, ids[at..end], ids.len - end);
-                at = end;
-                if (progress) |p| @atomicStore(u64, p, at, .monotonic);
-            }
+    if (pos == 0 and want != .all_rows) {
+        try dsv41.armPrompt(mdl, st, ids);
+        const prefix = ids.len - 1;
+        while (at < prefix) {
+            const end = dsv41.chunkEnd(mdl, at, prefix);
+            try dsv41.extendPrompt(mdl, gpa, st, ids[at..end], ids.len - end);
+            at = end;
+            if (progress) |p| @atomicStore(u64, p, at, .monotonic);
         }
     }
-    const logits = try (if (want == .all_rows) dsv41.extendAll(mdl, gpa, ids) else dsv41.extendLast(mdl, gpa, ids[at..]));
+    const logits = try (if (want == .all_rows) dsv41.extendAll(mdl, gpa, st, ids) else dsv41.extendLast(mdl, gpa, st, ids[at..]));
     if (progress) |p| @atomicStore(u64, p, ids.len, .monotonic);
-    if (want == .none) {
-        // Both ranks finish the step's collectives here: the host evaluates nothing it was not handed.
-        defer if (logits.ctx != null) {
-            _ = mlx.mlx_array_free(logits);
-        };
-        if (logits.ctx != null) try mlx.check(mlx.mlx_array_eval(logits));
-        return .{ .ctx = null };
-    }
-    defer _ = mlx.mlx_array_free(logits);
-    var o = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(o);
-    try mlx.check(mlx.mlx_reshape(&o, logits, &[_]c_int{ -1, @intCast(mdl.vocab) }, 2, m.s));
-    return o;
+    return handOut(m, logits, want);
 }
 
+/// The host is done with `slot`'s request (its end or its cancellation), on every rank.
 fn releaseSlot(mp: *anyopaque, slot: u32) callconv(.c) void {
-    _ = slot;
     const m: *Model = @ptrCast(@alignCast(mp));
-    if (m.mdl.dec_state) |*st| st.deinit();
-    m.mdl.dec_state = null;
+    m.drop(slot);
 }
 
 /// A KV source grows its compressed rows; a compressed layer that is not one reads the last source at or above it;
-/// a ratio-0 layer keeps its window. All of it lives in the module's state, never in the engine's cache.
+/// a ratio-0 layer keeps its window. All of it lives in the module's per-slot states, never in the engine's cache.
 fn layout(p: *const abi.Parsed, span: ?*const abi.LayerSpan, out: [*]abi.LayerCache, cap: u32) callconv(.c) u32 {
     _ = span;
     const c = config.of(p);
@@ -301,7 +332,10 @@ fn layout(p: *const abi.Parsed, span: ?*const abi.LayerSpan, out: [*]abi.LayerCa
 
 fn stateBytes(mp: *anyopaque) callconv(.c) u64 {
     const m: *Model = @ptrCast(@alignCast(mp));
-    return if (m.mdl.dec_state) |*st| dsv41.stateBytes(st) else 0;
+    var bytes: u64 = 0;
+    var it = m.slots.valueIterator();
+    while (it.next()) |st| bytes += dsv41.stateBytes(st.*);
+    return bytes;
 }
 
 /// The plugin reads its own weights (`dsv41.loadPack`) and cuts its half itself, so the engine keeps none.
@@ -519,6 +553,86 @@ test "dsv41_tp: one rank's refusal refuses the load on both, by name, before a w
 
 test "dsv41_tp: both ranks of a pair end a prompt and the steps after it on the same logits" {
     try pair_test.run(Model, loadModel, unload, run, &dist, conformanceFixture, config);
+}
+
+/// A model with everything a slot's state is made from and nothing a forward launches, so it needs no GPU.
+fn bareModel(mdl: *dsv41.Dsv41Model, c: *const config.Config) Model {
+    mdl.cfg = c.*;
+    mdl.n_layers = c.num_hidden_layers;
+    mdl.act = .bfloat16;
+    mdl.s = mlx.mlx_default_cpu_stream_new();
+    return .{ .cfg = c.*, .weights = undefined, .mdl = mdl, .s = mdl.s };
+}
+
+fn parsedFixture(p: *abi.Parsed) !void {
+    const files = [_]kit.sdk.fixture.File{ .{ .name = "config.json", .bytes = fixture.v41_config }, .{ .name = config.marker, .bytes = "{}" } };
+    const mem: kit.sdk.fixture.MemDir = .{ .files = &files };
+    try testing.expect(config.parse(&mem.packDir(), .of(fixture.v41_config), .{}, null, true, p).isOk());
+}
+
+test "dsv41_tp slots: 1, 2, 4 and 16 requests each hold their own state, and an ended one frees only its own" {
+    var p: abi.Parsed = .{};
+    try parsedFixture(&p);
+    defer config.freeParsed(&p);
+    var mdl: dsv41.Dsv41Model = undefined;
+    var m = bareModel(&mdl, config.of(&p));
+    defer _ = mlx.mlx_stream_free(m.s);
+    defer m.slots.deinit(gpa);
+    const width: c_int = @intCast(m.cfg.head_dim);
+    var one: u64 = 0;
+    for ([_]u32{ 1, 2, 4, 16 }) |n| {
+        for (1..n + 1) |slot| {
+            const st = try m.start(@intCast(slot));
+            // Its own value in the window row of its own position.
+            var row = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(row);
+            const v = mlx.mlx_array_new_float(@floatFromInt(slot));
+            defer _ = mlx.mlx_array_free(v);
+            try mlx.check(mlx.mlx_full(&row, &[_]c_int{ 1, width }, 2, v, .float32, m.s));
+            try st.layers[0].win.write(row, slot, m.s);
+            st.n = slot + 1;
+            if (one == 0) one = stateBytes(&m);
+        }
+        try testing.expectEqual(n * one, stateBytes(&m));
+        // The middle one ends; the rest hold what they wrote, where they wrote it.
+        const gone = n / 2 + 1;
+        releaseSlot(&m, gone);
+        releaseSlot(&m, gone);
+        try testing.expectEqual((n - 1) * one, stateBytes(&m));
+        for (1..n + 1) |slot| {
+            const st = m.at(@intCast(slot), slot + 1);
+            try testing.expectEqual(slot != gone, st != null);
+            try testing.expect(m.at(@intCast(slot), slot) == null);
+            if (st) |x| try expectWindow(x, slot, @floatFromInt(slot), m.s);
+        }
+        // Its id again is a fresh request, with nothing of the one before.
+        const again = try m.start(gone);
+        try testing.expectEqual(0, again.n);
+        try expectWindow(again, gone, 0, m.s);
+        // So is a prompt on an id still live (the host's warmup slot).
+        const ones = mlx.mlx_array_new_float(1);
+        defer _ = mlx.mlx_array_free(ones);
+        var row = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(row);
+        try mlx.check(mlx.mlx_full(&row, &[_]c_int{ 1, width }, 2, ones, .float32, m.s));
+        try again.layers[0].win.write(row, 0, m.s);
+        const over = try m.start(gone);
+        try testing.expectEqual(n, m.slots.count());
+        try expectWindow(over, 0, 0, m.s);
+        for (1..n + 1) |slot| releaseSlot(&m, @intCast(slot));
+        try testing.expectEqual(0, stateBytes(&m));
+    }
+}
+
+/// Every window row of `st`'s first layer is zero but `pos`'s, which is `want` throughout.
+fn expectWindow(st: *const dsv41.State, pos: usize, want: f32, s: mlx.mlx_stream) !void {
+    const win = st.layers[0].win;
+    var f = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(f);
+    try mlx.check(mlx.mlx_astype(&f, win.buf, .float32, s));
+    try mlx.check(mlx.mlx_array_eval(f));
+    const data = (mlx.mlx_array_data_float32(f) orelse return error.NoData)[0 .. win.cap * win.width];
+    for (data, 0..) |v, i| try testing.expectEqual(if (i / win.width == pos % win.cap) want else 0, v);
 }
 
 test "dsv41_tp: a prompt's first forward fails by name when the ranks hold different ids" {
