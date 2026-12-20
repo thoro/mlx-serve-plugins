@@ -170,4 +170,6 @@ test "glm53_tp: the host takes this plugin's manifest" {
 
 test {
     _ = config;
+    _ = @import("src/fp8/contract.zig");
+    _ = @import("src/fp8/plan.zig");
 }
