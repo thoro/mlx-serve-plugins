@@ -1298,7 +1298,7 @@ fn openTest(part: ?Shard, rank: Shard) !Table {
     return Table.openFor(testing.allocator, path[0..try td.dir.realPath(testing.io, &path)], 1, test_rows, test_dim, rank);
 }
 
-test "dsv41-tp engram split: each rank's exchanged rows are a whole table's, from whole files and from cut ones" {
+test "dsv41_tp engram split: each rank's exchanged rows are a whole table's, from whole files and from cut ones" {
     const a = testing.allocator;
     // One token's hashes a column pair; a row both ranks want, rows one wants from the other, and a repeat.
     const ids = [_]u32{ 0, 4, 1, 2, 1, 3, 4, 2 };
@@ -1342,7 +1342,7 @@ test "dsv41-tp engram split: each rank's exchanged rows are a whole table's, fro
     };
 }
 
-test "dsv41-tp engram split: a rank's failed read fails the exchange on both ranks" {
+test "dsv41_tp engram split: a rank's failed read fails the exchange on both ranks" {
     const a = testing.allocator;
     var tables: [2]Table = undefined;
     for (&tables, 0..) |*t, r| t.* = try openTest(null, .{ .rank = @intCast(r), .size = 2 });
@@ -1357,7 +1357,7 @@ test "dsv41-tp engram split: a rank's failed read fails the exchange on both ran
     for (readers) |pf| try testing.expectError(error.EngramRead, pf.receive(0, 0, wire));
 }
 
-test "dsv41-tp engram cut: a table cut for another rank is refused, its own rank's opens on its interval" {
+test "dsv41_tp engram cut: a table cut for another rank is refused, its own rank's opens on its interval" {
     const one: Shard = .{ .rank = 1, .size = 2 };
     try testing.expectError(error.EngramCutPartMismatch, openTest(one, .{ .rank = 0, .size = 2 }));
     var t = try openTest(one, one);

@@ -6934,7 +6934,7 @@ fn extendCold(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const u
 
 // ── tests ──
 
-test "dsv41-tp prompt cut: a prompt's chunks are the ones the server's pair cuts at 32768 rows" {
+test "dsv41_tp prompt cut: a prompt's chunks are the ones the server's pair cuts at 32768 rows" {
     const t = std.testing;
     var m: Dsv41Model = undefined;
     m.cfg = .{};

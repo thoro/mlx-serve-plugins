@@ -31,7 +31,7 @@ pub const Plan = enum {
 const std = @import("std");
 const testing = std.testing;
 
-test "dsv41-tp HC tiles: only the release stream at 1024 threads and 256 or more rows takes the tile" {
+test "dsv41_tp HC tiles: only the release stream at 1024 threads and 256 or more rows takes the tile" {
     try testing.expect(Plan.r8.serves(1024, 257, 4, 5120, .bfloat16));
     try testing.expect(!Plan.r8.serves(512, 2048, 4, 5120, .bfloat16));
     try testing.expect(!Plan.r8.serves(1024, 255, 4, 5120, .bfloat16));
@@ -73,7 +73,7 @@ fn launchTile(k: mlx.mlx_fast_metal_kernel, p: Plan, norm: bool, ins: []const ml
     }
 }
 
-test "dsv41-tp HC tiles: the tile's mixes, norm and second norm are the stock launch's words" {
+test "dsv41_tp HC tiles: the tile's mixes, norm and second norm are the stock launch's words" {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
     const dz = @import("../deepseek_v41.zig");
     const hcf = @import("hc_fuse.zig");

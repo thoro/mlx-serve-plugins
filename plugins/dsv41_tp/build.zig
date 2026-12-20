@@ -1,4 +1,4 @@
-//! Builds dsv41-tp with the mlx-serve plugin kit (`.kit/kit` at the repository root: a staged kit at the server's
+//! Builds dsv41_tp with the mlx-serve plugin kit (`.kit/kit` at the repository root: a staged kit at the server's
 //! MLX pin, `zig build kit` in an mlx-serve checkout).
 //! - `zig build -Doptimize=ReleaseFast`: the plugin library (.dylib on macOS, .so on Linux).
 //! - `zig build test`: config.zig's MLX-free tests (the kit's step).
@@ -9,7 +9,7 @@ const std = @import("std");
 const kit_build = @import("mlx_serve_kit");
 
 pub fn build(b: *std.Build) void {
-    const lib = kit_build.plugin(b, .{ .name = "dsv41-tp" });
+    const lib = kit_build.plugin(b, .{ .name = "dsv41_tp" });
     const root = lib.root_module.import_table.get("plugin").?;
     // The prompt's gate GEMM inlines MLX's steel headers, which the kit embeds for its own blocks.
     const steel = root.import_table.get("mlx_serve").?.import_table.get("mlx_steel_sources").?;

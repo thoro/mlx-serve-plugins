@@ -1,4 +1,4 @@
-//! dsv41-tp's claim and parse (MLX-free): a DeepSeek-V4.1 pack carrying the sidecar `mlx-serve-dsv41-tp.json`, served
+//! dsv41_tp's claim and parse (MLX-free): a DeepSeek-V4.1 pack carrying the sidecar `mlx-serve-dsv41_tp.json`, served
 //! on a two-Mac tensor pair. Every other pack stays with the server's own `deepseek_v41`: this plugin claims by marker
 //! only, and a marker outranks a `model_type` match.
 //!
@@ -11,7 +11,7 @@ const abi = kit.abi.plugin;
 const v41 = @import("src/deepseek_v41/config.zig");
 
 /// The sidecar a pair's pack copies carry.
-pub const marker = "mlx-serve-dsv41-tp.json";
+pub const marker = "mlx-serve-dsv41_tp.json";
 /// The engine-facing type of a pack this plugin serves.
 pub const model_type = "deepseek_v41_tp";
 pub const model_types = [_][]const u8{"deepseek_v41"};
@@ -35,7 +35,7 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
     const c: *Config = @constCast(of(out));
     if (c.dsv41_streamed) {
         freeParsed(out);
-        return abi.Verdict.refuse(.unsupported, "dsv41-tp: a tensor pair holds half of every expert resident; turn stream_experts off");
+        return abi.Verdict.refuse(.unsupported, "dsv41_tp: a tensor pair holds half of every expert resident; turn stream_experts off");
     }
     c.dsv41_vision = false;
     c.has_vision = false;
@@ -59,7 +59,7 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
 const testing = std.testing;
 const fixture = @import("src/deepseek_v4/fixture.zig");
 
-test "dsv41-tp: claims a V4.1 pack by its marker only" {
+test "dsv41_tp: claims a V4.1 pack by its marker only" {
     const cfg = fixture.v41_config;
     const marked: kit.sdk.fixture.MemDir = .{ .files = &.{ .{ .name = "config.json", .bytes = cfg }, .{ .name = marker, .bytes = "{}" } } };
     const plain: kit.sdk.fixture.MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = cfg }} };
@@ -68,7 +68,7 @@ test "dsv41-tp: claims a V4.1 pack by its marker only" {
     try testing.expectEqual(abi.Claim.no, claims(.of("deepseek_v4"), .of(cfg), &marked.packDir()));
 }
 
-test "dsv41-tp: the shell names deepseek_v41_tp and the prompt comes whole" {
+test "dsv41_tp: the shell names deepseek_v41_tp and the prompt comes whole" {
     const files = [_]kit.sdk.fixture.File{ .{ .name = "config.json", .bytes = fixture.v41_config }, .{ .name = marker, .bytes = "{}" } };
     const mem: kit.sdk.fixture.MemDir = .{ .files = &files };
     var p: abi.Parsed = .{};

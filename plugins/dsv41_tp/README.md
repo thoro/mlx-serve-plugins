@@ -1,11 +1,11 @@
-# dsv41-tp
+# dsv41_tp
 
 DeepSeek-V4.1 on two Macs, as an outside model plugin. Each Mac holds half of every attention head, output group and
 expert, and half of every Engram table. Both run the same forward on the same ids and join their parts through the
 collectives the host lends a `--dist tensor` load. The model code is a copy of the one in the server build at
 `60ae12c3e`.
 
-The plugin claims a `deepseek_v41` pack only when the pack holds the sidecar `mlx-serve-dsv41-tp.json` (an empty `{}` is
+The plugin claims a `deepseek_v41` pack only when the pack holds the sidecar `mlx-serve-dsv41_tp.json` (an empty `{}` is
 enough). Every other pack stays with the server. A marked pack is refused by name on one Mac, on a group that is not
 two ranks, on a GPU without matrix units (before Apple M5), and where a rank's Engram tables were cut for the other
 rank. The last two refuse on both Macs before either reads a weight.
@@ -29,18 +29,18 @@ zig build kit -Doptimize=ReleaseFast
 ln -sfn "$PWD"/zig-out/kit/mlx-serve-plugin-kit-* <this repo>/.kit/kit
 mlx_lib="$PWD/lib/mlx/lib"
 
-cd <this repo>/plugins/dsv41-tp
+cd <this repo>/plugins/dsv41_tp
 zig build test
 zig build gpu-test -Dmlx-lib="$mlx_lib"
 zig build -Doptimize=ReleaseFast
-mlx-serve plugin check zig-out/lib/libdsv41-tp.dylib
-mlx-serve plugin install zig-out/lib/libdsv41-tp.dylib
+mlx-serve plugin check zig-out/lib/libdsv41_tp.dylib
+mlx-serve plugin install zig-out/lib/libdsv41_tp.dylib
 ```
 
 `gpu-test` runs the kernel and pair tests on an M5 or later only; elsewhere they are skipped.
 
-Install on both Macs, set `"enabled": true` for `dsv41-tp` in `~/.mlx-serve/plugins.json`, and put
-`mlx-serve-dsv41-tp.json` beside `config.json` in each Mac's pack. A pack that `dist-cut` already split works as it is:
+Install on both Macs, set `"enabled": true` for `dsv41_tp` in `~/.mlx-serve/plugins.json`, and put
+`mlx-serve-dsv41_tp.json` beside `config.json` in each Mac's pack. A pack that `dist-cut` already split works as it is:
 only the sidecar is new. Then start the pair with `--dist tensor`.
 
 ## Layout

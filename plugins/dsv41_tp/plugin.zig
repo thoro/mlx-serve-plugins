@@ -1,4 +1,4 @@
-//! dsv41-tp: DeepSeek-V4.1 served on a two-Mac tensor pair through the server's generic tensor route. Each Mac holds
+//! dsv41_tp: DeepSeek-V4.1 served on a two-Mac tensor pair through the server's generic tensor route. Each Mac holds
 //! half of every expert and attention head and runs the whole forward on the same ids; the ranks meet only in the
 //! collectives the host lends (`LoadCtx.distOps`). The model is the server's own, copied (`src/deepseek_v41`, pinned by
 //! `MLX_SERVE_REF`); this file is its table for the pair. A load anywhere but on a two-rank tensor group is refused by
@@ -20,7 +20,7 @@ pub const config = @import("config.zig");
 pub const version = "0.1.0";
 
 pub const plugin = kit.sdk.Plugin{
-    .name = "dsv41-tp",
+    .name = "dsv41_tp",
     .kind = .model,
     .claims = &config.model_types,
 };
@@ -61,7 +61,7 @@ fn collective(comptime which: enum { sum, gather }) *const fn (A) anyerror!A {
             var out: abi.Array = .{};
             const v = f(dist.ctx, .{ .ctx = x.ctx }, &out);
             if (!v.isOk()) {
-                std.log.err("dsv41-tp: the tensor {t} failed: {s}", .{ which, v.why.slice() });
+                std.log.err("dsv41_tp: the tensor {t} failed: {s}", .{ which, v.why.slice() });
                 return error.Dsv41TpCollective;
             }
             return .{ .ctx = out.ctx };
@@ -71,24 +71,24 @@ fn collective(comptime which: enum { sum, gather }) *const fn (A) anyerror!A {
 
 fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
     const d = ctx.distOps() orelse {
-        out.* = Verdict.refuse(.unsupported, "dsv41-tp: serves a two-Mac tensor pair only (--dist tensor); this load has no tensor group. Remove mlx-serve-dsv41-tp.json from the pack to serve it on one Mac");
+        out.* = Verdict.refuse(.unsupported, "dsv41_tp: serves a two-Mac tensor pair only (--dist tensor); this load has no tensor group. Remove mlx-serve-dsv41_tp.json from the pack to serve it on one Mac");
         return null;
     };
     if (d.world_size != 2 or d.rank > 1) {
-        out.* = Verdict.refuse(.unsupported, "dsv41-tp: serves a two-Mac tensor pair only; this tensor group is not two ranks");
+        out.* = Verdict.refuse(.unsupported, "dsv41_tp: serves a two-Mac tensor pair only; this tensor group is not two ranks");
         return null;
     }
     dist = d.*;
     const s: mlx.mlx_stream = .{ .ctx = ctx.stream.ctx };
     agreeToLoad(d.rank, readiness(ctx, s, d.rank), out) catch |e| {
-        std.log.err("dsv41-tp: the ranks' load check failed: {t}", .{e});
+        std.log.err("dsv41_tp: the ranks' load check failed: {t}", .{e});
         out.* = Verdict.named(.failed, @errorName(e));
     };
     if (!out.isOk()) return null;
     return loadModel(ctx, s, d.rank) catch |e| {
-        std.log.err("dsv41-tp: load failed: {t}", .{e});
+        std.log.err("dsv41_tp: load failed: {t}", .{e});
         out.* = switch (@as(anyerror, e)) {
-            error.OutOfMemory => Verdict.refuse(.failed, "dsv41-tp: out of memory"),
+            error.OutOfMemory => Verdict.refuse(.failed, "dsv41_tp: out of memory"),
             else => Verdict.named(.failed, @errorName(e)),
         };
         return null;
@@ -106,10 +106,10 @@ const Readiness = enum(i32) {
     fn why(r: Readiness) []const u8 {
         return switch (r) {
             .ok => "",
-            .no_gpu => "dsv41-tp: its kernels need a physical Apple GPU on both Macs",
-            .no_nax => "dsv41-tp: its prompt path runs on the GPU matrix units (Apple M5 or later) of both Macs; serve the pack without mlx-serve-dsv41-tp.json on this pair",
-            .wrong_part => "dsv41-tp: a rank's Engram tables are cut for another rank (EngramCutPartMismatch)",
-            .bad_table => "dsv41-tp: a rank's Engram tables are missing or damaged (its log names the table)",
+            .no_gpu => "dsv41_tp: its kernels need a physical Apple GPU on both Macs",
+            .no_nax => "dsv41_tp: its prompt path runs on the GPU matrix units (Apple M5 or later) of both Macs; serve the pack without mlx-serve-dsv41_tp.json on this pair",
+            .wrong_part => "dsv41_tp: a rank's Engram tables are cut for another rank (EngramCutPartMismatch)",
+            .bad_table => "dsv41_tp: a rank's Engram tables are missing or damaged (its log names the table)",
         };
     }
 };
@@ -124,7 +124,7 @@ fn readiness(ctx: *const abi.LoadCtx, s: mlx.mlx_stream, rank: u32) Readiness {
 fn tablesReady(c: *const config.Config, dir: []const u8, rank: u32) Readiness {
     for (c.dsv41_engram_layers[0..c.dsv41_n_engram_layers], 0..) |layer, k| {
         var t = engram.Table.openFor(gpa, dir, layer, c.dsv41_engram_rows[k], c.dsv41_engram_head_dim, .{ .rank = rank, .size = 2 }) catch |e| {
-            std.log.warn("dsv41-tp: rank {d}'s Engram table of layer {d}: {t}", .{ rank, layer, e });
+            std.log.warn("dsv41_tp: rank {d}'s Engram table of layer {d}: {t}", .{ rank, layer, e });
             return if (e == error.EngramCutPartMismatch) .wrong_part else .bad_table;
         };
         t.close();
@@ -145,16 +145,16 @@ fn agreeToLoad(rank: u32, mine: Readiness, out: *Verdict) !void {
     try gatherWords(&row, &all);
     for ([_][]const i32{ all[0..check_words], all[check_words..] }, 0..) |peer, i| {
         if (peer[0] != check_magic) {
-            out.* = Verdict.refuse(.failed, "dsv41-tp: the other rank failed before its load (its log says why): the same pack and this plugin must be on both Macs");
+            out.* = Verdict.refuse(.failed, "dsv41_tp: the other rank failed before its load (its log says why): the same pack and this plugin must be on both Macs");
             return;
         }
         if (peer[1] != row[1]) {
-            out.* = Verdict.refuse(.unsupported, "dsv41-tp: the two Macs run different builds of this plugin");
+            out.* = Verdict.refuse(.unsupported, "dsv41_tp: the two Macs run different builds of this plugin");
             return;
         }
         const r = std.enums.fromInt(Readiness, peer[check_words - 1]) orelse return error.Dsv41TpLoadCheck;
         if (r == .ok) continue;
-        std.log.warn("dsv41-tp: rank {d} refused the load: {s}", .{ i, r.why() });
+        std.log.warn("dsv41_tp: rank {d} refused the load: {s}", .{ i, r.why() });
         out.* = .{ .code = .unsupported, .why = .of(r.why()) };
         return;
     }
@@ -201,20 +201,20 @@ fn unload(mp: *anyopaque) callconv(.c) void {
 /// and logits mode. A prompt comes whole (`Caps.whole_prompt_prefill`).
 fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) Verdict {
     const m: *Model = @ptrCast(@alignCast(mp));
-    if (f.mode == .batched_rows or f.slots.len > 1 or f.rows == 0) return Verdict.refuse(.unsupported, "dsv41-tp: one slot's rows at a time");
-    if (f.capture_layers.len > 0) return Verdict.refuse(.unsupported, "dsv41-tp: no layer capture");
+    if (f.mode == .batched_rows or f.slots.len > 1 or f.rows == 0) return Verdict.refuse(.unsupported, "dsv41_tp: one slot's rows at a time");
+    if (f.capture_layers.len > 0) return Verdict.refuse(.unsupported, "dsv41_tp: no layer capture");
     const ids = f.tokens.slice();
-    if (ids.len != f.rows) return Verdict.refuse(.unsupported, "dsv41-tp: the tensor route hands the ids on the host");
+    if (ids.len != f.rows) return Verdict.refuse(.unsupported, "dsv41_tp: the tensor route hands the ids on the host");
     const pos: usize = if (f.positions.len > 0) f.positions.slice()[0] else 0;
-    if (pos != 0 and (m.mdl.dec_state == null or m.mdl.dec_state.?.n != pos)) return Verdict.refuse(.failed, "dsv41-tp: the position does not follow the model's state");
-    for (ids) |t| if (t >= m.cfg.vocab_size) return Verdict.refuse(.failed, "dsv41-tp: token id past the vocabulary");
+    if (pos != 0 and (m.mdl.dec_state == null or m.mdl.dec_state.?.n != pos)) return Verdict.refuse(.failed, "dsv41_tp: the position does not follow the model's state");
+    for (ids) |t| if (t >= m.cfg.vocab_size) return Verdict.refuse(.failed, "dsv41_tp: token id past the vocabulary");
     const progress = if (f.size >= @offsetOf(abi.Forward, "progress") + @sizeOf(?*u64)) f.progress else null;
     if (pos == 0) checkRanksAgree(ids, f.logits) catch |e| {
-        std.log.err("dsv41-tp: the ranks do not hold the same prompt: {t}", .{e});
+        std.log.err("dsv41_tp: the ranks do not hold the same prompt: {t}", .{e});
         return Verdict.named(.failed, @errorName(e));
     };
     const logits = run(m, ids, pos, f.logits, progress) catch |e| {
-        std.log.err("dsv41-tp: the forward failed: {t}", .{e});
+        std.log.err("dsv41_tp: the forward failed: {t}", .{e});
         return Verdict.named(.failed, @errorName(e));
     };
     if (f.logits == .none) {
@@ -318,7 +318,7 @@ fn distPlan(_: *const abi.Parsed, _: u32, _: [*]abi.LayerSpan, _: u32) callconv(
 }
 
 fn distServe(_: *anyopaque, _: *const abi.Forward, _: *abi.ForwardOut) callconv(.c) Verdict {
-    return Verdict.refuse(.unsupported, "dsv41-tp: a tensor pair only, never a layer split");
+    return Verdict.refuse(.unsupported, "dsv41_tp: a tensor pair only, never a layer split");
 }
 
 /// Two ranks, each holding half of every head, output group and expert width in whole quant groups.
@@ -352,7 +352,7 @@ fn noCollective(_: ?*anyopaque, _: abi.Array, _: *abi.Array) callconv(.c) Verdic
     return Verdict.refuse(.failed, "no collective in a test");
 }
 
-test "dsv41-tp: a load off a two-rank tensor group is refused by name, before anything loads" {
+test "dsv41_tp: a load off a two-rank tensor group is refused by name, before anything loads" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const fx = try conformanceFixture(arena.allocator());
@@ -375,7 +375,7 @@ test "dsv41-tp: a load off a two-rank tensor group is refused by name, before an
     try testing.expect(std.mem.indexOf(u8, v.why.slice(), "not two ranks") != null);
 }
 
-test "dsv41-tp: a pack splits across exactly two ranks and never by layers" {
+test "dsv41_tp: a pack splits across exactly two ranks and never by layers" {
     var p: abi.Parsed = .{};
     const files = [_]kit.sdk.fixture.File{ .{ .name = "config.json", .bytes = fixture.v41_config }, .{ .name = config.marker, .bytes = "{}" } };
     const mem: kit.sdk.fixture.MemDir = .{ .files = &files };
@@ -387,7 +387,12 @@ test "dsv41-tp: a pack splits across exactly two ranks and never by layers" {
     try testing.expect(!d.supportsPipeline(&p, 2));
 }
 
-test "dsv41-tp: each rank keeps its half of a cut tensor and all of a whole one" {
+test "dsv41_tp: the host takes this plugin's manifest" {
+    const m = kit.dylib.Manifest(@This(), "pin").value;
+    try testing.expect(kit.abi.dylib.negotiate(&m, "pin").isOk());
+}
+
+test "dsv41_tp: each rank keeps its half of a cut tensor and all of a whole one" {
     const vals = [_]f32{ 0, 1, 2, 3, 4, 5, 6, 7 };
     for ([_]u32{ 0, 1 }) |rank| {
         var w = kit.weights.resident.Weights.init(testing.allocator);
@@ -433,7 +438,7 @@ fn fakeGather(comptime skew: i32) *const fn (?*anyopaque, abi.Array, *abi.Array)
     }.call;
 }
 
-test "dsv41-tp: one rank's refusal refuses the load on both, by name, before a weight is read" {
+test "dsv41_tp: one rank's refusal refuses the load on both, by name, before a weight is read" {
     var out: Verdict = .ok;
     dist = .{ .rank = 0, .world_size = 2, .all_sum = &noCollective, .all_gather = fakeGather(0) };
     try agreeToLoad(0, .ok, &out);
@@ -450,11 +455,11 @@ test "dsv41-tp: one rank's refusal refuses the load on both, by name, before a w
     try testing.expect(std.mem.indexOf(u8, out.why.slice(), "M5 or later") != null);
 }
 
-test "dsv41-tp: both ranks of a pair end a prompt and the steps after it on the same logits" {
+test "dsv41_tp: both ranks of a pair end a prompt and the steps after it on the same logits" {
     try pair_test.run(Model, loadModel, unload, run, &dist, conformanceFixture, config);
 }
 
-test "dsv41-tp: a prompt's first forward fails by name when the ranks hold different ids" {
+test "dsv41_tp: a prompt's first forward fails by name when the ranks hold different ids" {
     const ids = [_]u32{ 3, 1, 4, 1, 5 };
     dist = .{ .rank = 0, .world_size = 2, .all_sum = &noCollective, .all_gather = fakeGather(0) };
     try checkRanksAgree(&ids, .last_row);

@@ -67,7 +67,7 @@ pub fn pairGrid(rows: usize, key_threads: usize) struct { gx: usize, gy: usize }
 
 const testing = std.testing;
 
-test "dsv41-tp idx int8: a chunk takes the int8 scorer only where three fifths of the last chunk's cells were coded" {
+test "dsv41_tp idx int8: a chunk takes the int8 scorer only where three fifths of the last chunk's cells were coded" {
     try testing.expect(worth(100, 100, 10, 6));
     try testing.expect(!worth(100, 99, 10, 6));
     try testing.expect(!worth(0, 0, 10, 10) and !worth(10, 10, 0, 0));
