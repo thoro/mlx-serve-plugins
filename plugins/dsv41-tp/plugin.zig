@@ -8,7 +8,9 @@ const std = @import("std");
 const kit = @import("mlx_serve");
 const abi = kit.abi.plugin;
 const mlx = kit.mlx;
+const device = kit.mlx_device;
 const dsv41 = @import("src/deepseek_v41/deepseek_v41.zig");
+const engram = @import("src/deepseek_v41/engram.zig");
 const bill_mod = @import("src/deepseek_v41/bill.zig");
 const shard = @import("src/shard.zig");
 const fixture = @import("src/deepseek_v4/fixture.zig");
@@ -78,6 +80,11 @@ fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
     }
     dist = d.*;
     const s: mlx.mlx_stream = .{ .ctx = ctx.stream.ctx };
+    agreeToLoad(d.rank, readiness(ctx, s, d.rank), out) catch |e| {
+        std.log.err("dsv41-tp: the ranks' load check failed: {t}", .{e});
+        out.* = Verdict.named(.failed, @errorName(e));
+    };
+    if (!out.isOk()) return null;
     return loadModel(ctx, s, d.rank) catch |e| {
         std.log.err("dsv41-tp: load failed: {t}", .{e});
         out.* = switch (@as(anyerror, e)) {
@@ -86,6 +93,82 @@ fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
         };
         return null;
     };
+}
+
+/// What a rank finds before it reads any weight. Each refusal names itself the same way on both ranks.
+const Readiness = enum(i32) {
+    ok,
+    no_gpu,
+    no_nax,
+    wrong_part,
+    bad_table,
+
+    fn why(r: Readiness) []const u8 {
+        return switch (r) {
+            .ok => "",
+            .no_gpu => "dsv41-tp: its kernels need a physical Apple GPU on both Macs",
+            .no_nax => "dsv41-tp: its prompt path runs on the GPU matrix units (Apple M5 or later) of both Macs; serve the pack without mlx-serve-dsv41-tp.json on this pair",
+            .wrong_part => "dsv41-tp: a rank's Engram tables are cut for another rank (EngramCutPartMismatch)",
+            .bad_table => "dsv41-tp: a rank's Engram tables are missing or damaged (its log names the table)",
+        };
+    }
+};
+
+fn readiness(ctx: *const abi.LoadCtx, s: mlx.mlx_stream, rank: u32) Readiness {
+    if (!mlx.metalKernelsAvailable() or !mlx.streamIsGpu(s) or mlx.virtualGpu()) return .no_gpu;
+    if (!device.naxAvailable()) return .no_nax;
+    return tablesReady(config.of(ctx.parsed), ctx.model_dir.slice(), rank);
+}
+
+/// Every Engram table's header against the config and this rank.
+fn tablesReady(c: *const config.Config, dir: []const u8, rank: u32) Readiness {
+    for (c.dsv41_engram_layers[0..c.dsv41_n_engram_layers], 0..) |layer, k| {
+        var t = engram.Table.openFor(gpa, dir, layer, c.dsv41_engram_rows[k], c.dsv41_engram_head_dim, .{ .rank = rank, .size = 2 }) catch |e| {
+            std.log.warn("dsv41-tp: rank {d}'s Engram table of layer {d}: {t}", .{ rank, layer, e });
+            return if (e == error.EngramCutPartMismatch) .wrong_part else .bad_table;
+        };
+        t.close();
+    }
+    return .ok;
+}
+
+/// The words of a rank's load check: as many as a control message of the host's, so a worker that failed before its load
+/// (whose failure message is then what this gather receives) reads as a refusal here.
+const check_words = 8;
+const check_magic: i32 = 0x44533431;
+
+/// Both ranks gather each other's readiness before either reads a weight, and refuse together by the first rank's name
+/// that is not ready: alone, one rank would load for minutes and then wait on a peer that refused.
+fn agreeToLoad(rank: u32, mine: Readiness, out: *Verdict) !void {
+    const row = [check_words]i32{ check_magic, @bitCast(plan_word), 0, 0, 0, 0, @intCast(rank), @backingInt(mine) };
+    var all: [2 * check_words]i32 = undefined;
+    try gatherWords(&row, &all);
+    for ([_][]const i32{ all[0..check_words], all[check_words..] }, 0..) |peer, i| {
+        if (peer[0] != check_magic) {
+            out.* = Verdict.refuse(.failed, "dsv41-tp: the other rank failed before its load (its log says why): the same pack and this plugin must be on both Macs");
+            return;
+        }
+        if (peer[1] != row[1]) {
+            out.* = Verdict.refuse(.unsupported, "dsv41-tp: the two Macs run different builds of this plugin");
+            return;
+        }
+        const r = std.enums.fromInt(Readiness, peer[check_words - 1]) orelse return error.Dsv41TpLoadCheck;
+        if (r == .ok) continue;
+        std.log.warn("dsv41-tp: rank {d} refused the load: {s}", .{ i, r.why() });
+        out.* = .{ .code = .unsupported, .why = .of(r.why()) };
+        return;
+    }
+}
+
+/// `row` of both ranks, in rank order.
+fn gatherWords(row: []const i32, all: []i32) !void {
+    const x = mlx.mlx_array_new_data(row.ptr, &[_]c_int{ 1, @intCast(row.len) }, 2, .int32);
+    defer _ = mlx.mlx_array_free(x);
+    const g = try collective(.gather)(x);
+    defer _ = mlx.mlx_array_free(g);
+    try mlx.check(mlx.mlx_array_eval(g));
+    if (mlx.mlx_array_size(g) != all.len) return error.Dsv41TpHeaderShape;
+    @memcpy(all, (mlx.mlx_array_data_int32(g) orelse return error.NoData)[0..all.len]);
 }
 
 fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream, rank: u32) !*Model {
@@ -126,6 +209,10 @@ fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv
     if (pos != 0 and (m.mdl.dec_state == null or m.mdl.dec_state.?.n != pos)) return Verdict.refuse(.failed, "dsv41-tp: the position does not follow the model's state");
     for (ids) |t| if (t >= m.cfg.vocab_size) return Verdict.refuse(.failed, "dsv41-tp: token id past the vocabulary");
     const progress = if (f.size >= @offsetOf(abi.Forward, "progress") + @sizeOf(?*u64)) f.progress else null;
+    if (pos == 0) checkRanksAgree(ids, f.logits) catch |e| {
+        std.log.err("dsv41-tp: the ranks do not hold the same prompt: {t}", .{e});
+        return Verdict.named(.failed, @errorName(e));
+    };
     const logits = run(m, ids, pos, f.logits, progress) catch |e| {
         std.log.err("dsv41-tp: the forward failed: {t}", .{e});
         return Verdict.named(.failed, @errorName(e));
@@ -134,6 +221,20 @@ fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv
         if (logits.ctx != null) _ = mlx.mlx_array_free(logits);
     } else out.logits = .{ .ctx = logits.ctx };
     return .ok;
+}
+
+/// The settings every cut of the prompt path follows from, checked at load: equal builds cut a prompt alike.
+const plan_word: u32 = @truncate(std.hash.Wyhash.hash(0, version ++ std.fmt.comptimePrint(" chunk={d}", .{dsv41.prompt_chunk})));
+
+/// A prompt's first forward, before anything is built: both ranks' rows, logits mode and ids gathered and compared. The
+/// host hands both ranks the same forward and nothing else tells a rank what the other runs, so a difference fails the
+/// forward by name instead of hanging a collective.
+fn checkRanksAgree(ids: []const u32, want: abi.Logits) !void {
+    const h = std.hash.Wyhash.hash(1, std.mem.sliceAsBytes(ids));
+    const words = [_]i32{ @intCast(ids.len), @backingInt(want), @bitCast(@as(u32, @truncate(h))), @bitCast(@as(u32, @truncate(h >> 32))) };
+    var got: [2 * words.len]i32 = undefined;
+    try gatherWords(&words, &got);
+    if (!std.mem.eql(i32, got[0..words.len], got[words.len..])) return error.Dsv41TpRanksDisagree;
 }
 
 /// A fresh prompt runs as the server's own pair runs it: every id but the last in chunks, the last as a step of its own.
@@ -307,8 +408,58 @@ test "dsv41-tp: each rank keeps its half of a cut tensor and all of a whole one"
     }
 }
 
+/// A gather that stacks this rank's row over the other's, `other` changing its last word by `skew`.
+fn fakeGather(comptime skew: i32) *const fn (?*anyopaque, abi.Array, *abi.Array) callconv(.c) Verdict {
+    return &struct {
+        fn call(_: ?*anyopaque, x: abi.Array, out: *abi.Array) callconv(.c) Verdict {
+            const a: A = .{ .ctx = x.ctx };
+            const s = mlx.mlx_default_cpu_stream_new();
+            defer _ = mlx.mlx_stream_free(s);
+            var other = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(other);
+            const n: usize = mlx.mlx_array_size(a);
+            var add: [8]i32 = @splat(0);
+            add[n - 1] = skew;
+            const bump = mlx.mlx_array_new_data(&add, &[_]c_int{ 1, @intCast(n) }, 2, .int32);
+            defer _ = mlx.mlx_array_free(bump);
+            if (mlx.mlx_add(&other, a, bump, s) != 0) return Verdict.refuse(.failed, "add");
+            const both = mlx.mlx_vector_array_new_data(&[_]A{ a, other }, 2);
+            defer _ = mlx.mlx_vector_array_free(both);
+            var o = mlx.mlx_array_new();
+            if (mlx.mlx_concatenate_axis(&o, both, 0, s) != 0) return Verdict.refuse(.failed, "concat");
+            out.* = .{ .ctx = o.ctx };
+            return .ok;
+        }
+    }.call;
+}
+
+test "dsv41-tp: one rank's refusal refuses the load on both, by name, before a weight is read" {
+    var out: Verdict = .ok;
+    dist = .{ .rank = 0, .world_size = 2, .all_sum = &noCollective, .all_gather = fakeGather(0) };
+    try agreeToLoad(0, .ok, &out);
+    try testing.expect(out.isOk());
+    // This rank is ready, the other's tables are cut for another rank.
+    dist.all_gather = fakeGather(@backingInt(Readiness.wrong_part));
+    try agreeToLoad(0, .ok, &out);
+    try testing.expectEqual(Verdict.Code.unsupported, out.code);
+    try testing.expect(std.mem.indexOf(u8, out.why.slice(), "EngramCutPartMismatch") != null);
+    // The other way round it is this rank that refuses; its peer reads the same row.
+    out = .ok;
+    dist.all_gather = fakeGather(0);
+    try agreeToLoad(1, .no_nax, &out);
+    try testing.expect(std.mem.indexOf(u8, out.why.slice(), "M5 or later") != null);
+}
+
 test "dsv41-tp: both ranks of a pair end a prompt and the steps after it on the same logits" {
     try pair_test.run(Model, loadModel, unload, run, &dist, conformanceFixture, config);
+}
+
+test "dsv41-tp: a prompt's first forward fails by name when the ranks hold different ids" {
+    const ids = [_]u32{ 3, 1, 4, 1, 5 };
+    dist = .{ .rank = 0, .world_size = 2, .all_sum = &noCollective, .all_gather = fakeGather(0) };
+    try checkRanksAgree(&ids, .last_row);
+    dist.all_gather = fakeGather(1);
+    try testing.expectError(error.Dsv41TpRanksDisagree, checkRanksAgree(&ids, .last_row));
 }
 
 test {
