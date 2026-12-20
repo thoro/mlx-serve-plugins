@@ -7,6 +7,8 @@ const kit = @import("mlx_serve");
 const abi = kit.abi.plugin;
 const mlx = kit.mlx;
 const device = kit.mlx_device;
+const dsv41 = @import("deepseek_v41/deepseek_v41.zig");
+const wo_a = @import("deepseek_v41/decode/wo_a.zig");
 const testing = std.testing;
 
 const A = mlx.mlx_array;
@@ -168,6 +170,45 @@ pub fn Rig(comptime P: type) type {
             return error.NotItsOwnLogits;
         }
 
+        /// Many `wo_a` launches with nothing between them to order them give each the bytes it gives alone. Nothing where the
+        /// kernel declines the pack.
+        pub fn overlaps(self: *Self) !void {
+            const mdl = self.m.mdl;
+            const ly = &mdl.layers[0];
+            const n = 48;
+            var sc = dsv41.Scope.init(gpa, mdl.s);
+            defer sc.deinit();
+            const h: usize = mdl.cfg.num_attention_heads;
+            const vals = try self.arena.allocator().alloc(f32, h * mdl.cfg.head_dim);
+            var launched: [2][n]A = undefined;
+            for (&launched, [_]bool{ true, false }) |*ys, alone| {
+                var rnd: std.Random.DefaultPrng = .init(3);
+                for (ys, 0..) |*y, i| {
+                    for (vals) |*v| v.* = 2 * rnd.random().float(f32) - 1;
+                    const acc = try sc.keep(mlx.mlx_array_new_data(vals.ptr, &[_]c_int{ 1, @intCast(h), 1, @intCast(mdl.cfg.head_dim) }, 4, .float32));
+                    const one = try sc.ones(&.{ 1, @intCast(h), 1 }, .float32);
+                    y.* = try wo_a.apply(&sc, mdl, ly, mdl.dec.wo_a.?, dsv41.ropeFor(mdl, 0).inv, try sc.ints(&.{ @intCast(i), 1, 0, 8, 24, 0 }, &.{6}), acc, one, one) orelse return;
+                    if (alone) try dsv41.evalAll(ys[i .. i + 1]);
+                }
+                try dsv41.evalAll(ys);
+            }
+            for (launched[0], launched[1], 0..) |a, b, i| {
+                const size = mlx.mlx_array_size(a) * mlx.mlx_array_itemsize(a);
+                if (std.mem.eql(u8, mlx.mlx_array_data_uint8(a).?[0..size], mlx.mlx_array_data_uint8(b).?[0..size])) continue;
+                std.debug.print("wo_a launch {d} of {d}: other bytes beside the others than alone\n", .{ i, n });
+                return error.LaunchesShareState;
+            }
+        }
+
+        /// A short prompt runs as two forwards, the second built before the first has finished on the GPU: the same bytes every
+        /// time.
+        pub fn repeats(self: *Self, times: usize) !void {
+            for (0..times) |_| for (lens, 0..) |n, k| if (n > 2 and n <= 9) {
+                _ = try self.start(1, k);
+            };
+            self.release(1);
+        }
+
         /// 1, 2, 4, 16 and more requests than one step takes, of mixed lengths, their order turning from step to step.
         pub fn widths(self: *Self) !void {
             for ([_]usize{ 1, 2, 4, 16, 19 }) |n| {
@@ -209,7 +250,9 @@ pub fn run(comptime P: type, comptime pack: anytype, rank: u32) !void {
     var rig: Rig(P) = undefined;
     try rig.open(pack, rank);
     defer rig.close();
+    try rig.overlaps();
     try rig.runAlone();
+    try rig.repeats(10);
     try rig.widths();
     try rig.churn();
 }

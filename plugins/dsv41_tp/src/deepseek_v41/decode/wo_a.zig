@@ -45,14 +45,10 @@ pub fn buildRows() !mlx.mlx_fast_metal_kernel {
 
 /// The head's width: 32 lanes of 16 channels.
 const HD = 512;
-/// Words of the arrival counter (a word per tile of every group); it counts modulo the heads of a group, so the
-/// same zeroed array serves every dispatch.
-pub const counter_words = 1024;
-
-/// The arrival counter, zeroed once (by the model, beside its kernels).
-pub fn newCounter() A {
-    return mlx.mlx_array_new_data(&std.mem.zeroes([counter_words]u32), &[_]c_int{counter_words}, 1, .uint32);
-}
+/// The most words an arrival counter has: a word per tile of every group.
+const counter_words = 1024;
+/// The fewest: MLX binds an input of under 8 elements as a constant, which the kernel could not count in.
+const counter_min = 8;
 
 fn ci(v: usize) c_int {
     return @intCast(v);
@@ -85,6 +81,8 @@ pub const Plan = struct {
     tg: [3]c_int,
     out: [2]c_int,
     parts: [3]c_int,
+    /// Threadgroups a (group, head): the counter's words a group.
+    tiles: c_int,
     ints: [12]Int,
 
     pub const Int = struct { name: [*:0]const u8, v: c_int };
@@ -104,6 +102,7 @@ pub fn plan(rows: c_int, heads: c_int, splits: c_int, dim: c_int, groups: c_int,
         .tg = .{ tg, 1, 1 },
         .out = .{ rows, groups * out_rank },
         .parts = .{ @divExact(heads, groups), rows, groups * out_rank },
+        .tiles = @divExact(out_rank, nt),
         .ints = .{
             .{ .name = "R", .v = rows },                .{ .name = "S", .v = splits },
             .{ .name = "H", .v = heads },               .{ .name = "D", .v = dim },
@@ -118,7 +117,11 @@ pub fn plan(rows: c_int, heads: c_int, splits: c_int, dim: c_int, groups: c_int,
 /// `oa` [R, groups * o_lora] in `act` from the split partials (`pacc` [R, H, S, D] f32, `pm` and `pl` [R, H, S]),
 /// the sink [H], `meta` (int32, [0] the first row's position; for `buildRows`' kernel one a row), the inverse rope periods and wo_a's mxfp8 words
 /// `w` [groups, o_lora, K / 4] and scales [groups, o_lora, K / 32]. Null where the shapes or formats are not the kernel's.
-pub fn launch(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, rd: usize, odt: mlx.mlx_dtype, ins: [8]A, counter: A, deal: Deal) !?A {
+///
+/// Each launch counts in a zeroed array of its own. The kernel writes it, but MLX takes it for an input and orders launches
+/// by their outputs only, so two launches on one counter can run at once, each counting the other's threadgroups and adding
+/// its partial sums before all are there.
+pub fn launch(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, rd: usize, odt: mlx.mlx_dtype, ins: [8]A, deal: Deal) !?A {
     const ps = mlx.getShape(ins[0]);
     const ws = mlx.getShape(ins[6]);
     if (ps.len != 4 or ws.len != 3) return null;
@@ -136,7 +139,7 @@ pub fn launch(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, rd: usize, odt: mlx.m
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "OT", odt));
     var all: [9]A = undefined;
     @memcpy(all[0..8], &ins);
-    all[8] = counter;
+    all[8] = try sc.keep(mlx.mlx_array_new_data(&std.mem.zeroes([counter_words]u32), &[_]c_int{@max(counter_min, ws[0] * p.tiles)}, 1, .uint32));
     const iv = mlx.mlx_vector_array_new_data(&all, 9);
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
@@ -149,10 +152,10 @@ pub fn launch(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, rd: usize, odt: mlx.m
 /// The layer's `attnOutRoped` input from the splits: `oa` [R, 8192] in the model's activation dtype, what wo_b reads.
 /// Null (the old path runs) off the GPU, where wo_a is not the release's 8-bit mxfp8 of group 32, or past the rows,
 /// splits or head width `plan` declines.
-pub fn apply(sc: *Scope, m: *const dsv41.Dsv41Model, ly: *const dsv41.Layer, kern: mlx.mlx_fast_metal_kernel, counter: A, inv: A, meta: A, pacc: A, pm: A, pl: A) !?A {
+pub fn apply(sc: *Scope, m: *const dsv41.Dsv41Model, ly: *const dsv41.Layer, kern: mlx.mlx_fast_metal_kernel, inv: A, meta: A, pacc: A, pm: A, pl: A) !?A {
     const wo = &ly.wo_a;
     if (wo.s.ctx == null or wo.qp.mode != .mxfp8 or wo.qp.bits != 8 or wo.qp.group_size != 32) return null;
     const ins: [8]A = .{ pacc, pm, pl, ly.sink, meta, inv, wo.w, wo.s };
-    if (try launch(sc, kern, m.cfg.dsv4_rope_head_dim, m.act, ins, counter, lone)) |y| return y;
-    return launch(sc, kern, m.cfg.dsv4_rope_head_dim, m.act, ins, counter, .{});
+    if (try launch(sc, kern, m.cfg.dsv4_rope_head_dim, m.act, ins, lone)) |y| return y;
+    return launch(sc, kern, m.cfg.dsv4_rope_head_dim, m.act, ins, .{});
 }

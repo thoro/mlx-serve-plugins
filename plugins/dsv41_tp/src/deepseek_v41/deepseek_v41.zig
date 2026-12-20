@@ -653,8 +653,6 @@ pub const Dec = struct {
     wq_b: ?mlx.mlx_fast_metal_kernel = null,
     attn: ?mlx.mlx_fast_metal_kernel = null,
     wo_a: ?mlx.mlx_fast_metal_kernel = null,
-    /// `wo_a`'s arrival counter, zeroed once and shared by every layer's launch.
-    wo_a_counter: A = none,
     ffn_in: ?dkern.ffn_in.Kernels = null,
     moe_fp4: ?dkern.moe_fp4.Kernels = null,
     /// `FFN_PRE_SOURCE`.
@@ -665,7 +663,7 @@ pub const Dec = struct {
     route_one_barrier: ?mlx.mlx_fast_metal_kernel = null,
 
     fn init(gpa: std.mem.Allocator, cfg: *const Config) !Dec {
-        var d: Dec = .{ .in_proj = try dkern.in_proj.Kernels.build(), .idx_score = try dkern.idx_score.build(), .topk = try dkern.topk.Kernels.build(), .wq_b = try dkern.wq_b.build(), .attn = try dkern.attn.build(), .wo_a = try dkern.wo_a.build(), .wo_a_counter = dkern.wo_a.newCounter(), .ffn_in = try dkern.ffn_in.build(), .moe_fp4 = try dkern.moe_fp4.build(cfg.dsv4_swiglu_limit), .ffn_pre = try buildKernel("dsv41tp_dec_ffn_pre", &FFN_PRE_INS, &FFN_PRE_OUTS, FFN_PRE_SOURCE, ""), .attn_fresh = try dkern.attn.buildFresh(), .route_one_barrier = try buildKernel("dsv41tp_route_one_barrier", &.{ "logits", "bias", "scal" }, &.{ "idx", "wts" }, ROUTE_ONE_BARRIER_SOURCE, "") };
+        var d: Dec = .{ .in_proj = try dkern.in_proj.Kernels.build(), .idx_score = try dkern.idx_score.build(), .topk = try dkern.topk.Kernels.build(), .wq_b = try dkern.wq_b.build(), .attn = try dkern.attn.build(), .wo_a = try dkern.wo_a.build(), .ffn_in = try dkern.ffn_in.build(), .moe_fp4 = try dkern.moe_fp4.build(cfg.dsv4_swiglu_limit), .ffn_pre = try buildKernel("dsv41tp_dec_ffn_pre", &FFN_PRE_INS, &FFN_PRE_OUTS, FFN_PRE_SOURCE, ""), .attn_fresh = try dkern.attn.buildFresh(), .route_one_barrier = try buildKernel("dsv41tp_route_one_barrier", &.{ "logits", "bias", "scal" }, &.{ "idx", "wts" }, ROUTE_ONE_BARRIER_SOURCE, "") };
         errdefer d.deinit();
         try dkern.topk.probe(gpa, &d.topk.?, mlx.gpuStream());
         return d;
@@ -680,7 +678,6 @@ pub const Dec = struct {
         inline for (.{ d.wq_b, d.attn, d.wo_a, d.ffn_pre, d.attn_fresh, d.route_one_barrier }) |k| if (k) |kern| {
             _ = mlx.mlx_fast_metal_kernel_free(kern);
         };
-        if (d.wo_a_counter.ctx != null) _ = mlx.mlx_array_free(d.wo_a_counter);
         d.* = .{};
     }
 };
@@ -5046,7 +5043,7 @@ fn blockFused(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: *A, 
     const w = try dkern.wq_b.run(sc, m, kq, ly, li, a.qa, a.kv, a.z, try dkern.wq_b.rowsAt(sc, p0, L)) orelse return null;
     const rows: FusedRows = .{ .q = w.q, .kv = w.kv_row, .comp = a.comp, .iw = a.iw, .iq = w.q_idx };
     const reads = try fusedReads(sc, m, st, li, &rows, p0, sh);
-    const ao = try fusedAttnOut(sc, m, st, li, &rows, p0, reads, m.dec.wo_a_counter);
+    const ao = try fusedAttnOut(sc, m, st, li, &rows, p0, reads);
     return try tpFfn(sc, m, li, x, try tpSum(sc, m, ao), &w.sa, pre);
 }
 
@@ -5103,15 +5100,14 @@ pub fn attnScale(m: *const Dsv41Model) f32 {
 }
 
 /// A state's attention over its window and picked compressed rows, through `attn_out`: this rank's groups of the output,
-/// before the ranks' sum. `counter`: wo_a's arrival counter (`dkern.wo_a.newCounter`), no other launch's that can run beside
-/// this one.
-pub fn fusedAttnOut(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, rows: *const FusedRows, p0: usize, reads: FusedReads, counter: A) !A {
+/// before the ranks' sum.
+pub fn fusedAttnOut(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, rows: *const FusedRows, p0: usize, reads: FusedReads) !A {
     const ly = &m.layers[li];
     const ls = &st.layers[li];
     const scale = attnScale(m);
     const inv = ropeFor(m, li).inv;
     if (m.dec.attn) |ka| if (m.dec.wo_a) |kw| if (try tailPartials(sc, m, ka, rows.q, ls.win, reads.fresh, reads.comp, reads.topk, p0, scale)) |p| {
-        if (try dkern.wo_a.apply(sc, m, ly, kw, counter, inv, try attnMeta(sc, m, rows.q, ls.win, reads.comp, reads.topk, p0), p.acc, p.m, p.l)) |oa| return ly.wo_b.apply(sc, oa);
+        if (try dkern.wo_a.apply(sc, m, ly, kw, inv, try attnMeta(sc, m, rows.q, ls.win, reads.comp, reads.topk, p0), p.acc, p.m, p.l)) |oa| return ly.wo_b.apply(sc, oa);
     };
     var ao: [1]A = undefined;
     try runRegion(sc, m, li, .attn_out, &.{try attnDecode(sc, m, ly, rows.q, ls.win, reads.comp, reads.topk, p0, scale, inv)}, &ao);

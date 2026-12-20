@@ -32,16 +32,12 @@ pub const max_states = @min(dsv41.region_rows, dsv41.tp_moe_cap);
 pub const Kernels = struct {
     /// `dkern.wo_a` with a position a row.
     wo_a: ?mlx.mlx_fast_metal_kernel = null,
-    /// `wo_a`'s arrival counters, one a launch: a layer's launches can run at the same time, and two on one counter would
-    /// each count the other's threadgroups.
-    counters: [max_states]A = @splat(none),
     /// MLX's one-row mxfp8 product over several rows; null where this GPU's words are not MLX's (`twinAgrees`).
     twin: ?dkern.qmv_twin.Twin = null,
 
     pub fn init(gpa: std.mem.Allocator, m: *const Model) !Kernels {
         var k: Kernels = .{ .wo_a = try dkern.wo_a.buildRows() };
         errdefer k.deinit();
-        for (&k.counters) |*c| c.* = dkern.wo_a.newCounter();
         k.twin = try dkern.qmv_twin.Twin.build();
         const on = try twinAgrees(gpa, m, &k.twin.?);
         if (!on) {
@@ -54,9 +50,6 @@ pub const Kernels = struct {
 
     pub fn deinit(k: *Kernels) void {
         if (k.wo_a) |x| _ = mlx.mlx_fast_metal_kernel_free(x);
-        for (k.counters) |c| if (c.ctx != null) {
-            _ = mlx.mlx_array_free(c);
-        };
         if (k.twin) |*t| t.deinit();
         k.* = .{};
     }
@@ -301,7 +294,7 @@ fn fusedAttention(sc: *Scope, m: *Model, b: *Step, li: usize, x: A, sa: *Split) 
     }
     if (try joinedOut(sc, m, b.states, li, rows[0..N], reads[0..N])) |ao| return ao;
     var ys: [max_states]A = undefined;
-    for (ys[0..N], b.states, 0..) |*y, st, k| y.* = try dsv41.fusedAttnOut(sc, m, st, li, &rows[k], st.n, reads[k], m.batch.counters[k]);
+    for (ys[0..N], b.states, 0..) |*y, st, k| y.* = try dsv41.fusedAttnOut(sc, m, st, li, &rows[k], st.n, reads[k]);
     return try sc.concat(ys[0..N], 0);
 }
 
@@ -328,7 +321,7 @@ fn joinedOut(sc: *Scope, m: *const Model, states: []const *State, li: usize, row
             for (parts[lo..hi], xs[0 .. hi - lo]) |p, *o| o.* = @field(p, f);
             j.* = try sc.concat(xs[0 .. hi - lo], 0);
         }
-        oas[n] = try dkern.wo_a.apply(sc, m, ly, kw, m.batch.counters[n], dsv41.ropeFor(m, li).inv, try sc.ints(pos[0 .. hi - lo], &.{ci(hi - lo)}), joined[0], joined[1], joined[2]) orelse return null;
+        oas[n] = try dkern.wo_a.apply(sc, m, ly, kw, dsv41.ropeFor(m, li).inv, try sc.ints(pos[0 .. hi - lo], &.{ci(hi - lo)}), joined[0], joined[1], joined[2]) orelse return null;
         lo = hi;
     }
     return try rowWords(sc, m, &ly.wo_b, try sc.concat(oas[0..n], 0));
