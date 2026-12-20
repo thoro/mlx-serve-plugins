@@ -116,12 +116,12 @@ fn kernel(kind: Kind) !mlx.mlx_fast_metal_kernel {
     const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
     defer _ = mlx.mlx_vector_string_free(ov);
     const name: [*:0]const u8 = switch (kind) {
-        .gate => "dsv41tp_gate_gemm",
+        .gate => "dsv41tp_gate16_gemm",
         .dense => "dsv41tp_dense_gemm",
         .combine => "dsv41tp_combine_epi_gemm",
     };
     const hdr: [*:0]const u8 = switch (kind) {
-        .gate => header.ptr,
+        .gate => gate16_header.ptr,
         .dense, .combine => dense_header.ptr,
     };
     const k = mlx.mlx_fast_metal_kernel_new(name, iv, ov, if (kind == .combine) combine_body.ptr else body.ptr, hdr, true, false);

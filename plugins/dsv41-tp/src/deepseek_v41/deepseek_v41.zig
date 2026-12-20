@@ -45,6 +45,7 @@ const qtail = @import("prompt/q_tail.zig");
 /// the hc_fuse.zig: a wide layer's hc stages with fewer passes over the stream.
 const hcf = @import("prompt/hc_fuse.zig");
 const hc_tiles = @import("prompt/hc_tiles.zig");
+const hc_mix_g = @import("prompt/hc_mix_g.zig");
 const dense_tiles = @import("prompt/dense_tiles.zig");
 /// the wide router's logits as one launch of MLX's fused NAX GEMM body
 /// at this machine's tile.
@@ -2310,8 +2311,14 @@ fn hcMixPlan(m: *const Dsv41Model, x: A, rows: usize, mixes: usize) hc_tiles.Pla
     return if (hc_tiles.Plan.r8.serves(m.hc_tg, rows, dim(x, 1), dim(x, 2), mlx.mlx_array_dtype(x))) .r8 else .off;
 }
 
+/// Whether a wide launch's mixes run by the stock launch's simdgroups (hc_mix_g.zig).
+fn hcMixByG(m: *const Dsv41Model, x: A, hc: *const Hc) bool {
+    return hc_mix_g.serves(m.hc_tg, dim(x, 0), dim(x, 1), dim(x, 2), dim(hc.fn_w, 0), mlx.mlx_array_dtype(x));
+}
+
 /// `hcPreNormWide`'s mix kernel: `x`'s mix logits `[L, mix]` f32, which `hcNorm` turns into the split.
 pub fn hcMixWide(sc: *Scope, m: *const Dsv41Model, x: A, hc: *const Hc, eps: A) !A {
+    if (hcMixByG(m, x, hc)) return hcMixG(sc, m, x, hc, eps);
     const L = dim(x, 0);
     const mix = dim(hc.fn_w, 0);
     const tg = m.hc_tg;
@@ -2341,8 +2348,126 @@ pub fn hcMixWide(sc: *Scope, m: *const Dsv41Model, x: A, hc: *const Hc, eps: A) 
     return sc.res(mlx.mlx_vector_array_get(&z, zv, 0), &z);
 }
 
-/// The split of a wide layer's mixes.
+/// hc_mix_g.zig: `hcMixWide`'s mixes by the stock launch's simdgroups, two launches (the sums by g, then over g).
+fn hcMixG(sc: *Scope, m: *const Dsv41Model, x: A, hc: *const Hc, eps: A) !A {
+    return (try hcMixGWith(sc, m, x, hc, eps, null, false)).z;
+}
+
+/// The attention side's norm `hcMixGWith` runs beside the mixes: `hcMixNormFused`'s collapse with `cpre` normed by `w`
+/// (and `w2`).
+pub const HcGNorm = struct { cpre: A, w: A, w2: ?A };
+const HcGOut = struct { z: A, h: A = none, h2: A = none, sp: ?Split = null };
+
+/// `hcMixGWith`'s first launch: the simdgroup sums `part` [L, mix, TG / 32] and square sums `pss` [L, TG / 32] (and with
+/// `norm` the normed rows `h`, `h2`), in `.z` / `.h` order: part, pss, h, h2.
+pub fn hcMixGParts(sc: *Scope, m: *const Dsv41Model, x: A, fn_w: A, eps: A, norm: ?HcGNorm) ![4]A {
+    const geo: hc_mix_g.Geo = .{};
+    const L = dim(x, 0);
+    const mix = dim(fn_w, 0);
+    const n = dim(fn_w, 1);
+    const tg = m.hc_tg;
+    const g = tg / 32;
+    const threads = hc_mix_g.threads(mix, geo.ms);
+    if (mix % geo.ms != 0 or n != tg * hc_mix_g.ni or (norm != null and !hc_mix_g.normFits(tg, mix, geo.ms))) return error.Dsv41HcMixGeometry;
+    const D = dim(x, 2);
+    const dt = mlx.mlx_array_dtype(x);
+    var pv = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(pv);
+    {
+        const cfg = mlx.mlx_fast_metal_kernel_config_new();
+        defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(mix), ci(g) }, 3, .float32));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(g) }, 2, .float32));
+        if (norm) |nm| {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(D) }, 2, dt));
+            if (nm.w2 != null) try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(D) }, 2, dt)) else try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{1}, 1, dt));
+        }
+        // With the norm a run's rows also take a threadgroup each, after the run's g threadgroups.
+        const across = g + if (norm != null) geo.rt else 0;
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(across * threads), ci((L + geo.rt - 1) / geo.rt), 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, ci(threads), 1, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "TG", ci(tg)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "NI", ci(hc_mix_g.ni)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "MS", ci(geo.ms)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "RT", ci(geo.rt)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "RS", @intFromBool(geo.rs)));
+        if (norm) |nm| {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "WG", ci(threads)));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "D", ci(D)));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "HC", ci(dim(x, 1))));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "H2", @intFromBool(nm.w2 != null)));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
+            const iv = mlx.mlx_vector_array_new_data(&[_]A{ x, fn_w, eps, nm.cpre, nm.w, nm.w2 orelse nm.w }, 6);
+            defer _ = mlx.mlx_vector_array_free(iv);
+            try mlx.check(mlx.mlx_fast_metal_kernel_apply(&pv, try hc_mix_g.partKernel(true), iv, cfg, sc.s));
+        } else {
+            const iv = mlx.mlx_vector_array_new_data(&[_]A{ x, fn_w }, 2);
+            defer _ = mlx.mlx_vector_array_free(iv);
+            try mlx.check(mlx.mlx_fast_metal_kernel_apply(&pv, try hc_mix_g.partKernel(false), iv, cfg, sc.s));
+        }
+    }
+    var outs: [4]A = .{ none, none, none, none };
+    for (outs[0..if (norm != null) 4 else 2], 0..) |*o, i| {
+        o.* = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_vector_array_get(o, pv, i));
+        _ = try sc.keep(o.*);
+    }
+    return outs;
+}
+
+/// `hcMixGWith`'s second launch: the mixes `[L, mix]` from the simdgroup sums (`plant`: a test's control); with `split`
+/// also hc_split's pre, post and comb of them (`hcSplitWide`'s words), else `.sp` unset.
+pub fn hcMixGSum(sc: *Scope, m: *const Dsv41Model, part: A, pss: A, hc: *const Hc, eps: A, split: bool) !struct { z: A, sp: ?Split } {
+    const L = dim(part, 0);
+    const mix = dim(part, 1);
+    const n = dim(hc.fn_w, 1);
+    const nh = m.cfg.dsv4_hc_mult;
+    const tg = m.hc_tg;
+    var zv = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(zv);
+    {
+        const cfg = mlx.mlx_fast_metal_kernel_config_new();
+        defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(mix) }, 2, .float32));
+        if (split) {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(nh) }, 2, .float32));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(nh) }, 2, .float32));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(nh), ci(nh) }, 3, .float32));
+        }
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, 32, ci(L), 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 8, 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "TG", ci(tg)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "N", ci(n)));
+        if (split) {
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "HC", ci(nh)));
+            try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "ITERS", @intCast(m.cfg.dsv4_hc_sinkhorn_iters)));
+        }
+        const iv = mlx.mlx_vector_array_new_data(&[_]A{ part, pss, hc.scale, hc.base, eps }, 5);
+        defer _ = mlx.mlx_vector_array_free(iv);
+        try mlx.check(mlx.mlx_fast_metal_kernel_apply(&zv, try hc_mix_g.sumKernel(split), iv, cfg, sc.s));
+    }
+    var outs: [4]A = .{ none, none, none, none };
+    for (outs[0..if (split) 4 else 1], 0..) |*o, i| {
+        o.* = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_vector_array_get(o, zv, i));
+        _ = try sc.keep(o.*);
+    }
+    return .{ .z = outs[0], .sp = if (split) .{ .pre = outs[1], .post = outs[2], .comb = outs[3] } else null };
+}
+
+/// `split`: the sums' launch also makes hc_split's outputs (`.sp`).
+fn hcMixGWith(sc: *Scope, m: *const Dsv41Model, x: A, hc: *const Hc, eps: A, norm: ?HcGNorm, split: bool) !HcGOut {
+    const outs = try hcMixGParts(sc, m, x, hc.fn_w, eps, norm);
+    const r = try hcMixGSum(sc, m, outs[0], outs[1], hc, eps, split);
+    return .{ .z = r.z, .h = outs[2], .h2 = if (norm != null and norm.?.w2 != null) outs[3] else none, .sp = r.sp };
+}
+
+/// The split of a wide layer's mixes: made in the simdgroup sums' launch where the plan is `.g`, else `hcMixWide`
+/// then `hcSplitWide`.
 fn hcMixSplitWide(sc: *Scope, m: *const Dsv41Model, x: A, hc: *const Hc, eps: A) !Split {
+    if (hcMixByG(m, x, hc)) {
+        return (try hcMixGWith(sc, m, x, hc, eps, null, true)).sp.?;
+    }
     return hcSplitWide(sc, m, try hcMixWide(sc, m, x, hc, eps), eps);
 }
 
@@ -2585,6 +2710,10 @@ pub fn hcMixNormFused(sc: *Scope, m: *const Dsv41Model, x: A, cpre: A, hc: *cons
         if (mix % c == 0) break c;
     } else unreachable;
     const tile = hcMixPlan(m, x, L, mix);
+    if (hcMixByG(m, x, hc)) {
+        const r = try hcMixGWith(sc, m, x, hc, eps, .{ .cpre = cpre, .w = norm_w, .w2 = w2 }, true);
+        return .{ .n = .{ .sp = r.sp.?, .h = r.h }, .h2 = r.h2, .z = r.z };
+    }
     const rows = tile.rows();
     const threads = tile.threads(tg);
     const dt = mlx.mlx_array_dtype(x);

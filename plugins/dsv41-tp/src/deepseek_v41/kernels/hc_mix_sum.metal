@@ -1,7 +1,7 @@
-//! copied_from: mlx-serve src/plugins/deepseek_v41/kernels/hc_mix_sum.metal at 60ae12c3 (imports rewired to the plugin kit).
+//! copied_from: mlx-serve src/plugins/deepseek_v41/kernels/hc_mix_sum.metal at 60ae12c3 (trimmed).
 // hc_mix.metal's last statements over hc_mix_part.metal's simdgroup sums: thread (j, l) adds row l's mix j and square
-// sums over g in order from 0, as the stock threadgroup adds its simdgroups' partials, and writes the mix. A test's
-// planted control (HC_MIX_G_PLANT) adds them from the last g. HC_SPLIT: a row's simdgroup then runs hc_split.metal's
+// sums over g in order from 0, as the stock threadgroup adds its simdgroups' partials, and writes the mix.
+// HC_SPLIT: a row's simdgroup then runs hc_split.metal's
 // statements on the mixes it holds (lane k's mix for the split's `zr[k]`): pre, post and comb as hc_split writes them.
 const int j = thread_position_in_grid.x, l = thread_position_in_grid.y;
 const int MIX = part_shape[1], L = part_shape[0];
@@ -15,11 +15,7 @@ if (j >= MIX || l >= L) return;
 {
 #endif
   float a = 0.0f, b = 0.0f;
-#ifdef HC_MIX_G_PLANT
-  for (int g = G - 1; g >= 0; --g) { a += part[(size_t(l) * MIX + j) * G + g]; b += pss[size_t(l) * G + g]; }
-#else
   for (int g = 0; g < G; ++g) { a += part[(size_t(l) * MIX + j) * G + g]; b += pss[size_t(l) * G + g]; }
-#endif
   const float zv = a * metal::precise::rsqrt(b / float(N) + eps[0]) * scale[j] + base[j];
   z[l * MIX + j] = zv;
 #ifdef HC_SPLIT
