@@ -869,7 +869,7 @@ pub const Prefetch = struct {
     nc: usize,
     stop: std.atomic.Value(bool) = .init(false),
     thread: ?std.Thread = null,
-    /// `false`: a decode prefetch runs as a GCD work item, which signals this semaphore at its end.
+    /// `true`: a decode prefetch runs as a GCD work item, which signals this semaphore at its end.
     gcd_end: ?*anyopaque = null,
     /// A prompt's first grid reads a table whose sampled rows are cached whole on one thread, and once its reads are done
     /// touches its first table's rows through the table's kept mapping (`warmFirstMapping`).
@@ -925,8 +925,19 @@ pub const Prefetch = struct {
             .nc = nc,
             .first_read = prompt and specs[0].at == 0,
         };
+        if (comptime builtin.os.tag.isDarwin()) if (!prompt) if (dispatch_semaphore_create(0)) |sem| {
+            self.gcd_end = sem;
+            dispatch_async_f(dispatch_get_global_queue(qos_user_initiated, 0), self, runItem);
+            return self;
+        };
         self.thread = try std.Thread.spawn(.{}, run, .{self});
         return self;
+    }
+
+    fn runItem(ctx: ?*anyopaque) callconv(.c) void {
+        const self: *Prefetch = @ptrCast(@alignCast(ctx.?));
+        self.run();
+        _ = dispatch_semaphore_signal(self.gcd_end);
     }
 
     fn freeGrid(gpa: std.mem.Allocator, g: Grid) void {
