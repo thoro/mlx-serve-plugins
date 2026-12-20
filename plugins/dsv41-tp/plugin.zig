@@ -465,6 +465,7 @@ test "dsv41-tp: a prompt's first forward fails by name when the ranks hold diffe
 test {
     _ = config;
     _ = @import("src/deepseek_v41/prompt/seq_split.zig");
+    _ = @import("src/deepseek_v41/prompt/chunk_plan.zig");
     _ = @import("src/wide_tail.zig");
     _ = @import("src/deepseek_v41/prompt/hc_tiles.zig");
     _ = @import("src/deepseek_v41/prompt/dense_tiles.zig");

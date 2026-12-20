@@ -37,6 +37,12 @@ pub const wide_half_rows: usize = 4 * moe_rows;
 /// half its rows and the tail rides the rest. A longer one is a chunk of its own.
 pub const ride_rows: usize = 512;
 
+/// The largest half of a chunk of `rows` rows. A chunk of up to 16384 rows keeps halves of at most 8192 rows whatever
+/// `wide` says, so its cut does not depend on the switch.
+pub fn halfMax(rows: usize, wide: bool) usize {
+    return if (wide and rows > 2 * moe_rows) wide_half_rows else moe_rows;
+}
+
 /// `validCut` with halves of up to `half_max` rows.
 pub fn validCutMax(rows: usize, span: usize, cut: usize, half_max: usize) bool {
     if (cut >= rows or cut % span != 0) return false;
@@ -95,6 +101,11 @@ pub const Pieces = struct {
         const a, const b = p.rows(i);
         const first = rank * p.half;
         return .{ @min(first + a / p.span, p.spans), @min(first + b / p.span, p.spans) };
+    }
+
+    /// The piece span `k` of the chunk is in.
+    pub fn pieceOf(p: Pieces, k: usize) usize {
+        return (if (k < p.half) k else k - p.half) / p.run;
     }
 
     /// Whether piece `i` of a chunk of `chunk_rows` rows holds as many spans of rank 1's half as of rank 0's, each of

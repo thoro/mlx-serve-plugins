@@ -1,5 +1,5 @@
 //! Stable counting sort of routed prompt slots and the gate/up and down tiles of the same expert runs.
-//! copied_from: mlx-serve src/plugins/deepseek_v41/prompt/moe_csort.zig at 60ae12c3 (trimmed).
+//! copied_from: mlx-serve src/plugins/deepseek_v41/prompt/moe_csort.zig at 60ae12c3 (imports rewired to the plugin kit).
 const dz = @import("../deepseek_v41.zig");
 const mlx = @import("mlx_serve").mlx;
 const source = @import("../../kernel_text.zig").source;
@@ -8,6 +8,7 @@ const nax = @import("../../gather_qmm_nax.zig");
 const A = mlx.mlx_array;
 const Kernel = mlx.mlx_fast_metal_kernel;
 const block = 256;
+pub const max_experts = 2048;
 pub const scatter_header = "#define kernel kernel, max_total_threads_per_threadgroup(256)\n";
 pub const scatter_source = source("plugins/deepseek_v41/kernels/moe_csort.metal");
 pub const inputs = [_][*:0]const u8{ "ids", "weights", "counts" };
@@ -27,6 +28,13 @@ pub const Sorted = struct {
 pub const Widths = struct {
     gate: c_int,
     down: c_int,
+
+    pub fn forBanks(n: c_int, experts: c_int, hidden: c_int, inter: c_int, paired: bool) Widths {
+        return .{
+            .gate = nax.plan(n, experts, hidden, inter, paired).bm,
+            .down = nax.plan(n, experts, inter, hidden, false).bm,
+        };
+    }
 };
 
 var hist: ?Kernel = null;

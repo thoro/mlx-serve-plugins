@@ -149,6 +149,19 @@ pub fn launch(s: mlx.mlx_stream, a: A, b: A, mma: mlx.mlx_dtype, t: Tile, mnk: [
     return launchWith(s, try kernel(if (mma == .bfloat16) .dense else .gate), &.{ a, b }, mma, t, mnk, null);
 }
 
+/// The bf16 launch of `a` [M, K] by `b` [N, K] whose store then adds, to each output,
+/// the `topk` routed rows of `dn` [M topk, N] that `inv` [M topk] names, as moe_combine.metal adds them to the shared
+/// expert's output (kernels/combine_epi.metal): `[M, N]` bf16, the combine's words.
+pub fn launchCombine(s: mlx.mlx_stream, a: A, b: A, dn: A, inv: A, t: Tile, mnk: [3]u32, topk: u32) !A {
+    return launchWith(s, try kernel(.combine), &.{ a, b, dn, inv }, .bfloat16, t, mnk, topk);
+}
+
+/// The combine launch's tile: MLX's own pick on the Ultra (`steel_matmul_regular_axpby_nax`: 64 x 128 rows by
+/// columns, 128 x 64 where N > M, K step 512). Words do not depend on it.
+pub fn combineTile(m: usize, n: usize) Tile {
+    return if (n > m) .{ .bm = 128, .bn = 64, .bk = 512, .wm = 4, .wn = 2, .swz = 2 } else .{ .bm = 64, .bn = 128, .bk = 512, .wm = 2, .wn = 4, .swz = 0 };
+}
+
 fn launchWith(s: mlx.mlx_stream, kern: mlx.mlx_fast_metal_kernel, ins: []const A, mma: mlx.mlx_dtype, t: Tile, mnk: [3]u32, topk: ?u32) !A {
     const m, const n, const kd = mnk;
     const swz: u32 = @as(u32, 1) << @intCast(t.swz);
