@@ -31,6 +31,8 @@ const glm5 = @import("../glm5_next/expand.zig");
 const mxfp8_qmv = @import("mlx_serve").blocks.qmm.mxfp8_qmv;
 const dkern = @import("decode/decode.zig");
 const batch = @import("batch.zig");
+const dspark = @import("dspark.zig");
+const rounds = @import("mlx_serve").spec.rounds;
 const device = @import("mlx_serve").mlx_device;
 const seq_split = @import("prompt/seq_split.zig");
 const chunk_plan = @import("prompt/chunk_plan.zig");
@@ -72,7 +74,7 @@ const array_util = @import("mlx_serve").mlx_array;
 const A = mlx.mlx_array;
 const S = mlx.mlx_stream;
 const Config = @import("config.zig").Config;
-const Weights = resident.Weights;
+pub const Weights = resident.Weights;
 pub const QuantParams = params.QuantParams;
 const none: A = .{ .ctx = null };
 
@@ -86,7 +88,7 @@ const HC_TG: usize = 1024;
 /// Rows one MoE call handles: a layer's expert banks stream once per call.
 const MOE_ROWS = seq_split.moe_rows;
 /// Window rows kept past the window, so a short step writes its rows before any row another of them reads drops out.
-const RING_SLACK: usize = 16;
+pub const RING_SLACK: usize = 16;
 /// A prompt chunk replays through the decoder (`cedTail`) only when at least this many of its rows skip it.
 const CED_MIN_SKIP: usize = 256;
 
@@ -527,6 +529,8 @@ pub const Dsv41Model = struct {
     dec: Dec = .{},
     /// What a step over several states adds to them (`batch.zig`).
     batch: batch.Kernels = .{},
+    /// The drafter's stages and heads (`dspark.zig`); null where the load does not draft.
+    dspark: ?dspark.Weights = null,
     /// One-token decode's routed-gather input indices (what `gather_qmm` builds
     /// from an arange per call otherwise): gate/up `[1, k]` zeros, down `[1, k]` 0..k-1.
     lhs_gu: A = none,
@@ -566,6 +570,7 @@ pub const Dsv41Model = struct {
         for (self.owned.items) |x| _ = mlx.mlx_array_free(x);
         self.owned.deinit(self.gpa);
         self.gpa.free(self.layers);
+        if (self.dspark) |d| self.gpa.free(d.stages);
         _ = mlx.mlx_fast_metal_kernel_free(self.attn_dec_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(self.attn_split_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(self.attn_merge_kernel);
@@ -605,7 +610,7 @@ pub const Dsv41Model = struct {
         self.gpa.destroy(self);
     }
 
-    fn own(self: *Dsv41Model, x: A) !A {
+    pub fn own(self: *Dsv41Model, x: A) !A {
         self.owned.append(self.gpa, x) catch |e| {
             _ = mlx.mlx_array_free(x);
             return e;
@@ -708,7 +713,7 @@ fn headPart(m: *Dsv41Model, w: *Weights, l: Lin, t: Shard) !HeadPart {
 }
 
 /// Rows `[lo, hi)` of the 2-D `x`, in a buffer of their own, evaluated and owned by `m`.
-fn ownRows(m: *Dsv41Model, x: A, lo: usize, hi: usize) !A {
+pub fn ownRows(m: *Dsv41Model, x: A, lo: usize, hi: usize) !A {
     const sh = mlx.getShape(x);
     const start = [_]c_int{ ci(lo), 0 };
     const stop = [_]c_int{ ci(hi), sh[1] };
@@ -751,7 +756,7 @@ fn cedTail(m: *const Dsv41Model, st: *const State, L: usize, want: Want) ?usize 
 
 const NameBuf = [192]u8;
 
-fn getW(w: *const Weights, comptime fmt: []const u8, args: anytype) !A {
+pub fn getW(w: *const Weights, comptime fmt: []const u8, args: anytype) !A {
     var buf: NameBuf = undefined;
     const name = std.fmt.bufPrint(&buf, fmt, args) catch return error.NameTooLong;
     return w.get(name) orelse {
@@ -760,13 +765,13 @@ fn getW(w: *const Weights, comptime fmt: []const u8, args: anytype) !A {
     };
 }
 
-fn getOpt(w: *const Weights, comptime fmt: []const u8, args: anytype) ?A {
+pub fn getOpt(w: *const Weights, comptime fmt: []const u8, args: anytype) ?A {
     var buf: NameBuf = undefined;
     const name = std.fmt.bufPrint(&buf, fmt, args) catch return null;
     return w.get(name);
 }
 
-fn getLin(w: *const Weights, in_dim: usize, comptime base: []const u8, args: anytype) !Lin {
+pub fn getLin(w: *const Weights, in_dim: usize, comptime base: []const u8, args: anytype) !Lin {
     const wt = try getW(w, base ++ ".weight", args);
     const sc = getOpt(w, base ++ ".scales", args) orelse return .{ .w = wt };
     const bi = getOpt(w, base ++ ".biases", args) orelse none;
@@ -858,7 +863,7 @@ fn ownLead(m: *Dsv41Model, x: A, rows: usize) !A {
 }
 
 /// `x` cast to `dt` and evaluated, owned by the model.
-fn ownCast(m: *Dsv41Model, x: A, dt: mlx.mlx_dtype) !A {
+pub fn ownCast(m: *Dsv41Model, x: A, dt: mlx.mlx_dtype) !A {
     var o = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_astype(&o, x, dt, m.s));
     _ = try m.own(o);
@@ -976,7 +981,7 @@ fn evalOne(x: A) !A {
 }
 
 /// Free `x` wherever it is held: the model's owned list or the weights map.
-fn release(m: *Dsv41Model, w: *Weights, x: A) void {
+pub fn release(m: *Dsv41Model, w: *Weights, x: A) void {
     if (x.ctx == null) return;
     for (m.owned.items, 0..) |o, i| if (o.ctx == x.ctx) {
         _ = mlx.mlx_array_free(m.owned.swapRemove(i));
@@ -1062,9 +1067,11 @@ pub fn loadLayer(m: *Dsv41Model, w: *Weights, comptime pfx: []const u8, li: usiz
     const og = c.dsv4_o_groups;
     const inter = c.moe_intermediate_size;
     const ol = c.dsv4_o_lora_rank;
-    const ratio: u8 = c.dsv4_compress_ratios[li];
-    const is_kv = m.isKvSource(li);
-    const is_ix = m.isIndexSource(li);
+    // A DSpark stage has a window alone and experts of its own count.
+    const stage = comptime std.mem.eql(u8, pfx, "mtp");
+    const ratio: u8 = if (stage) 0 else c.dsv4_compress_ratios[li];
+    const is_kv = !stage and m.isKvSource(li);
+    const is_ix = !stage and m.isIndexSource(li);
     var wo_a = try getLin(w, heads * hd / og, pfx ++ ".{d}.attn.wo_a", .{li});
     if (wo_a.s.ctx == null) if (try exactMxfp8(m.s, wo_a.w)) |pair| {
         // A decode step reads every wo_a: half the bytes, the same values.
@@ -1083,7 +1090,7 @@ pub fn loadLayer(m: *Dsv41Model, w: *Weights, comptime pfx: []const u8, li: usiz
         defer _ = mlx.mlx_array_free(r);
         break :blk try ownCast(m, r, .float32);
     };
-    const n_experts: usize = c.num_experts;
+    const n_experts: usize = if (stage) c.dsv41_dspark_experts else c.num_experts;
     var ly: Layer = .{
         .attn_norm = try ownCast(m, try getW(w, pfx ++ ".{d}.attn_norm.weight", .{li}), m.act),
         .ffn_norm = try ownCast(m, try getW(w, pfx ++ ".{d}.ffn_norm.weight", .{li}), m.act),
@@ -1107,7 +1114,7 @@ pub fn loadLayer(m: *Dsv41Model, w: *Weights, comptime pfx: []const u8, li: usiz
         } else null,
         .gate_w = try getW(w, pfx ++ ".{d}.ffn.gate.weight", .{li}),
         .gate_bias = try ownReshape(m, try ownCast(m, try getW(w, pfx ++ ".{d}.ffn.gate.bias", .{li}), .float32), &.{ 1, ci(n_experts) }),
-        .top_k = c.num_experts_per_tok,
+        .top_k = if (stage) c.dsv41_dspark_top_k else c.num_experts_per_tok,
         .shared = .{
             try getLin(w, d, pfx ++ ".{d}.ffn.shared_experts.w1", .{li}),
             try getLin(w, d, pfx ++ ".{d}.ffn.shared_experts.w3", .{li}),
@@ -1120,11 +1127,12 @@ pub fn loadLayer(m: *Dsv41Model, w: *Weights, comptime pfx: []const u8, li: usiz
         ly.shared[0] = .{ .w = none };
         ly.shared[1] = .{ .w = none };
     }
-    if (try fuseRows(m, w, ly.wq_a, ly.wkv, 0)) |f| {
+    // A stage's `wkv` also runs alone, on the committed rows (`dspark.commitMain`).
+    if (!stage) if (try fuseRows(m, w, ly.wq_a, ly.wkv, 0)) |f| {
         ly.q_kv = f;
         ly.wq_a = .{ .w = none };
         ly.wkv = .{ .w = none };
-    }
+    };
     return ly;
 }
 
@@ -1569,9 +1577,10 @@ pub inline fn clusterHooks() *ClusterHooksState {
 
 /// The pack's tensors as the engine's loader reads a V4.1 pack: the text prefix stripped, a tensor two shards carry
 /// from the shard the index names, the Engram projections kept beside its tables. The plugin serves neither the vision
-/// tower nor the DSpark stages, so neither is read; tensors a rank's pack holds cut keep their part (`tensor_parts`).
-pub fn loadPack(io: std.Io, gpa: std.mem.Allocator, dir: []const u8) !Weights {
-    var w = try weights_load.loadWeightsOpt(io, gpa, dir, .{ .dsv41 = true, .shard_experts = true, .skip = &unserved });
+/// tower, so it is not read, nor the DSpark stages unless `drafts`; tensors a rank's pack holds cut keep their part
+/// (`tensor_parts`).
+pub fn loadPack(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, drafts: bool) !Weights {
+    var w = try weights_load.loadWeightsOpt(io, gpa, dir, .{ .dsv41 = true, .shard_experts = true, .skip = if (drafts) null else &unserved });
     errdefer w.deinit();
     const path = try std.fmt.allocPrintSentinel(gpa, "{s}/engram/engram-residents.safetensors", .{dir}, 0);
     defer gpa.free(path);
@@ -1596,6 +1605,8 @@ pub const InitOpts = struct {
     tp: Shard,
     /// The pack's directory, where the Engram tables are read.
     pack_dir: []const u8,
+    /// Load the DSpark stages where the pack has them; both ranks alike.
+    drafts: bool = false,
 };
 
 pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opts: InitOpts) !*Dsv41Model {
@@ -1656,6 +1667,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         for (m.owned.items) |x| _ = mlx.mlx_array_free(x);
         m.owned.deinit(gpa);
         gpa.free(m.layers);
+        if (m.dspark) |d| gpa.free(d.stages);
         _ = mlx.mlx_fast_metal_kernel_free(m.attn_dec_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(m.attn_split_kernel);
         _ = mlx.mlx_fast_metal_kernel_free(m.attn_merge_kernel);
@@ -1704,6 +1716,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     m.rope_yarn = try buildRope(m, cfg.dsv4_compress_rope_theta, if (cfg.rope_yarn) cfg.yarn_orig_max_pos else 0, cfg.yarn_factor, cfg.yarn_beta_fast, cfg.yarn_beta_slow);
     for (0..n_layers) |li| m.layers[li] = try loadLayer(m, w, "layers", li);
     m.ced_split = cedSplit(cfg);
+    if (opts.drafts) m.dspark = try dspark.load(m, w);
     // The probes below find the threadgroup the GPU grants by letting MLX refuse a bigger one (M1/M2 cap it at
     // 384-896). MLX's default handler exits on that refusal, so the load latches errors itself: the server set it
     // already, but a load from anywhere else (a test fixture, a tool) died at the first refused probe.
@@ -1757,15 +1770,16 @@ fn warmTwin(m: *Dsv41Model) !void {
 fn evalWeights(m: *Dsv41Model) !void {
     var xs: std.ArrayList(A) = .empty;
     defer xs.deinit(m.gpa);
-    for (m.layers) |*ly| {
+    for ([_][]Layer{ m.layers, if (m.dspark) |d| d.stages else &.{} }) |layers| for (layers) |*ly| {
         xs.clearRetainingCapacity();
         try collectArrays(m.gpa, &xs, ly.*);
         try evalAll(xs.items);
         try wireLoaded(m);
-    }
+    };
     xs.clearRetainingCapacity();
     try collectArrays(m.gpa, &xs, .{ m.embed, m.head_part, m.norm });
     for (m.engrams) |e| try collectArrays(m.gpa, &xs, .{ e.wkv, e.qk });
+    if (m.dspark) |d| try collectArrays(m.gpa, &xs, d.heads);
     try evalAll(xs.items);
 }
 
@@ -1882,10 +1896,10 @@ pub fn gatherBilled(config: anytype) bool {
 }
 
 /// What a load holds of the pack: its safetensors bytes less the Engram tables it preads and the tensors it
-/// drops (the vision tower, the DSpark stages, a tensor's copy in a shard the index does not name for it), plus the dense
+/// drops (the vision tower, the DSpark stages without `drafts`, a tensor's copy in a shard the index does not name for it), plus the dense
 /// weights and Engram scales it keeps.
-pub fn residentDiskBytes(gpa: std.mem.Allocator, dir: []const u8, cfg: *const Config, shards: u64) !u64 {
-    var total = shards -| try droppedBytes(gpa, dir);
+pub fn residentDiskBytes(gpa: std.mem.Allocator, dir: []const u8, cfg: *const Config, shards: u64, drafts: bool) !u64 {
+    var total = shards -| try droppedBytes(gpa, dir, drafts);
     var scales: u64 = 0;
     for (cfg.dsv41_engram_layers[0..cfg.dsv41_n_engram_layers], 0..) |l, k| {
         const bytes = try engram.Table.bill(gpa, dir, l, cfg.dsv41_engram_rows[k], cfg.dsv41_engram_head_dim);
@@ -1926,7 +1940,7 @@ fn keepEngramScales(m: *Dsv41Model) void {
     log.info("[dsv41-engram] rank={d} resident_scale_bytes={d} load_ms={d}\n", .{ m.tp.rank, held, crt.monotonicMs() - start });
 }
 
-fn droppedBytes(gpa: std.mem.Allocator, dir_path: []const u8) !u64 {
+fn droppedBytes(gpa: std.mem.Allocator, dir_path: []const u8, drafts: bool) !u64 {
     var arena = std.heap.ArenaAllocator.init(gpa);
     defer arena.deinit();
     const a = arena.allocator();
@@ -1958,7 +1972,7 @@ fn droppedBytes(gpa: std.mem.Allocator, dir_path: []const u8) !u64 {
             const bare = if (std.mem.startsWith(u8, key, weights_load.dsv41_text_prefix)) key[weights_load.dsv41_text_prefix.len..] else key;
             const owner = wm.object.get(key);
             const foreign = owner != null and owner.? == .string and !std.mem.eql(u8, owner.?.string, name);
-            if (!foreign and !weights_load.dsv41VisionKey(bare) and !std.mem.startsWith(u8, bare, "mtp.")) continue;
+            if (!foreign and !weights_load.dsv41VisionKey(bare) and (drafts or !std.mem.startsWith(u8, bare, "mtp."))) continue;
             const off = (if (e.value_ptr.* == .object) e.value_ptr.object.get("data_offsets") else null) orelse continue;
             if (off != .array or off.array.items.len != 2 or off.array.items[0] != .integer or off.array.items[1] != .integer) continue;
             // The bill is the whole model's: a tensor cut on disk counts at its whole size.
@@ -2038,7 +2052,7 @@ pub const Rows = struct {
         if (self.buf.ctx != null) _ = mlx.mlx_array_free(self.buf);
     }
 
-    fn append(self: *Rows, x: A, s: S) !void {
+    pub fn append(self: *Rows, x: A, s: S) !void {
         const n = dim(x, 0);
         if (n == 0) return;
         const end = try std.math.add(usize, self.used, n);
@@ -2119,7 +2133,7 @@ pub const Ring = struct {
     }
 
     /// Rows for positions [lo, hi) in order; `hi - lo <= cap`.
-    fn read(self: *const Ring, sc: *Scope, lo: usize, hi: usize) !A {
+    pub fn read(self: *const Ring, sc: *Scope, lo: usize, hi: usize) !A {
         std.debug.assert(hi - lo <= self.cap);
         var idx: [512]i32 = undefined;
         for (lo..hi, 0..) |p, k| idx[k] = @intCast(p % self.cap);
@@ -2182,6 +2196,32 @@ pub const IdxShare = struct {
     }
 };
 
+/// A verify whose verdict is out (`batch.verify`, until `settle`): what a rewind to fewer rows needs.
+pub const Verify = struct {
+    /// The state's end before the verify, and its rows.
+    n0: usize,
+    rows: usize,
+    /// Each layer's open pooling group before each row: kv and gate at `[(layer * rows + row) * 2]`.
+    pend: []A,
+    /// The rows' main rows (`dspark.commitMain`), `[rows, targets * dim]`.
+    main: A = none,
+
+    fn deinit(v: *Verify, gpa: std.mem.Allocator) void {
+        for (v.pend) |x| if (x.ctx != null) {
+            _ = mlx.mlx_array_free(x);
+        };
+        gpa.free(v.pend);
+        hold(&v.main, none);
+    }
+
+    /// Row `k` is about to enter layer `li`'s state `ls`.
+    pub fn mark(v: *Verify, li: usize, k: usize, ls: *const LState) void {
+        const at = (li * v.rows + k) * 2;
+        hold(&v.pend[at], ls.pend_kv);
+        hold(&v.pend[at + 1], ls.pend_gate);
+    }
+};
+
 pub const State = struct {
     gpa: std.mem.Allocator,
     n: usize = 0,
@@ -2193,9 +2233,17 @@ pub const State = struct {
     decoder_stale: bool = false,
     /// The request's prompt and its next chunk's Engram rows read ahead (`armPrompt`).
     armed: ?Armed = null,
+    /// DSpark: each stage's window rows of the committed positions; empty where the load does not draft, or no longer for
+    /// this request (`stopDrafting`).
+    ds: []Ring = &.{},
+    /// How often this request kept drafts of each confidence.
+    calib: rounds.Calibration = .{ .head = true },
+    verify: ?Verify = null,
 
     pub fn deinit(self: *State) void {
         self.disarm();
+        if (self.verify) |*v| v.deinit(self.gpa);
+        self.stopDrafting();
         for (self.layers) |*l| l.deinit();
         self.gpa.free(self.layers);
         self.hist.deinit(self.gpa);
@@ -2205,6 +2253,44 @@ pub const State = struct {
         if (self.armed) |*a| a.deinit(self.gpa);
         self.armed = null;
     }
+
+    /// Lets the drafter's windows go: the request decodes on without drafts, and no later step fills them.
+    pub fn stopDrafting(self: *State) void {
+        for (self.ds) |*r| r.deinit();
+        self.gpa.free(self.ds);
+        self.ds = &.{};
+    }
+
+    /// Ends the open verify with its first `keep` rows committed: the state is the one `keep` one-row steps leave. The
+    /// window slots the others wrote lie past the end, where the ring's slack keeps them out of every later window.
+    pub fn settle(self: *State, m: *Dsv41Model, keep: usize) !void {
+        var v = self.verify.?;
+        self.verify = null;
+        defer v.deinit(self.gpa);
+        std.debug.assert(keep <= v.rows);
+        const end = v.n0 + keep;
+        if (keep < v.rows) for (self.layers, 0..) |*ls, li| {
+            if (ls.comp) |*r| r.used = end / m.ratio(li);
+            if (ls.idx_k) |*r| r.used = end / m.ratio(li);
+            const at = (li * v.rows + keep) * 2;
+            hold(&ls.pend_kv, v.pend[at]);
+            hold(&ls.pend_gate, v.pend[at + 1]);
+        };
+        self.n = end;
+        self.hist.shrinkRetainingCapacity(@min(self.hist.items.len, end));
+        if (v.main.ctx == null) return;
+        var sc = Scope.init(self.gpa, m.s);
+        defer sc.deinit();
+        for (0..keep) |k| try dspark.commitMain(&sc, m, self, try sc.slice(v.main, 0, k, k + 1), v.n0 + k);
+        try self.evalDrafter();
+    }
+
+    /// Hands the drafter's windows to the GPU.
+    pub fn evalDrafter(self: *const State) !void {
+        var xs: [dspark.max_stages]A = undefined;
+        for (self.ds, xs[0..self.ds.len]) |r, *x| x.* = r.buf;
+        if (self.ds.len > 0) try asyncEvalAll(xs[0..self.ds.len]);
+    }
 };
 
 fn arrayBytes(a: A) u64 {
@@ -2213,7 +2299,7 @@ fn arrayBytes(a: A) u64 {
 }
 
 /// The decode state's resident bytes: every layer's window ring, compressed and indexer rows (their
-/// capacity, as allocated) and open pooling group. It lives outside the KVCache.
+/// capacity, as allocated) and open pooling group, and the drafter's windows. It lives outside the KVCache.
 pub fn stateBytes(st: *const State) u64 {
     var bytes: u64 = 0;
     for (st.layers) |*l| {
@@ -2221,6 +2307,7 @@ pub fn stateBytes(st: *const State) u64 {
         if (l.comp) |r| bytes += arrayBytes(r.buf);
         if (l.idx_k) |r| bytes += arrayBytes(r.buf);
     }
+    for (st.ds) |r| bytes += arrayBytes(r.buf);
     return bytes;
 }
 
@@ -2239,7 +2326,13 @@ pub fn initState(m: *const Dsv41Model, gpa: std.mem.Allocator) !State {
         if (m.isKvSource(li)) l.comp = .{ .width = hd, .dtype = m.act };
         if (m.isOwner(li)) l.idx_k = .{ .width = m.cfg.dsv4_index_head_dim, .dtype = m.act };
     }
-    return .{ .gpa = gpa, .layers = layers };
+    const ds = try gpa.alloc(Ring, if (m.dspark) |d| d.stages.len else 0);
+    errdefer gpa.free(ds);
+    for (ds, 0..) |*r, k| r.* = Ring.init(cap, hd, m.act, m.s) catch |e| {
+        for (ds[0..k]) |*q| q.deinit();
+        return e;
+    };
+    return .{ .gpa = gpa, .layers = layers, .ds = ds };
 }
 
 // ── numerics ──────────────────────────────────────────────────────────────
@@ -4670,12 +4763,9 @@ pub fn shared(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !A {
     return ly.shared[2].apply(sc, try sc.astype(sh, m.act));
 }
 
-pub fn moe(sc: *Scope, m: *const Dsv41Model, li: usize, x: A) !A {
-    const ly = &m.layers[li];
+pub fn moe(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !A {
     const r = try route(sc, m, ly, x);
-    const y = try moePartial(sc, m, ly, x, r.idx, r.wts);
-    const summed = if (li < m.n_layers) try tpSum(sc, m, y) else try sc.astype(y, m.act);
-    return summed;
+    return tpSum(sc, m, try moePartial(sc, m, ly, x, r.idx, r.wts));
 }
 
 /// The most rows a rank's fused mxfp4 MoE takes (`moeFused`).
@@ -5035,7 +5125,7 @@ pub fn block(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: *A, p
     }
     const mid = try blockAttn(sc, m, st, li, x, pre.*, p0, sh);
     // the replaying chunk's last decoder layer routes its last row only.
-    const y = try moe(sc, m, li, mid.h);
+    const y = try moe(sc, m, &m.layers[li], mid.h);
     pre.* = mid.sf.pre;
     const out = try hcExpand(sc, mid.x1, y, &mid.sf);
     return out;
@@ -5525,6 +5615,15 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const 
     defer replay_in.deinit();
     if (tail != null or want == .encode) sp.ced = &ced_rows;
     if (tail != null) sp.replay = &replay_in;
+    // The drafter's main rows of the spans that run the decoder, where every target layer is (`cedSplit`).
+    const targets: usize = if (st.ds.len > 0) m.dspark.?.targets.len else 0;
+    const main = try gpa.alloc(A, targets * if (tail != null) n_tail else if (want == .encode) 0 else n_spans);
+    defer {
+        for (main) |*x| hold(x, none);
+        gpa.free(main);
+    }
+    @memset(main, none);
+    if (tail == null) sp.main = main;
     try runLayers(m, gpa, st, &sp, held, 0, enc_hi);
     if (want == .encode) {
         try cedCompressFrom(m, gpa, st, &sp, enc_hi, ced_rows);
@@ -5540,6 +5639,7 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const 
         var tsp = spansOf(held[n_spans * 4 ..], n_tail, span, tl, p0 + L - tl);
         tsp.whole = held[held.len - 2 ..][0..2];
         tsp.floor = tsp.p0;
+        tsp.main = main;
         try cedReplayIn(m, gpa, st, &sp, &tsp, enc_hi, ced_rows, &replay_in);
         try runLayers(m, gpa, st, &tsp, held, enc_hi, m.n_layers);
         sp = tsp;
@@ -5549,6 +5649,12 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const 
 
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
+    if (main.len > 0) {
+        const rows = try gpa.alloc(A, sp.xs.len);
+        defer gpa.free(rows);
+        for (rows, 0..) |*x, k| x.* = try sc.concat(main[k * targets ..][0..targets], -1);
+        try dspark.commitMain(&sc, m, st, try sc.concat(rows, 0), sp.p0);
+    }
     // The final collapse uses the last layer's FFN mix.
     var h: A = undefined;
     if (want == .last) {
@@ -5566,6 +5672,7 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const 
     defer ev.deinit(gpa);
     try ev.append(gpa, logits);
     for (st.layers) |*ls| try appendLayerState(gpa, &ev, ls);
+    for (st.ds) |ring| try ev.append(gpa, ring.buf);
     try asyncEvalAll(ev.items);
     return sc.out(logits);
 }
@@ -5808,6 +5915,11 @@ const HalfUnder = struct {
     }
 };
 
+/// Whether `sp`'s pass takes the drafter's main rows off the streams entering layer `li`.
+fn targetOf(m: *const Dsv41Model, sp: *const Spans, li: usize) bool {
+    return sp.main.len > 0 and m.dspark.?.target(li) != null;
+}
+
 fn wideStream(sc: *Scope, m: *Dsv41Model, sp: *const Spans, li: usize, seq: ?seq_split.Rows) !struct { x: A, pres: A } {
     const gpa = sc.a;
     const n_spans = sp.xs.len;
@@ -5815,9 +5927,11 @@ fn wideStream(sc: *Scope, m: *Dsv41Model, sp: *const Spans, li: usize, seq: ?seq
     defer gpa.free(parts);
     const first = if (seq) |r| r.start / sp.span else 0;
     const end = if (seq) |r| (r.end + sp.span - 1) / sp.span else n_spans;
-    const inputs = parts[first..end];
-    const input_first: usize = first;
-    if (seq != null) {
+    // A target layer's main rows come off every span, which the layer before gathered (`seqFinish`).
+    const target = targetOf(m, sp, li);
+    const inputs = if (target) parts else parts[first..end];
+    const input_first: usize = if (target) 0 else first;
+    if (seq != null and !target) {
         var es = Scope.init(gpa, m.s);
         defer es.deinit();
         if (try ownedEngram(&es, m, sp, li, seq.?, inputs)) |x| {
@@ -6082,7 +6196,7 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
     if (seq) |r| {
         const routed_in = try seqRoutes(&sc, m, sp, li, r, x, y, &pa.sp);
         const mo = try seqExperts(&sc, m, sp, li, r, routed_in.in);
-        try seqFinish(&sc, sp, r, routed_in.pf, mo, !next_wide);
+        try seqFinish(&sc, sp, r, routed_in.pf, mo, !next_wide or targetOf(m, sp, li + 1));
         tkeep.layerEnd(&.{ pj.q, pa.h, pj.qt }, next_wide);
         return;
     }
@@ -6102,7 +6216,7 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
         const hg = try gsc.slice(pf.h, 0, lo, hi);
         const sf: Split = .{ .pre = try gsc.slice(pf.sp.pre, 0, lo, hi), .post = try gsc.slice(pf.sp.post, 0, lo, hi), .comb = try gsc.slice(pf.sp.comb, 0, lo, hi) };
         const x1g = try gsc.slice(pf.x1, 0, lo, hi);
-        const xg = try hcExpand(&gsc, x1g, try moe(&gsc, m, li, hg), &sf);
+        const xg = try hcExpand(&gsc, x1g, try moe(&gsc, m, ly, hg), &sf);
         for (k0..k1) |k| {
             const a, const b = sp.bounds(k);
             hold(&sp.xs[k], try gsc.slice(xg, 0, a - lo, b - lo));
@@ -6543,6 +6657,8 @@ pub const Spans = struct {
     /// A replaying chunk, with `ced`: where its halves put the rows the decoder replays
     /// (`replayRows`), gathered with CED's rows in place of the whole stream.
     replay: ?*ReplayIn = null,
+    /// The drafter's main row of each span at each target layer, `[span * targets + target]`; empty: none is taken.
+    main: []A = &.{},
 
     pub fn sendEngram(sp: *const Spans, li: usize) !void {
         const f = sp.flight orelse return;
@@ -6704,7 +6820,7 @@ pub fn prefetchedEngram(sc: *Scope, sp: *const Spans, e: *const EngramLayer, ek:
     return sc.keep(try e.table.dequant(raw, (hi - lo) * sp.ncols, sc.s));
 }
 
-/// Span `k`'s stream entering layer `li`, its Engram write in it.
+/// Span `k`'s stream entering layer `li`, its Engram write in it; the drafter's main row taken off it at a target.
 pub fn spanIn(sc: *Scope, m: *Dsv41Model, gpa: std.mem.Allocator, sp: *const Spans, li: usize, k: usize) !A {
     const lo, const hi = sp.bounds(k);
     var x = sp.xs[k];
@@ -6720,6 +6836,7 @@ pub fn spanIn(sc: *Scope, m: *Dsv41Model, gpa: std.mem.Allocator, sp: *const Spa
         const er = try sc.reshape(rows, &.{ ci(hi - lo), -1 });
         x = try engramApply(sc, m, e, x, er);
     }
+    if (sp.main.len > 0) if (m.dspark.?.target(li)) |t| hold(&sp.main[k * m.dspark.?.targets.len + t], try dspark.mainRow(sc, m, x));
     return x;
 }
 

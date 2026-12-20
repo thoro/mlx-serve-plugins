@@ -1,0 +1,220 @@
+//! DSpark: DeepSeek-V4.1's own drafter. From the last committed token it drafts a block of tokens at once: the token and
+//! noise through a few small stages over a window of the trunk's committed rows, the trunk's head, then a Markov table that
+//! picks the ids one after the other, and a confidence for each. The trunk verifies the block (`batch.verify`), so a draft
+//! never changes a token, only how many a round commits.
+//!
+//! Each rank holds its slice of the stages as it does of the trunk's layers, its rows of the head and of the Markov head, and
+//! drafts. Ids and confidences are read off one gather a position, so both ranks hold the same block.
+//! copied_from: mlx-serve src/plugins/deepseek_v41/deepseek_v41.zig at 60ae12c3 (`draftBatchedUnder` of one state).
+
+const std = @import("std");
+const kit = @import("mlx_serve");
+const mlx = kit.mlx;
+const log = kit.log;
+const dsv41 = @import("deepseek_v41.zig");
+const round = @import("round.zig");
+
+const A = mlx.mlx_array;
+const none: A = .{ .ctx = null };
+const Model = dsv41.Dsv41Model;
+const Scope = dsv41.Scope;
+const State = dsv41.State;
+const Layer = dsv41.Layer;
+
+pub const max_stages = 8;
+
+comptime {
+    std.debug.assert(round.max_drafts < dsv41.RING_SLACK);
+}
+
+pub const Weights = struct {
+    stages: []Layer,
+    /// The trunk layers whose entering streams the drafter reads.
+    targets: []const u8,
+    /// Tokens a block drafts.
+    block: usize,
+    heads: Heads,
+
+    pub fn target(d: *const Weights, li: usize) ?usize {
+        return for (d.targets, 0..) |t, k| {
+            if (t == li) break k;
+        } else null;
+    }
+};
+
+const Heads = struct {
+    main_proj: dsv41.Lin,
+    main_norm: A,
+    /// The last stage's.
+    norm: A,
+    /// The bigram table `[vocab, rank]` and this rank's rows of its head.
+    embed: A,
+    head: A,
+    /// f32 `[1, dim + rank]`.
+    conf: A,
+};
+
+/// The pack's stages and heads; null for a pack without them. Runs after the trunk's layers and head have loaded.
+pub fn load(m: *Model, w: *dsv41.Weights) !?Weights {
+    const c = &m.cfg;
+    const n = c.dsparkStages();
+    const targets = c.dsv4_n_dspark_target_layers;
+    if (n == 0 or dsv41.getOpt(w, "mtp.0.main_proj.weight", .{}) == null) {
+        log.warn("[dsv41_tp] the pack has no DSpark stages: no drafts\n", .{});
+        return null;
+    }
+    const block: usize = c.dsv4_dspark_block_size;
+    if (n > max_stages or targets == 0 or block > round.max_drafts) return error.Dsv41DsparkShape;
+    const stages = try m.gpa.alloc(Layer, n);
+    errdefer m.gpa.free(stages);
+    for (stages, 0..) |*ly, si| ly.* = try dsv41.loadLayer(m, w, "mtp", si);
+    const last = n - 1;
+    const rank = c.dsv4_dspark_markov_rank;
+    const whole = try dense(m, w, rank, "mtp.{d}.markov_head.", .{ "markov_w2", "head" }, last, m.act);
+    const head = try dsv41.ownRows(m, whole, m.head_part.lo, m.head_part.hi);
+    dsv41.release(m, w, whole);
+    log.info("[dsv41_tp] DSpark: {d} stages draft {d} tokens a round, split over the ranks\n", .{ n, block });
+    return .{
+        .stages = stages,
+        .targets = m.cfg.dsv4_dspark_target_layers[0..targets],
+        .block = block,
+        .heads = .{
+            .main_proj = try dsv41.getLin(w, c.hidden_size * targets, "mtp.0.main_proj", .{}),
+            .main_norm = try dsv41.ownCast(m, try dsv41.getW(w, "mtp.0.main_norm.weight", .{}), m.act),
+            .norm = try dsv41.ownCast(m, try dsv41.getW(w, "mtp.{d}.norm.weight", .{last}), m.act),
+            .embed = try dense(m, w, rank, "mtp.{d}.markov_head.", .{ "markov_w1", "embed" }, last, m.act),
+            .head = head,
+            .conf = try dense(m, w, c.hidden_size + rank, "mtp.{d}.confidence_head.", .{"proj"}, last, .float32),
+        },
+    };
+}
+
+/// A weight read dense, in `dt`, the pack's own released, under the first of `names` the pack has (the release's, then a converter's).
+fn dense(m: *Model, w: *dsv41.Weights, in_dim: usize, comptime pfx: []const u8, comptime names: anytype, last: usize, dt: mlx.mlx_dtype) !A {
+    inline for (names) |name| if (dsv41.getOpt(w, pfx ++ name ++ ".weight", .{last}) != null) {
+        const l = try dsv41.getLin(w, in_dim, pfx ++ name, .{last});
+        defer for ([_]A{ l.w, l.s, l.b }) |x| if (x.ctx != null) dsv41.release(m, w, x);
+        if (l.s.ctx == null) return dsv41.ownCast(m, l.w, dt);
+        var o = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_dequantize(&o, l.w, l.s, l.b, mlx.mlx_optional_int.some(@intCast(l.qp.group_size)), mlx.mlx_optional_int.some(@intCast(l.qp.bits)), l.qp.mode.cstr(), none, .{ .value = dt, .has_value = true }, m.s));
+        _ = try m.own(o);
+        try mlx.check(mlx.mlx_array_eval(o));
+        return o;
+    };
+    log.err("[dsv41_tp] missing the drafter's " ++ pfx ++ names[0] ++ "\n", .{last});
+    return error.MissingWeight;
+}
+
+fn dim(x: A, axis: usize) usize {
+    return @intCast(mlx.getShape(x)[axis]);
+}
+
+fn ci(v: usize) c_int {
+    return @intCast(v);
+}
+
+/// What a target layer gives the drafter of the stream `x` `[L, hc, dim]` entering it: its copies' mean.
+pub fn mainRow(sc: *Scope, m: *const Model, x: A) !A {
+    var o = mlx.mlx_array_new();
+    return sc.astype(try sc.res(mlx.mlx_mean_axis(&o, try sc.astype(x, .float32), 1, false, sc.s), &o), m.act);
+}
+
+/// Each stage's window rows of the committed positions [p0, p0 + n), from their main rows `[n, targets * dim]`.
+pub fn commitMain(sc: *Scope, m: *Model, st: *State, main: A, p0: usize) !void {
+    const d = &m.dspark.?;
+    const x = try sc.rms(try d.heads.main_proj.apply(sc, main), d.heads.main_norm, m.cfg.rms_norm_eps);
+    for (st.ds, d.stages) |*ring, *ly| {
+        const kv = try dsv41.kvRow(sc, m, ly, m.rope_plain.fwd, try ly.wkv.apply(sc, x), try sc.i(ci(p0)));
+        try ring.write(kv, p0, sc.s);
+    }
+}
+
+/// A block drafted after `t1`, the token `st` does not hold yet, with the drafter's confidence in each id.
+pub fn draft(m: *Model, gpa: std.mem.Allocator, st: *State, t1: u32) !round.Block {
+    if (st.decoder_stale) return error.Dsv41DecodeOnStaleState;
+    const d = &m.dspark.?;
+    const c = &m.cfg;
+    const B = d.block;
+    var sc = Scope.init(gpa, m.s);
+    defer sc.deinit();
+    var ids: [round.max_drafts]i32 = @splat(@intCast(c.dsv4_dspark_noise_token_id));
+    ids[0] = @intCast(t1);
+    const emb = try m.embed.rows(&sc, try sc.ints(ids[0..B], &.{ci(B)}), m.act);
+    var x = try sc.broadcast(try sc.expand(emb, 1), &.{ ci(B), ci(c.dsv4_hc_mult), ci(c.hidden_size) });
+    var pre = try dsv41.onehotPre(&sc, m, B);
+    for (d.stages, st.ds) |*ly, *ring| {
+        x = try stage(&sc, m, ly, ring, st.n, x, &pre);
+        // Each stage runs while the next is built, as a step's layers do.
+        try dsv41.asyncEvalAll(&.{ x, pre });
+    }
+    const picked = try pickIds(&sc, m, try dsv41.hcCollapse(&sc, x, pre), try sc.ints(ids[0..1], &.{1}));
+    try dsv41.evalAll(&.{picked});
+    const rows = (mlx.mlx_array_data_float32(picked) orelse return error.NoData)[0 .. 2 * B];
+    var out: round.Block = .{ .n = @intCast(B) };
+    for (out.ids[0..B], out.sure[0..B], 0..) |*id, *sure, k| {
+        id.* = @intFromFloat(rows[2 * k]);
+        sure.* = round.sigmoid(rows[2 * k + 1]);
+    }
+    return out;
+}
+
+/// A stage over the block's rows at [n, n + B): a layer of the trunk whose attention sees the window of committed rows and
+/// the whole block.
+fn stage(sc: *Scope, m: *Model, ly: *const Layer, ring: *const dsv41.Ring, n: usize, x: A, pre: *A) !A {
+    const pa = try dsv41.hcPreNorm(sc, m, x, pre.*, &ly.hc_attn, ly.attn_norm);
+    const pos = try sc.i(ci(n));
+    const pj = try dsv41.ropeProj(sc, m, ly, m.rope_plain.fwd, try dsv41.qkvRows(sc, m, ly, pa.h), pos);
+    const seen = try ring.read(sc, n - @min(n, m.cfg.sliding_window), n);
+    const keys = try sc.astype(try sc.concat(&.{ seen, pj.kv }, 0), .float32);
+    const logits = try sc.mul(try sc.matmul(try sc.astype(pj.q, .float32), try sc.t2(keys)), try sc.f(dsv41.attnScale(m)));
+    const top = try sc.op2(mlx.mlx_maximum, try sc.max(logits, -1, true), ly.sink);
+    const p = try sc.op1(mlx.mlx_exp, try sc.sub(logits, top));
+    const total = try sc.add(try sc.sum(p, -1, true), try sc.op1(mlx.mlx_exp, try sc.sub(ly.sink, top)));
+    const heads = try sc.astype(try sc.div(try sc.matmul(p, keys), total), m.act);
+    const y = try dsv41.tpSum(sc, m, try dsv41.attnOut(sc, m, ly, m.rope_plain.inv, heads, pos));
+    const pf = try dsv41.hcExpandPreNorm(sc, m, x, y, &pa.sp, pa.sp.pre, &ly.hc_ffn, ly.ffn_norm);
+    pre.* = pf.sp.pre;
+    return dsv41.hcExpand(sc, pf.x1, try dsv41.moe(sc, m, ly, pf.h), &pf.sp);
+}
+
+/// The block's ids and confidence logits `[B, 2]` f32 from its last hidden rows `h`, each id picked under the Markov row of
+/// the one before it, `cur` the first one's. Every position gathers each rank's best logit, its id and the rank's
+/// confidence: the first rank of the largest logit gives the id, as the whole row's argmax would, and rank 0 the confidence.
+fn pickIds(sc: *Scope, m: *Model, h: A, t1: A) !A {
+    const hd = &m.dspark.?.heads;
+    const part = &m.head_part;
+    const gather = dsv41.clusterHooks().tp_gather orelse return error.DsvTpNotJoined;
+    const logits = try sc.astype(try part.lin.apply(sc, try sc.rms(h, hd.norm, m.cfg.rms_norm_eps)), .float32);
+    const hidden = try sc.astype(h, .float32);
+    var cur = t1;
+    var out: [round.max_drafts]A = undefined;
+    for (out[0..dim(h, 0)], 0..) |*o, k| {
+        const e = try sc.take(hd.embed, cur, 0);
+        const bias = try sc.astype(try sc.matmul(e, try sc.t2(hd.head)), .float32);
+        const row = try sc.add(try sc.slice(logits, 0, k, k + 1), bias);
+        const id = try sc.add(try sc.astype(try argmax(sc, row), .float32), try sc.f(@floatFromInt(part.lo)));
+        const conf = try sc.matmul(try sc.concat(&.{ try sc.slice(hidden, 0, k, k + 1), try sc.astype(e, .float32) }, -1), try sc.t2(hd.conf));
+        const mine = try sc.concat(&.{ try sc.max(row, -1, true), try sc.reshape(id, &.{ 1, 1 }), conf }, -1);
+        const all = try sc.reshape(try sc.keep(try gather(mine)), &.{ ci(part.size), 3 });
+        const best = try argmax(sc, try sc.reshape(try sc.slice(all, 1, 0, 1), &.{ 1, ci(part.size) }));
+        const picked = try sc.take(try sc.slice(all, 1, 1, 2), best, 0);
+        o.* = try sc.concat(&.{ picked, try sc.slice(try sc.slice(all, 0, 0, 1), 1, 2, 3) }, -1);
+        cur = try sc.astype(try sc.reshape(picked, &.{1}), .int32);
+    }
+    return sc.concat(out[0..dim(h, 0)], 0);
+}
+
+fn argmax(sc: *Scope, x: A) !A {
+    var o = mlx.mlx_array_new();
+    return sc.res(mlx.mlx_argmax_axis(&o, x, -1, false, sc.s), &o);
+}
+
+/// The trunk's own pick of each row of `logits` `[rows, vocab]`, never an id `mask` (empty: none) suppresses.
+pub fn greedy(gpa: std.mem.Allocator, m: *const Model, logits: A, mask: A, out: []i32) !void {
+    var sc = Scope.init(gpa, m.s);
+    defer sc.deinit();
+    const kept = if (mask.ctx == null) logits else try sc.where(mask, try sc.f(-std.math.inf(f32)), logits);
+    const ids = try sc.astype(try argmax(&sc, kept), .int32);
+    try dsv41.evalAll(&.{ids});
+    @memcpy(out, (mlx.mlx_array_data_int32(ids) orelse return error.NoData)[0..out.len]);
+}

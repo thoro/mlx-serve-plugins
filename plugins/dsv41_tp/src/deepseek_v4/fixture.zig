@@ -197,8 +197,8 @@ fn compressor(p: *Pack, pfx: []const u8, comptime sub: []const u8, width: u64, h
     try p.norm(try std.fmt.bufPrint(&buf, "{s}." ++ sub ++ ".norm.weight", .{pfx}), head);
 }
 
-/// The DSpark release's descriptor on the miniature: two stages drafting blocks of three from layers 2 and 3.
-const ds_targets = [_]u8{ 2, 3 };
+/// The DSpark release's descriptor on the miniature: two stages drafting blocks of three from the last two layers.
+const ds_targets = [_]u8{ 6, 7 };
 const ds_rank = 16;
 
 // ── DeepSeek-V4.1: tests/dump_dsv41_fixtures.py's pipe layout, without Engram; DSpark stages on request ──
@@ -226,7 +226,19 @@ pub fn v41Weights(a: std.mem.Allocator, seed: u64) ![]u8 {
 const v41_d = 128;
 const v41_vocab = 320;
 
-/// The V4.1 pipe layout with `stages` DSpark stages (`v41_dspark_keys`): stage layers and the drafter's head.
+/// `v41_config` of a pack with two DSpark stages.
+pub const v41_dspark_config = dsparkConfig(v41_config, "0, 0, 2, 2, 2, 1, 1, 1", "6, 7", 8, 3);
+
+/// `config` with two stages' ratios and descriptor added.
+fn dsparkConfig(comptime config: []const u8, comptime compress: []const u8, comptime targets: []const u8, comptime experts: u32, comptime top_k: u32) []const u8 {
+    const was = "\"compress_ratios\": [" ++ compress ++ "]";
+    const i = std.mem.indexOf(u8, config, was).?;
+    return config[0..i] ++ "\"compress_ratios\": [" ++ compress ++ ", 0, 0], \"num_nextn_predict_layers\": 2, \"dspark_block_size\": 3, " ++
+        std.fmt.comptimePrint("\"dspark_noise_token_id\": 95, \"dspark_target_layer_ids\": [{s}], \"dspark_markov_rank\": {d}, \"dspark_n_routed_experts\": {d}, \"dspark_num_experts_per_tok\": {d}", .{ targets, ds_rank, experts, top_k }) ++
+        config[i + was.len ..];
+}
+
+/// The V4.1 pipe layout with `stages` DSpark stages: stage layers and the drafter's head.
 pub fn v41WeightsWith(a: std.mem.Allocator, seed: u64, stages: usize) ![]u8 {
     return v41Pack(a, seed, v41_vocab, stages, false);
 }
@@ -389,16 +401,37 @@ fn v41ReleaseLayer(p: *Pack, pfx: []const u8, ratio: u8, kv: bool, ix: bool) !vo
 
 /// A pack in the release's formats (`v41_release_config`), about 200 MB: for the tests, not for a server.
 pub fn v41ReleaseFiles(a: std.mem.Allocator, seed: u64) ![]const File {
+    return v41ReleasePack(a, seed, v41_release_config, 0);
+}
+
+/// `v41ReleaseFiles` with two DSpark stages, under the release's names.
+pub fn v41ReleaseDsparkFiles(a: std.mem.Allocator, seed: u64) ![]const File {
+    return v41ReleasePack(a, seed, comptime dsparkConfig(v41_release_config, "0, 2, 2, 1, 1", "3, 4", 4, 2), 2);
+}
+
+fn v41ReleasePack(a: std.mem.Allocator, seed: u64, config: []const u8, stages: usize) ![]const File {
     var p = Pack.init(a, seed);
     try p.affine("embed", &.{v41_vocab}, 1024, 8, 64);
-    try p.affine("head", &.{v41_vocab}, 1024, 8, 64);
+    if (stages > 0) try p.peaked("head", v41_vocab, 1024, 8, 64, 5, 7, 1.0) else try p.affine("head", &.{v41_vocab}, 1024, 8, 64);
     try p.norm("norm.weight", 1024);
     for ([_]u8{ 0, 2, 2, 1, 1 }, 0..) |ratio, li| {
         var pfx_buf: [32]u8 = undefined;
         try v41ReleaseLayer(&p, try std.fmt.bufPrint(&pfx_buf, "layers.{d}", .{li}), ratio, li == 1 or li == 3, li == 1 or li == 3 or li == 4);
     }
+    for (0..stages) |st| {
+        var buf: [32]u8 = undefined;
+        try v41ReleaseLayer(&p, try std.fmt.bufPrint(&buf, "mtp.{d}", .{st}), 0, false, false);
+    }
+    if (stages > 0) {
+        try p.mxfp8("mtp.0.main_proj", &.{1024}, 1024 * ds_targets.len);
+        try p.norm("mtp.0.main_norm.weight", 1024);
+        try p.norm("mtp.1.norm.weight", 1024);
+        try p.dense("mtp.1.markov_head.markov_w1.weight", &.{ v41_vocab, ds_rank }, 0.01, 0, true);
+        try p.dense("mtp.1.markov_head.markov_w2.weight", &.{ v41_vocab, ds_rank }, 0.01, 0, true);
+        try p.dense("mtp.1.confidence_head.proj.weight", &.{ 1, 1024 + ds_rank }, 0.1, 0, true);
+    }
     return a.dupe(File, &.{
-        .{ .name = "config.json", .bytes = v41_release_config },
+        .{ .name = "config.json", .bytes = config },
         .{ .name = "model.safetensors", .bytes = try p.bytes() },
     });
 }
@@ -438,14 +471,31 @@ pub fn v41Files(a: std.mem.Allocator, seed: u64) ![]const File {
     });
 }
 
+/// `v41Files` with two DSpark stages.
+pub fn v41DsparkFiles(a: std.mem.Allocator, seed: u64) ![]const File {
+    return a.dupe(File, &.{
+        .{ .name = "config.json", .bytes = v41_dspark_config },
+        .{ .name = "model.safetensors", .bytes = try v41WeightsWith(a, seed, 2) },
+    });
+}
+
 /// `v41Files` with Engram tables at layers 1 and 3, in the repack's layout: two heads over 2- and 3-grams, whose prime
 /// buckets from 101 up make 420 and 508 rows of 32 codes and a scale.
 pub fn v41EngramFiles(a: std.mem.Allocator, seed: u64) ![]const File {
+    return v41EngramPack(a, seed, v41_config, 0);
+}
+
+/// `v41EngramFiles` with two DSpark stages.
+pub fn v41EngramDsparkFiles(a: std.mem.Allocator, seed: u64) ![]const File {
+    return v41EngramPack(a, seed, v41_dspark_config, 2);
+}
+
+fn v41EngramPack(a: std.mem.Allocator, seed: u64, base: []const u8, stages: usize) ![]const File {
     const keys = ", \"engram_layer_ids\": [1, 3], \"engram_num_embeddings\": [420, 508], \"engram_max_ngram_size\": 3, \"engram_vocab_size\": 101, " ++
         "\"engram_n_heads\": 2, \"engram_head_dim\": 32, \"engram_pad_token_id\": 263, \"engram_compressed_vocab_size\": 320}}";
-    const config = try std.mem.concat(a, u8, &.{ v41_config[0 .. v41_config.len - 2], keys });
+    const config = try std.mem.concat(a, u8, &.{ base[0 .. base.len - 2], keys });
     var p = Pack.init(a, seed);
-    try v41Tensors(&p, v41_vocab, 0, false);
+    try v41Tensors(&p, v41_vocab, stages, false);
     var out: std.ArrayList(File) = .empty;
     try out.append(a, .{ .name = "config.json", .bytes = config });
     for ([_]u32{ 1, 3 }, [_]u64{ 420, 508 }) |li, rows| {

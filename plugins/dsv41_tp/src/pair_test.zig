@@ -5,6 +5,7 @@ const kit = @import("mlx_serve");
 const abi = kit.abi.plugin;
 const mlx = kit.mlx;
 const device = kit.mlx_device;
+const digest = @import("draft_test.zig").digest;
 const testing = std.testing;
 
 const A = mlx.mlx_array;
@@ -102,45 +103,73 @@ fn same(a: A, b: A) !bool {
     return std.mem.eql(u8, (mlx.mlx_array_data_uint8(a) orelse return error.NoData)[0..n], (mlx.mlx_array_data_uint8(b) orelse return error.NoData)[0..n]);
 }
 
-/// Both ranks load `pack` and run `program` through the plugin's own `forward` and `together`. Their logits must be the same
-/// words, and a batched step's row the words its request got alone.
-pub fn run(
-    comptime Model: type,
-    comptime load: anytype,
-    comptime unload: anytype,
-    comptime forward: anytype,
-    comptime together: anytype,
-    dist: *abi.DistOps,
-    comptime pack: anytype,
-    comptime config: type,
-) !void {
-    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+/// Both ranks' models over one pack.
+fn Pair(comptime P: type) type {
+    return struct {
+        const Self = @This();
+        arena: std.heap.ArenaAllocator,
+        td: testing.TmpDir,
+        parsed: abi.Parsed = .{},
+        ranks: [2]*P.Model = undefined,
 
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const files: []const kit.sdk.fixture.File = try pack(arena.allocator(), 7);
-    var td = testing.tmpDir(.{});
-    defer td.cleanup();
-    for (files) |f| if (std.fs.path.dirname(f.name)) |sub| try td.dir.createDirPath(testing.io, sub);
-    for (files) |f| try td.dir.writeFile(testing.io, .{ .sub_path = f.name, .data = f.bytes });
-    var path: [std.fs.max_path_bytes]u8 = undefined;
-    const dir = path[0..try td.dir.realPath(testing.io, &path)];
-    const mem: kit.sdk.fixture.MemDir = .{ .files = files };
-    const pd = mem.packDir();
-    var p: abi.Parsed = .{};
-    try testing.expect(config.parse(&pd, .of(files[0].bytes), .{}, null, false, &p).isOk());
-    defer config.freeParsed(&p);
-    defer Group.leave();
-    var ranks: [2]*Model = undefined;
-    var made: usize = 0;
-    defer for (ranks[0..made]) |m| unload(m);
-    for (&ranks, 0..) |*m, r| {
-        dist.* = Group.ops(@intCast(r));
-        const ctx: abi.LoadCtx = .{ .model_dir = .of(dir), .dir = &pd, .parsed = &p };
-        m.* = try load(&ctx, mlx.gpuStream(), @intCast(r));
-        m.*.mdl.span = 32;
-        made += 1;
-    }
+        fn open(self: *Self, comptime pack: anytype, with_drafter: bool) !void {
+            self.* = .{ .arena = .init(testing.allocator), .td = testing.tmpDir(.{}) };
+            errdefer self.arena.deinit();
+            errdefer self.td.cleanup();
+            const files: []const kit.sdk.fixture.File = try pack(self.arena.allocator(), 7);
+            for (files) |f| if (std.fs.path.dirname(f.name)) |sub| try self.td.dir.createDirPath(testing.io, sub);
+            for (files) |f| try self.td.dir.writeFile(testing.io, .{ .sub_path = f.name, .data = f.bytes });
+            var path: [std.fs.max_path_bytes]u8 = undefined;
+            const dir = path[0..try self.td.dir.realPath(testing.io, &path)];
+            const mem: kit.sdk.fixture.MemDir = .{ .files = files };
+            const pd = mem.packDir();
+            try testing.expect(P.config.parse(&pd, .of(files[0].bytes), .{}, null, false, &self.parsed).isOk());
+            errdefer P.config.freeParsed(&self.parsed);
+            self.parsed.spec.native_stages = if (with_drafter) P.config.of(&self.parsed).dsparkStages() else 0;
+            var made: usize = 0;
+            errdefer for (self.ranks[0..made]) |m| P.unload(m);
+            for (&self.ranks, 0..) |*m, r| {
+                P.dist.* = Group.ops(@intCast(r));
+                const ctx: abi.LoadCtx = .{ .model_dir = .of(dir), .dir = &pd, .parsed = &self.parsed };
+                m.* = try P.load(&ctx, mlx.gpuStream(), @intCast(r));
+                m.*.mdl.span = 32;
+                made += 1;
+            }
+        }
+
+        fn close(self: *Self) void {
+            for (self.ranks) |m| P.unload(m);
+            Group.leave();
+            P.config.freeParsed(&self.parsed);
+            self.td.cleanup();
+            self.arena.deinit();
+        }
+
+        /// Runs `program` (`run(rank, model)`) on both ranks until no collective's part changes.
+        fn settle(self: *Self, program: anytype) !void {
+            var passes: usize = 2;
+            var pass: usize = 0;
+            while (pass < passes) : (pass += 1) {
+                for (self.ranks, 0..) |m, r| {
+                    Group.begin(r);
+                    try program.run(r, m);
+                }
+                if (pass > 0 and try Group.settled()) break;
+                passes = @max(passes, Group.parts[0].items.len + 2);
+            }
+            try testing.expect(try Group.settled());
+            try testing.expectEqual(Group.parts[0].items.len, Group.parts[1].items.len);
+        }
+    };
+}
+
+/// Both ranks run one program through the plugin's own `forward` and `together`. Their logits must be the same words, and a
+/// batched step's row the words its request got alone.
+pub fn run(comptime P: type, comptime pack: anytype) !void {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    var pair: Pair(P) = undefined;
+    try pair.open(pack, false);
+    defer pair.close();
     var prompt: [97]u32 = undefined;
     for (&prompt, 0..) |*t, i| t.* = @intCast((i * 37 + 11) % 96);
     // A prompt of three narrow spans (so its wide layers split their rows) and two steps after it; a second request alone;
@@ -149,29 +178,27 @@ pub fn run(
     defer for (logits) |row| for (row) |a| if (a.ctx != null) {
         _ = mlx.mlx_array_free(a);
     };
-    var passes: usize = 2;
-    var pass: usize = 0;
-    while (pass < passes) : (pass += 1) {
-        for (ranks, &logits, 0..) |m, *out, r| {
-            Group.begin(r);
-            for (out, 0..) |*o, step| {
+    const Program = struct {
+        prompt: []const u32,
+        logits: *[2][9]A,
+
+        fn run(p: @This(), r: usize, m: *P.Model) !void {
+            for (&p.logits[r], 0..) |*o, step| {
                 if (o.ctx != null) _ = mlx.mlx_array_free(o.*);
-                const n: u32 = prompt.len;
+                const n: u32 = @intCast(p.prompt.len);
                 o.* = try switch (step) {
-                    0 => forward(m, 1, &prompt, 0, .last_row, null),
-                    1, 2 => forward(m, 1, &.{@intCast(step)}, n + step - 1, .last_row, null),
-                    3, 6 => forward(m, @intCast(step), prompt[2..7], 0, .last_row, null),
-                    4, 5 => forward(m, 3, &.{@intCast(step)}, 5 + step - 4, .last_row, null),
-                    7 => together(m, &.{ 6, 1 }, &.{ 4, 3 }, .last_row),
-                    else => together(m, &.{ 1, 6 }, &.{ 4, 5 }, .last_row),
+                    0 => P.forward(m, 1, p.prompt, 0, .last_row, null),
+                    1, 2 => P.forward(m, 1, &.{@intCast(step)}, n + step - 1, .last_row, null),
+                    3, 6 => P.forward(m, @intCast(step), p.prompt[2..7], 0, .last_row, null),
+                    4, 5 => P.forward(m, 3, &.{@intCast(step)}, 5 + step - 4, .last_row, null),
+                    7 => P.together(m, &.{ 6, 1 }, &.{ 4, 3 }, .last_row),
+                    else => P.together(m, &.{ 1, 6 }, &.{ 4, 5 }, .last_row),
                 };
                 try mlx.check(mlx.mlx_array_eval(o.*));
             }
         }
-        if (pass == 0) passes = Group.parts[0].items.len + 2 else if (try Group.settled()) break;
-    }
-    try testing.expect(try Group.settled());
-    try testing.expectEqual(Group.parts[0].items.len, Group.parts[1].items.len);
+    };
+    try pair.settle(Program{ .prompt = &prompt, .logits = &logits });
     for (logits[0], logits[1]) |a, b| try testing.expect(try same(a, b));
     for ([_]usize{ 4, 5 }, [_]usize{ 7, 8 }, [_]c_int{ 0, 1 }) |alone, batched, at| {
         const width = mlx.getShape(logits[0][alone])[1];
@@ -182,5 +209,75 @@ pub fn run(
         defer _ = mlx.mlx_array_free(own);
         try mlx.check(mlx.mlx_contiguous(&own, row, false, mlx.gpuStream()));
         try testing.expect(try same(logits[0][alone], own));
+    }
+}
+
+/// One request by plain steps and then by draft rounds, on both ranks: the drafter's own blocks and a copy of the host's that
+/// goes wrong. Every rank ends every round on the same tokens, and they are the plain steps'.
+pub fn drafts(comptime P: type, comptime pack: anytype) !void {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    var pair: Pair(P) = undefined;
+    try pair.open(pack, true);
+    defer pair.close();
+    const Program = struct {
+        const steps = 9;
+        prompt: [97]u32,
+        plain: [2][steps]u32 = undefined,
+        /// The plain request's state with its first t tokens committed, and the drafting one's after each round.
+        states: [2][steps]u64 = undefined,
+        left: [2][3]u64 = undefined,
+        rounds: [2][3]abi.Round = undefined,
+
+        fn run(p: *@This(), r: usize, m: *P.Model) !void {
+            const n: u32 = p.prompt.len;
+            const mine = &p.plain[r];
+            mine[0] = try pick(try P.forward(m, 1, &p.prompt, 0, .last_row, null));
+            p.states[r][0] = try digest(m.mdl, m.slots.get(1).?);
+            for (1..steps) |t| {
+                mine[t] = try pick(try P.forward(m, 1, mine[t - 1 ..][0..1], n + t - 1, .last_row, null));
+                p.states[r][t] = try digest(m.mdl, m.slots.get(1).?);
+            }
+            var t1 = try pick(try P.forward(m, 2, &p.prompt, 0, .last_row, null));
+            var pos = n;
+            for (&p.rounds[r], 0..) |*o, k| {
+                // Tokens of the plain steps where there are any, then one that is not.
+                const t = pos - n;
+                const copy: []const u32 = if (k == 1 and t + 2 < steps) &.{ mine[t + 1], (mine[t + 2] + 1) % 256 } else &.{};
+                const f: abi.Forward = .{ .mode = .decode, .rows = 1, .tokens = .of(&.{t1}), .slots = .of(&.{2}), .positions = .of(&.{pos}), .accept_cap = 3, .draft_ids = .of(copy) };
+                var out: abi.ForwardOut = .{};
+                const v = P.drafter.step(m, &f, &out);
+                if (!v.isOk()) {
+                    std.debug.print("rank {d}: {s}\n", .{ r, v.why.slice() });
+                    return error.Round;
+                }
+                o.* = out.round;
+                p.left[r][k] = try digest(m.mdl, m.slots.get(2).?);
+                t1 = o.next_token;
+                pos = @intCast(o.position);
+            }
+        }
+
+        fn pick(logits: A) !u32 {
+            defer _ = mlx.mlx_array_free(logits);
+            var id = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(id);
+            try mlx.check(mlx.mlx_argmax_axis(&id, logits, -1, false, mlx.gpuStream()));
+            try mlx.check(mlx.mlx_array_eval(id));
+            return (mlx.mlx_array_data_uint32(id) orelse return error.NoData)[0];
+        }
+    };
+    var p: Program = .{ .prompt = undefined };
+    for (&p.prompt, 0..) |*t, i| t.* = @intCast((i * 37 + 11) % 96);
+    try pair.settle(&p);
+    try testing.expectEqualSlices(u32, &p.plain[0], &p.plain[1]);
+    var t: usize = 0;
+    for (p.rounds[0], p.rounds[1], 0..) |a, b, k| {
+        try testing.expectEqual(a, b);
+        for (a.tokens[0..a.n]) |id| {
+            if (t < p.plain[0].len) try testing.expectEqual(p.plain[0][t], id);
+            t += 1;
+        }
+        if (t < p.plain[0].len) for (p.states, p.left) |plain, left| try testing.expectEqual(plain[t], left[k]);
+        std.debug.print("PAIR DRAFTS {d} of {d} kept\n", .{ a.accepted, a.rows - 1 });
     }
 }

@@ -12,13 +12,15 @@ const device = kit.mlx_device;
 const dsv41 = @import("src/deepseek_v41/deepseek_v41.zig");
 const engram = @import("src/deepseek_v41/engram.zig");
 const batch = @import("src/deepseek_v41/batch.zig");
+const dspark = @import("src/deepseek_v41/dspark.zig");
+const round = @import("src/deepseek_v41/round.zig");
 const bill_mod = @import("src/deepseek_v41/bill.zig");
 const shard = @import("src/shard.zig");
 const fixture = @import("src/deepseek_v4/fixture.zig");
 pub const config = @import("config.zig");
 
 /// Shown at install and in Settings.
-pub const version = "0.2.0";
+pub const version = "0.3.0";
 
 pub const plugin = kit.sdk.Plugin{
     .name = "dsv41_tp",
@@ -38,6 +40,7 @@ pub const table = abi.ModelTable{
     .release_slot = &releaseSlot,
     .cache = &.{ .layout = &layout, .state_bytes = &stateBytes },
     .weights = &.{ .keep_key = &keepNone, .resident_bytes = &residentBytes },
+    .spec = if (config.host_drafts) &.{ .native_drafter = &native_drafter } else null,
     .dist = &.{ .plan = &distPlan, .serve = &distServe, .supports_tensor = &supportsTensor, .supports_pipeline = &noPipeline },
 };
 
@@ -53,6 +56,8 @@ const Model = struct {
     /// Each live request's decode state, by the slot id the host names it with on both ranks: made by its first forward
     /// (position 0), freed by `releaseSlot`.
     slots: std.AutoHashMapUnmanaged(u32, *dsv41.State) = .empty,
+    /// The sampled round whose verdict is out (`draftVerify`, until `draftFinish`).
+    open: ?struct { slot: u32, round: Round } = null,
 
     /// `slot`'s state, fresh: a forward at position 0 starts its request over.
     fn start(m: *Model, slot: u32) !*dsv41.State {
@@ -65,14 +70,17 @@ const Model = struct {
         return st;
     }
 
-    /// `slot`'s state where it holds exactly the `pos` tokens before a forward there; null for any other.
+    /// `slot`'s state where it holds exactly the `pos` tokens before a forward there, all committed; null for any other.
     fn at(m: *const Model, slot: u32, pos: usize) ?*dsv41.State {
         const st = m.slots.get(slot) orelse return null;
-        return if (st.n == pos) st else null;
+        return if (st.n == pos and st.verify == null) st else null;
     }
 
     fn drop(m: *Model, slot: u32) void {
         const e = m.slots.fetchRemove(slot) orelse return;
+        if (m.open) |o| if (o.slot == slot) {
+            m.open = null;
+        };
         e.value.deinit();
         gpa.destroy(e.value);
     }
@@ -107,7 +115,7 @@ fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
     }
     dist = d.*;
     const s: mlx.mlx_stream = .{ .ctx = ctx.stream.ctx };
-    const refused = agreeToLoad(d.rank, readiness(ctx, s, d.rank), out) catch |e| blk: {
+    const refused = agreeToLoad(d.rank, readiness(ctx, s, d.rank), drafting(ctx), out) catch |e| blk: {
         std.log.err("dsv41_tp: the ranks' load check failed: {t}", .{e});
         out.* = Verdict.named(.failed, @errorName(e));
         break :blk null;
@@ -166,10 +174,15 @@ fn tablesReady(c: *const config.Config, dir: []const u8, rank: u32) Readiness {
 const check_words = 8;
 const check_magic: i32 = 0x44533431;
 
+/// Whether this load drafts: the pack parsed with a drafter and this launch did not turn it off.
+fn drafting(ctx: *const abi.LoadCtx) bool {
+    return config.drafts(ctx.parsed) and config.draftsAllowed(ctx.settings_json.slice());
+}
+
 /// Both ranks gather each other's readiness before either reads a weight, and refuse together by the first rank's name
 /// that is not ready: alone, one rank would load for minutes and then wait on a peer that refused. Returns that rank.
-fn agreeToLoad(rank: u32, mine: Readiness, out: *Verdict) !?usize {
-    const row = [check_words]i32{ check_magic, @bitCast(plan_word), 0, 0, 0, 0, @intCast(rank), @backingInt(mine) };
+fn agreeToLoad(rank: u32, mine: Readiness, drafts: bool, out: *Verdict) !?usize {
+    const row = [check_words]i32{ check_magic, @bitCast(plan_word), @intFromBool(drafts), 0, 0, 0, @intCast(rank), @backingInt(mine) };
     var all: [2 * check_words]i32 = undefined;
     try gatherWords(&row, &all);
     for ([_][]const i32{ all[0..check_words], all[check_words..] }, 0..) |peer, i| {
@@ -179,6 +192,10 @@ fn agreeToLoad(rank: u32, mine: Readiness, out: *Verdict) !?usize {
         }
         if (peer[1] != row[1]) {
             out.* = Verdict.refuse(.unsupported, "dsv41_tp: the two Macs run different builds of this plugin");
+            return null;
+        }
+        if (peer[2] != row[2]) {
+            out.* = Verdict.refuse(.unsupported, "dsv41_tp: one Mac loads the pack's drafter and the other does not: give the model the same mtp setting on both");
             return null;
         }
         const r = std.enums.fromInt(Readiness, peer[check_words - 1]) orelse return error.Dsv41TpLoadCheck;
@@ -205,14 +222,14 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream, rank: u32) !*Model {
     const dir = ctx.model_dir.slice();
     const m = try gpa.create(Model);
     errdefer gpa.destroy(m);
-    m.* = .{ .cfg = config.of(ctx.parsed).*, .s = s, .weights = try dsv41.loadPack(io, gpa, dir), .mdl = undefined };
+    m.* = .{ .cfg = config.of(ctx.parsed).*, .s = s, .weights = try dsv41.loadPack(io, gpa, dir, drafting(ctx)), .mdl = undefined };
     errdefer m.weights.deinit();
-    const sh: kit.weights.shard.Shard = .{ .rank = rank, .size = 2 };
+    const sh: kit.weights.shard.Shard = .{ .rank = rank, .size = 2, .stages = true };
     try shard.shardExperts(&m.weights, sh);
     dsv41.clusterHooks().tp_sum = collective(.sum);
     dsv41.clusterHooks().tp_gather = collective(.gather);
     errdefer dsv41.clusterHooks().* = .{};
-    m.mdl = try dsv41.init(gpa, &m.cfg, &m.weights, s, .{ .tp = sh, .pack_dir = dir });
+    m.mdl = try dsv41.init(gpa, &m.cfg, &m.weights, s, .{ .tp = sh, .pack_dir = dir, .drafts = drafting(ctx) });
     return m;
 }
 
@@ -264,7 +281,7 @@ fn unserved(f: *const abi.Forward) Verdict {
             return Verdict.refuse(.unsupported, "dsv41_tp: " ++ why);
         }
     }.no;
-    if (f.mode == .verify) return no("no speculative decoding on a tensor pair (a draft's verify forward)");
+    if (f.mode == .verify) return no("no speculative decoding by the engine's own drafters");
     if (f.capture_layers.len > 0) return no("no layer capture");
     if (f.ablation != null) return no("no directional ablation on a tensor pair");
     if (f.media.ctx != null or f.embeds.ctx != null) return no("text only");
@@ -312,6 +329,132 @@ fn handOut(m: *const Model, logits: A, want: abi.Logits) !A {
     errdefer _ = mlx.mlx_array_free(o);
     try mlx.check(mlx.mlx_reshape(&o, logits, &[_]c_int{ -1, @intCast(m.mdl.vocab) }, 2, m.s));
     return o;
+}
+
+pub const native_drafter: abi.NativeDrafter = .{ .step = &draftStep, .verify = &draftVerify, .finish = &draftFinish, .active = &draftsHere };
+
+/// Whether this load drafts: the stages are in the pack and the launch left them on.
+fn draftsHere(mp: *anyopaque) callconv(.c) bool {
+    const m: *Model = @ptrCast(@alignCast(mp));
+    return m.mdl.dspark != null;
+}
+
+/// One request's draft round: the committed token and the drafts after it, verified.
+const Round = struct {
+    st: *dsv41.State,
+    /// The state's end before the round.
+    p0: u64,
+    /// The rows' ids, the committed token first.
+    ids: [1 + round.max_drafts]u32,
+    block: round.Block = .{},
+    /// The drafter made the block (its confidences teach `State.calib`); the host copied it from the context otherwise.
+    drafted: bool = false,
+};
+
+/// `.ok` where a round can start at `f`'s slot, else the refusal that names why not. Nothing has moved.
+fn roundServed(m: *Model, f: *const abi.Forward) Verdict {
+    const no = struct {
+        fn no(comptime why: []const u8) Verdict {
+            return Verdict.refuse(.unsupported, "dsv41_tp: " ++ why);
+        }
+    }.no;
+    if (m.mdl.dspark == null) return no("this load has no drafter");
+    if (f.ablation != null) return no("no directional ablation on a tensor pair");
+    if (f.slots.len != 1 or f.tokens.len != 1 or f.positions.len != 1) return no("a draft round takes one request and its one committed token");
+    if (f.tokens.slice()[0] >= m.cfg.vocab_size) return Verdict.refuse(.failed, "dsv41_tp: token id past the vocabulary");
+    if (m.at(f.slots.slice()[0], f.positions.slice()[0]) == null) return Verdict.refuse(.failed, "dsv41_tp: the position does not follow the slot's state");
+    return .ok;
+}
+
+/// Drafts after `f`'s committed token, or takes the host's drafts (a copy of the context), and verifies them: the rows'
+/// logits `[rows, vocab]` f32 (caller frees). The state stands past every row until `closeRound`.
+fn openRound(m: *Model, f: *const abi.Forward, r: *Round) !A {
+    const slot = f.slots.slice()[0];
+    const t1 = f.tokens.slice()[0];
+    const stops = f.stop_ids.slice();
+    const st = m.at(slot, f.positions.slice()[0]).?;
+    r.* = .{ .st = st, .p0 = st.n, .ids = undefined };
+    if (f.draft_ids.len > 0) {
+        r.block.n = round.allowed(f.draft_ids.slice(), f.accept_cap, stops);
+        @memcpy(r.block.ids[0..r.block.n], f.draft_ids.slice()[0..r.block.n]);
+    } else if (f.accept_cap > 0 and st.ds.len > 0) {
+        r.block = try dspark.draft(m.mdl, gpa, st, t1);
+        r.drafted = true;
+        r.block.n = round.worth(&r.block, round.allowed(r.block.ids[0..r.block.n], f.accept_cap, stops), &st.calib, f.round_ms.slice());
+    }
+    r.ids[0] = t1;
+    @memcpy(r.ids[1..][0..r.block.n], r.block.ids[0..r.block.n]);
+    return batch.verify(m.mdl, gpa, st, r.ids[0 .. 1 + r.block.n]);
+}
+
+/// Commits the round's token and its first `accepted` drafts; the rest leave no trace.
+fn closeRound(m: *Model, r: *const Round, accepted: u32) !void {
+    if (accepted > r.block.n) return error.Dsv41TpAccepted;
+    try r.st.settle(m.mdl, 1 + accepted);
+    if (r.drafted) for (r.block.sure[0..@min(r.block.n, accepted + 1)], 0..) |c, k| r.st.calib.observe(c, k < accepted);
+}
+
+/// A round broke off: some layers hold its rows and some do not, so its request's state goes.
+fn roundLost(m: *Model, slot: u32, e: anyerror) Verdict {
+    m.drop(slot);
+    std.log.err("dsv41_tp: the draft round failed: {t}", .{e});
+    return Verdict.named(.failed, @errorName(e));
+}
+
+/// A greedy request's round, whole (`NativeDrafter.step`). Every rank runs it and ends on the same tokens: the drafts, how
+/// many are verified and the trunk's picks all come from gathered words and the host's own.
+fn draftStep(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) Verdict {
+    const m: *Model = @ptrCast(@alignCast(mp));
+    const served = roundServed(m, f);
+    if (!served.isOk()) return served;
+    stepRound(m, f, out) catch |e| return roundLost(m, f.slots.slice()[0], e);
+    return .ok;
+}
+
+fn stepRound(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
+    var r: Round = undefined;
+    const logits = try openRound(m, f, &r);
+    defer _ = mlx.mlx_array_free(logits);
+    const n = 1 + r.block.n;
+    var best: [1 + round.max_drafts]i32 = undefined;
+    try dspark.greedy(gpa, m.mdl, logits, .{ .ctx = f.suppress_mask.ctx }, best[0..n]);
+    const accepted = round.kept(best[0..n], r.ids[1..n]);
+    try closeRound(m, &r, accepted);
+    out.round = .{ .n = 1 + accepted, .accepted = accepted, .next_token = @intCast(best[accepted]), .rows = n, .position = r.st.n };
+    @memcpy(out.round.tokens[0 .. 1 + accepted], r.ids[0 .. 1 + accepted]);
+}
+
+/// The first half of a sampled request's round (`NativeDrafter.verify`): the rows and their logits for the host to accept.
+/// The drafts are the drafter's likeliest ids (no `draft_probs`), so `draft_temperature` goes unread.
+fn draftVerify(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) Verdict {
+    const m: *Model = @ptrCast(@alignCast(mp));
+    if (m.open) |*o| {
+        // The host gave that round up before its verdict.
+        const slot = o.slot;
+        m.open = null;
+        if (m.slots.get(slot)) |st| st.settle(m.mdl, 0) catch |e| return roundLost(m, slot, e);
+    }
+    const served = roundServed(m, f);
+    if (!served.isOk()) return served;
+    const slot = f.slots.slice()[0];
+    var r: Round = undefined;
+    const logits = openRound(m, f, &r) catch |e| return roundLost(m, slot, e);
+    m.open = .{ .slot = slot, .round = r };
+    const n = 1 + r.block.n;
+    out.logits = .{ .ctx = logits.ctx };
+    out.round = .{ .n = n, .rows = n, .position = r.p0 };
+    @memcpy(out.round.tokens[0..n], r.ids[0..n]);
+    return .ok;
+}
+
+/// The second half: the host kept the first `accepted` drafts, on every rank.
+fn draftFinish(mp: *anyopaque, accepted: u32, out: *abi.ForwardOut) callconv(.c) Verdict {
+    const m: *Model = @ptrCast(@alignCast(mp));
+    const o = m.open orelse return Verdict.refuse(.failed, "dsv41_tp: no verify is open");
+    m.open = null;
+    closeRound(m, &o.round, accepted) catch |e| return roundLost(m, o.slot, e);
+    out.round.position = o.round.st.n;
+    return .ok;
 }
 
 /// The settings every cut of a prompt and of a batch follows from, checked at load: equal builds cut alike.
@@ -389,7 +532,7 @@ fn keepNone(_: *const abi.Parsed, _: abi.Str) callconv(.c) bool {
 
 fn residentBytes(p: *const abi.Parsed, model_dir: abi.Str, settings_json: abi.Str, shards: u64, out: *u64) callconv(.c) Verdict {
     _ = settings_json;
-    out.* = dsv41.residentDiskBytes(gpa, model_dir.slice(), config.of(p), shards) catch |e| return Verdict.named(.failed, @errorName(e));
+    out.* = dsv41.residentDiskBytes(gpa, model_dir.slice(), config.of(p), shards, config.drafts(p)) catch |e| return Verdict.named(.failed, @errorName(e));
     return .ok;
 }
 
@@ -429,6 +572,7 @@ pub fn conformanceFixture(a: std.mem.Allocator) !kit.sdk.fixture.Fixture {
 const testing = std.testing;
 const pair_test = @import("src/pair_test.zig");
 const batch_test = @import("src/batch_test.zig");
+const draft_test = @import("src/draft_test.zig");
 
 fn noCollective(_: ?*anyopaque, _: abi.Array, _: *abi.Array) callconv(.c) Verdict {
     return Verdict.refuse(.failed, "no collective in a test");
@@ -487,7 +631,7 @@ test "dsv41_tp: both ranks cut the fixture pack in whole quant groups" {
     var path: [std.fs.max_path_bytes]u8 = undefined;
     const dir = path[0..try td.dir.realPath(testing.io, &path)];
     for ([_]u32{ 0, 1 }) |rank| {
-        var w = try dsv41.loadPack(testing.io, testing.allocator, dir);
+        var w = try dsv41.loadPack(testing.io, testing.allocator, dir, false);
         defer w.deinit();
         try shard.shardExperts(&w, .{ .rank = rank, .size = 2 });
         for ([_][]const u8{ "weight", "scales" }, [_]c_int{ 16, 1 }) |part, wide| {
@@ -519,8 +663,13 @@ test "dsv41_tp: each rank keeps its half of a cut tensor and all of a whole one"
     }
 }
 
-/// A gather that stacks this rank's row over the other's, `other` changing its last word by `skew`.
+/// A gather that stacks this rank's row over the other's, whose last word is `skew` more.
 fn fakeGather(comptime skew: i32) *const fn (?*anyopaque, abi.Array, *abi.Array) callconv(.c) Verdict {
+    return fakeGatherAt(0, skew);
+}
+
+/// The same, the word `back` from the end changed.
+fn fakeGatherAt(comptime back: usize, comptime skew: i32) *const fn (?*anyopaque, abi.Array, *abi.Array) callconv(.c) Verdict {
     return &struct {
         fn call(_: ?*anyopaque, x: abi.Array, out: *abi.Array) callconv(.c) Verdict {
             const a: A = .{ .ctx = x.ctx };
@@ -530,7 +679,7 @@ fn fakeGather(comptime skew: i32) *const fn (?*anyopaque, abi.Array, *abi.Array)
             defer _ = mlx.mlx_array_free(other);
             const n: usize = mlx.mlx_array_size(a);
             var add: [8]i32 = @splat(0);
-            add[n - 1] = skew;
+            add[n - 1 - back] = skew;
             const bump = mlx.mlx_array_new_data(&add, &[_]c_int{ 1, @intCast(n) }, 2, .int32);
             defer _ = mlx.mlx_array_free(bump);
             if (mlx.mlx_add(&other, a, bump, s) != 0) return Verdict.refuse(.failed, "add");
@@ -582,38 +731,69 @@ test "dsv41_tp: the host's weight load accepts a pack this plugin keeps nothing 
 test "dsv41_tp: one rank's refusal refuses the load on both, by name, before a weight is read" {
     var out: Verdict = .ok;
     dist = .{ .rank = 0, .world_size = 2, .all_sum = &noCollective, .all_gather = fakeGather(0) };
-    try testing.expectEqual(null, try agreeToLoad(0, .ok, &out));
+    try testing.expectEqual(null, try agreeToLoad(0, .ok, false, &out));
     try testing.expect(out.isOk());
     // This rank is ready, the other's tables are cut for another rank.
     dist.all_gather = fakeGather(@backingInt(Readiness.wrong_part));
-    try testing.expectEqual(1, try agreeToLoad(0, .ok, &out));
+    try testing.expectEqual(1, try agreeToLoad(0, .ok, false, &out));
     try testing.expectEqual(Verdict.Code.unsupported, out.code);
     try testing.expect(std.mem.indexOf(u8, out.why.slice(), "EngramCutPartMismatch") != null);
+    // Both are ready, and only the other loads the drafter.
+    out = .ok;
+    dist.all_gather = fakeGatherAt(check_words - 3, 1);
+    try testing.expectEqual(null, try agreeToLoad(0, .ok, false, &out));
+    try testing.expectEqual(Verdict.Code.unsupported, out.code);
+    try testing.expect(std.mem.indexOf(u8, out.why.slice(), "mtp setting") != null);
     // Here it is this rank that refuses; its row is the first of the two.
     out = .ok;
     dist.all_gather = fakeGather(0);
-    try testing.expectEqual(0, try agreeToLoad(1, .no_nax, &out));
+    try testing.expectEqual(0, try agreeToLoad(1, .no_nax, false, &out));
     try testing.expect(std.mem.indexOf(u8, out.why.slice(), "M5 or later") != null);
 }
 
 test "dsv41_tp: both ranks of a pair end prompts, steps and batched steps on the same logits" {
-    try pair_test.run(Model, loadModel, unload, run, runBatch, &dist, fixture.v41Files, config);
+    try pair_test.run(Driven, fixture.v41Files);
 }
 
 test "dsv41_tp: the same with Engram tables, whose rows a batched step reads and exchanges as one" {
-    try pair_test.run(Model, loadModel, unload, run, runBatch, &dist, fixture.v41EngramFiles, config);
+    try pair_test.run(Driven, fixture.v41EngramFiles);
 }
 
-/// What `batch_test.zig` drives of this file.
+/// What the tests in `src/` drive of this file.
 const Driven = struct {
     pub const Model = plugin_file.Model;
     pub const config = plugin_file.config;
     pub const table = plugin_file.table;
+    pub const drafter = plugin_file.native_drafter;
     pub const load = loadModel;
     pub const unload = plugin_file.unload;
     pub const dist = &plugin_file.dist;
+    pub const forward = run;
+    pub const together = runBatch;
 };
 const plugin_file = @This();
+
+test "dsv41_tp drafts: a round's rows, tokens and state are the plain steps', whatever it keeps" {
+    try draft_test.run(Driven, fixture.v41DsparkFiles, 0);
+}
+
+test "dsv41_tp drafts: the same on the fused decode kernels, in the release's weight formats" {
+    try draft_test.run(Driven, fixture.v41ReleaseDsparkFiles, 0);
+}
+
+test "dsv41_tp drafts: both ranks of a pair with Engram tables run the same rounds, to the plain steps' tokens and state" {
+    try pair_test.drafts(Driven, fixture.v41EngramDsparkFiles);
+}
+
+test "dsv41_tp drafts: a rewind leaves the state the kept rows alone leave" {
+    var p: abi.Parsed = .{};
+    try parsedFixture(&p);
+    defer config.freeParsed(&p);
+    var mdl: dsv41.Dsv41Model = undefined;
+    const m = bareModel(&mdl, config.of(&p));
+    defer _ = mlx.mlx_stream_free(m.s);
+    try draft_test.rewinds(&mdl);
+}
 
 test "dsv41_tp batch: every request's logits are the bytes it gets alone, at 1 to 35 requests, through ends and reuse" {
     try batch_test.run(Driven, fixture.v41Files, 0);

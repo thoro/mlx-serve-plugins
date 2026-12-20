@@ -73,8 +73,8 @@ pub fn Rig(comptime P: type) type {
         /// `alone[k][t]`: request k's logits on its own, after its prompt (t 0) and after its t-th step.
         alone: [lens.len][steps + 1][]const f32 = undefined,
 
-        /// A pack loaded as rank `rank`.
-        pub fn open(self: *Self, comptime pack: anytype, rank: u32) !void {
+        /// A pack loaded as rank `rank`, its drafter with `drafts` (whatever the kit's host runs).
+        pub fn open(self: *Self, comptime pack: anytype, rank: u32, drafts: bool) !void {
             self.arena = .init(gpa);
             errdefer self.arena.deinit();
             const files: []const kit.sdk.fixture.File = try pack(self.arena.allocator(), 7);
@@ -88,6 +88,7 @@ pub fn Rig(comptime P: type) type {
             self.parsed = .{};
             try testing.expect(P.config.parse(&pd, .of(files[0].bytes), .{}, null, false, &self.parsed).isOk());
             errdefer P.config.freeParsed(&self.parsed);
+            self.parsed.spec.native_stages = if (drafts) P.config.of(&self.parsed).dsparkStages() else 0;
             P.dist.* = Peer.ops(rank);
             const ctx: abi.LoadCtx = .{ .model_dir = .of(dir), .dir = &pd, .parsed = &self.parsed };
             self.m = try P.load(&ctx, mlx.gpuStream(), rank);
@@ -103,7 +104,7 @@ pub fn Rig(comptime P: type) type {
 
         /// The host's forward: `ids` at `slots`' `positions`, `[slots, vocab]` f32 in the arena. A decode step sums twice a
         /// layer for up to 32 slots together, as it does for one.
-        fn call(self: *Self, mode: abi.Mode, slots: []const u32, positions: []const u32, ids: []const u32) ![]const f32 {
+        pub fn call(self: *Self, mode: abi.Mode, slots: []const u32, positions: []const u32, ids: []const u32) ![]const f32 {
             const f: abi.Forward = .{ .mode = mode, .rows = @intCast(if (mode == .batched_rows) 1 else ids.len), .tokens = .of(ids), .slots = .of(slots), .positions = .of(positions) };
             var out: abi.ForwardOut = .{};
             Peer.sums = 0;
@@ -127,7 +128,7 @@ pub fn Rig(comptime P: type) type {
             return self.call(.prefill, &.{slot}, &.{0}, ids[0..lens[k]]);
         }
 
-        fn release(self: *Self, slot: u32) void {
+        pub fn release(self: *Self, slot: u32) void {
             P.table.release_slot.?(self.m, slot);
         }
 
@@ -256,7 +257,7 @@ pub fn Rig(comptime P: type) type {
 pub fn run(comptime P: type, comptime pack: anytype, rank: u32) !void {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     var rig: Rig(P) = undefined;
-    try rig.open(pack, rank);
+    try rig.open(pack, rank, false);
     defer rig.close();
     try rig.overlaps();
     try rig.runAlone();

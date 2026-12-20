@@ -10,9 +10,9 @@ enough). Every other pack stays with the server. A marked pack is refused by nam
 two ranks, on a GPU without matrix units (before Apple M5), and where a rank's Engram tables were cut for the other
 rank. The last two refuse on both Macs before either reads a weight.
 
-**Served:** text. The live requests decode together, one token each a step. **Not served:** images, speculative decoding,
-the prefix cache, ablation, steering, streamed experts. Each turn reads its whole prompt again, and a prompt runs alone: the
-other requests wait for it.
+**Served:** text. The live requests decode together, one token each a step, and a request alone drafts with the model's own
+DSpark stages. **Not served:** images, the prefix cache, ablation, steering, streamed experts. Each turn reads its whole
+prompt again, and a prompt runs alone: the other requests wait for it.
 
 ## Batched decode
 
@@ -26,15 +26,23 @@ A request's logits do not depend on who shares its steps. Work on a request's st
 for several rows only by kernels that compute each row apart or that copy MLX's one-row kernel, and the load checks the copy
 against MLX on that GPU (`batch.zig`). The output head, and a layer the fused kernels decline, run a row at a time.
 
-There is no speculative decoding on this route. The host runs a plugin's draft rounds on rank 0 only, so a drafter would
-leave rank 1 behind in its sums. The plugin therefore sets no `native_drafter` and no `Caps.verify_truncates`, and it
-refuses a verify forward by name.
+## Drafts
+
+A pack with DSpark stages drafts for a request that decodes alone: the stages propose a block of tokens, the trunk checks
+them in one step, and the round commits the ones the trunk would have picked itself. Greedy output is the same with drafts
+as without, byte for byte, because a round's rows run on the batched step's one-row words (`batch.verify`) and a refused
+draft leaves nothing behind in the request's state. Both Macs hold half of every stage, draft the same block and verify the
+same rows: the ids and confidences both act on are gathered. A request that shares a step decodes plainly from then on.
+
+The host must run a plugin's draft rounds on both ranks (`Caps.tensor_native_drafter`). Built against a kit without that bit
+the plugin loads no stages. `--no-mtp`, or the model's `"mtp": false` on both Macs, leaves them out too.
 
 ## What it needs
 
-- mlx-serve with batched text decode for tensor plugins (`Caps.tensor_batched`) and the loader fix for plugins that keep no
-  host weights. Neither is on main yet (links pending); this version was built against `8d9d4bfb3`, which has both on top of
-  [#1793](https://github.com/ddalcu/mlx-serve/pull/1793). Build the server and the kit from that same tree.
+- mlx-serve with batched text decode for tensor plugins (`Caps.tensor_batched`), the loader fix for plugins that keep no
+  host weights, and for drafts `Caps.tensor_native_drafter`. None is on main yet (links pending); this version was built
+  against `229dc29ac`, which has all three on top of [#1793](https://github.com/ddalcu/mlx-serve/pull/1793).
+  Build the server and the kit from that same tree.
   `MLX_SERVE_REF` stays the commit the model code was copied from (`60ae12c3e`, see `NOTICE`).
 - The same plugin version on both Macs: the load refuses two different ones.
 - Two Macs with an M5 or later, joined over Thunderbolt.
@@ -42,7 +50,7 @@ refuses a verify forward by name.
 ## Build and test
 
 ```sh
-# in an mlx-serve checkout that has both changes above
+# in an mlx-serve checkout that has the changes above
 zig build kit -Doptimize=ReleaseFast
 ln -sfn "$PWD"/zig-out/kit/mlx-serve-plugin-kit-* <this repo>/.kit/kit
 mlx_lib="$PWD/lib/mlx/lib"
@@ -55,7 +63,7 @@ mlx-serve plugin check zig-out/lib/libdsv41_tp.dylib
 mlx-serve plugin install zig-out/lib/libdsv41_tp.dylib
 ```
 
-`gpu-test` runs the kernel, pair and batch tests on an M5 or later only; elsewhere they are skipped. Its slot and refusal
+`gpu-test` runs the kernel, pair, batch and draft tests on an M5 or later only; elsewhere they are skipped. Its slot and refusal
 tests run everywhere, and so does "the host's weight load accepts a pack this plugin keeps nothing of", which fails with
 `NoWeightFiles` without the loader fix above.
 
@@ -82,8 +90,10 @@ only the sidecar is new. Then start the pair with `--dist tensor`.
 | `src/shard.zig` | The cut of a rank's half from a whole pack (copied) |
 | `src/cell.zig`, `src/kernel_text.zig` | The copied code's process-wide state and kernel text |
 | `src/deepseek_v41/batch.zig` | One decode step over several requests |
-| `src/pair_test.zig` | Both ranks in one process, which must end on the same logits |
+| `src/deepseek_v41/dspark.zig`, `src/deepseek_v41/round.zig` | The drafter (copied and changed), and what a round verifies and keeps |
+| `src/pair_test.zig` | Both ranks in one process, which must end on the same logits and the same draft rounds |
 | `src/batch_test.zig` | Batched steps against each request alone, byte for byte |
+| `src/draft_test.zig` | Draft rounds against plain steps: tokens, logits and the state left behind |
 | `tests/` | The one-request pin against `07234cb` |
 | `src/write_fixture.zig` | `zig build fixture`: the pair test's pack, on disk |
 | `src/deepseek_v41/`, `src/deepseek_v4/`, `src/glm5_next/`, `src/kernels/`, `src/gather_qmm_nax.zig`, `src/wide_tail.zig` | Copied from mlx-serve |

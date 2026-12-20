@@ -26,9 +26,29 @@ pub fn claims(t: abi.Str, config_json: abi.Str, dir: *const abi.PackDir) callcon
     return if (dir.has(marker)) .by_marker else .no;
 }
 
+/// Whether the host runs a plugin's draft rounds on every rank of a tensor group, which a plugin asks for by this bit of
+/// `Caps`. Built against a kit without it the plugin loads no drafter and decodes one token a step: such a host would draft
+/// on rank 0 alone. The one switch: every other part of the drafter follows `Parsed.spec.native_stages` (`drafts`).
+pub const drafts_bit = "tensor_native_drafter";
+pub const host_drafts = @hasField(abi.Caps, drafts_bit);
+
+/// Whether this load drafts (DSpark, `src/deepseek_v41/dspark.zig`).
+pub fn drafts(p: *const abi.Parsed) bool {
+    return p.spec.native_stages > 0;
+}
+
+/// Whether a model's settings (`--no-mtp` writes them too) leave its drafter on.
+pub fn draftsAllowed(settings_json: []const u8) bool {
+    const parsed = std.json.parseFromSlice(struct { mtp: ?std.json.Value = null }, std.heap.page_allocator, settings_json, .{ .ignore_unknown_fields = true }) catch return true;
+    defer parsed.deinit();
+    const v = parsed.value.mtp orelse return true;
+    return v != .bool or v.bool;
+}
+
 /// The copied V4.1 parse, then what a pair serves: text, each request's prompt whole in one forward (the plugin cuts it),
-/// the live requests' decode tokens as one step (`tensor_batched`, each with a state of its own). No prefix cache, images,
-/// DSpark, ablation or steering, none of which the generic tensor worker mirrors: the host refuses or skips each by these.
+/// the live requests' decode tokens as one step (`tensor_batched`, each with a state of its own), and one request's draft
+/// rounds where the host runs them (`host_drafts`). No prefix cache, images, ablation or steering, none of which the generic
+/// tensor worker mirrors: the host refuses or skips each by these.
 pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.Str, span: ?*const abi.LayerSpan, stub: bool, out: *abi.Parsed) callconv(.c) abi.Verdict {
     const v = v41.parse(dir, config_json, settings_json, span, stub, out);
     if (!v.isOk()) return v;
@@ -51,7 +71,11 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
     out.caps.experts_stream = false;
     out.caps.whole_prompt_prefill = true;
     out.placeholder_ids.image = 0;
-    out.spec.native_stages = 0;
+    const on = host_drafts and draftsAllowed(settings_json.slice());
+    if (!on) out.spec.native_stages = 0;
+    if (host_drafts) @field(out.caps, drafts_bit) = drafts(out);
+    // The host counts the committed token in a block (`nativeBlock`); the pack's block is its drafts.
+    out.spec.native_block = c.dsv4_dspark_block_size + 1;
     return .ok;
 }
 
@@ -59,6 +83,10 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
 
 const testing = std.testing;
 const fixture = @import("src/deepseek_v4/fixture.zig");
+
+test {
+    _ = @import("src/deepseek_v41/round.zig");
+}
 
 test "dsv41_tp: claims a V4.1 pack by its marker only" {
     const cfg = fixture.v41_config;
@@ -90,8 +118,25 @@ test "dsv41_tp: the caps ask the host for batched text decode and for nothing a 
     // What the host's `tensorSlots` reads (src/engines/mlx/cluster/distributed.zig): without any one of these it serves one
     // request at a time.
     try testing.expect(c.tensor_batched and c.batches_decode and c.owns_decode_state and c.slot_state and !c.streamed_weights);
-    // Drafts, the prefix cache, ablation and grouped prompts are refused or skipped by the host where these are off.
+    // The engine's drafters, the prefix cache, ablation and grouped prompts are refused or skipped by the host where these
+    // are off.
     try testing.expect(!c.verify_truncates and !c.spec_rollback and !c.spec_tree and !c.drafter and !c.dflash_capture);
-    try testing.expectEqual(0, p.spec.native_stages);
+    try testing.expect(!drafts(&p));
     try testing.expect(!c.prefix_cache and !c.ablation and !c.glp and !c.lora and !c.images and !c.batches_prefill);
+}
+
+test "dsv41_tp: a pack with DSpark stages drafts where the host runs both ranks' rounds and its settings leave it on" {
+    const cfg = fixture.v41_dspark_config;
+    const files = [_]kit.sdk.fixture.File{ .{ .name = "config.json", .bytes = cfg }, .{ .name = marker, .bytes = "{}" } };
+    const mem: kit.sdk.fixture.MemDir = .{ .files = &files };
+    for ([_][]const u8{ "", "{\"mtp\":true}", "{\"ctx_size\":4096}", "{\"mtp\":false,\"ctx_size\":4096}" }, [_]bool{ true, true, true, false }) |settings, on| {
+        try testing.expectEqual(on, draftsAllowed(settings));
+        var p: abi.Parsed = .{};
+        try testing.expect(parse(&mem.packDir(), .of(cfg), .of(settings), null, true, &p).isOk());
+        defer freeParsed(&p);
+        try testing.expectEqual(on and host_drafts, drafts(&p));
+        if (host_drafts) try testing.expectEqual(on, @field(p.caps, drafts_bit));
+        // Three drafts and the committed token.
+        try testing.expectEqual(4, p.spec.native_block);
+    }
 }

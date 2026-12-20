@@ -8,6 +8,9 @@
 //!     the experts, the hc expand) or copies MLX's one-row kernel (`rowWords`), so a weight is read once for them;
 //!   - everything else (MLX's own products, whose sums round by the row count, and a layer the fused kernels decline) runs a
 //!     row at a time.
+//!
+//! A draft round's verify (`verify`) is the same step with every row one request's: its state takes the rows in order, each
+//! before the next reads it, so row k gets the words of the k-th of as many one-row steps.
 
 const std = @import("std");
 const kit = @import("mlx_serve");
@@ -15,6 +18,7 @@ const mlx = kit.mlx;
 const log = kit.log;
 const dsv41 = @import("deepseek_v41.zig");
 const engram = @import("engram.zig");
+const dspark = @import("dspark.zig");
 const dkern = @import("decode/decode.zig");
 const gtwin = @import("decode/gemv_twin.zig");
 
@@ -149,11 +153,15 @@ fn cut(n: usize, most: usize, i: usize) ?[2]usize {
     return if (i < parts) .{ i * n / parts, (i + 1) * n / parts } else null;
 }
 
-/// What crosses layers in a step: every request's row of the stream and its mix in one array each (`sp`, one span of a row a
-/// request), and the picks each request's layers hand down.
+/// What crosses layers in a step: every row of the stream and its mix in one array each (`sp`, one span of a row a
+/// request), and the picks each row's layers hand down.
 const Step = struct {
+    /// Row k is `states[k]`'s token at position `at[k]`.
     states: []const *State,
+    at: []const usize,
     sp: *const dsv41.Spans,
+    /// A verify's main rows at each of the drafter's target layers.
+    main: [8]A = @splat(none),
     topks: [max_states]A = @splat(none),
     cands: [max_states]A = @splat(none),
 
@@ -162,6 +170,13 @@ const Step = struct {
             dsv41.hold(t, none);
             dsv41.hold(c, none);
         }
+        for (&b.main) |*x| dsv41.hold(x, none);
+    }
+
+    /// Row k is about to enter layer `li`'s state: a verify notes what a rewind to that row needs.
+    fn enter(b: *const Step, li: usize, k: usize) void {
+        const st = b.states[k];
+        if (st.verify) |*v| v.mark(li, k, &st.layers[li]);
     }
 
     fn shared(b: *const Step, k: usize) dsv41.Shared {
@@ -175,7 +190,7 @@ const Step = struct {
 };
 
 /// `ids[k]` forwarded at `states[k]`'s end, for each k: the rows' logits `[N, vocab]` f32 in that order (caller frees). N is
-/// 1..`max_states`, no state twice. After an error the states are not usable: some layers hold the token and some do not.
+/// 1..`max_states`, no state twice; the requests draft no more. After an error the states are not usable: some layers hold the token and some do not.
 pub fn step(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u32) !A {
     const N = states.len;
     if (N < 1 or N > max_states or ids.len != N) return error.Dsv41BatchWidth;
@@ -183,6 +198,33 @@ pub fn step(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []co
         if (st.decoder_stale) return error.Dsv41DecodeOnStaleState;
         if (std.mem.indexOfScalar(*State, states[0..k], st) != null) return error.Dsv41BatchState;
     }
+    // The host drafts for a request alone, and one that has had company decodes plainly to its end (`DistHooks`), so nobody
+    // would read the windows these steps would keep filling.
+    for (states) |st| st.stopDrafting();
+    return run(m, gpa, states, ids);
+}
+
+/// The most rows a verify takes: the windows' slack, which holds what a rewind leaves behind.
+pub const verify_rows = dsv41.RING_SLACK;
+
+/// `ids` forwarded at `st`'s end as one step, a row each: every row's logits `[N, vocab]` f32, the words of N one-row steps
+/// (caller frees). `st.settle` must end it with the rows to keep. After an error the state is not usable.
+pub fn verify(m: *Model, gpa: std.mem.Allocator, st: *State, ids: []const u32) !A {
+    const N = ids.len;
+    if (N < 1 or N > verify_rows) return error.Dsv41BatchWidth;
+    if (st.decoder_stale) return error.Dsv41DecodeOnStaleState;
+    if (st.verify != null) return error.Dsv41BatchState;
+    const pend = try st.gpa.alloc(A, m.n_layers * N * 2);
+    @memset(pend, none);
+    st.verify = .{ .n0 = st.n, .rows = N, .pend = pend };
+    const states: [verify_rows]*State = @splat(st);
+    return run(m, gpa, states[0..N], ids);
+}
+
+fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u32) !A {
+    const N = states.len;
+    var at: [max_states]usize = undefined;
+    for (at[0..N], states, 0..) |*p, st, k| p.* = st.n + std.mem.countScalar(*State, states[0..k], st);
 
     // Every request's n-grams off its own history, read and exchanged as one grid.
     const cols: usize = if (m.hash) |*h| h.cols() else 0;
@@ -207,7 +249,7 @@ pub fn step(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []co
     sp.ncols = cols;
     sp.prefetch = prefetch;
     sp.flight = &flight;
-    var b: Step = .{ .states = states, .sp = &sp };
+    var b: Step = .{ .states = states, .at = at[0..N], .sp = &sp };
     defer b.deinit();
     {
         var sc = Scope.init(gpa, m.s);
@@ -227,9 +269,9 @@ pub fn step(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []co
         // As one request's step: each layer goes to the GPU as it is built.
         ev.clearRetainingCapacity();
         try ev.appendSlice(gpa, &.{ sp.xs[0], sp.pres[0] });
-        for (states, b.topks[0..N], b.cands[0..N]) |st, t, c| {
+        for (states, b.topks[0..N], b.cands[0..N], 0..) |st, t, c, k| {
             for ([_]A{ t, c }) |x| if (x.ctx != null) try ev.append(gpa, x);
-            try dsv41.appendLayerState(gpa, &ev, &st.layers[li]);
+            if (k + 1 == N or states[k + 1] != st) try dsv41.appendLayerState(gpa, &ev, &st.layers[li]);
         }
         try dsv41.asyncEvalAll(ev.items);
     }
@@ -241,6 +283,7 @@ pub fn step(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []co
     const logits = try dsv41.headJoin(&sc, m, try sc.concat(parts[0..N], 0));
     try dsv41.asyncEvalAll(&.{logits});
     for (states) |st| st.n += 1;
+    if (states[0].ds.len > 0) dsv41.hold(&states[0].verify.?.main, try sc.concat(b.main[0..m.dspark.?.targets.len], -1));
     return sc.out(logits);
 }
 
@@ -249,6 +292,11 @@ fn layer(sc: *Scope, m: *Model, b: *Step, li: usize) !void {
     const ly = &m.layers[li];
     const sp = b.sp;
     const x = try engramIn(sc, m, sp, li);
+    if (b.states[0].ds.len > 0) if (m.dspark.?.target(li)) |t| {
+        var xs: [max_states]A = undefined;
+        for (xs[0..sp.L], 0..) |*o, k| o.* = try dspark.mainRow(sc, m, try row(sc, x, k));
+        dsv41.hold(&b.main[t], try sc.concat(xs[0..sp.L], 0));
+    };
     var sa: Split = undefined;
     const ao = try fusedAttention(sc, m, b, li, x, &sa) orelse try rowAttention(sc, m, b, li, x, &sa);
     const p = try ffnIn(sc, m, li, x, try dsv41.tpDecodeSum(sc, m, ao), &sa);
@@ -293,7 +341,7 @@ fn fusedAttention(sc: *Scope, m: *Model, b: *Step, li: usize, x: A, sa: *Split) 
     while (cut(N, dkern.max_rows, i)) |r| : (i += 1) {
         const lo, const hi = r;
         var pos: [dkern.max_rows]i32 = undefined;
-        for (b.states[lo..hi], pos[0 .. hi - lo]) |st, *p| p.* = @intCast(st.n);
+        for (b.at[lo..hi], pos[0 .. hi - lo]) |n, *p| p.* = @intCast(n);
         const a = try dkern.in_proj.run(sc, kp, m, ly, try sc.slice(x, 0, lo, hi), try sc.slice(b.sp.pres[0], 0, lo, hi)) orelse return null;
         const w = try dkern.wq_b.run(sc, m, kq, ly, li, a.qa, a.kv, a.z, try sc.ints(pos[0 .. hi - lo], &.{ci(hi - lo)})) orelse return null;
         sas[i] = w.sa;
@@ -309,24 +357,26 @@ fn fusedAttention(sc: *Scope, m: *Model, b: *Step, li: usize, x: A, sa: *Split) 
     var reads: [max_states]dsv41.FusedReads = undefined;
     for (b.states, rows[0..N], reads[0..N], 0..) |st, *rw, *rd, k| {
         var sh = b.shared(k);
-        rd.* = try dsv41.fusedReads(sc, m, st, li, rw, st.n, &sh);
+        b.enter(li, k);
+        rd.* = try dsv41.fusedReads(sc, m, st, li, rw, b.at[k], &sh);
         b.keep(k, &sh);
     }
-    if (try joinedOut(sc, m, b.states, li, rows[0..N], reads[0..N])) |ao| return ao;
+    if (try joinedOut(sc, m, b, li, rows[0..N], reads[0..N])) |ao| return ao;
     var ys: [max_states]A = undefined;
-    for (ys[0..N], b.states, 0..) |*y, st, k| y.* = try dsv41.fusedAttnOut(sc, m, st, li, &rows[k], st.n, reads[k]);
+    for (ys[0..N], b.states, 0..) |*y, st, k| y.* = try dsv41.fusedAttnOut(sc, m, st, li, &rows[k], b.at[k], reads[k]);
     return try sc.concat(ys[0..N], 0);
 }
 
 /// `dsv41.fusedAttnOut` of every row with `wo_a`'s and `wo_b`'s weights read once for several: each request's scores on their
 /// own, then runs of neighbours whose keys were cut into the same number of splits. Null where a launch declines.
-fn joinedOut(sc: *Scope, m: *const Model, states: []const *State, li: usize, rows: []const dsv41.FusedRows, reads: []const dsv41.FusedReads) !?A {
+fn joinedOut(sc: *Scope, m: *const Model, b: *const Step, li: usize, rows: []const dsv41.FusedRows, reads: []const dsv41.FusedReads) !?A {
     const ka = m.dec.attn orelse return null;
     const kw = m.batch.wo_a orelse return null;
     const ly = &m.layers[li];
+    const states = b.states;
     var parts: [max_states]dkern.attn.Partials = undefined;
-    for (states, rows, reads, parts[0..states.len]) |st, rw, rd, *p|
-        p.* = try dsv41.tailPartials(sc, m, ka, rw.q, st.layers[li].win, rd.fresh, rd.comp, rd.topk, st.n, dsv41.attnScale(m)) orelse return null;
+    for (states, b.at, rows, reads, parts[0..states.len]) |st, n, rw, rd, *p|
+        p.* = try dsv41.tailPartials(sc, m, ka, rw.q, st.layers[li].win, rd.fresh, rd.comp, rd.topk, n, dsv41.attnScale(m)) orelse return null;
     var oas: [max_states]A = undefined;
     var n: usize = 0;
     var lo: usize = 0;
@@ -334,7 +384,7 @@ fn joinedOut(sc: *Scope, m: *const Model, states: []const *State, li: usize, row
         var hi = lo + 1;
         while (hi < states.len and hi - lo < dkern.wo_a.lone_rows and parts[hi].splits == parts[lo].splits) hi += 1;
         var pos: [dkern.wo_a.lone_rows]i32 = undefined;
-        for (states[lo..hi], pos[0 .. hi - lo]) |st, *p| p.* = @intCast(st.n);
+        for (b.at[lo..hi], pos[0 .. hi - lo]) |at, *p| p.* = @intCast(at);
         var joined: [3]A = undefined;
         inline for (.{ "acc", "m", "l" }, &joined) |f, *j| {
             var xs: [dkern.wo_a.lone_rows]A = undefined;
@@ -357,7 +407,8 @@ fn rowAttention(sc: *Scope, m: *Model, b: *Step, li: usize, x: A, sa: *Split) !A
         try dsv41.runRegion(sc, m, li, .attn_in, &.{ try row(sc, x, k), try row(sc, b.sp.pres[0], k) }, &a);
         s.* = .{ .pre = a[0], .post = a[1], .comb = a[2] };
         var sh = b.shared(k);
-        y.* = try dsv41.attentionPart(sc, m, st, li, a[3], st.n, &sh, null);
+        b.enter(li, k);
+        y.* = try dsv41.attentionPart(sc, m, st, li, a[3], b.at[k], &sh, null);
         b.keep(k, &sh);
     }
     sa.* = try joinSplits(sc, sas[0..N]);
