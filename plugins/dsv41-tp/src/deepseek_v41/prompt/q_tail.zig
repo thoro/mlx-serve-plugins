@@ -8,9 +8,11 @@
 //! scores' operands are the same bf16 words in the same steps on the same tensor op, so the same scores. A span the
 //! gather declines (another shape, the f32 core) gets the whole roped heads as before. One fresh 0.94 GB buffer and its
 //! copy pass fewer a layer.
-//! copied_from: mlx-serve src/plugins/deepseek_v41/prompt/q_tail.zig at 60ae12c3 (trimmed).
+//! copied_from: mlx-serve src/plugins/deepseek_v41/prompt/q_tail.zig at 60ae12c3 (imports rewired to the plugin kit).
 const kernelSource = @import("../../kernel_text.zig").source;
 
 /// The kernels' text (the model builds them at load).
 pub const rope_tail_only_source = kernelSource("plugins/deepseek_v41/kernels/rope_tail_only.metal");
+/// `rope_tail_only` by rope pair, its angle made once for every head of a row (`Dsv41Model.rope_pairs`).
+pub const rope_tail_pairs_source = kernelSource("plugins/deepseek_v41/kernels/rope_tail_pairs.metal");
 pub const attn_qk_t_source = kernelSource("plugins/deepseek_v41/kernels/attn_qk_t.metal");
