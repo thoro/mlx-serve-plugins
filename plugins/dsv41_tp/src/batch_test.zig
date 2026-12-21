@@ -488,3 +488,68 @@ pub fn run(comptime P: type, comptime pack: anytype, rank: u32) !void {
     try testing.expectEqual(rig.recorded.items.len, rig.replay.?);
     try testing.expectEqual(2, tracing.*.?.waited);
 }
+
+/// A full group on the release kernels. All slots reject their drafts on the first pass through
+/// the trunk, so the second token follows the same prefix as the fixed-input reference. A slot
+/// with a zero cap in round one must be able to draft in round two.
+pub fn groups(comptime P: type, comptime pack: anytype) !void {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    var rig: Rig(P) = undefined;
+    try rig.open(pack, 0, true);
+    defer rig.close();
+    try rig.runAlone();
+    const nd = P.drafter;
+    const n = lens.len;
+    var saved: [2][n]abi.Round = undefined;
+    rig.recording = true;
+    for (0..2) |pass| {
+        if (pass == 1) rig.replay = 0;
+        var slots: [n]u32 = undefined;
+        for (&slots, 0..) |*slot, i| {
+            slot.* = @intCast(100 - i);
+            _ = try rig.start(slot.*, i);
+        }
+        defer for (slots) |slot| rig.release(slot);
+        for (&saved, 0..) |*rounds, t| {
+            var ids: [n]u32 = undefined;
+            var pos: [n]u32 = undefined;
+            var fs: [n]abi.Forward = undefined;
+            var outs: [n]abi.ForwardOut = @splat(.{});
+            var keep: [n]u32 = undefined;
+            for (&fs, 0..) |*f, i| {
+                ids[i] = stepToken(i, t);
+                pos[i] = @intCast(lens[i] + t);
+                f.* = .{
+                    .mode = .verify,
+                    .rows = 1,
+                    .slots = .of(slots[i..][0..1]),
+                    .tokens = .of(ids[i..][0..1]),
+                    .positions = .of(pos[i..][0..1]),
+                    .accept_cap = if (t == 0) @intCast(i % 4) else 3,
+                    .settles_round = true,
+                };
+                keep[i] = if (t == 0) 0 else @intCast(i % 4);
+            }
+            Peer.sums = 0;
+            try testing.expect(nd.verify_group.?(rig.m, &fs, &outs, n).isOk());
+            defer for (outs) |o| {
+                _ = mlx.mlx_array_free(.{ .ctx = o.logits.ctx });
+            };
+            const mdl = rig.m.mdl;
+            try testing.expectEqual(2 * (mdl.n_layers + mdl.dspark.?.stages.len), Peer.sums);
+            for (outs, fs, 0..) |o, f, i| {
+                try testing.expectEqual(f.accept_cap + 1, o.round.n);
+                try testing.expectEqual(ids[i], o.round.tokens[0]);
+                if (pass == 0) rounds[i] = o.round else try testing.expectEqualDeep(rounds[i], o.round);
+                const x: A = .{ .ctx = o.logits.ctx };
+                try mlx.check(mlx.mlx_array_eval(x));
+                try testing.expectEqualSlices(c_int, &.{ @intCast(o.round.n), @intCast(rig.vocab) }, mlx.getShape(x));
+                const rows = try rig.observe(mlx.mlx_array_data_float32(x).?[0 .. o.round.n * rig.vocab]);
+                try expectRounding(rig.alone[i][t + 1], rows[0..rig.vocab]);
+            }
+            try testing.expect(nd.finish_group.?(rig.m, &slots, &keep, &outs, n).isOk());
+            for (outs, 0..) |o, i| try testing.expectEqual(pos[i] + 1 + keep[i], o.round.position);
+        }
+    }
+    try testing.expectEqual(rig.recorded.items.len, rig.replay.?);
+}

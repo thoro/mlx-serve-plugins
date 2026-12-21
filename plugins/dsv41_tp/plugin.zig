@@ -1,7 +1,7 @@
 //! dsv41_tp: DeepSeek-V4.1 served on a two-Mac tensor pair through the server's generic tensor route. Each Mac holds
 //! half of every expert and attention head and runs the whole forward on the same ids; the ranks meet only in the
-//! collectives the host lends (`LoadCtx.distOps`). The model is the server's own, copied (`src/deepseek_v41`, pinned by
-//! `MLX_SERVE_REF`); this file is its table for the pair. A load anywhere but on a two-rank tensor group is refused by
+//! collectives the host lends (`LoadCtx.distOps`). The model is the server's own, copied (`src/deepseek_v41`, see
+//! `NOTICE`); this file is its table for the pair. A load anywhere but on a two-rank tensor group is refused by
 //! name, so a marked pack on one Mac fails its load rather than running on another path.
 
 const std = @import("std");
@@ -20,7 +20,7 @@ const fixture = @import("src/deepseek_v4/fixture.zig");
 pub const config = @import("config.zig");
 
 /// Shown at install and in Settings.
-pub const version = "0.3.0";
+pub const version = "0.4.0";
 
 pub const plugin = kit.sdk.Plugin{
     .name = "dsv41_tp",
@@ -56,8 +56,15 @@ const Model = struct {
     /// Each live request's decode state, by the slot id the host names it with on both ranks: made by its first forward
     /// (position 0), freed by `releaseSlot`.
     slots: std.AutoHashMapUnmanaged(u32, *dsv41.State) = .empty,
-    /// The sampled round whose verdict is out (`draftVerify`, until `draftFinish`).
-    open: ?struct { slot: u32, round: Round } = null,
+    /// Split verifies awaiting rank zero's counts, in the order it sent them. A solo verify uses entry zero.
+    open: [round.max_slots]Round = undefined,
+    n_open: usize = 0,
+
+    /// A replacement verify or a release abandons the whole outstanding group. No row was committed.
+    fn discard(m: *Model) void {
+        for (m.open[0..m.n_open]) |*r| r.st.discard(m.mdl);
+        m.n_open = 0;
+    }
 
     /// `slot`'s state, fresh: a forward at position 0 starts its request over.
     fn start(m: *Model, slot: u32) !*dsv41.State {
@@ -78,9 +85,7 @@ const Model = struct {
 
     fn drop(m: *Model, slot: u32) void {
         const e = m.slots.fetchRemove(slot) orelse return;
-        if (m.open) |o| if (o.slot == slot) {
-            m.open = null;
-        };
+        if (e.value.verify != null) m.discard();
         e.value.deinit();
         gpa.destroy(e.value);
     }
@@ -331,7 +336,19 @@ fn handOut(m: *const Model, logits: A, want: abi.Logits) !A {
     return o;
 }
 
-pub const native_drafter: abi.NativeDrafter = .{ .step = &draftStep, .verify = &draftVerify, .finish = &draftFinish, .active = &draftsHere };
+pub const native_drafter: abi.NativeDrafter = .{
+    .step = &draftStep,
+    .verify = &draftVerify,
+    .finish = &draftFinish,
+    .active = &draftsHere,
+    .verify_group = &draftVerifyGroup,
+    .finish_group = &draftFinishGroup,
+    .group_width = &groupWidth,
+};
+
+fn groupWidth(_: *anyopaque) callconv(.c) u32 {
+    return round.max_slots;
+}
 
 /// Whether this load drafts: the stages are in the pack and the launch left them on.
 fn draftsHere(mp: *anyopaque) callconv(.c) bool {
@@ -341,9 +358,8 @@ fn draftsHere(mp: *anyopaque) callconv(.c) bool {
 
 /// One request's draft round: the committed token and the drafts after it, verified.
 const Round = struct {
+    slot: u32,
     st: *dsv41.State,
-    /// The state's end before the round.
-    p0: u64,
     /// The rows' ids, the committed token first.
     ids: [1 + round.max_drafts]u32,
     block: round.Block = .{},
@@ -360,43 +376,63 @@ fn roundServed(m: *Model, f: *const abi.Forward) Verdict {
     }.no;
     if (m.mdl.dspark == null) return no("this load has no drafter");
     if (f.ablation != null) return no("no directional ablation on a tensor pair");
-    if (f.slots.len != 1 or f.tokens.len != 1 or f.positions.len != 1) return no("a draft round takes one request and its one committed token");
+    if (f.rows != 1 or f.slots.len != 1 or f.tokens.len != 1 or f.positions.len != 1) return no("a draft round takes one request and its one committed token");
     if (f.tokens.slice()[0] >= m.cfg.vocab_size) return Verdict.refuse(.failed, "dsv41_tp: token id past the vocabulary");
+    const copy = f.draft_ids.slice();
+    for (copy[0..round.allowed(copy, f.accept_cap, f.stop_ids.slice())]) |id| {
+        if (id >= m.cfg.vocab_size) return Verdict.refuse(.failed, "dsv41_tp: copied draft id past the vocabulary");
+    }
     if (m.at(f.slots.slice()[0], f.positions.slice()[0]) == null) return Verdict.refuse(.failed, "dsv41_tp: the position does not follow the slot's state");
     return .ok;
 }
 
-/// Drafts after `f`'s committed token, or takes the host's drafts (a copy of the context), and verifies them: the rows'
-/// logits `[rows, vocab]` f32 (caller frees). The state stands past every row until `closeRound`.
-fn openRound(m: *Model, f: *const abi.Forward, r: *Round) !A {
-    const slot = f.slots.slice()[0];
-    const t1 = f.tokens.slice()[0];
-    const stops = f.stop_ids.slice();
-    const st = m.at(slot, f.positions.slice()[0]).?;
-    r.* = .{ .st = st, .p0 = st.n, .ids = undefined };
-    if (f.draft_ids.len > 0) {
-        r.block.n = round.allowed(f.draft_ids.slice(), f.accept_cap, stops);
-        @memcpy(r.block.ids[0..r.block.n], f.draft_ids.slice()[0..r.block.n]);
-    } else if (f.accept_cap > 0 and st.ds.len > 0) {
-        r.block = try dspark.draft(m.mdl, gpa, st, t1);
-        r.drafted = true;
-        r.block.n = round.worth(&r.block, round.allowed(r.block.ids[0..r.block.n], f.accept_cap, stops), &st.calib, f.round_ms.slice());
+/// The host can mix copies, stage drafts and plain tokens in one verify. Compact just the stage
+/// inputs, then put every block back in host order for the single trunk pass.
+fn openRounds(m: *Model, fs: []const abi.Forward, rounds: []Round, logits: []A) !void {
+    var states: [round.max_slots]*dsv41.State = undefined;
+    var first: [round.max_slots]u32 = undefined;
+    var drafts: [round.max_slots]*round.Block = undefined;
+    var count: usize = 0;
+    for (fs, rounds) |*f, *r| {
+        const slot = f.slots.slice()[0];
+        const st = m.at(slot, f.positions.slice()[0]).?;
+        r.* = .{ .slot = slot, .st = st, .ids = undefined };
+        r.ids[0] = f.tokens.slice()[0];
+        if (f.draft_ids.len > 0) {
+            r.block.n = round.allowed(f.draft_ids.slice(), f.accept_cap, f.stop_ids.slice());
+            @memcpy(r.block.ids[0..r.block.n], f.draft_ids.slice()[0..r.block.n]);
+        } else if (f.accept_cap > 0 and st.ds.len == m.mdl.dspark.?.stages.len) {
+            r.drafted = true;
+            states[count] = st;
+            first[count] = r.ids[0];
+            drafts[count] = &r.block;
+            count += 1;
+        }
     }
-    r.ids[0] = t1;
-    @memcpy(r.ids[1..][0..r.block.n], r.block.ids[0..r.block.n]);
-    return batch.verify(m.mdl, gpa, st, r.ids[0 .. 1 + r.block.n]);
+    try dspark.draft(m.mdl, gpa, states[0..count], first[0..count], drafts[0..count]);
+    var blocks: [round.max_slots]batch.Block = undefined;
+    for (fs, rounds, blocks[0..fs.len]) |*f, *r, *block| {
+        if (r.drafted) {
+            const n = round.allowed(r.block.ids[0..r.block.n], f.accept_cap, f.stop_ids.slice());
+            r.block.n = round.worth(&r.block, n, &r.st.calib, f.round_ms.slice());
+        }
+        @memcpy(r.ids[1..][0..r.block.n], r.block.ids[0..r.block.n]);
+        block.* = .{ .st = r.st, .ids = r.ids[0 .. 1 + r.block.n] };
+    }
+    try batch.verify(m.mdl, gpa, blocks[0..fs.len], logits);
 }
 
 /// Commits the round's token and its first `accepted` drafts; the rest leave no trace.
 fn closeRound(m: *Model, r: *const Round, accepted: u32) !void {
-    if (accepted > r.block.n) return error.Dsv41TpAccepted;
+    std.debug.assert(accepted <= r.block.n);
     try r.st.settle(m.mdl, 1 + accepted);
     if (r.drafted) for (r.block.sure[0..@min(r.block.n, accepted + 1)], 0..) |c, k| r.st.calib.observe(c, k < accepted);
 }
 
-/// A round broke off: some layers hold its rows and some do not, so its request's state goes.
-fn roundLost(m: *Model, slot: u32, e: anyerror) Verdict {
-    m.drop(slot);
+/// A pass broke off with some layers advanced. Drop every participating state.
+fn roundLost(m: *Model, rounds: []const Round, e: anyerror) Verdict {
+    m.n_open = 0;
+    for (rounds) |*r| m.drop(r.slot);
     std.log.err("dsv41_tp: the draft round failed: {t}", .{e});
     return Verdict.named(.failed, @errorName(e));
 }
@@ -407,53 +443,75 @@ fn draftStep(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callco
     const m: *Model = @ptrCast(@alignCast(mp));
     const served = roundServed(m, f);
     if (!served.isOk()) return served;
-    stepRound(m, f, out) catch |e| return roundLost(m, f.slots.slice()[0], e);
+    if (m.n_open != 0) return Verdict.refuse(.failed, "dsv41_tp: a verify is still open");
+    stepRound(m, f, out) catch |e| return roundLost(m, m.open[0..1], e);
     return .ok;
 }
 
 fn stepRound(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
-    var r: Round = undefined;
-    const logits = try openRound(m, f, &r);
-    defer _ = mlx.mlx_array_free(logits);
+    var logits: [1]A = undefined;
+    try openRounds(m, &.{f.*}, m.open[0..1], &logits);
+    const r = &m.open[0];
+    defer _ = mlx.mlx_array_free(logits[0]);
     const n = 1 + r.block.n;
     var best: [1 + round.max_drafts]i32 = undefined;
-    try dspark.greedy(gpa, m.mdl, logits, .{ .ctx = f.suppress_mask.ctx }, best[0..n]);
+    try dspark.greedy(gpa, m.mdl, logits[0], .{ .ctx = f.suppress_mask.ctx }, best[0..n]);
     const accepted = round.kept(best[0..n], r.ids[1..n]);
-    try closeRound(m, &r, accepted);
+    try closeRound(m, r, accepted);
     out.round = .{ .n = 1 + accepted, .accepted = accepted, .next_token = @intCast(best[accepted]), .rows = n, .position = r.st.n };
     @memcpy(out.round.tokens[0 .. 1 + accepted], r.ids[0 .. 1 + accepted]);
 }
 
-/// The first half of a sampled request's round (`NativeDrafter.verify`): the rows and their logits for the host to accept.
-/// The drafts are the drafter's likeliest ids (no `draft_probs`), so `draft_temperature` goes unread.
+/// Solo sampling uses the same split round. The drafts are point masses, so the host needs no draft_probs.
 fn draftVerify(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) Verdict {
+    return draftVerifyGroup(mp, @ptrCast(f), @ptrCast(out), 1);
+}
+
+fn draftFinish(mp: *anyopaque, accepted: u32, out: *abi.ForwardOut) callconv(.c) Verdict {
     const m: *Model = @ptrCast(@alignCast(mp));
-    if (m.open) |*o| {
-        // The host gave that round up before its verdict.
-        const slot = o.slot;
-        m.open = null;
-        if (m.slots.get(slot)) |st| st.settle(m.mdl, 0) catch |e| return roundLost(m, slot, e);
+    if (m.n_open != 1) return Verdict.refuse(.failed, "dsv41_tp: no solo verify is open");
+    return draftFinishGroup(mp, &.{m.open[0].slot}, &.{accepted}, @ptrCast(out), 1);
+}
+
+/// Validate the entire input before either rank starts a collective.
+fn draftVerifyGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOut, n: u32) callconv(.c) Verdict {
+    const m: *Model = @ptrCast(@alignCast(mp));
+    if (n == 0 or n > round.max_slots) return Verdict.refuse(.unsupported, "dsv41_tp: invalid verify group width");
+    m.discard();
+    for (fs[0..n], 0..) |*f, i| {
+        if (f.mode != .verify) return Verdict.refuse(.unsupported, "dsv41_tp: expected a verify input");
+        const served = roundServed(m, f);
+        if (!served.isOk()) return served;
+        for (fs[0..i]) |*prev| if (prev.slots.slice()[0] == f.slots.slice()[0])
+            return Verdict.refuse(.failed, "dsv41_tp: duplicate slot in a verify group");
     }
-    const served = roundServed(m, f);
-    if (!served.isOk()) return served;
-    const slot = f.slots.slice()[0];
-    var r: Round = undefined;
-    const logits = openRound(m, f, &r) catch |e| return roundLost(m, slot, e);
-    m.open = .{ .slot = slot, .round = r };
-    const n = 1 + r.block.n;
-    out.logits = .{ .ctx = logits.ctx };
-    out.round = .{ .n = n, .rows = n, .position = r.p0 };
-    @memcpy(out.round.tokens[0..n], r.ids[0..n]);
+    const rounds = m.open[0..n];
+    var logits: [round.max_slots]A = undefined;
+    openRounds(m, fs[0..n], rounds, logits[0..n]) catch |e| return roundLost(m, rounds, e);
+    m.n_open = n;
+    for (rounds, logits[0..n], outs[0..n]) |*r, x, *out| {
+        const rows = 1 + r.block.n;
+        out.logits = .{ .ctx = x.ctx };
+        out.round = .{ .n = rows, .rows = rows, .position = r.st.verify.?.n0 };
+        @memcpy(out.round.tokens[0..rows], r.ids[0..rows]);
+    }
     return .ok;
 }
 
-/// The second half: the host kept the first `accepted` drafts, on every rank.
-fn draftFinish(mp: *anyopaque, accepted: u32, out: *abi.ForwardOut) callconv(.c) Verdict {
+/// Rank zero sends the count of accepted drafts after each slot's committed token. Check every
+/// count and the original order before settling even the first slot.
+fn draftFinishGroup(mp: *anyopaque, slots: [*]const u32, accepted: [*]const u32, outs: [*]abi.ForwardOut, n: u32) callconv(.c) Verdict {
     const m: *Model = @ptrCast(@alignCast(mp));
-    const o = m.open orelse return Verdict.refuse(.failed, "dsv41_tp: no verify is open");
-    m.open = null;
-    closeRound(m, &o.round, accepted) catch |e| return roundLost(m, o.slot, e);
-    out.round.position = o.round.st.n;
+    if (n == 0 or n != m.n_open) return Verdict.refuse(.failed, "dsv41_tp: no matching verify group");
+    const rounds = m.open[0..n];
+    for (rounds, slots[0..n], accepted[0..n]) |*r, slot, keep| {
+        if (slot != r.slot or keep > r.block.n) return Verdict.refuse(.failed, "dsv41_tp: slot or accepted count does not match the verify");
+    }
+    m.n_open = 0;
+    for (rounds, accepted[0..n], outs[0..n]) |*r, keep, *out| {
+        closeRound(m, r, keep) catch |e| return roundLost(m, rounds, e);
+        out.round.position = r.st.n;
+    }
     return .ok;
 }
 
@@ -766,10 +824,10 @@ const Driven = struct {
     pub const table = plugin_file.table;
     pub const drafter = plugin_file.native_drafter;
     pub const load = loadModel;
+    pub const start = plugin_file.Model.start;
     pub const unload = plugin_file.unload;
     pub const dist = &plugin_file.dist;
     pub const forward = run;
-    pub const start = plugin_file.Model.start;
     pub const together = runBatch;
 };
 const plugin_file = @This();
@@ -784,6 +842,18 @@ test "dsv41_tp drafts: the same on the fused decode kernels, in the release's we
 
 test "dsv41_tp drafts: both ranks of a pair with Engram tables run the same rounds, to the plain steps' tokens and state" {
     try pair_test.drafts(Driven, fixture.v41EngramDsparkFiles);
+}
+
+test "dsv41_tp group: CPU ranks agree on mixed drafts and rewind each slot to its own prefix" {
+    try pair_test.cpuGroups(Driven);
+}
+
+test "dsv41_tp group: both ranks repeat verified IDs, logits and rewinds with Engram" {
+    try pair_test.groups(Driven, fixture.v41EngramDsparkFiles);
+}
+
+test "dsv41_tp group: sixteen requests repeat mixed-width rounds on the release kernels" {
+    try batch_test.groups(Driven, fixture.v41ReleaseDsparkFiles);
 }
 
 test "dsv41_tp drafts: a rewind leaves the state the kept rows alone leave" {

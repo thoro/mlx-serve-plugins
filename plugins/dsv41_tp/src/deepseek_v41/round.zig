@@ -4,6 +4,9 @@
 const std = @import("std");
 const rounds = @import("mlx_serve").spec.rounds;
 
+/// P9's tensor scheduler groups at most this many requests per round.
+pub const max_slots = 16;
+
 /// The most drafts a round verifies: they and the committed token fit the window ring's slack.
 pub const max_drafts = rounds.MAX_DRAFTS;
 
