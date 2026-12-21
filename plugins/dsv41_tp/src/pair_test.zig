@@ -5,6 +5,7 @@ const kit = @import("mlx_serve");
 const abi = kit.abi.plugin;
 const mlx = kit.mlx;
 const device = kit.mlx_device;
+const dsv41 = @import("deepseek_v41/deepseek_v41.zig");
 const digest = @import("draft_test.zig").digest;
 const testing = std.testing;
 
@@ -15,6 +16,7 @@ const A = mlx.mlx_array;
 /// at least one more). A part not there yet stands as zeros. Sums add in rank order on both ranks.
 const Group = struct {
     var rank: usize = 0;
+    var cpu: ?mlx.mlx_stream = null;
     var parts: [2]std.ArrayList(A) = @splat(.empty);
     var prev: [2]std.ArrayList(A) = @splat(.empty);
 
@@ -56,7 +58,7 @@ const Group = struct {
             try mlx.check(mlx.mlx_array_set(other, there[k]))
         else {
             const sh = mlx.getShape(x);
-            try mlx.check(mlx.mlx_zeros(other, sh.ptr, sh.len, mlx.mlx_array_dtype(x), mlx.gpuStream()));
+            try mlx.check(mlx.mlx_zeros(other, sh.ptr, sh.len, mlx.mlx_array_dtype(x), cpu orelse mlx.gpuStream()));
         }
         return both;
     }
@@ -71,8 +73,8 @@ const Group = struct {
         if (gathers) {
             const vec = mlx.mlx_vector_array_new_data(&both, 2);
             defer _ = mlx.mlx_vector_array_free(vec);
-            try mlx.check(mlx.mlx_concatenate_axis(&o, vec, 0, mlx.gpuStream()));
-        } else try mlx.check(mlx.mlx_add(&o, both[0], both[1], mlx.gpuStream()));
+            try mlx.check(mlx.mlx_concatenate_axis(&o, vec, 0, cpu orelse mlx.gpuStream()));
+        } else try mlx.check(mlx.mlx_add(&o, both[0], both[1], cpu orelse mlx.gpuStream()));
         try mlx.check(mlx.mlx_array_eval(o));
         return o;
     }
@@ -280,4 +282,196 @@ pub fn drafts(comptime P: type, comptime pack: anytype) !void {
         if (t < p.plain[0].len) for (p.states, p.left) |plain, left| try testing.expectEqual(plain[t], left[k]);
         std.debug.print("PAIR DRAFTS {d} of {d} kept\n", .{ a.accepted, a.rows - 1 });
     }
+}
+
+/// A CPU pair with identity embeddings and trunk heads. The Markov head strongly prefers
+/// (previous id + 1) % 8. This crosses the shard boundary in both directions. No Metal layers
+/// run, but the draft head, collectives, batched verify, history and settle are the plugin's own.
+pub fn cpuGroups(comptime P: type) !void {
+    const nd = P.table.spec.?.native_drafter.?;
+    try testing.expect(nd.verify_group != null and nd.finish_group != null);
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var sc = dsv41.Scope.init(testing.allocator, s);
+    defer sc.deinit();
+    Group.cpu = s;
+    defer Group.cpu = null;
+    defer Group.leave();
+    dsv41.clusterHooks().tp_gather = struct {
+        fn gather(x: A) !A {
+            return Group.combine(x, true);
+        }
+    }.gather;
+    defer dsv41.clusterHooks().* = .{};
+
+    var identity: [8][8]f32 = @splat(@splat(0));
+    var markov = identity;
+    var map: [8]u32 = undefined;
+    for (0..8) |i| {
+        identity[i][i] = 1;
+        markov[(i + 1) % 8][i] = 8;
+        map[i] = @intCast(i);
+    }
+    const embed = try sc.keep(mlx.mlx_array_new_data(&identity, &[_]c_int{ 8, 8 }, 2, .float32));
+    const bias = try sc.keep(mlx.mlx_array_new_data(&markov, &[_]c_int{ 8, 8 }, 2, .float32));
+    var models: [2]P.Model = undefined;
+    var trunks: [2]dsv41.Dsv41Model = undefined;
+    var pair: Pair(P) = undefined;
+    for (&models, &trunks, &pair.ranks, 0..) |*m, *mdl, *rank, r| {
+        const lo = 4 * r;
+        mdl.s = s;
+        mdl.cfg = .{ .vocab_size = 8, .hidden_size = 8, .dsv4_hc_mult = 4 };
+        mdl.act = .float32;
+        mdl.vocab = 8;
+        mdl.n_layers = 0;
+        mdl.batch = .{};
+        mdl.engrams = &.{};
+        mdl.hash = .{ .n_layers = 0, .max_ngram = 2, .heads = 1, .pad = 0 };
+        mdl.token_map = &map;
+        mdl.embed = .{ .w = embed };
+        mdl.norm = try sc.ones(&.{8}, .float32);
+        mdl.head_part = .{ .lin = .{ .w = try sc.slice(embed, 0, lo, lo + 4) }, .lo = lo, .hi = lo + 4, .rows = 4, .size = 2 };
+        mdl.dspark = .{
+            .stages = &.{},
+            .targets = &.{},
+            .block = 3,
+            .heads = .{
+                .main_proj = undefined,
+                .main_norm = undefined,
+                .norm = mdl.norm,
+                .embed = embed,
+                .head = try sc.slice(bias, 0, lo, lo + 4),
+                // Different local confidences. Both ranks must learn from rank zero's.
+                .conf = if (r == 0) try sc.zeros(&.{ 1, 16 }, .float32) else try sc.ones(&.{ 1, 16 }, .float32),
+            },
+        };
+        m.* = .{ .cfg = mdl.cfg, .weights = undefined, .mdl = mdl, .s = s };
+        rank.* = m;
+    }
+    defer for (&models) |*m| {
+        while (m.slots.count() > 0) {
+            var it = m.slots.keyIterator();
+            P.table.release_slot.?(m, it.next().?.*);
+        }
+        m.slots.deinit(std.heap.c_allocator);
+    };
+    try testing.expectEqual(16, nd.group_width.?(&models[0]));
+
+    const Program = struct {
+        const slots = [_]u32{ 91, 4, 17 };
+        const starts = [_]u32{ 5, 2, 9 };
+        const tokens = [_]u32{ 2, 6, 5 };
+        const accepted = [_]u32{ 1, 0, 2 };
+        n: u32,
+        verified: [2][3]abi.Round = undefined,
+        picks: [2][3][4]u32 = undefined,
+
+        fn run(p: *@This(), rank: usize, m: *P.Model) !void {
+            var fs: [3]abi.Forward = undefined;
+            var outs: [3]abi.ForwardOut = @splat(.{});
+            const n = p.n;
+            for (fs[0..n], 0..) |*f, i| {
+                const st = try P.start(m, slots[i]);
+                st.n = starts[i];
+                try st.hist.appendNTimes(st.gpa, 0, st.n);
+                f.* = .{
+                    .mode = .verify,
+                    .rows = 1,
+                    .tokens = .of(tokens[i..][0..1]),
+                    .slots = .of(slots[i..][0..1]),
+                    .positions = .of(starts[i..][0..1]),
+                    .accept_cap = if (i == 1) 2 else 3,
+                    .settles_round = true,
+                };
+            }
+            if (n == 3) {
+                // Compact the two live drafter slots around a copy that ends at a stop id.
+                fs[1].draft_ids = .of(&.{ 7, 3, 5 });
+                fs[1].stop_ids = .of(&.{3});
+            }
+            try testing.expect(nd.verify_group.?(m, &fs, &outs, n).isOk());
+            defer freeLogits(outs[0..n]);
+            for (outs[0..n], 0..) |o, i| {
+                p.verified[rank][i] = o.round;
+                const logits: A = .{ .ctx = o.logits.ctx };
+                try testing.expectEqualSlices(c_int, &.{ @intCast(o.round.n), 8 }, mlx.getShape(logits));
+                var picks = mlx.mlx_array_new();
+                defer _ = mlx.mlx_array_free(picks);
+                try mlx.check(mlx.mlx_argmax_axis(&picks, logits, -1, false, m.s));
+                try mlx.check(mlx.mlx_array_eval(picks));
+                @memcpy(p.picks[rank][i][0..o.round.n], mlx.mlx_array_data_uint32(picks).?[0..o.round.n]);
+            }
+            // Three shared Markov gathers and exactly one trunk gather.
+            try testing.expectEqual(4, Group.parts[rank].items.len);
+            try testing.expectEqualSlices(c_int, &.{ 2, 3 }, mlx.getShape(Group.parts[rank].items[0]));
+            try testing.expectEqualSlices(c_int, &.{ if (n == 2) 7 else 10, 4 }, mlx.getShape(Group.parts[rank].items[3]));
+            try testing.expect(!nd.finish_group.?(m, &.{ 4, 91, 17 }, &accepted, &outs, n).isOk());
+            try testing.expect(!nd.finish_group.?(m, &slots, &.{ 1, 4, 2 }, &outs, n).isOk());
+            try testing.expect(m.slots.get(slots[0]).?.verify != null);
+            try testing.expect(nd.finish_group.?(m, &slots, &accepted, &outs, n).isOk());
+            for (outs[0..n], 0..) |o, i| {
+                const st = m.slots.get(slots[i]).?;
+                try testing.expect(st.verify == null);
+                try testing.expectEqual(starts[i] + 1 + accepted[i], o.round.position);
+                try testing.expectEqual(o.round.position, st.n);
+                try testing.expectEqual(st.n, st.hist.items.len);
+                try testing.expectEqualSlices(u32, o.round.tokens[0 .. 1 + accepted[i]], st.hist.items[starts[i]..]);
+            }
+            try testing.expect(!nd.finish_group.?(m, &slots, &accepted, &outs, n).isOk());
+        }
+    };
+    for ([_]u32{ 2, 3 }) |n| {
+        var p: Program = .{ .n = n };
+        try pair.settle(&p);
+        const want = [_][]const u32{ &.{ 2, 3, 4, 5 }, if (n == 2) &.{ 6, 7, 0 } else &.{ 6, 7 }, &.{ 5, 6, 7, 0 } };
+        for (0..n) |i| {
+            const a = p.verified[0][i];
+            try testing.expectEqualDeep(a, p.verified[1][i]);
+            try testing.expectEqualSlices(u32, want[i], a.tokens[0..a.n]);
+            try testing.expectEqual(a.n, a.rows);
+            for (p.picks) |rank| try testing.expectEqualSlices(u32, want[i], rank[i][0..a.n]);
+            const slot = Program.slots[i];
+            try testing.expectEqualDeep(models[0].slots.get(slot).?.calib, models[1].slots.get(slot).?.calib);
+        }
+    }
+    try groupEdges(P, &models[0]);
+}
+
+fn freeLogits(outs: []const abi.ForwardOut) void {
+    for (outs) |o| _ = mlx.mlx_array_free(.{ .ctx = o.logits.ctx });
+}
+
+/// Exercise the largest tensor group, the one-row policy case, and cancellation between halves.
+fn groupEdges(comptime P: type, m: *P.Model) !void {
+    const nd = P.drafter;
+    const ids: [15]u32 = @splat(6);
+    var slots: [16]u32 = undefined;
+    var fs: [16]abi.Forward = undefined;
+    var outs: [16]abi.ForwardOut = @splat(.{});
+    for (&fs, &slots, 0..) |*f, *slot, i| {
+        slot.* = @intCast(100 + i);
+        const st = try P.start(m, slot.*);
+        st.n = 1;
+        try st.hist.append(st.gpa, 4);
+        f.* = .{ .mode = .verify, .rows = 1, .tokens = .of(&.{3}), .slots = .of(slots[i..][0..1]), .positions = .of(&.{1}), .accept_cap = 15, .draft_ids = .of(&ids) };
+    }
+    try testing.expect(!nd.verify_group.?(m, &fs, &outs, 0).isOk());
+    try testing.expect(!nd.verify_group.?(m, &fs, &outs, 17).isOk());
+    try testing.expect(!nd.verify_group.?(m, &.{ fs[0], fs[0] }, &outs, 2).isOk());
+    Group.begin(0);
+    try testing.expect(nd.verify_group.?(m, &fs, &outs, 16).isOk());
+    freeLogits(&outs);
+    try testing.expectEqual(1, Group.parts[0].items.len);
+    try testing.expectEqualSlices(c_int, &.{ 256, 4 }, mlx.getShape(Group.parts[0].items[0]));
+    fs[0].accept_cap = 0;
+    try testing.expect(nd.verify_group.?(m, &fs, &outs, 2).isOk());
+    freeLogits(outs[0..2]);
+    try testing.expectEqual(1, outs[0].round.n);
+    P.table.release_slot.?(m, slots[1]);
+    for (slots, 0..) |slot, i| if (i != 1) {
+        const st = m.slots.get(slot).?;
+        try testing.expect(st.verify == null);
+        try testing.expectEqual(1, st.n);
+        try testing.expectEqualSlices(u32, &.{4}, st.hist.items);
+    };
 }

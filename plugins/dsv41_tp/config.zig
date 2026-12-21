@@ -46,7 +46,7 @@ pub fn draftsAllowed(settings_json: []const u8) bool {
 }
 
 /// The copied V4.1 parse, then what a pair serves: text, each request's prompt whole in one forward (the plugin cuts it),
-/// the live requests' decode tokens as one step (`tensor_batched`, each with a state of its own), and one request's draft
+/// the live requests' decode tokens as one step (`tensor_batched`, each with a state of its own), and grouped draft
 /// rounds where the host runs them (`host_drafts`). No prefix cache, images, ablation or steering, none of which the generic
 /// tensor worker mirrors: the host refuses or skips each by these.
 pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.Str, span: ?*const abi.LayerSpan, stub: bool, out: *abi.Parsed) callconv(.c) abi.Verdict {

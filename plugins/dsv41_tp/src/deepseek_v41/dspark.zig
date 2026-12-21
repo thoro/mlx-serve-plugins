@@ -5,7 +5,7 @@
 //!
 //! Each rank holds its slice of the stages as it does of the trunk's layers, its rows of the head and of the Markov head, and
 //! drafts. Ids and confidences are read off one gather a position, so both ranks hold the same block.
-//! copied_from: mlx-serve src/plugins/deepseek_v41/deepseek_v41.zig at 60ae12c3 (`draftBatchedUnder` of one state).
+//! copied_from: mlx-serve src/plugins/deepseek_v41/deepseek_v41.zig at 60ae12c3 (`draftBatchedUnder`, adapted).
 
 const std = @import("std");
 const kit = @import("mlx_serve");
@@ -129,41 +129,63 @@ pub fn commitMain(sc: *Scope, m: *Model, st: *State, main: A, p0: usize) !void {
     }
 }
 
-/// A block drafted after `t1`, the token `st` does not hold yet, with the drafter's confidence in each id.
-pub fn draft(m: *Model, gpa: std.mem.Allocator, st: *State, t1: u32) !round.Block {
-    if (st.decoder_stale) return error.Dsv41DecodeOnStaleState;
+/// Draft the slots that need the stages together. A copied block or a one-token verify never enters
+/// this batch. The stages share projections and sums, the Markov chains share one gather per position.
+pub fn draft(m: *Model, gpa: std.mem.Allocator, states: []const *State, first: []const u32, blocks: []const *round.Block) !void {
     const d = &m.dspark.?;
     const c = &m.cfg;
     const B = d.block;
+    const N = states.len;
+    if (N == 0) return;
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
-    var ids: [round.max_drafts]i32 = @splat(@intCast(c.dsv4_dspark_noise_token_id));
-    ids[0] = @intCast(t1);
-    const emb = try m.embed.rows(&sc, try sc.ints(ids[0..B], &.{ci(B)}), m.act);
-    var x = try sc.broadcast(try sc.expand(emb, 1), &.{ ci(B), ci(c.dsv4_hc_mult), ci(c.hidden_size) });
-    var pre = try dsv41.onehotPre(&sc, m, B);
-    for (d.stages, st.ds) |*ly, *ring| {
-        x = try stage(&sc, m, ly, ring, st.n, x, &pre);
-        // Each stage runs while the next is built, as a step's layers do.
+    var ids: [round.max_slots * round.max_drafts]i32 = @splat(@intCast(c.dsv4_dspark_noise_token_id));
+    for (states, first, 0..) |st, t1, i| {
+        if (st.decoder_stale) return error.Dsv41DecodeOnStaleState;
+        ids[i * B] = @intCast(t1);
+    }
+    const emb = try m.embed.rows(&sc, try sc.ints(ids[0 .. N * B], &.{ci(N * B)}), m.act);
+    var x = try sc.broadcast(try sc.expand(emb, 1), &.{ ci(N * B), ci(c.dsv4_hc_mult), ci(c.hidden_size) });
+    var pre = try dsv41.onehotPre(&sc, m, N * B);
+    for (d.stages, 0..) |*ly, si| {
+        x = try stage(&sc, m, ly, states, si, x, &pre);
         try dsv41.asyncEvalAll(&.{ x, pre });
     }
-    const picked = try pickIds(&sc, m, try dsv41.hcCollapse(&sc, x, pre), try sc.ints(ids[0..1], &.{1}));
+    const picked = try pickIds(&sc, m, try dsv41.hcCollapse(&sc, x, pre), try sc.ints(@ptrCast(first), &.{ci(N)}));
     try dsv41.evalAll(&.{picked});
-    const rows = (mlx.mlx_array_data_float32(picked) orelse return error.NoData)[0 .. 2 * B];
-    var out: round.Block = .{ .n = @intCast(B) };
-    for (out.ids[0..B], out.sure[0..B], 0..) |*id, *sure, k| {
-        id.* = @intFromFloat(rows[2 * k]);
-        sure.* = round.sigmoid(rows[2 * k + 1]);
+    const rows = (mlx.mlx_array_data_float32(picked) orelse return error.NoData)[0 .. 2 * N * B];
+    for (blocks, 0..) |out, i| {
+        out.* = .{ .n = @intCast(B) };
+        for (out.ids[0..B], out.sure[0..B], i * B..) |*id, *sure, k| {
+            id.* = @intFromFloat(rows[2 * k]);
+            sure.* = round.sigmoid(rows[2 * k + 1]);
+        }
     }
-    return out;
 }
 
-/// A stage over the block's rows at [n, n + B): a layer of the trunk whose attention sees the window of committed rows and
-/// the whole block.
-fn stage(sc: *Scope, m: *Model, ly: *const Layer, ring: *const dsv41.Ring, n: usize, x: A, pre: *A) !A {
+fn stage(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si: usize, x: A, pre: *A) !A {
     const pa = try dsv41.hcPreNorm(sc, m, x, pre.*, &ly.hc_attn, ly.attn_norm);
+    const rows = try dsv41.qkvRows(sc, m, ly, pa.h);
+    const B = m.dspark.?.block;
+    var parts: [round.max_slots]A = undefined;
+    for (states, parts[0..states.len], 0..) |st, *part, i| {
+        const mine: dsv41.Proj = if (states.len == 1) rows else .{
+            .q = try sc.slice(rows.q, 0, i * B, (i + 1) * B),
+            .kv = try sc.slice(rows.kv, 0, i * B, (i + 1) * B),
+            .qr = rows.qr, // unused by ropeProj
+        };
+        part.* = try headsOf(sc, m, ly, &st.ds[si], st.n, mine);
+    }
+    const y = try dsv41.tpSum(sc, m, try dsv41.attnOutRoped(sc, m, ly, try sc.concat(parts[0..states.len], 0)));
+    const pf = try dsv41.hcExpandPreNorm(sc, m, x, y, &pa.sp, pa.sp.pre, &ly.hc_ffn, ly.ffn_norm);
+    pre.* = pf.sp.pre;
+    return dsv41.hcExpand(sc, pf.x1, try dsv41.moe(sc, m, ly, pf.h), &pf.sp);
+}
+
+/// One slot sees only its own window of committed rows and its whole block at positions [n, n + B).
+fn headsOf(sc: *Scope, m: *Model, ly: *const Layer, ring: *const dsv41.Ring, n: usize, rows: dsv41.Proj) !A {
     const pos = try sc.i(ci(n));
-    const pj = try dsv41.ropeProj(sc, m, ly, m.rope_plain.fwd, try dsv41.qkvRows(sc, m, ly, pa.h), pos);
+    const pj = try dsv41.ropeProj(sc, m, ly, m.rope_plain.fwd, rows, pos);
     const seen = try ring.read(sc, n - @min(n, m.cfg.sliding_window), n);
     const keys = try sc.astype(try sc.concat(&.{ seen, pj.kv }, 0), .float32);
     const logits = try sc.mul(try sc.matmul(try sc.astype(pj.q, .float32), try sc.t2(keys)), try sc.f(dsv41.attnScale(m)));
@@ -171,37 +193,44 @@ fn stage(sc: *Scope, m: *Model, ly: *const Layer, ring: *const dsv41.Ring, n: us
     const p = try sc.op1(mlx.mlx_exp, try sc.sub(logits, top));
     const total = try sc.add(try sc.sum(p, -1, true), try sc.op1(mlx.mlx_exp, try sc.sub(ly.sink, top)));
     const heads = try sc.astype(try sc.div(try sc.matmul(p, keys), total), m.act);
-    const y = try dsv41.tpSum(sc, m, try dsv41.attnOut(sc, m, ly, m.rope_plain.inv, heads, pos));
-    const pf = try dsv41.hcExpandPreNorm(sc, m, x, y, &pa.sp, pa.sp.pre, &ly.hc_ffn, ly.ffn_norm);
-    pre.* = pf.sp.pre;
-    return dsv41.hcExpand(sc, pf.x1, try dsv41.moe(sc, m, ly, pf.h), &pf.sp);
+    return dsv41.ropeTail(sc, m, heads, m.rope_plain.inv, pos, 1.0);
 }
 
-/// The block's ids and confidence logits `[B, 2]` f32 from its last hidden rows `h`, each id picked under the Markov row of
-/// the one before it, `cur` the first one's. Every position gathers each rank's best logit, its id and the rank's
-/// confidence: the first rank of the largest logit gives the id, as the whole row's argmax would, and rank 0 the confidence.
-fn pickIds(sc: *Scope, m: *Model, h: A, t1: A) !A {
+/// Position k of every block, with the slot dimension leading.
+fn position(sc: *Scope, x: A, k: usize) !A {
+    return sc.reshape(try sc.slice(x, 1, k, k + 1), &.{ ci(dim(x, 0)), -1 });
+}
+
+/// [N, 2 * B] alternating ids and confidence logits. For each slot, the first rank with the largest
+/// logit supplies the id. Rank zero always supplies the confidence used to price the verify rows.
+fn pickIds(sc: *Scope, m: *Model, h: A, first: A) !A {
     const hd = &m.dspark.?.heads;
     const part = &m.head_part;
     const gather = dsv41.clusterHooks().tp_gather orelse return error.DsvTpNotJoined;
-    const logits = try sc.astype(try part.lin.apply(sc, try sc.rms(h, hd.norm, m.cfg.rms_norm_eps)), .float32);
-    const hidden = try sc.astype(h, .float32);
-    var cur = t1;
+    const N = dim(first, 0);
+    const B = m.dspark.?.block;
+    const shape = [_]c_int{ ci(N), ci(B), -1 };
+    const logits = try sc.reshape(try sc.astype(try part.lin.apply(sc, try sc.rms(h, hd.norm, m.cfg.rms_norm_eps)), .float32), &shape);
+    const hidden = try sc.reshape(try sc.astype(h, .float32), &shape);
+    var cur = first;
     var out: [round.max_drafts]A = undefined;
-    for (out[0..dim(h, 0)], 0..) |*o, k| {
+    for (out[0..B], 0..) |*o, k| {
         const e = try sc.take(hd.embed, cur, 0);
         const bias = try sc.astype(try sc.matmul(e, try sc.t2(hd.head)), .float32);
-        const row = try sc.add(try sc.slice(logits, 0, k, k + 1), bias);
+        const row = try sc.add(try position(sc, logits, k), bias);
         const id = try sc.add(try sc.astype(try argmax(sc, row), .float32), try sc.f(@floatFromInt(part.lo)));
-        const conf = try sc.matmul(try sc.concat(&.{ try sc.slice(hidden, 0, k, k + 1), try sc.astype(e, .float32) }, -1), try sc.t2(hd.conf));
-        const mine = try sc.concat(&.{ try sc.max(row, -1, true), try sc.reshape(id, &.{ 1, 1 }), conf }, -1);
-        const all = try sc.reshape(try sc.keep(try gather(mine)), &.{ ci(part.size), 3 });
-        const best = try argmax(sc, try sc.reshape(try sc.slice(all, 1, 0, 1), &.{ 1, ci(part.size) }));
-        const picked = try sc.take(try sc.slice(all, 1, 1, 2), best, 0);
-        o.* = try sc.concat(&.{ picked, try sc.slice(try sc.slice(all, 0, 0, 1), 1, 2, 3) }, -1);
-        cur = try sc.astype(try sc.reshape(picked, &.{1}), .int32);
+        const conf = try sc.matmul(try sc.concat(&.{ try position(sc, hidden, k), try sc.astype(e, .float32) }, -1), try sc.t2(hd.conf));
+        const mine = try sc.concat(&.{ try sc.max(row, -1, true), try sc.expand(id, 1), conf }, -1);
+        // [rank, slot, (score, id, confidence)] -> [slot, rank, 3].
+        const all = try sc.transpose(try sc.reshape(try sc.keep(try gather(mine)), &.{ ci(part.size), ci(N), 3 }), &.{ 1, 0, 2 });
+        const scores = try sc.reshape(try sc.slice(all, 2, 0, 1), &.{ ci(N), ci(part.size) });
+        const ids = try sc.reshape(try sc.slice(all, 2, 1, 2), &.{ ci(N), ci(part.size) });
+        const picked = try sc.takeAlong(ids, try sc.expand(try argmax(sc, scores), 1), 1);
+        const sure = try sc.reshape(try sc.slice(try sc.slice(all, 1, 0, 1), 2, 2, 3), &.{ ci(N), 1 });
+        o.* = try sc.concat(&.{ picked, sure }, -1);
+        cur = try sc.astype(try sc.reshape(picked, &.{ci(N)}), .int32);
     }
-    return sc.concat(out[0..dim(h, 0)], 0);
+    return sc.concat(out[0..B], -1);
 }
 
 fn argmax(sc: *Scope, x: A) !A {

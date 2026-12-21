@@ -2262,12 +2262,11 @@ pub const State = struct {
         self.ds = &.{};
     }
 
-    /// Ends the open verify with its first `keep` rows committed: the state is the one `keep` one-row steps leave. The
-    /// window slots the others wrote lie past the end, where the ring's slack keeps them out of every later window.
-    pub fn settle(self: *State, m: *Dsv41Model, keep: usize) !void {
-        var v = self.verify.?;
+    /// The window slots past the new end lie in the ring's slack. Restore the rest of the trunk
+    /// and return the verify so the caller can commit just its kept rows to the stage windows.
+    fn rewind(self: *State, m: *Dsv41Model, keep: usize) Verify {
+        const v = self.verify.?;
         self.verify = null;
-        defer v.deinit(self.gpa);
         std.debug.assert(keep <= v.rows);
         const end = v.n0 + keep;
         if (keep < v.rows) for (self.layers, 0..) |*ls, li| {
@@ -2279,7 +2278,18 @@ pub const State = struct {
         };
         self.n = end;
         self.hist.shrinkRetainingCapacity(@min(self.hist.items.len, end));
-        if (v.main.ctx == null) return;
+        return v;
+    }
+
+    pub fn discard(self: *State, m: *Dsv41Model) void {
+        var v = self.rewind(m, 0);
+        v.deinit(self.gpa);
+    }
+
+    pub fn settle(self: *State, m: *Dsv41Model, keep: usize) !void {
+        var v = self.rewind(m, keep);
+        defer v.deinit(self.gpa);
+        if (keep == 0 or v.main.ctx == null) return;
         var sc = Scope.init(self.gpa, m.s);
         defer sc.deinit();
         for (0..keep) |k| try dspark.commitMain(&sc, m, self, try sc.slice(v.main, 0, k, k + 1), v.n0 + k);
