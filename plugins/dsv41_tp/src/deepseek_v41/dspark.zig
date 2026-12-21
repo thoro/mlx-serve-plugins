@@ -14,7 +14,9 @@ const log = kit.log;
 const dsv41 = @import("deepseek_v41.zig");
 const round = @import("round.zig");
 const trace = @import("trace.zig");
-const waitStage = @import("batch.zig").waitStage;
+const batch = @import("batch.zig");
+const waitStage = batch.waitStage;
+const Partials = @import("decode/attn.zig").Partials;
 
 const A = mlx.mlx_array;
 const none: A = .{ .ctx = null };
@@ -167,29 +169,12 @@ pub fn draft(m: *Model, gpa: std.mem.Allocator, states: []const *State, first: [
 }
 
 fn stage(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si: usize, x: A, pre: *A, timer: ?*trace.Timer) !A {
-    const pa = try dsv41.hcPreNorm(sc, m, x, pre.*, &ly.hc_attn, ly.attn_norm);
-    try waitStage(timer, sc.a, .in_proj, pa);
-    const rows = try dsv41.qkvRows(sc, m, ly, pa.h);
-    try waitStage(timer, sc.a, .wq_b, rows);
-    const B = m.dspark.?.block;
-    var parts: [round.max_slots]A = undefined;
-    for (states, parts[0..states.len], 0..) |st, *part, i| {
-        const cut = trace.startCut(timer);
-        const mine: dsv41.Proj = if (states.len == 1) rows else .{
-            .q = try sc.slice(rows.q, 0, i * B, (i + 1) * B),
-            .kv = try sc.slice(rows.kv, 0, i * B, (i + 1) * B),
-            .qr = rows.qr, // unused by ropeProj
-        };
-        trace.endCut(timer, cut);
-        part.* = try headsOf(sc, m, ly, &st.ds[si], st.n, mine);
-    }
-    const joined = try sc.concat(parts[0..states.len], 0);
-    try waitStage(timer, sc.a, .attn, joined);
-    const ao = try dsv41.attnOutRoped(sc, m, ly, joined);
+    var sa: dsv41.Split = undefined;
+    const ao = try attention(sc, m, ly, states, si, x, pre.*, &sa, timer);
     try waitStage(timer, sc.a, .attn_out, ao);
     const y = try dsv41.tpSum(sc, m, ao);
     try waitStage(timer, sc.a, .attn_sum, y);
-    const pf = try dsv41.hcExpandPreNorm(sc, m, x, y, &pa.sp, pa.sp.pre, &ly.hc_ffn, ly.ffn_norm);
+    const pf = try dsv41.hcExpandPreNorm(sc, m, x, y, &sa, sa.pre, &ly.hc_ffn, ly.ffn_norm);
     pre.* = pf.sp.pre;
     try waitStage(timer, sc.a, .ffn_pre, pf);
     const routes = try dsv41.route(sc, m, ly, pf.h);
@@ -202,18 +187,84 @@ fn stage(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si: us
     return out;
 }
 
-/// One slot sees only its own window of committed rows and its whole block at positions [n, n + B).
-fn headsOf(sc: *Scope, m: *Model, ly: *const Layer, ring: *const dsv41.Ring, n: usize, rows: dsv41.Proj) !A {
-    const pos = try sc.i(ci(n));
-    const pj = try dsv41.ropeProj(sc, m, ly, m.rope_plain.fwd, rows, pos);
+/// Draft positions are contiguous within each slot. A launch can cross a slot boundary,
+/// but every query attends to its own committed window and its entire proposal block.
+fn attention(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si: usize, x: A, pre: A, sa: *dsv41.Split, timer: ?*trace.Timer) !A {
+    const B = m.dspark.?.block;
+    const n = states.len * B;
+    const few = states.len > 1 and n <= dsv41.region_rows;
+    var at: [dsv41.region_rows]usize = undefined;
+    var fused: [dsv41.region_rows]dsv41.FusedRows = undefined;
+    if (few) for (states, 0..) |st, i| {
+        for (at[i * B ..][0..B], 0..) |*pos, j| pos.* = st.n + j;
+    };
+    const runs = if (few) try batch.fusedProjections(sc, m, ly, at[0..n], x, pre, sa, &fused, timer) else null;
+    const rows: dsv41.Proj = if (runs) |parts| blk: {
+        const cut = trace.startCut(timer);
+        defer trace.endCut(timer, cut);
+        var q: [dsv41.region_rows]A = undefined;
+        var kv: [dsv41.region_rows]A = undefined;
+        for (parts, 0..) |part, j| {
+            q[j] = part.q;
+            kv[j] = part.kv;
+        }
+        break :blk .{ .q = try sc.concat(q[0..parts.len], 0), .kv = try sc.concat(kv[0..parts.len], 0), .qr = none };
+    } else blk: {
+        const pa = try dsv41.hcPreNorm(sc, m, x, pre, &ly.hc_attn, ly.attn_norm);
+        sa.* = pa.sp;
+        try waitStage(timer, sc.a, .in_proj, pa);
+        // Keep the original separate products for solo drafts and wider groups.
+        var separate = ly.*;
+        separate.q_kv = null;
+        const raw = try dsv41.qkvRows(sc, m, &separate, pa.h);
+        try waitStage(timer, sc.a, .wq_b, raw);
+        break :blk raw;
+    };
+    var blocks: [round.max_slots]Scores = undefined;
+    for (states, blocks[0..states.len], 0..) |st, *block, i| {
+        const cut = trace.startCut(timer);
+        const mine: dsv41.Proj = if (states.len == 1) rows else .{
+            .q = try sc.slice(rows.q, 0, i * B, (i + 1) * B),
+            .kv = try sc.slice(rows.kv, 0, i * B, (i + 1) * B),
+            .qr = none,
+        };
+        trace.endCut(timer, cut);
+        const pj = if (runs != null) mine else try dsv41.ropeProj(sc, m, ly, m.rope_plain.fwd, mine, try sc.i(ci(st.n)));
+        block.* = try blockScores(sc, m, ly, &st.ds[si], st.n, pj);
+    }
+    if (few) {
+        // One split per proposal. Leave the sink term and normalization to wo_a.
+        const cut = trace.startCut(timer);
+        var parts: [round.max_slots]Partials = undefined;
+        for (blocks[0..states.len], parts[0..states.len]) |block, *part| part.* = .{
+            .acc = try sc.expand(block.acc, 2),
+            .m = block.top,
+            .l = block.sum,
+            .splits = 1,
+        };
+        trace.endCut(timer, cut);
+        if (try batch.fusedOutput(sc, m, ly, at[0..n], parts[0..states.len], timer)) |ao| return ao;
+    }
+    var heads: [round.max_slots]A = undefined;
+    for (states, blocks[0..states.len], heads[0..states.len]) |st, block, *h| {
+        const total = try sc.add(block.sum, try sc.op1(mlx.mlx_exp, try sc.sub(ly.sink, block.top)));
+        const normalized = try sc.astype(try sc.div(block.acc, total), m.act);
+        h.* = try dsv41.ropeTail(sc, m, normalized, m.rope_plain.inv, try sc.i(ci(st.n)), 1.0);
+    }
+    const joined = try sc.concat(heads[0..states.len], 0);
+    try waitStage(timer, sc.a, .attn, joined);
+    return dsv41.attnOutRoped(sc, m, ly, joined);
+}
+
+const Scores = struct { acc: A, top: A, sum: A };
+
+fn blockScores(sc: *Scope, m: *Model, ly: *const Layer, ring: *const dsv41.Ring, n: usize, pj: dsv41.Proj) !Scores {
     const seen = try ring.read(sc, n - @min(n, m.cfg.sliding_window), n);
     const keys = try sc.astype(try sc.concat(&.{ seen, pj.kv }, 0), .float32);
     const logits = try sc.mul(try sc.matmul(try sc.astype(pj.q, .float32), try sc.t2(keys)), try sc.f(dsv41.attnScale(m)));
     const top = try sc.op2(mlx.mlx_maximum, try sc.max(logits, -1, true), ly.sink);
     const p = try sc.op1(mlx.mlx_exp, try sc.sub(logits, top));
-    const total = try sc.add(try sc.sum(p, -1, true), try sc.op1(mlx.mlx_exp, try sc.sub(ly.sink, top)));
-    const heads = try sc.astype(try sc.div(try sc.matmul(p, keys), total), m.act);
-    return dsv41.ropeTail(sc, m, heads, m.rope_plain.inv, pos, 1.0);
+    return .{ .acc = try sc.matmul(p, keys), .top = top, .sum = try sc.sum(p, -1, true) };
 }
 
 /// Position k of every block, with the slot dimension leading.

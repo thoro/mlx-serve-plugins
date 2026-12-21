@@ -490,6 +490,8 @@ fn stepRound(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
     var best: [1 + round.max_drafts]i32 = undefined;
     try dspark.greedy(gpa, m.mdl, logits[0], .{ .ctx = f.suppress_mask.ctx }, best[0..n]);
     const accepted = round.kept(best[0..n], r.ids[1..n]);
+    // The ABI returns only committed tokens. The test also needs the first refused proposal.
+    if (@import("builtin").is_test) Driven.last_block = r.block;
     if (m.mdl.batch.trace) |*t| t.round.verify.lap(.accept, trace.now());
     try closeRound(m, r, accepted);
     if (m.mdl.batch.trace) |*t| try finishTrace(t, m.open[0..1], &.{accepted});
@@ -863,6 +865,7 @@ test "dsv41_tp: the same with Engram tables, whose rows a batched step reads and
 
 /// What the tests in `src/` drive of this file.
 const Driven = struct {
+    pub threadlocal var last_block: round.Block = .{};
     pub const Model = plugin_file.Model;
     pub const config = plugin_file.config;
     pub const table = plugin_file.table;
@@ -916,6 +919,10 @@ test "dsv41_tp batch: 1 to 35 requests repeat byte for byte and picks change onl
 
 test "dsv41_tp batch: the same on the fused decode kernels, in the release's weight formats" {
     try batch_test.run(Driven, fixture.v41ReleaseFiles, 1);
+}
+
+test "dsv41_tp batch: release projections preserve picks across three rotating steps" {
+    try batch_test.releasePair(Driven);
 }
 
 /// A model with everything a slot's state is made from and nothing a forward launches, so it needs no GPU.

@@ -4,7 +4,7 @@
 const std = @import("std");
 
 pub const Kind = enum { plain, group_verify, group_draft, verify };
-pub const Stage = enum { between, setup, head, span_in, in_proj, wq_b, state_graph, win, compress, index, attn, attn_out, attn_sum, ffn_pre, experts, moe_sum, hc_expand, draft_staging, cut_overhead, accept, commit };
+pub const Stage = enum { between, setup, head, span_in, in_proj, wq_b, state_graph, win, compress, index, attn, wo_a, attn_out, attn_sum, ffn_pre, experts, moe_sum, hc_expand, draft_staging, cut_overhead, accept, commit };
 
 pub fn wanted(value: ?[]const u8) bool {
     const v = value orelse return false;
@@ -225,7 +225,11 @@ pub const Trace = struct {
         const waited = p.steps % 2 == 0;
         p.steps += 1;
         p.t_end = if (waited) at else null;
-        if (waited) p.waited += 1 else p.host += at - p.plain.t;
+        if (waited) {
+            // Include the state updates and cleanup after the last head wait.
+            p.plain.lap(.cut_overhead, at);
+            p.waited += 1;
+        } else p.host += at - p.plain.t;
     }
 
     pub fn due(p: *const Trace, next: usize) bool {
@@ -271,9 +275,9 @@ test "dsv41_tp trace: off unless the variable says so; 32 plain steps make one l
     try t.expectEqualStrings("[dsv41-dprof] states=16 rows=16 calls=16 total=4.00 kind=plain between=0.50 setup=1.00 head=1.00 attn=2.00 host:4.00 (of 16 steps without waits)", p.line(&buf));
     const timer = p.begin(15, at + 2_000_000).?;
     timer.lap(.head, at + 2_004_000);
-    p.end(at + 2_004_000);
+    p.end(at + 2_004_250);
     try t.expect(!p.due(15) and p.due(14));
-    try t.expectEqualStrings("[dsv41-dprof] states=15 rows=15 calls=1 total=4.00 kind=plain head=4.00", p.line(&buf));
+    try t.expectEqualStrings("[dsv41-dprof] states=15 rows=15 calls=1 total=4.25 kind=plain head=4.00 cut_overhead=0.25", p.line(&buf));
 }
 
 test "dsv41_tp trace: draft and verify partition a mixed round through acceptance and commit" {
@@ -284,6 +288,8 @@ test "dsv41_tp trace: draft and verify partition a mixed round through acceptanc
     const r = &p.round;
     const draft = r.beginDraft(2, 3, 500).?;
     draft.lap(.attn, 1500);
+    draft.lap(.wo_a, 2000);
+    draft.lap(.attn_out, 2250);
     draft.lap(.experts, 3500);
     r.endDraft(4500);
     r.verify.lap(.draft_staging, 5000);
@@ -292,13 +298,16 @@ test "dsv41_tp trace: draft and verify partition a mixed round through acceptanc
     const verify = r.timer().?;
     verify.lap(.attn, 7500);
     verify.cut(8000, 8500);
+    verify.lap(.wo_a, 9000);
+    verify.lap(.attn_out, 9500);
     verify.lap(.experts, 11000);
     verify.lap(.head, 13000);
     verify.lap(.cut_overhead, 13500);
     verify.lap(.accept, 14500);
     p.endRound(3, 15500);
-    try t.expectEqualStrings("[dsv41-dprof] states=3 rows=10 calls=1 round=1 staged=2 block=3 stage_rows=6 accepted=3 total=4.00 kind=group_draft head=1.00 attn=1.00 experts=2.00 cut_overhead=0.00", r.line(&buf, .group_draft));
-    try t.expectEqualStrings("[dsv41-dprof] states=3 rows=10 calls=1 round=1 staged=2 block=3 stage_rows=6 accepted=3 total=11.50 kind=group_verify head=2.00 attn=2.00 experts=3.00 draft_staging=1.00 cut_overhead=1.50 accept=1.00 commit=1.00", r.line(&buf, .group_verify));
+    try t.expectEqual(15500, r.draft.total() + r.verify.total());
+    try t.expectEqualStrings("[dsv41-dprof] states=3 rows=10 calls=1 round=1 staged=2 block=3 stage_rows=6 accepted=3 total=4.00 kind=group_draft head=1.00 attn=1.00 wo_a=0.50 attn_out=0.25 experts=1.25 cut_overhead=0.00", r.line(&buf, .group_draft));
+    try t.expectEqualStrings("[dsv41-dprof] states=3 rows=10 calls=1 round=1 staged=2 block=3 stage_rows=6 accepted=3 total=11.50 kind=group_verify head=2.00 attn=2.00 wo_a=1.00 attn_out=0.50 experts=1.50 draft_staging=1.00 cut_overhead=1.50 accept=1.00 commit=1.00", r.line(&buf, .group_verify));
 
     p.beginRound(16, 20000);
     try t.expect(r.beginDraft(16, 3, 21000) == null and r.timer() == null);
@@ -328,6 +337,7 @@ test "dsv41_tp trace: fit only unimpeded verifies at 16 slots, reset every 64 co
         r.rows = slots + extra;
         r.verify.lap(.draft_staging, 10000);
         const elapsed: i64 = if (r.waits or slots != 16) 999000 else 45500 + 1100 * @as(i64, @intCast(extra));
+        r.verify.lap(.wo_a, 10000 + elapsed - 1000);
         r.verify.lap(.cut_overhead, 10000 + elapsed - 500);
         r.verify.lap(.accept, 10000 + elapsed);
         p.endRound(8, 20000 + elapsed);

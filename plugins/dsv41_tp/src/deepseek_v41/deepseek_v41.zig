@@ -440,8 +440,13 @@ pub const Layer = struct {
     top_k: usize,
     shared: [3]Lin, // w1 (gate), w3 (up), w2 (down)
     shared_gu: ?Lin = null, // w1 and w3 as one linear; then shared[0..2] are unset
-    q_kv: ?Lin = null, // a trunk layer's wq_a rows then wkv rows; then wq_a and wkv are unset
+    q_kv: ?Lin = null, // wq_a rows then wkv rows. DSpark keeps separate views for solo drafts and commits.
     experts: Experts,
+
+    /// DSpark stages use plain RoPE regardless of the trunk layer at the same index.
+    pub fn rope(ly: *const Layer, m: *const Dsv41Model) *const Rope {
+        return if (ly.ratio > 0) &m.rope_yarn else &m.rope_plain;
+    }
 };
 
 pub const EngramLayer = struct {
@@ -1128,11 +1133,23 @@ pub fn loadLayer(m: *Dsv41Model, w: *Weights, comptime pfx: []const u8, li: usiz
         ly.shared[0] = .{ .w = none };
         ly.shared[1] = .{ .w = none };
     }
-    // A stage's `wkv` also runs alone, on the committed rows (`dspark.commitMain`).
-    if (!stage) if (try fuseRows(m, w, ly.wq_a, ly.wkv, 0)) |f| {
+    if (!stage or ly.wq_a.qp.mode == .mxfp8) if (try fuseRows(m, w, ly.wq_a, ly.wkv, 0)) |f| {
         ly.q_kv = f;
-        ly.wq_a = .{ .w = none };
-        ly.wkv = .{ .w = none };
+        ly.wq_a = .{ .w = none, .qp = f.qp };
+        ly.wkv = .{ .w = none, .qp = f.qp };
+        if (stage) {
+            // Reuse the packed storage. Commit projects wkv alone and a solo draft still uses two products.
+            var sc = Scope.init(m.gpa, m.s);
+            defer sc.deinit();
+            const cut = c.dsv4_q_lora_rank;
+            inline for (.{ "w", "s", "b" }) |field| {
+                const rows = @field(f, field);
+                if (rows.ctx != null) {
+                    @field(ly.wq_a, field) = try m.own(sc.out(try sc.slice(rows, 0, 0, cut)));
+                    @field(ly.wkv, field) = try m.own(sc.out(try sc.slice(rows, 0, cut, cut + hd)));
+                }
+            }
+        }
     };
     return ly;
 }
@@ -5151,7 +5168,7 @@ fn blockFused(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: *A, 
     const ly = &m.layers[li];
     const L = dim(x, 0);
     const a = try dkern.in_proj.run(sc, kp, m, ly, x, pre.*) orelse return null;
-    const w = try dkern.wq_b.run(sc, m, kq, ly, li, a.qa, a.kv, a.z, try dkern.wq_b.rowsAt(sc, p0, L)) orelse return null;
+    const w = try dkern.wq_b.run(sc, m, kq, ly, a.qa, a.kv, a.z, try dkern.wq_b.rowsAt(sc, p0, L)) orelse return null;
     const rows: FusedRows = .{ .q = w.q, .kv = w.kv_row, .comp = a.comp, .iw = a.iw, .iq = w.q_idx };
     const reads = try fusedReads(sc, m, st, li, &rows, p0, sh);
     const ao = try fusedAttnOut(sc, m, st, li, &rows, p0, reads);

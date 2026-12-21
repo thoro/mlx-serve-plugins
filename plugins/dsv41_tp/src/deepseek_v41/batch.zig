@@ -2,8 +2,8 @@
 //! with each slot's rows together in token order. Each layer sums attention and experts once across the batch,
 //! and the output head gathers once. The kernels can split a large batch into smaller launches.
 //!
-//! Plain steps and group verifies with 2–16 rows use B3's compiled attn_in, q_rows and attn_out and run the head once
-//! across the batch. Each request keeps its own position, window, pool, picks and attention scores.
+//! Plain steps and group verifies with 2–16 rows across slots share the projections and run the head once across the batch.
+//! Each request keeps its own position, window, pool, picks and attention scores.
 //! Both ranks and repeats of a batch must agree bit for bit. Changing the batch shape can change
 //! rounding (see batch_test.expectRounding).
 //!
@@ -64,7 +64,7 @@ pub const Kernels = struct {
             k.twin.?.deinit();
             k.twin = null;
         }
-        log.info("[dsv41_tp] batched decode: up to {d} requests a step, 2-16 rows across multiple slots use MLX for wo_b, qmv_twin {s}\n", .{ max_states, if (on) "on" else "off" });
+        log.info("[dsv41_tp] batched decode: up to {d} requests a step, qmv_twin {s}\n", .{ max_states, if (on) "on" else "off" });
         if (m.tp.rank == 0 and trace.wanted(if (std.c.getenv("DSV41TP_PROFILE")) |v| std.mem.span(v) else null)) {
             k.trace = .{};
             log.info("[dsv41_tp] DSV41TP_PROFILE: every second batched step and draft round waits at each stage, so it is slower\n", .{});
@@ -515,8 +515,8 @@ fn qRows(sc: *Scope, m: *const Model, b: *const Step, li: usize, x: A, sa: *Spli
     return .{ .h = a[3], .q = q[0], .kv = q[1], .qr = q[2] };
 }
 
-/// The old fused launches also supplied the window, compressor and indexer. Use the same
-/// per-row products here, with every RoPE position taken from the owning request.
+/// The compiled projections leave the window, compressor and indexer to this step.
+/// Take every RoPE position from the owning request.
 pub fn projectRows(sc: *Scope, m: *Model, li: usize, at: []const usize, q: Queries, rows: []dsv41.FusedRows, timer: ?*trace.Timer) !void {
     const ly = &m.layers[li];
     const pos = try positions(sc, at);
@@ -555,46 +555,56 @@ fn splitProjections(sc: *Scope, rows: []dsv41.FusedRows, all: dsv41.FusedRows) !
     };
 }
 
-/// The original in_proj and wq_b launches for one slot or more than 16 rows.
-fn fusedProjections(sc: *Scope, m: *Model, b: *Step, li: usize, x: A, sa: *Split, rows: []dsv41.FusedRows) !bool {
-    const kp = &(m.dec.in_proj orelse return false);
-    const kq = m.dec.wq_b orelse return false;
-    const ly = &m.layers[li];
-    const N = b.states.len;
-    var sas: [max_rows]Split = undefined;
-    var ins: [max_rows]dkern.in_proj.Out = undefined;
+const max_projection_runs = (max_rows + dkern.max_rows - 1) / dkern.max_rows;
+
+/// Keep each launch together until the caller splits it into single trunk rows or whole draft blocks.
+pub fn fusedProjections(sc: *Scope, m: *Model, ly: *const dsv41.Layer, at: []const usize, x: A, pre: A, sa: *Split, out: []dsv41.FusedRows, timer: ?*trace.Timer) !?[]const dsv41.FusedRows {
+    const kp = &(m.dec.in_proj orelse return null);
+    const kq = m.dec.wq_b orelse return null;
+    var sas: [max_projection_runs]Split = undefined;
+    var ins: [max_projection_runs]dkern.in_proj.Out = undefined;
     var i: usize = 0;
-    while (cut(N, dkern.max_rows, i)) |r| : (i += 1) {
+    while (cut(at.len, dkern.max_rows, i)) |r| : (i += 1) {
         const lo, const hi = r;
-        const start = trace.startCut(b.trace);
-        var pos: [dkern.max_rows]i32 = undefined;
-        for (b.at[lo..hi], pos[0 .. hi - lo]) |n, *p| p.* = @intCast(n);
+        const start = trace.startCut(timer);
+        const pos = try positions(sc, at[lo..hi]);
         const xr = try sc.slice(x, 0, lo, hi);
-        const pre = try sc.slice(b.sp.pres[0], 0, lo, hi);
-        trace.endCut(b.trace, start);
-        const a = try dkern.in_proj.run(sc, kp, m, ly, xr, pre) orelse return false;
-        const w = try dkern.wq_b.run(sc, m, kq, ly, li, a.qa, a.kv, a.z, try sc.ints(pos[0 .. hi - lo], &.{ci(hi - lo)})) orelse return false;
-        const split = trace.startCut(b.trace);
-        defer trace.endCut(b.trace, split);
+        const pr = try sc.slice(pre, 0, lo, hi);
+        trace.endCut(timer, start);
+        const a = try dkern.in_proj.run(sc, kp, m, ly, xr, pr) orelse return null;
+        const w = try dkern.wq_b.run(sc, m, kq, ly, a.qa, a.kv, a.z, pos) orelse return null;
         ins[i] = a;
         sas[i] = w.sa;
-        try splitProjections(sc, rows[lo..hi], .{ .q = w.q, .kv = w.kv_row, .comp = a.comp, .iw = a.iw, .iq = w.q_idx });
+        out[i] = .{ .q = w.q, .kv = w.kv_row, .comp = a.comp, .iw = a.iw, .iq = w.q_idx };
     }
-    try b.lap(.in_proj, ins[0..i]); // every launch of a kind together, as untraced
-    try b.lap(.wq_b, .{ rows[0..N], sas[0..i] });
+    try waitStage(timer, sc.a, .in_proj, ins[0..i]);
+    try waitStage(timer, sc.a, .wq_b, .{ out[0..i], sas[0..i] });
     sa.* = try joinSplits(sc, sas[0..i]);
-    if (b.trace) |t| t.lap(.cut_overhead, trace.now());
-    return true;
+    if (timer) |t| t.lap(.cut_overhead, trace.now());
+    return out[0..i];
 }
 
 /// This rank's attention output. No state moves until all projection kernels have accepted the layer.
 fn fusedAttention(sc: *Scope, m: *Model, b: *Step, li: usize, x: A, sa: *Split) !?A {
     const N = b.states.len;
     var rows: [max_rows]dsv41.FusedRows = undefined;
-    if (try qRows(sc, m, b, li, x, sa)) |q| {
+    // Keep the solo reductions where the fused kernels serve the layer. Small
+    // differences in the latent also feed the quantized index queries.
+    var launches: [max_projection_runs]dsv41.FusedRows = undefined;
+    if (try fusedProjections(sc, m, &m.layers[li], b.at, x, b.sp.pres[0], sa, &launches, b.trace)) |parts| {
+        const start = trace.startCut(b.trace);
+        defer trace.endCut(b.trace, start);
+        var lo: usize = 0;
+        for (parts) |part| {
+            const hi = lo + dim(part.q, 0);
+            try splitProjections(sc, rows[lo..hi], part);
+            lo = hi;
+        }
+    } else {
+        const q = try qRows(sc, m, b, li, x, sa) orelse return null;
         try projectRows(sc, m, li, b.at, q, rows[0..N], b.trace);
         try b.lap(.wq_b, rows[0..N]);
-    } else if (!try fusedProjections(sc, m, b, li, x, sa, rows[0..N])) return null;
+    }
     var reads: [max_rows]dsv41.FusedReads = undefined;
     for (b.states, rows[0..N], reads[0..N], 0..) |st, *rw, *rd, k| {
         var sh = b.shared(k);
@@ -623,20 +633,18 @@ fn joinedOut(sc: *Scope, m: *const Model, b: *const Step, li: usize, rows: []con
     var buf: [max_rows]dkern.attn.Partials = undefined;
     const parts = buf[0..b.states.len];
     const ready = try attentionParts(sc, m, b, li, rows, reads, parts);
-    if (few) {
-        var runs: [dsv41.region_rows]A = undefined;
-        if (ready) return try attnOutRows(sc, m, b, li, try mergeHeads(sc, m, li, b.at, parts, &runs));
-        // Even when a split kernel declines, only the scores and inverse RoPE are per request.
-        const heads = runs[0..b.states.len];
-        for (heads, b.states, b.at, rows, reads) |*o, st, n, rw, rd|
-            o.* = try dsv41.attnDecode(sc, m, &m.layers[li], rw.q, st.layers[li].win, rd.comp, rd.topk, n, dsv41.attnScale(m), dsv41.ropeFor(m, li).inv);
-        return try attnOutRows(sc, m, b, li, heads);
-    }
-    if (!ready) return null;
-    const kw = m.batch.wo_a.?;
-    try b.lap(.attn, parts);
-    const oa = try joinedWoA(sc, m, li, kw, b.at, parts, b.trace) orelse return null;
-    return try rowWords(sc, m, &m.layers[li].wo_b, oa, b.trace);
+    // The solo MXFP8 kernel keeps the merged heads in f32 through inverse RoPE
+    // and sums wo_a in head order. A BF16 merge can change the next index picks.
+    const ly = &m.layers[li];
+    if (ready) if (try fusedOutput(sc, m, ly, b.at, parts, b.trace)) |out| return out;
+    if (!few) return null;
+    var runs: [dsv41.region_rows]A = undefined;
+    if (ready) return try attnOutRows(sc, m, b, li, try mergeHeads(sc, m, li, b.at, parts, &runs));
+    // Even when a split kernel declines, only the scores and inverse RoPE are per request.
+    const heads = runs[0..b.states.len];
+    for (heads, b.states, b.at, rows, reads) |*o, st, n, rw, rd|
+        o.* = try dsv41.attnDecode(sc, m, ly, rw.q, st.layers[li].win, rd.comp, rd.topk, n, dsv41.attnScale(m), dsv41.ropeFor(m, li).inv);
+    return try attnOutRows(sc, m, b, li, heads);
 }
 
 /// B3's grouped wo_a and wo_b take every row, even across changes of split count.
@@ -683,18 +691,31 @@ pub fn mergeHeads(sc: *Scope, m: *const Model, li: usize, at: []const usize, par
     return runs[0..n];
 }
 
-/// Merge adjacent requests with the same split count. Each has its own inverse RoPE position.
-pub fn joinedWoA(sc: *Scope, m: *const Model, li: usize, kw: dkern.wo_a.Kernel, at: []const usize, parts: []const dkern.attn.Partials, timer: ?*trace.Timer) !?A {
+/// Charge the FP32 merge, inverse RoPE and wo_a once. The caller ends attn_out after wo_b.
+pub fn fusedOutput(sc: *Scope, m: *const Model, ly: *const dsv41.Layer, at: []const usize, parts: []const dkern.attn.Partials, timer: ?*trace.Timer) !?A {
+    const kw = m.batch.wo_a orelse return null;
+    if (!isMxfp8(&ly.wo_a)) return null;
+    try waitStage(timer, sc.a, .attn, parts);
+    const oa = try joinedWoA(sc, m, ly, kw, at, parts, timer) orelse return null;
+    try waitStage(timer, sc.a, .wo_a, oa);
+    return try rowWords(sc, m, &ly.wo_b, oa, timer);
+}
+
+/// Merge adjacent rows with the same split count. Each has its own inverse RoPE position.
+pub fn joinedWoA(sc: *Scope, m: *const Model, ly: *const dsv41.Layer, kw: dkern.wo_a.Kernel, at: []const usize, parts: []const dkern.attn.Partials, timer: ?*trace.Timer) !?A {
+    // A trunk part holds one row. A draft part holds one whole equal-length block.
+    const block = @divExact(at.len, parts.len);
+    std.debug.assert(block >= 1 and block <= dkern.wo_a.lone_rows);
     var oas: [max_rows]A = undefined;
     var n: usize = 0;
     var lo: usize = 0;
     while (lo < parts.len) : (n += 1) {
         const start = trace.startCut(timer);
-        const hi = splitEnd(parts, lo, dkern.wo_a.lone_rows);
+        const hi = splitEnd(parts, lo, dkern.wo_a.lone_rows / block);
         const joined = try joinParts(sc, parts[lo..hi]);
-        const pos = try positions(sc, at[lo..hi]);
+        const pos = try positions(sc, at[lo * block .. hi * block]);
         trace.endCut(timer, start);
-        oas[n] = try dkern.wo_a.apply(sc, m, &m.layers[li], kw, dsv41.ropeFor(m, li).inv, pos, joined[0], joined[1], joined[2]) orelse return null;
+        oas[n] = try dkern.wo_a.apply(sc, m, ly, kw, ly.rope(m).inv, pos, joined[0], joined[1], joined[2]) orelse return null;
         lo = hi;
     }
     const join = trace.startCut(timer);
@@ -781,7 +802,7 @@ const RegionProbe = struct {
     }
 };
 
-test "dsv41_tp batch: attn_in and q_rows take 2 through 16 plain or group rows together" {
+test "dsv41_tp batch: the compiled fallback runs attn_in and q_rows once for 2 through 16 plain or group rows" {
     const t = std.testing;
     const s = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
@@ -826,7 +847,7 @@ test "dsv41_tp batch: attn_in and q_rows take 2 through 16 plain or group rows t
     }
 }
 
-test "dsv41_tp batch: attn_out projects all heads in one call across split boundaries" {
+test "dsv41_tp batch: the compiled attn_out fallback projects all heads in one call across split boundaries" {
     const t = std.testing;
     const s = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);

@@ -116,7 +116,7 @@ fn bf16Rows(l: *const v41.Lin, d: usize) ?usize {
 }
 
 /// The launch `ly` takes for the stream `x` `[R, hc, D]`, or null where the kernel does not serve it: another dtype,
-/// width or row count, a q_kv, weights_proj or compressor in another format, a layer without q_kv (the DSpark stages).
+/// width or row count, a q_kv, weights_proj or compressor in another format, a layer without q_kv.
 pub fn plan(m: *const v41.Dsv41Model, ly: *const v41.Layer, x: A) ?Plan {
     const sh = dims(x);
     if (sh.len != 3 or mlx.mlx_array_dtype(x) != .bfloat16 or sh[0] < 1 or sh[0] > decode.max_rows) return null;

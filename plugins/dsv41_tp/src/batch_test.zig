@@ -19,6 +19,64 @@ const gpa = std.heap.c_allocator;
 
 const near_tie_nats: f32 = 0.05;
 
+fn topTwo(row: []const f32) [2]usize {
+    const best = std.mem.findMax(f32, row);
+    var second: usize = if (best == 0) 1 else 0;
+    for (row, 0..) |v, i| {
+        if (i != best and v > row[second]) second = i;
+    }
+    return .{ best, second };
+}
+
+/// Coordinates of the input token whose logits predict the next token, all zero-based.
+pub const Row = struct {
+    arm: []const u8,
+    width: usize,
+    step: usize,
+    row: usize,
+    position: usize,
+
+    /// A greedy draft round hands back just the pick. The deficit always uses the reference logits.
+    pub fn report(r: Row, reference: []const f32, picked: usize) void {
+        const print = std.debug.print;
+        const best, const second = topTwo(reference);
+        print("{s} width={d} step={d} row={d} position={d} reference_top2=[{d} ({d}), {d} ({d})] top2_gap={d} plain_pick={d} actual_pick={d}", .{
+            r.arm, r.width, r.step, r.row, r.position, best, reference[best], second, reference[second], reference[best] - reference[second], best, picked,
+        });
+        if (picked < reference.len)
+            print(" reference_at_pick={d} pick_gap={d} nats", .{ reference[picked], reference[best] - reference[picked] });
+        // Peer.gather duplicates the local shard. The global runner-up can be the winner's copy.
+        const half = reference.len / 2;
+        if (half >= 2 and std.mem.eql(f32, reference[0..half], reference[half..])) {
+            const rival = topTwo(reference[0..half])[1];
+            print(" local_runner_up={d} ({d}) local_gap={d}", .{ rival, reference[rival], reference[best] - reference[rival] });
+        }
+        print("\n", .{});
+    }
+
+    pub fn check(r: Row, reference: []const f32, got: []const f32, exact: bool) !void {
+        errdefer {
+            const pick = std.mem.findMax(f32, got);
+            r.report(reference, pick);
+            var delta: f32 = 0;
+            for (reference, got) |a, b| delta = @max(delta, @abs(a - b));
+            std.debug.print("actual_logit={d} actual_at_plain_pick={d} max_abs_delta={d}\n", .{ got[pick], got[std.mem.findMax(f32, reference)], delta });
+        }
+        if (exact)
+            try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(reference), std.mem.sliceAsBytes(got))
+        else
+            try expectRounding(reference, got);
+    }
+};
+
+test "dsv41_tp batch: distinguish the copied winner from the local runner-up" {
+    const ref = [_]f32{ 1, 3, 2, 1, 3, 2 };
+    try testing.expectEqual([2]usize{ 1, 4 }, topTwo(&ref));
+    try testing.expectEqual([2]usize{ 1, 2 }, topTwo(ref[0..3]));
+    try testing.expectEqual([2]usize{ 0, 1 }, topTwo(&.{ 3, 3, 2 }));
+    try testing.expectError(error.WideGap, expectRounding(&ref, &.{ 1, 2, 3, 1, 2, 3 }));
+}
+
 /// The plugin's near-tie gate is stricter than the host's. At the first divergence,
 /// the reference logit gap equals the logprob gap. Check the actual pick even if
 /// another candidate is closer to the winner.
@@ -186,13 +244,16 @@ pub fn Rig(comptime P: type) type {
             P.table.release_slot.?(self.m, slot);
         }
 
+        fn reference(self: *Self, k: usize, count: usize) !void {
+            const mine = &self.alone[k];
+            mine[0] = try self.prompt(1, k);
+            defer self.release(1);
+            for (mine[1..][0..count], 0..) |*o, t| o.* = try self.call(.decode, &.{1}, &.{@intCast(lens[k] + t)}, &.{stepToken(k, t)});
+        }
+
         /// Every request on its own, one after another.
         pub fn runAlone(self: *Self) !void {
-            for (&self.alone, 0..) |*mine, k| {
-                mine[0] = try self.prompt(1, k);
-                for (mine[1..], 0..) |*o, t| o.* = try self.call(.decode, &.{1}, &.{@intCast(lens[k] + t)}, &.{stepToken(k, t)});
-                self.release(1);
-            }
+            for (0..lens.len) |k| try self.reference(k, steps);
         }
 
         /// A live request: its slot, which of the sixteen it is, the steps it has taken.
@@ -223,10 +284,9 @@ pub fn Rig(comptime P: type) type {
                 const want = self.alone[r.k][r.t];
                 const have = got[i * self.vocab ..][0..self.vocab];
                 // At 35 the final three slots rotate into the first 32 on the next step.
-                if (n == 1 or (n > 16 and n <= 32))
-                    try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want), std.mem.sliceAsBytes(have))
-                else
-                    try expectRounding(want, have);
+                const at: Row = .{ .arm = "batch", .width = n, .step = r.t - 1, .row = i, .position = positions[i] };
+                errdefer std.debug.print("slot={d} request={d} input={d}\n", .{ r.slot, r.k, ids[i] });
+                try at.check(want, have, n == 1 or (n > 16 and n <= 32));
             }
         }
 
@@ -307,6 +367,101 @@ pub fn Rig(comptime P: type) type {
 }
 
 const widths = [_]usize{ 2, 3, 8, 9, 16 };
+
+/// All E4M3 codes are one. The two powers of two on each output row
+/// distinguish the two 32-column groups of its packed weight.
+fn unitWeights(sc: *dsv41.Scope, scales: []const [2]u8, group_count: usize) !dsv41.Lin {
+    const n: c_int = @intCast(scales.len);
+    const codes = try sc.broadcast(try sc.u(0x38383838), &.{ n, 16 });
+    const s = try sc.keep(mlx.mlx_array_new_data(scales.ptr, &[_]c_int{ n, 2 }, 2, .uint8));
+    const g: c_int = @intCast(group_count);
+    return .{
+        .w = if (group_count == 1) codes else try sc.reshape(codes, &.{ g, -1, 16 }),
+        .s = if (group_count == 1) s else try sc.reshape(s, &.{ g, -1, 2 }),
+        .qp = .{ .bits = 8, .group_size = 32, .mode = .mxfp8 },
+    };
+}
+
+test "dsv41_tp batch: packed query, window and output projections keep their rows and group scales" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var sc = dsv41.Scope.init(testing.allocator, s);
+    defer sc.deinit();
+    var m: dsv41.Dsv41Model = undefined;
+    m.s = s;
+    m.act = .bfloat16;
+    m.cfg.head_dim = 32;
+    m.cfg.rms_norm_eps = 0;
+    m.dense_t = @import("deepseek_v41/prompt/dense_tiles.zig").off;
+    var layers: [1]dsv41.Layer = undefined;
+    m.layers = &layers;
+    var regions = [_]@TypeOf(m.regions[0]){.{ .m = &m, .li = 0 }};
+    m.regions = &regions;
+    const ly = &layers[0];
+    const a = [2]u8{ 127, 128 }; // 1, 2
+    const b = [2]u8{ 128, 129 }; // 2, 4
+    const scales = @as([64][2]u8, @splat(a)) ++ @as([64][2]u8, @splat(b));
+    ly.q_kv = try unitWeights(&sc, scales[0..96], 1);
+    ly.q_norm = try sc.ones(&.{64}, m.act);
+    ly.wq_b = try unitWeights(&sc, &scales, 1);
+    ly.wo_a = try unitWeights(&sc, scales[32..96], 2);
+    ly.wo_b = try unitWeights(&sc, &.{ a, b }, 1);
+
+    // The first input selects the first scale, the second negates the second scale.
+    var x: [2][64]f32 = @splat(@splat(0));
+    x[0][0] = 1;
+    x[1][32] = -1;
+    const h = try sc.astype(try sc.keep(mlx.mlx_array_new_data(&x, &[_]c_int{ 2, 64 }, 2, .float32)), m.act);
+    var q: [3]A = undefined;
+    try dsv41.runRegion(&sc, &m, 0, .q_rows, &.{h}, &q);
+    // Use the unrotated queries as heads of known values. Each row has
+    // two groups of 64 channels, 96 and 192 after the latent RMS norm.
+    var out: [1]A = undefined;
+    try dsv41.runRegion(&sc, &m, 0, .attn_out, &.{q[0]}, &out);
+    const y = try sc.astype(out[0], .float32);
+    try dsv41.evalAll(&.{y});
+    const first = 32 * (96 * 96 + 2 * 192 * 192);
+    try testing.expectEqualSlices(f32, &.{ first, 2 * first, -first, -2 * first }, mlx.mlx_array_data_float32(y).?[0..4]);
+    for ([_]f32{ 2, -4 }, 0..) |value, k| {
+        const kv = try sc.astype(try sc.slice(q[1], 0, k, k + 1), .float32);
+        try dsv41.evalAll(&.{kv});
+        try testing.expectEqualSlices(f32, &@as([32]f32, @splat(value)), mlx.mlx_array_data_float32(kv).?[0..32]);
+    }
+}
+
+test "dsv41_tp batch: an affine head applies scales and biases before dropping vocabulary padding" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var sc = dsv41.Scope.init(testing.allocator, s);
+    defer sc.deinit();
+    var m: dsv41.Dsv41Model = undefined;
+    m.cfg.rms_norm_eps = 0;
+    m.norm = try sc.ones(&.{64}, .bfloat16);
+    m.head_part = .{
+        .lo = 4,
+        .hi = 7,
+        .rows = 4,
+        .size = 2,
+        .lin = .{
+            .w = try sc.broadcast(try sc.u(0x01010101), &.{ 3, 16 }),
+            .s = try sc.astype(try sc.ints(&.{ 2, 3, 4 }, &.{ 3, 1 }), .bfloat16),
+            .b = try sc.astype(try sc.ints(&.{ -1, -1, 1 }, &.{ 3, 1 }), .bfloat16),
+            .qp = .{ .bits = 8, .group_size = 64, .mode = .affine },
+        },
+    };
+    // The rank's two inputs normalize to +1 and -1 in every channel.
+    const x = try sc.broadcast(try sc.astype(try sc.ints(&.{ 2, -3 }, &.{ 2, 1 }), .bfloat16), &.{ 2, 64 });
+    const part = try dsv41.headOf(&sc, &m, x);
+    const peer = try sc.astype(try sc.reshape(try sc.arange(0, 8), &.{ 2, 4 }), .bfloat16);
+    const y = try sc.astype(try dsv41.vocabJoin(&sc, try sc.concat(&.{ peer, part }, 0), 2, 7), .float32);
+    try dsv41.evalAll(&.{y});
+    try testing.expectEqualSlices(c_int, &.{ 2, 7 }, mlx.getShape(y));
+    for ([_][7]f32{ .{ 0, 1, 2, 3, 64, 128, 320 }, .{ 4, 5, 6, 7, -64, -128, -320 } }, 0..) |want, i| {
+        const row = try sc.slice(y, 0, i, i + 1);
+        try dsv41.evalAll(&.{row});
+        try testing.expectEqualSlices(f32, &want, mlx.mlx_array_data_float32(row).?[0..7]);
+    }
+}
 
 fn randomArray(sc: *dsv41.Scope, rnd: std.Random, shape: []const c_int, dt: mlx.mlx_dtype) !A {
     var len: usize = 1;
@@ -421,12 +576,12 @@ fn checkWoA(m: *const dsv41.Dsv41Model) !void {
     }
     // Include odd runs past three, where the vector loop takes a final unpaired row.
     for (2..17) |n| {
-        const got = try batch.joinedWoA(&sc, m, 0, m.batch.wo_a.?, at[0..n], parts[0..n], null) orelse return error.BatchWoADeclined;
+        const got = try batch.joinedWoA(&sc, m, &m.layers[0], m.batch.wo_a.?, at[0..n], parts[0..n], null) orelse return error.BatchWoADeclined;
         try dsv41.evalAll(&.{got});
         for (lone[0..n], 0..) |y, i| try expectRow("wo_a", got, n, i, y);
     }
 
-    // The few-row path separates the merge from wo_a. Include a single request
+    // The compiled fallback separates the merge from wo_a. Include a single request
     // with a different split count between two longer runs.
     parts[5].splits = 1;
     inline for (.{ "acc", "m", "l" }) |field|
@@ -458,6 +613,22 @@ fn checkQmvTwin(m: *const dsv41.Dsv41Model) !void {
         try dsv41.evalAll(&.{got});
         for (lone[0..n], 0..) |y, i| try expectRow("qmv_twin", got, n, i, y);
     }
+}
+
+/// A short replay for the CPU kernel emulator as well as Metal. Request 5 crosses
+/// an index cutoff when the merged heads round to BF16. Request 11 exercises
+/// the query projections on a later step. Keep the inputs fixed across arms.
+pub fn releasePair(comptime P: type) !void {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    var rig: Rig(P) = undefined;
+    try rig.open(@import("deepseek_v4/fixture.zig").v41ReleaseFiles, 1, false);
+    defer rig.close();
+    const count = 3;
+    try rig.reference(5, count);
+    try rig.reference(11, count);
+    var live = [_]Rig(P).Live{ try rig.start(105, 5), try rig.start(111, 11) };
+    for (0..count) |t| try rig.together(&live, t);
+    for (live) |r| rig.release(r.slot);
 }
 
 pub fn run(comptime P: type, comptime pack: anytype, rank: u32) !void {

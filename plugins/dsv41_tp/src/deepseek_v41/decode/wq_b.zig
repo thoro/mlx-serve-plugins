@@ -54,8 +54,8 @@ fn mxfp8Rows(l: dsv41.Lin, n: usize) bool {
 /// Rows at positions `pos` (int32 `[rows]`, `rowsAt` for one state's run; a batch's states each at their own): `qa`
 /// and `kv` `[rows, K]`, `[rows, 512]` bf16 (the `q_kv` GEMV's), `z` `[rows, 24]` f32 (this stage's hc mixes). Null where the shape or the
 /// weights' format is not served.
-pub fn run(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: mlx.mlx_fast_metal_kernel, ly: *const dsv41.Layer, li: usize, qa: A, kv: A, z: A, pos: A) !?Out {
-    return launch(sc, m, kern, ly, li, qa, kv, z, pos, groups());
+pub fn run(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: mlx.mlx_fast_metal_kernel, ly: *const dsv41.Layer, qa: A, kv: A, z: A, pos: A) !?Out {
+    return launch(sc, m, kern, ly, qa, kv, z, pos, groups());
 }
 
 /// The positions p0 .. p0 + rows of one state's rows, from the host (no launch).
@@ -66,7 +66,7 @@ pub fn rowsAt(sc: *dsv41.Scope, p0: usize, rows: usize) !A {
 }
 
 /// `run` with `g` threadgroups walking the units.
-pub fn launch(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: mlx.mlx_fast_metal_kernel, ly: *const dsv41.Layer, li: usize, qa: A, kv: A, z: A, pos: A, g: usize) !?Out {
+pub fn launch(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: mlx.mlx_fast_metal_kernel, ly: *const dsv41.Layer, qa: A, kv: A, z: A, pos: A, g: usize) !?Out {
     const c = &m.cfg;
     if (m.act != .bfloat16) return null;
     const rows = dim(qa, 0);
@@ -107,7 +107,7 @@ pub fn launch(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: mlx.mlx_fast_m
     }) |t| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, t[0], ci(t[1])));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", act));
     const eps = try dsv41.hcEps(sc, m);
-    const iv = mlx.mlx_vector_array_new_data(&[_]A{ qa, ly.q_norm, ly.wq_b.w, ly.wq_b.s, iw_q.w, iw_q.s, kv, ly.kv_norm, dsv41.ropeFor(m, li).fwd, m.rope_yarn.fwd, pos, z, eps }, INS.len);
+    const iv = mlx.mlx_vector_array_new_data(&[_]A{ qa, ly.q_norm, ly.wq_b.w, ly.wq_b.s, iw_q.w, iw_q.s, kv, ly.kv_norm, ly.rope(m).fwd, m.rope_yarn.fwd, pos, z, eps }, INS.len);
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);

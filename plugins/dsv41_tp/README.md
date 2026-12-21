@@ -22,10 +22,16 @@ requests makes the same three kinds of exchange one request's step makes, each c
 an Engram layer, one gather for the logits. The host's `--max-concurrent` sets how many requests are live; past 32 a step
 runs as several.
 
-Plain steps and grouped verifies with 2–16 total rows use B3's compiled attention input, query projections and
-attention output over all rows. After each row's hidden state is collapsed, a single final norm and vocabulary
-projection cover the whole batch. Solo verifies keep the one-row products. Larger groups split launches as
-needed for up to 256 rows. Within each slot, state updates follow token order.
+Plain steps and grouped verifies with 2–16 rows across multiple slots use the solo step's fused attention
+input and query projections in groups of up to six. Where those kernels decline, B3's compiled projections
+take all rows together.
+For MXFP8 output weights the fused kernel merges up to eight rows at once, keeping the heads in FP32 through
+inverse RoPE and the grouped `wo_a` sums. Rounding them earlier can change which compressed rows the next
+layer selects. Where that kernel declines, the batch uses B3's compiled attention output.
+After each row's hidden state is collapsed, a single final norm and vocabulary projection cover the whole batch.
+Solo verifies keep the one-row products. Larger groups split launches as needed for up to 256 rows.
+Within each slot, state updates follow token order.
+
 Each request reads and updates its own state. The two ranks must agree on verified IDs and logits, and a repeat
 of the same batch must be bit-exact. Changing the batch shape can change rounding, as in mlx-serve #727.
 For the 16-user comparison, repeat B3 and the plugin with the same requests in the same order. Check that each
@@ -35,8 +41,10 @@ also meet that bound. The fixture applies the same rule using solo logits on fix
 
 ## Drafts
 
-With DSpark enabled, P9 can send up to 16 slots to `verify_group`. The stages draft together, reading each slot's
-own window. Both ranks gather candidates at each draft position and use the winning ID and rank zero's confidence.
+With DSpark enabled, P9 can send up to 16 slots to `verify_group`. For 2–16 proposal rows across multiple slots,
+the stages use the same fused queries and FP32 output projection as batched decode when the weights allow it.
+Each query sees its own slot's committed window and entire proposal block, even across launch boundaries.
+Both ranks gather candidates at each draft position and use the winning ID and rank zero's confidence.
 Copies from the host and slots with a zero draft budget join the same trunk pass in rank zero's order.
 The plugin returns each slot's verified IDs and logits. Rank zero accepts or samples and calls `finish_group` on
 both ranks. Each slot keeps its first token and its accepted drafts, restores its history and open pools and adds
@@ -44,6 +52,12 @@ only those rows to its DSpark windows.
 
 A solo request still uses `step` or `verify` and `finish`. P9 retains its plain decode fallback for requests
 without a group partner or above the group width. Only plain batched decode releases the drafter's windows.
+
+The draft test checks the exact kept prefix against plain steps with the same batch history. A shared
+step can change rounding in the stored window and compressed rows, even if the winning token stays
+the same. The next three rounds must each commit one token and match the plain continuation after
+that same shared step. Against an entirely solo run, each changed pick must still be within the
+strict 0.05-nat bound on the same input prefix.
 
 The host must run a plugin's draft rounds on both ranks (`Caps.tensor_native_drafter`). Built against a kit without that bit
 the plugin loads no stages. `--no-mtp`, or the model's `"mtp": false` on both Macs, leaves them out too.
@@ -106,7 +120,10 @@ covers the `staged` slots sent to DSpark, which computes `stage_rows = staged ×
 Copies and slots with a zero budget skip the stages. A group with no staged slots has only a `group_verify` line.
 Add the two totals for elapsed milliseconds from round setup through commit. A solo `verify` includes its draft.
 
-The stage values are milliseconds per call. `draft_staging` includes preparing blocks, applying caps and
+The stage values are milliseconds per call. On the fused path, `attn` ends at the attention partials,
+`wo_a` covers the FP32 merge, inverse RoPE and first output projection, and `attn_out` covers `wo_b`.
+The compiled fallback charges both output projections to `attn_out`.
+`draft_staging` includes preparing blocks, applying caps and
 saving target rows. `cut_overhead` includes splitting and joining launches, per-slot rewind marks, submission
 and slicing the logits. `accept` includes the host's decision and broadcast between the two callbacks.
 `commit` covers settling each slot and waiting for the kept stage windows. `between` is outside the plain total.
