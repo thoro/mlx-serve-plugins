@@ -553,6 +553,58 @@ fn checkFfnPre(m: *const dsv41.Dsv41Model) !void {
     }
 }
 
+/// Include old and just-appended compressed rows, a deliberately out-of-range future
+/// pick and different positions within the same launch. The release fixture normally
+/// has four picks, so it only exercises the fallback on layers that use them.
+fn checkAttentionUsers(m: *const dsv41.Dsv41Model) !void {
+    const kern = m.batch.users orelse return error.MissingUsersAttention;
+    const lens_ = [_]usize{ 1, 5, 6, 3, 4, 6, 2, 5 };
+    const total = 32;
+    const cap = m.cfg.sliding_window + dsv41.RING_SLACK;
+    const h: c_int = @intCast(m.cfg.num_attention_heads);
+    const scale = dsv41.attnScale(m);
+    var rnd: std.Random.DefaultPrng = .init(21);
+    for ([_]usize{ 0, 4, 512 }) |k| {
+        var sc = dsv41.Scope.init(gpa, m.s);
+        defer sc.deinit();
+        const q = try randomArray(&sc, rnd.random(), &.{ total, h, 512 }, .bfloat16);
+        var reads: [total]dsv41.FusedReads = undefined;
+        var users: [attn.USERS]attn.User = undefined;
+        var lo: usize = 0;
+        for (&users, lens_, 0..) |*u, count, i| {
+            const ring = try randomArray(&sc, rnd.random(), &.{ @intCast(cap), 512 }, .bfloat16);
+            const comp = try randomArray(&sc, rnd.random(), &.{ 12, 512 }, .bfloat16);
+            const block = reads[lo..][0..count];
+            u.* = .{ .win = .{ .buf = ring, .cap = cap, .width = 512 }, .p0 = (i + 1) * cap - 2, .reads = block };
+            for (block, 0..) |*rd, r| {
+                rd.* = .{ .fresh = null };
+                if (k == 0) continue;
+                rd.comp = try sc.slice(comp, 0, 0, 6 + r);
+                var picks: [512]i32 = @splat(-1);
+                picks[0] = @intCast(r);
+                picks[1] = @intCast(5 + r);
+                picks[2] = @intCast(6 + r);
+                rd.topk = try sc.ints(picks[0..k], &.{ 1, @intCast(k) });
+            }
+            lo += count;
+        }
+        const result = try attn.usersPartials(&sc, kern, m, q, &users, scale);
+        if (k == 4) {
+            try testing.expect(result == null);
+            continue;
+        }
+        const got = result orelse return error.UsersDeclined;
+        try dsv41.evalAll(&.{ got.acc, got.m, got.l });
+        var row: usize = 0;
+        for (users) |u| for (u.reads, 0..) |rd, r| {
+            const lone = try attn.partials(&sc, m.dec.attn.?, m, try sc.slice(q, 0, row, row + 1), u.win, rd.comp, rd.topk, u.p0 + r, scale) orelse return error.AttentionDeclined;
+            try dsv41.evalAll(&.{ lone.acc, lone.m, lone.l });
+            inline for (.{ "acc", "m", "l" }) |f| try expectRow(f, @field(got, f), total, row, @field(lone, f));
+            row += 1;
+        };
+    }
+}
+
 fn checkWoA(m: *const dsv41.Dsv41Model) !void {
     var sc = dsv41.Scope.init(gpa, m.s);
     defer sc.deinit();
@@ -753,6 +805,7 @@ pub fn run(comptime P: type, comptime pack: anytype, rank: u32) !void {
     if (comptime pack == @import("deepseek_v4/fixture.zig").v41ReleaseFiles) {
         try checkFfnPre(rig.m.mdl);
         try checkMoeTwin(rig.m.mdl);
+        try checkAttentionUsers(rig.m.mdl);
         try checkWoA(rig.m.mdl);
         try checkQmvTwin(rig.m.mdl);
     }

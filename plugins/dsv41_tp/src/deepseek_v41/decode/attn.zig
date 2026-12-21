@@ -32,6 +32,27 @@ pub fn build() !mlx.mlx_fast_metal_kernel {
     return dsv41.buildKernel("dsv41tp_dec_attn", &INS, &OUTS, SOURCE, HEADER);
 }
 
+/// The states one `usersPartials` launch holds. Its inputs are the rows, a ring, a compressed table and a pick table
+/// a state, `meta` and `scal`: with the three outputs that is 30 of the 31 buffers a Metal function binds.
+pub const USERS = 8;
+
+/// `SOURCE` for a batch of states: `dec_attn_users.metal` in place of its first line gives
+/// each query row its own position and its state's ring, compressed rows and picks. The rest is `SOURCE`'s text, so
+/// a row's threadgroups run the launch its state would have run alone.
+pub const USERS_SOURCE = dsv41.patched(
+    dsv41.patched(SOURCE, "const int p0 = meta[0], nc = meta[1], window = meta[2], cap = meta[3];\n", kernelSource("plugins/deepseek_v41/kernels/dec_attn_users.metal")),
+    "topk[qi * K + t - nw]",
+    "topk[urow_ * K + t - nw]",
+);
+pub const USERS_INS = [_][*:0]const u8{"q"} ++ perUser("ring") ++ perUser("comp") ++ perUser("topk") ++ [_][*:0]const u8{ "meta", "scal" };
+
+/// `name0` .. `name7`: one input a state.
+fn perUser(comptime name: []const u8) [USERS][*:0]const u8 {
+    var out: [USERS][*:0]const u8 = undefined;
+    for (&out, 0..) |*o, u| o.* = std.fmt.comptimePrint("{s}{d}", .{ name, u });
+    return out;
+}
+
 /// `SOURCE` reading a call's own window rows from `kvnew` (wq_b's `kv_row`, `[R, 512]`, the rows the ring write puts
 /// at positions p0 ..) and every older key from the ring as it was before that write: the same key words, without
 /// waiting for the write.
@@ -155,4 +176,73 @@ fn launch(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, inputs: []const A, R: c_i
         _ = try sc.keep(x.*);
     }
     return .{ .acc = parts[0], .m = parts[1], .l = parts[2], .splits = S };
+}
+
+pub fn buildUsers() !mlx.mlx_fast_metal_kernel {
+    return dsv41.buildKernel("dsv41tp_dec_attn_users", &USERS_INS, &OUTS, USERS_SOURCE, HEADER);
+}
+
+/// The window already holds all the slot's keys. Each query retains its own picks and the length
+/// of the append-only compressed table it could see at that position.
+pub const User = struct {
+    win: dsv41.Ring,
+    p0: usize,
+    reads: []const dsv41.FusedReads,
+};
+
+pub fn picks(rd: dsv41.FusedReads) usize {
+    return if (rd.comp.ctx == null) 0 else @intCast(dimOf(rd.topk, 1));
+}
+
+/// MLX binds fewer than eight elements as constant pointers; the table selector takes device pointers.
+pub fn servesPicks(k: usize) bool {
+    return k == 0 or k >= 8;
+}
+
+/// B3's split kernel over up to eight slots. Its grid covers all rows, with the same split
+/// count and the same sequence of keys in each split as the one-row launch.
+pub fn usersPartials(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, m: *const dsv41.Dsv41Model, q: A, users: []const User, scale: f32) !?Partials {
+    if (!mlx.streamIsGpu(sc.s) or !device.naxAvailable() or users.len == 0 or users.len > USERS or users[0].reads.len == 0) return null;
+    const qs = mlx.getShape(q);
+    if (qs.len != 3 or qs[2] != HD or @mod(qs[1], 16) != 0 or mlx.mlx_array_dtype(q) != .bfloat16) return null;
+    const K = picks(users[0].reads[0]);
+    if (!servesPicks(K)) return null;
+    const S = splitsFor(m.cfg.sliding_window + K) orelse return null;
+    const width = 8;
+    var meta_v: [USERS * dsv41.RING_SLACK][width]i32 = undefined;
+    var inputs: [3 * USERS + 3]A = undefined;
+    inputs[0] = q;
+    var rows: usize = 0;
+    for (users, 0..) |u, ui| {
+        if (u.reads.len < 1 or u.reads.len > dsv41.RING_SLACK or u.win.cap < m.cfg.sliding_window + u.reads.len - 1) return null;
+        if (mlx.mlx_array_dtype(u.win.buf) != .bfloat16 or u.win.width != HD) return null;
+        var ids: [dsv41.RING_SLACK]A = undefined;
+        var nc: c_int = 0;
+        for (u.reads, 0..) |rd, r| {
+            if (picks(rd) != K) return null;
+            if (K > 0) {
+                if (dimOf(rd.comp, 0) < @max(1, nc) or dimOf(rd.comp, 1) != HD or dimOf(rd.topk, 0) != 1) return null;
+                nc = dimOf(rd.comp, 0);
+                ids[r] = rd.topk;
+            }
+            meta_v[rows] = .{ @intCast(u.p0 + r), nc, @intCast(m.cfg.sliding_window), @intCast(u.win.cap), @intCast(ui), @intCast(r), 0, 0 };
+            rows += 1;
+        }
+        inputs[1 + ui] = u.win.buf;
+        inputs[1 + USERS + ui] = if (K > 0) try sc.astype(u.reads[u.reads.len - 1].comp, .bfloat16) else u.win.buf;
+        if (K > 0) inputs[1 + 2 * USERS + ui] = try sc.astype(try sc.concat(ids[0..u.reads.len], 0), .int32);
+    }
+    if (rows != qs[0]) return null;
+    const meta = try sc.ints(@as([*]const i32, @ptrCast(&meta_v))[0 .. rows * width], &.{ @intCast(rows), width });
+    for (0..USERS) |slot| {
+        if (slot >= users.len) {
+            inputs[1 + slot] = inputs[1];
+            inputs[1 + USERS + slot] = inputs[1 + USERS];
+            if (K > 0) inputs[1 + 2 * USERS + slot] = inputs[1 + 2 * USERS];
+        }
+        if (K == 0) inputs[1 + 2 * USERS + slot] = meta;
+    }
+    inputs[3 * USERS + 1] = meta;
+    inputs[3 * USERS + 2] = try sc.keep(mlx.mlx_array_new_data(&[_]f32{scale}, &[_]c_int{1}, 1, .float32));
+    return try launch(sc, kern, &inputs, qs[0], qs[1], S, @intCast(K));
 }

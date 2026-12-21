@@ -42,6 +42,8 @@ pub const Kernels = struct {
     rope: ?mlx.mlx_fast_metal_kernel = null,
     kv_row: ?mlx.mlx_fast_metal_kernel = null,
     merge: ?mlx.mlx_fast_metal_kernel = null,
+    users: ?mlx.mlx_fast_metal_kernel = null,
+    users_logged: [2]bool = @splat(false),
     /// `dkern.wo_a` with a position a row.
     wo_a: ?dkern.wo_a.Kernel = null,
     /// MLX's one-row mxfp8 product over several rows; null where this GPU's words are not MLX's (`twinAgrees`).
@@ -58,6 +60,7 @@ pub const Kernels = struct {
         k.kv_row = try dsv41.buildKernel("dsv41tp_kv_rows", &.{ "x", "w", "periods", "off", "eps" }, &.{"out"}, kv, dsv41.FP8_HEADER);
         const merge = comptime dsv41.patched(dsv41.ATTN_MERGE_SOURCE, "meta[0] + i", "meta[i]");
         k.merge = try dsv41.buildKernel("dsv41tp_attn_merge_rows", &dsv41.ATTN_MERGE_INS, &.{"out"}, merge, dsv41.UNROPE_HEADER);
+        if (m.dec.attn != null) k.users = try dkern.attn.buildUsers();
         k.twin = try dkern.qmv_twin.Twin.build();
         const on = try twinAgrees(gpa, m, &k.twin.?);
         if (!on) {
@@ -77,6 +80,7 @@ pub const Kernels = struct {
         if (k.rope) |x| _ = mlx.mlx_fast_metal_kernel_free(x);
         if (k.kv_row) |x| _ = mlx.mlx_fast_metal_kernel_free(x);
         if (k.merge) |x| _ = mlx.mlx_fast_metal_kernel_free(x);
+        if (k.users) |x| _ = mlx.mlx_fast_metal_kernel_free(x);
         if (k.wo_a) |x| x.deinit();
         if (k.twin) |*t| t.deinit();
         k.* = .{};
@@ -612,10 +616,17 @@ fn fusedAttention(sc: *Scope, m: *Model, b: *Step, li: usize, x: A, sa: *Split) 
         try b.lap(.wq_b, rows[0..N]);
     }
     var reads: [max_rows]dsv41.FusedReads = undefined;
+    const grouped = b.slots > 1 and m.batch.users != null;
     for (b.states, rows[0..N], reads[0..N], 0..) |st, *rw, *rd, k| {
         var sh = b.shared(k);
         b.enter(li, k);
-        rd.* = try dsv41.fusedReads(sc, m, st, li, rw, b.at[k], &sh);
+        if (grouped) {
+            if (k == 0 or st != b.states[k - 1]) {
+                const count = if (st.verify) |v| v.rows else 1;
+                try writeWindow(sc, &st.layers[li].win, b.at[k], rows[k..][0..count]);
+            }
+            rd.* = try dsv41.fusedPool(sc, m, st, li, rw, b.at[k], &sh);
+        } else rd.* = try dsv41.fusedReads(sc, m, st, li, rw, b.at[k], &sh);
         b.keep(k, &sh);
     }
     try b.lapStates(li);
@@ -625,27 +636,69 @@ fn fusedAttention(sc: *Scope, m: *Model, b: *Step, li: usize, x: A, sa: *Split) 
     return try sc.concat(ys[0..N], 0);
 }
 
-/// Keep each request's original attention launch, including its view of the fresh window rows.
-fn attentionParts(sc: *Scope, m: *const Model, b: *const Step, li: usize, rows: []const dsv41.FusedRows, reads: []const dsv41.FusedReads, parts: []dkern.attn.Partials) !bool {
-    const ka = m.dec.attn orelse return false;
-    for (b.states, b.at, rows, reads, parts) |st, n, rw, rd, *p|
-        p.* = try dsv41.tailPartials(sc, m, ka, rw.q, st.layers[li].win, rd.fresh, rd.comp, rd.topk, n, dsv41.attnScale(m)) orelse return false;
-    return true;
+/// A ring has a full verify block of slack. Even after the last write the first query
+/// still sees its entire window. The kernel stops at each row's own position.
+fn writeWindow(sc: *Scope, win: *dsv41.Ring, p0: usize, rows: []const dsv41.FusedRows) !void {
+    var kv: [verify_rows]A = undefined;
+    for (rows, kv[0..rows.len]) |rw, *k| k.* = rw.kv;
+    try win.write(try sc.concat(kv[0..rows.len], 0), p0, sc.s);
 }
 
-fn joinedOut(sc: *Scope, m: *const Model, b: *const Step, li: usize, rows: []const dsv41.FusedRows, reads: []const dsv41.FusedReads) !?A {
+/// Group only adjacent rows of the same pick width. A transition from no picks to
+/// compressed keys may occur in the middle of a slot.
+fn attentionParts(sc: *Scope, m: *Model, b: *const Step, li: usize, rows: []const dsv41.FusedRows, reads: []const dsv41.FusedReads, parts: []dkern.attn.Partials) !?[]const dkern.attn.Partials {
+    const ka = m.dec.attn orelse return null;
+    const scale = dsv41.attnScale(m);
+    var lo: usize = 0;
+    var n: usize = 0;
+    while (lo < rows.len) : (n += 1) {
+        const picks = dkern.attn.picks(reads[lo]);
+        if (b.slots > 1 and dkern.attn.servesPicks(picks)) if (m.batch.users) |ku| {
+            var users: [dkern.attn.USERS]dkern.attn.User = undefined;
+            var count: usize = 0;
+            var hi = lo;
+            while (count < users.len and hi < rows.len and dkern.attn.picks(reads[hi]) == picks) : (count += 1) {
+                const st = b.states[hi];
+                const start = hi;
+                hi += 1;
+                while (hi < rows.len and b.states[hi] == st and dkern.attn.picks(reads[hi]) == picks) hi += 1;
+                users[count] = .{ .win = st.layers[li].win, .p0 = b.at[start], .reads = reads[start..hi] };
+            }
+            if (hi > lo + 1) {
+                var qs: [dkern.attn.USERS * verify_rows]A = undefined;
+                for (rows[lo..hi], qs[0 .. hi - lo]) |rw, *q| q.* = rw.q;
+                const q = try sc.concat(qs[0 .. hi - lo], 0);
+                if (try dkern.attn.usersPartials(sc, ku, m, q, users[0..count], scale)) |p| {
+                    const logged = &m.batch.users_logged[@intFromBool(picks > 0)];
+                    if (!logged.*) {
+                        log.info("[dsv41_tp] grouped attention engaged slots={d} rows={d} picks={d}\n", .{ count, hi - lo, picks });
+                        logged.* = true;
+                    }
+                    parts[n] = p;
+                    lo = hi;
+                    continue;
+                }
+            }
+        };
+        const rd = reads[lo];
+        parts[n] = try dsv41.tailPartials(sc, m, ka, rows[lo].q, b.states[lo].layers[li].win, rd.fresh, rd.comp, rd.topk, b.at[lo], scale) orelse return null;
+        lo += 1;
+    }
+    return parts[0..n];
+}
+
+fn joinedOut(sc: *Scope, m: *Model, b: *const Step, li: usize, rows: []const dsv41.FusedRows, reads: []const dsv41.FusedReads) !?A {
     const few = b.fewRows();
     if (!few and m.batch.wo_a == null) return null;
     var buf: [max_rows]dkern.attn.Partials = undefined;
-    const parts = buf[0..b.states.len];
-    const ready = try attentionParts(sc, m, b, li, rows, reads, parts);
+    const ready = try attentionParts(sc, m, b, li, rows, reads, buf[0..b.states.len]);
     // The solo MXFP8 kernel keeps the merged heads in f32 through inverse RoPE
     // and sums wo_a in head order. A BF16 merge can change the next index picks.
     const ly = &m.layers[li];
-    if (ready) if (try fusedOutput(sc, m, ly, b.at, parts, b.trace)) |out| return out;
+    if (ready) |parts| if (try fusedOutput(sc, m, ly, b.at, parts, b.trace)) |out| return out;
     if (!few) return null;
     var runs: [dsv41.region_rows]A = undefined;
-    if (ready) return try attnOutRows(sc, m, b, li, try mergeHeads(sc, m, li, b.at, parts, &runs));
+    if (ready) |parts| return try attnOutRows(sc, m, b, li, try mergeHeads(sc, m, li, b.at, parts, &runs));
     // Even when a split kernel declines, only the scores and inverse RoPE are per request.
     const heads = runs[0..b.states.len];
     for (heads, b.states, b.at, rows, reads) |*o, st, n, rw, rd|
@@ -688,12 +741,16 @@ fn joinParts(sc: *Scope, parts: []const dkern.attn.Partials) ![3]A {
 pub fn mergeHeads(sc: *Scope, m: *const Model, li: usize, at: []const usize, parts: []const dkern.attn.Partials, runs: []A) ![]const A {
     var n: usize = 0;
     var lo: usize = 0;
+    var pos: usize = 0;
     while (lo < parts.len) : (n += 1) {
         const hi = splitEnd(parts, lo, dsv41.region_rows);
         const joined = try joinParts(sc, parts[lo..hi]);
-        runs[n] = try dsv41.attnMergeOn(sc, m, m.batch.merge.?, &m.layers[li], joined, parts[lo].splits, try positions(sc, at[lo..hi]), dsv41.ropeFor(m, li).inv);
+        const count = dim(joined[0], 0);
+        runs[n] = try dsv41.attnMergeOn(sc, m, m.batch.merge.?, &m.layers[li], joined, parts[lo].splits, try positions(sc, at[pos..][0..count]), dsv41.ropeFor(m, li).inv);
         lo = hi;
+        pos += count;
     }
+    std.debug.assert(pos == at.len);
     return runs[0..n];
 }
 
@@ -709,21 +766,39 @@ pub fn fusedOutput(sc: *Scope, m: *const Model, ly: *const dsv41.Layer, at: []co
 
 /// Merge adjacent rows with the same split count. Each has its own inverse RoPE position.
 pub fn joinedWoA(sc: *Scope, m: *const Model, ly: *const dsv41.Layer, kw: dkern.wo_a.Kernel, at: []const usize, parts: []const dkern.attn.Partials, timer: ?*trace.Timer) !?A {
-    // A trunk part holds one row. A draft part holds one whole equal-length block.
-    const block = @divExact(at.len, parts.len);
-    std.debug.assert(block >= 1 and block <= dkern.wo_a.lone_rows);
     var oas: [max_rows]A = undefined;
     var n: usize = 0;
     var lo: usize = 0;
-    while (lo < parts.len) : (n += 1) {
+    var pos: usize = 0;
+    while (lo < parts.len) {
         const start = trace.startCut(timer);
-        const hi = splitEnd(parts, lo, dkern.wo_a.lone_rows / block);
+        var count = dim(parts[lo].acc, 0);
+        var hi = lo + 1;
+        while (hi < parts.len and parts[hi].splits == parts[lo].splits) : (hi += 1) {
+            const next = dim(parts[hi].acc, 0);
+            if (count + next > dkern.wo_a.lone_rows) break;
+            count += next;
+        }
         const joined = try joinParts(sc, parts[lo..hi]);
-        const pos = try positions(sc, at[lo * block .. hi * block]);
         trace.endCut(timer, start);
-        oas[n] = try dkern.wo_a.apply(sc, m, ly, kw, ly.rope(m).inv, pos, joined[0], joined[1], joined[2]) orelse return null;
+        // A users launch can span more rows than fit in the FP32 merge's threadgroup memory.
+        var off: usize = 0;
+        while (off < count) : (n += 1) {
+            const cut_start = trace.startCut(timer);
+            const end = @min(count, off + dkern.wo_a.lone_rows);
+            var piece = joined;
+            if (count > dkern.wo_a.lone_rows) for (&piece) |*x| {
+                x.* = try sc.slice(x.*, 0, off, end);
+            };
+            const offsets = try positions(sc, at[pos + off .. pos + end]);
+            trace.endCut(timer, cut_start);
+            oas[n] = try dkern.wo_a.apply(sc, m, ly, kw, ly.rope(m).inv, offsets, piece[0], piece[1], piece[2]) orelse return null;
+            off = end;
+        }
         lo = hi;
+        pos += count;
     }
+    std.debug.assert(pos == at.len);
     const join = trace.startCut(timer);
     defer trace.endCut(timer, join);
     return try sc.concat(oas[0..n], 0);
@@ -779,7 +854,7 @@ pub fn ffnIn(sc: *Scope, m: *const Model, li: usize, x: A, ao: A, sa: *const Spl
     return out;
 }
 
-test "dsv41_tp batch: wo_a takes eight rows at a time and stops at a change of splits" {
+test "dsv41_tp batch: merging attention heads stops at the limit or a change of splits" {
     var parts: [16]dkern.attn.Partials = undefined;
     for (&parts) |*p| p.splits = 2;
     for ([_]usize{ 2, 3, 8, 9, 16 }) |n| {
@@ -1058,4 +1133,33 @@ test "dsv41_tp batch: verify experts run in full or balanced 64-row parts indepe
         try t.expectEqual((n + 63) / 64, i);
         try t.expectEqual(n, end);
     }
+}
+
+test "dsv41_tp batch: a grouped ring write retains every proposal's causal window across wrap and rewind" {
+    const t = std.testing;
+    const window = 8;
+    const cap = window + verify_rows;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var sc = Scope.init(t.allocator, s);
+    defer sc.deinit();
+    const old = try sc.reshape(try sc.arange(0, cap), &.{ cap, 1 });
+    var ring: dsv41.Ring = .{ .buf = sc.out(old), .cap = cap, .width = 1 };
+    defer _ = mlx.mlx_array_free(ring.buf);
+    const start = cap - 2;
+    var rows: [verify_rows]dsv41.FusedRows = undefined;
+    for (&rows, 0..) |*rw, i| rw.kv = try sc.ints(&.{ci(start + i + 100)}, &.{ 1, 1 });
+    try writeWindow(&sc, &ring, start, &rows);
+    for (0..verify_rows) |i| {
+        const lo = start + i + 1 - window;
+        const got = try ring.read(&sc, lo, lo + window);
+        try dsv41.evalAll(&.{got});
+        for (0..window) |k| try t.expectEqual(ci(if (lo + k < start) lo + k else lo + k + 100), mlx.mlx_array_data_int32(got).?[k]);
+    }
+    const next = start + 3;
+    rows[0].kv = try sc.ints(&.{-1}, &.{ 1, 1 });
+    try writeWindow(&sc, &ring, next, rows[0..1]);
+    const got = try ring.read(&sc, next + 1 - window, next + 1);
+    try dsv41.evalAll(&.{got});
+    try t.expectEqualSlices(i32, &.{ 18, 19, 20, 21, 122, 123, 124, -1 }, mlx.mlx_array_data_int32(got).?[0..window]);
 }

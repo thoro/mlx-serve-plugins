@@ -5191,10 +5191,18 @@ pub const FusedReads = struct { comp: A = none, topk: A = none, fresh: ?dkern.at
 
 /// A state's window write, pool step and index picks for its rows at p0: all of the layer that moves the state.
 pub fn fusedReads(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, rows: *const FusedRows, p0: usize, sh: *Shared) !FusedReads {
-    const ly = &m.layers[li];
     const ls = &st.layers[li];
-    var out: FusedReads = .{ .fresh = try attnFresh(sc, m, ls, rows.kv) };
+    const fresh = try attnFresh(sc, m, ls, rows.kv);
     try ls.win.write(rows.kv, p0, sc.s);
+    var out = try fusedPool(sc, m, st, li, rows, p0, sh);
+    out.fresh = fresh;
+    return out;
+}
+
+/// The compressor and indexer remain in token order even when the window was written in one block.
+pub fn fusedPool(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, rows: *const FusedRows, p0: usize, sh: *Shared) !FusedReads {
+    const ly = &m.layers[li];
+    var out: FusedReads = .{ .fresh = null };
     if (ly.ratio > 0) {
         const clen = (p0 + dim(rows.kv, 0)) / ly.ratio;
         if (ly.comp) |*cw| if (!try compressFused(sc, m, st, li, rows.comp.?, p0)) try compressFrom(sc, m, st, li, cw, rows.comp.?, p0);
