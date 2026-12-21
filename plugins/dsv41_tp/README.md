@@ -70,6 +70,11 @@ Set `DSV41TP_SPLIT_MERGE=1` to let a grouped attention merge read two matching
 blocks of FP32 partials directly. This avoids an intermediate concatenation and
 preserves the per-row reduction order and RoPE positions. It defaults off.
 
+With `DSV41TP_SPEED=1`, set `DSV41TP_OVERLAP_ENGRAM=1` on both ranks to
+submit local attention for layer zero while the first Engram packet is
+being prepared for layer one. The gather still precedes the first sum.
+This scheduling experiment defaults off.
+
 Set `DSV41TP_MOE_PACK=1` on both ranks to try interleaved FP32 activations for
 the routed MXFP4 gate and up projections at 32–64 rows. The kernel widens each
 BF16 word once, preserving its bits and every row's product order. The shared

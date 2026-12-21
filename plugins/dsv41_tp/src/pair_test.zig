@@ -735,8 +735,15 @@ pub fn groups(comptime P: type, comptime pack: anytype) !void {
     };
     var runs: [2]Program = @splat(.{});
     defer for (&runs) |*p| for (&p.traces) |*tr| tr.clear();
-    for (&runs) |*p| {
+    // Replay the same requests with the first gather moved after local
+    // attention submission. Compare both ranks, rewinds and every logit.
+    for (&runs, 0..) |*p, attempt| {
+        for (pair.ranks) |m| {
+            m.mdl.batch.overlap_engram = attempt == 1;
+            m.mdl.batch.overlap_seen = false;
+        }
         try pair.settle(p);
+        for (pair.ranks) |m| try testing.expectEqual(attempt == 1, m.mdl.batch.overlap_seen);
         try p.traces[0].compare(&p.traces[1]);
     }
     for (&runs[0].traces, &runs[1].traces) |*a, *b| {

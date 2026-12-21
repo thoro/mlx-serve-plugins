@@ -100,6 +100,8 @@ fn buildSplitMerge() !mlx.mlx_fast_metal_kernel {
 /// What a step over several requests launches that one request's step does not.
 pub const Kernels = struct {
     fast: bool = false,
+    overlap_engram: bool = false,
+    overlap_seen: if (@import("builtin").is_test) bool else void = if (@import("builtin").is_test) false else {},
     /// B3's position vector variants of the query, window and merge kernels.
     rope: ?mlx.mlx_fast_metal_kernel = null,
     kv_row: ?mlx.mlx_fast_metal_kernel = null,
@@ -131,6 +133,10 @@ pub const Kernels = struct {
             k.split_merge = try buildSplitMerge();
             log.info("[dsv41_tp] DSV41TP_SPLIT_MERGE=1 enabled for pairs of matching attention blocks\n", .{});
         };
+        if (k.fast) {
+            if (std.c.getenv("DSV41TP_OVERLAP_ENGRAM")) |v| k.overlap_engram = std.mem.eql(u8, std.mem.span(v), "1");
+            if (k.overlap_engram) log.info("[dsv41_tp] DSV41TP_OVERLAP_ENGRAM=1 submits local attention before the first Engram gather\n", .{});
+        }
         if (m.dec.attn != null) k.users = try dkern.attn.buildUsers();
         k.twin = try dkern.qmv_twin.Twin.build();
         const on = try twinAgrees(gpa, m, &k.twin.?);
@@ -529,10 +535,14 @@ fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u
     var ev: std.ArrayList(A) = .empty;
     defer ev.deinit(gpa);
     for (0..m.n_layers) |li| {
-        try sp.sendEngram(li);
+        // The prefetch reader is already running. Layer zero can use its own
+        // inputs before the packet for layer one becomes available.
+        const overlap = li == 0 and m.batch.overlap_engram and prefetch != null and
+            m.engrams.len > 0 and m.engrams[0].layer == 1 and mlx.streamIsGpu(m.s);
+        if (!overlap) try sp.sendEngram(li);
         var sc = Scope.init(gpa, m.s);
         defer sc.deinit();
-        try layer(&sc, m, &b, li);
+        try layer(&sc, m, &b, li, overlap);
         // As one request's step: each layer goes to the GPU as it is built.
         ev.clearRetainingCapacity();
         try ev.appendSlice(gpa, &.{ sp.xs[0], sp.pres[0] });
@@ -594,7 +604,7 @@ pub fn logTrace(t: *trace.Trace, next: usize) void {
 }
 
 /// Layer `li` over every request's row: `dsv41.block` with its two sums joined.
-fn layer(sc: *Scope, m: *Model, b: *Step, li: usize) !void {
+fn layer(sc: *Scope, m: *Model, b: *Step, li: usize, overlap: bool) !void {
     const ly = &m.layers[li];
     const sp = b.sp;
     const x = try engramIn(sc, m, sp, li, b.trace);
@@ -613,6 +623,13 @@ fn layer(sc: *Scope, m: *Model, b: *Step, li: usize) !void {
     var sa: Split = undefined;
     const ao = try fusedAttention(sc, m, b, li, x, &sa) orelse try rowAttention(sc, m, b, li, x, &sa);
     try b.lap(.attn_out, ao);
+    if (overlap) {
+        // Keep the gather before the first sum on both ranks. Only local
+        // computation may be submitted ahead of the packet wait.
+        try dsv41.asyncEvalAll(&.{ao});
+        try sp.sendEngram(li);
+        if (@import("builtin").is_test) m.batch.overlap_seen = true;
+    }
     const attended = try dsv41.tpDecodeSum(sc, m, ao);
     try b.lap(.attn_sum, attended);
     const p = try ffnIn(sc, m, li, x, attended, &sa, b.trace);
