@@ -1646,6 +1646,15 @@ test "dsv41_tp paired attention merge requires matching FP32 partials" {
 
 test "dsv41_tp paired attention merge: Metal matches concatenation bitwise across unequal blocks and position resets" {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
+    try checkPairedMerge(.{ 3, 8, 29, 24 }, 4, 8, 41);
+    // Compare the full pair with both split counts seen in grouped verification.
+    try checkPairedMerge(.{ 32, 32, 32, 32 }, 4, 8, 42);
+    try checkPairedMerge(.{ 31, 33, 24, 40 }, 8, 4, 43);
+    try checkPairedMerge(.{ 1, 63, 63, 1 }, 4, 8, 44);
+    try checkPairedMerge(.{ 31, 29, 30, 31 }, 8, 4, 45);
+}
+
+fn checkPairedMerge(rows: [4]usize, sa: usize, sb: usize, seed: u64) !void {
     const t = std.testing;
     const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
@@ -1664,13 +1673,14 @@ test "dsv41_tp paired attention merge: Metal matches concatenation bitwise acros
     m.cfg.dsv4_compress_ratios[0] = 0;
     m.cfg.dsv4_rope_head_dim = 64;
     m.rope_plain.inv = try sc.astype(try sc.arange(1, 33), .float32);
-    var at: [64]usize = undefined;
-    for (&at, 0..) |*p, i| p.* = (997 * i + 41) % 4096;
-    var rnd: std.Random.DefaultPrng = .init(41);
+    var positions_buf: [128]usize = undefined;
+    const at = positions_buf[0 .. rows[0] + rows[1] + rows[2] + rows[3]];
+    for (at, 0..) |*p, i| p.* = if (i % 8 == 0) 0 else (997 * i + 41) % 32768;
+    var rnd: std.Random.DefaultPrng = .init(seed);
     // Two pairs of blocks. Different split counts force two merges, so the
-    // second pair must read a suffix of the positions, starting at row 11.
+    // second pair must read a suffix of the positions, after the first pair.
     var parts: [4]dkern.attn.Partials = undefined;
-    for (&parts, [_]usize{ 3, 8, 29, 24 }, [_]usize{ 4, 4, 8, 8 }) |*p, n, splits| {
+    for (&parts, rows, [_]usize{ sa, sa, sb, sb }) |*p, n, splits| {
         const size = n * 32 * splits;
         const vals = try t.allocator.alloc(u32, size * 512);
         defer t.allocator.free(vals);
@@ -1679,6 +1689,9 @@ test "dsv41_tp paired attention merge: Metal matches concatenation bitwise acros
         for (vals) |*v| v.* = (v.* & 0x83ffffff) | 0x3c000000;
         const shape = [_]c_int{ ci(n), 32, ci(splits), 512 };
         const acc = try sc.keep(mlx.mlx_array_new_data(vals.ptr, &shape, 4, .float32));
+        for (vals[0..size], 0..) |*v, i| {
+            if (i % 7 == 0) v.* = @bitCast(-std.math.inf(f32));
+        }
         const mx = try sc.keep(mlx.mlx_array_new_data(vals.ptr, &shape, 3, .float32));
         for (vals[0..size], 0..) |*v, i| v.* = if (i % 7 == 0) 0 else v.* & 0x7fffffff;
         const total = try sc.keep(mlx.mlx_array_new_data(vals.ptr, &shape, 3, .float32));
@@ -1686,13 +1699,13 @@ test "dsv41_tp paired attention merge: Metal matches concatenation bitwise acros
     }
     m.batch = .{ .merge = kernel };
     var gold: [4]A = undefined;
-    const ref = try mergeHeads(&sc, &m, 0, &at, &parts, &gold);
+    const ref = try mergeHeads(&sc, &m, 0, at, &parts, &gold);
     try t.expectEqual(2, ref.len);
     m.batch.split_merge = pair;
     var paired: [4]A = undefined;
-    const got = try mergeHeads(&sc, &m, 0, &at, &parts, &paired);
+    const got = try mergeHeads(&sc, &m, 0, at, &parts, &paired);
     try t.expectEqual(2, got.len);
-    for (got, ref, [_]c_int{ 11, 53 }) |y, x, n| {
+    for (got, ref, [_]c_int{ ci(rows[0] + rows[1]), ci(rows[2] + rows[3]) }) |y, x, n| {
         try t.expectEqualSlices(c_int, &.{ n, 32, 512 }, mlx.getShape(y));
         try t.expect(try sameBytes(x, y, &sc));
     }
