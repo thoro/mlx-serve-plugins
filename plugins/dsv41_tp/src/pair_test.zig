@@ -165,7 +165,8 @@ fn Pair(comptime P: type) type {
     };
 }
 
-/// Both ranks must agree byte for byte. Across batch shapes only near-ties may flip.
+/// Both ranks must agree byte for byte. Across batch shapes a different pick must
+/// trail the solo winner by less than 0.05 nats on the same prefix.
 pub fn run(comptime P: type, comptime pack: anytype) !void {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     var pair: Pair(P) = undefined;

@@ -15,8 +15,11 @@ const testing = std.testing;
 const A = mlx.mlx_array;
 const gpa = std.heap.c_allocator;
 
-/// The host's tests/test_batched_equivalence.sh limit in nats. Compare the chosen
-/// alternative to the reference winner, even if some *other* candidate is a near-tie.
+const near_tie_nats: f32 = 0.05;
+
+/// The plugin's near-tie gate is stricter than the host's. At the first divergence,
+/// the reference logit gap equals the logprob gap. Check the actual pick even if
+/// another candidate is closer to the winner.
 pub fn expectRounding(reference: []const f32, got: []const f32) !void {
     try testing.expectEqual(reference.len, got.len);
     var best: usize = 0;
@@ -26,7 +29,14 @@ pub fn expectRounding(reference: []const f32, got: []const f32) !void {
         if (a > reference[best]) best = i;
         if (b > got[picked]) picked = i;
     }
-    if (reference[best] - reference[picked] > 0.15) return error.WideGap;
+    if (reference[best] - reference[picked] >= near_tie_nats) return error.WideGap;
+}
+
+test "dsv41_tp batch: a changed pick requires a gap under 0.05 nats" {
+    const got = [_]f32{ 0, 1 };
+    try expectRounding(&.{ 0.049, 0 }, &got);
+    try testing.expectError(error.WideGap, expectRounding(&.{ 0.1, 0 }, &got));
+    try testing.expectError(error.WideGap, expectRounding(&.{ near_tie_nats, 0 }, &got));
 }
 
 test "dsv41_tp batch: only a near-tied alternative can replace the winner" {

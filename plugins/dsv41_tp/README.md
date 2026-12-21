@@ -25,9 +25,9 @@ runs as several.
 Each request reads and updates its own state. The two ranks must agree on verified IDs and logits, and a repeat
 of the same batch must be bit-exact. Changing the batch shape can change rounding, as in mlx-serve #727.
 For the 16-user comparison, repeat B3 and the plugin with the same requests in the same order. Check that each
-build repeats exactly. At the first differing greedy token of a request, compare the chosen alternative to B3's
-winner on their shared prefix. The fixture uses the host's 0.15-nat near-tie limit from
-`tests/test_batched_equivalence.sh`. Solo logits serve as a check on fixed prefixes in the fixture.
+build repeats exactly. At the first differing greedy token of a request, B3's top-two logprob gap on the shared
+prefix must be **under 0.05 nats**. If the plugin picks a lower-ranked token, its gap from B3's winner must
+also meet that bound. The fixture applies the same rule using solo logits on fixed prefixes.
 
 ## Drafts
 

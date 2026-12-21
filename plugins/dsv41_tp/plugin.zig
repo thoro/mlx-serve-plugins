@@ -866,7 +866,7 @@ test "dsv41_tp drafts: a rewind leaves the state the kept rows alone leave" {
     try draft_test.rewinds(&mdl);
 }
 
-test "dsv41_tp batch: 1 to 35 requests repeat byte for byte and picks change only at near-ties" {
+test "dsv41_tp batch: 1 to 35 requests repeat byte for byte and picks change only for gaps under 0.05 nats" {
     try batch_test.run(Driven, fixture.v41Files, 0);
 }
 
