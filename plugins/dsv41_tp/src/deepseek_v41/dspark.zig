@@ -412,13 +412,23 @@ fn position(sc: *Scope, x: A, k: usize) !A {
 /// [N, 2 * B] alternating ids and confidence logits. For each slot, the first rank with the largest
 /// logit supplies the id. Rank zero always supplies the confidence used to price the verify rows.
 fn pickIds(sc: *Scope, m: *Model, h: A, first: A) !A {
+    const gather = dsv41.clusterHooks().tp_gather orelse return error.DsvTpNotJoined;
+    return pickWith(sc, m, h, first, gather, if (m.batch.markov) |*k| k else null);
+}
+
+const Markov = @import("markov.zig").Kernels;
+
+fn pickWith(sc: *Scope, m: *const Model, h: A, first: A, gather: *const fn (A) anyerror!A, kernels: ?*const Markov) !A {
     const hd = &m.dspark.?.heads;
     const part = &m.head_part;
-    const gather = dsv41.clusterHooks().tp_gather orelse return error.DsvTpNotJoined;
     const N = dim(first, 0);
     const B = @divExact(dim(h, 0), N);
     const shape = [_]c_int{ ci(N), ci(B), -1 };
-    const logits = try sc.reshape(try sc.astype(try part.lin.apply(sc, try sc.rms(h, hd.norm, m.cfg.rms_norm_eps)), .float32), &shape);
+    const scores2d = try sc.astype(try part.lin.apply(sc, try sc.rms(h, hd.norm, m.cfg.rms_norm_eps)), .float32);
+    if (N == 1 and B == 5) {
+        if (kernels) |mk| return mk.chain(sc, m, scores2d, h, first, gather);
+    }
+    const logits = try sc.reshape(scores2d, &shape);
     const hidden = try sc.reshape(try sc.astype(h, .float32), &shape);
     var cur = first;
     var out: [round.max_drafts]A = undefined;
@@ -439,6 +449,35 @@ fn pickIds(sc: *Scope, m: *Model, h: A, first: A) !A {
         cur = try sc.astype(try sc.reshape(picked, &.{ci(N)}), .int32);
     }
     return sc.concat(out[0..B], -1);
+}
+
+/// Compile all five positions during loading. Duplicate this rank's local
+/// result so the probe can never take part in a production collective.
+fn localGather(x: A) !A {
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var sc = Scope.init(std.heap.c_allocator, s);
+    defer sc.deinit();
+    return sc.out(try sc.concat(&.{ x, x }, 0));
+}
+
+pub fn checkedMarkov(gpa: std.mem.Allocator, m: *const Model) !?Markov {
+    var k = (try Markov.init(m)) orelse return null;
+    var keep = false;
+    defer if (!keep) k.deinit();
+    var sc = Scope.init(gpa, m.s);
+    defer sc.deinit();
+    const raw = try sc.reshape(try sc.arange(0, 5 * 5120), &.{ 5, 5120 });
+    const h = try sc.astype(try sc.op1(mlx.mlx_sin, try sc.astype(raw, .float32)), .bfloat16);
+    const first = try sc.ints(&.{41}, &.{1});
+    const ref = try pickWith(&sc, m, h, first, &localGather, null);
+    const got = try pickWith(&sc, m, h, first, &localGather, &k);
+    try dsv41.evalAll(&.{ ref, got });
+    const want = mlx.mlx_array_data_uint8(ref) orelse return error.NoData;
+    const have = mlx.mlx_array_data_uint8(got) orelse return error.NoData;
+    if (!std.mem.eql(u8, want[0..40], have[0..40])) return null;
+    keep = true;
+    return k;
 }
 
 fn argmax(sc: *Scope, x: A) !A {

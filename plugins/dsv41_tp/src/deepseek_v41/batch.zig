@@ -101,6 +101,7 @@ fn buildSplitMerge() !mlx.mlx_fast_metal_kernel {
 pub const Kernels = struct {
     fast: bool = false,
     wide_hc: bool = false,
+    markov: ?@import("markov.zig").Kernels = null,
     overlap_engram: bool = false,
     // Optional CPU timestamps for the private two-rank comparison. No extra GPU fences.
     audit: bool = false,
@@ -143,6 +144,10 @@ pub const Kernels = struct {
         if (k.fast) {
             if (std.c.getenv("DSV41TP_OFFER_AUDIT")) |v| k.audit = std.mem.eql(u8, std.mem.span(v), "1");
             if (k.audit) log.info("[dsv41_tp] offer audit enabled rank={d}\n", .{m.tp.rank});
+            if (std.c.getenv("DSV41TP_MARKOV_SHARD")) |v| if (std.mem.eql(u8, std.mem.span(v), "1")) {
+                k.markov = try dspark.checkedMarkov(gpa, m);
+                log.info("[dsv41_tp] DSV41TP_MARKOV_SHARD=1 solo three-word gathers {s}\n", .{if (k.markov != null) "on" else "off"});
+            };
             if (std.c.getenv("DSV41TP_WIDE_HC")) |v| {
                 k.wide_hc = std.mem.eql(u8, std.mem.span(v), "1") and m.resident_hc_fuse and
                     m.hc_tg == 1024 and m.act == .bfloat16 and m.cfg.hidden_size == 5120 and m.cfg.dsv4_hc_mult == 4;
@@ -181,6 +186,7 @@ pub const Kernels = struct {
 
     pub fn deinit(k: *Kernels) void {
         if (k.trace) |*t| logTrace(t, 0);
+        if (k.markov) |*mk| mk.deinit();
         if (k.rope) |x| _ = mlx.mlx_fast_metal_kernel_free(x);
         if (k.kv_row) |x| _ = mlx.mlx_fast_metal_kernel_free(x);
         if (k.merge) |x| _ = mlx.mlx_fast_metal_kernel_free(x);
