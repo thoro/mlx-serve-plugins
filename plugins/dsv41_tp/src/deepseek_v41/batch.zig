@@ -594,6 +594,10 @@ fn qRows(sc: *Scope, m: *const Model, b: *const Step, li: usize, x: A, sa: *Spli
 /// The compiled projections leave the window, compressor and indexer to this step.
 /// Take every RoPE position from the owning request.
 pub fn projectRows(sc: *Scope, m: *Model, li: usize, at: []const usize, q: Queries, rows: []dsv41.FusedRows, timer: ?*trace.Timer) !void {
+    _ = try projectBlock(sc, m, li, at, q, rows, timer);
+}
+
+fn projectBlock(sc: *Scope, m: *Model, li: usize, at: []const usize, q: Queries, rows: []dsv41.FusedRows, timer: ?*trace.Timer) !dsv41.FusedRows {
     const ly = &m.layers[li];
     const pos = try positions(sc, at);
     const fwd = dsv41.ropeFor(m, li).fwd;
@@ -618,7 +622,9 @@ pub fn projectRows(sc: *Scope, m: *Model, li: usize, at: []const usize, q: Queri
     }
     const split = trace.startCut(timer);
     defer trace.endCut(timer, split);
-    try splitProjections(sc, rows, .{ .q = heads, .kv = kv, .comp = comp, .iw = iw, .iq = iq });
+    const all: dsv41.FusedRows = .{ .q = heads, .kv = kv, .comp = comp, .iw = iw, .iq = iq };
+    try splitProjections(sc, rows, all);
+    return all;
 }
 
 fn splitProjections(sc: *Scope, rows: []dsv41.FusedRows, all: dsv41.FusedRows) !void {
@@ -677,12 +683,16 @@ fn fusedAttention(sc: *Scope, m: *Model, b: *Step, li: usize, x: A, sa: *Split) 
     // Keep the solo reductions where the fused kernels serve the layer. Small
     // differences in the latent also feed the quantized index queries.
     var solo: ?dsv41.FusedRows = null;
+    var joined: ?dsv41.FusedRows = null;
     var launches: [max_projection_runs]dsv41.FusedRows = undefined;
     const runs = if (m.batch.fast and b.slots > 1) null else try projectRuns(sc, m, &m.layers[li], b.at, x, b.sp.pres[0], sa, &launches, b.trace, projectionLimit(b.slots));
     if (runs) |parts| {
         const start = trace.startCut(b.trace);
         defer trace.endCut(b.trace, start);
-        if (b.slots == 1 and N > 1 and parts.len == 1) solo = parts[0];
+        if (parts.len == 1) {
+            joined = parts[0];
+            if (b.slots == 1 and N > 1) solo = parts[0];
+        }
         var lo: usize = 0;
         for (parts) |part| {
             const hi = lo + dim(part.q, 0);
@@ -691,29 +701,38 @@ fn fusedAttention(sc: *Scope, m: *Model, b: *Step, li: usize, x: A, sa: *Split) 
         }
     } else {
         const q = try qRows(sc, m, b, li, x, sa) orelse return null;
-        try projectRows(sc, m, li, b.at, q, rows[0..N], b.trace);
+        joined = try projectBlock(sc, m, li, b.at, q, rows[0..N], b.trace);
         try b.lap(.wq_b, rows[0..N]);
     }
     const first = b.states[0];
     const fresh = if (solo) |run_rows| try dsv41.writeWindow(sc, m, &first.layers[li], run_rows.kv, b.at[0]) else null;
-    const pooled = if (solo) |*run_rows| try dsv41.poolVerify(sc, m, first, li, run_rows) else false;
+    var pooled = if (solo) |*run_rows| try dsv41.poolVerify(sc, m, first, li, run_rows) else false;
     var reads: [max_rows]dsv41.FusedReads = undefined;
     const grouped = b.slots > 1 and m.batch.users != null;
     for (b.states, rows[0..N], reads[0..N], 0..) |st, *rw, *rd, k| {
         var sh = b.shared(k);
-        if (!pooled) b.enter(li, k);
-        if (grouped) {
-            if (k == 0 or st != b.states[k - 1]) {
-                const count = if (st.verify) |v| v.rows else 1;
-                try writeWindow(sc, &st.layers[li].win, b.at[k], rows[k..][0..count]);
-            }
+        if (grouped and (k == 0 or st != b.states[k - 1])) {
+            const count = if (st.verify) |v| v.rows else 1;
+            pooled = false;
+            if (joined) |block| {
+                // All positions of a slot are consecutive and the grouped
+                // read is clipped to each token's own visible key count.
+                const kv = try sc.slice(block.kv, 0, k, k + count);
+                try st.layers[li].win.write(kv, b.at[k], sc.s);
+                if (count > 1) if (block.comp) |comp| {
+                    var mine = block;
+                    mine.comp = try sc.slice(comp, 0, k, k + count);
+                    pooled = try dsv41.poolVerify(sc, m, st, li, &mine);
+                };
+            } else try writeWindow(sc, &st.layers[li].win, b.at[k], rows[k..][0..count]);
         }
+        if (!pooled) b.enter(li, k);
         rd.* = if (grouped or solo != null) try dsv41.fusedPicks(sc, m, st, li, rw, b.at[k], &sh, pooled) else try dsv41.fusedReads(sc, m, st, li, rw, b.at[k], &sh);
         b.keep(k, &sh);
     }
     try b.lapStates(li);
     if (solo) |run_rows| if (try soloOut(sc, m, b, li, run_rows.q, fresh, reads[0..N])) |ao| return ao;
-    if (try joinedOut(sc, m, b, li, rows[0..N], reads[0..N])) |ao| return ao;
+    if (try joinedOut(sc, m, b, li, rows[0..N], reads[0..N], if (joined) |j| j.q else null)) |ao| return ao;
     var ys: [max_rows]A = undefined;
     for (ys[0..N], b.states, 0..) |*y, st, k| y.* = try dsv41.fusedAttnOut(sc, m, st, li, &rows[k], b.at[k], reads[k]);
     return try sc.concat(ys[0..N], 0);
@@ -761,7 +780,7 @@ fn pickWidth(rd: dsv41.FusedReads) usize {
 
 /// Group only adjacent rows of the same pick width. A transition from no picks to
 /// compressed keys may occur in the middle of a slot.
-fn attentionParts(sc: *Scope, m: *Model, b: *const Step, li: usize, rows: []const dsv41.FusedRows, reads: []const dsv41.FusedReads, parts: []dkern.attn.Partials) !?[]const dkern.attn.Partials {
+fn attentionParts(sc: *Scope, m: *Model, b: *const Step, li: usize, rows: []const dsv41.FusedRows, reads: []const dsv41.FusedReads, qblock: ?A, parts: []dkern.attn.Partials) !?[]const dkern.attn.Partials {
     const ka = m.dec.attn orelse return null;
     const scale = dsv41.attnScale(m);
     var lo: usize = 0;
@@ -782,7 +801,7 @@ fn attentionParts(sc: *Scope, m: *Model, b: *const Step, li: usize, rows: []cons
             if (hi > lo + 1) {
                 var qs: [dkern.attn.USERS * verify_rows]A = undefined;
                 for (rows[lo..hi], qs[0 .. hi - lo]) |rw, *q| q.* = rw.q;
-                const q = try sc.concat(qs[0 .. hi - lo], 0);
+                const q = if (qblock) |all| try sc.slice(all, 0, lo, hi) else try sc.concat(qs[0 .. hi - lo], 0);
                 if (try dkern.attn.usersPartials(sc, ku, m, q, users[0..count], scale)) |p| {
                     const logged = &m.batch.users_logged[@intFromBool(picks > 0)];
                     if (!logged.*) {
@@ -802,12 +821,12 @@ fn attentionParts(sc: *Scope, m: *Model, b: *const Step, li: usize, rows: []cons
     return parts[0..n];
 }
 
-fn joinedOut(sc: *Scope, m: *Model, b: *const Step, li: usize, rows: []const dsv41.FusedRows, reads: []const dsv41.FusedReads) !?A {
+fn joinedOut(sc: *Scope, m: *Model, b: *const Step, li: usize, rows: []const dsv41.FusedRows, reads: []const dsv41.FusedReads, qblock: ?A) !?A {
     const fast = m.batch.fast and b.slots > 1;
     const few = b.fewRows() or fast;
     if (!few and m.batch.wo_a == null) return null;
     var buf: [max_rows]dkern.attn.Partials = undefined;
-    const ready = try attentionParts(sc, m, b, li, rows, reads, buf[0..b.states.len]);
+    const ready = try attentionParts(sc, m, b, li, rows, reads, qblock, buf[0..b.states.len]);
     // The solo MXFP8 kernel keeps the merged heads in f32 through inverse RoPE
     // and sums wo_a in head order. A BF16 merge can change the next index picks.
     const ly = &m.layers[li];
