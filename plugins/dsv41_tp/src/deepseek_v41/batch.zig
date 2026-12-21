@@ -1,8 +1,8 @@
 //! One decode token for each of several requests in one step, every rank in the same order: what one request's step runs a
 //! layer, with each of the ranks' two sums (attention, experts) and the head's gather carrying every request's row at once.
 //!
-//! Plain steps with 2–16 requests use B3's compiled attn_in, q_rows and attn_out and run the head once
-//! across the batch. Each request keeps its own position, window, pool, picks and attention scores.
+//! Plain steps with 2–16 requests share the projections and run the head once across the batch.
+//! Each request keeps its own position, window, pool, picks and attention scores.
 //! Both ranks and repeats of a batch must agree bit for bit. Changing the batch shape can change
 //! rounding (see batch_test.expectRounding).
 //!
@@ -60,7 +60,7 @@ pub const Kernels = struct {
             k.twin.?.deinit();
             k.twin = null;
         }
-        log.info("[dsv41_tp] batched decode: up to {d} requests a step, 2-16 plain rows use MLX for wo_b, qmv_twin {s}\n", .{ max_states, if (on) "on" else "off" });
+        log.info("[dsv41_tp] batched decode: up to {d} requests a step, qmv_twin {s}\n", .{ max_states, if (on) "on" else "off" });
         if (m.tp.rank == 0 and trace.wanted(if (std.c.getenv("DSV41TP_PROFILE")) |v| std.mem.span(v) else null)) {
             k.trace = .{};
             log.info("[dsv41_tp] DSV41TP_PROFILE: every second batched step waits at each stage, so it is slower\n", .{});
@@ -526,20 +526,22 @@ fn joinedOut(sc: *Scope, m: *const Model, b: *const Step, li: usize, rows: []con
     var buf: [max_states]dkern.attn.Partials = undefined;
     const parts = buf[0..b.states.len];
     const ready = try attentionParts(sc, m, b, li, rows, reads, parts);
-    if (few) {
-        var runs: [dsv41.region_rows]A = undefined;
-        if (ready) return try attnOutRows(sc, m, b, li, try mergeHeads(sc, m, li, b.at, parts, &runs));
-        // Even when a split kernel declines, only the scores and inverse RoPE are per request.
-        const heads = runs[0..b.states.len];
-        for (heads, b.states, b.at, rows, reads) |*o, st, n, rw, rd|
-            o.* = try dsv41.attnDecode(sc, m, &m.layers[li], rw.q, st.layers[li].win, rd.comp, rd.topk, n, dsv41.attnScale(m), dsv41.ropeFor(m, li).inv);
-        return try attnOutRows(sc, m, b, li, heads);
-    }
-    if (!ready) return null;
-    const kw = m.batch.wo_a.?;
-    try b.lap(.attn, parts);
-    const oa = try joinedWoA(sc, m, li, kw, b.at, parts) orelse return null;
-    return try rowWords(sc, m, &m.layers[li].wo_b, oa);
+    // The solo MXFP8 kernel keeps the merged heads in f32 through inverse RoPE
+    // and sums wo_a in head order. A BF16 merge can change the next index picks.
+    const ly = &m.layers[li];
+    if (ready and isMxfp8(&ly.wo_a)) if (m.batch.wo_a) |kw| {
+        try b.lap(.attn, parts);
+        if (try joinedWoA(sc, m, li, kw, b.at, parts)) |oa|
+            return try rowWords(sc, m, &ly.wo_b, oa);
+    };
+    if (!few) return null;
+    var runs: [dsv41.region_rows]A = undefined;
+    if (ready) return try attnOutRows(sc, m, b, li, try mergeHeads(sc, m, li, b.at, parts, &runs));
+    // Even when a split kernel declines, only the scores and inverse RoPE are per request.
+    const heads = runs[0..b.states.len];
+    for (heads, b.states, b.at, rows, reads) |*o, st, n, rw, rd|
+        o.* = try dsv41.attnDecode(sc, m, ly, rw.q, st.layers[li].win, rd.comp, rd.topk, n, dsv41.attnScale(m), dsv41.ropeFor(m, li).inv);
+    return try attnOutRows(sc, m, b, li, heads);
 }
 
 /// B3's grouped wo_a and wo_b take every row, even across changes of split count.

@@ -22,7 +22,10 @@ requests makes the same three kinds of exchange one request's step makes, each c
 an Engram layer, one gather for the logits. The host's `--max-concurrent` sets how many requests are live; past 32 a step
 runs as several.
 
-Plain steps of 2–16 requests use B3's compiled attention input, query projections and attention output over all rows.
+Plain steps of 2–16 requests use B3's compiled attention input and query projections over all rows.
+For MXFP8 output weights the fused kernel merges up to eight rows at once, keeping the heads in FP32 through
+inverse RoPE and the grouped `wo_a` sums. Rounding them earlier can change which compressed rows the next
+layer selects. Where that kernel declines, the batch uses B3's compiled attention output.
 After each request's hidden state is collapsed, a single final norm and vocabulary projection cover the whole batch.
 One request, draft verification and steps of 17–32 requests keep their original kernels.
 Each request reads and updates its own state. The two ranks must agree on verified IDs and logits, and a repeat
