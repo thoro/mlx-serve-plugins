@@ -936,6 +936,14 @@ pub fn ffnIn(sc: *Scope, m: *const Model, li: usize, x: A, ao: A, sa: *const Spl
         try dsv41.ffnPre(sc, m, li, x, ao, sa, &out);
         return out;
     }
+    if (N > dsv41.region_rows and mlx.streamIsGpu(sc.s)) {
+        // Keep the compiled region's per-row mix, normalization and router,
+        // but dispatch the whole verify in one grid per operation.
+        const ly = &m.layers[li];
+        const pf = try dsv41.hcStage(sc, m, x, .{ .y = ao, .sp = sa }, sa.pre, &ly.hc_ffn, ly.ffn_norm);
+        const r = try dsv41.routeFrom(sc, m, ly, try dsv41.gateRows(sc, m, ly, pf.h));
+        return .{ pf.x1, pf.sp.pre, pf.sp.post, pf.sp.comb, pf.h, r.idx, r.wts };
+    }
     const most = dsv41.region_rows;
     const runs = (max_rows + most - 1) / most;
     var parts: [runs][7]A = undefined;
@@ -1116,7 +1124,7 @@ test "dsv41_tp batch: one head product for plain steps and wide grouped verifica
     }
 }
 
-test "dsv41_tp batch: ffn_pre runs once per cut up to a full verify group" {
+test "dsv41_tp batch: CPU fallback runs ffn_pre once per cut up to a full verify group" {
     // Count calls at the region boundary on CPU. Echo the stream in all seven outputs.
     const s = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);

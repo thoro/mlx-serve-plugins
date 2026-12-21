@@ -571,7 +571,7 @@ fn checkFfnPre(m: *const dsv41.Dsv41Model) !void {
     var rnd: std.Random.DefaultPrng = .init(7);
     const d: c_int = @intCast(m.cfg.hidden_size);
     const hc: c_int = @intCast(m.cfg.dsv4_hc_mult);
-    for (widths) |n| {
+    for (widths ++ [_]usize{ 17, 47, 64, 69 }) |n| {
         var sc = dsv41.Scope.init(gpa, m.s);
         defer sc.deinit();
         const rows: c_int = @intCast(n);
