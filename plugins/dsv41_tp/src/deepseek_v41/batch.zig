@@ -100,6 +100,7 @@ fn buildSplitMerge() !mlx.mlx_fast_metal_kernel {
 /// What a step over several requests launches that one request's step does not.
 pub const Kernels = struct {
     fast: bool = false,
+    wide_hc: bool = false,
     overlap_engram: bool = false,
     // Optional CPU timestamps for the private two-rank comparison. No extra GPU fences.
     audit: bool = false,
@@ -142,6 +143,11 @@ pub const Kernels = struct {
         if (k.fast) {
             if (std.c.getenv("DSV41TP_OFFER_AUDIT")) |v| k.audit = std.mem.eql(u8, std.mem.span(v), "1");
             if (k.audit) log.info("[dsv41_tp] offer audit enabled rank={d}\n", .{m.tp.rank});
+            if (std.c.getenv("DSV41TP_WIDE_HC")) |v| {
+                k.wide_hc = std.mem.eql(u8, std.mem.span(v), "1") and m.resident_hc_fuse and
+                    m.hc_tg == 1024 and m.act == .bfloat16 and m.cfg.hidden_size == 5120 and m.cfg.dsv4_hc_mult == 4;
+                if (k.wide_hc) log.info("[dsv41_tp] DSV41TP_WIDE_HC=1 expands once before FFN mixes at 17 to 64 rows\n", .{});
+            }
             if (std.c.getenv("DSV41TP_OVERLAP_ENGRAM")) |v| k.overlap_engram = std.mem.eql(u8, std.mem.span(v), "1");
             if (k.overlap_engram) log.info("[dsv41_tp] DSV41TP_OVERLAP_ENGRAM=1 submits local attention before the first Engram gather\n", .{});
         }
@@ -1117,6 +1123,19 @@ fn rowAttention(sc: *Scope, m: *Model, b: *Step, li: usize, x: A, sa: *Split) !A
     return sc.concat(ys[0..N], 0);
 }
 
+fn useWideHc(k: *const Kernels, n: usize) bool {
+    return k.fast and k.wide_hc and n > dsv41.region_rows and n <= 64;
+}
+
+test "dsv41_tp batch: wide FFN mix requires fast mode, opt-in and 17 to 64 rows" {
+    var k: Kernels = .{};
+    for ([_]bool{ false, true }) |fast| for ([_]bool{ false, true }) |enabled| {
+        k.fast = fast;
+        k.wide_hc = enabled;
+        for (0..max_rows + 1) |n| try std.testing.expectEqual(fast and enabled and n >= 17 and n <= 64, useWideHc(&k, n));
+    };
+}
+
 /// Keep the lone step's fused launch. From two rows use the compiled region, whose gate sums each row on its own.
 pub fn ffnIn(sc: *Scope, m: *const Model, li: usize, x: A, ao: A, sa: *const Split, timer: ?*trace.Timer) ![7]A {
     const N = dim(x, 0);
@@ -1126,10 +1145,13 @@ pub fn ffnIn(sc: *Scope, m: *const Model, li: usize, x: A, ao: A, sa: *const Spl
         return out;
     }
     if (N > dsv41.region_rows and mlx.streamIsGpu(sc.s)) {
-        // Keep the compiled region's per-row mix, normalization and router,
-        // but dispatch the whole verify in one grid per operation.
+        // A wide stage otherwise rebuilds each expanded row for every mix.
+        // On the aligned Flash shape the wide mix visits each lane in the same order.
         const ly = &m.layers[li];
-        const pf = try dsv41.hcStage(sc, m, x, .{ .y = ao, .sp = sa }, sa.pre, &ly.hc_ffn, ly.ffn_norm);
+        const pf = if (useWideHc(&m.batch, N))
+            try dsv41.hcExpandNormFused(sc, m, x, ao, sa, sa.pre, &ly.hc_ffn, ly.ffn_norm)
+        else
+            try dsv41.hcStage(sc, m, x, .{ .y = ao, .sp = sa }, sa.pre, &ly.hc_ffn, ly.ffn_norm);
         const r = try dsv41.routeFrom(sc, m, ly, try dsv41.gateRows(sc, m, ly, pf.h));
         return .{ pf.x1, pf.sp.pre, pf.sp.post, pf.sp.comb, pf.h, r.idx, r.wts };
     }
