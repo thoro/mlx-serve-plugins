@@ -2,7 +2,7 @@
 //! with each slot's rows together in token order. Each layer sums attention and experts once across the batch,
 //! and the output head gathers once. The kernels can split a large batch into smaller launches.
 //!
-//! Plain steps and group verifies with 2–16 rows across slots share the projections and run the head once across the batch.
+//! Plain steps and group verifies run the head once across all slots, even when drafts take the batch past 16 rows.
 //! Each request keeps its own position, window, pool, picks and attention scores.
 //! Both ranks and repeats of a batch must agree bit for bit. Changing the batch shape can change
 //! rounding (see batch_test.expectRounding).
@@ -425,7 +425,8 @@ fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u
 
 /// B3 collapses each request separately, then normalizes and projects the joined rows.
 fn headRows(sc: *Scope, m: *const Model, b: *const Step) !A {
-    const together = b.fewRows();
+    // The head has no compiled-region limit. Only a solo verify needs the one-row reduction.
+    const together = b.slots > 1;
     var parts: [max_rows]A = undefined;
     const rows = parts[0..b.states.len];
     for (rows, 0..) |*p, k| {
@@ -880,7 +881,7 @@ test "dsv41_tp batch: the compiled attn_out fallback projects all heads in one c
     }
 }
 
-test "dsv41_tp batch: one head product for 2 to 16 plain or group rows, preserving row order and vocabulary padding" {
+test "dsv41_tp batch: one head product for plain steps and wide grouped verification, preserving row order and vocabulary padding" {
     const t = std.testing;
     const s = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
@@ -910,7 +911,7 @@ test "dsv41_tp batch: one head product for 2 to 16 plain or group rows, preservi
             var step_sc = Scope.init(t.allocator, s);
             defer step_sc.deinit();
             const y = try headRows(&step_sc, &m, &b);
-            const width = if (verify_slots != 1 and n >= 2 and n <= 16) n else 1;
+            const width = if (verify_slots != 1) n else 1;
             var products: usize = 0;
             for (step_sc.items.items) |a| {
                 const shape = mlx.getShape(a);
