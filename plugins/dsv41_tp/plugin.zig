@@ -614,6 +614,11 @@ fn draftFinishGroup(mp: *anyopaque, slots: [*]const u32, accepted: [*]const u32,
 }
 
 fn closeRounds(m: *Model, rounds: []const Round, accepted: []const u32, outs: []abi.ForwardOut) !void {
+    if (rounds.len > 1) {
+        var states: [round.max_slots]*dsv41.State = undefined;
+        for (rounds, states[0..rounds.len]) |*r, *st| st.* = r.st;
+        try dspark.commitGroup(m.mdl, gpa, states[0..rounds.len], accepted);
+    }
     for (rounds, accepted, outs) |*r, keep, *out| {
         try closeRound(m, r, keep);
         out.round.position = r.st.n;

@@ -871,6 +871,47 @@ pub fn run(comptime P: type, comptime pack: anytype, rank: u32) !void {
     try testing.expectEqual(2, tracing.*.?.waited);
 }
 
+/// Compare every committed window row against individual token writes across
+/// different starting offsets. The rejected rows must never reach the ring.
+fn checkGroupCommit(m: *dsv41.Dsv41Model) !void {
+    const ds = @import("deepseek_v41/dspark.zig");
+    var sc = dsv41.Scope.init(gpa, m.s);
+    defer sc.deinit();
+    var rnd: std.Random.DefaultPrng = .init(72);
+    const accepted = [_]u32{ 0, 3, 5, 2, 8 };
+    var slots: [accepted.len]dsv41.State = undefined;
+    var ptrs: [accepted.len]*dsv41.State = undefined;
+    var refs: [accepted.len]dsv41.State = undefined;
+    var made: usize = 0;
+    defer for (slots[0..made], refs[0..made]) |*s, *r| {
+        s.deinit();
+        r.deinit();
+    };
+    for (&slots, &refs, &ptrs, accepted, 0..) |*st, *ref, *ptr, a, i| {
+        st.* = try dsv41.initState(m, gpa);
+        ref.* = try dsv41.initState(m, gpa);
+        made += 1;
+        ptr.* = st;
+        const rows = a + 2;
+        const n0 = st.ds[0].cap - 1 + i * 31;
+        const main = try randomArray(&sc, rnd.random(), &.{ @intCast(rows), @intCast(m.dspark.?.targets.len * m.cfg.hidden_size) }, m.act);
+        st.verify = .{ .n0 = n0, .rows = rows, .main = sc.out(main), .pend = &.{} };
+        for (0..a + 1) |k| try ds.commitMain(&sc, m, ref, try sc.slice(main, 0, k, k + 1), n0 + k);
+    }
+    try ds.commitGroup(m, gpa, &ptrs, &accepted);
+    for (&slots, &refs, accepted) |*s, *r, a| {
+        try testing.expect(s.verify.?.main.ctx == null);
+        const lo = s.verify.?.n0;
+        for (s.ds, r.ds) |*got, *want| {
+            const x = try got.read(&sc, lo, lo + a + 1);
+            const y = try want.read(&sc, lo, lo + a + 1);
+            try dsv41.evalAll(&.{ x, y });
+            const size = mlx.mlx_array_size(y) * mlx.mlx_array_itemsize(y);
+            try testing.expectEqualSlices(u8, mlx.mlx_array_data_uint8(y).?[0..size], mlx.mlx_array_data_uint8(x).?[0..size]);
+        }
+    }
+}
+
 /// A full group on the release kernels. All slots reject their drafts on the first pass through
 /// the trunk, so the second token follows the same prefix as the fixed-input reference. A slot
 /// with a zero cap in round one must be able to draft in round two.
@@ -879,6 +920,7 @@ pub fn groups(comptime P: type, comptime pack: anytype) !void {
     var rig: Rig(P) = undefined;
     try rig.open(pack, 0, true);
     defer rig.close();
+    try checkGroupCommit(rig.m.mdl);
     try rig.runAlone();
     const nd = P.drafter;
     const n = lens.len;

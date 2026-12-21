@@ -140,7 +140,7 @@ fn commitLinear(sc: *Scope, m: *const Model, l: *const dsv41.Lin, x: A, comptime
 
 /// Metal and Accelerate may round the batched normalization differently.
 fn prefixNorm(sc: *Scope, x: A, norm: A, eps: f32) !A {
-    var rows: [dsv41.RING_SLACK]A = undefined;
+    var rows: [round.max_slots * dsv41.RING_SLACK]A = undefined;
     const n = dim(x, 0);
     for (rows[0..n], 0..) |*r, k| r.* = try sc.rms(try sc.slice(x, 0, k, k + 1), norm, eps);
     return sc.concat(rows[0..n], 0);
@@ -155,6 +155,48 @@ fn commitRows(sc: *Scope, m: *Model, st: *State, main: A, p0: usize, comptime on
         const kv = try dsv41.kvRow(sc, m, ly, m.rope_plain.fwd, try commitLinear(sc, m, &ly.wkv, x, one_row), pos);
         try ring.write(kv, p0, sc.s);
     }
+}
+
+/// Commit draft windows for a group without advancing the trunk. The kept
+/// rows are consecutive within each slot but have different starting positions.
+/// A null main tells settle the slot has no remaining window work.
+pub fn commitGroup(m: *Model, gpa: std.mem.Allocator, states: []const *State, accepted: []const u32) !void {
+    const kernel = m.batch.kv_row orelse return;
+    if (states.len < 2) return;
+    for (states) |st| if (st.verify.?.main.ctx == null) return;
+    const d = &m.dspark.?;
+    var sc = Scope.init(gpa, m.s);
+    defer sc.deinit();
+    var pos: [round.max_slots * dsv41.RING_SLACK]i32 = undefined;
+    var parts: [round.max_slots]A = undefined;
+    var total: usize = 0;
+    for (states, accepted, parts[0..states.len]) |st, keep, *part| {
+        const v = &st.verify.?;
+        const n = keep + 1;
+        std.debug.assert(n <= v.rows);
+        part.* = if (n == v.rows) v.main else try sc.slice(v.main, 0, 0, n);
+        for (pos[total..][0..n], 0..) |*p, j| p.* = ci(v.n0 + j);
+        total += n;
+    }
+    const at = try sc.ints(pos[0..total], &.{ci(total)});
+    const joined = try sc.concat(parts[0..states.len], 0);
+    const proj = try batch.rowWords(&sc, m, &d.heads.main_proj, joined, null);
+    const x = try prefixNorm(&sc, proj, d.heads.main_norm, m.cfg.rms_norm_eps);
+    var windows: [round.max_slots * max_stages]A = undefined;
+    var count: usize = 0;
+    for (d.stages, 0..) |*ly, si| {
+        const kv = try dsv41.kvRowOn(&sc, m, kernel, ly, m.rope_plain.fwd, try batch.rowWords(&sc, m, &ly.wkv, x, null), at);
+        var lo: usize = 0;
+        for (states, accepted) |st, keep| {
+            const hi = lo + keep + 1;
+            try st.ds[si].write(try sc.slice(kv, 0, lo, hi), st.verify.?.n0, sc.s);
+            windows[count] = st.ds[si].buf;
+            count += 1;
+            lo = hi;
+        }
+    }
+    try dsv41.asyncEvalAll(windows[0..count]);
+    for (states) |st| dsv41.hold(&st.verify.?.main, none);
 }
 
 /// Draft the slots that need the stages together. A copied block or a one-token verify never enters
