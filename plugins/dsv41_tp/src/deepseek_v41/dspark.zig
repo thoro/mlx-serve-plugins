@@ -230,6 +230,7 @@ pub fn draft(m: *Model, gpa: std.mem.Allocator, states: []const *State, first: [
     }
     const picked = try pickIds(&sc, m, try dsv41.hcCollapse(&sc, x, pre), try sc.ints(@ptrCast(first), &.{ci(N)}));
     try dsv41.evalAll(&.{picked});
+    if (m.batch.audit) m.batch.winner_us = trace.now();
     const rows = (mlx.mlx_array_data_float32(picked) orelse return error.NoData)[0 .. 2 * N * B];
     for (blocks, 0..) |out, i| {
         out.* = .{ .n = @intCast(B) };

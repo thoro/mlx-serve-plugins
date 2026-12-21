@@ -426,10 +426,12 @@ fn openRounds(m: *Model, fs: []const abi.Forward, rounds: []Round, results: []A,
     try dspark.draft(m.mdl, gpa, states[0..count], first[0..count], drafts[0..count], width, timer);
     if (m.mdl.batch.trace) |*t| t.round.endDraft(trace.now());
     var blocks: [round.max_slots]batch.Block = undefined;
+    var offered: u32 = 0;
     var rows = fs.len;
     for (fs, rounds) |*f, *r| {
         if (r.drafted) {
             const n = round.allowed(r.block.ids[0..r.block.n], f.accept_cap, f.stop_ids.slice());
+            offered = n;
             r.block.n = round.worth(&r.block, n, &r.st.calib, f.round_ms.slice());
         }
         rows += r.block.n;
@@ -449,6 +451,20 @@ fn openRounds(m: *Model, fs: []const abi.Forward, rounds: []Round, results: []A,
         block.* = .{ .st = r.st, .ids = r.ids[0 .. 1 + r.block.n] };
     }
     try batch.verify(m.mdl, gpa, blocks[0..fs.len], results, greedy_mask);
+    if (m.mdl.batch.audit and count > 0) {
+        const k = &m.mdl.batch;
+        // The log runs after verify submission and before closeRound updates calibration.
+        var buf: [160]u8 = undefined;
+        var w = std.Io.Writer.fixed(&buf);
+        if (fs.len == 1 and m.mdl.tp.rank == 0) {
+            const r = &rounds[0];
+            for (r.block.sure[0..offered]) |c| {
+                const p: u32 = @bitCast(r.st.calib.probability(c));
+                w.print("{x:0>8}", .{p}) catch return;
+            }
+        }
+        kit.log.info("[draft-audit] slots={d} rows={d} moved={d} gather_us={d} sum_us={d} prob={s}\n", .{ fs.len, rows, @intFromBool(k.moved), k.gather_us - k.winner_us, k.sum_us - k.winner_us, w.buffered() });
+    }
 }
 
 /// Commits the round's token and its first `accepted` drafts; the rest leave no trace.

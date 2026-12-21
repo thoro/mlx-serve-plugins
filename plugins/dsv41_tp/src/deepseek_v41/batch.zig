@@ -101,6 +101,12 @@ fn buildSplitMerge() !mlx.mlx_fast_metal_kernel {
 pub const Kernels = struct {
     fast: bool = false,
     overlap_engram: bool = false,
+    // Optional CPU timestamps for the private two-rank comparison. No extra GPU fences.
+    audit: bool = false,
+    winner_us: i64 = 0,
+    gather_us: i64 = 0,
+    sum_us: i64 = 0,
+    moved: bool = false,
     overlap_seen: if (@import("builtin").is_test) bool else void = if (@import("builtin").is_test) false else {},
     /// B3's position vector variants of the query, window and merge kernels.
     rope: ?mlx.mlx_fast_metal_kernel = null,
@@ -134,6 +140,8 @@ pub const Kernels = struct {
             log.info("[dsv41_tp] DSV41TP_SPLIT_MERGE=1 enabled for pairs of matching attention blocks\n", .{});
         };
         if (k.fast) {
+            if (std.c.getenv("DSV41TP_OFFER_AUDIT")) |v| k.audit = std.mem.eql(u8, std.mem.span(v), "1");
+            if (k.audit) log.info("[dsv41_tp] offer audit enabled rank={d}\n", .{m.tp.rank});
             if (std.c.getenv("DSV41TP_OVERLAP_ENGRAM")) |v| k.overlap_engram = std.mem.eql(u8, std.mem.span(v), "1");
             if (k.overlap_engram) log.info("[dsv41_tp] DSV41TP_OVERLAP_ENGRAM=1 submits local attention before the first Engram gather\n", .{});
         }
@@ -539,7 +547,11 @@ fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u
         // inputs before the packet for layer one becomes available.
         const overlap = li == 0 and m.batch.overlap_engram and prefetch != null and
             m.engrams.len > 0 and m.engrams[0].layer == 1 and mlx.streamIsGpu(m.s);
-        if (!overlap) try sp.sendEngram(li);
+        if (li == 0 and m.batch.audit) m.batch.moved = overlap;
+        if (!overlap) {
+            if (li == 0 and m.batch.audit) m.batch.gather_us = trace.now();
+            try sp.sendEngram(li);
+        }
         var sc = Scope.init(gpa, m.s);
         defer sc.deinit();
         try layer(&sc, m, &b, li, overlap);
@@ -627,9 +639,11 @@ fn layer(sc: *Scope, m: *Model, b: *Step, li: usize, overlap: bool) !void {
         // Keep the gather before the first sum on both ranks. Only local
         // computation may be submitted ahead of the packet wait.
         try dsv41.asyncEvalAll(&.{ao});
+        if (m.batch.audit) m.batch.gather_us = trace.now();
         try sp.sendEngram(li);
         if (@import("builtin").is_test) m.batch.overlap_seen = true;
     }
+    if (li == 0 and m.batch.audit) m.batch.sum_us = trace.now();
     const attended = try dsv41.tpDecodeSum(sc, m, ao);
     try b.lap(.attn_sum, attended);
     const p = try ffnIn(sc, m, li, x, attended, &sa, b.trace);
