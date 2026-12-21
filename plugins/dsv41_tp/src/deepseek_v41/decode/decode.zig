@@ -17,5 +17,27 @@ pub const moe_fp4 = @import("moe_fp4.zig");
 
 const A = mlx.mlx_array;
 
-/// The most rows a decode kernel serves in one launch: a plain step or a short tail.
+/// Maximum rows in a solo decode launch or a group projection tile.
 pub const max_rows = 6;
+
+/// Only the input and query projections tile their row dimension inside the grid.
+/// Keep the old grid for one tile. For several, consecutive X groups walk the same
+/// weights over different rows, with the original weight group on Y.
+pub const Projection = struct {
+    rows: usize,
+    tiled: bool,
+    grid: [3]c_int,
+
+    pub fn init(rows: usize, groups: usize, threads: usize) Projection {
+        std.debug.assert(rows > 0);
+        const tiles = (rows + max_rows - 1) / max_rows;
+        return .{
+            .rows = @min(rows, max_rows),
+            .tiled = tiles > 1,
+            .grid = if (tiles == 1)
+                .{ @intCast(groups * threads), 1, 1 }
+            else
+                .{ @intCast(tiles * threads), @intCast(groups), 1 },
+        };
+    }
+};

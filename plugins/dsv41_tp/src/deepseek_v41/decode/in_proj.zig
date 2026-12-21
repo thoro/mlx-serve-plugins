@@ -1,6 +1,6 @@
 //! k1 `in_proj`: the attention input's collapse and norm, then q_kv, weights_proj, the compressor rows and the hc mixes.
 //! One or two rows are the single-launch kernel (`dec_in_proj.metal`, `FUSE`: every threadgroup collapses the stream itself);
-//! 3..6 rows run `dec_in_proj_stage.metal` first, so the stream is read once instead of once a threadgroup.
+//! 3 or more rows run `dec_in_proj_stage.metal` first, so the stream is read once instead of once a threadgroup.
 //! copied_from: mlx-serve src/plugins/deepseek_v41/decode/in_proj.zig at 60ae12c3 (trimmed).
 
 const std = @import("std");
@@ -119,7 +119,7 @@ fn bf16Rows(l: *const v41.Lin, d: usize) ?usize {
 /// width or row count, a q_kv, weights_proj or compressor in another format, a layer without q_kv.
 pub fn plan(m: *const v41.Dsv41Model, ly: *const v41.Layer, x: A) ?Plan {
     const sh = dims(x);
-    if (sh.len != 3 or mlx.mlx_array_dtype(x) != .bfloat16 or sh[0] < 1 or sh[0] > decode.max_rows) return null;
+    if (sh.len != 3 or mlx.mlx_array_dtype(x) != .bfloat16 or sh[0] < 1) return null;
     if (sh[1] != hc or sh[2] != m.cfg.hidden_size) return null;
     return planRows(m, ly, @intCast(sh[0]));
 }
@@ -129,7 +129,7 @@ pub fn planRows(m: *const v41.Dsv41Model, ly: *const v41.Layer, rows: usize) ?Pl
     if (device.deviceGeneration().gen < first_gen) return null;
     const c = &m.cfg;
     const d: usize = c.hidden_size;
-    if (rows < 1 or rows > decode.max_rows or c.dsv4_hc_mult != hc or d % 256 != 0 or d > 8192) return null;
+    if (rows < 1 or c.dsv4_hc_mult != hc or d % 256 != 0 or d > 8192) return null;
     const q = ly.q_kv orelse return null;
     if (q.qp.mode != .mxfp8 or q.qp.bits != 8 or q.qp.group_size != 32 or q.b.ctx != null) return null;
     const nq: usize = c.dsv4_q_lora_rank + c.head_dim;
@@ -192,7 +192,8 @@ fn ci(v: usize) c_int {
 
 /// The main kernel's dispatch: its grid, its six outputs (one that a plan lacks is one element) and its template args.
 fn launchGeometry(p: Plan) kc.metal.Geometry {
-    var g: kc.metal.Geometry = .{ .grid = .{ ci(p.groups() * p.threads()), 1, 1 }, .tg = .{ ci(p.threads()), 1, 1 } };
+    const tile = decode.Projection.init(p.rows, p.groups(), p.threads());
+    var g: kc.metal.Geometry = .{ .grid = tile.grid, .tg = .{ ci(p.threads()), 1, 1 } };
     const r = ci(p.rows);
     if (p.fuse) g.out(&.{ r, ci(p.dim) }, .bfloat16) else g.out(&.{1}, .bfloat16);
     g.out(&.{ r, ci(p.qa) }, .bfloat16);
@@ -200,8 +201,9 @@ fn launchGeometry(p: Plan) kc.metal.Geometry {
     g.out(&.{ r, @max(ci(p.nw), 1) }, .bfloat16);
     g.out(&.{ r, @max(ci(p.nc), 1) }, p.compDtype());
     g.out(&.{ r, n_mix }, .float32);
-    inline for (.{ .{ "R", p.rows }, .{ "RT", rt }, .{ "NQ", p.nq }, .{ "QA", p.qa }, .{ "NW", p.nw }, .{ "NC", p.nc }, .{ "D", p.dim } }) |t| g.int(t[0], t[1]);
+    inline for (.{ .{ "R", tile.rows }, .{ "RT", rt }, .{ "NQ", p.nq }, .{ "QA", p.qa }, .{ "NW", p.nw }, .{ "NC", p.nc }, .{ "D", p.dim } }) |t| g.int(t[0], t[1]);
     g.flag("FUSE", p.fuse);
+    g.flag("TILED", tile.tiled);
     g.dtype("CT", p.compDtype());
     // The outputs the plan does not make are never written.
     g.unread = @as(u8, if (p.fuse) 0 else 1) | @as(u8, if (p.nw == 0) 8 else 0) | @as(u8, if (p.nc == 0) 16 else 0);
@@ -261,4 +263,22 @@ fn project(sc: *v41.Scope, k: *const Kernels, p: Plan, a: Args, hin: ?A) !Out {
 /// The launch itself: for `a`'s arrays, as `p` says.
 pub fn launch(sc: *v41.Scope, k: *const Kernels, p: Plan, a: Args) !Out {
     return project(sc, k, p, a, if (p.fuse) null else try stage(sc, k, p, a));
+}
+
+test "projection grid keeps six rows of scratch and covers every grouped verify row" {
+    const t = std.testing;
+    for ([_]usize{ 1, 2, 6, 7, 12, 16, 64, 68, 256 }) |rows| {
+        const p: Plan = .{ .rows = rows, .dim = 5120, .nq = 1792, .qa = 1280, .nw = 32, .nc = 1024, .comp_f32 = true, .fuse = rows <= fuse_rows };
+        const g = launchGeometry(p);
+        try t.expectEqual(ci(@min(rows, 6)), g.targs[0].v.int);
+        if (rows <= 6) {
+            try t.expectEqual(ci(p.groups() * p.threads()), g.grid[0]);
+            try t.expectEqual(1, g.grid[1]);
+        } else {
+            try t.expectEqual(ci(((rows + 5) / 6) * p.threads()), g.grid[0]);
+            try t.expectEqual(ci(p.groups()), g.grid[1]);
+        }
+        for (g.outs[1..g.n_outs]) |o| try t.expectEqual(ci(rows), o.shape[0]);
+        if (!p.fuse) try t.expectEqual(ci(rows * p.threads()), stageGeometry(p).grid[0]);
+    }
 }

@@ -1,12 +1,16 @@
 //! copied_from: mlx-serve src/plugins/deepseek_v41/kernels/dec_in_proj.metal at 60ae12c3 (trimmed).
-// dec_in_proj: the attention input of R rows of one layer in one launch. A threadgroup of D / 8 threads, a thread 8 positions of K.
+// dec_in_proj: the attention input of one layer in R-row tiles. A threadgroup of D / 8 threads, a thread 8 positions of K.
 // Threadgroups in order: q_kv rows (mxfp8, RT each), weights_proj and compressor rows (bf16, RT each), one hc mix each.
 // h = rms(collapse(x, cpre), attn_norm) is made in every threadgroup from x (FUSE), else `hin` holds it.
 static_assert(RT == 4, "a threadgroup's rows are the lanes of one float4 of dots");
 constexpr int HC = 4, NMIX = (2 + HC) * HC, NT = D / 8, NSG = NT / 32;
 constexpr int NGQ = NQ / RT, NGW = NW / RT, NGC = NC / RT;
 const uint t = thread_position_in_threadgroup.x, lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
-const int tg = threadgroup_position_in_grid.x;
+const int tg = TILED ? threadgroup_position_in_grid.y : threadgroup_position_in_grid.x;
+// Back the last partial tile up to a full R rows for contiguous loads. Only
+// rows at or past 'start' belong to it, so no two groups write the same row.
+const int start = TILED ? int(threadgroup_position_in_grid.x) * R : 0;
+const int first = TILED ? metal::min(start, int(x_shape[0]) - R) : 0;
 threadgroup float part[(RT + 2) * R * NSG];
 threadgroup float* const pa = part;
 threadgroup float* const ps = part + RT * R * NSG;
@@ -26,7 +30,7 @@ if (tg >= NGQ + NGW + NGC) {
     float a = 0.0f, b = 0.0f;
     #pragma unroll
     for (int j = 0; j < HC; ++j) {
-      const uint4 xv = *(const device uint4*)(x + (size_t(r) * HC + j) * D + 8 * t);
+      const uint4 xv = *(const device uint4*)(x + (size_t(first + r) * HC + j) * D + 8 * t);
       const uint xw[4] = {xv.x, xv.y, xv.z, xv.w};
       #pragma unroll
       for (int q = 0; q < 4; ++q) {
@@ -54,7 +58,7 @@ if (tg >= NGQ + NGW + NGC) {
     for (int r = 0; r < R; ++r) {
       const float a = simd_sum(lane < NSG ? ps[r * NSG + lane] : 0.0f);
       const float b = simd_sum(lane < NSG ? ps[(R + r) * NSG + lane] : 0.0f);
-      if (lane == 0) z[r * NMIX + m] = a * metal::precise::rsqrt(b / float(HC * D) + eps[0]) * scale[m] + base[m];
+      if (lane == 0 && first + r >= start) z[(first + r) * NMIX + m] = a * metal::precise::rsqrt(b / float(HC * D) + eps[0]) * scale[m] + base[m];
     }
   }
   return;
@@ -138,7 +142,7 @@ if (FUSE) {
 } else {
   #pragma unroll
   for (int r = 0; r < R; ++r) {
-    const uint4 hv = *(const device uint4*)(hin + size_t(r) * D + 8 * t);
+    const uint4 hv = *(const device uint4*)(hin + size_t(first + r) * D + 8 * t);
     const uint hw[4] = {hv.x, hv.y, hv.z, hv.w};
     #pragma unroll
     for (int q = 0; q < 4; ++q) {
@@ -195,14 +199,16 @@ for (int r = 0; r < R; ++r) {
 threadgroup_barrier(mem_flags::mem_threadgroup);
 if (t < RT * R) {
   const int i = t / R, r = t % R, n = row0 + i;
+  const int row = first + r;
+  if (row < start) return;
   float a = 0.0f;
   for (int g = 0; g < NSG; ++g) a += pa[(i * R + r) * NSG + g];
   if (is_q) {
-    if (n < QA) qa[r * QA + n] = bfloat16_t(a);
-    else kv[r * (NQ - QA) + (n - QA)] = bfloat16_t(a);
+    if (n < QA) qa[row * QA + n] = bfloat16_t(a);
+    else kv[row * (NQ - QA) + (n - QA)] = bfloat16_t(a);
   } else if (is_w) {
-    iw[r * NW + n] = bfloat16_t(a);
+    iw[row * NW + n] = bfloat16_t(a);
   } else {
-    comp[r * NC + n] = CT(a);
+    comp[row * NC + n] = CT(a);
   }
 }

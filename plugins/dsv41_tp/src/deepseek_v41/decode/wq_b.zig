@@ -73,12 +73,13 @@ pub fn launch(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: mlx.mlx_fast_m
     const heads = c.num_attention_heads;
     const hd = c.head_dim;
     const hc = c.dsv4_hc_mult;
-    if (rows < 1 or rows > decode.max_rows or dim(qa, 1) != K or hd != KV or c.dsv4_rope_head_dim != 64 or hc != 4) return null;
+    if (rows < 1 or dim(qa, 1) != K or hd != KV or c.dsv4_rope_head_dim != 64 or hc != 4) return null;
     if (mlx.getShape(pos).len != 1 or dim(pos, 0) != rows or mlx.mlx_array_dtype(pos) != .int32) return null;
     if (c.dsv4_q_lora_rank != K or !mxfp8Rows(ly.wq_b, heads * hd)) return null;
     const idx_n = if (ly.idx != null) c.dsv4_index_n_heads * c.dsv4_index_head_dim else 0;
     if (ly.idx) |iw| if (c.dsv4_index_head_dim != 128 or idx_n % 32 != 0 or !mxfp8Rows(iw.wq_b, idx_n)) return null;
-    if (heads * hd % (SGS * 2) != 0 or g < rows + 1) return null;
+    const tile = decode.Projection.init(rows, g, SGS * 32);
+    if (heads * hd % (SGS * 2) != 0 or g < tile.rows + 1) return null;
     const iw_q = if (ly.idx) |iw| iw.wq_b else ly.wq_b;
 
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
@@ -93,10 +94,10 @@ pub fn launch(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: mlx.mlx_fast_m
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(rows), ci(hc) }, 2, .float32));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(rows), ci(hc) }, 2, .float32));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(rows), ci(hc), ci(hc) }, 3, .float32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(g * SGS * 32), 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, tile.grid[0], tile.grid[1], tile.grid[2]));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, ci(SGS * 32), 1, 1));
     inline for (.{
-        .{ "R", rows },
+        .{ "R", tile.rows },
         .{ "SGS", SGS },
         .{ "G", g },
         .{ "NQ", heads * hd },
@@ -105,6 +106,7 @@ pub fn launch(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: mlx.mlx_fast_m
         .{ "ITERS", c.dsv4_hc_sinkhorn_iters },
         .{ "RD", c.dsv4_rope_head_dim },
     }) |t| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, t[0], ci(t[1])));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "TILED", tile.tiled));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", act));
     const eps = try dsv41.hcEps(sc, m);
     const iv = mlx.mlx_vector_array_new_data(&[_]A{ qa, ly.q_norm, ly.wq_b.w, ly.wq_b.s, iw_q.w, iw_q.s, kv, ly.kv_norm, ly.rope(m).fwd, m.rope_yarn.fwd, pos, z, eps }, INS.len);

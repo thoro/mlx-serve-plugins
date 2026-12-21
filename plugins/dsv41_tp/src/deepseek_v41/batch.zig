@@ -571,19 +571,29 @@ fn splitProjections(sc: *Scope, rows: []dsv41.FusedRows, all: dsv41.FusedRows) !
 
 const max_projection_runs = (max_rows + dkern.max_rows - 1) / dkern.max_rows;
 
-/// Keep each launch together until the caller splits it into single trunk rows or whole draft blocks.
+fn projectionLimit(slots: usize) usize {
+    return if (slots > 1) max_rows else dkern.max_rows;
+}
+
+/// Keep draft blocks on their original short launches.
 pub fn fusedProjections(sc: *Scope, m: *Model, ly: *const dsv41.Layer, at: []const usize, x: A, pre: A, sa: *Split, out: []dsv41.FusedRows, timer: ?*trace.Timer) !?[]const dsv41.FusedRows {
+    return projectRuns(sc, m, ly, at, x, pre, sa, out, timer, dkern.max_rows);
+}
+
+/// Multi-request steps tile over all rows inside each projection. A solo verify
+/// keeps the same near-equal cuts it had before tiling.
+fn projectRuns(sc: *Scope, m: *Model, ly: *const dsv41.Layer, at: []const usize, x: A, pre: A, sa: *Split, out: []dsv41.FusedRows, timer: ?*trace.Timer, most: usize) !?[]const dsv41.FusedRows {
     const kp = &(m.dec.in_proj orelse return null);
     const kq = m.dec.wq_b orelse return null;
     var sas: [max_projection_runs]Split = undefined;
     var ins: [max_projection_runs]dkern.in_proj.Out = undefined;
     var i: usize = 0;
-    while (cut(at.len, dkern.max_rows, i)) |r| : (i += 1) {
+    while (cut(at.len, most, i)) |r| : (i += 1) {
         const lo, const hi = r;
         const start = trace.startCut(timer);
         const pos = try positions(sc, at[lo..hi]);
-        const xr = try sc.slice(x, 0, lo, hi);
-        const pr = try sc.slice(pre, 0, lo, hi);
+        const xr = if (at.len <= most) x else try sc.slice(x, 0, lo, hi);
+        const pr = if (at.len <= most) pre else try sc.slice(pre, 0, lo, hi);
         trace.endCut(timer, start);
         const a = try dkern.in_proj.run(sc, kp, m, ly, xr, pr) orelse return null;
         const w = try dkern.wq_b.run(sc, m, kq, ly, a.qa, a.kv, a.z, pos) orelse return null;
@@ -593,7 +603,7 @@ pub fn fusedProjections(sc: *Scope, m: *Model, ly: *const dsv41.Layer, at: []con
     }
     try waitStage(timer, sc.a, .in_proj, ins[0..i]);
     try waitStage(timer, sc.a, .wq_b, .{ out[0..i], sas[0..i] });
-    sa.* = try joinSplits(sc, sas[0..i]);
+    sa.* = if (i == 1) sas[0] else try joinSplits(sc, sas[0..i]);
     if (timer) |t| t.lap(.cut_overhead, trace.now());
     return out[0..i];
 }
@@ -606,7 +616,7 @@ fn fusedAttention(sc: *Scope, m: *Model, b: *Step, li: usize, x: A, sa: *Split) 
     // differences in the latent also feed the quantized index queries.
     var solo: ?dsv41.FusedRows = null;
     var launches: [max_projection_runs]dsv41.FusedRows = undefined;
-    if (try fusedProjections(sc, m, &m.layers[li], b.at, x, b.sp.pres[0], sa, &launches, b.trace)) |parts| {
+    if (try projectRuns(sc, m, &m.layers[li], b.at, x, b.sp.pres[0], sa, &launches, b.trace, projectionLimit(b.slots))) |parts| {
         const start = trace.startCut(b.trace);
         defer trace.endCut(b.trace, start);
         if (b.slots == 1 and N > 1 and parts.len == 1) solo = parts[0];
@@ -1195,4 +1205,23 @@ test "dsv41_tp batch: a grouped ring write retains every proposal's causal windo
     const got = try ring.read(&sc, next + 1 - window, next + 1);
     try dsv41.evalAll(&.{got});
     try t.expectEqualSlices(i32, &.{ 18, 19, 20, 21, 122, 123, 124, -1 }, mlx.mlx_array_data_int32(got).?[0..window]);
+}
+
+test "wide trunk projections take every position in one pass and leave solo cuts alone" {
+    const t = std.testing;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var sc = Scope.init(t.allocator, s);
+    defer sc.deinit();
+    var at: [max_rows]usize = undefined;
+    for (&at, 0..) |*p, i| p.* = (i % verify_rows) + (i / verify_rows) * 317;
+    const pos = try positions(&sc, &at);
+    try dsv41.evalAll(&.{pos});
+    const got = mlx.mlx_array_data_int32(pos).?;
+    for (at, 0..) |p, i| try t.expectEqual(ci(p), got[i]);
+    for ([_]usize{ 7, 16, 64, 68, max_rows }) |n| {
+        try t.expectEqual([2]usize{ 0, n }, cut(n, projectionLimit(round.max_slots), 0).?);
+        try t.expect(cut(n, projectionLimit(round.max_slots), 1) == null);
+    }
+    try t.expectEqual(dkern.max_rows, projectionLimit(1));
 }

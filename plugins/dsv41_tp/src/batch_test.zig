@@ -474,16 +474,59 @@ fn randomArray(sc: *dsv41.Scope, rnd: std.Random, shape: []const c_int, dt: mlx.
 
 /// Both launches have been evaluated. Compare the raw words, including f32 mixes and route weights.
 fn expectRow(stage: []const u8, got: A, n: usize, i: usize, lone: A) !void {
-    try testing.expectEqual(mlx.mlx_array_dtype(lone), mlx.mlx_array_dtype(got));
     try testing.expectEqual(1, mlx.getShape(lone)[0]);
+    try expectRows(stage, got, n, i, lone);
+}
+
+fn expectRows(stage: []const u8, got: A, n: usize, i: usize, ref: A) !void {
+    const count: usize = @intCast(mlx.getShape(ref)[0]);
+    try testing.expect(count != 0 and i + count <= n);
+    try testing.expectEqual(mlx.mlx_array_dtype(ref), mlx.mlx_array_dtype(got));
     try testing.expectEqual(@as(c_int, @intCast(n)), mlx.getShape(got)[0]);
-    try testing.expectEqualSlices(c_int, mlx.getShape(lone)[1..], mlx.getShape(got)[1..]);
-    const size = mlx.mlx_array_size(lone) * mlx.mlx_array_itemsize(lone);
-    const want = mlx.mlx_array_data_uint8(lone).?[0..size];
-    const have = mlx.mlx_array_data_uint8(got).?[i * size ..][0..size];
+    try testing.expectEqualSlices(c_int, mlx.getShape(ref)[1..], mlx.getShape(got)[1..]);
+    const size = mlx.mlx_array_size(ref) * mlx.mlx_array_itemsize(ref);
+    const want = mlx.mlx_array_data_uint8(ref).?[0..size];
+    const have = mlx.mlx_array_data_uint8(got).?[i * (size / count) ..][0..size];
     if (!std.mem.eql(u8, want, have)) {
-        std.debug.print("{s} row {d} of {d} differs from its lone launch\n", .{ stage, i, n });
+        std.debug.print("{s} rows {d}..{d} of {d} differ from their reference launch\n", .{ stage, i, i + count, n });
         return error.NotItsOwnRow;
+    }
+}
+
+const projected = [_][]const u8{ "h", "qa", "kv", "iw", "comp", "z", "q", "q_idx", "kv_row", "pre", "post", "comb" };
+
+fn projectionOutputs(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, x: A, pre: A, pos: A) ![projected.len]A {
+    const dkern = @import("deepseek_v41/decode/decode.zig");
+    const ly = &m.layers[1]; // ratio two, including the indexer and f32 compressor.
+    const a = try dkern.in_proj.run(sc, &m.dec.in_proj.?, m, ly, x, pre) orelse return error.DeclinedInput;
+    const w = try dkern.wq_b.run(sc, m, m.dec.wq_b.?, ly, a.qa, a.kv, a.z, pos) orelse return error.DeclinedQuery;
+    return .{ a.h, a.qa, a.kv, a.iw.?, a.comp.?, a.z, w.q, w.q_idx.?, w.kv_row, w.sa.pre, w.sa.post, w.sa.comb };
+}
+
+/// Compare all twelve arrays to the former near-equal cuts. Each slot's
+/// positions restart independently, including in the partial tile.
+fn checkWideProjections(m: *const dsv41.Dsv41Model) !void {
+    var rnd: std.Random.DefaultPrng = .init(127);
+    for ([_]usize{ 7, 12, 16, 68 }) |n| {
+        var sc = dsv41.Scope.init(gpa, m.s);
+        defer sc.deinit();
+        const rows: c_int = @intCast(n);
+        const hc: c_int = @intCast(m.cfg.dsv4_hc_mult);
+        const x = try randomArray(&sc, rnd.random(), &.{ rows, hc, @intCast(m.cfg.hidden_size) }, m.act);
+        const pre = try randomArray(&sc, rnd.random(), &.{ rows, hc }, .float32);
+        var offsets: [68]i32 = undefined;
+        for (offsets[0..n], 0..) |*p, i| p.* = @intCast(3 + 97 * (i / 5) + i % 5);
+        const pos = try sc.ints(offsets[0..n], &.{rows});
+        const got = try projectionOutputs(&sc, m, x, pre, pos);
+        try dsv41.evalAll(&got);
+        const cuts = (n + 5) / 6;
+        for (0..cuts) |j| {
+            const lo = j * n / cuts;
+            const hi = (j + 1) * n / cuts;
+            const ref = try projectionOutputs(&sc, m, try sc.slice(x, 0, lo, hi), try sc.slice(pre, 0, lo, hi), try sc.slice(pos, 0, lo, hi));
+            try dsv41.evalAll(&ref);
+            for (got, ref, projected) |a, b, name| try expectRows(name, a, n, lo, b);
+        }
     }
 }
 
@@ -803,6 +846,7 @@ pub fn run(comptime P: type, comptime pack: anytype, rank: u32) !void {
     defer rig.close();
     try checkPositions(rig.m.mdl);
     if (comptime pack == @import("deepseek_v4/fixture.zig").v41ReleaseFiles) {
+        try checkWideProjections(rig.m.mdl);
         try checkFfnPre(rig.m.mdl);
         try checkMoeTwin(rig.m.mdl);
         try checkAttentionUsers(rig.m.mdl);

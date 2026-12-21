@@ -1,6 +1,9 @@
 //! copied_from: mlx-serve src/plugins/deepseek_v41/kernels/dec_wq_b.metal at 60ae12c3 (imports rewired to the plugin kit).
 constexpr int K = 1280, D = 512, IHD = 128, NT = SGS * 32, PI = 16 / SGS, RQ = SGS * 2, UI = NI / 32, UQ = NQ / RQ;
-const uint tg = threadgroup_position_in_grid.x;
+const uint tg = TILED ? threadgroup_position_in_grid.y : threadgroup_position_in_grid.x;
+// As in dec_in_proj, load a full last tile, suppress writes in its overlap.
+const int start = TILED ? int(threadgroup_position_in_grid.x) * R : 0;
+const int first = TILED ? metal::min(start, int(qa_shape[0]) - R) : 0;
 const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgroup, lane = thread_index_in_simdgroup;
 const uint h = lane >> 4, j = lane & 15;
 threadgroup ushort4 xs[R * 320]; // bf16 bits: half the bytes, so two threadgroups fit a core at R = 6
@@ -8,12 +11,13 @@ threadgroup float ps[R * SGS];
 threadgroup float t_s[16];
 
 // The last threadgroup takes the hc split, the ones before it the window rows; then each walks its units.
-const int kv_l = int(G) - 2 - int(tg);
+const int kv_l = first + int(G) - 2 - int(tg);
 if (int(tg) == G - 1) {
   // One simdgroup a row, lane a * HC + b holding comb[a][b].
   constexpr int MIX = (2 + HC) * HC;
   const float e = eps[1];
-  for (int l = int(sg); l < R; l += SGS) {
+  for (int l = first + int(sg); l < first + R; l += SGS) {
+    if (l < start) continue;
     const device float* zr = z + l * MIX;
     if (lane < HC) {
       pre[l * HC + lane] = 1.0f / (1.0f + metal::exp(-zr[lane])) + e;
@@ -36,7 +40,7 @@ if (int(tg) == G - 1) {
     }
     if (act) comb[l * HC * HC + lane] = v;
   }
-} else if (kv_l >= 0 && kv_l < R) {
+} else if (kv_l >= start && kv_l < first + R) {
   // Rms norm, tail rope, fp8 round trip; block b of 32 elements to simdgroup b % SGS.
   constexpr int NB = 16 / SGS;
   const device T* xr = kv + kv_l * D;
@@ -73,7 +77,7 @@ float inv[R];
 for (int r = 0; r < R; ++r) {
   float ss = 0.0f;
   for (int v = int(tid); v < K / 8; v += NT) {
-    const uint4 b = ((const device uint4*)(qa + r * K))[v];
+    const uint4 b = ((const device uint4*)(qa + (first + r) * K))[v];
     const uint bw[4] = {b.x, b.y, b.z, b.w};
     for (int i = 0; i < 4; ++i) {
       const float lo = as_type<float>(bw[i] << 16), hi = as_type<float>(bw[i] & 0xFFFF0000u);
@@ -95,7 +99,7 @@ for (int v = int(tid); v < K / 8; v += NT) {
   const uint nw[4] = {nb.x, nb.y, nb.z, nb.w};
   const int s = v / 32, u = v & 1, jj = (v & 31) >> 1;
   for (int r = 0; r < R; ++r) {
-    const uint4 b = ((const device uint4*)(qa + r * K))[v];
+    const uint4 b = ((const device uint4*)(qa + (first + r) * K))[v];
     const uint bw[4] = {b.x, b.y, b.z, b.w};
     float y[8];
     for (int i = 0; i < 4; ++i) {
@@ -129,7 +133,7 @@ if constexpr (UI > 0) {
       const int c = (n_base + 2 * p) % IHD;
       if (c >= IHD - RD) {
         const float o = metal::simd_shuffle_xor(vr, 16);
-        const float theta = float(pos[metal::min(int(j), R - 1)]) * (1.0f / periods_i[(c - (IHD - RD)) / 2]);
+        const float theta = float(pos[first + metal::min(int(j), R - 1)]) * (1.0f / periods_i[(c - (IHD - RD)) / 2]);
         const float cs = metal::fast::cos(theta), sn = metal::fast::sin(theta);
         const float x1 = h == 0 ? vr : o, x2 = h == 0 ? o : vr;
         vr = float(T(h == 0 ? x1 * cs - x2 * sn : x1 * sn + x2 * cs));
@@ -146,7 +150,7 @@ if constexpr (UI > 0) {
     const float scale = dsv41_pow2ceil(metal::max(blk, 6.0f * 1.17549435e-38f) * (1.0f / 6.0f));
     for (int p = 0; p < PI; ++p) {
       const float qv = dsv41_e2m1(metal::clamp(vals[p] / scale, -6.0f, 6.0f)) * scale;
-      if (int(j) < R) q_idx[int(j) * NI + n_base + 2 * p + int(h)] = float(T(qv));
+      if (int(j) < R && first + int(j) >= start) q_idx[(first + int(j)) * NI + n_base + 2 * p + int(h)] = float(T(qv));
     }
   }
 }
@@ -175,12 +179,12 @@ if (i_q < UI + UQ) {
     const int c = n_base % D;
     if (c >= D - RD) {
       const float o = metal::simd_shuffle_xor(vr, 16);
-      const float theta = float(pos[metal::min(int(j), R - 1)]) * (1.0f / periods[(c - (D - RD)) / 2]);
+      const float theta = float(pos[first + metal::min(int(j), R - 1)]) * (1.0f / periods[(c - (D - RD)) / 2]);
       const float cs = metal::fast::cos(theta), sn = metal::fast::sin(theta);
       const float x1 = h == 0 ? vr : o, x2 = h == 0 ? o : vr;
       vr = float(T(h == 0 ? x1 * cs - x2 * sn : x1 * sn + x2 * cs));
     }
-    if (int(j) < R) q[int(j) * NQ + n_base + int(h)] = T(vr);
+    if (int(j) < R && first + int(j) >= start) q[(first + int(j)) * NQ + n_base + int(h)] = T(vr);
     if (more) wq = nx;
   }
 }
