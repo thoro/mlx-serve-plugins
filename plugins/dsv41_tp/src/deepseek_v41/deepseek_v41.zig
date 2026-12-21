@@ -378,7 +378,7 @@ pub fn vocabPart(sc: *Scope, part: *const HeadPart, xn: A) !A {
 }
 
 /// This rank's head outputs `y` `[L, hi - lo]` as `vocabPart` hands them out, `[L, part.rows]`.
-fn vocabPad(sc: *Scope, part: *const HeadPart, y: A) !A {
+pub fn vocabPad(sc: *Scope, part: *const HeadPart, y: A) !A {
     const n = part.hi - part.lo;
     if (n == part.rows) return y;
     return sc.concat(&.{ y, try sc.zeros(&.{ ci(dim(y, 0)), ci(part.rows - n) }, mlx.mlx_array_dtype(y)) }, -1);

@@ -74,6 +74,8 @@ pub const Kernels = struct {
     wo_a: ?dkern.wo_a.Kernel = null,
     /// MLX's one-row mxfp8 product over several rows; null where this GPU's words are not MLX's (`twinAgrees`).
     twin: ?dkern.qmv_twin.Twin = null,
+    /// Enabled only when this rank's dense head matches one-row MLX products bit for bit.
+    dense_head_twin: bool = false,
     /// `DSV41TP_PROFILE` on rank 0, for plain steps and draft rounds; null: no clock, no wait.
     trace: ?trace.Trace = null,
 
@@ -93,6 +95,10 @@ pub const Kernels = struct {
         if (!on) {
             k.twin.?.deinit();
             k.twin = null;
+        }
+        if (m.dspark != null and m.head_part.lin.s.ctx == null) {
+            k.dense_head_twin = try denseHeadAgrees(gpa, m);
+            log.info("[dsv41_tp] solo dense head GEMV twin {s}\n", .{if (k.dense_head_twin) "on" else "off"});
         }
         log.info("[dsv41_tp] batched decode: up to {d} requests a step, qmv_twin {s}\n", .{ max_states, if (on) "on" else "off" });
         if (m.tp.rank == 0 and trace.wanted(if (std.c.getenv("DSV41TP_PROFILE")) |v| std.mem.span(v) else null)) {
@@ -114,20 +120,41 @@ pub const Kernels = struct {
     }
 };
 
+fn probeRows(sc: *Scope, k: usize) !A {
+    const vals = try sc.a.alloc(f32, launch_rows * k);
+    defer sc.a.free(vals);
+    var rnd: std.Random.DefaultPrng = .init(1);
+    // Over 16 binary orders, so that a row's sum rounds: sums of like values come out exact in any order of adding.
+    for (vals) |*v| v.* = (2 * rnd.random().float(f32) - 1) * @exp2(-16 * rnd.random().float(f32));
+    return sc.astype(try sc.keep(mlx.mlx_array_new_data(vals.ptr, &[_]c_int{ launch_rows, ci(k) }, 2, .float32)), .bfloat16);
+}
+
+/// Probe the loaded head against one-row MLX, warming each GEMV launch shape in the process.
+/// A declined shape or a different result leaves the original solo projections enabled.
+fn denseHeadAgrees(gpa: std.mem.Allocator, m: *const Model) !bool {
+    const l = &m.head_part.lin;
+    if (!mlx.streamIsGpu(m.s) or l.s.ctx != null or m.act != .bfloat16 or mlx.mlx_array_dtype(l.w) != m.act) return false;
+    var sc = Scope.init(gpa, m.s);
+    defer sc.deinit();
+    const x = try probeRows(&sc, dim(l.w, 1));
+    const each = try eachRow(&sc, l, x);
+    for (2..launch_rows + 1) |n| {
+        if (n > gtwin.chunk_rows + 1 and n != launch_rows) continue;
+        const y = try sc.keep(try gtwin.linear(sc.s, try sc.slice(x, 0, 0, n), l.w) orelse return false);
+        if (!try sameBytes(y, try sc.slice(each, 0, 0, n), &sc)) return false;
+    }
+    return true;
+}
+
 /// Check the first layer's `wo_b` against MLX's one-row words on this GPU and version. Exercise both kernels
 /// and the eight-row kernel's second chunk, once partial and once full.
 fn twinAgrees(gpa: std.mem.Allocator, m: *const Model, twin: *const dkern.qmv_twin.Twin) !bool {
     const l = &m.layers[0].wo_b;
     if (!isMxfp8(l) or m.act != .bfloat16) return false;
     const k: usize = 4 * dim(l.w, 1);
-    const vals = try gpa.alloc(f32, launch_rows * k);
-    defer gpa.free(vals);
-    var rnd: std.Random.DefaultPrng = .init(1);
-    // Over 16 binary orders, so that a row's sum rounds: sums of like values come out exact in any order of adding.
-    for (vals) |*v| v.* = (2 * rnd.random().float(f32) - 1) * @exp2(-16 * rnd.random().float(f32));
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
-    const x = try sc.astype(try sc.keep(mlx.mlx_array_new_data(vals.ptr, &[_]c_int{ launch_rows, ci(k) }, 2, .float32)), .bfloat16);
+    const x = try probeRows(&sc, k);
     const each = try eachRow(&sc, l, x);
     for ([_]usize{ 4, 8, 9, launch_rows }) |n| {
         const y = try sc.keep(try twin.linear(sc.s, try sc.slice(x, 0, 0, n), l.w, l.s) orelse return false);
@@ -464,6 +491,7 @@ fn headRows(sc: *Scope, m: *const Model, b: *const Step) !A {
     // A wide verify can join its proposals. For plain steps above 16 slots,
     // MLX may choose a different reduction, breaking their exact solo logits.
     const together = b.slots > 1 and b.slots <= round.max_slots;
+    const dense = b.slots == 1 and b.states.len > 1 and m.batch.dense_head_twin;
     var parts: [max_rows]A = undefined;
     const rows = parts[0..b.states.len];
     for (rows, 0..) |*p, k| {
@@ -472,9 +500,14 @@ fn headRows(sc: *Scope, m: *const Model, b: *const Step) !A {
         const pre = try row(sc, b.sp.pres[0], k);
         trace.endCut(b.trace, start);
         const h = try dsv41.hcCollapse(sc, x, pre);
-        p.* = if (together) h else try dsv41.headOf(sc, m, h);
+        p.* = if (together) h else if (dense) try sc.rms(h, m.norm, m.cfg.rms_norm_eps) else try dsv41.headOf(sc, m, h);
     }
     const joined = try sc.concat(rows, 0);
+    if (dense) {
+        // Keep each row's one-token collapse, norm and reduction. The rows share the head weights.
+        const logits = try rowWords(sc, m, &m.head_part.lin, joined, b.trace);
+        return dsv41.vocabPad(sc, &m.head_part, logits);
+    }
     return if (together) dsv41.headOf(sc, m, joined) else joined;
 }
 
@@ -1046,6 +1079,7 @@ test "dsv41_tp batch: one head product for plain steps and wide grouped verifica
     const stream = try sc.keep(mlx.mlx_array_new_data(&x, &[_]c_int{ max_states, 1, d }, 3, .float32));
     const pre = try sc.ones(&.{ max_states, 1 }, .float32);
     var m: Model = undefined;
+    m.batch = .{};
     m.cfg.rms_norm_eps = 0;
     m.norm = try sc.ones(&.{d}, .float32);
     const w = try sc.reshape(try sc.astype(try sc.arange(0, 3 * d), .float32), &.{ 3, d });
@@ -1256,4 +1290,63 @@ test "wide trunk projections take every position in one pass and leave solo cuts
         try t.expect(cut(n, projectionLimit(round.max_slots), 1) == null);
     }
     try t.expectEqual(dkern.max_rows, projectionLimit(1));
+}
+
+test "dsv41_tp solo dense head: GEMV supports the release shard and a short last rank" {
+    const t = std.testing;
+    const d = 5120;
+    for ([_]usize{ 64640, 64639 }) |n| {
+        const plan = gtwin.plan(n, d);
+        for (2..verify_rows + 1) |rows| {
+            const v = gtwin.served(plan, n, d, rows);
+            try t.expectEqual(@min(rows, gtwin.chunk_rows), v.nr);
+            const tile = gtwin.tiled(plan, n, v) orelse return error.UnsupportedHeadShape;
+            try t.expectEqual(plan.sn, tile.sn);
+            try t.expectEqual(plan.bn, tile.bn);
+            try t.expectEqual(plan.tn, tile.tn);
+        }
+    }
+}
+
+test "dsv41_tp solo dense head: Metal verify matches single-row MLX products bitwise through padding" {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    defer gtwin.deinit();
+    const t = std.testing;
+    var sc = Scope.init(t.allocator, s);
+    defer sc.deinit();
+    const d = 5120;
+    // Keep the release shape's MLX tiling with a smaller resident weight.
+    const real: usize = 4096;
+    const width = real + 1;
+    const base = try probeRows(&sc, d);
+    const w = try sc.reshape(try sc.broadcast(try sc.expand(base, 0), &.{ real / launch_rows, launch_rows, d }), &.{ real, d });
+    try dsv41.evalAll(&.{w});
+    var m: Model = undefined;
+    m.s = s;
+    m.act = .bfloat16;
+    m.cfg.rms_norm_eps = 1e-5;
+    m.norm = try sc.ones(&.{d}, .bfloat16);
+    m.head_part = .{ .lin = .{ .w = w }, .lo = width, .hi = width + real, .rows = width, .size = 2 };
+    m.batch = .{ .dense_head_twin = try denseHeadAgrees(t.allocator, &m) };
+    try t.expect(m.batch.dense_head_twin);
+    var st: State = .{ .gpa = t.allocator, .layers = &.{} };
+    const states: [verify_rows]*State = @splat(&st);
+    const stream = try sc.expand(base, 1);
+    const pre = try sc.ones(&.{ verify_rows, 1 }, .float32);
+    var held = [_]A{ stream, pre, none, none };
+    var ref: [verify_rows]A = undefined;
+    for (&ref, 0..) |*r, k| {
+        const h = try dsv41.hcCollapse(&sc, try row(&sc, stream, k), try row(&sc, pre, k));
+        r.* = try dsv41.headOf(&sc, &m, h);
+    }
+    const gold = try sc.concat(&ref, 0);
+    for ([_]usize{ 2, 5, 6, 8, 9, verify_rows }) |n| {
+        const sp = dsv41.spansOf(&held, 1, n, n, 0);
+        const b: Step = .{ .slots = 1, .states = states[0..n], .sp = &sp, .at = undefined };
+        const got = try headRows(&sc, &m, &b);
+        try t.expectEqualSlices(c_int, &.{ ci(n), width }, mlx.getShape(got));
+        try t.expect(try sameBytes(got, try sc.slice(gold, 0, 0, n), &sc));
+    }
 }
