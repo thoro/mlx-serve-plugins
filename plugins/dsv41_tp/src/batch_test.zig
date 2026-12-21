@@ -912,6 +912,48 @@ fn checkGroupCommit(m: *dsv41.Dsv41Model) !void {
     }
 }
 
+/// Speed mode may change picks. It must still give finite, repeatable logits
+/// for every row of a consecutive verify and a multi-slot verify.
+fn checkSpeedReplay(comptime P: type, rig: *Rig(P)) !void {
+    const nd = P.drafter;
+    const k = &rig.m.mdl.batch;
+    const was = k.fast;
+    k.fast = true;
+    defer k.fast = was;
+    const copy = [_]u32{ 2, 3, 5, 6 };
+    for ([_]usize{ 1, 6 }) |n| {
+        var saved: [6][]const f32 = undefined;
+        for (0..2) |pass| {
+            var slots: [6]u32 = undefined;
+            var pos: [6]u32 = undefined;
+            var fs: [6]abi.Forward = undefined;
+            var outs: [6]abi.ForwardOut = @splat(.{});
+            const keep: [6]u32 = @splat(1);
+            for (fs[0..n], 0..) |*f, i| {
+                slots[i] = @intCast(701 + i);
+                _ = try rig.start(slots[i], i);
+                pos[i] = @intCast(lens[i]);
+                f.* = .{ .mode = .verify, .tokens = .of(&.{4}), .slots = .of(slots[i..][0..1]), .positions = .of(pos[i..][0..1]), .rows = 1, .draft_ids = .of(&copy), .accept_cap = copy.len };
+            }
+            defer for (slots[0..n]) |slot| rig.release(slot);
+            try testing.expect(nd.verify_group.?(rig.m, &fs, &outs, @intCast(n)).isOk());
+            defer for (outs[0..n]) |o| {
+                _ = mlx.mlx_array_free(.{ .ctx = o.logits.ctx });
+            };
+            for (outs[0..n], 0..) |o, i| {
+                const x: A = .{ .ctx = o.logits.ctx };
+                try testing.expectEqual(5, o.round.n);
+                try mlx.check(mlx.mlx_array_eval(x));
+                const vals = mlx.mlx_array_data_float32(x).?[0 .. 5 * rig.vocab];
+                for (vals) |v| try testing.expect(std.math.isFinite(v));
+                if (pass == 0) saved[i] = try rig.observe(vals) else try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(saved[i]), std.mem.sliceAsBytes(vals));
+            }
+            try testing.expect(nd.finish_group.?(rig.m, &slots, &keep, &outs, @intCast(n)).isOk());
+            for (outs[0..n], pos[0..n]) |o, start| try testing.expectEqual(start + 2, o.round.position);
+        }
+    }
+}
+
 /// A full group on the release kernels. All slots reject their drafts on the first pass through
 /// the trunk, so the second token follows the same prefix as the fixed-input reference. A slot
 /// with a zero cap in round one must be able to draft in round two.
@@ -922,6 +964,7 @@ pub fn groups(comptime P: type, comptime pack: anytype) !void {
     defer rig.close();
     try checkGroupCommit(rig.m.mdl);
     try rig.runAlone();
+    try checkSpeedReplay(P, &rig);
     const nd = P.drafter;
     const n = lens.len;
     var saved: [2][n]abi.Round = undefined;

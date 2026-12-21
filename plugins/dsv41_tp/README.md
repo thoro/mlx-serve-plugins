@@ -27,8 +27,9 @@ processes before launch. Unknown values fall back to the default.
 | `1` | Same as `head8` | Use grouped projections and round merged heads to the activation dtype before `wo_a` |
 
 Both opt-ins are lossy. They can change the next token, and early rounding can change subsequent index picks.
-A solo request uses the same attention path in all three modes. The dense solo projection shares weights across
-verified tokens only after a byte comparison against the loaded shard's one-row products.
+For a solo verify, `1` also permits a joined vocabulary projection and the matrix-unit output projection
+for four to six consecutive queries. The dense solo projection shares weights across verified tokens
+only after a byte comparison against the loaded shard's one-row products.
 
 ## Batched decode
 
@@ -57,6 +58,10 @@ its own solo answers too, since its grouped kernels can change picks. Compare li
 With DSpark enabled, P9 can send up to 16 slots together. Staged drafts reserve a row per slot for its
 committed token and fit the proposals in the remaining rows of one 64-row expert pass. This leaves
 three proposals per slot at 16 users and the full five at ten or fewer. Host copies may be longer.
+If a greedy group would exceed 64 rows, it keeps the prefixes with the highest estimated probability of
+surviving verification. Stage probabilities come from calibrated confidence, and copy probabilities from
+accepted copy positions. Split verifies retain the full host copy budget. The trunk still verifies every
+accepted proposal. Both ranks use the same inputs to decide the row counts.
 For 2–16 proposal rows across multiple slots,
 the stages use the same fused queries and FP32 output projection as batched decode when the weights allow it.
 Each query sees its own slot's committed window and entire proposal block, even across launch boundaries.
@@ -68,6 +73,7 @@ token ID per verified row. Both ranks evaluate the winners together and commit t
 If any slot samples, the whole group uses `verify_group` to return each slot's verified IDs and logits.
 Rank zero decides the accepted counts and calls `finish_group` on both ranks. Either way each slot keeps its
 first token and accepted drafts, restores its history and open pools and adds only those rows to its DSpark windows.
+The stage projections share one batch of the committed rows with a separate position for each row.
 
 A solo request still uses `step` or `verify` and `finish`. P9 retains its plain decode fallback for requests
 without a group partner or above the group width. Only plain batched decode releases the drafter's windows.
