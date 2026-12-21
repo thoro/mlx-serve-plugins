@@ -101,6 +101,8 @@ fn buildSplitMerge() !mlx.mlx_fast_metal_kernel {
 pub const Kernels = struct {
     fast: bool = false,
     wide_hc: bool = false,
+    /// The experts' matrix-unit launches at `dkern.moe_nax.serves` rows; null: M9 in parts of `dsv41.tp_moe_cap`.
+    moe_nax: ?dkern.moe_nax.Kernels = null,
     draft_act: ?@import("draft_act.zig").Activation = null,
     markov: ?@import("markov.zig").Kernels = null,
     overlap_engram: bool = false,
@@ -158,6 +160,10 @@ pub const Kernels = struct {
                     m.hc_tg == 1024 and m.act == .bfloat16 and m.cfg.hidden_size == 5120 and m.cfg.dsv4_hc_mult == 4;
                 if (k.wide_hc) log.info("[dsv41_tp] DSV41TP_WIDE_HC=1 expands once before FFN mixes at 17 to 128 rows\n", .{});
             }
+            if (std.c.getenv("DSV41TP_MOE_NAX")) |v| if (std.mem.eql(u8, std.mem.span(v), "1")) {
+                if (kit.mlx_device.naxAvailable()) k.moe_nax = try dkern.moe_nax.build();
+                log.info("[dsv41_tp] DSV41TP_MOE_NAX=1 matrix-unit experts at 33 to 128 rows {s}\n", .{if (k.moe_nax != null) "on" else "off"});
+            };
             if (std.c.getenv("DSV41TP_OVERLAP_ENGRAM")) |v| k.overlap_engram = std.mem.eql(u8, std.mem.span(v), "1");
             if (k.overlap_engram) log.info("[dsv41_tp] DSV41TP_OVERLAP_ENGRAM=1 submits local attention before the first Engram gather\n", .{});
         }
@@ -193,6 +199,7 @@ pub const Kernels = struct {
         if (k.trace) |*t| logTrace(t, 0);
         if (k.markov) |*mk| mk.deinit();
         if (k.draft_act) |*a| a.deinit();
+        if (k.moe_nax) |x| x.deinit();
         if (k.rope) |x| _ = mlx.mlx_fast_metal_kernel_free(x);
         if (k.kv_row) |x| _ = mlx.mlx_fast_metal_kernel_free(x);
         if (k.merge) |x| _ = mlx.mlx_fast_metal_kernel_free(x);
@@ -666,7 +673,8 @@ fn layer(sc: *Scope, m: *Model, b: *Step, li: usize, overlap: bool) !void {
     try b.lap(.attn_sum, attended);
     const p = try ffnIn(sc, m, li, x, attended, &sa, b.trace);
     try b.lap(.ffn_pre, p);
-    const experts = try expertRows(sc, m, ly, p[4..7], dsv41.tp_moe_cap, b.trace) orelse
+    const experts = (if (m.batch.moe_nax != null and sp.L > dsv41.tp_moe_cap) try expertRows(sc, m, ly, p[4..7], dkern.moe_nax.max_rows, b.trace) else null) orelse
+        try expertRows(sc, m, ly, p[4..7], dsv41.tp_moe_cap, b.trace) orelse
         (if (sp.L > dkern.moe_fp4.max_rows) try expertRows(sc, m, ly, p[4..7], dkern.moe_fp4.max_rows, b.trace) else null) orelse
         (try expertRows(sc, m, ly, p[4..7], 1, b.trace)).?;
     try b.lap(.experts, experts);

@@ -110,7 +110,7 @@ pub fn moeUp(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: Kernels, ly: *c
 pub const Up = struct { rows: usize, k: usize, n: usize, topk: usize, experts: usize, w: A, s: A, sw: A, ss: A };
 
 /// `moeUp`'s checks.
-fn upArgs(m: *const dsv41.Dsv41Model, ly: *const dsv41.Layer, h2: A, idx: A, wts: A, cap: usize) ?Up {
+pub fn upArgs(m: *const dsv41.Dsv41Model, ly: *const dsv41.Layer, h2: A, idx: A, wts: A, cap: usize) ?Up {
     const gu = ly.experts.gu orelse return null;
     const sgu = ly.shared_gu orelse return null;
     if (gu.s.ctx == null or gu.b.ctx != null or sgu.s.ctx == null) return null;
@@ -182,7 +182,7 @@ pub fn moeDown(sc: *dsv41.Scope, kern: Kernels, ly: *const dsv41.Layer, act: A, 
 pub const Down = struct { k: usize, n: usize, hc: usize, nc: usize, w: A, s: A, sw: A, ss: A };
 
 /// `moeDown`'s checks.
-fn downArgs(ly: *const dsv41.Layer, R: usize, K: usize, topk: usize, x1: A, sp: *const dsv41.Split, cap: usize) ?Down {
+pub fn downArgs(ly: *const dsv41.Layer, R: usize, K: usize, topk: usize, x1: A, sp: *const dsv41.Split, cap: usize) ?Down {
     const down = if (ly.experts.views) |v| &v[1] else &ly.experts.down;
     const shared = &ly.shared[2];
     if (mlx.getShape(x1).len != 3 or down.w.ctx == null or shared.w.ctx == null) return null;
@@ -333,7 +333,7 @@ pub fn runTwinDown(sc: *dsv41.Scope, kern: Kernels, d: Down, g: Up, act: A, idx:
 }
 
 /// The down launch's close over the twin's `parts`: `[rows, hc, n]`.
-fn runTwinSum(sc: *dsv41.Scope, kern: Kernels, rows: usize, topk: usize, n: usize, hc: usize, parts: A, x1: A, post: A, comb: A) !A {
+pub fn runTwinSum(sc: *dsv41.Scope, kern: Kernels, rows: usize, topk: usize, n: usize, hc: usize, parts: A, x1: A, post: A, comb: A) !A {
     const shape = [_]c_int{ ci(rows), ci(hc), ci(n) };
     return twinLaunch(sc, kern.twin_sum, &.{ parts, x1, post, comb }, &shape, .bfloat16, .{ n, rows }, @min(twin_threads, n), &.{ .{ "N", n }, .{ "TOPK", topk }, .{ "HC", hc } }, true);
 }

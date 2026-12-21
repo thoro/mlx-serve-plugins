@@ -1,9 +1,10 @@
 //! A rank's experts on the matrix units, for calls of up to 128 rows: up to sixteen slots of an expert a pass, its
 //! weights read and decoded once for all of them. The sums round in another order than `moe_fp4`'s, so this is for a
-//! speed mode only. Not wired to the model: `microBenchmark` compares it with the M9 launches first.
+//! speed mode only (`DSV41TP_MOE_NAX=1`).
 
 const std = @import("std");
 const mlx = @import("mlx_serve").mlx;
+const log = @import("mlx_serve").log;
 const kernelSource = @import("../../kernel_text.zig").source;
 const dsv41 = @import("../deepseek_v41.zig");
 const fp4 = @import("moe_fp4.zig");
@@ -48,6 +49,31 @@ pub fn runUp(sc: *dsv41.Scope, kern: fp4.Kernels, nax: Kernels, g: fp4.Up, x: A,
     return fp4.twinLaunch(sc, nax.up, &.{ x, g.w, g.s, g.sw, g.ss, idx, wts, kern.lim, plan }, &.{ ci(g.rows), ci(g.topk + 1), ci(g.n) }, .bfloat16, .{ groups * threads, 1 }, threads, &.{
         .{ "K", g.k }, .{ "N", g.n }, .{ "TOPK", g.topk },
     }, true);
+}
+
+/// Rows `fused` takes: at 32 and fewer the M9 launches are about as fast.
+pub fn serves(rows: usize) bool {
+    return rows > 32 and rows <= max_rows;
+}
+
+var logged = false;
+
+/// `moe_fp4.fused` on the matrix units. Null where the layer is not in the served formats.
+pub fn fused(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: fp4.Kernels, nax: Kernels, ly: *const dsv41.Layer, h: A, idx: A, wts: A, unit: *const dsv41.Split) !?A {
+    if (!mlx.streamIsGpu(sc.s)) return null;
+    const g = fp4.upArgs(m, ly, h, idx, wts, max_rows) orelse return null;
+    const d = fp4.downArgs(ly, g.rows, g.n, g.topk, unit.pre, unit, max_rows) orelse return null;
+    const bank = ly.experts.down.w;
+    if (g.experts == 0 or g.experts > 1024 or mlx.getShape(bank)[0] != ci(g.experts)) return null;
+    if (g.k % 128 != 0 or g.n % 128 != 0 or d.n % 32 != 0) return null;
+    const plan = try fp4.runTwinPlan(sc, kern, idx, g, span);
+    const parts = try runDown(sc, nax, g, d, try runUp(sc, kern, nax, g, h, idx, wts, plan), idx, plan);
+    const y = try fp4.runTwinSum(sc, kern, g.rows, g.topk, d.n, d.hc, parts, unit.pre, unit.post, unit.comb);
+    if (!logged) {
+        logged = true;
+        log.info("[dsv41-moe-nax] engaged rows={d} topk={d} experts={d} rank={d}\n", .{ g.rows, g.topk, g.experts, m.tp.rank });
+    }
+    return try sc.reshape(y, &.{ ci(g.rows), ci(g.k) });
 }
 
 /// The most groups the routes can fill, `per` items a pass.
@@ -344,4 +370,58 @@ test "moe nax: routes stay distinct within a row and inside the kept set" {
         if (keep) |n| try std.testing.expect(used <= n);
         for (routes) |r| for (r, 0..) |id, j| try std.testing.expect(std.mem.indexOfScalar(u32, r[0..j], id) == null);
     }
+}
+
+test "moe nax: serves 33 to 128 rows" {
+    for (0..max_rows + 65) |rows| try std.testing.expectEqual(rows >= 33 and rows <= 128, serves(rows));
+}
+
+test "moe nax: both launches match M9 to rounding, with full and partly filled tiles" {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !@import("mlx_serve").mlx_device.naxAvailable()) return error.SkipZigTest;
+    const k = 1024;
+    const n = 1152;
+    const few = 16;
+    var sc = dsv41.Scope.init(std.testing.allocator, mlx.gpuStream());
+    defer sc.deinit();
+    var kern = try fp4.build(10);
+    defer kern.deinit();
+    const nax = try build();
+    defer nax.deinit();
+    const mask = try sc.u(0xBFBFBFBF);
+    const sw = try sc.keep(try maskBits(&sc, &.{ 2 * n, k / 4 }, 3, mask));
+    const dw = try sc.keep(try maskBits(&sc, &.{ k, n / 4 }, 8, mask));
+    var key = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(key);
+    try mlx.check(mlx.mlx_random_key(&key, 5));
+    for ([_]usize{ 33, 40, 64, 128 }) |rows| {
+        const g: fp4.Up = .{ .rows = rows, .k = k, .n = n, .topk = topk, .experts = few, .w = try bits(&sc, &.{ few, 2 * n, k / 8 }, 1), .s = try scaleBytes(&sc, &.{ few, 2 * n, k / 32 }, 2), .sw = sw, .ss = try scaleBytes(&sc, &.{ 2 * n, k / 32 }, 4) };
+        const d: fp4.Down = .{ .k = n, .n = k, .hc = 1, .nc = fp4.downCols(n, k, 1).?, .w = try bits(&sc, &.{ few, k, n / 8 }, 6), .s = try scaleBytes(&sc, &.{ few, k, n / 32 }, 7), .sw = dw, .ss = try scaleBytes(&sc, &.{ k, n / 32 }, 9) };
+        var routes: [max_rows][topk]u32 = undefined;
+        for (&routes, 0..) |*r, i| for (r, 0..) |*id, j| {
+            id.* = @intCast((3 * i + j) % few);
+        };
+        var ws: [max_rows * topk]f32 = undefined;
+        for (&ws, 0..) |*v, i| v.* = 0.05 + 0.01 * @as(f32, @floatFromInt(i % 29));
+        var x = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_random_normal(&x, &[_]c_int{ ci(rows), k }, 2, .bfloat16, 0, 0.5, key, sc.s));
+        const idx = try sc.keep(mlx.mlx_array_new_data(&routes, &[_]c_int{ ci(rows), topk }, 2, .uint32));
+        const wts = try sc.keep(mlx.mlx_array_new_data(&ws, &[_]c_int{ ci(rows), topk }, 2, .float32));
+        var in: Inputs = .{ .x = try sc.keep(x), .act = undefined, .idx = idx, .wts = wts };
+        in.act = in.x;
+        in.act = try (try runM9(&sc, kern, g, d, in, idx, .up)).joined(&sc);
+        for ([_]Part{ .up, .down, .whole }) |part| {
+            const want = try (try runM9(&sc, kern, g, d, in, idx, part)).joined(&sc);
+            const got = try (try runNax(&sc, kern, nax, g, d, in, idx, part)).joined(&sc);
+            const e = try compare(&sc, want, got, rows * (topk + 1), if (part == .up) n else k);
+            try std.testing.expect(e.control > 0.5);
+            try std.testing.expect(e.worst < 0.01);
+        }
+    }
+}
+
+fn maskBits(sc: *dsv41.Scope, shape: []const c_int, seed: u64, mask: A) !A {
+    var o = mlx.mlx_array_new();
+    errdefer _ = mlx.mlx_array_free(o);
+    try mlx.check(mlx.mlx_bitwise_and(&o, try bits(sc, shape, seed), mask, sc.s));
+    return o;
 }

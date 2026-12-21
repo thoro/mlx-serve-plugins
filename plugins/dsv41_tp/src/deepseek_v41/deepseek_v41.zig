@@ -556,8 +556,8 @@ pub const Dsv41Model = struct {
     /// its part of each step's logits and the parts are gathered (`headLogits`); rank 0 still holds the whole head.
     head_part: HeadPart,
     speed: batch.Speed = .off,
-    /// `moeFused`'s unit expand at rows 1..`tp_moe_cap` (`.pre` the zero stream): views of one, made once at load.
-    tp_units: [tp_moe_cap]Split = undefined,
+    /// `moeFused`'s unit expand at rows 1..`moe_nax.max_rows` (`.pre` the zero stream): views of one, made once at load.
+    tp_units: [dkern.moe_nax.max_rows]Split = undefined,
 
     /// Every rank has the prompt's ids at its first forward: the first chunk's Engram rows are read in the layout the
     /// chunk leads with before its forward is built. Only a fresh prompt starts at zero.
@@ -1750,7 +1750,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     try probeTopkThreads(gpa, m);
     m.dec = try Dec.init(gpa, cfg);
     if (m.dec.moe_fp4 != null) {
-        const n = ci(tp_moe_cap);
+        const n = ci(m.tp_units.len);
         const all: Split = .{ .pre = try ownConst(m, &.{ n, 1, ci(cfg.hidden_size) }, .bfloat16, 0), .post = try ownConst(m, &.{ n, 1 }, .float32, 1), .comb = try ownConst(m, &.{ n, 1, 1 }, .float32, 0) };
         for (&m.tp_units, 1..) |*u, R| u.* = .{ .pre = try ownLead(m, all.pre, R), .post = try ownLead(m, all.post, R), .comb = try ownLead(m, all.comb, R) };
     }
@@ -5339,6 +5339,9 @@ fn tpFfn(sc: *Scope, m: *Dsv41Model, li: usize, x: A, ao: A, sa: *const Split, p
 pub fn moeFused(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, h: A, idx: A, wts: A) !?A {
     const kf = m.dec.moe_fp4 orelse return null;
     const R = dim(h, 0);
+    if (m.batch.moe_nax) |nax| if (dkern.moe_nax.serves(R)) {
+        if (try dkern.moe_nax.fused(sc, m, kf, nax, ly, h, idx, wts, &m.tp_units[R - 1])) |y| return y;
+    };
     if (R == 0 or R > tp_moe_cap) return null;
     return dkern.moe_fp4.fused(sc, m, kf, ly, h, idx, wts, &m.tp_units[R - 1]);
 }
