@@ -598,6 +598,44 @@ fn checkWoA(m: *const dsv41.Dsv41Model) !void {
     for (lone, 0..) |y, i| try expectRow("inverse RoPE", heads, lone.len, i, y);
 }
 
+/// Compare both sides of the second-plan boundary, including a partial four-row gate group.
+/// All rows share expert zero; their other experts rotate and change slot order.
+fn checkMoeTwin(m: *const dsv41.Dsv41Model) !void {
+    const cap = dsv41.tp_moe_cap;
+    const ly = &m.layers[0];
+    const k = 2;
+    var sc = dsv41.Scope.init(gpa, m.s);
+    defer sc.deinit();
+    var rnd: std.Random.DefaultPrng = .init(59);
+    const x = try randomArray(&sc, rnd.random(), &.{ cap, @intCast(m.cfg.hidden_size) }, m.act);
+    var routes: [cap][k]u32 = undefined;
+    for (&routes, 0..) |*r, i| {
+        r[i % 2] = 0;
+        r[1 - i % 2] = @intCast(1 + i % 3);
+    }
+    const idx = try sc.keep(mlx.mlx_array_new_data(&routes, &[_]c_int{ cap, k }, 2, .uint32));
+    const weights = try randomArray(&sc, rnd.random(), &.{ cap, k }, .float32);
+    var gate: [cap]A = undefined;
+    var experts: [cap]A = undefined;
+    for (&gate, &experts, 0..) |*g, *e, i| {
+        const h = try sc.slice(x, 0, i, i + 1);
+        g.* = try dsv41.gateRows(&sc, m, ly, h);
+        e.* = try dsv41.moeFused(&sc, m, ly, h, try sc.slice(idx, 0, i, i + 1), try sc.slice(weights, 0, i, i + 1)) orelse return error.LoneMoeDeclined;
+    }
+    try dsv41.evalAll(&gate);
+    try dsv41.evalAll(&experts);
+    for ([_]usize{ 5, 15, 16, 33, 59, 64 }) |n| {
+        const h = try sc.slice(x, 0, 0, n);
+        const logits = try dsv41.gateRows(&sc, m, ly, h);
+        const y = try dsv41.moeFused(&sc, m, ly, h, try sc.slice(idx, 0, 0, n), try sc.slice(weights, 0, 0, n)) orelse return error.MoeTwinDeclined;
+        try dsv41.evalAll(&.{ logits, y });
+        for (0..n) |i| {
+            try expectRow("gate", logits, n, i, gate[i]);
+            try expectRow("moe_twin", y, n, i, experts[i]);
+        }
+    }
+}
+
 fn checkQmvTwin(m: *const dsv41.Dsv41Model) !void {
     const twin = m.batch.twin orelse return error.QmvTwinDisabled;
     const l = &m.layers[0].wo_b;
@@ -714,6 +752,7 @@ pub fn run(comptime P: type, comptime pack: anytype, rank: u32) !void {
     try checkPositions(rig.m.mdl);
     if (comptime pack == @import("deepseek_v4/fixture.zig").v41ReleaseFiles) {
         try checkFfnPre(rig.m.mdl);
+        try checkMoeTwin(rig.m.mdl);
         try checkWoA(rig.m.mdl);
         try checkQmvTwin(rig.m.mdl);
     }

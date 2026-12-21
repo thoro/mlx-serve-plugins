@@ -33,8 +33,8 @@ const Split = dsv41.Split;
 pub const max_states = 32;
 pub const verify_rows = dsv41.RING_SLACK;
 const max_rows = @max(max_states, round.max_slots * verify_rows);
-/// The most rows the experts' launches and the product twins take; a wider step runs them in near-equal parts.
-const launch_rows = @min(dsv41.tp_moe_cap, gtwin.max_rows, dkern.qmv_twin.max_rows);
+/// The product twins and experts have independent launch limits.
+const launch_rows = @min(gtwin.max_rows, dkern.qmv_twin.max_rows);
 
 /// What a step over several requests launches that one request's step does not.
 pub const Kernels = struct {
@@ -464,7 +464,9 @@ fn layer(sc: *Scope, m: *Model, b: *Step, li: usize) !void {
     try b.lap(.attn_sum, attended);
     const p = try ffnIn(sc, m, li, x, attended, &sa, b.trace);
     try b.lap(.ffn_pre, p);
-    const experts = try expertRows(sc, m, ly, p[4..7], launch_rows, b.trace) orelse (try expertRows(sc, m, ly, p[4..7], 1, b.trace)).?;
+    const experts = try expertRows(sc, m, ly, p[4..7], dsv41.tp_moe_cap, b.trace) orelse
+        (if (sp.L > dkern.moe_fp4.max_rows) try expertRows(sc, m, ly, p[4..7], dkern.moe_fp4.max_rows, b.trace) else null) orelse
+        (try expertRows(sc, m, ly, p[4..7], 1, b.trace)).?;
     try b.lap(.experts, experts);
     const mixed = try dsv41.tpDecodeSum(sc, m, experts);
     try b.lap(.moe_sum, mixed);
@@ -476,9 +478,11 @@ fn layer(sc: *Scope, m: *Model, b: *Step, li: usize) !void {
 /// This rank's experts over every row's normed input, routes and weights `h`, at most `most` rows a launch; null where the
 /// fused kernels decline several rows.
 fn expertRows(sc: *Scope, m: *const Model, ly: *const dsv41.Layer, h: *const [3]A, most: usize, timer: ?*trace.Timer) !?A {
+    const rows = dim(h[0], 0);
+    if (rows <= most and most > 1) return dsv41.moeFused(sc, m, ly, h[0], h[1], h[2]);
     var ys: [max_rows]A = undefined;
     var i: usize = 0;
-    while (cut(dim(h[0], 0), most, i)) |r| : (i += 1) {
+    while (cut(rows, most, i)) |r| : (i += 1) {
         const start = trace.startCut(timer);
         var part: [3]A = undefined;
         for (h, &part) |x, *o| o.* = try sc.slice(x, 0, r[0], r[1]);
@@ -1034,5 +1038,22 @@ test "dsv41_tp group: pooling marks and target rows start over at each slot" {
         var value: i32 = undefined;
         try mlx.check(mlx.mlx_array_item_int32(&value, st.layers[0].pend_kv));
         try t.expectEqual(if (st == &a) @as(i32, 3) else 5, value);
+    }
+}
+
+test "dsv41_tp batch: verify experts run in full or balanced 64-row parts independently of product cuts" {
+    const t = std.testing;
+    try t.expectEqual(64, dsv41.tp_moe_cap);
+    for ([_]usize{ 5, 16, 17, 48, 64, 65, 96, 129, 256 }) |n| {
+        var i: usize = 0;
+        var end: usize = 0;
+        while (cut(n, dsv41.tp_moe_cap, i)) |r| : (i += 1) {
+            try t.expectEqual(end, r[0]);
+            try t.expect(r[1] - r[0] <= 64);
+            try t.expect(r[1] - r[0] >= @min(n, 32));
+            end = r[1];
+        }
+        try t.expectEqual((n + 63) / 64, i);
+        try t.expectEqual(n, end);
     }
 }

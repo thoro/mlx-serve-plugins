@@ -1,13 +1,12 @@
-//! The MoE for decode rows (R = 1..`max_rows`) over mxfp4 routed experts, in two launches: gate/up with the clamped
-//! SwiGLU and the shared expert's, then the down projections, the combine and the hc expand.
+//! MXFP4 routed experts and an MXFP8 shared expert. The M9 kernels group routes by
+//! expert and keep the two-launch path's product, reduction and rounding order.
 //! copied_from: mlx-serve src/plugins/deepseek_v41/decode/moe_fp4.zig at 60ae12c3 (trimmed).
 
 const std = @import("std");
 const mlx = @import("mlx_serve").mlx;
+const log = @import("mlx_serve").log;
 const kernelSource = @import("../../kernel_text.zig").source;
 const dsv41 = @import("../deepseek_v41.zig");
-const decode = @import("decode.zig");
-const params = @import("mlx_serve").quant.params;
 
 const A = mlx.mlx_array;
 
@@ -17,8 +16,23 @@ pub const HEADER = kernelSource("plugins/deepseek_v41/kernels/dec_moe_up_header.
 /// Rows the two launches take (`moeFused`).
 pub const max_rows = dsv41.region_rows;
 
+pub const twin_rows = 64;
+pub const twin_from = 5;
+const twin_threads = 256;
+const plan_threads = twin_threads;
+
+const TWIN_HEADER = HEADER ++ kernelSource("plugins/deepseek_v41/kernels/dec_moe_fp4_twin_header.metal");
+const TWIN_PLAN_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_moe_fp4_twin_plan.metal");
+const TWIN_UP_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_moe_fp4_twin_up.metal");
+const TWIN_DOWN_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_moe_fp4_twin_down.metal");
+const TWIN_SUM_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_moe_fp4_twin_sum.metal");
+
 pub const UP_INS = [_][*:0]const u8{ "x", "w", "scales", "sw", "sscales", "inds", "wts", "lim" };
 pub const DOWN_INS = [_][*:0]const u8{ "x", "w", "scales", "sw", "sscales", "inds", "res", "post", "comb" };
+const TWIN_PLAN_INS = [_][*:0]const u8{"inds"};
+const TWIN_UP_INS = UP_INS ++ [_][*:0]const u8{"plan"};
+const TWIN_DOWN_INS = [_][*:0]const u8{ "x", "w", "scales", "sw", "sscales", "inds", "plan" };
+const TWIN_SUM_INS = [_][*:0]const u8{ "parts", "res", "post", "comb" };
 /// Threads a threadgroup of the gate/up launch: two simdgroups.
 const up_threads = 64;
 
@@ -26,15 +40,20 @@ const up_threads = 64;
 pub const Kernels = struct {
     up: mlx.mlx_fast_metal_kernel,
     down: mlx.mlx_fast_metal_kernel,
+    twin_plan: mlx.mlx_fast_metal_kernel,
+    twin_up: mlx.mlx_fast_metal_kernel,
+    twin_down: mlx.mlx_fast_metal_kernel,
+    twin_sum: mlx.mlx_fast_metal_kernel,
     lim: A,
+
     pub fn deinit(self: Kernels) void {
-        inline for (.{ self.up, self.down }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        inline for (.{ self.up, self.down, self.twin_plan, self.twin_up, self.twin_down, self.twin_sum }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         _ = mlx.mlx_array_free(self.lim);
     }
 };
 
 pub fn build(limit: f32) !Kernels {
-    var ks: [2]mlx.mlx_fast_metal_kernel = undefined;
+    var ks: [6]mlx.mlx_fast_metal_kernel = undefined;
     var made: usize = 0;
     errdefer for (ks[0..made]) |k| {
         _ = mlx.mlx_fast_metal_kernel_free(k);
@@ -42,12 +61,16 @@ pub fn build(limit: f32) !Kernels {
     const specs = .{
         .{ "dsv41tp_dec_moe_fp4_up", &UP_INS, "out", UP_SOURCE, HEADER },
         .{ "dsv41tp_dec_moe_fp4_down", &DOWN_INS, "out", DOWN_SOURCE, HEADER },
+        .{ "dsv41tp_dec_moe_fp4_twin_plan", &TWIN_PLAN_INS, "plan", TWIN_PLAN_SOURCE, "" },
+        .{ "dsv41tp_dec_moe_fp4_twin_up", &TWIN_UP_INS, "out", TWIN_UP_SOURCE, TWIN_HEADER },
+        .{ "dsv41tp_dec_moe_fp4_twin_down", &TWIN_DOWN_INS, "parts", TWIN_DOWN_SOURCE, TWIN_HEADER },
+        .{ "dsv41tp_dec_moe_fp4_twin_sum", &TWIN_SUM_INS, "out", TWIN_SUM_SOURCE, "" },
     };
     inline for (specs) |sp| {
         ks[made] = try dsv41.buildKernel(sp[0], sp[1], &.{sp[2]}, sp[3], sp[4]);
         made += 1;
     }
-    return .{ .up = ks[0], .down = ks[1], .lim = mlx.mlx_array_new_data(&[_]f32{limit}, &[_]c_int{1}, 1, .float32) };
+    return .{ .up = ks[0], .down = ks[1], .twin_plan = ks[2], .twin_up = ks[3], .twin_down = ks[4], .twin_sum = ks[5], .lim = mlx.mlx_array_new_data(&[_]f32{limit}, &[_]c_int{1}, 1, .float32) };
 }
 
 fn ci(v: usize) c_int {
@@ -63,7 +86,7 @@ fn dims(a: A, axis: usize) usize {
 /// Null where the layer's formats are not the served ones (routed mxfp4 group 32 with no biases, shared mxfp8, a bf16
 /// stream) or the shape is not.
 pub fn moeUp(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: Kernels, ly: *const dsv41.Layer, h2: A, idx: A, wts: A) !?A {
-    const g = upArgs(m, ly, h2, idx, wts) orelse return null;
+    const g = upArgs(m, ly, h2, idx, wts, max_rows) orelse return null;
     return try runUp(sc, kern, g.rows, g.k, g.n, g.topk, h2, g.w, g.s, g.sw, g.ss, idx, wts);
 }
 
@@ -71,7 +94,7 @@ pub fn moeUp(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: Kernels, ly: *c
 const Up = struct { rows: usize, k: usize, n: usize, topk: usize, experts: usize, w: A, s: A, sw: A, ss: A };
 
 /// `moeUp`'s checks.
-fn upArgs(m: *const dsv41.Dsv41Model, ly: *const dsv41.Layer, h2: A, idx: A, wts: A) ?Up {
+fn upArgs(m: *const dsv41.Dsv41Model, ly: *const dsv41.Layer, h2: A, idx: A, wts: A, cap: usize) ?Up {
     const gu = ly.experts.gu orelse return null;
     const sgu = ly.shared_gu orelse return null;
     if (gu.s.ctx == null or gu.b.ctx != null or sgu.s.ctx == null) return null;
@@ -80,7 +103,7 @@ fn upArgs(m: *const dsv41.Dsv41Model, ly: *const dsv41.Layer, h2: A, idx: A, wts
     const k = dims(h2, 1);
     const topk = dims(idx, 1);
     const n2 = dims(gu.w, 1);
-    if (rows < 1 or rows > max_rows or topk < 1 or topk > 16 or k == 0 or k % 1024 != 0 or n2 % 2 != 0) return null;
+    if (rows < 1 or rows > cap or topk < 1 or topk > 16 or k == 0 or k % 1024 != 0 or n2 % 2 != 0) return null;
     if (dims(idx, 0) != rows or !std.mem.eql(c_int, mlx.getShape(idx), mlx.getShape(wts))) return null;
     if (gu.qp.mode != .mxfp4 or gu.qp.bits != 4 or gu.qp.group_size != 32 or dims(gu.w, 2) != k / 8 or dims(gu.s, 1) != n2 or dims(gu.s, 2) != k / 32) return null;
     if (sgu.qp.mode != .mxfp8 or sgu.qp.bits != 8 or sgu.qp.group_size != 32) return null;
@@ -134,7 +157,7 @@ pub fn moeDown(sc: *dsv41.Scope, kern: Kernels, ly: *const dsv41.Layer, act: A, 
     const topk = dims(idx, 1);
     if (dims(act, 1) != topk + 1 or dims(idx, 0) != R) return null;
     if (mlx.mlx_array_dtype(act) != .bfloat16 or mlx.mlx_array_dtype(idx) != .uint32) return null;
-    const d = downArgs(ly, R, dims(act, 2), topk, x1, sp) orelse return null;
+    const d = downArgs(ly, R, dims(act, 2), topk, x1, sp, max_rows) orelse return null;
     return try runDown(sc, kern, R, d.k, d.n, d.hc, d.nc, topk, act, d.w, d.s, d.sw, d.ss, idx, x1, sp.post, sp.comb);
 }
 
@@ -143,13 +166,13 @@ pub fn moeDown(sc: *dsv41.Scope, kern: Kernels, ly: *const dsv41.Layer, act: A, 
 const Down = struct { k: usize, n: usize, hc: usize, nc: usize, w: A, s: A, sw: A, ss: A };
 
 /// `moeDown`'s checks.
-fn downArgs(ly: *const dsv41.Layer, R: usize, K: usize, topk: usize, x1: A, sp: *const dsv41.Split) ?Down {
+fn downArgs(ly: *const dsv41.Layer, R: usize, K: usize, topk: usize, x1: A, sp: *const dsv41.Split, cap: usize) ?Down {
     const down = if (ly.experts.views) |v| &v[1] else &ly.experts.down;
     const shared = &ly.shared[2];
     if (mlx.getShape(x1).len != 3 or down.w.ctx == null or shared.w.ctx == null) return null;
     const N = dims(x1, 2);
     const hc = dims(x1, 1);
-    if (R < 1 or R > max_rows or dims(x1, 0) != R or topk < 1 or topk > 16 or hc < 1 or hc > 32) return null;
+    if (R < 1 or R > cap or dims(x1, 0) != R or topk < 1 or topk > 16 or hc < 1 or hc > 32) return null;
     if (K == 0 or K % 32 != 0 or sp.post.ctx == null or sp.comb.ctx == null) return null;
     if (down.qp.mode != .mxfp4 or down.qp.bits != 4 or down.qp.group_size != 32 or down.s.ctx == null or down.b.ctx != null) return null;
     if (shared.qp.mode != .mxfp8 or shared.qp.bits != 8 or shared.qp.group_size != 32 or shared.s.ctx == null) return null;
@@ -186,7 +209,122 @@ pub fn runDown(sc: *dsv41.Scope, kern: Kernels, R: usize, K: usize, N: usize, hc
 /// A tensor rank's MoE rows `[R, dim]` (bf16 parts): the down's hc expand over `unit` (one copy, no residual, a unit
 /// post) is the MoE output itself. Null where the launches decline.
 pub fn fused(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: Kernels, ly: *const dsv41.Layer, h: A, idx: A, wts: A, unit: *const dsv41.Split) !?A {
+    const rows = dims(h, 0);
+    if (rows >= twin_from and rows <= twin_rows) {
+        if (try moeTwin(sc, m, kern, ly, h, idx, wts, unit)) |y| return try sc.reshape(y, &.{ ci(rows), ci(dims(h, 1)) });
+    }
     const act = try moeUp(sc, m, kern, ly, h, idx, wts) orelse return null;
     const y = try moeDown(sc, kern, ly, act, idx, unit.pre, unit) orelse return null;
     return try sc.reshape(y, &.{ ci(dims(h, 0)), ci(dims(h, 1)) });
+}
+
+var twin_logged = [_]bool{ false, false };
+
+/// M9 cuts routed gate/up passes at four slots and down passes at three. Starting
+/// at sixteen rows the down pass gets a separate plan and eight shared rows per pass.
+fn moeTwin(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: Kernels, ly: *const dsv41.Layer, h: A, idx: A, wts: A, unit: *const dsv41.Split) !?A {
+    if (!mlx.streamIsGpu(sc.s)) return null;
+    const g = upArgs(m, ly, h, idx, wts, twin_rows) orelse return null;
+    const d = downArgs(ly, g.rows, g.n, g.topk, unit.pre, unit, twin_rows) orelse return null;
+    const bank = ly.experts.down.w;
+    if (g.experts == 0 or g.experts > 1024 or bank.ctx == null or dims(bank, 0) != g.experts) return null;
+    const plan = try runTwinPlan(sc, kern, idx, g, 4);
+    const act = try runTwinUp(sc, kern, g, h, idx, wts, plan);
+    const down = downPass(g.rows);
+    const down_plan = if (down.span == 3) try runTwinPlan(sc, kern, idx, g, down.span) else plan;
+    const parts = try runTwinDown(sc, kern, d, g, act, idx, down_plan, down);
+    const y = try runTwinSum(sc, kern, g.rows, g.topk, d.n, d.hc, parts, unit.pre, unit.post, unit.comb);
+    const logged = &twin_logged[@intFromBool(g.rows > max_rows)];
+    if (!logged.*) {
+        log.info("[dsv41-moe-twin] engaged m9 rows={d} topk={d} experts={d} rank={d}\n", .{ g.rows, g.topk, g.experts, m.tp.rank });
+        logged.* = true;
+    }
+    return y;
+}
+
+const Pass = struct { span: usize, shared: usize };
+
+fn downPass(rows: usize) Pass {
+    return if (rows >= 16) .{ .span = 3, .shared = 8 } else .{ .span = 4, .shared = 4 };
+}
+
+/// The GPU walks any excess work in strides of the grid, so no host read of the plan is needed.
+fn twinGroups(g: Up, per: usize, pass: Pass) usize {
+    const slots = g.rows * g.topk;
+    const entries = @min(slots, g.experts + slots / pass.span);
+    const shared = (g.rows + pass.shared - 1) / pass.shared;
+    const sgs = twin_threads / 32;
+    return @max(1, @min(8192, ((entries + shared) * per + sgs - 1) / sgs));
+}
+
+const Tpl = struct { [*:0]const u8, usize };
+
+/// One launch of a twin kernel: its inputs in order, one output, the template ints in order, then T = bf16 if `typed`.
+fn twinLaunch(sc: *dsv41.Scope, k: mlx.mlx_fast_metal_kernel, ins: []const A, shape: []const c_int, dt: mlx.mlx_dtype, grid: [2]usize, tg: usize, ints: []const Tpl, typed: bool) !A {
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, shape.ptr, shape.len, dt));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(grid[0]), ci(grid[1]), 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, ci(tg), 1, 1));
+    for (ints) |t| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, t[0], ci(t[1])));
+    if (typed) try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", .bfloat16));
+    const iv = mlx.mlx_vector_array_new_data(ins.ptr, ins.len);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, k, iv, cfg, sc.s));
+    var o = mlx.mlx_array_new();
+    return sc.res(mlx.mlx_vector_array_get(&o, ov, 0), &o);
+}
+
+/// The plan holds entry offsets followed by the flattened slot IDs in expert order.
+fn runTwinPlan(sc: *dsv41.Scope, kern: Kernels, idx: A, g: Up, span: usize) !A {
+    const shape = [_]c_int{ci(2 + 2 * g.rows * g.topk)};
+    return twinLaunch(sc, kern.twin_plan, &.{idx}, &shape, .uint32, .{ plan_threads, 1 }, plan_threads, &.{
+        .{ "E", g.experts }, .{ "TOPK", g.topk }, .{ "NMAX", twin_rows * g.topk }, .{ "TPG", plan_threads },
+        .{ "SPAN", span },   .{ "FAST", 1 },      .{ "ONE", 0 },                   .{ "EVEN", 0 },
+    }, false);
+}
+
+fn runTwinUp(sc: *dsv41.Scope, kern: Kernels, g: Up, x: A, idx: A, wts: A, plan: A) !A {
+    const shape = [_]c_int{ ci(g.rows), ci(g.topk + 1), ci(g.n) };
+    const cs: usize = if (g.n % 2 == 0) 2 else 1;
+    const groups = twinGroups(g, g.n / cs, .{ .span = 4, .shared = 4 });
+    return twinLaunch(sc, kern.twin_up, &.{ x, g.w, g.s, g.sw, g.ss, idx, wts, kern.lim, plan }, &shape, .bfloat16, .{ groups * twin_threads, 1 }, twin_threads, &.{
+        .{ "K", g.k },   .{ "N", g.n },    .{ "TOPK", g.topk }, .{ "RG", 4 },   .{ "CS", cs },
+        .{ "SPLIT", 1 }, .{ "SHARED", 1 }, .{ "SRG", 4 },       .{ "PAIR", 3 }, .{ "PE", 1 },
+    }, true);
+}
+
+fn runTwinDown(sc: *dsv41.Scope, kern: Kernels, d: Down, g: Up, act: A, idx: A, plan: A, pass: Pass) !A {
+    const shape = [_]c_int{ ci(g.rows * (g.topk + 1)), ci(d.n) };
+    const dc: usize = if (d.n % (2 * d.nc) == 0) 2 else 1;
+    const blocks = d.n / (d.nc * dc);
+    const groups = twinGroups(g, blocks, pass);
+    return twinLaunch(sc, kern.twin_down, &.{ act, d.w, d.s, d.sw, d.ss, idx, plan }, &shape, .float32, .{ groups * twin_threads, 1 }, twin_threads, &.{
+        .{ "K", d.k },   .{ "N", d.n },                               .{ "TOPK", g.topk }, .{ "NC", d.nc },         .{ "DC", dc }, .{ "RG", 3 },
+        .{ "SPLIT", 1 }, .{ "SWIDE", @intFromBool(blocks % 2 == 0) }, .{ "SHARED", 1 },    .{ "SRG", pass.shared }, .{ "MIX", 3 }, .{ "TH", 560 },
+        .{ "LD", 1 },
+    }, true);
+}
+
+/// The down launch's close over the twin's `parts`: `[rows, hc, n]`.
+fn runTwinSum(sc: *dsv41.Scope, kern: Kernels, rows: usize, topk: usize, n: usize, hc: usize, parts: A, x1: A, post: A, comb: A) !A {
+    const shape = [_]c_int{ ci(rows), ci(hc), ci(n) };
+    return twinLaunch(sc, kern.twin_sum, &.{ parts, x1, post, comb }, &shape, .bfloat16, .{ n, rows }, @min(twin_threads, n), &.{ .{ "N", n }, .{ "TOPK", topk }, .{ "HC", hc } }, true);
+}
+
+test "dsv41_tp m9: down uses its own plan from sixteen rows and limits the grid" {
+    const t = std.testing;
+    try t.expectEqual(Pass{ .span = 4, .shared = 4 }, downPass(15));
+    try t.expectEqual(Pass{ .span = 3, .shared = 8 }, downPass(16));
+    var g: Up = undefined;
+    g.rows = 64;
+    g.topk = 6;
+    g.experts = 256;
+    // 384 routed entries and 8 shared passes, eight simdgroups per threadgroup.
+    try t.expectEqual(49, twinGroups(g, 1, downPass(g.rows)));
+    try t.expectEqual(8192, twinGroups(g, 1024, downPass(g.rows)));
+    g.experts = 4;
+    try t.expectEqual(18, twinGroups(g, 1, downPass(g.rows)));
 }

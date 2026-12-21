@@ -4714,8 +4714,8 @@ pub fn gateLogits(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !A {
     return gateRows(sc, m, ly, x);
 }
 
-/// `gateLogits`' decode GEMV at any width: a simdgroup a row and expert, so a row's logits do not depend on the
-/// rows beside it.
+/// M9 shares gate words across four BF16 rows and sums two experts per simdgroup.
+/// Each row keeps the one-row reduction order, including a partial final group.
 pub fn gateRows(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !A {
     const L = dim(x, 0);
     const E = dim(ly.gate_w, 0);
@@ -4725,9 +4725,16 @@ pub fn gateRows(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !A {
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(E) }, 2, .float32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci((E + sgs - 1) / sgs * 32), ci(sgs * L), 1));
+    const dealt = L >= dkern.moe_fp4.twin_from;
+    const ec: usize = if (dealt) 2 else 1;
+    const bf = dealt and mlx.mlx_array_dtype(x) == .bfloat16 and mlx.mlx_array_dtype(ly.gate_w) == .bfloat16 and dim(x, 1) % 8 == 0;
+    const rc: usize = if (bf) 4 else 1;
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci((E + sgs * ec - 1) / (sgs * ec) * 32), ci(sgs * ((L + rc - 1) / rc)), 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, ci(sgs), 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "SGS", ci(sgs)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "EC", ci(ec)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BF", @intFromBool(bf)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "RC", ci(rc)));
     const iv = mlx.mlx_vector_array_new_data(&[_]A{ x, ly.gate_w }, 2);
     defer _ = mlx.mlx_vector_array_free(iv);
     try mlx.check(mlx.mlx_fast_metal_kernel_apply(&lo, m.gate_kernel, iv, cfg, sc.s));
@@ -4798,7 +4805,7 @@ pub fn moe(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !A {
 }
 
 /// The most rows a rank's fused mxfp4 MoE takes (`moeFused`).
-pub const tp_moe_cap: usize = dkern.moe_fp4.max_rows;
+pub const tp_moe_cap: usize = dkern.moe_fp4.twin_rows;
 
 /// How many of each rank's spans one piece of a split layer's attention sum holds. Both ranks read it off the chunk's
 /// rows: a wide half's whole groups cross four at a time, a ragged piece keeps two.
@@ -5268,7 +5275,7 @@ fn tpFfn(sc: *Scope, m: *Dsv41Model, li: usize, x: A, ao: A, sa: *const Split, p
 pub fn moeFused(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, h: A, idx: A, wts: A) !?A {
     const kf = m.dec.moe_fp4 orelse return null;
     const R = dim(h, 0);
-    if (R > tp_moe_cap) return null;
+    if (R == 0 or R > tp_moe_cap) return null;
     return dkern.moe_fp4.fused(sc, m, kf, ly, h, idx, wts, &m.tp_units[R - 1]);
 }
 
