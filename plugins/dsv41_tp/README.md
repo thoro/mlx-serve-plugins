@@ -14,6 +14,22 @@ The plugin serves text. Live requests decode together and can draft together wit
 Images, prefix caching, ablation, steering and streamed experts are unsupported. Each turn reads its whole prompt
 again while the other requests wait.
 
+## Weight precision and speed
+
+With no setting, or with `DSV41TP_SPEED=0`, a dense vocabulary head stays dense. The plugin checks that
+the two ranks selected the same setting before loading the weights. Set the environment variable on both
+processes before launch. Unknown values fall back to the default.
+
+| DSV41TP_SPEED | Vocabulary head | Multi-slot attention |
+|---|---|---|
+| `0` | As stored in the pack | FP32 merge through inverse RoPE and MXFP8 `wo_a` when available |
+| `head8` | Convert a dense head to affine 8-bit, as B3 does by default | Same as `0` |
+| `1` | Same as `head8` | Use grouped projections and round merged heads to the activation dtype before `wo_a` |
+
+Both opt-ins are lossy. They can change the next token, and early rounding can change subsequent index picks.
+A solo request uses the same attention path in all three modes. The dense solo projection shares weights across
+verified tokens only after a byte comparison against the loaded shard's one-row products.
+
 ## Batched decode
 
 Each request has a decode state of its own (window, compressed rows, index keys, open pool, token history, the prompt's
@@ -22,26 +38,26 @@ requests makes the same three kinds of exchange one request's step makes, each c
 an Engram layer, one gather for the logits. The host's `--max-concurrent` sets how many requests are live; past 32 a step
 runs as several.
 
-Plain steps and grouped verifies with 2–16 rows across multiple slots use the solo step's fused attention
-input and query projections in groups of up to six. Where those kernels decline, B3's compiled projections
-take all rows together.
-For MXFP8 output weights the fused kernel merges up to eight rows at once, keeping the heads in FP32 through
-inverse RoPE and the grouped `wo_a` sums. Rounding them earlier can change which compressed rows the next
-layer selects. Where that kernel declines, the batch uses B3's compiled attention output.
-After each row's hidden state is collapsed, a single final norm and vocabulary projection cover the whole batch.
-Solo verifies keep the one-row products. Larger groups split launches as needed for up to 256 rows.
-Within each slot, state updates follow token order.
+Grouped verification supports 16 slots and up to 256 total rows. The input and query projections put
+six-row tiles in the same grid. Up to eight slots share an attention launch when their index widths
+match. Each slot writes its own window once and each query sees only its causal prefix. The MXFP8 output
+projection uses independent eight-row tiles, with separate counters to preserve head summation order.
+The expert kernels process up to 64 rows at a time. Plain steps above 16 slots retain per-row vocabulary
+products. Greedy verification exchanges a score and token ID per row on each rank.
 
 Each request reads and updates its own state. The two ranks must agree on verified IDs and logits, and a repeat
 of the same batch must be bit-exact. Changing the batch shape can change rounding, as in mlx-serve #727.
-For the 16-user comparison, repeat B3 and the plugin with the same requests in the same order. Check that each
-build repeats exactly. At the first differing greedy token of a request, B3's top-two logprob gap on the shared
-prefix must be **under 0.05 nats**. If the plugin picks a lower-ranked token, its gap from B3's winner must
-also meet that bound. The fixture applies the same rule using solo logits on fixed prefixes.
+For the 16-user comparison, repeat each build with the same requests in the same order. Check that each
+build repeats exactly. At the first differing greedy token, use solo logits on the shared prefix. Both the
+top-two logprob gap and the deficit of the changed pick must be **under 0.05 nats**. Compare B3 against
+its own solo answers too, since its grouped kernels can change picks. Compare like head precisions.
 
 ## Drafts
 
-With DSpark enabled, P9 can send up to 16 slots together. For 2–16 proposal rows across multiple slots,
+With DSpark enabled, P9 can send up to 16 slots together. Staged drafts reserve a row per slot for its
+committed token and fit the proposals in the remaining rows of one 64-row expert pass. This leaves
+three proposals per slot at 16 users and the full five at ten or fewer. Host copies may be longer.
+For 2–16 proposal rows across multiple slots,
 the stages use the same fused queries and FP32 output projection as batched decode when the weights allow it.
 Each query sees its own slot's committed window and entire proposal block, even across launch boundaries.
 Both ranks gather candidates at each draft position and use the winning ID and rank zero's confidence.
