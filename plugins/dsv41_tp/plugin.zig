@@ -1214,6 +1214,10 @@ test "dsv41_tp prefix: both pool parities survive wrap, row growth, donor releas
         try testing.expectEqual(held - bill, stateBytes(&m));
         var again: abi.Handle = snap;
         try testing.expect(h.snapshot(&m, 1, &again).isOk() and again == null);
+        // The plain batched fallback drops its DSpark windows. Only the earlier capture can restore them.
+        st.stopDrafting();
+        const tail = tokens ++ [_]u32{0};
+        try testing.expectEqual(Verdict.Code.unsupported, h.begin_prompt(&m, 1, .of(&tail), .{}, tokens.len, true).code);
         releaseSlot(&m, 1);
         try testing.expectEqual(0, stateBytes(&m));
 
@@ -1230,9 +1234,10 @@ test "dsv41_tp prefix: both pool parities survive wrap, row growth, donor releas
         try testing.expect(h.slice(&m, snap, n, &sliced).isOk());
         defer h.free(&m, sliced);
         try testing.expectEqual(bill, h.bytes(&m, sliced));
-        for ([_]abi.Handle{ snap, sliced, snap }, 2..) |source, k| {
-            const slot: u32 = @intCast(k);
-            try testing.expect(h.restore_at(&m, slot, source, n).isOk());
+        // Four concurrent consumers can advance and release in any order.
+        for ([_]abi.Handle{ snap, sliced, snap, snap }, 2..) |source, k|
+            try testing.expect(h.restore_at(&m, @intCast(k), source, n).isOk());
+        for ([_]u32{ 4, 2, 5, 3 }) |slot| {
             const restored = m.at(slot, n).?;
             try testing.expectEqualDeep(calib, restored.calib);
             try testing.expectEqualDeep(copies, restored.copies);

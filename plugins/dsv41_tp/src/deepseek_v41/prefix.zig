@@ -172,6 +172,9 @@ pub fn Hooks(comptime Model: type) type {
                 return .ok;
             }
             const st = if (pos == 0) m.start(slot) catch |e| return .named(.failed, @errorName(e)) else m.at(slot, pos) orelse return .refuse(.failed, "dsv41_tp: prompt and restored position differ");
+            // A plain batched fallback gives up its stage windows. A later turn may need them.
+            if (m.mdl.dspark) |d| if (st.ds.len != d.stages.len)
+                return .refuse(.unsupported, "dsv41_tp: the slot released its draft windows");
             const c = &st.prefix;
             if (c.restored.len != 0 and !std.mem.eql(u32, c.restored, ids[0..pos]))
                 return .refuse(.failed, "dsv41_tp: restored tokens differ from prompt");
@@ -282,4 +285,42 @@ pub fn Hooks(comptime Model: type) type {
             return ram_only;
         }
     };
+}
+
+test "dsv41_tp prefix: partial clones unwind on allocation failure and stale state cannot be captured" {
+    const t = std.testing;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var mdl: dsv41.Dsv41Model = undefined;
+    mdl.cfg = .{ .head_dim = 4, .sliding_window = 3, .dsv41_kv_sources = 1, .dsv41_index_sources = 1, .dsv4_index_head_dim = 2 };
+    mdl.n_layers = 1;
+    mdl.act = .float32;
+    mdl.s = s;
+    mdl.dspark = null;
+    var st = try dsv41.initState(&mdl, t.allocator);
+    defer st.deinit();
+    st.n = 3;
+    try st.hist.appendSlice(t.allocator, &.{ 1, 2, 3 });
+    var sc = dsv41.Scope.init(t.allocator, s);
+    defer sc.deinit();
+    const proj = try sc.ones(&.{ 512, 8 }, .float32);
+    const last = try sc.slice(proj, 0, 511, 512);
+    st.layers[0].pend_kv = sc.out(try sc.slice(last, 1, 0, 4));
+    st.layers[0].pend_gate = sc.out(try sc.slice(last, 1, 4, 8));
+    try st.layers[0].comp.?.append(st.layers[0].pend_kv, s);
+    try st.layers[0].idx_k.?.append(try sc.ones(&.{ 1, 2 }, .float32), s);
+    const Case = struct {
+        fn run(a: std.mem.Allocator, stream: mlx.mlx_stream, src: *const dsv41.State) !void {
+            var dst = try clone(a, stream, src, true);
+            defer dst.deinit();
+            try dsv41.evalAll(&.{ src.layers[0].pend_kv, dst.layers[0].pend_kv });
+            try std.testing.expect(mlx.mlx_array_data_float32(src.layers[0].pend_kv) != mlx.mlx_array_data_float32(dst.layers[0].pend_kv));
+        }
+    };
+    try t.checkAllAllocationFailures(t.allocator, Case.run, .{ s, &st });
+    st.decoder_stale = true;
+    try t.expectError(error.UncommittedPrefix, clone(t.allocator, s, &st, false));
+    st.decoder_stale = false;
+    st.n += 1;
+    try t.expectError(error.PrefixHistoryMismatch, clone(t.allocator, s, &st, false));
 }
