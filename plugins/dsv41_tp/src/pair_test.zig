@@ -492,12 +492,17 @@ fn greedyGroups(comptime P: type, pair: *Pair(P), mask: A) !void {
     const Program = struct {
         n: u32,
         mask: abi.Array,
-        rounds: [2][16]abi.Round = undefined,
+        rounds: [2][64]abi.Round = undefined,
 
         fn run(p: *@This(), rank: usize, m: *P.Model) !void {
-            var slots: [16]u32 = undefined;
-            var fs: [16]abi.Forward = undefined;
-            var outs: [16]abi.ForwardOut = @splat(.{});
+            var slots: [64]u32 = undefined;
+            var fs: [64]abi.Forward = undefined;
+            var outs: [64]abi.ForwardOut = @splat(.{});
+            // What DSV41TP_ROUND_ROWS=128 and DSV41TP_GROUP_SLOTS set.
+            m.mdl.batch.group_slots = @max(16, p.n);
+            m.mdl.batch.round_rows = if (p.n > 16) 128 else 64;
+            defer m.mdl.batch.group_slots = 16;
+            defer m.mdl.batch.round_rows = 64;
             for (fs[0..p.n], 0..) |*f, i| {
                 slots[i] = @intCast(100 + i);
                 const st = try P.start(m, slots[i]);
@@ -522,6 +527,7 @@ fn greedyGroups(comptime P: type, pair: *Pair(P), mask: A) !void {
                 };
             }
             const completed = if (m.mdl.batch.trace) |t| t.groups else 0;
+            try testing.expectEqual(@max(16, p.n), P.drafter.group_width.?(m));
             try testing.expect(P.drafter.step_group.?(m, &fs, &outs, p.n).isOk());
             try testing.expectEqual(0, m.n_open);
             if (m.mdl.batch.trace) |t| try testing.expectEqual(completed + 1, t.groups);
@@ -535,7 +541,7 @@ fn greedyGroups(comptime P: type, pair: *Pair(P), mask: A) !void {
             }
         }
     };
-    for ([_]u32{ 2, 10, 16 }) |n| for ([_]bool{ false, true }) |masked| {
+    for ([_]u32{ 2, 10, 16, 32, 64 }) |n| for ([_]bool{ false, true }) |masked| {
         var p: Program = .{ .n = n, .mask = .{ .ctx = if (masked) mask.ctx else null } };
         try pair.settle(&p);
         var rows: c_int = 0;
@@ -544,7 +550,17 @@ fn greedyGroups(comptime P: type, pair: *Pair(P), mask: A) !void {
             // The 10-slot case fits without a cut. With 16 slots the
             // staged 0.5-confidence prefix loses to all copies. Slots 1
             // and 3 take five drafts, then 43 go to the last 12 slots.
-            const width: u32 = switch (i) {
+            // Past 16 slots 128 rows are shared: `rows` below checks their sum, this each block's own end.
+            const most: u32 = switch (i) {
+                0, 3 => 4,
+                1 => 3,
+                2 => 1,
+                else => 6,
+            };
+            const width: u32 = if (n > 16) shared: {
+                try testing.expect(a.rows >= 1 and a.rows <= most);
+                break :shared a.rows;
+            } else switch (i) {
                 0 => if (n == 16) 1 else 4,
                 1 => 3,
                 2 => 1,
@@ -566,6 +582,7 @@ fn greedyGroups(comptime P: type, pair: *Pair(P), mask: A) !void {
             for (a.tokens[1..a.n]) |id| try testing.expectEqual(a.next_token, id);
         }
         if (n == 16) try testing.expectEqual(64, rows);
+        if (n > 16) try testing.expectEqual(128, rows);
         for (Group.parts) |parts| {
             try testing.expectEqual(4, parts.items.len);
             try testing.expectEqualSlices(c_int, &.{ rows, 2 }, mlx.getShape(parts.items[3]));

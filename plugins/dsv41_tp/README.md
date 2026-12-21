@@ -59,7 +59,7 @@ requests makes the same three kinds of exchange one request's step makes, each c
 an Engram layer, one gather for the logits. The host's `--max-concurrent` sets how many requests are live; past 32 a step
 runs as several.
 
-Grouped verification supports 16 slots and up to 256 total rows. The input and query projections put
+Grouped verification supports 16 slots, up to 64 with `DSV41TP_GROUP_SLOTS`, and up to 256 total rows. The input and query projections put
 six-row tiles in the same grid. Up to eight slots share an attention launch when their index widths
 match. Each slot writes its own window once and each query sees only its causal prefix. The MXFP8 output
 projection uses independent eight-row tiles, with separate counters to preserve head summation order.
@@ -81,7 +81,7 @@ BF16 word once, preserving its bits and every row's product order. The shared
 expert still reads the original rows. This experiment defaults off and needs
 one extra 1.25 MiB buffer per outstanding 64-row layer at width 5120.
 
-With `DSV41TP_SPEED=1`, four more settings change grouped rounds. All default off,
+With `DSV41TP_SPEED=1`, five more settings change grouped rounds. All default off,
 and the load is refused unless both ranks have the same values.
 
 | Setting | Effect |
@@ -90,6 +90,7 @@ and the load is refused unless both ranks have the same values.
 | `DSV41TP_ROUND_ROWS=80` | lets a greedy group verify up to 80 rows a round, 64 to 128, instead of 64. Above 64 each request drafts its whole block and the likeliest rows are kept. |
 | `DSV41TP_EXPERT_VOTE=3` | **lossy.** Each row keeps its 3 strongest experts, 1 to 5. A weaker pick that no other row shares moves to the row's next best expert that is read anyway. A reply then depends on the requests it shares a round with. |
 | `DSV41TP_ENGRAM_WIDE=1` | runs the two Engram projections of 33 and more rows on the matrix units. Rounding differs. `zig build engram-bench` compares both paths. |
+| `DSV41TP_GROUP_SLOTS=32` | groups up to that many requests a round, 16 to 64, at most half of `DSV41TP_ROUND_ROWS`. Needs `DSV41TP_MOE_NAX`, and a server that carries groups above 16 to the second Mac. |
 
 Use `zig build moe-bench -Doptimize=ReleaseFast -Dmlx-lib=<MLX lib directory>`
 on Metal to check the experiment without loading the model. The benchmark
@@ -107,7 +108,7 @@ its own solo answers too, since its grouped kernels can change picks. Compare li
 
 ## Drafts
 
-With DSpark enabled, P9 can send up to 16 slots together. Staged drafts reserve a row per slot for its
+With DSpark enabled, P9 can send up to 16 slots together (see `DSV41TP_GROUP_SLOTS` for more). Staged drafts reserve a row per slot for its
 committed token and fit the proposals in the remaining rows of one 64-row expert pass. This leaves
 three proposals per slot at 16 users and the full five at ten or fewer. Host copies may be longer.
 If a greedy group would exceed 64 rows, it keeps the prefixes with the highest estimated probability of

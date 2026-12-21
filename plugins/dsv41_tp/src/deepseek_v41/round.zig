@@ -4,8 +4,11 @@
 const std = @import("std");
 const rounds = @import("mlx_serve").spec.rounds;
 
-/// P9's tensor scheduler groups at most this many requests per round.
-pub const max_slots = 16;
+/// The most requests a round can group, the server's own limit for a plugin.
+pub const max_slots = 64;
+
+/// The requests a round groups without `DSV41TP_GROUP_SLOTS`.
+pub const default_slots = 16;
 
 /// The most drafts a round verifies: they and the committed token fit the window ring's slack.
 pub const max_drafts = rounds.MAX_DRAFTS;
@@ -31,11 +34,39 @@ test "dsv41_tp round: only a row count the expert call holds moves the limit" {
     try testing.expectEqual(128, rowLimit("128", 64, 128));
 }
 
+/// `DSV41TP_GROUP_SLOTS`: the most requests a round groups, from `default_slots` to `max_slots`; anything else keeps
+/// `default_slots`. A round of `rows` has to hold each request's committed token and one draft.
+pub fn slotLimit(value: ?[]const u8, rows: usize) usize {
+    const n = std.fmt.parseInt(usize, value orelse return default_slots, 10) catch return default_slots;
+    if (n < default_slots or n > max_slots) return default_slots;
+    return @max(default_slots, @min(n, rows / 2));
+}
+
+test "dsv41_tp round: a group never has more requests than two rows each leave room for" {
+    for ([_]?[]const u8{ null, "", "0", "15", "65", "-32", "32x" }) |v| try testing.expectEqual(16, slotLimit(v, 128));
+    try testing.expectEqual(32, slotLimit("32", 128));
+    try testing.expectEqual(64, slotLimit("64", 128));
+    try testing.expectEqual(48, slotLimit("64", 96));
+    try testing.expectEqual(32, slotLimit("64", 64));
+    try testing.expectEqual(16, slotLimit("16", 64));
+}
+
 /// Size the staged proposals so a full group can verify in one expert pass.
 /// Reserve the committed row of each slot. Copied runs can still be longer.
 pub fn stageWidth(block: usize, slots: usize, rows: usize) usize {
     std.debug.assert(slots != 0 and rows >= 2 * slots);
     return @min(block, rows / slots - 1);
+}
+
+/// The rows the stages draft for. A round of one M9 pass drafts what it verifies. A wider one drafts up to twice that, and
+/// `fit` keeps the likeliest.
+pub fn stageRows(limit: usize, pass: usize) usize {
+    return if (limit > pass) 2 * limit else limit;
+}
+
+test "dsv41_tp round: wide groups draft fewer tokens each, sixteen requests the whole block" {
+    for ([_]struct { usize, usize, usize }{ .{ 16, 64, 3 }, .{ 16, 72, 5 }, .{ 16, 80, 5 }, .{ 16, 128, 5 }, .{ 32, 96, 5 }, .{ 32, 128, 5 }, .{ 48, 128, 4 }, .{ 64, 128, 3 } }) |c|
+        try testing.expectEqual(c[2], stageWidth(5, c[0], stageRows(c[1], 64)));
 }
 
 test "dsv41_tp round: leave one committed row per slot in a full expert pass" {
@@ -158,7 +189,7 @@ test "dsv41_tp round: a long copy competes with the probability of reaching a st
 }
 
 test "dsv41_tp round: identical copied runs share one full expert pass equally" {
-    var offers: [max_slots]Offer = @splat(Offer.from(&.{ .n = max_drafts }, null, &.{}));
+    var offers: [default_slots]Offer = @splat(Offer.from(&.{ .n = max_drafts }, null, &.{}));
     fit(&offers, 64);
     for (offers) |o| try testing.expectEqual(3, o.keep);
 }
@@ -166,7 +197,7 @@ test "dsv41_tp round: identical copied runs share one full expert pass equally" 
 test "dsv41_tp round: spare rows go to the slots whose drafts are likeliest to survive" {
     const calib: rounds.Calibration = .{ .head = true };
     const stats: rounds.CopyStats = .{};
-    var offers: [max_slots]Offer = undefined;
+    var offers: [default_slots]Offer = undefined;
     for (&offers, 0..) |*o, i| {
         var b: Block = .{ .n = 5 };
         @memset(b.sure[0..5], if (i < 8) 0.99 else 0.6);

@@ -210,7 +210,7 @@ fn agreeToLoad(rank: u32, mine: Readiness, drafts: bool, out: *Verdict) !?usize 
             return null;
         }
         if (peer[4] != row[4]) {
-            out.* = Verdict.refuse(.unsupported, "dsv41_tp: DSV41TP_MOE_NAX, DSV41TP_ROUND_ROWS, DSV41TP_EXPERT_VOTE and DSV41TP_ENGRAM_WIDE must match on both Macs");
+            out.* = Verdict.refuse(.unsupported, "dsv41_tp: DSV41TP_MOE_NAX, DSV41TP_ROUND_ROWS, DSV41TP_EXPERT_VOTE, DSV41TP_ENGRAM_WIDE and DSV41TP_GROUP_SLOTS must match on both Macs");
             return null;
         }
         const r = std.enums.fromInt(Readiness, peer[check_words - 1]) orelse return error.Dsv41TpLoadCheck;
@@ -357,8 +357,9 @@ pub const native_drafter: abi.NativeDrafter = .{
     .step_group = &draftStepGroup,
 };
 
-fn groupWidth(_: *anyopaque) callconv(.c) u32 {
-    return round.max_slots;
+fn groupWidth(mp: *anyopaque) callconv(.c) u32 {
+    const m: *Model = @ptrCast(@alignCast(mp));
+    return @intCast(m.mdl.batch.group_slots);
 }
 
 /// Whether this load drafts: the stages are in the pack and the launch left them on.
@@ -427,7 +428,7 @@ fn openRounds(m: *Model, fs: []const abi.Forward, rounds: []Round, results: []A,
     }
     const limit = m.mdl.batch.round_rows;
     const staged = m.mdl.dspark.?.block;
-    const width = if (limit > dsv41.tp_moe_cap) staged else round.stageWidth(staged, fs.len, limit);
+    const width = round.stageWidth(staged, fs.len, round.stageRows(limit, dsv41.tp_moe_cap));
     const timer = if (m.mdl.batch.trace) |*t| t.round.beginDraft(count, width, trace.now()) else null;
     try dspark.draft(m.mdl, gpa, states[0..count], first[0..count], drafts[0..count], width, timer);
     if (m.mdl.batch.trace) |*t| t.round.endDraft(trace.now());
@@ -443,15 +444,16 @@ fn openRounds(m: *Model, fs: []const abi.Forward, rounds: []Round, results: []A,
         rows += r.block.n;
     }
     // Long copies can push even a three-token stage past the limit.
-    // Split verifies retain the full width requested by the sampling host.
+    // Split verifies retain the full width requested by the sampling host, up to what one pass holds.
     var verified = rows;
-    if (greedy_mask != null and rows > limit) {
+    const most = if (greedy_mask != null) limit else batch.max_rows;
+    if (rows > most) {
         var offers: [round.max_slots]round.Offer = undefined;
         for (rounds, offers[0..fs.len]) |*r, *o| {
             o.* = .from(&r.block, if (r.drafted) &r.st.calib else null, &r.st.copies);
         }
-        round.fit(offers[0..fs.len], limit);
-        verified = limit;
+        round.fit(offers[0..fs.len], most);
+        verified = most;
         for (rounds, offers[0..fs.len]) |*r, o| r.block.n = o.keep;
     }
     for (rounds, blocks[0..fs.len]) |*r, *block| {
@@ -530,7 +532,7 @@ fn draftStep(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callco
 /// A sampled slot sends the whole group back to verify_group before we start any collective.
 fn draftStepGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOut, n: u32) callconv(.c) Verdict {
     const m: *Model = @ptrCast(@alignCast(mp));
-    if (n < 2 or n > round.max_slots) return Verdict.refuse(.unsupported, "dsv41_tp: invalid greedy group width");
+    if (n < 2 or n > m.mdl.batch.group_slots) return Verdict.refuse(.unsupported, "dsv41_tp: invalid greedy group width");
     if (m.mdl.tp.size != 2 or m.mdl.tp.rank > 1) return Verdict.refuse(.unsupported, "dsv41_tp: greedy groups require a tensor pair");
     const mask: A = .{ .ctx = fs[0].suppress_mask.ctx };
     for (fs[0..n]) |*f| {
@@ -599,7 +601,7 @@ fn groupServed(m: *Model, fs: []const abi.Forward) Verdict {
 
 fn draftVerifyGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOut, n: u32) callconv(.c) Verdict {
     const m: *Model = @ptrCast(@alignCast(mp));
-    if (n == 0 or n > round.max_slots) return Verdict.refuse(.unsupported, "dsv41_tp: invalid verify group width");
+    if (n == 0 or n > m.mdl.batch.group_slots) return Verdict.refuse(.unsupported, "dsv41_tp: invalid verify group width");
     m.discard();
     const served = groupServed(m, fs[0..n]);
     if (!served.isOk()) return served;

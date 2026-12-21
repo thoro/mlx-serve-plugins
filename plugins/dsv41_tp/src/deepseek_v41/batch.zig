@@ -35,7 +35,8 @@ const Split = dsv41.Split;
 /// The most requests one plain step takes. A group can have more rows, up to a ring's slack per slot.
 pub const max_states = 32;
 pub const verify_rows = dsv41.RING_SLACK;
-const max_rows = @max(max_states, round.max_slots * verify_rows);
+/// The most rows one pass takes: sixteen requests' longest blocks. More requests share them.
+pub const max_rows = @max(max_states, round.default_slots * verify_rows);
 /// The product twins and experts have independent launch limits.
 const launch_rows = @min(gtwin.max_rows, dkern.qmv_twin.max_rows);
 
@@ -76,35 +77,39 @@ pub const Group = struct {
     vote: usize = 0,
     /// The Engram projection on the matrix units (engram_wide.zig).
     engram: bool = false,
+    /// The most requests a round groups.
+    slots: usize = round.default_slots,
 
-    /// The row limit and the vote need the matrix-unit experts.
-    fn parse(nax: ?[]const u8, rows: ?[]const u8, vote: ?[]const u8, engram_on: ?[]const u8) Group {
+    /// The row limit, the vote and wider groups need the matrix-unit experts.
+    fn parse(nax: ?[]const u8, rows: ?[]const u8, vote: ?[]const u8, engram_on: ?[]const u8, slots: ?[]const u8) Group {
         var g: Group = .{ .engram = std.mem.eql(u8, engram_on orelse "", "1") };
         if (!std.mem.eql(u8, nax orelse "", "1")) return g;
         g.nax = true;
         g.rows = round.rowLimit(rows, dsv41.tp_moe_cap, dkern.moe_nax.max_rows);
         g.vote = expert_vote.setting(vote);
+        g.slots = round.slotLimit(slots, g.rows);
         return g;
     }
 
     pub fn requested() Group {
         if (Speed.requested() != .fast) return .{};
-        var v: [4]?[]const u8 = undefined;
-        for (&v, [_][*:0]const u8{ "DSV41TP_MOE_NAX", "DSV41TP_ROUND_ROWS", "DSV41TP_EXPERT_VOTE", "DSV41TP_ENGRAM_WIDE" }) |*o, name| o.* = if (std.c.getenv(name)) |s| std.mem.span(s) else null;
-        return parse(v[0], v[1], v[2], v[3]);
+        var v: [5]?[]const u8 = undefined;
+        for (&v, [_][*:0]const u8{ "DSV41TP_MOE_NAX", "DSV41TP_ROUND_ROWS", "DSV41TP_EXPERT_VOTE", "DSV41TP_ENGRAM_WIDE", "DSV41TP_GROUP_SLOTS" }) |*o, name| o.* = if (std.c.getenv(name)) |s| std.mem.span(s) else null;
+        return parse(v[0], v[1], v[2], v[3], v[4]);
     }
 
     pub fn word(g: Group) i32 {
-        return @intCast(@intFromBool(g.nax) + 2 * g.rows + 1024 * g.vote + 8192 * @as(usize, @intFromBool(g.engram)));
+        return @intCast(@intFromBool(g.nax) + 2 * g.rows + 1024 * g.vote + 8192 * @as(usize, @intFromBool(g.engram)) + 16384 * g.slots);
     }
 };
 
-test "group settings: no row limit or vote without the matrix-unit experts, and every difference shows in the word" {
-    try std.testing.expectEqual(Group{}, Group.parse(null, "80", "3", null));
-    try std.testing.expectEqual(Group{}, Group.parse("0", "80", "3", "0"));
-    try std.testing.expectEqual(Group{ .engram = true }, Group.parse(null, "80", "3", "1"));
-    try std.testing.expectEqual(Group{ .nax = true, .rows = 80, .vote = 3 }, Group.parse("1", "80", "3", null));
-    const all = [_]Group{ .{}, .{ .engram = true }, .parse("1", null, null, null), .parse("1", "80", null, null), .parse("1", "128", null, null), .parse("1", "80", "2", null), .parse("1", "80", "3", null), .parse("1", "128", "5", null), .parse("1", "80", "3", "1") };
+test "group settings: no row limit, vote or wider group without the matrix-unit experts, and every difference shows in the word" {
+    try std.testing.expectEqual(Group{}, Group.parse(null, "128", "3", null, "64"));
+    try std.testing.expectEqual(Group{}, Group.parse("0", "80", "3", "0", "32"));
+    try std.testing.expectEqual(Group{ .engram = true }, Group.parse(null, "80", "3", "1", null));
+    try std.testing.expectEqual(Group{ .nax = true, .rows = 80, .vote = 3 }, Group.parse("1", "80", "3", null, null));
+    try std.testing.expectEqual(Group{ .nax = true, .rows = 128, .slots = 64 }, Group.parse("1", "128", null, null, "64"));
+    const all = [_]Group{ .{}, .{ .engram = true }, .parse("1", null, null, null, null), .parse("1", "80", null, null, null), .parse("1", "128", null, null, null), .parse("1", "80", "2", null, null), .parse("1", "80", "3", null, null), .parse("1", "128", "5", null, null), .parse("1", "80", "3", "1", null), .parse("1", "128", null, null, "32"), .parse("1", "128", null, null, "64"), .parse("1", "128", "5", "1", "64") };
     for (all, 0..) |a, i| for (all[0..i]) |b| try std.testing.expect(a.word() != b.word());
 }
 
@@ -148,6 +153,8 @@ pub const Kernels = struct {
     /// The most rows a greedy group verifies in one round. Above one M9 pass only where the matrix-unit experts run:
     /// every stage then drafts its whole block and `round.fit` keeps the likeliest.
     round_rows: usize = dsv41.tp_moe_cap,
+    /// The most requests a round groups. The host learns it from `group_width`.
+    group_slots: usize = round.default_slots,
     /// Lossy (expert_vote.zig): the second route of a grouped round, and the picks a row always keeps.
     vote: ?mlx.mlx_fast_metal_kernel = null,
     vote_best: usize = 0,
@@ -220,6 +227,10 @@ pub const Kernels = struct {
             if (k.moe_nax != null and group.rows > dsv41.tp_moe_cap) {
                 k.round_rows = group.rows;
                 log.info("[dsv41_tp] DSV41TP_ROUND_ROWS: greedy groups verify up to {d} rows a round\n", .{k.round_rows});
+            }
+            if (k.moe_nax != null and group.slots > round.default_slots) {
+                k.group_slots = group.slots;
+                log.info("[dsv41_tp] DSV41TP_GROUP_SLOTS: up to {d} requests a round\n", .{k.group_slots});
             }
             if (k.moe_nax != null and group.vote != 0) {
                 k.vote = try expert_vote.build();
@@ -550,6 +561,9 @@ pub const Block = struct { st: *State, ids: []const u32 };
 /// a greedy_mask (possibly empty) for token ids. Split verifies need full logits.
 pub fn verify(m: *Model, gpa: std.mem.Allocator, blocks: []const Block, results: []A, greedy_mask: ?A) !void {
     if (blocks.len == 0 or blocks.len > round.max_slots or blocks.len != results.len) return error.Dsv41BatchWidth;
+    var total: usize = 0;
+    for (blocks) |block| total += block.ids.len;
+    if (total > max_rows) return error.Dsv41BatchWidth;
     if (m.batch.trace) |*t| t.round.verify.lap(.draft_staging, trace.now());
     var states: [max_rows]*State = undefined;
     var ids: [max_rows]u32 = undefined;
@@ -672,7 +686,7 @@ fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u
 fn headRows(sc: *Scope, m: *const Model, b: *const Step) !A {
     // A wide verify can join its proposals. For plain steps above 16 slots,
     // MLX may choose a different reduction, breaking their exact solo logits.
-    const together = (b.slots > 1 and b.slots <= round.max_slots) or
+    const together = (b.slots > 1 and b.slots <= m.batch.group_slots) or
         (b.slots == 1 and m.batch.fast and b.states.len > 1);
     // Collapse along the hidden-copy axis once for the whole step. Each token
     // has its own weights. A batched product can choose a different reduction.
