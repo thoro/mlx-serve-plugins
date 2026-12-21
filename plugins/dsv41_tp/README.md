@@ -41,7 +41,10 @@ processes before launch. Unknown values fall back to the default.
 
 All three opt-ins can change rounding or precision. They can change the next token, and early rounding can change subsequent index picks.
 Grouped speed mode also averages the drafter's target activations across the hidden copies in a single
-operation per layer, and permits compiled attention inputs up to 64 rows. For a solo verify, `1` also permits a joined vocabulary projection and the matrix-unit output projection
+operation per layer, and permits compiled attention inputs up to 64 rows. It batches the projections
+and normalization of accepted draft rows across slots. When a draft has more than 16 rows across
+multiple slots, adjacent slots with equal window lengths share the stage attention launches.
+For a solo verify, `1` also permits a joined vocabulary projection and the matrix-unit output projection
 for four to six consecutive queries. The dense solo projection shares weights across verified tokens
 only after a byte comparison against the loaded shard's one-row products.
 

@@ -134,7 +134,7 @@ pub fn commitPrefix(sc: *Scope, m: *Model, st: *State, main: A, p0: usize) !void
     return commitRows(sc, m, st, main, p0, true);
 }
 
-fn commitLinear(sc: *Scope, m: *const Model, l: *const dsv41.Lin, x: A, comptime one_row: bool) !A {
+fn commitLinear(sc: *Scope, m: *const Model, l: *const dsv41.Lin, x: A, one_row: bool) !A {
     return if (one_row) batch.rowWords(sc, m, l, x, null) else l.apply(sc, x);
 }
 
@@ -146,10 +146,15 @@ fn prefixNorm(sc: *Scope, x: A, norm: A, eps: f32) !A {
     return sc.concat(rows[0..n], 0);
 }
 
+fn commitInput(sc: *Scope, m: *const Model, main: A, one_row: bool) !A {
+    const hd = &m.dspark.?.heads;
+    const proj = try commitLinear(sc, m, &hd.main_proj, main, one_row);
+    return if (one_row) prefixNorm(sc, proj, hd.main_norm, m.cfg.rms_norm_eps) else sc.rms(proj, hd.main_norm, m.cfg.rms_norm_eps);
+}
+
 fn commitRows(sc: *Scope, m: *Model, st: *State, main: A, p0: usize, comptime one_row: bool) !void {
     const d = &m.dspark.?;
-    const proj = try commitLinear(sc, m, &d.heads.main_proj, main, one_row);
-    const x = if (one_row) try prefixNorm(sc, proj, d.heads.main_norm, m.cfg.rms_norm_eps) else try sc.rms(proj, d.heads.main_norm, m.cfg.rms_norm_eps);
+    const x = try commitInput(sc, m, main, one_row);
     const pos = try sc.i(ci(p0));
     for (st.ds, d.stages) |*ring, *ly| {
         const kv = try dsv41.kvRow(sc, m, ly, m.rope_plain.fwd, try commitLinear(sc, m, &ly.wkv, x, one_row), pos);
@@ -180,12 +185,13 @@ pub fn commitGroup(m: *Model, gpa: std.mem.Allocator, states: []const *State, ac
     }
     const at = try sc.ints(pos[0..total], &.{ci(total)});
     const joined = try sc.concat(parts[0..states.len], 0);
-    const proj = try batch.rowWords(&sc, m, &d.heads.main_proj, joined, null);
-    const x = try prefixNorm(&sc, proj, d.heads.main_norm, m.cfg.rms_norm_eps);
+    // Only speed mode permits grouped draft projections and RMS reductions.
+    const one_row = !m.batch.fast;
+    const x = try commitInput(&sc, m, joined, one_row);
     var windows: [round.max_slots * max_stages]A = undefined;
     var count: usize = 0;
     for (d.stages, 0..) |*ly, si| {
-        const kv = try dsv41.kvRowOn(&sc, m, kernel, ly, m.rope_plain.fwd, try batch.rowWords(&sc, m, &ly.wkv, x, null), at);
+        const kv = try dsv41.kvRowOn(&sc, m, kernel, ly, m.rope_plain.fwd, try commitLinear(&sc, m, &ly.wkv, x, one_row), at);
         var lo: usize = 0;
         for (states, accepted) |st, keep| {
             const hi = lo + keep + 1;
@@ -259,6 +265,7 @@ fn attention(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si
     const n = dim(x, 0);
     const B = @divExact(n, states.len);
     const few = states.len > 1 and n <= dsv41.region_rows;
+    const wide = m.batch.fast and states.len > 1 and !few and m.batch.rope != null and m.batch.kv_row != null;
     var at: [dsv41.region_rows]usize = undefined;
     var fused: [dsv41.region_rows]dsv41.FusedRows = undefined;
     if (few) for (states, 0..) |st, i| {
@@ -279,13 +286,26 @@ fn attention(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si
         const pa = try dsv41.hcPreNorm(sc, m, x, pre, &ly.hc_attn, ly.attn_norm);
         sa.* = pa.sp;
         try waitStage(timer, sc.a, .in_proj, pa);
-        // Keep the original separate products for solo drafts and wider groups.
+        // Speed mode can reuse the packed Q/KV product for the full group.
         var separate = ly.*;
         separate.q_kv = null;
-        const raw = try dsv41.qkvRows(sc, m, &separate, pa.h);
+        const raw = try dsv41.qkvRows(sc, m, if (wide) ly else &separate, pa.h);
         try waitStage(timer, sc.a, .wq_b, raw);
         break :blk raw;
     };
+    if (wide) {
+        var positions: [round.max_slots * round.max_drafts]i32 = undefined;
+        for (states, 0..) |st, i| {
+            for (positions[i * B ..][0..B], 0..) |*p, j| p.* = ci(st.n + j);
+        }
+        const pos = try sc.ints(positions[0..n], &.{ci(n)});
+        const q = try dsv41.ropeQatOn(sc, m, m.batch.rope.?, rows.q, m.rope_plain.fwd, pos, 1.0, null, null);
+        const kv = try dsv41.kvRowOn(sc, m, m.batch.kv_row.?, ly, m.rope_plain.fwd, rows.kv, pos);
+        const normalized = try groupHeads(sc, m, ly, states, si, q, kv, B);
+        const joined = try dsv41.ropeQatOn(sc, m, m.batch.rope.?, normalized, m.rope_plain.inv, pos, 1.0, null, null);
+        try waitStage(timer, sc.a, .attn, joined);
+        return dsv41.attnOutRoped(sc, m, ly, joined);
+    }
     var blocks: [round.max_slots]Scores = undefined;
     for (states, blocks[0..states.len], 0..) |st, *block, i| {
         const cut = trace.startCut(timer);
@@ -320,6 +340,56 @@ fn attention(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si
     const joined = try sc.concat(heads[0..states.len], 0);
     try waitStage(timer, sc.a, .attn, joined);
     return dsv41.attnOutRoped(sc, m, ly, joined);
+}
+
+/// Match B3's stageHeads grouping by committed window length. Keep one matrix
+/// per slot, with B queries sharing its window and its entire proposal block.
+fn groupHeads(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si: usize, q: A, kv: A, B: usize) !A {
+    const H = dim(q, 1);
+    const D = dim(q, 2);
+    var heads: [round.max_slots]A = undefined;
+    var count: usize = 0;
+    var lo: usize = 0;
+    while (lo < states.len) {
+        const window = @min(states[lo].n, m.cfg.sliding_window);
+        var hi = lo;
+        // Two contiguous views suffice even across the end of a ring. Combine
+        // all views in a single concatenation instead of gathering each ring.
+        var pieces: [3 * round.max_slots]A = undefined;
+        var k: usize = 0;
+        while (hi < states.len and @min(states[hi].n, m.cfg.sliding_window) == window) : (hi += 1) {
+            const st = states[hi];
+            const ring = &st.ds[si];
+            std.debug.assert(window <= ring.cap);
+            if (window != 0) {
+                const start = (st.n - window) % ring.cap;
+                const len = @min(window, ring.cap - start);
+                pieces[k] = try sc.slice(ring.buf, 0, start, start + len);
+                k += 1;
+                if (len < window) {
+                    pieces[k] = try sc.slice(ring.buf, 0, 0, window - len);
+                    k += 1;
+                }
+            }
+            pieces[k] = try sc.slice(kv, 0, hi * B, (hi + 1) * B);
+            k += 1;
+        }
+        const N = hi - lo;
+        const K = window + B;
+        const keys = try sc.astype(try sc.reshape(try sc.concat(pieces[0..k], 0), &.{ ci(N), ci(K), ci(D) }), .float32);
+        const rows = if (N == states.len) q else try sc.slice(q, 0, lo * B, hi * B);
+        const queries = try sc.astype(try sc.reshape(rows, &.{ ci(N), ci(B * H), ci(D) }), .float32);
+        const dots = try sc.matmul(queries, try sc.transpose(keys, &.{ 0, 2, 1 }));
+        const logits = try sc.mul(try sc.reshape(dots, &.{ ci(N * B), ci(H), ci(K) }), try sc.f(dsv41.attnScale(m)));
+        const top = try sc.op2(mlx.mlx_maximum, try sc.max(logits, -1, true), ly.sink);
+        const p = try sc.op1(mlx.mlx_exp, try sc.sub(logits, top));
+        const total = try sc.add(try sc.sum(p, -1, true), try sc.op1(mlx.mlx_exp, try sc.sub(ly.sink, top)));
+        const acc = try sc.matmul(try sc.reshape(p, &.{ ci(N), ci(B * H), ci(K) }), keys);
+        heads[count] = try sc.astype(try sc.div(try sc.reshape(acc, &.{ ci(N * B), ci(H), ci(D) }), total), m.act);
+        count += 1;
+        lo = hi;
+    }
+    return sc.concat(heads[0..count], 0);
 }
 
 const Scores = struct { acc: A, top: A, sum: A };
@@ -454,13 +524,70 @@ test "dsv41_tp solo commit: the kept prefix projects with the same words as one 
     const w: dsv41.Lin = .{ .w = try sc.astype(try sc.reshape(try sc.arange(0, 3 * 8), &.{ 3, 8 }), .float32) };
     const x = try sc.astype(try sc.reshape(try sc.arange(0, dsv41.RING_SLACK * 8), &.{ dsv41.RING_SLACK, 8 }), .float32);
     const norm = try sc.ones(&.{3}, .float32);
+    m.cfg = .{ .rms_norm_eps = 1e-5 };
+    m.dspark = .{ .stages = &.{}, .targets = &.{}, .block = 3, .heads = undefined };
+    m.dspark.?.heads.main_proj = w;
+    m.dspark.?.heads.main_norm = norm;
     var rows: [dsv41.RING_SLACK]A = undefined;
     for (&rows, 0..) |*r, k| r.* = try sc.rms(try w.apply(&sc, try sc.slice(x, 0, k, k + 1)), norm, 1e-5);
     const refs = try sc.concat(&rows, 0);
     for (2..rows.len + 1) |keep| {
         const part = try sc.slice(x, 0, 0, keep);
-        const got = try prefixNorm(&sc, try commitLinear(&sc, &m, &w, part, true), norm, 1e-5);
-        try dsv41.evalAll(&.{ refs, got });
-        try t.expectEqualSlices(f32, mlx.mlx_array_data_float32(refs).?[0 .. keep * 3], mlx.mlx_array_data_float32(got).?[0 .. keep * 3]);
+        const got = try commitInput(&sc, &m, part, true);
+        const grouped = try commitInput(&sc, &m, part, false);
+        try dsv41.evalAll(&.{ refs, got, grouped });
+        const want = mlx.mlx_array_data_float32(refs).?[0 .. keep * 3];
+        try t.expectEqualSlices(f32, want, mlx.mlx_array_data_float32(got).?[0 .. keep * 3]);
+        for (want, 0..) |v, i| try t.expectApproxEqAbs(v, mlx.mlx_array_data_float32(grouped).?[i], 2e-6);
+    }
+}
+
+test "dsv41_tp grouped DSpark: wide scores match independent windows across wraps, mixed lengths and sinks" {
+    const t = std.testing;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var sc = Scope.init(t.allocator, s);
+    defer sc.deinit();
+    var m: Model = undefined;
+    m.s = s;
+    m.act = .float32;
+    m.cfg = .{ .head_dim = 4, .sliding_window = 5 };
+    var ly: Layer = undefined;
+    ly.sink = try sc.astype(try sc.ints(&.{ -2, 0, 3 }, &.{ 1, 3, 1 }), .float32);
+    const N = 16;
+    const H = 3;
+    const D = 4;
+    const cap = 8;
+    var states: [N]State = undefined;
+    var ptrs: [N]*State = undefined;
+    var rings: [N]dsv41.Ring = undefined;
+    for (&states, &rings, 0..) |*st, *ring, i| {
+        const buf = try sc.op1(mlx.mlx_sin, try sc.astype(try sc.arange(i * cap * D, (i + 1) * cap * D), .float32));
+        ring.* = .{ .buf = try sc.reshape(buf, &.{ cap, D }), .cap = cap, .width = D };
+        st.* = .{ .gpa = t.allocator, .layers = &.{}, .ds = rings[i..][0..1], .n = 8 + i };
+        ptrs[i] = st;
+    }
+    for ([_]usize{ 3, 4 }) |B| {
+        if (B == 4) {
+            for (&states, [_]usize{ 1, 1, 3, 7, 10, 9, 11, 8, 2, 2, 6, 9, 10, 13, 22, 14 }) |*st, n| st.n = n;
+        }
+        const data = try sc.op1(mlx.mlx_cos, try sc.astype(try sc.arange(0, N * B * H * D), .float32));
+        const q = try sc.reshape(data, &.{ ci(N * B), H, D });
+        const kv = try sc.reshape(try sc.slice(data, 0, 0, N * B * D), &.{ ci(N * B), D });
+        const got = try groupHeads(&sc, &m, &ly, &ptrs, 0, q, kv, B);
+        var refs: [N]A = undefined;
+        for (&states, &refs, 0..) |*st, *ref, i| {
+            const block = try blockScores(&sc, &m, &ly, &st.ds[0], st.n, .{
+                .q = try sc.slice(q, 0, i * B, (i + 1) * B),
+                .kv = try sc.slice(kv, 0, i * B, (i + 1) * B),
+                .qr = none,
+            });
+            const total = try sc.add(block.sum, try sc.op1(mlx.mlx_exp, try sc.sub(ly.sink, block.top)));
+            ref.* = try sc.div(block.acc, total);
+        }
+        const want = try sc.concat(&refs, 0);
+        try dsv41.evalAll(&.{ got, want });
+        try t.expectEqualSlices(c_int, &.{ ci(N * B), H, D }, mlx.getShape(got));
+        for (0..N * B * H * D) |i| try t.expectApproxEqAbs(mlx.mlx_array_data_float32(want).?[i], mlx.mlx_array_data_float32(got).?[i], 2e-6);
     }
 }
