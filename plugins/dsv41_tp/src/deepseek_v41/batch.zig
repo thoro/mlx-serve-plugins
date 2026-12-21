@@ -461,8 +461,9 @@ fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u
 
 /// B3 collapses each request separately, then normalizes and projects the joined rows.
 fn headRows(sc: *Scope, m: *const Model, b: *const Step) !A {
-    // The head has no compiled-region limit. Only a solo verify needs the one-row reduction.
-    const together = b.slots > 1;
+    // A wide verify can join its proposals. For plain steps above 16 slots,
+    // MLX may choose a different reduction, breaking their exact solo logits.
+    const together = b.slots > 1 and b.slots <= round.max_slots;
     var parts: [max_rows]A = undefined;
     const rows = parts[0..b.states.len];
     for (rows, 0..) |*p, k| {
@@ -962,6 +963,7 @@ test "dsv41_tp batch: the compiled fallback runs attn_in and q_rows once for 2 t
     var sc = Scope.init(t.allocator, s);
     defer sc.deinit();
     var m: Model = undefined;
+    m.batch = .{};
     var regions = [_]@TypeOf(m.regions[0]){.{ .m = &m, .li = 0 }};
     m.regions = &regions;
     var calls: [2]usize = undefined;
@@ -1007,6 +1009,7 @@ test "dsv41_tp batch: the compiled attn_out fallback projects all heads in one c
     var sc = Scope.init(t.allocator, s);
     defer sc.deinit();
     var m: Model = undefined;
+    m.batch = .{};
     var regions = [_]@TypeOf(m.regions[0]){.{ .m = &m, .li = 0 }};
     m.regions = &regions;
     var calls: usize = 0;
@@ -1059,7 +1062,7 @@ test "dsv41_tp batch: one head product for plain steps and wide grouped verifica
             var step_sc = Scope.init(t.allocator, s);
             defer step_sc.deinit();
             const y = try headRows(&step_sc, &m, &b);
-            const width = if (verify_slots != 1) n else 1;
+            const width = if (verify_slots == 2 or (verify_slots == 0 and n <= 16)) n else 1;
             var products: usize = 0;
             for (step_sc.items.items) |a| {
                 const shape = mlx.getShape(a);

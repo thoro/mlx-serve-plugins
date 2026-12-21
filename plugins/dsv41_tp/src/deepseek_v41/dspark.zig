@@ -138,9 +138,18 @@ fn commitLinear(sc: *Scope, m: *const Model, l: *const dsv41.Lin, x: A, comptime
     return if (one_row) batch.rowWords(sc, m, l, x, null) else l.apply(sc, x);
 }
 
+/// Metal and Accelerate may round the batched normalization differently.
+fn prefixNorm(sc: *Scope, x: A, norm: A, eps: f32) !A {
+    var rows: [dsv41.RING_SLACK]A = undefined;
+    const n = dim(x, 0);
+    for (rows[0..n], 0..) |*r, k| r.* = try sc.rms(try sc.slice(x, 0, k, k + 1), norm, eps);
+    return sc.concat(rows[0..n], 0);
+}
+
 fn commitRows(sc: *Scope, m: *Model, st: *State, main: A, p0: usize, comptime one_row: bool) !void {
     const d = &m.dspark.?;
-    const x = try sc.rms(try commitLinear(sc, m, &d.heads.main_proj, main, one_row), d.heads.main_norm, m.cfg.rms_norm_eps);
+    const proj = try commitLinear(sc, m, &d.heads.main_proj, main, one_row);
+    const x = if (one_row) try prefixNorm(sc, proj, d.heads.main_norm, m.cfg.rms_norm_eps) else try sc.rms(proj, d.heads.main_norm, m.cfg.rms_norm_eps);
     const pos = try sc.i(ci(p0));
     for (st.ds, d.stages) |*ring, *ly| {
         const kv = try dsv41.kvRow(sc, m, ly, m.rope_plain.fwd, try commitLinear(sc, m, &ly.wkv, x, one_row), pos);
@@ -408,7 +417,7 @@ test "dsv41_tp solo commit: the kept prefix projects with the same words as one 
     const refs = try sc.concat(&rows, 0);
     for (2..rows.len + 1) |keep| {
         const part = try sc.slice(x, 0, 0, keep);
-        const got = try sc.rms(try commitLinear(&sc, &m, &w, part, true), norm, 1e-5);
+        const got = try prefixNorm(&sc, try commitLinear(&sc, &m, &w, part, true), norm, 1e-5);
         try dsv41.evalAll(&.{ refs, got });
         try t.expectEqualSlices(f32, mlx.mlx_array_data_float32(refs).?[0 .. keep * 3], mlx.mlx_array_data_float32(got).?[0 .. keep * 3]);
     }
