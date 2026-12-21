@@ -27,7 +27,8 @@ processes before launch. Unknown values fall back to the default.
 | `1` | Same as `head8` | Use grouped projections and round merged heads to the activation dtype before `wo_a` |
 
 Both opt-ins are lossy. They can change the next token, and early rounding can change subsequent index picks.
-For a solo verify, `1` also permits a joined vocabulary projection and the matrix-unit output projection
+Grouped speed mode also averages the drafter's target activations across the hidden copies in a single
+operation per layer, and permits compiled attention inputs up to 64 rows. For a solo verify, `1` also permits a joined vocabulary projection and the matrix-unit output projection
 for four to six consecutive queries. The dense solo projection shares weights across verified tokens
 only after a byte comparison against the loaded shard's one-row products.
 

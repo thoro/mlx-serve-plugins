@@ -524,9 +524,14 @@ fn layer(sc: *Scope, m: *Model, b: *Step, li: usize) !void {
     const x = try engramIn(sc, m, sp, li, b.trace);
     try b.lap(.span_in, x);
     if (b.targets > 0) if (m.dspark.?.target(li)) |t| {
-        var xs: [max_rows]A = undefined;
-        for (xs[0..sp.L], 0..) |*o, k| o.* = try dspark.mainRow(sc, m, try row(sc, x, k));
-        dsv41.hold(&b.main[t], try sc.concat(xs[0..sp.L], 0));
+        // A wide mean preserves the token axis but may choose a different reduction tree.
+        if (m.batch.fast and b.slots > 1) {
+            dsv41.hold(&b.main[t], try dspark.mainRow(sc, m, x));
+        } else {
+            var xs: [max_rows]A = undefined;
+            for (xs[0..sp.L], 0..) |*o, k| o.* = try dspark.mainRow(sc, m, try row(sc, x, k));
+            dsv41.hold(&b.main[t], try sc.concat(xs[0..sp.L], 0));
+        }
         try b.lap(.draft_staging, b.main[t]);
     };
     var sa: Split = undefined;
@@ -588,6 +593,8 @@ fn qRows(sc: *Scope, m: *const Model, b: *const Step, li: usize, x: A, sa: *Spli
     sa.* = .{ .pre = a[0], .post = a[1], .comb = a[2] };
     var q: [3]A = undefined;
     try dsv41.runRegion(sc, m, li, .q_rows, &.{a[3]}, &q);
+    // Submit the first local projections while the CPU prepares the slots' positions.
+    if (li == 0 and m.batch.fast and b.slots > 1 and mlx.streamIsGpu(sc.s)) try dsv41.asyncEvalAll(&q);
     return .{ .h = a[3], .q = q[0], .kv = q[1], .qr = q[2] };
 }
 
