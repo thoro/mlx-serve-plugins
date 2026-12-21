@@ -1,7 +1,7 @@
 //! One decode token for each of several requests in one step, every rank in the same order: what one request's step runs a
 //! layer, with each of the ranks' two sums (attention, experts) and the head's gather carrying every request's row at once.
 //!
-//! Plain steps with 2–16 requests use B3's compiled attn_in and q_rows across the batch. Each request
+//! Plain steps with 2–16 requests use B3's compiled attn_in, q_rows and attn_out across the batch. Each request
 //! keeps its own position, window, pool, picks and attention scores. The two ranks and repeats of a batch
 //! must agree bit for bit. Changing the batch shape can change rounding (see batch_test.expectRounding).
 //!
@@ -33,9 +33,10 @@ const launch_rows = @min(dsv41.tp_moe_cap, gtwin.max_rows, dkern.qmv_twin.max_ro
 
 /// What a step over several requests launches that one request's step does not.
 pub const Kernels = struct {
-    /// B3's position vector variants of the query and window kernels.
+    /// B3's position vector variants of the query, window and merge kernels.
     rope: ?mlx.mlx_fast_metal_kernel = null,
     kv_row: ?mlx.mlx_fast_metal_kernel = null,
+    merge: ?mlx.mlx_fast_metal_kernel = null,
     /// `dkern.wo_a` with a position a row.
     wo_a: ?dkern.wo_a.Kernel = null,
     /// MLX's one-row mxfp8 product over several rows; null where this GPU's words are not MLX's (`twinAgrees`).
@@ -50,13 +51,15 @@ pub const Kernels = struct {
         const kv = comptime dsv41.patched(dsv41.KV_ROW_SOURCE, "float(l + off)", "float(off[l])");
         k.rope = try dsv41.buildKernel("dsv41tp_rope_rows", &.{ "x", "periods", "off", "scal" }, &.{"out"}, rope, dsv41.FP8_HEADER);
         k.kv_row = try dsv41.buildKernel("dsv41tp_kv_rows", &.{ "x", "w", "periods", "off", "eps" }, &.{"out"}, kv, dsv41.FP8_HEADER);
+        const merge = comptime dsv41.patched(dsv41.ATTN_MERGE_SOURCE, "meta[0] + i", "meta[i]");
+        k.merge = try dsv41.buildKernel("dsv41tp_attn_merge_rows", &dsv41.ATTN_MERGE_INS, &.{"out"}, merge, dsv41.UNROPE_HEADER);
         k.twin = try dkern.qmv_twin.Twin.build();
         const on = try twinAgrees(gpa, m, &k.twin.?);
         if (!on) {
             k.twin.?.deinit();
             k.twin = null;
         }
-        log.info("[dsv41_tp] batched decode: up to {d} requests a step, wo_b {s}\n", .{ max_states, if (on) "in one launch" else "a row at a time" });
+        log.info("[dsv41_tp] batched decode: up to {d} requests a step, 2-16 plain rows use MLX for wo_b, qmv_twin {s}\n", .{ max_states, if (on) "on" else "off" });
         if (m.tp.rank == 0 and trace.wanted(if (std.c.getenv("DSV41TP_PROFILE")) |v| std.mem.span(v) else null)) {
             k.trace = .{};
             log.info("[dsv41_tp] DSV41TP_PROFILE: every second batched step waits at each stage, so it is slower\n", .{});
@@ -67,6 +70,7 @@ pub const Kernels = struct {
     pub fn deinit(k: *Kernels) void {
         if (k.rope) |x| _ = mlx.mlx_fast_metal_kernel_free(x);
         if (k.kv_row) |x| _ = mlx.mlx_fast_metal_kernel_free(x);
+        if (k.merge) |x| _ = mlx.mlx_fast_metal_kernel_free(x);
         if (k.wo_a) |x| x.deinit();
         if (k.twin) |*t| t.deinit();
         k.* = .{};
@@ -415,9 +419,7 @@ fn qRows(sc: *Scope, m: *const Model, b: *const Step, li: usize, x: A, sa: *Spli
 /// per-row products here, with every RoPE position taken from the owning request.
 pub fn projectRows(sc: *Scope, m: *Model, li: usize, at: []const usize, q: Queries, rows: []dsv41.FusedRows) !void {
     const ly = &m.layers[li];
-    var offsets: [dsv41.region_rows]i32 = undefined;
-    for (at, offsets[0..at.len]) |n, *o| o.* = ci(n);
-    const pos = try sc.ints(offsets[0..at.len], &.{ci(at.len)});
+    const pos = try positions(sc, at);
     const fwd = dsv41.ropeFor(m, li).fwd;
     const heads = try dsv41.ropeQatOn(sc, m, m.batch.rope.?, q.q, fwd, pos, 1, null, null);
     const kv = try dsv41.kvRowOn(sc, m, m.batch.kv_row.?, ly, fwd, q.kv, pos);
@@ -498,25 +500,78 @@ fn fusedAttention(sc: *Scope, m: *Model, b: *Step, li: usize, x: A, sa: *Split) 
     return try sc.concat(ys[0..N], 0);
 }
 
-/// `dsv41.fusedAttnOut` of every row with `wo_a`'s and `wo_b`'s weights read once for several: each request's scores on their
-/// own, then runs of neighbours whose keys were cut into the same number of splits. Null where a launch declines.
-fn joinedOut(sc: *Scope, m: *const Model, b: *const Step, li: usize, rows: []const dsv41.FusedRows, reads: []const dsv41.FusedReads) !?A {
-    const ka = m.dec.attn orelse return null;
-    const kw = m.batch.wo_a orelse return null;
-    const ly = &m.layers[li];
-    const states = b.states;
-    var parts: [max_states]dkern.attn.Partials = undefined;
-    for (states, b.at, rows, reads, parts[0..states.len]) |st, n, rw, rd, *p|
-        p.* = try dsv41.tailPartials(sc, m, ka, rw.q, st.layers[li].win, rd.fresh, rd.comp, rd.topk, n, dsv41.attnScale(m)) orelse return null;
-    try b.lap(.attn, parts[0..states.len]);
-    const oa = try joinedWoA(sc, m, li, kw, b.at, parts[0..states.len]) orelse return null;
-    return try rowWords(sc, m, &ly.wo_b, oa);
+/// Keep each request's original attention launch, including its view of the fresh window rows.
+fn attentionParts(sc: *Scope, m: *const Model, b: *const Step, li: usize, rows: []const dsv41.FusedRows, reads: []const dsv41.FusedReads, parts: []dkern.attn.Partials) !bool {
+    const ka = m.dec.attn orelse return false;
+    for (b.states, b.at, rows, reads, parts) |st, n, rw, rd, *p|
+        p.* = try dsv41.tailPartials(sc, m, ka, rw.q, st.layers[li].win, rd.fresh, rd.comp, rd.topk, n, dsv41.attnScale(m)) orelse return false;
+    return true;
 }
 
-fn woAEnd(parts: []const dkern.attn.Partials, lo: usize) usize {
+fn joinedOut(sc: *Scope, m: *const Model, b: *const Step, li: usize, rows: []const dsv41.FusedRows, reads: []const dsv41.FusedReads) !?A {
+    const few = b.fewRows();
+    if (!few and m.batch.wo_a == null) return null;
+    var buf: [max_states]dkern.attn.Partials = undefined;
+    const parts = buf[0..b.states.len];
+    const ready = try attentionParts(sc, m, b, li, rows, reads, parts);
+    if (few) {
+        var runs: [dsv41.region_rows]A = undefined;
+        if (ready) return try attnOutRows(sc, m, b, li, try mergeHeads(sc, m, li, b.at, parts, &runs));
+        // Even when a split kernel declines, only the scores and inverse RoPE are per request.
+        const heads = runs[0..b.states.len];
+        for (heads, b.states, b.at, rows, reads) |*o, st, n, rw, rd|
+            o.* = try dsv41.attnDecode(sc, m, &m.layers[li], rw.q, st.layers[li].win, rd.comp, rd.topk, n, dsv41.attnScale(m), dsv41.ropeFor(m, li).inv);
+        return try attnOutRows(sc, m, b, li, heads);
+    }
+    if (!ready) return null;
+    const kw = m.batch.wo_a.?;
+    try b.lap(.attn, parts);
+    const oa = try joinedWoA(sc, m, li, kw, b.at, parts) orelse return null;
+    return try rowWords(sc, m, &m.layers[li].wo_b, oa);
+}
+
+/// B3's grouped wo_a and wo_b take every row, even across changes of split count.
+fn attnOutRows(sc: *Scope, m: *const Model, b: *const Step, li: usize, runs: []const A) !A {
+    const heads = try sc.concat(runs, 0);
+    try b.lap(.attn, heads);
+    var ao: [1]A = undefined;
+    try dsv41.runRegion(sc, m, li, .attn_out, &.{heads}, &ao);
+    return ao[0];
+}
+
+fn positions(sc: *Scope, at: []const usize) !A {
+    var offsets: [dsv41.region_rows]i32 = undefined;
+    for (at, offsets[0..at.len]) |n, *o| o.* = ci(n);
+    return sc.ints(offsets[0..at.len], &.{ci(at.len)});
+}
+
+fn splitEnd(parts: []const dkern.attn.Partials, lo: usize, limit: usize) usize {
     var hi = lo + 1;
-    while (hi < parts.len and hi - lo < dkern.wo_a.lone_rows and parts[hi].splits == parts[lo].splits) hi += 1;
+    while (hi < parts.len and hi - lo < limit and parts[hi].splits == parts[lo].splits) hi += 1;
     return hi;
+}
+
+fn joinParts(sc: *Scope, parts: []const dkern.attn.Partials) ![3]A {
+    var joined: [3]A = undefined;
+    inline for (.{ "acc", "m", "l" }, &joined) |f, *j| {
+        var xs: [dsv41.region_rows]A = undefined;
+        for (parts, xs[0..parts.len]) |p, *o| o.* = @field(p, f);
+        j.* = try sc.concat(xs[0..parts.len], 0);
+    }
+    return joined;
+}
+
+/// Inverse-rotate the heads at each request's own position. Only the merge needs equal split counts.
+pub fn mergeHeads(sc: *Scope, m: *const Model, li: usize, at: []const usize, parts: []const dkern.attn.Partials, runs: []A) ![]const A {
+    var n: usize = 0;
+    var lo: usize = 0;
+    while (lo < parts.len) : (n += 1) {
+        const hi = splitEnd(parts, lo, dsv41.region_rows);
+        const joined = try joinParts(sc, parts[lo..hi]);
+        runs[n] = try dsv41.attnMergeOn(sc, m, m.batch.merge.?, &m.layers[li], joined, parts[lo].splits, try positions(sc, at[lo..hi]), dsv41.ropeFor(m, li).inv);
+        lo = hi;
+    }
+    return runs[0..n];
 }
 
 /// Merge adjacent requests with the same split count. Each has its own inverse RoPE position.
@@ -525,16 +580,9 @@ pub fn joinedWoA(sc: *Scope, m: *const Model, li: usize, kw: dkern.wo_a.Kernel, 
     var n: usize = 0;
     var lo: usize = 0;
     while (lo < parts.len) : (n += 1) {
-        const hi = woAEnd(parts, lo);
-        var pos: [dkern.wo_a.lone_rows]i32 = undefined;
-        for (at[lo..hi], pos[0 .. hi - lo]) |a, *p| p.* = @intCast(a);
-        var joined: [3]A = undefined;
-        inline for (.{ "acc", "m", "l" }, &joined) |f, *j| {
-            var xs: [dkern.wo_a.lone_rows]A = undefined;
-            for (parts[lo..hi], xs[0 .. hi - lo]) |p, *o| o.* = @field(p, f);
-            j.* = try sc.concat(xs[0 .. hi - lo], 0);
-        }
-        oas[n] = try dkern.wo_a.apply(sc, m, &m.layers[li], kw, dsv41.ropeFor(m, li).inv, try sc.ints(pos[0 .. hi - lo], &.{ci(hi - lo)}), joined[0], joined[1], joined[2]) orelse return null;
+        const hi = splitEnd(parts, lo, dkern.wo_a.lone_rows);
+        const joined = try joinParts(sc, parts[lo..hi]);
+        oas[n] = try dkern.wo_a.apply(sc, m, &m.layers[li], kw, dsv41.ropeFor(m, li).inv, try positions(sc, at[lo..hi]), joined[0], joined[1], joined[2]) orelse return null;
         lo = hi;
     }
     return try sc.concat(oas[0..n], 0);
@@ -590,14 +638,15 @@ test "dsv41_tp batch: wo_a takes eight rows at a time and stops at a change of s
     var parts: [16]dkern.attn.Partials = undefined;
     for (&parts) |*p| p.splits = 2;
     for ([_]usize{ 2, 3, 8, 9, 16 }) |n| {
-        const hi = woAEnd(parts[0..n], 0);
+        const hi = splitEnd(parts[0..n], 0, dkern.wo_a.lone_rows);
         try std.testing.expectEqual(@min(n, 8), hi);
-        if (hi < n) try std.testing.expectEqual(n, woAEnd(parts[0..n], hi));
+        if (hi < n) try std.testing.expectEqual(n, splitEnd(parts[0..n], hi, dkern.wo_a.lone_rows));
     }
+    try std.testing.expectEqual(16, splitEnd(&parts, 0, dsv41.region_rows));
     parts[5].splits = 1;
-    try std.testing.expectEqual(5, woAEnd(&parts, 0));
-    try std.testing.expectEqual(6, woAEnd(&parts, 5));
-    try std.testing.expectEqual(14, woAEnd(&parts, 6));
+    try std.testing.expectEqual(5, splitEnd(&parts, 0, dkern.wo_a.lone_rows));
+    try std.testing.expectEqual(6, splitEnd(&parts, 5, dkern.wo_a.lone_rows));
+    try std.testing.expectEqual(14, splitEnd(&parts, 6, dkern.wo_a.lone_rows));
 }
 
 /// Count calls at a region boundary and echo the first argument in up to seven outputs.
@@ -651,6 +700,35 @@ test "dsv41_tp batch: attn_in and q_rows each take all plain rows once at widths
         st.verify = .{ .n0 = 0, .rows = n, .pend = &.{} };
         try t.expect(try qRows(&sc, &m, &b, 0, x, &sa) == null);
         st.verify = null;
+    }
+}
+
+test "dsv41_tp batch: attn_out projects all heads in one call across split boundaries" {
+    const t = std.testing;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var sc = Scope.init(t.allocator, s);
+    defer sc.deinit();
+    var m: Model = undefined;
+    var regions = [_]@TypeOf(m.regions[0]){.{ .m = &m, .li = 0 }};
+    m.regions = &regions;
+    var calls: usize = 0;
+    const f = mlx.mlx_closure_new_func_payload(&RegionProbe.call, &calls, null);
+    defer _ = mlx.mlx_closure_free(f);
+    regions[0].fns[@backingInt(dsv41.Region.attn_out)] = f;
+    var ids: [16]i32 = undefined;
+    for (&ids, 0..) |*id, i| id.* = ci(i);
+    const states: [16]*State = undefined;
+    for (2..17) |n| {
+        calls = 0;
+        const b: Step = .{ .states = states[0..n], .sp = undefined, .at = undefined };
+        const first = try sc.ints(ids[0..1], &.{1});
+        const rest = try sc.ints(ids[1..n], &.{ci(n - 1)});
+        const y = try attnOutRows(&sc, &m, &b, 0, &.{ first, rest });
+        try t.expectEqual(1, calls);
+        try dsv41.evalAll(&.{y});
+        try t.expectEqual(n, dim(y, 0));
+        try t.expectEqualSlices(i32, ids[0..n], mlx.mlx_array_data_int32(y).?[0..n]);
     }
 }
 

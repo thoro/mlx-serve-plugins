@@ -425,6 +425,22 @@ fn checkWoA(m: *const dsv41.Dsv41Model) !void {
         try dsv41.evalAll(&.{got});
         for (lone[0..n], 0..) |y, i| try expectRow("wo_a", got, n, i, y);
     }
+
+    // The few-row path separates the merge from wo_a. Include a single request
+    // with a different split count between two longer runs.
+    parts[5].splits = 1;
+    inline for (.{ "acc", "m", "l" }) |field|
+        @field(parts[5], field) = try sc.slice(@field(parts[5], field), 2, 0, 1);
+    var runs: [16]A = undefined;
+    const merged = try batch.mergeHeads(&sc, m, 0, &at, &parts, &runs);
+    try testing.expectEqual(3, merged.len);
+    const heads = try sc.concat(merged, 0);
+    for (parts, at, &lone) |p, pos, *o| {
+        const meta = try sc.ints(&.{ @intCast(pos), 1, 0, 8, 24, 0 }, &.{6});
+        o.* = try dsv41.attnMergeOn(&sc, m, m.attn_merge_kernel, &m.layers[0], .{ p.acc, p.m, p.l }, p.splits, meta, inv);
+    }
+    try dsv41.evalAll(&(lone ++ [_]A{heads}));
+    for (lone, 0..) |y, i| try expectRow("inverse RoPE", heads, lone.len, i, y);
 }
 
 fn checkQmvTwin(m: *const dsv41.Dsv41Model) !void {

@@ -22,7 +22,7 @@ requests makes the same three kinds of exchange one request's step makes, each c
 an Engram layer, one gather for the logits. The host's `--max-concurrent` sets how many requests are live; past 32 a step
 runs as several.
 
-Plain steps of 2–16 requests use B3's compiled attention input and query projections over all rows.
+Plain steps of 2–16 requests use B3's compiled attention input, query projections and attention output over all rows.
 Each request reads and updates its own state. The two ranks must agree on verified IDs and logits, and a repeat
 of the same batch must be bit-exact. Changing the batch shape can change rounding, as in mlx-serve #727.
 For the 16-user comparison, repeat B3 and the plugin with the same requests in the same order. Check that each
