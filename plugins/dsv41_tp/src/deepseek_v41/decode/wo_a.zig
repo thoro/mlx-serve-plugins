@@ -9,7 +9,6 @@
 
 const std = @import("std");
 const mlx = @import("mlx_serve").mlx;
-const device = @import("mlx_serve").mlx_device;
 const kernelSource = @import("../../kernel_text.zig").source;
 const mxfp8_qmv = @import("mlx_serve").blocks.qmm.mxfp8_qmv;
 const dsv41 = @import("../deepseek_v41.zig");
@@ -24,12 +23,24 @@ pub const HEADER = mxfp8_qmv.HEADER ++ kernelSource("plugins/deepseek_v41/kernel
 pub const INS = [_][*:0]const u8{ "pacc", "pm", "pl", "sink", "meta", "periods", "w", "scales", "counter" };
 pub const OUTS = [_][*:0]const u8{ "out", "parts" };
 
-pub fn build() !mlx.mlx_fast_metal_kernel {
-    return dsv41.buildKernel("dsv41tp_dec_wo_a", &INS, &OUTS, SOURCE, HEADER);
+pub const Positions = enum { consecutive, independent };
+
+/// Keep the arm choice tied to the way this kernel reads positions.
+pub const Kernel = struct {
+    handle: mlx.mlx_fast_metal_kernel,
+    positions: Positions,
+
+    pub fn deinit(k: Kernel) void {
+        _ = mlx.mlx_fast_metal_kernel_free(k.handle);
+    }
+};
+
+pub fn build() !Kernel {
+    return .{ .handle = try dsv41.buildKernel("dsv41tp_dec_wo_a", &INS, &OUTS, SOURCE, HEADER), .positions = .consecutive };
 }
 
-/// The most rows `buildRows`' launches take: past them the matrix units' arm sums in another order than a lone row's.
-pub const lone_rows = nax_rows - 1;
+/// Eight independent heads use 16 KiB of threadgroup memory. Keep them in f32 on the lone row's vector arm.
+pub const lone_rows = 8;
 
 /// `SOURCE` over rows that each have a position of their own: `meta` holds one a row, not the first row's. Up to
 /// `lone_rows` of them each get the words of their own one-row launch.
@@ -39,8 +50,8 @@ const ROWS_SOURCE = dsv41.patched(
     "float(meta[m]);\n      const float t0 = pos * (1.0f / periods[p]), ",
 );
 
-pub fn buildRows() !mlx.mlx_fast_metal_kernel {
-    return dsv41.buildKernel("dsv41tp_dec_wo_a_rows", &INS, &OUTS, ROWS_SOURCE, HEADER);
+pub fn buildRows() !Kernel {
+    return .{ .handle = try dsv41.buildKernel("dsv41tp_dec_wo_a_rows", &INS, &OUTS, ROWS_SOURCE, HEADER), .positions = .independent };
 }
 
 /// The head's width: 32 lanes of 16 channels.
@@ -55,7 +66,7 @@ fn ci(v: usize) c_int {
 }
 
 /// Simdgroups of a threadgroup and the weight rows each streams: a threadgroup owns NSG * NR outputs. The matrix units
-/// take 32 rows a simdgroup, from `nax_rows` activation rows on (below, the vector units' one pass over the weights is
+/// take 32 rows a simdgroup, from `nax_rows` consecutive rows on (below, the vector units' one pass over the weights is
 /// the cheaper); they exist on M5 and newer.
 const NSG = 8;
 const NR = 8;
@@ -64,15 +75,11 @@ const NAX_NR = 32;
 const nax_rows = 4;
 
 /// How one launch deals its outputs: `nsg` simdgroups a threadgroup and `np` weight passes of `nsg * NR` outputs each on
-/// the vector units' arm (1 to 3 rows), the head merged once for all of them. Every deal gives the same words (a row and
+/// the vector units' arm, the head merged once for all of them. Every deal gives the same words (a row and
 /// head's partial is the same sums; the heads are added in head order).
 pub const Deal = struct { nsg: u8 = NSG, np: u8 = 1 };
 /// A lone step's deal, taken where it cuts the outputs.
 const lone: Deal = .{ .nsg = 8, .np = 4 };
-
-fn useNax(rows: c_int) bool {
-    return rows >= nax_rows;
-}
 
 /// One dispatch from the shapes: the grid, the threadgroup, the outputs and the template ints; null where the kernel
 /// declines (rows past a verify block, a head that is not 512 wide, tiles that do not cut the outputs).
@@ -88,13 +95,15 @@ pub const Plan = struct {
     pub const Int = struct { name: [*:0]const u8, v: c_int };
 };
 
-pub fn plan(rows: c_int, heads: c_int, splits: c_int, dim: c_int, groups: c_int, out_rank: c_int, rd: usize, nax: bool, deal: Deal) ?Plan {
+pub fn plan(rows: c_int, heads: c_int, splits: c_int, dim: c_int, groups: c_int, out_rank: c_int, rd: usize, positions: Positions, deal: Deal) ?Plan {
+    const cap: c_int = if (positions == .independent) lone_rows else decode.max_rows;
+    const nax = positions == .consecutive and rows >= nax_rows;
     const nsg: c_int = if (nax) NAX_NSG else deal.nsg;
     const nr: c_int = if (nax) NAX_NR else NR;
     const np: c_int = if (nax) 1 else deal.np;
     const nt = nsg * nr * np;
     if (nsg < 1 or nsg > 32 or np < 1) return null;
-    if (rows < 1 or rows > decode.max_rows or splits < 1 or splits > 8 or dim != HD or groups < 1 or @mod(heads, groups) != 0) return null;
+    if (rows < 1 or rows > cap or splits < 1 or splits > 8 or dim != HD or groups < 1 or @mod(heads, groups) != 0) return null;
     if (out_rank < nt or @mod(out_rank, nt) != 0 or groups * @divExact(out_rank, nt) > counter_words) return null;
     const tg = nsg * 32;
     return .{
@@ -121,13 +130,14 @@ pub fn plan(rows: c_int, heads: c_int, splits: c_int, dim: c_int, groups: c_int,
 /// Each launch counts in a zeroed array of its own. The kernel writes it, but MLX takes it for an input and orders launches
 /// by their outputs only, so two launches on one counter can run at once, each counting the other's threadgroups and adding
 /// its partial sums before all are there.
-pub fn launch(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, rd: usize, odt: mlx.mlx_dtype, ins: [8]A, deal: Deal) !?A {
+pub fn launch(sc: *Scope, kern: Kernel, rd: usize, odt: mlx.mlx_dtype, ins: [8]A, deal: Deal) !?A {
     const ps = mlx.getShape(ins[0]);
     const ws = mlx.getShape(ins[6]);
     if (ps.len != 4 or ws.len != 3) return null;
     const dts = [_]mlx.mlx_dtype{ .float32, .float32, .float32, .float32, .int32, .float32, .uint32, .uint8 };
     for (ins, dts) |x, dt| if (mlx.mlx_array_dtype(x) != dt) return null;
-    const p = plan(ps[0], ps[1], ps[2], ps[3], ws[0], ws[1], rd, useNax(ps[0]), deal) orelse return null;
+    const p = plan(ps[0], ps[1], ps[2], ps[3], ws[0], ws[1], rd, kern.positions, deal) orelse return null;
+    if (kern.positions == .independent and mlx.mlx_array_size(ins[4]) != ps[0]) return null;
     if (mlx.mlx_array_size(ins[3]) != ps[1] or mlx.mlx_array_size(ins[5]) != rd / 2 or ws[2] * 4 != p.ints[5].v * ps[3]) return null;
     const c = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(c);
@@ -144,7 +154,7 @@ pub fn launch(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, rd: usize, odt: mlx.m
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, c, sc.s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern.handle, iv, c, sc.s));
     var o = mlx.mlx_array_new();
     return try sc.res(mlx.mlx_vector_array_get(&o, ov, 0), &o);
 }
@@ -152,10 +162,27 @@ pub fn launch(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, rd: usize, odt: mlx.m
 /// The layer's `attnOutRoped` input from the splits: `oa` [R, 8192] in the model's activation dtype, what wo_b reads.
 /// Null (the old path runs) off the GPU, where wo_a is not the release's 8-bit mxfp8 of group 32, or past the rows,
 /// splits or head width `plan` declines.
-pub fn apply(sc: *Scope, m: *const dsv41.Dsv41Model, ly: *const dsv41.Layer, kern: mlx.mlx_fast_metal_kernel, inv: A, meta: A, pacc: A, pm: A, pl: A) !?A {
+pub fn apply(sc: *Scope, m: *const dsv41.Dsv41Model, ly: *const dsv41.Layer, kern: Kernel, inv: A, meta: A, pacc: A, pm: A, pl: A) !?A {
     const wo = &ly.wo_a;
     if (wo.s.ctx == null or wo.qp.mode != .mxfp8 or wo.qp.bits != 8 or wo.qp.group_size != 32) return null;
     const ins: [8]A = .{ pacc, pm, pl, ly.sink, meta, inv, wo.w, wo.s };
     if (try launch(sc, kern, m.cfg.dsv4_rope_head_dim, m.act, ins, lone)) |y| return y;
     return launch(sc, kern, m.cfg.dsv4_rope_head_dim, m.act, ins, .{});
+}
+
+test "wo_a: up to eight independent rows use the lone row's vector plan" {
+    const t = std.testing;
+    try t.expectEqual(8, lone_rows);
+    for (1..9) |n| {
+        const p = plan(ci(n), 16, 8, 512, 2, 256, 64, .independent, lone) orelse return error.DeclinedRows;
+        try t.expectEqual(ci(n), p.out[0]);
+        try t.expectEqual(ci(n), p.parts[1]);
+        try t.expectEqual(0, p.ints[10].v); // NAX
+        try t.expectEqual(4, p.ints[11].v); // NP
+        const old = plan(ci(n), 16, 8, 512, 2, 256, 64, .consecutive, lone);
+        if (n <= decode.max_rows) {
+            try t.expectEqual(@as(c_int, @intFromBool(n >= 4)), old.?.ints[10].v);
+        } else try t.expect(old == null);
+    }
+    try t.expect(plan(9, 16, 8, 512, 2, 256, 64, .independent, lone) == null);
 }

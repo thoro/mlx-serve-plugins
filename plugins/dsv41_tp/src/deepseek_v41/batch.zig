@@ -38,7 +38,7 @@ const launch_rows = @min(dsv41.tp_moe_cap, gtwin.max_rows, dkern.qmv_twin.max_ro
 /// What a step over several requests launches that one request's step does not.
 pub const Kernels = struct {
     /// `dkern.wo_a` with a position a row.
-    wo_a: ?mlx.mlx_fast_metal_kernel = null,
+    wo_a: ?dkern.wo_a.Kernel = null,
     /// MLX's one-row mxfp8 product over several rows; null where this GPU's words are not MLX's (`twinAgrees`).
     twin: ?dkern.qmv_twin.Twin = null,
     /// `DSV41TP_PROFILE` on rank 0, for steps over several requests; null: no clock, no wait.
@@ -62,7 +62,7 @@ pub const Kernels = struct {
     }
 
     pub fn deinit(k: *Kernels) void {
-        if (k.wo_a) |x| _ = mlx.mlx_fast_metal_kernel_free(x);
+        if (k.wo_a) |x| x.deinit();
         if (k.twin) |*t| t.deinit();
         k.* = .{};
     }
@@ -441,24 +441,35 @@ fn joinedOut(sc: *Scope, m: *const Model, b: *const Step, li: usize, rows: []con
     for (states, b.at, rows, reads, parts[0..states.len]) |st, n, rw, rd, *p|
         p.* = try dsv41.tailPartials(sc, m, ka, rw.q, st.layers[li].win, rd.fresh, rd.comp, rd.topk, n, dsv41.attnScale(m)) orelse return null;
     try b.lap(.attn, parts[0..states.len]);
+    const oa = try joinedWoA(sc, m, li, kw, b.at, parts[0..states.len]) orelse return null;
+    return try rowWords(sc, m, &ly.wo_b, oa);
+}
+
+fn woAEnd(parts: []const dkern.attn.Partials, lo: usize) usize {
+    var hi = lo + 1;
+    while (hi < parts.len and hi - lo < dkern.wo_a.lone_rows and parts[hi].splits == parts[lo].splits) hi += 1;
+    return hi;
+}
+
+/// Merge adjacent requests with the same split count. Each has its own inverse RoPE position.
+pub fn joinedWoA(sc: *Scope, m: *const Model, li: usize, kw: dkern.wo_a.Kernel, at: []const usize, parts: []const dkern.attn.Partials) !?A {
     var oas: [max_states]A = undefined;
     var n: usize = 0;
     var lo: usize = 0;
-    while (lo < states.len) : (n += 1) {
-        var hi = lo + 1;
-        while (hi < states.len and hi - lo < dkern.wo_a.lone_rows and parts[hi].splits == parts[lo].splits) hi += 1;
+    while (lo < parts.len) : (n += 1) {
+        const hi = woAEnd(parts, lo);
         var pos: [dkern.wo_a.lone_rows]i32 = undefined;
-        for (b.at[lo..hi], pos[0 .. hi - lo]) |at, *p| p.* = @intCast(at);
+        for (at[lo..hi], pos[0 .. hi - lo]) |a, *p| p.* = @intCast(a);
         var joined: [3]A = undefined;
         inline for (.{ "acc", "m", "l" }, &joined) |f, *j| {
             var xs: [dkern.wo_a.lone_rows]A = undefined;
             for (parts[lo..hi], xs[0 .. hi - lo]) |p, *o| o.* = @field(p, f);
             j.* = try sc.concat(xs[0 .. hi - lo], 0);
         }
-        oas[n] = try dkern.wo_a.apply(sc, m, ly, kw, dsv41.ropeFor(m, li).inv, try sc.ints(pos[0 .. hi - lo], &.{ci(hi - lo)}), joined[0], joined[1], joined[2]) orelse return null;
+        oas[n] = try dkern.wo_a.apply(sc, m, &m.layers[li], kw, dsv41.ropeFor(m, li).inv, try sc.ints(pos[0 .. hi - lo], &.{ci(hi - lo)}), joined[0], joined[1], joined[2]) orelse return null;
         lo = hi;
     }
-    return try rowWords(sc, m, &ly.wo_b, try sc.concat(oas[0..n], 0));
+    return try sc.concat(oas[0..n], 0);
 }
 
 /// `fusedAttention` where the fused kernels decline: each request's row through the one-row step's compiled stretches.
@@ -505,6 +516,20 @@ pub fn ffnIn(sc: *Scope, m: *const Model, li: usize, x: A, ao: A, sa: *const Spl
         o.* = try sc.concat(xs[0..i], 0);
     }
     return out;
+}
+
+test "dsv41_tp batch: wo_a takes eight rows at a time and stops at a change of splits" {
+    var parts: [16]dkern.attn.Partials = undefined;
+    for (&parts) |*p| p.splits = 2;
+    for ([_]usize{ 2, 3, 8, 9, 16 }) |n| {
+        const hi = woAEnd(parts[0..n], 0);
+        try std.testing.expectEqual(@min(n, 8), hi);
+        if (hi < n) try std.testing.expectEqual(n, woAEnd(parts[0..n], hi));
+    }
+    parts[5].splits = 1;
+    try std.testing.expectEqual(5, woAEnd(&parts, 0));
+    try std.testing.expectEqual(6, woAEnd(&parts, 5));
+    try std.testing.expectEqual(14, woAEnd(&parts, 6));
 }
 
 test "dsv41_tp batch: ffn_pre calls the region once through 16 rows, twice beyond" {

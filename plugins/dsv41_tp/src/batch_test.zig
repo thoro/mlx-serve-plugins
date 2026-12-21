@@ -9,6 +9,7 @@ const mlx = kit.mlx;
 const device = kit.mlx_device;
 const dsv41 = @import("deepseek_v41/deepseek_v41.zig");
 const batch = @import("deepseek_v41/batch.zig");
+const attn = @import("deepseek_v41/decode/attn.zig");
 const wo_a = @import("deepseek_v41/decode/wo_a.zig");
 const testing = std.testing;
 
@@ -310,6 +311,35 @@ fn checkFfnPre(m: *const dsv41.Dsv41Model) !void {
     }
 }
 
+fn checkWoA(m: *const dsv41.Dsv41Model) !void {
+    var sc = dsv41.Scope.init(gpa, m.s);
+    defer sc.deinit();
+    var rnd: std.Random.DefaultPrng = .init(11);
+    const h: c_int = @intCast(m.cfg.num_attention_heads);
+    const inv = dsv41.ropeFor(m, 0).inv;
+    var at: [16]usize = undefined;
+    var parts: [16]attn.Partials = undefined;
+    var lone: [16]A = undefined;
+    for (&at, &parts, &lone, 0..) |*pos, *p, *y, i| {
+        pos.* = (997 * i + 41) % 4096;
+        p.* = .{
+            .acc = try randomArray(&sc, rnd.random(), &.{ 1, h, 3, 512 }, .float32),
+            .m = try randomArray(&sc, rnd.random(), &.{ 1, h, 3 }, .float32),
+            .l = try sc.ones(&.{ 1, h, 3 }, .float32),
+            .splits = 3,
+        };
+        const meta = try sc.ints(&.{ @intCast(pos.*), 1, 0, 8, 24, 0 }, &.{6});
+        y.* = try wo_a.apply(&sc, m, &m.layers[0], m.dec.wo_a.?, inv, meta, p.acc, p.m, p.l) orelse return error.LoneWoADeclined;
+        try dsv41.evalAll(lone[i .. i + 1]);
+    }
+    // Include odd runs past three, where the vector loop takes a final unpaired row.
+    for (2..17) |n| {
+        const got = try batch.joinedWoA(&sc, m, 0, m.batch.wo_a.?, at[0..n], parts[0..n]) orelse return error.BatchWoADeclined;
+        try dsv41.evalAll(&.{got});
+        for (lone[0..n], 0..) |y, i| try expectRow("wo_a", got, n, i, y);
+    }
+}
+
 pub fn run(comptime P: type, comptime pack: anytype, rank: u32) !void {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     var rig: Rig(P) = undefined;
@@ -317,6 +347,7 @@ pub fn run(comptime P: type, comptime pack: anytype, rank: u32) !void {
     defer rig.close();
     if (comptime pack == @import("deepseek_v4/fixture.zig").v41ReleaseFiles) {
         try checkFfnPre(rig.m.mdl);
+        try checkWoA(rig.m.mdl);
     }
     try rig.overlaps();
     try rig.runAlone();

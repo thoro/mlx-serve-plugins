@@ -657,7 +657,7 @@ pub const Dec = struct {
     topk: ?dkern.topk.Kernels = null,
     wq_b: ?mlx.mlx_fast_metal_kernel = null,
     attn: ?mlx.mlx_fast_metal_kernel = null,
-    wo_a: ?mlx.mlx_fast_metal_kernel = null,
+    wo_a: ?dkern.wo_a.Kernel = null,
     ffn_in: ?dkern.ffn_in.Kernels = null,
     moe_fp4: ?dkern.moe_fp4.Kernels = null,
     /// `FFN_PRE_SOURCE`.
@@ -680,7 +680,8 @@ pub const Dec = struct {
         if (d.topk) |*k| k.deinit();
         if (d.moe_fp4) |k| k.deinit();
         if (d.ffn_in) |k| dkern.ffn_in.free(k);
-        inline for (.{ d.wq_b, d.attn, d.wo_a, d.ffn_pre, d.attn_fresh, d.route_one_barrier }) |k| if (k) |kern| {
+        if (d.wo_a) |k| k.deinit();
+        inline for (.{ d.wq_b, d.attn, d.ffn_pre, d.attn_fresh, d.route_one_barrier }) |k| if (k) |kern| {
             _ = mlx.mlx_fast_metal_kernel_free(kern);
         };
         d.* = .{};
