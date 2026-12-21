@@ -2225,8 +2225,6 @@ pub const Verify = struct {
     pend: []A,
     /// The rows' main rows (`dspark.commitMain`), `[rows, targets * dim]`.
     main: A = none,
-    /// The whole pass belongs to this slot, so the drafter can commit its prefix together.
-    solo: bool = false,
 
     fn deinit(v: *Verify, gpa: std.mem.Allocator) void {
         for (v.pend) |x| if (x.ctx != null) {
@@ -2328,11 +2326,13 @@ pub const State = struct {
         if (keep == 0 or v.main.ctx == null) return;
         var sc = Scope.init(self.gpa, m.s);
         defer sc.deinit();
-        if (v.solo and keep > 1) {
-            const prefix = if (keep == v.rows) v.main else try sc.slice(v.main, 0, 0, keep);
-            try dspark.commitPrefix(&sc, m, self, prefix, v.n0);
+        // The verify buffer is already sliced by slot, so every retained
+        // prefix is consecutive even when the trunk served a whole group.
+        const prefix = if (keep == v.rows) v.main else try sc.slice(v.main, 0, 0, keep);
+        if (keep == 1) {
+            try dspark.commitMain(&sc, m, self, prefix, v.n0);
         } else {
-            for (0..keep) |k| try dspark.commitMain(&sc, m, self, try sc.slice(v.main, 0, k, k + 1), v.n0 + k);
+            try dspark.commitPrefix(&sc, m, self, prefix, v.n0);
         }
         try self.evalDrafter();
     }

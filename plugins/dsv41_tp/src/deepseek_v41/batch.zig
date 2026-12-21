@@ -388,7 +388,7 @@ pub fn verify(m: *Model, gpa: std.mem.Allocator, blocks: []const Block, results:
         if (st.verify != null) return error.Dsv41BatchState;
         const pend = try st.gpa.alloc(A, m.n_layers * rows * 2);
         @memset(pend, none);
-        st.verify = .{ .n0 = st.n, .rows = rows, .pend = pend, .solo = blocks.len == 1 };
+        st.verify = .{ .n0 = st.n, .rows = rows, .pend = pend };
         @memset(states[n..][0..rows], st);
         @memcpy(ids[n..][0..rows], block.ids);
         n += rows;

@@ -128,7 +128,7 @@ pub fn commitMain(sc: *Scope, m: *Model, st: *State, main: A, p0: usize) !void {
     return commitRows(sc, m, st, main, p0, false);
 }
 
-/// One solo verify's accepted prefix. Both projections use one-row reductions even when
+/// One slot's accepted prefix. Both projections use one-row reductions even when
 /// several tokens share a launch. The window kernel rotates row k at position p0 + k.
 pub fn commitPrefix(sc: *Scope, m: *Model, st: *State, main: A, p0: usize) !void {
     return commitRows(sc, m, st, main, p0, true);
