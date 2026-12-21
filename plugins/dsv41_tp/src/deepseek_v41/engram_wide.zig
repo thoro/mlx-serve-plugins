@@ -58,8 +58,8 @@ fn check(gpa: std.mem.Allocator, n: c_int, k: c_int) !void {
     var twin = try qmv.Twin.build();
     defer twin.deinit();
     const l = try weights(&sc, n, k);
-    const x = try inputs(&sc, 96, k);
-    for ([_]usize{ 33, 48, 64, 80, 96 }) |rows| {
+    const x = try inputs(&sc, 128, k);
+    for ([_]usize{ 33, 48, 64, 80, 96, 128 }) |rows| {
         const h = try sc.slice(x, 0, 0, rows);
         const want = try sc.keep(try twin.linear(sc.s, h, l.w, l.s) orelse return error.TwinDeclined);
         const got = try project(&sc, &l, h) orelse return error.WideDeclined;
@@ -81,11 +81,11 @@ pub fn microBenchmark() !void {
     var twin = try qmv.Twin.build();
     defer twin.deinit();
     const l = try weights(&sc, n, k);
-    const x = try inputs(&sc, 96, k);
+    const x = try inputs(&sc, 128, k);
     try dsv41.evalAll(&.{ l.w, l.s, x });
     const now = @import("trace.zig").now;
     const reps = 4;
-    for ([_]usize{ 32, 48, 64, 80, 96 }) |rows| {
+    for ([_]usize{ 32, 48, 64, 65, 80, 96, 112, 128 }) |rows| {
         const h = try sc.slice(x, 0, 0, rows);
         try dsv41.evalAll(&.{h});
         var samples: [2][15]i64 = undefined;

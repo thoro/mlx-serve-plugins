@@ -281,7 +281,7 @@ pub fn microBenchmark() !void {
     try dsv41.evalAll(&.{ bank, scales, shared, ss, x, down.w, down.s, down.sw, down.ss });
     var prng: std.Random.DefaultPrng = .init(41);
     const rnd = prng.random();
-    for ([_]struct { usize, ?usize }{ .{ 32, null }, .{ 64, null }, .{ 64, 80 }, .{ 128, null }, .{ 128, 80 } }) |c| {
+    for ([_]struct { usize, ?usize }{ .{ 32, null }, .{ 64, null }, .{ 64, 80 }, .{ 80, null }, .{ 80, 80 }, .{ 96, null }, .{ 96, 80 }, .{ 128, null }, .{ 128, 80 } }) |c| {
         const rows, const keep = c;
         const g: fp4.Up = .{ .rows = rows, .k = k, .n = n, .topk = topk, .experts = experts, .w = bank, .s = scales, .sw = shared, .ss = ss };
         var routes: [max_rows][topk]u32 = undefined;
