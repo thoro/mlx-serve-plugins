@@ -11,8 +11,19 @@ two ranks, on a GPU without matrix units (before Apple M5), and where a rank's E
 rank. The last two refuse on both Macs before either reads a weight.
 
 The plugin serves text. Live requests decode together and can draft together with the model's DSpark stages.
-Images, prefix caching, ablation, steering and streamed experts are unsupported. Each turn reads its whole prompt
-again while the other requests wait.
+Images, ablation, steering and streamed experts are unsupported.
+
+## RAM prefix cache
+
+A host that mirrors the plugin cache hooks across tensor ranks can reuse a previous prompt through its
+penultimate token. The last token runs again to produce fresh logits. A longer prompt can resume at the
+same saved boundary and save a new one. Both ranks must hold matching snapshots. A mismatch restarts
+the request cold.
+
+Each rank retains its own windows, compressed rows, index keys, unfinished pooling rows, Engram history
+and DSpark windows. The host owns the snapshots and budgets their resident bytes. The plugin supports
+whole boundaries in RAM only. Shorter cuts, incomplete prefill chunks and disk import or export are
+unsupported. Prefix caching uses the existing weight and compute precision for the loaded model.
 
 ## Weight precision and speed
 
@@ -35,7 +46,7 @@ only after a byte comparison against the loaded shard's one-row products.
 ## Batched decode
 
 Each request has a decode state of its own (window, compressed rows, index keys, open pool, token history, the prompt's
-read-ahead), named by the host's slot id, made by the request's first forward and freed by `release_slot`. A step over N
+read-ahead), named by the host's slot id, created by a prompt or restore and freed by `release_slot`. A step over N
 requests makes the same three kinds of exchange one request's step makes, each carrying N rows: two sums a layer, one gather
 an Engram layer, one gather for the logits. The host's `--max-concurrent` sets how many requests are live; past 32 a step
 runs as several.

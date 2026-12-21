@@ -353,6 +353,8 @@ pub fn cpuGroups(comptime P: type) !void {
         mdl.vocab = 8;
         mdl.tp = .{ .rank = @intCast(r), .size = 2 };
         mdl.n_layers = 0;
+        mdl.span = dsv41.SPAN;
+        mdl.ced_split = null;
         mdl.batch = .{};
         // Only rank zero waits. The same collectives must converge on both ranks.
         if (r == 0) mdl.batch.trace = .{};
@@ -481,6 +483,7 @@ pub fn cpuGroups(comptime P: type) !void {
     const mask = try sc.keep(mlx.mlx_array_new_data(&blocked, &.{8}, 1, .bool_));
     try greedyGroups(P, &pair, mask);
     try groupEdges(P, &models[0], mask);
+    try checkPrefixes(P, &pair);
 }
 
 /// The trunk repeats the current token unless the mask forces 3. Check both shards, staggered
@@ -740,4 +743,60 @@ pub fn groups(comptime P: type, comptime pack: anytype) !void {
         try a.compare(b);
         try testing.expectEqualDeep(a.states, b.states);
     }
+}
+
+/// Match the two ranks' complete logits and each rank's own state digest after
+/// the final row, both for the first prompt and after extending its saved boundary.
+fn checkPrefixes(comptime P: type, pair: *Pair(P)) !void {
+    const Program = struct {
+        logits: [2][4]A = @splat(@splat(.{ .ctx = null })),
+        states: [2][4]u64 = undefined,
+
+        fn run(p: *@This(), rank: usize, m: *P.Model) !void {
+            const h = P.table.cache.aux.?;
+            var tokens: [29]u32 = undefined;
+            for (&tokens, 0..) |*id, i| id.* = @intCast((3 * i + 1) % 8);
+            var first: abi.Handle = null;
+            defer h.free(m, first);
+            var second: abi.Handle = null;
+            defer h.free(m, second);
+            // The first open group ends at 23. The extended prompt closes it and ends at 28.
+            for ([_]usize{ 24, 24, 29, 29 }, [_]usize{ 0, 23, 23, 28 }, 0..) |len, pos, k| {
+                const slot: u32 = @intCast(100 + k);
+                defer P.table.release_slot.?(m, slot);
+                if (pos != 0) try testing.expect(h.restore_at(m, slot, if (k == 3) second else first, pos).isOk());
+                try testing.expect(h.begin_prompt(m, slot, .of(tokens[0..len]), .{}, pos, k % 2 == 0).isOk());
+                const out = &p.logits[rank][k];
+                if (out.ctx != null) _ = mlx.mlx_array_free(out.*);
+                out.* = try P.forward(m, slot, tokens[pos..len], pos, .last_row, null);
+                try mlx.check(mlx.mlx_array_eval(out.*));
+                p.states[rank][k] = try digest(m.mdl, m.slots.get(slot).?);
+                if (k % 2 == 0) {
+                    const snap = if (k == 0) &first else &second;
+                    try testing.expect(h.snapshot(m, slot, snap).isOk() and snap.* != null);
+                    var info: abi.AuxSnapshotInfo = .{};
+                    try testing.expect(h.describe(m, snap.*, &info).isOk());
+                    try testing.expectEqualSlices(u32, tokens[0 .. len - 1], info.ids.slice());
+                }
+            }
+        }
+    };
+    var p: Program = .{};
+    defer for (p.logits) |row| for (row) |o| if (o.ctx != null) {
+        _ = mlx.mlx_array_free(o);
+    };
+    try pair.settle(&p);
+    for (p.logits[0], p.logits[1]) |a, b| try testing.expect(try same(a, b));
+    for (p.logits, p.states) |logits, states| for ([_]usize{ 0, 2 }) |i| {
+        try testing.expect(try same(logits[i], logits[i + 1]));
+        try testing.expectEqual(states[i], states[i + 1]);
+    };
+}
+
+pub fn prefixes(comptime P: type, comptime pack: anytype) !void {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    var pair: Pair(P) = undefined;
+    try pair.open(pack, true);
+    defer pair.close();
+    try checkPrefixes(P, &pair);
 }

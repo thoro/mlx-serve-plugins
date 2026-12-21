@@ -12,6 +12,7 @@ const device = kit.mlx_device;
 const dsv41 = @import("src/deepseek_v41/deepseek_v41.zig");
 const engram = @import("src/deepseek_v41/engram.zig");
 const batch = @import("src/deepseek_v41/batch.zig");
+const prefix_cache = @import("src/deepseek_v41/prefix.zig");
 const dspark = @import("src/deepseek_v41/dspark.zig");
 const trace = @import("src/deepseek_v41/trace.zig");
 const round = @import("src/deepseek_v41/round.zig");
@@ -39,7 +40,7 @@ pub const table = abi.ModelTable{
     .unload = &unload,
     .forward = &forward,
     .release_slot = &releaseSlot,
-    .cache = &.{ .layout = &layout, .state_bytes = &stateBytes },
+    .cache = &.{ .layout = &layout, .state_bytes = &stateBytes, .aux = &prefix_cache.Hooks(Model).table },
     .weights = &.{ .keep_key = &keepNone, .resident_bytes = &residentBytes },
     .spec = if (config.host_drafts) &.{ .native_drafter = &native_drafter } else null,
     .dist = &.{ .plan = &distPlan, .serve = &distServe, .supports_tensor = &supportsTensor, .supports_pipeline = &noPipeline },
@@ -54,8 +55,8 @@ const Model = struct {
     weights: kit.weights.resident.Weights,
     mdl: *dsv41.Dsv41Model,
     s: mlx.mlx_stream,
-    /// Each live request's decode state, by the slot id the host names it with on both ranks: made by its first forward
-    /// (position 0), freed by `releaseSlot`.
+    /// Each live request's decode state, keyed by the same slot id on both ranks.
+    /// A prompt or a restore creates it and `releaseSlot` frees it.
     slots: std.AutoHashMapUnmanaged(u32, *dsv41.State) = .empty,
     /// Split verifies awaiting rank zero's counts, in the order it sent them. A solo verify uses entry zero.
     open: [round.max_slots]Round = undefined,
@@ -68,7 +69,7 @@ const Model = struct {
     }
 
     /// `slot`'s state, fresh: a forward at position 0 starts its request over.
-    fn start(m: *Model, slot: u32) !*dsv41.State {
+    pub fn start(m: *Model, slot: u32) !*dsv41.State {
         m.drop(slot);
         const st = try gpa.create(dsv41.State);
         errdefer gpa.destroy(st);
@@ -79,12 +80,12 @@ const Model = struct {
     }
 
     /// `slot`'s state where it holds exactly the `pos` tokens before a forward there, all committed; null for any other.
-    fn at(m: *const Model, slot: u32, pos: usize) ?*dsv41.State {
+    pub fn at(m: *const Model, slot: u32, pos: usize) ?*dsv41.State {
         const st = m.slots.get(slot) orelse return null;
         return if (st.n == pos and st.verify == null) st else null;
     }
 
-    fn drop(m: *Model, slot: u32) void {
+    pub fn drop(m: *Model, slot: u32) void {
         const e = m.slots.fetchRemove(slot) orelse return;
         if (e.value.verify != null) m.discard();
         e.value.deinit();
@@ -627,7 +628,7 @@ fn closeRounds(m: *Model, rounds: []const Round, accepted: []const u32, outs: []
 }
 
 /// The settings every cut of a prompt and of a batch follows from, checked at load: equal builds cut alike.
-const plan_word: u32 = @truncate(std.hash.Wyhash.hash(0, version ++ std.fmt.comptimePrint(" grouped-grid=2 chunk={d} step={d} greedy_group={d}", .{ dsv41.prompt_chunk, batch.max_states, round.max_slots })));
+const plan_word: u32 = @truncate(std.hash.Wyhash.hash(0, version ++ std.fmt.comptimePrint(" grouped-grid=2 prefix=1 chunk={d} step={d} greedy_group={d}", .{ dsv41.prompt_chunk, batch.max_states, round.max_slots })));
 
 /// A prompt's first forward, before anything is built: both ranks' rows, logits mode and ids gathered and compared. The
 /// host hands both ranks the same forward and nothing else tells a rank what the other runs, so a difference fails the
@@ -644,18 +645,22 @@ fn checkRanksAgree(ids: []const u32, want: abi.Logits) !void {
 /// as a step of its own.
 fn run(m: *Model, slot: u32, ids: []const u32, pos: usize, want: abi.Logits, progress: ?*u64) !A {
     const mdl = m.mdl;
-    const st = if (pos == 0) try m.start(slot) else m.at(slot, pos) orelse return error.Dsv41TpPosition;
+    const st = m.at(slot, pos) orelse if (pos == 0) try m.start(slot) else return error.Dsv41TpPosition;
+    const pending = st.prefix.prompt;
+    if (pending.len != 0 and (pos >= pending.len or !std.mem.eql(u32, pending[pos..], ids)))
+        return error.Dsv41TpPromptMismatch;
     var at: usize = 0;
-    if (pos == 0 and want != .all_rows) {
-        try dsv41.armPrompt(mdl, st, ids);
+    if ((pos == 0 or pending.len != 0) and want != .all_rows) {
+        try dsv41.armPrompt(mdl, st, if (pending.len != 0) pending else ids);
         const prefix = ids.len - 1;
         while (at < prefix) {
-            const end = dsv41.chunkEnd(mdl, at, prefix);
+            const end = dsv41.chunkEnd(mdl, pos + at, pos + prefix) - pos;
             try dsv41.extendPrompt(mdl, gpa, st, ids[at..end], ids.len - end);
             at = end;
             if (progress) |p| @atomicStore(u64, p, at, .monotonic);
         }
-    }
+        try st.prefix.finish(m, m.s, st);
+    } else if (pending.len != 0) st.prefix.deinit();
     const logits = try (if (want == .all_rows) dsv41.extendAll(mdl, gpa, st, ids) else dsv41.extendLast(mdl, gpa, st, ids[at..]));
     if (progress) |p| @atomicStore(u64, p, ids.len, .monotonic);
     return handOut(m, logits, want);
@@ -690,7 +695,7 @@ fn stateBytes(mp: *anyopaque) callconv(.c) u64 {
     const m: *Model = @ptrCast(@alignCast(mp));
     var bytes: u64 = 0;
     var it = m.slots.valueIterator();
-    while (it.next()) |st| bytes += dsv41.stateBytes(st.*);
+    while (it.next()) |st| bytes += @sizeOf(dsv41.State) + dsv41.stateBytes(st.*);
     return bytes;
 }
 
@@ -1148,4 +1153,146 @@ test {
     _ = @import("src/deepseek_v41/prompt/hc_tiles.zig");
     _ = @import("src/deepseek_v41/prompt/dense_tiles.zig");
     _ = @import("src/deepseek_v41/prompt/woa_bands.zig");
+}
+
+test "dsv41_tp prefix: module-owned text cache is available to the tensor host" {
+    const hooks = table.cache.aux orelse return error.MissingPrefixCache;
+    var p: abi.Parsed = .{};
+    try parsedFixture(&p);
+    defer config.freeParsed(&p);
+    var mdl: dsv41.Dsv41Model = undefined;
+    var m = bareModel(&mdl, config.of(&p));
+    defer _ = mlx.mlx_stream_free(m.s);
+    try testing.expect(p.caps.prefix_cache and hooks.enabled(&m));
+    var peak: u64 = 123;
+    try testing.expectEqual(Verdict.Code.unsupported, hooks.import_plan(&m, .{}, &peak).code);
+}
+
+fn prefixTestStep(m: *Model, st: *dsv41.State, id: u32) !void {
+    const n = st.n;
+    try draft_test.step(m.mdl, st, n, id);
+    var sc = dsv41.Scope.init(gpa, m.s);
+    defer sc.deinit();
+    for (st.ds, 0..) |*r, k| {
+        const value = try sc.f(@floatFromInt(id * 3 + k));
+        try r.write(try sc.broadcast(value, &.{ 1, @intCast(r.width) }), n, m.s);
+    }
+}
+
+test "dsv41_tp prefix: both pool parities survive wrap, row growth, donor release and repeated restores" {
+    const h = table.cache.aux.?;
+    var p: abi.Parsed = .{};
+    try parsedFixture(&p);
+    defer config.freeParsed(&p);
+    var mdl: dsv41.Dsv41Model = undefined;
+    var m = bareModel(&mdl, config.of(&p));
+    defer _ = mlx.mlx_stream_free(m.s);
+    var stages: [2]dsv41.Layer = undefined;
+    mdl.dspark = .{ .stages = &stages, .targets = &.{}, .block = 3, .heads = undefined };
+    defer m.slots.deinit(gpa);
+    var tokens: [154]u32 = undefined;
+    for (&tokens, 0..) |*v, i| v.* = @intCast((i * 13 + 5) % 97);
+    for ([_]usize{ 61, 62 }) |n| {
+        const prompt = tokens[0 .. n + 1];
+        try testing.expect(h.begin_prompt(&m, 1, .of(prompt), .{}, 0, true).isOk());
+        const st = m.at(1, 0).?;
+        for (tokens[0..n]) |id| try prefixTestStep(&m, st, id);
+        st.calib.observe(0.9, false);
+        st.copies.observe(17, 7, 4);
+        const calib = st.calib;
+        const copies = st.copies;
+        const expected = try draft_test.digest(&mdl, st);
+        try st.prefix.finish(&m, m.s, st);
+        for (tokens[n..]) |id| try prefixTestStep(&m, st, id);
+        const grown = try draft_test.digest(&mdl, st);
+        const held = stateBytes(&m);
+        var snap: abi.Handle = null;
+        try testing.expect(h.snapshot(&m, 1, &snap).isOk() and snap != null);
+        defer h.free(&m, snap);
+        const bill = h.bytes(&m, snap);
+        try testing.expect(bill > @sizeOf(dsv41.State));
+        try testing.expectEqual(held - bill, stateBytes(&m));
+        var again: abi.Handle = snap;
+        try testing.expect(h.snapshot(&m, 1, &again).isOk() and again == null);
+        releaseSlot(&m, 1);
+        try testing.expectEqual(0, stateBytes(&m));
+
+        var info: abi.AuxSnapshotInfo = .{};
+        try testing.expect(h.describe(&m, snap, &info).isOk());
+        try testing.expectEqual(n, info.n);
+        try testing.expectEqualSlices(u32, tokens[0..n], info.ids.slice());
+        var key: u64 = 0;
+        try testing.expect(h.prefix_key(&m, .of(tokens[0..n]), .{}, &key).isOk());
+        try testing.expectEqual(key, info.prefix_key);
+        var sliced: abi.Handle = snap;
+        try testing.expectEqual(Verdict.Code.unsupported, h.slice(&m, snap, n - 1, &sliced).code);
+        try testing.expect(sliced == null);
+        try testing.expect(h.slice(&m, snap, n, &sliced).isOk());
+        defer h.free(&m, sliced);
+        try testing.expectEqual(bill, h.bytes(&m, sliced));
+        for ([_]abi.Handle{ snap, sliced, snap }, 2..) |source, k| {
+            const slot: u32 = @intCast(k);
+            try testing.expect(h.restore_at(&m, slot, source, n).isOk());
+            const restored = m.at(slot, n).?;
+            try testing.expectEqualDeep(calib, restored.calib);
+            try testing.expectEqualDeep(copies, restored.copies);
+            try testing.expectEqual(expected, try draft_test.digest(&mdl, restored));
+            try testing.expect(h.begin_prompt(&m, slot, .of(prompt), .{}, n, false).isOk());
+            for (tokens[n..]) |id| try prefixTestStep(&m, restored, id);
+            try testing.expectEqual(grown, try draft_test.digest(&mdl, restored));
+            releaseSlot(&m, slot);
+        }
+    }
+}
+
+test "dsv41_tp prefix: validate before replacing a live slot, advance a matching boundary and clear cold retries" {
+    const h = table.cache.aux.?;
+    var p: abi.Parsed = .{};
+    try parsedFixture(&p);
+    defer config.freeParsed(&p);
+    var mdl: dsv41.Dsv41Model = undefined;
+    var m = bareModel(&mdl, config.of(&p));
+    defer _ = mlx.mlx_stream_free(m.s);
+    defer m.slots.deinit(gpa);
+    defer for ([_]u32{ 1, 2, 3 }) |slot| releaseSlot(&m, slot);
+    const ids = [_]u32{ 1, 2, 3, 4, 5, 6, 7 };
+    const st = try m.start(1);
+    for (ids[0..3]) |id| try prefixTestStep(&m, st, id);
+    // The host can arm at the current position, as at decode-end.
+    try testing.expect(h.begin_prompt(&m, 1, .of(ids[0..4]), .{}, 3, true).isOk());
+    var snap: abi.Handle = null;
+    try testing.expect(h.snapshot(&m, 1, &snap).isOk() and snap != null);
+    defer h.free(&m, snap);
+    const other = try m.start(2);
+    try prefixTestStep(&m, other, 11);
+    try testing.expect(!h.restore_at(&m, 2, snap, 2).isOk());
+    try testing.expect(m.at(2, 1) == other);
+    var foreign = m;
+    try testing.expect(!h.restore_at(&foreign, 2, snap, 3).isOk());
+    try testing.expect(h.restore_at(&m, 2, snap, 3).isOk());
+    try testing.expect(!h.begin_prompt(&m, 2, .of(&.{ 2, 2, 3, 4 }), .{}, 3, true).isOk());
+    try testing.expect(!h.begin_prompt(&m, 2, .of(&ids), .{}, 1, true).isOk());
+    try testing.expect(h.begin_prompt(&m, 2, .of(&ids), .{}, 3, true).isOk());
+    const extended = m.at(2, 3).?;
+    try testing.expectEqualSlices(u32, &ids, extended.prefix.prompt);
+    for (ids[3..6]) |id| try prefixTestStep(&m, extended, id);
+    try extended.prefix.finish(&m, m.s, extended);
+    try testing.expect(h.handoff(&m, 2, 3).isOk());
+    try testing.expect(m.at(2, 6) == null and m.at(3, 6) == extended);
+    var next: abi.Handle = null;
+    try testing.expect(h.snapshot(&m, 3, &next).isOk() and next != null);
+    defer h.free(&m, next);
+    var info: abi.AuxSnapshotInfo = .{};
+    try testing.expect(h.describe(&m, next, &info).isOk());
+    try testing.expectEqualSlices(u32, ids[0..6], info.ids.slice());
+    try testing.expect(h.restore_at(&m, 2, next, 6).isOk());
+    try testing.expect(h.begin_prompt(&m, 2, .of(&ids), .{}, 0, false).isOk());
+    try testing.expect(!m.slots.contains(2));
+    try testing.expect(h.begin_prompt(&m, 2, .of(&ids), .{}, 0, true).isOk());
+    var incomplete: abi.Handle = snap;
+    try testing.expect(h.snapshot(&m, 2, &incomplete).isOk() and incomplete == null);
+}
+
+test "dsv41_tp prefix: real Engram and DSpark ranks replay exact and extended boundaries" {
+    try pair_test.prefixes(Driven, fixture.v41EngramDsparkFiles);
 }

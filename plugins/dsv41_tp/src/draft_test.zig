@@ -78,7 +78,7 @@ pub fn rewinds(mdl: *dsv41.Dsv41Model) !void {
 }
 
 /// Token `id` at position `n`: what a one-row step moves in each layer, with rows made from the id.
-fn step(mdl: *dsv41.Dsv41Model, st: *dsv41.State, n: usize, id: usize) !void {
+pub fn step(mdl: *dsv41.Dsv41Model, st: *dsv41.State, n: usize, id: usize) !void {
     var sc = dsv41.Scope.init(gpa, mdl.s);
     defer sc.deinit();
     for (st.layers, 0..) |*ls, li| {

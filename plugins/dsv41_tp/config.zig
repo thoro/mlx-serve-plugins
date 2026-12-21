@@ -47,8 +47,8 @@ pub fn draftsAllowed(settings_json: []const u8) bool {
 
 /// The copied V4.1 parse, then what a pair serves: text, each request's prompt whole in one forward (the plugin cuts it),
 /// the live requests' decode tokens as one step (`tensor_batched`, each with a state of its own), and grouped draft
-/// rounds where the host runs them (`host_drafts`). No prefix cache, images, ablation or steering, none of which the generic
-/// tensor worker mirrors: the host refuses or skips each by these.
+/// rounds where the host runs them (`host_drafts`). A host that mirrors auxiliary cache calls across ranks can
+/// restore an entire text boundary. Images, ablation and steering stay disabled.
 pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.Str, span: ?*const abi.LayerSpan, stub: bool, out: *abi.Parsed) callconv(.c) abi.Verdict {
     const v = v41.parse(dir, config_json, settings_json, span, stub, out);
     if (!v.isOk()) return v;
@@ -64,7 +64,7 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
     out.caps.slot_state = true;
     out.caps.batches_decode = true;
     out.caps.tensor_batched = true;
-    out.caps.prefix_cache = false;
+    out.caps.prefix_cache = true;
     out.caps.images = false;
     out.caps.ablation = false;
     out.caps.glp = false;
@@ -121,11 +121,11 @@ test "dsv41_tp: the caps ask the host for batched text decode and for nothing a 
     // What the host's `tensorSlots` reads (src/engines/mlx/cluster/distributed.zig): without any one of these it serves one
     // request at a time.
     try testing.expect(c.tensor_batched and c.batches_decode and c.owns_decode_state and c.slot_state and !c.streamed_weights);
-    // The engine's drafters, the prefix cache, ablation and grouped prompts are refused or skipped by the host where these
+    // The engine's drafters, ablation and grouped prompts are refused or skipped by the host where these
     // are off.
     try testing.expect(!c.verify_truncates and !c.spec_rollback and !c.spec_tree and !c.drafter and !c.dflash_capture);
     try testing.expect(!drafts(&p));
-    try testing.expect(!c.prefix_cache and !c.ablation and !c.glp and !c.lora and !c.images and !c.batches_prefill);
+    try testing.expect(c.prefix_cache and !c.ablation and !c.glp and !c.lora and !c.images and !c.batches_prefill);
 }
 
 test "dsv41_tp: a pack with DSpark stages drafts where the host runs both ranks' rounds and its settings leave it on" {

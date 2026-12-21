@@ -2274,8 +2274,10 @@ pub const State = struct {
     calib: rounds.Calibration = .{ .head = true },
     copies: rounds.CopyStats = .{},
     verify: ?Verify = null,
+    prefix: @import("prefix.zig").Capture = .{},
 
     pub fn deinit(self: *State) void {
+        self.prefix.deinit();
         self.disarm();
         if (self.verify) |*v| v.deinit(self.gpa);
         self.stopDrafting();
@@ -2353,8 +2355,12 @@ fn arrayBytes(a: A) u64 {
 /// The decode state's resident bytes: every layer's window ring, compressed and indexer rows (their
 /// capacity, as allocated) and open pooling group, and the drafter's windows. It lives outside the KVCache.
 pub fn stateBytes(st: *const State) u64 {
-    var bytes: u64 = 0;
+    var bytes: u64 = st.hist.capacity * @sizeOf(u32) + st.layers.len * @sizeOf(LState) + st.ds.len * @sizeOf(Ring);
+    bytes += st.prefix.bytes();
+    if (st.armed) |a| bytes += a.prompt.len * @sizeOf(u32);
     for (st.layers) |*l| {
+        bytes += arrayBytes(l.idx8.ke);
+        for (l.idx8.qe[0..l.idx8.n_qe]) |q| bytes += arrayBytes(q);
         bytes += arrayBytes(l.win.buf) + arrayBytes(l.pend_kv) + arrayBytes(l.pend_gate);
         if (l.comp) |r| bytes += arrayBytes(r.buf);
         if (l.idx_k) |r| bytes += arrayBytes(r.buf);
@@ -7064,14 +7070,13 @@ pub fn appendLayerState(gpa: std.mem.Allocator, ev: *std.ArrayList(A), ls: *cons
     if (ls.pend_gate.ctx != null) try ev.append(gpa, ls.pend_gate);
 }
 
-/// A fresh prompt of the fresh state `st`: each chunk reads the next one's Engram rows ahead (`engramPrefetch`), and the
-/// first chunk's read starts before its forward is built. Nothing crosses: both ranks derive the same widths from the same
-/// ids.
+/// Each chunk reads the next one's Engram rows ahead. Only a fresh prompt reads from zero.
+/// A restored prompt starts with the restored history at `st.n` and uses absolute positions.
 pub fn armPrompt(m: *Dsv41Model, st: *State, prompt: []const u32) !void {
     st.disarm();
     if (prompt.len <= region_rows) return;
     st.armed = .{ .prompt = try st.gpa.dupe(u32, prompt) };
-    m.readFirstEngram(st, chunkEnd(m, 0, prompt.len - 1));
+    if (st.n == 0) m.readFirstEngram(st, chunkEnd(m, 0, prompt.len - 1));
 }
 
 /// Every row's logits.
