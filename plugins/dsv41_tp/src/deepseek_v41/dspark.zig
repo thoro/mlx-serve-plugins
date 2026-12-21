@@ -251,7 +251,9 @@ fn stage(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si: us
     pre.* = pf.sp.pre;
     try waitStage(timer, sc.a, .ffn_pre, pf);
     const routes = try dsv41.route(sc, m, ly, pf.h);
-    const experts = try dsv41.moePartial(sc, m, ly, pf.h, routes.idx, routes.wts);
+    const act = if (states.len == 1) m.batch.draft_act else null;
+    const fused = if (act) |*a| try a.partial(sc, ly, pf.h, routes.idx, routes.wts) else null;
+    const experts = fused orelse try dsv41.moePartial(sc, m, ly, pf.h, routes.idx, routes.wts);
     try waitStage(timer, sc.a, .experts, experts);
     const mixed = try dsv41.tpSum(sc, m, experts);
     try waitStage(timer, sc.a, .moe_sum, mixed);
