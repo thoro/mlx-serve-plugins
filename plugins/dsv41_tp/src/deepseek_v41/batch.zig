@@ -490,7 +490,8 @@ fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u
 fn headRows(sc: *Scope, m: *const Model, b: *const Step) !A {
     // A wide verify can join its proposals. For plain steps above 16 slots,
     // MLX may choose a different reduction, breaking their exact solo logits.
-    const together = b.slots > 1 and b.slots <= round.max_slots;
+    const together = (b.slots > 1 and b.slots <= round.max_slots) or
+        (b.slots == 1 and m.batch.fast and b.states.len > 1);
     const dense = b.slots == 1 and b.states.len > 1 and m.batch.dense_head_twin;
     var parts: [max_rows]A = undefined;
     const rows = parts[0..b.states.len];
@@ -742,6 +743,15 @@ fn soloOut(sc: *Scope, m: *const Model, b: *const Step, li: usize, q: A, fresh: 
     const ids = if (width > 0) try sc.concat(picks[0..reads.len], 0) else none;
     const win = b.states[0].layers[li].win;
     const p = try dsv41.tailPartials(sc, m, ka, q, win, fresh, last.comp, ids, b.at[0], dsv41.attnScale(m)) orelse return null;
+    // Speed mode permits the consecutive kernel to round the merged heads
+    // to BF16 before the matrix unit projection. Its positions start at b.at[0].
+    if (m.batch.fast and reads.len >= 4) if (m.dec.wo_a) |kw| {
+        try waitStage(b.trace, sc.a, .attn, p);
+        if (try dkern.wo_a.apply(sc, m, ly, kw, ly.rope(m).inv, try sc.i(ci(b.at[0])), p.acc, p.m, p.l)) |oa| {
+            try waitStage(b.trace, sc.a, .wo_a, oa);
+            return try ly.wo_b.apply(sc, oa);
+        }
+    };
     return fusedOutput(sc, m, ly, b.at, &.{p}, b.trace);
 }
 
