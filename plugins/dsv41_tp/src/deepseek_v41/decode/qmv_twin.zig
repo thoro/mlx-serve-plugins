@@ -20,8 +20,8 @@ const mlx = @import("mlx_serve").mlx;
 
 const A = mlx.mlx_array;
 
-/// The most rows a call takes: a batched decode step's.
-pub const max_rows: usize = 16;
+/// The most rows a call takes: sixteen slots with a full verify window each.
+pub const max_rows: usize = 256;
 
 /// A launch's free axes: `nr` rows of x a threadgroup (a call's rows past them take another chunk, which reads the
 /// weight again) and `rps` output rows a simdgroup (MLX's own is 4).
@@ -38,7 +38,7 @@ pub fn valid(v: Variant) bool {
     return (v.nr == 4 or v.nr == 8 or v.nr == 16) and (v.rps == 1 or v.rps == 2 or v.rps == 4);
 }
 
-/// Four outputs a simdgroup at every width. Past eight rows the same launch has two chunks per output tile.
+/// Four outputs a simdgroup at every width. Tile each output over as many eight-row chunks as it needs.
 pub const served_variants = [_]Variant{ .{ .nr = 4, .rps = 4 }, .{ .nr = 8, .rps = 4 } };
 
 pub fn served(rows: usize) usize {
@@ -167,16 +167,16 @@ test "qmv_twin: the variant and the element type are the kernel's constants, ahe
     try t.expectEqual(@as(u8, 0), buf[h.len]);
 }
 
-test "qmv_twin: past eight rows the same kernel takes two chunks in one launch" {
+test "qmv_twin: grid covers each full and partial row tile in one launch" {
     const t = std.testing;
-    try t.expectEqual(16, max_rows);
+    try t.expectEqual(256, max_rows);
     for (1..max_rows + 1) |rows| {
         const v = served_variants[served(rows)];
         try t.expect(valid(v));
         try t.expect(v.nr * v.rps <= 32);
         try t.expectEqual(@as(u32, if (rows <= 4) 4 else 8), v.nr);
         try t.expectEqual(4, v.rps);
-        try t.expectEqual(@as(usize, if (rows <= 8) 1 else 2), v.chunks(rows));
+        try t.expectEqual(@as(usize, (rows + 7) / 8), v.chunks(rows));
     }
     try t.expect(!valid(.{ .nr = 5, .rps = 4 }));
     try t.expect(!valid(.{ .nr = 8, .rps = 3 }));

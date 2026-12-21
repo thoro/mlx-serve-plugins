@@ -694,11 +694,11 @@ fn checkQmvTwin(m: *const dsv41.Dsv41Model) !void {
     var sc = dsv41.Scope.init(gpa, m.s);
     defer sc.deinit();
     var rnd: std.Random.DefaultPrng = .init(13);
-    const x = try randomArray(&sc, rnd.random(), &.{ 16, 4 * mlx.getShape(l.w)[1] }, m.act);
-    var lone: [16]A = undefined;
+    const x = try randomArray(&sc, rnd.random(), &.{ 68, 4 * mlx.getShape(l.w)[1] }, m.act);
+    var lone: [68]A = undefined;
     for (&lone, 0..) |*y, i| y.* = try l.apply(&sc, try sc.slice(x, 0, i, i + 1));
     try dsv41.evalAll(&lone);
-    for (widths) |n| {
+    for (widths ++ [_]usize{ 17, 47, 64, 68 }) |n| {
         const got = try sc.keep(try twin.linear(sc.s, try sc.slice(x, 0, 0, n), l.w, l.s) orelse return error.QmvTwinDeclined);
         try dsv41.evalAll(&.{got});
         for (lone[0..n], 0..) |y, i| try expectRow("qmv_twin", got, n, i, y);

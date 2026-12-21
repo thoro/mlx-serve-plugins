@@ -127,6 +127,10 @@ fn isMxfp8(l: *const dsv41.Lin) bool {
 
 /// `l` over `x`, a row a request, each row the words `l.apply` gives it alone.
 fn rowWords(sc: *Scope, m: *const Model, l: *const dsv41.Lin, x: A, timer: ?*trace.Timer) !A {
+    // Put adjacent row tiles of each output in the same grid so they can share cached weights.
+    if (dim(x, 0) > launch_rows and isMxfp8(l)) {
+        if (m.batch.twin) |*t| if (try t.linear(sc.s, x, l.w, l.s)) |y| return sc.keep(y);
+    }
     var ys: [max_rows]A = undefined;
     var i: usize = 0;
     while (cut(dim(x, 0), launch_rows, i)) |r| : (i += 1) {
