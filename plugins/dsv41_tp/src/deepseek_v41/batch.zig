@@ -103,6 +103,9 @@ pub const Kernels = struct {
     wide_hc: bool = false,
     /// The experts' matrix-unit launches at `dkern.moe_nax.serves` rows; null: M9 in parts of `dsv41.tp_moe_cap`.
     moe_nax: ?dkern.moe_nax.Kernels = null,
+    /// The most rows a greedy group verifies in one round. Above one M9 pass only where the matrix-unit experts run:
+    /// every stage then drafts its whole block and `round.fit` keeps the likeliest.
+    round_rows: usize = dsv41.tp_moe_cap,
     draft_act: ?@import("draft_act.zig").Activation = null,
     markov: ?@import("markov.zig").Kernels = null,
     overlap_engram: bool = false,
@@ -163,6 +166,10 @@ pub const Kernels = struct {
             if (std.c.getenv("DSV41TP_MOE_NAX")) |v| if (std.mem.eql(u8, std.mem.span(v), "1")) {
                 if (kit.mlx_device.naxAvailable()) k.moe_nax = try dkern.moe_nax.build();
                 log.info("[dsv41_tp] DSV41TP_MOE_NAX=1 matrix-unit experts at 33 to 128 rows {s}\n", .{if (k.moe_nax != null) "on" else "off"});
+            };
+            if (k.moe_nax != null) if (std.c.getenv("DSV41TP_ROUND_ROWS")) |v| {
+                k.round_rows = round.rowLimit(std.mem.span(v), dsv41.tp_moe_cap, dkern.moe_nax.max_rows);
+                log.info("[dsv41_tp] DSV41TP_ROUND_ROWS: greedy groups verify up to {d} rows a round\n", .{k.round_rows});
             };
             if (std.c.getenv("DSV41TP_OVERLAP_ENGRAM")) |v| k.overlap_engram = std.mem.eql(u8, std.mem.span(v), "1");
             if (k.overlap_engram) log.info("[dsv41_tp] DSV41TP_OVERLAP_ENGRAM=1 submits local attention before the first Engram gather\n", .{});

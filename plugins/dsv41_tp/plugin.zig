@@ -421,7 +421,9 @@ fn openRounds(m: *Model, fs: []const abi.Forward, rounds: []Round, results: []A,
             count += 1;
         }
     }
-    const width = round.stageWidth(m.mdl.dspark.?.block, fs.len, dsv41.tp_moe_cap);
+    const limit = m.mdl.batch.round_rows;
+    const staged = m.mdl.dspark.?.block;
+    const width = if (limit > dsv41.tp_moe_cap) staged else round.stageWidth(staged, fs.len, limit);
     const timer = if (m.mdl.batch.trace) |*t| t.round.beginDraft(count, width, trace.now()) else null;
     try dspark.draft(m.mdl, gpa, states[0..count], first[0..count], drafts[0..count], width, timer);
     if (m.mdl.batch.trace) |*t| t.round.endDraft(trace.now());
@@ -436,14 +438,16 @@ fn openRounds(m: *Model, fs: []const abi.Forward, rounds: []Round, results: []A,
         }
         rows += r.block.n;
     }
-    // Long copies can push even a three-token stage past one expert pass.
+    // Long copies can push even a three-token stage past the limit.
     // Split verifies retain the full width requested by the sampling host.
-    if (greedy_mask != null and rows > dsv41.tp_moe_cap) {
+    var verified = rows;
+    if (greedy_mask != null and rows > limit) {
         var offers: [round.max_slots]round.Offer = undefined;
         for (rounds, offers[0..fs.len]) |*r, *o| {
             o.* = .from(&r.block, if (r.drafted) &r.st.calib else null, &r.st.copies);
         }
-        round.fit(offers[0..fs.len], dsv41.tp_moe_cap);
+        round.fit(offers[0..fs.len], limit);
+        verified = limit;
         for (rounds, offers[0..fs.len]) |*r, o| r.block.n = o.keep;
     }
     for (rounds, blocks[0..fs.len]) |*r, *block| {
@@ -463,7 +467,7 @@ fn openRounds(m: *Model, fs: []const abi.Forward, rounds: []Round, results: []A,
                 w.print("{x:0>8}", .{p}) catch return;
             }
         }
-        kit.log.info("[draft-audit] slots={d} rows={d} moved={d} gather_us={d} sum_us={d} prob={s}\n", .{ fs.len, rows, @intFromBool(k.moved), k.gather_us - k.winner_us, k.sum_us - k.winner_us, w.buffered() });
+        kit.log.info("[draft-audit] slots={d} rows={d} moved={d} gather_us={d} sum_us={d} prob={s} verified={d}\n", .{ fs.len, rows, @intFromBool(k.moved), k.gather_us - k.winner_us, k.sum_us - k.winner_us, w.buffered(), verified });
     }
 }
 

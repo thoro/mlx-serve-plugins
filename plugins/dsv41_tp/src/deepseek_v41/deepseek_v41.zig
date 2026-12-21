@@ -6990,7 +6990,7 @@ pub fn runRegion(sc: *Scope, m: *const Dsv41Model, li: usize, comptime kind: Reg
     const f = r.fns[@backingInt(kind)];
     // A stretch left uncompiled (`compileRegions`), or one past the rows its compiled graph serves: its body, eager,
     // sets `res` to its outputs.
-    const limit = if (kind == .attn_in and m.batch.fast) tp_moe_cap else region_rows;
+    const limit = if (kind == .attn_in and m.batch.fast) m.batch.round_rows else region_rows;
     if (f.ctx == null or dim(args[0], 0) > limit) {
         _ = mlx.mlx_vector_array_free(res);
         res = .{ .ctx = null };

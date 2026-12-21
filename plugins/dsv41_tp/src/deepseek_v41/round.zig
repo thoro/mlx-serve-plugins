@@ -17,6 +17,20 @@ pub const Block = struct {
     sure: [max_drafts]f32 = @splat(0),
 };
 
+/// `DSV41TP_ROUND_ROWS`: the most rows a greedy group verifies in one round. `most` is the widest expert call; anything
+/// else than a number from `least` to `most` keeps `least`.
+pub fn rowLimit(value: ?[]const u8, least: usize, most: usize) usize {
+    const n = std.fmt.parseInt(usize, value orelse return least, 10) catch return least;
+    return if (n >= least and n <= most) n else least;
+}
+
+test "dsv41_tp round: only a row count the expert call holds moves the limit" {
+    for ([_]?[]const u8{ null, "", "0", "63", "129", "-80", "80x" }) |v| try testing.expectEqual(64, rowLimit(v, 64, 128));
+    try testing.expectEqual(64, rowLimit("64", 64, 128));
+    try testing.expectEqual(80, rowLimit("80", 64, 128));
+    try testing.expectEqual(128, rowLimit("128", 64, 128));
+}
+
 /// Size the staged proposals so a full group can verify in one expert pass.
 /// Reserve the committed row of each slot. Copied runs can still be longer.
 pub fn stageWidth(block: usize, slots: usize, rows: usize) usize {
@@ -147,4 +161,22 @@ test "dsv41_tp round: identical copied runs share one full expert pass equally" 
     var offers: [max_slots]Offer = @splat(Offer.from(&.{ .n = max_drafts }, null, &.{}));
     fit(&offers, 64);
     for (offers) |o| try testing.expectEqual(3, o.keep);
+}
+
+test "dsv41_tp round: spare rows go to the slots whose drafts are likeliest to survive" {
+    const calib: rounds.Calibration = .{ .head = true };
+    const stats: rounds.CopyStats = .{};
+    var offers: [max_slots]Offer = undefined;
+    for (&offers, 0..) |*o, i| {
+        var b: Block = .{ .n = 5 };
+        @memset(b.sure[0..5], if (i < 8) 0.99 else 0.6);
+        o.* = .from(&b, &calib, &stats);
+    }
+    fit(&offers, 80);
+    var rows: usize = offers.len;
+    for (offers, 0..) |o, i| {
+        rows += o.keep;
+        if (i < 8) try testing.expectEqual(5, o.keep) else try testing.expect(o.keep < 5);
+    }
+    try testing.expectEqual(80, rows);
 }
