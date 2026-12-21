@@ -507,6 +507,10 @@ fn headRows(sc: *Scope, m: *const Model, b: *const Step) !A {
     // MLX may choose a different reduction, breaking their exact solo logits.
     const together = (b.slots > 1 and b.slots <= round.max_slots) or
         (b.slots == 1 and m.batch.fast and b.states.len > 1);
+    // Collapse along the hidden-copy axis once for the whole step. Each token
+    // has its own weights. A batched product can choose a different reduction.
+    if (m.batch.fast and together)
+        return dsv41.headOf(sc, m, try dsv41.hcCollapse(sc, b.sp.xs[0], b.sp.pres[0]));
     const dense = b.slots == 1 and b.states.len > 1 and m.batch.dense_head_twin;
     var parts: [max_rows]A = undefined;
     const rows = parts[0..b.states.len];
@@ -540,7 +544,7 @@ fn layer(sc: *Scope, m: *Model, b: *Step, li: usize) !void {
     try b.lap(.span_in, x);
     if (b.targets > 0) if (m.dspark.?.target(li)) |t| {
         // A wide mean preserves the token axis but may choose a different reduction tree.
-        if (m.batch.fast and b.slots > 1) {
+        if (m.batch.fast and sp.L > 1) {
             dsv41.hold(&b.main[t], try dspark.mainRow(sc, m, x));
         } else {
             var xs: [max_rows]A = undefined;
@@ -1161,7 +1165,7 @@ test "dsv41_tp batch: one head product for plain steps and wide grouped verifica
         const limit = if (verify_slots == 1) @as(usize, verify_rows) else max_states;
         for (@max(1, verify_slots)..limit + 1) |n| {
             if (verify_slots != 0) st.verify = .{ .n0 = 0, .rows = n / verify_slots, .pend = &.{} };
-            var held = [_]A{ stream, pre, none, none };
+            var held = [_]A{ try sc.slice(stream, 0, 0, n), try sc.slice(pre, 0, 0, n), none, none };
             const sp = dsv41.spansOf(&held, 1, n, n, 0);
             const b: Step = .{ .slots = if (verify_slots == 0) n else verify_slots, .states = states[0..n], .sp = &sp, .at = undefined };
             var step_sc = Scope.init(t.allocator, s);
@@ -1178,6 +1182,14 @@ test "dsv41_tp batch: one head product for plain steps and wide grouped verifica
             try t.expectEqual(n / width, products);
             try t.expectEqualSlices(c_int, &.{ ci(n), 4 }, mlx.getShape(y));
             try dsv41.evalAll(&.{y});
+            if (n > 1 and n <= 16) {
+                m.batch.fast = true;
+                defer m.batch.fast = false;
+                const z = try headRows(&step_sc, &m, &b);
+                try dsv41.evalAll(&.{z});
+                try t.expectEqualSlices(c_int, mlx.getShape(y), mlx.getShape(z));
+                try t.expectEqualSlices(f32, mlx.mlx_array_data_float32(y).?[0 .. n * 4], mlx.mlx_array_data_float32(z).?[0 .. n * 4]);
+            }
             const data = mlx.mlx_array_data_float32(y).?;
             for (0..n) |i| {
                 for (0..3) |j| try t.expectApproxEqAbs(@as(f32, @floatFromInt(8 * (j * d + i))), data[4 * i + j], 0.001);
