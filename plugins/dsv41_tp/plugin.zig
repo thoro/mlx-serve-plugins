@@ -415,8 +415,9 @@ fn openRounds(m: *Model, fs: []const abi.Forward, rounds: []Round, results: []A,
             count += 1;
         }
     }
-    const timer = if (m.mdl.batch.trace) |*t| t.round.beginDraft(count, m.mdl.dspark.?.block, trace.now()) else null;
-    try dspark.draft(m.mdl, gpa, states[0..count], first[0..count], drafts[0..count], timer);
+    const width = round.stageWidth(m.mdl.dspark.?.block, fs.len, dsv41.tp_moe_cap);
+    const timer = if (m.mdl.batch.trace) |*t| t.round.beginDraft(count, width, trace.now()) else null;
+    try dspark.draft(m.mdl, gpa, states[0..count], first[0..count], drafts[0..count], width, timer);
     if (m.mdl.batch.trace) |*t| t.round.endDraft(trace.now());
     var blocks: [round.max_slots]batch.Block = undefined;
     for (fs, rounds, blocks[0..fs.len]) |*f, *r, *block| {

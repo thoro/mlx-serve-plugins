@@ -135,10 +135,10 @@ pub fn commitMain(sc: *Scope, m: *Model, st: *State, main: A, p0: usize) !void {
 
 /// Draft the slots that need the stages together. A copied block or a one-token verify never enters
 /// this batch. The stages share projections and sums, the Markov chains share one gather per position.
-pub fn draft(m: *Model, gpa: std.mem.Allocator, states: []const *State, first: []const u32, blocks: []const *round.Block, timer: ?*trace.Timer) !void {
+pub fn draft(m: *Model, gpa: std.mem.Allocator, states: []const *State, first: []const u32, blocks: []const *round.Block, B: usize, timer: ?*trace.Timer) !void {
     const d = &m.dspark.?;
     const c = &m.cfg;
-    const B = d.block;
+    std.debug.assert(B > 0 and B <= d.block);
     const N = states.len;
     if (N == 0) return;
     var sc = Scope.init(gpa, m.s);
@@ -190,8 +190,8 @@ fn stage(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si: us
 /// Draft positions are contiguous within each slot. A launch can cross a slot boundary,
 /// but every query attends to its own committed window and its entire proposal block.
 fn attention(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si: usize, x: A, pre: A, sa: *dsv41.Split, timer: ?*trace.Timer) !A {
-    const B = m.dspark.?.block;
-    const n = states.len * B;
+    const n = dim(x, 0);
+    const B = @divExact(n, states.len);
     const few = states.len > 1 and n <= dsv41.region_rows;
     var at: [dsv41.region_rows]usize = undefined;
     var fused: [dsv41.region_rows]dsv41.FusedRows = undefined;
@@ -279,7 +279,7 @@ fn pickIds(sc: *Scope, m: *Model, h: A, first: A) !A {
     const part = &m.head_part;
     const gather = dsv41.clusterHooks().tp_gather orelse return error.DsvTpNotJoined;
     const N = dim(first, 0);
-    const B = m.dspark.?.block;
+    const B = @divExact(dim(h, 0), N);
     const shape = [_]c_int{ ci(N), ci(B), -1 };
     const logits = try sc.reshape(try sc.astype(try part.lin.apply(sc, try sc.rms(h, hd.norm, m.cfg.rms_norm_eps)), .float32), &shape);
     const hidden = try sc.reshape(try sc.astype(h, .float32), &shape);

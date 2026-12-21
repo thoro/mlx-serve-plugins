@@ -17,6 +17,21 @@ pub const Block = struct {
     sure: [max_drafts]f32 = @splat(0),
 };
 
+/// Size the staged proposals so a full group can verify in one expert pass.
+/// Reserve the committed row of each slot. Copied runs can still be longer.
+pub fn stageWidth(block: usize, slots: usize, rows: usize) usize {
+    std.debug.assert(slots != 0 and rows >= 2 * slots);
+    return @min(block, rows / slots - 1);
+}
+
+test "dsv41_tp round: leave one committed row per slot in a full expert pass" {
+    try testing.expectEqual(5, stageWidth(5, 1, 64));
+    try testing.expectEqual(5, stageWidth(5, 10, 64));
+    try testing.expectEqual(4, stageWidth(5, 11, 64));
+    try testing.expectEqual(3, stageWidth(5, 16, 64));
+    try testing.expectEqual(2, stageWidth(2, 16, 64));
+}
+
 pub fn sigmoid(x: f32) f32 {
     return 1 / (1 + @exp(-x));
 }
