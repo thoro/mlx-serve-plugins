@@ -45,6 +45,10 @@ pub fn build(b: *std.Build) void {
     nax.has_side_effects = true;
     nax.setEnvironmentVariable("DSV41TP_MOE_NAX_BENCH", "1");
     b.step("moe-nax-bench", "Compare the M9 expert launches with the matrix-unit ones on Metal").dependOn(&nax.step);
+    const engram = b.addRunArtifact(b.addTest(.{ .root_module = m, .filters = &.{"engram projection microbenchmark"} }));
+    engram.has_side_effects = true;
+    engram.setEnvironmentVariable("DSV41TP_ENGRAM_BENCH", "1");
+    b.step("engram-bench", "Compare the Engram projection's one-row twin with MLX's matrix-unit product on Metal").dependOn(&engram.step);
     const t = b.addTest(.{ .root_module = m });
     const run = b.addRunArtifact(t);
     // Never from the cache: launches that race on the GPU can pass once.

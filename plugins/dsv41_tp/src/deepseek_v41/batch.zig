@@ -17,6 +17,7 @@ const log = kit.log;
 const dsv41 = @import("deepseek_v41.zig");
 const engram = @import("engram.zig");
 const round = @import("round.zig");
+const engram_wide = @import("engram_wide.zig");
 const expert_vote = @import("expert_vote.zig");
 const dspark = @import("dspark.zig");
 const trace = @import("trace.zig");
@@ -67,36 +68,43 @@ pub const Speed = enum(i32) {
     }
 };
 
-/// What the matrix-unit experts change about a grouped round. A rank cuts and routes its rounds by it, so both must have the
-/// same: the load check compares `word`.
+/// What changes a wide round's cuts, routes or shared rounding. Both ranks must have the same: the load check compares `word`.
 pub const Group = struct {
     nax: bool = false,
     rows: usize = dsv41.tp_moe_cap,
     /// The picks a row keeps under the expert vote; 0: no vote.
     vote: usize = 0,
+    /// The Engram projection on the matrix units (engram_wide.zig).
+    engram: bool = false,
 
-    fn parse(nax: ?[]const u8, rows: ?[]const u8, vote: ?[]const u8) Group {
-        if (!std.mem.eql(u8, nax orelse "", "1")) return .{};
-        return .{ .nax = true, .rows = round.rowLimit(rows, dsv41.tp_moe_cap, dkern.moe_nax.max_rows), .vote = expert_vote.setting(vote) };
+    /// The row limit and the vote need the matrix-unit experts.
+    fn parse(nax: ?[]const u8, rows: ?[]const u8, vote: ?[]const u8, engram_on: ?[]const u8) Group {
+        var g: Group = .{ .engram = std.mem.eql(u8, engram_on orelse "", "1") };
+        if (!std.mem.eql(u8, nax orelse "", "1")) return g;
+        g.nax = true;
+        g.rows = round.rowLimit(rows, dsv41.tp_moe_cap, dkern.moe_nax.max_rows);
+        g.vote = expert_vote.setting(vote);
+        return g;
     }
 
     pub fn requested() Group {
         if (Speed.requested() != .fast) return .{};
-        var v: [3]?[]const u8 = undefined;
-        for (&v, [_][*:0]const u8{ "DSV41TP_MOE_NAX", "DSV41TP_ROUND_ROWS", "DSV41TP_EXPERT_VOTE" }) |*o, name| o.* = if (std.c.getenv(name)) |s| std.mem.span(s) else null;
-        return parse(v[0], v[1], v[2]);
+        var v: [4]?[]const u8 = undefined;
+        for (&v, [_][*:0]const u8{ "DSV41TP_MOE_NAX", "DSV41TP_ROUND_ROWS", "DSV41TP_EXPERT_VOTE", "DSV41TP_ENGRAM_WIDE" }) |*o, name| o.* = if (std.c.getenv(name)) |s| std.mem.span(s) else null;
+        return parse(v[0], v[1], v[2], v[3]);
     }
 
     pub fn word(g: Group) i32 {
-        return @intCast(@intFromBool(g.nax) + 2 * g.rows + 1024 * g.vote);
+        return @intCast(@intFromBool(g.nax) + 2 * g.rows + 1024 * g.vote + 8192 * @as(usize, @intFromBool(g.engram)));
     }
 };
 
-test "group settings: nothing without the matrix-unit experts, and every difference shows in the word" {
-    try std.testing.expectEqual(Group{}, Group.parse(null, "80", "3"));
-    try std.testing.expectEqual(Group{}, Group.parse("0", "80", "3"));
-    try std.testing.expectEqual(Group{ .nax = true, .rows = 80, .vote = 3 }, Group.parse("1", "80", "3"));
-    const all = [_]Group{ .{}, .parse("1", null, null), .parse("1", "80", null), .parse("1", "128", null), .parse("1", "80", "2"), .parse("1", "80", "3") };
+test "group settings: no row limit or vote without the matrix-unit experts, and every difference shows in the word" {
+    try std.testing.expectEqual(Group{}, Group.parse(null, "80", "3", null));
+    try std.testing.expectEqual(Group{}, Group.parse("0", "80", "3", "0"));
+    try std.testing.expectEqual(Group{ .engram = true }, Group.parse(null, "80", "3", "1"));
+    try std.testing.expectEqual(Group{ .nax = true, .rows = 80, .vote = 3 }, Group.parse("1", "80", "3", null));
+    const all = [_]Group{ .{}, .{ .engram = true }, .parse("1", null, null, null), .parse("1", "80", null, null), .parse("1", "128", null, null), .parse("1", "80", "2", null), .parse("1", "80", "3", null), .parse("1", "128", "5", null), .parse("1", "80", "3", "1") };
     for (all, 0..) |a, i| for (all[0..i]) |b| try std.testing.expect(a.word() != b.word());
 }
 
@@ -143,6 +151,8 @@ pub const Kernels = struct {
     /// Lossy (expert_vote.zig): the second route of a grouped round, and the picks a row always keeps.
     vote: ?mlx.mlx_fast_metal_kernel = null,
     vote_best: usize = 0,
+    /// The Engram projection of 33 and more rows on the matrix units.
+    engram_wide: bool = false,
     draft_act: ?@import("draft_act.zig").Activation = null,
     markov: ?@import("markov.zig").Kernels = null,
     overlap_engram: bool = false,
@@ -201,6 +211,8 @@ pub const Kernels = struct {
                 if (k.wide_hc) log.info("[dsv41_tp] DSV41TP_WIDE_HC=1 expands once before FFN mixes at 17 to 128 rows\n", .{});
             }
             const group: Group = .requested();
+            k.engram_wide = group.engram and kit.mlx_device.naxAvailable();
+            if (group.engram) log.info("[dsv41_tp] DSV41TP_ENGRAM_WIDE=1 matrix-unit Engram projection from 33 rows {s}\n", .{if (k.engram_wide) "on" else "off"});
             if (group.nax) {
                 if (kit.mlx_device.naxAvailable()) k.moe_nax = try dkern.moe_nax.build();
                 log.info("[dsv41_tp] DSV41TP_MOE_NAX=1 matrix-unit experts at 33 to 128 rows {s}\n", .{if (k.moe_nax != null) "on" else "off"});
@@ -760,7 +772,9 @@ fn expertRows(sc: *Scope, m: *const Model, ly: *const dsv41.Layer, h: *const [3]
 fn engramIn(sc: *Scope, m: *const Model, sp: *const dsv41.Spans, li: usize, timer: ?*trace.Timer) !A {
     for (m.engrams, 0..) |*e, ek| if (e.layer == li) {
         const rows = try sc.reshape(try dsv41.prefetchedEngram(sc, sp, e, ek, 0), &.{ ci(sp.L), -1 });
-        return dsv41.engramGate(sc, m, e.qk, sp.xs[0], try rowWords(sc, m, &e.wkv, try sc.astype(rows, m.act), timer));
+        const x = try sc.astype(rows, m.act);
+        const wide = if (m.batch.engram_wide) try engram_wide.project(sc, &e.wkv, x) else null;
+        return dsv41.engramGate(sc, m, e.qk, sp.xs[0], wide orelse try rowWords(sc, m, &e.wkv, x, timer));
     };
     return sp.xs[0];
 }

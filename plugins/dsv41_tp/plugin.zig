@@ -210,7 +210,7 @@ fn agreeToLoad(rank: u32, mine: Readiness, drafts: bool, out: *Verdict) !?usize 
             return null;
         }
         if (peer[4] != row[4]) {
-            out.* = Verdict.refuse(.unsupported, "dsv41_tp: DSV41TP_MOE_NAX, DSV41TP_ROUND_ROWS and DSV41TP_EXPERT_VOTE must match on both Macs");
+            out.* = Verdict.refuse(.unsupported, "dsv41_tp: DSV41TP_MOE_NAX, DSV41TP_ROUND_ROWS, DSV41TP_EXPERT_VOTE and DSV41TP_ENGRAM_WIDE must match on both Macs");
             return null;
         }
         const r = std.enums.fromInt(Readiness, peer[check_words - 1]) orelse return error.Dsv41TpLoadCheck;
@@ -1003,6 +1003,14 @@ test "dsv41_tp group: both ranks repeat verified IDs, logits and rewinds with En
     try pair_test.groups(Driven, fixture.v41EngramDsparkFiles);
 }
 
+test "engram projection microbenchmark" {
+    const flag = std.c.getenv("DSV41TP_ENGRAM_BENCH") orelse return error.SkipZigTest;
+    if (!std.mem.eql(u8, std.mem.span(flag), "1")) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.virtualGpu()) return error.NeedsMetal;
+    try @import("src/deepseek_v41/engram_wide.zig").microBenchmark();
+}
+
 test "m9 routed activation microbenchmark" {
     const flag = std.c.getenv("DSV41TP_MOE_BENCH") orelse return error.SkipZigTest;
     if (!std.mem.eql(u8, std.mem.span(flag), "1")) return error.SkipZigTest;
@@ -1195,6 +1203,7 @@ test {
     _ = @import("src/deepseek_v41/decode/qmv_twin.zig");
     _ = @import("src/deepseek_v41/decode/moe_nax.zig");
     _ = @import("src/deepseek_v41/expert_vote.zig");
+    _ = @import("src/deepseek_v41/engram_wide.zig");
     _ = @import("src/deepseek_v41/prompt/seq_split.zig");
     _ = @import("src/deepseek_v41/prompt/chunk_plan.zig");
     _ = @import("src/wide_tail.zig");

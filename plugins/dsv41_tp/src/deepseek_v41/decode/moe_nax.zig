@@ -195,11 +195,11 @@ fn pick(rnd: std.Random, w: *const [experts]f64, held: []const u32) u32 {
     }
 }
 
-const Diff = struct { worst: f64, equal: f64, control: f64 };
+pub const Diff = struct { worst: f64, equal: f64, control: f64 };
 
 /// The largest relative RMS difference of any slot, the share of equal words, and what the check says of a slot
 /// compared with the one after it.
-fn compare(sc: *dsv41.Scope, a: A, b: A, slots: usize, n: usize) !Diff {
+pub fn compare(sc: *dsv41.Scope, a: A, b: A, slots: usize, n: usize) !Diff {
     const fa = try sc.astype(a, .float32);
     const fb = try sc.astype(b, .float32);
     try dsv41.evalAll(&.{ fa, fb });
@@ -353,7 +353,7 @@ fn bits(sc: *dsv41.Scope, shape: []const c_int, seed: u64) !A {
 }
 
 /// e8m0 bytes 118 to 121, so a scale read from the wrong place shows.
-fn scaleBytes(sc: *dsv41.Scope, shape: []const c_int, seed: u64) !A {
+pub fn scaleBytes(sc: *dsv41.Scope, shape: []const c_int, seed: u64) !A {
     var key = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(key);
     try mlx.check(mlx.mlx_random_key(&key, seed));
@@ -419,7 +419,7 @@ test "moe nax: both launches match M9 to rounding, with full and partly filled t
     }
 }
 
-fn maskBits(sc: *dsv41.Scope, shape: []const c_int, seed: u64, mask: A) !A {
+pub fn maskBits(sc: *dsv41.Scope, shape: []const c_int, seed: u64, mask: A) !A {
     var o = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(o);
     try mlx.check(mlx.mlx_bitwise_and(&o, try bits(sc, shape, seed), mask, sc.s));
