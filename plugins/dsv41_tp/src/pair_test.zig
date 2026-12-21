@@ -165,8 +165,7 @@ fn Pair(comptime P: type) type {
     };
 }
 
-/// Both ranks run one program through the plugin's own `forward` and `together`. Their logits must be the same words, and a
-/// batched step's row the words its request got alone.
+/// Both ranks must agree byte for byte. Across batch shapes only near-ties may flip.
 pub fn run(comptime P: type, comptime pack: anytype) !void {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     var pair: Pair(P) = undefined;
@@ -202,15 +201,11 @@ pub fn run(comptime P: type, comptime pack: anytype) !void {
     };
     try pair.settle(Program{ .prompt = &prompt, .logits = &logits });
     for (logits[0], logits[1]) |a, b| try testing.expect(try same(a, b));
-    for ([_]usize{ 4, 5 }, [_]usize{ 7, 8 }, [_]c_int{ 0, 1 }) |alone, batched, at| {
-        const width = mlx.getShape(logits[0][alone])[1];
-        var row = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(row);
-        try mlx.check(mlx.mlx_slice(&row, logits[0][batched], &[_]c_int{ at, 0 }, 2, &[_]c_int{ at + 1, width }, 2, &[_]c_int{ 1, 1 }, 2, mlx.gpuStream()));
-        var own = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(own);
-        try mlx.check(mlx.mlx_contiguous(&own, row, false, mlx.gpuStream()));
-        try testing.expect(try same(logits[0][alone], own));
+    for ([_]usize{ 4, 5 }, [_]usize{ 7, 8 }, [_]usize{ 0, 1 }) |alone, batched, at| {
+        const width: usize = @intCast(mlx.getShape(logits[0][alone])[1]);
+        const mine = mlx.mlx_array_data_float32(logits[0][alone]).?[0..width];
+        const rows = mlx.mlx_array_data_float32(logits[0][batched]).?;
+        try @import("batch_test.zig").expectRounding(mine, rows[at * width ..][0..width]);
     }
 }
 
@@ -474,4 +469,81 @@ fn groupEdges(comptime P: type, m: *P.Model) !void {
         try testing.expectEqual(1, st.n);
         try testing.expectEqualSlices(u32, &.{4}, st.hist.items);
     };
+}
+
+/// Two rounds with real stages and Engram. The slot order changes after a partial accept, a
+/// complete rejection and a full accept. The second round reads the histories and windows left
+/// by the first. Compare every verified row on both ranks and each rank's state on a replay.
+pub fn groups(comptime P: type, comptime pack: anytype) !void {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    var pair: Pair(P) = undefined;
+    try pair.open(pack, true);
+    defer pair.close();
+    const Trace = struct {
+        rounds: [2][3]abi.Round = undefined,
+        logits: [2][3]A = @splat(@splat(.{ .ctx = null })),
+        states: [2][3]u64 = undefined,
+
+        fn clear(self: *@This()) void {
+            for (&self.logits) |*xs| for (xs) |*x| dsv41.hold(x, .{ .ctx = null });
+        }
+
+        fn compare(a: *const @This(), b: *const @This()) !void {
+            try testing.expectEqualDeep(a.rounds, b.rounds);
+            for (a.logits, b.logits) |xs, ys| for (xs, ys) |x, y| try testing.expect(try same(x, y));
+        }
+    };
+    const Program = struct {
+        traces: [2]Trace = @splat(.{}),
+
+        fn run(p: *@This(), rank: usize, m: *P.Model) !void {
+            const trace = &p.traces[rank];
+            trace.clear();
+            const prompt = [_]u32{ 3, 5, 7, 23, 11, 41, 5, 9, 8, 2, 3 };
+            const slots = [_]u32{ 91, 4, 17 };
+            var pos = [_]u32{ 5, 11, 8 };
+            for (slots, pos) |slot, n| _ = mlx.mlx_array_free(try P.forward(m, slot, prompt[0..n], 0, .last_row, null));
+            for (0..2) |t| {
+                const order = if (t == 0) [3]usize{ 0, 1, 2 } else [3]usize{ 2, 0, 1 };
+                const keep = [_]u32{ 1, 0, 2 };
+                var ordered: [3]u32 = undefined;
+                var fs: [3]abi.Forward = undefined;
+                var outs: [3]abi.ForwardOut = @splat(.{});
+                for (order, 0..) |i, k| {
+                    ordered[k] = slots[i];
+                    fs[k] = .{
+                        .mode = .verify,
+                        .rows = 1,
+                        .slots = .of(slots[i..][0..1]),
+                        .tokens = .of(prompt[t * 3 + i ..][0..1]),
+                        .positions = .of(pos[i..][0..1]),
+                        .accept_cap = 2,
+                        .settles_round = true,
+                    };
+                }
+                try testing.expect(P.drafter.verify_group.?(m, &fs, &outs, 3).isOk());
+                for (outs, 0..) |o, k| {
+                    trace.logits[t][k] = .{ .ctx = o.logits.ctx };
+                    trace.rounds[t][k] = o.round;
+                }
+                try dsv41.evalAll(&trace.logits[t]);
+                try testing.expect(P.drafter.finish_group.?(m, &ordered, &keep, &outs, 3).isOk());
+                for (order, 0..) |i, k| {
+                    pos[i] += 1 + keep[k];
+                    try testing.expectEqual(pos[i], outs[k].round.position);
+                    trace.states[t][k] = try digest(m.mdl, m.slots.get(slots[i]).?);
+                }
+            }
+        }
+    };
+    var runs: [2]Program = @splat(.{});
+    defer for (&runs) |*p| for (&p.traces) |*tr| tr.clear();
+    for (&runs) |*p| {
+        try pair.settle(p);
+        try p.traces[0].compare(&p.traces[1]);
+    }
+    for (&runs[0].traces, &runs[1].traces) |*a, *b| {
+        try a.compare(b);
+        try testing.expectEqualDeep(a.states, b.states);
+    }
 }

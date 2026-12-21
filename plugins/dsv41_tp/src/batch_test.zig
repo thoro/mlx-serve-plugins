@@ -1,6 +1,7 @@
-//! Batched decode against each request alone, through the plugin's own table: a request's logits must be the same bytes
-//! whoever shares its steps. One rank runs here. The other rank's part of a collective is made from this rank's own, element
-//! by element, so a request's sums depend on its own row alone, as they do on a pair; `pair_test.zig` runs both ranks.
+//! The reference on the pair is B3 with the same 16 requests. Repeats of one batch and the two
+//! ranks must match bit for bit. Different batch shapes may round apart (#727). Here a fixed token
+//! stream keeps prefixes aligned, so a change of winner must be a near-tie at every such row.
+//! This fixture supplies the other rank's part element by element. pair_test.zig runs both ranks.
 
 const std = @import("std");
 const kit = @import("mlx_serve");
@@ -13,6 +14,27 @@ const testing = std.testing;
 
 const A = mlx.mlx_array;
 const gpa = std.heap.c_allocator;
+
+/// The host's tests/test_batched_equivalence.sh limit in nats. Compare the chosen
+/// alternative to the reference winner, even if some *other* candidate is a near-tie.
+pub fn expectRounding(reference: []const f32, got: []const f32) !void {
+    try testing.expectEqual(reference.len, got.len);
+    var best: usize = 0;
+    var picked: usize = 0;
+    for (reference, got, 0..) |a, b, i| {
+        if (!std.math.isFinite(a) or !std.math.isFinite(b)) return error.NonFiniteLogit;
+        if (a > reference[best]) best = i;
+        if (b > got[picked]) picked = i;
+    }
+    if (reference[best] - reference[picked] > 0.15) return error.WideGap;
+}
+
+test "dsv41_tp batch: only a near-tied alternative can replace the winner" {
+    const ref = [_]f32{ 2, 1.99, 1 };
+    try expectRounding(&ref, &.{ 1.99, 2, 1 });
+    try testing.expectError(error.WideGap, expectRounding(&ref, &.{ 1.99, 2, 3 }));
+    try testing.expectError(error.NonFiniteLogit, expectRounding(&ref, &.{ 2, std.math.nan(f32), 1 }));
+}
 
 /// The other rank holds half of what this one does in a sum, and the same rows in a gather.
 const Peer = struct {
@@ -72,9 +94,16 @@ pub fn Rig(comptime P: type) type {
         vocab: usize,
         /// `alone[k][t]`: request k's logits on its own, after its prompt (t 0) and after its t-th step.
         alone: [lens.len][steps + 1][]const f32 = undefined,
+        // All calls of a fixed schedule, including the singletons between batches.
+        recorded: std.ArrayList([]const f32) = .empty,
+        replay: ?usize = null,
+        recording: bool = false,
 
         /// A pack loaded as rank `rank`, its drafter with `drafts` (whatever the kit's host runs).
         pub fn open(self: *Self, comptime pack: anytype, rank: u32, drafts: bool) !void {
+            self.recorded = .empty;
+            self.replay = null;
+            self.recording = false;
             self.arena = .init(gpa);
             errdefer self.arena.deinit();
             const files: []const kit.sdk.fixture.File = try pack(self.arena.allocator(), 7);
@@ -118,7 +147,20 @@ pub fn Rig(comptime P: type) type {
             defer _ = mlx.mlx_array_free(a);
             try mlx.check(mlx.mlx_array_eval(a));
             try testing.expectEqualSlices(c_int, &.{ @intCast(slots.len), @intCast(self.vocab) }, mlx.getShape(a));
-            return self.arena.allocator().dupe(f32, (mlx.mlx_array_data_float32(a) orelse return error.NoData)[0 .. slots.len * self.vocab]);
+            return self.observe((mlx.mlx_array_data_float32(a) orelse return error.NoData)[0 .. slots.len * self.vocab]);
+        }
+
+        fn observe(self: *Self, logits: []const f32) ![]const f32 {
+            if (self.replay) |*i| {
+                try testing.expect(i.* < self.recorded.items.len);
+                const want = self.recorded.items[i.*];
+                try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want), std.mem.sliceAsBytes(logits));
+                i.* += 1;
+                return want;
+            }
+            const saved = try self.arena.allocator().dupe(f32, logits);
+            if (self.recording) try self.recorded.append(self.arena.allocator(), saved);
+            return saved;
         }
 
         /// Request `k`'s prompt in a fresh `slot`.
@@ -145,7 +187,8 @@ pub fn Rig(comptime P: type) type {
         const Live = struct { slot: u32, k: usize, t: usize = 0 };
 
         fn start(self: *Self, slot: u32, k: usize) !Live {
-            try self.same(try self.prompt(slot, k), k, 0);
+            const got = try self.prompt(slot, k);
+            try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(self.alone[k][0]), std.mem.sliceAsBytes(got));
             return .{ .slot = slot, .k = k };
         }
 
@@ -165,17 +208,8 @@ pub fn Rig(comptime P: type) type {
             for (0..n) |i| {
                 const r = &live[(first + i) % n];
                 r.t += 1;
-                try self.same(got[i * self.vocab ..][0..self.vocab], r.k, r.t);
+                try expectRounding(self.alone[r.k][r.t], got[i * self.vocab ..][0..self.vocab]);
             }
-        }
-
-        fn same(self: *Self, got: []const f32, k: usize, t: usize) !void {
-            const want = self.alone[k][t];
-            if (std.mem.eql(u8, std.mem.sliceAsBytes(got), std.mem.sliceAsBytes(want))) return;
-            var worst: f32 = 0;
-            for (got, want) |a, b| worst = @max(worst, @abs(a - b));
-            std.debug.print("request {d} (prompt {d}) step {d}: not its own logits, off by up to {e}\n", .{ k, lens[k], t, worst });
-            return error.NotItsOwnLogits;
         }
 
         /// Many `wo_a` launches with nothing between them to order them give each the bytes it gives alone. Nothing where the
@@ -242,7 +276,7 @@ pub fn Rig(comptime P: type) type {
             live = .{ rest[0], try self.start(11, 5), rest[1], rest[2] };
             try self.together(&live, 2);
             const one = &live[2];
-            try self.same(try self.call(.decode, &.{one.slot}, &.{@intCast(lens[one.k] + one.t)}, &.{stepToken(one.k, one.t)}), one.k, one.t + 1);
+            try expectRounding(self.alone[one.k][one.t + 1], try self.call(.decode, &.{one.slot}, &.{@intCast(lens[one.k] + one.t)}, &.{stepToken(one.k, one.t)}));
             one.t += 1;
             try self.together(&live, 1);
             // A prompt on a live slot id starts it over (the host's warmup slot does this).
@@ -264,10 +298,80 @@ pub fn run(comptime P: type, comptime pack: anytype, rank: u32) !void {
     try rig.repeats(10);
     const tracing = &rig.m.mdl.batch.trace;
     tracing.* = null;
-    try rig.widths(&.{ 1, 2, 4, 16, 17, 31, 32, 35 });
-    try rig.churn();
-    // `DSV41TP_PROFILE`: the steps that wait and the ones between them give the same bytes.
-    tracing.* = .{};
-    try rig.widths(&.{ 2, 16 });
+    rig.recording = true;
+    for (0..2) |pass| {
+        if (pass == 1) rig.replay = 0;
+        try rig.widths(&.{ 1, 2, 4, 16, 17, 31, 32, 35 });
+        try rig.churn();
+        // `DSV41TP_PROFILE`: waiting at the stages on the repeat must preserve the bytes.
+        if (pass == 1) tracing.* = .{};
+        try rig.widths(&.{ 2, 16 });
+    }
+    try testing.expectEqual(rig.recorded.items.len, rig.replay.?);
     try testing.expectEqual(2, tracing.*.?.waited);
+}
+
+/// A full group on the release kernels. All slots reject their drafts on the first pass through
+/// the trunk, so the second token follows the same prefix as the fixed-input reference. A slot
+/// with a zero cap in round one must be able to draft in round two.
+pub fn groups(comptime P: type, comptime pack: anytype) !void {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    var rig: Rig(P) = undefined;
+    try rig.open(pack, 0, true);
+    defer rig.close();
+    try rig.runAlone();
+    const nd = P.drafter;
+    const n = lens.len;
+    var saved: [2][n]abi.Round = undefined;
+    rig.recording = true;
+    for (0..2) |pass| {
+        if (pass == 1) rig.replay = 0;
+        var slots: [n]u32 = undefined;
+        for (&slots, 0..) |*slot, i| {
+            slot.* = @intCast(100 - i);
+            _ = try rig.start(slot.*, i);
+        }
+        defer for (slots) |slot| rig.release(slot);
+        for (&saved, 0..) |*rounds, t| {
+            var ids: [n]u32 = undefined;
+            var pos: [n]u32 = undefined;
+            var fs: [n]abi.Forward = undefined;
+            var outs: [n]abi.ForwardOut = @splat(.{});
+            var keep: [n]u32 = undefined;
+            for (&fs, 0..) |*f, i| {
+                ids[i] = stepToken(i, t);
+                pos[i] = @intCast(lens[i] + t);
+                f.* = .{
+                    .mode = .verify,
+                    .rows = 1,
+                    .slots = .of(slots[i..][0..1]),
+                    .tokens = .of(ids[i..][0..1]),
+                    .positions = .of(pos[i..][0..1]),
+                    .accept_cap = if (t == 0) @intCast(i % 4) else 3,
+                    .settles_round = true,
+                };
+                keep[i] = if (t == 0) 0 else @intCast(i % 4);
+            }
+            Peer.sums = 0;
+            try testing.expect(nd.verify_group.?(rig.m, &fs, &outs, n).isOk());
+            defer for (outs) |o| {
+                _ = mlx.mlx_array_free(.{ .ctx = o.logits.ctx });
+            };
+            const mdl = rig.m.mdl;
+            try testing.expectEqual(2 * (mdl.n_layers + mdl.dspark.?.stages.len), Peer.sums);
+            for (outs, fs, 0..) |o, f, i| {
+                try testing.expectEqual(f.accept_cap + 1, o.round.n);
+                try testing.expectEqual(ids[i], o.round.tokens[0]);
+                if (pass == 0) rounds[i] = o.round else try testing.expectEqualDeep(rounds[i], o.round);
+                const x: A = .{ .ctx = o.logits.ctx };
+                try mlx.check(mlx.mlx_array_eval(x));
+                try testing.expectEqualSlices(c_int, &.{ @intCast(o.round.n), @intCast(rig.vocab) }, mlx.getShape(x));
+                const rows = try rig.observe(mlx.mlx_array_data_float32(x).?[0 .. o.round.n * rig.vocab]);
+                try expectRounding(rig.alone[i][t + 1], rows[0..rig.vocab]);
+            }
+            try testing.expect(nd.finish_group.?(rig.m, &slots, &keep, &outs, n).isOk());
+            for (outs, 0..) |o, i| try testing.expectEqual(pos[i] + 1 + keep[i], o.round.position);
+        }
+    }
+    try testing.expectEqual(rig.recorded.items.len, rig.replay.?);
 }

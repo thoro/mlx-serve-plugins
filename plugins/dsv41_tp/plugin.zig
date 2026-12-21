@@ -848,6 +848,14 @@ test "dsv41_tp group: CPU ranks agree on mixed drafts and rewind each slot to it
     try pair_test.cpuGroups(Driven);
 }
 
+test "dsv41_tp group: both ranks repeat verified IDs, logits and rewinds with Engram" {
+    try pair_test.groups(Driven, fixture.v41EngramDsparkFiles);
+}
+
+test "dsv41_tp group: sixteen requests repeat mixed-width rounds on the release kernels" {
+    try batch_test.groups(Driven, fixture.v41ReleaseDsparkFiles);
+}
+
 test "dsv41_tp drafts: a rewind leaves the state the kept rows alone leave" {
     var p: abi.Parsed = .{};
     try parsedFixture(&p);
@@ -858,7 +866,7 @@ test "dsv41_tp drafts: a rewind leaves the state the kept rows alone leave" {
     try draft_test.rewinds(&mdl);
 }
 
-test "dsv41_tp batch: every request's logits are the bytes it gets alone, at 1 to 35 requests, through ends and reuse" {
+test "dsv41_tp batch: 1 to 35 requests repeat byte for byte and picks change only at near-ties" {
     try batch_test.run(Driven, fixture.v41Files, 0);
 }
 

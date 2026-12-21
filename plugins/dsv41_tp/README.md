@@ -10,9 +10,9 @@ enough). Every other pack stays with the server. A marked pack is refused by nam
 two ranks, on a GPU without matrix units (before Apple M5), and where a rank's Engram tables were cut for the other
 rank. The last two refuse on both Macs before either reads a weight.
 
-**Served:** text. The live requests decode together, one token each a step, and a request alone drafts with the model's own
-DSpark stages. **Not served:** images, the prefix cache, ablation, steering, streamed experts. Each turn reads its whole
-prompt again, and a prompt runs alone: the other requests wait for it.
+The plugin serves text. Live requests decode together and can draft together with the model's DSpark stages.
+Images, prefix caching, ablation, steering and streamed experts are unsupported. Each turn reads its whole prompt
+again while the other requests wait.
 
 ## Batched decode
 
@@ -22,17 +22,24 @@ requests makes the same three kinds of exchange one request's step makes, each c
 an Engram layer, one gather for the logits. The host's `--max-concurrent` sets how many requests are live; past 32 a step
 runs as several.
 
-A request's logits do not depend on who shares its steps. Work on a request's state runs on its own. A weight is read once
-for several rows only by kernels that compute each row apart or that copy MLX's one-row kernel, and the load checks the copy
-against MLX on that GPU (`batch.zig`). The output head, and a layer the fused kernels decline, run a row at a time.
+Each request reads and updates its own state. The two ranks must agree on verified IDs and logits, and a repeat
+of the same batch must be bit-exact. Changing the batch shape can change rounding, as in mlx-serve #727.
+For the 16-user comparison, repeat B3 and the plugin with the same requests in the same order. Check that each
+build repeats exactly. At the first differing greedy token of a request, compare the chosen alternative to B3's
+winner on their shared prefix. The fixture uses the host's 0.15-nat near-tie limit from
+`tests/test_batched_equivalence.sh`. Solo logits serve as a check on fixed prefixes in the fixture.
 
 ## Drafts
 
-A pack with DSpark stages drafts for a request that decodes alone: the stages propose a block of tokens, the trunk checks
-them in one step, and the round commits the ones the trunk would have picked itself. Greedy output is the same with drafts
-as without, byte for byte, because a round's rows run on the batched step's one-row words (`batch.verify`) and a refused
-draft leaves nothing behind in the request's state. Both Macs hold half of every stage, draft the same block and verify the
-same rows: the ids and confidences both act on are gathered. A request that shares a step decodes plainly from then on.
+With DSpark enabled, P9 can send up to 16 slots to `verify_group`. The stages draft together, reading each slot's
+own window. Both ranks gather candidates at each draft position and use the winning ID and rank zero's confidence.
+Copies from the host and slots with a zero draft budget join the same trunk pass in rank zero's order.
+The plugin returns each slot's verified IDs and logits. Rank zero accepts or samples and calls `finish_group` on
+both ranks. Each slot keeps its first token and its accepted drafts, restores its history and open pools and adds
+only those rows to its DSpark windows.
+
+A solo request still uses `step` or `verify` and `finish`. P9 retains its plain decode fallback for requests
+without a group partner or above the group width. Only plain batched decode releases the drafter's windows.
 
 The host must run a plugin's draft rounds on both ranks (`Caps.tensor_native_drafter`). Built against a kit without that bit
 the plugin loads no stages. `--no-mtp`, or the model's `"mtp": false` on both Macs, leaves them out too.
@@ -48,13 +55,15 @@ the plugin loads no stages. `--no-mtp`, or the model's `"mtp": false` on both Ma
 ## Build and test
 
 ```sh
-# in the pinned mlx-serve checkout
-zig build kit -Doptimize=ReleaseFast
-mkdir -p <this repo>/.kit
-ln -sfn "$PWD"/zig-out/kit/mlx-serve-plugin-kit-*/ <this repo>/.kit/kit
-mlx_lib="$PWD/lib/mlx/lib"
+# Start at this repo's root. Set host to the pinned mlx-serve checkout with MLX staged.
+host=/path/to/mlx-serve
+test "$(git -C "$host" rev-parse HEAD)" = "$(cat plugins/dsv41_tp/MLX_SERVE_REF)" || exit 1
+(cd "$host" && zig build kit -Doptimize=ReleaseFast)
+mkdir -p .kit
+ln -sfn "$host"/zig-out/kit/mlx-serve-plugin-kit-*/ .kit/kit
+mlx_lib="$host/lib/mlx/lib"
 
-cd <this repo>/plugins/dsv41_tp
+cd plugins/dsv41_tp
 zig build test
 zig build gpu-test -Dmlx-lib="$mlx_lib"
 zig build -Doptimize=ReleaseFast
@@ -62,9 +71,10 @@ mlx-serve plugin check zig-out/lib/libdsv41_tp.dylib
 mlx-serve plugin install zig-out/lib/libdsv41_tp.dylib
 ```
 
-`gpu-test` runs the kernel, pair, batch and draft tests on an M5 or later only; elsewhere they are skipped. Its slot and refusal
-tests run everywhere, and so does "the host's weight load accepts a pack this plugin keeps nothing of", which fails with
-`NoWeightFiles` without the loader fix above.
+`gpu-test` runs the slot, refusal, loader and rewind tests on CPU. A CPU pair with synthetic heads checks two
+and three slots, per-slot counts, matching IDs and logits, and a full 256-row verify. The real stages, Engram
+pair and 16-slot release kernels require an M5 or later. These Metal tests skip elsewhere.
+
 `DSV41TP_PROFILE=1` on rank 0 logs where a batched decode step's time goes, every 32 steps (`src/deepseek_v41/trace.zig`).
 
 `tests/test_one_slot_pin.sh "$PWD/../../.kit/kit" "$mlx_lib"` builds this version and `07234cb` and compares one request's
@@ -89,10 +99,10 @@ only the sidecar is new. Then start the pair with `--dist tensor`.
 | `src/engram_table.zig`, `src/deepseek_v41/engram.zig` | Engram tables read by row, whole or cut for a rank, and the row exchange (copied and changed) |
 | `src/shard.zig` | The cut of a rank's half from a whole pack (copied) |
 | `src/cell.zig`, `src/kernel_text.zig` | The copied code's process-wide state and kernel text |
-| `src/deepseek_v41/batch.zig` | One decode step over several requests |
+| `src/deepseek_v41/batch.zig` | Plain decode or one batched trunk verify over several requests |
 | `src/deepseek_v41/dspark.zig`, `src/deepseek_v41/round.zig` | The drafter (copied and changed), and what a round verifies and keeps |
 | `src/pair_test.zig` | Both ranks in one process, which must end on the same logits and the same draft rounds |
-| `src/batch_test.zig` | Batched steps against each request alone, byte for byte |
+| `src/batch_test.zig` | Byte-exact batch repeats and near-tie checks on fixed prefixes |
 | `src/draft_test.zig` | Draft rounds against plain steps: tokens, logits and the state left behind |
 | `tests/` | The one-request pin against `07234cb` |
 | `src/write_fixture.zig` | `zig build fixture`: the pair test's pack, on disk |
