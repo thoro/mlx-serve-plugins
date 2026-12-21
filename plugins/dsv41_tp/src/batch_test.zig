@@ -244,13 +244,16 @@ pub fn Rig(comptime P: type) type {
             P.table.release_slot.?(self.m, slot);
         }
 
+        fn reference(self: *Self, k: usize, count: usize) !void {
+            const mine = &self.alone[k];
+            mine[0] = try self.prompt(1, k);
+            defer self.release(1);
+            for (mine[1..][0..count], 0..) |*o, t| o.* = try self.call(.decode, &.{1}, &.{@intCast(lens[k] + t)}, &.{stepToken(k, t)});
+        }
+
         /// Every request on its own, one after another.
         pub fn runAlone(self: *Self) !void {
-            for (&self.alone, 0..) |*mine, k| {
-                mine[0] = try self.prompt(1, k);
-                for (mine[1..], 0..) |*o, t| o.* = try self.call(.decode, &.{1}, &.{@intCast(lens[k] + t)}, &.{stepToken(k, t)});
-                self.release(1);
-            }
+            for (0..lens.len) |k| try self.reference(k, steps);
         }
 
         /// A live request: its slot, which of the sixteen it is, the steps it has taken.
@@ -610,6 +613,22 @@ fn checkQmvTwin(m: *const dsv41.Dsv41Model) !void {
         try dsv41.evalAll(&.{got});
         for (lone[0..n], 0..) |y, i| try expectRow("qmv_twin", got, n, i, y);
     }
+}
+
+/// A short replay for the CPU kernel emulator as well as Metal. Request 5 crosses
+/// an index cutoff when the merged heads round to BF16. Request 11 exercises
+/// the query projections on a later step. Keep the inputs fixed across arms.
+pub fn releasePair(comptime P: type) !void {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    var rig: Rig(P) = undefined;
+    try rig.open(@import("deepseek_v4/fixture.zig").v41ReleaseFiles, 1, false);
+    defer rig.close();
+    const count = 3;
+    try rig.reference(5, count);
+    try rig.reference(11, count);
+    var live = [_]Rig(P).Live{ try rig.start(105, 5), try rig.start(111, 11) };
+    for (0..count) |t| try rig.together(&live, t);
+    for (live) |r| rig.release(r.slot);
 }
 
 pub fn run(comptime P: type, comptime pack: anytype, rank: u32) !void {

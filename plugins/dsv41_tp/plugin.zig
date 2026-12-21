@@ -807,6 +807,10 @@ test "dsv41_tp batch: the same on the fused decode kernels, in the release's wei
     try batch_test.run(Driven, fixture.v41ReleaseFiles, 1);
 }
 
+test "dsv41_tp batch: release projections preserve picks across three rotating steps" {
+    try batch_test.releasePair(Driven);
+}
+
 /// A model with everything a slot's state is made from and nothing a forward launches, so it needs no GPU.
 fn bareModel(mdl: *dsv41.Dsv41Model, c: *const config.Config) Model {
     mdl.dspark = null;

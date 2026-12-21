@@ -427,8 +427,8 @@ fn qRows(sc: *Scope, m: *const Model, b: *const Step, li: usize, x: A, sa: *Spli
     return .{ .h = a[3], .q = q[0], .kv = q[1], .qr = q[2] };
 }
 
-/// The old fused launches also supplied the window, compressor and indexer. Use the same
-/// per-row products here, with every RoPE position taken from the owning request.
+/// The compiled projections leave the window, compressor and indexer to this step.
+/// Take every RoPE position from the owning request.
 pub fn projectRows(sc: *Scope, m: *Model, li: usize, at: []const usize, q: Queries, rows: []dsv41.FusedRows) !void {
     const ly = &m.layers[li];
     const pos = try positions(sc, at);
@@ -465,7 +465,7 @@ fn splitProjections(sc: *Scope, rows: []dsv41.FusedRows, all: dsv41.FusedRows) !
     };
 }
 
-/// The original in_proj and wq_b launches for a lone request, verification or a larger step.
+/// The solo projections over up to dkern.max_rows requests per launch.
 fn fusedProjections(sc: *Scope, m: *Model, b: *Step, li: usize, x: A, sa: *Split, rows: []dsv41.FusedRows) !bool {
     const kp = &(m.dec.in_proj orelse return false);
     const kq = m.dec.wq_b orelse return false;
@@ -494,10 +494,13 @@ fn fusedProjections(sc: *Scope, m: *Model, b: *Step, li: usize, x: A, sa: *Split
 fn fusedAttention(sc: *Scope, m: *Model, b: *Step, li: usize, x: A, sa: *Split) !?A {
     const N = b.states.len;
     var rows: [max_states]dsv41.FusedRows = undefined;
-    if (try qRows(sc, m, b, li, x, sa)) |q| {
+    // Keep the solo reductions where the fused kernels serve the layer. Small
+    // differences in the latent also feed the quantized index queries.
+    if (!try fusedProjections(sc, m, b, li, x, sa, rows[0..N])) {
+        const q = try qRows(sc, m, b, li, x, sa) orelse return null;
         try projectRows(sc, m, li, b.at, q, rows[0..N]);
         try b.lap(.wq_b, rows[0..N]);
-    } else if (!try fusedProjections(sc, m, b, li, x, sa, rows[0..N])) return null;
+    }
     var reads: [max_states]dsv41.FusedReads = undefined;
     for (b.states, rows[0..N], reads[0..N], 0..) |st, *rw, *rd, k| {
         var sh = b.shared(k);
@@ -677,7 +680,7 @@ const RegionProbe = struct {
     }
 };
 
-test "dsv41_tp batch: attn_in and q_rows each take all plain rows once at widths 2 through 16" {
+test "dsv41_tp batch: the compiled fallback runs attn_in and q_rows once at widths 2 through 16" {
     const t = std.testing;
     const s = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
@@ -717,7 +720,7 @@ test "dsv41_tp batch: attn_in and q_rows each take all plain rows once at widths
     }
 }
 
-test "dsv41_tp batch: attn_out projects all heads in one call across split boundaries" {
+test "dsv41_tp batch: the compiled attn_out fallback projects all heads in one call across split boundaries" {
     const t = std.testing;
     const s = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
