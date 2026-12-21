@@ -40,6 +40,12 @@ as without, byte for byte, because a round's rows run on the batched step's one-
 draft leaves nothing behind in the request's state. Both Macs hold half of every stage, draft the same block and verify the
 same rows: the ids and confidences both act on are gathered. A request that shares a step decodes plainly from then on.
 
+The draft test checks the exact kept prefix against plain steps with the same batch history. A shared
+step can change rounding in the stored window and compressed rows, even if the winning token stays
+the same. The next three rounds must each commit one token and match the plain continuation after
+that same shared step. Against an entirely solo run, each changed pick must still be within the
+strict 0.05-nat bound on the same input prefix.
+
 The host must run a plugin's draft rounds on both ranks (`Caps.tensor_native_drafter`). Built against a kit without that bit
 the plugin loads no stages. `--no-mtp`, or the model's `"mtp": false` on both Macs, leaves them out too.
 
