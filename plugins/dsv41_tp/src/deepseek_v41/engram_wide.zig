@@ -20,13 +20,15 @@ pub fn project(sc: *dsv41.Scope, l: *const dsv41.Lin, x: A) !?A {
     return try l.apply(sc, x);
 }
 
-/// Synthetic MXFP8 weights without NaN codes, `[n, k]`.
+/// Synthetic MXFP8 weights without NaN codes, `[n, k]`, evaluated: the twin takes loaded weights only.
 fn weights(sc: *dsv41.Scope, n: c_int, k: c_int) !dsv41.Lin {
-    return .{
+    const l: dsv41.Lin = .{
         .w = try sc.keep(try nax.maskBits(sc, &.{ n, @divExact(k, 4) }, 3, try sc.u(0xBFBFBFBF))),
         .s = try nax.scaleBytes(sc, &.{ n, @divExact(k, 32) }, 4),
         .qp = .{ .bits = 8, .group_size = 32, .mode = .mxfp8 },
     };
+    try dsv41.evalAll(&.{ l.w, l.s });
+    return l;
 }
 
 fn inputs(sc: *dsv41.Scope, rows: c_int, k: c_int) !A {
@@ -82,7 +84,7 @@ pub fn microBenchmark() !void {
     defer twin.deinit();
     const l = try weights(&sc, n, k);
     const x = try inputs(&sc, 128, k);
-    try dsv41.evalAll(&.{ l.w, l.s, x });
+    try dsv41.evalAll(&.{x});
     const now = @import("trace.zig").now;
     const reps = 4;
     for ([_]usize{ 32, 48, 64, 65, 80, 96, 112, 128 }) |rows| {
