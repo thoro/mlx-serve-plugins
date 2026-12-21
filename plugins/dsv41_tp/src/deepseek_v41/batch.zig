@@ -1129,21 +1129,22 @@ fn pairRows(parts: []const dkern.attn.Partials) ?usize {
 }
 
 /// Inverse-rotate the heads at each request's own position. Only the merge needs equal split counts.
+/// The paired kernel takes a wider group two blocks at a time: the caller joins the merged heads, a fraction of the FP32 partials.
 pub fn mergeHeads(sc: *Scope, m: *const Model, li: usize, at: []const usize, parts: []const dkern.attn.Partials, runs: []A) ![]const A {
     var n: usize = 0;
     var lo: usize = 0;
     var pos: usize = 0;
     while (lo < parts.len) : (n += 1) {
-        const hi = splitEnd(parts, lo, dsv41.region_rows);
-        if (m.batch.split_merge) |kernel| if (pairRows(parts[lo..hi])) |count| {
+        if (m.batch.split_merge) |kernel| if (pairRows(parts[lo..@min(parts.len, lo + 2)])) |count| {
             const a = parts[lo];
             const b = parts[lo + 1];
             const meta = try positions(sc, at[pos..][0..count]);
             runs[n] = try dsv41.attnMergeBlocks(sc, m, kernel, &m.layers[li], .{ a.acc, a.m, a.l }, .{ b.acc, b.m, b.l }, a.splits, meta, dsv41.ropeFor(m, li).inv);
-            lo = hi;
+            lo += 2;
             pos += count;
             continue;
         };
+        const hi = splitEnd(parts, lo, dsv41.region_rows);
         const joined = try joinParts(sc, parts[lo..hi]);
         const count = dim(joined[0], 0);
         runs[n] = try dsv41.attnMergeOn(sc, m, m.batch.merge.?, &m.layers[li], joined, parts[lo].splits, try positions(sc, at[pos..][0..count]), dsv41.ropeFor(m, li).inv);
@@ -1809,6 +1810,9 @@ test "dsv41_tp paired attention merge: Metal matches concatenation bitwise acros
     try checkPairedMerge(.{ 31, 33, 24, 40 }, 8, 4, 43);
     try checkPairedMerge(.{ 1, 63, 63, 1 }, 4, 8, 44);
     try checkPairedMerge(.{ 31, 29, 30, 31 }, 8, 4, 45);
+    // Four blocks of one split count, a group of 32 requests: two pairs against one concatenation.
+    try checkPairedMerge(.{ 32, 32, 32, 32 }, 4, 4, 46);
+    try checkPairedMerge(.{ 3, 40, 24, 29 }, 8, 8, 47);
 }
 
 fn checkPairedMerge(rows: [4]usize, sa: usize, sb: usize, seed: u64) !void {
@@ -1857,18 +1861,24 @@ fn checkPairedMerge(rows: [4]usize, sa: usize, sb: usize, seed: u64) !void {
     m.batch = .{ .merge = kernel };
     var gold: [4]A = undefined;
     const ref = try mergeHeads(&sc, &m, 0, at, &parts, &gold);
-    try t.expectEqual(2, ref.len);
+    try t.expectEqual(@as(usize, if (sa == sb) 1 else 2), ref.len);
     m.batch.split_merge = pair;
     var paired: [4]A = undefined;
     const got = try mergeHeads(&sc, &m, 0, at, &parts, &paired);
     try t.expectEqual(2, got.len);
-    for (got, ref, [_]c_int{ ci(rows[0] + rows[1]), ci(rows[2] + rows[3]) }) |y, x, n| {
-        try t.expectEqualSlices(c_int, &.{ n, 32, 512 }, mlx.getShape(y));
-        try t.expect(try sameBytes(x, y, &sc));
+    for (got, [_]c_int{ ci(rows[0] + rows[1]), ci(rows[2] + rows[3]) }) |y, n| try t.expectEqualSlices(c_int, &.{ n, 32, 512 }, mlx.getShape(y));
+    try t.expect(try sameBytes(try sc.concat(ref, 0), try sc.concat(got, 0), &sc));
+    // An odd block at the end takes the original merge, whose join of one block copies nothing.
+    if (sa == sb) {
+        const three = rows[0] + rows[1] + rows[2];
+        const odd = try mergeHeads(&sc, &m, 0, at[0..three], parts[0..3], &paired);
+        try t.expectEqual(2, odd.len);
+        try t.expect(try sameBytes(try sc.slice(ref[0], 0, 0, three), try sc.concat(odd, 0), &sc));
     }
-    if (std.c.getenv("DSV41TP_MERGE_BENCH") == null or seed != 42) return;
-    for (0..2) |block| {
-        const batch = parts[2 * block ..][0..2];
+    if (std.c.getenv("DSV41TP_MERGE_BENCH") == null or (seed != 42 and seed != 46)) return;
+    const width: usize = if (sa == sb) 4 else 2;
+    for (0..4 / width) |block| {
+        const batch = parts[width * block ..][0..width];
         const reps = 8;
         var samples: [2][11]i64 = undefined;
         for (0..samples[0].len) |i| for (0..2) |j| {
@@ -1879,14 +1889,12 @@ fn checkPairedMerge(rows: [4]usize, sa: usize, sb: usize, seed: u64) !void {
             var out: [reps]A = undefined;
             const start = trace.now();
             for (&out) |*o| {
-                var runs: [2]A = undefined;
-                const ys = try mergeHeads(&tmp, &m, 0, at[0..64], batch, &runs);
-                try t.expectEqual(1, ys.len);
-                o.* = ys[0];
+                var runs: [4]A = undefined;
+                o.* = try tmp.concat(try mergeHeads(&tmp, &m, 0, at[0 .. 32 * width], batch, &runs), 0);
             }
             try dsv41.evalAll(&out);
             samples[arm][i] = trace.now() - start;
         };
-        std.debug.print("\n[merge] splits={d} rows=64 reps={d} concat={any} paired={any}\n", .{ batch[0].splits, reps, samples[0], samples[1] });
+        std.debug.print("\n[merge] splits={d} rows={d} reps={d} concat={any} paired={any}\n", .{ batch[0].splits, 32 * width, reps, samples[0], samples[1] });
     }
 }

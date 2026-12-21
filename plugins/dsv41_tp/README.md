@@ -69,6 +69,7 @@ products. Greedy verification exchanges a score and token ID per row on each ran
 Set `DSV41TP_SPLIT_MERGE=1` to let a grouped attention merge read two matching
 blocks of FP32 partials directly. This avoids an intermediate concatenation and
 preserves the per-row reduction order and RoPE positions. It defaults off.
+A group with more blocks, above 16 requests, merges them two at a time.
 
 With `DSV41TP_SPEED=1`, set `DSV41TP_OVERLAP_ENGRAM=1` on both ranks to
 submit local attention for layer zero while the first Engram packet is
