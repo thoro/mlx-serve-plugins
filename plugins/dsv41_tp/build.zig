@@ -41,6 +41,10 @@ pub fn build(b: *std.Build) void {
     bench.has_side_effects = true;
     bench.setEnvironmentVariable("DSV41TP_MOE_BENCH", "1");
     b.step("moe-bench", "Compare original and interleaved M9 routed gate/up on Metal").dependOn(&bench.step);
+    const nax = b.addRunArtifact(b.addTest(.{ .root_module = m, .filters = &.{"moe nax microbenchmark"} }));
+    nax.has_side_effects = true;
+    nax.setEnvironmentVariable("DSV41TP_MOE_NAX_BENCH", "1");
+    b.step("moe-nax-bench", "Compare the M9 expert launches with the matrix-unit ones on Metal").dependOn(&nax.step);
     const t = b.addTest(.{ .root_module = m });
     const run = b.addRunArtifact(t);
     // Never from the cache: launches that race on the GPU can pass once.
