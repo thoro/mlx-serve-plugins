@@ -766,7 +766,7 @@ fn soloOut(sc: *Scope, m: *const Model, b: *const Step, li: usize, q: A, fresh: 
     // to BF16 before the matrix unit projection. Its positions start at b.at[0].
     if (m.batch.fast and reads.len >= 4) if (m.dec.wo_a) |kw| {
         try waitStage(b.trace, sc.a, .attn, p);
-        if (try dkern.wo_a.apply(sc, m, ly, kw, ly.rope(m).inv, try sc.i(ci(b.at[0])), p.acc, p.m, p.l)) |oa| {
+        if (try dkern.wo_a.apply(sc, m, ly, kw, ly.rope(m).inv, try positions(sc, b.at), p.acc, p.m, p.l)) |oa| {
             try waitStage(b.trace, sc.a, .wo_a, oa);
             return try ly.wo_b.apply(sc, oa);
         }
