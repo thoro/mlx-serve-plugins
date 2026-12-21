@@ -85,6 +85,7 @@ const testing = std.testing;
 const fixture = @import("src/deepseek_v4/fixture.zig");
 
 test {
+    _ = @import("src/deepseek_v41/decode/qmv_twin.zig");
     _ = @import("src/deepseek_v41/decode/wo_a.zig");
     _ = @import("src/deepseek_v41/round.zig");
     _ = @import("src/deepseek_v41/trace.zig");

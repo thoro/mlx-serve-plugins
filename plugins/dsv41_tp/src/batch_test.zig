@@ -340,6 +340,23 @@ fn checkWoA(m: *const dsv41.Dsv41Model) !void {
     }
 }
 
+fn checkQmvTwin(m: *const dsv41.Dsv41Model) !void {
+    const twin = m.batch.twin orelse return error.QmvTwinDisabled;
+    const l = &m.layers[0].wo_b;
+    var sc = dsv41.Scope.init(gpa, m.s);
+    defer sc.deinit();
+    var rnd: std.Random.DefaultPrng = .init(13);
+    const x = try randomArray(&sc, rnd.random(), &.{ 16, 4 * mlx.getShape(l.w)[1] }, m.act);
+    var lone: [16]A = undefined;
+    for (&lone, 0..) |*y, i| y.* = try l.apply(&sc, try sc.slice(x, 0, i, i + 1));
+    try dsv41.evalAll(&lone);
+    for (widths) |n| {
+        const got = try sc.keep(try twin.linear(sc.s, try sc.slice(x, 0, 0, n), l.w, l.s) orelse return error.QmvTwinDeclined);
+        try dsv41.evalAll(&.{got});
+        for (lone[0..n], 0..) |y, i| try expectRow("qmv_twin", got, n, i, y);
+    }
+}
+
 pub fn run(comptime P: type, comptime pack: anytype, rank: u32) !void {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     var rig: Rig(P) = undefined;
@@ -348,6 +365,7 @@ pub fn run(comptime P: type, comptime pack: anytype, rank: u32) !void {
     if (comptime pack == @import("deepseek_v4/fixture.zig").v41ReleaseFiles) {
         try checkFfnPre(rig.m.mdl);
         try checkWoA(rig.m.mdl);
+        try checkQmvTwin(rig.m.mdl);
     }
     try rig.overlaps();
     try rig.runAlone();

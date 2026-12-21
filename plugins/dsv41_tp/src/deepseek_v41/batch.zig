@@ -68,8 +68,8 @@ pub const Kernels = struct {
     }
 };
 
-/// Whether `twin` gives every row of a call the bytes MLX gives that row alone, asked of the first layer's `wo_b` at each
-/// row count it has a kernel for. MLX picks its one-row kernel by GPU and version, so the load asks rather than assumes.
+/// Check the first layer's `wo_b` against MLX's one-row words on this GPU and version. Exercise both kernels
+/// and the eight-row kernel's second chunk, once partial and once full.
 fn twinAgrees(gpa: std.mem.Allocator, m: *const Model, twin: *const dkern.qmv_twin.Twin) !bool {
     const l = &m.layers[0].wo_b;
     if (!isMxfp8(l) or m.act != .bfloat16) return false;
@@ -83,9 +83,9 @@ fn twinAgrees(gpa: std.mem.Allocator, m: *const Model, twin: *const dkern.qmv_tw
     defer sc.deinit();
     const x = try sc.astype(try sc.keep(mlx.mlx_array_new_data(vals.ptr, &[_]c_int{ launch_rows, ci(k) }, 2, .float32)), .bfloat16);
     const each = try eachRow(&sc, l, x);
-    for (dkern.qmv_twin.served_variants) |v| {
-        const y = try sc.keep(try twin.linear(sc.s, try sc.slice(x, 0, 0, v.nr), l.w, l.s) orelse return false);
-        if (!try sameBytes(y, try sc.slice(each, 0, 0, v.nr), &sc)) return false;
+    for ([_]usize{ 4, 8, 9, launch_rows }) |n| {
+        const y = try sc.keep(try twin.linear(sc.s, try sc.slice(x, 0, 0, n), l.w, l.s) orelse return false);
+        if (!try sameBytes(y, try sc.slice(each, 0, 0, n), &sc)) return false;
     }
     return true;
 }
