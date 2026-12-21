@@ -7,7 +7,7 @@
   "models": [
     "DeepSeek-V4.1 MLX packs the server's deepseek_v41 serves (resident experts), with an empty mlx-serve-dsv41_tp.json beside config.json on both Macs"
   ],
-  "requires_mlx_serve": "mlx-serve with Caps.tensor_batched (batched text decode for tensor plugins) and, for drafts, Caps.tensor_native_drafter (neither merged yet) on main at or after 3b69b6236 (#1793, which loads packs already cut for one rank); built against 229dc29ac",
+  "requires_mlx_serve": "mlx-serve 5df70043d6 with batched tensor decode and grouped native drafting",
   "fixture": "kit",
   "test_step": "test",
   "license": "MIT"

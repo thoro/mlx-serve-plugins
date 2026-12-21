@@ -39,20 +39,19 @@ the plugin loads no stages. `--no-mtp`, or the model's `"mtp": false` on both Ma
 
 ## What it needs
 
-- mlx-serve with batched text decode for tensor plugins (`Caps.tensor_batched`), the loader fix for plugins that keep no
-  host weights, and for drafts `Caps.tensor_native_drafter`. None is on main yet (links pending); this version was built
-  against `229dc29ac`, which has all three on top of [#1793](https://github.com/ddalcu/mlx-serve/pull/1793).
-  Build the server and the kit from that same tree.
-  `MLX_SERVE_REF` stays the commit the model code was copied from (`60ae12c3e`, see `NOTICE`).
+- Build the server and its plugin kit at the commit in this folder's `MLX_SERVE_REF` (`5df70043d6`, P9).
+  The plugin imports its ABI through the staged kit. The copied model sources retain their original revision in
+  `NOTICE` and their `copied_from` lines.
 - The same plugin version on both Macs: the load refuses two different ones.
 - Two Macs with an M5 or later, joined over Thunderbolt.
 
 ## Build and test
 
 ```sh
-# in an mlx-serve checkout that has the changes above
+# in the pinned mlx-serve checkout
 zig build kit -Doptimize=ReleaseFast
-ln -sfn "$PWD"/zig-out/kit/mlx-serve-plugin-kit-* <this repo>/.kit/kit
+mkdir -p <this repo>/.kit
+ln -sfn "$PWD"/zig-out/kit/mlx-serve-plugin-kit-*/ <this repo>/.kit/kit
 mlx_lib="$PWD/lib/mlx/lib"
 
 cd <this repo>/plugins/dsv41_tp
