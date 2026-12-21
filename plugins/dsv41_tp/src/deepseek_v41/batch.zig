@@ -20,6 +20,7 @@ const round = @import("round.zig");
 const dspark = @import("dspark.zig");
 const trace = @import("trace.zig");
 const dkern = @import("decode/decode.zig");
+const wob = @import("decode/wo_b.zig");
 const gtwin = @import("decode/gemv_twin.zig");
 
 const A = mlx.mlx_array;
@@ -89,6 +90,8 @@ pub const Kernels = struct {
     wo_a: ?dkern.wo_a.Kernel = null,
     /// MLX's one-row mxfp8 product over several rows; null where this GPU's words are not MLX's (`twinAgrees`).
     twin: ?dkern.qmv_twin.Twin = null,
+    /// Only six-row solo speed-mode verifies, compared with six-row MLX on this shard.
+    solo_wo_b: ?wob.Kernel = null,
     /// Enabled only when this rank's dense head matches one-row MLX products bit for bit.
     dense_head_twin: bool = false,
     /// `DSV41TP_PROFILE` on rank 0, for plain steps and draft rounds; null: no clock, no wait.
@@ -111,6 +114,15 @@ pub const Kernels = struct {
             k.twin.?.deinit();
             k.twin = null;
         }
+        if (k.fast and m.dspark != null) {
+            k.solo_wo_b = checkedWoB(gpa, m) catch |err| blk: {
+                if (err != error.MlxError and err != error.MetalKernelCompileFailed) return err;
+                var buf: [1024]u8 = undefined;
+                log.info("[dsv41_tp] six-row wo_b probe failed: {s}\n", .{mlx.takeError(&buf) orelse @errorName(err)});
+                break :blk null;
+            };
+            log.info("[dsv41_tp] six-row wo_b NAX twin {s}\n", .{if (k.solo_wo_b != null) "on" else "off"});
+        }
         if (m.dspark != null and m.head_part.lin.s.ctx == null) {
             k.dense_head_twin = try denseHeadAgrees(gpa, m);
             log.info("[dsv41_tp] solo dense head GEMV twin {s}\n", .{if (k.dense_head_twin) "on" else "off"});
@@ -131,6 +143,7 @@ pub const Kernels = struct {
         if (k.users) |x| _ = mlx.mlx_fast_metal_kernel_free(x);
         if (k.wo_a) |x| x.deinit();
         if (k.twin) |*t| t.deinit();
+        if (k.solo_wo_b) |v| v.deinit();
         k.* = .{};
     }
 };
@@ -142,6 +155,25 @@ fn probeRows(sc: *Scope, k: usize) !A {
     // Over 16 binary orders, so that a row's sum rounds: sums of like values come out exact in any order of adding.
     for (vals) |*v| v.* = (2 * rnd.random().float(f32) - 1) * @exp2(-16 * rnd.random().float(f32));
     return sc.astype(try sc.keep(mlx.mlx_array_new_data(vals.ptr, &[_]c_int{ launch_rows, ci(k) }, 2, .float32)), .bfloat16);
+}
+
+/// Compare loaded MXFP8 weights with MLX at six rows. The one-row probe
+/// exercises a different reduction, so it cannot validate this launch.
+fn checkedWoB(gpa: std.mem.Allocator, m: *const Model) !?wob.Kernel {
+    if (!mlx.streamIsGpu(m.s) or !kit.mlx_device.naxAvailable() or m.act != .bfloat16 or m.layers.len == 0) return null;
+    for (m.layers) |*ly| if (!wob.serves(&ly.wo_b)) return null;
+    const k = try wob.Kernel.build();
+    var keep = false;
+    defer if (!keep) k.deinit();
+    var sc = Scope.init(gpa, m.s);
+    defer sc.deinit();
+    const x = try sc.slice(try probeRows(&sc, wob.inputs), 0, 0, wob.rows);
+    for (m.layers) |*ly| {
+        const y = try k.apply(&sc, &ly.wo_b, x) orelse return null;
+        if (!try sameBytes(y, try ly.wo_b.apply(&sc, x), &sc)) return null;
+    }
+    keep = true;
+    return k;
 }
 
 /// Probe the loaded head against one-row MLX, warming each GEMV launch shape in the process.
@@ -729,7 +761,10 @@ fn fusedAttention(sc: *Scope, m: *Model, b: *Step, li: usize, x: A, sa: *Split) 
         var lo: usize = 0;
         for (parts) |part| {
             const hi = lo + dim(part.q, 0);
-            try splitProjections(sc, rows[lo..hi], part, grouped and joined != null);
+            // A solo block already writes the full window and reads the full
+            // queries. Materialize individual queries only if soloOut declines.
+            const block_qkv = (grouped and joined != null) or (m.batch.fast and solo != null);
+            try splitProjections(sc, rows[lo..hi], part, block_qkv);
             lo = hi;
         }
     } else {
@@ -804,6 +839,9 @@ fn soloOut(sc: *Scope, m: *const Model, b: *const Step, li: usize, q: A, fresh: 
         try waitStage(b.trace, sc.a, .attn, p);
         if (try dkern.wo_a.apply(sc, m, ly, kw, ly.rope(m).inv, try positions(sc, b.at), p.acc, p.m, p.l)) |oa| {
             try waitStage(b.trace, sc.a, .wo_a, oa);
+            if (reads.len == wob.rows) if (m.batch.solo_wo_b) |k| {
+                if (try k.apply(sc, &ly.wo_b, oa)) |out| return out;
+            };
             return try ly.wo_b.apply(sc, oa);
         }
     };
@@ -1455,4 +1493,69 @@ test "grouped projections keep index rows and recover exact queries on fallback"
             }
         }
     }
+}
+
+test "dsv41_tp solo speed: deferred queries recover each row without slicing keys" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var sc = Scope.init(std.testing.allocator, s);
+    defer sc.deinit();
+    const x = try sc.slice(try probeRows(&sc, 8), 0, 0, wob.rows);
+    var rs: [wob.rows]dsv41.FusedRows = undefined;
+    try splitProjections(&sc, &rs, .{ .q = x, .kv = x, .comp = x, .iw = null, .iq = null }, true);
+    for (rs, 0..) |r, i| {
+        try std.testing.expect(r.q.ctx == null and r.kv.ctx == null);
+        const q = try queryRow(&sc, r, x, i);
+        try std.testing.expect(try sameBytes(q, r.comp.?, &sc));
+    }
+}
+
+test "dsv41_tp solo wo_b: require packed MXFP8 on both axes with no affine bias" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var sc = Scope.init(std.testing.allocator, s);
+    defer sc.deinit();
+    const w = try sc.zeros(&.{ wob.outputs, wob.inputs / 4 }, .uint32);
+    const scales = try sc.zeros(&.{ wob.outputs, wob.inputs / 32 }, .uint8);
+    try dsv41.evalAll(&.{ w, scales });
+    var l: dsv41.Lin = .{ .w = w, .s = scales, .qp = .{ .group_size = 32, .bits = 8, .mode = .mxfp8 } };
+    try std.testing.expect(wob.serves(&l));
+    l.b = scales;
+    try std.testing.expect(!wob.serves(&l));
+    l.b = none;
+    l.qp.group_size = 64;
+    try std.testing.expect(!wob.serves(&l));
+    l.qp.group_size = 32;
+    l.w = try sc.slice(w, 0, 0, wob.outputs - 1);
+    try std.testing.expect(!wob.serves(&l));
+    l.w = w;
+    l.s = try sc.slice(scales, 1, 0, wob.inputs / 32 - 1);
+    try std.testing.expect(!wob.serves(&l));
+}
+
+test "dsv41_tp solo wo_b: Metal matches MLX on six rows and declines five" {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !kit.mlx_device.naxAvailable()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    const a = std.testing.allocator;
+    var sc = Scope.init(a, s);
+    defer sc.deinit();
+    var rnd: std.Random.DefaultPrng = .init(41);
+    const codes = try a.alloc(u8, wob.outputs * wob.inputs);
+    defer a.free(codes);
+    rnd.random().bytes(codes);
+    for (codes) |*c| c.* &= 0xbf;
+    const w = try sc.keep(mlx.mlx_array_new_data(codes.ptr, &.{ wob.outputs, wob.inputs / 4 }, 2, .uint32));
+    @memset(codes[0 .. wob.outputs * wob.inputs / 32], 120);
+    const scales = try sc.keep(mlx.mlx_array_new_data(codes.ptr, &.{ wob.outputs, wob.inputs / 32 }, 2, .uint8));
+    var layers: [1]dsv41.Layer = undefined;
+    layers[0].wo_b = .{ .w = w, .s = scales, .qp = .{ .group_size = 32, .bits = 8, .mode = .mxfp8 } };
+    var m: Model = undefined;
+    m.s = s;
+    m.layers = &layers;
+    m.act = .bfloat16;
+    const k = try checkedWoB(a, &m) orelse return error.SixRowWoBMismatch;
+    defer k.deinit();
+    const x = try sc.slice(try probeRows(&sc, wob.inputs), 0, 0, 5);
+    try std.testing.expect(try k.apply(&sc, &layers[0].wo_b, x) == null);
 }
