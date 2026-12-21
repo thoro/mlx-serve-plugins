@@ -16,8 +16,9 @@ Images, ablation, steering and streamed experts are unsupported.
 ## RAM prefix cache
 
 A host that mirrors the plugin cache hooks across tensor ranks can reuse a previous prompt through its
-penultimate token. The last token runs again to produce fresh logits. A longer prompt can resume at the
-same saved boundary and save a new one. Both ranks must hold matching snapshots. A mismatch restarts
+penultimate token. The last token runs again to produce fresh logits. By default a longer prompt starts
+cold and saves its own boundary. With `DSV41TP_SPEED=prefix` or `1`, a longer prompt can resume at a
+shorter saved boundary. This changes prefill shapes and can change token probabilities. Both ranks must hold matching snapshots. A mismatch restarts
 the request cold.
 
 Each rank retains its own windows, compressed rows, index keys, unfinished pooling rows, Engram history
@@ -34,10 +35,11 @@ processes before launch. Unknown values fall back to the default.
 | DSV41TP_SPEED | Vocabulary head | Multi-slot attention |
 |---|---|---|
 | `0` | As stored in the pack | FP32 merge through inverse RoPE and MXFP8 `wo_a` when available |
+| `prefix` | As stored in the pack | Same as `0`, also reuse shorter prompt boundaries |
 | `head8` | Convert a dense head to affine 8-bit, as B3 does by default | Same as `0` |
 | `1` | Same as `head8` | Use grouped projections and round merged heads to the activation dtype before `wo_a` |
 
-Both opt-ins are lossy. They can change the next token, and early rounding can change subsequent index picks.
+All three opt-ins can change rounding or precision. They can change the next token, and early rounding can change subsequent index picks.
 Grouped speed mode also averages the drafter's target activations across the hidden copies in a single
 operation per layer, and permits compiled attention inputs up to 64 rows. For a solo verify, `1` also permits a joined vocabulary projection and the matrix-unit output projection
 for four to six consecutive queries. The dense solo projection shares weights across verified tokens

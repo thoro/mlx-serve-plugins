@@ -714,7 +714,7 @@ fn headPart(m: *Dsv41Model, w: *Weights, l: Lin, t: Shard) !HeadPart {
         @field(p, f) = try ownRows(m, @field(l, f), r.lo, r.hi);
         release(m, w, @field(l, f));
     };
-    if (m.speed != .off and p.s.ctx == null) p = try quantizeLin(m, w, p, 8, 64);
+    if (m.speed.quantizeHead() and p.s.ctx == null) p = try quantizeLin(m, w, p, 8, 64);
     return .{ .lin = p, .lo = r.lo, .hi = r.hi, .rows = r.rows, .size = t.size };
 }
 

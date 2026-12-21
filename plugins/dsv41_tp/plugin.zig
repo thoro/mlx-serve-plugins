@@ -628,7 +628,7 @@ fn closeRounds(m: *Model, rounds: []const Round, accepted: []const u32, outs: []
 }
 
 /// The settings every cut of a prompt and of a batch follows from, checked at load: equal builds cut alike.
-const plan_word: u32 = @truncate(std.hash.Wyhash.hash(0, version ++ std.fmt.comptimePrint(" grouped-grid=2 prefix=1 chunk={d} step={d} greedy_group={d}", .{ dsv41.prompt_chunk, batch.max_states, round.max_slots })));
+const plan_word: u32 = @truncate(std.hash.Wyhash.hash(0, version ++ std.fmt.comptimePrint(" grouped-grid=2 prefix=2 chunk={d} step={d} greedy_group={d}", .{ dsv41.prompt_chunk, batch.max_states, round.max_slots })));
 
 /// A prompt's first forward, before anything is built: both ranks' rows, logits mode and ids gathered and compared. The
 /// host hands both ranks the same forward and nothing else tells a rank what the other runs, so a difference fails the
@@ -1007,6 +1007,7 @@ test "dsv41_tp group: release projections preserve picks for staged and verified
 /// A model with everything a slot's state is made from and nothing a forward launches, so it needs no GPU.
 fn bareModel(mdl: *dsv41.Dsv41Model, c: *const config.Config) Model {
     mdl.dspark = null;
+    mdl.speed = .off;
     mdl.cfg = c.*;
     mdl.n_layers = c.num_hidden_layers;
     mdl.act = .bfloat16;
@@ -1277,6 +1278,9 @@ test "dsv41_tp prefix: validate before replacing a live slot, advance a matching
     try testing.expect(h.restore_at(&m, 2, snap, 3).isOk());
     try testing.expect(!h.begin_prompt(&m, 2, .of(&.{ 2, 2, 3, 4 }), .{}, 3, true).isOk());
     try testing.expect(!h.begin_prompt(&m, 2, .of(&ids), .{}, 1, true).isOk());
+    // Restoring a shorter boundary would change the prefill shape.
+    try testing.expectEqual(Verdict.Code.unsupported, h.begin_prompt(&m, 2, .of(&ids), .{}, 3, true).code);
+    mdl.speed = .prefix;
     try testing.expect(h.begin_prompt(&m, 2, .of(&ids), .{}, 3, true).isOk());
     const extended = m.at(2, 3).?;
     try testing.expectEqualSlices(u32, &ids, extended.prefix.prompt);

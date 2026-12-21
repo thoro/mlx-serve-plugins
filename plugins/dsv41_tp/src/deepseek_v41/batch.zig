@@ -42,10 +42,20 @@ pub const Speed = enum(i32) {
     off,
     head8,
     fast,
+    prefix,
+
+    pub fn quantizeHead(self: Speed) bool {
+        return self == .head8 or self == .fast;
+    }
+
+    pub fn splitPrompt(self: Speed) bool {
+        return self == .prefix or self == .fast;
+    }
 
     fn parse(value: []const u8) Speed {
         if (std.mem.eql(u8, value, "1")) return .fast;
         if (std.mem.eql(u8, value, "head8")) return .head8;
+        if (std.mem.eql(u8, value, "prefix")) return .prefix;
         return .off;
     }
 
@@ -59,6 +69,11 @@ test "only explicit speed settings permit a lossy conversion" {
     for ([_][]const u8{ "", "0", "false", "typo" }) |v| try std.testing.expectEqual(Speed.off, Speed.parse(v));
     try std.testing.expectEqual(Speed.head8, Speed.parse("head8"));
     try std.testing.expectEqual(Speed.fast, Speed.parse("1"));
+    try std.testing.expectEqual(Speed.prefix, Speed.parse("prefix"));
+    try std.testing.expect(!Speed.prefix.quantizeHead() and Speed.prefix.splitPrompt());
+    try std.testing.expect(Speed.head8.quantizeHead() and !Speed.head8.splitPrompt());
+    try std.testing.expect(Speed.fast.quantizeHead() and Speed.fast.splitPrompt());
+    try std.testing.expect(!Speed.off.quantizeHead() and !Speed.off.splitPrompt());
 }
 
 /// What a step over several requests launches that one request's step does not.

@@ -178,6 +178,10 @@ pub fn Hooks(comptime Model: type) type {
             const c = &st.prefix;
             if (c.restored.len != 0 and !std.mem.eql(u32, c.restored, ids[0..pos]))
                 return .refuse(.failed, "dsv41_tp: restored tokens differ from prompt");
+            // A shorter hit changes the prefill tile boundaries. Even with the original
+            // weights, that can change logprobs. Ask the host to restart both ranks cold.
+            if (pos > 0 and pos < ids.len - 1 and !m.mdl.speed.splitPrompt())
+                return .refuse(.unsupported, "dsv41_tp: preserve the cold prefill shape");
             if (pos == ids.len - 1 and !capture) {
                 c.deinit();
                 return .ok;

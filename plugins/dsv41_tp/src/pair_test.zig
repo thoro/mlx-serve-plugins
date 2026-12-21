@@ -754,6 +754,9 @@ fn checkPrefixes(comptime P: type, pair: *Pair(P)) !void {
 
         fn run(p: *@This(), rank: usize, m: *P.Model) !void {
             const h = P.table.cache.aux.?;
+            const saved_speed = m.mdl.speed;
+            defer m.mdl.speed = saved_speed;
+            m.mdl.speed = .prefix;
             var tokens: [29]u32 = undefined;
             for (&tokens, 0..) |*id, i| id.* = @intCast((3 * i + 1) % 8);
             var first: abi.Handle = null;
