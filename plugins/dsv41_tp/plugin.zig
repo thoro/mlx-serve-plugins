@@ -769,6 +769,7 @@ const Driven = struct {
     pub const unload = plugin_file.unload;
     pub const dist = &plugin_file.dist;
     pub const forward = run;
+    pub const start = plugin_file.Model.start;
     pub const together = runBatch;
 };
 const plugin_file = @This();
@@ -795,7 +796,7 @@ test "dsv41_tp drafts: a rewind leaves the state the kept rows alone leave" {
     try draft_test.rewinds(&mdl);
 }
 
-test "dsv41_tp batch: every request's logits are the bytes it gets alone, at 1 to 35 requests, through ends and reuse" {
+test "dsv41_tp batch: 1 to 35 requests repeat byte for byte and picks change only for gaps under 0.05 nats" {
     try batch_test.run(Driven, fixture.v41Files, 0);
 }
 

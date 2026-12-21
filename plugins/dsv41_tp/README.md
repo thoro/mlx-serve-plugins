@@ -22,9 +22,13 @@ requests makes the same three kinds of exchange one request's step makes, each c
 an Engram layer, one gather for the logits. The host's `--max-concurrent` sets how many requests are live; past 32 a step
 runs as several.
 
-A request's logits do not depend on who shares its steps. Work on a request's state runs on its own. A weight is read once
-for several rows only by kernels that compute each row apart or that copy MLX's one-row kernel, and the load checks the copy
-against MLX on that GPU (`batch.zig`). The output head, and a layer the fused kernels decline, run a row at a time.
+Plain steps of 2–16 requests use B3's compiled attention input and query projections over all rows.
+Each request reads and updates its own state. The two ranks must agree on verified IDs and logits, and a repeat
+of the same batch must be bit-exact. Changing the batch shape can change rounding, as in mlx-serve #727.
+For the 16-user comparison, repeat B3 and the plugin with the same requests in the same order. Check that each
+build repeats exactly. At the first differing greedy token of a request, B3's top-two logprob gap on the shared
+prefix must be **under 0.05 nats**. If the plugin picks a lower-ranked token, its gap from B3's winner must
+also meet that bound. The fixture applies the same rule using solo logits on fixed prefixes.
 
 ## Drafts
 
@@ -93,7 +97,7 @@ only the sidecar is new. Then start the pair with `--dist tensor`.
 | `src/deepseek_v41/batch.zig` | One decode step over several requests |
 | `src/deepseek_v41/dspark.zig`, `src/deepseek_v41/round.zig` | The drafter (copied and changed), and what a round verifies and keeps |
 | `src/pair_test.zig` | Both ranks in one process, which must end on the same logits and the same draft rounds |
-| `src/batch_test.zig` | Batched steps against each request alone, byte for byte |
+| `src/batch_test.zig` | Exact batch repeats and near-tied picks against solo steps |
 | `src/draft_test.zig` | Draft rounds against plain steps: tokens, logits and the state left behind |
 | `tests/` | The one-request pin against `07234cb` |
 | `src/write_fixture.zig` | `zig build fixture`: the pair test's pack, on disk |

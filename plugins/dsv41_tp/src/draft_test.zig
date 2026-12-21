@@ -255,7 +255,7 @@ fn Drive(comptime P: type) type {
             const pos: u32 = @intCast(self.n + self.t);
             const got = try self.rig.call(.batched_rows, &.{ 3, 2 }, &.{ 5, pos }, &.{ other, self.tokens[self.t] });
             self.t += 1;
-            try testing.expect(sameBytes(got[self.rig.vocab..], self.logits[self.t]));
+            try @import("batch_test.zig").expectRounding(self.logits[self.t], got[self.rig.vocab..]);
             self.rig.release(3);
             try testing.expectEqual(0, self.rig.m.slots.get(2).?.ds.len);
             for (0..3) |_| {

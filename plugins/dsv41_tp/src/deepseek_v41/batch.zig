@@ -1,13 +1,9 @@
 //! One decode token for each of several requests in one step, every rank in the same order: what one request's step runs a
 //! layer, with each of the ranks' two sums (attention, experts) and the head's gather carrying every request's row at once.
 //!
-//! A request's row gets the words its own one-row step gives it, whoever shares the step. Three kinds of work keep that:
-//!   - state (the window, the pool, the index keys, the picks, attention's scores) runs request by request on the one-row
-//!     step's own code (`fusedReads`, `tailPartials`), so no length or position of one reaches another;
-//!   - a launch takes several rows only where its kernel computes each of them apart (`in_proj`, `wq_b`, `wo_a`, `ffn_pre`,
-//!     the experts, the hc expand) or copies MLX's one-row kernel (`rowWords`), so a weight is read once for them;
-//!   - everything else (MLX's own products, whose sums round by the row count, and a layer the fused kernels decline) runs a
-//!     row at a time.
+//! Plain steps with 2–16 requests use B3's compiled attn_in and q_rows across the batch. Each request
+//! keeps its own position, window, pool, picks and attention scores. The two ranks and repeats of a batch
+//! must agree bit for bit. Changing the batch shape can change rounding (see batch_test.expectRounding).
 //!
 //! A draft round's verify (`verify`) is the same step with every row one request's: its state takes the rows in order, each
 //! before the next reads it, so row k gets the words of the k-th of as many one-row steps.
@@ -37,6 +33,9 @@ const launch_rows = @min(dsv41.tp_moe_cap, gtwin.max_rows, dkern.qmv_twin.max_ro
 
 /// What a step over several requests launches that one request's step does not.
 pub const Kernels = struct {
+    /// B3's position vector variants of the query and window kernels.
+    rope: ?mlx.mlx_fast_metal_kernel = null,
+    kv_row: ?mlx.mlx_fast_metal_kernel = null,
     /// `dkern.wo_a` with a position a row.
     wo_a: ?dkern.wo_a.Kernel = null,
     /// MLX's one-row mxfp8 product over several rows; null where this GPU's words are not MLX's (`twinAgrees`).
@@ -47,6 +46,10 @@ pub const Kernels = struct {
     pub fn init(gpa: std.mem.Allocator, m: *const Model) !Kernels {
         var k: Kernels = .{ .wo_a = try dkern.wo_a.buildRows() };
         errdefer k.deinit();
+        const rope = comptime dsv41.patched(dsv41.ROPE_TAIL_SOURCE, "float(row + off)", "float(off[row])");
+        const kv = comptime dsv41.patched(dsv41.KV_ROW_SOURCE, "float(l + off)", "float(off[l])");
+        k.rope = try dsv41.buildKernel("dsv41tp_rope_rows", &.{ "x", "periods", "off", "scal" }, &.{"out"}, rope, dsv41.FP8_HEADER);
+        k.kv_row = try dsv41.buildKernel("dsv41tp_kv_rows", &.{ "x", "w", "periods", "off", "eps" }, &.{"out"}, kv, dsv41.FP8_HEADER);
         k.twin = try dkern.qmv_twin.Twin.build();
         const on = try twinAgrees(gpa, m, &k.twin.?);
         if (!on) {
@@ -62,6 +65,8 @@ pub const Kernels = struct {
     }
 
     pub fn deinit(k: *Kernels) void {
+        if (k.rope) |x| _ = mlx.mlx_fast_metal_kernel_free(x);
+        if (k.kv_row) |x| _ = mlx.mlx_fast_metal_kernel_free(x);
         if (k.wo_a) |x| x.deinit();
         if (k.twin) |*t| t.deinit();
         k.* = .{};
@@ -173,6 +178,11 @@ const Step = struct {
     trace: ?*trace.Trace = null,
     topks: [max_states]A = @splat(none),
     cands: [max_states]A = @splat(none),
+
+    /// A verify has several consecutive rows of one request and keeps the lone-step kernels.
+    fn fewRows(b: *const Step) bool {
+        return b.states.len >= 2 and b.states.len <= dsv41.region_rows and b.states[0].verify == null;
+    }
 
     fn deinit(b: *Step) void {
         for (&b.topks, &b.cands) |*t, *c| {
@@ -386,14 +396,67 @@ fn engramIn(sc: *Scope, m: *const Model, sp: *const dsv41.Spans, li: usize) !A {
     return sp.xs[0];
 }
 
-/// This rank's attention output of every row on the fused decode kernels (`dsv41.blockFused`), `sa` the mixes' split; null
-/// (no state moved) where they decline the layer.
-fn fusedAttention(sc: *Scope, m: *Model, b: *Step, li: usize, x: A, sa: *Split) !?A {
-    const kp = &(m.dec.in_proj orelse return null);
-    const kq = m.dec.wq_b orelse return null;
+/// B3's two compiled regions. The query latent also feeds the indexer. Keep the existing
+/// profile buckets for attention input and query projection.
+const Queries = struct { h: A, q: A, kv: A, qr: A };
+
+fn qRows(sc: *Scope, m: *const Model, b: *const Step, li: usize, x: A, sa: *Split) !?Queries {
+    if (!b.fewRows()) return null;
+    var a: [4]A = undefined;
+    try dsv41.runRegion(sc, m, li, .attn_in, &.{ x, b.sp.pres[0] }, &a);
+    try b.lap(.in_proj, &a);
+    sa.* = .{ .pre = a[0], .post = a[1], .comb = a[2] };
+    var q: [3]A = undefined;
+    try dsv41.runRegion(sc, m, li, .q_rows, &.{a[3]}, &q);
+    return .{ .h = a[3], .q = q[0], .kv = q[1], .qr = q[2] };
+}
+
+/// The old fused launches also supplied the window, compressor and indexer. Use the same
+/// per-row products here, with every RoPE position taken from the owning request.
+pub fn projectRows(sc: *Scope, m: *Model, li: usize, at: []const usize, q: Queries, rows: []dsv41.FusedRows) !void {
+    const ly = &m.layers[li];
+    var offsets: [dsv41.region_rows]i32 = undefined;
+    for (at, offsets[0..at.len]) |n, *o| o.* = ci(n);
+    const pos = try sc.ints(offsets[0..at.len], &.{ci(at.len)});
+    const fwd = dsv41.ropeFor(m, li).fwd;
+    const heads = try dsv41.ropeQatOn(sc, m, m.batch.rope.?, q.q, fwd, pos, 1, null, null);
+    const kv = try dsv41.kvRowOn(sc, m, m.batch.kv_row.?, ly, fwd, q.kv, pos);
+    var comp: ?A = null;
+    if (ly.comp) |*cw| {
+        if (ly.ratio == 1) {
+            comp = try rowWords(sc, m, &cw.wkv, q.h);
+        } else {
+            const h = try sc.astype(q.h, .float32);
+            comp = if (dsv41.denseF32xServes(&cw.wkv, h)) try dsv41.denseF32xRows(sc, m, &cw.wkv, h) else try eachRow(sc, &cw.wkv, h);
+        }
+    }
+    var iw: ?A = null;
+    var iq: ?A = null;
+    if (ly.idx) |*idx| {
+        iw = try rowWords(sc, m, &idx.weights_proj, q.h);
+        const y = try rowWords(sc, m, &idx.wq_b, q.qr);
+        const z = try sc.reshape(y, &.{ ci(at.len), ci(m.cfg.dsv4_index_n_heads), ci(m.cfg.dsv4_index_head_dim) });
+        iq = try dsv41.ropeQatOn(sc, m, m.batch.rope.?, z, m.rope_yarn.fwd, pos, 1, .fp4_ue8m0, .float32);
+    }
+    try splitProjections(sc, rows, .{ .q = heads, .kv = kv, .comp = comp, .iw = iw, .iq = iq });
+}
+
+fn splitProjections(sc: *Scope, rows: []dsv41.FusedRows, all: dsv41.FusedRows) !void {
+    for (rows, 0..) |*o, k| o.* = .{
+        .q = try row(sc, all.q, k),
+        .kv = try row(sc, all.kv, k),
+        .comp = if (all.comp) |c| try row(sc, c, k) else null,
+        .iw = if (all.iw) |c| try row(sc, c, k) else null,
+        .iq = if (all.iq) |c| try row(sc, c, k) else null,
+    };
+}
+
+/// The original in_proj and wq_b launches for a lone request, verification or a larger step.
+fn fusedProjections(sc: *Scope, m: *Model, b: *Step, li: usize, x: A, sa: *Split, rows: []dsv41.FusedRows) !bool {
+    const kp = &(m.dec.in_proj orelse return false);
+    const kq = m.dec.wq_b orelse return false;
     const ly = &m.layers[li];
     const N = b.states.len;
-    var rows: [max_states]dsv41.FusedRows = undefined;
     var sas: [max_states]Split = undefined;
     var ins: [max_states]dkern.in_proj.Out = undefined;
     var i: usize = 0;
@@ -401,21 +464,26 @@ fn fusedAttention(sc: *Scope, m: *Model, b: *Step, li: usize, x: A, sa: *Split) 
         const lo, const hi = r;
         var pos: [dkern.max_rows]i32 = undefined;
         for (b.at[lo..hi], pos[0 .. hi - lo]) |n, *p| p.* = @intCast(n);
-        const a = try dkern.in_proj.run(sc, kp, m, ly, try sc.slice(x, 0, lo, hi), try sc.slice(b.sp.pres[0], 0, lo, hi)) orelse return null;
-        const w = try dkern.wq_b.run(sc, m, kq, ly, li, a.qa, a.kv, a.z, try sc.ints(pos[0 .. hi - lo], &.{ci(hi - lo)})) orelse return null;
+        const a = try dkern.in_proj.run(sc, kp, m, ly, try sc.slice(x, 0, lo, hi), try sc.slice(b.sp.pres[0], 0, lo, hi)) orelse return false;
+        const w = try dkern.wq_b.run(sc, m, kq, ly, li, a.qa, a.kv, a.z, try sc.ints(pos[0 .. hi - lo], &.{ci(hi - lo)})) orelse return false;
         ins[i] = a;
         sas[i] = w.sa;
-        for (rows[lo..hi], 0..) |*o, k| o.* = .{
-            .q = try row(sc, w.q, k),
-            .kv = try row(sc, w.kv_row, k),
-            .comp = if (a.comp) |c| try row(sc, c, k) else null,
-            .iw = if (a.iw) |c| try row(sc, c, k) else null,
-            .iq = if (w.q_idx) |c| try row(sc, c, k) else null,
-        };
+        try splitProjections(sc, rows[lo..hi], .{ .q = w.q, .kv = w.kv_row, .comp = a.comp, .iw = a.iw, .iq = w.q_idx });
     }
     try b.lap(.in_proj, ins[0..i]); // every launch of a kind together, as untraced
     try b.lap(.wq_b, .{ rows[0..N], sas[0..i] });
     sa.* = try joinSplits(sc, sas[0..i]);
+    return true;
+}
+
+/// This rank's attention output. No state moves until all projection kernels have accepted the layer.
+fn fusedAttention(sc: *Scope, m: *Model, b: *Step, li: usize, x: A, sa: *Split) !?A {
+    const N = b.states.len;
+    var rows: [max_states]dsv41.FusedRows = undefined;
+    if (try qRows(sc, m, b, li, x, sa)) |q| {
+        try projectRows(sc, m, li, b.at, q, rows[0..N]);
+        try b.lap(.wq_b, rows[0..N]);
+    } else if (!try fusedProjections(sc, m, b, li, x, sa, rows[0..N])) return null;
     var reads: [max_states]dsv41.FusedReads = undefined;
     for (b.states, rows[0..N], reads[0..N], 0..) |st, *rw, *rd, k| {
         var sh = b.shared(k);
@@ -532,20 +600,62 @@ test "dsv41_tp batch: wo_a takes eight rows at a time and stops at a change of s
     try std.testing.expectEqual(14, woAEnd(&parts, 6));
 }
 
+/// Count calls at a region boundary and echo the first argument in up to seven outputs.
+const RegionProbe = struct {
+    fn call(out: *mlx.mlx_vector_array, in: mlx.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
+        const calls: *usize = @ptrCast(@alignCast(payload.?));
+        calls.* += 1;
+        var x = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(x);
+        if (mlx.mlx_vector_array_get(&x, in, 0) != 0) return -1;
+        const ys: [7]A = @splat(x);
+        out.* = mlx.mlx_vector_array_new_data(&ys, ys.len);
+        return 0;
+    }
+};
+
+test "dsv41_tp batch: attn_in and q_rows each take all plain rows once at widths 2 through 16" {
+    const t = std.testing;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var sc = Scope.init(t.allocator, s);
+    defer sc.deinit();
+    var m: Model = undefined;
+    var regions = [_]@TypeOf(m.regions[0]){.{ .m = &m, .li = 0 }};
+    m.regions = &regions;
+    var calls: [2]usize = undefined;
+    for ([_]dsv41.Region{ .attn_in, .q_rows }, &calls) |kind, *count|
+        regions[0].fns[@backingInt(kind)] = mlx.mlx_closure_new_func_payload(&RegionProbe.call, count, null);
+    defer for (regions[0].fns) |f| {
+        if (f.ctx != null) _ = mlx.mlx_closure_free(f);
+    };
+    var st: State = .{ .gpa = t.allocator, .layers = &.{} };
+    const states: [max_states]*State = @splat(&st);
+    var ids: [max_states]i32 = undefined;
+    for (&ids, 0..) |*id, i| id.* = ci(i);
+    for (1..max_states + 1) |n| {
+        calls = .{ 0, 0 };
+        const x = try sc.ints(ids[0..n], &.{ci(n)});
+        var held: [4]A = @splat(x);
+        const sp = dsv41.spansOf(&held, 1, n, n, 0);
+        const b: Step = .{ .states = states[0..n], .sp = &sp, .at = undefined };
+        var sa: Split = undefined;
+        const got = try qRows(&sc, &m, &b, 0, x, &sa);
+        const few = n >= 2 and n <= 16;
+        try t.expectEqual(few, got != null);
+        for (calls) |count| try t.expectEqual(@as(usize, @intFromBool(few)), count);
+        if (got) |q| for ([_]A{ sa.pre, sa.post, sa.comb, q.h, q.q, q.kv, q.qr }) |y| {
+            try t.expectEqual(n, dim(y, 0));
+            try t.expectEqualSlices(i32, ids[0..n], mlx.mlx_array_data_int32(y).?[0..n]);
+        };
+        st.verify = .{ .n0 = 0, .rows = n, .pend = &.{} };
+        try t.expect(try qRows(&sc, &m, &b, 0, x, &sa) == null);
+        st.verify = null;
+    }
+}
+
 test "dsv41_tp batch: ffn_pre calls the region once through 16 rows, twice beyond" {
     // Count calls at the region boundary on CPU. Echo the stream in all seven outputs.
-    const Probe = struct {
-        fn call(out: *mlx.mlx_vector_array, in: mlx.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
-            const calls: *usize = @ptrCast(@alignCast(payload.?));
-            calls.* += 1;
-            var x = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(x);
-            if (mlx.mlx_vector_array_get(&x, in, 0) != 0) return -1;
-            const ys: [7]A = @splat(x);
-            out.* = mlx.mlx_vector_array_new_data(&ys, ys.len);
-            return 0;
-        }
-    };
     const s = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
     var sc = Scope.init(std.testing.allocator, s);
@@ -557,7 +667,7 @@ test "dsv41_tp batch: ffn_pre calls the region once through 16 rows, twice beyon
     m.layers = &layers;
     m.regions = &regions;
     var calls: usize = 0;
-    const f = mlx.mlx_closure_new_func_payload(&Probe.call, &calls, null);
+    const f = mlx.mlx_closure_new_func_payload(&RegionProbe.call, &calls, null);
     defer _ = mlx.mlx_closure_free(f);
     m.regions[0].fns[@backingInt(dsv41.Region.ffn_pre)] = f;
     var ids: [max_states]i32 = undefined;

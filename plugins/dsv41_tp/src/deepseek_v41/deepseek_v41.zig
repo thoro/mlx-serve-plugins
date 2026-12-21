@@ -2355,8 +2355,8 @@ pub fn ropeQat(sc: *Scope, m: *const Dsv41Model, x: A, periods: A, offset: A, sc
     return ropeQatOn(sc, m, m.rope_kernel, x, periods, offset, scale, qk, out_dt);
 }
 
-/// `ropeQat` on `kern`: `m.rope_kernel` with `offset` the first row's position, or `DecBatch.rope` with one a row.
-fn ropeQatOn(sc: *Scope, m: *const Dsv41Model, kern: mlx.mlx_fast_metal_kernel, x: A, periods: A, offset: A, scale: f32, qk: ?Qat, out_dt: ?mlx.mlx_dtype) !A {
+/// `ropeQat` on `kern`: `m.rope_kernel` with `offset` the first row's position, or `batch.Kernels.rope` with one a row.
+pub fn ropeQatOn(sc: *Scope, m: *const Dsv41Model, kern: mlx.mlx_fast_metal_kernel, x: A, periods: A, offset: A, scale: f32, qk: ?Qat, out_dt: ?mlx.mlx_dtype) !A {
     const n: usize = mlx.mlx_array_size(x);
     const scal = try sc.keep(mlx.mlx_array_new_data(&[_]f32{scale}, &[_]c_int{1}, 1, .float32));
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
@@ -3950,8 +3950,8 @@ pub fn kvRow(sc: *Scope, m: *Dsv41Model, ly: *const Layer, periods: A, kv: A, po
     return kvRowOn(sc, m, m.kv_row_kernel, ly, periods, kv, pos);
 }
 
-/// `kvRow` on `kern`: `m.kv_row_kernel` with `pos` the first row's position, or `DecBatch.kv_row` with one a row.
-fn kvRowOn(sc: *Scope, m: *Dsv41Model, kern: mlx.mlx_fast_metal_kernel, ly: *const Layer, periods: A, kv: A, pos: A) !A {
+/// `kvRow` on `kern`: `m.kv_row_kernel` with `pos` the first row's position, or `batch.Kernels.kv_row` with one a row.
+pub fn kvRowOn(sc: *Scope, m: *Dsv41Model, kern: mlx.mlx_fast_metal_kernel, ly: *const Layer, periods: A, kv: A, pos: A) !A {
     const L = dim(kv, 0);
     const D = dim(kv, 1);
     const eps = try sc.keep(mlx.mlx_array_new_data(&[_]f32{m.cfg.rms_norm_eps}, &[_]c_int{1}, 1, .float32));
@@ -4055,7 +4055,7 @@ pub fn denseF32x(sc: *Scope, m: *const Dsv41Model, l: *const Lin, x: A) !A {
 }
 
 /// Whether `denseF32x`'s kernel takes `l` over x's rows, at any row count.
-fn denseF32xServes(l: *const Lin, x: A) bool {
+pub fn denseF32xServes(l: *const Lin, x: A) bool {
     return l.s.ctx == null and mlx.mlx_array_dtype(l.w) != .float32 and dim(x, 1) % 128 == 0 and dim(l.w, 0) % dense_f32x_rps == 0;
 }
 
@@ -5148,7 +5148,7 @@ fn blockFused(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: *A, 
     return try tpFfn(sc, m, li, x, try tpSum(sc, m, ao), &w.sa, pre);
 }
 
-/// A state's rows of the fused projections (`in_proj`, `wq_b`): the query heads, the window rows, and where the layer has
+/// A state's projected rows for `fusedReads`: the query heads, the window rows, and where the layer has
 /// them the compressor's rows, the index head weights and queries.
 pub const FusedRows = struct { q: A, kv: A, comp: ?A, iw: ?A, iq: ?A };
 
@@ -6849,7 +6849,7 @@ pub fn spanIn(sc: *Scope, m: *Dsv41Model, gpa: std.mem.Allocator, sp: *const Spa
 /// projections, and the FFN half of the block.
 pub const region_rows = 16;
 
-pub const Region = enum { attn_in, q_kv, attn_out, ffn_pre };
+pub const Region = enum { attn_in, q_kv, q_rows, attn_out, ffn_pre };
 const LayerRegions = struct {
     m: *Dsv41Model,
     li: usize,
@@ -6932,6 +6932,11 @@ fn RegionBody(comptime kind: Region) type {
                 // the attention's input and position -> its query, window row and query latent
                 .q_kv => {
                     const pj = try qkvProj(&sc, m, ly, ropeFor(m, li).fwd, a[0], a[1]);
+                    res.* = mlx.mlx_vector_array_new_data(&.{ pj.q, pj.kv, pj.qr }, 3);
+                },
+                // Independent requests need their own positions after the shared projections.
+                .q_rows => {
+                    const pj = try qkvRows(&sc, m, ly, a[0]);
                     res.* = mlx.mlx_vector_array_new_data(&.{ pj.q, pj.kv, pj.qr }, 3);
                 },
                 // the inverse-roped attention heads -> the attention's output

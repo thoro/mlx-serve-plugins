@@ -163,13 +163,14 @@ fn Pair(comptime P: type) type {
     };
 }
 
-/// Both ranks run one program through the plugin's own `forward` and `together`. Their logits must be the same words, and a
-/// batched step's row the words its request got alone.
+/// Both ranks must agree byte for byte. Across batch shapes a different pick must
+/// trail the solo winner by less than 0.05 nats on the same prefix.
 pub fn run(comptime P: type, comptime pack: anytype) !void {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     var pair: Pair(P) = undefined;
     try pair.open(pack, false);
     defer pair.close();
+    try checkWidths(P, &pair);
     var prompt: [97]u32 = undefined;
     for (&prompt, 0..) |*t, i| t.* = @intCast((i * 37 + 11) % 96);
     // A prompt of three narrow spans (so its wide layers split their rows) and two steps after it; a second request alone;
@@ -200,15 +201,42 @@ pub fn run(comptime P: type, comptime pack: anytype) !void {
     };
     try pair.settle(Program{ .prompt = &prompt, .logits = &logits });
     for (logits[0], logits[1]) |a, b| try testing.expect(try same(a, b));
-    for ([_]usize{ 4, 5 }, [_]usize{ 7, 8 }, [_]c_int{ 0, 1 }) |alone, batched, at| {
-        const width = mlx.getShape(logits[0][alone])[1];
-        var row = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(row);
-        try mlx.check(mlx.mlx_slice(&row, logits[0][batched], &[_]c_int{ at, 0 }, 2, &[_]c_int{ at + 1, width }, 2, &[_]c_int{ 1, 1 }, 2, mlx.gpuStream()));
-        var own = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(own);
-        try mlx.check(mlx.mlx_contiguous(&own, row, false, mlx.gpuStream()));
-        try testing.expect(try same(logits[0][alone], own));
+    for ([_]usize{ 4, 5 }, [_]usize{ 7, 8 }, [_]usize{ 0, 1 }) |alone, batched, at| {
+        const width: usize = @intCast(mlx.getShape(logits[0][alone])[1]);
+        const mine = mlx.mlx_array_data_float32(logits[0][alone]).?[0..width];
+        const rows = mlx.mlx_array_data_float32(logits[0][batched]).?;
+        try @import("batch_test.zig").expectRounding(mine, rows[at * width ..][0..width]);
+    }
+}
+
+/// Settle each width separately so replay only has to converge over one step's collectives.
+fn checkWidths(comptime P: type, pair: *Pair(P)) !void {
+    const Program = struct {
+        n: usize,
+        logits: [2]A = @splat(.{ .ctx = null }),
+
+        fn run(p: *@This(), r: usize, m: *P.Model) !void {
+            var slots: [16]u32 = undefined;
+            var ids: [16]u32 = undefined;
+            for (0..p.n) |i| {
+                slots[i] = @intCast(100 + i);
+                ids[i] = @intCast(i * 13 + 3);
+                _ = try P.start(m, slots[i]);
+            }
+            defer for (slots[0..p.n]) |slot| P.table.release_slot.?(m, slot);
+            const y = try P.together(m, slots[0..p.n], ids[0..p.n], .last_row);
+            if (p.logits[r].ctx != null) _ = mlx.mlx_array_free(p.logits[r]);
+            p.logits[r] = y;
+        }
+    };
+    for (2..17) |n| {
+        var p: Program = .{ .n = n };
+        defer for (p.logits) |y| {
+            if (y.ctx != null) _ = mlx.mlx_array_free(y);
+        };
+        try pair.settle(&p);
+        try testing.expectEqual(@as(c_int, @intCast(n)), mlx.getShape(p.logits[0])[0]);
+        try testing.expect(try same(p.logits[0], p.logits[1]));
     }
 }
 
