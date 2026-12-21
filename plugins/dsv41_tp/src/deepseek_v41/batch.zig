@@ -36,8 +36,34 @@ const max_rows = @max(max_states, round.max_slots * verify_rows);
 /// The product twins and experts have independent launch limits.
 const launch_rows = @min(gtwin.max_rows, dkern.qmv_twin.max_rows);
 
+/// Only an explicit opt-in permits re-quantization or the reduced-precision
+/// grouped attention path. Unknown values retain the pack's original weights.
+pub const Speed = enum(i32) {
+    off,
+    head8,
+    fast,
+
+    fn parse(value: []const u8) Speed {
+        if (std.mem.eql(u8, value, "1")) return .fast;
+        if (std.mem.eql(u8, value, "head8")) return .head8;
+        return .off;
+    }
+
+    pub fn requested() Speed {
+        const value = std.c.getenv("DSV41TP_SPEED") orelse return .off;
+        return parse(std.mem.span(value));
+    }
+};
+
+test "only explicit speed settings permit a lossy conversion" {
+    for ([_][]const u8{ "", "0", "false", "typo" }) |v| try std.testing.expectEqual(Speed.off, Speed.parse(v));
+    try std.testing.expectEqual(Speed.head8, Speed.parse("head8"));
+    try std.testing.expectEqual(Speed.fast, Speed.parse("1"));
+}
+
 /// What a step over several requests launches that one request's step does not.
 pub const Kernels = struct {
+    fast: bool = false,
     /// B3's position vector variants of the query, window and merge kernels.
     rope: ?mlx.mlx_fast_metal_kernel = null,
     kv_row: ?mlx.mlx_fast_metal_kernel = null,
@@ -52,7 +78,8 @@ pub const Kernels = struct {
     trace: ?trace.Trace = null,
 
     pub fn init(gpa: std.mem.Allocator, m: *const Model) !Kernels {
-        var k: Kernels = .{ .wo_a = try dkern.wo_a.buildRows() };
+        var k: Kernels = .{ .wo_a = try dkern.wo_a.buildRows(), .fast = m.speed == .fast };
+        if (m.speed != .off) log.info("[dsv41_tp] DSV41TP_SPEED={s} enables lossy optimizations\n", .{@tagName(m.speed)});
         errdefer k.deinit();
         const rope = comptime dsv41.patched(dsv41.ROPE_TAIL_SOURCE, "float(row + off)", "float(off[row])");
         const kv = comptime dsv41.patched(dsv41.KV_ROW_SOURCE, "float(l + off)", "float(off[l])");
@@ -519,7 +546,7 @@ fn engramIn(sc: *Scope, m: *const Model, sp: *const dsv41.Spans, li: usize, time
 const Queries = struct { h: A, q: A, kv: A, qr: A };
 
 fn qRows(sc: *Scope, m: *const Model, b: *const Step, li: usize, x: A, sa: *Split) !?Queries {
-    if (!b.fewRows()) return null;
+    if (!b.fewRows() and !(m.batch.fast and b.slots > 1)) return null;
     var a: [4]A = undefined;
     try dsv41.runRegion(sc, m, li, .attn_in, &.{ x, b.sp.pres[0] }, &a);
     try b.lap(.in_proj, a);
@@ -616,7 +643,8 @@ fn fusedAttention(sc: *Scope, m: *Model, b: *Step, li: usize, x: A, sa: *Split) 
     // differences in the latent also feed the quantized index queries.
     var solo: ?dsv41.FusedRows = null;
     var launches: [max_projection_runs]dsv41.FusedRows = undefined;
-    if (try projectRuns(sc, m, &m.layers[li], b.at, x, b.sp.pres[0], sa, &launches, b.trace, projectionLimit(b.slots))) |parts| {
+    const runs = if (m.batch.fast and b.slots > 1) null else try projectRuns(sc, m, &m.layers[li], b.at, x, b.sp.pres[0], sa, &launches, b.trace, projectionLimit(b.slots));
+    if (runs) |parts| {
         const start = trace.startCut(b.trace);
         defer trace.endCut(b.trace, start);
         if (b.slots == 1 and N > 1 and parts.len == 1) solo = parts[0];
@@ -731,16 +759,17 @@ fn attentionParts(sc: *Scope, m: *Model, b: *const Step, li: usize, rows: []cons
 }
 
 fn joinedOut(sc: *Scope, m: *Model, b: *const Step, li: usize, rows: []const dsv41.FusedRows, reads: []const dsv41.FusedReads) !?A {
-    const few = b.fewRows();
+    const fast = m.batch.fast and b.slots > 1;
+    const few = b.fewRows() or fast;
     if (!few and m.batch.wo_a == null) return null;
     var buf: [max_rows]dkern.attn.Partials = undefined;
     const ready = try attentionParts(sc, m, b, li, rows, reads, buf[0..b.states.len]);
     // The solo MXFP8 kernel keeps the merged heads in f32 through inverse RoPE
     // and sums wo_a in head order. A BF16 merge can change the next index picks.
     const ly = &m.layers[li];
-    if (ready) |parts| if (try fusedOutput(sc, m, ly, b.at, parts, b.trace)) |out| return out;
+    if (!fast) if (ready) |parts| if (try fusedOutput(sc, m, ly, b.at, parts, b.trace)) |out| return out;
     if (!few) return null;
-    var runs: [dsv41.region_rows]A = undefined;
+    var runs: [max_rows]A = undefined;
     if (ready) |parts| return try attnOutRows(sc, m, b, li, try mergeHeads(sc, m, li, b.at, parts, &runs));
     // Even when a split kernel declines, only the scores and inverse RoPE are per request.
     const heads = runs[0..b.states.len];
