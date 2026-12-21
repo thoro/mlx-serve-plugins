@@ -41,13 +41,14 @@ pub fn build() !Kernel {
 
 /// Eight independent heads use 16 KiB of threadgroup memory. Keep them in f32 on the lone row's vector arm.
 pub const lone_rows = 8;
+pub const grid_rows = 128;
 
 /// `SOURCE` over rows that each have a position of their own: `meta` holds one a row, not the first row's. Up to
 /// `lone_rows` of them each get the words of their own one-row launch.
 const ROWS_SOURCE = dsv41.patched(
     dsv41.patched(SOURCE, "float(meta[0] + m);\n      const float t0 = pos * (1.0f / periods[p - ", "float(meta[m]);\n      const float t0 = pos * (1.0f / periods[p - "),
     "float(meta[0] + m);\n      const float t0 = pos * (1.0f / periods[p]), ",
-    "float(meta[m]);\n      const float t0 = pos * (1.0f / periods[p]), ",
+    "float(meta[start + m]);\n      const float t0 = pos * (1.0f / periods[p]), ",
 );
 
 pub fn buildRows() !Kernel {
@@ -96,7 +97,7 @@ pub const Plan = struct {
 };
 
 pub fn plan(rows: c_int, heads: c_int, splits: c_int, dim: c_int, groups: c_int, out_rank: c_int, rd: usize, positions: Positions, deal: Deal) ?Plan {
-    const cap: c_int = if (positions == .independent) lone_rows else decode.max_rows;
+    const cap: c_int = if (positions == .independent) grid_rows else decode.max_rows;
     const nax = positions == .consecutive and rows >= nax_rows;
     const nsg: c_int = if (nax) NAX_NSG else deal.nsg;
     const nr: c_int = if (nax) NAX_NR else NR;
@@ -104,21 +105,24 @@ pub fn plan(rows: c_int, heads: c_int, splits: c_int, dim: c_int, groups: c_int,
     const nt = nsg * nr * np;
     if (nsg < 1 or nsg > 32 or np < 1) return null;
     if (rows < 1 or rows > cap or splits < 1 or splits > 8 or dim != HD or groups < 1 or @mod(heads, groups) != 0) return null;
-    if (out_rank < nt or @mod(out_rank, nt) != 0 or groups * @divExact(out_rank, nt) > counter_words) return null;
+    if (out_rank < nt or @mod(out_rank, nt) != 0) return null;
+    const chunks = @divTrunc(rows + lone_rows - 1, lone_rows);
+    const tiles = @divExact(out_rank, nt) * chunks;
+    if (groups * tiles > counter_words) return null;
     const tg = nsg * 32;
     return .{
-        .grid = .{ @divExact(out_rank, nt) * tg, heads, 1 },
+        .grid = .{ tiles * tg, heads, 1 },
         .tg = .{ tg, 1, 1 },
         .out = .{ rows, groups * out_rank },
         .parts = .{ @divExact(heads, groups), rows, groups * out_rank },
-        .tiles = @divExact(out_rank, nt),
+        .tiles = tiles,
         .ints = .{
-            .{ .name = "R", .v = rows },                .{ .name = "S", .v = splits },
-            .{ .name = "H", .v = heads },               .{ .name = "D", .v = dim },
-            .{ .name = "RD", .v = ci(rd) },             .{ .name = "HPG", .v = @divExact(heads, groups) },
-            .{ .name = "OL", .v = out_rank },           .{ .name = "OW", .v = groups * out_rank },
-            .{ .name = "NSG", .v = nsg },               .{ .name = "NR", .v = nr },
-            .{ .name = "NAX", .v = @intFromBool(nax) }, .{ .name = "NP", .v = np },
+            .{ .name = "R", .v = @min(rows, lone_rows) }, .{ .name = "S", .v = splits },
+            .{ .name = "H", .v = heads },                 .{ .name = "D", .v = dim },
+            .{ .name = "RD", .v = ci(rd) },               .{ .name = "HPG", .v = @divExact(heads, groups) },
+            .{ .name = "OL", .v = out_rank },             .{ .name = "OW", .v = groups * out_rank },
+            .{ .name = "NSG", .v = nsg },                 .{ .name = "NR", .v = nr },
+            .{ .name = "NAX", .v = @intFromBool(nax) },   .{ .name = "NP", .v = np },
         },
     };
 }
@@ -184,5 +188,12 @@ test "wo_a: up to eight independent rows use the lone row's vector plan" {
             try t.expectEqual(@as(c_int, @intFromBool(n >= 4)), old.?.ints[10].v);
         } else try t.expect(old == null);
     }
-    try t.expect(plan(9, 16, 8, 512, 2, 256, 64, .independent, lone) == null);
+    for (9..grid_rows + 1) |n| {
+        const p = plan(ci(n), 16, 8, 512, 2, 256, 64, .independent, lone) orelse return error.DeclinedRows;
+        try t.expectEqual(ci((n + 7) / 8), p.tiles);
+        try t.expectEqual(8, p.ints[0].v);
+        try t.expectEqual(ci(n), p.parts[1]);
+        try t.expectEqual(p.tiles * p.tg[0], p.grid[0]);
+    }
+    try t.expect(plan(grid_rows + 1, 16, 8, 512, 2, 256, 64, .independent, lone) == null);
 }

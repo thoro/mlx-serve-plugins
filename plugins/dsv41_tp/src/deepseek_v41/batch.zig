@@ -749,7 +749,7 @@ fn attnOutRows(sc: *Scope, m: *const Model, b: *const Step, li: usize, runs: []c
 }
 
 fn positions(sc: *Scope, at: []const usize) !A {
-    var offsets: [dsv41.region_rows]i32 = undefined;
+    var offsets: [max_rows]i32 = undefined;
     for (at, offsets[0..at.len]) |n, *o| o.* = ci(n);
     return sc.ints(offsets[0..at.len], &.{ci(at.len)});
 }
@@ -809,18 +809,18 @@ pub fn joinedWoA(sc: *Scope, m: *const Model, ly: *const dsv41.Layer, kw: dkern.
         var hi = lo + 1;
         while (hi < parts.len and parts[hi].splits == parts[lo].splits) : (hi += 1) {
             const next = dim(parts[hi].acc, 0);
-            if (count + next > dkern.wo_a.lone_rows) break;
+            if (hi - lo >= dsv41.region_rows or count + next > dkern.wo_a.grid_rows) break;
             count += next;
         }
         const joined = try joinParts(sc, parts[lo..hi]);
         trace.endCut(timer, start);
-        // A users launch can span more rows than fit in the FP32 merge's threadgroup memory.
+        // Each grid shares the weight rows across independent eight-row tiles.
         var off: usize = 0;
         while (off < count) : (n += 1) {
             const cut_start = trace.startCut(timer);
-            const end = @min(count, off + dkern.wo_a.lone_rows);
+            const end = @min(count, off + dkern.wo_a.grid_rows);
             var piece = joined;
-            if (count > dkern.wo_a.lone_rows) for (&piece) |*x| {
+            if (count > dkern.wo_a.grid_rows) for (&piece) |*x| {
                 x.* = try sc.slice(x.*, 0, off, end);
             };
             const offsets = try positions(sc, at[pos + off .. pos + end]);

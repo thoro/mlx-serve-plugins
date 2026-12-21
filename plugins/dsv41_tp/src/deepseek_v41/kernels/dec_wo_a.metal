@@ -7,7 +7,12 @@
 const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
 const int tid = int(thread_position_in_threadgroup.x);
 const int h = int(threadgroup_position_in_grid.y), g = h / HPG, hh = h % HPG;
-const int tile = int(threadgroup_position_in_grid.x);
+// A head's row tiles sit side by side for weight reuse. Each has an independent
+// counter and partial slab. Only the last tile may have fewer than R live rows.
+const int rows = int(pacc_shape[0]), chunks = (rows + R - 1) / R;
+const int tile = int(threadgroup_position_in_grid.x) / chunks;
+const int chunk = int(threadgroup_position_in_grid.x) % chunks;
+const int start = chunk * R, live_rows = metal::min(R, rows - start);
 constexpr int NT = NSG * NR * NP, NTHR = NSG * 32, TILES = OL / NT, KW = HPG * D / 4, KG = HPG * D / 32, D4 = D / 4;
 // A merged row of the matrix units' tile, padded apart in the banks.
 constexpr int PITCH = D + 8;
@@ -93,7 +98,8 @@ if constexpr (NAX) {
 
   for (int it = tid; it < R * D4; it += NTHR) {
     const int m = it / D4, q = it % D4;
-    const uint base = (uint(m) * H + h) * S;
+    if (m >= live_rows) continue;
+    const uint base = (uint(start + m) * H + h) * S;
     float mx = sink[h];
     for (int j = 0; j < S; ++j) mx = metal::max(mx, pm[base + j]);
     float total = metal::exp(sink[h] - mx);
@@ -128,7 +134,7 @@ if constexpr (NAX) {
     #pragma clang loop unroll(full)
     for (int mm = 0; mm < MB; ++mm)
       #pragma clang loop unroll(full)
-      for (int j = 0; j < 4; ++j) xr[mm][j] = (m0 + mm < R) ? xs[(m0 + mm) * D4 + j * 32 + lane] : float4(0.0f);
+      for (int j = 0; j < 4; ++j) xr[mm][j] = (m0 + mm < live_rows) ? xs[(m0 + mm) * D4 + j * 32 + lane] : float4(0.0f);
     #pragma clang loop unroll(full)
     for (int r = 0; r < NR; ++r) {
       // e8m0 as 2^(e - 127), times the 2^8 the e4m3 bit placement leaves out.
@@ -136,10 +142,10 @@ if constexpr (NAX) {
       const float4 w0 = dsv41_wo_a_e4m3x4(cq[r].x), w1 = dsv41_wo_a_e4m3x4(cq[r].y), w2 = dsv41_wo_a_e4m3x4(cq[r].z), w3 = dsv41_wo_a_e4m3x4(cq[r].w);
       #pragma clang loop unroll(full)
       for (int mm = 0; mm < MB; ++mm) {
-        if (m0 + mm < R) {
+        if (m0 + mm < live_rows) {
           const int m = m0 + mm;
           const float v = metal::simd_sum(sc * (metal::dot(xr[mm][0], w0) + metal::dot(xr[mm][1], w1) + metal::dot(xr[mm][2], w2) + metal::dot(xr[mm][3], w3)));
-          if (lane == uint(r * R + m) % 32u) metal::atomic_store_explicit((device metal::atomic_float*)parts + (hh * R + m) * OW + rowp + r, v, metal::memory_order_relaxed);
+          if (lane == uint(r * R + m) % 32u) metal::atomic_store_explicit((device metal::atomic_float*)parts + (hh * rows + start + m) * OW + rowp + r, v, metal::memory_order_relaxed);
         }
       }
     }
@@ -151,16 +157,16 @@ metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq
 threadgroup_barrier(metal::mem_flags::mem_device);
 threadgroup bool last;
 if (tid == 0) {
-  const uint old = metal::atomic_fetch_add_explicit((device metal::atomic_uint*)counter + g * TILES + tile, 1u, metal::memory_order_relaxed);
+  const uint old = metal::atomic_fetch_add_explicit((device metal::atomic_uint*)counter + (g * TILES + tile) * chunks + chunk, 1u, metal::memory_order_relaxed);
   last = ((old + 1u) % uint(HPG)) == 0u;
 }
 threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 if (!last) return;
 metal::atomic_thread_fence(metal::mem_flags::mem_device, metal::memory_order_seq_cst, metal::thread_scope_device);
-for (int it = tid; it < R * NT; it += NTHR) {
+for (int it = tid; it < live_rows * NT; it += NTHR) {
   const int m = it / NT;
-  const uint o = uint(m) * OW + uint(g) * OL + uint(tile * NT + it % NT);
+  const uint o = uint(start + m) * OW + uint(g) * OL + uint(tile * NT + it % NT);
   float s = 0.0f;
-  for (int k = 0; k < HPG; ++k) s += metal::atomic_load_explicit((device metal::atomic_float*)parts + k * R * OW + o, metal::memory_order_relaxed);
+  for (int k = 0; k < HPG; ++k) s += metal::atomic_load_explicit((device metal::atomic_float*)parts + k * rows * OW + o, metal::memory_order_relaxed);
   out[o] = OT(s);
 }
