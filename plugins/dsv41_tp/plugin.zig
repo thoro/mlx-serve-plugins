@@ -419,6 +419,8 @@ fn stepRound(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
     var best: [1 + round.max_drafts]i32 = undefined;
     try dspark.greedy(gpa, m.mdl, logits, .{ .ctx = f.suppress_mask.ctx }, best[0..n]);
     const accepted = round.kept(best[0..n], r.ids[1..n]);
+    // The ABI returns only committed tokens. The test also needs the first refused proposal.
+    if (@import("builtin").is_test) Driven.last_block = r.block;
     try closeRound(m, &r, accepted);
     out.round = .{ .n = 1 + accepted, .accepted = accepted, .next_token = @intCast(best[accepted]), .rows = n, .position = r.st.n };
     @memcpy(out.round.tokens[0 .. 1 + accepted], r.ids[0 .. 1 + accepted]);
@@ -761,6 +763,7 @@ test "dsv41_tp: the same with Engram tables, whose rows a batched step reads and
 
 /// What the tests in `src/` drive of this file.
 const Driven = struct {
+    pub threadlocal var last_block: round.Block = .{};
     pub const Model = plugin_file.Model;
     pub const config = plugin_file.config;
     pub const table = plugin_file.table;

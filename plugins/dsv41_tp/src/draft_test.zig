@@ -7,7 +7,8 @@ const abi = kit.abi.plugin;
 const mlx = kit.mlx;
 const device = kit.mlx_device;
 const dsv41 = @import("deepseek_v41/deepseek_v41.zig");
-const Rig = @import("batch_test.zig").Rig;
+const batch_test = @import("batch_test.zig");
+const Rig = batch_test.Rig;
 const testing = std.testing;
 
 const A = mlx.mlx_array;
@@ -111,9 +112,33 @@ fn argmax(row: []const f32) u32 {
     return @intCast(best);
 }
 
-fn sameBytes(a: []const f32, b: []const f32) bool {
-    return std.mem.eql(u8, std.mem.sliceAsBytes(a), std.mem.sliceAsBytes(b));
+/// A proposal is tested against the plain pick *after* the committed input. Stop at
+/// the first refusal, since later rows no longer have the plain request's prefix.
+fn matchingDrafts(plain: []const u32, proposed: []const u32) u32 {
+    var k: u32 = 0;
+    while (k < proposed.len and plain[k] == proposed[k]) k += 1;
+    return k;
 }
+
+test "dsv41_tp drafts: count only proposals through the first mismatch" {
+    const plain = [_]u32{ 5, 5, 7, 5 };
+    try testing.expectEqual(2, matchingDrafts(&plain, &.{ 5, 5, 5, 5 }));
+    try testing.expectEqual(0, matchingDrafts(&plain, &.{}));
+    try testing.expectEqual(3, matchingDrafts(&plain, &.{ 5, 5, 7 }));
+}
+
+const Decision = struct {
+    rows: u32,
+    kept: u32,
+    next: u32,
+    end: u64,
+};
+
+const Comparison = struct {
+    step: usize,
+    plain: Decision,
+    round: Decision,
+};
 
 fn Drive(comptime P: type) type {
     return struct {
@@ -129,6 +154,31 @@ fn Drive(comptime P: type) type {
         t: usize = 0,
         kept: usize = 0,
         refused: usize = 0,
+        history: [follow]Comparison = undefined,
+        rounds: usize = 0,
+        scenario: []const u8 = "",
+
+        fn begin(self: *Self, scenario: []const u8) !void {
+            _ = try self.start(2, self.n);
+            self.scenario = scenario;
+            self.t = 0;
+            self.rounds = 0;
+        }
+
+        fn report(self: *const Self, field: []const u8) void {
+            std.debug.print("drafts {s} prompt={d} skip={d} failed {s} (plain / round)\n", .{ self.scenario, self.n, self.rig.m.mdl.ced_min_skip, field });
+            for (self.history[0..self.rounds], 0..) |h, i| {
+                const a = h.plain;
+                const b = h.round;
+                std.debug.print("round={d} step={d} rows={d}/{d} kept_drafts={d}/{d} refused={d}/{d} next_token={d}/{d} end_position={d}/{d}\n", .{
+                    i, h.step, a.rows, b.rows, a.kept, b.kept, a.rows -| (a.kept + 1), b.rows -| (b.kept + 1), a.next, b.next, a.end, b.end,
+                });
+            }
+        }
+
+        fn verifyRow(self: *const Self, width: usize, k: usize) batch_test.Row {
+            return .{ .arm = self.scenario, .width = width, .step = self.t + k, .row = k, .position = self.n + self.t + k };
+        }
 
         fn start(self: *Self, slot: u32, n: usize) ![]const f32 {
             var prompt: [40]u32 = undefined;
@@ -169,10 +219,11 @@ fn Drive(comptime P: type) type {
                 const rows = mlx.mlx_array_data_float32(a) orelse return error.NoData;
                 // Each row up to the first wrong draft is the plain step's after the same tokens.
                 for (0..out.round.n) |k| {
-                    if (!sameBytes(rows[k * self.rig.vocab ..][0..self.rig.vocab], self.logits[self.t + 1 + k])) {
-                        std.debug.print("prompt {d}, {d} tokens in: row {d} of {d} is not the plain step's\n", .{ self.n, self.t, k, out.round.n });
+                    self.verifyRow(out.round.n, k).check(self.logits[self.t + 1 + k], rows[k * self.rig.vocab ..][0..self.rig.vocab], true) catch {
+                        self.report("verify logits");
+                        std.debug.print("round={d} host_keeps={d} verified_rows={d}\n", .{ self.rounds, accepted, out.round.n });
                         return error.NotThePlainLogits;
-                    }
+                    };
                     if (k + 1 < out.round.n and out.round.tokens[k + 1] != self.tokens[self.t + 1 + k]) break;
                 }
                 try testing.expect(P.drafter.finish.?(self.rig.m, accepted, &out).isOk());
@@ -184,32 +235,55 @@ fn Drive(comptime P: type) type {
         }
 
         /// The round `r` committed the plain steps' own tokens and left their state.
-        fn took(self: *Self, r: abi.Round) !void {
-            try testing.expectEqual(r.n, r.accepted + 1);
+        fn took(self: *Self, r: abi.Round, rows: u32, kept: u32, after_batch: bool) !void {
+            const end = self.t + 1 + kept;
+            self.history[self.rounds] = .{
+                .step = self.t,
+                .plain = .{ .rows = rows, .kept = kept, .next = self.tokens[end], .end = self.n + end },
+                .round = .{ .rows = r.rows, .kept = r.accepted, .next = r.next_token, .end = r.position },
+            };
+            self.rounds += 1;
+            var field: []const u8 = "verified rows";
+            // The first extra accepted draft, or the first refused one, is the
+            // decision with a common prefix. Later logits cannot explain it.
+            var k = @min(kept, r.accepted);
+            errdefer {
+                self.report(field);
+                const picked = if (k < r.accepted and k + 1 < r.tokens.len) r.tokens[k + 1] else r.next_token;
+                self.verifyRow(r.rows, k).report(self.logits[self.t + 1 + k], picked);
+            }
+            try testing.expectEqual(rows, r.rows);
+            field = "kept drafts";
+            try testing.expectEqual(kept, r.accepted);
+            field = "committed rows";
+            try testing.expectEqual(r.accepted + 1, r.n);
+            field = "committed tokens";
+            for (1..r.n) |i| if (r.tokens[i] != self.tokens[self.t + i]) {
+                k = @intCast(i - 1);
+                break;
+            };
             try testing.expectEqualSlices(u32, self.tokens[self.t..][0..r.n], r.tokens[0..r.n]);
-            self.t += r.n;
-            try testing.expectEqual(self.tokens[self.t], r.next_token);
-            try testing.expectEqual(self.n + self.t, r.position);
+            field = "next token";
+            try testing.expectEqual(self.tokens[end], r.next_token);
+            field = "end position";
+            try testing.expectEqual(self.n + end, r.position);
+            field = "state digest";
+            if (!after_batch and try self.state(2) != self.states[end]) return error.NotThePlainState;
+            self.t = end;
             self.kept += r.accepted;
             self.refused += r.rows - r.n;
-            if (try self.state(2) == self.states[self.t]) return;
-            std.debug.print("prompt {d}, {d} tokens in: {d} of {d} rows kept, and not the plain steps' state\n", .{ self.n, self.t, r.n, r.rows });
-            return error.NotThePlainState;
         }
 
         /// The host's copies, right for `good` ids and wrong after them, at every width a verify takes; then as halves.
         fn copies(self: *Self) !void {
             for ([_]bool{ false, true }) |halves| {
-                _ = try self.start(2, self.n);
-                self.t = 0;
+                try self.begin(if (halves) "sampled copies" else "greedy copies");
                 for ([_]u32{ 0, 1, 2, 3, 5, 8, 15, 4, 0, 7 }, [_]u32{ 3, 0, 1, 12, 4, 7, 0, 1, 15, 8 }) |good, bad| {
                     var ids: [15]u32 = undefined;
                     @memcpy(ids[0..good], self.tokens[self.t + 1 ..][0..good]);
                     for (ids[good..][0..bad], self.t + 1 + good..) |*id, at| id.* = (self.tokens[@min(at, follow)] + 9) % 256;
                     const r = try self.round(ids[0 .. good + bad], 15, if (halves) good / 2 else null);
-                    try testing.expectEqual(1 + good + bad, r.rows);
-                    try testing.expectEqual(if (halves) good / 2 else good, r.accepted);
-                    try self.took(r);
+                    try self.took(r, 1 + good + bad, if (halves) good / 2 else good, false);
                 }
                 self.rig.release(2);
             }
@@ -217,17 +291,19 @@ fn Drive(comptime P: type) type {
 
         /// The drafter's own drafts.
         fn own(self: *Self) !void {
-            _ = try self.start(2, self.n);
-            self.t = 0;
+            try self.begin("DSpark");
             const block: u32 = @intCast(self.rig.m.mdl.dspark.?.block);
-            while (self.t + 1 + block <= follow) try self.took(try self.round(&.{}, block, null));
+            while (self.t + 1 + block <= follow) {
+                const r = try self.round(&.{}, block, null);
+                const ids = P.last_block.ids[0..P.last_block.n];
+                try self.took(r, 1 + P.last_block.n, matchingDrafts(self.tokens[self.t + 1 ..], ids), false);
+            }
             self.rig.release(2);
         }
 
         /// What the host may do around a round: give a verify up, cap it, end it at a stop id, ask for one that cannot start.
         fn edges(self: *Self) !void {
-            _ = try self.start(2, self.n);
-            self.t = 0;
+            try self.begin("cap and stop");
             const m = self.rig.m;
             var out: abi.ForwardOut = .{};
             try testing.expect(!P.drafter.finish.?(m, 0, &out).isOk());
@@ -237,33 +313,31 @@ fn Drive(comptime P: type) type {
             _ = mlx.mlx_array_free(.{ .ctx = out.logits.ctx });
             // The state stands past the open rows: a step from before them is refused.
             try testing.expect(!P.drafter.step(m, &f, &out).isOk());
-            try self.took(try self.round(self.tokens[1..4], 2, 2));
+            try self.took(try self.round(self.tokens[1..4], 2, 2), 3, 2, false);
             f = .{ .mode = .decode, .rows = 1, .tokens = .of(self.tokens[self.t..][0..1]), .slots = .of(&.{2}), .positions = .of(&.{pos + 3}), .accept_cap = 9, .draft_ids = .of(&.{ 1, 300, 2 }), .stop_ids = .of(&.{300}) };
             try testing.expect(P.drafter.step(m, &f, &out).isOk());
-            try testing.expectEqual(2, out.round.rows);
-            try self.took(out.round);
+            try self.took(out.round, 2, @intFromBool(self.tokens[self.t + 1] == 1), false);
             self.rig.release(2);
             try testing.expectEqual(0, m.slots.count());
         }
 
         /// A request that drafted, then shared a step, goes on in rounds of its one committed token and holds no windows.
         fn company(self: *Self) !void {
-            _ = try self.start(2, self.n);
-            self.t = 0;
-            try self.took(try self.round(self.tokens[1..4], 3, null));
+            try self.begin("before shared step");
+            try self.took(try self.round(self.tokens[1..4], 3, null), 4, 3, false);
             const other = argmax(try self.start(3, 5));
             const pos: u32 = @intCast(self.n + self.t);
             const got = try self.rig.call(.batched_rows, &.{ 3, 2 }, &.{ 5, pos }, &.{ other, self.tokens[self.t] });
+            const shared: batch_test.Row = .{ .arm = "shared step", .width = 2, .step = self.t, .row = 1, .position = pos };
+            shared.check(self.logits[self.t + 1], got[self.rig.vocab..], false) catch |err| {
+                self.report("shared logits");
+                return err;
+            };
             self.t += 1;
-            try @import("batch_test.zig").expectRounding(self.logits[self.t], got[self.rig.vocab..]);
             self.rig.release(3);
             try testing.expectEqual(0, self.rig.m.slots.get(2).?.ds.len);
-            for (0..3) |_| {
-                const r = try self.round(&.{}, 3, null);
-                try testing.expectEqual(1, r.rows);
-                try testing.expectEqual(self.tokens[self.t + 1], r.next_token);
-                self.t += 1;
-            }
+            self.scenario = "after shared step";
+            for (0..3) |_| try self.took(try self.round(&.{}, 3, null), 1, 0, true);
             self.rig.release(2);
         }
     };
@@ -285,7 +359,10 @@ pub fn run(comptime P: type, comptime pack: anytype, rank: u32) !void {
         try off.plain(n);
         try on.plain(n);
         // The drafter reads the trunk and changes nothing in it.
-        for (off.logits, on.logits) |a, b| try testing.expect(sameBytes(a, b));
+        for (off.logits, on.logits, 0..) |a, b, t| {
+            const row: batch_test.Row = .{ .arm = if (t == 0) "prompt" else "drafter enabled", .width = 1, .step = t -| 1, .row = 0, .position = n + t - 1 };
+            try row.check(a, b, true);
+        }
         try on.copies();
         on.kept = 0;
         on.refused = 0;

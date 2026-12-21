@@ -19,6 +19,64 @@ const gpa = std.heap.c_allocator;
 
 const near_tie_nats: f32 = 0.05;
 
+fn topTwo(row: []const f32) [2]usize {
+    const best = std.mem.findMax(f32, row);
+    var second: usize = if (best == 0) 1 else 0;
+    for (row, 0..) |v, i| {
+        if (i != best and v > row[second]) second = i;
+    }
+    return .{ best, second };
+}
+
+/// Coordinates of the input token whose logits predict the next token, all zero-based.
+pub const Row = struct {
+    arm: []const u8,
+    width: usize,
+    step: usize,
+    row: usize,
+    position: usize,
+
+    /// A greedy draft round hands back just the pick. The deficit always uses the reference logits.
+    pub fn report(r: Row, reference: []const f32, picked: usize) void {
+        const print = std.debug.print;
+        const best, const second = topTwo(reference);
+        print("{s} width={d} step={d} row={d} position={d} reference_top2=[{d} ({d}), {d} ({d})] top2_gap={d} plain_pick={d} actual_pick={d}", .{
+            r.arm, r.width, r.step, r.row, r.position, best, reference[best], second, reference[second], reference[best] - reference[second], best, picked,
+        });
+        if (picked < reference.len)
+            print(" reference_at_pick={d} pick_gap={d} nats", .{ reference[picked], reference[best] - reference[picked] });
+        // Peer.gather duplicates the local shard. The global runner-up can be the winner's copy.
+        const half = reference.len / 2;
+        if (half >= 2 and std.mem.eql(f32, reference[0..half], reference[half..])) {
+            const rival = topTwo(reference[0..half])[1];
+            print(" local_runner_up={d} ({d}) local_gap={d}", .{ rival, reference[rival], reference[best] - reference[rival] });
+        }
+        print("\n", .{});
+    }
+
+    pub fn check(r: Row, reference: []const f32, got: []const f32, exact: bool) !void {
+        errdefer {
+            const pick = std.mem.findMax(f32, got);
+            r.report(reference, pick);
+            var delta: f32 = 0;
+            for (reference, got) |a, b| delta = @max(delta, @abs(a - b));
+            std.debug.print("actual_logit={d} actual_at_plain_pick={d} max_abs_delta={d}\n", .{ got[pick], got[std.mem.findMax(f32, reference)], delta });
+        }
+        if (exact)
+            try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(reference), std.mem.sliceAsBytes(got))
+        else
+            try expectRounding(reference, got);
+    }
+};
+
+test "dsv41_tp batch: distinguish the copied winner from the local runner-up" {
+    const ref = [_]f32{ 1, 3, 2, 1, 3, 2 };
+    try testing.expectEqual([2]usize{ 1, 4 }, topTwo(&ref));
+    try testing.expectEqual([2]usize{ 1, 2 }, topTwo(ref[0..3]));
+    try testing.expectEqual([2]usize{ 0, 1 }, topTwo(&.{ 3, 3, 2 }));
+    try testing.expectError(error.WideGap, expectRounding(&ref, &.{ 1, 2, 3, 1, 2, 3 }));
+}
+
 /// The plugin's near-tie gate is stricter than the host's. At the first divergence,
 /// the reference logit gap equals the logprob gap. Check the actual pick even if
 /// another candidate is closer to the winner.
@@ -223,10 +281,9 @@ pub fn Rig(comptime P: type) type {
                 const want = self.alone[r.k][r.t];
                 const have = got[i * self.vocab ..][0..self.vocab];
                 // At 35 the final three slots rotate into the first 32 on the next step.
-                if (n == 1 or (n > 16 and n <= 32))
-                    try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want), std.mem.sliceAsBytes(have))
-                else
-                    try expectRounding(want, have);
+                const at: Row = .{ .arm = "batch", .width = n, .step = r.t - 1, .row = i, .position = positions[i] };
+                errdefer std.debug.print("slot={d} request={d} input={d}\n", .{ r.slot, r.k, ids[i] });
+                try at.check(want, have, n == 1 or (n > 16 and n <= 32));
             }
         }
 
