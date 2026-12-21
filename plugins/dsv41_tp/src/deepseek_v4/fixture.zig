@@ -401,18 +401,26 @@ fn v41ReleaseLayer(p: *Pack, pfx: []const u8, ratio: u8, kv: bool, ix: bool) !vo
 
 /// A pack in the release's formats (`v41_release_config`), about 200 MB: for the tests, not for a server.
 pub fn v41ReleaseFiles(a: std.mem.Allocator, seed: u64) ![]const File {
-    return v41ReleasePack(a, seed, v41_release_config, 0);
+    return v41ReleasePack(a, seed, v41_release_config, 0, false);
+}
+
+const release_dspark_config = dsparkConfig(v41_release_config, "0, 2, 2, 1, 1", "3, 4", 4, 2);
+
+/// The same head and trunk as v41ReleaseFiles, followed by two DSpark stages.
+/// The peaked draft fixture has only zeros on rank one's half of the head.
+pub fn v41ReleaseReplayFiles(a: std.mem.Allocator, seed: u64) ![]const File {
+    return v41ReleasePack(a, seed, release_dspark_config, 2, false);
 }
 
 /// `v41ReleaseFiles` with two DSpark stages, under the release's names.
 pub fn v41ReleaseDsparkFiles(a: std.mem.Allocator, seed: u64) ![]const File {
-    return v41ReleasePack(a, seed, comptime dsparkConfig(v41_release_config, "0, 2, 2, 1, 1", "3, 4", 4, 2), 2);
+    return v41ReleasePack(a, seed, release_dspark_config, 2, true);
 }
 
-fn v41ReleasePack(a: std.mem.Allocator, seed: u64, config: []const u8, stages: usize) ![]const File {
+fn v41ReleasePack(a: std.mem.Allocator, seed: u64, config: []const u8, stages: usize, peaked: bool) ![]const File {
     var p = Pack.init(a, seed);
     try p.affine("embed", &.{v41_vocab}, 1024, 8, 64);
-    if (stages > 0) try p.peaked("head", v41_vocab, 1024, 8, 64, 5, 7, 1.0) else try p.affine("head", &.{v41_vocab}, 1024, 8, 64);
+    if (peaked) try p.peaked("head", v41_vocab, 1024, 8, 64, 5, 7, 1.0) else try p.affine("head", &.{v41_vocab}, 1024, 8, 64);
     try p.norm("norm.weight", 1024);
     for ([_]u8{ 0, 2, 2, 1, 1 }, 0..) |ratio, li| {
         var pfx_buf: [32]u8 = undefined;

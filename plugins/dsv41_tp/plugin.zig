@@ -925,6 +925,10 @@ test "dsv41_tp batch: release projections preserve picks across three rotating s
     try batch_test.releasePair(Driven);
 }
 
+test "dsv41_tp group: release projections preserve picks for staged and verified rows" {
+    try batch_test.releaseGroup(Driven);
+}
+
 /// A model with everything a slot's state is made from and nothing a forward launches, so it needs no GPU.
 fn bareModel(mdl: *dsv41.Dsv41Model, c: *const config.Config) Model {
     mdl.dspark = null;

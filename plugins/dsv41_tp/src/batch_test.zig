@@ -631,6 +631,81 @@ pub fn releasePair(comptime P: type) !void {
     for (live) |r| rig.release(r.slot);
 }
 
+/// Start with nine proposal and nine verify rows, crossing both launch limits.
+/// Drop the third slot, then verify seven rows from six proposals. Reject all
+/// drafts so requests 5 and 11 keep the fixed prefixes of releasePair.
+pub fn releaseGroup(comptime P: type) !void {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    var rig: Rig(P) = undefined;
+    try rig.open(@import("deepseek_v4/fixture.zig").v41ReleaseReplayFiles, 1, true);
+    defer rig.close();
+    const nd = P.drafter;
+    const requests = [_]usize{ 5, 11, 6 };
+    const slots = [_]u32{ 105, 111, 106 };
+    const solo = [_]u32{ 205, 211, 206 };
+    for (requests, slots, solo) |k, slot, ref| {
+        _ = try rig.prompt(slot, k);
+        _ = try rig.prompt(ref, k);
+    }
+    rig.m.mdl.batch.trace = .{};
+    for ([_]u32{ 3, 2, 2 }, [_]usize{ 9, 7, 7 }, 0..) |n, width, t| {
+        var ids: [3]u32 = undefined;
+        var pos: [3]u32 = undefined;
+        var fs: [3]abi.Forward = undefined;
+        var outs: [3]abi.ForwardOut = @splat(.{});
+        for (requests[0..n], 0..) |k, i| {
+            ids[i] = stepToken(k, t);
+            pos[i] = @intCast(lens[k] + t);
+            fs[i] = .{
+                .mode = .verify,
+                .rows = 1,
+                .tokens = .of(ids[i..][0..1]),
+                .slots = .of(slots[i..][0..1]),
+                .positions = .of(pos[i..][0..1]),
+                .accept_cap = @intCast(3 - i),
+                .settles_round = true,
+            };
+        }
+        try testing.expect(nd.verify_group.?(rig.m, &fs, &outs, n).isOk());
+        defer for (outs[0..n]) |o| {
+            _ = mlx.mlx_array_free(.{ .ctx = o.logits.ctx });
+        };
+        try testing.expect(nd.finish_group.?(rig.m, &slots, &.{ 0, 0, 0 }, &outs, n).isOk());
+        const r = &rig.m.mdl.batch.trace.?.round;
+        try testing.expectEqual(n * 3, r.staged * r.block);
+        try testing.expectEqual(width, r.rows);
+        if (r.waits) {
+            try testing.expect(r.draft.us.get(.wo_a) > 0);
+            try testing.expect(r.verify.us.get(.wo_a) > 0);
+        }
+        // Copy the actual proposals into a single-slot verify for an identical
+        // prefix at every row, including proposals the host did not keep.
+        for (outs[0..n], fs[0..n], 0..) |*o, f, i| {
+            try testing.expectEqual(1 + f.accept_cap, o.round.n);
+            try testing.expectEqual(ids[i], o.round.tokens[0]);
+            try testing.expectEqual(pos[i] + 1, o.round.position);
+            var one = f;
+            one.slots = .of(solo[i..][0..1]);
+            one.draft_ids = .of(o.round.tokens[1..o.round.n]);
+            var ref: abi.ForwardOut = .{};
+            try testing.expect(nd.verify.?(rig.m, &one, &ref).isOk());
+            const want: A = .{ .ctx = ref.logits.ctx };
+            defer _ = mlx.mlx_array_free(want);
+            const got: A = .{ .ctx = o.logits.ctx };
+            try dsv41.evalAll(&.{ want, got });
+            try testing.expectEqualSlices(c_int, &.{ @intCast(o.round.n), @intCast(rig.vocab) }, mlx.getShape(got));
+            try testing.expectEqualSlices(c_int, mlx.getShape(got), mlx.getShape(want));
+            for (0..o.round.n) |j| {
+                const row: Row = .{ .arm = "group verify", .width = width, .step = t, .row = j, .position = pos[i] + j };
+                const lo = j * rig.vocab;
+                errdefer std.debug.print("slot={d} request={d} input={d}\n", .{ slots[i], requests[i], o.round.tokens[j] });
+                try row.check(mlx.mlx_array_data_float32(want).?[lo..][0..rig.vocab], mlx.mlx_array_data_float32(got).?[lo..][0..rig.vocab], false);
+            }
+            try testing.expect(nd.finish.?(rig.m, 0, &ref).isOk());
+        }
+    }
+}
+
 pub fn run(comptime P: type, comptime pack: anytype, rank: u32) !void {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     var rig: Rig(P) = undefined;
