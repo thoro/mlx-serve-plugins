@@ -1,9 +1,10 @@
 //! One decode token for each of several requests in one step, every rank in the same order: what one request's step runs a
 //! layer, with each of the ranks' two sums (attention, experts) and the head's gather carrying every request's row at once.
 //!
-//! Plain steps with 2–16 requests use B3's compiled attn_in, q_rows and attn_out across the batch. Each request
-//! keeps its own position, window, pool, picks and attention scores. The two ranks and repeats of a batch
-//! must agree bit for bit. Changing the batch shape can change rounding (see batch_test.expectRounding).
+//! Plain steps with 2–16 requests use B3's compiled attn_in, q_rows and attn_out and run the head once
+//! across the batch. Each request keeps its own position, window, pool, picks and attention scores.
+//! Both ranks and repeats of a batch must agree bit for bit. Changing the batch shape can change
+//! rounding (see batch_test.expectRounding).
 //!
 //! A draft round's verify (`verify`) is the same step with every row one request's: its state takes the rows in order, each
 //! before the next reads it, so row k gets the words of the k-th of as many one-row steps.
@@ -333,9 +334,7 @@ fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u
 
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
-    var parts: [max_states]A = undefined;
-    for (parts[0..N], 0..) |*p, k| p.* = try dsv41.headOf(&sc, m, try dsv41.hcCollapse(&sc, try row(&sc, sp.xs[0], k), try row(&sc, sp.pres[0], k)));
-    const logits = try dsv41.headJoin(&sc, m, try sc.concat(parts[0..N], 0));
+    const logits = try dsv41.headJoin(&sc, m, try headRows(&sc, m, &b));
     try dsv41.asyncEvalAll(&.{logits});
     try b.lap(.head, logits);
     if (tr) |t| t.end(trace.now());
@@ -343,6 +342,19 @@ fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u
     for (states) |st| st.n += 1;
     if (states[0].ds.len > 0) dsv41.hold(&states[0].verify.?.main, try sc.concat(b.main[0..m.dspark.?.targets.len], -1));
     return sc.out(logits);
+}
+
+/// B3 collapses each request separately, then normalizes and projects the joined rows.
+fn headRows(sc: *Scope, m: *const Model, b: *const Step) !A {
+    const together = b.fewRows();
+    var parts: [max_states]A = undefined;
+    const rows = parts[0..b.states.len];
+    for (rows, 0..) |*p, k| {
+        const h = try dsv41.hcCollapse(sc, try row(sc, b.sp.xs[0], k), try row(sc, b.sp.pres[0], k));
+        p.* = if (together) h else try dsv41.headOf(sc, m, h);
+    }
+    const joined = try sc.concat(rows, 0);
+    return if (together) dsv41.headOf(sc, m, joined) else joined;
 }
 
 fn logTrace(tr: ?*trace.Trace, next: usize) void {
@@ -729,6 +741,55 @@ test "dsv41_tp batch: attn_out projects all heads in one call across split bound
         try dsv41.evalAll(&.{y});
         try t.expectEqual(n, dim(y, 0));
         try t.expectEqualSlices(i32, ids[0..n], mlx.mlx_array_data_int32(y).?[0..n]);
+    }
+}
+
+test "dsv41_tp batch: one head product for 2 to 16 plain rows, preserving row order and vocabulary padding" {
+    const t = std.testing;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var sc = Scope.init(t.allocator, s);
+    defer sc.deinit();
+    // Row i selects column i. The three logits of the last shard are padded to four
+    // for the gather, so the shape [rows, 3] identifies the actual head product.
+    const d = 64;
+    var x: [max_states][d]f32 = @splat(@splat(0));
+    for (&x, 0..) |*r, i| r[i] = 1;
+    const stream = try sc.keep(mlx.mlx_array_new_data(&x, &[_]c_int{ max_states, 1, d }, 3, .float32));
+    const pre = try sc.ones(&.{ max_states, 1 }, .float32);
+    var m: Model = undefined;
+    m.cfg.rms_norm_eps = 0;
+    m.norm = try sc.ones(&.{d}, .float32);
+    const w = try sc.reshape(try sc.astype(try sc.arange(0, 3 * d), .float32), &.{ 3, d });
+    m.head_part = .{ .lin = .{ .w = w }, .lo = 4, .hi = 7, .rows = 4, .size = 2 };
+    var st: State = .{ .gpa = t.allocator, .layers = &.{} };
+    const states: [max_states]*State = @splat(&st);
+    for ([_]bool{ false, true }) |verifying| {
+        for (1..(if (verifying) @as(usize, verify_rows) else max_states) + 1) |n| {
+            if (verifying) st.verify = .{ .n0 = 0, .rows = n, .pend = &.{} };
+            var held = [_]A{ stream, pre, none, none };
+            const sp = dsv41.spansOf(&held, 1, n, n, 0);
+            const b: Step = .{ .states = states[0..n], .sp = &sp, .at = undefined };
+            var step_sc = Scope.init(t.allocator, s);
+            defer step_sc.deinit();
+            const y = try headRows(&step_sc, &m, &b);
+            const width = if (!verifying and n >= 2 and n <= 16) n else 1;
+            var products: usize = 0;
+            for (step_sc.items.items) |a| {
+                const shape = mlx.getShape(a);
+                if (shape.len != 2 or shape[1] != 3 or shape[0] == d) continue;
+                try t.expectEqual(ci(width), shape[0]);
+                products += 1;
+            }
+            try t.expectEqual(n / width, products);
+            try t.expectEqualSlices(c_int, &.{ ci(n), 4 }, mlx.getShape(y));
+            try dsv41.evalAll(&.{y});
+            const data = mlx.mlx_array_data_float32(y).?;
+            for (0..n) |i| {
+                for (0..3) |j| try t.expectApproxEqAbs(@as(f32, @floatFromInt(8 * (j * d + i))), data[4 * i + j], 0.001);
+                try t.expectEqual(0, data[4 * i + 3]);
+            }
+        }
     }
 }
 

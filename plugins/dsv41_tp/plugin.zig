@@ -806,6 +806,7 @@ test "dsv41_tp batch: the same on the fused decode kernels, in the release's wei
 
 /// A model with everything a slot's state is made from and nothing a forward launches, so it needs no GPU.
 fn bareModel(mdl: *dsv41.Dsv41Model, c: *const config.Config) Model {
+    mdl.dspark = null;
     mdl.cfg = c.*;
     mdl.n_layers = c.num_hidden_layers;
     mdl.act = .bfloat16;

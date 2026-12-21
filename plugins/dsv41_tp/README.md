@@ -23,6 +23,8 @@ an Engram layer, one gather for the logits. The host's `--max-concurrent` sets h
 runs as several.
 
 Plain steps of 2–16 requests use B3's compiled attention input, query projections and attention output over all rows.
+After each request's hidden state is collapsed, a single final norm and vocabulary projection cover the whole batch.
+One request, draft verification and steps of 17–32 requests keep their original kernels.
 Each request reads and updates its own state. The two ranks must agree on verified IDs and logits, and a repeat
 of the same batch must be bit-exact. Changing the batch shape can change rounding, as in mlx-serve #727.
 For the 16-user comparison, repeat B3 and the plugin with the same requests in the same order. Check that each
