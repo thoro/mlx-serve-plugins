@@ -156,7 +156,7 @@ pub const Kernels = struct {
             if (std.c.getenv("DSV41TP_WIDE_HC")) |v| {
                 k.wide_hc = std.mem.eql(u8, std.mem.span(v), "1") and m.resident_hc_fuse and
                     m.hc_tg == 1024 and m.act == .bfloat16 and m.cfg.hidden_size == 5120 and m.cfg.dsv4_hc_mult == 4;
-                if (k.wide_hc) log.info("[dsv41_tp] DSV41TP_WIDE_HC=1 expands once before FFN mixes at 17 to 64 rows\n", .{});
+                if (k.wide_hc) log.info("[dsv41_tp] DSV41TP_WIDE_HC=1 expands once before FFN mixes at 17 to 128 rows\n", .{});
             }
             if (std.c.getenv("DSV41TP_OVERLAP_ENGRAM")) |v| k.overlap_engram = std.mem.eql(u8, std.mem.span(v), "1");
             if (k.overlap_engram) log.info("[dsv41_tp] DSV41TP_OVERLAP_ENGRAM=1 submits local attention before the first Engram gather\n", .{});
@@ -1136,15 +1136,15 @@ fn rowAttention(sc: *Scope, m: *Model, b: *Step, li: usize, x: A, sa: *Split) !A
 }
 
 fn useWideHc(k: *const Kernels, n: usize) bool {
-    return k.fast and k.wide_hc and n > dsv41.region_rows and n <= 64;
+    return k.fast and k.wide_hc and n > dsv41.region_rows and n <= 128;
 }
 
-test "dsv41_tp batch: wide FFN mix requires fast mode, opt-in and 17 to 64 rows" {
+test "dsv41_tp batch: wide FFN mix requires fast mode, opt-in and 17 to 128 rows" {
     var k: Kernels = .{};
     for ([_]bool{ false, true }) |fast| for ([_]bool{ false, true }) |enabled| {
         k.fast = fast;
         k.wide_hc = enabled;
-        for (0..max_rows + 1) |n| try std.testing.expectEqual(fast and enabled and n >= 17 and n <= 64, useWideHc(&k, n));
+        for (0..max_rows + 1) |n| try std.testing.expectEqual(fast and enabled and n >= 17 and n <= 128, useWideHc(&k, n));
     };
 }
 
