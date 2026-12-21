@@ -1709,4 +1709,27 @@ fn checkPairedMerge(rows: [4]usize, sa: usize, sb: usize, seed: u64) !void {
         try t.expectEqualSlices(c_int, &.{ n, 32, 512 }, mlx.getShape(y));
         try t.expect(try sameBytes(x, y, &sc));
     }
+    if (std.c.getenv("DSV41TP_MERGE_BENCH") == null or seed != 42) return;
+    for (0..2) |block| {
+        const batch = parts[2 * block ..][0..2];
+        const reps = 8;
+        var samples: [2][11]i64 = undefined;
+        for (0..samples[0].len) |i| for (0..2) |j| {
+            const arm = (i + j) % 2;
+            m.batch.split_merge = if (arm == 0) null else pair;
+            var tmp = Scope.init(std.heap.c_allocator, s);
+            defer tmp.deinit();
+            var out: [reps]A = undefined;
+            const start = trace.now();
+            for (&out) |*o| {
+                var runs: [2]A = undefined;
+                const ys = try mergeHeads(&tmp, &m, 0, at[0..64], batch, &runs);
+                try t.expectEqual(1, ys.len);
+                o.* = ys[0];
+            }
+            try dsv41.evalAll(&out);
+            samples[arm][i] = trace.now() - start;
+        };
+        std.debug.print("\n[merge] splits={d} rows=64 reps={d} concat={any} paired={any}\n", .{ batch[0].splits, reps, samples[0], samples[1] });
+    }
 }
