@@ -479,29 +479,75 @@ fn rowAttention(sc: *Scope, m: *Model, b: *Step, li: usize, x: A, sa: *Split) !A
     return sc.concat(ys[0..N], 0);
 }
 
-/// `dsv41.ffnPre` of every row: several a launch on `ffnPreOne`, else a row at a time.
-fn ffnIn(sc: *Scope, m: *const Model, li: usize, x: A, ao: A, sa: *const Split) ![7]A {
+/// Keep the lone step's fused launch. From two rows use the compiled region, whose gate sums each row on its own.
+pub fn ffnIn(sc: *Scope, m: *const Model, li: usize, x: A, ao: A, sa: *const Split) ![7]A {
     const N = dim(x, 0);
-    var parts: [max_states][7]A = undefined;
-    for ([_]usize{ dsv41.ffn_pre_counter_words, 1 }) |most| {
-        var i: usize = 0;
-        while (cut(N, most, i)) |r| : (i += 1) {
-            const lo, const hi = r;
-            const xr = try sc.slice(x, 0, lo, hi);
-            const ar = try sc.slice(ao, 0, lo, hi);
-            const sr = try splitRows(sc, sa, lo, hi);
-            if (most == 1) try dsv41.ffnPre(sc, m, li, xr, ar, &sr, &parts[i]) else if (!try dsv41.ffnPreOne(sc, m, &m.layers[li], xr, ar, &sr, &parts[i])) break;
-        } else {
-            var out: [7]A = undefined;
-            for (&out, 0..) |*o, j| {
-                var xs: [max_states]A = undefined;
-                for (parts[0..i], xs[0..i]) |p, *v| v.* = p[j];
-                o.* = try sc.concat(xs[0..i], 0);
-            }
-            return out;
+    var out: [7]A = undefined;
+    if (N == 1) {
+        try dsv41.ffnPre(sc, m, li, x, ao, sa, &out);
+        return out;
+    }
+    const most = dsv41.region_rows;
+    const runs = (max_states + most - 1) / most;
+    var parts: [runs][7]A = undefined;
+    var i: usize = 0;
+    while (cut(N, most, i)) |r| : (i += 1) {
+        const lo, const hi = r;
+        const xr = if (N <= most) x else try sc.slice(x, 0, lo, hi);
+        const ar = if (N <= most) ao else try sc.slice(ao, 0, lo, hi);
+        const sr = if (N <= most) sa.* else try splitRows(sc, sa, lo, hi);
+        try dsv41.runRegion(sc, m, li, .ffn_pre, &.{ xr, ar, sr.pre, sr.post, sr.comb }, &parts[i]);
+    }
+    if (i == 1) return parts[0];
+    for (&out, 0..) |*o, j| {
+        var xs: [runs]A = undefined;
+        for (parts[0..i], xs[0..i]) |p, *v| v.* = p[j];
+        o.* = try sc.concat(xs[0..i], 0);
+    }
+    return out;
+}
+
+test "dsv41_tp batch: ffn_pre calls the region once through 16 rows, twice beyond" {
+    // Count calls at the region boundary on CPU. Echo the stream in all seven outputs.
+    const Probe = struct {
+        fn call(out: *mlx.mlx_vector_array, in: mlx.mlx_vector_array, payload: ?*anyopaque) callconv(.c) c_int {
+            const calls: *usize = @ptrCast(@alignCast(payload.?));
+            calls.* += 1;
+            var x = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(x);
+            if (mlx.mlx_vector_array_get(&x, in, 0) != 0) return -1;
+            const ys: [7]A = @splat(x);
+            out.* = mlx.mlx_vector_array_new_data(&ys, ys.len);
+            return 0;
+        }
+    };
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var sc = Scope.init(std.testing.allocator, s);
+    defer sc.deinit();
+    var m: Model = undefined;
+    m.dec = .{};
+    var layers: [1]dsv41.Layer = undefined;
+    var regions = [_]@TypeOf(m.regions[0]){.{ .m = &m, .li = 0 }};
+    m.layers = &layers;
+    m.regions = &regions;
+    var calls: usize = 0;
+    const f = mlx.mlx_closure_new_func_payload(&Probe.call, &calls, null);
+    defer _ = mlx.mlx_closure_free(f);
+    m.regions[0].fns[@backingInt(dsv41.Region.ffn_pre)] = f;
+    var ids: [max_states]i32 = undefined;
+    for (&ids, 0..) |*id, i| id.* = @intCast(i);
+    for (2..max_states + 1) |n| {
+        calls = 0;
+        const x = try sc.ints(ids[0..n], &.{ci(n)});
+        const ys = try ffnIn(&sc, &m, 0, x, x, &.{ .pre = x, .post = x, .comb = x });
+        try std.testing.expectEqual(@as(usize, if (n <= 16) 1 else 2), calls);
+        try dsv41.evalAll(&ys);
+        for (ys) |y| {
+            try std.testing.expectEqual(n, dim(y, 0));
+            try std.testing.expectEqualSlices(i32, ids[0..n], mlx.mlx_array_data_int32(y).?[0..n]);
         }
     }
-    unreachable;
 }
 
 test "dsv41_tp batch: a step's rows are cut into near-equal runs, every row in one" {

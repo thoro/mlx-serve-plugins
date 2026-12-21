@@ -8,6 +8,7 @@ const abi = kit.abi.plugin;
 const mlx = kit.mlx;
 const device = kit.mlx_device;
 const dsv41 = @import("deepseek_v41/deepseek_v41.zig");
+const batch = @import("deepseek_v41/batch.zig");
 const wo_a = @import("deepseek_v41/decode/wo_a.zig");
 const testing = std.testing;
 
@@ -254,17 +255,75 @@ pub fn Rig(comptime P: type) type {
     };
 }
 
+const widths = [_]usize{ 2, 3, 8, 9, 16 };
+
+fn randomArray(sc: *dsv41.Scope, rnd: std.Random, shape: []const c_int, dt: mlx.mlx_dtype) !A {
+    var len: usize = 1;
+    for (shape) |d| len *= @intCast(d);
+    const vals = try gpa.alloc(f32, len);
+    defer gpa.free(vals);
+    for (vals) |*v| v.* = 2 * rnd.float(f32) - 1;
+    return sc.astype(try sc.keep(mlx.mlx_array_new_data(vals.ptr, shape.ptr, @intCast(shape.len), .float32)), dt);
+}
+
+/// Both launches have been evaluated. Compare the raw words, including f32 mixes and route weights.
+fn expectRow(stage: []const u8, got: A, n: usize, i: usize, lone: A) !void {
+    try testing.expectEqual(mlx.mlx_array_dtype(lone), mlx.mlx_array_dtype(got));
+    try testing.expectEqual(1, mlx.getShape(lone)[0]);
+    try testing.expectEqual(@as(c_int, @intCast(n)), mlx.getShape(got)[0]);
+    try testing.expectEqualSlices(c_int, mlx.getShape(lone)[1..], mlx.getShape(got)[1..]);
+    const size = mlx.mlx_array_size(lone) * mlx.mlx_array_itemsize(lone);
+    const want = mlx.mlx_array_data_uint8(lone).?[0..size];
+    const have = mlx.mlx_array_data_uint8(got).?[i * size ..][0..size];
+    if (!std.mem.eql(u8, want, have)) {
+        std.debug.print("{s} row {d} of {d} differs from its lone launch\n", .{ stage, i, n });
+        return error.NotItsOwnRow;
+    }
+}
+
+fn checkFfnPre(m: *const dsv41.Dsv41Model) !void {
+    var rnd: std.Random.DefaultPrng = .init(7);
+    const d: c_int = @intCast(m.cfg.hidden_size);
+    const hc: c_int = @intCast(m.cfg.dsv4_hc_mult);
+    for (widths) |n| {
+        var sc = dsv41.Scope.init(gpa, m.s);
+        defer sc.deinit();
+        const rows: c_int = @intCast(n);
+        const x = try randomArray(&sc, rnd.random(), &.{ rows, hc, d }, m.act);
+        const ao = try randomArray(&sc, rnd.random(), &.{ rows, d }, m.act);
+        const z = try randomArray(&sc, rnd.random(), &.{ rows, (2 + hc) * hc }, .float32);
+        const sa = try dsv41.hcSplitWide(&sc, m, z, try dsv41.hcEps(&sc, m));
+        const got = try batch.ffnIn(&sc, m, 0, x, ao, &sa);
+        try dsv41.evalAll(&got);
+        for (0..n) |i| {
+            const sp: dsv41.Split = .{
+                .pre = try sc.slice(sa.pre, 0, i, i + 1),
+                .post = try sc.slice(sa.post, 0, i, i + 1),
+                .comb = try sc.slice(sa.comb, 0, i, i + 1),
+            };
+            var lone: [7]A = undefined;
+            try testing.expect(try dsv41.ffnPreOne(&sc, m, &m.layers[0], try sc.slice(x, 0, i, i + 1), try sc.slice(ao, 0, i, i + 1), &sp, &lone));
+            try dsv41.evalAll(&lone);
+            for (got, lone, [_][]const u8{ "stream", "pre", "post", "comb", "norm", "routes", "weights" }) |a, b, name|
+                try expectRow(name, a, n, i, b);
+        }
+    }
+}
+
 pub fn run(comptime P: type, comptime pack: anytype, rank: u32) !void {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     var rig: Rig(P) = undefined;
     try rig.open(pack, rank, false);
     defer rig.close();
+    if (comptime pack == @import("deepseek_v4/fixture.zig").v41ReleaseFiles) {
+        try checkFfnPre(rig.m.mdl);
+    }
     try rig.overlaps();
     try rig.runAlone();
     try rig.repeats(10);
     const tracing = &rig.m.mdl.batch.trace;
     tracing.* = null;
-    try rig.widths(&.{ 1, 2, 4, 16, 17, 31, 32, 35 });
+    try rig.widths(&.{ 1, 2, 3, 4, 8, 9, 16, 17, 31, 32, 35 });
     try rig.churn();
     // `DSV41TP_PROFILE`: the steps that wait and the ones between them give the same bytes.
     tracing.* = .{};
