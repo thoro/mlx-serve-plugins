@@ -5215,7 +5215,7 @@ pub const FusedReads = struct { comp: A = none, topk: A = none, fresh: ?dkern.at
 /// A state's window write, pool step and index picks for its rows at p0: all of the layer that moves the state.
 pub fn fusedReads(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, rows: *const FusedRows, p0: usize, sh: *Shared) !FusedReads {
     const fresh = try writeWindow(sc, m, &st.layers[li], rows.kv, p0);
-    var out = try fusedPicks(sc, m, st, li, rows, p0, sh, false);
+    var out = try fusedPicks(sc, m, st, li, rows, p0, dim(rows.kv, 0), sh, false);
     out.fresh = fresh;
     return out;
 }
@@ -5240,11 +5240,11 @@ pub fn poolVerify(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, rows: *cons
 }
 
 /// The visible keys are cut to the same prefix even if the whole block has already pooled.
-pub fn fusedPicks(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, rows: *const FusedRows, p0: usize, sh: *Shared, pooled: bool) !FusedReads {
+pub fn fusedPicks(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, rows: *const FusedRows, p0: usize, count: usize, sh: *Shared, pooled: bool) !FusedReads {
     const ly = &m.layers[li];
     var out: FusedReads = .{ .fresh = null };
     if (ly.ratio > 0) {
-        const clen = (p0 + dim(rows.kv, 0)) / ly.ratio;
+        const clen = (p0 + count) / ly.ratio;
         if (!pooled) if (ly.comp) |*cw| if (!try compressFused(sc, m, st, li, rows.comp.?, p0)) try compressFrom(sc, m, st, li, cw, rows.comp.?, p0);
         if (ly.idx) |_| sh.topk = if (clen == 0) none else try indexerQ(sc, m, st, li, rows.iw.?, rows.iq.?, p0, sh);
         out.topk = sh.topk;

@@ -594,10 +594,10 @@ fn qRows(sc: *Scope, m: *const Model, b: *const Step, li: usize, x: A, sa: *Spli
 /// The compiled projections leave the window, compressor and indexer to this step.
 /// Take every RoPE position from the owning request.
 pub fn projectRows(sc: *Scope, m: *Model, li: usize, at: []const usize, q: Queries, rows: []dsv41.FusedRows, timer: ?*trace.Timer) !void {
-    _ = try projectBlock(sc, m, li, at, q, rows, timer);
+    _ = try projectBlock(sc, m, li, at, q, rows, timer, false);
 }
 
-fn projectBlock(sc: *Scope, m: *Model, li: usize, at: []const usize, q: Queries, rows: []dsv41.FusedRows, timer: ?*trace.Timer) !dsv41.FusedRows {
+fn projectBlock(sc: *Scope, m: *Model, li: usize, at: []const usize, q: Queries, rows: []dsv41.FusedRows, timer: ?*trace.Timer, grouped: bool) !dsv41.FusedRows {
     const ly = &m.layers[li];
     const pos = try positions(sc, at);
     const fwd = dsv41.ropeFor(m, li).fwd;
@@ -623,18 +623,24 @@ fn projectBlock(sc: *Scope, m: *Model, li: usize, at: []const usize, q: Queries,
     const split = trace.startCut(timer);
     defer trace.endCut(timer, split);
     const all: dsv41.FusedRows = .{ .q = heads, .kv = kv, .comp = comp, .iw = iw, .iq = iq };
-    try splitProjections(sc, rows, all);
+    try splitProjections(sc, rows, all, grouped);
     return all;
 }
 
-fn splitProjections(sc: *Scope, rows: []dsv41.FusedRows, all: dsv41.FusedRows) !void {
+/// A grouped launch reads the query block directly and writes each slot's window once.
+/// Only a declined attention launch needs individual query views.
+fn splitProjections(sc: *Scope, rows: []dsv41.FusedRows, all: dsv41.FusedRows, grouped: bool) !void {
     for (rows, 0..) |*o, k| o.* = .{
-        .q = try row(sc, all.q, k),
-        .kv = try row(sc, all.kv, k),
+        .q = if (grouped) none else try row(sc, all.q, k),
+        .kv = if (grouped) none else try row(sc, all.kv, k),
         .comp = if (all.comp) |c| try row(sc, c, k) else null,
         .iw = if (all.iw) |c| try row(sc, c, k) else null,
         .iq = if (all.iq) |c| try row(sc, c, k) else null,
     };
+}
+
+fn queryRow(sc: *Scope, rw: dsv41.FusedRows, qblock: ?A, k: usize) !A {
+    return if (rw.q.ctx != null) rw.q else row(sc, qblock.?, k);
 }
 
 const max_projection_runs = (max_rows + dkern.max_rows - 1) / dkern.max_rows;
@@ -684,6 +690,7 @@ fn fusedAttention(sc: *Scope, m: *Model, b: *Step, li: usize, x: A, sa: *Split) 
     // differences in the latent also feed the quantized index queries.
     var solo: ?dsv41.FusedRows = null;
     var joined: ?dsv41.FusedRows = null;
+    const grouped = b.slots > 1 and m.batch.users != null;
     var launches: [max_projection_runs]dsv41.FusedRows = undefined;
     const runs = if (m.batch.fast and b.slots > 1) null else try projectRuns(sc, m, &m.layers[li], b.at, x, b.sp.pres[0], sa, &launches, b.trace, projectionLimit(b.slots));
     if (runs) |parts| {
@@ -696,19 +703,18 @@ fn fusedAttention(sc: *Scope, m: *Model, b: *Step, li: usize, x: A, sa: *Split) 
         var lo: usize = 0;
         for (parts) |part| {
             const hi = lo + dim(part.q, 0);
-            try splitProjections(sc, rows[lo..hi], part);
+            try splitProjections(sc, rows[lo..hi], part, grouped and joined != null);
             lo = hi;
         }
     } else {
         const q = try qRows(sc, m, b, li, x, sa) orelse return null;
-        joined = try projectBlock(sc, m, li, b.at, q, rows[0..N], b.trace);
-        try b.lap(.wq_b, rows[0..N]);
+        joined = try projectBlock(sc, m, li, b.at, q, rows[0..N], b.trace, grouped);
+        try b.lap(.wq_b, joined.?);
     }
     const first = b.states[0];
     const fresh = if (solo) |run_rows| try dsv41.writeWindow(sc, m, &first.layers[li], run_rows.kv, b.at[0]) else null;
     var pooled = if (solo) |*run_rows| try dsv41.poolVerify(sc, m, first, li, run_rows) else false;
     var reads: [max_rows]dsv41.FusedReads = undefined;
-    const grouped = b.slots > 1 and m.batch.users != null;
     for (b.states, rows[0..N], reads[0..N], 0..) |st, *rw, *rd, k| {
         var sh = b.shared(k);
         if (grouped and (k == 0 or st != b.states[k - 1])) {
@@ -727,14 +733,18 @@ fn fusedAttention(sc: *Scope, m: *Model, b: *Step, li: usize, x: A, sa: *Split) 
             } else try writeWindow(sc, &st.layers[li].win, b.at[k], rows[k..][0..count]);
         }
         if (!pooled) b.enter(li, k);
-        rd.* = if (grouped or solo != null) try dsv41.fusedPicks(sc, m, st, li, rw, b.at[k], &sh, pooled) else try dsv41.fusedReads(sc, m, st, li, rw, b.at[k], &sh);
+        rd.* = if (grouped or solo != null) try dsv41.fusedPicks(sc, m, st, li, rw, b.at[k], 1, &sh, pooled) else try dsv41.fusedReads(sc, m, st, li, rw, b.at[k], &sh);
         b.keep(k, &sh);
     }
     try b.lapStates(li);
     if (solo) |run_rows| if (try soloOut(sc, m, b, li, run_rows.q, fresh, reads[0..N])) |ao| return ao;
-    if (try joinedOut(sc, m, b, li, rows[0..N], reads[0..N], if (joined) |j| j.q else null)) |ao| return ao;
+    const qblock = if (joined) |j| j.q else null;
+    if (try joinedOut(sc, m, b, li, rows[0..N], reads[0..N], qblock)) |ao| return ao;
     var ys: [max_rows]A = undefined;
-    for (ys[0..N], b.states, 0..) |*y, st, k| y.* = try dsv41.fusedAttnOut(sc, m, st, li, &rows[k], b.at[k], reads[k]);
+    for (ys[0..N], b.states, 0..) |*y, st, k| {
+        rows[k].q = try queryRow(sc, rows[k], qblock, k);
+        y.* = try dsv41.fusedAttnOut(sc, m, st, li, &rows[k], b.at[k], reads[k]);
+    }
     return try sc.concat(ys[0..N], 0);
 }
 
@@ -799,9 +809,11 @@ fn attentionParts(sc: *Scope, m: *Model, b: *const Step, li: usize, rows: []cons
                 users[count] = .{ .win = st.layers[li].win, .p0 = b.at[start], .reads = reads[start..hi] };
             }
             if (hi > lo + 1) {
-                var qs: [dkern.attn.USERS * verify_rows]A = undefined;
-                for (rows[lo..hi], qs[0 .. hi - lo]) |rw, *q| q.* = rw.q;
-                const q = if (qblock) |all| try sc.slice(all, 0, lo, hi) else try sc.concat(qs[0 .. hi - lo], 0);
+                const q = if (qblock) |all| try sc.slice(all, 0, lo, hi) else blk: {
+                    var qs: [dkern.attn.USERS * verify_rows]A = undefined;
+                    for (rows[lo..hi], qs[0 .. hi - lo]) |rw, *x| x.* = rw.q;
+                    break :blk try sc.concat(qs[0 .. hi - lo], 0);
+                };
                 if (try dkern.attn.usersPartials(sc, ku, m, q, users[0..count], scale)) |p| {
                     const logged = &m.batch.users_logged[@intFromBool(picks > 0)];
                     if (!logged.*) {
@@ -815,7 +827,7 @@ fn attentionParts(sc: *Scope, m: *Model, b: *const Step, li: usize, rows: []cons
             }
         };
         const rd = reads[lo];
-        parts[n] = try dsv41.tailPartials(sc, m, ka, rows[lo].q, b.states[lo].layers[li].win, rd.fresh, rd.comp, rd.topk, b.at[lo], scale) orelse return null;
+        parts[n] = try dsv41.tailPartials(sc, m, ka, try queryRow(sc, rows[lo], qblock, lo), b.states[lo].layers[li].win, rd.fresh, rd.comp, rd.topk, b.at[lo], scale) orelse return null;
         lo += 1;
     }
     return parts[0..n];
@@ -836,8 +848,8 @@ fn joinedOut(sc: *Scope, m: *Model, b: *const Step, li: usize, rows: []const dsv
     if (ready) |parts| return try attnOutRows(sc, m, b, li, try mergeHeads(sc, m, li, b.at, parts, &runs));
     // Even when a split kernel declines, only the scores and inverse RoPE are per request.
     const heads = runs[0..b.states.len];
-    for (heads, b.states, b.at, rows, reads) |*o, st, n, rw, rd|
-        o.* = try dsv41.attnDecode(sc, m, ly, rw.q, st.layers[li].win, rd.comp, rd.topk, n, dsv41.attnScale(m), dsv41.ropeFor(m, li).inv);
+    for (heads, b.states, b.at, rows, reads, 0..) |*o, st, n, rw, rd, k|
+        o.* = try dsv41.attnDecode(sc, m, ly, try queryRow(sc, rw, qblock, k), st.layers[li].win, rd.comp, rd.topk, n, dsv41.attnScale(m), dsv41.ropeFor(m, li).inv);
     return try attnOutRows(sc, m, b, li, heads);
 }
 
@@ -1385,5 +1397,28 @@ test "dsv41_tp solo dense head: Metal verify matches single-row MLX products bit
         const got = try headRows(&sc, &m, &b);
         try t.expectEqualSlices(c_int, &.{ ci(n), width }, mlx.getShape(got));
         try t.expect(try sameBytes(got, try sc.slice(gold, 0, 0, n), &sc));
+    }
+}
+
+test "grouped projections keep index rows and recover exact queries on fallback" {
+    const t = std.testing;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var sc = Scope.init(t.allocator, s);
+    defer sc.deinit();
+    const x = try sc.reshape(try sc.arange(0, 12), &.{ 4, 3 });
+    const all: dsv41.FusedRows = .{ .q = x, .kv = x, .comp = x, .iw = x, .iq = x };
+    var rows: [4]dsv41.FusedRows = undefined;
+    for ([_]bool{ true, false }) |grouped| {
+        const before = sc.items.items.len;
+        try splitProjections(&sc, &rows, all, grouped);
+        try t.expectEqual(rows.len * @as(usize, if (grouped) 3 else 5), sc.items.items.len - before);
+        for (rows, 0..) |rw, k| {
+            const q = try queryRow(&sc, rw, if (grouped) x else null, k);
+            for ([_]A{ q, rw.iw.?, rw.iq.?, rw.comp.? }) |a| {
+                try mlx.check(mlx.mlx_array_eval(a));
+                try t.expectEqualSlices(i32, &.{ ci(k * 3), ci(k * 3 + 1), ci(k * 3 + 2) }, mlx.mlx_array_data_int32(a).?[0..3]);
+            }
+        }
     }
 }
