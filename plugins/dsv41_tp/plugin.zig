@@ -189,7 +189,7 @@ fn drafting(ctx: *const abi.LoadCtx) bool {
 /// Both ranks gather each other's readiness before either reads a weight, and refuse together by the first rank's name
 /// that is not ready: alone, one rank would load for minutes and then wait on a peer that refused. Returns that rank.
 fn agreeToLoad(rank: u32, mine: Readiness, drafts: bool, out: *Verdict) !?usize {
-    const row = [check_words]i32{ check_magic, @bitCast(plan_word), @intFromBool(drafts), @backingInt(batch.Speed.requested()), 0, 0, @intCast(rank), @backingInt(mine) };
+    const row = [check_words]i32{ check_magic, @bitCast(plan_word), @intFromBool(drafts), @backingInt(batch.Speed.requested()), batch.Group.requested().word(), 0, @intCast(rank), @backingInt(mine) };
     var all: [2 * check_words]i32 = undefined;
     try gatherWords(&row, &all);
     for ([_][]const i32{ all[0..check_words], all[check_words..] }, 0..) |peer, i| {
@@ -207,6 +207,10 @@ fn agreeToLoad(rank: u32, mine: Readiness, drafts: bool, out: *Verdict) !?usize 
         }
         if (peer[3] != row[3]) {
             out.* = Verdict.refuse(.unsupported, "dsv41_tp: DSV41TP_SPEED must match on both Macs");
+            return null;
+        }
+        if (peer[4] != row[4]) {
+            out.* = Verdict.refuse(.unsupported, "dsv41_tp: DSV41TP_MOE_NAX, DSV41TP_ROUND_ROWS and DSV41TP_EXPERT_VOTE must match on both Macs");
             return null;
         }
         const r = std.enums.fromInt(Readiness, peer[check_words - 1]) orelse return error.Dsv41TpLoadCheck;
@@ -943,6 +947,11 @@ test "dsv41_tp: one rank's refusal refuses the load on both, by name, before a w
     try testing.expectEqual(null, try agreeToLoad(0, .ok, false, &out));
     try testing.expectEqual(Verdict.Code.unsupported, out.code);
     try testing.expect(std.mem.indexOf(u8, out.why.slice(), "DSV41TP_SPEED") != null);
+    out = .ok;
+    dist.all_gather = fakeGatherAt(check_words - 5, 1);
+    try testing.expectEqual(null, try agreeToLoad(0, .ok, false, &out));
+    try testing.expectEqual(Verdict.Code.unsupported, out.code);
+    try testing.expect(std.mem.indexOf(u8, out.why.slice(), "DSV41TP_ROUND_ROWS") != null);
     // Here it is this rank that refuses; its row is the first of the two.
     out = .ok;
     dist.all_gather = fakeGather(0);
@@ -1185,6 +1194,7 @@ test {
     _ = batch;
     _ = @import("src/deepseek_v41/decode/qmv_twin.zig");
     _ = @import("src/deepseek_v41/decode/moe_nax.zig");
+    _ = @import("src/deepseek_v41/expert_vote.zig");
     _ = @import("src/deepseek_v41/prompt/seq_split.zig");
     _ = @import("src/deepseek_v41/prompt/chunk_plan.zig");
     _ = @import("src/wide_tail.zig");

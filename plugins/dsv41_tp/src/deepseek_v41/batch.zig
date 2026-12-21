@@ -17,6 +17,7 @@ const log = kit.log;
 const dsv41 = @import("deepseek_v41.zig");
 const engram = @import("engram.zig");
 const round = @import("round.zig");
+const expert_vote = @import("expert_vote.zig");
 const dspark = @import("dspark.zig");
 const trace = @import("trace.zig");
 const dkern = @import("decode/decode.zig");
@@ -66,6 +67,39 @@ pub const Speed = enum(i32) {
     }
 };
 
+/// What the matrix-unit experts change about a grouped round. A rank cuts and routes its rounds by it, so both must have the
+/// same: the load check compares `word`.
+pub const Group = struct {
+    nax: bool = false,
+    rows: usize = dsv41.tp_moe_cap,
+    /// The picks a row keeps under the expert vote; 0: no vote.
+    vote: usize = 0,
+
+    fn parse(nax: ?[]const u8, rows: ?[]const u8, vote: ?[]const u8) Group {
+        if (!std.mem.eql(u8, nax orelse "", "1")) return .{};
+        return .{ .nax = true, .rows = round.rowLimit(rows, dsv41.tp_moe_cap, dkern.moe_nax.max_rows), .vote = expert_vote.setting(vote) };
+    }
+
+    pub fn requested() Group {
+        if (Speed.requested() != .fast) return .{};
+        var v: [3]?[]const u8 = undefined;
+        for (&v, [_][*:0]const u8{ "DSV41TP_MOE_NAX", "DSV41TP_ROUND_ROWS", "DSV41TP_EXPERT_VOTE" }) |*o, name| o.* = if (std.c.getenv(name)) |s| std.mem.span(s) else null;
+        return parse(v[0], v[1], v[2]);
+    }
+
+    pub fn word(g: Group) i32 {
+        return @intCast(@intFromBool(g.nax) + 2 * g.rows + 1024 * g.vote);
+    }
+};
+
+test "group settings: nothing without the matrix-unit experts, and every difference shows in the word" {
+    try std.testing.expectEqual(Group{}, Group.parse(null, "80", "3"));
+    try std.testing.expectEqual(Group{}, Group.parse("0", "80", "3"));
+    try std.testing.expectEqual(Group{ .nax = true, .rows = 80, .vote = 3 }, Group.parse("1", "80", "3"));
+    const all = [_]Group{ .{}, .parse("1", null, null), .parse("1", "80", null), .parse("1", "128", null), .parse("1", "80", "2"), .parse("1", "80", "3") };
+    for (all, 0..) |a, i| for (all[0..i]) |b| try std.testing.expect(a.word() != b.word());
+}
+
 test "only explicit speed settings permit a lossy conversion" {
     for ([_][]const u8{ "", "0", "false", "typo" }) |v| try std.testing.expectEqual(Speed.off, Speed.parse(v));
     try std.testing.expectEqual(Speed.head8, Speed.parse("head8"));
@@ -106,6 +140,9 @@ pub const Kernels = struct {
     /// The most rows a greedy group verifies in one round. Above one M9 pass only where the matrix-unit experts run:
     /// every stage then drafts its whole block and `round.fit` keeps the likeliest.
     round_rows: usize = dsv41.tp_moe_cap,
+    /// Lossy (expert_vote.zig): the second route of a grouped round, and the picks a row always keeps.
+    vote: ?mlx.mlx_fast_metal_kernel = null,
+    vote_best: usize = 0,
     draft_act: ?@import("draft_act.zig").Activation = null,
     markov: ?@import("markov.zig").Kernels = null,
     overlap_engram: bool = false,
@@ -163,14 +200,20 @@ pub const Kernels = struct {
                     m.hc_tg == 1024 and m.act == .bfloat16 and m.cfg.hidden_size == 5120 and m.cfg.dsv4_hc_mult == 4;
                 if (k.wide_hc) log.info("[dsv41_tp] DSV41TP_WIDE_HC=1 expands once before FFN mixes at 17 to 128 rows\n", .{});
             }
-            if (std.c.getenv("DSV41TP_MOE_NAX")) |v| if (std.mem.eql(u8, std.mem.span(v), "1")) {
+            const group: Group = .requested();
+            if (group.nax) {
                 if (kit.mlx_device.naxAvailable()) k.moe_nax = try dkern.moe_nax.build();
                 log.info("[dsv41_tp] DSV41TP_MOE_NAX=1 matrix-unit experts at 33 to 128 rows {s}\n", .{if (k.moe_nax != null) "on" else "off"});
-            };
-            if (k.moe_nax != null) if (std.c.getenv("DSV41TP_ROUND_ROWS")) |v| {
-                k.round_rows = round.rowLimit(std.mem.span(v), dsv41.tp_moe_cap, dkern.moe_nax.max_rows);
+            }
+            if (k.moe_nax != null and group.rows > dsv41.tp_moe_cap) {
+                k.round_rows = group.rows;
                 log.info("[dsv41_tp] DSV41TP_ROUND_ROWS: greedy groups verify up to {d} rows a round\n", .{k.round_rows});
-            };
+            }
+            if (k.moe_nax != null and group.vote != 0) {
+                k.vote = try expert_vote.build();
+                k.vote_best = group.vote;
+                log.info("[dsv41_tp] DSV41TP_EXPERT_VOTE={d} LOSSY: at 33 to 128 rows an expert only one row wants, past its {d} best, is not read\n", .{ group.vote, group.vote });
+            }
             if (std.c.getenv("DSV41TP_OVERLAP_ENGRAM")) |v| k.overlap_engram = std.mem.eql(u8, std.mem.span(v), "1");
             if (k.overlap_engram) log.info("[dsv41_tp] DSV41TP_OVERLAP_ENGRAM=1 submits local attention before the first Engram gather\n", .{});
         }
@@ -207,6 +250,7 @@ pub const Kernels = struct {
         if (k.markov) |*mk| mk.deinit();
         if (k.draft_act) |*a| a.deinit();
         if (k.moe_nax) |x| x.deinit();
+        if (k.vote) |x| _ = mlx.mlx_fast_metal_kernel_free(x);
         if (k.rope) |x| _ = mlx.mlx_fast_metal_kernel_free(x);
         if (k.kv_row) |x| _ = mlx.mlx_fast_metal_kernel_free(x);
         if (k.merge) |x| _ = mlx.mlx_fast_metal_kernel_free(x);
@@ -1179,7 +1223,12 @@ pub fn ffnIn(sc: *Scope, m: *const Model, li: usize, x: A, ao: A, sa: *const Spl
             try dsv41.hcExpandNormFused(sc, m, x, ao, sa, sa.pre, &ly.hc_ffn, ly.ffn_norm)
         else
             try dsv41.hcStage(sc, m, x, .{ .y = ao, .sp = sa }, sa.pre, &ly.hc_ffn, ly.ffn_norm);
-        const r = try dsv41.routeFrom(sc, m, ly, try dsv41.gateRows(sc, m, ly, pf.h));
+        const logits = try dsv41.gateRows(sc, m, ly, pf.h);
+        var r = try dsv41.routeFrom(sc, m, ly, logits);
+        if (m.batch.vote) |v| if (dkern.moe_nax.serves(N)) {
+            r = try dsv41.routeOn(sc, v, .of(m, ly), logits, .{ .picks = r.idx, .best = m.batch.vote_best });
+            expert_vote.note(N, m.batch.vote_best, m.tp.rank);
+        };
         return .{ pf.x1, pf.sp.pre, pf.sp.post, pf.sp.comb, pf.h, r.idx, r.wts };
     }
     const most = dsv41.region_rows;

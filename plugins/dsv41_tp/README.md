@@ -81,6 +81,15 @@ BF16 word once, preserving its bits and every row's product order. The shared
 expert still reads the original rows. This experiment defaults off and needs
 one extra 1.25 MiB buffer per outstanding 64-row layer at width 5120.
 
+With `DSV41TP_SPEED=1`, three more settings change grouped rounds. All default off,
+and the load is refused unless both ranks have the same values.
+
+| Setting | Effect |
+|---|---|
+| `DSV41TP_MOE_NAX=1` | runs the experts of 33 to 128 rows on the matrix units, in one launch each way. Rounding differs. The other two need it. |
+| `DSV41TP_ROUND_ROWS=80` | lets a greedy group verify up to 80 rows a round, 64 to 128, instead of 64. Above 64 each request drafts its whole block and the likeliest rows are kept. |
+| `DSV41TP_EXPERT_VOTE=3` | **lossy.** Each row keeps its 3 strongest experts, 1 to 5. A weaker pick that no other row shares moves to the row's next best expert that is read anyway. A reply then depends on the requests it shares a round with. |
+
 Use `zig build moe-bench -Doptimize=ReleaseFast -Dmlx-lib=<MLX lib directory>`
 on Metal to check the experiment without loading the model. The benchmark
 allocates about 2.3 GiB of synthetic weights for one rank and uses a common

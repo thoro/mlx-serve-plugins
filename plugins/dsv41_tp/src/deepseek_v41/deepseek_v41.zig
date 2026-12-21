@@ -4791,11 +4791,30 @@ pub fn routeFrom(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, logits: A) 
 
 /// `routeFrom` on `kern`: `m.route_kernel` or `Dec.route_one_barrier` (the same routes and weights).
 pub fn routeFromOn(sc: *Scope, m: *const Dsv41Model, kern: mlx.mlx_fast_metal_kernel, ly: *const Layer, logits: A) !Routes {
+    return routeOn(sc, kern, .of(m, ly), logits, null);
+}
+
+/// What a layer routes by besides the logits. `bias`: one row for all, or one each.
+pub const Gate = struct {
+    bias: A,
+    scale: f32,
+    k: usize,
+    norm: bool,
+
+    pub fn of(m: *const Dsv41Model, ly: *const Layer) Gate {
+        return .{ .bias = ly.gate_bias, .scale = m.cfg.router_scaling_factor, .k = ly.top_k, .norm = m.cfg.moe_route_norm };
+    }
+};
+
+/// A second route over the first one's `picks` (expert_vote.zig), each row's `best` strongest protected.
+pub const Vote = struct { picks: A, best: usize };
+
+/// One route launch over `logits` `[L, E]`. `vote` only with expert_vote.zig's kernel.
+pub fn routeOn(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, g: Gate, logits: A, vote: ?Vote) !Routes {
     const L = dim(logits, 0);
-    const E = dim(ly.gate_w, 0);
-    const K = ly.top_k;
-    const bias = ly.gate_bias;
-    const scal = try sc.keep(mlx.mlx_array_new_data(&[_]f32{m.cfg.router_scaling_factor}, &[_]c_int{1}, 1, .float32));
+    const E = dim(logits, 1);
+    const K = g.k;
+    const scal = try sc.keep(mlx.mlx_array_new_data(&[_]f32{g.scale}, &[_]c_int{1}, 1, .float32));
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(K) }, 2, .uint32));
@@ -4804,8 +4823,9 @@ pub fn routeFromOn(sc: *Scope, m: *const Dsv41Model, kern: mlx.mlx_fast_metal_ke
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(tg), ci(L), 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, ci(tg), 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "K", ci(K)));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "NORM", m.cfg.moe_route_norm and K > 1));
-    const iv = mlx.mlx_vector_array_new_data(&[_]A{ logits, bias, scal }, 3);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "NORM", g.norm and K > 1));
+    if (vote) |v| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BEST", ci(v.best)));
+    const iv = mlx.mlx_vector_array_new_data(&[_]A{ logits, g.bias, scal, if (vote) |v| v.picks else scal }, if (vote != null) 4 else 3);
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
