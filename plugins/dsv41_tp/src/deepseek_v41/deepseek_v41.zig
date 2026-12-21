@@ -2274,6 +2274,7 @@ pub const State = struct {
     ds: []Ring = &.{},
     /// How often this request kept drafts of each confidence.
     calib: rounds.Calibration = .{ .head = true },
+    copies: rounds.CopyStats = .{},
     verify: ?Verify = null,
 
     pub fn deinit(self: *State) void {

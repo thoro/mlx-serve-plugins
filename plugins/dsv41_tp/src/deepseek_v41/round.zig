@@ -92,3 +92,59 @@ test "dsv41_tp round: drafts are verified while their confidence pays for their 
     try testing.expectEqual(0, worth(&b, 5, &calib, &ms));
     try testing.expectEqual(0, worth(&b, 0, &calib, &ms));
 }
+
+/// An extra verify row is useful only if all earlier proposals in this slot
+/// survive. Marginal probabilities therefore decrease along each prefix.
+pub const Offer = struct {
+    n: u32,
+    chance: [max_drafts]f32 = undefined,
+    keep: u32 = 0,
+
+    pub fn from(block: *const Block, calib: ?*const rounds.Calibration, copies: *const rounds.CopyStats) Offer {
+        var offer: Offer = .{ .n = block.n };
+        var p: f32 = 1;
+        for (block.sure[0..block.n], offer.chance[0..block.n]) |sure, *next| {
+            p *= if (calib) |c| c.probability(sure) else copies.probability(rounds.CopyStats.STRONG);
+            next.* = p;
+        }
+        return offer;
+    }
+};
+
+/// Spend spare rows on the most likely surviving prefixes. Reserve each
+/// committed token. Break ties by shorter prefix, then stable request order.
+pub fn fit(offers: []Offer, limit: usize) void {
+    std.debug.assert(offers.len <= limit);
+    for (offers.len..limit) |_| {
+        var best: ?*Offer = null;
+        for (offers) |*o| {
+            if (o.keep == o.n) continue;
+            if (best) |prev| {
+                const a = o.chance[o.keep];
+                const b = prev.chance[prev.keep];
+                if (a < b or (a == b and o.keep >= prev.keep)) continue;
+            }
+            best = o;
+        }
+        const winner = best orelse break;
+        winner.keep += 1;
+    }
+}
+
+test "dsv41_tp round: a long copy competes with the probability of reaching a stage row" {
+    const calib: rounds.Calibration = .{ .head = true };
+    const stats: rounds.CopyStats = .{};
+    var stage: Block = .{ .n = 3 };
+    @memcpy(stage.sure[0..3], &[_]f32{ 0.99, 0.5, 1 });
+    var offers = [_]Offer{ Offer.from(&stage, &calib, &stats), Offer.from(&.{ .n = 8 }, null, &stats), .{ .n = 0 } };
+    fit(&offers, 7);
+    try testing.expectEqual(1, offers[0].keep);
+    try testing.expectEqual(3, offers[1].keep);
+    try testing.expectEqual(0, offers[2].keep);
+}
+
+test "dsv41_tp round: identical copied runs share one full expert pass equally" {
+    var offers: [max_slots]Offer = @splat(Offer.from(&.{ .n = max_drafts }, null, &.{}));
+    fit(&offers, 64);
+    for (offers) |o| try testing.expectEqual(3, o.keep);
+}

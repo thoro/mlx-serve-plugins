@@ -425,11 +425,25 @@ fn openRounds(m: *Model, fs: []const abi.Forward, rounds: []Round, results: []A,
     try dspark.draft(m.mdl, gpa, states[0..count], first[0..count], drafts[0..count], width, timer);
     if (m.mdl.batch.trace) |*t| t.round.endDraft(trace.now());
     var blocks: [round.max_slots]batch.Block = undefined;
-    for (fs, rounds, blocks[0..fs.len]) |*f, *r, *block| {
+    var rows = fs.len;
+    for (fs, rounds) |*f, *r| {
         if (r.drafted) {
             const n = round.allowed(r.block.ids[0..r.block.n], f.accept_cap, f.stop_ids.slice());
             r.block.n = round.worth(&r.block, n, &r.st.calib, f.round_ms.slice());
         }
+        rows += r.block.n;
+    }
+    // Long copies can push even a three-token stage past one expert pass.
+    // Split verifies retain the full width requested by the sampling host.
+    if (greedy_mask != null and rows > dsv41.tp_moe_cap) {
+        var offers: [round.max_slots]round.Offer = undefined;
+        for (rounds, offers[0..fs.len]) |*r, *o| {
+            o.* = .from(&r.block, if (r.drafted) &r.st.calib else null, &r.st.copies);
+        }
+        round.fit(offers[0..fs.len], dsv41.tp_moe_cap);
+        for (rounds, offers[0..fs.len]) |*r, o| r.block.n = o.keep;
+    }
+    for (rounds, blocks[0..fs.len]) |*r, *block| {
         @memcpy(r.ids[1..][0..r.block.n], r.block.ids[0..r.block.n]);
         block.* = .{ .st = r.st, .ids = r.ids[0 .. 1 + r.block.n] };
     }
@@ -440,6 +454,7 @@ fn openRounds(m: *Model, fs: []const abi.Forward, rounds: []Round, results: []A,
 fn closeRound(m: *Model, r: *const Round, accepted: u32) !void {
     std.debug.assert(accepted <= r.block.n);
     try r.st.settle(m.mdl, 1 + accepted);
+    if (!r.drafted and r.block.n != 0) r.st.copies.observe(kit.spec.rounds.CopyStats.STRONG, r.block.n, accepted);
     if (r.drafted) for (r.block.sure[0..@min(r.block.n, accepted + 1)], 0..) |c, k| r.st.calib.observe(c, k < accepted);
 }
 
@@ -607,7 +622,7 @@ fn closeRounds(m: *Model, rounds: []const Round, accepted: []const u32, outs: []
 }
 
 /// The settings every cut of a prompt and of a batch follows from, checked at load: equal builds cut alike.
-const plan_word: u32 = @truncate(std.hash.Wyhash.hash(0, version ++ std.fmt.comptimePrint(" grouped-grid=1 chunk={d} step={d} greedy_group={d}", .{ dsv41.prompt_chunk, batch.max_states, round.max_slots })));
+const plan_word: u32 = @truncate(std.hash.Wyhash.hash(0, version ++ std.fmt.comptimePrint(" grouped-grid=2 chunk={d} step={d} greedy_group={d}", .{ dsv41.prompt_chunk, batch.max_states, round.max_slots })));
 
 /// A prompt's first forward, before anything is built: both ranks' rows, logits mode and ids gathered and compared. The
 /// host hands both ranks the same forward and nothing else tells a rank what the other runs, so a difference fails the

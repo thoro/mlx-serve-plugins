@@ -532,22 +532,26 @@ fn greedyGroups(comptime P: type, pair: *Pair(P), mask: A) !void {
             }
         }
     };
-    for ([_]u32{ 2, 16 }) |n| for ([_]bool{ false, true }) |masked| {
+    for ([_]u32{ 2, 10, 16 }) |n| for ([_]bool{ false, true }) |masked| {
         var p: Program = .{ .n = n, .mask = .{ .ctx = if (masked) mask.ctx else null } };
         try pair.settle(&p);
         var rows: c_int = 0;
         for (p.rounds[0][0..n], p.rounds[1][0..n], 0..) |a, b, i| {
             try testing.expectEqualDeep(a, b);
-            const want: u32 = switch (i) {
-                0, 3 => @intFromBool(masked),
-                2 => 0,
-                else => if (masked) 0 else if (i == 1) 2 else 5,
-            };
+            // The 10-slot case fits without a cut. With 16 slots the
+            // staged 0.5-confidence prefix loses to all copies. Slots 1
+            // and 3 take five drafts, then 43 go to the last 12 slots.
             const width: u32 = switch (i) {
-                0, 3 => 4,
+                0 => if (n == 16) 1 else 4,
                 1 => 3,
                 2 => 1,
-                else => 6,
+                3 => 4,
+                else => if (n < 16) 6 else if (i < 11) 5 else 4,
+            };
+            const want: u32 = switch (i) {
+                0, 3 => @intFromBool(masked and width > 1),
+                2 => 0,
+                else => if (masked) 0 else width - 1,
             };
             try testing.expectEqual(width, a.rows);
             rows += @intCast(width);
@@ -558,6 +562,7 @@ fn greedyGroups(comptime P: type, pair: *Pair(P), mask: A) !void {
             try testing.expectEqual(if (masked) @as(u32, 3) else a.tokens[0], a.next_token);
             for (a.tokens[1..a.n]) |id| try testing.expectEqual(a.next_token, id);
         }
+        if (n == 16) try testing.expectEqual(64, rows);
         for (Group.parts) |parts| {
             try testing.expectEqual(4, parts.items.len);
             try testing.expectEqualSlices(c_int, &.{ rows, 2 }, mlx.getShape(parts.items[3]));
