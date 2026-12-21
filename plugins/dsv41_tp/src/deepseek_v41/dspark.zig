@@ -309,12 +309,69 @@ fn argmax(sc: *Scope, x: A) !A {
     return sc.res(mlx.mlx_argmax_axis(&o, x, -1, false, sc.s), &o);
 }
 
-/// The trunk's own pick of each row of `logits` `[rows, vocab]`, never an id `mask` (empty: none) suppresses.
-pub fn greedy(gpa: std.mem.Allocator, m: *const Model, logits: A, mask: A, out: []i32) !void {
-    var sc = Scope.init(gpa, m.s);
+/// A greedy step returns ids only. Exchange two f32 words per verified row instead of a vocabulary shard.
+pub fn greedyHead(sc: *Scope, m: *const Model, logits: A, mask: A) !A {
+    const part = &m.head_part;
+    // Keep an exact index even for a head too wide to express every local id in f32.
+    if (part.rows > 1 << 24) {
+        const all = try dsv41.headJoin(sc, m, logits);
+        const kept = if (mask.ctx == null) all else try sc.where(mask, try sc.f(-std.math.inf(f32)), all);
+        return sc.astype(try argmax(sc, kept), .int32);
+    }
+    const gather = dsv41.clusterHooks().tp_gather orelse return error.DsvTpNotJoined;
+    const best = try localBest(sc, part, logits, mask);
+    return rankBest(sc, part, try sc.keep(try gather(best)));
+}
+
+fn localBest(sc: *Scope, part: *const dsv41.HeadPart, logits: A, mask: A) !A {
+    const n = part.hi - part.lo;
+    const real = if (n == part.rows) logits else try sc.slice(logits, 1, 0, n);
+    const scores = try sc.astype(real, .float32);
+    const kept = if (mask.ctx == null) scores else try sc.where(try sc.slice(mask, 0, part.lo, part.hi), try sc.f(-std.math.inf(f32)), scores);
+    const id = try sc.expand(try argmax(sc, kept), 1);
+    return sc.concat(&.{ try sc.takeAlong(kept, id, 1), try sc.astype(id, .float32) }, 1);
+}
+
+/// Contiguous shards in increasing rank order preserve argmax's first-id rule on ties.
+fn rankBest(sc: *Scope, part: *const dsv41.HeadPart, gathered: A) !A {
+    const rows = dim(gathered, 0) / part.size;
+    const shape = [_]c_int{ ci(part.size), ci(rows) };
+    const pair = try sc.reshape(gathered, &.{ ci(part.size), ci(rows), 2 });
+    const scores = try sc.reshape(try sc.slice(pair, 2, 0, 1), &shape);
+    const ids = try sc.reshape(try sc.slice(pair, 2, 1, 2), &shape);
+    const rank = try sc.reduce(mlx.mlx_argmax_axis, scores, 0, true);
+    const local = try sc.astype(try sc.takeAlong(ids, rank, 0), .int32);
+    const offset = try sc.mul(try sc.astype(rank, .int32), try sc.i(ci(part.rows)));
+    return sc.reshape(try sc.add(local, offset), &.{ci(rows)});
+}
+
+test "dsv41_tp solo greedy: rank-local winners agree with the full masked vocabulary, including ties and padding" {
+    const t = std.testing;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var sc = Scope.init(t.allocator, s);
     defer sc.deinit();
-    const kept = if (mask.ctx == null) logits else try sc.where(mask, try sc.f(-std.math.inf(f32)), logits);
-    const ids = try sc.astype(try argmax(&sc, kept), .int32);
-    try dsv41.evalAll(&.{ids});
-    @memcpy(out, (mlx.mlx_array_data_int32(ids) orelse return error.NoData)[0..out.len]);
+    const ranks = [_]dsv41.HeadPart{
+        .{ .lin = undefined, .lo = 0, .hi = 3, .rows = 3, .size = 2 },
+        .{ .lin = undefined, .lo = 3, .hi = 5, .rows = 3, .size = 2 },
+    };
+    const lhs = [_]f32{ -7, -7, -9, 2, 4, 4, 11, 5, 6, 8, 1, 0 };
+    const rhs = [_]f32{ -8, -9, 0, 4, 4, 0, 6, 13, 0, 9, 5, 0 };
+    const blocked = [_]bool{ true, false, false, false, true };
+    const mask = try sc.keep(mlx.mlx_array_new_data(&blocked, &.{5}, 1, .bool_));
+    for ([_]mlx.mlx_dtype{ .float32, .bfloat16 }) |dtype| {
+        const a = try sc.astype(try sc.keep(mlx.mlx_array_new_data(&lhs, &.{ 4, 3 }, 2, .float32)), dtype);
+        const b = try sc.astype(try sc.keep(mlx.mlx_array_new_data(&rhs, &.{ 4, 3 }, 2, .float32)), dtype);
+        const all = try sc.astype(try dsv41.vocabJoin(&sc, try sc.concat(&.{ a, b }, 0), 2, 5), .float32);
+        for ([_]A{ none, mask }) |m| {
+            const gold = if (m.ctx == null) all else try sc.where(m, try sc.f(-std.math.inf(f32)), all);
+            const want = try sc.astype(try argmax(&sc, gold), .int32);
+            const left = try localBest(&sc, &ranks[0], a, m);
+            const right = try localBest(&sc, &ranks[1], b, m);
+            try t.expectEqualSlices(c_int, &.{ 4, 2 }, mlx.getShape(right));
+            const ids = try rankBest(&sc, &ranks[1], try sc.concat(&.{ left, right }, 0));
+            try dsv41.evalAll(&.{ ids, want });
+            try t.expectEqualSlices(i32, mlx.mlx_array_data_int32(want).?[0..4], mlx.mlx_array_data_int32(ids).?[0..4]);
+        }
+    }
 }

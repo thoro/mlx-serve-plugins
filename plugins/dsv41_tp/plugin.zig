@@ -394,7 +394,7 @@ fn beginTrace(t: *trace.Trace, slots: usize) void {
 
 /// The host can mix copies, stage drafts and plain tokens in one verify. Compact just the stage
 /// inputs, then put every block back in host order for the single trunk pass.
-fn openRounds(m: *Model, fs: []const abi.Forward, rounds: []Round, logits: []A) !void {
+fn openRounds(m: *Model, fs: []const abi.Forward, rounds: []Round, results: []A, greedy_mask: ?A) !void {
     var states: [round.max_slots]*dsv41.State = undefined;
     var first: [round.max_slots]u32 = undefined;
     var drafts: [round.max_slots]*round.Block = undefined;
@@ -427,7 +427,7 @@ fn openRounds(m: *Model, fs: []const abi.Forward, rounds: []Round, logits: []A) 
         @memcpy(r.ids[1..][0..r.block.n], r.block.ids[0..r.block.n]);
         block.* = .{ .st = r.st, .ids = r.ids[0 .. 1 + r.block.n] };
     }
-    try batch.verify(m.mdl, gpa, blocks[0..fs.len], logits);
+    try batch.verify(m.mdl, gpa, blocks[0..fs.len], results, greedy_mask);
 }
 
 /// Commits the round's token and its first `accepted` drafts; the rest leave no trace.
@@ -481,15 +481,15 @@ fn draftStep(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callco
 
 fn stepRound(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
     if (m.mdl.batch.trace) |*t| beginTrace(t, 1);
-    var logits: [1]A = undefined;
-    try openRounds(m, &.{f.*}, m.open[0..1], &logits);
+    var ids: [1]A = undefined;
+    try openRounds(m, &.{f.*}, m.open[0..1], &ids, .{ .ctx = f.suppress_mask.ctx });
     const r = &m.open[0];
-    defer _ = mlx.mlx_array_free(logits[0]);
+    defer _ = mlx.mlx_array_free(ids[0]);
     const n = 1 + r.block.n;
     if (m.mdl.batch.trace) |*t| t.round.verify.lap(.cut_overhead, trace.now());
-    var best: [1 + round.max_drafts]i32 = undefined;
-    try dspark.greedy(gpa, m.mdl, logits[0], .{ .ctx = f.suppress_mask.ctx }, best[0..n]);
-    const accepted = round.kept(best[0..n], r.ids[1..n]);
+    try dsv41.evalAll(&ids);
+    const best = (mlx.mlx_array_data_int32(ids[0]) orelse return error.NoData)[0..n];
+    const accepted = round.kept(best, r.ids[1..n]);
     // The ABI returns only committed tokens. The test also needs the first refused proposal.
     if (@import("builtin").is_test) Driven.last_block = r.block;
     if (m.mdl.batch.trace) |*t| t.round.verify.lap(.accept, trace.now());
@@ -525,7 +525,7 @@ fn draftVerifyGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.Forwa
     }
     const rounds = m.open[0..n];
     var logits: [round.max_slots]A = undefined;
-    openRounds(m, fs[0..n], rounds, logits[0..n]) catch |e| return roundLost(m, rounds, e);
+    openRounds(m, fs[0..n], rounds, logits[0..n], null) catch |e| return roundLost(m, rounds, e);
     m.n_open = n;
     for (rounds, logits[0..n], outs[0..n]) |*r, x, *out| {
         const rows = 1 + r.block.n;

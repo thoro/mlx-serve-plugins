@@ -300,7 +300,7 @@ pub fn step(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []co
         logTrace(t, N);
         break :blk t.begin(N, trace.now());
     } else null;
-    const logits = try run(m, gpa, states, ids, N, timer);
+    const logits = try run(m, gpa, states, ids, N, timer, null);
     if (m.batch.trace) |*t| {
         t.end(trace.now());
         logTrace(t, N);
@@ -310,10 +310,10 @@ pub fn step(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []co
 
 pub const Block = struct { st: *State, ids: []const u32 };
 
-/// Open one verify per slot. The trunk sees one contiguous batch. Each caller-owned logits handle
-/// covers just its block, and each state keeps just its own rewind marks until settle.
-pub fn verify(m: *Model, gpa: std.mem.Allocator, blocks: []const Block, logits: []A) !void {
-    if (blocks.len == 0 or blocks.len > round.max_slots or blocks.len != logits.len) return error.Dsv41BatchWidth;
+/// Open one verify per slot. Each caller-owned result covers just its block. Only NativeDrafter.step
+/// supplies a greedy_mask (possibly empty) for token ids. Sampled and grouped verifies need full logits.
+pub fn verify(m: *Model, gpa: std.mem.Allocator, blocks: []const Block, results: []A, greedy_mask: ?A) !void {
+    if (blocks.len == 0 or blocks.len > round.max_slots or blocks.len != results.len) return error.Dsv41BatchWidth;
     if (m.batch.trace) |*t| t.round.verify.lap(.draft_staging, trace.now());
     var states: [max_rows]*State = undefined;
     var ids: [max_rows]u32 = undefined;
@@ -338,18 +338,18 @@ pub fn verify(m: *Model, gpa: std.mem.Allocator, blocks: []const Block, logits: 
         t.round.verify.lap(.cut_overhead, trace.now());
         break :blk t.round.timer();
     } else null;
-    const all = try sc.keep(try run(m, gpa, states[0..n], ids[0..n], blocks.len, timer));
+    const all = try sc.keep(try run(m, gpa, states[0..n], ids[0..n], blocks.len, timer, greedy_mask));
     var lo: usize = 0;
-    for (blocks, logits) |block, *out| {
+    for (blocks, results) |block, *out| {
         const hi = lo + block.ids.len;
         out.* = if (blocks.len == 1) all else try sc.slice(all, 0, lo, hi);
         lo = hi;
     }
-    if (timer != null) try dsv41.evalAll(logits);
-    for (logits) |*out| out.* = sc.out(out.*);
+    if (timer != null) try dsv41.evalAll(results);
+    for (results) |*out| out.* = sc.out(out.*);
 }
 
-fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u32, slots: usize, timer: ?*trace.Timer) !A {
+fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u32, slots: usize, timer: ?*trace.Timer, greedy_mask: ?A) !A {
     const N = states.len;
     var at: [max_rows]usize = undefined;
     var targets: usize = 0;
@@ -412,15 +412,16 @@ fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u
 
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
-    const logits = try dsv41.headJoin(&sc, m, try headRows(&sc, m, &b));
-    try dsv41.asyncEvalAll(&.{logits});
-    try b.lap(.head, logits);
+    const part = try headRows(&sc, m, &b);
+    const result = if (greedy_mask) |mask| try dspark.greedyHead(&sc, m, part, mask) else try dsv41.headJoin(&sc, m, part);
+    try dsv41.asyncEvalAll(&.{result});
+    try b.lap(.head, result);
     for (states) |st| st.n += 1;
     if (targets > 0) {
         try b.saveMain(&sc);
         if (timer) |t| t.lap(.draft_staging, trace.now());
     }
-    return sc.out(logits);
+    return sc.out(result);
 }
 
 /// B3 collapses each request separately, then normalizes and projects the joined rows.
