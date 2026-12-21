@@ -235,6 +235,7 @@ pub fn fused(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: Kernels, ly: *c
 }
 
 var twin_logged = [_]bool{ false, false };
+var pack_logged = false;
 
 /// M9 cuts routed gate/up passes at four slots and down passes at three. Starting
 /// at sixteen rows the down pass gets a separate plan and eight shared rows per pass.
@@ -250,6 +251,10 @@ fn moeTwin(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: Kernels, ly: *con
     const down_plan = if (down.span == 3) try runTwinPlan(sc, kern, idx, g, down.span) else plan;
     const parts = try runTwinDown(sc, kern, d, g, act, idx, down_plan, down);
     const y = try runTwinSum(sc, kern, g.rows, g.topk, d.n, d.hc, parts, unit.pre, unit.post, unit.comb);
+    if (!pack_logged and usePacked(kern.interleave, g.rows)) {
+        pack_logged = true;
+        log.info("[dsv41-moe-twin] packed inputs active rows={d} rank={d}\n", .{ g.rows, m.tp.rank });
+    }
     const logged = &twin_logged[@intFromBool(g.rows > max_rows)];
     if (!logged.*) {
         log.info("[dsv41-moe-twin] engaged m9 rows={d} topk={d} experts={d} rank={d} pack_enabled={}\n", .{ g.rows, g.topk, g.experts, m.tp.rank, kern.interleave });
