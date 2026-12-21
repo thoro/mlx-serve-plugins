@@ -79,8 +79,6 @@ mlx-serve plugin install zig-out/lib/libdsv41_tp.dylib
 and three slots, per-slot counts, matching IDs and logits, and a full 256-row verify. The real stages, Engram
 pair and 16-slot release kernels require an M5 or later. These Metal tests skip elsewhere.
 
-`DSV41TP_PROFILE=1` on rank 0 logs where a batched decode step's time goes, every 32 steps (`src/deepseek_v41/trace.zig`).
-
 `tests/test_one_slot_pin.sh "$PWD/../../.kit/kit" "$mlx_lib"` builds this version and `07234cb` and compares one request's
 logits byte for byte. Run it after any change to the decode path (M5 or later).
 
@@ -94,6 +92,30 @@ zig build fixture -- /path/to/models/dsv41-tiny
 Install on both Macs, set `"enabled": true` for `dsv41_tp` in `~/.mlx-serve/plugins.json`, and put
 `mlx-serve-dsv41_tp.json` beside `config.json` in each Mac's pack. A pack that `dist-cut` already split works as it is:
 only the sidecar is new. Then start the pair with `--dist tensor`.
+
+## Timing a round
+
+Set `DSV41TP_PROFILE=1` on rank zero. With profiling off, the plugin skips trace clocks, waits and logging.
+Every other plain step, solo verify and grouped round waits for stage outputs. The waits slow down those samples.
+Only plain steps are averaged, over up to 32 consecutive steps of one width. The `host:` value is the average
+host time of the plain steps without waits.
+
+On each sampled group, match the `[dsv41-dprof]` lines by `round`. Both lines describe the same `states` slots
+and `rows` verified tokens. Subtract `states` from `rows` for the extra draft rows. The `group_draft` line
+covers the `staged` slots sent to DSpark, which computes `stage_rows = staged × block` proposals before caps.
+Copies and slots with a zero budget skip the stages. A group with no staged slots has only a `group_verify` line.
+Add the two totals for elapsed milliseconds from round setup through commit. A solo `verify` includes its draft.
+
+The stage values are milliseconds per call. `draft_staging` includes preparing blocks, applying caps and
+saving target rows. `cut_overhead` includes splitting and joining launches, per-slot rewind marks, submission
+and slicing the logits. `accept` includes the host's decision and broadcast between the two callbacks.
+`commit` covers settling each slot and waiting for the kept stage windows. `between` is outside the plain total.
+
+Every 64 completed groups, `[dspark-group] measured costs` fits verify time through acceptance against extra rows
+using the 16-slot rounds without stage waits. The intercept estimates the plain cost. A fixed row count leaves
+the slope unknown. The draft time averages rounds with all 16 slots staged. The rate counts tokens kept per
+second inside rounds without waits. The held count includes groups with no stages run and no draft rows verified.
+For a stage breakdown, fit the individual stage times from sampled lines separately at 16 slots.
 
 ## Layout
 

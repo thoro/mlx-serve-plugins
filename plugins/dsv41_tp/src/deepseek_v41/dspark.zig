@@ -13,6 +13,8 @@ const mlx = kit.mlx;
 const log = kit.log;
 const dsv41 = @import("deepseek_v41.zig");
 const round = @import("round.zig");
+const trace = @import("trace.zig");
+const waitStage = @import("batch.zig").waitStage;
 
 const A = mlx.mlx_array;
 const none: A = .{ .ctx = null };
@@ -131,7 +133,7 @@ pub fn commitMain(sc: *Scope, m: *Model, st: *State, main: A, p0: usize) !void {
 
 /// Draft the slots that need the stages together. A copied block or a one-token verify never enters
 /// this batch. The stages share projections and sums, the Markov chains share one gather per position.
-pub fn draft(m: *Model, gpa: std.mem.Allocator, states: []const *State, first: []const u32, blocks: []const *round.Block) !void {
+pub fn draft(m: *Model, gpa: std.mem.Allocator, states: []const *State, first: []const u32, blocks: []const *round.Block, timer: ?*trace.Timer) !void {
     const d = &m.dspark.?;
     const c = &m.cfg;
     const B = d.block;
@@ -147,8 +149,9 @@ pub fn draft(m: *Model, gpa: std.mem.Allocator, states: []const *State, first: [
     const emb = try m.embed.rows(&sc, try sc.ints(ids[0 .. N * B], &.{ci(N * B)}), m.act);
     var x = try sc.broadcast(try sc.expand(emb, 1), &.{ ci(N * B), ci(c.dsv4_hc_mult), ci(c.hidden_size) });
     var pre = try dsv41.onehotPre(&sc, m, N * B);
+    try waitStage(timer, gpa, .setup, .{ x, pre });
     for (d.stages, 0..) |*ly, si| {
-        x = try stage(&sc, m, ly, states, si, x, &pre);
+        x = try stage(&sc, m, ly, states, si, x, &pre, timer);
         try dsv41.asyncEvalAll(&.{ x, pre });
     }
     const picked = try pickIds(&sc, m, try dsv41.hcCollapse(&sc, x, pre), try sc.ints(@ptrCast(first), &.{ci(N)}));
@@ -163,23 +166,40 @@ pub fn draft(m: *Model, gpa: std.mem.Allocator, states: []const *State, first: [
     }
 }
 
-fn stage(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si: usize, x: A, pre: *A) !A {
+fn stage(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si: usize, x: A, pre: *A, timer: ?*trace.Timer) !A {
     const pa = try dsv41.hcPreNorm(sc, m, x, pre.*, &ly.hc_attn, ly.attn_norm);
+    try waitStage(timer, sc.a, .in_proj, pa);
     const rows = try dsv41.qkvRows(sc, m, ly, pa.h);
+    try waitStage(timer, sc.a, .wq_b, rows);
     const B = m.dspark.?.block;
     var parts: [round.max_slots]A = undefined;
     for (states, parts[0..states.len], 0..) |st, *part, i| {
+        const cut = trace.startCut(timer);
         const mine: dsv41.Proj = if (states.len == 1) rows else .{
             .q = try sc.slice(rows.q, 0, i * B, (i + 1) * B),
             .kv = try sc.slice(rows.kv, 0, i * B, (i + 1) * B),
             .qr = rows.qr, // unused by ropeProj
         };
+        trace.endCut(timer, cut);
         part.* = try headsOf(sc, m, ly, &st.ds[si], st.n, mine);
     }
-    const y = try dsv41.tpSum(sc, m, try dsv41.attnOutRoped(sc, m, ly, try sc.concat(parts[0..states.len], 0)));
+    const joined = try sc.concat(parts[0..states.len], 0);
+    try waitStage(timer, sc.a, .attn, joined);
+    const ao = try dsv41.attnOutRoped(sc, m, ly, joined);
+    try waitStage(timer, sc.a, .attn_out, ao);
+    const y = try dsv41.tpSum(sc, m, ao);
+    try waitStage(timer, sc.a, .attn_sum, y);
     const pf = try dsv41.hcExpandPreNorm(sc, m, x, y, &pa.sp, pa.sp.pre, &ly.hc_ffn, ly.ffn_norm);
     pre.* = pf.sp.pre;
-    return dsv41.hcExpand(sc, pf.x1, try dsv41.moe(sc, m, ly, pf.h), &pf.sp);
+    try waitStage(timer, sc.a, .ffn_pre, pf);
+    const routes = try dsv41.route(sc, m, ly, pf.h);
+    const experts = try dsv41.moePartial(sc, m, ly, pf.h, routes.idx, routes.wts);
+    try waitStage(timer, sc.a, .experts, experts);
+    const mixed = try dsv41.tpSum(sc, m, experts);
+    try waitStage(timer, sc.a, .moe_sum, mixed);
+    const out = try dsv41.hcExpand(sc, pf.x1, mixed, &pf.sp);
+    try waitStage(timer, sc.a, .hc_expand, out);
+    return out;
 }
 
 /// One slot sees only its own window of committed rows and its whole block at positions [n, n + B).

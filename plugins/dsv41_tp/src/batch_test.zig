@@ -345,7 +345,7 @@ fn checkPositions(m: *dsv41.Dsv41Model) !void {
         var q: [3]A = undefined;
         try dsv41.runRegion(&sc, m, li, .q_rows, &.{h}, &q);
         var rows: [n]dsv41.FusedRows = undefined;
-        try batch.projectRows(&sc, m, li, &lens, .{ .h = h, .q = q[0], .kv = q[1], .qr = q[2] }, &rows);
+        try batch.projectRows(&sc, m, li, &lens, .{ .h = h, .q = q[0], .kv = q[1], .qr = q[2] }, &rows, null);
         const idx = &ly.idx.?;
         const cw = &ly.comp.?.wkv;
         for (rows, lens, 0..) |got, pos, k| {
@@ -381,7 +381,7 @@ fn checkFfnPre(m: *const dsv41.Dsv41Model) !void {
         const ao = try randomArray(&sc, rnd.random(), &.{ rows, d }, m.act);
         const z = try randomArray(&sc, rnd.random(), &.{ rows, (2 + hc) * hc }, .float32);
         const sa = try dsv41.hcSplitWide(&sc, m, z, try dsv41.hcEps(&sc, m));
-        const got = try batch.ffnIn(&sc, m, 0, x, ao, &sa);
+        const got = try batch.ffnIn(&sc, m, 0, x, ao, &sa, null);
         try dsv41.evalAll(&got);
         for (0..n) |i| {
             const sp: dsv41.Split = .{
@@ -421,7 +421,7 @@ fn checkWoA(m: *const dsv41.Dsv41Model) !void {
     }
     // Include odd runs past three, where the vector loop takes a final unpaired row.
     for (2..17) |n| {
-        const got = try batch.joinedWoA(&sc, m, 0, m.batch.wo_a.?, at[0..n], parts[0..n]) orelse return error.BatchWoADeclined;
+        const got = try batch.joinedWoA(&sc, m, 0, m.batch.wo_a.?, at[0..n], parts[0..n], null) orelse return error.BatchWoADeclined;
         try dsv41.evalAll(&.{got});
         for (lone[0..n], 0..) |y, i| try expectRow("wo_a", got, n, i, y);
     }
@@ -504,6 +504,8 @@ pub fn groups(comptime P: type, comptime pack: anytype) !void {
     rig.recording = true;
     for (0..2) |pass| {
         if (pass == 1) rig.replay = 0;
+        // Repeat the same rounds with stage waits enabled on the replay.
+        rig.m.mdl.batch.trace = if (pass == 1) .{} else null;
         var slots: [n]u32 = undefined;
         for (&slots, 0..) |*slot, i| {
             slot.* = @intCast(100 - i);

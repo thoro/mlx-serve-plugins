@@ -13,6 +13,7 @@ const dsv41 = @import("src/deepseek_v41/deepseek_v41.zig");
 const engram = @import("src/deepseek_v41/engram.zig");
 const batch = @import("src/deepseek_v41/batch.zig");
 const dspark = @import("src/deepseek_v41/dspark.zig");
+const trace = @import("src/deepseek_v41/trace.zig");
 const round = @import("src/deepseek_v41/round.zig");
 const bill_mod = @import("src/deepseek_v41/bill.zig");
 const shard = @import("src/shard.zig");
@@ -386,6 +387,11 @@ fn roundServed(m: *Model, f: *const abi.Forward) Verdict {
     return .ok;
 }
 
+fn beginTrace(t: *trace.Trace, slots: usize) void {
+    batch.logTrace(t, 0);
+    t.beginRound(slots, trace.now());
+}
+
 /// The host can mix copies, stage drafts and plain tokens in one verify. Compact just the stage
 /// inputs, then put every block back in host order for the single trunk pass.
 fn openRounds(m: *Model, fs: []const abi.Forward, rounds: []Round, logits: []A) !void {
@@ -409,7 +415,9 @@ fn openRounds(m: *Model, fs: []const abi.Forward, rounds: []Round, logits: []A) 
             count += 1;
         }
     }
-    try dspark.draft(m.mdl, gpa, states[0..count], first[0..count], drafts[0..count]);
+    const timer = if (m.mdl.batch.trace) |*t| t.round.beginDraft(count, m.mdl.dspark.?.block, trace.now()) else null;
+    try dspark.draft(m.mdl, gpa, states[0..count], first[0..count], drafts[0..count], timer);
+    if (m.mdl.batch.trace) |*t| t.round.endDraft(trace.now());
     var blocks: [round.max_slots]batch.Block = undefined;
     for (fs, rounds, blocks[0..fs.len]) |*f, *r, *block| {
         if (r.drafted) {
@@ -427,6 +435,29 @@ fn closeRound(m: *Model, r: *const Round, accepted: u32) !void {
     std.debug.assert(accepted <= r.block.n);
     try r.st.settle(m.mdl, 1 + accepted);
     if (r.drafted) for (r.block.sure[0..@min(r.block.n, accepted + 1)], 0..) |c, k| r.st.calib.observe(c, k < accepted);
+}
+
+/// Wait once for all committed stage windows. The normal settle only submits them.
+fn finishTrace(t: *trace.Trace, rounds: []const Round, accepted: []const u32) !void {
+    const r = &t.round;
+    if (r.waits) {
+        var windows: [round.max_slots * dspark.max_stages]A = undefined;
+        var n: usize = 0;
+        for (rounds) |*slot| for (slot.st.ds) |ring| {
+            windows[n] = ring.buf;
+            n += 1;
+        };
+        if (n != 0) try dsv41.evalAll(windows[0..n]);
+    }
+    var kept: usize = 0;
+    for (accepted) |count| kept += count;
+    t.endRound(kept, trace.now());
+    var buf: [1024]u8 = undefined;
+    if (r.waits) {
+        if (r.states > 1 and r.staged > 0) kit.log.info("{s}\n", .{r.line(&buf, .group_draft)});
+        kit.log.info("{s}\n", .{r.line(&buf, if (r.states > 1) .group_verify else .verify)});
+    }
+    if (t.costLine(&buf)) |line| kit.log.info("{s}\n", .{line});
 }
 
 /// A pass broke off with some layers advanced. Drop every participating state.
@@ -449,15 +480,19 @@ fn draftStep(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callco
 }
 
 fn stepRound(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
+    if (m.mdl.batch.trace) |*t| beginTrace(t, 1);
     var logits: [1]A = undefined;
     try openRounds(m, &.{f.*}, m.open[0..1], &logits);
     const r = &m.open[0];
     defer _ = mlx.mlx_array_free(logits[0]);
     const n = 1 + r.block.n;
+    if (m.mdl.batch.trace) |*t| t.round.verify.lap(.cut_overhead, trace.now());
     var best: [1 + round.max_drafts]i32 = undefined;
     try dspark.greedy(gpa, m.mdl, logits[0], .{ .ctx = f.suppress_mask.ctx }, best[0..n]);
     const accepted = round.kept(best[0..n], r.ids[1..n]);
+    if (m.mdl.batch.trace) |*t| t.round.verify.lap(.accept, trace.now());
     try closeRound(m, r, accepted);
+    if (m.mdl.batch.trace) |*t| try finishTrace(t, m.open[0..1], &.{accepted});
     out.round = .{ .n = 1 + accepted, .accepted = accepted, .next_token = @intCast(best[accepted]), .rows = n, .position = r.st.n };
     @memcpy(out.round.tokens[0 .. 1 + accepted], r.ids[0 .. 1 + accepted]);
 }
@@ -478,6 +513,7 @@ fn draftVerifyGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.Forwa
     const m: *Model = @ptrCast(@alignCast(mp));
     if (n == 0 or n > round.max_slots) return Verdict.refuse(.unsupported, "dsv41_tp: invalid verify group width");
     m.discard();
+    if (m.mdl.batch.trace) |*t| beginTrace(t, n);
     for (fs[0..n], 0..) |*f, i| {
         if (f.mode != .verify) return Verdict.refuse(.unsupported, "dsv41_tp: expected a verify input");
         const served = roundServed(m, f);
@@ -495,6 +531,8 @@ fn draftVerifyGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.Forwa
         out.round = .{ .n = rows, .rows = rows, .position = r.st.verify.?.n0 };
         @memcpy(out.round.tokens[0..rows], r.ids[0..rows]);
     }
+    // The host now samples, decides each prefix and broadcasts its verdict.
+    if (m.mdl.batch.trace) |*t| t.round.verify.lap(.cut_overhead, trace.now());
     return .ok;
 }
 
@@ -503,15 +541,21 @@ fn draftVerifyGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.Forwa
 fn draftFinishGroup(mp: *anyopaque, slots: [*]const u32, accepted: [*]const u32, outs: [*]abi.ForwardOut, n: u32) callconv(.c) Verdict {
     const m: *Model = @ptrCast(@alignCast(mp));
     if (n == 0 or n != m.n_open) return Verdict.refuse(.failed, "dsv41_tp: no matching verify group");
+    const verdict_at = if (m.mdl.batch.trace != null) trace.now() else 0;
     const rounds = m.open[0..n];
     for (rounds, slots[0..n], accepted[0..n]) |*r, slot, keep| {
         if (slot != r.slot or keep > r.block.n) return Verdict.refuse(.failed, "dsv41_tp: slot or accepted count does not match the verify");
+    }
+    if (m.mdl.batch.trace) |*t| {
+        t.round.verify.lap(.accept, verdict_at);
+        t.round.verify.lap(.cut_overhead, trace.now());
     }
     m.n_open = 0;
     for (rounds, accepted[0..n], outs[0..n]) |*r, keep, *out| {
         closeRound(m, r, keep) catch |e| return roundLost(m, rounds, e);
         out.round.position = r.st.n;
     }
+    if (m.mdl.batch.trace) |*t| finishTrace(t, rounds, accepted[0..n]) catch |e| return roundLost(m, rounds, e);
     return .ok;
 }
 

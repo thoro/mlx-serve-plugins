@@ -46,7 +46,7 @@ pub const Kernels = struct {
     wo_a: ?dkern.wo_a.Kernel = null,
     /// MLX's one-row mxfp8 product over several rows; null where this GPU's words are not MLX's (`twinAgrees`).
     twin: ?dkern.qmv_twin.Twin = null,
-    /// `DSV41TP_PROFILE` on rank 0, for steps over several requests; null: no clock, no wait.
+    /// `DSV41TP_PROFILE` on rank 0, for plain steps and draft rounds; null: no clock, no wait.
     trace: ?trace.Trace = null,
 
     pub fn init(gpa: std.mem.Allocator, m: *const Model) !Kernels {
@@ -67,12 +67,13 @@ pub const Kernels = struct {
         log.info("[dsv41_tp] batched decode: up to {d} requests a step, 2-16 rows across multiple slots use MLX for wo_b, qmv_twin {s}\n", .{ max_states, if (on) "on" else "off" });
         if (m.tp.rank == 0 and trace.wanted(if (std.c.getenv("DSV41TP_PROFILE")) |v| std.mem.span(v) else null)) {
             k.trace = .{};
-            log.info("[dsv41_tp] DSV41TP_PROFILE: every second batched step waits at each stage, so it is slower\n", .{});
+            log.info("[dsv41_tp] DSV41TP_PROFILE: every second batched step and draft round waits at each stage, so it is slower\n", .{});
         }
         return k;
     }
 
     pub fn deinit(k: *Kernels) void {
+        if (k.trace) |*t| logTrace(t, 0);
         if (k.rope) |x| _ = mlx.mlx_fast_metal_kernel_free(x);
         if (k.kv_row) |x| _ = mlx.mlx_fast_metal_kernel_free(x);
         if (k.merge) |x| _ = mlx.mlx_fast_metal_kernel_free(x);
@@ -121,10 +122,17 @@ fn isMxfp8(l: *const dsv41.Lin) bool {
 }
 
 /// `l` over `x`, a row a request, each row the words `l.apply` gives it alone.
-fn rowWords(sc: *Scope, m: *const Model, l: *const dsv41.Lin, x: A) !A {
+fn rowWords(sc: *Scope, m: *const Model, l: *const dsv41.Lin, x: A, timer: ?*trace.Timer) !A {
     var ys: [max_rows]A = undefined;
     var i: usize = 0;
-    while (cut(dim(x, 0), launch_rows, i)) |r| : (i += 1) ys[i] = try launchWords(sc, m, l, try sc.slice(x, 0, r[0], r[1]));
+    while (cut(dim(x, 0), launch_rows, i)) |r| : (i += 1) {
+        const start = trace.startCut(timer);
+        const part = try sc.slice(x, 0, r[0], r[1]);
+        trace.endCut(timer, start);
+        ys[i] = try launchWords(sc, m, l, part);
+    }
+    const join = trace.startCut(timer);
+    defer trace.endCut(timer, join);
     return sc.concat(ys[0..i], 0);
 }
 
@@ -174,6 +182,19 @@ fn cut(n: usize, most: usize, i: usize) ?[2]usize {
     return if (i < parts) .{ i * n / parts, (i + 1) * n / parts } else null;
 }
 
+/// Sampled steps evaluate a stage's outputs together. Untraced calls leave the graph alone.
+pub inline fn waitStage(timer: ?*trace.Timer, gpa: std.mem.Allocator, stage: trace.Stage, xs: anytype) !void {
+    if (timer) |t| try evalStage(t, gpa, stage, xs);
+}
+
+fn evalStage(t: *trace.Timer, gpa: std.mem.Allocator, stage: trace.Stage, xs: anytype) !void {
+    var ev: std.ArrayList(A) = .empty;
+    defer ev.deinit(gpa);
+    try dsv41.collectArrays(gpa, &ev, xs);
+    if (ev.items.len > 0) try dsv41.evalAll(ev.items);
+    t.lap(stage, trace.now());
+}
+
 /// What crosses layers in a step: every row of the stream and its mix in one array each (`sp`, one span for the
 /// batch), and the picks each row's layers hand down.
 const Step = struct {
@@ -186,7 +207,7 @@ const Step = struct {
     targets: usize = 0,
     main: [8]A = @splat(none),
     /// Set in a step that waits at its stages.
-    trace: ?*trace.Trace = null,
+    trace: ?*trace.Timer = null,
     topks: [max_rows]A = @splat(none),
     cands: [max_rows]A = @splat(none),
 
@@ -206,7 +227,11 @@ const Step = struct {
     /// Row k is about to enter layer `li`'s state: a verify notes what a rewind to that row needs.
     fn enter(b: *const Step, li: usize, k: usize) void {
         const st = b.states[k];
-        if (st.verify) |*v| v.mark(li, b.at[k] - v.n0, &st.layers[li]);
+        if (st.verify) |*v| {
+            const start = trace.startCut(b.trace);
+            v.mark(li, b.at[k] - v.n0, &st.layers[li]);
+            trace.endCut(b.trace, start);
+        }
     }
 
     /// Slice each slot's target rows before finish can commit any prefix to its stage windows.
@@ -224,13 +249,7 @@ const Step = struct {
 
     /// `stage` ends: its arrays `xs` are waited for and the time since the last stage is its own. Nothing in an untraced step.
     fn lap(b: *const Step, stage: trace.Stage, xs: anytype) !void {
-        const t = b.trace orelse return;
-        const gpa = b.states[0].gpa;
-        var ev: std.ArrayList(A) = .empty;
-        defer ev.deinit(gpa);
-        try dsv41.collectArrays(gpa, &ev, xs);
-        if (ev.items.len > 0) try dsv41.evalAll(ev.items);
-        t.lap(stage, trace.now());
+        if (b.trace) |t| try evalStage(t, b.states[0].gpa, stage, xs);
     }
 
     /// The laps of layer `li`'s state work, every request's together: building its graphs (no wait), then each part.
@@ -238,15 +257,20 @@ const Step = struct {
         if (b.trace == null) return;
         try b.lap(.state_graph, .{});
         const N = b.states.len;
-        var win: [max_rows]dsv41.Ring = undefined;
-        var pooled: [max_rows]struct { ?dsv41.Rows, ?dsv41.Rows, A, A } = undefined;
-        for (b.states, win[0..N], pooled[0..N]) |st, *w, *p| {
+        // A slot's final window and pool cover all its rows. The picks below
+        // are per row. Avoid asking MLX to wait for the same buffer repeatedly.
+        var win: [max_states]dsv41.Ring = undefined;
+        var pooled: [max_states]struct { ?dsv41.Rows, ?dsv41.Rows, A, A } = undefined;
+        var slots: usize = 0;
+        for (b.states, 0..) |st, k| {
+            if (k > 0 and st == b.states[k - 1]) continue;
             const ls = &st.layers[li];
-            w.* = ls.win;
-            p.* = .{ ls.comp, ls.idx_k, ls.pend_kv, ls.pend_gate };
+            win[slots] = ls.win;
+            pooled[slots] = .{ ls.comp, ls.idx_k, ls.pend_kv, ls.pend_gate };
+            slots += 1;
         }
-        try b.lap(.win, win[0..N]);
-        try b.lap(.compress, pooled[0..N]);
+        try b.lap(.win, win[0..slots]);
+        try b.lap(.compress, pooled[0..slots]);
         try b.lap(.index, .{ b.topks[0..N], b.cands[0..N] });
     }
 
@@ -272,7 +296,16 @@ pub fn step(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []co
     // Only the plain fallback goes through this entry. A one-row member of a group goes through
     // verify, so even a tick with no drafts keeps its stage windows current.
     for (states) |st| st.stopDrafting();
-    return run(m, gpa, states, ids, N);
+    const timer = if (m.batch.trace) |*t| blk: {
+        logTrace(t, N);
+        break :blk t.begin(N, trace.now());
+    } else null;
+    const logits = try run(m, gpa, states, ids, N, timer);
+    if (m.batch.trace) |*t| {
+        t.end(trace.now());
+        logTrace(t, N);
+    }
+    return logits;
 }
 
 pub const Block = struct { st: *State, ids: []const u32 };
@@ -281,6 +314,7 @@ pub const Block = struct { st: *State, ids: []const u32 };
 /// covers just its block, and each state keeps just its own rewind marks until settle.
 pub fn verify(m: *Model, gpa: std.mem.Allocator, blocks: []const Block, logits: []A) !void {
     if (blocks.len == 0 or blocks.len > round.max_slots or blocks.len != logits.len) return error.Dsv41BatchWidth;
+    if (m.batch.trace) |*t| t.round.verify.lap(.draft_staging, trace.now());
     var states: [max_rows]*State = undefined;
     var ids: [max_rows]u32 = undefined;
     var n: usize = 0;
@@ -299,21 +333,24 @@ pub fn verify(m: *Model, gpa: std.mem.Allocator, blocks: []const Block, logits: 
     }
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
-    const all = try sc.keep(try run(m, gpa, states[0..n], ids[0..n], blocks.len));
+    const timer = if (m.batch.trace) |*t| blk: {
+        t.round.rows = n;
+        t.round.verify.lap(.cut_overhead, trace.now());
+        break :blk t.round.timer();
+    } else null;
+    const all = try sc.keep(try run(m, gpa, states[0..n], ids[0..n], blocks.len, timer));
     var lo: usize = 0;
     for (blocks, logits) |block, *out| {
         const hi = lo + block.ids.len;
         out.* = if (blocks.len == 1) all else try sc.slice(all, 0, lo, hi);
         lo = hi;
     }
+    if (timer != null) try dsv41.evalAll(logits);
     for (logits) |*out| out.* = sc.out(out.*);
 }
 
-fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u32, slots: usize) !A {
+fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u32, slots: usize, timer: ?*trace.Timer) !A {
     const N = states.len;
-    const tr: ?*trace.Trace = if (m.batch.trace) |*t| if (states[0].verify == null) t else null else null;
-    logTrace(tr, N);
-    const waits = if (tr) |t| t.begin(N, trace.now()) else false;
     var at: [max_rows]usize = undefined;
     var targets: usize = 0;
     for (at[0..N], states, 0..) |*p, st, k| {
@@ -344,7 +381,7 @@ fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u
     sp.ncols = cols;
     sp.prefetch = prefetch;
     sp.flight = &flight;
-    var b: Step = .{ .slots = slots, .states = states, .at = at[0..N], .sp = &sp, .targets = targets, .trace = if (waits) tr else null };
+    var b: Step = .{ .slots = slots, .states = states, .at = at[0..N], .sp = &sp, .targets = targets, .trace = timer };
     defer b.deinit();
     {
         var sc = Scope.init(gpa, m.s);
@@ -370,6 +407,7 @@ fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u
             if (k + 1 == N or states[k + 1] != st) try dsv41.appendLayerState(gpa, &ev, &st.layers[li]);
         }
         try dsv41.asyncEvalAll(ev.items);
+        if (timer) |t| t.lap(.cut_overhead, trace.now());
     }
 
     var sc = Scope.init(gpa, m.s);
@@ -377,10 +415,11 @@ fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u
     const logits = try dsv41.headJoin(&sc, m, try headRows(&sc, m, &b));
     try dsv41.asyncEvalAll(&.{logits});
     try b.lap(.head, logits);
-    if (tr) |t| t.end(trace.now());
-    logTrace(tr, N);
     for (states) |st| st.n += 1;
-    if (targets > 0) try b.saveMain(&sc);
+    if (targets > 0) {
+        try b.saveMain(&sc);
+        if (timer) |t| t.lap(.draft_staging, trace.now());
+    }
     return sc.out(logits);
 }
 
@@ -390,37 +429,42 @@ fn headRows(sc: *Scope, m: *const Model, b: *const Step) !A {
     var parts: [max_rows]A = undefined;
     const rows = parts[0..b.states.len];
     for (rows, 0..) |*p, k| {
-        const h = try dsv41.hcCollapse(sc, try row(sc, b.sp.xs[0], k), try row(sc, b.sp.pres[0], k));
+        const start = trace.startCut(b.trace);
+        const x = try row(sc, b.sp.xs[0], k);
+        const pre = try row(sc, b.sp.pres[0], k);
+        trace.endCut(b.trace, start);
+        const h = try dsv41.hcCollapse(sc, x, pre);
         p.* = if (together) h else try dsv41.headOf(sc, m, h);
     }
     const joined = try sc.concat(rows, 0);
     return if (together) dsv41.headOf(sc, m, joined) else joined;
 }
 
-fn logTrace(tr: ?*trace.Trace, next: usize) void {
-    var buf: [512]u8 = undefined;
-    if (tr) |t| if (t.due(next)) log.info("{s}\n", .{t.line(&buf)});
+pub fn logTrace(t: *trace.Trace, next: usize) void {
+    var buf: [1024]u8 = undefined;
+    if (t.due(next)) log.info("{s}\n", .{t.line(&buf)});
 }
 
 /// Layer `li` over every request's row: `dsv41.block` with its two sums joined.
 fn layer(sc: *Scope, m: *Model, b: *Step, li: usize) !void {
     const ly = &m.layers[li];
     const sp = b.sp;
-    const x = try engramIn(sc, m, sp, li);
+    const x = try engramIn(sc, m, sp, li, b.trace);
     try b.lap(.span_in, x);
     if (b.targets > 0) if (m.dspark.?.target(li)) |t| {
         var xs: [max_rows]A = undefined;
         for (xs[0..sp.L], 0..) |*o, k| o.* = try dspark.mainRow(sc, m, try row(sc, x, k));
         dsv41.hold(&b.main[t], try sc.concat(xs[0..sp.L], 0));
+        try b.lap(.draft_staging, b.main[t]);
     };
     var sa: Split = undefined;
     const ao = try fusedAttention(sc, m, b, li, x, &sa) orelse try rowAttention(sc, m, b, li, x, &sa);
     try b.lap(.attn_out, ao);
     const attended = try dsv41.tpDecodeSum(sc, m, ao);
     try b.lap(.attn_sum, attended);
-    const p = try ffnIn(sc, m, li, x, attended, &sa);
+    const p = try ffnIn(sc, m, li, x, attended, &sa, b.trace);
     try b.lap(.ffn_pre, p);
-    const experts = try expertRows(sc, m, ly, p[4..7], launch_rows) orelse (try expertRows(sc, m, ly, p[4..7], 1)).?;
+    const experts = try expertRows(sc, m, ly, p[4..7], launch_rows, b.trace) orelse (try expertRows(sc, m, ly, p[4..7], 1, b.trace)).?;
     try b.lap(.experts, experts);
     const mixed = try dsv41.tpDecodeSum(sc, m, experts);
     try b.lap(.moe_sum, mixed);
@@ -431,23 +475,27 @@ fn layer(sc: *Scope, m: *Model, b: *Step, li: usize) !void {
 
 /// This rank's experts over every row's normed input, routes and weights `h`, at most `most` rows a launch; null where the
 /// fused kernels decline several rows.
-fn expertRows(sc: *Scope, m: *const Model, ly: *const dsv41.Layer, h: *const [3]A, most: usize) !?A {
+fn expertRows(sc: *Scope, m: *const Model, ly: *const dsv41.Layer, h: *const [3]A, most: usize, timer: ?*trace.Timer) !?A {
     var ys: [max_rows]A = undefined;
     var i: usize = 0;
     while (cut(dim(h[0], 0), most, i)) |r| : (i += 1) {
+        const start = trace.startCut(timer);
         var part: [3]A = undefined;
         for (h, &part) |x, *o| o.* = try sc.slice(x, 0, r[0], r[1]);
+        trace.endCut(timer, start);
         ys[i] = try dsv41.moeFused(sc, m, ly, part[0], part[1], part[2]) orelse
             if (most > 1) return null else try dsv41.moePartial(sc, m, ly, part[0], part[1], part[2]);
     }
+    const join = trace.startCut(timer);
+    defer trace.endCut(timer, join);
     return try sc.concat(ys[0..i], 0);
 }
 
 /// The stream entering layer `li`, its Engram write in it (`dsv41.spanIn`).
-fn engramIn(sc: *Scope, m: *const Model, sp: *const dsv41.Spans, li: usize) !A {
+fn engramIn(sc: *Scope, m: *const Model, sp: *const dsv41.Spans, li: usize, timer: ?*trace.Timer) !A {
     for (m.engrams, 0..) |*e, ek| if (e.layer == li) {
         const rows = try sc.reshape(try dsv41.prefetchedEngram(sc, sp, e, ek, 0), &.{ ci(sp.L), -1 });
-        return dsv41.engramGate(sc, m, e.qk, sp.xs[0], try rowWords(sc, m, &e.wkv, try sc.astype(rows, m.act)));
+        return dsv41.engramGate(sc, m, e.qk, sp.xs[0], try rowWords(sc, m, &e.wkv, try sc.astype(rows, m.act), timer));
     };
     return sp.xs[0];
 }
@@ -460,7 +508,7 @@ fn qRows(sc: *Scope, m: *const Model, b: *const Step, li: usize, x: A, sa: *Spli
     if (!b.fewRows()) return null;
     var a: [4]A = undefined;
     try dsv41.runRegion(sc, m, li, .attn_in, &.{ x, b.sp.pres[0] }, &a);
-    try b.lap(.in_proj, &a);
+    try b.lap(.in_proj, a);
     sa.* = .{ .pre = a[0], .post = a[1], .comb = a[2] };
     var q: [3]A = undefined;
     try dsv41.runRegion(sc, m, li, .q_rows, &.{a[3]}, &q);
@@ -469,7 +517,7 @@ fn qRows(sc: *Scope, m: *const Model, b: *const Step, li: usize, x: A, sa: *Spli
 
 /// The old fused launches also supplied the window, compressor and indexer. Use the same
 /// per-row products here, with every RoPE position taken from the owning request.
-pub fn projectRows(sc: *Scope, m: *Model, li: usize, at: []const usize, q: Queries, rows: []dsv41.FusedRows) !void {
+pub fn projectRows(sc: *Scope, m: *Model, li: usize, at: []const usize, q: Queries, rows: []dsv41.FusedRows, timer: ?*trace.Timer) !void {
     const ly = &m.layers[li];
     const pos = try positions(sc, at);
     const fwd = dsv41.ropeFor(m, li).fwd;
@@ -478,7 +526,7 @@ pub fn projectRows(sc: *Scope, m: *Model, li: usize, at: []const usize, q: Queri
     var comp: ?A = null;
     if (ly.comp) |*cw| {
         if (ly.ratio == 1) {
-            comp = try rowWords(sc, m, &cw.wkv, q.h);
+            comp = try rowWords(sc, m, &cw.wkv, q.h, timer);
         } else {
             const h = try sc.astype(q.h, .float32);
             comp = if (dsv41.denseF32xServes(&cw.wkv, h)) try dsv41.denseF32xRows(sc, m, &cw.wkv, h) else try eachRow(sc, &cw.wkv, h);
@@ -487,11 +535,13 @@ pub fn projectRows(sc: *Scope, m: *Model, li: usize, at: []const usize, q: Queri
     var iw: ?A = null;
     var iq: ?A = null;
     if (ly.idx) |*idx| {
-        iw = try rowWords(sc, m, &idx.weights_proj, q.h);
-        const y = try rowWords(sc, m, &idx.wq_b, q.qr);
+        iw = try rowWords(sc, m, &idx.weights_proj, q.h, timer);
+        const y = try rowWords(sc, m, &idx.wq_b, q.qr, timer);
         const z = try sc.reshape(y, &.{ ci(at.len), ci(m.cfg.dsv4_index_n_heads), ci(m.cfg.dsv4_index_head_dim) });
         iq = try dsv41.ropeQatOn(sc, m, m.batch.rope.?, z, m.rope_yarn.fwd, pos, 1, .fp4_ue8m0, .float32);
     }
+    const split = trace.startCut(timer);
+    defer trace.endCut(timer, split);
     try splitProjections(sc, rows, .{ .q = heads, .kv = kv, .comp = comp, .iw = iw, .iq = iq });
 }
 
@@ -516,10 +566,16 @@ fn fusedProjections(sc: *Scope, m: *Model, b: *Step, li: usize, x: A, sa: *Split
     var i: usize = 0;
     while (cut(N, dkern.max_rows, i)) |r| : (i += 1) {
         const lo, const hi = r;
+        const start = trace.startCut(b.trace);
         var pos: [dkern.max_rows]i32 = undefined;
         for (b.at[lo..hi], pos[0 .. hi - lo]) |n, *p| p.* = @intCast(n);
-        const a = try dkern.in_proj.run(sc, kp, m, ly, try sc.slice(x, 0, lo, hi), try sc.slice(b.sp.pres[0], 0, lo, hi)) orelse return false;
+        const xr = try sc.slice(x, 0, lo, hi);
+        const pre = try sc.slice(b.sp.pres[0], 0, lo, hi);
+        trace.endCut(b.trace, start);
+        const a = try dkern.in_proj.run(sc, kp, m, ly, xr, pre) orelse return false;
         const w = try dkern.wq_b.run(sc, m, kq, ly, li, a.qa, a.kv, a.z, try sc.ints(pos[0 .. hi - lo], &.{ci(hi - lo)})) orelse return false;
+        const split = trace.startCut(b.trace);
+        defer trace.endCut(b.trace, split);
         ins[i] = a;
         sas[i] = w.sa;
         try splitProjections(sc, rows[lo..hi], .{ .q = w.q, .kv = w.kv_row, .comp = a.comp, .iw = a.iw, .iq = w.q_idx });
@@ -527,6 +583,7 @@ fn fusedProjections(sc: *Scope, m: *Model, b: *Step, li: usize, x: A, sa: *Split
     try b.lap(.in_proj, ins[0..i]); // every launch of a kind together, as untraced
     try b.lap(.wq_b, .{ rows[0..N], sas[0..i] });
     sa.* = try joinSplits(sc, sas[0..i]);
+    if (b.trace) |t| t.lap(.cut_overhead, trace.now());
     return true;
 }
 
@@ -535,7 +592,7 @@ fn fusedAttention(sc: *Scope, m: *Model, b: *Step, li: usize, x: A, sa: *Split) 
     const N = b.states.len;
     var rows: [max_rows]dsv41.FusedRows = undefined;
     if (try qRows(sc, m, b, li, x, sa)) |q| {
-        try projectRows(sc, m, li, b.at, q, rows[0..N]);
+        try projectRows(sc, m, li, b.at, q, rows[0..N], b.trace);
         try b.lap(.wq_b, rows[0..N]);
     } else if (!try fusedProjections(sc, m, b, li, x, sa, rows[0..N])) return null;
     var reads: [max_rows]dsv41.FusedReads = undefined;
@@ -578,8 +635,8 @@ fn joinedOut(sc: *Scope, m: *const Model, b: *const Step, li: usize, rows: []con
     if (!ready) return null;
     const kw = m.batch.wo_a.?;
     try b.lap(.attn, parts);
-    const oa = try joinedWoA(sc, m, li, kw, b.at, parts) orelse return null;
-    return try rowWords(sc, m, &m.layers[li].wo_b, oa);
+    const oa = try joinedWoA(sc, m, li, kw, b.at, parts, b.trace) orelse return null;
+    return try rowWords(sc, m, &m.layers[li].wo_b, oa, b.trace);
 }
 
 /// B3's grouped wo_a and wo_b take every row, even across changes of split count.
@@ -627,16 +684,21 @@ pub fn mergeHeads(sc: *Scope, m: *const Model, li: usize, at: []const usize, par
 }
 
 /// Merge adjacent requests with the same split count. Each has its own inverse RoPE position.
-pub fn joinedWoA(sc: *Scope, m: *const Model, li: usize, kw: dkern.wo_a.Kernel, at: []const usize, parts: []const dkern.attn.Partials) !?A {
+pub fn joinedWoA(sc: *Scope, m: *const Model, li: usize, kw: dkern.wo_a.Kernel, at: []const usize, parts: []const dkern.attn.Partials, timer: ?*trace.Timer) !?A {
     var oas: [max_rows]A = undefined;
     var n: usize = 0;
     var lo: usize = 0;
     while (lo < parts.len) : (n += 1) {
+        const start = trace.startCut(timer);
         const hi = splitEnd(parts, lo, dkern.wo_a.lone_rows);
         const joined = try joinParts(sc, parts[lo..hi]);
-        oas[n] = try dkern.wo_a.apply(sc, m, &m.layers[li], kw, dsv41.ropeFor(m, li).inv, try positions(sc, at[lo..hi]), joined[0], joined[1], joined[2]) orelse return null;
+        const pos = try positions(sc, at[lo..hi]);
+        trace.endCut(timer, start);
+        oas[n] = try dkern.wo_a.apply(sc, m, &m.layers[li], kw, dsv41.ropeFor(m, li).inv, pos, joined[0], joined[1], joined[2]) orelse return null;
         lo = hi;
     }
+    const join = trace.startCut(timer);
+    defer trace.endCut(timer, join);
     return try sc.concat(oas[0..n], 0);
 }
 
@@ -659,7 +721,7 @@ fn rowAttention(sc: *Scope, m: *Model, b: *Step, li: usize, x: A, sa: *Split) !A
 }
 
 /// Keep the lone step's fused launch. From two rows use the compiled region, whose gate sums each row on its own.
-pub fn ffnIn(sc: *Scope, m: *const Model, li: usize, x: A, ao: A, sa: *const Split) ![7]A {
+pub fn ffnIn(sc: *Scope, m: *const Model, li: usize, x: A, ao: A, sa: *const Split, timer: ?*trace.Timer) ![7]A {
     const N = dim(x, 0);
     var out: [7]A = undefined;
     if (N == 1) {
@@ -672,12 +734,16 @@ pub fn ffnIn(sc: *Scope, m: *const Model, li: usize, x: A, ao: A, sa: *const Spl
     var i: usize = 0;
     while (cut(N, most, i)) |r| : (i += 1) {
         const lo, const hi = r;
+        const start = trace.startCut(timer);
         const xr = if (N <= most) x else try sc.slice(x, 0, lo, hi);
         const ar = if (N <= most) ao else try sc.slice(ao, 0, lo, hi);
         const sr = if (N <= most) sa.* else try splitRows(sc, sa, lo, hi);
+        trace.endCut(timer, start);
         try dsv41.runRegion(sc, m, li, .ffn_pre, &.{ xr, ar, sr.pre, sr.post, sr.comb }, &parts[i]);
     }
     if (i == 1) return parts[0];
+    const join = trace.startCut(timer);
+    defer trace.endCut(timer, join);
     for (&out, 0..) |*o, j| {
         var xs: [runs]A = undefined;
         for (parts[0..i], xs[0..i]) |p, *v| v.* = p[j];
@@ -861,7 +927,7 @@ test "dsv41_tp batch: ffn_pre runs once per cut up to a full verify group" {
         if (n > max_states and n != 33 and n != 79 and n != max_rows) continue;
         calls = 0;
         const x = try sc.ints(ids[0..n], &.{ci(n)});
-        const ys = try ffnIn(&sc, &m, 0, x, x, &.{ .pre = x, .post = x, .comb = x });
+        const ys = try ffnIn(&sc, &m, 0, x, x, &.{ .pre = x, .post = x, .comb = x }, null);
         try std.testing.expectEqual((n + 15) / 16, calls);
         try dsv41.evalAll(&ys);
         for (ys) |y| {
@@ -893,8 +959,8 @@ test "dsv41_tp trace: a stage's arrays are evaluated in a traced step only" {
     var sc = Scope.init(std.testing.allocator, s);
     defer sc.deinit();
     var st: State = .{ .gpa = std.testing.allocator, .layers = &.{} };
-    var t: trace.Trace = .{};
-    for ([_]?*trace.Trace{ null, &t }) |tr| {
+    var t: trace.Timer = .{};
+    for ([_]?*trace.Timer{ null, &t }) |tr| {
         const b: Step = .{ .slots = 1, .states = &.{&st}, .at = &.{0}, .sp = undefined, .trace = tr };
         const x = try sc.add(try sc.f(1), try sc.f(2));
         try b.lap(.experts, .{ @as([]const A, &.{x}), @as(?A, null) });

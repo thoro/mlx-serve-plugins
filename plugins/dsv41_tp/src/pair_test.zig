@@ -353,6 +353,8 @@ pub fn cpuGroups(comptime P: type) !void {
         mdl.vocab = 8;
         mdl.n_layers = 0;
         mdl.batch = .{};
+        // Only rank zero waits. The same collectives must converge on both ranks.
+        if (r == 0) mdl.batch.trace = .{};
         mdl.engrams = &.{};
         mdl.hash = .{ .n_layers = 0, .max_ngram = 2, .heads = 1, .pad = 0 };
         mdl.token_map = &map;
@@ -417,6 +419,7 @@ pub fn cpuGroups(comptime P: type) !void {
                 fs[1].draft_ids = .of(&.{ 7, 3, 5 });
                 fs[1].stop_ids = .of(&.{3});
             }
+            const completed = if (m.mdl.batch.trace) |t| t.groups else 0;
             try testing.expect(nd.verify_group.?(m, &fs, &outs, n).isOk());
             defer freeLogits(outs[0..n]);
             for (outs[0..n], 0..) |o, i| {
@@ -436,7 +439,18 @@ pub fn cpuGroups(comptime P: type) !void {
             try testing.expect(!nd.finish_group.?(m, &.{ 4, 91, 17 }, &accepted, &outs, n).isOk());
             try testing.expect(!nd.finish_group.?(m, &slots, &.{ 1, 4, 2 }, &outs, n).isOk());
             try testing.expect(m.slots.get(slots[0]).?.verify != null);
+            if (m.mdl.batch.trace) |*t| try testing.expectEqual(completed, t.groups);
             try testing.expect(nd.finish_group.?(m, &slots, &accepted, &outs, n).isOk());
+            if (rank == 0) {
+                const t = &m.mdl.batch.trace.?;
+                try testing.expectEqual(completed + 1, t.groups);
+                try testing.expectEqual(n, t.round.states);
+                try testing.expectEqual(if (n == 2) @as(usize, 7) else 10, t.round.rows);
+                try testing.expectEqual(2, t.round.staged);
+                try testing.expectEqual(3, t.round.block);
+                try testing.expectEqual(if (n == 2) @as(usize, 1) else 3, t.round.accepted);
+                try testing.expectEqual(completed % 2 == 0, t.round.waits);
+            }
             for (outs[0..n], 0..) |o, i| {
                 const st = m.slots.get(slots[i]).?;
                 try testing.expect(st.verify == null);
@@ -487,7 +501,11 @@ fn groupEdges(comptime P: type, m: *P.Model) !void {
     try testing.expect(!nd.verify_group.?(m, &fs, &outs, 17).isOk());
     try testing.expect(!nd.verify_group.?(m, &.{ fs[0], fs[0] }, &outs, 2).isOk());
     Group.begin(0);
+    const t = &m.mdl.batch.trace.?;
+    const completed = t.groups;
     try testing.expect(nd.verify_group.?(m, &fs, &outs, 16).isOk());
+    try testing.expectEqual(256, t.round.rows);
+    try testing.expectEqual(0, t.round.staged);
     freeLogits(&outs);
     try testing.expectEqual(1, Group.parts[0].items.len);
     try testing.expectEqualSlices(c_int, &.{ 256, 4 }, mlx.getShape(Group.parts[0].items[0]));
@@ -495,13 +513,30 @@ fn groupEdges(comptime P: type, m: *P.Model) !void {
     try testing.expect(nd.verify_group.?(m, &fs, &outs, 2).isOk());
     freeLogits(outs[0..2]);
     try testing.expectEqual(1, outs[0].round.n);
+    try testing.expectEqual(17, t.round.rows);
     P.table.release_slot.?(m, slots[1]);
+    try testing.expectEqual(completed, t.groups);
     for (slots, 0..) |slot, i| if (i != 1) {
         const st = m.slots.get(slot).?;
         try testing.expect(st.verify == null);
         try testing.expectEqual(1, st.n);
         try testing.expectEqualSlices(u32, &.{4}, st.hist.items);
     };
+
+    // The two solo APIs share one sampling sequence, independent of the group.
+    fs[0].accept_cap = 2;
+    try testing.expect(nd.verify.?(m, &fs[0], &outs[0]).isOk());
+    freeLogits(outs[0..1]);
+    try testing.expect(nd.finish.?(m, 1, &outs[0]).isOk());
+    try testing.expect(t.round.waits);
+    try testing.expectEqual(1, t.round.states);
+    try testing.expectEqual(3, t.round.rows);
+    try testing.expectEqual(1, t.round.accepted);
+    fs[2].mode = .decode;
+    try testing.expect(nd.step(m, &fs[2], &outs[2]).isOk());
+    try testing.expect(!t.round.waits);
+    try testing.expectEqual(2, t.solos);
+    try testing.expectEqual(completed, t.groups);
 }
 
 /// Two rounds with real stages and Engram. The slot order changes after a partial accept, a
