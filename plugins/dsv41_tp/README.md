@@ -41,14 +41,17 @@ also meet that bound. The fixture applies the same rule using solo logits on fix
 
 ## Drafts
 
-With DSpark enabled, P9 can send up to 16 slots to `verify_group`. For 2–16 proposal rows across multiple slots,
+With DSpark enabled, P9 can send up to 16 slots together. For 2–16 proposal rows across multiple slots,
 the stages use the same fused queries and FP32 output projection as batched decode when the weights allow it.
 Each query sees its own slot's committed window and entire proposal block, even across launch boundaries.
 Both ranks gather candidates at each draft position and use the winning ID and rank zero's confidence.
 Copies from the host and slots with a zero draft budget join the same trunk pass in rank zero's order.
-The plugin returns each slot's verified IDs and logits. Rank zero accepts or samples and calls `finish_group` on
-both ranks. Each slot keeps its first token and its accepted drafts, restores its history and open pools and adds
-only those rows to its DSpark windows.
+
+For a greedy group, `step_group` applies the shared suppress mask and gathers each rank's best score and local
+token ID per verified row. Both ranks evaluate the winners together and commit the same prefix for each slot.
+If any slot samples, the whole group uses `verify_group` to return each slot's verified IDs and logits.
+Rank zero decides the accepted counts and calls `finish_group` on both ranks. Either way each slot keeps its
+first token and accepted drafts, restores its history and open pools and adds only those rows to its DSpark windows.
 
 A solo request still uses `step` or `verify` and `finish`. P9 retains its plain decode fallback for requests
 without a group partner or above the group width. Only plain batched decode releases the drafter's windows.

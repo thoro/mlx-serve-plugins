@@ -345,8 +345,8 @@ pub fn step(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []co
 
 pub const Block = struct { st: *State, ids: []const u32 };
 
-/// Open one verify per slot. Each caller-owned result covers just its block. Only NativeDrafter.step
-/// supplies a greedy_mask (possibly empty) for token ids. Sampled and grouped verifies need full logits.
+/// Open one verify per slot. Each caller-owned result covers just its block. Greedy steps supply
+/// a greedy_mask (possibly empty) for token ids. Split verifies need full logits.
 pub fn verify(m: *Model, gpa: std.mem.Allocator, blocks: []const Block, results: []A, greedy_mask: ?A) !void {
     if (blocks.len == 0 or blocks.len > round.max_slots or blocks.len != results.len) return error.Dsv41BatchWidth;
     if (m.batch.trace) |*t| t.round.verify.lap(.draft_staging, trace.now());

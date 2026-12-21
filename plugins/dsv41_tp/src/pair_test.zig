@@ -317,7 +317,7 @@ pub fn drafts(comptime P: type, comptime pack: anytype) !void {
 /// run, but the draft head, collectives, batched verify, history and settle are the plugin's own.
 pub fn cpuGroups(comptime P: type) !void {
     const nd = P.table.spec.?.native_drafter.?;
-    try testing.expect(nd.verify_group != null and nd.finish_group != null);
+    try testing.expect(nd.verify_group != null and nd.finish_group != null and nd.step_group != null);
     const s = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
     var sc = dsv41.Scope.init(testing.allocator, s);
@@ -351,6 +351,7 @@ pub fn cpuGroups(comptime P: type) !void {
         mdl.cfg = .{ .vocab_size = 8, .hidden_size = 8, .dsv4_hc_mult = 4 };
         mdl.act = .float32;
         mdl.vocab = 8;
+        mdl.tp = .{ .rank = @intCast(r), .size = 2 };
         mdl.n_layers = 0;
         mdl.batch = .{};
         // Only rank zero waits. The same collectives must converge on both ranks.
@@ -476,7 +477,92 @@ pub fn cpuGroups(comptime P: type) !void {
             try testing.expectEqualDeep(models[0].slots.get(slot).?.calib, models[1].slots.get(slot).?.calib);
         }
     }
-    try groupEdges(P, &models[0]);
+    const blocked = [_]bool{ true, true, true, false, true, true, true, true };
+    const mask = try sc.keep(mlx.mlx_array_new_data(&blocked, &.{8}, 1, .bool_));
+    try greedyGroups(P, &pair, mask);
+    try groupEdges(P, &models[0], mask);
+}
+
+/// The trunk repeats the current token unless the mask forces 3. Check both shards, staggered
+/// blocks and the exact positions each rank commits, with just two words per verified row.
+fn greedyGroups(comptime P: type, pair: *Pair(P), mask: A) !void {
+    const Program = struct {
+        n: u32,
+        mask: abi.Array,
+        rounds: [2][16]abi.Round = undefined,
+
+        fn run(p: *@This(), rank: usize, m: *P.Model) !void {
+            var slots: [16]u32 = undefined;
+            var fs: [16]abi.Forward = undefined;
+            var outs: [16]abi.ForwardOut = @splat(.{});
+            for (fs[0..p.n], 0..) |*f, i| {
+                slots[i] = @intCast(100 + i);
+                const st = try P.start(m, slots[i]);
+                st.n = 1;
+                try st.hist.append(st.gpa, 7);
+                f.* = .{
+                    .mode = .verify,
+                    .rows = 1,
+                    .tokens = if (i == 0) .of(&.{2}) else .of(&.{6}),
+                    .slots = .of(slots[i..][0..1]),
+                    .positions = .of(&.{1}),
+                    .accept_cap = if (i == 2) 0 else 5,
+                    .draft_ids = switch (i) {
+                        0, 2 => .{},
+                        1 => .of(&.{ 6, 6, 4, 6 }),
+                        3 => .of(&.{ 3, 6, 3 }),
+                        else => .of(&.{ 6, 6, 6, 6, 6, 6 }),
+                    },
+                    .stop_ids = if (i == 1) .of(&.{4}) else .{},
+                    .suppress_mask = p.mask,
+                    .settles_round = true,
+                };
+            }
+            const completed = if (m.mdl.batch.trace) |t| t.groups else 0;
+            try testing.expect(P.drafter.step_group.?(m, &fs, &outs, p.n).isOk());
+            try testing.expectEqual(0, m.n_open);
+            if (m.mdl.batch.trace) |t| try testing.expectEqual(completed + 1, t.groups);
+            for (outs[0..p.n], 0..) |o, i| {
+                try testing.expect(o.logits.ctx == null and o.draft_probs.ctx == null);
+                p.rounds[rank][i] = o.round;
+                const st = m.slots.get(slots[i]).?;
+                try testing.expect(st.verify == null);
+                try testing.expectEqual(o.round.position, st.n);
+                try testing.expectEqualSlices(u32, o.round.tokens[0..o.round.n], st.hist.items[1..]);
+            }
+        }
+    };
+    for ([_]u32{ 2, 16 }) |n| for ([_]bool{ false, true }) |masked| {
+        var p: Program = .{ .n = n, .mask = .{ .ctx = if (masked) mask.ctx else null } };
+        try pair.settle(&p);
+        var rows: c_int = 0;
+        for (p.rounds[0][0..n], p.rounds[1][0..n], 0..) |a, b, i| {
+            try testing.expectEqualDeep(a, b);
+            const want: u32 = switch (i) {
+                0, 3 => @intFromBool(masked),
+                2 => 0,
+                else => if (masked) 0 else if (i == 1) 2 else 5,
+            };
+            const width: u32 = switch (i) {
+                0, 3 => 4,
+                1 => 3,
+                2 => 1,
+                else => 6,
+            };
+            try testing.expectEqual(width, a.rows);
+            rows += @intCast(width);
+            try testing.expectEqual(want, a.accepted);
+            try testing.expectEqual(1 + want, a.n);
+            try testing.expectEqual(1 + a.n, a.position);
+            try testing.expectEqual(if (i == 0) @as(u32, 2) else 6, a.tokens[0]);
+            try testing.expectEqual(if (masked) @as(u32, 3) else a.tokens[0], a.next_token);
+            for (a.tokens[1..a.n]) |id| try testing.expectEqual(a.next_token, id);
+        }
+        for (Group.parts) |parts| {
+            try testing.expectEqual(4, parts.items.len);
+            try testing.expectEqualSlices(c_int, &.{ rows, 2 }, mlx.getShape(parts.items[3]));
+        }
+    };
 }
 
 fn freeLogits(outs: []const abi.ForwardOut) void {
@@ -484,7 +570,7 @@ fn freeLogits(outs: []const abi.ForwardOut) void {
 }
 
 /// Exercise the largest tensor group, the one-row policy case, and cancellation between halves.
-fn groupEdges(comptime P: type, m: *P.Model) !void {
+fn groupEdges(comptime P: type, m: *P.Model, mask: A) !void {
     const nd = P.drafter;
     const ids: [15]u32 = @splat(6);
     var slots: [16]u32 = undefined;
@@ -503,7 +589,42 @@ fn groupEdges(comptime P: type, m: *P.Model) !void {
     Group.begin(0);
     const t = &m.mdl.batch.trace.?;
     const completed = t.groups;
+    // A sampled or malformed last lane must decline before any state, output or collective moves.
+    const step = nd.step_group.?;
+    for ([_]u32{ 0, 1, 17 }) |n| try testing.expectEqual(.unsupported, step(m, &fs, &outs, n).code);
+    const last = fs[15];
+    inline for (.{ "draft_temperature", "draft_seed", "top_k", "top_p", "min_p" }, .{ 0.7, 42, 3, 0.9, 0.1 }) |field, value| {
+        @field(fs[15], field) = value;
+        try testing.expectEqual(.unsupported, step(m, &fs, &outs, 16).code);
+        fs[15] = last;
+    }
+    fs[15].suppress_mask = .{ .ctx = mask.ctx };
+    try testing.expectEqual(.unsupported, step(m, &fs, &outs, 16).code);
+    fs[15] = last;
+    for (&fs) |*f| f.suppress_mask = .{ .ctx = m.mdl.norm.ctx };
+    try testing.expectEqual(.failed, step(m, &fs, &outs, 16).code);
+    for (&fs) |*f| f.suppress_mask = .{};
+    fs[15].draft_ids = .of(&.{ 1, 8 });
+    try testing.expectEqual(.failed, step(m, &fs, &outs, 16).code);
+    fs[15] = last;
+    fs[15].positions = .of(&.{2});
+    try testing.expectEqual(.failed, step(m, &fs, &outs, 16).code);
+    fs[15] = fs[0];
+    try testing.expectEqual(.failed, step(m, &fs, &outs, 16).code);
+    fs[15] = last;
+    try testing.expectEqual(0, Group.parts[0].items.len);
+    try testing.expectEqual(0, m.n_open);
+    for (slots, outs) |slot, out| {
+        const st = m.slots.get(slot).?;
+        try testing.expect(st.verify == null);
+        try testing.expectEqual(1, st.n);
+        try testing.expectEqual(0, out.round.n);
+    }
+    fs[15].draft_temperature = 0.7;
     try testing.expect(nd.verify_group.?(m, &fs, &outs, 16).isOk());
+    fs[15] = last;
+    try testing.expectEqual(.failed, step(m, &fs, &outs, 16).code);
+    try testing.expectEqual(16, m.n_open);
     try testing.expectEqual(256, t.round.rows);
     try testing.expectEqual(0, t.round.staged);
     freeLogits(&outs);

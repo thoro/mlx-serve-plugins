@@ -349,6 +349,7 @@ pub const native_drafter: abi.NativeDrafter = .{
     .verify_group = &draftVerifyGroup,
     .finish_group = &draftFinishGroup,
     .group_width = &groupWidth,
+    .step_group = &draftStepGroup,
 };
 
 fn groupWidth(_: *anyopaque) callconv(.c) u32 {
@@ -480,28 +481,57 @@ fn draftStep(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callco
     const served = roundServed(m, f);
     if (!served.isOk()) return served;
     if (m.n_open != 0) return Verdict.refuse(.failed, "dsv41_tp: a verify is still open");
-    stepRound(m, f, out) catch |e| return roundLost(m, m.open[0..1], e);
+    const one: *[1]abi.ForwardOut = @ptrCast(out);
+    stepRounds(m, &.{f.*}, one) catch |e| return roundLost(m, m.open[0..1], e);
     return .ok;
 }
 
-fn stepRound(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
-    if (m.mdl.batch.trace) |*t| beginTrace(t, 1);
-    var ids: [1]A = undefined;
-    try openRounds(m, &.{f.*}, m.open[0..1], &ids, .{ .ctx = f.suppress_mask.ctx });
-    const r = &m.open[0];
-    defer _ = mlx.mlx_array_free(ids[0]);
-    const n = 1 + r.block.n;
+/// P9 sends the same sampling fields to both ranks and shares one model mask across all slots.
+/// A sampled slot sends the whole group back to verify_group before we start any collective.
+fn draftStepGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOut, n: u32) callconv(.c) Verdict {
+    const m: *Model = @ptrCast(@alignCast(mp));
+    if (n < 2 or n > round.max_slots) return Verdict.refuse(.unsupported, "dsv41_tp: invalid greedy group width");
+    if (m.mdl.tp.size != 2 or m.mdl.tp.rank > 1) return Verdict.refuse(.unsupported, "dsv41_tp: greedy groups require a tensor pair");
+    const mask: A = .{ .ctx = fs[0].suppress_mask.ctx };
+    for (fs[0..n]) |*f| {
+        if (f.size < @offsetOf(abi.Forward, "min_p") + @sizeOf(f32) or f.draft_temperature != 0 or f.draft_seed != 0 or
+            f.top_k != 0 or f.top_p != 1 or f.min_p != 0)
+            return Verdict.refuse(.unsupported, "dsv41_tp: sampled groups need a split verify");
+        if (f.suppress_mask.ctx != mask.ctx) return Verdict.refuse(.unsupported, "dsv41_tp: greedy slots must share a suppress mask");
+    }
+    if (mask.ctx != null and (mlx.mlx_array_dtype(mask) != .bool_ or !std.mem.eql(c_int, mlx.getShape(mask), &.{@intCast(m.mdl.vocab)})))
+        return Verdict.refuse(.failed, "dsv41_tp: expected a boolean suppress mask over the vocabulary");
+    if (m.n_open != 0) return Verdict.refuse(.failed, "dsv41_tp: a verify is still open");
+    const served = groupServed(m, fs[0..n]);
+    if (!served.isOk()) return served;
+    stepRounds(m, fs[0..n], outs[0..n]) catch |e| return roundLost(m, m.open[0..n], e);
+    return .ok;
+}
+
+/// Evaluate all winner IDs together, then settle each slot to its own prefix in host order.
+fn stepRounds(m: *Model, fs: []const abi.Forward, outs: []abi.ForwardOut) !void {
+    if (m.mdl.batch.trace) |*t| beginTrace(t, fs.len);
+    const rounds = m.open[0..fs.len];
+    var picks: [round.max_slots]A = undefined;
+    const ids = picks[0..fs.len];
+    try openRounds(m, fs, rounds, ids, .{ .ctx = fs[0].suppress_mask.ctx });
+    defer for (ids) |id| {
+        _ = mlx.mlx_array_free(id);
+    };
     if (m.mdl.batch.trace) |*t| t.round.verify.lap(.cut_overhead, trace.now());
-    try dsv41.evalAll(&ids);
-    const best = (mlx.mlx_array_data_int32(ids[0]) orelse return error.NoData)[0..n];
-    const accepted = round.kept(best, r.ids[1..n]);
-    // The ABI returns only committed tokens. The test also needs the first refused proposal.
-    if (@import("builtin").is_test) Driven.last_block = r.block;
+    try dsv41.evalAll(ids);
+    var accepted: [round.max_slots]u32 = undefined;
+    for (rounds, ids, outs, accepted[0..fs.len]) |*r, id, *out, *keep| {
+        const n = 1 + r.block.n;
+        const best = (mlx.mlx_array_data_int32(id) orelse return error.NoData)[0..n];
+        keep.* = round.kept(best, r.ids[1..n]);
+        out.round = .{ .n = 1 + keep.*, .accepted = keep.*, .next_token = @intCast(best[keep.*]), .rows = n };
+        @memcpy(out.round.tokens[0..out.round.n], r.ids[0..out.round.n]);
+    }
+    // The ABI returns only committed tokens. The solo test also needs the first refused proposal.
+    if (@import("builtin").is_test and fs.len == 1) Driven.last_block = rounds[0].block;
     if (m.mdl.batch.trace) |*t| t.round.verify.lap(.accept, trace.now());
-    try closeRound(m, r, accepted);
-    if (m.mdl.batch.trace) |*t| try finishTrace(t, m.open[0..1], &.{accepted});
-    out.round = .{ .n = 1 + accepted, .accepted = accepted, .next_token = @intCast(best[accepted]), .rows = n, .position = r.st.n };
-    @memcpy(out.round.tokens[0 .. 1 + accepted], r.ids[0 .. 1 + accepted]);
+    try closeRounds(m, rounds, accepted[0..fs.len], outs);
 }
 
 /// Solo sampling uses the same split round. The drafts are point masses, so the host needs no draft_probs.
@@ -516,18 +546,24 @@ fn draftFinish(mp: *anyopaque, accepted: u32, out: *abi.ForwardOut) callconv(.c)
 }
 
 /// Validate the entire input before either rank starts a collective.
-fn draftVerifyGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOut, n: u32) callconv(.c) Verdict {
-    const m: *Model = @ptrCast(@alignCast(mp));
-    if (n == 0 or n > round.max_slots) return Verdict.refuse(.unsupported, "dsv41_tp: invalid verify group width");
-    m.discard();
-    if (m.mdl.batch.trace) |*t| beginTrace(t, n);
-    for (fs[0..n], 0..) |*f, i| {
+fn groupServed(m: *Model, fs: []const abi.Forward) Verdict {
+    for (fs, 0..) |*f, i| {
         if (f.mode != .verify) return Verdict.refuse(.unsupported, "dsv41_tp: expected a verify input");
         const served = roundServed(m, f);
         if (!served.isOk()) return served;
         for (fs[0..i]) |*prev| if (prev.slots.slice()[0] == f.slots.slice()[0])
             return Verdict.refuse(.failed, "dsv41_tp: duplicate slot in a verify group");
     }
+    return .ok;
+}
+
+fn draftVerifyGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOut, n: u32) callconv(.c) Verdict {
+    const m: *Model = @ptrCast(@alignCast(mp));
+    if (n == 0 or n > round.max_slots) return Verdict.refuse(.unsupported, "dsv41_tp: invalid verify group width");
+    m.discard();
+    const served = groupServed(m, fs[0..n]);
+    if (!served.isOk()) return served;
+    if (m.mdl.batch.trace) |*t| beginTrace(t, n);
     const rounds = m.open[0..n];
     var logits: [round.max_slots]A = undefined;
     openRounds(m, fs[0..n], rounds, logits[0..n], null) catch |e| return roundLost(m, rounds, e);
@@ -558,16 +594,20 @@ fn draftFinishGroup(mp: *anyopaque, slots: [*]const u32, accepted: [*]const u32,
         t.round.verify.lap(.cut_overhead, trace.now());
     }
     m.n_open = 0;
-    for (rounds, accepted[0..n], outs[0..n]) |*r, keep, *out| {
-        closeRound(m, r, keep) catch |e| return roundLost(m, rounds, e);
-        out.round.position = r.st.n;
-    }
-    if (m.mdl.batch.trace) |*t| finishTrace(t, rounds, accepted[0..n]) catch |e| return roundLost(m, rounds, e);
+    closeRounds(m, rounds, accepted[0..n], outs[0..n]) catch |e| return roundLost(m, rounds, e);
     return .ok;
 }
 
+fn closeRounds(m: *Model, rounds: []const Round, accepted: []const u32, outs: []abi.ForwardOut) !void {
+    for (rounds, accepted, outs) |*r, keep, *out| {
+        try closeRound(m, r, keep);
+        out.round.position = r.st.n;
+    }
+    if (m.mdl.batch.trace) |*t| try finishTrace(t, rounds, accepted);
+}
+
 /// The settings every cut of a prompt and of a batch follows from, checked at load: equal builds cut alike.
-const plan_word: u32 = @truncate(std.hash.Wyhash.hash(0, version ++ std.fmt.comptimePrint(" grouped-grid=1 chunk={d} step={d}", .{ dsv41.prompt_chunk, batch.max_states })));
+const plan_word: u32 = @truncate(std.hash.Wyhash.hash(0, version ++ std.fmt.comptimePrint(" grouped-grid=1 chunk={d} step={d} greedy_group={d}", .{ dsv41.prompt_chunk, batch.max_states, round.max_slots })));
 
 /// A prompt's first forward, before anything is built: both ranks' rows, logits mode and ids gathered and compared. The
 /// host hands both ranks the same forward and nothing else tells a rank what the other runs, so a difference fails the
