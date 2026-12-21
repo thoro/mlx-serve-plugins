@@ -695,7 +695,11 @@ fn checkWoA(m: *const dsv41.Dsv41Model) !void {
 
 /// Compare both sides of the second-plan boundary, including a partial four-row gate group.
 /// All rows share expert zero; their other experts rotate and change slot order.
-fn checkMoeTwin(m: *const dsv41.Dsv41Model) !void {
+fn checkMoeTwin(m: *dsv41.Dsv41Model) !void {
+    const kernels = &m.dec.moe_fp4.?;
+    const was = kernels.interleave;
+    kernels.interleave = false;
+    defer kernels.interleave = was;
     const cap = dsv41.tp_moe_cap;
     const ly = &m.layers[0];
     const k = 2;
@@ -724,6 +728,13 @@ fn checkMoeTwin(m: *const dsv41.Dsv41Model) !void {
         const logits = try dsv41.gateRows(&sc, m, ly, h);
         const y = try dsv41.moeFused(&sc, m, ly, h, try sc.slice(idx, 0, 0, n), try sc.slice(weights, 0, 0, n)) orelse return error.MoeTwinDeclined;
         try dsv41.evalAll(&.{ logits, y });
+        if (n >= 32) {
+            kernels.interleave = true;
+            const interleaved = try dsv41.moeFused(&sc, m, ly, h, try sc.slice(idx, 0, 0, n), try sc.slice(weights, 0, 0, n)) orelse return error.MoeTwinDeclined;
+            kernels.interleave = false;
+            try dsv41.evalAll(&.{interleaved});
+            try expectRows("interleaved m9", interleaved, n, 0, y);
+        }
         for (0..n) |i| {
             try expectRow("gate", logits, n, i, gate[i]);
             try expectRow("moe_twin", y, n, i, experts[i]);

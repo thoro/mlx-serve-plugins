@@ -24,6 +24,8 @@ const plan_threads = twin_threads;
 const TWIN_HEADER = HEADER ++ kernelSource("plugins/deepseek_v41/kernels/dec_moe_fp4_twin_header.metal");
 const TWIN_PLAN_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_moe_fp4_twin_plan.metal");
 const TWIN_UP_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_moe_fp4_twin_up.metal");
+const PACK_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_moe_fp4_twin_pack.metal");
+const PACKED_UP_SOURCE = dsv41.patched(TWIN_UP_SOURCE, "row, x, sl, wt", "row, interleaved, sl, wt");
 const TWIN_DOWN_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_moe_fp4_twin_down.metal");
 const TWIN_SUM_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_moe_fp4_twin_sum.metal");
 
@@ -44,16 +46,19 @@ pub const Kernels = struct {
     twin_up: mlx.mlx_fast_metal_kernel,
     twin_down: mlx.mlx_fast_metal_kernel,
     twin_sum: mlx.mlx_fast_metal_kernel,
+    pack: mlx.mlx_fast_metal_kernel,
+    packed_up: mlx.mlx_fast_metal_kernel,
+    interleave: bool,
     lim: A,
 
     pub fn deinit(self: Kernels) void {
-        inline for (.{ self.up, self.down, self.twin_plan, self.twin_up, self.twin_down, self.twin_sum }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        inline for (.{ self.up, self.down, self.twin_plan, self.twin_up, self.twin_down, self.twin_sum, self.pack, self.packed_up }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         _ = mlx.mlx_array_free(self.lim);
     }
 };
 
 pub fn build(limit: f32) !Kernels {
-    var ks: [6]mlx.mlx_fast_metal_kernel = undefined;
+    var ks: [8]mlx.mlx_fast_metal_kernel = undefined;
     var made: usize = 0;
     errdefer for (ks[0..made]) |k| {
         _ = mlx.mlx_fast_metal_kernel_free(k);
@@ -65,12 +70,23 @@ pub fn build(limit: f32) !Kernels {
         .{ "dsv41tp_dec_moe_fp4_twin_up", &TWIN_UP_INS, "out", TWIN_UP_SOURCE, TWIN_HEADER },
         .{ "dsv41tp_dec_moe_fp4_twin_down", &TWIN_DOWN_INS, "parts", TWIN_DOWN_SOURCE, TWIN_HEADER },
         .{ "dsv41tp_dec_moe_fp4_twin_sum", &TWIN_SUM_INS, "out", TWIN_SUM_SOURCE, "" },
+        .{ "dsv41tp_dec_moe_fp4_pack", &[_][*:0]const u8{"x"}, "out", PACK_SOURCE, "" },
+        .{ "dsv41tp_dec_moe_fp4_packed_up", &(TWIN_UP_INS ++ [_][*:0]const u8{"interleaved"}), "out", PACKED_UP_SOURCE, TWIN_HEADER },
     };
     inline for (specs) |sp| {
         ks[made] = try dsv41.buildKernel(sp[0], sp[1], &.{sp[2]}, sp[3], sp[4]);
         made += 1;
     }
-    return .{ .up = ks[0], .down = ks[1], .twin_plan = ks[2], .twin_up = ks[3], .twin_down = ks[4], .twin_sum = ks[5], .lim = mlx.mlx_array_new_data(&[_]f32{limit}, &[_]c_int{1}, 1, .float32) };
+    return .{ .up = ks[0], .down = ks[1], .twin_plan = ks[2], .twin_up = ks[3], .twin_down = ks[4], .twin_sum = ks[5], .pack = ks[6], .packed_up = ks[7], .interleave = requested(), .lim = mlx.mlx_array_new_data(&[_]f32{limit}, &[_]c_int{1}, 1, .float32) };
+}
+
+pub fn requested() bool {
+    const v = std.c.getenv("DSV41TP_MOE_PACK") orelse return false;
+    return std.mem.eql(u8, std.mem.span(v), "1");
+}
+
+fn usePacked(enabled: bool, rows: usize) bool {
+    return enabled and rows >= 32 and rows <= twin_rows;
 }
 
 fn ci(v: usize) c_int {
@@ -236,7 +252,7 @@ fn moeTwin(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: Kernels, ly: *con
     const y = try runTwinSum(sc, kern, g.rows, g.topk, d.n, d.hc, parts, unit.pre, unit.post, unit.comb);
     const logged = &twin_logged[@intFromBool(g.rows > max_rows)];
     if (!logged.*) {
-        log.info("[dsv41-moe-twin] engaged m9 rows={d} topk={d} experts={d} rank={d}\n", .{ g.rows, g.topk, g.experts, m.tp.rank });
+        log.info("[dsv41-moe-twin] engaged m9 rows={d} topk={d} experts={d} rank={d} pack_enabled={}\n", .{ g.rows, g.topk, g.experts, m.tp.rank, kern.interleave });
         logged.* = true;
     }
     return y;
@@ -290,7 +306,10 @@ fn runTwinUp(sc: *dsv41.Scope, kern: Kernels, g: Up, x: A, idx: A, wts: A, plan:
     const shape = [_]c_int{ ci(g.rows), ci(g.topk + 1), ci(g.n) };
     const cs: usize = if (g.n % 2 == 0) 2 else 1;
     const groups = twinGroups(g, g.n / cs, .{ .span = 4, .shared = 4 });
-    return twinLaunch(sc, kern.twin_up, &.{ x, g.w, g.s, g.sw, g.ss, idx, wts, kern.lim, plan }, &shape, .bfloat16, .{ groups * twin_threads, 1 }, twin_threads, &.{
+    var inputs = [_]A{ x, g.w, g.s, g.sw, g.ss, idx, wts, kern.lim, plan, undefined };
+    const pack = usePacked(kern.interleave, g.rows);
+    if (pack) inputs[9] = try twinLaunch(sc, kern.pack, &.{x}, &.{ ci(g.rows), ci(g.k) }, .float32, .{ g.rows * g.k / 4, 1 }, twin_threads, &.{}, false);
+    return twinLaunch(sc, if (pack) kern.packed_up else kern.twin_up, inputs[0..if (pack) @as(usize, 10) else 9], &shape, .bfloat16, .{ groups * twin_threads, 1 }, twin_threads, &.{
         .{ "K", g.k },   .{ "N", g.n },    .{ "TOPK", g.topk }, .{ "RG", 4 },   .{ "CS", cs },
         .{ "SPLIT", 1 }, .{ "SHARED", 1 }, .{ "SRG", 4 },       .{ "PAIR", 3 }, .{ "PE", 1 },
     }, true);
@@ -327,4 +346,92 @@ test "dsv41_tp m9: down uses its own plan from sixteen rows and limits the grid"
     try t.expectEqual(8192, twinGroups(g, 1024, downPass(g.rows)));
     g.experts = 4;
     try t.expectEqual(18, twinGroups(g, 1, downPass(g.rows)));
+}
+
+test "m9 pack: every lane reads its original eight channels" {
+    const t = std.testing;
+    try t.expect(!usePacked(false, 64) and !usePacked(true, 31) and !usePacked(true, 65));
+    try t.expect(usePacked(true, 32) and usePacked(true, 64));
+    // Five 1024-channel blocks per production row and the first block of the next row.
+    for (0..6) |block| for (0..32) |lane| for (0..4) |c| for (0..2) |half| {
+        const word = block * 256 + c * 64 + lane + half * 32;
+        const src = (word & ~@as(usize, 255)) + (word & 31) * 8 + ((word >> 5) & 7);
+        try t.expectEqual((block * 32 + lane) * 32 + c * 8 + half * 4, src * 4);
+    };
+}
+
+// Opt-in Metal microbenchmark, no model files or server. Keep the two kernels
+// on the same weights and plan. Time the entire alternative, including packing.
+pub fn microBenchmark() !void {
+    const k = 5120;
+    const n = 1152;
+    const e = 384;
+    const top = 6;
+    const s = mlx.gpuStream();
+    var sc = dsv41.Scope.init(std.heap.c_allocator, s);
+    defer sc.deinit();
+    const kernels = try build(10);
+    defer kernels.deinit();
+    var key = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(key);
+    try mlx.check(mlx.mlx_random_key(&key, 0x401));
+    var bank = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(bank);
+    try mlx.check(mlx.mlx_random_bits(&bank, &[_]c_int{ e, 2 * n, k / 8 }, 3, 4, key, s));
+    var x = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(x);
+    try mlx.check(mlx.mlx_random_normal(&x, &[_]c_int{ twin_rows, k }, 2, .bfloat16, 0, 0.5, key, s));
+    const scale = try sc.astype(try sc.i(120), .uint8);
+    const scales = try sc.mul(try sc.ones(&.{ e, 2 * n, k / 32 }, .uint8), scale);
+    const shared = try sc.mul(try sc.ones(&.{ 2 * n, k / 4 }, .uint32), try sc.u(0x39263d30));
+    const ss = try sc.mul(try sc.ones(&.{ 2 * n, k / 32 }, .uint8), scale);
+    try dsv41.evalAll(&.{ bank, scales, shared, ss, x });
+    var prng: std.Random.DefaultPrng = .init(41);
+    const rnd = prng.random();
+    for ([_]usize{ 48, 60, 64 }) |rows| {
+        const g: Up = .{ .rows = rows, .k = k, .n = n, .topk = top, .experts = e, .w = bank, .s = scales, .sw = shared, .ss = ss };
+        var routes: [twin_rows][top]u32 = undefined;
+        var seen: [e]bool = @splat(false);
+        var used: usize = 0;
+        // Four hot picks and two spread ones approach the 140 experts
+        // touched by the 64-row release trace. No repeats within a row.
+        for (routes[0..rows]) |*r| for (r, 0..) |*id, j| {
+            while (true) {
+                id.* = if (j < 4) rnd.uintLessThan(u32, 32) else 32 + rnd.uintLessThan(u32, e - 32);
+                if (std.mem.indexOfScalar(u32, r[0..j], id.*) == null) break;
+            }
+            if (!seen[id.*]) used += 1;
+            seen[id.*] = true;
+        };
+        const idx = try sc.keep(mlx.mlx_array_new_data(&routes, &[_]c_int{ ci(rows), top }, 2, .uint32));
+        const wts = try sc.mul(try sc.ones(&.{ ci(rows), top }, .float32), try sc.f(0.25));
+        const h = try sc.slice(x, 0, 0, rows);
+        const plan = try runTwinPlan(&sc, kernels, idx, g, 4);
+        var alt = kernels;
+        alt.interleave = true;
+        var base = kernels;
+        base.interleave = false;
+        const a = try runTwinUp(&sc, base, g, h, idx, wts, plan);
+        const b = try runTwinUp(&sc, alt, g, h, idx, wts, plan);
+        try dsv41.evalAll(&.{ a, b });
+        const bytes = mlx.mlx_array_itemsize(a) * mlx.mlx_array_size(a);
+        if (!std.mem.eql(u8, mlx.mlx_array_data_uint8(a).?[0..bytes], mlx.mlx_array_data_uint8(b).?[0..bytes])) return error.PackedMoeDiffers;
+        const now = @import("../trace.zig").now;
+        const reps = 8;
+        var samples: [2][9]i64 = undefined;
+        for (0..samples[0].len) |i| for (0..2) |j| {
+            const arm = (i + j) % 2;
+            var tmp = dsv41.Scope.init(std.heap.c_allocator, s);
+            defer tmp.deinit();
+            var out: [reps]A = undefined;
+            const start = now();
+            for (&out) |*o| o.* = try runTwinUp(&tmp, if (arm == 0) base else alt, g, h, idx, wts, plan);
+            try dsv41.evalAll(&out);
+            samples[arm][i] = now() - start;
+        };
+        for (&samples) |*arm| std.mem.sort(i64, arm, {}, std.sort.asc(i64));
+        const old = @as(f64, @floatFromInt(samples[0][4])) / reps;
+        const new = @as(f64, @floatFromInt(samples[1][4])) / reps;
+        std.debug.print("\n[m9-pack] rows={d} experts={d} identical=yes baseline_us={d:.2} packed_us={d:.2} saved_us={d:.2}\n", .{ rows, used, old, new, old - new });
+    }
 }

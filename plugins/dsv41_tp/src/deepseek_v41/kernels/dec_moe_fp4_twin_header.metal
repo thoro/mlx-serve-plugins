@@ -25,8 +25,8 @@ inline void dec_fp4_word(uint a, thread float (&v)[8]) {
 // acc[m][2j]; row + j + N up, acc[m][2j + 1]): a row's x is read once for every column, each word decoded once.
 // PAIR: a pass of PAIR slots or more decodes a column's gate and up words before either row's products (0: never);
 // the same statements in another order, which the GPU runs at twice the rate from 3 slots.
-template <int M, int CS, int K, int N, int PAIR, typename T>
-inline void dec_twin_up_routed(const device uint32_t* w, const device uint8_t* sc, size_t row, const device T* x, thread const uint* xr, uint lane, thread float (*acc)[2 * CS]) {
+template <int M, int CS, int K, int N, int PAIR, typename T, typename X>
+inline void dec_twin_up_routed(const device uint32_t* w, const device uint8_t* sc, size_t row, const device X* x, thread const uint* xr, uint lane, thread float (*acc)[2 * CS]) {
   constexpr uint KW = K / 8, KG = K / 32, UPL = K / 1024;
   const device uint4* wq = (const device uint4*)(w + row * KW) + lane;
   const device uint8_t* sq = sc + row * KG + lane;
@@ -55,15 +55,28 @@ inline void dec_twin_up_routed(const device uint32_t* w, const device uint8_t* s
       float xf[M][8];
 #pragma unroll
       for (int m = 0; m < M; ++m) {
-        const uint4 xq = ((const device uint4*)(x + size_t(xr[m]) * K))[(32 * k + lane) * 4 + c];
-        xf[m][0] = dec_up_bf(xq.x, 0);
-        xf[m][1] = dec_up_bf(xq.x, 1);
-        xf[m][2] = dec_up_bf(xq.y, 0);
-        xf[m][3] = dec_up_bf(xq.y, 1);
-        xf[m][4] = dec_up_bf(xq.z, 0);
-        xf[m][5] = dec_up_bf(xq.z, 1);
-        xf[m][6] = dec_up_bf(xq.w, 0);
-        xf[m][7] = dec_up_bf(xq.w, 1);
+        if constexpr (sizeof(X) == sizeof(float)) {
+          // Four consecutive channels per lane. Two contiguous SIMD reads
+          // feed exactly the eight products of the original packed word.
+          const device float4* rowx = (const device float4*)(x + size_t(xr[m]) * K);
+          const uint t = k * 256 + c * 64 + lane;
+          const float4 lo = rowx[t], hi = rowx[t + 32];
+#pragma unroll
+          for (int i = 0; i < 4; ++i) {
+            xf[m][i] = lo[i];
+            xf[m][4 + i] = hi[i];
+          }
+        } else {
+          const uint4 xq = ((const device uint4*)(x + size_t(xr[m]) * K))[(32 * k + lane) * 4 + c];
+          xf[m][0] = dec_up_bf(xq.x, 0);
+          xf[m][1] = dec_up_bf(xq.x, 1);
+          xf[m][2] = dec_up_bf(xq.y, 0);
+          xf[m][3] = dec_up_bf(xq.y, 1);
+          xf[m][4] = dec_up_bf(xq.z, 0);
+          xf[m][5] = dec_up_bf(xq.z, 1);
+          xf[m][6] = dec_up_bf(xq.w, 0);
+          xf[m][7] = dec_up_bf(xq.w, 1);
+        }
       }
       if constexpr (PAIR != 0 && M >= PAIR) {
 #pragma unroll
@@ -105,8 +118,8 @@ inline void dec_twin_up_routed(const device uint32_t* w, const device uint8_t* s
 
 // Output columns n0 .. n0 + CS - 1 of the M routed slots `slots` (slot s = row s / TOPK, pick s % TOPK, weight `wt`)
 // through the expert whose gate row for column n0 is `row`.
-template <int M, int CS, int K, int N, int TOPK, int PAIR, typename T>
-inline void dec_twin_up_slots(const device uint32_t* w, const device uint8_t* sc, size_t row, const device T* x, thread const uint* slots, thread const float* wt, float lim, uint n0, device T* out, uint lane, bool pe) {
+template <int M, int CS, int K, int N, int TOPK, int PAIR, typename T, typename X>
+inline void dec_twin_up_slots(const device uint32_t* w, const device uint8_t* sc, size_t row, const device X* x, thread const uint* slots, thread const float* wt, float lim, uint n0, device T* out, uint lane, bool pe) {
   uint xr[M];
 #pragma unroll
   for (int m = 0; m < M; ++m) xr[m] = slots[m] / TOPK;
@@ -151,8 +164,8 @@ inline void dec_twin_up_shared(const device uint32_t* sw, const device uint8_t* 
 }
 
 // The two up passes for a runtime count m (1..M): one instantiation a count, so a pass computes no row it drops.
-template <int M, int CS, int K, int N, int TOPK, int PAIR, typename T>
-inline void dec_twin_up_slots_m(const device uint32_t* w, const device uint8_t* sc, size_t row, const device T* x, thread const uint* slots, thread const float* wt, float lim, uint n0, device T* out, uint lane, uint m, bool pe) {
+template <int M, int CS, int K, int N, int TOPK, int PAIR, typename T, typename X>
+inline void dec_twin_up_slots_m(const device uint32_t* w, const device uint8_t* sc, size_t row, const device X* x, thread const uint* slots, thread const float* wt, float lim, uint n0, device T* out, uint lane, uint m, bool pe) {
   if (m == uint(M)) {
     dec_twin_up_slots<M, CS, K, N, TOPK, PAIR, T>(w, sc, row, x, slots, wt, lim, n0, out, lane, pe);
   } else if constexpr (M > 1) {

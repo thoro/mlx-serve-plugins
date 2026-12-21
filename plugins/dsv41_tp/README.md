@@ -66,6 +66,19 @@ projection uses independent eight-row tiles, with separate counters to preserve 
 The expert kernels process up to 64 rows at a time. Plain steps above 16 slots retain per-row vocabulary
 products. Greedy verification exchanges a score and token ID per row on each rank.
 
+Set `DSV41TP_MOE_PACK=1` on both ranks to try interleaved FP32 activations for
+the routed MXFP4 gate and up projections at 32–64 rows. The kernel widens each
+BF16 word once, preserving its bits and every row's product order. The shared
+expert still reads the original rows. This experiment defaults off and needs
+one extra 1.25 MiB buffer per outstanding 64-row layer at width 5120.
+
+Use `zig build moe-bench -Doptimize=ReleaseFast -Dmlx-lib=<MLX lib directory>`
+on Metal to check the experiment without loading the model. The benchmark
+allocates about 2.3 GiB of synthetic weights for one rank and uses a common
+route plan for both kernels. It requires identical BF16 gate/up outputs before
+reporting the median time per launch in microseconds, including packing.
+The `[m9-pack]` lines cover 48, 60 and 64 rows. Positive `saved_us` favors packing.
+
 Each request reads and updates its own state. The two ranks must agree on verified IDs and logits, and a repeat
 of the same batch must be bit-exact. Changing the batch shape can change rounding, as in mlx-serve #727.
 For the 16-user comparison, repeat each build with the same requests in the same order. Check that each

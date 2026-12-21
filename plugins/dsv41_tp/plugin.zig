@@ -974,6 +974,14 @@ test "dsv41_tp group: both ranks repeat verified IDs, logits and rewinds with En
     try pair_test.groups(Driven, fixture.v41EngramDsparkFiles);
 }
 
+test "m9 routed activation microbenchmark" {
+    const flag = std.c.getenv("DSV41TP_MOE_BENCH") orelse return error.SkipZigTest;
+    if (!std.mem.eql(u8, std.mem.span(flag), "1")) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.virtualGpu()) return error.NeedsMetal;
+    try @import("src/deepseek_v41/decode/moe_fp4.zig").microBenchmark();
+}
+
 test "dsv41_tp group: sixteen requests repeat mixed-width rounds on the release kernels" {
     try batch_test.groups(Driven, fixture.v41ReleaseDsparkFiles);
 }

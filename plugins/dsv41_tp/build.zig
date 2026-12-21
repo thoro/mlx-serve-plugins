@@ -37,6 +37,10 @@ pub fn build(b: *std.Build) void {
         },
     });
     kit_build.testHost(b, m, mlx_lib);
+    const bench = b.addRunArtifact(b.addTest(.{ .root_module = m, .filters = &.{"m9 routed activation microbenchmark"} }));
+    bench.has_side_effects = true;
+    bench.setEnvironmentVariable("DSV41TP_MOE_BENCH", "1");
+    b.step("moe-bench", "Compare original and interleaved M9 routed gate/up on Metal").dependOn(&bench.step);
     const t = b.addTest(.{ .root_module = m });
     const run = b.addRunArtifact(t);
     // Never from the cache: launches that race on the GPU can pass once.
