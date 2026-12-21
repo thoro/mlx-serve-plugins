@@ -3835,9 +3835,15 @@ fn attnMerge(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, parts: [3]A, sp
 /// `attnMerge` on `kern`: `m.attn_merge_kernel`, whose `meta` starts with the first row's position, or
 /// `batch.Kernels.merge`, whose `meta` holds one position per row.
 pub fn attnMergeOn(sc: *Scope, m: *const Dsv41Model, kern: mlx.mlx_fast_metal_kernel, ly: *const Layer, parts: [3]A, splits: c_int, meta: A, inv: ?A) !A {
+    return attnMergeBlocks(sc, m, kern, ly, parts, null, splits, meta, inv);
+}
+
+/// The two-block variant uses the same output layout, split order and inverse rotation.
+/// Only the kernel's input list changes. Both blocks have the same head and split counts.
+pub fn attnMergeBlocks(sc: *Scope, m: *const Dsv41Model, kern: mlx.mlx_fast_metal_kernel, ly: *const Layer, parts: [3]A, second: ?[3]A, splits: c_int, meta: A, inv: ?A) !A {
     const rd: c_int = if (inv != null) @intCast(m.cfg.dsv4_rope_head_dim) else 0;
     const periods = inv orelse try sc.zeros(&.{1}, .float32);
-    const L = dim(parts[0], 0);
+    const L = dim(parts[0], 0) + if (second) |b| dim(b[0], 0) else 0;
     const H = dim(parts[0], 1);
     const D = dim(parts[0], 3);
     const mc = mlx.mlx_fast_metal_kernel_config_new();
@@ -3849,7 +3855,11 @@ pub fn attnMergeOn(sc: *Scope, m: *const Dsv41Model, kern: mlx.mlx_fast_metal_ke
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(mc, "S", splits));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(mc, "OT", m.act));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(mc, "RD", rd));
-    const mv = mlx.mlx_vector_array_new_data(&[_]A{ parts[0], parts[1], parts[2], ly.sink, meta, periods }, 6);
+    const common = [_]A{ ly.sink, meta, periods };
+    const mv = if (second) |b|
+        mlx.mlx_vector_array_new_data(&(parts ++ b ++ common), 9)
+    else
+        mlx.mlx_vector_array_new_data(&(parts ++ common), 6);
     defer _ = mlx.mlx_vector_array_free(mv);
     var mo = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(mo);

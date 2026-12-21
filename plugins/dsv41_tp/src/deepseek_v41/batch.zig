@@ -77,6 +77,26 @@ test "only explicit speed settings permit a lossy conversion" {
     try std.testing.expect(!Speed.off.quantizeHead() and !Speed.off.splitPrompt());
 }
 
+const merge_rows = dsv41.patched(dsv41.ATTN_MERGE_SOURCE, "meta[0] + i", "meta[i]");
+
+/// Two attention launches with the same split count. Select the input block
+/// once per row. Only the input index is local, so output and RoPE positions
+/// keep their original sequence across the block boundary.
+fn buildSplitMerge() !mlx.mlx_fast_metal_kernel {
+    const source = comptime dsv41.patched(merge_rows,
+        \\const int H = pm_shape[1];
+        \\const size_t base = (size_t(i) * H + h) * S;
+    ,
+        \\const int H = left_m_shape[1], first_rows = left_m_shape[0];
+        \\const bool use_right = i >= first_rows;
+        \\const device float* pacc = use_right ? right_acc : left_acc;
+        \\const device float* pm = use_right ? right_m : left_m;
+        \\const device float* pl = use_right ? right_l : left_l;
+        \\const size_t base = (size_t(use_right ? i - first_rows : i) * H + h) * S;
+    );
+    return dsv41.buildKernel("dsv41tp_split_merge", &.{ "left_acc", "left_m", "left_l", "right_acc", "right_m", "right_l", "sink", "meta", "periods" }, &.{"out"}, source, dsv41.UNROPE_HEADER);
+}
+
 /// What a step over several requests launches that one request's step does not.
 pub const Kernels = struct {
     fast: bool = false,
@@ -84,6 +104,7 @@ pub const Kernels = struct {
     rope: ?mlx.mlx_fast_metal_kernel = null,
     kv_row: ?mlx.mlx_fast_metal_kernel = null,
     merge: ?mlx.mlx_fast_metal_kernel = null,
+    split_merge: ?mlx.mlx_fast_metal_kernel = null,
     users: ?mlx.mlx_fast_metal_kernel = null,
     users_logged: [2]bool = @splat(false),
     /// `dkern.wo_a` with a position a row.
@@ -105,8 +126,11 @@ pub const Kernels = struct {
         const kv = comptime dsv41.patched(dsv41.KV_ROW_SOURCE, "float(l + off)", "float(off[l])");
         k.rope = try dsv41.buildKernel("dsv41tp_rope_rows", &.{ "x", "periods", "off", "scal" }, &.{"out"}, rope, dsv41.FP8_HEADER);
         k.kv_row = try dsv41.buildKernel("dsv41tp_kv_rows", &.{ "x", "w", "periods", "off", "eps" }, &.{"out"}, kv, dsv41.FP8_HEADER);
-        const merge = comptime dsv41.patched(dsv41.ATTN_MERGE_SOURCE, "meta[0] + i", "meta[i]");
-        k.merge = try dsv41.buildKernel("dsv41tp_attn_merge_rows", &dsv41.ATTN_MERGE_INS, &.{"out"}, merge, dsv41.UNROPE_HEADER);
+        k.merge = try dsv41.buildKernel("dsv41tp_attn_merge_rows", &dsv41.ATTN_MERGE_INS, &.{"out"}, merge_rows, dsv41.UNROPE_HEADER);
+        if (std.c.getenv("DSV41TP_SPLIT_MERGE")) |v| if (std.mem.eql(u8, std.mem.span(v), "1")) {
+            k.split_merge = try buildSplitMerge();
+            log.info("[dsv41_tp] DSV41TP_SPLIT_MERGE=1 enabled for pairs of matching attention blocks\n", .{});
+        };
         if (m.dec.attn != null) k.users = try dkern.attn.buildUsers();
         k.twin = try dkern.qmv_twin.Twin.build();
         const on = try twinAgrees(gpa, m, &k.twin.?);
@@ -140,6 +164,7 @@ pub const Kernels = struct {
         if (k.rope) |x| _ = mlx.mlx_fast_metal_kernel_free(x);
         if (k.kv_row) |x| _ = mlx.mlx_fast_metal_kernel_free(x);
         if (k.merge) |x| _ = mlx.mlx_fast_metal_kernel_free(x);
+        if (k.split_merge) |x| _ = mlx.mlx_fast_metal_kernel_free(x);
         if (k.users) |x| _ = mlx.mlx_fast_metal_kernel_free(x);
         if (k.wo_a) |x| x.deinit();
         if (k.twin) |*t| t.deinit();
@@ -948,6 +973,25 @@ fn joinParts(sc: *Scope, parts: []const dkern.attn.Partials) ![3]A {
     return joined;
 }
 
+/// The paired kernel takes device pointers. MLX binds arrays with fewer than
+/// eight elements as constant pointers, so keep the original merge in that case.
+fn pairRows(parts: []const dkern.attn.Partials) ?usize {
+    if (parts.len != 2 or parts[0].splits != parts[1].splits) return null;
+    const shape = mlx.getShape(parts[0].acc);
+    if (shape.len != 4 or shape[1] < 8 or shape[2] != parts[0].splits) return null;
+    var n: usize = 0;
+    for (parts) |p| {
+        const dims = mlx.getShape(p.acc);
+        if (dims.len != 4 or dims[0] <= 0 or !std.mem.eql(c_int, dims[1..], shape[1..])) return null;
+        if (mlx.mlx_array_dtype(p.acc) != .float32) return null;
+        for ([_]A{ p.m, p.l }) |a| {
+            if (mlx.mlx_array_dtype(a) != .float32 or !std.mem.eql(c_int, mlx.getShape(a), dims[0..3])) return null;
+        }
+        n += @intCast(dims[0]);
+    }
+    return n;
+}
+
 /// Inverse-rotate the heads at each request's own position. Only the merge needs equal split counts.
 pub fn mergeHeads(sc: *Scope, m: *const Model, li: usize, at: []const usize, parts: []const dkern.attn.Partials, runs: []A) ![]const A {
     var n: usize = 0;
@@ -955,6 +999,15 @@ pub fn mergeHeads(sc: *Scope, m: *const Model, li: usize, at: []const usize, par
     var pos: usize = 0;
     while (lo < parts.len) : (n += 1) {
         const hi = splitEnd(parts, lo, dsv41.region_rows);
+        if (m.batch.split_merge) |kernel| if (pairRows(parts[lo..hi])) |count| {
+            const a = parts[lo];
+            const b = parts[lo + 1];
+            const meta = try positions(sc, at[pos..][0..count]);
+            runs[n] = try dsv41.attnMergeBlocks(sc, m, kernel, &m.layers[li], .{ a.acc, a.m, a.l }, .{ b.acc, b.m, b.l }, a.splits, meta, dsv41.ropeFor(m, li).inv);
+            lo = hi;
+            pos += count;
+            continue;
+        };
         const joined = try joinParts(sc, parts[lo..hi]);
         const count = dim(joined[0], 0);
         runs[n] = try dsv41.attnMergeOn(sc, m, m.batch.merge.?, &m.layers[li], joined, parts[lo].splits, try positions(sc, at[pos..][0..count]), dsv41.ropeFor(m, li).inv);
@@ -1558,4 +1611,89 @@ test "dsv41_tp solo wo_b: Metal matches MLX on six rows and declines five" {
     defer k.deinit();
     const x = try sc.slice(try probeRows(&sc, wob.inputs), 0, 0, 5);
     try std.testing.expect(try k.apply(&sc, &layers[0].wo_b, x) == null);
+}
+
+test "dsv41_tp paired attention merge requires matching FP32 partials" {
+    const t = std.testing;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var sc = Scope.init(t.allocator, s);
+    defer sc.deinit();
+    const Part = dkern.attn.Partials;
+    var parts: [2]Part = undefined;
+    for (&parts, [_]c_int{ 3, 5 }) |*p, n| p.* = .{
+        .acc = try sc.zeros(&.{ n, 16, 8, 512 }, .float32),
+        .m = try sc.ones(&.{ n, 16, 8 }, .float32),
+        .l = try sc.ones(&.{ n, 16, 8 }, .float32),
+        .splits = 8,
+    };
+    try t.expectEqual(@as(?usize, 8), pairRows(&parts));
+    try t.expect(pairRows(parts[0..1]) == null);
+    try t.expect(pairRows(&(parts ++ [_]Part{parts[0]})) == null);
+    var bad = parts;
+    bad[1].splits = 4;
+    try t.expect(pairRows(&bad) == null);
+    bad = parts;
+    bad[1].m = parts[0].m;
+    try t.expect(pairRows(&bad) == null);
+    bad = parts;
+    bad[1].l = try sc.astype(bad[1].l, .bfloat16);
+    try t.expect(pairRows(&bad) == null);
+    bad = parts;
+    bad[1].acc = try sc.slice(bad[1].acc, 1, 0, 8);
+    try t.expect(pairRows(&bad) == null);
+}
+
+test "dsv41_tp paired attention merge: Metal matches concatenation bitwise across unequal blocks and position resets" {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
+    const t = std.testing;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var sc = Scope.init(t.allocator, s);
+    defer sc.deinit();
+    const kernel = try dsv41.buildKernel("dsv41tp_attn_merge_rows", &dsv41.ATTN_MERGE_INS, &.{"out"}, merge_rows, dsv41.UNROPE_HEADER);
+    defer _ = mlx.mlx_fast_metal_kernel_free(kernel);
+    const pair = try buildSplitMerge();
+    defer _ = mlx.mlx_fast_metal_kernel_free(pair);
+    var ly: [1]dsv41.Layer = undefined;
+    ly[0].sink = try sc.ones(&.{ 1, 32, 1 }, .float32);
+    var m: Model = undefined;
+    m.n_layers = 1;
+    m.layers = &ly;
+    m.act = .bfloat16;
+    m.cfg.dsv4_compress_ratios[0] = 0;
+    m.cfg.dsv4_rope_head_dim = 64;
+    m.rope_plain.inv = try sc.astype(try sc.arange(1, 33), .float32);
+    var at: [64]usize = undefined;
+    for (&at, 0..) |*p, i| p.* = (997 * i + 41) % 4096;
+    var rnd: std.Random.DefaultPrng = .init(41);
+    // Two pairs of blocks. Different split counts force two merges, so the
+    // second pair must read a suffix of the positions, starting at row 11.
+    var parts: [4]dkern.attn.Partials = undefined;
+    for (&parts, [_]usize{ 3, 8, 29, 24 }, [_]usize{ 4, 4, 8, 8 }) |*p, n, splits| {
+        const size = n * 32 * splits;
+        const vals = try t.allocator.alloc(u32, size * 512);
+        defer t.allocator.free(vals);
+        rnd.random().bytes(std.mem.sliceAsBytes(vals));
+        // Finite signed FP32 inputs, distributed across multiple exponents.
+        for (vals) |*v| v.* = (v.* & 0x83ffffff) | 0x3c000000;
+        const shape = [_]c_int{ ci(n), 32, ci(splits), 512 };
+        const acc = try sc.keep(mlx.mlx_array_new_data(vals.ptr, &shape, 4, .float32));
+        const mx = try sc.keep(mlx.mlx_array_new_data(vals.ptr, &shape, 3, .float32));
+        for (vals[0..size], 0..) |*v, i| v.* = if (i % 7 == 0) 0 else v.* & 0x7fffffff;
+        const total = try sc.keep(mlx.mlx_array_new_data(vals.ptr, &shape, 3, .float32));
+        p.* = .{ .acc = acc, .m = mx, .l = total, .splits = ci(splits) };
+    }
+    m.batch = .{ .merge = kernel };
+    var gold: [4]A = undefined;
+    const ref = try mergeHeads(&sc, &m, 0, &at, &parts, &gold);
+    try t.expectEqual(2, ref.len);
+    m.batch.split_merge = pair;
+    var paired: [4]A = undefined;
+    const got = try mergeHeads(&sc, &m, 0, &at, &parts, &paired);
+    try t.expectEqual(2, got.len);
+    for (got, ref, [_]c_int{ 11, 53 }) |y, x, n| {
+        try t.expectEqualSlices(c_int, &.{ n, 32, 512 }, mlx.getShape(y));
+        try t.expect(try sameBytes(x, y, &sc));
+    }
 }
