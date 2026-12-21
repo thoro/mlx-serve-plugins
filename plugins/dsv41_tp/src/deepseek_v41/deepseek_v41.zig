@@ -2239,6 +2239,20 @@ pub const Verify = struct {
         hold(&v.pend[at], ls.pend_kv);
         hold(&v.pend[at + 1], ls.pend_gate);
     }
+
+    /// A ratio-two pool leaves the last projection untouched at every odd prefix.
+    /// The initial prefix is marked before the launch. Closed groups have no pending rows.
+    fn markPooled(v: *Verify, sc: *Scope, li: usize, proj: A) !void {
+        std.debug.assert(dim(proj, 0) == v.rows);
+        const width = @divExact(dim(proj, 1), 2);
+        for (1..v.rows) |k| {
+            if ((v.n0 + k) % 2 == 0) continue;
+            const at = (li * v.rows + k) * 2;
+            const prev = try sc.slice(proj, 0, k - 1, k);
+            hold(&v.pend[at], try sc.slice(prev, 1, 0, width));
+            hold(&v.pend[at + 1], try sc.slice(prev, 1, width, width * 2));
+        }
+    }
 };
 
 pub const State = struct {
@@ -5191,21 +5205,38 @@ pub const FusedReads = struct { comp: A = none, topk: A = none, fresh: ?dkern.at
 
 /// A state's window write, pool step and index picks for its rows at p0: all of the layer that moves the state.
 pub fn fusedReads(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, rows: *const FusedRows, p0: usize, sh: *Shared) !FusedReads {
-    const ls = &st.layers[li];
-    const fresh = try attnFresh(sc, m, ls, rows.kv);
-    try ls.win.write(rows.kv, p0, sc.s);
-    var out = try fusedPool(sc, m, st, li, rows, p0, sh);
+    const fresh = try writeWindow(sc, m, &st.layers[li], rows.kv, p0);
+    var out = try fusedPicks(sc, m, st, li, rows, p0, sh, false);
     out.fresh = fresh;
     return out;
 }
 
-/// The compressor and indexer remain in token order even when the window was written in one block.
-pub fn fusedPool(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, rows: *const FusedRows, p0: usize, sh: *Shared) !FusedReads {
+/// Write a contiguous run once. Earlier queries can still read their full window from
+/// the updated ring because verify blocks are no wider than its slack.
+pub fn writeWindow(sc: *Scope, m: *const Dsv41Model, ls: *LState, kv: A, p0: usize) !?dkern.attn.Fresh {
+    const fresh = try attnFresh(sc, m, ls, kv);
+    try ls.win.write(kv, p0, sc.s);
+    return fresh;
+}
+
+/// Complete all pairs in a verify in one launch. The pool kernel assigns each group its own
+/// threadgroup and copies any pending row unchanged. False leaves the row-wise path in charge.
+pub fn poolVerify(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, rows: *const FusedRows) !bool {
+    const proj = rows.comp orelse return false;
+    const v = &st.verify.?;
+    v.mark(li, 0, &st.layers[li]);
+    if (!try compressFused(sc, m, st, li, proj, v.n0)) return false;
+    if (m.layers[li].ratio == 2) try v.markPooled(sc, li, proj);
+    return true;
+}
+
+/// The visible keys are cut to the same prefix even if the whole block has already pooled.
+pub fn fusedPicks(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, rows: *const FusedRows, p0: usize, sh: *Shared, pooled: bool) !FusedReads {
     const ly = &m.layers[li];
     var out: FusedReads = .{ .fresh = null };
     if (ly.ratio > 0) {
         const clen = (p0 + dim(rows.kv, 0)) / ly.ratio;
-        if (ly.comp) |*cw| if (!try compressFused(sc, m, st, li, rows.comp.?, p0)) try compressFrom(sc, m, st, li, cw, rows.comp.?, p0);
+        if (!pooled) if (ly.comp) |*cw| if (!try compressFused(sc, m, st, li, rows.comp.?, p0)) try compressFrom(sc, m, st, li, cw, rows.comp.?, p0);
         if (ly.idx) |_| sh.topk = if (clen == 0) none else try indexerQ(sc, m, st, li, rows.iw.?, rows.iq.?, p0, sh);
         out.topk = sh.topk;
         if (clen > 0 and out.topk.ctx != null) out.comp = try sc.keep(try st.layers[m.latest(li, Dsv41Model.isKvSource)].comp.?.view(clen, sc.s));
@@ -7129,5 +7160,68 @@ test "dsv41_tp prompt cut: a prompt's chunks are the ones the server's pair cuts
             at = end;
         }
         try t.expectEqual(c.prefix, at);
+    }
+}
+
+test "dsv41_tp solo verify: a pooled projection restores every pending prefix at both parities" {
+    const t = std.testing;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var sc = Scope.init(t.allocator, s);
+    defer sc.deinit();
+    const proj = try sc.astype(try sc.reshape(try sc.arange(0, 6 * 8), &.{ 6, 8 }), .float32);
+    for ([_]usize{ 42, 43 }) |n0| for (2..7) |n| {
+        var ls: LState = .{ .win = try Ring.init(10, 4, .float32, s) };
+        defer ls.deinit();
+        if (n0 % 2 == 1) {
+            hold(&ls.pend_kv, try sc.astype(try sc.ints(&.{ 101, 101, 101, 101 }, &.{ 1, 4 }), .float32));
+            hold(&ls.pend_gate, try sc.astype(try sc.ints(&.{ 102, 102, 102, 102 }, &.{ 1, 4 }), .float32));
+        }
+        var v: Verify = .{ .n0 = n0, .rows = n, .pend = try t.allocator.alloc(A, 4 * n) };
+        @memset(v.pend, none);
+        defer v.deinit(t.allocator);
+        v.mark(1, 0, &ls);
+        try v.markPooled(&sc, 1, try sc.slice(proj, 0, 0, n));
+        for (0..n) |k| {
+            const p = v.pend[(n + k) * 2 ..][0..2];
+            if ((n0 + k) % 2 == 0) {
+                try t.expect(p[0].ctx == null and p[1].ctx == null);
+                continue;
+            }
+            try evalAll(p);
+            for (p, 0..) |x, side| {
+                try t.expectEqualSlices(c_int, &.{ 1, 4 }, mlx.getShape(x));
+                for (mlx.mlx_array_data_float32(x).?[0..4], 0..) |val, j| {
+                    const want: f32 = @floatFromInt(if (k == 0) 101 + side else (k - 1) * 8 + side * 4 + j);
+                    try t.expectEqual(want, val);
+                }
+            }
+        }
+    };
+}
+
+test "dsv41_tp solo verify: one window write preserves each query's causal prefix across wrap" {
+    const t = std.testing;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var sc = Scope.init(t.allocator, s);
+    defer sc.deinit();
+    var m: Dsv41Model = undefined;
+    m.dec.attn_fresh = null;
+    const window = 4;
+    const n = dkern.max_rows;
+    var ls: LState = .{ .win = try Ring.init(window + n, 1, .int32, s) };
+    defer ls.deinit();
+    const old = try sc.reshape(try sc.arange(0, window), &.{ window, 1 });
+    const new = try sc.reshape(try sc.arange(window, window + n), &.{ n, 1 });
+    for (0..n) |offset| {
+        const p0 = window + n - offset;
+        try ls.win.write(old, p0 - window, s);
+        try t.expect(try writeWindow(&sc, &m, &ls, new, p0) == null);
+        for (0..n + 1) |keep| {
+            const prefix = try ls.win.read(&sc, p0 + keep - window, p0 + keep);
+            try evalAll(&.{prefix});
+            for (mlx.mlx_array_data_int32(prefix).?[0..window], 0..) |got, i| try t.expectEqual(ci(keep + i), got);
+        }
     }
 }

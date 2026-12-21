@@ -604,10 +604,12 @@ fn fusedAttention(sc: *Scope, m: *Model, b: *Step, li: usize, x: A, sa: *Split) 
     var rows: [max_rows]dsv41.FusedRows = undefined;
     // Keep the solo reductions where the fused kernels serve the layer. Small
     // differences in the latent also feed the quantized index queries.
+    var solo: ?dsv41.FusedRows = null;
     var launches: [max_projection_runs]dsv41.FusedRows = undefined;
     if (try fusedProjections(sc, m, &m.layers[li], b.at, x, b.sp.pres[0], sa, &launches, b.trace)) |parts| {
         const start = trace.startCut(b.trace);
         defer trace.endCut(b.trace, start);
+        if (b.slots == 1 and N > 1 and parts.len == 1) solo = parts[0];
         var lo: usize = 0;
         for (parts) |part| {
             const hi = lo + dim(part.q, 0);
@@ -619,21 +621,25 @@ fn fusedAttention(sc: *Scope, m: *Model, b: *Step, li: usize, x: A, sa: *Split) 
         try projectRows(sc, m, li, b.at, q, rows[0..N], b.trace);
         try b.lap(.wq_b, rows[0..N]);
     }
+    const first = b.states[0];
+    const fresh = if (solo) |run_rows| try dsv41.writeWindow(sc, m, &first.layers[li], run_rows.kv, b.at[0]) else null;
+    const pooled = if (solo) |*run_rows| try dsv41.poolVerify(sc, m, first, li, run_rows) else false;
     var reads: [max_rows]dsv41.FusedReads = undefined;
     const grouped = b.slots > 1 and m.batch.users != null;
     for (b.states, rows[0..N], reads[0..N], 0..) |st, *rw, *rd, k| {
         var sh = b.shared(k);
-        b.enter(li, k);
+        if (!pooled) b.enter(li, k);
         if (grouped) {
             if (k == 0 or st != b.states[k - 1]) {
                 const count = if (st.verify) |v| v.rows else 1;
                 try writeWindow(sc, &st.layers[li].win, b.at[k], rows[k..][0..count]);
             }
-            rd.* = try dsv41.fusedPool(sc, m, st, li, rw, b.at[k], &sh);
-        } else rd.* = try dsv41.fusedReads(sc, m, st, li, rw, b.at[k], &sh);
+        }
+        rd.* = if (grouped or solo != null) try dsv41.fusedPicks(sc, m, st, li, rw, b.at[k], &sh, pooled) else try dsv41.fusedReads(sc, m, st, li, rw, b.at[k], &sh);
         b.keep(k, &sh);
     }
     try b.lapStates(li);
+    if (solo) |run_rows| if (try soloOut(sc, m, b, li, run_rows.q, fresh, reads[0..N])) |ao| return ao;
     if (try joinedOut(sc, m, b, li, rows[0..N], reads[0..N])) |ao| return ao;
     var ys: [max_rows]A = undefined;
     for (ys[0..N], b.states, 0..) |*y, st, k| y.* = try dsv41.fusedAttnOut(sc, m, st, li, &rows[k], b.at[k], reads[k]);
@@ -646,6 +652,29 @@ fn writeWindow(sc: *Scope, win: *dsv41.Ring, p0: usize, rows: []const dsv41.Fuse
     var kv: [verify_rows]A = undefined;
     for (rows, kv[0..rows.len]) |rw, *k| k.* = rw.kv;
     try win.write(try sc.concat(kv[0..rows.len], 0), p0, sc.s);
+}
+
+/// A query's split boundaries depend on its pick width. Never pad to join unequal widths.
+/// At equal widths each query keeps its picks, and the last cache contains every earlier prefix.
+fn soloOut(sc: *Scope, m: *const Model, b: *const Step, li: usize, q: A, fresh: ?dkern.attn.Fresh, reads: []const dsv41.FusedReads) !?A {
+    const ka = m.dec.attn orelse return null;
+    const ly = &m.layers[li];
+    if (m.batch.wo_a == null or !isMxfp8(&ly.wo_a)) return null;
+    const last = reads[reads.len - 1];
+    const width = pickWidth(last);
+    var picks: [dkern.max_rows]A = undefined;
+    for (reads, 0..) |rd, k| {
+        if (pickWidth(rd) != width) return null;
+        picks[k] = rd.topk;
+    }
+    const ids = if (width > 0) try sc.concat(picks[0..reads.len], 0) else none;
+    const win = b.states[0].layers[li].win;
+    const p = try dsv41.tailPartials(sc, m, ka, q, win, fresh, last.comp, ids, b.at[0], dsv41.attnScale(m)) orelse return null;
+    return fusedOutput(sc, m, ly, b.at, &.{p}, b.trace);
+}
+
+fn pickWidth(rd: dsv41.FusedReads) usize {
+    return if (rd.comp.ctx == null) 0 else dim(rd.topk, 1);
 }
 
 /// Group only adjacent rows of the same pick width. A transition from no picks to
