@@ -126,7 +126,7 @@ fn isMxfp8(l: *const dsv41.Lin) bool {
 }
 
 /// `l` over `x`, a row a request, each row the words `l.apply` gives it alone.
-fn rowWords(sc: *Scope, m: *const Model, l: *const dsv41.Lin, x: A, timer: ?*trace.Timer) !A {
+pub fn rowWords(sc: *Scope, m: *const Model, l: *const dsv41.Lin, x: A, timer: ?*trace.Timer) !A {
     // Put adjacent row tiles of each output in the same grid so they can share cached weights.
     if (dim(x, 0) > launch_rows and isMxfp8(l)) {
         if (m.batch.twin) |*t| if (try t.linear(sc.s, x, l.w, l.s)) |y| return sc.keep(y);
@@ -334,7 +334,7 @@ pub fn verify(m: *Model, gpa: std.mem.Allocator, blocks: []const Block, results:
         if (st.verify != null) return error.Dsv41BatchState;
         const pend = try st.gpa.alloc(A, m.n_layers * rows * 2);
         @memset(pend, none);
-        st.verify = .{ .n0 = st.n, .rows = rows, .pend = pend };
+        st.verify = .{ .n0 = st.n, .rows = rows, .pend = pend, .solo = blocks.len == 1 };
         @memset(states[n..][0..rows], st);
         @memcpy(ids[n..][0..rows], block.ids);
         n += rows;

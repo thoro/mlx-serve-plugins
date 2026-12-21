@@ -125,10 +125,25 @@ pub fn mainRow(sc: *Scope, m: *const Model, x: A) !A {
 
 /// Each stage's window rows of the committed positions [p0, p0 + n), from their main rows `[n, targets * dim]`.
 pub fn commitMain(sc: *Scope, m: *Model, st: *State, main: A, p0: usize) !void {
+    return commitRows(sc, m, st, main, p0, false);
+}
+
+/// One solo verify's accepted prefix. Both projections use one-row reductions even when
+/// several tokens share a launch. The window kernel rotates row k at position p0 + k.
+pub fn commitPrefix(sc: *Scope, m: *Model, st: *State, main: A, p0: usize) !void {
+    return commitRows(sc, m, st, main, p0, true);
+}
+
+fn commitLinear(sc: *Scope, m: *const Model, l: *const dsv41.Lin, x: A, comptime one_row: bool) !A {
+    return if (one_row) batch.rowWords(sc, m, l, x, null) else l.apply(sc, x);
+}
+
+fn commitRows(sc: *Scope, m: *Model, st: *State, main: A, p0: usize, comptime one_row: bool) !void {
     const d = &m.dspark.?;
-    const x = try sc.rms(try d.heads.main_proj.apply(sc, main), d.heads.main_norm, m.cfg.rms_norm_eps);
+    const x = try sc.rms(try commitLinear(sc, m, &d.heads.main_proj, main, one_row), d.heads.main_norm, m.cfg.rms_norm_eps);
+    const pos = try sc.i(ci(p0));
     for (st.ds, d.stages) |*ring, *ly| {
-        const kv = try dsv41.kvRow(sc, m, ly, m.rope_plain.fwd, try ly.wkv.apply(sc, x), try sc.i(ci(p0)));
+        const kv = try dsv41.kvRow(sc, m, ly, m.rope_plain.fwd, try commitLinear(sc, m, &ly.wkv, x, one_row), pos);
         try ring.write(kv, p0, sc.s);
     }
 }
@@ -373,5 +388,28 @@ test "dsv41_tp solo greedy: rank-local winners agree with the full masked vocabu
             try dsv41.evalAll(&.{ ids, want });
             try t.expectEqualSlices(i32, mlx.mlx_array_data_int32(want).?[0..4], mlx.mlx_array_data_int32(ids).?[0..4]);
         }
+    }
+}
+
+test "dsv41_tp solo commit: the kept prefix projects with the same words as one token at a time" {
+    const t = std.testing;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var sc = Scope.init(t.allocator, s);
+    defer sc.deinit();
+    var m: Model = undefined;
+    m.s = s;
+    m.batch = .{};
+    const w: dsv41.Lin = .{ .w = try sc.astype(try sc.reshape(try sc.arange(0, 3 * 8), &.{ 3, 8 }), .float32) };
+    const x = try sc.astype(try sc.reshape(try sc.arange(0, dsv41.RING_SLACK * 8), &.{ dsv41.RING_SLACK, 8 }), .float32);
+    const norm = try sc.ones(&.{3}, .float32);
+    var rows: [dsv41.RING_SLACK]A = undefined;
+    for (&rows, 0..) |*r, k| r.* = try sc.rms(try w.apply(&sc, try sc.slice(x, 0, k, k + 1)), norm, 1e-5);
+    const refs = try sc.concat(&rows, 0);
+    for (2..rows.len + 1) |keep| {
+        const part = try sc.slice(x, 0, 0, keep);
+        const got = try sc.rms(try commitLinear(&sc, &m, &w, part, true), norm, 1e-5);
+        try dsv41.evalAll(&.{ refs, got });
+        try t.expectEqualSlices(f32, mlx.mlx_array_data_float32(refs).?[0 .. keep * 3], mlx.mlx_array_data_float32(got).?[0 .. keep * 3]);
     }
 }
