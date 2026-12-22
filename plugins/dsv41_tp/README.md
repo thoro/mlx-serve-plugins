@@ -5,6 +5,9 @@ expert, and half of every Engram table. Both run the same forward on the same id
 collectives the host lends a `--dist tensor` load. The model code is a copy of the one in the server build at
 `60ae12c3e`.
 
+It needs a server that runs a plugin's group, draft and image rounds on both ranks. Version 0.5.0 is built and tested
+with [mlx-serve mac-20261222](https://github.com/thoro/mlx-serve/releases/tag/mac-20261222).
+
 The plugin claims a `deepseek_v41` pack only when the pack holds the sidecar `mlx-serve-dsv41_tp.json` (an empty `{}` is
 enough). Every other pack stays with the server. A marked pack is refused by name on one Mac, on a group that is not
 two ranks, on a GPU without matrix units (before Apple M5), and where a rank's Engram tables were cut for the other
@@ -175,7 +178,7 @@ the plugin loads no stages. `--no-mtp`, or the model's `"mtp": false` on both Ma
 
 ## What it needs
 
-- Build the server and its plugin kit at the commit in this folder's `MLX_SERVE_REF` (`5df70043d6`, P9).
+- Build the server and its plugin kit at the commit in this folder's `MLX_SERVE_REF` (`08282482a8`, release mac-20261222).
   The plugin imports its ABI through the staged kit. The copied model sources retain their original revision in
   `NOTICE` and their `copied_from` lines.
 - The same plugin version on both Macs: the load refuses two different ones.
