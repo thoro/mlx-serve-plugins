@@ -295,7 +295,7 @@ pub const Table = struct {
         return self.b_off + self.fileRow(row) * self.s_stride;
     }
 
-    fn owns(self: *const Table, row: u64) bool {
+    pub fn owns(self: *const Table, row: u64) bool {
         const lo, const hi = self.range();
         return row >= lo and row < hi;
     }

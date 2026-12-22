@@ -315,12 +315,16 @@ fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv
     if (!fresh) for (slots, positions) |slot, pos| if (m.at(slot, pos) == null) return Verdict.refuse(.failed, "dsv41_tp: the position does not follow the slot's state");
     var pics: images.Rows = if (f.media.ctx == null) .{} else m.pictures(ids, .{ .ctx = f.media.ctx }) catch |e| return Verdict.named(.failed, @errorName(e));
     defer pics.deinit(gpa);
-    if (fresh) checkRanksAgree(ids, pics.keys, f.logits) catch |e| {
-        std.log.err("dsv41_tp: the ranks do not hold the same prompt: {t}", .{e});
-        return Verdict.named(.failed, @errorName(e));
-    };
+    // A long tail of a prompt whose start is held asks too: its first chunk's rows are read as a fresh one's are.
+    const whole = if (fresh or (f.mode != .batched_rows and ids.len > dsv41.LEAD_MIN)) blk: {
+        const hist: []const u32 = if (fresh) &.{} else m.at(slots[0], positions[0]).?.hist.items;
+        break :blk checkRanksAgree(ids, pics.keys, f.logits, dsv41.firstWhole(m.mdl, hist, positions[0], ids)) catch |e| {
+            std.log.err("dsv41_tp: the ranks do not hold the same prompt: {t}", .{e});
+            return Verdict.named(.failed, @errorName(e));
+        };
+    } else false;
     const progress = if (f.size >= @offsetOf(abi.Forward, "progress") + @sizeOf(?*u64)) f.progress else null;
-    const logits = (if (f.mode == .batched_rows) runBatch(m, slots, ids, f.logits) else runArmed(m, f, slots[0], ids, positions[0], progress, pics)) catch |e| {
+    const logits = (if (f.mode == .batched_rows) runBatch(m, slots, ids, f.logits) else runArmed(m, f, slots[0], ids, positions[0], whole, progress, pics)) catch |e| {
         // Some layers hold the step's rows and some do not: a retry at the same position must not find these states.
         for (slots) |slot| m.drop(slot);
         std.log.err("dsv41_tp: the forward failed: {t}", .{e});
@@ -758,27 +762,30 @@ const plan_word: u32 = @truncate(std.hash.Wyhash.hash(0, version ++ std.fmt.comp
 
 /// A prompt's first forward, before anything is built: both ranks' rows, logits mode and ids gathered and compared. The
 /// host hands both ranks the same forward and nothing else tells a rank what the other runs, so a difference fails the
-/// forward by name instead of hanging a collective. `pics`: the keys of the step's picture rows.
-fn checkRanksAgree(ids: []const u32, pics: []const u64, want: abi.Logits) !void {
+/// forward by name instead of hanging a collective. `pics`: the keys of the step's picture rows. Returns whether both
+/// ranks would run its first chunk whole (`whole`).
+fn checkRanksAgree(ids: []const u32, pics: []const u64, want: abi.Logits, whole: bool) !bool {
     var chain: images.Chain = .{};
     chain.add(pics);
     const h = chain.mix(std.hash.Wyhash.hash(1, std.mem.sliceAsBytes(ids)));
-    const words = [_]i32{ @intCast(ids.len), @backingInt(want), @bitCast(@as(u32, @truncate(h))), @bitCast(@as(u32, @truncate(h >> 32))) };
+    const words = [_]i32{ @intCast(ids.len), @backingInt(want), @bitCast(@as(u32, @truncate(h))), @bitCast(@as(u32, @truncate(h >> 32))), @intFromBool(whole) };
     var got: [2 * words.len]i32 = undefined;
     try gatherWords(&words, &got);
-    if (!std.mem.eql(i32, got[0..words.len], got[words.len..])) return error.Dsv41TpRanksDisagree;
+    const same = words.len - 1;
+    if (!std.mem.eql(i32, got[0..same], got[words.len..][0..same])) return error.Dsv41TpRanksDisagree;
+    return got[same] != 0 and got[words.len + same] != 0;
 }
 
 /// `run` under `f`'s ablation, which the slot's state takes first.
-fn runArmed(m: *Model, f: *const abi.Forward, slot: u32, ids: []const u32, pos: usize, progress: ?*u64, pics: images.Rows) !A {
+fn runArmed(m: *Model, f: *const abi.Forward, slot: u32, ids: []const u32, pos: usize, whole: bool, progress: ?*u64, pics: images.Rows) !A {
     const st = m.at(slot, pos) orelse if (pos == 0) try m.start(slot) else return error.Dsv41TpPosition;
     try ablation.arm(m.mdl, st, f, 0);
-    return run(m, slot, ids, pos, f.logits, progress, pics);
+    return run(m, slot, ids, pos, f.logits, whole, progress, pics);
 }
 
 /// One slot's rows at `pos`. A fresh prompt runs as the server's own pair runs it: every id but the last in chunks, the last
-/// as a step of its own. `pics`: the rows of the ids' picture positions.
-fn run(m: *Model, slot: u32, ids: []const u32, pos: usize, want: abi.Logits, progress: ?*u64, pics: images.Rows) !A {
+/// as a step of its own. `whole`: as `dsv41.armPrompt`'s. `pics`: the rows of the ids' picture positions.
+fn run(m: *Model, slot: u32, ids: []const u32, pos: usize, want: abi.Logits, whole: bool, progress: ?*u64, pics: images.Rows) !A {
     const mdl = m.mdl;
     const st = m.at(slot, pos) orelse if (pos == 0) try m.start(slot) else return error.Dsv41TpPosition;
     const pending = st.prefix.prompt;
@@ -789,7 +796,7 @@ fn run(m: *Model, slot: u32, ids: []const u32, pos: usize, want: abi.Logits, pro
     var at: usize = 0;
     var left = pics;
     if ((pos == 0 or pending.len != 0) and want != .all_rows) {
-        try dsv41.armPrompt(mdl, st, if (pending.len != 0) pending else ids);
+        try dsv41.armPrompt(mdl, st, if (pending.len != 0) pending else ids, whole);
         const prefix = ids.len - 1;
         while (at < prefix) {
             const end = dsv41.chunkEnd(mdl, pos + at, pos + prefix) - pos;
@@ -1094,16 +1101,19 @@ const Driven = struct {
     pub const unload = plugin_file.unload;
     pub const dist = &plugin_file.dist;
     pub const together = runBatch;
-    pub const agree = checkRanksAgree;
+
+    pub fn agree(ids: []const u32, pics: []const u64, want: abi.Logits) !void {
+        _ = try checkRanksAgree(ids, pics, want, false);
+    }
     /// A text step.
     pub fn forward(m: *plugin_file.Model, slot: u32, ids: []const u32, pos: usize, want: abi.Logits, progress: ?*u64) !A {
-        return run(m, slot, ids, pos, want, progress, .{});
+        return run(m, slot, ids, pos, want, false, progress, .{});
     }
     /// A prompt step with `media` at its picture positions, the last row's logits.
     pub fn seen(m: *plugin_file.Model, slot: u32, ids: []const u32, pos: usize, media_rows: A) !A {
         var pics = try m.pictures(ids, media_rows);
         defer pics.deinit(gpa);
-        return run(m, slot, ids, pos, .last_row, null, pics);
+        return run(m, slot, ids, pos, .last_row, false, null, pics);
     }
 };
 const plugin_file = @This();
@@ -1337,9 +1347,19 @@ test "dsv41_tp slots: what a batched step does not serve is refused by name, wit
 test "dsv41_tp: a prompt's first forward fails by name when the ranks hold different ids" {
     const ids = [_]u32{ 3, 1, 4, 1, 5 };
     dist = .{ .rank = 0, .world_size = 2, .all_sum = &noCollective, .all_gather = fakeGather(0) };
-    try checkRanksAgree(&ids, &.{}, .last_row);
+    try testing.expect(!try checkRanksAgree(&ids, &.{}, .last_row, false));
+    dist.all_gather = fakeGatherAt(1, 1);
+    try testing.expectError(error.Dsv41TpRanksDisagree, checkRanksAgree(&ids, &.{}, .last_row, false));
+}
+
+test "dsv41_tp: a first chunk runs whole where both ranks would" {
+    const ids = [_]u32{ 3, 1, 4, 1, 5 };
+    dist = .{ .rank = 0, .world_size = 2, .all_sum = &noCollective, .all_gather = fakeGather(0) };
+    try testing.expect(try checkRanksAgree(&ids, &.{}, .last_row, true));
+    dist.all_gather = fakeGather(-1);
+    try testing.expect(!try checkRanksAgree(&ids, &.{}, .last_row, true));
     dist.all_gather = fakeGather(1);
-    try testing.expectError(error.Dsv41TpRanksDisagree, checkRanksAgree(&ids, &.{}, .last_row));
+    try testing.expect(!try checkRanksAgree(&ids, &.{}, .last_row, false));
 }
 
 test {

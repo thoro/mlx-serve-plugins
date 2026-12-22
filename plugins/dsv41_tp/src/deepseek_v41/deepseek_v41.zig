@@ -5484,6 +5484,8 @@ pub const Armed = struct {
     // The lead decision was made before the first read could warm the page cache.
     first_outer: usize = 0,
     first: FirstRead = .{},
+    /// The chunk both ranks run whole (`firstWhole`).
+    whole_at: ?usize = null,
     /// The logical next chunk when its prefetch grid holds only this rank's rows.
     split_next: ?struct { at: usize, len: usize } = null,
 
@@ -7197,10 +7199,11 @@ pub fn appendLayerState(gpa: std.mem.Allocator, ev: *std.ArrayList(A), ls: *cons
 
 /// Each chunk reads the next one's Engram rows ahead. Only a fresh prompt reads from zero.
 /// A restored prompt starts with the restored history at `st.n` and uses absolute positions.
-pub fn armPrompt(m: *Dsv41Model, st: *State, prompt: []const u32) !void {
+/// `whole`: both ranks run its first chunk whole (`firstWhole`).
+pub fn armPrompt(m: *Dsv41Model, st: *State, prompt: []const u32, whole: bool) !void {
     st.disarm();
     if (prompt.len <= region_rows) return;
-    st.armed = .{ .prompt = try st.gpa.dupe(u32, prompt) };
+    st.armed = .{ .prompt = try st.gpa.dupe(u32, prompt), .whole_at = if (whole) st.n else null };
     if (st.n == 0) m.readFirstEngram(st, chunkEnd(m, 0, prompt.len - 1));
 }
 
@@ -7235,7 +7238,69 @@ pub fn extendLast(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []con
 pub fn leadRows(L: usize, read_ahead: bool) usize {
     return if (read_ahead or L < LEAD_MIN) 0 else L / 2 / SPAN * SPAN;
 }
-const LEAD_MIN: usize = 4096;
+pub const LEAD_MIN: usize = 4096;
+
+/// Whether this rank would run the first chunk of a prompt's rows `ids` at `pos`, which follow `hist`, whole: the page cache holds
+/// its Engram rows, so a lead has nothing to hide. The ranks hold different rows, so both must say so (`armPrompt`).
+pub fn firstWhole(m: *const Dsv41Model, hist: []const u32, pos: usize, ids: []const u32) bool {
+    if (ids.len <= LEAD_MIN) return false;
+    const rows = chunkEnd(m, pos, pos + ids.len - 1) - pos;
+    const lead = leadRows(rows, false);
+    if (lead == 0 or !wholeServes(m, rows, lead)) return false;
+    const held, const asked = sampleRows(m, hist, ids[0..rows]) orelse return false;
+    return chunk_plan.warm(held, asked);
+}
+
+/// Whether a chunk of `rows` rows runs whole on the tiles its lead and its rest run on, so the cut moves no word.
+fn wholeServes(m: *const Dsv41Model, rows: usize, lead: usize) bool {
+    if (sequenceRows(m, rows, m.span) == null) return false;
+    for ([_]usize{ rows, lead, rows - lead }) |n| if (!wideCalls(m, n)) return false;
+    return true;
+}
+
+fn wideCalls(m: *const Dsv41Model, rows: usize) bool {
+    if (promptHalfCut(m, rows, m.span) != null and retainedExpertTail(m, rows) == 0) return true;
+    const group = @max(1, m.moe_rows / m.span) * m.span;
+    if (rows > group and !wideExpertShape(&m.cfg, group)) return false;
+    return wideExpertShape(&m.cfg, (rows - 1) % group + 1);
+}
+
+/// How many of the Engram rows this rank reads for a sample of `ids`, which follow `hist`, the page cache holds, and how
+/// many it asked for. Nothing is read. Null where the kernel cannot be asked or the codes go past a tight cache.
+fn sampleRows(m: *const Dsv41Model, hist: []const u32, ids: []const u32) ?[2]usize {
+    const hs = &(m.hash orelse return null);
+    if (m.engrams.len != hs.n_layers or engramCacheTight()) return null;
+    const nc = hs.cols();
+    const orders = hs.max_ngram - 1;
+    const probes = @min(chunk_plan.probe_tokens, ids.len);
+    var rows: [engram.MAX_LAYERS][chunk_plan.probe_tokens * (engram.MAX_NGRAM - 1)]u32 = undefined;
+    var n: [engram.MAX_LAYERS]usize = @splat(0);
+    for (0..probes) |i| {
+        const p = chunk_plan.position(ids.len, probes, i);
+        var back: [engram.MAX_NGRAM]u32 = undefined;
+        const have = @min(orders, hist.len + p);
+        for (back[0..have], 0..) |*o, k| {
+            const behind = have - k;
+            o.* = if (behind <= p) m.compressedId(ids[p - behind], true) else hist[hist.len - (behind - p)];
+        }
+        var out: [engram.MAX_LAYERS * engram.MAX_COLS]u32 = undefined;
+        hs.rows(back[0..have], &.{m.compressedId(ids[p], true)}, out[0 .. hs.n_layers * nc]);
+        // One head of each n-gram size: the heads of one n-gram were read together.
+        for (m.engrams, 0..) |*e, t| for (0..orders) |o| {
+            const id = out[t * nc + o * hs.heads];
+            if (!e.table.owns(id)) continue;
+            rows[t][n[t]] = id;
+            n[t] += 1;
+        };
+    }
+    var held: usize = 0;
+    var asked: usize = 0;
+    for (m.engrams, 0..) |*e, t| {
+        held += e.table.cached(rows[t][0..n[t]]) orelse return null;
+        asked += n[t];
+    }
+    return .{ held, asked };
+}
 
 /// The rows of a prompt's chunk, the width prod's pair serves at: past 16384 rows a chunk runs as two wide halves.
 pub const prompt_chunk: usize = 32768;
@@ -7263,6 +7328,7 @@ fn coldLead(m: *const Dsv41Model, st: *const State, ids: []const u32) usize {
     if (a) |x| if (st.n == 0 and x.first_outer != 0 and x.first_outer == ids.len and std.mem.eql(u32, x.prompt[0..ids.len], ids))
         return if (x.first.rows == ids.len) 0 else x.first.rows;
     if (m.engrams.len == 0 or m.ced_split == null) return 0;
+    if (a) |x| if (x.whole_at == st.n) return 0;
     // Both ranks cut the chunk the same way from its rows alone: what one rank's page cache holds is not the other's.
     return leadRows(ids.len, if (a) |x| x.covers(st.n, ids.len) else false);
 }
@@ -7304,6 +7370,32 @@ test "dsv41_tp prompt cut: a prompt's chunks are the ones the server's pair cuts
         }
         try t.expectEqual(c.prefix, at);
     }
+}
+
+test "dsv41_tp prompt cut: a chunk runs whole only at the position both ranks agreed on, and on one set of tiles" {
+    const t = std.testing;
+    var m: Dsv41Model = undefined;
+    m.cfg = .{};
+    m.cfg.hidden_size = 5120;
+    m.cfg.moe_intermediate_size = 768;
+    m.cfg.num_experts = 256;
+    m.cfg.num_experts_per_tok = 8;
+    m.span = SPAN;
+    m.moe_rows = MOE_ROWS;
+    m.ced_split = 1;
+    m.tp = .{ .rank = 0, .size = 2 };
+    var tables: [1]EngramLayer = undefined;
+    m.engrams = &tables;
+    // A rest of 961 rows past an 8192-row expert call has tiles of its own.
+    for ([_]usize{ 6182, 6902, 8192, 9153, 11464, 23295, 32768 }) |rows| try t.expectEqual(rows != 9153, wholeServes(&m, rows, leadRows(rows, false)));
+    var ids: [8192]u32 = @splat(3);
+    var st: State = .{ .gpa = t.allocator, .layers = &.{} };
+    st.n = 700;
+    try t.expectEqual(4096, coldLead(&m, &st, &ids));
+    st.armed = .{ .prompt = &ids, .whole_at = 700 };
+    try t.expectEqual(0, coldLead(&m, &st, &ids));
+    st.n = 0;
+    try t.expectEqual(4096, coldLead(&m, &st, &ids));
 }
 
 test "dsv41_tp images: a picture's positions join no n-gram, and without a picture the image token is text" {

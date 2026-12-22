@@ -6,6 +6,9 @@
 const std = @import("std");
 const seq_split = @import("seq_split.zig");
 
+/// Positions of a chunk the lead decision samples.
+pub const probe_tokens = 256;
+
 /// The `i`-th of `n` evenly spaced positions of a chunk of `rows` rows.
 pub fn position(rows: usize, n: usize, i: usize) usize {
     return (2 * i + 1) * rows / (2 * n);
