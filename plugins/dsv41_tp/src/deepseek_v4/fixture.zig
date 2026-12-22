@@ -532,6 +532,47 @@ fn v41EngramPack(a: std.mem.Allocator, seed: u64, base: []const u8, stages: usiz
     return out.items;
 }
 
+/// The image token of a `withPictures` pack.
+pub const v41_image_token = 300;
+
+/// `v41DsparkFiles` that takes pictures.
+pub fn v41ImageFiles(a: std.mem.Allocator, seed: u64) ![]const File {
+    return withPictures(a, seed, try v41DsparkFiles(a, seed));
+}
+
+/// `v41EngramDsparkFiles` that takes pictures.
+pub fn v41EngramImageFiles(a: std.mem.Allocator, seed: u64) ![]const File {
+    return withPictures(a, seed, try v41EngramDsparkFiles(a, seed));
+}
+
+/// A pack without an index (`files`, its config first) with a second shard: every router's image bias and a tower of one
+/// block, with a split copy beside its fused `wqkv` as a repack ships.
+fn withPictures(a: std.mem.Allocator, seed: u64, files: []const File) ![]const File {
+    const keys = std.fmt.comptimePrint(", \"image_token_id\": {d}, ", .{v41_image_token}) ++
+        "\"vision_config\": {\"hidden_size\": 32, \"num_hidden_layers\": 1, \"num_attention_heads\": 2, \"intermediate_size\": 48, " ++
+        "\"patch_size\": 14, \"rope_theta\": 10000.0, \"downsample_ratio\": 3, \"max_image_tokens\": 64, \"min_pixels\": 1}}";
+    const out = try a.alloc(File, files.len + 1);
+    @memcpy(out[0..files.len], files);
+    out[0].bytes = try std.mem.concat(a, u8, &.{ files[0].bytes[0 .. files[0].bytes.len - 1], keys });
+    var p = Pack.init(a, seed + 1);
+    var buf: [64]u8 = undefined;
+    for (0..8) |li| try p.dense(try std.fmt.bufPrint(&buf, "layers.{d}.ffn.gate.bias_vl", .{li}), &.{8}, 2, 0, false);
+    const hidden = 32;
+    try p.dense("vision.patch_embed.proj.weight", &.{ hidden, 3 * 14 * 14 }, 0.05, 0, true);
+    for ([_][]const u8{ "norm1", "norm2" }) |n| try p.norm(try std.fmt.bufPrint(&buf, "vision.blocks.0.{s}.weight", .{n}), hidden);
+    try p.dense("vision.blocks.0.attn.wqkv.weight", &.{ 3 * hidden, hidden }, 0.2, 0, true);
+    try p.dense("vision.blocks.0.attn.q_proj.weight", &.{ hidden, hidden }, 0.2, 0, true);
+    try p.dense("vision.blocks.0.attn.wo.weight", &.{ hidden, hidden }, 0.2, 0, true);
+    try p.dense("vision.blocks.0.ffn.w1.weight", &.{ 2 * 48, hidden }, 0.2, 0, true);
+    try p.dense("vision.blocks.0.ffn.w2.weight", &.{ hidden, 48 }, 0.2, 0, true);
+    try p.norm("vision.norm.weight", hidden);
+    try p.dense("aligner.w1.weight", &.{ v41_d, 9 * hidden }, 0.1, 0, true);
+    try p.dense("aligner.w2.weight", &.{ v41_d, v41_d }, 0.1, 0, true);
+    for ([_][]const u8{ "image_start", "image_end", "image_newline" }) |n| try p.dense(n, &.{v41_d}, 0.1, 0, true);
+    out[files.len] = .{ .name = "pictures.safetensors", .bytes = try p.bytes() };
+    return out;
+}
+
 // ── tests ──
 
 test "deepseek fixture: the safetensors header names every tensor at its byte range" {

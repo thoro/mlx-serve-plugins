@@ -10,8 +10,17 @@ enough). Every other pack stays with the server. A marked pack is refused by nam
 two ranks, on a GPU without matrix units (before Apple M5), and where a rank's Engram tables were cut for the other
 rank. The last two refuse on both Macs before either reads a weight.
 
-The plugin serves text. Live requests decode together and can draft together with the model's DSpark stages.
-Images, steering and streamed experts are unsupported. See Ablation for what it takes of that.
+The plugin serves text, and images where the pack has the vision tower and the host has `Caps.tensor_media`. Live
+requests decode together and can draft together with the model's DSpark stages. Steering and streamed experts
+are unsupported. See Ablation for what it takes of that.
+
+## Images
+
+Rank zero reads the vision tower (785 MB) from the pack for each image and frees it after. The host then sends each
+prompt step's image rows to both ranks. An image's rows replace the image token's embedding, pick their experts by the
+router's image bias (`ffn.gate.bias_vl`) and pass the Engram layers unwritten, and no n-gram reaches across them, as in
+the server's own `deepseek_v41`. The load logs how many layers have the image bias. Decode steps and drafts carry no
+image rows. A saved prompt is found again only with the same images.
 
 ## RAM prefix cache
 

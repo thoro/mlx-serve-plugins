@@ -33,6 +33,7 @@ const mxfp8_qmv = @import("mlx_serve").blocks.qmm.mxfp8_qmv;
 const dkern = @import("decode/decode.zig");
 const batch = @import("batch.zig");
 const dspark = @import("dspark.zig");
+const images = @import("images.zig");
 const rounds = @import("mlx_serve").spec.rounds;
 const device = @import("mlx_serve").mlx_device;
 const seq_split = @import("prompt/seq_split.zig");
@@ -440,6 +441,7 @@ pub const Layer = struct {
     idx: ?Idx,
     gate_w: A, // [E, dim], read in f32 by `GATE_SOURCE`
     gate_bias: A, // f32 [1, E]
+    gate_bias_vl: A = none, // f32 [1, E]: the bias a picture's rows pick experts by; none where images are off
     top_k: usize,
     shared: [3]Lin, // w1 (gate), w3 (up), w2 (down)
     shared_gu: ?Lin = null, // w1 and w3 as one linear; then shared[0..2] are unset
@@ -629,8 +631,15 @@ pub const Dsv41Model = struct {
         return x;
     }
 
-    /// A token's Engram id.
-    fn compressedId(self: *const Dsv41Model, t: u32) u32 {
+    /// How many of `ids` are positions of a picture's span; 0 where the load serves none.
+    pub fn imageRows(self: *const Dsv41Model, ids: []const u32) usize {
+        return if (self.cfg.dsv41_vision) std.mem.count(u32, ids, &.{self.cfg.image_token_id}) else 0;
+    }
+
+    /// A token's Engram id. A picture's positions take no part in an n-gram. In a step without `pictures` the image
+    /// token is text.
+    fn compressedId(self: *const Dsv41Model, t: u32, pictures: bool) u32 {
+        if (pictures and self.cfg.dsv41_vision and t == self.cfg.image_token_id) return engram.Hash.DEAD;
         return if (t < self.token_map.len) self.token_map[t] else 0;
     }
 
@@ -1135,6 +1144,9 @@ pub fn loadLayer(m: *Dsv41Model, w: *Weights, comptime pfx: []const u8, li: usiz
         },
         .experts = try fuseExperts(m, w, try loadExperts(m, w, pfx, li, n_experts, inter)),
     };
+    if (!stage and c.dsv41_vision) if (getOpt(w, pfx ++ ".{d}.ffn.gate.bias_vl", .{li})) |b| {
+        ly.gate_bias_vl = try ownReshape(m, try ownCast(m, b, .float32), &.{ 1, ci(n_experts) });
+    };
     if (try fuseRows(m, w, ly.shared[0], ly.shared[1], 0)) |f| {
         ly.shared_gu = f;
         ly.shared[0] = .{ .w = none };
@@ -1601,9 +1613,9 @@ pub inline fn clusterHooks() *ClusterHooksState {
 }
 
 /// The pack's tensors as the engine's loader reads a V4.1 pack: the text prefix stripped, a tensor two shards carry
-/// from the shard the index names, the Engram projections kept beside its tables. The plugin serves neither the vision
-/// tower, so it is not read, nor the DSpark stages unless `drafts`; tensors a rank's pack holds cut keep their part
-/// (`tensor_parts`).
+/// from the shard the index names, the Engram projections kept beside its tables. The vision tower is
+/// read for each picture (media.zig), not here, and the DSpark stages only with `drafts`; tensors a rank's pack holds
+/// cut keep their part (`tensor_parts`).
 pub fn loadPack(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, drafts: bool) !Weights {
     var w = try weights_load.loadWeightsOpt(io, gpa, dir, .{ .dsv41 = true, .shard_experts = true, .skip = if (drafts) null else &unserved });
     errdefer w.deinit();
@@ -1741,6 +1753,11 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     m.rope_plain = try buildRope(m, cfg.rope_theta, 0, 1, 0, 0);
     m.rope_yarn = try buildRope(m, cfg.dsv4_compress_rope_theta, if (cfg.rope_yarn) cfg.yarn_orig_max_pos else 0, cfg.yarn_factor, cfg.yarn_beta_fast, cfg.yarn_beta_slow);
     for (0..n_layers) |li| m.layers[li] = try loadLayer(m, w, "layers", li);
+    if (cfg.dsv41_vision) {
+        var own: usize = 0;
+        for (m.layers) |*ly| own += @intFromBool(ly.gate_bias_vl.ctx != null);
+        log.info("[dsv41] pictures on: {d} of {d} layers route their rows by an image bias\n", .{ own, n_layers });
+    }
     m.ced_split = cedSplit(cfg);
     if (opts.drafts) m.dspark = try dspark.load(m, w);
     // The probes below find the threadgroup the GPU grants by letting MLX refuse a bigger one (M1/M2 cap it at
@@ -2284,6 +2301,8 @@ pub const State = struct {
     prefix: @import("prefix.zig").Capture = .{},
     /// The ablation every row of this state was computed under; null: none.
     ablation: ?ablation.Arm = null,
+    /// The pictures among the `n` rows.
+    pictures: images.Chain = .{},
 
     pub fn deinit(self: *State) void {
         if (self.ablation) |a| a.deinit();
@@ -3133,6 +3152,8 @@ pub const Shared = struct {
     /// A replay tail's first position: the window band stops there, the decode-width graphs are skipped and no
     /// compressor runs (the split layer's read the whole chunk).
     floor: ?usize = null,
+    /// Whether each row is a picture's (`Spans.img`): the decode-width graphs are skipped.
+    img: A = none,
     /// Set by `attention` when it handed back the heads grouped and inverse-roped (`attnGather`'s `grouped`).
     grouped: bool = false,
     /// set by `wideLayer` when it ran the layer's compressor for every span before the span
@@ -4804,6 +4825,19 @@ pub fn routeFrom(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, logits: A) 
     return routeFromOn(sc, m, m.route_kernel, ly, logits);
 }
 
+/// `routeFrom` of a prompt's rows: those `img` marks (`[L]` bool, or none) pick by the layer's image bias.
+fn routePrompt(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, logits: A, img: A) !Routes {
+    var g: Gate = .of(m, ly);
+    g.bias = try promptBias(sc, ly, img);
+    return routeOn(sc, m.route_kernel, g, logits, null);
+}
+
+/// The layer's text bias `[1, E]`, or one `[L, E]` for each row `img` marks or not.
+fn promptBias(sc: *Scope, ly: *const Layer, img: A) !A {
+    if (img.ctx == null or ly.gate_bias_vl.ctx == null) return ly.gate_bias;
+    return sc.where(try sc.expand(img, -1), ly.gate_bias_vl, ly.gate_bias);
+}
+
 /// `routeFrom` on `kern`: `m.route_kernel` or `Dec.route_one_barrier` (the same routes and weights).
 pub fn routeFromOn(sc: *Scope, m: *const Dsv41Model, kern: mlx.mlx_fast_metal_kernel, ly: *const Layer, logits: A) !Routes {
     return routeOn(sc, kern, .of(m, ly), logits, null);
@@ -4876,8 +4910,8 @@ pub fn shared(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !A {
     return ly.shared[2].apply(sc, try sc.astype(sh, m.act));
 }
 
-pub fn moe(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !A {
-    const r = try route(sc, m, ly, x);
+pub fn moe(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, img: A) !A {
+    const r = try routePrompt(sc, m, ly, try gateLogits(sc, m, ly, x), img);
     return tpSum(sc, m, try moePartial(sc, m, ly, x, r.idx, r.wts));
 }
 
@@ -5228,9 +5262,11 @@ pub const Want = enum { last, all, encode };
 /// attention and the MoE. Returns the new stream; `pre` becomes the FFN's
 /// mix, which the next layer's attention collapses with.
 pub fn block(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: *A, p0: usize, sh: *Shared) !A {
-    if (sh.floor == null and li < m.regions.len and dim(x, 0) <= dkern.max_rows and compiledAt(m, dim(x, 0)))
+    // The decode kernels route every row by the text bias.
+    const text = sh.floor == null and sh.img.ctx == null;
+    if (text and li < m.regions.len and dim(x, 0) <= dkern.max_rows and compiledAt(m, dim(x, 0)))
         if (try blockFused(sc, m, st, li, x, pre, p0, sh)) |y| return y;
-    if (sh.floor == null and li < m.regions.len and compiledAt(m, dim(x, 0))) {
+    if (text and li < m.regions.len and compiledAt(m, dim(x, 0))) {
         var a: [4]A = undefined; // the attention's pre, post, comb; its input
         try runRegion(sc, m, li, .attn_in, &.{ x, pre.* }, &a);
         const ao = try attention(sc, m, st, li, a[3], p0, sh, null);
@@ -5238,7 +5274,7 @@ pub fn block(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: *A, p
     }
     const mid = try blockAttn(sc, m, st, li, x, pre.*, p0, sh);
     // the replaying chunk's last decoder layer routes its last row only.
-    const y = try moe(sc, m, &m.layers[li], mid.h);
+    const y = try moe(sc, m, &m.layers[li], mid.h, sh.img);
     pre.* = mid.sf.pre;
     const out = try hcExpand(sc, mid.x1, y, &mid.sf);
     return out;
@@ -5423,12 +5459,13 @@ pub fn asyncEvalAll(xs: []const A) !void {
     try mlx.check(mlx.mlx_async_eval(vec));
 }
 
-/// The Engram row ids of `ids` (host hash) for the chunk, appended to the history; caller frees.
-pub fn engramIds(m: *const Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const u32) ![]u32 {
+/// The Engram row ids of `ids` (host hash) for the chunk, appended to the history; caller frees. `pictures`: its image
+/// positions are a picture's.
+pub fn engramIds(m: *const Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const u32, pictures: bool) ![]u32 {
     const hs = &(m.hash orelse return &.{});
     const comp_ids = try gpa.alloc(u32, ids.len);
     defer gpa.free(comp_ids);
-    for (ids, comp_ids) |t, *o| o.* = m.compressedId(t);
+    for (ids, comp_ids) |t, *o| o.* = m.compressedId(t, pictures);
     const out = try gpa.alloc(u32, ids.len * hs.n_layers * hs.cols());
     errdefer gpa.free(out);
     hs.rows(st.hist.items, comp_ids, out);
@@ -5604,12 +5641,14 @@ fn tryFirstGrid(m: *Dsv41Model, a: *Armed, first: FirstRead) bool {
     return true;
 }
 
-/// Build the ordinary grids on an empty history. Only the forward appends to the live history.
+/// Build the ordinary grids on an empty history. Only the forward appends to the live history. A read ahead takes an
+/// image position for a picture's on both ranks, whether or not the prompt brings one: a chunk whose own hash differs
+/// reads its rows itself.
 fn startFirstGrid(m: *Dsv41Model, a: *Armed, first: FirstRead, tight: bool) !void {
     var empty: State = .{ .gpa = m.gpa, .layers = &.{} };
     defer empty.hist.deinit(m.gpa);
     const ids = a.prompt[0..first.rows];
-    const rows = try engramIds(m, m.gpa, &empty, ids);
+    const rows = try engramIds(m, m.gpa, &empty, ids, true);
     defer m.gpa.free(rows);
     var tables: [engram.MAX_LAYERS]*const engram.Table = undefined;
     for (m.engrams, tables[0..m.engrams.len]) |*e, *t| {
@@ -5668,7 +5707,7 @@ fn queueEngramGrids(m: *Dsv41Model, gpa: std.mem.Allocator, st: *const State, ta
     if (next.len > 0) {
         const comp = try gpa.alloc(u32, w);
         defer gpa.free(comp);
-        for (following, comp) |t, *o| o.* = m.compressedId(t);
+        for (following, comp) |t, *o| o.* = m.compressedId(t, true);
         hs.rows(st.hist.items, comp, next);
     }
     const next_owned = engramSequenceRows(m, w, span);
@@ -5684,8 +5723,8 @@ fn queueEngramGrids(m: *Dsv41Model, gpa: std.mem.Allocator, st: *const State, ta
 }
 
 /// One pass over `ids` at the state's end: a prompt chunk whose next one is `next` rows (0: none), or a decode-width
-/// step.
-fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const u32, want: Want, next: usize) !A {
+/// step. `pics`: the rows of its image positions.
+fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const u32, want: Want, next: usize, pics: images.Rows) !A {
     if (want == .encode and m.ced_split == null) return error.Dsv41EncodeUnsupported;
     const c = &m.cfg;
     const L = ids.len;
@@ -5709,7 +5748,7 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const 
         const tight = eng_on and engramCacheTight();
         for (m.engrams) |*e| e.table.pastCache(tight);
     }
-    const eng_ids = try engramIds(m, gpa, st, ids);
+    const eng_ids = try engramIds(m, gpa, st, ids, pics.keys.len > 0);
     defer gpa.free(eng_ids);
     const prefetch: ?*engram.Prefetch = if (eng_on) try engramPrefetch(m, gpa, st, eng_tables, ids, eng_ids, next, eng_owned) else null;
     defer if (prefetch) |pf| {
@@ -5734,10 +5773,19 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const 
     sp.whole = held[held.len - 4 ..][0..2];
     sp.eng_ids = eng_ids;
     sp.ncols = if (m.hash) |*hs| hs.cols() else 0;
+    var img: A = none;
+    defer hold(&img, none);
     {
         var sc = Scope.init(gpa, m.s);
         defer sc.deinit();
-        const emb = try m.embed.rows(&sc, try sc.ints(@ptrCast(ids), &.{ci(L)}), m.act);
+        var emb = try m.embed.rows(&sc, try sc.ints(@ptrCast(ids), &.{ci(L)}), m.act);
+        if (pics.keys.len > 0) {
+            const spliced = try images.splice(&sc, emb, ids, c.image_token_id, pics);
+            emb = spliced.emb;
+            hold(&img, spliced.mask);
+            sp.img = img;
+            st.pictures.add(pics.keys);
+        }
         for (0..n_spans) |k| {
             const lo, const hi = sp.bounds(k);
             hold(&sp.xs[k], try sc.broadcast(try sc.expand(try sc.slice(emb, 0, lo, hi), 1), &.{ ci(hi - lo), ci(hc), ci(d) }));
@@ -5780,6 +5828,9 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const 
     }
     if (tail) |tl| {
         var tsp = spansOf(held[n_spans * 4 ..], n_tail, span, tl, p0 + L - tl);
+        var tsc = Scope.init(gpa, m.s);
+        defer tsc.deinit();
+        tsp.img = try sp.imgOf(&tsc, L - tl, L);
         tsp.whole = held[held.len - 2 ..][0..2];
         tsp.floor = tsp.p0;
         tsp.main = main;
@@ -5842,7 +5893,8 @@ pub fn runLayers(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const 
             var sc = Scope.init(gpa, m.s);
             defer sc.deinit();
             var x = try spanIn(&sc, m, gpa, sp, li, k);
-            var sh: Shared = .{ .topk = sp.topks[k], .cand = sp.cands[k], .floor = sp.floor };
+            const lo_k, const hi_k = sp.bounds(k);
+            var sh: Shared = .{ .topk = sp.topks[k], .cand = sp.cands[k], .floor = sp.floor, .img = try sp.imgOf(&sc, lo_k, hi_k) };
             var pre = sp.pres[k];
             x = try block(&sc, m, st, li, x, &pre, sp.p0 + k * sp.span, &sh);
             hold(&sp.xs[k], x);
@@ -5950,13 +6002,21 @@ fn halfViews(sp: *const Spans, cut: usize, rank: u32, whole: *[4]A) [2]Half {
     return halves;
 }
 
+/// `halfViews`, each with its rows of the picture mask, which are `sc`'s.
+fn pictureHalves(sc: *Scope, sp: *const Spans, cut: usize, rank: u32, whole: *[4]A) ![2]Half {
+    var halves = halfViews(sp, cut, rank, whole);
+    halves[0].sp.img = try sp.imgOf(sc, 0, cut);
+    halves[1].sp.img = try sp.imgOf(sc, cut, sp.L);
+    return halves;
+}
+
 fn runHalfLayers(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Spans, held: []A, lo: usize, hi: usize, cut: usize) !void {
     var views = Scope.init(gpa, m.s);
     defer views.deinit();
     var whole: [4]A = @splat(none);
     defer for (&whole) |*w| hold(w, none);
     for (sp.whole) |*w| hold(w, none);
-    const a, var b = halfViews(sp, cut, m.tp.rank, &whole);
+    const a, var b = try pictureHalves(&views, sp, cut, m.tp.rank, &whole);
     b.sp.expert_tail = retainedExpertTail(m, sp.L);
 
     // An encode pass ends in CED's compressor at layer `hi`. Its rows cross in place of the stream, and in a replaying
@@ -6124,8 +6184,7 @@ fn ownedEngram(sc: *Scope, m: *Dsv41Model, sp: *const Spans, li: usize, r: seq_s
     // Lin.apply switches to a dense GEMM at 1024 rows. Keep the span's quantized kernel and K order.
     const kv = try w.quantized(sc, try joinRows(sc, prefix));
     const x = if (ragged) try sc.slice(sp.whole[0], 0, 0, full) else sp.whole[0];
-    const y = try engramGate(sc, m, e.qk, x, kv);
-    const joined = y;
+    const joined = try keepPictures(sc, try sp.imgOf(sc, r.start, r.start + full), x, try engramGate(sc, m, e.qk, x, kv));
     if (!ragged) return joined;
     // A short span can select a different quantized kernel. Keep its original projection width.
     const real = if (full < r.len()) try sc.concat(&.{ joined, try spanIn(sc, m, sc.a, sp, li, (r.start + full) / sp.span) }, 0) else joined;
@@ -6360,7 +6419,7 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
         const hg = try gsc.slice(pf.h, 0, lo, hi);
         const sf: Split = .{ .pre = try gsc.slice(pf.sp.pre, 0, lo, hi), .post = try gsc.slice(pf.sp.post, 0, lo, hi), .comb = try gsc.slice(pf.sp.comb, 0, lo, hi) };
         const x1g = try gsc.slice(pf.x1, 0, lo, hi);
-        const xg = try hcExpand(&gsc, x1g, try moe(&gsc, m, ly, hg), &sf);
+        const xg = try hcExpand(&gsc, x1g, try moe(&gsc, m, ly, hg, try sp.imgOf(&gsc, lo, hi)), &sf);
         for (k0..k1) |k| {
             const a, const b = sp.bounds(k);
             hold(&sp.xs[k], try gsc.slice(xg, 0, a - lo, b - lo));
@@ -6614,7 +6673,7 @@ fn seqMoeInPacked(sc: *Scope, m: *Dsv41Model, sp: *const Spans, ly: *const Layer
         try seqGatherPacked(sc, r, sp.L, &sent, &h);
         logits = try seqLogits(sc, m, ly, r, pf.h, h[0]);
     } else input = try seqGatherStart(sc, &sent);
-    const routes = try routeFrom(sc, m, ly, logits.?);
+    const routes = try routePrompt(sc, m, ly, logits.?, try sp.imgOf(sc, r.start, r.end));
     const pair = try seqPack(sc, r, &.{ routes.idx, routes.wts });
     const routes_rows = try seqGatherStart(sc, &pair);
     try asyncEvalAll(&.{pf.sp.comb});
@@ -6628,7 +6687,7 @@ fn halfMoeIn(sc: *Scope, m: *Dsv41Model, sp: *const Spans, ly: *const Layer, r: 
     var h: [1]A = undefined;
     try halfGather(sc, sp, r, &.{pf.h}, &h);
     const logits = (try seqLogits(sc, m, ly, r, pf.h, h[0])).?;
-    const routes = try routeFrom(sc, m, ly, logits);
+    const routes = try routePrompt(sc, m, ly, logits, try sp.imgOf(sc, r.start, r.end));
     var both: [2]A = undefined;
     try halfGather(sc, sp, r, &.{ routes.idx, routes.wts }, &both);
     try asyncEval(pf.sp.comb);
@@ -6803,6 +6862,13 @@ pub const Spans = struct {
     replay: ?*ReplayIn = null,
     /// The drafter's main row of each span at each target layer, `[span * targets + target]`; empty: none is taken.
     main: []A = &.{},
+    /// Whether each row is a picture's, `[L]` bool; none: the rows hold none.
+    img: A = none,
+
+    /// Rows `[lo, hi)` of `img`.
+    fn imgOf(sp: *const Spans, sc: *Scope, lo: usize, hi: usize) !A {
+        return if (sp.img.ctx == null) none else sc.slice(sp.img, 0, lo, hi);
+    }
 
     pub fn sendEngram(sp: *const Spans, li: usize) !void {
         const f = sp.flight orelse return;
@@ -6964,6 +7030,11 @@ pub fn prefetchedEngram(sc: *Scope, sp: *const Spans, e: *const EngramLayer, ek:
     return sc.keep(try e.table.dequant(raw, (hi - lo) * sp.ncols, sc.s));
 }
 
+/// The stream after an Engram layer: a picture's rows (`img`) pass it unwritten.
+fn keepPictures(sc: *Scope, img: A, before: A, after: A) !A {
+    return if (img.ctx == null) after else sc.where(try sc.reshape(img, &.{ -1, 1, 1 }), before, after);
+}
+
 /// Span `k`'s stream entering layer `li`, its Engram write in it; the drafter's main row taken off it at a target.
 pub fn spanIn(sc: *Scope, m: *Dsv41Model, gpa: std.mem.Allocator, sp: *const Spans, li: usize, k: usize) !A {
     const lo, const hi = sp.bounds(k);
@@ -6978,7 +7049,7 @@ pub fn spanIn(sc: *Scope, m: *Dsv41Model, gpa: std.mem.Allocator, sp: *const Spa
             break :blk try sc.keep(try e.table.gather(gpa, mine, sc.s));
         };
         const er = try sc.reshape(rows, &.{ ci(hi - lo), -1 });
-        x = try engramApply(sc, m, e, x, er);
+        x = try keepPictures(sc, try sp.imgOf(sc, lo, hi), x, try engramApply(sc, m, e, x, er));
     }
     if (sp.main.len > 0) if (m.dspark.?.target(li)) |t| hold(&sp.main[k * m.dspark.?.targets.len + t], try dspark.mainRow(sc, m, x));
     return x;
@@ -7134,8 +7205,8 @@ pub fn armPrompt(m: *Dsv41Model, st: *State, prompt: []const u32) !void {
 }
 
 /// Every row's logits.
-pub fn extendAll(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const u32) !A {
-    return extendChunk(m, gpa, st, ids, .all, 0);
+pub fn extendAll(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const u32, pics: images.Rows) !A {
+    return extendChunk(m, gpa, st, ids, .all, 0, pics);
 }
 
 /// Whether a prompt chunk with more of its prompt behind it runs the encoder alone (`Want.encode`): the last chunk's
@@ -7148,14 +7219,14 @@ fn canEncodeChunk(m: *const Dsv41Model, rows: usize, rem: usize) bool {
 
 /// A prompt chunk with `rem` rows of the prompt behind it, its logits unread: the decoder's layers and the head are
 /// skipped where the last chunk's replay makes up for them.
-pub fn extendPrompt(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const u32, rem: usize) !void {
-    const out = try extendCold(m, gpa, st, ids, if (canEncodeChunk(m, ids.len, rem)) .encode else .last);
+pub fn extendPrompt(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const u32, rem: usize, pics: images.Rows) !void {
+    const out = try extendCold(m, gpa, st, ids, if (canEncodeChunk(m, ids.len, rem)) .encode else .last, pics);
     if (out.ctx != null) _ = mlx.mlx_array_free(out);
 }
 
 /// The last row's logits.
-pub fn extendLast(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const u32) !A {
-    return extendCold(m, gpa, st, ids, .last);
+pub fn extendLast(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const u32, pics: images.Rows) !A {
+    return extendCold(m, gpa, st, ids, .last, pics);
 }
 
 /// A prompt chunk of at least `LEAD_MIN` rows whose Engram rows nothing read ahead sends its first half ahead of the
@@ -7198,12 +7269,15 @@ fn coldLead(m: *const Dsv41Model, st: *const State, ids: []const u32) usize {
 
 /// `extendChunk` of a prompt chunk for `want` (`.last` or `.encode`), its lead (`leadRows`) run first without the
 /// decoder's replay, which the rest of the chunk makes at its own end when `want == .last`.
-fn extendCold(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const u32, want: Want) !A {
+fn extendCold(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const u32, want: Want, pics: images.Rows) !A {
     const lead = coldLead(m, st, ids);
     const p1 = st.n + ids.len;
-    if (lead == 0) return extendChunk(m, gpa, st, ids, want, nextRows(m, st, p1));
-    _ = try extendChunk(m, gpa, st, ids[0..lead], .encode, ids.len - lead);
-    return extendChunk(m, gpa, st, ids[lead..], want, nextRows(m, st, p1));
+    if (lead == 0) return extendChunk(m, gpa, st, ids, want, nextRows(m, st, p1), pics);
+    var sc = Scope.init(gpa, m.s);
+    defer sc.deinit();
+    const first, const rest = try pics.split(&sc, if (pics.keys.len > 0) m.imageRows(ids[0..lead]) else 0);
+    _ = try extendChunk(m, gpa, st, ids[0..lead], .encode, ids.len - lead, first);
+    return extendChunk(m, gpa, st, ids[lead..], want, nextRows(m, st, p1), rest);
 }
 
 // ── tests ──
@@ -7230,6 +7304,82 @@ test "dsv41_tp prompt cut: a prompt's chunks are the ones the server's pair cuts
         }
         try t.expectEqual(c.prefix, at);
     }
+}
+
+test "dsv41_tp images: a picture's positions join no n-gram, and without a picture the image token is text" {
+    const t = std.testing;
+    var map: [10]u32 = undefined;
+    for (&map, 0..) |*v, i| v.* = @intCast(i);
+    var m: Dsv41Model = undefined;
+    m.cfg = .{ .dsv41_vision = true, .image_token_id = 7 };
+    m.token_map = &map;
+    var hash: engram.Hash = .{ .n_layers = 1, .max_ngram = 3, .heads = 1, .pad = 9 };
+    hash.mult[0][0..3].* = .{ 10007, 20011, 30029 };
+    hash.primes[0][0..2].* = .{ 101, 103 };
+    m.hash = hash;
+    const Case = struct {
+        fn run(model: *const Dsv41Model, ids: []const u32, pictures: bool, want: []const u32) ![6 * 2]u32 {
+            var st: State = .{ .gpa = t.allocator, .layers = &.{} };
+            defer st.hist.deinit(t.allocator);
+            const rows = try engramIds(model, t.allocator, &st, ids, pictures);
+            defer t.allocator.free(rows);
+            try t.expectEqualSlices(u32, want, st.hist.items);
+            return rows[0..12].*;
+        }
+    };
+    const D = engram.Hash.DEAD;
+    const ids = [_]u32{ 1, 7, 7, 2, 3, 4 };
+    const seen = try Case.run(&m, &ids, true, &.{ 1, D, D, 2, 3, 4 });
+    const text = try Case.run(&m, &ids, false, &ids);
+    // The pair and triple ending at 2 and the triple ending at 3 reach into the picture. The later ones do not.
+    for ([_]usize{ 6, 7, 9 }) |i| try t.expect(seen[i] != text[i]);
+    try t.expectEqual(text[8], seen[8]);
+    try t.expectEqualSlices(u32, text[10..12], seen[10..12]);
+    try t.expectEqual(2, m.imageRows(&ids));
+    m.cfg.dsv41_vision = false;
+    try t.expectEqual(0, m.imageRows(&ids));
+    _ = try Case.run(&m, &ids, true, &ids);
+}
+
+test "dsv41_tp images: a picture's rows route by their own bias and pass an Engram layer unwritten, on any cut of a chunk" {
+    const t = std.testing;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var sc = Scope.init(t.allocator, s);
+    defer sc.deinit();
+    var ly: Layer = undefined;
+    ly.gate_bias = try sc.keep(mlx.mlx_array_new_data(&[_]f32{ 1, 2 }, &[_]c_int{ 1, 2 }, 2, .float32));
+    ly.gate_bias_vl = try sc.keep(mlx.mlx_array_new_data(&[_]f32{ 3, 4 }, &[_]c_int{ 1, 2 }, 2, .float32));
+    var sp = spansOf(&.{}, 0, 2, 5, 0);
+    // Text rows take the arrays they are given.
+    try t.expectEqual(ly.gate_bias.ctx, (try promptBias(&sc, &ly, try sp.imgOf(&sc, 0, 5))).ctx);
+    const before = try sc.zeros(&.{ 3, 2, 2 }, .float32);
+    const after = try sc.ones(&.{ 3, 2, 2 }, .float32);
+    try t.expectEqual(after.ctx, (try keepPictures(&sc, try sp.imgOf(&sc, 0, 3), before, after)).ctx);
+
+    sp.img = try sc.astype(try sc.ints(&.{ 0, 0, 1, 1, 0 }, &.{5}), .bool_);
+    const cut = try sp.imgOf(&sc, 1, 4);
+    const bias = try promptBias(&sc, &ly, cut);
+    const x = try keepPictures(&sc, cut, before, after);
+    try evalAll(&.{ bias, x });
+    try t.expectEqualSlices(f32, &.{ 1, 2, 3, 4, 3, 4 }, mlx.mlx_array_data_float32(bias).?[0..6]);
+    try t.expectEqualSlices(f32, &.{ 1, 1, 1, 1, 0, 0, 0, 0, 0, 0, 0, 0 }, mlx.mlx_array_data_float32(x).?[0..12]);
+
+    // The halves of a chunk, as this rank's rows of each are read.
+    var whole: [4]A = @splat(none);
+    sp.xs = &.{};
+    const mask = [_]i32{ 0, 1, 1, 0, 1, 0, 0, 1 };
+    var held: [16]A = @splat(none);
+    var wide = spansOf(&held, 4, 2, 8, 0);
+    wide.img = try sc.astype(try sc.ints(&mask, &.{8}), .bool_);
+    for (0..2) |rank| for (try pictureHalves(&sc, &wide, 4, @intCast(rank), &whole), [_]usize{ 0, 4 }) |h, start| {
+        const got = try sc.astype(try h.sp.imgOf(&sc, h.rows.start, h.rows.end), .int32);
+        try evalAll(&.{got});
+        try t.expectEqualSlices(i32, mask[start + h.rows.start .. start + h.rows.end], mlx.mlx_array_data_int32(got).?[0..h.rows.len()]);
+    };
+    // A layer without an image bias routes a picture as text.
+    ly.gate_bias_vl = none;
+    try t.expectEqual(ly.gate_bias.ctx, (try promptBias(&sc, &ly, cut)).ctx);
 }
 
 test "dsv41_tp solo verify: a pooled projection restores every pending prefix at both parities" {

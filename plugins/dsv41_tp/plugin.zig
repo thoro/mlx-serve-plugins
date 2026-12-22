@@ -19,6 +19,8 @@ const round = @import("src/deepseek_v41/round.zig");
 const sampled = @import("src/deepseek_v41/sampled.zig");
 const ablation = @import("src/deepseek_v41/ablation.zig");
 const bill_mod = @import("src/deepseek_v41/bill.zig");
+const images = @import("src/deepseek_v41/images.zig");
+const media = @import("src/deepseek_v41/media.zig");
 const shard = @import("src/shard.zig");
 const fixture = @import("src/deepseek_v4/fixture.zig");
 pub const config = @import("config.zig");
@@ -44,6 +46,7 @@ pub const table = abi.ModelTable{
     .release_slot = &releaseSlot,
     .cache = &.{ .layout = &layout, .state_bytes = &stateBytes, .aux = &prefix_cache.Hooks(Model).table },
     .weights = &.{ .keep_key = &keepNone, .resident_bytes = &residentBytes },
+    .media = &media.Hooks(Model).table,
     .spec = if (config.host_drafts) &.{ .native_drafter = &native_drafter } else null,
     .dist = &.{ .plan = &distPlan, .serve = &distServe, .supports_tensor = &supportsTensor, .supports_pipeline = &noPipeline },
 };
@@ -64,6 +67,8 @@ const Model = struct {
     open: [round.max_slots]Round = undefined,
     n_open: usize = 0,
     ahead: Ahead = .{},
+    /// The pack's directory, where the vision tower is read for a picture (`media.zig`).
+    dir: [:0]const u8 = "",
 
     /// A replacement verify or a release abandons the whole outstanding group. No row was committed.
     fn discard(m: *Model) void {
@@ -93,6 +98,11 @@ const Model = struct {
         if (e.value.verify != null) m.discard();
         e.value.deinit();
         gpa.destroy(e.value);
+    }
+
+    /// The rows of `rows` at `ids`' image positions, the caller's to free.
+    pub fn pictures(m: *const Model, ids: []const u32, rows: A) !images.Rows {
+        return .init(gpa, rows, m.mdl.imageRows(ids), m.cfg.hidden_size, m.mdl.act, m.s);
     }
 };
 
@@ -262,6 +272,8 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream, rank: u32) !*Model {
     errdefer gpa.destroy(m);
     m.* = .{ .cfg = config.of(ctx.parsed).*, .s = s, .weights = try dsv41.loadPack(io, gpa, dir, drafting(ctx)), .mdl = undefined };
     errdefer m.weights.deinit();
+    m.dir = try gpa.dupeSentinel(u8, dir, 0);
+    errdefer gpa.free(m.dir);
     const sh: kit.weights.shard.Shard = .{ .rank = rank, .size = 2, .stages = true };
     try shard.shardExperts(&m.weights, sh);
     dsv41.clusterHooks().tp_sum = collective(.sum);
@@ -283,6 +295,7 @@ fn unload(mp: *anyopaque) callconv(.c) void {
     m.mdl.deinit();
     m.weights.deinit();
     dsv41.clusterHooks().* = .{};
+    gpa.free(m.dir);
     gpa.destroy(m);
 }
 
@@ -290,22 +303,24 @@ fn unload(mp: *anyopaque) callconv(.c) void {
 /// slot's rows run alone (a prompt comes whole, `Caps.whole_prompt_prefill`), several slots' next tokens as one step.
 fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) Verdict {
     const m: *Model = @ptrCast(@alignCast(mp));
-    const served = unserved(f);
+    const ids = f.tokens.slice();
+    const served = unserved(f, if (f.media.ctx != null) m.mdl.imageRows(ids) else 0, m.cfg.hidden_size);
     if (!served.isOk()) return served;
     const ablates = ablationServed(m, f);
     if (!ablates.isOk()) return ablates;
-    const ids = f.tokens.slice();
     for (ids) |t| if (t >= m.cfg.vocab_size) return Verdict.refuse(.failed, "dsv41_tp: token id past the vocabulary");
     const slots: []const u32 = if (f.slots.len > 0) f.slots.slice() else &.{0};
     const positions: []const u32 = if (f.positions.len > 0) f.positions.slice() else &.{0};
     const fresh = f.mode != .batched_rows and positions[0] == 0;
     if (!fresh) for (slots, positions) |slot, pos| if (m.at(slot, pos) == null) return Verdict.refuse(.failed, "dsv41_tp: the position does not follow the slot's state");
-    if (fresh) checkRanksAgree(ids, f.logits) catch |e| {
+    var pics: images.Rows = if (f.media.ctx == null) .{} else m.pictures(ids, .{ .ctx = f.media.ctx }) catch |e| return Verdict.named(.failed, @errorName(e));
+    defer pics.deinit(gpa);
+    if (fresh) checkRanksAgree(ids, pics.keys, f.logits) catch |e| {
         std.log.err("dsv41_tp: the ranks do not hold the same prompt: {t}", .{e});
         return Verdict.named(.failed, @errorName(e));
     };
     const progress = if (f.size >= @offsetOf(abi.Forward, "progress") + @sizeOf(?*u64)) f.progress else null;
-    const logits = (if (f.mode == .batched_rows) runBatch(m, slots, ids, f.logits) else runArmed(m, f, slots[0], ids, positions[0], progress)) catch |e| {
+    const logits = (if (f.mode == .batched_rows) runBatch(m, slots, ids, f.logits) else runArmed(m, f, slots[0], ids, positions[0], progress, pics)) catch |e| {
         // Some layers hold the step's rows and some do not: a retry at the same position must not find these states.
         for (slots) |slot| m.drop(slot);
         std.log.err("dsv41_tp: the forward failed: {t}", .{e});
@@ -330,8 +345,9 @@ fn ablationServed(m: *const Model, f: *const abi.Forward) Verdict {
     return .ok;
 }
 
-/// `.ok` where this route serves `f`, else the refusal that names what it does not.
-fn unserved(f: *const abi.Forward) Verdict {
+/// `.ok` where this route serves `f`, else the refusal that names what it does not. `image_rows`: the picture positions in
+/// its ids, each of which needs a row of `hidden` in its media.
+fn unserved(f: *const abi.Forward, image_rows: usize, hidden: usize) Verdict {
     const no = struct {
         fn no(comptime why: []const u8) Verdict {
             return Verdict.refuse(.unsupported, "dsv41_tp: " ++ why);
@@ -339,7 +355,12 @@ fn unserved(f: *const abi.Forward) Verdict {
     }.no;
     if (f.mode == .verify) return no("no speculative decoding by the engine's own drafters");
     if (f.capture_layers.len > 0) return no("no layer capture");
-    if (f.media.ctx != null or f.embeds.ctx != null) return no("text only");
+    if (f.embeds.ctx != null) return no("token ids only, no embeddings");
+    if (f.media.ctx != null) {
+        if (image_rows == 0) return no("media with no picture position in its ids");
+        if (!f.prefill or f.mode == .batched_rows) return no("pictures in a prompt step only");
+        if (f.media_offset != 0 or mlx.mlx_array_size(.{ .ctx = f.media.ctx }) != image_rows * hidden) return no("a prompt step brings the rows of its own picture positions");
+    }
     if (f.rows == 0 or f.ids.ctx != null) return no("the tensor route hands the ids on the host");
     if (f.mode != .batched_rows) {
         if (f.slots.len > 1 or f.positions.len > 1) return no("several slots' rows only as a batched decode step");
@@ -365,7 +386,7 @@ fn runBatch(m: *Model, slots: []const u32, ids: []const u32, want: abi.Logits) !
         var states: [batch.max_states]*dsv41.State = undefined;
         for (slots[lo..hi], states[0 .. hi - lo]) |slot, *st| st.* = m.slots.get(slot).?;
         // A lone slot's step is the one-slot step.
-        const y = if (hi - lo == 1) try dsv41.extendLast(m.mdl, gpa, states[0], ids[lo..hi]) else try batch.step(m.mdl, gpa, states[0 .. hi - lo], ids[lo..hi]);
+        const y = if (hi - lo == 1) try dsv41.extendLast(m.mdl, gpa, states[0], ids[lo..hi], .{}) else try batch.step(m.mdl, gpa, states[0 .. hi - lo], ids[lo..hi]);
         try parts.append(gpa, try sc.keep(y));
         lo = hi;
     }
@@ -733,13 +754,15 @@ fn closeRounds(m: *Model, rounds: []const Round, accepted: []const u32, outs: []
 }
 
 /// The settings every cut of a prompt and of a batch follows from, checked at load: equal builds cut alike.
-const plan_word: u32 = @truncate(std.hash.Wyhash.hash(0, version ++ std.fmt.comptimePrint(" grouped-grid=2 prefix=2 chunk={d} step={d} greedy_group={d}", .{ dsv41.prompt_chunk, batch.max_states, round.max_slots })));
+const plan_word: u32 = @truncate(std.hash.Wyhash.hash(0, version ++ std.fmt.comptimePrint(" grouped-grid=2 prefix=2 images=1 chunk={d} step={d} greedy_group={d}", .{ dsv41.prompt_chunk, batch.max_states, round.max_slots })));
 
 /// A prompt's first forward, before anything is built: both ranks' rows, logits mode and ids gathered and compared. The
 /// host hands both ranks the same forward and nothing else tells a rank what the other runs, so a difference fails the
-/// forward by name instead of hanging a collective.
-fn checkRanksAgree(ids: []const u32, want: abi.Logits) !void {
-    const h = std.hash.Wyhash.hash(1, std.mem.sliceAsBytes(ids));
+/// forward by name instead of hanging a collective. `pics`: the keys of the step's picture rows.
+fn checkRanksAgree(ids: []const u32, pics: []const u64, want: abi.Logits) !void {
+    var chain: images.Chain = .{};
+    chain.add(pics);
+    const h = chain.mix(std.hash.Wyhash.hash(1, std.mem.sliceAsBytes(ids)));
     const words = [_]i32{ @intCast(ids.len), @backingInt(want), @bitCast(@as(u32, @truncate(h))), @bitCast(@as(u32, @truncate(h >> 32))) };
     var got: [2 * words.len]i32 = undefined;
     try gatherWords(&words, &got);
@@ -747,33 +770,37 @@ fn checkRanksAgree(ids: []const u32, want: abi.Logits) !void {
 }
 
 /// `run` under `f`'s ablation, which the slot's state takes first.
-fn runArmed(m: *Model, f: *const abi.Forward, slot: u32, ids: []const u32, pos: usize, progress: ?*u64) !A {
+fn runArmed(m: *Model, f: *const abi.Forward, slot: u32, ids: []const u32, pos: usize, progress: ?*u64, pics: images.Rows) !A {
     const st = m.at(slot, pos) orelse if (pos == 0) try m.start(slot) else return error.Dsv41TpPosition;
     try ablation.arm(m.mdl, st, f, 0);
-    return run(m, slot, ids, pos, f.logits, progress);
+    return run(m, slot, ids, pos, f.logits, progress, pics);
 }
 
 /// One slot's rows at `pos`. A fresh prompt runs as the server's own pair runs it: every id but the last in chunks, the last
-/// as a step of its own.
-fn run(m: *Model, slot: u32, ids: []const u32, pos: usize, want: abi.Logits, progress: ?*u64) !A {
+/// as a step of its own. `pics`: the rows of the ids' picture positions.
+fn run(m: *Model, slot: u32, ids: []const u32, pos: usize, want: abi.Logits, progress: ?*u64, pics: images.Rows) !A {
     const mdl = m.mdl;
     const st = m.at(slot, pos) orelse if (pos == 0) try m.start(slot) else return error.Dsv41TpPosition;
     const pending = st.prefix.prompt;
     if (pending.len != 0 and (pos >= pending.len or !std.mem.eql(u32, pending[pos..], ids)))
         return error.Dsv41TpPromptMismatch;
+    var sc = dsv41.Scope.init(gpa, m.s);
+    defer sc.deinit();
     var at: usize = 0;
+    var left = pics;
     if ((pos == 0 or pending.len != 0) and want != .all_rows) {
         try dsv41.armPrompt(mdl, st, if (pending.len != 0) pending else ids);
         const prefix = ids.len - 1;
         while (at < prefix) {
             const end = dsv41.chunkEnd(mdl, pos + at, pos + prefix) - pos;
-            try dsv41.extendPrompt(mdl, gpa, st, ids[at..end], ids.len - end);
+            const chunk, left = try left.split(&sc, if (left.keys.len > 0) mdl.imageRows(ids[at..end]) else 0);
+            try dsv41.extendPrompt(mdl, gpa, st, ids[at..end], ids.len - end, chunk);
             at = end;
             if (progress) |p| @atomicStore(u64, p, at, .monotonic);
         }
         try st.prefix.finish(m, m.s, st);
     } else if (pending.len != 0) st.prefix.deinit();
-    const logits = try (if (want == .all_rows) dsv41.extendAll(mdl, gpa, st, ids) else dsv41.extendLast(mdl, gpa, st, ids[at..]));
+    const logits = try (if (want == .all_rows) dsv41.extendAll(mdl, gpa, st, ids, left) else dsv41.extendLast(mdl, gpa, st, ids[at..], left));
     if (progress) |p| @atomicStore(u64, p, ids.len, .monotonic);
     return handOut(m, logits, want);
 }
@@ -1066,8 +1093,18 @@ const Driven = struct {
     pub const start = plugin_file.Model.start;
     pub const unload = plugin_file.unload;
     pub const dist = &plugin_file.dist;
-    pub const forward = run;
     pub const together = runBatch;
+    pub const agree = checkRanksAgree;
+    /// A text step.
+    pub fn forward(m: *plugin_file.Model, slot: u32, ids: []const u32, pos: usize, want: abi.Logits, progress: ?*u64) !A {
+        return run(m, slot, ids, pos, want, progress, .{});
+    }
+    /// A prompt step with `media` at its picture positions, the last row's logits.
+    pub fn seen(m: *plugin_file.Model, slot: u32, ids: []const u32, pos: usize, media_rows: A) !A {
+        var pics = try m.pictures(ids, media_rows);
+        defer pics.deinit(gpa);
+        return run(m, slot, ids, pos, .last_row, null, pics);
+    }
 };
 const plugin_file = @This();
 
@@ -1300,9 +1337,9 @@ test "dsv41_tp slots: what a batched step does not serve is refused by name, wit
 test "dsv41_tp: a prompt's first forward fails by name when the ranks hold different ids" {
     const ids = [_]u32{ 3, 1, 4, 1, 5 };
     dist = .{ .rank = 0, .world_size = 2, .all_sum = &noCollective, .all_gather = fakeGather(0) };
-    try checkRanksAgree(&ids, .last_row);
+    try checkRanksAgree(&ids, &.{}, .last_row);
     dist.all_gather = fakeGather(1);
-    try testing.expectError(error.Dsv41TpRanksDisagree, checkRanksAgree(&ids, .last_row));
+    try testing.expectError(error.Dsv41TpRanksDisagree, checkRanksAgree(&ids, &.{}, .last_row));
 }
 
 test {
@@ -1315,6 +1352,7 @@ test {
     _ = @import("src/deepseek_v41/decode/int8_head.zig");
     _ = @import("src/deepseek_v41/expert_vote.zig");
     _ = sampled;
+    _ = @import("src/deepseek_v41/vision.zig");
     _ = @import("src/deepseek_v41/engram_wide.zig");
     _ = @import("src/deepseek_v41/prompt/seq_split.zig");
     _ = @import("src/deepseek_v41/prompt/chunk_plan.zig");
@@ -1468,6 +1506,14 @@ test "dsv41_tp prefix: validate before replacing a live slot, advance a matching
     try testing.expect(h.begin_prompt(&m, 2, .of(&ids), .{}, 0, true).isOk());
     var incomplete: abi.Handle = snap;
     try testing.expect(h.snapshot(&m, 2, &incomplete).isOk() and incomplete == null);
+}
+
+test "dsv41_tp images: both ranks place a picture's rows on every prompt path, and as its rows would be text" {
+    try pair_test.pictures(Driven, fixture.v41ImageFiles, false);
+}
+
+test "dsv41_tp images: the same with Engram tables, resumed from a prefix and after another picture" {
+    try pair_test.pictures(Driven, fixture.v41EngramImageFiles, true);
 }
 
 test "dsv41_tp prefix: real Engram and DSpark ranks replay exact and extended boundaries" {
