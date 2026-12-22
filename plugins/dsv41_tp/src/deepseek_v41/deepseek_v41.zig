@@ -5319,9 +5319,9 @@ pub fn writeWindow(sc: *Scope, m: *const Dsv41Model, ls: *LState, kv: A, p0: usi
 }
 
 /// Complete all pairs in a verify in one launch. The pool kernel assigns each group its own
-/// threadgroup and copies any pending row unchanged. False leaves the row-wise path in charge.
-pub fn poolVerify(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, rows: *const FusedRows) !bool {
-    const proj = rows.comp orelse return false;
+/// threadgroup and copies any pending row unchanged. `proj`: the compressor's projection of the verify's rows. False
+/// leaves the row-wise path in charge.
+pub fn poolVerify(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, proj: A) !bool {
     const v = &st.verify.?;
     v.mark(li, 0, &st.layers[li]);
     if (!try compressFused(sc, m, st, li, proj, v.n0)) return false;
@@ -7415,6 +7415,88 @@ test "dsv41_tp solo verify: a pooled projection restores every pending prefix at
                     try t.expectEqual(want, val);
                 }
             }
+        }
+    };
+}
+
+test "dsv41_tp solo verify: a full round pools in one launch with each row's words, and its caches stay in place" {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const t = std.testing;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var sc = Scope.init(t.allocator, s);
+    defer sc.deinit();
+    const noise = struct {
+        fn of(c: *Scope, shape: []const c_int, dt: mlx.mlx_dtype, seed: u64) !A {
+            var key = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(key);
+            try mlx.check(mlx.mlx_random_key(&key, seed));
+            var o = mlx.mlx_array_new();
+            return c.res(mlx.mlx_random_normal(&o, shape.ptr, shape.len, dt, 0, 1, key, c.s), &o);
+        }
+        /// Where a cache's rows live: an append that copied them leaves another address.
+        fn place(r: *const Rows) usize {
+            return @intFromPtr(mlx.mlx_array_data_uint8(r.buf).?);
+        }
+    };
+    var m: Dsv41Model = undefined;
+    m.s = s;
+    m.act = .bfloat16;
+    m.cfg = .{ .head_dim = 512, .dsv4_index_head_dim = 128, .rms_norm_eps = 1e-6 };
+    m.dec = .{ .idx_score = try dkern.idx_score.build() };
+    defer m.dec.idx_score.?.deinit();
+    const n = RING_SLACK;
+    const periods = try sc.add(try sc.arange(0, 32), try sc.f(1));
+    m.rope_yarn = .{ .fwd = try sc.astype(periods, .float32), .inv = none };
+    for ([_]usize{ 1, 2 }) |ratio| for ([_]usize{ 6000, 6001 }) |p0| {
+        var ly: Layer = undefined;
+        ly.ratio = @intCast(ratio);
+        ly.comp = .{ .wkv = .{ .w = none }, .norm = try noise.of(&sc, &.{512}, .bfloat16, 1) };
+        ly.idx = .{ .wq_b = .{ .w = none }, .weights_proj = .{ .w = none }, .wk = .{ .w = try noise.of(&sc, &.{ 128, 512 }, .bfloat16, 2) }, .k_norm = try noise.of(&sc, &.{128}, .bfloat16, 3) };
+        m.layers = @as(*[1]Layer, &ly);
+        const proj = if (ratio == 2) try noise.of(&sc, &.{ n, 1024 }, .float32, 4) else try noise.of(&sc, &.{ n, 512 }, .bfloat16, 4);
+        var got: [2][2]A = undefined;
+        for (&got, [_]bool{ true, false }) |*g, whole| {
+            var layers = [_]LState{.{ .win = try Ring.init(4, 1, .bfloat16, s) }};
+            const ls = &layers[0];
+            defer ls.deinit();
+            var st: State = .{ .gpa = t.allocator, .layers = &layers };
+            ls.comp = .{ .width = 512, .dtype = .bfloat16 };
+            ls.idx_k = .{ .width = 128, .dtype = .bfloat16 };
+            // The second append grows the caches by a quarter: room for the round.
+            for ([_]usize{ p0 / ratio - 1, 1 }, 5..) |rows, seed| {
+                try ls.comp.?.append(try noise.of(&sc, &.{ ci(rows), 512 }, .bfloat16, seed), s);
+                try ls.idx_k.?.append(try noise.of(&sc, &.{ ci(rows), 128 }, .bfloat16, seed), s);
+            }
+            if (p0 % ratio == 1) {
+                hold(&ls.pend_kv, try noise.of(&sc, &.{ 1, 512 }, .float32, 7));
+                hold(&ls.pend_gate, try noise.of(&sc, &.{ 1, 512 }, .float32, 8));
+            }
+            try evalAll(&.{ ls.comp.?.buf, ls.idx_k.?.buf });
+            try mlx.check(mlx.mlx_synchronize(s)); // a running command buffer holds what it wrote
+            const before = [_]usize{ noise.place(&ls.comp.?), noise.place(&ls.idx_k.?) };
+            var round = Scope.init(t.allocator, s);
+            defer round.deinit();
+            if (whole) {
+                st.verify = .{ .n0 = p0, .rows = n, .pend = try t.allocator.alloc(A, 2 * n) };
+                @memset(st.verify.?.pend, none);
+                defer st.verify.?.deinit(t.allocator);
+                try t.expect(try poolVerify(&round, &m, &st, 0, proj));
+                try evalAll(&.{ ls.comp.?.buf, ls.idx_k.?.buf });
+                try t.expectEqual(before, [_]usize{ noise.place(&ls.comp.?), noise.place(&ls.idx_k.?) });
+            } else for (0..n) |k| try t.expect(try compressFused(&round, &m, &st, 0, try round.slice(proj, 0, k, k + 1), p0 + k));
+            const end = (p0 + n) / ratio;
+            try t.expectEqual([_]usize{ end, end }, [_]usize{ ls.comp.?.used, ls.idx_k.?.used });
+            for (g, [_]*Rows{ &ls.comp.?, &ls.idx_k.? }) |*o, r| o.* = try sc.keep(try r.view(end, s));
+            try evalAll(g);
+        }
+        for (got[0], got[1]) |a, b| {
+            var eq = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(eq);
+            try mlx.check(mlx.mlx_array_equal(&eq, a, b, false, s));
+            var same = false;
+            try mlx.check(mlx.mlx_array_item_bool(&same, eq));
+            try t.expect(same);
         }
     };
 }

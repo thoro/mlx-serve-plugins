@@ -1035,27 +1035,27 @@ fn fusedAttention(sc: *Scope, m: *Model, b: *Step, li: usize, x: A, sa: *Split) 
     }
     const first = b.states[0];
     const fresh = if (solo) |run_rows| try dsv41.writeWindow(sc, m, &first.layers[li], run_rows.kv, b.at[0]) else null;
-    var pooled = if (solo) |*run_rows| try dsv41.poolVerify(sc, m, first, li, run_rows) else false;
+    var pooled = if (solo) |run_rows| (if (run_rows.comp) |comp| try dsv41.poolVerify(sc, m, first, li, comp) else false) else false;
+    // A solo verify in several launches still moves its state once. Row by row, each append copied the request's whole
+    // key and row caches, since the picks of the row before it still read them.
+    const blocks = grouped or (b.slots == 1 and N > 1 and solo == null);
     var reads: [max_rows]dsv41.FusedReads = undefined;
     for (b.states, rows[0..N], reads[0..N], 0..) |st, *rw, *rd, k| {
         var sh = b.shared(k);
-        if (grouped and (k == 0 or st != b.states[k - 1])) {
+        if (blocks and (k == 0 or st != b.states[k - 1])) {
             const count = if (st.verify) |v| v.rows else 1;
             pooled = false;
+            // All positions of a slot are consecutive and the grouped
+            // read is clipped to each token's own visible key count.
             if (joined) |block| {
-                // All positions of a slot are consecutive and the grouped
-                // read is clipped to each token's own visible key count.
-                const kv = try sc.slice(block.kv, 0, k, k + count);
-                try st.layers[li].win.write(kv, b.at[k], sc.s);
-                if (count > 1) if (block.comp) |comp| {
-                    var mine = block;
-                    mine.comp = try sc.slice(comp, 0, k, k + count);
-                    pooled = try dsv41.poolVerify(sc, m, st, li, &mine);
-                };
+                try st.layers[li].win.write(try sc.slice(block.kv, 0, k, k + count), b.at[k], sc.s);
             } else try writeWindow(sc, &st.layers[li].win, b.at[k], rows[k..][0..count]);
+            if (count > 1) if (try compBlock(sc, joined, rows[k..][0..count], k)) |comp| {
+                pooled = try dsv41.poolVerify(sc, m, st, li, comp);
+            };
         }
         if (!pooled) b.enter(li, k);
-        rd.* = if (grouped or solo != null) try dsv41.fusedPicks(sc, m, st, li, rw, b.at[k], 1, &sh, pooled) else try dsv41.fusedReads(sc, m, st, li, rw, b.at[k], &sh);
+        rd.* = if (blocks or solo != null) try dsv41.fusedPicks(sc, m, st, li, rw, b.at[k], 1, &sh, pooled) else try dsv41.fusedReads(sc, m, st, li, rw, b.at[k], &sh);
         b.keep(k, &sh);
     }
     try b.lapStates(li);
@@ -1068,6 +1068,14 @@ fn fusedAttention(sc: *Scope, m: *Model, b: *Step, li: usize, x: A, sa: *Split) 
         y.* = try dsv41.fusedAttnOut(sc, m, st, li, &rows[k], b.at[k], reads[k]);
     }
     return try sc.concat(ys[0..N], 0);
+}
+
+/// The compressor's rows of one slot, `rows` from row `k` of the step: cut from the joined projection, else joined.
+fn compBlock(sc: *Scope, joined: ?dsv41.FusedRows, rows: []const dsv41.FusedRows, k: usize) !?A {
+    if (joined) |block| return if (block.comp) |comp| try sc.slice(comp, 0, k, k + rows.len) else null;
+    var comps: [verify_rows]A = undefined;
+    for (rows, comps[0..rows.len]) |rw, *c| c.* = rw.comp orelse return null;
+    return try sc.concat(comps[0..rows.len], 0);
 }
 
 /// A ring has a full verify block of slack. Even after the last write the first query
