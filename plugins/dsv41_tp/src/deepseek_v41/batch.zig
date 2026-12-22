@@ -98,6 +98,8 @@ pub const Group = struct {
     proj: bool = false,
     /// The output head in int8 (int8_head.zig).
     int8: bool = false,
+    /// The next drafts, submitted when a greedy round closes.
+    ahead: bool = false,
     /// The most requests a round groups.
     slots: usize = round.default_slots,
     overlap: Overlap = .none,
@@ -124,6 +126,7 @@ pub const Group = struct {
         if (g.nax) g.draft = .parse(if (std.c.getenv("DSV41TP_DRAFT_EXPERTS")) |s| std.mem.span(s) else null);
         g.proj = if (std.c.getenv("DSV41TP_WIDE_PROJ")) |s| std.mem.eql(u8, std.mem.span(s), "1") else false;
         g.int8 = if (std.c.getenv("DSV41TP_INT8_HEAD")) |s| std.mem.eql(u8, std.mem.span(s), "1") else false;
+        g.ahead = if (std.c.getenv("DSV41TP_DRAFT_AHEAD")) |s| std.mem.eql(u8, std.mem.span(s), "1") else false;
         g.splits = dkern.attn.mostSplits(if (std.c.getenv("DSV41TP_ATTN_SPLITS")) |s| std.mem.span(s) else null);
         return g;
     }
@@ -141,7 +144,7 @@ test "group settings: no row limit, vote or wider group without the matrix-unit 
     try std.testing.expectEqual(Group{ .engram = true }, Group.parse(null, "80", "3", "1", null));
     try std.testing.expectEqual(Group{ .nax = true, .rows = 80, .vote = .{ .best = 3 } }, Group.parse("1", "80", "3", null, null));
     try std.testing.expectEqual(Group{ .nax = true, .rows = 128, .slots = 64 }, Group.parse("1", "128", null, null, "64"));
-    const all = [_]Group{ .{}, .{ .int8 = true }, .{ .engram = true }, .parse("1", null, null, null, null), .parse("1", "80", null, null, null), .parse("1", "128", null, null, null), .parse("1", "80", "2", null, null), .parse("1", "80", "3", null, null), .parse("1", "128", "5", null, null), .parse("1", "80", "3", "1", null), .parse("1", "128", null, null, "32"), .parse("1", "128", null, null, "64"), .parse("1", "128", "5", "1", "64"), .parse("1", "128", "3,2", "1", "32"), .parse("1", "128", "3,2", "1", "64"), .parse("1", "128", "3,1", "1", "64"), .parse("1", "128", "3", "1", "64"), .parse("1", "128", "5,5", "1", "64"), .{ .overlap = .attention }, .{ .overlap = .experts }, .{ .splits = 5 }, .{ .proj = true }, .{ .draft = .{ .on = true } }, .{ .draft = .{ .on = true, .rule = .{ .best = 2, .alone = 2 } } }, .{ .draft = .{ .on = true, .rule = .{ .best = 1, .alone = 2 } } }, .parse("1", "128", "3,2,65", "1", "32"), .parse("1", "128", "3,2,66", "1", "32") };
+    const all = [_]Group{ .{}, .{ .int8 = true }, .{ .ahead = true }, .{ .engram = true }, .parse("1", null, null, null, null), .parse("1", "80", null, null, null), .parse("1", "128", null, null, null), .parse("1", "80", "2", null, null), .parse("1", "80", "3", null, null), .parse("1", "128", "5", null, null), .parse("1", "80", "3", "1", null), .parse("1", "128", null, null, "32"), .parse("1", "128", null, null, "64"), .parse("1", "128", "5", "1", "64"), .parse("1", "128", "3,2", "1", "32"), .parse("1", "128", "3,2", "1", "64"), .parse("1", "128", "3,1", "1", "64"), .parse("1", "128", "3", "1", "64"), .parse("1", "128", "5,5", "1", "64"), .{ .overlap = .attention }, .{ .overlap = .experts }, .{ .splits = 5 }, .{ .proj = true }, .{ .draft = .{ .on = true } }, .{ .draft = .{ .on = true, .rule = .{ .best = 2, .alone = 2 } } }, .{ .draft = .{ .on = true, .rule = .{ .best = 1, .alone = 2 } } }, .parse("1", "128", "3,2,65", "1", "32"), .parse("1", "128", "3,2,66", "1", "32") };
     for (all, 0..) |a, i| for (all[0..i]) |b| try std.testing.expect(a.word() != b.word());
     for ([_]?[]const u8{ null, "", "0", "3", "12", "true" }) |v| try std.testing.expectEqual(Overlap.none, Overlap.parse(v));
     try std.testing.expectEqual(Overlap.attention, Overlap.parse("1"));
@@ -205,6 +208,8 @@ pub const Kernels = struct {
     draft_act: ?@import("draft_act.zig").Activation = null,
     markov: ?@import("markov.zig").Kernels = null,
     overlap_engram: Overlap = .none,
+    /// A greedy round's close submits the next drafts, so they run while the host hands out tokens and plans.
+    draft_ahead: bool = false,
     splits: usize = dkern.attn.MAX_SPLITS,
     // Optional CPU timestamps for the private two-rank comparison. No extra GPU fences.
     audit: bool = false,
@@ -297,6 +302,8 @@ pub const Kernels = struct {
                 log.info("[dsv41_tp] DSV41TP_DRAFT_EXPERTS=1 matrix-unit experts in drafts of 33 to 160 rows, best={d} alone={d}{s}\n", .{ r.best, r.alone, if (group.draft.rule == null) " at most, as the trunk" else "" });
             }
             k.overlap_engram = group.overlap;
+            k.draft_ahead = group.ahead and m.dspark != null;
+            if (group.ahead) log.info("[dsv41_tp] DSV41TP_DRAFT_AHEAD=1 submits the next drafts when a greedy round closes {s}\n", .{if (k.draft_ahead) "on" else "off"});
             k.splits = group.splits;
             if (group.splits < dkern.attn.MAX_SPLITS) log.info("[dsv41_tp] DSV41TP_ATTN_SPLITS={d} cuts a row's attention into at most that many parts from 33 rows, where its keys fit\n", .{group.splits});
             switch (group.overlap) {

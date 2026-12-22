@@ -61,6 +61,7 @@ const Model = struct {
     /// Split verifies awaiting rank zero's counts, in the order it sent them. A solo verify uses entry zero.
     open: [round.max_slots]Round = undefined,
     n_open: usize = 0,
+    ahead: Ahead = .{},
 
     /// A replacement verify or a release abandons the whole outstanding group. No row was committed.
     fn discard(m: *Model) void {
@@ -90,6 +91,26 @@ const Model = struct {
         if (e.value.verify != null) m.discard();
         e.value.deinit();
         gpa.destroy(e.value);
+    }
+};
+
+/// Drafts submitted before their round (`DSV41TP_DRAFT_AHEAD`). Both ranks hold the same ones and take the same: all of it
+/// comes from the round both just closed and the plan both got. A draft for a context that has changed only fails to verify.
+const Ahead = struct {
+    lanes: [round.max_slots]struct { slot: u32, pos: usize, first: u32 } = undefined,
+    n: usize = 0,
+    width: usize = 0,
+    picked: A = .{ .ctx = null },
+
+    fn place(a: *const Ahead, slot: u32, pos: usize, first: u32, width: usize) ?usize {
+        if (width != a.width) return null;
+        for (a.lanes[0..a.n], 0..) |l, i| if (l.slot == slot and l.pos == pos and l.first == first) return i;
+        return null;
+    }
+
+    pub fn clear(a: *Ahead) void {
+        dsv41.hold(&a.picked, .{ .ctx = null });
+        a.n = 0;
     }
 };
 
@@ -250,6 +271,7 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream, rank: u32) !*Model {
 
 fn unload(mp: *anyopaque) callconv(.c) void {
     const m: *Model = @ptrCast(@alignCast(mp));
+    m.ahead.clear();
     var it = m.slots.valueIterator();
     while (it.next()) |st| {
         st.*.deinit();
@@ -408,8 +430,13 @@ fn beginTrace(t: *trace.Trace, slots: usize) void {
 fn openRounds(m: *Model, fs: []const abi.Forward, rounds: []Round, results: []A, greedy_mask: ?A) !void {
     var states: [round.max_slots]*dsv41.State = undefined;
     var first: [round.max_slots]u32 = undefined;
-    var drafts: [round.max_slots]*round.Block = undefined;
+    var drafts: [round.max_slots]?*round.Block = undefined;
+    var ready: [round.max_slots]?*round.Block = @splat(null);
     var count: usize = 0;
+    const limit = m.mdl.batch.round_rows;
+    const staged = m.mdl.dspark.?.block;
+    const width = round.stageWidth(staged, fs.len, round.stageRows(limit, dsv41.tp_moe_cap));
+    var early: usize = 0;
     for (fs, rounds) |*f, *r| {
         const slot = f.slots.slice()[0];
         const st = m.at(slot, f.positions.slice()[0]).?;
@@ -420,16 +447,20 @@ fn openRounds(m: *Model, fs: []const abi.Forward, rounds: []Round, results: []A,
             @memcpy(r.block.ids[0..r.block.n], f.draft_ids.slice()[0..r.block.n]);
         } else if (f.accept_cap > 0 and st.ds.len == m.mdl.dspark.?.stages.len) {
             r.drafted = true;
+            if (m.ahead.place(slot, st.n, r.ids[0], width)) |i| {
+                ready[i] = &r.block;
+                early += 1;
+                continue;
+            }
             states[count] = st;
             first[count] = r.ids[0];
             drafts[count] = &r.block;
             count += 1;
         }
     }
-    const limit = m.mdl.batch.round_rows;
-    const staged = m.mdl.dspark.?.block;
-    const width = round.stageWidth(staged, fs.len, round.stageRows(limit, dsv41.tp_moe_cap));
-    const timer = if (m.mdl.batch.trace) |*t| t.round.beginDraft(count, width, trace.now()) else null;
+    const timer = if (m.mdl.batch.trace) |*t| t.round.beginDraft(early + count, width, trace.now()) else null;
+    if (early > 0) try dspark.read(m.mdl, m.ahead.picked, ready[0..m.ahead.n], width);
+    m.ahead.clear();
     try dspark.draft(m.mdl, gpa, states[0..count], first[0..count], drafts[0..count], width, timer);
     if (m.mdl.batch.trace) |*t| t.round.endDraft(trace.now());
     var blocks: [round.max_slots]batch.Block = undefined;
@@ -461,7 +492,7 @@ fn openRounds(m: *Model, fs: []const abi.Forward, rounds: []Round, results: []A,
         block.* = .{ .st = r.st, .ids = r.ids[0 .. 1 + r.block.n] };
     }
     try batch.verify(m.mdl, gpa, blocks[0..fs.len], results, greedy_mask);
-    if (m.mdl.batch.audit and count > 0) {
+    if (m.mdl.batch.audit and early + count > 0) {
         const k = &m.mdl.batch;
         // The log runs after verify submission and before closeRound updates calibration.
         var buf: [160]u8 = undefined;
@@ -511,6 +542,7 @@ fn finishTrace(t: *trace.Trace, rounds: []const Round, accepted: []const u32) !v
 /// A pass broke off with some layers advanced. Drop every participating state.
 fn roundLost(m: *Model, rounds: []const Round, e: anyerror) Verdict {
     m.n_open = 0;
+    m.ahead.clear();
     for (rounds) |*r| m.drop(r.slot);
     std.log.err("dsv41_tp: the draft round failed: {t}", .{e});
     return Verdict.named(.failed, @errorName(e));
@@ -587,6 +619,28 @@ fn stepRounds(m: *Model, fs: []const abi.Forward, outs: []abi.ForwardOut) !void 
     if (@import("builtin").is_test and fs.len == 1) Driven.last_block = rounds[0].block;
     if (m.mdl.batch.trace) |*t| t.round.verify.lap(.accept, trace.now());
     try closeRounds(m, rounds, accepted[0..fs.len], outs);
+    if (m.mdl.batch.draft_ahead) try draftAhead(m, fs, rounds, outs);
+}
+
+/// Submits the drafts the next round needs if every request goes on. One whose next token ends it is left out, and so is a
+/// solo request the host copied for: it mostly copies again.
+fn draftAhead(m: *Model, fs: []const abi.Forward, rounds: []const Round, outs: []const abi.ForwardOut) !void {
+    if (rounds.len == 1 and !rounds[0].drafted) return;
+    const d = &m.mdl.dspark.?;
+    const a = &m.ahead;
+    var states: [round.max_slots]*dsv41.State = undefined;
+    var first: [round.max_slots]u32 = undefined;
+    for (fs, rounds, outs) |*f, *r, *out| {
+        const next = out.round.next_token;
+        if (r.st.ds.len != d.stages.len or std.mem.indexOfScalar(u32, f.stop_ids.slice(), next) != null) continue;
+        states[a.n] = r.st;
+        first[a.n] = next;
+        a.lanes[a.n] = .{ .slot = r.slot, .pos = r.st.n, .first = next };
+        a.n += 1;
+    }
+    if (a.n == 0) return;
+    a.width = round.stageWidth(d.block, a.n, round.stageRows(m.mdl.batch.round_rows, dsv41.tp_moe_cap));
+    a.picked = try dspark.submit(m.mdl, gpa, states[0..a.n], first[0..a.n], a.width);
 }
 
 /// Solo sampling uses the same split round. The drafts are point masses, so the host needs no draft_probs.

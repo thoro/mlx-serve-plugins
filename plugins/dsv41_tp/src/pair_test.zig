@@ -255,11 +255,16 @@ pub fn drafts(comptime P: type, comptime pack: anytype) !void {
         plain: [2][steps]u32 = undefined,
         /// The plain request's state with its first t tokens committed, and the drafting one's after each round.
         states: [2][steps]u64 = undefined,
-        left: [2][3]u64 = undefined,
-        rounds: [2][3]abi.Round = undefined,
+        left: [2][5]u64 = undefined,
+        rounds: [2][5]abi.Round = undefined,
+        /// Each close submits the next drafts. The third round's are the fourth's; a copied round has none after it.
+        ahead: bool = false,
 
         fn run(p: *@This(), r: usize, m: *P.Model) !void {
             const n: u32 = p.prompt.len;
+            m.ahead.clear();
+            m.mdl.batch.draft_ahead = p.ahead;
+            defer m.mdl.batch.draft_ahead = false;
             const mine = &p.plain[r];
             mine[0] = try pick(try P.forward(m, 1, &p.prompt, 0, .last_row, null));
             p.states[r][0] = try digest(m.mdl, m.slots.get(1).?);
@@ -281,6 +286,7 @@ pub fn drafts(comptime P: type, comptime pack: anytype) !void {
                     return error.Round;
                 }
                 o.* = out.round;
+                try testing.expectEqual(@as(usize, if (p.ahead and k != 1) 1 else 0), m.ahead.n);
                 p.left[r][k] = try digest(m.mdl, m.slots.get(2).?);
                 t1 = o.next_token;
                 pos = @intCast(o.position);
@@ -310,6 +316,10 @@ pub fn drafts(comptime P: type, comptime pack: anytype) !void {
         if (t < p.plain[0].len) for (p.states, p.left) |plain, left| try testing.expectEqual(plain[t], left[k]);
         std.debug.print("PAIR DRAFTS {d} of {d} kept\n", .{ a.accepted, a.rows - 1 });
     }
+    var early: Program = .{ .prompt = p.prompt, .ahead = true };
+    try pair.settle(&early);
+    try testing.expectEqualDeep(p.rounds, early.rounds);
+    try testing.expectEqual(p.left, early.left);
 }
 
 /// A CPU pair with identity embeddings and trunk heads. The Markov head strongly prefers
@@ -483,6 +493,7 @@ pub fn cpuGroups(comptime P: type) !void {
     const mask = try sc.keep(mlx.mlx_array_new_data(&blocked, &.{8}, 1, .bool_));
     try greedyGroups(P, &pair, mask);
     try groupEdges(P, &models[0], mask);
+    try aheadRounds(P, &pair, mask);
     try checkPrefixes(P, &pair);
 }
 
@@ -588,6 +599,82 @@ fn greedyGroups(comptime P: type, pair: *Pair(P), mask: A) !void {
             try testing.expectEqualSlices(c_int, &.{ rows, 2 }, mlx.getShape(parts.items[3]));
         }
     };
+}
+
+/// Five rounds of a group that changes: one leaves, one joins, one is copied for, one ends. With the next drafts submitted at
+/// each close the rounds stay the same, and only a slot nothing was submitted for is drafted inside its round.
+fn aheadRounds(comptime P: type, pair: *Pair(P), mask: A) !void {
+    const Program = struct {
+        const Round = struct { slots: []const u32, copied: ?u32 = null };
+        const plan = [_]Round{
+            .{ .slots = &.{ 200, 201, 202, 203 } },
+            .{ .slots = &.{ 200, 201, 202, 203 } },
+            .{ .slots = &.{ 203, 200, 204, 202 } },
+            .{ .slots = &.{ 200, 202, 203, 204 }, .copied = 202 },
+            .{ .slots = &.{202} },
+        };
+        mask: abi.Array,
+        ahead: bool,
+        rounds: [2][plan.len][4]abi.Round = @splat(@splat(@splat(.{}))),
+        /// How many slots each draft launch of a rank took, in order; 0: a trunk exchange.
+        launches: [2]std.ArrayList(u32) = @splat(.empty),
+
+        fn run(p: *@This(), rank: usize, m: *P.Model) !void {
+            m.ahead.clear();
+            m.mdl.batch.draft_ahead = p.ahead;
+            defer {
+                m.mdl.batch.draft_ahead = false;
+                m.ahead.clear();
+            }
+            var next: [5]u32 = .{ 0, 1, 2, 4, 5 };
+            var at: [5]u32 = @splat(1);
+            for (0..5) |i| {
+                const st = try P.start(m, @intCast(200 + i));
+                st.n = 1;
+                try st.hist.append(st.gpa, 7);
+            }
+            for (plan, 0..) |r, k| {
+                var fs: [4]abi.Forward = undefined;
+                var outs: [4]abi.ForwardOut = @splat(.{});
+                for (r.slots, fs[0..r.slots.len]) |*slot, *f| f.* = .{
+                    .mode = if (r.slots.len == 1) .decode else .verify,
+                    .rows = 1,
+                    .tokens = .of(next[slot.* - 200 ..][0..1]),
+                    .slots = .of(slot[0..1]),
+                    .positions = .of(at[slot.* - 200 ..][0..1]),
+                    .accept_cap = 5,
+                    .draft_ids = if (r.copied == slot.*) .of(&.{ 6, 6 }) else .{},
+                    // The mask makes 3 every slot's next token: with it as a stop id the slot ends here.
+                    .stop_ids = if (k == 3 and slot.* != 202) .of(&.{3}) else .{},
+                    .suppress_mask = p.mask,
+                    .settles_round = true,
+                };
+                const v = if (r.slots.len == 1) P.drafter.step(m, &fs[0], &outs[0]) else P.drafter.step_group.?(m, &fs, &outs, @intCast(r.slots.len));
+                try testing.expect(v.isOk());
+                for (r.slots, outs[0..r.slots.len], 0..) |slot, o, i| {
+                    p.rounds[rank][k][i] = o.round;
+                    next[slot - 200] = o.round.next_token;
+                    at[slot - 200] = @intCast(o.round.position);
+                }
+            }
+            p.launches[rank].clearRetainingCapacity();
+            for (Group.parts[rank].items) |x| {
+                const sh = mlx.getShape(x);
+                try p.launches[rank].append(testing.allocator, if (sh[1] == 3) @intCast(sh[0]) else 0);
+            }
+        }
+    };
+    var runs = [_]Program{ .{ .mask = .{ .ctx = mask.ctx }, .ahead = false }, .{ .mask = .{ .ctx = mask.ctx }, .ahead = true } };
+    defer for (&runs) |*p| for (&p.launches) |*l| l.deinit(testing.allocator);
+    for (&runs) |*p| {
+        try pair.settle(p);
+        try testing.expectEqualDeep(p.rounds[0], p.rounds[1]);
+        try testing.expectEqualSlices(u32, p.launches[0].items, p.launches[1].items);
+    }
+    try testing.expectEqualDeep(runs[0].rounds, runs[1].rounds);
+    // Three gathers a launch, one a trunk pass.
+    try testing.expectEqualSlices(u32, &.{ 4, 4, 4, 0, 4, 4, 4, 0, 4, 4, 4, 0, 3, 3, 3, 0, 1, 1, 1, 0 }, runs[0].launches[0].items);
+    try testing.expectEqualSlices(u32, &.{ 4, 4, 4, 0, 4, 4, 4, 0, 4, 4, 4, 1, 1, 1, 0, 4, 4, 4, 0, 1, 1, 1, 0, 1, 1, 1 }, runs[1].launches[0].items);
 }
 
 fn freeLogits(outs: []const abi.ForwardOut) void {

@@ -207,12 +207,26 @@ pub fn commitGroup(m: *Model, gpa: std.mem.Allocator, states: []const *State, ac
 
 /// Draft the slots that need the stages together. A copied block or a one-token verify never enters
 /// this batch. The stages share projections and sums, the Markov chains share one gather per position.
-pub fn draft(m: *Model, gpa: std.mem.Allocator, states: []const *State, first: []const u32, blocks: []const *round.Block, B: usize, timer: ?*trace.Timer) !void {
+pub fn draft(m: *Model, gpa: std.mem.Allocator, states: []const *State, first: []const u32, blocks: []const ?*round.Block, B: usize, timer: ?*trace.Timer) !void {
+    if (states.len == 0) return;
+    const picked = try propose(m, gpa, states, first, B, timer);
+    defer _ = mlx.mlx_array_free(picked);
+    try read(m, picked, blocks, B);
+}
+
+/// `draft` submitted and not waited for: `read` takes the words. The caller frees them.
+pub fn submit(m: *Model, gpa: std.mem.Allocator, states: []const *State, first: []const u32, B: usize) !A {
+    const picked = try propose(m, gpa, states, first, B, null);
+    errdefer _ = mlx.mlx_array_free(picked);
+    try dsv41.asyncEvalAll(&.{picked});
+    return picked;
+}
+
+fn propose(m: *Model, gpa: std.mem.Allocator, states: []const *State, first: []const u32, B: usize, timer: ?*trace.Timer) !A {
     const d = &m.dspark.?;
     const c = &m.cfg;
     std.debug.assert(B > 0 and B <= d.block);
     const N = states.len;
-    if (N == 0) return;
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
     var ids: [round.max_slots * round.max_drafts]i32 = @splat(@intCast(c.dsv4_dspark_noise_token_id));
@@ -228,11 +242,16 @@ pub fn draft(m: *Model, gpa: std.mem.Allocator, states: []const *State, first: [
         x = try stage(&sc, m, ly, states, si, x, &pre, timer);
         try dsv41.asyncEvalAll(&.{ x, pre });
     }
-    const picked = try pickIds(&sc, m, try dsv41.hcCollapse(&sc, x, pre), try sc.ints(@ptrCast(first), &.{ci(N)}));
+    return sc.out(try pickIds(&sc, m, try dsv41.hcCollapse(&sc, x, pre), try sc.ints(@ptrCast(first), &.{ci(N)})));
+}
+
+/// Waits for a group's words. `blocks` has an entry for each of its slots, null where the block is no longer wanted.
+pub fn read(m: *Model, picked: A, blocks: []const ?*round.Block, B: usize) !void {
     try dsv41.evalAll(&.{picked});
     if (m.batch.audit) m.batch.winner_us = trace.now();
-    const rows = (mlx.mlx_array_data_float32(picked) orelse return error.NoData)[0 .. 2 * N * B];
-    for (blocks, 0..) |out, i| {
+    const rows = (mlx.mlx_array_data_float32(picked) orelse return error.NoData)[0 .. 2 * blocks.len * B];
+    for (blocks, 0..) |want, i| {
+        const out = want orelse continue;
         out.* = .{ .n = @intCast(B) };
         for (out.ids[0..B], out.sure[0..B], i * B..) |*id, *sure, k| {
             id.* = @intFromFloat(rows[2 * k]);
