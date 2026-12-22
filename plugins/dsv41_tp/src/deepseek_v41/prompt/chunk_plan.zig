@@ -14,10 +14,10 @@ pub fn position(rows: usize, n: usize, i: usize) usize {
     return (2 * i + 1) * rows / (2 * n);
 }
 
-/// Whether a chunk whose sample found `cached` of `sampled` Engram rows in the page cache runs whole: at 7/8 of them.
-/// A repeated text finds all of them and a first-seen one about half (the n-grams other prompts share).
+/// Whether a chunk whose sample found `cached` of `sampled` Engram rows in the page cache runs whole: at 5/8 of them.
+/// Whole was the faster way down to there; with fewer rows in memory it is unmeasured, and the lead hides the drive.
 pub fn warm(cached: usize, sampled: usize) bool {
-    return sampled > 0 and cached * 8 >= sampled * 7;
+    return sampled > 0 and cached * 8 >= sampled * 5;
 }
 
 /// Added expert rows. The last `tail` rows of half B keep their original call width.
@@ -73,6 +73,11 @@ const ReleaseShape = struct {
         return seq_split.Rows.init(@min(at, s.rows - at), s.span, 0).width >= 1707;
     }
 };
+
+test "dsv41 plan: a chunk runs whole from 5/8 of its sampled rows in memory" {
+    try std.testing.expect(warm(320, 512) and warm(512, 512));
+    try std.testing.expect(!warm(319, 512) and !warm(0, 0));
+}
 
 test "dsv41 plan: the cut minimizes padded expert rows" {
     // Chunk rows, retained expert rows, cut, padding.
