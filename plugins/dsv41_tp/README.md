@@ -95,6 +95,7 @@ and the load is refused unless both ranks have the same values.
 | `DSV41TP_EXPERT_VOTE=3,2` | **lossy.** The same up to 96 rows. From 97 rows each row keeps only its 2 strongest experts, and a weaker pick that only two rows share moves too. `3,2,65` starts that at 65 rows. |
 | `DSV41TP_ATTN_SPLITS=5` | rounding. From 33 rows a grouped round cuts each row's attention into at most 5 parts, or as many as its keys need, where a single request takes up to 8. |
 | `DSV41TP_ENGRAM_WIDE=1` | runs the two Engram projections of 33 and more rows on the matrix units. Rounding differs. `zig build engram-bench` compares both paths. |
+| `DSV41TP_WIDE_PROJ=1` | from 33 rows, runs the attention output projections on kernels that feed the FP8 codes to the matrix units (macOS 27 and later), and the index layers' products over all rows at once. Rounding differs. `zig build wide-proj-bench` compares both paths. |
 | `DSV41TP_GROUP_SLOTS=32` | groups up to that many requests a round, 16 to 64, at most half of `DSV41TP_ROUND_ROWS`. Needs `DSV41TP_MOE_NAX`, and a server that carries groups above 16 to the second Mac. |
 
 Use `zig build moe-bench -Doptimize=ReleaseFast -Dmlx-lib=<MLX lib directory>`

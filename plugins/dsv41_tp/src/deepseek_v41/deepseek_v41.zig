@@ -4049,7 +4049,12 @@ pub fn attnOutRoped(sc: *Scope, m: *Dsv41Model, ly: *const Layer, r: A) !A {
     const L = dim(r, 0);
     // Under the tensor split a rank holds whole groups.
     const og = dim(ly.wo_a.w, 0);
-    return ly.wo_b.apply(sc, try attnOutA(sc, m, ly, try sc.transpose(try sc.reshape(r, &.{ ci(L), ci(og), -1 }), &.{ 1, 0, 2 }), null)); // [og, L, in]
+    const heads = try sc.transpose(try sc.reshape(r, &.{ ci(L), ci(og), -1 }), &.{ 1, 0, 2 }); // [og, L, in]
+    if (m.batch.wide_proj) |k| if (try k.apply(sc, &ly.wo_a, heads)) |y| {
+        const oa = try sc.astype(try regroupRows(sc, &.{y}, false), m.act);
+        return try k.apply(sc, &ly.wo_b, oa) orelse ly.wo_b.apply(sc, oa);
+    };
+    return ly.wo_b.apply(sc, try attnOutA(sc, m, ly, heads, null));
 }
 
 /// The grouped `wo_a` of heads already grouped and inverse-roped `[og, L, in]`: `[L, og * o_lora]` in `m.act`.

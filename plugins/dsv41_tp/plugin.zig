@@ -1021,6 +1021,14 @@ test "m9 routed activation microbenchmark" {
     try @import("src/deepseek_v41/decode/moe_fp4.zig").microBenchmark();
 }
 
+test "wide proj microbenchmark" {
+    const flag = std.c.getenv("DSV41TP_WIDE_PROJ_BENCH") orelse return error.SkipZigTest;
+    if (!std.mem.eql(u8, std.mem.span(flag), "1")) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.virtualGpu()) return error.NeedsMetal;
+    try @import("src/deepseek_v41/decode/wide_proj.zig").microBenchmark();
+}
+
 test "moe nax microbenchmark" {
     const flag = std.c.getenv("DSV41TP_MOE_NAX_BENCH") orelse return error.SkipZigTest;
     if (!std.mem.eql(u8, std.mem.span(flag), "1")) return error.SkipZigTest;
@@ -1204,6 +1212,7 @@ test {
     _ = batch;
     _ = @import("src/deepseek_v41/decode/qmv_twin.zig");
     _ = @import("src/deepseek_v41/decode/moe_nax.zig");
+    _ = @import("src/deepseek_v41/decode/wide_proj.zig");
     _ = @import("src/deepseek_v41/expert_vote.zig");
     _ = @import("src/deepseek_v41/engram_wide.zig");
     _ = @import("src/deepseek_v41/prompt/seq_split.zig");

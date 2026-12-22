@@ -92,6 +92,8 @@ pub const Group = struct {
     vote: expert_vote.Setting = .{},
     /// The Engram projection on the matrix units (engram_wide.zig).
     engram: bool = false,
+    /// The output projections and the index layers' products on wide launches (wide_proj.zig).
+    proj: bool = false,
     /// The most requests a round groups.
     slots: usize = round.default_slots,
     overlap: Overlap = .none,
@@ -115,6 +117,7 @@ pub const Group = struct {
         for (&v, [_][*:0]const u8{ "DSV41TP_MOE_NAX", "DSV41TP_ROUND_ROWS", "DSV41TP_EXPERT_VOTE", "DSV41TP_ENGRAM_WIDE", "DSV41TP_GROUP_SLOTS" }) |*o, name| o.* = if (std.c.getenv(name)) |s| std.mem.span(s) else null;
         var g = parse(v[0], v[1], v[2], v[3], v[4]);
         g.overlap = .parse(if (std.c.getenv("DSV41TP_OVERLAP_ENGRAM")) |s| std.mem.span(s) else null);
+        g.proj = if (std.c.getenv("DSV41TP_WIDE_PROJ")) |s| std.mem.eql(u8, std.mem.span(s), "1") else false;
         g.splits = dkern.attn.mostSplits(if (std.c.getenv("DSV41TP_ATTN_SPLITS")) |s| std.mem.span(s) else null);
         return g;
     }
@@ -132,7 +135,7 @@ test "group settings: no row limit, vote or wider group without the matrix-unit 
     try std.testing.expectEqual(Group{ .engram = true }, Group.parse(null, "80", "3", "1", null));
     try std.testing.expectEqual(Group{ .nax = true, .rows = 80, .vote = .{ .best = 3 } }, Group.parse("1", "80", "3", null, null));
     try std.testing.expectEqual(Group{ .nax = true, .rows = 128, .slots = 64 }, Group.parse("1", "128", null, null, "64"));
-    const all = [_]Group{ .{}, .{ .engram = true }, .parse("1", null, null, null, null), .parse("1", "80", null, null, null), .parse("1", "128", null, null, null), .parse("1", "80", "2", null, null), .parse("1", "80", "3", null, null), .parse("1", "128", "5", null, null), .parse("1", "80", "3", "1", null), .parse("1", "128", null, null, "32"), .parse("1", "128", null, null, "64"), .parse("1", "128", "5", "1", "64"), .parse("1", "128", "3,2", "1", "32"), .parse("1", "128", "3,2", "1", "64"), .parse("1", "128", "3,1", "1", "64"), .parse("1", "128", "3", "1", "64"), .parse("1", "128", "5,5", "1", "64"), .{ .overlap = .attention }, .{ .overlap = .experts }, .{ .splits = 5 }, .parse("1", "128", "3,2,65", "1", "32"), .parse("1", "128", "3,2,66", "1", "32") };
+    const all = [_]Group{ .{}, .{ .engram = true }, .parse("1", null, null, null, null), .parse("1", "80", null, null, null), .parse("1", "128", null, null, null), .parse("1", "80", "2", null, null), .parse("1", "80", "3", null, null), .parse("1", "128", "5", null, null), .parse("1", "80", "3", "1", null), .parse("1", "128", null, null, "32"), .parse("1", "128", null, null, "64"), .parse("1", "128", "5", "1", "64"), .parse("1", "128", "3,2", "1", "32"), .parse("1", "128", "3,2", "1", "64"), .parse("1", "128", "3,1", "1", "64"), .parse("1", "128", "3", "1", "64"), .parse("1", "128", "5,5", "1", "64"), .{ .overlap = .attention }, .{ .overlap = .experts }, .{ .splits = 5 }, .{ .proj = true }, .parse("1", "128", "3,2,65", "1", "32"), .parse("1", "128", "3,2,66", "1", "32") };
     for (all, 0..) |a, i| for (all[0..i]) |b| try std.testing.expect(a.word() != b.word());
     for ([_]?[]const u8{ null, "", "0", "3", "12", "true" }) |v| try std.testing.expectEqual(Overlap.none, Overlap.parse(v));
     try std.testing.expectEqual(Overlap.attention, Overlap.parse("1"));
@@ -186,6 +189,8 @@ pub const Kernels = struct {
     votes: expert_vote.Setting = .{},
     /// The Engram projection of 33 and more rows on the matrix units.
     engram_wide: bool = false,
+    /// A wide round's output projections; with it the index layers' products take every row at once.
+    wide_proj: ?dkern.wide_proj.Kernel = null,
     draft_act: ?@import("draft_act.zig").Activation = null,
     markov: ?@import("markov.zig").Kernels = null,
     overlap_engram: Overlap = .none,
@@ -247,6 +252,10 @@ pub const Kernels = struct {
             const group: Group = .requested();
             k.engram_wide = group.engram and kit.mlx_device.naxAvailable();
             if (group.engram) log.info("[dsv41_tp] DSV41TP_ENGRAM_WIDE=1 matrix-unit Engram projection from 33 rows {s}\n", .{if (k.engram_wide) "on" else "off"});
+            if (group.proj) {
+                if (kit.mlx_device.naxAvailable() and kit.mlx_device.device().osAtLeast(27, 0)) k.wide_proj = try dkern.wide_proj.Kernel.build();
+                log.info("[dsv41_tp] DSV41TP_WIDE_PROJ=1 wide output and index projections at 33 to 128 rows {s}\n", .{if (k.wide_proj != null) "on" else "off"});
+            }
             if (group.nax) {
                 if (kit.mlx_device.naxAvailable()) k.moe_nax = try dkern.moe_nax.build();
                 log.info("[dsv41_tp] DSV41TP_MOE_NAX=1 matrix-unit experts at 33 to 128 rows {s}\n", .{if (k.moe_nax != null) "on" else "off"});
@@ -307,6 +316,7 @@ pub const Kernels = struct {
         if (k.markov) |*mk| mk.deinit();
         if (k.draft_act) |*a| a.deinit();
         if (k.moe_nax) |x| x.deinit();
+        if (k.wide_proj) |x| x.deinit();
         if (k.vote) |x| _ = mlx.mlx_fast_metal_kernel_free(x);
         if (k.rope) |x| _ = mlx.mlx_fast_metal_kernel_free(x);
         if (k.kv_row) |x| _ = mlx.mlx_fast_metal_kernel_free(x);
@@ -858,6 +868,12 @@ pub fn projectRows(sc: *Scope, m: *Model, li: usize, at: []const usize, q: Queri
     _ = try projectBlock(sc, m, li, at, q, rows, timer, false);
 }
 
+/// An index layer's product over the round's rows: `rowWords`, or MLX's own over all of them with `wide_proj`.
+fn indexRows(sc: *Scope, m: *const Model, l: *const dsv41.Lin, x: A, timer: ?*trace.Timer) !A {
+    if (m.batch.wide_proj != null and dim(x, 0) >= dkern.wide_proj.least) return l.apply(sc, x);
+    return rowWords(sc, m, l, x, timer);
+}
+
 fn projectBlock(sc: *Scope, m: *Model, li: usize, at: []const usize, q: Queries, rows: []dsv41.FusedRows, timer: ?*trace.Timer, grouped: bool) !dsv41.FusedRows {
     const ly = &m.layers[li];
     const pos = try positions(sc, at);
@@ -867,7 +883,7 @@ fn projectBlock(sc: *Scope, m: *Model, li: usize, at: []const usize, q: Queries,
     var comp: ?A = null;
     if (ly.comp) |*cw| {
         if (ly.ratio == 1) {
-            comp = try rowWords(sc, m, &cw.wkv, q.h, timer);
+            comp = try indexRows(sc, m, &cw.wkv, q.h, timer);
         } else {
             const h = try sc.astype(q.h, .float32);
             comp = if (dsv41.denseF32xServes(&cw.wkv, h)) try dsv41.denseF32xRows(sc, m, &cw.wkv, h) else try eachRow(sc, &cw.wkv, h);
@@ -876,8 +892,8 @@ fn projectBlock(sc: *Scope, m: *Model, li: usize, at: []const usize, q: Queries,
     var iw: ?A = null;
     var iq: ?A = null;
     if (ly.idx) |*idx| {
-        iw = try rowWords(sc, m, &idx.weights_proj, q.h, timer);
-        const y = try rowWords(sc, m, &idx.wq_b, q.qr, timer);
+        iw = try indexRows(sc, m, &idx.weights_proj, q.h, timer);
+        const y = try indexRows(sc, m, &idx.wq_b, q.qr, timer);
         const z = try sc.reshape(y, &.{ ci(at.len), ci(m.cfg.dsv4_index_n_heads), ci(m.cfg.dsv4_index_head_dim) });
         iq = try dsv41.ropeQatOn(sc, m, m.batch.rope.?, z, m.rope_yarn.fwd, pos, 1, .fp4_ue8m0, .float32);
     }

@@ -45,6 +45,10 @@ pub fn build(b: *std.Build) void {
     nax.has_side_effects = true;
     nax.setEnvironmentVariable("DSV41TP_MOE_NAX_BENCH", "1");
     b.step("moe-nax-bench", "Compare the M9 expert launches with the matrix-unit ones on Metal").dependOn(&nax.step);
+    const proj = b.addRunArtifact(b.addTest(.{ .root_module = m, .filters = &.{"wide proj microbenchmark"} }));
+    proj.has_side_effects = true;
+    proj.setEnvironmentVariable("DSV41TP_WIDE_PROJ_BENCH", "1");
+    b.step("wide-proj-bench", "Compare a wide round's projections with MLX's quantized product on Metal").dependOn(&proj.step);
     const engram = b.addRunArtifact(b.addTest(.{ .root_module = m, .filters = &.{"engram projection microbenchmark"} }));
     engram.has_side_effects = true;
     engram.setEnvironmentVariable("DSV41TP_ENGRAM_BENCH", "1");
