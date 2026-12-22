@@ -482,24 +482,21 @@ fn openRounds(m: *Model, fs: []const abi.Forward, rounds: []Round, results: []A,
         }
     }
     const timer = if (m.mdl.batch.trace) |*t| t.round.beginDraft(early + count, width, trace.now()) else null;
-    if (early > 0) try dspark.read(m.mdl, m.ahead.picked, ready[0..m.ahead.n], width);
+    if (early > 0) try dspark.read(m.ahead.picked, ready[0..m.ahead.n], width);
     m.ahead.clear();
     try dspark.draft(m.mdl, gpa, states[0..count], first[0..count], drafts[0..count], width, timer);
     if (m.mdl.batch.trace) |*t| t.round.endDraft(trace.now());
     var blocks: [round.max_slots]batch.Block = undefined;
-    var offered: u32 = 0;
     var rows = fs.len;
     for (fs, rounds) |*f, *r| {
         if (r.drafted) {
             const n = round.allowed(r.block.ids[0..r.block.n], f.accept_cap, f.stop_ids.slice());
-            offered = n;
             r.block.n = round.worth(&r.block, n, &r.st.calib, f.round_ms.slice());
         }
         rows += r.block.n;
     }
     // Long copies can push even a three-token stage past the limit.
     // Split verifies retain the full width requested by the sampling host, up to what one pass holds.
-    var verified = rows;
     const most = if (greedy_mask != null) limit else batch.max_rows;
     if (rows > most) {
         var offers: [round.max_slots]round.Offer = undefined;
@@ -507,7 +504,6 @@ fn openRounds(m: *Model, fs: []const abi.Forward, rounds: []Round, results: []A,
             o.* = .from(&r.block, if (r.drafted) &r.st.calib else null, &r.st.copies);
         }
         round.fit(offers[0..fs.len], most);
-        verified = most;
         for (rounds, offers[0..fs.len]) |*r, o| r.block.n = o.keep;
     }
     for (fs, rounds, blocks[0..fs.len]) |*f, *r, *block| {
@@ -515,20 +511,6 @@ fn openRounds(m: *Model, fs: []const abi.Forward, rounds: []Round, results: []A,
         block.* = .{ .st = r.st, .ids = r.ids[0 .. 1 + r.block.n], .law = if (greedy_mask != null) lawOf(f) else .{} };
     }
     try batch.verify(m.mdl, gpa, blocks[0..fs.len], results, greedy_mask);
-    if (m.mdl.batch.audit and early + count > 0) {
-        const k = &m.mdl.batch;
-        // The log runs after verify submission and before closeRound updates calibration.
-        var buf: [160]u8 = undefined;
-        var w = std.Io.Writer.fixed(&buf);
-        if (fs.len == 1 and m.mdl.tp.rank == 0) {
-            const r = &rounds[0];
-            for (r.block.sure[0..offered]) |c| {
-                const p: u32 = @bitCast(r.st.calib.probability(c));
-                w.print("{x:0>8}", .{p}) catch return;
-            }
-        }
-        kit.log.info("[draft-audit] slots={d} rows={d} moved={d} gather_us={d} sum_us={d} prob={s} verified={d}\n", .{ fs.len, rows, @intFromBool(k.moved), k.gather_us - k.winner_us, k.sum_us - k.winner_us, w.buffered(), verified });
-    }
 }
 
 /// Commits the round's token and its first `accepted` drafts; the rest leave no trace.
@@ -615,18 +597,6 @@ fn draftStepGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.Forward
     return .ok;
 }
 
-/// How many columns the int8 head left open in this round's rows. The winners just waited for came from them.
-fn auditHead(k: *batch.Kernels) !void {
-    const best = k.int8_best;
-    try dsv41.evalAll(&.{best});
-    k.int8_seen.note((mlx.mlx_array_data_float32(best) orelse return error.NoData)[0..mlx.mlx_array_size(best)]);
-    dsv41.hold(&k.int8_best, .{ .ctx = null });
-    const s = &k.int8_seen;
-    if (s.rows < 4096) return;
-    kit.log.info("[int8-head] rows={d} open columns mean={d:.1} most={d:.0} rows past {d}={d}\n", .{ s.rows, s.sum / @as(f64, @floatFromInt(s.rows)), s.most, @import("src/deepseek_v41/decode/int8_head.zig").scored_again, s.over });
-    s.* = .{};
-}
-
 /// Evaluate all winner IDs together, then settle each slot to its own prefix in host order.
 fn stepRounds(m: *Model, fs: []const abi.Forward, outs: []abi.ForwardOut) !void {
     if (m.mdl.batch.trace) |*t| beginTrace(t, fs.len);
@@ -639,7 +609,6 @@ fn stepRounds(m: *Model, fs: []const abi.Forward, outs: []abi.ForwardOut) !void 
     };
     if (m.mdl.batch.trace) |*t| t.round.verify.lap(.cut_overhead, trace.now());
     try dsv41.evalAll(ids);
-    if (m.mdl.batch.int8_best.ctx != null) try auditHead(&m.mdl.batch);
     var accepted: [round.max_slots]u32 = undefined;
     var words: [batch.max_rows]i32 = undefined;
     var rows: usize = 0;

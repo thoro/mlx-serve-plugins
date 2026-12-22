@@ -215,7 +215,7 @@ pub fn draft(m: *Model, gpa: std.mem.Allocator, states: []const *State, first: [
     if (states.len == 0) return;
     const picked = try propose(m, gpa, states, first, B, timer);
     defer _ = mlx.mlx_array_free(picked);
-    try read(m, picked, blocks, B);
+    try read(picked, blocks, B);
 }
 
 /// `draft` submitted and not waited for: `read` takes the words. The caller frees them.
@@ -250,9 +250,8 @@ fn propose(m: *Model, gpa: std.mem.Allocator, states: []const *State, first: []c
 }
 
 /// Waits for a group's words. `blocks` has an entry for each of its slots, null where the block is no longer wanted.
-pub fn read(m: *Model, picked: A, blocks: []const ?*round.Block, B: usize) !void {
+pub fn read(picked: A, blocks: []const ?*round.Block, B: usize) !void {
     try dsv41.evalAll(&.{picked});
-    if (m.batch.audit) m.batch.winner_us = trace.now();
     const rows = (mlx.mlx_array_data_float32(picked) orelse return error.NoData)[0 .. 2 * blocks.len * B];
     for (blocks, 0..) |want, i| {
         const out = want orelse continue;

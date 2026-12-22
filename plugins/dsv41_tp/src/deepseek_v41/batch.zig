@@ -210,9 +210,6 @@ pub const Kernels = struct {
     /// A wide round's output projections; with it the index layers' products take every row at once.
     wide_proj: ?dkern.wide_proj.Kernel = null,
     int8_head: ?dkern.int8_head.Kernel = null,
-    /// The last round's winners before the exchange, held for the audit only.
-    int8_best: A = none,
-    int8_seen: dkern.int8_head.Seen = .{},
     draft_act: ?@import("draft_act.zig").Activation = null,
     markov: ?@import("markov.zig").Kernels = null,
     overlap_engram: Overlap = .none,
@@ -222,12 +219,6 @@ pub const Kernels = struct {
     sampled: bool = false,
     draws: sampled.Draws = .{},
     splits: usize = dkern.attn.MAX_SPLITS,
-    // Optional CPU timestamps for the private two-rank comparison. No extra GPU fences.
-    audit: bool = false,
-    winner_us: i64 = 0,
-    gather_us: i64 = 0,
-    sum_us: i64 = 0,
-    moved: bool = false,
     overlap_seen: if (@import("builtin").is_test) Overlap else void = if (@import("builtin").is_test) .none else {},
     /// B3's position vector variants of the query, window and merge kernels.
     rope: ?mlx.mlx_fast_metal_kernel = null,
@@ -261,8 +252,6 @@ pub const Kernels = struct {
             log.info("[dsv41_tp] DSV41TP_SPLIT_MERGE=1 enabled for pairs of matching attention blocks\n", .{});
         };
         if (k.fast) {
-            if (std.c.getenv("DSV41TP_OFFER_AUDIT")) |v| k.audit = std.mem.eql(u8, std.mem.span(v), "1");
-            if (k.audit) log.info("[dsv41_tp] offer audit enabled rank={d}\n", .{m.tp.rank});
             if (std.c.getenv("DSV41TP_MOE_ACT_ROWS")) |v| if (std.mem.eql(u8, std.mem.span(v), "1")) {
                 k.draft_act = try @import("draft_act.zig").Activation.init(gpa, m);
                 log.info("[dsv41_tp] DSV41TP_MOE_ACT_ROWS=1 solo draft activation {s}\n", .{if (k.draft_act != null) "on" else "off"});
@@ -361,7 +350,6 @@ pub const Kernels = struct {
         if (k.wide_proj) |x| x.deinit();
         if (k.int8_head) |x| x.deinit();
         k.draws.drop();
-        dsv41.hold(&k.int8_best, none);
         if (k.vote) |x| _ = mlx.mlx_fast_metal_kernel_free(x);
         if (k.rope) |x| _ = mlx.mlx_fast_metal_kernel_free(x);
         if (k.kv_row) |x| _ = mlx.mlx_fast_metal_kernel_free(x);
@@ -743,11 +731,7 @@ fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u
         // inputs before the packet for layer one becomes available.
         const overlap: Overlap = if (li == 0 and prefetch != null and
             m.engrams.len > 0 and m.engrams[0].layer == 1 and mlx.streamIsGpu(m.s)) m.batch.overlap_engram else .none;
-        if (li == 0 and m.batch.audit) m.batch.moved = overlap != .none;
-        if (overlap == .none) {
-            if (li == 0 and m.batch.audit) m.batch.gather_us = trace.now();
-            try sp.sendEngram(li);
-        }
+        if (overlap == .none) try sp.sendEngram(li);
         var sc = Scope.init(gpa, m.s);
         defer sc.deinit();
         try layer(&sc, m, &b, li, overlap);
@@ -787,7 +771,6 @@ fn int8Winners(sc: *Scope, m: *Model, b: *const Step, mask: A) !?A {
     if (b.slots < 2 or b.slots > m.batch.group_slots or b.states.len < dkern.int8_head.least) return null;
     const h = try sc.rms(try dsv41.hcCollapse(sc, b.sp.xs[0], b.sp.pres[0]), m.norm, m.cfg.rms_norm_eps);
     const best = try k.best(sc, w, h, mask, m.head_part.lo) orelse return null;
-    if (m.batch.audit) dsv41.hold(&m.batch.int8_best, best);
     return try dspark.joinBest(sc, m, try sc.slice(best, 1, 0, 2));
 }
 
@@ -829,7 +812,6 @@ pub fn logTrace(t: *trace.Trace, next: usize) void {
 /// Submit `local`, then wait for the next layer's Engram packet and send it.
 fn sendBehind(m: *Model, sp: *const dsv41.Spans, li: usize, local: A, overlap: Overlap) !void {
     try dsv41.asyncEvalAll(&.{local});
-    if (m.batch.audit) m.batch.gather_us = trace.now();
     try sp.sendEngram(li);
     if (@import("builtin").is_test) m.batch.overlap_seen = overlap;
 }
@@ -857,7 +839,6 @@ fn layer(sc: *Scope, m: *Model, b: *Step, li: usize, overlap: Overlap) !void {
     // Keep the gather before the first sum on both ranks. Only local
     // computation may be submitted ahead of the packet wait.
     if (overlap == .attention) try sendBehind(m, sp, li, ao, overlap);
-    if (li == 0 and overlap != .experts and m.batch.audit) m.batch.sum_us = trace.now();
     const attended = try ablation.attn(sc, m, li, try dsv41.tpDecodeSum(sc, m, ao));
     try b.lap(.attn_sum, attended);
     const p = try ffnIn(sc, m, li, x, attended, &sa, b.trace);
@@ -868,10 +849,7 @@ fn layer(sc: *Scope, m: *Model, b: *Step, li: usize, overlap: Overlap) !void {
         (try expertRows(sc, m, ly, p[4..7], 1, b.trace)).?;
     try b.lap(.experts, experts);
     // Both ranks: the layer's first sum, the gather, its second sum. Submitting the experts submits the first sum.
-    if (overlap == .experts) {
-        try sendBehind(m, sp, li, experts, overlap);
-        if (m.batch.audit) m.batch.sum_us = trace.now();
-    }
+    if (overlap == .experts) try sendBehind(m, sp, li, experts, overlap);
     const mixed = try dsv41.tpDecodeSum(sc, m, experts);
     try b.lap(.moe_sum, mixed);
     dsv41.hold(&sp.xs[0], try dsv41.hcExpand(sc, p[0], mixed, &.{ .pre = p[1], .post = p[2], .comb = p[3] }));

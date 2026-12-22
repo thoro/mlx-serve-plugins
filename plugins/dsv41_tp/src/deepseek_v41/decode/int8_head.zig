@@ -162,30 +162,6 @@ pub fn load(m: *dsv41.Dsv41Model, dense: A) !?Weights {
     return w;
 }
 
-/// How many columns real rows leave open, for the audit log.
-pub const Seen = struct {
-    rows: usize = 0,
-    sum: f64 = 0,
-    most: f32 = 0,
-    over: usize = 0,
-
-    pub fn note(s: *Seen, best: []const f32) void {
-        for (0..best.len / 3) |i| {
-            const near = best[3 * i + 2];
-            s.rows += 1;
-            s.sum += near;
-            s.most = @max(s.most, near);
-            s.over += @intFromBool(near > scored_again);
-        }
-    }
-};
-
-test "int8 head: the audit counts the rows with more open columns than are scored" {
-    var s: Seen = .{};
-    s.note(&.{ 1.5, 7, 3, 2.5, 9, 65, 0, 1, 64 });
-    try testing.expectEqual(Seen{ .rows = 3, .sum = 132, .most = 65, .over = 1 }, s);
-}
-
 fn random(sc: *dsv41.Scope, shape: [2]c_int, scale: f32, seed: u64) !A {
     var key = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(key);
