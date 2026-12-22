@@ -22,7 +22,7 @@ pub const OUTS = [_][*:0]const u8{ "pacc", "pm", "pl" };
 const HD = 512;
 /// The most keys a split holds, the most splits a (row, head group) has, a threadgroup's threads and its bytes.
 const BK = 128;
-const MAX_SPLITS = 8;
+pub const MAX_SPLITS = 8;
 const TG = 128;
 /// Simdgroups a threadgroup: four score the keys; the P V dims are dealt over all of them (4: 128 dims each, 16: 32).
 /// The words are the same on either: a dim's sum over the key blocks does not change.
@@ -92,7 +92,7 @@ fn runFresh(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, m: *const dsv41.Dsv41Mo
     const K: c_int = if (comp_rows.ctx != null) dimOf(topk, 1) else 0;
     const nc: c_int = if (K > 0) dimOf(comp_rows, 0) else 0;
     if (K > 0 and nc == 0) return null;
-    const S = splitsFor(m.cfg.sliding_window + @as(usize, @intCast(K))) orelse return null;
+    const S = splitsFor(m.cfg.sliding_window + @as(usize, @intCast(K)), MAX_SPLITS) orelse return null;
     const meta_v = [_]i32{ @intCast(p0), nc, @intCast(m.cfg.sliding_window), @intCast(win.cap) };
     const meta = try sc.ints(&meta_v, &.{meta_v.len});
     const comp = if (K > 0) try sc.astype(comp_rows, .bfloat16) else win.buf;
@@ -109,12 +109,24 @@ fn dimOf(x: A, axis: usize) c_int {
 }
 
 /// The splits for a list of `keys`: at most BK keys each, and for a short list about 32, which is all the parallelism
-/// a row's 16-head groups get. Null: the list needs more than MAX_SPLITS.
-fn splitsFor(keys: usize) ?c_int {
+/// a row's 16-head groups get, up to `most`. Null: the list needs more than MAX_SPLITS.
+fn splitsFor(keys: usize, most: usize) ?c_int {
     const least = (keys + BK - 1) / BK;
     if (least > MAX_SPLITS) return null;
-    const s: c_int = @intCast(@max(least, @min(MAX_SPLITS, (keys + 31) / 32)));
-    return s;
+    return @intCast(@max(least, @min(most, (keys + 31) / 32)));
+}
+
+/// `DSV41TP_ATTN_SPLITS`, 1 to 8. Anything else: 8, as one request's step cuts its lists.
+pub fn mostSplits(value: ?[]const u8) usize {
+    const n = std.fmt.parseInt(usize, value orelse return MAX_SPLITS, 10) catch return MAX_SPLITS;
+    return if (n >= 1 and n <= MAX_SPLITS) n else MAX_SPLITS;
+}
+
+test "attention splits: a cap never leaves a split more keys than it holds" {
+    for ([_]struct { usize, usize, ?c_int }{ .{ 640, 8, 8 }, .{ 640, 5, 5 }, .{ 640, 1, 5 }, .{ 128, 8, 4 }, .{ 128, 5, 4 }, .{ 128, 2, 2 }, .{ 128, 1, 1 }, .{ 129, 1, 2 }, .{ 1024, 1, 8 }, .{ 1025, 8, null } }) |c|
+        try std.testing.expectEqual(c[2], splitsFor(c[0], c[1]));
+    for ([_]?[]const u8{ null, "", "0", "9", "x" }) |v| try std.testing.expectEqual(MAX_SPLITS, mostSplits(v));
+    try std.testing.expectEqual(5, mostSplits("5"));
 }
 
 /// Rows q [R, H, 512] bf16 (roped, 1..`decode.max_rows` of them, H a multiple of 16) at positions p0.., the window
@@ -142,7 +154,7 @@ fn runRows(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, m: *const dsv41.Dsv41Mod
     const K: c_int = if (comp_rows.ctx != null) dimOf(topk, 1) else 0;
     const nc: c_int = if (K > 0) dimOf(comp_rows, 0) else 0;
     if (K > 0 and nc == 0) return null;
-    const S = splitsFor(m.cfg.sliding_window + @as(usize, @intCast(K))) orelse return null;
+    const S = splitsFor(m.cfg.sliding_window + @as(usize, @intCast(K)), MAX_SPLITS) orelse return null;
     const meta_v = [_]i32{ @intCast(p0), nc, @intCast(m.cfg.sliding_window), @intCast(win.cap) };
     const meta = try sc.ints(&meta_v, &.{meta_v.len});
     const comp = if (K > 0) try sc.astype(comp_rows, .bfloat16) else win.buf;
@@ -200,14 +212,15 @@ pub fn servesPicks(k: usize) bool {
 }
 
 /// B3's split kernel over up to eight slots. Its grid covers all rows, with the same split
-/// count and the same sequence of keys in each split as the one-row launch.
-pub fn usersPartials(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, m: *const dsv41.Dsv41Model, q: A, users: []const User, scale: f32) !?Partials {
+/// count and the same sequence of keys in each split as the one-row launch. With `most` under 8 a wide launch, whose rows
+/// keep the GPU busy, cuts its lists into fewer: less FP32 to write and to merge, the sums added in another order.
+pub fn usersPartials(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, m: *const dsv41.Dsv41Model, q: A, users: []const User, scale: f32, most: usize) !?Partials {
     if (!mlx.streamIsGpu(sc.s) or !device.naxAvailable() or users.len == 0 or users.len > USERS or users[0].reads.len == 0) return null;
     const qs = mlx.getShape(q);
     if (qs.len != 3 or qs[2] != HD or @mod(qs[1], 16) != 0 or mlx.mlx_array_dtype(q) != .bfloat16) return null;
     const K = picks(users[0].reads[0]);
     if (!servesPicks(K)) return null;
-    const S = splitsFor(m.cfg.sliding_window + K) orelse return null;
+    const S = splitsFor(m.cfg.sliding_window + K, most) orelse return null;
     const width = 8;
     var meta_v: [USERS * dsv41.RING_SLACK][width]i32 = undefined;
     var inputs: [3 * USERS + 3]A = undefined;

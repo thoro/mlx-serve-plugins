@@ -95,6 +95,8 @@ pub const Group = struct {
     /// The most requests a round groups.
     slots: usize = round.default_slots,
     overlap: Overlap = .none,
+    /// The most splits a round of 33 and more rows cuts a row's attention into.
+    splits: usize = dkern.attn.MAX_SPLITS,
 
     /// The row limit, the vote and wider groups need the matrix-unit experts.
     fn parse(nax: ?[]const u8, rows: ?[]const u8, vote: ?[]const u8, engram_on: ?[]const u8, slots: ?[]const u8) Group {
@@ -113,11 +115,14 @@ pub const Group = struct {
         for (&v, [_][*:0]const u8{ "DSV41TP_MOE_NAX", "DSV41TP_ROUND_ROWS", "DSV41TP_EXPERT_VOTE", "DSV41TP_ENGRAM_WIDE", "DSV41TP_GROUP_SLOTS" }) |*o, name| o.* = if (std.c.getenv(name)) |s| std.mem.span(s) else null;
         var g = parse(v[0], v[1], v[2], v[3], v[4]);
         g.overlap = .parse(if (std.c.getenv("DSV41TP_OVERLAP_ENGRAM")) |s| std.mem.span(s) else null);
+        g.splits = dkern.attn.mostSplits(if (std.c.getenv("DSV41TP_ATTN_SPLITS")) |s| std.mem.span(s) else null);
         return g;
     }
 
     pub fn word(g: Group) i32 {
-        return @intCast(@intFromBool(g.nax) + 2 * g.rows + 1024 * g.vote.best + 8192 * @as(usize, @intFromBool(g.engram)) + 16384 * g.slots + (@as(usize, 1) << 21) * g.vote.pairs + (@as(usize, 1) << 24) * @as(usize, @backingInt(g.overlap)));
+        var h: std.hash.Wyhash = .init(0);
+        std.hash.autoHash(&h, g);
+        return @bitCast(@as(u32, @truncate(h.final())));
     }
 };
 
@@ -127,7 +132,7 @@ test "group settings: no row limit, vote or wider group without the matrix-unit 
     try std.testing.expectEqual(Group{ .engram = true }, Group.parse(null, "80", "3", "1", null));
     try std.testing.expectEqual(Group{ .nax = true, .rows = 80, .vote = .{ .best = 3 } }, Group.parse("1", "80", "3", null, null));
     try std.testing.expectEqual(Group{ .nax = true, .rows = 128, .slots = 64 }, Group.parse("1", "128", null, null, "64"));
-    const all = [_]Group{ .{}, .{ .engram = true }, .parse("1", null, null, null, null), .parse("1", "80", null, null, null), .parse("1", "128", null, null, null), .parse("1", "80", "2", null, null), .parse("1", "80", "3", null, null), .parse("1", "128", "5", null, null), .parse("1", "80", "3", "1", null), .parse("1", "128", null, null, "32"), .parse("1", "128", null, null, "64"), .parse("1", "128", "5", "1", "64"), .parse("1", "128", "3,2", "1", "32"), .parse("1", "128", "3,2", "1", "64"), .parse("1", "128", "3,1", "1", "64"), .parse("1", "128", "3", "1", "64"), .parse("1", "128", "5,5", "1", "64"), .{ .overlap = .attention }, .{ .overlap = .experts } };
+    const all = [_]Group{ .{}, .{ .engram = true }, .parse("1", null, null, null, null), .parse("1", "80", null, null, null), .parse("1", "128", null, null, null), .parse("1", "80", "2", null, null), .parse("1", "80", "3", null, null), .parse("1", "128", "5", null, null), .parse("1", "80", "3", "1", null), .parse("1", "128", null, null, "32"), .parse("1", "128", null, null, "64"), .parse("1", "128", "5", "1", "64"), .parse("1", "128", "3,2", "1", "32"), .parse("1", "128", "3,2", "1", "64"), .parse("1", "128", "3,1", "1", "64"), .parse("1", "128", "3", "1", "64"), .parse("1", "128", "5,5", "1", "64"), .{ .overlap = .attention }, .{ .overlap = .experts }, .{ .splits = 5 }, .parse("1", "128", "3,2,65", "1", "32"), .parse("1", "128", "3,2,66", "1", "32") };
     for (all, 0..) |a, i| for (all[0..i]) |b| try std.testing.expect(a.word() != b.word());
     for ([_]?[]const u8{ null, "", "0", "3", "12", "true" }) |v| try std.testing.expectEqual(Overlap.none, Overlap.parse(v));
     try std.testing.expectEqual(Overlap.attention, Overlap.parse("1"));
@@ -184,6 +189,7 @@ pub const Kernels = struct {
     draft_act: ?@import("draft_act.zig").Activation = null,
     markov: ?@import("markov.zig").Kernels = null,
     overlap_engram: Overlap = .none,
+    splits: usize = dkern.attn.MAX_SPLITS,
     // Optional CPU timestamps for the private two-rank comparison. No extra GPU fences.
     audit: bool = false,
     winner_us: i64 = 0,
@@ -257,9 +263,11 @@ pub const Kernels = struct {
                 k.vote = try expert_vote.build();
                 k.votes = group.vote;
                 log.info("[dsv41_tp] DSV41TP_EXPERT_VOTE={d} LOSSY: at 33 to 128 rows an expert only one row wants, past its {d} best, is not read\n", .{ group.vote.best, group.vote.best });
-                if (group.vote.pairs > 0) log.info("[dsv41_tp] DSV41TP_EXPERT_VOTE={d},{d} LOSSY: from {d} rows neither is one only two rows want, past their {d} best\n", .{ group.vote.best, group.vote.pairs, expert_vote.pairs_from, group.vote.pairs });
+                if (group.vote.pairs > 0) log.info("[dsv41_tp] DSV41TP_EXPERT_VOTE={d},{d} LOSSY: from {d} rows neither is one only two rows want, past their {d} best\n", .{ group.vote.best, group.vote.pairs, group.vote.from, group.vote.pairs });
             }
             k.overlap_engram = group.overlap;
+            k.splits = group.splits;
+            if (group.splits < dkern.attn.MAX_SPLITS) log.info("[dsv41_tp] DSV41TP_ATTN_SPLITS={d} cuts a row's attention into at most that many parts from 33 rows, where its keys fit\n", .{group.splits});
             switch (group.overlap) {
                 .none => {},
                 .attention => log.info("[dsv41_tp] DSV41TP_OVERLAP_ENGRAM=1 submits local attention before the first Engram gather\n", .{}),
@@ -1073,7 +1081,7 @@ fn attentionParts(sc: *Scope, m: *Model, b: *const Step, li: usize, rows: []cons
                     for (rows[lo..hi], qs[0 .. hi - lo]) |rw, *x| x.* = rw.q;
                     break :blk try sc.concat(qs[0 .. hi - lo], 0);
                 };
-                if (try dkern.attn.usersPartials(sc, ku, m, q, users[0..count], scale)) |p| {
+                if (try dkern.attn.usersPartials(sc, ku, m, q, users[0..count], scale, if (b.states.len > 32) m.batch.splits else dkern.attn.MAX_SPLITS)) |p| {
                     const logged = &m.batch.users_logged[@intFromBool(picks > 0)];
                     if (!logged.*) {
                         log.info("[dsv41_tp] grouped attention engaged slots={d} rows={d} picks={d}\n", .{ count, hi - lo, picks });
@@ -1835,6 +1843,128 @@ test "dsv41_tp paired attention merge requires matching FP32 partials" {
     bad = parts;
     bad[1].acc = try sc.slice(bad[1].acc, 1, 0, 8);
     try t.expect(pairRows(&bad) == null);
+}
+
+test "dsv41_tp grouped attention: fewer splits give the same heads within rounding" {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !kit.mlx_device.naxAvailable()) return error.SkipZigTest;
+    for ([_]usize{ 512, 0 }) |picks| try checkFewSplits(picks);
+}
+
+/// 32 requests of four rows with a 128-row window each and `picks` picks a row. DSV41TP_SPLIT_BENCH=1 also times attention
+/// and merge together at 64, 96 and 128 rows.
+fn checkFewSplits(picks: usize) !void {
+    const t = std.testing;
+    const slots = 32;
+    const each = 4;
+    const caps = [_]usize{ dkern.attn.MAX_SPLITS, 5, 2, 1 };
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var sc = Scope.init(t.allocator, s);
+    defer sc.deinit();
+    const merge = try dsv41.buildKernel("dsv41tp_attn_merge_rows", &dsv41.ATTN_MERGE_INS, &.{"out"}, merge_rows, dsv41.UNROPE_HEADER);
+    defer _ = mlx.mlx_fast_metal_kernel_free(merge);
+    const pair = try buildSplitMerge();
+    defer _ = mlx.mlx_fast_metal_kernel_free(pair);
+    const kern = try dkern.attn.buildUsers();
+    defer _ = mlx.mlx_fast_metal_kernel_free(kern);
+    var ly: [1]dsv41.Layer = undefined;
+    ly[0].sink = try sc.ones(&.{ 1, 32, 1 }, .float32);
+    var m: Model = undefined;
+    m.n_layers = 1;
+    m.layers = &ly;
+    m.act = .bfloat16;
+    m.cfg.sliding_window = 128;
+    m.cfg.dsv4_compress_ratios[0] = 0;
+    m.cfg.dsv4_rope_head_dim = 64;
+    m.rope_plain.inv = try sc.astype(try sc.arange(1, 33), .float32);
+    m.batch = .{ .merge = merge, .split_merge = pair };
+
+    var rnd: std.Random.DefaultPrng = .init(61);
+    const Draw = struct {
+        fn normal(scope: *Scope, r: std.Random, shape: []const c_int) !A {
+            var n: usize = 1;
+            for (shape) |d| n *= @intCast(d);
+            const v = try t.allocator.alloc(f32, n);
+            defer t.allocator.free(v);
+            for (v) |*x| x.* = r.floatNorm(f32);
+            const x = try scope.astype(try scope.keep(mlx.mlx_array_new_data(v.ptr, shape.ptr, @intCast(shape.len), .float32)), .bfloat16);
+            try dsv41.evalAll(&.{x});
+            return x;
+        }
+    };
+    const cap = m.cfg.sliding_window + dsv41.RING_SLACK;
+    const pool = 1024;
+    const q = try Draw.normal(&sc, rnd.random(), &.{ slots * each, 32, 512 });
+    var reads: [slots * each]dsv41.FusedReads = undefined;
+    var users: [slots]dkern.attn.User = undefined;
+    var at: [slots * each]usize = undefined;
+    for (&users, 0..) |*u, i| {
+        const block = reads[i * each ..][0..each];
+        u.* = .{ .win = .{ .buf = try Draw.normal(&sc, rnd.random(), &.{ ci(cap), 512 }), .cap = cap, .width = 512 }, .p0 = 5000 + 97 * i, .reads = block };
+        const comp = if (picks > 0) try Draw.normal(&sc, rnd.random(), &.{ pool, 512 }) else none;
+        for (block, 0..) |*rd, r| {
+            at[i * each + r] = u.p0 + r;
+            rd.* = .{ .fresh = null, .comp = comp };
+            var ids: [512]i32 = undefined;
+            const step_ = pool / ids.len;
+            for (&ids, 0..) |*o, k| o.* = @intCast(k * step_ + rnd.random().uintLessThan(usize, step_));
+            if (picks > 0) {
+                rd.topk = try sc.ints(ids[0..picks], &.{ 1, ci(picks) });
+                try dsv41.evalAll(&.{rd.topk});
+            }
+        }
+    }
+    const Run = struct {
+        fn heads(scope: *Scope, model: *const Model, k: mlx.mlx_fast_metal_kernel, query: A, all: []const dkern.attn.User, positions_: []const usize, most: usize) !A {
+            var parts: [slots / dkern.attn.USERS]dkern.attn.Partials = undefined;
+            const n = all.len / dkern.attn.USERS;
+            const rows = dkern.attn.USERS * each;
+            for (parts[0..n], 0..) |*o, i|
+                o.* = try dkern.attn.usersPartials(scope, k, model, try scope.slice(query, 0, i * rows, (i + 1) * rows), all[i * dkern.attn.USERS ..][0..dkern.attn.USERS], 0.0442, most) orelse return error.UsersDeclined;
+            var runs: [slots / dkern.attn.USERS]A = undefined;
+            return scope.concat(try mergeHeads(scope, model, 0, positions_[0 .. n * rows], parts[0..n], &runs), 0);
+        }
+    };
+    var out: [caps.len]A = undefined;
+    for (&out, caps) |*o, most| o.* = try sc.astype(try Run.heads(&sc, &m, kern, q, &users, &at, most), .float32);
+    try dsv41.evalAll(&out);
+    const size = slots * each * 32 * 512;
+    const want = mlx.mlx_array_data_float32(out[0]).?[0..size];
+    var top: f32 = 0;
+    for (want) |v| top = @max(top, @abs(v));
+    for (out[1..], caps[1..]) |o, most| {
+        var off: f32 = 0;
+        for (want, mlx.mlx_array_data_float32(o).?[0..size]) |a, b| off = @max(off, @abs(a - b));
+        // Two BF16 steps at the largest head value.
+        t.expect(top > 0 and off <= top / 64) catch |err| {
+            std.debug.print("{d} picks, at most {d} splits: off by {d} of {d}\n", .{ picks, most, off, top });
+            return err;
+        };
+    }
+    if (std.c.getenv("DSV41TP_SPLIT_BENCH") == null) return;
+    for ([_]usize{ 16, 24, 32 }) |n| {
+        const reps = 8;
+        var us: [caps.len][11]i64 = undefined;
+        for (0..us[0].len) |i| for (0..caps.len) |j| {
+            const arm = (i + j) % caps.len;
+            var tmp = Scope.init(std.heap.c_allocator, s);
+            defer tmp.deinit();
+            var ys: [reps]A = undefined;
+            const start = trace.now();
+            // One after the other, as layers run: each launch reads the one before.
+            var x = try tmp.slice(q, 0, 0, n * each);
+            for (&ys) |*y| {
+                y.* = try Run.heads(&tmp, &m, kern, x, users[0..n], &at, caps[arm]);
+                x = y.*;
+            }
+            try dsv41.evalAll(&.{x});
+            us[arm][i] = trace.now() - start;
+        };
+        for (caps, &us) |most, *v| {
+            std.mem.sort(i64, v, {}, std.sort.asc(i64));
+            std.debug.print("[splits] picks={d} rows={d} most={d} us a layer: median {d} min {d} max {d}\n", .{ picks, n * each, most, @divTrunc(v[5], reps), @divTrunc(v[0], reps), @divTrunc(v[10], reps) });
+        }
+    }
 }
 
 test "dsv41_tp paired attention merge: Metal matches concatenation bitwise across unequal blocks and position resets" {

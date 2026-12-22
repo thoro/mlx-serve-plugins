@@ -210,7 +210,7 @@ fn agreeToLoad(rank: u32, mine: Readiness, drafts: bool, out: *Verdict) !?usize 
             return null;
         }
         if (peer[4] != row[4]) {
-            out.* = Verdict.refuse(.unsupported, "dsv41_tp: DSV41TP_MOE_NAX, DSV41TP_ROUND_ROWS, DSV41TP_EXPERT_VOTE, DSV41TP_ENGRAM_WIDE, DSV41TP_GROUP_SLOTS and DSV41TP_OVERLAP_ENGRAM must match on both Macs");
+            out.* = Verdict.refuse(.unsupported, "dsv41_tp: DSV41TP_MOE_NAX, DSV41TP_ROUND_ROWS, DSV41TP_EXPERT_VOTE, DSV41TP_ENGRAM_WIDE, DSV41TP_GROUP_SLOTS, DSV41TP_OVERLAP_ENGRAM and DSV41TP_ATTN_SPLITS must match on both Macs");
             return null;
         }
         const r = std.enums.fromInt(Readiness, peer[check_words - 1]) orelse return error.Dsv41TpLoadCheck;

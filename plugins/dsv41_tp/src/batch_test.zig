@@ -631,7 +631,7 @@ fn checkAttentionUsers(m: *const dsv41.Dsv41Model) !void {
             }
             lo += count;
         }
-        const result = try attn.usersPartials(&sc, kern, m, q, &users, scale);
+        const result = try attn.usersPartials(&sc, kern, m, q, &users, scale, attn.MAX_SPLITS);
         if (k == 4) {
             try testing.expect(result == null);
             continue;
