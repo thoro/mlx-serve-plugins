@@ -178,7 +178,7 @@ the plugin loads no stages. `--no-mtp`, or the model's `"mtp": false` on both Ma
 
 ## What it needs
 
-- Build the server and its plugin kit at the commit in this folder's `MLX_SERVE_REF` (`8f687b7a86`, release mac-20261222).
+- Build the server and its plugin kit at the commit in this folder's `MLX_SERVE_REF` (`d9707ba22b`, release mac-20261222).
   The plugin imports its ABI through the staged kit. The copied model sources retain their original revision in
   `NOTICE` and their `copied_from` lines.
 - The same plugin version on both Macs: the load refuses two different ones.
