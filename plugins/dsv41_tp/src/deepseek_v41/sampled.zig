@@ -172,7 +172,9 @@ const Half = struct {
         const scores = if (mask.ctx == null) real else try sc.where(try sc.slice(mask, 0, part.lo, part.hi), try sc.f(-inf), real);
         const best = try sc.astype(try sc.reduce(mlx.mlx_argmax_axis, scores, 1, true), .int32);
         const top = try sc.takeAlong(scores, best, 1);
-        const mass = try sc.op1(mlx.mlx_exp, try sc.div(try sc.sub(scores, top), try d.column(sc, temperature)));
+        // A half with every word reserved weighs nothing: its best is -inf, and -inf less itself is no number.
+        const base = try sc.op2(mlx.mlx_maximum, top, try sc.f(-std.math.floatMax(f32)));
+        const mass = try sc.op1(mlx.mlx_exp, try sc.div(try sc.sub(scores, base), try d.column(sc, temperature)));
 
         const blocks = std.math.divCeil(usize, cols, block_cols) catch unreachable;
         const spare = blocks * block_cols - cols;
@@ -499,6 +501,13 @@ test "dsv41_tp sampled: a mixed group keeps the argmax of its greedy rows, ties 
     var greedy: Draws = .{};
     greedy.add(.{}, 8);
     try testing.expect(!greedy.sampled and !greedy.filtered);
+    // Every word of the first half reserved.
+    const blocked = [_]bool{ true, true, true, true, false, false, true };
+    const mask = try sc.keep(mlx.mlx_array_new_data(&blocked, &[_]c_int{7}, 1, .bool_));
+    try twoRanks(&sc, parts, &scores, mask, &d, &words);
+    for ([_]usize{ 0, 1, 32 }) |i| try testing.expectEqual(5, words[i]);
+    for (words) |w| try testing.expect(w == 4 or w == 5);
+    try testing.expect(std.mem.indexOfScalar(i32, &words, 4) != null);
 }
 
 test "dsv41_tp sampled: a top-p inside a top-k and malformed numbers go to the split round" {

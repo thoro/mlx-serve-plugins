@@ -512,7 +512,7 @@ fn openRounds(m: *Model, fs: []const abi.Forward, rounds: []Round, results: []A,
     }
     for (fs, rounds, blocks[0..fs.len]) |*f, *r, *block| {
         @memcpy(r.ids[1..][0..r.block.n], r.block.ids[0..r.block.n]);
-        block.* = .{ .st = r.st, .ids = r.ids[0 .. 1 + r.block.n], .law = if (greedy_mask != null and fs.len > 1) lawOf(f) else .{} };
+        block.* = .{ .st = r.st, .ids = r.ids[0 .. 1 + r.block.n], .law = if (greedy_mask != null) lawOf(f) else .{} };
     }
     try batch.verify(m.mdl, gpa, blocks[0..fs.len], results, greedy_mask);
     if (m.mdl.batch.audit and early + count > 0) {
@@ -584,6 +584,7 @@ fn draftStep(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callco
 }
 
 fn lawOf(f: *const abi.Forward) sampled.Law {
+    if (f.size < @offsetOf(abi.Forward, "min_p") + @sizeOf(f32)) return .{};
     return .{ .temperature = f.draft_temperature, .top_p = f.top_p, .top_k = f.top_k, .min_p = f.min_p, .seed = f.draft_seed };
 }
 
@@ -597,7 +598,8 @@ fn lawServed(m: *const Model, f: *const abi.Forward) bool {
 /// A slot whose law the fused round does not draw sends the whole group back to verify_group before we start any collective.
 fn draftStepGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOut, n: u32) callconv(.c) Verdict {
     const m: *Model = @ptrCast(@alignCast(mp));
-    if (n < 2 or n > m.mdl.batch.group_slots) return Verdict.refuse(.unsupported, "dsv41_tp: invalid greedy group width");
+    // Alone only a sampled request comes here: a greedy one has `step`.
+    if (n == 0 or n > m.mdl.batch.group_slots or (n == 1 and fs[0].draft_temperature == 0)) return Verdict.refuse(.unsupported, "dsv41_tp: invalid group width");
     if (m.mdl.tp.size != 2 or m.mdl.tp.rank > 1) return Verdict.refuse(.unsupported, "dsv41_tp: greedy groups require a tensor pair");
     const mask: A = .{ .ctx = fs[0].suppress_mask.ctx };
     for (fs[0..n]) |*f| {

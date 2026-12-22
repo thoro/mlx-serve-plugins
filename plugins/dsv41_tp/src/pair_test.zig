@@ -493,9 +493,9 @@ pub fn cpuGroups(comptime P: type) !void {
     const blocked = [_]bool{ true, true, true, false, true, true, true, true };
     const mask = try sc.keep(mlx.mlx_array_new_data(&blocked, &.{8}, 1, .bool_));
     try greedyGroups(P, &pair, mask);
-    try sampledGroups(P, &pair, mask);
     try groupEdges(P, &models[0], mask);
     try aheadRounds(P, &pair, mask);
+    try sampledGroups(P, &pair, mask);
     try checkPrefixes(P, &pair);
 }
 
@@ -613,6 +613,7 @@ fn sampledGroups(comptime P: type, pair: *Pair(P), mask: A) !void {
         mask: abi.Array,
         repeat: u64,
         rounds: [2][n]abi.Round = undefined,
+        alone: [2]abi.Round = undefined,
 
         fn run(p: *@This(), rank: usize, m: *P.Model) !void {
             m.mdl.batch.sampled = true;
@@ -639,6 +640,13 @@ fn sampledGroups(comptime P: type, pair: *Pair(P), mask: A) !void {
                 try testing.expectEqual(o.round.position, m.slots.get(slots[i]).?.n);
             }
             try testing.expect(m.mdl.batch.draws.rows.ctx == null);
+            // Alone, the last request draws what it drew in the group.
+            const st = try P.start(m, slots[n - 1]);
+            st.n = 1;
+            try st.hist.append(st.gpa, 7);
+            var alone: abi.ForwardOut = .{};
+            try testing.expect(P.drafter.step_group.?(m, fs[n - 1 ..].ptr, @ptrCast(&alone), 1).isOk());
+            p.alone[rank] = alone.round;
         }
     };
     // The trunk's normed rows: sqrt(8) at the word it reads, 0 elsewhere.
@@ -651,6 +659,7 @@ fn sampledGroups(comptime P: type, pair: *Pair(P), mask: A) !void {
         for (0..15) |k| {
             var p: Program = .{ .law = law, .mask = .{ .ctx = if (masked) mask.ctx else null }, .repeat = k };
             try pair.settle(&p);
+            for (p.alone) |a| try testing.expectEqualDeep(p.rounds[0][n - 1], a);
             for (p.rounds[0], p.rounds[1], 0..) |a, b, i| {
                 try testing.expectEqualDeep(a, b);
                 if (i == 0) {

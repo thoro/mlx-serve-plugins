@@ -316,7 +316,7 @@ pub const Kernels = struct {
             k.draft_ahead = group.ahead and m.dspark != null;
             if (group.ahead) log.info("[dsv41_tp] DSV41TP_DRAFT_AHEAD=1 submits the next drafts when a greedy round closes {s}\n", .{if (k.draft_ahead) "on" else "off"});
             k.sampled = group.sampled;
-            if (group.sampled) log.info("[dsv41_tp] DSV41TP_SAMPLED=1 sampled requests join the fused group round\n", .{});
+            if (group.sampled) log.info("[dsv41_tp] DSV41TP_SAMPLED=1 a sampled request's round runs whole, alone or in a group\n", .{});
             k.splits = group.splits;
             if (group.splits < dkern.attn.MAX_SPLITS) log.info("[dsv41_tp] DSV41TP_ATTN_SPLITS={d} cuts a row's attention into at most that many parts from 33 rows, where its keys fit\n", .{group.splits});
             switch (group.overlap) {
