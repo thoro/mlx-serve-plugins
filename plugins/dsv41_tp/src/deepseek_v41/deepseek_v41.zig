@@ -558,8 +558,8 @@ pub const Dsv41Model = struct {
     /// its part of each step's logits and the parts are gathered (`headLogits`); rank 0 still holds the whole head.
     head_part: HeadPart,
     speed: batch.Speed = .off,
-    /// `moeFused`'s unit expand at rows 1..`moe_nax.max_rows` (`.pre` the zero stream): views of one, made once at load.
-    tp_units: [dkern.moe_nax.max_rows]Split = undefined,
+    /// `moeFused`'s unit expand at rows 1..`moe_nax.draft_rows` (`.pre` the zero stream): views of one, made once at load.
+    tp_units: [dkern.moe_nax.draft_rows]Split = undefined,
 
     /// Every rank has the prompt's ids at its first forward: the first chunk's Engram rows are read in the layout the
     /// chunk leads with before its forward is built. Only a fresh prompt starts at zero.

@@ -12,6 +12,9 @@ const fp4 = @import("moe_fp4.zig");
 const A = mlx.mlx_array;
 
 pub const max_rows = 128;
+
+/// The most rows of a draft group: thirty-two requests with five drafts each.
+pub const draft_rows = 160;
 /// Slots a pass, and rows a shared pass: the matrix unit's tile.
 const span = 16;
 
@@ -53,7 +56,7 @@ fn pullers(items: usize, cores: usize) usize {
 
 /// `[rows, topk + 1, n]`, as `moe_fp4.moeUp` lays it out.
 pub fn runUp(sc: *dsv41.Scope, kern: fp4.Kernels, nax: Kernels, g: fp4.Up, x: A, idx: A, wts: A, plan: A) !A {
-    std.debug.assert(g.rows <= max_rows and g.k % 128 == 0 and g.n % 16 == 0);
+    std.debug.assert(g.rows <= draft_rows and g.k % 128 == 0 and g.n % 16 == 0);
     const most = groupsOf(g, g.n / 16);
     const pull = pullers(most * threads / 32, @import("mlx_serve").mlx_device.device().gpu_cores);
     const groups = if (pull > 0) pull else most;
@@ -67,13 +70,18 @@ pub fn serves(rows: usize) bool {
     return rows > 32 and rows <= max_rows;
 }
 
+/// The same for a draft group.
+pub fn servesDraft(rows: usize) bool {
+    return rows > 32 and rows <= draft_rows;
+}
+
 var logged = false;
 
 /// `moe_fp4.fused` on the matrix units. Null where the layer is not in the served formats.
 pub fn fused(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: fp4.Kernels, nax: Kernels, ly: *const dsv41.Layer, h: A, idx: A, wts: A, unit: *const dsv41.Split) !?A {
     if (!mlx.streamIsGpu(sc.s)) return null;
-    const g = fp4.upArgs(m, ly, h, idx, wts, max_rows) orelse return null;
-    const d = fp4.downArgs(ly, g.rows, g.n, g.topk, unit.pre, unit, max_rows) orelse return null;
+    const g = fp4.upArgs(m, ly, h, idx, wts, draft_rows) orelse return null;
+    const d = fp4.downArgs(ly, g.rows, g.n, g.topk, unit.pre, unit, draft_rows) orelse return null;
     const bank = ly.experts.down.w;
     if (g.experts == 0 or g.experts > 1024 or mlx.getShape(bank)[0] != ci(g.experts)) return null;
     if (g.k % 128 != 0 or g.n % 128 != 0 or d.n % 32 != 0) return null;
@@ -96,7 +104,7 @@ fn groupsOf(g: fp4.Up, per: usize) usize {
 
 /// The slot sums `[rows * (topk + 1), n]` in f32 `moe_fp4.runTwinSum` adds up.
 pub fn runDown(sc: *dsv41.Scope, nax: Kernels, g: fp4.Up, d: fp4.Down, act: A, idx: A, plan: A) !A {
-    std.debug.assert(g.rows <= max_rows and d.k % 128 == 0 and d.n % 32 == 0);
+    std.debug.assert(g.rows <= draft_rows and d.k % 128 == 0 and d.n % 32 == 0);
     const groups = groupsOf(g, d.n / 32);
     return fp4.twinLaunch(sc, nax.down, &.{ act, d.w, d.s, d.sw, d.ss, idx, plan }, &.{ ci(g.rows * (g.topk + 1)), ci(d.n) }, .float32, .{ groups * threads, 1 }, threads, &.{
         .{ "K", d.k }, .{ "N", d.n }, .{ "TOPK", g.topk },
@@ -390,8 +398,11 @@ test "moe nax: gate/up pulls its items only where the cores are known and the it
     try std.testing.expectEqual(0, pullers(8000, 0));
 }
 
-test "moe nax: serves 33 to 128 rows" {
-    for (0..max_rows + 65) |rows| try std.testing.expectEqual(rows >= 33 and rows <= 128, serves(rows));
+test "moe nax: serves 33 to 128 rows of a round, to 160 of a draft group" {
+    for (0..max_rows + 65) |rows| {
+        try std.testing.expectEqual(rows >= 33 and rows <= 128, serves(rows));
+        try std.testing.expectEqual(rows >= 33 and rows <= 160, servesDraft(rows));
+    }
 }
 
 test "moe nax: both launches match M9 to rounding, with full and partly filled tiles" {
@@ -411,14 +422,14 @@ test "moe nax: both launches match M9 to rounding, with full and partly filled t
     var key = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(key);
     try mlx.check(mlx.mlx_random_key(&key, 5));
-    for ([_]usize{ 33, 40, 64, 128 }) |rows| {
+    for ([_]usize{ 33, 40, 64, 128, 160 }) |rows| {
         const g: fp4.Up = .{ .rows = rows, .k = k, .n = n, .topk = topk, .experts = few, .w = try bits(&sc, &.{ few, 2 * n, k / 8 }, 1), .s = try scaleBytes(&sc, &.{ few, 2 * n, k / 32 }, 2), .sw = sw, .ss = try scaleBytes(&sc, &.{ 2 * n, k / 32 }, 4) };
         const d: fp4.Down = .{ .k = n, .n = k, .hc = 1, .nc = fp4.downCols(n, k, 1).?, .w = try bits(&sc, &.{ few, k, n / 8 }, 6), .s = try scaleBytes(&sc, &.{ few, k, n / 32 }, 7), .sw = dw, .ss = try scaleBytes(&sc, &.{ k, n / 32 }, 9) };
-        var routes: [max_rows][topk]u32 = undefined;
+        var routes: [draft_rows][topk]u32 = undefined;
         for (&routes, 0..) |*r, i| for (r, 0..) |*id, j| {
             id.* = @intCast((3 * i + j) % few);
         };
-        var ws: [max_rows * topk]f32 = undefined;
+        var ws: [draft_rows * topk]f32 = undefined;
         for (&ws, 0..) |*v, i| v.* = 0.05 + 0.01 * @as(f32, @floatFromInt(i % 29));
         var x = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_random_normal(&x, &[_]c_int{ ci(rows), k }, 2, .bfloat16, 0, 0.5, key, sc.s));

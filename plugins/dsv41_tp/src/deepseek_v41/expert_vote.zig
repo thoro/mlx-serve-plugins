@@ -121,7 +121,7 @@ test "expert vote: a draft group takes the trunk's rule or one of its own" {
     try testing.expectEqual(Draft{ .on = true, .rule = .{ .best = 1, .alone = 3 } }, Draft.parse("1,3"));
 }
 
-const t_rows = 128;
+const t_rows = 160;
 const t_experts = 384;
 const t_k = 6;
 const Picks = [t_rows][t_k]u32;
@@ -201,7 +201,7 @@ test "expert vote: the launch routes as the rule does, and a row short of kept e
     var z: [t_rows][t_experts]f32 = undefined;
     var bias: [t_experts]f32 = undefined;
     draw(prng.random(), &z, &bias);
-    for ([_]usize{ 33, 80, t_rows }) |rows| for ([_]Rule{ .{ .best = 1 }, .{ .best = 3 }, .{ .best = 5 }, .{ .best = 2, .alone = 2 }, .{ .best = 4, .alone = 2 } }) |rule| {
+    for ([_]usize{ 33, 80, 128, t_rows }) |rows| for ([_]Rule{ .{ .best = 1 }, .{ .best = 3 }, .{ .best = 5 }, .{ .best = 2, .alone = 2 }, .{ .best = 4, .alone = 2 } }) |rule| {
         const logits = try sc.keep(mlx.mlx_array_new_data(&z, &[_]c_int{ @intCast(rows), t_experts }, 2, .float32));
         const gate: dsv41.Gate = .{ .bias = try sc.keep(mlx.mlx_array_new_data(&bias, &[_]c_int{ 1, t_experts }, 2, .float32)), .scale = 2.5, .k = t_k, .norm = true };
         const first = try dsv41.routeOn(&sc, plain, gate, logits, null);

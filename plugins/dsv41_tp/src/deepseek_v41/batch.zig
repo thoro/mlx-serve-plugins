@@ -294,7 +294,7 @@ pub const Kernels = struct {
                 // Its own rule needs the kernel even where the trunk does not vote.
                 if (group.draft.rule != null and k.vote == null) k.vote = try expert_vote.build();
                 const r = group.draft.rule orelse group.vote.rule(dkern.moe_nax.max_rows);
-                log.info("[dsv41_tp] DSV41TP_DRAFT_EXPERTS=1 matrix-unit experts in drafts of 33 to 128 rows, best={d} alone={d}{s}\n", .{ r.best, r.alone, if (group.draft.rule == null) " at most, as the trunk" else "" });
+                log.info("[dsv41_tp] DSV41TP_DRAFT_EXPERTS=1 matrix-unit experts in drafts of 33 to 160 rows, best={d} alone={d}{s}\n", .{ r.best, r.alone, if (group.draft.rule == null) " at most, as the trunk" else "" });
             }
             k.overlap_engram = group.overlap;
             k.splits = group.splits;
@@ -1347,9 +1347,11 @@ fn wideRoutes(sc: *Scope, m: *const Model, ly: *const dsv41.Layer, h: A, rule: ?
 pub fn draftExperts(sc: *Scope, m: *const Model, ly: *const dsv41.Layer, h: A) !?A {
     const N = dim(h, 0);
     const d = m.batch.draft_experts;
-    if (!d.on or !dkern.moe_nax.serves(N)) return null;
+    const kf = m.dec.moe_fp4 orelse return null;
+    const nax = m.batch.moe_nax orelse return null;
+    if (!d.on or !dkern.moe_nax.servesDraft(N)) return null;
     const r = try wideRoutes(sc, m, ly, h, d.rule orelse if (m.batch.votes.best > 0) m.batch.votes.rule(N) else null, true);
-    return dsv41.moeFused(sc, m, ly, h, r.idx, r.wts);
+    return dkern.moe_nax.fused(sc, m, kf, nax, ly, h, r.idx, r.wts, &m.tp_units[N - 1]);
 }
 
 pub fn ffnIn(sc: *Scope, m: *const Model, li: usize, x: A, ao: A, sa: *const Split, timer: ?*trace.Timer) ![7]A {
