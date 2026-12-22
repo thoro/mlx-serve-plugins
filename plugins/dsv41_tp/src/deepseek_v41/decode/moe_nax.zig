@@ -113,9 +113,9 @@ pub fn runDown(sc: *dsv41.Scope, nax: Kernels, g: fp4.Up, d: fp4.Down, act: A, i
 
 const Part = enum { up, down, whole };
 
-/// What one arm made: M9 cuts at its own 64 rows, so up to two pieces.
+/// What one arm made: M9 cuts at its own 64 rows, so up to three pieces.
 const Out = struct {
-    parts: [2]A = undefined,
+    parts: [(draft_rows + fp4.twin_rows - 1) / fp4.twin_rows]A = undefined,
     n: usize = 0,
 
     fn add(self: *Out, a: A) void {
