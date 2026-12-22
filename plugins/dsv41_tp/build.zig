@@ -57,6 +57,10 @@ pub fn build(b: *std.Build) void {
     engram.has_side_effects = true;
     engram.setEnvironmentVariable("DSV41TP_ENGRAM_BENCH", "1");
     b.step("engram-bench", "Compare the Engram projection's one-row twin with MLX's matrix-unit product on Metal").dependOn(&engram.step);
+    const draw = b.addRunArtifact(b.addTest(.{ .root_module = m, .filters = &.{"sampled draw microbenchmark"} }));
+    draw.has_side_effects = true;
+    draw.setEnvironmentVariable("DSV41TP_SAMPLED_BENCH", "1");
+    b.step("sampled-bench", "Time a sampled round's draws on Metal").dependOn(&draw.step);
     const t = b.addTest(.{ .root_module = m });
     const run = b.addRunArtifact(t);
     // Never from the cache: launches that race on the GPU can pass once.

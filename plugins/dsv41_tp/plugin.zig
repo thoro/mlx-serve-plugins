@@ -16,6 +16,7 @@ const prefix_cache = @import("src/deepseek_v41/prefix.zig");
 const dspark = @import("src/deepseek_v41/dspark.zig");
 const trace = @import("src/deepseek_v41/trace.zig");
 const round = @import("src/deepseek_v41/round.zig");
+const sampled = @import("src/deepseek_v41/sampled.zig");
 const ablation = @import("src/deepseek_v41/ablation.zig");
 const bill_mod = @import("src/deepseek_v41/bill.zig");
 const shard = @import("src/shard.zig");
@@ -509,9 +510,9 @@ fn openRounds(m: *Model, fs: []const abi.Forward, rounds: []Round, results: []A,
         verified = most;
         for (rounds, offers[0..fs.len]) |*r, o| r.block.n = o.keep;
     }
-    for (rounds, blocks[0..fs.len]) |*r, *block| {
+    for (fs, rounds, blocks[0..fs.len]) |*f, *r, *block| {
         @memcpy(r.ids[1..][0..r.block.n], r.block.ids[0..r.block.n]);
-        block.* = .{ .st = r.st, .ids = r.ids[0 .. 1 + r.block.n] };
+        block.* = .{ .st = r.st, .ids = r.ids[0 .. 1 + r.block.n], .law = if (greedy_mask != null and fs.len > 1) lawOf(f) else .{} };
     }
     try batch.verify(m.mdl, gpa, blocks[0..fs.len], results, greedy_mask);
     if (m.mdl.batch.audit and early + count > 0) {
@@ -582,17 +583,25 @@ fn draftStep(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callco
     return .ok;
 }
 
+fn lawOf(f: *const abi.Forward) sampled.Law {
+    return .{ .temperature = f.draft_temperature, .top_p = f.top_p, .top_k = f.top_k, .min_p = f.min_p, .seed = f.draft_seed };
+}
+
+fn lawServed(m: *const Model, f: *const abi.Forward) bool {
+    if (f.size < @offsetOf(abi.Forward, "min_p") + @sizeOf(f32)) return false;
+    const law = lawOf(f);
+    return std.meta.eql(law, .{}) or (m.mdl.batch.sampled and law.temperature > 0 and law.serves());
+}
+
 /// P9 sends the same sampling fields to both ranks and shares one model mask across all slots.
-/// A sampled slot sends the whole group back to verify_group before we start any collective.
+/// A slot whose law the fused round does not draw sends the whole group back to verify_group before we start any collective.
 fn draftStepGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOut, n: u32) callconv(.c) Verdict {
     const m: *Model = @ptrCast(@alignCast(mp));
     if (n < 2 or n > m.mdl.batch.group_slots) return Verdict.refuse(.unsupported, "dsv41_tp: invalid greedy group width");
     if (m.mdl.tp.size != 2 or m.mdl.tp.rank > 1) return Verdict.refuse(.unsupported, "dsv41_tp: greedy groups require a tensor pair");
     const mask: A = .{ .ctx = fs[0].suppress_mask.ctx };
     for (fs[0..n]) |*f| {
-        if (f.size < @offsetOf(abi.Forward, "min_p") + @sizeOf(f32) or f.draft_temperature != 0 or f.draft_seed != 0 or
-            f.top_k != 0 or f.top_p != 1 or f.min_p != 0)
-            return Verdict.refuse(.unsupported, "dsv41_tp: sampled groups need a split verify");
+        if (!lawServed(m, f)) return Verdict.refuse(.unsupported, "dsv41_tp: sampled groups need a split verify");
         if (f.suppress_mask.ctx != mask.ctx) return Verdict.refuse(.unsupported, "dsv41_tp: greedy slots must share a suppress mask");
     }
     if (mask.ctx != null and (mlx.mlx_array_dtype(mask) != .bool_ or !std.mem.eql(c_int, mlx.getShape(mask), &.{@intCast(m.mdl.vocab)})))
@@ -630,9 +639,19 @@ fn stepRounds(m: *Model, fs: []const abi.Forward, outs: []abi.ForwardOut) !void 
     try dsv41.evalAll(ids);
     if (m.mdl.batch.int8_best.ctx != null) try auditHead(&m.mdl.batch);
     var accepted: [round.max_slots]u32 = undefined;
-    for (rounds, ids, outs, accepted[0..fs.len]) |*r, id, *out, *keep| {
+    var words: [batch.max_rows]i32 = undefined;
+    var rows: usize = 0;
+    for (rounds, ids) |*r, id| {
         const n = 1 + r.block.n;
-        const best = (mlx.mlx_array_data_int32(id) orelse return error.NoData)[0..n];
+        @memcpy(words[rows..][0..n], (mlx.mlx_array_data_int32(id) orelse return error.NoData)[0..n]);
+        rows += n;
+    }
+    if (m.mdl.batch.draws.sampled) try m.mdl.batch.draws.settle(gpa, m.mdl, words[0..rows]);
+    var at: usize = 0;
+    for (rounds, outs, accepted[0..fs.len]) |*r, *out, *keep| {
+        const n = 1 + r.block.n;
+        const best = words[at..][0..n];
+        at += n;
         keep.* = round.kept(best, r.ids[1..n]);
         out.round = .{ .n = 1 + keep.*, .accepted = keep.*, .next_token = @intCast(best[keep.*]), .rows = n };
         @memcpy(out.round.tokens[0..out.round.n], r.ids[0..out.round.n]);
@@ -1324,6 +1343,7 @@ test {
     _ = @import("src/deepseek_v41/decode/wide_proj.zig");
     _ = @import("src/deepseek_v41/decode/int8_head.zig");
     _ = @import("src/deepseek_v41/expert_vote.zig");
+    _ = sampled;
     _ = @import("src/deepseek_v41/engram_wide.zig");
     _ = @import("src/deepseek_v41/prompt/seq_split.zig");
     _ = @import("src/deepseek_v41/prompt/chunk_plan.zig");

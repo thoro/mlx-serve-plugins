@@ -11,7 +11,7 @@ two ranks, on a GPU without matrix units (before Apple M5), and where a rank's E
 rank. The last two refuse on both Macs before either reads a weight.
 
 The plugin serves text. Live requests decode together and can draft together with the model's DSpark stages.
-Images, ablation, steering and streamed experts are unsupported.
+Images, steering and streamed experts are unsupported. See Ablation for what it takes of that.
 
 ## RAM prefix cache
 
@@ -84,7 +84,7 @@ BF16 word once, preserving its bits and every row's product order. The shared
 expert still reads the original rows. This experiment defaults off and needs
 one extra 1.25 MiB buffer per outstanding 64-row layer at width 5120.
 
-With `DSV41TP_SPEED=1`, five more settings change grouped rounds. All default off,
+With `DSV41TP_SPEED=1`, more settings change grouped rounds. All default off,
 and the load is refused unless both ranks have the same values.
 
 | Setting | Effect |
@@ -99,6 +99,7 @@ and the load is refused unless both ranks have the same values.
 | `DSV41TP_WIDE_PROJ=1` | from 33 rows, runs the attention output projections on kernels that feed the FP8 codes to the matrix units (macOS 27 and later), and the index layers' products over all rows at once. Rounding differs. `zig build wide-proj-bench` compares both paths. |
 | `DSV41TP_INT8_HEAD=1` | from 33 rows, runs the output head as int8 times int8 on the matrix units (macOS 27 and later). Drafts take its scores, which changes how many are accepted. The trunk's greedy picks are scored again from the pack's BF16 weights, so they no longer carry the 8-bit head's rounding. Keeps about 1 GB more a Mac. `zig build int8-head-bench` compares both heads. |
 | `DSV41TP_DRAFT_AHEAD=1` | submits the next round's drafts when a greedy round closes, so they run while the host hands out the tokens and plans. Drafts of a request that leaves are dropped, a new request is drafted inside its first round. Set `MLX_SERVE_TP_STEP_BELL=1` on the host with it: a plan sent on the RDMA link waits behind the drafts' exchanges |
+| `DSV41TP_SAMPLED=1` | runs a group with sampled requests as one fused round. Each verify row draws a word from its own temperature, top-p, top-k and min-p, and a draft stays while it is the word drawn, so replies follow the same distribution as before. The ranks exchange a few drawn words and masses a row in place of the whole vocabulary. Off, or for a request with both top-k and top-p, the group takes the split round. `zig build sampled-bench` times the draw |
 | `DSV41TP_DRAFT_BLOCK=7` | drafts up to 7 tokens a request (at most 8) where the pack's drafter was trained on 5, as long as a group's drafts fit one launch of 160 rows. The trunk checks every draft, so replies keep their quality. How many of the extra tokens hold is up to the drafter. The solo Markov kernels take 5 only, so a longer block uses the plain chain |
 | `DSV41TP_GROUP_SLOTS=32` | groups up to that many requests a round, 16 to 64, at most half of `DSV41TP_ROUND_ROWS`. Needs `DSV41TP_MOE_NAX`, and a server that carries groups above 16 to the second Mac. |
 
@@ -115,6 +116,14 @@ For the 16-user comparison, repeat each build with the same requests in the same
 build repeats exactly. At the first differing greedy token, use solo logits on the shared prefix. Both the
 top-two logprob gap and the deficit of the changed pick must be **under 0.05 nats**. Compare B3 against
 its own solo answers too, since its grouped kernels can change picks. Compare like head precisions.
+
+## Ablation
+
+A request or a model setting can name an ablation profile (`--ablation-profiles` on the host) when the profile is layered
+(manifest version 2) and its one site is the attention output. Each trunk layer then writes `y - s (y . q) r` with that
+layer's rows of the profile, on both ranks. Other profiles are refused. The DSpark stages draft without it and the
+trunk checks every draft. An ablated request drafts in rounds of its own, outside the groups. It continues only a prompt
+cache written under the same profile and strength, unless its setting shares the cache.
 
 ## Drafts
 

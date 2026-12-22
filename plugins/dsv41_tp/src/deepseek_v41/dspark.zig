@@ -532,7 +532,7 @@ pub fn joinBest(sc: *Scope, m: *const Model, best: A) !A {
     return rankBest(sc, &m.head_part, try sc.keep(try gather(best)));
 }
 
-fn localBest(sc: *Scope, part: *const dsv41.HeadPart, logits: A, mask: A) !A {
+pub fn localBest(sc: *Scope, part: *const dsv41.HeadPart, logits: A, mask: A) !A {
     const n = part.hi - part.lo;
     const real = if (n == part.rows) logits else try sc.slice(logits, 1, 0, n);
     const scores = try sc.astype(real, .float32);
@@ -542,7 +542,7 @@ fn localBest(sc: *Scope, part: *const dsv41.HeadPart, logits: A, mask: A) !A {
 }
 
 /// Contiguous shards in increasing rank order preserve argmax's first-id rule on ties.
-fn rankBest(sc: *Scope, part: *const dsv41.HeadPart, gathered: A) !A {
+pub fn rankBest(sc: *Scope, part: *const dsv41.HeadPart, gathered: A) !A {
     const rows = dim(gathered, 0) / part.size;
     const shape = [_]c_int{ ci(part.size), ci(rows) };
     const pair = try sc.reshape(gathered, &.{ ci(part.size), ci(rows), 2 });

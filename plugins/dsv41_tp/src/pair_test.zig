@@ -493,6 +493,7 @@ pub fn cpuGroups(comptime P: type) !void {
     const blocked = [_]bool{ true, true, true, false, true, true, true, true };
     const mask = try sc.keep(mlx.mlx_array_new_data(&blocked, &.{8}, 1, .bool_));
     try greedyGroups(P, &pair, mask);
+    try sampledGroups(P, &pair, mask);
     try groupEdges(P, &models[0], mask);
     try aheadRounds(P, &pair, mask);
     try checkPrefixes(P, &pair);
@@ -599,6 +600,73 @@ fn greedyGroups(comptime P: type, pair: *Pair(P), mask: A) !void {
             try testing.expectEqual(4, parts.items.len);
             try testing.expectEqualSlices(c_int, &.{ rows, 2 }, mlx.getShape(parts.items[3]));
         }
+    };
+}
+
+/// Whole rounds of sampled requests beside a greedy one: both ranks commit the same tokens, the kept drafts and the next
+/// token follow the request's law, and the greedy one keeps its argmax. The trunk favours the word it reads.
+fn sampledGroups(comptime P: type, pair: *Pair(P), mask: A) !void {
+    const sampled = @import("deepseek_v41/sampled.zig");
+    const n = 16;
+    const Program = struct {
+        law: sampled.Law,
+        mask: abi.Array,
+        repeat: u64,
+        rounds: [2][n]abi.Round = undefined,
+
+        fn run(p: *@This(), rank: usize, m: *P.Model) !void {
+            m.mdl.batch.sampled = true;
+            defer m.mdl.batch.sampled = false;
+            var slots: [n]u32 = undefined;
+            var fs: [n]abi.Forward = undefined;
+            var outs: [n]abi.ForwardOut = @splat(.{});
+            for (&fs, &slots, 0..) |*f, *slot, i| {
+                slot.* = @intCast(300 + i);
+                const st = try P.start(m, slot.*);
+                st.n = 1;
+                try st.hist.append(st.gpa, 7);
+                f.* = .{ .mode = .verify, .rows = 1, .tokens = .of(&.{6}), .slots = .of(slots[i..][0..1]), .positions = .of(&.{1}), .accept_cap = 2, .draft_ids = .of(&.{ 6, 6 }), .suppress_mask = p.mask, .settles_round = true };
+                if (i == 0) continue;
+                f.draft_temperature = p.law.temperature;
+                f.top_p = p.law.top_p;
+                f.top_k = p.law.top_k;
+                f.min_p = p.law.min_p;
+                f.draft_seed = p.repeat * n + i;
+            }
+            try testing.expect(P.drafter.step_group.?(m, &fs, &outs, n).isOk());
+            for (outs, 0..) |o, i| {
+                p.rounds[rank][i] = o.round;
+                try testing.expectEqual(o.round.position, m.slots.get(slots[i]).?.n);
+            }
+            try testing.expect(m.mdl.batch.draws.rows.ctx == null);
+        }
+    };
+    // The trunk's normed rows: sqrt(8) at the word it reads, 0 elsewhere.
+    var scores: [8]f32 = @splat(0);
+    scores[6] = @sqrt(8.0);
+    const blocked = mlx.mlx_array_data_bool(mask).?[0..8];
+    for ([_]sampled.Law{ .{ .temperature = 1.5 }, .{ .temperature = 1.5, .top_p = 0.7 }, .{ .temperature = 1.5, .top_k = 3 }, .{ .temperature = 3, .min_p = 0.5 }, .{ .temperature = 1.5, .top_p = 0.2 } }) |law| for ([_]bool{ false, true }) |masked| {
+        var first: [8]u32 = @splat(0);
+        var kept: [3]u32 = @splat(0);
+        for (0..15) |k| {
+            var p: Program = .{ .law = law, .mask = .{ .ctx = if (masked) mask.ctx else null }, .repeat = k };
+            try pair.settle(&p);
+            for (p.rounds[0], p.rounds[1], 0..) |a, b, i| {
+                try testing.expectEqualDeep(a, b);
+                if (i == 0) {
+                    try testing.expectEqual(if (masked) @as(u32, 0) else 2, a.accepted);
+                    try testing.expectEqual(if (masked) @as(u32, 3) else 6, a.next_token);
+                    continue;
+                }
+                first[if (a.accepted > 0) 6 else a.next_token] += 1;
+                kept[a.accepted] += 1;
+            }
+        }
+        var p: [8]f64 = undefined;
+        sampled.lawOver(&scores, if (masked) blocked else &@as([8]bool, @splat(false)), law, &p);
+        try testing.expect(try sampled.excess(&first, &p) < 4);
+        const q = p[6];
+        try testing.expect(try sampled.excess(&kept, &.{ 1 - q, q * (1 - q), q * q }) < 4);
     };
 }
 

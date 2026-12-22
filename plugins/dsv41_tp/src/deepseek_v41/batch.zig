@@ -19,6 +19,7 @@ const ablation = @import("ablation.zig");
 const engram = @import("engram.zig");
 const round = @import("round.zig");
 const engram_wide = @import("engram_wide.zig");
+const sampled = @import("sampled.zig");
 const expert_vote = @import("expert_vote.zig");
 const dspark = @import("dspark.zig");
 const trace = @import("trace.zig");
@@ -101,6 +102,8 @@ pub const Group = struct {
     int8: bool = false,
     /// The next drafts, submitted when a greedy round closes.
     ahead: bool = false,
+    /// Sampled requests in the fused round (sampled.zig).
+    sampled: bool = false,
     /// Drafts a block, past what the pack's drafter was trained for; 0: the pack's.
     block: usize = 0,
     /// The most requests a round groups.
@@ -131,6 +134,7 @@ pub const Group = struct {
         g.int8 = if (std.c.getenv("DSV41TP_INT8_HEAD")) |s| std.mem.eql(u8, std.mem.span(s), "1") else false;
         g.block = round.longBlock(if (std.c.getenv("DSV41TP_DRAFT_BLOCK")) |s| std.mem.span(s) else null);
         g.ahead = if (std.c.getenv("DSV41TP_DRAFT_AHEAD")) |s| std.mem.eql(u8, std.mem.span(s), "1") else false;
+        g.sampled = if (std.c.getenv("DSV41TP_SAMPLED")) |s| std.mem.eql(u8, std.mem.span(s), "1") else false;
         g.splits = dkern.attn.mostSplits(if (std.c.getenv("DSV41TP_ATTN_SPLITS")) |s| std.mem.span(s) else null);
         return g;
     }
@@ -148,7 +152,7 @@ test "group settings: no row limit, vote or wider group without the matrix-unit 
     try std.testing.expectEqual(Group{ .engram = true }, Group.parse(null, "80", "3", "1", null));
     try std.testing.expectEqual(Group{ .nax = true, .rows = 80, .vote = .{ .best = 3 } }, Group.parse("1", "80", "3", null, null));
     try std.testing.expectEqual(Group{ .nax = true, .rows = 128, .slots = 64 }, Group.parse("1", "128", null, null, "64"));
-    const all = [_]Group{ .{}, .{ .int8 = true }, .{ .ahead = true }, .{ .block = 7 }, .{ .engram = true }, .parse("1", null, null, null, null), .parse("1", "80", null, null, null), .parse("1", "128", null, null, null), .parse("1", "80", "2", null, null), .parse("1", "80", "2,1,65", null, null), .parse("1", "80", "2,1,65,3", null, null), .parse("1", "80", "3", null, null), .parse("1", "128", "5", null, null), .parse("1", "80", "3", "1", null), .parse("1", "128", null, null, "32"), .parse("1", "128", null, null, "64"), .parse("1", "128", "5", "1", "64"), .parse("1", "128", "3,2", "1", "32"), .parse("1", "128", "3,2", "1", "64"), .parse("1", "128", "3,1", "1", "64"), .parse("1", "128", "3", "1", "64"), .parse("1", "128", "5,5", "1", "64"), .{ .overlap = .attention }, .{ .overlap = .experts }, .{ .splits = 5 }, .{ .proj = true }, .{ .draft = .{ .on = true } }, .{ .draft = .{ .on = true, .rule = .{ .best = 2, .alone = 2 } } }, .{ .draft = .{ .on = true, .rule = .{ .best = 1, .alone = 2 } } }, .parse("1", "128", "3,2,65", "1", "32"), .parse("1", "128", "3,2,66", "1", "32") };
+    const all = [_]Group{ .{}, .{ .int8 = true }, .{ .ahead = true }, .{ .sampled = true }, .{ .block = 7 }, .{ .engram = true }, .parse("1", null, null, null, null), .parse("1", "80", null, null, null), .parse("1", "128", null, null, null), .parse("1", "80", "2", null, null), .parse("1", "80", "2,1,65", null, null), .parse("1", "80", "2,1,65,3", null, null), .parse("1", "80", "3", null, null), .parse("1", "128", "5", null, null), .parse("1", "80", "3", "1", null), .parse("1", "128", null, null, "32"), .parse("1", "128", null, null, "64"), .parse("1", "128", "5", "1", "64"), .parse("1", "128", "3,2", "1", "32"), .parse("1", "128", "3,2", "1", "64"), .parse("1", "128", "3,1", "1", "64"), .parse("1", "128", "3", "1", "64"), .parse("1", "128", "5,5", "1", "64"), .{ .overlap = .attention }, .{ .overlap = .experts }, .{ .splits = 5 }, .{ .proj = true }, .{ .draft = .{ .on = true } }, .{ .draft = .{ .on = true, .rule = .{ .best = 2, .alone = 2 } } }, .{ .draft = .{ .on = true, .rule = .{ .best = 1, .alone = 2 } } }, .parse("1", "128", "3,2,65", "1", "32"), .parse("1", "128", "3,2,66", "1", "32") };
     for (all, 0..) |a, i| for (all[0..i]) |b| try std.testing.expect(a.word() != b.word());
     for ([_]?[]const u8{ null, "", "0", "3", "12", "true" }) |v| try std.testing.expectEqual(Overlap.none, Overlap.parse(v));
     try std.testing.expectEqual(Overlap.attention, Overlap.parse("1"));
@@ -214,6 +218,9 @@ pub const Kernels = struct {
     overlap_engram: Overlap = .none,
     /// A greedy round's close submits the next drafts, so they run while the host hands out tokens and plans.
     draft_ahead: bool = false,
+    /// A group round takes sampled requests too, each row drawing its own word.
+    sampled: bool = false,
+    draws: sampled.Draws = .{},
     splits: usize = dkern.attn.MAX_SPLITS,
     // Optional CPU timestamps for the private two-rank comparison. No extra GPU fences.
     audit: bool = false,
@@ -308,6 +315,8 @@ pub const Kernels = struct {
             k.overlap_engram = group.overlap;
             k.draft_ahead = group.ahead and m.dspark != null;
             if (group.ahead) log.info("[dsv41_tp] DSV41TP_DRAFT_AHEAD=1 submits the next drafts when a greedy round closes {s}\n", .{if (k.draft_ahead) "on" else "off"});
+            k.sampled = group.sampled;
+            if (group.sampled) log.info("[dsv41_tp] DSV41TP_SAMPLED=1 sampled requests join the fused group round\n", .{});
             k.splits = group.splits;
             if (group.splits < dkern.attn.MAX_SPLITS) log.info("[dsv41_tp] DSV41TP_ATTN_SPLITS={d} cuts a row's attention into at most that many parts from 33 rows, where its keys fit\n", .{group.splits});
             switch (group.overlap) {
@@ -351,6 +360,7 @@ pub const Kernels = struct {
         if (k.moe_nax) |x| x.deinit();
         if (k.wide_proj) |x| x.deinit();
         if (k.int8_head) |x| x.deinit();
+        k.draws.drop();
         dsv41.hold(&k.int8_best, none);
         if (k.vote) |x| _ = mlx.mlx_fast_metal_kernel_free(x);
         if (k.rope) |x| _ = mlx.mlx_fast_metal_kernel_free(x);
@@ -634,10 +644,10 @@ pub fn step(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []co
     return logits;
 }
 
-pub const Block = struct { st: *State, ids: []const u32 };
+pub const Block = struct { st: *State, ids: []const u32, law: sampled.Law = .{} };
 
 /// Open one verify per slot. Each caller-owned result covers just its block. Greedy steps supply
-/// a greedy_mask (possibly empty) for token ids. Split verifies need full logits.
+/// a greedy_mask (possibly empty) for token ids, drawn by each block's law. Split verifies need full logits.
 pub fn verify(m: *Model, gpa: std.mem.Allocator, blocks: []const Block, results: []A, greedy_mask: ?A) !void {
     if (blocks.len == 0 or blocks.len > round.max_slots or blocks.len != results.len) return error.Dsv41BatchWidth;
     var total: usize = 0;
@@ -647,6 +657,8 @@ pub fn verify(m: *Model, gpa: std.mem.Allocator, blocks: []const Block, results:
     var states: [max_rows]*State = undefined;
     var ids: [max_rows]u32 = undefined;
     var n: usize = 0;
+    const draws = &m.batch.draws;
+    draws.begin();
     for (blocks) |block| {
         const st = block.st;
         const rows = block.ids.len;
@@ -658,6 +670,7 @@ pub fn verify(m: *Model, gpa: std.mem.Allocator, blocks: []const Block, results:
         st.verify = .{ .n0 = st.n, .rows = rows, .pend = pend };
         @memset(states[n..][0..rows], st);
         @memcpy(ids[n..][0..rows], block.ids);
+        draws.add(block.law, rows);
         n += rows;
     }
     var sc = Scope.init(gpa, m.s);
@@ -751,7 +764,9 @@ fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u
 
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
-    const result = if (greedy_mask) |mask|
+    const result = if (greedy_mask) |mask| if (m.batch.draws.sampled)
+        try m.batch.draws.pick(&sc, m, try headRows(&sc, m, &b), mask)
+    else
         try int8Winners(&sc, m, &b, mask) orelse try dspark.greedyHead(&sc, m, try headRows(&sc, m, &b), mask)
     else
         try dsv41.headJoin(&sc, m, try headRows(&sc, m, &b));
