@@ -96,6 +96,8 @@ pub const Group = struct {
     engram: bool = false,
     /// The output projections and the index layers' products on wide launches (wide_proj.zig).
     proj: bool = false,
+    /// The output head in int8 (int8_head.zig).
+    int8: bool = false,
     /// The most requests a round groups.
     slots: usize = round.default_slots,
     overlap: Overlap = .none,
@@ -121,6 +123,7 @@ pub const Group = struct {
         g.overlap = .parse(if (std.c.getenv("DSV41TP_OVERLAP_ENGRAM")) |s| std.mem.span(s) else null);
         if (g.nax) g.draft = .parse(if (std.c.getenv("DSV41TP_DRAFT_EXPERTS")) |s| std.mem.span(s) else null);
         g.proj = if (std.c.getenv("DSV41TP_WIDE_PROJ")) |s| std.mem.eql(u8, std.mem.span(s), "1") else false;
+        g.int8 = if (std.c.getenv("DSV41TP_INT8_HEAD")) |s| std.mem.eql(u8, std.mem.span(s), "1") else false;
         g.splits = dkern.attn.mostSplits(if (std.c.getenv("DSV41TP_ATTN_SPLITS")) |s| std.mem.span(s) else null);
         return g;
     }
@@ -138,7 +141,7 @@ test "group settings: no row limit, vote or wider group without the matrix-unit 
     try std.testing.expectEqual(Group{ .engram = true }, Group.parse(null, "80", "3", "1", null));
     try std.testing.expectEqual(Group{ .nax = true, .rows = 80, .vote = .{ .best = 3 } }, Group.parse("1", "80", "3", null, null));
     try std.testing.expectEqual(Group{ .nax = true, .rows = 128, .slots = 64 }, Group.parse("1", "128", null, null, "64"));
-    const all = [_]Group{ .{}, .{ .engram = true }, .parse("1", null, null, null, null), .parse("1", "80", null, null, null), .parse("1", "128", null, null, null), .parse("1", "80", "2", null, null), .parse("1", "80", "3", null, null), .parse("1", "128", "5", null, null), .parse("1", "80", "3", "1", null), .parse("1", "128", null, null, "32"), .parse("1", "128", null, null, "64"), .parse("1", "128", "5", "1", "64"), .parse("1", "128", "3,2", "1", "32"), .parse("1", "128", "3,2", "1", "64"), .parse("1", "128", "3,1", "1", "64"), .parse("1", "128", "3", "1", "64"), .parse("1", "128", "5,5", "1", "64"), .{ .overlap = .attention }, .{ .overlap = .experts }, .{ .splits = 5 }, .{ .proj = true }, .{ .draft = .{ .on = true } }, .{ .draft = .{ .on = true, .rule = .{ .best = 2, .alone = 2 } } }, .{ .draft = .{ .on = true, .rule = .{ .best = 1, .alone = 2 } } }, .parse("1", "128", "3,2,65", "1", "32"), .parse("1", "128", "3,2,66", "1", "32") };
+    const all = [_]Group{ .{}, .{ .int8 = true }, .{ .engram = true }, .parse("1", null, null, null, null), .parse("1", "80", null, null, null), .parse("1", "128", null, null, null), .parse("1", "80", "2", null, null), .parse("1", "80", "3", null, null), .parse("1", "128", "5", null, null), .parse("1", "80", "3", "1", null), .parse("1", "128", null, null, "32"), .parse("1", "128", null, null, "64"), .parse("1", "128", "5", "1", "64"), .parse("1", "128", "3,2", "1", "32"), .parse("1", "128", "3,2", "1", "64"), .parse("1", "128", "3,1", "1", "64"), .parse("1", "128", "3", "1", "64"), .parse("1", "128", "5,5", "1", "64"), .{ .overlap = .attention }, .{ .overlap = .experts }, .{ .splits = 5 }, .{ .proj = true }, .{ .draft = .{ .on = true } }, .{ .draft = .{ .on = true, .rule = .{ .best = 2, .alone = 2 } } }, .{ .draft = .{ .on = true, .rule = .{ .best = 1, .alone = 2 } } }, .parse("1", "128", "3,2,65", "1", "32"), .parse("1", "128", "3,2,66", "1", "32") };
     for (all, 0..) |a, i| for (all[0..i]) |b| try std.testing.expect(a.word() != b.word());
     for ([_]?[]const u8{ null, "", "0", "3", "12", "true" }) |v| try std.testing.expectEqual(Overlap.none, Overlap.parse(v));
     try std.testing.expectEqual(Overlap.attention, Overlap.parse("1"));
@@ -195,6 +198,10 @@ pub const Kernels = struct {
     engram_wide: bool = false,
     /// A wide round's output projections; with it the index layers' products take every row at once.
     wide_proj: ?dkern.wide_proj.Kernel = null,
+    int8_head: ?dkern.int8_head.Kernel = null,
+    /// The last round's winners before the exchange, held for the audit only.
+    int8_best: A = none,
+    int8_seen: dkern.int8_head.Seen = .{},
     draft_act: ?@import("draft_act.zig").Activation = null,
     markov: ?@import("markov.zig").Kernels = null,
     overlap_engram: Overlap = .none,
@@ -259,6 +266,10 @@ pub const Kernels = struct {
             if (group.proj) {
                 if (kit.mlx_device.naxAvailable() and kit.mlx_device.device().osAtLeast(27, 0)) k.wide_proj = try dkern.wide_proj.Kernel.build();
                 log.info("[dsv41_tp] DSV41TP_WIDE_PROJ=1 wide output and index projections at 33 to 128 rows {s}\n", .{if (k.wide_proj != null) "on" else "off"});
+            }
+            if (group.int8) {
+                if (m.head_part.int8 != null) k.int8_head = try dkern.int8_head.Kernel.build();
+                log.info("[dsv41_tp] DSV41TP_INT8_HEAD=1 int8 output head at 33 to 256 rows, the trunk's winners scored again in BF16 {s}\n", .{if (k.int8_head != null) "on" else "off"});
             }
             if (group.nax) {
                 if (kit.mlx_device.naxAvailable()) k.moe_nax = try dkern.moe_nax.build();
@@ -328,6 +339,8 @@ pub const Kernels = struct {
         if (k.draft_act) |*a| a.deinit();
         if (k.moe_nax) |x| x.deinit();
         if (k.wide_proj) |x| x.deinit();
+        if (k.int8_head) |x| x.deinit();
+        dsv41.hold(&k.int8_best, none);
         if (k.vote) |x| _ = mlx.mlx_fast_metal_kernel_free(x);
         if (k.rope) |x| _ = mlx.mlx_fast_metal_kernel_free(x);
         if (k.kv_row) |x| _ = mlx.mlx_fast_metal_kernel_free(x);
@@ -725,8 +738,10 @@ fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u
 
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
-    const part = try headRows(&sc, m, &b);
-    const result = if (greedy_mask) |mask| try dspark.greedyHead(&sc, m, part, mask) else try dsv41.headJoin(&sc, m, part);
+    const result = if (greedy_mask) |mask|
+        try int8Winners(&sc, m, &b, mask) orelse try dspark.greedyHead(&sc, m, try headRows(&sc, m, &b), mask)
+    else
+        try dsv41.headJoin(&sc, m, try headRows(&sc, m, &b));
     try dsv41.asyncEvalAll(&.{result});
     try b.lap(.head, result);
     for (states) |st| st.n += 1;
@@ -735,6 +750,17 @@ fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u
         if (timer) |t| t.lap(.draft_staging, trace.now());
     }
     return sc.out(result);
+}
+
+/// A wide greedy group's winners by the int8 head, or null where it does not serve them.
+fn int8Winners(sc: *Scope, m: *Model, b: *const Step, mask: A) !?A {
+    const k = m.batch.int8_head orelse return null;
+    const w = if (m.head_part.int8) |*w| w else return null;
+    if (b.slots < 2 or b.slots > m.batch.group_slots or b.states.len < dkern.int8_head.least) return null;
+    const h = try sc.rms(try dsv41.hcCollapse(sc, b.sp.xs[0], b.sp.pres[0]), m.norm, m.cfg.rms_norm_eps);
+    const best = try k.best(sc, w, h, mask, m.head_part.lo) orelse return null;
+    if (m.batch.audit) dsv41.hold(&m.batch.int8_best, best);
+    return try dspark.joinBest(sc, m, try sc.slice(best, 1, 0, 2));
 }
 
 /// B3 collapses each request separately, then normalizes and projects the joined rows.

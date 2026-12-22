@@ -364,6 +364,8 @@ pub const HeadPart = struct {
     hi: usize,
     rows: usize,
     size: usize,
+    /// `DSV41TP_INT8_HEAD`: the same columns for a wide round (int8_head.zig).
+    int8: ?dkern.int8_head.Weights = null,
 };
 
 /// Rank `rank` of `size`'s rows of a `vocab`-row head: `ceil(vocab / size)` each, the last rank what remains.
@@ -714,8 +716,10 @@ fn headPart(m: *Dsv41Model, w: *Weights, l: Lin, t: Shard) !HeadPart {
         @field(p, f) = try ownRows(m, @field(l, f), r.lo, r.hi);
         release(m, w, @field(l, f));
     };
+    // Before the dense weights go: the int8 head keeps them.
+    const int8 = if (batch.Group.requested().int8 and p.s.ctx == null) try dkern.int8_head.load(m, p.w) else null;
     if (m.speed.quantizeHead() and p.s.ctx == null) p = try quantizeLin(m, w, p, 8, 64);
-    return .{ .lin = p, .lo = r.lo, .hi = r.hi, .rows = r.rows, .size = t.size };
+    return .{ .lin = p, .lo = r.lo, .hi = r.hi, .rows = r.rows, .size = t.size, .int8 = int8 };
 }
 
 /// Rows `[lo, hi)` of the 2-D `x`, in a buffer of their own, evaluated and owned by `m`.

@@ -428,7 +428,9 @@ fn pickWith(sc: *Scope, m: *const Model, h: A, first: A, gather: *const fn (A) a
     const N = dim(first, 0);
     const B = @divExact(dim(h, 0), N);
     const shape = [_]c_int{ ci(N), ci(B), -1 };
-    const scores2d = try sc.astype(try part.lin.apply(sc, try sc.rms(h, hd.norm, m.cfg.rms_norm_eps)), .float32);
+    const normed = try sc.rms(h, hd.norm, m.cfg.rms_norm_eps);
+    const wide = if (m.batch.int8_head) |k| (if (part.int8) |*w| try k.scores(sc, w, normed) else null) else null;
+    const scores2d = try sc.astype(wide orelse try part.lin.apply(sc, normed), .float32);
     if (N == 1 and B == 5) {
         if (kernels) |mk| return mk.chain(sc, m, scores2d, h, first, gather);
     }
@@ -498,9 +500,13 @@ pub fn greedyHead(sc: *Scope, m: *const Model, logits: A, mask: A) !A {
         const kept = if (mask.ctx == null) all else try sc.where(mask, try sc.f(-std.math.inf(f32)), all);
         return sc.astype(try argmax(sc, kept), .int32);
     }
+    return joinBest(sc, m, try localBest(sc, part, logits, mask));
+}
+
+/// The ranks' own winners, `[rows, 2]` of score and local column, as the vocabulary's ids.
+pub fn joinBest(sc: *Scope, m: *const Model, best: A) !A {
     const gather = dsv41.clusterHooks().tp_gather orelse return error.DsvTpNotJoined;
-    const best = try localBest(sc, part, logits, mask);
-    return rankBest(sc, part, try sc.keep(try gather(best)));
+    return rankBest(sc, &m.head_part, try sc.keep(try gather(best)));
 }
 
 fn localBest(sc: *Scope, part: *const dsv41.HeadPart, logits: A, mask: A) !A {

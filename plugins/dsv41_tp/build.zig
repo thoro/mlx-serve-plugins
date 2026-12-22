@@ -49,6 +49,10 @@ pub fn build(b: *std.Build) void {
     proj.has_side_effects = true;
     proj.setEnvironmentVariable("DSV41TP_WIDE_PROJ_BENCH", "1");
     b.step("wide-proj-bench", "Compare a wide round's projections with MLX's quantized product on Metal").dependOn(&proj.step);
+    const head = b.addRunArtifact(b.addTest(.{ .root_module = m, .filters = &.{"int8 head microbenchmark"} }));
+    head.has_side_effects = true;
+    head.setEnvironmentVariable("DSV41TP_INT8_HEAD_BENCH", "1");
+    b.step("int8-head-bench", "Compare the 8-bit output head with the int8 one on Metal").dependOn(&head.step);
     const engram = b.addRunArtifact(b.addTest(.{ .root_module = m, .filters = &.{"engram projection microbenchmark"} }));
     engram.has_side_effects = true;
     engram.setEnvironmentVariable("DSV41TP_ENGRAM_BENCH", "1");

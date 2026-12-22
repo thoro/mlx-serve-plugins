@@ -550,6 +550,18 @@ fn draftStepGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.Forward
     return .ok;
 }
 
+/// How many columns the int8 head left open in this round's rows. The winners just waited for came from them.
+fn auditHead(k: *batch.Kernels) !void {
+    const best = k.int8_best;
+    try dsv41.evalAll(&.{best});
+    k.int8_seen.note((mlx.mlx_array_data_float32(best) orelse return error.NoData)[0..mlx.mlx_array_size(best)]);
+    dsv41.hold(&k.int8_best, .{ .ctx = null });
+    const s = &k.int8_seen;
+    if (s.rows < 4096) return;
+    kit.log.info("[int8-head] rows={d} open columns mean={d:.1} most={d:.0} rows past {d}={d}\n", .{ s.rows, s.sum / @as(f64, @floatFromInt(s.rows)), s.most, @import("src/deepseek_v41/decode/int8_head.zig").scored_again, s.over });
+    s.* = .{};
+}
+
 /// Evaluate all winner IDs together, then settle each slot to its own prefix in host order.
 fn stepRounds(m: *Model, fs: []const abi.Forward, outs: []abi.ForwardOut) !void {
     if (m.mdl.batch.trace) |*t| beginTrace(t, fs.len);
@@ -562,6 +574,7 @@ fn stepRounds(m: *Model, fs: []const abi.Forward, outs: []abi.ForwardOut) !void 
     };
     if (m.mdl.batch.trace) |*t| t.round.verify.lap(.cut_overhead, trace.now());
     try dsv41.evalAll(ids);
+    if (m.mdl.batch.int8_best.ctx != null) try auditHead(&m.mdl.batch);
     var accepted: [round.max_slots]u32 = undefined;
     for (rounds, ids, outs, accepted[0..fs.len]) |*r, id, *out, *keep| {
         const n = 1 + r.block.n;
@@ -1029,6 +1042,14 @@ test "wide proj microbenchmark" {
     try @import("src/deepseek_v41/decode/wide_proj.zig").microBenchmark();
 }
 
+test "int8 head microbenchmark" {
+    const flag = std.c.getenv("DSV41TP_INT8_HEAD_BENCH") orelse return error.SkipZigTest;
+    if (!std.mem.eql(u8, std.mem.span(flag), "1")) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.virtualGpu()) return error.NeedsMetal;
+    try @import("src/deepseek_v41/decode/int8_head.zig").microBenchmark();
+}
+
 test "moe nax microbenchmark" {
     const flag = std.c.getenv("DSV41TP_MOE_NAX_BENCH") orelse return error.SkipZigTest;
     if (!std.mem.eql(u8, std.mem.span(flag), "1")) return error.SkipZigTest;
@@ -1213,6 +1234,7 @@ test {
     _ = @import("src/deepseek_v41/decode/qmv_twin.zig");
     _ = @import("src/deepseek_v41/decode/moe_nax.zig");
     _ = @import("src/deepseek_v41/decode/wide_proj.zig");
+    _ = @import("src/deepseek_v41/decode/int8_head.zig");
     _ = @import("src/deepseek_v41/expert_vote.zig");
     _ = @import("src/deepseek_v41/engram_wide.zig");
     _ = @import("src/deepseek_v41/prompt/seq_split.zig");
