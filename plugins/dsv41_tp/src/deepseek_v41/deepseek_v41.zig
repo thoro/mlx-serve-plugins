@@ -7456,8 +7456,9 @@ test "dsv41_tp solo verify: a full round pools in one launch with each row's wor
         m.layers = @as(*[1]Layer, &ly);
         const proj = if (ratio == 2) try noise.of(&sc, &.{ n, 1024 }, .float32, 4) else try noise.of(&sc, &.{ n, 512 }, .bfloat16, 4);
         var got: [2][2]A = undefined;
-        // A command buffer that ran can hold a cache a moment longer, and an append then copies it: so a few tries.
-        for (&got, [_]bool{ true, false }) |*g, whole| for (1..6) |tried| {
+        for (&got, [_]bool{ true, false }) |*g, whole| {
+            // MLX writes in place only where the buffer is at most 16 KB larger than its array; a pooled one may be more.
+            try mlx.check(mlx.mlx_clear_cache());
             var layers = [_]LState{.{ .win = try Ring.init(4, 1, .bfloat16, s) }};
             const ls = &layers[0];
             defer ls.deinit();
@@ -7484,16 +7485,13 @@ test "dsv41_tp solo verify: a full round pools in one launch with each row's wor
                 defer st.verify.?.deinit(t.allocator);
                 try t.expect(try poolVerify(&round, &m, &st, 0, proj));
                 try evalAll(&.{ ls.comp.?.buf, ls.idx_k.?.buf });
-                const after = [_]usize{ noise.place(&ls.comp.?), noise.place(&ls.idx_k.?) };
-                if (tried < 5 and !std.mem.eql(usize, &before, &after)) continue;
-                try t.expectEqual(before, after);
+                try t.expectEqual(before, [_]usize{ noise.place(&ls.comp.?), noise.place(&ls.idx_k.?) });
             } else for (0..n) |k| try t.expect(try compressFused(&round, &m, &st, 0, try round.slice(proj, 0, k, k + 1), p0 + k));
             const end = (p0 + n) / ratio;
             try t.expectEqual([_]usize{ end, end }, [_]usize{ ls.comp.?.used, ls.idx_k.?.used });
             for (g, [_]*Rows{ &ls.comp.?, &ls.idx_k.? }) |*o, r| o.* = try sc.keep(try r.view(end, s));
             try evalAll(g);
-            break;
-        };
+        }
         for (got[0], got[1]) |a, b| {
             var eq = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(eq);
