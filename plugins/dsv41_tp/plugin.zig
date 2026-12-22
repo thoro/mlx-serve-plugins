@@ -758,7 +758,7 @@ fn closeRounds(m: *Model, rounds: []const Round, accepted: []const u32, outs: []
 }
 
 /// The settings every cut of a prompt and of a batch follows from, checked at load: equal builds cut alike.
-const plan_word: u32 = @truncate(std.hash.Wyhash.hash(0, version ++ std.fmt.comptimePrint(" grouped-grid=2 prefix=2 images=1 chunk={d} step={d} greedy_group={d}", .{ dsv41.prompt_chunk, batch.max_states, round.max_slots })));
+const plan_word: u32 = @truncate(std.hash.Wyhash.hash(0, version ++ std.fmt.comptimePrint(" grouped-grid=2 prefix=2 images=1 whole=1 chunk={d} step={d} greedy_group={d}", .{ dsv41.prompt_chunk, batch.max_states, round.max_slots })));
 
 /// A prompt's first forward, before anything is built: both ranks' rows, logits mode and ids gathered and compared. The
 /// host hands both ranks the same forward and nothing else tells a rank what the other runs, so a difference fails the
