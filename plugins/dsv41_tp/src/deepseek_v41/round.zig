@@ -58,6 +58,24 @@ pub fn stageWidth(block: usize, slots: usize, rows: usize) usize {
     return @min(block, rows / slots - 1);
 }
 
+/// `DSV41TP_DRAFT_BLOCK`: a longer block than the one the drafter was trained on, up to 8. Anything else keeps the pack's.
+pub fn longBlock(value: ?[]const u8) usize {
+    const n = std.fmt.parseInt(usize, value orelse return 0, 10) catch return 0;
+    return if (n <= 8) n else 0;
+}
+
+/// A long block only as far as one wide draft launch of `launch` rows takes the whole group, at least the `trained` one.
+pub fn longWidth(width: usize, trained: usize, slots: usize, launch: usize) usize {
+    return if (width > trained) @max(trained, @min(width, launch / slots)) else width;
+}
+
+test "dsv41_tp round: a longer block keeps to one draft launch and never cuts the trained one" {
+    for ([_]?[]const u8{ null, "", "x", "-7", "9", "70" }) |v| try testing.expectEqual(0, longBlock(v));
+    try testing.expectEqual(7, longBlock("7"));
+    for ([_][3]usize{ .{ 1, 7, 7 }, .{ 16, 7, 7 }, .{ 22, 7, 7 }, .{ 25, 7, 6 }, .{ 32, 7, 5 }, .{ 40, 6, 5 }, .{ 48, 4, 4 } }) |c|
+        try testing.expectEqual(c[2], longWidth(c[1], 5, c[0], 160));
+}
+
 /// The rows the stages draft for. A round of one M9 pass drafts what it verifies. A wider one drafts up to twice that, and
 /// `fit` keeps the likeliest.
 pub fn stageRows(limit: usize, pass: usize) usize {

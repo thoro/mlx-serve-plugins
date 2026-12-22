@@ -378,6 +378,7 @@ pub fn cpuGroups(comptime P: type) !void {
             .stages = &.{},
             .targets = &.{},
             .block = 3,
+            .trained = 3,
             .heads = .{
                 .main_proj = undefined,
                 .main_norm = undefined,

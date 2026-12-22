@@ -37,6 +37,8 @@ pub const Weights = struct {
     targets: []const u8,
     /// Tokens a block drafts.
     block: usize,
+    /// And how many the drafter was trained on.
+    trained: usize,
     heads: Heads,
 
     pub fn target(d: *const Weights, li: usize) ?usize {
@@ -67,7 +69,8 @@ pub fn load(m: *Model, w: *dsv41.Weights) !?Weights {
         log.warn("[dsv41_tp] the pack has no DSpark stages: no drafts\n", .{});
         return null;
     }
-    const block: usize = c.dsv4_dspark_block_size;
+    const trained: usize = c.dsv4_dspark_block_size;
+    const block = @max(trained, batch.Group.requested().block);
     if (n > max_stages or targets == 0 or block > round.max_drafts) return error.Dsv41DsparkShape;
     const stages = try m.gpa.alloc(Layer, n);
     errdefer m.gpa.free(stages);
@@ -77,11 +80,12 @@ pub fn load(m: *Model, w: *dsv41.Weights) !?Weights {
     const whole = try dense(m, w, rank, "mtp.{d}.markov_head.", .{ "markov_w2", "head" }, last, m.act);
     const head = try dsv41.ownRows(m, whole, m.head_part.lo, m.head_part.hi);
     dsv41.release(m, w, whole);
-    log.info("[dsv41_tp] DSpark: {d} stages draft {d} tokens a round, split over the ranks\n", .{ n, block });
+    log.info("[dsv41_tp] DSpark: {d} stages draft {d} tokens a round, trained on {d}, split over the ranks\n", .{ n, block, trained });
     return .{
         .stages = stages,
         .targets = m.cfg.dsv4_dspark_target_layers[0..targets],
         .block = block,
+        .trained = trained,
         .heads = .{
             .main_proj = try dsv41.getLin(w, c.hidden_size * targets, "mtp.0.main_proj", .{}),
             .main_norm = try dsv41.ownCast(m, try dsv41.getW(w, "mtp.0.main_norm.weight", .{}), m.act),
@@ -594,7 +598,7 @@ test "dsv41_tp solo commit: the kept prefix projects with the same words as one 
     const x = try sc.astype(try sc.reshape(try sc.arange(0, dsv41.RING_SLACK * 8), &.{ dsv41.RING_SLACK, 8 }), .float32);
     const norm = try sc.ones(&.{3}, .float32);
     m.cfg = .{ .rms_norm_eps = 1e-5 };
-    m.dspark = .{ .stages = &.{}, .targets = &.{}, .block = 3, .heads = undefined };
+    m.dspark = .{ .stages = &.{}, .targets = &.{}, .block = 3, .trained = 3, .heads = undefined };
     m.dspark.?.heads.main_proj = w;
     m.dspark.?.heads.main_norm = norm;
     var rows: [dsv41.RING_SLACK]A = undefined;

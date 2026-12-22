@@ -425,6 +425,13 @@ fn beginTrace(t: *trace.Trace, slots: usize) void {
     t.beginRound(slots, trace.now());
 }
 
+/// How many tokens the stages draft for each of `slots` requests.
+fn draftWidth(m: *const Model, slots: usize) usize {
+    const d = &m.mdl.dspark.?;
+    const width = round.stageWidth(d.block, slots, round.stageRows(m.mdl.batch.round_rows, dsv41.tp_moe_cap));
+    return round.longWidth(width, d.trained, slots, @import("src/deepseek_v41/decode/moe_nax.zig").draft_rows);
+}
+
 /// The host can mix copies, stage drafts and plain tokens in one verify. Compact just the stage
 /// inputs, then put every block back in host order for the single trunk pass.
 fn openRounds(m: *Model, fs: []const abi.Forward, rounds: []Round, results: []A, greedy_mask: ?A) !void {
@@ -434,8 +441,7 @@ fn openRounds(m: *Model, fs: []const abi.Forward, rounds: []Round, results: []A,
     var ready: [round.max_slots]?*round.Block = @splat(null);
     var count: usize = 0;
     const limit = m.mdl.batch.round_rows;
-    const staged = m.mdl.dspark.?.block;
-    const width = round.stageWidth(staged, fs.len, round.stageRows(limit, dsv41.tp_moe_cap));
+    const width = draftWidth(m, fs.len);
     var early: usize = 0;
     for (fs, rounds) |*f, *r| {
         const slot = f.slots.slice()[0];
@@ -639,7 +645,7 @@ fn draftAhead(m: *Model, fs: []const abi.Forward, rounds: []const Round, outs: [
         a.n += 1;
     }
     if (a.n == 0) return;
-    a.width = round.stageWidth(d.block, a.n, round.stageRows(m.mdl.batch.round_rows, dsv41.tp_moe_cap));
+    a.width = draftWidth(m, a.n);
     a.picked = try dspark.submit(m.mdl, gpa, states[0..a.n], first[0..a.n], a.width);
 }
 
@@ -1332,7 +1338,7 @@ test "dsv41_tp prefix: both pool parities survive wrap, row growth, donor releas
     var m = bareModel(&mdl, config.of(&p));
     defer _ = mlx.mlx_stream_free(m.s);
     var stages: [2]dsv41.Layer = undefined;
-    mdl.dspark = .{ .stages = &stages, .targets = &.{}, .block = 3, .heads = undefined };
+    mdl.dspark = .{ .stages = &stages, .targets = &.{}, .block = 3, .trained = 3, .heads = undefined };
     defer m.slots.deinit(gpa);
     var tokens: [154]u32 = undefined;
     for (&tokens, 0..) |*v, i| v.* = @intCast((i * 13 + 5) % 97);
