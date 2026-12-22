@@ -18,6 +18,7 @@ const dsv41 = @import("deepseek_v41.zig");
 const ablation = @import("ablation.zig");
 const engram = @import("engram.zig");
 const round = @import("round.zig");
+const settings = @import("settings.zig");
 const engram_wide = @import("engram_wide.zig");
 const sampled = @import("sampled.zig");
 const expert_vote = @import("expert_vote.zig");
@@ -59,7 +60,7 @@ pub const Speed = enum(i32) {
     }
 
     fn parse(value: []const u8) Speed {
-        if (std.mem.eql(u8, value, "1")) return .fast;
+        if (std.mem.eql(u8, value, "1") or std.mem.eql(u8, value, "all")) return .fast;
         if (std.mem.eql(u8, value, "head8")) return .head8;
         if (std.mem.eql(u8, value, "prefix")) return .prefix;
         return .off;
@@ -125,17 +126,16 @@ pub const Group = struct {
 
     pub fn requested() Group {
         if (Speed.requested() != .fast) return .{};
-        var v: [5]?[]const u8 = undefined;
-        for (&v, [_][*:0]const u8{ "DSV41TP_MOE_NAX", "DSV41TP_ROUND_ROWS", "DSV41TP_EXPERT_VOTE", "DSV41TP_ENGRAM_WIDE", "DSV41TP_GROUP_SLOTS" }) |*o, name| o.* = if (std.c.getenv(name)) |s| std.mem.span(s) else null;
-        var g = parse(v[0], v[1], v[2], v[3], v[4]);
-        g.overlap = .parse(if (std.c.getenv("DSV41TP_OVERLAP_ENGRAM")) |s| std.mem.span(s) else null);
-        if (g.nax) g.draft = .parse(if (std.c.getenv("DSV41TP_DRAFT_EXPERTS")) |s| std.mem.span(s) else null);
-        g.proj = if (std.c.getenv("DSV41TP_WIDE_PROJ")) |s| std.mem.eql(u8, std.mem.span(s), "1") else false;
-        g.int8 = if (std.c.getenv("DSV41TP_INT8_HEAD")) |s| std.mem.eql(u8, std.mem.span(s), "1") else false;
-        g.block = round.longBlock(if (std.c.getenv("DSV41TP_DRAFT_BLOCK")) |s| std.mem.span(s) else null);
-        g.ahead = if (std.c.getenv("DSV41TP_DRAFT_AHEAD")) |s| std.mem.eql(u8, std.mem.span(s), "1") else false;
-        g.sampled = if (std.c.getenv("DSV41TP_SAMPLED")) |s| std.mem.eql(u8, std.mem.span(s), "1") else false;
-        g.splits = dkern.attn.mostSplits(if (std.c.getenv("DSV41TP_ATTN_SPLITS")) |s| std.mem.span(s) else null);
+        const value = settings.value;
+        var g = parse(value("DSV41TP_MOE_NAX"), value("DSV41TP_ROUND_ROWS"), value("DSV41TP_EXPERT_VOTE"), value("DSV41TP_ENGRAM_WIDE"), value("DSV41TP_GROUP_SLOTS"));
+        g.overlap = .parse(value("DSV41TP_OVERLAP_ENGRAM"));
+        if (g.nax) g.draft = .parse(value("DSV41TP_DRAFT_EXPERTS"));
+        g.proj = settings.on("DSV41TP_WIDE_PROJ");
+        g.int8 = settings.on("DSV41TP_INT8_HEAD");
+        g.block = round.longBlock(value("DSV41TP_DRAFT_BLOCK"));
+        g.ahead = settings.on("DSV41TP_DRAFT_AHEAD");
+        g.sampled = settings.on("DSV41TP_SAMPLED");
+        g.splits = dkern.attn.mostSplits(value("DSV41TP_ATTN_SPLITS"));
         return g;
     }
 
@@ -163,6 +163,7 @@ test "only explicit speed settings permit a lossy conversion" {
     for ([_][]const u8{ "", "0", "false", "typo" }) |v| try std.testing.expectEqual(Speed.off, Speed.parse(v));
     try std.testing.expectEqual(Speed.head8, Speed.parse("head8"));
     try std.testing.expectEqual(Speed.fast, Speed.parse("1"));
+    try std.testing.expectEqual(Speed.fast, Speed.parse("all"));
     try std.testing.expectEqual(Speed.prefix, Speed.parse("prefix"));
     try std.testing.expect(!Speed.prefix.quantizeHead() and Speed.prefix.splitPrompt());
     try std.testing.expect(Speed.head8.quantizeHead() and !Speed.head8.splitPrompt());
@@ -247,21 +248,21 @@ pub const Kernels = struct {
         k.rope = try dsv41.buildKernel("dsv41tp_rope_rows", &.{ "x", "periods", "off", "scal" }, &.{"out"}, rope, dsv41.FP8_HEADER);
         k.kv_row = try dsv41.buildKernel("dsv41tp_kv_rows", &.{ "x", "w", "periods", "off", "eps" }, &.{"out"}, kv, dsv41.FP8_HEADER);
         k.merge = try dsv41.buildKernel("dsv41tp_attn_merge_rows", &dsv41.ATTN_MERGE_INS, &.{"out"}, merge_rows, dsv41.UNROPE_HEADER);
-        if (std.c.getenv("DSV41TP_SPLIT_MERGE")) |v| if (std.mem.eql(u8, std.mem.span(v), "1")) {
+        if (settings.on("DSV41TP_SPLIT_MERGE")) {
             k.split_merge = try buildSplitMerge();
             log.info("[dsv41_tp] DSV41TP_SPLIT_MERGE=1 enabled for pairs of matching attention blocks\n", .{});
-        };
+        }
         if (k.fast) {
-            if (std.c.getenv("DSV41TP_MOE_ACT_ROWS")) |v| if (std.mem.eql(u8, std.mem.span(v), "1")) {
+            if (settings.on("DSV41TP_MOE_ACT_ROWS")) {
                 k.draft_act = try @import("draft_act.zig").Activation.init(gpa, m);
                 log.info("[dsv41_tp] DSV41TP_MOE_ACT_ROWS=1 solo draft activation {s}\n", .{if (k.draft_act != null) "on" else "off"});
-            };
-            if (std.c.getenv("DSV41TP_MARKOV_SHARD")) |v| if (std.mem.eql(u8, std.mem.span(v), "1")) {
+            }
+            if (settings.on("DSV41TP_MARKOV_SHARD")) {
                 k.markov = try dspark.checkedMarkov(gpa, m);
                 log.info("[dsv41_tp] DSV41TP_MARKOV_SHARD=1 solo three-word gathers {s}\n", .{if (k.markov != null) "on" else "off"});
-            };
-            if (std.c.getenv("DSV41TP_WIDE_HC")) |v| {
-                k.wide_hc = std.mem.eql(u8, std.mem.span(v), "1") and m.resident_hc_fuse and
+            }
+            if (settings.on("DSV41TP_WIDE_HC")) {
+                k.wide_hc = m.resident_hc_fuse and
                     m.hc_tg == 1024 and m.act == .bfloat16 and m.cfg.hidden_size == 5120 and m.cfg.dsv4_hc_mult == 4;
                 if (k.wide_hc) log.info("[dsv41_tp] DSV41TP_WIDE_HC=1 expands once before FFN mixes at 17 to 128 rows\n", .{});
             }
@@ -751,9 +752,7 @@ fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u
     const result = if (greedy_mask) |mask| if (m.batch.draws.sampled)
         try m.batch.draws.pick(&sc, m, try headRows(&sc, m, &b), mask)
     else
-        try int8Winners(&sc, m, &b, mask) orelse try dspark.greedyHead(&sc, m, try headRows(&sc, m, &b), mask)
-    else
-        try dsv41.headJoin(&sc, m, try headRows(&sc, m, &b));
+        try int8Winners(&sc, m, &b, mask) orelse try dspark.greedyHead(&sc, m, try headRows(&sc, m, &b), mask) else try dsv41.headJoin(&sc, m, try headRows(&sc, m, &b));
     try dsv41.asyncEvalAll(&.{result});
     try b.lap(.head, result);
     for (states) |st| st.n += 1;

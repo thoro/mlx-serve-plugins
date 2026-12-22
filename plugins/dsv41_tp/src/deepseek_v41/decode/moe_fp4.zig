@@ -81,8 +81,7 @@ pub fn build(limit: f32) !Kernels {
 }
 
 pub fn requested() bool {
-    const v = std.c.getenv("DSV41TP_MOE_PACK") orelse return false;
-    return std.mem.eql(u8, std.mem.span(v), "1");
+    return @import("../settings.zig").on("DSV41TP_MOE_PACK");
 }
 
 fn usePacked(enabled: bool, rows: usize) bool {

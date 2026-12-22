@@ -41,6 +41,11 @@ With no setting, or with `DSV41TP_SPEED=0`, a dense vocabulary head stays dense.
 the two ranks selected the same setting before loading the weights. Set the environment variable on both
 processes before launch. Unknown values fall back to the default.
 
+**To serve at full speed, set `DSV41TP_SPEED=all` on both ranks.** It is `1` plus every setting below that was measured
+as a gain on two M5 Ultra Macs, at the value it was measured with (`src/deepseek_v41/settings.zig`). A setting given on
+its own keeps its own value, and `0` turns it off. The expert vote is not part of it, because it runs fewer experts: add
+`DSV41TP_EXPERT_VOTE=3,1,65` for more speed from about 16 requests.
+
 | DSV41TP_SPEED | Vocabulary head | Multi-slot attention |
 |---|---|---|
 | `0` | As stored in the pack | FP32 merge through inverse RoPE and MXFP8 `wo_a` when available |
