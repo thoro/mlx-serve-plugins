@@ -7239,6 +7239,8 @@ pub fn leadRows(L: usize, read_ahead: bool) usize {
     return if (read_ahead or L < LEAD_MIN) 0 else L / 2 / SPAN * SPAN;
 }
 pub const LEAD_MIN: usize = 4096;
+/// The fewest rows both halves of which run on the wide tiles.
+const WIDE_HALVES: usize = 6656;
 
 /// Whether this rank would run the first chunk of a prompt's rows `ids` at `pos`, which follow `hist`, whole: the page cache holds
 /// its Engram rows, so a lead has nothing to hide. The ranks hold different rows, so both must say so (`armPrompt`).
@@ -7251,8 +7253,10 @@ pub fn firstWhole(m: *const Dsv41Model, hist: []const u32, pos: usize, ids: []co
     return chunk_plan.warm(held, asked);
 }
 
-/// Whether a chunk of `rows` rows runs whole on the tiles its lead and its rest run on, so the cut moves no word.
+/// Whether a chunk of `rows` rows runs whole on the tiles its lead and its rest run on, so the cut moves no word. A chunk
+/// under `WIDE_HALVES` rows runs whole too: its halves are too short for the wide tiles, and its words measured the same.
 fn wholeServes(m: *const Dsv41Model, rows: usize, lead: usize) bool {
+    if (rows < WIDE_HALVES) return true;
     if (sequenceRows(m, rows, m.span) == null) return false;
     for ([_]usize{ rows, lead, rows - lead }) |n| if (!wideCalls(m, n)) return false;
     return true;
@@ -7387,7 +7391,7 @@ test "dsv41_tp prompt cut: a chunk runs whole only at the position both ranks ag
     var tables: [1]EngramLayer = undefined;
     m.engrams = &tables;
     // A rest of 961 rows past an 8192-row expert call has tiles of its own.
-    for ([_]usize{ 6182, 6902, 8192, 9153, 11464, 23295, 32768 }) |rows| try t.expectEqual(rows != 9153, wholeServes(&m, rows, leadRows(rows, false)));
+    for ([_]usize{ 4739, 5298, 6182, 6902, 8192, 9153, 11464, 23295, 32768 }) |rows| try t.expectEqual(rows != 9153, wholeServes(&m, rows, leadRows(rows, false)));
     var ids: [8192]u32 = @splat(3);
     var st: State = .{ .gpa = t.allocator, .layers = &.{} };
     st.n = 700;
