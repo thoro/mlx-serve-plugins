@@ -48,9 +48,11 @@ pub const Setting = struct {
     /// The picks a row keeps from `from` rows on, where picks two rows share move too; 0: one rule for all rounds.
     pairs: usize = 0,
     from: usize = pairs_from,
+    /// The most rows that may share a pick that moves in those rounds.
+    shared: usize = 2,
 
-    /// "3", "3,2" with the rule for wide rounds, or "3,2,65" with the rows it starts at, 33 to 128. The picks 1 to 5;
-    /// anything else turns the vote off.
+    /// "3", "3,2" with the rule for wide rounds, "3,2,65" with the rows it starts at, 33 to 128, or "3,1,65,3" where picks
+    /// up to three rows share move, 2 to 5. The picks 1 to 5; anything else turns the vote off.
     pub fn parse(value: ?[]const u8) Setting {
         var parts = std.mem.splitScalar(u8, value orelse return .{}, ',');
         var s: Setting = .{ .best = count(parts.next().?) };
@@ -59,6 +61,10 @@ pub const Setting = struct {
             if (s.pairs == 0) return .{};
         }
         if (parts.next()) |p| s.from = std.fmt.parseInt(usize, p, 10) catch return .{};
+        if (parts.next()) |p| {
+            s.shared = count(p);
+            if (s.shared < 2) return .{};
+        }
         return if (s.best > 0 and s.from >= 33 and s.from <= 128 and parts.next() == null) s else .{};
     }
 
@@ -68,7 +74,7 @@ pub const Setting = struct {
     }
 
     pub fn rule(s: Setting, rows: usize) Rule {
-        return if (s.pairs > 0 and rows >= s.from) .{ .best = s.pairs, .alone = 2 } else .{ .best = s.best };
+        return if (s.pairs > 0 and rows >= s.from) .{ .best = s.pairs, .alone = s.shared } else .{ .best = s.best };
     }
 };
 
@@ -100,7 +106,7 @@ pub fn note(rows: usize, r: Rule, rank: usize, draft: bool) void {
 }
 
 test "expert vote: only one to five protected picks turn it on, and only wide rounds move pairs" {
-    for ([_]?[]const u8{ null, "", "0", "6", "-1", "true", "3x", ",", "3,", ",2", "3,0", "0,2", "3,6", "3,2,1", "3,2,32", "3,2,129", "3,2,", "3,2,65,1", "3, 2" }) |v| try testing.expectEqual(Setting{}, Setting.parse(v));
+    for ([_]?[]const u8{ null, "", "0", "6", "-1", "true", "3x", ",", "3,", ",2", "3,0", "0,2", "3,6", "3,2,1", "3,2,32", "3,2,129", "3,2,", "3,2,65,1", "3,1,65,6", "3,1,65,", "3,1,65,3,1", "3, 2" }) |v| try testing.expectEqual(Setting{}, Setting.parse(v));
     try testing.expectEqual(Setting{ .best = 1 }, Setting.parse("1"));
     try testing.expectEqual(Setting{ .best = 5 }, Setting.parse("5"));
     const both: Setting = .parse("3,2");
@@ -108,6 +114,10 @@ test "expert vote: only one to five protected picks turn it on, and only wide ro
     const lower: Setting = .parse("3,2,65");
     try testing.expectEqual(Rule{ .best = 3, .alone = 1 }, lower.rule(64));
     try testing.expectEqual(Rule{ .best = 2, .alone = 2 }, lower.rule(65));
+    const three: Setting = .parse("3,1,65,3");
+    try testing.expectEqual(Rule{ .best = 3, .alone = 1 }, three.rule(64));
+    try testing.expectEqual(Rule{ .best = 1, .alone = 3 }, three.rule(65));
+    try testing.expectEqual(Setting.parse("3,1,65"), Setting.parse("3,1,65,2"));
     for ([_]usize{ 33, 80, 96 }) |n| try testing.expectEqual(Rule{ .best = 3, .alone = 1 }, both.rule(n));
     for ([_]usize{ 97, 128 }) |n| {
         try testing.expectEqual(Rule{ .best = 2, .alone = 2 }, both.rule(n));
@@ -169,14 +179,14 @@ fn used(picks: *const Picks) usize {
     return seen.count();
 }
 
-test "expert vote: strong and shared picks stay, weak picks of one row or two move to an expert that is read" {
+test "expert vote: strong and shared picks stay, weak picks of one to three rows move to an expert that is read" {
     var prng: std.Random.DefaultPrng = .init(11);
     var z: [t_rows][t_experts]f32 = undefined;
     var bias: [t_experts]f32 = undefined;
     draw(prng.random(), &z, &bias);
     var before: Picks = undefined;
     for (&z, &before) |*row, *p| pick(row, &bias, null, p);
-    for (1..6) |best| for (1..3) |alone| {
+    for (1..6) |best| for (1..4) |alone| {
         const keep = kept(&before, .{ .best = best, .alone = alone });
         var after: Picks = undefined;
         for (&z, &after) |*row, *p| pick(row, &bias, &keep, p);
@@ -201,7 +211,7 @@ test "expert vote: the launch routes as the rule does, and a row short of kept e
     var z: [t_rows][t_experts]f32 = undefined;
     var bias: [t_experts]f32 = undefined;
     draw(prng.random(), &z, &bias);
-    for ([_]usize{ 33, 80, 128, t_rows }) |rows| for ([_]Rule{ .{ .best = 1 }, .{ .best = 3 }, .{ .best = 5 }, .{ .best = 2, .alone = 2 }, .{ .best = 4, .alone = 2 } }) |rule| {
+    for ([_]usize{ 33, 80, 128, t_rows }) |rows| for ([_]Rule{ .{ .best = 1 }, .{ .best = 3 }, .{ .best = 5 }, .{ .best = 2, .alone = 2 }, .{ .best = 4, .alone = 2 }, .{ .best = 1, .alone = 3 } }) |rule| {
         const logits = try sc.keep(mlx.mlx_array_new_data(&z, &[_]c_int{ @intCast(rows), t_experts }, 2, .float32));
         const gate: dsv41.Gate = .{ .bias = try sc.keep(mlx.mlx_array_new_data(&bias, &[_]c_int{ 1, t_experts }, 2, .float32)), .scale = 2.5, .k = t_k, .norm = true };
         const first = try dsv41.routeOn(&sc, plain, gate, logits, null);
