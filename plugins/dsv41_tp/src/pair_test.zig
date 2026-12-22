@@ -56,7 +56,10 @@ const Group = struct {
         const other = &both[1 - rank];
         if (k < there.len and mlx.mlx_array_dtype(there[k]) == mlx.mlx_array_dtype(x) and std.mem.eql(c_int, mlx.getShape(there[k]), mlx.getShape(x)))
             try mlx.check(mlx.mlx_array_set(other, there[k]))
-        else {
+        else if (mlx.mlx_array_dtype(x) == .int32) {
+            // The words two ranks compare (`checkRanksAgree`) before the other one ran: zeros would be another prompt.
+            try mlx.check(mlx.mlx_array_set(other, x));
+        } else {
             const sh = mlx.getShape(x);
             try mlx.check(mlx.mlx_zeros(other, sh.ptr, sh.len, mlx.mlx_array_dtype(x), cpu orelse mlx.gpuStream()));
         }
@@ -1038,10 +1041,7 @@ pub fn ablations(comptime P: type, comptime pack: anytype) !void {
                 const f: abi.Forward = .{ .mode = if (slots.len > 1) .batched_rows else if (pos[0] == 0) .prefill else .decode, .logits = .last_row, .rows = @intCast(ids.len / slots.len), .tokens = .of(ids), .slots = .of(slots), .positions = .of(pos), .ablation = abl };
                 var out: abi.ForwardOut = .{};
                 const v = P.table.forward(m, &f, &out);
-                if (!v.isOk()) {
-                    std.debug.print("{s}\n", .{v.why.slice()});
-                    return error.Forward;
-                }
+                if (!v.isOk()) return error.Forward;
                 return .{ .ctx = out.logits.ctx };
             }
 
@@ -1120,20 +1120,25 @@ pub fn ablations(comptime P: type, comptime pack: anytype) !void {
                 const got = &p.drafted[r];
                 got[0] = try best(try p.forward(m, &.{6}, &p.prompt, &.{0}, &.{p.write}));
                 var at: usize = 1;
-                while (at < got.len) {
+                var next = got[0];
+                var pos = n;
+                // As many rounds whatever they keep: `Pair.settle` matches the ranks' collectives by their order.
+                for (1..got.len) |_| {
                     var ask: Ask = undefined;
                     const abl = try ask.of(p, &.{p.write});
                     defer ask.deinit();
-                    const f: abi.Forward = .{ .mode = .decode, .rows = 1, .tokens = .of(got[at - 1 ..][0..1]), .slots = .of(&.{6}), .positions = .of(&.{n + @as(u32, @intCast(at)) - 1}), .accept_cap = 3, .ablation = abl };
+                    const f: abi.Forward = .{ .mode = .decode, .rows = 1, .tokens = .of(&.{next}), .slots = .of(&.{6}), .positions = .of(&.{pos}), .accept_cap = 3, .ablation = abl };
                     var out: abi.ForwardOut = .{};
                     if (!P.drafter.step(m, &f, &out).isOk()) return error.Round;
+                    next = out.round.next_token;
+                    pos = @intCast(out.round.position);
                     // A round's tokens start with the one it was given; the next token follows them.
                     for (out.round.tokens[1..out.round.n]) |id| if (at < got.len) {
                         got[at] = id;
                         at += 1;
                     };
                     if (at < got.len) {
-                        got[at] = out.round.next_token;
+                        got[at] = next;
                         at += 1;
                     }
                 }
