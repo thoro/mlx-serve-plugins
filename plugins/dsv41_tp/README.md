@@ -90,6 +90,7 @@ and the load is refused unless both ranks have the same values.
 | `DSV41TP_MOE_NAX=1` | runs the experts of 33 to 128 rows on the matrix units, in one launch each way. Rounding differs. The next two need it. |
 | `DSV41TP_ROUND_ROWS=80` | lets a greedy group verify up to 80 rows a round, 64 to 128, instead of 64. Above 64 each request drafts its whole block and the likeliest rows are kept. |
 | `DSV41TP_EXPERT_VOTE=3` | **lossy.** Each row keeps its 3 strongest experts, 1 to 5. A weaker pick that no other row shares moves to the row's next best expert that is read anyway. A reply then depends on the requests it shares a round with. |
+| `DSV41TP_EXPERT_VOTE=3,2` | **lossy.** The same up to 96 rows. From 97 rows each row keeps only its 2 strongest experts, and a weaker pick that only two rows share moves too. |
 | `DSV41TP_ENGRAM_WIDE=1` | runs the two Engram projections of 33 and more rows on the matrix units. Rounding differs. `zig build engram-bench` compares both paths. |
 | `DSV41TP_GROUP_SLOTS=32` | groups up to that many requests a round, 16 to 64, at most half of `DSV41TP_ROUND_ROWS`. Needs `DSV41TP_MOE_NAX`, and a server that carries groups above 16 to the second Mac. |
 

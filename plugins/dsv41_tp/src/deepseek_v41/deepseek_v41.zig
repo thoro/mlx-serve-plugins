@@ -4806,8 +4806,8 @@ pub const Gate = struct {
     }
 };
 
-/// A second route over the first one's `picks` (expert_vote.zig), each row's `best` strongest protected.
-pub const Vote = struct { picks: A, best: usize };
+/// A second route over the first one's `picks` by `rule`.
+pub const Vote = struct { picks: A, rule: @import("expert_vote.zig").Rule };
 
 /// One route launch over `logits` `[L, E]`. `vote` only with expert_vote.zig's kernel.
 pub fn routeOn(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, g: Gate, logits: A, vote: ?Vote) !Routes {
@@ -4824,7 +4824,10 @@ pub fn routeOn(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, g: Gate, logits: A, 
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, ci(tg), 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "K", ci(K)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "NORM", g.norm and K > 1));
-    if (vote) |v| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BEST", ci(v.best)));
+    if (vote) |v| {
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BEST", ci(v.rule.best)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "ALONE", ci(v.rule.alone)));
+    }
     const iv = mlx.mlx_vector_array_new_data(&[_]A{ logits, g.bias, scal, if (vote) |v| v.picks else scal }, if (vote != null) 4 else 3);
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();

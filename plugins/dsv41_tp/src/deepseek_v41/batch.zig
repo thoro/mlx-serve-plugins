@@ -73,8 +73,7 @@ pub const Speed = enum(i32) {
 pub const Group = struct {
     nax: bool = false,
     rows: usize = dsv41.tp_moe_cap,
-    /// The picks a row keeps under the expert vote; 0: no vote.
-    vote: usize = 0,
+    vote: expert_vote.Setting = .{},
     /// The Engram projection on the matrix units (engram_wide.zig).
     engram: bool = false,
     /// The most requests a round groups.
@@ -86,7 +85,7 @@ pub const Group = struct {
         if (!std.mem.eql(u8, nax orelse "", "1")) return g;
         g.nax = true;
         g.rows = round.rowLimit(rows, dsv41.tp_moe_cap, dkern.moe_nax.max_rows);
-        g.vote = expert_vote.setting(vote);
+        g.vote = .parse(vote);
         g.slots = round.slotLimit(slots, g.rows);
         return g;
     }
@@ -99,7 +98,7 @@ pub const Group = struct {
     }
 
     pub fn word(g: Group) i32 {
-        return @intCast(@intFromBool(g.nax) + 2 * g.rows + 1024 * g.vote + 8192 * @as(usize, @intFromBool(g.engram)) + 16384 * g.slots);
+        return @intCast(@intFromBool(g.nax) + 2 * g.rows + 1024 * g.vote.best + 8192 * @as(usize, @intFromBool(g.engram)) + 16384 * g.slots + (@as(usize, 1) << 21) * g.vote.pairs);
     }
 };
 
@@ -107,9 +106,9 @@ test "group settings: no row limit, vote or wider group without the matrix-unit 
     try std.testing.expectEqual(Group{}, Group.parse(null, "128", "3", null, "64"));
     try std.testing.expectEqual(Group{}, Group.parse("0", "80", "3", "0", "32"));
     try std.testing.expectEqual(Group{ .engram = true }, Group.parse(null, "80", "3", "1", null));
-    try std.testing.expectEqual(Group{ .nax = true, .rows = 80, .vote = 3 }, Group.parse("1", "80", "3", null, null));
+    try std.testing.expectEqual(Group{ .nax = true, .rows = 80, .vote = .{ .best = 3 } }, Group.parse("1", "80", "3", null, null));
     try std.testing.expectEqual(Group{ .nax = true, .rows = 128, .slots = 64 }, Group.parse("1", "128", null, null, "64"));
-    const all = [_]Group{ .{}, .{ .engram = true }, .parse("1", null, null, null, null), .parse("1", "80", null, null, null), .parse("1", "128", null, null, null), .parse("1", "80", "2", null, null), .parse("1", "80", "3", null, null), .parse("1", "128", "5", null, null), .parse("1", "80", "3", "1", null), .parse("1", "128", null, null, "32"), .parse("1", "128", null, null, "64"), .parse("1", "128", "5", "1", "64") };
+    const all = [_]Group{ .{}, .{ .engram = true }, .parse("1", null, null, null, null), .parse("1", "80", null, null, null), .parse("1", "128", null, null, null), .parse("1", "80", "2", null, null), .parse("1", "80", "3", null, null), .parse("1", "128", "5", null, null), .parse("1", "80", "3", "1", null), .parse("1", "128", null, null, "32"), .parse("1", "128", null, null, "64"), .parse("1", "128", "5", "1", "64"), .parse("1", "128", "3,2", "1", "32"), .parse("1", "128", "3,2", "1", "64"), .parse("1", "128", "3,1", "1", "64"), .parse("1", "128", "3", "1", "64"), .parse("1", "128", "5,5", "1", "64") };
     for (all, 0..) |a, i| for (all[0..i]) |b| try std.testing.expect(a.word() != b.word());
 }
 
@@ -155,9 +154,9 @@ pub const Kernels = struct {
     round_rows: usize = dsv41.tp_moe_cap,
     /// The most requests a round groups. The host learns it from `group_width`.
     group_slots: usize = round.default_slots,
-    /// Lossy (expert_vote.zig): the second route of a grouped round, and the picks a row always keeps.
+    /// Lossy (expert_vote.zig): the second route of a grouped round, and its rules.
     vote: ?mlx.mlx_fast_metal_kernel = null,
-    vote_best: usize = 0,
+    votes: expert_vote.Setting = .{},
     /// The Engram projection of 33 and more rows on the matrix units.
     engram_wide: bool = false,
     draft_act: ?@import("draft_act.zig").Activation = null,
@@ -232,10 +231,11 @@ pub const Kernels = struct {
                 k.group_slots = group.slots;
                 log.info("[dsv41_tp] DSV41TP_GROUP_SLOTS: up to {d} requests a round\n", .{k.group_slots});
             }
-            if (k.moe_nax != null and group.vote != 0) {
+            if (k.moe_nax != null and group.vote.best != 0) {
                 k.vote = try expert_vote.build();
-                k.vote_best = group.vote;
-                log.info("[dsv41_tp] DSV41TP_EXPERT_VOTE={d} LOSSY: at 33 to 128 rows an expert only one row wants, past its {d} best, is not read\n", .{ group.vote, group.vote });
+                k.votes = group.vote;
+                log.info("[dsv41_tp] DSV41TP_EXPERT_VOTE={d} LOSSY: at 33 to 128 rows an expert only one row wants, past its {d} best, is not read\n", .{ group.vote.best, group.vote.best });
+                if (group.vote.pairs > 0) log.info("[dsv41_tp] DSV41TP_EXPERT_VOTE={d},{d} LOSSY: from {d} rows neither is one only two rows want, past their {d} best\n", .{ group.vote.best, group.vote.pairs, expert_vote.pairs_from, group.vote.pairs });
             }
             if (std.c.getenv("DSV41TP_OVERLAP_ENGRAM")) |v| k.overlap_engram = std.mem.eql(u8, std.mem.span(v), "1");
             if (k.overlap_engram) log.info("[dsv41_tp] DSV41TP_OVERLAP_ENGRAM=1 submits local attention before the first Engram gather\n", .{});
@@ -1255,8 +1255,9 @@ pub fn ffnIn(sc: *Scope, m: *const Model, li: usize, x: A, ao: A, sa: *const Spl
         const logits = try dsv41.gateRows(sc, m, ly, pf.h);
         var r = try dsv41.routeFrom(sc, m, ly, logits);
         if (m.batch.vote) |v| if (dkern.moe_nax.serves(N)) {
-            r = try dsv41.routeOn(sc, v, .of(m, ly), logits, .{ .picks = r.idx, .best = m.batch.vote_best });
-            expert_vote.note(N, m.batch.vote_best, m.tp.rank);
+            const rule = m.batch.votes.rule(N);
+            r = try dsv41.routeOn(sc, v, .of(m, ly), logits, .{ .picks = r.idx, .rule = rule });
+            expert_vote.note(N, rule, m.tp.rank);
         };
         return .{ pf.x1, pf.sp.pre, pf.sp.post, pf.sp.comb, pf.h, r.idx, r.wts };
     }
