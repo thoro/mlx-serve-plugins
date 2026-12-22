@@ -13,9 +13,11 @@ const A = mlx.mlx_array;
 
 /// Two ranks on one thread: a collective meets the other rank's part from its latest run of the same program, and each
 /// pass reruns both ranks' whole program until no part changes (a part depends only on those before it, so a pass fixes
-/// at least one more). A part not there yet stands as zeros. Sums add in rank order on both ranks.
+/// at least one more). A part not there yet stands as zeros, or as this rank's own with `echo`, which the ranks' check of
+/// a prompt takes. Sums add in rank order on both ranks.
 const Group = struct {
     var rank: usize = 0;
+    var echo: bool = false;
     var cpu: ?mlx.mlx_stream = null;
     var parts: [2]std.ArrayList(A) = @splat(.empty);
     var prev: [2]std.ArrayList(A) = @splat(.empty);
@@ -56,6 +58,8 @@ const Group = struct {
         const other = &both[1 - rank];
         if (k < there.len and mlx.mlx_array_dtype(there[k]) == mlx.mlx_array_dtype(x) and std.mem.eql(c_int, mlx.getShape(there[k]), mlx.getShape(x)))
             try mlx.check(mlx.mlx_array_set(other, there[k]))
+        else if (echo)
+            try mlx.check(mlx.mlx_array_set(other, x))
         else {
             const sh = mlx.getShape(x);
             try mlx.check(mlx.mlx_zeros(other, sh.ptr, sh.len, mlx.mlx_array_dtype(x), cpu orelse mlx.gpuStream()));
@@ -496,6 +500,7 @@ pub fn cpuGroups(comptime P: type) !void {
     try groupEdges(P, &models[0], mask);
     try aheadRounds(P, &pair, mask);
     try checkPrefixes(P, &pair);
+    try checkPictures(P, &pair);
 }
 
 /// The trunk repeats the current token unless the mask forces 3. Check both shards, staggered
@@ -914,4 +919,295 @@ pub fn prefixes(comptime P: type, comptime pack: anytype) !void {
     try pair.open(pack, true);
     defer pair.close();
     try checkPrefixes(P, &pair);
+}
+
+/// A picture position's row in the tests: one hot at `(3 * i + 1) % 8`.
+fn pictureRows(a: std.mem.Allocator, n: usize, hidden: usize, scale: f32) ![]f32 {
+    const out = try a.alloc(f32, n * hidden);
+    @memset(out, 0);
+    for (0..n) |i| out[i * hidden + (3 * i + 1) % 8] = scale;
+    return out;
+}
+
+fn mediaOf(rows: []const f32, hidden: usize) A {
+    return mlx.mlx_array_new_data(rows.ptr, &[_]c_int{ 1, @intCast(rows.len / hidden), @intCast(hidden) }, 3, .float32);
+}
+
+/// Pictures through the host's table on the pair without layers, whose logits name the row a position holds: prompts cut
+/// into chunks inside a picture, a boundary saved and resumed, and the key it is saved under.
+fn checkPictures(comptime P: type, pair: *Pair(P)) !void {
+    const a = testing.allocator;
+    const token = 7;
+    const DEAD = @import("deepseek_v41/engram.zig").Hash.DEAD;
+    for (pair.ranks) |m| {
+        m.mdl.cfg.dsv41_vision = true;
+        m.mdl.cfg.image_token_id = token;
+    }
+    defer for (pair.ranks) |m| {
+        m.mdl.cfg.dsv41_vision = false;
+    };
+    Group.echo = true;
+    defer Group.echo = false;
+    const Program = struct {
+        /// The first prompt, then the longer one that starts with it. Its pictures cross the first chunk's end and the
+        /// first prompt's end.
+        ids: []const u32,
+        first: usize,
+        rows: []const f32,
+        /// The last id's pick of the first prompt, of its resume, and of the longer prompt; what the all-rows step picks.
+        picks: [2][3]u32 = undefined,
+        every: [2][20]u32 = undefined,
+        keys: [2][2]u64 = undefined,
+
+        fn step(m: *P.Model, slot: u32, ids: []const u32, pos: usize, rows: []const f32, want: abi.Logits, out: []u32) !void {
+            const media = mediaOf(rows, 8);
+            defer _ = mlx.mlx_array_free(media);
+            const f: abi.Forward = .{ .mode = .prefill, .logits = want, .rows = @intCast(ids.len), .tokens = .of(ids), .slots = .of(&.{slot}), .positions = .of(&.{@intCast(pos)}), .prefill = true, .media = .{ .ctx = if (rows.len == 0) null else media.ctx } };
+            var o: abi.ForwardOut = .{};
+            try testing.expect(P.table.forward(m, &f, &o).isOk());
+            const logits: A = .{ .ctx = o.logits.ctx };
+            defer _ = mlx.mlx_array_free(logits);
+            var best = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(best);
+            try mlx.check(mlx.mlx_argmax_axis(&best, logits, -1, false, m.s));
+            try mlx.check(mlx.mlx_array_eval(best));
+            try testing.expectEqual(out.len, mlx.mlx_array_size(best));
+            @memcpy(out, mlx.mlx_array_data_uint32(best).?[0..out.len]);
+        }
+
+        fn capture(m: *P.Model, slot: u32, key: *u64) !abi.Handle {
+            const h = P.table.cache.aux.?;
+            var snap: abi.Handle = null;
+            try testing.expect(h.snapshot(m, slot, &snap).isOk() and snap != null);
+            var info: abi.AuxSnapshotInfo = .{};
+            try testing.expect(h.describe(m, snap, &info).isOk());
+            key.* = info.prefix_key;
+            return snap;
+        }
+
+        fn run(p: *@This(), r: usize, m: *P.Model) !void {
+            const h = P.table.cache.aux.?;
+            P.dist.* = Group.ops(@intCast(r));
+            const saved_speed = m.mdl.speed;
+            defer m.mdl.speed = saved_speed;
+            m.mdl.speed = .prefix;
+            defer for ([_]u32{ 1, 2, 3, 4 }) |slot| P.table.release_slot.?(m, slot);
+            // Rank zero alone is shown the request's pictures.
+            const request = mediaOf(p.rows, 8);
+            defer _ = mlx.mlx_array_free(request);
+            const shown: abi.Array = .{ .ctx = if (r == 0) request.ctx else null };
+            const one = p.ids[0..p.first];
+            const n_one = m.mdl.imageRows(one);
+            try testing.expect(h.begin_prompt(m, 1, .of(one), shown, 0, true).isOk());
+            try step(m, 1, one, 0, p.rows[0 .. n_one * 8], .last_row, p.picks[r][0..1]);
+            for (m.slots.get(1).?.hist.items, one) |got, id| try testing.expectEqual(if (id == token) DEAD else id, got);
+            const snap = try capture(m, 1, &p.keys[r][0]);
+            defer h.free(m, snap);
+
+            // An exact hit runs its last id alone, with that position's row.
+            const at = one.len - 1;
+            const last = p.rows[(n_one - 1) * 8 ..];
+            try testing.expect(h.restore_at(m, 2, snap, at).isOk());
+            try testing.expect(h.begin_prompt(m, 2, .of(one), shown, at, false).isOk());
+            try step(m, 2, one[at..], at, last[0..8], .last_row, p.picks[r][1..2]);
+            // The longer prompt goes on inside the picture, and its boundary holds both prompts' rows.
+            try testing.expect(h.restore_at(m, 3, snap, at).isOk());
+            try testing.expect(h.begin_prompt(m, 3, .of(p.ids), shown, at, true).isOk());
+            try step(m, 3, p.ids[at..], at, last, .last_row, p.picks[r][2..3]);
+            const longer = try capture(m, 3, &p.keys[r][1]);
+            defer h.free(m, longer);
+
+            try step(m, 4, p.ids[p.first - 15 ..][0..20], 0, last[0 .. 8 * 4], .all_rows, &p.every[r]);
+        }
+    };
+    const first = 60000;
+    var ids: [first + 40]u32 = undefined;
+    for (&ids, 0..) |*id, i| id.* = @intCast(i * 3 % 7);
+    // Five of its rows are the first chunk's, which no other five repeat.
+    @memset(ids[32763..32783], token);
+    @memset(ids[first - 1 .. first + 3], token);
+    const rows = try pictureRows(a, 24, 8, 2);
+    defer a.free(rows);
+    var p: Program = .{ .ids = &ids, .first = first, .rows = rows };
+    try pair.settle(&p);
+    const hot = struct {
+        fn hot(i: usize) u32 {
+            return @intCast((3 * i + 1) % 8);
+        }
+    }.hot;
+    var every: [20]u32 = undefined;
+    for (&every, ids[first - 15 ..][0..20], 0..) |*w, id, i| w.* = if (id == token) hot(20 + i - 14) else id;
+    // The all-rows step brings the same rows from its own start.
+    for (p.picks, p.every, p.keys) |picks, got, keys| {
+        try testing.expectEqual([3]u32{ hot(20), hot(20), ids[ids.len - 1] }, picks);
+        try testing.expectEqual(every, got);
+        try testing.expectEqual(p.keys[0], keys);
+    }
+
+    // The host finds a boundary by the key of the request it is about to serve, on rank zero.
+    const m = pair.ranks[0];
+    const h = P.table.cache.aux.?;
+    const Key = struct {
+        fn of(model: *P.Model, prefix: []const u32, shown: ?[]const f32) !u64 {
+            const media = mediaOf(shown orelse &@as([8]f32, @splat(0)), 8);
+            defer _ = mlx.mlx_array_free(media);
+            var out: u64 = 0;
+            try testing.expect(P.table.cache.aux.?.prefix_key(model, .of(prefix), .{ .ctx = if (shown == null) null else media.ctx }, &out).isOk());
+            return out;
+        }
+    };
+    const boundary = ids[0 .. first - 1];
+    try testing.expectEqual(p.keys[0][0], try Key.of(m, boundary, rows));
+    try testing.expectEqual(p.keys[0][1], try Key.of(m, ids[0 .. ids.len - 1], rows));
+    // The same ids with another picture, one value of it, or none.
+    const other = try a.dupe(f32, rows);
+    defer a.free(other);
+    other[19 * 8] += 0.5;
+    try testing.expect(p.keys[0][0] != try Key.of(m, boundary, other));
+    try testing.expect(p.keys[0][0] != try Key.of(m, boundary, null));
+    // A picture past the boundary does not count, and one too short for it has no key.
+    @memcpy(other, rows);
+    other[20 * 8] += 0.5;
+    try testing.expectEqual(p.keys[0][0], try Key.of(m, boundary, other));
+    const short = mediaOf(rows[0 .. 8 * 8], 8);
+    defer _ = mlx.mlx_array_free(short);
+    var out: u64 = 0;
+    try testing.expect(!h.prefix_key(m, .of(boundary), .{ .ctx = short.ctx }, &out).isOk());
+
+    // One rank with another picture fails the prompt before its layers run.
+    Group.begin(1);
+    Group.begin(0);
+    P.dist.* = Group.ops(0);
+    try P.agree(&.{token}, &.{5}, .last_row);
+    for ([_]u64{ 5, 6 }) |key| {
+        Group.begin(1);
+        if (key == 5) try P.agree(&.{token}, &.{key}, .last_row) else try testing.expectError(error.Dsv41TpRanksDisagree, P.agree(&.{token}, &.{key}, .last_row));
+    }
+
+    // Only a prompt step brings pictures, and exactly its own positions' rows.
+    const st = try P.start(m, 9);
+    defer P.table.release_slot.?(m, 9);
+    const ok: abi.Forward = .{ .mode = .prefill, .rows = 8, .tokens = .of(&@as([8]u32, @splat(token))), .slots = .of(&.{9}), .positions = .of(&.{0}), .prefill = true, .media = .{ .ctx = short.ctx } };
+    var cases: [4]struct { f: abi.Forward, why: []const u8 } = @splat(.{ .f = ok, .why = "its own picture positions" });
+    cases[0].f.tokens = .of(&.{ token, token, token, 1, token, token, token, token });
+    cases[1].f.media_offset = 1;
+    cases[2].f.prefill = false;
+    cases[2].why = "prompt step only";
+    cases[3].f.tokens = .of(&@as([8]u32, @splat(1)));
+    cases[3].why = "no picture position";
+    for (cases) |c| {
+        var o: abi.ForwardOut = .{};
+        const v = P.table.forward(m, &c.f, &o);
+        try testing.expectEqual(abi.Verdict.Code.unsupported, v.code);
+        try testing.expect(std.mem.indexOf(u8, v.why.slice(), c.why) != null);
+        try testing.expect(m.at(9, 0) == st);
+    }
+}
+
+/// Pictures over the fixture pack, whose layers route and write Engram rows. Every prompt's two ranks must agree byte for
+/// byte. Where the pack has no Engram table and the image bias is the text one, a picture whose rows are the embeddings
+/// of words must give those words' logits byte for byte, however wide the prompt.
+pub fn pictures(comptime P: type, comptime pack: anytype, comptime tables: bool) !void {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const token = @import("deepseek_v4/fixture.zig").v41_image_token;
+    var pair: Pair(P) = undefined;
+    try pair.open(pack, true);
+    defer pair.close();
+    const a = testing.allocator;
+    // One span, a split of three, a ragged split, a prompt whose first half is read ahead of the rest, and half layers.
+    const lengths = [_]usize{ 24, 97, 120, 6001, 8192 };
+    const Program = struct {
+        ids: []const u32,
+        /// Each picture position's row is `scale` times the embedding of a word of its own.
+        scale: f32,
+        as_text: bool = false,
+        resume_at: bool = false,
+        logits: [2]A = @splat(.{ .ctx = null }),
+
+        fn run(p: *@This(), r: usize, m: *P.Model) !void {
+            defer P.table.release_slot.?(m, 1);
+            defer P.table.release_slot.?(m, 2);
+            var sc = dsv41.Scope.init(testing.allocator, m.s);
+            defer sc.deinit();
+            const words = try testing.allocator.dupe(u32, p.ids);
+            defer testing.allocator.free(words);
+            var shown: [14]i32 = undefined;
+            var n: usize = 0;
+            for (words) |*id| if (id.* == token) {
+                shown[n] = @intCast(40 + n * 11 % 50);
+                if (p.as_text) id.* = @intCast(shown[n]);
+                n += 1;
+            };
+            const rows = try sc.astype(try m.mdl.embed.rows(&sc, try sc.ints(&shown, &.{shown.len}), m.mdl.act), .float32);
+            const media = try sc.mul(rows, try sc.f(p.scale));
+            const h = P.table.cache.aux.?;
+            const saved = m.mdl.speed;
+            defer m.mdl.speed = saved;
+            m.mdl.speed = .prefix;
+            var at: usize = 0;
+            var snap: abi.Handle = null;
+            defer h.free(m, snap);
+            if (p.resume_at) {
+                try testing.expect(h.begin_prompt(m, 1, .of(words), .{}, 0, true).isOk());
+                const y = try pictureStep(P, m, 1, words, 0, if (p.as_text) null else media);
+                _ = mlx.mlx_array_free(y);
+                try testing.expect(h.snapshot(m, 1, &snap).isOk() and snap != null);
+                at = words.len - 1;
+                // It is saved under the rows its layers took, in their order.
+                var info: abi.AuxSnapshotInfo = .{};
+                var key: u64 = 0;
+                try testing.expect(h.describe(m, snap, &info).isOk());
+                try testing.expect(h.prefix_key(m, .of(words[0..at]), .{ .ctx = media.ctx }, &key).isOk());
+                try testing.expectEqual(key, info.prefix_key);
+                try testing.expect(h.restore_at(m, 2, snap, at).isOk());
+                try testing.expect(h.begin_prompt(m, 2, .of(words), .{}, at, false).isOk());
+            }
+            const y = try pictureStep(P, m, 2, words[at..], at, if (p.as_text or at != 0) null else media);
+            if (p.logits[r].ctx != null) _ = mlx.mlx_array_free(p.logits[r]);
+            p.logits[r] = y;
+            try mlx.check(mlx.mlx_array_eval(y));
+        }
+    };
+    for (lengths) |n| {
+        const ids = try a.alloc(u32, n);
+        defer a.free(ids);
+        for (ids, 0..) |*id, i| id.* = @intCast((i * 37 + 11) % 96);
+        // Two pictures: inside a span, and over a span's end into the replayed tail.
+        @memset(ids[3..9], token);
+        @memset(ids[n - 14 .. n - 6], token);
+        var runs: [4]Program = @splat(.{ .ids = ids, .scale = 1 });
+        runs[1].resume_at = true;
+        runs[2].scale = -1;
+        runs[3].as_text = true;
+        defer for (runs) |p| for (p.logits) |y| if (y.ctx != null) {
+            _ = mlx.mlx_array_free(y);
+        };
+        for (&runs) |*p| {
+            try pair.settle(p);
+            try testing.expect(try same(p.logits[0], p.logits[1]));
+        }
+        try testing.expect(try same(runs[0].logits[0], runs[1].logits[0]));
+        try testing.expect(!try same(runs[0].logits[0], runs[2].logits[0]));
+        try testing.expect(!try same(runs[0].logits[0], runs[3].logits[0]));
+        // At decode width a text prompt takes kernels a picture does not.
+        if (tables or n <= 32) continue;
+        var kept: [2][8]A = undefined;
+        for (pair.ranks, &kept) |m, *k| for (m.mdl.layers, k) |*ly, *b| {
+            b.* = ly.gate_bias_vl;
+            ly.gate_bias_vl = ly.gate_bias;
+        };
+        defer for (pair.ranks, kept) |m, k| for (m.mdl.layers, k) |*ly, b| {
+            ly.gate_bias_vl = b;
+        };
+        var plain: Program = .{ .ids = ids, .scale = 1 };
+        defer for (plain.logits) |y| if (y.ctx != null) {
+            _ = mlx.mlx_array_free(y);
+        };
+        try pair.settle(&plain);
+        try testing.expect(try same(plain.logits[0], runs[3].logits[0]));
+    }
+}
+
+fn pictureStep(comptime P: type, m: *P.Model, slot: u32, ids: []const u32, pos: usize, media: ?A) !A {
+    return P.seen(m, slot, ids, pos, media orelse return P.forward(m, slot, ids, pos, .last_row, null));
 }

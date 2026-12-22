@@ -691,7 +691,7 @@ fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u
     const eng_ids = try gpa.alloc(u32, N * m.engrams.len * cols);
     defer gpa.free(eng_ids);
     for (states, 0..) |st, k| {
-        const mine = try dsv41.engramIds(m, gpa, st, ids[k..][0..1]);
+        const mine = try dsv41.engramIds(m, gpa, st, ids[k..][0..1], false);
         defer gpa.free(mine);
         @memcpy(eng_ids[k * mine.len ..][0..mine.len], mine);
     }

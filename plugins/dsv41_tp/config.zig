@@ -32,6 +32,11 @@ pub fn claims(t: abi.Str, config_json: abi.Str, dir: *const abi.PackDir) callcon
 pub const drafts_bit = "tensor_native_drafter";
 pub const host_drafts = @hasField(abi.Caps, drafts_bit);
 
+/// Whether the host hands a prompt step's picture rows to every rank of a tensor group, which a plugin asks for by this bit
+/// of `Caps`. Built against a kit without it the plugin serves text.
+pub const images_bit = "tensor_media";
+pub const host_images = @hasField(abi.Caps, images_bit);
+
 /// Whether this load drafts (DSpark, `src/deepseek_v41/dspark.zig`).
 pub fn drafts(p: *const abi.Parsed) bool {
     return p.spec.native_stages > 0;
@@ -45,10 +50,11 @@ pub fn draftsAllowed(settings_json: []const u8) bool {
     return v != .bool or v.bool;
 }
 
-/// The copied V4.1 parse, then what a pair serves: text, each request's prompt whole in one forward (the plugin cuts it),
-/// the live requests' decode tokens as one step (`tensor_batched`, each with a state of its own), and grouped draft
-/// rounds where the host runs them (`host_drafts`). A host that mirrors auxiliary cache calls across ranks can
-/// restore an entire text boundary. Images, ablation and steering stay disabled.
+/// The copied V4.1 parse, then what a pair serves: text, and pictures where the pack has the tower and the host takes
+/// their rows to both ranks (`host_images`); each request's prompt whole in one forward (the plugin cuts it), the live
+/// requests' decode tokens as one step (`tensor_batched`, each with a state of its own), and grouped draft rounds where
+/// the host runs them (`host_drafts`). A host that mirrors auxiliary cache calls across ranks can restore an entire
+/// prompt boundary. Ablation and steering stay disabled.
 pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.Str, span: ?*const abi.LayerSpan, stub: bool, out: *abi.Parsed) callconv(.c) abi.Verdict {
     const v = v41.parse(dir, config_json, settings_json, span, stub, out);
     if (!v.isOk()) return v;
@@ -57,20 +63,21 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
         freeParsed(out);
         return abi.Verdict.refuse(.unsupported, "dsv41_tp: a tensor pair holds half of every expert resident; turn stream_experts off");
     }
-    c.dsv41_vision = false;
-    c.has_vision = false;
+    c.dsv41_vision = c.dsv41_vision and host_images;
+    c.has_vision = c.dsv41_vision;
     out.shell.model_type = abi.Str.of(model_type);
     out.caps.cluster_plan = false;
     out.caps.slot_state = true;
     out.caps.batches_decode = true;
     out.caps.tensor_batched = true;
     out.caps.prefix_cache = true;
-    out.caps.images = false;
+    out.caps.images = c.dsv41_vision;
+    if (host_images) @field(out.caps, images_bit) = c.dsv41_vision;
     out.caps.ablation = false;
     out.caps.glp = false;
     out.caps.experts_stream = false;
     out.caps.whole_prompt_prefill = true;
-    out.placeholder_ids.image = 0;
+    out.placeholder_ids.image = if (c.dsv41_vision) c.image_token_id else 0;
     const on = host_drafts and draftsAllowed(settings_json.slice());
     if (!on) out.spec.native_stages = 0;
     if (host_drafts) @field(out.caps, drafts_bit) = drafts(out);
@@ -126,6 +133,20 @@ test "dsv41_tp: the caps ask the host for batched text decode and for nothing a 
     try testing.expect(!c.verify_truncates and !c.spec_rollback and !c.spec_tree and !c.drafter and !c.dflash_capture);
     try testing.expect(!drafts(&p));
     try testing.expect(c.prefix_cache and !c.ablation and !c.glp and !c.lora and !c.images and !c.batches_prefill);
+}
+
+test "dsv41_tp images: a pack with a tower takes pictures where the host hands their rows to both ranks" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    const files = try fixture.v41ImageFiles(arena.allocator(), 7);
+    const mem: kit.sdk.fixture.MemDir = .{ .files = files };
+    var p: abi.Parsed = .{};
+    try testing.expect(parse(&mem.packDir(), .of(files[0].bytes), .{}, null, true, &p).isOk());
+    defer freeParsed(&p);
+    try testing.expectEqual(host_images, p.caps.images);
+    if (host_images) try testing.expect(@field(p.caps, images_bit));
+    try testing.expectEqual(if (host_images) fixture.v41_image_token else 0, p.placeholder_ids.image);
+    try testing.expectEqual(host_images, of(&p).dsv41_vision);
 }
 
 test "dsv41_tp: a pack with DSpark stages drafts where the host runs both ranks' rounds and its settings leave it on" {
