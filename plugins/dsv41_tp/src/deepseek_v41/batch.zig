@@ -69,7 +69,23 @@ pub const Speed = enum(i32) {
     }
 };
 
-/// What changes a wide round's cuts, routes or shared rounding. Both ranks must have the same: the load check compares `word`.
+/// What a step submits before it waits for the first Engram packet. The two ranks exchange in this order, so both must
+/// have the same.
+pub const Overlap = enum(u2) {
+    none,
+    /// Layer zero's attention, ahead of the layer's first sum.
+    attention,
+    /// Layer zero up to its experts, between its two sums: the exchange runs while the experts do.
+    experts,
+
+    fn parse(value: ?[]const u8) Overlap {
+        const v = value orelse return .none;
+        return if (std.mem.eql(u8, v, "1")) .attention else if (std.mem.eql(u8, v, "2")) .experts else .none;
+    }
+};
+
+/// What changes a wide round's cuts, routes, shared rounding or exchanges. Both ranks must have the same: the load check
+/// compares `word`.
 pub const Group = struct {
     nax: bool = false,
     rows: usize = dsv41.tp_moe_cap,
@@ -78,6 +94,7 @@ pub const Group = struct {
     engram: bool = false,
     /// The most requests a round groups.
     slots: usize = round.default_slots,
+    overlap: Overlap = .none,
 
     /// The row limit, the vote and wider groups need the matrix-unit experts.
     fn parse(nax: ?[]const u8, rows: ?[]const u8, vote: ?[]const u8, engram_on: ?[]const u8, slots: ?[]const u8) Group {
@@ -94,11 +111,13 @@ pub const Group = struct {
         if (Speed.requested() != .fast) return .{};
         var v: [5]?[]const u8 = undefined;
         for (&v, [_][*:0]const u8{ "DSV41TP_MOE_NAX", "DSV41TP_ROUND_ROWS", "DSV41TP_EXPERT_VOTE", "DSV41TP_ENGRAM_WIDE", "DSV41TP_GROUP_SLOTS" }) |*o, name| o.* = if (std.c.getenv(name)) |s| std.mem.span(s) else null;
-        return parse(v[0], v[1], v[2], v[3], v[4]);
+        var g = parse(v[0], v[1], v[2], v[3], v[4]);
+        g.overlap = .parse(if (std.c.getenv("DSV41TP_OVERLAP_ENGRAM")) |s| std.mem.span(s) else null);
+        return g;
     }
 
     pub fn word(g: Group) i32 {
-        return @intCast(@intFromBool(g.nax) + 2 * g.rows + 1024 * g.vote.best + 8192 * @as(usize, @intFromBool(g.engram)) + 16384 * g.slots + (@as(usize, 1) << 21) * g.vote.pairs);
+        return @intCast(@intFromBool(g.nax) + 2 * g.rows + 1024 * g.vote.best + 8192 * @as(usize, @intFromBool(g.engram)) + 16384 * g.slots + (@as(usize, 1) << 21) * g.vote.pairs + (@as(usize, 1) << 24) * @as(usize, @backingInt(g.overlap)));
     }
 };
 
@@ -108,8 +127,11 @@ test "group settings: no row limit, vote or wider group without the matrix-unit 
     try std.testing.expectEqual(Group{ .engram = true }, Group.parse(null, "80", "3", "1", null));
     try std.testing.expectEqual(Group{ .nax = true, .rows = 80, .vote = .{ .best = 3 } }, Group.parse("1", "80", "3", null, null));
     try std.testing.expectEqual(Group{ .nax = true, .rows = 128, .slots = 64 }, Group.parse("1", "128", null, null, "64"));
-    const all = [_]Group{ .{}, .{ .engram = true }, .parse("1", null, null, null, null), .parse("1", "80", null, null, null), .parse("1", "128", null, null, null), .parse("1", "80", "2", null, null), .parse("1", "80", "3", null, null), .parse("1", "128", "5", null, null), .parse("1", "80", "3", "1", null), .parse("1", "128", null, null, "32"), .parse("1", "128", null, null, "64"), .parse("1", "128", "5", "1", "64"), .parse("1", "128", "3,2", "1", "32"), .parse("1", "128", "3,2", "1", "64"), .parse("1", "128", "3,1", "1", "64"), .parse("1", "128", "3", "1", "64"), .parse("1", "128", "5,5", "1", "64") };
+    const all = [_]Group{ .{}, .{ .engram = true }, .parse("1", null, null, null, null), .parse("1", "80", null, null, null), .parse("1", "128", null, null, null), .parse("1", "80", "2", null, null), .parse("1", "80", "3", null, null), .parse("1", "128", "5", null, null), .parse("1", "80", "3", "1", null), .parse("1", "128", null, null, "32"), .parse("1", "128", null, null, "64"), .parse("1", "128", "5", "1", "64"), .parse("1", "128", "3,2", "1", "32"), .parse("1", "128", "3,2", "1", "64"), .parse("1", "128", "3,1", "1", "64"), .parse("1", "128", "3", "1", "64"), .parse("1", "128", "5,5", "1", "64"), .{ .overlap = .attention }, .{ .overlap = .experts } };
     for (all, 0..) |a, i| for (all[0..i]) |b| try std.testing.expect(a.word() != b.word());
+    for ([_]?[]const u8{ null, "", "0", "3", "12", "true" }) |v| try std.testing.expectEqual(Overlap.none, Overlap.parse(v));
+    try std.testing.expectEqual(Overlap.attention, Overlap.parse("1"));
+    try std.testing.expectEqual(Overlap.experts, Overlap.parse("2"));
 }
 
 test "only explicit speed settings permit a lossy conversion" {
@@ -161,14 +183,14 @@ pub const Kernels = struct {
     engram_wide: bool = false,
     draft_act: ?@import("draft_act.zig").Activation = null,
     markov: ?@import("markov.zig").Kernels = null,
-    overlap_engram: bool = false,
+    overlap_engram: Overlap = .none,
     // Optional CPU timestamps for the private two-rank comparison. No extra GPU fences.
     audit: bool = false,
     winner_us: i64 = 0,
     gather_us: i64 = 0,
     sum_us: i64 = 0,
     moved: bool = false,
-    overlap_seen: if (@import("builtin").is_test) bool else void = if (@import("builtin").is_test) false else {},
+    overlap_seen: if (@import("builtin").is_test) Overlap else void = if (@import("builtin").is_test) .none else {},
     /// B3's position vector variants of the query, window and merge kernels.
     rope: ?mlx.mlx_fast_metal_kernel = null,
     kv_row: ?mlx.mlx_fast_metal_kernel = null,
@@ -237,8 +259,12 @@ pub const Kernels = struct {
                 log.info("[dsv41_tp] DSV41TP_EXPERT_VOTE={d} LOSSY: at 33 to 128 rows an expert only one row wants, past its {d} best, is not read\n", .{ group.vote.best, group.vote.best });
                 if (group.vote.pairs > 0) log.info("[dsv41_tp] DSV41TP_EXPERT_VOTE={d},{d} LOSSY: from {d} rows neither is one only two rows want, past their {d} best\n", .{ group.vote.best, group.vote.pairs, expert_vote.pairs_from, group.vote.pairs });
             }
-            if (std.c.getenv("DSV41TP_OVERLAP_ENGRAM")) |v| k.overlap_engram = std.mem.eql(u8, std.mem.span(v), "1");
-            if (k.overlap_engram) log.info("[dsv41_tp] DSV41TP_OVERLAP_ENGRAM=1 submits local attention before the first Engram gather\n", .{});
+            k.overlap_engram = group.overlap;
+            switch (group.overlap) {
+                .none => {},
+                .attention => log.info("[dsv41_tp] DSV41TP_OVERLAP_ENGRAM=1 submits local attention before the first Engram gather\n", .{}),
+                .experts => log.info("[dsv41_tp] DSV41TP_OVERLAP_ENGRAM=2 submits layer zero's experts before the first Engram gather\n", .{}),
+            }
         }
         if (m.dec.attn != null) k.users = try dkern.attn.buildUsers();
         k.twin = try dkern.qmv_twin.Twin.build();
@@ -647,10 +673,10 @@ fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u
     for (0..m.n_layers) |li| {
         // The prefetch reader is already running. Layer zero can use its own
         // inputs before the packet for layer one becomes available.
-        const overlap = li == 0 and m.batch.overlap_engram and prefetch != null and
-            m.engrams.len > 0 and m.engrams[0].layer == 1 and mlx.streamIsGpu(m.s);
-        if (li == 0 and m.batch.audit) m.batch.moved = overlap;
-        if (!overlap) {
+        const overlap: Overlap = if (li == 0 and prefetch != null and
+            m.engrams.len > 0 and m.engrams[0].layer == 1 and mlx.streamIsGpu(m.s)) m.batch.overlap_engram else .none;
+        if (li == 0 and m.batch.audit) m.batch.moved = overlap != .none;
+        if (overlap == .none) {
             if (li == 0 and m.batch.audit) m.batch.gather_us = trace.now();
             try sp.sendEngram(li);
         }
@@ -717,8 +743,16 @@ pub fn logTrace(t: *trace.Trace, next: usize) void {
     if (t.due(next)) log.info("{s}\n", .{t.line(&buf)});
 }
 
+/// Submit `local`, then wait for the next layer's Engram packet and send it.
+fn sendBehind(m: *Model, sp: *const dsv41.Spans, li: usize, local: A, overlap: Overlap) !void {
+    try dsv41.asyncEvalAll(&.{local});
+    if (m.batch.audit) m.batch.gather_us = trace.now();
+    try sp.sendEngram(li);
+    if (@import("builtin").is_test) m.batch.overlap_seen = overlap;
+}
+
 /// Layer `li` over every request's row: `dsv41.block` with its two sums joined.
-fn layer(sc: *Scope, m: *Model, b: *Step, li: usize, overlap: bool) !void {
+fn layer(sc: *Scope, m: *Model, b: *Step, li: usize, overlap: Overlap) !void {
     const ly = &m.layers[li];
     const sp = b.sp;
     const x = try engramIn(sc, m, sp, li, b.trace);
@@ -737,15 +771,10 @@ fn layer(sc: *Scope, m: *Model, b: *Step, li: usize, overlap: bool) !void {
     var sa: Split = undefined;
     const ao = try fusedAttention(sc, m, b, li, x, &sa) orelse try rowAttention(sc, m, b, li, x, &sa);
     try b.lap(.attn_out, ao);
-    if (overlap) {
-        // Keep the gather before the first sum on both ranks. Only local
-        // computation may be submitted ahead of the packet wait.
-        try dsv41.asyncEvalAll(&.{ao});
-        if (m.batch.audit) m.batch.gather_us = trace.now();
-        try sp.sendEngram(li);
-        if (@import("builtin").is_test) m.batch.overlap_seen = true;
-    }
-    if (li == 0 and m.batch.audit) m.batch.sum_us = trace.now();
+    // Keep the gather before the first sum on both ranks. Only local
+    // computation may be submitted ahead of the packet wait.
+    if (overlap == .attention) try sendBehind(m, sp, li, ao, overlap);
+    if (li == 0 and overlap != .experts and m.batch.audit) m.batch.sum_us = trace.now();
     const attended = try dsv41.tpDecodeSum(sc, m, ao);
     try b.lap(.attn_sum, attended);
     const p = try ffnIn(sc, m, li, x, attended, &sa, b.trace);
@@ -755,6 +784,11 @@ fn layer(sc: *Scope, m: *Model, b: *Step, li: usize, overlap: bool) !void {
         (if (sp.L > dkern.moe_fp4.max_rows) try expertRows(sc, m, ly, p[4..7], dkern.moe_fp4.max_rows, b.trace) else null) orelse
         (try expertRows(sc, m, ly, p[4..7], 1, b.trace)).?;
     try b.lap(.experts, experts);
+    // Both ranks: the layer's first sum, the gather, its second sum. Submitting the experts submits the first sum.
+    if (overlap == .experts) {
+        try sendBehind(m, sp, li, experts, overlap);
+        if (m.batch.audit) m.batch.sum_us = trace.now();
+    }
     const mixed = try dsv41.tpDecodeSum(sc, m, experts);
     try b.lap(.moe_sum, mixed);
     dsv41.hold(&sp.xs[0], try dsv41.hcExpand(sc, p[0], mixed, &.{ .pre = p[1], .post = p[2], .comb = p[3] }));

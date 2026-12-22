@@ -74,7 +74,9 @@ A group with more blocks, above 16 requests, merges them two at a time.
 With `DSV41TP_SPEED=1`, set `DSV41TP_OVERLAP_ENGRAM=1` on both ranks to
 submit local attention for layer zero while the first Engram packet is
 being prepared for layer one. The gather still precedes the first sum.
-This scheduling experiment defaults off.
+With `2` layer zero's first sum and its experts are submitted too, and the
+gather runs between the layer's two sums. The two Macs refuse to load with
+different settings. This scheduling experiment defaults off.
 
 Set `DSV41TP_MOE_PACK=1` on both ranks to try interleaved FP32 activations for
 the routed MXFP4 gate and up projections at 32–64 rows. The kernel widens each

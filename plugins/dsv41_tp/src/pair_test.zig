@@ -750,23 +750,23 @@ pub fn groups(comptime P: type, comptime pack: anytype) !void {
             }
         }
     };
-    var runs: [2]Program = @splat(.{});
+    var runs: [3]Program = @splat(.{});
     defer for (&runs) |*p| for (&p.traces) |*tr| tr.clear();
     // Replay the same requests with the first gather moved after local
-    // attention submission. Compare both ranks, rewinds and every logit.
-    for (&runs, 0..) |*p, attempt| {
+    // attention, then after layer zero's experts. Compare both ranks, rewinds and every logit.
+    for (&runs, std.enums.values(@TypeOf(pair.ranks[0].mdl.batch.overlap_engram))) |*p, overlap| {
         for (pair.ranks) |m| {
-            m.mdl.batch.overlap_engram = attempt == 1;
-            m.mdl.batch.overlap_seen = false;
+            m.mdl.batch.overlap_engram = overlap;
+            m.mdl.batch.overlap_seen = .none;
         }
         try pair.settle(p);
-        for (pair.ranks) |m| try testing.expectEqual(attempt == 1, m.mdl.batch.overlap_seen);
+        for (pair.ranks) |m| try testing.expectEqual(overlap, m.mdl.batch.overlap_seen);
         try p.traces[0].compare(&p.traces[1]);
     }
-    for (&runs[0].traces, &runs[1].traces) |*a, *b| {
+    for (runs[1..]) |*moved| for (&runs[0].traces, &moved.traces) |*a, *b| {
         try a.compare(b);
         try testing.expectEqualDeep(a.states, b.states);
-    }
+    };
 }
 
 /// Match the two ranks' complete logits and each rank's own state digest after
