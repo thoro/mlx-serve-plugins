@@ -1,5 +1,6 @@
 // dec_moe_nax_up: `dec_moe_fp4_twin_up`'s output from the matrix units (dec_moe_nax_header.metal), up to 128 rows. Item
 // u * (N / 16) + column block: u < SG the shared expert over 16 rows, then the entries of a plan of SPAN 16.
+// PULL: a simdgroup takes its next item from the plan's counter, so the cores finish together. Else the grid holds one an item.
 const uint lane = thread_index_in_simdgroup;
 const uint quad = lane >> 2;
 const uint fx = (quad & 2) | (lane & 1), fy = (quad & 4) | ((lane >> 1) & 3);
@@ -10,7 +11,12 @@ const uint V = plan[0];
 const float l = lim[0];
 constexpr uint CB = uint(N) / 16;
 const uint sgs = threadgroups_per_grid.x * simdgroups_per_threadgroup;
-for (uint item = threadgroup_position_in_grid.x * simdgroups_per_threadgroup + simdgroup_index_in_threadgroup; item < (V + SG) * CB; item += sgs) {
+// MLX takes the plan for an input. No other launch reads this word, and gate/up runs before the launches behind it.
+device atomic_uint* next = (device atomic_uint*)(plan + 2 + 2 * S);
+uint item = threadgroup_position_in_grid.x * simdgroups_per_threadgroup + simdgroup_index_in_threadgroup;
+for (;; item += sgs) {
+  if (PULL) item = simd_broadcast_first(lane == 0 ? atomic_fetch_add_explicit(next, 1u, memory_order_relaxed) : 0u);
+  if (item >= (V + SG) * CB) break;
   const uint u = item / CB, n0 = (item % CB) * 16;
   uint xr[2], slot[2];
   float wt[2];

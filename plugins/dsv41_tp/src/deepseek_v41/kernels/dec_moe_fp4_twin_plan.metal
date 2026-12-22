@@ -5,6 +5,7 @@
 // (r * TOPK + j), expert by expert, each in slot order. FAST: a slot's thread counts its expert and marks its row in
 // the expert's bits, so a slot's place is a popcount and no thread walks every slot (an expert a row routes to twice
 // keeps the walk); 0: a thread an expert walks the slots. ONE: an expert of at most ONE slots is one entry (0: none).
+// plan[2 + 2 S] a zeroed counter the matrix-unit gate/up pulls its items from.
 // EVEN: an expert's entries are near-equal (the first ones a slot larger), not runs of SPAN and a rest.
 const uint tid = thread_index_in_threadgroup;
 const uint lane = thread_index_in_simdgroup;
@@ -62,6 +63,7 @@ for (uint base = 0; base < uint(E); base += TPG) {
   threadgroup_barrier(mem_flags::mem_threadgroup);
 }
 if (tid == 0) {
+  plan[2 + 2 * n] = 0;
   plan[0] = total.y;
   plan[1 + total.y] = total.x;
 }

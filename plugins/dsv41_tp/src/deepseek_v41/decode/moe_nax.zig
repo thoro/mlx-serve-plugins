@@ -42,12 +42,23 @@ fn ci(v: usize) c_int {
 /// Threads a threadgroup. Small groups and one simdgroup an item: fewer, longer-walking groups were slower without voting.
 const threads = 64;
 
+/// Simdgroups in flight a core where gate/up pulls its items. Fewer leave the memory idle, more finish later (M5 Ultra).
+const in_flight = 24;
+
+/// The groups that pull, or 0 where the cores are unknown or the items too few.
+fn pullers(items: usize, cores: usize) usize {
+    const groups = cores * in_flight * 32 / threads;
+    return if (groups * threads / 32 < items) groups else 0;
+}
+
 /// `[rows, topk + 1, n]`, as `moe_fp4.moeUp` lays it out.
 pub fn runUp(sc: *dsv41.Scope, kern: fp4.Kernels, nax: Kernels, g: fp4.Up, x: A, idx: A, wts: A, plan: A) !A {
     std.debug.assert(g.rows <= max_rows and g.k % 128 == 0 and g.n % 16 == 0);
-    const groups = groupsOf(g, g.n / 16);
+    const most = groupsOf(g, g.n / 16);
+    const pull = pullers(most * threads / 32, @import("mlx_serve").mlx_device.device().gpu_cores);
+    const groups = if (pull > 0) pull else most;
     return fp4.twinLaunch(sc, nax.up, &.{ x, g.w, g.s, g.sw, g.ss, idx, wts, kern.lim, plan }, &.{ ci(g.rows), ci(g.topk + 1), ci(g.n) }, .bfloat16, .{ groups * threads, 1 }, threads, &.{
-        .{ "K", g.k }, .{ "N", g.n }, .{ "TOPK", g.topk },
+        .{ "K", g.k }, .{ "N", g.n }, .{ "TOPK", g.topk }, .{ "PULL", @intFromBool(pull > 0) },
     }, true);
 }
 
@@ -370,6 +381,13 @@ test "moe nax: routes stay distinct within a row and inside the kept set" {
         if (keep) |n| try std.testing.expect(used <= n);
         for (routes) |r| for (r, 0..) |id, j| try std.testing.expect(std.mem.indexOfScalar(u32, r[0..j], id) == null);
     }
+}
+
+test "moe nax: gate/up pulls its items only where the cores are known and the items many" {
+    try std.testing.expectEqual(960, pullers(8000, 80));
+    try std.testing.expectEqual(0, pullers(1920, 80));
+    try std.testing.expectEqual(960, pullers(1921, 80));
+    try std.testing.expectEqual(0, pullers(8000, 0));
 }
 
 test "moe nax: serves 33 to 128 rows" {
