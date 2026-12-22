@@ -915,3 +915,201 @@ pub fn prefixes(comptime P: type, comptime pack: anytype) !void {
     defer pair.close();
     try checkPrefixes(P, &pair);
 }
+
+/// Every path a request's rows take ablates alike on both ranks: a prompt in one span and in several, a step alone and beside
+/// a plain request, draft rounds and a restored prefix. A profile that writes nothing leaves the plain words.
+pub fn ablations(comptime P: type, comptime pack: anytype) !void {
+    if (comptime !@hasField(abi.Ablation, "rows")) return error.SkipZigTest else {
+        if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+        var pair: Pair(P) = undefined;
+        try pair.open(pack, true);
+        defer pair.close();
+        const cfg = P.config.of(&pair.parsed);
+        const rows: usize = cfg.num_hidden_layers + 1;
+        const size = rows * cfg.hidden_size;
+        const write = try testing.allocator.alloc(f32, size);
+        defer testing.allocator.free(write);
+        const none = try testing.allocator.alloc(f32, size);
+        defer testing.allocator.free(none);
+        @memset(none, 0);
+        var rng = std.Random.DefaultPrng.init(41);
+        for (0..rows) |l| {
+            const row = write[l * cfg.hidden_size ..][0..cfg.hidden_size];
+            var norm: f32 = 0;
+            for (row) |*x| {
+                x.* = rng.random().floatNorm(f32);
+                norm += x.* * x.*;
+            }
+            for (row) |*x| x.* /= @sqrt(norm);
+        }
+        const Program = struct {
+            const Run = enum { plain, nothing, whole, spans, alone, plain_step, beside, restored };
+            const kept = std.enums.values(Run).len;
+            write: []const f32,
+            none: []const f32,
+            rows: u32,
+            prompt: [97]u32 = undefined,
+            logits: [2][kept]A = @splat(@splat(.{ .ctx = null })),
+            steps: [2][6]u32 = undefined,
+            drafted: [2][6]u32 = undefined,
+
+            /// One host forward over `slots`, `tables[k]` its slot k's write rows (read rows too), null for a plain one.
+            fn forward(p: *const @This(), m: *P.Model, slots: []const u32, ids: []const u32, pos: []const u32, tables: []const ?[]const f32) !A {
+                var ask: Ask = undefined;
+                const abl = try ask.of(p, tables);
+                defer ask.deinit();
+                const f: abi.Forward = .{ .mode = if (slots.len > 1) .batched_rows else if (pos[0] == 0) .prefill else .decode, .logits = .last_row, .rows = @intCast(ids.len / slots.len), .tokens = .of(ids), .slots = .of(slots), .positions = .of(pos), .ablation = abl };
+                var out: abi.ForwardOut = .{};
+                const v = P.table.forward(m, &f, &out);
+                if (!v.isOk()) {
+                    std.debug.print("{s}\n", .{v.why.slice()});
+                    return error.Forward;
+                }
+                return .{ .ctx = out.logits.ctx };
+            }
+
+            const Ask = struct {
+                w: A,
+                q: A,
+                strengths: [2]f32 = @splat(0),
+                keys: [2]u64 = @splat(0),
+                counts: [2]u32 = @splat(0),
+                sites: [2]u8 = @splat(0),
+                abl: abi.Ablation = .{},
+
+                fn of(a: *Ask, p: *const Prog, tables: []const ?[]const f32) !*const abi.Ablation {
+                    a.* = .{ .w = undefined, .q = undefined };
+                    const words = try testing.allocator.alloc(f32, tables.len * p.write.len);
+                    defer testing.allocator.free(words);
+                    @memset(words, 0);
+                    for (tables, 0..) |t, k| if (t) |x| @memcpy(words[k * x.len ..][0..x.len], x);
+                    const sh = [_]c_int{ @intCast(tables.len), @intCast(p.rows), @intCast(p.write.len / p.rows) };
+                    a.w = mlx.mlx_array_new_data(words.ptr, &sh, 3, .float32);
+                    for (0..tables.len) |k| @memcpy(words[k * p.write.len ..][0..p.write.len], p.write);
+                    a.q = mlx.mlx_array_new_data(words.ptr, &sh, 3, .float32);
+                    for (tables, 0..) |t, k| if (t) |x| {
+                        a.strengths[k] = 8;
+                        a.keys[k] = if (x.ptr == p.none.ptr) 3 else 5;
+                        a.counts[k] = p.rows;
+                        a.sites[k] = abi.ablation_site_attn;
+                    };
+                    const n = tables.len;
+                    a.abl = .{ .directions = .{ .ctx = a.w.ctx }, .reads = .{ .ctx = a.q.ctx }, .strengths = .of(a.strengths[0..n]), .keys = .of(a.keys[0..n]), .rows = .of(a.counts[0..n]), .sites = .of(a.sites[0..n]) };
+                    return &a.abl;
+                }
+
+                fn deinit(a: *Ask) void {
+                    _ = mlx.mlx_array_free(a.w);
+                    _ = mlx.mlx_array_free(a.q);
+                }
+            };
+            const Prog = @This();
+
+            fn keep(p: *@This(), r: usize, which: Run, x: A) !void {
+                const o = &p.logits[r][@backingInt(which)];
+                if (o.ctx != null) _ = mlx.mlx_array_free(o.*);
+                o.* = x;
+                try mlx.check(mlx.mlx_array_eval(x));
+            }
+
+            fn best(x: A) !u32 {
+                defer _ = mlx.mlx_array_free(x);
+                try mlx.check(mlx.mlx_array_eval(x));
+                const v = (mlx.mlx_array_data_float32(x) orelse return error.NoData)[0..mlx.mlx_array_size(x)];
+                return @intCast(std.mem.indexOfMax(f32, v));
+            }
+
+            fn run(p: *@This(), r: usize, m: *P.Model) !void {
+                const n: u32 = p.prompt.len;
+                const spans = m.mdl.span;
+                defer m.mdl.span = spans;
+                m.ahead.clear();
+                const release = P.table.release_slot.?;
+                for (1..7) |slot| release(m, @intCast(slot));
+                try p.keep(r, .plain, try p.forward(m, &.{1}, &p.prompt, &.{0}, &.{null}));
+                try p.keep(r, .nothing, try p.forward(m, &.{2}, &p.prompt, &.{0}, &.{p.none}));
+                try p.keep(r, .spans, try p.forward(m, &.{3}, &p.prompt, &.{0}, &.{p.write}));
+                m.mdl.span = 4 * spans;
+                try p.keep(r, .whole, try p.forward(m, &.{4}, &p.prompt, &.{0}, &.{p.write}));
+                m.mdl.span = spans;
+                try p.keep(r, .alone, try p.forward(m, &.{3}, &.{9}, &.{n}, &.{p.write}));
+                try p.keep(r, .plain_step, try p.forward(m, &.{1}, &.{9}, &.{n}, &.{null}));
+                try p.keep(r, .beside, try p.forward(m, &.{ 4, 2 }, &.{ 9, 9 }, &.{ n, n }, &.{ p.write, p.none }));
+
+                // The request's greedy tokens by steps, then by draft rounds from the same prompt.
+                const ids = &p.steps[r];
+                ids[0] = try best(try p.forward(m, &.{5}, &p.prompt, &.{0}, &.{p.write}));
+                for (1..ids.len) |t| ids[t] = try best(try p.forward(m, &.{5}, ids[t - 1 ..][0..1], &.{n + @as(u32, @intCast(t)) - 1}, &.{p.write}));
+                const got = &p.drafted[r];
+                got[0] = try best(try p.forward(m, &.{6}, &p.prompt, &.{0}, &.{p.write}));
+                var at: usize = 1;
+                while (at < got.len) {
+                    var ask: Ask = undefined;
+                    const abl = try ask.of(p, &.{p.write});
+                    defer ask.deinit();
+                    const f: abi.Forward = .{ .mode = .decode, .rows = 1, .tokens = .of(got[at - 1 ..][0..1]), .slots = .of(&.{6}), .positions = .of(&.{n + @as(u32, @intCast(at)) - 1}), .accept_cap = 3, .ablation = abl };
+                    var out: abi.ForwardOut = .{};
+                    if (!P.drafter.step(m, &f, &out).isOk()) return error.Round;
+                    // A round's tokens start with the one it was given; the next token follows them.
+                    for (out.round.tokens[1..out.round.n]) |id| if (at < got.len) {
+                        got[at] = id;
+                        at += 1;
+                    };
+                    if (at < got.len) {
+                        got[at] = out.round.next_token;
+                        at += 1;
+                    }
+                }
+
+                // A restored prefix goes on under its own ablation, and under no other.
+                const h = P.table.cache.aux.?;
+                const speed = m.mdl.speed;
+                defer m.mdl.speed = speed;
+                m.mdl.speed = .prefix;
+                for ([_]u32{ 4, 6 }) |slot| release(m, slot);
+                try testing.expect(h.begin_prompt(m, 4, .of(&p.prompt), .{}, 0, true).isOk());
+                _ = try best(try p.forward(m, &.{4}, &p.prompt, &.{0}, &.{p.write}));
+                var snap: abi.Handle = null;
+                try testing.expect(h.snapshot(m, 4, &snap).isOk() and snap != null);
+                defer h.free(m, snap);
+                try testing.expect(h.restore_at(m, 6, snap, n - 1).isOk());
+                try testing.expectError(error.Forward, p.forward(m, &.{6}, p.prompt[n - 1 ..], &.{n - 1}, &.{null}));
+                try testing.expect(h.begin_prompt(m, 6, .of(&p.prompt), .{}, n - 1, false).isOk());
+                try p.keep(r, .restored, try p.forward(m, &.{6}, p.prompt[n - 1 ..], &.{n - 1}, &.{p.write}));
+            }
+        };
+        var p: Program = .{ .write = write, .none = none, .rows = @intCast(rows) };
+        for (&p.prompt, 0..) |*t, i| t.* = @intCast((i * 37 + 11) % 96);
+        defer for (p.logits) |row| for (row) |a| if (a.ctx != null) {
+            _ = mlx.mlx_array_free(a);
+        };
+        try pair.settle(&p);
+        for (p.logits[0], p.logits[1]) |a, b| try testing.expect(try same(a, b));
+        try testing.expectEqual(p.steps[0], p.steps[1]);
+        try testing.expectEqual(p.steps, p.drafted);
+        const got = struct {
+            p: *const Program,
+            fn row(g: @This(), which: Program.Run, k: usize) []const f32 {
+                const x = g.p.logits[0][@backingInt(which)];
+                const width: usize = @intCast(mlx.getShape(x)[1]);
+                return mlx.mlx_array_data_float32(x).?[k * width ..][0..width];
+            }
+            fn gap(a: []const f32, b: []const f32) f32 {
+                var most: f32 = 0;
+                for (a, b) |x, y| most = @max(most, @abs(x - y));
+                return most;
+            }
+        }{ .p = &p };
+        try testing.expectEqualSlices(f32, got.row(.plain, 0), got.row(.nothing, 0));
+        try testing.expectEqualSlices(f32, got.row(.spans, 0), got.row(.restored, 0));
+        const moved = @TypeOf(got).gap(got.row(.plain, 0), got.row(.spans, 0));
+        const stepped = @TypeOf(got).gap(got.row(.plain_step, 0), got.row(.alone, 0));
+        const cuts = [_]f32{
+            @TypeOf(got).gap(got.row(.spans, 0), got.row(.whole, 0)) / moved,
+            @TypeOf(got).gap(got.row(.alone, 0), got.row(.beside, 0)) / stepped,
+            @TypeOf(got).gap(got.row(.plain_step, 0), got.row(.beside, 1)) / stepped,
+        };
+        std.debug.print("PAIR ABLATION moved {d:.3} and {d:.3}; paths apart by {d:.4}, {d:.4} and {d:.4} of it\n", .{ moved, stepped, cuts[0], cuts[1], cuts[2] });
+        for (cuts) |share| try testing.expect(share < 0.125);
+    }
+}

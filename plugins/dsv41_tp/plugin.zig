@@ -16,6 +16,7 @@ const prefix_cache = @import("src/deepseek_v41/prefix.zig");
 const dspark = @import("src/deepseek_v41/dspark.zig");
 const trace = @import("src/deepseek_v41/trace.zig");
 const round = @import("src/deepseek_v41/round.zig");
+const ablation = @import("src/deepseek_v41/ablation.zig");
 const bill_mod = @import("src/deepseek_v41/bill.zig");
 const shard = @import("src/shard.zig");
 const fixture = @import("src/deepseek_v4/fixture.zig");
@@ -290,6 +291,8 @@ fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv
     const m: *Model = @ptrCast(@alignCast(mp));
     const served = unserved(f);
     if (!served.isOk()) return served;
+    const ablates = ablationServed(m, f);
+    if (!ablates.isOk()) return ablates;
     const ids = f.tokens.slice();
     for (ids) |t| if (t >= m.cfg.vocab_size) return Verdict.refuse(.failed, "dsv41_tp: token id past the vocabulary");
     const slots: []const u32 = if (f.slots.len > 0) f.slots.slice() else &.{0};
@@ -301,13 +304,28 @@ fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv
         return Verdict.named(.failed, @errorName(e));
     };
     const progress = if (f.size >= @offsetOf(abi.Forward, "progress") + @sizeOf(?*u64)) f.progress else null;
-    const logits = (if (f.mode == .batched_rows) runBatch(m, slots, ids, f.logits) else run(m, slots[0], ids, positions[0], f.logits, progress)) catch |e| {
+    const logits = (if (f.mode == .batched_rows) runBatch(m, slots, ids, f.logits) else runArmed(m, f, slots[0], ids, positions[0], progress)) catch |e| {
         // Some layers hold the step's rows and some do not: a retry at the same position must not find these states.
         for (slots) |slot| m.drop(slot);
         std.log.err("dsv41_tp: the forward failed: {t}", .{e});
         return Verdict.named(.failed, @errorName(e));
     };
     out.logits = .{ .ctx = logits.ctx };
+    return .ok;
+}
+
+/// `.ok` where `f`'s ablations are ones this plugin runs and continue the rows their slots hold. Both ranks get the same
+/// tables, so both refuse or neither does, before any collective.
+fn ablationServed(m: *const Model, f: *const abi.Forward) Verdict {
+    ablation.check(f, m.cfg.hidden_size, m.mdl.n_layers) catch |e| return .{ .code = .unsupported, .why = .of(switch (e) {
+        error.AblationSites => "dsv41_tp: only a layered ablation profile whose one site is attn",
+        error.AblationKey => "dsv41_tp: an ablation needs the host's key",
+        else => "dsv41_tp: the ablation table does not fit the model",
+    }) };
+    for (f.slots.slice(), f.positions.slice(), 0..) |slot, pos, k| {
+        const st = m.at(slot, pos) orelse continue;
+        if (!ablation.continues(st, f, k)) return Verdict.refuse(.failed, "dsv41_tp: the slot's rows were computed under another ablation");
+    }
     return .ok;
 }
 
@@ -320,7 +338,6 @@ fn unserved(f: *const abi.Forward) Verdict {
     }.no;
     if (f.mode == .verify) return no("no speculative decoding by the engine's own drafters");
     if (f.capture_layers.len > 0) return no("no layer capture");
-    if (f.ablation != null) return no("no directional ablation on a tensor pair");
     if (f.media.ctx != null or f.embeds.ctx != null) return no("text only");
     if (f.rows == 0 or f.ids.ctx != null) return no("the tensor route hands the ids on the host");
     if (f.mode != .batched_rows) {
@@ -409,7 +426,6 @@ fn roundServed(m: *Model, f: *const abi.Forward) Verdict {
         }
     }.no;
     if (m.mdl.dspark == null) return no("this load has no drafter");
-    if (f.ablation != null) return no("no directional ablation on a tensor pair");
     if (f.rows != 1 or f.slots.len != 1 or f.tokens.len != 1 or f.positions.len != 1) return no("a draft round takes one request and its one committed token");
     if (f.tokens.slice()[0] >= m.cfg.vocab_size) return Verdict.refuse(.failed, "dsv41_tp: token id past the vocabulary");
     const copy = f.draft_ids.slice();
@@ -417,7 +433,7 @@ fn roundServed(m: *Model, f: *const abi.Forward) Verdict {
         if (id >= m.cfg.vocab_size) return Verdict.refuse(.failed, "dsv41_tp: copied draft id past the vocabulary");
     }
     if (m.at(f.slots.slice()[0], f.positions.slice()[0]) == null) return Verdict.refuse(.failed, "dsv41_tp: the position does not follow the slot's state");
-    return .ok;
+    return ablationServed(m, f);
 }
 
 fn beginTrace(t: *trace.Trace, slots: usize) void {
@@ -738,6 +754,13 @@ fn checkRanksAgree(ids: []const u32, want: abi.Logits) !void {
     var got: [2 * words.len]i32 = undefined;
     try gatherWords(&words, &got);
     if (!std.mem.eql(i32, got[0..words.len], got[words.len..])) return error.Dsv41TpRanksDisagree;
+}
+
+/// `run` under `f`'s ablation, which the slot's state takes first.
+fn runArmed(m: *Model, f: *const abi.Forward, slot: u32, ids: []const u32, pos: usize, progress: ?*u64) !A {
+    const st = m.at(slot, pos) orelse if (pos == 0) try m.start(slot) else return error.Dsv41TpPosition;
+    try ablation.arm(m.mdl, st, f, 0);
+    return run(m, slot, ids, pos, f.logits, progress);
 }
 
 /// One slot's rows at `pos`. A fresh prompt runs as the server's own pair runs it: every id but the last in chunks, the last
@@ -1070,6 +1093,10 @@ test "dsv41_tp drafts: both ranks of a pair with Engram tables run the same roun
     try pair_test.drafts(Driven, fixture.v41EngramDsparkFiles);
 }
 
+test "dsv41_tp ablation: both ranks of a pair ablate every path a request's rows take" {
+    try pair_test.ablations(Driven, fixture.v41EngramDsparkFiles);
+}
+
 test "dsv41_tp group: CPU ranks agree on mixed drafts and rewind each slot to its own prefix" {
     try pair_test.cpuGroups(Driven);
 }
@@ -1241,11 +1268,11 @@ test "dsv41_tp slots: what a batched step does not serve is refused by name, wit
     for ([_]u32{ 5, 6 }) |slot| (try m.start(slot)).n = slot;
     defer for ([_]u32{ 5, 6 }) |slot| releaseSlot(&m, slot);
     const ok: abi.Forward = .{ .mode = .batched_rows, .rows = 1, .tokens = .of(&.{ 1, 2 }), .slots = .of(&.{ 5, 6 }), .positions = .of(&.{ 5, 6 }) };
-    const ablation: abi.Ablation = .{};
+    const no_table: abi.Ablation = .{};
     var cases: [11]struct { f: abi.Forward, why: []const u8 } = @splat(.{ .f = ok, .why = "" });
     cases[0].f.mode = .verify;
     cases[0].why = "speculative";
-    cases[1].f.ablation = &ablation;
+    cases[1].f.ablation = &no_table;
     cases[1].why = "ablation";
     cases[2].f.capture_layers = .of(&.{1});
     cases[2].why = "capture";
@@ -1291,6 +1318,7 @@ test "dsv41_tp: a prompt's first forward fails by name when the ranks hold diffe
 test {
     _ = config;
     _ = batch;
+    _ = ablation;
     _ = @import("src/deepseek_v41/decode/qmv_twin.zig");
     _ = @import("src/deepseek_v41/decode/moe_nax.zig");
     _ = @import("src/deepseek_v41/decode/wide_proj.zig");

@@ -24,6 +24,7 @@ const gather_nax = @import("../gather_qmm_nax.zig");
 const log = @import("mlx_serve").log;
 const crt = @import("mlx_serve").util.crt;
 const clampedSwiGLU = @import("mlx_serve").blocks.mlp.activations.clampedSwiGLU;
+const ablation = @import("ablation.zig");
 const engram = @import("engram.zig");
 const engram_table = @import("../engram_table.zig");
 const system = @import("mlx_serve").system;
@@ -467,6 +468,8 @@ pub const Dsv41Model = struct {
     s: S,
     cfg: Config,
     act: mlx.mlx_dtype,
+    /// The ablations of the pass being built.
+    ablation: ablation.Pass = .{},
     embed: Lin,
     norm: A,
     layers: []Layer,
@@ -2279,8 +2282,11 @@ pub const State = struct {
     copies: rounds.CopyStats = .{},
     verify: ?Verify = null,
     prefix: @import("prefix.zig").Capture = .{},
+    /// The ablation every row of this state was computed under; null: none.
+    ablation: ?ablation.Arm = null,
 
     pub fn deinit(self: *State) void {
+        if (self.ablation) |a| a.deinit();
         self.prefix.deinit();
         self.disarm();
         if (self.verify) |*v| v.deinit(self.gpa);
@@ -3151,7 +3157,7 @@ pub const Shared = struct {
 /// made over the whole chunk by `wideLayer`) the heads `[L, H, hd]` come back before `attnOut`.
 pub fn attention(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, p0: usize, sh: *Shared, pre: ?Proj) !A {
     const y = try attentionPart(sc, m, st, li, x, p0, sh, pre);
-    return if (pre != null) y else tpSum(sc, m, y);
+    return if (pre != null) y else ablation.attn(sc, m, li, try tpSum(sc, m, y));
 }
 
 /// `attention` before the ranks' sum: this rank's groups of the output.
@@ -5250,7 +5256,7 @@ fn blockFused(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: *A, 
     const rows: FusedRows = .{ .q = w.q, .kv = w.kv_row, .comp = a.comp, .iw = a.iw, .iq = w.q_idx };
     const reads = try fusedReads(sc, m, st, li, &rows, p0, sh);
     const ao = try fusedAttnOut(sc, m, st, li, &rows, p0, reads);
-    return try tpFfn(sc, m, li, x, try tpSum(sc, m, ao), &w.sa, pre);
+    return try tpFfn(sc, m, li, x, try ablation.attn(sc, m, li, try tpSum(sc, m, ao)), &w.sa, pre);
 }
 
 /// A state's projected rows for `fusedReads`: the query heads, the window rows, and where the layer has
@@ -5685,6 +5691,8 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const 
     const L = ids.len;
     const tail = cedTail(m, st, L, want);
     if (st.decoder_stale and want != .encode and tail == null) return error.Dsv41DecodeOnStaleState;
+    m.ablation = try .one(gpa, st);
+    defer m.ablation.close(gpa);
     const p0 = st.n;
     const hc = c.dsv4_hc_mult;
     const d = c.hidden_size;
@@ -6308,7 +6316,8 @@ fn wideAttention(sc: *Scope, m: *Dsv41Model, st: *State, sp: *const Spans, li: u
     }
     if (plan) |p| p.finish(sp.p0 + sp.L);
     // The split's pieces hold these rows summed already: nothing joins them here.
-    return if (pieces != null) joinRows(sc, sums[0..n_sums]) else sc.concat(heads[0..n_heads], 0);
+    const y = try if (pieces != null) joinRows(sc, sums[0..n_sums]) else sc.concat(heads[0..n_heads], 0);
+    return ablation.attn(sc, m, li, y);
 }
 
 /// Layer `li` over a wide chunk: the row-wise stages (hc mixes, projections, `attnOut`, the FFN half) run

@@ -67,10 +67,12 @@ fn clone(a: std.mem.Allocator, stream: mlx.mlx_stream, st: *const dsv41.State, c
         dst.* = src;
         dst.buf = try retain(&sc, src.buf);
     }
+    const armed = if (st.ablation) |x| try x.retain() else null;
+    errdefer if (armed) |x| x.deinit();
     if (gathered.items.len != 0) try dsv41.asyncEvalAll(gathered.items);
     sc.items.clearRetainingCapacity();
     // Per-chunk scorer hints, speculative work and asynchronous Engram reads are transient.
-    return .{ .gpa = a, .n = st.n, .layers = layers, .ds = ds, .hist = .fromOwnedSlice(hist), .calib = st.calib, .copies = st.copies };
+    return .{ .gpa = a, .n = st.n, .layers = layers, .ds = ds, .hist = .fromOwnedSlice(hist), .calib = st.calib, .copies = st.copies, .ablation = armed };
 }
 
 const Snapshot = struct {

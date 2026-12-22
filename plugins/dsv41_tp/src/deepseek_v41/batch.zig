@@ -15,6 +15,7 @@ const kit = @import("mlx_serve");
 const mlx = kit.mlx;
 const log = kit.log;
 const dsv41 = @import("deepseek_v41.zig");
+const ablation = @import("ablation.zig");
 const engram = @import("engram.zig");
 const round = @import("round.zig");
 const engram_wide = @import("engram_wide.zig");
@@ -679,6 +680,8 @@ pub fn verify(m: *Model, gpa: std.mem.Allocator, blocks: []const Block, results:
 
 fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u32, slots: usize, timer: ?*trace.Timer, greedy_mask: ?A) !A {
     const N = states.len;
+    m.ablation = try .rows(gpa, states);
+    defer m.ablation.close(gpa);
     var at: [max_rows]usize = undefined;
     var targets: usize = 0;
     for (at[0..N], states, 0..) |*p, st, k| {
@@ -840,7 +843,7 @@ fn layer(sc: *Scope, m: *Model, b: *Step, li: usize, overlap: Overlap) !void {
     // computation may be submitted ahead of the packet wait.
     if (overlap == .attention) try sendBehind(m, sp, li, ao, overlap);
     if (li == 0 and overlap != .experts and m.batch.audit) m.batch.sum_us = trace.now();
-    const attended = try dsv41.tpDecodeSum(sc, m, ao);
+    const attended = try ablation.attn(sc, m, li, try dsv41.tpDecodeSum(sc, m, ao));
     try b.lap(.attn_sum, attended);
     const p = try ffnIn(sc, m, li, x, attended, &sa, b.trace);
     try b.lap(.ffn_pre, p);
