@@ -72,14 +72,31 @@ pub const Setting = struct {
     }
 };
 
-var engaged: [2]bool = @splat(false);
+/// `DSV41TP_DRAFT_EXPERTS`: a wide draft group's experts on the matrix units. Drafts are only proposals the trunk checks, so
+/// a stricter rule than the trunk's costs accepted drafts and never changes a reply.
+pub const Draft = struct {
+    on: bool = false,
+    /// Null: the trunk's rule for as many rows.
+    rule: ?Rule = null,
 
-/// Logs the first round each rule routed.
-pub fn note(rows: usize, r: Rule, rank: usize) void {
-    const seen = &engaged[r.alone - 1];
+    /// "1", or "2,2" with the picks a row keeps and the rows an expert needs more than, 1 to 5 each. Anything else is off.
+    pub fn parse(value: ?[]const u8) Draft {
+        const v = value orelse return .{};
+        if (std.mem.eql(u8, v, "1")) return .{ .on = true };
+        var parts = std.mem.splitScalar(u8, v, ',');
+        const r: Rule = .{ .best = Setting.count(parts.next().?), .alone = Setting.count(parts.next() orelse "") };
+        return if (r.best > 0 and r.alone > 0 and parts.next() == null) .{ .on = true, .rule = r } else .{};
+    }
+};
+
+var engaged: [2][5]bool = @splat(@splat(false));
+
+/// Logs the first round each rule routed, a draft's apart from the trunk's.
+pub fn note(rows: usize, r: Rule, rank: usize, draft: bool) void {
+    const seen = &engaged[@intFromBool(draft)][r.alone - 1];
     if (seen.*) return;
     seen.* = true;
-    log.info("[dsv41-expert-vote] LOSSY engaged rows={d} best={d} alone={d} rank={d}\n", .{ rows, r.best, r.alone, rank });
+    log.info("[dsv41-expert-vote] {s} engaged rows={d} best={d} alone={d} rank={d}\n", .{ if (draft) "drafts" else "LOSSY", rows, r.best, r.alone, rank });
 }
 
 test "expert vote: only one to five protected picks turn it on, and only wide rounds move pairs" {
@@ -96,6 +113,12 @@ test "expert vote: only one to five protected picks turn it on, and only wide ro
         try testing.expectEqual(Rule{ .best = 2, .alone = 2 }, both.rule(n));
         try testing.expectEqual(Rule{ .best = 3, .alone = 1 }, Setting.parse("3").rule(n));
     }
+}
+
+test "expert vote: a draft group takes the trunk's rule or one of its own" {
+    for ([_]?[]const u8{ null, "", "0", "2", "1,", ",1", "0,2", "2,6", "2,2,2", "on" }) |v| try testing.expectEqual(Draft{}, Draft.parse(v));
+    try testing.expectEqual(Draft{ .on = true }, Draft.parse("1"));
+    try testing.expectEqual(Draft{ .on = true, .rule = .{ .best = 1, .alone = 3 } }, Draft.parse("1,3"));
 }
 
 const t_rows = 128;

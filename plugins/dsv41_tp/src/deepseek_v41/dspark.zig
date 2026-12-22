@@ -250,10 +250,12 @@ fn stage(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si: us
     const pf = try dsv41.hcExpandPreNorm(sc, m, x, y, &sa, sa.pre, &ly.hc_ffn, ly.ffn_norm);
     pre.* = pf.sp.pre;
     try waitStage(timer, sc.a, .ffn_pre, pf);
-    const routes = try dsv41.route(sc, m, ly, pf.h);
-    const act = if (states.len == 1) m.batch.draft_act else null;
-    const fused = if (act) |*a| try a.partial(sc, ly, pf.h, routes.idx, routes.wts) else null;
-    const experts = fused orelse try dsv41.moePartial(sc, m, ly, pf.h, routes.idx, routes.wts);
+    const experts = (if (states.len > 1) try batch.draftExperts(sc, m, ly, pf.h) else null) orelse blk: {
+        const routes = try dsv41.route(sc, m, ly, pf.h);
+        const act = if (states.len == 1) m.batch.draft_act else null;
+        const fused = if (act) |*a| try a.partial(sc, ly, pf.h, routes.idx, routes.wts) else null;
+        break :blk fused orelse try dsv41.moePartial(sc, m, ly, pf.h, routes.idx, routes.wts);
+    };
     try waitStage(timer, sc.a, .experts, experts);
     const mixed = try dsv41.tpSum(sc, m, experts);
     try waitStage(timer, sc.a, .moe_sum, mixed);

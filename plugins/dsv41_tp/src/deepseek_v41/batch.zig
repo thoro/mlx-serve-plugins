@@ -90,6 +90,8 @@ pub const Group = struct {
     nax: bool = false,
     rows: usize = dsv41.tp_moe_cap,
     vote: expert_vote.Setting = .{},
+    /// A wide draft group's experts.
+    draft: expert_vote.Draft = .{},
     /// The Engram projection on the matrix units (engram_wide.zig).
     engram: bool = false,
     /// The output projections and the index layers' products on wide launches (wide_proj.zig).
@@ -117,6 +119,7 @@ pub const Group = struct {
         for (&v, [_][*:0]const u8{ "DSV41TP_MOE_NAX", "DSV41TP_ROUND_ROWS", "DSV41TP_EXPERT_VOTE", "DSV41TP_ENGRAM_WIDE", "DSV41TP_GROUP_SLOTS" }) |*o, name| o.* = if (std.c.getenv(name)) |s| std.mem.span(s) else null;
         var g = parse(v[0], v[1], v[2], v[3], v[4]);
         g.overlap = .parse(if (std.c.getenv("DSV41TP_OVERLAP_ENGRAM")) |s| std.mem.span(s) else null);
+        if (g.nax) g.draft = .parse(if (std.c.getenv("DSV41TP_DRAFT_EXPERTS")) |s| std.mem.span(s) else null);
         g.proj = if (std.c.getenv("DSV41TP_WIDE_PROJ")) |s| std.mem.eql(u8, std.mem.span(s), "1") else false;
         g.splits = dkern.attn.mostSplits(if (std.c.getenv("DSV41TP_ATTN_SPLITS")) |s| std.mem.span(s) else null);
         return g;
@@ -135,7 +138,7 @@ test "group settings: no row limit, vote or wider group without the matrix-unit 
     try std.testing.expectEqual(Group{ .engram = true }, Group.parse(null, "80", "3", "1", null));
     try std.testing.expectEqual(Group{ .nax = true, .rows = 80, .vote = .{ .best = 3 } }, Group.parse("1", "80", "3", null, null));
     try std.testing.expectEqual(Group{ .nax = true, .rows = 128, .slots = 64 }, Group.parse("1", "128", null, null, "64"));
-    const all = [_]Group{ .{}, .{ .engram = true }, .parse("1", null, null, null, null), .parse("1", "80", null, null, null), .parse("1", "128", null, null, null), .parse("1", "80", "2", null, null), .parse("1", "80", "3", null, null), .parse("1", "128", "5", null, null), .parse("1", "80", "3", "1", null), .parse("1", "128", null, null, "32"), .parse("1", "128", null, null, "64"), .parse("1", "128", "5", "1", "64"), .parse("1", "128", "3,2", "1", "32"), .parse("1", "128", "3,2", "1", "64"), .parse("1", "128", "3,1", "1", "64"), .parse("1", "128", "3", "1", "64"), .parse("1", "128", "5,5", "1", "64"), .{ .overlap = .attention }, .{ .overlap = .experts }, .{ .splits = 5 }, .{ .proj = true }, .parse("1", "128", "3,2,65", "1", "32"), .parse("1", "128", "3,2,66", "1", "32") };
+    const all = [_]Group{ .{}, .{ .engram = true }, .parse("1", null, null, null, null), .parse("1", "80", null, null, null), .parse("1", "128", null, null, null), .parse("1", "80", "2", null, null), .parse("1", "80", "3", null, null), .parse("1", "128", "5", null, null), .parse("1", "80", "3", "1", null), .parse("1", "128", null, null, "32"), .parse("1", "128", null, null, "64"), .parse("1", "128", "5", "1", "64"), .parse("1", "128", "3,2", "1", "32"), .parse("1", "128", "3,2", "1", "64"), .parse("1", "128", "3,1", "1", "64"), .parse("1", "128", "3", "1", "64"), .parse("1", "128", "5,5", "1", "64"), .{ .overlap = .attention }, .{ .overlap = .experts }, .{ .splits = 5 }, .{ .proj = true }, .{ .draft = .{ .on = true } }, .{ .draft = .{ .on = true, .rule = .{ .best = 2, .alone = 2 } } }, .{ .draft = .{ .on = true, .rule = .{ .best = 1, .alone = 2 } } }, .parse("1", "128", "3,2,65", "1", "32"), .parse("1", "128", "3,2,66", "1", "32") };
     for (all, 0..) |a, i| for (all[0..i]) |b| try std.testing.expect(a.word() != b.word());
     for ([_]?[]const u8{ null, "", "0", "3", "12", "true" }) |v| try std.testing.expectEqual(Overlap.none, Overlap.parse(v));
     try std.testing.expectEqual(Overlap.attention, Overlap.parse("1"));
@@ -187,6 +190,7 @@ pub const Kernels = struct {
     /// Lossy (expert_vote.zig): the second route of a grouped round, and its rules.
     vote: ?mlx.mlx_fast_metal_kernel = null,
     votes: expert_vote.Setting = .{},
+    draft_experts: expert_vote.Draft = .{},
     /// The Engram projection of 33 and more rows on the matrix units.
     engram_wide: bool = false,
     /// A wide round's output projections; with it the index layers' products take every row at once.
@@ -273,6 +277,13 @@ pub const Kernels = struct {
                 k.votes = group.vote;
                 log.info("[dsv41_tp] DSV41TP_EXPERT_VOTE={d} LOSSY: at 33 to 128 rows an expert only one row wants, past its {d} best, is not read\n", .{ group.vote.best, group.vote.best });
                 if (group.vote.pairs > 0) log.info("[dsv41_tp] DSV41TP_EXPERT_VOTE={d},{d} LOSSY: from {d} rows neither is one only two rows want, past their {d} best\n", .{ group.vote.best, group.vote.pairs, group.vote.from, group.vote.pairs });
+            }
+            if (k.moe_nax != null and group.draft.on) {
+                k.draft_experts = group.draft;
+                // Its own rule needs the kernel even where the trunk does not vote.
+                if (group.draft.rule != null and k.vote == null) k.vote = try expert_vote.build();
+                const r = group.draft.rule orelse group.vote.rule(dkern.moe_nax.max_rows);
+                log.info("[dsv41_tp] DSV41TP_DRAFT_EXPERTS=1 matrix-unit experts in drafts of 33 to 128 rows, best={d} alone={d}{s}\n", .{ r.best, r.alone, if (group.draft.rule == null) " at most, as the trunk" else "" });
             }
             k.overlap_engram = group.overlap;
             k.splits = group.splits;
@@ -1295,6 +1306,26 @@ test "dsv41_tp batch: wide FFN mix requires fast mode, opt-in and 17 to 128 rows
 }
 
 /// Keep the lone step's fused launch. From two rows use the compiled region, whose gate sums each row on its own.
+/// A wide group's routes over the normed rows `h`, voted on where it has a rule.
+fn wideRoutes(sc: *Scope, m: *const Model, ly: *const dsv41.Layer, h: A, rule: ?expert_vote.Rule, draft: bool) !dsv41.Routes {
+    const logits = try dsv41.gateRows(sc, m, ly, h);
+    const own = try dsv41.routeFrom(sc, m, ly, logits);
+    const r = rule orelse return own;
+    const kern = m.batch.vote orelse return own;
+    expert_vote.note(dim(h, 0), r, m.tp.rank, draft);
+    return dsv41.routeOn(sc, kern, .of(m, ly), logits, .{ .picks = own.idx, .rule = r });
+}
+
+/// This rank's experts over a draft group's rows `h`, routed and launched as the trunk's; null where the group is too
+/// narrow, too wide, or the setting is off.
+pub fn draftExperts(sc: *Scope, m: *const Model, ly: *const dsv41.Layer, h: A) !?A {
+    const N = dim(h, 0);
+    const d = m.batch.draft_experts;
+    if (!d.on or !dkern.moe_nax.serves(N)) return null;
+    const r = try wideRoutes(sc, m, ly, h, d.rule orelse if (m.batch.votes.best > 0) m.batch.votes.rule(N) else null, true);
+    return dsv41.moeFused(sc, m, ly, h, r.idx, r.wts);
+}
+
 pub fn ffnIn(sc: *Scope, m: *const Model, li: usize, x: A, ao: A, sa: *const Split, timer: ?*trace.Timer) ![7]A {
     const N = dim(x, 0);
     var out: [7]A = undefined;
@@ -1310,13 +1341,7 @@ pub fn ffnIn(sc: *Scope, m: *const Model, li: usize, x: A, ao: A, sa: *const Spl
             try dsv41.hcExpandNormFused(sc, m, x, ao, sa, sa.pre, &ly.hc_ffn, ly.ffn_norm)
         else
             try dsv41.hcStage(sc, m, x, .{ .y = ao, .sp = sa }, sa.pre, &ly.hc_ffn, ly.ffn_norm);
-        const logits = try dsv41.gateRows(sc, m, ly, pf.h);
-        var r = try dsv41.routeFrom(sc, m, ly, logits);
-        if (m.batch.vote) |v| if (dkern.moe_nax.serves(N)) {
-            const rule = m.batch.votes.rule(N);
-            r = try dsv41.routeOn(sc, v, .of(m, ly), logits, .{ .picks = r.idx, .rule = rule });
-            expert_vote.note(N, rule, m.tp.rank);
-        };
+        const r = try wideRoutes(sc, m, ly, pf.h, if (m.batch.votes.best > 0 and dkern.moe_nax.serves(N)) m.batch.votes.rule(N) else null, false);
         return .{ pf.x1, pf.sp.pre, pf.sp.post, pf.sp.comb, pf.h, r.idx, r.wts };
     }
     const most = dsv41.region_rows;
