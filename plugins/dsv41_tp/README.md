@@ -173,7 +173,7 @@ the same. The next three rounds must each commit one token and match the plain c
 that same shared step. Against an entirely solo run, each changed pick must still be within the
 strict 0.05-nat bound on the same input prefix.
 
-The host must run a plugin's draft rounds on both ranks (`Caps.tensor_native_drafter`). Built against a kit without that bit
+The host must run a plugin's draft rounds on both ranks (`Caps.tensor_drafts`, or `tensor_native_drafter` in our older releases). Built against a kit without that bit
 the plugin loads no stages. `--no-mtp`, or the model's `"mtp": false` on both Macs, leaves them out too.
 
 ## What it needs
