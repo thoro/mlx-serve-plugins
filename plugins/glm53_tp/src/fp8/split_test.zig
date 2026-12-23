@@ -102,13 +102,19 @@ test "fp8 dynamic: two ranks' halves of a projection give the whole one within t
         }
         const want = try f32s(whole);
         const got = try f32s(try g.add(parts[0], parts[1]));
+        // A direct launch takes its rows in expert order and writes them back in slot order.
+        const order: ?[]const u32 = if (routes) |v| if (v.path == .direct) blk: {
+            try mlx.check(mlx.mlx_array_eval(v.order.?));
+            break :blk mlx.mlx_array_data_uint32(v.order.?).?[0..slots];
+        } else null else null;
         const tolerance = 2 * gamma(@floatFromInt(depth(.{ .rows = @intCast(rows), .n = 128, .k = wide })), 0x1p-24);
-        var slot: usize = 0;
+        var row: usize = 0;
         // Every slot of a narrow call, and some from each part of a wide one.
-        while (slot < slots) : (slot += 1 + slots / 61) {
+        while (row < slots) : (row += 1 + slots / 61) {
+            const slot = if (order) |o| o[row] else row;
             var q: [wide]u8 = undefined;
             var sx: [wide / 128]f32 = undefined;
-            try ref.quantize(x[slot * wide ..][0..wide], &q, &sx);
+            try ref.quantize(x[row * wide ..][0..wide], &q, &sx);
             const e: usize = if (routed) ids[slot] else 0;
             for (0..128) |j| {
                 const sum = ref.dot64(&q, down.codes[(e * 128 + j) * wide ..][0..wide], &sx, down.scales[e * wide / 128 ..][0 .. wide / 128]);

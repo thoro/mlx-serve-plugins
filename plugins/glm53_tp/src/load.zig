@@ -12,6 +12,7 @@ const Weights = kit.weights.resident.Weights;
 const Shard = kit.weights.shard.Shard;
 const TensorCut = kit.weights.shard.TensorCut;
 const Config = @import("../config.zig").Config;
+const fp8 = @import("fp8/fp8_dynamic.zig");
 
 const Array = mlx.mlx_array;
 
@@ -136,7 +137,8 @@ fn splitLatent(w: *Weights, c: *const Config, sh: Shard, s: mlx.mlx_stream) !voi
 }
 
 /// Each routed layer's experts, stored one by one, as one `[E, out, in]` bank and scale grid a projection. A bank is
-/// evaluated before the next is stacked, so one bank's sources at most sit beside it.
+/// evaluated before the next is stacked, so one bank's sources at most sit beside it. Codes are laid out for the path
+/// this machine's prompts take.
 fn stackExperts(w: *Weights, c: *const Config, s: mlx.mlx_stream) !void {
     var arena = std.heap.ArenaAllocator.init(w.allocator);
     defer arena.deinit();
@@ -161,6 +163,12 @@ fn stackExperts(w: *Weights, c: *const Config, s: mlx.mlx_stream) !void {
                 errdefer _ = mlx.mlx_array_free(bank);
                 try mlx.check(mlx.mlx_stack_axis(&bank, vec, 0, s));
                 try mlx.check(mlx.mlx_array_eval(bank));
+                if (fp8.promptPath() == .direct and std.mem.eql(u8, leaf, "weight")) {
+                    const tiles = try fp8.tiled(bank, s);
+                    _ = mlx.mlx_array_free(bank);
+                    bank = tiles;
+                    try mlx.check(mlx.mlx_array_eval(bank));
+                }
                 try w.put(try std.fmt.allocPrint(a, "{s}.{s}.{s}", .{ base, proj, leaf }), bank);
             }
         }
