@@ -483,6 +483,7 @@ pub fn fixtureWith(a: std.mem.Allocator, reps: u32, opts: FixtureOptions) !sdk.f
     return .{ .files = try a.dupe(sdk.fixture.File, &.{
         .{ .name = "config.json", .bytes = try fixtureConfigWith(a, reps, opts) },
         .{ .name = "model.safetensors", .bytes = try t.bytes() },
+        .{ .name = config.marker, .bytes = "{}" },
     }) };
 }
 
@@ -708,4 +709,8 @@ test {
     _ = @import("src/contract.zig");
     _ = @import("src/gdp_test.zig");
     _ = @import("src/proof_test.zig");
+}
+
+test "nemochonk_tp passes what `mlx-serve plugin check` runs" {
+    try @import("mlx_serve").testing.conformance.expectPlugin(@This());
 }
