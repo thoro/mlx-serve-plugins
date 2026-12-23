@@ -7,6 +7,9 @@ const mlx = kit.mlx;
 const Graph = kit.mlx_ops.Graph;
 const trunk = kit.bases.kda_hybrid.trunk;
 const Slots = kit.bases.kda_hybrid.slots.Slots;
+const ranks = @import("../rank.zig");
+const block = @import("rows.zig");
+const Rank = ranks.Rank;
 const Array = mlx.mlx_array;
 
 pub const source = @embedFile("kernels/kda_tail.metal");
@@ -114,19 +117,23 @@ pub fn serves(c: *const kit.bases.kda_hybrid.config.Config, s: mlx.mlx_stream) !
 
 /// The layer's part of a token or a verified block `x` `[1, S, H]` on slot 0's state, a block's rows each with the
 /// state after it filed for a rewind; null before the slot's first row.
-pub fn step(m: *const trunk.Model, sl: Slots, li: u32, la: *const trunk.Kda, x: Array) !?Array {
+pub fn step(r: *const Rank, sl: Slots, li: u32, la: *const trunk.Kda, x: Array) !?Array {
+    const m = r.trunk;
     const conv = sl.state(0, li, .conv);
     const state = sl.state(0, li, .ssm);
     if (conv.ctx == null or state.ctx == null) return null;
     var g = Graph.init(std.heap.c_allocator, m.s);
     defer g.deinit();
+    const rows = mlx.getShape(x)[1];
+    const joined = if (rows > 1) try block.gates(&g, x, la) else null;
+    const z, const a, const b = joined orelse .{ try g.adopt(try m.mm(&la.z, x)), try g.adopt(try m.mm(&la.a, x)), try g.adopt(try m.mm(&la.b, x)) };
     const out = try launch(&g, @intCast(m.c.linear_num_value_heads), .{
-        .qkv = try g.adopt(try m.mm(&la.qkv, x)),
+        .qkv = try g.adopt(try ranks.project(r, &la.qkv, x)),
         .conv_state = conv,
         .conv_w = la.conv_w,
-        .a1 = try g.adopt(try m.mm(&la.a, x)),
-        .z1 = try g.adopt(try m.mm(&la.z, x)),
-        .b_in = try g.adopt(try m.mm(&la.b, x)),
+        .a1 = a,
+        .z1 = z,
+        .b_in = b,
         // Undo the loader's transpose views so the kernel reads contiguous rows.
         .a2 = try g.transpose(la.a2.w, &.{ 1, 0 }),
         .z2 = try g.transpose(la.z2.w, &.{ 1, 0 }),
@@ -137,8 +144,7 @@ pub fn step(m: *const trunk.Model, sl: Slots, li: u32, la: *const trunk.Kda, x: 
         .lower_bound = try g.scalar(m.c.kda_gate_lower_bound, .float32),
         .eps = try g.scalar(m.c.rms_norm_eps, .float32),
     });
-    const y = try g.adopt(try m.mm(&la.out, out[0]));
-    const rows = mlx.getShape(x)[1];
+    const y = try g.adopt(try ranks.project(r, &la.out, out[0]));
     if (rows > 1) {
         try sl.setState(0, li, .conv_input, out[1]);
         try sl.setState(0, li, .state_seq, out[2]);

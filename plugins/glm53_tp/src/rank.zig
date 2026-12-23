@@ -15,6 +15,7 @@ const combine = @import("glm/combine.zig");
 const glm5 = @import("glm/glm5_next.zig");
 const kda = @import("glm/kda.zig");
 const one_row = @import("glm/one_row.zig");
+const block = @import("glm/rows.zig");
 const prefetch = @import("glm/prefetch.zig");
 const Draft = @import("glm/draft.zig").Draft;
 
@@ -73,7 +74,48 @@ fn weight(l: anytype) fp8.Weight {
 
 /// `x` `[1, S, K]` through a projection every rank holds whole, or whose rows this rank holds.
 pub fn project(r: *const Rank, l: *const trunk.Linear, x: Array) !Array {
-    return if (l.s.ctx == null) r.trunk.mm(l, x) else fp8.linear(x, l.w, l.s, r.s());
+    if (l.s.ctx == null) return if (r.trunk.serial_rows) block.dense(r.s(), x, l.w) else r.trunk.mm(l, x);
+    if (mlx.getShape(x)[1] > few_rows) return fp8.linear(x, l.w, l.s, r.s());
+    return block.tiled(r.s(), x, fp8_rows, Linear{ .r = r, .l = l });
+}
+
+const Linear = struct {
+    r: *const Rank,
+    l: *const trunk.Linear,
+
+    pub fn run(c: Linear, x: Array) !Array {
+        return fp8.linear(x, c.l.w, c.l.s, c.r.s());
+    }
+};
+
+/// The widest block one FP8 launch decodes a weight for.
+const fp8_rows = 8;
+
+/// One dense FP8 product, or with `down` a whole clamped SwiGLU, over a few rows `[S, K]`: this rank's part of it.
+const Dense = struct {
+    r: *const Rank,
+    w: fp8.Weight,
+    up: ?fp8.Weight = null,
+    down: ?fp8.Weight = null,
+
+    pub fn run(c: Dense, x: Array) !Array {
+        var g = Graph.init(std.heap.c_allocator, c.r.s());
+        defer g.deinit();
+        const dt = wire(mlx.getShape(x)[0]);
+        const q = try g.adopt(try fp8.quantize(x, false, g.s));
+        const down = c.down orelse return fp8.project(q, c.w, null, null, 0, dt, g.s);
+        const mid = try g.adopt(try fp8.project(q, c.w, c.up, null, @intFromFloat(c.r.trunk.c.swiglu_limit), .bfloat16, g.s));
+        return fp8.project(try g.adopt(try fp8.quantize(mid, false, g.s)), down, null, null, 0, dt, g.s);
+    }
+
+    fn part(c: Dense, g: *Graph, x: Array) !Array {
+        return g.adopt(if (mlx.getShape(x)[0] > few_rows) try c.run(x) else try block.tiled(g.s, x, fp8_rows, c));
+    }
+};
+
+/// `Dense` of a feed-forward's three weights.
+fn mlp(r: *const Rank, w: anytype) Dense {
+    return .{ .r = r, .w = weight(w.gate), .up = weight(w.up), .down = weight(w.down) };
 }
 
 /// The sparse attention's output projection over this rank's heads: its part of the sum, as it travels.
@@ -81,8 +123,7 @@ pub fn attentionOut(r: *const Rank, l: *const trunk.Linear, x: Array) !Array {
     var g = Graph.init(std.heap.c_allocator, r.s());
     defer g.deinit();
     const rows = mlx.getShape(x)[1];
-    const q = try g.adopt(try fp8.quantize(try g.reshape(x, &.{ rows, -1 }), false, g.s));
-    const part = try g.adopt(try fp8.project(q, weight(l), null, null, 0, wire(rows), g.s));
+    const part = try (Dense{ .r = r, .w = weight(l) }).part(&g, try g.reshape(x, &.{ rows, -1 }));
     return g.escape(try g.reshape(part, &.{ 1, rows, -1 }));
 }
 
@@ -107,13 +148,13 @@ pub fn feedForward(r: *const Rank, lw: *const trunk.Layer, li: u32, x: Array) !A
     defer g.deinit();
     const rows = mlx.getShape(x)[1];
     const row = try g.reshape(x, &.{ rows, -1 });
-    const packed_rows = try g.adopt(try fp8.quantize(row, false, g.s));
     const y = switch (lw.mlp) {
-        .dense => |*w| try sum(r, &g, try swiglu(r, &g, packed_rows, null, w, wire(rows)), rows),
+        .dense => |*w| try sum(r, &g, try mlp(r, w).part(&g, row), rows),
         .moe => |*w| blk: {
             const route = w.route.sigmoid_bias;
             const k: c_int = @intCast(w.top_k);
-            if (rows <= few_rows) break :blk try expertRows(r, &g, w, li, row, packed_rows);
+            if (rows <= few_rows) break :blk try expertRows(r, &g, w, li, row);
+            const packed_rows = try g.adopt(try fp8.quantize(row, false, g.s));
             const raw = r.routers[li];
             const picked = if (router.eligible(row, raw, k) and router.available(g.s))
                 try router.fused(&g, row, raw, route.expert_bias, route.scale, fp8.promptPath(), false)
@@ -133,7 +174,7 @@ pub fn feedForward(r: *const Rank, lw: *const trunk.Layer, li: u32, x: Array) !A
 
 /// The experts of a few rows, `[S, H]`. Every slot goes over the wire in F32 and is rounded before it is weighed, as the
 /// whole model does; the next layer's input projection is read meanwhile.
-fn expertRows(r: *const Rank, g: *Graph, w: anytype, li: u32, x: Array, packed_rows: Array) !Array {
+fn expertRows(r: *const Rank, g: *Graph, w: anytype, li: u32, x: Array) !Array {
     const route = w.route.sigmoid_bias;
     const rows = mlx.getShape(x)[0];
     const k: c_int = @intCast(w.top_k);
@@ -150,7 +191,7 @@ fn expertRows(r: *const Rank, g: *Graph, w: anytype, li: u32, x: Array, packed_r
     const routes = try fp8.Routes.initForBank(if (n == 1) ids[0] else try g.concat(ids[0..n], 0), @intCast(w.experts), g.s);
     defer routes.deinit();
     const routed = try swiglu(r, g, try g.adopt(try fp8.quantize(x, true, g.s)), routes, w, .float32);
-    const shared = try swiglu(r, g, packed_rows, null, &(w.shared orelse return error.MissingWeight), .float32);
+    const shared = try mlp(r, &(w.shared orelse return error.MissingWeight)).part(g, x);
     // Each row's slots, then its shared expert.
     const each = try g.concat(&.{ try g.reshape(routed, &.{ rows, k, -1 }), try g.expandDims(shared, 1) }, 1);
     const part = try g.reshape(each, &.{ rows * (k + 1), -1 });
@@ -180,14 +221,8 @@ pub fn logits(r: *const Rank, h: Array, last: bool) !Array {
     defer g.deinit();
     const rows = mlx.getShape(h)[1];
     if (rows <= few_rows) {
-        var parts: [few_rows]Array = undefined;
-        const from = if (last) rows - 1 else 0;
-        const n: usize = @intCast(rows - from);
-        for (parts[0..n], 0..) |*part, i| {
-            const at = from + @as(c_int, @intCast(i));
-            part.* = try g.adopt(try r.trunk.lmHead(try g.sliceAxis(h, 1, at, at + 1)));
-        }
-        return g.escape(try vocabulary(r, &g, if (n == 1) parts[0] else try g.concat(parts[0..n], 1)));
+        const read = if (last) try g.sliceAxis(h, 1, rows - 1, rows) else h;
+        return g.escape(try vocabulary(r, &g, try g.adopt(try block.dense(g.s, read, try g.transpose(r.trunk.head.w, &.{ 1, 0 })))));
     }
     const read = if (last and rows > tail_rows) try g.sliceAxis(h, 1, rows - tail_rows, rows) else h;
     const part = try g.adopt(try r.trunk.lmHead(read));

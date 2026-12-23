@@ -320,6 +320,10 @@ test {
     _ = @import("src/glm/contract.zig");
     _ = @import("src/glm/router.zig");
     _ = @import("src/glm/one_row_contract.zig");
+    _ = @import("src/glm/rows.zig");
+    _ = @import("src/glm/bf16_rows_contract.zig");
+    _ = @import("src/glm/joined_contract.zig");
+    _ = @import("src/glm/sparse_contract.zig");
     _ = @import("src/glm/kda_tail_contract.zig");
     _ = @import("src/glm/prefetch.zig");
     _ = @import("src/glm/kda.zig");

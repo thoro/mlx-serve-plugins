@@ -716,6 +716,20 @@ pub fn selectTokens(s: mlx.mlx_stream, q_idx: mlx.mlx_array, w: mlx.mlx_array, i
     return out;
 }
 
+/// `selectTokens` for a token or a verified block, each row as the query it is alone.
+pub fn selectEach(g: *Graph, q_idx: mlx.mlx_array, w: mlx.mlx_array, idx_cache: mlx.mlx_array, ix: Indexer) !mlx.mlx_array {
+    const rows = mlx.getShape(q_idx)[1];
+    if (rows == 1 or decodeRowsServe(g.s, q_idx, idx_cache, ix)) return g.adopt(try selectTokens(g.s, q_idx, w, idx_cache, ix));
+    const t = mlx.getShape(idx_cache)[1];
+    var parts: [HC_PRE_MAX_ROWS]mlx.mlx_array = undefined;
+    const each = parts[0..@intCast(rows)];
+    for (each, 0..) |*row, index| {
+        const i: c_int = @intCast(index);
+        row.* = try g.adopt(try selectTokens(g.s, try g.sliceAxis(q_idx, 1, i, i + 1), try g.sliceAxis(w, 1, i, i + 1), try g.sliceAxis(idx_cache, 1, 0, t - rows + i + 1), ix));
+    }
+    return g.concat(each, 1);
+}
+
 /// One query's indexer scores in one dispatch: each simdgroup loads PPS pool keys in turn
 /// (`withPooledKeys`' layout) and lane h scores head h against each; the head sum is the
 /// pool's score, -FLT_MAX for a pool the query cannot see.
@@ -756,12 +770,7 @@ fn applyOne(s: mlx.mlx_stream, kern: mlx.mlx_fast_metal_kernel, cfg: mlx.mlx_fas
     return out;
 }
 
-/// Whether one query's selection runs on `decodeSelect`.
-fn decodeSelectServes(s: mlx.mlx_stream, q_idx: mlx.mlx_array, idx_cache: mlx.mlx_array, ix: Indexer) bool {
-    return mlx.getShape(q_idx)[1] == 1 and decodeRowsServe(s, q_idx, idx_cache, ix);
-}
-
-/// `decodeSelect`'s shape conditions short of the row count.
+/// Whether the one-query kernels serve these shapes.
 fn decodeRowsServe(s: mlx.mlx_stream, q_idx: mlx.mlx_array, idx_cache: mlx.mlx_array, ix: Indexer) bool {
     const qs = mlx.getShape(q_idx);
     const dt = mlx.mlx_array_dtype(idx_cache);
@@ -785,13 +794,6 @@ fn decodeScores(s: mlx.mlx_stream, q_idx: mlx.mlx_array, ws: mlx.mlx_array, idx_
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, kv[0], kv[1]));
     }
     return applyOne(s, sk, cfg, &.{ idx_cache, q_idx, ws, dims });
-}
-
-/// `selectRows` for one query at `q_pos` with `select_k` < `p` pools: int32 [1, 1, topk + kpool - 1].
-fn decodeSelect(s: mlx.mlx_stream, q_idx: mlx.mlx_array, ws: mlx.mlx_array, idx_cache: mlx.mlx_array, ix: Indexer, q_pos: c_int, p: c_int, select_k: c_int) !mlx.mlx_array {
-    const scores = try decodeScores(s, q_idx, ws, idx_cache, ix, q_pos, p);
-    defer _ = mlx.mlx_array_free(scores);
-    return topkExpand(s, scores, ix, q_pos, p, select_k);
 }
 
 /// The chronological top `select_k` of `scores` [p] expanded to token indices.
@@ -827,42 +829,20 @@ fn selectRows(s: mlx.mlx_stream, q_idx: mlx.mlx_array, w: mlx.mlx_array, idx_cac
         const pi = try iota(s, @max(p, 1), 0);
         defer _ = mlx.mlx_array_free(pi);
         try mlx.check(mlx.mlx_broadcast_to(&sel, pi, &[_]c_int{ b, sq, @max(p, 1) }, 3, s));
-    } else if (decodeSelectServes(s, q_idx, idx_cache, ix)) {
-        const scale = mlx.mlx_array_new_float(1.0 / @sqrt(@as(f32, @floatFromInt(ix.head_dim))));
-        defer _ = mlx.mlx_array_free(scale);
-        var ws = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(ws);
-        try mlx.check(mlx.mlx_multiply(&ws, w, scale, s));
-        return decodeSelect(s, q_idx, ws, idx_cache, ix, q_start, p, select_k);
     } else if (sq <= HC_PRE_MAX_ROWS and decodeRowsServe(s, q_idx, idx_cache, ix)) {
-        // A verify window: the one-query select per row (its own position), joined.
-        const scale = mlx.mlx_array_new_float(1.0 / @sqrt(@as(f32, @floatFromInt(ix.head_dim))));
-        defer _ = mlx.mlx_array_free(scale);
-        var ws = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(ws);
-        try mlx.check(mlx.mlx_multiply(&ws, w, scale, s));
-        const qsh = mlx.getShape(q_idx);
-        var rows_out: [HC_PRE_MAX_ROWS]mlx.mlx_array = undefined;
-        var n: usize = 0;
-        defer for (rows_out[0..n]) |a| {
-            _ = mlx.mlx_array_free(a);
-        };
-        while (n < @as(usize, @intCast(sq))) : (n += 1) {
-            const i: c_int = @intCast(n);
-            var qi = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(qi);
-            try mlx.check(mlx.mlx_slice(&qi, q_idx, &[_]c_int{ 0, i, 0, 0 }, 4, &[_]c_int{ 1, i + 1, qsh[2], qsh[3] }, 4, &[_]c_int{ 1, 1, 1, 1 }, 4, s));
-            var wi = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(wi);
-            try mlx.check(mlx.mlx_slice(&wi, ws, &[_]c_int{ 0, i, 0 }, 3, &[_]c_int{ 1, i + 1, qsh[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
-            rows_out[n] = try decodeSelect(s, qi, wi, idx_cache, ix, q_start + i, p, select_k);
+        var g = Graph.init(std.heap.c_allocator, s);
+        defer g.deinit();
+        const n: usize = @intCast(sq);
+        const ws = try g.mulScalar(w, 1.0 / @sqrt(@as(f32, @floatFromInt(ix.head_dim))));
+        // Every query as the one it is alone. All scores come before the first selection, so they overlap.
+        var scores: [HC_PRE_MAX_ROWS]mlx.mlx_array = undefined;
+        for (scores[0..n], 0..) |*row, index| {
+            const i: c_int = @intCast(index);
+            row.* = try g.adopt(try decodeScores(s, try g.sliceAxis(q_idx, 1, i, i + 1), try g.sliceAxis(ws, 1, i, i + 1), idx_cache, ix, q_start + i, p));
         }
-        const vec = mlx.mlx_vector_array_new_data(&rows_out, n);
-        defer _ = mlx.mlx_vector_array_free(vec);
-        var out = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(out);
-        try mlx.check(mlx.mlx_concatenate_axis(&out, vec, 1, s));
-        return out;
+        var picked: [HC_PRE_MAX_ROWS]mlx.mlx_array = undefined;
+        for (picked[0..n], scores[0..n], 0..) |*row, score, i| row.* = try g.adopt(try topkExpand(s, score, ix, q_start + @as(c_int, @intCast(i)), p, select_k));
+        return g.escape(if (n == 1) picked[0] else try g.concat(picked[0..n], 1));
     } else {
         // Scores: sum_h w_h * relu(q_h . pool_key) * Dh^-0.5, f32; pools a query cannot see lose.
         const pk = try storedPoolKeys(s, idx_cache, p, ix);
@@ -984,11 +964,11 @@ fn maskedScores(s: mlx.mlx_stream, out: *mlx.mlx_array, q_idx: mlx.mlx_array, ws
 
 // ── absorbed latent attention ──────────────────────────────────────────
 
-/// Single-query latent attention whose heads share one key set: q [N, H, 1, R] against keys
-/// [N, W, R] (values = keys), `valid` [N, 1, W] bool or null; a null `scale` means q arrives
-/// scaled. The heads fold into the GEMM's M: MLX's sdpa declines a GQA factor past 32 and
+/// Single-query latent attention's weights [N, H, W], whose heads share one key set: q [N, H, 1, R]
+/// against keys [N, W, R] (values = keys), `valid` [N, 1, W] bool or null; a null `scale` means q
+/// arrives scaled. The heads fold into the GEMM's M: MLX's sdpa declines a GQA factor past 32 and
 /// its fallback reads the keys once per head.
-pub fn latentAttendFolded(s: mlx.mlx_stream, q: mlx.mlx_array, keys: mlx.mlx_array, valid: ?mlx.mlx_array, scale: ?f32) !mlx.mlx_array {
+pub fn latentWeights(s: mlx.mlx_stream, q: mlx.mlx_array, keys: mlx.mlx_array, valid: ?mlx.mlx_array, scale: ?f32) !mlx.mlx_array {
     const qsh = mlx.getShape(q);
     const n = qsh[0];
     const h = qsh[1];
@@ -1024,14 +1004,22 @@ pub fn latentAttendFolded(s: mlx.mlx_stream, q: mlx.mlx_array, keys: mlx.mlx_arr
         try mlx.check(mlx.mlx_where(&masked, v, scores, ninf, s));
     } else _ = mlx.mlx_array_set(&masked, scores);
     var p = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(p);
+    errdefer _ = mlx.mlx_array_free(p);
     try mlx.check(mlx.mlx_softmax_axis(&p, masked, -1, true, s));
+    return p;
+}
+
+/// `latentWeights`' queries attended over the same keys, `[N, H, 1, R]`.
+pub fn latentAttendFolded(s: mlx.mlx_stream, q: mlx.mlx_array, keys: mlx.mlx_array, valid: ?mlx.mlx_array, scale: ?f32) !mlx.mlx_array {
+    const qsh = mlx.getShape(q);
+    const p = try latentWeights(s, q, keys, valid, scale);
+    defer _ = mlx.mlx_array_free(p);
     var o = mlx.mlx_array_new(); // [N, H, R]
     defer _ = mlx.mlx_array_free(o);
     try mlx.check(mlx.mlx_matmul(&o, p, keys, s));
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
-    try mlx.check(mlx.mlx_reshape(&out, o, &[_]c_int{ n, h, 1, r }, 4, s));
+    try mlx.check(mlx.mlx_reshape(&out, o, &[_]c_int{ qsh[0], qsh[1], 1, qsh[3] }, 4, s));
     return out;
 }
 
