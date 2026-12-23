@@ -1,6 +1,5 @@
 //! A rank's experts on the matrix units, for calls of up to 128 rows: up to sixteen slots of an expert a pass, its
-//! weights read and decoded once for all of them. The sums round in another order than `moe_fp4`'s, so this is for a
-//! speed mode only (`DSV41TP_MOE_NAX=1`).
+//! weights read and decoded once for all of them. The sums round in another order than `moe_fp4`'s.
 
 const std = @import("std");
 const mlx = @import("mlx_serve").mlx;
@@ -263,9 +262,8 @@ pub fn microBenchmark() !void {
     const s = mlx.gpuStream();
     var sc = dsv41.Scope.init(std.heap.c_allocator, s);
     defer sc.deinit();
-    var kern = try fp4.build(10);
+    const kern = try fp4.build(10);
     defer kern.deinit();
-    kern.interleave = true;
     const nax = try build();
     defer nax.deinit();
     const bank = try bits(&sc, &.{ experts, 2 * n, k / 8 }, 1);

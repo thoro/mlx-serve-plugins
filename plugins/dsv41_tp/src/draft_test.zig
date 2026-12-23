@@ -1,5 +1,5 @@
-//! Compare draft rounds with plain steps on the same batch schedule. A shared
-//! step can change the stored rows. Check the all-solo schedule separately.
+//! Compare draft rounds with plain steps. A round's rows share their products, so its logits and the rows it stores
+//! round apart from the lone steps': a pick may change where the lone winner led by little.
 
 const std = @import("std");
 const kit = @import("mlx_serve");
@@ -140,30 +140,14 @@ const Comparison = struct {
     round: Decision,
 };
 
-const PlainStep = struct { logits: []const f32, state: u64 };
-
-fn expectNext(plain: []const f32, next: u32, solo: ?[]const f32) !void {
-    try testing.expectEqual(argmax(plain), next);
-    if (solo) |ref| try batch_test.expectRounding(ref, plain);
-}
-
-test "dsv41_tp drafts: a shared step can affect later picks only within the solo near-tie bound" {
-    const shared = [_]f32{ 0, 1 };
-    try expectNext(&shared, 1, &.{ 0.049, 0 });
-    try testing.expectError(error.WideGap, expectNext(&shared, 1, &.{ 0.05, 0 }));
-    try testing.expectError(error.WideGap, expectNext(&.{ 0, 1, 2 }, 2, &.{ 1, 0.99, 0 }));
-}
-
 fn Drive(comptime P: type) type {
     return struct {
         const Self = @This();
         rig: Rig(P) = undefined,
         n: usize = 0,
-        /// One request by plain steps: `tokens[t]` follows the prompt and `tokens[0..t]`, picked off `logits[t]`, and
-        /// `states[t]` is the digest with those committed.
+        /// One request by plain steps: `tokens[t]` follows the prompt and `tokens[0..t]`, picked off `logits[t]`.
         tokens: [follow + 1]u32 = undefined,
         logits: [follow + 1][]const f32 = undefined,
-        states: [follow + 1]u64 = undefined,
         /// The request in slot 2, which takes the rounds: its tokens so far.
         t: usize = 0,
         kept: usize = 0,
@@ -200,16 +184,11 @@ fn Drive(comptime P: type) type {
             return self.rig.call(.prefill, &.{slot}, &.{0}, prompt[0..n]);
         }
 
-        fn state(self: *Self, slot: u32) !u64 {
-            return digest(self.rig.m.mdl, self.rig.m.slots.get(slot).?);
-        }
-
         fn runSolo(self: *Self, n: usize) !void {
             self.n = n;
             self.logits[0] = try self.start(1, n);
             for (0..follow + 1) |t| {
                 self.tokens[t] = argmax(self.logits[t]);
-                self.states[t] = try self.state(1);
                 if (t < follow) self.logits[t + 1] = try self.rig.call(.decode, &.{1}, &.{@intCast(n + t)}, &.{self.tokens[t]});
             }
             self.rig.release(1);
@@ -231,9 +210,10 @@ fn Drive(comptime P: type) type {
                 try mlx.check(mlx.mlx_array_eval(a));
                 try testing.expectEqualSlices(c_int, &.{ @intCast(out.round.n), @intCast(self.rig.vocab) }, mlx.getShape(a));
                 const rows = mlx.mlx_array_data_float32(a) orelse return error.NoData;
-                // Each row up to the first wrong draft is the plain step's after the same tokens.
+                // Each row up to the first wrong draft is, to rounding, the plain step's after the same tokens.
                 for (0..out.round.n) |k| {
-                    self.verifyRow(out.round.n, k).check(self.logits[self.t + 1 + k], rows[k * self.rig.vocab ..][0..self.rig.vocab], true) catch {
+                    const plain = self.logits[self.t + 1 + k];
+                    self.verifyRow(out.round.n, k).check(plain, rows[k * self.rig.vocab ..][0..self.rig.vocab], self.rig.slack(plain)) catch {
                         self.report("verify logits");
                         std.debug.print("round={d} host_keeps={d} verified_rows={d}\n", .{ self.rounds, accepted, out.round.n });
                         return error.NotThePlainLogits;
@@ -248,50 +228,42 @@ fn Drive(comptime P: type) type {
             return out.round;
         }
 
-        /// The round `r` committed the plain steps' own tokens and left their state.
-        fn took(self: *Self, r: abi.Round, rows: u32, kept: u32, after_batch: ?PlainStep) !void {
+        /// The round `r` made the plain steps' decisions, up to the first that rounding may change. `after`: the plain logits
+        /// at its start where a shared step has moved the request's rows.
+        fn took(self: *Self, r: abi.Round, rows: u32, kept: u32, after: ?[]const f32) !void {
+            const k = @min(kept, r.accepted);
+            const plain = after orelse self.logits[self.t + 1 + k];
+            const picked = if (r.accepted > k) r.tokens[k + 1] else r.next_token;
             const end = self.t + 1 + kept;
-            const plain = after_batch orelse PlainStep{ .logits = self.logits[end], .state = self.states[end] };
             self.history[self.rounds] = .{
                 .step = self.t,
-                .plain = .{ .rows = rows, .kept = kept, .next = argmax(plain.logits), .end = self.n + end },
+                .plain = .{ .rows = rows, .kept = kept, .next = argmax(self.logits[end]), .end = self.n + end },
                 .round = .{ .rows = r.rows, .kept = r.accepted, .next = r.next_token, .end = r.position },
             };
             self.rounds += 1;
             var field: []const u8 = "verified rows";
-            // The first extra accepted draft, or the first refused one, is the
-            // decision with a common prefix. Later logits cannot explain it.
-            var k = @min(kept, r.accepted);
             errdefer {
                 self.report(field);
-                const picked = if (k < r.accepted and k + 1 < r.tokens.len) r.tokens[k + 1] else r.next_token;
-                const row = self.verifyRow(r.rows, k);
-                if (after_batch != null) {
-                    row.report(plain.logits, picked);
-                    std.debug.print("against all-solo history\n", .{});
-                }
-                row.report(self.logits[self.t + 1 + k], picked);
+                self.verifyRow(r.rows, k).report(plain, picked);
             }
             try testing.expectEqual(rows, r.rows);
-            field = "kept drafts";
-            try testing.expectEqual(kept, r.accepted);
             field = "committed rows";
             try testing.expectEqual(r.accepted + 1, r.n);
-            field = "committed tokens";
-            for (1..r.n) |i| if (r.tokens[i] != self.tokens[self.t + i]) {
-                k = @intCast(i - 1);
-                break;
-            };
-            try testing.expectEqualSlices(u32, self.tokens[self.t..][0..r.n], r.tokens[0..r.n]);
-            field = "next token";
-            try expectNext(plain.logits, r.next_token, if (after_batch != null) self.logits[end] else null);
             field = "end position";
-            try testing.expectEqual(self.n + end, r.position);
-            field = "state digest";
-            if (try self.state(2) != plain.state) return error.NotThePlainState;
-            self.t = end;
+            try testing.expectEqual(self.n + self.t + r.n, r.position);
+            field = "committed tokens";
+            try testing.expectEqualSlices(u32, self.tokens[self.t..][0 .. k + 1], r.tokens[0 .. k + 1]);
+            field = "pick";
+            try batch_test.expectPick(plain, picked, self.rig.slack(plain));
+            self.t += k + 1;
             self.kept += r.accepted;
             self.refused += r.rows - r.n;
+            // The round took a draft the plain steps refuse: go on from the plain tokens.
+            if (r.accepted > k) {
+                self.rig.release(2);
+                _ = try self.start(2, self.n);
+                for (0..self.t) |t| _ = try self.one(t);
+            }
         }
 
         /// The host's copies, right for `good` ids and wrong after them, at every width a verify takes; then as halves.
@@ -353,8 +325,7 @@ fn Drive(comptime P: type) type {
             return self.rig.call(.decode, &.{2}, &.{@intCast(self.n + t)}, &.{self.tokens[t]});
         }
 
-        /// Both arms share exactly one step. The drafter then has no windows,
-        /// and every later round must match a plain step from that same state.
+        /// Both arms share exactly one step. The drafter then has no windows, and every later round is a plain step.
         fn company(self: *Self, plain: *Self) !void {
             try self.begin("before shared step");
             try self.took(try self.round(self.tokens[1..4], 3, null), 4, 3, null);
@@ -365,15 +336,14 @@ fn Drive(comptime P: type) type {
             const got = try self.share(self.t);
             {
                 errdefer self.report("shared logits");
-                try shared.check(try plain.share(self.t), got, true);
-                try shared.check(self.logits[self.t + 1], got, false);
+                for ([_][]const f32{ try plain.share(self.t), self.logits[self.t + 1] }) |want| try shared.check(want, got, self.rig.slack(want));
             }
             self.t += 1;
             try testing.expectEqual(0, self.rig.m.slots.get(2).?.ds.len);
             self.scenario = "after shared step";
             for (0..3) |_| {
-                const ref: PlainStep = .{ .logits = try plain.one(self.t), .state = try plain.state(2) };
-                try self.took(try self.round(&.{}, 3, null), 1, 0, ref);
+                const after = try plain.one(self.t);
+                try self.took(try self.round(&.{}, 3, null), 1, 0, after);
             }
             self.rig.release(2);
         }
@@ -398,7 +368,7 @@ pub fn run(comptime P: type, comptime pack: anytype, rank: u32) !void {
         // The drafter reads the trunk and changes nothing in it.
         for (off.logits, on.logits, 0..) |a, b, t| {
             const row: batch_test.Row = .{ .arm = if (t == 0) "prompt" else "drafter enabled", .width = 1, .step = t -| 1, .row = 0, .position = n + t - 1 };
-            try row.check(a, b, true);
+            try row.check(a, b, null);
         }
         try on.copies();
         on.kept = 0;

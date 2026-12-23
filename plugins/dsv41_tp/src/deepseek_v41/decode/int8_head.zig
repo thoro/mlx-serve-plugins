@@ -1,4 +1,4 @@
-//! `DSV41TP_INT8_HEAD`: a wide round's output head as int8 times int8 on the matrix units, over weights laid out in the tiles
+//! A wide round's output head as int8 times int8 on the matrix units, over weights laid out in the tiles
 //! they read. A draft takes the int8 scores as they are, the trunk checks it anyway. The trunk's own picks are scored again
 //! from the pack's BF16 weights: the int8 scores only choose the few columns worth it (dec_int8_pick.metal).
 

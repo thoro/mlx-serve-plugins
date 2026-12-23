@@ -1,4 +1,4 @@
-//! A sampled request's round, whole, on the tensor pair (`DSV41TP_SAMPLED=1`). Every verify row draws one word from its
+//! A sampled request's round, whole, on the tensor pair. Every verify row draws one word from its
 //! filtered law and a draft stays while it is the word its row drew. The drafts are point masses, so this is the exact
 //! accept rule: P(kept) = p(draft), and a refused row's word follows p without the draft.
 //!

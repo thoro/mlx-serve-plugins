@@ -1,4 +1,4 @@
-//! `DSV41TP_WIDE_PROJ`: a wide round's output projections with the MXFP8 codes fed straight to the matrix unit, where MLX's
+//! A wide round's output projections with the MXFP8 codes fed straight to the matrix unit, where MLX's
 //! product unpacks every weight first. Only the order of the sums differs. The query and latent projections gain nothing.
 
 const std = @import("std");

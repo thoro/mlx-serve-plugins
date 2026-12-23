@@ -18,7 +18,6 @@ const dsv41 = @import("deepseek_v41.zig");
 const ablation = @import("ablation.zig");
 const engram = @import("engram.zig");
 const round = @import("round.zig");
-const settings = @import("settings.zig");
 const engram_wide = @import("engram_wide.zig");
 const sampled = @import("sampled.zig");
 const expert_vote = @import("expert_vote.zig");
@@ -43,134 +42,6 @@ pub const max_rows = @max(max_states, round.default_slots * verify_rows);
 /// The product twins and experts have independent launch limits.
 const launch_rows = @min(gtwin.max_rows, dkern.qmv_twin.max_rows);
 
-/// Only an explicit opt-in permits re-quantization or the reduced-precision
-/// grouped attention path. Unknown values retain the pack's original weights.
-pub const Speed = enum(i32) {
-    off,
-    head8,
-    fast,
-    prefix,
-
-    pub fn quantizeHead(self: Speed) bool {
-        return self == .head8 or self == .fast;
-    }
-
-    pub fn splitPrompt(self: Speed) bool {
-        return self == .prefix or self == .fast;
-    }
-
-    fn parse(value: []const u8) Speed {
-        if (std.mem.eql(u8, value, "1") or std.mem.eql(u8, value, "all")) return .fast;
-        if (std.mem.eql(u8, value, "head8")) return .head8;
-        if (std.mem.eql(u8, value, "prefix")) return .prefix;
-        return .off;
-    }
-
-    pub fn requested() Speed {
-        const value = std.c.getenv("DSV41TP_SPEED") orelse return .off;
-        return parse(std.mem.span(value));
-    }
-};
-
-/// What a step submits before it waits for the first Engram packet. The two ranks exchange in this order, so both must
-/// have the same.
-pub const Overlap = enum(u2) {
-    none,
-    /// Layer zero's attention, ahead of the layer's first sum.
-    attention,
-    /// Layer zero up to its experts, between its two sums: the exchange runs while the experts do.
-    experts,
-
-    fn parse(value: ?[]const u8) Overlap {
-        const v = value orelse return .none;
-        return if (std.mem.eql(u8, v, "1")) .attention else if (std.mem.eql(u8, v, "2")) .experts else .none;
-    }
-};
-
-/// What changes a wide round's cuts, routes, shared rounding or exchanges. Both ranks must have the same: the load check
-/// compares `word`.
-pub const Group = struct {
-    nax: bool = false,
-    rows: usize = dsv41.tp_moe_cap,
-    vote: expert_vote.Setting = .{},
-    /// A wide draft group's experts.
-    draft: expert_vote.Draft = .{},
-    /// The Engram projection on the matrix units (engram_wide.zig).
-    engram: bool = false,
-    /// The output projections and the index layers' products on wide launches (wide_proj.zig).
-    proj: bool = false,
-    /// The output head in int8 (int8_head.zig).
-    int8: bool = false,
-    /// The next drafts, submitted when a greedy round closes.
-    ahead: bool = false,
-    /// Sampled requests in the fused round (sampled.zig).
-    sampled: bool = false,
-    /// Drafts a block, past what the pack's drafter was trained for; 0: the pack's.
-    block: usize = 0,
-    /// The most requests a round groups.
-    slots: usize = round.default_slots,
-    overlap: Overlap = .none,
-    /// The most splits a round of 33 and more rows cuts a row's attention into.
-    splits: usize = dkern.attn.MAX_SPLITS,
-
-    /// The row limit, the vote and wider groups need the matrix-unit experts.
-    fn parse(nax: ?[]const u8, rows: ?[]const u8, vote: ?[]const u8, engram_on: ?[]const u8, slots: ?[]const u8) Group {
-        var g: Group = .{ .engram = std.mem.eql(u8, engram_on orelse "", "1") };
-        if (!std.mem.eql(u8, nax orelse "", "1")) return g;
-        g.nax = true;
-        g.rows = round.rowLimit(rows, dsv41.tp_moe_cap, dkern.moe_nax.max_rows);
-        g.vote = .parse(vote);
-        g.slots = round.slotLimit(slots, g.rows);
-        return g;
-    }
-
-    pub fn requested() Group {
-        if (Speed.requested() != .fast) return .{};
-        const value = settings.value;
-        var g = parse(value("DSV41TP_MOE_NAX"), value("DSV41TP_ROUND_ROWS"), value("DSV41TP_EXPERT_VOTE"), value("DSV41TP_ENGRAM_WIDE"), value("DSV41TP_GROUP_SLOTS"));
-        g.overlap = .parse(value("DSV41TP_OVERLAP_ENGRAM"));
-        if (g.nax) g.draft = .parse(value("DSV41TP_DRAFT_EXPERTS"));
-        g.proj = settings.on("DSV41TP_WIDE_PROJ");
-        g.int8 = settings.on("DSV41TP_INT8_HEAD");
-        g.block = round.longBlock(value("DSV41TP_DRAFT_BLOCK"));
-        g.ahead = settings.on("DSV41TP_DRAFT_AHEAD");
-        g.sampled = settings.on("DSV41TP_SAMPLED");
-        g.splits = dkern.attn.mostSplits(value("DSV41TP_ATTN_SPLITS"));
-        return g;
-    }
-
-    pub fn word(g: Group) i32 {
-        var h: std.hash.Wyhash = .init(0);
-        std.hash.autoHash(&h, g);
-        return @bitCast(@as(u32, @truncate(h.final())));
-    }
-};
-
-test "group settings: no row limit, vote or wider group without the matrix-unit experts, and every difference shows in the word" {
-    try std.testing.expectEqual(Group{}, Group.parse(null, "128", "3", null, "64"));
-    try std.testing.expectEqual(Group{}, Group.parse("0", "80", "3", "0", "32"));
-    try std.testing.expectEqual(Group{ .engram = true }, Group.parse(null, "80", "3", "1", null));
-    try std.testing.expectEqual(Group{ .nax = true, .rows = 80, .vote = .{ .best = 3 } }, Group.parse("1", "80", "3", null, null));
-    try std.testing.expectEqual(Group{ .nax = true, .rows = 128, .slots = 64 }, Group.parse("1", "128", null, null, "64"));
-    const all = [_]Group{ .{}, .{ .int8 = true }, .{ .ahead = true }, .{ .sampled = true }, .{ .block = 7 }, .{ .engram = true }, .parse("1", null, null, null, null), .parse("1", "80", null, null, null), .parse("1", "128", null, null, null), .parse("1", "80", "2", null, null), .parse("1", "80", "2,1,65", null, null), .parse("1", "80", "2,1,65,3", null, null), .parse("1", "80", "3", null, null), .parse("1", "128", "5", null, null), .parse("1", "80", "3", "1", null), .parse("1", "128", null, null, "32"), .parse("1", "128", null, null, "64"), .parse("1", "128", "5", "1", "64"), .parse("1", "128", "3,2", "1", "32"), .parse("1", "128", "3,2", "1", "64"), .parse("1", "128", "3,1", "1", "64"), .parse("1", "128", "3", "1", "64"), .parse("1", "128", "5,5", "1", "64"), .{ .overlap = .attention }, .{ .overlap = .experts }, .{ .splits = 5 }, .{ .proj = true }, .{ .draft = .{ .on = true } }, .{ .draft = .{ .on = true, .rule = .{ .best = 2, .alone = 2 } } }, .{ .draft = .{ .on = true, .rule = .{ .best = 1, .alone = 2 } } }, .parse("1", "128", "3,2,65", "1", "32"), .parse("1", "128", "3,2,66", "1", "32") };
-    for (all, 0..) |a, i| for (all[0..i]) |b| try std.testing.expect(a.word() != b.word());
-    for ([_]?[]const u8{ null, "", "0", "3", "12", "true" }) |v| try std.testing.expectEqual(Overlap.none, Overlap.parse(v));
-    try std.testing.expectEqual(Overlap.attention, Overlap.parse("1"));
-    try std.testing.expectEqual(Overlap.experts, Overlap.parse("2"));
-}
-
-test "only explicit speed settings permit a lossy conversion" {
-    for ([_][]const u8{ "", "0", "false", "typo" }) |v| try std.testing.expectEqual(Speed.off, Speed.parse(v));
-    try std.testing.expectEqual(Speed.head8, Speed.parse("head8"));
-    try std.testing.expectEqual(Speed.fast, Speed.parse("1"));
-    try std.testing.expectEqual(Speed.fast, Speed.parse("all"));
-    try std.testing.expectEqual(Speed.prefix, Speed.parse("prefix"));
-    try std.testing.expect(!Speed.prefix.quantizeHead() and Speed.prefix.splitPrompt());
-    try std.testing.expect(Speed.head8.quantizeHead() and !Speed.head8.splitPrompt());
-    try std.testing.expect(Speed.fast.quantizeHead() and Speed.fast.splitPrompt());
-    try std.testing.expect(!Speed.off.quantizeHead() and !Speed.off.splitPrompt());
-}
-
 const merge_rows = dsv41.patched(dsv41.ATTN_MERGE_SOURCE, "meta[0] + i", "meta[i]");
 
 /// Two attention launches with the same split count. Select the input block
@@ -193,19 +64,18 @@ fn buildSplitMerge() !mlx.mlx_fast_metal_kernel {
 
 /// What a step over several requests launches that one request's step does not.
 pub const Kernels = struct {
-    fast: bool = false,
+    /// One hc expand for the FFN mixes of 17 to 128 rows.
     wide_hc: bool = false,
     /// The experts' matrix-unit launches at `dkern.moe_nax.serves` rows; null: M9 in parts of `dsv41.tp_moe_cap`.
     moe_nax: ?dkern.moe_nax.Kernels = null,
-    /// The most rows a greedy group verifies in one round. Above one M9 pass only where the matrix-unit experts run:
-    /// every stage then drafts its whole block and `round.fit` keeps the likeliest.
+    /// The most rows a greedy group verifies in one round, and the most requests a round groups (`group_width` tells the
+    /// host). Both grow with the matrix-unit experts: every stage then drafts its whole block and `round.fit` keeps the
+    /// likeliest.
     round_rows: usize = dsv41.tp_moe_cap,
-    /// The most requests a round groups. The host learns it from `group_width`.
     group_slots: usize = round.default_slots,
     /// Lossy (expert_vote.zig): the second route of a grouped round, and its rules.
     vote: ?mlx.mlx_fast_metal_kernel = null,
     votes: expert_vote.Setting = .{},
-    draft_experts: expert_vote.Draft = .{},
     /// The Engram projection of 33 and more rows on the matrix units.
     engram_wide: bool = false,
     /// A wide round's output projections; with it the index layers' products take every row at once.
@@ -213,14 +83,7 @@ pub const Kernels = struct {
     int8_head: ?dkern.int8_head.Kernel = null,
     draft_act: ?@import("draft_act.zig").Activation = null,
     markov: ?@import("markov.zig").Kernels = null,
-    overlap_engram: Overlap = .none,
-    /// A greedy round's close submits the next drafts, so they run while the host hands out tokens and plans.
-    draft_ahead: bool = false,
-    /// A group round takes sampled requests too, each row drawing its own word.
-    sampled: bool = false,
     draws: sampled.Draws = .{},
-    splits: usize = dkern.attn.MAX_SPLITS,
-    overlap_seen: if (@import("builtin").is_test) Overlap else void = if (@import("builtin").is_test) .none else {},
     /// B3's position vector variants of the query, window and merge kernels.
     rope: ?mlx.mlx_fast_metal_kernel = null,
     kv_row: ?mlx.mlx_fast_metal_kernel = null,
@@ -232,89 +95,42 @@ pub const Kernels = struct {
     wo_a: ?dkern.wo_a.Kernel = null,
     /// MLX's one-row mxfp8 product over several rows; null where this GPU's words are not MLX's (`twinAgrees`).
     twin: ?dkern.qmv_twin.Twin = null,
-    /// Only six-row solo speed-mode verifies, compared with six-row MLX on this shard.
+    /// Only six-row solo verifies, compared with six-row MLX on this shard.
     solo_wo_b: ?wob.Kernel = null,
-    /// Enabled only when this rank's dense head matches one-row MLX products bit for bit.
-    dense_head_twin: bool = false,
     /// `DSV41TP_PROFILE` on rank 0, for plain steps and draft rounds; null: no clock, no wait.
     trace: ?trace.Trace = null,
 
     pub fn init(gpa: std.mem.Allocator, m: *const Model) !Kernels {
-        var k: Kernels = .{ .wo_a = try dkern.wo_a.buildRows(), .fast = m.speed == .fast };
-        if (m.speed != .off) log.info("[dsv41_tp] DSV41TP_SPEED={s} enables lossy optimizations\n", .{@tagName(m.speed)});
+        var k: Kernels = .{ .wo_a = try dkern.wo_a.buildRows() };
         errdefer k.deinit();
         const rope = comptime dsv41.patched(dsv41.ROPE_TAIL_SOURCE, "float(row + off)", "float(off[row])");
         const kv = comptime dsv41.patched(dsv41.KV_ROW_SOURCE, "float(l + off)", "float(off[l])");
         k.rope = try dsv41.buildKernel("dsv41tp_rope_rows", &.{ "x", "periods", "off", "scal" }, &.{"out"}, rope, dsv41.FP8_HEADER);
         k.kv_row = try dsv41.buildKernel("dsv41tp_kv_rows", &.{ "x", "w", "periods", "off", "eps" }, &.{"out"}, kv, dsv41.FP8_HEADER);
         k.merge = try dsv41.buildKernel("dsv41tp_attn_merge_rows", &dsv41.ATTN_MERGE_INS, &.{"out"}, merge_rows, dsv41.UNROPE_HEADER);
-        if (settings.on("DSV41TP_SPLIT_MERGE")) {
-            k.split_merge = try buildSplitMerge();
-            log.info("[dsv41_tp] DSV41TP_SPLIT_MERGE=1 enabled for pairs of matching attention blocks\n", .{});
-        }
-        if (k.fast) {
-            if (settings.on("DSV41TP_MOE_ACT_ROWS")) {
-                k.draft_act = try @import("draft_act.zig").Activation.init(gpa, m);
-                log.info("[dsv41_tp] DSV41TP_MOE_ACT_ROWS=1 solo draft activation {s}\n", .{if (k.draft_act != null) "on" else "off"});
-            }
-            if (settings.on("DSV41TP_MARKOV_SHARD")) {
-                k.markov = try dspark.checkedMarkov(gpa, m);
-                log.info("[dsv41_tp] DSV41TP_MARKOV_SHARD=1 solo three-word gathers {s}\n", .{if (k.markov != null) "on" else "off"});
-            }
-            if (settings.on("DSV41TP_WIDE_HC")) {
-                k.wide_hc = m.resident_hc_fuse and
-                    m.hc_tg == 1024 and m.act == .bfloat16 and m.cfg.hidden_size == 5120 and m.cfg.dsv4_hc_mult == 4;
-                if (k.wide_hc) log.info("[dsv41_tp] DSV41TP_WIDE_HC=1 expands once before FFN mixes at 17 to 128 rows\n", .{});
-            }
-            const group: Group = .requested();
-            k.engram_wide = group.engram and kit.mlx_device.naxAvailable();
-            if (group.engram) log.info("[dsv41_tp] DSV41TP_ENGRAM_WIDE=1 matrix-unit Engram projection from 33 rows {s}\n", .{if (k.engram_wide) "on" else "off"});
-            if (group.proj) {
-                if (kit.mlx_device.naxAvailable() and kit.mlx_device.device().osAtLeast(27, 0)) k.wide_proj = try dkern.wide_proj.Kernel.build();
-                log.info("[dsv41_tp] DSV41TP_WIDE_PROJ=1 wide output and index projections at 33 to 128 rows {s}\n", .{if (k.wide_proj != null) "on" else "off"});
-            }
-            if (group.int8) {
-                if (m.head_part.int8 != null) k.int8_head = try dkern.int8_head.Kernel.build();
-                log.info("[dsv41_tp] DSV41TP_INT8_HEAD=1 int8 output head at 33 to 256 rows, the trunk's winners scored again in BF16 {s}\n", .{if (k.int8_head != null) "on" else "off"});
-            }
-            if (group.nax) {
-                if (kit.mlx_device.naxAvailable()) k.moe_nax = try dkern.moe_nax.build();
-                log.info("[dsv41_tp] DSV41TP_MOE_NAX=1 matrix-unit experts at 33 to 128 rows {s}\n", .{if (k.moe_nax != null) "on" else "off"});
-            }
-            if (k.moe_nax != null and group.rows > dsv41.tp_moe_cap) {
-                k.round_rows = group.rows;
-                log.info("[dsv41_tp] DSV41TP_ROUND_ROWS: greedy groups verify up to {d} rows a round\n", .{k.round_rows});
-            }
-            if (k.moe_nax != null and group.slots > round.default_slots) {
-                k.group_slots = group.slots;
-                log.info("[dsv41_tp] DSV41TP_GROUP_SLOTS: up to {d} requests a round\n", .{k.group_slots});
-            }
-            if (k.moe_nax != null and group.vote.best != 0) {
+        k.split_merge = try buildSplitMerge();
+        k.draft_act = try @import("draft_act.zig").Activation.init(gpa, m);
+        k.markov = try dspark.checkedMarkov(gpa, m);
+        k.wide_hc = m.resident_hc_fuse and
+            m.hc_tg == 1024 and m.act == .bfloat16 and m.cfg.hidden_size == 5120 and m.cfg.dsv4_hc_mult == 4;
+        const nax = kit.mlx_device.naxAvailable();
+        k.engram_wide = nax;
+        if (nax and kit.mlx_device.device().osAtLeast(27, 0)) k.wide_proj = try dkern.wide_proj.Kernel.build();
+        if (m.head_part.int8 != null) k.int8_head = try dkern.int8_head.Kernel.build();
+        if (nax) {
+            k.moe_nax = try dkern.moe_nax.build();
+            k.round_rows = dkern.moe_nax.max_rows;
+            k.group_slots = round.max_slots;
+            k.votes = .requested();
+            if (k.votes.best != 0) {
                 k.vote = try expert_vote.build();
-                k.votes = group.vote;
-                log.info("[dsv41_tp] DSV41TP_EXPERT_VOTE={d} LOSSY: at 33 to 128 rows an expert only one row wants, past its {d} best, is not read\n", .{ group.vote.best, group.vote.best });
-                if (group.vote.pairs > 0) log.info("[dsv41_tp] DSV41TP_EXPERT_VOTE={d},{d} LOSSY: from {d} rows neither is one at most {d} rows want, past their {d} best\n", .{ group.vote.best, group.vote.pairs, group.vote.from, group.vote.shared, group.vote.pairs });
-            }
-            if (k.moe_nax != null and group.draft.on) {
-                k.draft_experts = group.draft;
-                // Its own rule needs the kernel even where the trunk does not vote.
-                if (group.draft.rule != null and k.vote == null) k.vote = try expert_vote.build();
-                const r = group.draft.rule orelse group.vote.rule(dkern.moe_nax.max_rows);
-                log.info("[dsv41_tp] DSV41TP_DRAFT_EXPERTS=1 matrix-unit experts in drafts of 33 to 160 rows, best={d} alone={d}{s}\n", .{ r.best, r.alone, if (group.draft.rule == null) " at most, as the trunk" else "" });
-            }
-            k.overlap_engram = group.overlap;
-            k.draft_ahead = group.ahead and m.dspark != null;
-            if (group.ahead) log.info("[dsv41_tp] DSV41TP_DRAFT_AHEAD=1 submits the next drafts when a greedy round closes {s}\n", .{if (k.draft_ahead) "on" else "off"});
-            k.sampled = group.sampled;
-            if (group.sampled) log.info("[dsv41_tp] DSV41TP_SAMPLED=1 a sampled request's round runs whole, alone or in a group\n", .{});
-            k.splits = group.splits;
-            if (group.splits < dkern.attn.MAX_SPLITS) log.info("[dsv41_tp] DSV41TP_ATTN_SPLITS={d} cuts a row's attention into at most that many parts from 33 rows, where its keys fit\n", .{group.splits});
-            switch (group.overlap) {
-                .none => {},
-                .attention => log.info("[dsv41_tp] DSV41TP_OVERLAP_ENGRAM=1 submits local attention before the first Engram gather\n", .{}),
-                .experts => log.info("[dsv41_tp] DSV41TP_OVERLAP_ENGRAM=2 submits layer zero's experts before the first Engram gather\n", .{}),
+                log.info("[dsv41_tp] DSV41TP_EXPERT_VOTE={d} LOSSY: at 33 to 128 rows an expert only one row wants, past its {d} best, is not read\n", .{ k.votes.best, k.votes.best });
+                if (k.votes.pairs > 0) log.info("[dsv41_tp] DSV41TP_EXPERT_VOTE={d},{d},{d} LOSSY: from {d} rows neither is one two rows want, past their {d} best\n", .{ k.votes.best, k.votes.pairs, k.votes.from, k.votes.from, k.votes.pairs });
             }
         }
+        log.info("[dsv41_tp] rounds of up to {d} requests and {d} rows; matrix-unit experts {s}, Engram {s}, projections {s}, int8 head {s}, wide mix {s}, draft activation {s}, Markov chain {s}\n", .{
+            k.group_slots, k.round_rows, onOff(k.moe_nax != null), onOff(k.engram_wide), onOff(k.wide_proj != null), onOff(k.int8_head != null), onOff(k.wide_hc), onOff(k.draft_act != null), onOff(k.markov != null),
+        });
         if (m.dec.attn != null) k.users = try dkern.attn.buildUsers();
         k.twin = try dkern.qmv_twin.Twin.build();
         const on = try twinAgrees(gpa, m, &k.twin.?);
@@ -322,20 +138,16 @@ pub const Kernels = struct {
             k.twin.?.deinit();
             k.twin = null;
         }
-        if (k.fast and m.dspark != null) {
+        if (m.dspark != null) {
             k.solo_wo_b = checkedWoB(gpa, m) catch |err| blk: {
                 if (err != error.MlxError and err != error.MetalKernelCompileFailed) return err;
                 var buf: [1024]u8 = undefined;
                 log.info("[dsv41_tp] six-row wo_b probe failed: {s}\n", .{mlx.takeError(&buf) orelse @errorName(err)});
                 break :blk null;
             };
-            log.info("[dsv41_tp] six-row wo_b NAX twin {s}\n", .{if (k.solo_wo_b != null) "on" else "off"});
+            log.info("[dsv41_tp] six-row wo_b NAX twin {s}\n", .{onOff(k.solo_wo_b != null)});
         }
-        if (m.dspark != null and m.head_part.lin.s.ctx == null) {
-            k.dense_head_twin = try denseHeadAgrees(gpa, m);
-            log.info("[dsv41_tp] solo dense head GEMV twin {s}\n", .{if (k.dense_head_twin) "on" else "off"});
-        }
-        log.info("[dsv41_tp] batched decode: up to {d} requests a step, qmv_twin {s}\n", .{ max_states, if (on) "on" else "off" });
+        log.info("[dsv41_tp] batched decode: up to {d} requests a step, qmv_twin {s}\n", .{ max_states, onOff(on) });
         if (m.tp.rank == 0 and trace.wanted(if (std.c.getenv("DSV41TP_PROFILE")) |v| std.mem.span(v) else null)) {
             k.trace = .{};
             log.info("[dsv41_tp] DSV41TP_PROFILE: every second batched step and draft round waits at each stage, so it is slower\n", .{});
@@ -364,6 +176,10 @@ pub const Kernels = struct {
     }
 };
 
+fn onOff(on: bool) []const u8 {
+    return if (on) "on" else "off";
+}
+
 fn probeRows(sc: *Scope, k: usize) !A {
     const vals = try sc.a.alloc(f32, launch_rows * k);
     defer sc.a.free(vals);
@@ -390,23 +206,6 @@ fn checkedWoB(gpa: std.mem.Allocator, m: *const Model) !?wob.Kernel {
     }
     keep = true;
     return k;
-}
-
-/// Probe the loaded head against one-row MLX, warming each GEMV launch shape in the process.
-/// A declined shape or a different result leaves the original solo projections enabled.
-fn denseHeadAgrees(gpa: std.mem.Allocator, m: *const Model) !bool {
-    const l = &m.head_part.lin;
-    if (!mlx.streamIsGpu(m.s) or l.s.ctx != null or m.act != .bfloat16 or mlx.mlx_array_dtype(l.w) != m.act) return false;
-    var sc = Scope.init(gpa, m.s);
-    defer sc.deinit();
-    const x = try probeRows(&sc, dim(l.w, 1));
-    const each = try eachRow(&sc, l, x);
-    for (2..launch_rows + 1) |n| {
-        if (n > gtwin.chunk_rows + 1 and n != launch_rows) continue;
-        const y = try sc.keep(try gtwin.linear(sc.s, try sc.slice(x, 0, 0, n), l.w) orelse return false);
-        if (!try sameBytes(y, try sc.slice(each, 0, 0, n), &sc)) return false;
-    }
-    return true;
 }
 
 /// Check the first layer's `wo_b` against MLX's one-row words on this GPU and version. Exercise both kernels
@@ -535,11 +334,6 @@ const Step = struct {
     trace: ?*trace.Timer = null,
     topks: [max_rows]A = @splat(none),
     cands: [max_rows]A = @splat(none),
-
-    /// Count all rows against the region limit, including drafts. A solo verify stays byte-exact.
-    fn fewRows(b: *const Step) bool {
-        return b.slots > 1 and b.states.len <= dsv41.region_rows;
-    }
 
     fn deinit(b: *Step) void {
         for (b.topks[0..b.states.len], b.cands[0..b.states.len]) |*t, *c| {
@@ -730,9 +524,8 @@ fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u
     for (0..m.n_layers) |li| {
         // The prefetch reader is already running. Layer zero can use its own
         // inputs before the packet for layer one becomes available.
-        const overlap: Overlap = if (li == 0 and prefetch != null and
-            m.engrams.len > 0 and m.engrams[0].layer == 1 and mlx.streamIsGpu(m.s)) m.batch.overlap_engram else .none;
-        if (overlap == .none) try sp.sendEngram(li);
+        const overlap = li == 0 and prefetch != null and m.engrams[0].layer == 1 and mlx.streamIsGpu(m.s);
+        if (!overlap) try sp.sendEngram(li);
         var sc = Scope.init(gpa, m.s);
         defer sc.deinit();
         try layer(&sc, m, &b, li, overlap);
@@ -773,34 +566,9 @@ fn int8Winners(sc: *Scope, m: *Model, b: *const Step, mask: A) !?A {
     return try dspark.joinBest(sc, m, try sc.slice(best, 1, 0, 2));
 }
 
-/// B3 collapses each request separately, then normalizes and projects the joined rows.
+/// One head product over every row of the step, each row collapsed with its own mix.
 fn headRows(sc: *Scope, m: *const Model, b: *const Step) !A {
-    // A wide verify can join its proposals. For plain steps above 16 slots,
-    // MLX may choose a different reduction, breaking their exact solo logits.
-    const together = (b.slots > 1 and b.slots <= m.batch.group_slots) or
-        (b.slots == 1 and m.batch.fast and b.states.len > 1);
-    // Collapse along the hidden-copy axis once for the whole step. Each token
-    // has its own weights. A batched product can choose a different reduction.
-    if (m.batch.fast and together)
-        return dsv41.headOf(sc, m, try dsv41.hcCollapse(sc, b.sp.xs[0], b.sp.pres[0]));
-    const dense = b.slots == 1 and b.states.len > 1 and m.batch.dense_head_twin;
-    var parts: [max_rows]A = undefined;
-    const rows = parts[0..b.states.len];
-    for (rows, 0..) |*p, k| {
-        const start = trace.startCut(b.trace);
-        const x = try row(sc, b.sp.xs[0], k);
-        const pre = try row(sc, b.sp.pres[0], k);
-        trace.endCut(b.trace, start);
-        const h = try dsv41.hcCollapse(sc, x, pre);
-        p.* = if (together) h else if (dense) try sc.rms(h, m.norm, m.cfg.rms_norm_eps) else try dsv41.headOf(sc, m, h);
-    }
-    const joined = try sc.concat(rows, 0);
-    if (dense) {
-        // Keep each row's one-token collapse, norm and reduction. The rows share the head weights.
-        const logits = try rowWords(sc, m, &m.head_part.lin, joined, b.trace);
-        return dsv41.vocabPad(sc, &m.head_part, logits);
-    }
-    return if (together) dsv41.headOf(sc, m, joined) else joined;
+    return dsv41.headOf(sc, m, try dsv41.hcCollapse(sc, b.sp.xs[0], b.sp.pres[0]));
 }
 
 pub fn logTrace(t: *trace.Trace, next: usize) void {
@@ -808,36 +576,20 @@ pub fn logTrace(t: *trace.Trace, next: usize) void {
     if (t.due(next)) log.info("{s}\n", .{t.line(&buf)});
 }
 
-/// Submit `local`, then wait for the next layer's Engram packet and send it.
-fn sendBehind(m: *Model, sp: *const dsv41.Spans, li: usize, local: A, overlap: Overlap) !void {
-    try dsv41.asyncEvalAll(&.{local});
-    try sp.sendEngram(li);
-    if (@import("builtin").is_test) m.batch.overlap_seen = overlap;
-}
-
 /// Layer `li` over every request's row: `dsv41.block` with its two sums joined.
-fn layer(sc: *Scope, m: *Model, b: *Step, li: usize, overlap: Overlap) !void {
+/// `overlap`: the wait for the next layer's Engram packet runs behind this layer's experts.
+fn layer(sc: *Scope, m: *Model, b: *Step, li: usize, overlap: bool) !void {
     const ly = &m.layers[li];
     const sp = b.sp;
     const x = try engramIn(sc, m, sp, li, b.trace);
     try b.lap(.span_in, x);
     if (b.targets > 0) if (m.dspark.?.target(li)) |t| {
-        // A wide mean preserves the token axis but may choose a different reduction tree.
-        if (m.batch.fast and sp.L > 1) {
-            dsv41.hold(&b.main[t], try dspark.mainRow(sc, m, x));
-        } else {
-            var xs: [max_rows]A = undefined;
-            for (xs[0..sp.L], 0..) |*o, k| o.* = try dspark.mainRow(sc, m, try row(sc, x, k));
-            dsv41.hold(&b.main[t], try sc.concat(xs[0..sp.L], 0));
-        }
+        dsv41.hold(&b.main[t], try dspark.mainRow(sc, m, x));
         try b.lap(.draft_staging, b.main[t]);
     };
     var sa: Split = undefined;
     const ao = try fusedAttention(sc, m, b, li, x, &sa) orelse try rowAttention(sc, m, b, li, x, &sa);
     try b.lap(.attn_out, ao);
-    // Keep the gather before the first sum on both ranks. Only local
-    // computation may be submitted ahead of the packet wait.
-    if (overlap == .attention) try sendBehind(m, sp, li, ao, overlap);
     const attended = try ablation.attn(sc, m, li, try dsv41.tpDecodeSum(sc, m, ao));
     try b.lap(.attn_sum, attended);
     const p = try ffnIn(sc, m, li, x, attended, &sa, b.trace);
@@ -848,7 +600,10 @@ fn layer(sc: *Scope, m: *Model, b: *Step, li: usize, overlap: Overlap) !void {
         (try expertRows(sc, m, ly, p[4..7], 1, b.trace)).?;
     try b.lap(.experts, experts);
     // Both ranks: the layer's first sum, the gather, its second sum. Submitting the experts submits the first sum.
-    if (overlap == .experts) try sendBehind(m, sp, li, experts, overlap);
+    if (overlap) {
+        try dsv41.asyncEvalAll(&.{experts});
+        try sp.sendEngram(li);
+    }
     const mixed = try dsv41.tpDecodeSum(sc, m, experts);
     try b.lap(.moe_sum, mixed);
     dsv41.hold(&sp.xs[0], try dsv41.hcExpand(sc, p[0], mixed, &.{ .pre = p[1], .post = p[2], .comb = p[3] }));
@@ -892,7 +647,7 @@ fn engramIn(sc: *Scope, m: *const Model, sp: *const dsv41.Spans, li: usize, time
 const Queries = struct { h: A, q: A, kv: A, qr: A };
 
 fn qRows(sc: *Scope, m: *const Model, b: *const Step, li: usize, x: A, sa: *Split) !?Queries {
-    if (!b.fewRows() and !(m.batch.fast and b.slots > 1)) return null;
+    if (b.slots == 1) return null;
     var a: [4]A = undefined;
     try dsv41.runRegion(sc, m, li, .attn_in, &.{ x, b.sp.pres[0] }, &a);
     try b.lap(.in_proj, a);
@@ -900,7 +655,7 @@ fn qRows(sc: *Scope, m: *const Model, b: *const Step, li: usize, x: A, sa: *Spli
     var q: [3]A = undefined;
     try dsv41.runRegion(sc, m, li, .q_rows, &.{a[3]}, &q);
     // Submit the first local projections while the CPU prepares the slots' positions.
-    if (li == 0 and m.batch.fast and b.slots > 1 and mlx.streamIsGpu(sc.s)) try dsv41.asyncEvalAll(&q);
+    if (li == 0 and mlx.streamIsGpu(sc.s)) try dsv41.asyncEvalAll(&q);
     return .{ .h = a[3], .q = q[0], .kv = q[1], .qr = q[2] };
 }
 
@@ -962,31 +717,21 @@ fn queryRow(sc: *Scope, rw: dsv41.FusedRows, qblock: ?A, k: usize) !A {
     return if (rw.q.ctx != null) rw.q else row(sc, qblock.?, k);
 }
 
-const max_projection_runs = (max_rows + dkern.max_rows - 1) / dkern.max_rows;
+const max_projection_runs = (verify_rows + dkern.max_rows - 1) / dkern.max_rows;
 
-fn projectionLimit(slots: usize) usize {
-    return if (slots > 1) max_rows else dkern.max_rows;
-}
-
-/// Keep draft blocks on their original short launches.
+/// The fused projections of a solo verify or a small draft group, in near-equal launches of at most `dkern.max_rows` rows.
 pub fn fusedProjections(sc: *Scope, m: *Model, ly: *const dsv41.Layer, at: []const usize, x: A, pre: A, sa: *Split, out: []dsv41.FusedRows, timer: ?*trace.Timer) !?[]const dsv41.FusedRows {
-    return projectRuns(sc, m, ly, at, x, pre, sa, out, timer, dkern.max_rows);
-}
-
-/// Multi-request steps tile over all rows inside each projection. A solo verify
-/// keeps the same near-equal cuts it had before tiling.
-fn projectRuns(sc: *Scope, m: *Model, ly: *const dsv41.Layer, at: []const usize, x: A, pre: A, sa: *Split, out: []dsv41.FusedRows, timer: ?*trace.Timer, most: usize) !?[]const dsv41.FusedRows {
     const kp = &(m.dec.in_proj orelse return null);
     const kq = m.dec.wq_b orelse return null;
     var sas: [max_projection_runs]Split = undefined;
     var ins: [max_projection_runs]dkern.in_proj.Out = undefined;
     var i: usize = 0;
-    while (cut(at.len, most, i)) |r| : (i += 1) {
+    while (cut(at.len, dkern.max_rows, i)) |r| : (i += 1) {
         const lo, const hi = r;
         const start = trace.startCut(timer);
         const pos = try positions(sc, at[lo..hi]);
-        const xr = if (at.len <= most) x else try sc.slice(x, 0, lo, hi);
-        const pr = if (at.len <= most) pre else try sc.slice(pre, 0, lo, hi);
+        const xr = if (at.len <= dkern.max_rows) x else try sc.slice(x, 0, lo, hi);
+        const pr = if (at.len <= dkern.max_rows) pre else try sc.slice(pre, 0, lo, hi);
         trace.endCut(timer, start);
         const a = try dkern.in_proj.run(sc, kp, m, ly, xr, pr) orelse return null;
         const w = try dkern.wq_b.run(sc, m, kq, ly, a.qa, a.kv, a.z, pos) orelse return null;
@@ -1011,21 +756,20 @@ fn fusedAttention(sc: *Scope, m: *Model, b: *Step, li: usize, x: A, sa: *Split) 
     var joined: ?dsv41.FusedRows = null;
     const grouped = b.slots > 1 and m.batch.users != null;
     var launches: [max_projection_runs]dsv41.FusedRows = undefined;
-    const runs = if (m.batch.fast and b.slots > 1) null else try projectRuns(sc, m, &m.layers[li], b.at, x, b.sp.pres[0], sa, &launches, b.trace, projectionLimit(b.slots));
+    const runs = if (b.slots > 1) null else try fusedProjections(sc, m, &m.layers[li], b.at, x, b.sp.pres[0], sa, &launches, b.trace);
     if (runs) |parts| {
         const start = trace.startCut(b.trace);
         defer trace.endCut(b.trace, start);
         if (parts.len == 1) {
             joined = parts[0];
-            if (b.slots == 1 and N > 1) solo = parts[0];
+            if (N > 1) solo = parts[0];
         }
         var lo: usize = 0;
         for (parts) |part| {
             const hi = lo + dim(part.q, 0);
             // A solo block already writes the full window and reads the full
             // queries. Materialize individual queries only if soloOut declines.
-            const block_qkv = (grouped and joined != null) or (m.batch.fast and solo != null);
-            try splitProjections(sc, rows[lo..hi], part, block_qkv);
+            try splitProjections(sc, rows[lo..hi], part, solo != null);
             lo = hi;
         }
     } else {
@@ -1102,9 +846,9 @@ fn soloOut(sc: *Scope, m: *const Model, b: *const Step, li: usize, q: A, fresh: 
     const ids = if (width > 0) try sc.concat(picks[0..reads.len], 0) else none;
     const win = b.states[0].layers[li].win;
     const p = try dsv41.tailPartials(sc, m, ka, q, win, fresh, last.comp, ids, b.at[0], dsv41.attnScale(m)) orelse return null;
-    // Speed mode permits the consecutive kernel to round the merged heads
-    // to BF16 before the matrix unit projection. Its positions start at b.at[0].
-    if (m.batch.fast and reads.len >= 4) if (m.dec.wo_a) |kw| {
+    // From four rows the consecutive kernel rounds the merged heads to BF16 before the
+    // matrix unit projection. Its positions start at b.at[0].
+    if (reads.len >= 4) if (m.dec.wo_a) |kw| {
         try waitStage(b.trace, sc.a, .attn, p);
         if (try dkern.wo_a.apply(sc, m, ly, kw, ly.rope(m).inv, try positions(sc, b.at), p.acc, p.m, p.l)) |oa| {
             try waitStage(b.trace, sc.a, .wo_a, oa);
@@ -1147,7 +891,7 @@ fn attentionParts(sc: *Scope, m: *Model, b: *const Step, li: usize, rows: []cons
                     for (rows[lo..hi], qs[0 .. hi - lo]) |rw, *x| x.* = rw.q;
                     break :blk try sc.concat(qs[0 .. hi - lo], 0);
                 };
-                if (try dkern.attn.usersPartials(sc, ku, m, q, users[0..count], scale, if (b.states.len > 32) m.batch.splits else dkern.attn.MAX_SPLITS)) |p| {
+                if (try dkern.attn.usersPartials(sc, ku, m, q, users[0..count], scale, dkern.attn.mostSplits(b.states.len))) |p| {
                     const logged = &m.batch.users_logged[@intFromBool(picks > 0)];
                     if (!logged.*) {
                         log.info("[dsv41_tp] grouped attention engaged slots={d} rows={d} picks={d}\n", .{ count, hi - lo, picks });
@@ -1167,16 +911,14 @@ fn attentionParts(sc: *Scope, m: *Model, b: *const Step, li: usize, rows: []cons
 }
 
 fn joinedOut(sc: *Scope, m: *Model, b: *const Step, li: usize, rows: []const dsv41.FusedRows, reads: []const dsv41.FusedReads, qblock: ?A) !?A {
-    const fast = m.batch.fast and b.slots > 1;
-    const few = b.fewRows() or fast;
-    if (!few and m.batch.wo_a == null) return null;
+    const solo = b.slots == 1;
+    if (solo and m.batch.wo_a == null) return null;
     var buf: [max_rows]dkern.attn.Partials = undefined;
     const ready = try attentionParts(sc, m, b, li, rows, reads, qblock, buf[0..b.states.len]);
+    const ly = &m.layers[li];
     // The solo MXFP8 kernel keeps the merged heads in f32 through inverse RoPE
     // and sums wo_a in head order. A BF16 merge can change the next index picks.
-    const ly = &m.layers[li];
-    if (!fast) if (ready) |parts| if (try fusedOutput(sc, m, ly, b.at, parts, b.trace)) |out| return out;
-    if (!few) return null;
+    if (solo) return if (ready) |parts| try fusedOutput(sc, m, ly, b.at, parts, b.trace) else null;
     var runs: [max_rows]A = undefined;
     if (ready) |parts| return try attnOutRows(sc, m, b, li, try mergeHeads(sc, m, li, b.at, parts, &runs));
     // Even when a split kernel declines, only the scores and inverse RoPE are per request.
@@ -1332,16 +1074,14 @@ fn rowAttention(sc: *Scope, m: *Model, b: *Step, li: usize, x: A, sa: *Split) !A
 }
 
 fn useWideHc(k: *const Kernels, n: usize) bool {
-    return k.fast and k.wide_hc and n > dsv41.region_rows and n <= 128;
+    return k.wide_hc and n > dsv41.region_rows and n <= 128;
 }
 
-test "dsv41_tp batch: wide FFN mix requires fast mode, opt-in and 17 to 128 rows" {
-    var k: Kernels = .{};
-    for ([_]bool{ false, true }) |fast| for ([_]bool{ false, true }) |enabled| {
-        k.fast = fast;
-        k.wide_hc = enabled;
-        for (0..max_rows + 1) |n| try std.testing.expectEqual(fast and enabled and n >= 17 and n <= 128, useWideHc(&k, n));
-    };
+test "dsv41_tp batch: one hc expand serves the FFN mixes of 17 to 128 rows on the release's shape alone" {
+    for ([_]bool{ false, true }) |enabled| {
+        const k: Kernels = .{ .wide_hc = enabled };
+        for (0..max_rows + 1) |n| try std.testing.expectEqual(enabled and n >= 17 and n <= 128, useWideHc(&k, n));
+    }
 }
 
 /// Keep the lone step's fused launch. From two rows use the compiled region, whose gate sums each row on its own.
@@ -1356,14 +1096,13 @@ fn wideRoutes(sc: *Scope, m: *const Model, ly: *const dsv41.Layer, h: A, rule: ?
 }
 
 /// This rank's experts over a draft group's rows `h`, routed and launched as the trunk's; null where the group is too
-/// narrow, too wide, or the setting is off.
+/// narrow or too wide for the matrix-unit launches, or they are not there.
 pub fn draftExperts(sc: *Scope, m: *const Model, ly: *const dsv41.Layer, h: A) !?A {
     const N = dim(h, 0);
-    const d = m.batch.draft_experts;
     const kf = m.dec.moe_fp4 orelse return null;
     const nax = m.batch.moe_nax orelse return null;
-    if (!d.on or !dkern.moe_nax.servesDraft(N)) return null;
-    const r = try wideRoutes(sc, m, ly, h, d.rule orelse if (m.batch.votes.best > 0) m.batch.votes.rule(N) else null, true);
+    if (!dkern.moe_nax.servesDraft(N)) return null;
+    const r = try wideRoutes(sc, m, ly, h, if (m.batch.votes.best > 0) m.batch.votes.rule(N) else null, true);
     return dkern.moe_nax.fused(sc, m, kf, nax, ly, h, r.idx, r.wts, &m.tp_units[N - 1]);
 }
 
@@ -1438,7 +1177,7 @@ const RegionProbe = struct {
     }
 };
 
-test "dsv41_tp batch: the compiled fallback runs attn_in and q_rows once for 2 through 16 plain or group rows" {
+test "dsv41_tp batch: a group's rows share one attn_in and one q_rows call, a single request's take neither" {
     const t = std.testing;
     const s = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
@@ -1455,10 +1194,12 @@ test "dsv41_tp batch: the compiled fallback runs attn_in and q_rows once for 2 t
         if (f.ctx != null) _ = mlx.mlx_closure_free(f);
     };
     var st: State = .{ .gpa = t.allocator, .layers = &.{} };
-    const states: [max_states]*State = @splat(&st);
-    var ids: [max_states]i32 = undefined;
+    // Past `region_rows` a region runs uncompiled, over real layers.
+    const most = dsv41.region_rows;
+    const states: [most]*State = @splat(&st);
+    var ids: [most]i32 = undefined;
     for (&ids, 0..) |*id, i| id.* = ci(i);
-    for (1..max_states + 1) |n| {
+    for (1..most + 1) |n| {
         calls = .{ 0, 0 };
         const x = try sc.ints(ids[0..n], &.{ci(n)});
         var held: [4]A = @splat(x);
@@ -1466,9 +1207,8 @@ test "dsv41_tp batch: the compiled fallback runs attn_in and q_rows once for 2 t
         var b: Step = .{ .slots = n, .states = states[0..n], .sp = &sp, .at = undefined };
         var sa: Split = undefined;
         const got = try qRows(&sc, &m, &b, 0, x, &sa);
-        const few = n >= 2 and n <= 16;
-        try t.expectEqual(few, got != null);
-        for (calls) |count| try t.expectEqual(@as(usize, @intFromBool(few)), count);
+        try t.expectEqual(n > 1, got != null);
+        for (calls) |count| try t.expectEqual(@as(usize, @intFromBool(n > 1)), count);
         if (got) |q| for ([_]A{ sa.pre, sa.post, sa.comb, q.h, q.q, q.kv, q.qr }) |y| {
             try t.expectEqual(n, dim(y, 0));
             try t.expectEqualSlices(i32, ids[0..n], mlx.mlx_array_data_int32(y).?[0..n]);
@@ -1478,7 +1218,7 @@ test "dsv41_tp batch: the compiled fallback runs attn_in and q_rows once for 2 t
         try t.expect(try qRows(&sc, &m, &b, 0, x, &sa) == null);
         if (n >= 2) {
             b.slots = 2;
-            try t.expectEqual(few, try qRows(&sc, &m, &b, 0, x, &sa) != null);
+            try t.expect(try qRows(&sc, &m, &b, 0, x, &sa) != null);
         }
         st.verify = null;
     }
@@ -1514,7 +1254,7 @@ test "dsv41_tp batch: the compiled attn_out fallback projects all heads in one c
     }
 }
 
-test "dsv41_tp batch: one head product for plain steps and wide grouped verification, preserving row order and vocabulary padding" {
+test "dsv41_tp batch: one head product for plain steps and verifies, preserving row order and vocabulary padding" {
     const t = std.testing;
     const s = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
@@ -1545,25 +1285,16 @@ test "dsv41_tp batch: one head product for plain steps and wide grouped verifica
             var step_sc = Scope.init(t.allocator, s);
             defer step_sc.deinit();
             const y = try headRows(&step_sc, &m, &b);
-            const width = if (verify_slots == 2 or (verify_slots == 0 and n <= 16)) n else 1;
             var products: usize = 0;
             for (step_sc.items.items) |a| {
                 const shape = mlx.getShape(a);
                 if (shape.len != 2 or shape[1] != 3 or shape[0] == d) continue;
-                try t.expectEqual(ci(width), shape[0]);
+                try t.expectEqual(ci(n), shape[0]);
                 products += 1;
             }
-            try t.expectEqual(n / width, products);
+            try t.expectEqual(1, products);
             try t.expectEqualSlices(c_int, &.{ ci(n), 4 }, mlx.getShape(y));
             try dsv41.evalAll(&.{y});
-            if (n > 1 and n <= 16) {
-                m.batch.fast = true;
-                defer m.batch.fast = false;
-                const z = try headRows(&step_sc, &m, &b);
-                try dsv41.evalAll(&.{z});
-                try t.expectEqualSlices(c_int, mlx.getShape(y), mlx.getShape(z));
-                try t.expectEqualSlices(f32, mlx.mlx_array_data_float32(y).?[0 .. n * 4], mlx.mlx_array_data_float32(z).?[0 .. n * 4]);
-            }
             const data = mlx.mlx_array_data_float32(y).?;
             for (0..n) |i| {
                 for (0..3) |j| try t.expectApproxEqAbs(@as(f32, @floatFromInt(8 * (j * d + i))), data[4 * i + j], 0.001);
@@ -1650,7 +1381,7 @@ test "dsv41_tp group: pooling marks and target rows start over at each slot" {
     m.n_layers = 1;
     m.cfg = .{ .head_dim = 4, .sliding_window = 4 };
     var stages: [1]dsv41.Layer = undefined;
-    m.dspark = .{ .stages = &stages, .targets = &.{0}, .block = 3, .trained = 3, .heads = undefined };
+    m.dspark = .{ .stages = &stages, .targets = &.{0}, .block = 3, .heads = undefined };
     var a = try dsv41.initState(&m, t.allocator);
     defer a.deinit();
     var b = try dsv41.initState(&m, t.allocator);
@@ -1730,7 +1461,7 @@ test "dsv41_tp batch: a grouped ring write retains every proposal's causal windo
     try t.expectEqualSlices(i32, &.{ 18, 19, 20, 21, 122, 123, 124, -1 }, mlx.mlx_array_data_int32(got).?[0..window]);
 }
 
-test "wide trunk projections take every position in one pass and leave solo cuts alone" {
+test "dsv41_tp batch: a group's rows keep their own request's positions" {
     const t = std.testing;
     const s = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
@@ -1742,70 +1473,6 @@ test "wide trunk projections take every position in one pass and leave solo cuts
     try dsv41.evalAll(&.{pos});
     const got = mlx.mlx_array_data_int32(pos).?;
     for (at, 0..) |p, i| try t.expectEqual(ci(p), got[i]);
-    for ([_]usize{ 7, 16, 64, 68, max_rows }) |n| {
-        try t.expectEqual([2]usize{ 0, n }, cut(n, projectionLimit(round.max_slots), 0).?);
-        try t.expect(cut(n, projectionLimit(round.max_slots), 1) == null);
-    }
-    try t.expectEqual(dkern.max_rows, projectionLimit(1));
-}
-
-test "dsv41_tp solo dense head: GEMV supports the release shard and a short last rank" {
-    const t = std.testing;
-    const d = 5120;
-    for ([_]usize{ 64640, 64639 }) |n| {
-        const plan = gtwin.plan(n, d);
-        for (2..verify_rows + 1) |rows| {
-            const v = gtwin.served(plan, n, d, rows);
-            try t.expectEqual(@min(rows, gtwin.chunk_rows), v.nr);
-            const tile = gtwin.tiled(plan, n, v) orelse return error.UnsupportedHeadShape;
-            try t.expectEqual(plan.sn, tile.sn);
-            try t.expectEqual(plan.bn, tile.bn);
-            try t.expectEqual(plan.tn, tile.tn);
-        }
-    }
-}
-
-test "dsv41_tp solo dense head: Metal verify matches single-row MLX products bitwise through padding" {
-    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
-    const s = mlx.gpuStream();
-    defer _ = mlx.mlx_stream_free(s);
-    defer gtwin.deinit();
-    const t = std.testing;
-    var sc = Scope.init(t.allocator, s);
-    defer sc.deinit();
-    const d = 5120;
-    // Keep the release shape's MLX tiling with a smaller resident weight.
-    const real: usize = 4096;
-    const width = real + 1;
-    const base = try probeRows(&sc, d);
-    const w = try sc.reshape(try sc.broadcast(try sc.expand(base, 0), &.{ real / launch_rows, launch_rows, d }), &.{ real, d });
-    try dsv41.evalAll(&.{w});
-    var m: Model = undefined;
-    m.s = s;
-    m.act = .bfloat16;
-    m.cfg.rms_norm_eps = 1e-5;
-    m.norm = try sc.ones(&.{d}, .bfloat16);
-    m.head_part = .{ .lin = .{ .w = w }, .lo = width, .hi = width + real, .rows = width, .size = 2 };
-    m.batch = .{ .dense_head_twin = try denseHeadAgrees(t.allocator, &m) };
-    try t.expect(m.batch.dense_head_twin);
-    var st: State = .{ .gpa = t.allocator, .layers = &.{} };
-    const states: [verify_rows]*State = @splat(&st);
-    const stream = try sc.expand(base, 1);
-    const pre = try sc.ones(&.{ verify_rows, 1 }, .float32);
-    var held = [_]A{ stream, pre, none, none };
-    var ref: [verify_rows]A = undefined;
-    for (&ref, 0..) |*r, k| {
-        const h = try dsv41.hcCollapse(&sc, try row(&sc, stream, k), try row(&sc, pre, k));
-        r.* = try dsv41.headOf(&sc, &m, h);
-    }
-    const gold = try sc.concat(&ref, 0);
-    for ([_]usize{ 2, 5, 6, 8, 9, verify_rows }) |n| {
-        const sp = dsv41.spansOf(&held, 1, n, n, 0);
-        const b: Step = .{ .slots = 1, .states = states[0..n], .sp = &sp, .at = undefined };
-        const got = try headRows(&sc, &m, &b);
-        try t.expectEqualSlices(c_int, &.{ ci(n), width }, mlx.getShape(got));
-        try t.expect(try sameBytes(got, try sc.slice(gold, 0, 0, n), &sc));
-    }
 }
 
 test "grouped projections keep index rows and recover exact queries on fallback" {
@@ -1831,7 +1498,7 @@ test "grouped projections keep index rows and recover exact queries on fallback"
     }
 }
 
-test "dsv41_tp solo speed: deferred queries recover each row without slicing keys" {
+test "dsv41_tp solo verify: deferred queries recover each row without slicing keys" {
     const s = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
     var sc = Scope.init(std.testing.allocator, s);

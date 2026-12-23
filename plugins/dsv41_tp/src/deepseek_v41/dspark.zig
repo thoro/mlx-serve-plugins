@@ -37,8 +37,6 @@ pub const Weights = struct {
     targets: []const u8,
     /// Tokens a block drafts.
     block: usize,
-    /// And how many the drafter was trained on.
-    trained: usize,
     heads: Heads,
 
     pub fn target(d: *const Weights, li: usize) ?usize {
@@ -69,8 +67,7 @@ pub fn load(m: *Model, w: *dsv41.Weights) !?Weights {
         log.warn("[dsv41_tp] the pack has no DSpark stages: no drafts\n", .{});
         return null;
     }
-    const trained: usize = c.dsv4_dspark_block_size;
-    const block = @max(trained, batch.Group.requested().block);
+    const block: usize = c.dsv4_dspark_block_size;
     if (n > max_stages or targets == 0 or block > round.max_drafts) return error.Dsv41DsparkShape;
     const stages = try m.gpa.alloc(Layer, n);
     errdefer m.gpa.free(stages);
@@ -80,12 +77,11 @@ pub fn load(m: *Model, w: *dsv41.Weights) !?Weights {
     const whole = try dense(m, w, rank, "mtp.{d}.markov_head.", .{ "markov_w2", "head" }, last, m.act);
     const head = try dsv41.ownRows(m, whole, m.head_part.lo, m.head_part.hi);
     dsv41.release(m, w, whole);
-    log.info("[dsv41_tp] DSpark: {d} stages draft {d} tokens a round, trained on {d}, split over the ranks\n", .{ n, block, trained });
+    log.info("[dsv41_tp] DSpark: {d} stages draft {d} tokens a round, split over the ranks\n", .{ n, block });
     return .{
         .stages = stages,
         .targets = m.cfg.dsv4_dspark_target_layers[0..targets],
         .block = block,
-        .trained = trained,
         .heads = .{
             .main_proj = try dsv41.getLin(w, c.hidden_size * targets, "mtp.0.main_proj", .{}),
             .main_norm = try dsv41.ownCast(m, try dsv41.getW(w, "mtp.0.main_norm.weight", .{}), m.act),
@@ -189,13 +185,11 @@ pub fn commitGroup(m: *Model, gpa: std.mem.Allocator, states: []const *State, ac
     }
     const at = try sc.ints(pos[0..total], &.{ci(total)});
     const joined = try sc.concat(parts[0..states.len], 0);
-    // Only speed mode permits grouped draft projections and RMS reductions.
-    const one_row = !m.batch.fast;
-    const x = try commitInput(&sc, m, joined, one_row);
+    const x = try commitInput(&sc, m, joined, false);
     var windows: [round.max_slots * max_stages]A = undefined;
     var count: usize = 0;
     for (d.stages, 0..) |*ly, si| {
-        const kv = try dsv41.kvRowOn(&sc, m, kernel, ly, m.rope_plain.fwd, try commitLinear(&sc, m, &ly.wkv, x, one_row), at);
+        const kv = try dsv41.kvRowOn(&sc, m, kernel, ly, m.rope_plain.fwd, try commitLinear(&sc, m, &ly.wkv, x, false), at);
         var lo: usize = 0;
         for (states, accepted) |st, keep| {
             const hi = lo + keep + 1;
@@ -292,7 +286,7 @@ fn attention(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si
     const n = dim(x, 0);
     const B = @divExact(n, states.len);
     const few = states.len > 1 and n <= dsv41.region_rows;
-    const wide = m.batch.fast and states.len > 1 and !few and m.batch.rope != null and m.batch.kv_row != null;
+    const wide = states.len > 1 and !few and m.batch.rope != null and m.batch.kv_row != null;
     var at: [dsv41.region_rows]usize = undefined;
     var fused: [dsv41.region_rows]dsv41.FusedRows = undefined;
     if (few) for (states, 0..) |st, i| {
@@ -313,7 +307,7 @@ fn attention(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si
         const pa = try dsv41.hcPreNorm(sc, m, x, pre, &ly.hc_attn, ly.attn_norm);
         sa.* = pa.sp;
         try waitStage(timer, sc.a, .in_proj, pa);
-        // Speed mode can reuse the packed Q/KV product for the full group.
+        // A wide group reads the packed Q/KV product.
         var separate = ly.*;
         separate.q_kv = null;
         const raw = try dsv41.qkvRows(sc, m, if (wide) ly else &separate, pa.h);
@@ -597,7 +591,7 @@ test "dsv41_tp solo commit: the kept prefix projects with the same words as one 
     const x = try sc.astype(try sc.reshape(try sc.arange(0, dsv41.RING_SLACK * 8), &.{ dsv41.RING_SLACK, 8 }), .float32);
     const norm = try sc.ones(&.{3}, .float32);
     m.cfg = .{ .rms_norm_eps = 1e-5 };
-    m.dspark = .{ .stages = &.{}, .targets = &.{}, .block = 3, .trained = 3, .heads = undefined };
+    m.dspark = .{ .stages = &.{}, .targets = &.{}, .block = 3, .heads = undefined };
     m.dspark.?.heads.main_proj = w;
     m.dspark.?.heads.main_norm = norm;
     var rows: [dsv41.RING_SLACK]A = undefined;

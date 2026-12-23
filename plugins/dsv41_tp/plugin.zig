@@ -106,7 +106,7 @@ const Model = struct {
     }
 };
 
-/// Drafts submitted before their round (`DSV41TP_DRAFT_AHEAD`). Both ranks hold the same ones and take the same: all of it
+/// Drafts submitted before their round. Both ranks hold the same ones and take the same: all of it
 /// comes from the round both just closed and the plan both got. A draft for a context that has changed only fails to verify.
 const Ahead = struct {
     lanes: [round.max_slots]struct { slot: u32, pos: usize, first: u32 } = undefined,
@@ -222,7 +222,7 @@ fn drafting(ctx: *const abi.LoadCtx) bool {
 /// Both ranks gather each other's readiness before either reads a weight, and refuse together by the first rank's name
 /// that is not ready: alone, one rank would load for minutes and then wait on a peer that refused. Returns that rank.
 fn agreeToLoad(rank: u32, mine: Readiness, drafts: bool, out: *Verdict) !?usize {
-    const row = [check_words]i32{ check_magic, @bitCast(plan_word), @intFromBool(drafts), @backingInt(batch.Speed.requested()), batch.Group.requested().word(), 0, @intCast(rank), @backingInt(mine) };
+    const row = [check_words]i32{ check_magic, @bitCast(plan_word), @intFromBool(drafts), @import("src/deepseek_v41/expert_vote.zig").Setting.requested().word(), 0, 0, @intCast(rank), @backingInt(mine) };
     var all: [2 * check_words]i32 = undefined;
     try gatherWords(&row, &all);
     for ([_][]const i32{ all[0..check_words], all[check_words..] }, 0..) |peer, i| {
@@ -239,11 +239,7 @@ fn agreeToLoad(rank: u32, mine: Readiness, drafts: bool, out: *Verdict) !?usize 
             return null;
         }
         if (peer[3] != row[3]) {
-            out.* = Verdict.refuse(.unsupported, "dsv41_tp: DSV41TP_SPEED must match on both Macs");
-            return null;
-        }
-        if (peer[4] != row[4]) {
-            out.* = Verdict.refuse(.unsupported, "dsv41_tp: DSV41TP_MOE_NAX, DSV41TP_ROUND_ROWS, DSV41TP_EXPERT_VOTE, DSV41TP_ENGRAM_WIDE, DSV41TP_GROUP_SLOTS, DSV41TP_OVERLAP_ENGRAM and DSV41TP_ATTN_SPLITS must match on both Macs");
+            out.* = Verdict.refuse(.unsupported, "dsv41_tp: DSV41TP_EXPERT_VOTE must match on both Macs");
             return null;
         }
         const r = std.enums.fromInt(Readiness, peer[check_words - 1]) orelse return error.Dsv41TpLoadCheck;
@@ -469,9 +465,7 @@ fn beginTrace(t: *trace.Trace, slots: usize) void {
 
 /// How many tokens the stages draft for each of `slots` requests.
 fn draftWidth(m: *const Model, slots: usize) usize {
-    const d = &m.mdl.dspark.?;
-    const width = round.stageWidth(d.block, slots, round.stageRows(m.mdl.batch.round_rows, dsv41.tp_moe_cap));
-    return round.longWidth(width, d.trained, slots, @import("src/deepseek_v41/decode/moe_nax.zig").draft_rows);
+    return round.stageWidth(m.mdl.dspark.?.block, slots, round.stageRows(m.mdl.batch.round_rows, dsv41.tp_moe_cap));
 }
 
 /// The host can mix copies, stage drafts and plain tokens in one verify. Compact just the stage
@@ -595,10 +589,10 @@ fn lawOf(f: *const abi.Forward) sampled.Law {
     return .{ .temperature = f.draft_temperature, .top_p = f.top_p, .top_k = f.top_k, .min_p = f.min_p, .seed = f.draft_seed };
 }
 
-fn lawServed(m: *const Model, f: *const abi.Forward) bool {
+fn lawServed(f: *const abi.Forward) bool {
     if (f.size < @offsetOf(abi.Forward, "min_p") + @sizeOf(f32)) return false;
     const law = lawOf(f);
-    return std.meta.eql(law, .{}) or (m.mdl.batch.sampled and law.temperature > 0 and law.serves());
+    return std.meta.eql(law, .{}) or (law.temperature > 0 and law.serves());
 }
 
 /// P9 sends the same sampling fields to both ranks and shares one model mask across all slots.
@@ -610,7 +604,7 @@ fn draftStepGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.Forward
     if (m.mdl.tp.size != 2 or m.mdl.tp.rank > 1) return Verdict.refuse(.unsupported, "dsv41_tp: greedy groups require a tensor pair");
     const mask: A = .{ .ctx = fs[0].suppress_mask.ctx };
     for (fs[0..n]) |*f| {
-        if (!lawServed(m, f)) return Verdict.refuse(.unsupported, "dsv41_tp: sampled groups need a split verify");
+        if (!lawServed(f)) return Verdict.refuse(.unsupported, "dsv41_tp: sampled groups need a split verify");
         if (f.suppress_mask.ctx != mask.ctx) return Verdict.refuse(.unsupported, "dsv41_tp: greedy slots must share a suppress mask");
     }
     if (mask.ctx != null and (mlx.mlx_array_dtype(mask) != .bool_ or !std.mem.eql(c_int, mlx.getShape(mask), &.{@intCast(m.mdl.vocab)})))
@@ -656,7 +650,7 @@ fn stepRounds(m: *Model, fs: []const abi.Forward, outs: []abi.ForwardOut) !void 
     if (@import("builtin").is_test and fs.len == 1) Driven.last_block = rounds[0].block;
     if (m.mdl.batch.trace) |*t| t.round.verify.lap(.accept, trace.now());
     try closeRounds(m, rounds, accepted[0..fs.len], outs);
-    if (m.mdl.batch.draft_ahead) try draftAhead(m, fs, rounds, outs);
+    try draftAhead(m, fs, rounds, outs);
 }
 
 /// Submits the drafts the next round needs if every request goes on. One whose next token ends it is left out, and so is a
@@ -1068,12 +1062,7 @@ test "dsv41_tp: one rank's refusal refuses the load on both, by name, before a w
     dist.all_gather = fakeGatherAt(check_words - 4, 1);
     try testing.expectEqual(null, try agreeToLoad(0, .ok, false, &out));
     try testing.expectEqual(Verdict.Code.unsupported, out.code);
-    try testing.expect(std.mem.indexOf(u8, out.why.slice(), "DSV41TP_SPEED") != null);
-    out = .ok;
-    dist.all_gather = fakeGatherAt(check_words - 5, 1);
-    try testing.expectEqual(null, try agreeToLoad(0, .ok, false, &out));
-    try testing.expectEqual(Verdict.Code.unsupported, out.code);
-    try testing.expect(std.mem.indexOf(u8, out.why.slice(), "DSV41TP_ROUND_ROWS") != null);
+    try testing.expect(std.mem.indexOf(u8, out.why.slice(), "DSV41TP_EXPERT_VOTE") != null);
     // Here it is this rank that refuses; its row is the first of the two.
     out = .ok;
     dist.all_gather = fakeGather(0);
@@ -1150,14 +1139,6 @@ test "engram projection microbenchmark" {
     try @import("src/deepseek_v41/engram_wide.zig").microBenchmark();
 }
 
-test "m9 routed activation microbenchmark" {
-    const flag = std.c.getenv("DSV41TP_MOE_BENCH") orelse return error.SkipZigTest;
-    if (!std.mem.eql(u8, std.mem.span(flag), "1")) return error.SkipZigTest;
-    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
-    if (mlx.virtualGpu()) return error.NeedsMetal;
-    try @import("src/deepseek_v41/decode/moe_fp4.zig").microBenchmark();
-}
-
 test "wide proj microbenchmark" {
     const flag = std.c.getenv("DSV41TP_WIDE_PROJ_BENCH") orelse return error.SkipZigTest;
     if (!std.mem.eql(u8, std.mem.span(flag), "1")) return error.SkipZigTest;
@@ -1204,18 +1185,9 @@ test "dsv41_tp batch: the same on the fused decode kernels, in the release's wei
     try batch_test.run(Driven, fixture.v41ReleaseFiles, 1);
 }
 
-test "dsv41_tp batch: release projections preserve picks across three rotating steps" {
-    try batch_test.releasePair(Driven);
-}
-
-test "dsv41_tp group: release projections preserve picks for staged and verified rows" {
-    try batch_test.releaseGroup(Driven);
-}
-
 /// A model with everything a slot's state is made from and nothing a forward launches, so it needs no GPU.
 fn bareModel(mdl: *dsv41.Dsv41Model, c: *const config.Config) Model {
     mdl.dspark = null;
-    mdl.speed = .off;
     mdl.cfg = c.*;
     mdl.n_layers = c.num_hidden_layers;
     mdl.act = .bfloat16;
@@ -1371,7 +1343,6 @@ test {
     _ = @import("src/deepseek_v41/decode/wide_proj.zig");
     _ = @import("src/deepseek_v41/decode/int8_head.zig");
     _ = @import("src/deepseek_v41/expert_vote.zig");
-    _ = @import("src/deepseek_v41/settings.zig");
     _ = sampled;
     _ = @import("src/deepseek_v41/vision.zig");
     _ = @import("src/deepseek_v41/engram_wide.zig");
@@ -1416,7 +1387,7 @@ test "dsv41_tp prefix: both pool parities survive wrap, row growth, donor releas
     var m = bareModel(&mdl, config.of(&p));
     defer _ = mlx.mlx_stream_free(m.s);
     var stages: [2]dsv41.Layer = undefined;
-    mdl.dspark = .{ .stages = &stages, .targets = &.{}, .block = 3, .trained = 3, .heads = undefined };
+    mdl.dspark = .{ .stages = &stages, .targets = &.{}, .block = 3, .heads = undefined };
     defer m.slots.deinit(gpa);
     var tokens: [154]u32 = undefined;
     for (&tokens, 0..) |*v, i| v.* = @intCast((i * 13 + 5) % 97);
@@ -1505,9 +1476,7 @@ test "dsv41_tp prefix: validate before replacing a live slot, advance a matching
     try testing.expect(h.restore_at(&m, 2, snap, 3).isOk());
     try testing.expect(!h.begin_prompt(&m, 2, .of(&.{ 2, 2, 3, 4 }), .{}, 3, true).isOk());
     try testing.expect(!h.begin_prompt(&m, 2, .of(&ids), .{}, 1, true).isOk());
-    // Restoring a shorter boundary would change the prefill shape.
-    try testing.expectEqual(Verdict.Code.unsupported, h.begin_prompt(&m, 2, .of(&ids), .{}, 3, true).code);
-    mdl.speed = .prefix;
+    // A longer prompt goes on from the shorter boundary.
     try testing.expect(h.begin_prompt(&m, 2, .of(&ids), .{}, 3, true).isOk());
     const extended = m.at(2, 3).?;
     try testing.expectEqualSlices(u32, &ids, extended.prefix.prompt);

@@ -4,10 +4,10 @@
 const std = @import("std");
 const rounds = @import("mlx_serve").spec.rounds;
 
-/// The most requests a round can group, the server's own limit for a plugin.
-pub const max_slots = 64;
+/// The most requests a round groups.
+pub const max_slots = 32;
 
-/// The requests a round groups without `DSV41TP_GROUP_SLOTS`.
+/// The most it groups without the matrix-unit experts.
 pub const default_slots = 16;
 
 /// The most drafts a round verifies: they and the committed token fit the window ring's slack.
@@ -20,60 +20,11 @@ pub const Block = struct {
     sure: [max_drafts]f32 = @splat(0),
 };
 
-/// `DSV41TP_ROUND_ROWS`: the most rows a greedy group verifies in one round. `most` is the widest expert call; anything
-/// else than a number from `least` to `most` keeps `least`.
-pub fn rowLimit(value: ?[]const u8, least: usize, most: usize) usize {
-    const n = std.fmt.parseInt(usize, value orelse return least, 10) catch return least;
-    return if (n >= least and n <= most) n else least;
-}
-
-test "dsv41_tp round: only a row count the expert call holds moves the limit" {
-    for ([_]?[]const u8{ null, "", "0", "63", "129", "-80", "80x" }) |v| try testing.expectEqual(64, rowLimit(v, 64, 128));
-    try testing.expectEqual(64, rowLimit("64", 64, 128));
-    try testing.expectEqual(80, rowLimit("80", 64, 128));
-    try testing.expectEqual(128, rowLimit("128", 64, 128));
-}
-
-/// `DSV41TP_GROUP_SLOTS`: the most requests a round groups, from `default_slots` to `max_slots`; anything else keeps
-/// `default_slots`. A round of `rows` has to hold each request's committed token and one draft.
-pub fn slotLimit(value: ?[]const u8, rows: usize) usize {
-    const n = std.fmt.parseInt(usize, value orelse return default_slots, 10) catch return default_slots;
-    if (n < default_slots or n > max_slots) return default_slots;
-    return @max(default_slots, @min(n, rows / 2));
-}
-
-test "dsv41_tp round: a group never has more requests than two rows each leave room for" {
-    for ([_]?[]const u8{ null, "", "0", "15", "65", "-32", "32x" }) |v| try testing.expectEqual(16, slotLimit(v, 128));
-    try testing.expectEqual(32, slotLimit("32", 128));
-    try testing.expectEqual(64, slotLimit("64", 128));
-    try testing.expectEqual(48, slotLimit("64", 96));
-    try testing.expectEqual(32, slotLimit("64", 64));
-    try testing.expectEqual(16, slotLimit("16", 64));
-}
-
 /// Size the staged proposals so a full group can verify in one expert pass.
 /// Reserve the committed row of each slot. Copied runs can still be longer.
 pub fn stageWidth(block: usize, slots: usize, rows: usize) usize {
     std.debug.assert(slots != 0 and rows >= 2 * slots);
     return @min(block, rows / slots - 1);
-}
-
-/// `DSV41TP_DRAFT_BLOCK`: a longer block than the one the drafter was trained on, up to 8. Anything else keeps the pack's.
-pub fn longBlock(value: ?[]const u8) usize {
-    const n = std.fmt.parseInt(usize, value orelse return 0, 10) catch return 0;
-    return if (n <= 8) n else 0;
-}
-
-/// A long block only as far as one wide draft launch of `launch` rows takes the whole group, at least the `trained` one.
-pub fn longWidth(width: usize, trained: usize, slots: usize, launch: usize) usize {
-    return if (width > trained) @max(trained, @min(width, launch / slots)) else width;
-}
-
-test "dsv41_tp round: a longer block keeps to one draft launch and never cuts the trained one" {
-    for ([_]?[]const u8{ null, "", "x", "-7", "9", "70" }) |v| try testing.expectEqual(0, longBlock(v));
-    try testing.expectEqual(7, longBlock("7"));
-    for ([_][3]usize{ .{ 1, 7, 7 }, .{ 16, 7, 7 }, .{ 22, 7, 7 }, .{ 25, 7, 6 }, .{ 32, 7, 5 }, .{ 40, 6, 5 }, .{ 48, 4, 4 } }) |c|
-        try testing.expectEqual(c[2], longWidth(c[1], 5, c[0], 160));
 }
 
 /// The rows the stages draft for. A round of one M9 pass drafts what it verifies. A wider one drafts up to twice that, and
@@ -83,7 +34,7 @@ pub fn stageRows(limit: usize, pass: usize) usize {
 }
 
 test "dsv41_tp round: wide groups draft fewer tokens each, sixteen requests the whole block" {
-    for ([_]struct { usize, usize, usize }{ .{ 16, 64, 3 }, .{ 16, 72, 5 }, .{ 16, 80, 5 }, .{ 16, 128, 5 }, .{ 32, 96, 5 }, .{ 32, 128, 5 }, .{ 48, 128, 4 }, .{ 64, 128, 3 } }) |c|
+    for ([_]struct { usize, usize, usize }{ .{ 16, 64, 3 }, .{ 16, 128, 5 }, .{ 32, 128, 5 } }) |c|
         try testing.expectEqual(c[2], stageWidth(5, c[0], stageRows(c[1], 64)));
 }
 

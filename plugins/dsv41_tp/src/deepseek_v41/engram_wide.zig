@@ -1,6 +1,6 @@
-//! `DSV41TP_ENGRAM_WIDE`: a wide round's Engram projection on MLX's matrix-unit product. `qmv_twin` repeats MLX's one-row
+//! A wide round's Engram projection on MLX's matrix-unit product. `qmv_twin` repeats MLX's one-row
 //! words on the shader cores, about 20 us a row for the release's 25,600 by 6,144 weight. Only the rounding differs.
-//! Every rank computes the whole projection, so all must take the same path (`batch.Group.word`).
+//! Every rank computes the whole projection, so all must take the same path.
 
 const std = @import("std");
 const mlx = @import("mlx_serve").mlx;

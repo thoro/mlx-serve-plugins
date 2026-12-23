@@ -116,17 +116,14 @@ fn splitsFor(keys: usize, most: usize) ?c_int {
     return @intCast(@max(least, @min(most, (keys + 31) / 32)));
 }
 
-/// `DSV41TP_ATTN_SPLITS`, 1 to 8. Anything else: 8, as one request's step cuts its lists.
-pub fn mostSplits(value: ?[]const u8) usize {
-    const n = std.fmt.parseInt(usize, value orelse return MAX_SPLITS, 10) catch return MAX_SPLITS;
-    return if (n >= 1 and n <= MAX_SPLITS) n else MAX_SPLITS;
+/// The splits a grouped step of `rows` rows aims for in each list: past 32 rows the rows themselves keep the cores busy.
+pub fn mostSplits(rows: usize) usize {
+    return if (rows > 32) 2 else MAX_SPLITS;
 }
 
 test "attention splits: a cap never leaves a split more keys than it holds" {
     for ([_]struct { usize, usize, ?c_int }{ .{ 640, 8, 8 }, .{ 640, 5, 5 }, .{ 640, 1, 5 }, .{ 128, 8, 4 }, .{ 128, 5, 4 }, .{ 128, 2, 2 }, .{ 128, 1, 1 }, .{ 129, 1, 2 }, .{ 1024, 1, 8 }, .{ 1025, 8, null } }) |c|
         try std.testing.expectEqual(c[2], splitsFor(c[0], c[1]));
-    for ([_]?[]const u8{ null, "", "0", "9", "x" }) |v| try std.testing.expectEqual(MAX_SPLITS, mostSplits(v));
-    try std.testing.expectEqual(5, mostSplits("5"));
 }
 
 /// Rows q [R, H, 512] bf16 (roped, 1..`decode.max_rows` of them, H a multiple of 16) at positions p0.., the window

@@ -29,8 +29,7 @@ pub fn claims(t: abi.Str, config_json: abi.Str, dir: *const abi.PackDir) callcon
 /// Whether the host runs a plugin's draft rounds on every rank of a tensor group, which a plugin asks for by this bit of
 /// `Caps`. Built against a kit without it the plugin loads no drafter and decodes one token a step: such a host would draft
 /// on rank 0 alone. The one switch: every other part of the drafter follows `Parsed.spec.native_stages` (`drafts`).
-/// `tensor_native_drafter` is the bit's name in the hosts released before upstream took it as `tensor_drafts`.
-pub const drafts_bit = if (@hasField(abi.Caps, "tensor_native_drafter")) "tensor_native_drafter" else "tensor_drafts";
+pub const drafts_bit = "tensor_drafts";
 pub const host_drafts = @hasField(abi.Caps, drafts_bit);
 
 /// Whether the host hands a prompt step's picture rows to every rank of a tensor group, which a plugin asks for by this bit

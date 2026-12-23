@@ -406,12 +406,6 @@ pub fn v41ReleaseFiles(a: std.mem.Allocator, seed: u64) ![]const File {
 
 const release_dspark_config = dsparkConfig(v41_release_config, "0, 2, 2, 1, 1", "3, 4", 4, 2);
 
-/// The same head and trunk as v41ReleaseFiles, followed by two DSpark stages.
-/// The peaked draft fixture has only zeros on rank one's half of the head.
-pub fn v41ReleaseReplayFiles(a: std.mem.Allocator, seed: u64) ![]const File {
-    return v41ReleasePack(a, seed, release_dspark_config, 2, false);
-}
-
 /// `v41ReleaseFiles` with two DSpark stages, under the release's names.
 pub fn v41ReleaseDsparkFiles(a: std.mem.Allocator, seed: u64) ![]const File {
     return v41ReleasePack(a, seed, release_dspark_config, 2, true);

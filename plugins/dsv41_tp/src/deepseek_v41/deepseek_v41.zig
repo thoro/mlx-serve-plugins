@@ -366,7 +366,7 @@ pub const HeadPart = struct {
     hi: usize,
     rows: usize,
     size: usize,
-    /// `DSV41TP_INT8_HEAD`: the same columns for a wide round (int8_head.zig).
+    /// The same columns for a wide round (int8_head.zig); null where the matrix units do not serve them.
     int8: ?dkern.int8_head.Weights = null,
 };
 
@@ -562,7 +562,6 @@ pub const Dsv41Model = struct {
     /// Tensor parallel: this rank's rows of the LM head (`vocabRange`). Every rank projects
     /// its part of each step's logits and the parts are gathered (`headLogits`); rank 0 still holds the whole head.
     head_part: HeadPart,
-    speed: batch.Speed = .off,
     /// `moeFused`'s unit expand at rows 1..`moe_nax.draft_rows` (`.pre` the zero stream): views of one, made once at load.
     tp_units: [dkern.moe_nax.draft_rows]Split = undefined,
 
@@ -719,7 +718,7 @@ pub fn cedSplit(c: *const Config) ?usize {
     return split;
 }
 
-/// Each rank owns its vocabulary shard. Preserve dense weights unless speed mode permits an 8-bit head.
+/// Each rank owns its vocabulary shard. A dense head is held in 8 bit, and in int8 for the wide rounds.
 fn headPart(m: *Dsv41Model, w: *Weights, l: Lin, t: Shard) !HeadPart {
     const r = vocabRange(m.vocab, t.rank, t.size);
     if (r.lo >= r.hi) return error.Dsv41VocabSplit;
@@ -728,9 +727,12 @@ fn headPart(m: *Dsv41Model, w: *Weights, l: Lin, t: Shard) !HeadPart {
         @field(p, f) = try ownRows(m, @field(l, f), r.lo, r.hi);
         release(m, w, @field(l, f));
     };
-    // Before the dense weights go: the int8 head keeps them.
-    const int8 = if (batch.Group.requested().int8 and p.s.ctx == null) try dkern.int8_head.load(m, p.w) else null;
-    if (m.speed.quantizeHead() and p.s.ctx == null) p = try quantizeLin(m, w, p, 8, 64);
+    var int8: ?dkern.int8_head.Weights = null;
+    if (p.s.ctx == null) {
+        // Before the dense weights go: the int8 head keeps them.
+        int8 = try dkern.int8_head.load(m, p.w);
+        p = try quantizeLin(m, w, p, 8, 64);
+    }
     return .{ .lin = p, .lo = r.lo, .hi = r.hi, .rows = r.rows, .size = t.size, .int8 = int8 };
 }
 
@@ -1663,7 +1665,6 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         .tp = opts.tp,
         .embed = undefined,
         .head_part = undefined,
-        .speed = batch.Speed.requested(),
         .norm = undefined,
         .layers = try gpa.alloc(Layer, n_layers),
         .n_layers = n_layers,
@@ -7104,7 +7105,7 @@ pub fn runRegion(sc: *Scope, m: *const Dsv41Model, li: usize, comptime kind: Reg
     const f = r.fns[@backingInt(kind)];
     // A stretch left uncompiled (`compileRegions`), or one past the rows its compiled graph serves: its body, eager,
     // sets `res` to its outputs.
-    const limit = if (kind == .attn_in and m.batch.fast) m.batch.round_rows else region_rows;
+    const limit = if (kind == .attn_in) m.batch.round_rows else region_rows;
     if (f.ctx == null or dim(args[0], 0) > limit) {
         _ = mlx.mlx_vector_array_free(res);
         res = .{ .ctx = null };
