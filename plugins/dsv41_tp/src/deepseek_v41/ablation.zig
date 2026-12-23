@@ -16,8 +16,7 @@ const dsv41 = @import("deepseek_v41.zig");
 const A = mlx.mlx_array;
 const Scope = dsv41.Scope;
 
-/// Whether the kit's ABI carries layered tables; without them the plugin serves no ablation.
-pub const supported = @hasField(abi.Ablation, "rows");
+const supported = @import("../../config.zig").host_ablation;
 
 /// The host's ceiling for a request's strength (`abi.Ablation.strengths`).
 const max_strength: f32 = 30;

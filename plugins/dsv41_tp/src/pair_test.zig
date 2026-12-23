@@ -964,7 +964,7 @@ pub fn prefixes(comptime P: type, comptime pack: anytype) !void {
 /// Every path a request's rows take ablates alike on both ranks: a prompt in one span and in several, a step alone and beside
 /// a plain request, draft rounds and a restored prefix. A profile that writes nothing leaves the plain words.
 pub fn ablations(comptime P: type, comptime pack: anytype) !void {
-    if (comptime !@hasField(abi.Ablation, "rows")) return error.SkipZigTest else {
+    if (comptime !P.config.host_ablation) return error.SkipZigTest else {
         if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
         var pair: Pair(P) = undefined;
         try pair.open(pack, true);

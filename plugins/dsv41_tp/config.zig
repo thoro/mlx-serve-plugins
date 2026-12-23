@@ -37,6 +37,9 @@ pub const host_drafts = @hasField(abi.Caps, drafts_bit);
 pub const images_bit = "tensor_media";
 pub const host_images = @hasField(abi.Caps, images_bit);
 
+/// Whether the kit's ABI carries layered ablation tables. Without them the plugin serves no ablation.
+pub const host_ablation = @hasField(abi.Ablation, "rows");
+
 /// Whether this load drafts (DSpark, `src/deepseek_v41/dspark.zig`).
 pub fn drafts(p: *const abi.Parsed) bool {
     return p.spec.native_stages > 0;
@@ -73,7 +76,7 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
     out.caps.batch_pads_kv = false; // each request keeps a state of its own, so a step pads none of them
     out.caps.images = c.dsv41_vision;
     if (host_images) @field(out.caps, images_bit) = c.dsv41_vision;
-    out.caps.ablation = @import("src/deepseek_v41/ablation.zig").supported;
+    out.caps.ablation = host_ablation;
     out.caps.whole_prompt_prefill = true;
     out.placeholder_ids.image = if (c.dsv41_vision) c.image_token_id else 0;
     const on = host_drafts and draftsAllowed(settings_json.slice());

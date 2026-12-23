@@ -38,7 +38,7 @@ pub fn halfMax(rows: usize) usize {
     return if (rows > 2 * moe_rows) wide_half_rows else moe_rows;
 }
 
-/// Whether both halves of a chunk cut at `cut` are whole-span starts longer than a span and at most `half_max` rows.
+/// Whether a cut at `cut` falls between two spans and leaves two halves longer than a span and at most `half_max` rows.
 pub fn validCut(rows: usize, span: usize, cut: usize, half_max: usize) bool {
     if (cut >= rows or cut % span != 0) return false;
     return @min(cut, rows - cut) > span and @max(cut, rows - cut) <= half_max;
