@@ -70,6 +70,7 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
     out.caps.slot_state = true;
     out.caps.batches_decode = true;
     out.caps.tensor_batched = true;
+    out.caps.batch_pads_kv = false; // each request keeps a state of its own, so a step pads none of them
     out.caps.prefix_cache = true;
     out.caps.images = c.dsv41_vision;
     if (host_images) @field(out.caps, images_bit) = c.dsv41_vision;
@@ -128,6 +129,8 @@ test "dsv41_tp: the caps ask the host for batched text decode and for nothing a 
     // What the host's `tensorSlots` reads (src/engines/mlx/cluster/distributed.zig): without any one of these it serves one
     // request at a time.
     try testing.expect(c.tensor_batched and c.batches_decode and c.owns_decode_state and c.slot_state and !c.streamed_weights);
+    // The host decodes the longer requests one by one where a batch would pad them.
+    try testing.expect(!c.batch_pads_kv);
     // The engine's drafters and grouped prompts are refused or skipped by the host where these are off.
     try testing.expect(!c.verify_truncates and !c.spec_rollback and !c.spec_tree and !c.drafter and !c.dflash_capture);
     try testing.expect(!drafts(&p));
