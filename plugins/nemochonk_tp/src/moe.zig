@@ -571,8 +571,7 @@ test "nemochonk experts: a step picks its launch by rows and device" {
     try std.testing.expectEqual(ExpertPath.prompt, expertPath(9, 90, 8, false));
 }
 
-
-fn packedBank(sc: *Scope, r: std.Random, experts: c_int, n: c_int, k: c_int) !weights.ExpertBank {
+pub fn packedBank(sc: *Scope, r: std.Random, experts: c_int, n: c_int, k: c_int) !weights.ExpertBank {
     const words = try sc.a.alloc(u32, @intCast(experts * n * @divExact(k, 8)));
     defer sc.a.free(words);
     r.bytes(std.mem.sliceAsBytes(words));
@@ -588,7 +587,7 @@ fn packedBank(sc: *Scope, r: std.Random, experts: c_int, n: c_int, k: c_int) !we
     };
 }
 
-fn randomArray(sc: *Scope, r: std.Random, shape: []const c_int, dtype: mlx.mlx_dtype) !Array {
+pub fn randomArray(sc: *Scope, r: std.Random, shape: []const c_int, dtype: mlx.mlx_dtype) !Array {
     var n: usize = 1;
     for (shape) |d| n *= @intCast(d);
     const buf = try sc.a.alloc(f32, n);

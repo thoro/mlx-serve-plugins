@@ -694,6 +694,7 @@ test {
     _ = Rank;
     _ = draft;
     _ = @import("src/draft_test.zig");
+    _ = @import("src/contract.zig");
     _ = @import("src/gdp_test.zig");
     _ = @import("src/proof_test.zig");
 }

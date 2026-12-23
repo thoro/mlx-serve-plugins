@@ -1408,7 +1408,6 @@ pub fn dsaIndexerScoresProfile(sc: *Scope, q_idx: Array, k_full: Array, k_col_of
 }
 
 pub const DSA_SPARSE_MQA_PREFILL_SOURCE = sparse_layout ++ sparse_frags ++ sparse_storage ++ sparse_strides ++ sparse_select ++ sparse_attention;
-pub const NC_GROUPED_SOURCE = grouped_layout ++ sparse_frags ++ grouped_storage ++ sparse_strides ++ grouped_select ++ sparse_attention;
 
 // Each pair of SIMD groups owns all 16 heads of one query. Four independent
 // BF16 tiles fit 32 KiB without padding, with picks held in registers.
@@ -1428,20 +1427,6 @@ const grouped_layout =
     \\const int tix = int(thread_position_in_threadgroup.x) % NT;
     \\const ushort lane = ushort(thread_index_in_simdgroup);
     \\const ushort warp = ushort(simdgroup_index_in_threadgroup) % 2;
-    \\
-;
-
-const grouped_storage =
-    \\threadgroup T tiles[R * SMEM_ELEMS];
-    \\threadgroup T* Ks = tiles + row * SMEM_ELEMS;
-    \\threadgroup T* Vs = Ks;
-    \\
-;
-
-// Rows can disagree on empty blocks. Every row must reach every barrier.
-const grouped_select = load_pick ++
-    \\  int pos_s[BK];
-    \\  for (int r = 0; r < BK; ++r) pos_s[r] = simd_shuffle(pick, ushort(r));
     \\
 ;
 
@@ -1742,7 +1727,7 @@ const tiled_v =
     \\
 ;
 
-fn registerMqaSource() [:0]const u8 {
+pub fn registerMqaSource() [:0]const u8 {
     return grouped_layout ++ sparse_coords ++ register_query ++ sparse_accum ++
         tile_storage ++ sparse_strides ++ load_pick ++ register_picks ++ stageTile("k_full", "k_s2") ++
         \\  float2 Sfrag[BK / 8];
@@ -2164,6 +2149,8 @@ pub const CLAMPED_RELU2_SOURCE: [:0]const u8 =
     \\      }
     \\    }
     \\    y = c * c;
+    \\  } else if (v != v) {
+    \\    y = v;
     \\  }
     \\  out[base + i] = OutT(y);
     \\}
