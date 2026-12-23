@@ -1,0 +1,164 @@
+//! The plugin's switches. Every speedup that keeps the arithmetic's precision is on. The LOSSY ones have a variable each and
+//! are off: both ranks need the same values.
+const std = @import("std");
+const log = @import("mlx_serve").log;
+const packed_row = @import("packed_row.zig");
+
+/// How the dense weights are stored for narrow steps, beside their BF16.
+pub const Pack = enum {
+    off,
+    /// The same values in 12 bits.
+    bf12,
+    /// LOSSY: a byte a value, for the trunk, the draft head and the LM head.
+    int8,
+
+    /// `packed_row`'s form: exponent bits a value keeps, or `INT8`; 0 packs nothing.
+    pub fn bits(self: Pack) u5 {
+        return switch (self) {
+            .off => 0,
+            .bf12 => 4,
+            .int8 => packed_row.INT8,
+        };
+    }
+};
+pub const Mqa = enum { stock, tiled };
+pub const Wire = enum { f32, bf16 };
+pub const Gdp = enum { stock, block };
+pub const Top = enum { sort, count };
+pub const Score = enum { mma, nax };
+/// `tiles`: a step of up to 32 rows runs on the matrix units.
+pub const Router = enum { stock, fused, rows, tiles };
+pub const Head = enum { stock, tiles };
+/// LOSSY. The dense projections a prompt chunk runs in int8.
+pub const Int8 = enum { off, mixer, ffn, dense };
+/// LOSSY. A step of 9 to 32 rows reads fewer experts: a row's `best` strongest picks stay, as does an expert more than
+/// `alone` rows picked. Each other pick moves to the row's next best expert among those, so a reply depends on the
+/// requests it shares a step with.
+pub const Vote = struct {
+    /// 0: no vote.
+    best: u8 = 0,
+    alone: u8 = 1,
+
+    /// "4", or "4,2" with `alone`: 1 to 9 picks, 1 to 8 rows. Anything else is off.
+    fn parse(raw: ?[]const u8) Vote {
+        const v = raw orelse return .{};
+        if (v.len == 0 or std.mem.eql(u8, v, "off") or std.mem.eql(u8, v, "0")) return .{};
+        var parts = std.mem.splitScalar(u8, v, ',');
+        const out: Vote = .{
+            .best = std.fmt.parseInt(u8, parts.next().?, 10) catch 0,
+            .alone = if (parts.next()) |p| std.fmt.parseInt(u8, p, 10) catch 0 else 1,
+        };
+        if (out.best >= 1 and out.best <= 9 and out.alone >= 1 and out.alone <= 8 and parts.next() == null) return out;
+        log.err("[nemochonk_tp] unknown expert vote '{s}', using off\n", .{v});
+        return .{};
+    }
+
+    pub fn serves(self: Vote, rows: c_int) bool {
+        return self.best != 0 and rows > 8 and rows <= 32;
+    }
+};
+
+/// The fields are what a test turns off to compare a kernel with the one it stands in for.
+pub const Levers = struct {
+    pack: Pack = .bf12,
+    /// The routed experts run while the mixer's sum is on the link.
+    overlap: bool = true,
+    mqa: Mqa = .tiled,
+    wire: Wire = .bf16,
+    /// The experts' sum of a prompt chunk crosses on its own.
+    split: bool = true,
+    /// A prompt chunk runs as two halves, one computing while the other's sums cross.
+    halves: bool = true,
+    weigh: bool = true,
+    gdp: Gdp = .block,
+    top: Top = .count,
+    score: Score = .nax,
+    act: bool = true,
+    router: Router = .tiles,
+    head: Head = .tiles,
+    gates: bool = true,
+    verify: bool = true,
+    /// The new rows of all users in one attention launch.
+    users: bool = true,
+    /// A step of 9 to 32 rows sorts its picks and finds the runs of each expert in one launch.
+    route: bool = true,
+    vote: Vote = .{},
+    int8: Int8 = .off,
+
+    /// Whether the experts' sum crosses on its own. A decode step keeps one message.
+    /// These with other values for the named fields.
+    pub fn with(self: Levers, changes: anytype) Levers {
+        var out = self;
+        inline for (@typeInfo(@TypeOf(changes)).@"struct".field_names) |name| @field(out, name) = @field(changes, name);
+        return out;
+    }
+
+    pub fn splits(self: Levers, rows: c_int) bool {
+        return self.split and rows > 32;
+    }
+};
+
+/// Every speedup off: the reference a test compares with.
+pub const stock: Levers = .{
+    .pack = .off,
+    .overlap = false,
+    .mqa = .stock,
+    .wire = .f32,
+    .split = false,
+    .halves = false,
+    .weigh = false,
+    .gdp = .stock,
+    .top = .sort,
+    .score = .mma,
+    .act = false,
+    .router = .stock,
+    .head = .stock,
+    .gates = false,
+    .verify = false,
+    .users = false,
+    .route = false,
+};
+
+pub var active: Levers = .{};
+
+fn variable(comptime name: [:0]const u8) ?[]const u8 {
+    return if (std.c.getenv(name)) |v| std.mem.span(v) else null;
+}
+
+/// `NEMOCHONK_FAST=on` (or 1): LOSSY 8-bit weights in decode steps and prompt chunks.
+fn from(fast: ?[]const u8, vote: ?[]const u8) Levers {
+    var l: Levers = .{ .vote = .parse(vote) };
+    const f = fast orelse return l;
+    if (std.mem.eql(u8, f, "on") or std.mem.eql(u8, f, "1")) {
+        l.pack = .int8;
+        l.int8 = .dense;
+    } else if (f.len > 0 and !std.mem.eql(u8, f, "off") and !std.mem.eql(u8, f, "0")) log.err("[nemochonk_tp] unknown NEMOCHONK_FAST '{s}', using off\n", .{f});
+    return l;
+}
+
+/// The switches a load will use, for the memory bill that comes before it.
+pub fn asked() Levers {
+    // A test picks its own.
+    if (@import("builtin").is_test) return active;
+    return from(variable("NEMOCHONK_FAST"), variable("NEMOCHONK_EXPERT_VOTE"));
+}
+
+pub fn load() void {
+    active = asked();
+    log.info("[nemochonk_tp] weights={t} prompt weights={t} expert vote={d},{d}\n", .{ active.pack, active.int8, active.vote.best, active.vote.alone });
+}
+
+test "nemochonk levers: every speedup is on, and FAST adds only the 8-bit weights" {
+    try std.testing.expectEqual(Levers{}, from(null, null));
+    try std.testing.expectEqual(Levers{ .pack = .int8, .int8 = .dense }, from("on", null));
+    for ([_][]const u8{ "", "off", "0", "of" }) |v| try std.testing.expectEqual(Levers{}, from(v, null));
+    try std.testing.expect(!(Levers{}).splits(32) and (Levers{}).splits(33) and !stock.splits(2048));
+}
+
+test "nemochonk levers: an expert vote names the picks a row keeps, and only 9 to 32 rows take it" {
+    try std.testing.expectEqual(Vote{ .best = 4 }, Vote.parse("4"));
+    try std.testing.expectEqual(Vote{ .best = 5, .alone = 2 }, Vote.parse("5,2"));
+    for ([_]?[]const u8{ null, "", "off", "0", "10", "4,0", "4,9", "4,", "4,1,1", "on" }) |v| try std.testing.expectEqual(Vote{}, Vote.parse(v));
+    for ([_]c_int{ 1, 8, 33, 2048 }) |rows| try std.testing.expect(!(Vote{ .best = 4 }).serves(rows));
+    for ([_]c_int{ 9, 32 }) |rows| try std.testing.expect((Vote{ .best = 4 }).serves(rows) and !(Vote{}).serves(rows));
+}
