@@ -33,23 +33,24 @@ pub fn keepKey(p: *const abi.Parsed, key: abi.Str) callconv(.c) bool {
     if (std.mem.indexOf(u8, k, ".image_tokens_fake_quantizer") != null) return false;
     if (std.mem.endsWith(u8, k, ".qscale_act")) return false;
     if (config.of(p).mtp == null and (std.mem.startsWith(u8, k, "mtp_") or std.mem.startsWith(u8, k, "mtp."))) return false;
-    if (!p.caps.images) {
-        inline for (.{
-            "vision_encoder.",
-            "pre_mm_projector_norm.",
-            "patch_merger.",
-            "vision_language_adapter.",
-            "mm_embeddings.vision_encoder.",
-            "mm_embeddings.patch_merger.",
-            "mm_embeddings.pre_mm_projector_norm.",
-            "mm_embeddings.vision_language_projection.",
-            "vision_tower.",
-            "multi_modal_projector.",
-        }) |prefix| {
-            if (std.mem.startsWith(u8, k, prefix)) return false;
-        }
-    }
-    return true;
+    return p.caps.images or !ofTower(k);
+}
+
+/// Whether a tensor belongs to the image tower, which only the rank that encodes keeps.
+pub fn ofTower(k: []const u8) bool {
+    for ([_][]const u8{
+        "vision_encoder.",
+        "pre_mm_projector_norm.",
+        "patch_merger.",
+        "vision_language_adapter.",
+        "mm_embeddings.vision_encoder.",
+        "mm_embeddings.patch_merger.",
+        "mm_embeddings.pre_mm_projector_norm.",
+        "mm_embeddings.vision_language_projection.",
+        "vision_tower.",
+        "multi_modal_projector.",
+    }) |prefix| if (std.mem.startsWith(u8, k, prefix)) return true;
+    return false;
 }
 
 /// Test seam: whether a lone row is padded, on any stream.

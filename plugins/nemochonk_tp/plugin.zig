@@ -41,6 +41,7 @@ pub const table = abi.ModelTable{
     .unload = &unload,
     .forward = &forward,
     .cache = &.{ .layout = &config.layout },
+    .passes = &config.passes,
     .media = &.{ .tower = &vision.tower, .prepare = &vision.prepare, .placeholder_rows = &vision.placeholderRows },
     .weights = &.{ .keep_key = &weights_mod.keepKey, .resident_bytes = &rank_bytes.residentBytes },
     .spec = &.{ .native_drafter = &draft.hooks },
@@ -138,7 +139,8 @@ pub fn loadModel(ctx: *const abi.LoadCtx) !*Model {
     if (cfg.unemb_logits_in_fp32) try f32HeadScales(&tw, s);
     if (rank.active()) try tw.materialize(lm_head_t);
 
-    var vt = if (rank.active()) null else try vision.VisionTower.load(ctx, &cfg);
+    // Rank zero encodes for the group; the host brings every rank the rows.
+    var vt = if (rank.worker()) null else try vision.VisionTower.load(ctx, &cfg);
     errdefer if (vt) |*v| v.deinit();
 
     var mh = try mtp.MtpHead.load(ctx, config.of(ctx.parsed), &cfg, rank);
@@ -374,7 +376,6 @@ fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv
     if (m.rank.active()) {
         // Several requests' draft rows come as `.batched_rows`.
         if (f.caches.len > 1 and f.mode == .verify) return Verdict.refuse(.unsupported, "nemochonk tensor: grouped verify unsupported");
-        if (f.media.ctx != null) return Verdict.refuse(.unsupported, "nemochonk tensor: media unsupported");
     }
     if (!abi.declaresMode(m.caps, f.mode)) return Verdict.refuse(.unsupported, "nemochonk: forward mode not declared");
     if (f.capture_layers.len > 0) return Verdict.refuse(.unsupported, "nemochonk: no layer capture");

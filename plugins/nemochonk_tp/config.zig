@@ -165,6 +165,7 @@ pub const Config = struct {
 };
 
 const gpa = std.heap.c_allocator;
+const PREFILL_RUNTIME_FLOOR_BYTES = @import("mlx_serve").bill.prefill.PREFILL_RUNTIME_FLOOR_BYTES;
 
 /// The empty file that hands a pack to this plugin: every other NemoChonk pack stays with the server's own `nemochonk`.
 pub const marker = "mlx-serve-nemochonk_tp.json";
@@ -684,6 +685,7 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
             .moe = has_moe,
             .prefix_cache = true,
             .images = c.vision != null,
+            .tensor_media = c.vision != null,
             .prompt_last_row = true,
         },
         .placeholder_ids = .{
@@ -819,8 +821,44 @@ pub fn bill(p: *const abi.Parsed, _: *const abi.Shape, out: *abi.Bill) callconv(
     out.* = .{
         .kv_per_token = c.kvPerTokenBytes(),
         .ssm_checkpoint = c.ssmCheckpointBytes(),
+        .prefill_bytes = &prefillBytes,
     };
 }
+
+/// A prompt pass of `chunk` rows into a cache of `seq`: the streams and picks that live across layers, the index scores
+/// over the whole cache, and the widest layer's own rows. Two layers' rows overlap: a sum is on the link while the next computes.
+pub fn prefillAt(c: *const Config, seq: u64, chunk: u64) u64 {
+    const t = @min(chunk, @max(seq, 1));
+    const h: u64 = c.hidden_size;
+    const gdp: u64 = c.gdpConvDim() + @as(u64, c.gdp_num_heads) * c.gdp_v_head_dim;
+    const attention: u64 = 2 * @as(u64, c.num_attention_heads) * c.head_dim;
+    const dense: u64 = 2 * @as(u64, c.intermediate_size);
+    const experts: u64 = @as(u64, c.num_experts_per_tok) * (2 * @as(u64, c.moe_latent_size) + c.moe_intermediate_size);
+    const layer = @max(gdp, attention, dense, if (c.num_experts == 0) 0 else experts + dense) * 2;
+    const held = 2 * @as(u64, c.num_residual_streams) * h * 2 + @as(u64, c.dsa_topk) * 4;
+    const scores: u64 = if (c.dsaLayerCount() == 0) 0 else 2 * 4 * seq;
+    const state = seq * c.kvPerTokenBytes() + c.ssmCheckpointBytes();
+    return (state + t * (held + scores + 2 * layer) + PREFILL_RUNTIME_FLOOR_BYTES) * 5 / 4;
+}
+
+fn prefillBytes(p: *const abi.Parsed, seq: u64, chunk: u32, _: u8, _: u64) callconv(.c) u64 {
+    return prefillAt(of(p), seq, chunk);
+}
+
+/// Rows of a prompt pass: 4,096 fill the experts' tiles, and 8,192 were slower on the pair.
+const PASS_ROWS = 4096;
+
+fn widestPass(p: *const abi.Parsed, budget: u64, context: u64, explicit: u32, ladder: u32) callconv(.c) u32 {
+    var rows: u32 = if (explicit != 0) explicit else PASS_ROWS;
+    while (rows > ladder and prefillAt(of(p), context, rows) > budget) rows /= 2;
+    return if (rows > ladder) rows else 0;
+}
+
+fn passChunk(_: *const abi.Parsed, _: u64, widest: u32) callconv(.c) u32 {
+    return widest;
+}
+
+pub const passes: abi.PassHooks = .{ .widest = &widestPass, .chunk = &passChunk, .keeps_pool = true };
 
 // ── tests ──
 
@@ -879,7 +917,7 @@ test "nemochonk config: real Nano 95B-A7B params.json parses all 72 sublayers in
     try testing.expectEqual(abi.EffortVocab.mistral, p.chat.effort_vocab);
     try testing.expectEqual(@as(f32, 0.005), p.shell.gen.min_p);
 
-    try testing.expect(p.caps.images);
+    try testing.expect(p.caps.images and p.caps.tensor_media);
     try testing.expect(p.caps.prompt_last_row);
     try testing.expectEqual(@as(u32, 10), p.placeholder_ids.image);
     const v = c.vision.?;
@@ -918,6 +956,22 @@ test "nemochonk config: real Nano 95B-A7B params.json parses all 72 sublayers in
     try testing.expect(lay[3].nope);
     try testing.expectEqual(@as(u32, 384), lay[3].k_dim);
     try testing.expectEqual(@as(u32, 256), lay[3].v_dim);
+}
+
+test "nemochonk config: a prompt pass takes 4,096 rows, the launch's width, or as many as the memory holds" {
+    var p: abi.Parsed = .{};
+    try testing.expect(parseJson(@embedFile("tests/fixtures/nemochonk.json"), false, &p).isOk());
+    defer freeParsed(&p);
+    const room = prefillAt(of(&p), 65536, 4096);
+    try testing.expectEqual(4096, passes.widest(&p, room, 65536, 0, 2048));
+    try testing.expectEqual(0, passes.widest(&p, room - 1, 65536, 0, 2048));
+    try testing.expectEqual(2048, passes.widest(&p, room - 1, 65536, 0, 512));
+    try testing.expectEqual(8192, passes.widest(&p, 2 * room, 65536, 8192, 2048));
+    try testing.expectEqual(4096, passes.widest(&p, room, 65536, 8192, 2048));
+    try testing.expectEqual(0, passes.widest(&p, 2 * room, 65536, 1024, 1024));
+    var b: abi.Bill = .{};
+    bill(&p, &.{}, &b);
+    try testing.expect(b.prefill_bytes.?(&p, 65536, 2048, 0, 0) < room and room < 16 << 30);
 }
 
 test "nemochonk tensor: ranks follow verify only where prompt lookup rolls back from a capture" {
@@ -962,7 +1016,7 @@ test "nemochonk config: Flash 422B-A24B options (residual_in_fp32, logit bias sp
     try testing.expect(parseJson(flash_ok, true, &p).isOk());
     defer freeParsed(&p);
     const c = of(&p);
-    try testing.expect(!p.caps.images);
+    try testing.expect(!p.caps.images and !p.caps.tensor_media);
     try testing.expect(c.vision == null);
     try testing.expect(c.mtp == null);
     try testing.expectEqual(abi.MtpLayout.none, p.spec.mtp_layout);

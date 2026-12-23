@@ -187,6 +187,7 @@ pub fn build(m: *plugin.Model, tokens: []const u32, pos: u32, ops: *const abi.Ca
     logits: abi.Logits,
     want_hidden: bool,
     eval_every: u32,
+    media: abi.Array = .{},
 }) !abi.ForwardOut {
     return buildForward(m, &.{
         .mode = opts.mode,
@@ -199,6 +200,7 @@ pub fn build(m: *plugin.Model, tokens: []const u32, pos: u32, ops: *const abi.Ca
         .caches = .of(&.{handle}),
         .cache_ops = ops,
         .eval_every = opts.eval_every,
+        .media = opts.media,
     });
 }
 
@@ -217,6 +219,7 @@ pub const Step = struct {
     model: *plugin.Model,
     state: cache.TestCache,
     eval_every: u32 = 2,
+    media: Array = .{},
     picks: [1]?Array = .{null},
     out: abi.ForwardOut = .{},
     err: ?anyerror = null,
@@ -239,6 +242,7 @@ pub const Step = struct {
             .logits = logits,
             .want_hidden = leader,
             .eval_every = self.eval_every,
+            .media = .{ .ctx = self.media.ctx },
         });
         try self.eval();
     }
@@ -994,6 +998,70 @@ fn onBoth(group: *MockGroup, steps: *[2]Step, tokens: []const u32, pos: u32) !u3
     for (threads) |th| th.join();
     for (steps) |st| if (st.err) |e| return e;
     return group.collectives.load(.acquire) - before;
+}
+
+test "nemochonk tensor: rank zero alone loads the image tower, and image rows give every rank one device's output" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var pack = try open(arena.allocator(), .{ .exact_sums = true });
+    defer pack.close();
+    const tower: plugin.config.VisionConfig = .{ .hidden_size = 4, .num_hidden_layers = 0, .num_attention_heads = 1, .patch_size = 1 };
+    const whole: *plugin.Model = @ptrCast(@alignCast(pack.model));
+    whole.cfg.vision = tower;
+    @constCast(plugin.config.of(&pack.parsed)).vision = tower;
+    const h: c_int = @intCast(whole.cfg.hidden_size);
+    var sc = Scope.init(testing.allocator, pack.stream);
+    defer sc.deinit();
+    const rows = try sc.mulS(try sc.reshape(try sc.slice(whole.w.embed.w, 0, 40, 42), &.{ 1, 2, h }), 3);
+    // The ranks run on threads of their own, which cannot compute it.
+    try mlx.check(mlx.mlx_array_eval(rows));
+    const ids = [_]u32{ 3, tower.image_token_id, tower.image_token_id, 42, 9 };
+
+    var group: MockGroup = undefined;
+    group.init(2, pack.stream);
+    defer group.deinit();
+    var steps: [2]Step = undefined;
+    var ready: usize = 0;
+    defer for (steps[0..ready]) |*st| {
+        st.clear();
+        st.state.deinit();
+        plugin.table.unload(st.model);
+    };
+    for (&steps, 0..) |*st, r| {
+        var ops = group.distOps(@intCast(r));
+        ops.all_gather = &mockGather;
+        var res = try resident(&pack);
+        defer res.deinit();
+        const Key = struct { []const u8, []const c_int };
+        for ([_]Key{
+            .{ "vision_encoder.patch_conv.weight", &.{ 4, 3, 1, 1 } },
+            .{ "vision_encoder.ln_pre.weight", &.{4} },
+            .{ "pre_mm_projector_norm.weight", &.{4} },
+            .{ "patch_merger.merging_layer.weight", &.{ 4, 16 } },
+            .{ "vision_language_adapter.w_in.weight", &.{ h, 4 } },
+            .{ "vision_language_adapter.w_out.weight", &.{ h, h } },
+        }) |key| {
+            var x = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(x);
+            try mlx.check(mlx.mlx_ones(&x, key[1].ptr, key[1].len, .float32, pack.stream));
+            try res.weights.put(key[0], x);
+        }
+        const m = try plugin.loadModel(&loadCtx(&pack, &res.source(), &ops));
+        errdefer plugin.table.unload(m);
+        try testing.expectEqual(r == 0, m.vision != null);
+        st.* = .{ .model = m, .state = try cache.TestCache.init(testing.allocator, m.cfg.num_blocks), .media = rows };
+        ready += 1;
+    }
+    _ = try onBoth(&group, &steps, &ids, 0);
+    const got: Array = .{ .ctx = steps[0].out.hidden.ctx };
+    for ([_]Array{ rows, .{} }) |media| {
+        var one: Step = .{ .model = whole, .state = try cache.TestCache.init(testing.allocator, whole.cfg.num_blocks), .media = media };
+        defer one.state.deinit();
+        defer one.clear();
+        try one.forward(&ids, 0, .none, true);
+        const off = try parity.maxAbsDiffF32(got, .{ .ctx = one.out.hidden.ctx }, pack.stream);
+        if (media.ctx != null) try testing.expect(off <= 1e-4) else try testing.expect(off > 1e-2);
+    }
 }
 
 test "nemochonk levers: the memory bill covers the extra copies on one device and on every rank" {
@@ -1775,12 +1843,15 @@ test "nemochonk tensor: refusals by name" {
     ctx.parsed = &parsed;
     try testing.expect(!hooks.supportsTensor(&parsed, 2));
     try testing.expectError(error.DistShardUneven, plugin.loadModel(&ctx));
-    // Incomplete side weights would fail if either loader ran.
+    // Incomplete tower weights would fail if a worker loaded them.
     cfg = plugin.config.of(&pack.parsed).*;
     cfg.vision = .{};
     var with_heads = pack.parsed;
     with_heads.private = &cfg;
     ctx.parsed = &with_heads;
+    const worker = group.distOps(1);
+    ctx.dist = &worker;
+    ctx.tp_rank = 1;
     try res.weights.put("vision_encoder.patch_conv.weight", mlx.mlx_array_new_int(1));
     const m = try plugin.loadModel(&ctx);
     defer plugin.table.unload(m);
@@ -1791,8 +1862,10 @@ test "nemochonk tensor: refusals by name" {
     try refused(plugin.table.forward(m, &f, &out), "nemochonk tensor: grouped verify unsupported");
     f.mode = .batched_rows;
     f.rows = 1;
+    f.positions = .of(&.{ 0, 0 });
+    f.cache_ops = &cache.ops;
     f.media = .{ .ctx = m.w.embed.w.ctx };
-    try refused(plugin.table.forward(m, &f, &out), "nemochonk tensor: media unsupported");
+    try refused(plugin.table.forward(m, &f, &out), "nemochonk: batched media unsupported");
     try testing.expect(m.drafter == null and plugin.table.spec.?.trunk_weight == null);
 }
 

@@ -6,7 +6,7 @@ const abi = kit.abi.plugin;
 const resident = kit.weights.resident;
 const config = @import("../config.zig");
 const draft = @import("draft.zig");
-const keepKey = @import("weights.zig").keepKey;
+const weights = @import("weights.zig");
 const levers = @import("levers.zig");
 const packed_row = @import("packed_row.zig");
 const Bytes = []const u8;
@@ -14,14 +14,14 @@ const io = std.Io.Threaded.global_single_threaded.io();
 
 pub fn rankBytes(p: *const abi.Parsed, dir: abi.Str, rank: u32, size: u32, out: *u64) callconv(.c) abi.Verdict {
     if (size < 2 or rank >= size) return .refuse(.failed, "DistRankMismatch");
-    const held = estimate(p, dir.slice(), size) catch |e| return .named(.failed, @errorName(e));
+    const held = estimate(p, dir.slice(), rank, size) catch |e| return .named(.failed, @errorName(e));
     out.* = held.weights +| held.copies;
     return .ok;
 }
 
 /// `WeightHooks.resident_bytes` of one device: the pack's own bytes and what the load adds to them.
 pub fn residentBytes(p: *const abi.Parsed, dir: abi.Str, _: abi.Str, shards: u64, out: *u64) callconv(.c) abi.Verdict {
-    const held = estimate(p, dir.slice(), 1) catch |e| return .named(.failed, @errorName(e));
+    const held = estimate(p, dir.slice(), 0, 1) catch |e| return .named(.failed, @errorName(e));
     out.* = shards +| held.copies;
     return .ok;
 }
@@ -93,7 +93,7 @@ const Headers = struct {
     leaves: std.StringArrayHashMapUnmanaged(Leaf) = .empty,
 
     // The GDP marker and a projection's scale can each live in a different file from its weight.
-    fn read(h: *Headers, a: std.mem.Allocator, p: *const abi.Parsed, dir: std.Io.Dir, file: Bytes) !void {
+    fn read(h: *Headers, a: std.mem.Allocator, p: *const abi.Parsed, rank: u32, dir: std.Io.Dir, file: Bytes) !void {
         const f = try dir.openFile(io, file, .{});
         defer f.close(io);
         var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
@@ -107,7 +107,7 @@ const Headers = struct {
         const doc = try std.json.parseFromSliceLeaky(std.json.Value, arena.allocator(), text, .{});
         if (doc != .object) return error.InvalidSafetensors;
         for (doc.object.keys(), doc.object.values()) |name, desc| {
-            if (eq(name, "__metadata__") or !keepKey(p, .of(name))) continue;
+            if (eq(name, "__metadata__") or !weights.keepKey(p, .of(name)) or (rank != 0 and weights.ofTower(name))) continue;
             if (Layer.of(name)) |l| if (eq(l.key, "attention.decay.A_log")) try h.gdp.put(a, l.index, {});
             try h.leaves.put(a, try a.dupe(u8, name), try .parse(desc));
         }
@@ -172,7 +172,7 @@ fn table(name: Bytes) bool {
 
 const Held = struct { weights: u64 = 0, copies: u64 = 0 };
 
-fn estimate(p: *const abi.Parsed, path: Bytes, size: u64) !Held {
+fn estimate(p: *const abi.Parsed, path: Bytes, rank: u32, size: u64) !Held {
     var arena = std.heap.ArenaAllocator.init(std.heap.c_allocator);
     defer arena.deinit();
     const a = arena.allocator();
@@ -185,12 +185,12 @@ fn estimate(p: *const abi.Parsed, path: Bytes, size: u64) !Held {
         var it = index.keyIterator();
         while (it.next()) |name| {
             if (std.fs.path.isAbsolute(name.*) or has(name.*, "..")) return error.InvalidIndex;
-            try h.read(a, p, dir, name.*);
+            try h.read(a, p, rank, dir, name.*);
         }
     } else {
         var it = dir.iterate();
         while (try it.next(io)) |e| {
-            if ((e.kind == .file or e.kind == .sym_link) and ends(e.name, ".safetensors")) try h.read(a, p, dir, e.name);
+            if ((e.kind == .file or e.kind == .sym_link) and ends(e.name, ".safetensors")) try h.read(a, p, rank, dir, e.name);
         }
     }
     const c = config.of(p);
