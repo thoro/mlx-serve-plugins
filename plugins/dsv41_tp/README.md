@@ -68,8 +68,9 @@ is one token of one request, a draft included.
 | `3` | Each row keeps its 3 strongest experts. A weaker pick that no other row shares moves to the row's next best expert that is read anyway. |
 | `3,1,65` | The same up to 64 rows. From 65 rows each row keeps only its strongest expert, and a weaker pick that only two rows share moves too. |
 
-The first two numbers can be 1 to 5, the third 33 to 128. Any other value turns the vote off. Set it in the
-environment of both processes: a load with two different values is refused.
+The first two numbers can be 1 to 5, the third 33 to 128. Any other value turns the vote off, and each rank then logs
+`DSV41TP_EXPERT_VOTE=<value> cannot be used: the vote is off` at load. Set it in the environment of both processes: a
+load with two different values is refused.
 
 The server's own options work as usual. `--max-concurrent` sets how many requests are live. `--no-mtp` leaves the
 drafter out, and so does `"mtp": false` in the model's settings on both Macs.
