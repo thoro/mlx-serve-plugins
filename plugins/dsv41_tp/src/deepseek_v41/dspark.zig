@@ -13,9 +13,7 @@ const mlx = kit.mlx;
 const log = kit.log;
 const dsv41 = @import("deepseek_v41.zig");
 const round = @import("round.zig");
-const trace = @import("trace.zig");
 const batch = @import("batch.zig");
-const waitStage = batch.waitStage;
 const Partials = @import("decode/attn.zig").Partials;
 
 const A = mlx.mlx_array;
@@ -135,7 +133,7 @@ pub fn commitPrefix(sc: *Scope, m: *Model, st: *State, main: A, p0: usize) !void
 }
 
 fn commitLinear(sc: *Scope, m: *const Model, l: *const dsv41.Lin, x: A, one_row: bool) !A {
-    return if (one_row) batch.rowWords(sc, m, l, x, null) else l.apply(sc, x);
+    return if (one_row) batch.rowWords(sc, m, l, x) else l.apply(sc, x);
 }
 
 /// Metal and Accelerate may round the batched normalization differently.
@@ -205,22 +203,22 @@ pub fn commitGroup(m: *Model, gpa: std.mem.Allocator, states: []const *State, ac
 
 /// Draft the slots that need the stages together. A copied block or a one-token verify never enters
 /// this batch. The stages share projections and sums, the Markov chains share one gather per position.
-pub fn draft(m: *Model, gpa: std.mem.Allocator, states: []const *State, first: []const u32, blocks: []const ?*round.Block, B: usize, timer: ?*trace.Timer) !void {
+pub fn draft(m: *Model, gpa: std.mem.Allocator, states: []const *State, first: []const u32, blocks: []const ?*round.Block, B: usize) !void {
     if (states.len == 0) return;
-    const picked = try propose(m, gpa, states, first, B, timer);
+    const picked = try propose(m, gpa, states, first, B);
     defer _ = mlx.mlx_array_free(picked);
     try read(picked, blocks, B);
 }
 
 /// `draft` submitted and not waited for: `read` takes the words. The caller frees them.
 pub fn submit(m: *Model, gpa: std.mem.Allocator, states: []const *State, first: []const u32, B: usize) !A {
-    const picked = try propose(m, gpa, states, first, B, null);
+    const picked = try propose(m, gpa, states, first, B);
     errdefer _ = mlx.mlx_array_free(picked);
     try dsv41.asyncEvalAll(&.{picked});
     return picked;
 }
 
-fn propose(m: *Model, gpa: std.mem.Allocator, states: []const *State, first: []const u32, B: usize, timer: ?*trace.Timer) !A {
+fn propose(m: *Model, gpa: std.mem.Allocator, states: []const *State, first: []const u32, B: usize) !A {
     const d = &m.dspark.?;
     const c = &m.cfg;
     std.debug.assert(B > 0 and B <= d.block);
@@ -235,9 +233,8 @@ fn propose(m: *Model, gpa: std.mem.Allocator, states: []const *State, first: []c
     const emb = try m.embed.rows(&sc, try sc.ints(ids[0 .. N * B], &.{ci(N * B)}), m.act);
     var x = try sc.broadcast(try sc.expand(emb, 1), &.{ ci(N * B), ci(c.dsv4_hc_mult), ci(c.hidden_size) });
     var pre = try dsv41.onehotPre(&sc, m, N * B);
-    try waitStage(timer, gpa, .setup, .{ x, pre });
     for (d.stages, 0..) |*ly, si| {
-        x = try stage(&sc, m, ly, states, si, x, &pre, timer);
+        x = try stage(&sc, m, ly, states, si, x, &pre);
         try dsv41.asyncEvalAll(&.{ x, pre });
     }
     return sc.out(try pickIds(&sc, m, try dsv41.hcCollapse(&sc, x, pre), try sc.ints(@ptrCast(first), &.{ci(N)})));
@@ -257,32 +254,25 @@ pub fn read(picked: A, blocks: []const ?*round.Block, B: usize) !void {
     }
 }
 
-fn stage(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si: usize, x: A, pre: *A, timer: ?*trace.Timer) !A {
+fn stage(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si: usize, x: A, pre: *A) !A {
     var sa: dsv41.Split = undefined;
-    const ao = try attention(sc, m, ly, states, si, x, pre.*, &sa, timer);
-    try waitStage(timer, sc.a, .attn_out, ao);
+    const ao = try attention(sc, m, ly, states, si, x, pre.*, &sa);
     const y = try dsv41.tpSum(sc, m, ao);
-    try waitStage(timer, sc.a, .attn_sum, y);
     const pf = try dsv41.hcExpandPreNorm(sc, m, x, y, &sa, sa.pre, &ly.hc_ffn, ly.ffn_norm);
     pre.* = pf.sp.pre;
-    try waitStage(timer, sc.a, .ffn_pre, pf);
     const experts = (if (states.len > 1) try batch.draftExperts(sc, m, ly, pf.h) else null) orelse blk: {
         const routes = try dsv41.route(sc, m, ly, pf.h);
         const act = if (states.len == 1) m.batch.draft_act else null;
         const fused = if (act) |*a| try a.partial(sc, ly, pf.h, routes.idx, routes.wts) else null;
         break :blk fused orelse try dsv41.moePartial(sc, m, ly, pf.h, routes.idx, routes.wts);
     };
-    try waitStage(timer, sc.a, .experts, experts);
     const mixed = try dsv41.tpSum(sc, m, experts);
-    try waitStage(timer, sc.a, .moe_sum, mixed);
-    const out = try dsv41.hcExpand(sc, pf.x1, mixed, &pf.sp);
-    try waitStage(timer, sc.a, .hc_expand, out);
-    return out;
+    return dsv41.hcExpand(sc, pf.x1, mixed, &pf.sp);
 }
 
 /// Draft positions are contiguous within each slot. A launch can cross a slot boundary,
 /// but every query attends to its own committed window and its entire proposal block.
-fn attention(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si: usize, x: A, pre: A, sa: *dsv41.Split, timer: ?*trace.Timer) !A {
+fn attention(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si: usize, x: A, pre: A, sa: *dsv41.Split) !A {
     const n = dim(x, 0);
     const B = @divExact(n, states.len);
     const few = states.len > 1 and n <= dsv41.region_rows;
@@ -292,10 +282,8 @@ fn attention(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si
     if (few) for (states, 0..) |st, i| {
         for (at[i * B ..][0..B], 0..) |*pos, j| pos.* = st.n + j;
     };
-    const runs = if (few) try batch.fusedProjections(sc, m, ly, at[0..n], x, pre, sa, &fused, timer) else null;
+    const runs = if (few) try batch.fusedProjections(sc, m, ly, at[0..n], x, pre, sa, &fused) else null;
     const rows: dsv41.Proj = if (runs) |parts| blk: {
-        const cut = trace.startCut(timer);
-        defer trace.endCut(timer, cut);
         var q: [dsv41.region_rows]A = undefined;
         var kv: [dsv41.region_rows]A = undefined;
         for (parts, 0..) |part, j| {
@@ -306,13 +294,10 @@ fn attention(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si
     } else blk: {
         const pa = try dsv41.hcPreNorm(sc, m, x, pre, &ly.hc_attn, ly.attn_norm);
         sa.* = pa.sp;
-        try waitStage(timer, sc.a, .in_proj, pa);
         // A wide group reads the packed Q/KV product.
         var separate = ly.*;
         separate.q_kv = null;
-        const raw = try dsv41.qkvRows(sc, m, if (wide) ly else &separate, pa.h);
-        try waitStage(timer, sc.a, .wq_b, raw);
-        break :blk raw;
+        break :blk try dsv41.qkvRows(sc, m, if (wide) ly else &separate, pa.h);
     };
     if (wide) {
         var positions: [round.max_slots * round.max_drafts]i32 = undefined;
@@ -324,24 +309,20 @@ fn attention(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si
         const kv = try dsv41.kvRowOn(sc, m, m.batch.kv_row.?, ly, m.rope_plain.fwd, rows.kv, pos);
         const normalized = try groupHeads(sc, m, ly, states, si, q, kv, B);
         const joined = try dsv41.ropeQatOn(sc, m, m.batch.rope.?, normalized, m.rope_plain.inv, pos, 1.0, null, null);
-        try waitStage(timer, sc.a, .attn, joined);
         return dsv41.attnOutRoped(sc, m, ly, joined);
     }
     var blocks: [round.max_slots]Scores = undefined;
     for (states, blocks[0..states.len], 0..) |st, *block, i| {
-        const cut = trace.startCut(timer);
         const mine: dsv41.Proj = if (states.len == 1) rows else .{
             .q = try sc.slice(rows.q, 0, i * B, (i + 1) * B),
             .kv = try sc.slice(rows.kv, 0, i * B, (i + 1) * B),
             .qr = none,
         };
-        trace.endCut(timer, cut);
         const pj = if (runs != null) mine else try dsv41.ropeProj(sc, m, ly, m.rope_plain.fwd, mine, try sc.i(ci(st.n)));
         block.* = try blockScores(sc, m, ly, &st.ds[si], st.n, pj);
     }
     if (few) {
         // One split per proposal. Leave the sink term and normalization to wo_a.
-        const cut = trace.startCut(timer);
         var parts: [round.max_slots]Partials = undefined;
         for (blocks[0..states.len], parts[0..states.len]) |block, *part| part.* = .{
             .acc = try sc.expand(block.acc, 2),
@@ -349,8 +330,7 @@ fn attention(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si
             .l = block.sum,
             .splits = 1,
         };
-        trace.endCut(timer, cut);
-        if (try batch.fusedOutput(sc, m, ly, at[0..n], parts[0..states.len], timer)) |ao| return ao;
+        if (try batch.fusedOutput(sc, m, ly, at[0..n], parts[0..states.len])) |ao| return ao;
     }
     var heads: [round.max_slots]A = undefined;
     for (states, blocks[0..states.len], heads[0..states.len]) |st, block, *h| {
@@ -359,7 +339,6 @@ fn attention(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si
         h.* = try dsv41.ropeTail(sc, m, normalized, m.rope_plain.inv, try sc.i(ci(st.n)), 1.0);
     }
     const joined = try sc.concat(heads[0..states.len], 0);
-    try waitStage(timer, sc.a, .attn, joined);
     return dsv41.attnOutRoped(sc, m, ly, joined);
 }
 

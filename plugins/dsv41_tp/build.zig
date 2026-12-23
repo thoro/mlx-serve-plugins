@@ -37,26 +37,6 @@ pub fn build(b: *std.Build) void {
         },
     });
     kit_build.testHost(b, m, mlx_lib);
-    const nax = b.addRunArtifact(b.addTest(.{ .root_module = m, .filters = &.{"moe nax microbenchmark"} }));
-    nax.has_side_effects = true;
-    nax.setEnvironmentVariable("DSV41TP_MOE_NAX_BENCH", "1");
-    b.step("moe-nax-bench", "Compare the M9 expert launches with the matrix-unit ones on Metal").dependOn(&nax.step);
-    const proj = b.addRunArtifact(b.addTest(.{ .root_module = m, .filters = &.{"wide proj microbenchmark"} }));
-    proj.has_side_effects = true;
-    proj.setEnvironmentVariable("DSV41TP_WIDE_PROJ_BENCH", "1");
-    b.step("wide-proj-bench", "Compare a wide round's projections with MLX's quantized product on Metal").dependOn(&proj.step);
-    const head = b.addRunArtifact(b.addTest(.{ .root_module = m, .filters = &.{"int8 head microbenchmark"} }));
-    head.has_side_effects = true;
-    head.setEnvironmentVariable("DSV41TP_INT8_HEAD_BENCH", "1");
-    b.step("int8-head-bench", "Compare the 8-bit output head with the int8 one on Metal").dependOn(&head.step);
-    const engram = b.addRunArtifact(b.addTest(.{ .root_module = m, .filters = &.{"engram projection microbenchmark"} }));
-    engram.has_side_effects = true;
-    engram.setEnvironmentVariable("DSV41TP_ENGRAM_BENCH", "1");
-    b.step("engram-bench", "Compare the Engram projection's one-row twin with MLX's matrix-unit product on Metal").dependOn(&engram.step);
-    const draw = b.addRunArtifact(b.addTest(.{ .root_module = m, .filters = &.{"sampled draw microbenchmark"} }));
-    draw.has_side_effects = true;
-    draw.setEnvironmentVariable("DSV41TP_SAMPLED_BENCH", "1");
-    b.step("sampled-bench", "Time a sampled round's draws on Metal").dependOn(&draw.step);
     const t = b.addTest(.{ .root_module = m });
     const run = b.addRunArtifact(t);
     // Never from the cache: launches that race on the GPU can pass once.

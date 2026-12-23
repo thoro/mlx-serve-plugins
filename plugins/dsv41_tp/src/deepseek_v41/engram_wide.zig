@@ -1,5 +1,5 @@
 //! A wide round's Engram projection on MLX's matrix-unit product. `qmv_twin` repeats MLX's one-row
-//! words on the shader cores, about 20 us a row for the release's 25,600 by 6,144 weight. Only the rounding differs.
+//! words on the shader cores, which takes far longer. Only the rounding differs.
 //! Every rank computes the whole projection, so all must take the same path.
 
 const std = @import("std");
@@ -70,46 +70,5 @@ fn check(gpa: std.mem.Allocator, n: c_int, k: c_int) !void {
         std.debug.print("[engram-wide] check rows={d} worst_row_rms={d:.7} equal={d:.5} control={d:.3}\n", .{ rows, e.worst, e.equal, e.control });
         try testing.expect(e.control > 0.5);
         try testing.expect(e.worst < 0.01);
-    }
-}
-
-/// Both paths on the release's shape, microseconds a call.
-pub fn microBenchmark() !void {
-    const n = 25600;
-    const k = 6144;
-    try check(std.heap.c_allocator, n, k);
-    var sc = dsv41.Scope.init(std.heap.c_allocator, mlx.gpuStream());
-    defer sc.deinit();
-    var twin = try qmv.Twin.build();
-    defer twin.deinit();
-    const l = try weights(&sc, n, k);
-    const x = try inputs(&sc, 128, k);
-    try dsv41.evalAll(&.{x});
-    const now = @import("trace.zig").now;
-    const reps = 4;
-    for ([_]usize{ 32, 48, 64, 65, 80, 96, 112, 128 }) |rows| {
-        const h = try sc.slice(x, 0, 0, rows);
-        try dsv41.evalAll(&.{h});
-        var samples: [2][15]i64 = undefined;
-        // The first two rounds warm the pipelines up.
-        for (0..samples[0].len + 2) |i| for (0..2) |j| {
-            const wide = (i + j) % 2 == 1;
-            var tmp = dsv41.Scope.init(std.heap.c_allocator, sc.s);
-            defer tmp.deinit();
-            const start = now();
-            var in = h;
-            for (0..reps) |_| {
-                const y = if (wide) try l.apply(&tmp, in) else try tmp.keep(try twin.linear(tmp.s, in, l.w, l.s) orelse return error.TwinDeclined);
-                // Each call waits for the call before.
-                in = try tmp.add(h, try tmp.mul(try tmp.slice(try tmp.slice(y, 0, 0, 1), 1, 0, 1), try tmp.astype(try tmp.u(0), .bfloat16)));
-            }
-            try dsv41.evalAll(&.{in});
-            if (i >= 2) samples[@intFromBool(wide)][i - 2] = now() - start;
-        };
-        for (&samples, [_][]const u8{ "twin", "wide" }) |*v, name| {
-            std.mem.sort(i64, v, {}, std.sort.asc(i64));
-            const us = [_]f64{ @floatFromInt(v[0]), @floatFromInt(v[v.len / 2]), @floatFromInt(v[v.len - 1]) };
-            std.debug.print("[engram-wide] rows={d} {s} us={d:.1} ({d:.1}-{d:.1})\n", .{ rows, name, us[1] / reps, us[0] / reps, us[2] / reps });
-        }
     }
 }

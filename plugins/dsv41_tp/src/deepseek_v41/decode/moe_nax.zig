@@ -159,59 +159,6 @@ fn runNax(sc: *dsv41.Scope, kern: fp4.Kernels, nax: Kernels, g: fp4.Up, d: fp4.D
 }
 
 const topk = 6;
-const experts = 384;
-
-/// Skewed routes (expert rank i drawn by 1 / (i + 4)^1.25: 139 experts at 64 rows, the release trace has 140), the ranks
-/// scattered over the bank. `keep`: only the most routed `keep` experts stay; a lost pick goes to one of them by its count.
-fn draw(rnd: std.Random, routes: [][topk]u32, keep: ?usize) usize {
-    var ids: [experts]u32 = undefined;
-    for (&ids, 0..) |*id, i| id.* = @intCast(i);
-    rnd.shuffle(u32, &ids);
-    var w: [experts]f64 = undefined;
-    for (ids, 0..) |id, i| w[id] = 1 / std.math.pow(f64, @floatFromInt(i + 4), 1.25);
-    var count: [experts]u32 = @splat(0);
-    for (routes) |*r| for (r, 0..) |*slot, j| {
-        slot.* = pick(rnd, &w, r[0..j]);
-        count[slot.*] += 1;
-    };
-    if (keep) |n| {
-        std.mem.sort(u32, &ids, &count, struct {
-            fn more(c: *const [experts]u32, a: u32, b: u32) bool {
-                return if (c[a] == c[b]) a < b else c[a] > c[b];
-            }
-        }.more);
-        var kept: [experts]f64 = @splat(0);
-        for (ids[0..@min(n, experts)]) |id| kept[id] = @floatFromInt(count[id]);
-        for (routes) |*r| for (r, 0..) |*slot, j| {
-            if (kept[slot.*] == 0) {
-                // Not one the row holds already, before or after this slot.
-                var held = r.*;
-                held[j] = held[if (j == 0) 1 else 0];
-                slot.* = pick(rnd, &kept, &held);
-            }
-        };
-    }
-    var seen: [experts]bool = @splat(false);
-    var used: usize = 0;
-    for (routes) |r| for (r) |id| {
-        used += @intFromBool(!seen[id]);
-        seen[id] = true;
-    };
-    return used;
-}
-
-fn pick(rnd: std.Random, w: *const [experts]f64, held: []const u32) u32 {
-    var total: f64 = 0;
-    for (w) |v| total += v;
-    while (true) {
-        var at = rnd.float(f64) * total;
-        const id: u32 = for (w, 0..) |v, i| {
-            if (at < v) break @intCast(i);
-            at -= v;
-        } else continue;
-        if (std.mem.indexOfScalar(u32, held, id) == null) return id;
-    }
-}
 
 pub const Diff = struct { worst: f64, equal: f64, control: f64 };
 
@@ -248,118 +195,6 @@ pub fn compare(sc: *dsv41.Scope, a: A, b: A, slots: usize, n: usize) !Diff {
     return out;
 }
 
-const Arm = struct { part: Part, nax: bool };
-const arms = [_]Arm{
-    .{ .part = .up, .nax = false },    .{ .part = .up, .nax = true },
-    .{ .part = .down, .nax = false },  .{ .part = .down, .nax = true },
-    .{ .part = .whole, .nax = false }, .{ .part = .whole, .nax = true },
-};
-
-/// Synthetic banks of the release's shapes, no model files. Both arms start at the routes, so each pays for its plan.
-pub fn microBenchmark() !void {
-    const k = 5120;
-    const n = 1152;
-    const s = mlx.gpuStream();
-    var sc = dsv41.Scope.init(std.heap.c_allocator, s);
-    defer sc.deinit();
-    const kern = try fp4.build(10);
-    defer kern.deinit();
-    const nax = try build();
-    defer nax.deinit();
-    const bank = try bits(&sc, &.{ experts, 2 * n, k / 8 }, 1);
-    const scales = try scaleBytes(&sc, &.{ experts, 2 * n, k / 32 }, 2);
-    // e4m3 bytes without their top exponent bit: no NaN, magnitudes under 2.
-    const shared = try sc.keep(blk: {
-        var o = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_bitwise_and(&o, try bits(&sc, &.{ 2 * n, k / 4 }, 3), try sc.u(0xBFBFBFBF), s));
-        break :blk o;
-    });
-    const ss = try scaleBytes(&sc, &.{ 2 * n, k / 32 }, 4);
-    var key = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(key);
-    try mlx.check(mlx.mlx_random_key(&key, 5));
-    var x = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(x);
-    try mlx.check(mlx.mlx_random_normal(&x, &[_]c_int{ max_rows, k }, 2, .bfloat16, 0, 0.5, key, s));
-    const down: fp4.Down = .{
-        .k = n,
-        .n = k,
-        .hc = 4,
-        .nc = fp4.downCols(n, k, 4) orelse return error.NoDownShape,
-        .w = try bits(&sc, &.{ experts, k, n / 8 }, 6),
-        .s = try scaleBytes(&sc, &.{ experts, k, n / 32 }, 7),
-        .sw = try sc.keep(blk: {
-            var o = mlx.mlx_array_new();
-            try mlx.check(mlx.mlx_bitwise_and(&o, try bits(&sc, &.{ k, n / 4 }, 8), try sc.u(0xBFBFBFBF), s));
-            break :blk o;
-        }),
-        .ss = try scaleBytes(&sc, &.{ k, n / 32 }, 9),
-    };
-    try dsv41.evalAll(&.{ bank, scales, shared, ss, x, down.w, down.s, down.sw, down.ss });
-    var prng: std.Random.DefaultPrng = .init(41);
-    const rnd = prng.random();
-    for ([_]struct { usize, ?usize }{ .{ 32, null }, .{ 64, null }, .{ 64, 80 }, .{ 80, null }, .{ 80, 80 }, .{ 96, null }, .{ 96, 80 }, .{ 128, null }, .{ 128, 80 } }) |c| {
-        const rows, const keep = c;
-        const g: fp4.Up = .{ .rows = rows, .k = k, .n = n, .topk = topk, .experts = experts, .w = bank, .s = scales, .sw = shared, .ss = ss };
-        var routes: [max_rows][topk]u32 = undefined;
-        const used = draw(rnd, routes[0..rows], keep);
-        var count: [experts]usize = @splat(0);
-        for (routes[0..rows]) |r| for (r) |id| {
-            count[id] += 1;
-        };
-        var passes4: usize = 0;
-        var passes16: usize = 0;
-        for (count) |v| {
-            passes4 += (v + 3) / 4;
-            passes16 += (v + 15) / 16;
-        }
-        const idx = try sc.keep(mlx.mlx_array_new_data(&routes, &[_]c_int{ ci(rows), topk }, 2, .uint32));
-        var ws: [max_rows * topk]f32 = undefined;
-        for (&ws) |*v| v.* = 0.05 + 0.3 * rnd.float(f32);
-        const wts = try sc.keep(mlx.mlx_array_new_data(&ws, &[_]c_int{ ci(rows), topk }, 2, .float32));
-        const h = try sc.slice(x, 0, 0, rows);
-        try dsv41.evalAll(&.{ idx, wts, h });
-        var in: Inputs = .{ .x = h, .act = undefined, .idx = idx, .wts = wts };
-        in.act = h; // the gate/up arms do not read it
-        in.act = try (try runM9(&sc, kern, g, down, in, idx, .up)).joined(&sc);
-        try dsv41.evalAll(&.{in.act});
-        for ([_]Part{ .up, .down, .whole }) |part| {
-            const base = try (try runM9(&sc, kern, g, down, in, idx, part)).joined(&sc);
-            const e = try compare(&sc, base, try (try runNax(&sc, kern, nax, g, down, in, idx, part)).joined(&sc), rows * (topk + 1), if (part == .up) n else k);
-            std.debug.print("[moe-nax] check rows={d} experts={d} {s} worst_slot_rms={d:.7} equal={d:.5} control={d:.3}\n", .{ rows, used, @tagName(part), e.worst, e.equal, e.control });
-            if (e.control < 0.5) return error.BlindCheck;
-            if (e.worst > 0.01) return error.MoeNaxDiffers;
-        }
-        const now = @import("../trace.zig").now;
-        const reps = 8;
-        var samples: [arms.len][15]i64 = undefined;
-        // The first two rounds warm the pipelines up.
-        for (0..samples[0].len + 2) |i| for (0..arms.len) |j| {
-            const at = (i + j) % arms.len;
-            const arm = arms[at];
-            var tmp = dsv41.Scope.init(std.heap.c_allocator, s);
-            defer tmp.deinit();
-            const start = now();
-            var ids = idx;
-            // Each call's routes wait for the call before, as a layer's do.
-            for (0..reps) |_| {
-                const out = if (arm.nax) try runNax(&tmp, kern, nax, g, down, in, ids, arm.part) else try runM9(&tmp, kern, g, down, in, ids, arm.part);
-                ids = idx;
-                for (out.parts[0..out.n]) |o|
-                    ids = try tmp.add(ids, try tmp.mul(try tmp.astype(try tmp.slice(try tmp.reshape(o, &.{-1}), 0, 0, 1), .uint32), try tmp.u(0)));
-            }
-            try dsv41.evalAll(&.{ids});
-            if (i >= 2) samples[at][i - 2] = now() - start;
-        };
-        std.debug.print("[moe-nax] time rows={d} experts={d} passes4={d} passes16={d}\n", .{ rows, used, passes4, passes16 });
-        for (arms, &samples) |arm, *v| {
-            std.mem.sort(i64, v, {}, std.sort.asc(i64));
-            const us = [_]f64{ @floatFromInt(v[0]), @floatFromInt(v[v.len / 2]), @floatFromInt(v[v.len - 1]) };
-            std.debug.print("[moe-nax]   {s} {s} us={d:.1} ({d:.1}-{d:.1})\n", .{ @tagName(arm.part), if (arm.nax) "nax" else "m9", us[1] / reps, us[0] / reps, us[2] / reps });
-        }
-    }
-}
-
 fn bits(sc: *dsv41.Scope, shape: []const c_int, seed: u64) !A {
     var key = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(key);
@@ -377,16 +212,6 @@ pub fn scaleBytes(sc: *dsv41.Scope, shape: []const c_int, seed: u64) !A {
     var o = mlx.mlx_array_new();
     try mlx.check(mlx.mlx_random_randint(&o, try sc.i(118), try sc.i(122), shape.ptr, shape.len, .int32, key, sc.s));
     return sc.astype(try sc.keep(o), .uint8);
-}
-
-test "moe nax: routes stay distinct within a row and inside the kept set" {
-    var prng: std.Random.DefaultPrng = .init(7);
-    var routes: [max_rows][topk]u32 = undefined;
-    for ([_]?usize{ null, 80 }) |keep| {
-        const used = draw(prng.random(), &routes, keep);
-        if (keep) |n| try std.testing.expect(used <= n);
-        for (routes) |r| for (r, 0..) |id, j| try std.testing.expect(std.mem.indexOfScalar(u32, r[0..j], id) == null);
-    }
 }
 
 test "moe nax: gate/up pulls its items only where the cores are known and the items many" {

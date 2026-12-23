@@ -108,16 +108,7 @@ fn product(sc: *dsv41.Scope, l: *const dsv41.Lin, x: A) !A {
     return sc.res(mlx.mlx_quantized_matmul(&o, x, l.w, l.s, l.b, true, mlx.mlx_optional_int.some(32), mlx.mlx_optional_int.some(8), l.qp.mode.cstr(), sc.s), &o);
 }
 
-const Case = struct { name: []const u8, groups: usize = 1, n: usize, k: usize };
-/// One rank's projections of the release.
-const cases = [_]Case{
-    .{ .name = "qkv", .n = 1792, .k = 5120 },
-    .{ .name = "wq_b", .n = 16384, .k = 1280 },
-    .{ .name = "wo_a", .groups = 4, .n = 1024, .k = 4096 },
-    .{ .name = "wo_b", .n = 5120, .k = 4096 },
-    .{ .name = "idx wq_b", .n = 4096, .k = 1280 },
-    .{ .name = "comp wkv", .n = 512, .k = 5120 },
-};
+const Case = struct { groups: usize = 1, n: usize, k: usize };
 
 test "wide proj: declines what it does not serve" {
     var sc = dsv41.Scope.init(testing.allocator, mlx.mlx_default_cpu_stream_new());
@@ -137,10 +128,11 @@ test "wide proj: matches MLX's product to rounding" {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !@import("mlx_serve").mlx_device.naxAvailable()) return error.SkipZigTest;
     const k = try Kernel.build();
     defer k.deinit();
-    for ([_]Case{ .{ .name = "one part", .n = 256, .k = 1280 }, .{ .name = "two parts", .n = 64, .k = 2176 }, .{ .name = "groups", .groups = 4, .n = 64, .k = 4096 } }) |p| try check(testing.allocator, k, p, false);
+    // One part, two parts and groups.
+    for ([_]Case{ .{ .n = 256, .k = 1280 }, .{ .n = 64, .k = 2176 }, .{ .groups = 4, .n = 64, .k = 4096 } }) |p| try check(testing.allocator, k, p);
 }
 
-fn check(gpa: std.mem.Allocator, k: Kernel, p: Case, print: bool) !void {
+fn check(gpa: std.mem.Allocator, k: Kernel, p: Case) !void {
     var sc = dsv41.Scope.init(gpa, mlx.gpuStream());
     defer sc.deinit();
     const l = try weights(&sc, p.groups, p.n, p.k);
@@ -150,60 +142,7 @@ fn check(gpa: std.mem.Allocator, k: Kernel, p: Case, print: bool) !void {
         const got = try k.apply(&sc, &l, x) orelse return error.WideDeclined;
         try testing.expectEqualSlices(c_int, mlx.getShape(want), mlx.getShape(got));
         const e = try nax.compare(&sc, want, got, p.groups * rows, p.n);
-        if (print) std.debug.print("[wide-proj] check {s} rows={d} worst_row_rms={d:.7} equal={d:.5} control={d:.3}\n", .{ p.name, rows, e.worst, e.equal, e.control });
         try testing.expect(e.control > 0.5);
         try testing.expect(e.worst < 0.01);
-    }
-}
-
-/// Each projection as MLX's product and as this launch, with and without its input's conversion, microseconds a call.
-pub fn microBenchmark() !void {
-    const gpa = std.heap.c_allocator;
-    const k = try Kernel.build();
-    defer k.deinit();
-    const now = @import("../trace.zig").now;
-    const names = [_][]const u8{ "chain only", "mlx", "wide", "wide, 1 part", "wide, 2 parts", "wide, half in" };
-    const reps = 8;
-    for (cases) |p| {
-        try check(gpa, k, p, true);
-        var sc = dsv41.Scope.init(gpa, mlx.gpuStream());
-        defer sc.deinit();
-        const l = try weights(&sc, p.groups, p.n, p.k);
-        for ([_]usize{ 40, 85, 128 }) |rows| {
-            const h = try inputs(&sc, p.groups, rows, p.k);
-            const half = try sc.astype(try sc.reshape(h, &.{ ci(p.groups), ci(rows), ci(p.k) }), .float16);
-            try dsv41.evalAll(&.{half});
-            var samples: [names.len][11]i64 = undefined;
-            // The first two rounds warm the pipelines up.
-            for (0..samples[0].len + 2) |r| for (0..names.len) |q| {
-                const arm = (r + q) % names.len;
-                var tmp = dsv41.Scope.init(gpa, sc.s);
-                defer tmp.deinit();
-                const start = now();
-                const base = if (arm == 5) half else h;
-                var in = base;
-                for (0..reps) |_| {
-                    var shape: Kernel.Shape = .{ .groups = p.groups, .rows = rows, .k = p.k, .n = p.n, .split = splitOf(p.k, rows) };
-                    if (arm == 3) shape.split = 1;
-                    if (arm == 4) shape.split = 2;
-                    const y = switch (arm) {
-                        0 => in,
-                        1 => try product(&tmp, &l, in),
-                        2 => try k.apply(&tmp, &l, in) orelse return error.WideDeclined,
-                        3, 4 => try k.launch(&tmp, &l, try tmp.astype(try tmp.reshape(in, &.{ ci(p.groups), ci(rows), ci(p.k) }), .float16), mlx.getShape(h), shape),
-                        else => try k.launch(&tmp, &l, in, mlx.getShape(h), shape),
-                    };
-                    // Each call waits for the call before.
-                    in = try tmp.add(base, try tmp.astype(try tmp.mul(try tmp.slice(try tmp.reshape(y, &.{-1}), 0, 0, 1), try tmp.astype(try tmp.u(0), .bfloat16)), mlx.mlx_array_dtype(base)));
-                }
-                try dsv41.evalAll(&.{in});
-                if (r >= 2) samples[arm][r - 2] = now() - start;
-            };
-            for (&samples, names) |*v, name| {
-                std.mem.sort(i64, v, {}, std.sort.asc(i64));
-                const us = [_]f64{ @floatFromInt(v[0]), @floatFromInt(v[v.len / 2]), @floatFromInt(v[v.len - 1]) };
-                std.debug.print("[wide-proj] {s} rows={d} {s} us={d:.1} ({d:.1}-{d:.1})\n", .{ p.name, rows, name, us[1] / reps, us[0] / reps, us[2] / reps });
-            }
-        }
     }
 }

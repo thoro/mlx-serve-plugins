@@ -96,7 +96,6 @@ test {
     _ = @import("src/deepseek_v41/decode/qmv_twin.zig");
     _ = @import("src/deepseek_v41/decode/wo_a.zig");
     _ = @import("src/deepseek_v41/round.zig");
-    _ = @import("src/deepseek_v41/trace.zig");
 }
 
 test "dsv41_tp: claims a V4.1 pack by its marker only" {

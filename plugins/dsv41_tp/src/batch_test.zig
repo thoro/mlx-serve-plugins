@@ -561,7 +561,7 @@ fn checkPositions(m: *dsv41.Dsv41Model) !void {
         var q: [3]A = undefined;
         try dsv41.runRegion(&sc, m, li, .q_rows, &.{h}, &q);
         var rows: [n]dsv41.FusedRows = undefined;
-        try batch.projectRows(&sc, m, li, &lens, .{ .h = h, .q = q[0], .kv = q[1], .qr = q[2] }, &rows, null);
+        try batch.projectRows(&sc, m, li, &lens, .{ .h = h, .q = q[0], .kv = q[1], .qr = q[2] }, &rows);
         const idx = &ly.idx.?;
         const cw = &ly.comp.?.wkv;
         for (rows, lens, 0..) |got, pos, k| {
@@ -597,7 +597,7 @@ fn checkFfnPre(m: *const dsv41.Dsv41Model) !void {
         const ao = try randomArray(&sc, rnd.random(), &.{ rows, d }, m.act);
         const z = try randomArray(&sc, rnd.random(), &.{ rows, (2 + hc) * hc }, .float32);
         const sa = try dsv41.hcSplitWide(&sc, m, z, try dsv41.hcEps(&sc, m));
-        const got = try batch.ffnIn(&sc, m, 0, x, ao, &sa, null);
+        const got = try batch.ffnIn(&sc, m, 0, x, ao, &sa);
         try dsv41.evalAll(&got);
         for (0..n) |i| {
             const sp: dsv41.Split = .{
@@ -689,7 +689,7 @@ fn checkWoA(m: *const dsv41.Dsv41Model) !void {
     }
     // Include odd runs past three, where the vector loop takes a final unpaired row.
     for (2..17) |n| {
-        const got = try batch.joinedWoA(&sc, m, &m.layers[0], m.batch.wo_a.?, at[0..n], parts[0..n], null) orelse return error.BatchWoADeclined;
+        const got = try batch.joinedWoA(&sc, m, &m.layers[0], m.batch.wo_a.?, at[0..n], parts[0..n]) orelse return error.BatchWoADeclined;
         try dsv41.evalAll(&.{got});
         for (lone[0..n], 0..) |y, i| try expectRow("wo_a", got, n, i, y);
     }
@@ -787,19 +787,13 @@ pub fn run(comptime P: type, comptime pack: anytype, rank: u32) !void {
     try rig.overlaps();
     try rig.runAlone();
     try rig.repeats(10);
-    const tracing = &rig.m.mdl.batch.trace;
-    tracing.* = null;
     rig.recording = true;
     for (0..2) |pass| {
         if (pass == 1) rig.replay = 0;
         try rig.widths(&.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 31, 32, 35 });
         try rig.churn();
-        // `DSV41TP_PROFILE`: waiting at the stages on the repeat must preserve the bytes.
-        if (pass == 1) tracing.* = .{};
-        try rig.widths(&.{ 2, 16 });
     }
     try testing.expectEqual(rig.recorded.items.len, rig.replay.?);
-    try testing.expectEqual(2, tracing.*.?.waited);
 }
 
 /// Compare every committed window row against individual token writes across different starting offsets, to rounding:
@@ -897,8 +891,6 @@ pub fn groups(comptime P: type, comptime pack: anytype) !void {
     rig.recording = true;
     for (0..2) |pass| {
         if (pass == 1) rig.replay = 0;
-        // Repeat the same rounds with stage waits enabled on the replay.
-        rig.m.mdl.batch.trace = if (pass == 1) .{} else null;
         var slots: [n]u32 = undefined;
         for (&slots, 0..) |*slot, i| {
             slot.* = @intCast(100 - i);

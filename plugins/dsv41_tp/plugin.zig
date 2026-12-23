@@ -14,7 +14,6 @@ const engram = @import("src/deepseek_v41/engram.zig");
 const batch = @import("src/deepseek_v41/batch.zig");
 const prefix_cache = @import("src/deepseek_v41/prefix.zig");
 const dspark = @import("src/deepseek_v41/dspark.zig");
-const trace = @import("src/deepseek_v41/trace.zig");
 const round = @import("src/deepseek_v41/round.zig");
 const sampled = @import("src/deepseek_v41/sampled.zig");
 const ablation = @import("src/deepseek_v41/ablation.zig");
@@ -458,11 +457,6 @@ fn roundServed(m: *Model, f: *const abi.Forward) Verdict {
     return ablationServed(m, f);
 }
 
-fn beginTrace(t: *trace.Trace, slots: usize) void {
-    batch.logTrace(t, 0);
-    t.beginRound(slots, trace.now());
-}
-
 /// How many tokens the stages draft for each of `slots` requests.
 fn draftWidth(m: *const Model, slots: usize) usize {
     return round.stageWidth(m.mdl.dspark.?.block, slots, round.stageRows(m.mdl.batch.round_rows, dsv41.tp_moe_cap));
@@ -500,11 +494,9 @@ fn openRounds(m: *Model, fs: []const abi.Forward, rounds: []Round, results: []A,
             count += 1;
         }
     }
-    const timer = if (m.mdl.batch.trace) |*t| t.round.beginDraft(early + count, width, trace.now()) else null;
     if (early > 0) try dspark.read(m.ahead.picked, ready[0..m.ahead.n], width);
     m.ahead.clear();
-    try dspark.draft(m.mdl, gpa, states[0..count], first[0..count], drafts[0..count], width, timer);
-    if (m.mdl.batch.trace) |*t| t.round.endDraft(trace.now());
+    try dspark.draft(m.mdl, gpa, states[0..count], first[0..count], drafts[0..count], width);
     var blocks: [round.max_slots]batch.Block = undefined;
     var rows = fs.len;
     for (fs, rounds) |*f, *r| {
@@ -538,29 +530,6 @@ fn closeRound(m: *Model, r: *const Round, accepted: u32) !void {
     try r.st.settle(m.mdl, 1 + accepted);
     if (!r.drafted and r.block.n != 0) r.st.copies.observe(kit.spec.rounds.CopyStats.STRONG, r.block.n, accepted);
     if (r.drafted) for (r.block.sure[0..@min(r.block.n, accepted + 1)], 0..) |c, k| r.st.calib.observe(c, k < accepted);
-}
-
-/// Wait once for all committed stage windows. The normal settle only submits them.
-fn finishTrace(t: *trace.Trace, rounds: []const Round, accepted: []const u32) !void {
-    const r = &t.round;
-    if (r.waits) {
-        var windows: [round.max_slots * dspark.max_stages]A = undefined;
-        var n: usize = 0;
-        for (rounds) |*slot| for (slot.st.ds) |ring| {
-            windows[n] = ring.buf;
-            n += 1;
-        };
-        if (n != 0) try dsv41.evalAll(windows[0..n]);
-    }
-    var kept: usize = 0;
-    for (accepted) |count| kept += count;
-    t.endRound(kept, trace.now());
-    var buf: [1024]u8 = undefined;
-    if (r.waits) {
-        if (r.states > 1 and r.staged > 0) kit.log.info("{s}\n", .{r.line(&buf, .group_draft)});
-        kit.log.info("{s}\n", .{r.line(&buf, if (r.states > 1) .group_verify else .verify)});
-    }
-    if (t.costLine(&buf)) |line| kit.log.info("{s}\n", .{line});
 }
 
 /// A pass broke off with some layers advanced. Drop every participating state.
@@ -618,7 +587,6 @@ fn draftStepGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.Forward
 
 /// Evaluate all winner IDs together, then settle each slot to its own prefix in host order.
 fn stepRounds(m: *Model, fs: []const abi.Forward, outs: []abi.ForwardOut) !void {
-    if (m.mdl.batch.trace) |*t| beginTrace(t, fs.len);
     const rounds = m.open[0..fs.len];
     var picks: [round.max_slots]A = undefined;
     const ids = picks[0..fs.len];
@@ -626,7 +594,6 @@ fn stepRounds(m: *Model, fs: []const abi.Forward, outs: []abi.ForwardOut) !void 
     defer for (ids) |id| {
         _ = mlx.mlx_array_free(id);
     };
-    if (m.mdl.batch.trace) |*t| t.round.verify.lap(.cut_overhead, trace.now());
     try dsv41.evalAll(ids);
     var accepted: [round.max_slots]u32 = undefined;
     var words: [batch.max_rows]i32 = undefined;
@@ -648,7 +615,6 @@ fn stepRounds(m: *Model, fs: []const abi.Forward, outs: []abi.ForwardOut) !void 
     }
     // The ABI returns only committed tokens. The solo test also needs the first refused proposal.
     if (@import("builtin").is_test and fs.len == 1) Driven.last_block = rounds[0].block;
-    if (m.mdl.batch.trace) |*t| t.round.verify.lap(.accept, trace.now());
     try closeRounds(m, rounds, accepted[0..fs.len], outs);
     try draftAhead(m, fs, rounds, outs);
 }
@@ -703,7 +669,6 @@ fn draftVerifyGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.Forwa
     m.discard();
     const served = groupServed(m, fs[0..n]);
     if (!served.isOk()) return served;
-    if (m.mdl.batch.trace) |*t| beginTrace(t, n);
     const rounds = m.open[0..n];
     var logits: [round.max_slots]A = undefined;
     openRounds(m, fs[0..n], rounds, logits[0..n], null) catch |e| return roundLost(m, rounds, e);
@@ -715,7 +680,6 @@ fn draftVerifyGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.Forwa
         @memcpy(out.round.tokens[0..rows], r.ids[0..rows]);
     }
     // The host now samples, decides each prefix and broadcasts its verdict.
-    if (m.mdl.batch.trace) |*t| t.round.verify.lap(.cut_overhead, trace.now());
     return .ok;
 }
 
@@ -724,14 +688,9 @@ fn draftVerifyGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.Forwa
 fn draftFinishGroup(mp: *anyopaque, slots: [*]const u32, accepted: [*]const u32, outs: [*]abi.ForwardOut, n: u32) callconv(.c) Verdict {
     const m: *Model = @ptrCast(@alignCast(mp));
     if (n == 0 or n != m.n_open) return Verdict.refuse(.failed, "dsv41_tp: no matching verify group");
-    const verdict_at = if (m.mdl.batch.trace != null) trace.now() else 0;
     const rounds = m.open[0..n];
     for (rounds, slots[0..n], accepted[0..n]) |*r, slot, keep| {
         if (slot != r.slot or keep > r.block.n) return Verdict.refuse(.failed, "dsv41_tp: slot or accepted count does not match the verify");
-    }
-    if (m.mdl.batch.trace) |*t| {
-        t.round.verify.lap(.accept, verdict_at);
-        t.round.verify.lap(.cut_overhead, trace.now());
     }
     m.n_open = 0;
     closeRounds(m, rounds, accepted[0..n], outs[0..n]) catch |e| return roundLost(m, rounds, e);
@@ -748,7 +707,6 @@ fn closeRounds(m: *Model, rounds: []const Round, accepted: []const u32, outs: []
         try closeRound(m, r, keep);
         out.round.position = r.st.n;
     }
-    if (m.mdl.batch.trace) |*t| try finishTrace(t, rounds, accepted);
 }
 
 /// The settings every cut of a prompt and of a batch follows from, checked at load: equal builds cut alike.
@@ -1129,38 +1087,6 @@ test "dsv41_tp group: CPU ranks agree on mixed drafts and rewind each slot to it
 
 test "dsv41_tp group: both ranks repeat verified IDs, logits and rewinds with Engram" {
     try pair_test.groups(Driven, fixture.v41EngramDsparkFiles);
-}
-
-test "engram projection microbenchmark" {
-    const flag = std.c.getenv("DSV41TP_ENGRAM_BENCH") orelse return error.SkipZigTest;
-    if (!std.mem.eql(u8, std.mem.span(flag), "1")) return error.SkipZigTest;
-    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
-    if (mlx.virtualGpu()) return error.NeedsMetal;
-    try @import("src/deepseek_v41/engram_wide.zig").microBenchmark();
-}
-
-test "wide proj microbenchmark" {
-    const flag = std.c.getenv("DSV41TP_WIDE_PROJ_BENCH") orelse return error.SkipZigTest;
-    if (!std.mem.eql(u8, std.mem.span(flag), "1")) return error.SkipZigTest;
-    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
-    if (mlx.virtualGpu()) return error.NeedsMetal;
-    try @import("src/deepseek_v41/decode/wide_proj.zig").microBenchmark();
-}
-
-test "int8 head microbenchmark" {
-    const flag = std.c.getenv("DSV41TP_INT8_HEAD_BENCH") orelse return error.SkipZigTest;
-    if (!std.mem.eql(u8, std.mem.span(flag), "1")) return error.SkipZigTest;
-    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
-    if (mlx.virtualGpu()) return error.NeedsMetal;
-    try @import("src/deepseek_v41/decode/int8_head.zig").microBenchmark();
-}
-
-test "moe nax microbenchmark" {
-    const flag = std.c.getenv("DSV41TP_MOE_NAX_BENCH") orelse return error.SkipZigTest;
-    if (!std.mem.eql(u8, std.mem.span(flag), "1")) return error.SkipZigTest;
-    if (!mlx.metalKernelsAvailable()) return error.SkipZigTest;
-    if (mlx.virtualGpu()) return error.NeedsMetal;
-    try @import("src/deepseek_v41/decode/moe_nax.zig").microBenchmark();
 }
 
 test "dsv41_tp group: sixteen requests repeat mixed-width rounds on the release kernels" {

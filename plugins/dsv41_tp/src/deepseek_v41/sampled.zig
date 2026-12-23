@@ -11,7 +11,6 @@ const std = @import("std");
 const mlx = @import("mlx_serve").mlx;
 const dsv41 = @import("deepseek_v41.zig");
 const dspark = @import("dspark.zig");
-const trace = @import("trace.zig");
 
 const A = mlx.mlx_array;
 const Scope = dsv41.Scope;
@@ -517,46 +516,4 @@ test "dsv41_tp sampled: a top-p inside a top-k and malformed numbers go to the s
     const nan = std.math.nan(f32);
     for ([_]Law{ .{ .temperature = nan }, .{ .temperature = inf }, .{ .temperature = 1, .top_p = nan }, .{ .temperature = 1, .min_p = nan } }) |l| try testing.expect(!l.serves());
     try testing.expect(unit(std.math.maxInt(u32)) * 3 < 3);
-}
-
-test "sampled draw microbenchmark" {
-    if (std.c.getenv("DSV41TP_SAMPLED_BENCH") == null) return error.SkipZigTest;
-    const s = mlx.gpuStream();
-    const gpa = testing.allocator;
-    var keep = Scope.init(gpa, s);
-    defer keep.deinit();
-    const part: dsv41.HeadPart = .{ .lin = undefined, .lo = 0, .hi = 64640, .rows = 64640, .size = 2 };
-    const Case = enum { greedy, temperature, top_p, min_p };
-    for ([_]usize{ 32, 64, 128 }) |n| {
-        const noise = try keep.keep(blk: {
-            var o = mlx.mlx_array_new();
-            try mlx.check(mlx.mlx_random_normal(&o, &[_]c_int{ ci(n), 64640 }, 2, .float32, 0, 3, none, s));
-            break :blk o;
-        });
-        const logits = try keep.astype(noise, .bfloat16);
-        try dsv41.evalAll(&.{logits});
-        var ms: [4][40]f64 = undefined;
-        for (0..44) |k| for (std.enums.values(Case), &ms) |case, *into| {
-            var d: Draws = .{};
-            d.add(.{ .temperature = 0.7, .seed = k, .top_p = if (case == .top_p) 0.95 else 1, .min_p = if (case == .min_p) 0.05 else 0 }, n);
-            var sc = Scope.init(gpa, s);
-            defer sc.deinit();
-            const start = trace.now();
-            const words = if (case == .greedy) blk: {
-                const best = try dspark.localBest(&sc, &part, logits, none);
-                break :blk try dspark.rankBest(&sc, &part, try sc.concat(&.{ best, best }, 0));
-            } else blk: {
-                const h: Half = try .init(&sc, &part, logits, none, &d);
-                const w: Drawn = try .init(&sc, &part, try sc.concat(&.{ h.sent, h.sent }, 0), &d);
-                const above = if (d.filtered) try h.above(&sc, &part, &w) else none;
-                break :blk try w.words(&sc, &d, if (d.filtered) try sc.concat(&.{ above, above }, 0) else none);
-            };
-            try dsv41.evalAll(&.{words});
-            if (k >= 4) into[k - 4] = @as(f64, @floatFromInt(trace.now() - start)) / 1e3;
-        };
-        for (std.enums.values(Case), &ms) |case, *x| {
-            std.mem.sort(f64, x, {}, std.sort.asc(f64));
-            std.debug.print("SAMPLED BENCH rows={d} {t}: median {d:.2} ms, {d:.2} to {d:.2}\n", .{ n, case, x[20], x[2], x[37] });
-        }
-    }
 }
