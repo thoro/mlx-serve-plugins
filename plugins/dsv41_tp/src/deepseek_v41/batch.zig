@@ -108,7 +108,8 @@ pub const Kernels = struct {
         k.split_merge = try buildSplitMerge();
         k.draft_act = try @import("draft_act.zig").Activation.init(gpa, m);
         k.markov = try dspark.checkedMarkov(gpa, m);
-        k.wide_hc = m.resident_hc_fuse and
+        // `hcStage` restarts each lane at each copy. An aligned copy visits the wide mix's flattened columns in order.
+        k.wide_hc = dsv41.hcFused() and
             m.hc_tg == 1024 and m.act == .bfloat16 and m.cfg.hidden_size == 5120 and m.cfg.dsv4_hc_mult == 4;
         const nax = kit.mlx_device.naxAvailable();
         k.engram_wide = nax;
@@ -128,7 +129,7 @@ pub const Kernels = struct {
         log.info("[dsv41_tp] rounds of up to {d} requests and {d} rows; matrix-unit experts {s}, Engram {s}, projections {s}, int8 head {s}, wide mix {s}, draft activation {s}, Markov chain {s}\n", .{
             k.group_slots, k.round_rows, onOff(k.moe_nax != null), onOff(k.engram_wide), onOff(k.wide_proj != null), onOff(k.int8_head != null), onOff(k.wide_hc), onOff(k.draft_act != null), onOff(k.markov != null),
         });
-        if (m.dec.attn != null) k.users = try dkern.attn.buildUsers();
+        k.users = try dkern.attn.buildUsers();
         k.twin = try dkern.qmv_twin.Twin.build();
         const on = try twinAgrees(gpa, m, &k.twin.?);
         if (!on) {
@@ -616,8 +617,6 @@ const max_projection_runs = (verify_rows + dkern.max_rows - 1) / dkern.max_rows;
 
 /// The fused projections of a solo verify or a small draft group, in near-equal launches of at most `dkern.max_rows` rows.
 pub fn fusedProjections(sc: *Scope, m: *Model, ly: *const dsv41.Layer, at: []const usize, x: A, pre: A, sa: *Split, out: []dsv41.FusedRows) !?[]const dsv41.FusedRows {
-    const kp = &(m.dec.in_proj orelse return null);
-    const kq = m.dec.wq_b orelse return null;
     var sas: [max_projection_runs]Split = undefined;
     var ins: [max_projection_runs]dkern.in_proj.Out = undefined;
     var i: usize = 0;
@@ -626,8 +625,8 @@ pub fn fusedProjections(sc: *Scope, m: *Model, ly: *const dsv41.Layer, at: []con
         const pos = try positions(sc, at[lo..hi]);
         const xr = if (at.len <= dkern.max_rows) x else try sc.slice(x, 0, lo, hi);
         const pr = if (at.len <= dkern.max_rows) pre else try sc.slice(pre, 0, lo, hi);
-        const a = try dkern.in_proj.run(sc, kp, m, ly, xr, pr) orelse return null;
-        const w = try dkern.wq_b.run(sc, m, kq, ly, a.qa, a.kv, a.z, pos) orelse return null;
+        const a = try dkern.in_proj.run(sc, &m.dec.in_proj, m, ly, xr, pr) orelse return null;
+        const w = try dkern.wq_b.run(sc, m, m.dec.wq_b, ly, a.qa, a.kv, a.z, pos) orelse return null;
         ins[i] = a;
         sas[i] = w.sa;
         out[i] = .{ .q = w.q, .kv = w.kv_row, .comp = a.comp, .iw = a.iw, .iq = w.q_idx };
@@ -665,7 +664,7 @@ fn fusedAttention(sc: *Scope, m: *Model, b: *Step, li: usize, x: A, sa: *Split) 
         joined = try projectBlock(sc, m, li, b.at, q, rows[0..N], grouped);
     }
     const first = b.states[0];
-    const fresh = if (solo) |run_rows| try dsv41.writeWindow(sc, m, &first.layers[li], run_rows.kv, b.at[0]) else null;
+    const fresh = if (solo) |run_rows| try dsv41.writeWindow(sc, &first.layers[li], run_rows.kv, b.at[0]) else null;
     var pooled = if (solo) |run_rows| (if (run_rows.comp) |comp| try dsv41.poolVerify(sc, m, first, li, comp) else false) else false;
     // A solo verify in several launches still moves its state once. Row by row, each append copied the request's whole
     // key and row caches, since the picks of the row before it still read them.
@@ -719,7 +718,6 @@ fn writeWindow(sc: *Scope, win: *dsv41.Ring, p0: usize, rows: []const dsv41.Fuse
 /// A query's split boundaries depend on its pick width. Never pad to join unequal widths.
 /// At equal widths each query keeps its picks, and the last cache contains every earlier prefix.
 fn soloOut(sc: *Scope, m: *const Model, b: *const Step, li: usize, q: A, fresh: ?dkern.attn.Fresh, reads: []const dsv41.FusedReads) !?A {
-    const ka = m.dec.attn orelse return null;
     const ly = &m.layers[li];
     if (m.batch.wo_a == null or !isMxfp8(&ly.wo_a)) return null;
     const last = reads[reads.len - 1];
@@ -731,17 +729,17 @@ fn soloOut(sc: *Scope, m: *const Model, b: *const Step, li: usize, q: A, fresh: 
     }
     const ids = if (width > 0) try sc.concat(picks[0..reads.len], 0) else none;
     const win = b.states[0].layers[li].win;
-    const p = try dsv41.tailPartials(sc, m, ka, q, win, fresh, last.comp, ids, b.at[0], dsv41.attnScale(m)) orelse return null;
+    const p = try dsv41.tailPartials(sc, m, q, win, fresh, last.comp, ids, b.at[0], dsv41.attnScale(m)) orelse return null;
     // From four rows the consecutive kernel rounds the merged heads to BF16 before the
     // matrix unit projection. Its positions start at b.at[0].
-    if (reads.len >= 4) if (m.dec.wo_a) |kw| {
-        if (try dkern.wo_a.apply(sc, m, ly, kw, ly.rope(m).inv, try positions(sc, b.at), p.acc, p.m, p.l)) |oa| {
+    if (reads.len >= 4) {
+        if (try dkern.wo_a.apply(sc, m, ly, m.dec.wo_a, ly.rope(m).inv, try positions(sc, b.at), p.acc, p.m, p.l)) |oa| {
             if (reads.len == wob.rows) if (m.batch.solo_wo_b) |k| {
                 if (try k.apply(sc, &ly.wo_b, oa)) |out| return out;
             };
             return try ly.wo_b.apply(sc, oa);
         }
-    };
+    }
     return fusedOutput(sc, m, ly, b.at, &.{p});
 }
 
@@ -752,7 +750,6 @@ fn pickWidth(rd: dsv41.FusedReads) usize {
 /// Group only adjacent rows of the same pick width. A transition from no picks to
 /// compressed keys may occur in the middle of a slot.
 fn attentionParts(sc: *Scope, m: *Model, b: *const Step, li: usize, rows: []const dsv41.FusedRows, reads: []const dsv41.FusedReads, qblock: ?A, parts: []dkern.attn.Partials) !?[]const dkern.attn.Partials {
-    const ka = m.dec.attn orelse return null;
     const scale = dsv41.attnScale(m);
     var lo: usize = 0;
     var n: usize = 0;
@@ -788,7 +785,7 @@ fn attentionParts(sc: *Scope, m: *Model, b: *const Step, li: usize, rows: []cons
             }
         };
         const rd = reads[lo];
-        parts[n] = try dsv41.tailPartials(sc, m, ka, try queryRow(sc, rows[lo], qblock, lo), b.states[lo].layers[li].win, rd.fresh, rd.comp, rd.topk, b.at[lo], scale) orelse return null;
+        parts[n] = try dsv41.tailPartials(sc, m, try queryRow(sc, rows[lo], qblock, lo), b.states[lo].layers[li].win, rd.fresh, rd.comp, rd.topk, b.at[lo], scale) orelse return null;
         lo += 1;
     }
     return parts[0..n];
@@ -974,11 +971,10 @@ fn wideRoutes(sc: *Scope, m: *const Model, ly: *const dsv41.Layer, h: A, rule: ?
 /// narrow or too wide for the matrix-unit launches, or they are not there.
 pub fn draftExperts(sc: *Scope, m: *const Model, ly: *const dsv41.Layer, h: A) !?A {
     const N = dim(h, 0);
-    const kf = m.dec.moe_fp4 orelse return null;
     const nax = m.batch.moe_nax orelse return null;
     if (!dkern.moe_nax.servesDraft(N)) return null;
     const r = try wideRoutes(sc, m, ly, h, if (m.batch.votes.best > 0) m.batch.votes.rule(N) else null, true);
-    return dkern.moe_nax.fused(sc, m, kf, nax, ly, h, r.idx, r.wts, &m.tp_units[N - 1]);
+    return dkern.moe_nax.fused(sc, m, m.dec.moe_fp4, nax, ly, h, r.idx, r.wts, &m.tp_units[N - 1]);
 }
 
 pub fn ffnIn(sc: *Scope, m: *const Model, li: usize, x: A, ao: A, sa: *const Split) ![7]A {
@@ -1180,7 +1176,6 @@ test "dsv41_tp batch: CPU fallback runs ffn_pre once per cut up to a full verify
     var sc = Scope.init(std.testing.allocator, s);
     defer sc.deinit();
     var m: Model = undefined;
-    m.dec = .{};
     var layers: [1]dsv41.Layer = undefined;
     var regions = [_]@TypeOf(m.regions[0]){.{ .m = &m, .li = 0 }};
     m.layers = &layers;

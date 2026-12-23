@@ -5,10 +5,9 @@
 //! its large-K NAX split (matmul.cpp `steel_gemm_splitk_axpby_nax`, MLX 0.32.3): K cut in partitions, each through
 //! gemm_loop into its own f32 tile, then summed from 0 in partition order (`gemm_splitk_accum`).
 //! kernels/comp_split_nt.metal runs every span's tiles in one launch, each threadgroup its tile's partitions in turn
-//! with the same sum, reading the bf16 rows and weights as stored: widened to f32 as they load (`.f32`, the chain's
-//! values) or straight into the unit (`.mem16`: gate_gemm_loop.metal's 16-bit memory-fed calls, whose words are the
-//! f32 calls'). A row's words depend on the partition size alone (not the tile, not the rows beside it), which
-//! `partSize` takes from MLX's dispatch.
+//! with the same sum, feeding the bf16 rows and weights to the unit as stored (gate_gemm_loop.metal's 16-bit memory-fed
+//! calls, whose words are the f32 calls'). A row's words depend on the partition size alone (not the tile, not the rows
+//! beside it), which `partSize` takes from MLX's dispatch.
 //! copied_from: mlx-serve src/plugins/deepseek_v41/prompt/comp_split.zig at 60ae12c3 (trimmed).
 
 const std = @import("std");
@@ -20,11 +19,10 @@ const A = mlx.mlx_array;
 
 pub const body: [:0]const u8 = ggemm.sentinel(kernelSource("plugins/deepseek_v41/kernels/comp_split_nt.metal") ++ "\n#undef kernel\n");
 
-pub const Kind = enum { f32, mem16 };
-var kernels: [2]?mlx.mlx_fast_metal_kernel = @splat(null);
+var cached: ?mlx.mlx_fast_metal_kernel = null;
 
 /// The first launch logs once (the engagement line).
-pub var engaged: bool = false;
+var engaged = false;
 
 /// MLX's K partition for its f32 NAX matmul of m x n x k (`steel_gemm_splitk_axpby_nax`, `ultra`: a GPU whose
 /// architecture ends in `d`); null where MLX takes another kernel (`mlxRegular`). Its thin kernel never takes an f32
@@ -43,20 +41,17 @@ pub fn partSize(ultra: bool, m: u32, n: u32, k: u32) ?u32 {
     return part;
 }
 
-fn kernel(kind: Kind) !mlx.mlx_fast_metal_kernel {
-    const slot = &kernels[@backingInt(kind)];
-    if (slot.*) |k| return k;
+fn kernel() !mlx.mlx_fast_metal_kernel {
+    if (cached) |k| return k;
     const ins = [_][*:0]const u8{ "a", "b" };
     const outs = [_][*:0]const u8{"y"};
     const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
     defer _ = mlx.mlx_vector_string_free(iv);
     const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
     defer _ = mlx.mlx_vector_string_free(ov);
-    const name: [*:0]const u8 = if (kind == .f32) "dsv41tp_comp_split" else "dsv41tp_comp16_split";
-    const hdr: [*:0]const u8 = if (kind == .f32) ggemm.header.ptr else ggemm.gate16_header.ptr;
-    const k = mlx.mlx_fast_metal_kernel_new(name, iv, ov, body.ptr, hdr, true, false);
+    const k = mlx.mlx_fast_metal_kernel_new("dsv41tp_comp16_split", iv, ov, body.ptr, ggemm.gate16_header.ptr, true, false);
     if (k.ctx == null) return error.CompSplitKernel;
-    slot.* = k;
+    cached = k;
     return k;
 }
 
@@ -69,7 +64,7 @@ pub fn shapeServes(x: A, w: A) bool {
 }
 
 /// y [M, N] f32 = x by w, K in partitions of `part` summed in order (lazy, the caller owns it). `shapeServes` first.
-pub fn launch(s: mlx.mlx_stream, x: A, w: A, kind: Kind, part: u32) !A {
+pub fn launch(s: mlx.mlx_stream, x: A, w: A, part: u32) !A {
     const t = ggemm.tile;
     const m: u32 = @intCast(mlx.getShape(x)[0]);
     const n: u32 = @intCast(mlx.getShape(w)[0]);
@@ -94,7 +89,7 @@ pub fn launch(s: mlx.mlx_stream, x: A, w: A, kind: Kind, part: u32) !A {
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, try kernel(kind), iv, cfg, s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, try kernel(), iv, cfg, s));
     var y = mlx.mlx_array_new();
     mlx.check(mlx.mlx_vector_array_get(&y, ov, 0)) catch |e| {
         _ = mlx.mlx_array_free(y);
@@ -102,7 +97,7 @@ pub fn launch(s: mlx.mlx_stream, x: A, w: A, kind: Kind, part: u32) !A {
     };
     if (!engaged) {
         engaged = true;
-        @import("mlx_serve").log.info("[dsv41] compressor spans in one launch ({s}, K partitions of {d}, dsv41-comp-mem16)\n", .{ @tagName(kind), part });
+        @import("mlx_serve").log.info("[dsv41] compressor spans in one launch (K partitions of {d})\n", .{part});
     }
     return y;
 }

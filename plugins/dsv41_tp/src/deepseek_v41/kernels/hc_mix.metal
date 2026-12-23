@@ -1,32 +1,28 @@
 //! copied_from: mlx-serve src/plugins/deepseek_v41/kernels/hc_mix.metal at 60ae12c3 (trimmed).
-// WG threads a threadgroup run the reduction TG threads would: TG / WG passes, each over the lane subsets of WG of the
-// TG threads, so every partial and the final sum keep their order and the words do not depend on WG (WG == TG: one
-// pass). Fewer threads a group let more row groups run at once on a wide prompt.
+// R stream rows by M mixes a threadgroup: thread tid adds the terms k = tid + c TG in c order, one simd sum, then the
+// simdgroups in order.
 const int m0 = threadgroup_position_in_grid.x * M, l0 = threadgroup_position_in_grid.y * R;
 const uint tid = thread_index_in_threadgroup, lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
 const int N = fn_shape[1], MIX = fn_shape[0], L = x_shape[0];
 threadgroup float t_d[R][M][TG / 32], t_s[R][TG / 32];
-#pragma clang loop unroll(disable)
-for (uint start = 0; start < TG; start += WG) {
-  float d[R][M], ss[R];
-  for (int r = 0; r < R; ++r) { ss[r] = 0.0f; for (int j = 0; j < M; ++j) d[r][j] = 0.0f; }
-  for (int k = start + tid; k < N; k += TG) {
-    float fv[M];
-    #pragma clang loop unroll(full)
-    for (int j = 0; j < M; ++j) fv[j] = fn[size_t(m0 + j) * N + k];
-    #pragma clang loop unroll(full)
-    for (int r = 0; r < R; ++r) {
-      const float v = l0 + r < L ? float(x[size_t(l0 + r) * N + k]) : 0.0f;
-      #pragma clang loop unroll(full)
-      for (int j = 0; j < M; ++j) d[r][j] += v * fv[j];
-      ss[r] += v * v;
-    }
-  }
+float d[R][M], ss[R];
+for (int r = 0; r < R; ++r) { ss[r] = 0.0f; for (int j = 0; j < M; ++j) d[r][j] = 0.0f; }
+for (int k = tid; k < N; k += TG) {
+  float fv[M];
+  #pragma clang loop unroll(full)
+  for (int j = 0; j < M; ++j) fv[j] = fn[size_t(m0 + j) * N + k];
+  #pragma clang loop unroll(full)
   for (int r = 0; r < R; ++r) {
-    for (int j = 0; j < M; ++j) { const float v = metal::simd_sum(d[r][j]); if (lane == 0) t_d[r][j][start / 32 + sg] = v; }
-    const float v = metal::simd_sum(ss[r]);
-    if (lane == 0) t_s[r][start / 32 + sg] = v;
+    const float v = l0 + r < L ? float(x[size_t(l0 + r) * N + k]) : 0.0f;
+    #pragma clang loop unroll(full)
+    for (int j = 0; j < M; ++j) d[r][j] += v * fv[j];
+    ss[r] += v * v;
   }
+}
+for (int r = 0; r < R; ++r) {
+  for (int j = 0; j < M; ++j) { const float v = metal::simd_sum(d[r][j]); if (lane == 0) t_d[r][j][sg] = v; }
+  const float v = metal::simd_sum(ss[r]);
+  if (lane == 0) t_s[r][sg] = v;
 }
 threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 if (tid < R * M) {

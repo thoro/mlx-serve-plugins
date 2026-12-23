@@ -21,12 +21,15 @@ pub const Tile = dense.Tile;
 /// The widening launch's tile.
 pub const tile: Tile = .{ .bm = 64, .bn = 128, .bk = 256, .wm = 2, .wn = 4, .swz = 1 };
 
-pub var engaged = std.EnumSet(dense.Variant).empty;
-
-pub fn note(v: dense.Variant, m: usize, n: usize, k: usize) void {
-    if (engaged.contains(v)) return;
-    engaged.insert(v);
-    @import("mlx_serve").log.info("[dsv41] {s} engaged for M={d} N={d} K={d}\n", .{ @tagName(v), m, n, k });
+/// Logs a schedule's first launch.
+pub fn note(comptime name: []const u8, m: usize, n: usize, k: usize) void {
+    const once = struct {
+        const of = name;
+        var logged = false;
+    };
+    if (once.logged) return;
+    once.logged = true;
+    @import("mlx_serve").log.info("[dsv41] {s} engaged for M={d} N={d} K={d}\n", .{ once.of, m, n, k });
 }
 
 /// Exact by construction: each simdgroup's tile whole 16-row fragments and N pairs (SN a multiple of 32: the MMA's
@@ -40,9 +43,7 @@ pub fn admitted(t: Tile) bool {
 
 comptime {
     if (!admitted(tile)) @compileError("invalid router tile");
-    for (std.enums.values(dense.Variant)) |v| if (v.tile()) |t| {
-        if (!admitted(t) or t.bm / t.wm != 32 or t.bn / t.wn != 32) @compileError("invalid dense SIMD tile");
-    };
+    if (!admitted(dense.wq_b) or dense.wq_b.bm / dense.wq_b.wm != 32 or dense.wq_b.bn / dense.wq_b.wn != 32) @compileError("invalid wq_b tile");
 }
 
 pub const mlxRegular = dense.mlxRegular;
@@ -144,9 +145,9 @@ fn shapeOf(a: A, b: A) ?[3]u32 {
     return .{ @intCast(as_[0]), @intCast(bs[0]), @intCast(as_[1]) };
 }
 
-/// Regular NAX NT matmul. Each SIMD group accumulates its 32-by-32 tile in f32 and stores it in the MMA dtype.
-pub fn launch(s: mlx.mlx_stream, a: A, b: A, mma: mlx.mlx_dtype, t: Tile, mnk: [3]u32) !A {
-    return launchWith(s, try kernel(if (mma == .bfloat16) .dense else .gate), &.{ a, b }, mma, t, mnk, null);
+/// `a` [M, K] by `b` [N, K], both bf16, as MLX's regular NAX GEMM. Each simdgroup accumulates its 32 x 32 tile in f32.
+pub fn launch(s: mlx.mlx_stream, a: A, b: A, t: Tile, mnk: [3]u32) !A {
+    return launchWith(s, try kernel(.dense), &.{ a, b }, .bfloat16, t, mnk, null);
 }
 
 /// The bf16 launch of `a` [M, K] by `b` [N, K] whose store then adds, to each output,

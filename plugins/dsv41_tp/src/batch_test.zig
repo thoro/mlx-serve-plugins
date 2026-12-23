@@ -324,7 +324,7 @@ pub fn Rig(comptime P: type) type {
                     for (vals) |*v| v.* = 2 * rnd.random().float(f32) - 1;
                     const acc = try sc.keep(mlx.mlx_array_new_data(vals.ptr, &[_]c_int{ 1, @intCast(h), 1, @intCast(mdl.cfg.head_dim) }, 4, .float32));
                     const one = try sc.ones(&.{ 1, @intCast(h), 1 }, .float32);
-                    y.* = try wo_a.apply(&sc, mdl, ly, mdl.dec.wo_a.?, dsv41.ropeFor(mdl, 0).inv, try sc.ints(&.{ @intCast(i), 1, 0, 8, 24, 0 }, &.{6}), acc, one, one) orelse return;
+                    y.* = try wo_a.apply(&sc, mdl, ly, mdl.dec.wo_a, dsv41.ropeFor(mdl, 0).inv, try sc.ints(&.{ @intCast(i), 1, 0, 8, 24, 0 }, &.{6}), acc, one, one) orelse return;
                     if (alone) try dsv41.evalAll(ys[i .. i + 1]);
                 }
                 try dsv41.evalAll(ys);
@@ -410,7 +410,6 @@ test "dsv41_tp batch: packed query, window and output projections keep their row
     m.act = .bfloat16;
     m.cfg.head_dim = 32;
     m.cfg.rms_norm_eps = 0;
-    m.dense_t = @import("deepseek_v41/prompt/dense_tiles.zig").off;
     var layers: [1]dsv41.Layer = undefined;
     m.layers = &layers;
     var regions = [_]@TypeOf(m.regions[0]){.{ .m = &m, .li = 0 }};
@@ -516,8 +515,8 @@ const projected = [_][]const u8{ "h", "qa", "kv", "iw", "comp", "z", "q", "q_idx
 fn projectionOutputs(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, x: A, pre: A, pos: A) ![projected.len]A {
     const dkern = @import("deepseek_v41/decode/decode.zig");
     const ly = &m.layers[1]; // ratio two, including the indexer and f32 compressor.
-    const a = try dkern.in_proj.run(sc, &m.dec.in_proj.?, m, ly, x, pre) orelse return error.DeclinedInput;
-    const w = try dkern.wq_b.run(sc, m, m.dec.wq_b.?, ly, a.qa, a.kv, a.z, pos) orelse return error.DeclinedQuery;
+    const a = try dkern.in_proj.run(sc, &m.dec.in_proj, m, ly, x, pre) orelse return error.DeclinedInput;
+    const w = try dkern.wq_b.run(sc, m, m.dec.wq_b, ly, a.qa, a.kv, a.z, pos) orelse return error.DeclinedQuery;
     return .{ a.h, a.qa, a.kv, a.iw.?, a.comp.?, a.z, w.q, w.q_idx.?, w.kv_row, w.sa.pre, w.sa.post, w.sa.comb };
 }
 
@@ -658,7 +657,7 @@ fn checkAttentionUsers(m: *const dsv41.Dsv41Model) !void {
         try dsv41.evalAll(&.{ got.acc, got.m, got.l });
         var row: usize = 0;
         for (users) |u| for (u.reads, 0..) |rd, r| {
-            const lone = try attn.partials(&sc, m.dec.attn.?, m, try sc.slice(q, 0, row, row + 1), u.win, rd.comp, rd.topk, u.p0 + r, scale) orelse return error.AttentionDeclined;
+            const lone = try attn.partials(&sc, m.dec.attn, m, try sc.slice(q, 0, row, row + 1), u.win, rd.comp, rd.topk, u.p0 + r, scale) orelse return error.AttentionDeclined;
             try dsv41.evalAll(&.{ lone.acc, lone.m, lone.l });
             inline for (.{ "acc", "m", "l" }) |f| try expectRow(f, @field(got, f), total, row, @field(lone, f));
             row += 1;
@@ -684,7 +683,7 @@ fn checkWoA(m: *const dsv41.Dsv41Model) !void {
             .splits = 3,
         };
         const meta = try sc.ints(&.{ @intCast(pos.*), 1, 0, 8, 24, 0 }, &.{6});
-        y.* = try wo_a.apply(&sc, m, &m.layers[0], m.dec.wo_a.?, inv, meta, p.acc, p.m, p.l) orelse return error.LoneWoADeclined;
+        y.* = try wo_a.apply(&sc, m, &m.layers[0], m.dec.wo_a, inv, meta, p.acc, p.m, p.l) orelse return error.LoneWoADeclined;
         try dsv41.evalAll(lone[i .. i + 1]);
     }
     // Include odd runs past three, where the vector loop takes a final unpaired row.

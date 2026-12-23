@@ -19,16 +19,11 @@ pub const Error = error{
     AttnCorePvStatement,
 };
 
-/// A gather launch's grid and threadgroup. `grid`: the stock launch's threads (x, rows), at (128, 1, 1); `three_d`: MLX's
-/// NAX GEMMs' shape, (32, 1, 4) over (x / 4, rows, 4), the same threadgroups.
 pub const Launch = struct { grid: [3]c_int, tg: [3]c_int };
-pub fn launch(grid: [2]c_int, three_d: bool) Launch {
-    if (!three_d) return .{ .grid = .{ grid[0], grid[1], 1 }, .tg = .{ 128, 1, 1 } };
-    return .{ .grid = .{ @divExact(grid[0], 4), grid[1], 4 }, .tg = .{ 32, 1, 4 } };
-}
-/// The 3D launch at `sgs` simdgroups a threadgroup: (32, 1, sgs) over `tgs` threadgroups a row.
-pub fn launchSgs(tgs: c_int, rows: c_int, sgs: c_int) Launch {
-    return .{ .grid = .{ 32 * tgs, rows, sgs }, .tg = .{ 32, 1, sgs } };
+
+/// `tgs` threadgroups a row of four simdgroups each, one behind the other in z.
+pub fn launchTgs(tgs: usize, rows: usize) Launch {
+    return .{ .grid = .{ @intCast(32 * tgs), @intCast(rows), 4 }, .tg = .{ 32, 1, 4 } };
 }
 
 /// One statement `derivePv64` replaces and its DT-64 form.
@@ -62,7 +57,7 @@ pub fn derivePv64(a: std.mem.Allocator, stock: []const u8) (Error || error{OutOf
 /// (the keys, or the keys as values) straight from the rows they lie in, and the unit reads the left operand (the
 /// queries, the probabilities) itself; the op is 32 x 32 x 32. Each output word is attn_qk_t's / attn_pv's
 /// contraction: the same operands in the same order along the contracted axis into one f32 accumulator, then (pv) the
-/// stock epilogue. A threadgroup is four simdgroups over 128 keys (scores) or 128 columns (heads): `launchSgs` at 4.
+/// stock epilogue. A threadgroup is four simdgroups over 128 keys (scores) or 128 columns (heads).
 pub const frag_heads = 32;
 pub const frag_tile = 128;
 pub const qk_frag_source = kernelSource("plugins/deepseek_v41/kernels/attn_qk_frag.metal");
@@ -70,9 +65,10 @@ pub const pv_frag_source = kernelSource("plugins/deepseek_v41/kernels/attn_pv_fr
 pub const qk_frag4_source = "#define DSV41_FRAG4 1\n" ++ qk_frag_source;
 pub const pv_frag4_source = "#define DSV41_FRAG4 1\n" ++ pv_frag_source;
 
-/// The grouped store rotates full groups of four adjacent channels.
-pub fn frag4Shape(d: usize, groups: usize, rope: usize) bool {
-    return d == 512 and groups == 4 and rope <= d and rope % 4 == 0;
+/// Whether a span of `heads` heads of `d` channels over `keys` keys takes them. The grouped store rotates full groups of
+/// four adjacent channels.
+pub fn fragServes(heads: usize, d: usize, keys: usize, groups: usize, rope: usize) bool {
+    return heads == frag_heads and keys % frag_tile == 0 and d == 512 and groups == 4 and rope <= d and rope % 4 == 0;
 }
 
 /// `stock` with every statement of `subs` replaced (the caller frees it). A statement missing, or there more than
@@ -130,9 +126,11 @@ test "attn_core pv64: the stock text at DT 64, every other statement unchanged" 
     try testing.expectError(error.AttnCorePvStatement, derivePv64(testing.allocator, t));
 }
 
-test "attn_core frag4: only the 512-channel shape with complete groups of four uses vector stores" {
-    try testing.expect(frag4Shape(512, 4, 64));
-    try testing.expect(!frag4Shape(256, 4, 64));
-    try testing.expect(!frag4Shape(512, 8, 64));
-    try testing.expect(!frag4Shape(512, 4, 62));
+test "attn_core frag4: only a 32-head rank's 512-channel shape with complete groups of four takes the fragment kernels" {
+    try testing.expect(fragServes(32, 512, 1024, 4, 64));
+    try testing.expect(!fragServes(64, 512, 1024, 4, 64));
+    try testing.expect(!fragServes(32, 256, 1024, 4, 64));
+    try testing.expect(!fragServes(32, 512, 1024 + 64, 4, 64));
+    try testing.expect(!fragServes(32, 512, 1024, 8, 64));
+    try testing.expect(!fragServes(32, 512, 1024, 4, 62));
 }

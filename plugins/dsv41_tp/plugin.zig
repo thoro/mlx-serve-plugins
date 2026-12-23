@@ -1275,7 +1275,6 @@ test {
     _ = @import("src/deepseek_v41/prompt/seq_split.zig");
     _ = @import("src/deepseek_v41/prompt/chunk_plan.zig");
     _ = @import("src/wide_tail.zig");
-    _ = @import("src/deepseek_v41/prompt/hc_tiles.zig");
     _ = @import("src/deepseek_v41/prompt/dense_tiles.zig");
     _ = @import("src/deepseek_v41/prompt/woa_bands.zig");
 }
