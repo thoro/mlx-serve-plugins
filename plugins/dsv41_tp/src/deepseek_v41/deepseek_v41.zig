@@ -3432,8 +3432,9 @@ const IdxPlan = struct {
     }
 };
 
-/// The plan for layer `li` over `sp`, or null where the layer does not score every key (a replay, the candidate source and the layers after it). A chunk decides once, at its first call: its halves share
-/// the choice, and it reads only counts an earlier chunk's evaluation made.
+/// The plan for layer `li` over `sp`, or null where the layer does not score every key (a replay, the candidate source
+/// and the layers after it). A chunk decides once, at its first call: its halves share the choice, and it reads only
+/// counts an earlier chunk's evaluation made.
 fn idxPlan(sc: *Scope, m: *const Dsv41Model, st: *State, li: usize, sp: *const Spans) !?IdxPlan {
     const src = m.cfg.dsv41_candidate_source;
     if (sp.floor != null or m.layers[li].idx == null or m.ratio(li) == 0) return null;
