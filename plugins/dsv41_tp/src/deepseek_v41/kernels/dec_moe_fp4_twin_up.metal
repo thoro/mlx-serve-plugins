@@ -1,14 +1,12 @@
-//! copied_from: mlx-serve src/plugins/deepseek_v41/kernels/dec_moe_fp4_twin_up.metal at 60ae12c3.
+//! copied_from: mlx-serve src/plugins/deepseek_v41/kernels/dec_moe_fp4_twin_up.metal at 60ae12c3 (trimmed).
 // dec_moe_fp4_twin_up: `dec_moe_fp4_up` over up to 64 rows, expert-major. Item u * (N / CS) + column block: u < SG the
-// shared expert (SPLIT: a pass of RG rows an item, else one item over every row), then the plan's entries over their
-// slots. The grid's simdgroups take the items in turn; a pass decodes CS columns' codes once for up to RG rows.
-// PE: how a routed pass closes its outputs (`moe_fp4.Tune.close`).
+// shared expert over SRG rows, then the plan's entries over their slots, RG a pass. The grid's simdgroups take the items
+// in turn; a pass decodes CS columns' codes once for all its rows.
 const uint lane = thread_index_in_simdgroup;
 const uint R = x_shape[0];
 const uint S = R * TOPK;
 const uint V = plan[0];
-// SHARED 0 (a bench's probe): the shared expert's slot is left unwritten. SRG: rows a shared pass (RG a routed one).
-const uint SG = !SHARED ? 0 : SPLIT ? (R + SRG - 1) / SRG : 1;
+const uint SG = (R + SRG - 1) / SRG;
 const float l = lim[0];
 constexpr uint CB = uint(N) / uint(CS);
 const uint sgs = threadgroups_per_grid.x * simdgroups_per_threadgroup;
@@ -16,8 +14,8 @@ for (uint item = threadgroup_position_in_grid.x * simdgroups_per_threadgroup + s
   const uint u = item / CB;
   const uint n0 = (item % CB) * uint(CS);
   if (u < SG) {
-    const uint r1 = SPLIT ? min(R, (u + 1) * SRG) : R;
-    for (uint r0 = u * SRG; r0 < r1; r0 += SRG) dec_twin_up_shared_m<SRG, CS, K, N, TOPK, T>(sw, sscales, n0, x, r0, l, out, lane, min(r1 - r0, uint(SRG)));
+    const uint r0 = u * SRG;
+    dec_twin_up_shared_m<SRG, CS, K, N, TOPK, T>(sw, sscales, n0, x, r0, l, out, lane, min(R - r0, uint(SRG)));
     continue;
   }
   const uint s0 = plan[1 + u - SG], s1 = plan[2 + u - SG];
@@ -30,6 +28,6 @@ for (uint item = threadgroup_position_in_grid.x * simdgroups_per_threadgroup + s
       sl[i] = plan[2 + S + s + min(i, m - 1)];
       wt[i] = wts[sl[i]];
     }
-    dec_twin_up_slots_m<RG, CS, K, N, TOPK, PAIR, T>(w, scales, row, x, sl, wt, l, n0, out, lane, m, PE != 0);
+    dec_twin_up_slots_m<RG, CS, K, N, TOPK, T>(w, scales, row, x, sl, wt, l, n0, out, lane, m);
   }
 }

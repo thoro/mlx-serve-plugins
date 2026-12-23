@@ -13,7 +13,6 @@ const decode = @import("decode.zig");
 const v41 = @import("../deepseek_v41.zig");
 
 const A = mlx.mlx_array;
-const none: A = .{ .ctx = null };
 
 const MAIN_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_in_proj.metal");
 const STAGE_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_in_proj_stage.metal");

@@ -1,9 +1,7 @@
-//! DeepSeek-V4.1's decode kernels, one file a kernel: a layer's rows (up to
-//! `max_rows`) in about ten dependent launches.
+//! DeepSeek-V4.1's decode kernels, one file a kernel.
 //! copied_from: mlx-serve src/plugins/deepseek_v41/decode/decode.zig at 60ae12c3 (trimmed).
 
 const std = @import("std");
-const mlx = @import("mlx_serve").mlx;
 
 pub const in_proj = @import("in_proj.zig");
 pub const wq_b = @import("wq_b.zig");
@@ -17,14 +15,11 @@ pub const moe_nax = @import("moe_nax.zig");
 pub const wide_proj = @import("wide_proj.zig");
 pub const int8_head = @import("int8_head.zig");
 
-const A = mlx.mlx_array;
-
 /// Maximum rows in a solo decode launch or a group projection tile.
 pub const max_rows = 6;
 
-/// Only the input and query projections tile their row dimension inside the grid.
-/// Keep the old grid for one tile. For several, consecutive X groups walk the same
-/// weights over different rows, with the original weight group on Y.
+/// The grid of the input and the query projection. Up to `max_rows` rows are one tile, the weight's groups along x. More
+/// rows are tiles along x, each walking the same weights over its own rows, with the weight's groups along y.
 pub const Projection = struct {
     rows: usize,
     tiled: bool,

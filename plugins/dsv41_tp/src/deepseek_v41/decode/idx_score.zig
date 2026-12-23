@@ -4,7 +4,6 @@
 
 const std = @import("std");
 const mlx = @import("mlx_serve").mlx;
-const nax = @import("mlx_serve").mlx_device;
 const kernelSource = @import("../../kernel_text.zig").source;
 const dsv41 = @import("../deepseek_v41.zig");
 const decode = @import("decode.zig");

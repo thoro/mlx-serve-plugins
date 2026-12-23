@@ -1,4 +1,4 @@
-//! copied_from: mlx-serve src/plugins/deepseek_v41/kernels/kv_row.metal at 60ae12c3 (imports rewired to the plugin kit).
+//! copied_from: mlx-serve src/plugins/deepseek_v41/kernels/kv_row.metal at 60ae12c3 (trimmed).
 const int l = threadgroup_position_in_grid.y, d = thread_position_in_threadgroup.x;
 const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
 const int D = x_shape[1];
@@ -24,8 +24,6 @@ if (d >= head) {
   const float cs = metal::fast::cos(theta), sn = metal::fast::sin(theta);
   r = float(T((d - head) % 2 == 0 ? x1 * cs - x2 * sn : x1 * sn + x2 * cs));
 }
-if (QAT) {
-  const float scale = dsv41_pow2ceil(metal::max(metal::simd_max(metal::abs(r)), 1e-4f) * (1.0f / 448.0f));
-  r = dsv41_fp8_roundtrip(metal::clamp(r / scale, -448.0f, 448.0f)) * scale;
-}
+const float scale = dsv41_pow2ceil(metal::max(metal::simd_max(metal::abs(r)), 1e-4f) * (1.0f / 448.0f));
+r = dsv41_fp8_roundtrip(metal::clamp(r / scale, -448.0f, 448.0f)) * scale;
 out[o] = T(r);

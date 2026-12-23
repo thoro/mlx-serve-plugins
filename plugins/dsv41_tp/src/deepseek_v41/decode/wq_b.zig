@@ -9,7 +9,6 @@ const dsv41 = @import("../deepseek_v41.zig");
 const decode = @import("decode.zig");
 
 const A = mlx.mlx_array;
-const none: A = .{ .ctx = null };
 
 pub const SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_wq_b.metal");
 pub const HEADER = dsv41.FP8_HEADER ++ kernelSource("plugins/deepseek_v41/kernels/dec_wq_b_header.metal");

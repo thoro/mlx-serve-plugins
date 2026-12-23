@@ -1,6 +1,5 @@
-//! k5 `attn`: a decode step's sparse attention over the window and the picked
-//! compressed rows, as the split kernel's partials (`dec_attn.metal`, on the tensor units). Whoever merges them is the
-//! consumer (`attn_merge`'s math).
+//! A decode step's sparse attention over the window and the picked compressed rows, as the split kernel's partials
+//! (`dec_attn.metal`, on the tensor units), which the caller merges.
 //! copied_from: mlx-serve src/plugins/deepseek_v41/decode/attn.zig at 60ae12c3 (trimmed).
 
 const std = @import("std");
@@ -12,7 +11,6 @@ const decode = @import("decode.zig");
 
 const A = mlx.mlx_array;
 const Scope = dsv41.Scope;
-const none: A = .{ .ctx = null };
 
 pub const SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_attn.metal");
 pub const HEADER = kernelSource("kernels/common/mpp_tensor_ops.metal");
@@ -20,10 +18,9 @@ pub const INS = [_][*:0]const u8{ "q", "ring", "comp", "topk", "meta", "scal" };
 pub const OUTS = [_][*:0]const u8{ "pacc", "pm", "pl" };
 
 const HD = 512;
-/// The most keys a split holds, the most splits a (row, head group) has, a threadgroup's threads and its bytes.
+/// The most keys a split holds, and the most splits a (row, head group) has.
 const BK = 128;
 pub const MAX_SPLITS = 8;
-const TG = 128;
 /// Simdgroups a threadgroup: four score the keys; the P V dims are dealt over all of them (4: 128 dims each, 16: 32).
 /// The words are the same on either: a dim's sum over the key blocks does not change.
 const psg: c_int = 16;
@@ -79,25 +76,7 @@ pub const Fresh = struct { ring: dsv41.Ring, kv: A };
 pub fn partialsFresh(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, m: *const dsv41.Dsv41Model, q: A, f: Fresh, comp_rows: A, topk: A, p0: usize, scale: f32) !?Partials {
     const ks = mlx.getShape(f.kv);
     if (ks.len != 2 or ks[0] != mlx.getShape(q)[0] or ks[1] != HD or mlx.mlx_array_dtype(f.kv) != .bfloat16) return null;
-    const scal = try sc.keep(mlx.mlx_array_new_data(&[_]f32{scale}, &[_]c_int{1}, 1, .float32));
-    return runFresh(sc, kern, m, q, f.ring, comp_rows, topk, p0, scal, f.kv);
-}
-
-/// `run` for `FRESH_SOURCE`: the same checks and launch with the call's rows as one more input.
-fn runFresh(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, m: *const dsv41.Dsv41Model, q: A, win: dsv41.Ring, comp_rows: A, topk: A, p0: usize, scal: A, kvnew: A) !?Partials {
-    if (!mlx.streamIsGpu(sc.s)) return null;
-    const qs = mlx.getShape(q);
-    if (qs.len != 3 or qs[2] != HD or @mod(qs[1], 16) != 0 or qs[0] < 1 or qs[0] > decode.max_rows) return null;
-    if (mlx.mlx_array_dtype(q) != .bfloat16 or mlx.mlx_array_dtype(win.buf) != .bfloat16 or win.width != HD) return null;
-    const K: c_int = if (comp_rows.ctx != null) dimOf(topk, 1) else 0;
-    const nc: c_int = if (K > 0) dimOf(comp_rows, 0) else 0;
-    if (K > 0 and nc == 0) return null;
-    const S = splitsFor(m.cfg.sliding_window + @as(usize, @intCast(K)), MAX_SPLITS) orelse return null;
-    const meta_v = [_]i32{ @intCast(p0), nc, @intCast(m.cfg.sliding_window), @intCast(win.cap) };
-    const meta = try sc.ints(&meta_v, &.{meta_v.len});
-    const comp = if (K > 0) try sc.astype(comp_rows, .bfloat16) else win.buf;
-    const ids = if (K > 0) try sc.astype(topk, .int32) else meta;
-    return try launch(sc, kern, &.{ q, win.buf, comp, ids, meta, scal, kvnew }, qs[0], qs[1], S, K);
+    return run(sc, kern, m, q, f.ring, comp_rows, topk, p0, scale, f.kv);
 }
 
 /// What `attn_split_epilogue.metal` writes: each split's unnormalised weighted keys `acc` [R, H, splits, 512], its max
@@ -130,33 +109,26 @@ test "attention splits: a cap never leaves a split more keys than it holds" {
 /// ring already holding their keys, the latest KV source's compressed rows and the rows' picks `topk` [R, K] (-1 =
 /// none; absent at ratio 0). Null: the shape, dtype or stream is not one it serves (the caller keeps its chain).
 pub fn partials(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, m: *const dsv41.Dsv41Model, q: A, win: dsv41.Ring, comp_rows: A, topk: A, p0: usize, scale: f32) !?Partials {
-    const scal = try sc.keep(mlx.mlx_array_new_data(&[_]f32{scale}, &[_]c_int{1}, 1, .float32));
-    return run(sc, kern, m, q, win, comp_rows, topk, p0, scal);
+    return run(sc, kern, m, q, win, comp_rows, topk, p0, scale, null);
 }
 
-fn run(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, m: *const dsv41.Dsv41Model, q: A, win: dsv41.Ring, comp_rows: A, topk: A, p0: usize, scal: A) !?Partials {
-    const qs = mlx.getShape(q);
-    if (qs.len != 3 or qs[0] > decode.max_rows) return null;
-    return runRows(sc, kern, m, q, win, comp_rows, topk, p0, scal);
-}
-
-/// `run` at any row count (the kernel has no cap of its own; a state's launch stays under `decode.max_rows`).
-fn runRows(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, m: *const dsv41.Dsv41Model, q: A, win: dsv41.Ring, comp_rows: A, topk: A, p0: usize, scal: A) !?Partials {
+/// `kvnew`: the call's own window rows, which `FRESH_SOURCE` takes as one more input.
+fn run(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, m: *const dsv41.Dsv41Model, q: A, win: dsv41.Ring, comp_rows: A, topk: A, p0: usize, scale: f32, kvnew: ?A) !?Partials {
     if (!mlx.streamIsGpu(sc.s)) return null;
     const qs = mlx.getShape(q);
-    if (qs.len != 3 or qs[2] != HD or @mod(qs[1], 16) != 0 or qs[0] < 1) return null;
+    if (qs.len != 3 or qs[2] != HD or @mod(qs[1], 16) != 0 or qs[0] < 1 or qs[0] > decode.max_rows) return null;
     if (mlx.mlx_array_dtype(q) != .bfloat16 or mlx.mlx_array_dtype(win.buf) != .bfloat16 or win.width != HD) return null;
-    const R = qs[0];
-    const H = qs[1];
     const K: c_int = if (comp_rows.ctx != null) dimOf(topk, 1) else 0;
     const nc: c_int = if (K > 0) dimOf(comp_rows, 0) else 0;
     if (K > 0 and nc == 0) return null;
     const S = splitsFor(m.cfg.sliding_window + @as(usize, @intCast(K)), MAX_SPLITS) orelse return null;
+    const scal = try sc.keep(mlx.mlx_array_new_data(&[_]f32{scale}, &[_]c_int{1}, 1, .float32));
     const meta_v = [_]i32{ @intCast(p0), nc, @intCast(m.cfg.sliding_window), @intCast(win.cap) };
     const meta = try sc.ints(&meta_v, &.{meta_v.len});
     const comp = if (K > 0) try sc.astype(comp_rows, .bfloat16) else win.buf;
     const ids = if (K > 0) try sc.astype(topk, .int32) else meta;
-    return try launch(sc, kern, &.{ q, win.buf, comp, ids, meta, scal }, R, H, S, K);
+    const ins = [_]A{ q, win.buf, comp, ids, meta, scal, kvnew orelse .{ .ctx = null } };
+    return try launch(sc, kern, ins[0..if (kvnew == null) 6 else 7], qs[0], qs[1], S, K);
 }
 
 /// One launch of the split kernel, or of the batch of states' (`USERS_SOURCE`), on `inputs`: `R` rows of `H` heads,
@@ -208,9 +180,9 @@ pub fn servesPicks(k: usize) bool {
     return k == 0 or k >= 8;
 }
 
-/// B3's split kernel over up to eight slots. Its grid covers all rows, with the same split
-/// count and the same sequence of keys in each split as the one-row launch. With `most` under 8 a wide launch, whose rows
-/// keep the GPU busy, cuts its lists into fewer: less FP32 to write and to merge, the sums added in another order.
+/// The split kernel over up to `USERS` slots. Its grid covers all rows, with the split count and the sequence of keys in
+/// each split of the one-row launch. With `most` under 8 a wide launch, whose rows keep the GPU busy, cuts its lists into
+/// fewer: less FP32 to write and to merge, the sums added in another order.
 pub fn usersPartials(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, m: *const dsv41.Dsv41Model, q: A, users: []const User, scale: f32, most: usize) !?Partials {
     if (!mlx.streamIsGpu(sc.s) or !device.naxAvailable() or users.len == 0 or users.len > USERS or users[0].reads.len == 0) return null;
     const qs = mlx.getShape(q);

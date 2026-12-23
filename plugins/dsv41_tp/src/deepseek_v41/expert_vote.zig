@@ -12,7 +12,6 @@ const log = @import("mlx_serve").log;
 const dsv41 = @import("deepseek_v41.zig");
 const testing = std.testing;
 
-const A = mlx.mlx_array;
 const Kernel = mlx.mlx_fast_metal_kernel;
 
 /// `ROUTE_SOURCE` with every expert `picks` does not keep put behind the kept ones. They stay in reach for a row with

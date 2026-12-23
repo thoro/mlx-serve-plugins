@@ -104,7 +104,7 @@ fn kernel(scan: bool) !mlx.mlx_fast_metal_kernel {
 fn mapKernel(paired: bool) !mlx.mlx_fast_metal_kernel {
     const slot = if (paired) &paired_kernel else &mapped_kernel;
     if (slot.*) |v| return v;
-    const names = [_][*:0]const u8{ "x", "w", "scales", "biases", "up_w", "up_scales", "up_biases", "tiles", "tile_count", "params", "sigtab", "rmap", "gsc", "usc", "row_wt" };
+    const names = [_][*:0]const u8{ "x", "w", "scales", "biases", "up_w", "up_scales", "up_biases", "tiles", "tile_count", "params", "sigtab", "rmap", "row_wt" };
     const outs = [_][*:0]const u8{"y"};
     const ins_vec = mlx.mlx_vector_string_new_data(&names, names.len);
     defer _ = mlx.mlx_vector_string_free(ins_vec);
@@ -188,12 +188,7 @@ fn mmConfig(key: MmKey) !mlx.mlx_fast_metal_kernel_config {
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "PAD", key.plan.pad));
     if (key.mapped) {
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "EPI", if (key.paired) 1 + @as(c_int, @intCast(key.limit)) else 0));
-        // No pack this plugin serves has per-expert scales: `gsc` and `usc` stay unread.
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "ESC", 0));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "WEIGHTED", key.paired));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "F32ACT", key.act == .f32));
-        // Both fragments of a simdgroup run whole once each holds a row: the same words.
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "WHOLE", true));
     }
     return cfg;
 }
@@ -236,8 +231,7 @@ fn launchMapped(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_array, sc: 
     const pb = if (pair) |v| v.bi else bi;
     const sigtab = if (pair) |v| v.sigtab else biasArg(.{ .ctx = null }); // unread without a pair
     const row_wt = if (pair) |v| v.row_wt else noWeights();
-    // The unread `gsc` and `usc` bind the sigmoid table, a bf16 array past `constant`'s size.
-    const inputs = [_]mlx.mlx_array{ x, w, sc, biasArg(bi), pw, ps, biasArg(pb), t.tiles, t.count, params, sigtab, row_map, sigtab, sigtab, row_wt };
+    const inputs = [_]mlx.mlx_array{ x, w, sc, biasArg(bi), pw, ps, biasArg(pb), t.tiles, t.count, params, sigtab, row_map, row_wt };
     const cfg = try mmConfig(.{ .rows = m, .n = n, .k = k, .max_tiles = t.max_tiles, .plan = p, .bits = bits, .group = group, .mx = mx, .mapped = true, .paired = pair != null, .limit = if (pair) |v| v.limit else 0, .act = if (pair) |v| v.act else .chain });
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     return applyOne(try mapKernel(pair != null), &inputs, cfg, s);

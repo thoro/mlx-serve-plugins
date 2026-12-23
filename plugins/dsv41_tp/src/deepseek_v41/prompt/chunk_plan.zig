@@ -1,6 +1,5 @@
-//! A prompt chunk's plan (`Dsv41Model.plan`): a chunk whose Engram rows the page cache holds runs whole (`warm`),
-//! with nothing to read behind a lead, and a chunk's halves are cut where they pad the fewest expert rows (`cut`),
-//! each rank on its regular router GEMM. Wide halves take up to 32768 rows (`cutMax`), each one expert call.
+//! A prompt chunk's plan: a chunk whose Engram rows the page cache holds runs whole (`warm`), with nothing to read behind
+//! a lead, and a chunk's halves are cut where they pad the fewest expert rows (`cut`).
 //! copied_from: mlx-serve src/plugins/deepseek_v41/prompt/chunk_plan.zig at 60ae12c3 (trimmed).
 
 const std = @import("std");
@@ -14,8 +13,8 @@ pub fn position(rows: usize, n: usize, i: usize) usize {
     return (2 * i + 1) * rows / (2 * n);
 }
 
-/// Whether a chunk whose sample found `cached` of `sampled` Engram rows in the page cache runs whole: at 5/8 of them.
-/// Whole was the faster way down to there; with fewer rows in memory it is unmeasured, and the lead hides the drive.
+/// Whether a chunk whose sample found `cached` of `sampled` Engram rows in the page cache runs whole: from 5/8 of them.
+/// With fewer in memory the lead hides the drive's reads.
 pub fn warm(cached: usize, sampled: usize) bool {
     return sampled > 0 and cached * 8 >= sampled * 5;
 }
@@ -26,21 +25,16 @@ pub fn padded(rows: usize, at: usize, tail: usize, shape: anytype) usize {
     return (shape.expertRows(at) - at) + (shape.expertRows(b) - b);
 }
 
-/// Minimize padding over cuts that keep both ranks' GEMM class.
-/// On equal padding balance the halves, rounding a tied middle span into half A.
-pub fn cut(rows: usize, span: usize, tail: usize, shape: anytype) ?usize {
-    return cutMax(rows, span, tail, shape, seq_split.moe_rows);
-}
-
-/// `cut` with halves of up to `half_max` rows (`seq_split.halfMax`).
-pub fn cutMax(rows: usize, span: usize, tail: usize, shape: anytype, half_max: usize) ?usize {
+/// The cut that pads the fewest expert rows, over those that keep both ranks' GEMM class and halves of up to `half_max`
+/// rows (`seq_split.halfMax`). On equal padding balance the halves, rounding a tied middle span into half A.
+pub fn cut(rows: usize, span: usize, tail: usize, shape: anytype, half_max: usize) ?usize {
     if (rows < 6144 or rows > 2 * half_max) return null;
     var best: ?usize = null;
     var best_pad: usize = std.math.maxInt(usize);
     var longest: usize = rows;
     var at = span;
     while (at < rows and at <= half_max) : (at += span) {
-        if (!seq_split.validCutMax(rows, span, at, half_max) or !shape.fits(at)) continue;
+        if (!seq_split.validCut(rows, span, at, half_max) or !shape.fits(at)) continue;
         // Half B holds the retained tail whole; wide halves let the cut pass its start.
         if (tail > rows - at) continue;
         const pad = padded(rows, at, tail, shape);
@@ -53,8 +47,6 @@ pub fn cutMax(rows: usize, span: usize, tail: usize, shape: anytype, half_max: u
     }
     return best;
 }
-
-// Release geometry for the pure cut tests. The model tests use the kernel's tile selector.
 
 // ── tests ──
 
@@ -87,9 +79,9 @@ test "dsv41 plan: the cut minimizes padded expert rows" {
     }) |case| {
         const rows, const tail, const at, const pad = case;
         const shape: ReleaseShape = .{ .rows = rows };
-        try std.testing.expectEqual(@as(?usize, at), cut(rows, shape.span, tail, shape));
+        try std.testing.expectEqual(@as(?usize, at), cut(rows, shape.span, tail, shape, seq_split.moe_rows));
         try std.testing.expectEqual(pad, padded(rows, at, tail, shape));
     }
     for ([_]usize{ 6144, 6400, 16385 }) |rows|
-        try std.testing.expectEqual(null, cut(rows, 256, 0, ReleaseShape{ .rows = rows }));
+        try std.testing.expectEqual(null, cut(rows, 256, 0, ReleaseShape{ .rows = rows }, seq_split.moe_rows));
 }

@@ -1,4 +1,4 @@
-//! copied_from: mlx-serve src/plugins/deepseek_v41/kernels/dec_moe_fp4_twin_header.metal at 60ae12c3.
+//! copied_from: mlx-serve src/plugins/deepseek_v41/kernels/dec_moe_fp4_twin_header.metal at 60ae12c3 (trimmed).
 // dec_moe_fp4_twin: the decode MoE's two launches traversed expert-major, so a call of up to 64 rows reads each routed
 // expert of its union once. A pass decodes an expert's codes once for up to RG of its rows and runs, for each row, the
 // statements `dec_moe_fp4_up` / `dec_moe_fp4_down` run for it: the same products, summed in the same order.
@@ -23,9 +23,9 @@ inline void dec_fp4_word(uint a, thread float (&v)[8]) {
 
 // `dec_fp4_up_routed` for the M rows `xr` of x and the CS output columns from `row` (bank row row + j gate,
 // acc[m][2j]; row + j + N up, acc[m][2j + 1]): a row's x is read once for every column, each word decoded once.
-// PAIR: a pass of PAIR slots or more decodes a column's gate and up words before either row's products (0: never);
-// the same statements in another order, which the GPU runs at twice the rate from 3 slots.
-template <int M, int CS, int K, int N, int PAIR, typename T, typename X>
+// From 3 slots a pass decodes a column's gate and up words before either row's products: the same statements in the order
+// the GPU runs faster.
+template <int M, int CS, int K, int N, typename T, typename X>
 inline void dec_twin_up_routed(const device uint32_t* w, const device uint8_t* sc, size_t row, const device X* x, thread const uint* xr, uint lane, thread float (*acc)[2 * CS]) {
   constexpr uint KW = K / 8, KG = K / 32, UPL = K / 1024;
   const device uint4* wq = (const device uint4*)(w + row * KW) + lane;
@@ -78,7 +78,7 @@ inline void dec_twin_up_routed(const device uint32_t* w, const device uint8_t* s
           xf[m][7] = dec_up_bf(xq.w, 1);
         }
       }
-      if constexpr (PAIR != 0 && M >= PAIR) {
+      if constexpr (M >= 3) {
 #pragma unroll
         for (int j = 0; j < CS; ++j) {
           float wg[8], wu[8];
@@ -118,35 +118,28 @@ inline void dec_twin_up_routed(const device uint32_t* w, const device uint8_t* s
 
 // Output columns n0 .. n0 + CS - 1 of the M routed slots `slots` (slot s = row s / TOPK, pick s % TOPK, weight `wt`)
 // through the expert whose gate row for column n0 is `row`.
-template <int M, int CS, int K, int N, int TOPK, int PAIR, typename T, typename X>
-inline void dec_twin_up_slots(const device uint32_t* w, const device uint8_t* sc, size_t row, const device X* x, thread const uint* slots, thread const float* wt, float lim, uint n0, device T* out, uint lane, bool pe) {
+template <int M, int CS, int K, int N, int TOPK, typename T, typename X>
+inline void dec_twin_up_slots(const device uint32_t* w, const device uint8_t* sc, size_t row, const device X* x, thread const uint* slots, thread const float* wt, float lim, uint n0, device T* out, uint lane) {
   uint xr[M];
 #pragma unroll
   for (int m = 0; m < M; ++m) xr[m] = slots[m] / TOPK;
   float acc[M][2 * CS];
-  dec_twin_up_routed<M, CS, K, N, PAIR, T>(w, sc, row, x, xr, lane, acc);
-  if (pe) {
-    // Lane m CS + j closes output (m, j) (`pe`): simd_sum leaves every lane the same sums, so any lane gives the
-    // same words, and the closes run side by side instead of one after another on lane 0.
-    float g = 0.0f, u = 0.0f, ww = 0.0f;
-    uint at = 0;
+  dec_twin_up_routed<M, CS, K, N, T>(w, sc, row, x, xr, lane, acc);
+  // Lane m CS + j closes output (m, j): simd_sum leaves every lane the same sums, so any lane gives the same words, and
+  // the closes run side by side.
+  float g = 0.0f, u = 0.0f, ww = 0.0f;
+  uint at = 0;
 #pragma unroll
-    for (int m = 0; m < M; ++m)
+  for (int m = 0; m < M; ++m)
 #pragma unroll
-      for (int j = 0; j < CS; ++j)
-        if (lane == uint(m * CS + j)) {
-          g = acc[m][2 * j];
-          u = acc[m][2 * j + 1];
-          ww = wt[m];
-          at = (xr[m] * (TOPK + 1) + slots[m] % TOPK) * N + n0 + j;
-        }
-    if (lane < uint(M * CS)) out[at] = dec_up_act<T>(g, u, lim, ww);
-  } else if (lane == 0) {
-#pragma unroll
-    for (int m = 0; m < M; ++m)
-#pragma unroll
-      for (int j = 0; j < CS; ++j) out[(xr[m] * (TOPK + 1) + slots[m] % TOPK) * N + n0 + j] = dec_up_act<T>(acc[m][2 * j], acc[m][2 * j + 1], lim, wt[m]);
-  }
+    for (int j = 0; j < CS; ++j)
+      if (lane == uint(m * CS + j)) {
+        g = acc[m][2 * j];
+        u = acc[m][2 * j + 1];
+        ww = wt[m];
+        at = (xr[m] * (TOPK + 1) + slots[m] % TOPK) * N + n0 + j;
+      }
+  if (lane < uint(M * CS)) out[at] = dec_up_act<T>(g, u, lim, ww);
 }
 
 // Output columns n0 .. n0 + CS - 1 of the shared expert's slot of rows r0 .. r0 + M - 1, a column at a time.
@@ -164,12 +157,12 @@ inline void dec_twin_up_shared(const device uint32_t* sw, const device uint8_t* 
 }
 
 // The two up passes for a runtime count m (1..M): one instantiation a count, so a pass computes no row it drops.
-template <int M, int CS, int K, int N, int TOPK, int PAIR, typename T, typename X>
-inline void dec_twin_up_slots_m(const device uint32_t* w, const device uint8_t* sc, size_t row, const device X* x, thread const uint* slots, thread const float* wt, float lim, uint n0, device T* out, uint lane, uint m, bool pe) {
+template <int M, int CS, int K, int N, int TOPK, typename T, typename X>
+inline void dec_twin_up_slots_m(const device uint32_t* w, const device uint8_t* sc, size_t row, const device X* x, thread const uint* slots, thread const float* wt, float lim, uint n0, device T* out, uint lane, uint m) {
   if (m == uint(M)) {
-    dec_twin_up_slots<M, CS, K, N, TOPK, PAIR, T>(w, sc, row, x, slots, wt, lim, n0, out, lane, pe);
+    dec_twin_up_slots<M, CS, K, N, TOPK, T>(w, sc, row, x, slots, wt, lim, n0, out, lane);
   } else if constexpr (M > 1) {
-    dec_twin_up_slots_m<M - 1, CS, K, N, TOPK, PAIR, T>(w, sc, row, x, slots, wt, lim, n0, out, lane, m, pe);
+    dec_twin_up_slots_m<M - 1, CS, K, N, TOPK, T>(w, sc, row, x, slots, wt, lim, n0, out, lane, m);
   }
 }
 
@@ -259,9 +252,9 @@ inline void dec_twin_down_step2(uint4 qa, uint4 qb, uint ea, uint eb, const devi
 // `dec_twin_down_routed` for DC 2 and NC 8 with the codes loaded 4 bank rows x 128 B at a time: over a pair of steps
 // (units 4 i .. 4 i + 7) load j takes rows 4 j .. 4 j + 3, lane L row 4 j + L / 8 and unit 4 i + L % 8 (rows 8-15:
 // unit 4 i + (L % 8 ^ 4)), so a load reads whole 128-byte runs. Lane L sums the two chains of unit class g = L % 4 of
-// rows ra = L / 8 (+ 8 where lane bit 2 is set) and ra + 4, each over today's units in today's order: its own load
+// rows ra = L / 8 (+ 8 where lane bit 2 is set) and ra + 4, each over `dec_twin_down_routed`'s units in its order: its own load
 // holds a chain's step i, lane L ^ 4's its step i + 1. A row's four chains end in lanes 4 h .. 4 h + 3, so xor 2 then
-// xor 1 adds them as today's xor 16 then xor 8 do.
+// xor 1 adds them as its xor 16 then xor 8 do.
 template <int M, int K, typename T>
 inline void dec_twin_down_routed_l(const device uint32_t* w, const device uint8_t* sc, size_t row0, const device T* x, thread const uint* xr, uint lane, thread float (*acc)[2]) {
   constexpr uint NU = K / 32, NS = NU / 4;

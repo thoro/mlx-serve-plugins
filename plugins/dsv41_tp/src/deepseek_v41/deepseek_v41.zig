@@ -3859,7 +3859,6 @@ pub fn kvRowOn(sc: *Scope, m: *Dsv41Model, kern: mlx.mlx_fast_metal_kernel, ly: 
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(D), ci(L), 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, ci(D), 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "RD", @intCast(m.cfg.dsv4_rope_head_dim)));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "QAT", true));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", mlx.mlx_array_dtype(kv)));
     const iv = mlx.mlx_vector_array_new_data(&[_]A{ kv, ly.kv_norm, periods, pos, eps }, 5);
     defer _ = mlx.mlx_vector_array_free(iv);
@@ -4715,13 +4714,6 @@ fn padRows(sc: *Scope, x: A, rows: usize) !A {
     return sc.concat(&.{ x, try sc.zeros(tail[0..shape.len], mlx.mlx_array_dtype(x)) }, 0);
 }
 
-/// Submit each gather as it is built. Rank-local producers can give MLX different graph traversal orders.
-fn seqGather(sc: *Scope, r: seq_split.Rows, total: usize, x: A) !A {
-    const all = try tpGather(sc, try padRows(sc, x, r.width));
-    try asyncEvalAll(&.{all});
-    return if (total == 2 * r.width) all else sc.slice(all, 0, 0, total);
-}
-
 fn seqScatter(sc: *Scope, m: *const Dsv41Model, r: seq_split.Rows, x: A) !A {
     return sumStrip(sc, m, try padRows(sc, try sc.astype(x, m.act), 2 * r.width));
 }
@@ -5305,7 +5297,7 @@ fn halfExpertWidth(m: *const Dsv41Model, rows: usize, span: usize) usize {
 /// The largest half of a chunk of `rows` rows: 8192, or 32768 past 16384 rows where a 32768-row
 /// expert call runs the 8192-row call's tiles.
 fn halfMax(m: *const Dsv41Model, rows: usize) usize {
-    const max = seq_split.halfMax(rows, true);
+    const max = seq_split.halfMax(rows);
     return if (max > MOE_ROWS and !wideExpertShape(&m.cfg, max)) MOE_ROWS else max;
 }
 
@@ -5370,7 +5362,7 @@ pub fn promptHalfCut(m: *const Dsv41Model, rows: usize, span: usize) ?usize {
     const shape: HalfShape = .{ .m = m, .rows = rows, .span = span };
     const half_max = halfMax(m, rows);
     if (rows > 2 * half_max or (rows % span != 0 and rows % span <= region_rows)) return null;
-    return chunk_plan.cutMax(rows, span, retainedExpertTail(m, rows), shape, half_max);
+    return chunk_plan.cut(rows, span, retainedExpertTail(m, rows), shape, half_max);
 }
 
 fn engramRuns(m: *const Dsv41Model, rows: usize, span: usize, r: seq_split.Rows) engram.Positions {

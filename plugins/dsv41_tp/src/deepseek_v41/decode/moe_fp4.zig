@@ -1,5 +1,6 @@
-//! MXFP4 routed experts and an MXFP8 shared expert. The M9 kernels group routes by
-//! expert and keep the two-launch path's product, reduction and rounding order.
+//! A tensor rank's MoE over a round's rows: MXFP4 routed experts and an MXFP8 shared one. Up to four rows take a gate/up
+//! and a down launch that go row by row. More rows take the twin launches, which go expert by expert and read each routed
+//! expert once, with the first two's products, sums and rounding.
 //! copied_from: mlx-serve src/plugins/deepseek_v41/decode/moe_fp4.zig at 60ae12c3 (trimmed).
 
 const std = @import("std");
@@ -16,10 +17,10 @@ pub const HEADER = kernelSource("plugins/deepseek_v41/kernels/dec_moe_up_header.
 /// Rows the two launches take (`moeFused`).
 pub const max_rows = dsv41.region_rows;
 
+/// The rows the twin launches take (`moeTwin`).
 pub const twin_rows = 64;
 pub const twin_from = 5;
 const twin_threads = 256;
-const plan_threads = twin_threads;
 
 const TWIN_HEADER = HEADER ++ kernelSource("plugins/deepseek_v41/kernels/dec_moe_fp4_twin_header.metal");
 const TWIN_PLAN_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_moe_fp4_twin_plan.metal");
@@ -229,8 +230,8 @@ pub fn fused(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: Kernels, ly: *c
 
 var twin_logged = [_]bool{ false, false };
 
-/// M9 cuts routed gate/up passes at four slots and down passes at three. Starting
-/// at sixteen rows the down pass gets a separate plan and eight shared rows per pass.
+/// The twin launches: gate/up passes of up to four slots, down passes of three. From sixteen rows on the down launch has a
+/// plan of its own and takes eight shared rows a pass.
 fn moeTwin(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: Kernels, ly: *const dsv41.Layer, h: A, idx: A, wts: A, unit: *const dsv41.Split) !?A {
     if (!mlx.streamIsGpu(sc.s)) return null;
     const g = upArgs(m, ly, h, idx, wts, twin_rows) orelse return null;
@@ -289,9 +290,9 @@ pub fn twinLaunch(sc: *dsv41.Scope, k: mlx.mlx_fast_metal_kernel, ins: []const A
 /// The plan holds entry offsets followed by the flattened slot IDs in expert order.
 pub fn runTwinPlan(sc: *dsv41.Scope, kern: Kernels, idx: A, g: Up, span: usize) !A {
     const shape = [_]c_int{ci(3 + 2 * g.rows * g.topk)};
-    return twinLaunch(sc, kern.twin_plan, &.{idx}, &shape, .uint32, .{ plan_threads, 1 }, plan_threads, &.{
-        .{ "E", g.experts }, .{ "TOPK", g.topk }, .{ "NMAX", @max(twin_rows, g.rows) * g.topk }, .{ "TPG", plan_threads },
-        .{ "SPAN", span },   .{ "FAST", 1 },      .{ "ONE", 0 },                                 .{ "EVEN", 0 },
+    return twinLaunch(sc, kern.twin_plan, &.{idx}, &shape, .uint32, .{ twin_threads, 1 }, twin_threads, &.{
+        .{ "E", g.experts }, .{ "TOPK", g.topk }, .{ "NMAX", @max(twin_rows, g.rows) * g.topk }, .{ "TPG", twin_threads },
+        .{ "SPAN", span },
     }, false);
 }
 
@@ -303,8 +304,7 @@ pub fn runTwinUp(sc: *dsv41.Scope, kern: Kernels, g: Up, x: A, idx: A, wts: A, p
     const pack = g.rows >= packed_from;
     if (pack) inputs[9] = try twinLaunch(sc, kern.pack, &.{x}, &.{ ci(g.rows), ci(g.k) }, .float32, .{ g.rows * g.k / 4, 1 }, twin_threads, &.{}, false);
     return twinLaunch(sc, if (pack) kern.packed_up else kern.twin_up, inputs[0..if (pack) @as(usize, 10) else 9], &shape, .bfloat16, .{ groups * twin_threads, 1 }, twin_threads, &.{
-        .{ "K", g.k },   .{ "N", g.n },    .{ "TOPK", g.topk }, .{ "RG", 4 },   .{ "CS", cs },
-        .{ "SPLIT", 1 }, .{ "SHARED", 1 }, .{ "SRG", 4 },       .{ "PAIR", 3 }, .{ "PE", 1 },
+        .{ "K", g.k }, .{ "N", g.n }, .{ "TOPK", g.topk }, .{ "RG", 4 }, .{ "CS", cs }, .{ "SRG", 4 },
     }, true);
 }
 
@@ -314,9 +314,8 @@ pub fn runTwinDown(sc: *dsv41.Scope, kern: Kernels, d: Down, g: Up, act: A, idx:
     const blocks = d.n / (d.nc * dc);
     const groups = twinGroups(g, blocks, pass);
     return twinLaunch(sc, kern.twin_down, &.{ act, d.w, d.s, d.sw, d.ss, idx, plan }, &shape, .float32, .{ groups * twin_threads, 1 }, twin_threads, &.{
-        .{ "K", d.k },   .{ "N", d.n },                               .{ "TOPK", g.topk }, .{ "NC", d.nc },         .{ "DC", dc }, .{ "RG", 3 },
-        .{ "SPLIT", 1 }, .{ "SWIDE", @intFromBool(blocks % 2 == 0) }, .{ "SHARED", 1 },    .{ "SRG", pass.shared }, .{ "MIX", 3 }, .{ "TH", 560 },
-        .{ "LD", 1 },
+        .{ "K", d.k }, .{ "N", d.n }, .{ "TOPK", g.topk },                         .{ "NC", d.nc },
+        .{ "DC", dc }, .{ "RG", 3 },  .{ "SWIDE", @intFromBool(blocks % 2 == 0) }, .{ "SRG", pass.shared },
     }, true);
 }
 
