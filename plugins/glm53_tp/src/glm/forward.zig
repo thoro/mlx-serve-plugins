@@ -54,8 +54,9 @@ const Span = struct {
 /// The narrowest prompt cut in two spans: each still takes the prompt kernels.
 const split_rows = 2 * (glm5.HC_PRE_MAX_ROWS + 1);
 
-/// The final-normed hidden rows `want` names of `token_ids` `[1, S]`, S at most one prompt launch's rows; the head is
-/// the caller's. Null when it names none: the rows and the state they leave are evaluated then.
+/// The final-normed hidden rows of `token_ids` `[1, S]`, S at most one prompt launch's rows; for the last row's logits
+/// those the head reads (`ranks.tail_rows`), and the head is the caller's. Null when `want` names none: the rows and the
+/// state they leave are evaluated then.
 pub fn hidden(r: *const Rank, st: *const Step, token_ids: Array, want: abi.Logits) !?Array {
     const m = r.trunk;
     const n = m.layers.len;
@@ -101,7 +102,7 @@ pub fn hidden(r: *const Rank, st: *const Step, token_ids: Array, want: abi.Logit
     }
     const s = mlx.getShape(end.stream)[1];
     const read = if (want == .last_row)
-        try g.sliceAxis(end.stream, 1, s - 1, s)
+        try g.sliceAxis(end.stream, 1, @max(0, s - ranks.tail_rows), s)
     else if (spans.len == 2) try g.concat(&.{ spans[0].stream, spans[1].stream }, 1) else end.stream;
     return try m.rmsNorm(try g.mean(read, 2, false), m.final_norm);
 }

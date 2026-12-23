@@ -135,10 +135,10 @@ fn readGlm(c: *Config, o: family.Objects) ParseError!void {
     };
 }
 
-/// What a pair serves: one request at a time, no prefix cache, images, drafts or streamed experts, none of which the
-/// host's generic tensor worker mirrors.
+/// What a pair serves: one request at a time, without images, drafts or streamed experts. Each rank's host keeps that
+/// rank's part of a prompt's state, KV rows and recurrent states alike, and restores it on both.
 fn facts(c: *const Config, p: *abi.Parsed) void {
-    p.caps = .{ .moe = c.num_experts > 0, .prefix_cache = false };
+    p.caps = .{ .moe = c.num_experts > 0, .prefix_cache = true, .prompt_last_row = true };
     p.shell.model_type = .of(model_type);
     p.shell.state_dtype = .f32;
     p.chat.thinking_default = .on;
@@ -178,12 +178,12 @@ test "glm53_tp: claims a GLM-5.3-Flash pack by its marker only" {
     try testing.expectEqual(abi.Claim.no, claims(.of("bailing_hybrid"), .of(cfg), &marked.packDir()));
 }
 
-test "glm53_tp: the shell names glm5_next_tp, one slot at a time, without a prefix cache or drafts" {
+test "glm53_tp: the shell names glm5_next_tp, one slot at a time, with a prefix cache" {
     var p: abi.Parsed = .{};
     try testing.expect(parseJson(fixture.config_json, &p).isOk());
     defer freeParsed(&p);
     try testing.expectEqualStrings(model_type, p.shell.model_type.slice());
-    try testing.expect(!p.caps.batches_decode and !p.caps.prefix_cache and !p.caps.images and !p.caps.verify_truncates);
+    try testing.expect(!p.caps.batches_decode and p.caps.prefix_cache and !p.caps.images and !p.caps.verify_truncates);
     try testing.expectEqual(4, p.cache.ssm_state.entries);
     try testing.expectEqualSlices(u32, &.{1}, p.shell.eos[0..p.shell.eos_count]);
     const c = of(&p);

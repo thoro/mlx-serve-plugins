@@ -40,15 +40,15 @@ pub const table = abi.ModelTable{
     .unload = &unload,
     .forward = &forward,
     .cache = &.{ .layout = &layout },
-    .weights = &.{ .keep_key = &keepNone, .resident_bytes = &residentBytes },
-    .dist = &.{ .plan = &distPlan, .serve = &distServe, .supports_tensor = &supportsTensor, .supports_pipeline = &noPipeline },
+    .weights = &.{ .keep_key = &keepNone },
+    .dist = &.{ .plan = &distPlan, .serve = &distServe, .supports_tensor = &supportsTensor, .supports_pipeline = &noPipeline, .rank_bytes = &rankBytes },
 };
 
 const Verdict = abi.Verdict;
 const A = mlx.mlx_array;
 const gpa = std.heap.c_allocator;
 
-const Model = struct {
+pub const Model = struct {
     /// The config at this rank's widths, which the trunk points at.
     cfg: config.Config,
     rank: Rank,
@@ -148,9 +148,7 @@ fn run(m: *Model, ops: *const abi.CacheOps, f: *const abi.Forward, out: *abi.For
     const all = try g.concat(hidden.items, 1);
     if (f.want_hidden) out.hidden = .{ .ctx = g.escape(all).ctx };
     if (f.logits == .none) return;
-    const n = mlx.getShape(all)[1];
-    const read = if (f.logits == .last_row) try g.sliceAxis(all, 1, n - 1, n) else all;
-    out.logits = .{ .ctx = (try logitsOf(&m.rank, read)).ctx };
+    out.logits = .{ .ctx = (try logitsOf(&m.rank, all, f.logits == .last_row)).ctx };
 }
 
 /// KDA layers keep a recurrent state; every fourth layer caches one latent row `k` and the indexer's key and pool gate
@@ -187,12 +185,10 @@ fn keepNone(_: *const abi.Parsed, _: abi.Str) callconv(.c) bool {
     return false;
 }
 
-/// The host bills a tensor rank half of this figure and a tenth of it, for what no rank cuts. A pack may be whole or
-/// already one rank's, so the figure is the one whose share is what the rank holds.
-fn residentBytes(p: *const abi.Parsed, model_dir: abi.Str, _: abi.Str, _: u64, out: *u64) callconv(.c) Verdict {
+/// What a rank holds of the pack, whole or cut for it already; both ranks hold the same.
+fn rankBytes(p: *const abi.Parsed, model_dir: abi.Str, _: u32, size: u32, out: *u64) callconv(.c) Verdict {
     const io = std.Io.Threaded.global_single_threaded.io();
-    const held = pack.residentBytes(io, gpa, model_dir.slice(), config.of(p), 2) catch |e| return Verdict.named(.failed, @errorName(e));
-    out.* = held * 5 / 3;
+    out.* = pack.residentBytes(io, gpa, model_dir.slice(), config.of(p), size) catch |e| return Verdict.named(.failed, @errorName(e));
     return .ok;
 }
 

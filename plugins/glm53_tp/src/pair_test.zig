@@ -9,6 +9,7 @@ const driver = kit.bases.trunk;
 const root = @import("../plugin.zig");
 const fixture = @import("fixture.zig");
 const plan = @import("fp8/plan.zig");
+const logitsOf = @import("rank.zig").logits;
 const testing = std.testing;
 const fiber = std.Io.fiber;
 
@@ -210,39 +211,59 @@ const Distance = struct {
 const call_bound = 1.0 / 16.0;
 const row_bound = 1.0 / 4.0;
 
+/// The whole model on one rank and the pair, over the tiny pack.
+const Setup = struct {
+    arena: std.heap.ArenaAllocator,
+    s: mlx.mlx_stream,
+    whole: Rank,
+    pair: Pair,
+
+    fn open(t: *Setup) !void {
+        t.arena = .init(testing.allocator);
+        errdefer t.arena.deinit();
+        const a = t.arena.allocator();
+        const files = try fixture.files(a);
+        var td = testing.tmpDir(.{});
+        defer td.cleanup();
+        for (files) |f| try td.dir.writeFile(testing.io, .{ .sub_path = f.name, .data = f.bytes });
+        var path: [std.fs.max_path_bytes]u8 = undefined;
+        const dir = path[0..try td.dir.realPath(testing.io, &path)];
+        const mem: kit.sdk.fixture.MemDir = .{ .files = files };
+        const pd = mem.packDir();
+        t.s = mlx.gpuStream();
+        errdefer _ = mlx.mlx_stream_free(t.s);
+        t.whole = try Rank.open(dir, &pd, alone, t.s);
+        errdefer t.whole.close();
+        t.pair = .{ .stack = try a.alignedAlloc(u8, .@"16", 16 << 20) };
+        t.pair.ranks[0] = try Rank.open(dir, &pd, t.pair.ops(0), t.s);
+        errdefer t.pair.ranks[0].close();
+        t.pair.ranks[1] = try Rank.open(dir, &pd, t.pair.ops(1), t.s);
+    }
+
+    fn close(t: *Setup) void {
+        for (&t.pair.ranks) |*r| r.close();
+        t.whole.close();
+        _ = mlx.mlx_stream_free(t.s);
+        t.arena.deinit();
+    }
+};
+
 test "glm53_tp: both ranks of a pair end prompts of 1 to 9000 rows on the same logits, near the whole model's" {
     if (skipsHere()) return error.SkipZigTest;
-    var arena = std.heap.ArenaAllocator.init(testing.allocator);
-    defer arena.deinit();
-    const a = arena.allocator();
-    const files = try fixture.files(a);
-    var td = testing.tmpDir(.{});
-    defer td.cleanup();
-    for (files) |f| try td.dir.writeFile(testing.io, .{ .sub_path = f.name, .data = f.bytes });
-    var path: [std.fs.max_path_bytes]u8 = undefined;
-    const dir = path[0..try td.dir.realPath(testing.io, &path)];
-    const mem: kit.sdk.fixture.MemDir = .{ .files = files };
-    const pd = mem.packDir();
-    const s = mlx.gpuStream();
-    defer _ = mlx.mlx_stream_free(s);
-    var whole = try Rank.open(dir, &pd, alone, s);
-    defer whole.close();
-    var pair: Pair = .{ .stack = try a.alignedAlloc(u8, .@"16", 16 << 20) };
-    pair.ranks[0] = try Rank.open(dir, &pd, pair.ops(0), s);
-    defer pair.ranks[0].close();
-    pair.ranks[1] = try Rank.open(dir, &pd, pair.ops(1), s);
-    defer pair.ranks[1].close();
-
-    const buf = try a.alloc(i32, 9000);
+    var t: Setup = undefined;
+    try t.open();
+    defer t.close();
+    const pair = &t.pair;
+    const buf = try t.arena.allocator().alloc(i32, 9000);
     var single: Distance = .{};
     // Narrow, one span, two spans of unlike widths, and more than one launch takes.
     for ([_]usize{ 1, 16, 17, 35, 2048, 2049, 9000 }) |rows| {
-        for ([_]*Rank{ &whole, &pair.ranks[0], &pair.ranks[1] }) |r| try r.clear();
+        for ([_]*Rank{ &t.whole, &pair.ranks[0], &pair.ranks[1] }) |r| try r.clear();
         // The prompt, then two tokens on the state it left.
         for ([_]usize{ rows, 1, 1 }, [_]usize{ 0, rows, rows + 1 }) |n, from| {
             const ids = idsOf(buf[0..n], from);
             defer _ = mlx.mlx_array_free(ids);
-            const want = try whole.step(ids);
+            const want = try t.whole.step(ids);
             defer _ = mlx.mlx_array_free(want);
             const got = try pair.step(ids);
             defer _ = mlx.mlx_array_free(got);
@@ -255,4 +276,75 @@ test "glm53_tp: both ranks of a pair end prompts of 1 to 9000 rows on the same l
         }
     }
     try testing.expect(single.near());
+}
+
+test "glm53_tp: a call asked for its last row's logits alone gives the words that row has among all" {
+    if (skipsHere()) return error.SkipZigTest;
+    var t: Setup = undefined;
+    try t.open();
+    defer t.close();
+    const m: *const root.Model = @ptrCast(@alignCast(t.whole.trunk.model));
+    var buf: [500]i32 = undefined;
+    for ([_]usize{ 1, 31, 32, 33, 500 }) |rows| {
+        try t.whole.clear();
+        const ids = idsOf(buf[0..rows], 0);
+        defer _ = mlx.mlx_array_free(ids);
+        const h = try t.whole.trunk.forward(&t.whole.cache, ids, .{});
+        defer _ = mlx.mlx_array_free(h);
+        var got: [2]A = undefined;
+        for (&got, [_]bool{ false, true }) |*x, last| {
+            x.* = try logitsOf(&m.rank, h, last);
+            try mlx.check(mlx.mlx_array_eval(x.*));
+        }
+        defer for (got) |x| {
+            _ = mlx.mlx_array_free(x);
+        };
+        const all = try words(got[0]);
+        try testing.expectEqualSlices(u16, all[all.len - fixture.vocab ..], try words(got[1]));
+    }
+}
+
+test "glm53_tp: a turn that resumes a kept prompt on both ranks answers with the words of one read in full" {
+    if (skipsHere()) return error.SkipZigTest;
+    var t: Setup = undefined;
+    try t.open();
+    defer t.close();
+    const pair = &t.pair;
+    const buf = try t.arena.allocator().alloc(i32, 2100);
+    const read = struct {
+        fn of(p: *Pair, space: []i32, n: usize, from: usize) !A {
+            const ids = idsOf(space[0..n], from);
+            defer _ = mlx.mlx_array_free(ids);
+            return p.step(ids);
+        }
+    }.of;
+    // Each stops inside a pool of the sparse attention's index, before and after the layer turns sparse.
+    for ([_]usize{ 21, 2069 }) |kept| for ([_]usize{ 1, 7, 40 }) |rest| {
+        // The first turn, held as the host holds it: the recurrent states where the kept rows end, the KV rows once the
+        // turn is over and longer.
+        for (&pair.ranks) |*r| try r.clear();
+        _ = mlx.mlx_array_free(try read(pair, buf, kept, 0));
+        var held: [2]driver.Cache.Snapshot = undefined;
+        for (&held, &pair.ranks) |*h, *r| h.* = try r.cache.snapshot();
+        defer for (&held) |*h| h.deinit();
+        for ([_]usize{ 31, 1, 1 }, [_]usize{ kept, kept + 31, kept + 32 }) |n, from| _ = mlx.mlx_array_free(try read(pair, buf, n, from));
+        for (&held, &pair.ranks) |*h, *r| {
+            h.kv.deinit();
+            h.kv = try r.cache.kv.snapshot();
+        }
+        // The next turn goes on from there with other tokens.
+        const other = 5000;
+        for (&held, &pair.ranks) |*h, *r| {
+            try r.clear();
+            try r.cache.restore(h);
+            try r.cache.kv.truncate(kept, t.s);
+        }
+        const got = try read(pair, buf, rest, other);
+        defer _ = mlx.mlx_array_free(got);
+        for (&pair.ranks) |*r| try r.clear();
+        _ = mlx.mlx_array_free(try read(pair, buf, kept, 0));
+        const want = try read(pair, buf, rest, other);
+        defer _ = mlx.mlx_array_free(want);
+        try testing.expectEqualSlices(u16, try words(want), try words(got));
+    };
 }

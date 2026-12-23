@@ -148,10 +148,19 @@ fn readAhead(r: *const Rank, g: *Graph, li: u32, part: Array, full: Array) !Arra
     return g.adopt(try glm5.withDependency(full, try g.adopt(try prefetch.read(g.s, w, part, n))));
 }
 
-/// The logits `[S, V]` of `h` `[1, S, H]`: each rank's part of the vocabulary, gathered in rank order.
-pub fn logits(r: *const Rank, h: Array) !Array {
+/// The rows a head reads for the last one's logits: enough that they are the words it has among every row's.
+pub const tail_rows = kit.bases.kda_hybrid.host.head_tail_rows;
+
+/// The logits `[S, V]` of `h` `[1, S, H]`, or of its last row alone: each rank's part of the vocabulary, gathered in
+/// rank order.
+pub fn logits(r: *const Rank, h: Array, last: bool) !Array {
     var g = Graph.init(std.heap.c_allocator, r.s());
     defer g.deinit();
-    const parts = try collective(r, &g, try g.adopt(try r.trunk.lmHead(h)), .gather);
-    return g.escape(try g.reshape(try g.transpose(parts, &.{ 1, 0, 2 }), &.{ mlx.getShape(h)[1], -1 }));
+    const rows = mlx.getShape(h)[1];
+    const from = if (last) rows - 1 else 0;
+    const read = if (last and rows > tail_rows) try g.sliceAxis(h, 1, rows - tail_rows, rows) else h;
+    const part = try g.adopt(try r.trunk.lmHead(read));
+    const held = mlx.getShape(read)[1];
+    const parts = try collective(r, &g, if (last) try g.sliceAxis(part, 1, held - 1, held) else part, .gather);
+    return g.escape(try g.reshape(try g.transpose(parts, &.{ 1, 0, 2 }), &.{ rows - from, -1 }));
 }
