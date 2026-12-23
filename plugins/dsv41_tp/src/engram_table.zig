@@ -1,4 +1,4 @@
-//! DeepSeek-V4.1 safetensors tables shared by dist-cut and the on-demand reader.
+//! Where a DeepSeek-V4.1 pack's Engram tables lie on disk: the files, their tensors and the rows a rank's cut holds.
 //! copied_from: mlx-serve src/sdk/weights/engram_table.zig at 60ae12c3 (trimmed).
 
 const std = @import("std");

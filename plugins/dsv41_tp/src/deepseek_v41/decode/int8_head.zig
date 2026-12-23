@@ -12,7 +12,7 @@ const testing = std.testing;
 const A = mlx.mlx_array;
 const Handle = mlx.mlx_fast_metal_kernel;
 
-/// The rows it takes: below them today's product serves, above them no group goes.
+/// The rows it takes: below them MLX's product serves, above them no group goes.
 pub const least = 33;
 pub const most = 256;
 

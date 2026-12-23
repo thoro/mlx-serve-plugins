@@ -1,6 +1,6 @@
-//! B3's six-row MXFP8 wo_b for the Flash tensor pair. At six rows MLX uses
-//! fp_qmv_nax, whose eight K partials differ from the one-row qmv_twin.
-//! copied_from: mlx-serve src/plugins/deepseek_v41/decode/rows_twin.zig at 60ae12c3e (one tile).
+//! The Flash tensor pair's MXFP8 wo_b over six rows, with MLX's own words at that count: MLX uses fp_qmv_nax there, whose
+//! eight K partials differ from the one-row qmv_twin.
+//! copied_from: mlx-serve src/plugins/deepseek_v41/decode/rows_twin.zig at 60ae12c3 (trimmed to one tile).
 const std = @import("std");
 const kit = @import("mlx_serve");
 const mlx = kit.mlx;

@@ -1,4 +1,4 @@
-//! k2 `wq_b`: q_norm, then wq_b (and the indexer's) with the rope tails, the window row and the attention split.
+//! q_norm, then wq_b (and the indexer's) with the rope tails, the window row and the attention split.
 //! copied_from: mlx-serve src/plugins/deepseek_v41/decode/wq_b.zig at 60ae12c3 (trimmed).
 
 const std = @import("std");

@@ -27,8 +27,8 @@ pub fn stageWidth(block: usize, slots: usize, rows: usize) usize {
     return @min(block, rows / slots - 1);
 }
 
-/// The rows the stages draft for. A round of one M9 pass drafts what it verifies. A wider one drafts up to twice that, and
-/// `fit` keeps the likeliest.
+/// The rows the stages draft for. A round of one expert pass drafts what it verifies. A wider one drafts up to twice
+/// that, and `fit` keeps the likeliest.
 pub fn stageRows(limit: usize, pass: usize) usize {
     return if (limit > pass) 2 * limit else limit;
 }

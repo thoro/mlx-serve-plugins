@@ -1,4 +1,4 @@
-//! k4 `topk`: the index scores' top-k picks and the candidate source's blocks.
+//! The index scores' top-k picks and the candidate source's blocks.
 //!
 //! A row of up to `route_ept` scores a thread is one threadgroup's registers. A longer one is first reduced to its
 //! candidate blocks (a block's value is its largest score): a pick lies among the K + 1 best blocks, so the picks come

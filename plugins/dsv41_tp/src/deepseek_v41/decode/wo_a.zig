@@ -1,5 +1,5 @@
-//! k6 `wo_a`: the attention's split partials merged (the sink in the
-//! denominator, the inverse rope on each head's tail) and run through the grouped wo_a in one dispatch.
+//! The attention's split partials merged (the sink in the denominator, the inverse rope on each head's tail) and run
+//! through the grouped wo_a in one dispatch.
 //!
 //! A threadgroup owns a tile of one wo_a group's outputs and ONE of the group's heads: it merges that head's splits
 //! into threadgroup memory, streams its rows' 512 mxfp8 weights against every row's head and publishes the partial
@@ -25,7 +25,7 @@ pub const OUTS = [_][*:0]const u8{ "out", "parts" };
 
 pub const Positions = enum { consecutive, independent };
 
-/// Keep the arm choice tied to the way this kernel reads positions.
+/// The kernel with the way it reads positions, which decides the rows it takes (`plan`).
 pub const Kernel = struct {
     handle: mlx.mlx_fast_metal_kernel,
     positions: Positions,
@@ -164,7 +164,7 @@ pub fn launch(sc: *Scope, kern: Kernel, rd: usize, odt: mlx.mlx_dtype, ins: [8]A
 }
 
 /// The layer's `attnOutRoped` input from the splits: `oa` [R, 8192] in the model's activation dtype, what wo_b reads.
-/// Null (the old path runs) off the GPU, where wo_a is not the release's 8-bit mxfp8 of group 32, or past the rows,
+/// Null (the caller's chain runs) off the GPU, where wo_a is not the release's 8-bit mxfp8 of group 32, or past the rows,
 /// splits or head width `plan` declines.
 pub fn apply(sc: *Scope, m: *const dsv41.Dsv41Model, ly: *const dsv41.Layer, kern: Kernel, inv: A, meta: A, pacc: A, pm: A, pl: A) !?A {
     const wo = &ly.wo_a;

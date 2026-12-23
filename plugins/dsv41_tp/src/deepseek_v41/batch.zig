@@ -7,8 +7,8 @@
 //! Both ranks and repeats of a batch must agree bit for bit. Changing the batch shape can change
 //! rounding (see batch_test.expectRounding).
 //!
-//! Each slot takes its rows in order, each before the next reads it. Solo verifies keep the
-//! one-row products so each row matches its corresponding plain step.
+//! Each slot takes its rows in order, each before the next reads it. A solo verify keeps the one-row products, so each
+//! row matches its plain step.
 
 const std = @import("std");
 const kit = @import("mlx_serve");
@@ -65,7 +65,7 @@ fn buildSplitMerge() !mlx.mlx_fast_metal_kernel {
 pub const Kernels = struct {
     /// One hc expand for the FFN mixes of 17 to 128 rows.
     wide_hc: bool = false,
-    /// The experts' matrix-unit launches at `dkern.moe_nax.serves` rows; null: M9 in parts of `dsv41.tp_moe_cap`.
+    /// The experts' matrix-unit launches at `dkern.moe_nax.serves` rows; null: the twin launches in parts of `dsv41.tp_moe_cap`.
     moe_nax: ?dkern.moe_nax.Kernels = null,
     /// The most rows a greedy group verifies in one round, and the most requests a round groups (`group_width` tells the
     /// host). Both grow with the matrix-unit experts: every stage then drafts its whole block and `round.fit` keeps the
@@ -83,7 +83,7 @@ pub const Kernels = struct {
     draft_act: ?@import("draft_act.zig").Activation = null,
     markov: ?@import("markov.zig").Kernels = null,
     draws: sampled.Draws = .{},
-    /// B3's position vector variants of the query, window and merge kernels.
+    /// The query, window and merge kernels with a position a row.
     rope: ?mlx.mlx_fast_metal_kernel = null,
     kv_row: ?mlx.mlx_fast_metal_kernel = null,
     merge: ?mlx.mlx_fast_metal_kernel = null,
@@ -545,8 +545,7 @@ fn engramIn(sc: *Scope, m: *const Model, sp: *const dsv41.Spans, li: usize) !A {
     return sp.xs[0];
 }
 
-/// B3's two compiled regions. The query latent also feeds the indexer. Keep the existing
-/// profile buckets for attention input and query projection.
+/// The attention input and query projection of a batch, two compiled regions. The query latent also feeds the indexer.
 const Queries = struct { h: A, q: A, kv: A, qr: A };
 
 fn qRows(sc: *Scope, m: *const Model, b: *const Step, li: usize, x: A, sa: *Split) !?Queries {
@@ -809,7 +808,7 @@ fn joinedOut(sc: *Scope, m: *Model, b: *const Step, li: usize, rows: []const dsv
     return try attnOutRows(sc, m, li, heads);
 }
 
-/// B3's grouped wo_a and wo_b take every row, even across changes of split count.
+/// The grouped wo_a and wo_b take every row, even across changes of split count.
 fn attnOutRows(sc: *Scope, m: *const Model, li: usize, runs: []const A) !A {
     const heads = try sc.concat(runs, 0);
     var ao: [1]A = undefined;

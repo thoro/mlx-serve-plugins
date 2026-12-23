@@ -342,7 +342,7 @@ fn attention(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si
     return dsv41.attnOutRoped(sc, m, ly, joined);
 }
 
-/// Match B3's stageHeads grouping by committed window length. Keep one matrix
+/// The stage's attention for a group, its slots grouped by committed window length. One matrix
 /// per slot, with B queries sharing its window and its entire proposal block.
 fn groupHeads(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si: usize, q: A, kv: A, B: usize) !A {
     const H = dim(q, 1);

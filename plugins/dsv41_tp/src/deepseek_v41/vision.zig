@@ -275,7 +275,7 @@ pub const Dsv41Vision = struct {
         replace(&x, try linear(x, self.patch, self.s));
 
         // The release's 2-D rope: row angles in the first half of each rotate_half pair, column angles in the
-        // second, which is `fillVisionRope` at merge 1 (plain row-major tokens).
+        // second, over plain row-major tokens (merge 1).
         const rope = try qwen_vision.visionRopeTables(self.allocator, grid_h, grid_w, 1, self.head_dim, self.rope_theta);
         defer _ = mlx.mlx_array_free(rope.cos);
         defer _ = mlx.mlx_array_free(rope.sin);

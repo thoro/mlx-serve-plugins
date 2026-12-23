@@ -16,7 +16,6 @@ pub const max_span: usize = 16384;
 
 /// The tables' files read through their blocks (`register`): fd and block.
 const max_files = 8;
-/// This file's process state, one copy across `-Dunits` units.
 const State = struct {
     files: [max_files]struct { fd: c_int, block: u64 } = @splat(.{ .fd = -1, .block = 0 }),
     n_files: usize = 0,
@@ -65,7 +64,7 @@ fn blockOf(fd: c_int) u64 {
 /// `dst.len` bytes at `off` of `fd`: through the blocks that cover them when `fd` is registered (one F_NOCACHE pread of
 /// whole blocks into an aligned buffer, the bytes copied out), else one pread. False on a short read.
 pub fn readRow(fd: c_int, dst: []u8, off: u64) bool {
-    // Windows opens no Engram table (`engram.Table.open`).
+    // Windows opens no Engram table (`engram.Table.openFor`).
     if (comptime builtin.os.tag == .windows) return false;
     const block = blockOf(fd);
     const lo = if (block > 0) off / block * block else off;

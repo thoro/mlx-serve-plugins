@@ -1,4 +1,4 @@
-//! copied_from: mlx-serve src/plugins/deepseek_v41/kernels/dec_wq_b.metal at 60ae12c3 (imports rewired to the plugin kit).
+//! copied_from: mlx-serve src/plugins/deepseek_v41/kernels/dec_wq_b.metal at 60ae12c3 (adapted to tiles of rows).
 constexpr int K = 1280, D = 512, IHD = 128, NT = SGS * 32, PI = 16 / SGS, RQ = SGS * 2, UI = NI / 32, UQ = NQ / RQ;
 const uint tg = TILED ? threadgroup_position_in_grid.y : threadgroup_position_in_grid.x;
 // As in dec_in_proj, load a full last tile, suppress writes in its overlap.

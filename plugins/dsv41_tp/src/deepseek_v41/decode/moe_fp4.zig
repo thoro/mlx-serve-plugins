@@ -246,7 +246,7 @@ fn moeTwin(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: Kernels, ly: *con
     const y = try runTwinSum(sc, kern, g.rows, g.topk, d.n, d.hc, parts, unit.pre, unit.post, unit.comb);
     const logged = &twin_logged[@intFromBool(g.rows > max_rows)];
     if (!logged.*) {
-        log.info("[dsv41-moe-twin] engaged m9 rows={d} topk={d} experts={d} rank={d}\n", .{ g.rows, g.topk, g.experts, m.tp.rank });
+        log.info("[dsv41-moe-twin] engaged rows={d} topk={d} experts={d} rank={d}\n", .{ g.rows, g.topk, g.experts, m.tp.rank });
         logged.* = true;
     }
     return y;
@@ -325,7 +325,7 @@ pub fn runTwinSum(sc: *dsv41.Scope, kern: Kernels, rows: usize, topk: usize, n: 
     return twinLaunch(sc, kern.twin_sum, &.{ parts, x1, post, comb }, &shape, .bfloat16, .{ n, rows }, @min(twin_threads, n), &.{ .{ "N", n }, .{ "TOPK", topk }, .{ "HC", hc } }, true);
 }
 
-test "dsv41_tp m9: down uses its own plan from sixteen rows and limits the grid" {
+test "dsv41_tp moe twin: down uses its own plan from sixteen rows and limits the grid" {
     const t = std.testing;
     try t.expectEqual(Pass{ .span = 4, .shared = 4 }, downPass(15));
     try t.expectEqual(Pass{ .span = 3, .shared = 8 }, downPass(16));
@@ -340,9 +340,9 @@ test "dsv41_tp m9: down uses its own plan from sixteen rows and limits the grid"
     try t.expectEqual(18, twinGroups(g, 1, downPass(g.rows)));
 }
 
-test "m9 pack: every lane reads its original eight channels" {
+test "dsv41_tp moe twin: every lane of the pack reads its original eight channels" {
     const t = std.testing;
-    // Five 1024-channel blocks per production row and the first block of the next row.
+    // Five 1024-channel blocks a row and the first block of the next row.
     for (0..6) |block| for (0..32) |lane| for (0..4) |c| for (0..2) |half| {
         const word = block * 256 + c * 64 + lane + half * 32;
         const src = (word & ~@as(usize, 255)) + (word & 31) * 8 + ((word >> 5) & 7);

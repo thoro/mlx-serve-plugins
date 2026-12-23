@@ -1,4 +1,4 @@
-//! k1 `in_proj`: the attention input's collapse and norm, then q_kv, weights_proj, the compressor rows and the hc mixes.
+//! The attention input's collapse and norm, then q_kv, weights_proj, the compressor rows and the hc mixes.
 //! One or two rows are the single-launch kernel (`dec_in_proj.metal`, `FUSE`: every threadgroup collapses the stream itself);
 //! 3 or more rows run `dec_in_proj_stage.metal` first, so the stream is read once instead of once a threadgroup.
 //! copied_from: mlx-serve src/plugins/deepseek_v41/decode/in_proj.zig at 60ae12c3 (trimmed).

@@ -79,7 +79,7 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
     const on = host_drafts and draftsAllowed(settings_json.slice());
     if (!on) out.spec.native_stages = 0;
     if (host_drafts) @field(out.caps, drafts_bit) = drafts(out);
-    // The host counts the committed token in a block (`nativeBlock`); the pack's block is its drafts.
+    // The host counts the committed token in a block; the pack's block is its drafts.
     out.spec.native_block = c.dsv4_dspark_block_size + 1;
     return .ok;
 }
@@ -122,8 +122,7 @@ test "dsv41_tp: the caps ask the host for batched text decode and for nothing a 
     try testing.expect(parse(&mem.packDir(), .of(fixture.v41_config), .{}, null, true, &p).isOk());
     defer freeParsed(&p);
     const c = p.caps;
-    // What the host's `tensorSlots` reads (src/engines/mlx/cluster/distributed.zig): without any one of these it serves one
-    // request at a time.
+    // What the host reads of a tensor pair: without any one of these it serves one request at a time.
     try testing.expect(c.tensor_batched and c.batches_decode and c.owns_decode_state and c.slot_state and !c.streamed_weights);
     // The host decodes the longer requests one by one where a batch would pad them.
     try testing.expect(!c.batch_pads_kv);

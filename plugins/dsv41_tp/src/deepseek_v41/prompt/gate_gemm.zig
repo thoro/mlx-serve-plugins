@@ -52,7 +52,7 @@ fn kept(line: []const u8) bool {
     return !std.mem.startsWith(u8, line, "#pragma once") and !std.mem.startsWith(u8, line, "#include \"mlx/");
 }
 
-/// turboexl3's steel.zig `inlined`: `texts` in order, one line at a time, without the include guards and MLX's own
+/// `texts` in order, one line at a time, without the include guards and MLX's own
 /// includes.
 pub fn inlined(comptime texts: []const []const u8) []const u8 {
     comptime {
@@ -89,7 +89,7 @@ pub fn sentinel(comptime s: []const u8) [:0]const u8 {
     }
 }
 
-/// pg2's arrangement: MLX's steel NAX headers (the kit's), the loop, then MLX's kernel attribute on the generated
+/// MLX's steel NAX headers (the kit's), the loop, then MLX's kernel attribute on the generated
 /// definition (`[[kernel]]` becomes `[[kernel, max_total_threads_per_threadgroup(WM * WN * 32)]]`); the body's last line
 /// undefines the macro, so the explicit instantiation MLX appends keeps its plain `[[kernel]]`.
 pub const header: [:0]const u8 = sentinel(inlined(&.{ steel.defines, steel.type_traits, steel.integral_constant, steel.nax }) ++ "using namespace mlx::steel;\n" ++ kernelSource("plugins/deepseek_v41/kernels/gate_gemm_loop.metal") ++ "\n#define kernel kernel, max_total_threads_per_threadgroup(WM * WN * 32)\n");

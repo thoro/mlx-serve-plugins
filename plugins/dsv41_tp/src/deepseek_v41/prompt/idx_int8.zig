@@ -50,7 +50,7 @@ pub const unit_weight_exp = 40;
 
 /// Whether a prompt chunk's launches should take the int8 scorer, from the counts of the chunk before it: the coded
 /// share of its cells, coded query rows times coded key tiles, is at least three fifths. A refused row or tile costs
-/// more on the int8 scorer's bf16 arm than on the wide scorer, so under about half coded the wide scorer is the faster.
+/// more on the int8 scorer's bf16 arm than on the wide scorer.
 pub fn worth(rows: u64, rows_coded: u64, tiles: u64, tiles_coded: u64) bool {
     if (rows == 0 or tiles == 0) return false;
     return 5 * @as(u128, rows_coded) * tiles_coded >= 3 * @as(u128, rows) * tiles;

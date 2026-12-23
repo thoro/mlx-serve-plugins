@@ -1,4 +1,4 @@
-//! copied_from: mlx-serve src/plugins/deepseek_v41/kernels/rope_tail.metal at 60ae12c3 (imports rewired to the plugin kit).
+//! copied_from: mlx-serve src/plugins/deepseek_v41/kernels/rope_tail.metal at 60ae12c3 (trimmed).
 const uint i = thread_position_in_grid.x;
 const int D = x_shape[x_ndim - 1];
 const int c = i % D, row = i / ROW;
@@ -14,12 +14,10 @@ if (c >= head) {
 }
 if (QK != 0) {
   float amax = metal::abs(r);
-  for (ushort m = (QK == 3 ? 8 : 16); m > 0; m >>= 1) amax = metal::max(amax, metal::simd_shuffle_xor(amax, m));
+  for (ushort m = (QK == 2 ? 8 : 16); m > 0; m >>= 1) amax = metal::max(amax, metal::simd_shuffle_xor(amax, m));
   float scale;
-  if (QK == 1) scale = dsv41_pow2ceil(metal::max(amax, 1e-4f) * (1.0f / 448.0f));
-  else if (QK == 2) scale = dsv41_pow2ceil(metal::max(amax, 6.0f * 1.17549435e-38f) * (1.0f / 6.0f));
+  if (QK == 1) scale = dsv41_pow2ceil(metal::max(amax, 6.0f * 1.17549435e-38f) * (1.0f / 6.0f));
   else scale = dsv41_fp8_roundtrip(metal::max(amax, 6.0f * 0.001953125f) / 6.0f);
-  r = QK == 1 ? dsv41_fp8_roundtrip(metal::clamp(r / scale, -448.0f, 448.0f)) * scale
-             : dsv41_e2m1(metal::clamp(r / scale, -6.0f, 6.0f)) * scale;
+  r = dsv41_e2m1(metal::clamp(r / scale, -6.0f, 6.0f)) * scale;
 }
 out[i] = OT(T(r));

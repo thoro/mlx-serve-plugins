@@ -679,7 +679,7 @@ fn draftVerifyGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.Forwa
         out.round = .{ .n = rows, .rows = rows, .position = r.st.verify.?.n0 };
         @memcpy(out.round.tokens[0..rows], r.ids[0..rows]);
     }
-    // The host now samples, decides each prefix and broadcasts its verdict.
+    // The host samples, decides each prefix and broadcasts its verdict.
     return .ok;
 }
 
@@ -965,8 +965,8 @@ fn fakeGatherAt(comptime back: usize, comptime skew: i32) *const fn (?*anyopaque
     }.call;
 }
 
-/// The host's weight load for this plugin on a tensor pair: the options `loadModelWeights` passes (mlx-serve
-/// src/sdk/config/model.zig), which the kit does not export, over the kit's own loader.
+/// The host's weight load for this plugin on a tensor pair: the options the server passes, which the kit does not export,
+/// over the kit's own loader.
 fn hostLoad(dir: []const u8, parsed: *const abi.Parsed) !kit.weights.resident.Weights {
     const load_weights = kit.weights.load;
     const Keep = struct {

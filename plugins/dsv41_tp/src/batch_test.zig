@@ -1,6 +1,5 @@
-//! The reference on the pair is B3 with the same 16 requests. Repeats of one batch and the two
-//! ranks must match bit for bit. Different batch shapes may round apart (#727). Here a fixed token
-//! stream keeps prefixes aligned, so at every such row a changed winner must be close to the lone one.
+//! Repeats of one batch and the two ranks must match bit for bit. Different batch shapes may round apart. Here a fixed
+//! token stream keeps prefixes aligned, so at every such row a changed winner must be close to the lone one.
 //! This fixture supplies the other rank's part element by element. pair_test.zig runs both ranks.
 
 const std = @import("std");
@@ -711,7 +710,8 @@ fn checkWoA(m: *const dsv41.Dsv41Model) !void {
     for (lone, 0..) |y, i| try expectRow("inverse RoPE", heads, lone.len, i, y);
 }
 
-/// The M9 launches, which a Mac's matrix units leave to narrow rows. Compare both sides of the second-plan boundary, including a partial four-row gate group.
+/// The twin launches, which a Mac's matrix units leave to narrow rows. Compare both sides of the second-plan boundary,
+/// including a partial four-row gate group.
 /// All rows share expert zero; their other experts rotate and change slot order.
 fn checkMoeTwin(m: *dsv41.Dsv41Model) !void {
     const nax = m.batch.moe_nax;

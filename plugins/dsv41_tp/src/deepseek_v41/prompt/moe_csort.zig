@@ -1,5 +1,5 @@
 //! Stable counting sort of routed prompt slots and the gate/up and down tiles of the same expert runs.
-//! copied_from: mlx-serve src/plugins/deepseek_v41/prompt/moe_csort.zig at 60ae12c3 (imports rewired to the plugin kit).
+//! copied_from: mlx-serve src/plugins/deepseek_v41/prompt/moe_csort.zig at 60ae12c3 (trimmed).
 const dz = @import("../deepseek_v41.zig");
 const mlx = @import("mlx_serve").mlx;
 const source = @import("../../kernel_text.zig").source;

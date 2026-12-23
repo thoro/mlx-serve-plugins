@@ -1,5 +1,5 @@
-//! copied_from: mlx-serve src/plugins/deepseek_v41/kernels/moe_act_rows.metal at 60ae12c3.
-// moe_act_rows (deepseek_v41.zig `actRows`): a decode-width MoE activation as its op chain makes it, one thread an
+//! copied_from: mlx-serve src/plugins/deepseek_v41/kernels/moe_act_rows.metal at 60ae12c3 (trimmed).
+// moe_act_rows (draft_act.zig): a decode-width MoE activation as its op chain makes it, one thread an
 // output: gate and up widened to f32, MLX's minimum (gate, limit) and clip (up, -limit, limit), each keeping a NaN first
 // operand, the sigmoid of the clamped gate read from `sig` (MLX's own f32 sigmoid of every bf16 value; the clamped gate
 // is one, so its top 16 bits index it), the chain's two products in its order, the routing weight's product where W,

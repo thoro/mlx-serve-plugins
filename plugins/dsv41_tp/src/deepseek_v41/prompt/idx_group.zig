@@ -1,15 +1,11 @@
-//! A wide prompt layer's indexer spans in groups, MLX-free (the MLX side is a few lines in deepseek_v41.zig's
-//! `wideLayer`). Std only, tested by `zig build test`.
+//! A wide prompt layer's indexer spans in groups. Std only: the MLX side is in deepseek_v41.zig's `wideLayer`.
 //!
-//! An index layer (`ly.idx`) runs its indexer once a 256-row attention span (`attention` -> `indexer`), and a span holds
-//! `[span, nb]` cells of scratch until its picks are made: the f32 scores, and in the layers after the candidate source
-//! the candidate mask (bool) and the masked scores (f32), 9 bytes a cell at most (`cell_bytes`). The layer's spans are
-//! built before the layer is evaluated, and MLX frees a span's scratch only once the GPU has run its picks, so a layer
-//! can hold every span's scratch at once: 64 spans x 256 rows x nb cells, about 38 GB at nb 262144 (a 256K prompt).
-//! `groupSpans` is how many spans the layer builds before it evaluates their picks: all of them
-//! while the whole layer's scratch fits in `bound_bytes`, so short prompts run exactly as before, else the most spans
-//! whose scratch fits, at least one. Each span's own graph is untouched (the same kernels over the same inputs), so its
-//! bytes are; only where the layer's evaluation is cut moves.
+//! An index layer runs its indexer once a 256-row attention span, and a span holds `[span, nb]` cells of scratch until its
+//! picks are made: the f32 scores, and in the layers after the candidate source the candidate mask (bool) and the masked
+//! scores (f32), 9 bytes a cell at most (`cell_bytes`). The layer's spans are built before the layer is evaluated, and MLX
+//! frees a span's scratch only once the GPU has run its picks, so a long prompt's layer would hold tens of gigabytes.
+//! `groupSpans` is how many spans the layer builds before it evaluates their picks: all of them while the layer's scratch
+//! fits in `bound_bytes`, else the most spans that fit, at least one. Only where the evaluation is cut moves.
 //!
 //! The split: a tensor group's ranks hold the same index queries and keys, so each scores only its own rows of a span
 //! and one all-gather a group hands every rank all the picks (`partRows`, deepseek_v41.zig's `idxSplitGroup`). A rank's

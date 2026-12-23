@@ -23,7 +23,7 @@ pub const lru_bytes: u64 = 256 << 20;
 const pool_threads = 64;
 
 /// A pthread mutex: the LRU's users are the prefetch threads, GCD workers and the model's thread, with no `Io` among them.
-/// None on Windows, which opens no Engram table (`engram.Table.open`).
+/// None on Windows, which opens no Engram table (`engram.Table.openFor`).
 const Lock = struct {
     m: if (windows) struct {} else std.c.pthread_mutex_t = .{},
     const windows = builtin.os.tag == .windows;

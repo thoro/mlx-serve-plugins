@@ -12,11 +12,8 @@ const Config = @import("config.zig").Config;
 const shard_mod = @import("mlx_serve").weights.shard;
 const table_files = @import("../engram_table.zig");
 const QuantMode = @import("mlx_serve").quant.params.QuantMode;
-/// the tables read past the page cache through their blocks.
 const eg_read = @import("prompt/engram_read.zig");
 const edir = @import("prompt/engram_direct.zig");
-/// the Engram LRU a decode read takes its rows from, its misses
-/// read on a pool; a prompt grid's rows and the rounds' bonus rows go into it.
 const edec = @import("decode/engram_decode.zig");
 
 pub const Positions = [2][2]usize;
@@ -222,7 +219,7 @@ pub fn loadTokenMap(gpa: std.mem.Allocator, dir_path: []const u8, vocab: u32, co
     return map;
 }
 
-/// V4.1's map (`tests/dump_dsv41_token_map.py`): one bit per token id, set where
+/// V4.1's map: one bit per token id, set where
 /// the token opens the next compressed id, then every other token's id as a u32.
 const v41_token_map = @embedFile("../fixtures/dsv41_engram_token_map.bin");
 
@@ -264,7 +261,7 @@ pub const Table = struct {
     s_stride: u64,
     slen: usize,
     b_off: u64 = 0,
-    /// The table sits in a shard the preflight bills (`preflight.modelDiskBytes`), so `shardBytes` takes it back out.
+    /// The table sits in a shard the server's preflight bills, so `shardBytes` takes it back out.
     in_shards: bool = false,
     /// The codes' own descriptor, which reads past the page cache (`openCodes`); -1: none.
     cfd: c_int = -1,

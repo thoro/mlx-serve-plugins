@@ -34,8 +34,8 @@ var engaged_logged = false;
 var mapped_engaged_logged = false;
 var paired_engaged_logged = false;
 
-/// Tile configuration by mean rows per expert and K. The 96+-row rungs differ from oMLX's: MLX 0.32.3 schedules row
-/// tiles itself, which the plain db 96-row tile-on-x layout fits better than a seg tile. The paired gate/up kernel keeps seg 128.
+/// Tile configuration by mean rows per expert and K. The 96+-row rungs differ from oMLX's: MLX schedules row tiles
+/// itself, which the plain db 96-row tile-on-x layout fits. The paired gate/up kernel keeps seg 128.
 pub fn plan(rows: c_int, experts: c_int, k: c_int, n: c_int, paired: bool) Plan {
     if (@rem(k, 64) != 0 or @rem(n, 64) != 0) return .{ .sched = .seg, .bm = 64, .bk = 64, .gx = 0, .pad = 0 };
     const per_expert = @divTrunc(rows, @max(experts, 1));
@@ -389,7 +389,7 @@ fn modeName(mx: bool, group: u32) [*:0]const u8 {
 fn armed(key: CanaryKey, s: mlx.mlx_stream) bool {
     if (canaries.get(key)) |ok| return ok;
     // The canary runs inside a prefill forward: an error an earlier op latched belongs to
-    // that forward and must reach its `checkError`, so drop only a latch the canary raised.
+    // that forward and must reach its check, so drop only a latch the canary raised.
     const had_error = mlx.errorPending();
     const ok = canary(key, s) catch blk: {
         mlx.dropLatchedErrorUnless(had_error);

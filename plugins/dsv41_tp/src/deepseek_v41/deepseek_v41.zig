@@ -1,14 +1,9 @@
-//! DeepSeek-V4.1 (deepseek_v41), served from MLX ops. Its own module beside
-//! deepseek_v4: V4.1 shares compressed KV and index keys across layers,
-//! prefilters candidate blocks, staggers the hyper-connections (each sublayer
-//! collapses with the mix the previous one computed), adds Engram, and has no
-//! hash-routed layers. References: DeepSeek's inference/model.py (rev
-//! dba1be0a) and mlx-lm's deepseek_v41.py; fixtures from
-//! tests/dump_dsv41_fixtures.py.
+//! DeepSeek-V4.1, served from MLX ops: compressed KV and index keys shared across layers, prefiltered candidate blocks,
+//! staggered hyper-connections (each sublayer collapses with the mix the previous one computed) and Engram. References:
+//! DeepSeek's inference/model.py (rev dba1be0a) and mlx-lm's deepseek_v41.py.
 //!
 //! Each request has a state of its own (`State`), which every forward is handed; `batch.zig` runs several in one step.
-//! A chunk runs one layer at a time over all of its spans: each layer's
-//! experts are read once per chunk.
+//! A chunk runs one layer at a time over all of its spans, so each layer's experts are read once per chunk.
 //! copied_from: mlx-serve src/plugins/deepseek_v41/deepseek_v41.zig at 60ae12c3 (trimmed).
 const std = @import("std");
 const builtin = @import("builtin");
@@ -498,7 +493,6 @@ pub const Dsv41Model = struct {
     /// from an arange per call otherwise): gate/up `[1, k]` zeros, down `[1, k]` 0..k-1.
     lhs_gu: A = none,
     lhs_dn: A = none,
-    /// `qat` per kind, compiled at init (null: the op chain).
     /// Per trunk layer: its decode-width stretches compiled (`Region`).
     regions: []LayerRegions = &.{},
     /// Arrays made at load (casts, reshapes, stacks); freed in `deinit`.
@@ -858,8 +852,6 @@ fn loadHc(m: *Dsv41Model, w: *const Weights, comptime pfx: []const u8, li: usize
     };
 }
 
-/// Routed experts: stacked banks under the pack's names, or per-expert
-/// tensors stacked here.
 /// `a` and `b` (same quantized format) as one array of their rows stacked
 /// along `axis`; the originals released (owned, or the weights map's).
 fn fuseRows(m: *Dsv41Model, w: *Weights, a: Lin, b: Lin, axis: c_int) !?Lin {
@@ -973,6 +965,7 @@ fn oneExpert(m: *Dsv41Model, b: Bank) !Bank {
     return out;
 }
 
+/// Routed experts: stacked banks under the pack's names, or per-expert tensors stacked here.
 fn loadExperts(m: *Dsv41Model, w: *Weights, comptime pfx: []const u8, li: usize, n_experts: usize, inter: usize) !Experts {
     const d = m.cfg.hidden_size;
     if (getOpt(w, pfx ++ ".{d}.ffn.experts.gate_proj.weight", .{li}) != null) return .{
@@ -1170,7 +1163,7 @@ pub const ATTN_SPLIT_SOURCE = ATTN_DEC_BODY ++ kernelSource("plugins/deepseek_v4
 /// `ATTN_DEC_SOURCE` ends); one thread a channel.
 pub const ATTN_MERGE_SOURCE = kernelSource("plugins/deepseek_v41/kernels/attn_merge.metal");
 
-/// Swept on M5 Ultra over 4..8 simdgroups and 1..4 rows a pass: 8 x 1.
+/// The simdgroups of a threadgroup of `ATTN_SPLIT_SOURCE`.
 pub const ATTN_DEC_NSG = 8;
 
 /// A wide span's softmax, one simdgroup per (row, head): the raw window scores
@@ -1238,8 +1231,8 @@ pub const AttnStages = struct {
     }
 };
 
-/// The position from which a full piece's spans' attention is evaluated stage by stage (`AttnStages`), as prod's
-/// pair is set; before it, span by span. Only the commit order moves, never a word.
+/// The position from which a full piece's spans' attention is evaluated stage by stage (`AttnStages`);
+/// before it, span by span. Only the commit order moves, never a word.
 const attn_order_from: usize = 196608;
 
 pub const GatherAttn = struct {
@@ -1357,7 +1350,7 @@ pub const TOPK_SOURCE = kernelSource("plugins/deepseek_v41/kernels/topk.metal");
 
 pub const TOPK_HEADER = kernelSource("plugins/deepseek_v41/kernels/topk_header.metal");
 
-/// `hcSplit`'s projection: per row, the 24 mixing logits of the flattened
+/// The hyper-connection mixes: per row, the 24 mixing logits of the flattened
 /// stream, rms-scaled, times scale plus base. One threadgroup an R-row x M-mix
 /// tile, so each fn and stream load serves the tile; every (row, mix) dot keeps
 /// `HC_STAGE_SOURCE`'s order (thread tid the terms k = tid + c * TG in c order,
@@ -1425,7 +1418,7 @@ pub const MOE_HEADER = gather_qmv.GQMV_AFFINE_HEADER ++ mxfp8_qmv.HEADER ++ kern
 pub const MOE_GU_SOURCE = kernelSource("plugins/deepseek_v41/kernels/moe_gu.metal");
 
 /// One token's routed down projections summed in f32 in slot order, plus the
-/// shared expert's (`withShared`), then the hc expand (`hcExpand`) into the
+/// shared expert's, then the hc expand (`hcExpand`) into the
 /// new stream; RPS rows a simdgroup. Every rounding where the composed path
 /// takes it.
 pub const MOE_DN_SOURCE = kernelSource("plugins/deepseek_v41/kernels/moe_dn.metal");
@@ -1436,8 +1429,7 @@ pub const MOE_DN_SOURCE = kernelSource("plugins/deepseek_v41/kernels/moe_dn.meta
 pub const MOE_ACT_SOURCE = kernelSource("plugins/deepseek_v41/kernels/moe_act.metal");
 
 /// A prefill MoE call's combine, one element a thread: the row's K sorted down
-/// rows (`inv` names them) summed in f32 plus the shared expert, rounded once to
-/// T; what unsort, the f32 sum over K and `addShared` did in five passes.
+/// rows (`inv` names them) summed in f32 plus the shared expert, rounded once to T.
 pub const MOE_COMBINE_SOURCE = kernelSource("plugins/deepseek_v41/kernels/moe_combine.metal");
 
 pub const MOE_ACT_INS = [_][*:0]const u8{ "y", "wts", "lim" };
@@ -1445,9 +1437,8 @@ pub const MOE_COMBINE_INS = [_][*:0]const u8{ "dn", "inv", "sh" };
 
 /// One output element a thread: rows of ROW elements, the last RD of each
 /// D-wide vector roped (MLX `fast::rope`'s traditional pairs and math), then
-/// QK's activation round trip over blocks inside one simdgroup (`Qat`:
-/// 1 fp8 / 32 / ue8m0, 2 fp4 / 32 / ue8m0, 3 fp4 / 16 / e4m3), rounded to
-/// T, written as OT.
+/// QK's activation round trip over blocks inside one simdgroup (0 none, else
+/// `Qat`), rounded to T, written as OT.
 pub const ROPE_TAIL_SOURCE = kernelSource("plugins/deepseek_v41/kernels/rope_tail.metal");
 
 /// e4m3 encode/decode exactly as MLX's `fp8_e4m3` (which takes it from
@@ -1455,7 +1446,7 @@ pub const ROPE_TAIL_SOURCE = kernelSource("plugins/deepseek_v41/kernels/rope_tai
 pub const FP8_HEADER = kernelSource("plugins/deepseek_v41/kernels/fp8_header.metal");
 
 /// `kvRow` after its projection, one threadgroup (D threads) a row: MLX's
-/// rms_norm, the tail rope, then (QAT) the fp8 / 32 / ue8m0 round trip.
+/// rms_norm, the tail rope, then the fp8 / 32 / ue8m0 round trip.
 pub const KV_ROW_SOURCE = kernelSource("plugins/deepseek_v41/kernels/kv_row.metal");
 
 /// `text` with its one `old` replaced by `new`. A compile error where `old` is not there exactly once, so an edit to
@@ -1811,9 +1802,9 @@ pub fn residentDiskBytes(gpa: std.mem.Allocator, dir: []const u8, cfg: *const Co
     }
     // Its rows' LRU fills on every load.
     if (cfg.dsv41_n_engram_layers > 0) total +|= edec.lru_bytes;
-    // Check room for the local copy. The bill is for the whole group before tensorShare.
+    // Check room for the local copy. The bill is for the whole group, before the host takes a rank's share.
     if (useEngramScales((scales + 1) / 2)) total +|= scales;
-    // The whole model's copies: a tensor rank's bill is its share of the whole (`distributed.tensorShare`).
+    // The whole model's copies: the host bills a tensor rank its share of the whole.
     total +|= denseKeepBytes(cfg);
     return total;
 }
@@ -2283,9 +2274,9 @@ pub fn initState(m: *const Dsv41Model, gpa: std.mem.Allocator) !State {
 
 // ── numerics ──────────────────────────────────────────────────────────────
 
-/// The reference's activation quant round trips (`act_quant`, `fp4_act_quant`):
-/// fp8 / 32 / ue8m0, fp4 / 32 / ue8m0, fp4 / 16 / e4m3 (`ROPE_TAIL_SOURCE`).
-pub const Qat = enum { fp8_ue8m0, fp4_ue8m0, fp4_e4m3 };
+/// The activation quant round trips `ROPE_TAIL_SOURCE` makes (`fp4_act_quant` in the reference): fp4 / 32 / ue8m0 and
+/// fp4 / 16 / e4m3. The window rows' fp8 one is `KV_ROW_SOURCE`'s.
+pub const Qat = enum(c_int) { fp4_ue8m0 = 1, fp4_e4m3 = 2 };
 
 /// Rope on the last `rd` channels of `x` `[L, D]` or `[L, H, D]`, row k at
 /// position `scale * (offset + k)`, adjacent pairs, in f32, then `qk`'s round
@@ -2312,7 +2303,7 @@ pub fn ropeQatOn(sc: *Scope, m: *const Dsv41Model, kern: mlx.mlx_fast_metal_kern
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, @intCast(@min(n, 256)), 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "RD", @intCast(m.cfg.dsv4_rope_head_dim)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "ROW", ci(n / dim(x, 0))));
-    const kind: c_int = if (qk == null) 0 else @as(c_int, @backingInt(qk.?)) + 1;
+    const kind: c_int = if (qk) |q| @backingInt(q) else 0;
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "QK", kind));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "OT", out_dt orelse dt));
@@ -2379,7 +2370,7 @@ pub fn ropeTailPairs(sc: *Scope, m: *const Dsv41Model, x: A, periods: A, offset:
     return sc.res(mlx.mlx_vector_array_get(&o, ov, 0), &o);
 }
 
-/// A wide layer's query tails (q_tail.zig): by pair with `Dsv41Model.rope_pairs`, else `ropeTailOnly`.
+/// A wide layer's query tails (q_tail.zig): by pair from 256 rows on, the same words.
 fn ropeQTail(sc: *Scope, m: *const Dsv41Model, x: A, periods: A, offset: A) !A {
     return if (dim(x, 0) >= 256) ropeTailPairs(sc, m, x, periods, offset) else ropeTailOnly(sc, m, x, periods, offset);
 }
@@ -2391,7 +2382,7 @@ pub fn ropeFor(m: *const Dsv41Model, li: usize) *const Rope {
 pub const Split = struct { pre: A, post: A, comb: A };
 pub const Normed = struct { sp: Split, h: A };
 
-/// `hcSplit` of `x` plus the rms-normed collapse of `x` with `cpre` (the
+/// The mixes of `x` plus the rms-normed collapse of `x` with `cpre` (the
 /// previous mix: the staggered hyper-connections). A decode-width block is one
 /// stage (`hcStage`), a wide one the mix and norm kernels.
 pub fn hcPreNorm(sc: *Scope, m: *const Dsv41Model, x: A, cpre: A, hc: *const Hc, norm_w: A) !Normed {
@@ -2892,7 +2883,7 @@ pub fn hcExpandNormLaunch(sc: *Scope, m: *const Dsv41Model, x: A, y: A, sp: *con
     const D = dim(x, 2);
     const dt = mlx.mlx_array_dtype(x);
     const tg = m.hc_tg;
-    // The expand reads `y` in the stream's dtype (`hcExpandScratch`'s cast).
+    // The expand reads `y` in the stream's dtype.
     const yt = try sc.astype(y, dt);
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
@@ -3280,8 +3271,8 @@ pub fn useIndexNax(q: A, keys: A) bool {
     return dim(q, 0) > region_rows and dim(keys, 0) > 0 and (dt == .bfloat16 or dt == .float16) and dim(q, 1) > 0 and dim(q, 1) <= 128 and dim(q, 2) % 16 == 0 and dim(q, 2) <= 128;
 }
 
-/// `indexScores` given the keys' int8 codes (`indexCodes`; null: none) and, where the caller made them, the queries'
-/// (`queryCodes`), and the scores `after` which the launch is to run (null: no order).
+/// The index scores of `q` against `keys`, with the keys' int8 codes (`kc`; null: none), the queries' where the caller
+/// made them (`qc`), and the scores `after` which the launch is to run (null: no order).
 /// The wide NAX scorer then runs its coded rows and key tiles on the int8 matrix unit: the same words.
 pub fn indexScoresCoded(sc: *Scope, m: *const Dsv41Model, q: A, keys: A, kc: ?IdxCodes, qc: ?IdxCodes, after: ?A, weights: A, wscale: f32, p0: usize, ratio: usize) !A {
     if (useIndexNaxWide(q, keys))
@@ -3357,7 +3348,7 @@ pub fn indexScoresWide(sc: *Scope, m: *const Dsv41Model, q: A, keys: A, kc: ?Idx
 
 /// Int8 codes of 128-channel vectors (`c`, shaped like the vectors) and each vector's unit exponent (`e`), -128 where
 /// the integer route leaves the vector to the bf16 scorer (prompt/idx_int8.zig `encode`). `n`: the leading vectors
-/// the codes stand for. `x`: the vectors as bf16, where `queryCodes` made them.
+/// the codes stand for. `x`: the vectors as bf16, where the query coder made them.
 pub const IdxCodes = struct { c: A, e: A, n: usize, x: A = none, balance: idx8.Balance = .off };
 
 pub fn codeVectors(sc: *Scope, m: *const Dsv41Model, x: A, cast: bool, balance: idx8.Balance) !IdxCodes {
@@ -3691,7 +3682,7 @@ pub fn attnMergeBlocks(sc: *Scope, m: *const Dsv41Model, kern: mlx.mlx_fast_meta
 }
 
 /// Threadgroups a (row, head) splits its `rows` (window + selected) into: one
-/// per 160 rows, swept on M5 Ultra at 80..1000.
+/// per 160 rows, eight at most.
 pub fn attnSplits(rows: usize) c_int {
     return @intCast(@max(1, @min(8, rows / 160)));
 }
@@ -3794,9 +3785,9 @@ fn seqSources(sc: *Scope, m: *Dsv41Model, li: usize, sp: *const Spans, h: A, r: 
     return n;
 }
 
-/// `seqQkv` with the query latent and window rows as one gather (`seqGatherPacked`), and the compressor's and indexer's
-/// rows as a second (`comp`: the layer compresses). Each gather starts with what it sends (`seqGatherStart`) and crosses
-/// while the next projection runs.
+/// Both ranks' attention inputs: the query latent and window rows as one gather (`seqGatherPacked`), and the
+/// compressor's and indexer's rows as a second (`comp`: the layer compresses). Each gather starts with what it sends
+/// (`seqGatherStart`) and crosses while the next projection runs.
 fn seqQkvPacked(sc: *Scope, m: *Dsv41Model, li: usize, sp: *const Spans, periods: A, h: A, r: seq_split.Rows, tail: bool, comp: bool) !SeqAttnIn {
     const ly = &m.layers[li];
     const local = try ownedQkvLatent(sc, m, ly, h, sp.L, r);
@@ -4264,16 +4255,16 @@ fn blockPicks(sc: *Scope, m: *const Dsv41Model, li: usize, scores: A, p0: usize,
     return dkern.topk.selectWide(sc, m, &m.dec.topk, scores, p0, r);
 }
 
-/// `indexerQ` on the fused score and top-k kernels; null (nothing moved) where they decline. The candidate source's
-/// blocks then travel as ids `[L, kb]` i32, which only this path reads (the chain's are a bool mask).
 var idx_short_logged = false;
 
+/// `indexerQ` on the fused score and top-k kernels; null (nothing moved) where they decline. The candidate source's
+/// blocks then travel as ids `[L, kb]` i32, which only this path reads (the chain's are a bool mask).
 fn indexerFused(sc: *Scope, m: *Dsv41Model, li: usize, w: A, q: A, keys: A, p0: usize, r: usize, sh: *Shared) !?A {
     const src = m.cfg.dsv41_candidate_source;
     const made = src >= 0 and li == @as(usize, @intCast(src));
     const cand = if (src >= 0 and li > @as(usize, @intCast(src))) sh.cand else none;
     if (cand.ctx != null and mlx.mlx_array_dtype(cand) != .int32) return null;
-    // `idx_short`: every key the rows reach is a pick, so the picks are their reach whatever the scores; the queries
+    // Where every key the rows reach is a pick, the picks are their reach whatever the scores; the queries
     // and weights are then never evaluated.
     if (cand.ctx == null and dkern.idx_score.serves(q, w, keys, r)) {
         if (try dkern.topk.reachPicks(sc, dkern.topk.Geom.of(m), &m.dec.topk, dim(q, 0), dim(keys, 0), p0, r)) |picks| {
@@ -4491,7 +4482,7 @@ fn promptRoutes(sc: *Scope, m: *const Dsv41Model, e: *const Experts, x: A, idx: 
     return r;
 }
 
-/// `moePrefill`. With `heads`, its gate-up activation is added there, so a caller can commit the gate and up gathers
+/// A prompt's MoE call. With `heads`, its gate-up activation is added there, so a caller can commit the gate and up gathers
 /// before the down gathers (`halfExperts`).
 fn moePrefillHeads(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, idx: A, wts: A, sh: A, heads: ?*std.ArrayList(A)) !A {
     const e = &ly.experts;
@@ -4539,12 +4530,10 @@ fn combineEpiWeight(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !?
 
 pub const Routes = struct { idx: A, wts: A };
 
-/// sqrt-softplus scores; the bias picks the top-k, the unbiased scores
-/// (normalized, times the routed scale) weigh them.
 /// f32 router logits `x @ gate_w^T`: the GEMV kernel at decode width, one f32 matmul once the rows are many.
 pub fn gateLogits(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !A {
     if (dim(x, 0) > region_rows) {
-        // the chain as one launch where MLX runs its regular NAX kernel (the same words).
+        // The chain as one launch where MLX runs its regular NAX kernel (the same words).
         if (try ggemm.router(sc.s, x, ly.gate_w)) |y| return sc.keep(y);
         const w = try sc.astype(ly.gate_w, .float32);
         return try sc.matmul(try sc.astype(x, .float32), try sc.transpose(w, &.{ 1, 0 }));
@@ -4552,8 +4541,8 @@ pub fn gateLogits(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !A {
     return gateRows(sc, m, ly, x);
 }
 
-/// M9 shares gate words across four BF16 rows and sums two experts per simdgroup.
-/// Each row keeps the one-row reduction order, including a partial final group.
+/// The router of a few rows: from `twin_from` rows on a simdgroup shares its gate words across four rows and sums two
+/// experts. Each row keeps the one-row reduction order, including a partial final group.
 pub fn gateRows(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !A {
     const L = dim(x, 0);
     const E = dim(ly.gate_w, 0);
@@ -4954,7 +4943,7 @@ fn engramCst(sc: *Scope, m: *const Dsv41Model) !A {
 fn engramGateLaunchTg(sc: *Scope, m: *const Dsv41Model, kernel: mlx.mlx_fast_metal_kernel, inputs: []const A, x: A, tg: usize) !A {
     const c = &m.cfg;
     const d = c.hidden_size;
-    // Reduction assumes `tg` is 1 or a simdgroup multiple <= 1024; kernels guard register caching on `engramCachedInRegs`.
+    // Reduction assumes `tg` is 1 or a simdgroup multiple <= 1024.
     std.debug.assert(tg == 1 or (tg % 32 == 0 and tg <= 1024));
     std.debug.assert(d == dim(x, -1));
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
@@ -4978,7 +4967,7 @@ fn engramGateLaunch(sc: *Scope, m: *const Dsv41Model, kernel: mlx.mlx_fast_metal
     return engramGateLaunchTg(sc, m, kernel, inputs, x, mlxRowReduceThreads(m.cfg.hidden_size));
 }
 
-/// `engramGateOps` as one kernel (`ENGRAM_SOURCE`), a threadgroup a (row, copy).
+/// Engram's gated add as one kernel (`ENGRAM_SOURCE`), a threadgroup a (row, copy).
 pub fn engramGate(sc: *Scope, m: *const Dsv41Model, qk: A, x: A, kv: A) !A {
     const cst = try engramCst(sc, m);
     return engramGateLaunch(sc, m, m.engram_kernel, &.{ x, kv, qk, cst }, x);
@@ -4993,7 +4982,7 @@ fn mlxRowReduceThreads(n: usize) usize {
     return @min(1024, ((n + 3) / 4 + 31) / 32 * 32);
 }
 
-/// `engramGateOps` for one (row l, copy j) of the stream `x` [L, hc, D], `kv` the `wkv` rows
+/// Engram's gated add for one (row l, copy j) of the stream `x` [L, hc, D], `kv` the `wkv` rows
 /// [L, (hc + 1) * D]: the three row sums in MLX's order (`mlxRowReduceThreads`: each thread its
 /// 4-wide blocks then its tail, simd sums, then the simdgroup partials), then every op of the
 /// chain in its order, uncontracted, so the bits are the chain's. cst = {1 / D, eps, 1 / sqrt(D)}.
@@ -5162,7 +5151,7 @@ fn tpFfn(sc: *Scope, m: *Dsv41Model, li: usize, x: A, ao: A, sa: *const Split, p
 }
 
 /// The routed and shared rows this rank holds on the fused mxfp4 launches or, from the deal's `from` rows, their twin (the
-/// same words a row), as `[R, dim]`; null where they decline or R passes the group's cap (`tp_moe_rows`).
+/// same words a row), as `[R, dim]`; null where they decline or R passes `tp_moe_cap`.
 pub fn moeFused(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, h: A, idx: A, wts: A) !?A {
     const kf = m.dec.moe_fp4;
     const R = dim(h, 0);
@@ -6141,9 +6130,8 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
             hold(&sp.whole[0], if (one) xg else none);
             hold(&sp.whole[1], if (one) pf.sp.pre else none);
         }
-        // The new streams (the call's tail kernel and its inputs' small ops) committed at the last group's end, before this group's and the layer's scopes are torn down: the GPU runs them during the
-        // teardown and the layer's last eval (runLayers) finds them under way. The holds above have just freed the
-        // previous streams, so the new ones take their place in the live set.
+        // The new streams are committed at the last group's end, before the scopes are torn down: the GPU runs them
+        // during the teardown. The holds above have just freed the previous streams, so the new ones take their place.
         if (k1 == n_spans) try asyncEvalAll(&.{xg});
     }
     // The kept projection outputs: the attention projections' large outputs (evaluated by the routed call) kept past
@@ -6825,7 +6813,7 @@ pub fn firstWhole(m: *const Dsv41Model, hist: []const u32, pos: usize, ids: []co
 }
 
 /// Whether a chunk of `rows` rows runs whole on the tiles its lead and its rest run on, so the cut moves no word. A chunk
-/// under `WIDE_HALVES` rows runs whole too: its halves are too short for the wide tiles, and its words measured the same.
+/// under `WIDE_HALVES` rows runs whole too: its halves are too short for the wide tiles.
 fn wholeServes(m: *const Dsv41Model, rows: usize, lead: usize) bool {
     if (rows < WIDE_HALVES) return true;
     if (sequenceRows(m, rows, m.span) == null) return false;
@@ -6877,7 +6865,7 @@ fn sampleRows(m: *const Dsv41Model, hist: []const u32, ids: []const u32) ?[2]usi
     return .{ held, asked };
 }
 
-/// The rows of a prompt's chunk, the width prod's pair serves at: past 16384 rows a chunk runs as two wide halves.
+/// The rows of a prompt's chunk: past 16384 rows it runs as two wide halves.
 pub const prompt_chunk: usize = 32768;
 
 /// Where the prompt chunk at `pos` ends, for a prompt whose first `prefix` ids run in chunks (its last id is a step of

@@ -28,7 +28,6 @@ pub const min_bytes: u64 = 64 << 20;
 pub const max_kept = 4;
 
 /// The references a layer keeps (`layerEnd`) until the next wide layer's `release`.
-/// This file's process state, one copy across `-Dunits` units.
 const State = struct {
     kept: [max_kept]A = undefined,
     n_kept: usize = 0,

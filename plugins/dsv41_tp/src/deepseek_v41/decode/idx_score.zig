@@ -1,5 +1,5 @@
-//! k3 `idx_score`: the compressor's pool step at a KV source, and the index
-//! scores of 1..6 decode rows, gathered to the candidate blocks past the candidate source.
+//! The compressor's pool step at a KV source, and the index scores of 1..6 decode rows, gathered to the candidate blocks
+//! past the candidate source.
 //! copied_from: mlx-serve src/plugins/deepseek_v41/decode/idx_score.zig at 60ae12c3 (trimmed).
 
 const std = @import("std");

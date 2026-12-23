@@ -19,8 +19,8 @@
 //! fixed by MLX's sn, tn and bn alone. A launch shape (the dtype, MLX's plan with the variant's tiling, the rows a
 //! threadgroup) is one kernel with its constants in its header, made at its first call and compiled at its first
 //! evaluation (`warm`: a weight's at load), its launch configs kept by row count, so a call builds no template argument or
-//! config. `linear` serves `served`'s variant for the call's shape and rows; `linearWith` takes any. One row is declined: MLX's matmul of one
-//! row is that row's gemv (the same words, MLX's own launch).
+//! config. `linear` serves `served`'s variant for the call's shape and rows; `linearWith` takes any. One row is declined:
+//! MLX's matmul of one row is that row's gemv.
 //! MLX only (no import of the model), so its MLX-free tests run in `zig build test`.
 //! copied_from: mlx-serve src/plugins/deepseek_v41/decode/gemv_twin.zig at 60ae12c3 (trimmed).
 

@@ -1,6 +1,6 @@
 //! copied_from: mlx-serve src/plugins/deepseek_v41/kernels/gate_gemm_loop.metal at 60ae12c3 (trimmed).
-// MLX steel's gemm_loop (mlx/backend/metal/kernels/steel/gemm/gemm_nax.h, MLX 0.32.3; turboexl3's pg2 copy,
-// kernels/pg2/gemm_loop.metal) verbatim but for its name (f3_gemm_loop) and A's and B's memory types (TA, TB): the A and
+// MLX steel's gemm_loop (mlx/backend/metal/kernels/steel/gemm/gemm_nax.h, MLX 0.32.3)
+// verbatim but for its name (f3_gemm_loop) and A's and B's memory types (TA, TB): the A and
 // B tiles in the MMA's type T, each element static_cast to T as it loads (NAXFrag::load), SK 32, the 16 x 32 x 16 MMA,
 // k in MLX's order.
 #if defined(DSV41_GEMM_MEMFED) || defined(DSV41_ROUTER_MEM16)

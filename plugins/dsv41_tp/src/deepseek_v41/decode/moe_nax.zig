@@ -41,10 +41,10 @@ fn ci(v: usize) c_int {
     return @intCast(v);
 }
 
-/// Threads a threadgroup. Small groups and one simdgroup an item: fewer, longer-walking groups were slower without voting.
+/// Threads a threadgroup: small groups, one simdgroup an item.
 const threads = 64;
 
-/// Simdgroups in flight a core where gate/up pulls its items. Fewer leave the memory idle, more finish later (M5 Ultra).
+/// Simdgroups in flight a core where gate/up pulls its items. Fewer leave the memory idle, more finish later.
 const in_flight = 24;
 
 /// The groups that pull, or 0 where the cores are unknown or the items too few.
@@ -64,7 +64,7 @@ pub fn runUp(sc: *dsv41.Scope, kern: fp4.Kernels, nax: Kernels, g: fp4.Up, x: A,
     }, true);
 }
 
-/// Rows `fused` takes: at 32 and fewer the M9 launches are about as fast.
+/// The rows `fused` takes. Fewer run the twin launches (moe_fp4.zig).
 pub fn serves(rows: usize) bool {
     return rows > 32 and rows <= max_rows;
 }
@@ -112,7 +112,7 @@ pub fn runDown(sc: *dsv41.Scope, nax: Kernels, g: fp4.Up, d: fp4.Down, act: A, i
 
 const Part = enum { up, down, whole };
 
-/// What one arm made: M9 cuts at its own 64 rows, so up to three pieces.
+/// What one side made: the twin launches cut at their own 64 rows, so up to three pieces.
 const Out = struct {
     parts: [(draft_rows + fp4.twin_rows - 1) / fp4.twin_rows]A = undefined,
     n: usize = 0,
@@ -129,8 +129,8 @@ const Out = struct {
 
 const Inputs = struct { x: A, act: A, idx: A, wts: A };
 
-/// The launches the model runs today, up to the slot sums; `down` reads `in.act`, `whole` its own gate/up.
-fn runM9(sc: *dsv41.Scope, kern: fp4.Kernels, g: fp4.Up, d: fp4.Down, in: Inputs, idx: A, part: Part) !Out {
+/// The twin launches up to the slot sums; `down` reads `in.act`, `whole` its own gate/up.
+fn runTwin(sc: *dsv41.Scope, kern: fp4.Kernels, g: fp4.Up, d: fp4.Down, in: Inputs, idx: A, part: Part) !Out {
     var out: Out = .{};
     var lo: usize = 0;
     while (lo < g.rows) {
@@ -228,7 +228,7 @@ test "moe nax: serves 33 to 128 rows of a round, to 160 of a draft group" {
     }
 }
 
-test "moe nax: both launches match M9 to rounding, with full and partly filled tiles" {
+test "moe nax: both launches match the twin launches to rounding, with full and partly filled tiles" {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !@import("mlx_serve").mlx_device.naxAvailable()) return error.SkipZigTest;
     const k = 1024;
     const n = 1152;
@@ -260,9 +260,9 @@ test "moe nax: both launches match M9 to rounding, with full and partly filled t
         const wts = try sc.keep(mlx.mlx_array_new_data(&ws, &[_]c_int{ ci(rows), topk }, 2, .float32));
         var in: Inputs = .{ .x = try sc.keep(x), .act = undefined, .idx = idx, .wts = wts };
         in.act = in.x;
-        in.act = try (try runM9(&sc, kern, g, d, in, idx, .up)).joined(&sc);
+        in.act = try (try runTwin(&sc, kern, g, d, in, idx, .up)).joined(&sc);
         for ([_]Part{ .up, .down, .whole }) |part| {
-            const want = try (try runM9(&sc, kern, g, d, in, idx, part)).joined(&sc);
+            const want = try (try runTwin(&sc, kern, g, d, in, idx, part)).joined(&sc);
             const got = try (try runNax(&sc, kern, nax, g, d, in, idx, part)).joined(&sc);
             const e = try compare(&sc, want, got, rows * (topk + 1), if (part == .up) n else k);
             try std.testing.expect(e.control > 0.5);

@@ -1,4 +1,4 @@
-//! copied_from: mlx-serve src/plugins/deepseek_v41/kernels/rows_twin_kept.metal at 60ae12c3e.
+//! copied_from: mlx-serve src/plugins/deepseek_v41/kernels/rows_twin_kept.metal at 60ae12c3 (adapted to one tile).
 // Six rows of wo_b use one 16 x 32 tile, short MXFP8 dequantization and eight K partials.
 // Each simdgroup accumulates one partial. Group zero adds them in MLX order.
 

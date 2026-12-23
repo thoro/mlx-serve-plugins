@@ -10,7 +10,7 @@ const testing = std.testing;
 
 const A = mlx.mlx_array;
 
-/// The rows it takes: below them MLX's product is about as fast.
+/// The rows it takes. MLX's product serves fewer.
 pub const least = 33;
 pub const most = nax.max_rows;
 
