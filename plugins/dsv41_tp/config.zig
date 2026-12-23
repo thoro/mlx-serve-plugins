@@ -77,6 +77,7 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
     out.caps.images = c.dsv41_vision;
     if (host_images) @field(out.caps, images_bit) = c.dsv41_vision;
     out.caps.ablation = host_ablation;
+    if (@hasField(abi.Caps, "ablation_layers")) out.caps.ablation_layers = host_ablation;
     out.caps.whole_prompt_prefill = true;
     out.placeholder_ids.image = if (c.dsv41_vision) c.image_token_id else 0;
     const on = host_drafts and draftsAllowed(settings_json.slice());
@@ -133,6 +134,9 @@ test "dsv41_tp: the caps ask the host for batched text decode and for nothing a 
     try testing.expect(!c.verify_truncates and !c.spec_rollback and !c.spec_tree and !c.drafter and !c.dflash_capture);
     try testing.expect(!drafts(&p));
     try testing.expect(c.prefix_cache and !c.glp and !c.lora and !c.images and !c.batches_prefill);
+    // The host refuses a layered profile from a plugin that does not say it reads one.
+    try testing.expectEqual(host_ablation, c.ablation);
+    if (@hasField(abi.Caps, "ablation_layers")) try testing.expectEqual(host_ablation, c.ablation_layers);
 }
 
 test "dsv41_tp images: a pack with a tower takes pictures where the host hands their rows to both ranks" {
