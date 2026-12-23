@@ -331,7 +331,7 @@ pub fn drafts(comptime P: type, comptime pack: anytype) !void {
 /// (previous id + 1) % 8. This crosses the shard boundary in both directions. No Metal layers
 /// run, but the draft head, collectives, batched verify, history and settle are the plugin's own.
 pub fn cpuGroups(comptime P: type) !void {
-    const nd = P.table.spec.?.native_drafter.?;
+    const nd = P.drafter;
     try testing.expect(nd.verify_group != null and nd.finish_group != null and nd.step_group != null);
     const s = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
