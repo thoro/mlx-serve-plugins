@@ -1483,7 +1483,7 @@ pub const IDX_GATHER_INS = IDX_INS ++ [_][*:0]const u8{"blocks"};
 pub const IDX_I8_INS = IDX_INS ++ [_][*:0]const u8{ "q8", "qe", "k8", "ke", "after" };
 
 const IDX_UNIT_HEADER = dkern.attn.HEADER ++ std.fmt.comptimePrint("\n#define IDX_UNIT_WEIGHT_EXP {d}\n", .{idx8.unit_weight_exp});
-const IDX_PAIR_HEADER = IDX_UNIT_HEADER ++ "#define IDX_KEYS_DIRECT 1\n#define IDX_ROW_PAIRS 1\n";
+const IDX_PAIR_HEADER = IDX_UNIT_HEADER ++ "#define IDX_KEYS_DIRECT 1\n";
 
 pub const ATTN_INS = [_][*:0]const u8{ "q", "ring", "comp", "topk", "sink", "meta", "scal" };
 pub const ATTN_SOFTMAX_INS = [_][*:0]const u8{ "lw", "lc", "topk", "sink", "meta", "scal" };

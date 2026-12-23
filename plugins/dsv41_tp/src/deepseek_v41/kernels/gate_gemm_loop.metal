@@ -3,7 +3,7 @@
 // verbatim but for its name (f3_gemm_loop) and A's and B's memory types (TA, TB): the A and
 // B tiles in the MMA's type T, each element static_cast to T as it loads (NAXFrag::load), SK 32, the 16 x 32 x 16 MMA,
 // k in MLX's order.
-#if defined(DSV41_GEMM_MEMFED) || defined(DSV41_ROUTER_MEM16)
+#ifdef DSV41_ROUTER_MEM16
 #include <metal_tensor>
 template <typename X, typename Y>
 struct f3_same {

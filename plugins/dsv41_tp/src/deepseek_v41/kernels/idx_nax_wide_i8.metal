@@ -1,5 +1,5 @@
-//! copied_from: mlx-serve src/plugins/deepseek_v41/kernels/idx_nax_wide_i8.metal at 60ae12c3 (imports rewired to the plugin kit).
-#ifdef IDX_ROW_PAIRS
+//! copied_from: mlx-serve src/plugins/deepseek_v41/kernels/idx_nax_wide_i8.metal at 60ae12c3 (trimmed).
+#ifdef IDX_KEYS_DIRECT
 constexpr int R_PER_SG = 2;
 #else
 constexpr int R_PER_SG = 3;
@@ -9,7 +9,7 @@ const uint tid = thread_index_in_threadgroup, sg = simdgroup_index_in_threadgrou
 const ushort lane = thread_index_in_simdgroup;
 const int L = q_shape[0], nb = keys_shape[0];
 const int it_n = meta[2];
-#ifdef IDX_ROW_PAIRS
+#ifdef IDX_KEYS_DIRECT
 const int l0 = int(threadgroup_position_in_grid.x) * RB;
 const int tile0 = int(threadgroup_position_in_grid.y) * (it_n * KN);
 #else
@@ -32,7 +32,7 @@ if (tile0 >= max_seen) {
   return;
 }
 
-#ifndef IDX_ROW_PAIRS
+#ifndef IDX_KEYS_DIRECT
 // The block's order, the same in each of its threadgroups. Lane i of simdgroup g looks at row b0 + 32 g + i, coded
 // when none of its 32 exponents is -128. The row's slot is its count among the rows of its kind before it, the
 // refused rows first.
@@ -92,7 +92,7 @@ float sq[R_PER_SG][4];
 uint mix = 0u;
 #pragma clang loop unroll(full)
 for (int rr = 0; rr < R_PER_SG; ++rr) {
-#ifdef IDX_ROW_PAIRS
+#ifdef IDX_KEYS_DIRECT
   lr[rr] = l0 + int(sg) + rr * 8;
 #else
   const int slot = l0 - b0 + int(sg) + rr * 8;
@@ -116,7 +116,6 @@ for (int rr = 0; rr < R_PER_SG; ++rr) {
       e[h] = int(qe[wb + fm + 8 * h]);
       coded &= uint(e[h] != -128);
     }
-#ifdef IDX_UNIT_WEIGHT_EXP
     const float weights[4] = {w0[rr], w1[rr], w2[rr], w3[rr]};
     #pragma clang loop unroll(full)
     for (int h = 0; h < 4; ++h) {
@@ -124,15 +123,10 @@ for (int rr = 0; rr < R_PER_SG; ++rr) {
       const int ex = int(mag >> 23) - 127 + e[h];
       coded &= uint(mag == 0u || (ex >= -IDX_UNIT_WEIGHT_EXP && ex <= IDX_UNIT_WEIGHT_EXP));
     }
-#endif
     r8[rr] = metal::simd_min(coded) != 0u;
     if (r8[rr]) {
       #pragma clang loop unroll(full)
-#ifdef IDX_UNIT_WEIGHT_EXP
       for (int h = 0; h < 4; ++h) sq[rr][h] = weights[h] * pow2(e[h]);
-#else
-      for (int h = 0; h < 4; ++h) sq[rr][h] = pow2(e[h]);
-#endif
     }
     mix |= r8[rr] ? 1u : 2u;
   } else {
@@ -143,7 +137,7 @@ for (int rr = 0; rr < R_PER_SG; ++rr) {
     w3[rr] = 0.0f;
   }
 }
-#ifndef IDX_ROW_PAIRS
+#ifndef IDX_KEYS_DIRECT
 // Whether any of the threadgroup's rows runs int8 (bit 0) or bf16 (bit 1): which key tiles it stages.
 threadgroup uint tg_mix[8];
 if (lane == 0) tg_mix[sg] = mix;
@@ -191,42 +185,19 @@ auto store8 = [&](int buf, uint4 v) {
   *(threadgroup uint4*)(kt8[buf] + k_local * KSTR + c_sub * 16) = v;
 };
 #endif
-#ifdef IDX_UNIT_WEIGHT_EXP
 int output_exp[2];
-#else
-int ek[2][8];
-#endif
 bool t8[2] = {false, false};
 auto tile_units = [&](int n0, int buf, thread uint& coded) {
-#ifdef IDX_UNIT_WEIGHT_EXP
   // After the head sum each lane owns one key. All 32 lanes vote on the tile.
   const int n = n0 + key_lane;
   output_exp[buf] = n < nb ? int(ke[n]) : 0;
   coded = uint(output_exp[buf] != -128);
-#else
-  coded = 1u;
-  // A tile inside the keys needs no bound a key.
-  if (n0 + KN <= nb) {
-    #pragma clang loop unroll(full)
-    for (int i = 0; i < 8; ++i) {
-      ek[buf][i] = int(ke[n0 + (i >> 2) * 16 + int(fn) + (i & 3)]);
-      coded &= uint(ek[buf][i] != -128);
-    }
-    return;
-  }
-  #pragma clang loop unroll(full)
-  for (int i = 0; i < 8; ++i) {
-    const int n = n0 + (i >> 2) * 16 + int(fn) + (i & 3);
-    ek[buf][i] = n < nb ? int(ke[n]) : 0;
-    coded &= uint(ek[buf][i] != -128);
-  }
-#endif
 };
 
 #ifndef IDX_KEYS_DIRECT
 uint4 nv0 = uint4(0u), nv1 = uint4(0u), n8 = uint4(0u);
 #endif
-#ifndef IDX_ROW_PAIRS
+#ifndef IDX_KEYS_DIRECT
 uint tile_coded = 0u;
 if (tile0 < nb) {
   tile_units(tile0, 0, tile_coded);
@@ -256,7 +227,7 @@ for (int it = 0; it < it_n; ++it) {
       for (int n = n0 + int(tid); n < end; n += 256) scores[size_t(s) * nb + n] = -INFINITY;
     break;
   }
-#ifdef IDX_ROW_PAIRS
+#ifdef IDX_KEYS_DIRECT
   const int buf = 0;
   uint vote = 0u;
   tile_units(n0, buf, vote);
@@ -278,22 +249,11 @@ for (int it = 0; it < it_n; ++it) {
   const bool tile8 = t8[buf];
 #endif
   // Read only by the int8 arm, which runs only where every key of the tile is coded.
-#ifdef IDX_UNIT_WEIGHT_EXP
   const float output_unit = pow2(tile8 ? output_exp[buf] : 0);
-#else
-  float sk[8];
-  #pragma clang loop unroll(full)
-  for (int i = 0; i < 8; ++i) sk[i] = pow2(ek[buf][i]);
-#endif
 #ifdef IDX_KEYS_DIRECT
   // The tile read where it lies: the launch's key count is a multiple of 32 (the wrapper's rule), so every tile is
   // whole, and the codes and bf16 keys are the rows the staged tile copies.
-#ifdef IDX_KEYS_DIRECT_PLANT
-  // Tests only: every tile but the first read one key early.
-  const int kd0 = n0 > 0 ? n0 - 1 : n0;
-#else
   const int kd0 = n0;
-#endif
   tensor<device bfloat, ext_t, metal::tensor_inline> kt_t((device bfloat*)(keys + size_t(kd0) * KSTR), ext_t(128, 32), str_t{1, KSTR});
   tensor<device int8_t, ext_t, metal::tensor_inline> kt8_t((device int8_t*)(k8 + size_t(kd0) * KSTR), ext_t(128, 32), str_t{1, KSTR});
 #else
@@ -320,12 +280,7 @@ for (int it = 0; it < it_n; ++it) {
           qk8_op.run(q80, k80, ci);
           // The sum is a whole number under 2^21, so the conversion and both scales are exact.
           #pragma clang loop unroll(full)
-#ifdef IDX_UNIT_WEIGHT_EXP
           for (int i = 0; i < 32; ++i) d[i] = float(ci[i]);
-#else
-          for (int i = 0; i < 32; ++i)
-            d[i] = float(ci[i]) * sq[rr][((i >> 2) & 1) | ((i >> 4) << 1)] * sk[((i >> 3) & 1) * 4 + (i & 3)];
-#endif
         } else {
           tensor<device bfloat, ext_t, metal::tensor_inline> qt_t(
               (device bfloat*)(q + size_t(l) * 32 * 128), ext_t(128, 32), str_t{1, 128});
@@ -338,11 +293,7 @@ for (int it = 0; it < it_n; ++it) {
         // The lane's eight products (the wide scorer's relu, weight and in-lane sum), then the sum over its fm group by
         // halves: each step adds the two values the wide scorer's butterfly adds (lane bit 1, then 2, then 4), keeping
         // the keys whose bit is the lane's. The same additions in the same tree, so the same word; a lane stores one.
-#ifdef IDX_UNIT_WEIGHT_EXP
 #define IDX_WEIGHT(h) ((tile8 && r8[rr]) ? sq[rr][h] : w##h[rr])
-#else
-#define IDX_WEIGHT(h) w##h[rr]
-#endif
         float a[2][4];
         #pragma clang loop unroll(full)
         for (int u = 0; u < 2; ++u) {
@@ -371,13 +322,9 @@ for (int it = 0; it < it_n; ++it) {
           s2[t] = keep + metal::simd_shuffle_xor(give, ushort(4));
         }
         const float keep = hb4 ? s2[1] : s2[0], give = hb4 ? s2[0] : s2[1];
-#ifdef IDX_UNIT_WEIGHT_EXP
         // Every nonzero partial stays normal with or without the key unit. Each rounding commutes with the shift.
         const float sum = keep + metal::simd_shuffle_xor(give, ushort(16));
         const float sv = (tile8 && r8[rr]) ? sum * output_unit : sum;
-#else
-        const float sv = keep + metal::simd_shuffle_xor(give, ushort(16));
-#endif
         const int n = n0 + key_lane;
         if (n < nb) scores[size_t(l) * nb + n] = n < seen[rr] ? sv : -INFINITY;
       }
