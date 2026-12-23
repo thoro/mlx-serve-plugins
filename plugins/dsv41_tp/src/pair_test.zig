@@ -1385,6 +1385,7 @@ fn checkPictures(comptime P: type, pair: *Pair(P)) !void {
 /// byte. Where the pack has no Engram table and the image bias is the text one, a picture whose rows are the embeddings
 /// of words must give those words' logits byte for byte, however wide the prompt.
 pub fn pictures(comptime P: type, comptime pack: anytype, comptime tables: bool) !void {
+    if (!P.config.host_images) return error.SkipZigTest;
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     const token = @import("deepseek_v4/fixture.zig").v41_image_token;
     var pair: Pair(P) = undefined;
