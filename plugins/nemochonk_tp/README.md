@@ -1,0 +1,66 @@
+# nemochonk_tp
+
+NemoChonk Nano 95B-A7B and Flash 422B-A24B on two Macs, as an outside model plugin. Each Mac holds half of every head
+group and expert and half of the output layer. Both run the same forward on the same ids and join their parts through
+the collectives the host lends a `--dist tensor` load. The model code comes from a mlx-serve branch (see `NOTICE`), with
+draft rounds of its own.
+
+The plugin claims a NemoChonk pack only when the pack folder holds `mlx-serve-nemochonk_tp.json` (an empty `{}` is
+enough). Every other NemoChonk pack stays with the server's own plugin. A marked pack also loads on one Mac if it fits.
+
+## What it serves
+
+- Text, and images where the pack has the vision tower. Rank zero runs the tower and the host sends every rank the image
+  rows of each prompt step.
+- Live requests decode together, up to 16 in one step.
+- Requests draft together with the pack's MTP head, sampled ones too. The trunk checks every draft, so a greedy reply is
+  the reply plain steps give, up to the rounding of a shared step. The number of drafts follows the measured cost of a
+  round and how often this request's drafts held.
+- Copies the host finds in the prompt are checked in the same round as the drafts.
+- Prompts run in passes of up to 4,096 rows. `--prefill-chunk` sets another width.
+- The host's prompt cache. The head starts with an empty history after a restored prompt.
+
+Quantized (oQ) packs, pipeline mode, streamed experts and steering are not supported.
+
+## Speed switches
+
+Every speedup that keeps the weights' precision is on and has no switch. Two more trade quality for speed. They are off,
+are set on the plugin's page in the app or in the environment, and must be the same on every Mac: the load refuses a group that differs.
+
+| Variable | Effect |
+|---|---|
+| `NEMOCHONK_TP_FAST=on` | The dense weights in 8 bits, for generation and for prompts. Next tokens can change |
+| `NEMOCHONK_TP_EXPERT_VOTE=3` | In a step of 9 to 32 rows each row keeps its 3 strongest experts and takes the others from experts the step already reads (1 to 9). `3,2` also keeps an expert only for more than 2 rows. A reply then depends on the requests it shares a step with |
+
+Some of the default speedups round in another order than the server's own plugin, so a greedy reply can differ from
+it at a close call between two tokens.
+
+## What it needs
+
+- Macs with an M5 or later for full speed. Older Macs take slower kernels with the same results.
+- Two Macs joined over Thunderbolt with RDMA. Groups of 4 or 8 load where the pack's head counts divide.
+- The server and its plugin kit at the commit in `MLX_SERVE_REF`, and the same version of this plugin on every Mac.
+
+## Build and test
+
+```sh
+# Start at this repo's root. Set host to the mlx-serve checkout at MLX_SERVE_REF with MLX staged.
+host=/path/to/mlx-serve
+(cd "$host" && zig build kit -Doptimize=ReleaseFast)
+mkdir -p .kit
+ln -sfn "$host"/zig-out/kit/mlx-serve-plugin-kit-*/ .kit/kit
+
+cd plugins/nemochonk_tp
+zig build test
+zig build gpu-test -Dmlx-lib="$host/lib/mlx/lib"
+zig build -Doptimize=ReleaseFast
+mlx-serve plugin check zig-out/lib/libnemochonk_tp.dylib
+mlx-serve plugin install zig-out/lib/libnemochonk_tp.dylib
+```
+
+`gpu-test` runs every test: loader, refusals, two ranks in one process, draft rounds against plain steps, and each kernel
+against a float64 reference. The kernel tests need a Mac's GPU and skip elsewhere. The reference comparisons with the
+PyTorch model skip without their fixture files.
+
+Install on every Mac, set `"enabled": true` for `nemochonk_tp` in `~/.mlx-serve/plugins.json`, and put
+`mlx-serve-nemochonk_tp.json` into the pack folder there.

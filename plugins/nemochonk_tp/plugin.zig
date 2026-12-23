@@ -1,4 +1,4 @@
-//! Mistral 5 / NemoChonk (`mistral_large5`, Nano 95B-A7B & Flash 422B-A24B) in-tree model plugin:
+//! Mistral 5 / NemoChonk (`mistral_large5`, Nano 95B-A7B & Flash 422B-A24B) on one Mac or a tensor group, as an outside plugin:
 //! Wide Residual streams (S=3) + GDP Linear Attention (`M`) + NoPE DSA Sparse MQA (`*`) + Dense Clamped-ReLU² FFN (`-`)
 //! + Shortcut Latent MoE (`E`). Loads raw Mistral consolidated checkpoints (`params.json` + packed OCP MXFP4 experts)
 //! and adapted HF/MLX packs (`config.json`).
@@ -95,6 +95,17 @@ pub const Model = struct {
 };
 
 fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
+    // Before a weight is read: a rank that refused alone would leave the others waiting.
+    const same = if (Rank.fromLoadCtx(ctx)) |rank| rank.sameSwitches(.{ .ctx = ctx.stream.ctx }, levers.asked()) else |e| e;
+    if (same) |yes| {
+        if (!yes) {
+            out.* = Verdict.refuse(.unsupported, "nemochonk_tp: every Mac needs the same version of this plugin, NEMOCHONK_TP_FAST and NEMOCHONK_TP_EXPERT_VOTE");
+            return null;
+        }
+    } else |e| {
+        out.* = Verdict.named(.failed, @errorName(e));
+        return null;
+    }
     return loadModel(ctx) catch |e| {
         out.* = .{ .code = .failed, .why = abi.Str.of(@errorName(e)) };
         return null;

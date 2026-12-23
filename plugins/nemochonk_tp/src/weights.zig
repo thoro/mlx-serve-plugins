@@ -64,10 +64,10 @@ pub const Linear = struct {
     bits: u32 = 0,
     group_size: u32 = 0,
     mode: QuantMode = .affine,
-    /// A compressed copy for narrow steps (`NEMOCHONK_PACK`, lossless but for int8), and whether those steps take the F32 row kernels.
+    /// A compressed copy for narrow steps (`levers.pack`, lossless but for int8), and whether those steps take the F32 row kernels.
     pack: packed_row.Packed = .{},
     narrow_rows: bool = false,
-    /// A LOSSY int8 copy for prompt chunks (`NEMOCHONK_INT8`), its columns padded to the kernel's tiles.
+    /// A LOSSY int8 copy for prompt chunks (`levers.int8`), its columns padded to the kernel's tiles.
     int8: ?w8a8.Weight = null,
 
     /// Fewer rows than this stay on the stored weight, so a decode step never runs in int8.
@@ -347,7 +347,7 @@ pub const MoeWeights = struct {
     shortcut_norm: Array = .{},
     /// Router weight `[H, E]` f32 (pre-transposed for FP32 compute).
     gate_f32_t: Array = .{},
-    /// The same weight `[E, H]` as stored, where that is BF16 and `NEMOCHONK_ROUTER` reads it.
+    /// The same weight `[E, H]` as stored, where that is BF16 and `levers.router` reads it.
     gate_rows: Array = .{},
     /// Router bias `[E]` f32 (optional if `!use_load_balancing_bias`).
     router_biases: Array = .{},
@@ -453,7 +453,7 @@ pub const TrunkWeights = struct {
     }
 };
 
-/// Gives the trunk's dense BF16 projections named by `NEMOCHONK_INT8` their int8 copies.
+/// Gives the trunk's dense BF16 projections named by `levers.int8` their int8 copies.
 pub fn quantizeDense(tw: *TrunkWeights, which: levers.Int8, s: mlx.mlx_stream) !void {
     if (which == .off or !w8a8.nax() or !mlx.streamIsGpu(s)) return;
     for (tw.blocks) |*b| {
@@ -537,7 +537,7 @@ pub const Packer = struct {
                 return @as(f64, @floatFromInt(v)) / 1e9;
             }
         }.of;
-        log.info("[nemochonk] {t}: {d} projections packed {d:.2} -> {d:.2} GB, {d} left raw ({d:.2} GB)\n", .{ levers.active.pack, self.packs, gb(self.from), gb(self.to), self.raw, gb(self.left) });
+        log.info("[nemochonk_tp] {t}: {d} projections packed {d:.2} -> {d:.2} GB, {d} left raw ({d:.2} GB)\n", .{ levers.active.pack, self.packs, gb(self.from), gb(self.to), self.raw, gb(self.left) });
     }
 };
 

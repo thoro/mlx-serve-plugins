@@ -33,7 +33,7 @@ const ProfileHook = @import("profile.zig").Hook;
 /// Widest step that launches its picks unsorted. Sorting costs five launches, and at 8 rows of 10 picks over 512
 /// experts uniform routing shares only 5 of 80 weight reads. A row's bits are the same either way.
 pub const UNSORTED_MAX_TOKENS = 8;
-pub var unsorted_max: c_int = UNSORTED_MAX_TOKENS; // bench seam: only expert_bench.zig writes it, so a per-unit copy is safe (scripts/unit_globals_ok.txt)
+pub var unsorted_max: c_int = UNSORTED_MAX_TOKENS; // tests narrow it
 /// Widest step that reads each active expert once per `kernels.EXPERT_RUN_ROWS` rows; wider ones take the NAX tiles.
 pub const EXPERT_RUNS_MAX_TOKENS = 32;
 
@@ -187,7 +187,7 @@ var vote_noted = false;
 fn noteVote(rows: c_int, vote: levers.Vote) void {
     if (vote_noted) return;
     vote_noted = true;
-    log.info("[nemochonk] LOSSY expert vote engaged rows={d} best={d} alone={d}\n", .{ rows, vote.best, vote.alone });
+    log.info("[nemochonk_tp] LOSSY expert vote engaged rows={d} best={d} alone={d}\n", .{ rows, vote.best, vote.alone });
 }
 
 fn normalize(sc: *Scope, cfg: *const config.Config, topk_ids: Array, raw: Array) !Routes {

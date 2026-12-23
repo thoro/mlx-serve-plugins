@@ -9,10 +9,14 @@ const sdk_plugin = @import("mlx_serve").sdk.plugin;
 const generation = @import("mlx_serve").generation;
 
 pub const plugin = sdk_plugin.Plugin{
-    .name = "nemochonk",
+    .name = "nemochonk_tp",
     .kind = .model,
     .claims = &model_types,
     .gate_models = &.{},
+    .options = &.{
+        .{ .name = "NEMOCHONK_TP_FAST", .kind = .bool, .default = "0", .help = "8-bit dense weights: faster, and answers can change. The same on every Mac" },
+        .{ .name = "NEMOCHONK_TP_EXPERT_VOTE", .kind = .text, .help = "Experts each row keeps in a step of 9 to 32 rows, 1 to 9 (3 is a good start): faster for several users, and answers can change. The same on every Mac" },
+    },
 };
 
 pub const model_types = [_][]const u8{ "mistral_large5", "nemochonk" };

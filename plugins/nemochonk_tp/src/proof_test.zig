@@ -465,7 +465,7 @@ test "nemochonk forward: an eval boundary releases earlier blocks' activations" 
     }
     const all_pinned = peaks[0] -| base;
     const group_pinned = peaks[1] -| base;
-    std.debug.print("[nemochonk] {d}-row prefill pins: eval_every=0 {d} MiB, eval_every=1 {d} MiB\n", .{ T, all_pinned >> 20, group_pinned >> 20 });
+    std.debug.print("[nemochonk_tp] {d}-row prefill pins: eval_every=0 {d} MiB, eval_every=1 {d} MiB\n", .{ T, all_pinned >> 20, group_pinned >> 20 });
     // The bar: releasing every block keeps under half of what pinning to the end keeps.
     try testing.expect(group_pinned * 2 < all_pinned);
 }

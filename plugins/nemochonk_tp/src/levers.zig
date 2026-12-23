@@ -85,7 +85,6 @@ pub const Levers = struct {
     vote: Vote = .{},
     int8: Int8 = .off,
 
-    /// Whether the experts' sum crosses on its own. A decode step keeps one message.
     /// These with other values for the named fields.
     pub fn with(self: Levers, changes: anytype) Levers {
         var out = self;
@@ -93,8 +92,15 @@ pub const Levers = struct {
         return out;
     }
 
+    /// Whether the experts' sum crosses on its own. A decode step keeps one message.
     pub fn splits(self: Levers, rows: c_int) bool {
         return self.split and rows > 32;
+    }
+
+    /// What every rank must have alike: the plugin's version and the switches a user sets.
+    pub fn words(self: Levers) [5]i32 {
+        const version = comptime std.hash.Crc32.hash(@embedFile("../build.zig.zon"));
+        return .{ @bitCast(@as(u32, version)), @backingInt(self.pack), @backingInt(self.int8), self.vote.best, self.vote.alone };
     }
 };
 
@@ -125,14 +131,14 @@ fn variable(comptime name: [:0]const u8) ?[]const u8 {
     return if (std.c.getenv(name)) |v| std.mem.span(v) else null;
 }
 
-/// `NEMOCHONK_FAST=on` (or 1): LOSSY 8-bit weights in decode steps and prompt chunks.
+/// `NEMOCHONK_TP_FAST=on` (or 1): LOSSY 8-bit weights in decode steps and prompt chunks.
 fn from(fast: ?[]const u8, vote: ?[]const u8) Levers {
     var l: Levers = .{ .vote = .parse(vote) };
     const f = fast orelse return l;
     if (std.mem.eql(u8, f, "on") or std.mem.eql(u8, f, "1")) {
         l.pack = .int8;
         l.int8 = .dense;
-    } else if (f.len > 0 and !std.mem.eql(u8, f, "off") and !std.mem.eql(u8, f, "0")) log.err("[nemochonk_tp] unknown NEMOCHONK_FAST '{s}', using off\n", .{f});
+    } else if (f.len > 0 and !std.mem.eql(u8, f, "off") and !std.mem.eql(u8, f, "0")) log.err("[nemochonk_tp] unknown NEMOCHONK_TP_FAST '{s}', using off\n", .{f});
     return l;
 }
 
@@ -140,7 +146,7 @@ fn from(fast: ?[]const u8, vote: ?[]const u8) Levers {
 pub fn asked() Levers {
     // A test picks its own.
     if (@import("builtin").is_test) return active;
-    return from(variable("NEMOCHONK_FAST"), variable("NEMOCHONK_EXPERT_VOTE"));
+    return from(variable("NEMOCHONK_TP_FAST"), variable("NEMOCHONK_TP_EXPERT_VOTE"));
 }
 
 pub fn load() void {

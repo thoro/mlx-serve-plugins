@@ -2741,7 +2741,7 @@ fn mxExpertLaunch(sc: *Scope, key: MxExpertCfgKey, ins: []const Array) !Array {
             try compileKernelEx("nemochonk_mx_expert_runs", &MX_RUNS_INS, &.{"out"}, MX_RUNS_SOURCE, MX_EXPERT_HEADER, true)
         else
             try compileKernelEx("nemochonk_mx_expert_picks", &MX_PICKS_INS, &.{"out"}, MX_PICKS_SOURCE, MX_EXPERT_HEADER, true);
-        @import("mlx_serve").log.info("[nemochonk] MXFP4 expert {s} engaged K={d} N={d}\n", .{ if (key.runs) "runs" else "picks", key.k, key.n });
+        @import("mlx_serve").log.info("[nemochonk_tp] MXFP4 expert {s} engaged K={d} N={d}\n", .{ if (key.runs) "runs" else "picks", key.k, key.n });
     }
     const cfg = if (mx_expert_cfgs.get(key)) |hit| hit[0] else blk: {
         const c = mlx.mlx_fast_metal_kernel_config_new();

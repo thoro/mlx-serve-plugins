@@ -76,6 +76,20 @@ pub const Rank = struct {
         return if (same) reduced else sc.astype(reduced, dt);
     }
 
+    /// Whether every rank runs with `mine`. Ranks with other weights or picks would add parts of different sums.
+    pub fn sameSwitches(self: Rank, s: mlx.mlx_stream, mine: levers.Levers) !bool {
+        if (!self.active()) return true;
+        var sc = Scope.init(std.heap.c_allocator, s);
+        defer sc.deinit();
+        const words = mine.words();
+        const all = try self.gatherRows(&sc, try sc.keep(mlx.mlx_array_new_data(&words, &.{ 1, words.len }, 2, .int32)));
+        try mlx.check(mlx.mlx_array_eval(all));
+        const got = (mlx.mlx_array_data_int32(all) orelse return error.NoData)[0..mlx.mlx_array_size(all)];
+        if (got.len != words.len * self.group.world_size) return error.DistCollectiveFailed;
+        for (0..self.group.world_size) |r| if (!std.mem.eql(i32, &words, got[r * words.len ..][0..words.len])) return false;
+        return true;
+    }
+
     fn transposeContiguous(sc: *Scope, x: Array) !Array {
         const t = try sc.transpose(x, &.{ 1, 0 });
         var c = mlx.mlx_array_new();
@@ -998,6 +1012,34 @@ fn onBoth(group: *MockGroup, steps: *[2]Step, tokens: []const u32, pos: u32) !u3
     for (threads) |th| th.join();
     for (steps) |st| if (st.err) |e| return e;
     return group.collectives.load(.acquire) - before;
+}
+
+test "nemochonk tensor: ranks started with different switches are told apart on both sides" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var group: MockGroup = undefined;
+    group.init(2, s);
+    defer group.deinit();
+    const Side = struct {
+        fn run(g: *MockGroup, r: u32, mine: levers.Levers, same: *?bool) void {
+            if (!g.enter(r)) return;
+            defer g.leave(r);
+            const own = mlx.mlx_default_cpu_stream_new();
+            defer _ = mlx.mlx_stream_free(own);
+            var ops = g.distOps(r);
+            ops.all_gather = &mockGather;
+            const rank: Rank = .{ .group = .{ .ops = ops, .rank = r, .world_size = 2 } };
+            same.* = rank.sameSwitches(own, mine) catch return g.abort();
+        }
+    };
+    for ([_]levers.Levers{ .{}, .{ .pack = .int8, .int8 = .dense }, .{ .vote = .{ .best = 3 } } }, [_]bool{ true, false, false }) |other, want| {
+        group.resetStep();
+        var same: [2]?bool = .{ null, null };
+        const peer = try std.Thread.spawn(.{}, Side.run, .{ &group, 1, other, &same[1] });
+        Side.run(&group, 0, .{}, &same[0]);
+        peer.join();
+        for (same) |got| try testing.expectEqual(want, got orelse return error.DistCollectiveFailed);
+    }
 }
 
 test "nemochonk tensor: rank zero alone loads the image tower, and image rows give every rank one device's output" {
