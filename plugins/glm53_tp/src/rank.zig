@@ -12,7 +12,10 @@ const trunk = kit.bases.kda_hybrid.trunk;
 const fp8 = @import("fp8/fp8_dynamic.zig");
 const router = @import("glm/router.zig");
 const combine = @import("glm/combine.zig");
+const glm5 = @import("glm/glm5_next.zig");
 const kda = @import("glm/kda.zig");
+const one_row = @import("glm/one_row.zig");
+const prefetch = @import("glm/prefetch.zig");
 
 const Array = mlx.mlx_array;
 
@@ -24,6 +27,8 @@ pub const Rank = struct {
     routers: []const Array,
     /// Null where the kit's own prompt recurrence serves.
     kda_plan: ?kda.Plan = null,
+    /// Whether a decoded KDA token takes `kda_tail`.
+    kda_tail: bool = false,
 
     pub fn s(r: *const Rank) mlx.mlx_stream {
         return r.trunk.s;
@@ -101,6 +106,7 @@ pub fn feedForward(r: *const Rank, lw: *const trunk.Layer, li: u32, x: Array) !A
         .moe => |*w| blk: {
             const route = w.route.sigmoid_bias;
             const k: c_int = @intCast(w.top_k);
+            if (rows == 1) break :blk try expertRow(r, &g, w, li, row, packed_rows);
             const raw = r.routers[li];
             const picked = if (router.eligible(row, raw, k) and router.available(g.s))
                 try router.fused(&g, row, raw, route.expert_bias, route.scale, fp8.promptPath(), false)
@@ -114,15 +120,32 @@ pub fn feedForward(r: *const Rank, lw: *const trunk.Layer, li: u32, x: Array) !A
             const shared = try swiglu(r, &g, packed_rows, null, &(w.shared orelse return error.MissingWeight), .float32);
             // A prompt sends one vector a token: its slots are weighed here, before the sum.
             if (rows > 16) break :blk try sum(r, &g, try g.adopt(try combine.launch(g.s, routed, picked.weights, shared, wire(rows))), rows);
-            if (rows > 1) break :blk try sum(r, &g, try combine.ops(&g, routed, picked.weights, shared), rows);
-            // One token sends every slot and rounds each before it weighs them, as the whole model does.
-            const full = try sum(r, &g, try g.concat(&.{ routed, shared }, 0), rows);
-            const slots = try g.astype(try g.sliceAxis(full, 0, 0, k), .float32);
-            const mixed = try g.sum(try g.mul(slots, try g.reshape(picked.weights, &.{ k, 1 })), 0, true);
-            break :blk try g.add(try g.astype(mixed, .bfloat16), try g.sliceAxis(full, 0, k, k + 1));
+            break :blk try sum(r, &g, try combine.ops(&g, routed, picked.weights, shared), rows);
         },
     };
     return g.escape(try g.reshape(y, mlx.getShape(x)));
+}
+
+/// One token's experts, `[1, H]`. Every slot goes over the wire in F32 and is rounded before it is weighed, as the whole
+/// model does; the next layer's input projection is read meanwhile.
+fn expertRow(r: *const Rank, g: *Graph, w: anytype, li: u32, row: Array, packed_row: Array) !Array {
+    const route = w.route.sigmoid_bias;
+    const picked = try one_row.choose(g, try one_row.logits(g, row, w.router.w), route.expert_bias, @intCast(w.top_k), route.scale);
+    const routes = try fp8.Routes.initForBank(picked.ids, @intCast(w.experts), g.s);
+    defer routes.deinit();
+    const routed = try swiglu(r, g, try g.adopt(try fp8.quantize(row, true, g.s)), routes, w, .float32);
+    const shared = try swiglu(r, g, packed_row, null, &(w.shared orelse return error.MissingWeight), .float32);
+    const part = try g.concat(&.{ routed, shared }, 0);
+    return one_row.combine(g, try readAhead(r, g, li, part, try collective(r, g, part, .sum)), picked.weights);
+}
+
+/// `full`, the sum of the ranks' `part`s, held until the start of layer `li + 1`'s input projection was read.
+fn readAhead(r: *const Rank, g: *Graph, li: u32, part: Array, full: Array) !Array {
+    if (li + 1 >= r.trunk.layers.len or r.trunk.layers[li + 1].mixer != .kda or !mlx.streamIsGpu(g.s)) return full;
+    const w = r.trunk.layers[li + 1].mixer.kda.qkv.w;
+    const n = prefetch.groups(mlx.mlx_array_size(w) * 2);
+    if (n == 0) return full;
+    return g.adopt(try glm5.withDependency(full, try g.adopt(try prefetch.read(g.s, w, part, n))));
 }
 
 /// The logits `[S, V]` of `h` `[1, S, H]`: each rank's part of the vocabulary, gathered in rank order.

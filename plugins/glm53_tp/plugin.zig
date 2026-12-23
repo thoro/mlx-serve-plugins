@@ -13,6 +13,7 @@ const Shard = kit.weights.shard.Shard;
 const fp8 = @import("src/fp8/fp8_dynamic.zig");
 const layers = @import("src/glm/forward.zig");
 const kda = @import("src/glm/kda.zig");
+const kda_tail = @import("src/glm/kda_tail.zig");
 const pack = @import("src/load.zig");
 const trunk = @import("src/trunk.zig");
 const Rank = @import("src/rank.zig").Rank;
@@ -99,6 +100,7 @@ pub fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream, d: abi.DistOps) !*M
     m.rank = .{ .dist = d, .trunk = try trunk.bind(&m.cfg, &w, m.routers, s), .routers = m.routers };
     errdefer trunk.free(m.rank.trunk);
     m.rank.kda_plan = try kda.planOn(m.cfg.linear_num_value_heads, s);
+    m.rank.kda_tail = try kda_tail.serves(&m.cfg, s);
     // The stacked experts' sources stay in MLX's pool otherwise, at sizes no forward asks for.
     try mlx.check(mlx.mlx_clear_cache());
     return m;
@@ -277,6 +279,9 @@ test {
     _ = @import("src/pair_test.zig");
     _ = @import("src/glm/contract.zig");
     _ = @import("src/glm/router.zig");
+    _ = @import("src/glm/one_row_contract.zig");
+    _ = @import("src/glm/kda_tail_contract.zig");
+    _ = @import("src/glm/prefetch.zig");
     _ = @import("src/glm/kda.zig");
     _ = @import("src/fp8/contract.zig");
     _ = @import("src/fp8/plan.zig");

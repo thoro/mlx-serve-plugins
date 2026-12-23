@@ -10,6 +10,7 @@ const mlx = kit.mlx;
 const Graph = kit.mlx_ops.Graph;
 const glm5 = @import("glm5_next.zig");
 const kda = @import("kda.zig");
+const kda_tail = @import("kda_tail.zig");
 const ranks = @import("../rank.zig");
 const slots_mod = kit.bases.kda_hybrid.slots;
 const trunk = kit.bases.kda_hybrid.trunk;
@@ -85,6 +86,7 @@ pub fn hidden(r: *const Rank, st: *const Step, token_ids: Array, want: abi.Logit
             try bounds.push(try left(m, st.slots, from, li + 1, spans), if (last) spans else null);
             from = li + 1;
         }
+        if (!wide) try early(m, st.slots, &pair[0], deferred, @intCast(li));
     }
     try bounds.finish();
     const end = &spans[spans.len - 1];
@@ -102,6 +104,27 @@ pub fn hidden(r: *const Rank, st: *const Step, token_ids: Array, want: abi.Logit
         try g.sliceAxis(end.stream, 1, s - 1, s)
     else if (spans.len == 2) try g.concat(&.{ spans[0].stream, spans[1].stream }, 1) else end.stream;
     return try m.rmsNorm(try g.mean(read, 2, false), m.final_norm);
+}
+
+/// Hands layer `li` of a narrow call to the GPU while the next is being built: its stream and the state it leaves.
+fn early(m: *const trunk.Model, sl: Slots, p: *const Span, deferred: ?glm5.Deferred, li: u32) !void {
+    var roots: [6]Array = undefined;
+    var n: usize = 1;
+    roots[0] = p.stream;
+    if (deferred) |d| {
+        // The stream is stale while its expand is deferred.
+        roots[0..4].* = .{ d.y, d.post, d.comb, d.h };
+        n = 4;
+    }
+    var view: ?slots_mod.View = null;
+    defer if (view) |*v| v.deinit();
+    if (m.layers[li].mixer == .kda) {
+        roots[n..][0..2].* = .{ sl.state(0, li, .conv), sl.state(0, li, .ssm) };
+    } else {
+        view = try sl.view(0, li, m.s);
+        roots[n..][0..2].* = .{ view.?.k, view.?.v };
+    }
+    try kit.mlx_ops.asyncMany(roots[0 .. n + 2]);
 }
 
 /// What the layers from `from` to `end` left: the spans' streams and those layers' recurrent states.
@@ -208,6 +231,7 @@ fn branch(r: *const Rank, slots: Slots, at: u32, normed: Array, lw: *const Layer
     const part = switch (lw.mixer) {
         .kda => |*la| blk: {
             if (rows > glm5.HC_PRE_MAX_ROWS) if (r.kda_plan) |plan| if (try kda.span(r.trunk, sl, li, la, normed, plan)) |y| break :blk y;
+            if (rows == 1 and r.kda_tail) if (try kda_tail.step(r.trunk, sl, li, la, normed)) |y| break :blk y;
             break :blk try slots_mod.kda(r.trunk, sl, 0, normed, la, li, 1, rows, rows > 1, false);
         },
         .dsa => |*d| try dsaAttn(r, sl, normed, d, li),

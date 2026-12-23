@@ -8,7 +8,7 @@ const Graph = kit.mlx_ops.Graph;
 const device = kit.mlx_device;
 const Array = mlx.mlx_array;
 const fp = @import("../fp8/fp8_dynamic.zig");
-const Result = struct { ids: Array, weights: Array, routes: ?fp.Routes = null };
+pub const Result = struct { ids: Array, weights: Array, routes: ?fp.Routes = null };
 pub const eps = 1e-20;
 
 /// The stock F32 matmul these launches match reduces another way with TF32 off.
@@ -25,7 +25,10 @@ pub fn eligible(x: Array, raw: Array, k: c_int) bool {
 }
 
 pub fn stock(g: *Graph, row: Array, wide: Array, bias: Array, k: c_int, scale: f32) !Result {
-    const logits = try g.matmul(try g.astype(row, .float32), wide);
+    return choose(g, try g.matmul(try g.astype(row, .float32), wide), bias, k, scale);
+}
+
+pub fn choose(g: *Graph, logits: Array, bias: Array, k: c_int, scale: f32) !Result {
     const scores = try g.sigmoid(logits);
     const order = try g.argsort(try g.neg(try g.add(scores, bias)), -1);
     const ids = try g.sliceAxis(order, 1, 0, k);
