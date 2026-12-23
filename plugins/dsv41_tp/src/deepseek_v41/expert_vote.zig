@@ -43,7 +43,21 @@ pub const Setting = struct {
     from: u8 = 0,
 
     pub fn requested() Setting {
-        return parse(if (std.c.getenv("DSV41TP_EXPERT_VOTE")) |v| std.mem.span(v) else "");
+        return parse(environment());
+    }
+
+    /// One line at load for a value that turns the vote off, which a round would not show.
+    pub fn logUnusable() void {
+        const value = environment();
+        if (unusable(value)) log.warn("[dsv41_tp] DSV41TP_EXPERT_VOTE={s} cannot be used: the vote is off\n", .{value});
+    }
+
+    fn environment() []const u8 {
+        return if (std.c.getenv("DSV41TP_EXPERT_VOTE")) |v| std.mem.span(v) else "";
+    }
+
+    fn unusable(value: []const u8) bool {
+        return value.len > 0 and parse(value).best == 0;
     }
 
     /// "3", or "3,1,65" with the second rule's picks and the rows it starts at. One to 5 picks, 33 to 128 rows; anything
@@ -97,6 +111,11 @@ test "expert vote: one to five protected picks turn it on, and only wide rounds 
     try testing.expectEqual(0, Setting.parse("").word());
     const settings = [_][]const u8{ "", "1", "3", "3,1,65", "3,1,66", "3,2,65", "2,1,65" };
     for (settings, 0..) |a, i| for (settings[0..i]) |b| try testing.expect(Setting.parse(a).word() != Setting.parse(b).word());
+}
+
+test "expert vote: a value that is set and gives no vote is unusable, an empty one is not" {
+    for ([_][]const u8{ "0", "6", "3x", "3,2", "3,1,65,3", "3, 1, 65" }) |v| try testing.expect(Setting.unusable(v));
+    for ([_][]const u8{ "", "3", "3,1,65" }) |v| try testing.expect(!Setting.unusable(v));
 }
 
 const t_rows = 160;

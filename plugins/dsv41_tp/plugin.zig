@@ -11,6 +11,7 @@ const mlx = kit.mlx;
 const device = kit.mlx_device;
 const dsv41 = @import("src/deepseek_v41/deepseek_v41.zig");
 const engram = @import("src/deepseek_v41/engram.zig");
+const expert_vote = @import("src/deepseek_v41/expert_vote.zig");
 const batch = @import("src/deepseek_v41/batch.zig");
 const prefix_cache = @import("src/deepseek_v41/prefix.zig");
 const dspark = @import("src/deepseek_v41/dspark.zig");
@@ -154,6 +155,7 @@ fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
     }
     dist = d.*;
     const s: mlx.mlx_stream = .{ .ctx = ctx.stream.ctx };
+    expert_vote.Setting.logUnusable();
     const refused = agreeToLoad(d.rank, readiness(ctx, s, d.rank), drafting(ctx), out) catch |e| blk: {
         std.log.err("dsv41_tp: the ranks' load check failed: {t}", .{e});
         out.* = Verdict.named(.failed, @errorName(e));
@@ -221,7 +223,7 @@ fn drafting(ctx: *const abi.LoadCtx) bool {
 /// Both ranks gather each other's readiness before either reads a weight, and refuse together by the first rank's name
 /// that is not ready: alone, one rank would load for minutes and then wait on a peer that refused. Returns that rank.
 fn agreeToLoad(rank: u32, mine: Readiness, drafts: bool, out: *Verdict) !?usize {
-    const row = [check_words]i32{ check_magic, @bitCast(plan_word), @intFromBool(drafts), @import("src/deepseek_v41/expert_vote.zig").Setting.requested().word(), 0, 0, @intCast(rank), @backingInt(mine) };
+    const row = [check_words]i32{ check_magic, @bitCast(plan_word), @intFromBool(drafts), expert_vote.Setting.requested().word(), 0, 0, @intCast(rank), @backingInt(mine) };
     var all: [2 * check_words]i32 = undefined;
     try gatherWords(&row, &all);
     for ([_][]const i32{ all[0..check_words], all[check_words..] }, 0..) |peer, i| {
