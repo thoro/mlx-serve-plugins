@@ -3,11 +3,12 @@
 //! indexer + absorbed latent attention of its DeepSeek sparse attention layers.
 //! Numerics follow mlx-vlm's `glm5_next` (the reference this port is held to); the
 //! fused Sinkhorn-collapse kernel is mlx-vlm's `hc_sinkhorn_collapse`.
-//! copied_from: mlx-serve src/plugins/glm5_next/glm5_next.zig at 70727897 (trimmed).
+//! copied_from: mlx-serve src/plugins/glm5_next/glm5_next.zig at b41c29277 (trimmed).
 const std = @import("std");
 const mlx = @import("mlx_serve").mlx;
 const dsa = @import("dsa_nax.zig");
 const Scope = @import("mlx_serve").mlx_scope.Scope;
+const Graph = @import("mlx_serve").mlx_ops.Graph;
 
 pub const HC: c_int = 4;
 const MIX: c_int = (2 + HC) * HC;
@@ -38,49 +39,63 @@ pub const Collapsed = struct {
 
 /// `rms_norm(flatten(stream)) @ fn^T` per row, straight from the bf16 stream: 8 rows per
 /// threadgroup on simdgroup matrices, SG simdgroups splitting K = HC*D, the RMS scale applied
-/// after the dot products.
-const MIXES_SOURCE = @embedFile("kernels/mixes.metal");
+/// after the dot products. With `GLM5_EXPAND` it expands the previous sublayer's stream first.
+pub const MIXES_SOURCE = @embedFile("kernels/mixes.metal");
+const MIXES_HEADER = "#include <metal_simdgroup_matrix>\n";
+pub const FUSED_HEADER = MIXES_HEADER ++ "#define GLM5_EXPAND 1\n";
+pub const fused_inputs: []const [*:0]const u8 = &.{ "res", "fn", "params", "eps", "x", "post", "comb" };
+pub const fused_outputs: []const [*:0]const u8 = &.{ "mixes", "stream" };
 const MIXES_SG: c_int = 8;
-const MIXES_KERNEL_MIN_ROWS: c_int = 512;
 var mixes_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var fused_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
-/// The per-token mixes `rms_norm(flatten(stream)) @ fn^T`, f32 [B, S, MIX]: the op chain below
-/// `MIXES_KERNEL_MIN_ROWS`, the kernel above.
-fn mixes(s: mlx.mlx_stream, stream: mlx.mlx_array, fn_rows: mlx.mlx_array, eps: f32) !mlx.mlx_array {
+/// The per-token mixes `rms_norm(flatten(stream)) @ fn^T`, f32 [B, S, MIX]. Every prompt width takes the kernel: the
+/// op chain can round the normalized stream to TF32 before the dot, so two spans of a prompt would mix unlike.
+pub fn mixes(s: mlx.mlx_stream, stream: mlx.mlx_array, fn_rows: mlx.mlx_array, eps: f32) !mlx.mlx_array {
     const sh = mlx.getShape(stream);
     // A threadgroup per 8 rows streams the whole `fn`: at decode widths that is one core
     // reading 1.5 MB per sublayer, and MLX's GEMV spreads it instead.
-    if (sh[0] * sh[1] < MIXES_KERNEL_MIN_ROWS or !mlx.streamIsGpu(s)) {
-        var y = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(y);
-        try mlx.check(mlx.mlx_astype(&y, stream, .float32, s));
-        var flat = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(flat);
-        try mlx.check(mlx.mlx_reshape(&flat, y, &[_]c_int{ sh[0], sh[1], sh[2] * sh[3] }, 3, s));
-        var ones = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(ones);
-        try mlx.check(mlx.mlx_ones(&ones, &[_]c_int{sh[2] * sh[3]}, 1, .float32, s));
-        var z = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(z);
-        try mlx.check(mlx.mlx_fast_rms_norm(&z, flat, ones, eps, s));
-        var fn_t = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(fn_t);
-        try mlx.check(mlx.mlx_transpose(&fn_t, fn_rows, s));
-        var m = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_matmul(&m, z, fn_t, s));
-        return m;
+    if (sh[0] * sh[1] <= HC_PRE_MAX_ROWS or !mlx.streamIsGpu(s)) {
+        var g = Graph.init(std.heap.c_allocator, s);
+        defer g.deinit();
+        const flat = try g.reshape(try g.astype(stream, .float32), &.{ sh[0], sh[1], sh[2] * sh[3] });
+        const z = try g.rmsNorm(flat, try g.ones(&.{sh[2] * sh[3]}, .float32), eps);
+        return g.escape(try g.matmul(z, try g.transpose(fn_rows, &.{ 1, 0 })));
     }
+    return mixesMetal(s, stream, fn_rows, eps, null);
+}
+
+const Expansion = struct { x: mlx.mlx_array, gates: *const Collapsed, stream: *mlx.mlx_array };
+pub const Expanded = struct { stream: mlx.mlx_array, mixes: mlx.mlx_array };
+
+/// `expand`, and the next sublayer's `mixes` of the new stream from the same launch.
+pub fn expandMixes(s: mlx.mlx_stream, x: mlx.mlx_array, stream: mlx.mlx_array, c: *const Collapsed, fn_rows: mlx.mlx_array, eps: f32) !Expanded {
+    var out: Expanded = undefined;
+    out.mixes = try mixesMetal(s, stream, fn_rows, eps, .{ .x = x, .gates = c, .stream = &out.stream });
+    return out;
+}
+
+pub fn mixesGroups(rows: c_int) c_int {
+    return @divTrunc(rows + 7, 8);
+}
+
+fn mixesMetal(s: mlx.mlx_stream, stream: mlx.mlx_array, fn_rows: mlx.mlx_array, eps: f32, expansion: ?Expansion) !mlx.mlx_array {
+    const sh = mlx.getShape(stream);
     const rows = sh[0] * sh[1];
-    const kern = mixes_kernel orelse blk: {
-        const ins = [_][*:0]const u8{ "stream", "fn", "params", "eps" };
-        const outs = [_][*:0]const u8{"mixes"};
-        const iv = mlx.mlx_vector_string_new_data(&ins, ins.len);
+    const slot = if (expansion != null) &fused_kernel else &mixes_kernel;
+    const kern = slot.* orelse blk: {
+        const ins: []const [*:0]const u8 = if (expansion != null) fused_inputs else &.{ "stream", "fn", "params", "eps" };
+        const outs: []const [*:0]const u8 = if (expansion != null) fused_outputs else &.{"mixes"};
+        const iv = mlx.mlx_vector_string_new_data(ins.ptr, ins.len);
         defer _ = mlx.mlx_vector_string_free(iv);
-        const ov = mlx.mlx_vector_string_new_data(&outs, outs.len);
+        const ov = mlx.mlx_vector_string_new_data(outs.ptr, outs.len);
         defer _ = mlx.mlx_vector_string_free(ov);
-        const k = mlx.mlx_fast_metal_kernel_new("glm53tp_hc_mixes", iv, ov, MIXES_SOURCE, "#include <metal_simdgroup_matrix>\n", true, false);
+        const k = if (expansion != null)
+            mlx.mlx_fast_metal_kernel_new("glm53tp_hc_expand_mixes", iv, ov, MIXES_SOURCE, FUSED_HEADER, true, false)
+        else
+            mlx.mlx_fast_metal_kernel_new("glm53tp_hc_mixes", iv, ov, MIXES_SOURCE, MIXES_HEADER, true, false);
         if (k.ctx == null) return error.MetalKernelCompileFailed;
-        mixes_kernel = k;
+        slot.* = k;
         break :blk k;
     };
     const params = mlx.mlx_array_new_int(rows);
@@ -88,17 +103,25 @@ fn mixes(s: mlx.mlx_stream, stream: mlx.mlx_array, fn_rows: mlx.mlx_array, eps: 
     const ev = [1]f32{eps};
     const eps_a = mlx.mlx_array_new_data(&ev, &[_]c_int{1}, 1, .float32);
     defer _ = mlx.mlx_array_free(eps_a);
+    const dt = mlx.mlx_array_dtype(stream);
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ sh[0], sh[1], MIX }, 3, .float32));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @divTrunc(rows + 7, 8) * 32 * MIXES_SG, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, mixesGroups(rows) * 32 * MIXES_SG, 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32 * MIXES_SG, 1, 1));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", mlx.mlx_array_dtype(stream)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "HC", HC));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "D", sh[3]));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "SG", MIXES_SG));
-    const inputs = [_]mlx.mlx_array{ stream, fn_rows, params, eps_a };
-    const iv = mlx.mlx_vector_array_new_data(&inputs, inputs.len);
+    var inputs: [7]mlx.mlx_array = undefined;
+    inputs[0..4].* = .{ stream, fn_rows, params, eps_a };
+    if (expansion) |e| {
+        inputs[4..7].* = .{ e.x, e.gates.post, e.gates.comb };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, sh.ptr, sh.len, dt));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "X", mlx.mlx_array_dtype(e.x)));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "PLANT", 0));
+    }
+    const iv = mlx.mlx_vector_array_new_data(&inputs, if (expansion != null) 7 else 4);
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
@@ -106,6 +129,11 @@ fn mixes(s: mlx.mlx_stream, stream: mlx.mlx_array, fn_rows: mlx.mlx_array, eps: 
     var m = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(m);
     try mlx.check(mlx.mlx_vector_array_get(&m, ov, 0));
+    if (expansion) |e| {
+        e.stream.* = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(e.stream.*);
+        try mlx.check(mlx.mlx_vector_array_get(e.stream, ov, 1));
+    }
     return m;
 }
 
@@ -116,6 +144,12 @@ pub fn collapse(s: mlx.mlx_stream, stream: mlx.mlx_array, fn_rows: mlx.mlx_array
     if (sh.len != 4 or sh[2] != HC or @rem(sh[3], 4) != 0) return error.Glm5HcShape;
     const m = try mixes(s, stream, fn_rows, norm_eps);
     defer _ = mlx.mlx_array_free(m);
+    return collapseMixed(s, stream, m, scale, base, iters, hc_eps);
+}
+
+/// `collapse` over the stream's `mixes`.
+pub fn collapseMixed(s: mlx.mlx_stream, stream: mlx.mlx_array, m: mlx.mlx_array, scale: mlx.mlx_array, base: mlx.mlx_array, iters: u32, hc_eps: f32) !Collapsed {
+    const sh = mlx.getShape(stream);
     if (!mlx.streamIsGpu(s)) return collapseOps(s, stream, m, scale, base, iters, hc_eps);
     const kernel = collapse_kernel orelse blk: {
         const ins = [_][*:0]const u8{ "x_in", "mixes", "scale", "base" };
@@ -371,7 +405,8 @@ pub fn hcPre(s: mlx.mlx_stream, x: ?mlx.mlx_array, deferred: ?*const Deferred, f
 const EXPAND_SOURCE = @embedFile("kernels/expand.metal");
 var expand_kernel: ?mlx.mlx_fast_metal_kernel = null;
 
-/// `post * x + comb^T @ stream`, in f32, back to the stream's dtype: the new stream.
+/// `post * x + comb^T @ stream`, in f32, back to the stream's dtype: the new stream. `x` may be a sum still in f32; it
+/// takes the stream's dtype before the first product.
 pub fn expand(s: mlx.mlx_stream, x: mlx.mlx_array, stream: mlx.mlx_array, c: *const Collapsed) !mlx.mlx_array {
     if (!mlx.streamIsGpu(s)) return expandOps(s, x, stream, c);
     const sh = mlx.getShape(stream);
@@ -388,18 +423,16 @@ pub fn expand(s: mlx.mlx_stream, x: mlx.mlx_array, stream: mlx.mlx_array, c: *co
         expand_kernel = k;
         break :blk k;
     };
-    var xc = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(xc);
-    try mlx.check(mlx.mlx_astype(&xc, x, dt, s));
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, sh.ptr, sh.len, dt));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, @divTrunc(sh[3], 4), sh[0] * sh[1], 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, @min(256, @divTrunc(sh[3], 4)), 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "X", mlx.mlx_array_dtype(x)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "HC", HC));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "D", sh[3]));
-    const inputs = [_]mlx.mlx_array{ xc, stream, c.post, c.comb };
+    const inputs = [_]mlx.mlx_array{ x, stream, c.post, c.comb };
     const iv = mlx.mlx_vector_array_new_data(&inputs, inputs.len);
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
@@ -418,7 +451,7 @@ fn expandOps(s: mlx.mlx_stream, x: mlx.mlx_array, stream: mlx.mlx_array, c: *con
     defer sc.deinit();
     const sh = mlx.getShape(stream);
     const sf = try sc.astype(stream, .float32);
-    var out = try sc.mul(try sc.reshape(c.post, &.{ sh[0], sh[1], HC, 1 }), try sc.reshape(try sc.astype(x, .float32), &.{ sh[0], sh[1], 1, sh[3] }));
+    var out = try sc.mul(try sc.reshape(c.post, &.{ sh[0], sh[1], HC, 1 }), try sc.reshape(try sc.astype(try sc.astype(x, mlx.mlx_array_dtype(stream)), .float32), &.{ sh[0], sh[1], 1, sh[3] }));
     for (0..HC) |j| {
         const jc: c_int = @intCast(j);
         const comb_j = try sc.reshape(try sc.slice(c.comb, 2, jc, jc + 1), &.{ sh[0], sh[1], HC, 1 });
@@ -846,21 +879,44 @@ fn selectRows(s: mlx.mlx_stream, q_idx: mlx.mlx_array, w: mlx.mlx_array, idx_cac
             _ = mlx.mlx_array_free(masked);
             masked = nax;
         } else try maskedScores(s, &masked, q_idx, ws, pk, q_start, p, ix);
-        var neg = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(neg);
-        try mlx.check(mlx.mlx_negative(&neg, masked, s));
-        var part = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(part);
-        try mlx.check(mlx.mlx_argpartition_axis(&part, neg, select_k - 1, -1, s));
-        var top = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(top);
-        try mlx.check(mlx.mlx_slice(&top, part, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ b, sq, select_k }, 3, &[_]c_int{ 1, 1, 1 }, 3, s));
-        var top32 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(top32);
-        try mlx.check(mlx.mlx_astype(&top32, top, .int32, s));
-        try mlx.check(mlx.mlx_sort_axis(&sel, top32, -1, s));
+        const fused = sq > HC_PRE_MAX_ROWS and select_k == SELECT_K and mlx.streamIsGpu(s);
+        const best = if (fused) try selectPools(s, masked) else try sortPools(s, masked, select_k);
+        _ = mlx.mlx_array_free(sel);
+        sel = best;
     }
     return expandSelection(s, sel, q_start, p, ix);
+}
+
+/// The chronological `k` best pools of each row of `scores` `[B, S, P]`, ties to the lower pool.
+pub fn sortPools(s: mlx.mlx_stream, scores: mlx.mlx_array, k: c_int) !mlx.mlx_array {
+    var g = Graph.init(std.heap.c_allocator, s);
+    defer g.deinit();
+    const part = try g.argpartition(try g.neg(scores), k - 1, -1);
+    const top = try g.astype(try g.sliceAxis(part, 2, 0, k), .int32);
+    return g.escape(try g.call(mlx.mlx_sort_axis, .{ top, @as(c_int, -1) }));
+}
+
+pub const SELECT_K: c_int = 512;
+pub const select_source = @embedFile("kernels/dsa_select.metal");
+pub const select_header = @embedFile("kernels/dsa_select_header.metal");
+var select_kernel: ?mlx.mlx_fast_metal_kernel = null;
+
+/// `sortPools` for `SELECT_K` pools as one threadgroup a query: a radix select, then an ordered compaction.
+pub fn selectPools(s: mlx.mlx_stream, scores: mlx.mlx_array) !mlx.mlx_array {
+    const sh = mlx.getShape(scores);
+    if (mlx.mlx_array_dtype(scores) != .float32 or sh.len != 3 or sh[2] <= SELECT_K) return error.GlmSelectShape;
+    // One element, so the kernel reads it as a pointer like every short input.
+    const dims = mlx.mlx_array_new_data(&[_]i32{sh[2]}, &[_]c_int{1}, 1, .int32);
+    defer _ = mlx.mlx_array_free(dims);
+    const kernel = try decodeKernel(&select_kernel, "glm53tp_dsa_select", &.{ "scores", "dims" }, select_source, select_header);
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ sh[0], sh[1], SELECT_K }, 3, .int32));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, sh[0] * sh[1] * 256, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 256, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "EXTRA_TIE", false));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "PASSES", 4));
+    return applyOne(s, kernel, cfg, &.{ scores, dims });
 }
 
 /// The composed scores off NAX: [B, S, P] f32, -max for a pool past the query.

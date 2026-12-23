@@ -210,7 +210,7 @@ const Distance = struct {
 const call_bound = 1.0 / 16.0;
 const row_bound = 1.0 / 4.0;
 
-test "glm53_tp: both ranks of a pair end prompts of 1 to 8192 rows on the same logits, near the whole model's" {
+test "glm53_tp: both ranks of a pair end prompts of 1 to 9000 rows on the same logits, near the whole model's" {
     if (skipsHere()) return error.SkipZigTest;
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -233,9 +233,10 @@ test "glm53_tp: both ranks of a pair end prompts of 1 to 8192 rows on the same l
     pair.ranks[1] = try Rank.open(dir, &pd, pair.ops(1), s);
     defer pair.ranks[1].close();
 
-    const buf = try a.alloc(i32, 8192);
+    const buf = try a.alloc(i32, 9000);
     var single: Distance = .{};
-    for ([_]usize{ 1, 16, 17, 2048, 2049, 8192 }) |rows| {
+    // Narrow, one span, two spans of unlike widths, and more than one launch takes.
+    for ([_]usize{ 1, 16, 17, 35, 2048, 2049, 9000 }) |rows| {
         for ([_]*Rank{ &whole, &pair.ranks[0], &pair.ranks[1] }) |r| try r.clear();
         // The prompt, then two tokens on the state it left.
         for ([_]usize{ rows, 1, 1 }, [_]usize{ 0, rows, rows + 1 }) |n, from| {

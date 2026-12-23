@@ -26,6 +26,8 @@ const Loader = struct {
     g: Graph,
     /// The map's names before `layers.`.
     root: []const u8,
+    /// Takes each routed layer's router as stored, `[experts, H]`.
+    routers: []Array,
 
     fn own(l: *Loader, x: Array) !Array {
         try l.owned.ensureUnusedCapacity(gpa, 1);
@@ -148,9 +150,10 @@ const Loader = struct {
     fn routed(l: *Loader, i: usize) !@FieldType(@FieldType(trunk.Layer, "mlp"), "moe") {
         const at = "{s}.layers.{d}.mlp.";
         const args = .{ l.root, i };
+        l.routers[i] = try l.tensor(at ++ "gate.weight", args);
         return .{
             // The router runs in F32 (`moe_router_dtype`).
-            .router = .{ .w = try l.f32Of(try l.turned(try l.take(at ++ "gate.weight", args))) },
+            .router = .{ .w = try l.f32Of(try l.turned(l.routers[i])) },
             .route = .{ .sigmoid_bias = .{
                 .expert_bias = try l.f32Of(try l.take(at ++ "gate.e_score_correction_bias", args)),
                 .norm = true,
@@ -197,8 +200,9 @@ const Loader = struct {
     }
 };
 
-/// The trunk over `w` (`load.rankWeights`' map, whose tensors it takes) at a rank's config `c`, which must outlive it.
-pub fn bind(c: *const Config, w: *Weights, s: mlx.mlx_stream) !*trunk.Model {
+/// The trunk over `w` (`load.rankWeights`' map, whose tensors it takes) at a rank's config `c`, which must outlive it. The
+/// model owns what it leaves in `routers`, one slot a layer.
+pub fn bind(c: *const Config, w: *Weights, routers: []Array, s: mlx.mlx_stream) !*trunk.Model {
     const table = ".embed_tokens.weight";
     var it = w.map.keyIterator();
     const embed = while (it.next()) |k| {
@@ -213,7 +217,7 @@ pub fn bind(c: *const Config, w: *Weights, s: mlx.mlx_stream) !*trunk.Model {
     const m = try gpa.create(trunk.Model);
     m.* = .{ .c = c, .s = s, .caps = .{}, .embed = .{}, .head = .{}, .final_norm = .{} };
     errdefer free(m);
-    var l: Loader = .{ .w = w, .c = c, .owned = &m.owned, .g = .init(gpa, s), .root = root };
+    var l: Loader = .{ .w = w, .c = c, .owned = &m.owned, .g = .init(gpa, s), .root = root, .routers = routers };
     defer l.g.deinit();
     m.embed = .{ .w = try l.tensor("{s}" ++ table, .{root}) };
     m.final_norm = try l.tensor("{s}.norm.weight", .{root});

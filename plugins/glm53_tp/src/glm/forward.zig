@@ -1,12 +1,15 @@
 //! GLM-5.3-Flash's layer loop for one tensor rank: the [1, S, hc, D] hyper-connection stream through KDA and sparse
 //! attention sublayers and the feed-forward ones. Each sublayer runs this rank's half and joins the halves (`rank.zig`)
 //! before it expands the stream; the slot's KV and recurrent state go through `CacheOps`.
-//! copied_from: mlx-serve src/plugins/glm5_next/table_forward.zig at 70727897 (trimmed).
+//! copied_from: mlx-serve src/plugins/glm5_next/table_forward.zig at b41c29277 (trimmed).
 
 const std = @import("std");
 const kit = @import("mlx_serve");
+const abi = kit.abi.plugin;
 const mlx = kit.mlx;
+const Graph = kit.mlx_ops.Graph;
 const glm5 = @import("glm5_next.zig");
+const kda = @import("kda.zig");
 const ranks = @import("../rank.zig");
 const slots_mod = kit.bases.kda_hybrid.slots;
 const trunk = kit.bases.kda_hybrid.trunk;
@@ -27,95 +30,195 @@ fn headMm(s: mlx.mlx_stream, x: Array, w: Array, transpose: bool) !Array {
     return out;
 }
 
-/// One call's slot, and how often a wide call evaluates the stream and the recurrent states (every this many layers;
-/// 0: never).
+/// One call's slot, and how often a wide call bounds its memory (every this many layers; 0: at its end).
 pub const Step = struct { slots: Slots, eval_every: u32 = 0 };
 
-/// The final-normed hidden `[1, S, H]` of `token_ids` `[1, S]`, S at most one prompt launch's rows; the head is the
-/// caller's.
-pub fn hidden(r: *const Rank, st: *const Step, token_ids: Array) !Array {
-    const m = r.trunk;
-    const emb = try m.embedding(token_ids);
-    defer _ = mlx.mlx_array_free(emb);
-    const sh = mlx.getShape(emb);
-    var stream = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(stream);
-    {
-        var e4 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(e4);
-        try mlx.check(mlx.mlx_expand_dims(&e4, emb, 2, m.s));
-        try mlx.check(mlx.mlx_broadcast_to(&stream, e4, &[_]c_int{ 1, sh[1], glm5.HC, sh[2] }, 4, m.s));
+/// A run of a call's rows. A prompt's two spans go through each sublayer one after the other, so one's kernels run
+/// while the other's sum is on the wire.
+const Span = struct {
+    /// `[1, S, hc, H]`.
+    stream: Array,
+    /// The position of its first row.
+    at: u32,
+    /// The next sublayer's mixes, where the expand made them too.
+    mixes: Array = .{},
+
+    fn deinit(p: *Span) void {
+        for ([_]Array{ p.stream, p.mixes }) |a| if (a.ctx != null) {
+            _ = mlx.mlx_array_free(a);
+        };
     }
+};
+
+/// The narrowest prompt cut in two spans: each still takes the prompt kernels.
+const split_rows = 2 * (glm5.HC_PRE_MAX_ROWS + 1);
+
+/// The final-normed hidden rows `want` names of `token_ids` `[1, S]`, S at most one prompt launch's rows; the head is
+/// the caller's. Null when it names none: the rows and the state they leave are evaluated then.
+pub fn hidden(r: *const Rank, st: *const Step, token_ids: Array, want: abi.Logits) !?Array {
+    const m = r.trunk;
+    const n = m.layers.len;
+    var g = Graph.init(std.heap.c_allocator, m.s);
+    defer g.deinit();
+    const emb = try g.adopt(try m.embedding(token_ids));
+    const rows = mlx.getShape(emb)[1];
+    const wide = rows > glm5.HC_PRE_MAX_ROWS;
+    const all = try g.broadcast(try g.expandDims(emb, 2), &.{ 1, rows, glm5.HC, mlx.getShape(emb)[2] });
+    const first = if (rows < split_rows) rows else @divTrunc(rows, 2);
+    const at = st.slots.positions[0];
+    var pair: [2]Span = .{ .{ .stream = g.escape(try g.sliceAxis(all, 1, 0, first)), .at = at }, .{ .stream = .{}, .at = at + @as(u32, @intCast(first)) } };
+    defer for (&pair) |*p| p.deinit();
+    if (first < rows) pair[1].stream = g.escape(try g.sliceAxis(all, 1, first, rows));
+    const spans = pair[0..if (first < rows) 2 else 1];
+
     var deferred: ?glm5.Deferred = null;
     defer if (deferred) |*df| df.deinit();
+    var bounds: Bounds = .{};
+    defer bounds.deinit();
+    var from: usize = 0;
     for (m.layers, 0..) |*lw, li| {
-        for ([_]bool{ true, false }) |attn| try sublayer(r, st, &stream, &deferred, lw, attn, @intCast(li));
-        // A stream still in `deferred` is a narrow call's, which needs no bound.
-        if (deferred == null and st.eval_every > 0 and ((li + 1) % st.eval_every == 0 or li + 1 == m.layers.len))
-            try st.slots.evalWith(stream, @intCast(li + 1));
+        for ([_]bool{ true, false }) |attn| {
+            for (spans) |*p| try sublayer(r, st.slots, p, &deferred, lw, attn, @intCast(li));
+        }
+        const last = li + 1 == n;
+        if (wide and (last or (st.eval_every > 0 and (li + 1) % st.eval_every == 0))) {
+            try bounds.push(try left(m, st.slots, from, li + 1, spans), if (last) spans else null);
+            from = li + 1;
+        }
     }
+    try bounds.finish();
+    const end = &spans[spans.len - 1];
     if (deferred) |*df| {
-        _ = mlx.mlx_array_free(stream);
-        stream = try df.materialize(m.s);
+        _ = mlx.mlx_array_free(end.stream);
+        end.stream = .{};
+        end.stream = try df.materialize(m.s);
     }
-    var mean = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(mean);
-    try mlx.check(mlx.mlx_mean_axis(&mean, stream, 2, false, m.s));
-    return m.rmsNorm(mean, m.final_norm);
+    if (want == .none) {
+        if (!wide) try st.slots.evalWith(end.stream, @intCast(n));
+        return null;
+    }
+    const s = mlx.getShape(end.stream)[1];
+    const read = if (want == .last_row)
+        try g.sliceAxis(end.stream, 1, s - 1, s)
+    else if (spans.len == 2) try g.concat(&.{ spans[0].stream, spans[1].stream }, 1) else end.stream;
+    return try m.rmsNorm(try g.mean(read, 2, false), m.final_norm);
 }
 
-/// One sublayer (attention when `attn`, else the feed-forward) inside its hyper-connection. For a narrow call the expand
-/// stays in `deferred` (then `stream` is stale until the forward materializes it).
-fn sublayer(r: *const Rank, st: *const Step, stream: *Array, deferred: *?glm5.Deferred, lw: *const Layer, attn: bool, li: u32) !void {
+/// What the layers from `from` to `end` left: the spans' streams and those layers' recurrent states.
+fn left(m: *const trunk.Model, sl: Slots, from: usize, end: usize, spans: []const Span) !mlx.mlx_vector_array {
+    const v = mlx.mlx_vector_array_new();
+    errdefer _ = mlx.mlx_vector_array_free(v);
+    for (spans) |p| try mlx.check(mlx.mlx_vector_array_append_value(v, p.stream));
+    for (from..end) |li| {
+        if (m.layers[li].mixer != .kda) continue;
+        for ([_]abi.StateSlot{ .conv, .ssm }) |which| {
+            const state = sl.state(0, @intCast(li), which);
+            if (state.ctx != null) try mlx.check(mlx.mlx_vector_array_append_value(v, state));
+        }
+    }
+    return v;
+}
+
+/// Bounds a prompt's memory without draining its pipeline: a batch is waited for only when the next one is built.
+const Bounds = struct {
+    pending: ?mlx.mlx_vector_array = null,
+
+    /// Takes `next`. The call's end submits it, the first span alone before the rest: one batch would let MLX encode
+    /// the second span first, behind a sum that is still to come.
+    fn push(b: *Bounds, next: mlx.mlx_vector_array, ends: ?[]const Span) !void {
+        const before = b.pending;
+        b.pending = next;
+        defer if (before) |v| {
+            _ = mlx.mlx_vector_array_free(v);
+        };
+        if (ends) |spans| {
+            if (spans.len == 2) try kit.mlx_ops.asyncMany(&.{spans[0].stream});
+            try mlx.check(mlx.mlx_async_eval(next));
+        }
+        if (before) |v| try mlx.check(mlx.mlx_eval(v));
+    }
+
+    fn finish(b: *Bounds) !void {
+        if (b.pending) |v| try mlx.check(mlx.mlx_eval(v));
+        if (mlx.errorPending()) try mlx.checkError();
+    }
+
+    fn deinit(b: *Bounds) void {
+        if (b.pending) |v| _ = mlx.mlx_vector_array_free(v);
+    }
+};
+
+/// The narrowest span whose expand also makes the next sublayer's mixes: a launch per 8 rows reads the whole of `fn`.
+const fused_rows = 4096;
+
+/// One sublayer (attention when `attn`, else the feed-forward) of a span inside its hyper-connection. For a narrow call
+/// the expand stays in `deferred` (then the stream is stale until the forward materializes it).
+fn sublayer(r: *const Rank, sl: Slots, p: *Span, deferred: *?glm5.Deferred, lw: *const Layer, attn: bool, li: u32) !void {
     const m = r.trunk;
     const cfg = m.c;
     const w = if (attn) lw.attn_hc.? else lw.ffn_hc.?;
     const norm_w = if (attn) lw.input_norm else lw.post_norm;
-    const one = glm5.hcRowsServes(m.s, mlx.getShape(stream.*), mlx.mlx_array_dtype(stream.*), w.fn_rows, norm_w);
-    if (!one) if (deferred.*) |*df| {
-        _ = mlx.mlx_array_free(stream.*);
-        stream.* = try df.materialize(m.s);
-        df.deinit();
-        deferred.* = null;
-    };
-    if (one) {
-        var pre = try glm5.hcPre(m.s, if (deferred.* == null) stream.* else null, if (deferred.*) |*df| df else null, w.fn_rows, w.scale, w.base, norm_w, cfg.dsv4_hc_sinkhorn_iters, cfg.dsv4_hc_eps, cfg.rms_norm_eps, cfg.rms_norm_eps);
+    const iters = cfg.dsv4_hc_sinkhorn_iters;
+    const eps = cfg.rms_norm_eps;
+    if (glm5.hcRowsServes(m.s, mlx.getShape(p.stream), mlx.mlx_array_dtype(p.stream), w.fn_rows, norm_w)) {
+        var pre = try glm5.hcPre(m.s, if (deferred.* == null) p.stream else null, if (deferred.*) |*df| df else null, w.fn_rows, w.scale, w.base, norm_w, iters, cfg.dsv4_hc_eps, eps, eps);
         defer pre.deinit();
-        const out = try branch(r, st, pre.normed, lw, attn, li);
+        const out = try branch(r, sl, p.at, pre.normed, lw, attn, li);
         defer _ = mlx.mlx_array_free(out);
         if (deferred.*) |*df| {
-            _ = mlx.mlx_array_set(stream, pre.h);
+            _ = mlx.mlx_array_set(&p.stream, pre.h);
             df.deinit();
         }
-        deferred.* = pre.defer_(out, stream.*);
+        deferred.* = pre.defer_(out, p.stream);
         return;
     }
-    var c = try glm5.collapse(m.s, stream.*, w.fn_rows, w.scale, w.base, cfg.dsv4_hc_sinkhorn_iters, cfg.dsv4_hc_eps, cfg.rms_norm_eps);
+    if (deferred.*) |*df| {
+        const now = try df.materialize(m.s);
+        _ = mlx.mlx_array_free(p.stream);
+        p.stream = now;
+        df.deinit();
+        deferred.* = null;
+    }
+    var c = if (p.mixes.ctx != null)
+        try glm5.collapseMixed(m.s, p.stream, p.mixes, w.scale, w.base, iters, cfg.dsv4_hc_eps)
+    else
+        try glm5.collapse(m.s, p.stream, w.fn_rows, w.scale, w.base, iters, cfg.dsv4_hc_eps, eps);
     defer c.deinit();
     const normed = try m.rmsNorm(c.x, norm_w);
     defer _ = mlx.mlx_array_free(normed);
-    const out = try branch(r, st, normed, lw, attn, li);
+    const out = try branch(r, sl, p.at, normed, lw, attn, li);
     defer _ = mlx.mlx_array_free(out);
-    const res = try glm5.expand(m.s, out, stream.*, &c);
-    _ = mlx.mlx_array_free(stream.*);
-    stream.* = res;
+    const next = if (attn) lw.ffn_hc else if (li + 1 < m.layers.len) m.layers[li + 1].attn_hc else null;
+    var now: Span = .{ .stream = .{}, .at = p.at };
+    if (next != null and mlx.getShape(out)[1] >= fused_rows and mlx.streamIsGpu(m.s)) {
+        const both = try glm5.expandMixes(m.s, out, p.stream, &c, next.?.fn_rows, eps);
+        now.stream = both.stream;
+        now.mixes = both.mixes;
+    } else now.stream = try glm5.expand(m.s, out, p.stream, &c);
+    p.deinit();
+    p.* = now;
 }
 
 /// The sublayer's output, joined from the ranks' halves.
-fn branch(r: *const Rank, st: *const Step, normed: Array, lw: *const Layer, attn: bool, li: u32) !Array {
-    if (!attn) return ranks.feedForward(r, lw, normed);
+fn branch(r: *const Rank, slots: Slots, at: u32, normed: Array, lw: *const Layer, attn: bool, li: u32) !Array {
+    if (!attn) return ranks.feedForward(r, lw, li, normed);
     const rows = mlx.getShape(normed)[1];
+    var sl = slots;
+    sl.positions = &.{at};
     const part = switch (lw.mixer) {
-        .kda => |*la| try slots_mod.kda(r.trunk, st.slots, 0, normed, la, li, 1, rows, rows > 1, false),
-        .dsa => |*d| try dsaAttn(r, st.slots, normed, d, li),
+        .kda => |*la| blk: {
+            if (rows > glm5.HC_PRE_MAX_ROWS) if (r.kda_plan) |plan| if (try kda.span(r.trunk, sl, li, la, normed, plan)) |y| break :blk y;
+            break :blk try slots_mod.kda(r.trunk, sl, 0, normed, la, li, 1, rows, rows > 1, false);
+        },
+        .dsa => |*d| try dsaAttn(r, sl, normed, d, li),
         .mla => return error.GlmLayerIsMla,
     };
     defer _ = mlx.mlx_array_free(part);
     return ranks.join(r, part);
 }
 
-/// This rank's part of a DeepSeek sparse attention: its heads' output projection. The cache holds, per token, the latent (`k`) and the indexer's key and
-/// pool gate (`v`). Queries attend in the latent (absorbed MLA) over the tokens the indexer picks; when every query
+/// This rank's part of a DeepSeek sparse attention: its heads' output projection. The cache holds, per token, the
+/// latent (`k`) and the indexer's key and pool gate (`v`). Queries attend in the latent (absorbed MLA) over the tokens the indexer picks; when every query
 /// picks every earlier token the attention is plain causal and prefill runs it on lifted keys.
 fn dsaAttn(rank: *const Rank, sl: Slots, x: Array, d: *const trunk.Dsa, layer: u32) !Array {
     const m = rank.trunk;

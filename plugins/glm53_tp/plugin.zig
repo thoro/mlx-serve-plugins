@@ -12,6 +12,7 @@ const base = kit.bases.kda_hybrid;
 const Shard = kit.weights.shard.Shard;
 const fp8 = @import("src/fp8/fp8_dynamic.zig");
 const layers = @import("src/glm/forward.zig");
+const kda = @import("src/glm/kda.zig");
 const pack = @import("src/load.zig");
 const trunk = @import("src/trunk.zig");
 const Rank = @import("src/rank.zig").Rank;
@@ -50,6 +51,12 @@ const Model = struct {
     /// The config at this rank's widths, which the trunk points at.
     cfg: config.Config,
     rank: Rank,
+    routers: []A,
+
+    fn free(m: *Model) void {
+        gpa.free(m.routers);
+        gpa.destroy(m);
+    }
 };
 
 fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
@@ -82,12 +89,16 @@ pub fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream, d: abi.DistOps) !*M
     const whole = config.of(ctx.parsed);
     const sh: Shard = .{ .rank = d.rank, .size = d.world_size };
     const m = try gpa.create(Model);
-    errdefer gpa.destroy(m);
+    m.routers = &.{};
+    errdefer m.free();
     m.cfg = pack.rankConfig(whole, sh.size);
+    m.routers = try gpa.alloc(A, m.cfg.num_hidden_layers);
+    @memset(m.routers, .{});
     var w = try pack.rankWeights(io, gpa, ctx.model_dir.slice(), whole, sh, s);
     defer w.deinit();
-    m.rank = .{ .dist = d, .trunk = try trunk.bind(&m.cfg, &w, s) };
+    m.rank = .{ .dist = d, .trunk = try trunk.bind(&m.cfg, &w, m.routers, s), .routers = m.routers };
     errdefer trunk.free(m.rank.trunk);
+    m.rank.kda_plan = try kda.planOn(m.cfg.linear_num_value_heads, s);
     // The stacked experts' sources stay in MLX's pool otherwise, at sizes no forward asks for.
     try mlx.check(mlx.mlx_clear_cache());
     return m;
@@ -96,7 +107,7 @@ pub fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream, d: abi.DistOps) !*M
 fn unload(mp: *anyopaque) callconv(.c) void {
     const m: *Model = @ptrCast(@alignCast(mp));
     trunk.free(m.rank.trunk);
-    gpa.destroy(m);
+    m.free();
 }
 
 /// One slot's rows, the same on both ranks: the host hands each rank the same ids, position and logits mode.
@@ -113,15 +124,13 @@ fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv
     return .ok;
 }
 
-/// The call's rows in spans of at most one prompt launch: the host's chunk is wider than the kernels take. Each span
-/// but the last is evaluated with the state it leaves, so the spans' memory does not add up and both ranks finish a
-/// span's sums before the next one's.
+/// The call's rows, at most one prompt launch's at a time: the host's chunk may be wider than the kernels take.
 fn run(m: *Model, ops: *const abi.CacheOps, f: *const abi.Forward, out: *abi.ForwardOut) !void {
-    const t = m.rank.trunk;
-    var g = kit.mlx_ops.Graph.init(gpa, t.s);
+    var g = kit.mlx_ops.Graph.init(gpa, m.rank.trunk.s);
     defer g.deinit();
     const ids = try g.adopt(try base.host.tokenIds(f));
     const rows: c_int = @intCast(f.rows);
+    const want: abi.Logits = if (f.want_hidden) .all_rows else f.logits;
     var hidden: std.ArrayList(A) = .empty;
     defer hidden.deinit(gpa);
     var at: c_int = 0;
@@ -129,19 +138,17 @@ fn run(m: *Model, ops: *const abi.CacheOps, f: *const abi.Forward, out: *abi.For
         const end = @min(rows, at + fp8.max_rows);
         const pos = [_]u32{f.positions.slice()[0] + @as(u32, @intCast(at))};
         const st: layers.Step = .{ .slots = .{ .ops = ops, .caches = f.caches.slice(), .positions = &pos }, .eval_every = f.eval_every };
-        const h = try g.adopt(try layers.hidden(&m.rank, &st, try g.sliceAxis(ids, 1, at, end)));
-        if (end < rows) try st.slots.evalWith(h, @intCast(t.layers.len));
-        try hidden.append(gpa, h);
+        const part: abi.Logits = if (end < rows and want == .last_row) .none else want;
+        if (try layers.hidden(&m.rank, &st, try g.sliceAxis(ids, 1, at, end), part)) |h| try hidden.append(gpa, try g.adopt(h));
         at = end;
     }
-    const last = hidden.items[hidden.items.len - 1];
-    const all = if (f.want_hidden or f.logits == .all_rows) try g.concat(hidden.items, 1) else last;
-    if (f.logits != .none) {
-        const n = mlx.getShape(last)[1];
-        const read = if (f.logits == .all_rows) all else try g.sliceAxis(last, 1, n - 1, n);
-        out.logits = .{ .ctx = (try logitsOf(&m.rank, read)).ctx };
-    } else if (!f.want_hidden) try mlx.check(mlx.mlx_array_eval(last));
+    if (want == .none) return;
+    const all = try g.concat(hidden.items, 1);
     if (f.want_hidden) out.hidden = .{ .ctx = g.escape(all).ctx };
+    if (f.logits == .none) return;
+    const n = mlx.getShape(all)[1];
+    const read = if (f.logits == .last_row) try g.sliceAxis(all, 1, n - 1, n) else all;
+    out.logits = .{ .ctx = (try logitsOf(&m.rank, read)).ctx };
 }
 
 /// KDA layers keep a recurrent state; every fourth layer caches one latent row `k` and the indexer's key and pool gate
@@ -268,6 +275,9 @@ test {
     _ = config;
     _ = @import("src/load.zig");
     _ = @import("src/pair_test.zig");
+    _ = @import("src/glm/contract.zig");
+    _ = @import("src/glm/router.zig");
+    _ = @import("src/glm/kda.zig");
     _ = @import("src/fp8/contract.zig");
     _ = @import("src/fp8/plan.zig");
     _ = @import("src/fp8/split_test.zig");
