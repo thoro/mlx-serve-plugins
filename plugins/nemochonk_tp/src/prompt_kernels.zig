@@ -259,7 +259,7 @@ test "nemochonk levers: picking by counting gives the sort's picks in the sort's
         // Smooth, tied at the cut, coarse, then zeros of both signs with NaN; each row ends in masked positions.
         for (host, 0..) |*v, i| {
             const u = rng.float(f32);
-            v.* = if (i % cols > cols - 1 - i / cols * 9) -std.math.inf(f32) else switch (i / cols) {
+            v.* = if (cols > 9 * rows and i % cols + i / cols * 9 >= cols) -std.math.inf(f32) else switch (i / cols) {
                 0 => u * 3,
                 1 => if (u > 0.02) 0 else u,
                 2 => @round(u * 9) / 7,

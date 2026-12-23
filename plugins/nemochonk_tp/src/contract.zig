@@ -14,6 +14,7 @@ const device = server.mlx_device;
 const kit = @import("sdk/contract_kit.zig");
 const att = server.blocks.attention.contract;
 const kernels = @import("kernels.zig");
+const levers = @import("levers.zig");
 const moe = @import("moe.zig");
 const ExpertBank = @import("weights.zig").ExpertBank;
 const gather_qmm_nax = @import("sdk/gather_qmm_nax.zig");
@@ -1429,6 +1430,9 @@ test "kernel contract nemochonk: gates 1-4 pass on every kernel" {
 
 test "kernel contract nemochonk: each declared launch is the shipped wrapper's, byte for byte" {
     if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    // The faster kernels that stand in for some of these have bit tests against them.
+    levers.active = levers.stock;
+    defer levers.active = .{};
     try expectWrapper(Expert(.picks), &picks_l, .{}, .{ .rows = 4, .n = 40, .k = 1536 });
     for ([_]usize{ 24, 64 }) |n| try expectWrapper(Expert(.runs), &runs_l, .{}, .{ .rows = 37, .n = n, .k = 1536 });
     try expectWrapper(Recur, &hh_l, .{ .route = .hh }, .{ .rows = H, .n = 4, .k = DK });

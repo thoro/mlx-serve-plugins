@@ -246,6 +246,29 @@ fn near(got: Array, want: Array, tol: f32) !void {
     for (a, b) |x, y| try testing.expectApproxEqAbs(y, x, tol);
 }
 
+/// The law of the same drafts from rounded weights: close words can swap at the end of the shortlist, the others agree.
+fn nearLaw(got: Array, want: Array, tol: f32) !void {
+    const sh = mlx.getShape(want);
+    const words: usize = @intCast(sh[1]);
+    const a = mlx.mlx_array_data_float32(got) orelse return error.NoData;
+    const b = mlx.mlx_array_data_float32(want) orelse return error.NoData;
+    for (0..@intCast(sh[0])) |r| {
+        var kept: u32 = 0;
+        var swapped: u32 = 0;
+        for (a[r * words ..][0..words], b[r * words ..][0..words]) |x, y| {
+            if (x == 0 and y == 0) continue;
+            if (x == 0 or y == 0) {
+                swapped += 1;
+                continue;
+            }
+            kept += 1;
+            try testing.expectApproxEqAbs(y, x, tol);
+        }
+        errdefer std.debug.print("row {d}: {d} words in both, {d} in one\n", .{ r, kept, swapped });
+        try testing.expect(if (tol < 1e-3) swapped == 0 else swapped <= 4 and kept >= 12);
+    }
+}
+
 /// Drafts, their law and the trunk's logits after a prompt, steps, copies and rejected drafts are those after one prompt of
 /// the same tokens.
 fn sameHistory(m: *Model, truth: []const u32, tol: f32) !void {
@@ -301,7 +324,7 @@ fn sameHistory(m: *Model, truth: []const u32, tol: f32) !void {
     y = try Checked.open(b, t1, .{ .temperature = 1 });
     defer y.finish(b, 3) catch {};
     try testing.expectEqualSlices(u32, ids[0..4], y.round.tokens[0..4]);
-    try near(law, y.law, tol);
+    try nearLaw(law, y.law, tol);
     try near(logits, y.logits, tol * 100);
 }
 
