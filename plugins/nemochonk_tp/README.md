@@ -29,7 +29,7 @@ are set on the plugin's page in the app or in the environment, and must be the s
 
 | Variable | Effect |
 |---|---|
-| `NEMOCHONK_TP_FAST=on` | The dense weights in 8 bits, for generation and for prompts. Next tokens can change |
+| `NEMOCHONK_TP_FAST=1` | The dense weights in 8 bits, for generation and for prompts. Next tokens can change |
 | `NEMOCHONK_TP_EXPERT_VOTE=3` | In a step of 9 to 32 rows each row keeps its 3 strongest experts and takes the others from experts the step already reads (1 to 9). `3,2` also keeps an expert only for more than 2 rows. A reply then depends on the requests it shares a step with |
 
 Some of the default speedups round in another order than the server's own plugin, so a greedy reply can differ from
