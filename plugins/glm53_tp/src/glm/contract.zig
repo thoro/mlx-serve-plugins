@@ -773,8 +773,10 @@ const Combine = struct {
     pub fn replaced(c: *Combine) ![]const u8 {
         var g = Graph.init(c.rig.a, c.rig.stream());
         defer g.deinit();
-        const local = try combine.ops(&g, c.args[0], c.args[1], c.args[2]);
-        return c.rig.bytesOf(&.{try g.astype(local, c.dt)});
+        const n: c_int = @intCast(c.z.rows);
+        const k: c_int = @intCast(c.z.k);
+        const weighted = try g.mul(try g.reshape(c.args[0], &.{ n, k, -1 }), try g.reshape(c.args[1], &.{ n, k, 1 }));
+        return c.rig.bytesOf(&.{try g.astype(try g.add(try g.sum(weighted, 1, false), c.args[2]), c.dt)});
     }
 };
 

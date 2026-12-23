@@ -2,7 +2,6 @@
 //! copied_from: mlx-serve src/plugins/glm5_next/moe_fused.zig at b41c29277 (trimmed).
 const kit = @import("mlx_serve");
 const mlx = kit.mlx;
-const Graph = kit.mlx_ops.Graph;
 const block = @import("../fp8/block.zig");
 const Array = mlx.mlx_array;
 
@@ -28,12 +27,4 @@ pub fn launch(s: mlx.mlx_stream, down: Array, weights: Array, shared: Array, dt:
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(c, "TOP", ws[1]));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(c, "T", dt));
     return block.applyKernel(k, c, &.{ down, weights, shared }, s);
-}
-
-/// `launch` in F32 as MLX's ops, at any row count.
-pub fn ops(g: *Graph, down: Array, weights: Array, shared: Array) !Array {
-    const ws = mlx.getShape(weights);
-    const slots = try g.reshape(down, &.{ ws[0], ws[1], -1 });
-    const weighted = try g.mul(slots, try g.reshape(weights, &.{ ws[0], ws[1], 1 }));
-    return g.add(try g.sum(weighted, 1, false), shared);
 }

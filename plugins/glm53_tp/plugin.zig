@@ -14,6 +14,8 @@ const fp8 = @import("src/fp8/fp8_dynamic.zig");
 const layers = @import("src/glm/forward.zig");
 const kda = @import("src/glm/kda.zig");
 const kda_tail = @import("src/glm/kda_tail.zig");
+const draft = @import("src/glm/draft.zig");
+const drafts = @import("src/drafts.zig");
 const pack = @import("src/load.zig");
 const trunk = @import("src/trunk.zig");
 const Rank = @import("src/rank.zig").Rank;
@@ -41,6 +43,7 @@ pub const table = abi.ModelTable{
     .forward = &forward,
     .cache = &.{ .layout = &layout },
     .weights = &.{ .keep_key = &keepNone },
+    .spec = &.{ .native_drafter = &.{ .step = &draftRound, .verify = &draftVerify, .finish = &draftFinish } },
     .dist = &.{ .plan = &distPlan, .serve = &distServe, .supports_tensor = &supportsTensor, .supports_pipeline = &noPipeline, .rank_bytes = &rankBytes },
 };
 
@@ -53,8 +56,11 @@ pub const Model = struct {
     cfg: config.Config,
     rank: Rank,
     routers: []A,
+    /// A sampled request's block between its two halves.
+    open: ?drafts.Open = null,
 
     fn free(m: *Model) void {
+        if (m.open) |o| o.deinit();
         gpa.free(m.routers);
         gpa.destroy(m);
     }
@@ -91,13 +97,17 @@ pub fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream, d: abi.DistOps) !*M
     const sh: Shard = .{ .rank = d.rank, .size = d.world_size };
     const m = try gpa.create(Model);
     m.routers = &.{};
+    m.open = null;
     errdefer m.free();
     m.cfg = pack.rankConfig(whole, sh.size);
-    m.routers = try gpa.alloc(A, m.cfg.num_hidden_layers);
+    const guesses = config.drafts(whole);
+    m.routers = try gpa.alloc(A, m.cfg.num_hidden_layers + @intFromBool(guesses));
     @memset(m.routers, .{});
     var w = try pack.rankWeights(io, gpa, ctx.model_dir.slice(), whole, sh, s);
     defer w.deinit();
-    m.rank = .{ .dist = d, .trunk = try trunk.bind(&m.cfg, &w, m.routers, s), .routers = m.routers };
+    m.rank = .{ .dist = d, .trunk = undefined, .routers = m.routers };
+    if (guesses) m.rank.draft = @as(draft.Draft, undefined);
+    m.rank.trunk = try trunk.bind(&m.cfg, &w, m.routers, if (m.rank.draft) |*x| x else null, s);
     errdefer trunk.free(m.rank.trunk);
     m.rank.kda_plan = try kda.planOn(m.cfg.linear_num_value_heads, s);
     m.rank.kda_tail = try kda_tail.serves(&m.cfg, s);
@@ -119,11 +129,37 @@ fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv
     if (f.caches.len != 1 or f.positions.len != 1 or f.rows == 0) return Verdict.refuse(.unsupported, "glm53_tp: one slot's rows at a time");
     if (f.media.ctx != null or f.embeds.ctx != null or f.capture_layers.len > 0) return Verdict.refuse(.unsupported, "glm53_tp: text rows only, no layer capture");
     const ops = f.cache_ops orelse return Verdict.refuse(.unsupported, "glm53_tp: a forward without cache_ops");
-    run(m, ops, f, out) catch |e| {
-        std.log.err("glm53_tp: the forward failed: {t}", .{e});
-        return Verdict.named(.failed, @errorName(e));
-    };
+    run(m, ops, f, out) catch |e| return failed("forward", e);
     return .ok;
+}
+
+/// A greedy round: guess, read, keep what the trunk agrees with.
+fn draftRound(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) Verdict {
+    const m: *Model = @ptrCast(@alignCast(mp));
+    out.round = drafts.step(&m.rank, f) catch |e| return failed("draft round", e);
+    return .ok;
+}
+
+fn draftVerify(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) Verdict {
+    const m: *Model = @ptrCast(@alignCast(mp));
+    // Its request is gone: the slot it was read into must not be touched.
+    if (m.open) |o| o.deinit();
+    m.open = null;
+    m.open = drafts.verify(&m.rank, f, out) catch |e| return failed("draft round", e);
+    return .ok;
+}
+
+fn draftFinish(mp: *anyopaque, accepted: u32, out: *abi.ForwardOut) callconv(.c) Verdict {
+    const m: *Model = @ptrCast(@alignCast(mp));
+    const o = m.open orelse return Verdict.refuse(.failed, "glm53_tp: no draft round is open");
+    m.open = null;
+    out.round.position = o.close(&m.rank, accepted + 1) catch |e| return failed("draft round", e);
+    return .ok;
+}
+
+fn failed(comptime what: []const u8, e: anyerror) Verdict {
+    std.log.err("glm53_tp: the " ++ what ++ " failed: {t}", .{e});
+    return Verdict.named(.failed, @errorName(e));
 }
 
 /// The call's rows, at most one prompt launch's at a time: the host's chunk may be wider than the kernels take.
@@ -141,7 +177,13 @@ fn run(m: *Model, ops: *const abi.CacheOps, f: *const abi.Forward, out: *abi.For
         const pos = [_]u32{f.positions.slice()[0] + @as(u32, @intCast(at))};
         const st: layers.Step = .{ .slots = .{ .ops = ops, .caches = f.caches.slice(), .positions = &pos }, .eval_every = f.eval_every };
         const part: abi.Logits = if (end < rows and want == .last_row) .none else want;
-        if (try layers.hidden(&m.rank, &st, try g.sliceAxis(ids, 1, at, end), part)) |h| try hidden.append(gpa, try g.adopt(h));
+        const span = try g.sliceAxis(ids, 1, at, end);
+        // The draft layer reads every row's output.
+        if (try layers.hidden(&m.rank, &st, span, if (m.rank.draft != null) .all_rows else part)) |h| {
+            const output = try g.adopt(h);
+            if (m.rank.draft != null) try draft.remember(&m.rank, st.slots, pos[0], span, output);
+            if (part != .none) try hidden.append(gpa, output);
+        }
         at = end;
     }
     if (want == .none) return;
@@ -164,11 +206,12 @@ fn layout(p: *const abi.Parsed, span: ?*const abi.LayerSpan, out: [*]abi.LayerCa
     return n;
 }
 
-/// A rank's own bytes: the caches are whole on each, the recurrent state is its half of the heads.
+/// A rank's own bytes: the caches are whole on each, the draft layer's among them, and the recurrent state is its half of
+/// the heads.
 fn bill(p: *const abi.Parsed, _: *const abi.Shape, out: *abi.Bill) callconv(.c) void {
     const c = config.of(p);
     out.* = .{
-        .kv_per_token = @as(u64, c.attnLayerCount()) * (c.dsa_kv_lora_rank + 2 * c.dsa_index_head_dim) * 2,
+        .kv_per_token = @as(u64, c.attnLayerCount() + @intFromBool(config.drafts(c))) * (c.dsa_kv_lora_rank + 2 * c.dsa_index_head_dim) * 2,
         .ssm_checkpoint = pack.rankConfig(c, 2).ssmCheckpointBytes(4),
         .prefill_attn_keys = &attentionKeys,
     };
@@ -273,6 +316,7 @@ test {
     _ = config;
     _ = @import("src/load.zig");
     _ = @import("src/pair_test.zig");
+    _ = @import("src/drafts.zig");
     _ = @import("src/glm/contract.zig");
     _ = @import("src/glm/router.zig");
     _ = @import("src/glm/one_row_contract.zig");

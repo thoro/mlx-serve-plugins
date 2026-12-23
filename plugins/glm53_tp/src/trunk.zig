@@ -12,6 +12,7 @@ const trunk = kit.bases.kda_hybrid.trunk;
 const Bank = kit.bases.blocks.moe.Bank;
 const Config = @import("../config.zig").Config;
 const fp8 = @import("fp8/fp8_dynamic.zig");
+const Draft = @import("glm/draft.zig").Draft;
 
 const Array = mlx.mlx_array;
 const Linear = trunk.Linear;
@@ -172,19 +173,42 @@ const Loader = struct {
         };
     }
 
+    /// Trunk layer `i`, or the draft layer past them: sparse attention on a plain residual stream.
     fn layer(l: *Loader, i: usize) !trunk.Layer {
         const args = .{ l.root, i };
+        const drafts = i == l.c.num_hidden_layers;
         return .{
             .input_norm = try l.tensor("{s}.layers.{d}.input_layernorm.weight", args),
             .post_norm = try l.tensor("{s}.layers.{d}.post_attention_layernorm.weight", args),
-            .attn_hc = try l.mhc(i, "attn"),
-            .ffn_hc = try l.mhc(i, "ffn"),
-            .mixer = if (l.c.isLinearLayer(@intCast(i))) .{ .kda = try l.kda(i) } else .{ .dsa = try l.dsa(i) },
+            .attn_hc = if (drafts) null else try l.mhc(i, "attn"),
+            .ffn_hc = if (drafts) null else try l.mhc(i, "ffn"),
+            .mixer = if (!drafts and l.c.isLinearLayer(@intCast(i))) .{ .kda = try l.kda(i) } else .{ .dsa = try l.dsa(i) },
             .mlp = if (i >= l.c.first_k_dense_replace) .{ .moe = try l.routed(i) } else .{ .dense = .{
                 .gate = try l.linear("{s}.layers.{d}.mlp.gate_proj", args),
                 .up = try l.linear("{s}.layers.{d}.mlp.up_proj", args),
                 .down = try l.linear("{s}.layers.{d}.mlp.down_proj", args),
             } },
+        };
+    }
+
+    /// The draft layer, with its own 4-bit copy of the vocabulary rows `head`.
+    fn draft(l: *Loader, head: Array) !Draft {
+        const at = "{s}.layers.{d}.";
+        const i = l.c.num_hidden_layers;
+        const args = .{ l.root, i };
+        const g = &l.g;
+        var parts = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(parts);
+        try mlx.check(mlx.mlx_quantize(&parts, head, .some(Draft.group), .some(Draft.bits), "affine", .{}, g.s));
+        var small: [3]Array = undefined;
+        for (&small, 0..) |*a, n| a.* = try l.own(try g.call(mlx.mlx_vector_array_get, .{ parts, n }));
+        return .{
+            .enorm = try l.tensor(at ++ "enorm.weight", args),
+            .hnorm = try l.tensor(at ++ "hnorm.weight", args),
+            .norm = try l.tensor(at ++ "shared_head.norm.weight", args),
+            .eh_proj = try l.dense(at ++ "eh_proj", args),
+            .layer = try l.layer(i),
+            .head = small,
         };
     }
 
@@ -201,8 +225,8 @@ const Loader = struct {
 };
 
 /// The trunk over `w` (`load.rankWeights`' map, whose tensors it takes) at a rank's config `c`, which must outlive it. The
-/// model owns what it leaves in `routers`, one slot a layer.
-pub fn bind(c: *const Config, w: *Weights, routers: []Array, s: mlx.mlx_stream) !*trunk.Model {
+/// model owns what it leaves in `routers`, one slot a layer, and in `draft`, which a load that drafts passes.
+pub fn bind(c: *const Config, w: *Weights, routers: []Array, draft: ?*Draft, s: mlx.mlx_stream) !*trunk.Model {
     const table = ".embed_tokens.weight";
     var it = w.map.keyIterator();
     const embed = while (it.next()) |k| {
@@ -227,6 +251,11 @@ pub fn bind(c: *const Config, w: *Weights, routers: []Array, s: mlx.mlx_stream) 
     for (m.layers, 0..) |*layer, i| {
         const from = m.owned.items.len;
         layer.* = try l.layer(i);
+        try l.settle(from);
+    }
+    if (draft) |d| {
+        const from = m.owned.items.len;
+        d.* = try l.draft(m.head.w);
         try l.settle(from);
     }
     return m;

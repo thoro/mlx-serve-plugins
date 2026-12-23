@@ -120,6 +120,8 @@ fn readGlm(c: *Config, o: family.Objects) ParseError!void {
     c.kda_vector_gate = true;
     c.kda_sigmoid_out_gate = true;
 
+    if (field(cfg, "num_nextn_predict_layers")) |v| c.nextn_layers = try u32v(v);
+
     c.dsv4_hc_mult = 4;
     if (field(cfg, "hc_mult")) |v| c.dsv4_hc_mult = try u32v(v);
     if (c.dsv4_hc_mult != 4) return error.Unsupported;
@@ -135,10 +137,21 @@ fn readGlm(c: *Config, o: family.Objects) ParseError!void {
     };
 }
 
-/// What a pair serves: one request at a time, without images, drafts or streamed experts. Each rank's host keeps that
-/// rank's part of a prompt's state, KV rows and recurrent states alike, and restores it on both.
+/// The most tokens the draft layer guesses in a round.
+pub const max_drafts = 3;
+
+/// Whether the pack drafts: it carries the layer, and the trunk has the two sparse attention layers whose slots keep
+/// that layer's history (`src/glm/draft.zig`).
+pub fn drafts(c: *const Config) bool {
+    return c.nextn_layers > 0 and c.attnLayerCount() >= 2;
+}
+
+/// What a pair serves: one request at a time, without images or streamed experts. Each rank's host keeps that rank's
+/// part of a prompt's state, KV rows and recurrent states alike, and restores it on both; each rank drafts with its own
+/// half of the draft layer.
 fn facts(c: *const Config, p: *abi.Parsed) void {
-    p.caps = .{ .moe = c.num_experts > 0, .prefix_cache = true, .prompt_last_row = true };
+    p.caps = .{ .moe = c.num_experts > 0, .prefix_cache = true, .prompt_last_row = true, .tensor_drafts = drafts(c) };
+    if (drafts(c)) p.spec = .{ .native_stages = 1, .native_block = 1 + max_drafts };
     p.shell.model_type = .of(model_type);
     p.shell.state_dtype = .f32;
     p.chat.thinking_default = .on;
@@ -184,10 +197,11 @@ test "glm53_tp: the shell names glm5_next_tp, one slot at a time, with a prefix 
     defer freeParsed(&p);
     try testing.expectEqualStrings(model_type, p.shell.model_type.slice());
     try testing.expect(!p.caps.batches_decode and p.caps.prefix_cache and !p.caps.images and !p.caps.verify_truncates);
-    try testing.expectEqual(4, p.cache.ssm_state.entries);
+    try testing.expectEqual(8, p.cache.ssm_state.entries);
+    try testing.expect(p.caps.tensor_drafts and p.spec.native_block == 4);
     try testing.expectEqualSlices(u32, &.{1}, p.shell.eos[0..p.shell.eos_count]);
     const c = of(&p);
-    try testing.expect(c.isGlm5() and c.num_experts == 3 and c.first_k_dense_replace == 3 and c.attnLayerCount() == 1);
+    try testing.expect(c.isGlm5() and c.num_experts == 3 and c.first_k_dense_replace == 3 and c.attnLayerCount() == 2);
 }
 
 test "glm53_tp: a marked pack of any other weight layout is refused by name" {

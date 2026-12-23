@@ -1,5 +1,6 @@
-//! A tiny GLM-5.3-Flash FP8 pack under the release's names, MLX-free: three KDA layers with dense SwiGLUs, then a sparse
-//! attention layer with three routed experts and the shared one. Every FP8 width is a multiple of 128, and every one
+//! A tiny GLM-5.3-Flash FP8 pack under the release's names, MLX-free: eight layers, every fourth one sparse attention and
+//! the others KDA, the first three with dense SwiGLUs and the rest with three routed experts and the shared one, then the
+//! draft layer. Every FP8 width is a multiple of 128, and every one
 //! the ranks split a multiple of 256. Its choices do not hang on a rounding, so a split forward can be held to the whole
 //! one's row by row: the router's bias decides the experts, and a pool more or less in 256 hardly moves an attention.
 
@@ -13,11 +14,12 @@ pub const vocab = 256;
 const heads = 2;
 const dense = 256;
 const experts = 3;
+pub const layers = 8;
 const expert = 256;
 
 pub const config_json =
     \\{"model_type":"glm5_next","text_config":{"model_type":"glm5_next_text","vocab_size":256,"hidden_size":128,
-    \\ "num_hidden_layers":4,"num_attention_heads":2,"rms_norm_eps":1e-5,"max_position_embeddings":16384,
+    \\ "num_hidden_layers":8,"num_nextn_predict_layers":1,"num_attention_heads":2,"rms_norm_eps":1e-5,"max_position_embeddings":16384,
     \\ "qk_nope_head_dim":128,"v_head_dim":128,"qk_rope_head_dim":0,"q_lora_rank":128,"kv_lora_rank":128,
     \\ "index_n_heads":2,"index_head_dim":128,"index_kpool":4,"index_topk":1024,"intermediate_size":256,
     \\ "n_routed_experts":3,"num_experts_per_tok":2,"first_k_dense_replace":3,"moe_intermediate_size":256,
@@ -88,19 +90,18 @@ pub fn files(a: std.mem.Allocator) ![]const sdk.fixture.File {
     try t.rand("lm_head.weight", .{}, &.{ vocab, hidden }, .BF16, 0.04);
     try t.rand(root ++ "embed_tokens.weight", .{}, &.{ vocab, hidden }, .BF16, 0.3);
     try t.fill(root ++ "norm.weight", .{}, &.{hidden}, .BF16, 1);
-    for (0..4) |i| {
+    for (0..layers + 1) |i| {
         const at = root ++ "layers.{d}.";
         inline for (.{ "input_layernorm", "post_attention_layernorm" }) |n| try t.fill(at ++ n ++ ".weight", .{i}, &.{hidden}, .BF16, 1);
-        inline for (.{ "hc_attn_", "hc_ffn_" }) |n| {
+        if (i < layers) inline for (.{ "hc_attn_", "hc_ffn_" }) |n| {
             try t.rand(at ++ n ++ "fn", .{i}, &.{ 24, 4 * hidden }, .BF16, 0.04);
             try t.rand(at ++ n ++ "base", .{i}, &.{24}, .F32, 0.3);
             try t.fill(at ++ n ++ "scale", .{i}, &.{3}, .F32, 0.5);
-        }
+        };
+        if (i % 4 == 3 or i == layers) try sparse(&t, at ++ "self_attn.", i) else try kda(&t, at ++ "self_attn.", i);
         if (i < 3) {
-            try kda(&t, at ++ "self_attn.", i);
             try swiglu(&t, at ++ "mlp", .{i}, dense);
         } else {
-            try sparse(&t, at ++ "self_attn.", i);
             try t.rand(at ++ "mlp.gate.weight", .{i}, &.{ experts, hidden }, .BF16, 0.04);
             // Further apart than any two scores: the same two experts whatever the rounding, the third one's run empty.
             try t.values(at ++ "mlp.gate.e_score_correction_bias", .{i}, &.{experts}, .F32, &.{ 2, 0, 4 });
@@ -108,8 +109,10 @@ pub fn files(a: std.mem.Allocator) ![]const sdk.fixture.File {
             try swiglu(&t, at ++ "mlp.shared_experts", .{i}, expert);
         }
     }
-    // The release's draft layer and vision tower, which a text load leaves unread.
-    try t.fill(root ++ "layers.4.enorm.weight", .{}, &.{hidden}, .BF16, 1);
+    inline for (.{ "enorm", "hnorm", "shared_head.norm" }) |n| try t.fill(root ++ "layers.8." ++ n ++ ".weight", .{}, &.{hidden}, .BF16, 1);
+    try t.rand(root ++ "layers.8.eh_proj.weight", .{}, &.{ hidden, 2 * hidden }, .BF16, 0.04);
+    // The release's vision tower and a layer past the draft layer, which a text load leaves unread.
+    try t.fill(root ++ "layers.9.enorm.weight", .{}, &.{hidden}, .BF16, 1);
     try t.fill("model.visual.post_layernorm.weight", .{}, &.{hidden}, .BF16, 1);
     return a.dupe(sdk.fixture.File, &.{
         .{ .name = "config.json", .bytes = config_json },

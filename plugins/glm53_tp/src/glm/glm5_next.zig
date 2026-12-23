@@ -988,31 +988,6 @@ fn maskedScores(s: mlx.mlx_stream, out: *mlx.mlx_array, q_idx: mlx.mlx_array, ws
 /// [N, W, R] (values = keys), `valid` [N, 1, W] bool or null; a null `scale` means q arrives
 /// scaled. The heads fold into the GEMM's M: MLX's sdpa declines a GQA factor past 32 and
 /// its fallback reads the keys once per head.
-/// bool [1, heads * rows, t]: query row i (the last `rows` positions of `t`) sees keys up to its
-/// own position, for `latentAttendFolded` over a verify window folded into the head axis.
-pub fn latentCausalMask(s: mlx.mlx_stream, heads: c_int, rows: c_int, t: c_int) !mlx.mlx_array {
-    const ks = try iota(s, t, 0);
-    defer _ = mlx.mlx_array_free(ks);
-    const qs = try iota(s, rows, t - rows);
-    defer _ = mlx.mlx_array_free(qs);
-    var k2 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(k2);
-    try mlx.check(mlx.mlx_reshape(&k2, ks, &[_]c_int{ 1, 1, t }, 3, s));
-    var q2 = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(q2);
-    try mlx.check(mlx.mlx_reshape(&q2, qs, &[_]c_int{ 1, rows, 1 }, 3, s));
-    var valid = mlx.mlx_array_new(); // [1, rows, t]
-    defer _ = mlx.mlx_array_free(valid);
-    try mlx.check(mlx.mlx_less_equal(&valid, k2, q2, s));
-    var wide = mlx.mlx_array_new();
-    defer _ = mlx.mlx_array_free(wide);
-    try mlx.check(mlx.mlx_broadcast_to(&wide, valid, &[_]c_int{ heads, rows, t }, 3, s));
-    var out = mlx.mlx_array_new();
-    errdefer _ = mlx.mlx_array_free(out);
-    try mlx.check(mlx.mlx_reshape(&out, wide, &[_]c_int{ 1, heads * rows, t }, 3, s));
-    return out;
-}
-
 pub fn latentAttendFolded(s: mlx.mlx_stream, q: mlx.mlx_array, keys: mlx.mlx_array, valid: ?mlx.mlx_array, scale: ?f32) !mlx.mlx_array {
     const qsh = mlx.getShape(q);
     const n = qsh[0];

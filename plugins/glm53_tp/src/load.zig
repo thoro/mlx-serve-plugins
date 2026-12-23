@@ -12,6 +12,8 @@ const Weights = kit.weights.resident.Weights;
 const Shard = kit.weights.shard.Shard;
 const TensorCut = kit.weights.shard.TensorCut;
 const Config = @import("../config.zig").Config;
+const drafts = @import("../config.zig").drafts;
+const Draft = @import("glm/draft.zig").Draft;
 const fp8 = @import("fp8/fp8_dynamic.zig");
 
 const Array = mlx.mlx_array;
@@ -39,7 +41,7 @@ pub fn axisOf(name: []const u8) ?Shard.Axis {
     return if (std.mem.endsWith(u8, stem, ".down_proj")) .cols else null;
 }
 
-/// Whether a text load reads `name`: not the vision tower, nor the draft layer stored past the trunk's.
+/// Whether a text load reads `name`: not the vision tower, nor a layer past the trunk's that does not draft.
 fn keeps(ctx: *const anyopaque, name: []const u8) bool {
     const c: *const Config = @ptrCast(@alignCast(ctx));
     if (std.mem.startsWith(u8, name, "model.visual.")) return false;
@@ -47,7 +49,7 @@ fn keeps(ctx: *const anyopaque, name: []const u8) bool {
     const rest = name[at + ".layers.".len ..];
     const dot = std.mem.indexOfScalar(u8, rest, '.') orelse return true;
     const layer = std.fmt.parseUnsigned(u32, rest[0..dot], 10) catch return true;
-    return layer < c.num_hidden_layers;
+    return layer < c.num_hidden_layers + @intFromBool(drafts(c));
 }
 
 /// The pack in `dir` as rank `sh` holds it. Every tensor stays unread until its bank, or the trunk, evaluates it.
@@ -188,11 +190,12 @@ pub fn rankConfig(c: *const Config, ranks: u32) Config {
     return r;
 }
 
-/// The bytes the trunk holds of `name` for each byte stored: a BF16 tensor widened to F32 counts twice, the router also
-/// as stored.
-fn copies(name: []const u8) u64 {
-    if (std.mem.endsWith(u8, name, ".mlp.gate.weight")) return 3;
-    return if (endsWithAny(name, &.{ ".hc_attn_fn", ".hc_ffn_fn", ".index_kpool_compress_gate", ".index_kpool_compress_ape" })) 2 else 1;
+/// The bytes a load holds for the `stored` ones of `name`: a BF16 tensor widened to F32 counts twice, the router also as
+/// stored, and the vocabulary rows also as the draft layer's small copy.
+fn held(c: *const Config, name: []const u8, stored: u64) u64 {
+    if (std.mem.endsWith(u8, name, ".mlp.gate.weight")) return 3 * stored;
+    if (std.mem.eql(u8, name, "lm_head.weight") and drafts(c)) return stored + stored / 2 * Draft.bits / 8 + stored / 2 / Draft.group * 4;
+    return if (endsWithAny(name, &.{ ".hc_attn_fn", ".hc_ffn_fn", ".index_kpool_compress_gate", ".index_kpool_compress_ape" })) 2 * stored else stored;
 }
 
 /// The bytes one of `ranks` ranks holds of the pack in `dir`, from its headers alone. A tensor the pack holds whole
@@ -223,7 +226,7 @@ pub fn residentBytes(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, c: *co
             const at = (try field(kv.value_ptr.*, "data_offsets")).array.items;
             const bytes: u64 = @intCast(at[1].integer - at[0].integer);
             const mine = if (axisOf(name) != null and !parts.names.contains(name)) bytes / ranks else bytes;
-            total += copies(name) * mine;
+            total += held(c, name, mine);
         }
     }
     return total;
@@ -298,13 +301,16 @@ test "glm53_tp: each rank holds its half of the tiny pack" {
             .{ at ++ "3.mlp.experts.up_proj.weight", &.{ 3, 128, 128 } },
             .{ at ++ "3.mlp.experts.down_proj.weight_scale_inv", &.{ 3, 1, 1 } },
             .{ at ++ "3.mlp.shared_experts.down_proj.weight", &.{ 128, 128 } },
+            .{ at ++ "8.eh_proj.weight", &.{ 128, 256 } },
+            .{ at ++ "8.self_attn.embed_q.weight", &.{ 1, 128, 128 } },
+            .{ at ++ "8.mlp.experts.gate_proj.weight", &.{ 3, 128, 128 } },
         }) |want| try testing.expectEqualSlices(c_int, want[1], mlx.getShape(w.get(want[0]) orelse return error.MissingWeight));
         // `kv_b_proj` becomes two halves of the same size.
-        var held: u64 = 0;
+        var total: u64 = 0;
         var it = w.map.iterator();
-        while (it.next()) |kv| held += mlx.mlx_array_size(kv.value_ptr.*) * mlx.mlx_array_itemsize(kv.value_ptr.*) * copies(kv.key_ptr.*);
-        try testing.expectEqual(held, try residentBytes(testing.io, testing.allocator, dir, config.of(&p), 2));
-        for ([_][]const u8{ at ++ "4.enorm.weight", "model.visual.post_layernorm.weight", at ++ "3.mlp.experts.2.up_proj.weight" }) |gone| try testing.expect(w.get(gone) == null);
+        while (it.next()) |kv| total += held(config.of(&p), kv.key_ptr.*, mlx.mlx_array_size(kv.value_ptr.*) * mlx.mlx_array_itemsize(kv.value_ptr.*));
+        try testing.expectEqual(total, try residentBytes(testing.io, testing.allocator, dir, config.of(&p), 2));
+        for ([_][]const u8{ at ++ "9.enorm.weight", "model.visual.post_layernorm.weight", at ++ "3.mlp.experts.2.up_proj.weight" }) |gone| try testing.expect(w.get(gone) == null);
     }
 }
 

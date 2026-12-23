@@ -16,6 +16,7 @@ const glm5 = @import("glm/glm5_next.zig");
 const kda = @import("glm/kda.zig");
 const one_row = @import("glm/one_row.zig");
 const prefetch = @import("glm/prefetch.zig");
+const Draft = @import("glm/draft.zig").Draft;
 
 const Array = mlx.mlx_array;
 
@@ -29,11 +30,17 @@ pub const Rank = struct {
     kda_plan: ?kda.Plan = null,
     /// Whether a decoded KDA token takes `kda_tail`.
     kda_tail: bool = false,
+    /// Null where the pack carries no draft layer.
+    draft: ?Draft = null,
 
     pub fn s(r: *const Rank) mlx.mlx_stream {
         return r.trunk.s;
     }
 };
+
+/// The widest call each of whose rows gets the words it has alone, a token's or a verified block's: what a block commits
+/// is then what plain decode says.
+pub const few_rows = glm5.HC_PRE_MAX_ROWS;
 
 fn collective(r: *const Rank, g: *Graph, x: Array, comptime which: enum { sum, gather }) !Array {
     var out: abi.Array = .{};
@@ -46,17 +53,17 @@ fn collective(r: *const Rank, g: *Graph, x: Array, comptime which: enum { sum, g
     return g.adopt(.{ .ctx = out.ctx });
 }
 
-/// What a call of `rows` sends: one row's parts travel in F32 and are rounded once, so the split adds no rounding of its
-/// own; a prompt's travel in BF16, half the bytes.
+/// What a call of `rows` sends: a few rows' parts travel in F32 and are rounded once, so the split adds no rounding of
+/// its own; a prompt's travel in BF16, half the bytes.
 fn wire(rows: c_int) mlx.mlx_dtype {
-    return if (rows == 1) .float32 else .bfloat16;
+    return if (rows <= few_rows) .float32 else .bfloat16;
 }
 
 /// The ranks' parts added, in BF16.
 fn sum(r: *const Rank, g: *Graph, part: Array, rows: c_int) !Array {
     const full = try collective(r, g, try g.astype(part, wire(rows)), .sum);
     // The sum alone: a batch that also holds its GPU reader would keep the next span waiting for the wire.
-    if (rows > 16) try kit.mlx_ops.asyncMany(&.{full});
+    if (rows > few_rows) try kit.mlx_ops.asyncMany(&.{full});
     return g.astype(full, .bfloat16);
 }
 
@@ -106,7 +113,7 @@ pub fn feedForward(r: *const Rank, lw: *const trunk.Layer, li: u32, x: Array) !A
         .moe => |*w| blk: {
             const route = w.route.sigmoid_bias;
             const k: c_int = @intCast(w.top_k);
-            if (rows == 1) break :blk try expertRow(r, &g, w, li, row, packed_rows);
+            if (rows <= few_rows) break :blk try expertRows(r, &g, w, li, row, packed_rows);
             const raw = r.routers[li];
             const picked = if (router.eligible(row, raw, k) and router.available(g.s))
                 try router.fused(&g, row, raw, route.expert_bias, route.scale, fp8.promptPath(), false)
@@ -115,28 +122,44 @@ pub fn feedForward(r: *const Rank, lw: *const trunk.Layer, li: u32, x: Array) !A
             const routes = picked.routes orelse try fp8.Routes.initForBank(picked.ids, @intCast(w.experts), g.s);
             defer if (picked.routes == null) routes.deinit();
             // Past one GEMV launch's rows the routed and the dense layout are the same words.
-            const q = if (rows > 16) packed_rows else try g.adopt(try fp8.quantize(row, true, g.s));
-            const routed = try swiglu(r, &g, q, routes, w, .float32);
+            const routed = try swiglu(r, &g, packed_rows, routes, w, .float32);
             const shared = try swiglu(r, &g, packed_rows, null, &(w.shared orelse return error.MissingWeight), .float32);
             // A prompt sends one vector a token: its slots are weighed here, before the sum.
-            if (rows > 16) break :blk try sum(r, &g, try g.adopt(try combine.launch(g.s, routed, picked.weights, shared, wire(rows))), rows);
-            break :blk try sum(r, &g, try combine.ops(&g, routed, picked.weights, shared), rows);
+            break :blk try sum(r, &g, try g.adopt(try combine.launch(g.s, routed, picked.weights, shared, wire(rows))), rows);
         },
     };
     return g.escape(try g.reshape(y, mlx.getShape(x)));
 }
 
-/// One token's experts, `[1, H]`. Every slot goes over the wire in F32 and is rounded before it is weighed, as the whole
-/// model does; the next layer's input projection is read meanwhile.
-fn expertRow(r: *const Rank, g: *Graph, w: anytype, li: u32, row: Array, packed_row: Array) !Array {
+/// The experts of a few rows, `[S, H]`. Every slot goes over the wire in F32 and is rounded before it is weighed, as the
+/// whole model does; the next layer's input projection is read meanwhile.
+fn expertRows(r: *const Rank, g: *Graph, w: anytype, li: u32, x: Array, packed_rows: Array) !Array {
     const route = w.route.sigmoid_bias;
-    const picked = try one_row.choose(g, try one_row.logits(g, row, w.router.w), route.expert_bias, @intCast(w.top_k), route.scale);
-    const routes = try fp8.Routes.initForBank(picked.ids, @intCast(w.experts), g.s);
+    const rows = mlx.getShape(x)[0];
+    const k: c_int = @intCast(w.top_k);
+    const scores = try one_row.logits(g, x, w.router.w);
+    var ids: [few_rows]Array = undefined;
+    var weights: [few_rows]Array = undefined;
+    var out: [few_rows]Array = undefined;
+    const n: usize = @intCast(rows);
+    for (ids[0..n], weights[0..n], 0..) |*id, *share, i| {
+        const picked = try one_row.choose(g, try g.sliceAxis(scores, 0, @intCast(i), @intCast(i + 1)), route.expert_bias, k, route.scale);
+        id.* = picked.ids;
+        share.* = picked.weights;
+    }
+    const routes = try fp8.Routes.initForBank(if (n == 1) ids[0] else try g.concat(ids[0..n], 0), @intCast(w.experts), g.s);
     defer routes.deinit();
-    const routed = try swiglu(r, g, try g.adopt(try fp8.quantize(row, true, g.s)), routes, w, .float32);
-    const shared = try swiglu(r, g, packed_row, null, &(w.shared orelse return error.MissingWeight), .float32);
-    const part = try g.concat(&.{ routed, shared }, 0);
-    return one_row.combine(g, try readAhead(r, g, li, part, try collective(r, g, part, .sum)), picked.weights);
+    const routed = try swiglu(r, g, try g.adopt(try fp8.quantize(x, true, g.s)), routes, w, .float32);
+    const shared = try swiglu(r, g, packed_rows, null, &(w.shared orelse return error.MissingWeight), .float32);
+    // Each row's slots, then its shared expert.
+    const each = try g.concat(&.{ try g.reshape(routed, &.{ rows, k, -1 }), try g.expandDims(shared, 1) }, 1);
+    const part = try g.reshape(each, &.{ rows * (k + 1), -1 });
+    const full = try readAhead(r, g, li, part, try collective(r, g, part, .sum));
+    for (out[0..n], weights[0..n], 0..) |*y, share, i| {
+        const from = @as(c_int, @intCast(i)) * (k + 1);
+        y.* = try one_row.combine(g, try g.sliceAxis(full, 0, from, from + k + 1), share);
+    }
+    return if (n == 1) out[0] else g.concat(out[0..n], 0);
 }
 
 /// `full`, the sum of the ranks' `part`s, held until the start of layer `li + 1`'s input projection was read.
@@ -151,16 +174,29 @@ fn readAhead(r: *const Rank, g: *Graph, li: u32, part: Array, full: Array) !Arra
 /// The rows a head reads for the last one's logits: enough that they are the words it has among every row's.
 pub const tail_rows = kit.bases.kda_hybrid.host.head_tail_rows;
 
-/// The logits `[S, V]` of `h` `[1, S, H]`, or of its last row alone: each rank's part of the vocabulary, gathered in
-/// rank order.
+/// The logits `[S, V]` of `h` `[1, S, H]`, or of its last row alone.
 pub fn logits(r: *const Rank, h: Array, last: bool) !Array {
     var g = Graph.init(std.heap.c_allocator, r.s());
     defer g.deinit();
     const rows = mlx.getShape(h)[1];
-    const from = if (last) rows - 1 else 0;
+    if (rows <= few_rows) {
+        var parts: [few_rows]Array = undefined;
+        const from = if (last) rows - 1 else 0;
+        const n: usize = @intCast(rows - from);
+        for (parts[0..n], 0..) |*part, i| {
+            const at = from + @as(c_int, @intCast(i));
+            part.* = try g.adopt(try r.trunk.lmHead(try g.sliceAxis(h, 1, at, at + 1)));
+        }
+        return g.escape(try vocabulary(r, &g, if (n == 1) parts[0] else try g.concat(parts[0..n], 1)));
+    }
     const read = if (last and rows > tail_rows) try g.sliceAxis(h, 1, rows - tail_rows, rows) else h;
     const part = try g.adopt(try r.trunk.lmHead(read));
     const held = mlx.getShape(read)[1];
-    const parts = try collective(r, &g, if (last) try g.sliceAxis(part, 1, held - 1, held) else part, .gather);
-    return g.escape(try g.reshape(try g.transpose(parts, &.{ 1, 0, 2 }), &.{ rows - from, -1 }));
+    return g.escape(try vocabulary(r, &g, if (last) try g.sliceAxis(part, 1, held - 1, held) else part));
+}
+
+/// Whole rows `[S, V]` from this rank's part of the vocabulary `[1, S, V / 2]`, gathered in rank order.
+pub fn vocabulary(r: *const Rank, g: *Graph, part: Array) !Array {
+    const parts = try collective(r, g, part, .gather);
+    return g.reshape(try g.transpose(parts, &.{ 1, 0, 2 }), &.{ mlx.getShape(part)[1], -1 });
 }

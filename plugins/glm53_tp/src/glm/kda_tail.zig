@@ -1,5 +1,5 @@
-//! A decoded KDA token past its input projections in one launch: the second stages of its two gates, the convolution,
-//! the recurrence and the gated norm, with the words of the five launches it replaces.
+//! A decoded KDA token, or each row of a verified block, past its input projections in one launch: the second stages of
+//! its two gates, the convolution, the recurrence and the gated norm, with the words of the five launches it replaces.
 //! copied_from: mlx-serve src/plugins/glm5_next/kda_tail.zig at b41c29277 (trimmed).
 const std = @import("std");
 const kit = @import("mlx_serve");
@@ -112,7 +112,8 @@ pub fn serves(c: *const kit.bases.kda_hybrid.config.Config, s: mlx.mlx_stream) !
     return true;
 }
 
-/// The layer's part of one token `x` `[1, 1, H]` on slot 0's state; null before the slot's first row.
+/// The layer's part of a token or a verified block `x` `[1, S, H]` on slot 0's state, a block's rows each with the
+/// state after it filed for a rewind; null before the slot's first row.
 pub fn step(m: *const trunk.Model, sl: Slots, li: u32, la: *const trunk.Kda, x: Array) !?Array {
     const conv = sl.state(0, li, .conv);
     const state = sl.state(0, li, .ssm);
@@ -137,7 +138,12 @@ pub fn step(m: *const trunk.Model, sl: Slots, li: u32, la: *const trunk.Kda, x: 
         .eps = try g.scalar(m.c.rms_norm_eps, .float32),
     });
     const y = try g.adopt(try m.mm(&la.out, out[0]));
-    try sl.setState(0, li, .conv, out[1]);
-    try sl.setState(0, li, .ssm, out[2]);
+    const rows = mlx.getShape(x)[1];
+    if (rows > 1) {
+        try sl.setState(0, li, .conv_input, out[1]);
+        try sl.setState(0, li, .state_seq, out[2]);
+    }
+    try sl.setState(0, li, .conv, if (rows == 1) out[1] else try g.sliceAxis(out[1], 1, rows, rows + 3));
+    try sl.setState(0, li, .ssm, if (rows == 1) out[2] else try g.sliceAxis(out[2], 0, rows - 1, rows));
     return g.escape(y);
 }
