@@ -10,6 +10,7 @@ const mlx = kit.mlx;
 const log = kit.log;
 const Weights = kit.weights.resident.Weights;
 const Shard = kit.weights.shard.Shard;
+const TensorCut = kit.weights.shard.TensorCut;
 const Config = @import("../config.zig").Config;
 
 const Array = mlx.mlx_array;
@@ -40,6 +41,7 @@ pub fn axisOf(name: []const u8) ?Shard.Axis {
 /// Whether a text load reads `name`: not the vision tower, nor the draft layer stored past the trunk's.
 fn keeps(ctx: *const anyopaque, name: []const u8) bool {
     const c: *const Config = @ptrCast(@alignCast(ctx));
+    if (std.mem.startsWith(u8, name, "model.visual.")) return false;
     const at = std.mem.indexOf(u8, name, ".layers.") orelse return true;
     const rest = name[at + ".layers.".len ..];
     const dot = std.mem.indexOfScalar(u8, rest, '.') orelse return true;
@@ -178,6 +180,62 @@ pub fn rankConfig(c: *const Config, ranks: u32) Config {
     return r;
 }
 
+/// Whether the trunk holds `name`, stored in BF16, as F32.
+fn widens(name: []const u8) bool {
+    return endsWithAny(name, &.{ ".hc_attn_fn", ".hc_ffn_fn", ".mlp.gate.weight", ".index_kpool_compress_gate", ".index_kpool_compress_ape" });
+}
+
+/// The bytes one of `ranks` ranks holds of the pack in `dir`, from its headers alone. A tensor the pack holds whole
+/// counts by the rank's part of it.
+pub fn residentBytes(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, c: *const Config, ranks: u32) !u64 {
+    var arena = std.heap.ArenaAllocator.init(gpa);
+    defer arena.deinit();
+    const a = arena.allocator();
+    var d = try std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true });
+    defer d.close(io);
+    var total: u64 = 0;
+    var files = d.iterate();
+    while (try files.next(io)) |entry| {
+        if (!std.mem.endsWith(u8, entry.name, ".safetensors")) continue;
+        var f = try d.openFile(io, entry.name, .{});
+        defer f.close(io);
+        var buf: [8192]u8 = undefined;
+        var r = f.reader(io, &buf);
+        const len = try r.interface.takeInt(u64, .little);
+        if (len > 100_000_000) return error.InvalidSafetensors;
+        const doc = try std.json.parseFromSliceLeaky(std.json.Value, a, try r.interface.readAllocAll(a, @intCast(len)), .{});
+        if (doc != .object) return error.InvalidSafetensors;
+        const parts = try partsOf(a, doc.object);
+        var it = doc.object.iterator();
+        while (it.next()) |kv| {
+            const name = kv.key_ptr.*;
+            if (std.mem.eql(u8, name, "__metadata__") or !keeps(c, name)) continue;
+            const at = (try field(kv.value_ptr.*, "data_offsets")).array.items;
+            const bytes: u64 = @intCast(at[1].integer - at[0].integer);
+            const mine = if (axisOf(name) != null and !parts.names.contains(name)) bytes / ranks else bytes;
+            total += if (widens(name)) 2 * mine else mine;
+        }
+    }
+    return total;
+}
+
+fn field(v: std.json.Value, name: []const u8) !std.json.Value {
+    if (v != .object) return error.InvalidSafetensors;
+    return v.object.get(name) orelse error.InvalidSafetensors;
+}
+
+/// The names one file of the pack already holds cut.
+fn partsOf(a: std.mem.Allocator, header: std.json.ObjectMap) !TensorCut {
+    const meta = header.get("__metadata__") orelse return .{};
+    var text: [2]?[]const u8 = @splat(null);
+    for (&text, [_][]const u8{ TensorCut.part_key, TensorCut.cut_key }) |*t, key| {
+        if (field(meta, key) catch null) |v| if (v == .string) {
+            t.* = v.string;
+        };
+    }
+    return .parse(a, text[0], text[1]);
+}
+
 /// Whether `ranks` ranks can share the pack: whole heads and an even vocabulary, and every FP8 width they split in
 /// whole 128-wide scale blocks.
 pub fn splits(c: *const Config, ranks: u32) bool {
@@ -231,7 +289,30 @@ test "glm53_tp: each rank holds its half of the tiny pack" {
             .{ at ++ "3.mlp.experts.down_proj.weight_scale_inv", &.{ 3, 1, 1 } },
             .{ at ++ "3.mlp.shared_experts.down_proj.weight", &.{ 128, 128 } },
         }) |want| try testing.expectEqualSlices(c_int, want[1], mlx.getShape(w.get(want[0]) orelse return error.MissingWeight));
+        // `kv_b_proj` becomes two halves of the same size.
+        var held: u64 = 0;
+        var it = w.map.iterator();
+        while (it.next()) |kv| held += mlx.mlx_array_size(kv.value_ptr.*) * mlx.mlx_array_itemsize(kv.value_ptr.*) * @as(u64, if (widens(kv.key_ptr.*)) 2 else 1);
+        try testing.expectEqual(held, try residentBytes(testing.io, testing.allocator, dir, config.of(&p), 2));
         for ([_][]const u8{ at ++ "4.enorm.weight", "model.visual.post_layernorm.weight", at ++ "3.mlp.experts.2.up_proj.weight" }) |gone| try testing.expect(w.get(gone) == null);
+    }
+}
+
+test "glm53_tp: a pack cut for one rank is billed at its own size" {
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    const name = "model.language_model.layers.0.mlp.down_proj.weight";
+    const whole = "{\"" ++ name ++ "\":{\"dtype\":\"U8\",\"shape\":[2,8],\"data_offsets\":[0,16]}}";
+    const part = "{\"__metadata__\":{\"mlx_serve.tensor_part\":\"1/2\",\"mlx_serve.tensor_cut\":\"" ++ name ++ "\"},\"" ++ name ++ "\":{\"dtype\":\"U8\",\"shape\":[2,4],\"data_offsets\":[0,8]}}";
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = path[0..try td.dir.realPath(testing.io, &path)];
+    var c: Config = .{};
+    c.num_hidden_layers = 1;
+    for ([_][]const u8{ whole, part }) |header| {
+        const bytes = try std.mem.concat(testing.allocator, u8, &.{ &std.mem.toBytes(@as(u64, header.len)), header });
+        defer testing.allocator.free(bytes);
+        try td.dir.writeFile(testing.io, .{ .sub_path = "model.safetensors", .data = bytes });
+        try testing.expectEqual(8, try residentBytes(testing.io, testing.allocator, dir, &c, 2));
     }
 }
 

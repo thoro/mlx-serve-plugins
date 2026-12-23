@@ -7,7 +7,7 @@
   "models": [
     "zai-org/GLM-5.3-Flash as released (E4M3 weights on 128 x 128 scale blocks, dynamic activation scales), whole or cut for one rank, with an empty mlx-serve-glm53_tp.json beside config.json on both Macs"
   ],
-  "requires_mlx_serve": "mlx-serve main at or after 3b69b6236 (#1793, which loads packs already cut for one rank), with LoadCtx.dist and the generic tensor route; tested with 7072789773b4",
+  "requires_mlx_serve": "mlx-serve main at or after 7900764b3 (#1949: a tensor rank loads a plugin that keeps no host weights)",
   "fixture": "kit",
   "test_step": "test",
   "license": "MIT"

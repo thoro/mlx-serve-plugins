@@ -38,7 +38,7 @@ pub const table = abi.ModelTable{
     .unload = &unload,
     .forward = &forward,
     .cache = &.{ .layout = &layout },
-    .weights = &.{ .keep_key = &keepNone },
+    .weights = &.{ .keep_key = &keepNone, .resident_bytes = &residentBytes },
     .dist = &.{ .plan = &distPlan, .serve = &distServe, .supports_tensor = &supportsTensor, .supports_pipeline = &noPipeline },
 };
 
@@ -176,6 +176,15 @@ fn attentionKeys(p: *const abi.Parsed, seq: u64) callconv(.c) u64 {
 /// The plugin reads the pack and cuts its half itself, so the engine keeps none.
 fn keepNone(_: *const abi.Parsed, _: abi.Str) callconv(.c) bool {
     return false;
+}
+
+/// The host bills a tensor rank half of this figure and a tenth of it, for what no rank cuts. A pack may be whole or
+/// already one rank's, so the figure is the one whose share is what the rank holds.
+fn residentBytes(p: *const abi.Parsed, model_dir: abi.Str, _: abi.Str, _: u64, out: *u64) callconv(.c) Verdict {
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const held = pack.residentBytes(io, gpa, model_dir.slice(), config.of(p), 2) catch |e| return Verdict.named(.failed, @errorName(e));
+    out.* = held * 5 / 3;
+    return .ok;
 }
 
 fn distPlan(_: *const abi.Parsed, _: u32, _: [*]abi.LayerSpan, _: u32) callconv(.c) u32 {

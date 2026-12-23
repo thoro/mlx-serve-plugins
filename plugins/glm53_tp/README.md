@@ -25,16 +25,15 @@ behind in its sums. The plugin therefore sets no `native_drafter` and no `Caps.v
 
 ## What it needs
 
-- mlx-serve main at or after `3b69b6236`, where [#1793](https://github.com/ddalcu/mlx-serve/pull/1793) merged. It loads
-  packs whose tensors are already cut for one rank. Build the server and the kit from that same tree (tested with
-  `7072789773b4`).
-- The host fix for plugins that keep no host weights (link pending). Without it a pair's load ends in `NoWeightFiles`.
+- mlx-serve main at or after `7900764b3`, where [#1949](https://github.com/ddalcu/mlx-serve/pull/1949) merged: from
+  there a tensor rank loads a plugin that keeps no host weights. Build the server and the kit from that same tree.
 - Two Macs with 256 GB, joined over Thunderbolt. A rank holds about 161 GB of weights.
 
 ## The pack
 
 Either the whole release on both Macs (328 GB each, cut while it loads), or on each Mac the pack of its own rank
-(166 GB) in #1793's format. Every tensor keeps its name; a cut one keeps the first half on rank 0:
+(166 GB) in the format of [#1793](https://github.com/ddalcu/mlx-serve/pull/1793). Every tensor keeps its name; a cut
+one keeps the first half on rank 0:
 
 | Tensors | Cut |
 |---|---|
@@ -50,7 +49,7 @@ An FP8 weight and its `weight_scale_inv` are cut on the same axis. Main's `dist-
 ## Build and test
 
 ```sh
-# in an mlx-serve checkout of main at or after 3b69b6236
+# in an mlx-serve checkout of main at or after 7900764b3
 zig build kit -Doptimize=ReleaseFast
 ln -sfn "$PWD"/zig-out/kit/mlx-serve-plugin-kit-* <this repo>/.kit/kit
 mlx_lib="$PWD/lib/mlx/lib"
