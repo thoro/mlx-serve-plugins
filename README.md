@@ -8,7 +8,7 @@ from a staged plugin kit linked at `.kit/kit`.
 |---|---|---|
 | [ministral3](plugins/ministral3) | model | Ministral 3 text (`mistral3` / `ministral3`) on Metal, and on CUDA (GB10, sm_121) |
 | [clef2](plugins/clef2) | media | Cloudflare Clef-2 BF16 text and image decisions on the registered Qwen4 MoE trunk |
-| [dsv41_tp](plugins/dsv41_tp) | model | DeepSeek-V4.1 text on two M5 Macs, split by tensor (marked packs only) |
+| [dsv41_tp](plugins/dsv41_tp) | model | DeepSeek-V4.1 text and images on two M5 Macs, split by tensor (marked packs only) |
 
 `MLX_SERVE_REF` is the mlx-serve commit the copied SDK blocks come from. `tools/copy_blocks.py` copies SDK files the kit
 does not export into a plugin, marked `copied_from`, with their imports rewired to the kit.

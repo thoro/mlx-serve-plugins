@@ -25,7 +25,7 @@ const fixture = @import("src/deepseek_v4/fixture.zig");
 pub const config = @import("config.zig");
 
 /// Shown at install and in Settings.
-pub const version = "0.5.1";
+pub const version = "0.6.0";
 
 pub const plugin = kit.sdk.Plugin{
     .name = "dsv41_tp",
@@ -564,7 +564,7 @@ fn lawServed(f: *const abi.Forward) bool {
     return std.meta.eql(law, .{}) or (law.temperature > 0 and law.serves());
 }
 
-/// P9 sends the same sampling fields to both ranks and shares one model mask across all slots.
+/// The host sends the same sampling fields to both ranks and shares one model mask across all slots.
 /// A slot whose law the fused round does not draw sends the whole group back to verify_group before we start any collective.
 fn draftStepGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOut, n: u32) callconv(.c) Verdict {
     const m: *Model = @ptrCast(@alignCast(mp));
@@ -710,7 +710,7 @@ fn closeRounds(m: *Model, rounds: []const Round, accepted: []const u32, outs: []
 }
 
 /// The settings every cut of a prompt and of a batch follows from, checked at load: equal builds cut alike.
-const plan_word: u32 = @truncate(std.hash.Wyhash.hash(0, version ++ std.fmt.comptimePrint(" grouped-grid=2 prefix=2 images=1 whole=1 chunk={d} step={d} greedy_group={d}", .{ dsv41.prompt_chunk, batch.max_states, round.max_slots })));
+const plan_word: u32 = @truncate(std.hash.Wyhash.hash(0, version ++ std.fmt.comptimePrint(" chunk={d} step={d} group={d}", .{ dsv41.prompt_chunk, batch.max_states, round.max_slots })));
 
 /// A prompt's first forward, before anything is built: both ranks' rows, logits mode and ids gathered and compared. The
 /// host hands both ranks the same forward and nothing else tells a rank what the other runs, so a difference fails the
