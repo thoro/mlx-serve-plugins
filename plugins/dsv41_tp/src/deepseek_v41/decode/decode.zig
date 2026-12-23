@@ -12,7 +12,6 @@ pub const topk = @import("topk.zig");
 pub const attn = @import("attn.zig");
 pub const wo_a = @import("wo_a.zig");
 pub const qmv_twin = @import("qmv_twin.zig");
-pub const ffn_in = @import("ffn_in.zig");
 pub const moe_fp4 = @import("moe_fp4.zig");
 pub const moe_nax = @import("moe_nax.zig");
 pub const wide_proj = @import("wide_proj.zig");

@@ -677,7 +677,6 @@ pub const Dec = struct {
     wq_b: ?mlx.mlx_fast_metal_kernel = null,
     attn: ?mlx.mlx_fast_metal_kernel = null,
     wo_a: ?dkern.wo_a.Kernel = null,
-    ffn_in: ?dkern.ffn_in.Kernels = null,
     moe_fp4: ?dkern.moe_fp4.Kernels = null,
     /// `FFN_PRE_SOURCE`.
     ffn_pre: ?mlx.mlx_fast_metal_kernel = null,
@@ -687,7 +686,7 @@ pub const Dec = struct {
     route_one_barrier: ?mlx.mlx_fast_metal_kernel = null,
 
     fn init(gpa: std.mem.Allocator, cfg: *const Config) !Dec {
-        var d: Dec = .{ .in_proj = try dkern.in_proj.Kernels.build(), .idx_score = try dkern.idx_score.build(), .topk = try dkern.topk.Kernels.build(), .wq_b = try dkern.wq_b.build(), .attn = try dkern.attn.build(), .wo_a = try dkern.wo_a.build(), .ffn_in = try dkern.ffn_in.build(), .moe_fp4 = try dkern.moe_fp4.build(cfg.dsv4_swiglu_limit), .ffn_pre = try buildKernel("dsv41tp_dec_ffn_pre", &FFN_PRE_INS, &FFN_PRE_OUTS, FFN_PRE_SOURCE, ""), .attn_fresh = try dkern.attn.buildFresh(), .route_one_barrier = try buildKernel("dsv41tp_route_one_barrier", &.{ "logits", "bias", "scal" }, &.{ "idx", "wts" }, ROUTE_ONE_BARRIER_SOURCE, "") };
+        var d: Dec = .{ .in_proj = try dkern.in_proj.Kernels.build(), .idx_score = try dkern.idx_score.build(), .topk = try dkern.topk.Kernels.build(), .wq_b = try dkern.wq_b.build(), .attn = try dkern.attn.build(), .wo_a = try dkern.wo_a.build(), .moe_fp4 = try dkern.moe_fp4.build(cfg.dsv4_swiglu_limit), .ffn_pre = try buildKernel("dsv41tp_dec_ffn_pre", &FFN_PRE_INS, &FFN_PRE_OUTS, FFN_PRE_SOURCE, ""), .attn_fresh = try dkern.attn.buildFresh(), .route_one_barrier = try buildKernel("dsv41tp_route_one_barrier", &.{ "logits", "bias", "scal" }, &.{ "idx", "wts" }, ROUTE_ONE_BARRIER_SOURCE, "") };
         errdefer d.deinit();
         try dkern.topk.probe(gpa, &d.topk.?, mlx.gpuStream());
         return d;
@@ -698,7 +697,6 @@ pub const Dec = struct {
         if (d.idx_score) |*k| k.deinit();
         if (d.topk) |*k| k.deinit();
         if (d.moe_fp4) |k| k.deinit();
-        if (d.ffn_in) |k| dkern.ffn_in.free(k);
         if (d.wo_a) |k| k.deinit();
         inline for (.{ d.wq_b, d.attn, d.ffn_pre, d.attn_fresh, d.route_one_barrier }) |k| if (k) |kern| {
             _ = mlx.mlx_fast_metal_kernel_free(kern);
@@ -3160,8 +3158,8 @@ pub const Shared = struct {
     /// set by `wideLayer` when it ran the layer's compressor for every span before the span
     /// loop; `attention` then runs none and reads its own causal prefix of the caches.
     compressed: bool = false,
-    /// Set by `wideLayer` when `topk` already holds this span's picks across TP ranks (`spIndexSpans`,
-    /// `idxSplitGroup`): `compressed` then runs no indexer.
+    /// Set by `wideLayer` when `topk` already holds this span's picks from both ranks (`idxSplitGroup`): `attention`
+    /// then runs no indexer.
     topk_ready: bool = false,
     /// `wideLayer`'s f16 cast of the layer's compressed rows, every span's prefix included (`attnWide` gathers from it).
     comp16: A = none,
@@ -4339,21 +4337,6 @@ pub fn topkRows(sc: *Scope, m: *const Dsv41Model, x: A, k: usize) !A {
     return sc.res(mlx.mlx_vector_array_get(&o, ov, 0), &o);
 }
 
-/// The top-`index_topk` compressed entries each query keeps (-1 = none),
-/// scored against the latest index-key owner's keys. The candidate source
-/// also publishes its pinned top blocks; later index sources score only
-/// inside them.
-pub fn indexer(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, iw: *const Idx, x: A, qr: A, p0: usize, sh: *Shared) !A {
-    return indexerWithNb(sc, m, st, li, iw, x, qr, p0, null, sh);
-}
-
-fn indexerWithNb(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, iw: *const Idx, x: A, qr: A, p0: usize, nb_override: ?usize, sh: *Shared) !A {
-    const q = try indexHeads(sc, m, iw, qr, p0);
-    const w = if (sh.idx_weights.ctx != null) sh.idx_weights else try rowLinear(sc, &iw.weights_proj, x);
-    const nb = nb_override orelse (p0 + dim(q, 0)) / m.ratio(li);
-    return indexerRows(sc, m, st, li, w, q, p0, nb, nb, sh);
-}
-
 fn indexHeads(sc: *Scope, m: *Dsv41Model, iw: *const Idx, qr: A, p0: usize) !A {
     const c = &m.cfg;
     const L = dim(qr, 0);
@@ -4371,7 +4354,9 @@ fn rowLinear(sc: *Scope, l: *const Lin, x: A) !A {
     return l.apply(sc, x);
 }
 
-/// `indexer` from the rows' roped, round-tripped index queries `q` [L, heads, dim] f32 and head weights `w` [L, heads].
+/// The top-`index_topk` compressed entries each query keeps (-1: none), scored against the latest index-key owner's
+/// keys, from the rows' roped, round-tripped index queries `q` [L, heads, dim] f32 and head weights `w` [L, heads]. The
+/// candidate source also publishes its pinned top blocks: later index sources score only inside them.
 fn indexerQ(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, w: A, q: A, p0: usize, sh: *Shared) !A {
     const nb = (p0 + dim(q, 0)) / m.ratio(li);
     return indexerRows(sc, m, st, li, w, q, p0, nb, nb, sh);
@@ -4606,14 +4591,6 @@ pub fn routed(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, idx: A, 
     const act = try sc.astype(try sc.mul(try clampedSwiglu(sc, gt, up, limit), try sc.reshape(wts, &.{ ci(L), ci(k), 1, 1 })), m.act);
     const dn = try gatherMm(sc, act, &e.down, if (one) m.lhs_dn else none, uidx, false); // [L, k, 1, d]
     return sc.sum(try sc.astype(try sc.reshape(dn, &.{ ci(L), ci(k), ci(d) }), .float32), 1, false);
-}
-
-/// `y` where bank `b` serves the pair, else `acc` (`mask` broadcast over `y`'s trailing axes).
-fn pick(sc: *Scope, acc: ?A, mask: A, y: A) !A {
-    const a = acc orelse return y;
-    var m = mask;
-    while (mlx.getShape(m).len < mlx.getShape(y).len) m = try sc.expand(m, -1);
-    return sc.where(m, y, a);
 }
 
 /// A prompt's `L k` routed pairs sorted by expert, so each bank streams once: `x3` the rows `[L, 1, d]`, `rows` each
@@ -5508,10 +5485,6 @@ pub const Armed = struct {
     }
 };
 
-fn engramSequenceRows(m: *const Dsv41Model, rows: usize, span: usize) ?seq_split.Rows {
-    return sequenceRows(m, rows, span);
-}
-
 /// The paired or separate gate/up and the down projections over the sorted token/expert pairs.
 fn expertPlans(cfg: *const Config, rows: usize) [4]gather_nax.Plan {
     const pairs = ci(rows * cfg.num_experts_per_tok);
@@ -5658,7 +5631,7 @@ fn startFirstGrid(m: *Dsv41Model, a: *Armed, first: FirstRead, tight: bool) !voi
         e.table.pastCache(tight);
         t.* = &e.table;
     }
-    const owned = engramSequenceRows(m, ids.len, m.span);
+    const owned = sequenceRows(m, ids.len, m.span);
     const rank = m.tp.rank;
     var cur = engramSpec(m, 0, ids.len, rows, m.span, rank, owned);
     cur.first = true;
@@ -5713,7 +5686,7 @@ fn queueEngramGrids(m: *Dsv41Model, gpa: std.mem.Allocator, st: *const State, ta
         for (following, comp) |t, *o| o.* = m.compressedId(t, true);
         hs.rows(st.hist.items, comp, next);
     }
-    const next_owned = engramSequenceRows(m, w, span);
+    const next_owned = sequenceRows(m, w, span);
     const ahead_spec = engramSpec(m, p1, w, next, span, m.tp.rank, next_owned);
     if (own) |a| a.split_next = if (next_owned != null) .{ .at = p1, .len = w } else null;
     if (adopted) |pf| {
@@ -5740,7 +5713,7 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const 
     const d = c.hidden_size;
     const span = m.span;
     const eng_on = m.engrams.len > 0;
-    const eng_owned = if (eng_on) engramSequenceRows(m, L, span) else null;
+    const eng_owned = if (eng_on) sequenceRows(m, L, span) else null;
     const eng_tables = try gpa.alloc(*const engram.Table, m.engrams.len);
     defer gpa.free(eng_tables);
     for (eng_tables, m.engrams) |*t, *e| t.* = &e.table;
@@ -6032,10 +6005,6 @@ fn runHalfLayers(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const 
     for (lo..hi) |li| {
         var sc = Scope.init(gpa, m.s);
         defer sc.deinit();
-        defer if (null) |p| {
-            p.t_layer = null;
-        };
-
         if (li == lo) pre_a = try wideInput(&lead, m, &a.sp, li, a.rows);
         try sp.sendEngram(li);
         // On an index layer B's input is built under A's first picks gather and A's routes
@@ -6289,11 +6258,6 @@ fn wideAttention(sc: *Scope, m: *Dsv41Model, st: *State, sp: *const Spans, li: u
     // loop below (`compressed` skips it: `sh.compressed`, a replay's `floor`, no `ly.comp`).
     const clen = if (ly.ratio == 0) 0 else (sp.p0 + sp.L) / ly.ratio;
     const comp16 = if (clen > 0 and st.layers[m.latest(li, Dsv41Model.isKvSource)].comp != null) try sc.astype(try compRows(sc, m, st, li, clen), .float16) else none;
-    // One pick maker a layer: rank 0's split (`ig_parts`) first; `spIndexSpans` reads every row of `pa.h`, which a
-    // split layer does not hold.
-    const sp_tp = if (ig_parts or seq != null) null else spIndexFits(m, sp, li);
-    if (sp_tp) |tp| try spIndexSpans(m, gpa, st, sp, li, pa.h, pj.qr, tp);
-    const sp_picked = sp_tp != null;
     // A half sends a group's picks before it builds the group ahead of them, and its first
     // group's before the other half's work (`under`), so each gather crosses under GPU work instead of before it.
     const hide = sp.half != null and ig_parts;
@@ -6330,7 +6294,7 @@ fn wideAttention(sc: *Scope, m: *Dsv41Model, st: *State, sp: *const Spans, li: u
                 }
             }
         }
-        var sh: Shared = .{ .topk = sp.topks[k], .cand = sp.cands[k], .floor = sp.floor, .compressed = comp_first, .comp16 = comp16, .topk_ready = sp_picked or ig_split[k] };
+        var sh: Shared = .{ .topk = sp.topks[k], .cand = sp.cands[k], .floor = sp.floor, .compressed = comp_first, .comp16 = comp16, .topk_ready = ig_split[k] };
         if (idx_weights.ctx != null) sh.idx_weights = try ssc.slice(idx_weights, 0, lo, hi);
         var span_pj: Proj = .{ .q = try ssc.slice(pj.q, 0, lo, hi), .kv = try ssc.slice(pj.kv, 0, lo, hi), .qr = try ssc.slice(pj.qr, 0, lo, hi) };
         if (pj.qt.ctx != null) span_pj.qt = try ssc.slice(pj.qt, 0, lo, hi);
@@ -6358,22 +6322,20 @@ fn wideAttention(sc: *Scope, m: *Dsv41Model, st: *State, sp: *const Spans, li: u
                 for (heads[first..end]) |*h| holdOwned(h, none);
             };
         };
-        if (!sp_picked) {
-            hold(&sp.topks[k], sh.topk);
-            hold(&sp.cands[k], sh.cand);
-            if (igroup.endsGroup(k, ig_g, n_spans)) {
-                // Hidden, the next group's start already spent this group's scores.
-                if (!hide) {
-                    var ig_ev: std.ArrayList(A) = .empty;
-                    defer ig_ev.deinit(gpa);
-                    for (ig_start..k + 1) |j| {
-                        if (sp.topks[j].ctx != null) try ig_ev.append(gpa, sp.topks[j]);
-                        if (sp.cands[j].ctx != null) try ig_ev.append(gpa, sp.cands[j]);
-                    }
-                    try evalAll(ig_ev.items);
+        hold(&sp.topks[k], sh.topk);
+        hold(&sp.cands[k], sh.cand);
+        if (igroup.endsGroup(k, ig_g, n_spans)) {
+            // Hidden, the next group's start already spent this group's scores.
+            if (!hide) {
+                var ig_ev: std.ArrayList(A) = .empty;
+                defer ig_ev.deinit(gpa);
+                for (ig_start..k + 1) |j| {
+                    if (sp.topks[j].ctx != null) try ig_ev.append(gpa, sp.topks[j]);
+                    if (sp.cands[j].ctx != null) try ig_ev.append(gpa, sp.cands[j]);
                 }
-                ig_start = k + 1;
+                try evalAll(ig_ev.items);
             }
+            ig_start = k + 1;
         }
     }
     if (plan) |p| p.finish(sp.p0 + sp.L);
@@ -6443,116 +6405,6 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
     // the teardown for the next wide layer of the pass: `wq_b`'s heads first, the attention norm's rows, the roped
     // tail.
     tkeep.layerEnd(&.{ pj.q, pa.h, pj.qt }, next_wide);
-}
-
-/// Whether a wide layer's indexer row-shards spans across TP ranks (`p0 >= igroup.sp_auto_p0`, NAX GPUs only).
-fn spIndexFits(m: *const Dsv41Model, sp: *const Spans, li: usize) ?Shard {
-    const tp = m.tp;
-    const ly = &m.layers[li];
-    if (ly.idx == null or ly.ratio == 0 or sp.floor != null) return null;
-    const nax = m.idx_nax_wide_kernel != null;
-    if (!igroup.spAutoActive(nax, tp.size, sp.p0, sp.span, region_rows, sp.L)) return null;
-    if ((sp.p0 + sp.bounds(0)[1]) / ly.ratio == 0) return null;
-    return tp;
-}
-
-/// Wide index layer `li` row-sharded across TP ranks: each rank scores its row slice of every span (within
-/// `igroup`'s scratch bound), keeps its own candidate-block shard in `sp.cands`, and gathers the compact int32
-/// top-k picks into `sp.topks`. Every rank hands `tp_gather` the same padded `[sum_sr, k_top]` shape regardless
-/// of `sp.L` or `tp.size`.
-fn spIndexSpans(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Spans, li: usize, h: A, qr: A, tp: Shard) !void {
-    const r: usize = m.layers[li].ratio;
-    const max_sr = igroup.shardRows(sp.span, tp.size);
-    const ig_g = igroup.groupSpans(sp.xs.len, max_sr, (sp.p0 + sp.L) / r);
-    return spIndexSpansGrouped(m, gpa, st, sp, li, h, qr, tp, ig_g);
-}
-
-fn spIndexSpansGrouped(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Spans, li: usize, h: A, qr: A, tp: Shard, ig_g: usize) !void {
-    const gather = clusterHooks().tp_gather orelse return error.DsvTpNotJoined;
-    const ly = &m.layers[li];
-    const iw = &ly.idx.?;
-    const r: usize = ly.ratio;
-    const n_spans = sp.xs.len;
-    const k_top: usize = m.cfg.dsv4_index_topk;
-    const cand_src = m.cfg.dsv41_candidate_source;
-    const is_cand_src = cand_src >= 0 and li == @as(usize, @intCast(cand_src));
-    const tp_size: usize = tp.size;
-    const tp_rank: usize = tp.rank;
-    const parts = try gpa.alloc(A, @min(n_spans, @max(1, ig_g)));
-    defer gpa.free(parts);
-    var g_start: usize = 0;
-    while (g_start < n_spans) {
-        const g_end = @min(n_spans, g_start + @max(1, ig_g));
-        var gsc = Scope.init(gpa, m.s);
-        defer gsc.deinit();
-        var sum_sr: usize = 0;
-        for (g_start..g_end) |k| {
-            const lo, const hi = sp.bounds(k);
-            const rows_k = hi - lo;
-            const sr = igroup.shardRange(rows_k, tp_rank, tp_size);
-            const real = sr.hi - sr.lo;
-            const nb = (sp.p0 + hi) / r;
-            sum_sr += sr.padded;
-            if (real == 0 or nb == 0) {
-                if (is_cand_src) hold(&sp.cands[k], none);
-                parts[k - g_start] = try gsc.broadcast(try gsc.i(-1), &.{ ci(sr.padded), ci(k_top) });
-                continue;
-            }
-            var sh: Shared = .{ .cand = sp.cands[k], .floor = sp.floor };
-            var picked = try indexerWithNb(
-                &gsc,
-                m,
-                st,
-                li,
-                iw,
-                try gsc.slice(h, 0, lo + sr.lo, lo + sr.hi),
-                try gsc.slice(qr, 0, lo + sr.lo, lo + sr.hi),
-                sp.p0 + lo + sr.lo,
-                nb,
-                &sh,
-            );
-            if (is_cand_src) hold(&sp.cands[k], sh.cand);
-            const kk = dim(picked, 1);
-            if (kk < k_top) {
-                picked = try gsc.concat(&.{ picked, try gsc.broadcast(try gsc.i(-1), &.{ ci(real), ci(k_top - kk) }) }, 1);
-            }
-            if (real < sr.padded) {
-                picked = try gsc.concat(&.{ picked, try gsc.broadcast(try gsc.i(-1), &.{ ci(sr.padded - real), ci(k_top) }) }, 0);
-            }
-            parts[k - g_start] = try gsc.astype(picked, .int32);
-        }
-        const mine = try gsc.concat(parts[0 .. g_end - g_start], 0);
-        const all = try gsc.keep(try gather(mine));
-        const stacked = try gsc.reshape(all, &.{ ci(tp_size), ci(sum_sr), ci(k_top) });
-        var off: usize = 0;
-        for (g_start..g_end) |k| {
-            const lo, const hi = sp.bounds(k);
-            const rows_k = hi - lo;
-            const sr = igroup.shardRows(rows_k, tp_size);
-            const nb = (sp.p0 + hi) / r;
-            const kk = @min(k_top, nb);
-            if (kk == 0) {
-                hold(&sp.topks[k], none);
-            } else {
-                const flat = try gsc.reshape(try gsc.slice(stacked, 1, off, off + sr), &.{ ci(tp_size * sr), ci(k_top) });
-                var span_picks = try gsc.slice(flat, 0, 0, rows_k);
-                if (kk < k_top) {
-                    var c = mlx.mlx_array_new();
-                    span_picks = try gsc.res(mlx.mlx_contiguous(&c, try gsc.slice(span_picks, 1, 0, kk), false, gsc.s), &c);
-                }
-                hold(&sp.topks[k], span_picks);
-            }
-            off += sr;
-        }
-        var ig_ev: std.ArrayList(A) = .empty;
-        defer ig_ev.deinit(gpa);
-        for (g_start..g_end) |k| {
-            if (sp.topks[k].ctx != null) try ig_ev.append(gpa, sp.topks[k]);
-            if (sp.cands[k].ctx != null) try ig_ev.append(gpa, sp.cands[k]);
-        }
-        try evalAll(ig_ev.items);
-        g_start = g_end;
-    }
 }
 
 const SeqSpanProjection = enum { compress, index_weights };

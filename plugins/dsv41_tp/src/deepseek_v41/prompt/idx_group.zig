@@ -24,10 +24,6 @@ const std = @import("std");
 pub const bound_bytes: u64 = 5 << 29;
 /// A cell's most scratch bytes: the f32 scores, the bool candidate mask and the f32 masked scores.
 pub const cell_bytes: u64 = 9;
-/// Chunk start from which a tensor-parallel wide index layer row-shards spans across ranks:
-/// past 64k the wide scan outweighs the grouped `all_gather` + eval sync on 2-rank TB5 TP.
-pub const sp_auto_p0: usize = 65536;
-
 /// The spans of `n_spans` (each `span` rows, `nb` compressed positions their indexer scores) a wide layer builds before it
 /// evaluates their picks.
 pub fn groupSpans(n_spans: usize, span: usize, nb: usize) usize {
@@ -42,35 +38,13 @@ pub fn endsGroup(k: usize, g: usize, n_spans: usize) bool {
     return g < n_spans and (k + 1) % g == 0 and k + 1 < n_spans;
 }
 
-/// Padded row height each rank produces for a span of `rows` rows across `size` TP ranks so `all_gather`
-/// always receives identical shapes on every rank.
-pub fn shardRows(rows: usize, size: usize) usize {
-    return (rows + size - 1) / size;
-}
-
-/// Row slice `[lo, hi)` owned by TP `rank` of `size` inside a `rows`-row span, padded to `padded` rows for `all_gather`.
-pub const ShardRange = struct { lo: usize, hi: usize, padded: usize };
-
-pub fn shardRange(rows: usize, rank: usize, size: usize) ShardRange {
-    const padded = shardRows(rows, size);
-    return .{
-        .lo = @min(rows, rank * padded),
-        .hi = @min(rows, (rank + 1) * padded),
-        .padded = padded,
-    };
-}
-
-/// Whether auto TP row-sharded indexing activates for a wide chunk at `p0` (NAX GPUs only).
-pub fn spAutoActive(nax: bool, tp_size: usize, p0: usize, span: usize, region_rows: usize, L: usize) bool {
-    return nax and tp_size >= 2 and p0 >= sp_auto_p0 and span > region_rows and L > 0;
-}
-
 /// Whether wide prefill emits compact int32 candidate block IDs so later index layers score only the `kb * bs`
 /// candidate keys instead of all `nb` keys.
 pub fn gatherWideOn(nb: usize, bs: usize, kb: usize, topk: usize) bool {
     if (bs == 0 or kb == 0) return false;
     return @as(u128, nb) * 2 > @as(u128, 3) * kb * bs and @as(u128, kb - 1) * bs >= topk;
 }
+
 /// The query rows of one tile of the matrix-unit scorer (`idx_nax.metal`'s BM past 16 rows, `idxNaxGeom`). The wide NAX
 /// scorers run a simdgroup a row, the tiled and scalar scorers and the top-k one threadgroup a row.
 pub const tile_rows: usize = 32;
