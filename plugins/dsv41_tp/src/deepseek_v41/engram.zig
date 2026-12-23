@@ -400,12 +400,7 @@ pub const Table = struct {
         return self.rows * (self.w_stride + self.s_stride * @as(u64, if (self.mode == .affine) 2 else 1));
     }
 
-    /// Layer `layer`'s table in `dir`; `index` is its position among the
-    /// config's Engram layers.
-    pub fn open(gpa: std.mem.Allocator, dir_path: []const u8, layer: usize, rows: u64, head_dim: u32) !Table {
-        return openFor(gpa, dir_path, layer, rows, head_dim, null);
-    }
-
+    /// Layer `layer`'s table in `dir_path`. A table cut for a rank opens only as that rank's.
     pub fn openFor(gpa: std.mem.Allocator, dir_path: []const u8, layer: usize, rows: u64, head_dim: u32, split: ?Shard) !Table {
         var t = try openStored(gpa, dir_path, layer, rows, head_dim);
         errdefer t.close();
@@ -496,7 +491,6 @@ pub const Table = struct {
         };
     }
 
-    /// named apart from the method `records`, the plugin's.
     /// `rows` mxfp8 records from `base`: `head_dim` e4m3 codes, then one e8m0 scale per 32.
     fn mxfp8Records(fd: c_int, rows: u64, head_dim: u32, base: u64) Table {
         const rec: u64 = head_dim + head_dim / 32;
@@ -535,24 +529,7 @@ pub const Table = struct {
         if (dst.b.len > 0) @memcpy(dst.b[to * self.slen ..][0..self.slen], src.b[from * self.slen ..][0..self.slen]);
     }
 
-    /// `raws`, `counts[i]` rows of raw i, end to end as one `Raw` (caller frees): one `dequant` then serves them all.
-    pub fn join(self: *const Table, gpa: std.mem.Allocator, raws: []const Raw, counts: []const usize) !Raw {
-        var total: usize = 0;
-        for (counts) |n| total += n;
-        const out = try self.allocRaw(gpa, total);
-        var at: usize = 0;
-        for (raws, counts) |raw, n| for (0..n) |r| {
-            self.copyRow(out, at, raw, r);
-            at += 1;
-        };
-        return out;
-    }
-
     pub fn read(self: *const Table, gpa: std.mem.Allocator, ids: []const u32) !Raw {
-        return self.readCounted(gpa, ids);
-    }
-
-    fn readCounted(self: *const Table, gpa: std.mem.Allocator, ids: []const u32) !Raw {
         // A prompt's spans repeat rows (common n-grams): each distinct row is read once.
         if (ids.len > GCD_ROWS) if (try self.readDistinct(gpa, ids)) |r| return r;
         return self.readAll(gpa, ids);
@@ -685,10 +662,9 @@ pub const Table = struct {
         return raw;
     }
 
-    /// A decode batch's joined read (`Prefetch.readJoined`) through the LRU (`readHeld`): the rows the draft's early
-    /// reads put there are taken, not read again. Past `HELD_ROWS` ids, `read`.
+    /// A decode step's read through the LRU (`readHeld`); past `HELD_ROWS` ids, `read`.
     fn readDecode(self: *const Table, gpa: std.mem.Allocator, ids: []const u32) !Raw {
-        if (ids.len > HELD_ROWS) return self.readCounted(gpa, ids);
+        if (ids.len > HELD_ROWS) return self.read(gpa, ids);
         const raw = try self.allocRaw(gpa, ids.len);
         errdefer raw.deinit(gpa);
         var job: Job = .{ .t = self, .ids = ids, .w = raw.w, .s = raw.s, .b = raw.b };
@@ -738,13 +714,6 @@ pub const Table = struct {
         errdefer _ = mlx.mlx_array_free(out);
         try mlx.check(mlx.mlx_dequantize(&out, wa, sa, ba, mlx.mlx_optional_int.some(@intCast(self.group_size)), mlx.mlx_optional_int.some(@intCast(self.bits)), self.mode.cstr(), .{ .ctx = null }, .{ .value = .float32, .has_value = true }, s));
         return out;
-    }
-
-    /// Rows `ids`, dequantized: f32 `[ids.len, head_dim]` (caller frees).
-    pub fn gather(self: *const Table, gpa: std.mem.Allocator, ids: []const u32, s: mlx.mlx_stream) !mlx.mlx_array {
-        const raw = try self.read(gpa, ids);
-        defer raw.deinit(gpa);
-        return self.dequant(raw, ids.len, s);
     }
 
     /// How many of `ids`' code rows the page cache holds, asked of the kernel (`mincore` over a mapping of the codes):

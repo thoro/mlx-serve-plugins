@@ -1,6 +1,5 @@
-//! DeepSeek-V4-Flash's claims and parse, and the family's config both DeepSeek plugins share (V4.1 extends it).
-//! MLX-free (discovery runs it): fields are named as the engine's `ModelConfig` names them, so the module that still
-//! reads `ModelConfig` gets them one to one (`model_config.zig`).
+//! The config DeepSeek-V4.1 shares with V4: its fields and their parse (`deepseek_v41/config.zig` reads V4.1's own keys
+//! on top). MLX-free: discovery runs it.
 //! copied_from: mlx-serve src/plugins/deepseek_v4/config.zig at 60ae12c3 (trimmed).
 
 const std = @import("std");
@@ -9,13 +8,11 @@ const generation = @import("mlx_serve").generation;
 
 pub const QuantMode = enum { affine, nvfp4, mxfp4, mxfp8, gguf };
 
-/// The family's config. Defaults are the engine's, so a key a pack omits reads as it always has.
+/// The family's config. Defaults are the server's own, for a key a pack omits.
 pub const Config = struct {
-    model_type: []const u8 = "deepseek_v4",
     vocab_size: u32 = 262208,
     hidden_size: u32 = 3840,
     intermediate_size: u32 = 15360,
-    intermediate_size_declared: bool = false,
     num_hidden_layers: u32 = 48,
     num_attention_heads: u32 = 16,
     num_key_value_heads: u32 = 8,
@@ -23,11 +20,8 @@ pub const Config = struct {
     max_position_embeddings: u32 = 0,
     rms_norm_eps: f32 = 1e-6,
     rope_theta: f32 = 1000000.0,
-    query_pre_attn_scalar: u32 = 256,
-    rope_scaling_factor: f32 = 1.0,
     has_sliding_window: bool = true,
     sliding_window: u32 = 1024,
-    tie_word_embeddings: bool = false,
     bos_token_id: ?u32 = null,
     eos_token_ids: [8]u32 = @splat(0),
     num_eos_tokens: u32 = 0,
@@ -38,7 +32,6 @@ pub const Config = struct {
     num_experts: u32 = 0,
     num_experts_per_tok: u32 = 0,
     moe_intermediate_size: u32 = 0,
-    shared_expert_intermediate_size: u32 = 0,
     router_scaling_factor: f32 = 1.0,
     moe_route_norm: bool = true,
 
@@ -52,7 +45,6 @@ pub const Config = struct {
     dsv4_o_lora_rank: u32 = 0,
     dsv4_o_groups: u32 = 0,
     dsv4_rope_head_dim: u32 = 0,
-    dsv4_hash_layers: u32 = 0,
     dsv4_index_n_heads: u32 = 0,
     dsv4_index_head_dim: u32 = 0,
     dsv4_index_topk: u32 = 0,
@@ -93,18 +85,13 @@ pub const Config = struct {
     vision_hidden_size: u32 = 768,
     vision_num_layers: u32 = 16,
     vision_num_heads: u32 = 12,
-    vision_head_dim: u32 = 64,
     vision_intermediate_size: u32 = 3072,
     vision_patch_size: u32 = 16,
     vision_rope_theta: f32 = 100.0,
     image_token_id: u32 = 0,
-    boi_token_id: u32 = 0,
-    eoi_token_id: u32 = 0,
     dsv41_vision: bool = false,
-    /// V4.1's routed experts streamed (`deepseek_v41/plugin.zig`): from an `experts.bin` EXL3 bank
-    /// (`dsv41_exl3_bank`), else from the MLX pack's own shards (the `stream_experts` setting).
+    /// The pack or its settings ask for streamed experts, which a tensor pair refuses.
     dsv41_streamed: bool = false,
-    dsv41_exl3_bank: bool = false,
     dv_downsample: u32 = 3,
     dv_max_image_tokens: u32 = 1024,
     dv_min_pixels: u32 = 295936,
@@ -112,10 +99,6 @@ pub const Config = struct {
 
     /// Pack-owned sampling recommendations (`generation_config.json`), resolved as the host reads them.
     gen: abi.GenDefaults = .{},
-
-    pub fn isV41(self: *const Config) bool {
-        return std.mem.eql(u8, self.model_type, "deepseek_v41");
-    }
 
     fn addEos(self: *Config, id: u32) void {
         if (self.num_eos_tokens < self.eos_token_ids.len) {
@@ -141,19 +124,17 @@ pub const Config = struct {
     }
 };
 
-pub const ParseError = error{ InvalidConfigField, UnsupportedQuantMode, UnsupportedQuantBits, UnsupportedDsv4Config, UnsupportedDsv41Config, Dsv4Preview };
+pub const ParseError = error{ InvalidConfigField, UnsupportedQuantMode, UnsupportedQuantBits, UnsupportedDsv41Config, Dsv4Preview };
 
-/// config.json's objects the parse reads: `outer` (quantization), `root` (eos, vision, image ids), `cfg` (the text
-/// model: `text_config` when nested, else the root).
+/// config.json's objects the parse reads: `root` (quantization, eos, vision, image ids), `cfg` (the text model:
+/// `text_config` when nested, else the root).
 pub const Json = struct {
-    outer: std.json.ObjectMap,
     root: std.json.ObjectMap,
     cfg: std.json.ObjectMap,
 
     pub fn of(v: std.json.Value) ParseError!Json {
-        const outer = try value(.object, v);
-        const cfg = if (field(outer, "text_config")) |tc| try value(.object, tc) else outer;
-        return .{ .outer = outer, .root = outer, .cfg = cfg };
+        const root = try value(.object, v);
+        return .{ .root = root, .cfg = if (field(root, "text_config")) |tc| try value(.object, tc) else root };
     }
 };
 
@@ -190,16 +171,11 @@ fn intIf(obj: std.json.ObjectMap, key: []const u8, out: *u32) ParseError!void {
     };
 }
 
-/// The keys every DeepSeek config shares and the V4 family arm; `v41` names the release whose refusals they are.
-pub fn parseShared(c: *Config, j: Json, v41: bool) ParseError!void {
+fn parseShared(c: *Config, j: Json) ParseError!void {
     const o = j.cfg;
-    c.model_type = if (v41) "deepseek_v41" else "deepseek_v4";
     if (field(o, "vocab_size")) |v| c.vocab_size = try int(u32, v);
     if (field(o, "hidden_size")) |v| c.hidden_size = try int(u32, v);
-    if (field(o, "intermediate_size")) |v| {
-        c.intermediate_size = try int(u32, v);
-        c.intermediate_size_declared = true;
-    }
+    if (field(o, "intermediate_size")) |v| c.intermediate_size = try int(u32, v);
     if (field(o, "num_hidden_layers")) |v| c.num_hidden_layers = try int(u32, v);
     if (field(o, "num_attention_heads")) |v| c.num_attention_heads = try int(u32, v);
     if (field(o, "num_key_value_heads")) |v| c.num_key_value_heads = try int(u32, v);
@@ -207,12 +183,10 @@ pub fn parseShared(c: *Config, j: Json, v41: bool) ParseError!void {
     if (field(o, "max_position_embeddings")) |v| c.max_position_embeddings = try int(u32, v);
     if (field(o, "rms_norm_eps")) |v| c.rms_norm_eps = try float(v);
     if (field(o, "rope_theta")) |v| c.rope_theta = try float(v);
-    if (field(o, "query_pre_attn_scalar")) |v| c.query_pre_attn_scalar = try int(u32, v);
     try intIf(o, "num_experts", &c.num_experts);
     try intIf(o, "num_experts_per_tok", &c.num_experts_per_tok);
     try intIf(o, "top_k_experts", &c.num_experts_per_tok);
     try intIf(o, "moe_intermediate_size", &c.moe_intermediate_size);
-    try intIf(o, "shared_expert_intermediate_size", &c.shared_expert_intermediate_size);
     if (field(o, "bos_token_id")) |v| if (v == .integer and v.integer >= 0) {
         c.bos_token_id = try int(u32, v);
     };
@@ -225,14 +199,8 @@ pub fn parseShared(c: *Config, j: Json, v41: bool) ParseError!void {
             c.has_sliding_window = true;
         }
     }
-    if (field(o, "rope_scaling")) |rs| if (rs == .object) {
-        if (field(rs.object, "factor")) |v| c.rope_scaling_factor = try float(v);
-    };
-    inline for (.{ j.root, o }) |obj| if (field(obj, "tie_word_embeddings")) |v| if (v == .bool) {
-        c.tie_word_embeddings = v.bool;
-    };
     if (c.max_position_embeddings == 0) try intIf(j.root, "max_position_embeddings", &c.max_position_embeddings);
-    try parseQuantization(c, j.outer);
+    try parseQuantization(c, j.root);
     if (field(j.root, "eos_token_id")) |v| switch (v) {
         .integer => |i| c.addEos(std.math.cast(u32, i) orelse return error.InvalidConfigField),
         .array => |arr| for (arr.items) |item| if (item == .integer) c.addEos(try int(u32, item)),
@@ -244,8 +212,6 @@ pub fn parseShared(c: *Config, j: Json, v41: bool) ParseError!void {
         try intIf(x, "hidden_size", &c.vision_hidden_size);
         try intIf(x, "num_hidden_layers", &c.vision_num_layers);
         try intIf(x, "num_attention_heads", &c.vision_num_heads);
-        try intIf(x, "head_dim", &c.vision_head_dim);
-        try intIf(x, "global_head_dim", &c.vision_head_dim);
         try intIf(x, "intermediate_size", &c.vision_intermediate_size);
         try intIf(x, "patch_size", &c.vision_patch_size);
         if (field(x, "rope_parameters")) |rp| if (rp == .object) {
@@ -256,13 +222,11 @@ pub fn parseShared(c: *Config, j: Json, v41: bool) ParseError!void {
     if (field(j.root, "image_token_index")) |v| if (v == .integer and c.image_token_id == 0) {
         c.image_token_id = try int(u32, v);
     };
-    try intIf(j.root, "boi_token_id", &c.boi_token_id);
-    try intIf(j.root, "eoi_token_id", &c.eoi_token_id);
-    try parseFamilyArm(c, o, v41);
+    try parseFamilyArm(c, o);
 }
 
-fn parseQuantization(c: *Config, outer: std.json.ObjectMap) ParseError!void {
-    const q = try value(.object, field(outer, "quantization") orelse return);
+fn parseQuantization(c: *Config, root: std.json.ObjectMap) ParseError!void {
+    const q = try value(.object, field(root, "quantization") orelse return);
     if (field(q, "bits")) |v| c.quant_bits = try int(u32, v);
     if (field(q, "group_size")) |v| c.quant_group_size = try int(u32, v);
     if (field(q, "mode")) |v| if (v == .string) {
@@ -281,10 +245,9 @@ fn parseQuantization(c: *Config, outer: std.json.ObjectMap) ParseError!void {
     };
 }
 
-fn parseFamilyArm(c: *Config, o: std.json.ObjectMap, v41: bool) ParseError!void {
-    const unsupported: ParseError = if (v41) error.UnsupportedDsv41Config else error.UnsupportedDsv4Config;
+fn parseFamilyArm(c: *Config, o: std.json.ObjectMap) ParseError!void {
+    const unsupported = error.UnsupportedDsv41Config;
     try intIf(o, "n_routed_experts", &c.num_experts);
-    try intIf(o, "num_hash_layers", &c.dsv4_hash_layers);
     if (field(o, "routed_scaling_factor")) |v| c.router_scaling_factor = try float(v);
     if (field(o, "norm_topk_prob")) |v| if (v == .bool) {
         c.moe_route_norm = v.bool;
@@ -351,25 +314,21 @@ pub fn applyGenerationConfig(c: *Config, bytes: []const u8) void {
 
 const gpa = std.heap.c_allocator;
 
-/// Parses config.json (and, for a load, `generation_config.json`) into `out`; `v41` selects the release.
-pub fn parseInto(dir: *const abi.PackDir, config_json: abi.Str, stub: bool, v41: bool, stream_pack: bool, out: *abi.Parsed, extend: ?*const fn (*Config, Json) ParseError!void) abi.Verdict {
-    const exl3_bank = v41 and dir.has("experts.bin");
+/// Parses config.json (and, for a load, `generation_config.json`) into `out`; `extend` reads V4.1's own keys.
+pub fn parseInto(dir: *const abi.PackDir, config_json: abi.Str, stub: bool, stream_pack: bool, out: *abi.Parsed, extend: *const fn (*Config, Json) ParseError!void) abi.Verdict {
     const tree = std.json.parseFromSlice(std.json.Value, gpa, config_json.slice(), .{}) catch
         return abi.Verdict.refuse(.failed, "deepseek: config.json does not parse");
     defer tree.deinit();
     const cfg = gpa.create(Config) catch return abi.Verdict.refuse(.failed, "deepseek: out of memory");
     cfg.* = .{};
     const j = Json.of(tree.value) catch |e| return refuseFree(cfg, e);
-    parseShared(cfg, j, v41) catch |e| return refuseFree(cfg, e);
-    cfg.dsv41_streamed = exl3_bank or (v41 and stream_pack);
-    cfg.dsv41_exl3_bank = exl3_bank;
-    if (extend) |f| f(cfg, j) catch |e| return refuseFree(cfg, e);
+    parseShared(cfg, j) catch |e| return refuseFree(cfg, e);
+    cfg.dsv41_streamed = stream_pack or dir.has("experts.bin");
+    extend(cfg, j) catch |e| return refuseFree(cfg, e);
     if (!stub) {
         var buf: [64 * 1024]u8 = undefined;
         var why: abi.Verdict = .{};
         if (dir.readFile("generation_config.json", &buf, &why)) |bytes| applyGenerationConfig(cfg, bytes);
-        // V4 releases ship the wild 1.0/1.0 signature their own generate.py ignores (its default is 0.6).
-        if (!v41 and cfg.gen.temperature == 1.0 and cfg.gen.top_p == 1.0) cfg.gen.temperature = 0.6;
     }
     out.* = facts(cfg);
     return .ok;
@@ -381,45 +340,29 @@ fn refuseFree(cfg: *Config, e: ParseError) abi.Verdict {
         error.InvalidConfigField => abi.Verdict.refuse(.failed, "deepseek: a config.json field is out of range or of the wrong type"),
         error.UnsupportedQuantMode => abi.Verdict.refuse(.unsupported, "deepseek: unsupported quantization mode"),
         error.UnsupportedQuantBits => abi.Verdict.refuse(.unsupported, "deepseek: unsupported affine width (2, 3, 4, 5, 6, 8)"),
-        error.UnsupportedDsv4Config => abi.Verdict.refuse(.unsupported, "deepseek_v4: a config the forward does not serve (sqrtsoftplus, noaux_tc, one shared expert, one KV latent, a DSpark release)"),
         error.UnsupportedDsv41Config => abi.Verdict.refuse(.unsupported, "deepseek_v41: a config the forward does not serve"),
         error.Dsv4Preview => abi.Verdict.refuse(.unsupported, "deepseek: the superseded preview checkpoint (MTP layers, no dspark_* config); use DeepSeek-V4-Flash-0731 or later"),
     };
 }
 
-/// The host's facts for a parsed config: module-owned serial decode, no prefix cache, the family's chat facts.
+/// The model's facts for the host; the plugin's `config.zig` adds what a tensor pair serves.
 fn facts(c: *const Config) abi.Parsed {
-    const v41 = c.isV41();
     var p: abi.Parsed = .{
         .caps = .{
             .owns_decode_state = true,
-            .prefix_cache = false,
             .moe = c.num_experts > 0,
-            .images = c.dsv41_vision,
-            // V4.1 re-reads a Thunderbolt pair's plan at load (`deepseek_v41/plugin.zig`).
-            .cluster_plan = v41,
-            // A streamed bank's prompt runs in the module's own wide calls (each layer's experts read once a call).
-            .whole_prompt_prefill = c.dsv41_streamed,
-            .streamed_weights = c.dsv41_streamed,
-            // V4.1's bank reports the context it was billed for (`deepseek_v41/plugin.zig` `openBank`).
             .served_context = true,
-            // A V4.1 MLX pack streams its experts on `stream_experts` (`deepseek_v41/plugin.zig` `openPackBank`).
-            .experts_stream = v41 and c.num_experts > 0,
-            // V4.1 keeps a state per slot, and plain decode tokens of several run as one batch.
-            .slot_state = v41 and !c.dsv41_streamed,
-            .batches_decode = v41 and !c.dsv41_streamed,
         },
         .chat = .{
-            .thinking_default = if (v41) .on else .off,
-            .effort_vocab = if (v41) .dsv41 else .dsv4,
-            .template_family = abi.Str.of(c.model_type),
+            .thinking_default = .on,
+            .effort_vocab = .dsv41,
+            .template_family = abi.Str.of("deepseek_v41"),
         },
         .spec = .{
             .native_stages = c.dsparkStages(),
             .native_block = c.dsv4_dspark_block_size,
             .policy = .{ .drafter_ok = false },
         },
-        .placeholder_ids = .{ .image = if (c.dsv41_vision) c.image_token_id else 0 },
         .weights = .{ .prefix = .{} },
         .private = @constCast(c),
     };
@@ -445,17 +388,10 @@ fn facts(c: *const Config) abi.Parsed {
         .gen = c.gen,
         .bos = if (c.bos_token_id) |b| b else -1,
         .act_dtype = .bf16,
-        .model_type = abi.Str.of(c.model_type),
     };
     @memcpy(p.shell.eos[0..c.num_eos_tokens], c.eos_token_ids[0..c.num_eos_tokens]);
     p.shell.eos_count = c.num_eos_tokens;
     return p;
-}
-
-pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.Str, span: ?*const abi.LayerSpan, stub: bool, out: *abi.Parsed) callconv(.c) abi.Verdict {
-    _ = settings_json;
-    _ = span;
-    return parseInto(dir, config_json, stub, false, false, out, null);
 }
 
 pub fn freeParsed(p: *abi.Parsed) callconv(.c) void {

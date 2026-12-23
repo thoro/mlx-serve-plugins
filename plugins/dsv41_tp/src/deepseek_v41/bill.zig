@@ -6,22 +6,12 @@ const std = @import("std");
 const abi = @import("mlx_serve").abi.plugin;
 const cfg_mod = @import("config.zig");
 const dsv41_mod = @import("deepseek_v41.zig");
-const mlx = @import("mlx_serve").mlx;
-const system = @import("mlx_serve").system;
-const outside_model = @import("mlx_serve").outside_model;
 
 const PREFILL_RUNTIME_FLOOR_BYTES = @import("mlx_serve").bill.prefill.PREFILL_RUNTIME_FLOOR_BYTES;
 
 /// A prompt pass's working set (`dsv41_mod.prefillBytes`) over the plugin's config.
 pub fn prefillAt(c: *const cfg_mod.Config, seq: u64, chunk: u64) u64 {
     return dsv41_mod.prefillBytes(c, kvPerToken(c), seq, chunk, PREFILL_RUNTIME_FLOOR_BYTES);
-}
-
-// ── a streamed bank (`experts.bin`) ──
-
-/// The memory a bank's budget reads: `total - available` and the server's footprint.
-pub fn reading() outside_model.Reading {
-    return .{ .in_use = system.getTotalMemBytes() -| system.getAvailableMemBytes(), .footprint = @as(u64, system.getAppMemFootprintMb()) << 20 };
 }
 
 /// The table's `bill`: only the KV sources' compressed latents and index keys grow per token (bf16); the windows

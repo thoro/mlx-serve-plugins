@@ -120,7 +120,7 @@ test "dsv41_tp images: a picture's span comes from a tower read for it alone, be
     const dir = path[0..try td.dir.realPath(testing.io, &path)];
     const mem: kit.sdk.fixture.MemDir = .{ .files = files };
     var p: abi.Parsed = .{};
-    try testing.expect(config.parse(&mem.packDir(), .of(files[0].bytes), .{}, null, false, &p).isOk());
+    try testing.expect(config.parse(&mem.packDir(), .of(files[0].bytes), .{}, false, &p).isOk());
     defer config.freeParsed(&p);
     // Nothing of the text model and no split copy is read with it.
     var w = try towerWeights(dir);

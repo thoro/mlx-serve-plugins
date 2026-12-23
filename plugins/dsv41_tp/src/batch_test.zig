@@ -561,7 +561,7 @@ fn checkPositions(m: *dsv41.Dsv41Model) !void {
         var q: [3]A = undefined;
         try dsv41.runRegion(&sc, m, li, .q_rows, &.{h}, &q);
         var rows: [n]dsv41.FusedRows = undefined;
-        try batch.projectRows(&sc, m, li, &lens, .{ .h = h, .q = q[0], .kv = q[1], .qr = q[2] }, &rows);
+        _ = try batch.projectBlock(&sc, m, li, &lens, .{ .h = h, .q = q[0], .kv = q[1], .qr = q[2] }, &rows, false);
         const idx = &ly.idx.?;
         const cw = &ly.comp.?.wkv;
         for (rows, lens, 0..) |got, pos, k| {

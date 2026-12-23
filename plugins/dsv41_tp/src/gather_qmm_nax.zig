@@ -20,10 +20,8 @@ pub const memfed_plan = Plan{ .sched = .seg, .bm = 128, .bk = 128, .gx = 32, .pa
 /// at the weight; `f32` runs the clamp, SwiGLU and weight in f32 and rounds once.
 pub const Act = enum { chain, f32 };
 /// `mx`: an FP4 bank (uint8 scales, no biases: e8m0 per 32 for MXFP4, e4m3 per 16 for NVFP4) instead of affine.
-/// `whole`: the mapped kernel runs both fragments of a simdgroup whole once each holds a row (`gather_mapped_seg`'s
-/// WHOLE), with the same words; a caller asks for it.
-const CanaryKey = struct { plan: Plan, bits: u32, group: u32, align_n: bool, align_k: bool, mx: bool, act: Act = .chain, whole: bool = false };
-const MmKey = struct { rows: c_int, n: c_int, k: c_int, max_tiles: c_int, plan: Plan, bits: u32, group: u32, mx: bool, mapped: bool = false, paired: bool = false, weighted: bool = false, limit: u32 = 0, esc: u32 = 0, act: Act = .chain, whole: bool = false };
+const CanaryKey = struct { plan: Plan, bits: u32, group: u32, align_n: bool, align_k: bool, mx: bool, act: Act = .chain };
+const MmKey = struct { rows: c_int, n: c_int, k: c_int, max_tiles: c_int, plan: Plan, bits: u32, group: u32, mx: bool, mapped: bool = false, paired: bool = false, limit: u32 = 0, act: Act = .chain };
 var scan_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var mm_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var mapped_kernel: ?mlx.mlx_fast_metal_kernel = null;
@@ -31,7 +29,6 @@ var paired_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var canaries: std.AutoHashMapUnmanaged(CanaryKey, bool) = .{};
 var mapped_canaries: std.AutoHashMapUnmanaged(CanaryKey, bool) = .{};
 var paired_canaries: std.AutoHashMapUnmanaged(CanaryKey, bool) = .{};
-var weighted_canaries: std.AutoHashMapUnmanaged(CanaryKey, bool) = .{};
 var fringe_logged = false;
 var engaged_logged = false;
 var mapped_engaged_logged = false;
@@ -54,7 +51,7 @@ pub fn plan(rows: c_int, experts: c_int, k: c_int, n: c_int, paired: bool) Plan 
     return .{ .sched = .seg, .bm = 128, .bk = 128, .gx = 32, .pad = 8192 };
 }
 
-fn supported(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, idx: mlx.mlx_array, bits: u32, group: u32, mx: bool, row_map: ?mlx.mlx_array, prompt: bool) bool {
+fn supported(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, idx: mlx.mlx_array, bits: u32, group: u32, mx: bool, row_map: ?mlx.mlx_array) bool {
     if (x.ctx == null or w.ctx == null or sc.ctx == null or idx.ctx == null) return false;
     if (mx) {
         if (bits != 4 or (group != 32 and group != 16) or bi.ctx != null or mlx.mlx_array_dtype(sc) != .uint8) return false;
@@ -77,10 +74,7 @@ fn supported(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_
         if (@as(i64, xs[0]) * xs[2] >= std.math.maxInt(u32)) return false;
     } else if (xs[0] != ids[0]) return false;
     if (ws[0] <= 0 or ws[0] > 2048 or ws[1] <= 0 or @rem(ws[1], 32) != 0 or @as(i64, ws[2]) * 32 != @as(i64, xs[2]) * bits) return false;
-    // Take only the calls MLX sends to its sorted row-block kernel (`B >= 16 && B / E >= 4`,
-    // quantized.cpp GatherQMM::eval_gpu); below that it runs gather_qmv, which sums in another
-    // order. A prompt (`prompt`) keeps no such bits: any 16 rows.
-    if (ids[0] < 16 or (!prompt and @divTrunc(ids[0], ws[0]) < 4)) return false;
+    if (ids[0] < 16) return false;
     return ss[0] == ws[0] and ss[1] == ws[1] and ss[2] == @divTrunc(xs[2], @as(c_int, @intCast(group)));
 }
 
@@ -194,39 +188,20 @@ fn mmConfig(key: MmKey) !mlx.mlx_fast_metal_kernel_config {
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "PAD", key.plan.pad));
     if (key.mapped) {
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "EPI", if (key.paired) 1 + @as(c_int, @intCast(key.limit)) else 0));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "ESC", @intCast(key.esc)));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "WEIGHTED", key.weighted));
+        // No pack this plugin serves has per-expert scales: `gsc` and `usc` stay unread.
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "ESC", 0));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "WEIGHTED", key.paired));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "F32ACT", key.act == .f32));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "WHOLE", key.whole));
+        // Both fragments of a simdgroup run whole once each holds a row: the same words.
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "WHOLE", true));
     }
     return cfg;
 }
 
-/// `limit`: a `swiglu_limit` the epilogue clamps at (whole numbers; 0 = none). `up_off`: the up rows' offset in an
-/// expert of a bank fused along its rows (gate rows, then up rows; `w` is then the gate's bank too), else 0.
-/// `scales`: the per-expert gate / up scales the epilogue applies (`ExpertScales`).
-const Pair = struct { w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, sigtab: mlx.mlx_array, row_wt: mlx.mlx_array = .{ .ctx = null }, limit: u32 = 0, up_off: c_int = 0, scales: ExpertScales = .{}, act: Act = .chain };
-
-/// Per-expert scales `[E]` in x's dtype (ModelOpt NVFP4's global `weight_scale_2`) on the paired kernel's two products:
-/// `gate` multiplies the gate before the SiLU (and before a clamp), `up` the up before a clamp, each product rounded
-/// to x's dtype first and the scaled value rounded again, as the split path's `scaleExperts` multiply and the fp4
-/// decode kernel's GSCALE / USCALE do. Null = none (an MXFP4 bank, or ModelOpt's up scale riding the scores).
-pub const ExpertScales = struct {
-    gate: ?mlx.mlx_array = null,
-    up: ?mlx.mlx_array = null,
-
-    fn bits(self: ExpertScales) u32 {
-        return @as(u32, @intFromBool(self.gate != null)) | (@as(u32, @intFromBool(self.up != null)) << 1);
-    }
-
-    /// Each scale an `[experts]` vector of `dt`, at least 8 long (MLX binds a shorter array in `constant`).
-    fn fits(self: ExpertScales, experts: c_int, dt: mlx.mlx_dtype) bool {
-        inline for (.{ self.gate, self.up }) |o| if (o) |a| {
-            if (a.ctx == null or mlx.mlx_array_dtype(a) != dt or mlx.mlx_array_ndim(a) != 1 or mlx.getShape(a)[0] != experts or experts < 8) return false;
-        };
-        return true;
-    }
-};
+/// `row_wt`: each row's weight, f32. `limit`: a `swiglu_limit` the epilogue clamps at (whole numbers; 0 = none).
+/// `up_off`: the up rows' offset in an expert of a bank fused along its rows (gate rows, then up rows; `w` is then the
+/// gate's bank too), else 0.
+const Pair = struct { w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, sigtab: mlx.mlx_array, row_wt: mlx.mlx_array, limit: u32 = 0, up_off: c_int = 0, act: Act };
 
 /// An MXFP4 bank has no biases; the kernel signature still binds the slot. 16
 /// elements: MLX binds an array under 8 in `constant`, not `device`.
@@ -238,13 +213,12 @@ pub fn biasArg(bi: mlx.mlx_array) mlx.mlx_array {
 }
 
 var no_wt: mlx.mlx_array = .{ .ctx = null };
-pub fn wtArg(wt: mlx.mlx_array) mlx.mlx_array {
-    if (wt.ctx != null) return wt;
+fn noWeights() mlx.mlx_array {
     if (no_wt.ctx == null) no_wt = mlx.mlx_array_new_data(&@as([16]f32, @splat(0)), &[_]c_int{16}, 1, .float32);
     return no_wt;
 }
 
-fn launchMapped(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, idx: mlx.mlx_array, pair: ?Pair, pre_tiles: ?Tiles, whole: bool, bits: u32, group: u32, mx: bool, p: Plan, s: mlx.mlx_stream) !mlx.mlx_array {
+fn launchMapped(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, idx: mlx.mlx_array, pair: ?Pair, pre_tiles: ?Tiles, bits: u32, group: u32, mx: bool, p: Plan, s: mlx.mlx_stream) !mlx.mlx_array {
     const xs = mlx.getShape(x);
     const ws = mlx.getShape(w);
     const m = mlx.getShape(idx)[0];
@@ -261,11 +235,10 @@ fn launchMapped(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_array, sc: 
     const ps = if (pair) |v| v.sc else sc;
     const pb = if (pair) |v| v.bi else bi;
     const sigtab = if (pair) |v| v.sigtab else biasArg(.{ .ctx = null }); // unread without a pair
-    const esc: ExpertScales = if (pair) |v| v.scales else .{};
-    const row_wt: mlx.mlx_array = if (pair) |v| v.row_wt else .{ .ctx = null };
-    // An absent scale binds the sigmoid table (a bf16 array past `constant`'s size); ESC keeps it unread.
-    const inputs = [_]mlx.mlx_array{ x, w, sc, biasArg(bi), pw, ps, biasArg(pb), t.tiles, t.count, params, sigtab, row_map, esc.gate orelse sigtab, esc.up orelse sigtab, wtArg(row_wt) };
-    const cfg = try mmConfig(.{ .rows = m, .n = n, .k = k, .max_tiles = t.max_tiles, .plan = p, .bits = bits, .group = group, .mx = mx, .mapped = true, .paired = pair != null, .limit = if (pair) |v| v.limit else 0, .esc = esc.bits(), .weighted = row_wt.ctx != null, .act = if (pair) |v| v.act else .chain, .whole = whole });
+    const row_wt = if (pair) |v| v.row_wt else noWeights();
+    // The unread `gsc` and `usc` bind the sigmoid table, a bf16 array past `constant`'s size.
+    const inputs = [_]mlx.mlx_array{ x, w, sc, biasArg(bi), pw, ps, biasArg(pb), t.tiles, t.count, params, sigtab, row_map, sigtab, sigtab, row_wt };
+    const cfg = try mmConfig(.{ .rows = m, .n = n, .k = k, .max_tiles = t.max_tiles, .plan = p, .bits = bits, .group = group, .mx = mx, .mapped = true, .paired = pair != null, .limit = if (pair) |v| v.limit else 0, .act = if (pair) |v| v.act else .chain });
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     return applyOne(try mapKernel(pair != null), &inputs, cfg, s);
 }
@@ -433,20 +406,16 @@ fn armed(key: CanaryKey, s: mlx.mlx_stream) bool {
     return ok;
 }
 
-/// `sortedGatherPrompt` reusing pre-scanned expert tiles when `pre_tiles` matches the chosen `plan.bm`.
-pub fn sortedGatherPromptWithTiles(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, idx: mlx.mlx_array, pre_tiles: ?Tiles, pre_bm: c_int, bits: u32, group: u32, mx: bool, nax_available: bool, s: mlx.mlx_stream) !?mlx.mlx_array {
-    return sortedGatherAt(x, w, sc, bi, idx, pre_tiles, pre_bm, bits, group, mx, nax_available, true, s);
-}
-
-fn sortedGatherAt(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, idx: mlx.mlx_array, pre_tiles: ?Tiles, pre_bm: c_int, bits: u32, group: u32, mx: bool, nax_available: bool, prompt: bool, s: mlx.mlx_stream) !?mlx.mlx_array {
-    if (!nax_available) return null;
-    if (!supported(x, w, sc, bi, idx, bits, group, mx, null, prompt)) return null;
+/// The sorted gather of `x`'s rows, one an `idx`; null where the kernel does not serve it. `pre_tiles`: an expert-run
+/// pass of `idx`, read where it was made at the chosen plan's tile height.
+pub fn sortedGather(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, idx: mlx.mlx_array, pre_tiles: ?Tiles, bits: u32, group: u32, mx: bool, s: mlx.mlx_stream) !?mlx.mlx_array {
+    if (!supported(x, w, sc, bi, idx, bits, group, mx, null)) return null;
     const xs = mlx.getShape(x);
     const ws = mlx.getShape(w);
     const p = plan(xs[0], ws[0], xs[2], ws[1], false);
     const key: CanaryKey = .{ .plan = p, .bits = bits, .group = group, .align_n = @rem(ws[1], 64) == 0, .align_k = @rem(xs[2], p.bk) == 0, .mx = mx };
     if (!armed(key, s)) return null;
-    const use_tiles = if (pre_tiles != null and pre_bm == p.bm) pre_tiles else null;
+    const use_tiles: ?Tiles = if (pre_tiles) |t| if (t.bm == p.bm) t else null else null;
     const out = try launchWithTiles(x, w, sc, bi, idx, use_tiles, bits, group, mx, p, s);
     if (!fringe_logged and p.sched == .seg) {
         fringe_logged = true;
@@ -468,7 +437,7 @@ fn arraysEqual(a: mlx.mlx_array, b: mlx.mlx_array, s: mlx.mlx_stream) !bool {
     return same;
 }
 
-fn canaryMapped(key: CanaryKey, paired: bool, weighted: bool, s: mlx.mlx_stream) !bool {
+fn canaryMapped(key: CanaryKey, paired: bool, s: mlx.mlx_stream) !bool {
     const rows: c_int = 340;
     const tokens: c_int = 97;
     const experts: c_int = 8;
@@ -497,10 +466,8 @@ fn canaryMapped(key: CanaryKey, paired: bool, weighted: bool, s: mlx.mlx_stream)
     defer _ = mlx.mlx_array_free(ids);
     const map = mlx.mlx_array_new_data(&map_data, &[_]c_int{rows}, 1, .uint32);
     defer _ = mlx.mlx_array_free(map);
-    const row_wt: mlx.mlx_array = if (weighted) mlx.mlx_array_new_data(&wt_data, &[_]c_int{rows}, 1, .float32) else .{ .ctx = null };
-    defer if (row_wt.ctx != null) {
-        _ = mlx.mlx_array_free(row_wt);
-    };
+    const row_wt = mlx.mlx_array_new_data(&wt_data, &[_]c_int{rows}, 1, .float32);
+    defer _ = mlx.mlx_array_free(row_wt);
     var x_rep = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(x_rep);
     try mlx.check(mlx.mlx_take_axis(&x_rep, x, map, 0, s));
@@ -523,7 +490,7 @@ fn canaryMapped(key: CanaryKey, paired: bool, weighted: bool, s: mlx.mlx_stream)
     const gate_ref = try launch(x_rep, w, sc, bi, ids, key.bits, key.group, key.mx, key.plan, s);
     defer _ = mlx.mlx_array_free(gate_ref);
     if (!paired) {
-        const got = try launchMapped(x, map, w, sc, bi, ids, null, null, key.whole, key.bits, key.group, key.mx, key.plan, s);
+        const got = try launchMapped(x, map, w, sc, bi, ids, null, null, key.bits, key.group, key.mx, key.plan, s);
         defer _ = mlx.mlx_array_free(got);
         return arraysEqual(got, gate_ref, s);
     }
@@ -549,10 +516,10 @@ fn canaryMapped(key: CanaryKey, paired: bool, weighted: bool, s: mlx.mlx_stream)
     const up_ref = try launch(x_rep, uw, us, ub, ids, key.bits, key.group, key.mx, key.plan, s);
     defer _ = mlx.mlx_array_free(up_ref);
     const sigtab = try @import("mlx_serve").blocks.hc.hc_prefill.sigmoidTable(s);
-    const got = try launchMapped(x, map, w, sc, bi, ids, .{ .w = uw, .sc = us, .bi = ub, .sigtab = sigtab, .row_wt = row_wt, .act = key.act }, null, key.whole, key.bits, key.group, key.mx, key.plan, s);
+    const got = try launchMapped(x, map, w, sc, bi, ids, .{ .w = uw, .sc = us, .bi = ub, .sigtab = sigtab, .row_wt = row_wt, .act = key.act }, null, key.bits, key.group, key.mx, key.plan, s);
     defer _ = mlx.mlx_array_free(got);
     if (key.act == .f32) {
-        const want = try f32SwiGLU(gate_ref, up_ref, row_wt, 0, s);
+        const want = try f32SwiGLU(gate_ref, up_ref, row_wt, s);
         defer _ = mlx.mlx_array_free(want);
         return arraysEqual(got, want, s);
     }
@@ -565,7 +532,6 @@ fn canaryMapped(key: CanaryKey, paired: bool, weighted: bool, s: mlx.mlx_stream)
     try mlx.check(mlx.mlx_sigmoid(&sig, gate_ref, s));
     try mlx.check(mlx.mlx_multiply(&act, gate_ref, sig, s));
     try mlx.check(mlx.mlx_multiply(&ref, act, up_ref, s));
-    if (!weighted) return arraysEqual(got, ref, s);
     var wt3 = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(wt3);
     try mlx.check(mlx.mlx_reshape(&wt3, row_wt, &[_]c_int{ rows, 1, 1 }, 3, s));
@@ -578,70 +544,58 @@ fn canaryMapped(key: CanaryKey, paired: bool, weighted: bool, s: mlx.mlx_stream)
     return arraysEqual(got, ref_bf16, s);
 }
 
-/// MLX's ops for the `f32` epilogue: the two bf16 products cast to f32, (clamped) SwiGLU, times the row's weight
-/// (when given), cast to bf16. Caller frees.
-fn f32SwiGLU(gate: mlx.mlx_array, up: mlx.mlx_array, row_wt: mlx.mlx_array, limit: u32, s: mlx.mlx_stream) !mlx.mlx_array {
+/// MLX's ops for the `f32` epilogue without a clamp: the two bf16 products cast to f32, SwiGLU, times the row's weight,
+/// cast to bf16. Caller frees.
+fn f32SwiGLU(gate: mlx.mlx_array, up: mlx.mlx_array, row_wt: mlx.mlx_array, s: mlx.mlx_stream) !mlx.mlx_array {
     var g = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(g);
     try mlx.check(mlx.mlx_astype(&g, gate, .float32, s));
     var u = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(u);
     try mlx.check(mlx.mlx_astype(&u, up, .float32, s));
-    const y = if (limit > 0) try @import("mlx_serve").blocks.mlp.activations.clampedSwiGLU(s, g, u, @floatFromInt(limit)) else blk: {
-        var sig = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(sig);
-        try mlx.check(mlx.mlx_sigmoid(&sig, g, s));
-        var act = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(act);
-        try mlx.check(mlx.mlx_multiply(&act, g, sig, s));
-        var o = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(o);
-        try mlx.check(mlx.mlx_multiply(&o, act, u, s));
-        break :blk o;
-    };
+    var sig = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(sig);
+    try mlx.check(mlx.mlx_sigmoid(&sig, g, s));
+    var act = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(act);
+    try mlx.check(mlx.mlx_multiply(&act, g, sig, s));
+    var y = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(y);
+    try mlx.check(mlx.mlx_multiply(&y, act, u, s));
+    var wt3 = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(wt3);
+    try mlx.check(mlx.mlx_reshape(&wt3, row_wt, &[_]c_int{ mlx.getShape(row_wt)[0], 1, 1 }, 3, s));
     var yw = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(yw);
-    if (row_wt.ctx != null) {
-        var wt3 = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(wt3);
-        try mlx.check(mlx.mlx_reshape(&wt3, row_wt, &[_]c_int{ mlx.getShape(row_wt)[0], 1, 1 }, 3, s));
-        try mlx.check(mlx.mlx_multiply(&yw, y, wt3, s));
-    } else try mlx.check(mlx.mlx_array_set(&yw, y));
+    try mlx.check(mlx.mlx_multiply(&yw, y, wt3, s));
     var out = mlx.mlx_array_new();
     errdefer _ = mlx.mlx_array_free(out);
     try mlx.check(mlx.mlx_astype(&out, yw, .bfloat16, s));
     return out;
 }
 
-fn armedMapped(key: CanaryKey, paired: bool, weighted: bool, s: mlx.mlx_stream) bool {
-    const cache = if (!paired) &mapped_canaries else if (weighted) &weighted_canaries else &paired_canaries;
+fn armedMapped(key: CanaryKey, paired: bool, s: mlx.mlx_stream) bool {
+    const cache = if (paired) &paired_canaries else &mapped_canaries;
     if (cache.get(key)) |ok| return ok;
     const had_error = mlx.errorPending();
-    const ok = canaryMapped(key, paired, weighted, s) catch blk: {
+    const ok = canaryMapped(key, paired, s) catch blk: {
         mlx.dropLatchedErrorUnless(had_error);
         break :blk false;
     };
     cache.put(std.heap.c_allocator, key, ok) catch return false;
-    if (!ok) log.warn("[gather-nax] {s} canary mismatch: {d}-bit group={d} {s} bm={d} bk={d} {s} activation\n", .{ if (!paired) @as([]const u8, "mapped") else if (weighted) "weighted" else "paired", key.bits, key.group, @tagName(key.plan.sched), key.plan.bm, key.plan.bk, @tagName(key.act) });
+    if (!ok) log.warn("[gather-nax] {s} canary mismatch: {d}-bit group={d} {s} bm={d} bk={d} {s} activation\n", .{ if (paired) @as([]const u8, "paired") else "mapped", key.bits, key.group, @tagName(key.plan.sched), key.plan.bm, key.plan.bk, @tagName(key.act) });
     return ok;
 }
 
-fn mappedKey(x: mlx.mlx_array, w: mlx.mlx_array, idx: mlx.mlx_array, bits: u32, group: u32, mx: bool, paired: bool) CanaryKey {
+/// `sortedGather` where pair `i` reads row `row_map[i]` of `x`.
+pub fn sortedGatherMapped(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, idx: mlx.mlx_array, pre_tiles: ?Tiles, bits: u32, group: u32, mx: bool, s: mlx.mlx_stream) !?mlx.mlx_array {
+    if (!supported(x, w, sc, bi, idx, bits, group, mx, row_map)) return null;
     const xs = mlx.getShape(x);
     const ws = mlx.getShape(w);
-    const p = plan(mlx.getShape(idx)[0], ws[0], xs[2], ws[1], paired);
-    return .{ .plan = p, .bits = bits, .group = group, .align_n = @rem(ws[1], 64) == 0, .align_k = @rem(xs[2], p.bk) == 0, .mx = mx };
-}
-
-pub fn sortedGatherMappedWithTiles(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, idx: mlx.mlx_array, pre_tiles: ?Tiles, whole: bool, bits: u32, group: u32, mx: bool, nax_available: bool, prompt: bool, s: mlx.mlx_stream) !?mlx.mlx_array {
-    if (!nax_available) return null;
-    if (!supported(x, w, sc, bi, idx, bits, group, mx, row_map, prompt)) return null;
-    const key = mappedKey(x, w, idx, bits, group, mx, false);
-    var mk = key;
-    mk.whole = whole;
-    if (!armed(key, s) or !armedMapped(mk, false, false, s)) return null;
-    const out = try launchMapped(x, row_map, w, sc, bi, idx, null, pre_tiles, whole, bits, group, mx, key.plan, s);
+    const p = plan(mlx.getShape(idx)[0], ws[0], xs[2], ws[1], false);
+    const key: CanaryKey = .{ .plan = p, .bits = bits, .group = group, .align_n = @rem(ws[1], 64) == 0, .align_k = @rem(xs[2], p.bk) == 0, .mx = mx };
+    if (!armed(key, s) or !armedMapped(key, false, s)) return null;
+    const out = try launchMapped(x, row_map, w, sc, bi, idx, null, pre_tiles, bits, group, mx, p, s);
     if (!mapped_engaged_logged) {
         mapped_engaged_logged = true;
         log.info("[gather-nax] row map engaged: M={d} E={d} N={d} K={d} {s}\n", .{ mlx.getShape(idx)[0], mlx.getShape(w)[0], mlx.getShape(w)[1], mlx.getShape(x)[2], modeName(mx, group) });
@@ -649,15 +603,14 @@ pub fn sortedGatherMappedWithTiles(x: mlx.mlx_array, row_map: mlx.mlx_array, w: 
     return out;
 }
 
-fn validWt(row_wt: ?mlx.mlx_array, idx: mlx.mlx_array) bool {
-    const wt = row_wt orelse return true;
+fn validWt(wt: mlx.mlx_array, idx: mlx.mlx_array) bool {
     return wt.ctx != null and mlx.mlx_array_dtype(wt) == .float32 and mlx.mlx_array_ndim(wt) == 1 and mlx.getShape(wt)[0] == mlx.getShape(idx)[0];
 }
 
-/// The paired gate and up gathers with the clamped SwiGLU as their epilogue, on `plan`'s tiles.
-pub fn sortedGateUpFused(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, idx: mlx.mlx_array, pre_tiles: ?Tiles, whole: bool, sigtab: mlx.mlx_array, row_wt: ?mlx.mlx_array, limit: u32, act: Act, bits: u32, group: u32, mx: bool, nax_available: bool, s: mlx.mlx_stream) !?mlx.mlx_array {
-    if (!nax_available) return null;
-    if (!supported(x, w, sc, bi, idx, bits, group, mx, row_map, true)) return null;
+/// The paired gate and up gathers of a fused bank with the clamped SwiGLU and the row's weight as their epilogue, on
+/// `plan`'s tiles.
+pub fn sortedGateUpFused(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, idx: mlx.mlx_array, pre_tiles: ?Tiles, sigtab: mlx.mlx_array, row_wt: mlx.mlx_array, limit: u32, act: Act, bits: u32, group: u32, mx: bool, s: mlx.mlx_stream) !?mlx.mlx_array {
+    if (!supported(x, w, sc, bi, idx, bits, group, mx, row_map)) return null;
     if (sigtab.ctx == null or mlx.mlx_array_dtype(sigtab) != .bfloat16 or mlx.mlx_array_size(sigtab) != 65536) return null;
     if (!validWt(row_wt, idx)) return null;
     const ws = mlx.getShape(w);
@@ -665,31 +618,14 @@ pub fn sortedGateUpFused(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_ar
     if (@rem(ws[1], 64) != 0) return null;
     const n = @divExact(ws[1], 2);
     const p = plan(mlx.getShape(idx)[0], ws[0], xs[2], n, true);
-    const weighted = row_wt != null;
     const key: CanaryKey = .{ .plan = p, .bits = bits, .group = group, .align_n = @rem(n, 64) == 0, .align_k = @rem(xs[2], p.bk) == 0, .mx = mx };
-    var mk = key;
-    mk.whole = whole;
-    var pk = mk;
+    var pk = key;
     pk.act = act;
-    if (!armed(key, s) or !armedMapped(mk, false, false, s) or !armedMapped(pk, true, weighted, s)) return null;
-    const out = try launchMapped(x, row_map, w, sc, bi, idx, .{ .w = w, .sc = sc, .bi = bi, .sigtab = sigtab, .row_wt = row_wt orelse .{ .ctx = null }, .limit = limit, .up_off = n, .act = act }, pre_tiles, whole, bits, group, mx, p, s);
+    if (!armed(key, s) or !armedMapped(key, false, s) or !armedMapped(pk, true, s)) return null;
+    const out = try launchMapped(x, row_map, w, sc, bi, idx, .{ .w = w, .sc = sc, .bi = bi, .sigtab = sigtab, .row_wt = row_wt, .limit = limit, .up_off = n, .act = act }, pre_tiles, bits, group, mx, p, s);
     if (!paired_engaged_logged) {
         paired_engaged_logged = true;
         log.info("[gather-nax] paired SwiGLU engaged (fused bank, {s} activation): M={d} E={d} N={d} K={d}\n", .{ @tagName(act), mlx.getShape(idx)[0], ws[0], n, xs[2] });
     }
     return out;
 }
-
-const Bank = struct {
-    w: mlx.mlx_array,
-    sc: mlx.mlx_array,
-    bi: mlx.mlx_array,
-    key: mlx.mlx_array,
-
-    fn deinit(self: Bank) void {
-        _ = mlx.mlx_array_free(self.w);
-        _ = mlx.mlx_array_free(self.sc);
-        if (self.bi.ctx != null) _ = mlx.mlx_array_free(self.bi);
-        _ = mlx.mlx_array_free(self.key);
-    }
-};

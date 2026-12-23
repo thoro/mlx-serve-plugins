@@ -16,10 +16,6 @@ pub const Rows = struct {
         return .{ .start = rank * width, .end = if (rank == 0) width else rows, .width = width };
     }
 
-    pub fn engramIds(r: Rows, ids: []const u32, per_token: usize) []const u32 {
-        return ids[r.start * per_token .. r.end * per_token];
-    }
-
     pub fn len(r: Rows) usize {
         return r.end - r.start;
     }

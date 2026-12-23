@@ -16,13 +16,8 @@ const int = v4.int;
 const float = v4.float;
 const ParseError = v4.ParseError;
 
-pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.Str, span: ?*const abi.LayerSpan, stub: bool, out: *abi.Parsed) callconv(.c) abi.Verdict {
-    _ = span;
-    const result = v4.parseInto(dir, config_json, stub, true, streamsPack(settings_json.slice()), out, &extend);
-    if (result.isOk()) {
-        out.caps.prefix_cache = !of(out).dsv41_streamed;
-    }
-    return result;
+pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.Str, stub: bool, out: *abi.Parsed) abi.Verdict {
+    return v4.parseInto(dir, config_json, stub, streamsPack(settings_json.slice()), out, &extend);
 }
 
 /// The per-model `stream_experts` setting (`true` or a row count) asks for an MLX pack's routed experts to stream.

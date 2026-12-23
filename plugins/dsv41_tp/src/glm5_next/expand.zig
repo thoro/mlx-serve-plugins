@@ -8,17 +8,12 @@ const Scope = @import("mlx_serve").mlx_scope.Scope;
 
 pub const HC: c_int = 4;
 
+/// How a sublayer's output `[B, S, D]` joins the stream.
 pub const Collapsed = struct {
-    /// [B, S, D] in the stream's dtype: the sublayer input before its norm.
-    x: mlx.mlx_array,
     /// f32 [B, S, HC]
     post: mlx.mlx_array,
     /// f32 [B, S, HC, HC]
     comb: mlx.mlx_array,
-
-    pub fn deinit(self: *Collapsed) void {
-        for ([_]mlx.mlx_array{ self.x, self.post, self.comb }) |a| _ = mlx.mlx_array_free(a);
-    }
 };
 
 /// `post * x + comb^T @ stream` in f32, one thread per 4 columns of a row (all HC streams).

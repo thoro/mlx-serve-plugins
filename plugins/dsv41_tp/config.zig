@@ -56,7 +56,8 @@ pub fn draftsAllowed(settings_json: []const u8) bool {
 /// the host runs them (`host_drafts`). A host that mirrors auxiliary cache calls across ranks can restore an entire
 /// prompt boundary. Steering stays disabled.
 pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.Str, span: ?*const abi.LayerSpan, stub: bool, out: *abi.Parsed) callconv(.c) abi.Verdict {
-    const v = v41.parse(dir, config_json, settings_json, span, stub, out);
+    _ = span;
+    const v = v41.parse(dir, config_json, settings_json, stub, out);
     if (!v.isOk()) return v;
     const c: *Config = @constCast(of(out));
     if (c.dsv41_streamed) {
@@ -66,17 +67,13 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
     c.dsv41_vision = c.dsv41_vision and host_images;
     c.has_vision = c.dsv41_vision;
     out.shell.model_type = abi.Str.of(model_type);
-    out.caps.cluster_plan = false;
     out.caps.slot_state = true;
     out.caps.batches_decode = true;
     out.caps.tensor_batched = true;
     out.caps.batch_pads_kv = false; // each request keeps a state of its own, so a step pads none of them
-    out.caps.prefix_cache = true;
     out.caps.images = c.dsv41_vision;
     if (host_images) @field(out.caps, images_bit) = c.dsv41_vision;
     out.caps.ablation = @import("src/deepseek_v41/ablation.zig").supported;
-    out.caps.glp = false;
-    out.caps.experts_stream = false;
     out.caps.whole_prompt_prefill = true;
     out.placeholder_ids.image = if (c.dsv41_vision) c.image_token_id else 0;
     const on = host_drafts and draftsAllowed(settings_json.slice());
@@ -115,7 +112,7 @@ test "dsv41_tp: the shell names deepseek_v41_tp and the prompt comes whole" {
     defer freeParsed(&p);
     try testing.expectEqualStrings(model_type, p.shell.model_type.slice());
     try testing.expect(p.caps.whole_prompt_prefill and !p.caps.cluster_plan);
-    try testing.expectEqualStrings("deepseek_v41", of(&p).model_type);
+    try testing.expectEqualStrings("deepseek_v41", p.chat.template_family.slice());
 }
 
 test "dsv41_tp: the caps ask the host for batched text decode and for nothing a tensor worker does not mirror" {

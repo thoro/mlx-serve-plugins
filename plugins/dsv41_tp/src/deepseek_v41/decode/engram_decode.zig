@@ -179,11 +179,6 @@ const Lru = struct {
         @memcpy(b, d[l.wlen + l.slen ..][0..l.blen]);
         return true;
     }
-
-    /// The rows held now and the arrays' bytes.
-    fn bytes(l: *const Lru) u64 {
-        return @as(u64, l.cap) * (l.row + 20) + l.buckets.len * @sizeOf(u32);
-    }
 };
 
 fn keyOf(fd: c_int, id: u32) u64 {
@@ -195,15 +190,6 @@ fn keyOf(fd: c_int, id: u32) u64 {
 fn lruFor(wlen: usize, slen: usize, blen: usize) ?*Lru {
     if (!ps().lru.ready and !ps().lru.init(lru_bytes, wlen, slen, blen)) return null;
     return if (ps().lru.fits(wlen, slen, blen)) &ps().lru else null;
-}
-
-/// A prompt grid's table read whole: its distinct ids and their rows (`w`, `s`, `b` in the ids' order) into the LRU.
-pub fn keep(fd: c_int, wlen: usize, slen: usize, blen: usize, ids: []const u32, w: []const u8, s: []const u8, b: []const u8) void {
-    if (ids.len == 0) return;
-    ps().mutex.lock();
-    defer ps().mutex.unlock();
-    const l = lruFor(wlen, slen, blen) orelse return;
-    for (ids, 0..) |id, i| l.put(keyOf(fd, id), w[i * wlen ..][0..wlen], s[i * slen ..][0..slen], b[i * blen ..][0..blen]);
 }
 
 /// A decode read of table `fd`'s `ids`: each one the LRU holds copied into its place in `w`, `s` and `b` (rows of `wlen`,
@@ -220,19 +206,6 @@ pub fn take(fd: c_int, ids: []const u32, wlen: usize, slen: usize, blen: usize, 
         n += 1;
     }
     return n;
-}
-
-/// Table `fd`'s `ids` the LRU does not hold, packed into `out` (at least as long); none is made recent.
-pub fn missing(fd: c_int, ids: []const u32, out: []u32) []u32 {
-    ps().mutex.lock();
-    defer ps().mutex.unlock();
-    var n: usize = 0;
-    for (ids) |id| {
-        if (ps().lru.ready and ps().lru.find(keyOf(fd, id)) != null) continue;
-        out[n] = id;
-        n += 1;
-    }
-    return out[0..n];
 }
 
 /// The rows a decode read read (those `held` does not mark) into the LRU.
@@ -330,11 +303,4 @@ pub fn forget() void {
     ps().mutex.lock();
     defer ps().mutex.unlock();
     if (ps().lru.ready) _ = ps().lru.drop();
-}
-
-/// The LRU's rows held, its slots and its arrays' bytes now.
-pub fn size() struct { rows: u64, cap: u64, bytes: u64 } {
-    ps().mutex.lock();
-    defer ps().mutex.unlock();
-    return .{ .rows = ps().lru.used, .cap = ps().lru.cap, .bytes = if (ps().lru.ready) ps().lru.bytes() else 0 };
 }

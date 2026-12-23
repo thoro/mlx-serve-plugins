@@ -430,7 +430,6 @@ fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u
     var held: [4]A = @splat(none);
     defer for (&held) |*x| dsv41.hold(x, none);
     var sp = dsv41.spansOf(&held, 1, N, N, 0);
-    sp.eng_ids = eng_ids;
     sp.ncols = cols;
     sp.prefetch = prefetch;
     sp.flight = &flight;
@@ -561,19 +560,15 @@ fn qRows(sc: *Scope, m: *const Model, b: *const Step, li: usize, x: A, sa: *Spli
     return .{ .h = a[3], .q = q[0], .kv = q[1], .qr = q[2] };
 }
 
-/// The compiled projections leave the window, compressor and indexer to this step.
-/// Take every RoPE position from the owning request.
-pub fn projectRows(sc: *Scope, m: *Model, li: usize, at: []const usize, q: Queries, rows: []dsv41.FusedRows) !void {
-    _ = try projectBlock(sc, m, li, at, q, rows, false);
-}
-
 /// An index layer's product over the round's rows: `rowWords`, or MLX's own over all of them with `wide_proj`.
 fn indexRows(sc: *Scope, m: *const Model, l: *const dsv41.Lin, x: A) !A {
     if (m.batch.wide_proj != null and dim(x, 0) >= dkern.wide_proj.least) return l.apply(sc, x);
     return rowWords(sc, m, l, x);
 }
 
-fn projectBlock(sc: *Scope, m: *Model, li: usize, at: []const usize, q: Queries, rows: []dsv41.FusedRows, grouped: bool) !dsv41.FusedRows {
+/// The compiled projections leave the window, compressor and indexer to this step. Every RoPE position is the owning
+/// request's.
+pub fn projectBlock(sc: *Scope, m: *Model, li: usize, at: []const usize, q: Queries, rows: []dsv41.FusedRows, grouped: bool) !dsv41.FusedRows {
     const ly = &m.layers[li];
     const pos = try positions(sc, at);
     const fwd = dsv41.ropeFor(m, li).fwd;
