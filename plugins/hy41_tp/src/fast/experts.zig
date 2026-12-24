@@ -1,0 +1,170 @@
+//! The feed-forward block of a call's rows on one rank: routed experts in the latent space, each read once for all the rows that picked it,
+//! and the shared expert beside them. One product ends the block, so the ranks add one array. `refusal` names what is not served.
+
+const std = @import("std");
+const kit = @import("mlx_serve");
+const l = @import("launch.zig");
+
+const Array = l.Array;
+const Graph = l.Graph;
+const nax_header = kit.blocks.qmm.lane_qmm.HEADER;
+
+pub const max_rows = 8192;
+/// More rows than this are a prompt's: they go through the kit's sorted gathers, whose tiles share a read among more slots of an expert
+/// than a pass here takes.
+pub const decode_rows = 128;
+pub const topk = 16;
+/// The matrix unit's tile: slots of an expert a pass takes.
+const span = 16;
+const max_experts = 1024;
+const plan_threads = 256;
+
+/// A layer's weights as a rank holds them: `n` of the experts' and of the shared expert's inner numbers, `k` latent ones, `hidden` of the stream.
+pub const Weights = struct {
+    /// `routed_expert_down_proj`, `[k, hidden]`, 8-bit.
+    latent: l.Packed,
+    /// The shared expert's `gate_proj` rows, then its `up_proj` rows: `[2 n, hidden]`, 8-bit.
+    shared: l.Packed,
+    /// `routed_expert_up_proj` and the shared `down_proj` joined along their inputs: `[hidden, k + n]`, 8-bit.
+    close: l.Packed,
+    /// `[experts, 2, n, k]` at `bits`: an expert's gate rows, then its up rows.
+    gate_up: l.Packed,
+    /// `[experts, k, n]` at `bits`.
+    down: l.Packed,
+    /// 4, 5, 6 or 8.
+    bits: c_int,
+    /// `swiglu_limit`: the experts' gate is held below it, their up within it.
+    limit: f32,
+};
+
+pub const Refusal = enum { no_matrix_unit, rows, bits, formats };
+
+/// Each slot's part of the routed sum, `[R * 16, k]`, by slot or where `place` says.
+const Parts = struct { parts: Array, place: ?Array = null };
+
+const Shape = struct { r: c_int, k: c_int, n: c_int, experts: c_int };
+
+fn shapeOf(w: *const Weights, h: Array) ?Shape {
+    const sh = kit.mlx_ops.shape;
+    const d = sh(w.gate_up.w);
+    return if (d.len == 4 and sh(h).len == 2) .{ .r = sh(h)[0], .k = @divTrunc(d[3] * 32, w.bits), .n = d[2], .experts = d[0] } else null;
+}
+
+pub fn refusal(s: kit.mlx_ops.Stream, w: *const Weights, h: Array, ids: Array, weights: Array) ?Refusal {
+    if (std.mem.indexOfScalar(c_int, &.{ 4, 5, 6, 8 }, w.bits) == null) return .bits;
+    const d = shapeOf(w, h) orelse return .formats;
+    if (d.r < 1 or d.r > max_rows) return .rows;
+    // The kit's gathers know no others, and only whole limits.
+    if (d.r > decode_rows and ((w.bits != 4 and w.bits != 8) or w.limit < 1 or w.limit != @floor(w.limit))) return .bits;
+    const hidden = kit.mlx_ops.shape(h)[1];
+    const fits = d.experts > topk and d.experts <= max_experts and l.is(h, .bfloat16, &.{ d.r, hidden }) and
+        l.is(ids, .uint32, &.{ d.r, topk }) and l.is(weights, .float32, &.{ d.r, topk }) and
+        w.gate_up.has(&.{ d.experts, 2, d.n }, d.k, w.bits) and w.down.has(&.{ d.experts, d.k }, d.n, w.bits) and
+        w.latent.has(&.{d.k}, hidden, 8) and w.shared.has(&.{2 * d.n}, hidden, 8) and w.close.has(&.{hidden}, d.k + d.n, 8);
+    if (!fits) return .formats;
+    return if (l.ready(s)) null else .no_matrix_unit;
+}
+
+pub const Route = struct { ids: Array, weights: Array };
+
+/// Each row's 16 experts and their weights as `half` takes them: the sigmoids plus `bias` pick, the sigmoids over their sum times `scale`
+/// weigh. `logits` F32 `[R, experts]`, any number of rows. Null where the kit's router does not serve them.
+pub fn route(g: *Graph, logits: Array, bias: Array, scale: f32) !?Route {
+    const r = (try kit.blocks.moe.router_kernel.moeRouterTopK(g.s, logits, bias, topk, .sigmoid_bias, true, scale, .float32, 0, 0, null)) orelse return null;
+    return .{ .ids = try g.adopt(r.inds), .weights = try g.adopt(r.norm_scores) };
+}
+
+var plan_kernel: l.Kernel = .{
+    .name = "hy41tp_expert_plan",
+    .inputs = &.{"ids"},
+    .outputs = &.{"plan"},
+    .body = @embedFile("kernels/expert_plan.metal"),
+};
+
+/// The plan of one row, whose experts all differ: a pass a slot.
+pub const one_row_plan: [4 + 2 * topk]u32 = blk: {
+    var p: [4 + 2 * topk]u32 = @splat(0);
+    p[0] = topk;
+    for (0..topk + 1) |i| p[1 + i] = i;
+    for (0..topk) |i| p[2 + topk + i] = i;
+    break :blk p;
+};
+
+pub fn plan(g: *Graph, ids: Array, rows: c_int, experts: c_int) !Array {
+    if (rows == 1) return g.fromSlice(u32, &one_row_plan, &.{one_row_plan.len});
+    const out = try l.launch(g, &plan_kernel, &.{ids}, .{ .grid = .{ plan_threads, 1, 1 }, .group = plan_threads }, &.{
+        .{ "E", experts }, .{ "TOPK", topk }, .{ "SPAN", span }, .{ "TPG", plan_threads },
+    }, 1, .{.{ &.{4 + 2 * rows * topk}, .uint32 }});
+    return out[0];
+}
+
+var expert_kernel: l.Kernel = .{
+    .name = "hy41tp_expert",
+    .inputs = &.{ "x", "w", "s", "b", "ids", "lim", "plan" },
+    .outputs = &.{"out"},
+    .body = @embedFile("kernels/expert.metal"),
+    .header = nax_header,
+};
+
+/// Threadgroups of two simdgroups for the most items `d`'s picks can make, and whether they pull their items instead: then as many as keep
+/// a core's memory busy, 24 simdgroups each. One row's plan is a constant, which holds no counter.
+pub fn spread(d: Shape, outputs: c_int, cores: c_int) struct { groups: c_int, pull: bool } {
+    const slots = d.r * topk;
+    const items = @min(slots, d.experts + @divTrunc(slots, span)) * @divExact(outputs, 32);
+    const pulling = cores * 24;
+    return if (d.r > 1 and pulling > 0 and pulling < items) .{ .groups = @divExact(pulling, 2), .pull = true } else .{ .groups = @divTrunc(items + 1, 2), .pull = false };
+}
+
+const Product = struct { x: Array, w: l.Packed, inputs: c_int, outputs: c_int, gated: bool };
+
+fn product(g: *Graph, w: *const Weights, d: Shape, p: Product, ids: Array, lim: Array, by: Array) !Array {
+    const at = spread(d, p.outputs, @intCast(kit.mlx_device.device().gpu_cores));
+    const args = [_]Array{ p.x, p.w.w, p.w.scales, p.w.biases, ids, lim, by };
+    const out = try l.launch(g, &expert_kernel, &args, .{ .grid = .{ at.groups * 64, 1, 1 }, .group = 64 }, &.{
+        .{ "BITS", w.bits }, .{ "K", p.inputs }, .{ "N", p.outputs }, .{ "TOPK", topk }, .{ "GATED", @intFromBool(p.gated) }, .{ "PULL", @intFromBool(at.pull) },
+    }, 1, .{.{ &.{ d.r * topk, p.outputs }, .bfloat16 }});
+    return out[0];
+}
+
+var sum_kernel: l.Kernel = .{
+    .name = "hy41tp_expert_sum",
+    .inputs = &.{ "parts", "wts", "sh", "place" },
+    .outputs = &.{"out"},
+    .body = @embedFile("kernels/expert_sum.metal"),
+};
+
+fn passes(g: *Graph, w: *const Weights, d: Shape, x: Array, ids: Array) !Parts {
+    const lim = try g.fromSlice(f32, &.{w.limit}, &.{1});
+    const by = try plan(g, ids, d.r, d.experts);
+    const act = try product(g, w, d, .{ .x = x, .w = w.gate_up, .inputs = d.k, .outputs = d.n, .gated = true }, ids, lim, by);
+    return .{ .parts = try product(g, w, d, .{ .x = act, .w = w.down, .inputs = d.n, .outputs = d.k, .gated = false }, ids, lim, by) };
+}
+
+/// A prompt's, expert by expert. Null where one of the kit's kernels does not hold what it checks on its first use.
+fn sorted(g: *Graph, w: *const Weights, d: Shape, x: Array, ids: Array) !?Parts {
+    const moe = kit.blocks.moe;
+    const bits: u32 = @intCast(w.bits);
+    const sort = (try moe.verify_kernels.moePrefillRoutePack(g.s, try g.reshape(ids, &.{d.r * topk}), topk, d.experts)) orelse return null;
+    const place = try g.adopt(sort.inverse);
+    const by = try g.adopt(sort.sorted);
+    const row = try g.adopt(sort.lhs);
+    var bank: [3]Array = undefined;
+    for ([_]Array{ w.gate_up.w, w.gate_up.scales, w.gate_up.biases }, &bank) |a, *o| o.* = try g.reshape(a, &.{ d.experts, 2 * d.n, -1 });
+    const table = try kit.blocks.hc.hc_prefill.sigmoidTable(g.s);
+    const act = (try moe.gather_qmm_nax.sortedGateUpFused(try g.reshape(x, &.{ d.r, 1, d.k }), row, bank[0], bank[1], bank[2], by, table, @intFromFloat(w.limit), bits, l.Packed.group, false, true, g.s)) orelse return null;
+    const parts = (try moe.gather_qmm_nax.sortedGatherPrompt(try g.adopt(act), w.down.w, w.down.scales, w.down.biases, by, bits, l.Packed.group, false, true, g.s)) orelse return null;
+    return .{ .parts = try g.adopt(parts), .place = place };
+}
+
+/// This rank's part of the block's output before its norm, BF16 `[R, hidden]`; the ranks' parts add up to it. `h` BF16 `[R, hidden]`, `ids`
+/// u32 and `weights` F32 `[R, 16]` the router's picks, no expert twice in a row. Null where `refusal` names a reason.
+pub fn half(g: *Graph, w: *const Weights, h: Array, ids: Array, weights: Array) !?Array {
+    if (refusal(g.s, w, h, ids, weights) != null) return null;
+    const d = shapeOf(w, h).?;
+    const x = try w.latent.times(g, h, 8);
+    const p = if (d.r <= decode_rows) try passes(g, w, d, x, ids) else (try sorted(g, w, d, x, ids)) orelse return null;
+    const joined = try l.launch(g, &sum_kernel, &.{ p.parts, weights, try w.shared.times(g, h, 8), p.place orelse ids }, .{ .grid = .{ @divExact(d.k + d.n, 4), d.r, 1 }, .group = 32 }, &.{
+        .{ "N", d.k }, .{ "NS", d.n }, .{ "TOPK", topk }, .{ "SORTED", @intFromBool(p.place != null) },
+    }, 1, .{.{ &.{ d.r, d.k + d.n }, .bfloat16 }});
+    return try w.close.times(g, joined[0], 8);
+}

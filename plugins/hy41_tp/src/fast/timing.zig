@@ -1,0 +1,307 @@
+//! Times this folder's kernels alone, on random numbers of the release's shapes: `zig build timing -Dmlx-lib=<dir> -- [group]`.
+//! Each line runs a chain of layers with weights of their own, each layer's launch waiting for the one before, as in the model.
+
+const std = @import("std");
+const kit = @import("mlx_serve");
+const attn = @import("attn.zig");
+const experts = @import("experts.zig");
+const hc = @import("hc.zig");
+const indexer = @import("indexer.zig");
+const l = @import("launch.zig");
+
+const mlx = kit.mlx;
+const ops = kit.mlx_ops;
+const Array = l.Array;
+const Graph = l.Graph;
+
+const hidden = 3072;
+const groups = .{ .attention = attention, .router = router, .experts = routed, .streams = streams, .indexer = index };
+
+pub fn main(init: std.process.Init) !void {
+    const args = try init.minimal.args.toSlice(init.arena.allocator());
+    mlx.installErrorHandler();
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or !l.ready(mlx.gpuStream())) std.process.fatal("these kernels need a Metal GPU with matrix units", .{});
+    var known = false;
+    inline for (@typeInfo(@TypeOf(groups)).@"struct".field_names) |name| if (args.len < 2 or std.mem.eql(u8, args[1], name)) {
+        known = true;
+        std.debug.print("{s}\n", .{name});
+        try @field(groups, name)(init.io);
+    };
+    if (!known) std.process.fatal("no group {s}", .{args[1]});
+}
+
+/// Random numbers that are in memory before the clock starts.
+fn normal(g: *Graph, shape: []const c_int, dt: ops.Dtype, scale: f32) !Array {
+    const x = try g.call(mlx.mlx_random_normal, .{ shape.ptr, shape.len, dt, @as(f32, 0), scale, mlx.mlx_array{ .ctx = null } });
+    try ops.eval(x);
+    return x;
+}
+
+/// `[lead.., k]` weights of about 0.05 at `bits`.
+fn matrix(g: *Graph, lead: []const c_int, k: c_int, bits: c_int) !l.Packed {
+    var sh: [4]c_int = undefined;
+    @memcpy(sh[0..lead.len], lead);
+    const shape = sh[0 .. lead.len + 1];
+    shape[lead.len] = @divExact(k * bits, 32);
+    const w = try g.call(mlx.mlx_random_bits, .{ shape.ptr, shape.len, @as(c_int, 4), mlx.mlx_array{ .ctx = null } });
+    try ops.eval(w);
+    shape[lead.len] = @divExact(k, 64);
+    const step = 0.17 / @as(f32, @floatFromInt(@as(u32, 1) << @intCast(bits)));
+    const s = try constant(g, shape, step);
+    return .{ .w = w, .scales = s, .biases = try constant(g, shape, -0.085) };
+}
+
+fn constant(g: *Graph, shape: []const c_int, v: f32) !Array {
+    const x = try g.contiguous(try g.astype(try g.full(shape, try g.fromSlice(f32, &.{v}, &.{}), .float32), .bfloat16));
+    try ops.eval(x);
+    return x;
+}
+
+const runs = 7;
+
+/// The quickest and the middle of `runs` evaluations of what `build` returns, a layer; the first, which compiles, is not counted.
+fn time(io: std.Io, layers: usize, bytes: usize, comptime label: []const u8, args: anytype, ctx: anytype) !void {
+    var us: [runs]f64 = undefined;
+    for (0..runs + 1) |i| {
+        var g = Graph.init(std.heap.c_allocator, mlx.gpuStream());
+        defer g.deinit();
+        const out = try ctx.build(&g);
+        const clock = kit.util.io_util.Stopwatch.init(io);
+        try ops.eval(out);
+        if (i > 0) us[i - 1] = @as(f64, @floatFromInt(clock.read())) / 1e3 / @as(f64, @floatFromInt(layers));
+    }
+    std.mem.sort(f64, &us, {}, std.sort.asc(f64));
+    std.debug.print("  " ++ label ++ ": {d:.1} us a layer (middle {d:.1}), {d:.1} MB read, {d:.0} GB/s\n", args ++ .{ us[0], us[runs / 2], @as(f64, @floatFromInt(bytes)) / 1e6, @as(f64, @floatFromInt(bytes)) / 1e3 / us[0] });
+}
+
+// ── attention ──
+
+const Attention = struct {
+    const layers = 12;
+    calls: [layers]attn.Call,
+
+    /// A layer's gate is the layer before's output, which has its shape.
+    pub fn build(x: *const Attention, g: *Graph) !Array {
+        var out = x.calls[0].gate;
+        for (x.calls) |c| {
+            var call = c;
+            call.gate = out;
+            out = (try attn.attend(g, &call)) orelse return error.Declined;
+        }
+        return out;
+    }
+};
+
+fn attention(io: std.Io) !void {
+    // One Mac's heads: 32 of a window layer, 16 of an indexed one.
+    for ([_]struct { h: c_int, users: usize, per: usize, picks: c_int }{
+        .{ .h = 32, .users = 1, .per = 1, .picks = 0 },
+        .{ .h = 32, .users = 1, .per = 8, .picks = 0 },
+        .{ .h = 32, .users = 16, .per = 1, .picks = 0 },
+        .{ .h = 32, .users = 16, .per = 8, .picks = 0 },
+        .{ .h = 16, .users = 1, .per = 1, .picks = 511 },
+        .{ .h = 16, .users = 1, .per = 8, .picks = 511 },
+        .{ .h = 16, .users = 16, .per = 1, .picks = 511 },
+        .{ .h = 16, .users = 16, .per = 8, .picks = 511 },
+        .{ .h = 32, .users = 1, .per = 2048, .picks = 0 },
+        .{ .h = 16, .users = 1, .per = 2048, .picks = 511 },
+    }) |s| {
+        var g = Graph.init(std.heap.c_allocator, mlx.gpuStream());
+        defer g.deinit();
+        const n = s.users * s.per;
+        const r: c_int = @intCast(n);
+        const tokens: c_int = if (s.picks > 0) 16384 else 2560;
+        var rows: [attn.max_rows]attn.Row = undefined;
+        for (rows[0..n], 0..) |*w, i| {
+            const at: u32 = @intCast(@as(usize, @intCast(tokens)) - s.per + i % s.per);
+            w.* = if (s.picks > 0) .{ .user = @intCast(i / s.per), .first = at / 4 * 4, .count = at % 4 + 1, .cap = @intCast(tokens) } else .{ .user = @intCast(i / s.per), .first = at - 511, .count = 512, .cap = @intCast(tokens) };
+        }
+        var kv: [Attention.layers][attn.max_users]Array = undefined;
+        var x: Attention = undefined;
+        const ids = try std.heap.c_allocator.alloc(i32, n * @as(usize, @intCast(s.picks)));
+        defer std.heap.c_allocator.free(ids);
+        for (ids, 0..) |*id, i| id.* = @intCast(i % 511 * 7);
+        for (&x.calls, &kv) |*c, *k| {
+            for (k[0..s.users]) |*a| a.* = try normal(&g, &.{ tokens, attn.row_width }, .bfloat16, 1);
+            c.* = .{
+                .q = try normal(&g, &.{ r, s.h * attn.value }, .bfloat16, 1),
+                .angles = try normal(&g, &.{ r, attn.rotary }, .float32, 1),
+                .kv_b = try matrix(&g, &.{s.h * (attn.key + attn.value)}, attn.latent, 8),
+                .kv = k[0..s.users],
+                .rows = rows[0..n],
+                .picks = if (s.picks > 0) try g.fromSlice(i32, ids, &.{ r, s.picks }) else null,
+                .sinks = try normal(&g, &.{s.h}, .float32, 1),
+                .gate = try normal(&g, &.{ r, s.h * attn.value }, .bfloat16, 1),
+            };
+        }
+        const read: usize = if (s.picks > 0) attn.budget else 512;
+        const bytes = n * read * attn.row_width * 2 + @as(usize, @intCast(s.h)) * (attn.key + attn.value) * (attn.latent + 32);
+        try time(io, Attention.layers, bytes, "{d} users x {d} rows, {d} heads, {d} tokens a row", .{ s.users, s.per, s.h, read }, &x);
+    }
+}
+
+// ── experts ──
+
+const Experts = struct {
+    const layers = 12;
+    w: experts.Weights,
+    h: Array,
+    ids: [layers]Array,
+    weights: Array,
+
+    /// A layer's input is the layer before's output.
+    pub fn build(x: *const Experts, g: *Graph) !Array {
+        var h = x.h;
+        for (x.ids) |ids| h = (try experts.half(g, &x.w, h, ids, x.weights)) orelse return error.Declined;
+        return h;
+    }
+};
+
+/// The picks of users with `per` rows each, a fifth of a later row's taken over from the user's first, and how many experts they name.
+fn picks(random: std.Random, ids: [][experts.topk]u32, per: usize) usize {
+    var named: std.StaticBitSet(512) = .empty;
+    for (ids, 0..) |*row, r| for (row, 0..) |*id, j| {
+        id.* = if (r % per > 0 and random.float(f32) < 0.2) ids[r - r % per][j] else random.uintLessThan(u32, 512);
+        while (std.mem.indexOfScalar(u32, row[0..j], id.*) != null) id.* = random.uintLessThan(u32, 512);
+        named.set(id.*);
+    };
+    return named.count();
+}
+
+fn routed(io: std.Io) !void {
+    const k = 1536;
+    const n = 768;
+    var prng = std.Random.DefaultPrng.init(1);
+    for ([_]c_int{ 4, 5, 6, 8 }) |bits| {
+        var g = Graph.init(std.heap.c_allocator, mlx.gpuStream());
+        defer g.deinit();
+        var x: Experts = undefined;
+        x.w = .{
+            .latent = try matrix(&g, &.{k}, hidden, 8),
+            .shared = try matrix(&g, &.{2 * n}, hidden, 8),
+            .close = try matrix(&g, &.{hidden}, k + n, 8),
+            .gate_up = try matrix(&g, &.{ 512, 2, n }, k, bits),
+            .down = try matrix(&g, &.{ 512, k }, n, bits),
+            .bits = bits,
+            .limit = 10,
+        };
+        for ([_][2]usize{ .{ 1, 1 }, .{ 1, 8 }, .{ 16, 1 }, .{ 16, 8 }, .{ 1, 2048 } }) |s| {
+            const rows = s[0] * s[1];
+            if (rows > experts.decode_rows and (bits == 5 or bits == 6)) continue;
+            const r: c_int = @intCast(rows);
+            x.h = try normal(&g, &.{ r, hidden }, .bfloat16, 1);
+            x.weights = try normal(&g, &.{ r, experts.topk }, .float32, 0.2);
+            var named: usize = 0;
+            for (&x.ids) |*a| {
+                var ids: [experts.max_rows][experts.topk]u32 = undefined;
+                named += picks(prng.random(), ids[0..rows], s[1]);
+                a.* = try g.fromSlice(u32, @as([*]const u32, @ptrCast(&ids))[0 .. rows * experts.topk], &.{ r, experts.topk });
+            }
+            const expert = 3 * n * k * (@as(usize, @intCast(bits)) * 8 + 4) / 64;
+            const dense = hidden * (k + 2 * n + k + n) * 68 / 64;
+            try time(io, Experts.layers, named * expert / Experts.layers + dense, "{d} bits, {d} users x {d} rows, {d} experts read", .{ bits, s[0], s[1], named / Experts.layers }, &x);
+        }
+    }
+}
+
+// ── router ──
+
+const Router = struct {
+    const layers = 41;
+    x: Array,
+    bias: Array,
+    weights: [layers]Array,
+
+    /// The product as the plain forward makes it, in F32, then the pick; a layer's input waits for the picks before it.
+    pub fn build(r: *const Router, g: *Graph) !Array {
+        var x = r.x;
+        for (&r.weights) |w| {
+            const to = (try experts.route(g, try g.matmul(x, w), r.bias, 3.998)) orelse return error.Declined;
+            x = try g.add(r.x, try g.sliceAxis(to.weights, 1, 0, 1));
+        }
+        return x;
+    }
+};
+
+fn router(io: std.Io) !void {
+    var g = Graph.init(std.heap.c_allocator, mlx.gpuStream());
+    defer g.deinit();
+    var x: Router = .{ .x = undefined, .bias = try normal(&g, &.{512}, .float32, 0.05), .weights = undefined };
+    for (&x.weights) |*w| w.* = try normal(&g, &.{ hidden, 512 }, .float32, 0.02);
+    for ([_]c_int{ 1, 8, 16, 128, 2048 }) |rows| {
+        x.x = try normal(&g, &.{ rows, hidden }, .float32, 1);
+        try time(io, Router.layers, hidden * 512 * 4, "{d} rows", .{rows}, &x);
+    }
+}
+
+// ── hyper-connections ──
+
+const Sites = struct {
+    const count = 84;
+    x: hc.Streams,
+    sites: [count]hc.Site,
+
+    /// Each sublayer hands its input back as its output.
+    pub fn build(s: *const Sites, g: *Graph) !Array {
+        var x = s.x;
+        for (&s.sites) |*site| {
+            const in = (try hc.enter(g, x, site, .{ .norm = 1e-5, .hc = 1e-3, .magnitude = 1 })) orelse return error.Declined;
+            x = .{ .h = in.h, .gates = in.gates, .y = in.x, .norm = site.norm };
+        }
+        return x.y;
+    }
+};
+
+fn streams(io: std.Io) !void {
+    const d = 3072;
+    var g = Graph.init(std.heap.c_allocator, mlx.gpuStream());
+    defer g.deinit();
+    var s: Sites = undefined;
+    for (&s.sites) |*site| site.* = .{ .mixes = try normal(&g, &.{ 8, 4 * d }, .float32, 0.02), .scale = try normal(&g, &.{2}, .float32, 1), .base = try normal(&g, &.{8}, .float32, 1), .norm = try normal(&g, &.{d}, .float32, 1) };
+    for ([_]c_int{ 1, 2, 8, 16, 17, 32, 64, 128, 2048 }) |r| {
+        const rows: usize = @intCast(r);
+        s.x = .{ .h = try normal(&g, &.{ r, 4, d }, .float32, 1), .gates = try normal(&g, &.{ r, 8 }, .float32, 1), .y = try normal(&g, &.{ r, d }, .bfloat16, 1), .norm = try normal(&g, &.{d}, .float32, 1) };
+        // A row's own numbers: its streams read, written and read again.
+        const weights: usize = 8 * 4 * d * 4 * (if (r > hc.row_limit) (rows + 7) / 8 else rows);
+        try time(io, Sites.count, weights + rows * 3 * 4 * d * 4, "{d} rows", .{r}, &s);
+    }
+}
+
+// ── indexer ──
+
+const Index = struct {
+    const layers = 12;
+    q: Array,
+    share: Array,
+    angles: Array,
+    caches: [layers][attn.max_users]Array,
+    users: usize,
+    tokens: []const indexer.Token,
+
+    /// A layer waits for the one before by its angles, made from that one's picks in one more small launch.
+    pub fn build(x: *const Index, g: *Graph) !Array {
+        var angles = x.angles;
+        for (&x.caches) |*c| {
+            const picked = (try indexer.picks(g, x.q, x.share, c[0..x.users], x.tokens, angles)) orelse return error.Declined;
+            angles = try g.astype(try g.sliceAxis(picked, 1, 0, attn.rotary), .float32);
+        }
+        return angles;
+    }
+};
+
+fn index(io: std.Io) !void {
+    for ([_][3]usize{ .{ 1, 1, 20_000 }, .{ 1, 8, 20_000 }, .{ 16, 1, 20_000 }, .{ 16, 8, 20_000 }, .{ 1, 1, 100_000 }, .{ 1, 8, 100_000 }, .{ 1, 1, 1_000_000 }, .{ 1, 2048, 32_000 }, .{ 1, 2048, 128_000 } }) |s| {
+        var g = Graph.init(std.heap.c_allocator, mlx.gpuStream());
+        defer g.deinit();
+        const n = s[0] * s[1];
+        const r: c_int = @intCast(n);
+        var tokens: [attn.max_rows]indexer.Token = undefined;
+        for (tokens[0..n], 0..) |*k, i| k.* = .{ .user = @intCast(i / s[1]), .at = @intCast(s[2] - s[1] + i % s[1]) };
+        var x: Index = .{ .q = try normal(&g, &.{ r, indexer.heads * indexer.dim }, .bfloat16, 1), .share = try normal(&g, &.{ r, indexer.heads }, .bfloat16, 1), .angles = try normal(&g, &.{ r, attn.rotary }, .float32, 1), .caches = undefined, .users = s[0], .tokens = tokens[0..n] };
+        for (&x.caches) |*c| for (c[0..s[0]]) |*a| {
+            a.* = try normal(&g, &.{ @intCast(s[2]), indexer.dim }, .bfloat16, 1);
+        };
+        // Of each user's rows, every fourth.
+        try time(io, Index.layers, s[0] * s[2] / 4 * indexer.dim * 2, "{d} users x {d} rows, {d} tokens", .{ s[0], s[1], s[2] }, &x);
+    }
+}
