@@ -351,6 +351,37 @@ fn restored(m: *Model, truth: []const u32) !void {
     try testing.expectEqual(0, m.drafter.?.slots.items.len);
 }
 
+/// Plain steps cost the head nothing more once a request has never asked for a round, and leave one that has its history.
+fn quiet(m: *Model) !void {
+    var truth: [48]u32 = undefined;
+    try plain(m, prompts[1], &truth);
+    for ([_]bool{ false, true }) |drafted| {
+        const r = try Request.open(m, 1);
+        defer r.close();
+        try testing.expectEqual(truth[0], try r.run(prompts[1], .prefill));
+        var at: usize = 0;
+        var got: [1]abi.Round = undefined;
+        if (drafted) {
+            try round(&.{r}, &.{truth[0]}, &.{.{}}, &got);
+            at = got[0].n;
+        }
+        for (0..36) |_| {
+            try testing.expectEqual(truth[at + 1], try r.run(&.{truth[at]}, .decode));
+            at += 1;
+        }
+        const s = m.drafter.?.slots.items[0];
+        try testing.expectEqual(drafted, s.cache.len > 0);
+        try testing.expectEqual(drafted, s.last != null);
+        for (0..2) |turn| {
+            try round(&.{r}, &.{truth[at]}, &.{.{}}, &got);
+            try testing.expectEqual(@as(u32, if (drafted or turn > 0) 4 else 1), got[0].rows);
+            try testing.expectEqualSlices(u32, truth[at..][0..got[0].n], got[0].tokens[0..got[0].n]);
+            at += got[0].n;
+            try testing.expectEqual(truth[at], got[0].next_token);
+        }
+    }
+}
+
 fn everything(m: *Model, truths: []const [LONG]u32, tol: f32) !void {
     var again: [LONG]u32 = undefined;
     try plain(m, prompts[0], &again);
@@ -359,6 +390,7 @@ fn everything(m: *Model, truths: []const [LONG]u32, tol: f32) !void {
     try byGroups(m, truths);
     try sameHistory(m, &truths[0], tol);
     try restored(m, &truths[0]);
+    try quiet(m);
 }
 
 // `MockGroup` joins the last axis, the ABI the first.

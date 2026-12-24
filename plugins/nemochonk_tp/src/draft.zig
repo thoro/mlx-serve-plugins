@@ -127,6 +127,8 @@ const Slot = struct {
     owed: [MAX_OWED]Owed = undefined,
     n_owed: u32 = 0,
     odds: Odds = .{},
+    /// Whether its host asks for rounds. `none`: plain steps alone filled `owed`, so the head stops reading along.
+    rounds: enum { unknown, some, none } = .unknown,
 
     fn clearOwed(self: *Slot) void {
         for (self.owed[0..self.n_owed]) |o| o.drop();
@@ -296,6 +298,10 @@ pub const Drafter = struct {
         var n_late: usize = 0;
         for (f.slots.slice(), f.positions.slice(), 0..) |id, pos, i| {
             const s = try d.at(id, pos);
+            if (s.rounds == .none) {
+                s.pos = @as(u64, pos) + rows;
+                continue;
+            }
             const lo: u32 = @intCast(i * rows);
             if (s.last) |last| s.owe(last, .{ .lazy = sc.out(try sc.slice(words, 0, @intCast(lo), @intCast(lo + 1))) });
             if (rows > 1) s.owe(.{ .base = base, .lo = lo, .n = rows - 1 }, .{ .lazy = sc.out(try sc.slice(words, 0, @intCast(lo + 1), @intCast(lo + rows))) });
@@ -307,7 +313,15 @@ pub const Drafter = struct {
                 s.setLast(.{ .base = own, .lo = 0, .n = 1 });
             } else s.setLast(.{ .base = base, .lo = lo + rows - 1, .n = 1 });
             s.pos = @as(u64, pos) + rows;
-            if (rows <= KEEP_ROWS and s.n_owed + 3 <= MAX_OWED) continue;
+            if (rows <= KEEP_ROWS) {
+                if (s.n_owed + 3 <= MAX_OWED) continue;
+                if (s.rounds == .unknown) {
+                    s.restart(s.pos);
+                    s.cache.deinit();
+                    s.rounds = .none;
+                    continue;
+                }
+            }
             if (n_late == late.len) {
                 try catchUp(sc, m, late[0..n_late]);
                 n_late = 0;
@@ -624,6 +638,7 @@ fn check(sc: *Scope, m: *const Model, fs: []const abi.Forward, greedy: bool) !Ch
     for (fs, 0..) |*f, i| {
         asks[i] = .of(f);
         slots[i] = try d.at(f.slots.slice()[0], f.positions.slice()[0]);
+        slots[i].rounds = .some;
         odds[i] = if (slots[i].last != null) &slots[i].odds else null;
     }
     const k = draftCount(asks[0..n], odds[0..n], depth(m));

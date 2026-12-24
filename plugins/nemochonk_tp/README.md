@@ -15,7 +15,8 @@ enough). Every other NemoChonk pack stays with the server's own plugin. A marked
 - Live requests decode together, up to 16 in one step.
 - Requests draft together with the pack's MTP head, sampled ones too. The trunk checks every draft, so a greedy reply is
   the reply plain steps give, up to the rounding of a shared step. The number of drafts follows the measured cost of a
-  round and how often this request's drafts held.
+  round and how often this request's drafts held. A request that starts with some 30 plain steps
+  and no draft round costs the head nothing from then on; if it drafts later, the head starts empty.
 - Copies the host finds in the prompt are checked in the same round as the drafts.
 - Prompts run in passes of up to 4,096 rows. `--prefill-chunk` sets another width.
 - The host's prompt cache. The head starts with an empty history after a restored prompt.
