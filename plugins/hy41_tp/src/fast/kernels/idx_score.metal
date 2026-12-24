@@ -58,7 +58,11 @@ for (int g0 = int(threadgroup_position_in_grid.y) * 32; g0 < most; g0 += int(thr
   for (int t = 0; t < 4; ++t) key[t] = kv + (size_t(metal::min(g0 + 8 * t + fm, most - 1)) * GROUP + GROUP - 1) * DIM + fn;
   for (short e = 0; e < 16; ++e) {
     c0[e] = 0.0f;
-    if constexpr (ROWS > 1) c1[e] = c2[e] = c3[e] = 0.0f;
+    if constexpr (ROWS > 1) {
+      c1[e] = 0.0f;
+      c2[e] = 0.0f;
+      c3[e] = 0.0f;
+    }
   }
   for (int s = 0; s < STEPS; ++s) {
     for (short t = 0; t < 4; ++t)

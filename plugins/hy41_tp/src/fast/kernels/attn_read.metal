@@ -58,7 +58,11 @@ auto o3 = pv_op.template get_destination_cooperative_tensor<
     metal::remove_addrspace_t<decltype(pa)>, metal::remove_addrspace_t<decltype(vb)>, float>();
 for (short e = 0; e < 16; ++e) {
   o0[e] = 0.0f;
-  if constexpr (NPQ > 1) o1[e] = o2[e] = o3[e] = 0.0f;
+  if constexpr (NPQ > 1) {
+    o1[e] = 0.0f;
+    o2[e] = 0.0f;
+    o3[e] = 0.0f;
+  }
 }
 
 const device bfloat* qr0 = q + (size_t(qi) * H + head0 + fm) * WIDE + fn;

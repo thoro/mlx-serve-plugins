@@ -35,9 +35,9 @@ for (int t = 0; t < GROUP; ++t) {
   v[t] = 0.0f;
   w[t] = place[t * DIM + tid];
   for (int k = 0; k < DIM; k += 4) {
-    const float4 y = *(const threadgroup packed_float4*)(keys + t * DIM + k);
-    v[t] += dot(*(const device packed_float4*)(value + tid * DIM + k), y);
-    w[t] += dot(*(const device packed_float4*)(gate + tid * DIM + k), y);
+    const float4 y = float4(*(const threadgroup packed_float4*)(keys + t * DIM + k));
+    v[t] += dot(float4(*(const device packed_float4*)(value + tid * DIM + k)), y);
+    w[t] += dot(float4(*(const device packed_float4*)(gate + tid * DIM + k)), y);
   }
   top = metal::max(top, w[t]);
 }
