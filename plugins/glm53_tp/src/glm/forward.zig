@@ -144,7 +144,10 @@ fn left(m: *const trunk.Model, li: usize) []const abi.StateSlot {
 
 /// Takes the states back to the first `keep[i]` of the `counts[i]` rows the last `Step.verify` call read of slot i.
 pub fn rewind(m: *const trunk.Model, sl: Slots, counts: []const c_int, keep: []const c_int) !void {
-    const several = sl.len() > 1;
+    var all: c_int = 0;
+    for (counts) |rows| all += rows;
+    // A slice holds the states after every row of the call until the next one: too many of a wide call.
+    const copy = all > ranks.few_rows;
     var g = Graph.init(std.heap.c_allocator, m.s);
     defer g.deinit();
     var copies: std.ArrayList(Array) = .empty;
@@ -156,11 +159,10 @@ pub fn rewind(m: *const trunk.Model, sl: Slots, counts: []const c_int, keep: []c
             const window = try g.sliceAxis(sl.state(i, li, .conv_input), 1, end, end + mlx.getShape(sl.state(i, li, .conv))[1]);
             try sl.setState(i, li, .conv, window);
         }
-        if (lw.mixer == .kda and (several or end < rows)) {
+        if (lw.mixer == .kda and (copy or end < rows)) {
             const now = mlx.getShape(sl.state(i, li, .ssm));
             var state = try g.reshape(try g.sliceAxis(sl.state(i, li, .state_seq), 0, end - 1, end), now);
-            if (several) {
-                // A slice would hold the states after every row of the group until its next round.
+            if (copy) {
                 state = try g.adopt(try kit.mlx_array.materializedOwnedCopy(g.s, state));
                 try copies.append(std.heap.c_allocator, state);
             }
@@ -168,7 +170,7 @@ pub fn rewind(m: *const trunk.Model, sl: Slots, counts: []const c_int, keep: []c
         }
         for ([_]abi.StateSlot{ .conv_input, .state_seq }) |which| try sl.setState(i, li, which, .{});
     };
-    if (several) try kit.mlx_ops.asyncMany(copies.items);
+    if (copy) try kit.mlx_ops.asyncMany(copies.items);
 }
 
 /// What the layers from `from` to `end` left: the spans' streams and those layers' recurrent states.
