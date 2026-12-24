@@ -35,15 +35,17 @@ experts, layer capture. There are no settings.
 - **Prompt cache.** A rank's state lives in the host's caches: a latent and an index row a token in the sparse
   attention layers, a recurrent state in the others. The host keeps both on each rank and restores them on the next
   turn. The draft layer's rows and the trunk's last output live there too, so a restored prompt drafts at once.
-- **Several requests.** A token for each of up to 16 requests runs as the rows of one forward, with the launches and
-  the sums of a drafted block. The attention and the recurrent state stay each request's own, and a request gets the
-  bits it has alone. Up to 16 requests draft together: the draft layer guesses for all of them at once, and their blocks,
-  each of its own length, run as one forward of up to 64 rows. Guesses and copies compete for the rows: the plugin adds
-  those likeliest to stay, by what each request's rounds have kept, while they give more tokens a millisecond. A round
-  of up to 16 rows keeps every request's bits, and up to three requests never get a wider one. A wider round runs on a
-  prompt's kernels and sums, which round differently: where two tokens are nearly equal, a reply can take the other one
-  and go on from there. On 16 texts of 32 rows each, 13 of the 512 rows (2.5 %) had another first choice in such a round
-  than alone, and 10 when they were read as a prompt.
+- **Several requests.** A token for each of up to 16 requests runs as the rows of one forward, with the launches and the
+  sums of a drafted block. The attention and the recurrent state stay each request's own, and a request gets the bits it
+  has alone. Up to 16 requests draft together: the draft layer guesses for all of them at once, and their blocks, each
+  of its own length, run as one forward of up to 64 rows. Guesses and copies compete for the rows: the plugin adds those
+  likeliest to stay, by what each request's rounds have kept, while they give more tokens a millisecond. Four requests
+  or more draft only where that beats their plain round by 15 %, and otherwise try one guess each every 31 rounds. A
+  round of up to 16 rows keeps every request's bits, and up to three requests never get a wider one. A wider round runs
+  on a prompt's kernels and sums, which round differently: where two tokens are nearly equal, a reply can take the other
+  one and go on from there. On 16 texts of 32 rows each, 13 of the 512 rows (2.5 %) had another first choice in such a
+  round than alone, and 10 when they were read as a prompt. Over a whole reply that adds up: of 16 greedy replies of 300
+  tokens, given at once, 12 code edits and no prose stayed the reply given alone.
 
 ## What it needs
 

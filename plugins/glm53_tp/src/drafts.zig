@@ -385,11 +385,12 @@ pub fn verify(r: *const Rank, book: *budget.Book, fs: []const abi.Forward, outs:
     var all: [max_group]Lane = undefined;
     var offers: [max_group]budget.Offer = undefined;
     const lanes = all[0..fs.len];
+    const round = book.next(fs.len);
     for (lanes, offers[0..fs.len], fs) |*l, *offer, *f| {
         try l.init(r, &g, f);
         const record = book.of(f.slots.slice()[0]);
         l.record = record;
-        offer.* = record.offer(l.kind, l.drafts, f.draft_temperature > 0);
+        offer.* = record.offer(l.kind, l.drafts, f.draft_temperature > 0, round);
     }
     // The host has weighed the drafts of a request alone.
     if (lanes.len > 1) {
