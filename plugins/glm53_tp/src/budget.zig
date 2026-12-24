@@ -15,7 +15,8 @@ const exact_rows = rounds.MAX_ROWS;
 /// Groups of up to this many keep to `exact_rows`.
 const exact_requests = 3;
 
-/// A round's time by its rows, in ms. Only the ratios matter.
+/// A round's time by its rows, in ms, on two M5 Ultra over Thunderbolt. One rank's part is measured, the link's is an
+/// estimate. Only the ratios matter.
 const Cost = struct {
     fixed: f32,
     row: f32,

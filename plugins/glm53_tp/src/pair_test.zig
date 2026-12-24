@@ -60,6 +60,8 @@ const Job = union(enum) {
     draft: Ask,
     /// A new request's prompt, for a slot beside the rank's own.
     join: struct { usize, A },
+    /// The rest of a prompt that `join` began.
+    more: struct { usize, A },
     /// A token for the rank's own slot and each of the next.
     together: []const u32,
     /// A round for each of these slots, verified and finished as one group.
@@ -104,6 +106,8 @@ const Rank = struct {
     /// The host's id of the request in each slot.
     requests: [1 + neighbours]u32 = undefined,
     last_request: u32 = 1 + neighbours,
+    /// What a group's rounds cost by this rank's own clock.
+    clock: []const f32 = &.{},
 
     fn open(dir: []const u8, pd: *const abi.PackDir, d: abi.DistOps, s: mlx.mlx_stream) !Rank {
         var t: driver.Trunk = .{ .table = &root.table, .s = s, .kv_step = false };
@@ -188,6 +192,7 @@ const Rank = struct {
                 try empty(&r.others[x[0]]);
                 break :blk .{ .logits = try r.stepOn(&r.others[x[0]], x[1]) };
             },
+            .more => |x| .{ .logits = try r.stepOn(&r.others[x[0]], x[1]) },
             .together => |tokens| .{ .logits = try r.together(tokens) },
             .group => |asks| r.group(asks),
         };
@@ -235,6 +240,7 @@ const Rank = struct {
             at[i] = .{@intCast(cache.pos)};
             handles[i] = .{cache.slot.handle()};
             fs[i] = ask.forward((&ask.t1)[0..1], requests[i..][0..1], &at[i], &handles[i]);
+            if (r.clock.len > 0) fs[i].round_ms = .of(r.clock);
         }
         if (!hooks.verify_group.?(m, &fs, &outs, @intCast(n)).isOk()) return error.DraftFailed;
         var g = kit.mlx_ops.Graph.init(testing.allocator, r.trunk.s);
@@ -1062,10 +1068,101 @@ test "glm53_tp: sixteen requests read their blocks in one forward, each row as n
             try text.appendSlice(a, block[0 .. 1 + round.accepted]);
         }
     }
-try apart[0].expectNear(apart[1], got[0].len / fixture.vocab);
+    try apart[0].expectNear(apart[1], got[0].len / fixture.vocab);
 }
 
-test "glm53_tp: requests that draft together say what each says alone, while others end, join or are cancelled" {
+/// Adds how far the trunk's state in `got` lies from the one in `want`, after the same tokens, an array at a time.
+fn addState(d: *Distance, got: *const driver.Cache, want: *const driver.Cache, s: mlx.mlx_stream) !void {
+    try testing.expectEqual(want.pos, got.pos);
+    var g = kit.mlx_ops.Graph.init(testing.allocator, s);
+    defer g.deinit();
+    for (got.entries, want.entries, got.kv.entries, want.kv.entries, 0..) |x, y, kv_x, kv_y, li| {
+        const sparse = li % 4 == 3;
+        // A sparse attention layer's other entry is the draft layer's (`Pairs`).
+        const pairs = if (sparse) [_][2]A{ .{ x.conv_state, y.conv_state }, .{ kv_x.keys, kv_y.keys }, .{ kv_x.values, kv_y.values } } else [_][2]A{ .{ x.conv_state, y.conv_state }, .{ x.ssm_state, y.ssm_state }, .{ .{}, .{} } };
+        for (pairs, 0..) |both, k| {
+            if (both[0].ctx == null) continue;
+            var f: [2]A = undefined;
+            for (&f, both) |*o, v| o.* = try g.astype(if (sparse and k > 0) try g.sliceAxis(v, 2, 0, @intCast(got.pos)) else v, .float32);
+            try testing.expectEqualSlices(c_int, mlx.getShape(f[1]), mlx.getShape(f[0]));
+            const e = try g.sub(f[0], f[1]);
+            var sums: [2]f64 = undefined;
+            for (&sums, [_]A{ e, f[1] }) |*sum, v| {
+                const flat = try g.reshape(v, &.{-1});
+                const y2 = try g.sum(try g.mul(flat, flat), 0, false);
+                try mlx.check(mlx.mlx_array_eval(y2));
+                sum.* = (mlx.mlx_array_data_float32(y2) orelse return error.NoData)[0];
+            }
+            d.row = @max(d.row, sums[0] / sums[1]);
+            d.off += sums[0];
+            d.size += sums[1];
+        }
+    }
+}
+
+test "glm53_tp: a reply that moves between rounds of few rows and of many has the state its tokens leave on one path" {
+    if (skipsHere()) return error.SkipZigTest;
+    var t: Setup = undefined;
+    try t.open();
+    defer t.close();
+    const pair = &t.pair;
+    const a = t.arena.allocator();
+    var guests: [4]Guest = undefined;
+    for (&guests, 0..) |*x, i| {
+        x.* = try .of(a, i);
+        const prompt = call(@ptrCast(x.prompt));
+        defer _ = mlx.mlx_array_free(prompt);
+        (try pair.do(.{ .join = .{ i, prompt } })).deinit();
+    }
+    var rounds: [5][2]abi.Round = undefined;
+    for (&rounds, 0..) |*said_rounds, turn| {
+        // The last two requests take part in every other round.
+        const n: usize = if (turn % 2 == 0) 4 else 2;
+        var asks: [4]Ask = undefined;
+        for (asks[0..n], 0..) |*ask, i| {
+            const copy = try a.alloc(u32, 7);
+            for (copy, 1..) |*id, k| id.* = Guest.token(i, turn, k);
+            ask.* = .{ .slot = 1 + i, .t1 = Guest.token(i, turn, 0), .cap = 7, .copy = copy, .keep = @intCast(6 + turn % 2) };
+        }
+        const said = try pair.do(.{ .group = asks[0..n] });
+        defer said.deinit();
+        var rows: u32 = 0;
+        for (said.rounds[0..n]) |x| rows += x.rows;
+        try testing.expectEqual(n == 4, rows > few_rows);
+        said_rounds.* = said.rounds[0..2].*;
+    }
+    var apart: [2]Distance = @splat(.{});
+    for (0..2) |i| {
+        var text: std.ArrayList(u32) = .empty;
+        try text.appendSlice(a, @ptrCast(guests[i].prompt));
+        for (&pair.ranks) |*r| try r.clear();
+        const prompt = call(text.items);
+        defer _ = mlx.mlx_array_free(prompt);
+        _ = mlx.mlx_array_free(try pair.step(prompt));
+        for (&rounds) |*said_rounds| {
+            const round = &said_rounds[i];
+            const block = round.tokens[0..round.n];
+            (try pair.do(.{ .draft = .{ .t1 = block[0], .cap = round.n - 1, .copy = block[1..], .keep = round.accepted } })).deinit();
+            try text.appendSlice(a, block[0 .. 1 + round.accepted]);
+        }
+        // The same tokens as one prompt.
+        const whole = call(text.items);
+        defer _ = mlx.mlx_array_free(whole);
+        (try pair.do(.{ .join = .{ 8, whole } })).deinit();
+        for (&pair.ranks) |*r| {
+            try addState(&apart[0], &r.others[i], &r.cache, t.s);
+            try addState(&apart[1], &r.others[8], &r.cache, t.s);
+            if (i == 0) {
+                const want: Pairs = try .of(&r.cache);
+                const got: Pairs = try .of(&r.others[i]);
+                try got.expectNear(&want);
+            }
+        }
+    }
+    try apart[0].expectNear(apart[1], rounds.len);
+}
+
+test "glm53_tp: requests that draft together say what each says alone, while others end, join, are cancelled or have their prompt read" {
     if (skipsHere()) return error.SkipZigTest;
     var t: Setup = undefined;
     try t.open();
@@ -1078,8 +1175,12 @@ test "glm53_tp: requests that draft together say what each says alone, while oth
         _ = mlx.mlx_array_free(p);
     };
     const plain = try a.alloc(Plain, prompts.len);
-    for (plain, prompts) |*p, prompt| {
+    // The last one's prompt comes in two passes.
+    const first_pass = idsOf(try a.alloc(i32, 600), 13);
+    defer _ = mlx.mlx_array_free(first_pass);
+    for (plain, prompts, 0..) |*p, prompt, i| {
         for (&pair.ranks) |*r| try r.clear();
+        if (i == 5) _ = mlx.mlx_array_free(try pair.step(first_pass));
         p.* = try Plain.read(pair, prompt);
     }
     for (&pair.ranks) |*r| try r.clear();
@@ -1110,7 +1211,11 @@ test "glm53_tp: requests that draft together say what each says alone, while oth
             try testing.expectEqual(p.tokens[at[ask.slot]], if (ask.keep == null) round.next_token else p.tokens[at[ask.slot]]);
         }
         if (turn == 3) {
-            (try pair.do(.{ .join = .{ 1, prompts[5] } })).deinit();
+            (try pair.do(.{ .join = .{ 1, first_pass } })).deinit();
+            text[2] = null;
+        }
+        if (turn == 4) {
+            (try pair.do(.{ .more = .{ 1, prompts[5] } })).deinit();
             text[2] = 5;
             at[2] = 0;
         }
@@ -1118,12 +1223,14 @@ test "glm53_tp: requests that draft together say what each says alone, while oth
     }
 }
 
-test "glm53_tp: a group reads fewer guesses for the request whose guesses do not stay" {
+test "glm53_tp: a group reads fewer guesses for the request whose guesses do not stay, whatever each rank's clock says" {
     if (skipsHere()) return error.SkipZigTest;
     var t: Setup = undefined;
     try t.open();
     defer t.close();
     const pair = &t.pair;
+    pair.ranks[0].clock = &.{ 20, 25, 30, 34 };
+    pair.ranks[1].clock = &.{ 20, 200, 400, 800 };
     var buf: [21]i32 = undefined;
     for (0..4) |i| {
         const prompt = idsOf(&buf, 31 * i);
