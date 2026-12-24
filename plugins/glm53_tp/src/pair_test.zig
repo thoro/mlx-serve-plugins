@@ -386,8 +386,8 @@ const Distance = struct {
 
 /// How far a split forward may lie from the whole one. The kernel contract bounds one projection's sum
 /// (`src/fp8/split_test.zig` holds a split one to it) and says nothing past the next norm or the next E4M3 rounding of
-/// the activations, so these are the fixture's own. A row lost or out of place is wrong by about its own size. Halves
-/// read for the wrong ranks pass the first in an early layer; in a late one they may not.
+/// the activations, so these are the fixture's own. A row lost or out of place is wrong by about its own size. A late
+/// layer's halves read for the wrong ranks may stay below both: the load test holds each rank to its own.
 const call_bound = 1.0 / 16.0;
 const row_bound = 1.0 / 2.0;
 /// The same for a row the draft layer keeps, over prompts of a few rows.

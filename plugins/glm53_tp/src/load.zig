@@ -263,8 +263,67 @@ pub fn splits(c: *const Config, ranks: u32) bool {
 const testing = std.testing;
 const fixture = @import("fixture.zig");
 const config = @import("../config.zig");
+const Graph = kit.mlx_ops.Graph;
 
-test "glm53_tp: each rank holds its half of the tiny pack" {
+/// An expert bank as `[E, n, k]`, whichever way this machine's prompts want it laid out.
+fn plainBank(g: *Graph, bank: Array) !Array {
+    const sh = mlx.getShape(bank);
+    if (sh.len != 5) return bank;
+    return g.reshape(try g.transpose(bank, &.{ 0, 1, 3, 2, 4 }), &.{ sh[0], sh[1] * sh[3], sh[2] * sh[4] });
+}
+
+/// The rank's part of the pack's tensor `name`, taken back out of the form the trunk binds.
+fn partOf(g: *Graph, a: std.mem.Allocator, w: *const Weights, name: []const u8) !Array {
+    const routed = ".mlp.experts";
+    if (std.mem.indexOf(u8, name, routed ++ ".")) |at| {
+        const rest = name[at + routed.len + 1 ..];
+        const dot = std.mem.indexOfScalar(u8, rest, '.').?;
+        const e = try std.fmt.parseInt(c_int, rest[0..dot], 10);
+        const held_bank = w.get(try std.mem.concat(a, u8, &.{ name[0 .. at + routed.len], rest[dot..] })) orelse return error.MissingWeight;
+        const bank = try plainBank(g, held_bank);
+        const sh = mlx.getShape(bank);
+        return g.reshape(try g.sliceAxis(bank, 0, e, e + 1), &.{ sh[1], sh[2] });
+    }
+    const tail = ".kv_b_proj.weight";
+    if (std.mem.endsWith(u8, name, tail)) {
+        const base = name[0 .. name.len - tail.len];
+        const key = w.get(try std.mem.concat(a, u8, &.{ base, ".embed_q.weight" })) orelse return error.MissingWeight;
+        const val = w.get(try std.mem.concat(a, u8, &.{ base, ".unembed_out.weight" })) orelse return error.MissingWeight;
+        const both = try g.concat(&.{ try g.transpose(key, &.{ 0, 2, 1 }), val }, 1);
+        return g.reshape(both, &.{ -1, mlx.getShape(both)[2] });
+    }
+    return w.get(name) orelse error.MissingWeight;
+}
+
+/// Holds what the ranks loaded, joined where they share a tensor, to the bytes of the pack's `file`.
+fn expectWhole(a: std.mem.Allocator, file: []const u8, ranks: *const [2]Weights, s: mlx.mlx_stream) !void {
+    const start = 8 + std.mem.readInt(u64, file[0..8], .little);
+    const doc = try std.json.parseFromSliceLeaky(std.json.Value, a, file[8..start], .{});
+    var it = doc.object.iterator();
+    while (it.next()) |kv| {
+        const name = kv.key_ptr.*;
+        // The vision tower and the layer past the draft layer stay unread.
+        if (std.mem.eql(u8, name, "__metadata__") or std.mem.startsWith(u8, name, "model.visual.") or std.mem.indexOf(u8, name, ".layers.17.") != null) continue;
+        errdefer std.debug.print("not the pack's: {s}\n", .{name});
+        const at = (try field(kv.value_ptr.*, "data_offsets")).array.items;
+        const want = file[start + @as(usize, @intCast(at[0].integer)) .. start + @as(usize, @intCast(at[1].integer))];
+        const shape = (try field(kv.value_ptr.*, "shape")).array.items;
+        var g = Graph.init(testing.allocator, s);
+        defer g.deinit();
+        const parts = [2]Array{ try partOf(&g, a, &ranks[0], name), try partOf(&g, a, &ranks[1], name) };
+        const whole = if (axisOf(name)) |axis| &[_]Array{try g.concat(&parts, @intCast(axis.of(shape.len)))} else &parts;
+        for (whole) |part| {
+            const got = try g.contiguous(part);
+            try mlx.check(mlx.mlx_array_eval(got));
+            try testing.expectEqual(shape.len, mlx.getShape(got).len);
+            for (shape, mlx.getShape(got)) |n, m| try testing.expectEqual(n.integer, m);
+            const bytes = mlx.mlx_array_size(got) * mlx.mlx_array_itemsize(got);
+            try testing.expectEqualSlices(u8, want, (mlx.mlx_array_data_uint8(got) orelse return error.NoData)[0..bytes]);
+        }
+    }
+}
+
+test "glm53_tp: each rank holds its half of the tiny pack, and the halves joined are the pack byte for byte" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     const files = try fixture.files(arena.allocator());
@@ -280,9 +339,14 @@ test "glm53_tp: each rank holds its half of the tiny pack" {
     const s = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
     const at = "model.language_model.layers.";
-    for ([_]u32{ 0, 1 }) |rank| {
-        var w = try rankWeights(testing.io, testing.allocator, dir, config.of(&p), .{ .rank = rank, .size = 2 }, s);
-        defer w.deinit();
+    var ranks: [2]Weights = undefined;
+    ranks[0] = try rankWeights(testing.io, testing.allocator, dir, config.of(&p), .{ .rank = 0, .size = 2 }, s);
+    defer ranks[0].deinit();
+    ranks[1] = try rankWeights(testing.io, testing.allocator, dir, config.of(&p), .{ .rank = 1, .size = 2 }, s);
+    defer ranks[1].deinit();
+    var g = Graph.init(testing.allocator, s);
+    defer g.deinit();
+    for (&ranks) |*w| {
         for ([_]struct { []const u8, []const c_int }{
             .{ "lm_head.weight", &.{ 128, 128 } },
             .{ "model.language_model.embed_tokens.weight", &.{ 256, 128 } },
@@ -304,7 +368,7 @@ test "glm53_tp: each rank holds its half of the tiny pack" {
             .{ at ++ "16.eh_proj.weight", &.{ 128, 256 } },
             .{ at ++ "16.self_attn.embed_q.weight", &.{ 1, 128, 128 } },
             .{ at ++ "16.mlp.experts.gate_proj.weight", &.{ 3, 128, 128 } },
-        }) |want| try testing.expectEqualSlices(c_int, want[1], mlx.getShape(w.get(want[0]) orelse return error.MissingWeight));
+        }) |want| try testing.expectEqualSlices(c_int, want[1], mlx.getShape(try plainBank(&g, w.get(want[0]) orelse return error.MissingWeight)));
         // `kv_b_proj` becomes two halves of the same size.
         var total: u64 = 0;
         var it = w.map.iterator();
@@ -312,6 +376,10 @@ test "glm53_tp: each rank holds its half of the tiny pack" {
         try testing.expectEqual(total, try residentBytes(testing.io, testing.allocator, dir, config.of(&p), 2));
         for ([_][]const u8{ at ++ "17.enorm.weight", "model.visual.post_layernorm.weight", at ++ "3.mlp.experts.2.up_proj.weight" }) |gone| try testing.expect(w.get(gone) == null);
     }
+    const pack = for (files) |f| {
+        if (std.mem.endsWith(u8, f.name, ".safetensors")) break f.bytes;
+    } else unreachable;
+    try expectWhole(arena.allocator(), pack, &ranks, s);
 }
 
 test "glm53_tp: a pack cut for one rank is billed at its own size" {
