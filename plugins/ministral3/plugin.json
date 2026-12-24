@@ -2,7 +2,7 @@
   "name": "ministral3",
   "title": "Ministral 3 - text",
   "kind": "model",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "summary": "Mistral's Ministral 3 (mistral3 around a ministral3 language model) as a text model on MLX: a Llama decoder with YaRN rope and Llama 4's per-position query temperature, batched decode. The vision tower is not read.",
   "models": [
     "mistralai/Ministral-3-*-Instruct-2512-BF16 and its mlx-lm conversions (affine 4/8-bit, mxfp4/nvfp4/mxfp8); the FP8 release (quantization_config fp8) is refused"

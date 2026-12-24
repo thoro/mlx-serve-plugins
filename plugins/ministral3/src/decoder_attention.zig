@@ -481,3 +481,88 @@ test "decoder attention: Llama 4's query temperature scales each row at its own 
         };
     }
 }
+
+const testing = @import("mlx_serve").testing;
+const KVCache = testing.kv_cache.KVCache;
+const KVOps = testing.cache_ops.For(testing.cache_ops.Entry);
+const WIDEST = @import("mlx_serve").bases.run.MAX_BATCH_ROWS;
+
+/// One batched decode step of `slots`, slot i on row i of `xs` after `before + i` rows of its own keys and values.
+fn stepSlots(w: *const DecoderAttention(.{}).Weights, xs: []const f32, slots: []const u32, before: u32, a: std.mem.Allocator, s: mlx.mlx_stream) ![]f32 {
+    var g = ops.Graph.init(a, s);
+    defer g.deinit();
+    const n = slots.len;
+    const width = xs.len / WIDEST;
+    var kvcs: [WIDEST]KVCache = undefined;
+    var held: [WIDEST]KVOps.Slot = undefined;
+    var handles: [WIDEST]abi.Handle = undefined;
+    var positions: [WIDEST]u32 = undefined;
+    var made: usize = 0;
+    defer for (kvcs[0..made]) |*k| k.deinit();
+    const x = try a.alloc(f32, n * width);
+    defer a.free(x);
+    for (slots, 0..) |slot, i| {
+        kvcs[i] = try KVCache.init(a, 1);
+        made = i + 1;
+        held[i] = .{ .kv = &kvcs[i] };
+        handles[i] = held[i].handle();
+        positions[i] = before + slot;
+        @memcpy(x[i * width ..][0..width], xs[slot * width ..][0..width]);
+        if (positions[i] == 0) continue;
+        const rows: c_int = @intCast(positions[i]);
+        const past = try a.alloc(f32, positions[i] * width);
+        defer a.free(past);
+        var prng = std.Random.DefaultPrng.init(slot);
+        for (past) |*v| v.* = prng.random().floatNorm(f32);
+        const kvs = try g.fromSlice(f32, past, &.{ 1, w.geo.kv_heads, rows, w.geo.head_dim });
+        var view: abi.KvView = .{};
+        try std.testing.expect(KVOps.ops.append(handles[i], 0, .{ .ctx = kvs.ctx }, .{ .ctx = kvs.ctx }, 0, .{ .ctx = s.ctx }, &view).isOk());
+        KVOps.ops.release(&view);
+    }
+    var shared = block.Shared.init(1.0e-5, 1.0e-5);
+    defer shared.deinit();
+    var c = Ctx{
+        .g = &g,
+        .mode = .batched_rows,
+        .rows = 1,
+        .slots = @intCast(n),
+        .positions = positions[0..n],
+        .caches = handles[0..n],
+        .cache_ops = &KVOps.ops,
+        .shared = &shared,
+    };
+    const out = try DecoderAttention(.{}).forward(w, &c, try g.fromSlice(f32, x, &.{ @intCast(n), 1, @intCast(width) }));
+    return testing.parity.qwen4ReadF32(a, .{ .ctx = out.ctx }, s);
+}
+
+// Bar: the engine's widest batch, every slot at its own length, through the stacked read and the per-slot one.
+test "decoder attention: every slot of the engine's widest batch reads as it does alone" {
+    const a = std.testing.allocator;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const D = 32;
+    var g = ops.Graph.init(a, s);
+    defer g.deinit();
+    var prng = std.Random.DefaultPrng.init(0x5107);
+    var ws: [4]Array = undefined;
+    for (&ws) |*weight| {
+        var m: [D * D]f32 = undefined;
+        for (&m) |*v| v.* = prng.random().floatNorm(f32) * 0.3;
+        weight.* = try g.fromSlice(f32, &m, &.{ D, D });
+    }
+    const geo: Geo = .{ .heads = 2, .kv_heads = 2, .head_dim = D / 2, .scale = 0.25, .rope_dims = D / 2, .rope_base = 10000, .rope_scale = 1, .q_temp = .{ .beta = 0.1, .window = 16 } };
+    const w: DecoderAttention(.{}).Weights = .{ .q = .{ .w = ws[0] }, .k = .{ .w = ws[1] }, .v = .{ .w = ws[2] }, .o = .{ .w = ws[3] }, .geo = geo };
+    var xs: [WIDEST * D]f32 = undefined;
+    for (&xs) |*v| v.* = prng.random().floatNorm(f32);
+    var slots: [WIDEST]u32 = undefined;
+    for (&slots, 0..) |*v, i| v.* = @intCast(i);
+    for ([_]u32{ 0, batched.BATCHED_PER_SLOT_ATTN_MIN_KV }) |before| {
+        const all = try stepSlots(&w, &xs, &slots, before, a, s);
+        defer a.free(all);
+        for (slots) |i| {
+            const alone = try stepSlots(&w, &xs, &.{i}, before, a, s);
+            defer a.free(alone);
+            for (alone, all[i * D ..][0..D]) |want, got| try std.testing.expectApproxEqAbs(want, got, 1e-4);
+        }
+    }
+}
