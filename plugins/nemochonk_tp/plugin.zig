@@ -84,14 +84,16 @@ pub const Model = struct {
     mtp: ?mtp.MtpHead = null,
     /// The head's side of every request; null without a head.
     drafter: ?*draft.Drafter = null,
-    /// Whether the other ranks were found to run with this one's switches.
-    agreed: bool = false,
+    /// This rank's build and switches. Null in tests whose ranks run one after the other.
+    words: ?levers.Words = null,
 
-    /// Every rank's build and switches, compared once. Not at load: a rank may load again, or fail to, without the others.
-    fn agree(self: *Model) Verdict {
-        if (self.agreed or !self.rank.active()) return .ok;
-        self.agreed = self.rank.sameSwitches(self.s, levers.active) catch |e| return .named(.failed, @errorName(e));
-        return if (self.agreed) .ok else .refuse(.failed, "nemochonk_tp: every Mac needs the same build of this plugin, NEMOCHONK_TP_FAST and NEMOCHONK_TP_EXPERT_VOTE");
+    /// Compares every rank's build and switches where a request starts. Not at load, and not once: a rank may load again
+    /// while the others keep their model, and only the request's positions are alike on all of them.
+    fn agree(self: *const Model, positions: []const u32) Verdict {
+        const mine = self.words orelse return .ok;
+        if (!self.rank.active() or std.mem.indexOfScalar(u32, positions, 0) == null) return .ok;
+        const same = self.rank.sameWords(self.s, mine) catch |e| return .named(.failed, @errorName(e));
+        return if (same) .ok else .refuse(.failed, "nemochonk_tp: every Mac needs the same chip, build of this plugin, NEMOCHONK_TP_FAST and NEMOCHONK_TP_EXPERT_VOTE");
     }
 
     pub fn deinit(self: *Model) void {
@@ -165,7 +167,7 @@ pub fn loadModel(ctx: *const abi.LoadCtx) !*Model {
 
     const m = try gpa.create(Model);
     errdefer gpa.destroy(m);
-    m.* = .{ .cfg = cfg, .caps = ctx.parsed.caps, .s = s, .w = tw, .rank = rank, .lm_head_t = lm_head_t, .vision = vt, .mtp = mh };
+    m.* = .{ .cfg = cfg, .caps = ctx.parsed.caps, .s = s, .w = tw, .rank = rank, .lm_head_t = lm_head_t, .vision = vt, .mtp = mh, .words = levers.active.words() };
     if (mh != null) m.drafter = try draft.Drafter.create(m);
     return m;
 }
@@ -397,7 +399,7 @@ fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv
         if (toks.len != f.rows * slots) return Verdict.refuse(.failed, "nemochonk: tokens are not rows x slots");
         for (toks) |tid| if (tid >= m.cfg.vocab_size) return Verdict.refuse(.failed, "nemochonk: token id past vocabulary");
     }
-    const alike = m.agree();
+    const alike = m.agree(f.positions.slice());
     if (!alike.isOk()) return alike;
     runForward(m, f, ops, out, null) catch |e| {
         if (out.logits.ctx != null) {
@@ -474,6 +476,8 @@ pub const FixtureOptions = struct {
     reps: u32 = 1,
     /// Every repetition past the first reads the first's top-k indices, as Flash's shared layers do.
     share_indexer: bool = false,
+    index_heads: u32 = 2,
+    index_dim: u32 = 32,
     /// A consolidated MTP head (`fixture_mtp_config`, `addFixtureMtp`).
     mtp: bool = false,
 };
@@ -504,8 +508,8 @@ pub fn fixtureTensorsReps(a: std.mem.Allocator, reps: u32, opts: FixtureOptions)
     const GDP_DV = opts.gdp_v_dim;
     const KHH = 3;
     const CONV_W = 4;
-    const IDX_H = 2;
-    const IDX_D = 32;
+    const IDX_H = opts.index_heads;
+    const IDX_D = opts.index_dim;
     const E = 4;
     const MOE_INTER = opts.moe_intermediate;
     const LATENT = opts.latent;
@@ -688,10 +692,10 @@ fn fixtureConfigWith(a: std.mem.Allocator, reps: u32, opts: FixtureOptions) ![]c
         \\"tied_embeddings":{},"nope":"nope","layer_naming_convention":"megatron","ffn_type":"squared_relu",
         \\"squared_relu_tanh_clamp_scale":16.0,"unemb_logits_in_fp32":true,"hybrid_layer_pattern":"{s}",
         \\"gdp":{{"n_qk_heads":{d},"n_v_heads":{d},"qk_head_dim":{d},"v_head_dim":{d},"conv_kernel_size":4,"num_householder":3,"output_gate":"mamba2","decay":{{"activation":"softplus","lower_bound":null}}}},
-        \\"dsa":{{"topk":{d},"n_heads":2,"head_dim":32,"norm_eps":1e-6,"sharing":"{s}"}},
+        \\"dsa":{{"topk":{d},"n_heads":{d},"head_dim":{d},"norm_eps":1e-6,"sharing":"{s}"}},
         \\"moe":{{"num_experts":4,"num_experts_per_tok":2,"expert_hidden_dim":{d},"expert_latent_dim":{d},"num_shared_experts":{d},"routed_scale":3.16,"renorm_strategy":"NORMALIZED_SIGMOID","use_load_balancing_bias":true,"router_bias_space":"score","shortcut_moe_pos1":true,"expert_latent_rms_norm":true}},
         \\"residual":{{"wide_residual":{{"num_residuals":3,"retention":{{"max_forget":0.1}}}}}}}}
-    , .{ opts.hidden, opts.intermediate, 4 * reps, opts.heads, opts.head_dim, opts.tied, pattern.items, opts.gdp_heads, opts.gdp_heads, opts.gdp_qk_dim, opts.gdp_v_dim, opts.topk, sharing.items, opts.moe_intermediate, opts.latent, @intFromBool(opts.shared) });
+    , .{ opts.hidden, opts.intermediate, 4 * reps, opts.heads, opts.head_dim, opts.tied, pattern.items, opts.gdp_heads, opts.gdp_heads, opts.gdp_qk_dim, opts.gdp_v_dim, opts.topk, opts.index_heads, opts.index_dim, sharing.items, opts.moe_intermediate, opts.latent, @intFromBool(opts.shared) });
 }
 
 // ── tests ──

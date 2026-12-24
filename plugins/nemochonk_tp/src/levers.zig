@@ -97,21 +97,52 @@ pub const Levers = struct {
         return self.split and rows > 32;
     }
 
-    /// What every rank must have alike: the plugin's build and the switches a user sets.
-    pub fn words(self: Levers) [5]i32 {
+    /// What every rank must have alike: the plugin's build, the chip (its generation picks kernels) and the switches a user sets.
+    pub fn words(self: Levers) Words {
         var build = std.hash.Crc32.init();
-        for (step_files) |text| build.update(text);
+        inline for (step_files) |name| build.update(@embedFile(name));
+        var chip: [64]u8 = undefined;
+        build.update(@import("mlx_serve").mlx_device.gpuArchitecture(&chip) orelse "");
         return .{ @bitCast(build.final()), @backingInt(self.pack), @backingInt(self.int8), self.vote.best, self.vote.alone };
     }
 };
 
-/// The files that decide what a step sends: ranks with others would wait for each other forever.
-const step_files = [_][]const u8{
-    @embedFile("../build.zig.zon"), @embedFile("../plugin.zig"),   @embedFile("../config.zig"), @embedFile("draft.zig"),
-    @embedFile("tp.zig"),           @embedFile("moe.zig"),         @embedFile("dsa.zig"),       @embedFile("gdp.zig"),
-    @embedFile("mtp.zig"),          @embedFile("halves.zig"),      @embedFile("weights.zig"),   @embedFile("levers.zig"),
-    @embedFile("head_cache.zig"),   @embedFile("decode_rows.zig"),
+pub const Words = [5]i32;
+
+/// The files that decide what a step sends and what it adds up. All but the tests'.
+const step_files = .{
+    "../build.zig.zon",                    "../config.zig",                              "../plugin.zig",                       "decode_rows.zig",
+    "draft.zig",                           "dsa.zig",                                    "gdp.zig",                             "halves.zig",
+    "head_cache.zig",                      "kernel_text.zig",                            "kernels.zig",                         "levers.zig",
+    "moe.zig",                             "mtp.zig",                                    "packed_row.zig",                      "profile.zig",
+    "prompt_kernels.zig",                  "rank_bytes.zig",                             "tp.zig",                              "vision.zig",
+    "weights.zig",                         "wide_residual.zig",                          "sdk/dsa_nax.zig",                     "sdk/gate_gemm.zig",
+    "sdk/gather_qmm_nax.zig",              "sdk/mxfp8_qmv.zig",                          "sdk/state_rows.zig",                  "sdk/tall_gemm.zig",
+    "kernels/dense_tile.metal",            "kernels/dsa_indexer_nax.metal",              "kernels/dsa_pick.metal",              "kernels/dsa_pick_header.metal",
+    "kernels/dsa_rows.metal",              "kernels/dsa_sparse_nax.metal",               "kernels/dsa_sparse_nax_header.metal", "kernels/expert_route.metal",
+    "kernels/expert_vote.metal",           "kernels/expert_weigh.metal",                 "kernels/gate_gemm_loop.metal",        "kernels/gate_gemm_nt.metal",
+    "kernels/gather_qmm_nax_mapped.metal", "kernels/gather_qmm_nax_mapped_header.metal", "kernels/gdp_block.metal",             "kernels/gdp_decode.metal",
+    "kernels/gdp_decode_header.metal",     "kernels/gdp_gates.metal",                    "kernels/gdp_gram.metal",              "kernels/packed_bf16_row.metal",
 };
+
+test "nemochonk levers: the build word covers every file but the tests' own" {
+    const tests = [_][]const u8{ "contract.zig", "draft_test.zig", "gdp_test.zig", "proof_test.zig", "sdk/contract_kit.zig", "sdk/pack_dir.zig", "sdk/test_cache.zig" };
+    const io = std.testing.io;
+    for ([_][2][]const u8{ .{ "src", "" }, .{ "src/sdk", "sdk/" }, .{ "src/kernels", "kernels/" } }) |at| {
+        var dir = try std.Io.Dir.cwd().openDir(io, at[0], .{ .iterate = true });
+        defer dir.close(io);
+        var it = dir.iterate();
+        files: while (try it.next(io)) |e| {
+            if (e.kind != .file) continue;
+            var buf: [96]u8 = undefined;
+            const name = try std.fmt.bufPrint(&buf, "{s}{s}", .{ at[1], e.name });
+            for (tests) |t| if (std.mem.eql(u8, t, name)) continue :files;
+            inline for (step_files) |known| if (std.mem.eql(u8, known, name)) continue :files;
+            std.debug.print("{s} is in neither list\n", .{name});
+            return error.FileNotCovered;
+        }
+    }
+}
 
 /// Every speedup off: the reference a test compares with.
 pub const stock: Levers = .{

@@ -76,17 +76,15 @@ pub const Rank = struct {
         return if (same) reduced else sc.astype(reduced, dt);
     }
 
-    /// Whether every rank runs with `mine`. Ranks with other weights or picks would add parts of different sums.
-    pub fn sameSwitches(self: Rank, s: mlx.mlx_stream, mine: levers.Levers) !bool {
-        if (!self.active()) return true;
+    /// Whether every rank has the words `mine`. Ranks with other weights or picks would add parts of different sums.
+    pub fn sameWords(self: Rank, s: mlx.mlx_stream, mine: levers.Words) !bool {
         var sc = Scope.init(std.heap.c_allocator, s);
         defer sc.deinit();
-        const words = mine.words();
-        const all = try self.gatherRows(&sc, try sc.keep(mlx.mlx_array_new_data(&words, &.{ 1, words.len }, 2, .int32)));
+        const all = try self.gatherRows(&sc, try sc.keep(mlx.mlx_array_new_data(&mine, &.{ 1, mine.len }, 2, .int32)));
         try mlx.check(mlx.mlx_array_eval(all));
         const got = (mlx.mlx_array_data_int32(all) orelse return error.NoData)[0..mlx.mlx_array_size(all)];
-        if (got.len != words.len * self.group.world_size) return error.DistCollectiveFailed;
-        for (0..self.group.world_size) |r| if (!std.mem.eql(i32, &words, got[r * words.len ..][0..words.len])) return false;
+        if (got.len != mine.len * self.group.world_size) return error.DistCollectiveFailed;
+        for (0..self.group.world_size) |r| if (!std.mem.eql(i32, &mine, got[r * mine.len ..][0..mine.len])) return false;
         return true;
     }
 
@@ -162,7 +160,7 @@ pub fn loadTestRank(pack: *const Loaded, ops: *const abi.DistOps) !*plugin.Model
     errdefer plugin.table.unload(m);
     try expectRankBytes(&pack.parsed, pack.staged.path, ops, m);
     // Some of the stand-in groups run one rank after the other and count a step's collectives.
-    m.agreed = true;
+    m.words = null;
     return m;
 }
 
@@ -1031,7 +1029,7 @@ test "nemochonk tensor: ranks started with different switches are told apart on 
             var ops = g.distOps(r);
             ops.all_gather = &mockGather;
             const rank: Rank = .{ .group = .{ .ops = ops, .rank = r, .world_size = 2 } };
-            same.* = rank.sameSwitches(own, mine) catch return g.abort();
+            same.* = rank.sameWords(own, mine.words()) catch return g.abort();
         }
     };
     for ([_]levers.Levers{ .{}, .{ .pack = .int8, .int8 = .dense }, .{ .vote = .{ .best = 3 } } }, [_]bool{ true, false, false }) |other, want| {
@@ -1044,7 +1042,7 @@ test "nemochonk tensor: ranks started with different switches are told apart on 
     }
 }
 
-test "nemochonk tensor: a rank loads without the others, and its first forward compares the switches once" {
+test "nemochonk tensor: a rank loads without the others, and the ranks compare their switches where a request starts" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
     var pack = try open(arena.allocator(), .{});
@@ -1088,13 +1086,16 @@ test "nemochonk tensor: a rank loads without the others, and its first forward c
         defer st.clear();
         if (off != 0) {
             try testing.expectError(error.ForwardFailed, st.forward(&.{ 3, 5 }, 0, .none, true));
-            try testing.expect(!m.agreed);
             continue;
         }
         try st.forward(&.{ 3, 5 }, 0, .none, true);
         st.clear();
         try st.forward(&.{7}, 2, .none, true);
         try testing.expectEqual(1, other.asked);
+        st.clear();
+        // The other rank may have loaded again since.
+        try st.forward(&.{ 5, 3 }, 0, .none, true);
+        try testing.expectEqual(2, other.asked);
     }
 }
 
@@ -1146,7 +1147,7 @@ test "nemochonk tensor: rank zero alone loads the image tower, and image rows gi
         }
         const m = try plugin.loadModel(&loadCtx(&pack, &res.source(), &ops));
         errdefer plugin.table.unload(m);
-        m.agreed = true;
+        m.words = null;
         try testing.expectEqual(r == 0, m.vision != null);
         st.* = .{ .model = m, .state = try cache.TestCache.init(testing.allocator, m.cfg.num_blocks), .media = rows };
         ready += 1;
@@ -1166,12 +1167,22 @@ test "nemochonk tensor: rank zero alone loads the image tower, and image rows gi
 test "nemochonk levers: the memory bill covers the extra copies on one device and on every rank" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
+    const bill = plugin.table.weights.resident_bytes orelse return error.MissingResidentBytes;
+    const active = &@import("levers.zig").active;
+    defer active.* = .{};
+    // The index's projections are most of the attention's fused input here.
+    const index: plugin.FixtureOptions = .{ .dtype = .BF16, .hidden = 512, .head_dim = 16, .intermediate = 32, .gdp_qk_dim = 8, .gdp_v_dim = 8, .index_heads = 8, .index_dim = 512 };
+    for ([_]levers.Levers{ levers.stock.with(.{ .pack = .bf12 }), levers.stock.with(.{ .pack = .int8 }), levers.stock.with(.{ .int8 = .dense }) }) |arm| {
+        active.* = arm;
+        var pack = try open(arena.allocator(), index);
+        defer pack.close();
+        var most: u64 = 0;
+        try testing.expect(bill(&pack.parsed, .of(pack.staged.path), .of(""), 0, &most).isOk());
+        try testing.expect(try heldBytes(@ptrCast(@alignCast(pack.model))) <= most);
+    }
     var opts = bf16_batch;
     opts.latent = 256;
     opts.moe_intermediate = 512;
-    const bill = plugin.table.weights.resident_bytes orelse return error.MissingResidentBytes;
-    defer @import("levers.zig").active = .{};
-    const active = &@import("levers.zig").active;
     active.* = levers.stock;
     var plain = try open(arena.allocator(), opts);
     defer plain.close();
