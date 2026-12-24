@@ -205,8 +205,8 @@ fn estimate(p: *const abi.Parsed, path: Bytes, rank: u32, size: u64) !Held {
         const bytes = try std.math.mul(u64, t.count, width);
         const head = has(name, "mtp");
         const output = if (tied) table(name) else starts(name, "output.") or has(name, "lm_head.");
-        // `Packer` leaves the indexers as stored, `quantizeDense` also the output layer and the drafts' head.
-        if (t.dense and width == t.width and !table(name) and !has(name, ".experts.") and !has(name, ".indexer.")) {
+        // `Packer` leaves the image tower and the indexers as stored, `quantizeDense` also the output layer and the drafts' head.
+        if (t.dense and width == t.width and !table(name) and !has(name, ".experts.") and !has(name, ".indexer.") and !weights.ofTower(name)) {
             const mine = if (cut) t.count / size else t.count;
             if (bits != 0) out.copies +|= packed_row.bytesAtMost(mine, bits);
             // `Linear.int8`: a byte a value, up to 64 rows of padding and a scale a row.
