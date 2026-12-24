@@ -687,6 +687,7 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
             .tensor_batched = true,
             // The MTP head drafts inside the plugin, on every rank (`draft.zig`).
             .tensor_drafts = c.mtp != null,
+            .tensor_lazy_ids = true,
             .slot_state = c.mtp != null,
             // Without a head, prompt lookup drafts. It reads the first layer's capture: without one it replays from the verify's
             // start, and a worker's captures cannot go back that far.
@@ -943,7 +944,7 @@ test "nemochonk config: real Nano 95B-A7B params.json parses all 72 sublayers in
     try testing.expectEqual(abi.MtpLayout.none, p.spec.mtp_layout);
     try testing.expectEqual(1, p.spec.native_stages);
     try testing.expectEqual(4, p.spec.native_block);
-    try testing.expect(p.caps.tensor_drafts and !p.caps.tensor_follows_verify);
+    try testing.expect(p.caps.tensor_drafts and !p.caps.tensor_follows_verify and p.caps.tensor_lazy_ids);
     const mc = c.mtp.?;
     try testing.expectEqual(MtpNormStrategy.megatron, mc.norm_strategy);
     try testing.expect(mc.is_moe and mc.shortcut_moe);

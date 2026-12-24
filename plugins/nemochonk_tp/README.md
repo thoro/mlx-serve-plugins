@@ -33,6 +33,9 @@ are set on the plugin's page in the app or in the environment, and must be the s
 | `NEMOCHONK_TP_FAST=1` | The dense weights in 8 bits, for generation and for prompts. Next tokens can change |
 | `NEMOCHONK_TP_EXPERT_VOTE=3` | In a step of 9 to 32 rows each row keeps its 3 strongest experts and takes the others from experts the step already reads (1 to 9). `3,2` also keeps an expert only for more than 2 rows. A reply then depends on the requests it shares a step with |
 
+One more speedup is the server's: with `MLX_SERVE_TP_STEP_OVERLAP=1` in the environment of the Mac that takes the requests, it
+submits the next step without drafts while the last one still runs. The replies stay the same.
+
 Some of the default speedups round in another order than the server's own plugin, so a greedy reply can differ from
 it at a close call between two tokens.
 

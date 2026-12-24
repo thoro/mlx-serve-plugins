@@ -202,11 +202,14 @@ pub fn build(m: *plugin.Model, tokens: []const u32, pos: u32, ops: *const abi.Ca
     want_hidden: bool,
     eval_every: u32,
     media: abi.Array = .{},
+    /// The ids as the host's overlapped steps bring them, instead of `tokens`.
+    ids: abi.Array = .{},
 }) !abi.ForwardOut {
     return buildForward(m, &.{
         .mode = opts.mode,
         .rows = @intCast(tokens.len),
-        .tokens = .of(tokens),
+        .tokens = .of(if (opts.ids.ctx != null) &.{} else tokens),
+        .ids = opts.ids,
         .logits = opts.logits,
         .want_hidden = opts.want_hidden,
         .slots = .of(&.{0}),
@@ -234,6 +237,8 @@ pub const Step = struct {
     state: cache.TestCache,
     eval_every: u32 = 2,
     media: Array = .{},
+    /// One-row steps bring their ids as an array.
+    lazy: bool = false,
     picks: [1]?Array = .{null},
     out: abi.ForwardOut = .{},
     err: ?anyerror = null,
@@ -251,12 +256,17 @@ pub const Step = struct {
     }
 
     pub fn forward(self: *Step, tokens: []const u32, pos: u32, logits: abi.Logits, leader: bool) !void {
+        const ids: Array = if (self.lazy and tokens.len == 1) mlx.mlx_array_new_data(tokens.ptr, &.{ 1, 1 }, 2, .int32) else .{};
+        defer if (ids.ctx != null) {
+            _ = mlx.mlx_array_free(ids);
+        };
         self.out = try build(self.model, tokens, pos, &cache.ops, self.state.handle(), .{
             .mode = if (pos == 0) .prefill else .decode,
             .logits = logits,
             .want_hidden = leader,
             .eval_every = self.eval_every,
             .media = .{ .ctx = self.media.ctx },
+            .ids = .{ .ctx = ids.ctx },
         });
         try self.eval();
     }
@@ -446,7 +456,7 @@ fn simulate(opts: plugin.FixtureOptions, check: enum { logits, duplicate, state,
             const m = try loadTestRank(&pack, &ops);
             errdefer plugin.table.unload(m);
             if (widen_banks) try cpuBanks(m);
-            st.* = .{ .model = m, .state = try cache.TestCache.init(testing.allocator, layers) };
+            st.* = .{ .model = m, .state = try cache.TestCache.init(testing.allocator, layers), .lazy = true };
             loaded += 1;
         }
         if (check == .batch or gpu) {
