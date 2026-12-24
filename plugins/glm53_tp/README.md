@@ -22,12 +22,14 @@ experts, layer capture. There are no settings.
 
 ## What it does
 
-- **Prompts.** A chunk of 34 rows or more goes through every sublayer as two spans, so one span's kernels run while
-  the other's sum is on the wire. The sums of a call with more than one row travel in BF16. Only a chunk's last row
-  gets logits.
+- **Prompts.** A prompt goes in passes of up to 8,192 rows, fewer with `--prefill-chunk` or where memory is short. A pass
+  of 34 rows or more goes through every sublayer as two spans, so one span's kernels run while the other's sum is on
+  the wire. The sums of a call with more than one row travel in BF16. Only a pass's last row gets logits.
 - **Drafts.** Both ranks load the pack's draft layer (the one past the trunk). A round guesses up to three tokens with
   it, or takes the copy of the context the host found, up to 15 tokens, and reads them behind the committed token as
-  one block. Every row of a block gets the bits it has alone, so a greedy reply is the one plain decode gives. After a
+  one block. Every row of a block gets the bits it has alone, so a greedy reply is the one plain decode gives. A greedy
+  request alone reads as many guesses as are worth their rows: by how far each leads the next likeliest token, what such
+  leads were worth in its rounds before, and what a round of each width costs on these Macs, timed at load. After a
   greedy round the first guess of the next one is made while the host settles this one. A sampled request gets the
   block's logits and the law its guesses were drawn from, and the host accepts.
 - **Prompt cache.** A rank's state lives in the host's caches: a latent and an index row a token in the sparse
