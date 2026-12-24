@@ -7,10 +7,13 @@ const mlx = kit.mlx;
 const ops = kit.mlx_ops;
 const driver = kit.bases.trunk;
 const fixture = @import("fixture.zig");
-const table = @import("../plugin.zig").table;
+const plugin = @import("../plugin.zig");
+const table = plugin.table;
+const declined = @import("declined.zig");
 const config = @import("../config.zig");
 const bill = @import("bill.zig");
 
+const abi = kit.abi.plugin;
 const testing = std.testing;
 const A = mlx.mlx_array;
 
@@ -22,6 +25,37 @@ const ids_len: c_int = 98;
 
 /// Not the testing allocator: it walks the stack at each call, and the stack `pair_test.zig` gives the second rank has no end it can find.
 const gpa = std.heap.c_allocator;
+
+/// The host's caches, but a forward may not look at what a growing cache holds before it appends to it: MLX would copy the cache whole.
+const Host = struct {
+    var real: *const abi.CacheOps = undefined;
+    var guarded: abi.CacheOps = undefined;
+    var cfg: *const config.Config = undefined;
+
+    fn view(cache: abi.Handle, layer: u32, s: abi.Stream, out: *abi.KvView) callconv(.c) abi.Verdict {
+        if (cfg.indexed(layer) and cfg.keeper(layer) != layer) return .named(.failed, "a growing cache read before its append");
+        return real.view(cache, layer, s, out);
+    }
+
+    fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+        const m: *plugin.Model = @ptrCast(@alignCast(mp));
+        cfg = m.base.weights.cfg;
+        real = f.cache_ops.?;
+        guarded = real.*;
+        guarded.view = &view;
+        var own = f.*;
+        own.cache_ops = &guarded;
+        const v = table.forward(mp, &own, out);
+        if (!v.isOk()) std.debug.print("the forward failed: {s}\n", .{v.why.slice()});
+        return v;
+    }
+
+    const served: abi.ModelTable = blk: {
+        var t = table;
+        t.forward = &forward;
+        break :blk t;
+    };
+};
 
 /// At the reference's rows, the streams after each layer `[layers, rows, streams, hidden]` and the logits `[rows, vocabulary]`.
 pub const Numbers = struct { streams: A, logits: A };
@@ -38,13 +72,17 @@ pub const Bench = struct {
     seen: std.hash.Wyhash,
     t: driver.Trunk,
 
-    pub fn open(b: *Bench, format: fixture.Format, dist: ?*const kit.abi.plugin.DistOps, part: ?kit.weights.shard.Shard) !void {
+    pub fn open(b: *Bench, format: fixture.Format, dist: ?*const abi.DistOps, part: ?kit.weights.shard.Shard) !void {
+        return b.openOn(mlx.mlx_default_cpu_stream_new(), format, dist, part);
+    }
+
+    fn openOn(b: *Bench, s: mlx.mlx_stream, format: fixture.Format, dist: ?*const abi.DistOps, part: ?kit.weights.shard.Shard) !void {
         const a = testing.allocator;
         b.tmp = testing.tmpDir(.{});
         errdefer b.tmp.cleanup();
         b.arena = .init(a);
         errdefer b.arena.deinit();
-        b.g = .init(gpa, mlx.mlx_default_cpu_stream_new());
+        b.g = .init(gpa, s);
         errdefer b.g.deinit();
         const mem: kit.sdk.fixture.MemDir = .{ .files = try fixture.files(b.arena.allocator(), format, part) };
         for (mem.files) |f| try b.tmp.dir.writeFile(testing.io, .{ .sub_path = f.name, .data = f.bytes });
@@ -56,10 +94,10 @@ pub const Bench = struct {
         errdefer b.ref.deinit();
         b.want = .{ .streams = b.ref.get("streams").?, .logits = b.ref.get("logits").? };
         b.seen = .init(0);
-        b.t = try .parse(testing.io, a, dir, &.{&table}, "{}");
+        b.t = try .parse(testing.io, a, dir, &.{&Host.served}, "{}");
         errdefer b.t.close(false);
         b.t.s = b.g.s;
-        var why: kit.abi.plugin.Verdict = .{};
+        var why: abi.Verdict = .{};
         b.t.model = table.load(&.{ .model_dir = .of(dir), .dir = &mem.packDir(), .parsed = &b.t.parsed, .stream = .{ .ctx = b.g.s.ctx }, .dist = dist }, &why) orelse {
             if (std.mem.eql(u8, why.why.slice(), "WeightLayout")) return error.WeightLayout;
             std.debug.print("the load failed: {s}\n", .{why.why.slice()});
@@ -108,6 +146,8 @@ pub const Bench = struct {
             defer g.deinit();
             const out = try b.step(&g, cache, at, n);
             try ops.eval(out.logits);
+            // A cached row left out of the forward's graph would hold what it is made of until some later one reads it.
+            for (cache.kv.entries) |e| for ([_]A{ e.keys, e.values }) |x| try testing.expect(mlx.arrayIsAvailable(x));
             b.seen.update(std.mem.sliceAsBytes(mlx.mlx_array_data_float32(out.logits).?[0..mlx.mlx_array_size(out.logits)]));
             for (row, 0..) |r, i| if (r >= at and r < at + n) {
                 const k: c_int = @intCast(i);
@@ -121,6 +161,13 @@ pub const Bench = struct {
             at += n;
         }
         try testing.expectEqual(ids_len, at);
+    }
+
+    /// Builds a forward of `n` tokens behind what `cache` holds, and does not compute it.
+    fn unread(b: *Bench, cache: *driver.Cache, n: u32) !void {
+        var g = b.g.scope();
+        defer g.deinit();
+        _ = try g.adopt(try b.t.forward(cache, try g.zeros(&.{ 1, @intCast(n) }, .int32), .{ .hidden = false }));
     }
 
     /// Reads `n` tokens that do not follow into `cache`.
@@ -203,7 +250,7 @@ test "hy41_tp: packed matrices give the numbers their codes stand for, with 4, 5
     }
 }
 
-test "hy41_tp: a pack in the release's types runs and caches in BF16" {
+test "hy41_tp: a pack in the release's types caches in BF16, and its streams and logits are F32" {
     var b: Bench = undefined;
     try b.open(.{ .bits = 4, .released = true }, null, null);
     defer b.close();
@@ -213,11 +260,59 @@ test "hy41_tp: a pack in the release's types runs and caches in BF16" {
         var g = b.g.scope();
         defer g.deinit();
         const out = try b.step(&g, &cache, k[0], k[1]);
-        for (out.streams) |x| try testing.expectEqual(.bfloat16, ops.dtype(x));
-        try testing.expectEqual(.bfloat16, ops.dtype(out.logits));
+        for (out.streams) |x| try testing.expectEqual(.float32, ops.dtype(x));
+        try testing.expectEqual(.float32, ops.dtype(out.logits));
         try ops.eval(out.logits);
     }
     for (cache.kv.entries) |e| for ([_]A{ e.keys, e.values }) |x| try testing.expectEqual(.bfloat16, ops.dtype(x));
+}
+
+test "hy41_tp: at the release's widths the kernels of attention, index, experts and streams miss only the GPU" {
+    var b: Bench = undefined;
+    try b.open(.{ .bits = 4, .released = true, .wide = true }, null, null);
+    defer b.close();
+    inline for (.{ .attention, .picks, .index_rows, .experts, .streams }) |k| declined.reasons(k).* = .empty;
+    var cache = try newCache();
+    defer cache.deinit();
+    // Nothing is computed: the calls depend on shapes and places only.
+    var at: u32 = 0;
+    while (at < 2100) : (at += 31) try b.unread(&cache, 31);
+    for ([_]u32{ 1, 1, 1, 1, 8 }) |n| try b.unread(&cache, n);
+    try testing.expect(declined.reasons(.attention).eql(.initOne(.no_matrix_unit)));
+    try testing.expect(declined.reasons(.picks).eql(.initOne(.no_matrix_unit)));
+    try testing.expect(declined.reasons(.index_rows).eql(.initOne(.no_matrix_unit)));
+    try testing.expect(declined.reasons(.experts).eql(.initOne(.no_matrix_unit)));
+    try testing.expect(declined.reasons(.streams).eql(.initOne(.no_gpu)));
+}
+
+test "hy41_tp: the kernels together give what the plain path does, for a prompt, single rows and a draft's rows" {
+    try @import("fast/testkit.zig").needNax();
+    var b: Bench = undefined;
+    try b.openOn(mlx.gpuStream(), .{ .bits = 4, .released = true, .wide = true }, null, null);
+    defer b.close();
+    // Every kernel declines F32.
+    var plain: Bench = undefined;
+    try plain.openOn(mlx.gpuStream(), .{ .bits = 4, .wide = true }, null, null);
+    defer plain.close();
+    inline for (.{ .attention, .picks, .index_rows, .experts, .streams }) |k| declined.reasons(k).* = .empty;
+    var caches = [_]driver.Cache{ try newCache(), try newCache() };
+    defer for (&caches) |*c| c.deinit();
+    var at: u32 = 0;
+    for ([_]u32{ 2100, 1, 1, 1, 1, 8, 1 }) |n| {
+        var g = b.g.scope();
+        defer g.deinit();
+        const ids = try g.call(mlx.mlx_remainder, .{ try g.mul(try g.arange(@floatFromInt(at), @floatFromInt(at + n), 1, .int32), try g.fromSlice(i32, &.{37}, &.{1})), try g.fromSlice(i32, &.{241}, &.{1}) });
+        const got = try g.adopt(try b.t.forward(&caches[0], try g.reshape(ids, &.{ 1, -1 }), .{ .hidden = false }));
+        const want = try g.adopt(try plain.t.forward(&caches[1], try g.reshape(ids, &.{ 1, -1 }), .{ .hidden = false }));
+        const far = try g.sqrt(try g.div(try g.sum(try g.reshape(try g.square(try g.sub(got, want)), &.{-1}), 0, false), try g.sum(try g.reshape(try g.square(want), &.{-1}), 0, false)));
+        try ops.eval(far);
+        var d: f32 = undefined;
+        try mlx.check(mlx.mlx_array_item_float32(&d, far));
+        errdefer std.debug.print("{d} rows from {d}: {e} from the plain path\n", .{ n, at, d });
+        // Rounding to BF16 alone moves them by 1 to 3 %; a call made wrongly, by about their own size.
+        try testing.expect(d < 0.15);
+        at += n;
+    }
 }
 
 test "hy41_tp: the prompt bill holds what a pass allocates, and not twice that" {

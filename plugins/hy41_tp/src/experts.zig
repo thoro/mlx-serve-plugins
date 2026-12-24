@@ -1,76 +1,95 @@
 //! A layer's feed-forward part: the dense SwiGLU, or 16 of 512 experts that work in a narrower latent space beside one shared expert that
-//! does not. Each returns this rank's part in F32; the ranks' sum goes through the layer's output norm.
+//! does not. Each returns this rank's part; the ranks' sum goes through the layer's output norm.
 
 const kit = @import("mlx_serve");
+const fast = @import("fast/fast.zig");
+const declined = @import("declined.zig");
 const weights = @import("weights.zig");
 const Config = @import("../config.zig").Config;
 
 const mlx = kit.mlx;
 const A = mlx.mlx_array;
 const Graph = kit.mlx_ops.Graph;
-const Linear = weights.Linear;
+const Matrix = weights.Matrix;
 const Reader = weights.Reader;
 const shape = kit.mlx_ops.shape;
+const dtype = kit.mlx_ops.dtype;
 
+/// `gate_up`: the gate's rows, then the up's.
 pub const SwiGlu = struct {
-    gate: Linear,
-    up: Linear,
-    down: Linear,
+    gate_up: Matrix,
+    down: Matrix,
 
-    pub fn read(r: *const Reader, comptime at: []const u8, args: anytype) !SwiGlu {
-        return .{ .gate = try r.linear(at ++ "gate_proj", args), .up = try r.linear(at ++ "up_proj", args), .down = try r.linear(at ++ "down_proj", args) };
+    pub fn read(r: *const Reader, i: usize) !SwiGlu {
+        const at = "model.layers.{d}.mlp.";
+        return .{ .gate_up = try r.joined(at ++ "gate_proj", at ++ "up_proj", .{i}, 0), .down = try r.matrix(at ++ "down_proj", .{i}) };
     }
 };
+
+pub fn dense(g: *Graph, m: *const SwiGlu, x: A) !A {
+    return m.down.times(g, try gated(g, try m.gate_up.times(g, x)));
+}
+
+fn gated(g: *Graph, both: A) !A {
+    const n = @divExact(shape(both)[1], 2);
+    return g.mul(try g.silu(try g.sliceAxis(both, 1, 0, n)), try g.sliceAxis(both, 1, n, 2 * n));
+}
 
 /// `gate_up`: each expert's gate rows, then its up rows.
 pub const Experts = struct {
     router: A,
     bias: A,
-    into: Linear,
-    gate_up: weights.Bank,
-    down: weights.Bank,
-    out: Linear,
-    shared: SwiGlu,
+    latent: Matrix,
+    gate_up: Matrix,
+    down: Matrix,
+    /// The shared expert's gate rows, then its up rows.
+    shared: Matrix,
+    /// From the experts' latent sum and the shared expert's inner numbers beside it to the stream.
+    close: Matrix,
 
     pub fn read(r: *const Reader, i: usize) !Experts {
         const at = "model.layers.{d}.mlp.";
         const n: c_int = @intCast(r.cfg.n_routed_experts);
+        const k: c_int = @intCast(r.cfg.routed_expert_hidden_size);
+        const inner: c_int = @intCast(r.cfg.moe_intermediate_size / r.tp.world_size);
         return .{
-            .router = try r.turned(at ++ "gate.weight", .{i}),
+            .router = try r.get(at ++ "gate.weight", .{i}),
             .bias = try r.get(at ++ "gate.e_score_correction_bias", .{i}),
-            .into = try r.linear(at ++ "routed_expert_down_proj", .{i}),
-            .gate_up = try r.bank(at ++ "experts.gate_up_proj", at ++ "experts.gate_up_proj", .{i}, n),
-            .down = try r.bank(at ++ "experts.down_proj", at ++ "experts.down_proj", .{i}, n),
-            .out = try r.linear(at ++ "routed_expert_up_proj", .{i}),
-            .shared = try .read(r, at ++ "shared_experts.", .{i}),
+            .latent = try r.matrix(at ++ "routed_expert_down_proj", .{i}),
+            .gate_up = try (try r.matrices(at ++ "experts.gate_up_proj", at ++ "experts.gate_up_proj", .{i})).as(r.g, &.{ n, 2, inner }),
+            .down = try (try r.matrices(at ++ "experts.down_proj", at ++ "experts.down_proj", .{i})).as(r.g, &.{ n, k }),
+            .shared = try r.joined(at ++ "shared_experts.gate_proj", at ++ "shared_experts.up_proj", .{i}, 0),
+            .close = try r.joined(at ++ "routed_expert_up_proj", at ++ "shared_experts.down_proj", .{i}, 1),
         };
     }
 };
 
-pub fn dense(g: *Graph, m: *const SwiGlu, x: A) !A {
-    return weights.part(g, &m.down, try g.mul(try g.silu(try m.gate.forward(g, x)), try m.up.forward(g, x)));
-}
-
 pub fn experts(g: *Graph, cfg: *const Config, m: *const Experts, x: A) !A {
     const to = try route(g, cfg, m, x);
-    const low = try m.into.forward(g, x);
-    const rows = shape(x)[1];
-    const both = try m.gate_up.picked(g, try g.reshape(low, &.{ 1, rows, 1, 1, -1 }), to.expert);
-    const inner = @divExact(shape(both)[4], 2);
+    const w: fast.experts.Weights = .{ .latent = m.latent.codes(), .shared = m.shared.codes(), .close = m.close.codes(), .gate_up = m.gate_up.codes(), .down = m.down.codes(), .bits = m.gate_up.bits, .limit = cfg.swiglu_limit };
+    if (try fast.experts.half(g, &w, x, to.ids, to.weights)) |y| return y;
+    declined.note(.experts, fast.experts.refusal(g.s, &w, x, to.ids, to.weights));
+    const rows = shape(x)[0];
+    const low = try m.latent.times(g, x);
+    const sh = shape(m.gate_up.w);
+    const inner = sh[2];
+    const both = try (try m.gate_up.as(g, &.{ sh[0], 2 * inner })).picked(g, try g.reshape(low, &.{ rows, 1, 1, -1 }), to.ids);
     const most = try g.scalarLike(both, cfg.swiglu_limit);
-    const gate = try g.silu(try g.minimum(try g.sliceAxis(both, 4, 0, inner), most));
-    const up = try g.call(mlx.mlx_clip, .{ try g.sliceAxis(both, 4, inner, 2 * inner), try g.neg(most), most });
-    const each = try m.down.picked(g, try g.astype(try g.mul(gate, up), .float32), to.expert);
-    const routed = try g.sum(try g.mul(try g.reshape(each, &.{ 1, rows, shape(to.expert)[2], -1 }), try g.expandDims(to.weight, 3)), 2, false);
-    return g.add(try m.out.forward(g, routed), try dense(g, &m.shared, x));
+    const gate = try g.silu(try g.minimum(try g.sliceAxis(both, 3, 0, inner), most));
+    const up = try g.call(mlx.mlx_clip, .{ try g.sliceAxis(both, 3, inner, 2 * inner), try g.neg(most), most });
+    const each = try m.down.picked(g, try g.mul(gate, up), to.ids);
+    const routed = try g.sum(try g.mul(try g.reshape(each, &.{ rows, shape(to.ids)[1], -1 }), try g.expandDims(to.weights, 2)), 1, false);
+    return m.close.times(g, try g.concat(&.{ try g.astype(routed, dtype(x)), try gated(g, try m.shared.times(g, x)) }, 1));
 }
 
-/// Each row's experts and their weights in F32, `[1, rows, picks]`. The bias takes part in the choice only.
-fn route(g: *Graph, cfg: *const Config, m: *const Experts, x: A) !struct { expert: A, weight: A } {
+/// Each row's experts and their weights in F32, `[rows, picks]`. The bias takes part in the choice only.
+fn route(g: *Graph, cfg: *const Config, m: *const Experts, x: A) !fast.experts.Route {
+    const logits = try g.matmul(try g.astype(x, .float32), try g.transpose(m.router, &.{ 1, 0 }));
     const k: c_int = @intCast(cfg.num_experts_per_tok);
-    const scores = try g.sigmoid(try g.matmul(try g.astype(x, .float32), m.router));
-    const expert = try g.sliceAxis(try g.argpartition(try g.neg(try g.add(scores, m.bias)), k - 1, 2), 2, 0, k);
-    const own = try g.takeAlong(scores, expert, 2);
-    const share = try g.div(own, try g.addScalar(try g.sum(own, 2, true), 1e-20));
-    return .{ .expert = expert, .weight = try g.mulScalar(share, cfg.routed_scaling_factor) };
+    if (k == fast.experts.topk) if (try fast.experts.route(g, logits, m.bias, cfg.routed_scaling_factor)) |to| return to;
+    const scores = try g.sigmoid(logits);
+    const ids = try g.sliceAxis(try g.argpartition(try g.neg(try g.add(scores, m.bias)), k - 1, 1), 1, 0, k);
+    const own = try g.takeAlong(scores, ids, 1);
+    const share = try g.div(own, try g.addScalar(try g.sum(own, 1, true), 1e-20));
+    return .{ .ids = ids, .weights = try g.mulScalar(share, cfg.routed_scaling_factor) };
 }

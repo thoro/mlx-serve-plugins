@@ -25,6 +25,22 @@ pub const config_json =
     \\ "engram_layer_head_vocab_sizes":{"2":[[101,103,107,109],[113,127,131,137]],"5":[[139,149,151,157],[163,167,173,179]]}}}
 ;
 
+/// Three layers of the release's widths, with fewer experts and words: the kernels take no others.
+const wide_json =
+    \\{"model_type":"hy_v4_flash","image_token_id":249,"video_token_id":245,"text_config":{"vocab_size":256,"hidden_size":3072,
+    \\ "num_hidden_layers":3,"intermediate_size":1536,"max_position_embeddings":4096,"rms_norm_eps":1e-5,"hidden_act":"silu","eos_token_id":247,
+    \\ "num_attention_heads":32,"swa_num_attention_heads":64,"q_lora_rank":1024,"kv_lora_rank":512,"qk_nope_head_dim":192,"qk_rope_head_dim":64,
+    \\ "v_head_dim":256,"swa_qk_nope_head_dim":192,"swa_qk_rope_head_dim":64,"swa_v_head_dim":256,"sliding_window":512,
+    \\ "layer_types":["deepseek_sparse_attention","sliding_attention","deepseek_sparse_attention"],
+    \\ "rope_parameters":{"sliding_attention":{"rope_theta":10000,"rope_type":"default"},"deepseek_sparse_attention":{"rope_theta":10000000,"rope_type":"default"}},
+    \\ "index_topk":2048,"index_n_heads":16,"index_head_dim":128,"compressed_indexer_compress_ratio":4,
+    \\ "mlp_layer_types":["dense","sparse","sparse"],"moe_intermediate_size":1536,"routed_expert_hidden_size":1536,
+    \\ "n_routed_experts":17,"n_shared_experts":1,"num_experts_per_tok":16,"routed_scaling_factor":3.998,"norm_topk_prob":true,"n_group":1,
+    \\ "topk_group":1,"swiglu_limit":10,"hc_mult":4,"hc_magnitude":2.0,"hc_eps":1e-6,
+    \\ "engram_layer_ids":[2],"engram_max_ngram_size":3,"engram_n_head_per_ngram":4,"engram_n_embed_per_ngram":64,"engram_pad_id":248,"engram_seed":0,
+    \\ "engram_layer_head_vocab_sizes":{"2":[[101,103,107,109],[113,127,131,137]]}}}
+;
+
 pub const Format = struct {
     /// The experts' affine codes have this many bits; every other matrix the release tool packs has eight. Null: floats.
     bits: ?u5 = null,
@@ -32,10 +48,11 @@ pub const Format = struct {
     decoded: bool = false,
     /// Every tensor in the type the release has it in; F32 otherwise.
     released: bool = false,
+    /// The release's widths, codes drawn at random (`wide_json`); needs `bits`. The numbers are the same whether `released` or not.
+    wide: bool = false,
 };
 
 const lookup = 250;
-const table_rows = [_]u64{ 928, 1278 };
 
 /// A tensor's draws: SplitMix64 seeded by its name's FNV-1a hash, the top 24 bits, in [-1, 1).
 const Draws = struct {
@@ -134,6 +151,9 @@ const Pack = struct {
         const near_one = std.mem.endsWith(u8, name, "_scale") or (std.mem.indexOf(u8, name, "norm") != null and std.mem.endsWith(u8, name, ".weight"));
         const scale = scaleOf(name);
         for (out) |*x| x.* = if (near_one) 1 + d.next() / 4 else d.next() * scale;
+        if (p.format.wide) for (out) |*x| {
+            x.* = bf16(x.*);
+        };
         return out;
     }
 
@@ -145,9 +165,24 @@ const Pack = struct {
     /// A matrix the release tool packs.
     fn matrix(p: *Pack, comptime fmt: []const u8, args: anytype, shape: []const u64) !void {
         const name = try std.fmt.allocPrint(p.a, fmt, args);
+        const bits: u5 = if (std.mem.indexOf(u8, name, ".experts.") == null) 8 else p.format.bits orelse 0;
+        if (p.format.wide) {
+            var count: u64 = 1;
+            for (shape) |n| count *= n;
+            const words = try p.a.alloc(u32, @intCast(count * bits / 32));
+            var r: std.Random.SplitMix64 = .init(count);
+            for (words) |*w| w.* = @truncate(r.next() >> 20);
+            const scales = try p.a.alloc(f32, @intCast(count / config.group));
+            const biases = try p.a.alloc(f32, scales.len);
+            // Rows of length one, about.
+            const top: f32 = @floatFromInt((@as(u32, 1) << bits) - 1);
+            const step = 3.46 / (top * @sqrt(@as(f32, @floatFromInt(shape[shape.len - 1]))));
+            @memset(scales, bf16(step));
+            @memset(biases, bf16(-step * top / 2));
+            return p.coded(name, bits, shape, words, scales, biases);
+        }
         const x = try p.values(name, shape);
-        const wanted = p.format.bits orelse return p.numbers(name, shape, x);
-        const bits: u5 = if (std.mem.indexOf(u8, name, ".experts.") != null) wanted else 8;
+        if (p.format.bits == null) return p.numbers(name, shape, x);
         const groups = x.len / config.group;
         const scales = try p.a.alloc(f32, groups);
         const biases = try p.a.alloc(f32, groups);
@@ -167,6 +202,10 @@ const Pack = struct {
             }
         }
         if (p.format.decoded) return p.put(name, .F32, shape, std.mem.sliceAsBytes(x));
+        return p.coded(name, bits, shape, words, scales, biases);
+    }
+
+    fn coded(p: *Pack, name: []const u8, bits: u5, shape: []const u64, words: []const u32, scales: []const f32, biases: []const f32) !void {
         const outer = shape[0 .. shape.len - 1];
         const in = shape[shape.len - 1];
         const stem = if (std.mem.endsWith(u8, name, ".weight")) name[0 .. name.len - ".weight".len] else name;
@@ -176,10 +215,10 @@ const Pack = struct {
         try p.halves(try std.fmt.allocPrint(p.a, "{s}.biases", .{stem}), side, biases);
     }
 
-    fn swiglu(p: *Pack, comptime at: []const u8, args: anytype) !void {
-        try p.matrix(at ++ "gate_proj.weight", args, &.{ 128, 64 });
-        try p.matrix(at ++ "up_proj.weight", args, &.{ 128, 64 });
-        try p.matrix(at ++ "down_proj.weight", args, &.{ 64, 128 });
+    fn swiglu(p: *Pack, comptime at: []const u8, args: anytype, inner: u64) !void {
+        try p.matrix(at ++ "gate_proj.weight", args, &.{ inner, p.cfg.hidden_size });
+        try p.matrix(at ++ "up_proj.weight", args, &.{ inner, p.cfg.hidden_size });
+        try p.matrix(at ++ "down_proj.weight", args, &.{ p.cfg.hidden_size, inner });
     }
 
     /// An Engram table: each row's largest number is code 448, and all of it is worked out in BF16 as the reference does.
@@ -205,49 +244,54 @@ const Pack = struct {
         try p.put(try std.fmt.allocPrint(p.a, "{s}.scales", .{stem}), .BF16, &.{ rows, 1 }, std.mem.sliceAsBytes(scales));
     }
 
-    fn engram(p: *Pack, layer: usize, rows: u64) !void {
+    fn engram(p: *Pack, layer: usize) !void {
+        const c = p.cfg;
+        const wide = c.hidden_size;
         const at = "model.layers.{d}.engram_layer.";
-        try p.table(layer, rows);
+        try p.table(layer, c.tableRows(@intCast(layer + 1)));
         const map = try p.a.alloc(i32, lookup);
         for (map, 0..) |*x, i| x.* = @intCast(i % 193);
         try p.put(try std.fmt.allocPrint(p.a, at ++ "lookup_table", .{layer}), .I32, &.{lookup}, std.mem.sliceAsBytes(map));
-        for (0..8) |h| try p.float(at ++ "lookup_per_head_norms.{d}.weight", .{ layer, h }, &.{16});
-        try p.matrix(at ++ "value_proj.weight", .{layer}, &.{ 64, 128 });
-        try p.float(at ++ "value_proj.bias", .{layer}, &.{64});
-        for (0..4) |s| {
-            try p.matrix(at ++ "key_projs.{d}.weight", .{ layer, s }, &.{ 64, 128 });
-            try p.float(at ++ "key_projs.{d}.bias", .{ layer, s }, &.{64});
-            try p.float(at ++ "norm_key.{d}.weight", .{ layer, s }, &.{64});
-            try p.float(at ++ "norm_query.{d}.weight", .{ layer, s }, &.{64});
-            try p.float(at ++ "unified_per_hc_scales.{d}", .{ layer, s }, &.{64});
+        for (0..c.hashHeads()) |h| try p.float(at ++ "lookup_per_head_norms.{d}.weight", .{ layer, h }, &.{c.hashWidth()});
+        const found: u64 = c.hashHeads() * c.hashWidth();
+        try p.matrix(at ++ "value_proj.weight", .{layer}, &.{ wide, found });
+        try p.float(at ++ "value_proj.bias", .{layer}, &.{wide});
+        for (0..c.hc_mult) |s| {
+            try p.matrix(at ++ "key_projs.{d}.weight", .{ layer, s }, &.{ wide, found });
+            try p.float(at ++ "key_projs.{d}.bias", .{ layer, s }, &.{wide});
+            try p.float(at ++ "norm_key.{d}.weight", .{ layer, s }, &.{wide});
+            try p.float(at ++ "norm_query.{d}.weight", .{ layer, s }, &.{wide});
+            try p.float(at ++ "unified_per_hc_scales.{d}", .{ layer, s }, &.{wide});
         }
-        try p.float(at ++ "unified_pre_gamma", .{layer}, &.{64});
+        try p.float(at ++ "unified_pre_gamma", .{layer}, &.{wide});
     }
 
     fn attention(p: *Pack, layer: usize) !void {
+        const c = p.cfg;
+        const wide = c.hidden_size;
         const at = "model.layers.{d}.self_attn.";
-        const indexed = layer < 2 or layer == 5;
-        const heads: u64 = if (indexed) 4 else 8;
-        try p.matrix(at ++ "q_a_proj.weight", .{layer}, &.{ 64, 64 });
-        try p.float(at ++ "q_a_layernorm.weight", .{layer}, &.{64});
-        try p.matrix(at ++ "q_b_proj.weight", .{layer}, &.{ heads * 32, 64 });
-        try p.matrix(at ++ "kv_a_proj_with_mqa.weight", .{layer}, &.{ 72, 64 });
-        try p.float(at ++ "kv_a_layernorm.weight", .{layer}, &.{64});
-        try p.matrix(at ++ "kv_b_proj.weight", .{layer}, &.{ heads * 56, 64 });
-        try p.matrix(at ++ "linear_gate.weight", .{layer}, &.{ heads * 32, 64 });
+        const heads: u64 = c.heads(layer);
+        try p.matrix(at ++ "q_a_proj.weight", .{layer}, &.{ c.q_lora_rank, wide });
+        try p.float(at ++ "q_a_layernorm.weight", .{layer}, &.{c.q_lora_rank});
+        try p.matrix(at ++ "q_b_proj.weight", .{layer}, &.{ heads * (c.qk_nope_head_dim + c.qk_rope_head_dim), c.q_lora_rank });
+        try p.matrix(at ++ "kv_a_proj_with_mqa.weight", .{layer}, &.{ c.kv_lora_rank + c.qk_rope_head_dim, wide });
+        try p.float(at ++ "kv_a_layernorm.weight", .{layer}, &.{c.kv_lora_rank});
+        try p.matrix(at ++ "kv_b_proj.weight", .{layer}, &.{ heads * (c.qk_nope_head_dim + c.v_head_dim), c.kv_lora_rank });
+        try p.matrix(at ++ "linear_gate.weight", .{layer}, &.{ heads * c.v_head_dim, wide });
         try p.float(at ++ "learnable_sink_param", .{layer}, &.{heads});
-        try p.matrix(at ++ "o_proj.weight", .{layer}, &.{ 64, heads * 32 });
-        try p.float(at ++ "post_proj_norm.weight", .{layer}, &.{64});
-        if (!indexed) return;
+        try p.matrix(at ++ "o_proj.weight", .{layer}, &.{ wide, heads * c.v_head_dim });
+        try p.float(at ++ "post_proj_norm.weight", .{layer}, &.{wide});
+        if (!c.indexed(layer)) return;
         const index = at ++ "compressed_indexer.";
-        try p.float(index ++ "query_projection.weight", .{layer}, &.{ 128, 64 });
-        try p.float(index ++ "token_key_projection.weight", .{layer}, &.{ 16, 64 });
-        try p.float(index ++ "token_key_norm.weight", .{layer}, &.{16});
-        try p.float(index ++ "key_value_projection.weight", .{layer}, &.{ 16, 16 });
-        try p.float(index ++ "key_gate_projection.weight", .{layer}, &.{ 16, 16 });
-        try p.float(index ++ "intra_group_ape", .{layer}, &.{ 4, 16 });
-        try p.float(index ++ "key_norm.weight", .{layer}, &.{16});
-        try p.float(index ++ "head_weight_projection.weight", .{layer}, &.{ 8, 64 });
+        const key = c.index_head_dim;
+        try p.float(index ++ "query_projection.weight", .{layer}, &.{ c.index_n_heads * key, c.q_lora_rank });
+        try p.float(index ++ "token_key_projection.weight", .{layer}, &.{ key, wide });
+        try p.float(index ++ "token_key_norm.weight", .{layer}, &.{key});
+        try p.float(index ++ "key_value_projection.weight", .{layer}, &.{ key, key });
+        try p.float(index ++ "key_gate_projection.weight", .{layer}, &.{ key, key });
+        try p.float(index ++ "intra_group_ape", .{layer}, &.{ config.pool, key });
+        try p.float(index ++ "key_norm.weight", .{layer}, &.{key});
+        try p.float(index ++ "head_weight_projection.weight", .{layer}, &.{ c.index_n_heads, wide });
     }
 
     fn file(p: *Pack) ![]const u8 {
@@ -263,44 +307,49 @@ const Pack = struct {
 /// The pack, or the part of it one rank of a pair holds.
 pub fn files(a: std.mem.Allocator, format: Format, part: ?shard.Shard) ![]const fx.File {
     const none: fx.MemDir = .{ .files = &.{} };
+    const json = if (format.wide) wide_json else config_json;
     var parsed: kit.abi.plugin.Parsed = .{};
-    if (!config.parse(&none.packDir(), .of(config_json), .{}, null, true, &parsed).isOk()) return error.FixtureConfig;
+    if (!config.parse(&none.packDir(), .of(json), .{}, null, true, &parsed).isOk()) return error.FixtureConfig;
     defer config.freeParsed(&parsed);
-    var p: Pack = .{ .t = .init(a, 0), .a = a, .cfg = config.of(&parsed), .format = format, .part = part };
-    try p.float("model.embed_tokens.weight", .{}, &.{ 256, 64 });
-    try p.float("model.norm.weight", .{}, &.{64});
-    try p.matrix("lm_head.weight", .{}, &.{ 256, 64 });
-    try p.float("model.hc_head.hc_head_fn", .{}, &.{ 4, 256 });
-    try p.float("model.hc_head.hc_head_base", .{}, &.{4});
+    const c = config.of(&parsed);
+    const wide = c.hidden_size;
+    var p: Pack = .{ .t = .init(a, 0), .a = a, .cfg = c, .format = format, .part = part };
+    try p.float("model.embed_tokens.weight", .{}, &.{ c.vocab_size, wide });
+    try p.float("model.norm.weight", .{}, &.{wide});
+    try p.matrix("lm_head.weight", .{}, &.{ c.vocab_size, wide });
+    try p.float("model.hc_head.hc_head_fn", .{}, &.{ c.hc_mult, c.hc_mult * wide });
+    try p.float("model.hc_head.hc_head_base", .{}, &.{c.hc_mult});
     try p.float("model.hc_head.hc_head_scale", .{}, &.{1});
-    for (0..layers) |i| {
+    for (0..c.num_hidden_layers) |i| {
         const at = "model.layers.{d}.";
         inline for (.{ "attn", "mlp" }) |half| {
-            try p.float(at ++ "hc_" ++ half ++ "_layer.hc_pre.hc_fn", .{i}, &.{ 8, 256 });
-            try p.float(at ++ "hc_" ++ half ++ "_layer.hc_pre.hc_base", .{i}, &.{8});
+            try p.float(at ++ "hc_" ++ half ++ "_layer.hc_pre.hc_fn", .{i}, &.{ 2 * c.hc_mult, c.hc_mult * wide });
+            try p.float(at ++ "hc_" ++ half ++ "_layer.hc_pre.hc_base", .{i}, &.{2 * c.hc_mult});
             try p.float(at ++ "hc_" ++ half ++ "_layer.hc_pre.hc_scale", .{i}, &.{2});
         }
-        try p.float(at ++ "input_layernorm.weight", .{i}, &.{64});
-        try p.float(at ++ "post_attention_layernorm.weight", .{i}, &.{64});
+        try p.float(at ++ "input_layernorm.weight", .{i}, &.{wide});
+        try p.float(at ++ "post_attention_layernorm.weight", .{i}, &.{wide});
         try p.attention(i);
-        if (i == 1) try p.engram(i, table_rows[0]);
-        if (i == 4) try p.engram(i, table_rows[1]);
-        if (i == 0) {
-            try p.swiglu(at ++ "mlp.", .{i});
-            try p.float(at ++ "mlp.post_fc2_norm.weight", .{i}, &.{64});
+        if (std.mem.indexOfScalar(u32, c.engram_layer_ids, @intCast(i + 1)) != null) try p.engram(i);
+        if (c.mlp_layer_types[i] == .dense) {
+            try p.swiglu(at ++ "mlp.", .{i}, c.intermediate_size);
+            try p.float(at ++ "mlp.post_fc2_norm.weight", .{i}, &.{wide});
             continue;
         }
-        try p.float(at ++ "mlp.gate.weight", .{i}, &.{ 8, 64 });
-        try p.float(at ++ "mlp.gate.e_score_correction_bias", .{i}, &.{8});
-        try p.matrix(at ++ "mlp.routed_expert_down_proj.weight", .{i}, &.{ 64, 64 });
-        try p.matrix(at ++ "mlp.routed_expert_up_proj.weight", .{i}, &.{ 64, 64 });
-        try p.matrix(at ++ "mlp.experts.gate_up_proj", .{i}, &.{ 8, 256, 64 });
-        try p.matrix(at ++ "mlp.experts.down_proj", .{i}, &.{ 8, 64, 128 });
-        try p.swiglu(at ++ "mlp.shared_experts.", .{i});
-        try p.float(at ++ "mlp.combine_output_norm.weight", .{i}, &.{64});
+        const n = c.n_routed_experts;
+        const k = c.routed_expert_hidden_size;
+        const inner = c.moe_intermediate_size;
+        try p.float(at ++ "mlp.gate.weight", .{i}, &.{ n, wide });
+        try p.float(at ++ "mlp.gate.e_score_correction_bias", .{i}, &.{n});
+        try p.matrix(at ++ "mlp.routed_expert_down_proj.weight", .{i}, &.{ k, wide });
+        try p.matrix(at ++ "mlp.routed_expert_up_proj.weight", .{i}, &.{ wide, k });
+        try p.matrix(at ++ "mlp.experts.gate_up_proj", .{i}, &.{ n, 2 * inner, k });
+        try p.matrix(at ++ "mlp.experts.down_proj", .{i}, &.{ n, k, inner });
+        try p.swiglu(at ++ "mlp.shared_experts.", .{i}, inner);
+        try p.float(at ++ "mlp.combine_output_norm.weight", .{i}, &.{wide});
     }
     return a.dupe(fx.File, &.{
-        .{ .name = "config.json", .bytes = config_json },
+        .{ .name = "config.json", .bytes = json },
         .{ .name = "tokenizer.json", .bytes = try tokenizer.json(a, &.{}) },
         .{ .name = "tokenizer_config.json", .bytes =
         \\{"chat_template":"{% for m in messages %}{{ m.role }}: {{ m.content }}\n{% endfor %}"}

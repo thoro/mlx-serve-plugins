@@ -1,111 +1,185 @@
 //! Attention over a cache of latent rows. `kv_b` would turn a latent into every head's key and value; here it is applied to the queries and
 //! to the weighted sums of latents instead, which is the same product and needs nothing per head and cached token but a score.
+//! `rowsOf` and `attend` take what the kernels of the same work take, and serve where those do not.
 
 const std = @import("std");
 const kit = @import("mlx_serve");
+const fast = @import("fast/fast.zig");
+const declined = @import("declined.zig");
 const weights = @import("weights.zig");
 const indexer = @import("indexer.zig");
-const Config = @import("../config.zig").Config;
+const facts = @import("rows.zig");
+const config = @import("../config.zig");
+const Config = config.Config;
 
 const mlx = kit.mlx;
 const kv = kit.bases.kv;
 const A = mlx.mlx_array;
 const Graph = kit.mlx_ops.Graph;
 const Ctx = kit.bases.block.Ctx;
-const Linear = weights.Linear;
+const Matrix = weights.Matrix;
 const Reader = weights.Reader;
 const shape = kit.mlx_ops.shape;
+const dtype = kit.mlx_ops.dtype;
 
 pub const Attention = struct {
-    q_a: Linear,
+    q_a: Matrix,
     q_norm: A,
-    q_b: Linear,
-    kv_a: Linear,
+    q_b: Matrix,
+    kv_a: Matrix,
     kv_norm: A,
-    /// Each of this rank's heads' rows from a latent to its key, then those to its value.
-    kv_b: weights.Bank,
-    gate: Linear,
-    /// `[heads, 1, 1]`: the score of a key that every row has and whose value is zero.
-    sink: A,
-    out: Linear,
+    /// Of each of this rank's heads the rows from a latent to its key, then those to its value.
+    kv_b: Matrix,
+    gate: Matrix,
+    /// A head's score of a key that every row has and whose value is zero.
+    sinks: A,
+    out: Matrix,
     index: ?indexer.Indexer,
 
     pub fn read(r: *const Reader, i: usize) !Attention {
-        const cfg = r.cfg;
         const at = "model.layers.{d}.self_attn.";
-        const n: c_int = @intCast(cfg.heads(i) / r.tp.world_size);
         return .{
-            .q_a = try r.linear(at ++ "q_a_proj", .{i}),
+            .q_a = try r.matrix(at ++ "q_a_proj", .{i}),
             .q_norm = try r.get(at ++ "q_a_layernorm.weight", .{i}),
-            .q_b = try r.linear(at ++ "q_b_proj", .{i}),
-            .kv_a = try r.linear(at ++ "kv_a_proj_with_mqa", .{i}),
+            .q_b = try r.matrix(at ++ "q_b_proj", .{i}),
+            .kv_a = try r.matrix(at ++ "kv_a_proj_with_mqa", .{i}),
             .kv_norm = try r.get(at ++ "kv_a_layernorm.weight", .{i}),
-            .kv_b = try r.bank(at ++ "kv_b_proj", at ++ "kv_b_proj.weight", .{i}, n),
-            .gate = try r.linear(at ++ "linear_gate", .{i}),
-            .sink = try r.g.reshape(try r.get(at ++ "learnable_sink_param", .{i}), &.{ n, 1, 1 }),
-            .out = try r.linear(at ++ "o_proj", .{i}),
-            .index = if (cfg.indexed(i)) try .read(r, i) else null,
+            .kv_b = try r.matrix(at ++ "kv_b_proj", .{i}),
+            .gate = try r.matrix(at ++ "linear_gate", .{i}),
+            .sinks = try r.get(at ++ "learnable_sink_param", .{i}),
+            .out = try r.matrix(at ++ "o_proj", .{i}),
+            .index = if (r.cfg.indexed(i)) try .read(r, i) else null,
         };
     }
 };
 
-/// `[1, 1, rows, tokens]`, true where a row may read a cached token: all up to its own, or the newest of them.
-pub const Masks = struct {
-    past: A,
-    window: A,
+/// What the layers cache beside the KV rows: every row's token id, and the index rows of the indexed layers so far.
+pub const Beside = struct { ids: A, index: []A };
 
-    pub fn build(g: *Graph, cfg: *const Config, c: *const Ctx) !Masks {
-        const end: c_int = @as(c_int, @intCast(c.offset())) + c.rows;
-        const window: c_int = @intCast(cfg.sliding_window);
-        return .{ .past = try band(g, c.rows, end, end), .window = try band(g, c.rows, @min(end, c.rows + window - 1), window) };
-    }
-
-    /// The newest row's token is the last; each row reads `window` tokens up to its own.
-    fn band(g: *Graph, rows: c_int, tokens: c_int, window: c_int) !A {
-        const token = try g.arange(0, @floatFromInt(tokens), 1, .int32);
-        const own = try g.reshape(try g.arange(@floatFromInt(tokens - rows), @floatFromInt(tokens), 1, .int32), &.{ rows, 1 });
-        const width = try g.fromSlice(i32, &.{window}, &.{1});
-        const reads = try g.call(mlx.mlx_logical_and, .{ try g.call(mlx.mlx_less_equal, .{ token, own }), try g.greater(token, try g.sub(own, width)) });
-        return g.reshape(reads, &.{ 1, 1, rows, tokens });
-    }
-};
-
-/// This rank's part, in F32, of the attention over `x` `[1, rows, hidden]`. `ids` is what a window layer caches for the n-grams.
-pub fn attention(cfg: *const Config, m: *const Attention, c: *const Ctx, x: A, masks: Masks, ids: A) !A {
+/// This rank's part of the attention over the rows `x` `[rows, hidden]`, before the ranks' sum.
+pub fn attention(cfg: *const Config, m: *const Attention, c: *const Ctx, rows: *const facts.Rows, beside: *const Beside, x: A) !A {
     const g = c.g;
-    const nope: c_int = @intCast(cfg.qk_nope_head_dim);
-    const rope: c_int = @intCast(cfg.qk_rope_head_dim);
-    const rank: c_int = @intCast(cfg.kv_lora_rank);
-    const theta = cfg.theta(c.layer);
-    const first: c_int = @intCast(c.offset());
+    const angles = if (m.index != null) rows.indexed else rows.window;
+    const own = try rowsOf(g, try m.kv_a.times(g, x), m.kv_norm, angles, cfg.rms_norm_eps);
+    const extra = if (cfg.guest(c.layer)) |i| try g.concat(&.{ beside.ids, beside.index[i] }, 1) else if (m.index != null) beside.index[c.layer] else beside.ids;
 
-    const low = try g.expandDims(try m.kv_a.forward(g, x), 1);
-    const latent = try g.rmsNorm(try g.sliceAxis(low, 3, 0, rank), m.kv_norm, cfg.rms_norm_eps);
-    const row = try g.concat(&.{ latent, try weights.rotated(g, try g.sliceAxis(low, 3, rank, rank + rope), theta, first, 1) }, 3);
-    var view = if (m.index) |*i|
-        try kv.append(c, row, try indexer.indexRows(cfg, i, c, x), 0)
-    else
-        try kv.appendSliding(c, c.cache(), row, ids, @intCast(shape(masks.window)[3]), cfg.sliding_window, kit.config.sliding_ring.rows(cfg.sliding_window));
-    defer kv.release(c, &view);
-    const cached: A = .{ .ctx = view.k.ctx };
+    const views = try g.a.alloc(kit.abi.plugin.KvView, rows.users);
+    defer g.a.free(views);
+    @memset(views, .{});
+    defer for (views) |*v| kv.release(c, v);
+    const keys = try g.a.alloc(A, 2 * rows.users);
+    defer g.a.free(keys);
+    const held = keys[rows.users..];
+    const each: u32 = @intCast(rows.each);
+    const window: u32 = if (m.index != null) 0 else cfg.sliding_window;
+    const ring = if (m.index != null) 0 else kit.config.sliding_ring.rows(window);
+    for (views, c.caches[0..rows.users], 0..) |*v, cache, u| {
+        const k = try lone(g, try rows.of(g, own, u));
+        const newest = if (m.index != null) 0 else @min(c.positions[u] + each, window + each - 1);
+        v.* = try kv.appendSliding(c, cache, k, try lone(g, try rows.of(g, extra, u)), newest, window, ring);
+        keys[u] = .{ .ctx = v.k.ctx };
+        held[u] = .{ .ctx = v.v.ctx };
+    }
 
-    const q_low = try g.rmsNorm(try m.q_a.forward(g, x), m.q_norm, cfg.rms_norm_eps);
-    const heads = try g.astype(try g.splitHeads(try m.q_b.forward(g, q_low), shape(m.sink)[0], nope + rope), .float32);
-    const q = try g.mulScalar(heads, 1 / @sqrt(@as(f32, @floatFromInt(nope + rope))));
-    const q_row = try g.concat(&.{ try (try m.kv_b.rows(g, 0, nope)).back(g, try g.sliceAxis(q, 3, 0, nope)), try weights.rotated(g, try g.sliceAxis(q, 3, nope, nope + rope), theta, first, 1) }, 3);
-    const mask = if (m.index) |*i| try indexer.chosen(cfg, i, c, x, q_low, .{ .ctx = view.v.ctx }, masks.past) else masks.window;
-    const summed = try read(g, q_row, cached, mask, m.sink, rank);
-    const values = try m.kv_b.rows(g, nope, nope + @as(c_int, @intCast(cfg.v_head_dim)));
-    const gated = try g.mul(try g.mergeHeads(try values.each(g, summed)), try g.sigmoid(try m.gate.forward(g, x)));
-    return weights.part(g, &m.out, gated);
+    const q_low = try g.astype(try g.rmsNorm(try m.q_a.times(g, x), m.q_norm, cfg.rms_norm_eps), dtype(x));
+    const picks = if (m.index) |*i| try indexer.picks(cfg, i, g, rows, held, x, q_low) else null;
+    const reads = try g.a.alloc(fast.attn.Row, rows.tokens.len);
+    defer g.a.free(reads);
+    for (reads, rows.tokens, 0..) |*r, t, i| {
+        const cap: u32 = @intCast(shape(keys[t.user])[2]);
+        if (m.index != null) r.* = fast.indexer.run(t, picks != null, cap) else {
+            const end = cap - each + @as(u32, @intCast(i % rows.each)) + 1;
+            r.* = .{ .user = t.user, .first = end -| window, .count = @min(end, window), .cap = cap };
+        }
+    }
+    const values = try attend(cfg, g, &.{
+        .q = try m.q_b.times(g, q_low),
+        .angles = angles,
+        .kv_b = m.kv_b.codes(),
+        .kv = keys[0..rows.users],
+        .rows = reads,
+        .picks = picks,
+        .sinks = m.sinks,
+        .gate = try m.gate.times(g, x),
+    }, m.kv_b.bits);
+    // A cached row that no layer of this forward reads would wait, with all it is made of, until one does.
+    return facts.after(g, try m.out.times(g, values), held);
 }
 
-/// Each head's and row's sum of the latents it reads, `[1, heads, rows, rank]` in F32. The sink is one more key in the softmax, with a value
-/// of zero: the sum over the others shrinks by the share it takes.
-fn read(g: *Graph, q: A, cached: A, mask: A, sink: A, rank: c_int) !A {
-    const wide = try g.astype(cached, .float32);
-    const all = try g.matmul(q, try g.transpose(wide, &.{ 0, 1, 3, 2 }));
-    const scores = try g.where(mask, all, try g.scalar(-std.math.inf(f32), .float32));
-    const kept = try g.sigmoid(try g.sub(try g.call(mlx.mlx_logsumexp_axis, .{ scores, 3, true }), sink));
-    return g.mul(try g.matmul(try g.softmax(scores, 3, true), try g.sliceAxis(wide, 3, 0, rank)), kept);
+/// One user's rows as a cache takes them.
+fn lone(g: *Graph, x: A) !A {
+    return g.reshape(x, &.{ 1, 1, shape(x)[0], shape(x)[1] });
+}
+
+/// The rows the cache keeps, from kv_a's product `x`: the latent normed, the rotary part turned.
+fn rowsOf(g: *Graph, x: A, norm: A, angles: A, eps: f32) !A {
+    if (try fast.attn.kvRows(g, x, norm, angles, eps)) |y| return y;
+    const rank = shape(norm)[0];
+    const latent = try g.astype(try g.rmsNorm(try g.sliceAxis(x, 1, 0, rank), norm, eps), dtype(x));
+    return g.concat(&.{ latent, try facts.turned(g, try g.sliceAxis(x, 1, rank, shape(x)[1]), angles) }, 1);
+}
+
+/// o_proj's input: every head's values times its gate. `bits` is zero for a `kv_b` of floats.
+fn attend(cfg: *const Config, g: *Graph, c: *const fast.attn.Call, bits: c_int) !A {
+    if (try fast.attn.attend(g, c)) |y| return y;
+    declined.note(.attention, fast.attn.refusal(g.s, c));
+    const heads = shape(c.sinks)[0];
+    const nope: c_int = @intCast(cfg.qk_nope_head_dim);
+    const rope: c_int = @intCast(cfg.qk_rope_head_dim);
+    const wide: c_int = @intCast(cfg.v_head_dim);
+    const kv_b: Matrix = .{ .w = c.kv_b.w, .s = c.kv_b.scales, .b = c.kv_b.biases, .bits = bits };
+    const each = try kv_b.as(g, &.{ heads, nope + wide });
+    const to_keys = try each.rows(g, 0, nope);
+    const to_values = try each.rows(g, nope, nope + wide);
+    const sinks = try g.reshape(c.sinks, &.{ heads, 1, 1 });
+    const out = try g.a.alloc(A, c.kv.len);
+    defer g.a.free(out);
+    var from: usize = 0;
+    for (c.kv, out, 0..) |held, *o, u| {
+        var to = from;
+        while (to < c.rows.len and c.rows[to].user == u) to += 1;
+        const n: c_int = @intCast(to - from);
+        const cut = [2]c_int{ @intCast(from), @intCast(to) };
+        const cached = try g.astype(try g.reshape(held, &.{ -1, shape(held)[3] }), .float32);
+        const split = try g.reshape(try g.sliceAxis(c.q, 0, cut[0], cut[1]), &.{ n, heads, nope + rope });
+        const q = try g.mulScalar(try g.astype(try g.transpose(split, &.{ 1, 0, 2 }), .float32), 1 / @sqrt(@as(f32, @floatFromInt(nope + rope))));
+        const turned = try facts.turned(g, try g.sliceAxis(q, 2, nope, nope + rope), try g.sliceAxis(c.angles, 0, cut[0], cut[1]));
+        const row = try g.concat(&.{ try to_keys.back(g, try g.sliceAxis(q, 2, 0, nope)), turned }, 2);
+        const reads = try mask(g, c.rows[from..to], if (c.picks) |p| try g.sliceAxis(p, 0, cut[0], cut[1]) else null, shape(cached)[0]);
+        const summed = try read(g, row, cached, reads, sinks, @intCast(cfg.kv_lora_rank));
+        o.* = try g.reshape(try g.transpose(try to_values.each(g, summed), &.{ 1, 0, 2 }), &.{ n, heads * wide });
+        from = to;
+    }
+    return g.astype(try g.mul(try g.concat(out, 0), try g.sigmoid(c.gate)), dtype(c.q));
+}
+
+/// `[rows, tokens]`, true where a row reads a token of its user's cache: its run, and the groups it picked.
+fn mask(g: *Graph, rows: []const fast.attn.Row, picks: ?A, tokens: c_int) !A {
+    const n: c_int = @intCast(rows.len);
+    const ends = try g.a.alloc(i32, 2 * rows.len);
+    defer g.a.free(ends);
+    for (rows, ends[0..rows.len], ends[rows.len..]) |r, *a, *b| {
+        a.* = @intCast(r.first);
+        b.* = @intCast(r.first + r.count);
+    }
+    const token = try g.arange(0, @floatFromInt(tokens), 1, .int32);
+    const from = try g.fromSlice(i32, ends[0..rows.len], &.{ n, 1 });
+    const to = try g.fromSlice(i32, ends[rows.len..], &.{ n, 1 });
+    const own = try g.call(mlx.mlx_logical_and, .{ try g.call(mlx.mlx_greater_equal, .{ token, from }), try g.less(token, to) });
+    const p = picks orelse return own;
+    const groups = @divFloor(tokens + config.pool - 1, config.pool);
+    // The picks below zero go to a group behind the last.
+    const none = try g.fromSlice(i32, &.{0}, &.{1});
+    const at = try g.where(try g.less(p, none), try g.fromSlice(i32, &.{groups}, &.{1}), p);
+    const hit = try g.call(mlx.mlx_put_along_axis, .{ try g.zeros(&.{ n, groups + 1 }, .bool_), at, try g.ones(&.{1}, .bool_), 1 });
+    return g.call(mlx.mlx_logical_or, .{ own, try g.sliceAxis(try g.repeat(hit, config.pool, 1), 1, 0, tokens) });
+}
+
+/// Each head's and row's sum of the latents it reads, `[heads, rows, rank]`. The sink is one more key in the softmax, with a value of zero:
+/// the sum over the others shrinks by the share it takes.
+fn read(g: *Graph, q: A, cached: A, reads: A, sinks: A, rank: c_int) !A {
+    const all = try g.matmul(q, try g.transpose(cached, &.{ 1, 0 }));
+    const scores = try g.where(reads, all, try g.scalar(-std.math.inf(f32), .float32));
+    const kept = try g.sigmoid(try g.sub(try g.call(mlx.mlx_logsumexp_axis, .{ scores, 2, true }), sinks));
+    return g.mul(try g.matmul(try g.softmax(scores, 2, true), try g.sliceAxis(cached, 1, 0, rank)), kept);
 }

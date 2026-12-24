@@ -88,6 +88,32 @@ pub const Config = struct {
         return null;
     }
 
+    /// The indexed layer whose index rows the window layer `layer` keeps beside its own: each keeps the first ones no other has taken.
+    pub fn guest(c: *const Config, layer: usize) ?usize {
+        if (c.indexed(layer)) return null;
+        var waiting: usize = 0;
+        var taken: usize = 0;
+        for (0..layer) |i| {
+            if (c.indexed(i)) waiting += 1 else if (waiting > 0) {
+                waiting -= 1;
+                taken += 1;
+            }
+        }
+        if (waiting == 0) return null;
+        for (0..layer) |i| if (c.indexed(i)) {
+            if (taken == 0) return i;
+            taken -= 1;
+        };
+        unreachable;
+    }
+
+    /// The layer in whose cache a forward reads the last index rows of the indexed layer `layer`. A buffer that a forward reads and then
+    /// appends to is copied whole, and a window's is small whatever the context. The last layers have no window behind them.
+    pub fn keeper(c: *const Config, layer: usize) usize {
+        for (layer + 1..c.num_hidden_layers) |i| if (c.guest(i) == layer) return i;
+        return layer;
+    }
+
     /// The hash heads of one Engram table, and the numbers each looks up.
     pub fn hashHeads(c: *const Config) u32 {
         return (c.engram_max_ngram_size - 1) * c.engram_n_head_per_ngram;
@@ -130,7 +156,7 @@ pub const Config = struct {
         }
         return c.layer_types.len == c.num_hidden_layers and c.mlp_layer_types.len == c.num_hidden_layers and c.firstWindow() != null and
             c.swa_qk_nope_head_dim == c.qk_nope_head_dim and c.swa_qk_rope_head_dim == c.qk_rope_head_dim and c.swa_v_head_dim == c.v_head_dim and
-            c.qk_rope_head_dim % 2 == 0 and c.index_head_dim >= c.qk_rope_head_dim and c.index_topk % c.compressed_indexer_compress_ratio == 0 and
+            c.qk_rope_head_dim % 2 == 0 and c.index_head_dim >= c.qk_rope_head_dim and c.compressed_indexer_compress_ratio == pool and c.index_topk % pool == 0 and
             c.num_experts_per_tok < c.n_routed_experts and c.n_shared_experts == 1 and c.norm_topk_prob and c.n_group == 1 and c.topk_group == 1 and
             !c.attention_bias and !c.tie_word_embeddings;
     }
@@ -211,10 +237,35 @@ pub fn silent(p: *const abi.Parsed) [3]u32 {
     return .{ root(p).text_config.engram_pad_id, root(p).image_token_id, root(p).video_token_id };
 }
 
+/// Tokens a key of the index stands for: the kernels know no other number.
+pub const pool = 4;
+
 /// Whether the text model reads the pack's tensor `name`: not the draft layers' and not the image tower's.
 pub fn reads(name: []const u8) bool {
     for ([_][]const u8{ "model.layers.", "model.embed_tokens.", "model.hc_head.", "model.norm.", "lm_head." }) |at| if (std.mem.startsWith(u8, name, at)) return true;
     return false;
+}
+
+/// Whether the forward needs the tensor `name` in F32, whatever type the pack has it in: the router, and the norms that kernels apply.
+pub fn wide(name: []const u8) bool {
+    if (std.mem.eql(u8, name, "model.norm.weight")) return true;
+    const own = partName(name) orelse return false;
+    const all = [_][]const u8{ "input_layernorm", "self_attn.kv_a_layernorm", "self_attn.compressed_indexer.token_key_norm", "self_attn.post_proj_norm", "post_attention_layernorm", "mlp.gate", "mlp.post_fc2_norm", "mlp.combine_output_norm" };
+    for (all) |x| if (std.mem.eql(u8, own, x)) return true;
+    return false;
+}
+
+/// A layer's tensor `name` without the layer and without what a matrix's three parts end in.
+fn partName(name: []const u8) ?[]const u8 {
+    const layers = "model.layers.";
+    if (!std.mem.startsWith(u8, name, layers)) return null;
+    const at = std.mem.indexOfScalarPos(u8, name, layers.len, '.') orelse return null;
+    return stemOf(name[at + 1 ..]);
+}
+
+fn stemOf(name: []const u8) []const u8 {
+    for ([_][]const u8{ ".weight", ".scales", ".biases" }) |end| if (std.mem.endsWith(u8, name, end)) return name[0 .. name.len - end.len];
+    return name;
 }
 
 /// How the ranks of a pair share a tensor, rank 0 holding the first part: half of its rows, columns or numbers; `gate_up`, half of the gate
@@ -223,14 +274,8 @@ pub const Cut = enum { rows, cols, vec, gate_up, heads };
 
 /// Null: each rank holds the pack's tensor `name` whole.
 pub fn cutOf(name: []const u8) ?Cut {
-    var stem = name;
-    for ([_][]const u8{ ".weight", ".scales", ".biases" }) |end| if (std.mem.endsWith(u8, name, end)) {
-        stem = name[0 .. name.len - end.len];
-    };
-    if (std.mem.eql(u8, stem, "lm_head")) return .rows;
-    const layers = "model.layers.";
-    if (!std.mem.startsWith(u8, stem, layers)) return null;
-    const at = std.mem.indexOfScalarPos(u8, stem, layers.len, '.') orelse return null;
+    if (std.mem.eql(u8, stemOf(name), "lm_head")) return .rows;
+    const own = partName(name) orelse return null;
     const rules = [_]struct { []const u8, Cut }{
         .{ "self_attn.q_b_proj", .rows },
         .{ "self_attn.kv_b_proj", .rows },
@@ -247,7 +292,7 @@ pub fn cutOf(name: []const u8) ?Cut {
         .{ "mlp.experts.down_proj", .cols },
         .{ "engram_layer.multi_head_embedding.embedding", .heads },
     };
-    for (rules) |r| if (std.mem.eql(u8, stem[at + 1 ..], r[0])) return r[1];
+    for (rules) |r| if (std.mem.eql(u8, own, r[0])) return r[1];
     return null;
 }
 
@@ -304,7 +349,8 @@ comptime {
 }
 
 /// The cache of a layer, all of which is cut back with its rows. Keys: the latent row, then the rotated key all heads share. Values: on an
-/// indexed layer the index row (`src/indexer.zig`), on a window layer the token's id, which the n-grams of the next two tokens need.
+/// indexed layer the index row (`src/indexer.zig`), on a window layer the token's id, which the n-grams of the next two tokens need, and
+/// behind it its `guest`'s index row.
 pub fn entry(c: *const Config, layer: usize) abi.LayerCache {
     const indexed = c.indexed(layer);
     return .{
@@ -312,7 +358,7 @@ pub fn entry(c: *const Config, layer: usize) abi.LayerCache {
         .window = if (indexed) 0 else c.sliding_window,
         .kv_heads = 1,
         .k_dim = c.kv_lora_rank + c.qk_rope_head_dim,
-        .v_dim = if (indexed) c.index_head_dim else id_digits,
+        .v_dim = if (indexed) c.index_head_dim else id_digits + if (c.guest(layer) != null) c.index_head_dim else 0,
     };
 }
 
@@ -333,17 +379,22 @@ fn parseJson(json: []const u8, out: *abi.Parsed) abi.Verdict {
     return parse(&mem.packDir(), .of(json), .{}, null, true, out);
 }
 
-test "hy41_tp: an indexed layer caches every row with an index row, a window layer its newest rows with the token ids" {
+test "hy41_tp: an indexed layer caches every row with an index row, a window layer its newest rows with the token ids and an earlier layer's index rows" {
     var p: abi.Parsed = .{};
     try testing.expect(parseJson(fixture.config_json, &p).isOk());
     defer freeParsed(&p);
     var got: [8]abi.LayerCache = undefined;
     try testing.expectEqual(6, layout(&p, null, &got, got.len));
-    for ([_]bool{ true, true, false, false, false, true }, got[0..6]) |indexed, e| {
+    // The layer whose index rows it keeps, then the one that keeps its own.
+    for ([_]?usize{ null, null, 0, 1, null, null }, [_]usize{ 2, 3, 0, 0, 0, 5 }, got[0..6], 0..) |guest, keeper, e, i| {
+        const indexed = of(&p).indexed(i);
+        try testing.expectEqual(i < 2 or i == 5, indexed);
         try testing.expectEqual(if (indexed) abi.LayerKind.full else .sliding, e.kind);
         try testing.expectEqual(@as(u32, if (indexed) 0 else 24), e.window);
         try testing.expectEqual(64 + 8, e.k_dim);
-        try testing.expectEqual(@as(u32, if (indexed) 16 else 3), e.v_dim);
+        try testing.expectEqual(@as(u32, if (indexed) 16 else if (guest != null) 3 + 16 else 3), e.v_dim);
+        try testing.expectEqual(guest, of(&p).guest(i));
+        if (indexed) try testing.expectEqual(keeper, of(&p).keeper(i));
     }
     try testing.expectEqual(2, of(&p).firstWindow());
     try testing.expectEqual(24 + 2048, p.cache.sliding_ring);
