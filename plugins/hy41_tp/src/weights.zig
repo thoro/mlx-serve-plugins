@@ -55,6 +55,7 @@ pub const Reader = struct {
     /// Holds what is read for as long as it lives.
     g: *Graph,
     src: *Pack,
+    cfg: *const config.Config,
     tp: Tp,
 
     /// This rank's part of the pack's tensor `name`, held by `g` and still unread. The map lets go of it.
@@ -65,16 +66,20 @@ pub const Reader = struct {
         });
         const stored = r.src.tensor_parts.get(name);
         r.src.remove(name);
-        const axis = config.axisOf(name);
         if (stored) |p| {
-            if (axis != null and p.rank == r.tp.rank and p.size == r.tp.world_size) return x;
+            if (config.cutOf(name) != null and p.rank == r.tp.rank and p.size == r.tp.world_size) return x;
             kit.log.err("hy41_tp: the pack holds part {d}/{d} of {s}, which rank {d}/{d} cannot use\n", .{ p.rank, p.size, name, r.tp.rank, r.tp.world_size });
             return error.WeightLayout;
         }
-        const at = (axis orelse return x).of(shape(x).len);
-        const n = std.math.divExact(c_int, shape(x)[at], @intCast(r.tp.world_size)) catch return error.WeightLayout;
-        const rank: c_int = @intCast(r.tp.rank);
-        return g.sliceAxis(x, at, rank * n, (rank + 1) * n);
+        if (r.tp.world_size == 1) return x;
+        var whole: [8]u64 = undefined;
+        const n = shape(x).len;
+        for (whole[0..n], shape(x)) |*w, s| w.* = @intCast(s);
+        const p = try config.partOf(r.cfg, name, whole[0..n], r.tp.rank) orelse return x;
+        const seen = try g.reshape(x, &.{ @intCast(p.outer), @intCast(p.len), @intCast(p.inner) });
+        var own_shape: [3]c_int = undefined;
+        for (own_shape[0..n], p.shape[0..n]) |*o, s| o.* = @intCast(s);
+        return g.reshape(try g.sliceAxis(seen, 1, @intCast(p.from), @intCast(p.to)), own_shape[0..n]);
     }
 
     /// `x` read now, into a buffer of its own: a half does not hold the whole, and no forward waits for a file.
@@ -99,22 +104,23 @@ pub const Reader = struct {
         return r.own(try g.transpose(try r.take(&g, try std.fmt.bufPrint(&buf, fmt, args)), &.{ 1, 0 }));
     }
 
-    /// The codes, scales and biases of the matrix or matrices `fmt`, or its floats.
-    fn matrices(r: *const Reader, comptime fmt: []const u8, args: anytype) !Bank {
-        const w = try r.get(fmt, args);
-        if (kit.mlx_ops.dtype(w) != .uint32) return .{ .w = w };
-        const stem = comptime if (std.mem.endsWith(u8, fmt, ".weight")) fmt[0 .. fmt.len - ".weight".len] else fmt;
+    /// The matrix or matrices `stem`: affine codes with their scales and biases, or floats, which the release calls `plain`.
+    fn matrices(r: *const Reader, comptime stem: []const u8, comptime plain: []const u8, args: anytype) !Bank {
+        var buf: [160]u8 = undefined;
+        if (r.src.get(try std.fmt.bufPrint(&buf, stem ++ ".scales", args)) == null) return .{ .w = try r.get(plain, args) };
+        const w = try r.get(stem ++ ".weight", args);
         const s = try r.get(stem ++ ".scales", args);
         const b = try r.get(stem ++ ".biases", args);
         const last = shape(w).len - 1;
-        const bits = @divFloor(shape(w)[last] * 32, shape(s)[last] * config.group);
-        for ([_]c_int{ 4, 5, 6, 8 }) |n| if (bits == n and shape(w)[last] * 32 == n * config.group * shape(s)[last]) return .{ .w = w, .s = s, .b = b, .bits = bits };
-        kit.log.err("hy41_tp: " ++ fmt ++ " is not packed with 4, 5, 6 or 8 bits in groups of 64\n", args);
+        const words = shape(w)[last] * 32;
+        const numbers = shape(s)[last] * config.group;
+        for ([_]c_int{ 4, 5, 6, 8 }) |bits| if (words == bits * numbers and kit.mlx_ops.dtype(w) == .uint32) return .{ .w = w, .s = s, .b = b, .bits = bits };
+        kit.log.err("hy41_tp: " ++ stem ++ " is not packed with 4, 5, 6 or 8 bits in groups of 64\n", args);
         return error.WeightLayout;
     }
 
-    pub fn linear(r: *const Reader, comptime fmt: []const u8, args: anytype) !Linear {
-        const m = try r.matrices(fmt ++ ".weight", args);
+    pub fn linear(r: *const Reader, comptime stem: []const u8, args: anytype) !Linear {
+        const m = try r.matrices(stem, stem ++ ".weight", args);
         if (m.bits != 0) return .{ .w = m.w, .s = m.s, .b = m.b, .bits = @intCast(m.bits), .group_size = config.group };
         var g = r.g.scope();
         defer g.deinit();
@@ -123,9 +129,9 @@ pub const Reader = struct {
         return .{ .w = w };
     }
 
-    /// The tensor `fmt` as `count` matrices, however its rows are arranged.
-    pub fn bank(r: *const Reader, comptime fmt: []const u8, args: anytype, count: c_int) !Bank {
-        var m = try r.matrices(fmt, args);
+    /// `matrices` as `count` of them, however the pack arranges their rows.
+    pub fn bank(r: *const Reader, comptime stem: []const u8, comptime plain: []const u8, args: anytype, count: c_int) !Bank {
+        var m = try r.matrices(stem, plain, args);
         m.w = try r.g.reshape(m.w, &.{ count, -1, shape(m.w)[shape(m.w).len - 1] });
         if (m.bits == 0) return m;
         m.s = try r.g.reshape(m.s, &.{ count, -1, shape(m.s)[shape(m.s).len - 1] });
@@ -133,6 +139,17 @@ pub const Reader = struct {
         return m;
     }
 };
+
+/// Every rank's `x`, one behind the other on `axis`.
+pub fn gathered(g: *Graph, tp: Tp, x: A, axis: usize) !A {
+    if (!tp.active()) return x;
+    const d = tp.ops.?;
+    var out: kit.abi.plugin.Array = .{};
+    if (!d.all_gather(d.ctx, .{ .ctx = x.ctx }, &out).isOk()) return error.DistCollectiveFailed;
+    const all = try g.adopt(.{ .ctx = out.ctx });
+    const n = shape(x)[0];
+    return g.concat(&.{ try g.sliceAxis(all, 0, 0, n), try g.sliceAxis(all, 0, n, 2 * n) }, @intCast(axis));
+}
 
 /// `x @ W^T` in F32: where a rank holds half of the matrix's columns, its part of the product.
 pub fn part(g: *Graph, w: *const Linear, x: A) !A {

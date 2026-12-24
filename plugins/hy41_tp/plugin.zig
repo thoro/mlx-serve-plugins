@@ -103,7 +103,7 @@ fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv
 }
 
 pub fn conformanceFixture(a: std.mem.Allocator) !kit.sdk.fixture.Fixture {
-    return .{ .files = try @import("src/fixture.zig").files(a, .float, null) };
+    return .{ .files = try @import("src/fixture.zig").files(a, .{}, null) };
 }
 
 // ── tests ──
@@ -118,4 +118,5 @@ test {
     _ = bill;
     _ = @import("src/engram.zig");
     _ = @import("src/reference_test.zig");
+    _ = @import("src/pair_test.zig");
 }

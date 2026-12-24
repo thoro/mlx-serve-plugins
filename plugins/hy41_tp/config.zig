@@ -4,7 +4,6 @@ const std = @import("std");
 const kit = @import("mlx_serve");
 const abi = kit.abi.plugin;
 const sliding_ring = kit.config.sliding_ring;
-const Axis = kit.weights.shard.Shard.Axis;
 
 const gpa = std.heap.c_allocator;
 
@@ -106,6 +105,13 @@ pub const Config = struct {
         return sizes;
     }
 
+    /// The rows of the first rank's hash heads in the table before layer `layer`, counted from zero.
+    fn firstHeads(c: *const Config, layer: u32) u64 {
+        var sum: u64 = 0;
+        for (c.hashSizes(layer + 1).?[0]) |n| sum += n;
+        return sum;
+    }
+
     /// The rows of Engram layer `id`'s table.
     pub fn tableRows(c: *const Config, id: u32) u64 {
         var sum: u64 = 0;
@@ -205,9 +211,12 @@ pub fn silent(p: *const abi.Parsed) [3]u32 {
     return .{ root(p).text_config.engram_pad_id, root(p).image_token_id, root(p).video_token_id };
 }
 
-/// The axis on which the ranks of a pair share the pack's tensor `name`, rank 0 holding the first half: heads, a feed-forward's inner
-/// width, an Engram table's rows and the vocabulary. Null: each rank holds it whole.
-pub fn axisOf(name: []const u8) ?Axis {
+/// How the ranks of a pair share a tensor, rank 0 holding the first part: half of its rows, columns or numbers; `gate_up`, half of the gate
+/// rows and half of the up rows behind them; `heads`, an Engram table's rows by hash heads, each rank those of one n-gram length.
+pub const Cut = enum { rows, cols, vec, gate_up, heads };
+
+/// Null: each rank holds the pack's tensor `name` whole.
+pub fn cutOf(name: []const u8) ?Cut {
     var stem = name;
     for ([_][]const u8{ ".weight", ".scales", ".biases" }) |end| if (std.mem.endsWith(u8, name, end)) {
         stem = name[0 .. name.len - end.len];
@@ -216,7 +225,7 @@ pub fn axisOf(name: []const u8) ?Axis {
     const layers = "model.layers.";
     if (!std.mem.startsWith(u8, stem, layers)) return null;
     const at = std.mem.indexOfScalarPos(u8, stem, layers.len, '.') orelse return null;
-    const rules = [_]struct { []const u8, Axis }{
+    const rules = [_]struct { []const u8, Cut }{
         .{ "self_attn.q_b_proj", .rows },
         .{ "self_attn.kv_b_proj", .rows },
         .{ "self_attn.linear_gate", .rows },
@@ -228,22 +237,55 @@ pub fn axisOf(name: []const u8) ?Axis {
         .{ "mlp.shared_experts.gate_proj", .rows },
         .{ "mlp.shared_experts.up_proj", .rows },
         .{ "mlp.shared_experts.down_proj", .cols },
-        // Stored as `[experts, 2, inner, latent]`, so gate and up are halved each.
-        .{ "mlp.experts.gate_up_proj", .rows },
+        .{ "mlp.experts.gate_up_proj", .gate_up },
         .{ "mlp.experts.down_proj", .cols },
-        .{ "engram_layer.multi_head_embedding.embedding", .rows },
+        .{ "engram_layer.multi_head_embedding.embedding", .heads },
     };
     for (rules) |r| if (std.mem.eql(u8, stem[at + 1 ..], r[0])) return r[1];
     return null;
 }
 
+/// A rank's part of a whole tensor: seen as `[outer, len, inner]`, the slices `from` to `to` of `len`. The part has `shape`.
+pub const Part = struct { outer: u64, len: u64, inner: u64, from: u64, to: u64, shape: [3]u64 };
+
+/// What rank `rank` of a pair holds of the whole tensor `name` of `whole`, or null for all of it.
+pub fn partOf(c: *const Config, name: []const u8, whole: []const u64, rank: u32) error{WeightLayout}!?Part {
+    const cut = cutOf(name) orelse return null;
+    if (whole.len == 0 or whole.len > 3) return error.WeightLayout;
+    const axis = switch (cut) {
+        .rows, .gate_up => whole.len -| 2,
+        .cols => whole.len - 1,
+        .vec, .heads => 0,
+    };
+    var p: Part = .{ .outer = 1, .len = whole[axis], .inner = 1, .from = 0, .to = undefined, .shape = undefined };
+    for (whole[0..axis]) |n| p.outer *= n;
+    for (whole[axis + 1 ..]) |n| p.inner *= n;
+    if (cut == .gate_up) {
+        p.outer *= 2;
+        p.len = std.math.divExact(u64, p.len, 2) catch return error.WeightLayout;
+    }
+    const first = if (cut == .heads) c.firstHeads(try layerOf(name)) else std.math.divExact(u64, p.len, 2) catch return error.WeightLayout;
+    if (first > p.len) return error.WeightLayout;
+    if (rank == 0) p.to = first else {
+        p.from = first;
+        p.to = p.len;
+    }
+    @memcpy(p.shape[0..whole.len], whole);
+    p.shape[axis] = (p.to - p.from) * if (cut == .gate_up) @as(u64, 2) else 1;
+    return p;
+}
+
+fn layerOf(name: []const u8) !u32 {
+    var words = std.mem.splitScalar(u8, name["model.layers.".len..], '.');
+    return std.fmt.parseInt(u32, words.first(), 10) catch error.WeightLayout;
+}
+
 /// Weights are packed in affine groups of this many inputs.
 pub const group = 64;
 
-/// Whether two ranks can share the model: whole heads, even tables, and whole groups in each half's inputs.
+/// Whether two ranks can share the model: whole heads, and whole groups in each half's inputs.
 pub fn splits(c: *const Config) bool {
     if (c.num_attention_heads % 2 != 0 or c.swa_num_attention_heads % 2 != 0 or c.vocab_size % 2 != 0) return false;
-    for (c.engram_layer_ids) |id| if (c.tableRows(id) % 2 != 0) return false;
     for ([_]u32{ c.num_attention_heads * c.v_head_dim, c.swa_num_attention_heads * c.v_head_dim, c.intermediate_size, c.moe_intermediate_size }) |n| if (n % (2 * group) != 0) return false;
     return true;
 }
@@ -302,9 +344,9 @@ test "hy41_tp: an indexed layer caches every row with an index row, a window lay
     try testing.expectEqual([3]u32{ 248, 249, 245 }, silent(&p));
 }
 
-test "hy41_tp: a pair shares heads, inner widths, Engram rows and the vocabulary; all that picks rows or experts is whole" {
+test "hy41_tp: a pair shares heads, inner widths, hash heads and the vocabulary; all that picks rows or experts is whole" {
     const at = "model.layers.7.";
-    for ([_]struct { []const u8, ?Axis }{
+    for ([_]struct { []const u8, ?Cut }{
         .{ "lm_head.weight", .rows },
         .{ "lm_head.scales", .rows },
         .{ at ++ "self_attn.q_b_proj.weight", .rows },
@@ -314,11 +356,11 @@ test "hy41_tp: a pair shares heads, inner widths, Engram rows and the vocabulary
         .{ at ++ "self_attn.o_proj.scales", .cols },
         .{ at ++ "mlp.down_proj.weight", .cols },
         .{ at ++ "mlp.shared_experts.up_proj.weight", .rows },
-        .{ at ++ "mlp.experts.gate_up_proj", .rows },
-        .{ at ++ "mlp.experts.gate_up_proj.scales", .rows },
-        .{ at ++ "mlp.experts.down_proj", .cols },
-        .{ at ++ "engram_layer.multi_head_embedding.embedding.weight", .rows },
-        .{ at ++ "engram_layer.multi_head_embedding.embedding.scales", .rows },
+        .{ at ++ "mlp.experts.gate_up_proj", .gate_up },
+        .{ at ++ "mlp.experts.gate_up_proj.scales", .gate_up },
+        .{ at ++ "mlp.experts.down_proj.weight", .cols },
+        .{ at ++ "engram_layer.multi_head_embedding.embedding.weight", .heads },
+        .{ at ++ "engram_layer.multi_head_embedding.embedding.scales", .heads },
         .{ at ++ "engram_layer.value_proj.weight", null },
         .{ at ++ "mlp.routed_expert_down_proj.weight", null },
         .{ at ++ "mlp.routed_expert_up_proj.weight", null },
@@ -330,8 +372,18 @@ test "hy41_tp: a pair shares heads, inner widths, Engram rows and the vocabulary
         .{ "model.dfly_layers.0.mlp.down_proj.weight", null },
     }) |k| {
         errdefer std.debug.print("{s}\n", .{k[0]});
-        try testing.expectEqual(k[1], axisOf(k[0]));
+        try testing.expectEqual(k[1], cutOf(k[0]));
     }
+}
+
+test "hy41_tp: a rank's part of the experts' joined matrix is half of its gate and half of its up rows, of a table one n-gram length" {
+    var p: abi.Parsed = .{};
+    try testing.expect(parseJson(fixture.config_json, &p).isOk());
+    defer freeParsed(&p);
+    const gate_up = (try partOf(of(&p), "model.layers.1.mlp.experts.gate_up_proj", &.{ 8, 256, 64 }, 1)).?;
+    try testing.expectEqual(Part{ .outer = 16, .len = 128, .inner = 64, .from = 64, .to = 128, .shape = .{ 8, 128, 64 } }, gate_up);
+    const table = (try partOf(of(&p), "model.layers.1.engram_layer.multi_head_embedding.embedding.weight", &.{ 928, 16 }, 1)).?;
+    try testing.expectEqual([2]u64{ 101 + 103 + 107 + 109, 928 }, .{ table.from, table.to });
 }
 
 test "hy41_tp: another weight layout, a missing key, an unknown word and a shape not served are refused by name" {

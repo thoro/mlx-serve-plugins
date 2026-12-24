@@ -17,8 +17,14 @@ const A = mlx.mlx_array;
 /// Float32 rounding stays under this; a token group, an expert or a table row chosen wrongly lands far above it.
 const near = 1e-3;
 
+/// The reference's tokens.
+const ids_len: c_int = 98;
+
 /// Not the testing allocator: it walks the stack at each call, and the stack `pair_test.zig` gives the second rank has no end it can find.
 const gpa = std.heap.c_allocator;
+
+/// At the reference's rows, the streams after each layer `[layers, rows, streams, hidden]` and the logits `[rows, vocabulary]`.
+pub const Numbers = struct { streams: A, logits: A };
 
 /// A model over the tiny pack, whole or as one rank, and the reference's numbers.
 pub const Bench = struct {
@@ -26,6 +32,10 @@ pub const Bench = struct {
     arena: std.heap.ArenaAllocator,
     g: ops.Graph,
     ref: kit.weights.load.Weights,
+    /// The numbers to be near: the reference's, or those of another bench over the same weights.
+    want: Numbers,
+    /// Of every logit `expectNear` read.
+    seen: std.hash.Wyhash,
     t: driver.Trunk,
 
     pub fn open(b: *Bench, format: fixture.Format, dist: ?*const kit.abi.plugin.DistOps, part: ?kit.weights.shard.Shard) !void {
@@ -44,6 +54,8 @@ pub const Bench = struct {
         const dir = path[0..try b.tmp.dir.realPath(testing.io, &path)];
         b.ref = try kit.weights.load.loadWeightsSingleFile(a, try std.fmt.allocPrint(b.arena.allocator(), "{s}/reference", .{dir}));
         errdefer b.ref.deinit();
+        b.want = .{ .streams = b.ref.get("streams").?, .logits = b.ref.get("logits").? };
+        b.seen = .init(0);
         b.t = try .parse(testing.io, a, dir, &.{&table}, "{}");
         errdefer b.t.close(false);
         b.t.s = b.g.s;
@@ -63,9 +75,30 @@ pub const Bench = struct {
         b.tmp.cleanup();
     }
 
-    /// Reads the ids from `at` on in `parts` into `cache`; every reference row's streams after each layer and logits must be near.
+    /// Reads the next `n` ids into `cache`: the streams after each layer and the logits of all of them, owned by `g`.
+    fn step(b: *Bench, g: *ops.Graph, cache: *driver.Cache, at: c_int, n: c_int) !struct { streams: [fixture.layers]A, logits: A } {
+        const ids = try g.reshape(try g.sliceAxis(b.ref.get("ids").?, 0, at, at + n), &.{ 1, n });
+        var layers: [fixture.layers]u32 = undefined;
+        for (&layers, 0..) |*v, i| v.* = @intCast(i);
+        var streams: [fixture.layers]A = @splat(.{});
+        const logits = try g.adopt(try b.t.forward(cache, ids, .{ .hidden = false, .capture_layers = &layers, .captured = &streams }));
+        for (&streams) |*x| x.* = try g.adopt(x.*);
+        return .{ .streams = streams, .logits = logits };
+    }
+
+    /// What this model says at the reference's rows, for as long as it is open.
+    pub fn numbers(b: *Bench) !Numbers {
+        var cache = try newCache();
+        defer cache.deinit();
+        const out = try b.step(&b.g, &cache, 0, ids_len);
+        const rows = b.ref.get("rows").?;
+        const got: Numbers = .{ .streams = try b.g.take(try b.g.concat(&out.streams, 0), rows, 1), .logits = try b.g.reshape(try b.g.take(out.logits, rows, 1), ops.shape(b.want.logits)) };
+        try ops.evalMany(&.{ got.streams, got.logits });
+        return got;
+    }
+
+    /// Reads the ids from `from` on in `parts` into `cache`; every reference row's streams after each layer and logits must be near `want`.
     pub fn expectNear(b: *Bench, cache: *driver.Cache, from: c_int, parts: []const c_int) !void {
-        const ids = b.ref.get("ids").?;
         const rows = b.ref.get("rows").?;
         try ops.eval(rows);
         const row = mlx.mlx_array_data_int32(rows).?[0..mlx.mlx_array_size(rows)];
@@ -73,23 +106,21 @@ pub const Bench = struct {
         for (parts) |n| {
             var g = b.g.scope();
             defer g.deinit();
-            var layers: [fixture.layers]u32 = undefined;
-            for (&layers, 0..) |*v, i| v.* = @intCast(i);
-            var streams: [fixture.layers]A = @splat(.{});
-            const logits = try g.adopt(try b.t.forward(cache, try g.reshape(try g.sliceAxis(ids, 0, at, at + n), &.{ 1, n }), .{ .hidden = false, .capture_layers = &layers, .captured = &streams }));
-            for (&streams) |*x| x.* = try g.adopt(x.*);
+            const out = try b.step(&g, cache, at, n);
+            try ops.eval(out.logits);
+            b.seen.update(std.mem.sliceAsBytes(mlx.mlx_array_data_float32(out.logits).?[0..mlx.mlx_array_size(out.logits)]));
             for (row, 0..) |r, i| if (r >= at and r < at + n) {
                 const k: c_int = @intCast(i);
-                for (streams, 0..) |x, v| {
-                    const want = try g.sliceAxis(try g.sliceAxis(b.ref.get("streams").?, 0, @intCast(v), @intCast(v + 1)), 1, k, k + 1);
+                for (out.streams, 0..) |x, v| {
+                    const want = try g.sliceAxis(try g.sliceAxis(b.want.streams, 0, @intCast(v), @intCast(v + 1)), 1, k, k + 1);
                     try expectRow(&g, try g.sliceAxis(x, 1, r - at, r - at + 1), want, "layer", v, r);
                 }
-                const want = try g.reshape(try g.sliceAxis(b.ref.get("logits").?, 0, k, k + 1), &.{ 1, 1, -1 });
-                try expectRow(&g, try g.sliceAxis(logits, 1, r - at, r - at + 1), want, "logits after layer", fixture.layers - 1, r);
+                const want = try g.reshape(try g.sliceAxis(b.want.logits, 0, k, k + 1), &.{ 1, 1, -1 });
+                try expectRow(&g, try g.sliceAxis(out.logits, 1, r - at, r - at + 1), want, "logits after layer", fixture.layers - 1, r);
             };
             at += n;
         }
-        try testing.expectEqual(@as(c_int, @intCast(mlx.mlx_array_size(ids))), at);
+        try testing.expectEqual(ids_len, at);
     }
 
     /// Reads `n` tokens that do not follow into `cache`.
@@ -118,7 +149,7 @@ pub fn expectRow(g: *ops.Graph, got: A, want: A, what: []const u8, layer: usize,
 
 test "hy41_tp: a prompt gives the reference's streams after every layer and its logits" {
     var b: Bench = undefined;
-    try b.open(.float, null, null);
+    try b.open(.{}, null, null);
     defer b.close();
     var cache = try newCache();
     defer cache.deinit();
@@ -127,7 +158,7 @@ test "hy41_tp: a prompt gives the reference's streams after every layer and its 
 
 test "hy41_tp: a prompt in parts and single steps behind it give them too" {
     var b: Bench = undefined;
-    try b.open(.float, null, null);
+    try b.open(.{}, null, null);
     defer b.close();
     // The parts end inside a token group, one of them in the window's first fill.
     for ([_][]const c_int{ &.{ 90, 1, 1, 1, 1, 1, 1, 1, 1 }, &.{ 1, 1, 9, 26, 30, 23, 1, 1, 1, 1, 1, 1, 1, 1 } }) |parts| {
@@ -139,7 +170,7 @@ test "hy41_tp: a prompt in parts and single steps behind it give them too" {
 
 test "hy41_tp: rows cut back at any place of a token group leave nothing behind" {
     var b: Bench = undefined;
-    try b.open(.float, null, null);
+    try b.open(.{}, null, null);
     defer b.close();
     for ([_]c_int{ 86, 87, 88, 89 }) |keep| {
         var cache = try newCache();
@@ -157,9 +188,41 @@ test "hy41_tp: rows cut back at any place of a token group leave nothing behind"
     }
 }
 
+test "hy41_tp: packed matrices give the numbers their codes stand for, with 4, 5, 6 and 8 bits in the experts" {
+    for ([_]u5{ 4, 5, 6, 8 }) |bits| {
+        var plain: Bench = undefined;
+        try plain.open(.{ .bits = bits, .decoded = true }, null, null);
+        defer plain.close();
+        var b: Bench = undefined;
+        try b.open(.{ .bits = bits }, null, null);
+        defer b.close();
+        b.want = try plain.numbers();
+        var cache = try newCache();
+        defer cache.deinit();
+        try b.expectNear(&cache, 0, &.{ 90, 1, 7 });
+    }
+}
+
+test "hy41_tp: a pack in the release's types runs and caches in BF16" {
+    var b: Bench = undefined;
+    try b.open(.{ .bits = 4, .released = true }, null, null);
+    defer b.close();
+    var cache = try newCache();
+    defer cache.deinit();
+    for ([_][2]c_int{ .{ 0, 90 }, .{ 90, 1 } }) |k| {
+        var g = b.g.scope();
+        defer g.deinit();
+        const out = try b.step(&g, &cache, k[0], k[1]);
+        for (out.streams) |x| try testing.expectEqual(.bfloat16, ops.dtype(x));
+        try testing.expectEqual(.bfloat16, ops.dtype(out.logits));
+        try ops.eval(out.logits);
+    }
+    for (cache.kv.entries) |e| for ([_]A{ e.keys, e.values }) |x| try testing.expectEqual(.bfloat16, ops.dtype(x));
+}
+
 test "hy41_tp: the prompt bill holds what a pass allocates, and not twice that" {
     var b: Bench = undefined;
-    try b.open(.float, null, null);
+    try b.open(.{}, null, null);
     defer b.close();
     var cache = try newCache();
     defer cache.deinit();

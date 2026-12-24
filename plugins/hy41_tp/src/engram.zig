@@ -1,6 +1,6 @@
 //! Engram: before some layers, vectors looked up by the last two and the last three tokens are added to the streams. The tables hold an FP8
-//! byte a number and a BF16 scale a row, which is what the model rounds its rows to. A rank of a pair holds half of each table's rows, so
-//! all tables are read at the start of a forward and exchanged once.
+//! byte a number and a BF16 scale a row, which is what the model rounds its rows to. A rank of a pair holds the rows of half the hash heads,
+//! so all tables are read at the start of a forward and exchanged once.
 
 const std = @import("std");
 const kit = @import("mlx_serve");
@@ -28,7 +28,7 @@ pub const Table = struct {
     /// The id each token counts as in the hashes; the entry past the last is the pad token's, for every token the release's map lacks.
     names: A,
     odd: [back + 1]A,
-    /// Each hash head's rows and the first of them.
+    /// Each hash head's rows, and the first of them in this rank's part where it holds the head.
     sizes: A,
     starts: A,
     codes: A,
@@ -40,7 +40,8 @@ pub const Table = struct {
 
     const Stream = struct { key: Linear, key_norm: A, query_norm: A, scale: A };
 
-    pub fn read(a: std.mem.Allocator, r: *const Reader, cfg: *const Config, id: u32) !Table {
+    pub fn read(a: std.mem.Allocator, r: *const Reader, id: u32) !Table {
+        const cfg = r.cfg;
         const at = "model.layers.{d}.engram_layer.";
         const i = id - 1;
         var g = r.g.scope();
@@ -64,6 +65,10 @@ pub const Table = struct {
             starts[o * order.len + h] = rows;
             rows += n;
         };
+        const own = ownHeads(r.tp, heads);
+        const first = starts[own[0]];
+        const held = (if (own[1] == heads) rows else starts[own[1]]) - first;
+        for (starts) |*s| s.* -= first;
         const norms = try a.alloc(A, heads);
         for (norms, 0..) |*x, h| x.* = try g.expandDims(try r.get(at ++ "lookup_per_head_norms.{d}.weight", .{ i, h }), 0);
         const streams = try a.alloc(Stream, cfg.hc_mult);
@@ -90,14 +95,19 @@ pub const Table = struct {
             .streams = streams,
         };
         for (&t.odd, multipliers(cfg.engram_seed, id, @intCast(most))) |*x, m| x.* = try longs(r.g, &.{m});
-        const stored = shape(t.codes);
-        if (kit.mlx_ops.dtype(t.codes) != .uint8 or kit.mlx_ops.dtype(t.scales) != .bfloat16 or stored[0] != @divExact(rows, r.tp.world_size) or shape(t.scales)[0] != stored[0]) {
+        if (kit.mlx_ops.dtype(t.codes) != .uint8 or kit.mlx_ops.dtype(t.scales) != .bfloat16 or shape(t.codes)[0] != held or shape(t.scales)[0] != held) {
             kit.log.err("hy41_tp: layer {d}'s Engram table is not stored as this plugin reads it, or has not the rows the config names\n", .{i});
             return error.WeightLayout;
         }
         return t;
     }
 };
+
+/// The hash heads `[from, to)` whose rows a rank holds.
+fn ownHeads(tp: weights.Tp, heads: u32) [2]u32 {
+    const n = heads / tp.world_size;
+    return .{ tp.rank * n, (tp.rank + 1) * n };
+}
 
 fn longs(g: *Graph, x: []const i64) !A {
     return g.adopt(mlx.mlx_array_new_data(x.ptr, &.{@intCast(x.len)}, 1, .int64));
@@ -124,6 +134,14 @@ pub fn digits(g: *Graph, ids: A, like: A) !A {
     return g.expandDims(try g.astype(try g.concat(&out, 2), kit.mlx_ops.dtype(like)), 1);
 }
 
+/// The ids `[1, rows]` of the rows `x` that `digits` made.
+fn idsOf(g: *Graph, x: A) !A {
+    var place: [config.id_digits]i32 = undefined;
+    for (&place, 0..) |*p, i| p.* = std.math.pow(i32, config.id_base, @intCast(i));
+    const each = try g.mul(try g.astype(x, .int32), try g.fromSlice(i32, &place, &.{place.len}));
+    return g.reshape(try g.sum(each, 3, false), &.{ 1, shape(x)[2] });
+}
+
 /// The ids of this forward behind those of the two tokens before it, `[1, back + rows]`: the cached ones, or the pad token at the start.
 fn withHistory(g: *Graph, cfg: *const Config, c: *const Ctx, ids: A) !A {
     const known: c_int = @min(back, @as(c_int, @intCast(c.offset())));
@@ -139,10 +157,7 @@ fn withHistory(g: *Graph, cfg: *const Config, c: *const Ctx, ids: A) !A {
         defer kv.release(c, &view);
         const cached: A = .{ .ctx = view.v.ctx };
         const end = shape(cached)[2];
-        var place: [config.id_digits]i32 = undefined;
-        for (&place, 0..) |*p, i| p.* = std.math.pow(i32, config.id_base, @intCast(i));
-        const last = try g.astype(try g.sliceAxis(cached, 2, end - known, end), .int32);
-        parts[n] = try g.reshape(try g.sum(try g.mul(last, try g.fromSlice(i32, &place, &.{place.len})), 3, false), &.{ 1, known });
+        parts[n] = try idsOf(g, try g.sliceAxis(cached, 2, end - known, end));
         n += 1;
     }
     parts[n] = try g.astype(ids, .int32);
@@ -168,33 +183,21 @@ fn hashed(g: *Graph, t: *const Table, ids: A) !A {
 /// Every table's vectors for the tokens `ids` `[1, rows]`, `[tables, rows, heads, width]` in F32.
 pub fn lookup(g: *Graph, cfg: *const Config, c: *const Ctx, tables: []const Table, ids: A) !A {
     const all = try withHistory(g, cfg, c, ids);
+    const heads = ownHeads(c.tp, cfg.hashHeads());
     const read = try g.a.alloc(A, tables.len);
     defer g.a.free(read);
     for (tables, read) |*t, *x| {
-        const row = try hashed(g, t, all);
-        const codes = try held(g, c.tp, t.codes, row);
-        // A scale travels as its two bytes, so a sum with the other rank's zeros keeps it.
-        const scale = try g.call(mlx.mlx_view, .{ try g.contiguous(try held(g, c.tp, t.scales, row)), .uint8 });
-        x.* = try g.concat(&.{ codes, scale }, 3);
+        const row = try g.sliceAxis(try hashed(g, t, all), 2, @intCast(heads[0]), @intCast(heads[1]));
+        // Codes and scale travel as one row of bytes.
+        const scale = try g.call(mlx.mlx_view, .{ try g.take(t.scales, row, 0), .uint8 });
+        x.* = try g.concat(&.{ try g.take(t.codes, row, 0), scale }, 3);
     }
-    const rows = try c.tp.allSum(g, try g.concat(read, 0));
+    const rows = try weights.gathered(g, c.tp, try g.concat(read, 0), 2);
     const width: c_int = @intCast(cfg.hashWidth());
     const scale = try g.call(mlx.mlx_view, .{ try g.contiguous(try g.sliceAxis(rows, 3, width, width + 2)), .bfloat16 });
     const codes = try g.call(mlx.mlx_from_fp8, .{ try g.sliceAxis(rows, 3, 0, width), .bfloat16 });
     // The product is rounded to BF16, as the model's is.
     return g.astype(try g.mul(codes, scale), .float32);
-}
-
-/// The rows `row` of a table of which this rank holds a part, zero where another holds the row.
-fn held(g: *Graph, tp: weights.Tp, table: A, row: A) !A {
-    if (!tp.active()) return g.take(table, row, 0);
-    const n = shape(table)[0];
-    const own = try g.sub(row, try g.fromSlice(i32, &.{@as(i32, @intCast(tp.rank)) * n}, &.{1}));
-    const zero = try g.fromSlice(i32, &.{0}, &.{1});
-    const count = try g.fromSlice(i32, &.{n}, &.{1});
-    const mine = try g.call(mlx.mlx_logical_and, .{ try g.call(mlx.mlx_greater_equal, .{ own, zero }), try g.less(own, count) });
-    const found = try g.take(table, try g.where(mine, own, zero), 0);
-    return g.where(try g.expandDims(mine, 3), found, try g.zeros(&.{1}, kit.mlx_ops.dtype(table)));
 }
 
 /// The streams `x` with table `t`'s vectors `e` `[1, rows, heads, width]` added, except at the tokens `silent`.
@@ -315,4 +318,13 @@ test "hy41_tp: the hash factors are the ones NumPy draws for the released maps a
         .{ 2, 192, .{ 39281234147838277, 19047128079156037, 11627848336696367 } },
         .{ 5, 192, .{ 18689702725030107, 15891122139055445, 10456812270681343 } },
     }) |k| try std.testing.expectEqual(k[2], multipliers(0, k[0], k[1]));
+}
+
+test "hy41_tp: every token id comes back from the BF16 numbers it is cached as" {
+    var g: Graph = .init(std.testing.allocator, mlx.mlx_default_cpu_stream_new());
+    defer g.deinit();
+    const ids = [_]i32{ 0, 127, 128, 16383, 16384, 120002, 120831, (1 << 20) - 1 };
+    const back_again = try idsOf(&g, try digits(&g, try g.fromSlice(i32, &ids, &.{ 1, ids.len }), try g.zeros(&.{1}, .bfloat16)));
+    try kit.mlx_ops.eval(back_again);
+    try std.testing.expectEqualSlices(i32, &ids, mlx.mlx_array_data_int32(back_again).?[0..ids.len]);
 }

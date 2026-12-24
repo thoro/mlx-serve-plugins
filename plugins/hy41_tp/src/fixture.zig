@@ -25,13 +25,13 @@ pub const config_json =
     \\ "engram_layer_head_vocab_sizes":{"2":[[101,103,107,109],[113,127,131,137]],"5":[[139,149,151,157],[163,167,173,179]]}}}
 ;
 
-/// What the pack's matrices are stored as.
-pub const Format = union(enum) {
-    float,
-    /// Affine groups: the experts with this many bits a number, every other matrix the release tool packs with eight.
-    affine: u5,
-    /// The numbers `affine` stands for, in F32.
-    decoded: u5,
+pub const Format = struct {
+    /// The experts' affine codes have this many bits; every other matrix the release tool packs has eight. Null: floats.
+    bits: ?u5 = null,
+    /// Stores the numbers the codes stand for in place of the codes.
+    decoded: bool = false,
+    /// Every tensor in the type the release has it in; F32 otherwise.
+    released: bool = false,
 };
 
 const lookup = 250;
@@ -91,22 +91,39 @@ fn fp8(x: f32) u8 {
 const Pack = struct {
     t: kit.sdk.tensors.Tensors,
     a: std.mem.Allocator,
+    cfg: *const config.Config,
     format: Format,
     part: ?shard.Shard,
     cut: std.ArrayList(u8) = .empty,
 
     /// Stores tensor `name`, or this rank's part of it.
     fn put(p: *Pack, name: []const u8, dtype: anytype, shape: []const u64, bytes: []const u8) !void {
-        const part = p.part orelse return p.t.put("{s}", .{name}, dtype, shape, bytes);
-        const at = (config.axisOf(name) orelse return p.t.put("{s}", .{name}, dtype, shape, bytes)).of(shape.len);
-        var outer: u64 = 1;
-        for (shape[0..at]) |n| outer *= n;
-        const share = try p.a.alloc(u8, bytes.len / part.size);
-        part.slice(share, bytes, @intCast(outer), @intCast(shape[at]), @intCast(bytes.len / (outer * shape[at])));
-        const cut = try p.a.dupe(u64, shape);
-        cut[at] /= part.size;
+        const share = p.part orelse return p.t.put("{s}", .{name}, dtype, shape, bytes);
+        const own = try config.partOf(p.cfg, name, shape, share.rank) orelse return p.t.put("{s}", .{name}, dtype, shape, bytes);
+        const step: usize = @intCast(bytes.len / (own.outer * own.len));
+        var out: std.ArrayList(u8) = .empty;
+        for (0..@intCast(own.outer)) |i| {
+            const at = i * @as(usize, @intCast(own.len)) * step;
+            try out.appendSlice(p.a, bytes[at + @as(usize, @intCast(own.from)) * step .. at + @as(usize, @intCast(own.to)) * step]);
+        }
         try p.cut.print(p.a, "{s}{s}", .{ if (p.cut.items.len == 0) "" else ",", name });
-        return p.t.put("{s}", .{name}, dtype, cut, share);
+        return p.t.put("{s}", .{name}, dtype, own.shape[0..shape.len], out.items);
+    }
+
+    /// Stores the numbers `x`, in BF16 where the release does.
+    fn numbers(p: *Pack, name: []const u8, shape: []const u64, x: []const f32) !void {
+        const wide = [_][]const u8{ "hc_", "learnable_sink", "e_score", "key_gate", "key_value", ".key_norm", "intra_group" };
+        const keep = for (wide) |w| {
+            if (std.mem.indexOf(u8, name, w) != null) break true;
+        } else !p.format.released;
+        if (keep) return p.put(name, .F32, shape, std.mem.sliceAsBytes(x));
+        return p.halves(name, shape, x);
+    }
+
+    fn halves(p: *Pack, name: []const u8, shape: []const u64, x: []const f32) !void {
+        const out = try p.a.alloc(u16, x.len);
+        for (out, x) |*o, v| o.* = @intCast(@as(u32, @bitCast(bf16(v))) >> 16);
+        return p.put(name, .BF16, shape, std.mem.sliceAsBytes(out));
     }
 
     fn values(p: *Pack, name: []const u8, shape: []const u64) ![]f32 {
@@ -122,17 +139,14 @@ const Pack = struct {
 
     fn float(p: *Pack, comptime fmt: []const u8, args: anytype, shape: []const u64) !void {
         const name = try std.fmt.allocPrint(p.a, fmt, args);
-        try p.put(name, .F32, shape, std.mem.sliceAsBytes(try p.values(name, shape)));
+        try p.numbers(name, shape, try p.values(name, shape));
     }
 
     /// A matrix the release tool packs.
     fn matrix(p: *Pack, comptime fmt: []const u8, args: anytype, shape: []const u64) !void {
         const name = try std.fmt.allocPrint(p.a, fmt, args);
         const x = try p.values(name, shape);
-        const wanted = switch (p.format) {
-            .float => return p.put(name, .F32, shape, std.mem.sliceAsBytes(x)),
-            inline else => |n| n,
-        };
+        const wanted = p.format.bits orelse return p.numbers(name, shape, x);
         const bits: u5 = if (std.mem.indexOf(u8, name, ".experts.") != null) wanted else 8;
         const groups = x.len / config.group;
         const scales = try p.a.alloc(f32, groups);
@@ -152,15 +166,14 @@ const Pack = struct {
                 if (bit % 32 + bits > 32) words[bit / 32 + 1] |= code >> @intCast(32 - bit % 32);
             }
         }
-        if (p.format == .decoded) return p.put(name, .F32, shape, std.mem.sliceAsBytes(x));
+        if (p.format.decoded) return p.put(name, .F32, shape, std.mem.sliceAsBytes(x));
         const outer = shape[0 .. shape.len - 1];
         const in = shape[shape.len - 1];
-        try p.put(name, .U32, try std.mem.concat(p.a, u64, &.{ outer, &.{in * bits / 32} }), std.mem.sliceAsBytes(words));
         const stem = if (std.mem.endsWith(u8, name, ".weight")) name[0 .. name.len - ".weight".len] else name;
+        try p.put(try std.fmt.allocPrint(p.a, "{s}.weight", .{stem}), .U32, try std.mem.concat(p.a, u64, &.{ outer, &.{in * bits / 32} }), std.mem.sliceAsBytes(words));
         const side = try std.mem.concat(p.a, u64, &.{ outer, &.{in / config.group} });
-        for ([_][]const f32{ scales, biases }, [_][]const u8{ "scales", "biases" }) |v, leaf| {
-            try p.put(try std.fmt.allocPrint(p.a, "{s}.{s}", .{ stem, leaf }), .F32, side, std.mem.sliceAsBytes(v));
-        }
+        try p.halves(try std.fmt.allocPrint(p.a, "{s}.scales", .{stem}), side, scales);
+        try p.halves(try std.fmt.allocPrint(p.a, "{s}.biases", .{stem}), side, biases);
     }
 
     fn swiglu(p: *Pack, comptime at: []const u8, args: anytype) !void {
@@ -199,10 +212,10 @@ const Pack = struct {
         for (map, 0..) |*x, i| x.* = @intCast(i % 193);
         try p.put(try std.fmt.allocPrint(p.a, at ++ "lookup_table", .{layer}), .I32, &.{lookup}, std.mem.sliceAsBytes(map));
         for (0..8) |h| try p.float(at ++ "lookup_per_head_norms.{d}.weight", .{ layer, h }, &.{16});
-        try p.float(at ++ "value_proj.weight", .{layer}, &.{ 64, 128 });
+        try p.matrix(at ++ "value_proj.weight", .{layer}, &.{ 64, 128 });
         try p.float(at ++ "value_proj.bias", .{layer}, &.{64});
         for (0..4) |s| {
-            try p.float(at ++ "key_projs.{d}.weight", .{ layer, s }, &.{ 64, 128 });
+            try p.matrix(at ++ "key_projs.{d}.weight", .{ layer, s }, &.{ 64, 128 });
             try p.float(at ++ "key_projs.{d}.bias", .{ layer, s }, &.{64});
             try p.float(at ++ "norm_key.{d}.weight", .{ layer, s }, &.{64});
             try p.float(at ++ "norm_query.{d}.weight", .{ layer, s }, &.{64});
@@ -249,7 +262,11 @@ const Pack = struct {
 
 /// The pack, or the part of it one rank of a pair holds.
 pub fn files(a: std.mem.Allocator, format: Format, part: ?shard.Shard) ![]const fx.File {
-    var p: Pack = .{ .t = .init(a, 0), .a = a, .format = format, .part = part };
+    const none: fx.MemDir = .{ .files = &.{} };
+    var parsed: kit.abi.plugin.Parsed = .{};
+    if (!config.parse(&none.packDir(), .of(config_json), .{}, null, true, &parsed).isOk()) return error.FixtureConfig;
+    defer config.freeParsed(&parsed);
+    var p: Pack = .{ .t = .init(a, 0), .a = a, .cfg = config.of(&parsed), .format = format, .part = part };
     try p.float("model.embed_tokens.weight", .{}, &.{ 256, 64 });
     try p.float("model.norm.weight", .{}, &.{64});
     try p.matrix("lm_head.weight", .{}, &.{ 256, 64 });
@@ -277,7 +294,7 @@ pub fn files(a: std.mem.Allocator, format: Format, part: ?shard.Shard) ![]const 
         try p.float(at ++ "mlp.gate.e_score_correction_bias", .{i}, &.{8});
         try p.matrix(at ++ "mlp.routed_expert_down_proj.weight", .{i}, &.{ 64, 64 });
         try p.matrix(at ++ "mlp.routed_expert_up_proj.weight", .{i}, &.{ 64, 64 });
-        try p.matrix(at ++ "mlp.experts.gate_up_proj", .{i}, &.{ 8, 2, 128, 64 });
+        try p.matrix(at ++ "mlp.experts.gate_up_proj", .{i}, &.{ 8, 256, 64 });
         try p.matrix(at ++ "mlp.experts.down_proj", .{i}, &.{ 8, 64, 128 });
         try p.swiglu(at ++ "mlp.shared_experts.", .{i});
         try p.float(at ++ "mlp.combine_output_norm.weight", .{i}, &.{64});
