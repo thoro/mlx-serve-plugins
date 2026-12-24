@@ -50,7 +50,7 @@ pub fn indexRows(cfg: *const Config, m: *const Indexer, c: *const Ctx, x: A) !A 
     const n: c_int = @intCast(cfg.compressed_indexer_compress_ratio);
     const first: c_int = @intCast(c.offset());
     const open = @mod(first, n);
-    var own = try g.expandDims(try g.rmsNorm(try m.key.forward(g, x), m.key_norm, cfg.rms_norm_eps), 1);
+    var own = try g.expandDims(try g.astype(try g.rmsNorm(try m.key.forward(g, x), m.key_norm, cfg.rms_norm_eps), kit.mlx_ops.dtype(x)), 1);
     if (open > 0) {
         var view = try kv.view(c, c.cache(), c.layer);
         defer kv.release(c, &view);

@@ -32,15 +32,15 @@ pub const Experts = struct {
     out: Linear,
     shared: SwiGlu,
 
-    pub fn read(r: *const Reader, cfg: *const Config, i: usize) !Experts {
+    pub fn read(r: *const Reader, i: usize) !Experts {
         const at = "model.layers.{d}.mlp.";
-        const n: c_int = @intCast(cfg.n_routed_experts);
+        const n: c_int = @intCast(r.cfg.n_routed_experts);
         return .{
             .router = try r.turned(at ++ "gate.weight", .{i}),
             .bias = try r.get(at ++ "gate.e_score_correction_bias", .{i}),
             .into = try r.linear(at ++ "routed_expert_down_proj", .{i}),
-            .gate_up = try r.bank(at ++ "experts.gate_up_proj", .{i}, n),
-            .down = try r.bank(at ++ "experts.down_proj", .{i}, n),
+            .gate_up = try r.bank(at ++ "experts.gate_up_proj", at ++ "experts.gate_up_proj", .{i}, n),
+            .down = try r.bank(at ++ "experts.down_proj", at ++ "experts.down_proj", .{i}, n),
             .out = try r.linear(at ++ "routed_expert_up_proj", .{i}),
             .shared = try .read(r, at ++ "shared_experts.", .{i}),
         };

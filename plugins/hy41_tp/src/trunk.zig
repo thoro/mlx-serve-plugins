@@ -1,5 +1,5 @@
 //! Hy4.1-flash's text forward in plain MLX operations. A rank of a pair holds half the heads, inner widths, table rows and vocabulary
-//! (`config.axisOf`). The ranks meet in one exchange of Engram rows, two sums a layer, each needing the one before it, and a gather of the
+//! (`config.cutOf`). The ranks meet in one exchange of Engram rows, two sums a layer, each needing the one before it, and a gather of the
 //! logits. Between those both have the same streams, so they choose the same tokens and experts.
 
 const std = @import("std");
@@ -11,7 +11,6 @@ const ff = @import("experts.zig");
 const engram = @import("engram.zig");
 const Config = @import("../config.zig").Config;
 
-const abi = kit.abi.plugin;
 const run = kit.bases.run;
 const block = kit.bases.block;
 const shape = kit.mlx_ops.shape;
@@ -51,9 +50,11 @@ pub const Trunk = struct {
         const eps = cfg.rms_norm_eps;
         var c = r.ctx(g, shared);
         const masks: attn.Masks = try .build(g, cfg, &c);
-        const row = try r.input(g, try g.take(w.embed, ids, 0), ids);
+        var row = try r.input(g, try g.take(w.embed, ids, 0), ids);
         const kept = try engram.digits(g, ids, row);
         const found: A = if (w.tables.len > 0) try engram.lookup(g, cfg, &c, w.tables, ids) else .{};
+        // Nothing before the first table reads its vectors, and the ranks must exchange them ahead of the first sum.
+        if (c.tp.active() and w.tables.len > 0) row = try after(g, row, found);
         const silent = try engram.silentRows(g, ids, &w.silent);
         const sh = shape(row);
         var x = try g.broadcast(try g.expandDims(row, 2), &.{ 1, sh[1], @intCast(cfg.hc_mult), sh[2] });
@@ -90,16 +91,22 @@ pub const Trunk = struct {
 const Head = struct {
     pub const Weights = weights.Linear;
     pub fn forward(w: *const weights.Linear, c: *Ctx, x: A) !A {
-        const g = c.g;
-        const mine = try w.forward(g, x);
-        if (!c.tp.active()) return mine;
-        const d = c.tp.ops.?;
-        var out: abi.Array = .{};
-        if (!d.all_gather(d.ctx, .{ .ctx = mine.ctx }, &out).isOk()) return error.DistCollectiveFailed;
-        // `[ranks, rows, part of the vocabulary]`
-        return g.reshape(try g.transpose(try g.adopt(.{ .ctx = out.ctx }), &.{ 1, 0, 2 }), &.{ 1, shape(x)[1], -1 });
+        return weights.gathered(c.g, c.tp, try w.forward(c.g, x), 2);
     }
 };
+
+/// `x`, computed once `first` is.
+fn after(g: *Graph, x: A, first: A) !A {
+    const mlx = kit.mlx;
+    const xs = mlx.mlx_vector_array_new_value(x);
+    defer _ = mlx.mlx_vector_array_free(xs);
+    const deps = mlx.mlx_vector_array_new_value(first);
+    defer _ = mlx.mlx_vector_array_free(deps);
+    var out = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(out);
+    try mlx.check(mlx.mlx_depends(&out, xs, deps));
+    return g.call(mlx.mlx_vector_array_get, .{ out, 0 });
+}
 
 /// The ranks' F32 parts added up, rounded once to the type of the streams `x`.
 fn joined(c: *const Ctx, own: A, x: A) !A {
@@ -108,7 +115,7 @@ fn joined(c: *const Ctx, own: A, x: A) !A {
 
 /// Rank `tp`'s weights, moved out of the pack's map `src` into `g`, which holds them for as long as it lives; the slices are `a`'s.
 pub fn load(a: std.mem.Allocator, g: *Graph, src: *weights.Pack, cfg: *const Config, silent: [3]u32, tp: weights.Tp) !Trunk.Weights {
-    const r: weights.Reader = .{ .g = g, .src = src, .tp = tp };
+    const r: weights.Reader = .{ .g = g, .src = src, .cfg = cfg, .tp = tp };
     const at = "model.layers.{d}.";
     const layers = try a.alloc(Layer, cfg.num_hidden_layers);
     for (layers, 0..) |*l, i| {
@@ -116,16 +123,16 @@ pub fn load(a: std.mem.Allocator, g: *Graph, src: *weights.Pack, cfg: *const Con
         l.* = .{
             .attn_mix = try .read(&r, at ++ "hc_attn_layer.hc_pre.hc_", .{i}),
             .attn_in = try r.get(at ++ "input_layernorm.weight", .{i}),
-            .attention = try .read(&r, cfg, i),
+            .attention = try .read(&r, i),
             .attn_out = try r.get(at ++ "self_attn.post_proj_norm.weight", .{i}),
             .mlp_mix = try .read(&r, at ++ "hc_mlp_layer.hc_pre.hc_", .{i}),
             .mlp_in = try r.get(at ++ "post_attention_layernorm.weight", .{i}),
-            .mlp = if (dense) .{ .dense = try .read(&r, at ++ "mlp.", .{i}) } else .{ .experts = try .read(&r, cfg, i) },
+            .mlp = if (dense) .{ .dense = try .read(&r, at ++ "mlp.", .{i}) } else .{ .experts = try .read(&r, i) },
             .mlp_out = if (dense) try r.get(at ++ "mlp.post_fc2_norm.weight", .{i}) else try r.get(at ++ "mlp.combine_output_norm.weight", .{i}),
         };
     }
     const tables = try a.alloc(engram.Table, cfg.engram_layer_ids.len);
-    for (tables, cfg.engram_layer_ids) |*t, id| t.* = try .read(a, &r, cfg, id);
+    for (tables, cfg.engram_layer_ids) |*t, id| t.* = try .read(a, &r, id);
     return .{
         .cfg = cfg,
         .silent = silent,

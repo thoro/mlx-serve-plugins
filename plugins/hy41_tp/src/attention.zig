@@ -31,10 +31,11 @@ pub const Attention = struct {
     out: Linear,
     index: ?indexer.Indexer,
 
-    pub fn read(r: *const Reader, cfg: *const Config, i: usize) !Attention {
+    pub fn read(r: *const Reader, i: usize) !Attention {
+        const cfg = r.cfg;
         const at = "model.layers.{d}.self_attn.";
         const n: c_int = @intCast(cfg.heads(i) / r.tp.world_size);
-        const both = try r.bank(at ++ "kv_b_proj.weight", .{i}, n);
+        const both = try r.bank(at ++ "kv_b_proj", at ++ "kv_b_proj.weight", .{i}, n);
         const nope: c_int = @intCast(cfg.qk_nope_head_dim);
         return .{
             .q_a = try r.linear(at ++ "q_a_proj", .{i}),
