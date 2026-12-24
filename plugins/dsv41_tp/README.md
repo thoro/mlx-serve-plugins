@@ -30,14 +30,14 @@ rank's Engram tables are missing or cut for the other rank.
 - The same version of this plugin on both Macs, and the pack on each, whole or cut for its rank by
   `mlx-serve dist-cut`.
 - An mlx-serve whose plugin ABI has the features below. Some of them are still in open pull requests. The plugin
-  builds without them and leaves out what they carry.
+  builds without those that are not required, and leaves out what they carry.
 
 | In the server's plugin ABI | Without it |
 |---|---|
-| `Caps.tensor_batched`, and prompt cache hooks that run on both ranks | Required |
+| `Caps.tensor_batched`, `ModelTable.passes`, and prompt cache hooks that run on both ranks | Required |
 | `Caps.tensor_media` | Text only |
 | `Caps.tensor_drafts` | One token a step, no drafts |
-| `Ablation.rows`, `reads` and `sites` | No ablation |
+| `Ablation.rows`, `Ablation.reads` and `Ablation.sites`, all three | No ablation |
 
 ## Install
 
@@ -74,19 +74,34 @@ The first two numbers can be 1 to 5, the third 33 to 128. Any other value turns 
 `DSV41TP_EXPERT_VOTE=<value> cannot be used: the vote is off` at load. Set it in the environment of both processes: a
 load with two different values is refused.
 
-The server's own options work as usual. `--max-concurrent` sets how many requests are live. `--no-mtp` leaves the
-drafter out, and so does `"mtp": false` in the model's settings on both Macs.
+The server's own options work as usual, except for `--prefill-chunk`. It has no effect, because the plugin cuts a prompt
+itself, in chunks of 32,768 tokens. `--max-concurrent` sets how many requests are live. `--no-mtp` leaves the drafter
+out, and so does `"mtp": false` in the model's settings on both Macs.
 
-## Prompt cache and memory
+## Prompt cache, vocabulary head and memory
 
 Each rank keeps its half of a prompt's state: attention windows, compressed rows, index keys, Engram history and
 drafter windows. The server pairs the two halves, bounds their memory and frees them. A prompt is saved up to its
 second to last token, because the last one runs again for fresh logits. The same prompt, or a longer one with the same
-start, continues from there. A saved prompt cannot be cut shorter, so prompts that share only a start gain from the
-cache when the server saves that start on its own. Images and ablation are part of the match.
+start, continues from there. A longer prompt that continues is cut into other chunks than the same prompt read cold, so
+it rounds differently and its reply can differ. A saved prompt cannot be cut shorter, so prompts that share only a start
+gain from the cache when the server saves that start on its own. Images and ablation are part of the match.
 
-Rank zero reads the vision tower from the pack for each image and frees it afterwards. The int8 vocabulary head takes
-about 1 GB more on each Mac: its own codes, and the pack's weights, which score greedy picks again.
+A vocabulary head that the pack stores dense is always converted to 8 bit at load, and no setting keeps it dense. On
+macOS 27 and later, greedy rounds of 33 rows and more read an int8 copy instead. It takes about 1 GB more on each Mac:
+its own codes, and the pack's weights, which score the picks again.
+
+Rank zero reads the vision tower from the pack for each image and frees it afterwards.
+
+## Changes since 0.5.1
+
+Against 0.5.1 without any setting, each of these can change the tokens of a reply:
+
+- A dense vocabulary head is always converted to 8 bit. 0.5.1 kept it as the pack stores it.
+- A longer prompt continues from a shorter saved one. 0.5.1 read it cold.
+- What `DSV41TP_SPEED=all` turned on is always on, so rounds of many requests round as they did under it.
+
+`DSV41TP_EXPERT_VOTE` is the only variable left. The others have no effect.
 
 ## How it is split
 
