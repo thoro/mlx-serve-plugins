@@ -54,9 +54,19 @@ const Draws = struct {
 /// What a tensor's draws are multiplied by: the first word its name holds.
 fn scaleOf(name: []const u8) f32 {
     const words = [_]struct { []const u8, f32 }{
-        .{ "embed_tokens", 1 },   .{ "lm_head", 0.5 },     .{ "learnable_sink_param", 2 }, .{ "hc_fn", 0.2 },                   .{ "hc_head_fn", 0.2 },
-        .{ "hc_base", 1 },        .{ "hc_head_base", 1 },  .{ "mlp.gate.weight", 0.5 },    .{ "e_score_correction_bias", 0.3 }, .{ "unified_", 0.5 },
-        .{ "intra_group_ape", 0.5 }, .{ "key_gate_projection", 0.5 }, .{ ".bias", 0.2 },
+        .{ "embed_tokens", 1 },
+        .{ "lm_head", 0.5 },
+        .{ "learnable_sink_param", 2 },
+        .{ "hc_fn", 0.2 },
+        .{ "hc_head_fn", 0.2 },
+        .{ "hc_base", 1 },
+        .{ "hc_head_base", 1 },
+        .{ "mlp.gate.weight", 0.5 },
+        .{ "e_score_correction_bias", 0.3 },
+        .{ "unified_", 0.5 },
+        .{ "intra_group_ape", 0.5 },
+        .{ "key_gate_projection", 0.5 },
+        .{ ".bias", 0.2 },
     };
     for (words) |w| if (std.mem.indexOf(u8, name, w[0]) != null) return w[1];
     return 0.25;

@@ -27,6 +27,7 @@ A pack can hold one rank's half (`mlx-serve`'s tensor cut metadata); `axisOf` in
 | `config.zig` | claim, config, cache layout, the cut for two ranks |
 | `plugin.zig` | the table the server calls |
 | `src/trunk.zig` | the forward over all layers, load |
+| `src/weights.zig` | reads the pack, cut to one rank |
 | `src/streams.zig` | the four residual streams |
 | `src/attention.zig`, `src/indexer.zig` | latent attention, and which token groups an indexed layer reads |
 | `src/experts.zig` | router, experts, shared expert, dense layer |

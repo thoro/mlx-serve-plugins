@@ -3,6 +3,9 @@
 const std = @import("std");
 const kit = @import("mlx_serve");
 const abi = kit.abi.plugin;
+const mlx = kit.mlx;
+const run = kit.bases.run;
+const trunk = @import("src/trunk.zig");
 const bill = @import("src/bill.zig");
 pub const config = @import("config.zig");
 
@@ -30,6 +33,14 @@ pub const table = abi.ModelTable{
     .dist = &.{ .plan = &noPlan, .serve = &noStage, .supports_tensor = &supportsTensor, .supports_pipeline = &noPipeline },
 };
 
+const gpa = std.heap.c_allocator;
+
+const Model = struct {
+    base: run.Model(trunk.Trunk),
+    weights: kit.mlx_ops.Graph,
+    arena: std.heap.ArenaAllocator,
+};
+
 /// The load reads the pack itself: the engine would hold every tensor whole until it is done.
 fn keepNone(_: *const abi.Parsed, _: abi.Str) callconv(.c) bool {
     return false;
@@ -51,15 +62,44 @@ fn noStage(_: *anyopaque, _: *const abi.Forward, _: *abi.ForwardOut) callconv(.c
     return .refuse(.unsupported, "hy41_tp: no layer split");
 }
 
-fn load(_: *const abi.LoadCtx, out: *abi.Verdict) callconv(.c) ?*anyopaque {
-    out.* = .refuse(.unsupported, "hy41_tp: the forward is not built yet");
-    return null;
+fn load(ctx: *const abi.LoadCtx, out: *abi.Verdict) callconv(.c) ?*anyopaque {
+    return loadModel(ctx) catch |e| {
+        out.* = .named(.failed, @errorName(e));
+        return null;
+    };
 }
 
-fn unload(_: *anyopaque) callconv(.c) void {}
+fn loadModel(ctx: *const abi.LoadCtx) !*Model {
+    const c = config.of(ctx.parsed);
+    const s: mlx.mlx_stream = .{ .ctx = ctx.stream.ctx };
+    const m = try gpa.create(Model);
+    m.* = .{
+        .base = .{ .weights = undefined, .shared = .init(c.rms_norm_eps, c.rms_norm_eps), .a = gpa, .s = s },
+        .weights = .init(gpa, s),
+        .arena = .init(gpa),
+    };
+    errdefer unload(m);
+    m.base.tp = try .fromLoadCtx(ctx);
+    if (m.base.tp.active() and !supportsTensor(ctx.parsed, m.base.tp.world_size)) return error.DistShardUneven;
+    var pack = try kit.weights.load.loadWeightsOpt(std.Io.Threaded.global_single_threaded.io(), gpa, ctx.model_dir.slice(), .{ .shard_experts = true, .nocache = true });
+    defer pack.deinit();
+    m.base.weights = try trunk.load(m.arena.allocator(), &m.weights, &pack, c, config.silent(ctx.parsed), m.base.tp);
+    // The wholes that halves were cut from stay in MLX's pool otherwise, at sizes no forward asks for.
+    try mlx.check(mlx.mlx_clear_cache());
+    return m;
+}
 
-fn forward(_: *anyopaque, _: *const abi.Forward, _: *abi.ForwardOut) callconv(.c) abi.Verdict {
-    return .refuse(.unsupported, "hy41_tp: the forward is not built yet");
+fn unload(mp: *anyopaque) callconv(.c) void {
+    const m: *Model = @ptrCast(@alignCast(mp));
+    m.weights.deinit();
+    m.arena.deinit();
+    m.base.shared.deinit();
+    gpa.destroy(m);
+}
+
+fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+    const m: *Model = @ptrCast(@alignCast(mp));
+    return run.tableForward(trunk.Trunk, &m.base, f, out);
 }
 
 pub fn conformanceFixture(a: std.mem.Allocator) !kit.sdk.fixture.Fixture {
@@ -76,4 +116,6 @@ test "hy41_tp: the host takes this plugin's manifest" {
 test {
     _ = config;
     _ = bill;
+    _ = @import("src/engram.zig");
+    _ = @import("src/reference_test.zig");
 }
