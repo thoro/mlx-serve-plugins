@@ -124,4 +124,5 @@ test {
     _ = @import("src/engram.zig");
     _ = @import("src/reference_test.zig");
     _ = @import("src/pair_test.zig");
+    _ = @import("src/fast/fast.zig");
 }
