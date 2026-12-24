@@ -51,11 +51,28 @@ pub const Rows = struct {
         g.a.free(r.tokens);
     }
 
+    /// The last row alone, of one user's. It lives no longer than `r`.
+    pub fn last(r: *const Rows, g: *Graph) !Rows {
+        return .{
+            .tokens = r.tokens[r.each - 1 ..],
+            .users = 1,
+            .each = 1,
+            .indexed = try lastOf(g, r.indexed),
+            .group = try lastOf(g, r.group),
+            .window = try lastOf(g, r.window),
+        };
+    }
+
     /// The rows of user `u` in `x` `[rows, ..]`.
     pub fn of(r: *const Rows, g: *Graph, x: A, u: usize) !A {
         return g.sliceAxis(x, 0, @intCast(u * r.each), @intCast((u + 1) * r.each));
     }
 };
+
+/// `x`'s last row.
+pub fn lastOf(g: *Graph, x: A) !A {
+    return g.sliceAxis(x, 0, shape(x)[0] - 1, shape(x)[0]);
+}
 
 /// What a token's place is multiplied by for its angles, `[3, 1, rotary / 2]`: on an indexed layer twice, on a window layer.
 pub fn turns(g: *Graph, c: *const Config) !A {

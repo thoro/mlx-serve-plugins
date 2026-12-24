@@ -13,11 +13,14 @@ const ff = @import("experts.zig");
 const engram = @import("engram.zig");
 const Config = @import("../config.zig").Config;
 
+const fast = @import("fast/fast.zig");
+
+const mlx = kit.mlx;
 const run = kit.bases.run;
 const block = kit.bases.block;
 const shape = kit.mlx_ops.shape;
 const dtype = kit.mlx_ops.dtype;
-const A = kit.mlx.mlx_array;
+const A = mlx.mlx_array;
 const Graph = kit.mlx_ops.Graph;
 const Ctx = block.Ctx;
 
@@ -29,6 +32,12 @@ const Layer = struct {
     mlp: union(enum) { dense: ff.SwiGlu, experts: ff.Experts },
     mlp_out: A,
 };
+
+/// The layers of a prompt that the GPU has before it at most: enough that it does not wait for the next to be built, and their memory is bounded.
+const ahead = 2;
+
+/// Off, a forward computes nothing before its result is asked for: a test that looks at the calls alone, or a timing to compare with.
+pub var submits = true;
 
 pub const Trunk = struct {
     pub const batches_decode = true;
@@ -50,8 +59,11 @@ pub const Trunk = struct {
         const cfg = w.cfg;
         const eps = streams.epsOf(cfg);
         var c = r.ctx(g, shared);
-        const rows: facts.Rows = try .init(g, w.turns, &c);
-        defer rows.deinit(g);
+        var rows: facts.Rows = try .init(g, w.turns, &c);
+        const all = rows;
+        defer all.deinit(g);
+        const prompt = rows.tokens.len > fast.attn.decode_rows;
+        var sent: [ahead]A = @splat(.{});
         const n: c_int = @intCast(rows.tokens.len);
         var row = try r.input(g, try g.take(w.embed, ids, 0), ids);
         const dt = dtype(row);
@@ -65,33 +77,54 @@ pub const Trunk = struct {
         const each = [_]c_int{ n, @intCast(cfg.hc_mult), @intCast(cfg.hidden_size) };
         var x = try streams.settled(g, try g.broadcast(try g.reshape(try g.astype(row, .float32), &.{ n, 1, each[2] }), &each), dt);
         for (w.layers, 0..) |*l, i| {
-            var lg = g.scope();
-            defer lg.deinit();
-            c.g = &lg;
-            c.layer = @intCast(i);
-            var h = x;
-            for (w.tables, 0..) |*t, k| if (t.at == i) {
-                const e = try lg.reshape(try lg.sliceAxis(found, 0, @intCast(k), @intCast(k + 1)), shape(found)[1..]);
-                h = try streams.settled(&lg, try engram.addedTo(&lg, t, try streams.settle(&lg, h, eps), e, silent, dt), dt);
-            };
-            const a = try streams.enter(&lg, h, &l.attn_site, eps);
-            if (l.attention.index) |*index| beside.index[i] = try g.keep(try indexer.indexRows(cfg, index, &c, &rows, a.x));
-            const read = try c.tp.allSum(&lg, try attn.attention(cfg, &l.attention, &c, &rows, &beside, a.x));
-            const m = try streams.enter(&lg, .{ .h = a.h, .gates = a.gates, .y = read, .norm = l.attn_out }, &l.mlp_site, eps);
-            const own = switch (l.mlp) {
-                .dense => |*d| try ff.dense(&lg, d, m.x),
-                .experts => |*e| try ff.experts(&lg, cfg, e, m.x),
-            };
-            const y = try c.tp.allSum(&lg, own);
-            const before = x;
-            x = .{ .h = try g.keep(m.h), .gates = try g.keep(m.gates), .y = try g.keep(y), .norm = l.mlp_out };
-            for ([_]A{ before.h, before.gates, before.y }) |old| g.drop(old);
-            if (std.mem.indexOfScalar(u32, r.capture_layers, c.layer) != null) try r.capture(g, c.layer, try lg.reshape(try streams.settle(&lg, x, eps), &.{ r.slots, r.rows, each[1], each[2] }));
-            try r.cadence(i, w.layers.len, x.y);
+            {
+                var lg = g.scope();
+                defer lg.deinit();
+                c.g = &lg;
+                c.layer = @intCast(i);
+                var h = x;
+                for (w.tables, 0..) |*t, k| if (t.at == i) {
+                    const e = try lg.reshape(try lg.sliceAxis(found, 0, @intCast(k), @intCast(k + 1)), shape(found)[1..]);
+                    h = try streams.settled(&lg, try engram.addedTo(&lg, t, try streams.settle(&lg, h, eps), e, silent, dt), dt);
+                };
+                var a = try streams.enter(&lg, h, &l.attn_site, eps);
+                if (l.attention.index) |*index| beside.index[i] = try g.keep(try indexer.indexRows(cfg, index, &c, &rows, a.x));
+                const held = try attn.append(cfg, &l.attention, &c, &rows, &beside, a.x);
+                defer held.deinit();
+                const captures = std.mem.indexOfScalar(u32, r.capture_layers, c.layer) != null;
+                if (i + 1 == w.layers.len and r.logits == .last_row and !r.want_hidden and r.slots == 1 and !captures) {
+                    // Nothing after the last caches reads the other rows.
+                    rows = try all.last(g);
+                    a = .{ .x = try facts.lastOf(&lg, a.x), .h = try facts.lastOf(&lg, a.h), .gates = try facts.lastOf(&lg, a.gates) };
+                }
+                const read = try c.tp.allSum(&lg, try attn.attention(cfg, &l.attention, &lg, &rows, &held, a.x));
+                const m = try streams.enter(&lg, .{ .h = a.h, .gates = a.gates, .y = read, .norm = l.attn_out }, &l.mlp_site, eps);
+                const own = switch (l.mlp) {
+                    .dense => |*d| try ff.dense(&lg, d, m.x),
+                    .experts => |*e| try ff.experts(&lg, cfg, e, m.x),
+                };
+                const y = try c.tp.allSum(&lg, own);
+                const old = x;
+                x = .{ .h = try g.keep(m.h), .gates = try g.keep(m.gates), .y = try g.keep(y), .norm = l.mlp_out };
+                for ([_]A{ old.h, old.gates, old.y }) |o| g.drop(o);
+                if (captures) try r.capture(g, c.layer, try lg.reshape(try streams.settle(&lg, x, eps), &.{ r.slots, r.rows, each[1], each[2] }));
+            }
+            if (!submits) continue;
+            // The GPU begins with this layer while the next is built. Not before the layer's scope ends: what that holds MLX can neither free
+            // nor write over.
+            try kit.mlx_ops.asyncMany(&.{x.y});
+            if (prompt) {
+                const before = &sent[i % ahead];
+                if (before.ctx != null) {
+                    try kit.mlx_ops.eval(before.*);
+                    g.drop(before.*);
+                }
+                before.* = try g.keep(x.y);
+            }
         }
         c.g = g;
         const last = try streams.enter(g, x, &w.head_site, eps);
-        return r.finish(g, &c, try g.reshape(last.x, &.{ r.slots, r.rows, each[2] }), Head, &w.head);
+        return r.finish(g, &c, try g.reshape(last.x, &.{ r.slots, -1, each[2] }), Head, &w.head);
     }
 };
 

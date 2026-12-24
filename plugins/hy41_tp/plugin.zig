@@ -24,13 +24,20 @@ pub const table = abi.ModelTable{
     .parse = &config.parse,
     .free_parsed = &config.freeParsed,
     .bill = &bill.bill,
-    .passes = &.{ .widest = &bill.widestPass, .chunk = &bill.passRows },
+    .passes = &passes,
     .load = &load,
     .unload = &unload,
     .forward = &forward,
     .cache = &.{ .layout = &config.layout },
     .weights = &.{ .keep_key = &keepNone },
     .dist = &.{ .plan = &noPlan, .serve = &noStage, .supports_tensor = &supportsTensor, .supports_pipeline = &noPipeline, .rank_bytes = &rankBytes },
+};
+
+const passes: abi.PassHooks = blk: {
+    var h: abi.PassHooks = .{ .widest = &bill.widestPass, .chunk = &bill.passRows };
+    // The kit's main has no such field yet: there the server empties its buffer pool between two passes.
+    if (@hasField(abi.PassHooks, "keeps_pool")) h.keeps_pool = true;
+    break :blk h;
 };
 
 const gpa = std.heap.c_allocator;
