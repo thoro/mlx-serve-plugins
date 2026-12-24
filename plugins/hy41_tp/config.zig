@@ -146,7 +146,8 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
     _ = settings_json;
     if (span != null) return refuse("no layer split");
     const doc = gpa.create(Document) catch return .refuse(.failed, "hy41_tp: out of memory");
-    doc.* = std.json.parseFromSlice(Root, gpa, config_json.slice(), .{ .ignore_unknown_fields = true }) catch {
+    // The host frees `config_json` after this call.
+    doc.* = std.json.parseFromSlice(Root, gpa, config_json.slice(), .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch {
         gpa.destroy(doc);
         return refuse("config.json lacks a key of the Hy4.1-flash release, or gives one a value this plugin does not know");
     };
@@ -160,7 +161,7 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
         freeParsed(out);
         return refuse("a model shape this plugin does not serve");
     }
-    out.caps = .{ .moe = true };
+    out.caps = .{ .moe = true, .prompt_last_row = true };
     out.shell = .{
         .vocab_size = c.vocab_size,
         .hidden_size = c.hidden_size,

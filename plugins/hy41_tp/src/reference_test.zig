@@ -1,0 +1,184 @@
+//! The plugin's table against the reference implementation's numbers, driven as the server drives it over its own KV cache.
+//! `reference.safetensors`: 98 ids, and at `rows` of them the logits and the four streams after each layer, for the pack of `fixture.zig`.
+
+const std = @import("std");
+const kit = @import("mlx_serve");
+const mlx = kit.mlx;
+const ops = kit.mlx_ops;
+const driver = kit.bases.trunk;
+const fixture = @import("fixture.zig");
+const table = @import("../plugin.zig").table;
+const config = @import("../config.zig");
+const bill = @import("bill.zig");
+
+const testing = std.testing;
+const A = mlx.mlx_array;
+
+/// Float32 rounding stays under this; a token group, an expert or a table row chosen wrongly lands far above it.
+const near = 1e-3;
+
+/// Not the testing allocator: it walks the stack at each call, and the stack `pair_test.zig` gives the second rank has no end it can find.
+const gpa = std.heap.c_allocator;
+
+/// A model over the tiny pack, whole or as one rank, and the reference's numbers.
+pub const Bench = struct {
+    tmp: testing.TmpDir,
+    arena: std.heap.ArenaAllocator,
+    g: ops.Graph,
+    ref: kit.weights.load.Weights,
+    t: driver.Trunk,
+
+    pub fn open(b: *Bench, format: fixture.Format, dist: ?*const kit.abi.plugin.DistOps, part: ?kit.weights.shard.Shard) !void {
+        const a = testing.allocator;
+        b.tmp = testing.tmpDir(.{});
+        errdefer b.tmp.cleanup();
+        b.arena = .init(a);
+        errdefer b.arena.deinit();
+        b.g = .init(gpa, mlx.mlx_default_cpu_stream_new());
+        errdefer b.g.deinit();
+        const mem: kit.sdk.fixture.MemDir = .{ .files = try fixture.files(b.arena.allocator(), format, part) };
+        for (mem.files) |f| try b.tmp.dir.writeFile(testing.io, .{ .sub_path = f.name, .data = f.bytes });
+        // Not `.safetensors`: the pack's loader reads every such file of its folder.
+        try b.tmp.dir.writeFile(testing.io, .{ .sub_path = "reference", .data = @embedFile("reference.safetensors") });
+        var path: [std.fs.max_path_bytes]u8 = undefined;
+        const dir = path[0..try b.tmp.dir.realPath(testing.io, &path)];
+        b.ref = try kit.weights.load.loadWeightsSingleFile(a, try std.fmt.allocPrint(b.arena.allocator(), "{s}/reference", .{dir}));
+        errdefer b.ref.deinit();
+        b.t = try .parse(testing.io, a, dir, &.{&table}, "{}");
+        errdefer b.t.close(false);
+        b.t.s = b.g.s;
+        var why: kit.abi.plugin.Verdict = .{};
+        b.t.model = table.load(&.{ .model_dir = .of(dir), .dir = &mem.packDir(), .parsed = &b.t.parsed, .stream = .{ .ctx = b.g.s.ctx }, .dist = dist }, &why) orelse {
+            if (std.mem.eql(u8, why.why.slice(), "WeightLayout")) return error.WeightLayout;
+            std.debug.print("the load failed: {s}\n", .{why.why.slice()});
+            return error.LoadFailed;
+        };
+    }
+
+    pub fn close(b: *Bench) void {
+        b.t.close(true);
+        b.ref.deinit();
+        b.g.deinit();
+        b.arena.deinit();
+        b.tmp.cleanup();
+    }
+
+    /// Reads the ids from `at` on in `parts` into `cache`; every reference row's streams after each layer and logits must be near.
+    pub fn expectNear(b: *Bench, cache: *driver.Cache, from: c_int, parts: []const c_int) !void {
+        const ids = b.ref.get("ids").?;
+        const rows = b.ref.get("rows").?;
+        try ops.eval(rows);
+        const row = mlx.mlx_array_data_int32(rows).?[0..mlx.mlx_array_size(rows)];
+        var at = from;
+        for (parts) |n| {
+            var g = b.g.scope();
+            defer g.deinit();
+            var layers: [fixture.layers]u32 = undefined;
+            for (&layers, 0..) |*v, i| v.* = @intCast(i);
+            var streams: [fixture.layers]A = @splat(.{});
+            const logits = try g.adopt(try b.t.forward(cache, try g.reshape(try g.sliceAxis(ids, 0, at, at + n), &.{ 1, n }), .{ .hidden = false, .capture_layers = &layers, .captured = &streams }));
+            for (&streams) |*x| x.* = try g.adopt(x.*);
+            for (row, 0..) |r, i| if (r >= at and r < at + n) {
+                const k: c_int = @intCast(i);
+                for (streams, 0..) |x, v| {
+                    const want = try g.sliceAxis(try g.sliceAxis(b.ref.get("streams").?, 0, @intCast(v), @intCast(v + 1)), 1, k, k + 1);
+                    try expectRow(&g, try g.sliceAxis(x, 1, r - at, r - at + 1), want, "layer", v, r);
+                }
+                const want = try g.reshape(try g.sliceAxis(b.ref.get("logits").?, 0, k, k + 1), &.{ 1, 1, -1 });
+                try expectRow(&g, try g.sliceAxis(logits, 1, r - at, r - at + 1), want, "logits after layer", fixture.layers - 1, r);
+            };
+            at += n;
+        }
+        try testing.expectEqual(@as(c_int, @intCast(mlx.mlx_array_size(ids))), at);
+    }
+
+    /// Reads `n` tokens that do not follow into `cache`.
+    fn stray(b: *Bench, cache: *driver.Cache, n: c_int) !void {
+        var g = b.g.scope();
+        defer g.deinit();
+        const logits = try g.adopt(try b.t.forward(cache, try g.reshape(try g.arange(100, @floatFromInt(100 + n), 1, .int32), &.{ 1, n }), .{ .hidden = false }));
+        try ops.eval(logits);
+    }
+};
+
+pub fn newCache() !driver.Cache {
+    return .init(gpa, fixture.layers);
+}
+
+pub fn expectRow(g: *ops.Graph, got: A, want: A, what: []const u8, layer: usize, row: i32) !void {
+    try testing.expectEqualSlices(c_int, ops.shape(want), ops.shape(got));
+    const far = try g.max(try g.reshape(try g.abs(try g.sub(got, want)), &.{-1}), 0, false);
+    try ops.eval(far);
+    var d: f32 = undefined;
+    try mlx.check(mlx.mlx_array_item_float32(&d, far));
+    if (d < near) return;
+    std.debug.print("{s} {d}, row {d}: {e} from the reference\n", .{ what, layer, row, d });
+    return error.FarFromReference;
+}
+
+test "hy41_tp: a prompt gives the reference's streams after every layer and its logits" {
+    var b: Bench = undefined;
+    try b.open(.float, null, null);
+    defer b.close();
+    var cache = try newCache();
+    defer cache.deinit();
+    try b.expectNear(&cache, 0, &.{98});
+}
+
+test "hy41_tp: a prompt in parts and single steps behind it give them too" {
+    var b: Bench = undefined;
+    try b.open(.float, null, null);
+    defer b.close();
+    // The parts end inside a token group, one of them in the window's first fill.
+    for ([_][]const c_int{ &.{ 90, 1, 1, 1, 1, 1, 1, 1, 1 }, &.{ 1, 1, 9, 26, 30, 23, 1, 1, 1, 1, 1, 1, 1, 1 } }) |parts| {
+        var cache = try newCache();
+        defer cache.deinit();
+        try b.expectNear(&cache, 0, parts);
+    }
+}
+
+test "hy41_tp: rows cut back at any place of a token group leave nothing behind" {
+    var b: Bench = undefined;
+    try b.open(.float, null, null);
+    defer b.close();
+    for ([_]c_int{ 86, 87, 88, 89 }) |keep| {
+        var cache = try newCache();
+        defer cache.deinit();
+        try b.stray(&cache, 3);
+        try cache.kv.truncate(0, b.g.s);
+        cache.pos = 0;
+        const ids = try b.g.reshape(try b.g.sliceAxis(b.ref.get("ids").?, 0, 0, keep), &.{ 1, keep });
+        const logits = try b.g.adopt(try b.t.forward(&cache, ids, .{ .hidden = false }));
+        try ops.eval(logits);
+        try b.stray(&cache, 7);
+        try cache.kv.truncate(@intCast(keep), b.g.s);
+        cache.pos = @intCast(keep);
+        try b.expectNear(&cache, keep, &.{ 1, 4, 98 - 5 - keep });
+    }
+}
+
+test "hy41_tp: the prompt bill holds what a pass allocates, and not twice that" {
+    var b: Bench = undefined;
+    try b.open(.float, null, null);
+    defer b.close();
+    var cache = try newCache();
+    defer cache.deinit();
+    const ids = try b.g.zeros(&.{ 1, 512 }, .int32);
+    for (0..2) |i| {
+        var before: usize = undefined;
+        var most: usize = undefined;
+        try mlx.check(mlx.mlx_get_active_memory(&before));
+        try mlx.check(mlx.mlx_reset_peak_memory());
+        const logits = try b.t.forward(&cache, ids, .{ .hidden = false });
+        defer _ = mlx.mlx_array_free(logits);
+        try ops.eval(logits);
+        try mlx.check(mlx.mlx_get_peak_memory(&most));
+        cache.kv.evalState();
+        const c = config.of(&b.t.parsed);
+        const seq = 512 * (i + 1);
+        // The tiny pack's streams are F32, so its caches are too: twice the bytes the bill counts.
+        const billed = bill.passBytes(c, seq, 512) + 2 * bill.cached(c, seq, seq);
+        errdefer std.debug.print("pass {d}: {d} bytes allocated, {d} billed\n", .{ i, most - before, billed });
+        try testing.expect(most - before <= billed and billed < 2 * (most - before));
+    }
+}

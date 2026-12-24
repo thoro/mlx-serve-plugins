@@ -21,22 +21,25 @@ pub fn cached(c: *const Config, tokens: u64, ring: u64) u64 {
     return sum;
 }
 
-/// The most one layer pass over `rows` rows allocates with `seq` tokens cached, with `heads` attention heads here and a stream of
-/// `size`-byte numbers: every head's keys and values of all tokens, as `kv_b`'s product and once more joined with the shared key; two copies
-/// of the indexer's F32 score of each row and group; the inner and outer rows of the chosen experts.
-pub fn passBytes(c: *const Config, heads: u64, size: u64, seq: u64, rows: u64) u64 {
-    const stored: u64 = c.qk_nope_head_dim + c.v_head_dim;
-    const expanded = heads * size * (3 * stored + c.qk_rope_head_dim);
-    const scores = rows * 8 * c.index_n_heads / c.compressed_indexer_compress_ratio;
-    const experts = c.num_experts_per_tok * (3 * size * c.moe_intermediate_size + 4 * c.routed_expert_hidden_size);
-    return seq * (expanded + scores) + rows * experts;
+/// The most one pass over `rows` rows allocates beside the caches with `seq` tokens cached. MLX runs ahead of its frees, so several steps'
+/// F32 arrays are alive at once. Counted: three score matrices of the widest layer and three of its indexer's, what a layer reads of each
+/// cached token three times, and each number a row has in the layer's widest arrays four times.
+pub fn passBytes(c: *const Config, seq: u64, rows: u64) u64 {
+    const f32s = 4;
+    const indexed = seq * (3 * f32s * (c.num_attention_heads + c.index_n_heads / c.compressed_indexer_compress_ratio) + 16);
+    const window = @min(seq, rows + c.sliding_window) * 3 * f32s * c.swa_num_attention_heads;
+    const latent: u64 = c.kv_lora_rank + c.qk_rope_head_dim;
+    const experts: u64 = c.num_experts_per_tok * (4 * c.moe_intermediate_size + c.routed_expert_hidden_size);
+    const vectors = c.engram_layer_ids.len * (c.engram_max_ngram_size - 1) * c.engram_n_embed_per_ngram;
+    const row = c.hc_mult * c.hidden_size + experts + c.swa_num_attention_heads * latent + vectors;
+    return rows * (@max(indexed, window) + 4 * f32s * row) + seq * 3 * f32s * (latent + c.index_head_dim);
 }
 
-/// A rank's bill: the original fits on no single Mac.
+/// The bill of the whole model: a rank of a pair needs less, and the host does not say which of them asks.
 fn promptBytes(p: *const abi.Parsed, seq: u64, chunk: u32, _: u8, _: u64) callconv(.c) u64 {
     const c = config.of(p);
     const rows = @min(seq, chunk);
-    return (cached(c, seq, p.cache.sliding_ring + rows) + passBytes(c, c.num_attention_heads / 2, 2, seq, rows) + kit.bill.prefill.PREFILL_RUNTIME_FLOOR_BYTES) * 5 / 4;
+    return (cached(c, seq, p.cache.sliding_ring + rows) + passBytes(c, seq, rows) + kit.bill.prefill.PREFILL_RUNTIME_FLOOR_BYTES) * 5 / 4;
 }
 
 /// The launch's chunk or the engine's, halved until a pass of it fits `room`.

@@ -1,0 +1,318 @@
+//! Engram: before some layers, vectors looked up by the last two and the last three tokens are added to the streams. The tables hold an FP8
+//! byte a number and a BF16 scale a row, which is what the model rounds its rows to. A rank of a pair holds half of each table's rows, so
+//! all tables are read at the start of a forward and exchanged once.
+
+const std = @import("std");
+const kit = @import("mlx_serve");
+const weights = @import("weights.zig");
+const config = @import("../config.zig");
+const Config = config.Config;
+
+const mlx = kit.mlx;
+const kv = kit.bases.kv;
+const A = mlx.mlx_array;
+const Graph = kit.mlx_ops.Graph;
+const Ctx = kit.bases.block.Ctx;
+const Linear = weights.Linear;
+const Reader = weights.Reader;
+const shape = kit.mlx_ops.shape;
+
+/// The epsilon of the norms here, at any type; the rest of the model has its own.
+const eps = std.math.floatEps(f32);
+/// Tokens an n-gram reaches back.
+const back = 2;
+
+/// One table and what turns its rows into an addition to the streams of the layer `at`.
+pub const Table = struct {
+    at: usize,
+    /// The id each token counts as in the hashes; the entry past the last is the pad token's, for every token the release's map lacks.
+    names: A,
+    odd: [back + 1]A,
+    /// Each hash head's rows and the first of them.
+    sizes: A,
+    starts: A,
+    codes: A,
+    scales: A,
+    head_norms: A,
+    value: Linear,
+    gamma: A,
+    streams: []const Stream,
+
+    const Stream = struct { key: Linear, key_norm: A, query_norm: A, scale: A };
+
+    pub fn read(a: std.mem.Allocator, r: *const Reader, cfg: *const Config, id: u32) !Table {
+        const at = "model.layers.{d}.engram_layer.";
+        const i = id - 1;
+        var g = r.g.scope();
+        defer g.deinit();
+        const map = try r.get(at ++ "lookup_table", .{i});
+        const count = shape(map)[0];
+        const pad: c_int = @intCast(cfg.engram_pad_id);
+        if (pad >= count) return error.WeightLayout;
+        const names = try r.g.astype(try g.concat(&.{ map, try g.sliceAxis(map, 0, pad, pad + 1) }, 0), .int64);
+        const last = try g.astype(try g.max(map, 0, false), .int32);
+        try kit.mlx_ops.evalMany(&.{ names, last });
+        var most: i32 = undefined;
+        try mlx.check(mlx.mlx_array_item_int32(&most, last));
+
+        const heads = cfg.hashHeads();
+        const sizes = try a.alloc(i64, heads);
+        const starts = try a.alloc(i64, heads);
+        var rows: i64 = 0;
+        for (cfg.hashSizes(id).?, 0..) |order, o| for (order, 0..) |n, h| {
+            sizes[o * order.len + h] = n;
+            starts[o * order.len + h] = rows;
+            rows += n;
+        };
+        const norms = try a.alloc(A, heads);
+        for (norms, 0..) |*x, h| x.* = try g.expandDims(try r.get(at ++ "lookup_per_head_norms.{d}.weight", .{ i, h }), 0);
+        const streams = try a.alloc(Stream, cfg.hc_mult);
+        for (streams, 0..) |*s, k| s.* = .{
+            .key = try r.linear(at ++ "key_projs.{d}", .{ i, k }),
+            .key_norm = try r.get(at ++ "norm_key.{d}.weight", .{ i, k }),
+            .query_norm = try r.get(at ++ "norm_query.{d}.weight", .{ i, k }),
+            .scale = try r.get(at ++ "unified_per_hc_scales.{d}", .{ i, k }),
+        };
+        for (streams, 0..) |*s, k| s.key.bias = try r.get(at ++ "key_projs.{d}.bias", .{ i, k });
+        var value = try r.linear(at ++ "value_proj", .{i});
+        value.bias = try r.get(at ++ "value_proj.bias", .{i});
+        var t: Table = .{
+            .at = i,
+            .names = names,
+            .odd = undefined,
+            .sizes = try longs(r.g, sizes),
+            .starts = try longs(r.g, starts),
+            .codes = try r.get(at ++ "multi_head_embedding.embedding.weight", .{i}),
+            .scales = try r.get(at ++ "multi_head_embedding.embedding.scales", .{i}),
+            .head_norms = try r.g.concat(norms, 0),
+            .value = value,
+            .gamma = try r.get(at ++ "unified_pre_gamma", .{i}),
+            .streams = streams,
+        };
+        for (&t.odd, multipliers(cfg.engram_seed, id, @intCast(most))) |*x, m| x.* = try longs(r.g, &.{m});
+        const stored = shape(t.codes);
+        if (kit.mlx_ops.dtype(t.codes) != .uint8 or kit.mlx_ops.dtype(t.scales) != .bfloat16 or stored[0] != @divExact(rows, r.tp.world_size) or shape(t.scales)[0] != stored[0]) {
+            kit.log.err("hy41_tp: layer {d}'s Engram table is not stored as this plugin reads it, or has not the rows the config names\n", .{i});
+            return error.WeightLayout;
+        }
+        return t;
+    }
+};
+
+fn longs(g: *Graph, x: []const i64) !A {
+    return g.adopt(mlx.mlx_array_new_data(x.ptr, &.{@intCast(x.len)}, 1, .int64));
+}
+
+/// The odd factors layer `id`'s hashes multiply its last tokens with; `most` is the largest entry of its token map.
+fn multipliers(seed: u32, id: u32, most: u32) [back + 1]i64 {
+    const bound = @as(u64, std.math.maxInt(i64)) / (most + 1) / 2;
+    var rng: NumpyRng = .init(seed + 10007 * id);
+    var out: [back + 1]i64 = undefined;
+    for (&out) |*m| m.* = @intCast(rng.below(bound) * 2 + 1);
+    return out;
+}
+
+/// The ids `[1, rows]` as a window layer caches them, `[1, 1, rows, digits]` in the type of `like`.
+pub fn digits(g: *Graph, ids: A, like: A) !A {
+    var out: [config.id_digits]A = undefined;
+    const base = try g.fromSlice(i32, &.{config.id_base}, &.{1});
+    var rest = try g.astype(ids, .int32);
+    for (&out) |*d| {
+        d.* = try g.expandDims(try g.call(mlx.mlx_remainder, .{ rest, base }), 2);
+        rest = try g.call(mlx.mlx_floor_divide, .{ rest, base });
+    }
+    return g.expandDims(try g.astype(try g.concat(&out, 2), kit.mlx_ops.dtype(like)), 1);
+}
+
+/// The ids of this forward behind those of the two tokens before it, `[1, back + rows]`: the cached ones, or the pad token at the start.
+fn withHistory(g: *Graph, cfg: *const Config, c: *const Ctx, ids: A) !A {
+    const known: c_int = @min(back, @as(c_int, @intCast(c.offset())));
+    var parts: [3]A = undefined;
+    var n: usize = 0;
+    if (known < back) {
+        const pads: [back]i32 = @splat(@intCast(cfg.engram_pad_id));
+        parts[n] = try g.fromSlice(i32, pads[0..@intCast(back - known)], &.{ 1, back - known });
+        n += 1;
+    }
+    if (known > 0) {
+        var view = try kv.view(c, c.cache(), cfg.firstWindow().?);
+        defer kv.release(c, &view);
+        const cached: A = .{ .ctx = view.v.ctx };
+        const end = shape(cached)[2];
+        var place: [config.id_digits]i32 = undefined;
+        for (&place, 0..) |*p, i| p.* = std.math.pow(i32, config.id_base, @intCast(i));
+        const last = try g.astype(try g.sliceAxis(cached, 2, end - known, end), .int32);
+        parts[n] = try g.reshape(try g.sum(try g.mul(last, try g.fromSlice(i32, &place, &.{place.len})), 3, false), &.{ 1, known });
+        n += 1;
+    }
+    parts[n] = try g.astype(ids, .int32);
+    return g.concat(parts[0 .. n + 1], 1);
+}
+
+/// The row of table `t` each hash head reads for each token, `[1, rows, heads]`; `ids` starts `back` tokens early.
+fn hashed(g: *Graph, t: *const Table, ids: A) !A {
+    const all = shape(ids)[1];
+    const names = try g.take(t.names, try g.minimum(ids, try g.fromSlice(i32, &.{shape(t.names)[0] - 1}, &.{1})), 0);
+    const half = @divExact(shape(t.sizes)[0], back);
+    var mix: A = undefined;
+    var orders: [back]A = undefined;
+    for (t.odd, 0..) |m, i| {
+        const lag: c_int = @intCast(i);
+        const own = try g.mul(try g.sliceAxis(names, 1, back - lag, all - lag), m);
+        mix = if (i == 0) own else try g.call(mlx.mlx_bitwise_xor, .{ mix, own });
+        if (i > 0) orders[i - 1] = try g.call(mlx.mlx_remainder, .{ try g.expandDims(mix, 2), try g.sliceAxis(t.sizes, 0, (lag - 1) * half, lag * half) });
+    }
+    return g.astype(try g.add(try g.concat(&orders, 2), t.starts), .int32);
+}
+
+/// Every table's vectors for the tokens `ids` `[1, rows]`, `[tables, rows, heads, width]` in F32.
+pub fn lookup(g: *Graph, cfg: *const Config, c: *const Ctx, tables: []const Table, ids: A) !A {
+    const all = try withHistory(g, cfg, c, ids);
+    const read = try g.a.alloc(A, tables.len);
+    defer g.a.free(read);
+    for (tables, read) |*t, *x| {
+        const row = try hashed(g, t, all);
+        const codes = try held(g, c.tp, t.codes, row);
+        // A scale travels as its two bytes, so a sum with the other rank's zeros keeps it.
+        const scale = try g.call(mlx.mlx_view, .{ try g.contiguous(try held(g, c.tp, t.scales, row)), .uint8 });
+        x.* = try g.concat(&.{ codes, scale }, 3);
+    }
+    const rows = try c.tp.allSum(g, try g.concat(read, 0));
+    const width: c_int = @intCast(cfg.hashWidth());
+    const scale = try g.call(mlx.mlx_view, .{ try g.contiguous(try g.sliceAxis(rows, 3, width, width + 2)), .bfloat16 });
+    const codes = try g.call(mlx.mlx_from_fp8, .{ try g.sliceAxis(rows, 3, 0, width), .bfloat16 });
+    // The product is rounded to BF16, as the model's is.
+    return g.astype(try g.mul(codes, scale), .float32);
+}
+
+/// The rows `row` of a table of which this rank holds a part, zero where another holds the row.
+fn held(g: *Graph, tp: weights.Tp, table: A, row: A) !A {
+    if (!tp.active()) return g.take(table, row, 0);
+    const n = shape(table)[0];
+    const own = try g.sub(row, try g.fromSlice(i32, &.{@as(i32, @intCast(tp.rank)) * n}, &.{1}));
+    const zero = try g.fromSlice(i32, &.{0}, &.{1});
+    const count = try g.fromSlice(i32, &.{n}, &.{1});
+    const mine = try g.call(mlx.mlx_logical_and, .{ try g.call(mlx.mlx_greater_equal, .{ own, zero }), try g.less(own, count) });
+    const found = try g.take(table, try g.where(mine, own, zero), 0);
+    return g.where(try g.expandDims(mine, 3), found, try g.zeros(&.{1}, kit.mlx_ops.dtype(table)));
+}
+
+/// The streams `x` with table `t`'s vectors `e` `[1, rows, heads, width]` added, except at the tokens `silent`.
+pub fn addedTo(g: *Graph, t: *const Table, x: A, e: A, silent: A) !A {
+    const sh = shape(x);
+    const dt = kit.mlx_ops.dtype(x);
+    const row = try g.astype(try g.reshape(try g.mul(try g.rmsNorm(e, .{}, eps), t.head_norms), &.{ 1, sh[1], -1 }), dt);
+    const main = try g.astype(try g.mul(try g.rmsNorm(try t.value.forward(g, row), .{}, eps), t.gamma), .float32);
+    const adds = try g.a.alloc(A, t.streams.len);
+    defer g.a.free(adds);
+    for (t.streams, adds, 0..) |*s, *y, i| {
+        const k: c_int = @intCast(i);
+        const key = try g.rmsNorm(try s.key.forward(g, row), s.key_norm, eps);
+        const query = try g.rmsNorm(try g.reshape(try g.sliceAxis(x, 2, k, k + 1), &.{ 1, sh[1], sh[3] }), s.query_norm, eps);
+        const dot = try g.mulScalar(try g.sum(try g.mul(try g.astype(key, .float32), query), 2, true), 1 / @sqrt(@as(f32, @floatFromInt(sh[3]))));
+        const root = try g.sqrt(try g.maximum(try g.abs(dot), try g.scalar(1e-6, .float32)));
+        const gate = try g.sigmoid(try g.mul(root, try g.call(mlx.mlx_sign, .{dot})));
+        y.* = try g.expandDims(try g.mul(main, try g.add(gate, s.scale)), 2);
+    }
+    const none = try g.reshape(silent, &.{ 1, sh[1], 1, 1 });
+    return g.add(x, try g.where(none, try g.zeros(&.{1}, dt), try g.astype(try g.concat(adds, 2), dt)));
+}
+
+/// `[1, rows]`, true at the tokens `quiet`.
+pub fn silentRows(g: *Graph, ids: A, quiet: []const u32) !A {
+    var any = try g.equal(ids, try g.fromSlice(i32, &.{@intCast(quiet[0])}, &.{1}));
+    for (quiet[1..]) |q| any = try g.call(mlx.mlx_logical_or, .{ any, try g.equal(ids, try g.fromSlice(i32, &.{@intCast(q)}, &.{1})) });
+    return any;
+}
+
+/// numpy's `default_rng(seed)`: SeedSequence entropy mixing feeding PCG64
+/// (XSL-RR), and `integers()`'s Lemire draw. The hash multipliers come from it;
+/// any other generator rehashes the whole table.
+const NumpyRng = struct {
+    state: u128,
+    inc: u128,
+
+    const MULT: u128 = (@as(u128, 2549297995355413924) << 64) | 4865540595714422341;
+
+    fn init(seed: u32) NumpyRng {
+        const INIT_A: u32 = 0x43b0d7e5;
+        const MULT_A: u32 = 0x931e8875;
+        const INIT_B: u32 = 0x8b51f9dd;
+        const MULT_B: u32 = 0x58f38ded;
+        const hashmix = struct {
+            fn f(value: u32, hash_const: *u32) u32 {
+                var v = value ^ hash_const.*;
+                hash_const.* *%= MULT_A;
+                v *%= hash_const.*;
+                return v ^ (v >> 16);
+            }
+        }.f;
+        const mix = struct {
+            fn f(x: u32, y: u32) u32 {
+                const r = 0xca01f9dd *% x -% 0x4973f715 *% y;
+                return r ^ (r >> 16);
+            }
+        }.f;
+        var pool: [4]u32 = undefined;
+        var hc = INIT_A;
+        for (&pool, 0..) |*p, i| p.* = hashmix(if (i == 0) seed else 0, &hc);
+        for (0..4) |src| for (0..4) |dst| {
+            if (src != dst) pool[dst] = mix(pool[dst], hashmix(pool[src], &hc));
+        };
+        var words: [8]u32 = undefined;
+        var hb = INIT_B;
+        for (&words, 0..) |*w, i| {
+            var v = pool[i % 4] ^ hb;
+            hb *%= MULT_B;
+            v *%= hb;
+            w.* = v ^ (v >> 16);
+        }
+        var u: [4]u64 = undefined;
+        for (&u, 0..) |*x, k| x.* = @as(u64, words[2 * k]) | (@as(u64, words[2 * k + 1]) << 32);
+        var r: NumpyRng = .{ .state = 0, .inc = ((@as(u128, u[2]) << 64 | u[3]) << 1) | 1 };
+        r.step();
+        r.state +%= @as(u128, u[0]) << 64 | u[1];
+        r.step();
+        return r;
+    }
+
+    fn step(self: *NumpyRng) void {
+        self.state = self.state *% MULT +% self.inc;
+    }
+
+    fn next64(self: *NumpyRng) u64 {
+        self.step();
+        const x: u64 = @truncate((self.state >> 64) ^ self.state);
+        return std.math.rotr(u64, x, @as(u32, @truncate(self.state >> 122)));
+    }
+
+    /// A draw in [0, n): numpy's 64-bit Lemire arm, the one `integers` takes
+    /// for any range wider than 32 bits.
+    fn below(self: *NumpyRng, n: u64) u64 {
+        std.debug.assert(n > 1 << 32);
+        var m: u128 = @as(u128, self.next64()) * n;
+        var leftover: u64 = @truncate(m);
+        if (leftover < n) {
+            const threshold = (std.math.maxInt(u64) - (n - 1)) % n;
+            while (leftover < threshold) {
+                m = @as(u128, self.next64()) * n;
+                leftover = @truncate(m);
+            }
+        }
+        return @intCast(m >> 64);
+    }
+};
+
+// ── tests ──
+
+test "hy41_tp: the hash factors are the ones NumPy draws for the released maps and the tiny one" {
+    const largest = 92619;
+    for ([_]struct { u32, u32, [3]i64 }{
+        .{ 2, largest, .{ 81853575799317, 39690085502883, 24229915018165 } },
+        .{ 12, largest, .{ 19457948045719, 44729556510419, 84779352922315 } },
+        .{ 22, largest, .{ 72974230057307, 21530602121221, 55998057243097 } },
+        .{ 32, largest, .{ 29128509562787, 16745155128523, 22474588302733 } },
+        .{ 2, 192, .{ 39281234147838277, 19047128079156037, 11627848336696367 } },
+        .{ 5, 192, .{ 18689702725030107, 15891122139055445, 10456812270681343 } },
+    }) |k| try std.testing.expectEqual(k[2], multipliers(0, k[0], k[1]));
+}
