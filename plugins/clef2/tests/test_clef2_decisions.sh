@@ -16,7 +16,7 @@ import urllib.error
 import urllib.request
 from pathlib import Path
 
-model = 'Cloudflare/clef-2'
+model = os.getenv('CLEF_TEST_MODEL', 'Cloudflare/clef-2')
 fixtures = Path('fixtures/clef')
 headers = {'Content-Type': 'application/json'}
 if os.getenv('CLEF_API_KEY'):
@@ -61,6 +61,8 @@ def compare(actual, expected):
 
 entry = next((i for i in request('models')['data'] if i['id'] == model), None)
 if entry is None:
+    if os.getenv('CLEF_TEST_MODEL'):
+        sys.exit(f'{model} is not registered')
     print('SKIP', model, 'is not registered')
     sys.exit(0)
 assert 'decisions' in entry['capabilities'] and 'chat' not in entry['capabilities']
@@ -78,6 +80,12 @@ try:
         response = request('decisions', body)
         compare(response, expected[key])
         print('PASS', key, response['usage'])
+    # Lossless WebP with alpha from mlx-serve's tests/fixtures/alpha_4x4.webp.
+    webp = 'UklGRjgAAABXRUJQVlA4TCsAAAAvA8AAEBdwCh6xYPIPIvZQBQKJSWCjTicgKLpuuYC1DwoBBEARZRPR/xgAAA=='
+    raw = request('decisions', dict(body, images=[webp]))
+    assert raw['answers'].keys() == body['questions'].keys()
+    assert request('decisions', dict(body, images=['data:image/webp;base64,' + webp])) == raw
+    print('PASS WebP', raw['usage'])
     refuse(dict(body, state='<|image_pad|>'), b'reserved vision tokens')
     refuse(dict(body, questions={'<|vision_start|>': {'type': 'noul'}}), b'reserved vision tokens')
     # A GIF header alone declares the oversized canvas.

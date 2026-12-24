@@ -14,7 +14,7 @@ position `p` is multiplied by `1 + beta * ln(1 + floor(p / window))` (`llama_4_s
 - `plugin.zig`: the table, the load, the conformance fixture.
 - `src/load.zig`: tensor reads (bf16, MLX affine, mxfp4/nvfp4/mxfp8; q|k|v and gate|up row joins).
 - `src/decoder*.zig`, `src/{norm,mlp,seam,slot_reads,qk_rope}.zig`: copies of mlx-serve SDK blocks the kit does not
-  export (each marked `copied_from`, at `MLX_SERVE_REF`). The attention block applies the query temperature
+  export (each marked `copied_from` with its commit). The attention block applies the query temperature
   in `src/decoder_attention.zig` (`Geo.q_temp`, `tempered`).
 - `src/gate_up_cuda.zig` and `src/gate_up.cu` fuse the two BF16 input projections and SwiGLU during prefill
   for the 8B geometry on GB10 (sm_121). The kernel reads the original weights and keeps MLX's BF16 rounding
