@@ -5,6 +5,7 @@ const kit = @import("mlx_serve");
 const abi = kit.abi.plugin;
 const config = @import("../config.zig");
 const Config = config.Config;
+const TensorCut = kit.weights.shard.TensorCut;
 
 pub fn bill(p: *const abi.Parsed, _: *const abi.Shape, out: *abi.Bill) callconv(.c) void {
     const c = config.of(p);
@@ -51,6 +52,53 @@ pub fn widestPass(p: *const abi.Parsed, room: u64, context: u64, explicit: u32, 
 
 pub fn passRows(_: *const abi.Parsed, _: u64, widest: u32) callconv(.c) u32 {
     return widest;
+}
+
+/// The bytes rank `rank` of a pair holds of the pack in `dir`, from the files' headers: a whole tensor counts with the part it cuts, one
+/// already cut for a rank with all of its bytes.
+pub fn rankBytes(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, c: *const Config, rank: u32) !u64 {
+    var d = try std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true });
+    defer d.close(io);
+    var sum: u64 = 0;
+    var files = d.iterate();
+    while (try files.next(io)) |entry| {
+        if (!std.mem.endsWith(u8, entry.name, ".safetensors")) continue;
+        var arena: std.heap.ArenaAllocator = .init(gpa);
+        defer arena.deinit();
+        var f = try d.openFile(io, entry.name, .{});
+        defer f.close(io);
+        var buf: [8192]u8 = undefined;
+        var r = f.reader(io, &buf);
+        const len = try r.interface.takeInt(u64, .little);
+        if (len > max_header) return error.InvalidSafetensors;
+        sum += try headerBytes(arena.allocator(), try r.interface.readAlloc(arena.allocator(), @intCast(len)), c, rank);
+    }
+    return sum;
+}
+
+const max_header = 100_000_000;
+const Tensor = struct { shape: []const u64, data_offsets: [2]u64 };
+
+fn headerBytes(a: std.mem.Allocator, json: []const u8, c: *const Config, rank: u32) !u64 {
+    const doc = try std.json.parseFromSliceLeaky(std.json.ArrayHashMap(std.json.Value), a, json, .{});
+    const meta = doc.map.get("__metadata__") orelse std.json.Value{ .object = .empty };
+    const cut: TensorCut = try .parse(a, text(meta, TensorCut.part_key), text(meta, TensorCut.cut_key));
+    var sum: u64 = 0;
+    var it = doc.map.iterator();
+    while (it.next()) |kv| {
+        const name = kv.key_ptr.*;
+        if (!config.reads(name)) continue;
+        const t = try std.json.parseFromValueLeaky(Tensor, a, kv.value_ptr.*, .{ .ignore_unknown_fields = true });
+        const bytes = try std.math.sub(u64, t.data_offsets[1], t.data_offsets[0]);
+        const own = if (cut.names.contains(name)) null else try config.partOf(c, name, t.shape, rank);
+        sum += if (own) |p| @divExact(bytes, p.len) * (p.to - p.from) else bytes;
+    }
+    return sum;
+}
+
+fn text(meta: std.json.Value, key: []const u8) ?[]const u8 {
+    const v = (if (meta == .object) meta.object.get(key) else null) orelse return null;
+    return if (v == .string) v.string else null;
 }
 
 // ── tests ──

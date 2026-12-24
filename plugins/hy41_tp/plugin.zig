@@ -30,12 +30,12 @@ pub const table = abi.ModelTable{
     .forward = &forward,
     .cache = &.{ .layout = &config.layout },
     .weights = &.{ .keep_key = &keepNone },
-    .dist = &.{ .plan = &noPlan, .serve = &noStage, .supports_tensor = &supportsTensor, .supports_pipeline = &noPipeline },
+    .dist = &.{ .plan = &noPlan, .serve = &noStage, .supports_tensor = &supportsTensor, .supports_pipeline = &noPipeline, .rank_bytes = &rankBytes },
 };
 
 const gpa = std.heap.c_allocator;
 
-const Model = struct {
+pub const Model = struct {
     base: run.Model(trunk.Trunk),
     weights: kit.mlx_ops.Graph,
     arena: std.heap.ArenaAllocator,
@@ -48,6 +48,11 @@ fn keepNone(_: *const abi.Parsed, _: abi.Str) callconv(.c) bool {
 
 fn supportsTensor(p: *const abi.Parsed, hosts: u32) callconv(.c) bool {
     return hosts == 2 and config.splits(config.of(p));
+}
+
+fn rankBytes(p: *const abi.Parsed, model_dir: abi.Str, rank: u32, _: u32, out: *u64) callconv(.c) abi.Verdict {
+    out.* = bill.rankBytes(std.Io.Threaded.global_single_threaded.io(), gpa, model_dir.slice(), config.of(p), rank) catch |e| return .named(.failed, @errorName(e));
+    return .ok;
 }
 
 fn noPipeline(_: *const abi.Parsed, _: u32) callconv(.c) bool {

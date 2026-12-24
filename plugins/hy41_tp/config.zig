@@ -211,6 +211,12 @@ pub fn silent(p: *const abi.Parsed) [3]u32 {
     return .{ root(p).text_config.engram_pad_id, root(p).image_token_id, root(p).video_token_id };
 }
 
+/// Whether the text model reads the pack's tensor `name`: not the draft layers' and not the image tower's.
+pub fn reads(name: []const u8) bool {
+    for ([_][]const u8{ "model.layers.", "model.embed_tokens.", "model.hc_head.", "model.norm.", "lm_head." }) |at| if (std.mem.startsWith(u8, name, at)) return true;
+    return false;
+}
+
 /// How the ranks of a pair share a tensor, rank 0 holding the first part: half of its rows, columns or numbers; `gate_up`, half of the gate
 /// rows and half of the up rows behind them; `heads`, an Engram table's rows by hash heads, each rank those of one n-gram length.
 pub const Cut = enum { rows, cols, vec, gate_up, heads };

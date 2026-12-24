@@ -46,13 +46,16 @@ pub const Table = struct {
         const i = id - 1;
         var g = r.g.scope();
         defer g.deinit();
-        const map = try r.get(at ++ "lookup_table", .{i});
+        // What the table holds in another form.
+        var parts = r.*;
+        parts.g = &g;
+        const map = try parts.get(at ++ "lookup_table", .{i});
         const count = shape(map)[0];
         const pad: c_int = @intCast(cfg.engram_pad_id);
         if (pad >= count) return error.WeightLayout;
-        const names = try r.g.astype(try g.concat(&.{ map, try g.sliceAxis(map, 0, pad, pad + 1) }, 0), .int64);
+        const names = try r.own(try g.concat(&.{ map, try g.sliceAxis(map, 0, pad, pad + 1) }, 0));
         const last = try g.astype(try g.max(map, 0, false), .int32);
-        try kit.mlx_ops.evalMany(&.{ names, last });
+        try kit.mlx_ops.eval(last);
         var most: i32 = undefined;
         try mlx.check(mlx.mlx_array_item_int32(&most, last));
 
@@ -70,7 +73,7 @@ pub const Table = struct {
         const held = (if (own[1] == heads) rows else starts[own[1]]) - first;
         for (starts) |*s| s.* -= first;
         const norms = try a.alloc(A, heads);
-        for (norms, 0..) |*x, h| x.* = try g.expandDims(try r.get(at ++ "lookup_per_head_norms.{d}.weight", .{ i, h }), 0);
+        for (norms, 0..) |*x, h| x.* = try g.expandDims(try parts.get(at ++ "lookup_per_head_norms.{d}.weight", .{ i, h }), 0);
         const streams = try a.alloc(Stream, cfg.hc_mult);
         for (streams, 0..) |*s, k| s.* = .{
             .key = try r.linear(at ++ "key_projs.{d}", .{ i, k }),
@@ -89,7 +92,7 @@ pub const Table = struct {
             .starts = try longs(r.g, starts),
             .codes = try r.get(at ++ "multi_head_embedding.embedding.weight", .{i}),
             .scales = try r.get(at ++ "multi_head_embedding.embedding.scales", .{i}),
-            .head_norms = try r.g.concat(norms, 0),
+            .head_norms = try r.own(try g.concat(norms, 0)),
             .value = value,
             .gamma = try r.get(at ++ "unified_pre_gamma", .{i}),
             .streams = streams,
@@ -167,7 +170,7 @@ fn withHistory(g: *Graph, cfg: *const Config, c: *const Ctx, ids: A) !A {
 /// The row of table `t` each hash head reads for each token, `[1, rows, heads]`; `ids` starts `back` tokens early.
 fn hashed(g: *Graph, t: *const Table, ids: A) !A {
     const all = shape(ids)[1];
-    const names = try g.take(t.names, try g.minimum(ids, try g.fromSlice(i32, &.{shape(t.names)[0] - 1}, &.{1})), 0);
+    const names = try g.astype(try g.take(t.names, try g.minimum(ids, try g.fromSlice(i32, &.{shape(t.names)[0] - 1}, &.{1})), 0), .int64);
     const half = @divExact(shape(t.sizes)[0], back);
     var mix: A = undefined;
     var orders: [back]A = undefined;
