@@ -4,6 +4,7 @@
 const std = @import("std");
 const kit = @import("mlx_serve");
 const attn = @import("attn.zig");
+const experts = @import("experts.zig");
 const l = @import("launch.zig");
 
 const mlx = kit.mlx;
@@ -11,7 +12,7 @@ const ops = kit.mlx_ops;
 const Array = l.Array;
 const Graph = l.Graph;
 
-const groups = .{ .attention = attention };
+const groups = .{ .attention = attention, .experts = routed };
 
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
@@ -131,5 +132,69 @@ fn attention(io: std.Io) !void {
         const read: usize = if (s.picks > 0) attn.budget else 512;
         const bytes = n * read * attn.row_width * 2 + @as(usize, @intCast(s.h)) * (attn.key + attn.value) * (attn.latent + 32);
         try time(io, Attention.layers, bytes, "{d} users x {d} rows, {d} heads, {d} tokens a row", .{ s.users, s.per, s.h, read }, &x);
+    }
+}
+
+// ── experts ──
+
+const Experts = struct {
+    const layers = 12;
+    w: experts.Weights,
+    h: Array,
+    ids: [layers]Array,
+    weights: Array,
+
+    /// A layer's input is the layer before's output.
+    pub fn build(x: *const Experts, g: *Graph) !Array {
+        var h = x.h;
+        for (x.ids) |ids| h = (try experts.half(g, &x.w, h, ids, x.weights)) orelse return error.Declined;
+        return h;
+    }
+};
+
+/// The picks of users with `per` rows each, a fifth of a later row's taken over from the user's first, and how many experts they name.
+fn picks(random: std.Random, ids: [][experts.topk]u32, per: usize) usize {
+    var named: std.StaticBitSet(512) = .empty;
+    for (ids, 0..) |*row, r| for (row, 0..) |*id, j| {
+        id.* = if (r % per > 0 and random.float(f32) < 0.2) ids[r - r % per][j] else random.uintLessThan(u32, 512);
+        while (std.mem.indexOfScalar(u32, row[0..j], id.*) != null) id.* = random.uintLessThan(u32, 512);
+        named.set(id.*);
+    };
+    return named.count();
+}
+
+fn routed(io: std.Io) !void {
+    const hidden = 3072;
+    const k = 1536;
+    const n = 768;
+    var prng = std.Random.DefaultPrng.init(1);
+    for ([_]c_int{ 4, 5, 6, 8 }) |bits| {
+        var g = Graph.init(std.heap.c_allocator, mlx.gpuStream());
+        defer g.deinit();
+        var x: Experts = undefined;
+        x.w = .{
+            .latent = try matrix(&g, &.{k}, hidden, 8),
+            .shared = try matrix(&g, &.{2 * n}, hidden, 8),
+            .close = try matrix(&g, &.{hidden}, k + n, 8),
+            .gate_up = try matrix(&g, &.{ 512, 2, n }, k, bits),
+            .down = try matrix(&g, &.{ 512, k }, n, bits),
+            .bits = bits,
+            .limit = 10,
+        };
+        for ([_][2]usize{ .{ 1, 1 }, .{ 1, 8 }, .{ 16, 1 }, .{ 16, 8 } }) |s| {
+            const rows = s[0] * s[1];
+            const r: c_int = @intCast(rows);
+            x.h = try normal(&g, &.{ r, hidden }, .bfloat16, 1);
+            x.weights = try normal(&g, &.{ r, experts.topk }, .float32, 0.2);
+            var named: usize = 0;
+            for (&x.ids) |*a| {
+                var ids: [experts.max_rows][experts.topk]u32 = undefined;
+                named += picks(prng.random(), ids[0..rows], s[1]);
+                a.* = try g.fromSlice(u32, @as([*]const u32, @ptrCast(&ids))[0 .. rows * experts.topk], &.{ r, experts.topk });
+            }
+            const expert = 3 * n * k * (@as(usize, @intCast(bits)) * 8 + 4) / 64;
+            const dense = hidden * (k + 2 * n + k + n) * 68 / 64;
+            try time(io, Experts.layers, named * expert / Experts.layers + dense, "{d} bits, {d} users x {d} rows, {d} experts read", .{ bits, s[0], s[1], named / Experts.layers }, &x);
+        }
     }
 }

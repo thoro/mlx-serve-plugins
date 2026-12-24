@@ -69,13 +69,26 @@ pub fn is(x: Array, dt: ops.Dtype, shape: []const c_int) bool {
 
 /// A matrix packed in affine groups of 64 inputs: `w` u32 `[.., n, k * bits / 32]`, `scales` and `biases` BF16 `[.., n, k / 64]`.
 pub const Packed = struct {
+    pub const group = 64;
+
     w: Array,
     scales: Array,
     biases: Array,
 
-    /// Whether it is `[n, k]` at `bits`.
-    pub fn isMatrix(p: Packed, n: c_int, k: c_int, bits: c_int) bool {
-        const groups = [_]c_int{ n, @divTrunc(k, 64) };
-        return is(p.w, .uint32, &.{ n, @divTrunc(k * bits, 32) }) and is(p.scales, .bfloat16, &groups) and is(p.biases, .bfloat16, &groups);
+    /// Whether it is `[lead.., k]` at `bits`.
+    pub fn has(p: Packed, lead: []const c_int, k: c_int, bits: c_int) bool {
+        var sh: [4]c_int = undefined;
+        @memcpy(sh[0..lead.len], lead);
+        const shape = sh[0 .. lead.len + 1];
+        shape[lead.len] = @divTrunc(k * bits, 32);
+        if (@rem(k, group) != 0 or !is(p.w, .uint32, shape)) return false;
+        shape[lead.len] = @divTrunc(k, group);
+        return is(p.scales, .bfloat16, shape) and is(p.biases, .bfloat16, shape);
+    }
+
+    /// `x` BF16 `[R, k]` times the matrix, up to 128 rows by the kit's kernel, more by MLX.
+    pub fn times(p: Packed, g: *Graph, x: Array, bits: c_int) !Array {
+        if (try kit.blocks.qmm.lane_qmm.qmm(x, p.w, p.scales, p.biases, @intCast(bits), group, g.s)) |y| return g.adopt(y);
+        return g.qmm(x, p.w, p.scales, p.biases, group, bits);
     }
 };

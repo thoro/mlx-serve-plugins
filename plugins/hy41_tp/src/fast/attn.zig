@@ -56,7 +56,7 @@ pub fn refusal(s: kit.mlx_ops.Stream, c: *const Call) ?Refusal {
     const h: c_int = if (ops.shape(c.sinks).len == 1) ops.shape(c.sinks)[0] else return .heads;
     if (h < 16 or @rem(h, 16) != 0) return .heads;
     if (!l.is(c.q, .bfloat16, &.{ r, h * value }) or !l.is(c.gate, .bfloat16, &.{ r, h * value }) or !l.is(c.angles, .float32, &.{ r, rotary }) or
-        ops.dtype(c.sinks) != .float32 or !c.kv_b.isMatrix(h * (key + value), latent, 8)) return .formats;
+        ops.dtype(c.sinks) != .float32 or !c.kv_b.has(&.{h * (key + value)}, latent, 8)) return .formats;
     for (c.kv) |x| {
         const sh = ops.shape(x);
         if (ops.dtype(x) != .bfloat16 or sh.len < 2 or sh[sh.len - 1] != row_width) return .formats;

@@ -1,0 +1,211 @@
+//! `half` at the release's widths against a float64 result from the same numbers. The bank holds 24 experts instead of 512.
+
+const std = @import("std");
+const kit = @import("mlx_serve");
+const experts = @import("experts.zig");
+const l = @import("launch.zig");
+const tk = @import("testkit.zig");
+
+const t = std.testing;
+const topk = experts.topk;
+const bank = 24;
+const hidden = 3072;
+const k = 1536;
+const n = 768;
+const limit = 10;
+
+/// Each row's 16 picks among the first `among` experts, none twice.
+fn picks(host: *tk.Host, rows: usize, among: u32) ![]u32 {
+    const ids = try host.alloc(u32, rows * topk);
+    const order = try host.alloc(u32, among);
+    for (order, 0..) |*o, i| o.* = @intCast(i);
+    for (0..rows) |r| {
+        host.prng.random().shuffle(u32, order);
+        @memcpy(ids[r * topk ..][0..topk], order[0..topk]);
+    }
+    return ids;
+}
+
+/// Every slot once, in passes of up to 16 of one expert, and both counters at zero.
+fn expectPlan(plan: []const u32, ids: []const u32) !void {
+    const slots = ids.len;
+    var seen: [experts.max_rows * topk]bool = @splat(false);
+    try t.expect(plan[0] >= 1 and plan[0] <= slots);
+    try t.expectEqual(0, plan[1]);
+    for (plan[1..][0..plan[0]], plan[2..][0..plan[0]]) |a, b| {
+        try t.expect(b > a and b - a <= 16);
+        for (plan[2 + slots + a ..][0 .. b - a]) |s| {
+            try t.expect(!seen[s]);
+            seen[s] = true;
+            try t.expectEqual(ids[plan[2 + slots + a]], ids[s]);
+        }
+    }
+    try t.expectEqual(slots, plan[1 + plan[0]]);
+    try t.expectEqual([2]u32{ 0, 0 }, plan[2 + 2 * slots ..][0..2].*);
+}
+
+test "hy41_tp experts: one row's plan is a pass a slot" {
+    var ids: [topk]u32 = undefined;
+    for (&ids, 0..) |*e, i| e.* = @intCast(500 - 31 * i);
+    try expectPlan(&experts.one_row_plan, &ids);
+}
+
+test "hy41_tp experts: the grid holds an item a simdgroup, or fewer groups pull them, never at one row" {
+    const Case = struct { r: c_int, outputs: c_int, cores: c_int, groups: c_int, pull: bool };
+    for ([_]Case{
+        .{ .r = 1, .outputs = 768, .cores = 80, .groups = 192, .pull = false },
+        .{ .r = 1, .outputs = 1536, .cores = 10, .groups = 384, .pull = false },
+        .{ .r = 2, .outputs = 768, .cores = 80, .groups = 384, .pull = false },
+        .{ .r = 8, .outputs = 768, .cores = 80, .groups = 960, .pull = true },
+        .{ .r = 128, .outputs = 768, .cores = 0, .groups = 640 * 12, .pull = false },
+    }) |c| {
+        const s = experts.spread(.{ .r = c.r, .k = k, .n = n, .experts = 512 }, c.outputs, c.cores);
+        try t.expectEqual(c.groups, s.groups);
+        try t.expectEqual(c.pull, s.pull);
+    }
+}
+
+fn blank(g: *l.Graph, lead: []const c_int, inputs: c_int, bits: c_int) !l.Packed {
+    var sh: [4]c_int = undefined;
+    @memcpy(sh[0..lead.len], lead);
+    const shape = sh[0 .. lead.len + 1];
+    shape[lead.len] = @divExact(inputs * bits, 32);
+    const w = try g.zeros(shape, .uint32);
+    shape[lead.len] = @divExact(inputs, 64);
+    return .{ .w = w, .scales = try g.zeros(shape, .bfloat16), .biases = try g.zeros(shape, .bfloat16) };
+}
+
+test "hy41_tp experts: a call it does not serve is declined by name" {
+    var g = l.Graph.init(t.allocator, tk.stream());
+    defer g.deinit();
+    for ([_]c_int{ 4, 5, 6, 8 }) |bits| {
+        const good: experts.Weights = .{
+            .latent = try blank(&g, &.{k}, hidden, 8),
+            .shared = try blank(&g, &.{2 * n}, hidden, 8),
+            .close = try blank(&g, &.{hidden}, k + n, 8),
+            .gate_up = try blank(&g, &.{ 512, 2, n }, k, bits),
+            .down = try blank(&g, &.{ 512, k }, n, bits),
+            .bits = bits,
+            .limit = limit,
+        };
+        const h = try g.zeros(&.{ 3, hidden }, .bfloat16);
+        const ids = try g.zeros(&.{ 3, topk }, .uint32);
+        const wts = try g.zeros(&.{ 3, topk }, .float32);
+        const reason = experts.refusal(g.s, &good, h, ids, wts);
+        try t.expect(reason == null or reason == .no_matrix_unit);
+        var w = good;
+        w.bits = 3;
+        try t.expectEqual(.bits, experts.refusal(g.s, &w, h, ids, wts));
+        w = good;
+        w.bits = if (bits == 8) 4 else 8;
+        try t.expectEqual(.formats, experts.refusal(g.s, &w, h, ids, wts));
+        w = good;
+        w.down = good.gate_up;
+        try t.expectEqual(.formats, experts.refusal(g.s, &w, h, ids, wts));
+        try t.expectEqual(.formats, experts.refusal(g.s, &good, try g.astype(h, .float32), ids, wts));
+        try t.expectEqual(.formats, experts.refusal(g.s, &good, h, ids, try g.zeros(&.{ 2, topk }, .float32)));
+        try t.expectEqual(.rows, experts.refusal(g.s, &good, try g.zeros(&.{ 129, hidden }, .bfloat16), ids, wts));
+    }
+}
+
+const Block = struct {
+    host: tk.Host,
+    bits: u4,
+    latent: tk.Matrix,
+    shared: tk.Matrix,
+    close: tk.Matrix,
+    gate_up: tk.Matrix,
+    down: tk.Matrix,
+
+    /// Gate and up of a spread that reaches the limit in some places.
+    fn init(bits: u4) !Block {
+        var b: Block = undefined;
+        b.host = .init(bits);
+        b.bits = bits;
+        b.latent = try b.host.matrix(k, hidden, 8, 0.02);
+        b.shared = try b.host.matrix(2 * n, hidden, 8, 0.02);
+        b.close = try b.host.matrix(hidden, k + n, 8, 0.02);
+        b.gate_up = try b.host.matrix(bank * 2 * n, k, bits, 0.12);
+        b.down = try b.host.matrix(bank * k, n, bits, 0.02);
+        return b;
+    }
+
+    fn weights(b: *const Block, g: *l.Graph) !experts.Weights {
+        return .{
+            .latent = try b.latent.arrays(g, &.{k}),
+            .shared = try b.shared.arrays(g, &.{2 * n}),
+            .close = try b.close.arrays(g, &.{hidden}),
+            .gate_up = try b.gate_up.arrays(g, &.{ bank, 2, n }),
+            .down = try b.down.arrays(g, &.{ bank, k }),
+            .bits = b.bits,
+            .limit = limit,
+        };
+    }
+
+    fn silu(v: f64) f64 {
+        return v / (1 + @exp(-v));
+    }
+
+    fn want(b: *const Block, h: []const f32, ids: []const u32, wts: []const f32, out: *[hidden]f64) void {
+        var x: [hidden]f64 = undefined;
+        for (&x, h) |*o, v| o.* = v;
+        var z: [k]f64 = undefined;
+        for (&z, 0..) |*o, i| o.* = b.latent.dot(i, &x);
+        var joined: [k + n]f64 = @splat(0);
+        for (ids, wts) |e, w| {
+            var a: [n]f64 = undefined;
+            for (&a, 0..) |*o, i| {
+                const at = @as(usize, e) * 2 * n + i;
+                o.* = silu(@min(b.gate_up.dot(at, &z), limit)) * std.math.clamp(b.gate_up.dot(at + n, &z), -limit, limit);
+            }
+            for (joined[0..k], 0..) |*o, i| o.* += w * b.down.dot(@as(usize, e) * k + i, &a);
+        }
+        for (joined[k..], 0..) |*o, i| o.* = silu(b.shared.dot(i, &x)) * b.shared.dot(n + i, &x);
+        for (out, 0..) |*o, i| o.* = b.close.dot(i, &joined);
+    }
+};
+
+fn check(b: *Block, rows: usize, among: u32, look: []const usize) !void {
+    var g = l.Graph.init(t.allocator, tk.stream());
+    defer g.deinit();
+    const w = try b.weights(&g);
+    const r: c_int = @intCast(rows);
+    const h = try b.host.normal(rows * hidden, 1);
+    const ids = try picks(&b.host, rows, among);
+    const wts = try b.host.alloc(f32, rows * topk);
+    for (wts) |*v| v.* = 0.1 + 0.3 * b.host.prng.random().float(f32);
+    const ids_array = try g.fromSlice(u32, ids, &.{ r, topk });
+    const plan = try g.contiguous(try experts.plan(&g, ids_array, r, bank));
+    try kit.mlx_ops.eval(plan);
+    try expectPlan(kit.mlx.mlx_array_data_uint32(plan).?[0 .. 4 + 2 * ids.len], ids);
+    const got = try tk.words(&g, (try experts.half(&g, &w, try tk.bf16Array(&g, h, &.{ r, hidden }), ids_array, try g.fromSlice(f32, wts, &.{ r, topk }))) orelse return error.Declined);
+    for (look) |i| {
+        var want: [hidden]f64 = undefined;
+        b.want(h[i * hidden ..][0..hidden], ids[i * topk ..][0..topk], wts[i * topk ..][0..topk], &want);
+        const d = tk.distance(got[i * hidden ..][0..hidden], &want);
+        if (d > 0.012) std.debug.print("{d} bits, row {d} of {d}: distance {d:.5}\n", .{ b.bits, i, rows, d });
+        try t.expect(d <= 0.012);
+        // The same row in a call of its own, whose plan is the constant one.
+        const alone = try tk.words(&g, (try experts.half(&g, &w, try tk.bf16Array(&g, h[i * hidden ..][0..hidden], &.{ 1, hidden }), try g.fromSlice(u32, ids[i * topk ..][0..topk], &.{ 1, topk }), try g.fromSlice(f32, wts[i * topk ..][0..topk], &.{ 1, topk }))) orelse return error.Declined);
+        try t.expectEqualSlices(u16, alone, got[i * hidden ..][0..hidden]);
+    }
+}
+
+test "hy41_tp gpu experts: 4 bits at 1, 2, 17 and 128 rows, with experts more than 16 rows picked" {
+    try tk.needNax();
+    var b = try Block.init(4);
+    defer b.host.deinit();
+    try check(&b, 1, 24, &.{0});
+    try check(&b, 2, 24, &.{1});
+    try check(&b, 17, 16, &.{ 0, 16 });
+    try check(&b, 128, 24, &.{ 64, 127 });
+}
+
+test "hy41_tp gpu experts: 5, 6 and 8 bits" {
+    try tk.needNax();
+    for ([_]u4{ 5, 6, 8 }) |bits| {
+        var b = try Block.init(bits);
+        defer b.host.deinit();
+        try check(&b, 9, 20, &.{ 0, 8 });
+    }
+}

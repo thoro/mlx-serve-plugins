@@ -2,9 +2,12 @@
 //! MLX operations runs: that path is the reference of all of them.
 
 pub const attn = @import("attn.zig");
+pub const experts = @import("experts.zig");
 pub const Packed = @import("launch.zig").Packed;
 
 test {
     _ = attn;
     _ = @import("attn_test.zig");
+    _ = experts;
+    _ = @import("experts_test.zig");
 }

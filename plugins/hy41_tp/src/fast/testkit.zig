@@ -59,7 +59,8 @@ pub const Host = struct {
         const m: Matrix = .{ .n = n, .k = k, .bits = bits, .codes = try h.alloc(u8, n * k), .scales = try h.alloc(f32, n * k / 64), .biases = try h.alloc(f32, n * k / 64), .words = try h.alloc(u32, n * k * bits / 32) };
         const r = h.prng.random();
         const levels: f32 = @floatFromInt(@as(u32, 1) << bits);
-        for (m.codes) |*c| c.* = r.uintLessThan(u8, @intCast(@as(u16, 1) << bits - 1)) * 2 + r.uintLessThan(u8, 2);
+        r.bytes(m.codes);
+        for (m.codes) |*c| c.* &= @intCast((@as(u16, 1) << bits) - 1);
         for (m.scales, m.biases) |*s, *b| {
             s.* = bf16(spread * 3.46 / levels * (0.5 + r.float(f32)));
             b.* = bf16(-s.* * levels * (0.45 + 0.1 * r.float(f32)));
@@ -86,6 +87,13 @@ pub const Matrix = struct {
     pub fn at(m: *const Matrix, i: usize, j: usize) f64 {
         const g = (i * m.k + j) / 64;
         return @as(f64, m.scales[g]) * @as(f64, @floatFromInt(m.codes[i * m.k + j])) + m.biases[g];
+    }
+
+    /// Row `i` times `x`.
+    pub fn dot(m: *const Matrix, i: usize, x: []const f64) f64 {
+        var sum: f64 = 0;
+        for (x, 0..) |v, j| sum += v * m.at(i, j);
+        return sum;
     }
 
     /// The arrays a kernel reads, with `lead` before the last axis.
