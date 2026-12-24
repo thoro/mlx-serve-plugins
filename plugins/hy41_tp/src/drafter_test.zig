@@ -66,6 +66,24 @@ fn tensor(g: *ops.Graph, name: []const u8, shape: []const c_int) !A {
     return g.fromSlice(f32, x, shape);
 }
 
+fn put(g: *ops.Graph, pack: *weights.Pack, name: []const u8, shape: []const c_int) !void {
+    var own = g.scope();
+    defer own.deinit();
+    try pack.put(name, g.escape(try tensor(&own, name, shape)));
+}
+
+/// The tiny drafter; `g` holds its weights, `a` its slices.
+pub fn tinyDrafter(a: std.mem.Allocator, g: *ops.Graph, cfg: *const config.Config, tp: weights.Tp) !drafter.Drafter {
+    var pack: weights.Pack = .init(testing.allocator);
+    defer pack.deinit();
+    for (0..tiny.targets.len) |i| for (layer_shapes) |s| try put(g, &pack, try std.fmt.allocPrint(a, "model.dfly_layers.{d}.{s}", .{ i, s[0] }), s[1]);
+    for (other_shapes) |s| try put(g, &pack, try std.fmt.allocPrint(a, "model.dfly_layers.{s}", .{s[0]}), s[1]);
+    const d: drafter.Drafter = try .read(a, &.{ .g = g, .src = &pack, .cfg = cfg, .tp = tp }, &tiny);
+    // Every tensor of the drafter is read, by its own name.
+    try testing.expectEqual(0, pack.count());
+    return d;
+}
+
 /// The drafter and what it reads of the target, whole or as one rank.
 const Bench = struct {
     g: ops.Graph,
@@ -96,23 +114,12 @@ const Bench = struct {
         errdefer config.freeParsed(&b.parsed);
         const cfg = config.of(&b.parsed);
 
+        b.d = try tinyDrafter(a, &b.g, cfg, tp);
         var pack: weights.Pack = .init(testing.allocator);
         defer pack.deinit();
-        var g = b.g.scope();
-        defer g.deinit();
-        for (0..tiny.targets.len) |i| for (layer_shapes) |s| try put(&g, &pack, try std.fmt.allocPrint(a, "model.dfly_layers.{d}.{s}", .{ i, s[0] }), s[1]);
-        for (other_shapes) |s| try put(&g, &pack, try std.fmt.allocPrint(a, "model.dfly_layers.{s}", .{s[0]}), s[1]);
-        try put(&g, &pack, "model.embed_tokens.weight", &.{ 256, 64 });
-        try put(&g, &pack, "lm_head.weight", &.{ 256, 64 });
+        for ([_][]const u8{ "model.embed_tokens.weight", "lm_head.weight" }) |name| try put(&b.g, &pack, name, &.{ 256, 64 });
         const r: weights.Reader = .{ .g = &b.g, .src = &pack, .cfg = cfg, .tp = tp };
-        b.d = try .read(a, &r, &tiny);
         b.t = .{ .cfg = cfg, .embed = try r.get("model.embed_tokens.weight", .{}), .head = try r.matrix("lm_head", .{}), .turns = try facts.turns(&b.g, cfg), .tp = tp };
-        // Every tensor of the drafter is read, by its own name.
-        try testing.expectEqual(0, pack.count());
-    }
-
-    fn put(g: *ops.Graph, pack: *weights.Pack, name: []const u8, shape: []const c_int) !void {
-        try pack.put(name, g.escape(try tensor(g, name, shape)));
     }
 
     fn close(b: *Bench) void {
@@ -126,27 +133,27 @@ const Bench = struct {
     fn source(b: *Bench, g: *ops.Graph, a: std.mem.Allocator, which: usize) !drafter.Source {
         const k: c_int = @intCast(which);
         const past: u32 = @intCast((mlx.mlx_array_data_int32(b.ref.get("past").?) orelse return error.NoData)[which]);
-        const cached = try a.alloc(A, tiny.targets.len);
-        const picks = try a.alloc(?A, tiny.targets.len);
+        const history = try a.alloc(A, tiny.targets.len);
         const best = b.t.cfg.index_topk / config.pool - 1;
         const seen = (mlx.mlx_array_data_uint8(b.ref.get("picked").?) orelse return error.NoData);
-        for (cached, picks, 0..) |*c, *p, i| {
+        const own = (past - 1) / config.pool;
+        for (history, 0..) |*h, i| {
             const l: c_int = @intCast(i);
-            c.* = try g.reshape(try g.sliceAxis(b.ref.get("latents").?, 0, l, l + 1), &.{ 98, 72 });
-            p.* = null;
-            const own = (past - 1) / config.pool;
-            if (own <= best) continue;
+            const cached = try g.reshape(try g.sliceAxis(b.ref.get("latents").?, 0, l, l + 1), &.{ 98, 72 });
+            if (own <= best) {
+                h.* = try drafter.history(g, cached, null, past);
+                continue;
+            }
             const ids = try a.alloc(i32, best);
             var n: usize = 0;
             for (0..own) |at| if (seen[(i * 2 + which) * 98 + at * config.pool] != 0) {
                 ids[n] = @intCast(at);
                 n += 1;
             };
-            @memset(ids[n..], -1);
             try testing.expectEqual(best, n);
-            p.* = try g.fromSlice(i32, ids, &.{ 1, @intCast(best) });
+            h.* = try drafter.history(g, cached, try g.fromSlice(i32, ids, &.{ 1, @intCast(best) }), past);
         }
-        return .{ .past = past, .hidden = try g.sliceAxis(b.ref.get("final").?, 0, k, k + 1), .cached = cached, .picks = picks };
+        return .{ .past = past, .hidden = try g.sliceAxis(b.ref.get("final").?, 0, k, k + 1), .history = history };
     }
 
     /// The blocks `which` as one pass of `depth` drafts, held to the reference.

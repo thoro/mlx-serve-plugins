@@ -140,26 +140,43 @@ const Correction = struct {
     }
 };
 
+/// What the target's latest forward leaves for the drafter, for every row it read, one user's behind the other's.
+pub const Left = struct {
+    /// The target layers the drafter reads.
+    layers: []const u32,
+    /// `[rows, hidden]`, behind the final norm.
+    hidden: A = .{},
+    /// Of each of `layers`: `indexer.picks`, `[rows, best]`.
+    picks: []?A,
+
+    pub fn clear(l: *Left) void {
+        if (l.hidden.ctx != null) _ = mlx.mlx_array_free(l.hidden);
+        l.hidden = .{};
+        for (l.picks) |*p| if (p.*) |x| {
+            _ = mlx.mlx_array_free(x);
+            p.* = null;
+        };
+    }
+};
+
 /// What a block is drafted from: the target's state at the last of `past` committed tokens.
 pub const Source = struct {
     past: u32,
     /// The target's row there behind its final norm, `[1, hidden]`.
     hidden: A,
-    /// For each draft layer the KV rows its target layer has cached, `[tokens, width]`, and the groups its row there picked as
-    /// `indexer.picks` has them, `[1, best]`; null where that read every token.
-    cached: []const A,
-    picks: []const ?A,
+    /// For each draft layer the `history` of its target layer.
+    history: []const A,
 };
 
-/// The rows of the target's layer that a block reads: the groups picked at the token before the block, then that token's own.
-fn history(g: *Graph, from: *const Source, layer: usize) !A {
-    const own = (from.past - 1) / pool;
-    const rest = try g.arange(@floatFromInt(own * pool), @floatFromInt(from.past), 1, .int32);
-    const p = from.picks[layer] orelse return g.sliceAxis(from.cached[layer], 0, 0, @intCast(from.past));
+/// The rows that a block behind `past` tokens reads of a target layer: the groups `picks` that the layer picked at the last of them, as
+/// `indexer.picks` has them, `[1, best]`, or null where that read every token; then that token's own group. `cached` is `[tokens, width]`.
+pub fn history(g: *Graph, cached: A, picks: ?A, past: u32) !A {
+    const p = picks orelse return g.sliceAxis(cached, 0, 0, @intCast(past));
+    const own = (past - 1) / pool;
     const n = @min(shape(p)[1], @as(c_int, @intCast(own)));
     const firsts = try g.mul(try g.reshape(try g.sliceAxis(p, 1, 0, n), &.{ n, 1 }), try g.fromSlice(i32, &.{pool}, &.{1}));
     const picked = try g.reshape(try g.add(firsts, try g.arange(0, pool, 1, .int32)), &.{-1});
-    return g.take(from.cached[layer], try g.concat(&.{ picked, rest }, 0), 0);
+    return g.take(cached, try g.concat(&.{ picked, try g.arange(@floatFromInt(own * pool), @floatFromInt(past), 1, .int32) }, 0), 0);
 }
 
 /// A row a block, a column a draft: the tokens i32, and how sure the drafter is of each, F32 from 0 to 1.
@@ -222,7 +239,7 @@ fn attention(cfg: *const Config, m: *const attn.Attention, g: *Graph, from: []co
     const reads = try g.a.alloc(fast.attn.Row, from.len * each);
     defer g.a.free(reads);
     for (from, keys, 0..) |*f, *k, u| {
-        k.* = try history(g, f, layer);
+        k.* = f.history[layer];
         const n: u32 = @intCast(shape(k.*)[0]);
         @memset(reads[u * each ..][0..each], .{ .user = @intCast(u), .first = 0, .count = n, .cap = n });
     }
@@ -288,7 +305,7 @@ fn slot(g: *Graph, x: A, k: c_int) !A {
 }
 
 /// The likeliest token i32 `[rows]` of the whole vocabulary, from this rank's part of the logits.
-fn best(g: *Graph, tp: weights.Tp, logits: A) !A {
+pub fn best(g: *Graph, tp: weights.Tp, logits: A) !A {
     const own = try g.astype(try g.argmax(logits, 1, true), .int32);
     if (!tp.active()) return g.reshape(own, &.{-1});
     const rows = shape(logits)[0];
