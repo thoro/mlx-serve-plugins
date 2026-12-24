@@ -184,12 +184,12 @@ pub fn remember(r: *const Rank, sl: Slots, ids: Array, output: Array) !void {
 }
 
 /// The layer's outputs `[1, S, H]` for the pairs of `ids` `[1, S]` and `before` `[1, S, H]`, whose attention rows join
-/// `h`.
-pub fn next(r: *const Rank, g: *Graph, h: *History, ids: Array, before: Array) !Array {
+/// `hs`, as many each.
+pub fn next(r: *const Rank, g: *Graph, hs: []History, ids: Array, before: Array) !Array {
     const m = r.trunk;
     const d = &r.draft.?;
     const x = try paired(r, g, ids, before);
-    const part = try g.adopt(try forward.dsaAttn(r, h[0..1], try g.adopt(try m.rmsNorm(x, d.layer.input_norm)), &d.layer.mixer.dsa));
+    const part = try g.adopt(try forward.dsaAttn(r, hs, try g.adopt(try m.rmsNorm(x, d.layer.input_norm)), &d.layer.mixer.dsa));
     const attended = try g.add(x, try g.adopt(try ranks.join(r, part)));
     const fed = try ranks.feedForward(r, &d.layer, @intCast(m.layers.len), try g.adopt(try m.rmsNorm(attended, d.layer.post_norm)));
     return g.adopt(try m.rmsNorm(try g.add(attended, try g.adopt(fed)), d.norm));

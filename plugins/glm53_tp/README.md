@@ -35,7 +35,8 @@ experts, layer capture. There are no settings.
   turn. The draft layer's rows and the trunk's last output live there too, so a restored prompt drafts at once.
 - **Several requests.** A token for each of up to 16 requests runs as the rows of one forward, with the launches and
   the sums of a drafted block. The attention and the recurrent state stay each request's own, and a request gets the
-  bits it has alone. While requests decode together none drafts. A request that is alone again does.
+  bits it has alone. Up to three requests draft together: the draft layer guesses for all of them at once, and blocks of
+  one length share a forward. More requests decode a token each.
 
 ## What it needs
 

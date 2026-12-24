@@ -44,7 +44,14 @@ pub const table = abi.ModelTable{
     .forward = &forward,
     .cache = &.{ .layout = &layout },
     .weights = &.{ .keep_key = &keepNone },
-    .spec = &.{ .native_drafter = &.{ .step = &draftRound, .verify = &draftVerify, .finish = &draftFinish } },
+    .spec = &.{ .native_drafter = &.{
+        .step = &draftRound,
+        .verify = &draftVerify,
+        .finish = &draftFinish,
+        .verify_group = &draftVerifyGroup,
+        .finish_group = &draftFinishGroup,
+        .group_width = &draftGroupWidth,
+    } },
     .dist = &.{ .plan = &distPlan, .serve = &distServe, .supports_tensor = &supportsTensor, .supports_pipeline = &noPipeline, .rank_bytes = &rankBytes },
 };
 
@@ -57,16 +64,23 @@ pub const Model = struct {
     cfg: config.Config,
     rank: Rank,
     routers: []A,
-    /// A sampled request's block between its two halves.
-    open: ?drafts.Open = null,
+    /// The first `opened` are the blocks of a round between its two halves, a request each.
+    open: [drafts.max_group]drafts.Open = undefined,
+    opened: usize = 0,
     /// The guess after the last call, where that was a greedy round.
     ahead: ?drafts.Ahead = null,
 
     fn free(m: *Model) void {
-        if (m.open) |o| o.deinit();
+        m.closeOpen();
         drafts.drop(&m.ahead);
         gpa.free(m.routers);
         gpa.destroy(m);
+    }
+
+    /// Lets go of blocks nobody will finish.
+    fn closeOpen(m: *Model) void {
+        for (m.open[0..m.opened]) |*o| o.deinit();
+        m.opened = 0;
     }
 };
 
@@ -101,7 +115,7 @@ pub fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream, d: abi.DistOps) !*M
     const sh: Shard = .{ .rank = d.rank, .size = d.world_size };
     const m = try gpa.create(Model);
     m.routers = &.{};
-    m.open = null;
+    m.opened = 0;
     m.ahead = null;
     errdefer m.free();
     m.cfg = pack.rankConfig(whole, sh.size);
@@ -149,20 +163,34 @@ fn draftRound(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callc
 }
 
 fn draftVerify(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) Verdict {
-    const m: *Model = @ptrCast(@alignCast(mp));
-    // Its request is gone: the slot it was read into must not be touched.
-    if (m.open) |o| o.deinit();
-    m.open = null;
-    drafts.drop(&m.ahead);
-    m.open = drafts.verify(&m.rank, f, out) catch |e| return failed("draft round", e);
-    return .ok;
+    return draftVerifyGroup(mp, @ptrCast(f), @ptrCast(out), 1);
 }
 
 fn draftFinish(mp: *anyopaque, accepted: u32, out: *abi.ForwardOut) callconv(.c) Verdict {
+    return draftFinishGroup(mp, &.{0}, @ptrCast(&accepted), @ptrCast(out), 1);
+}
+
+fn draftGroupWidth(_: *anyopaque) callconv(.c) u32 {
+    return drafts.max_group;
+}
+
+fn draftVerifyGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOut, n: u32) callconv(.c) Verdict {
     const m: *Model = @ptrCast(@alignCast(mp));
-    const o = m.open orelse return Verdict.refuse(.failed, "glm53_tp: no draft round is open");
-    m.open = null;
-    out.round.position = o.close(&m.rank, accepted + 1) catch |e| return failed("draft round", e);
+    if (n == 0 or n > drafts.max_group) return Verdict.refuse(.unsupported, "glm53_tp: a draft round of too many requests");
+    // Their requests are gone: the slots they were read into must not be touched.
+    m.closeOpen();
+    drafts.drop(&m.ahead);
+    drafts.verify(&m.rank, fs[0..n], outs[0..n], m.open[0..n]) catch |e| return failed("draft round", e);
+    m.opened = n;
+    return .ok;
+}
+
+/// The requests come in the order their verify took them.
+fn draftFinishGroup(mp: *anyopaque, _: [*]const u32, accepted: [*]const u32, outs: [*]abi.ForwardOut, n: u32) callconv(.c) Verdict {
+    const m: *Model = @ptrCast(@alignCast(mp));
+    if (n == 0 or n != m.opened) return Verdict.refuse(.failed, "glm53_tp: another draft round is open, or none");
+    defer m.closeOpen();
+    for (m.open[0..n], accepted[0..n], outs[0..n]) |*o, kept, *out| out.round.position = o.close(&m.rank, kept + 1) catch |e| return failed("draft round", e);
     return .ok;
 }
 
