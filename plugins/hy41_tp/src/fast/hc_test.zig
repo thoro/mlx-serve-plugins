@@ -5,6 +5,7 @@ const kit = @import("mlx_serve");
 const hc = @import("hc.zig");
 const l = @import("launch.zig");
 const tk = @import("testkit.zig");
+const trials = @import("trials.zig");
 
 const t = std.testing;
 const width = 3072;
@@ -110,6 +111,31 @@ fn floats(g: *l.Graph, x: l.Array) ![]const f32 {
     return (kit.mlx.mlx_array_data_float32(c) orelse return error.NoData)[0..kit.mlx.mlx_array_size(c)];
 }
 
+/// The first, the middle and the last row of what `enter` made, against `want`.
+fn check(c: *const Case, g: *l.Graph, got: hc.Entered) !void {
+    const words = try tk.words(g, got.x);
+    const gates = try floats(g, got.gates);
+    const h = try floats(g, got.h);
+    for ([_]usize{ 0, c.rows / 2, c.rows - 1 }) |r| {
+        var w: Case.Want = undefined;
+        c.want(r, &w);
+        try t.expect(tk.distance(words[r * width ..][0..width], &w.x) < 0.003);
+        for (gates[r * 8 ..][0..8], w.gates) |a, b| try t.expectApproxEqAbs(b, a, 1e-5);
+        for (h[r * all ..][0..all], w.h) |a, v| try t.expectApproxEqAbs(v, a, 1e-5);
+    }
+}
+
+test "hy41_tp gpu apart: mixes and sums in two launches, in 4, 8 and 16 slices and at the head" {
+    try tk.needNax();
+    for ([_]struct { usize, usize, c_int }{ .{ 1, 8, 8 }, .{ 17, 8, 4 }, .{ 17, 8, 16 }, .{ 128, 8, 8 }, .{ 20, 4, 8 } }) |s| {
+        var c = try Case.init(s[0], s[1]);
+        defer c.host.deinit();
+        var g = l.Graph.init(t.allocator, tk.stream());
+        defer g.deinit();
+        try check(&c, &g, try trials.enterApart(&g, try c.streams(&g), &(try c.site(&g)), eps, s[2]));
+    }
+}
+
 test "hy41_tp gpu streams: one launch norms, adds, mixes and norms again, at 1 to 128 rows and at the head" {
     try tk.needNax();
     for ([_][2]usize{ .{ 1, 8 }, .{ 2, 8 }, .{ 16, 8 }, .{ 17, 8 }, .{ 128, 8 }, .{ 1, 4 }, .{ 20, 4 } }) |s| {
@@ -119,20 +145,9 @@ test "hy41_tp gpu streams: one launch norms, adds, mixes and norms again, at 1 t
         defer g.deinit();
         const x = try c.streams(&g);
         const got = (try hc.enter(&g, x, &(try c.site(&g)), eps)) orelse return error.Declined;
-        const words = try tk.words(&g, got.x);
-        const gates = try floats(&g, got.gates);
-        const h = try floats(&g, got.h);
+        try check(&c, &g, got);
         const alone = try floats(&g, (try hc.settle(&g, x, eps)) orelse return error.Declined);
-        for ([_]usize{ 0, c.rows / 2, c.rows - 1 }) |r| {
-            var w: Case.Want = undefined;
-            c.want(r, &w);
-            try t.expect(tk.distance(words[r * width ..][0..width], &w.x) < 0.003);
-            for (gates[r * 8 ..][0..8], w.gates) |a, b| try t.expectApproxEqAbs(b, a, 1e-5);
-            for (h[r * all ..][0..all], alone[r * all ..][0..all], w.h) |a, b, v| {
-                try t.expectApproxEqAbs(v, a, 1e-5);
-                try t.expectApproxEqAbs(v, b, 1e-5);
-            }
-        }
+        for (try floats(&g, got.h), alone) |a, b| try t.expectApproxEqAbs(a, b, 1e-5);
     }
 }
 

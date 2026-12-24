@@ -80,7 +80,7 @@ var row_kernel: l.Kernel = .{ .name = "hy41tp_hc_row", .inputs = &(inputs ++ sit
 var tile_kernel: l.Kernel = .{ .name = "hy41tp_hc_tile", .inputs = &(inputs ++ site_inputs), .outputs = &outputs, .body = @embedFile("kernels/hc_tile.metal"), .header = "#include <metal_simdgroup_matrix>\n" };
 var stream_kernel: l.Kernel = .{ .name = "hy41tp_hc_stream", .inputs = &inputs, .outputs = &.{"stream"}, .body = @embedFile("kernels/hc_stream.metal") };
 
-fn epsArray(g: *Graph, e: Eps) !Array {
+pub fn epsArray(g: *Graph, e: Eps) !Array {
     return g.fromSlice(f32, &.{ e.norm, e.hc, e.magnitude }, &.{3});
 }
 

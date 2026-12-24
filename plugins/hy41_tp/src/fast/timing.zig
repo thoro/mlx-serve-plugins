@@ -16,7 +16,7 @@ const Array = l.Array;
 const Graph = l.Graph;
 
 const hidden = 3072;
-const groups = .{ .attention = attention, .router = router, .experts = routed, .streams = streams, .indexer = index, .trials = tried, .wide = wide };
+const groups = .{ .attention = attention, .router = router, .experts = routed, .streams = streams, .indexer = index, .apart = apart, .trials = tried, .wide = wide };
 
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
@@ -258,6 +258,10 @@ fn chosen(io: std.Io, forms: bool) !void {
 
 // ── kernels that the plugin does not launch, beside its own ──
 
+fn apart(io: std.Io) !void {
+    try sublayers(io, true);
+}
+
 fn tried(io: std.Io) !void {
     try attended(io, window_prompt, &.{ 1, 2 });
     try chosen(io, true);
@@ -304,13 +308,19 @@ const Sites = struct {
     const count = 84;
     x: hc.Streams,
     sites: [count]hc.Site,
-    by: ?hc.Cut,
+    /// Threadgroups for each row, or for each eight in one launch or in two, the mixes of eight in so many slices.
+    by: union(enum) { row: hc.Cut, eight, apart: c_int },
 
     /// Each sublayer hands its input back as its output.
     pub fn build(s: *const Sites, g: *Graph) !Array {
         var x = s.x;
         for (&s.sites) |*site| {
-            const in = try hc.enterBy(g, x, site, .{ .norm = 1e-5, .hc = 1e-3, .magnitude = 1 }, s.by);
+            const eps: hc.Eps = .{ .norm = 1e-5, .hc = 1e-3, .magnitude = 1 };
+            const in = switch (s.by) {
+                .row => |cut| try hc.enterBy(g, x, site, eps, cut),
+                .eight => try hc.enterBy(g, x, site, eps, null),
+                .apart => |slices| try trials.enterApart(g, x, site, eps, slices),
+            };
             x = .{ .h = in.h, .gates = in.gates, .y = in.x, .norm = site.norm };
         }
         return x.y;
@@ -318,6 +328,11 @@ const Sites = struct {
 };
 
 fn streams(io: std.Io) !void {
+    try sublayers(io, false);
+}
+
+/// Times the plugin's two forms, or for `forms` the one for many rows beside its work in two launches.
+fn sublayers(io: std.Io, forms: bool) !void {
     const d = 3072;
     var g = Graph.init(std.heap.c_allocator, mlx.gpuStream());
     defer g.deinit();
@@ -329,10 +344,18 @@ fn streams(io: std.Io) !void {
         // A row's own numbers: its streams read, written and read again.
         const own = rows * 3 * 4 * d * 4;
         const weights = 8 * 4 * d * 4;
-        s.by = null;
-        try time(io, Sites.count, weights * ((rows + 7) / 8) + own, "{d} rows, eight a threadgroup", .{r}, &s);
+        const shared = weights * ((rows + 7) / 8) + own;
+        s.by = .eight;
+        try time(io, Sites.count, shared, "{d} rows, eight a threadgroup", .{r}, &s);
+        if (forms) {
+            for ([_]c_int{ 4, 8, 16 }) |slices| {
+                s.by = .{ .apart = slices };
+                try time(io, Sites.count, shared, "  the same in two launches, the mixes of eight in {d} threadgroups", .{slices}, &s);
+            }
+            continue;
+        }
         if (r <= 128) for ([_]hc.Cut{ .{}, .{ .slices = 48, .threads = 256 }, .{ .threads = 256 } }) |by| {
-            s.by = by;
+            s.by = .{ .row = by };
             try time(io, Sites.count, weights * rows + own, "{d} rows, {d} threadgroups of {d} a row", .{ r, by.slices, by.threads }, &s);
             if (r <= 2) try unfilled(io, Sites.count, weights * rows + own, &s);
         };
