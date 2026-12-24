@@ -10,6 +10,7 @@ const abi = kit.abi.plugin;
 const mlx = kit.mlx;
 const Graph = kit.mlx_ops.Graph;
 const host = kit.bases.kda_hybrid.host;
+const rounds = kit.spec.rounds;
 const Slots = kit.bases.kda_hybrid.slots.Slots;
 const max_drafts = @import("../config.zig").max_drafts;
 const ranks = @import("rank.zig");
@@ -65,17 +66,46 @@ pub const Ahead = struct {
     /// `[1, 1]`, and the draft layer's output `[1, 1, H]` that gave it.
     id: Array,
     output: Array,
+    /// Its lead is this row's of `leads`.
+    leads: Array,
+    row: usize,
     /// The layer's index rows before the next pair it reads.
     tail: Array,
+    /// What the request's rounds so far kept, by the leads of their guesses.
+    calib: Calibration,
 
     pub fn deinit(a: *const Ahead) void {
-        for ([_]Array{ a.id, a.output, a.tail }) |x| _ = mlx.mlx_array_free(x);
+        for ([_]Array{ a.id, a.output, a.leads, a.tail }) |x| _ = mlx.mlx_array_free(x);
     }
 
     fn serves(a: *const Ahead, f: *const abi.Forward) bool {
         return a.cache == f.caches.slice()[0] and a.at == f.positions.slice()[0] and a.token == f.tokens.slice()[0];
     }
 };
+
+const Calibration = rounds.Calibration;
+
+/// The chance taken for a guess the layer has not made yet, or whose lead nobody waits for.
+const unread = 0.6;
+
+/// How many of `most` guesses to verify, for the most expected tokens a ms by `round_ms`, a round's cost by its guesses.
+/// `sure`: the layer's confidence in the first ones.
+fn worth(calib: *const Calibration, sure: []const f32, most: usize, round_ms: []const f32) usize {
+    var p: [max_drafts]f32 = @splat(unread);
+    for (p[0..sure.len], sure) |*o, c| o.* = calib.probability(c);
+    var costs: rounds.Costs = @splat(std.math.inf(f32));
+    @memcpy(costs[1 .. most + 2], round_ms[0 .. most + 1]);
+    return rounds.chooseRows(p[0..most], &costs).rows - 1;
+}
+
+/// How far the likeliest id of each row of `logits` `[S, V]`, `ids` `[S]`, leads the next one. Both ranks hold the same
+/// logits, and a difference of two is the same number on every GPU, as a softmax need not be: they choose alike.
+fn leads(g: *Graph, logits: Array, ids: Array) !Array {
+    const at = try g.reshape(ids, &.{ -1, 1 });
+    const others = try g.call(mlx.mlx_put_along_axis, .{ logits, at, try g.scalarLike(logits, -std.math.inf(f32)), -1 });
+    const lead = try g.sub(try g.takeAlong(logits, at, -1), try g.max(others, -1, true));
+    return g.astype(try g.reshape(lead, &.{-1}), .float32);
+}
 
 /// The most requests that draft as one group. More of them decode as fast with a token each.
 pub const max_group = 3;
@@ -94,6 +124,11 @@ const Lane = struct {
     ids: Array = .{},
     law: ?Array = null,
     done: bool = false,
+    /// Set for a request alone whose rounds are timed: the block holds the guesses that are worth their rows.
+    calib: ?*const Calibration = null,
+    /// The layer's confidence in its first guesses, those a further one was weighed after.
+    sure: [max_drafts]f32 = undefined,
+    known: usize = 0,
 
     fn init(l: *Lane, r: *const Rank, g: *Graph, f: *const abi.Forward) !void {
         if (f.tokens.len != 1 or f.caches.len != 1 or f.positions.len != 1) return error.DraftRound;
@@ -104,6 +139,15 @@ const Lane = struct {
 
     fn guesses(l: *const Lane) usize {
         return if (l.f.draft_ids.len > 0) 0 else @min(l.f.accept_cap, max_drafts);
+    }
+
+    /// How many guesses the round is worth, now that the last one made has the lead in `row` of `x`. Waits for it.
+    fn weigh(l: *Lane, x: Array, row: usize) !usize {
+        try kit.mlx_ops.evalMany(&.{x});
+        const lead = (mlx.mlx_array_data_float32(x) orelse return error.NoData)[row];
+        l.sure[l.known] = 1 / (1 + @exp(-lead));
+        l.known += 1;
+        return worth(l.calib.?, l.sure[0..l.known], l.guesses(), l.f.round_ms.slice());
     }
 
     /// The committed token and the host's copy after it.
@@ -169,7 +213,8 @@ fn read(r: *const Rank, g: *Graph, lanes: []Lane, ready: ?*const Ahead, blocks: 
 }
 
 /// The blocks `[1, 1 + n]` of the lanes that guess: `t1`, then the draft layer's likeliest tokens, or drawn from its own
-/// law at the round's temperature. Each lane guesses as deep as the deepest and keeps its own share.
+/// law at the round's temperature. Each lane guesses as deep as the deepest and keeps its own share. One that weighs
+/// its guesses waits for each before the next, but not for the last it may make.
 fn guess(r: *const Rank, g: *Graph, all: []Lane, ready: ?*const Ahead) !void {
     var asked: [max_group]*Lane = undefined;
     var hs: [max_group]draft.History = undefined;
@@ -192,14 +237,23 @@ fn guess(r: *const Rank, g: *Graph, all: []Lane, ready: ?*const Ahead) !void {
     var ids: [1 + max_drafts]Array = undefined;
     ids[0] = try g.concat(firsts[0..count], 1);
     var before = try g.concat(lasts[0..count], 1);
-    if (ready) |a| ids[1] = a.id;
-    for (@intFromBool(ready != null)..deepest) |i| {
+    // The guesses to weigh: all but the last of these.
+    const most = if (lanes[0].calib != null) deepest else 0;
+    var made: usize = 0;
+    if (ready) |a| {
+        ids[1] = a.id;
+        made = 1;
+        if (made < most) deepest = try lanes[0].weigh(a.leads, a.row);
+    }
+    while (made < deepest) {
+        const i = made;
         before = try draft.next(r, g, hs[0..count], ids[i], before);
         if (i == 0) for (lanes, hs[0..count]) |l, h| {
             l.h = h;
         };
         const logits = try draft.logits(r, g, before);
         var picks: [max_group]Array = undefined;
+        var lead: ?Array = null;
         for (lanes, picks[0..count], laws[0..count], 0..) |l, *pick, *law, k| {
             const own = try allowed(g, try g.sliceAxis(logits, 0, @intCast(k), @intCast(k + 1)), l.f);
             const id = if (l.f.draft_temperature > 0) blk: {
@@ -211,12 +265,15 @@ fn guess(r: *const Rank, g: *Graph, all: []Lane, ready: ?*const Ahead) !void {
                 break :blk try g.call(mlx.mlx_random_categorical, .{ cool, -1, key });
             } else try g.argmax(own, -1, false);
             pick.* = try g.astype(try g.reshape(id, &.{ 1, 1 }), .int32);
+            if (i + 1 < most) lead = try leads(g, own, id);
         }
         ids[i + 1] = try g.concat(picks[0..count], 1);
-        try kit.mlx_ops.asyncMany(&.{ids[i + 1]});
+        made += 1;
+        try kit.mlx_ops.asyncMany(if (lead) |x| &.{ ids[made], x } else &.{ids[made]});
+        if (lead) |x| deepest = try lanes[0].weigh(x, 0);
     }
     for (lanes, laws[0..count], 0..) |l, *law, k| {
-        const n = l.guesses();
+        const n = @min(l.guesses(), deepest);
         var own: [1 + max_drafts]Array = undefined;
         for (own[0 .. n + 1], ids[0 .. n + 1]) |*x, column| x.* = try g.sliceAxis(column, 1, @intCast(k), @intCast(k + 1));
         l.ids = try g.concat(own[0 .. n + 1], 1);
@@ -262,6 +319,8 @@ pub fn step(r: *const Rank, ahead: *?Ahead, f: *const abi.Forward) !abi.Round {
         // The layer reads the committed token's pair on its way to a guess.
         try draft.read(r, &g, (&lane.h)[0..1], try g.adopt(try host.hostIds(f.tokens.slice())), try lane.h.last());
     }
+    var calib: Calibration = if (ready) |a| a.calib else .{ .head = true };
+    if (f.round_ms.len > lane.guesses()) lane.calib = &calib;
     var blocks: [1]Block = undefined;
     try read(r, &g, &lanes, ready, &blocks);
     const block = &blocks[0];
@@ -275,10 +334,13 @@ pub fn step(r: *const Rank, ahead: *?Ahead, f: *const abi.Forward) !abi.Round {
     const h = &lane.h;
     const n = mlx.mlx_array_size(ids);
     const output = try draft.next(r, &g, h[0..1], try g.astype(try g.reshape(picks, &.{ 1, -1 }), .int32), o.output);
-    const guesses = try g.astype(try g.argmax(try allowed(&g, try draft.logits(r, &g, output), f), -1, false), .int32);
-    try kit.mlx_ops.asyncMany(&.{ guesses, output, h.window.? });
+    const logits = try allowed(&g, try draft.logits(r, &g, output), f);
+    const guesses = try g.astype(try g.argmax(logits, -1, false), .int32);
+    const lead_of = try leads(&g, logits, guesses);
+    try kit.mlx_ops.asyncMany(&.{ guesses, lead_of, output, h.window.? });
     try kit.mlx_ops.evalMany(&.{ picks, ids });
     var out = accept((mlx.mlx_array_data_uint32(ids) orelse return error.NoData)[0..n], (mlx.mlx_array_data_uint32(picks) orelse return error.NoData)[0..n], f.stop_ids.slice());
+    for (lane.sure[0..@min(lane.known, n - 1, out.n)], 0..) |c, i| calib.observe(c, i < out.accepted);
     const row: c_int = @intCast(out.accepted);
     const turned: c_int = @intCast(n - out.n);
     try h.settle(turned + 1, try o.kept(r, &g, out.n));
@@ -290,7 +352,10 @@ pub fn step(r: *const Rank, ahead: *?Ahead, f: *const abi.Forward) !abi.Round {
         .token = out.next_token,
         .id = g.escape(try g.reshape(try g.sliceAxis(guesses, 0, row, row + 1), &.{ 1, 1 })),
         .output = g.escape(try g.sliceAxis(output, 1, row, row + 1)),
+        .leads = g.escape(lead_of),
+        .row = out.accepted,
         .tail = g.escape(try h.before(turned)),
+        .calib = calib,
     };
     return out;
 }
@@ -347,4 +412,27 @@ test "glm53_tp: a round keeps the guesses the trunk says itself, and never a sto
         try testing.expectEqual(4, got.rows);
         try testing.expectEqualSlices(u32, ([_]u32{ 4, 5, 6, 7 })[0..c[2]], got.tokens[0..c[2]]);
     }
+}
+
+test "glm53_tp: a round verifies the guesses that are worth their rows, and learns from what was kept" {
+    const ms = [_]f32{ 20, 25, 30, 34 };
+    var calib: Calibration = .{ .head = true };
+    try testing.expectEqual(3, worth(&calib, &.{ 0.98, 0.95 }, 3, &ms));
+    try testing.expectEqual(1, worth(&calib, &.{ 0.95, 0.3 }, 3, &ms));
+    try testing.expectEqual(0, worth(&calib, &.{0.2}, 3, &ms));
+    // The budget's last tokens leave no room for more.
+    try testing.expectEqual(1, worth(&calib, &.{0.98}, 1, &ms));
+    for (0..20) |_| calib.observe(0.95, false);
+    try testing.expectEqual(0, worth(&calib, &.{0.95}, 3, &ms));
+}
+
+test "glm53_tp: a guess leads by its distance to the next likeliest id" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var g = Graph.init(testing.allocator, s);
+    defer g.deinit();
+    const logits = try g.astype(try g.fromSlice(f32, &.{ 1, 4, 2.5, -1, 3, 0, 3, 2 }, &.{ 2, 4 }), .bfloat16);
+    const x = try leads(&g, logits, try g.argmax(logits, -1, false));
+    try kit.mlx_ops.evalMany(&.{x});
+    try testing.expectEqualSlices(f32, &.{ 1.5, 0 }, (mlx.mlx_array_data_float32(x) orelse return error.NoData)[0..2]);
 }

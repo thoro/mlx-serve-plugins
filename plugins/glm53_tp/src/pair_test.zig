@@ -30,6 +30,8 @@ const Ask = struct {
     /// Null: a greedy round. Else the host's two halves, which keep this many of the block's guesses.
     keep: ?u32 = null,
     temperature: f32 = 0,
+    /// What a round costs by its guesses; empty: not timed.
+    ms: []const f32 = &.{},
 
     fn forward(ask: *const Ask, t1: *const [1]u32, at: *const [1]u32, cache: *const [1]abi.Handle) abi.Forward {
         return .{
@@ -44,6 +46,7 @@ const Ask = struct {
             .stop_ids = .of(ask.stops),
             .draft_temperature = ask.temperature,
             .draft_seed = 7,
+            .round_ms = .of(ask.ms),
             .settles_round = true,
         };
     }
@@ -674,6 +677,42 @@ test "glm53_tp: draft rounds of every width commit the tokens and leave the word
             at += 1;
             try testing.expectEqualSlices(u16, &plain.rows[at], try words(y));
         }
+    }
+}
+
+test "glm53_tp: both ranks verify the guesses that are worth their cost, and fewer where none is kept" {
+    if (skipsHere()) return error.SkipZigTest;
+    var t: Setup = undefined;
+    try t.open();
+    defer t.close();
+    const pair = &t.pair;
+    var buf: [30]i32 = undefined;
+    const prompt = idsOf(&buf, 0);
+    defer _ = mlx.mlx_array_free(prompt);
+    const plain = try Plain.read(pair, prompt);
+    // The costs of a round, the most guesses the host takes, and the rows of the first round and of the last.
+    for ([_]struct { [4]f32, u32, u32, u32 }{
+        .{ .{ 1, 1, 1, 1 }, 3, 4, 4 },
+        .{ .{ 1, 1, 1, 1 }, 1, 2, 2 },
+        .{ .{ 1, 9, 9, 9 }, 3, 1, 1 },
+        .{ .{ 1, 1.3, 9, 9 }, 3, 2, 1 },
+    }) |c| {
+        for (&pair.ranks) |*r| try r.clear();
+        _ = mlx.mlx_array_free(try pair.step(prompt));
+        var at: usize = 0;
+        for (0..6) |i| {
+            const said = try pair.do(.{ .draft = .{ .t1 = plain.tokens[at], .cap = c[1], .ms = &c[0] } });
+            if (i == 0) try testing.expectEqual(c[2], said.round.rows);
+            if (i == 5) try testing.expectEqual(c[3], said.round.rows);
+            try testing.expectEqualSlices(u32, plain.tokens[at..][0..said.round.n], said.round.tokens[0..said.round.n]);
+            at += said.round.n;
+            try testing.expectEqual(plain.tokens[at], said.round.next_token);
+        }
+        const one = call(plain.tokens[at .. at + 1]);
+        defer _ = mlx.mlx_array_free(one);
+        const y = try pair.step(one);
+        defer _ = mlx.mlx_array_free(y);
+        try testing.expectEqualSlices(u16, &plain.rows[at + 1], try words(y));
     }
 }
 
