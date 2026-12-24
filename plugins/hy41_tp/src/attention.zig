@@ -16,15 +16,14 @@ const Linear = weights.Linear;
 const Reader = weights.Reader;
 const shape = kit.mlx_ops.shape;
 
-/// `keys` and `values`: this rank's heads' rows of `kv_b`, latent to key and latent to value.
 pub const Attention = struct {
     q_a: Linear,
     q_norm: A,
     q_b: Linear,
     kv_a: Linear,
     kv_norm: A,
-    keys: weights.Bank,
-    values: weights.Bank,
+    /// Each of this rank's heads' rows from a latent to its key, then those to its value.
+    kv_b: weights.Bank,
     gate: Linear,
     /// `[heads, 1, 1]`: the score of a key that every row has and whose value is zero.
     sink: A,
@@ -35,16 +34,13 @@ pub const Attention = struct {
         const cfg = r.cfg;
         const at = "model.layers.{d}.self_attn.";
         const n: c_int = @intCast(cfg.heads(i) / r.tp.world_size);
-        const both = try r.bank(at ++ "kv_b_proj", at ++ "kv_b_proj.weight", .{i}, n);
-        const nope: c_int = @intCast(cfg.qk_nope_head_dim);
         return .{
             .q_a = try r.linear(at ++ "q_a_proj", .{i}),
             .q_norm = try r.get(at ++ "q_a_layernorm.weight", .{i}),
             .q_b = try r.linear(at ++ "q_b_proj", .{i}),
             .kv_a = try r.linear(at ++ "kv_a_proj_with_mqa", .{i}),
             .kv_norm = try r.get(at ++ "kv_a_layernorm.weight", .{i}),
-            .keys = try both.rows(r, 0, nope),
-            .values = try both.rows(r, nope, nope + @as(c_int, @intCast(cfg.v_head_dim))),
+            .kv_b = try r.bank(at ++ "kv_b_proj", at ++ "kv_b_proj.weight", .{i}, n),
             .gate = try r.linear(at ++ "linear_gate", .{i}),
             .sink = try r.g.reshape(try r.get(at ++ "learnable_sink_param", .{i}), &.{ n, 1, 1 }),
             .out = try r.linear(at ++ "o_proj", .{i}),
@@ -96,10 +92,11 @@ pub fn attention(cfg: *const Config, m: *const Attention, c: *const Ctx, x: A, m
     const q_low = try g.rmsNorm(try m.q_a.forward(g, x), m.q_norm, cfg.rms_norm_eps);
     const heads = try g.astype(try g.splitHeads(try m.q_b.forward(g, q_low), shape(m.sink)[0], nope + rope), .float32);
     const q = try g.mulScalar(heads, 1 / @sqrt(@as(f32, @floatFromInt(nope + rope))));
-    const q_row = try g.concat(&.{ try m.keys.back(g, try g.sliceAxis(q, 3, 0, nope)), try weights.rotated(g, try g.sliceAxis(q, 3, nope, nope + rope), theta, first, 1) }, 3);
+    const q_row = try g.concat(&.{ try (try m.kv_b.rows(g, 0, nope)).back(g, try g.sliceAxis(q, 3, 0, nope)), try weights.rotated(g, try g.sliceAxis(q, 3, nope, nope + rope), theta, first, 1) }, 3);
     const mask = if (m.index) |*i| try indexer.chosen(cfg, i, c, x, q_low, .{ .ctx = view.v.ctx }, masks.past) else masks.window;
     const summed = try read(g, q_row, cached, mask, m.sink, rank);
-    const gated = try g.mul(try g.mergeHeads(try m.values.each(g, summed)), try g.sigmoid(try m.gate.forward(g, x)));
+    const values = try m.kv_b.rows(g, nope, nope + @as(c_int, @intCast(cfg.v_head_dim)));
+    const gated = try g.mul(try g.mergeHeads(try values.each(g, summed)), try g.sigmoid(try m.gate.forward(g, x)));
     return weights.part(g, &m.out, gated);
 }
 

@@ -4,7 +4,8 @@ const std = @import("std");
 const kit = @import("mlx_serve");
 const reference = @import("reference_test.zig");
 const fixture = @import("fixture.zig");
-const table = @import("../plugin.zig").table;
+const plugin = @import("../plugin.zig");
+const table = plugin.table;
 const config = @import("../config.zig");
 
 const abi = kit.abi.plugin;
@@ -150,6 +151,40 @@ test "hy41_tp: packs cut for the two ranks give what the whole pack does, and a 
         for (&p.ranks) |*b| b.want = want;
         try p.expectNear(&.{ 90, 1, 7 });
     }
+}
+
+test "hy41_tp: a rank is billed what its load holds, every number once, from the whole pack and from its own" {
+    var p: Pair = .{};
+    for ([_]?[2]u32{ null, .{ 0, 1 } }) |parts| {
+        try p.open(.{ .bits = 4, .released = true }, parts);
+        defer p.close();
+        for (&p.ranks, 0..) |*b, rank| {
+            var path: [std.fs.max_path_bytes]u8 = undefined;
+            const dir = path[0..try b.tmp.dir.realPath(testing.io, &path)];
+            var billed: u64 = 0;
+            try testing.expect(table.dist.?.rankBytes().?(&b.t.parsed, .of(dir), @intCast(rank), 2, &billed).isOk());
+            const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
+            // The pack has no head sizes, starts and multipliers of the Engram hashes, and no pad entry behind the map.
+            const c = config.of(&b.t.parsed);
+            const made = c.engram_layer_ids.len * (8 * (2 * c.hashHeads() + 3) + 4);
+            try testing.expectEqual(try heldBytes(&m.weights), billed + made);
+        }
+    }
+}
+
+/// The bytes of all buffers `g` owns an array of.
+fn heldBytes(g: *const ops.Graph) !u64 {
+    var seen: std.AutoHashMapUnmanaged(usize, u64) = .empty;
+    defer seen.deinit(testing.allocator);
+    for ([_][]const A{ g.owned.buf[0..g.owned.n], g.owned.heap.items }) |xs| for (xs) |x| {
+        try ops.eval(x);
+        const at = try seen.getOrPutValue(testing.allocator, @intFromPtr(mlx.mlx_array_data_uint8(x)), 0);
+        at.value_ptr.* = @max(at.value_ptr.*, mlx.mlx_array_size(x) * mlx.mlx_array_itemsize(x));
+    };
+    var sum: u64 = 0;
+    var it = seen.valueIterator();
+    while (it.next()) |n| sum += n.*;
+    return sum;
 }
 
 test "hy41_tp: only two ranks share the model" {

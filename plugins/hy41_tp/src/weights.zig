@@ -38,16 +38,11 @@ pub const Bank = struct {
         return g.call(mlx.mlx_gather_qmm, .{ x, m.w, m.s, m.b, A{}, i, true, some(config.group), some(m.bits), "affine", A{}, false });
     }
 
-    /// Rows `from` to `to` of each matrix, as arrays of `r`.
-    pub fn rows(m: Bank, r: *const Reader, from: c_int, to: c_int) !Bank {
-        var g = r.g.scope();
-        defer g.deinit();
-        var out: Bank = .{ .w = undefined, .bits = m.bits };
-        out.w = try r.own(try g.sliceAxis(m.w, 1, from, to));
-        if (m.bits == 0) return out;
-        out.s = try r.own(try g.sliceAxis(m.s, 1, from, to));
-        out.b = try r.own(try g.sliceAxis(m.b, 1, from, to));
-        return out;
+    /// Rows `from` to `to` of each matrix.
+    pub fn rows(m: Bank, g: *Graph, from: c_int, to: c_int) !Bank {
+        const w = try g.sliceAxis(m.w, 1, from, to);
+        if (m.bits == 0) return .{ .w = w };
+        return .{ .w = w, .s = try g.sliceAxis(m.s, 1, from, to), .b = try g.sliceAxis(m.b, 1, from, to), .bits = m.bits };
     }
 };
 
@@ -83,7 +78,7 @@ pub const Reader = struct {
     }
 
     /// `x` read now, into a buffer of its own: a half does not hold the whole, and no forward waits for a file.
-    fn own(r: *const Reader, x: A) !A {
+    pub fn own(r: *const Reader, x: A) !A {
         const y = try r.g.adopt(try kit.mlx_array.materializedOwnedCopy(r.g.s, x));
         try kit.mlx_ops.eval(y);
         return y;
