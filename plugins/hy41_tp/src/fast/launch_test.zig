@@ -28,6 +28,13 @@ const products = .{
     .dense_down = .{ 3072, 6912 },
     .ngram_key_or_value = .{ 3072, 1536 },
     .head = .{ 60416, 3072 },
+    // The drafter's, which each rank holds whole but for the last.
+    .fusion = .{ 3072, 6144 },
+    .draft_gate_up = .{ 18432, 3072 },
+    .draft_down = .{ 3072, 9216 },
+    .correction_gate_up = .{ 6144, 3072 },
+    .correction_down = .{ 128, 3072 },
+    .correction_out = .{ 60416, 128 },
 };
 
 test "hy41_tp products: the kit's row kernel fits every 8-bit matrix of a rank" {
