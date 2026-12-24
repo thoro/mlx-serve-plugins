@@ -606,8 +606,8 @@ pub const Dec = struct {
     /// `ROUTE_ONE_BARRIER_SOURCE`.
     route_one_barrier: mlx.mlx_fast_metal_kernel,
 
-    fn init(gpa: std.mem.Allocator, cfg: *const Config) !Dec {
-        var d: Dec = .{
+    fn init(cfg: *const Config) !Dec {
+        return .{
             .in_proj = try .build(),
             .idx_score = try dkern.idx_score.build(),
             .topk = try .build(),
@@ -619,9 +619,6 @@ pub const Dec = struct {
             .ffn_pre = try buildKernel("dsv41tp_dec_ffn_pre", &FFN_PRE_INS, &FFN_PRE_OUTS, FFN_PRE_SOURCE, ""),
             .route_one_barrier = try buildKernel("dsv41tp_route_one_barrier", &.{ "logits", "bias", "scal" }, &.{ "idx", "wts" }, ROUTE_ONE_BARRIER_SOURCE, ""),
         };
-        errdefer d.deinit();
-        try dkern.topk.probe(gpa, &d.topk, mlx.gpuStream());
-        return d;
     }
 
     fn deinit(d: *Dec) void {
@@ -1606,9 +1603,11 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         .moe_dn_kernel = try buildKernel("dsv41tp_moe_dn", &MOE_DN_INS, &.{"out"}, MOE_DN_SOURCE, MOE_HEADER),
         .moe_act_kernel = try buildKernel("dsv41tp_moe_act", &MOE_ACT_INS, &.{"out"}, MOE_ACT_SOURCE, ""),
         .moe_combine_kernel = try buildKernel("dsv41tp_moe_combine", &MOE_COMBINE_INS, &.{"out"}, MOE_COMBINE_SOURCE, ""),
-        .dec = try Dec.init(gpa, cfg),
+        .dec = try Dec.init(cfg),
     };
+    // Metal compiles a kernel at its first launch, so every launch that can refuse the load comes after this.
     errdefer m.freeAll();
+    try dkern.topk.probe(gpa, &m.dec.topk, mlx.gpuStream());
 
     m.embed = try getLin(w, cfg.hidden_size, "embed", .{});
     m.head_part = try headPart(m, w, try getLin(w, cfg.hidden_size, "head", .{}), opts.tp);
