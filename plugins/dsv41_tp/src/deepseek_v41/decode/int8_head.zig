@@ -42,8 +42,10 @@ fn dim(x: A, axis: usize) usize {
     return @intCast(mlx.getShape(x)[axis]);
 }
 
+/// Whether this Mac runs the matrix-unit launches macOS 27 brought: this head and `wide_proj`.
 pub fn available() bool {
-    return mlx_device.naxAvailable() and mlx_device.device().osAtLeast(27, 0);
+    const d = mlx_device.device();
+    return d.nax and d.osAtLeast(27, 0);
 }
 
 const Out = struct { shape: []const c_int, dt: mlx.mlx_dtype };

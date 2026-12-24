@@ -18,13 +18,15 @@ It does not serve steering, streamed experts, layer capture, a prompt cache on d
 
 The plugin claims a `deepseek_v41` pack only when `mlx-serve-dsv41_tp.json` lies beside its `config.json`. An empty
 `{}` is enough. Every other pack stays with the server. A marked pack fails its load, with the reason, on one Mac, on
-a group that is not two ranks, on a GPU without matrix units, and where a rank's Engram tables are missing or cut for
-the other rank.
+a group that is not two ranks, on a GPU without matrix units, on two Macs that would run different kernels, and where a
+rank's Engram tables are missing or cut for the other rank.
 
 ## What it needs
 
-- Two Macs with an M5 or later, joined over Thunderbolt 5. On macOS 27 and later, wide rounds also run the attention
-  output projections and an int8 copy of the vocabulary head on the matrix units.
+- Two Macs with an M5 or later, joined over Thunderbolt 5. Both need the same chip and number of GPU cores, because
+  each runs parts of the model whole and the two results must be equal to the last bit.
+- macOS 27 or later on both, or an older one on both. From macOS 27 on, wide rounds also run the attention output
+  projections and an int8 copy of the vocabulary head on the matrix units.
 - The same version of this plugin on both Macs, and the pack on each, whole or cut for its rank by
   `mlx-serve dist-cut`.
 - An mlx-serve whose plugin ABI has the features below. Some of them are still in open pull requests. The plugin

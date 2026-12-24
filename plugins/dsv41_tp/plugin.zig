@@ -12,6 +12,7 @@ const device = kit.mlx_device;
 const dsv41 = @import("src/deepseek_v41/deepseek_v41.zig");
 const engram = @import("src/deepseek_v41/engram.zig");
 const expert_vote = @import("src/deepseek_v41/expert_vote.zig");
+const int8_head = @import("src/deepseek_v41/decode/int8_head.zig");
 const batch = @import("src/deepseek_v41/batch.zig");
 const prefix_cache = @import("src/deepseek_v41/prefix.zig");
 const dspark = @import("src/deepseek_v41/dspark.zig");
@@ -221,10 +222,20 @@ fn drafting(ctx: *const abi.LoadCtx) bool {
     return config.drafts(ctx.parsed) and config.draftsAllowed(ctx.settings_json.slice());
 }
 
+/// What this Mac's kernels follow from: its GPU, by which MLX also cuts its products, then macOS 27's launches and TF32.
+/// Both ranks run the indexer, the compressor, the router and the norms whole, so where these differ the ranks round the
+/// same rows differently, and no error says so.
+fn kernelWords() [2]i32 {
+    const d = device.device();
+    const gpu = (d.gen & 0xff) << 24 | @as(u32, d.dies) << 16 | (d.gpu_cores & 0xffff);
+    return .{ @bitCast(gpu), @as(i32, @intFromBool(int8_head.available())) << 1 | @intFromBool(device.tf32Matmul()) };
+}
+
 /// Both ranks gather each other's readiness before either reads a weight, and refuse together by the first rank's name
 /// that is not ready: alone, one rank would load for minutes and then wait on a peer that refused. Returns that rank.
 fn agreeToLoad(rank: u32, mine: Readiness, drafts: bool, out: *Verdict) !?usize {
-    const row = [check_words]i32{ check_magic, @bitCast(plan_word), @intFromBool(drafts), expert_vote.Setting.requested().word(), 0, 0, @intCast(rank), @backingInt(mine) };
+    const kernels = kernelWords();
+    const row = [check_words]i32{ check_magic, @bitCast(plan_word), @intFromBool(drafts), expert_vote.Setting.requested().word(), kernels[0], kernels[1], @intCast(rank), @backingInt(mine) };
     var all: [2 * check_words]i32 = undefined;
     try gatherWords(&row, &all);
     for ([_][]const i32{ all[0..check_words], all[check_words..] }, 0..) |peer, i| {
@@ -248,6 +259,11 @@ fn agreeToLoad(rank: u32, mine: Readiness, drafts: bool, out: *Verdict) !?usize 
         if (r == .ok) continue;
         out.* = .{ .code = .unsupported, .why = .of(r.why()) };
         return i;
+    }
+    if (all[4] != all[check_words + 4]) {
+        out.* = Verdict.refuse(.unsupported, "dsv41_tp: the two Macs have different GPUs and would round the same rows differently: pair Macs with the same chip and GPU cores");
+    } else if (all[5] != all[check_words + 5]) {
+        out.* = Verdict.refuse(.unsupported, "dsv41_tp: the two Macs would run different kernels: put both on macOS 27 or later, or both on an older one, with the same MLX_ENABLE_TF32");
     }
     return null;
 }
@@ -1029,6 +1045,41 @@ test "dsv41_tp: one rank's refusal refuses the load on both, by name, before a w
     dist.all_gather = fakeGather(0);
     try testing.expectEqual(0, try agreeToLoad(1, .no_nax, false, &out));
     try testing.expect(std.mem.indexOf(u8, out.why.slice(), "M5 or later") != null);
+}
+
+/// A gather whose other rank sends this one's row with the kernel words at `ctx`.
+fn gatherKernels(ctx: ?*anyopaque, x: abi.Array, out: *abi.Array) callconv(.c) Verdict {
+    const a: A = .{ .ctx = x.ctx };
+    if (mlx.mlx_array_eval(a) != 0) return Verdict.refuse(.failed, "eval");
+    const mine = mlx.mlx_array_data_int32(a) orelse return Verdict.refuse(.failed, "data");
+    var both: [2 * check_words]i32 = undefined;
+    for (&both, 0..) |*w, i| w.* = mine[i % check_words];
+    both[check_words + 4 ..][0..2].* = @as(*const [2]i32, @ptrCast(@alignCast(ctx.?))).*;
+    out.* = .{ .ctx = mlx.mlx_array_new_data(&both, &[_]c_int{ 2, check_words }, 2, .int32).ctx };
+    return .ok;
+}
+
+test "dsv41_tp: two Macs that would pick different kernels refuse the load by name" {
+    const mine: device.Device = .{ .gen = 17, .dies = 2, .nax = true, .os = .{ 27, 0 }, .gpu_cores = 80 };
+    var cases: [6]struct { other: device.Device, why: []const u8 } = @splat(.{ .other = mine, .why = "" });
+    cases[1].other.os = .{ 27, 3 };
+    cases[2].other.os = .{ 26, 4 };
+    cases[2].why = "macOS 27";
+    cases[3].other.gpu_cores = 60;
+    cases[4].other.dies = 1;
+    cases[5].other.gen = 18;
+    for (cases[3..]) |*c| c.why = "different GPUs";
+    defer device.device_override = null;
+    for (cases) |c| {
+        device.device_override = c.other;
+        var theirs = kernelWords();
+        device.device_override = mine;
+        dist = .{ .ctx = &theirs, .rank = 0, .world_size = 2, .all_sum = &noCollective, .all_gather = &gatherKernels };
+        var out: Verdict = .ok;
+        try testing.expectEqual(null, try agreeToLoad(0, .ok, false, &out));
+        try testing.expectEqual(c.why.len == 0, out.isOk());
+        try testing.expect(std.mem.indexOf(u8, out.why.slice(), c.why) != null);
+    }
 }
 
 test "dsv41_tp: both ranks of a pair end prompts, steps and batched steps on the same logits" {

@@ -114,7 +114,7 @@ pub const Kernels = struct {
             m.hc_tg == 1024 and m.act == .bfloat16 and m.cfg.hidden_size == 5120 and m.cfg.dsv4_hc_mult == 4;
         const nax = kit.mlx_device.naxAvailable();
         k.engram_wide = nax;
-        if (nax and kit.mlx_device.device().osAtLeast(27, 0)) k.wide_proj = try dkern.wide_proj.Kernel.build();
+        if (dkern.int8_head.available()) k.wide_proj = try dkern.wide_proj.Kernel.build();
         if (m.head_part.int8 != null) k.int8_head = try dkern.int8_head.Kernel.build();
         if (nax) {
             k.moe_nax = try dkern.moe_nax.build();
