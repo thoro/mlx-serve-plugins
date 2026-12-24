@@ -242,6 +242,8 @@ fn together(m: *Model, ops: *const abi.CacheOps, f: *const abi.Forward, out: *ab
     defer logits.deinit(gpa);
     var at: usize = 0;
     while (at < slots) {
+        // Gathered before the next launch's sums: neither needs the other, so MLX would choose the order.
+        if (logits.getLastOrNull()) |x| try kit.mlx_ops.asyncMany(&.{x});
         const end = @min(slots, at + few_rows);
         const st: layers.Step = .{ .slots = .{ .ops = ops, .caches = f.caches.slice()[at..end], .positions = f.positions.slice()[at..end] } };
         const span = try g.sliceAxis(ids, 1, @intCast(at), @intCast(end));

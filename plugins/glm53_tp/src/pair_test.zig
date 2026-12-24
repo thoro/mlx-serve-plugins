@@ -11,6 +11,7 @@ const root = @import("../plugin.zig");
 const fixture = @import("fixture.zig");
 const plan = @import("fp8/plan.zig");
 const logitsOf = @import("rank.zig").logits;
+const few_rows = @import("rank.zig").few_rows;
 const testing = std.testing;
 const fiber = std.Io.fiber;
 
@@ -53,13 +54,15 @@ const Job = union(enum) {
     draft: Ask,
     /// A prompt for a slot of the company.
     join: struct { usize, A },
-    /// A token for the rank's own slot and each of its company.
-    together: [1 + company]u32,
-    /// A round for each of them, verified and finished as one group.
+    /// A token for the rank's own slot and each of the next.
+    together: []const u32,
+    /// A round for its own slot and its company, verified and finished as one group.
     group: [1 + company]Ask,
 };
 
 const company = 2;
+/// The slots beside a rank's own: with it, one more than a launch takes.
+const neighbours: usize = few_rows;
 
 /// The host's caches for a call of a few rows, which never looks at the KV rows before it appends: MLX would copy them
 /// whole.
@@ -90,7 +93,7 @@ const Said = struct {
 const Rank = struct {
     trunk: driver.Trunk,
     cache: driver.Cache,
-    others: [company]driver.Cache,
+    others: [neighbours]driver.Cache,
 
     fn open(dir: []const u8, pd: *const abi.PackDir, d: abi.DistOps, s: mlx.mlx_stream) !Rank {
         var t: driver.Trunk = .{ .table = &root.table, .s = s, .kv_step = false };
@@ -126,18 +129,23 @@ const Rank = struct {
         return y;
     }
 
-    fn slots(r: *Rank) [1 + company]*driver.Cache {
-        return .{ &r.cache, &r.others[0], &r.others[1] };
+    fn slots(r: *Rank) [1 + neighbours]*driver.Cache {
+        var all: [1 + neighbours]*driver.Cache = undefined;
+        all[0] = &r.cache;
+        for (all[1..], &r.others) |*c, *other| c.* = other;
+        return all;
     }
 
     /// The logits `[slots, V]` of a token for each slot, evaluated.
-    fn together(r: *Rank, tokens: *const [1 + company]u32) !A {
-        const caches = r.slots();
-        var handles: [caches.len]abi.Handle = undefined;
-        var positions: [caches.len]u32 = undefined;
-        for (caches, &handles, &positions) |c, *h, *p| {
-            h.* = c.slot.handle();
-            p.* = @intCast(c.pos);
+    fn together(r: *Rank, tokens: []const u32) !A {
+        var ids: [1 + neighbours]u32 = undefined;
+        var handles: [1 + neighbours]abi.Handle = undefined;
+        var positions: [1 + neighbours]u32 = undefined;
+        for (r.slots()[0..tokens.len], 0..) |c, i| {
+            c.slot = .{ .kv = &c.kv, .ssm = c.entries };
+            ids[i] = @intCast(i);
+            handles[i] = c.slot.handle();
+            positions[i] = @intCast(c.pos);
             c.pos += 1;
         }
         var out: abi.ForwardOut = .{};
@@ -145,9 +153,9 @@ const Rank = struct {
             .mode = .batched_rows,
             .rows = 1,
             .tokens = .of(tokens),
-            .slots = .of(&.{ 0, 1, 2 }),
-            .positions = .of(&positions),
-            .caches = .of(&handles),
+            .slots = .of(ids[0..tokens.len]),
+            .positions = .of(positions[0..tokens.len]),
+            .caches = .of(handles[0..tokens.len]),
             .cache_ops = &unread,
         }, &out).isOk()) return error.ForwardFailed;
         const y: A = .{ .ctx = out.logits.ctx };
@@ -160,7 +168,7 @@ const Rank = struct {
             .read => |ids| .{ .logits = try r.step(ids) },
             .draft => |ask| r.draft(ask),
             .join => |x| .{ .logits = try r.stepOn(&r.others[x[0]], x[1]) },
-            .together => |*tokens| .{ .logits = try r.together(tokens) },
+            .together => |tokens| .{ .logits = try r.together(tokens) },
             .group => |*asks| r.group(asks),
         };
     }
@@ -197,7 +205,7 @@ const Rank = struct {
         var fs: [n]abi.Forward = undefined;
         var outs: [n]abi.ForwardOut = @splat(.{});
         var keep: [n]u32 = undefined;
-        for (r.slots(), asks, 0..) |cache, *ask, i| {
+        for (r.slots()[0..n], asks, 0..) |cache, *ask, i| {
             at[i] = .{@intCast(cache.pos)};
             handles[i] = .{cache.slot.handle()};
             fs[i] = ask.forward((&ask.t1)[0..1], &at[i], &handles[i]);
@@ -216,7 +224,7 @@ const Rank = struct {
         try mlx.check(mlx.mlx_array_eval(all));
         const last = outs[n - 1].round;
         if (!hooks.finish_group.?(m, &.{ 0, 1, 2 }, &keep, &outs, n).isOk()) return error.DraftFailed;
-        for (r.slots(), keep, &outs) |cache, kept, *out| try settle(cache, 1 + kept, out, r.trunk.s);
+        for (r.slots()[0..n], keep, &outs) |cache, kept, *out| try settle(cache, 1 + kept, out, r.trunk.s);
         if (law.ctx != null) {
             try mlx.check(mlx.mlx_array_eval(law));
             law = g.escape(law);
@@ -236,7 +244,7 @@ fn itself(_: ?*anyopaque, x: abi.Array, out: *abi.Array) callconv(.c) abi.Verdic
 }
 
 /// Two ranks on one thread. Rank 0 hands in its part and yields; rank 1 runs up to the same collective, joins the two
-/// and yields back, so each forward runs once and in the order the wire would force.
+/// and yields back, so each forward runs once.
 const Pair = struct {
     ranks: [2]Rank = undefined,
     stack: []align(16) u8,
@@ -245,6 +253,8 @@ const Pair = struct {
     part: ?A = null,
     gathers: bool = false,
     joined: A = .{},
+    /// Each rank's last result.
+    last: [2]A = @splat(.{}),
     job: Job = undefined,
     second: anyerror!Said = error.NotRun,
     done: bool = false,
@@ -272,31 +282,52 @@ const Pair = struct {
 
     fn arrive(p: *Pair, x: A, gathers: bool) !A {
         try mlx.check(mlx.mlx_array_eval(x));
+        try p.follows();
         if (p.at == 0) {
             p.part = x;
             p.gathers = gathers;
             p.yield();
             if (p.done or p.part != null) return error.RanksOutOfStep;
-            return p.joined;
+            defer _ = mlx.mlx_array_free(p.joined);
+            return p.result(p.joined);
         }
         const other = p.part orelse return error.RanksOutOfStep;
         if (gathers != p.gathers or !std.mem.eql(c_int, mlx.getShape(other), mlx.getShape(x)) or mlx.mlx_array_dtype(other) != mlx.mlx_array_dtype(x)) return error.RanksOutOfStep;
         const s = p.ranks[1].trunk.s;
         var y = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(y);
         if (gathers) {
             const both = mlx.mlx_vector_array_new_data(&[_]A{ other, x }, 2);
             defer _ = mlx.mlx_vector_array_free(both);
             try mlx.check(mlx.mlx_concatenate_axis(&y, both, 0, s));
         } else try mlx.check(mlx.mlx_add(&y, other, x, s));
         try mlx.check(mlx.mlx_array_eval(y));
-        p.joined = mlx.mlx_array_new();
-        _ = mlx.mlx_array_set(&p.joined, y);
+        const own = try p.result(y);
+        p.joined = y;
         p.part = null;
         p.yield();
-        return y;
+        return own;
     }
 
-    fn yield(p: *Pair) void {
+    /// The link runs a rank's collectives in the order MLX reaches them. A part that is ready while the collective built
+    /// before it still waits is one that MLX may send first.
+    fn follows(p: *Pair) !void {
+        if (p.last[p.at].ctx == null) return;
+        try mlx.check(mlx.mlx_synchronize(p.ranks[p.at].trunk.s));
+        if (!mlx.arrayIsAvailable(p.last[p.at])) return error.CollectivesUnordered;
+    }
+
+    /// `y` for the rank that runs, not evaluated yet, as the link returns it.
+    fn result(p: *Pair, y: A) !A {
+        var own = mlx.mlx_array_new();
+        errdefer _ = mlx.mlx_array_free(own);
+        try mlx.check(mlx.mlx_copy(&own, y, p.ranks[p.at].trunk.s));
+        _ = mlx.mlx_array_set(&p.last[p.at], own);
+        return own;
+    }
+
+    /// A call of its own: inlined, optimised code keeps values across the switch in registers it does not restore.
+    noinline fn yield(p: *Pair) callconv(.c) void {
         const from = p.at;
         p.at ^= 1;
         _ = fiber.contextSwitch(&.{ .old = &p.contexts[from], .new = &p.contexts[p.at] });
@@ -423,6 +454,9 @@ const Setup = struct {
     }
 
     fn close(t: *Setup) void {
+        for (t.pair.last) |x| if (x.ctx != null) {
+            _ = mlx.mlx_array_free(x);
+        };
         for (&t.pair.ranks) |*r| r.close();
         t.whole.close();
         _ = mlx.mlx_stream_free(t.s);
@@ -719,6 +753,20 @@ fn expectPlain(said: *const Said, plain: []const Plain, at: []const usize, rows:
     try testing.expectEqual(from * fixture.vocab, got.len);
 }
 
+test "glm53_tp: slots past one launch's are read after the others and say the same" {
+    if (skipsHere()) return error.SkipZigTest;
+    var t: Setup = undefined;
+    try t.open();
+    defer t.close();
+    var tokens: [1 + neighbours]u32 = undefined;
+    for (&tokens, 0..) |*id, i| id.* = @intCast(3 + i % neighbours);
+    const y = (try t.pair.do(.{ .together = &tokens })).logits;
+    defer _ = mlx.mlx_array_free(y);
+    const all = try words(y);
+    const vocab = all.len / tokens.len;
+    try testing.expectEqualSlices(u16, all[0..vocab], all[neighbours * vocab ..]);
+}
+
 test "glm53_tp: several slots read together, a token or a draft round each, give the words each has alone, and leave what the draft layer reads" {
     if (skipsHere()) return error.SkipZigTest;
     var t: Setup = undefined;
@@ -773,7 +821,7 @@ test "glm53_tp: several slots read together, a token or a draft round each, give
             try expectPlain(&said, plain, &at, &.{ 8, 3, 1 }, &.{ 8, 2, 1 });
             for (&at, [_]usize{ 8, 2, 1 }) |*x, kept| x.* += kept;
         }
-        const said = try pair.do(.{ .together = .{ plain[0].tokens[at[0]], plain[1].tokens[at[1]], plain[2].tokens[at[2]] } });
+        const said = try pair.do(.{ .together = &.{ plain[0].tokens[at[0]], plain[1].tokens[at[1]], plain[2].tokens[at[2]] } });
         defer said.deinit();
         const got = try words(said.logits);
         for (plain, &at, 0..) |*p, *x, slot| {

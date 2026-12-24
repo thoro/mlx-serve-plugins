@@ -129,8 +129,11 @@ fn read(r: *const Rank, g: *Graph, lanes: []Lane, ready: ?*const Ahead, blocks: 
         l.ids = try l.told(g);
     };
     try guess(r, g, lanes, ready);
+    var said: ?Array = null;
     for (lanes, 0..) |*first, k| {
         if (first.done) continue;
+        // Gathered before the next block's sums: neither needs the other, so MLX would choose the order.
+        if (said) |x| try kit.mlx_ops.asyncMany(&.{x});
         const rows = mlx.getShape(first.ids)[1];
         var caches: [max_group]abi.Handle = undefined;
         var at: [max_group]u32 = undefined;
@@ -148,6 +151,7 @@ fn read(r: *const Rank, g: *Graph, lanes: []Lane, ready: ?*const Ahead, blocks: 
         const sl: Slots = .{ .ops = first.f.cache_ops.?, .caches = caches[0..n], .positions = at[0..n] };
         const output = try g.adopt((try layers.hidden(r, &.{ .slots = sl, .verify = true }, try g.concat(ids[0..n], 1), .all_rows)).?);
         const logits = try g.adopt(try ranks.logits(r, output, false));
+        said = logits;
         for (which[0..n], 0..) |i, part| {
             const from = rows * @as(c_int, @intCast(part));
             const l = &lanes[i];
