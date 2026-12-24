@@ -39,7 +39,7 @@ pub const Open = struct {
         var g = Graph.init(std.heap.c_allocator, r.s());
         defer g.deinit();
         const output = try o.kept(r, &g, keep);
-        try draft.remember(r, o.slots(), o.at[0], try g.sliceAxis(o.ids, 1, 0, @intCast(keep)), output);
+        try draft.remember(r, o.slots(), try g.sliceAxis(o.ids, 1, 0, @intCast(keep)), output);
         return o.at[0] + keep;
     }
 
@@ -104,7 +104,7 @@ fn read(r: *const Rank, g: *Graph, f: *const abi.Forward, ahead: ?*const Ahead) 
         }
         if (ready == null) {
             var h = draft.History.at(r.trunk.c, sl, at[0]);
-            try draft.read(r, g, &h, try g.adopt(try host.hostIds(&.{t1})), try h.last());
+            try draft.read(r, g, (&h)[0..1], try g.adopt(try host.hostIds(&.{t1})), try h.last());
         }
         break :blk try g.adopt(try host.hostIds(tokens[0..n]));
     } else try guess(r, g, f, sl, ready, &law);
@@ -188,6 +188,7 @@ pub fn step(r: *const Rank, ahead: *?Ahead, f: *const abi.Forward) !abi.Round {
     try kit.mlx_ops.evalMany(&.{ picks, ids });
     var out = accept((mlx.mlx_array_data_uint32(ids) orelse return error.NoData)[0..n], (mlx.mlx_array_data_uint32(picks) orelse return error.NoData)[0..n], f.stop_ids.slice());
     try h.setLast(try o.kept(r, &g, out.n), g.s);
+    try draft.History.submit((&h)[0..1]);
     out.position = o.at[0] + out.n;
     const row: c_int = @intCast(out.accepted);
     ahead.* = .{

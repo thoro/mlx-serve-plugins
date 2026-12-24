@@ -46,6 +46,10 @@ pub const History = struct {
         return .{ .slots = sl, .layers = .{ every - 1, 2 * every - 1 }, .rows = position -| 1 };
     }
 
+    pub fn len(h: *const History) u32 {
+        return h.rows;
+    }
+
     /// The trunk's output at the last position, `[1, 1, H]`, borrowed.
     pub fn last(h: History) !Array {
         const x = h.slots.state(0, h.layers[1], .conv);
@@ -59,7 +63,6 @@ pub const History = struct {
         const n = mlx.getShape(output)[1];
         const end = try g.adopt(try kit.mlx_array.materializedOwnedCopy(s, try g.sliceAxis(output, 1, n - 1, n)));
         try h.slots.setState(0, h.layers[1], .conv, end);
-        try kit.mlx_ops.asyncMany(&.{end});
     }
 
     pub const View = struct {
@@ -113,9 +116,18 @@ pub const History = struct {
         return @divTrunc(rows + @divTrunc(rows, 4) + 511, 256) * 256;
     }
 
-    /// Hands the kept rows to the GPU.
-    fn submit(h: *const History) !void {
-        try kit.mlx_ops.asyncMany(&.{ h.slots.state(0, h.layers[0], .conv), h.slots.state(0, h.layers[0], .ssm) });
+    /// Hands what `all` keep to the GPU.
+    pub fn submit(all: []const History) !void {
+        var roots: [3 * ranks.few_rows]Array = undefined;
+        var n: usize = 0;
+        for (all) |*h| {
+            const kept = [_]Array{ try h.last(), h.slots.state(0, h.layers[0], .conv), h.slots.state(0, h.layers[0], .ssm) };
+            for (kept) |x| if (x.ctx != null) {
+                roots[n] = x;
+                n += 1;
+            };
+        }
+        try kit.mlx_ops.asyncMany(roots[0..n]);
     }
 };
 
@@ -129,29 +141,46 @@ fn paired(r: *const Rank, g: *Graph, ids: Array, before: Array) !Array {
     return g.adopt(try ranks.project(r, &d.eh_proj, try g.concat(&.{ token, output }, 2)));
 }
 
-/// Adds the pairs of `ids` `[1, S]`, each beside the output `[1, S, H]` one position before it, to `h`.
-pub fn read(r: *const Rank, g: *Graph, h: *History, ids: Array, before: Array) !void {
+/// Adds the pairs of `ids` `[1, S]`, each beside the output `[1, S, H]` one position before it, to `hs`, as many to each.
+pub fn read(r: *const Rank, g: *Graph, hs: []History, ids: Array, before: Array) !void {
     const l = &r.draft.?.layer;
     const x = try g.adopt(try r.trunk.rmsNorm(try paired(r, g, ids, before), l.input_norm));
     const latent = try g.adopt(try ranks.project(r, &l.mixer.dsa.kv_a, x));
-    var kept = try forward.dsaRows(r, h, h.rows, x, latent, &l.mixer.dsa);
-    kept.deinit();
+    const each = @divExact(mlx.getShape(ids)[1], @as(c_int, @intCast(hs.len)));
+    for (hs, 0..) |*h, i| {
+        const from = each * @as(c_int, @intCast(i));
+        var kept = try forward.dsaRows(r, h, try g.sliceAxis(x, 1, from, from + each), try g.sliceAxis(latent, 1, from, from + each), &l.mixer.dsa);
+        kept.deinit();
+    }
 }
 
-/// Adds the pairs a call of the trunk completed: `ids` `[1, S]` from position `at` on and the trunk's output `[1, S, H]`
-/// for them.
-pub fn remember(r: *const Rank, sl: Slots, at: u32, ids: Array, output: Array) !void {
+/// Adds the pairs a call of the trunk completed: `ids` `[1, S]`, the next rows of each slot in turn, and the trunk's
+/// output `[1, S, H]` for them.
+pub fn remember(r: *const Rank, sl: Slots, ids: Array, output: Array) !void {
     var g = Graph.init(std.heap.c_allocator, r.s());
     defer g.deinit();
-    const n = mlx.getShape(ids)[1];
-    var h = History.at(r.trunk.c, sl, at);
-    const earlier = try g.sliceAxis(output, 1, 0, n - 1);
-    if (at > 0)
-        try read(r, &g, &h, ids, if (n == 1) try h.last() else try g.concat(&.{ try h.last(), earlier }, 1))
-    else if (n > 1)
-        try read(r, &g, &h, try g.sliceAxis(ids, 1, 1, n), earlier);
-    try h.setLast(output, r.s());
-    if (h.rows > 0) try h.submit();
+    const rows = mlx.getShape(ids)[1];
+    const each = @divExact(rows, @as(c_int, @intCast(sl.len())));
+    var all: [ranks.few_rows]History = undefined;
+    const hs = all[0..sl.len()];
+    var before: [2 * ranks.few_rows]Array = undefined;
+    var n: usize = 0;
+    for (hs, 0..) |*h, i| {
+        h.* = .at(r.trunk.c, .{ .ops = sl.ops, .caches = sl.caches[i..][0..1], .positions = sl.positions[i..][0..1] }, sl.positions[i]);
+        const from = each * @as(c_int, @intCast(i));
+        if (sl.positions[i] > 0) {
+            before[n] = try h.last();
+            n += 1;
+        }
+        if (each > 1) {
+            before[n] = try g.sliceAxis(output, 1, from, from + each - 1);
+            n += 1;
+        }
+    }
+    // A prompt's first token completes no pair.
+    if (n > 0) try read(r, &g, hs, try g.sliceAxis(ids, 1, @intFromBool(sl.positions[0] == 0), rows), try g.concat(before[0..n], 1));
+    for (hs, 1..) |h, i| try h.setLast(try g.sliceAxis(output, 1, 0, each * @as(c_int, @intCast(i))), g.s);
+    try History.submit(hs);
 }
 
 /// The layer's outputs `[1, S, H]` for the pairs of `ids` `[1, S]` and `before` `[1, S, H]`, whose attention rows join
@@ -160,7 +189,7 @@ pub fn next(r: *const Rank, g: *Graph, h: *History, ids: Array, before: Array) !
     const m = r.trunk;
     const d = &r.draft.?;
     const x = try paired(r, g, ids, before);
-    const part = try g.adopt(try forward.dsaAttn(r, h, h.rows, try g.adopt(try m.rmsNorm(x, d.layer.input_norm)), &d.layer.mixer.dsa));
+    const part = try g.adopt(try forward.dsaAttn(r, h[0..1], try g.adopt(try m.rmsNorm(x, d.layer.input_norm)), &d.layer.mixer.dsa));
     const attended = try g.add(x, try g.adopt(try ranks.join(r, part)));
     const fed = try ranks.feedForward(r, &d.layer, @intCast(m.layers.len), try g.adopt(try m.rmsNorm(attended, d.layer.post_norm)));
     return g.adopt(try m.rmsNorm(try g.add(attended, try g.adopt(fed)), d.norm));

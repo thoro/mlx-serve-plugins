@@ -31,7 +31,16 @@ const Ask = struct {
     temperature: f32 = 0,
 };
 
-const Job = union(enum) { read: A, draft: Ask };
+const Job = union(enum) {
+    read: A,
+    draft: Ask,
+    /// A prompt for a slot of the company.
+    join: struct { usize, A },
+    /// A token for the rank's own slot and each of its company.
+    together: [1 + company]u32,
+};
+
+const company = 2;
 
 /// What one job gave: a call's or a verified block's logits, the law its guesses were drawn from, the round.
 const Said = struct {
@@ -46,10 +55,11 @@ const Said = struct {
     }
 };
 
-/// One rank's model and cache, driven as the host drives a slot.
+/// One rank's model and cache, driven as the host drives a slot, and the caches of the slots beside it.
 const Rank = struct {
     trunk: driver.Trunk,
     cache: driver.Cache,
+    others: [company]driver.Cache,
 
     fn open(dir: []const u8, pd: *const abi.PackDir, d: abi.DistOps, s: mlx.mlx_stream) !Rank {
         var t: driver.Trunk = .{ .table = &root.table, .s = s, .kv_step = false };
@@ -57,11 +67,14 @@ const Rank = struct {
         errdefer t.close(false);
         t.model = try root.loadModel(&.{ .model_dir = .of(dir), .dir = pd, .parsed = &t.parsed }, s, d);
         errdefer t.table.unload(t.model);
-        return .{ .trunk = t, .cache = try .init(testing.allocator, fixture.layers) };
+        var r: Rank = .{ .trunk = t, .cache = try .init(testing.allocator, fixture.layers), .others = undefined };
+        for (&r.others) |*c| c.* = try .init(testing.allocator, fixture.layers);
+        return r;
     }
 
     fn close(r: *Rank) void {
         r.cache.deinit();
+        for (&r.others) |*c| c.deinit();
         r.trunk.close(true);
     }
 
@@ -73,7 +86,36 @@ const Rank = struct {
 
     /// The logits `[1, rows, V]` of `ids` after what the cache holds, evaluated.
     fn step(r: *Rank, ids: A) !A {
-        const y = try r.trunk.forward(&r.cache, ids, .{ .hidden = false });
+        return r.stepOn(&r.cache, ids);
+    }
+
+    fn stepOn(r: *Rank, cache: *driver.Cache, ids: A) !A {
+        const y = try r.trunk.forward(cache, ids, .{ .hidden = false });
+        try mlx.check(mlx.mlx_array_eval(y));
+        return y;
+    }
+
+    /// The logits `[slots, V]` of a token for each slot, evaluated.
+    fn together(r: *Rank, tokens: *const [1 + company]u32) !A {
+        const caches = [_]*driver.Cache{&r.cache} ++ .{ &r.others[0], &r.others[1] };
+        var handles: [caches.len]abi.Handle = undefined;
+        var positions: [caches.len]u32 = undefined;
+        for (caches, &handles, &positions) |c, *h, *p| {
+            h.* = c.slot.handle();
+            p.* = @intCast(c.pos);
+            c.pos += 1;
+        }
+        var out: abi.ForwardOut = .{};
+        if (!root.table.forward(r.trunk.model, &.{
+            .mode = .batched_rows,
+            .rows = 1,
+            .tokens = .of(tokens),
+            .slots = .of(&.{ 0, 1, 2 }),
+            .positions = .of(&positions),
+            .caches = .of(&handles),
+            .cache_ops = &cache_ops.For(cache_ops.Entry).ops,
+        }, &out).isOk()) return error.ForwardFailed;
+        const y: A = .{ .ctx = out.logits.ctx };
         try mlx.check(mlx.mlx_array_eval(y));
         return y;
     }
@@ -82,6 +124,8 @@ const Rank = struct {
         return switch (job) {
             .read => |ids| .{ .logits = try r.step(ids) },
             .draft => |ask| r.draft(ask),
+            .join => |x| .{ .logits = try r.stepOn(&r.others[x[0]], x[1]) },
+            .together => |*tokens| .{ .logits = try r.together(tokens) },
         };
     }
 
@@ -548,7 +592,7 @@ test "glm53_tp: the draft layer has read the same pairs after rounds, plain step
         }
     }.of;
     try read(pair, text[0..40]);
-    const want = try Pairs.of(&pair.ranks[0]);
+    const want = try Pairs.of(&pair.ranks[0].cache);
 
     for (&pair.ranks) |*r| try r.clear();
     try read(pair, text[0..20]);
@@ -562,7 +606,7 @@ test "glm53_tp: the draft layer has read the same pairs after rounds, plain step
     (try pair.do(.{ .draft = .{ .t1 = text[24], .cap = 3, .keep = 0 } })).deinit();
     try read(pair, text[25..26]);
     try read(pair, text[26..40]);
-    for (&pair.ranks) |*r| try (try Pairs.of(r)).expectNear(&want);
+    for (&pair.ranks) |*r| try (try Pairs.of(&r.cache)).expectNear(&want);
 
     // Greedy rounds one after the other, each begun from the guess the last one made.
     for (&pair.ranks) |*r| try r.clear();
@@ -586,15 +630,62 @@ test "glm53_tp: the draft layer has read the same pairs after rounds, plain step
     try mlx.check(mlx.mlx_array_eval(id));
     const guessed: u32 = @intCast((mlx.mlx_array_data_int32(id) orelse return error.NoData)[0]);
     var got: [2]Pairs = undefined;
-    for (&got, &pair.ranks) |*x, *r| x.* = try Pairs.of(r);
+    for (&got, &pair.ranks) |*x, *r| x.* = try Pairs.of(&r.cache);
     // The same guess, made anew.
     const anew = try pair.do(.{ .draft = .{ .t1 = said[at], .cap = 3, .keep = 0 } });
     defer anew.deinit();
     try testing.expectEqual(guessed, anew.round.tokens[1]);
     for (&pair.ranks) |*r| try r.clear();
     try read(pair, said[0..at]);
-    const once = try Pairs.of(&pair.ranks[0]);
+    const once = try Pairs.of(&pair.ranks[0].cache);
     for (&got) |*x| try x.expectNear(&once);
+}
+
+test "glm53_tp: tokens of several slots read together give the words each has alone, and leave what the draft layer reads" {
+    if (skipsHere()) return error.SkipZigTest;
+    var t: Setup = undefined;
+    try t.open();
+    defer t.close();
+    const pair = &t.pair;
+    const a = t.arena.allocator();
+    // The second slot goes from the attention that reads every row to the indexed one beside slots that do not.
+    var prompts: [1 + company]A = undefined;
+    for (&prompts, [_]usize{ 30, 1020, 5 }, [_]usize{ 0, 0, 77 }) |*p, rows, from| p.* = idsOf(try a.alloc(i32, rows), from);
+    defer for (prompts) |p| {
+        _ = mlx.mlx_array_free(p);
+    };
+    const plain = try a.alloc(Plain, prompts.len);
+    for (plain, prompts) |*p, prompt| {
+        for (&pair.ranks) |*r| try r.clear();
+        p.* = try Plain.read(pair, prompt);
+    }
+    for (&pair.ranks) |*r| try r.clear();
+    _ = mlx.mlx_array_free(try pair.step(prompts[0]));
+    for (prompts[1..], 0..) |prompt, i| (try pair.do(.{ .join = .{ i, prompt } })).deinit();
+    const ticks = 20;
+    for (0..ticks) |i| {
+        const said = try pair.do(.{ .together = .{ plain[0].tokens[i], plain[1].tokens[i], plain[2].tokens[i] } });
+        defer said.deinit();
+        const got = try words(said.logits);
+        for (plain, 0..) |*p, slot| try testing.expectEqualSlices(u16, &p.rows[i + 1], got[slot * fixture.vocab ..][0..fixture.vocab]);
+    }
+    // Alone again, the slot drafts from there.
+    const round = (try pair.do(.{ .draft = .{ .t1 = plain[0].tokens[ticks], .cap = 3, .copy = plain[0].tokens[ticks + 1 ..][0..3] } })).round;
+    try testing.expectEqual(3, round.accepted);
+    const own = [2]Pairs{ try .of(&pair.ranks[0].cache), try .of(&pair.ranks[1].cache) };
+    const beside = [2]Pairs{ try .of(&pair.ranks[0].others[1]), try .of(&pair.ranks[1].others[1]) };
+    for ([_]*const [2]Pairs{ &own, &beside }, [_]usize{ 0, 2 }, [_]usize{ ticks + 4, ticks }) |got, slot, said| {
+        const rows = mlx.mlx_array_size(prompts[slot]);
+        const text = try a.alloc(u32, rows + said);
+        for (text[0..rows], (mlx.mlx_array_data_int32(prompts[slot]) orelse return error.NoData)[0..rows]) |*x, id| x.* = @intCast(id);
+        @memcpy(text[rows..], plain[slot].tokens[0..said]);
+        for (&pair.ranks) |*r| try r.clear();
+        const once = call(text);
+        defer _ = mlx.mlx_array_free(once);
+        _ = mlx.mlx_array_free(try pair.step(once));
+        const want: Pairs = try .of(&pair.ranks[0].cache);
+        for (got) |*x| try x.expectNear(&want);
+    }
 }
 
 /// What the draft layer keeps after a call: each pair's latent and index key, and the trunk's last output.
@@ -602,9 +693,9 @@ const Pairs = struct {
     count: usize,
     rows: [3][59 * 128]u16,
 
-    fn of(r: *const Rank) !Pairs {
-        const e = r.cache.entries;
-        var o: Pairs = .{ .count = r.cache.pos - 1, .rows = undefined };
+    fn of(cache: *const driver.Cache) !Pairs {
+        const e = cache.entries;
+        var o: Pairs = .{ .count = cache.pos - 1, .rows = undefined };
         for ([_]A{ e[3].conv_state, e[3].ssm_state, e[7].conv_state }, &o.rows, o.widths()) |x, *rows, n| {
             try mlx.check(mlx.mlx_array_eval(x));
             @memcpy(rows[0..n], (mlx.mlx_array_data_bfloat16(x) orelse return error.NoData)[0..n]);

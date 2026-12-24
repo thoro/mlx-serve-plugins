@@ -209,7 +209,7 @@ fn readAhead(r: *const Rank, g: *Graph, li: u32, part: Array, full: Array) !Arra
     const w = r.trunk.layers[li + 1].mixer.kda.qkv.w;
     const n = prefetch.groups(mlx.mlx_array_size(w) * 2);
     if (n == 0) return full;
-    return g.adopt(try glm5.withDependency(full, try g.adopt(try prefetch.read(g.s, w, part, n))));
+    return g.adopt(try glm5.withDependency(full, &.{try g.adopt(try prefetch.read(g.s, w, part, n))}));
 }
 
 /// The rows a head reads for the last one's logits: enough that they are the words it has among every row's.

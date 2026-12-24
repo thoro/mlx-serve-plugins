@@ -20,6 +20,7 @@ const pack = @import("src/load.zig");
 const trunk = @import("src/trunk.zig");
 const Rank = @import("src/rank.zig").Rank;
 const logitsOf = @import("src/rank.zig").logits;
+const few_rows = @import("src/rank.zig").few_rows;
 const fixture = @import("src/fixture.zig");
 pub const config = @import("config.zig");
 
@@ -126,15 +127,17 @@ fn unload(mp: *anyopaque) callconv(.c) void {
     m.free();
 }
 
-/// One slot's rows, the same on both ranks: the host hands each rank the same ids, position and logits mode.
+/// One slot's rows or a token for each of several, the same on both ranks: the host hands each rank the same ids,
+/// positions and logits mode.
 fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) Verdict {
     const m: *Model = @ptrCast(@alignCast(mp));
-    if (f.mode != .prefill and f.mode != .decode) return Verdict.refuse(.unsupported, "glm53_tp: prompt and decode rows only");
-    if (f.caches.len != 1 or f.positions.len != 1 or f.rows == 0) return Verdict.refuse(.unsupported, "glm53_tp: one slot's rows at a time");
+    if (f.mode == .verify) return Verdict.refuse(.unsupported, "glm53_tp: prompt and decode rows only");
+    if (f.caches.len == 0 or f.positions.len != f.caches.len or f.rows == 0) return Verdict.refuse(.unsupported, "glm53_tp: a forward without its slots' rows");
+    if (f.caches.len > 1 and f.rows > 1) return Verdict.refuse(.unsupported, "glm53_tp: several rows for one slot only");
     if (f.media.ctx != null or f.embeds.ctx != null or f.capture_layers.len > 0) return Verdict.refuse(.unsupported, "glm53_tp: text rows only, no layer capture");
     const ops = f.cache_ops orelse return Verdict.refuse(.unsupported, "glm53_tp: a forward without cache_ops");
     drafts.drop(&m.ahead);
-    run(m, ops, f, out) catch |e| return failed("forward", e);
+    (if (f.caches.len > 1) together(m, ops, f, out) else run(m, ops, f, out)) catch |e| return failed("forward", e);
     return .ok;
 }
 
@@ -187,7 +190,7 @@ fn run(m: *Model, ops: *const abi.CacheOps, f: *const abi.Forward, out: *abi.For
         // The draft layer reads every row's output.
         if (try layers.hidden(&m.rank, &st, span, if (m.rank.draft != null) .all_rows else part)) |h| {
             const output = try g.adopt(h);
-            if (m.rank.draft != null) try draft.remember(&m.rank, st.slots, pos[0], span, output);
+            if (m.rank.draft != null) try draft.remember(&m.rank, st.slots, span, output);
             if (part != .none) try hidden.append(gpa, output);
         }
         at = end;
@@ -197,6 +200,31 @@ fn run(m: *Model, ops: *const abi.CacheOps, f: *const abi.Forward, out: *abi.For
     if (f.want_hidden) out.hidden = .{ .ctx = g.escape(all).ctx };
     if (f.logits == .none) return;
     out.logits = .{ .ctx = (try logitsOf(&m.rank, all, f.logits == .last_row)).ctx };
+}
+
+/// A token for each of several slots, `few_rows` slots a launch.
+fn together(m: *Model, ops: *const abi.CacheOps, f: *const abi.Forward, out: *abi.ForwardOut) !void {
+    var g = kit.mlx_ops.Graph.init(gpa, m.rank.trunk.s);
+    defer g.deinit();
+    const slots = f.caches.len;
+    const ids = try g.reshape(try g.adopt(try base.host.tokenIds(f)), &.{ 1, -1 });
+    var hidden: std.ArrayList(A) = .empty;
+    defer hidden.deinit(gpa);
+    var logits: std.ArrayList(A) = .empty;
+    defer logits.deinit(gpa);
+    var at: usize = 0;
+    while (at < slots) {
+        const end = @min(slots, at + few_rows);
+        const st: layers.Step = .{ .slots = .{ .ops = ops, .caches = f.caches.slice()[at..end], .positions = f.positions.slice()[at..end] } };
+        const span = try g.sliceAxis(ids, 1, @intCast(at), @intCast(end));
+        const output = try g.adopt((try layers.hidden(&m.rank, &st, span, .all_rows)).?);
+        if (m.rank.draft != null) try draft.remember(&m.rank, st.slots, span, output);
+        try hidden.append(gpa, output);
+        if (f.logits != .none) try logits.append(gpa, try g.adopt(try logitsOf(&m.rank, output, false)));
+        at = end;
+    }
+    if (f.want_hidden) out.hidden = .{ .ctx = g.escape(try g.concat(hidden.items, 1)).ctx };
+    if (f.logits != .none) out.logits = .{ .ctx = g.escape(try g.concat(logits.items, 0)).ctx };
 }
 
 /// KDA layers keep a recurrent state; every fourth layer caches one latent row `k` and the indexer's key and pool gate

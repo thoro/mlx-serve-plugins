@@ -115,41 +115,48 @@ pub fn serves(c: *const kit.bases.kda_hybrid.config.Config, s: mlx.mlx_stream) !
     return true;
 }
 
-/// The layer's part of a token or a verified block `x` `[1, S, H]` on slot 0's state, a block's rows each with the
-/// state after it filed for a rewind; null before the slot's first row.
+/// The layer's part of the rows `x` `[1, S, H]` on the slots' states: a token of each slot, or one slot's verified block,
+/// whose rows each file the state after them for a rewind; null before a slot's first row.
 pub fn step(r: *const Rank, sl: Slots, li: u32, la: *const trunk.Kda, x: Array) !?Array {
     const m = r.trunk;
-    const conv = sl.state(0, li, .conv);
-    const state = sl.state(0, li, .ssm);
-    if (conv.ctx == null or state.ctx == null) return null;
+    for (0..sl.len()) |i| if (sl.state(i, li, .conv).ctx == null or sl.state(i, li, .ssm).ctx == null) return null;
     var g = Graph.init(std.heap.c_allocator, m.s);
     defer g.deinit();
     const rows = mlx.getShape(x)[1];
     const joined = if (rows > 1) try block.gates(&g, x, la) else null;
     const z, const a, const b = joined orelse .{ try g.adopt(try m.mm(&la.z, x)), try g.adopt(try m.mm(&la.a, x)), try g.adopt(try m.mm(&la.b, x)) };
-    const out = try launch(&g, @intCast(m.c.linear_num_value_heads), .{
-        .qkv = try g.adopt(try ranks.project(r, &la.qkv, x)),
-        .conv_state = conv,
-        .conv_w = la.conv_w,
-        .a1 = a,
-        .z1 = z,
-        .b_in = b,
-        // Undo the loader's transpose views so the kernel reads contiguous rows.
-        .a2 = try g.transpose(la.a2.w, &.{ 1, 0 }),
-        .z2 = try g.transpose(la.z2.w, &.{ 1, 0 }),
-        .A_log = la.a_log_h,
-        .dt_bias = la.dt_f32,
-        .state_in = state,
-        .norm_w = la.norm_w,
-        .lower_bound = try g.scalar(m.c.kda_gate_lower_bound, .float32),
-        .eps = try g.scalar(m.c.rms_norm_eps, .float32),
-    });
-    const y = try g.adopt(try ranks.project(r, &la.out, out[0]));
-    if (rows > 1) {
-        try sl.setState(0, li, .conv_input, out[1]);
-        try sl.setState(0, li, .state_seq, out[2]);
+    const qkv = try g.adopt(try ranks.project(r, &la.qkv, x));
+    // Undo the loader's transpose views so the kernel reads contiguous rows.
+    const a2 = try g.transpose(la.a2.w, &.{ 1, 0 });
+    const z2 = try g.transpose(la.z2.w, &.{ 1, 0 });
+    const each = @divExact(rows, @as(c_int, @intCast(sl.len())));
+    var parts: [block.max_rows]Array = undefined;
+    for (parts[0..sl.len()], 0..) |*part, i| {
+        const from = each * @as(c_int, @intCast(i));
+        const end = from + each;
+        const out = try launch(&g, @intCast(m.c.linear_num_value_heads), .{
+            .qkv = try g.sliceAxis(qkv, 1, from, end),
+            .conv_state = sl.state(i, li, .conv),
+            .conv_w = la.conv_w,
+            .a1 = try g.sliceAxis(a, 1, from, end),
+            .z1 = try g.sliceAxis(z, 1, from, end),
+            .b_in = try g.sliceAxis(b, 1, from, end),
+            .a2 = a2,
+            .z2 = z2,
+            .A_log = la.a_log_h,
+            .dt_bias = la.dt_f32,
+            .state_in = sl.state(i, li, .ssm),
+            .norm_w = la.norm_w,
+            .lower_bound = try g.scalar(m.c.kda_gate_lower_bound, .float32),
+            .eps = try g.scalar(m.c.rms_norm_eps, .float32),
+        });
+        part.* = out[0];
+        if (each > 1) {
+            try sl.setState(i, li, .conv_input, out[1]);
+            try sl.setState(i, li, .state_seq, out[2]);
+        }
+        try sl.setState(i, li, .conv, if (each == 1) out[1] else try g.sliceAxis(out[1], 1, each, each + 3));
+        try sl.setState(i, li, .ssm, if (each == 1) out[2] else try g.sliceAxis(out[2], 0, each - 1, each));
     }
-    try sl.setState(0, li, .conv, if (rows == 1) out[1] else try g.sliceAxis(out[1], 1, rows, rows + 3));
-    try sl.setState(0, li, .ssm, if (rows == 1) out[2] else try g.sliceAxis(out[2], 0, rows - 1, rows));
-    return g.escape(y);
+    return g.escape(try g.adopt(try ranks.project(r, &la.out, try g.concat(parts[0..sl.len()], 1))));
 }

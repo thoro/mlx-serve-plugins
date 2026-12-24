@@ -150,7 +150,16 @@ pub fn drafts(c: *const Config) bool {
 /// part of a prompt's state, KV rows and recurrent states alike, and restores it on both; each rank drafts with its own
 /// half of the draft layer.
 fn facts(c: *const Config, p: *abi.Parsed) void {
-    p.caps = .{ .moe = c.num_experts > 0, .prefix_cache = true, .prompt_last_row = true, .tensor_drafts = drafts(c) };
+    p.caps = .{
+        .batches_decode = true,
+        .tensor_batched = true,
+        // Each slot's rows stay in its own cache.
+        .batch_pads_kv = false,
+        .moe = c.num_experts > 0,
+        .prefix_cache = true,
+        .prompt_last_row = true,
+        .tensor_drafts = drafts(c),
+    };
     if (drafts(c)) p.spec = .{ .native_stages = 1, .native_block = 1 + max_drafts };
     p.shell.model_type = .of(model_type);
     p.shell.state_dtype = .f32;
@@ -196,7 +205,7 @@ test "glm53_tp: the shell names glm5_next_tp, one slot at a time, with a prefix 
     try testing.expect(parseJson(fixture.config_json, &p).isOk());
     defer freeParsed(&p);
     try testing.expectEqualStrings(model_type, p.shell.model_type.slice());
-    try testing.expect(!p.caps.batches_decode and p.caps.prefix_cache and !p.caps.images and !p.caps.verify_truncates);
+    try testing.expect(p.caps.batches_decode and p.caps.tensor_batched and p.caps.prefix_cache and !p.caps.images and !p.caps.verify_truncates);
     try testing.expectEqual(8, p.cache.ssm_state.entries);
     try testing.expect(p.caps.tensor_drafts and p.spec.native_block == 4);
     try testing.expectEqualSlices(u32, &.{1}, p.shell.eos[0..p.shell.eos_count]);

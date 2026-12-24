@@ -658,12 +658,12 @@ fn expandSelectionOps(s: mlx.mlx_stream, sel: mlx.mlx_array, q_start: c_int, p: 
     return sc.out(try sc.concat(parts[0..np], 2));
 }
 
-/// `x` that also evaluates `dep`: a cache row nothing in this forward reads (the indexer below
+/// `x` that also evaluates `deps`: a cache row nothing in this forward reads (the indexer below
 /// its budget) would otherwise stay a lazy chain across tokens until the first read.
-pub fn withDependency(x: mlx.mlx_array, dep: mlx.mlx_array) !mlx.mlx_array {
+pub fn withDependency(x: mlx.mlx_array, deps: []const mlx.mlx_array) !mlx.mlx_array {
     const iv = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{x}, 1);
     defer _ = mlx.mlx_vector_array_free(iv);
-    const dv = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{dep}, 1);
+    const dv = mlx.mlx_vector_array_new_data(deps.ptr, deps.len);
     defer _ = mlx.mlx_vector_array_free(dv);
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
