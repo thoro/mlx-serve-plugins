@@ -1,0 +1,14 @@
+{
+  "name": "hy41_tp",
+  "title": "Hy4.1-flash - text, whole or on two Macs",
+  "kind": "model",
+  "version": "0.1.0",
+  "summary": "The text model of Tencent's Hy4.1-flash (hy_v4_flash), whole or split over two Macs by tensor (--dist tensor): four residual streams, gated latent attention with an index over all tokens or a window, routed experts in a latent space, and Engram's n-gram tables. It has not run on a Mac yet.",
+  "models": [
+    "tencent/Hy4.1-flash in this plugin's own weight layout (README): affine matrices and FP8 Engram rows, whole or cut for one rank; the release's INT4 pack and EXL3 packs are refused by name"
+  ],
+  "requires_mlx_serve": ">=26.12.3",
+  "fixture": "kit",
+  "test_step": "test",
+  "license": "MIT"
+}

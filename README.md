@@ -11,6 +11,7 @@ from a staged plugin kit linked at `.kit/kit`.
 | [dsv41_tp](plugins/dsv41_tp) | model | DeepSeek-V4.1 text and images on two M5 Macs, split by tensor (marked packs only) |
 | [nemochonk_tp](plugins/nemochonk_tp) | model | NemoChonk Nano 95B-A7B and Flash 422B-A24B on two Macs, with the pack's own draft head |
 | [glm53_tp](plugins/glm53_tp) | model | GLM-5.3-Flash FP8 text on two Macs, split by tensor (marked packs only) |
+| [hy41_tp](plugins/hy41_tp) | model | Hy4.1-flash text, whole or on two Macs, split by tensor (not run on a Mac yet) |
 
 ## Two Macs
 
