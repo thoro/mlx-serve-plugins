@@ -16,6 +16,7 @@ const kda = @import("src/glm/kda.zig");
 const kda_tail = @import("src/glm/kda_tail.zig");
 const draft = @import("src/glm/draft.zig");
 const drafts = @import("src/drafts.zig");
+const budget = @import("src/budget.zig");
 const pack = @import("src/load.zig");
 const trunk = @import("src/trunk.zig");
 const Rank = @import("src/rank.zig").Rank;
@@ -301,9 +302,9 @@ fn promptBytes(p: *const abi.Parsed, seq: u64, chunk: u32, _: u8, _: u64) callco
 
 /// A pass fills one prompt launch: the ranks run dry between two passes, and a wider one is cut into launches anyway.
 /// Left to the host, a model of experts gets half of that, whatever `--prefill-chunk` says.
-fn widestPass(p: *const abi.Parsed, budget: u64, context: u64, explicit: u32, ladder: u32) callconv(.c) u32 {
+fn widestPass(p: *const abi.Parsed, room: u64, context: u64, explicit: u32, ladder: u32) callconv(.c) u32 {
     var rows: u32 = if (explicit != 0) @min(explicit, fp8.max_rows) else fp8.max_rows;
-    while (rows > ladder and promptBytes(p, context, rows, 0, 0) > budget) rows /= 2;
+    while (rows > ladder and promptBytes(p, context, rows, 0, 0) > room) rows /= 2;
     return rows;
 }
 
@@ -426,6 +427,7 @@ test {
     _ = @import("src/load.zig");
     _ = @import("src/pair_test.zig");
     _ = @import("src/drafts.zig");
+    _ = budget;
     _ = @import("src/glm/contract.zig");
     _ = @import("src/glm/router.zig");
     _ = @import("src/glm/one_row_contract.zig");
