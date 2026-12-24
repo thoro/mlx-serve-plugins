@@ -10,6 +10,7 @@ const mlx = kit.mlx;
 const Graph = kit.mlx_ops.Graph;
 const trunk = kit.bases.kda_hybrid.trunk;
 const Slots = kit.bases.kda_hybrid.slots.Slots;
+const verify_qmm = kit.blocks.linear.verify_qmm;
 const Config = @import("../../config.zig").Config;
 const ranks = @import("../rank.zig");
 const forward = @import("forward.zig");
@@ -49,6 +50,16 @@ pub const History = struct {
     pub fn last(h: History) !Array {
         const x = h.slots.state(0, h.layers[1], .conv);
         return if (x.ctx == null) error.NoDraftHistory else x;
+    }
+
+    /// The last row of `output` `[1, S, H]` becomes `last`: a copy, a slice would keep every row of the call alive.
+    pub fn setLast(h: History, output: Array, s: mlx.mlx_stream) !void {
+        var g = Graph.init(std.heap.c_allocator, s);
+        defer g.deinit();
+        const n = mlx.getShape(output)[1];
+        const end = try g.adopt(try kit.mlx_array.materializedOwnedCopy(s, try g.sliceAxis(output, 1, n - 1, n)));
+        try h.slots.setState(0, h.layers[1], .conv, end);
+        try kit.mlx_ops.asyncMany(&.{end});
     }
 
     pub const View = struct {
@@ -102,9 +113,9 @@ pub const History = struct {
         return @divTrunc(rows + @divTrunc(rows, 4) + 511, 256) * 256;
     }
 
-    /// Hands the kept rows and the trunk's output to the GPU.
+    /// Hands the kept rows to the GPU.
     fn submit(h: *const History) !void {
-        try kit.mlx_ops.asyncMany(&.{ h.slots.state(0, h.layers[0], .conv), h.slots.state(0, h.layers[0], .ssm), try h.last() });
+        try kit.mlx_ops.asyncMany(&.{ h.slots.state(0, h.layers[0], .conv), h.slots.state(0, h.layers[0], .ssm) });
     }
 };
 
@@ -112,52 +123,55 @@ pub const History = struct {
 fn paired(r: *const Rank, g: *Graph, ids: Array, before: Array) !Array {
     const m = r.trunk;
     const d = &r.draft.?;
+    m.serial_rows = mlx.getShape(ids)[1] <= ranks.few_rows;
     const token = try g.adopt(try m.rmsNorm(try g.adopt(try m.embedding(ids)), d.enorm));
     const output = try g.adopt(try m.rmsNorm(before, d.hnorm));
-    return g.adopt(try m.mm(&d.eh_proj, try g.concat(&.{ token, output }, 2)));
+    return g.adopt(try ranks.project(r, &d.eh_proj, try g.concat(&.{ token, output }, 2)));
+}
+
+/// Adds the pairs of `ids` `[1, S]`, each beside the output `[1, S, H]` one position before it, to `h`.
+pub fn read(r: *const Rank, g: *Graph, h: *History, ids: Array, before: Array) !void {
+    const l = &r.draft.?.layer;
+    const x = try g.adopt(try r.trunk.rmsNorm(try paired(r, g, ids, before), l.input_norm));
+    const latent = try g.adopt(try ranks.project(r, &l.mixer.dsa.kv_a, x));
+    var kept = try forward.dsaRows(r, h, h.rows, x, latent, &l.mixer.dsa);
+    kept.deinit();
 }
 
 /// Adds the pairs a call of the trunk completed: `ids` `[1, S]` from position `at` on and the trunk's output `[1, S, H]`
 /// for them.
 pub fn remember(r: *const Rank, sl: Slots, at: u32, ids: Array, output: Array) !void {
-    const m = r.trunk;
-    const d = &r.draft.?;
-    var g = Graph.init(std.heap.c_allocator, m.s);
+    var g = Graph.init(std.heap.c_allocator, r.s());
     defer g.deinit();
-    // A guess may round otherwise than the row alone does.
-    m.serial_rows = false;
     const n = mlx.getShape(ids)[1];
-    var h = History.at(m.c, sl, at);
-    if (at > 0 or n > 1) {
-        const earlier = try g.sliceAxis(output, 1, 0, n - 1);
-        const x = if (at == 0)
-            try paired(r, &g, try g.sliceAxis(ids, 1, 1, n), earlier)
-        else
-            try paired(r, &g, ids, if (n == 1) try h.last() else try g.concat(&.{ try h.last(), earlier }, 1));
-        const normed = try g.adopt(try m.rmsNorm(x, d.layer.input_norm));
-        const latent = try g.adopt(try ranks.project(r, &d.layer.mixer.dsa.kv_a, normed));
-        var kept = try forward.dsaRows(r, &h, h.rows, normed, latent, &d.layer.mixer.dsa);
-        kept.deinit();
-    }
-    // A copy: a slice would keep every row of the call alive.
-    const end = try g.adopt(try kit.mlx_array.materializedOwnedCopy(g.s, try g.sliceAxis(output, 1, n - 1, n)));
-    try sl.setState(0, h.layers[1], .conv, end);
-    if (h.rows > 0) try h.submit() else try kit.mlx_ops.asyncMany(&.{end});
+    var h = History.at(r.trunk.c, sl, at);
+    const earlier = try g.sliceAxis(output, 1, 0, n - 1);
+    if (at > 0)
+        try read(r, &g, &h, ids, if (n == 1) try h.last() else try g.concat(&.{ try h.last(), earlier }, 1))
+    else if (n > 1)
+        try read(r, &g, &h, try g.sliceAxis(ids, 1, 1, n), earlier);
+    try h.setLast(output, r.s());
+    if (h.rows > 0) try h.submit();
 }
 
-/// The layer's output `[1, 1, H]` for the pair of token `id` `[1, 1]` and `before`, whose attention rows join `h`.
-pub fn next(r: *const Rank, g: *Graph, h: *History, id: Array, before: Array) !Array {
+/// The layer's outputs `[1, S, H]` for the pairs of `ids` `[1, S]` and `before` `[1, S, H]`, whose attention rows join
+/// `h`.
+pub fn next(r: *const Rank, g: *Graph, h: *History, ids: Array, before: Array) !Array {
     const m = r.trunk;
     const d = &r.draft.?;
-    const x = try paired(r, g, id, before);
+    const x = try paired(r, g, ids, before);
     const part = try g.adopt(try forward.dsaAttn(r, h, h.rows, try g.adopt(try m.rmsNorm(x, d.layer.input_norm)), &d.layer.mixer.dsa));
     const attended = try g.add(x, try g.adopt(try ranks.join(r, part)));
     const fed = try ranks.feedForward(r, &d.layer, @intCast(m.layers.len), try g.adopt(try m.rmsNorm(attended, d.layer.post_norm)));
     return g.adopt(try m.rmsNorm(try g.add(attended, try g.adopt(fed)), d.norm));
 }
 
-/// The layer's logits `[1, V]` for its output `[1, 1, H]`.
+/// The layer's logits `[S, V]` for its outputs `[1, S, H]`.
 pub fn logits(r: *const Rank, g: *Graph, output: Array) !Array {
     const w = r.draft.?.head;
-    return ranks.vocabulary(r, g, try g.qmm(output, w[0], w[1], w[2], Draft.group, Draft.bits));
+    const part = if (try verify_qmm.verifyQmm(g.s, output, w[0], w[1], w[2], Draft.bits, Draft.group)) |y|
+        try g.adopt(y)
+    else
+        try g.qmm(output, w[0], w[1], w[2], Draft.group, Draft.bits);
+    return ranks.vocabulary(r, g, part);
 }

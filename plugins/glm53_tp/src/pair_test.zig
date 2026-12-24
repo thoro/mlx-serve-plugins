@@ -476,7 +476,7 @@ test "glm53_tp: draft rounds of every width commit the tokens and leave the word
         _ = mlx.mlx_array_free(try pair.step(prompt));
         // How many ids the host copied and how many of them are right; none copied: the layer guesses.
         var at: usize = 0;
-        for ([_][2]usize{ .{ 3, 3 }, .{ 0, 0 }, .{ 15, 9 }, .{ 1, 0 }, .{ 7, 7 }, .{ 0, 0 }, .{ 2, 1 } }) |round| {
+        for ([_][2]usize{ .{ 3, 3 }, .{ 0, 0 }, .{ 15, 9 }, .{ 1, 0 }, .{ 7, 7 }, .{ 0, 0 }, .{ 2, 1 } }, 0..) |round, i_round| {
             var copy: [15]u32 = undefined;
             for (copy[0..round[0]], 0..) |*id, i| id.* = if (i < round[1]) plain.tokens[at + 1 + i] else (plain.tokens[at + 1 + i] + 1) % fixture.vocab;
             const said = try pair.do(.{ .draft = .{ .t1 = plain.tokens[at], .cap = if (round[0] > 0) @intCast(round[0]) else 3, .copy = copy[0..round[0]] } });
@@ -484,7 +484,8 @@ test "glm53_tp: draft rounds of every width commit the tokens and leave the word
             try testing.expectEqualSlices(u32, plain.tokens[at..][0..said.round.n], said.round.tokens[0..said.round.n]);
             at += said.round.n;
             try testing.expectEqual(plain.tokens[at], said.round.next_token);
-            // The host's next step may be a plain one.
+            // The host's next step may be a round or a plain one.
+            if (i_round % 2 == 0) continue;
             const one = call(plain.tokens[at .. at + 1]);
             defer _ = mlx.mlx_array_free(one);
             const y = try pair.step(one);
@@ -546,23 +547,8 @@ test "glm53_tp: the draft layer has read the same pairs after rounds, plain step
             _ = mlx.mlx_array_free(try p.step(x));
         }
     }.of;
-    // The rows kept for the layer at the end of `text[0..40]`: 39 pairs' latents and index keys, and the last output.
-    const Read = struct {
-        rows: [3][39 * 128]u16,
-        const widths = [3]usize{ 39 * 128, 39 * 128, fixture.hidden };
-
-        fn of(r: *const Rank) !@This() {
-            const e = r.cache.entries;
-            var o: @This() = undefined;
-            for ([_]A{ e[3].conv_state, e[3].ssm_state, e[7].conv_state }, &o.rows, widths) |x, *rows, n| {
-                try mlx.check(mlx.mlx_array_eval(x));
-                @memcpy(rows[0..n], (mlx.mlx_array_data_bfloat16(x) orelse return error.NoData)[0..n]);
-            }
-            return o;
-        }
-    };
     try read(pair, text[0..40]);
-    const want = try Read.of(&pair.ranks[0]);
+    const want = try Pairs.of(&pair.ranks[0]);
 
     for (&pair.ranks) |*r| try r.clear();
     try read(pair, text[0..20]);
@@ -576,9 +562,63 @@ test "glm53_tp: the draft layer has read the same pairs after rounds, plain step
     (try pair.do(.{ .draft = .{ .t1 = text[24], .cap = 3, .keep = 0 } })).deinit();
     try read(pair, text[25..26]);
     try read(pair, text[26..40]);
-    for (&pair.ranks) |*r| {
-        const got = try Read.of(r);
-        for (&got.rows, &want.rows, Read.widths) |*xs, *ys, n| {
+    for (&pair.ranks) |*r| try (try Pairs.of(r)).expectNear(&want);
+
+    // Greedy rounds one after the other, each begun from the guess the last one made.
+    for (&pair.ranks) |*r| try r.clear();
+    const prompt = call(text[0..20]);
+    defer _ = mlx.mlx_array_free(prompt);
+    const plain = try Plain.read(pair, prompt);
+    var said: [60]u32 = text[0..20].* ++ plain.tokens[0..40].*;
+    for (&pair.ranks) |*r| try r.clear();
+    try read(pair, said[0..20]);
+    const model: *root.Model = @ptrCast(@alignCast(pair.ranks[0].trunk.model));
+    var at: usize = 20;
+    for ([_]usize{ 5, 0, 9, 0, 1 }, 0..) |right, i| {
+        try testing.expectEqual(i > 0, model.ahead != null);
+        if (model.ahead) |a| try testing.expect(a.at == at and a.token == said[at]);
+        // One copied id past the right ones is wrong.
+        var copy: [10]u32 = said[at + 1 ..][0..10].*;
+        copy[right] = (copy[right] + 1) % fixture.vocab;
+        at += (try pair.do(.{ .draft = .{ .t1 = said[at], .cap = @intCast(if (right > 0) right + 1 else 3), .copy = copy[0..if (right > 0) right + 1 else 0] } })).round.n;
+    }
+    const id = model.ahead.?.id;
+    try mlx.check(mlx.mlx_array_eval(id));
+    const guessed: u32 = @intCast((mlx.mlx_array_data_int32(id) orelse return error.NoData)[0]);
+    var got: [2]Pairs = undefined;
+    for (&got, &pair.ranks) |*x, *r| x.* = try Pairs.of(r);
+    // The same guess, made anew.
+    const anew = try pair.do(.{ .draft = .{ .t1 = said[at], .cap = 3, .keep = 0 } });
+    defer anew.deinit();
+    try testing.expectEqual(guessed, anew.round.tokens[1]);
+    for (&pair.ranks) |*r| try r.clear();
+    try read(pair, said[0..at]);
+    const once = try Pairs.of(&pair.ranks[0]);
+    for (&got) |*x| try x.expectNear(&once);
+}
+
+/// What the draft layer keeps after a call: each pair's latent and index key, and the trunk's last output.
+const Pairs = struct {
+    count: usize,
+    rows: [3][59 * 128]u16,
+
+    fn of(r: *const Rank) !Pairs {
+        const e = r.cache.entries;
+        var o: Pairs = .{ .count = r.cache.pos - 1, .rows = undefined };
+        for ([_]A{ e[3].conv_state, e[3].ssm_state, e[7].conv_state }, &o.rows, o.widths()) |x, *rows, n| {
+            try mlx.check(mlx.mlx_array_eval(x));
+            @memcpy(rows[0..n], (mlx.mlx_array_data_bfloat16(x) orelse return error.NoData)[0..n]);
+        }
+        return o;
+    }
+
+    fn widths(o: *const Pairs) [3]usize {
+        return .{ o.count * 128, o.count * 128, fixture.hidden };
+    }
+
+    fn expectNear(got: *const Pairs, want: *const Pairs) !void {
+        try testing.expectEqual(want.count, got.count);
+        for (&got.rows, &want.rows, want.widths()) |*xs, *ys, n| {
             var at: usize = 0;
             while (at < n) : (at += 128) {
                 var off: f64 = 0;
@@ -592,4 +632,4 @@ test "glm53_tp: the draft layer has read the same pairs after rounds, plain step
             }
         }
     }
-}
+};

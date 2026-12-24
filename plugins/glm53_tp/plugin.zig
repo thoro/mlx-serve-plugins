@@ -58,9 +58,12 @@ pub const Model = struct {
     routers: []A,
     /// A sampled request's block between its two halves.
     open: ?drafts.Open = null,
+    /// The guess after the last call, where that was a greedy round.
+    ahead: ?drafts.Ahead = null,
 
     fn free(m: *Model) void {
         if (m.open) |o| o.deinit();
+        drafts.drop(&m.ahead);
         gpa.free(m.routers);
         gpa.destroy(m);
     }
@@ -98,6 +101,7 @@ pub fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream, d: abi.DistOps) !*M
     const m = try gpa.create(Model);
     m.routers = &.{};
     m.open = null;
+    m.ahead = null;
     errdefer m.free();
     m.cfg = pack.rankConfig(whole, sh.size);
     const guesses = config.drafts(whole);
@@ -129,6 +133,7 @@ fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv
     if (f.caches.len != 1 or f.positions.len != 1 or f.rows == 0) return Verdict.refuse(.unsupported, "glm53_tp: one slot's rows at a time");
     if (f.media.ctx != null or f.embeds.ctx != null or f.capture_layers.len > 0) return Verdict.refuse(.unsupported, "glm53_tp: text rows only, no layer capture");
     const ops = f.cache_ops orelse return Verdict.refuse(.unsupported, "glm53_tp: a forward without cache_ops");
+    drafts.drop(&m.ahead);
     run(m, ops, f, out) catch |e| return failed("forward", e);
     return .ok;
 }
@@ -136,7 +141,7 @@ fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv
 /// A greedy round: guess, read, keep what the trunk agrees with.
 fn draftRound(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) Verdict {
     const m: *Model = @ptrCast(@alignCast(mp));
-    out.round = drafts.step(&m.rank, f) catch |e| return failed("draft round", e);
+    out.round = drafts.step(&m.rank, &m.ahead, f) catch |e| return failed("draft round", e);
     return .ok;
 }
 
@@ -145,6 +150,7 @@ fn draftVerify(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
     // Its request is gone: the slot it was read into must not be touched.
     if (m.open) |o| o.deinit();
     m.open = null;
+    drafts.drop(&m.ahead);
     m.open = drafts.verify(&m.rank, f, out) catch |e| return failed("draft round", e);
     return .ok;
 }
