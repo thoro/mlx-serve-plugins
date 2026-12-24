@@ -597,7 +597,6 @@ pub fn randomArray(sc: *Scope, r: std.Random, shape: []const c_int, dtype: mlx.m
     return if (dtype == .float32) a else sc.astype(a, dtype);
 }
 
-
 /// Routed rows' counts by path through `expertSum` at `rows` tokens of 10 picks over 16 experts, 256 wide.
 fn countPaths(s: mlx.mlx_stream, rows: c_int, affine: bool) !kernels.ExpertPaths {
     var sc = Scope.init(std.testing.allocator, s);

@@ -19,10 +19,10 @@ pub fn rankBytes(p: *const abi.Parsed, dir: abi.Str, rank: u32, size: u32, out: 
     return .ok;
 }
 
-/// `WeightHooks.resident_bytes` of one device: the pack's own bytes and what the load adds to them.
-pub fn residentBytes(p: *const abi.Parsed, dir: abi.Str, _: abi.Str, shards: u64, out: *u64) callconv(.c) abi.Verdict {
+/// `WeightHooks.resident_bytes` of one device.
+pub fn residentBytes(p: *const abi.Parsed, dir: abi.Str, _: abi.Str, _: u64, out: *u64) callconv(.c) abi.Verdict {
     const held = estimate(p, dir.slice(), 0, 1) catch |e| return .named(.failed, @errorName(e));
-    out.* = shards +| held.copies;
+    out.* = held.weights +| held.copies;
     return .ok;
 }
 
@@ -204,15 +204,16 @@ fn estimate(p: *const abi.Parsed, path: Bytes, rank: u32, size: u64) !Held {
         const width = try h.widthAfterLoad(c, name, t.width);
         const bytes = try std.math.mul(u64, t.count, width);
         const head = has(name, "mtp");
-        if (t.dense and width == t.width and !table(name) and !has(name, ".experts.")) {
+        const output = if (tied) table(name) else starts(name, "output.") or has(name, "lm_head.");
+        // `Packer` leaves the indexers as stored, `quantizeDense` also the output layer and the drafts' head.
+        if (t.dense and width == t.width and !table(name) and !has(name, ".experts.") and !has(name, ".indexer.")) {
             const mine = if (cut) t.count / size else t.count;
             if (bits != 0) out.copies +|= packed_row.bytesAtMost(mine, bits);
             // `Linear.int8`: a byte a value, up to 64 rows of padding and a scale a row.
-            if (l.int8 != .off and !head) out.copies +|= mine +| 64 *| t.dims[1] +| 4 *| (t.dims[0] +| 64);
+            if (l.int8 != .off and !head and !output) out.copies +|= mine +| 64 *| t.dims[1] +| 4 *| (t.dims[0] +| 64);
         }
         // `MoeWeights.gate_rows`: the trunk's routers also keep the weight as stored.
         if (l.router != .stock and t.dense and ends(name, ".gate.weight") and !head) out.weights +|= t.count * t.width;
-        const output = if (tied) table(name) else starts(name, "output.") or has(name, "lm_head.");
         if (c.mtp != null and output and t.dense) out.copies +|= draft.coarseBytes(t.dims[0] / size, t.dims[1]);
         if (!cut) out.weights +|= bytes;
         if (cut or (output and tied and size > 1)) {

@@ -161,6 +161,8 @@ pub fn loadTestRank(pack: *const Loaded, ops: *const abi.DistOps) !*plugin.Model
     const m = try plugin.loadModel(&loadCtx(pack, &res.source(), ops));
     errdefer plugin.table.unload(m);
     try expectRankBytes(&pack.parsed, pack.staged.path, ops, m);
+    // Some of the stand-in groups run one rank after the other and count a step's collectives.
+    m.agreed = true;
     return m;
 }
 
@@ -1042,6 +1044,60 @@ test "nemochonk tensor: ranks started with different switches are told apart on 
     }
 }
 
+test "nemochonk tensor: a rank loads without the others, and its first forward compares the switches once" {
+    var arena = std.heap.ArenaAllocator.init(testing.allocator);
+    defer arena.deinit();
+    var pack = try open(arena.allocator(), .{});
+    defer pack.close();
+    // A second rank that answers a gather with this one's words, the first of them off by `off`.
+    const Other = struct {
+        off: i32,
+        asked: u32 = 0,
+
+        fn gather(ctx: ?*anyopaque, x: abi.Array, out: *abi.Array) callconv(.c) abi.Verdict {
+            const self: *@This() = @ptrCast(@alignCast(ctx.?));
+            self.asked += 1;
+            const mine: Array = .{ .ctx = x.ctx };
+            const n = mlx.mlx_array_size(mine);
+            var both: [32]i32 = undefined;
+            if (2 * n > both.len or mlx.mlx_array_eval(mine) != 0) return .refuse(.failed, "words");
+            const words = (mlx.mlx_array_data_int32(mine) orelse return .refuse(.failed, "words"))[0..n];
+            @memcpy(both[0..n], words);
+            @memcpy(both[n..][0..n], words);
+            both[n] +%= self.off;
+            out.* = .{ .ctx = mlx.mlx_array_new_data(&both, &.{ 2, @intCast(n) }, 2, .int32).ctx };
+            return .ok;
+        }
+        fn sum(_: ?*anyopaque, x: abi.Array, out: *abi.Array) callconv(.c) abi.Verdict {
+            var o = mlx.mlx_array_new();
+            if (mlx.mlx_array_set(&o, .{ .ctx = x.ctx }) != 0) return .refuse(.failed, "copy");
+            out.* = .{ .ctx = o.ctx };
+            return .ok;
+        }
+    };
+    for ([_]i32{ 0, 1 }) |off| {
+        var res = try resident(&pack);
+        defer res.deinit();
+        var other: Other = .{ .off = off };
+        var ops: abi.DistOps = .{ .ctx = &other, .rank = 0, .world_size = 2, .all_sum = &Other.sum, .all_gather = &Other.gather };
+        const m = try plugin.loadModel(&loadCtx(&pack, &res.source(), &ops));
+        defer plugin.table.unload(m);
+        try testing.expectEqual(0, other.asked);
+        var st: Step = .{ .model = m, .state = try cache.TestCache.init(testing.allocator, m.cfg.num_blocks) };
+        defer st.state.deinit();
+        defer st.clear();
+        if (off != 0) {
+            try testing.expectError(error.ForwardFailed, st.forward(&.{ 3, 5 }, 0, .none, true));
+            try testing.expect(!m.agreed);
+            continue;
+        }
+        try st.forward(&.{ 3, 5 }, 0, .none, true);
+        st.clear();
+        try st.forward(&.{7}, 2, .none, true);
+        try testing.expectEqual(1, other.asked);
+    }
+}
+
 test "nemochonk tensor: rank zero alone loads the image tower, and image rows give every rank one device's output" {
     var arena = std.heap.ArenaAllocator.init(testing.allocator);
     defer arena.deinit();
@@ -1090,6 +1146,7 @@ test "nemochonk tensor: rank zero alone loads the image tower, and image rows gi
         }
         const m = try plugin.loadModel(&loadCtx(&pack, &res.source(), &ops));
         errdefer plugin.table.unload(m);
+        m.agreed = true;
         try testing.expectEqual(r == 0, m.vision != null);
         st.* = .{ .model = m, .state = try cache.TestCache.init(testing.allocator, m.cfg.num_blocks), .media = rows };
         ready += 1;
@@ -1119,15 +1176,16 @@ test "nemochonk levers: the memory bill covers the extra copies on one device an
     var plain = try open(arena.allocator(), opts);
     defer plain.close();
     var billed: u64 = 0;
-    try testing.expect(bill(&plain.parsed, .of(plain.staged.path), .of(""), 1000, &billed).isOk());
-    try testing.expectEqual(1000, billed);
+    try testing.expect(bill(&plain.parsed, .of(plain.staged.path), .of(""), 0, &billed).isOk());
+    try testing.expectEqual(try heldBytes(@ptrCast(@alignCast(plain.model))), billed);
 
     active.pack = .bf12;
     var pack = try open(arena.allocator(), opts);
     defer pack.close();
-    const copies = try heldBytes(@ptrCast(@alignCast(pack.model))) - try heldBytes(@ptrCast(@alignCast(plain.model)));
-    try testing.expect(bill(&pack.parsed, .of(pack.staged.path), .of(""), 1000, &billed).isOk());
-    try testing.expect(copies > 0 and 1000 + copies <= billed);
+    const held = try heldBytes(@ptrCast(@alignCast(pack.model)));
+    try testing.expect(held > billed);
+    try testing.expect(bill(&pack.parsed, .of(pack.staged.path), .of(""), 0, &billed).isOk());
+    try testing.expect(held <= billed);
     // Without packed copies a rank's bill is exact, so the router's BF16 weight has to be in it.
     for ([_]levers.Levers{ .{}, levers.stock.with(.{ .pack = .bf12 }), levers.stock.with(.{ .router = .fused }), levers.stock.with(.{ .int8 = .dense }), levers.stock.with(.{ .pack = .int8 }) }) |arm| {
         active.* = arm;

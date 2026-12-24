@@ -166,6 +166,12 @@ pub const Config = struct {
         }
         return elems * 2;
     }
+
+    /// The draft head's keys and values of a token, with the half more its buffers may grow by.
+    pub fn headPerTokenBytes(c: *const Config) u64 {
+        const mc = c.mtp orelse return 0;
+        return @as(u64, c.num_key_value_heads) * (2 * @as(u64, c.head_dim) + mc.dsa_index_head_dim) * 2 * 3 / 2;
+    }
 };
 
 const gpa = std.heap.c_allocator;
@@ -824,6 +830,7 @@ pub fn bill(p: *const abi.Parsed, _: *const abi.Shape, out: *abi.Bill) callconv(
     const c = of(p);
     out.* = .{
         .kv_per_token = c.kvPerTokenBytes(),
+        .state_per_token = c.headPerTokenBytes(),
         .ssm_checkpoint = c.ssmCheckpointBytes(),
         .prefill_bytes = &prefillBytes,
     };
@@ -841,7 +848,7 @@ pub fn prefillAt(c: *const Config, seq: u64, chunk: u64) u64 {
     const layer = @max(gdp, attention, dense, if (c.num_experts == 0) 0 else experts + dense) * 2;
     const held = 2 * @as(u64, c.num_residual_streams) * h * 2 + @as(u64, c.dsa_topk) * 4;
     const scores: u64 = if (c.dsaLayerCount() == 0) 0 else 2 * 4 * seq;
-    const state = seq * c.kvPerTokenBytes() + c.ssmCheckpointBytes();
+    const state = seq * (c.kvPerTokenBytes() + c.headPerTokenBytes()) + c.ssmCheckpointBytes();
     return (state + t * (held + scores + 2 * layer) + PREFILL_RUNTIME_FLOOR_BYTES) * 5 / 4;
 }
 

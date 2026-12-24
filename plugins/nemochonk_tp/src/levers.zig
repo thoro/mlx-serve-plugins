@@ -97,11 +97,20 @@ pub const Levers = struct {
         return self.split and rows > 32;
     }
 
-    /// What every rank must have alike: the plugin's version and the switches a user sets.
+    /// What every rank must have alike: the plugin's build and the switches a user sets.
     pub fn words(self: Levers) [5]i32 {
-        const version = comptime std.hash.Crc32.hash(@embedFile("../build.zig.zon"));
-        return .{ @bitCast(@as(u32, version)), @backingInt(self.pack), @backingInt(self.int8), self.vote.best, self.vote.alone };
+        var build = std.hash.Crc32.init();
+        for (step_files) |text| build.update(text);
+        return .{ @bitCast(build.final()), @backingInt(self.pack), @backingInt(self.int8), self.vote.best, self.vote.alone };
     }
+};
+
+/// The files that decide what a step sends: ranks with others would wait for each other forever.
+const step_files = [_][]const u8{
+    @embedFile("../build.zig.zon"), @embedFile("../plugin.zig"),   @embedFile("../config.zig"), @embedFile("draft.zig"),
+    @embedFile("tp.zig"),           @embedFile("moe.zig"),         @embedFile("dsa.zig"),       @embedFile("gdp.zig"),
+    @embedFile("mtp.zig"),          @embedFile("halves.zig"),      @embedFile("weights.zig"),   @embedFile("levers.zig"),
+    @embedFile("head_cache.zig"),   @embedFile("decode_rows.zig"),
 };
 
 /// Every speedup off: the reference a test compares with.

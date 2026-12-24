@@ -84,6 +84,15 @@ pub const Model = struct {
     mtp: ?mtp.MtpHead = null,
     /// The head's side of every request; null without a head.
     drafter: ?*draft.Drafter = null,
+    /// Whether the other ranks were found to run with this one's switches.
+    agreed: bool = false,
+
+    /// Every rank's build and switches, compared once. Not at load: a rank may load again, or fail to, without the others.
+    fn agree(self: *Model) Verdict {
+        if (self.agreed or !self.rank.active()) return .ok;
+        self.agreed = self.rank.sameSwitches(self.s, levers.active) catch |e| return .named(.failed, @errorName(e));
+        return if (self.agreed) .ok else .refuse(.failed, "nemochonk_tp: every Mac needs the same build of this plugin, NEMOCHONK_TP_FAST and NEMOCHONK_TP_EXPERT_VOTE");
+    }
 
     pub fn deinit(self: *Model) void {
         if (self.drafter) |d| d.destroy();
@@ -95,17 +104,6 @@ pub const Model = struct {
 };
 
 fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
-    // Before a weight is read: a rank that refused alone would leave the others waiting.
-    const same = if (Rank.fromLoadCtx(ctx)) |rank| rank.sameSwitches(.{ .ctx = ctx.stream.ctx }, levers.asked()) else |e| e;
-    if (same) |yes| {
-        if (!yes) {
-            out.* = Verdict.refuse(.unsupported, "nemochonk_tp: every Mac needs the same version of this plugin, NEMOCHONK_TP_FAST and NEMOCHONK_TP_EXPERT_VOTE");
-            return null;
-        }
-    } else |e| {
-        out.* = Verdict.named(.failed, @errorName(e));
-        return null;
-    }
     return loadModel(ctx) catch |e| {
         out.* = .{ .code = .failed, .why = abi.Str.of(@errorName(e)) };
         return null;
@@ -399,6 +397,8 @@ fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv
         if (toks.len != f.rows * slots) return Verdict.refuse(.failed, "nemochonk: tokens are not rows x slots");
         for (toks) |tid| if (tid >= m.cfg.vocab_size) return Verdict.refuse(.failed, "nemochonk: token id past vocabulary");
     }
+    const alike = m.agree();
+    if (!alike.isOk()) return alike;
     runForward(m, f, ops, out, null) catch |e| {
         if (out.logits.ctx != null) {
             _ = mlx.mlx_array_free(.{ .ctx = out.logits.ctx });

@@ -25,10 +25,23 @@ SOFTWARE.
 
 -------------------------------------------------------------------------------
 
-The MIT terms above cover mlx-serve's own code. This distribution also includes
-third-party software under its own licenses, including the Apache License 2.0,
-the BSD 3-Clause License, and further MIT-licensed components. Those licenses
-continue to apply to those portions.
+The MIT terms above cover mlx-serve's own code. The parts below are under their own licenses. LICENSE-APACHE-2.0 holds the
+text of the Apache License, Version 2.0.
 
-See NOTICE for the list and the required attributions, and LICENSE-APACHE-2.0
-for the text of the Apache License, Version 2.0.
+oMLX, by jundot
+Copyright oMLX contributors
+Licensed under the Apache License, Version 2.0, and changed since it was taken over.
+
+  * The sorted experts' matrix product on the tensor units (`src/sdk/gather_qmm_nax.zig`,
+    `src/kernels/gather_qmm_nax_mapped.metal`, `src/kernels/gather_qmm_nax_mapped_header.metal`), from
+    `omlx/patches/m5_gather_qmm_nax.py` at d6b2b92.
+  * The sparse attention on the tensor units and its indexer's scores (`src/sdk/dsa_nax.zig`,
+    `src/kernels/dsa_sparse_nax.metal`, `src/kernels/dsa_sparse_nax_header.metal`, `src/kernels/dsa_indexer_nax.metal`), from
+    `omlx/patches/glm_moe_dsa/sparse_mla_nax.py` and `omlx/patches/glm_moe_dsa/indexer_nax.py`.
+
+MLX, by Apple
+Copyright (c) 2023-2025 Apple Inc., MIT License (the terms above)
+
+  * The tile loops and dequantization inside those kernels follow MLX's `steel/gemm/nax.h` and `quantized_nax.h`.
+  * The products on the matrix units (`src/sdk/gate_gemm.zig`, `src/kernels/gate_gemm_loop.metal`,
+    `src/kernels/gate_gemm_nt.metal`) follow MLX's `steel/gemm/gemm_nax.h`.

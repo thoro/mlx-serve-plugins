@@ -25,7 +25,7 @@ Quantized (oQ) packs, pipeline mode, streamed experts and steering are not suppo
 ## Speed switches
 
 Every speedup that keeps the weights' precision is on and has no switch. Two more trade quality for speed. They are off,
-are set on the plugin's page in the app or in the environment, and must be the same on every Mac: the load refuses a group that differs.
+are set on the plugin's page in the app or in the environment, and must be the same on every Mac: the first request to a group that differs fails and says so.
 
 | Variable | Effect |
 |---|---|
@@ -38,8 +38,8 @@ it at a close call between two tokens.
 ## What it needs
 
 - Macs with an M5 or later for full speed. Older Macs take slower kernels with the same results.
-- Two Macs joined over Thunderbolt with RDMA. Groups of 4 or 8 load where the pack's head counts divide.
-- The server and its plugin kit at the commit in `MLX_SERVE_REF`, and the same version of this plugin on every Mac.
+- Two Macs with the same chip, joined over Thunderbolt with RDMA. Groups of 4 or 8 load where the pack's head counts divide.
+- The server and its plugin kit at the commit in `MLX_SERVE_REF`, and the same build of this plugin on every Mac.
 
 ## Build and test
 

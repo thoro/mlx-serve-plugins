@@ -1,6 +1,7 @@
 //! Draft rounds of the MTP head (`abi.NativeDrafter`) for one request or several, on one Mac or a tensor pair. A round
 //! drafts, reads the drafts through the trunk and keeps those the trunk agrees with, in one graph and one evaluation.
-//! Every rank runs the same round: the picks come from gathered words, the draft count from what the host sent both.
+//! Every rank runs the same round: the picks come from gathered words, the draft count from what the host sent both. A
+//! sampled draft is drawn on every rank from the same seed and scores, so the ranks need the same GPU.
 const std = @import("std");
 const abi = @import("mlx_serve").abi.plugin;
 const mlx = @import("mlx_serve").mlx;
@@ -627,6 +628,7 @@ fn check(sc: *Scope, m: *const Model, fs: []const abi.Forward, greedy: bool) !Ch
     }
     const k = draftCount(asks[0..n], odds[0..n], depth(m));
     const rows = 1 + k;
+    // The host's mask is the model's own, the same for every request.
     const mask = try suppressed(sc, m, .{ .ctx = fs[0].suppress_mask.ctx });
 
     var out: Checked = .{ .round = .{ .n = n, .rows = rows, .ops = fs[0].cache_ops.?, .hidden = undefined }, .ids = undefined, .read = undefined };
