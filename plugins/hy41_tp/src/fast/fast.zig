@@ -4,6 +4,7 @@
 pub const attn = @import("attn.zig");
 pub const experts = @import("experts.zig");
 pub const hc = @import("hc.zig");
+pub const indexer = @import("indexer.zig");
 pub const Packed = @import("launch.zig").Packed;
 
 test {
@@ -13,4 +14,6 @@ test {
     _ = @import("experts_test.zig");
     _ = hc;
     _ = @import("hc_test.zig");
+    _ = indexer;
+    _ = @import("indexer_test.zig");
 }

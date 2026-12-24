@@ -6,6 +6,7 @@ const kit = @import("mlx_serve");
 const attn = @import("attn.zig");
 const experts = @import("experts.zig");
 const hc = @import("hc.zig");
+const indexer = @import("indexer.zig");
 const l = @import("launch.zig");
 
 const mlx = kit.mlx;
@@ -13,7 +14,7 @@ const ops = kit.mlx_ops;
 const Array = l.Array;
 const Graph = l.Graph;
 
-const groups = .{ .attention = attention, .experts = routed, .streams = streams };
+const groups = .{ .attention = attention, .experts = routed, .streams = streams, .indexer = index };
 
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
@@ -230,5 +231,44 @@ fn streams(io: std.Io) !void {
         // A row's own numbers: its streams read, written and read again.
         const weights: usize = 8 * 4 * d * 4 * (if (r > hc.row_limit) (rows + 7) / 8 else rows);
         try time(io, Sites.count, weights + rows * 3 * 4 * d * 4, "{d} rows", .{r}, &s);
+    }
+}
+
+// ── indexer ──
+
+const Index = struct {
+    const layers = 12;
+    q: Array,
+    share: Array,
+    angles: Array,
+    caches: [layers][attn.max_users]Array,
+    users: usize,
+    tokens: []const indexer.Token,
+
+    /// A layer waits for the one before by its angles, made from that one's picks in one more small launch.
+    pub fn build(x: *const Index, g: *Graph) !Array {
+        var angles = x.angles;
+        for (&x.caches) |*c| {
+            const picked = (try indexer.picks(g, x.q, x.share, c[0..x.users], x.tokens, angles)) orelse return error.Declined;
+            angles = try g.astype(try g.sliceAxis(picked, 1, 0, attn.rotary), .float32);
+        }
+        return angles;
+    }
+};
+
+fn index(io: std.Io) !void {
+    for ([_][3]usize{ .{ 1, 1, 20_000 }, .{ 1, 8, 20_000 }, .{ 16, 1, 20_000 }, .{ 16, 8, 20_000 }, .{ 1, 1, 100_000 }, .{ 1, 8, 100_000 }, .{ 1, 1, 1_000_000 } }) |s| {
+        var g = Graph.init(std.heap.c_allocator, mlx.gpuStream());
+        defer g.deinit();
+        const n = s[0] * s[1];
+        const r: c_int = @intCast(n);
+        var tokens: [attn.max_rows]indexer.Token = undefined;
+        for (tokens[0..n], 0..) |*k, i| k.* = .{ .user = @intCast(i / s[1]), .at = @intCast(s[2] - s[1] + i % s[1]) };
+        var x: Index = .{ .q = try normal(&g, &.{ r, indexer.heads * indexer.dim }, .bfloat16, 1), .share = try normal(&g, &.{ r, indexer.heads }, .bfloat16, 1), .angles = try normal(&g, &.{ r, attn.rotary }, .float32, 1), .caches = undefined, .users = s[0], .tokens = tokens[0..n] };
+        for (&x.caches) |*c| for (c[0..s[0]]) |*a| {
+            a.* = try normal(&g, &.{ @intCast(s[2]), indexer.dim }, .bfloat16, 1);
+        };
+        // Of each user's rows, every fourth.
+        try time(io, Index.layers, s[0] * s[2] / 4 * indexer.dim * 2, "{d} users x {d} rows, {d} tokens", .{ s[0], s[1], s[2] }, &x);
     }
 }
