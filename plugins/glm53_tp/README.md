@@ -1,0 +1,101 @@
+# glm53_tp
+
+GLM-5.3-Flash's FP8 release on two Macs, as an outside model plugin. Each Mac holds half of every attention head, dense
+layer, expert and vocabulary row. Both run the same forward on the same ids and join their parts through the
+collectives the host lends a `--dist tensor` load: two sums a layer, and one gather for the logits.
+
+The weights stay as released: E4M3 codes with one F32 scale per 128 x 128 block. Activations are scaled at run time, per
+row and 128 columns. The plugin brings its own Metal kernels for that. On an M5 with macOS 27 or later a prompt's rows
+read the codes directly on the matrix units, elsewhere through a GEMM that widens them. Up to 16 rows, a token or a
+drafted block, run as a GEMV.
+
+The plugin claims a `glm5_next` pack only when the pack holds the sidecar `mlx-serve-glm53_tp.json` (an empty `{}` is
+enough). Every other pack stays with the server. A marked pack is refused by name:
+
+- on one Mac, or on a group that is not two ranks;
+- without a physical Apple GPU;
+- with any other weight layout than `quant_method` fp8, `fmt` e4m3, `activation_scheme` dynamic and
+  `weight_block_size` [128, 128].
+
+**Served:** text, for several requests at once, with drafts and the prompt cache. **Not served:** images, streamed
+experts, layer capture. There are no settings.
+
+## What it does
+
+- **Prompts.** A chunk of 34 rows or more goes through every sublayer as two spans, so one span's kernels run while
+  the other's sum is on the wire. The sums of a call with more than one row travel in BF16. Only a chunk's last row
+  gets logits.
+- **Drafts.** Both ranks load the pack's draft layer (the one past the trunk). A round guesses up to three tokens with
+  it, or takes the copy of the context the host found, up to 15 tokens, and reads them behind the committed token as
+  one block. Every row of a block gets the bits it has alone, so a greedy reply is the one plain decode gives. After a
+  greedy round the first guess of the next one is made while the host settles this one. A sampled request gets the
+  block's logits and the law its guesses were drawn from, and the host accepts.
+- **Prompt cache.** A rank's state lives in the host's caches: a latent and an index row a token in the sparse
+  attention layers, a recurrent state in the others. The host keeps both on each rank and restores them on the next
+  turn. The draft layer's rows and the trunk's last output live there too, so a restored prompt drafts at once.
+- **Several requests.** A token for each of up to 16 requests runs as the rows of one forward, with the launches and
+  the sums of a drafted block. The attention and the recurrent state stay each request's own, and a request gets the
+  bits it has alone. Up to three requests draft together: the draft layer guesses for all of them at once, and blocks of
+  one length share a forward. More requests decode a token each.
+
+## What it needs
+
+- An mlx-serve whose tensor ranks run a plugin's own drafter (`Caps.tensor_drafts`), ask it what a rank holds
+  (`DistHooks.rank_bytes`) and keep the prompts of models whose state is in the host's caches. mlx-serve main has none of
+  the three yet, and the plugin does not compile against its kit. Build the server and the kit from one tree.
+- Two Macs with 256 GB, joined over Thunderbolt. A rank holds about 161 GB of weights.
+
+## The pack
+
+Either the whole release on both Macs (328 GB each, cut while it loads), or on each Mac the pack of its own rank
+(166 GB) in the format of [#1793](https://github.com/ddalcu/mlx-serve/pull/1793). Every tensor keeps its name; a cut
+one keeps the first half on rank 0:
+
+| Tensors | Cut |
+|---|---|
+| `lm_head`; KDA `q/k/v_proj`, `f_b/g_b/b_proj`; sparse attention `q_b_proj`, `kv_b_proj` | rows |
+| `q/k/v_conv1d`, `A_log`, `dt_bias` | first axis |
+| every `self_attn.o_proj` | columns |
+| `gate_proj`, `up_proj` of dense layers, experts and shared experts | rows |
+| their `down_proj` | columns |
+| everything else | whole on both |
+
+An FP8 weight and its `weight_scale_inv` are cut on the same axis. Main's `dist-cut` does not know this layout.
+
+## Build and test
+
+```sh
+# in an mlx-serve checkout with the hooks above
+zig build kit -Doptimize=ReleaseFast
+ln -sfn "$PWD"/zig-out/kit/mlx-serve-plugin-kit-* <this repo>/.kit/kit
+mlx_lib="$PWD/lib/mlx/lib"
+
+cd <this repo>/plugins/glm53_tp
+zig build test
+zig build gpu-test -Dmlx-lib="$mlx_lib"
+zig build -Doptimize=ReleaseFast
+mlx-serve plugin check zig-out/lib/libglm53_tp.dylib
+mlx-serve plugin install zig-out/lib/libglm53_tp.dylib
+```
+
+`gpu-test` runs the kernel, split and pair tests on a Mac's GPU only; elsewhere they are skipped.
+
+Install on both Macs, set `"enabled": true` for `glm53_tp` in `~/.mlx-serve/plugins.json`, and put
+`mlx-serve-glm53_tp.json` beside `config.json` in each Mac's pack. Then start the pair with `--dist tensor`.
+
+## Layout
+
+| Path | What it is |
+|---|---|
+| `config.zig`, `plugin.zig` | The claim, the parse, the refusals, the calls of the host |
+| `src/load.zig` | A rank's half of the pack, its experts stacked into banks |
+| `src/trunk.zig` | Those weights bound into the kit's KDA-hybrid trunk (copied, trimmed). The kit's own loader can also stream experts, which a plugin cannot link in its tests |
+| `src/rank.zig` | A rank's half of each sublayer, and the sums that join the halves |
+| `src/drafts.zig` | A draft round: guess, read, keep, rewind |
+| `src/glm/` | The layer loop, hyper-connections, sparse attention, KDA layers, routing and draft layer of our `glm5_next` (copied, trimmed), with their kernels and contracts |
+| `src/fp8/` | The FP8 kernels with their host reference and kernel contract (copied), and the two-rank split held to it |
+| `src/fixture.zig`, `src/pair_test.zig` | A tiny FP8 pack, and both ranks over it in one process against the whole model |
+
+A copied file says so in a `copied_from` line with its path and commit. `(trimmed)` there means code this plugin never
+runs was cut from it. Most come from a branch that is not upstream: the FP8 GEMM and its reference at `467a3883e`, the pair's
+kernels and schedule at `b41c29277`.
