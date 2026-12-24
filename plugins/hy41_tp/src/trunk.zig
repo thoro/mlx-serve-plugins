@@ -31,7 +31,7 @@ const Layer = struct {
 };
 
 pub const Trunk = struct {
-    pub const batches_decode = false;
+    pub const batches_decode = true;
     pub const prompt_last_row = true;
 
     pub const Weights = struct {

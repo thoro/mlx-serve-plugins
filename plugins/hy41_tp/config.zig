@@ -193,7 +193,14 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
         freeParsed(out);
         return refuse("a model shape this plugin does not serve");
     }
-    out.caps = .{ .moe = true, .prompt_last_row = true };
+    out.caps = .{
+        .moe = true,
+        .prompt_last_row = true,
+        .batches_decode = true,
+        .tensor_batched = true,
+        // Each user's rows stay in a cache of their own.
+        .batch_pads_kv = false,
+    };
     out.shell = .{
         .vocab_size = c.vocab_size,
         .hidden_size = c.hidden_size,

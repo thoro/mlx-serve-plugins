@@ -15,27 +15,26 @@ fn Why(comptime k: Kernel) type {
     };
 }
 
-/// Every reason so far.
-pub fn reasons(comptime k: Kernel) *std.EnumSet(Why(k)) {
+/// The reasons so far, and whether one of the kit's kernels declined a call that ours would take.
+pub fn Seen(comptime k: Kernel) type {
+    return struct { why: std.EnumSet(Why(k)) = .empty, kit: bool = false };
+}
+
+pub fn seen(comptime k: Kernel) *Seen(k) {
     const S = struct {
-        const kernel = k;
-        var seen: std.EnumSet(Why(kernel)) = .empty;
+        var all: Seen(k) = .{};
     };
-    return &S.seen;
+    return &S.all;
 }
 
 /// `why` is null where the kernel would take the call but one of the kit's inside it did not.
 pub fn note(comptime k: Kernel, why: ?Why(k)) void {
-    const S = struct {
-        const kernel = k;
-        var kit_declined = false;
-    };
-    const reason = why orelse {
-        if (!S.kit_declined) kit.log.warn("hy41_tp: {t}: a kernel of the kit declined\n", .{S.kernel});
-        S.kit_declined = true;
-        return;
-    };
-    if (reasons(k).contains(reason)) return;
-    reasons(k).insert(reason);
-    kit.log.info("hy41_tp: {t}: plain path, {t}\n", .{ k, reason });
+    const s = seen(k);
+    if (why) |reason| {
+        if (!s.why.contains(reason)) kit.log.info("hy41_tp: {t}: plain path, {t}\n", .{ k, reason });
+        s.why.insert(reason);
+    } else {
+        if (!s.kit) kit.log.warn("hy41_tp: {t}: a kernel of the kit declined\n", .{k});
+        s.kit = true;
+    }
 }
