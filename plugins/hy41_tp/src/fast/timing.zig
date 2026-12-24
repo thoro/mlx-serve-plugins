@@ -74,6 +74,13 @@ fn time(io: std.Io, layers: usize, bytes: usize, comptime label: []const u8, arg
     std.debug.print("  " ++ label ++ ": {d:.1} us a layer (middle {d:.1}), {d:.1} MB read, {d:.0} GB/s\n", args ++ .{ us[0], us[runs / 2], @as(f64, @floatFromInt(bytes)) / 1e6, @as(f64, @floatFromInt(bytes)) / 1e3 / us[0] });
 }
 
+/// The same launches without the empty threadgroups of `l.filled`.
+fn unfilled(io: std.Io, layers: usize, bytes: usize, ctx: anytype) !void {
+    l.fills = false;
+    defer l.fills = true;
+    try time(io, layers, bytes, "  the same, not filled up", .{}, ctx);
+}
+
 // ── attention ──
 
 const Attention = struct {
@@ -137,6 +144,7 @@ fn attention(io: std.Io) !void {
         const read: usize = if (s.picks > 0) attn.budget else 512;
         const bytes = n * read * attn.row_width * 2 + @as(usize, @intCast(s.h)) * (attn.key + attn.value) * (attn.latent + 32);
         try time(io, Attention.layers, bytes, "{d} users x {d} rows, {d} heads, {d} tokens a row", .{ s.users, s.per, s.h, read }, &x);
+        if (n == 1) try unfilled(io, Attention.layers, bytes, &x);
     }
 }
 
@@ -154,6 +162,31 @@ const Experts = struct {
         var h = x.h;
         for (x.ids) |ids| h = (try experts.half(g, &x.w, h, ids, x.weights)) orelse return error.Declined;
         return h;
+    }
+};
+
+var unpacked_kernel: l.Kernel = .{
+    .name = "hy41tp_expert_unpacked",
+    .inputs = &experts.expert_inputs,
+    .outputs = &.{"out"},
+    .body = @embedFile("kernels/expert_unpacked.metal"),
+    .header = kit.blocks.qmm.lane_qmm.HEADER,
+};
+
+/// The experts' plan and two products alone.
+const Products = struct {
+    x: *const Experts,
+    kernel: *l.Kernel,
+
+    /// A layer's latent rows are the first of the parts of the layer before.
+    pub fn build(p: *const Products, g: *Graph) !Array {
+        const r = ops.shape(p.x.h)[0];
+        var low = try g.sliceAxis(p.x.h, 1, 0, 1536);
+        for (p.x.ids) |ids| {
+            const by = try experts.plan(g, ids, r, 512);
+            low = try g.sliceAxis(try experts.passes(g, p.kernel, &p.x.w, low, ids, by, l.gpuCores()), 0, 0, r);
+        }
+        return low;
     }
 };
 
@@ -200,6 +233,9 @@ fn routed(io: std.Io) !void {
             const expert = 3 * n * k * (@as(usize, @intCast(bits)) * 8 + 4) / 64;
             const dense = hidden * (k + 2 * n + k + n) * 68 / 64;
             try time(io, Experts.layers, named * expert / Experts.layers + dense, "{d} bits, {d} users x {d} rows, {d} experts read", .{ bits, s[0], s[1], named / Experts.layers }, &x);
+            if (rows > experts.decode_rows) continue;
+            try time(io, Experts.layers, named * expert / Experts.layers, "  the experts' products alone, codes into the matrix unit", .{}, &Products{ .x = &x, .kernel = &experts.expert_kernel });
+            try time(io, Experts.layers, named * expert / Experts.layers, "  the experts' products alone, unpacked to BF16 first", .{}, &Products{ .x = &x, .kernel = &unpacked_kernel });
         }
     }
 }
@@ -240,12 +276,13 @@ const Sites = struct {
     const count = 84;
     x: hc.Streams,
     sites: [count]hc.Site,
+    by: ?hc.Cut,
 
     /// Each sublayer hands its input back as its output.
     pub fn build(s: *const Sites, g: *Graph) !Array {
         var x = s.x;
         for (&s.sites) |*site| {
-            const in = (try hc.enter(g, x, site, .{ .norm = 1e-5, .hc = 1e-3, .magnitude = 1 })) orelse return error.Declined;
+            const in = try hc.enterBy(g, x, site, .{ .norm = 1e-5, .hc = 1e-3, .magnitude = 1 }, s.by);
             x = .{ .h = in.h, .gates = in.gates, .y = in.x, .norm = site.norm };
         }
         return x.y;
@@ -258,12 +295,19 @@ fn streams(io: std.Io) !void {
     defer g.deinit();
     var s: Sites = undefined;
     for (&s.sites) |*site| site.* = .{ .mixes = try normal(&g, &.{ 8, 4 * d }, .float32, 0.02), .scale = try normal(&g, &.{2}, .float32, 1), .base = try normal(&g, &.{8}, .float32, 1), .norm = try normal(&g, &.{d}, .float32, 1) };
-    for ([_]c_int{ 1, 2, 8, 16, 17, 32, 64, 128, 2048 }) |r| {
+    for ([_]c_int{ 1, 2, 8, 16, 32, 64, 128, 2048 }) |r| {
         const rows: usize = @intCast(r);
         s.x = .{ .h = try normal(&g, &.{ r, 4, d }, .float32, 1), .gates = try normal(&g, &.{ r, 8 }, .float32, 1), .y = try normal(&g, &.{ r, d }, .bfloat16, 1), .norm = try normal(&g, &.{d}, .float32, 1) };
         // A row's own numbers: its streams read, written and read again.
-        const weights: usize = 8 * 4 * d * 4 * (if (r > hc.row_limit) (rows + 7) / 8 else rows);
-        try time(io, Sites.count, weights + rows * 3 * 4 * d * 4, "{d} rows", .{r}, &s);
+        const own = rows * 3 * 4 * d * 4;
+        const weights = 8 * 4 * d * 4;
+        s.by = null;
+        try time(io, Sites.count, weights * ((rows + 7) / 8) + own, "{d} rows, eight a threadgroup", .{r}, &s);
+        if (r <= 128) for ([_]hc.Cut{ .{}, .{ .slices = 48, .threads = 256 }, .{ .threads = 256 } }) |by| {
+            s.by = by;
+            try time(io, Sites.count, weights * rows + own, "{d} rows, {d} threadgroups of {d} a row", .{ r, by.slices, by.threads }, &s);
+            if (r <= 2) try unfilled(io, Sites.count, weights * rows + own, &s);
+        };
     }
 }
 
