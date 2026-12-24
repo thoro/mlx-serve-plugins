@@ -8,6 +8,7 @@ const experts = @import("experts.zig");
 const hc = @import("hc.zig");
 const indexer = @import("indexer.zig");
 const l = @import("launch.zig");
+const trials = @import("trials.zig");
 
 const mlx = kit.mlx;
 const ops = kit.mlx_ops;
@@ -15,7 +16,7 @@ const Array = l.Array;
 const Graph = l.Graph;
 
 const hidden = 3072;
-const groups = .{ .attention = attention, .router = router, .experts = routed, .streams = streams, .indexer = index };
+const groups = .{ .attention = attention, .router = router, .experts = routed, .streams = streams, .indexer = index, .trials = tried, .wide = wide };
 
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
@@ -86,6 +87,7 @@ fn unfilled(io: std.Io, layers: usize, bytes: usize, ctx: anytype) !void {
 const Attention = struct {
     const layers = 12;
     calls: [layers]attn.Call,
+    read: *const attn.Read = &attn.partials,
 
     /// A layer's gate is the layer before's output, which has its shape.
     pub fn build(x: *const Attention, g: *Graph) !Array {
@@ -93,15 +95,18 @@ const Attention = struct {
         for (x.calls) |c| {
             var call = c;
             call.gate = out;
-            out = (try attn.attend(g, &call)) orelse return error.Declined;
+            out = (try attn.attendBy(g, &call, x.read)) orelse return error.Declined;
         }
         return out;
     }
 };
 
+const Reads = struct { h: c_int, users: usize, per: usize, picks: c_int };
+const window_prompt: Reads = .{ .h = 32, .users = 1, .per = 2048, .picks = 0 };
+
 fn attention(io: std.Io) !void {
     // One Mac's heads: 32 of a window layer, 16 of an indexed one.
-    for ([_]struct { h: c_int, users: usize, per: usize, picks: c_int }{
+    for ([_]Reads{
         .{ .h = 32, .users = 1, .per = 1, .picks = 0 },
         .{ .h = 32, .users = 1, .per = 8, .picks = 0 },
         .{ .h = 32, .users = 16, .per = 1, .picks = 0 },
@@ -110,41 +115,52 @@ fn attention(io: std.Io) !void {
         .{ .h = 16, .users = 1, .per = 8, .picks = 511 },
         .{ .h = 16, .users = 16, .per = 1, .picks = 511 },
         .{ .h = 16, .users = 16, .per = 8, .picks = 511 },
-        .{ .h = 32, .users = 1, .per = 2048, .picks = 0 },
+        window_prompt,
         .{ .h = 16, .users = 1, .per = 2048, .picks = 511 },
-    }) |s| {
-        var g = Graph.init(std.heap.c_allocator, mlx.gpuStream());
-        defer g.deinit();
-        const n = s.users * s.per;
-        const r: c_int = @intCast(n);
-        const tokens: c_int = if (s.picks > 0) 16384 else 2560;
-        var rows: [attn.max_rows]attn.Row = undefined;
-        for (rows[0..n], 0..) |*w, i| {
-            const at: u32 = @intCast(@as(usize, @intCast(tokens)) - s.per + i % s.per);
-            w.* = if (s.picks > 0) .{ .user = @intCast(i / s.per), .first = at / 4 * 4, .count = at % 4 + 1, .cap = @intCast(tokens) } else .{ .user = @intCast(i / s.per), .first = at - 511, .count = 512, .cap = @intCast(tokens) };
-        }
-        var kv: [Attention.layers][attn.max_users]Array = undefined;
-        var x: Attention = undefined;
-        const ids = try std.heap.c_allocator.alloc(i32, n * @as(usize, @intCast(s.picks)));
-        defer std.heap.c_allocator.free(ids);
-        for (ids, 0..) |*id, i| id.* = @intCast(i % 511 * 7);
-        for (&x.calls, &kv) |*c, *k| {
-            for (k[0..s.users]) |*a| a.* = try normal(&g, &.{ tokens, attn.row_width }, .bfloat16, 1);
-            c.* = .{
-                .q = try normal(&g, &.{ r, s.h * attn.value }, .bfloat16, 1),
-                .angles = try normal(&g, &.{ r, attn.rotary }, .float32, 1),
-                .kv_b = try matrix(&g, &.{s.h * (attn.key + attn.value)}, attn.latent, 8),
-                .kv = k[0..s.users],
-                .rows = rows[0..n],
-                .picks = if (s.picks > 0) try g.fromSlice(i32, ids, &.{ r, s.picks }) else null,
-                .sinks = try normal(&g, &.{s.h}, .float32, 1),
-                .gate = try normal(&g, &.{ r, s.h * attn.value }, .bfloat16, 1),
-            };
-        }
-        const read: usize = if (s.picks > 0) attn.budget else 512;
-        const bytes = n * read * attn.row_width * 2 + @as(usize, @intCast(s.h)) * (attn.key + attn.value) * (attn.latent + 32);
-        try time(io, Attention.layers, bytes, "{d} users x {d} rows, {d} heads, {d} tokens a row", .{ s.users, s.per, s.h, read }, &x);
-        if (n == 1) try unfilled(io, Attention.layers, bytes, &x);
+    }) |s| try attended(io, s, &.{});
+}
+
+/// Times the plugin's reads and, beside them, the trial ones with so many rows to a load of the window.
+fn attended(io: std.Io, s: Reads, comptime together: []const c_int) !void {
+    var g = Graph.init(std.heap.c_allocator, mlx.gpuStream());
+    defer g.deinit();
+    const n = s.users * s.per;
+    const r: c_int = @intCast(n);
+    const tokens: c_int = if (s.picks > 0) 16384 else 2560;
+    var rows: [attn.max_rows]attn.Row = undefined;
+    for (rows[0..n], 0..) |*w, i| {
+        const at: u32 = @intCast(@as(usize, @intCast(tokens)) - s.per + i % s.per);
+        w.* = if (s.picks > 0) .{ .user = @intCast(i / s.per), .first = at / 4 * 4, .count = at % 4 + 1, .cap = @intCast(tokens) } else .{ .user = @intCast(i / s.per), .first = at - 511, .count = 512, .cap = @intCast(tokens) };
+    }
+    var kv: [Attention.layers][attn.max_users]Array = undefined;
+    var x: Attention = .{ .calls = undefined };
+    const ids = try std.heap.c_allocator.alloc(i32, n * @as(usize, @intCast(s.picks)));
+    defer std.heap.c_allocator.free(ids);
+    for (ids, 0..) |*id, i| id.* = @intCast(i % 511 * 7);
+    for (&x.calls, &kv) |*c, *k| {
+        for (k[0..s.users]) |*a| a.* = try normal(&g, &.{ tokens, attn.row_width }, .bfloat16, 1);
+        c.* = .{
+            .q = try normal(&g, &.{ r, s.h * attn.value }, .bfloat16, 1),
+            .angles = try normal(&g, &.{ r, attn.rotary }, .float32, 1),
+            .kv_b = try matrix(&g, &.{s.h * (attn.key + attn.value)}, attn.latent, 8),
+            .kv = k[0..s.users],
+            .rows = rows[0..n],
+            .picks = if (s.picks > 0) try g.fromSlice(i32, ids, &.{ r, s.picks }) else null,
+            .sinks = try normal(&g, &.{s.h}, .float32, 1),
+            .gate = try normal(&g, &.{ r, s.h * attn.value }, .bfloat16, 1),
+        };
+    }
+    const read: usize = if (s.picks > 0) attn.budget else 512;
+    // A threadgroup of 16 heads loads its keys' rows for the scores and their latent parts again for the sums.
+    const h: usize = @intCast(s.h);
+    const loads = n * h / 16 * read * 2 * (attn.row_width + attn.latent);
+    const kv_b = h * (attn.key + attn.value) * (attn.latent + 32);
+    const bytes = loads + kv_b;
+    try time(io, Attention.layers, bytes, "{d} users x {d} rows, {d} heads, {d} tokens a row", .{ s.users, s.per, s.h, read }, &x);
+    if (n == 1) try unfilled(io, Attention.layers, bytes, &x);
+    inline for (together) |rows_a_load| {
+        x.read = trials.window(rows_a_load);
+        try time(io, Attention.layers, loads / @as(comptime_int, rows_a_load) + kv_b, "  the same, {d} rows to a load", .{rows_a_load}, &x);
     }
 }
 
@@ -163,14 +179,6 @@ const Experts = struct {
         for (x.ids) |ids| h = (try experts.half(g, &x.w, h, ids, x.weights)) orelse return error.Declined;
         return h;
     }
-};
-
-var unpacked_kernel: l.Kernel = .{
-    .name = "hy41tp_expert_unpacked",
-    .inputs = &experts.expert_inputs,
-    .outputs = &.{"out"},
-    .body = @embedFile("kernels/expert_unpacked.metal"),
-    .header = kit.blocks.qmm.lane_qmm.HEADER,
 };
 
 /// The experts' plan and two products alone.
@@ -202,6 +210,11 @@ fn picks(random: std.Random, ids: [][experts.topk]u32, per: usize) usize {
 }
 
 fn routed(io: std.Io) !void {
+    try chosen(io, false);
+}
+
+/// Times the experts' half of a layer, or for `forms` its two products alone in both forms.
+fn chosen(io: std.Io, forms: bool) !void {
     const k = 1536;
     const n = 768;
     var prng = std.Random.DefaultPrng.init(1);
@@ -220,7 +233,7 @@ fn routed(io: std.Io) !void {
         };
         for ([_][2]usize{ .{ 1, 1 }, .{ 1, 8 }, .{ 16, 1 }, .{ 16, 8 }, .{ 1, 2048 } }) |s| {
             const rows = s[0] * s[1];
-            if (rows > experts.decode_rows and (bits == 5 or bits == 6)) continue;
+            if (rows > experts.decode_rows and (forms or bits == 5 or bits == 6)) continue;
             const r: c_int = @intCast(rows);
             x.h = try normal(&g, &.{ r, hidden }, .bfloat16, 1);
             x.weights = try normal(&g, &.{ r, experts.topk }, .float32, 0.2);
@@ -232,12 +245,27 @@ fn routed(io: std.Io) !void {
             }
             const expert = 3 * n * k * (@as(usize, @intCast(bits)) * 8 + 4) / 64;
             const dense = hidden * (k + 2 * n + k + n) * 68 / 64;
-            try time(io, Experts.layers, named * expert / Experts.layers + dense, "{d} bits, {d} users x {d} rows, {d} experts read", .{ bits, s[0], s[1], named / Experts.layers }, &x);
-            if (rows > experts.decode_rows) continue;
-            try time(io, Experts.layers, named * expert / Experts.layers, "  the experts' products alone, codes into the matrix unit", .{}, &Products{ .x = &x, .kernel = &experts.expert_kernel });
-            try time(io, Experts.layers, named * expert / Experts.layers, "  the experts' products alone, unpacked to BF16 first", .{}, &Products{ .x = &x, .kernel = &unpacked_kernel });
+            const what = .{ bits, s[0], s[1], named / Experts.layers };
+            if (!forms) {
+                try time(io, Experts.layers, named * expert / Experts.layers + dense, "{d} bits, {d} users x {d} rows, {d} experts read", what, &x);
+                continue;
+            }
+            try time(io, Experts.layers, named * expert / Experts.layers, "{d} bits, {d} users x {d} rows, {d} experts read, products alone, codes into the matrix unit", what, &Products{ .x = &x, .kernel = &experts.expert_kernel });
+            try time(io, Experts.layers, named * expert / Experts.layers, "  the same, unpacked to BF16 first", .{}, &Products{ .x = &x, .kernel = &trials.unpacked });
         }
     }
+}
+
+// ── kernels that the plugin does not launch, beside its own ──
+
+fn tried(io: std.Io) !void {
+    try attended(io, window_prompt, &.{ 1, 2 });
+    try chosen(io, true);
+}
+
+/// By itself, because a pipeline may be granted fewer than its 512 threads.
+fn wide(io: std.Io) !void {
+    try attended(io, window_prompt, &.{4});
 }
 
 // ── router ──

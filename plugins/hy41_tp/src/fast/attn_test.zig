@@ -4,6 +4,7 @@ const std = @import("std");
 const attn = @import("attn.zig");
 const l = @import("launch.zig");
 const tk = @import("testkit.zig");
+const trials = @import("trials.zig");
 
 const t = std.testing;
 const per_head = attn.key + attn.value;
@@ -233,11 +234,15 @@ test "hy41_tp attention: a call it does not serve is declined by name" {
 const near = 0.008;
 
 fn check(x: *Inputs, rows: []const usize) !void {
+    return checkBy(x, rows, &attn.partials);
+}
+
+fn checkBy(x: *Inputs, rows: []const usize, read: *const attn.Read) !void {
     var g = l.Graph.init(t.allocator, tk.stream());
     defer g.deinit();
     var kv: [attn.max_users]l.Array = undefined;
     const c = try x.call(&g, kv[0..x.kv.len]);
-    const got = try tk.words(&g, (try attn.attend(&g, &c)) orelse return error.Declined);
+    const got = try tk.words(&g, (try attn.attendBy(&g, &c, read)) orelse return error.Declined);
     var worst: f64 = 0;
     for (rows) |r| for (0..x.heads) |h| {
         const w = try x.want(r, h);
@@ -264,6 +269,30 @@ test "hy41_tp gpu attention: window layers at 1, 8, 16, 17, 128 and a prompt's 2
         defer x.deinit();
         try check(&x, s.rows);
     }
+}
+
+fn checkShared(comptime together: c_int) !void {
+    try tk.needNax();
+    // The last threadgroup is not full, and the window crosses the end of the ring.
+    var full = try Inputs.window(32, 1, 201, 512);
+    defer full.deinit();
+    try checkBy(&full, &.{ 0, 3, 100, 200 }, trials.window(together));
+    // A prompt's first tokens: each row reads all up to its own.
+    var first = try Inputs.window(16, 1, 129, 1);
+    defer first.deinit();
+    for (first.rows, 0..) |*r, i| {
+        r.first = 0;
+        r.count = @intCast(1 + i);
+    }
+    try checkBy(&first, &.{ 0, 1, 2, 127, 128 }, trials.window(together));
+}
+
+test "hy41_tp gpu trials: one and two rows of a prompt to a load of their window" {
+    inline for (.{ 1, 2 }) |together| try checkShared(together);
+}
+
+test "hy41_tp gpu wide: four rows of a prompt to a load of their window" {
+    try checkShared(4);
 }
 
 test "hy41_tp gpu attention: indexed layers at 1, 8, 128 and a prompt's 200 rows, with rows that have fewer picks" {

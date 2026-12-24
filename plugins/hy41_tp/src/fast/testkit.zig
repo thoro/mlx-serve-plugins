@@ -119,6 +119,8 @@ pub fn blank(g: *l.Graph, lead: []const c_int, inputs: c_int, bits: c_int) !l.Pa
     return .{ .w = w, .scales = try g.zeros(shape, .bfloat16), .biases = try g.zeros(shape, .bfloat16) };
 }
 
+pub const fromBf16 = spec.fromBf16;
+
 pub fn bf16(v: f32) f32 {
     return spec.fromBf16(spec.toBf16(v));
 }

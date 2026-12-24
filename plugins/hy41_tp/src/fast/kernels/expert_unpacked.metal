@@ -1,5 +1,6 @@
 // expert_unpacked: expert.metal's products, items and results, with every weight unpacked to BF16 in threadgroup memory before the matrix
-// unit reads it, s c + b rounded. Only the timing program launches it, beside the form that hands over the codes.
+// unit reads it, s c + b rounded. Only the timing program and a test launch it, beside the form that
+// hands over the codes.
 constexpr int GS = 64, KG = K / GS, BLOCKS = N / 32, TILES = GATED ? 2 : 1;
 constexpr int WPG = GS * BITS / 32;
 const ushort lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;

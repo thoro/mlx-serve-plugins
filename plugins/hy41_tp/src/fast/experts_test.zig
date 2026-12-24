@@ -5,6 +5,7 @@ const kit = @import("mlx_serve");
 const experts = @import("experts.zig");
 const l = @import("launch.zig");
 const tk = @import("testkit.zig");
+const trials = @import("trials.zig");
 
 const t = std.testing;
 const topk = experts.topk;
@@ -216,6 +217,26 @@ test "hy41_tp gpu experts: a launch that pulls its items sees no count of the la
         try t.expectEqualSlices(u16, want, got);
         const counters = kit.mlx.mlx_array_data_uint32(plan).?[2 + 2 * rows * topk ..][0..2];
         try t.expectEqual([2]u32{ 0, 0 }, counters.*);
+    }
+}
+
+test "hy41_tp gpu trials: experts unpacked to BF16 first give the same parts but for rounding" {
+    try tk.needNax();
+    const rows = 17;
+    for ([_]u4{ 4, 5, 6, 8 }) |bits| {
+        var b = try Block.init(bits);
+        defer b.host.deinit();
+        var g = l.Graph.init(t.allocator, tk.stream());
+        defer g.deinit();
+        const w = try b.weights(&g);
+        const ids = try g.fromSlice(u32, try picks(&b.host, rows, bank), &.{ rows, topk });
+        const x = try tk.bf16Array(&g, try b.host.normal(rows * k, 1), &.{ rows, k });
+        const plan = try experts.plan(&g, ids, rows, bank);
+        const own = try tk.words(&g, try experts.passes(&g, &experts.expert_kernel, &w, x, ids, plan, l.gpuCores()));
+        const other = try tk.words(&g, try experts.passes(&g, &trials.unpacked, &w, x, ids, plan, l.gpuCores()));
+        const want = try b.host.alloc(f64, own.len);
+        for (want, own) |*o, v| o.* = tk.fromBf16(v);
+        try t.expect(tk.distance(other, want) < 0.01);
     }
 }
 

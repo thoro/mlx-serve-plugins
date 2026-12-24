@@ -119,12 +119,20 @@ pub fn cut(rows: usize, most: usize) struct { chunk: c_int, splits: c_int, simdg
     return .{ .chunk = @intCast(chunk), .splits = @intCast((most + chunk - 1) / chunk), .simdgroups = 16 };
 }
 
-fn partials(g: *Graph, c: *const Call, q: Array, r: c_int, h: c_int) !struct { parts: [3]Array, splits: c_int } {
+/// The rows' facts as the kernels read them, 8 ints a row.
+pub fn facts(g: *Graph, rows: []const Row) !Array {
+    return g.fromSlice(i32, @as([*]const i32, @ptrCast(rows.ptr))[0 .. 8 * rows.len], &.{ @intCast(rows.len), 8 });
+}
+
+/// From the queries `[R, H, 576]` in the KV rows' space: each split's unnormalised sum `[R, H, S, 512]`, largest score and weight sum `[R, H, S]`.
+pub const Read = fn (g: *Graph, c: *const Call, q: Array, r: c_int, h: c_int) anyerror![3]Array;
+
+pub fn partials(g: *Graph, c: *const Call, q: Array, r: c_int, h: c_int) anyerror![3]Array {
     var most: usize = 0;
     for (c.rows) |x| most = @max(most, x.count);
     const groups: c_int = if (c.picks) |p| kit.mlx_ops.shape(p)[1] else 0;
     const s = cut(c.rows.len, most + @as(usize, @intCast(groups)) * group);
-    const meta = try g.fromSlice(i32, @as([*]const i32, @ptrCast(c.rows.ptr))[0 .. 8 * c.rows.len], &.{ r, 8 });
+    const meta = try facts(g, c.rows);
     var args: [attn_inputs.len]Array = undefined;
     args[0] = q;
     for (args[1..][0..max_users], 0..) |*a, u| a.* = c.kv[if (u < c.kv.len) u else 0];
@@ -133,9 +141,9 @@ fn partials(g: *Graph, c: *const Call, q: Array, r: c_int, h: c_int) !struct { p
     const blocks = @divExact(h, 16);
     const at: l.Grid = .{ .grid = .{ blocks * 32 * s.simdgroups, l.filled(r, blocks * s.splits, l.gpuCores()), s.splits }, .group = 32 * s.simdgroups };
     const parts = [_]c_int{ r, h, s.splits, latent };
-    return .{ .splits = s.splits, .parts = try l.launch(g, &attn_kernel, &args, at, &.{ .{ "CHUNK", s.chunk }, .{ "GROUPS", groups }, .{ "GROUP", group }, .{ "PSG", s.simdgroups } }, 3, .{
+    return l.launch(g, &attn_kernel, &args, at, &.{ .{ "CHUNK", s.chunk }, .{ "GROUPS", groups }, .{ "GROUP", group }, .{ "PSG", s.simdgroups } }, 3, .{
         .{ &parts, if (r > decode_rows) .bfloat16 else .float32 }, .{ parts[0..3], .float32 }, .{ parts[0..3], .float32 },
-    }) };
+    });
 }
 
 var out_kernel: l.Kernel = .{
@@ -148,14 +156,19 @@ var out_kernel: l.Kernel = .{
 
 /// o_proj's input, BF16 `[R, H * 256]`: every head's values times its gate. Null where `refusal` names a reason.
 pub fn attend(g: *Graph, c: *const Call) !?Array {
+    return attendBy(g, c, &partials);
+}
+
+/// `attend` with the reads made by `read`, which must serve the call.
+pub fn attendBy(g: *Graph, c: *const Call, read: *const Read) !?Array {
     if (refusal(g.s, c) != null) return null;
     const r: c_int = @intCast(c.rows.len);
     const h = kit.mlx_ops.shape(c.sinks)[0];
-    const p = try partials(g, c, try absorb(g, c, r, h), r, h);
+    const p = try read(g, c, try absorb(g, c, r, h), r, h);
     // A threadgroup joins the splits for all of its simdgroups: few rows spread over more threadgroups instead.
     const nsg: c_int = if (r <= 16) 2 else 8;
     const at: l.Grid = .{ .grid = .{ value, h, @divTrunc(r + 15, 16) }, .group = 32 * nsg };
-    const args = [_]Array{ p.parts[0], p.parts[1], p.parts[2], c.sinks, c.kv_b.w, c.kv_b.scales, c.kv_b.biases, c.gate };
+    const args = [_]Array{ p[0], p[1], p[2], c.sinks, c.kv_b.w, c.kv_b.scales, c.kv_b.biases, c.gate };
     const out = try l.launch(g, &out_kernel, &args, at, &.{ .{ "NSG", nsg }, .{ "MAX_SPLITS", max_splits } }, 1, .{.{ &.{ r, h * value }, .bfloat16 }});
     return out[0];
 }
