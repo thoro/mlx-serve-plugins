@@ -77,7 +77,7 @@ pub fn rankBytes(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, c: *const 
 }
 
 const max_header = 100_000_000;
-const Tensor = struct { shape: []const u64, data_offsets: [2]u64 };
+const Tensor = struct { dtype: []const u8, shape: []const u64, data_offsets: [2]u64 };
 
 fn headerBytes(a: std.mem.Allocator, json: []const u8, c: *const Config, rank: u32) !u64 {
     const doc = try std.json.parseFromSliceLeaky(std.json.ArrayHashMap(std.json.Value), a, json, .{});
@@ -91,7 +91,9 @@ fn headerBytes(a: std.mem.Allocator, json: []const u8, c: *const Config, rank: u
         const t = try std.json.parseFromValueLeaky(Tensor, a, kv.value_ptr.*, .{ .ignore_unknown_fields = true });
         const bytes = try std.math.sub(u64, t.data_offsets[1], t.data_offsets[0]);
         const own = if (cut.names.contains(name)) null else try config.partOf(c, name, t.shape, rank);
-        sum += if (own) |p| @divExact(bytes, p.len) * (p.to - p.from) else bytes;
+        const held = if (own) |p| @divExact(bytes, p.len) * (p.to - p.from) else bytes;
+        // BF16 in the pack, F32 in the forward.
+        sum += if (config.wide(name) and std.mem.eql(u8, t.dtype, "BF16")) 2 * held else held;
     }
     return sum;
 }
@@ -114,7 +116,7 @@ test "hy41_tp: the bill counts the rows each layer caches, and a pass narrows un
     var b: abi.Bill = .{};
     bill(&p, &.{}, &b);
     try testing.expectEqual(2 * 3 * (64 + 8 + 16), b.kv_per_token);
-    try testing.expectEqual(2 * 3 * (64 + 8 + 3) * (24 + 2048), b.fixed_slot_bytes);
+    try testing.expectEqual(2 * (3 * (64 + 8 + 3) + 2 * 16) * (24 + 2048), b.fixed_slot_bytes);
     const need = b.prefill_bytes.?(&p, 1 << 20, 1024, 0, 0);
     try testing.expectEqual(1024, widestPass(&p, need, 1 << 20, 0, 1024));
     try testing.expectEqual(512, widestPass(&p, need - 1, 1 << 20, 0, 1024));

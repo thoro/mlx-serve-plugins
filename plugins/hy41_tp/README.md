@@ -28,14 +28,16 @@ hash heads for two tokens (rank 0) or for three (rank 1).
 | `config.zig` | claim, config, cache layout, the cut for two ranks |
 | `plugin.zig` | the table the server calls |
 | `src/trunk.zig` | the forward over all layers, load |
+| `src/rows.zig` | whose token each row of a forward is, its place, its rotary angles |
 | `src/weights.zig` | reads the pack, cut to one rank |
 | `src/streams.zig` | the four residual streams |
 | `src/attention.zig`, `src/indexer.zig` | latent attention, and which token groups an indexed layer reads |
 | `src/experts.zig` | router, experts, shared expert, dense layer |
 | `src/engram.zig` | n-gram hashes, tables and what they add to the streams |
 | `src/bill.zig` | memory for the server's admission |
-| `src/fast/` | Metal kernels, each with a plain way beside it |
-| `src/fixture.zig` | the tiny pack the tests build |
+| `src/fast/` | Metal kernels. A call outside a kernel's shapes takes the plain path |
+| `src/declined.zig` | logs why a call took the plain path |
+| `src/fixture.zig` | the packs the tests build: a tiny one, and one of the release's widths |
 
 ## Build and test
 

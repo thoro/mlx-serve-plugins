@@ -164,9 +164,9 @@ test "hy41_tp: a rank is billed what its load holds, every number once, from the
             var billed: u64 = 0;
             try testing.expect(table.dist.?.rankBytes().?(&b.t.parsed, .of(dir), @intCast(rank), 2, &billed).isOk());
             const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
-            // The pack has no head sizes, starts and multipliers of the Engram hashes, and no pad entry behind the map.
+            // The pack has no rotary frequencies, no head sizes, starts and multipliers of the Engram hashes, and no pad entry behind the map.
             const c = config.of(&b.t.parsed);
-            const made = c.engram_layer_ids.len * (8 * (2 * c.hashHeads() + 3) + 4);
+            const made = c.engram_layer_ids.len * (8 * (2 * c.hashHeads() + 3) + 4) + 3 * 4 * c.qk_rope_head_dim / 2;
             try testing.expectEqual(try heldBytes(&m.weights), billed + made);
         }
     }
