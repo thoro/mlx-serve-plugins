@@ -108,6 +108,17 @@ pub const Matrix = struct {
     }
 };
 
+/// A packed matrix `[lead.., inputs]` of zeros.
+pub fn blank(g: *l.Graph, lead: []const c_int, inputs: c_int, bits: c_int) !l.Packed {
+    var sh: [4]c_int = undefined;
+    @memcpy(sh[0..lead.len], lead);
+    const shape = sh[0 .. lead.len + 1];
+    shape[lead.len] = @divExact(inputs * bits, 32);
+    const w = try g.zeros(shape, .uint32);
+    shape[lead.len] = @divExact(inputs, 64);
+    return .{ .w = w, .scales = try g.zeros(shape, .bfloat16), .biases = try g.zeros(shape, .bfloat16) };
+}
+
 pub fn bf16(v: f32) f32 {
     return spec.fromBf16(spec.toBf16(v));
 }

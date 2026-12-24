@@ -15,6 +15,7 @@ static_assert(NPQ == 1 || NPQ == 4, "one or four tiles of the sums a simdgroup")
 using Part = metal::conditional_t<NPQ == 1, float, bfloat>;
 
 const int qi = int(threadgroup_position_in_grid.y), sp = int(threadgroup_position_in_grid.z);
+if (qi >= q_shape[0]) return;
 const int head0 = int(threadgroup_position_in_grid.x) * 16;
 const int H = int(threadgroups_per_grid.x) * 16, S = int(threadgroups_per_grid.z);
 const uint sg = simdgroup_index_in_threadgroup;

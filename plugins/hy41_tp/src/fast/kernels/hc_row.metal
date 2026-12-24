@@ -9,6 +9,7 @@
 constexpr int HC = 4, K = HC * D, SL = K / NT, NSG = TPG / 32;
 const int g = int(threadgroup_position_in_grid.x), tid = int(thread_index_in_threadgroup);
 const size_t row = threadgroup_position_in_grid.y;
+if (int(row) >= y_shape[0]) return;
 const uint lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
 
 threadgroup float ysum[NSG];

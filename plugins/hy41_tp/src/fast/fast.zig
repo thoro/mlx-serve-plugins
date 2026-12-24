@@ -16,4 +16,5 @@ test {
     _ = @import("hc_test.zig");
     _ = indexer;
     _ = @import("indexer_test.zig");
+    _ = @import("launch_test.zig");
 }

@@ -21,13 +21,17 @@ constexpr auto desc = matmul2d_descriptor(16, 32, GS, false, true, false, matmul
 matmul2d<desc, execution_simdgroup> op;
 tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> a(rows, dextents<int32_t, 2>(GS, 16));
 
-// MLX takes the plan for an input. No other launch reads this word, and the plan's launch runs before.
+// MLX takes the plan for an input. Each of the two products has a word of its own, zero before it and after it.
 device atomic_uint* next = (device atomic_uint*)(plan + 3 + 2 * S - uint(GATED));
 const uint sgs = threadgroups_per_grid.x * simdgroups_per_threadgroup;
 uint item = threadgroup_position_in_grid.x * simdgroups_per_threadgroup + sg;
 for (;; item += sgs) {
   if (PULL) item = simd_broadcast_first(lane == 0 ? atomic_fetch_add_explicit(next, 1u, memory_order_relaxed) : 0u);
-  if (item >= V * BLOCKS) break;
+  if (item >= V * BLOCKS) {
+    // Every simdgroup draws once in vain: the last of them leaves the counter at zero for the plan's next use.
+    if (PULL && lane == 0 && item + 1 == V * BLOCKS + sgs) atomic_store_explicit(next, 0u, memory_order_relaxed);
+    break;
+  }
   const uint v = item / BLOCKS, n0 = (item % BLOCKS) * 32;
   const uint s0 = plan[1 + v], held = plan[2 + v] - s0;
   const device uint* slots = plan + 2 + S + s0;

@@ -130,7 +130,8 @@ fn partials(g: *Graph, c: *const Call, q: Array, r: c_int, h: c_int) !struct { p
     for (args[1..][0..max_users], 0..) |*a, u| a.* = c.kv[if (u < c.kv.len) u else 0];
     args[max_users + 1] = c.picks orelse meta;
     args[max_users + 2] = meta;
-    const at: l.Grid = .{ .grid = .{ @divExact(h, 16) * 32 * s.simdgroups, r, s.splits }, .group = 32 * s.simdgroups };
+    const blocks = @divExact(h, 16);
+    const at: l.Grid = .{ .grid = .{ blocks * 32 * s.simdgroups, l.filled(r, blocks * s.splits, l.gpuCores()), s.splits }, .group = 32 * s.simdgroups };
     const parts = [_]c_int{ r, h, s.splits, latent };
     return .{ .splits = s.splits, .parts = try l.launch(g, &attn_kernel, &args, at, &.{ .{ "CHUNK", s.chunk }, .{ "GROUPS", groups }, .{ "GROUP", group }, .{ "PSG", s.simdgroups } }, 3, .{
         .{ &parts, if (r > decode_rows) .bfloat16 else .float32 }, .{ parts[0..3], .float32 }, .{ parts[0..3], .float32 },

@@ -98,9 +98,10 @@ pub fn plan(g: *Graph, ids: Array, rows: c_int, experts: c_int) !Array {
     return out[0];
 }
 
-var expert_kernel: l.Kernel = .{
+pub const expert_inputs = [_][*:0]const u8{ "x", "w", "s", "b", "ids", "lim", "plan" };
+pub var expert_kernel: l.Kernel = .{
     .name = "hy41tp_expert",
-    .inputs = &.{ "x", "w", "s", "b", "ids", "lim", "plan" },
+    .inputs = &expert_inputs,
     .outputs = &.{"out"},
     .body = @embedFile("kernels/expert.metal"),
     .header = nax_header,
@@ -117,10 +118,10 @@ pub fn spread(d: Shape, outputs: c_int, cores: c_int) struct { groups: c_int, pu
 
 const Product = struct { x: Array, w: l.Packed, inputs: c_int, outputs: c_int, gated: bool };
 
-fn product(g: *Graph, w: *const Weights, d: Shape, p: Product, ids: Array, lim: Array, by: Array) !Array {
-    const at = spread(d, p.outputs, @intCast(kit.mlx_device.device().gpu_cores));
+fn product(g: *Graph, kernel: *l.Kernel, w: *const Weights, d: Shape, p: Product, ids: Array, lim: Array, by: Array, cores: c_int) !Array {
+    const at = spread(d, p.outputs, cores);
     const args = [_]Array{ p.x, p.w.w, p.w.scales, p.w.biases, ids, lim, by };
-    const out = try l.launch(g, &expert_kernel, &args, .{ .grid = .{ at.groups * 64, 1, 1 }, .group = 64 }, &.{
+    const out = try l.launch(g, kernel, &args, .{ .grid = .{ at.groups * 64, 1, 1 }, .group = 64 }, &.{
         .{ "BITS", w.bits }, .{ "K", p.inputs }, .{ "N", p.outputs }, .{ "TOPK", topk }, .{ "GATED", @intFromBool(p.gated) }, .{ "PULL", @intFromBool(at.pull) },
     }, 1, .{.{ &.{ d.r * topk, p.outputs }, .bfloat16 }});
     return out[0];
@@ -133,11 +134,13 @@ var sum_kernel: l.Kernel = .{
     .body = @embedFile("kernels/expert_sum.metal"),
 };
 
-fn passes(g: *Graph, w: *const Weights, d: Shape, x: Array, ids: Array) !Parts {
+/// Both products over the latent rows `x` BF16 `[R, k]` by the plan `by`: each slot's part, `[R * 16, k]`. `half` gives `expert_kernel` and
+/// the GPU's cores; no core means that no launch pulls its items.
+pub fn passes(g: *Graph, kernel: *l.Kernel, w: *const Weights, x: Array, ids: Array, by: Array, cores: c_int) !Array {
+    const d = shapeOf(w, x).?;
     const lim = try g.fromSlice(f32, &.{w.limit}, &.{1});
-    const by = try plan(g, ids, d.r, d.experts);
-    const act = try product(g, w, d, .{ .x = x, .w = w.gate_up, .inputs = d.k, .outputs = d.n, .gated = true }, ids, lim, by);
-    return .{ .parts = try product(g, w, d, .{ .x = act, .w = w.down, .inputs = d.n, .outputs = d.k, .gated = false }, ids, lim, by) };
+    const act = try product(g, kernel, w, d, .{ .x = x, .w = w.gate_up, .inputs = d.k, .outputs = d.n, .gated = true }, ids, lim, by, cores);
+    return product(g, kernel, w, d, .{ .x = act, .w = w.down, .inputs = d.n, .outputs = d.k, .gated = false }, ids, lim, by, cores);
 }
 
 /// A prompt's, expert by expert. Null where one of the kit's kernels does not hold what it checks on its first use.
@@ -162,7 +165,10 @@ pub fn half(g: *Graph, w: *const Weights, h: Array, ids: Array, weights: Array) 
     if (refusal(g.s, w, h, ids, weights) != null) return null;
     const d = shapeOf(w, h).?;
     const x = try w.latent.times(g, h, 8);
-    const p = if (d.r <= decode_rows) try passes(g, w, d, x, ids) else (try sorted(g, w, d, x, ids)) orelse return null;
+    const p: Parts = if (d.r <= decode_rows)
+        .{ .parts = try passes(g, &expert_kernel, w, x, ids, try plan(g, ids, d.r, d.experts), l.gpuCores()) }
+    else
+        (try sorted(g, w, d, x, ids)) orelse return null;
     const joined = try l.launch(g, &sum_kernel, &.{ p.parts, weights, try w.shared.times(g, h, 8), p.place orelse ids }, .{ .grid = .{ @divExact(d.k + d.n, 4), d.r, 1 }, .group = 32 }, &.{
         .{ "N", d.k }, .{ "NS", d.n }, .{ "TOPK", topk }, .{ "SORTED", @intFromBool(p.place != null) },
     }, 1, .{.{ &.{ d.r, d.k + d.n }, .bfloat16 }});

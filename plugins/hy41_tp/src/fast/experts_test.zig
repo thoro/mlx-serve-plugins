@@ -65,26 +65,16 @@ test "hy41_tp experts: the grid holds an item a simdgroup, or fewer groups pull 
     }
 }
 
-fn blank(g: *l.Graph, lead: []const c_int, inputs: c_int, bits: c_int) !l.Packed {
-    var sh: [4]c_int = undefined;
-    @memcpy(sh[0..lead.len], lead);
-    const shape = sh[0 .. lead.len + 1];
-    shape[lead.len] = @divExact(inputs * bits, 32);
-    const w = try g.zeros(shape, .uint32);
-    shape[lead.len] = @divExact(inputs, 64);
-    return .{ .w = w, .scales = try g.zeros(shape, .bfloat16), .biases = try g.zeros(shape, .bfloat16) };
-}
-
 test "hy41_tp experts: a call it does not serve is declined by name" {
     var g = l.Graph.init(t.allocator, tk.stream());
     defer g.deinit();
     for ([_]c_int{ 4, 5, 6, 8 }) |bits| {
         const good: experts.Weights = .{
-            .latent = try blank(&g, &.{k}, hidden, 8),
-            .shared = try blank(&g, &.{2 * n}, hidden, 8),
-            .close = try blank(&g, &.{hidden}, k + n, 8),
-            .gate_up = try blank(&g, &.{ 512, 2, n }, k, bits),
-            .down = try blank(&g, &.{ 512, k }, n, bits),
+            .latent = try tk.blank(&g, &.{k}, hidden, 8),
+            .shared = try tk.blank(&g, &.{2 * n}, hidden, 8),
+            .close = try tk.blank(&g, &.{hidden}, k + n, 8),
+            .gate_up = try tk.blank(&g, &.{ 512, 2, n }, k, bits),
+            .down = try tk.blank(&g, &.{ 512, k }, n, bits),
             .bits = bits,
             .limit = limit,
         };
@@ -205,6 +195,28 @@ test "hy41_tp gpu experts: 4 bits at 1, 2, 17 and 128 rows, with experts more th
     try check(&b, 2, 24, &.{1});
     try check(&b, 17, 16, &.{ 0, 16 });
     try check(&b, 128, 24, &.{ 64, 127 });
+}
+
+test "hy41_tp gpu experts: a launch that pulls its items sees no count of the launch before, nor of an earlier use of the plan" {
+    try tk.needNax();
+    const rows = experts.decode_rows;
+    var b = try Block.init(4);
+    defer b.host.deinit();
+    var g = l.Graph.init(t.allocator, tk.stream());
+    defer g.deinit();
+    const w = try b.weights(&g);
+    const ids = try g.fromSlice(u32, try picks(&b.host, rows, bank), &.{ rows, topk });
+    const plan = try experts.plan(&g, ids, rows, bank);
+    for ([_]c_int{ n, k }) |outputs| try t.expect(experts.spread(.{ .r = rows, .k = k, .n = n, .experts = bank }, outputs, l.gpuCores()).pull);
+    // Other inputs each time, so that no slot left out can hold the right numbers from the time before.
+    for (0..20) |_| {
+        const x = try tk.bf16Array(&g, try b.host.normal(rows * k, 1), &.{ rows, k });
+        const want = try tk.words(&g, try experts.passes(&g, &experts.expert_kernel, &w, x, ids, plan, 0));
+        const got = try tk.words(&g, try experts.passes(&g, &experts.expert_kernel, &w, x, ids, plan, l.gpuCores()));
+        try t.expectEqualSlices(u16, want, got);
+        const counters = kit.mlx.mlx_array_data_uint32(plan).?[2 + 2 * rows * topk ..][0..2];
+        try t.expectEqual([2]u32{ 0, 0 }, counters.*);
+    }
 }
 
 test "hy41_tp gpu experts: 5, 6 and 8 bits" {
