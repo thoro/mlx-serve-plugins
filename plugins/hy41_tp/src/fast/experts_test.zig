@@ -209,3 +209,50 @@ test "hy41_tp gpu experts: 5, 6 and 8 bits" {
         try check(&b, 9, 20, &.{ 0, 8 });
     }
 }
+
+test "hy41_tp experts: a router with fewer experts than picks is declined" {
+    var g = l.Graph.init(t.allocator, tk.stream());
+    defer g.deinit();
+    try t.expectEqual(null, try experts.route(&g, try g.zeros(&.{ 2, 8 }, .float32), try g.zeros(&.{8}, .float32), 3.998));
+}
+
+test "hy41_tp gpu experts: the router's picks are the best of 512 with the bias, weighed without it" {
+    try tk.needNax();
+    var host = tk.Host.init(3);
+    defer host.deinit();
+    const bias = try host.normal(512, 0.05);
+    for ([_]usize{ 1, 8, 128, 2048 }) |rows| {
+        var g = l.Graph.init(t.allocator, tk.stream());
+        defer g.deinit();
+        const r: c_int = @intCast(rows);
+        const logits = try host.normal(rows * 512, 2);
+        // F32 numbers that BF16 does not hold.
+        for (logits) |*v| v.* += 1e-3 * host.prng.random().float(f32);
+        const got = (try experts.route(&g, try g.fromSlice(f32, logits, &.{ r, 512 }), try g.fromSlice(f32, bias, &.{512}), 3.998)) orelse return error.Declined;
+        try t.expect(l.is(got.ids, .uint32, &.{ r, topk }) and l.is(got.weights, .float32, &.{ r, topk }));
+        try kit.mlx.check(kit.mlx.mlx_array_eval(got.ids));
+        try kit.mlx.check(kit.mlx.mlx_array_eval(got.weights));
+        const ids = kit.mlx.mlx_array_data_uint32(got.ids).?[0 .. rows * topk];
+        const weights = kit.mlx.mlx_array_data_float32(got.weights).?[0 .. rows * topk];
+        for (0..rows) |i| {
+            var score: [512]f64 = undefined;
+            var keys: [512]f64 = undefined;
+            for (&score, &keys, logits[i * 512 ..][0..512], bias) |*p, *key, v, b| {
+                p.* = 1 / (1 + @exp(-@as(f64, v)));
+                key.* = p.* + b;
+            }
+            const mine = ids[i * topk ..][0..topk];
+            var taken: [512]bool = @splat(false);
+            var worst = std.math.inf(f64);
+            var sum: f64 = 0;
+            for (mine) |e| {
+                try t.expect(e < 512 and !taken[e]);
+                taken[e] = true;
+                worst = @min(worst, keys[e]);
+                sum += score[e];
+            }
+            for (keys, taken) |key, is| try t.expect(is or key <= worst + 1e-6);
+            for (mine, weights[i * topk ..][0..topk]) |e, w| try t.expectApproxEqRel(3.998 * score[e] / sum, w, 2e-6);
+        }
+    }
+}

@@ -14,7 +14,8 @@ const ops = kit.mlx_ops;
 const Array = l.Array;
 const Graph = l.Graph;
 
-const groups = .{ .attention = attention, .experts = routed, .streams = streams, .indexer = index };
+const hidden = 3072;
+const groups = .{ .attention = attention, .router = router, .experts = routed, .streams = streams, .indexer = index };
 
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
@@ -166,7 +167,6 @@ fn picks(random: std.Random, ids: [][experts.topk]u32, per: usize) usize {
 }
 
 fn routed(io: std.Io) !void {
-    const hidden = 3072;
     const k = 1536;
     const n = 768;
     var prng = std.Random.DefaultPrng.init(1);
@@ -198,6 +198,36 @@ fn routed(io: std.Io) !void {
             const dense = hidden * (k + 2 * n + k + n) * 68 / 64;
             try time(io, Experts.layers, named * expert / Experts.layers + dense, "{d} bits, {d} users x {d} rows, {d} experts read", .{ bits, s[0], s[1], named / Experts.layers }, &x);
         }
+    }
+}
+
+// ── router ──
+
+const Router = struct {
+    const layers = 41;
+    x: Array,
+    bias: Array,
+    weights: [layers]Array,
+
+    /// The product as the plain forward makes it, in F32, then the pick; a layer's input waits for the picks before it.
+    pub fn build(r: *const Router, g: *Graph) !Array {
+        var x = r.x;
+        for (&r.weights) |w| {
+            const to = (try experts.route(g, try g.matmul(x, w), r.bias, 3.998)) orelse return error.Declined;
+            x = try g.add(r.x, try g.sliceAxis(to.weights, 1, 0, 1));
+        }
+        return x;
+    }
+};
+
+fn router(io: std.Io) !void {
+    var g = Graph.init(std.heap.c_allocator, mlx.gpuStream());
+    defer g.deinit();
+    var x: Router = .{ .x = undefined, .bias = try normal(&g, &.{512}, .float32, 0.05), .weights = undefined };
+    for (&x.weights) |*w| w.* = try normal(&g, &.{ hidden, 512 }, .float32, 0.02);
+    for ([_]c_int{ 1, 8, 16, 128 }) |rows| {
+        x.x = try normal(&g, &.{ rows, hidden }, .float32, 1);
+        try time(io, Router.layers, hidden * 512 * 4, "{d} rows", .{rows}, &x);
     }
 }
 

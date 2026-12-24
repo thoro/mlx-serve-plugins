@@ -57,6 +57,15 @@ pub fn refusal(s: kit.mlx_ops.Stream, w: *const Weights, h: Array, ids: Array, w
     return if (l.ready(s)) null else .no_matrix_unit;
 }
 
+pub const Route = struct { ids: Array, weights: Array };
+
+/// Each row's 16 experts and their weights as `half` takes them: the sigmoids plus `bias` pick, the sigmoids over their sum times `scale`
+/// weigh. `logits` F32 `[R, experts]`, any number of rows. Null where the kit's router does not serve them.
+pub fn route(g: *Graph, logits: Array, bias: Array, scale: f32) !?Route {
+    const r = (try kit.blocks.moe.router_kernel.moeRouterTopK(g.s, logits, bias, topk, .sigmoid_bias, true, scale, .float32, 0, 0, null)) orelse return null;
+    return .{ .ids = try g.adopt(r.inds), .weights = try g.adopt(r.norm_scores) };
+}
+
 var plan_kernel: l.Kernel = .{
     .name = "hy41tp_expert_plan",
     .inputs = &.{"ids"},
