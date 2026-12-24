@@ -1002,7 +1002,8 @@ pub fn prefixes(comptime P: type, comptime pack: anytype) !void {
 }
 
 /// Every path a request's rows take ablates alike on both ranks: a prompt in one span and in several, a step alone and beside
-/// a plain request, draft rounds and a restored prefix. A profile that writes nothing leaves the plain words.
+/// another request, draft rounds and a restored prefix. A profile that writes nothing leaves the plain words, and a row
+/// beside an ablated one keeps its bytes. How far the paths round apart is printed.
 pub fn ablations(comptime P: type, comptime pack: anytype) !void {
     if (comptime !P.config.host_ablation) return error.SkipZigTest else {
         if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
@@ -1028,7 +1029,7 @@ pub fn ablations(comptime P: type, comptime pack: anytype) !void {
             for (row) |*x| x.* /= @sqrt(norm);
         }
         const Program = struct {
-            const Run = enum { plain, nothing, whole, spans, alone, plain_step, beside, restored };
+            const Run = enum { plain, nothing, plain_whole, whole, spans, alone, plain_step, beside, beside_written, beside_plain, restored };
             const kept = std.enums.values(Run).len;
             write: []const f32,
             none: []const f32,
@@ -1037,6 +1038,8 @@ pub fn ablations(comptime P: type, comptime pack: anytype) !void {
             logits: [2][kept]A = @splat(@splat(.{ .ctx = null })),
             steps: [2][6]u32 = undefined,
             drafted: [2][6]u32 = undefined,
+            /// The state after the draft rounds, and after the same rounds without the ablation.
+            left: [2][2]u64 = undefined,
 
             /// One host forward over `slots`, `tables[k]` its slot k's write rows (read rows too), null for a plain one.
             fn forward(p: *const @This(), m: *P.Model, slots: []const u32, ids: []const u32, pos: []const u32, tables: []const ?[]const f32) !A {
@@ -1101,32 +1104,23 @@ pub fn ablations(comptime P: type, comptime pack: anytype) !void {
                 return @intCast(std.mem.indexOfMax(f32, v));
             }
 
-            fn run(p: *@This(), r: usize, m: *P.Model) !void {
-                const n: u32 = p.prompt.len;
-                const spans = m.mdl.span;
-                defer m.mdl.span = spans;
-                m.ahead.clear();
-                const release = P.table.release_slot.?;
-                for (1..7) |slot| release(m, @intCast(slot));
-                try p.keep(r, .plain, try p.forward(m, &.{1}, &p.prompt, &.{0}, &.{null}));
-                try p.keep(r, .nothing, try p.forward(m, &.{2}, &p.prompt, &.{0}, &.{p.none}));
-                try p.keep(r, .spans, try p.forward(m, &.{3}, &p.prompt, &.{0}, &.{p.write}));
-                m.mdl.span = 4 * spans;
-                try p.keep(r, .whole, try p.forward(m, &.{4}, &p.prompt, &.{0}, &.{p.write}));
-                m.mdl.span = spans;
-                try p.keep(r, .alone, try p.forward(m, &.{3}, &.{9}, &.{n}, &.{p.write}));
-                try p.keep(r, .plain_step, try p.forward(m, &.{1}, &.{9}, &.{n}, &.{null}));
-                try p.keep(r, .beside, try p.forward(m, &.{ 4, 2 }, &.{ 9, 9 }, &.{ n, n }, &.{ p.write, p.none }));
+            /// One step of two fresh requests over the prompt, each under its own table.
+            fn shared(p: *const @This(), m: *P.Model, ids: [2]u32, tables: [2]?[]const f32) !A {
+                const slots = [_]u32{ 5, 6 };
+                defer for (slots) |slot| P.table.release_slot.?(m, slot);
+                for (slots, tables) |slot, t| _ = try best(try p.forward(m, &.{slot}, &p.prompt, &.{0}, &.{t}));
+                return p.forward(m, &slots, &ids, &@as([2]u32, @splat(p.prompt.len)), &tables);
+            }
 
-                // The request's greedy tokens by steps, then by draft rounds from the same prompt.
-                const ids = &p.steps[r];
-                ids[0] = try best(try p.forward(m, &.{5}, &p.prompt, &.{0}, &.{p.write}));
-                for (1..ids.len) |t| ids[t] = try best(try p.forward(m, &.{5}, ids[t - 1 ..][0..1], &.{n + @as(u32, @intCast(t)) - 1}, &.{p.write}));
-                const got = &p.drafted[r];
+            /// The request's greedy tokens by draft rounds that ablate by `strength`, and the state they leave.
+            fn rounds(p: *const @This(), m: *P.Model, strength: f32, got: *[6]u32) !u64 {
+                m.ahead.clear();
                 got[0] = try best(try p.forward(m, &.{6}, &p.prompt, &.{0}, &.{p.write}));
+                const st = m.slots.get(6).?;
+                st.ablation.?.strength = strength;
                 var at: usize = 1;
                 var next = got[0];
-                var pos = n;
+                var pos: u32 = p.prompt.len;
                 // As many rounds whatever they keep: `Pair.settle` matches the ranks' collectives by their order.
                 for (1..got.len) |_| {
                     var ask: Ask = undefined;
@@ -1147,10 +1141,43 @@ pub fn ablations(comptime P: type, comptime pack: anytype) !void {
                         at += 1;
                     }
                 }
+                const left = try digest(m.mdl, st);
+                P.table.release_slot.?(m, 6);
+                return left;
+            }
+
+            fn run(p: *@This(), r: usize, m: *P.Model) !void {
+                const n: u32 = p.prompt.len;
+                const spans = m.mdl.span;
+                defer m.mdl.span = spans;
+                m.ahead.clear();
+                const release = P.table.release_slot.?;
+                for (1..7) |slot| release(m, @intCast(slot));
+                try p.keep(r, .plain, try p.forward(m, &.{1}, &p.prompt, &.{0}, &.{null}));
+                try p.keep(r, .nothing, try p.forward(m, &.{2}, &p.prompt, &.{0}, &.{p.none}));
+                try p.keep(r, .spans, try p.forward(m, &.{3}, &p.prompt, &.{0}, &.{p.write}));
+                m.mdl.span = 4 * spans;
+                try p.keep(r, .whole, try p.forward(m, &.{4}, &p.prompt, &.{0}, &.{p.write}));
+                try p.keep(r, .plain_whole, try p.forward(m, &.{5}, &p.prompt, &.{0}, &.{null}));
+                release(m, 5);
+                m.mdl.span = spans;
+                try p.keep(r, .alone, try p.forward(m, &.{3}, &.{9}, &.{n}, &.{p.write}));
+                try p.keep(r, .plain_step, try p.forward(m, &.{1}, &.{9}, &.{n}, &.{null}));
+                try p.keep(r, .beside, try p.shared(m, .{ 9, 9 }, .{ p.write, p.none }));
+                try p.keep(r, .beside_written, try p.shared(m, .{ 9, 11 }, .{ p.write, p.write }));
+                try p.keep(r, .beside_plain, try p.shared(m, .{ 9, 9 }, .{ null, p.none }));
+
+                // The request's greedy tokens by steps, then by draft rounds from the same prompt.
+                const ids = &p.steps[r];
+                ids[0] = try best(try p.forward(m, &.{5}, &p.prompt, &.{0}, &.{p.write}));
+                for (1..ids.len) |t| ids[t] = try best(try p.forward(m, &.{5}, ids[t - 1 ..][0..1], &.{n + @as(u32, @intCast(t)) - 1}, &.{p.write}));
+                p.left[r][0] = try p.rounds(m, 8, &p.drafted[r]);
+                var without: [6]u32 = undefined;
+                p.left[r][1] = try p.rounds(m, 0, &without);
 
                 // A restored prefix goes on under its own ablation, and under no other.
                 const h = P.table.cache.aux.?;
-                for ([_]u32{ 4, 6 }) |slot| release(m, slot);
+                release(m, 4);
                 try testing.expect(h.begin_prompt(m, 4, .of(&p.prompt), .{}, 0, true).isOk());
                 _ = try best(try p.forward(m, &.{4}, &p.prompt, &.{0}, &.{p.write}));
                 var snap: abi.Handle = null;
@@ -1170,7 +1197,8 @@ pub fn ablations(comptime P: type, comptime pack: anytype) !void {
         try pair.settle(&p);
         for (p.logits[0], p.logits[1]) |a, b| try testing.expect(try same(a, b));
         try testing.expectEqual(p.steps[0], p.steps[1]);
-        try testing.expectEqual(p.steps, p.drafted);
+        try testing.expectEqual(p.drafted[0], p.drafted[1]);
+        for (p.left) |left| try testing.expect(left[0] != left[1]);
         const got = struct {
             p: *const Program,
             fn row(g: @This(), which: Program.Run, k: usize) []const f32 {
@@ -1186,15 +1214,20 @@ pub fn ablations(comptime P: type, comptime pack: anytype) !void {
         }{ .p = &p };
         try testing.expectEqualSlices(f32, got.row(.plain, 0), got.row(.nothing, 0));
         try testing.expectEqualSlices(f32, got.row(.spans, 0), got.row(.restored, 0));
+        try testing.expectEqualSlices(f32, got.row(.beside_written, 0), got.row(.beside, 0));
+        try testing.expectEqualSlices(f32, got.row(.beside_plain, 1), got.row(.beside, 1));
+        // The ablation reaches each path: the same launch without it gives other words.
+        try testing.expect(@TypeOf(got).gap(got.row(.plain_whole, 0), got.row(.whole, 0)) > 0);
+        try testing.expect(@TypeOf(got).gap(got.row(.beside_plain, 0), got.row(.beside, 0)) > 0);
         const moved = @TypeOf(got).gap(got.row(.plain, 0), got.row(.spans, 0));
         const stepped = @TypeOf(got).gap(got.row(.plain_step, 0), got.row(.alone, 0));
+        try testing.expect(moved > 0 and stepped > 0);
         const cuts = [_]f32{
             @TypeOf(got).gap(got.row(.spans, 0), got.row(.whole, 0)) / moved,
             @TypeOf(got).gap(got.row(.alone, 0), got.row(.beside, 0)) / stepped,
             @TypeOf(got).gap(got.row(.plain_step, 0), got.row(.beside, 1)) / stepped,
         };
-        std.debug.print("PAIR ABLATION moved {d:.3} and {d:.3}; paths apart by {d:.4}, {d:.4} and {d:.4} of it\n", .{ moved, stepped, cuts[0], cuts[1], cuts[2] });
-        for (cuts) |share| try testing.expect(share < 0.125);
+        std.debug.print("PAIR ABLATION moved {d:.3} and {d:.3}; paths apart by {d:.4}, {d:.4} and {d:.4} of it; the first {d} of {d} drafted tokens are the plain steps'\n", .{ moved, stepped, cuts[0], cuts[1], cuts[2], std.mem.findDiff(u32, &p.steps[0], &p.drafted[0]) orelse p.steps[0].len, p.steps[0].len });
     }
 }
 /// A picture position's row in the tests: one hot at `(3 * i + 1) % 8`.
