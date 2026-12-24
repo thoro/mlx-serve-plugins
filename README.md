@@ -12,5 +12,14 @@ from a staged plugin kit linked at `.kit/kit`.
 | [nemochonk_tp](plugins/nemochonk_tp) | model | NemoChonk Nano 95B-A7B and Flash 422B-A24B on two Macs, with the pack's own draft head |
 | [glm53_tp](plugins/glm53_tp) | model | GLM-5.3-Flash FP8 text on two Macs, split by tensor (marked packs only) |
 
-`MLX_SERVE_REF` is the mlx-serve commit the copied SDK blocks come from. `tools/copy_blocks.py` copies SDK files the kit
+## Two Macs
+
+`dsv41_tp`, `nemochonk_tp` and `glm53_tp` need server features that are partly still in open pull requests. The server
+builds in [thoro/mlx-serve](https://github.com/thoro/mlx-serve/releases) named `mac-<date>` have them, and the plugin
+release of the same date holds libraries built with that server's kit. Use both from one date, the same files on both
+Macs: a server whose plugin interface differs refuses the library or reads it wrongly. Each plugin's `MLX_SERVE_REF` names the server commit.
+
+## Copied SDK files
+
+The `MLX_SERVE_REF` in this folder is the mlx-serve commit the copied SDK blocks come from. `tools/copy_blocks.py` copies SDK files the kit
 does not export into a plugin, marked `copied_from`, with their imports rewired to the kit.
