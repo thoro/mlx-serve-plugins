@@ -23,21 +23,24 @@ fn skipsHere() bool {
 
 /// A draft round after the token `t1`.
 const Ask = struct {
+    slot: usize = 0,
     t1: u32,
     cap: u32,
     copy: []const u32 = &.{},
     stops: []const u32 = &.{},
-    /// Null: a greedy round. Else the host's two halves, which keep this many of the block's guesses.
+    /// Null: a greedy round. Else the host's two halves, which keep at most this many of the block's guesses. In a group
+    /// always two halves; null keeps those the trunk says itself.
     keep: ?u32 = null,
     temperature: f32 = 0,
     /// What a round costs by its guesses; empty: not timed.
     ms: []const f32 = &.{},
 
-    fn forward(ask: *const Ask, t1: *const [1]u32, at: *const [1]u32, cache: *const [1]abi.Handle) abi.Forward {
+    fn forward(ask: *const Ask, t1: *const [1]u32, request: *const [1]u32, at: *const [1]u32, cache: *const [1]abi.Handle) abi.Forward {
         return .{
             .mode = if (ask.keep == null) .decode else .verify,
             .rows = 1,
             .tokens = .of(t1),
+            .slots = .of(request),
             .positions = .of(at),
             .caches = .of(cache),
             .cache_ops = &unread,
@@ -55,15 +58,14 @@ const Ask = struct {
 const Job = union(enum) {
     read: A,
     draft: Ask,
-    /// A prompt for a slot of the company.
+    /// A new request's prompt, for a slot beside the rank's own.
     join: struct { usize, A },
     /// A token for the rank's own slot and each of the next.
     together: []const u32,
-    /// A round for its own slot and its company, verified and finished as one group.
-    group: [1 + company]Ask,
+    /// A round for each of these slots, verified and finished as one group.
+    group: []const Ask,
 };
 
-const company = 2;
 /// The slots beside a rank's own: with it, one more than a launch takes.
 const neighbours: usize = few_rows;
 
@@ -84,6 +86,8 @@ const Said = struct {
     logits: A = .{},
     law: A = .{},
     round: abi.Round = .{},
+    /// A group's, in the order it was asked.
+    rounds: [1 + neighbours]abi.Round = @splat(.{}),
 
     fn deinit(o: Said) void {
         for ([_]A{ o.logits, o.law }) |x| if (x.ctx != null) {
@@ -97,6 +101,9 @@ const Rank = struct {
     trunk: driver.Trunk,
     cache: driver.Cache,
     others: [neighbours]driver.Cache,
+    /// The host's id of the request in each slot.
+    requests: [1 + neighbours]u32 = undefined,
+    last_request: u32 = 1 + neighbours,
 
     fn open(dir: []const u8, pd: *const abi.PackDir, d: abi.DistOps, s: mlx.mlx_stream) !Rank {
         var t: driver.Trunk = .{ .table = &root.table, .s = s, .kv_step = false };
@@ -106,6 +113,7 @@ const Rank = struct {
         errdefer t.table.unload(t.model);
         var r: Rank = .{ .trunk = t, .cache = try .init(testing.allocator, fixture.layers), .others = undefined };
         for (&r.others) |*c| c.* = try .init(testing.allocator, fixture.layers);
+        for (&r.requests, 1..) |*id, i| id.* = @intCast(i);
         return r;
     }
 
@@ -174,16 +182,21 @@ const Rank = struct {
         return switch (job) {
             .read => |ids| .{ .logits = try r.step(ids) },
             .draft => |ask| r.draft(ask),
-            .join => |x| .{ .logits = try r.stepOn(&r.others[x[0]], x[1]) },
+            .join => |x| blk: {
+                r.last_request += 1;
+                r.requests[1 + x[0]] = r.last_request;
+                try empty(&r.others[x[0]]);
+                break :blk .{ .logits = try r.stepOn(&r.others[x[0]], x[1]) };
+            },
             .together => |tokens| .{ .logits = try r.together(tokens) },
-            .group => |*asks| r.group(asks),
+            .group => |asks| r.group(asks),
         };
     }
 
     /// The round, then the cut of the KV rows it did not keep, which is the host's.
     fn draft(r: *Rank, ask: Ask) !Said {
         const hooks = root.table.spec.?.native_drafter.?;
-        const f = ask.forward(&.{ask.t1}, &.{@intCast(r.cache.pos)}, &.{r.cache.slot.handle()});
+        const f = ask.forward(&.{ask.t1}, r.requests[0..1], &.{@intCast(r.cache.pos)}, &.{r.cache.slot.handle()});
         var out: abi.ForwardOut = .{};
         const m = r.trunk.model;
         if (!(if (ask.keep == null) hooks.step(m, &f, &out) else hooks.verify.?(m, &f, &out)).isOk()) return error.DraftFailed;
@@ -202,41 +215,58 @@ const Rank = struct {
         cache.pos = position;
     }
 
-    /// `draft` for every slot at once: the logits of all their rows, the one law asked for, and the last slot's round.
-    fn group(r: *Rank, asks: *const [1 + company]Ask) !Said {
+    /// `draft` for several slots at once: the logits of all their rows, the one law asked for, and the rounds with what
+    /// each kept.
+    fn group(r: *Rank, asks: []const Ask) !Said {
         const hooks = root.table.spec.?.native_drafter.?;
         const m = r.trunk.model;
         const n = asks.len;
-        var at: [n][1]u32 = undefined;
-        var handles: [n][1]abi.Handle = undefined;
-        var fs: [n]abi.Forward = undefined;
-        var outs: [n]abi.ForwardOut = @splat(.{});
-        var keep: [n]u32 = undefined;
-        for (r.slots()[0..n], asks, 0..) |cache, *ask, i| {
+        const most = 1 + neighbours;
+        var requests: [most]u32 = undefined;
+        var at: [most][1]u32 = undefined;
+        var handles: [most][1]abi.Handle = undefined;
+        var fs: [most]abi.Forward = undefined;
+        var outs: [most]abi.ForwardOut = @splat(.{});
+        var keep: [most]u32 = undefined;
+        for (asks, 0..) |*ask, i| {
+            const cache = r.slots()[ask.slot];
+            cache.slot = .{ .kv = &cache.kv, .ssm = cache.entries };
+            requests[i] = r.requests[ask.slot];
             at[i] = .{@intCast(cache.pos)};
             handles[i] = .{cache.slot.handle()};
-            fs[i] = ask.forward((&ask.t1)[0..1], &at[i], &handles[i]);
-            keep[i] = ask.keep.?;
+            fs[i] = ask.forward((&ask.t1)[0..1], requests[i..][0..1], &at[i], &handles[i]);
         }
-        if (!hooks.verify_group.?(m, &fs, &outs, n).isOk()) return error.DraftFailed;
+        if (!hooks.verify_group.?(m, &fs, &outs, @intCast(n)).isOk()) return error.DraftFailed;
         var g = kit.mlx_ops.Graph.init(testing.allocator, r.trunk.s);
         defer g.deinit();
-        var rows: [n]A = undefined;
+        var rows: [most]A = undefined;
         var law: A = .{};
-        for (&outs, &rows) |*out, *x| {
+        for (outs[0..n], rows[0..n]) |*out, *x| {
             x.* = try g.adopt(.{ .ctx = out.logits.ctx });
             if (out.draft_probs.ctx != null) law = try g.adopt(.{ .ctx = out.draft_probs.ctx });
         }
-        const all = try g.concat(&rows, 0);
-        try mlx.check(mlx.mlx_array_eval(all));
-        const last = outs[n - 1].round;
-        if (!hooks.finish_group.?(m, &.{ 0, 1, 2 }, &keep, &outs, n).isOk()) return error.DraftFailed;
-        for (r.slots()[0..n], keep, &outs) |cache, kept, *out| try settle(cache, 1 + kept, out, r.trunk.s);
+        const all = try g.concat(rows[0..n], 0);
+        const picks = try g.astype(try g.argmax(all, -1, false), .uint32);
+        try kit.mlx_ops.evalMany(&.{ all, picks });
+        var own = (mlx.mlx_array_data_uint32(picks) orelse return error.NoData)[0..mlx.mlx_array_size(picks)];
+        var said: Said = .{};
+        for (asks, outs[0..n], keep[0..n], said.rounds[0..n]) |*ask, *out, *kept, *round| {
+            round.* = out.round;
+            var same: u32 = 0;
+            while (same + 1 < round.n and own[same] == round.tokens[same + 1]) same += 1;
+            kept.* = @min(ask.keep orelse same, round.n - 1);
+            round.accepted = kept.*;
+            round.next_token = own[kept.*];
+            own = own[round.n..];
+        }
+        if (!hooks.finish_group.?(m, &requests, &keep, &outs, @intCast(n)).isOk()) return error.DraftFailed;
+        for (asks, keep[0..n], outs[0..n]) |*ask, kept, *out| try settle(r.slots()[ask.slot], 1 + kept, out, r.trunk.s);
         if (law.ctx != null) {
             try mlx.check(mlx.mlx_array_eval(law));
-            law = g.escape(law);
+            said.law = g.escape(law);
         }
-        return .{ .logits = g.escape(all), .law = law, .round = last };
+        said.logits = g.escape(all);
+        return said;
     }
 };
 
@@ -282,6 +312,8 @@ const Pair = struct {
     part: ?A = null,
     gathers: bool = false,
     joined: A = .{},
+    /// How often the ranks met.
+    meetings: usize = 0,
     /// Each rank's last result.
     last: [2]A = @splat(.{}),
     job: Job = undefined,
@@ -313,6 +345,7 @@ const Pair = struct {
         try mlx.check(mlx.mlx_array_eval(x));
         try p.follows();
         if (p.at == 0) {
+            p.meetings += 1;
             p.part = x;
             p.gathers = gathers;
             p.yield();
@@ -400,6 +433,7 @@ const Pair = struct {
             if (x.ctx != null) try kit.mlx_ops.expectBitEqual(x, y) else try testing.expect(y.ctx == null);
         }
         try testing.expectEqualDeep(a.round, b.round);
+        try testing.expectEqualDeep(a.rounds, b.rounds);
         return a;
     }
 };
@@ -818,14 +852,15 @@ test "glm53_tp: the draft layer has read the same pairs after rounds, plain step
     for (&got) |*x| try x.expectNear(&once);
 }
 
-/// The rows `[S, V]` of a round of every slot hold the plain words of each: `alike[k]` of slot k's `rows[k]` are its
-/// next plain tokens.
-fn expectPlain(said: *const Said, plain: []const Plain, at: []const usize, rows: []const usize, alike: []const usize) !void {
+/// The rows `[S, V]` of a round of every slot hold the plain words of each: at most `alike[k]` of slot k's rows are its
+/// next plain tokens. Moves `at` behind what each kept.
+fn expectPlain(said: *const Said, plain: []const Plain, at: []usize, alike: []const usize) !void {
     const got = (mlx.mlx_array_data_float32(said.logits) orelse return error.NoData)[0..mlx.mlx_array_size(said.logits)];
     var from: usize = 0;
-    for (plain, at, rows, alike) |*p, first, count, same| {
-        for (0..same) |i| for (p.rows[first + 1 + i], got[(from + i) * fixture.vocab ..][0..fixture.vocab]) |want, v| try testing.expectEqual(plan.bf16ToF32(want), v);
-        from += count;
+    for (plain, at, said.rounds[0..plain.len], alike) |*p, *first, *round, same| {
+        for (0..@min(same, round.rows)) |i| for (p.rows[first.* + 1 + i], got[(from + i) * fixture.vocab ..][0..fixture.vocab]) |want, v| try testing.expectEqual(plan.bf16ToF32(want), v);
+        from += round.rows;
+        first.* += 1 + round.accepted;
     }
     try testing.expectEqual(from * fixture.vocab, got.len);
 }
@@ -844,6 +879,9 @@ test "glm53_tp: slots past one launch's are read after the others and say the sa
     try testing.expectEqualSlices(u16, all[0..vocab], all[neighbours * vocab ..]);
 }
 
+/// The sums and the gather of one forward of the trunk with its logits.
+const one_forward = 2 * fixture.layers + 1;
+
 test "glm53_tp: several slots read together, a token or a draft round each, give the words each has alone, and leave what the draft layer reads" {
     if (skipsHere()) return error.SkipZigTest;
     var t: Setup = undefined;
@@ -852,7 +890,7 @@ test "glm53_tp: several slots read together, a token or a draft round each, give
     const pair = &t.pair;
     const a = t.arena.allocator();
     // The second slot goes from the attention that reads every row to the indexed one beside slots that do not.
-    var prompts: [1 + company]A = undefined;
+    var prompts: [3]A = undefined;
     for (&prompts, [_]usize{ 30, 1020, 5 }, [_]usize{ 0, 0, 77 }) |*p, rows, from| p.* = idsOf(try a.alloc(i32, rows), from);
     defer for (prompts) |p| {
         _ = mlx.mlx_array_free(p);
@@ -871,32 +909,34 @@ test "glm53_tp: several slots read together, a token or a draft round each, give
     _ = mlx.mlx_array_free(try pair.step(prompts[0]));
     for (prompts[1..], 0..) |prompt, i| (try pair.do(.{ .join = .{ i, prompt } })).deinit();
     // The tokens each slot has committed.
-    var at: [1 + company]usize = @splat(0);
+    var at: [3]usize = @splat(0);
     {
-        // Blocks of one length: a copy, guesses drawn from the layer's law and its likeliest ones.
-        const said = try pair.do(.{ .group = .{
+        // A copy, guesses drawn from the layer's law and its likeliest ones.
+        const said = try pair.do(.{ .group = &.{
             .{ .t1 = plain[0].tokens[0], .cap = 3, .copy = plain[0].tokens[1..4], .keep = 3 },
-            .{ .t1 = plain[1].tokens[0], .cap = 3, .keep = 0, .temperature = 1 },
-            .{ .t1 = plain[2].tokens[0], .cap = 3, .keep = 0 },
+            .{ .slot = 1, .t1 = plain[1].tokens[0], .cap = 3, .keep = 0, .temperature = 1 },
+            .{ .slot = 2, .t1 = plain[2].tokens[0], .cap = 3, .keep = 0 },
         } });
         defer said.deinit();
-        try expectPlain(&said, plain, &at, &.{ 4, 4, 4 }, &.{ 4, 1, 1 });
-        try testing.expectEqualSlices(c_int, &.{ 3, fixture.vocab }, mlx.getShape(said.law));
-        try testing.expectEqualSlices(u32, alone_guess.round.tokens[0..4], said.round.tokens[0..4]);
-        at = .{ 4, 1, 1 };
+        try expectPlain(&said, plain, &at, &.{ 4, 1, 1 });
+        try testing.expect(said.rounds[1].rows > 1);
+        try testing.expectEqualSlices(c_int, &.{ @intCast(said.rounds[1].rows - 1), fixture.vocab }, mlx.getShape(said.law));
+        try testing.expectEqualSlices(u32, alone_guess.round.tokens[0..4], said.rounds[2].tokens[0..4]);
     }
     for (0..12) |i| {
         if (i == 6) {
-            // Blocks of three lengths. One of the second slot's copies is right.
+            // Blocks of three lengths, in one forward. One of the second slot's copies is right.
             const copy = [_]u32{ plain[1].tokens[at[1] + 1], (plain[1].tokens[at[1] + 2] + 1) % fixture.vocab };
-            const said = try pair.do(.{ .group = .{
-                .{ .t1 = plain[0].tokens[at[0]], .cap = 7, .copy = plain[0].tokens[at[0] + 1 ..][0..7], .keep = 7 },
-                .{ .t1 = plain[1].tokens[at[1]], .cap = 2, .copy = &copy, .keep = 1 },
-                .{ .t1 = plain[2].tokens[at[2]], .cap = 0, .keep = 0 },
+            const before = pair.meetings;
+            const said = try pair.do(.{ .group = &.{
+                .{ .t1 = plain[0].tokens[at[0]], .cap = 5, .copy = plain[0].tokens[at[0] + 1 ..][0..5], .keep = 5 },
+                .{ .slot = 1, .t1 = plain[1].tokens[at[1]], .cap = 2, .copy = &copy, .keep = 1 },
+                .{ .slot = 2, .t1 = plain[2].tokens[at[2]], .cap = 0, .keep = 0 },
             } });
             defer said.deinit();
-            try expectPlain(&said, plain, &at, &.{ 8, 3, 1 }, &.{ 8, 2, 1 });
-            for (&at, [_]usize{ 8, 2, 1 }) |*x, kept| x.* += kept;
+            try testing.expectEqual(one_forward, pair.meetings - before);
+            try expectPlain(&said, plain, &at, &.{ 6, 2, 1 });
+            try testing.expect(said.rounds[0].rows > said.rounds[1].rows and said.rounds[1].rows > 1);
         }
         const said = try pair.do(.{ .together = &.{ plain[0].tokens[at[0]], plain[1].tokens[at[1]], plain[2].tokens[at[2]] } });
         defer said.deinit();
@@ -923,6 +963,183 @@ test "glm53_tp: several slots read together, a token or a draft round each, give
         const want: Pairs = try .of(&pair.ranks[0].cache);
         for (got) |*x| try x.expectNear(&want);
     }
+}
+
+/// A request of a full group: its prompt, and what it is asked in every round, with ids of no meaning.
+const Guest = struct {
+    prompt: []i32,
+    /// The ids the host copied, more for some requests than for others.
+    copies: usize,
+
+    fn of(a: std.mem.Allocator, i: usize) !Guest {
+        const prompt = try a.alloc(i32, if (i == 1) 1020 else 20 + 3 * i);
+        _ = mlx.mlx_array_free(idsOf(prompt, 91 * i));
+        return .{ .prompt = prompt, .copies = if (i % 4 == 0) 8 else i % 4 };
+    }
+
+    /// The `n`th id of round `turn`, the committed one first.
+    fn token(i: usize, turn: usize, n: usize) u32 {
+        return @intCast((i * 53 + turn * 101 + n * 29 + 5) % fixture.vocab);
+    }
+};
+
+fn bf16(a: std.mem.Allocator, x: A, s: mlx.mlx_stream) ![]const u16 {
+    var g = kit.mlx_ops.Graph.init(testing.allocator, s);
+    defer g.deinit();
+    const y = try g.astype(x, .bfloat16);
+    try mlx.check(mlx.mlx_array_eval(y));
+    return a.dupe(u16, try words(y));
+}
+
+test "glm53_tp: sixteen requests read their blocks in one forward, each row as near to its own words as a prompt's is, and keep no more memory for it" {
+    if (skipsHere()) return error.SkipZigTest;
+    var t: Setup = undefined;
+    try t.open();
+    defer t.close();
+    const pair = &t.pair;
+    const a = t.arena.allocator();
+    const turns = 3;
+    var guests: [few_rows]Guest = undefined;
+    for (&guests, 0..) |*x, i| {
+        x.* = try .of(a, i);
+        const prompt = call(@ptrCast(x.prompt));
+        defer _ = mlx.mlx_array_free(prompt);
+        (if (i == 0) try pair.do(.{ .read = prompt }) else try pair.do(.{ .join = .{ i - 1, prompt } })).deinit();
+    }
+    var rounds: [turns][few_rows]abi.Round = undefined;
+    var got: [turns][]const u16 = undefined;
+    var held: [turns]usize = undefined;
+    for (&rounds, &got, &held, 0..) |*said_rounds, *said_words, *bytes, turn| {
+        var asks: [few_rows]Ask = undefined;
+        for (&asks, &guests, 0..) |*ask, *x, i| {
+            const copy = try a.alloc(u32, x.copies);
+            for (copy, 1..) |*id, n| id.* = Guest.token(i, turn, n);
+            // The last round reads a token each.
+            const cap: u32 = if (turn + 1 < turns) @intCast(x.copies) else 0;
+            ask.* = .{ .slot = i, .t1 = Guest.token(i, turn, 0), .cap = cap, .copy = copy, .keep = @intCast((i + turn) % 4) };
+        }
+        const before = pair.meetings;
+        const said = try pair.do(.{ .group = &asks });
+        defer said.deinit();
+        try testing.expectEqual(one_forward, pair.meetings - before);
+        said_rounds.* = said.rounds[0..few_rows].*;
+        said_words.* = try bf16(a, said.logits, t.s);
+        bytes.* = kit.testing.parity.mlxSettledActiveBytes(t.s);
+        var rows: u32 = 0;
+        for (said_rounds) |x| rows += x.rows;
+        try testing.expect(if (turn == 0) rows == 64 else if (turn == 1) rows > few_rows else rows == few_rows);
+    }
+    // A verified row's states are 64 KB a KDA layer and rank.
+    try testing.expect(held[0] -| held[2] < 4 << 20);
+
+    var apart: [2]Distance = @splat(.{});
+    var from: [turns]usize = @splat(0);
+    for (&guests, 0..) |*x, i| {
+        var text: std.ArrayList(u32) = .empty;
+        try text.appendSlice(a, @ptrCast(x.prompt));
+        for (&pair.ranks) |*r| try r.clear();
+        const prompt = call(text.items);
+        defer _ = mlx.mlx_array_free(prompt);
+        _ = mlx.mlx_array_free(try pair.step(prompt));
+        for (&rounds, &got, &from, 0..) |*said_rounds, said_words, *first, turn| {
+            const round = &said_rounds[i];
+            const block = round.tokens[0..round.n];
+            for (block, 0..) |id, n| try testing.expectEqual(Guest.token(i, turn, n), id);
+            const said = try pair.do(.{ .draft = .{ .t1 = block[0], .cap = round.n - 1, .copy = block[1..], .keep = round.accepted } });
+            defer said.deinit();
+            const want = try bf16(a, said.logits, t.s);
+            apart[0].add(said_words[first.*..][0..want.len], want);
+            first.* += want.len;
+            // The same rows as the end of a prompt.
+            try Rank.empty(&t.whole.others[0]);
+            const whole = call(try std.mem.concat(a, u32, &.{ text.items, block }));
+            defer _ = mlx.mlx_array_free(whole);
+            for (&pair.ranks) |*r| try Rank.empty(&r.others[0]);
+            const read = try pair.do(.{ .join = .{ 0, whole } });
+            defer read.deinit();
+            const all = try words(read.logits);
+            apart[1].add(all[all.len - want.len ..], want);
+            try text.appendSlice(a, block[0 .. 1 + round.accepted]);
+        }
+    }
+try apart[0].expectNear(apart[1], got[0].len / fixture.vocab);
+}
+
+test "glm53_tp: requests that draft together say what each says alone, while others end, join or are cancelled" {
+    if (skipsHere()) return error.SkipZigTest;
+    var t: Setup = undefined;
+    try t.open();
+    defer t.close();
+    const pair = &t.pair;
+    const a = t.arena.allocator();
+    var prompts: [6]A = undefined;
+    for (&prompts, [_]usize{ 30, 1010, 5, 18, 47, 26 }, 0..) |*p, rows, i| p.* = idsOf(try a.alloc(i32, rows), 77 * i);
+    defer for (prompts) |p| {
+        _ = mlx.mlx_array_free(p);
+    };
+    const plain = try a.alloc(Plain, prompts.len);
+    for (plain, prompts) |*p, prompt| {
+        for (&pair.ranks) |*r| try r.clear();
+        p.* = try Plain.read(pair, prompt);
+    }
+    for (&pair.ranks) |*r| try r.clear();
+    _ = mlx.mlx_array_free(try pair.step(prompts[0]));
+    for (prompts[1..5], 0..) |prompt, i| (try pair.do(.{ .join = .{ i, prompt } })).deinit();
+    // Which text each slot says, and how much of it; a slot without one is out of the group.
+    var text = [_]?usize{ 0, 1, 2, 3, 4 };
+    var at: [5]usize = @splat(0);
+    for (0..9) |turn| {
+        var asks: [5]Ask = undefined;
+        var n: usize = 0;
+        for (text, at, 0..) |which, said, slot| if (which) |k| {
+            const tokens = plain[k].tokens[said..];
+            asks[n] = .{ .slot = slot, .t1 = tokens[0], .cap = 3 };
+            // Every third block is the host's copy, whose last id is wrong.
+            if ((turn + slot) % 3 == 0) asks[n].copy = try a.dupe(u32, &.{ tokens[1], tokens[2], (tokens[3] + 1) % fixture.vocab });
+            // Slot 2 is cancelled in this round.
+            if (turn == 3 and slot == 2) asks[n].keep = 0;
+            n += 1;
+        };
+        const said = try pair.do(.{ .group = asks[0..n] });
+        defer said.deinit();
+        for (asks[0..n], said.rounds[0..n]) |*ask, *round| {
+            const p = &plain[text[ask.slot].?];
+            const kept = 1 + round.accepted;
+            try testing.expectEqualSlices(u32, p.tokens[at[ask.slot]..][0..kept], round.tokens[0..kept]);
+            at[ask.slot] += kept;
+            try testing.expectEqual(p.tokens[at[ask.slot]], if (ask.keep == null) round.next_token else p.tokens[at[ask.slot]]);
+        }
+        if (turn == 3) {
+            (try pair.do(.{ .join = .{ 1, prompts[5] } })).deinit();
+            text[2] = 5;
+            at[2] = 0;
+        }
+        if (turn == 5) text[4] = null;
+    }
+}
+
+test "glm53_tp: a group reads fewer guesses for the request whose guesses do not stay" {
+    if (skipsHere()) return error.SkipZigTest;
+    var t: Setup = undefined;
+    try t.open();
+    defer t.close();
+    const pair = &t.pair;
+    var buf: [21]i32 = undefined;
+    for (0..4) |i| {
+        const prompt = idsOf(&buf, 31 * i);
+        defer _ = mlx.mlx_array_free(prompt);
+        (if (i == 0) try pair.do(.{ .read = prompt }) else try pair.do(.{ .join = .{ i - 1, prompt } })).deinit();
+    }
+    var rows: [4]u32 = undefined;
+    for (0..12) |turn| {
+        var asks: [4]Ask = undefined;
+        for (&asks, 0..) |*ask, i| ask.* = .{ .slot = i, .t1 = @intCast(3 + i + turn), .cap = 3, .keep = if (i == 1) 0 else 3 };
+        const said = try pair.do(.{ .group = &asks });
+        defer said.deinit();
+        for (&rows, said.rounds[0..4]) |*n, *round| n.* = round.rows;
+        if (turn == 0) try testing.expectEqual([4]u32{ 4, 4, 4, 4 }, rows);
+    }
+    try testing.expectEqual([4]u32{ 4, 1, 4, 4 }, rows);
 }
 
 /// What the draft layer keeps after a call: each pair's latent and index key, and the trunk's last output.

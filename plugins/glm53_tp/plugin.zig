@@ -66,9 +66,10 @@ pub const Model = struct {
     cfg: config.Config,
     rank: Rank,
     routers: []A,
-    /// The first `opened` are the blocks of a round between its two halves, a request each.
-    open: [drafts.max_group]drafts.Open = undefined,
-    opened: usize = 0,
+    /// The round between its two halves.
+    open: ?drafts.Open = null,
+    /// What the requests' rounds have kept.
+    book: budget.Book = .{},
     /// The guess after the last call, where that was a greedy round.
     ahead: ?drafts.Ahead = null,
 
@@ -79,10 +80,10 @@ pub const Model = struct {
         gpa.destroy(m);
     }
 
-    /// Lets go of blocks nobody will finish.
+    /// Lets go of a round nobody will finish.
     fn closeOpen(m: *Model) void {
-        for (m.open[0..m.opened]) |*o| o.deinit();
-        m.opened = 0;
+        if (m.open) |*o| o.deinit();
+        m.open = null;
     }
 };
 
@@ -117,7 +118,8 @@ pub fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream, d: abi.DistOps) !*M
     const sh: Shard = .{ .rank = d.rank, .size = d.world_size };
     const m = try gpa.create(Model);
     m.routers = &.{};
-    m.opened = 0;
+    m.open = null;
+    m.book = .{};
     m.ahead = null;
     errdefer m.free();
     m.cfg = pack.rankConfig(whole, sh.size);
@@ -182,17 +184,18 @@ fn draftVerifyGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.Forwa
     // Their requests are gone: the slots they were read into must not be touched.
     m.closeOpen();
     drafts.drop(&m.ahead);
-    drafts.verify(&m.rank, fs[0..n], outs[0..n], m.open[0..n]) catch |e| return failed("draft round", e);
-    m.opened = n;
+    m.open = drafts.verify(&m.rank, &m.book, fs[0..n], outs[0..n]) catch |e| return failed("draft round", e);
     return .ok;
 }
 
 /// The requests come in the order their verify took them.
 fn draftFinishGroup(mp: *anyopaque, _: [*]const u32, accepted: [*]const u32, outs: [*]abi.ForwardOut, n: u32) callconv(.c) Verdict {
     const m: *Model = @ptrCast(@alignCast(mp));
-    if (n == 0 or n != m.opened) return Verdict.refuse(.failed, "glm53_tp: another draft round is open, or none");
+    const o = if (m.open) |*o| o else return Verdict.refuse(.failed, "glm53_tp: no draft round is open");
+    if (n != o.n) return Verdict.refuse(.failed, "glm53_tp: another draft round is open");
     defer m.closeOpen();
-    for (m.open[0..n], accepted[0..n], outs[0..n]) |*o, kept, *out| out.round.position = o.close(&m.rank, kept + 1) catch |e| return failed("draft round", e);
+    o.close(&m.rank, accepted[0..n]) catch |e| return failed("draft round", e);
+    for (outs[0..n], o.at[0..n], accepted[0..n]) |*out, at, kept| out.round.position = at + 1 + kept;
     return .ok;
 }
 
@@ -214,13 +217,13 @@ fn run(m: *Model, ops: *const abi.CacheOps, f: *const abi.Forward, out: *abi.For
     while (at < rows) {
         const end = @min(rows, at + fp8.max_rows);
         const pos = [_]u32{f.positions.slice()[0] + @as(u32, @intCast(at))};
-        const st: layers.Step = .{ .slots = .{ .ops = ops, .caches = f.caches.slice(), .positions = &pos }, .eval_every = f.eval_every };
+        const st: layers.Step = .{ .slots = .{ .ops = ops, .caches = f.caches.slice(), .positions = &pos }, .counts = &.{end - at}, .eval_every = f.eval_every };
         const part: abi.Logits = if (end < rows and want == .last_row) .none else want;
         const span = try g.sliceAxis(ids, 1, at, end);
         // The draft layer reads every row's output.
         if (try layers.hidden(&m.rank, &st, span, if (m.rank.draft != null) .all_rows else part)) |h| {
             const output = try g.adopt(h);
-            if (m.rank.draft != null) try draft.remember(&m.rank, st.slots, span, output);
+            if (m.rank.draft != null) try draft.remember(&m.rank, st.slots, st.counts, span, output);
             if (part != .none) try hidden.append(gpa, output);
         }
         at = end;
@@ -231,6 +234,8 @@ fn run(m: *Model, ops: *const abi.CacheOps, f: *const abi.Forward, out: *abi.For
     if (f.logits == .none) return;
     out.logits = .{ .ctx = (try logitsOf(&m.rank, all, f.logits == .last_row)).ctx };
 }
+
+const one_each: [few_rows]c_int = @splat(1);
 
 /// A token for each of several slots, `few_rows` slots a launch.
 fn together(m: *Model, ops: *const abi.CacheOps, f: *const abi.Forward, out: *abi.ForwardOut) !void {
@@ -247,10 +252,10 @@ fn together(m: *Model, ops: *const abi.CacheOps, f: *const abi.Forward, out: *ab
         // Gathered before the next launch's sums: neither needs the other, so MLX would choose the order.
         if (logits.getLastOrNull()) |x| try kit.mlx_ops.asyncMany(&.{x});
         const end = @min(slots, at + few_rows);
-        const st: layers.Step = .{ .slots = .{ .ops = ops, .caches = f.caches.slice()[at..end], .positions = f.positions.slice()[at..end] } };
+        const st: layers.Step = .{ .slots = .{ .ops = ops, .caches = f.caches.slice()[at..end], .positions = f.positions.slice()[at..end] }, .counts = one_each[0 .. end - at] };
         const span = try g.sliceAxis(ids, 1, @intCast(at), @intCast(end));
         const output = try g.adopt((try layers.hidden(&m.rank, &st, span, .all_rows)).?);
-        if (m.rank.draft != null) try draft.remember(&m.rank, st.slots, span, output);
+        if (m.rank.draft != null) try draft.remember(&m.rank, st.slots, st.counts, span, output);
         try hidden.append(gpa, output);
         if (f.logits != .none) try logits.append(gpa, try g.adopt(try logitsOf(&m.rank, output, false)));
         at = end;

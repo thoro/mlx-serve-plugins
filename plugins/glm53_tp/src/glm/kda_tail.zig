@@ -115,25 +115,25 @@ pub fn serves(c: *const kit.bases.kda_hybrid.config.Config, s: mlx.mlx_stream) !
     return true;
 }
 
-/// The layer's part of the rows `x` `[1, S, H]` on the slots' states: a token of each slot, or one slot's verified block,
-/// whose rows each file the state after them for a rewind; null before a slot's first row.
-pub fn step(r: *const Rank, sl: Slots, li: u32, la: *const trunk.Kda, x: Array) !?Array {
+/// The layer's part of the rows `x` `[1, S, H]` on the slots' states, `counts[i]` rows of slot i: its token, or a verified
+/// block, whose rows each file the state after them for a rewind; null before a slot's first row.
+pub fn step(r: *const Rank, sl: Slots, counts: []const c_int, li: u32, la: *const trunk.Kda, x: Array) !?Array {
     const m = r.trunk;
     for (0..sl.len()) |i| if (sl.state(i, li, .conv).ctx == null or sl.state(i, li, .ssm).ctx == null) return null;
     var g = Graph.init(std.heap.c_allocator, m.s);
     defer g.deinit();
     const rows = mlx.getShape(x)[1];
-    const joined = if (rows > 1) try block.gates(&g, x, la) else null;
+    const joined = if (rows > 1 and rows <= block.max_rows) try block.gates(&g, x, la) else null;
     const z, const a, const b = joined orelse .{ try g.adopt(try m.mm(&la.z, x)), try g.adopt(try m.mm(&la.a, x)), try g.adopt(try m.mm(&la.b, x)) };
     const qkv = try g.adopt(try ranks.project(r, &la.qkv, x));
     // Undo the loader's transpose views so the kernel reads contiguous rows.
     const a2 = try g.transpose(la.a2.w, &.{ 1, 0 });
     const z2 = try g.transpose(la.z2.w, &.{ 1, 0 });
-    const each = @divExact(rows, @as(c_int, @intCast(sl.len())));
     var parts: [block.max_rows]Array = undefined;
-    for (parts[0..sl.len()], 0..) |*part, i| {
-        const from = each * @as(c_int, @intCast(i));
+    var from: c_int = 0;
+    for (parts[0..sl.len()], counts, 0..) |*part, each, i| {
         const end = from + each;
+        defer from = end;
         const out = try launch(&g, @intCast(m.c.linear_num_value_heads), .{
             .qkv = try g.sliceAxis(qkv, 1, from, end),
             .conv_state = sl.state(i, li, .conv),

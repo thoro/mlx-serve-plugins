@@ -16,39 +16,60 @@ const max_drafts = @import("../config.zig").max_drafts;
 const ranks = @import("rank.zig");
 const layers = @import("glm/forward.zig");
 const draft = @import("glm/draft.zig");
+const budget = @import("budget.zig");
 
 const Array = mlx.mlx_array;
 const Rank = ranks.Rank;
 
-/// A block the trunk has read, until its caller says how many of its rows stay.
+/// The most requests that draft as one group.
+pub const max_group = budget.max_requests;
+
+/// A round the trunk has read, a block a request, until its caller says how many rows of each stay.
 pub const Open = struct {
     ops: *const abi.CacheOps,
-    cache: [1]abi.Handle,
-    at: [1]u32,
-    /// The committed token and the guesses after it, `[1, S]`.
-    ids: Array,
-    /// The trunk's output for them, `[1, S, H]`.
-    output: Array,
+    n: usize,
+    caches: [max_group]abi.Handle = undefined,
+    at: [max_group]u32 = undefined,
+    /// The rows of each block: the committed token and the drafts after it.
+    counts: [max_group]c_int = undefined,
+    /// Where each request's record learns what stayed, and of which drafts.
+    records: [max_group]?*budget.Record = undefined,
+    kinds: [max_group]budget.Record.Kind = undefined,
+    /// The blocks one after the other `[1, S]`, and the trunk's output for them `[1, S, H]`.
+    ids: Array = .{},
+    output: Array = .{},
 
     fn slots(o: *const Open) Slots {
-        return .{ .ops = o.ops, .caches = &o.cache, .positions = &o.at };
+        return .{ .ops = o.ops, .caches = o.caches[0..o.n], .positions = o.at[0..o.n] };
     }
 
-    /// Keeps the first `keep` rows and returns the position after them. The host cuts the KV rows itself.
-    pub fn close(o: *const Open, r: *const Rank, keep: u32) !u32 {
+    /// Keeps the committed token and the first `accepted[i]` drafts of block i. The host cuts the KV rows itself.
+    pub fn close(o: *const Open, r: *const Rank, accepted: []const u32) !void {
         var g = Graph.init(std.heap.c_allocator, r.s());
         defer g.deinit();
-        const output = try o.kept(r, &g, keep);
-        try draft.remember(r, o.slots(), try g.sliceAxis(o.ids, 1, 0, @intCast(keep)), output);
-        return o.at[0] + keep;
+        var keep: [max_group]c_int = undefined;
+        for (keep[0..o.n], accepted) |*rows, n| rows.* = @intCast(n + 1);
+        const output = try o.kept(r, &g, keep[0..o.n]);
+        try draft.remember(r, o.slots(), keep[0..o.n], try o.leading(&g, o.ids, keep[0..o.n]), output);
+        for (o.records[0..o.n], o.kinds[0..o.n], o.counts[0..o.n], accepted) |record, kind, rows, n| if (record) |x| x.learn(kind, @intCast(rows - 1), n);
     }
 
-    /// Rewinds the trunk to the first `keep` rows, whose output this is.
-    fn kept(o: *const Open, r: *const Rank, g: *Graph, keep: u32) !Array {
-        const rows: u32 = @intCast(mlx.getShape(o.ids)[1]);
-        if (keep == 0 or keep > rows) return error.DraftRows;
-        try layers.rewind(r.trunk, o.slots(), rows, keep);
-        return g.sliceAxis(o.output, 1, 0, @intCast(keep));
+    /// Rewinds the trunk to the first `keep[i]` rows of block i, whose output this is.
+    fn kept(o: *const Open, r: *const Rank, g: *Graph, keep: []const c_int) !Array {
+        for (keep, o.counts[0..o.n]) |n, rows| if (n < 1 or n > rows) return error.DraftRows;
+        try layers.rewind(r.trunk, o.slots(), o.counts[0..o.n], keep);
+        return o.leading(g, o.output, keep);
+    }
+
+    /// The first `keep[i]` rows of each block of `x` `[1, S, ..]`.
+    fn leading(o: *const Open, g: *Graph, x: Array, keep: []const c_int) !Array {
+        var parts: [max_group]Array = undefined;
+        var from: c_int = 0;
+        for (parts[0..o.n], keep, o.counts[0..o.n]) |*part, n, rows| {
+            part.* = try g.sliceAxis(x, 1, from, from + n);
+            from += rows;
+        }
+        return g.concat(parts[0..o.n], 1);
     }
 
     pub fn deinit(o: *const Open) void {
@@ -107,23 +128,20 @@ fn leads(g: *Graph, logits: Array, ids: Array) !Array {
     return g.astype(try g.reshape(lead, &.{-1}), .float32);
 }
 
-/// The most requests that draft as one group. More of them decode as fast with a token each.
-pub const max_group = 3;
-
-/// A block just read: `logits` `[S, V]`, and the law `[S - 1, V]` its guesses were drawn from (null: none was drawn).
-const Block = struct { open: Open, logits: Array, law: ?Array };
-
-/// One request of a round, on the way to its `Block`.
+/// One request of a round.
 const Lane = struct {
     f: *const abi.Forward,
     cache: [1]abi.Handle,
     at: [1]u32,
     /// Behind the committed token's pair once the layer has read it.
     h: draft.History,
+    kind: budget.Record.Kind,
+    record: ?*budget.Record = null,
+    /// How many drafts its block holds: the host's copy, or as many guesses.
+    drafts: usize,
     /// The block, `[1, S]`.
     ids: Array = .{},
     law: ?Array = null,
-    done: bool = false,
     /// Set for a request alone whose rounds are timed: the block holds the guesses that are worth their rows.
     calib: ?*const Calibration = null,
     /// The layer's confidence in its first guesses, those a further one was weighed after.
@@ -133,12 +151,27 @@ const Lane = struct {
     fn init(l: *Lane, r: *const Rank, g: *Graph, f: *const abi.Forward) !void {
         if (f.tokens.len != 1 or f.caches.len != 1 or f.positions.len != 1) return error.DraftRound;
         const ops = f.cache_ops orelse return error.DraftRound;
-        l.* = .{ .f = f, .cache = .{f.caches.slice()[0]}, .at = .{f.positions.slice()[0]}, .h = undefined };
+        l.* = .{
+            .f = f,
+            .cache = .{f.caches.slice()[0]},
+            .at = .{f.positions.slice()[0]},
+            .h = undefined,
+            .kind = if (f.draft_ids.len > 0) .copy else .guess,
+            .drafts = if (f.draft_ids.len > 0) copied(f) else @min(f.accept_cap, max_drafts),
+        };
         l.h = .at(g, r.trunk.c, .{ .ops = ops, .caches = &l.cache, .positions = &l.at }, l.at[0]);
     }
 
+    /// The ids of the host's copy a round may read: none past a stop, which the trunk says itself.
+    fn copied(f: *const abi.Forward) usize {
+        const most = f.draft_ids.slice()[0..@min(f.draft_ids.len, f.accept_cap, budget.max_drafts)];
+        return for (most, 0..) |id, n| {
+            if (std.mem.indexOfScalar(u32, f.stop_ids.slice(), id) != null) break n;
+        } else most.len;
+    }
+
     fn guesses(l: *const Lane) usize {
-        return if (l.f.draft_ids.len > 0) 0 else @min(l.f.accept_cap, max_drafts);
+        return if (l.kind == .guess) l.drafts else 0;
     }
 
     /// How many guesses the round is worth, now that the last one made has the lead in `row` of `x`. Waits for it.
@@ -152,64 +185,37 @@ const Lane = struct {
 
     /// The committed token and the host's copy after it.
     fn told(l: *const Lane, g: *Graph) !Array {
-        var tokens: [ranks.few_rows]u32 = undefined;
+        var tokens: [1 + budget.max_drafts]u32 = undefined;
         tokens[0] = l.f.tokens.slice()[0];
-        var n: usize = 1;
-        const copy = l.f.draft_ids.slice();
-        for (copy[0..@min(copy.len, l.f.accept_cap, tokens.len - 1)]) |id| {
-            // The trunk itself says a stop, so none is read past.
-            if (std.mem.indexOfScalar(u32, l.f.stop_ids.slice(), id) != null) break;
-            tokens[n] = id;
-            n += 1;
-        }
-        return g.adopt(try host.hostIds(tokens[0..n]));
+        const n = if (l.kind == .copy) l.drafts else 0;
+        @memcpy(tokens[1..][0..n], l.f.draft_ids.slice()[0..n]);
+        return g.adopt(try host.hostIds(tokens[0 .. 1 + n]));
     }
 };
 
-/// Reads the rounds of `lanes` into the trunk, a request's copy where it carries one, else the draft layer's guesses;
-/// blocks of one length share a forward.
-fn read(r: *const Rank, g: *Graph, lanes: []Lane, ready: ?*const Ahead, blocks: []Block) !void {
+/// Reads the round of `lanes` into the trunk in one forward, a request's copy where it carries one, else the draft
+/// layer's guesses. The logits `[S, V]` are the graph's, the round the caller's.
+fn read(r: *const Rank, g: *Graph, lanes: []Lane, ready: ?*const Ahead) !struct { open: Open, logits: Array } {
     for (lanes) |*l| if (l.guesses() == 0) {
         l.ids = try l.told(g);
     };
     try guess(r, g, lanes, ready);
-    var said: ?Array = null;
-    for (lanes, 0..) |*first, k| {
-        if (first.done) continue;
-        // Gathered before the next block's sums: neither needs the other, so MLX would choose the order.
-        if (said) |x| try kit.mlx_ops.asyncMany(&.{x});
-        const rows = mlx.getShape(first.ids)[1];
-        var caches: [max_group]abi.Handle = undefined;
-        var at: [max_group]u32 = undefined;
-        var ids: [max_group]Array = undefined;
-        var which: [max_group]usize = undefined;
-        var n: usize = 0;
-        for (lanes[k..], k..) |*l, i| if (!l.done and mlx.getShape(l.ids)[1] == rows and @as(c_int, @intCast(n + 1)) * rows <= ranks.few_rows) {
-            caches[n] = l.cache[0];
-            at[n] = l.at[0];
-            ids[n] = l.ids;
-            which[n] = i;
-            l.done = true;
-            n += 1;
-        };
-        const sl: Slots = .{ .ops = first.f.cache_ops.?, .caches = caches[0..n], .positions = at[0..n] };
-        const output = try g.adopt((try layers.hidden(r, &.{ .slots = sl, .verify = true }, try g.concat(ids[0..n], 1), .all_rows)).?);
-        const logits = try g.adopt(try ranks.logits(r, output, false));
-        said = logits;
-        for (which[0..n], 0..) |i, part| {
-            const from = rows * @as(c_int, @intCast(part));
-            const l = &lanes[i];
-            blocks[i] = .{
-                .open = .{ .ops = sl.ops, .cache = l.cache, .at = l.at, .ids = l.ids, .output = try g.sliceAxis(output, 1, from, from + rows) },
-                .logits = try g.sliceAxis(logits, 0, from, from + rows),
-                .law = l.law,
-            };
-        }
+    var o: Open = .{ .ops = lanes[0].f.cache_ops.?, .n = lanes.len };
+    var ids: [max_group]Array = undefined;
+    for (lanes, 0..) |*l, i| {
+        o.caches[i] = l.cache[0];
+        o.at[i] = l.at[0];
+        o.counts[i] = mlx.getShape(l.ids)[1];
+        o.records[i] = l.record;
+        o.kinds[i] = l.kind;
+        ids[i] = l.ids;
     }
-    for (blocks[0..lanes.len]) |*b| {
-        b.open.ids = g.escape(b.open.ids);
-        b.open.output = g.escape(b.open.output);
-    }
+    const all = try g.concat(ids[0..lanes.len], 1);
+    const output = try g.adopt((try layers.hidden(r, &.{ .slots = o.slots(), .counts = o.counts[0..o.n], .verify = true }, all, .all_rows)).?);
+    const logits = try g.adopt(try ranks.logits(r, output, false));
+    o.ids = g.escape(all);
+    o.output = g.escape(output);
+    return .{ .open = o, .logits = logits };
 }
 
 /// The blocks `[1, 1 + n]` of the lanes that guess: `t1`, then the draft layer's likeliest tokens, or drawn from its own
@@ -317,13 +323,11 @@ pub fn step(r: *const Rank, ahead: *?Ahead, f: *const abi.Forward) !abi.Round {
         lane.h.window = try g.keep(a.tail);
     } else if (lane.guesses() == 0) {
         // The layer reads the committed token's pair on its way to a guess.
-        try draft.read(r, &g, (&lane.h)[0..1], try g.adopt(try host.hostIds(f.tokens.slice())), try lane.h.last());
+        try draft.read(r, &g, (&lane.h)[0..1], &.{1}, try g.adopt(try host.hostIds(f.tokens.slice())), try lane.h.last());
     }
     var calib: Calibration = if (ready) |a| a.calib else .{ .head = true };
     if (f.round_ms.len > lane.guesses()) lane.calib = &calib;
-    var blocks: [1]Block = undefined;
-    try read(r, &g, &lanes, ready, &blocks);
-    const block = &blocks[0];
+    const block = try read(r, &g, &lanes, ready);
     const o = &block.open;
     defer o.deinit();
     drop(ahead);
@@ -343,11 +347,11 @@ pub fn step(r: *const Rank, ahead: *?Ahead, f: *const abi.Forward) !abi.Round {
     for (lane.sure[0..@min(lane.known, n - 1, out.n)], 0..) |c, i| calib.observe(c, i < out.accepted);
     const row: c_int = @intCast(out.accepted);
     const turned: c_int = @intCast(n - out.n);
-    try h.settle(turned + 1, try o.kept(r, &g, out.n));
+    try h.settle(turned + 1, try o.kept(r, &g, &.{@intCast(out.n)}));
     try draft.History.submit(h[0..1]);
     out.position = o.at[0] + out.n;
     ahead.* = .{
-        .cache = o.cache[0],
+        .cache = o.caches[0],
         .at = o.at[0] + out.n,
         .token = out.next_token,
         .id = g.escape(try g.reshape(try g.sliceAxis(guesses, 0, row, row + 1), &.{ 1, 1 })),
@@ -366,34 +370,43 @@ pub fn drop(ahead: *?Ahead) void {
 }
 
 /// The first half of the rounds `fs`, which the host accepts itself: the blocks' logits and their guesses' laws go to
-/// `outs`.
-pub fn verify(r: *const Rank, fs: []const abi.Forward, outs: []abi.ForwardOut, opens: []Open) !void {
+/// `outs`. `book` holds what the requests' rounds have kept, which sets the rows of each.
+pub fn verify(r: *const Rank, book: *budget.Book, fs: []const abi.Forward, outs: []abi.ForwardOut) !Open {
     var g = Graph.init(std.heap.c_allocator, r.s());
     defer g.deinit();
     var all: [max_group]Lane = undefined;
+    var offers: [max_group]budget.Offer = undefined;
     const lanes = all[0..fs.len];
-    for (lanes, fs) |*l, *f| try l.init(r, &g, f);
-    var blocks: [max_group]Block = undefined;
-    try read(r, &g, lanes, null, &blocks);
-    errdefer for (blocks[0..fs.len]) |*b| b.open.deinit();
-    var wide: [max_group]Array = undefined;
-    var ids: [max_group]Array = undefined;
-    for (blocks[0..fs.len], wide[0..fs.len], ids[0..fs.len]) |*b, *w, *x| {
-        w.* = try g.astype(b.logits, .float32);
-        x.* = try hostTokens(&g, b.open.ids);
+    for (lanes, offers[0..fs.len], fs) |*l, *offer, *f| {
+        try l.init(r, &g, f);
+        if (f.slots.len != 1) return error.DraftRound;
+        const record = book.of(f.slots.slice()[0], f.draft_temperature > 0);
+        l.record = record;
+        offer.* = record.offer(l.kind, l.drafts);
     }
-    try kit.mlx_ops.asyncMany(wide[0..fs.len]);
-    try kit.mlx_ops.evalMany(ids[0..fs.len]);
-    for (outs, ids[0..fs.len]) |*out, x| {
-        const n = mlx.mlx_array_size(x);
+    // The host has weighed the drafts of a request alone.
+    if (lanes.len > 1) {
+        budget.share(offers[0..lanes.len]);
+        for (lanes, offers[0..lanes.len]) |*l, o| l.drafts = o.take;
+    }
+    const block = try read(r, &g, lanes, null);
+    const open = block.open;
+    errdefer open.deinit();
+    const wide = try g.astype(block.logits, .float32);
+    const ids = try hostTokens(&g, open.ids);
+    try kit.mlx_ops.asyncMany(&.{wide});
+    try kit.mlx_ops.evalMany(&.{ids});
+    const tokens = (mlx.mlx_array_data_uint32(ids) orelse return error.NoData)[0..mlx.mlx_array_size(ids)];
+    var from: usize = 0;
+    for (outs, lanes, open.counts[0..open.n]) |*out, *l, rows| {
+        const n: usize = @intCast(rows);
         out.round = .{ .n = @intCast(n), .rows = @intCast(n) };
-        @memcpy(out.round.tokens[0..n], (mlx.mlx_array_data_uint32(x) orelse return error.NoData)[0..n]);
+        @memcpy(out.round.tokens[0..n], tokens[from..][0..n]);
+        out.logits = .{ .ctx = g.escape(try g.sliceAxis(wide, 0, @intCast(from), @intCast(from + n))).ctx };
+        if (l.law) |law| out.draft_probs = .{ .ctx = g.escape(law).ctx };
+        from += n;
     }
-    for (outs, wide[0..fs.len], blocks[0..fs.len], opens) |*out, w, *b, *open| {
-        out.logits = .{ .ctx = g.escape(w).ctx };
-        if (b.law) |law| out.draft_probs = .{ .ctx = g.escape(law).ctx };
-        open.* = b.open;
-    }
+    return open;
 }
 
 const testing = std.testing;
