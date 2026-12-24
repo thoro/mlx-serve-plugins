@@ -5,6 +5,7 @@ const std = @import("std");
 const kit = @import("mlx_serve");
 const attn = @import("attn.zig");
 const experts = @import("experts.zig");
+const hc = @import("hc.zig");
 const l = @import("launch.zig");
 
 const mlx = kit.mlx;
@@ -12,7 +13,7 @@ const ops = kit.mlx_ops;
 const Array = l.Array;
 const Graph = l.Graph;
 
-const groups = .{ .attention = attention, .experts = routed };
+const groups = .{ .attention = attention, .experts = routed, .streams = streams };
 
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
@@ -196,5 +197,38 @@ fn routed(io: std.Io) !void {
             const dense = hidden * (k + 2 * n + k + n) * 68 / 64;
             try time(io, Experts.layers, named * expert / Experts.layers + dense, "{d} bits, {d} users x {d} rows, {d} experts read", .{ bits, s[0], s[1], named / Experts.layers }, &x);
         }
+    }
+}
+
+// ── hyper-connections ──
+
+const Sites = struct {
+    const count = 84;
+    x: hc.Streams,
+    sites: [count]hc.Site,
+
+    /// Each sublayer hands its input back as its output.
+    pub fn build(s: *const Sites, g: *Graph) !Array {
+        var x = s.x;
+        for (&s.sites) |*site| {
+            const in = (try hc.enter(g, x, site, .{ .norm = 1e-5, .hc = 1e-3, .magnitude = 1 })) orelse return error.Declined;
+            x = .{ .h = in.h, .gates = in.gates, .y = in.x, .norm = site.norm };
+        }
+        return x.y;
+    }
+};
+
+fn streams(io: std.Io) !void {
+    const d = 3072;
+    var g = Graph.init(std.heap.c_allocator, mlx.gpuStream());
+    defer g.deinit();
+    var s: Sites = undefined;
+    for (&s.sites) |*site| site.* = .{ .mixes = try normal(&g, &.{ 8, 4 * d }, .float32, 0.02), .scale = try normal(&g, &.{2}, .float32, 1), .base = try normal(&g, &.{8}, .float32, 1), .norm = try normal(&g, &.{d}, .float32, 1) };
+    for ([_]c_int{ 1, 2, 8, 16, 17, 32, 64, 128 }) |r| {
+        const rows: usize = @intCast(r);
+        s.x = .{ .h = try normal(&g, &.{ r, 4, d }, .float32, 1), .gates = try normal(&g, &.{ r, 8 }, .float32, 1), .y = try normal(&g, &.{ r, d }, .bfloat16, 1), .norm = try normal(&g, &.{d}, .float32, 1) };
+        // A row's own numbers: its streams read, written and read again.
+        const weights: usize = 8 * 4 * d * 4 * (if (r > hc.row_limit) (rows + 7) / 8 else rows);
+        try time(io, Sites.count, weights + rows * 3 * 4 * d * 4, "{d} rows", .{r}, &s);
     }
 }
