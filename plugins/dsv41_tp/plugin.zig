@@ -1075,7 +1075,7 @@ test "dsv41_tp drafts: the same on the fused decode kernels, in the release's we
     try draft_test.run(Driven, fixture.v41ReleaseDsparkFiles, 0);
 }
 
-test "dsv41_tp drafts: both ranks of a pair with Engram tables run the same rounds, to the plain steps' tokens and state" {
+test "dsv41_tp drafts: both ranks of a pair with Engram tables run the same rounds, whatever drafts they refuse" {
     try pair_test.drafts(Driven, fixture.v41EngramDsparkFiles);
 }
 

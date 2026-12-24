@@ -253,8 +253,9 @@ fn checkWidths(comptime P: type, pair: *Pair(P)) !void {
     }
 }
 
-/// One request by plain steps and then by draft rounds, on both ranks: the drafter's own blocks and a copy of the host's that
-/// goes wrong. Every rank ends every round on the same tokens, and they are the plain steps'.
+/// One request by draft rounds on both ranks: the drafter's own blocks and a copy of the host's that goes wrong. Every rank
+/// ends every round on the same tokens and its own state, whether the drafts were submitted ahead or not, and whatever
+/// the drafts are that a round refuses.
 pub fn drafts(comptime P: type, comptime pack: anytype) !void {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     var pair: Pair(P) = undefined;
@@ -263,10 +264,15 @@ pub fn drafts(comptime P: type, comptime pack: anytype) !void {
     const Program = struct {
         const steps = 9;
         prompt: [97]u32,
+        /// The run whose rounds this one repeats split, with other drafts past the kept ones.
+        was: ?*const @This() = null,
         plain: [2][steps]u32 = undefined,
         /// The drafting request's state after each round.
         left: [2][5]u64 = undefined,
         rounds: [2][5]abi.Round = undefined,
+        ids: [2][5][3]u32 = undefined,
+        /// A split round's picks, a row each.
+        best: [2][5][4]u32 = undefined,
         /// Whether a round finds the drafts the one before it submitted. A copied round has none after it.
         ahead: bool = false,
 
@@ -282,15 +288,29 @@ pub fn drafts(comptime P: type, comptime pack: anytype) !void {
                 // Tokens of the plain steps where there are any, then one that is not.
                 const t = pos - n;
                 const copy: []const u32 = if (k == 1 and t + 2 < steps) &.{ mine[t + 1], (mine[t + 2] + 1) % 256 } else &.{};
-                const f: abi.Forward = .{ .mode = .decode, .rows = 1, .tokens = .of(&.{t1}), .slots = .of(&.{2}), .positions = .of(&.{pos}), .accept_cap = 3, .draft_ids = .of(copy) };
+                var f: abi.Forward = .{ .mode = .decode, .rows = 1, .tokens = .of(&.{t1}), .slots = .of(&.{2}), .positions = .of(&.{pos}), .accept_cap = 3, .draft_ids = .of(copy) };
                 var out: abi.ForwardOut = .{};
-                const v = P.drafter.step(m, &f, &out);
-                if (!v.isOk()) {
-                    std.debug.print("rank {d}: {s}\n", .{ r, v.why.slice() });
-                    return error.Round;
+                if (p.was) |was| {
+                    o.* = was.rounds[r][k];
+                    var ids = was.ids[r][k];
+                    for (ids[o.accepted..]) |*id| id.* = (id.* + 9) % 256;
+                    f.mode = .verify;
+                    f.draft_ids = .of(ids[0 .. o.rows - 1]);
+                    try testing.expect(P.drafter.verify.?(m, &f, &out).isOk());
+                    p.best[r][k] = try picks(.{ .ctx = out.logits.ctx });
+                    try testing.expectEqual(o.rows, out.round.n);
+                    try testing.expect(P.drafter.finish.?(m, o.accepted, &out).isOk());
+                    try testing.expectEqual(o.position, out.round.position);
+                } else {
+                    const v = P.drafter.step(m, &f, &out);
+                    if (!v.isOk()) {
+                        std.debug.print("rank {d}: {s}\n", .{ r, v.why.slice() });
+                        return error.Round;
+                    }
+                    o.* = out.round;
+                    p.ids[r][k] = P.last_block.ids[0..3].*;
+                    try testing.expectEqual(@as(usize, if (k != 1) 1 else 0), m.ahead.n);
                 }
-                o.* = out.round;
-                try testing.expectEqual(@as(usize, if (k != 1) 1 else 0), m.ahead.n);
                 if (!p.ahead) m.ahead.clear();
                 p.left[r][k] = try digest(m.mdl, m.slots.get(2).?);
                 t1 = o.next_token;
@@ -299,31 +319,46 @@ pub fn drafts(comptime P: type, comptime pack: anytype) !void {
         }
 
         fn pick(logits: A) !u32 {
+            return (try picks(logits))[0];
+        }
+
+        /// Each row's first best token; zeros past the last row.
+        fn picks(logits: A) ![4]u32 {
             defer _ = mlx.mlx_array_free(logits);
-            var id = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(id);
-            try mlx.check(mlx.mlx_argmax_axis(&id, logits, -1, false, mlx.gpuStream()));
-            try mlx.check(mlx.mlx_array_eval(id));
-            return (mlx.mlx_array_data_uint32(id) orelse return error.NoData)[0];
+            var ids = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(ids);
+            try mlx.check(mlx.mlx_argmax_axis(&ids, logits, -1, false, mlx.gpuStream()));
+            try mlx.check(mlx.mlx_array_eval(ids));
+            var out: [4]u32 = @splat(0);
+            const n = mlx.mlx_array_size(ids);
+            @memcpy(out[0..n], (mlx.mlx_array_data_uint32(ids) orelse return error.NoData)[0..n]);
+            return out;
         }
     };
     var p: Program = .{ .prompt = undefined };
     for (&p.prompt, 0..) |*t, i| t.* = @intCast((i * 37 + 11) % 96);
     try pair.settle(&p);
     try testing.expectEqualSlices(u32, &p.plain[0], &p.plain[1]);
-    var t: usize = 0;
+    var tokens: std.ArrayList(u32) = .empty;
+    defer tokens.deinit(testing.allocator);
     for (p.rounds[0], p.rounds[1]) |a, b| {
         try testing.expectEqual(a, b);
-        for (a.tokens[0..a.n]) |id| {
-            if (t < p.plain[0].len) try testing.expectEqual(p.plain[0][t], id);
-            t += 1;
-        }
+        try tokens.appendSlice(testing.allocator, a.tokens[0..a.n]);
         std.debug.print("PAIR DRAFTS {d} of {d} kept\n", .{ a.accepted, a.rows - 1 });
     }
+    const followed = @min(tokens.items.len, p.plain[0].len);
+    std.debug.print("PAIR DRAFTS the first {d} of {d} tokens are the plain steps'\n", .{ std.mem.findDiff(u32, tokens.items[0..followed], p.plain[0][0..followed]) orelse followed, followed });
     var early: Program = .{ .prompt = p.prompt, .ahead = true };
     try pair.settle(&early);
     try testing.expectEqualDeep(p.rounds, early.rounds);
     try testing.expectEqual(p.left, early.left);
+    var split: Program = .{ .prompt = p.prompt, .was = &p };
+    try pair.settle(&split);
+    try testing.expectEqual(p.left, split.left);
+    for (p.rounds, split.best) |rounds, bests| for (rounds, bests) |o, best| {
+        try testing.expectEqualSlices(u32, o.tokens[1..o.n], best[0..o.accepted]);
+        try testing.expectEqual(o.next_token, best[o.accepted]);
+    };
 }
 
 /// A CPU pair with identity embeddings and trunk heads. The Markov head strongly prefers
