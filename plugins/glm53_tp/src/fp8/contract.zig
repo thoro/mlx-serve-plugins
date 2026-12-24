@@ -185,6 +185,8 @@ const Case = struct {
     path: fp.Path = .baseline,
     tiled: bool = false,
     plain: [2]Array = undefined,
+    /// The scales with no fault planted, for the kernel this one replaces.
+    grid: Array = .{},
     shape: Shape = undefined,
     args: [8]Array = undefined,
     q: []u32 = undefined,
@@ -323,6 +325,7 @@ const Case = struct {
         c.args[2] = try c.rig.inputRaw(.float32, grid[start..], std.mem.sliceAsBytes(sw));
         c.args[3] = c.args[1];
         c.args[4] = c.args[2];
+        c.grid = try c.rig.inputRaw(.float32, grid[start..], std.mem.sliceAsBytes(c.scales));
         const distinct = dyadic or (c.launch == &split_launch and fill == .random and c.fault != .weight_first);
         c.up_factor = if (distinct) -0.5 else 1;
         if (distinct) {
@@ -461,7 +464,7 @@ const Case = struct {
         };
         defer if (routes_opt) |r| r.deinit();
         const untiled = plain and c.tiled;
-        const w = fp.Weight{ .codes = if (untiled) c.plain[0] else c.args[1], .grid = c.args[2] };
+        const w = fp.Weight{ .codes = if (untiled) c.plain[0] else c.args[1], .grid = if (plain) c.grid else c.args[2] };
         const up = fp.Weight{ .codes = if (untiled) c.plain[1] else c.args[3], .grid = c.args[4] };
         const x = if (path == .baseline) c.original else if (c.arm == .gate) try c.directInput(null) else c.args[0];
         return fp.project(x, w, if (c.limit() == 0) null else up, routes_opt, c.limit(), c.dtype(), s);
