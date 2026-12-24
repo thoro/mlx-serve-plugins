@@ -37,8 +37,9 @@ pub const host_drafts = @hasField(abi.Caps, drafts_bit);
 pub const images_bit = "tensor_media";
 pub const host_images = @hasField(abi.Caps, images_bit);
 
-/// Whether the kit's ABI carries layered ablation tables. Without them the plugin serves no ablation.
-pub const host_ablation = @hasField(abi.Ablation, "rows");
+/// Whether the kit's ABI carries layered ablation tables, every field of them `ablation.zig` reads. Without them the
+/// plugin serves no ablation.
+pub const host_ablation = @hasField(abi.Ablation, "rows") and @hasField(abi.Ablation, "reads") and @hasField(abi.Ablation, "sites");
 
 /// Whether this load drafts (DSpark, `src/deepseek_v41/dspark.zig`).
 pub fn drafts(p: *const abi.Parsed) bool {
