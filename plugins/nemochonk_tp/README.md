@@ -19,7 +19,7 @@ enough). Every other NemoChonk pack stays with the server's own plugin. A marked
   and no draft round costs the head nothing from then on; if it drafts later, the head starts empty.
 - Copies the host finds in the prompt are checked in the same round as the drafts.
 - Prompts run in passes of up to 4,096 rows. `--prefill-chunk` sets another width.
-- The host's prompt cache. The head starts with an empty history after a restored prompt.
+- The host's prompt cache. The head starts with an empty history after a restored prompt, so fewer of its drafts hold there.
 
 Quantized (oQ) packs, pipeline mode, streamed experts and steering are not supported.
 

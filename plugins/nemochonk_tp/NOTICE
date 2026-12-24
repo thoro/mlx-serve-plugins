@@ -1,5 +1,5 @@
 The files under src/ marked copied_from, and src/kernels/, come from mlx-serve (https://github.com/ddalcu/mlx-serve)
-and from the thoro/mlx-serve branch perf/nc-combined at 18091d328, under its license:
+and from unpublished work on it (commit 18091d328 of thoro/mlx-serve), under its license:
 
 MIT License
 
