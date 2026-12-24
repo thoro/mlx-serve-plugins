@@ -1,0 +1,162 @@
+//! Two ranks of the tiny pack on one thread against the reference's numbers.
+
+const std = @import("std");
+const kit = @import("mlx_serve");
+const reference = @import("reference_test.zig");
+const fixture = @import("fixture.zig");
+const table = @import("../plugin.zig").table;
+const config = @import("../config.zig");
+
+const abi = kit.abi.plugin;
+const mlx = kit.mlx;
+const ops = kit.mlx_ops;
+const fiber = std.Io.fiber;
+const testing = std.testing;
+const Bench = reference.Bench;
+const A = mlx.mlx_array;
+
+/// The link between them. Rank 0 hands in its part and lets rank 1 run up to the same collective; rank 1 joins the two and lets rank 0
+/// go on with the result.
+const Pair = struct {
+    ranks: [2]Bench = undefined,
+    contexts: [2]fiber.Context = undefined,
+    at: usize = 0,
+    part: ?struct { x: A, gathers: bool } = null,
+    joined: ?A = null,
+    sums: usize = 0,
+    gathers: usize = 0,
+    parts: []const c_int = &.{},
+    second: anyerror!void = {},
+    done: bool = false,
+
+    var current: *Pair = undefined;
+
+    /// Both from the whole pack, or each from a pack with the part of rank `parts[rank]`.
+    fn open(p: *Pair, format: fixture.Format, parts: ?[2]u32) !void {
+        for (&p.ranks, 0..) |*b, rank| {
+            errdefer if (rank == 1) p.ranks[0].close();
+            try b.open(format, &.{ .ctx = p, .rank = @intCast(rank), .world_size = 2, .all_sum = &sum, .all_gather = &gather }, if (parts) |r| .{ .rank = r[rank], .size = 2 } else null);
+        }
+    }
+
+    fn close(p: *Pair) void {
+        for (&p.ranks) |*b| b.close();
+    }
+
+    fn sum(ctx: ?*anyopaque, x: abi.Array, out: *abi.Array) callconv(.c) abi.Verdict {
+        return meet(ctx, x, out, false);
+    }
+
+    fn gather(ctx: ?*anyopaque, x: abi.Array, out: *abi.Array) callconv(.c) abi.Verdict {
+        return meet(ctx, x, out, true);
+    }
+
+    fn meet(ctx: ?*anyopaque, x: abi.Array, out: *abi.Array, gathers: bool) abi.Verdict {
+        const p: *Pair = @ptrCast(@alignCast(ctx.?));
+        const y = p.join(.{ .ctx = x.ctx }, gathers) catch |e| return .named(.failed, @errorName(e));
+        out.* = .{ .ctx = y.ctx };
+        return .ok;
+    }
+
+    fn join(p: *Pair, x: A, gathers: bool) !A {
+        try ops.eval(x);
+        if (p.at == 0) {
+            (if (gathers) &p.gathers else &p.sums).* += 1;
+            p.part = .{ .x = x, .gathers = gathers };
+            p.yield();
+            defer p.joined = null;
+            return p.joined orelse error.RanksOutOfStep;
+        }
+        const first = p.part orelse return error.RanksOutOfStep;
+        p.part = null;
+        if (gathers != first.gathers or !std.mem.eql(c_int, ops.shape(first.x), ops.shape(x)) or ops.dtype(first.x) != ops.dtype(x)) return error.RanksOutOfStep;
+        var g = p.ranks[1].g.scope();
+        defer g.deinit();
+        const y = if (gathers) try g.concat(&.{ first.x, x }, 0) else try g.add(first.x, x);
+        try ops.eval(y);
+        p.joined = g.escape(y);
+        const mine = g.escape(y);
+        p.yield();
+        return mine;
+    }
+
+    /// A call of its own: inlined, optimised code keeps values across the switch in registers it does not restore.
+    noinline fn yield(p: *Pair) callconv(.c) void {
+        const from = p.at;
+        p.at ^= 1;
+        _ = fiber.contextSwitch(&.{ .old = &p.contexts[from], .new = &p.contexts[p.at] });
+    }
+
+    fn secondRank() callconv(.c) noreturn {
+        const p = current;
+        p.second = p.read(1);
+        p.done = true;
+        p.yield();
+        unreachable;
+    }
+
+    fn read(p: *Pair, rank: usize) !void {
+        var cache = try reference.newCache();
+        defer cache.deinit();
+        return p.ranks[rank].expectNear(&cache, 0, p.parts);
+    }
+
+    /// Both ranks read the reference's ids in `parts`, each held to its numbers, and say the same to the last bit.
+    fn expectNear(p: *Pair, parts: []const c_int) !void {
+        const stack = try testing.allocator.alignedAlloc(u8, .@"16", 16 << 20);
+        defer testing.allocator.free(stack);
+        current = p;
+        p.parts = parts;
+        p.done = false;
+        p.sums = 0;
+        p.gathers = 0;
+        const top = @intFromPtr(stack.ptr) + stack.len;
+        p.contexts[1] = switch (@import("builtin").cpu.arch) {
+            .aarch64 => .{ .sp = top, .fp = 0, .pc = @intFromPtr(&secondRank) },
+            .x86_64 => .{ .rsp = top - 8, .rbp = 0, .rip = @intFromPtr(&secondRank) },
+            else => return error.SkipZigTest,
+        };
+        const first = p.read(0);
+        if (!p.done) p.yield();
+        try p.second;
+        try first;
+        try testing.expect(p.done);
+        try testing.expectEqual(p.ranks[0].seen.final(), p.ranks[1].seen.final());
+        try testing.expectEqual(2 * fixture.layers * parts.len, p.sums);
+        // The Engram rows and the logits.
+        try testing.expectEqual(2 * parts.len, p.gathers);
+    }
+};
+
+test "hy41_tp: two ranks give the reference's streams and logits, with two sums a layer and two gathers" {
+    var p: Pair = .{};
+    try p.open(.{}, null);
+    defer p.close();
+    try p.expectNear(&.{98});
+    try p.expectNear(&.{ 37, 53, 1, 1, 1, 1, 1, 1, 1, 1 });
+}
+
+test "hy41_tp: packs cut for the two ranks give what the whole pack does, and a rank refuses the other's" {
+    const format: fixture.Format = .{ .bits = 4 };
+    var whole: Bench = undefined;
+    try whole.open(format, null, null);
+    defer whole.close();
+    const want = try whole.numbers();
+    var p: Pair = .{};
+    try testing.expectError(error.WeightLayout, p.open(format, .{ 1, 0 }));
+    for ([_]?[2]u32{ null, .{ 0, 1 } }) |parts| {
+        try p.open(format, parts);
+        defer p.close();
+        for (&p.ranks) |*b| b.want = want;
+        try p.expectNear(&.{ 90, 1, 7 });
+    }
+}
+
+test "hy41_tp: only two ranks share the model" {
+    const d = table.dist.?;
+    const mem: kit.sdk.fixture.MemDir = .{ .files = &.{} };
+    var parsed: abi.Parsed = .{};
+    try testing.expect(table.parse(&mem.packDir(), .of(fixture.config_json), .{}, null, true, &parsed).isOk());
+    defer table.free_parsed(&parsed);
+    try testing.expect(d.supportsTensor(&parsed, 2) and !d.supportsTensor(&parsed, 4) and !d.supportsPipeline(&parsed, 2));
+}
