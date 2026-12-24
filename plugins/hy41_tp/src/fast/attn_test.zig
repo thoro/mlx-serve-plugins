@@ -58,6 +58,30 @@ const Inputs = struct {
         return x;
     }
 
+    /// The rows of drafters' blocks: a user's KV is what each reads, up to its own row, with the block's rows as the last ones.
+    fn block(heads: usize, users: usize, per_user: usize, before: usize) !Inputs {
+        const x = try init(heads, users, per_user, before + per_user);
+        for (x.rows, 0..) |*r, i| r.* = .{ .user = @intCast(i / per_user), .first = 0, .count = @intCast(before + i % per_user + 1), .cap = @intCast(x.tokens) };
+        return x;
+    }
+
+    /// The call of `block`'s rows with the blocks' KV rows apart from what was before them. `rows` is as long as `x.rows`.
+    fn blockCall(x: *const Inputs, g: *l.Graph, arrays: []l.Array, rows: []attn.Row) !attn.Call {
+        var c = try x.call(g, arrays);
+        const per = x.rows.len / x.kv.len;
+        const before: c_int = @intCast(x.tokens - per);
+        var own: [attn.max_users]l.Array = undefined;
+        for (arrays, own[0..arrays.len]) |*a, *o| {
+            const all = try g.reshape(a.*, &.{ -1, attn.row_width });
+            o.* = try g.sliceAxis(all, 0, before, @intCast(x.tokens));
+            a.* = try g.sliceAxis(all, 0, 0, before);
+        }
+        for (rows, x.rows) |*r, own_row| r.* = .{ .user = own_row.user, .first = 0, .count = @intCast(before), .cap = @intCast(before) };
+        c.rows = rows;
+        c.own = try g.concat(own[0..arrays.len], 0);
+        return c;
+    }
+
     fn deinit(x: *Inputs) void {
         x.host.deinit();
     }
@@ -230,6 +254,26 @@ test "hy41_tp attention: a call it does not serve is declined by name" {
     try t.expectEqual(.rows, attn.refusal(g.s, &c));
 }
 
+test "hy41_tp attention: blocks that are too long, or whose rows read different tokens, are declined by name" {
+    var x = try Inputs.block(16, 2, 8, 4);
+    defer x.deinit();
+    var g = l.Graph.init(t.allocator, tk.stream());
+    defer g.deinit();
+    var kv: [2]l.Array = undefined;
+    var rows: [16]attn.Row = undefined;
+    var c = try x.blockCall(&g, &kv, &rows);
+    const reason = attn.refusal(g.s, &c);
+    try t.expect(reason == null or reason == .no_matrix_unit);
+    rows[9].count = 3;
+    try t.expectEqual(.reads, attn.refusal(g.s, &c));
+    rows[9] = rows[8];
+    rows[8].user = 0;
+    try t.expectEqual(.reads, attn.refusal(g.s, &c));
+    rows[8] = rows[9];
+    c.own = kv[0];
+    try t.expectEqual(.formats, attn.refusal(g.s, &c));
+}
+
 /// Rows of up to this distance pass: a query and a summed row are rounded to BF16 on the way, the result once more.
 const near = 0.008;
 
@@ -242,7 +286,11 @@ fn checkBy(x: *Inputs, rows: []const usize, read: *const attn.Read) !void {
     defer g.deinit();
     var kv: [attn.max_users]l.Array = undefined;
     const c = try x.call(&g, kv[0..x.kv.len]);
-    const got = try tk.words(&g, (try attn.attendBy(&g, &c, read)) orelse return error.Declined);
+    return expectNear(x, &g, rows, (try attn.attendBy(&g, &c, read)) orelse return error.Declined);
+}
+
+fn expectNear(x: *Inputs, g: *l.Graph, rows: []const usize, out: l.Array) !void {
+    const got = try tk.words(g, out);
     var worst: f64 = 0;
     for (rows) |r| for (0..x.heads) |h| {
         const w = try x.want(r, h);
@@ -301,6 +349,20 @@ test "hy41_tp gpu attention: indexed layers at 1, 8, 128 and a prompt's 200 rows
         var x = try Inputs.indexed(16, s[0], s[1], 4096);
         defer x.deinit();
         try check(&x, s[2]);
+    }
+}
+
+test "hy41_tp gpu attention: a drafter's blocks of 1 to 8 rows, up to 16 users, behind 2,048 tokens and behind one" {
+    try tk.needNax();
+    for ([_]struct { usize, usize, usize, []const usize }{ .{ 1, 7, 2048, &.{ 0, 3, 4, 6 } }, .{ 1, 1, 200, &.{0} }, .{ 3, 5, 125, &.{ 0, 4, 9, 14 } }, .{ 16, 7, 2045, &.{ 0, 111 } }, .{ 1, 8, 1, &.{ 0, 7 } } }) |s| {
+        var x = try Inputs.block(32, s[0], s[1], s[2]);
+        defer x.deinit();
+        var g = l.Graph.init(t.allocator, tk.stream());
+        defer g.deinit();
+        var kv: [attn.max_users]l.Array = undefined;
+        var rows: [attn.decode_rows]attn.Row = undefined;
+        const c = try x.blockCall(&g, kv[0..s[0]], rows[0..x.rows.len]);
+        try expectNear(&x, &g, s[3], (try attn.attend(&g, &c)) orelse return error.Declined);
     }
 }
 

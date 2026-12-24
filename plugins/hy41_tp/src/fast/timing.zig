@@ -16,7 +16,7 @@ const Array = l.Array;
 const Graph = l.Graph;
 
 const hidden = 3072;
-const groups = .{ .attention = attention, .router = router, .experts = routed, .streams = streams, .indexer = index, .apart = apart, .trials = tried, .wide = wide };
+const groups = .{ .attention = attention, .router = router, .experts = routed, .streams = streams, .indexer = index, .drafter = drafter, .apart = apart, .trials = tried, .wide = wide };
 
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
@@ -101,7 +101,8 @@ const Attention = struct {
     }
 };
 
-const Reads = struct { h: c_int, users: usize, per: usize, picks: c_int };
+/// `block`: the rows of drafters' blocks, behind so many tokens.
+const Reads = struct { h: c_int, users: usize, per: usize, picks: c_int = 0, block: usize = 0 };
 const window_prompt: Reads = .{ .h = 32, .users = 1, .per = 2048, .picks = 0 };
 
 fn attention(io: std.Io) !void {
@@ -120,17 +121,21 @@ fn attention(io: std.Io) !void {
     }) |s| try attended(io, s, &.{});
 }
 
+fn drafter(io: std.Io) !void {
+    for ([_]Reads{ .{ .h = 32, .users = 1, .per = 7, .block = 2041 }, .{ .h = 32, .users = 1, .per = 4, .block = 2041 }, .{ .h = 32, .users = 16, .per = 7, .block = 2041 } }) |s| try attended(io, s, &.{});
+}
+
 /// Times the plugin's reads and, beside them, the trial ones with so many rows to a load of the window.
 fn attended(io: std.Io, s: Reads, comptime together: []const c_int) !void {
     var g = Graph.init(std.heap.c_allocator, mlx.gpuStream());
     defer g.deinit();
     const n = s.users * s.per;
     const r: c_int = @intCast(n);
-    const tokens: c_int = if (s.picks > 0) 16384 else 2560;
+    const tokens: c_int = if (s.block > 0) @intCast(s.block) else if (s.picks > 0) 16384 else 2560;
     var rows: [attn.max_rows]attn.Row = undefined;
     for (rows[0..n], 0..) |*w, i| {
         const at: u32 = @intCast(@as(usize, @intCast(tokens)) - s.per + i % s.per);
-        w.* = if (s.picks > 0) .{ .user = @intCast(i / s.per), .first = at / 4 * 4, .count = at % 4 + 1, .cap = @intCast(tokens) } else .{ .user = @intCast(i / s.per), .first = at - 511, .count = 512, .cap = @intCast(tokens) };
+        w.* = if (s.block > 0) .{ .user = @intCast(i / s.per), .first = 0, .count = @intCast(s.block), .cap = @intCast(s.block) } else if (s.picks > 0) .{ .user = @intCast(i / s.per), .first = at / 4 * 4, .count = at % 4 + 1, .cap = @intCast(tokens) } else .{ .user = @intCast(i / s.per), .first = at - 511, .count = 512, .cap = @intCast(tokens) };
     }
     var kv: [Attention.layers][attn.max_users]Array = undefined;
     var x: Attention = .{ .calls = undefined };
@@ -146,18 +151,23 @@ fn attended(io: std.Io, s: Reads, comptime together: []const c_int) !void {
             .kv = k[0..s.users],
             .rows = rows[0..n],
             .picks = if (s.picks > 0) try g.fromSlice(i32, ids, &.{ r, s.picks }) else null,
+            .own = if (s.block > 0) try normal(&g, &.{ r, attn.row_width }, .bfloat16, 1) else null,
             .sinks = try normal(&g, &.{s.h}, .float32, 1),
             .gate = try normal(&g, &.{ r, s.h * attn.value }, .bfloat16, 1),
         };
     }
-    const read: usize = if (s.picks > 0) attn.budget else 512;
-    // A threadgroup of 16 heads loads its keys' rows for the scores and their latent parts again for the sums.
+    const read: usize = if (s.block > 0) s.block else if (s.picks > 0) attn.budget else 512;
+    // 16 heads of a row load its keys for the scores and their latent parts again for the sums, and their queries again for each 32 keys.
     const h: usize = @intCast(s.h);
     const loads = n * h / 16 * read * 2 * (attn.row_width + attn.latent);
-    const kv_b = h * (attn.key + attn.value) * (attn.latent + 32);
-    const bytes = loads + kv_b;
+    const kv_b = h * (attn.key + attn.value) * (attn.latent + 32) + n * h / 16 * read * attn.row_width;
+    const bytes = (if (s.block > 0) loads / s.per * ((s.per + 3) / 4) else loads) + kv_b;
     try time(io, Attention.layers, bytes, "{d} users x {d} rows, {d} heads, {d} tokens a row", .{ s.users, s.per, s.h, read }, &x);
     if (n == 1) try unfilled(io, Attention.layers, bytes, &x);
+    if (s.block > 0) {
+        for (&x.calls) |*c| c.own = null;
+        try time(io, Attention.layers, loads + kv_b, "  the same without the blocks' own tokens, a load for each row", .{}, &x);
+    }
     inline for (together) |rows_a_load| {
         x.read = trials.window(rows_a_load);
         try time(io, Attention.layers, loads / @as(comptime_int, rows_a_load) + kv_b, "  the same, {d} rows to a load", .{rows_a_load}, &x);

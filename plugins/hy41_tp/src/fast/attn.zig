@@ -21,6 +21,8 @@ pub const max_rows = 8192;
 /// More rows than this are a prompt's: they fill the GPU by themselves.
 pub const decode_rows = 128;
 pub const max_users = 16;
+/// Rows of a drafter's block.
+pub const max_block = 8;
 /// Tokens an indexed layer reads a row, its own group's among them.
 pub const budget = 2048;
 /// Tokens a group.
@@ -41,6 +43,9 @@ pub const Call = struct {
     rows: []const Row,
     /// The groups each row reads beside its run, i32 `[R, n]`, below zero none, only behind the others.
     picks: ?Array = null,
+    /// The rows' own KV rows, BF16 `[R, 576]`, where no cache holds them: a drafter's blocks, each the neighbouring rows of one user. All
+    /// rows of a block read the same `rows` from 0 on, and then the block's own up to themselves.
+    own: ?Array = null,
     /// F32 `[H]`.
     sinks: Array,
     /// linear_gate's product BF16 `[R, H * 256]`.
@@ -75,7 +80,25 @@ pub fn refusal(s: kit.mlx_ops.Stream, c: *const Call) ?Refusal {
         const sh = ops.shape(c.kv[x.user]);
         if (x.cap > sh[sh.len - 2]) return .reads;
     }
+    if (c.own) |own| {
+        if (!l.is(own, .bfloat16, &.{ r, row_width })) return .formats;
+        if (c.picks != null or n > decode_rows) return .reads;
+        var at: usize = 0;
+        while (at < n) {
+            const end = blockEnd(c.rows, at);
+            if (end - at > max_block) return .reads;
+            for (c.rows[at..end]) |x| if (x.first != 0 or x.count != c.rows[at].count) return .reads;
+            at = end;
+        }
+    }
     return if (l.ready(s)) null else .no_matrix_unit;
+}
+
+/// Where the rows of the user of row `at` end.
+fn blockEnd(rows: []const Row, at: usize) usize {
+    var end = at + 1;
+    while (end < rows.len and rows[end].user == rows[at].user) end += 1;
+    return end;
 }
 
 var absorb_kernel: l.Kernel = .{
@@ -93,15 +116,26 @@ fn absorb(g: *Graph, c: *const Call, r: c_int, h: c_int) !Array {
     return out[0];
 }
 
-fn names(comptime n: usize) [n + 3][*:0]const u8 {
-    var out: [n + 3][*:0]const u8 = undefined;
+/// "q", the users' KV rows, `more`, "meta".
+fn names(comptime more: [*:0]const u8) [max_users + 3][*:0]const u8 {
+    var out: [max_users + 3][*:0]const u8 = undefined;
     out[0] = "q";
-    for (0..n) |u| out[1 + u] = std.fmt.comptimePrint("kv{d}", .{u});
-    out[n + 1] = "picks";
-    out[n + 2] = "meta";
+    for (0..max_users) |u| out[1 + u] = std.fmt.comptimePrint("kv{d}", .{u});
+    out[max_users + 1] = more;
+    out[max_users + 2] = "meta";
     return out;
 }
-const attn_inputs = names(max_users);
+const attn_inputs = names("picks");
+const block_inputs = names("own");
+
+fn inputs(c: *const Call, q: Array, more: Array, meta: Array) [max_users + 3]Array {
+    var out: [max_users + 3]Array = undefined;
+    out[0] = q;
+    for (out[1..][0..max_users], 0..) |*a, u| a.* = c.kv[if (u < c.kv.len) u else 0];
+    out[max_users + 1] = more;
+    out[max_users + 2] = meta;
+    return out;
+}
 
 var attn_kernel: l.Kernel = .{
     .name = "hy41tp_attn_read",
@@ -133,16 +167,48 @@ pub fn partials(g: *Graph, c: *const Call, q: Array, r: c_int, h: c_int) anyerro
     const groups: c_int = if (c.picks) |p| kit.mlx_ops.shape(p)[1] else 0;
     const s = cut(c.rows.len, most + @as(usize, @intCast(groups)) * group);
     const meta = try facts(g, c.rows);
-    var args: [attn_inputs.len]Array = undefined;
-    args[0] = q;
-    for (args[1..][0..max_users], 0..) |*a, u| a.* = c.kv[if (u < c.kv.len) u else 0];
-    args[max_users + 1] = c.picks orelse meta;
-    args[max_users + 2] = meta;
-    const blocks = @divExact(h, 16);
-    const at: l.Grid = .{ .grid = .{ blocks * 32 * s.simdgroups, l.filled(r, blocks * s.splits, l.gpuCores()), s.splits }, .group = 32 * s.simdgroups };
+    const args = inputs(c, q, c.picks orelse meta, meta);
+    const wide = @divExact(h, 16);
+    const at: l.Grid = .{ .grid = .{ wide * 32 * s.simdgroups, l.filled(r, wide * s.splits, l.gpuCores()), s.splits }, .group = 32 * s.simdgroups };
     const parts = [_]c_int{ r, h, s.splits, latent };
     return l.launch(g, &attn_kernel, &args, at, &.{ .{ "CHUNK", s.chunk }, .{ "GROUPS", groups }, .{ "GROUP", group }, .{ "PSG", s.simdgroups } }, 3, .{
         .{ &parts, if (r > decode_rows) .bfloat16 else .float32 }, .{ parts[0..3], .float32 }, .{ parts[0..3], .float32 },
+    });
+}
+
+var block_kernel: l.Kernel = .{
+    .name = "hy41tp_attn_block",
+    .inputs = &block_inputs,
+    .outputs = &.{ "pacc", "pm", "pl" },
+    .body = @embedFile("kernels/attn_block.metal"),
+    .header = nax_header,
+};
+
+/// `partials` for the rows of blocks (`Call.own`): four rows and 16 heads share each load of a key.
+fn blocks(g: *Graph, c: *const Call, q: Array, r: c_int, h: c_int) anyerror![3]Array {
+    var fours: [decode_rows][8]i32 = undefined;
+    var n: usize = 0;
+    var most: usize = 0;
+    var at: usize = 0;
+    while (at < c.rows.len) {
+        const end = blockEnd(c.rows, at);
+        const x = c.rows[at];
+        var from = at;
+        while (from < end) : (from += 4) {
+            fours[n] = .{ @intCast(x.user), @intCast(from), @intCast(@min(4, end - from)), @intCast(from - at), @intCast(x.count), 0, 0, 0 };
+            n += 1;
+        }
+        most = @max(most, x.count + end - at);
+        at = end;
+    }
+    const rows: c_int = @intCast(n);
+    const meta = try g.fromSlice(i32, @as([*]const i32, @ptrCast(&fours))[0 .. 8 * n], &.{ rows, 8 });
+    const args = inputs(c, q, c.own.?, meta);
+    const splits: c_int = @intCast((most + 127) / 128);
+    const wide = @divExact(h, 16);
+    const parts = [_]c_int{ r, h, splits, latent };
+    return l.launch(g, &block_kernel, &args, .{ .grid = .{ wide * 512, l.filled(rows, wide * splits, l.gpuCores()), splits }, .group = 512 }, &.{}, 3, .{
+        .{ &parts, .bfloat16 }, .{ parts[0..3], .float32 }, .{ parts[0..3], .float32 },
     });
 }
 
@@ -156,7 +222,7 @@ var out_kernel: l.Kernel = .{
 
 /// o_proj's input, BF16 `[R, H * 256]`: every head's values times its gate. Null where `refusal` names a reason.
 pub fn attend(g: *Graph, c: *const Call) !?Array {
-    return attendBy(g, c, &partials);
+    return attendBy(g, c, if (c.own != null) &blocks else &partials);
 }
 
 /// `attend` with the reads made by `read`, which must serve the call.

@@ -9,6 +9,7 @@
 const std = @import("std");
 const kit = @import("mlx_serve");
 const fast = @import("fast/fast.zig");
+const declined = @import("declined.zig");
 const weights = @import("weights.zig");
 const attn = @import("attention.zig");
 const ff = @import("experts.zig");
@@ -218,27 +219,36 @@ fn attention(cfg: *const Config, m: *const attn.Attention, g: *Graph, from: []co
     const own = try attn.rowsOf(g, try m.kv_a.times(g, x), m.kv_norm, angles, cfg.rms_norm_eps);
     const keys = try g.a.alloc(A, from.len);
     defer g.a.free(keys);
-    const runs = try g.a.alloc(fast.attn.Row, from.len * each);
-    defer g.a.free(runs);
+    const reads = try g.a.alloc(fast.attn.Row, from.len * each);
+    defer g.a.free(reads);
     for (from, keys, 0..) |*f, *k, u| {
-        const before = try history(g, f, layer);
-        const at: c_int = @intCast(u * each);
-        const all = try g.concat(&.{ before, try g.sliceAxis(own, 0, at, at + @as(c_int, @intCast(each))) }, 0);
-        const cap = shape(all)[0];
-        k.* = try g.reshape(all, &.{ 1, 1, cap, shape(all)[1] });
-        const first: u32 = @intCast(shape(before)[0] + 1);
-        for (runs[u * each ..][0..each], first..) |*r, n| r.* = .{ .user = @intCast(u), .first = 0, .count = @intCast(n), .cap = @intCast(cap) };
+        k.* = try history(g, f, layer);
+        const n: u32 = @intCast(shape(k.*)[0]);
+        @memset(reads[u * each ..][0..each], .{ .user = @intCast(u), .first = 0, .count = n, .cap = n });
     }
-    const values = try attn.attend(cfg, g, &.{
+    var call: fast.attn.Call = .{
         .q = try m.q_b.times(g, try normed(g, try m.q_a.times(g, x), m.q_norm, cfg.rms_norm_eps)),
         .angles = angles,
         .kv_b = m.kv_b.codes(),
         .kv = keys,
-        .rows = runs,
+        .rows = reads,
+        .own = own,
         .sinks = m.sinks,
         .gate = try m.gate.times(g, x),
-    }, m.kv_b.bits);
-    return m.out.times(g, values);
+    };
+    if (try fast.attn.attend(g, &call)) |y| return m.out.times(g, y);
+    declined.note(.attention, fast.attn.refusal(g.s, &call));
+    call.own = null;
+    for (keys, 0..) |*k, u| {
+        const at: c_int = @intCast(u * each);
+        const all = try g.concat(&.{ k.*, try g.sliceAxis(own, 0, at, at + @as(c_int, @intCast(each))) }, 0);
+        k.* = try g.reshape(all, &.{ 1, 1, shape(all)[0], shape(all)[1] });
+        for (reads[u * each ..][0..each], 1..) |*r, more| {
+            r.count += @intCast(more);
+            r.cap = @intCast(shape(all)[0]);
+        }
+    }
+    return m.out.times(g, try attn.attend(cfg, g, &call, m.kv_b.bits));
 }
 
 /// The likeliest token of each block row `h`, corrected by the one picked before it.
