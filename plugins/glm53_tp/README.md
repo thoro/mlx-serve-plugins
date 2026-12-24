@@ -42,7 +42,8 @@ experts, layer capture. There are no settings.
   those likeliest to stay, by what each request's rounds have kept, while they give more tokens a millisecond. A round
   of up to 16 rows keeps every request's bits, and up to three requests never get a wider one. A wider round runs on a
   prompt's kernels and sums, which round differently: where two tokens are nearly equal, a reply can take the other one
-  and go on from there.
+  and go on from there. On 16 texts of 32 rows each, 13 of the 512 rows (2.5 %) had another first choice in such a round
+  than alone, and 10 when they were read as a prompt.
 
 ## What it needs
 

@@ -66,6 +66,8 @@ const Job = union(enum) {
     together: []const u32,
     /// A round for each of these slots, verified and finished as one group.
     group: []const Ask,
+    /// The same, but nobody finishes it.
+    leave: []const Ask,
 };
 
 /// The slots beside a rank's own: with it, one more than a launch takes.
@@ -187,6 +189,7 @@ const Rank = struct {
             .read => |ids| .{ .logits = try r.step(ids) },
             .draft => |ask| r.draft(ask),
             .join => |x| blk: {
+                r.release(1 + x[0]);
                 r.last_request += 1;
                 r.requests[1 + x[0]] = r.last_request;
                 try empty(&r.others[x[0]]);
@@ -194,8 +197,14 @@ const Rank = struct {
             },
             .more => |x| .{ .logits = try r.stepOn(&r.others[x[0]], x[1]) },
             .together => |tokens| .{ .logits = try r.together(tokens) },
-            .group => |asks| r.group(asks),
+            .group => |asks| r.group(asks, true),
+            .leave => |asks| r.group(asks, false),
         };
+    }
+
+    /// The request in `slot` has ended.
+    fn release(r: *Rank, slot: usize) void {
+        root.table.release_slot.?(r.trunk.model, r.requests[slot]);
     }
 
     /// The round, then the cut of the KV rows it did not keep, which is the host's.
@@ -221,8 +230,8 @@ const Rank = struct {
     }
 
     /// `draft` for several slots at once: the logits of all their rows, the one law asked for, and the rounds with what
-    /// each kept.
-    fn group(r: *Rank, asks: []const Ask) !Said {
+    /// each kept. One that nobody `finishes` says nothing, and refuses the finish of another.
+    fn group(r: *Rank, asks: []const Ask, finishes: bool) !Said {
         const hooks = root.table.spec.?.native_drafter.?;
         const m = r.trunk.model;
         const n = asks.len;
@@ -232,7 +241,7 @@ const Rank = struct {
         var handles: [most][1]abi.Handle = undefined;
         var fs: [most]abi.Forward = undefined;
         var outs: [most]abi.ForwardOut = @splat(.{});
-        var keep: [most]u32 = undefined;
+        var keep: [most]u32 = @splat(0);
         for (asks, 0..) |*ask, i| {
             const cache = r.slots()[ask.slot];
             cache.slot = .{ .kv = &cache.kv, .ssm = cache.entries };
@@ -254,6 +263,12 @@ const Rank = struct {
         const all = try g.concat(rows[0..n], 0);
         const picks = try g.astype(try g.argmax(all, -1, false), .uint32);
         try kit.mlx_ops.evalMany(&.{ all, picks });
+        if (!finishes) {
+            try testing.expect(!hooks.finish_group.?(m, &requests, &keep, &outs, @intCast(n - 1)).isOk());
+            std.mem.swap(u32, &requests[0], &requests[1]);
+            try testing.expect(!hooks.finish_group.?(m, &requests, &keep, &outs, @intCast(n)).isOk());
+            return .{};
+        }
         var own = (mlx.mlx_array_data_uint32(picks) orelse return error.NoData)[0..mlx.mlx_array_size(picks)];
         var said: Said = .{};
         for (asks, outs[0..n], keep[0..n], said.rounds[0..n]) |*ask, *out, *kept, *round| {
@@ -1162,7 +1177,7 @@ test "glm53_tp: a reply that moves between rounds of few rows and of many has th
     try apart[0].expectNear(apart[1], rounds.len);
 }
 
-test "glm53_tp: requests that draft together say what each says alone, while others end, join, are cancelled or have their prompt read" {
+test "glm53_tp: requests that draft together say what each says alone, while others end, join, have their prompt read or are lost with their round" {
     if (skipsHere()) return error.SkipZigTest;
     var t: Setup = undefined;
     try t.open();
@@ -1197,10 +1212,17 @@ test "glm53_tp: requests that draft together say what each says alone, while oth
             asks[n] = .{ .slot = slot, .t1 = tokens[0], .cap = 3 };
             // Every third block is the host's copy, whose last id is wrong.
             if ((turn + slot) % 3 == 0) asks[n].copy = try a.dupe(u32, &.{ tokens[1], tokens[2], (tokens[3] + 1) % fixture.vocab });
-            // Slot 2 is cancelled in this round.
-            if (turn == 3 and slot == 2) asks[n].keep = 0;
             n += 1;
         };
+        if (turn == 3) {
+            // The last two were a round of their own, which nobody finishes. Their requests are gone.
+            n = 3;
+            std.mem.swap(Ask, &asks[2], &asks[3]);
+            (try pair.do(.{ .leave = asks[n..5] })).deinit();
+            for (&pair.ranks) |*r| for (asks[n..5]) |*ask| r.release(ask.slot);
+            text[2] = null;
+            text[4] = null;
+        }
         const said = try pair.do(.{ .group = asks[0..n] });
         defer said.deinit();
         for (asks[0..n], said.rounds[0..n]) |*ask, *round| {
@@ -1208,18 +1230,15 @@ test "glm53_tp: requests that draft together say what each says alone, while oth
             const kept = 1 + round.accepted;
             try testing.expectEqualSlices(u32, p.tokens[at[ask.slot]..][0..kept], round.tokens[0..kept]);
             at[ask.slot] += kept;
-            try testing.expectEqual(p.tokens[at[ask.slot]], if (ask.keep == null) round.next_token else p.tokens[at[ask.slot]]);
+            try testing.expectEqual(p.tokens[at[ask.slot]], round.next_token);
         }
-        if (turn == 3) {
-            (try pair.do(.{ .join = .{ 1, first_pass } })).deinit();
-            text[2] = null;
-        }
+        if (turn == 3) (try pair.do(.{ .join = .{ 1, first_pass } })).deinit();
         if (turn == 4) {
             (try pair.do(.{ .more = .{ 1, prompts[5] } })).deinit();
             text[2] = 5;
             at[2] = 0;
         }
-        if (turn == 5) text[4] = null;
+        if (turn == 6) text[3] = null;
     }
 }
 
@@ -1238,8 +1257,8 @@ test "glm53_tp: a group reads fewer guesses for the request whose guesses do not
         (if (i == 0) try pair.do(.{ .read = prompt }) else try pair.do(.{ .join = .{ i - 1, prompt } })).deinit();
     }
     var rows: [4]u32 = undefined;
+    var asks: [4]Ask = undefined;
     for (0..12) |turn| {
-        var asks: [4]Ask = undefined;
         for (&asks, 0..) |*ask, i| ask.* = .{ .slot = i, .t1 = @intCast(3 + i + turn), .cap = 3, .keep = if (i == 1) 0 else 3 };
         const said = try pair.do(.{ .group = &asks });
         defer said.deinit();
@@ -1247,6 +1266,43 @@ test "glm53_tp: a group reads fewer guesses for the request whose guesses do not
         if (turn == 0) try testing.expectEqual([4]u32{ 4, 4, 4, 4 }, rows);
     }
     try testing.expectEqual([4]u32{ 4, 1, 4, 4 }, rows);
+    // That one ends, and its id names another request, whose third guess is not worth a row beside those that keep all.
+    for (&pair.ranks) |*r| r.release(1);
+    const said = try pair.do(.{ .group = &asks });
+    defer said.deinit();
+    try testing.expectEqual(3, said.rounds[1].rows);
+    asks[3].slot = 0;
+    try testing.expectError(error.DraftFailed, pair.do(.{ .group = &asks }));
+}
+
+test "glm53_tp: a group weighs a sampled request's first guesses alike, whether or not a copy was read before" {
+    if (skipsHere()) return error.SkipZigTest;
+    var t: Setup = undefined;
+    try t.open();
+    defer t.close();
+    const pair = &t.pair;
+    var buf: [21]i32 = undefined;
+    var rows: [3]u32 = @splat(0);
+    for (&rows, [_]struct { bool, f32 }{ .{ false, 0.8 }, .{ true, 0.8 }, .{ true, 0 } }) |*sum, x| {
+        var asks: [3]Ask = undefined;
+        for (&asks, 0..) |*ask, i| {
+            const prompt = idsOf(&buf, 31 * i);
+            defer _ = mlx.mlx_array_free(prompt);
+            (try pair.do(.{ .join = .{ i, prompt } })).deinit();
+            ask.* = .{ .slot = 1 + i, .t1 = @intCast(3 + i), .cap = 1, .copy = &.{5}, .keep = 1 };
+        }
+        if (x[0]) (try pair.do(.{ .group = &asks })).deinit();
+        for (&asks) |*ask| {
+            ask.copy = &.{};
+            ask.cap = 3;
+            ask.temperature = x[1];
+        }
+        const said = try pair.do(.{ .group = &asks });
+        defer said.deinit();
+        for (said.rounds[0..3]) |*round| sum.* += round.rows;
+    }
+    try testing.expectEqual(rows[0], rows[1]);
+    try testing.expect(rows[2] > rows[0]);
 }
 
 /// What the draft layer keeps after a call: each pair's latent and index key, and the trunk's last output.

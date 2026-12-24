@@ -36,7 +36,7 @@ fn headMm(s: mlx.mlx_stream, x: Array, w: Array, transpose: bool) !Array {
 pub const Step = struct {
     /// One slot, or up to `ranks.few_rows` of them.
     slots: Slots,
-    /// The rows of each, one slot after the other: a prompt's of one slot alone, at most `ranks.few_rows` of several.
+    /// The rows of each, one slot after the other: a prompt's of one slot alone, else at most `ranks.few_rows` a slot.
     counts: []const c_int,
     /// How often a wide call bounds its memory: every this many layers, 0 at its end.
     eval_every: u32 = 0,

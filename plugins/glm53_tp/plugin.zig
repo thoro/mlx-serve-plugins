@@ -44,6 +44,7 @@ pub const table = abi.ModelTable{
     .load = &load,
     .unload = &unload,
     .forward = &forward,
+    .release_slot = &releaseSlot,
     .cache = &.{ .layout = &layout },
     .weights = &.{ .keep_key = &keepNone },
     .spec = &.{ .native_drafter = &.{
@@ -171,7 +172,9 @@ fn draftVerify(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) call
 }
 
 fn draftFinish(mp: *anyopaque, accepted: u32, out: *abi.ForwardOut) callconv(.c) Verdict {
-    return draftFinishGroup(mp, &.{0}, @ptrCast(&accepted), @ptrCast(out), 1);
+    const m: *Model = @ptrCast(@alignCast(mp));
+    const request: u32 = if (m.open) |*o| o.requests[0] else 0;
+    return draftFinishGroup(mp, @ptrCast(&request), @ptrCast(&accepted), @ptrCast(out), 1);
 }
 
 fn draftGroupWidth(_: *anyopaque) callconv(.c) u32 {
@@ -181,6 +184,9 @@ fn draftGroupWidth(_: *anyopaque) callconv(.c) u32 {
 fn draftVerifyGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOut, n: u32) callconv(.c) Verdict {
     const m: *Model = @ptrCast(@alignCast(mp));
     if (n == 0 or n > drafts.max_group) return Verdict.refuse(.unsupported, "glm53_tp: a draft round of too many requests");
+    for (fs[0..n], 0..) |*f, i| for (fs[0..i]) |*other| {
+        if (std.mem.eql(u32, f.slots.slice(), other.slots.slice())) return Verdict.refuse(.failed, "glm53_tp: a request twice in one draft round");
+    };
     // Their requests are gone: the slots they were read into must not be touched.
     m.closeOpen();
     drafts.drop(&m.ahead);
@@ -189,14 +195,20 @@ fn draftVerifyGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.Forwa
 }
 
 /// The requests come in the order their verify took them.
-fn draftFinishGroup(mp: *anyopaque, _: [*]const u32, accepted: [*]const u32, outs: [*]abi.ForwardOut, n: u32) callconv(.c) Verdict {
+fn draftFinishGroup(mp: *anyopaque, requests: [*]const u32, accepted: [*]const u32, outs: [*]abi.ForwardOut, n: u32) callconv(.c) Verdict {
     const m: *Model = @ptrCast(@alignCast(mp));
     const o = if (m.open) |*o| o else return Verdict.refuse(.failed, "glm53_tp: no draft round is open");
-    if (n != o.n) return Verdict.refuse(.failed, "glm53_tp: another draft round is open");
+    if (n != o.n or !std.mem.eql(u32, requests[0..n], o.requests[0..n])) return Verdict.refuse(.failed, "glm53_tp: another draft round is open");
     defer m.closeOpen();
     o.close(&m.rank, accepted[0..n]) catch |e| return failed("draft round", e);
     for (outs[0..n], o.at[0..n], accepted[0..n]) |*out, at, kept| out.round.position = at + 1 + kept;
     return .ok;
+}
+
+/// A request has ended. Both ranks get the call between the same two rounds.
+fn releaseSlot(mp: *anyopaque, request: u32) callconv(.c) void {
+    const m: *Model = @ptrCast(@alignCast(mp));
+    m.book.release(request);
 }
 
 fn failed(comptime what: []const u8, e: anyerror) Verdict {

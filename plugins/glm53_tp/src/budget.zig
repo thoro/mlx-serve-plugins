@@ -14,6 +14,8 @@ pub const max_drafts = rounds.MAX_DRAFTS;
 const exact_rows = rounds.MAX_ROWS;
 /// Groups of up to this many keep to `exact_rows`.
 const exact_requests = 3;
+/// The requests whose records are kept: with more of them alive than a round takes, groups draft in turn.
+const max_records = 4 * max_requests;
 
 /// A round's time by its rows, in ms, on two M5 Ultra over Thunderbolt. One rank's part is measured, the link's is an
 /// estimate. Only the ratios matter.
@@ -96,8 +98,8 @@ fn likeliest(offers: []const Offer) ?usize {
 
 /// What the rounds of one request kept.
 pub const Record = struct {
-    /// The host's id of the request; 0: none.
-    request: u32 = 0,
+    /// The host's id of the request; null: free.
+    request: ?u32 = null,
     /// The turn that asked for it last.
     used: u64 = 0,
     guesses: rounds.Acceptance = .{ .prior = rounds.Acceptance.GREEDY },
@@ -105,10 +107,14 @@ pub const Record = struct {
 
     pub const Kind = enum { guess, copy };
 
-    pub fn offer(r: *const Record, kind: Kind, n: usize) Offer {
+    /// `sampled`: this round's guesses are drawn. The host says so only with the rounds that guess.
+    pub fn offer(r: *Record, kind: Kind, n: usize, sampled: bool) Offer {
         var each: [max_drafts]f32 = undefined;
         switch (kind) {
-            .guess => r.guesses.fill(each[0..n]),
+            .guess => {
+                r.guesses.prior = if (sampled) rounds.Acceptance.SAMPLED else rounds.Acceptance.GREEDY;
+                r.guesses.fill(each[0..n]);
+            },
             // The host copies only where a long stretch before agrees.
             .copy => @memset(each[0..n], r.copies.probability(rounds.CopyStats.STRONG)),
         }
@@ -126,11 +132,11 @@ pub const Record = struct {
 
 /// The records of the requests that draft together.
 pub const Book = struct {
-    records: [max_requests]Record = @splat(.{}),
+    records: [max_records]Record = @splat(.{}),
     turn: u64 = 0,
 
-    /// `request`'s record; a new one takes the place of the record asked for the longest ago.
-    pub fn of(b: *Book, request: u32, sampled: bool) *Record {
+    /// `request`'s record; a new one takes a free place, or that of the record asked for the longest ago.
+    pub fn of(b: *Book, request: u32) *Record {
         b.turn += 1;
         var oldest = &b.records[0];
         const found = for (&b.records) |*r| {
@@ -138,11 +144,18 @@ pub const Book = struct {
             if (r.used < oldest.used) oldest = r;
         } else null;
         const r = found orelse new: {
-            oldest.* = .{ .request = request, .guesses = .{ .prior = if (sampled) rounds.Acceptance.SAMPLED else rounds.Acceptance.GREEDY } };
+            oldest.* = .{ .request = request };
             break :new oldest;
         };
         r.used = b.turn;
         return r;
+    }
+
+    /// `request` has ended; its id may name another one.
+    pub fn release(b: *Book, request: u32) void {
+        for (&b.records) |*r| if (r.request == request) {
+            r.* = .{};
+        };
     }
 };
 
@@ -198,20 +211,36 @@ test "glm53_tp: the drafts likeliest to stay are read first, whoever offers them
 test "glm53_tp: a request's record follows its own rounds, and a new request starts afresh" {
     var b: Book = .{};
     for (0..20) |_| {
-        b.of(1, false).learn(.guess, 3, 0);
-        b.of(2, false).learn(.guess, 3, 3);
-        b.of(2, false).learn(.copy, 4, 0);
+        b.of(1).learn(.guess, 3, 0);
+        b.of(2).learn(.guess, 3, 3);
+        b.of(2).learn(.copy, 4, 0);
     }
-    try testing.expect(b.of(1, false).offer(.guess, 1).chance[0] < 0.2);
-    try testing.expect(b.of(2, false).offer(.guess, 3).chance[2] > 0.8);
-    try testing.expect(b.of(2, false).offer(.copy, 1).chance[0] < 0.4);
-    // A full group of others pushes the first one out.
-    for (2..2 + max_requests) |id| _ = b.of(@intCast(id), true);
-    try testing.expect(b.of(2, false).offer(.guess, 3).chance[2] > 0.8);
-    try testing.expectApproxEqAbs(rounds.Acceptance.GREEDY, b.of(1, false).offer(.guess, 1).chance[0], 1e-6);
+    try testing.expect(b.of(1).offer(.guess, 1, false).chance[0] < 0.2);
+    try testing.expect(b.of(2).offer(.guess, 3, false).chance[2] > 0.8);
+    try testing.expect(b.of(2).offer(.copy, 1, false).chance[0] < 0.4);
+    // The first one ends, and its id names another request.
+    b.release(1);
+    try testing.expectApproxEqAbs(rounds.Acceptance.GREEDY, b.of(1).offer(.guess, 1, false).chance[0], 1e-6);
+    try testing.expect(b.of(2).offer(.copy, 1, false).chance[0] < 0.4);
     // One that made no guess for a while tries again.
-    const r = b.of(3, false);
+    const r = b.of(3);
     for (0..20) |_| r.learn(.guess, 1, 0);
     for (0..64) |_| r.learn(.guess, 0, 0);
-    try testing.expect(r.offer(.guess, 1).chance[0] > 0.6);
+    try testing.expect(r.offer(.guess, 1, false).chance[0] > 0.6);
+}
+
+test "glm53_tp: requests that draft in turn, more than one round takes, each keep their record" {
+    var b: Book = .{};
+    const alive = 2 * max_requests;
+    for (0..20) |_| for (0..alive) |id| b.of(@intCast(id)).learn(.guess, 3, 0);
+    for (0..alive) |id| try testing.expect(b.of(@intCast(id)).offer(.guess, 1, false).chance[0] < 0.2);
+}
+
+test "glm53_tp: a sampled request's first guesses start from a sampled one's odds, whatever its rounds before read" {
+    for ([_]struct { Record.Kind, u32 }{ .{ .copy, 4 }, .{ .guess, 0 } }) |before| {
+        var r: Record = .{};
+        _ = r.offer(before[0], before[1], false);
+        r.learn(before[0], before[1], before[1]);
+        try testing.expectApproxEqAbs(rounds.Acceptance.SAMPLED, r.offer(.guess, 1, true).chance[0], 1e-6);
+    }
 }

@@ -24,10 +24,17 @@ const Rank = ranks.Rank;
 /// The most requests that draft as one group.
 pub const max_group = budget.max_requests;
 
+comptime {
+    // The host's round holds a block, and the trunk takes back a block's rows and keeps the bits of an exact round's.
+    std.debug.assert(1 + budget.max_drafts <= @min(ranks.few_rows, abi.max_round_tokens) and rounds.MAX_ROWS == ranks.few_rows);
+}
+
 /// A round the trunk has read, a block a request, until its caller says how many rows of each stay.
 pub const Open = struct {
     ops: *const abi.CacheOps,
     n: usize,
+    /// The host's ids of the requests.
+    requests: [max_group]u32 = undefined,
     caches: [max_group]abi.Handle = undefined,
     at: [max_group]u32 = undefined,
     /// The rows of each block: the committed token and the drafts after it.
@@ -149,7 +156,7 @@ const Lane = struct {
     known: usize = 0,
 
     fn init(l: *Lane, r: *const Rank, g: *Graph, f: *const abi.Forward) !void {
-        if (f.tokens.len != 1 or f.caches.len != 1 or f.positions.len != 1) return error.DraftRound;
+        if (f.tokens.len != 1 or f.slots.len != 1 or f.caches.len != 1 or f.positions.len != 1) return error.DraftRound;
         const ops = f.cache_ops orelse return error.DraftRound;
         l.* = .{
             .f = f,
@@ -203,6 +210,7 @@ fn read(r: *const Rank, g: *Graph, lanes: []Lane, ready: ?*const Ahead) !struct 
     var o: Open = .{ .ops = lanes[0].f.cache_ops.?, .n = lanes.len };
     var ids: [max_group]Array = undefined;
     for (lanes, 0..) |*l, i| {
+        o.requests[i] = l.f.slots.slice()[0];
         o.caches[i] = l.cache[0];
         o.at[i] = l.at[0];
         o.counts[i] = mlx.getShape(l.ids)[1];
@@ -379,10 +387,9 @@ pub fn verify(r: *const Rank, book: *budget.Book, fs: []const abi.Forward, outs:
     const lanes = all[0..fs.len];
     for (lanes, offers[0..fs.len], fs) |*l, *offer, *f| {
         try l.init(r, &g, f);
-        if (f.slots.len != 1) return error.DraftRound;
-        const record = book.of(f.slots.slice()[0], f.draft_temperature > 0);
+        const record = book.of(f.slots.slice()[0]);
         l.record = record;
-        offer.* = record.offer(l.kind, l.drafts);
+        offer.* = record.offer(l.kind, l.drafts, f.draft_temperature > 0);
     }
     // The host has weighed the drafts of a request alone.
     if (lanes.len > 1) {
