@@ -15,6 +15,20 @@ pub fn prefillAt(c: *const cfg_mod.Config, seq: u64, chunk: u64) u64 {
     return dsv41_mod.prefillBytes(c, kvPerToken(c), seq, @min(chunk, dsv41_mod.prompt_chunk), PREFILL_RUNTIME_FLOOR_BYTES);
 }
 
+/// The plugin cuts a prompt itself (`dsv41_mod.chunkEnd`), whatever the launch asks for. Without these the host bills a
+/// prompt it hands over whole as one chunk, by the in-tree model's formula.
+pub const passes: abi.PassHooks = .{ .widest = &widest, .chunk = &chunkRows };
+
+fn widest(p: *const abi.Parsed, budget: u64, context: u64, explicit: u32, ladder: u32) callconv(.c) u32 {
+    _ = .{ p, budget, context, explicit, ladder };
+    return dsv41_mod.prompt_chunk;
+}
+
+fn chunkRows(p: *const abi.Parsed, rows: u64, pinned: u32) callconv(.c) u32 {
+    _ = .{ p, pinned };
+    return @intCast(@min(rows, dsv41_mod.prompt_chunk));
+}
+
 /// The table's `bill`: only the KV sources' compressed latents and index keys grow per token (bf16); the windows
 /// are a fixed ring per slot inside the module's state.
 pub fn bill(p: *const abi.Parsed, shape: *const abi.Shape, out: *abi.Bill) callconv(.c) void {
@@ -45,11 +59,22 @@ fn prefillBytes(p: *const abi.Parsed, seq: u64, chunk: u32, kv_bits: u8, warm: u
     return prefillAt(cfg_mod.of(p), seq, chunk);
 }
 
-test "dsv41_tp bill: a prompt read in one step is billed by the plugin's chunks" {
+test "dsv41_tp bill: the host bills a prompt it hands over whole by the plugin's chunks" {
     const t = std.testing;
+    const table = &@import("../../plugin.zig").table;
+    // The host asks a model for its prompt bill only where the table has pass hooks.
+    const hooks = table.passHooks() orelse return error.NoPassHooks;
     // A rank of the release.
-    const c: cfg_mod.Config = .{ .hidden_size = 5120, .head_dim = 512, .num_hidden_layers = 40, .num_attention_heads = 32, .num_experts_per_tok = 6, .moe_intermediate_size = 2304, .sliding_window = 128, .dsv4_index_topk = 512, .dsv41_candidate_block_size = 8, .dsv4_hc_mult = 4, .dsv4_n_dspark_target_layers = 3 };
-    const chunk = dsv41_mod.prompt_chunk;
-    try t.expect(prefillAt(&c, 120_432, chunk / 2) < prefillAt(&c, 120_432, chunk));
-    try t.expectEqual(prefillAt(&c, 120_432, chunk), prefillAt(&c, 120_432, 120_432));
+    var c: cfg_mod.Config = .{ .hidden_size = 5120, .head_dim = 512, .num_hidden_layers = 40, .num_attention_heads = 32, .num_experts_per_tok = 6, .moe_intermediate_size = 2304, .sliding_window = 128, .dsv4_index_topk = 512, .dsv41_candidate_block_size = 8, .dsv4_hc_mult = 4, .dsv4_n_dspark_target_layers = 3 };
+    const p: abi.Parsed = .{ .private = &c };
+    var b: abi.Bill = .{};
+    table.bill(&p, &.{ .context = 306_049 }, &b);
+    const chunk = hooks.widest(&p, 1, 1 << 20, 2048, 8192);
+    try t.expectEqual(dsv41_mod.prompt_chunk, chunk);
+    try t.expectEqual(9000, hooks.chunk(&p, 9000, chunk));
+    try t.expectEqual(chunk, hooks.chunk(&p, 306_049, chunk));
+    const bytes = b.prefill_bytes.?;
+    try t.expect(bytes(&p, 306_049, chunk / 2, 16, 0) < bytes(&p, 306_049, chunk, 16, 0));
+    try t.expectEqual(bytes(&p, 306_049, chunk, 16, 0), bytes(&p, 306_049, 306_049, 16, 0));
+    try t.expect(bytes(&p, 306_049, 306_049, 16, 0) < 21 << 30);
 }

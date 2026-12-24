@@ -40,6 +40,7 @@ pub const table = abi.ModelTable{
     .parse = &config.parse,
     .free_parsed = &config.freeParsed,
     .bill = &bill_mod.bill,
+    .passes = &bill_mod.passes,
     .load = &load,
     .unload = &unload,
     .forward = &forward,
