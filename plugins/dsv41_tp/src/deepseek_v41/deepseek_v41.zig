@@ -1542,12 +1542,18 @@ pub const InitOpts = struct {
     drafts: bool = false,
 };
 
+/// `whole` at the widths one of `ranks` holds: its share of every expert, attention head and output group. What the bill
+/// prices and what a load runs both come from here.
+pub fn rankConfig(whole: *const Config, ranks: u32) Config {
+    var c = whole.*;
+    c.moe_intermediate_size /= ranks;
+    c.num_attention_heads /= ranks;
+    c.dsv4_o_groups /= ranks;
+    return c;
+}
+
 pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opts: InitOpts) !*Dsv41Model {
-    var sliced = whole.*;
-    sliced.moe_intermediate_size /= opts.tp.size;
-    sliced.num_attention_heads /= opts.tp.size;
-    sliced.dsv4_o_groups /= opts.tp.size;
-    const cfg = &sliced;
+    const cfg = &rankConfig(whole, opts.tp.size);
     // The load finds the threadgroups the GPU grants by letting MLX refuse bigger ones. MLX's default handler exits on a
     // refusal, and only the server has replaced it already.
     mlx.installErrorHandler();
