@@ -690,24 +690,25 @@ test "glm53_tp: both ranks verify the guesses that are worth their cost, and few
     const prompt = idsOf(&buf, 0);
     defer _ = mlx.mlx_array_free(prompt);
     const plain = try Plain.read(pair, prompt);
-    // The costs of a round, the most guesses the host takes, and the rows of the first round and of the last.
-    for ([_]struct { [4]f32, u32, u32, u32 }{
-        .{ .{ 1, 1, 1, 1 }, 3, 4, 4 },
-        .{ .{ 1, 1, 1, 1 }, 1, 2, 2 },
-        .{ .{ 1, 9, 9, 9 }, 3, 1, 1 },
-        .{ .{ 1, 1.3, 9, 9 }, 3, 2, 1 },
+    // The costs of a round, the most guesses the host takes, and the rows of each round, whatever the guesses' leads.
+    // The last costs are worth one guess until some were refused, so its rounds go on until one makes none.
+    for ([_]struct { [4]f32, u32, ?u32 }{
+        .{ .{ 1, 0.9, 0.8, 0.7 }, 3, 4 },
+        .{ .{ 1, 0.9, 0.8, 0.7 }, 1, 2 },
+        .{ .{ 1, 9, 9, 9 }, 3, 1 },
+        .{ .{ 1, 1.3, 9, 9 }, 3, null },
     }) |c| {
         for (&pair.ranks) |*r| try r.clear();
         _ = mlx.mlx_array_free(try pair.step(prompt));
         var at: usize = 0;
-        for (0..6) |i| {
+        for (0..9) |i| {
             const said = try pair.do(.{ .draft = .{ .t1 = plain.tokens[at], .cap = c[1], .ms = &c[0] } });
-            if (i == 0) try testing.expectEqual(c[2], said.round.rows);
-            if (i == 5) try testing.expectEqual(c[3], said.round.rows);
+            if (c[2] orelse if (i == 0) @as(u32, 2) else null) |rows| try testing.expectEqual(rows, said.round.rows);
             try testing.expectEqualSlices(u32, plain.tokens[at..][0..said.round.n], said.round.tokens[0..said.round.n]);
             at += said.round.n;
             try testing.expectEqual(plain.tokens[at], said.round.next_token);
-        }
+            if (c[2] == null and said.round.rows == 1) break;
+        } else if (c[2] == null) return error.RefusedGuessesStillMade;
         const one = call(plain.tokens[at .. at + 1]);
         defer _ = mlx.mlx_array_free(one);
         const y = try pair.step(one);
