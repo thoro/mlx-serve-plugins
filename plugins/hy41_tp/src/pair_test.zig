@@ -26,7 +26,9 @@ const Pair = struct {
     joined: ?A = null,
     sums: usize = 0,
     gathers: usize = 0,
-    parts: []const c_int = &.{},
+    /// The parts the ids are read in; without any, 16 users read them.
+    parts: ?[]const c_int = null,
+    forwards: usize = 0,
     second: anyerror!void = {},
     done: bool = false,
 
@@ -97,13 +99,18 @@ const Pair = struct {
     }
 
     fn read(p: *Pair, rank: usize) !void {
+        const parts = p.parts orelse {
+            p.forwards = try p.ranks[rank].expectUsers();
+            return;
+        };
         var cache = try reference.newCache();
         defer cache.deinit();
-        return p.ranks[rank].expectNear(&cache, 0, p.parts);
+        try p.ranks[rank].expectNear(&cache, 0, parts);
+        p.forwards = parts.len;
     }
 
-    /// Both ranks read the reference's ids in `parts`, each held to its numbers, and say the same to the last bit.
-    fn expectNear(p: *Pair, parts: []const c_int) !void {
+    /// Both ranks read the reference's ids in `parts`, or as 16 users, each held to its numbers, and say the same to the last bit.
+    fn expectNear(p: *Pair, parts: ?[]const c_int) !void {
         const stack = try testing.allocator.alignedAlloc(u8, .@"16", 16 << 20);
         defer testing.allocator.free(stack);
         current = p;
@@ -123,9 +130,9 @@ const Pair = struct {
         try first;
         try testing.expect(p.done);
         try testing.expectEqual(p.ranks[0].seen.final(), p.ranks[1].seen.final());
-        try testing.expectEqual(2 * fixture.layers * parts.len, p.sums);
+        try testing.expectEqual(2 * fixture.layers * p.forwards, p.sums);
         // The Engram rows and the logits.
-        try testing.expectEqual(2 * parts.len, p.gathers);
+        try testing.expectEqual(2 * p.forwards, p.gathers);
     }
 };
 
@@ -135,6 +142,7 @@ test "hy41_tp: two ranks give the reference's streams and logits, with two sums 
     defer p.close();
     try p.expectNear(&.{98});
     try p.expectNear(&.{ 37, 53, 1, 1, 1, 1, 1, 1, 1, 1 });
+    try p.expectNear(null);
 }
 
 test "hy41_tp: packs cut for the two ranks give what the whole pack does, and a rank refuses the other's" {
