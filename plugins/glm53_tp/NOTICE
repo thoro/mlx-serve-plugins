@@ -33,6 +33,15 @@ continue to apply to them:
   * `src/glm/dsa_nax.zig` with `dsa_sparse_nax*.metal` and `dsa_indexer_nax.metal`, `expand_sel.metal`, and the design
     of `hc_pre_body.metal`: oMLX 0.7.0, by jundot (Copyright oMLX contributors, Apache License 2.0), from
     `omlx/patches/glm_moe_dsa/` and `omlx/patches/mlx_vlm_glm5_next_compat/decode_kernels.py`.
+  * `src/glm/kernels/kda_percore.metal`, and the recurrence in `kda_tail.metal`: the same oMLX release, from
+    `omlx/patches/glm53_kda_recurrence.py`.
+  * `src/glm/kernels/kda_tail.metal` also takes the packed prework (`qwen35_packed_gdn_prework`) of mlxfast-challenge
+    (https://github.com/Layr-Labs/mlxfast-challenge, Copyright (c) 2026 Layr Labs, Inc.), and with
+    `bf16_rows.metal` and `join_narrow.metal` the reduction of MLX's `GEMVKernel` (`gemv.h`, Copyright (c) 2023-2024
+    Apple Inc., MIT).
+  * `src/glm/kernels/sparse_split.metal`, `sparse_split_header.metal` and `sparse_sum.metal`: MLX's
+    `steel/gemm/gemm_nax.h`, `kernels/steel_gemm_splitk_nax.h` and `kernels/steel_gemm_splitk.h` at `266a9bd01`
+    (Copyright (c) 2024-2026 Apple Inc., MIT), for one BF16 shape.
 
 mlx-serve changed them; its own NOTICE names each change. The text of the Apache License, Version 2.0 is
 LICENSE-APACHE-2.0 in mlx-serve and in the plugin kit this plugin builds against.

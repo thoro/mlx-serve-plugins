@@ -25,7 +25,7 @@ const fixture = @import("src/fixture.zig");
 pub const config = @import("config.zig");
 
 /// Shown at install and in Settings.
-pub const version = "0.1.0";
+pub const version = "0.2.0";
 
 pub const plugin = kit.sdk.Plugin{
     .name = "glm53_tp",

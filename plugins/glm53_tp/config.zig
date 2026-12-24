@@ -146,7 +146,7 @@ pub fn drafts(c: *const Config) bool {
     return c.nextn_layers > 0 and c.attnLayerCount() >= 2;
 }
 
-/// What a pair serves: one request at a time, without images or streamed experts. Each rank's host keeps that rank's
+/// What a pair serves: text, without streamed experts, the live requests decoding together. Each rank's host keeps that rank's
 /// part of a prompt's state, KV rows and recurrent states alike, and restores it on both; each rank drafts with its own
 /// half of the draft layer.
 fn facts(c: *const Config, p: *abi.Parsed) void {
