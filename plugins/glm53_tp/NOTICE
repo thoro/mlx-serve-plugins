@@ -36,8 +36,8 @@ continue to apply to them:
   * `src/glm/kernels/kda_percore.metal`, and the recurrence in `kda_tail.metal`: the same oMLX release, from
     `omlx/patches/glm53_kda_recurrence.py`.
   * `src/glm/kernels/kda_tail.metal` also takes the packed prework (`qwen35_packed_gdn_prework`) of mlxfast-challenge
-    (https://github.com/Layr-Labs/mlxfast-challenge, Copyright (c) 2026 Layr Labs, Inc.), and with
-    `bf16_rows.metal` and `join_narrow.metal` the reduction of MLX's `GEMVKernel` (`gemv.h`, Copyright (c) 2023-2024
+    (https://github.com/Layr-Labs/mlxfast-challenge, Copyright (c) 2026 Layr Labs, Inc., MIT), and
+    with `bf16_rows.metal` and `join_narrow.metal` the reduction of MLX's `GEMVKernel` (`gemv.h`, Copyright (c) 2023-2024
     Apple Inc., MIT).
   * `src/glm/kernels/sparse_split.metal`, `sparse_split_header.metal` and `sparse_sum.metal`: MLX's
     `steel/gemm/gemm_nax.h`, `kernels/steel_gemm_splitk_nax.h` and `kernels/steel_gemm_splitk.h` at `266a9bd01`
