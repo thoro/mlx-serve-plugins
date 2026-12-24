@@ -27,8 +27,8 @@ experts, layer capture. There are no settings.
   the wire. The sums of a call with more than one row travel in BF16. Only a pass's last row gets logits.
 - **Drafts.** Both ranks load the pack's draft layer (the one past the trunk). A round guesses up to three tokens with
   it, or takes the copy of the context the host found, up to 15 tokens, and reads them behind the committed token as
-  one block. Every row of a request's own block gets the bits it has alone, so its greedy reply is the one plain decode
-  gives. A greedy request alone reads as many guesses as are worth their rows: by how far each leads the next likeliest token, what such
+  one block. For a request alone, every row of the block gets the bits plain decode gives it, and so does its greedy
+  reply. It reads as many guesses as are worth their rows: by how far each leads the next likeliest token, what such
   leads were worth in its rounds before, and what a round of each width costs on these Macs, timed at load. After a
   greedy round the first guess of the next one is made while the host settles this one. A sampled request gets the
   block's logits and the law its guesses were drawn from, and the host accepts.
@@ -41,8 +41,8 @@ experts, layer capture. There are no settings.
   each of its own length, run as one forward of up to 64 rows. Guesses and copies compete for the rows: the plugin adds
   those likeliest to stay, by what each request's rounds have kept, while they give more tokens a millisecond. A round
   of up to 16 rows keeps every request's bits, and up to three requests never get a wider one. A wider round runs on a
-  prompt's kernels and sums, whose rounding differs in the last bits, so a reply can take the other of two nearly equal
-  tokens.
+  prompt's kernels and sums, which round differently: where two tokens are nearly equal, a reply can take the other one
+  and go on from there.
 
 ## What it needs
 
