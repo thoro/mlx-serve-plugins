@@ -37,7 +37,7 @@ const Ask = struct {
             .tokens = .of(t1),
             .positions = .of(at),
             .caches = .of(cache),
-            .cache_ops = &cache_ops.For(cache_ops.Entry).ops,
+            .cache_ops = &unread,
             .accept_cap = ask.cap,
             .draft_ids = .of(ask.copy),
             .stop_ids = .of(ask.stops),
@@ -60,6 +60,18 @@ const Job = union(enum) {
 };
 
 const company = 2;
+
+/// The host's caches for a call of a few rows, which never looks at the KV rows before it appends: MLX would copy them
+/// whole.
+const unread = blk: {
+    var ops = cache_ops.For(cache_ops.Entry).ops;
+    ops.view = struct {
+        fn refused(_: abi.Handle, _: u32, _: abi.Stream, _: *abi.KvView) callconv(.c) abi.Verdict {
+            return .named(.failed, "KV rows read before the append");
+        }
+    }.refused;
+    break :blk ops;
+};
 
 /// What one job gave: a call's or a verified block's logits, the law its guesses were drawn from, the round.
 const Said = struct {
@@ -136,7 +148,7 @@ const Rank = struct {
             .slots = .of(&.{ 0, 1, 2 }),
             .positions = .of(&positions),
             .caches = .of(&handles),
-            .cache_ops = &cache_ops.For(cache_ops.Entry).ops,
+            .cache_ops = &unread,
         }, &out).isOk()) return error.ForwardFailed;
         const y: A = .{ .ctx = out.logits.ctx };
         try mlx.check(mlx.mlx_array_eval(y));
@@ -374,10 +386,12 @@ const Distance = struct {
 
 /// How far a split forward may lie from the whole one. The kernel contract bounds one projection's sum
 /// (`src/fp8/split_test.zig` holds a split one to it) and says nothing past the next norm or the next E4M3 rounding of
-/// the activations, so these are the fixture's own. One tensor's halves read for the wrong ranks move a call further
-/// than the first; a row lost or out of place is wrong by about its own size.
+/// the activations, so these are the fixture's own. A row lost or out of place is wrong by about its own size. Halves
+/// read for the wrong ranks pass the first in an early layer; in a late one they may not.
 const call_bound = 1.0 / 16.0;
-const row_bound = 1.0 / 4.0;
+const row_bound = 1.0 / 2.0;
+/// The same for a row the draft layer keeps, over prompts of a few rows.
+const pair_bound = 1.0 / 4.0;
 
 /// The whole model on one rank and the pair, over the tiny pack.
 const Setup = struct {
@@ -791,10 +805,20 @@ const Pairs = struct {
     count: usize,
     rows: [3][59 * 128]u16,
 
+    /// `tail` holds the last three of the first `rows` rows of `kept` `[1, 1, .., W]`.
+    fn expectTail(tail: A, kept: A, rows: usize) !void {
+        for ([_]A{ tail, kept }) |x| try mlx.check(mlx.mlx_array_eval(x));
+        const width: usize = @intCast(mlx.getShape(kept)[3]);
+        const all = mlx.mlx_array_data_bfloat16(kept) orelse return error.NoData;
+        try testing.expectEqualSlices(u16, all[(rows - 3) * width .. rows * width], (mlx.mlx_array_data_bfloat16(tail) orelse return error.NoData)[0 .. 3 * width]);
+    }
+
     fn of(cache: *const driver.Cache) !Pairs {
         const e = cache.entries;
         var o: Pairs = .{ .count = cache.pos - 1, .rows = undefined };
-        for ([_]A{ e[3].conv_state, e[3].ssm_state, e[7].conv_state }, &o.rows, o.widths()) |x, *rows, n| {
+        for ([_]usize{ 3, 7, 11, 15 }) |li| try expectTail(e[li].conv_state, cache.kv.entries[li].values, cache.pos);
+        try expectTail(e[11].ssm_state, e[7].ssm_state, o.count);
+        for ([_]A{ e[3].ssm_state, e[7].ssm_state, e[15].ssm_state }, &o.rows, o.widths()) |x, *rows, n| {
             try mlx.check(mlx.mlx_array_eval(x));
             @memcpy(rows[0..n], (mlx.mlx_array_data_bfloat16(x) orelse return error.NoData)[0..n]);
         }
@@ -817,7 +841,7 @@ const Pairs = struct {
                     off += (plan.bf16ToF32(x) - v) * (plan.bf16ToF32(x) - v);
                     size += v * v;
                 }
-                try testing.expect(@sqrt(off / size) <= row_bound);
+                try testing.expect(@sqrt(off / size) <= pair_bound);
             }
         }
     }

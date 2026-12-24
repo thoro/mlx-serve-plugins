@@ -1,4 +1,4 @@
-//! A tiny GLM-5.3-Flash FP8 pack under the release's names, MLX-free: eight layers, every fourth one sparse attention and
+//! A tiny GLM-5.3-Flash FP8 pack under the release's names, MLX-free: sixteen layers, every fourth one sparse attention and
 //! the others KDA, the first three with dense SwiGLUs and the rest with three routed experts and the shared one, then the
 //! draft layer. Every FP8 width is a multiple of 128, and every one
 //! the ranks split a multiple of 256. Its choices do not hang on a rounding, so a split forward can be held to the whole
@@ -14,12 +14,12 @@ pub const vocab = 256;
 const heads = 2;
 const dense = 256;
 const experts = 3;
-pub const layers = 8;
+pub const layers = 16;
 const expert = 256;
 
 pub const config_json =
     \\{"model_type":"glm5_next","text_config":{"model_type":"glm5_next_text","vocab_size":256,"hidden_size":128,
-    \\ "num_hidden_layers":8,"num_nextn_predict_layers":1,"num_attention_heads":2,"rms_norm_eps":1e-5,"max_position_embeddings":16384,
+    \\ "num_hidden_layers":16,"num_nextn_predict_layers":1,"num_attention_heads":2,"rms_norm_eps":1e-5,"max_position_embeddings":16384,
     \\ "qk_nope_head_dim":128,"v_head_dim":128,"qk_rope_head_dim":0,"q_lora_rank":128,"kv_lora_rank":128,
     \\ "index_n_heads":2,"index_head_dim":128,"index_kpool":4,"index_topk":1024,"intermediate_size":256,
     \\ "n_routed_experts":3,"num_experts_per_tok":2,"first_k_dense_replace":3,"moe_intermediate_size":256,
@@ -109,10 +109,10 @@ pub fn files(a: std.mem.Allocator) ![]const sdk.fixture.File {
             try swiglu(&t, at ++ "mlp.shared_experts", .{i}, expert);
         }
     }
-    inline for (.{ "enorm", "hnorm", "shared_head.norm" }) |n| try t.fill(root ++ "layers.8." ++ n ++ ".weight", .{}, &.{hidden}, .BF16, 1);
-    try t.rand(root ++ "layers.8.eh_proj.weight", .{}, &.{ hidden, 2 * hidden }, .BF16, 0.04);
+    inline for (.{ "enorm", "hnorm", "shared_head.norm" }) |n| try t.fill(root ++ "layers.16." ++ n ++ ".weight", .{}, &.{hidden}, .BF16, 1);
+    try t.rand(root ++ "layers.16.eh_proj.weight", .{}, &.{ hidden, 2 * hidden }, .BF16, 0.04);
     // The release's vision tower and a layer past the draft layer, which a text load leaves unread.
-    try t.fill(root ++ "layers.9.enorm.weight", .{}, &.{hidden}, .BF16, 1);
+    try t.fill(root ++ "layers.17.enorm.weight", .{}, &.{hidden}, .BF16, 1);
     try t.fill("model.visual.post_layernorm.weight", .{}, &.{hidden}, .BF16, 1);
     return a.dupe(sdk.fixture.File, &.{
         .{ .name = "config.json", .bytes = config_json },

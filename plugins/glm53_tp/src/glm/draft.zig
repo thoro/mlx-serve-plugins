@@ -32,37 +32,72 @@ pub const Draft = struct {
     pub const group = 64;
 };
 
-/// What a slot keeps for the layer: the attention rows of the first `rows` pairs and the trunk's last output. They live
-/// in the recurrent entries of the trunk's first two sparse attention layers, which those leave empty, so the host
-/// keeps and restores them with the trunk's own states. A slot at position p has read p - 1 pairs, which is what says
-/// how many rows are true: rows past them are guesses.
+/// What a slot keeps for the layer: the attention rows of the first `rows` pairs, the last index rows among them and the
+/// trunk's last output. They live in the recurrent entries of the trunk's first four sparse attention layers, one in
+/// each, which those leave empty, so the host keeps and restores them with the trunk's own states. A slot at position p
+/// has read p - 1 pairs, which is what says how many rows are true: rows past them are guesses.
 pub const History = struct {
     slots: Slots,
-    layers: [2]u32,
+    every: u32,
     rows: u32,
+    /// Holds `window`.
+    g: *Graph,
+    /// The index rows before the last call and the last `fresh` it read, `[1, 3 + fresh, W]`; null: none was read since
+    /// the slot's own.
+    window: ?Array = null,
+    fresh: c_int = 0,
 
-    pub fn at(c: *const Config, sl: Slots, position: u32) History {
-        const every = c.full_attention_interval;
-        return .{ .slots = sl, .layers = .{ every - 1, 2 * every - 1 }, .rows = position -| 1 };
+    const Kept = enum { k, v, tail, output };
+
+    pub fn at(g: *Graph, c: *const Config, sl: Slots, position: u32) History {
+        return .{ .slots = sl, .every = c.full_attention_interval, .rows = position -| 1, .g = g };
+    }
+
+    fn state(h: *const History, which: Kept) Array {
+        return h.slots.state(0, h.every * (@as(u32, @backingInt(which)) + 1) - 1, .ssm);
+    }
+
+    fn setState(h: *const History, which: Kept, x: Array) !void {
+        try h.slots.setState(0, h.every * (@as(u32, @backingInt(which)) + 1) - 1, .ssm, x);
     }
 
     pub fn len(h: *const History) u32 {
         return h.rows;
     }
 
-    /// The trunk's output at the last position, `[1, 1, H]`, borrowed.
-    pub fn last(h: History) !Array {
-        const x = h.slots.state(0, h.layers[1], .conv);
+    pub fn tail(h: *const History) !Array {
+        if (h.window != null) return h.before(0);
+        const x = h.state(.tail);
         return if (x.ctx == null) error.NoDraftHistory else x;
     }
 
-    /// The last row of `output` `[1, S, H]` becomes `last`: a copy, a slice would keep every row of the call alive.
-    pub fn setLast(h: History, output: Array, s: mlx.mlx_stream) !void {
-        var g = Graph.init(std.heap.c_allocator, s);
-        defer g.deinit();
+    /// The tail where the last `dropped` pairs of the last call do not stay.
+    pub fn before(h: *const History, dropped: c_int) !Array {
+        const w = h.window.?;
+        return h.g.sliceAxis(w, 1, h.fresh - dropped, mlx.getShape(w)[1] - dropped);
+    }
+
+    pub fn follow(h: *History, _: *Graph, window: Array, rows: c_int) !void {
+        h.window = try h.g.keep(window);
+        h.fresh = rows;
+    }
+
+    /// The trunk's output at the last position, `[1, 1, H]`, borrowed.
+    pub fn last(h: *const History) !Array {
+        const x = h.state(.output);
+        return if (x.ctx == null) error.NoDraftHistory else x;
+    }
+
+    /// Files where the slot stands: the last `dropped` pairs of the last call do not stay, and the last row of `output`
+    /// `[1, S, H]` is the trunk's. Copies: a slice would keep every row of the call alive.
+    pub fn settle(h: *const History, dropped: c_int, output: Array) !void {
         const n = mlx.getShape(output)[1];
-        const end = try g.adopt(try kit.mlx_array.materializedOwnedCopy(s, try g.sliceAxis(output, 1, n - 1, n)));
-        try h.slots.setState(0, h.layers[1], .conv, end);
+        try h.file(.output, try h.g.sliceAxis(output, 1, n - 1, n));
+        if (h.window != null) try h.file(.tail, try h.before(dropped));
+    }
+
+    fn file(h: *const History, which: Kept, x: Array) !void {
+        try h.setState(which, try h.g.adopt(try kit.mlx_array.materializedOwnedCopy(h.g.s, x)));
     }
 
     pub const View = struct {
@@ -79,8 +114,8 @@ pub const History = struct {
         var g = Graph.init(std.heap.c_allocator, s);
         defer g.deinit();
         var both: [2]Array = undefined;
-        for (&both, [_]abi.StateSlot{ .conv, .ssm }) |*out, which| {
-            const held = h.slots.state(0, h.layers[0], which);
+        for (&both, [_]Kept{ .k, .v }) |*out, which| {
+            const held = h.state(which);
             if (held.ctx == null) return error.NoDraftHistory;
             out.* = try g.sliceAxis(held, 2, 0, @intCast(h.rows));
         }
@@ -90,25 +125,25 @@ pub const History = struct {
     /// Writes `k` and `v` `[1, 1, n, W]` after the first `rows`; the view holds all.
     pub fn append(h: *History, k: Array, v: Array, s: mlx.mlx_stream) !View {
         const n = mlx.getShape(k)[2];
-        for ([_]Array{ k, v }, [_]abi.StateSlot{ .conv, .ssm }) |x, which| try h.write(which, x, s);
+        for ([_]Array{ k, v }, [_]Kept{ .k, .v }) |x, which| try h.write(which, x, s);
         h.rows += @intCast(n);
         return h.view(s);
     }
 
-    fn write(h: *const History, which: abi.StateSlot, x: Array, s: mlx.mlx_stream) !void {
+    fn write(h: *const History, which: Kept, x: Array, s: mlx.mlx_stream) !void {
         // Freed before the write is evaluated: a buffer nobody else holds is then written in place.
         var g = Graph.init(std.heap.c_allocator, s);
         defer g.deinit();
         const sh = mlx.getShape(x);
         const from: c_int = @intCast(h.rows);
         const end = from + sh[2];
-        const held = h.slots.state(0, h.layers[0], which);
+        const held = h.state(which);
         var into = held;
         if (held.ctx == null or mlx.getShape(held)[2] < end) {
             into = try g.zeros(&.{ 1, 1, capacity(end), sh[3] }, mlx.mlx_array_dtype(x));
             if (from > 0) into = try g.sliceUpdate(into, try g.sliceAxis(held, 2, 0, from), &.{ 0, 0, 0, 0 }, &.{ 1, 1, from, sh[3] });
         }
-        try h.slots.setState(0, h.layers[0], which, try g.sliceUpdate(into, x, &.{ 0, 0, from, 0 }, &.{ 1, 1, end, sh[3] }));
+        try h.setState(which, try g.sliceUpdate(into, x, &.{ 0, 0, from, 0 }, &.{ 1, 1, end, sh[3] }));
     }
 
     /// A growing buffer is copied, so it grows by a share of itself.
@@ -118,15 +153,14 @@ pub const History = struct {
 
     /// Hands what `all` keep to the GPU.
     pub fn submit(all: []const History) !void {
-        var roots: [3 * ranks.few_rows]Array = undefined;
+        var roots: [4 * ranks.few_rows]Array = undefined;
         var n: usize = 0;
-        for (all) |*h| {
-            const kept = [_]Array{ try h.last(), h.slots.state(0, h.layers[0], .conv), h.slots.state(0, h.layers[0], .ssm) };
-            for (kept) |x| if (x.ctx != null) {
-                roots[n] = x;
-                n += 1;
-            };
-        }
+        for (all) |*h| for (std.enums.values(Kept)) |which| {
+            const x = h.state(which);
+            if (x.ctx == null) continue;
+            roots[n] = x;
+            n += 1;
+        };
         try kit.mlx_ops.asyncMany(roots[0..n]);
     }
 };
@@ -166,7 +200,7 @@ pub fn remember(r: *const Rank, sl: Slots, ids: Array, output: Array) !void {
     var before: [2 * ranks.few_rows]Array = undefined;
     var n: usize = 0;
     for (hs, 0..) |*h, i| {
-        h.* = .at(r.trunk.c, .{ .ops = sl.ops, .caches = sl.caches[i..][0..1], .positions = sl.positions[i..][0..1] }, sl.positions[i]);
+        h.* = .at(&g, r.trunk.c, .{ .ops = sl.ops, .caches = sl.caches[i..][0..1], .positions = sl.positions[i..][0..1] }, sl.positions[i]);
         const from = each * @as(c_int, @intCast(i));
         if (sl.positions[i] > 0) {
             before[n] = try h.last();
@@ -179,7 +213,7 @@ pub fn remember(r: *const Rank, sl: Slots, ids: Array, output: Array) !void {
     }
     // A prompt's first token completes no pair.
     if (n > 0) try read(r, &g, hs, try g.sliceAxis(ids, 1, @intFromBool(sl.positions[0] == 0), rows), try g.concat(before[0..n], 1));
-    for (hs, 1..) |h, i| try h.setLast(try g.sliceAxis(output, 1, 0, each * @as(c_int, @intCast(i))), g.s);
+    for (hs, 1..) |*h, i| try h.settle(0, try g.sliceAxis(output, 1, 0, each * @as(c_int, @intCast(i))));
     try History.submit(hs);
 }
 

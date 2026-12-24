@@ -140,10 +140,10 @@ fn readGlm(c: *Config, o: family.Objects) ParseError!void {
 /// The most tokens the draft layer guesses in a round.
 pub const max_drafts = 3;
 
-/// Whether the pack drafts: it carries the layer, and the trunk has the two sparse attention layers whose slots keep
+/// Whether the pack drafts: it carries the layer, and the trunk has the four sparse attention layers whose slots keep
 /// that layer's history (`src/glm/draft.zig`).
 pub fn drafts(c: *const Config) bool {
-    return c.nextn_layers > 0 and c.attnLayerCount() >= 2;
+    return c.nextn_layers > 0 and c.attnLayerCount() >= 4;
 }
 
 /// What a pair serves: text, without streamed experts, the live requests decoding together. Each rank's host keeps that rank's
@@ -206,11 +206,11 @@ test "glm53_tp: the shell names glm5_next_tp, one slot at a time, with a prefix 
     defer freeParsed(&p);
     try testing.expectEqualStrings(model_type, p.shell.model_type.slice());
     try testing.expect(p.caps.batches_decode and p.caps.tensor_batched and p.caps.prefix_cache and !p.caps.images and !p.caps.verify_truncates);
-    try testing.expectEqual(8, p.cache.ssm_state.entries);
+    try testing.expectEqual(16, p.cache.ssm_state.entries);
     try testing.expect(p.caps.tensor_drafts and p.spec.native_block == 4);
     try testing.expectEqualSlices(u32, &.{1}, p.shell.eos[0..p.shell.eos_count]);
     const c = of(&p);
-    try testing.expect(c.isGlm5() and c.num_experts == 3 and c.first_k_dense_replace == 3 and c.attnLayerCount() == 2);
+    try testing.expect(c.isGlm5() and c.num_experts == 3 and c.first_k_dense_replace == 3 and c.attnLayerCount() == 4);
 }
 
 test "glm53_tp: a marked pack of any other weight layout is refused by name" {

@@ -301,16 +301,16 @@ test "glm53_tp: each rank holds its half of the tiny pack" {
             .{ at ++ "3.mlp.experts.up_proj.weight", &.{ 3, 128, 128 } },
             .{ at ++ "3.mlp.experts.down_proj.weight_scale_inv", &.{ 3, 1, 1 } },
             .{ at ++ "3.mlp.shared_experts.down_proj.weight", &.{ 128, 128 } },
-            .{ at ++ "8.eh_proj.weight", &.{ 128, 256 } },
-            .{ at ++ "8.self_attn.embed_q.weight", &.{ 1, 128, 128 } },
-            .{ at ++ "8.mlp.experts.gate_proj.weight", &.{ 3, 128, 128 } },
+            .{ at ++ "16.eh_proj.weight", &.{ 128, 256 } },
+            .{ at ++ "16.self_attn.embed_q.weight", &.{ 1, 128, 128 } },
+            .{ at ++ "16.mlp.experts.gate_proj.weight", &.{ 3, 128, 128 } },
         }) |want| try testing.expectEqualSlices(c_int, want[1], mlx.getShape(w.get(want[0]) orelse return error.MissingWeight));
         // `kv_b_proj` becomes two halves of the same size.
         var total: u64 = 0;
         var it = w.map.iterator();
         while (it.next()) |kv| total += held(config.of(&p), kv.key_ptr.*, mlx.mlx_array_size(kv.value_ptr.*) * mlx.mlx_array_itemsize(kv.value_ptr.*));
         try testing.expectEqual(total, try residentBytes(testing.io, testing.allocator, dir, config.of(&p), 2));
-        for ([_][]const u8{ at ++ "9.enorm.weight", "model.visual.post_layernorm.weight", at ++ "3.mlp.experts.2.up_proj.weight" }) |gone| try testing.expect(w.get(gone) == null);
+        for ([_][]const u8{ at ++ "17.enorm.weight", "model.visual.post_layernorm.weight", at ++ "3.mlp.experts.2.up_proj.weight" }) |gone| try testing.expect(w.get(gone) == null);
     }
 }
 

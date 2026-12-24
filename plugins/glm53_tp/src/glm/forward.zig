@@ -93,7 +93,7 @@ pub fn hidden(r: *const Rank, st: *const Step, token_ids: Array, want: abi.Logit
         }
         const last = li + 1 == n;
         if (wide and (last or (st.eval_every > 0 and (li + 1) % st.eval_every == 0))) {
-            try bounds.push(try left(m, st.slots, from, li + 1, spans), if (last) spans else null);
+            try bounds.push(try reached(m, st.slots, from, li + 1, spans), if (last) spans else null);
             from = li + 1;
         }
         if (!wide) try early(m, st.slots, &pair[0], deferred, @intCast(li));
@@ -126,54 +126,48 @@ fn early(m: *const trunk.Model, sl: Slots, p: *const Span, deferred: ?glm5.Defer
         roots[0..4].* = .{ d.y, d.post, d.comb, d.h };
         n = 4;
     }
-    var views: [ranks.few_rows]slots_mod.View = undefined;
-    var held: usize = 0;
-    defer for (views[0..held]) |*v| v.deinit();
-    for (0..sl.len()) |i| {
-        if (m.layers[li].mixer == .kda) {
-            roots[n..][0..2].* = .{ sl.state(i, li, .conv), sl.state(i, li, .ssm) };
-        } else {
-            views[i] = try sl.view(i, li, m.s);
-            held += 1;
-            roots[n..][0..2].* = .{ views[i].k, views[i].v };
-        }
-        n += 2;
-    }
+    for (0..sl.len()) |i| for (left(m, li)) |which| {
+        roots[n] = sl.state(i, li, which);
+        n += 1;
+    };
     try kit.mlx_ops.asyncMany(roots[0..n]);
 }
 
-/// Takes the KDA states back to the first `keep` of the `rows` rows the last `Step.verify` call read.
+/// The recurrent states a call leaves in layer `li`. A sparse attention layer's is `Kept.tail`, and its other entry is the
+/// draft layer's.
+fn left(m: *const trunk.Model, li: usize) []const abi.StateSlot {
+    return if (m.layers[li].mixer == .kda) &.{ .conv, .ssm } else &.{.conv};
+}
+
+/// Takes the states back to the first `keep` of the `rows` rows the last `Step.verify` call read.
 pub fn rewind(m: *const trunk.Model, sl: Slots, rows: u32, keep: u32) !void {
     if (rows == 1) return;
     var g = Graph.init(std.heap.c_allocator, m.s);
     defer g.deinit();
     const end: c_int = @intCast(keep);
     for (m.layers, 0..) |*lw, i| {
-        if (lw.mixer != .kda) continue;
         const li: u32 = @intCast(i);
         if (keep < rows) {
-            const now = mlx.getShape(sl.state(0, li, .ssm));
             const window = try g.sliceAxis(sl.state(0, li, .conv_input), 1, end, end + mlx.getShape(sl.state(0, li, .conv))[1]);
-            const state = try g.reshape(try g.sliceAxis(sl.state(0, li, .state_seq), 0, end - 1, end), now);
             try sl.setState(0, li, .conv, window);
-            try sl.setState(0, li, .ssm, state);
+            if (lw.mixer == .kda) {
+                const now = mlx.getShape(sl.state(0, li, .ssm));
+                try sl.setState(0, li, .ssm, try g.reshape(try g.sliceAxis(sl.state(0, li, .state_seq), 0, end - 1, end), now));
+            }
         }
         for ([_]abi.StateSlot{ .conv_input, .state_seq }) |which| try sl.setState(0, li, which, .{});
     }
 }
 
 /// What the layers from `from` to `end` left: the spans' streams and those layers' recurrent states.
-fn left(m: *const trunk.Model, sl: Slots, from: usize, end: usize, spans: []const Span) !mlx.mlx_vector_array {
+fn reached(m: *const trunk.Model, sl: Slots, from: usize, end: usize, spans: []const Span) !mlx.mlx_vector_array {
     const v = mlx.mlx_vector_array_new();
     errdefer _ = mlx.mlx_vector_array_free(v);
     for (spans) |p| try mlx.check(mlx.mlx_vector_array_append_value(v, p.stream));
-    for (from..end) |li| {
-        if (m.layers[li].mixer != .kda) continue;
-        for ([_]abi.StateSlot{ .conv, .ssm }) |which| {
-            const state = sl.state(0, @intCast(li), which);
-            if (state.ctx != null) try mlx.check(mlx.mlx_vector_array_append_value(v, state));
-        }
-    }
+    for (from..end) |li| for (left(m, li)) |which| {
+        const state = sl.state(0, @intCast(li), which);
+        if (state.ctx != null) try mlx.check(mlx.mlx_vector_array_append_value(v, state));
+    };
     return v;
 }
 
@@ -280,7 +274,7 @@ fn branch(r: *const Rank, st: *const Step, at: u32, normed: Array, lw: *const La
         },
         .dsa => |*d| blk: {
             var kept: [ranks.few_rows]Kept = undefined;
-            for (kept[0..sl.len()], 0..) |*k, i| k.* = .{ .slots = sl, .index = i, .layer = li };
+            for (kept[0..sl.len()], 0..) |*k, i| k.* = .{ .slots = sl, .index = i, .layer = li, .verify = st.verify };
             break :blk try dsaAttn(r, kept[0..sl.len()], normed, d);
         },
         .mla => return error.GlmLayerIsMla,
@@ -294,6 +288,8 @@ const Kept = struct {
     slots: Slots,
     index: usize,
     layer: u32,
+    /// The rows may be taken back (`rewind`).
+    verify: bool,
 
     pub const View = slots_mod.View;
 
@@ -301,8 +297,17 @@ const Kept = struct {
         return k.slots.positions[k.index];
     }
 
-    fn view(k: *const Kept, s: mlx.mlx_stream) !View {
-        return k.slots.view(k.index, k.layer, s);
+    /// The last index rows, filed by `follow` as a recurrent state: to read them back from the KV rows would make MLX
+    /// copy those whole at the append.
+    fn tail(k: *const Kept) !Array {
+        const x = k.slots.state(k.index, k.layer, .conv);
+        return if (x.ctx == null) error.NoIndexRows else x;
+    }
+
+    /// `window`: the tail and the `rows` index rows behind it.
+    fn follow(k: *const Kept, g: *Graph, window: Array, rows: c_int) !void {
+        if (k.verify and rows > 1) try k.slots.setState(k.index, k.layer, .conv_input, window);
+        try k.slots.setState(k.index, k.layer, .conv, try g.sliceAxis(window, 1, rows, mlx.getShape(window)[1]));
     }
 
     fn append(k: *const Kept, latent: Array, index: Array, s: mlx.mlx_stream) !View {
@@ -329,14 +334,12 @@ pub fn dsaRows(rank: *const Rank, cache: anytype, x: Array, kv_a: Array, d: *con
     const gate = try g.adopt(try m.mm(&.{ .w = d.idx_gate_t }, try g.astype(x, .float32)));
     const fresh = try g.concat(&.{ key, try g.astype(gate, mlx.mlx_array_dtype(key)) }, -1);
     // A row that completes a pool stores the pool's key (`glm5.withPooledKeys`), from the rows its pool began with.
-    const n_prev = @min(at, ix.kpool - 1);
-    const prev = if (n_prev == 0) fresh else blk: {
-        var held = try cache.view(g.s);
-        defer held.deinit();
-        const t = mlx.getShape(held.v)[2];
-        break :blk try g.reshape(try g.sliceAxis(held.v, 2, t - n_prev, t), &.{ 1, n_prev, -1 });
-    };
+    const before = ix.kpool - 1;
+    const tail = if (at > 0) try cache.tail() else try g.zeros(&.{ 1, before, mlx.getShape(fresh)[2] }, mlx.mlx_array_dtype(fresh));
+    const prev = try g.sliceAxis(tail, 1, before - std.math.clamp(at, 1, before), before);
     const pooled = try g.adopt(try glm5.withPooledKeys(g.s, prev, fresh, d.idx_ape, at, ix));
+    const recent = @min(rows, ranks.few_rows);
+    try cache.follow(&g, try g.concat(&.{ tail, try g.sliceAxis(pooled, 1, rows - recent, rows) }, 1), recent);
     return cache.append(latent, try g.reshape(pooled, &.{ 1, 1, rows, -1 }), g.s);
 }
 
