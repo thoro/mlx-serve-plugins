@@ -84,6 +84,7 @@ test "fp8 dynamic: two ranks' halves of a projection give the whole one within t
     for (ids, 0..) |*v, i| v.* = @intCast((i / top + i % top) % experts);
 
     for ([_]c_int{ 1, 16, 17, fp8.max_rows }) |rows| for ([_]bool{ false, true }) |routed| {
+        errdefer std.debug.print("at {d} {s} rows\n", .{ rows, if (routed) "routed" else "dense" });
         var g = Graph.init(testing.allocator, s);
         defer g.deinit();
         const routes: ?fp8.Routes = if (routed) try .initForBank(try g.adopt(mlx.mlx_array_new_data(ids.ptr, &.{ rows, top }, 2, .uint32)), experts, s) else null;
@@ -93,11 +94,11 @@ test "fp8 dynamic: two ranks' halves of a projection give the whole one within t
         const slots: usize = @intCast(if (routed) rows * top else rows);
         const input = try g.adopt(mlx.mlx_array_new_data(x.ptr, &.{ @intCast(slots), wide }, 2, .bfloat16));
         const w = try down.weight(&g, routed);
-        const whole = try g.adopt(try fp8.project(try g.adopt(try fp8.quantize(input, routed, s)), w, null, routes, 0, .float32, s));
+        const whole = try g.adopt(try fp8.project(try g.adopt(try fp8.quantize(input, routes, s)), w, null, routes, 0, .float32, s));
         var parts: [2]A = undefined;
         for (&parts, 0..) |*p, rank| {
             const at: c_int = @intCast(rank * wide / 2);
-            const q = try g.adopt(try fp8.quantize(try g.contiguous(try g.sliceAxis(input, 1, at, at + wide / 2)), routed, s));
+            const q = try g.adopt(try fp8.quantize(try g.contiguous(try g.sliceAxis(input, 1, at, at + wide / 2)), routes, s));
             p.* = try g.adopt(try fp8.project(q, try half(&g, w, 1, @intCast(rank)), null, routes, 0, .float32, s));
         }
         const want = try f32s(whole);
@@ -118,12 +119,12 @@ test "fp8 dynamic: two ranks' halves of a projection give the whole one within t
             const e: usize = if (routed) ids[slot] else 0;
             for (0..128) |j| {
                 const sum = ref.dot64(&q, down.codes[(e * 128 + j) * wide ..][0..wide], &sx, down.scales[e * wide / 128 ..][0 .. wide / 128]);
-                try testing.expect(@abs(@as(f64, got[slot * 128 + j]) - want[slot * 128 + j]) <= tolerance * sum.mag);
+                try testing.expectApproxEqAbs(@as(f64, want[slot * 128 + j]), got[slot * 128 + j], tolerance * sum.mag);
             }
         }
 
         // Split by outputs (the gate and up projections): each rank's rows are the whole one's, bit for bit.
-        const q = try g.adopt(try fp8.quantize(try g.adopt(mlx.mlx_array_new_data(x.ptr, &.{ rows, narrow }, 2, .bfloat16)), routed, s));
+        const q = try g.adopt(try fp8.quantize(try g.adopt(mlx.mlx_array_new_data(x.ptr, &.{ rows, narrow }, 2, .bfloat16)), routes, s));
         const wg = try gate.weight(&g, routed);
         const wu = try up.weight(&g, routed);
         for (&parts, 0..) |*p, rank| p.* = try g.adopt(try fp8.project(q, try half(&g, wg, 2, @intCast(rank)), try half(&g, wu, 2, @intCast(rank)), routes, 10, .bfloat16, s));

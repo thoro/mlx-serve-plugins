@@ -169,9 +169,10 @@ pub fn activation(rows: c_int, routed: bool, blocks: c_int) struct { tile: c_int
 
 /// Baseline prompts, routed slots and unsplit single rows use 32 packed words and a scale per block.
 /// Other dense GEMV tiles store exact halves in K-major order, with all F32 scales at the end.
-/// A rank-two result marks the direct path: contiguous E4M3 rows followed by their F32 scales.
-pub fn quantize(x: Array, routed: bool, s: mlx.mlx_stream) !Array {
-    return quantizeFor(x, routed, promptPath(), s);
+/// A rank-two result marks the direct path: contiguous E4M3 rows followed by their F32 scales. `x` holds a row or a slot
+/// of `routes`, whose path follows the call's rows: a few of them can have more than 16 slots.
+pub fn quantize(x: Array, routes: ?Routes, s: mlx.mlx_stream) !Array {
+    return quantizeFor(x, routes != null, if (routes) |r| r.path else promptPath(), s);
 }
 
 /// MLX dispatches threads, so the last group can hold fewer than four SIMD groups.
@@ -305,7 +306,7 @@ pub fn linear(x: Array, w: Array, sc: Array, s: mlx.mlx_stream) anyerror!Array {
     var flat = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(flat);
     try mlx.check(mlx.mlx_reshape(&flat, x, &.{ @intCast(rows), g.k }, 2, s));
-    const q = try quantize(flat, false, s);
+    const q = try quantize(flat, null, s);
     defer _ = mlx.mlx_array_free(q);
     const y = try project(q, weight, null, null, 0, .bfloat16, s);
     if (xs.len == 2) return y;
@@ -370,12 +371,13 @@ test "fp8 dynamic: decode widths 1..16, repeated and disjoint expert slots, dens
     for (1..17) |m| {
         const input = mlx.mlx_array_new_data(&x, &.{ @intCast(m), n }, 2, .bfloat16);
         defer _ = mlx.mlx_array_free(input);
+        errdefer std.debug.print("at {d} rows\n", .{m});
         const route = mlx.mlx_array_new_data(&ids, &.{ @intCast(m), 2 }, 2, .uint32);
         defer _ = mlx.mlx_array_free(route);
         const routes = try Routes.init(route, s);
         defer routes.deinit();
         try t.expectEqual(m == 1, routes.order == null);
-        const quant = try quantize(input, true, s);
+        const quant = try quantize(input, routes, s);
         defer _ = mlx.mlx_array_free(quant);
         if (m == 2) {
             var missing = routes;
@@ -388,7 +390,7 @@ test "fp8 dynamic: decode widths 1..16, repeated and disjoint expert slots, dens
             try t.expectEqualSlices(u8, q[b * 128 ..][0..128], std.mem.sliceAsBytes(words[b * 33 ..][0..32]));
             try t.expectEqual(@as(u32, @bitCast(sx[b])), words[b * 33 + 32]);
         }
-        const tile = try quantize(input, false, s);
+        const tile = try quantize(input, null, s);
         defer _ = mlx.mlx_array_free(tile);
         if (m == 2) {
             try t.expectError(error.InvalidFp8Input, project(quant, dense, null, null, 0, .float32, s));
@@ -400,7 +402,7 @@ test "fp8 dynamic: decode widths 1..16, repeated and disjoint expert slots, dens
         defer _ = mlx.mlx_array_free(whole);
         const mid = try project(quant, bank, up, routes, 10, .bfloat16, s);
         defer _ = mlx.mlx_array_free(mid);
-        const down_x = try quantize(mid, true, s);
+        const down_x = try quantize(mid, routes, s);
         defer _ = mlx.mlx_array_free(down_x);
         const down = try project(down_x, bank, null, routes, 0, .float32, s);
         defer _ = mlx.mlx_array_free(down);
@@ -434,7 +436,7 @@ test "fp8 dynamic: decode widths 1..16, repeated and disjoint expert slots, dens
                 const u = ref.dot(qr, uw[row * n ..][0..n], sr, us[at..][0..2]);
                 const want = ref.swiglu(gate, u, 10);
                 const actual = plan.bf16ToF32(h[slot * n + j]);
-                try t.expect(@abs(actual - want) <= 0.016 * @abs(want) + 0x1p-120);
+                try t.expectApproxEqAbs(want, actual, 0.016 * @abs(want) + 0x1p-120);
                 try t.expectEqual(ref.dot(&hq, wr, &hs, sw), d[slot * n + j]);
             }
         }
@@ -480,7 +482,7 @@ test "fp8 dynamic: 64-block partials and distinct dense gate/up at every width 1
         }
         const input = mlx.mlx_array_new_data(&x, &.{ @intCast(m), k }, 2, .bfloat16);
         defer _ = mlx.mlx_array_free(input);
-        const packed_x = try quantize(input, false, s);
+        const packed_x = try quantize(input, null, s);
         defer _ = mlx.mlx_array_free(packed_x);
         const partial = try project(packed_x, weights[0], null, null, 0, .float32, s);
         defer _ = mlx.mlx_array_free(partial);
@@ -531,13 +533,13 @@ test "fp8 dynamic: 17 rows and a whole prompt chunk are served and one row more 
         defer _ = mlx.mlx_array_free(input);
         if (rows > max_rows) {
             try t.expectError(error.InvalidFp8Rows, linear(input, w.codes, w.grid, s));
-            try t.expectError(error.InvalidFp8Input, quantize(input, false, s));
-            const slots = try quantize(input, true, s);
+            try t.expectError(error.InvalidFp8Input, quantize(input, null, s));
+            const slots = try quantizeFor(input, true, promptPath(), s);
             defer _ = mlx.mlx_array_free(slots);
             try t.expectError(error.InvalidFp8Rows, project(slots, w, null, null, 0, .bfloat16, s));
             continue;
         }
-        const q = try quantize(input, false, s);
+        const q = try quantize(input, null, s);
         defer _ = mlx.mlx_array_free(q);
         const direct = try project(q, w, null, null, 0, .bfloat16, s);
         defer _ = mlx.mlx_array_free(direct);

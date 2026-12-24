@@ -355,7 +355,7 @@ const Product = struct {
     dtype: mlx.mlx_dtype,
 
     fn run(c: Product, x: Array) !Array {
-        const q = try fp8.quantize(x, false, c.s);
+        const q = try fp8.quantize(x, null, c.s);
         defer _ = mlx.mlx_array_free(q);
         return fp8.project(q, c.w, c.up, null, if (c.up != null) 10 else 0, c.dtype, c.s);
     }

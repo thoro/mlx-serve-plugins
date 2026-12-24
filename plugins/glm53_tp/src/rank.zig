@@ -102,10 +102,10 @@ const Dense = struct {
         var g = Graph.init(std.heap.c_allocator, c.r.s());
         defer g.deinit();
         const dt = wire(mlx.getShape(x)[0]);
-        const q = try g.adopt(try fp8.quantize(x, false, g.s));
+        const q = try g.adopt(try fp8.quantize(x, null, g.s));
         const down = c.down orelse return fp8.project(q, c.w, null, null, 0, dt, g.s);
         const mid = try g.adopt(try fp8.project(q, c.w, c.up, null, @intFromFloat(c.r.trunk.c.swiglu_limit), .bfloat16, g.s));
-        return fp8.project(try g.adopt(try fp8.quantize(mid, false, g.s)), down, null, null, 0, dt, g.s);
+        return fp8.project(try g.adopt(try fp8.quantize(mid, null, g.s)), down, null, null, 0, dt, g.s);
     }
 
     fn part(c: Dense, g: *Graph, x: Array) !Array {
@@ -138,7 +138,7 @@ pub fn join(r: *const Rank, part: Array) !Array {
 /// `dt`.
 fn swiglu(r: *const Rank, g: *Graph, q: Array, routes: ?fp8.Routes, w: anytype, dt: mlx.mlx_dtype) !Array {
     const mid = try g.adopt(try fp8.project(q, weight(w.gate), weight(w.up), routes, @intFromFloat(r.trunk.c.swiglu_limit), .bfloat16, g.s));
-    const qm = try g.adopt(try fp8.quantize(mid, routes != null, g.s));
+    const qm = try g.adopt(try fp8.quantize(mid, routes, g.s));
     return g.adopt(try fp8.project(qm, weight(w.down), null, routes, 0, dt, g.s));
 }
 
@@ -154,7 +154,7 @@ pub fn feedForward(r: *const Rank, lw: *const trunk.Layer, li: u32, x: Array) !A
             const route = w.route.sigmoid_bias;
             const k: c_int = @intCast(w.top_k);
             if (rows <= few_rows) break :blk try expertRows(r, &g, w, li, row);
-            const packed_rows = try g.adopt(try fp8.quantize(row, false, g.s));
+            const packed_rows = try g.adopt(try fp8.quantize(row, null, g.s));
             const raw = r.routers[li];
             const picked = if (router.eligible(row, raw, k) and router.available(g.s))
                 try router.fused(&g, row, raw, route.expert_bias, route.scale, fp8.promptPath(), false)
@@ -190,7 +190,7 @@ fn expertRows(r: *const Rank, g: *Graph, w: anytype, li: u32, x: Array) !Array {
     }
     const routes = try fp8.Routes.initForBank(if (n == 1) ids[0] else try g.concat(ids[0..n], 0), @intCast(w.experts), g.s);
     defer routes.deinit();
-    const routed = try swiglu(r, g, try g.adopt(try fp8.quantize(x, true, g.s)), routes, w, .float32);
+    const routed = try swiglu(r, g, try g.adopt(try fp8.quantize(x, routes, g.s)), routes, w, .float32);
     const shared = try mlp(r, &(w.shared orelse return error.MissingWeight)).part(g, x);
     // Each row's slots, then its shared expert.
     const each = try g.concat(&.{ try g.reshape(routed, &.{ rows, k, -1 }), try g.expandDims(shared, 1) }, 1);
