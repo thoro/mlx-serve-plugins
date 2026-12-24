@@ -96,8 +96,8 @@ A step over many requests makes the same exchanges as a step of one, with a row 
 A round verifies up to 128 rows, or 256 where the server draws the tokens. When its drafts do not fit, the ones most
 likely to hold stay. Both Macs decide this from the same gathered numbers, and keep the same tokens.
 
-The same batch gives the same bits again. Another batch shape can round differently, so a request's tokens can differ
-between a run alone and a run in company where two tokens are nearly tied.
+The same batch gives the same bits again. Another batch shape rounds differently, so a request's tokens can differ
+between a run alone and a run in company.
 
 ## Build and test
 

@@ -4,11 +4,12 @@
 //!
 //! Plain steps and group verifies run the head once across all slots, even when drafts take the batch past 16 rows.
 //! Each request keeps its own position, window, pool, picks and attention scores.
-//! Both ranks and repeats of a batch must agree bit for bit. Changing the batch shape can change
-//! rounding (see batch_test.expectRounding).
+//! Both ranks and repeats of a batch agree bit for bit. Up to 32 rows a row's bits follow from its request, its place
+//! and the batch's shape alone. From 33 rows the pick widths beside it (`attentionParts`) and the expert vote can change
+//! them too. Another shape rounds differently.
 //!
-//! Each slot takes its rows in order, each before the next reads it. A solo verify keeps the one-row products, so each
-//! row matches its plain step.
+//! Each slot takes its rows in order, each before the next reads it. A verify's rows share their products too, so they
+//! round apart from the plain steps'.
 
 const std = @import("std");
 const kit = @import("mlx_serve");
