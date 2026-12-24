@@ -290,7 +290,8 @@ fn bill(p: *const abi.Parsed, _: *const abi.Shape, out: *abi.Bill) callconv(.c) 
 
 /// A rank's bytes beside the weights in a pass of `chunk` rows into a cache of `seq` tokens: the caches, the state before
 /// and after, the stream around a sublayer, a query's picked tokens and pool scores, and the experts' slots, the widest
-/// rows of a layer. Those count twice: one span's sum is on the wire while the other's kernels run.
+/// rows of a layer. Those count twice: one span's sum is on the wire while the other's kernels run. A draft round needs
+/// the state after each of its rows instead, never at the same time.
 fn promptBytes(p: *const abi.Parsed, seq: u64, chunk: u32, _: u8, _: u64) callconv(.c) u64 {
     const c = config.of(p);
     var own: abi.Bill = .{};
@@ -302,7 +303,9 @@ fn promptBytes(p: *const abi.Parsed, seq: u64, chunk: u32, _: u8, _: u64) callco
     // A slot's middle row in BF16 and in FP8, then its output in F32.
     const slots = @as(u64, c.num_experts_per_tok) * (3 * @as(u64, c.moe_intermediate_size) / 2 + 4 * width);
     const kept = seq * own.kv_per_token + 2 * own.ssm_checkpoint;
-    return (kept + @min(seq, chunk) * (stream + picked + scores + 2 * slots) + kit.bill.prefill.PREFILL_RUNTIME_FLOOR_BYTES) * 5 / 4;
+    const pass = @min(seq, chunk) * (stream + picked + scores + 2 * slots);
+    const round = if (config.drafts(c)) few_rows * own.ssm_checkpoint else 0;
+    return (kept + @max(pass, round) + kit.bill.prefill.PREFILL_RUNTIME_FLOOR_BYTES) * 5 / 4;
 }
 
 /// A pass fills one prompt launch: the ranks run dry between two passes, and a wider one is cut into launches anyway.
@@ -419,6 +422,26 @@ test "glm53_tp: a prompt pass fills one launch, or takes the launch flag's rows,
         const rows = hooks.widest(&p, x[0], 65536, @intCast(x[1]), @intCast(x[2]));
         try testing.expectEqual(x[3], rows);
         try testing.expectEqual(rows, hooks.chunk(&p, 100_000, rows));
+    }
+}
+
+test "glm53_tp: the bills of a group's requests hold the states its round files" {
+    const mem: kit.sdk.fixture.MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = fixture.config_json }} };
+    var p: abi.Parsed = .{};
+    try testing.expect(config.parse(&mem.packDir(), .of(fixture.config_json), .{}, null, true, &p).isOk());
+    defer config.freeParsed(&p);
+    // The release's recurrent layers.
+    const c = @constCast(config.of(&p));
+    c.num_hidden_layers = 45;
+    c.linear_num_key_heads = 64;
+    c.linear_num_value_heads = 64;
+    var b: abi.Bill = .{};
+    table.bill(&p, &.{}, &b);
+    const each = b.prefill_bytes.?(&p, 100, 8192, 0, 0);
+    for (1..budget.max_requests + 1) |n| {
+        // The states before and after beside the round's.
+        const states = budget.limit(n) + 2 * n;
+        try testing.expect(n * each >= states * b.ssm_checkpoint);
     }
 }
 
