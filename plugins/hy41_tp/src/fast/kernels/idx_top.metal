@@ -1,10 +1,10 @@
 // idx_top: the K best of the `scores` [R, n] of each row, ids ascending, ties to the lower id, -1 behind them where a row has fewer. A
 // threadgroup takes TG * EPT scores of a row in registers; a longer row is cut into C of them, `picks` [R, C, K] and their scores `best`,
-// and a later launch (MAPPED) picks among those, `ids` [R, n] their ids. Without MAPPED the ids are the places, below meta[8 r + 1].
+// and a later launch (MAPPED) picks among those, `ids` [R, n] their ids. Without MAPPED the ids are the places, below meta[8 r + 3].
 // copied_from: plugins/dsv41_tp/src/deepseek_v41/kernels/dec_topk.metal; edits: chunks of a row by the same body.
 const uint tid = thread_index_in_threadgroup, lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
 const int c = int(threadgroup_position_in_grid.x), row = int(threadgroup_position_in_grid.y), n = scores_shape[1];
-const int end = MAPPED ? n : meta[8 * row + 1];
+const int end = MAPPED ? n : meta[8 * row + 3];
 const int first = c * TG * EPT + int(sg) * EPT * 32 + int(lane);
 const size_t from = size_t(row) * n, to = (size_t(row) * threadgroups_per_grid.x + c) * K;
 threadgroup atomic_uint hist[2 * 256 + 2];

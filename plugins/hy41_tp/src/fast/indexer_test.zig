@@ -24,6 +24,7 @@ test "hy41_tp indexer: a row reads its own group and picks, or all tokens where 
 
 test "hy41_tp indexer: the rows of a user's earlier tokens are found beside other users' rows" {
     const tokens = [_]Token{ .{ .user = 0, .at = 6 }, .{ .user = 0, .at = 7 }, .{ .user = 1, .at = 8 }, .{ .user = 1, .at = 9 }, .{ .user = 1, .at = 10 }, .{ .user = 2, .at = 11 }, .{ .user = 2, .at = 13 } };
+    try t.expectEqual(3, indexer.before(&.{ .{ .user = 0, .at = 0 }, .{ .user = 0, .at = 1 }, .{ .user = 0, .at = 2 }, .{ .user = 0, .at = 3 }, .{ .user = 0, .at = 4 } }, 4));
     for ([_]u32{ 0, 1, 0, 1, 2, 0, 0 }, 0..) |want, i| try t.expectEqual(want, indexer.before(&tokens, i));
 }
 
@@ -58,6 +59,12 @@ test "hy41_tp indexer: a call it does not serve is declined by name" {
     try t.expectEqual(.reads, indexer.picksRefusal(g.s, q, share, &index, &.{ .{ .user = 0, .at = 2047 }, good[1] }, angles));
     try t.expectEqual(.formats, indexer.picksRefusal(g.s, q, q, &index, &good, angles));
     try t.expectEqual(.rows, indexer.picksRefusal(g.s, q, share, &index, &.{}, angles));
+    // A prompt's rows read their keys together.
+    var many: [129]Token = @splat(good[0]);
+    const wide = .{ try g.zeros(&.{ 129, 16 * dim }, .bfloat16), try g.zeros(&.{ 129, 16 }, .bfloat16), try g.zeros(&.{ 129, 64 }, .float32) };
+    try t.expectEqual(also, indexer.picksRefusal(g.s, wide[0], wide[1], &index, &many, wide[2]));
+    many[128] = good[1];
+    try t.expectEqual(.users, indexer.picksRefusal(g.s, wide[0], wide[1], &index, &many, wide[2]));
 }
 
 /// Each row's 64 numbers from `d` on, turned by its angles.
@@ -192,11 +199,13 @@ fn check(last: []const u32, per: u32) !void {
     }
 }
 
-test "hy41_tp gpu indexer: the picks are the best groups before a row's own, for one user and for several of unlike length" {
+test "hy41_tp gpu indexer: the picks are the best groups before a row's own, for one user, several of unlike length and a prompt" {
     try tk.needNax();
     try check(&.{2048}, 1);
     try check(&.{20003}, 8);
     try check(&.{ 2, 9000, 2500, 20002 }, 3);
+    // A prompt's rows, four of which share a read, and a last three.
+    try check(&.{9001}, 131);
     // Three pieces a row.
     try check(&.{70001}, 2);
 }

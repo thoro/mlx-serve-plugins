@@ -1,5 +1,5 @@
-//! Decode attention in the space of the KV rows, for up to 16 users' rows in one pass. A head's query goes into that space once
-//! (`absorb`), scores and sums run over the rows as the cache holds them (`dec_attn`), and the head's one summed row becomes its values,
+//! Attention in the space of the KV rows, for up to 16 users' rows or a prompt's in one pass. A head's query goes into that space once
+//! (`absorb`), scores and sums run over the rows as the cache holds them (`attn_read`), and the head's one summed row becomes its values,
 //! gated, at the end (`attn_out`): no key is built for a cached token. `refusal` names what is not served; the caller keeps its plain path.
 
 const std = @import("std");
@@ -17,7 +17,9 @@ pub const latent = 512;
 pub const rotary = 64;
 pub const row_width = latent + rotary;
 
-pub const max_rows = 128;
+pub const max_rows = 8192;
+/// More rows than this are a prompt's: they fill the GPU by themselves.
+pub const decode_rows = 128;
 pub const max_users = 16;
 /// Tokens an indexed layer reads a row, its own group's among them.
 pub const budget = 2048;
@@ -26,7 +28,7 @@ pub const group = 4;
 const max_splits = budget / 64;
 
 /// Where a query row reads: `count` rows of user `user`'s KV from `first` on, modulo `cap` (a full cache: its length), before its picks.
-pub const Row = struct { user: u32, first: u32, count: u32, cap: u32 };
+pub const Row = extern struct { user: u32, first: u32, count: u32, cap: u32, unused: [4]u32 = @splat(0) };
 
 pub const Call = struct {
     /// q_b's product BF16 `[R, H * 256]`.
@@ -37,7 +39,7 @@ pub const Call = struct {
     /// The users' KV rows, BF16 `[.., rows, 576]`.
     kv: []const Array,
     rows: []const Row,
-    /// The groups each row reads beside its run, i32 `[R, n]`, below zero none.
+    /// The groups each row reads beside its run, i32 `[R, n]`, below zero none, only behind the others.
     picks: ?Array = null,
     /// F32 `[H]`.
     sinks: Array,
@@ -102,39 +104,36 @@ fn names(comptime n: usize) [n + 3][*:0]const u8 {
 const attn_inputs = names(max_users);
 
 var attn_kernel: l.Kernel = .{
-    .name = "hy41tp_dec_attn",
+    .name = "hy41tp_attn_read",
     .inputs = &attn_inputs,
     .outputs = &.{ "pacc", "pm", "pl" },
-    .body = @embedFile("kernels/dec_attn.metal"),
+    .body = @embedFile("kernels/attn_read.metal"),
     .header = nax_header,
 };
 
-/// How a launch cuts the longest list of keys: the keys of a split and the splits. Up to a draft's 8 rows take short splits, which fill
-/// the GPU; the cut depends on nothing else, so a row's words are the same at every such count.
-pub fn cut(rows: usize, most: usize) struct { chunk: c_int, splits: c_int } {
+/// How a launch cuts the longest list of keys: the keys of a tile, the threadgroups that share a row's tiles, and their simdgroups. Up to a
+/// draft's 8 rows take short tiles, which fill the GPU; the cut depends on nothing else, so a row's words are the same at every such count.
+pub fn cut(rows: usize, most: usize) struct { chunk: c_int, splits: c_int, simdgroups: c_int } {
     const chunk: usize = if (rows <= 8) 64 else 128;
-    return .{ .chunk = @intCast(chunk), .splits = @intCast((most + chunk - 1) / chunk) };
+    if (rows > decode_rows) return .{ .chunk = @intCast(chunk), .splits = 1, .simdgroups = 4 };
+    return .{ .chunk = @intCast(chunk), .splits = @intCast((most + chunk - 1) / chunk), .simdgroups = 16 };
 }
 
 fn partials(g: *Graph, c: *const Call, q: Array, r: c_int, h: c_int) !struct { parts: [3]Array, splits: c_int } {
-    var meta: [max_rows][8]i32 = undefined;
     var most: usize = 0;
-    for (c.rows, meta[0..c.rows.len]) |x, *m| {
-        m.* = .{ @intCast(x.user), @intCast(x.first), @intCast(x.count), @intCast(x.cap), 0, 0, 0, 0 };
-        most = @max(most, x.count);
-    }
+    for (c.rows) |x| most = @max(most, x.count);
     const groups: c_int = if (c.picks) |p| kit.mlx_ops.shape(p)[1] else 0;
     const s = cut(c.rows.len, most + @as(usize, @intCast(groups)) * group);
-    const meta_array = try g.fromSlice(i32, @as([*]const i32, @ptrCast(&meta))[0 .. 8 * c.rows.len], &.{ r, 8 });
+    const meta = try g.fromSlice(i32, @as([*]const i32, @ptrCast(c.rows.ptr))[0 .. 8 * c.rows.len], &.{ r, 8 });
     var args: [attn_inputs.len]Array = undefined;
     args[0] = q;
     for (args[1..][0..max_users], 0..) |*a, u| a.* = c.kv[if (u < c.kv.len) u else 0];
-    args[max_users + 1] = c.picks orelse meta_array;
-    args[max_users + 2] = meta_array;
-    const at: l.Grid = .{ .grid = .{ @divExact(h, 16) * 512, r, s.splits }, .group = 512 };
+    args[max_users + 1] = c.picks orelse meta;
+    args[max_users + 2] = meta;
+    const at: l.Grid = .{ .grid = .{ @divExact(h, 16) * 32 * s.simdgroups, r, s.splits }, .group = 32 * s.simdgroups };
     const parts = [_]c_int{ r, h, s.splits, latent };
-    return .{ .splits = s.splits, .parts = try l.launch(g, &attn_kernel, &args, at, &.{ .{ "CHUNK", s.chunk }, .{ "GROUPS", groups }, .{ "GROUP", group } }, 3, .{
-        .{ &parts, .float32 }, .{ parts[0..3], .float32 }, .{ parts[0..3], .float32 },
+    return .{ .splits = s.splits, .parts = try l.launch(g, &attn_kernel, &args, at, &.{ .{ "CHUNK", s.chunk }, .{ "GROUPS", groups }, .{ "GROUP", group }, .{ "PSG", s.simdgroups } }, 3, .{
+        .{ &parts, if (r > decode_rows) .bfloat16 else .float32 }, .{ parts[0..3], .float32 }, .{ parts[0..3], .float32 },
     }) };
 }
 

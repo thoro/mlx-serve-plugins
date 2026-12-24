@@ -29,7 +29,7 @@ fn picks(host: *tk.Host, rows: usize, among: u32) ![]u32 {
 /// Every slot once, in passes of up to 16 of one expert, and both counters at zero.
 fn expectPlan(plan: []const u32, ids: []const u32) !void {
     const slots = ids.len;
-    var seen: [experts.max_rows * topk]bool = @splat(false);
+    var seen: [experts.decode_rows * topk]bool = @splat(false);
     try t.expect(plan[0] >= 1 and plan[0] <= slots);
     try t.expectEqual(0, plan[1]);
     for (plan[1..][0..plan[0]], plan[2..][0..plan[0]]) |a, b| {
@@ -104,7 +104,9 @@ test "hy41_tp experts: a call it does not serve is declined by name" {
         try t.expectEqual(.formats, experts.refusal(g.s, &w, h, ids, wts));
         try t.expectEqual(.formats, experts.refusal(g.s, &good, try g.astype(h, .float32), ids, wts));
         try t.expectEqual(.formats, experts.refusal(g.s, &good, h, ids, try g.zeros(&.{ 2, topk }, .float32)));
-        try t.expectEqual(.rows, experts.refusal(g.s, &good, try g.zeros(&.{ 129, hidden }, .bfloat16), ids, wts));
+        try t.expectEqual(.rows, experts.refusal(g.s, &good, try g.zeros(&.{ experts.max_rows + 1, hidden }, .bfloat16), ids, wts));
+        const prompt = experts.refusal(g.s, &good, try g.zeros(&.{ 129, hidden }, .bfloat16), try g.zeros(&.{ 129, topk }, .uint32), try g.zeros(&.{ 129, topk }, .float32));
+        try t.expect(if (bits == 5 or bits == 6) prompt == .bits else prompt == reason);
     }
 }
 
@@ -175,9 +177,12 @@ fn check(b: *Block, rows: usize, among: u32, look: []const usize) !void {
     const wts = try b.host.alloc(f32, rows * topk);
     for (wts) |*v| v.* = 0.1 + 0.3 * b.host.prng.random().float(f32);
     const ids_array = try g.fromSlice(u32, ids, &.{ r, topk });
-    const plan = try g.contiguous(try experts.plan(&g, ids_array, r, bank));
-    try kit.mlx_ops.eval(plan);
-    try expectPlan(kit.mlx.mlx_array_data_uint32(plan).?[0 .. 4 + 2 * ids.len], ids);
+    const decode = rows <= experts.decode_rows;
+    if (decode) {
+        const plan = try g.contiguous(try experts.plan(&g, ids_array, r, bank));
+        try kit.mlx_ops.eval(plan);
+        try expectPlan(kit.mlx.mlx_array_data_uint32(plan).?[0 .. 4 + 2 * ids.len], ids);
+    }
     const got = try tk.words(&g, (try experts.half(&g, &w, try tk.bf16Array(&g, h, &.{ r, hidden }), ids_array, try g.fromSlice(f32, wts, &.{ r, topk }))) orelse return error.Declined);
     for (look) |i| {
         var want: [hidden]f64 = undefined;
@@ -185,6 +190,7 @@ fn check(b: *Block, rows: usize, among: u32, look: []const usize) !void {
         const d = tk.distance(got[i * hidden ..][0..hidden], &want);
         if (d > 0.012) std.debug.print("{d} bits, row {d} of {d}: distance {d:.5}\n", .{ b.bits, i, rows, d });
         try t.expect(d <= 0.012);
+        if (!decode) continue;
         // The same row in a call of its own, whose plan is the constant one.
         const alone = try tk.words(&g, (try experts.half(&g, &w, try tk.bf16Array(&g, h[i * hidden ..][0..hidden], &.{ 1, hidden }), try g.fromSlice(u32, ids[i * topk ..][0..topk], &.{ 1, topk }), try g.fromSlice(f32, wts[i * topk ..][0..topk], &.{ 1, topk }))) orelse return error.Declined);
         try t.expectEqualSlices(u16, alone, got[i * hidden ..][0..hidden]);
@@ -207,6 +213,16 @@ test "hy41_tp gpu experts: 5, 6 and 8 bits" {
         var b = try Block.init(bits);
         defer b.host.deinit();
         try check(&b, 9, 20, &.{ 0, 8 });
+    }
+}
+
+test "hy41_tp gpu experts: a prompt's rows by the kit's sorted gathers, 4 and 8 bits" {
+    try tk.needNax();
+    for ([_]u4{ 4, 8 }) |bits| {
+        var b = try Block.init(bits);
+        defer b.host.deinit();
+        try check(&b, 129, 24, &.{ 0, 128 });
+        try check(&b, 300, 24, &.{ 1, 299 });
     }
 }
 

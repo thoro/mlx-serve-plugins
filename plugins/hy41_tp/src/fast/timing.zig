@@ -103,6 +103,8 @@ fn attention(io: std.Io) !void {
         .{ .h = 16, .users = 1, .per = 8, .picks = 511 },
         .{ .h = 16, .users = 16, .per = 1, .picks = 511 },
         .{ .h = 16, .users = 16, .per = 8, .picks = 511 },
+        .{ .h = 32, .users = 1, .per = 2048, .picks = 0 },
+        .{ .h = 16, .users = 1, .per = 2048, .picks = 511 },
     }) |s| {
         var g = Graph.init(std.heap.c_allocator, mlx.gpuStream());
         defer g.deinit();
@@ -111,14 +113,14 @@ fn attention(io: std.Io) !void {
         const tokens: c_int = if (s.picks > 0) 16384 else 2560;
         var rows: [attn.max_rows]attn.Row = undefined;
         for (rows[0..n], 0..) |*w, i| {
-            const at: u32 = @intCast(@as(usize, @intCast(tokens)) - 16 + i % s.per);
+            const at: u32 = @intCast(@as(usize, @intCast(tokens)) - s.per + i % s.per);
             w.* = if (s.picks > 0) .{ .user = @intCast(i / s.per), .first = at / 4 * 4, .count = at % 4 + 1, .cap = @intCast(tokens) } else .{ .user = @intCast(i / s.per), .first = at - 511, .count = 512, .cap = @intCast(tokens) };
         }
         var kv: [Attention.layers][attn.max_users]Array = undefined;
         var x: Attention = undefined;
         const ids = try std.heap.c_allocator.alloc(i32, n * @as(usize, @intCast(s.picks)));
         defer std.heap.c_allocator.free(ids);
-        for (ids, 0..) |*id, i| id.* = @intCast(i % 511 * 8);
+        for (ids, 0..) |*id, i| id.* = @intCast(i % 511 * 7);
         for (&x.calls, &kv) |*c, *k| {
             for (k[0..s.users]) |*a| a.* = try normal(&g, &.{ tokens, attn.row_width }, .bfloat16, 1);
             c.* = .{
@@ -183,8 +185,9 @@ fn routed(io: std.Io) !void {
             .bits = bits,
             .limit = 10,
         };
-        for ([_][2]usize{ .{ 1, 1 }, .{ 1, 8 }, .{ 16, 1 }, .{ 16, 8 } }) |s| {
+        for ([_][2]usize{ .{ 1, 1 }, .{ 1, 8 }, .{ 16, 1 }, .{ 16, 8 }, .{ 1, 2048 } }) |s| {
             const rows = s[0] * s[1];
+            if (rows > experts.decode_rows and (bits == 5 or bits == 6)) continue;
             const r: c_int = @intCast(rows);
             x.h = try normal(&g, &.{ r, hidden }, .bfloat16, 1);
             x.weights = try normal(&g, &.{ r, experts.topk }, .float32, 0.2);
@@ -225,7 +228,7 @@ fn router(io: std.Io) !void {
     defer g.deinit();
     var x: Router = .{ .x = undefined, .bias = try normal(&g, &.{512}, .float32, 0.05), .weights = undefined };
     for (&x.weights) |*w| w.* = try normal(&g, &.{ hidden, 512 }, .float32, 0.02);
-    for ([_]c_int{ 1, 8, 16, 128 }) |rows| {
+    for ([_]c_int{ 1, 8, 16, 128, 2048 }) |rows| {
         x.x = try normal(&g, &.{ rows, hidden }, .float32, 1);
         try time(io, Router.layers, hidden * 512 * 4, "{d} rows", .{rows}, &x);
     }
@@ -255,7 +258,7 @@ fn streams(io: std.Io) !void {
     defer g.deinit();
     var s: Sites = undefined;
     for (&s.sites) |*site| site.* = .{ .mixes = try normal(&g, &.{ 8, 4 * d }, .float32, 0.02), .scale = try normal(&g, &.{2}, .float32, 1), .base = try normal(&g, &.{8}, .float32, 1), .norm = try normal(&g, &.{d}, .float32, 1) };
-    for ([_]c_int{ 1, 2, 8, 16, 17, 32, 64, 128 }) |r| {
+    for ([_]c_int{ 1, 2, 8, 16, 17, 32, 64, 128, 2048 }) |r| {
         const rows: usize = @intCast(r);
         s.x = .{ .h = try normal(&g, &.{ r, 4, d }, .float32, 1), .gates = try normal(&g, &.{ r, 8 }, .float32, 1), .y = try normal(&g, &.{ r, d }, .bfloat16, 1), .norm = try normal(&g, &.{d}, .float32, 1) };
         // A row's own numbers: its streams read, written and read again.
@@ -287,7 +290,7 @@ const Index = struct {
 };
 
 fn index(io: std.Io) !void {
-    for ([_][3]usize{ .{ 1, 1, 20_000 }, .{ 1, 8, 20_000 }, .{ 16, 1, 20_000 }, .{ 16, 8, 20_000 }, .{ 1, 1, 100_000 }, .{ 1, 8, 100_000 }, .{ 1, 1, 1_000_000 } }) |s| {
+    for ([_][3]usize{ .{ 1, 1, 20_000 }, .{ 1, 8, 20_000 }, .{ 16, 1, 20_000 }, .{ 16, 8, 20_000 }, .{ 1, 1, 100_000 }, .{ 1, 8, 100_000 }, .{ 1, 1, 1_000_000 }, .{ 1, 2048, 32_000 }, .{ 1, 2048, 128_000 } }) |s| {
         var g = Graph.init(std.heap.c_allocator, mlx.gpuStream());
         defer g.deinit();
         const n = s[0] * s[1];

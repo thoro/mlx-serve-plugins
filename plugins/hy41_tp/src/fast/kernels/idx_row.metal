@@ -2,7 +2,7 @@
 // group the group's key, pooled from its tokens' keys: sum_t value(k_t) softmax_t(gate(k_t) + place_t), normed, its last 64 numbers
 // rotated by `rot` [R, 64], the angles (32 cosines, 32 sines) of the group's first token. F32 but for the keys, which are rounded as
 // the cache rounds them, so the pooled row is the same whichever tokens came in one call.
-// meta, 8 ints a row: {user, position, rows of the user right before this one in the call, 0..}. `x` [R, 128] the tokens' keys before their
+// meta, 8 ints a row: {user, position, rows of the user right before this one in the call, ..}. `x` [R, 128] the tokens' keys before their
 // norm. A threadgroup is a row; its simdgroup s takes the token 3 - s before it.
 constexpr int DIM = 128, ROT = 64, GROUP = 4;
 const int row = int(threadgroup_position_in_grid.x), tid = int(thread_index_in_threadgroup);

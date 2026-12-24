@@ -190,6 +190,7 @@ test "hy41_tp attention: the splits hold every key at every row count, and a dra
     for ([_]usize{ 1, 8, 9, 128 }) |rows| for ([_]usize{ 1, 63, 64, 65, 512, 2045, 2048 }) |keys| {
         const c = attn.cut(rows, keys);
         try t.expect(c.chunk * c.splits >= keys and c.chunk * (c.splits - 1) < keys and c.splits <= 32);
+        try t.expectEqual(1, attn.cut(rows + attn.decode_rows, keys).splits);
         if (rows <= 8) try t.expectEqual(attn.cut(1, keys), c);
     };
 }
@@ -246,7 +247,7 @@ fn check(x: *Inputs, rows: []const usize) !void {
     try t.expect(worst <= near);
 }
 
-test "hy41_tp gpu attention: window layers at 1, 8, 16, 17 and 128 rows, up to 16 users" {
+test "hy41_tp gpu attention: window layers at 1, 8, 16, 17, 128 and a prompt's 200 rows, up to 16 users" {
     try tk.needNax();
     const Shape = struct { users: usize, per: usize, count: usize, rows: []const usize };
     for ([_]Shape{
@@ -256,6 +257,8 @@ test "hy41_tp gpu attention: window layers at 1, 8, 16, 17 and 128 rows, up to 1
         .{ .users = 16, .per = 1, .count = 512, .rows = &.{ 0, 15 } },
         .{ .users = 1, .per = 17, .count = 128, .rows = &.{ 15, 16 } },
         .{ .users = 16, .per = 8, .count = 512, .rows = &.{ 0, 63, 127 } },
+        .{ .users = 1, .per = 200, .count = 512, .rows = &.{ 0, 199 } },
+        .{ .users = 2, .per = 65, .count = 129, .rows = &.{ 64, 65 } },
     }) |s| {
         var x = try Inputs.window(32, s.users, s.per, s.count);
         defer x.deinit();
@@ -263,9 +266,9 @@ test "hy41_tp gpu attention: window layers at 1, 8, 16, 17 and 128 rows, up to 1
     }
 }
 
-test "hy41_tp gpu attention: indexed layers at 1, 8 and 128 rows, with rows that have fewer picks" {
+test "hy41_tp gpu attention: indexed layers at 1, 8, 128 and a prompt's 200 rows, with rows that have fewer picks" {
     try tk.needNax();
-    for ([_]struct { usize, usize, []const usize }{ .{ 1, 1, &.{0} }, .{ 1, 8, &.{ 0, 2, 7 } }, .{ 16, 8, &.{ 2, 127 } } }) |s| {
+    for ([_]struct { usize, usize, []const usize }{ .{ 1, 1, &.{0} }, .{ 1, 8, &.{ 0, 2, 7 } }, .{ 16, 8, &.{ 2, 127 } }, .{ 1, 200, &.{ 2, 199 } } }) |s| {
         var x = try Inputs.indexed(16, s[0], s[1], 4096);
         defer x.deinit();
         try check(&x, s[2]);

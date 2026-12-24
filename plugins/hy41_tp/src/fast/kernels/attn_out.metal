@@ -1,4 +1,4 @@
-// attn_out: dec_attn's splits joined, each head's latent sum turned into its 256 values and gated, in one launch.
+// attn_out: attn_read's splits joined, each head's latent sum turned into its 256 values and gated, in one launch.
 // z = sum_s pacc_s e^(pm_s - M) / (sum_s pl_s e^(pm_s - M) + e^(sink - M)), M the largest of the sink and the pm_s: the sink takes
 // its share of the softmax and adds no value. out[r, h] = (W_v[h] z) * sigmoid(gate[r, h]), W_v[h] the last 256 of the
 // head's 448 rows of kv_b, packed 8-bit in groups of 64.
@@ -31,7 +31,10 @@ for (int u = tid; u < 16 * LAT / 4; u += TG) {
   float4 acc = 0.0f;
   if (r0 + m < R) {
     const size_t at = (size_t(r0 + m) * H + h) * S;
-    for (int j = 0; j < S; ++j) acc = fma(float4(share[m * MAX_SPLITS + j]), *(const device float4*)(pacc + (at + j) * LAT + d), acc);
+    for (int j = 0; j < S; ++j) {
+      const auto y = pacc + (at + j) * LAT + d;
+      acc = fma(float4(share[m * MAX_SPLITS + j]), float4(y[0], y[1], y[2], y[3]), acc);
+    }
   }
   *(threadgroup vec<bfloat, 4>*)(z + m * LAT + d) = vec<bfloat, 4>(acc);
 }
