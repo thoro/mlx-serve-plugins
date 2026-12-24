@@ -1067,7 +1067,7 @@ const Driven = struct {
 };
 const plugin_file = @This();
 
-test "dsv41_tp drafts: a round's rows, tokens and state are the plain steps', whatever it keeps" {
+test "dsv41_tp drafts: a round repeats from a fresh state, and the drafts it refuses leave no trace" {
     try draft_test.run(Driven, fixture.v41DsparkFiles, 0);
 }
 
@@ -1091,7 +1091,7 @@ test "dsv41_tp group: both ranks repeat verified IDs, logits and rewinds with En
     try pair_test.groups(Driven, fixture.v41EngramDsparkFiles);
 }
 
-test "dsv41_tp group: sixteen requests repeat mixed-width rounds on the release kernels" {
+test "dsv41_tp group: a request's mixed-width rounds keep their bytes in any company, on the release kernels" {
     try batch_test.groups(Driven, fixture.v41ReleaseDsparkFiles);
 }
 
@@ -1105,7 +1105,7 @@ test "dsv41_tp drafts: a rewind leaves the state the kept rows alone leave" {
     try draft_test.rewinds(&mdl);
 }
 
-test "dsv41_tp batch: 1 to 35 requests repeat byte for byte and picks change only for gaps under 0.05 nats" {
+test "dsv41_tp batch: a row beside 1 to 34 others keeps its bytes in any company" {
     try batch_test.run(Driven, fixture.v41Files, 0);
 }
 

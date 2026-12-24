@@ -1,6 +1,7 @@
-//! Repeats of one batch and the two ranks must match bit for bit. Different batch shapes may round apart. Here a fixed
-//! token stream keeps prefixes aligned, so at every such row a changed winner must be close to the lone one.
-//! This fixture supplies the other rank's part element by element. pair_test.zig runs both ranks.
+//! A row's bytes depend on its own request, its place and the batch's shape, never on the requests around it. So the same
+//! places are run with other requests around the kept ones, which also shows a repeat. A batch rounds apart from a lone
+//! step: that distance is printed, not judged. This fixture supplies the other rank's part element by element.
+//! pair_test.zig runs both ranks.
 
 const std = @import("std");
 const kit = @import("mlx_serve");
@@ -11,109 +12,75 @@ const dsv41 = @import("deepseek_v41/deepseek_v41.zig");
 const batch = @import("deepseek_v41/batch.zig");
 const attn = @import("deepseek_v41/decode/attn.zig");
 const wo_a = @import("deepseek_v41/decode/wo_a.zig");
+const digest = @import("draft_test.zig").digest;
 const testing = std.testing;
 
 const A = mlx.mlx_array;
 const gpa = std.heap.c_allocator;
 
-pub const near_tie_nats: f32 = 0.05;
-
-fn topTwo(row: []const f32) [2]usize {
-    const best = std.mem.findMax(f32, row);
-    var second: usize = if (best == 0) 1 else 0;
-    for (row, 0..) |v, i| {
-        if (i != best and v > row[second]) second = i;
-    }
-    return .{ best, second };
-}
-
-/// Coordinates of the input token whose logits predict the next token, all zero-based.
+/// Where a row of logits comes from, all zero-based.
 pub const Row = struct {
     arm: []const u8,
     width: usize,
     step: usize,
     row: usize,
-    position: usize,
 
-    /// A greedy draft round hands back just the pick. The deficit always uses the reference logits.
-    pub fn report(r: Row, reference: []const f32, picked: usize) void {
-        const print = std.debug.print;
-        const best, const second = topTwo(reference);
-        print("{s} width={d} step={d} row={d} position={d} reference_top2=[{d} ({d}), {d} ({d})] top2_gap={d} plain_pick={d} actual_pick={d}", .{
-            r.arm, r.width, r.step, r.row, r.position, best, reference[best], second, reference[second], reference[best] - reference[second], best, picked,
+    /// The same bytes, or both picks and the largest difference.
+    pub fn check(r: Row, want: []const f32, got: []const f32) !void {
+        if (std.mem.eql(u8, std.mem.sliceAsBytes(want), std.mem.sliceAsBytes(got))) return;
+        var delta: f32 = 0;
+        for (want, got) |a, b| delta = @max(delta, @abs(a - b));
+        std.debug.print("{s}: width {d}, step {d}, row {d}: other bytes, picks {d} and {d}, up to {d} apart\n", .{
+            r.arm, r.width, r.step, r.row, std.mem.findMax(f32, want), std.mem.findMax(f32, got), delta,
         });
-        if (picked < reference.len)
-            print(" reference_at_pick={d} pick_gap={d} nats", .{ reference[picked], reference[best] - reference[picked] });
-        // Peer.gather duplicates the local shard. The global runner-up can be the winner's copy.
-        const half = reference.len / 2;
-        if (half >= 2 and std.mem.eql(f32, reference[0..half], reference[half..])) {
-            const rival = topTwo(reference[0..half])[1];
-            print(" local_runner_up={d} ({d}) local_gap={d}", .{ rival, reference[rival], reference[best] - reference[rival] });
-        }
-        print("\n", .{});
-    }
-
-    /// `slack` as `expectRounding` takes it, null for the same bytes.
-    pub fn check(r: Row, reference: []const f32, got: []const f32, slack: ?f32) !void {
-        errdefer {
-            const pick = std.mem.findMax(f32, got);
-            r.report(reference, pick);
-            var delta: f32 = 0;
-            for (reference, got) |a, b| delta = @max(delta, @abs(a - b));
-            std.debug.print("actual_logit={d} actual_at_plain_pick={d} max_abs_delta={d}\n", .{ got[pick], got[std.mem.findMax(f32, reference)], delta });
-        }
-        if (slack) |nats|
-            try expectRounding(reference, got, nats)
-        else
-            try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(reference), std.mem.sliceAsBytes(got));
+        return error.OtherBytes;
     }
 };
 
-test "dsv41_tp batch: distinguish the copied winner from the local runner-up" {
-    const ref = [_]f32{ 1, 3, 2, 1, 3, 2 };
-    try testing.expectEqual([2]usize{ 1, 4 }, topTwo(&ref));
-    try testing.expectEqual([2]usize{ 1, 2 }, topTwo(ref[0..3]));
-    try testing.expectEqual([2]usize{ 0, 1 }, topTwo(&.{ 3, 3, 2 }));
-    try testing.expectError(error.WideGap, expectRounding(&ref, &.{ 1, 2, 3, 1, 2, 3 }, near_tie_nats));
-}
+/// How far a wide step's rows lie from the lone steps'. A figure and no check: random weights carry one rounded product
+/// into another expert or index pick, and nothing bounds what that moves.
+pub const Apart = struct {
+    rows: usize = 0,
+    /// Rows with another winner, and the most nats one of those trails the lone winner by.
+    moved: usize = 0,
+    nats: f32 = 0,
+    /// The largest difference of a row, as a share of the lone row's spread: about 1.4 for two unrelated rows.
+    worst: f64 = 0,
 
-/// At the first divergence the reference logit gap equals the logprob gap. Check the actual pick even if
-/// another candidate is closer to the winner: it may trail by less than `slack` nats.
-pub fn expectRounding(reference: []const f32, got: []const f32, slack: f32) !void {
-    try testing.expectEqual(reference.len, got.len);
-    for (reference, got) |a, b| if (!std.math.isFinite(a) or !std.math.isFinite(b)) return error.NonFiniteLogit;
-    try expectPick(reference, std.mem.findMax(f32, got), slack);
-}
-
-pub fn expectPick(reference: []const f32, picked: usize, slack: f32) !void {
-    if (std.mem.max(f32, reference) - reference[picked] >= slack) return error.WideGap;
-}
-
-/// Half a standard deviation of `reference`. A row that read another request's state picks about three below the winner.
-fn halfSpread(reference: []const f32) f32 {
-    var sum: f64 = 0;
-    var squares: f64 = 0;
-    for (reference) |v| {
-        sum += v;
-        squares += @as(f64, v) * v;
+    pub fn add(self: *Apart, lone: []const f32, got: []const f32) !void {
+        const n: f64 = @floatFromInt(lone.len);
+        var sum: f64 = 0;
+        for (lone, got) |a, b| {
+            if (!std.math.isFinite(a) or !std.math.isFinite(b)) return error.NonFiniteLogit;
+            sum += a;
+        }
+        var spread: f64 = 0;
+        var diff: f64 = 0;
+        for (lone, got) |a, b| {
+            spread += (a - sum / n) * (a - sum / n);
+            diff += @as(f64, a - b) * (a - b);
+        }
+        const trails = std.mem.max(f32, lone) - lone[std.mem.findMax(f32, got)];
+        self.rows += 1;
+        self.moved += @intFromBool(trails > 0);
+        self.nats = @max(self.nats, trails);
+        self.worst = @max(self.worst, @sqrt(diff / spread));
     }
-    const n: f64 = @floatFromInt(reference.len);
-    return @floatCast(0.5 * @sqrt(squares / n - (sum / n) * (sum / n)));
-}
 
-test "dsv41_tp batch: a changed pick requires a gap under 0.05 nats" {
-    const got = [_]f32{ 0, 1 };
-    try expectRounding(&.{ 0.049, 0 }, &got, near_tie_nats);
-    try testing.expectError(error.WideGap, expectRounding(&.{ 0.1, 0 }, &got, near_tie_nats));
-    try testing.expectError(error.WideGap, expectRounding(&.{ near_tie_nats, 0 }, &got, near_tie_nats));
-    try testing.expectApproxEqAbs(1.5, halfSpread(&.{ 2, 8, 2, 8 }), 1e-6);
-}
+    pub fn print(self: Apart, what: []const u8) void {
+        std.debug.print("APART {s}: {d} of {d} rows pick another token than their lone step, by up to {d:.3} nats; worst difference {d:.4} of a row's spread\n", .{ what, self.moved, self.rows, self.nats, self.worst });
+    }
+};
 
-test "dsv41_tp batch: only a near-tied alternative can replace the winner" {
-    const ref = [_]f32{ 2, 1.99, 1 };
-    try expectRounding(&ref, &.{ 1.99, 2, 1 }, near_tie_nats);
-    try testing.expectError(error.WideGap, expectRounding(&ref, &.{ 1.99, 2, 3 }, near_tie_nats));
-    try testing.expectError(error.NonFiniteLogit, expectRounding(&ref, &.{ 2, std.math.nan(f32), 1 }, near_tie_nats));
+test "dsv41_tp batch: the printed distance counts moved picks and scales by the lone row's spread" {
+    var a: Apart = .{};
+    try a.add(&.{ 1, 3, 1, 3 }, &.{ 1, 3, 1, 3 });
+    try testing.expectEqual(Apart{ .rows = 1 }, a);
+    try a.add(&.{ 1, 3, 1, 2 }, &.{ 1, 3, 1, 4 });
+    try testing.expectEqual(1, a.moved);
+    try testing.expectEqual(1, a.nats);
+    try testing.expectApproxEqAbs(@sqrt(4.0 / 2.75), a.worst, 1e-9);
+    try testing.expectError(error.NonFiniteLogit, a.add(&.{ 1, 2 }, &.{ 1, std.math.nan(f32) }));
 }
 
 /// The other rank holds half of what this one does in a sum, and the same rows in a gather.
@@ -174,6 +141,7 @@ pub fn Rig(comptime P: type) type {
         vocab: usize,
         /// `alone[k][t]`: request k's logits on its own, after its prompt (t 0) and after its t-th step.
         alone: [lens.len][steps + 1][]const f32 = undefined,
+        apart: Apart = .{},
         // All calls of a fixed schedule, including the singletons between batches.
         recorded: std.ArrayList([]const f32) = .empty,
         replay: ?usize = null,
@@ -184,6 +152,7 @@ pub fn Rig(comptime P: type) type {
             self.recorded = .empty;
             self.replay = null;
             self.recording = false;
+            self.apart = .{};
             self.arena = .init(gpa);
             errdefer self.arena.deinit();
             const files: []const kit.sdk.fixture.File = try pack(self.arena.allocator(), 7);
@@ -211,12 +180,6 @@ pub fn Rig(comptime P: type) type {
             self.arena.deinit();
         }
 
-        /// How far a wide step's pick may trail the `lone` step's. Where the pack's formats take the fused kernels,
-        /// their merged heads round to BF16, which can move a pick at an index cutoff.
-        pub fn slack(self: *const Self, lone: []const f32) f32 {
-            return if (self.m.cfg.hidden_size >= 1024) halfSpread(lone) else near_tie_nats;
-        }
-
         /// The host's forward: `ids` at `slots`' `positions`, `[slots, vocab]` f32 in the arena. A decode step sums twice a
         /// layer for up to 32 slots together, as it does for one.
         pub fn call(self: *Self, mode: abi.Mode, slots: []const u32, positions: []const u32, ids: []const u32) ![]const f32 {
@@ -229,24 +192,25 @@ pub fn Rig(comptime P: type) type {
                 return error.Forward;
             }
             if (mode != .prefill) try testing.expectEqual(2 * self.m.mdl.n_layers * ((slots.len + 31) / 32), Peer.sums);
-            const a: A = .{ .ctx = out.logits.ctx };
+            return self.observe(try self.rowsOf(out.logits, slots.len));
+        }
+
+        /// `n` rows of logits, freed here and copied into the arena.
+        pub fn rowsOf(self: *Self, logits: abi.Array, n: usize) ![]const f32 {
+            const a: A = .{ .ctx = logits.ctx };
             defer _ = mlx.mlx_array_free(a);
             try mlx.check(mlx.mlx_array_eval(a));
-            try testing.expectEqualSlices(c_int, &.{ @intCast(slots.len), @intCast(self.vocab) }, mlx.getShape(a));
-            return self.observe((mlx.mlx_array_data_float32(a) orelse return error.NoData)[0 .. slots.len * self.vocab]);
+            try testing.expectEqualSlices(c_int, &.{ @intCast(n), @intCast(self.vocab) }, mlx.getShape(a));
+            return self.arena.allocator().dupe(f32, (mlx.mlx_array_data_float32(a) orelse return error.NoData)[0 .. n * self.vocab]);
         }
 
         fn observe(self: *Self, logits: []const f32) ![]const f32 {
             if (self.replay) |*i| {
                 try testing.expect(i.* < self.recorded.items.len);
-                const want = self.recorded.items[i.*];
-                try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(want), std.mem.sliceAsBytes(logits));
+                try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(self.recorded.items[i.*]), std.mem.sliceAsBytes(logits));
                 i.* += 1;
-                return want;
-            }
-            const saved = try self.arena.allocator().dupe(f32, logits);
-            if (self.recording) try self.recorded.append(self.arena.allocator(), saved);
-            return saved;
+            } else if (self.recording) try self.recorded.append(self.arena.allocator(), logits);
+            return logits;
         }
 
         /// Request `k`'s prompt in a fresh `slot`.
@@ -281,8 +245,8 @@ pub fn Rig(comptime P: type) type {
             return .{ .slot = slot, .k = k };
         }
 
-        /// One batched step of `live`, taken from `first` on and round: each row must be its request's own.
-        fn together(self: *Self, live: []Live, first: usize) !void {
+        /// One batched step of `live`, taken from `first` on and round: row i is `live[(first + i) % live.len]`'s.
+        fn together(self: *Self, live: []Live, first: usize) ![]const f32 {
             var slots: [35]u32 = undefined;
             var positions: [35]u32 = undefined;
             var ids: [35]u32 = undefined;
@@ -297,13 +261,13 @@ pub fn Rig(comptime P: type) type {
             for (0..n) |i| {
                 const r = &live[(first + i) % n];
                 r.t += 1;
-                const want = self.alone[r.k][r.t];
-                const have = got[i * self.vocab ..][0..self.vocab];
-                // At 35 the final three slots rotate into the first 32 on the next step.
-                const at: Row = .{ .arm = "batch", .width = n, .step = r.t - 1, .row = i, .position = positions[i] };
-                errdefer std.debug.print("slot={d} request={d} input={d}\n", .{ r.slot, r.k, ids[i] });
-                try at.check(want, have, if (n == 1) null else self.slack(want));
+                const lone = self.alone[r.k][r.t];
+                const row = got[i * self.vocab ..][0..self.vocab];
+                // A batch of one is the lone step.
+                if (n == 1) try (Row{ .arm = "batch of one", .width = 1, .step = r.t - 1, .row = 0 }).check(lone, row);
+                try self.apart.add(lone, row);
             }
+            return got;
         }
 
         /// Many `wo_a` launches with nothing between them to order them give each the bytes it gives alone. Nothing where the
@@ -345,38 +309,52 @@ pub fn Rig(comptime P: type) type {
             self.release(1);
         }
 
-        /// From one request to more than a step takes, of mixed lengths, their order turning from step to step. Past 16 a
-        /// step runs some launches in parts.
-        pub fn widths(self: *Self, sizes: []const usize) !void {
-            for (sizes) |n| {
-                var live: [35]Live = undefined;
-                for (live[0..n], 0..) |*r, i| r.* = try self.start(@intCast(100 + i), i % lens.len);
-                for (0..3) |t| try self.together(live[0..n], t);
-                for (live[0..n]) |r| self.release(r.slot);
-                try testing.expectEqual(0, self.m.slots.count());
-            }
+        /// Three steps of `n` requests, their order turning from step to step. Place i's is request i where `i & bit` is
+        /// `side`, and another one elsewhere.
+        fn places(self: *Self, n: usize, bit: usize, side: usize) ![3][]const f32 {
+            var live: [35]Live = undefined;
+            for (live[0..n], 0..) |*r, i| r.* = try self.start(@intCast(100 + i), (if (i & bit == side) i else i + 5) % lens.len);
+            var out: [3][]const f32 = undefined;
+            for (&out, 0..) |*o, t| o.* = try self.together(live[0..n], t);
+            for (live[0..n]) |r| self.release(r.slot);
+            try testing.expectEqual(0, self.m.slots.count());
+            return out;
         }
 
-        /// A request ends in the middle of a batch, another takes its slot id while the rest go on, and one steps alone between
-        /// two batches.
-        pub fn churn(self: *Self) !void {
+        /// A request's rows keep their bytes whatever requests are beside it. Any two places differ in a bit of their
+        /// numbers, so one of the runs keeps the first and changes the second: a row that reads another's shows there.
+        pub fn company(self: *Self, n: usize) !void {
+            const want = try self.places(n, 0, 0);
+            var bit: usize = 1;
+            while (bit < n) : (bit *= 2) for ([_]usize{ 0, bit }) |side| {
+                for (want, try self.places(n, bit, side), 0..) |a, b, t| for (0..n) |i| {
+                    if ((t + i) % n & bit != side) continue;
+                    const at: Row = .{ .arm = "other company", .width = n, .step = t, .row = i };
+                    try at.check(a[i * self.vocab ..][0..self.vocab], b[i * self.vocab ..][0..self.vocab]);
+                };
+            };
+        }
+
+        /// A request ends in the middle of a batch, another takes its slot id (with `reuse`) or a new one while the rest go
+        /// on, and one steps alone between two batches.
+        pub fn churn(self: *Self, reuse: bool) !void {
             var live: [4]Live = undefined;
             for (&live, [_]usize{ 4, 1, 3, 2 }, 0..) |*r, k, i| r.* = try self.start(@intCast(10 + i), k);
-            for (0..2) |t| try self.together(&live, t);
+            for (0..2) |t| _ = try self.together(&live, t);
             self.release(live[1].slot);
             try testing.expectEqual(3, self.m.slots.count());
             var rest = [_]Live{ live[0], live[2], live[3] };
-            try self.together(&rest, 0);
-            live = .{ rest[0], try self.start(11, 5), rest[1], rest[2] };
-            try self.together(&live, 2);
+            _ = try self.together(&rest, 0);
+            live = .{ rest[0], try self.start(if (reuse) 11 else 20, 5), rest[1], rest[2] };
+            _ = try self.together(&live, 2);
             const one = &live[2];
-            const alone = self.alone[one.k][one.t + 1];
-            try expectRounding(alone, try self.call(.decode, &.{one.slot}, &.{@intCast(lens[one.k] + one.t)}, &.{stepToken(one.k, one.t)}), self.slack(alone));
+            _ = try self.call(.decode, &.{one.slot}, &.{@intCast(lens[one.k] + one.t)}, &.{stepToken(one.k, one.t)});
             one.t += 1;
-            try self.together(&live, 1);
+            _ = try self.together(&live, 1);
             // A prompt on a live slot id starts it over (the host's warmup slot does this).
-            live[0] = try self.start(live[0].slot, 6);
-            try self.together(&live, 3);
+            if (!reuse) self.release(10);
+            live[0] = try self.start(if (reuse) 10 else 21, 6);
+            _ = try self.together(&live, 3);
             for (live) |r| self.release(r.slot);
             try testing.expectEqual(0, self.m.slots.count());
         }
@@ -786,17 +764,20 @@ pub fn run(comptime P: type, comptime pack: anytype, rank: u32) !void {
     try rig.overlaps();
     try rig.runAlone();
     try rig.repeats(10);
+    for (1..18) |n| try rig.company(n);
+    for ([_]usize{ 31, 32, 35 }) |n| try rig.company(n);
+    // A slot id another request had, or still has, gives the bytes of a new one.
     rig.recording = true;
-    for (0..2) |pass| {
-        if (pass == 1) rig.replay = 0;
-        try rig.widths(&.{ 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 31, 32, 35 });
-        try rig.churn();
-    }
+    try rig.churn(false);
+    rig.replay = 0;
+    try rig.churn(true);
     try testing.expectEqual(rig.recorded.items.len, rig.replay.?);
+    rig.apart.print("batch");
 }
 
-/// Compare every committed window row against individual token writes across different starting offsets, to rounding:
-/// the group shares its products. The rejected rows must never reach the ring.
+/// Compare every committed window row against individual token writes across different starting offsets. The group shares
+/// its products, so a value may land one code apart, an eighth of it in the windows' FP8. The rejected rows must never reach
+/// the ring.
 fn checkGroupCommit(m: *dsv41.Dsv41Model) !void {
     const ds = @import("deepseek_v41/dspark.zig");
     var sc = dsv41.Scope.init(gpa, m.s);
@@ -831,51 +812,118 @@ fn checkGroupCommit(m: *dsv41.Dsv41Model) !void {
             const y = try want.read(&sc, lo, lo + a + 1);
             const width: usize = @intCast(mlx.getShape(y)[1]);
             const diff = try @import("deepseek_v41/decode/moe_nax.zig").compare(&sc, y, x, a + 1, width);
-            try testing.expect(diff.worst < 0.1);
+            try testing.expect(diff.worst < 0.125);
         }
     }
 }
 
-/// Finite, repeatable logits for every row of a consecutive verify and a multi-slot verify.
-fn checkReplay(comptime P: type, rig: *Rig(P)) !void {
-    const nd = P.drafter;
-    const copy = [_]u32{ 2, 3, 5, 6 };
-    for ([_]usize{ 1, 6 }) |n| {
-        var saved: [6][]const f32 = undefined;
-        for (0..2) |pass| {
-            var slots: [6]u32 = undefined;
-            var pos: [6]u32 = undefined;
-            var fs: [6]abi.Forward = undefined;
-            var outs: [6]abi.ForwardOut = @splat(.{});
-            const keep: [6]u32 = @splat(1);
+/// Three rounds of a group: a verify of its own drafts and one of the host's copies, both settled by the host, and a greedy
+/// round.
+const GroupRun = struct {
+    const most = lens.len;
+    const copied = 3;
+    rounds: [3][most]abi.Round = @splat(@splat(.{})),
+    logits: [2][most][]const f32 = undefined,
+    states: [2][most]u64 = undefined,
+
+    /// The drafts of the copied round the host keeps.
+    fn keeps(place: usize) u32 {
+        return @intCast(place % (copied + 1));
+    }
+
+    /// `n` requests, placed as `Rig.places` does, their copies wrong from draft `from` on. A place's rows and what the host
+    /// keeps of them are the same in every run, so each run has the same launches.
+    fn run(self: *GroupRun, comptime P: type, rig: *Rig(P), n: usize, bit: usize, side: usize, from: usize) !void {
+        const nd = P.drafter;
+        const mdl = rig.m.mdl;
+        var who: [most]usize = undefined;
+        var slots: [most]u32 = undefined;
+        var pos: [most]u32 = undefined;
+        // Drafts the last run submitted for its next round.
+        rig.m.ahead.clear();
+        for (who[0..n], slots[0..n], pos[0..n], 0..) |*k, *slot, *at, i| {
+            k.* = (if (i & bit == side) i else i + 5) % lens.len;
+            slot.* = @intCast(100 - i);
+            at.* = @intCast(lens[k.*]);
+            _ = try rig.start(slot.*, k.*);
+        }
+        defer for (slots[0..n]) |slot| rig.release(slot);
+        for (&self.rounds, 0..) |*rounds, t| {
+            var ids: [most]u32 = undefined;
+            var copies: [most][copied]u32 = undefined;
+            var fs: [most]abi.Forward = undefined;
+            var outs: [most]abi.ForwardOut = @splat(.{});
+            var keep: [most]u32 = @splat(0);
             for (fs[0..n], 0..) |*f, i| {
-                slots[i] = @intCast(701 + i);
-                _ = try rig.start(slots[i], i);
-                pos[i] = @intCast(lens[i]);
-                f.* = .{ .mode = .verify, .tokens = .of(&.{4}), .slots = .of(slots[i..][0..1]), .positions = .of(pos[i..][0..1]), .rows = 1, .draft_ids = .of(&copy), .accept_cap = copy.len };
+                ids[i] = stepToken(who[i], t);
+                f.* = .{
+                    .mode = .verify,
+                    .rows = 1,
+                    .slots = .of(slots[i..][0..1]),
+                    .tokens = .of(ids[i..][0..1]),
+                    .positions = .of(pos[i..][0..1]),
+                    // One without drafts in the first round must be able to draft in the last.
+                    .accept_cap = if (t == 0) @intCast(i % 4) else copied,
+                    .settles_round = true,
+                };
+                if (t != 1) continue;
+                for (&copies[i], 0..) |*id, k| id.* = (stepToken(who[i], t + 1 + k) + @as(u32, if (k < from) 0 else 9)) % 256;
+                f.draft_ids = .of(&copies[i]);
+                keep[i] = keeps(i);
             }
-            defer for (slots[0..n]) |slot| rig.release(slot);
-            try testing.expect(nd.verify_group.?(rig.m, &fs, &outs, @intCast(n)).isOk());
-            defer for (outs[0..n]) |o| {
-                _ = mlx.mlx_array_free(.{ .ctx = o.logits.ctx });
-            };
-            for (outs[0..n], 0..) |o, i| {
-                const x: A = .{ .ctx = o.logits.ctx };
-                try testing.expectEqual(5, o.round.n);
-                try mlx.check(mlx.mlx_array_eval(x));
-                const vals = mlx.mlx_array_data_float32(x).?[0 .. 5 * rig.vocab];
-                for (vals) |v| try testing.expect(std.math.isFinite(v));
-                if (pass == 0) saved[i] = try rig.observe(vals) else try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(saved[i]), std.mem.sliceAsBytes(vals));
-            }
-            try testing.expect(nd.finish_group.?(rig.m, &slots, &keep, &outs, @intCast(n)).isOk());
-            for (outs[0..n], pos[0..n]) |o, start| try testing.expectEqual(start + 2, o.round.position);
+            if (t < 2) {
+                Peer.sums = 0;
+                try testing.expect(nd.verify_group.?(rig.m, &fs, &outs, @intCast(n)).isOk());
+                for (outs[0..n], self.logits[t][0..n]) |o, *rows| rows.* = try rig.rowsOf(o.logits, o.round.n);
+                try testing.expectEqual(2 * (mdl.n_layers + if (t == 0) mdl.dspark.?.stages.len else 0), Peer.sums);
+                try testing.expect(nd.finish_group.?(rig.m, &slots, &keep, &outs, @intCast(n)).isOk());
+                for (outs[0..n], fs[0..n], 0..) |o, f, i| {
+                    try testing.expectEqual(f.accept_cap + 1, o.round.n);
+                    try testing.expectEqual(ids[i], o.round.tokens[0]);
+                    pos[i] += 1 + keep[i];
+                    try testing.expectEqual(pos[i], o.round.position);
+                    self.states[t][i] = try digest(mdl, rig.m.slots.get(slots[i]).?);
+                    // The first round keeps no draft, so the second one's first row follows the lone steps' prefix too.
+                    try rig.apart.add(rig.alone[who[i]][t + 1], self.logits[t][i][0..rig.vocab]);
+                }
+            } else try testing.expect(nd.step_group.?(rig.m, &fs, &outs, @intCast(n)).isOk());
+            for (rounds[0..n], outs[0..n]) |*r, o| r.* = o.round;
         }
+    }
+
+    /// Place `i`'s drafts, rows and states in both runs, the second one's copies wrong from draft `from` on: the rows up to
+    /// there agree, and so does all that follows where the host kept none of the wrong ones.
+    fn expectSame(want: *const GroupRun, got: *const GroupRun, vocab: usize, i: usize, from: usize) !void {
+        errdefer std.debug.print("group: place {d}, copies wrong from draft {d}\n", .{ i, from });
+        try testing.expectEqualDeep(want.rounds[0][i], got.rounds[0][i]);
+        try testing.expectEqual(want.states[0][i], got.states[0][i]);
+        for (want.logits, got.logits, [_]usize{ want.rounds[0][i].n, from + 1 }, 0..) |a, b, rows, t| for (0..rows) |k| {
+            const at: Row = .{ .arm = "group", .width = want.rounds[t][i].n, .step = t, .row = k };
+            try at.check(a[i][k * vocab ..][0..vocab], b[i][k * vocab ..][0..vocab]);
+        };
+        if (keeps(i) > from) return;
+        try testing.expectEqual(want.states[1][i], got.states[1][i]);
+        try testing.expectEqualDeep(want.rounds[2][i], got.rounds[2][i]);
+    }
+};
+
+/// What a request gets of a group of `n` is the same whatever requests are beside it and whatever drafts come after.
+fn group(comptime P: type, rig: *Rig(P), n: usize) !void {
+    var want: GroupRun = .{};
+    try want.run(P, rig, n, 0, 0, GroupRun.copied);
+    var bit: usize = 1;
+    while (bit < n) : (bit *= 2) for ([_]usize{ 0, bit }) |side| {
+        var got: GroupRun = .{};
+        try got.run(P, rig, n, bit, side, GroupRun.copied);
+        for (0..n) |i| if (i & bit == side) try want.expectSame(&got, rig.vocab, i, GroupRun.copied);
+    };
+    for (0..GroupRun.copied) |from| {
+        var got: GroupRun = .{};
+        try got.run(P, rig, n, 0, 0, from);
+        for (0..n) |i| try want.expectSame(&got, rig.vocab, i, from);
     }
 }
 
-/// A full group on the release kernels. All slots reject their drafts on the first pass through
-/// the trunk, so the second token follows the same prefix as the fixed-input reference. A slot
-/// with a zero cap in round one must be able to draft in round two.
 pub fn groups(comptime P: type, comptime pack: anytype) !void {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     var rig: Rig(P) = undefined;
@@ -883,60 +931,6 @@ pub fn groups(comptime P: type, comptime pack: anytype) !void {
     defer rig.close();
     try checkGroupCommit(rig.m.mdl);
     try rig.runAlone();
-    try checkReplay(P, &rig);
-    const nd = P.drafter;
-    const n = lens.len;
-    var saved: [2][n]abi.Round = undefined;
-    rig.recording = true;
-    for (0..2) |pass| {
-        if (pass == 1) rig.replay = 0;
-        var slots: [n]u32 = undefined;
-        for (&slots, 0..) |*slot, i| {
-            slot.* = @intCast(100 - i);
-            _ = try rig.start(slot.*, i);
-        }
-        defer for (slots) |slot| rig.release(slot);
-        for (&saved, 0..) |*rounds, t| {
-            var ids: [n]u32 = undefined;
-            var pos: [n]u32 = undefined;
-            var fs: [n]abi.Forward = undefined;
-            var outs: [n]abi.ForwardOut = @splat(.{});
-            var keep: [n]u32 = undefined;
-            for (&fs, 0..) |*f, i| {
-                ids[i] = stepToken(i, t);
-                pos[i] = @intCast(lens[i] + t);
-                f.* = .{
-                    .mode = .verify,
-                    .rows = 1,
-                    .slots = .of(slots[i..][0..1]),
-                    .tokens = .of(ids[i..][0..1]),
-                    .positions = .of(pos[i..][0..1]),
-                    .accept_cap = if (t == 0) @intCast(i % 4) else 3,
-                    .settles_round = true,
-                };
-                keep[i] = if (t == 0) 0 else @intCast(i % 4);
-            }
-            Peer.sums = 0;
-            try testing.expect(nd.verify_group.?(rig.m, &fs, &outs, n).isOk());
-            defer for (outs) |o| {
-                _ = mlx.mlx_array_free(.{ .ctx = o.logits.ctx });
-            };
-            const mdl = rig.m.mdl;
-            try testing.expectEqual(2 * (mdl.n_layers + mdl.dspark.?.stages.len), Peer.sums);
-            for (outs, fs, 0..) |o, f, i| {
-                try testing.expectEqual(f.accept_cap + 1, o.round.n);
-                try testing.expectEqual(ids[i], o.round.tokens[0]);
-                if (pass == 0) rounds[i] = o.round else try testing.expectEqualDeep(rounds[i], o.round);
-                const x: A = .{ .ctx = o.logits.ctx };
-                try mlx.check(mlx.mlx_array_eval(x));
-                try testing.expectEqualSlices(c_int, &.{ @intCast(o.round.n), @intCast(rig.vocab) }, mlx.getShape(x));
-                const rows = try rig.observe(mlx.mlx_array_data_float32(x).?[0 .. o.round.n * rig.vocab]);
-                const alone = rig.alone[i][t + 1];
-                try expectRounding(alone, rows[0..rig.vocab], rig.slack(alone));
-            }
-            try testing.expect(nd.finish_group.?(rig.m, &slots, &keep, &outs, n).isOk());
-            for (outs, 0..) |o, i| try testing.expectEqual(pos[i] + 1 + keep[i], o.round.position);
-        }
-    }
-    try testing.expectEqual(rig.recorded.items.len, rig.replay.?);
+    for ([_]usize{ 6, 16 }) |n| try group(P, &rig, n);
+    rig.apart.print("group");
 }

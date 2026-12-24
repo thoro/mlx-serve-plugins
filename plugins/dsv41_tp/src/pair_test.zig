@@ -7,6 +7,7 @@ const mlx = kit.mlx;
 const device = kit.mlx_device;
 const dsv41 = @import("deepseek_v41/deepseek_v41.zig");
 const digest = @import("draft_test.zig").digest;
+const Apart = @import("batch_test.zig").Apart;
 const testing = std.testing;
 
 const A = mlx.mlx_array;
@@ -170,8 +171,7 @@ fn Pair(comptime P: type) type {
     };
 }
 
-/// Both ranks must agree byte for byte. Across batch shapes a different pick must
-/// trail the solo winner by less than 0.05 nats on the same prefix.
+/// Both ranks must agree byte for byte, and a batched row must keep its bytes beside another request.
 pub fn run(comptime P: type, comptime pack: anytype) !void {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     var pair: Pair(P) = undefined;
@@ -181,14 +181,14 @@ pub fn run(comptime P: type, comptime pack: anytype) !void {
     var prompt: [97]u32 = undefined;
     for (&prompt, 0..) |*t, i| t.* = @intCast((i * 37 + 11) % 96);
     // A prompt of three narrow spans (so its wide layers split their rows) and two steps after it; a second request alone;
-    // then that request again in a third slot, its steps batched with the first's, in either order.
-    var logits: [2][9]A = @splat(@splat(.{ .ctx = null }));
+    // then that request again in two more slots, two steps beside the first one's, in either order, and two beside the lone one's.
+    var logits: [2][12]A = @splat(@splat(.{ .ctx = null }));
     defer for (logits) |row| for (row) |a| if (a.ctx != null) {
         _ = mlx.mlx_array_free(a);
     };
     const Program = struct {
         prompt: []const u32,
-        logits: *[2][9]A,
+        logits: *[2][12]A,
 
         fn run(p: @This(), r: usize, m: *P.Model) !void {
             for (&p.logits[r], 0..) |*o, step| {
@@ -197,10 +197,12 @@ pub fn run(comptime P: type, comptime pack: anytype) !void {
                 o.* = try switch (step) {
                     0 => P.forward(m, 1, p.prompt, 0, .last_row, null),
                     1, 2 => P.forward(m, 1, &.{@intCast(step)}, n + step - 1, .last_row, null),
-                    3, 6 => P.forward(m, @intCast(step), p.prompt[2..7], 0, .last_row, null),
+                    3, 6, 9 => P.forward(m, @intCast(step), p.prompt[2..7], 0, .last_row, null),
                     4, 5 => P.forward(m, 3, &.{@intCast(step)}, 5 + step - 4, .last_row, null),
                     7 => P.together(m, &.{ 6, 1 }, &.{ 4, 3 }, .last_row),
-                    else => P.together(m, &.{ 1, 6 }, &.{ 4, 5 }, .last_row),
+                    8 => P.together(m, &.{ 1, 6 }, &.{ 4, 5 }, .last_row),
+                    10 => P.together(m, &.{ 9, 3 }, &.{ 4, 6 }, .last_row),
+                    else => P.together(m, &.{ 3, 9 }, &.{ 7, 5 }, .last_row),
                 };
                 try mlx.check(mlx.mlx_array_eval(o.*));
             }
@@ -208,13 +210,16 @@ pub fn run(comptime P: type, comptime pack: anytype) !void {
     };
     try pair.settle(Program{ .prompt = &prompt, .logits = &logits });
     for (logits[0], logits[1]) |a, b| try testing.expect(try same(a, b));
-    for ([_]usize{ 4, 5 }, [_]usize{ 7, 8 }, [_]usize{ 0, 1 }) |alone, batched, at| {
+    var apart: Apart = .{};
+    for ([_]usize{ 4, 5 }, [_][2]usize{ .{ 7, 10 }, .{ 8, 11 } }, [_]usize{ 0, 1 }) |alone, batched, at| {
         const width: usize = @intCast(mlx.getShape(logits[0][alone])[1]);
-        const mine = mlx.mlx_array_data_float32(logits[0][alone]).?[0..width];
-        const rows = mlx.mlx_array_data_float32(logits[0][batched]).?;
-        const batch_test = @import("batch_test.zig");
-        try batch_test.expectRounding(mine, rows[at * width ..][0..width], batch_test.near_tie_nats);
+        const lone = mlx.mlx_array_data_float32(logits[0][alone]).?[0..width];
+        var rows: [2][]const f32 = undefined;
+        for (&rows, batched) |*row, k| row.* = mlx.mlx_array_data_float32(logits[0][k]).?[at * width ..][0..width];
+        try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(rows[0]), std.mem.sliceAsBytes(rows[1]));
+        try apart.add(lone, rows[0]);
     }
+    apart.print("pair");
 }
 
 /// Settle each width separately so replay only has to converge over one step's collectives.
