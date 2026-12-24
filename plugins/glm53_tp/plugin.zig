@@ -39,6 +39,7 @@ pub const table = abi.ModelTable{
     .parse = &config.parse,
     .free_parsed = &config.freeParsed,
     .bill = &bill,
+    .passes = &.{ .widest = &widestPass, .chunk = &passRows, .keeps_pool = true },
     .load = &load,
     .unload = &unload,
     .forward = &forward,
@@ -199,7 +200,7 @@ fn failed(comptime what: []const u8, e: anyerror) Verdict {
     return Verdict.named(.failed, @errorName(e));
 }
 
-/// The call's rows, at most one prompt launch's at a time: the host's chunk may be wider than the kernels take.
+/// The call's rows, at most one prompt launch's at a time: the host adds a short rest of a prompt to its last pass.
 fn run(m: *Model, ops: *const abi.CacheOps, f: *const abi.Forward, out: *abi.ForwardOut) !void {
     var g = kit.mlx_ops.Graph.init(gpa, m.rank.trunk.s);
     defer g.deinit();
@@ -277,14 +278,37 @@ fn bill(p: *const abi.Parsed, _: *const abi.Shape, out: *abi.Bill) callconv(.c) 
     out.* = .{
         .kv_per_token = @as(u64, c.attnLayerCount() + @intFromBool(config.drafts(c))) * (c.dsa_kv_lora_rank + 2 * c.dsa_index_head_dim) * 2,
         .ssm_checkpoint = pack.rankConfig(c, 2).ssmCheckpointBytes(4),
-        .prefill_attn_keys = &attentionKeys,
+        .prefill_bytes = &promptBytes,
     };
 }
 
-/// A query reads its selected pools and the one it is in.
-fn attentionKeys(p: *const abi.Parsed, seq: u64) callconv(.c) u64 {
+/// A rank's bytes beside the weights in a pass of `chunk` rows into a cache of `seq` tokens: the caches, the state before
+/// and after, the stream around a sublayer, a query's picked tokens and pool scores, and the experts' slots, the widest
+/// rows of a layer. Those count twice: one span's sum is on the wire while the other's kernels run.
+fn promptBytes(p: *const abi.Parsed, seq: u64, chunk: u32, _: u8, _: u64) callconv(.c) u64 {
     const c = config.of(p);
-    return @min(seq, @as(u64, c.dsa_index_topk) + c.dsa_index_kpool - 1);
+    var own: abi.Bill = .{};
+    bill(p, &.{}, &own);
+    const width: u64 = c.hidden_size;
+    const stream = 2 * c.dsv4_hc_mult * width * 2;
+    const picked = 4 * @min(seq, @as(u64, c.dsa_index_topk) + c.dsa_index_kpool - 1);
+    const scores = 4 * (seq / c.dsa_index_kpool);
+    // A slot's middle row in BF16 and in FP8, then its output in F32.
+    const slots = @as(u64, c.num_experts_per_tok) * (3 * @as(u64, c.moe_intermediate_size) / 2 + 4 * width);
+    const kept = seq * own.kv_per_token + 2 * own.ssm_checkpoint;
+    return (kept + @min(seq, chunk) * (stream + picked + scores + 2 * slots) + kit.bill.prefill.PREFILL_RUNTIME_FLOOR_BYTES) * 5 / 4;
+}
+
+/// A pass fills one prompt launch: the ranks run dry between two passes, and a wider one is cut into launches anyway.
+/// Left to the host, a model of experts gets half of that, whatever `--prefill-chunk` says.
+fn widestPass(p: *const abi.Parsed, budget: u64, context: u64, explicit: u32, ladder: u32) callconv(.c) u32 {
+    var rows: u32 = if (explicit != 0) @min(explicit, fp8.max_rows) else fp8.max_rows;
+    while (rows > ladder and promptBytes(p, context, rows, 0, 0) > budget) rows /= 2;
+    return rows;
+}
+
+fn passRows(_: *const abi.Parsed, _: u64, widest: u32) callconv(.c) u32 {
+    return widest;
 }
 
 /// The plugin reads the pack and cuts its half itself, so the engine keeps none.
@@ -369,6 +393,27 @@ test "glm53_tp: a pack splits across exactly two ranks, in whole scale blocks, a
     // An expert one block wide has no half.
     @constCast(config.of(&p)).moe_intermediate_size = 128;
     try testing.expect(!d.supportsTensor(&p, 2));
+}
+
+test "glm53_tp: a prompt pass fills one launch, or takes the launch flag's rows, or what the memory holds" {
+    const mem: kit.sdk.fixture.MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = fixture.config_json }} };
+    var p: abi.Parsed = .{};
+    try testing.expect(config.parse(&mem.packDir(), .of(fixture.config_json), .{}, null, true, &p).isOk());
+    defer config.freeParsed(&p);
+    const hooks = table.passHooks().?;
+    try testing.expect(hooks.keepsPool());
+    var b: abi.Bill = .{};
+    table.bill(&p, &.{}, &b);
+    const room = b.prefill_bytes.?(&p, 65536, 8192, 0, 0);
+    for ([_][4]u64{
+        // budget, --prefill-chunk, the host's ladder, the pass
+        .{ room, 0, 2048, 8192 },     .{ 2 * room, 16384, 2048, 8192 }, .{ room, 1024, 8192, 1024 },
+        .{ room - 1, 0, 2048, 4096 }, .{ 0, 0, 2048, 2048 },            .{ 0, 0, 8192, 8192 },
+    }) |x| {
+        const rows = hooks.widest(&p, x[0], 65536, @intCast(x[1]), @intCast(x[2]));
+        try testing.expectEqual(x[3], rows);
+        try testing.expectEqual(rows, hooks.chunk(&p, 100_000, rows));
+    }
 }
 
 test "glm53_tp: the host takes this plugin's manifest" {

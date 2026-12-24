@@ -22,9 +22,9 @@ experts, layer capture. There are no settings.
 
 ## What it does
 
-- **Prompts.** A chunk of 34 rows or more goes through every sublayer as two spans, so one span's kernels run while
-  the other's sum is on the wire. The sums of a call with more than one row travel in BF16. Only a chunk's last row
-  gets logits.
+- **Prompts.** A prompt goes in passes of up to 8,192 rows, fewer with `--prefill-chunk` or where memory is short. A pass
+  of 34 rows or more goes through every sublayer as two spans, so one span's kernels run while the other's sum is on
+  the wire. The sums of a call with more than one row travel in BF16. Only a pass's last row gets logits.
 - **Drafts.** Both ranks load the pack's draft layer (the one past the trunk). A round guesses up to three tokens with
   it, or takes the copy of the context the host found, up to 15 tokens, and reads them behind the committed token as
   one block. Every row of a block gets the bits it has alone, so a greedy reply is the one plain decode gives. A greedy
