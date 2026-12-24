@@ -114,8 +114,12 @@ const Rank = struct {
 
     /// An empty cache, for the next prompt.
     fn clear(r: *Rank) !void {
-        r.cache.deinit();
-        r.cache = try .init(testing.allocator, fixture.layers);
+        try empty(&r.cache);
+    }
+
+    fn empty(cache: *driver.Cache) !void {
+        cache.deinit();
+        cache.* = try .init(testing.allocator, fixture.layers);
     }
 
     /// The logits `[1, rows, V]` of `ids` after what the cache holds, evaluated.
@@ -233,8 +237,30 @@ const Rank = struct {
     }
 };
 
-/// The group of one: every collective is its own part.
-const alone: abi.DistOps = .{ .all_sum = &itself, .all_gather = &itself };
+/// The group of one: every collective is its own part. With `parted` its sums are rounded as a pair's are.
+fn alone(parted: *bool) abi.DistOps {
+    return .{ .ctx = parted, .all_sum = &itselfOrParted, .all_gather = &itself };
+}
+
+fn itselfOrParted(ctx: ?*anyopaque, x: abi.Array, out: *abi.Array) callconv(.c) abi.Verdict {
+    if (!@as(*const bool, @ptrCast(ctx.?)).*) return itself(ctx, x, out);
+    const y = inParts(.{ .ctx = x.ctx }) catch |e| return .named(.failed, @errorName(e));
+    out.* = .{ .ctx = y.ctx };
+    return .ok;
+}
+
+/// `x` as the sum of a third and two thirds of it, each rounded to BF16.
+fn inParts(x: A) !A {
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var g = kit.mlx_ops.Graph.init(std.heap.c_allocator, s);
+    defer g.deinit();
+    const wide = try g.astype(x, .float32);
+    var parts: [2]A = undefined;
+    for (&parts, [_]f32{ 1.0 / 3.0, 2.0 / 3.0 }) |*part, share|
+        part.* = try g.astype(try g.astype(try g.mulScalar(wide, share), .bfloat16), .float32);
+    return g.escape(try g.astype(try g.add(parts[0], parts[1]), mlx.mlx_array_dtype(x)));
+}
 
 fn itself(_: ?*anyopaque, x: abi.Array, out: *abi.Array) callconv(.c) abi.Verdict {
     var y = mlx.mlx_array_new();
@@ -409,19 +435,22 @@ const Distance = struct {
         }
     }
 
-    /// Both within their bounds; false on a NaN.
-    fn near(d: Distance) bool {
-        return @sqrt(d.off / d.size) <= call_bound and @sqrt(d.row) <= row_bound;
+    /// How far a split forward may lie from the whole one: twice as far as the whole one moves when only its sums are
+    /// rounded in parts (`inParts`). Past one projection, which `src/fp8/split_test.zig` bounds, no arithmetic says what
+    /// a rounding grows to: at the next E4M3 rounding a value goes a whole step or none. Independent halves of a sum
+    /// round by sqrt(9/5) of what thirds do; the rest is room for the draw. A row lost or out of place is wrong by about
+    /// its own size. A late layer's halves read for the wrong ranks may stay below: the load test holds each rank to its
+    /// own.
+    fn expectNear(d: Distance, parted: Distance, rows: usize) !void {
+        const got = [_]f64{ @sqrt(d.off / d.size), @sqrt(d.row) };
+        const moved = [_]f64{ @sqrt(parted.off / parted.size), @sqrt(parted.row) };
+        if (got[0] <= 2 * moved[0] and got[1] <= 2 * moved[1]) return;
+        std.debug.print("{d} rows: the pair is off by {d:.4}, its worst row by {d:.4}; rounding alone moves them by {d:.4} and {d:.4}\n", .{ rows, got[0], got[1], moved[0], moved[1] });
+        return error.TestUnexpectedResult;
     }
 };
 
-/// How far a split forward may lie from the whole one. The kernel contract bounds one projection's sum
-/// (`src/fp8/split_test.zig` holds a split one to it) and says nothing past the next norm or the next E4M3 rounding of
-/// the activations, so these are the fixture's own. A row lost or out of place is wrong by about its own size. A late
-/// layer's halves read for the wrong ranks may stay below both: the load test holds each rank to its own.
-const call_bound = 1.0 / 16.0;
-const row_bound = 1.0 / 2.0;
-/// The same for a row the draft layer keeps, over prompts of a few rows.
+/// How far a row the draft layer keeps may lie from the same one read another way, over prompts of a few rows.
 const pair_bound = 1.0 / 4.0;
 
 /// The whole model on one rank and the pair, over the tiny pack.
@@ -429,6 +458,8 @@ const Setup = struct {
     arena: std.heap.ArenaAllocator,
     s: mlx.mlx_stream,
     whole: Rank,
+    /// Rounds the whole model's sums in parts.
+    parted: bool,
     pair: Pair,
 
     fn open(t: *Setup) !void {
@@ -445,7 +476,8 @@ const Setup = struct {
         const pd = mem.packDir();
         t.s = mlx.gpuStream();
         errdefer _ = mlx.mlx_stream_free(t.s);
-        t.whole = try Rank.open(dir, &pd, alone, t.s);
+        t.parted = false;
+        t.whole = try Rank.open(dir, &pd, alone(&t.parted), t.s);
         errdefer t.whole.close();
         t.pair = .{ .stack = try a.alignedAlloc(u8, .@"16", 16 << 20) };
         t.pair.ranks[0] = try Rank.open(dir, &pd, t.pair.ops(0), t.s);
@@ -471,27 +503,32 @@ test "glm53_tp: both ranks of a pair end prompts of 1 to 9000 rows on the same l
     defer t.close();
     const pair = &t.pair;
     const buf = try t.arena.allocator().alloc(i32, 9000);
-    var single: Distance = .{};
+    var single: [2]Distance = @splat(.{});
     // Narrow, one span, two spans of unlike widths, and more than one launch takes.
     for ([_]usize{ 1, 16, 17, 35, 2048, 2049, 9000 }) |rows| {
         for ([_]*Rank{ &t.whole, &pair.ranks[0], &pair.ranks[1] }) |r| try r.clear();
+        try Rank.empty(&t.whole.others[0]);
         // The prompt, then two tokens on the state it left.
         for ([_]usize{ rows, 1, 1 }, [_]usize{ 0, rows, rows + 1 }) |n, from| {
             const ids = idsOf(buf[0..n], from);
             defer _ = mlx.mlx_array_free(ids);
             const want = try t.whole.step(ids);
             defer _ = mlx.mlx_array_free(want);
+            t.parted = true;
+            const parted = try t.whole.stepOn(&t.whole.others[0], ids);
+            defer _ = mlx.mlx_array_free(parted);
+            t.parted = false;
             const got = try pair.step(ids);
             defer _ = mlx.mlx_array_free(got);
             try testing.expectEqualSlices(c_int, &.{ 1, @intCast(n), fixture.vocab }, mlx.getShape(got));
             // One row says little alone: the one-row calls are judged together.
-            var prompt: Distance = .{};
-            const d = if (n == 1) &single else &prompt;
-            d.add(try words(got), try words(want));
-            if (n > 1) try testing.expect(prompt.near());
+            var prompt: [2]Distance = @splat(.{});
+            const ds = if (n == 1) &single else &prompt;
+            for (ds, [_]A{ got, parted }) |*d, x| d.add(try words(x), try words(want));
+            if (n > 1) try prompt[0].expectNear(prompt[1], n);
         }
     }
-    try testing.expect(single.near());
+    try single[0].expectNear(single[1], 1);
 }
 
 test "glm53_tp: a call asked for its last row's logits alone gives the words that row has among all" {
