@@ -221,9 +221,9 @@ test "hy41_tp: a pair's prompt pass in two halves says what two passes say" {
     try p.open(.{ .bits = 4, .drafts = true }, null);
     defer p.close();
     // Not within a rank's job, which the other's interrupts.
-    const own = trunk.halves_from;
-    defer trunk.halves_from = own;
-    trunk.halves_from = 64;
+    const own = trunk.halves;
+    defer trunk.halves = own;
+    trunk.halves = .{ .from = 64, .tile = 4 };
     // From the start, behind whole token groups, and with a group open; past the window's 24 rows each time.
     inline for (.{ .{ 0, 90, 48 }, .{ 20, 64, 32 }, .{ 23, 66, 33 } }) |x| {
         p.job = &Halved(x[0], x[1], x[2]).job;
@@ -241,9 +241,9 @@ test "hy41_tp: while one half's sum is on the link the GPU has the other half's 
     p.job = &Halved(0, 90, 0).alone;
     try p.both();
     try testing.expectEqual(2 * 2 * fixture.layers, p.sums);
-    const own = trunk.halves_from;
-    defer trunk.halves_from = own;
-    trunk.halves_from = 64;
+    const own = trunk.halves;
+    defer trunk.halves = own;
+    trunk.halves = .{ .from = 64, .tile = 4 };
     try p.both();
     // The first half has nothing to sum in the last layer.
     const a, const b = .{ 48, 42 };

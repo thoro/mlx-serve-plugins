@@ -150,15 +150,16 @@ pub const Trunk = struct {
     }
 };
 
-/// From how many rows on a pair reads one user's prompt pass in two halves, the second one layer part behind the first. The words are those
-/// of two passes. A narrower pass loses more by half empty tiles than it waits for the link.
-pub var halves_from: c_int = 1024;
+/// From how many rows on a pair reads one user's prompt pass in two halves, the second one layer part behind the first, and the experts' tile
+/// a cut keeps whole. The words are those of two passes. A narrower pass loses more by reading its experts twice than it waits for the link:
+/// on two M5 Ultra halves cost 10 ms at 1,200 rows and saved 23 at 2,000 and 63 at 3,500; between the first two the line crosses at 1,450.
+pub var halves: struct { from: c_int = 1536, tile: c_int = 64 } = .{};
 
-/// Where a prompt pass is cut in two, or null: at the end of a token group and of a tile of 64 rows, counted from the group its rows begin in.
+/// Where a prompt pass is cut in two, or null: at the end of a token group and of a tile, counted from the group its rows begin in.
 fn cutOf(r: *const run.Run, c: *const Ctx, uneven: bool) ?c_int {
-    if (!c.tp.active() or r.slots != 1 or uneven or !submits or r.rows < halves_from) return null;
+    if (!c.tp.active() or r.slots != 1 or uneven or !submits or r.rows < halves.from) return null;
     if (r.logits == .all_rows or r.want_hidden or r.capture_layers.len > 0) return null;
-    const tile = @divExact(halves_from, 16);
+    const tile = halves.tile;
     const before: c_int = @intCast(c.positions[0] % config.pool);
     const cut = @divFloor(@divFloor(r.rows, 2) + tile - 1, tile) * tile - before;
     return if (cut > 0 and cut < r.rows) cut else null;
