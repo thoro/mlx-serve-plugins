@@ -357,6 +357,14 @@ fn rounds(b: *Bench) !void {
     defer r.end();
     for (calls) |c| try testing.expect(try r.play(c));
     try testing.expect(r.kept > 0 and r.refused > 0 and r.unlike > 0);
+    // Behind a plain step the first round begins no drafts, the next one does.
+    const text = &r.texts[1];
+    try testing.expectEqual(text.ids[r.at[1] + 1], try r.say(1, text.ids[r.at[1]..][0..1]));
+    r.at[1] += 1;
+    for ([_]bool{ false, true }) |begun| {
+        try testing.expect(try r.play(.{ .who = &.{1} }));
+        try testing.expectEqual(begun, r.m.rounds.?.ahead != null);
+    }
 }
 
 /// The plugin's forward, which fails once it has written its caches.

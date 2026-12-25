@@ -69,6 +69,10 @@ const Lane = struct {
 const Record = struct {
     /// How many of the host's copied tokens have stayed: they come without a confidence.
     copies: learned.CopyStats = .{},
+    /// Tokens before a round right behind the last one, 0 before the first.
+    next: u32 = 0,
+    /// The host took plain steps between the last two rounds, as it does while drafts lose.
+    gap: bool = false,
     /// A round broke off with some of its caches moved on: no other may follow.
     broken: bool = false,
 
@@ -80,6 +84,8 @@ const Record = struct {
 
     /// The round of `l` kept `accepted` of its guesses.
     fn learn(r: *Record, l: *const Lane, accepted: u32) void {
+        r.gap = r.next != 0 and r.next != l.at;
+        r.next = l.at + 1 + accepted;
         if (!l.drafted and l.n > 0) r.copies.observe(learned.CopyStats.STRONG, l.n, accepted);
     }
 };
@@ -350,11 +356,13 @@ pub const Rounds = struct {
         try r.draftAhead(&g, fs, lanes, outs);
     }
 
-    /// Begins the drafts of the next round for every request that goes on. One the host copied for mostly copies again.
+    /// Begins the drafts of the next round for every request that goes on. One the host copied for mostly copies again. Behind a round that
+    /// followed plain steps more of them are likely, and they would wait for the drafts.
     fn draftAhead(r: *Rounds, g: *Graph, fs: []const abi.Forward, lanes: []const Lane, outs: []const abi.ForwardOut) !void {
         var x: Ahead = .{ .lanes = undefined, .users = 0, .made = undefined };
         var asked: [max_users]*Lane = undefined;
         var askers: [max_users]*const abi.Forward = undefined;
+        if (lanes.len == 1 and r.records.getPtr(lanes[0].slot).?.gap) return;
         for (fs, lanes, outs) |*f, *l, *out| {
             if (!l.drafted or std.mem.indexOfScalar(u32, f.stop_ids.slice(), out.round.next_token) != null) continue;
             const next = &x.lanes[x.users];
