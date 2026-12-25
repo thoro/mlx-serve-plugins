@@ -70,6 +70,8 @@ const Record = struct {
     /// How many of the host's copied tokens have stayed: they come without a confidence.
     copies: learned.CopyStats = .{},
     gain: Gain = .{},
+    /// The group rounds it still goes without the drafter.
+    rest: u32 = 0,
     /// Tokens before a round right behind the last one, 0 before the first.
     next: u32 = 0,
     /// The host took plain steps between the last two rounds, as it does while drafts lose.
@@ -157,8 +159,6 @@ pub const Rounds = struct {
     trails: std.AutoHashMapUnmanaged(u32, Trail) = .empty,
     records: std.AutoHashMapUnmanaged(u32, Record) = .empty,
     ahead: ?Ahead = null,
-    /// The rounds groups still go without the drafter.
-    rest: u32 = 0,
     /// The requests of a `verify` the host has not finished.
     open: [max_users]Lane = undefined,
     n_open: usize = 0,
@@ -370,7 +370,7 @@ pub const Rounds = struct {
         var all: [max_users]Lane = undefined;
         const lanes = all[0..fs.len];
         const group = lanes.len > 1;
-        try r.plan(&g, fs, lanes, !group or r.rest == 0);
+        try r.plan(&g, fs, lanes, !group or !r.resting(fs));
         const hidden = try r.read(&g, fs, lanes, false);
         var logits = try r.t.head.logits(&g, hidden);
         const mask: A = .{ .ctx = fs[0].suppress_mask.ctx };
@@ -390,16 +390,25 @@ pub const Rounds = struct {
             from += 1 + l.n;
         }
         if (group) r.weigh(lanes, outs);
-        if (!group or r.rest == 0) try r.draftAhead(&g, fs, lanes, outs);
+        if (!group or !r.resting(fs)) try r.draftAhead(&g, fs, lanes, outs);
+    }
+
+    /// Whether one of a group's requests still rests: then all do, so that they try again together.
+    fn resting(r: *Rounds, fs: []const abi.Forward) bool {
+        for (fs) |*f| if (r.records.getPtr(f.slots.slice()[0]).?.rest > 0) return true;
+        return false;
     }
 
     /// After a group's round: whether the next ones go without the drafter. It rests if a round of the group as it is gives less than 95 % of
     /// the tokens a ms that the same round gives without it. No clock is read: the ranks would part.
     fn weigh(r: *Rounds, lanes: []const Lane, outs: []const abi.ForwardOut) void {
-        if (r.rest > 0) {
-            r.rest -= 1;
-            return;
+        var rested = false;
+        for (lanes) |*l| {
+            const x = r.records.getPtr(l.slot).?;
+            rested = rested or x.rest > 0;
+            x.rest -|= 1;
         }
+        if (rested) return;
         var drafting: usize = 0;
         // The host's copies are read either way.
         var rows: f32 = @floatFromInt(lanes.len);
@@ -423,8 +432,11 @@ pub const Rounds = struct {
         const with = (tokens + more_tokens) / (groupMs(rows + more_rows) - idle);
         const without = tokens / (groupMs(rows) - drafterMs(lanes.len));
         if (drafting == 0 or with >= 0.95 * without) return;
-        r.rest = rest_rounds;
-        for (lanes) |*l| r.records.getPtr(l.slot).?.gain = .{};
+        for (lanes) |*l| {
+            const x = r.records.getPtr(l.slot).?;
+            x.gain = .{};
+            x.rest = rest_rounds;
+        }
     }
 
     /// Begins the drafts of the next round for every request that goes on. One the host copied for mostly copies again. Behind a round that
@@ -612,7 +624,6 @@ test "hy41_tp: a draft counts as its confidences say, a copied token as often as
 fn untilRest(each: []const [2]u32) !?u32 {
     var r: Rounds = undefined;
     r.a = std.testing.allocator;
-    r.rest = 0;
     r.records = .empty;
     defer r.records.deinit(r.a);
     var lanes: [max_users]Lane = undefined;
@@ -624,13 +635,13 @@ fn untilRest(each: []const [2]u32) !?u32 {
     for (1..201) |n| {
         for (each, lanes[0..each.len]) |e, *l| r.records.getPtr(l.slot).?.learn(l, e[1]);
         r.weigh(lanes[0..each.len], outs[0..each.len]);
-        if (r.rest == 0) continue;
+        if (r.records.getPtr(0).?.rest == 0) continue;
         // It comes back by itself, and forgets what made it rest.
         for (0..rest_rounds) |k| {
-            try std.testing.expectEqual(rest_rounds - k, r.rest);
+            try std.testing.expectEqual(rest_rounds - k, r.records.getPtr(0).?.rest);
             r.weigh(lanes[0..each.len], outs[0..each.len]);
         }
-        try std.testing.expectEqual(0, r.rest);
+        try std.testing.expectEqual(0, r.records.getPtr(0).?.rest);
         try std.testing.expectEqual(Gain{}, r.records.getPtr(0).?.gain);
         return @intCast(n);
     }

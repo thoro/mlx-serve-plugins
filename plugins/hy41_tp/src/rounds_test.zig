@@ -74,6 +74,15 @@ const Run = struct {
         for (0..r.users) |u| r.leave(u);
     }
 
+    /// The rounds a group of all users still rests.
+    fn rest(r: *Run) u32 {
+        var most: u32 = 0;
+        for (r.slots[0..r.users]) |slot| if (r.m.rounds.?.records.get(slot)) |x| {
+            most = @max(most, x.rest);
+        };
+        return most;
+    }
+
     /// Reads user `u`'s prompt, whose next token is known.
     fn prompt(r: *Run, u: usize) !void {
         const t = &r.texts[u];
@@ -377,27 +386,27 @@ fn rests(b: *Bench) !void {
     defer r.end();
     const own = &r.m.rounds.?;
     try testing.expect(try r.play(.{ .who = &.{ 0, 1, 2 } }));
-    // Who comes or goes at the switch changes nothing for the others: the last of the first drafts was for three, the trial is for four.
-    for ([_][]const usize{ &.{ 0, 1, 2 }, &.{ 2, 0, 3, 1 } }, [_][]const usize{ &.{ 0, 2 }, &.{ 0, 1, 2 } }) |drafting, resting| {
+    // Who comes or goes at the switch changes nothing for the others: the trial is for one more.
+    for ([_][]const usize{ &.{ 0, 1, 2 }, &.{ 2, 0, 3, 1 } }, [_][]const usize{ &.{ 0, 2, 1 }, &.{ 3, 0, 1, 2 } }) |drafting, resting| {
         var tries: usize = 0;
-        while (own.rest == 0) : (tries += 1) {
+        while (r.rest() == 0) : (tries += 1) {
             try testing.expect(own.ahead != null and tries < 8);
             try testing.expect(try r.play(.{ .who = drafting, .told = if (own.ahead.?.users == drafting.len) &.{0.9} else &.{}, .wrong = own.ahead.?.users == drafting.len }));
         }
-        while (own.rest > 0) {
+        while (r.rest() > 0) {
             try testing.expect(own.ahead == null);
             try testing.expect(try r.play(.{ .who = resting, .reads = 0 }));
-            if (own.rest != 16) continue;
+            if (own.records.get(r.slots[0]).?.rest != 16) continue;
             // One alone reads drafts all the same, and a group the host's copies.
             try testing.expect(try r.play(.{ .who = &.{1}, .reads = depth }));
             const at = r.at[0];
             try testing.expect(try r.play(.{ .who = &.{ 0, 1 }, .copied = 3 }));
             try testing.expectEqual(at + 4, r.at[0]);
-            try testing.expectEqual(15, own.rest);
+            try testing.expectEqual(15, own.records.get(r.slots[0]).?.rest);
         }
     }
     while (r.at[0] + 1 + depth < r.texts[0].n) try testing.expect(try r.play(.{ .who = &.{ 0, 1, 2 }, .told = &.{1}, .reads = depth }));
-    try testing.expectEqual(0, own.rest);
+    try testing.expectEqual(0, own.records.get(r.slots[0]).?.rest);
 }
 
 /// The plugin's forward, which fails once it has written its caches.
@@ -479,4 +488,20 @@ test "hy41_tp: two ranks refuse alike after a draft round that broke off" {
     try p.open(.{ .drafts = true }, null);
     defer p.close();
     try p.both();
+}
+
+test "hy41_tp: of two groups that take turns, only the one whose drafts do not pay rests" {
+    var b: Bench = undefined;
+    try b.open(.{ .drafts = true }, null, null);
+    defer b.close();
+    var r = try open(&b, 4);
+    defer r.end();
+    const own = &r.m.rounds.?;
+    for (r.slots[0..4], 0..) |slot, u| try own.records.put(own.a, slot, .{ .gain = .{ .read = 4e6, .kept = if (u < 2) 0 else 3e6, .rounds = 1e6 } });
+    for (0..4) |k| {
+        try testing.expect(try r.play(.{ .who = &.{ 0, 1 }, .reads = if (k > 0) 0 else null }));
+        try testing.expect(own.ahead == null);
+        try testing.expect(try r.play(.{ .who = &.{ 2, 3 } }));
+        try testing.expect(own.ahead != null);
+    }
 }
