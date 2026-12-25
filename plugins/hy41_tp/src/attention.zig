@@ -121,16 +121,25 @@ pub fn attention(cfg: *const Config, m: *const Attention, g: *Graph, rows: *cons
             r.* = .{ .user = t.user, .first = end -| window, .count = @min(end, window), .cap = cap };
         }
     }
-    const values = try attend(cfg, g, &.{
-        .q = try m.q_b.times(g, q_low),
-        .angles = angles,
-        .kv_b = m.kv_b.codes(),
-        .kv = keys,
-        .rows = reads,
-        .picks = picks,
-        .sinks = m.sinks,
-        .gate = try m.gate.times(g, x),
-    }, m.kv_b.bits);
+    const q = try m.q_b.times(g, q_low);
+    const gate = try m.gate.times(g, x);
+    const out = try g.a.alloc(A, rows.parts());
+    defer g.a.free(out);
+    for (out, 0..) |*o, i| {
+        const p = rows.part(i);
+        for (reads[p.from..p.to]) |*r| r.user -= @intCast(p.first);
+        o.* = try attend(cfg, g, &.{
+            .q = try p.of(g, q),
+            .angles = try p.of(g, angles),
+            .kv_b = m.kv_b.codes(),
+            .kv = keys[p.first..p.last],
+            .rows = reads[p.from..p.to],
+            .picks = if (picks) |all| try p.of(g, all) else null,
+            .sinks = m.sinks,
+            .gate = try p.of(g, gate),
+        }, m.kv_b.bits);
+    }
+    const values = try g.concat(out, 0);
     // A cached row that no layer of this forward reads would wait, with all it is made of, until one does.
     return facts.after(g, try m.out.times(g, values), beside);
 }

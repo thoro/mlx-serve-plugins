@@ -28,8 +28,8 @@ const ids_len: c_int = 98;
 /// Not the testing allocator: it walks the stack at each call, and the stack `pair_test.zig` gives the second rank has no end it can find.
 const gpa = std.heap.c_allocator;
 
-/// The most a server lets decode together, and the kernels take.
-const users = 16;
+/// More than two calls of the kernels that read the caches.
+const users = 38;
 
 /// The host's caches, but a forward may look at what they hold only before its first append, and at a growing cache only where no window keeps
 /// the same rows: MLX would copy the cache whole.
@@ -259,14 +259,15 @@ pub const Bench = struct {
         for (&caches, 0..) |*c, u| {
             var g = b.g.scope();
             defer g.deinit();
-            const n: c_int = @intCast(4 + 5 * u);
+            // Those of the last call read all they have, beside others who pick.
+            const n: c_int = @intCast(4 + 5 * (u % 16));
             const got = try b.prompt(&g, c, n);
             try expectRow(&g, got, try g.reshape(try g.sliceAxis(want, 1, n - 1, n), &.{ 1, -1 }), "logits of user", u, n - 1);
         }
         const groups = [_]struct { first: usize, count: usize, rows: u32, unlike: bool = false }{
             .{ .first = 0, .count = users, .rows = 1 },
             .{ .first = 9, .count = 11, .rows = 1 },
-            .{ .first = 0, .count = users, .rows = 8 },
+            .{ .first = 0, .count = 16, .rows = 8 },
             .{ .first = 14, .count = 3, .rows = 5 },
             .{ .first = 5, .count = 1, .rows = 1 },
             .{ .first = 3, .count = users, .rows = 3, .unlike = true },
@@ -385,7 +386,7 @@ test "hy41_tp: a prompt in parts and single steps behind it give them too" {
     }
 }
 
-test "hy41_tp: up to 16 users of unlike length decode 1 to 8 rows each in one forward, also unlike numbers of them, and each row says what it does alone" {
+test "hy41_tp: up to 38 users of unlike length decode 1 to 8 rows each in one forward, also unlike numbers of them, and each row says what it does alone" {
     var b: Bench = undefined;
     try b.open(.{}, null, null);
     defer b.close();
@@ -472,7 +473,8 @@ test "hy41_tp: at the release's widths the kernels of attention, index, experts 
     forgetDeclined();
     trunk.submits = false;
     defer trunk.submits = true;
-    var caches = [_]driver.Cache{ try newCache(), try newCache(), try newCache() };
+    var caches: [20]driver.Cache = undefined;
+    for (&caches) |*c| c.* = try newCache();
     defer for (&caches) |*c| c.deinit();
     // Nothing is computed: the calls depend on shapes and places only.
     var at: u32 = 0;
@@ -485,6 +487,12 @@ test "hy41_tp: at the release's widths the kernels of attention, index, experts 
         defer g.deinit();
         _ = try b.together(&g, &caches, &.{ 2, 0, 1 }, n, counts);
     }
+    for (caches[3..]) |*c| try b.unread(c, 3);
+    var who: [caches.len]usize = undefined;
+    for (&who, 0..) |*u, i| u.* = i;
+    var g = b.g.scope();
+    defer g.deinit();
+    _ = try b.together(&g, &caches, &who, 1, &.{});
     try testing.expect(declined.seen(.attention).why.eql(.initOne(.no_matrix_unit)));
     try testing.expect(declined.seen(.picks).why.eql(.initOne(.no_matrix_unit)));
     try testing.expect(declined.seen(.index_rows).why.eql(.initOne(.no_matrix_unit)));
@@ -527,16 +535,26 @@ test "hy41_tp: the kernels together give what the plain path does, for prompts, 
     var plain: Bench = undefined;
     try plain.openOn(mlx.gpuStream(), .{ .bits = 4, .wide = true }, null, null);
     defer plain.close();
-    var fast: [3]driver.Cache = undefined;
-    var slow: [3]driver.Cache = undefined;
-    for ([_]*[3]driver.Cache{ &fast, &slow }) |cs| for (cs) |*c| {
+    var fast: [18]driver.Cache = undefined;
+    var slow: [18]driver.Cache = undefined;
+    for ([_]*[18]driver.Cache{ &fast, &slow }) |cs| for (cs) |*c| {
         c.* = try newCache();
     };
-    defer for ([_]*[3]driver.Cache{ &fast, &slow }) |cs| for (cs) |*c| c.deinit();
+    defer for ([_]*[18]driver.Cache{ &fast, &slow }) |cs| for (cs) |*c| c.deinit();
+    // More users than a call of the kernels takes.
+    const every = [_]usize{ 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 0, 1, 2 };
     const calls = [_]struct { who: []const usize, rows: u32, counts: []const u32 = &.{} }{
-        .{ .who = &.{0}, .rows = 2100 },                               .{ .who = &.{1}, .rows = 5 },         .{ .who = &.{2}, .rows = 31 },        .{ .who = &.{0}, .rows = 1 },
-        .{ .who = &.{0}, .rows = 8 },                                  .{ .who = &.{ 2, 0, 1 }, .rows = 1 }, .{ .who = &.{ 1, 0, 2 }, .rows = 8 }, .{ .who = &.{ 0, 2 }, .rows = 1 },
-        .{ .who = &.{ 2, 0, 1 }, .rows = 8, .counts = &.{ 3, 8, 1 } }, .{ .who = &.{ 0, 2, 1 }, .rows = 1 },
+        .{ .who = &.{0}, .rows = 2100 },
+        .{ .who = &.{1}, .rows = 5 },
+        .{ .who = &.{2}, .rows = 31 },
+        .{ .who = &.{0}, .rows = 1 },
+        .{ .who = &.{0}, .rows = 8 },
+        .{ .who = &.{ 2, 0, 1 }, .rows = 1 },
+        .{ .who = &.{ 1, 0, 2 }, .rows = 8 },
+        .{ .who = &.{ 0, 2 }, .rows = 1 },
+        .{ .who = &.{ 2, 0, 1 }, .rows = 8, .counts = &.{ 3, 8, 1 } },
+        .{ .who = &.{ 0, 2, 1 }, .rows = 1 },
+        .{ .who = &every, .rows = 1 },
     };
     for (calls, 0..) |call, i| {
         var g = b.g.scope();

@@ -66,6 +66,25 @@ pub const Rows = struct {
         return g.fromSlice(i32, at, &.{@intCast(at.len)});
     }
 
+    /// How many `part`s they make.
+    pub fn parts(r: *const Rows) usize {
+        return (r.users + most - 1) / most;
+    }
+
+    /// The `i`th so many users, as a kernel that reads their caches takes them in one call.
+    pub fn part(r: *const Rows, i: usize) Part {
+        const first = i * most;
+        const end = @min(first + most, r.users);
+        return .{ .first = first, .last = end, .from = r.starts[first], .to = r.starts[end] };
+    }
+
+    /// `tokens`, but each user counted from the first of its `part`. The caller frees them.
+    pub fn seated(r: *const Rows, g: *Graph) ![]Token {
+        const out = try g.a.dupe(Token, r.tokens);
+        for (out) |*t| t.user %= most;
+        return out;
+    }
+
     /// How many of them are user `u`'s.
     pub fn count(r: *const Rows, u: usize) u32 {
         return r.starts[u + 1] - r.starts[u];
@@ -86,6 +105,21 @@ pub const Rows = struct {
     /// The rows of user `u` in `x` `[rows, ..]`.
     pub fn of(r: *const Rows, g: *Graph, x: A, u: usize) !A {
         return g.sliceAxis(x, 0, @intCast(r.starts[u]), @intCast(r.starts[u + 1]));
+    }
+};
+
+const most = fast.attn.max_users;
+
+/// The users `first` to `last` of a forward, and their rows `from` to `to`.
+pub const Part = struct {
+    first: usize,
+    last: usize,
+    from: usize,
+    to: usize,
+
+    /// Its rows of `x` `[rows, ..]`.
+    pub fn of(p: Part, g: *Graph, x: A) !A {
+        return g.sliceAxis(x, 0, @intCast(p.from), @intCast(p.to));
     }
 };
 

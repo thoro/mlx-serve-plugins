@@ -79,15 +79,23 @@ pub fn openRows(cfg: *const Config, c: *const Ctx, rows: *const Rows) ![]A {
 pub fn indexRows(cfg: *const Config, m: *const Indexer, c: *const Ctx, rows: *const Rows, open: []const A, x: A) !A {
     const g = c.g;
     // A row's place counts from the first token of the group its user's rows begin in.
-    const tokens = try g.a.dupe(Token, rows.tokens);
+    const tokens = try rows.seated(g);
     defer g.a.free(tokens);
-    for (tokens) |*t| t.at -= c.positions[t.user] / pool * pool;
+    for (tokens, rows.tokens) |*t, whose| t.at -= c.positions[whose.user] / pool * pool;
     const raw = try m.key.times(g, x);
-    if (try fast.indexer.rows(g, &m.pooling, raw, open, tokens, rows.group, cfg.rms_norm_eps)) |y| return y;
-    declined.note(.index_rows, fast.indexer.rowsRefusal(g.s, &m.pooling, raw, open, tokens, rows.group));
-    const out = try g.a.alloc(A, rows.users);
+    const out = try g.a.alloc(A, rows.parts());
     defer g.a.free(out);
-    for (out, open, 0..) |*o, before, u| o.* = try pooled(g, &m.pooling, try rows.of(g, raw, u), before, try rows.of(g, rows.group, u), cfg.rms_norm_eps);
+    for (out, 0..) |*o, i| {
+        const p = rows.part(i);
+        const own, const opened, const some, const angles = .{ try p.of(g, raw), open[p.first..p.last], tokens[p.from..p.to], try p.of(g, rows.group) };
+        o.* = try fast.indexer.rows(g, &m.pooling, own, opened, some, angles, cfg.rms_norm_eps) orelse plain: {
+            declined.note(.index_rows, fast.indexer.rowsRefusal(g.s, &m.pooling, own, opened, some, angles));
+            const each = try g.a.alloc(A, opened.len);
+            defer g.a.free(each);
+            for (each, opened, p.first..) |*e, before, u| e.* = try pooled(g, &m.pooling, try rows.of(g, raw, u), before, try rows.of(g, rows.group, u), cfg.rms_norm_eps);
+            break :plain try g.concat(each, 0);
+        };
+    }
     return g.concat(out, 0);
 }
 
@@ -115,27 +123,57 @@ fn pooled(g: *Graph, w: *const fast.indexer.Weights, x: A, open: A, angles: A, e
 /// it may read. `index` holds the users' index rows, `q_low` the attention's normed query latents.
 pub fn picks(cfg: *const Config, m: *const Indexer, g: *Graph, rows: *const Rows, index: []const A, x: A, q_low: A) !?A {
     const best = cfg.index_topk / pool - 1;
-    for (rows.tokens) |t| {
-        if (t.at / pool > best) break;
-    } else return null;
+    if (!needed(rows.tokens, best)) return null;
     const q = try m.query.times(g, q_low);
     const share = try m.heads.times(g, x);
-    if (best == fast.indexer.best) {
-        if (try fast.indexer.picks(g, q, share, index, rows.tokens, rows.indexed)) |y| return y;
-        declined.note(.picks, fast.indexer.picksRefusal(g.s, q, share, index, rows.tokens, rows.indexed));
-    }
-    const out = try g.a.alloc(A, rows.users);
+    const tokens = try rows.seated(g);
+    defer g.a.free(tokens);
+    const out = try g.a.alloc(A, rows.parts());
     defer g.a.free(out);
-    for (out, index, 0..) |*o, held, u| o.* = try chosen(g, try rows.of(g, q, u), try rows.of(g, share, u), held, rows.tokens[rows.starts[u]..rows.starts[u + 1]], try rows.of(g, rows.indexed, u), @intCast(best));
+    for (out, 0..) |*o, i| {
+        const p = rows.part(i);
+        const own_q, const own_share, const held, const some, const angles = .{ try p.of(g, q), try p.of(g, share), index[p.first..p.last], tokens[p.from..p.to], try p.of(g, rows.indexed) };
+        if (!needed(some, best)) {
+            o.* = try every(g, some, best);
+            continue;
+        }
+        if (best == fast.indexer.best) {
+            if (try fast.indexer.picks(g, own_q, own_share, held, some, angles)) |y| {
+                o.* = y;
+                continue;
+            }
+            declined.note(.picks, fast.indexer.picksRefusal(g.s, own_q, own_share, held, some, angles));
+        }
+        const each = try g.a.alloc(A, held.len);
+        defer g.a.free(each);
+        for (each, held, p.first..) |*e, keys, u| e.* = try chosen(g, try rows.of(g, q, u), try rows.of(g, share, u), keys, rows.tokens[rows.starts[u]..rows.starts[u + 1]], try rows.of(g, rows.indexed, u), best);
+        o.* = try g.concat(each, 0);
+    }
     return try g.concat(out, 0);
 }
 
+/// Whether one of `tokens` has more than `best` groups before its own.
+fn needed(tokens: []const Token, best: usize) bool {
+    for (tokens) |t| if (t.at / pool > best) return true;
+    return false;
+}
+
+/// The picks of `tokens` that may read every group before their own.
+fn every(g: *Graph, tokens: []const Token, best: usize) !A {
+    const out = try g.a.alloc(i32, tokens.len * best);
+    defer g.a.free(out);
+    for (tokens, 0..) |t, i| for (out[i * best ..][0..best], 0..) |*o, k| {
+        o.* = if (k < t.at / pool) @intCast(k) else -1;
+    };
+    return g.fromSlice(i32, out, &.{ @intCast(tokens.len), @intCast(best) });
+}
+
 /// One user's picks.
-fn chosen(g: *Graph, q: A, share: A, held: A, tokens: []const Token, angles: A, best: c_int) !A {
+fn chosen(g: *Graph, q: A, share: A, held: A, tokens: []const Token, angles: A, most: usize) !A {
+    if (!needed(tokens, most)) return every(g, tokens, most);
     const n: c_int = @intCast(tokens.len);
+    const best: c_int = @intCast(most);
     const groups: c_int = @intCast(tokens[tokens.len - 1].at / pool);
-    const none = try g.fromSlice(i32, &.{-1}, &.{1});
-    if (groups == 0) return g.broadcast(none, &.{ n, best });
     const width = shape(held)[3];
     const heads = shape(share)[1];
     const keys = try g.reshape(try g.call(mlx.mlx_slice, .{ held, &[_]c_int{ 0, 0, pool - 1, 0 }, 4, &[_]c_int{ 1, 1, groups * pool, width }, 4, &[_]c_int{ 1, 1, pool, 1 }, 4 }), &.{ groups, width });
@@ -151,11 +189,9 @@ fn chosen(g: *Graph, q: A, share: A, held: A, tokens: []const Token, angles: A, 
     const all = try g.arange(0, @floatFromInt(groups), 1, .int32);
     const never = try g.scalar(std.math.inf(f32), .float32);
     const cost = try g.where(try g.less(all, try g.fromSlice(i32, own, &.{ n, 1 })), try g.neg(scores), never);
-    const count = @min(groups, best);
-    const top = if (groups > best) try g.astype(try g.sliceAxis(try g.argpartition(cost, best - 1, 1), 1, 0, best), .int32) else try g.broadcast(all, &.{ n, groups });
+    const top = try g.astype(try g.sliceAxis(try g.argpartition(cost, best - 1, 1), 1, 0, best), .int32);
     // Those of later groups sort behind all others.
     const last = try g.fromSlice(i32, &.{groups}, &.{1});
     const sorted = try g.call(mlx.mlx_sort_axis, .{ try g.where(try g.less(try g.takeAlong(cost, top, 1), never), top, last), 1 });
-    const found = try g.where(try g.less(sorted, last), sorted, none);
-    return if (count == best) found else g.concat(&.{ found, try g.broadcast(none, &.{ n, best - count }) }, 1);
+    return g.where(try g.less(sorted, last), sorted, try g.fromSlice(i32, &.{-1}, &.{1}));
 }
