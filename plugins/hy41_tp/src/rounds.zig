@@ -17,7 +17,8 @@ const Verdict = abi.Verdict;
 const learned = kit.spec.rounds;
 const shape = ops.shape;
 
-const max_users = fast.attn.max_users;
+/// Requests a round takes: the caches of two launches, which one pass makes beside each other.
+const max_users = 2 * fast.attn.max_users;
 /// Rows a round reads for all its requests: the kernels take more for a prompt's.
 const max_rows = fast.attn.decode_rows;
 
@@ -143,9 +144,14 @@ fn groupMs(rows: f32) f32 {
     return group_ms[@min(max_rows, @as(usize, @intFromFloat(@round(rows))))];
 }
 
-/// The drafter's part of `group_ms`, by the requests it drafts for.
+/// The drafter's part of `group_ms`, by the requests it drafts for. The blocks of more are shorter, and its pass is no longer.
 fn drafterMs(requests: usize) f32 {
-    return if (requests == 0) 0 else 1.75 + 0.284 * @as(f32, @floatFromInt(requests - 1));
+    return if (requests == 0) 0 else 1.75 + 0.284 * @as(f32, @floatFromInt(@min(requests, max_rows / 7) - 1));
+}
+
+/// The drafts of each of `requests` blocks of up to `most`: the drafter reads all blocks in one pass, of no more rows than a round has.
+fn draftsEach(requests: usize, most: u32) u32 {
+    return @min(most, @as(u32, @intCast(max_rows / requests)));
 }
 
 pub const Rounds = struct {
@@ -263,7 +269,9 @@ pub const Rounds = struct {
             const own = r.trails.getPtr(l.slot).?.begun;
             const made = new orelse own.?.made;
             try ops.evalMany(&.{ made.ids, made.sure });
-            const at = (if (new == null) own.?.row else k) * @as(usize, @intCast(shape(made.ids)[1]));
+            const each: u32 = @intCast(shape(made.ids)[1]);
+            const at = (if (new == null) own.?.row else k) * each;
+            l.n = @min(l.n, each);
             const ids = mlx.mlx_array_data_int32(made.ids) orelse return error.NoData;
             const sure = mlx.mlx_array_data_float32(made.sure) orelse return error.NoData;
             for (l.ids[1..][0..l.n], ids[at..][0..l.n]) |*o, id| o.* = @intCast(id);
@@ -271,7 +279,7 @@ pub const Rounds = struct {
         }
     }
 
-    /// Begins 7 drafts behind each of `lanes` on the GPU.
+    /// Begins `draftsEach` drafts behind each of `lanes` on the GPU.
     fn draft(r: *Rounds, g: *Graph, fs: []const *const abi.Forward, lanes: []const *Lane) !drafter.Drafts {
         const layers = r.d.layers.len;
         const from = try g.a.alloc(drafter.Source, lanes.len);
@@ -300,7 +308,7 @@ pub const Rounds = struct {
         }
         // Before all else: MLX copies a cache whole when the next forward appends to it while a draft still holds it.
         try ops.asyncMany(histories);
-        const out = try drafter.draft(&r.d, &r.t, g, from, try g.fromSlice(i32, first, &.{@intCast(lanes.len)}), r.d.facts.block - 1);
+        const out = try drafter.draft(&r.d, &r.t, g, from, try g.fromSlice(i32, first, &.{@intCast(lanes.len)}), draftsEach(lanes.len, r.d.facts.block - 1));
         // Read by the host as they lie.
         const made: drafter.Drafts = .{ .ids = try g.contiguous(out.ids), .sure = try g.contiguous(out.sure) };
         try ops.asyncMany(&.{ made.ids, made.sure });
@@ -475,7 +483,7 @@ pub const Rounds = struct {
                 return .refuse(.failed, "hy41_tp: " ++ why);
             }
         }.no;
-        if (fs.len == 0 or fs.len > max_users) return .refuse(.unsupported, "hy41_tp: a draft round takes 1 to 16 requests");
+        if (fs.len == 0 or fs.len > max_users) return .refuse(.unsupported, "hy41_tp: a draft round takes 1 to 32 requests");
         for (fs, 0..) |*f, i| {
             if (!f.settles_round) return no("the host does not cut rejected drafts off its caches");
             if (f.cache_ops == null or f.rows != 1 or f.tokens.len != 1 or f.slots.len != 1 or f.positions.len != 1 or f.caches.len != 1) return no("a draft round starts from one token of one request");
@@ -639,7 +647,7 @@ test "hy41_tp: a group rests from the drafter when all its drafts together do no
     const good: [2]u32 = .{ 5, 4 };
     const none: [2]u32 = .{ 0, 0 };
     const wrong: [2]u32 = .{ 3, 0 };
-    for ([_]usize{ 2, 3, 8, 16 }) |users| {
+    for ([_]usize{ 2, 3, 8, 16, 17, 32 }) |users| {
         for ([_][2]u32{ none, wrong }) |e| {
             try testing.expect((try untilRest((&@as([max_users][2]u32, @splat(e)))[0..users])).? <= 8);
         }

@@ -199,7 +199,7 @@ const DraftKeys = struct {
         const layers = k.dfly_target_kv_layers;
         if (layers.len == 0 or layers.len != k.dfly_num_hidden_layers or !std.mem.eql(u32, layers, k.dfly_target_index_layer)) return null;
         for (layers, 0..) |l, i| if (l >= c.num_hidden_layers or !c.indexed(l) or (i > 0 and l <= layers[i - 1])) return null;
-        // The kernels take blocks of 8 rows for 16 users.
+        // The kernels take blocks of 8 rows.
         if (k.dfly_block_size < 2 or k.dfly_block_size > 8 or k.dfly_logit_correction_num_slots != k.dfly_block_size - 1) return null;
         if (k.dfly_mask_token_id >= c.vocab_size or k.dfly_target_index_topk != c.index_topk or k.dfly_rms_norm_eps != c.rms_norm_eps) return null;
         for ([_]bool{ k.dfly_sample_from_anchor, k.dfly_attn_causal, k.dfly_attn_post_proj_norm, k.dfly_enable_logit_correction, k.dfly_enable_confidence_head, k.dfly_confidence_head_with_lc }) |on| if (!on) return null;

@@ -111,7 +111,11 @@ test "hy41_tp: the drafter gives the reference's rows, tokens and confidences, f
     try b.expectNear(&.{0}, 7);
     try b.expectNear(&.{1}, 7);
     try b.expectNear(&.{1}, 1);
-    try b.expectNear(&.{ 1, 0, 0, 1, 1, 0, 1, 0, 0, 0, 1, 1, 1, 0, 1, 0 }, 5);
+    const sixteen = [_]usize{ 1, 0, 0, 1, 1, 0, 1, 0, 0, 0, 1, 1, 1, 0, 1, 0 };
+    try b.expectNear(&sixteen, 5);
+    // More than the kernels read the caches of in one call.
+    try b.expectNear(&(sixteen ++ .{1}), 7);
+    try b.expectNear(&(sixteen ++ .{0} ++ sixteen[1..].*), 4);
 }
 
 /// The link between two ranks that run in turns, over and over. What a rank hands in for a draft hangs on the drafts before it alone, so

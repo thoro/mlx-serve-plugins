@@ -28,8 +28,8 @@ const banned = 77;
 
 /// Users with prompts as long; the second begins to pick groups within its answer, the third reads picks from the start. All but the first
 /// three have calls only together, and shorter answers.
-const prompts = [_]usize{ 5, 27, 41 } ++ [_]usize{ 1, 2, 3, 4, 6, 7, 8, 9, 13, 17, 23, 30, 38 };
-const answers = @as([3]usize, @splat(120)) ++ @as([13]usize, @splat(60));
+const prompts = [_]usize{ 5, 27, 41, 1, 2, 3, 4, 6, 7, 8, 9, 13, 17, 23, 30, 38 } ++ [_]usize{ 25, 10, 11, 12, 31, 14, 15, 16, 18, 19, 20, 35, 22, 24, 1, 28 };
+const answers = @as([3]usize, @splat(120)) ++ @as([29]usize, @splat(60));
 const longest = 41 + 120;
 
 /// What a user's text is when it is decoded a token at a time, and what the drafter guesses behind each of its tokens.
@@ -54,6 +54,8 @@ const Run = struct {
     kept: usize = 0,
     refused: usize = 0,
     unlike: usize = 0,
+    /// The rows of all blocks of the last call.
+    rows: usize = 0,
 
     /// Gives user `u` a slot and an empty cache.
     fn enter(r: *Run, u: usize) !void {
@@ -114,12 +116,12 @@ const Run = struct {
         return (mlx.mlx_array_data_int32(ids) orelse return error.NoData)[0..mlx.mlx_array_size(ids)];
     }
 
-    /// Decodes all the texts a token at a time. The drafter is asked behind each, from what a forward of one row leaves.
-    fn plain(r: *Run) !void {
+    /// Decodes all the texts a token at a time, `most` of each at most. The drafter is asked behind each, from what a forward of one row leaves.
+    fn plain(r: *Run, most: usize) !void {
         for (r.texts[0..r.users], prompts[0..r.users], answers[0..r.users], 0..) |*t, from, answer, u| {
             try r.enter(u);
             defer r.leave(u);
-            t.n = from + answer;
+            t.n = from + @min(answer, most);
             // Some text of the pack's words.
             for (t.ids[0..from], 0..) |*id, k| id.* = @intCast((k * 37 + from * 11) % 240);
             t.ids[from] = try r.say(u, t.ids[0..from]);
@@ -130,21 +132,26 @@ const Run = struct {
         }
     }
 
+    /// How many drafts are begun ahead for user `u`.
+    fn ahead(r: *Run, u: usize) c_int {
+        const t = r.m.rounds.?.trails.get(r.slots[u]) orelse return 0;
+        return if (t.begun) |x| ops.shape(x.made.ids)[1] else 0;
+    }
+
     /// How many of the users `who` have drafts begun ahead.
     fn begun(r: *Run, who: []const usize) usize {
         var n: usize = 0;
-        for (who) |u| if (r.m.rounds.?.trails.get(r.slots[u])) |t| {
-            n += @intFromBool(t.begun != null);
-        };
+        for (who) |u| n += @intFromBool(r.ahead(u) > 0);
         return n;
     }
 
-    /// Puts what the users `who` will say in place of their drafts begun ahead, or what none can say, user `u` as sure of all as
-    /// `sure[u % sure.len]`.
+    /// Puts what the users `who` will say in place of their drafts begun ahead, or what none can say, as many as there were, user `u` as
+    /// sure of all as `sure[u % sure.len]`.
     fn tell(r: *Run, who: []const usize, sure: []const f32, wrong: bool) !void {
         for (who) |u| {
             const trail = r.m.rounds.?.trails.getPtr(r.slots[u]) orelse return error.NothingBegun;
             const x = if (trail.begun) |*x| x else return error.NothingBegun;
+            const n = r.ahead(u);
             var ids: [depth]i32 = @splat(banned);
             if (!wrong) for (&ids, r.texts[u].ids[r.at[u] + 1 ..][0..depth]) |*o, id| {
                 o.* = @intCast(id);
@@ -154,7 +161,7 @@ const Run = struct {
             defer g.deinit();
             for ([_]A{ x.made.ids, x.made.sure }) |y| _ = mlx.mlx_array_free(y);
             x.row = 0;
-            x.made = .{ .ids = g.escape(try g.fromSlice(i32, &ids, &.{ 1, depth })), .sure = g.escape(try g.fromSlice(f32, &says, &.{ 1, depth })) };
+            x.made = .{ .ids = g.escape(try g.fromSlice(i32, ids[0..@intCast(n)], &.{ 1, n })), .sure = g.escape(try g.fromSlice(f32, says[0..@intCast(n)], &.{ 1, n })) };
         }
     }
 
@@ -209,6 +216,7 @@ const Run = struct {
             if (c.copied > 4) copy[4] ^= 1;
             fs[0].draft_ids = .of(copy[0..c.copied]);
         }
+        if (c.mute) fs[0].accept_cap = 0;
         if (c.told.len > 0) try r.tell(c.who, c.told, c.wrong);
         const v = if (c.split) hooks.verify_group.?(r.m, &fs, &outs, @intCast(n)) else if (n == 1) hooks.step(r.m, &fs[0], &outs[0]) else hooks.step_group.?(r.m, &fs, &outs, @intCast(n));
         if (!v.isOk()) {
@@ -217,13 +225,15 @@ const Run = struct {
         }
 
         var agreed: [prompts.len]u32 = undefined;
+        r.rows = 0;
         for (c.who, fs[0..n], outs[0..n], agreed[0..n]) |u, *f, *out, *k| {
             const text = r.texts[u].ids[r.at[u]..r.texts[u].n];
-            const guessed: []const u32 = if (f.draft_ids.len > 0) f.draft_ids.slice() else if (c.wrong) &@as([depth]u32, @splat(banned)) else if (c.told.len > 0) text[1..][0..@min(depth, c.cap)] else r.texts[u].guesses[r.at[u]][0..@min(depth, c.cap)];
+            const guessed: []const u32 = if (f.draft_ids.len > 0) f.draft_ids.slice() else if (c.wrong) &@as([depth]u32, @splat(banned)) else if (c.told.len > 0) text[1..][0..@min(depth, f.accept_cap)] else r.texts[u].guesses[r.at[u]][0..@min(depth, f.accept_cap)];
             const most = for (guessed, 0..) |id, i| {
                 if (std.mem.indexOfScalar(u32, stops, id) != null) break i;
             } else guessed.len;
             const usable = out.round.rows - 1;
+            r.rows += out.round.rows;
             try testing.expect(usable <= most);
             // Of one request all are read, unless the host has timed what they cost.
             if (n == 1 and c.ms.len == 0) try testing.expectEqual(most, usable);
@@ -290,6 +300,8 @@ const Call = struct {
     cap: u32 = depth,
     /// The host copies this many tokens for the first user, all but the fifth right.
     copied: usize = 0,
+    /// The host lets the first user have no drafts.
+    mute: bool = false,
     stop: ?u32 = null,
     /// The host accepts the drafts itself.
     split: bool = false,
@@ -304,7 +316,12 @@ const Call = struct {
     reads: ?u32 = null,
 };
 
-const all = [_]usize{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
+const everyone = blk: {
+    var out: [prompts.len]usize = undefined;
+    for (&out, 0..) |*u, i| u.* = i;
+    break :blk out;
+};
+const all = everyone[0..16];
 
 const calls = [_]Call{
     .{ .who = &.{ 0, 1, 2 } },
@@ -335,19 +352,19 @@ const calls = [_]Call{
     .{ .who = &.{0}, .told = &.{1}, .ms = &.{ 10, 30, 50, 70, 90, 110, 130, 150 }, .reads = 0 },
     .{ .who = &.{0}, .told = &.{1}, .ms = &.{ 10, 11, 12, 100, 110, 120, 130, 140 }, .reads = 2 },
     // The most rows a round reads, then unlike ones.
-    .{ .who = &all },
-    .{ .who = &all, .told = &.{1}, .reads = depth },
-    .{ .who = &all, .split = true },
-    .{ .who = &all },
-    .{ .who = &all, .told = &.{ 0.99, 0.03, 0.6 } },
-    .{ .who = &all, .copied = 14 },
+    .{ .who = all },
+    .{ .who = all, .told = &.{1}, .reads = depth },
+    .{ .who = all, .split = true },
+    .{ .who = all },
+    .{ .who = all, .told = &.{ 0.99, 0.03, 0.6 } },
+    .{ .who = all, .copied = 14 },
     .{ .who = &.{ 1, 0, 2 } },
     .{ .who = &.{ 1, 0, 2 }, .told = &.{ 0.99, 0.03, 0.6 }, .split = true },
 };
 
-/// The tiny model with the rigged head and drafter, the texts of the first `users` decoded and their prompts read. `r` stays where it is: its
-/// caches' handles point into it.
-fn open(r: *Run, b: *Bench, users: usize) !void {
+/// The tiny model with the rigged head and drafter, the texts of the first `users` decoded, `most` tokens of each at most, and their prompts
+/// read. `r` stays where it is: its caches' handles point into it.
+fn open(r: *Run, b: *Bench, users: usize, most: usize) !void {
     const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
     const w = &m.base.weights;
     const tp = m.base.tp;
@@ -377,14 +394,14 @@ fn open(r: *Run, b: *Bench, users: usize) !void {
     var mask: [words]bool = @splat(false);
     mask[banned] = true;
     r.* = .{ .b = b, .m = m, .mask = try b.g.fromSlice(bool, &mask, &.{words}), .users = users };
-    try r.plain();
+    try r.plain(most);
     for (0..users) |u| try r.enter(u);
     for (0..users) |u| try r.prompt(u);
 }
 
 fn rounds(b: *Bench) !void {
     var r: Run = undefined;
-    try open(&r, b, prompts.len);
+    try open(&r, b, all.len, 120);
     defer r.end();
     // Every call reads drafts.
     try r.trust();
@@ -398,10 +415,41 @@ fn rounds(b: *Bench) !void {
     }
 }
 
+/// More requests than a kernel reads the caches of in one call, while they come and go.
+fn crowd(b: *Bench) !void {
+    var r: Run = undefined;
+    try open(&r, b, everyone.len, 50);
+    defer r.end();
+    try r.trust();
+    // The more there are, the fewer drafts each has; sure ones fill the round.
+    for ([_]usize{ 17, 24, 32 }) |n| {
+        const who = everyone[0..n];
+        for ([_]bool{ true, false }) |split| try testing.expect(try r.play(.{ .who = who, .split = split }));
+        for (who) |u| try testing.expectEqual(@min(depth, 128 / n), r.ahead(u));
+        try testing.expect(try r.play(.{ .who = who, .told = &.{1} }));
+        try testing.expectEqual(128, r.rows);
+    }
+    // Twelve leave: the short blocks begun for all are read by the others. Then they are back, with drafts from two rounds.
+    try r.tell(everyone[12..], &.{1}, true);
+    try testing.expect(try r.play(.{ .who = everyone[12..], .wrong = true, .reads = 4 }));
+    try testing.expectEqual(everyone.len, r.begun(&everyone));
+    try testing.expect(try r.play(.{ .who = &everyone }));
+    // One without drafts among 31 others, and beside them.
+    try testing.expect(try r.play(.{ .who = &everyone, .mute = true }));
+    try testing.expect(try r.play(.{ .who = &everyone, .mute = true, .split = true }));
+    try testing.expect(try r.play(.{ .who = everyone[1..] }));
+    try r.stepPlain(0);
+    try testing.expectEqual(31, r.begun(everyone[1..]));
+    try testing.expect(try r.play(.{ .who = everyone[1..], .told = &.{1}, .wrong = true }));
+    try testing.expectEqual(128, r.rows);
+    try testing.expect(try r.play(.{ .who = &everyone, .copied = 9 }));
+    try testing.expect(r.kept > 0 and r.refused > 0 and r.unlike > 0);
+}
+
 /// Two groups that take turns beside one request that decodes plain: each reads the drafts begun for it.
 fn keeps(b: *Bench) !void {
     var r: Run = undefined;
-    try open(&r, b, 5);
+    try open(&r, b, 5, 120);
     defer r.end();
     try r.trust();
     const groups = [_][]const usize{ &.{ 0, 1 }, &.{ 3, 2 } };
@@ -438,7 +486,7 @@ fn keeps(b: *Bench) !void {
 /// Drafts that are always wrong, then always right, behind a group's first round, which reads the drafter's own.
 fn rests(b: *Bench) !void {
     var r: Run = undefined;
-    try open(&r, b, 4);
+    try open(&r, b, 4, 120);
     defer r.end();
     const own = &r.m.rounds.?;
     try testing.expect(try r.play(.{ .who = &.{ 0, 1, 2 } }));
@@ -479,7 +527,7 @@ fn breaksOff(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callcon
 
 fn broken(b: *Bench) !void {
     var r: Run = undefined;
-    try open(&r, b, 3);
+    try open(&r, b, 3, 120);
     defer r.end();
     const own = &r.m.rounds.?;
     for ([_]bool{ false, true }) |split| {
@@ -515,6 +563,13 @@ test "hy41_tp: draft rounds of one request and of several commit what the model 
 
 test "hy41_tp: two ranks run the same draft rounds" {
     var p: Pair = .{ .job = &rounds };
+    try p.open(.{ .drafts = true }, null);
+    defer p.close();
+    try p.both();
+}
+
+test "hy41_tp: two ranks run the same draft rounds of 17, 24 and 32 requests that come and go" {
+    var p: Pair = .{ .job = &crowd };
     try p.open(.{ .drafts = true }, null);
     defer p.close();
     try p.both();
@@ -567,7 +622,7 @@ test "hy41_tp: of two groups that take turns, only the one whose drafts do not p
     try b.open(.{ .drafts = true }, null, null);
     defer b.close();
     var r: Run = undefined;
-    try open(&r, &b, 4);
+    try open(&r, &b, 4, 120);
     defer r.end();
     const own = &r.m.rounds.?;
     for (r.slots[0..4], 0..) |slot, u| try own.records.put(own.a, slot, .{ .gain = .{ .read = 4e6, .kept = if (u < 2) 0 else 3e6, .rounds = 1e6 } });

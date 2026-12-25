@@ -12,6 +12,7 @@ const fast = @import("fast/fast.zig");
 const declined = @import("declined.zig");
 const weights = @import("weights.zig");
 const attn = @import("attention.zig");
+const facts = @import("rows.zig");
 const ff = @import("experts.zig");
 const config = @import("../config.zig");
 const Config = config.Config;
@@ -235,6 +236,31 @@ pub fn block(d: *const Drafter, t: *const Target, g: *Graph, from: []const Sourc
 fn attention(cfg: *const Config, m: *const attn.Attention, g: *Graph, from: []const Source, layer: usize, x: A, angles: A) !A {
     const each = @divExact(@as(usize, @intCast(shape(x)[0])), from.len);
     const own = try attn.rowsOf(g, try m.kv_a.times(g, x), m.kv_norm, angles, cfg.rms_norm_eps);
+    const q = try m.q_b.times(g, try normed(g, try m.q_a.times(g, x), m.q_norm, cfg.rms_norm_eps));
+    const gate = try m.gate.times(g, x);
+    const most = fast.attn.max_users;
+    const out = try g.a.alloc(A, (from.len + most - 1) / most);
+    defer g.a.free(out);
+    for (out, 0..) |*o, i| {
+        const last = @min((i + 1) * most, from.len);
+        const p: facts.Part = .{ .first = i * most, .last = last, .from = i * most * each, .to = last * each };
+        o.* = try attend(cfg, m, g, from[p.first..last], layer, .{
+            .q = try p.of(g, q),
+            .angles = try p.of(g, angles),
+            .kv_b = m.kv_b.codes(),
+            .kv = &.{},
+            .rows = &.{},
+            .own = try p.of(g, own),
+            .sinks = m.sinks,
+            .gate = try p.of(g, gate),
+        });
+    }
+    return m.out.times(g, try g.concat(out, 0));
+}
+
+/// The part of it for as many blocks as a kernel takes in one call, which lacks what they read.
+fn attend(cfg: *const Config, m: *const attn.Attention, g: *Graph, from: []const Source, layer: usize, part: fast.attn.Call) !A {
+    const each = @divExact(@as(usize, @intCast(shape(part.q)[0])), from.len);
     const keys = try g.a.alloc(A, from.len);
     defer g.a.free(keys);
     const reads = try g.a.alloc(fast.attn.Row, from.len * each);
@@ -244,29 +270,22 @@ fn attention(cfg: *const Config, m: *const attn.Attention, g: *Graph, from: []co
         const n: u32 = @intCast(shape(k.*)[0]);
         @memset(reads[u * each ..][0..each], .{ .user = @intCast(u), .first = 0, .count = n, .cap = n });
     }
-    var call: fast.attn.Call = .{
-        .q = try m.q_b.times(g, try normed(g, try m.q_a.times(g, x), m.q_norm, cfg.rms_norm_eps)),
-        .angles = angles,
-        .kv_b = m.kv_b.codes(),
-        .kv = keys,
-        .rows = reads,
-        .own = own,
-        .sinks = m.sinks,
-        .gate = try m.gate.times(g, x),
-    };
-    if (try fast.attn.attend(g, &call)) |y| return m.out.times(g, y);
+    var call = part;
+    call.kv = keys;
+    call.rows = reads;
+    if (try fast.attn.attend(g, &call)) |y| return y;
     declined.note(.attention, fast.attn.refusal(g.s, &call));
     call.own = null;
     for (keys, 0..) |*k, u| {
         const at: c_int = @intCast(u * each);
-        const all = try g.concat(&.{ k.*, try g.sliceAxis(own, 0, at, at + @as(c_int, @intCast(each))) }, 0);
+        const all = try g.concat(&.{ k.*, try g.sliceAxis(part.own.?, 0, at, at + @as(c_int, @intCast(each))) }, 0);
         k.* = try g.reshape(all, &.{ 1, 1, shape(all)[0], shape(all)[1] });
         for (reads[u * each ..][0..each], 1..) |*r, more| {
             r.count += @intCast(more);
             r.cap = @intCast(shape(all)[0]);
         }
     }
-    return m.out.times(g, try attn.attend(cfg, g, &call, m.kv_b.bits));
+    return attn.attend(cfg, g, &call, m.kv_b.bits);
 }
 
 /// The likeliest token of each block row `h`, corrected by the one picked before it.
