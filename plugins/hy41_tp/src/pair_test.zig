@@ -7,6 +7,7 @@ const fixture = @import("fixture.zig");
 const plugin = @import("../plugin.zig");
 const table = plugin.table;
 const config = @import("../config.zig");
+const trunk = @import("trunk.zig");
 
 const abi = kit.abi.plugin;
 const mlx = kit.mlx;
@@ -151,6 +152,69 @@ test "hy41_tp: two ranks give the reference's streams and logits, with two sums 
     try p.expectNear(&.{98});
     try p.expectNear(&.{ 37, 53, 1, 1, 1, 1, 1, 1, 1, 1 });
     try p.expectNear(null);
+}
+
+/// A link to a rank like this one that, as a server's, only adds its exchange to the graph.
+fn Later(comptime gathers: bool) type {
+    return struct {
+        fn exchange(_: ?*anyopaque, x: abi.Array, out: *abi.Array) callconv(.c) abi.Verdict {
+            const s = mlx.mlx_default_cpu_stream_new();
+            defer _ = mlx.mlx_stream_free(s);
+            const part: A = .{ .ctx = x.ctx };
+            var y = mlx.mlx_array_new();
+            const both = mlx.mlx_vector_array_new_data(&[_]A{ part, part }, 2);
+            defer _ = mlx.mlx_vector_array_free(both);
+            const rc = if (gathers) mlx.mlx_concatenate_axis(&y, both, 0, s) else mlx.mlx_add(&y, part, part, s);
+            mlx.check(rc) catch |e| return .named(.failed, @errorName(e));
+            out.* = .{ .ctx = y.ctx };
+            return .ok;
+        }
+    };
+}
+
+test "hy41_tp: a pair's decode step is built before its ids are known, and says what it says of the same ids from the host" {
+    trunk.submits = false;
+    defer trunk.submits = true;
+    var b: Bench = undefined;
+    try b.open(.{ .drafts = true }, &.{ .rank = 0, .world_size = 2, .all_sum = &Later(false).exchange, .all_gather = &Later(true).exchange }, null);
+    defer b.close();
+    if (@hasField(abi.Caps, config.lazy_ids)) try testing.expect(@field(b.t.parsed.caps, config.lazy_ids));
+    const tokens = [_]u32{ 7, 90, 201 };
+    for ([_]usize{ 1, tokens.len }) |n| {
+        var said: [2]A = undefined;
+        var g = b.g.scope();
+        defer g.deinit();
+        for (&said, [_]bool{ false, true }) |*logits, later| {
+            var caches: [tokens.len]kit.bases.trunk.Cache = undefined;
+            for (caches[0..n]) |*c| c.* = try reference.newCache();
+            defer for (caches[0..n]) |*c| c.deinit();
+            var handles: [tokens.len]abi.Handle = undefined;
+            var positions: [tokens.len]u32 = undefined;
+            for (caches[0..n], handles[0..n], positions[0..n], 0..) |*c, *h, *at, u| {
+                try ops.eval(try b.prompt(&g, c, @intCast(20 + 9 * u)));
+                h.* = c.slot.handle();
+                at.* = @intCast(c.kv.step);
+            }
+            // Drawn within the graph, as a server's sampler draws them.
+            const ids = try g.astype(try g.fromSlice(u32, tokens[0..n], &.{ @intCast(n), 1 }), .int32);
+            var out: abi.ForwardOut = .{};
+            try testing.expect(reference.Host.served.forward(b.t.model, &.{
+                .mode = if (n == 1) .decode else .batched_rows,
+                .rows = 1,
+                .tokens = if (later) .{} else .of(tokens[0..n]),
+                .ids = if (later) .{ .ctx = ids.ctx } else .{},
+                .slots = .of(([_]u32{ 1, 2, 3 })[0..n]),
+                .positions = .of(positions[0..n]),
+                .caches = .of(handles[0..n]),
+                .cache_ops = reference.Host.real,
+            }, &out).isOk());
+            logits.* = try g.adopt(.{ .ctx = out.logits.ctx });
+            try testing.expect(!mlx.arrayIsAvailable(ids) and !mlx.arrayIsAvailable(logits.*));
+            try ops.eval(logits.*);
+        }
+        const size = mlx.mlx_array_size(said[0]);
+        try testing.expectEqualSlices(f32, mlx.mlx_array_data_float32(said[0]).?[0..size], mlx.mlx_array_data_float32(said[1]).?[0..size]);
+    }
 }
 
 test "hy41_tp: packs cut for the two ranks give what the whole pack does, and a rank refuses the other's" {
