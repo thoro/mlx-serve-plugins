@@ -170,6 +170,8 @@ test "hy41_tp: the host takes this plugin's manifest" {
 test {
     _ = config;
     _ = bill;
+    _ = rounds;
+    _ = @import("src/budget.zig");
     _ = @import("src/engram.zig");
     _ = @import("src/reference_test.zig");
     _ = @import("src/pair_test.zig");
