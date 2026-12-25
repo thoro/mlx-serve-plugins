@@ -98,17 +98,7 @@ var plan_kernel: l.Kernel = .{
     .body = @embedFile("kernels/expert_plan.metal"),
 };
 
-/// The plan of one row, whose experts all differ: a pass a slot.
-pub const one_row_plan: [2 + 2 * topk]u32 = blk: {
-    var p: [2 + 2 * topk]u32 = undefined;
-    p[0] = topk;
-    for (0..topk + 1) |i| p[1 + i] = i;
-    for (0..topk) |i| p[2 + topk + i] = i;
-    break :blk p;
-};
-
 pub fn plan(g: *Graph, ids: Array, rows: c_int, experts: c_int) !Array {
-    if (rows == 1) return g.fromSlice(u32, &one_row_plan, &.{one_row_plan.len});
     const out = try l.launch(g, &plan_kernel, &.{ids}, .{ .grid = .{ plan_threads, 1, 1 }, .group = plan_threads }, &.{
         .{ "E", experts }, .{ "TOPK", topk }, .{ "SPAN", span }, .{ "TPG", plan_threads },
     }, 1, .{.{ &.{2 + 2 * rows * topk}, .uint32 }});

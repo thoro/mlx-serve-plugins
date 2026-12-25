@@ -45,12 +45,6 @@ fn expectPlan(plan: []const u32, ids: []const u32) !void {
     try t.expectEqual(slots, plan[1 + plan[0]]);
 }
 
-test "hy41_tp experts: one row's plan is a pass a slot" {
-    var ids: [topk]u32 = undefined;
-    for (&ids, 0..) |*e, i| e.* = @intCast(500 - 31 * i);
-    try expectPlan(&experts.one_row_plan, &ids);
-}
-
 test "hy41_tp experts: the grid holds the most items that the picks can make" {
     try t.expectEqual([3]c_int{ 4, 2, 1 }, .{ experts.partsOf(k), experts.partsOf(n), experts.partsOf(64) });
     for ([_][3]c_int{ .{ 1, 768, 16 * 24 }, .{ 16, 1536, 256 * 48 }, .{ 128, 768, (512 + 256) * 24 } }) |c| {
@@ -174,7 +168,7 @@ fn check(b: *Block, rows: usize, among: u32, look: []const usize) !void {
         const plan = try g.contiguous(try experts.plan(&g, ids_array, r, bank));
         try kit.mlx_ops.eval(plan);
         try expectPlan(kit.mlx.mlx_array_data_uint32(plan).?[0 .. 2 + 2 * ids.len], ids);
-        // A row's parts have the same words in a call of its own, whose plan is the constant one.
+        // A row's parts have the same words in a call of its own.
         const x = try b.host.normal(rows * k, 1);
         const all = try tk.words(&g, try experts.passes(&g, &experts.expert_kernel, &w, try tk.bf16Array(&g, x, &.{ r, k }), ids_array, plan));
         for (look) |i| {
