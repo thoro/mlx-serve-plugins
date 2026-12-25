@@ -130,25 +130,45 @@ const Run = struct {
         }
     }
 
-    /// Puts what every user will say in place of the drafts begun ahead, or what none can say, user `u` as sure of all as `sure[u % sure.len]`.
-    fn tell(r: *Run, sure: []const f32, wrong: bool) !void {
-        const x = &(r.m.rounds.?.ahead orelse return error.NothingBegun);
-        var ids: [prompts.len][depth]i32 = undefined;
-        var says: [prompts.len][depth]f32 = undefined;
-        for (x.lanes[0..x.users], ids[0..x.users], says[0..x.users]) |*l, *row, *says_row| {
-            const u = std.mem.indexOfScalar(u32, &r.slots, l.slot).?;
-            for (row, r.texts[u].ids[r.at[u] + 1 ..][0..depth]) |*o, id| o.* = if (wrong) banned else @intCast(id);
-            says_row.* = @splat(sure[u % sure.len]);
-        }
-        var g = r.b.g.scope();
-        defer g.deinit();
-        const shape = [_]c_int{ @intCast(x.users), depth };
-        const told: drafter.Drafts = .{
-            .ids = try g.fromSlice(i32, @as([*]const i32, @ptrCast(&ids))[0 .. x.users * depth], &shape),
-            .sure = try g.fromSlice(f32, @as([*]const f32, @ptrCast(&says))[0 .. x.users * depth], &shape),
+    /// How many of the users `who` have drafts begun ahead.
+    fn begun(r: *Run, who: []const usize) usize {
+        var n: usize = 0;
+        for (who) |u| if (r.m.rounds.?.trails.get(r.slots[u])) |t| {
+            n += @intFromBool(t.begun != null);
         };
-        for ([_]A{ x.made.ids, x.made.sure }) |y| _ = mlx.mlx_array_free(y);
-        x.made = .{ .ids = g.escape(told.ids), .sure = g.escape(told.sure) };
+        return n;
+    }
+
+    /// Puts what the users `who` will say in place of their drafts begun ahead, or what none can say, user `u` as sure of all as
+    /// `sure[u % sure.len]`.
+    fn tell(r: *Run, who: []const usize, sure: []const f32, wrong: bool) !void {
+        for (who) |u| {
+            const trail = r.m.rounds.?.trails.getPtr(r.slots[u]) orelse return error.NothingBegun;
+            const x = if (trail.begun) |*x| x else return error.NothingBegun;
+            var ids: [depth]i32 = @splat(banned);
+            if (!wrong) for (&ids, r.texts[u].ids[r.at[u] + 1 ..][0..depth]) |*o, id| {
+                o.* = @intCast(id);
+            };
+            const says: [depth]f32 = @splat(sure[u % sure.len]);
+            var g = r.b.g.scope();
+            defer g.deinit();
+            for ([_]A{ x.made.ids, x.made.sure }) |y| _ = mlx.mlx_array_free(y);
+            x.row = 0;
+            x.made = .{ .ids = g.escape(try g.fromSlice(i32, &ids, &.{ 1, depth })), .sure = g.escape(try g.fromSlice(f32, &says, &.{ 1, depth })) };
+        }
+    }
+
+    /// User `u` decodes a token without drafts.
+    fn stepPlain(r: *Run, u: usize) !void {
+        const t = &r.texts[u];
+        try testing.expectEqual(t.ids[r.at[u] + 1], try r.say(u, t.ids[r.at[u]..][0..1]));
+        r.at[u] += 1;
+    }
+
+    /// Every request has so much good in its past that no group rests.
+    fn trust(r: *Run) !void {
+        const own = &r.m.rounds.?;
+        for (r.slots[0..r.users]) |slot| try own.records.put(own.a, slot, .{ .gain = .{ .read = 4e6, .kept = 3e6, .rounds = 1e6 } });
     }
 
     /// One call of the host, checked and committed; false where the plugin refused it.
@@ -189,7 +209,7 @@ const Run = struct {
             if (c.copied > 4) copy[4] ^= 1;
             fs[0].draft_ids = .of(copy[0..c.copied]);
         }
-        if (c.told.len > 0) try r.tell(c.told, c.wrong);
+        if (c.told.len > 0) try r.tell(c.who, c.told, c.wrong);
         const v = if (c.split) hooks.verify_group.?(r.m, &fs, &outs, @intCast(n)) else if (n == 1) hooks.step(r.m, &fs[0], &outs[0]) else hooks.step_group.?(r.m, &fs, &outs, @intCast(n));
         if (!v.isOk()) {
             try testing.expect(v.code == .failed);
@@ -325,8 +345,9 @@ const calls = [_]Call{
     .{ .who = &.{ 1, 0, 2 }, .told = &.{ 0.99, 0.03, 0.6 }, .split = true },
 };
 
-/// The tiny model with the rigged head and drafter, the texts of the first `users` decoded and their prompts read.
-fn open(b: *Bench, users: usize) !Run {
+/// The tiny model with the rigged head and drafter, the texts of the first `users` decoded and their prompts read. `r` stays where it is: its
+/// caches' handles point into it.
+fn open(r: *Run, b: *Bench, users: usize) !void {
     const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
     const w = &m.base.weights;
     const tp = m.base.tp;
@@ -355,34 +376,69 @@ fn open(b: *Bench, users: usize) !Run {
 
     var mask: [words]bool = @splat(false);
     mask[banned] = true;
-    var r: Run = .{ .b = b, .m = m, .mask = try b.g.fromSlice(bool, &mask, &.{words}), .users = users };
+    r.* = .{ .b = b, .m = m, .mask = try b.g.fromSlice(bool, &mask, &.{words}), .users = users };
     try r.plain();
     for (0..users) |u| try r.enter(u);
     for (0..users) |u| try r.prompt(u);
-    return r;
 }
 
 fn rounds(b: *Bench) !void {
-    var r = try open(b, prompts.len);
+    var r: Run = undefined;
+    try open(&r, b, prompts.len);
     defer r.end();
-    // So much good in their past that the drafter never rests: every call reads drafts.
-    const own = &r.m.rounds.?;
-    for (r.slots) |slot| try own.records.put(own.a, slot, .{ .gain = .{ .read = 4e6, .kept = 3e6, .rounds = 1e6 } });
+    // Every call reads drafts.
+    try r.trust();
     for (calls) |c| try testing.expect(try r.play(c));
     try testing.expect(r.kept > 0 and r.refused > 0 and r.unlike > 0);
     // Behind a plain step the first round begins no drafts, the next one does.
-    const text = &r.texts[1];
-    try testing.expectEqual(text.ids[r.at[1] + 1], try r.say(1, text.ids[r.at[1]..][0..1]));
-    r.at[1] += 1;
-    for ([_]bool{ false, true }) |begun| {
+    try r.stepPlain(1);
+    for (0..2) |begun| {
         try testing.expect(try r.play(.{ .who = &.{1} }));
-        try testing.expectEqual(begun, own.ahead != null);
+        try testing.expectEqual(begun, r.begun(&.{1}));
     }
+}
+
+/// Two groups that take turns beside one request that decodes plain: each reads the drafts begun for it.
+fn keeps(b: *Bench) !void {
+    var r: Run = undefined;
+    try open(&r, b, 5);
+    defer r.end();
+    try r.trust();
+    const groups = [_][]const usize{ &.{ 0, 1 }, &.{ 3, 2 } };
+    for (groups) |who| try testing.expect(try r.play(.{ .who = who }));
+    // Wrong drafts are read as they are, so none were made anew; then the drafter's own must be what it guesses for one alone.
+    for ([_]bool{ true, false, true, false }) |wrong| {
+        if (wrong) for (groups) |who| try r.tell(who, &.{1}, true);
+        try r.stepPlain(4);
+        for (groups) |who| {
+            try testing.expectEqual(2, r.begun(who));
+            try testing.expect(try r.play(.{ .who = who, .wrong = wrong, .reads = if (wrong) depth else null, .split = !wrong }));
+            if (!wrong) try testing.expect(try r.play(.{ .who = who }));
+        }
+    }
+    // One of each group: their drafts lie in unlike arrays.
+    try r.tell(&.{ 1, 2 }, &.{1}, true);
+    try testing.expect(try r.play(.{ .who = &.{ 1, 2 }, .wrong = true, .reads = depth }));
+    // One that decoded plain joins, and the group's drafts are made anew.
+    try r.tell(&.{ 0, 1 }, &.{1}, true);
+    try testing.expect(try r.play(.{ .who = &.{ 0, 4, 1 }, .split = true }));
+    try testing.expectEqual(0, r.begun(&.{ 0, 4, 1 }));
+    // One leaves behind drafts begun for it, and the next request in its slot finds none.
+    try testing.expectEqual(1, r.begun(&.{3}));
+    const slot = r.slots[3];
+    r.leave(3);
+    try testing.expectEqual(0, r.begun(&.{3}));
+    try r.enter(3);
+    r.slots[3] = slot;
+    try r.prompt(3);
+    try testing.expectEqual(0, r.begun(&.{3}));
+    try testing.expect(try r.play(.{ .who = &.{ 2, 3 }, .split = true }));
 }
 
 /// Drafts that are always wrong, then always right, behind a group's first round, which reads the drafter's own.
 fn rests(b: *Bench) !void {
-    var r = try open(b, 4);
+    var r: Run = undefined;
+    try open(&r, b, 4);
     defer r.end();
     const own = &r.m.rounds.?;
     try testing.expect(try r.play(.{ .who = &.{ 0, 1, 2 } }));
@@ -390,11 +446,12 @@ fn rests(b: *Bench) !void {
     for ([_][]const usize{ &.{ 0, 1, 2 }, &.{ 2, 0, 3, 1 } }, [_][]const usize{ &.{ 0, 2, 1 }, &.{ 3, 0, 1, 2 } }) |drafting, resting| {
         var tries: usize = 0;
         while (r.rest() == 0) : (tries += 1) {
-            try testing.expect(own.ahead != null and tries < 8);
-            try testing.expect(try r.play(.{ .who = drafting, .told = if (own.ahead.?.users == drafting.len) &.{0.9} else &.{}, .wrong = own.ahead.?.users == drafting.len }));
+            const begun = r.begun(drafting);
+            try testing.expect(begun > 0 and tries < 8);
+            try testing.expect(try r.play(.{ .who = drafting, .told = if (begun == drafting.len) &.{0.9} else &.{}, .wrong = begun == drafting.len }));
         }
         while (r.rest() > 0) {
-            try testing.expect(own.ahead == null);
+            try testing.expectEqual(0, r.begun(resting));
             try testing.expect(try r.play(.{ .who = resting, .reads = 0 }));
             if (own.records.get(r.slots[0]).?.rest != 16) continue;
             // One alone reads drafts all the same, and a group the host's copies.
@@ -421,7 +478,8 @@ fn breaksOff(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callcon
 }
 
 fn broken(b: *Bench) !void {
-    var r = try open(b, 3);
+    var r: Run = undefined;
+    try open(&r, b, 3);
     defer r.end();
     const own = &r.m.rounds.?;
     for ([_]bool{ false, true }) |split| {
@@ -469,6 +527,20 @@ test "hy41_tp: a group whose drafts are always wrong goes on without the drafter
     try rests(&b);
 }
 
+test "hy41_tp: drafts begun ahead stay good while other requests take their steps" {
+    var b: Bench = undefined;
+    try b.open(.{ .drafts = true }, null, null);
+    defer b.close();
+    try keeps(&b);
+}
+
+test "hy41_tp: two ranks keep the same drafts begun ahead while other requests take their steps" {
+    var p: Pair = .{ .job = &keeps };
+    try p.open(.{ .drafts = true }, null);
+    defer p.close();
+    try p.both();
+}
+
 test "hy41_tp: two ranks rest from the drafter and come back in the same rounds" {
     var p: Pair = .{ .job = &rests };
     try p.open(.{ .drafts = true }, null);
@@ -494,14 +566,15 @@ test "hy41_tp: of two groups that take turns, only the one whose drafts do not p
     var b: Bench = undefined;
     try b.open(.{ .drafts = true }, null, null);
     defer b.close();
-    var r = try open(&b, 4);
+    var r: Run = undefined;
+    try open(&r, &b, 4);
     defer r.end();
     const own = &r.m.rounds.?;
     for (r.slots[0..4], 0..) |slot, u| try own.records.put(own.a, slot, .{ .gain = .{ .read = 4e6, .kept = if (u < 2) 0 else 3e6, .rounds = 1e6 } });
     for (0..4) |k| {
         try testing.expect(try r.play(.{ .who = &.{ 0, 1 }, .reads = if (k > 0) 0 else null }));
-        try testing.expect(own.ahead == null);
+        try testing.expectEqual(0, r.begun(&.{ 0, 1 }));
         try testing.expect(try r.play(.{ .who = &.{ 2, 3 } }));
-        try testing.expect(own.ahead != null);
+        try testing.expectEqual(2, r.begun(&.{ 2, 3 }));
     }
 }
