@@ -91,7 +91,10 @@ pub fn experts(g: *Graph, cfg: *const Config, m: *const Experts, x: A) !A {
 fn route(g: *Graph, cfg: *const Config, m: *const Experts, x: A) !fast.experts.Route {
     const logits = try g.matmul(try g.astype(x, .float32), try g.transpose(m.router, &.{ 1, 0 }));
     const k: c_int = @intCast(cfg.num_experts_per_tok);
-    if (k == fast.experts.topk) if (try fast.experts.route(g, logits, m.bias, cfg.routed_scaling_factor)) |to| return to;
+    if (k == fast.experts.topk) {
+        if (try fast.experts.route(g, logits, m.bias, cfg.routed_scaling_factor)) |to| return to;
+        declined.note(.route, fast.experts.routeRefusal(g.s, logits, m.bias));
+    }
     const scores = try g.sigmoid(logits);
     const ids = try g.sliceAxis(try g.argpartition(try g.neg(try g.add(scores, m.bias)), k - 1, 1), 1, 0, k);
     const own = try g.takeAlong(scores, ids, 1);

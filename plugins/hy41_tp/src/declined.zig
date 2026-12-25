@@ -4,13 +4,13 @@ const std = @import("std");
 const kit = @import("mlx_serve");
 const fast = @import("fast/fast.zig");
 
-pub const Kernel = enum { attention, picks, index_rows, experts, streams };
+pub const Kernel = enum { attention, kv_rows, picks, index_rows, route, experts, streams };
 
 fn Why(comptime k: Kernel) type {
     return switch (k) {
-        .attention => fast.attn.Refusal,
+        .attention, .kv_rows => fast.attn.Refusal,
         .picks, .index_rows => fast.indexer.Refusal,
-        .experts => fast.experts.Refusal,
+        .route, .experts => fast.experts.Refusal,
         .streams => fast.hc.Refusal,
     };
 }

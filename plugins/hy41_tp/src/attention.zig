@@ -143,6 +143,7 @@ fn lone(g: *Graph, x: A) !A {
 /// The rows the cache keeps, from kv_a's product `x`: the latent normed, the rotary part turned.
 pub fn rowsOf(g: *Graph, x: A, norm: A, angles: A, eps: f32) !A {
     if (try fast.attn.kvRows(g, x, norm, angles, eps)) |y| return y;
+    declined.note(.kv_rows, fast.attn.kvRowsRefusal(g.s, x, norm, angles));
     const rank = shape(norm)[0];
     const latent = try g.astype(try g.rmsNorm(try g.sliceAxis(x, 1, 0, rank), norm, eps), dtype(x));
     return g.concat(&.{ latent, try facts.turned(g, try g.sliceAxis(x, 1, rank, shape(x)[1]), angles) }, 1);

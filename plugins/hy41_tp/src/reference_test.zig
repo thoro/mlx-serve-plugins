@@ -480,9 +480,11 @@ test "hy41_tp: at the release's widths the kernels of attention, index, experts 
     try testing.expect(declined.seen(.index_rows).why.eql(.initOne(.no_matrix_unit)));
     try testing.expect(declined.seen(.experts).why.eql(.initOne(.no_matrix_unit)));
     try testing.expect(declined.seen(.streams).why.eql(.initOne(.no_gpu)));
+    try testing.expect(declined.seen(.kv_rows).why.eql(.initOne(.no_gpu)));
+    try testing.expect(declined.seen(.route).why.eql(.initOne(.no_gpu)));
 }
 
-test "hy41_tp: at the release's widths and types the drafter's attention misses only the GPU" {
+test "hy41_tp: at the release's widths and types the drafter's kernels miss only the GPU" {
     var b: Bench = undefined;
     try b.open(.{ .bits = 4, .released = true, .wide = true, .drafts = true }, null, null);
     defer b.close();
@@ -499,6 +501,7 @@ test "hy41_tp: at the release's widths and types the drafter's attention misses 
     // Nothing is computed.
     _ = try drafter.draft(&own.d, &own.t, &b.g, &from, try b.g.zeros(&.{2}, .int32), 7);
     try testing.expect(declined.seen(.attention).why.eql(.initOne(.no_matrix_unit)));
+    try testing.expect(declined.seen(.kv_rows).why.eql(.initOne(.no_gpu)));
 }
 
 fn forgetDeclined() void {

@@ -159,7 +159,7 @@ const Head = struct {
     /// In F32, as the model has it: BF16 logits tie.
     pub fn forward(w: *const Weights, c: *Ctx, x: A) !A {
         const sh = shape(x);
-        const own = try w.times(c.g, try c.g.astype(try c.g.reshape(x, &.{ -1, sh[2] }), .float32));
+        const own = try w.logits(c.g, try c.g.reshape(x, &.{ -1, sh[2] }));
         return weights.gathered(c.g, c.tp, try c.g.reshape(own, &.{ sh[0], sh[1], -1 }), 2);
     }
 };

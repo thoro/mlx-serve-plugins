@@ -25,6 +25,11 @@ pub const Matrix = struct {
         return if (m.bits == 0) m.each(g, x) else m.codes().times(g, x, m.bits);
     }
 
+    /// `x @ W^T` in F32, for `x` `[rows, in]`: the head's logits.
+    pub fn logits(m: Matrix, g: *Graph, x: A) !A {
+        return if (m.bits == 0) m.each(g, try g.astype(x, .float32)) else fast.head.times(g, m.codes(), x, m.bits);
+    }
+
     /// `x @ W^T`, for `x` `[matrices, rows, in]`.
     pub fn each(m: Matrix, g: *Graph, x: A) !A {
         return if (m.bits == 0) g.matmul(x, try m.turned(g)) else g.qmm(x, m.w, m.s, m.b, config.group, m.bits);
