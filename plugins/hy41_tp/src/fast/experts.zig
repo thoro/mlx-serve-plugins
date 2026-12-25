@@ -9,7 +9,7 @@ const Array = l.Array;
 const Graph = l.Graph;
 const nax_header = kit.blocks.qmm.lane_qmm.HEADER;
 
-pub const max_rows = 8192;
+pub const max_rows = @import("attn.zig").max_rows;
 /// More rows than this are a prompt's: they go through the kit's sorted gathers, whose tiles share a read among more slots of an expert
 /// than a pass here takes.
 pub const decode_rows = 128;

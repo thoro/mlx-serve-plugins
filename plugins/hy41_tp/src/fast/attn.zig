@@ -17,7 +17,8 @@ pub const latent = 512;
 pub const rotary = 64;
 pub const row_width = latent + rotary;
 
-pub const max_rows = 8192;
+/// A prompt's widest pass, and the rest of less than that many rows which the server lets its last pass take too.
+pub const max_rows = 8192 + kit.bases.run.TAIL_MERGE_MAX;
 /// More rows than this are a prompt's: they fill the GPU by themselves.
 pub const decode_rows = 128;
 pub const max_users = 16;
