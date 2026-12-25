@@ -61,8 +61,9 @@ const Span = struct {
     }
 };
 
-/// The narrowest prompt cut in two spans: each still takes the prompt kernels.
-const split_rows = 2 * (ranks.few_rows + 1);
+/// The narrowest prompt cut in two spans. Each span reads nearly every expert's weights, so a short prompt goes whole:
+/// the second read takes longer than the sums it hides.
+pub const split_rows = 2048;
 
 /// The final-normed hidden rows of `token_ids` `[1, S]`, S at most one prompt launch's rows; for the last row's logits
 /// those the head reads (`ranks.tail_rows`), and the head is the caller's. Null when `want` names none: the rows and the

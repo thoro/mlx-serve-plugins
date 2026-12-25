@@ -562,8 +562,8 @@ test "glm53_tp: both ranks of a pair end prompts of 1 to 9000 rows on the same l
     const pair = &t.pair;
     const buf = try t.arena.allocator().alloc(i32, 9000);
     var single: [2]Distance = @splat(.{});
-    // Narrow, one span, two spans of unlike widths, and more than one launch takes.
-    for ([_]usize{ 1, 16, 17, 35, 2048, 2049, 9000 }) |rows| {
+    // Narrow, one span, two spans of like and unlike widths, and more than one launch takes.
+    for ([_]usize{ 1, 16, 17, 35, 2047, 2048, 2049, 9000 }) |rows| {
         for ([_]*Rank{ &t.whole, &pair.ranks[0], &pair.ranks[1] }) |r| try r.clear();
         try Rank.empty(&t.whole.others[0]);
         // The prompt, then two tokens on the state it left.
