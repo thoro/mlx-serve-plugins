@@ -69,6 +69,9 @@ pub const Levers = struct {
     split: bool = true,
     /// A prompt chunk runs as two halves, one computing while the other's sums cross.
     halves: bool = true,
+    /// The shortest chunk that does. Each half reads nearly every expert's weights, so under this the second read takes
+    /// longer than the sums it hides.
+    halves_from: u32 = 2048,
     weigh: bool = true,
     gdp: Gdp = .block,
     top: Top = .count,
@@ -152,6 +155,7 @@ pub const stock: Levers = .{
     .wire = .f32,
     .split = false,
     .halves = false,
+    .halves_from = 0,
     .weigh = false,
     .gdp = .stock,
     .top = .sort,

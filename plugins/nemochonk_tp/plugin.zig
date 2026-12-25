@@ -281,7 +281,7 @@ pub fn forwardRows(
     }
     const rows = mlx.getShape(emb)[1];
     const plain = m.rank.active() and profile == null;
-    if (plain and caches.len == 1 and !capture_verify and trace == null and levers.active.halves and halves.firstRows(@intCast(rows)) > 0)
+    if (plain and caches.len == 1 and !capture_verify and trace == null and levers.active.halves and rows >= levers.active.halves_from and halves.firstRows(@intCast(rows)) > 0)
         return halves.forward(sc, m, emb, ops, caches[0], positions[0], eval_every);
     const overlap = plain and levers.active.overlap;
     var streams: wide.Streams = .{ .r = try wide.initStreams(sc, emb, cfg.num_residual_streams, cfg.residual_in_fp32) };
