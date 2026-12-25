@@ -56,33 +56,57 @@ pub const Attention = struct {
 /// What the layers cache beside the KV rows: every row's token id, and the index rows of the indexed layers so far.
 pub const Beside = struct { ids: A, index: []A };
 
-/// This rank's part of the attention over the rows `x` `[rows, hidden]`, before the ranks' sum.
-pub fn attention(cfg: *const Config, m: *const Attention, c: *const Ctx, rows: *const facts.Rows, beside: *const Beside, x: A) !A {
+/// The users' caches with a forward's rows in them.
+pub const Held = struct {
+    c: *const Ctx,
+    views: []kit.abi.plugin.KvView,
+    /// Each user's KV rows, then what each caches beside them.
+    kept: []A,
+
+    pub fn deinit(h: *const Held) void {
+        for (h.views) |*v| kv.release(h.c, v);
+        h.c.g.a.free(h.views);
+        h.c.g.a.free(h.kept);
+    }
+};
+
+/// Appends to the caches what they keep of the rows `x` `[rows, hidden]`. The result lives no longer than `c`'s graph.
+pub fn append(cfg: *const Config, m: *const Attention, c: *const Ctx, rows: *const facts.Rows, beside: *const Beside, x: A) !Held {
     const g = c.g;
     const angles = if (m.index != null) rows.indexed else rows.window;
     const own = try rowsOf(g, try m.kv_a.times(g, x), m.kv_norm, angles, cfg.rms_norm_eps);
     const extra = if (cfg.guest(c.layer)) |i| try g.concat(&.{ beside.ids, beside.index[i] }, 1) else if (m.index != null) beside.index[c.layer] else beside.ids;
 
     const views = try g.a.alloc(kit.abi.plugin.KvView, rows.users);
-    defer g.a.free(views);
     @memset(views, .{});
-    defer for (views) |*v| kv.release(c, v);
-    const keys = try g.a.alloc(A, 2 * rows.users);
-    defer g.a.free(keys);
-    const held = keys[rows.users..];
+    errdefer {
+        for (views) |*v| kv.release(c, v);
+        g.a.free(views);
+    }
+    const kept = try g.a.alloc(A, 2 * rows.users);
+    errdefer g.a.free(kept);
     const each: u32 = @intCast(rows.each);
     const window: u32 = if (m.index != null) 0 else cfg.sliding_window;
     const ring = if (m.index != null) 0 else kit.config.sliding_ring.rows(window);
-    for (views, c.caches[0..rows.users], 0..) |*v, cache, u| {
+    for (views, c.caches, 0..) |*v, cache, u| {
         const k = try lone(g, try rows.of(g, own, u));
         const newest = if (m.index != null) 0 else @min(c.positions[u] + each, window + each - 1);
         v.* = try kv.appendSliding(c, cache, k, try lone(g, try rows.of(g, extra, u)), newest, window, ring);
-        keys[u] = .{ .ctx = v.k.ctx };
-        held[u] = .{ .ctx = v.v.ctx };
+        kept[u] = .{ .ctx = v.k.ctx };
+        kept[rows.users + u] = .{ .ctx = v.v.ctx };
     }
+    return .{ .c = c, .views = views, .kept = kept };
+}
 
+/// This rank's part of the attention over the rows `x` `[rows, hidden]`, before the ranks' sum. They are the newest of what `held` holds.
+pub fn attention(cfg: *const Config, m: *const Attention, g: *Graph, rows: *const facts.Rows, held: *const Held, x: A) !A {
+    const angles = if (m.index != null) rows.indexed else rows.window;
+    const keys = held.kept[0..rows.users];
+    const beside = held.kept[rows.users..];
+    const each: u32 = @intCast(rows.each);
+    const window = cfg.sliding_window;
     const q_low = try g.astype(try g.rmsNorm(try m.q_a.times(g, x), m.q_norm, cfg.rms_norm_eps), dtype(x));
-    const picks = if (m.index) |*i| try indexer.picks(cfg, i, g, rows, held, x, q_low) else null;
+    const picks = if (m.index) |*i| try indexer.picks(cfg, i, g, rows, beside, x, q_low) else null;
     const reads = try g.a.alloc(fast.attn.Row, rows.tokens.len);
     defer g.a.free(reads);
     for (reads, rows.tokens, 0..) |*r, t, i| {
@@ -96,14 +120,14 @@ pub fn attention(cfg: *const Config, m: *const Attention, c: *const Ctx, rows: *
         .q = try m.q_b.times(g, q_low),
         .angles = angles,
         .kv_b = m.kv_b.codes(),
-        .kv = keys[0..rows.users],
+        .kv = keys,
         .rows = reads,
         .picks = picks,
         .sinks = m.sinks,
         .gate = try m.gate.times(g, x),
     }, m.kv_b.bits);
     // A cached row that no layer of this forward reads would wait, with all it is made of, until one does.
-    return facts.after(g, try m.out.times(g, values), held);
+    return facts.after(g, try m.out.times(g, values), beside);
 }
 
 /// One user's rows as a cache takes them.

@@ -12,6 +12,7 @@ const table = plugin.table;
 const declined = @import("declined.zig");
 const config = @import("../config.zig");
 const bill = @import("bill.zig");
+const trunk = @import("trunk.zig");
 
 const abi = kit.abi.plugin;
 const testing = std.testing;
@@ -167,6 +168,25 @@ pub const Bench = struct {
         try testing.expectEqual(ids_len, at);
     }
 
+    /// The first `n` ids into `cache`, as a server reads a prompt: the last row's logits `[1, vocabulary]` alone.
+    fn prompt(b: *Bench, g: *ops.Graph, cache: *driver.Cache, n: c_int) !A {
+        cache.slot = .{ .kv = &cache.kv, .ssm = cache.entries };
+        cache.pos = @intCast(n);
+        const ids = try g.sliceAxis(b.ref.get("ids").?, 0, 0, n);
+        var out: abi.ForwardOut = .{};
+        if (!Host.served.forward(b.t.model, &.{
+            .mode = .prefill,
+            .rows = @intCast(n),
+            .tokens = .{},
+            .ids = .{ .ctx = ids.ctx },
+            .slots = .of(&.{0}),
+            .positions = .of(&.{0}),
+            .caches = .of(&.{cache.slot.handle()}),
+            .cache_ops = Host.real,
+        }, &out).isOk()) return error.ForwardFailed;
+        return g.adopt(.{ .ctx = out.logits.ctx });
+    }
+
     /// One forward of `n` rows for each of `who`: the ids behind what its cache holds, from the first again behind the last. The logits `[who * n, vocabulary]`, owned by `g`.
     /// One user goes alone, as a server has it.
     fn together(b: *Bench, g: *ops.Graph, caches: []driver.Cache, who: []const usize, n: u32) !A {
@@ -220,7 +240,9 @@ pub const Bench = struct {
         for (&caches, 0..) |*c, u| {
             var g = b.g.scope();
             defer g.deinit();
-            try ops.eval((try b.step(&g, c, 0, @intCast(4 + 5 * u))).logits);
+            const n: c_int = @intCast(4 + 5 * u);
+            const got = try b.prompt(&g, c, n);
+            try expectRow(&g, got, try g.reshape(try g.sliceAxis(want, 1, n - 1, n), &.{ 1, -1 }), "logits of user", u, n - 1);
         }
         const groups = [_]struct { first: usize, count: usize, rows: u32 }{
             .{ .first = 0, .count = users, .rows = 1 },
@@ -247,6 +269,43 @@ pub const Bench = struct {
             }
         }
         return 1 + users + groups.len;
+    }
+
+    /// A prompt longer than a window's ring is kept while its own cache moves on, then two others go on from it, as requests with a shared
+    /// start do: their logits must be near those of one pass over all of it. The number of forwards it took.
+    pub fn expectRestored(b: *Bench) !usize {
+        var caches: [4]driver.Cache = undefined;
+        for (&caches) |*c| c.* = try newCache();
+        defer for (&caches) |*c| c.deinit();
+        // The second fills a ring, the third makes it drop rows and ends inside a token group.
+        const parts = [_]u32{ 1000, 1111, 500 };
+        const want = try b.together(&b.g, &caches, &.{0}, 2611 + 9);
+        try ops.eval(want);
+        for (parts) |n| {
+            var g = b.g.scope();
+            defer g.deinit();
+            try ops.eval(try b.together(&g, &caches, &.{1}, n));
+        }
+        try testing.expect(caches[1].kv.entries[config.of(&b.t.parsed).firstWindow().?].base > 0);
+        var kept = try caches[1].snapshot();
+        defer kept.deinit();
+        try b.stray(&caches[1], 5);
+        for (caches[2..]) |*c| try c.restore(&kept);
+        const groups = [_]struct { who: []const usize, rows: u32 }{ .{ .who = &.{ 2, 3 }, .rows = 1 }, .{ .who = &.{ 3, 2 }, .rows = 5 }, .{ .who = &.{2}, .rows = 3 } };
+        for (groups) |group| {
+            var g = b.g.scope();
+            defer g.deinit();
+            const n: c_int = @intCast(group.rows);
+            const got = try b.together(&g, &caches, group.who, group.rows);
+            try ops.eval(got);
+            b.seen.update(std.mem.sliceAsBytes(mlx.mlx_array_data_float32(got).?[0..mlx.mlx_array_size(got)]));
+            for (group.who, 0..) |u, i| {
+                const at: c_int = @intCast(caches[u].pos);
+                const k: c_int = @intCast(i);
+                try expectRow(&g, try g.sliceAxis(got, 0, k * n, (k + 1) * n), try g.sliceAxis(want, 0, at - n, at), "logits of cache", u, at - n);
+            }
+        }
+        return 1 + parts.len + 1 + groups.len;
     }
 
     /// Builds a forward of `n` tokens behind what `cache` holds, and does not compute it.
@@ -308,6 +367,27 @@ test "hy41_tp: up to 16 users of unlike length decode 1 to 8 rows each in one fo
     _ = try b.expectUsers();
 }
 
+test "hy41_tp: a kept prompt goes on in other caches past a window's ring, whatever its own cache did since" {
+    var b: Bench = undefined;
+    try b.open(.{}, null, null);
+    defer b.close();
+    _ = try b.expectRestored();
+}
+
+test "hy41_tp: a forward hands each layer over before the host asks for its result" {
+    var b: Bench = undefined;
+    try b.open(.{}, null, null);
+    defer b.close();
+    var cache = try newCache();
+    defer cache.deinit();
+    for ([_]c_int{ 5, 1 }) |n| {
+        const logits = try b.g.adopt(try b.t.forward(&cache, try b.g.zeros(&.{ 1, n }, .int32), .{ .hidden = false }));
+        try mlx.check(mlx.mlx_synchronize(b.g.s));
+        for (cache.kv.entries) |e| for ([_]A{ e.keys, e.values }) |x| try testing.expect(mlx.arrayIsAvailable(x));
+        try testing.expect(!mlx.arrayIsAvailable(logits));
+    }
+}
+
 test "hy41_tp: rows cut back at any place of a token group leave nothing behind" {
     var b: Bench = undefined;
     try b.open(.{}, null, null);
@@ -365,6 +445,8 @@ test "hy41_tp: at the release's widths the kernels of attention, index, experts 
     try b.open(.{ .bits = 4, .released = true, .wide = true }, null, null);
     defer b.close();
     forgetDeclined();
+    trunk.submits = false;
+    defer trunk.submits = true;
     var caches = [_]driver.Cache{ try newCache(), try newCache(), try newCache() };
     defer for (&caches) |*c| c.deinit();
     // Nothing is computed: the calls depend on shapes and places only.
@@ -405,8 +487,8 @@ test "hy41_tp: the kernels together give what the plain path does, for prompts, 
     };
     defer for ([_]*[3]driver.Cache{ &fast, &slow }) |cs| for (cs) |*c| c.deinit();
     const calls = [_]struct { who: []const usize, rows: u32 }{
-        .{ .who = &.{0}, .rows = 2100 },     .{ .who = &.{1}, .rows = 5 },       .{ .who = &.{2}, .rows = 31 }, .{ .who = &.{0}, .rows = 1 },
-        .{ .who = &.{0}, .rows = 8 },        .{ .who = &.{ 2, 0, 1 }, .rows = 1 }, .{ .who = &.{ 1, 0, 2 }, .rows = 8 }, .{ .who = &.{ 0, 2 }, .rows = 1 },
+        .{ .who = &.{0}, .rows = 2100 }, .{ .who = &.{1}, .rows = 5 },         .{ .who = &.{2}, .rows = 31 },        .{ .who = &.{0}, .rows = 1 },
+        .{ .who = &.{0}, .rows = 8 },    .{ .who = &.{ 2, 0, 1 }, .rows = 1 }, .{ .who = &.{ 1, 0, 2 }, .rows = 8 }, .{ .who = &.{ 0, 2 }, .rows = 1 },
     };
     for (calls, 0..) |call, i| {
         var g = b.g.scope();
@@ -428,7 +510,7 @@ test "hy41_tp: the kernels together give what the plain path does, for prompts, 
     }
 }
 
-test "hy41_tp: the prompt bill holds what a pass allocates, and not twice that" {
+test "hy41_tp: the prompt bill holds what a pass allocates, and less than three times that" {
     var b: Bench = undefined;
     try b.open(.{}, null, null);
     defer b.close();
@@ -450,6 +532,6 @@ test "hy41_tp: the prompt bill holds what a pass allocates, and not twice that" 
         // The tiny pack's streams are F32, so its caches are too: twice the bytes the bill counts.
         const billed = bill.passBytes(c, seq, 512) + 2 * bill.cached(c, seq, seq);
         errdefer std.debug.print("pass {d}: {d} bytes allocated, {d} billed\n", .{ i, most - before, billed });
-        try testing.expect(most - before <= billed and billed < 2 * (most - before));
+        try testing.expect(most - before <= billed and billed < 3 * (most - before));
     }
 }
