@@ -3,6 +3,7 @@
 const std = @import("std");
 const kit = @import("mlx_serve");
 const experts = @import("experts.zig");
+const ff = @import("../experts.zig");
 const l = @import("launch.zig");
 const tk = @import("testkit.zig");
 const trials = @import("trials.zig");
@@ -267,6 +268,40 @@ test "hy41_tp experts: a router with fewer experts than picks is declined" {
     try t.expectEqual(.formats, experts.routeRefusal(g.s, try g.zeros(&.{ 2, 512 }, .bfloat16), try g.zeros(&.{512}, .float32)));
     const why = experts.routeRefusal(g.s, try g.zeros(&.{ 2, 512 }, .float32), try g.zeros(&.{512}, .float32));
     try t.expect(why == null or why == .no_gpu);
+}
+
+/// F32 `x @ router.T` of `rows` from row `from` on.
+fn affinities(g: *l.Graph, router: l.Array, x: []const f32, from: usize, rows: usize) ![]const f32 {
+    const y = try ff.affinities(g, router, try g.fromSlice(f32, x[from * hidden ..][0 .. rows * hidden], &.{ @intCast(rows), hidden }));
+    try t.expect(l.is(y, .float32, &.{ @intCast(rows), 512 }));
+    try kit.mlx.check(kit.mlx.mlx_array_eval(y));
+    return kit.mlx.mlx_array_data_float32(y).?[0 .. rows * 512];
+}
+
+test "hy41_tp gpu experts: a row's affinities are the same words alone and among up to 32" {
+    var host = tk.Host.init(4);
+    defer host.deinit();
+    const w = try host.normal(512 * hidden, 0.02);
+    const x = try host.normal(33 * hidden, 1);
+    var g = l.Graph.init(t.allocator, tk.stream());
+    defer g.deinit();
+    const router = try g.fromSlice(f32, w, &.{ 512, hidden });
+    const many = try affinities(&g, router, x, 0, 33);
+    const all = try affinities(&g, router, x, 0, 32);
+    for (0..32) |r| for (0..512) |e| {
+        var want: f64 = 0;
+        var size: f64 = 0;
+        for (w[e * hidden ..][0..hidden], x[r * hidden ..][0..hidden]) |a, b| {
+            want += @as(f64, a) * b;
+            size += @abs(@as(f64, a) * b);
+        }
+        for ([_]f32{ all[r * 512 + e], many[r * 512 + e] }) |got| try t.expectApproxEqAbs(want, got, 1e-6 * size);
+    };
+    for (1..32) |rows| {
+        const from = 5 * rows % (33 - rows);
+        errdefer std.debug.print("{d} rows from row {d}\n", .{ rows, from });
+        try t.expectEqualSlices(f32, all[from * 512 ..][0 .. rows * 512], try affinities(&g, router, x, from, rows));
+    }
 }
 
 test "hy41_tp gpu experts: the router's picks are the best of 512 with the bias, weighed without it" {

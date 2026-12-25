@@ -87,9 +87,17 @@ pub fn experts(g: *Graph, cfg: *const Config, m: *const Experts, x: A) !A {
     return m.close.times(g, try g.concat(&.{ try g.astype(routed, dtype(x)), try gated(g, try m.shared.times(g, x)) }, 1));
 }
 
+/// F32 `x @ router.T`. A few rows go as a batch of vectors: one launch in which each keeps the kernel, and so the words, that it has alone.
+/// MLX's product of two matrices takes longer for them than for one row and reads no less.
+pub fn affinities(g: *Graph, router: A, x: A) !A {
+    const r, const d = shape(x)[0..2].*;
+    if (r > 32) return g.matmul(x, try g.transpose(router, &.{ 1, 0 }));
+    return g.reshape(try g.matmul(router, try g.reshape(x, &.{ r, d, 1 })), &.{ r, shape(router)[0] });
+}
+
 /// Each row's experts and their weights in F32, `[rows, picks]`. The bias takes part in the choice only.
 pub fn route(g: *Graph, cfg: *const Config, m: *const Experts, x: A) !fast.experts.Route {
-    const logits = try g.matmul(try g.astype(x, .float32), try g.transpose(m.router, &.{ 1, 0 }));
+    const logits = try affinities(g, m.router, try g.astype(x, .float32));
     const k: c_int = @intCast(cfg.num_experts_per_tok);
     if (k == fast.experts.topk) {
         if (try fast.experts.route(g, logits, m.bias, cfg.routed_scaling_factor)) |to| return to;

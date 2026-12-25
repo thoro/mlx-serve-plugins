@@ -585,8 +585,8 @@ const Router = struct {
     cfg: Config,
     x: Array,
     each: [most]ff.Experts,
-    /// The product without the pick.
-    product: bool = false,
+    /// The plugin's own choice of the experts, or the product alone in one of its two forms.
+    part: enum { whole, matrices, vectors } = .whole,
 
     fn init(g: *Graph) !Router {
         // What the choice of the experts reads of either.
@@ -603,7 +603,11 @@ const Router = struct {
 
     fn at(x: *Router, io: std.Io, g: *Graph, rows: usize) !f64 {
         x.x = try normal(g, &.{ @intCast(rows), hidden }, .float32, 1);
-        return time(io, most, hidden * 512 * 4, "{d} rows{s}", .{ rows, if (x.product) ", the product alone" else "" }, x);
+        return time(io, most, hidden * 512 * 4, "{d} rows{s}", .{ rows, switch (x.part) {
+            .whole => "",
+            .matrices => ", the product alone by matrices",
+            .vectors => ", the product alone by vectors",
+        } }, x);
     }
 
     /// The plugin's own choice of the experts. The small launch that makes a layer's rows wait for the picks before them stands for the one
@@ -611,7 +615,11 @@ const Router = struct {
     pub fn build(r: *const Router, g: *Graph, layers: usize, first: Array) !Array {
         var x = try g.add(r.x, first);
         for (r.each[0..layers]) |*m| {
-            const y = if (r.product) try g.matmul(x, try g.transpose(m.router, &.{ 1, 0 })) else (try ff.route(g, &r.cfg, m, x)).weights;
+            const y = switch (r.part) {
+                .whole => (try ff.route(g, &r.cfg, m, x)).weights,
+                .matrices => try g.matmul(x, try g.transpose(m.router, &.{ 1, 0 })),
+                .vectors => try g.reshape(try g.matmul(m.router, try g.reshape(x, &.{ -1, hidden, 1 })), &.{ -1, 512 }),
+            };
             x = try g.add(r.x, try g.sliceAxis(y, 1, 0, 1));
         }
         return x;
@@ -622,10 +630,12 @@ fn router(io: std.Io) !void {
     var g = Graph.init(std.heap.c_allocator, mlx.gpuStream());
     defer g.deinit();
     var x: Router = try .init(&g);
-    for ([_]bool{ false, true }) |product| {
-        x.product = product;
-        for ([_]usize{ 1, 8, 16, 128, 2048 }) |rows| _ = try x.at(io, &g, rows);
+    for ([_]@FieldType(Router, "part"){ .whole, .matrices, .vectors }) |part| {
+        x.part = part;
+        for ([_]usize{ 1, 2, 8, 16, 32, 64, 128 }) |rows| _ = try x.at(io, &g, rows);
     }
+    x.part = .whole;
+    _ = try x.at(io, &g, 2048);
 }
 
 // ── hyper-connections ──
