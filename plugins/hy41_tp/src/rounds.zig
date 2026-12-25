@@ -37,9 +37,7 @@ const Trail = struct {
 
     fn deinit(t: *const Trail, a: std.mem.Allocator) void {
         _ = mlx.mlx_array_free(t.hidden);
-        if (t.begun) |x| for ([_]A{ x.made.ids, x.made.sure }) |y| {
-            _ = mlx.mlx_array_free(y);
-        };
+        if (t.begun) |*x| x.deinit();
         for (t.picks) |p| if (p) |x| {
             _ = mlx.mlx_array_free(x);
         };
@@ -58,7 +56,16 @@ const Trail = struct {
 };
 
 /// One request's row of the drafts `made` for several, behind `at` tokens and the token `first`.
-const Begun = struct { at: u32, first: u32, row: usize, made: drafter.Drafts };
+const Begun = struct {
+    at: u32,
+    first: u32,
+    row: usize,
+    made: drafter.Drafts,
+
+    fn deinit(x: *const Begun) void {
+        for ([_]A{ x.made.ids, x.made.sure }) |y| _ = mlx.mlx_array_free(y);
+    }
+};
 
 /// A request in a round. Its block is `ids[0]`, the committed token, and `n` guesses.
 const Lane = struct {
@@ -259,28 +266,33 @@ pub const Rounds = struct {
         for (lanes, offers[0..lanes.len]) |*l, o| l.n = @intCast(o.take);
     }
 
-    /// Fills `lanes`, asked for by `fs`, with drafts: those begun ahead if each has some, or new ones for all. Waits for them: whether they are
+    /// Fills `lanes`, asked for by `fs`, with the drafts begun for them, those it has to begin now included. Waits for them: whether they are
     /// ready is each rank's own clock, and how many rows the round reads hangs on them.
     fn guess(r: *Rounds, g: *Graph, fs: []const *const abi.Forward, lanes: []const *Lane) !void {
-        const new = for (lanes) |l| {
-            if (!r.trails.getPtr(l.slot).?.fits(l)) break try r.draft(g, fs, lanes);
-        } else null;
-        for (lanes, 0..) |l, k| {
-            const own = r.trails.getPtr(l.slot).?.begun;
-            const made = new orelse own.?.made;
-            try ops.evalMany(&.{ made.ids, made.sure });
-            const each: u32 = @intCast(shape(made.ids)[1]);
-            const at = (if (new == null) own.?.row else k) * each;
+        var asked: [max_users]*Lane = undefined;
+        var askers: [max_users]*const abi.Forward = undefined;
+        var n: usize = 0;
+        for (fs, lanes) |f, l| if (!r.trails.getPtr(l.slot).?.fits(l)) {
+            asked[n] = l;
+            askers[n] = f;
+            n += 1;
+        };
+        if (n > 0) try r.draft(g, askers[0..n], asked[0..n]);
+        for (lanes) |l| {
+            const own = r.trails.getPtr(l.slot).?.begun.?;
+            try ops.evalMany(&.{ own.made.ids, own.made.sure });
+            const each: u32 = @intCast(shape(own.made.ids)[1]);
+            const at = own.row * each;
             l.n = @min(l.n, each);
-            const ids = mlx.mlx_array_data_int32(made.ids) orelse return error.NoData;
-            const sure = mlx.mlx_array_data_float32(made.sure) orelse return error.NoData;
+            const ids = mlx.mlx_array_data_int32(own.made.ids) orelse return error.NoData;
+            const sure = mlx.mlx_array_data_float32(own.made.sure) orelse return error.NoData;
             for (l.ids[1..][0..l.n], ids[at..][0..l.n]) |*o, id| o.* = @intCast(id);
             @memcpy(l.sure[0..l.n], sure[at..][0..l.n]);
         }
     }
 
-    /// Begins `draftsEach` drafts behind each of `lanes` on the GPU.
-    fn draft(r: *Rounds, g: *Graph, fs: []const *const abi.Forward, lanes: []const *Lane) !drafter.Drafts {
+    /// Begins `draftsEach` drafts behind each of `lanes` on the GPU, for their trails to hold.
+    fn draft(r: *Rounds, g: *Graph, fs: []const *const abi.Forward, lanes: []const *Lane) !void {
         const layers = r.d.layers.len;
         const from = try g.a.alloc(drafter.Source, lanes.len);
         defer g.a.free(from);
@@ -312,7 +324,11 @@ pub const Rounds = struct {
         // Read by the host as they lie.
         const made: drafter.Drafts = .{ .ids = try g.contiguous(out.ids), .sure = try g.contiguous(out.sure) };
         try ops.asyncMany(&.{ made.ids, made.sure });
-        return made;
+        for (lanes, 0..) |l, row| {
+            const t = r.trails.getPtr(l.slot).?;
+            if (t.begun) |*x| x.deinit();
+            t.begun = .{ .at = l.at, .first = l.ids[0], .row = row, .made = .{ .ids = g.escape(made.ids), .sure = g.escape(made.sure) } };
+        }
     }
 
     /// The target's forward over the blocks of `lanes`, one behind the other: its rows `[rows, hidden]` behind the final norm, or their
@@ -433,8 +449,9 @@ pub const Rounds = struct {
         }
     }
 
-    /// Begins the drafts of the next round for every request that goes on. One the host copied for mostly copies again. Behind a round that
-    /// followed plain steps more of them are likely, and they would wait for the drafts.
+    /// Begins the drafts of the next round for every request that goes on, but one whose copy has stayed whole: the host copies on for it, while
+    /// behind a refused token it has to find a passage anew. Behind a round that followed plain steps more of them are likely, and they would
+    /// wait for the drafts.
     fn draftAhead(r: *Rounds, g: *Graph, fs: []const abi.Forward, lanes: []const Lane, outs: []const abi.ForwardOut) !void {
         var next: [max_users]Lane = undefined;
         var n: usize = 0;
@@ -442,17 +459,15 @@ pub const Rounds = struct {
         var askers: [max_users]*const abi.Forward = undefined;
         if (lanes.len == 1 and r.records.getPtr(lanes[0].slot).?.gap) return;
         for (fs, lanes, outs) |*f, *l, *out| {
-            if (l.from == .host or std.mem.indexOfScalar(u32, f.stop_ids.slice(), out.round.next_token) != null) continue;
+            if (l.from == .host and out.round.accepted == l.n) continue;
+            if (std.mem.indexOfScalar(u32, f.stop_ids.slice(), out.round.next_token) != null) continue;
             next[n] = .{ .slot = l.slot, .at = @intCast(out.round.position) };
             next[n].ids[0] = out.round.next_token;
             asked[n] = &next[n];
             askers[n] = f;
             n += 1;
         }
-        if (n == 0) return;
-        const made = try r.draft(g, askers[0..n], asked[0..n]);
-        for (next[0..n], 0..) |*l, row| r.trails.getPtr(l.slot).?.begun =
-            .{ .at = l.at, .first = l.ids[0], .row = row, .made = .{ .ids = g.escape(made.ids), .sure = g.escape(made.sure) } };
+        if (n > 0) try r.draft(g, askers[0..n], asked[0..n]);
     }
 
     /// The first half of rounds the host accepts itself: the blocks' ids and logits. A draft is the drafter's likeliest token, so the host
