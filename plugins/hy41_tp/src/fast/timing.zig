@@ -17,8 +17,8 @@ const ops = kit.mlx_ops;
 const Array = l.Array;
 const Graph = l.Graph;
 
-const hidden = 3072;
-const groups = .{ .attention = attention, .router = router, .experts = routed, .streams = streams, .indexer = index, .drafter = drafter, .head = logits, .products = products, .loads = loads, .steps = steps, .apart = apart, .near = near, .trials = tried, .wide = wide };
+pub const hidden = 3072;
+const groups = .{ .attention = attention, .router = router, .experts = routed, .streams = streams, .indexer = index, .drafter = drafter, .head = logits, .products = products, .loads = loads, .steps = steps, .apart = apart, .near = near, .trials = tried, .wide = wide, .chains = @import("chains.zig").chains };
 
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
@@ -36,14 +36,14 @@ pub fn main(init: std.process.Init) !void {
 }
 
 /// Random numbers that are in memory before the clock starts.
-fn normal(g: *Graph, shape: []const c_int, dt: ops.Dtype, scale: f32) !Array {
+pub fn normal(g: *Graph, shape: []const c_int, dt: ops.Dtype, scale: f32) !Array {
     const x = try g.call(mlx.mlx_random_normal, .{ shape.ptr, shape.len, dt, @as(f32, 0), scale, mlx.mlx_array{ .ctx = null } });
     try ops.eval(x);
     return x;
 }
 
 /// `[lead.., k]` weights of about 0.05 at `bits`.
-fn matrix(g: *Graph, lead: []const c_int, k: c_int, bits: c_int) !l.Packed {
+pub fn matrix(g: *Graph, lead: []const c_int, k: c_int, bits: c_int) !l.Packed {
     var sh: [4]c_int = undefined;
     @memcpy(sh[0..lead.len], lead);
     const shape = sh[0 .. lead.len + 1];
@@ -273,7 +273,7 @@ const Products = struct {
 };
 
 /// The picks of users with `per` rows each, a fifth of a later row's taken over from the user's first, and how many experts they name.
-fn picks(random: std.Random, ids: [][experts.topk]u32, per: usize) usize {
+pub fn picks(random: std.Random, ids: [][experts.topk]u32, per: usize) usize {
     var named: std.StaticBitSet(512) = .empty;
     for (ids, 0..) |*row, r| for (row, 0..) |*id, j| {
         id.* = if (r % per > 0 and random.float(f32) < 0.2) ids[r - r % per][j] else random.uintLessThan(u32, 512);
@@ -303,7 +303,7 @@ fn chosen(io: std.Io, forms: bool) !void {
 const latent = 1536;
 const inner = 768;
 
-fn expertsOf(g: *Graph, bits: c_int) !experts.Weights {
+pub fn expertsOf(g: *Graph, bits: c_int) !experts.Weights {
     return .{
         .latent = try matrix(g, &.{latent}, hidden, 8),
         .shared = try matrix(g, &.{2 * inner}, hidden, 8),
