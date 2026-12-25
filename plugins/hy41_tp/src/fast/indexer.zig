@@ -135,24 +135,21 @@ pub fn picksRefusal(s: kit.mlx_ops.Stream, q: Array, share: Array, index: []cons
     const r: c_int = @intCast(tokens.len);
     if (!l.is(q, .bfloat16, &.{ r, heads * dim }) or !l.is(share, .bfloat16, &.{ r, heads }) or !l.is(angles, .float32, &.{ r, attn.rotary })) return .formats;
     if (!needed(tokens)) return .reads;
-    for (tokens) |t| {
-        if (!holds(index[t.user], t.at / group * group)) return .reads;
-        if (tokens.len > attn.decode_rows and t.user != tokens[0].user) return .users;
-    }
+    for (tokens) |t| if (!holds(index[t.user], t.at / group * group)) return .reads;
     return if (l.ready(s)) null else .no_matrix_unit;
 }
 
 /// The groups each row reads beside its own, i32 `[R, 511]`, ascending, -1 behind them where it has fewer: for `attn.Call.picks`. `q` BF16
 /// `[R, 2048]` is query_projection's product, `share` BF16 `[R, 16]` head_weight_projection's, `angles` the rows' own; the caches hold every
-/// group before each row's own. More than 128 rows must be one user's. Four bytes a row and group before it are held while it runs. Null where
-/// `picksRefusal` names a reason.
+/// group before each row's own. Four bytes a row and group before it are held while it runs. Null where `picksRefusal` names a reason.
 pub fn picks(g: *Graph, q: Array, share: Array, index: []const Array, tokens: []const Token, angles: Array) !?Array {
     if (picksRefusal(g.s, q, share, index, tokens, angles) != null) return null;
     var n: usize = 0;
     for (tokens) |t| n = @max(n, t.at / group);
     const meta = try metaArray(g, tokens, n);
     const r: c_int = @intCast(tokens.len);
-    const together: usize = if (tokens.len > attn.decode_rows) 4 else 1;
+    // Rows that read a key together have to be one user's. Few rows fill the GPU better one by one.
+    const together: usize = if (tokens.len > attn.decode_rows and index.len == 1) 4 else 1;
     const sets = (tokens.len + together - 1) / together;
     // A tile of 32 groups a threadgroup, until the GPU is full.
     const shares = @min((n + 31) / 32, @max(32, 5120 / sets));
