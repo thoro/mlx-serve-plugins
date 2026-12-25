@@ -13,6 +13,9 @@ pub const max_rows = @import("attn.zig").max_rows;
 /// More rows than this are a prompt's: they go through the kit's sorted gathers, whose tiles share a read among more slots of an expert
 /// than a pass here takes.
 pub const decode_rows = 128;
+/// Up to so many rows go through the kit's vector kernels, which need no plan and fill no tile. They read an expert again for each of its slots,
+/// and round within the activation: such a row has other last bits than among more.
+pub const vector_rows = 1;
 pub const topk = 16;
 /// The matrix unit's tile: slots of an expert a pass takes. Few slots share an expert in decode, and the unit works for a whole tile.
 pub const span = 8;
@@ -52,12 +55,17 @@ fn shapeOf(w: *const Weights, h: Array) ?Shape {
     return if (d.len == 4 and sh(h).len == 2) .{ .r = sh(h)[0], .k = @divTrunc(d[3] * 32, w.bits), .n = d[2], .experts = d[0] } else null;
 }
 
+/// The kit's kernels know no other limits.
+fn whole(limit: f32) bool {
+    return limit >= 1 and limit == @floor(limit);
+}
+
 pub fn refusal(s: kit.mlx_ops.Stream, w: *const Weights, h: Array, ids: Array, weights: Array) ?Refusal {
     if (std.mem.indexOfScalar(c_int, &.{ 4, 5, 6, 8 }, w.bits) == null) return .bits;
     const d = shapeOf(w, h) orelse return .formats;
     if (d.r < 1 or d.r > max_rows) return .rows;
-    // The kit's gathers know no others, and only whole limits.
-    if (d.r > decode_rows and ((w.bits != 4 and w.bits != 8) or w.limit < 1 or w.limit != @floor(w.limit))) return .bits;
+    // The kit's sorted gathers know no others.
+    if (d.r > decode_rows and ((w.bits != 4 and w.bits != 8) or !whole(w.limit))) return .bits;
     const hidden = kit.mlx_ops.shape(h)[1];
     const fits = d.experts > topk and d.experts <= max_experts and l.is(h, .bfloat16, &.{ d.r, hidden }) and
         l.is(ids, .uint32, &.{ d.r, topk }) and l.is(weights, .float32, &.{ d.r, topk }) and
@@ -154,6 +162,25 @@ pub fn passes(g: *Graph, kernel: *l.Kernel, w: *const Weights, x: Array, ids: Ar
     return product(g, kernel, w, d, .{ .x = act, .w = w.down, .inputs = d.n, .outputs = d.k, .gated = false }, ids, lim, by);
 }
 
+/// What `passes` gives, by the kit's vector kernels: at most 8 rows. Null where they do not serve a call.
+pub fn vectors(g: *Graph, w: *const Weights, x: Array, ids: Array) !?Array {
+    if (!whole(w.limit)) return null;
+    const d = shapeOf(w, x).?;
+    const moe = kit.blocks.moe;
+    const bits: u32 = @intCast(w.bits);
+    const group = l.Packed.group;
+    // An expert's up rows lie behind its gate rows, so both banks are the same matrices, one of them from the second on.
+    var banks: [2][3]Array = undefined;
+    for ([_]Array{ w.gate_up.w, w.gate_up.scales, w.gate_up.biases }, 0..) |a, i| {
+        const all = try g.reshape(a, &.{ 2 * d.experts, d.n, -1 });
+        for (&banks, 0..) |*b, from| b[i] = try g.sliceAxis(all, 0, @intCast(from), 2 * d.experts - 1 + @as(c_int, @intCast(from)));
+    }
+    const gate, const up = banks;
+    const act = (try moe.gather_qmv_rows.gatherQmvGateUpRowsScaled(g.s, x, gate[0], gate[1], gate[2], up[0], up[1], up[2], try g.add(ids, ids), bits, group, .affine, .{ .clamp = @intFromFloat(w.limit) })) orelse return null;
+    const parts = (try moe.gather_qmv.gatherQmv(g.s, try g.adopt(act), w.down.w, w.down.scales, w.down.biases, try g.reshape(ids, &.{d.r * topk}), bits, group, .affine, true)) orelse return null;
+    return try g.adopt(parts);
+}
+
 /// A prompt's, expert by expert. Null where one of the kit's kernels does not hold what it checks on its first use.
 fn sorted(g: *Graph, w: *const Weights, d: Shape, x: Array, ids: Array) !?Parts {
     const moe = kit.blocks.moe;
@@ -170,16 +197,19 @@ fn sorted(g: *Graph, w: *const Weights, d: Shape, x: Array, ids: Array) !?Parts 
     return .{ .parts = try g.adopt(parts), .place = place };
 }
 
+fn partsOfRows(g: *Graph, w: *const Weights, d: Shape, x: Array, ids: Array) !?Parts {
+    if (d.r > decode_rows) return sorted(g, w, d, x, ids);
+    if (d.r <= vector_rows) if (try vectors(g, w, x, ids)) |parts| return .{ .parts = parts };
+    return .{ .parts = try passes(g, &expert_kernel, w, x, ids, try plan(g, ids, d.r, d.experts)) };
+}
+
 /// This rank's part of the block's output before its norm, BF16 `[R, hidden]`; the ranks' parts add up to it. `h` BF16 `[R, hidden]`, `ids`
 /// u32 and `weights` F32 `[R, 16]` the router's picks, no expert twice in a row. Null where `refusal` names a reason.
 pub fn half(g: *Graph, w: *const Weights, h: Array, ids: Array, weights: Array) !?Array {
     if (refusal(g.s, w, h, ids, weights) != null) return null;
     const d = shapeOf(w, h).?;
     const x = try w.latent.times(g, h, 8);
-    const p: Parts = if (d.r <= decode_rows)
-        .{ .parts = try passes(g, &expert_kernel, w, x, ids, try plan(g, ids, d.r, d.experts)) }
-    else
-        (try sorted(g, w, d, x, ids)) orelse return null;
+    const p = (try partsOfRows(g, w, d, x, ids)) orelse return null;
     const joined = try l.launch(g, &sum_kernel, &.{ p.parts, weights, try w.shared.times(g, h, 8), p.place orelse ids }, .{ .grid = .{ @divExact(d.k + d.n, 4), d.r, 1 }, .group = 32 }, &.{
         .{ "N", d.k }, .{ "NS", d.n }, .{ "TOPK", topk }, .{ "SORTED", @intFromBool(p.place != null) },
     }, 1, .{.{ &.{ d.r, d.k + d.n }, .bfloat16 }});

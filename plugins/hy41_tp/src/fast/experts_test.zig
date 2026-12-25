@@ -191,17 +191,17 @@ fn check(b: *Block, rows: usize, among: u32, look: []const usize) !void {
         if (d > 0.012) std.debug.print("{d} bits, row {d} of {d}: distance {d:.5}\n", .{ b.bits, i, rows, d });
         try t.expect(d <= 0.012);
         if (!decode) continue;
-        // From `Packed.few` + 1 rows on the same kernels multiply by the 8-bit matrices, so a row's words are the same.
-        const least = l.Packed.few + 1;
+        // From here on the same kernels multiply, so a row's words are the same.
+        const least = @max(l.Packed.few, experts.vector_rows) + 1;
         if (rows > least) {
             const from = @min(i, rows - least);
             const fewer = try some(&g, &w, h, ids, wts, from, least);
             try t.expectEqualSlices(u16, fewer[(i - from) * hidden ..][0..hidden], got[i * hidden ..][0..hidden]);
         }
-        // Alone they round otherwise. Four roundings one after the other then move a row's distance by up to 5 % either way.
+        // Alone it goes through vector kernels, which round the gate, the up, the sigmoid and their first product too: up to a fifth more in all.
         const alone = tk.distance(try some(&g, &w, h, ids, wts, i, 1), &want);
-        if (alone >= 1.06 * d) std.debug.print("{d} bits, row {d} of {d}: distance {d:.5}, alone {d:.5}\n", .{ b.bits, i, rows, d, alone });
-        try t.expect(alone < 1.06 * d);
+        if (alone >= 1.3 * d) std.debug.print("{d} bits, row {d} of {d}: distance {d:.5}, alone {d:.5}\n", .{ b.bits, i, rows, d, alone });
+        try t.expect(alone < 1.3 * d);
     }
 }
 
@@ -213,6 +213,62 @@ test "hy41_tp gpu experts: 4 bits at 1, 2, 17 and 128 rows, with experts more ro
     try check(&b, 2, 24, &.{1});
     try check(&b, 17, 16, &.{ 0, 16 });
     try check(&b, 128, 24, &.{ 64, 127 });
+}
+
+/// Codes of which few are not zero's, with whole weights: a slot's gate is 0, 8 or past the limit, its up a whole number, often past it.
+fn setWhole(host: *tk.Host, m: *const tk.Matrix, gates: bool) void {
+    const r = host.prng.random();
+    const zero = @as(u8, 1) << @intCast(m.bits - 1);
+    for (m.codes, 0..) |*c, i| {
+        const gate = gates and i / m.k % (2 * n) < n;
+        c.* = if (r.uintLessThan(usize, if (gate) m.k / 2 else m.k / 12) > 0) zero else if (gate) zero + 4 else zero - 7 + r.uintLessThan(u8, 15);
+    }
+    for (m.scales, m.biases, 0..) |*s, *b, i| {
+        s.* = if (gates and i * 64 / m.k % (2 * n) < n) 2 else 1;
+        b.* = -s.* * @as(f32, @floatFromInt(zero));
+    }
+    m.pack();
+}
+
+test "hy41_tp gpu experts: the vector kernels give the words of the passes on whole numbers, to the limit and past it" {
+    try tk.needNax();
+    for ([_]u4{ 4, 5, 6, 8 }) |bits| {
+        var host = tk.Host.init(bits);
+        defer host.deinit();
+        var g = l.Graph.init(t.allocator, tk.stream());
+        defer g.deinit();
+        const gate_up = try host.matrix(bank * 2 * n, k, bits, 0.12);
+        const down = try host.matrix(bank * k, n, bits, 0.02);
+        for ([_]bool{ false, true }) |on_whole| {
+            if (on_whole) for ([_]*const tk.Matrix{ &gate_up, &down }) |m| setWhole(&host, m, m == &gate_up);
+            var w: experts.Weights = undefined;
+            w.gate_up = try gate_up.arrays(&g, &.{ bank, 2, n });
+            w.down = try down.arrays(&g, &.{ bank, k });
+            w.bits = bits;
+            w.limit = limit;
+            for ([_]usize{ 1, 2, 8 }) |rows| {
+                const r: c_int = @intCast(rows);
+                const x = try host.normal(rows * k, 1);
+                if (on_whole) for (x) |*v| {
+                    v.* = if (v.* > 0) 1 else 0;
+                };
+                const low = try tk.bf16Array(&g, x, &.{ r, k });
+                const ids = try g.fromSlice(u32, try picks(&host, rows, bank), &.{ r, topk });
+                const want = try tk.words(&g, try experts.passes(&g, &experts.expert_kernel, &w, low, ids, try experts.plan(&g, ids, r, bank)));
+                const got = try tk.words(&g, (try experts.vectors(&g, &w, low, ids)) orelse return error.Declined);
+                if (on_whole) {
+                    try t.expectEqualSlices(u16, want, got);
+                    continue;
+                }
+                const wide = try host.alloc(f64, want.len);
+                for (wide, want) |*o, v| o.* = tk.fromBf16(v);
+                try t.expect(tk.distance(got, wide) < 0.006);
+            }
+            w.limit = limit + 0.5;
+            const one = try g.zeros(&.{ 1, k }, .bfloat16);
+            try t.expectEqual(null, try experts.vectors(&g, &w, one, try g.zeros(&.{ 1, topk }, .uint32)));
+        }
+    }
 }
 
 test "hy41_tp gpu trials: experts unpacked to BF16 first give the same parts but for rounding" {
