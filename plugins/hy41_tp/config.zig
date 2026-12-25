@@ -217,6 +217,9 @@ const Document = struct {
 /// Whether the host runs a plugin's draft rounds on both ranks of a pair. On another one the plugin loads no drafter.
 const host_drafts = "tensor_drafts";
 
+/// Whether the host may hand over a pair's decode step before the ids it reads are drawn: a forward of one row a user never waits for them.
+pub const lazy_ids = "tensor_lazy_ids";
+
 fn refuse(comptime why: []const u8) abi.Verdict {
     return .refuse(.unsupported, "hy41_tp: " ++ why);
 }
@@ -247,6 +250,7 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
         // Each user's rows stay in a cache of their own.
         .batch_pads_kv = false,
     };
+    if (@hasField(abi.Caps, lazy_ids)) @field(out.caps, lazy_ids) = true;
     out.shell = .{
         .vocab_size = c.vocab_size,
         .hidden_size = c.hidden_size,

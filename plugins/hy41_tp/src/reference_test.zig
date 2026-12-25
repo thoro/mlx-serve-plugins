@@ -183,7 +183,7 @@ pub const Bench = struct {
     }
 
     /// The first `n` ids into `cache`, as a server reads a prompt: the last row's logits `[1, vocabulary]` alone.
-    fn prompt(b: *Bench, g: *ops.Graph, cache: *driver.Cache, n: c_int) !A {
+    pub fn prompt(b: *Bench, g: *ops.Graph, cache: *driver.Cache, n: c_int) !A {
         cache.slot = .{ .kv = &cache.kv, .ssm = cache.entries };
         cache.pos = @intCast(n);
         const ids = try g.sliceAxis(b.ref.get("ids").?, 0, 0, n);
