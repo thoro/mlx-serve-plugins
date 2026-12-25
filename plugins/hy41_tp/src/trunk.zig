@@ -67,6 +67,8 @@ pub const Trunk = struct {
         const all = rows;
         defer all.deinit(g);
         const prompt = rows.tokens.len > fast.attn.decode_rows;
+        // The ranks' sum of up to 8 rows is over before a layer's matrices are read, so the reading would hold the step up.
+        const reads = rows.tokens.len > 8 and !prompt;
         var sent: [ahead]A = @splat(.{});
         const n: c_int = @intCast(rows.tokens.len);
         var row = try r.input(g, try g.take(w.embed, ids, 0), ids);
@@ -111,7 +113,7 @@ pub const Trunk = struct {
                     a = .{ .x = try facts.lastOf(&lg, a.x), .h = try facts.lastOf(&lg, a.h), .gates = try facts.lastOf(&lg, a.gates) };
                 }
                 var picked: ?A = null;
-                const read = try sum(&lg, c.tp, try attn.attention(cfg, &l.attention, &lg, &rows, &held, a.x, &picked), a.h, if (prompt) null else switch (l.mlp) {
+                const read = try sum(&lg, c.tp, try attn.attention(cfg, &l.attention, &lg, &rows, &held, a.x, &picked), a.h, if (!reads) null else switch (l.mlp) {
                     .dense => null,
                     .experts => |*e| e.next(),
                 });
@@ -123,7 +125,7 @@ pub const Trunk = struct {
                     .dense => |*d| try ff.dense(&lg, d, m.x),
                     .experts => |*e| try ff.experts(&lg, cfg, e, m.x),
                 };
-                const y = try sum(&lg, c.tp, own, m.h, if (prompt or i + 1 == w.layers.len) null else w.layers[i + 1].attention.next());
+                const y = try sum(&lg, c.tp, own, m.h, if (!reads or i + 1 == w.layers.len) null else w.layers[i + 1].attention.next());
                 const old = x;
                 x = .{ .h = try g.keep(m.h), .gates = try g.keep(m.gates), .y = try g.keep(y), .norm = l.mlp_out };
                 for ([_]A{ old.h, old.gates, old.y }) |o| g.drop(o);
