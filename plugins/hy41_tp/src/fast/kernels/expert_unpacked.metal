@@ -20,15 +20,8 @@ tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> b1(wide + (TILES
 auto c0 = op.template get_destination_cooperative_tensor<decltype(a), decltype(b0), float>();
 auto c1 = op.template get_destination_cooperative_tensor<decltype(a), decltype(b1), float>();
 
-device atomic_uint* next = (device atomic_uint*)(plan + 3 + 2 * S - uint(GATED));
 const uint sgs = threadgroups_per_grid.x * simdgroups_per_threadgroup;
-uint item = threadgroup_position_in_grid.x * simdgroups_per_threadgroup + sg;
-for (;; item += sgs) {
-  if (PULL) item = simd_broadcast_first(lane == 0 ? atomic_fetch_add_explicit(next, 1u, memory_order_relaxed) : 0u);
-  if (item >= V * BLOCKS) {
-    if (PULL && lane == 0 && item + 1 == V * BLOCKS + sgs) atomic_store_explicit(next, 0u, memory_order_relaxed);
-    break;
-  }
+for (uint item = threadgroup_position_in_grid.x * simdgroups_per_threadgroup + sg; item < V * BLOCKS; item += sgs) {
   const uint v = item / BLOCKS, n0 = (item % BLOCKS) * 32;
   const uint s0 = plan[1 + v], held = plan[2 + v] - s0;
   const device uint* slots = plan + 2 + S + s0;

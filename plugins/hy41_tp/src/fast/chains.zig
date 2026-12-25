@@ -125,7 +125,7 @@ const Passes = struct {
     pub fn build(p: *const Passes, g: *Graph, layers: usize, first: Array) !Array {
         var low = try g.add(p.low, try g.astype(first, .bfloat16));
         const r = ops.shape(p.low)[0];
-        for (p.ids[0..layers], p.plans[0..layers]) |ids, by| low = try g.sliceAxis(try experts.passes(g, &experts.expert_kernel, p.w, low, ids, by, l.gpuCores()), 0, 0, r);
+        for (p.ids[0..layers], p.plans[0..layers]) |ids, by| low = try g.sliceAxis(try experts.passes(g, &experts.expert_kernel, p.w, low, ids, by), 0, 0, r);
         return low;
     }
 };

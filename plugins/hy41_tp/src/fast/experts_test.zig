@@ -28,7 +28,7 @@ fn picks(host: *tk.Host, rows: usize, among: u32) ![]u32 {
     return ids;
 }
 
-/// Every slot once, in passes of up to `span` of one expert, and both counters at zero.
+/// Every slot once, in passes of up to `span` of one expert.
 fn expectPlan(plan: []const u32, ids: []const u32) !void {
     const slots = ids.len;
     var seen: [experts.decode_rows * topk]bool = @splat(false);
@@ -43,7 +43,6 @@ fn expectPlan(plan: []const u32, ids: []const u32) !void {
         }
     }
     try t.expectEqual(slots, plan[1 + plan[0]]);
-    try t.expectEqual([2]u32{ 0, 0 }, plan[2 + 2 * slots ..][0..2].*);
 }
 
 test "hy41_tp experts: one row's plan is a pass a slot" {
@@ -52,20 +51,10 @@ test "hy41_tp experts: one row's plan is a pass a slot" {
     try expectPlan(&experts.one_row_plan, &ids);
 }
 
-test "hy41_tp experts: the grid holds an item a threadgroup, or fewer groups pull them, never up to 16 rows" {
+test "hy41_tp experts: the grid holds the most items that the picks can make" {
     try t.expectEqual([3]c_int{ 4, 2, 1 }, .{ experts.partsOf(k), experts.partsOf(n), experts.partsOf(64) });
-    const Case = struct { r: c_int, outputs: c_int, parts: c_int, cores: c_int, groups: c_int, pull: bool };
-    for ([_]Case{
-        .{ .r = 1, .outputs = 768, .parts = 4, .cores = 80, .groups = 384, .pull = false },
-        .{ .r = 1, .outputs = 1536, .parts = 2, .cores = 10, .groups = 768, .pull = false },
-        .{ .r = 16, .outputs = 768, .parts = 4, .cores = 80, .groups = 6144, .pull = false },
-        .{ .r = 17, .outputs = 768, .parts = 4, .cores = 80, .groups = 480, .pull = true },
-        .{ .r = 17, .outputs = 1536, .parts = 2, .cores = 80, .groups = 960, .pull = true },
-        .{ .r = 128, .outputs = 768, .parts = 4, .cores = 0, .groups = 768 * 24, .pull = false },
-    }) |c| {
-        const s = experts.spread(.{ .r = c.r, .k = k, .n = n, .experts = 512 }, c.outputs, c.parts, c.cores);
-        try t.expectEqual(c.groups, s.groups);
-        try t.expectEqual(c.pull, s.pull);
+    for ([_][3]c_int{ .{ 1, 768, 16 * 24 }, .{ 16, 1536, 256 * 48 }, .{ 128, 768, (512 + 256) * 24 } }) |c| {
+        try t.expectEqual(c[2], experts.itemsOf(.{ .r = c[0], .k = k, .n = n, .experts = 512 }, c[1]));
     }
 }
 
@@ -184,13 +173,13 @@ fn check(b: *Block, rows: usize, among: u32, look: []const usize) !void {
     if (decode) {
         const plan = try g.contiguous(try experts.plan(&g, ids_array, r, bank));
         try kit.mlx_ops.eval(plan);
-        try expectPlan(kit.mlx.mlx_array_data_uint32(plan).?[0 .. 4 + 2 * ids.len], ids);
+        try expectPlan(kit.mlx.mlx_array_data_uint32(plan).?[0 .. 2 + 2 * ids.len], ids);
         // A row's parts have the same words in a call of its own, whose plan is the constant one.
         const x = try b.host.normal(rows * k, 1);
-        const all = try tk.words(&g, try experts.passes(&g, &experts.expert_kernel, &w, try tk.bf16Array(&g, x, &.{ r, k }), ids_array, plan, l.gpuCores()));
+        const all = try tk.words(&g, try experts.passes(&g, &experts.expert_kernel, &w, try tk.bf16Array(&g, x, &.{ r, k }), ids_array, plan));
         for (look) |i| {
             const one = try g.fromSlice(u32, ids[i * topk ..][0..topk], &.{ 1, topk });
-            const alone = try experts.passes(&g, &experts.expert_kernel, &w, try tk.bf16Array(&g, x[i * k ..][0..k], &.{ 1, k }), one, try experts.plan(&g, one, 1, bank), l.gpuCores());
+            const alone = try experts.passes(&g, &experts.expert_kernel, &w, try tk.bf16Array(&g, x[i * k ..][0..k], &.{ 1, k }), one, try experts.plan(&g, one, 1, bank));
             try t.expectEqualSlices(u16, try tk.words(&g, alone), all[i * topk * k ..][0 .. topk * k]);
         }
     }
@@ -226,28 +215,6 @@ test "hy41_tp gpu experts: 4 bits at 1, 2, 17 and 128 rows, with experts more ro
     try check(&b, 128, 24, &.{ 64, 127 });
 }
 
-test "hy41_tp gpu experts: a launch that pulls its items sees no count of the launch before, nor of an earlier use of the plan" {
-    try tk.needNax();
-    const rows = experts.decode_rows;
-    var b = try Block.init(4);
-    defer b.host.deinit();
-    var g = l.Graph.init(t.allocator, tk.stream());
-    defer g.deinit();
-    const w = try b.weights(&g);
-    const ids = try g.fromSlice(u32, try picks(&b.host, rows, bank), &.{ rows, topk });
-    const plan = try experts.plan(&g, ids, rows, bank);
-    for ([_]c_int{ n, k }) |outputs| try t.expect(experts.spread(.{ .r = rows, .k = k, .n = n, .experts = bank }, outputs, experts.partsOf(k + n - outputs), l.gpuCores()).pull);
-    // Other inputs each time, so that no slot left out can hold the right numbers from the time before.
-    for (0..20) |_| {
-        const x = try tk.bf16Array(&g, try b.host.normal(rows * k, 1), &.{ rows, k });
-        const want = try tk.words(&g, try experts.passes(&g, &experts.expert_kernel, &w, x, ids, plan, 0));
-        const got = try tk.words(&g, try experts.passes(&g, &experts.expert_kernel, &w, x, ids, plan, l.gpuCores()));
-        try t.expectEqualSlices(u16, want, got);
-        const counters = kit.mlx.mlx_array_data_uint32(plan).?[2 + 2 * rows * topk ..][0..2];
-        try t.expectEqual([2]u32{ 0, 0 }, counters.*);
-    }
-}
-
 test "hy41_tp gpu trials: experts unpacked to BF16 first give the same parts but for rounding" {
     try tk.needNax();
     const rows = 17;
@@ -260,8 +227,8 @@ test "hy41_tp gpu trials: experts unpacked to BF16 first give the same parts but
         const ids = try g.fromSlice(u32, try picks(&b.host, rows, bank), &.{ rows, topk });
         const x = try tk.bf16Array(&g, try b.host.normal(rows * k, 1), &.{ rows, k });
         const plan = try experts.plan(&g, ids, rows, bank);
-        const own = try tk.words(&g, try experts.passes(&g, &experts.expert_kernel, &w, x, ids, plan, l.gpuCores()));
-        const other = try tk.words(&g, try experts.passes(&g, &trials.unpacked, &w, x, ids, plan, l.gpuCores()));
+        const own = try tk.words(&g, try experts.passes(&g, &experts.expert_kernel, &w, x, ids, plan));
+        const other = try tk.words(&g, try experts.passes(&g, &trials.unpacked, &w, x, ids, plan));
         const want = try b.host.alloc(f64, own.len);
         for (want, own) |*o, v| o.* = tk.fromBf16(v);
         try t.expect(tk.distance(other, want) < 0.01);

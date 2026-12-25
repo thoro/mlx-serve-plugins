@@ -478,7 +478,7 @@ const Products = struct {
         for (p.x.ids[0..layers]) |all| {
             const ids = try behindRows(g, all, low);
             const by = try experts.plan(g, ids, r, 512);
-            low = try g.sliceAxis(try experts.passes(g, p.kernel, &p.x.w, low, ids, by, l.gpuCores()), 0, 0, r);
+            low = try g.sliceAxis(try experts.passes(g, p.kernel, &p.x.w, low, ids, by), 0, 0, r);
         }
         return low;
     }

@@ -91,8 +91,8 @@ var plan_kernel: l.Kernel = .{
 };
 
 /// The plan of one row, whose experts all differ: a pass a slot.
-pub const one_row_plan: [4 + 2 * topk]u32 = blk: {
-    var p: [4 + 2 * topk]u32 = @splat(0);
+pub const one_row_plan: [2 + 2 * topk]u32 = blk: {
+    var p: [2 + 2 * topk]u32 = undefined;
     p[0] = topk;
     for (0..topk + 1) |i| p[1 + i] = i;
     for (0..topk) |i| p[2 + topk + i] = i;
@@ -103,7 +103,7 @@ pub fn plan(g: *Graph, ids: Array, rows: c_int, experts: c_int) !Array {
     if (rows == 1) return g.fromSlice(u32, &one_row_plan, &.{one_row_plan.len});
     const out = try l.launch(g, &plan_kernel, &.{ids}, .{ .grid = .{ plan_threads, 1, 1 }, .group = plan_threads }, &.{
         .{ "E", experts }, .{ "TOPK", topk }, .{ "SPAN", span }, .{ "TPG", plan_threads },
-    }, 1, .{.{ &.{4 + 2 * rows * topk}, .uint32 }});
+    }, 1, .{.{ &.{2 + 2 * rows * topk}, .uint32 }});
     return out[0];
 }
 
@@ -121,24 +121,20 @@ pub fn partsOf(inputs: c_int) c_int {
     return @max(1, @divTrunc(inputs, l.Packed.group * depth));
 }
 
-/// Threadgroups of `parts` simdgroups for the most items `d`'s picks can make, and whether they pull their items instead: then as many as
-/// keep a core's memory busy, 24 simdgroups each. Up to 16 rows make too few items for that to pay, and one row's plan holds no counter.
-pub fn spread(d: Shape, outputs: c_int, parts: c_int, cores: c_int) struct { groups: c_int, pull: bool } {
+/// The most items `d`'s picks can make, a pass and 32 outputs each: the plan is not read before the launch.
+pub fn itemsOf(d: Shape, outputs: c_int) c_int {
     const slots = d.r * topk;
-    const items = @min(slots, d.experts + @divTrunc(slots, span)) * @divExact(outputs, 32);
-    const pulling = @divTrunc(cores * 24, parts);
-    return if (d.r > 16 and pulling > 0 and pulling < items) .{ .groups = pulling, .pull = true } else .{ .groups = items, .pull = false };
+    return @min(slots, d.experts + @divTrunc(slots, span)) * @divExact(outputs, 32);
 }
 
 const Product = struct { x: Array, w: l.Packed, inputs: c_int, outputs: c_int, gated: bool };
 
-fn product(g: *Graph, kernel: *l.Kernel, w: *const Weights, d: Shape, p: Product, ids: Array, lim: Array, by: Array, cores: c_int) !Array {
+fn product(g: *Graph, kernel: *l.Kernel, w: *const Weights, d: Shape, p: Product, ids: Array, lim: Array, by: Array) !Array {
     // The trial form has a simdgroup an item.
     const parts = if (kernel == &expert_kernel) partsOf(p.inputs) else 1;
-    const at = spread(d, p.outputs, parts, cores);
     const args = [_]Array{ p.x, p.w.w, p.w.scales, p.w.biases, ids, lim, by };
-    const out = try l.launch(g, kernel, &args, .{ .grid = .{ at.groups * parts * 32, 1, 1 }, .group = parts * 32 }, &.{
-        .{ "BITS", w.bits }, .{ "K", p.inputs }, .{ "N", p.outputs }, .{ "TOPK", topk }, .{ "GATED", @intFromBool(p.gated) }, .{ "PULL", @intFromBool(at.pull) }, .{ "PARTS", parts },
+    const out = try l.launch(g, kernel, &args, .{ .grid = .{ itemsOf(d, p.outputs) * parts * 32, 1, 1 }, .group = parts * 32 }, &.{
+        .{ "BITS", w.bits }, .{ "K", p.inputs }, .{ "N", p.outputs }, .{ "TOPK", topk }, .{ "GATED", @intFromBool(p.gated) }, .{ "PARTS", parts },
     }, 1, .{.{ &.{ d.r * topk, p.outputs }, .bfloat16 }});
     return out[0];
 }
@@ -150,13 +146,12 @@ var sum_kernel: l.Kernel = .{
     .body = @embedFile("kernels/expert_sum.metal"),
 };
 
-/// Both products over the latent rows `x` BF16 `[R, k]` by the plan `by`: each slot's part, `[R * 16, k]`. `half` gives `expert_kernel` and
-/// the GPU's cores; no core means that no launch pulls its items.
-pub fn passes(g: *Graph, kernel: *l.Kernel, w: *const Weights, x: Array, ids: Array, by: Array, cores: c_int) !Array {
+/// Both products over the latent rows `x` BF16 `[R, k]` by the plan `by`: each slot's part, `[R * 16, k]`. `half` gives `expert_kernel`.
+pub fn passes(g: *Graph, kernel: *l.Kernel, w: *const Weights, x: Array, ids: Array, by: Array) !Array {
     const d = shapeOf(w, x).?;
     const lim = try g.fromSlice(f32, &.{w.limit}, &.{1});
-    const act = try product(g, kernel, w, d, .{ .x = x, .w = w.gate_up, .inputs = d.k, .outputs = d.n, .gated = true }, ids, lim, by, cores);
-    return product(g, kernel, w, d, .{ .x = act, .w = w.down, .inputs = d.n, .outputs = d.k, .gated = false }, ids, lim, by, cores);
+    const act = try product(g, kernel, w, d, .{ .x = x, .w = w.gate_up, .inputs = d.k, .outputs = d.n, .gated = true }, ids, lim, by);
+    return product(g, kernel, w, d, .{ .x = act, .w = w.down, .inputs = d.n, .outputs = d.k, .gated = false }, ids, lim, by);
 }
 
 /// A prompt's, expert by expert. Null where one of the kit's kernels does not hold what it checks on its first use.
@@ -182,7 +177,7 @@ pub fn half(g: *Graph, w: *const Weights, h: Array, ids: Array, weights: Array) 
     const d = shapeOf(w, h).?;
     const x = try w.latent.times(g, h, 8);
     const p: Parts = if (d.r <= decode_rows)
-        .{ .parts = try passes(g, &expert_kernel, w, x, ids, try plan(g, ids, d.r, d.experts), l.gpuCores()) }
+        .{ .parts = try passes(g, &expert_kernel, w, x, ids, try plan(g, ids, d.r, d.experts)) }
     else
         (try sorted(g, w, d, x, ids)) orelse return null;
     const joined = try l.launch(g, &sum_kernel, &.{ p.parts, weights, try w.shared.times(g, h, 8), p.place orelse ids }, .{ .grid = .{ @divExact(d.k + d.n, 4), d.r, 1 }, .group = 32 }, &.{
