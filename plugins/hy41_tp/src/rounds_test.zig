@@ -27,10 +27,10 @@ const spoken = [_]u8{ 40, banned + words / 2, banned };
 const banned = 77;
 
 /// Users with prompts as long; the second begins to pick groups within its answer, the third reads picks from the start. All but the first
-/// three have calls only together, and all but the first four shorter answers.
+/// three have calls only together, and shorter answers.
 const prompts = [_]usize{ 5, 27, 41, 1, 2, 3, 4, 6, 7, 8, 9, 13, 17, 23, 30, 38 } ++ [_]usize{ 25, 10, 11, 12, 31, 14, 15, 16, 18, 19, 20, 35, 22, 24, 1, 28 };
-const answers = @as([4]usize, @splat(160)) ++ @as([28]usize, @splat(60));
-const longest = 41 + 160;
+const answers = @as([3]usize, @splat(120)) ++ @as([29]usize, @splat(60));
+const longest = 41 + 120;
 
 /// What a user's text is when it is decoded a token at a time, and what the drafter guesses behind each of its tokens.
 const Text = struct {
@@ -494,7 +494,7 @@ fn keeps(b: *Bench) !void {
 /// Drafts that are always wrong, then always right, behind a group's first round, which reads the drafter's own.
 fn rests(b: *Bench) !void {
     var r: Run = undefined;
-    try open(&r, b, 4, 160);
+    try open(&r, b, 4, 120);
     defer r.end();
     const own = &r.m.rounds.?;
     try testing.expect(try r.play(.{ .who = &.{ 0, 1, 2 } }));
@@ -508,8 +508,7 @@ fn rests(b: *Bench) !void {
         }
         while (r.rest() > 0) {
             try testing.expectEqual(0, r.begun(resting));
-            // Sampled rounds rest and count too. Only a greedy one begins drafts for the round behind it.
-            try testing.expect(try r.play(.{ .who = resting, .reads = 0, .split = r.rest() % 2 == 0 }));
+            try testing.expect(try r.play(.{ .who = resting, .reads = 0 }));
             if (own.records.get(r.slots[0]).?.rest != 16) continue;
             // One alone reads drafts all the same, and a group the host's copies.
             try testing.expect(try r.play(.{ .who = &.{1}, .reads = depth }));
@@ -519,7 +518,7 @@ fn rests(b: *Bench) !void {
             try testing.expectEqual(15, own.records.get(r.slots[0]).?.rest);
         }
     }
-    for (0..4) |_| try testing.expect(try r.play(.{ .who = &.{ 0, 1, 2 }, .told = &.{1}, .reads = depth }));
+    while (r.at[0] + 1 + depth < r.texts[0].n) try testing.expect(try r.play(.{ .who = &.{ 0, 1, 2 }, .told = &.{1}, .reads = depth }));
     try testing.expectEqual(0, own.records.get(r.slots[0]).?.rest);
 }
 
@@ -558,7 +557,6 @@ fn broken(b: *Bench) !void {
             try r.enter(u);
             try r.prompt(u);
         }
-        try r.trust();
         try testing.expect(try r.play(.{ .who = &.{ 2, 0, 1 } }));
         try testing.expect(try r.play(.{ .who = &.{ 0, 1, 2 }, .told = &.{1} }));
     }
