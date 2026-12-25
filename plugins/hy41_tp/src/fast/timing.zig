@@ -6,6 +6,7 @@ const kit = @import("mlx_serve");
 const Config = @import("../../config.zig").Config;
 const dfly = @import("../drafter.zig");
 const ff = @import("../experts.zig");
+const trunk = @import("../trunk.zig");
 const ahead = @import("ahead.zig");
 const attn = @import("attn.zig");
 const experts = @import("experts.zig");
@@ -351,7 +352,36 @@ fn drafted(io: std.Io, users: usize) !f64 {
         for (k) |*a| a.* = try normal(&g, &.{ Drafts.past, attn.row_width }, .bfloat16, 1);
         f.* = .{ .past = Drafts.past, .hidden = try normal(&g, &.{ 1, hidden }, .bfloat16, 1), .history = k };
     }
-    return time(io, Drafts.most, 0, "{d} blocks, a whole pass of {d} drafts each", .{ users, Drafts.depth }, &Drafts{ .d = &d, .t = &t, .from = from[0..users] });
+    const passes: Drafts = .{ .d = &d, .t = &t, .from = from[0..users] };
+    const took = try time(io, Drafts.most, 0, "{d} blocks, a whole pass of {d} drafts each", .{ users, Drafts.depth }, &passes);
+    defer trunk.submits = true;
+    for ([_]bool{ false, true }) |submits| {
+        trunk.submits = submits;
+        const whole, const host = try fromIdle(io, &passes);
+        std.debug.print("    one behind an idle GPU, handed over {s}: {d:.0} us, the first {d:.0} of them the host's\n", .{ if (submits) "layer by layer" else "whole", whole, host });
+    }
+    return took;
+}
+
+/// The us from the host's first call for a layer of `ctx` to its numbers, and those until all was handed over: the quickest of `runs` runs, each
+/// after a rest as between two rounds.
+fn fromIdle(io: std.Io, ctx: anytype) ![2]f64 {
+    var best: [2]f64 = .{ std.math.inf(f64), 0 };
+    for (0..runs) |_| {
+        var g = Graph.init(std.heap.c_allocator, mlx.gpuStream());
+        defer g.deinit();
+        const first = try g.zeros(&.{1}, .float32);
+        try ops.eval(first);
+        try std.Io.sleep(io, .fromMilliseconds(2), .awake);
+        const clock = Stopwatch.init(io);
+        const out = try ctx.build(&g, 1, first);
+        try ops.asyncMany(&.{out});
+        const host = us(clock);
+        try ops.eval(out);
+        const whole = us(clock);
+        if (whole < best[0]) best = .{ whole, host };
+    }
+    return best;
 }
 
 /// Times the plugin's reads and, beside them, trial ones: a prompt's with one and two or with four rows to a load of the window, or a decode step's

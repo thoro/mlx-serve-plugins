@@ -540,6 +540,8 @@ test "hy41_tp: at the release's widths and types the drafter's kernels miss only
     try b.open(.{ .bits = 4, .released = true, .wide = true, .drafts = true }, null, null);
     defer b.close();
     forgetDeclined();
+    trunk.submits = false;
+    defer trunk.submits = true;
     const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
     const own = &m.rounds.?;
     // As a target's indexed layer caches them, after 5 tokens and after about as many as it reads.
