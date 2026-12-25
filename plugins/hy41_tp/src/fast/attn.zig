@@ -52,7 +52,7 @@ pub const Call = struct {
     gate: Array,
 };
 
-pub const Refusal = enum { no_matrix_unit, rows, users, heads, formats, reads };
+pub const Refusal = enum { no_gpu, no_matrix_unit, rows, users, heads, formats, reads };
 
 pub fn refusal(s: kit.mlx_ops.Stream, c: *const Call) ?Refusal {
     const ops = kit.mlx_ops;
@@ -246,12 +246,17 @@ var row_kernel: l.Kernel = .{
     .body = @embedFile("kernels/kv_row.metal"),
 };
 
-/// The rows the KV keeps, BF16 `[R, 576]`, from kv_a's product `x` of that shape: the latent part normed by `norm` (F32 `[512]`), the rotary
-/// part turned by `angles` (`Call.angles`). Null off the GPU or at another shape.
-pub fn kvRows(g: *Graph, x: Array, norm: Array, angles: Array, eps: f32) !?Array {
+pub fn kvRowsRefusal(s: kit.mlx_ops.Stream, x: Array, norm: Array, angles: Array) ?Refusal {
     const sh = kit.mlx_ops.shape(x);
-    if (sh.len != 2 or !l.is(x, .bfloat16, &.{ sh[0], row_width }) or !l.is(norm, .float32, &.{latent}) or !l.is(angles, .float32, &.{ sh[0], rotary })) return null;
-    if (!kit.mlx.streamIsGpu(g.s)) return null;
+    if (sh.len != 2 or !l.is(x, .bfloat16, &.{ sh[0], row_width }) or !l.is(norm, .float32, &.{latent}) or !l.is(angles, .float32, &.{ sh[0], rotary })) return .formats;
+    return if (kit.mlx.streamIsGpu(s)) null else .no_gpu;
+}
+
+/// The rows the KV keeps, BF16 `[R, 576]`, from kv_a's product `x` of that shape: the latent part normed by `norm` (F32 `[512]`), the rotary
+/// part turned by `angles` (`Call.angles`). Null where `kvRowsRefusal` names a reason.
+pub fn kvRows(g: *Graph, x: Array, norm: Array, angles: Array, eps: f32) !?Array {
+    if (kvRowsRefusal(g.s, x, norm, angles) != null) return null;
+    const sh = kit.mlx_ops.shape(x);
     const out = try l.launch(g, &row_kernel, &.{ x, norm, angles, try g.fromSlice(f32, &.{eps}, &.{1}) }, .{ .grid = .{ sh[0] * 32, 1, 1 }, .group = 32 }, &.{}, 1, .{.{ sh, .bfloat16 }});
     return out[0];
 }

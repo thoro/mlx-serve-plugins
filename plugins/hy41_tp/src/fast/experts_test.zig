@@ -263,6 +263,10 @@ test "hy41_tp experts: a router with fewer experts than picks is declined" {
     var g = l.Graph.init(t.allocator, tk.stream());
     defer g.deinit();
     try t.expectEqual(null, try experts.route(&g, try g.zeros(&.{ 2, 8 }, .float32), try g.zeros(&.{8}, .float32), 3.998));
+    try t.expectEqual(.formats, experts.routeRefusal(g.s, try g.zeros(&.{ 2, 8 }, .float32), try g.zeros(&.{8}, .float32)));
+    try t.expectEqual(.formats, experts.routeRefusal(g.s, try g.zeros(&.{ 2, 512 }, .bfloat16), try g.zeros(&.{512}, .float32)));
+    const why = experts.routeRefusal(g.s, try g.zeros(&.{ 2, 512 }, .float32), try g.zeros(&.{512}, .float32));
+    try t.expect(why == null or why == .no_gpu);
 }
 
 test "hy41_tp gpu experts: the router's picks are the best of 512 with the bias, weighed without it" {

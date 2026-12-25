@@ -37,7 +37,7 @@ pub const Weights = struct {
     limit: f32,
 };
 
-pub const Refusal = enum { no_matrix_unit, rows, bits, formats };
+pub const Refusal = enum { no_gpu, no_matrix_unit, rows, bits, formats };
 
 /// Each slot's part of the routed sum, `[R * 16, k]`, by slot or where `place` says.
 const Parts = struct { parts: Array, place: ?Array = null };
@@ -67,9 +67,16 @@ pub fn refusal(s: kit.mlx_ops.Stream, w: *const Weights, h: Array, ids: Array, w
 
 pub const Route = struct { ids: Array, weights: Array };
 
+pub fn routeRefusal(s: kit.mlx_ops.Stream, logits: Array, bias: Array) ?Refusal {
+    const sh = kit.mlx_ops.shape(logits);
+    if (sh.len != 2 or sh[1] <= topk or sh[1] > max_experts or !l.is(logits, .float32, sh) or !l.is(bias, .float32, sh[1..])) return .formats;
+    return if (kit.mlx.streamIsGpu(s)) null else .no_gpu;
+}
+
 /// Each row's 16 experts and their weights as `half` takes them: the sigmoids plus `bias` pick, the sigmoids over their sum times `scale`
-/// weigh. `logits` F32 `[R, experts]`, any number of rows. Null where the kit's router does not serve them.
+/// weigh. `logits` F32 `[R, experts]`, any number of rows. Null where `routeRefusal` names a reason, or where the kit's kernel has one of its own.
 pub fn route(g: *Graph, logits: Array, bias: Array, scale: f32) !?Route {
+    if (routeRefusal(g.s, logits, bias) != null) return null;
     const r = (try kit.blocks.moe.router_kernel.moeRouterTopK(g.s, logits, bias, topk, .sigmoid_bias, true, scale, .float32, 0, 0, null)) orelse return null;
     return .{ .ids = try g.adopt(r.inds), .weights = try g.adopt(r.norm_scores) };
 }

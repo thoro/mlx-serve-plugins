@@ -339,8 +339,7 @@ pub const Rounds = struct {
         const lanes = all[0..fs.len];
         try r.plan(&g, fs, lanes);
         const hidden = try r.read(&g, fs, lanes, false);
-        // In F32, as the forward has its logits: BF16 logits tie.
-        var logits = try r.t.head.times(&g, try g.astype(hidden, .float32));
+        var logits = try r.t.head.logits(&g, hidden);
         const mask: A = .{ .ctx = fs[0].suppress_mask.ctx };
         if (mask.ctx != null) {
             const n = shape(logits)[1];

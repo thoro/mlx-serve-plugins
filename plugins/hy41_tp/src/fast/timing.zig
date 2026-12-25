@@ -6,6 +6,7 @@ const kit = @import("mlx_serve");
 const attn = @import("attn.zig");
 const experts = @import("experts.zig");
 const hc = @import("hc.zig");
+const head = @import("head.zig");
 const indexer = @import("indexer.zig");
 const l = @import("launch.zig");
 const trials = @import("trials.zig");
@@ -16,7 +17,7 @@ const Array = l.Array;
 const Graph = l.Graph;
 
 const hidden = 3072;
-const groups = .{ .attention = attention, .router = router, .experts = routed, .streams = streams, .indexer = index, .drafter = drafter, .apart = apart, .trials = tried, .wide = wide };
+const groups = .{ .attention = attention, .router = router, .experts = routed, .streams = streams, .indexer = index, .drafter = drafter, .head = logits, .loads = loads, .apart = apart, .trials = tried, .wide = wide };
 
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
@@ -102,7 +103,8 @@ const Attention = struct {
 };
 
 /// `block`: the rows of drafters' blocks, behind so many tokens.
-const Reads = struct { h: c_int, users: usize, per: usize, picks: c_int = 0, block: usize = 0 };
+/// `keys`: which tokens a window layer's rows read, each those up to its own as in the model, all the same or none that another row reads.
+const Reads = struct { h: c_int, users: usize, per: usize, picks: c_int = 0, block: usize = 0, keys: enum { neighbouring, same, separate } = .neighbouring };
 const window_prompt: Reads = .{ .h = 32, .users = 1, .per = 2048, .picks = 0 };
 
 fn attention(io: std.Io) !void {
@@ -121,6 +123,14 @@ fn attention(io: std.Io) !void {
     }) |s| try attended(io, s, &.{});
 }
 
+/// How much of what several rows load comes from a cache: the same launch and as many loads, over keys that are shared or not.
+fn loads(io: std.Io) !void {
+    for ([_]usize{ 8, 128 }) |per| inline for (.{ .same, .neighbouring, .separate }) |keys| {
+        std.debug.print("  {t} keys\n", .{keys});
+        try attended(io, .{ .h = 32, .users = 1, .per = per, .keys = keys }, &.{});
+    };
+}
+
 fn drafter(io: std.Io) !void {
     for ([_]Reads{ .{ .h = 32, .users = 1, .per = 7, .block = 2041 }, .{ .h = 32, .users = 1, .per = 4, .block = 2041 }, .{ .h = 32, .users = 16, .per = 7, .block = 2041 } }) |s| try attended(io, s, &.{});
 }
@@ -131,10 +141,14 @@ fn attended(io: std.Io, s: Reads, comptime together: []const c_int) !void {
     defer g.deinit();
     const n = s.users * s.per;
     const r: c_int = @intCast(n);
-    const tokens: c_int = if (s.block > 0) @intCast(s.block) else if (s.picks > 0) 16384 else 2560;
+    const tokens: c_int = if (s.block > 0) @intCast(s.block) else if (s.picks > 0) 16384 else if (s.keys == .separate) @intCast(512 * n) else 2560;
     var rows: [attn.max_rows]attn.Row = undefined;
     for (rows[0..n], 0..) |*w, i| {
-        const at: u32 = @intCast(@as(usize, @intCast(tokens)) - s.per + i % s.per);
+        const at: u32 = @intCast(switch (s.keys) {
+            .neighbouring => @as(usize, @intCast(tokens)) - s.per + i % s.per,
+            .same => @as(usize, @intCast(tokens)) - 1,
+            .separate => 512 * i + 511,
+        });
         w.* = if (s.block > 0) .{ .user = @intCast(i / s.per), .first = 0, .count = @intCast(s.block), .cap = @intCast(s.block) } else if (s.picks > 0) .{ .user = @intCast(i / s.per), .first = at / 4 * 4, .count = at % 4 + 1, .cap = @intCast(tokens) } else .{ .user = @intCast(i / s.per), .first = at - 511, .count = 512, .cap = @intCast(tokens) };
     }
     var kv: [Attention.layers][attn.max_users]Array = undefined;
@@ -159,18 +173,18 @@ fn attended(io: std.Io, s: Reads, comptime together: []const c_int) !void {
     const read: usize = if (s.block > 0) s.block else if (s.picks > 0) attn.budget else 512;
     // 16 heads of a row load its keys for the scores and their latent parts again for the sums, and their queries again for each 32 keys.
     const h: usize = @intCast(s.h);
-    const loads = n * h / 16 * read * 2 * (attn.row_width + attn.latent);
+    const row_loads = n * h / 16 * read * 2 * (attn.row_width + attn.latent);
     const kv_b = h * (attn.key + attn.value) * (attn.latent + 32) + n * h / 16 * read * attn.row_width;
-    const bytes = (if (s.block > 0) loads / s.per * ((s.per + 3) / 4) else loads) + kv_b;
+    const bytes = (if (s.block > 0) row_loads / s.per * ((s.per + 3) / 4) else row_loads) + kv_b;
     try time(io, Attention.layers, bytes, "{d} users x {d} rows, {d} heads, {d} tokens a row", .{ s.users, s.per, s.h, read }, &x);
     if (n == 1) try unfilled(io, Attention.layers, bytes, &x);
     if (s.block > 0) {
         for (&x.calls) |*c| c.own = null;
-        try time(io, Attention.layers, loads + kv_b, "  the same without the blocks' own tokens, a load for each row", .{}, &x);
+        try time(io, Attention.layers, row_loads + kv_b, "  the same without the blocks' own tokens, a load for each row", .{}, &x);
     }
     inline for (together) |rows_a_load| {
         x.read = trials.window(rows_a_load);
-        try time(io, Attention.layers, loads / @as(comptime_int, rows_a_load) + kv_b, "  the same, {d} rows to a load", .{rows_a_load}, &x);
+        try time(io, Attention.layers, row_loads / @as(comptime_int, rows_a_load) + kv_b, "  the same, {d} rows to a load", .{rows_a_load}, &x);
     }
 }
 
@@ -280,6 +294,39 @@ fn tried(io: std.Io) !void {
 /// By itself, because a pipeline may be granted fewer than its 512 threads.
 fn wide(io: std.Io) !void {
     try attended(io, window_prompt, &.{4});
+}
+
+// ── head ──
+
+const Head = struct {
+    w: l.Packed,
+    x: Array,
+    form: enum { own, f32_rows, bf16 },
+
+    /// The likeliest token of each row.
+    pub fn build(h: *const Head, g: *Graph) !Array {
+        const y = switch (h.form) {
+            .own => try head.times(g, h.w, h.x, 8),
+            .f32_rows => try g.qmm(try g.astype(h.x, .float32), h.w.w, h.w.scales, h.w.biases, l.Packed.group, 8),
+            .bf16 => try h.w.times(g, h.x, 8),
+        };
+        return g.argmax(y, 1, false);
+    }
+};
+
+fn logits(io: std.Io) !void {
+    var g = Graph.init(std.heap.c_allocator, mlx.gpuStream());
+    defer g.deinit();
+    const w = try matrix(&g, &.{60416}, hidden, 8);
+    const bytes = 60416 * hidden * 68 / 64;
+    for ([_]c_int{ 1, 8, 16, 128 }) |rows| {
+        var h: Head = .{ .w = w, .x = try normal(&g, &.{ rows, hidden }, .bfloat16, 1), .form = .own };
+        try time(io, 1, bytes, "{d} rows and their best tokens, F32", .{rows}, &h);
+        h.form = .f32_rows;
+        if (rows < head.least) try time(io, 1, bytes * @as(usize, @intCast(rows)), "  the same, not filled up", .{}, &h);
+        h.form = .bf16;
+        try time(io, 1, bytes, "  the same in BF16", .{}, &h);
+    }
 }
 
 // ── router ──

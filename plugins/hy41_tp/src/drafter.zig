@@ -276,7 +276,7 @@ fn pick(d: *const Drafter, t: *const Target, g: *Graph, h: A, first: A, blocks: 
     const eps = t.cfg.rms_norm_eps;
     const users: c_int = @intCast(blocks);
     const each = @divExact(shape(h)[0], users);
-    const logits = try byRow(g, try t.head.times(g, h), users);
+    const logits = try byRow(g, try t.head.logits(g, h), users);
     const from_row = try byRow(g, try c.row.times(g, try normed(g, h, c.row_norm, eps)), users);
     const sure = try byRow(g, try g.add(try g.matmul(h, d.sure[0]), d.sure_bias), users);
     const ids = try g.a.alloc(A, @intCast(each));

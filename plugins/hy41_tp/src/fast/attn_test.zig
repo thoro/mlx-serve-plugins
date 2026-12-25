@@ -387,6 +387,18 @@ test "hy41_tp gpu attention: a draft's row has the words of its own one-row call
     }
 }
 
+test "hy41_tp attention: the KV's rows are declined by name" {
+    var g = l.Graph.init(t.allocator, tk.stream());
+    defer g.deinit();
+    const x = try g.zeros(&.{ 3, attn.row_width }, .bfloat16);
+    const norm = try g.zeros(&.{attn.latent}, .float32);
+    const angles = try g.zeros(&.{ 3, attn.rotary }, .float32);
+    const why = attn.kvRowsRefusal(g.s, x, norm, angles);
+    try t.expect(why == null or why == .no_gpu);
+    try t.expectEqual(.formats, attn.kvRowsRefusal(g.s, try g.astype(x, .float32), norm, angles));
+    try t.expectEqual(.formats, attn.kvRowsRefusal(g.s, x, norm, try g.zeros(&.{ 2, attn.rotary }, .float32)));
+}
+
 test "hy41_tp gpu attention: the KV's rows are normed and rotated" {
     try tk.needNax();
     var host = tk.Host.init(3);
