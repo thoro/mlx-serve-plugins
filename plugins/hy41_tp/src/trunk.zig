@@ -123,7 +123,7 @@ pub const Trunk = struct {
                 const m = try streams.enter(&lg, .{ .h = a.h, .gates = a.gates, .y = read, .norm = l.attn_out }, &l.mlp_site, eps);
                 const own = switch (l.mlp) {
                     .dense => |*d| try ff.dense(&lg, d, m.x),
-                    .experts => |*e| try ff.experts(&lg, cfg, e, m.x),
+                    .experts => |*e| try ff.experts(&lg, cfg, e, m.x, rows.users == rows.tokens.len),
                 };
                 const y = try sum(&lg, c.tp, own, m.h, if (!reads or i + 1 == w.layers.len) null else w.layers[i + 1].attention.next());
                 const old = x;

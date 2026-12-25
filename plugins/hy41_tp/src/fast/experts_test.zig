@@ -145,12 +145,12 @@ const Block = struct {
 };
 
 /// The words of `half` for `n` of the rows, from row `from` on.
-fn some(g: *l.Graph, w: *const experts.Weights, h: []const f32, ids: []const u32, wts: []const f32, from: usize, n_rows: usize) ![]const u16 {
+fn some(g: *l.Graph, w: *const experts.Weights, h: []const f32, ids: []const u32, wts: []const f32, from: usize, n_rows: usize, apart: bool) ![]const u16 {
     const r: c_int = @intCast(n_rows);
     const x = try tk.bf16Array(g, h[from * hidden ..][0 .. n_rows * hidden], &.{ r, hidden });
     const picked = try g.fromSlice(u32, ids[from * topk ..][0 .. n_rows * topk], &.{ r, topk });
     const by = try g.fromSlice(f32, wts[from * topk ..][0 .. n_rows * topk], &.{ r, topk });
-    return tk.words(g, (try experts.half(g, w, x, picked, by)) orelse return error.Declined);
+    return tk.words(g, (try experts.half(g, w, x, picked, by, apart)) orelse return error.Declined);
 }
 
 fn check(b: *Block, rows: usize, among: u32, look: []const usize) !void {
@@ -177,7 +177,7 @@ fn check(b: *Block, rows: usize, among: u32, look: []const usize) !void {
             try t.expectEqualSlices(u16, try tk.words(&g, alone), all[i * topk * k ..][0 .. topk * k]);
         }
     }
-    const got = try some(&g, &w, h, ids, wts, 0, rows);
+    const got = try some(&g, &w, h, ids, wts, 0, rows, false);
     for (look) |i| {
         var want: [hidden]f64 = undefined;
         b.want(h[i * hidden ..][0..hidden], ids[i * topk ..][0..topk], wts[i * topk ..][0..topk], &want);
@@ -189,11 +189,11 @@ fn check(b: *Block, rows: usize, among: u32, look: []const usize) !void {
         const least = @max(l.Packed.few, experts.vector_rows) + 1;
         if (rows > least) {
             const from = @min(i, rows - least);
-            const fewer = try some(&g, &w, h, ids, wts, from, least);
+            const fewer = try some(&g, &w, h, ids, wts, from, least, false);
             try t.expectEqualSlices(u16, fewer[(i - from) * hidden ..][0..hidden], got[i * hidden ..][0..hidden]);
         }
         // Alone it goes through vector kernels, which round the gate, the up, the sigmoid and their first product too: up to a fifth more in all.
-        const alone = tk.distance(try some(&g, &w, h, ids, wts, i, 1), &want);
+        const alone = tk.distance(try some(&g, &w, h, ids, wts, i, 1, false), &want);
         if (alone >= 1.3 * d) std.debug.print("{d} bits, row {d} of {d}: distance {d:.5}, alone {d:.5}\n", .{ b.bits, i, rows, d, alone });
         try t.expect(alone < 1.3 * d);
     }
@@ -207,6 +207,23 @@ test "hy41_tp gpu experts: 4 bits at 1, 2, 17 and 128 rows, with experts more ro
     try check(&b, 2, 24, &.{1});
     try check(&b, 17, 16, &.{ 0, 16 });
     try check(&b, 128, 24, &.{ 64, 127 });
+}
+
+test "hy41_tp gpu experts: 5 to 8 rows take other kernels where each is another request's, no others do" {
+    try tk.needNax();
+    var b = try Block.init(4);
+    defer b.host.deinit();
+    var g = l.Graph.init(t.allocator, tk.stream());
+    defer g.deinit();
+    const w = try b.weights(&g);
+    const h = try b.host.normal(9 * hidden, 1);
+    const ids = try picks(&b.host, 9, bank);
+    const wts = try b.host.alloc(f32, 9 * topk);
+    @memset(wts, 0.25);
+    for ([_]usize{ 4, 5, 8, 9 }, [_]bool{ true, false, false, true }) |rows, same| {
+        const together = try some(&g, &w, h, ids, wts, 0, rows, false);
+        try t.expectEqual(same, std.mem.eql(u16, together, try some(&g, &w, h, ids, wts, 0, rows, true)));
+    }
 }
 
 /// Codes of which few are not zero's, with whole weights: a slot's gate is 0, 8 or past the limit, its up a whole number, often past it.

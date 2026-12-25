@@ -69,10 +69,11 @@ pub const Experts = struct {
     }
 };
 
-pub fn experts(g: *Graph, cfg: *const Config, m: *const Experts, x: A) !A {
+/// `apart`: each row of `x` is another request's.
+pub fn experts(g: *Graph, cfg: *const Config, m: *const Experts, x: A, apart: bool) !A {
     const to = try route(g, cfg, m, x);
     const w: fast.experts.Weights = .{ .latent = m.latent.codes(), .shared = m.shared.codes(), .close = m.close.codes(), .gate_up = m.gate_up.codes(), .down = m.down.codes(), .bits = m.gate_up.bits, .limit = cfg.swiglu_limit };
-    if (try fast.experts.half(g, &w, x, to.ids, to.weights)) |y| return y;
+    if (try fast.experts.half(g, &w, x, to.ids, to.weights, apart)) |y| return y;
     declined.note(.experts, fast.experts.refusal(g.s, &w, x, to.ids, to.weights));
     const rows = shape(x)[0];
     const low = try m.latent.times(g, x);

@@ -452,11 +452,12 @@ const Experts = struct {
     h: Array,
     ids: [most]Array,
     weights: Array,
+    apart: bool,
 
     /// A layer's input is the layer before's output.
     pub fn build(x: *const Experts, g: *Graph, layers: usize, first: Array) !Array {
         var h = try g.add(x.h, try g.astype(first, .bfloat16));
-        for (x.ids[0..layers]) |ids| h = (try experts.half(g, &x.w, h, try behindRows(g, ids, h), x.weights)) orelse return error.Declined;
+        for (x.ids[0..layers]) |ids| h = (try experts.half(g, &x.w, h, try behindRows(g, ids, h), x.weights, x.apart)) orelse return error.Declined;
         return h;
     }
 };
@@ -532,7 +533,7 @@ fn half(io: std.Io, g: *Graph, w: *const experts.Weights, s: [2]usize, forms: bo
     var prng = std.Random.DefaultPrng.init(1);
     const rows = s[0] * s[1];
     const r: c_int = @intCast(rows);
-    var x: Experts = .{ .w = w.*, .h = try normal(g, &.{ r, hidden }, .bfloat16, 1), .ids = undefined, .weights = try normal(g, &.{ r, experts.topk }, .float32, 0.2) };
+    var x: Experts = .{ .w = w.*, .h = try normal(g, &.{ r, hidden }, .bfloat16, 1), .ids = undefined, .weights = try normal(g, &.{ r, experts.topk }, .float32, 0.2), .apart = s[1] == 1 };
     var named: usize = 0;
     for (&x.ids) |*a| {
         var ids: [experts.max_rows][experts.topk]u32 = undefined;

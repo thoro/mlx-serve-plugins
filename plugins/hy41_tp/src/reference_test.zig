@@ -705,12 +705,18 @@ fn expectInPlace(b: *Bench, cache: *driver.Cache, but: ?usize) !void {
 }
 
 test "hy41_tp: a step writes every layer's cache in place, whatever its place in the group" {
+    // MLX's pool may hand out a buffer that is a page too long, and an array in such a one is copied at every write.
+    var pool: usize = undefined;
+    try mlx.check(mlx.mlx_set_cache_limit(&pool, 0));
+    defer _ = mlx.mlx_set_cache_limit(&pool, pool);
+    try mlx.check(mlx.mlx_clear_cache());
     var b: Bench = undefined;
     try b.open(.{}, null, null);
     defer b.close();
     var cache = try newCache();
     defer cache.deinit();
-    try b.stray(&cache, 41);
+    // Of a cache of up to 16 KB MLX shares the rows that the forward asks to have copied.
+    for ([_]c_int{ 128, 128, 41 }) |rows| try b.stray(&cache, rows);
     try expectInPlace(&b, &cache, null);
 }
 
