@@ -20,7 +20,9 @@ const shape = ops.shape;
 /// Requests a round takes: the caches of two launches, which one pass makes beside each other.
 const max_users = 2 * fast.attn.max_users;
 /// Rows a round reads for all its requests: the kernels take more for a prompt's.
-const max_rows = fast.attn.decode_rows;
+const max_rows = fast.experts.decode_rows;
+/// Rows the drafter reads in a pass.
+const draft_rows = fast.attn.decode_rows;
 
 /// The newest rows a slot's latest forward read: a round goes on behind one of them.
 const Trail = struct {
@@ -135,8 +137,8 @@ const rest_rounds = 32;
 /// A round's ms by its rows, the drafter's included: estimates for two M5 Ultra, of which only the ratios matter; `zig build timing -- steps`
 /// prints the steps and the drafter's passes anew. Several requests' rounds go by it; one request's by what the host has timed.
 const group_ms: [max_rows + 1]f32 = blk: {
-    const at = [_]f32{ 1, 2, 4, 8, 16, 32, 64, 128 };
-    const ms = [_]f32{ 10, 11, 13.5, 18, 26, 36, 48, 61 };
+    const at = [_]f32{ 1, 2, 4, 8, 16, 32, 64, 128, 192 };
+    const ms = [_]f32{ 10, 11, 13.5, 18, 26, 36, 48, 61, 69.4 };
     var out: [max_rows + 1]f32 = undefined;
     out[0] = 0;
     var k: usize = 0;
@@ -153,12 +155,12 @@ fn groupMs(rows: f32) f32 {
 
 /// The drafter's part of `group_ms`, by the requests it drafts for. The blocks of more are shorter, and its pass is no longer.
 fn drafterMs(requests: usize) f32 {
-    return if (requests == 0) 0 else 1.75 + 0.284 * @as(f32, @floatFromInt(@min(requests, max_rows / 7) - 1));
+    return if (requests == 0) 0 else 1.75 + 0.284 * @as(f32, @floatFromInt(@min(requests, draft_rows / 7) - 1));
 }
 
-/// The drafts of each of `requests` blocks of up to `most`: the drafter reads all blocks in one pass, of no more rows than a round has.
+/// The drafts of each of `requests` blocks of up to `most`: the drafter reads all blocks in one pass.
 fn draftsEach(requests: usize, most: u32) u32 {
-    return @min(most, @as(u32, @intCast(max_rows / requests)));
+    return @min(most, @as(u32, @intCast(draft_rows / requests)));
 }
 
 pub const Rounds = struct {
@@ -626,6 +628,16 @@ test "hy41_tp: a draft counts as its confidences say, a copied token as often as
     const fresh = r.offer(&l).chance[0];
     for (0..12) |_| r.learn(&l, 0);
     try testing.expect(r.offer(&l).chance[0] < fresh / 2);
+}
+
+test "hy41_tp: a round of 32 requests reads more than 128 rows for drafts that likely stay, not for doubtful ones" {
+    for ([_]struct { f32, usize, usize }{ .{ 0.6, 64, 128 }, .{ 0.8, max_rows, max_rows } }) |c| {
+        var offers: [max_users]budget.Offer = @splat(.init(&@as([7]f32, @splat(c[0]))));
+        budget.share(&offers, &group_ms);
+        var rows: usize = offers.len;
+        for (offers) |o| rows += o.take;
+        try std.testing.expect(rows >= c[1] and rows <= c[2]);
+    }
 }
 
 /// Rounds of a group whose request k reads `each[k][0]` of the drafter's guesses and keeps `each[k][1]`: how many it takes until the group

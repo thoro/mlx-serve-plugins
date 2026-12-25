@@ -66,7 +66,7 @@ pub const Trunk = struct {
         var rows: facts.Rows = try .init(g, w.turns, &c, counts);
         const all = rows;
         defer all.deinit(g);
-        const prompt = rows.tokens.len > fast.attn.decode_rows;
+        const prompt = rows.tokens.len > fast.experts.decode_rows;
         // The ranks' sum of up to 8 rows is over before a layer's matrices are read, so the reading would hold the step up.
         const reads = rows.tokens.len > 8 and !prompt;
         var sent: [ahead]A = @splat(.{});

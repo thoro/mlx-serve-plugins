@@ -11,7 +11,7 @@ const drafter = @import("src/drafter.zig");
 const rounds = @import("src/rounds.zig");
 const weights = @import("src/weights.zig");
 const launch = @import("src/fast/launch.zig");
-const decode_rows = @import("src/fast/attn.zig").decode_rows;
+const decode_rows = @import("src/fast/experts.zig").decode_rows;
 pub const config = @import("config.zig");
 
 /// Shown at install and in Settings.
