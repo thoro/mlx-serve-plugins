@@ -115,12 +115,12 @@ pub var expert_kernel: l.Kernel = .{
 };
 
 /// Threadgroups of two simdgroups for the most items `d`'s picks can make, and whether they pull their items instead: then as many as keep
-/// a core's memory busy, 24 simdgroups each. One row's plan is a constant, which holds no counter.
+/// a core's memory busy, 24 simdgroups each. Up to 16 rows make too few items for that to pay, and one row's plan holds no counter.
 pub fn spread(d: Shape, outputs: c_int, cores: c_int) struct { groups: c_int, pull: bool } {
     const slots = d.r * topk;
     const items = @min(slots, d.experts + @divTrunc(slots, span)) * @divExact(outputs, 32);
     const pulling = cores * 24;
-    return if (d.r > 1 and pulling > 0 and pulling < items) .{ .groups = @divExact(pulling, 2), .pull = true } else .{ .groups = @divTrunc(items + 1, 2), .pull = false };
+    return if (d.r > 16 and pulling > 0 and pulling < items) .{ .groups = @divExact(pulling, 2), .pull = true } else .{ .groups = @divTrunc(items + 1, 2), .pull = false };
 }
 
 const Product = struct { x: Array, w: l.Packed, inputs: c_int, outputs: c_int, gated: bool };

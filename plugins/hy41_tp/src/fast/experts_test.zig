@@ -52,13 +52,14 @@ test "hy41_tp experts: one row's plan is a pass a slot" {
     try expectPlan(&experts.one_row_plan, &ids);
 }
 
-test "hy41_tp experts: the grid holds an item a simdgroup, or fewer groups pull them, never at one row" {
+test "hy41_tp experts: the grid holds an item a simdgroup, or fewer groups pull them, never up to 16 rows" {
     const Case = struct { r: c_int, outputs: c_int, cores: c_int, groups: c_int, pull: bool };
     for ([_]Case{
         .{ .r = 1, .outputs = 768, .cores = 80, .groups = 192, .pull = false },
         .{ .r = 1, .outputs = 1536, .cores = 10, .groups = 384, .pull = false },
         .{ .r = 2, .outputs = 768, .cores = 80, .groups = 384, .pull = false },
-        .{ .r = 8, .outputs = 768, .cores = 80, .groups = 960, .pull = true },
+        .{ .r = 16, .outputs = 768, .cores = 80, .groups = 3072, .pull = false },
+        .{ .r = 17, .outputs = 768, .cores = 80, .groups = 960, .pull = true },
         .{ .r = 128, .outputs = 768, .cores = 0, .groups = 640 * 12, .pull = false },
     }) |c| {
         const s = experts.spread(.{ .r = c.r, .k = k, .n = n, .experts = 512 }, c.outputs, c.cores);
