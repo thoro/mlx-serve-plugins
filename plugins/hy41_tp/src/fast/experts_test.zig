@@ -28,14 +28,14 @@ fn picks(host: *tk.Host, rows: usize, among: u32) ![]u32 {
     return ids;
 }
 
-/// Every slot once, in passes of up to 16 of one expert, and both counters at zero.
+/// Every slot once, in passes of up to `span` of one expert, and both counters at zero.
 fn expectPlan(plan: []const u32, ids: []const u32) !void {
     const slots = ids.len;
     var seen: [experts.decode_rows * topk]bool = @splat(false);
     try t.expect(plan[0] >= 1 and plan[0] <= slots);
     try t.expectEqual(0, plan[1]);
     for (plan[1..][0..plan[0]], plan[2..][0..plan[0]]) |a, b| {
-        try t.expect(b > a and b - a <= 16);
+        try t.expect(b > a and b - a <= experts.span);
         for (plan[2 + slots + a ..][0 .. b - a]) |s| {
             try t.expect(!seen[s]);
             seen[s] = true;
@@ -52,17 +52,18 @@ test "hy41_tp experts: one row's plan is a pass a slot" {
     try expectPlan(&experts.one_row_plan, &ids);
 }
 
-test "hy41_tp experts: the grid holds an item a simdgroup, or fewer groups pull them, never up to 16 rows" {
-    const Case = struct { r: c_int, outputs: c_int, cores: c_int, groups: c_int, pull: bool };
+test "hy41_tp experts: the grid holds an item a threadgroup, or fewer groups pull them, never up to 16 rows" {
+    try t.expectEqual([3]c_int{ 4, 2, 1 }, .{ experts.partsOf(k), experts.partsOf(n), experts.partsOf(64) });
+    const Case = struct { r: c_int, outputs: c_int, parts: c_int, cores: c_int, groups: c_int, pull: bool };
     for ([_]Case{
-        .{ .r = 1, .outputs = 768, .cores = 80, .groups = 192, .pull = false },
-        .{ .r = 1, .outputs = 1536, .cores = 10, .groups = 384, .pull = false },
-        .{ .r = 2, .outputs = 768, .cores = 80, .groups = 384, .pull = false },
-        .{ .r = 16, .outputs = 768, .cores = 80, .groups = 3072, .pull = false },
-        .{ .r = 17, .outputs = 768, .cores = 80, .groups = 960, .pull = true },
-        .{ .r = 128, .outputs = 768, .cores = 0, .groups = 640 * 12, .pull = false },
+        .{ .r = 1, .outputs = 768, .parts = 4, .cores = 80, .groups = 384, .pull = false },
+        .{ .r = 1, .outputs = 1536, .parts = 2, .cores = 10, .groups = 768, .pull = false },
+        .{ .r = 16, .outputs = 768, .parts = 4, .cores = 80, .groups = 6144, .pull = false },
+        .{ .r = 17, .outputs = 768, .parts = 4, .cores = 80, .groups = 480, .pull = true },
+        .{ .r = 17, .outputs = 1536, .parts = 2, .cores = 80, .groups = 960, .pull = true },
+        .{ .r = 128, .outputs = 768, .parts = 4, .cores = 0, .groups = 768 * 24, .pull = false },
     }) |c| {
-        const s = experts.spread(.{ .r = c.r, .k = k, .n = n, .experts = 512 }, c.outputs, c.cores);
+        const s = experts.spread(.{ .r = c.r, .k = k, .n = n, .experts = 512 }, c.outputs, c.parts, c.cores);
         try t.expectEqual(c.groups, s.groups);
         try t.expectEqual(c.pull, s.pull);
     }
@@ -215,7 +216,7 @@ fn check(b: *Block, rows: usize, among: u32, look: []const usize) !void {
     }
 }
 
-test "hy41_tp gpu experts: 4 bits at 1, 2, 17 and 128 rows, with experts more than 16 rows picked" {
+test "hy41_tp gpu experts: 4 bits at 1, 2, 17 and 128 rows, with experts more rows picked than a pass takes" {
     try tk.needNax();
     var b = try Block.init(4);
     defer b.host.deinit();
@@ -235,7 +236,7 @@ test "hy41_tp gpu experts: a launch that pulls its items sees no count of the la
     const w = try b.weights(&g);
     const ids = try g.fromSlice(u32, try picks(&b.host, rows, bank), &.{ rows, topk });
     const plan = try experts.plan(&g, ids, rows, bank);
-    for ([_]c_int{ n, k }) |outputs| try t.expect(experts.spread(.{ .r = rows, .k = k, .n = n, .experts = bank }, outputs, l.gpuCores()).pull);
+    for ([_]c_int{ n, k }) |outputs| try t.expect(experts.spread(.{ .r = rows, .k = k, .n = n, .experts = bank }, outputs, experts.partsOf(k + n - outputs), l.gpuCores()).pull);
     // Other inputs each time, so that no slot left out can hold the right numbers from the time before.
     for (0..20) |_| {
         const x = try tk.bf16Array(&g, try b.host.normal(rows * k, 1), &.{ rows, k });
