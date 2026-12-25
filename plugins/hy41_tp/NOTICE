@@ -24,6 +24,13 @@ SOFTWARE.
 
 -------------------------------------------------------------------------------
 
+`src/fast/kernels/hc_*.metal` come from `hc_pre_body.metal` and `hc_onepass.metal` of the hy4f plugin
+(https://github.com/CommunityServe/plugins, Copyright (c) 2026 CommunityServe, MIT License, the terms above), which has them
+from mlx-serve's `glm5_next` (Copyright (c) 2026 David Dalcu, MIT). The design of `hc_row.metal` is oMLX's `hc_pre_fused`
+(https://github.com/jundot/omlx, 0.7.0, by jundot, Copyright oMLX contributors, Apache License 2.0).
+
+-------------------------------------------------------------------------------
+
 `src/drafter.zig` is `vllm/models/hy_v4/nvidia/dfly.py` of vLLM (https://github.com/vllm-project/vllm) at 77e128b7d,
 rewritten in Zig over the target's own attention. Copyright contributors to the vLLM project, Apache License 2.0; the text
 of that license is LICENSE-APACHE-2.0 in the plugin kit this plugin builds against.
