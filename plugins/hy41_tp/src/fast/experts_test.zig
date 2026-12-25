@@ -209,7 +209,7 @@ test "hy41_tp gpu experts: 4 bits at 1, 2, 17 and 128 rows, with experts more ro
     try check(&b, 128, 24, &.{ 64, 127 });
 }
 
-test "hy41_tp gpu experts: 3 to 8 rows take other kernels where each is another request's, no others do" {
+test "hy41_tp gpu experts: 5 to 8 rows take other kernels where each is another request's, no others do" {
     try tk.needNax();
     var b = try Block.init(4);
     defer b.host.deinit();
@@ -220,7 +220,7 @@ test "hy41_tp gpu experts: 3 to 8 rows take other kernels where each is another 
     const ids = try picks(&b.host, 9, bank);
     const wts = try b.host.alloc(f32, 9 * topk);
     @memset(wts, 0.25);
-    for ([_]usize{ 2, 3, 8, 9 }, [_]bool{ true, false, false, true }) |rows, same| {
+    for ([_]usize{ 4, 5, 8, 9 }, [_]bool{ true, false, false, true }) |rows, same| {
         const together = try some(&g, &w, h, ids, wts, 0, rows, false);
         try t.expectEqual(same, std.mem.eql(u16, together, try some(&g, &w, h, ids, wts, 0, rows, true)));
     }
