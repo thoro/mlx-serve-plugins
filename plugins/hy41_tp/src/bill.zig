@@ -5,6 +5,9 @@ const kit = @import("mlx_serve");
 const abi = kit.abi.plugin;
 const config = @import("../config.zig");
 const Config = config.Config;
+const max_rows = @import("fast/attn.zig").max_rows;
+/// The rows of a prompt's rest that the host joins to its last pass, and one.
+const rest = kit.bases.run.TAIL_MERGE_MAX;
 const TensorCut = kit.weights.shard.TensorCut;
 
 pub fn bill(p: *const abi.Parsed, _: *const abi.Shape, out: *abi.Bill) callconv(.c) void {
@@ -22,14 +25,24 @@ pub fn cached(c: *const Config, tokens: u64, ring: u64) u64 {
     return sum;
 }
 
-/// The most one pass over `rows` rows allocates beside the caches with `seq` tokens cached. MLX runs ahead of its frees, so several steps'
-/// F32 arrays are alive at once. Counted: three score matrices of the widest layer and three of its indexer's, what a layer reads of each
-/// cached token three times, and each number a row has in the layer's widest arrays four times.
-pub fn passBytes(c: *const Config, seq: u64, rows: u64) u64 {
+/// The most one pass over `rows` rows allocates beside the caches with `seq` tokens cached, by the kernels (`fused`) or by plain MLX calls.
+pub fn passBytes(c: *const Config, seq: u64, rows: u64, fused: bool) u64 {
+    const latent: u64 = c.kv_lora_rank + c.qk_rope_head_dim;
     const f32s = 4;
+    if (fused) {
+        // The GPU has two layers of a prompt while the third is built. Counted in each: the indexer's F32 score of every group of four tokens,
+        // a copy of its cache, and a row's widest arrays, BF16 but for the streams: the queries before and behind kv_b, what attention reads
+        // and gives, both products of the experts, the streams before both halves.
+        const queries: u64 = c.swa_num_attention_heads * (c.swa_qk_nope_head_dim + c.swa_qk_rope_head_dim + latent);
+        const given: u64 = c.swa_num_attention_heads * (c.kv_lora_rank + c.swa_v_head_dim);
+        const experts: u64 = c.num_experts_per_tok * (c.moe_intermediate_size + c.routed_expert_hidden_size);
+        const row = 2 * (queries + given + experts) + 2 * f32s * c.hc_mult * c.hidden_size;
+        return 3 * (rows * (seq + row) + seq * 2 * (latent + c.index_head_dim));
+    }
+    // MLX runs ahead of its frees, so several steps' F32 arrays are alive at once. Counted: three score matrices of the widest layer and three
+    // of its indexer's, what a layer reads of each cached token three times, and each number a row has in the widest arrays four times.
     const indexed = seq * (3 * f32s * (c.num_attention_heads + c.index_n_heads / c.compressed_indexer_compress_ratio) + 16);
     const window = @min(seq, rows + c.sliding_window) * 3 * f32s * c.swa_num_attention_heads;
-    const latent: u64 = c.kv_lora_rank + c.qk_rope_head_dim;
     const experts: u64 = c.num_experts_per_tok * (4 * c.moe_intermediate_size + c.routed_expert_hidden_size);
     const vectors = c.engram_layer_ids.len * (c.engram_max_ngram_size - 1) * c.engram_n_embed_per_ngram;
     const row = c.hc_mult * c.hidden_size + experts + c.swa_num_attention_heads * latent + vectors;
@@ -39,19 +52,30 @@ pub fn passBytes(c: *const Config, seq: u64, rows: u64) u64 {
 /// The bill of the whole model: a rank of a pair needs less, and the host does not say which of them asks.
 fn promptBytes(p: *const abi.Parsed, seq: u64, chunk: u32, _: u8, _: u64) callconv(.c) u64 {
     const c = config.of(p);
-    const rows = @min(seq, chunk);
-    return (cached(c, seq, p.cache.sliding_ring + rows) + passBytes(c, seq, rows) + kit.bill.prefill.PREFILL_RUNTIME_FLOOR_BYTES) * 5 / 4;
+    const rows = @min(seq, chunk + rest);
+    return withMargin(cached(c, seq, p.cache.sliding_ring + rows) + passBytes(c, seq, rows, kit.mlx_device.naxAvailable()));
 }
 
-/// The launch's chunk or the engine's, halved until a pass of it fits `room`.
+fn withMargin(bytes: u64) u64 {
+    return (bytes + kit.bill.prefill.PREFILL_RUNTIME_FLOOR_BYTES) * 5 / 4;
+}
+
 pub fn widestPass(p: *const abi.Parsed, room: u64, context: u64, explicit: u32, ladder: u32) callconv(.c) u32 {
-    var rows = if (explicit != 0) explicit else ladder;
-    while (rows > 64 and promptBytes(p, context, rows, 0, 0) > room) rows /= 2;
+    return widest(config.of(p), room, context, explicit, ladder, kit.mlx_device.naxAvailable());
+}
+
+/// The launch's chunk, or the engine's halved until a pass of it fits `room`; no kernel takes more rows than the limit here. The caches do
+/// not count: `room` is a share for what a pass allocates and frees again.
+fn widest(c: *const Config, room: u64, context: u64, explicit: u32, ladder: u32, fused: bool) u32 {
+    const most = max_rows - rest;
+    if (explicit != 0) return @min(explicit, most);
+    var rows: u32 = @min(ladder, most);
+    while (rows > 64 and withMargin(passBytes(c, context, @min(context, rows + rest), fused)) > room) rows /= 2;
     return rows;
 }
 
-pub fn passRows(_: *const abi.Parsed, _: u64, widest: u32) callconv(.c) u32 {
-    return widest;
+pub fn passRows(_: *const abi.Parsed, _: u64, pinned: u32) callconv(.c) u32 {
+    return pinned;
 }
 
 /// The bytes rank `rank` of a pair holds of the pack in `dir`, from the files' headers: a whole tensor counts with the part it cuts, one
@@ -108,7 +132,7 @@ fn text(meta: std.json.Value, key: []const u8) ?[]const u8 {
 const testing = std.testing;
 const fixture = @import("fixture.zig");
 
-test "hy41_tp: the bill counts the rows each layer caches, and a pass narrows until its bytes fit" {
+test "hy41_tp: the bill counts the rows each layer caches" {
     const mem: kit.sdk.fixture.MemDir = .{ .files = &.{} };
     var p: abi.Parsed = .{};
     try testing.expect(config.parse(&mem.packDir(), .of(fixture.config_json), .{}, null, true, &p).isOk());
@@ -117,9 +141,26 @@ test "hy41_tp: the bill counts the rows each layer caches, and a pass narrows un
     bill(&p, &.{}, &b);
     try testing.expectEqual(2 * 3 * (64 + 8 + 16), b.kv_per_token);
     try testing.expectEqual(2 * (3 * (64 + 8 + 3) + 2 * 16) * (24 + 2048), b.fixed_slot_bytes);
-    const need = b.prefill_bytes.?(&p, 1 << 20, 1024, 0, 0);
-    try testing.expectEqual(1024, widestPass(&p, need, 1 << 20, 0, 1024));
-    try testing.expectEqual(512, widestPass(&p, need - 1, 1 << 20, 0, 1024));
-    try testing.expectEqual(1024, widestPass(&p, need, 1 << 20, 4096, 512));
-    try testing.expectEqual(64, widestPass(&p, 0, 1 << 20, 0, 1024));
+}
+
+test "hy41_tp: a long context narrows a pass, but no chunk that the launch names" {
+    const mem: kit.sdk.fixture.MemDir = .{ .files = &.{} };
+    var p: abi.Parsed = .{};
+    try testing.expect(config.parse(&mem.packDir(), .of(fixture.wide_json), .{}, null, true, &p).isOk());
+    defer config.freeParsed(&p);
+    const c = config.of(&p);
+    // A quarter of what the release's weights leave on a machine with 256 GB.
+    const room = 30_000_000_000;
+    const million = 1 << 20;
+    for ([_]struct { u64, u32 }{ .{ million / 8, 8192 }, .{ million / 4, 8192 }, .{ million, 2048 } }) |x| {
+        errdefer std.debug.print("{d} tokens: {d} rows\n", .{ x[0], widest(c, room, x[0], 0, 16384, true) });
+        try testing.expectEqual(x[1], widest(c, room, x[0], 0, 16384, true));
+    }
+    // Two users with a context that long fit beside the pass: this pack has two of the release's twelve indexed layers.
+    try testing.expect(2 * 6 * cached(c, million, 0) + withMargin(passBytes(c, million, 2048 + rest, true)) < 4 * room);
+
+    try testing.expectEqual(4096, widest(c, 0, million, 4096, 512, true));
+    try testing.expectEqual(8192, widest(c, 0, million, 16384, 512, true));
+    try testing.expectEqual(64, widest(c, room, million, 0, 8192, false));
+    try testing.expectEqual(64, widest(c, 0, million, 0, 8192, true));
 }

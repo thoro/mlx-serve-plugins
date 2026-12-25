@@ -141,6 +141,8 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
 fn unload(mp: *anyopaque) callconv(.c) void {
     const m: *Model = @ptrCast(@alignCast(mp));
     if (m.rounds) |*r| r.deinit();
+    // The kit's products keep each matrix's scales alive, and a copy of them.
+    kit.blocks.qmm.lane_qmm.release(@intFromPtr(m));
     m.weights.deinit();
     m.arena.deinit();
     m.base.shared.deinit();

@@ -35,7 +35,7 @@ pub const config_json =
 ++ draft_json;
 
 /// Three layers of the release's widths, with fewer experts and words: the kernels take no others.
-const wide_json =
+pub const wide_json =
     \\{"model_type":"hy_v4_flash","image_token_id":249,"video_token_id":245,"text_config":{"vocab_size":256,"hidden_size":3072,
     \\ "num_hidden_layers":3,"intermediate_size":1536,"max_position_embeddings":4096,"rms_norm_eps":1e-5,"hidden_act":"silu","eos_token_id":247,
     \\ "num_attention_heads":32,"swa_num_attention_heads":64,"q_lora_rank":1024,"kv_lora_rank":512,"qk_nope_head_dim":192,"qk_rope_head_dim":64,

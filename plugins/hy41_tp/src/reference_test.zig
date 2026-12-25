@@ -548,6 +548,20 @@ test "hy41_tp: the kernels together give what the plain path does, for prompts, 
     }
 }
 
+/// The most memory that a pass over `ids` takes beside what is there before it.
+fn taken(b: *Bench, cache: *driver.Cache, ids: A) !u64 {
+    var before: usize = undefined;
+    var most: usize = undefined;
+    try mlx.check(mlx.mlx_get_active_memory(&before));
+    try mlx.check(mlx.mlx_reset_peak_memory());
+    const logits = try b.t.forward(cache, ids, .{ .hidden = false });
+    defer _ = mlx.mlx_array_free(logits);
+    try ops.eval(logits);
+    try mlx.check(mlx.mlx_get_peak_memory(&most));
+    cache.kv.evalState();
+    return most - before;
+}
+
 test "hy41_tp: the prompt bill holds what a pass allocates, and less than three times that" {
     var b: Bench = undefined;
     try b.open(.{}, null, null);
@@ -556,20 +570,32 @@ test "hy41_tp: the prompt bill holds what a pass allocates, and less than three 
     defer cache.deinit();
     const ids = try b.g.zeros(&.{ 1, 512 }, .int32);
     for (0..2) |i| {
-        var before: usize = undefined;
-        var most: usize = undefined;
-        try mlx.check(mlx.mlx_get_active_memory(&before));
-        try mlx.check(mlx.mlx_reset_peak_memory());
-        const logits = try b.t.forward(&cache, ids, .{ .hidden = false });
-        defer _ = mlx.mlx_array_free(logits);
-        try ops.eval(logits);
-        try mlx.check(mlx.mlx_get_peak_memory(&most));
-        cache.kv.evalState();
+        const got = try taken(&b, &cache, ids);
         const c = config.of(&b.t.parsed);
         const seq = 512 * (i + 1);
         // The tiny pack's streams are F32, so its caches are too: twice the bytes the bill counts.
-        const billed = bill.passBytes(c, seq, 512) + 2 * bill.cached(c, seq, seq);
-        errdefer std.debug.print("pass {d}: {d} bytes allocated, {d} billed\n", .{ i, most - before, billed });
-        try testing.expect(most - before <= billed and billed < 3 * (most - before));
+        const billed = bill.passBytes(c, seq, 512, false) + 2 * bill.cached(c, seq, seq);
+        errdefer std.debug.print("pass {d}: {d} bytes allocated, {d} billed\n", .{ i, got, billed });
+        try testing.expect(got <= billed and billed < 3 * got);
+    }
+}
+
+test "hy41_tp gpu: the prompt bill holds what the kernels allocate" {
+    try @import("fast/testkit.zig").needNax();
+    var b: Bench = undefined;
+    try b.openOn(mlx.gpuStream(), .{ .bits = 4, .released = true, .wide = true }, null, null);
+    defer b.close();
+    const ids = try b.g.zeros(&.{ 1, 2048 }, .int32);
+    // What the first pass of a load makes and keeps is not a pass's.
+    for (0..2) |i| {
+        var cache = try newCache();
+        defer cache.deinit();
+        for (1..3) |n| {
+            const got = try taken(&b, &cache, ids);
+            const c = config.of(&b.t.parsed);
+            const billed = bill.passBytes(c, 2048 * n, 2048, true) + bill.cached(c, 2048 * n, 2048 + 512);
+            errdefer std.debug.print("{d} tokens: {d} bytes allocated, {d} billed\n", .{ 2048 * n, got, billed });
+            if (i > 0) try testing.expect(got <= billed);
+        }
     }
 }
