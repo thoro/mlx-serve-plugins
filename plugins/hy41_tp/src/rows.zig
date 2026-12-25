@@ -177,6 +177,28 @@ pub fn landed(g: *Graph, x: A, own: A, first: A) !A {
     return tied(g, &.{ own, x }, &.{first});
 }
 
+/// `x`, the ranks' sum, on its way from now on. The GPU waits for it only where the first launch that reads the result begins, so what is handed
+/// over before that runs in the meantime: a CPU queue of its own takes it from the link's, on which later sums may already wait. From
+/// `dsv41_tp`'s `halfHop`.
+pub fn hop(g: *Graph, x: A) !A {
+    try kit.mlx_ops.asyncMany(&.{x});
+    if (relay == null) {
+        const cpu = mlx.mlx_device_new_type(.cpu, 0);
+        defer _ = mlx.mlx_device_free(cpu);
+        const s = mlx.mlx_stream_new_device(cpu);
+        if (s.ctx == null) return error.NoStream;
+        relay = s;
+    }
+    const dt = kit.mlx_ops.dtype(x);
+    std.debug.assert(dt == .bfloat16 or dt == .float32);
+    var bits = Graph.init(g.a, relay.?);
+    defer bits.deinit();
+    return g.call(mlx.mlx_view, .{ try bits.call(mlx.mlx_view, .{ x, @as(kit.mlx_ops.Dtype, if (dt == .bfloat16) .uint16 else .uint32) }), dt });
+}
+
+/// Made at the first use of a thread, for as long as it runs.
+threadlocal var relay: ?mlx.mlx_stream = null;
+
 /// The last of `xs`, computed once `first` are. MLX runs this on the stream of the first of `xs`.
 fn tied(g: *Graph, xs: []const A, first: []const A) !A {
     const all = mlx.mlx_vector_array_new_data(xs.ptr, xs.len);

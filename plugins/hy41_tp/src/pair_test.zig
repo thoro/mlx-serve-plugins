@@ -27,6 +27,8 @@ pub const Pair = struct {
     joined: ?A = null,
     sums: usize = 0,
     gathers: usize = 0,
+    /// The rows of each sum, in the order the ranks meet in.
+    widths: [6 * fixture.layers]c_int = undefined,
     /// The parts the ids are read in; without any, 16 users read them, and two go on from a kept prompt.
     parts: ?[]const c_int = null,
     forwards: usize = 0,
@@ -67,6 +69,7 @@ pub const Pair = struct {
     fn join(p: *Pair, x: A, gathers: bool) !A {
         try ops.eval(x);
         if (p.at == 0) {
+            if (!gathers and p.sums < p.widths.len) p.widths[p.sums] = ops.shape(x)[0];
             (if (gathers) &p.gathers else &p.sums).* += 1;
             p.part = .{ .x = x, .gathers = gathers };
             p.yield();
@@ -152,6 +155,105 @@ test "hy41_tp: two ranks give the reference's streams and logits, with two sums 
     try p.expectNear(&.{98});
     try p.expectNear(&.{ 37, 53, 1, 1, 1, 1, 1, 1, 1, 1 });
     try p.expectNear(null);
+}
+
+/// The reference's ids `at` to `at + n` into `cache`, as a server reads a prompt's part: the last row's logits.
+fn readPart(b: *Bench, g: *ops.Graph, cache: *kit.bases.trunk.Cache, at: c_int, n: c_int) !A {
+    const ids = try g.sliceAxis(b.ref.get("ids").?, 0, at, at + n);
+    cache.slot = .{ .kv = &cache.kv, .ssm = cache.entries };
+    var out: abi.ForwardOut = .{};
+    try testing.expect(reference.Host.served.forward(b.t.model, &.{
+        .mode = if (n == 1) .decode else .prefill,
+        .rows = @intCast(n),
+        .tokens = .{},
+        .ids = .{ .ctx = ids.ctx },
+        .slots = .of(&.{0}),
+        .positions = .of(&.{@intCast(at)}),
+        .caches = .of(&.{cache.slot.handle()}),
+        .cache_ops = reference.Host.real,
+    }, &out).isOk());
+    const logits = try g.adopt(.{ .ctx = out.logits.ctx });
+    try ops.eval(logits);
+    return logits;
+}
+
+/// From a kept start of `from` tokens a pass in two halves, cut behind `cut` rows, says to the last bit what two passes say, and so do the
+/// steps behind it, which read what it cached.
+fn Halved(comptime from: c_int, comptime n: c_int, comptime cut: c_int) type {
+    return struct {
+        fn job(b: *Bench) !void {
+            var g = b.g.scope();
+            defer g.deinit();
+            var caches = [_]kit.bases.trunk.Cache{ try reference.newCache(), try reference.newCache() };
+            defer for (&caches) |*c| c.deinit();
+            // The driver's forward tells the host's cache calls.
+            _ = try b.numbers();
+            if (from > 0) for (&caches) |*c| {
+                _ = try readPart(b, &g, c, 0, from);
+            };
+            _ = try readPart(b, &g, &caches[0], from, cut);
+            var want = try readPart(b, &g, &caches[0], from + cut, n - cut);
+            var got = try readPart(b, &g, &caches[1], from, n);
+            var at: c_int = from + n;
+            while (true) : (at += 1) {
+                const size = mlx.mlx_array_size(want);
+                try testing.expectEqualSlices(f32, mlx.mlx_array_data_float32(want).?[0..size], mlx.mlx_array_data_float32(got).?[0..size]);
+                if (at == from + n + 6) return;
+                want = try readPart(b, &g, &caches[0], at, 1);
+                got = try readPart(b, &g, &caches[1], at, 1);
+            }
+        }
+
+        /// The halved pass alone.
+        fn alone(b: *Bench) !void {
+            var g = b.g.scope();
+            defer g.deinit();
+            var cache = try reference.newCache();
+            defer cache.deinit();
+            _ = try b.numbers();
+            _ = try b.prompt(&g, &cache, n);
+        }
+    };
+}
+
+test "hy41_tp: a pair's prompt pass in two halves says what two passes say" {
+    var p: Pair = .{};
+    try p.open(.{ .bits = 4, .drafts = true }, null);
+    defer p.close();
+    // Not within a rank's job, which the other's interrupts.
+    const own = trunk.halves_from;
+    defer trunk.halves_from = own;
+    trunk.halves_from = 64;
+    // From the start, behind whole token groups, and with a group open; past the window's 24 rows each time.
+    inline for (.{ .{ 0, 90, 48 }, .{ 20, 64, 32 }, .{ 23, 66, 33 } }) |x| {
+        p.job = &Halved(x[0], x[1], x[2]).job;
+        try p.both();
+        // The start is whole, and so are both passes and the six steps behind either.
+        const wholes = 1 + 2 * @as(usize, @intFromBool(x[0] > 0)) + 2 + 2 * 6;
+        try testing.expectEqual(2 * fixture.layers * wholes + 4 * fixture.layers - 2, p.sums);
+    }
+}
+
+test "hy41_tp: while one half's sum is on the link the GPU has the other half's work, and a narrow pass stays whole" {
+    var p: Pair = .{};
+    try p.open(.{ .bits = 4 }, null);
+    defer p.close();
+    p.job = &Halved(0, 90, 0).alone;
+    try p.both();
+    try testing.expectEqual(2 * 2 * fixture.layers, p.sums);
+    const own = trunk.halves_from;
+    defer trunk.halves_from = own;
+    trunk.halves_from = 64;
+    try p.both();
+    // The first half has nothing to sum in the last layer.
+    const a, const b = .{ 48, 42 };
+    var want: std.ArrayList(c_int) = .empty;
+    defer want.deinit(testing.allocator);
+    try want.appendSlice(testing.allocator, &.{ a, a, b });
+    for (1..fixture.layers - 1) |_| try want.appendSlice(testing.allocator, &.{ a, b, a, b });
+    // The last layer: the second half's rest of the one before, then its last row alone.
+    try want.appendSlice(testing.allocator, &.{ b, 1, 1 });
+    try testing.expectEqualSlices(c_int, want.items, p.widths[2 * fixture.layers .. p.sums]);
 }
 
 /// A link to a rank like this one that, as a server's, only adds its exchange to the graph.
