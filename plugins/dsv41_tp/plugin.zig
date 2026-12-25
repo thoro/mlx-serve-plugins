@@ -484,6 +484,7 @@ fn draftWidth(m: *const Model, slots: usize) usize {
 /// The host can mix copies, stage drafts and plain tokens in one verify. Compact just the stage
 /// inputs, then put every block back in host order for the single trunk pass.
 fn openRounds(m: *Model, fs: []const abi.Forward, rounds: []Round, results: []A, greedy_mask: ?A) !void {
+    var all: [round.max_slots]*dsv41.State = undefined;
     var states: [round.max_slots]*dsv41.State = undefined;
     var first: [round.max_slots]u32 = undefined;
     var drafts: [round.max_slots]?*round.Block = undefined;
@@ -492,15 +493,16 @@ fn openRounds(m: *Model, fs: []const abi.Forward, rounds: []Round, results: []A,
     const limit = m.mdl.batch.round_rows;
     const width = draftWidth(m, fs.len);
     var early: usize = 0;
-    for (fs, rounds) |*f, *r| {
+    for (fs, rounds, all[0..fs.len]) |*f, *r, *known| {
         const slot = f.slots.slice()[0];
         const st = m.at(slot, f.positions.slice()[0]).?;
+        known.* = st;
         r.* = .{ .slot = slot, .st = st, .ids = undefined };
         r.ids[0] = f.tokens.slice()[0];
         if (f.draft_ids.len > 0) {
             r.block.n = round.allowed(f.draft_ids.slice(), f.accept_cap, f.stop_ids.slice());
             @memcpy(r.block.ids[0..r.block.n], f.draft_ids.slice()[0..r.block.n]);
-        } else if (f.accept_cap > 0 and st.ds.len == m.mdl.dspark.?.stages.len) {
+        } else if (f.accept_cap > 0) {
             r.drafted = true;
             if (m.ahead.place(slot, st.n, r.ids[0], width)) |i| {
                 ready[i] = &r.block;
@@ -515,6 +517,7 @@ fn openRounds(m: *Model, fs: []const abi.Forward, rounds: []Round, results: []A,
     }
     if (early > 0) try dspark.read(m.ahead.picked, ready[0..m.ahead.n], width);
     m.ahead.clear();
+    try dspark.catchUp(m.mdl, gpa, all[0..fs.len]);
     try dspark.draft(m.mdl, gpa, states[0..count], first[0..count], drafts[0..count], width);
     var blocks: [round.max_slots]batch.Block = undefined;
     var rows = fs.len;
@@ -642,13 +645,12 @@ fn stepRounds(m: *Model, fs: []const abi.Forward, outs: []abi.ForwardOut) !void 
 /// solo request the host copied for: it mostly copies again.
 fn draftAhead(m: *Model, fs: []const abi.Forward, rounds: []const Round, outs: []const abi.ForwardOut) !void {
     if (rounds.len == 1 and !rounds[0].drafted) return;
-    const d = &m.mdl.dspark.?;
     const a = &m.ahead;
     var states: [round.max_slots]*dsv41.State = undefined;
     var first: [round.max_slots]u32 = undefined;
     for (fs, rounds, outs) |*f, *r, *out| {
         const next = out.round.next_token;
-        if (r.st.ds.len != d.stages.len or std.mem.indexOfScalar(u32, f.stop_ids.slice(), next) != null) continue;
+        if (std.mem.indexOfScalar(u32, f.stop_ids.slice(), next) != null) continue;
         states[a.n] = r.st;
         first[a.n] = next;
         a.lanes[a.n] = .{ .slot = r.slot, .pos = r.st.n, .first = next };
@@ -1127,6 +1129,11 @@ test "dsv41_tp drafts: the same on the fused decode kernels, in the release's we
     try draft_test.run(Driven, fixture.v41ReleaseDsparkFiles, 0);
 }
 
+test "dsv41_tp drafts: requests draft after plain batched steps as if their windows had been kept" {
+    try draft_test.pauses(Driven, fixture.v41DsparkFiles);
+    try draft_test.pauses(Driven, fixture.v41ReleaseDsparkFiles);
+}
+
 test "dsv41_tp drafts: both ranks of a pair with Engram tables run the same rounds, whatever drafts they refuse" {
     try pair_test.drafts(Driven, fixture.v41EngramDsparkFiles);
 }
@@ -1392,10 +1399,6 @@ test "dsv41_tp prefix: both pool parities survive wrap, row growth, donor releas
         try testing.expectEqual(held - bill, stateBytes(&m));
         var again: abi.Handle = snap;
         try testing.expect(h.snapshot(&m, 1, &again).isOk() and again == null);
-        // The plain batched fallback drops its DSpark windows. Only the earlier capture can restore them.
-        st.stopDrafting();
-        const tail = tokens ++ [_]u32{0};
-        try testing.expectEqual(Verdict.Code.unsupported, h.begin_prompt(&m, 1, .of(&tail), .{}, tokens.len, true).code);
         releaseSlot(&m, 1);
         try testing.expectEqual(0, stateBytes(&m));
 

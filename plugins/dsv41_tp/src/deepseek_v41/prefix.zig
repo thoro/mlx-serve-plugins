@@ -6,6 +6,7 @@ const kit = @import("mlx_serve");
 const abi = kit.abi.plugin;
 const mlx = kit.mlx;
 const dsv41 = @import("deepseek_v41.zig");
+const dspark = @import("dspark.zig");
 const images = @import("images.zig");
 
 const A = mlx.mlx_array;
@@ -42,7 +43,7 @@ fn pending(sc: *dsv41.Scope, x: A, compact: bool, gathered: *std.ArrayList(A)) !
 }
 
 fn clone(a: std.mem.Allocator, stream: mlx.mlx_stream, st: *const dsv41.State, compact: bool) !dsv41.State {
-    if (st.n == 0 or st.decoder_stale or st.verify != null) return error.UncommittedPrefix;
+    if (st.n == 0 or st.decoder_stale or st.verify != null or st.late.items.len != 0) return error.UncommittedPrefix;
     if (st.hist.items.len != 0 and st.hist.items.len != st.n) return error.PrefixHistoryMismatch;
     const layers = try a.alloc(dsv41.LState, st.layers.len);
     errdefer a.free(layers);
@@ -176,9 +177,6 @@ pub fn Hooks(comptime Model: type) type {
                 return .ok;
             }
             const st = if (pos == 0) m.start(slot) catch |e| return .named(.failed, @errorName(e)) else m.at(slot, pos) orelse return .refuse(.failed, "dsv41_tp: prompt and restored position differ");
-            // A plain batched fallback gives up its stage windows. A later turn may need them.
-            if (m.mdl.dspark) |d| if (st.ds.len != d.stages.len)
-                return .refuse(.unsupported, "dsv41_tp: the slot released its draft windows");
             const c = &st.prefix;
             if (c.restored.len != 0 and !std.mem.eql(u32, c.restored, ids[0..pos]))
                 return .refuse(.failed, "dsv41_tp: restored tokens differ from prompt");
@@ -190,7 +188,10 @@ pub fn Hooks(comptime Model: type) type {
             c.deinit();
             c.* = .{ .prompt = owned, .armed = capture };
             // An exact hit or a decode-end checkpoint already stands at its boundary.
-            if (pos == ids.len - 1) c.finish(mp, m.s, st) catch |e| return .named(.failed, @errorName(e));
+            if (pos == ids.len - 1) {
+                dspark.catchUp(m.mdl, gpa, &.{st}) catch |e| return .named(.failed, @errorName(e));
+                c.finish(mp, m.s, st) catch |e| return .named(.failed, @errorName(e));
+            }
             return .ok;
         }
 
@@ -332,6 +333,9 @@ test "dsv41_tp prefix: partial clones unwind on allocation failure and stale sta
     st.decoder_stale = true;
     try t.expectError(error.UncommittedPrefix, clone(t.allocator, s, &st, false));
     st.decoder_stale = false;
+    try st.keepLate(proj, 0, 3);
+    try t.expectError(error.UncommittedPrefix, clone(t.allocator, s, &st, false));
+    st.dropLate();
     st.n += 1;
     try t.expectError(error.PrefixHistoryMismatch, clone(t.allocator, s, &st, false));
 }

@@ -359,6 +359,36 @@ pub fn drafts(comptime P: type, comptime pack: anytype) !void {
         try testing.expectEqualSlices(u32, o.tokens[1..o.n], best[0..o.accepted]);
         try testing.expectEqual(o.next_token, best[o.accepted]);
     };
+    // Plain steps together, then a round: the drafter's windows are written late, on both ranks alike.
+    const Late = struct {
+        prompt: []const u32,
+        rounds: [2][2]abi.Round = undefined,
+        left: [2][2]u64 = undefined,
+
+        fn run(o: *@This(), r: usize, m: *P.Model) !void {
+            m.ahead.clear();
+            defer m.ahead.clear();
+            const slots = [_]u32{ 1, 2 };
+            var at: [2]u32 = .{ 5, 9 };
+            for (slots, at) |slot, n| _ = mlx.mlx_array_free(try P.forward(m, slot, o.prompt[0..n], 0, .last_row, null));
+            for (0..3) |t| _ = mlx.mlx_array_free(try P.together(m, &slots, o.prompt[20 + 2 * t ..][0..2], .last_row));
+            var fs: [2]abi.Forward = undefined;
+            for (&fs, &at, 0..) |*f, *n, i| {
+                n.* += 3;
+                f.* = .{ .mode = .verify, .rows = 1, .tokens = .of(o.prompt[30 + i ..][0..1]), .slots = .of(slots[i..][0..1]), .positions = .of(at[i..][0..1]), .accept_cap = 3, .settles_round = true };
+            }
+            var outs: [2]abi.ForwardOut = @splat(.{});
+            try testing.expect(P.drafter.step_group.?(m, &fs, &outs, 2).isOk());
+            for (outs, slots, 0..) |out, slot, i| {
+                o.rounds[r][i] = out.round;
+                o.left[r][i] = try digest(m.mdl, m.slots.get(slot).?);
+            }
+        }
+    };
+    var late: Late = .{ .prompt = &p.prompt };
+    try pair.settle(&late);
+    try testing.expectEqualDeep(late.rounds[0], late.rounds[1]);
+    for (late.rounds[0]) |o| try testing.expectEqual(4, o.rows);
 }
 
 /// A CPU pair with identity embeddings and trunk heads. The Markov head strongly prefers
