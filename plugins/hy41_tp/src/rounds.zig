@@ -423,7 +423,6 @@ pub const Rounds = struct {
     /// A round broke off. The ranks refuse its requests from now on; the host ends them.
     fn lost(r: *Rounds, fs: []const abi.Forward, e: anyerror) Verdict {
         r.n_open = 0;
-        r.dropAhead();
         for (fs) |*f| {
             r.forget(f.slots.slice()[0]);
             r.records.getPtr(f.slots.slice()[0]).?.broken = true;

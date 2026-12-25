@@ -339,6 +339,8 @@ fn open(b: *Bench, users: usize) !Run {
     _ = try b.g.adopt(try b.t.forward(&first, try b.g.zeros(&.{ 1, 1 }, .int32), .{}));
     var d = try tinyDrafter(b.arena.allocator(), &b.g, w.cfg, tp);
     d.correction.out.w = try b.g.mul(d.correction.out.w, try b.g.fromSlice(f32, heard[tp.rank * rows ..][0..rows], &.{ @intCast(rows), 1 }));
+    // Rank 1 is less sure of the same drafts: how many rows a round reads must be rank 0's to say.
+    if (tp.rank == 1) d.sure[0] = try b.g.mulScalar(d.sure[0], 0.2);
     try m.draftWith(d);
 
     var mask: [words]bool = @splat(false);
