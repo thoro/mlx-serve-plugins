@@ -82,7 +82,7 @@ test "hy41_tp experts: a call it does not serve is declined by name" {
         try t.expectEqual(.formats, experts.refusal(g.s, &good, try g.astype(h, .float32), ids, wts));
         try t.expectEqual(.formats, experts.refusal(g.s, &good, h, ids, try g.zeros(&.{ 2, topk }, .float32)));
         try t.expectEqual(.rows, experts.refusal(g.s, &good, try g.zeros(&.{ experts.max_rows + 1, hidden }, .bfloat16), ids, wts));
-        const prompt = experts.refusal(g.s, &good, try g.zeros(&.{ 129, hidden }, .bfloat16), try g.zeros(&.{ 129, topk }, .uint32), try g.zeros(&.{ 129, topk }, .float32));
+        const prompt = experts.refusal(g.s, &good, try g.zeros(&.{ 193, hidden }, .bfloat16), try g.zeros(&.{ 193, topk }, .uint32), try g.zeros(&.{ 193, topk }, .float32));
         try t.expect(if (bits == 5 or bits == 6) prompt == .bits else prompt == reason);
     }
 }
@@ -199,7 +199,7 @@ fn check(b: *Block, rows: usize, among: u32, look: []const usize) !void {
     }
 }
 
-test "hy41_tp gpu experts: 4 bits at 1, 2, 17 and 128 rows, with experts more rows picked than a pass takes" {
+test "hy41_tp gpu experts: 4 bits at 1 to 192 rows, with experts more rows picked than a pass takes" {
     try tk.needNax();
     var b = try Block.init(4);
     defer b.host.deinit();
@@ -207,6 +207,8 @@ test "hy41_tp gpu experts: 4 bits at 1, 2, 17 and 128 rows, with experts more ro
     try check(&b, 2, 24, &.{1});
     try check(&b, 17, 16, &.{ 0, 16 });
     try check(&b, 128, 24, &.{ 64, 127 });
+    try check(&b, 129, 24, &.{ 0, 128 });
+    try check(&b, 192, 24, &.{ 127, 128, 191 });
 }
 
 test "hy41_tp gpu experts: 5 to 8 rows take other kernels where each is another request's, no others do" {
@@ -316,7 +318,7 @@ test "hy41_tp gpu experts: a prompt's rows by the kit's sorted gathers, 4 and 8 
     for ([_]u4{ 4, 8 }) |bits| {
         var b = try Block.init(bits);
         defer b.host.deinit();
-        try check(&b, 129, 24, &.{ 0, 128 });
+        try check(&b, 193, 24, &.{ 0, 192 });
         try check(&b, 300, 24, &.{ 1, 299 });
     }
 }

@@ -11,8 +11,8 @@ const nax_header = kit.blocks.qmm.lane_qmm.HEADER;
 
 pub const max_rows = @import("attn.zig").max_rows;
 /// More rows than this are a prompt's: they go through the kit's sorted gathers, whose tiles share a read among more slots of an expert
-/// than a pass here takes.
-pub const decode_rows = 128;
+/// than a pass here takes. The threadgroup's memory has no room for the plan of 256.
+pub const decode_rows = 192;
 /// Up to so many rows go through the kit's vector kernels, which need no plan and fill no tile. They read an expert again for each of its slots:
 /// among 8 rows of one request enough share one for the tiles to win. And they round within the activation: such a row has other last bits
 /// than among more.
@@ -103,7 +103,7 @@ var plan_kernel: l.Kernel = .{
 
 pub fn plan(g: *Graph, ids: Array, rows: c_int, experts: c_int) !Array {
     const out = try l.launch(g, &plan_kernel, &.{ids}, .{ .grid = .{ plan_threads, 1, 1 }, .group = plan_threads }, &.{
-        .{ "E", experts }, .{ "TOPK", topk }, .{ "SPAN", span }, .{ "TPG", plan_threads },
+        .{ "E", experts }, .{ "TOPK", topk }, .{ "SPAN", span }, .{ "TPG", plan_threads }, .{ "ROWS", if (rows > 128) decode_rows else 128 },
     }, 1, .{.{ &.{2 + 2 * rows * topk}, .uint32 }});
     return out[0];
 }
