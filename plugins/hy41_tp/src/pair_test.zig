@@ -26,7 +26,7 @@ const Pair = struct {
     joined: ?A = null,
     sums: usize = 0,
     gathers: usize = 0,
-    /// The parts the ids are read in; without any, 16 users read them.
+    /// The parts the ids are read in; without any, 16 users read them, and two go on from a kept prompt.
     parts: ?[]const c_int = null,
     forwards: usize = 0,
     second: anyerror!void = {},
@@ -100,7 +100,7 @@ const Pair = struct {
 
     fn read(p: *Pair, rank: usize) !void {
         const parts = p.parts orelse {
-            p.forwards = try p.ranks[rank].expectUsers();
+            p.forwards = try p.ranks[rank].expectUsers() + try p.ranks[rank].expectRestored();
             return;
         };
         var cache = try reference.newCache();
@@ -109,7 +109,7 @@ const Pair = struct {
         p.forwards = parts.len;
     }
 
-    /// Both ranks read the reference's ids in `parts`, or as 16 users, each held to its numbers, and say the same to the last bit.
+    /// Both ranks read the reference's ids in `parts`, or as several users, each held to its numbers, and say the same to the last bit.
     fn expectNear(p: *Pair, parts: ?[]const c_int) !void {
         const stack = try testing.allocator.alignedAlloc(u8, .@"16", 16 << 20);
         defer testing.allocator.free(stack);

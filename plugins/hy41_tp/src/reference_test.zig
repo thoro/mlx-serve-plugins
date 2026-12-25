@@ -271,6 +271,43 @@ pub const Bench = struct {
         return 1 + users + groups.len;
     }
 
+    /// A prompt longer than a window's ring is kept while its own cache moves on, then two others go on from it, as requests with a shared
+    /// start do: their logits must be near those of one pass over all of it. The number of forwards it took.
+    pub fn expectRestored(b: *Bench) !usize {
+        var caches: [4]driver.Cache = undefined;
+        for (&caches) |*c| c.* = try newCache();
+        defer for (&caches) |*c| c.deinit();
+        // The second fills a ring, the third makes it drop rows and ends inside a token group.
+        const parts = [_]u32{ 1000, 1111, 500 };
+        const want = try b.together(&b.g, &caches, &.{0}, 2611 + 9);
+        try ops.eval(want);
+        for (parts) |n| {
+            var g = b.g.scope();
+            defer g.deinit();
+            try ops.eval(try b.together(&g, &caches, &.{1}, n));
+        }
+        try testing.expect(caches[1].kv.entries[config.of(&b.t.parsed).firstWindow().?].base > 0);
+        var kept = try caches[1].snapshot();
+        defer kept.deinit();
+        try b.stray(&caches[1], 5);
+        for (caches[2..]) |*c| try c.restore(&kept);
+        const groups = [_]struct { who: []const usize, rows: u32 }{ .{ .who = &.{ 2, 3 }, .rows = 1 }, .{ .who = &.{ 3, 2 }, .rows = 5 }, .{ .who = &.{2}, .rows = 3 } };
+        for (groups) |group| {
+            var g = b.g.scope();
+            defer g.deinit();
+            const n: c_int = @intCast(group.rows);
+            const got = try b.together(&g, &caches, group.who, group.rows);
+            try ops.eval(got);
+            b.seen.update(std.mem.sliceAsBytes(mlx.mlx_array_data_float32(got).?[0..mlx.mlx_array_size(got)]));
+            for (group.who, 0..) |u, i| {
+                const at: c_int = @intCast(caches[u].pos);
+                const k: c_int = @intCast(i);
+                try expectRow(&g, try g.sliceAxis(got, 0, k * n, (k + 1) * n), try g.sliceAxis(want, 0, at - n, at), "logits of cache", u, at - n);
+            }
+        }
+        return 1 + parts.len + 1 + groups.len;
+    }
+
     /// Builds a forward of `n` tokens behind what `cache` holds, and does not compute it.
     fn unread(b: *Bench, cache: *driver.Cache, n: u32) !void {
         var g = b.g.scope();
@@ -328,6 +365,13 @@ test "hy41_tp: up to 16 users of unlike length decode 1 to 8 rows each in one fo
     try b.open(.{}, null, null);
     defer b.close();
     _ = try b.expectUsers();
+}
+
+test "hy41_tp: a kept prompt goes on in other caches past a window's ring, whatever its own cache did since" {
+    var b: Bench = undefined;
+    try b.open(.{}, null, null);
+    defer b.close();
+    _ = try b.expectRestored();
 }
 
 test "hy41_tp: a forward hands each layer over before the host asks for its result" {
