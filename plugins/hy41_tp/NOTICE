@@ -34,4 +34,4 @@ from mlx-serve's `glm5_next` (Copyright (c) 2026 David Dalcu, MIT). The design o
 
 `src/drafter.zig` is `vllm/models/hy_v4/nvidia/dfly.py` of vLLM (https://github.com/vllm-project/vllm) at 77e128b7d,
 rewritten in Zig over the target's own attention. Copyright contributors to the vLLM project, Apache License 2.0; the text
-of that license is LICENSE-APACHE-2.0 in the plugin kit this plugin builds against.
+of that license is LICENSE-APACHE-2.0 in this folder.

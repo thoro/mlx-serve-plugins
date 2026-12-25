@@ -1,17 +1,132 @@
 # hy41_tp
 
-The text model of Tencent's Hy4.1-flash (`model_type` `hy_v4_flash`), on one machine or split over two by tensor
-(`--dist tensor`). Images are not read. **Not run on a Mac yet.**
+Tencent's Hy4.1-flash (`model_type` `hy_v4_flash`) for [mlx-serve](https://github.com/ddalcu/mlx-serve), split by tensor over
+two Macs (`--dist tensor`). Text only. The release's own drafter, DFly2.1, is on by default.
 
-The release's own drafter, DFly2.1, guesses up to 7 tokens a round, for one request or for several together. A group of greedy
-requests whose drafts do not pay goes 32 rounds without the drafter, then tries again. The drafter needs a server that runs draft
-rounds on both ranks (`Caps.tensor_drafts`); built against another, the plugin leaves it in the file and decodes a token at a time.
-`--no-mtp` turns it off.
+## What fits what
+
+| This plugin | Server |
+|---|---|
+| `hy41_tp-0.1.0` | [`mac-20261225`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261225), commit `d264eceb8` |
+
+- **Do not load it into `mac-20261224` or `mac-20261224b`.** The plugins of `pair-20261224` (`dsv41_tp`, `nemochonk_tp`, `glm53_tp`) do not
+  fit `mac-20261225` either. These servers number the plugin's abilities in another order under the same interface version, so a wrong pairing
+  loads without an error and is misread.
+- Take the other pair plugins out of `~/.mlx-serve/plugins` before you start `mac-20261225`, or give it a home folder of its own.
+
+## What it needs
+
+- Two Macs joined over Thunderbolt 5 with RDMA, which needs macOS 26.2 or later. It ran on two M5 Ultra with 256 GB each. No other Mac was tried.
+- Memory: a rank holds 80.8 GB of weights. The peak on each Mac was 87 GB with a prompt of 131,000 tokens and 129.5 GB with one of 1,040,000
+  tokens (an earlier build). Three hours of serving with a context of 1,048,576, 32 requests at once and a prompt cache of 32 GB peaked at 126.8 GB.
+- Disk: the release is 441 GB, both packs together are 162 GB. Each Mac needs only its own pack, 81 GB.
+
+## Make the two packs
+
+The weights are not part of this plugin. You download them from Tencent and are bound by their licence (below). The release's INT4 pack and
+EXL3 packs are refused by name. `tools/cut.py` needs Python 3 with NumPy, `tools/finish.py` only Python 3.
+
+```sh
+hf download tencent/Hy4.1-flash --revision e08355106a4203e212bc512c809912a28d2509ff --local-dir Hy4.1-flash
+python3 tools/cut.py Hy4.1-flash packs --jobs 2 --keep-gb 200
+python3 tools/finish.py Hy4.1-flash packs/rank0
+python3 tools/finish.py Hy4.1-flash packs/rank1
+```
+
+- `cut.py` reads every shard back from the disk and compares it with the original. Start it again after a break: finished shards are skipped.
+  It leaves 20 GB of the disk free (`--free-gb`) and waits when there is less.
+- `--experts 5`, `6` or `8` stores the experts with more bits. Only 4 bits, the default, ran on Macs.
+- Our packs were cut on Linux, with 2 jobs in 8 GB of memory. Nobody has run the two scripts on macOS yet.
+
+Copy `packs/rank0` to the first Mac and `packs/rank1` to the second, under **the same folder name**, here `~/models/Hy4.1-flash-tp2`.
+`shasum -a 256 -c SHA256SUMS` in that folder checks the copy. Do not edit `config.json`: the server pairs only Macs whose copies are the same.
+
+## Install and start
+
+On both Macs, with the server of `mac-20261225`:
+
+```sh
+./mlx-serve plugin install libhy41_tp.dylib
+```
+
+Then set `"enabled": true` in `~/.mlx-serve/plugins.json`. RDMA has to be on (`rdma_ctl enable` in Recovery), and each Thunderbolt port needs
+an IPv4 address. In the commands, replace `IP` with the first Mac's address on that link and `rdma_en3` with the port that `ibv_devinfo` shows; two cables
+are written `rdma_en3+rdma_en4`, in the same order on both Macs.
+
+First Mac (rank 0, the one that answers requests):
+
+```sh
+./mlx-serve --serve --model-dir ~/models --dist tensor --dist-model ~/models/Hy4.1-flash-tp2 \
+  --dist-coordinator IP:7100 --dist-device rdma_en3 --host 127.0.0.1 --port 11234 \
+  --ctx-size 131072 --max-concurrent 32 --prefix-cache-mem 10GB
+```
+
+Second Mac (rank 1), once the first one is listening:
+
+```sh
+./mlx-serve worker --coordinator IP:7100 --device rdma_en3 --model-dir ~/models
+```
+
+The worker ends when the first Mac is not listening; start it again then. Load the model and ask:
+
+```sh
+curl http://127.0.0.1:11234/v1/load-model -H 'Content-Type: application/json' -d "{\"model\": \"$HOME/models/Hy4.1-flash-tp2\"}"
+curl http://127.0.0.1:11234/v1/chat/completions -H 'Content-Type: application/json' \
+  -d '{"model": "Hy4.1-flash-tp2", "messages": [{"role": "user", "content": "What is the capital of Austria?"}]}'
+```
+
+Both logs say `hy41_tp: kernels on; drafter on`. `--no-mtp` on the first Mac turns the drafter off.
+
+## Speed
+
+Two M5 Ultra with 256 GB each, experts at 4 bits, drafter on, greedy, up to 400 tokens a reply, one run each. Tokens a second of all requests together, from
+the first token to the last:
+
+| Requests at once | 2 | 4 | 8 | 16 |
+|---|---|---|---|---|
+| Write a piece of code again with type hints | 405 | 487 | 573 | 624 |
+| Prose | - | 210 | - | - |
+
+- The code task repeats much of its prompt, which suits drafts. Prose gains little from them.
+- A prompt of 58,845 tokens was read in 12.4 s.
+- An earlier build read new prompts of 8,056 / 32,507 / 131,209 / 524,700 / 1,039,904 tokens at 4,730 / 4,802 / 4,552 / 3,286 / 2,205 tokens a second.
+- 15 minutes of mixed requests from up to 40 clients: 666 replies, none failed.
+
+## Limits
+
+- **Text only.** A request with an image is refused with a 400.
+- **Two ranks only.** The converter makes packs for two, and no other number was run.
+- A greedy reply with drafts can differ from one without: where two tokens score almost the same, rounding decides.
+- The packs are rounded (table below), so replies are not those of the original weights word for word.
+
+## Licence
+
+The code is under the MIT licence of this repository; `NOTICE` names the parts that come from others.
+
+**The weights are under the [Tencent Hy License, Version 1.0](https://huggingface.co/tencent/Hy4.1-flash/blob/main/LICENSE).** You download them, and
+you are bound by it, also for the packs you make: they are Derivative Works. `finish.py` puts the licence and a note of the changes into each pack; keep both when you
+pass a pack on. Section 10.2 says:
+
+> Notwithstanding Sections 2 and 3, and except as provided in Section 10.3, if You operate a MaaS business, You must obtain a separate written license to use
+> the Work or any Derivative Works from Licensor (including by email), in either of the following cases:
+>
+> (a) if Your aggregate worldwide gross revenue exceeds US$50 million (or the equivalent in other currencies) in any consecutive 12-month period, whether or not
+> such revenue is derived from the Work or any Derivative Works, before using (or continuing to use) the Work or any Derivative Works; or
+>
+> (b) before using the Work or any Derivative Works in or for any product or service provided by You that has more than 100 million monthly active users in any
+> calendar month.
+
+Section 10.1 says what a MaaS business is, 10.3 exempts purely internal use, and 10.4 names the contact, hy_partners@tencent.com. Read the licence itself; this is no legal advice.
+
+## How it works
+
+The drafter guesses up to 7 tokens a round, for one request or for several together. A group of greedy requests whose drafts do not pay goes 32 rounds
+without the drafter, then tries again.
 
 In a greedy draft round the two ranks exchange each row's likeliest token and its score. A plain step and a sampled round exchange all
 logits of their rows, 242 KB a row from each rank: the server picks the token there and does not say how.
 
-## Weights
+## How the pack stores its tensors
 
 `config.json`, the tokenizer files and the tensor names are the release's. Three things differ in how tensors are stored:
 
@@ -49,9 +164,11 @@ rows are the vocabulary.
 | `src/bill.zig` | memory for the server's admission |
 | `src/fast/` | Metal kernels. A call outside a kernel's shapes takes the plain path |
 | `src/declined.zig` | logs why a call took the plain path |
+| `tools/cut.py`, `tools/finish.py` | make the two packs from the release |
 | `src/fixture.zig` | the packs the tests build: a tiny one, and one of the release's widths |
 
 ## Build and test
 
+Link the plugin kit of the server commit in `MLX_SERVE_REF` at `.kit/kit` in the repository's root (`zig build kit` in a checkout of that commit). Then
 `zig build -Doptimize=ReleaseFast` builds the library, `zig build test` runs the tests that need no MLX, and
-`zig build gpu-test -Dmlx-lib=<dir>` runs all of them against the server's MLX.
+`MLX_ENABLE_INT8_QMM=0 zig build gpu-test -Dmlx-lib=<dir>` runs all of them against the server's MLX; the server sets that variable itself.

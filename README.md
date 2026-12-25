@@ -11,15 +11,22 @@ from a staged plugin kit linked at `.kit/kit`.
 | [dsv41_tp](plugins/dsv41_tp) | model | DeepSeek-V4.1 text and images on two M5 Macs, split by tensor (marked packs only) |
 | [nemochonk_tp](plugins/nemochonk_tp) | model | NemoChonk Nano 95B-A7B and Flash 422B-A24B on two Macs, with the pack's own draft head |
 | [glm53_tp](plugins/glm53_tp) | model | GLM-5.3-Flash FP8 text on two Macs, split by tensor (marked packs only) |
-| [hy41_tp](plugins/hy41_tp) | model | Hy4.1-flash text, whole or on two Macs, split by tensor (not run on a Mac yet) |
+| [hy41_tp](plugins/hy41_tp) | model | Hy4.1-flash text on two Macs, split by tensor, with the release's own drafter |
 
 ## Two Macs
 
-`dsv41_tp`, `nemochonk_tp` and `glm53_tp` need server features that are partly still in open pull requests. The server
+`dsv41_tp`, `nemochonk_tp`, `glm53_tp` and `hy41_tp` need server features that are partly still in open pull requests. The server
 builds in [thoro/mlx-serve](https://github.com/thoro/mlx-serve/releases) named `mac-<date>` have them, and the plugin
 release of the same date holds libraries built with that server's kit. Use both from one date, the same files on both
 Macs: a server whose plugin interface differs refuses the library or reads it wrongly. Each of these
 plugins names the server commit in its own `MLX_SERVE_REF`.
+
+| Server release | Plugin release that fits it |
+|---|---|
+| `mac-20261225` | `hy41_tp-0.1.0` |
+| `mac-20261224`, `mac-20261224b` | `pair-20261224` |
+
+No other pairing of these works. The server does not refuse a wrong one: it loads the library and misreads what it can do.
 
 ## The other plugins
 
