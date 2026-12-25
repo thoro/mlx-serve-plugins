@@ -67,12 +67,7 @@ pub const Host = struct {
             s.* = bf16(spread * 3.46 / levels * (0.5 + r.float(f32)));
             b.* = bf16(-s.* * levels * (0.45 + 0.1 * r.float(f32)));
         }
-        @memset(m.words, 0);
-        for (m.codes, 0..) |c, i| {
-            const at = i * bits;
-            m.words[at / 32] |= @truncate(@as(u64, c) << @intCast(at % 32));
-            if (at % 32 + bits > 32) m.words[at / 32 + 1] |= @as(u32, c) >> @intCast(32 - at % 32);
-        }
+        m.pack();
         return m;
     }
 };
@@ -85,6 +80,16 @@ pub const Matrix = struct {
     scales: []f32,
     biases: []f32,
     words: []u32,
+
+    /// Writes the codes into the words.
+    pub fn pack(m: *const Matrix) void {
+        @memset(m.words, 0);
+        for (m.codes, 0..) |c, i| {
+            const j = i * m.bits;
+            m.words[j / 32] |= @truncate(@as(u64, c) << @intCast(j % 32));
+            if (j % 32 + m.bits > 32) m.words[j / 32 + 1] |= @as(u32, c) >> @intCast(32 - j % 32);
+        }
+    }
 
     pub fn at(m: *const Matrix, i: usize, j: usize) f64 {
         const g = (i * m.k + j) / 64;
