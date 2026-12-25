@@ -526,7 +526,7 @@ fn forgetDeclined() void {
     inline for (comptime std.enums.values(declined.Kernel)) |k| declined.seen(k).* = .{};
 }
 
-test "hy41_tp: the kernels together give what the plain path does, for prompts, single rows, a draft's rows and several users" {
+test "hy41_tp gpu forward: the kernels together give what the plain path does, for prompts, single rows, a draft's rows and several users" {
     try @import("fast/testkit.zig").needNax();
     var b: Bench = undefined;
     try b.openOn(mlx.gpuStream(), .{ .bits = 4, .released = true, .wide = true }, null, null);
@@ -608,7 +608,7 @@ test "hy41_tp: the prompt bill holds what a pass allocates, and less than three 
     }
 }
 
-test "hy41_tp gpu: the prompt bill holds what the kernels allocate" {
+test "hy41_tp gpu forward: the prompt bill holds what the kernels allocate" {
     try @import("fast/testkit.zig").needNax();
     var b: Bench = undefined;
     try b.openOn(mlx.gpuStream(), .{ .bits = 4, .released = true, .wide = true }, null, null);
@@ -672,7 +672,7 @@ test "hy41_tp: a step writes every layer's cache in place, whatever its place in
     try expectInPlace(&b, &cache, true);
 }
 
-test "hy41_tp gpu: with 256K tokens cached a step writes every cache in place, also while the step before still runs" {
+test "hy41_tp gpu forward: with 256K tokens cached a step writes every cache in place, also while the step before still runs" {
     try @import("fast/testkit.zig").needNax();
     var b: Bench = undefined;
     try b.openOn(mlx.gpuStream(), .{ .bits = 4, .released = true, .wide = true }, null, null);
