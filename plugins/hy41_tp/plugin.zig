@@ -11,6 +11,7 @@ const drafter = @import("src/drafter.zig");
 const rounds = @import("src/rounds.zig");
 const weights = @import("src/weights.zig");
 const launch = @import("src/fast/launch.zig");
+const decode_rows = @import("src/fast/attn.zig").decode_rows;
 pub const config = @import("config.zig");
 
 /// Shown at install and in Settings.
@@ -48,11 +49,16 @@ const passes: abi.PassHooks = blk: {
 
 const gpa = std.heap.c_allocator;
 
+/// More than one layer's launches bind, in MLX's unit of 2^20 numbers. By its own limit MLX ends a command buffer behind each launch that
+/// binds a whole bank of experts; by this one only the forward does, which hands over every layer.
+pub const buffer_mb = 1024;
+
 pub const Model = struct {
     base: run.Model(trunk.Trunk),
     weights: kit.mlx_ops.Graph,
     arena: std.heap.ArenaAllocator,
     rounds: ?rounds.Rounds = null,
+    split: kit.host.BufferSplit = .{},
 
     /// From here on the model drafts with `d`.
     pub fn draftWith(m: *Model, d: drafter.Drafter) !void {
@@ -124,6 +130,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
         .arena = .init(gpa),
     };
     errdefer unload(m);
+    m.split = .of(ctx.host, buffer_mb);
     m.base.tp = try .fromLoadCtx(ctx);
     if (m.base.tp.active() and !supportsTensor(ctx.parsed, m.base.tp.world_size)) return error.DistShardUneven;
     var pack = try kit.weights.load.loadWeightsOpt(std.Io.Threaded.global_single_threaded.io(), gpa, ctx.model_dir.slice(), .{ .shard_experts = true, .nocache = true });
@@ -140,6 +147,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
 
 fn unload(mp: *anyopaque) callconv(.c) void {
     const m: *Model = @ptrCast(@alignCast(mp));
+    m.split.follow(false);
     if (m.rounds) |*r| r.deinit();
     // The kit's products keep each matrix's scales alive, and a copy of them.
     kit.blocks.qmm.lane_qmm.release(@intFromPtr(m));
@@ -151,6 +159,8 @@ fn unload(mp: *anyopaque) callconv(.c) void {
 
 fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
     const m: *Model = @ptrCast(@alignCast(mp));
+    // Not for a prompt: a command buffer keeps the memory of all its launches until it is over.
+    m.split.follow(f.rows * @max(f.slots.len, 1) <= decode_rows);
     const v = run.tableForward(trunk.Trunk, &m.base, f, out);
     if (m.rounds) |*r| r.remember(f, v.isOk()) catch |e| return .named(.failed, @errorName(e));
     return v;

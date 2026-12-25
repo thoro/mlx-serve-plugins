@@ -414,6 +414,39 @@ test "hy41_tp: a forward hands each layer over before the host asks for its resu
     }
 }
 
+test "hy41_tp: MLX's limit for a command buffer is lifted for steps, not for prompts, and put back by the unload" {
+    const Limits = struct {
+        var mb: i32 = undefined;
+        fn move(_: ?*anyopaque, _: i32, to: i32, ops_before: *i32, mb_before: *i32) callconv(.c) abi.Verdict {
+            ops_before.* = 50;
+            mb_before.* = mb;
+            if (to > 0) mb = to;
+            return .ok;
+        }
+    };
+    Limits.mb = 50;
+    kit.host.BufferSplit.resetForTest();
+    defer kit.host.BufferSplit.resetForTest();
+    var gpu: kit.abi.host.HostGpu = undefined;
+    gpu.ctx = null;
+    gpu.command_buffer_limits = &Limits.move;
+    {
+        var b: Bench = undefined;
+        try b.open(.{}, null, null);
+        defer b.close();
+        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
+        m.split = .{ .gpu = &gpu, .target_mb = plugin.buffer_mb };
+        var cache = try newCache();
+        defer cache.deinit();
+        for ([_]c_int{ 200, 1, 8, 129, 1 }) |n| {
+            _ = try b.g.adopt(try b.t.forward(&cache, try b.g.zeros(&.{ 1, n }, .int32), .{ .hidden = false }));
+            errdefer std.debug.print("{d} rows\n", .{n});
+            try testing.expectEqual(@as(i32, if (n > 128) 50 else plugin.buffer_mb), Limits.mb);
+        }
+    }
+    try testing.expectEqual(50, Limits.mb);
+}
+
 test "hy41_tp: rows cut back at any place of a token group leave nothing behind" {
     var b: Bench = undefined;
     try b.open(.{}, null, null);
