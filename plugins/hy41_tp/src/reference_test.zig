@@ -628,31 +628,60 @@ test "hy41_tp gpu: the prompt bill holds what the kernels allocate" {
     }
 }
 
+/// Where the keys and the values of each layer lie. MLX says so once a forward is handed over, before it has run.
+const Places = struct {
+    at: [fixture.layers][2]?[*]const f32 = @splat(@splat(null)),
+
+    fn of(cache: *const driver.Cache, layers: usize) Places {
+        var p: Places = .{};
+        for (p.at[0..layers], cache.kv.entries[0..layers]) |*o, *e| o.* = .{ mlx.mlx_array_data_float32(e.keys), mlx.mlx_array_data_float32(e.values) };
+        return p;
+    }
+};
+
+/// Sixteen single steps behind what `cache` holds, each over before the next is built (`waits`) or handed over while it may still run. A step
+/// that copies a cache whole leaves it at another place. One such step may be chance, but a read that the forward holds is there at every step
+/// of its kind: so each layer must stay at least once for each place in a token group.
+fn expectInPlace(b: *Bench, cache: *driver.Cache, waits: bool) !void {
+    const layers = config.of(&b.t.parsed).num_hidden_layers;
+    var moved: [fixture.layers][2][4]u32 = @splat(@splat(@splat(0)));
+    for (0..16) |n| {
+        var g = b.g.scope();
+        defer g.deinit();
+        const before: Places = .of(cache, layers);
+        const logits = try g.adopt(try b.t.forward(cache, try g.zeros(&.{ 1, 1 }, .int32), .{ .hidden = false }));
+        try ops.asyncMany(&.{logits});
+        for (cache.kv.entries[0..layers]) |*e| try ops.asyncMany(&.{ e.keys, e.values });
+        if (waits or n == 15) try ops.eval(logits);
+        const after: Places = .of(cache, layers);
+        for (moved[0..layers], before.at[0..layers], after.at[0..layers]) |*m, x, y| for (m, x, y) |*k, p, q| {
+            k[n % 4] += @intFromBool(p != q);
+        };
+    }
+    errdefer std.debug.print("copies of each layer's keys and values, of 4 steps at each place in a group: {any}\n", .{moved[0..layers]});
+    for (moved[0..layers]) |m| for (m) |k| for (k) |times| try testing.expect(times < 4);
+}
+
 test "hy41_tp: a step writes every layer's cache in place, whatever its place in the group" {
     var b: Bench = undefined;
     try b.open(.{}, null, null);
     defer b.close();
     var cache = try newCache();
     defer cache.deinit();
-    const first = 41;
-    // One step may find a read still running. A slice that the forward holds is there at every step of its kind.
-    var kept: [fixture.layers][4]bool = @splat(@splat(false));
-    for (0..17) |n| {
-        var g = b.g.scope();
-        defer g.deinit();
-        const at: c_int = if (n == 0) 0 else @intCast(first + n - 1);
-        const end: c_int = @intCast(first + n);
-        var before: [fixture.layers]?[*]const f32 = @splat(null);
-        if (n > 0) for (&before, cache.kv.entries) |*o, *e| {
-            o.* = mlx.mlx_array_data_float32(e.values);
-        };
-        const logits = try b.t.forward(&cache, try g.reshape(try g.sliceAxis(b.ref.get("ids").?, 0, at, end), &.{ 1, end - at }), .{ .hidden = false });
-        defer _ = mlx.mlx_array_free(logits);
-        try ops.eval(logits);
-        cache.kv.evalState();
-        if (n > 0) for (&kept, before, cache.kv.entries) |*k, o, *e| {
-            if (o == mlx.mlx_array_data_float32(e.values)) k[@intCast(@mod(at, 4))] = true;
-        };
-    }
-    for (kept) |k| try testing.expectEqual(@as([4]bool, @splat(true)), k);
+    try b.stray(&cache, 41);
+    try expectInPlace(&b, &cache, true);
+}
+
+test "hy41_tp gpu: with 256K tokens cached a step writes every cache in place, also while the step before still runs" {
+    try @import("fast/testkit.zig").needNax();
+    var b: Bench = undefined;
+    try b.openOn(mlx.gpuStream(), .{ .bits = 4, .released = true, .wide = true }, null, null);
+    defer b.close();
+    var cache = try newCache();
+    defer cache.deinit();
+    // A buffer grows by copying.
+    cache.kv.reserve(262144 + 64);
+    for (0..128) |_| _ = try taken(&b, &cache, try b.g.zeros(&.{ 1, 2048 }, .int32));
+    try expectInPlace(&b, &cache, true);
+    try expectInPlace(&b, &cache, false);
 }
