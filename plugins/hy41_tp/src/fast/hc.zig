@@ -1,4 +1,4 @@
-//! The hyper-connections: all that lies between two sublayers in one launch, for any number of rows. A sublayer's output is not added to the
+//! The hyper-connections: all that lies between two sublayers in one launch or two, for any number of rows. A sublayer's output is not added to the
 //! streams at once: `Streams` holds it beside them, and the next `enter` norms it, adds it, and makes the next sublayer's input.
 //! Everything is F32 but the sublayers' inputs and outputs. `refusal` names what is not served.
 
@@ -10,12 +10,23 @@ const Array = l.Array;
 const Graph = l.Graph;
 
 pub const mult = 4;
-/// Rows of which each gets threadgroups of its own; more share the mixes' weights by eight, in another order of the sums.
-pub const row_limit = 16;
 const most_rows = 128;
 
 /// The threadgroups a row is cut into, and the threads of one.
 pub const Cut = struct { slices: c_int = 24, threads: c_int = 512 };
+
+/// How the threadgroups share a call. Each sums in an order of its own, so a row has the same words within one form, not in two.
+pub const Form = union(enum) {
+    /// One launch, for up to 128 rows.
+    row: Cut,
+    /// Two launches: the mixes of each eight rows in so many slices, which read the mixes' weights once for the eight, then each row's sums.
+    eight: c_int,
+
+    /// A decode step's rows need small slices to keep all cores busy. A prompt's do not, and each slice reads all of its rows' `y`.
+    pub fn of(rows: c_int) Form {
+        return if (rows <= 16) .{ .row = .{} } else .{ .eight = if (rows <= most_rows) 16 else 4 };
+    }
+};
 
 /// The rows' streams and what the last sublayer adds to them: `h[i] + gates[4 + i] * rms_norm(y, norm)`.
 pub const Streams = struct {
@@ -73,42 +84,51 @@ pub fn refusal(s: kit.mlx_ops.Stream, x: Streams, site: *const Site) ?Refusal {
 }
 
 const inputs = [_][*:0]const u8{ "y", "y_norm", "gates_in", "stream_in", "eps" };
-const site_inputs = [_][*:0]const u8{ "fn", "scale", "base", "x_norm" };
-const outputs = [_][*:0]const u8{ "x", "gates", "stream" };
 
-var row_kernel: l.Kernel = .{ .name = "hy41tp_hc_row", .inputs = &(inputs ++ site_inputs ++ .{"counter"}), .outputs = &(outputs ++ .{"parts"}), .body = @embedFile("kernels/hc_row.metal") };
-var tile_kernel: l.Kernel = .{ .name = "hy41tp_hc_tile", .inputs = &(inputs ++ site_inputs), .outputs = &outputs, .body = @embedFile("kernels/hc_tile.metal"), .header = "#include <metal_simdgroup_matrix>\n" };
+var row_kernel: l.Kernel = .{ .name = "hy41tp_hc_row", .inputs = &(inputs ++ .{ "fn", "scale", "base", "x_norm", "counter" }), .outputs = &.{ "x", "gates", "stream", "parts" }, .body = @embedFile("kernels/hc_row.metal") };
+var mix_kernel: l.Kernel = .{ .name = "hy41tp_hc_mix", .inputs = &(inputs ++ .{"fn"}), .outputs = &.{ "stream", "parts" }, .body = @embedFile("kernels/hc_mix.metal"), .header = "#include <metal_simdgroup_matrix>\n" };
+var close_kernel: l.Kernel = .{ .name = "hy41tp_hc_close", .inputs = &.{ "parts", "stream", "eps", "scale", "base", "x_norm" }, .outputs = &.{ "x", "gates" }, .body = @embedFile("kernels/hc_close.metal") };
 var stream_kernel: l.Kernel = .{ .name = "hy41tp_hc_stream", .inputs = &inputs, .outputs = &.{"stream"}, .body = @embedFile("kernels/hc_stream.metal") };
 
-pub fn epsArray(g: *Graph, e: Eps) !Array {
+fn epsArray(g: *Graph, e: Eps) !Array {
     return g.fromSlice(f32, &.{ e.norm, e.hc, e.magnitude }, &.{3});
 }
 
 /// The next sublayer's input, or the head's last hidden rows. Null where `refusal` names a reason.
 pub fn enter(g: *Graph, x: Streams, site: *const Site, eps: Eps) !?Entered {
     if (refusal(g.s, x, site) != null) return null;
-    return try enterBy(g, x, site, eps, if (kit.mlx_ops.shape(x.h)[0] > row_limit) null else .{});
+    return try enterBy(g, x, site, eps, .of(kit.mlx_ops.shape(x.h)[0]));
 }
 
-/// `enter` for a call that `refusal` serves: up to 128 rows with threadgroups of their own, cut `by`, or any number, eight a threadgroup.
-pub fn enterBy(g: *Graph, x: Streams, site: *const Site, eps: Eps, by: ?Cut) !Entered {
+/// `enter` for a call that `refusal` serves, in the form `by`.
+pub fn enterBy(g: *Graph, x: Streams, site: *const Site, eps: Eps, by: Form) !Entered {
     const sh = kit.mlx_ops.shape(x.h);
     const r = sh[0];
     const d = sh[2];
     const mix = kit.mlx_ops.shape(site.mixes)[0];
-    const args = [_]Array{ x.y, x.norm, x.gates, x.h, try epsArray(g, eps), site.mixes, site.scale, site.base, site.norm };
-    const made = [_]l.Out{ .{ &.{ r, d }, .bfloat16 }, .{ &.{ r, 2 * mult }, .float32 }, .{ sh, .float32 } };
-    const cut = by orelse {
-        const out = try l.launch(g, &tile_kernel, &args, .{ .grid = .{ @divTrunc(r + 7, 8) * 256, 1, 1 }, .group = 256 }, &.{ .{ "D", d }, .{ "MIX", mix } }, 3, made);
-        return .{ .x = out[0], .gates = out[1], .h = out[2] };
-    };
-    // The threadgroups of a row count themselves in here, so each launch needs its own.
-    const counter = try g.fromSlice(u32, &@as([most_rows]u32, @splat(0)), &.{most_rows});
-    const at: l.Grid = .{ .grid = .{ cut.slices * cut.threads, l.filled(r, cut.slices, l.gpuCores()), 1 }, .group = cut.threads };
-    const out = try l.launch(g, &row_kernel, &(args ++ .{counter}), at, &.{
-        .{ "D", d }, .{ "MIX", mix }, .{ "NT", cut.slices }, .{ "TPG", cut.threads },
-    }, 4, made ++ .{.{ &.{ r * cut.slices, mix + 1 }, .float32 }});
-    return .{ .x = out[0], .gates = out[1], .h = out[2] };
+    const e = try epsArray(g, eps);
+    const rows: l.Out = .{ &.{ r, d }, .bfloat16 };
+    const gates: l.Out = .{ &.{ r, 2 * mult }, .float32 };
+    switch (by) {
+        .row => |cut| {
+            // The threadgroups of a row count themselves in here, so each launch needs its own.
+            const counter = try g.fromSlice(u32, &@as([most_rows]u32, @splat(0)), &.{most_rows});
+            const at: l.Grid = .{ .grid = .{ cut.slices * cut.threads, l.filled(r, cut.slices, l.gpuCores()), 1 }, .group = cut.threads };
+            const out = try l.launch(g, &row_kernel, &.{ x.y, x.norm, x.gates, x.h, e, site.mixes, site.scale, site.base, site.norm, counter }, at, &.{
+                .{ "D", d }, .{ "MIX", mix }, .{ "NT", cut.slices }, .{ "TPG", cut.threads },
+            }, 4, .{ rows, gates, .{ sh, .float32 }, .{ &.{ r * cut.slices, mix + 1 }, .float32 } });
+            return .{ .x = out[0], .gates = out[1], .h = out[2] };
+        },
+        .eight => |slices| {
+            const eights = @divTrunc(r + 7, 8);
+            const ints = [_]l.Int{ .{ "D", d }, .{ "MIX", mix }, .{ "NT", slices } };
+            const mixed = try l.launch(g, &mix_kernel, &.{ x.y, x.norm, x.gates, x.h, e, site.mixes }, .{ .grid = .{ slices * 256, l.filled(eights, slices, l.gpuCores()), 1 }, .group = 256 }, &ints, 2, .{
+                .{ sh, .float32 }, .{ &.{ eights * slices, 72 }, .float32 },
+            });
+            const out = try l.launch(g, &close_kernel, &.{ mixed[1], mixed[0], e, site.scale, site.base, site.norm }, .{ .grid = .{ l.filled(r, 1, l.gpuCores()) * 256, 1, 1 }, .group = 256 }, &ints, 2, .{ rows, gates });
+            return .{ .x = out[0], .gates = out[1], .h = mixed[0] };
+        },
+    }
 }
 
 /// The streams with the last sublayer's output in them, F32 `[R, 4, D]`: for a layer that adds to them itself. Null as `enter`.

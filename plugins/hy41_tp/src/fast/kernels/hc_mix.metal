@@ -1,8 +1,9 @@
-// hc_mix: the first of two launches that do hc_tile.metal's work in more and smaller threadgroups: the streams with `y` added, and the parts of
-// their mixes. Eight rows are NT threadgroups, each with a slice of the streams of all eight, for which it reads the mixes' weights once.
-// parts [tile NT + slice, 8 rows, 9]: a row's MIX sums and, last, its squares. hc_close.metal does the rest. Only the timing program and a
-// test launch it.
-// copied_from: hc_tile.metal, which names its own origin.
+// hc_mix: the first of two launches that do hc_row.metal's work for any number of rows: the streams with `y` added, and the parts of their
+// mixes. Eight rows are NT threadgroups, each with a slice of the streams of all eight, for which it reads the mixes' weights once. The mixes
+// are products of 8 x 8 simdgroup matrices.
+// parts [tile NT + slice, 8 rows, 9]: a row's MIX sums and, last, its squares. hc_close.metal does the rest.
+// copied_from: the hy4f community plugin's hc_onepass.metal, after mlx-serve's glm5_next; edits: the output norm of `y`, one stream form, the
+// head by MIX alone, two launches.
 constexpr int HC = 4, K = HC * D, SG = 8, KS = K / (NT * SG);
 static_assert(KS % 8 == 0 && KS * NT * SG == K, "whole 8 x 8 matrices a simdgroup");
 const int rows = y_shape[0], tile = int(threadgroup_position_in_grid.y), r0 = tile * 8;

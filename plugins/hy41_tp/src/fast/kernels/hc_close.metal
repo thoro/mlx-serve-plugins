@@ -1,6 +1,6 @@
 // hc_close: the second launch after hc_mix.metal, a threadgroup a row: the row's mixes joined from their parts, the gates, the gated sum of the
 // streams and its norm. x and gates are hc_row.metal's.
-// copied_from: hc_tile.metal, which names its own origin.
+// copied_from: as hc_mix.metal.
 constexpr int HC = 4, K = HC * D, SG = 8, EACH = D / 4 / (SG * 32);
 const int at = int(threadgroup_position_in_grid.x);
 if (at >= stream_shape[0]) return;

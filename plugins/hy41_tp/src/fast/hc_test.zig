@@ -5,7 +5,6 @@ const kit = @import("mlx_serve");
 const hc = @import("hc.zig");
 const l = @import("launch.zig");
 const tk = @import("testkit.zig");
-const trials = @import("trials.zig");
 
 const t = std.testing;
 const width = 3072;
@@ -125,20 +124,20 @@ fn check(c: *const Case, g: *l.Graph, got: hc.Entered) !void {
     }
 }
 
-test "hy41_tp gpu apart: mixes and sums in two launches, in 4, 8 and 16 slices and at the head" {
+test "hy41_tp gpu streams: mixes and sums in two launches, in 4, 8 and 16 slices and at the head" {
     try tk.needNax();
     for ([_]struct { usize, usize, c_int }{ .{ 1, 8, 8 }, .{ 17, 8, 4 }, .{ 17, 8, 16 }, .{ 128, 8, 8 }, .{ 20, 4, 8 } }) |s| {
         var c = try Case.init(s[0], s[1]);
         defer c.host.deinit();
         var g = l.Graph.init(t.allocator, tk.stream());
         defer g.deinit();
-        try check(&c, &g, try trials.enterApart(&g, try c.streams(&g), &(try c.site(&g)), eps, s[2]));
+        try check(&c, &g, try hc.enterBy(&g, try c.streams(&g), &(try c.site(&g)), eps, .{ .eight = s[2] }));
     }
 }
 
-test "hy41_tp gpu streams: one launch norms, adds, mixes and norms again, at 1 to 128 rows and at the head" {
+test "hy41_tp gpu streams: enter norms, adds, mixes and norms again, at 1 to a prompt's 200 rows and at the head" {
     try tk.needNax();
-    for ([_][2]usize{ .{ 1, 8 }, .{ 2, 8 }, .{ 16, 8 }, .{ 17, 8 }, .{ 128, 8 }, .{ 1, 4 }, .{ 20, 4 } }) |s| {
+    for ([_][2]usize{ .{ 1, 8 }, .{ 2, 8 }, .{ 16, 8 }, .{ 17, 8 }, .{ 128, 8 }, .{ 200, 8 }, .{ 1, 4 }, .{ 20, 4 } }) |s| {
         var c = try Case.init(s[0], s[1]);
         defer c.host.deinit();
         var g = l.Graph.init(t.allocator, tk.stream());
@@ -148,6 +147,38 @@ test "hy41_tp gpu streams: one launch norms, adds, mixes and norms again, at 1 t
         try check(&c, &g, got);
         const alone = try floats(&g, (try hc.settle(&g, x, eps)) orelse return error.Declined);
         for (try floats(&g, got.h), alone) |a, b| try t.expectApproxEqAbs(a, b, 1e-5);
+    }
+}
+
+fn rowsOf(g: *l.Graph, x: hc.Streams, from: usize, to: usize) !hc.Streams {
+    const a: c_int = @intCast(from);
+    const b: c_int = @intCast(to);
+    return .{ .h = try g.sliceAxis(x.h, 0, a, b), .gates = try g.sliceAxis(x.gates, 0, a, b), .y = try g.sliceAxis(x.y, 0, a, b), .norm = x.norm };
+}
+
+test "hy41_tp gpu streams: a row has the same words at every count up to 16, and at every count from 17 to 128" {
+    try tk.needNax();
+    for ([_][2]usize{ .{ 1, 16 }, .{ 17, 128 } }) |side| {
+        const most = side[1];
+        var c = try Case.init(most, 8);
+        defer c.host.deinit();
+        var g = l.Graph.init(t.allocator, tk.stream());
+        defer g.deinit();
+        const x = try c.streams(&g);
+        const site = try c.site(&g);
+        const whole = (try hc.enter(&g, x, &site, eps)) orelse return error.Declined;
+        const words = try tk.words(&g, whole.x);
+        const gates = try floats(&g, whole.gates);
+        for (side[0]..most) |n| {
+            var few = g.scope();
+            defer few.deinit();
+            // Beginning elsewhere each time, so a row moves through all places of its eight.
+            const from = 5 * n % (most - n + 1);
+            const got = (try hc.enter(&few, try rowsOf(&few, x, from, from + n), &site, eps)) orelse return error.Declined;
+            errdefer std.debug.print("{d} rows from row {d}\n", .{ n, from });
+            try t.expectEqualSlices(u16, words[from * width ..][0 .. n * width], try tk.words(&few, got.x));
+            try t.expectEqualSlices(f32, gates[from * 8 ..][0 .. n * 8], try floats(&few, got.gates));
+        }
     }
 }
 
@@ -161,9 +192,7 @@ test "hy41_tp gpu streams: a row has the same words alone and among 16, over man
     const site = try c.site(&g);
     const first = try tk.words(&g, ((try hc.enter(&g, x, &site, eps)) orelse return error.Declined).x);
     for (0..100) |i| {
-        const r: c_int = @intCast(i % 16);
-        const one: hc.Streams = .{ .h = try g.sliceAxis(x.h, 0, r, r + 1), .gates = try g.sliceAxis(x.gates, 0, r, r + 1), .y = try g.sliceAxis(x.y, 0, r, r + 1), .norm = x.norm };
-        const alone = try tk.words(&g, ((try hc.enter(&g, one, &site, eps)) orelse return error.Declined).x);
+        const alone = try tk.words(&g, ((try hc.enter(&g, try rowsOf(&g, x, i % 16, i % 16 + 1), &site, eps)) orelse return error.Declined).x);
         try t.expectEqualSlices(u16, alone, first[i % 16 * width ..][0..width]);
         const again = try tk.words(&g, ((try hc.enter(&g, x, &site, eps)) orelse return error.Declined).x);
         try t.expectEqualSlices(u16, first, again);

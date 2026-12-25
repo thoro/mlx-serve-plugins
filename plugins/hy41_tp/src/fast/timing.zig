@@ -23,7 +23,7 @@ const Graph = l.Graph;
 const Stopwatch = kit.util.io_util.Stopwatch;
 
 pub const hidden = 3072;
-const groups = .{ .attention = attention, .router = router, .experts = routed, .streams = streams, .indexer = index, .drafter = drafter, .head = logits, .products = products, .loads = loads, .steps = steps, .apart = apart, .near = near, .trials = tried, .wide = wide, .chains = @import("chains.zig").chains };
+const groups = .{ .attention = attention, .router = router, .experts = routed, .streams = streams, .indexer = index, .drafter = drafter, .head = logits, .products = products, .loads = loads, .steps = steps, .near = near, .trials = tried, .wide = wide, .chains = @import("chains.zig").chains };
 
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
@@ -152,8 +152,12 @@ pub fn time(io: std.Io, layers: usize, bytes: usize, comptime label: []const u8,
     const more: f64 = @floatFromInt(n[1] - n[0]);
     const quickest = (gpu[1][0] - gpu[0][0]) / more;
     std.debug.print("  " ++ label ++ ": {d:.2} us a layer (middle {d:.2}; the host {d:.2}; the first run {d:.1} ms more), {d:.2} MB read, {d:.0} GB/s\n", args ++ .{
-        quickest,                                  (gpu[1][runs / 2] - gpu[0][runs / 2]) / more, (host[1][0] - host[0][0]) / more, first,
-        @as(f64, @floatFromInt(bytes)) / 1e6, @as(f64, @floatFromInt(bytes)) / 1e3 / quickest,
+        quickest,
+        (gpu[1][runs / 2] - gpu[0][runs / 2]) / more,
+        (host[1][0] - host[0][0]) / more,
+        first,
+        @as(f64, @floatFromInt(bytes)) / 1e6,
+        @as(f64, @floatFromInt(bytes)) / 1e3 / quickest,
     });
     return quickest;
 }
@@ -516,10 +520,6 @@ fn half(io: std.Io, g: *Graph, w: *const experts.Weights, s: [2]usize, forms: bo
 
 // ── kernels that the plugin does not launch, beside its own ──
 
-fn apart(io: std.Io) !void {
-    try sublayers(io, true);
-}
-
 fn tried(io: std.Io) !void {
     _ = try attended(io, window_prompt, .narrow);
     try chosen(io, true);
@@ -626,8 +626,8 @@ const Sites = struct {
     const most = 84;
     x: hc.Streams,
     sites: [most]hc.Site,
-    /// Threadgroups for each row, or for each eight in one launch or in two, the mixes of eight in so many slices.
-    by: union(enum) { own, row: hc.Cut, eight, apart: c_int } = .own,
+    /// Null: as the plugin does it.
+    by: ?hc.Form = null,
 
     fn init(g: *Graph) !Sites {
         var s: Sites = .{ .x = undefined, .sites = undefined };
@@ -646,49 +646,35 @@ const Sites = struct {
         x.gates = try g.add(x.gates, first);
         for (s.sites[0..layers]) |*site| {
             const eps: hc.Eps = .{ .norm = 1e-5, .hc = 1e-3, .magnitude = 1 };
-            const in = switch (s.by) {
-                .own => (try hc.enter(g, x, site, eps)) orelse return error.Declined,
-                .row => |cut| try hc.enterBy(g, x, site, eps, cut),
-                .eight => try hc.enterBy(g, x, site, eps, null),
-                .apart => |slices| try trials.enterApart(g, x, site, eps, slices),
-            };
+            const in = if (s.by) |form| try hc.enterBy(g, x, site, eps, form) else (try hc.enter(g, x, site, eps)) orelse return error.Declined;
             x = .{ .h = in.h, .gates = in.gates, .y = in.x, .norm = site.norm };
         }
         return x.y;
     }
 };
 
+/// Every form at every row count, the plugin's own named so.
 fn streams(io: std.Io) !void {
-    try sublayers(io, false);
-}
-
-/// Times the plugin's two forms, or for `forms` the one for many rows beside its work in two launches.
-fn sublayers(io: std.Io, forms: bool) !void {
     const d = hidden;
     var g = Graph.init(std.heap.c_allocator, mlx.gpuStream());
     defer g.deinit();
     var s: Sites = try .init(&g);
-    for ([_]c_int{ 1, 2, 8, 16, 32, 64, 128, 2048 }) |r| {
+    for ([_]c_int{ 1, 2, 8, 16, 17, 32, 64, 128, 2048 }) |r| {
         const rows: usize = @intCast(r);
         try s.rows(&g, r);
         // A row's own numbers: its streams read, written and read again.
         const own = rows * 3 * 4 * d * 4;
         const weights = 8 * 4 * d * 4;
-        const shared = weights * ((rows + 7) / 8) + own;
-        s.by = .eight;
-        _ = try time(io, Sites.most, shared, "{d} rows, eight a threadgroup", .{r}, &s);
-        if (forms) {
-            for ([_]c_int{ 4, 8, 16 }) |slices| {
-                s.by = .{ .apart = slices };
-                _ = try time(io, Sites.most, shared, "  the same in two launches, the mixes of eight in {d} threadgroups", .{slices}, &s);
-            }
-            continue;
+        for ([_]hc.Form{ .{ .row = .{} }, .{ .row = .{ .slices = 48, .threads = 256 } }, .{ .row = .{ .threads = 256 } }, .{ .eight = 4 }, .{ .eight = 8 }, .{ .eight = 16 } }) |form| {
+            if (r > 128 and form == .row) continue;
+            s.by = form;
+            const mark = if (std.meta.eql(form, hc.Form.of(r))) ", the plugin's" else "";
+            _ = switch (form) {
+                .row => |by| try time(io, Sites.most, weights * rows + own, "{d} rows, {d} threadgroups of {d} a row{s}", .{ r, by.slices, by.threads, mark }, &s),
+                .eight => |slices| try time(io, Sites.most, weights * ((rows + 7) / 8) + own, "{d} rows, two launches, the mixes of eight in {d} threadgroups{s}", .{ r, slices, mark }, &s),
+            };
+            if (r <= 2 and form == .row) try unfilled(io, Sites.most, weights * rows + own, &s);
         }
-        if (r <= 128) for ([_]hc.Cut{ .{}, .{ .slices = 48, .threads = 256 }, .{ .threads = 256 } }) |by| {
-            s.by = .{ .row = by };
-            _ = try time(io, Sites.most, weights * rows + own, "{d} rows, {d} threadgroups of {d} a row", .{ r, by.slices, by.threads }, &s);
-            if (r <= 2) try unfilled(io, Sites.most, weights * rows + own, &s);
-        };
     }
 }
 
