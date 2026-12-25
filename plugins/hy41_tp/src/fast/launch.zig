@@ -83,6 +83,8 @@ pub fn is(x: Array, dt: ops.Dtype, shape: []const c_int) bool {
 /// A matrix packed in affine groups of 64 inputs: `w` u32 `[.., n, k * bits / 32]`, `scales` and `biases` BF16 `[.., n, k / 64]`.
 pub const Packed = struct {
     pub const group = 64;
+    /// Rows that MLX multiplies by 8-bit codes in F32, with a vector kernel. From one more on it would round every weight to BF16 first.
+    pub const few = 5;
 
     w: Array,
     scales: Array,
@@ -99,9 +101,10 @@ pub const Packed = struct {
         return is(p.scales, .bfloat16, shape) and is(p.biases, .bfloat16, shape);
     }
 
-    /// `x` BF16 `[R, k]` times the matrix, up to 128 rows by the kit's kernel, more by MLX.
+    /// `x` BF16 `[R, k]` times the matrix, up to 128 rows by the kit's kernel, more by MLX. That is also the quickest for a `few` rows, whose
+    /// words may then round otherwise than among more.
     pub fn times(p: Packed, g: *Graph, x: Array, bits: c_int) !Array {
-        if (try kit.blocks.qmm.lane_qmm.qmm(x, p.w, p.scales, p.biases, @intCast(bits), group, g.s)) |y| return g.adopt(y);
+        if (bits != 8 or ops.shape(x)[0] > few) if (try kit.blocks.qmm.lane_qmm.qmm(x, p.w, p.scales, p.biases, @intCast(bits), group, g.s)) |y| return g.adopt(y);
         return g.qmm(x, p.w, p.scales, p.biases, group, bits);
     }
 };

@@ -65,6 +65,43 @@ test "hy41_tp gpu products: the kit's row kernel takes each at 1 to 128 rows of 
     }
 }
 
+test "hy41_tp gpu products: a few rows are as near to the true ones as by the kit's kernel, and the others are the kit's" {
+    try tk.needNax();
+    var h = tk.Host.init(9);
+    defer h.deinit();
+    var g = l.Graph.init(t.allocator, tk.stream());
+    defer g.deinit();
+    var others: usize = 0;
+    var all: usize = 0;
+    for ([_][2]usize{ .{ 1024, 3072 }, .{ 640, 1024 }, .{ 64, 9216 } }) |s| {
+        const n, const k = s;
+        const m = try h.matrix(n, k, 8, 0.05);
+        const p = try m.arrays(&g, &.{@intCast(n)});
+        const x = try h.normal(6 * k, 1);
+        const want = try h.alloc(f64, 6 * n);
+        for (0..6) |r| {
+            const row = try h.alloc(f64, k);
+            for (row, x[r * k ..][0..k]) |*o, v| o.* = v;
+            for (want[r * n ..][0..n], 0..) |*o, i| o.* = m.dot(i, row);
+        }
+        for (1..7) |rows| {
+            const in = try tk.bf16Array(&g, x[0 .. rows * k], &.{ @intCast(rows), @intCast(k) });
+            const got = try tk.words(&g, try p.times(&g, in, 8));
+            const kits = try tk.words(&g, try g.adopt((try lane.qmm(in, p.w, p.scales, p.biases, 8, l.Packed.group, g.s)).?));
+            var differ: usize = 0;
+            for (got, kits) |a, b| differ += @intFromBool(a != b);
+            const far = [_]f64{ tk.distance(got, want[0 .. rows * n]), tk.distance(kits, want[0 .. rows * n]) };
+            errdefer std.debug.print("{d} x {d}, {d} rows: {e} and the kit's {e} from the true ones, {d} of {d} words differ\n", .{ n, k, rows, far[0], far[1], differ, got.len });
+            try t.expect(far[0] < 1.02 * far[1]);
+            if (rows > l.Packed.few) try t.expectEqual(0, differ);
+            others += differ;
+            all += got.len;
+        }
+    }
+    errdefer std.debug.print("{d} of {d} words differ from the kit's\n", .{ others, all });
+    try t.expect(others * 500 < all);
+}
+
 test "hy41_tp launches: a few dozen large threadgroups are filled up to the cores, others stay as they are" {
     const Case = struct { rows: c_int, each: c_int, cores: c_int = 80, grid: c_int };
     for ([_]Case{
