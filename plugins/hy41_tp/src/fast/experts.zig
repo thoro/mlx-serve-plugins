@@ -14,8 +14,10 @@ pub const max_rows = @import("attn.zig").max_rows;
 /// than a pass here takes.
 pub const decode_rows = 128;
 pub const topk = 16;
-/// The matrix unit's tile: slots of an expert a pass takes.
-const span = 16;
+/// The matrix unit's tile: slots of an expert a pass takes. Few slots share an expert in decode, and the unit works for a whole tile.
+pub const span = 8;
+/// Groups of 64 inputs that a simdgroup multiplies one after the other. With more of them the few passes of one row wait for their loads.
+const depth = 6;
 const max_experts = 1024;
 const plan_threads = 256;
 
@@ -114,22 +116,29 @@ pub var expert_kernel: l.Kernel = .{
     .header = nax_header,
 };
 
-/// Threadgroups of two simdgroups for the most items `d`'s picks can make, and whether they pull their items instead: then as many as keep
-/// a core's memory busy, 24 simdgroups each. Up to 16 rows make too few items for that to pay, and one row's plan holds no counter.
-pub fn spread(d: Shape, outputs: c_int, cores: c_int) struct { groups: c_int, pull: bool } {
+/// Simdgroups that share the `inputs` of an item: by the weights' shape alone, because a row's words hang on the number of parts.
+pub fn partsOf(inputs: c_int) c_int {
+    return @max(1, @divTrunc(inputs, l.Packed.group * depth));
+}
+
+/// Threadgroups of `parts` simdgroups for the most items `d`'s picks can make, and whether they pull their items instead: then as many as
+/// keep a core's memory busy, 24 simdgroups each. Up to 16 rows make too few items for that to pay, and one row's plan holds no counter.
+pub fn spread(d: Shape, outputs: c_int, parts: c_int, cores: c_int) struct { groups: c_int, pull: bool } {
     const slots = d.r * topk;
     const items = @min(slots, d.experts + @divTrunc(slots, span)) * @divExact(outputs, 32);
-    const pulling = cores * 24;
-    return if (d.r > 16 and pulling > 0 and pulling < items) .{ .groups = @divExact(pulling, 2), .pull = true } else .{ .groups = @divTrunc(items + 1, 2), .pull = false };
+    const pulling = @divTrunc(cores * 24, parts);
+    return if (d.r > 16 and pulling > 0 and pulling < items) .{ .groups = pulling, .pull = true } else .{ .groups = items, .pull = false };
 }
 
 const Product = struct { x: Array, w: l.Packed, inputs: c_int, outputs: c_int, gated: bool };
 
 fn product(g: *Graph, kernel: *l.Kernel, w: *const Weights, d: Shape, p: Product, ids: Array, lim: Array, by: Array, cores: c_int) !Array {
-    const at = spread(d, p.outputs, cores);
+    // The trial form has a simdgroup an item.
+    const parts = if (kernel == &expert_kernel) partsOf(p.inputs) else 1;
+    const at = spread(d, p.outputs, parts, cores);
     const args = [_]Array{ p.x, p.w.w, p.w.scales, p.w.biases, ids, lim, by };
-    const out = try l.launch(g, kernel, &args, .{ .grid = .{ at.groups * 64, 1, 1 }, .group = 64 }, &.{
-        .{ "BITS", w.bits }, .{ "K", p.inputs }, .{ "N", p.outputs }, .{ "TOPK", topk }, .{ "GATED", @intFromBool(p.gated) }, .{ "PULL", @intFromBool(at.pull) },
+    const out = try l.launch(g, kernel, &args, .{ .grid = .{ at.groups * parts * 32, 1, 1 }, .group = parts * 32 }, &.{
+        .{ "BITS", w.bits }, .{ "K", p.inputs }, .{ "N", p.outputs }, .{ "TOPK", topk }, .{ "GATED", @intFromBool(p.gated) }, .{ "PULL", @intFromBool(at.pull) }, .{ "PARTS", parts },
     }, 1, .{.{ &.{ d.r * topk, p.outputs }, .bfloat16 }});
     return out[0];
 }
