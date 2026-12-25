@@ -108,8 +108,9 @@ pub const Config = struct {
         unreachable;
     }
 
-    /// The layer in whose cache a forward reads the last index rows of the indexed layer `layer`. A buffer that a forward reads and then
-    /// appends to is copied whole, and a window's is small whatever the context. The last layers have no window behind them.
+    /// The layer in whose cache a forward reads the last index rows of the indexed layer `layer`. A buffer that a forward reads and appends to
+    /// before the read has ended is copied whole, and a window's is small whatever the context. The last layers have no window behind them, but
+    /// their append comes late enough.
     pub fn keeper(c: *const Config, layer: usize) usize {
         for (layer + 1..c.num_hidden_layers) |i| if (c.guest(i) == layer) return i;
         return layer;

@@ -7,6 +7,9 @@ The release's own drafter, DFly2.1, guesses up to 7 tokens a round, for one requ
 runs draft rounds on both ranks (`Caps.tensor_drafts`); built against another, the plugin leaves the drafter in the file and decodes a
 token at a time. `--no-mtp` turns it off.
 
+In a greedy draft round the two ranks exchange each row's likeliest token and its score. A plain step and a sampled round exchange all
+logits of their rows, 242 KB a row from each rank: the server picks the token there and does not say how.
+
 ## Weights
 
 `config.json`, the tokenizer files and the tensor names are the release's. Three things differ in how tensors are stored:

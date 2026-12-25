@@ -168,9 +168,12 @@ fn withHistory(g: *Graph, cfg: *const Config, c: *const Ctx, u: usize, ids: A) !
     if (known > 0) {
         var view = try kv.view(c, c.caches[u], cfg.firstWindow().?);
         defer kv.release(c, &view);
+        // A slice that outlives this keeps the layer's append from writing in place.
+        var lg = g.scope();
+        defer lg.deinit();
         const cached: A = .{ .ctx = view.v.ctx };
         const end = shape(cached)[2];
-        parts[n] = try idsOf(g, try g.sliceAxis(cached, 2, end - known, end));
+        parts[n] = try g.keep(try idsOf(&lg, try lg.sliceAxis(cached, 2, end - known, end)));
         n += 1;
     }
     parts[n] = try g.reshape(ids, &.{ 1, -1 });

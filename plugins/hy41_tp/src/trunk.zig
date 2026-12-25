@@ -78,6 +78,9 @@ pub const Trunk = struct {
             flat = try g.take(flat, h, 0);
             row = try g.take(try g.reshape(row, &.{ -1, @intCast(cfg.hidden_size) }), h, 0);
         }
+        const open = try indexer.openRows(cfg, &c, &rows);
+        defer g.a.free(open);
+        if (submits) try handOver(g, open);
         const beside: attn.Beside = .{ .ids = try engram.digits(g, flat, dt), .index = try g.a.alloc(A, w.layers.len) };
         defer g.a.free(beside.index);
         const found: A = if (w.tables.len > 0) try engram.lookup(g, cfg, &c, w.tables, every, taken) else .{};
@@ -98,7 +101,7 @@ pub const Trunk = struct {
                     h = try streams.settled(&lg, try engram.addedTo(&lg, t, try streams.settle(&lg, h, eps), e, silent, dt), dt);
                 };
                 var a = try streams.enter(&lg, h, &l.attn_site, eps);
-                if (l.attention.index) |*index| beside.index[i] = try g.keep(try indexer.indexRows(cfg, index, &c, &rows, a.x));
+                if (l.attention.index) |*index| beside.index[i] = try g.keep(try indexer.indexRows(cfg, index, &c, &rows, open[i * rows.users ..][0..rows.users], a.x));
                 const held = try attn.append(cfg, &l.attention, &c, &rows, &beside, a.x);
                 defer held.deinit();
                 const captures = std.mem.indexOfScalar(u32, r.capture_layers, c.layer) != null;
@@ -145,6 +148,18 @@ pub const Trunk = struct {
         return r.finish(g, &c, try g.reshape(last.x, &.{ if (counts.len > 0) 1 else r.slots, -1, each[2] }), Head, &w.head);
     }
 };
+
+/// Gives the GPU those of `xs` that are there.
+fn handOver(g: *Graph, xs: []const A) !void {
+    const there = try g.a.alloc(A, xs.len);
+    defer g.a.free(there);
+    var n: usize = 0;
+    for (xs) |x| if (x.ctx != null) {
+        there[n] = x;
+        n += 1;
+    };
+    if (n > 0) try kit.mlx_ops.asyncMany(there[0..n]);
+}
 
 /// The ranks' sum of `part`. The GPU, which makes `own`, reads the matrices `next` while it waits.
 fn sum(g: *Graph, tp: weights.Tp, part: A, own: A, next: ?[3]A) !A {

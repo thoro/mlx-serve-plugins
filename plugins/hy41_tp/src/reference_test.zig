@@ -31,15 +31,23 @@ const gpa = std.heap.c_allocator;
 /// The most a server lets decode together, and the kernels take.
 const users = 16;
 
-/// The host's caches, but a forward may not look at what a growing cache holds before it appends to it: MLX would copy the cache whole.
+/// The host's caches, but a forward may look at what they hold only before its first append, and at a growing cache only where no window keeps
+/// the same rows: MLX would copy the cache whole.
 pub const Host = struct {
     /// The driver's own, from its latest forward.
     pub var real: ?*const abi.CacheOps = null;
     var guarded: abi.CacheOps = undefined;
     var cfg: *const config.Config = undefined;
+    var appended: bool = false;
+
+    fn append(cache: abi.Handle, layer: u32, k: abi.Array, v: abi.Array, keep: u32, s: abi.Stream, out: *abi.KvView) callconv(.c) abi.Verdict {
+        appended = true;
+        return real.?.append(cache, layer, k, v, keep, s, out);
+    }
 
     fn view(cache: abi.Handle, layer: u32, s: abi.Stream, out: *abi.KvView) callconv(.c) abi.Verdict {
         if (cfg.indexed(layer) and cfg.keeper(layer) != layer) return .named(.failed, "a growing cache read before its append");
+        if (appended) return .named(.failed, "a cache read after the forward's first append");
         return real.?.view(cache, layer, s, out);
     }
 
@@ -49,6 +57,8 @@ pub const Host = struct {
         real = f.cache_ops.?;
         guarded = real.?.*;
         guarded.view = &view;
+        guarded.append = &append;
+        appended = false;
         var own = f.*;
         own.cache_ops = &guarded;
         const v = table.forward(mp, &own, out);
@@ -598,4 +608,33 @@ test "hy41_tp gpu: the prompt bill holds what the kernels allocate" {
             if (i > 0) try testing.expect(got <= billed);
         }
     }
+}
+
+test "hy41_tp: a step writes every layer's cache in place, whatever its place in the group" {
+    var b: Bench = undefined;
+    try b.open(.{}, null, null);
+    defer b.close();
+    var cache = try newCache();
+    defer cache.deinit();
+    const first = 41;
+    // One step may find a read still running. A slice that the forward holds is there at every step of its kind.
+    var kept: [fixture.layers][4]bool = @splat(@splat(false));
+    for (0..17) |n| {
+        var g = b.g.scope();
+        defer g.deinit();
+        const at: c_int = if (n == 0) 0 else @intCast(first + n - 1);
+        const end: c_int = @intCast(first + n);
+        var before: [fixture.layers]?[*]const f32 = @splat(null);
+        if (n > 0) for (&before, cache.kv.entries) |*o, *e| {
+            o.* = mlx.mlx_array_data_float32(e.values);
+        };
+        const logits = try b.t.forward(&cache, try g.reshape(try g.sliceAxis(b.ref.get("ids").?, 0, at, end), &.{ 1, end - at }), .{ .hidden = false });
+        defer _ = mlx.mlx_array_free(logits);
+        try ops.eval(logits);
+        cache.kv.evalState();
+        if (n > 0) for (&kept, before, cache.kv.entries) |*k, o, *e| {
+            if (o == mlx.mlx_array_data_float32(e.values)) k[@intCast(@mod(at, 4))] = true;
+        };
+    }
+    for (kept) |k| try testing.expectEqual(@as([4]bool, @splat(true)), k);
 }

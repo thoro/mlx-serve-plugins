@@ -49,28 +49,39 @@ pub const Indexer = struct {
     }
 };
 
-/// The index rows `[rows, width]` of the layer input `x`. Where a user's rows finish the group that was open before them, that group's
-/// first rows come from the cache.
-pub fn indexRows(cfg: *const Config, m: *const Indexer, c: *const Ctx, rows: *const Rows, x: A) !A {
+/// For each layer, for each user, the first index rows `[before, width]` of the group that was open and that the user's rows finish; nothing
+/// where they finish none. They are copies, for a forward to make before its first append: MLX writes a cache in place only once every read of
+/// it has ended, and the append comes many layers later. The slice is the graph's allocator's.
+pub fn openRows(cfg: *const Config, c: *const Ctx, rows: *const Rows) ![]A {
     const g = c.g;
-    const layer: u32 = @intCast(cfg.keeper(c.layer));
-    const open = try g.a.alloc(A, rows.users);
-    defer g.a.free(open);
+    const out = try g.a.alloc(A, cfg.num_hidden_layers * rows.users);
+    errdefer g.a.free(out);
+    @memset(out, .{});
+    var lg = g.scope();
+    defer lg.deinit();
+    const width: c_int = @intCast(cfg.index_head_dim);
+    for (c.caches[0..rows.users], c.positions, 0..) |cache, at, u| {
+        const before: c_int = @intCast(at % pool);
+        if (before == 0 or before + @as(c_int, @intCast(rows.count(u))) < pool) continue;
+        for (0..cfg.num_hidden_layers) |i| if (cfg.indexed(i)) {
+            var view = try kv.view(c, cache, @intCast(cfg.keeper(i)));
+            defer kv.release(c, &view);
+            const held: A = .{ .ctx = view.v.ctx };
+            const sh = shape(held);
+            const last = try lg.reshape(try lg.slice(held, &.{ 0, 0, sh[2] - before, sh[3] - width }, sh), &.{ before, width });
+            out[i * rows.users + u] = try g.keep(try lg.contiguous(last));
+        };
+    }
+    return out;
+}
+
+/// The index rows `[rows, width]` of the layer input `x`; `open` is this layer's part of `openRows`.
+pub fn indexRows(cfg: *const Config, m: *const Indexer, c: *const Ctx, rows: *const Rows, open: []const A, x: A) !A {
+    const g = c.g;
     // A row's place counts from the first token of the group its user's rows begin in.
     const tokens = try g.a.dupe(Token, rows.tokens);
     defer g.a.free(tokens);
     for (tokens) |*t| t.at -= c.positions[t.user] / pool * pool;
-    for (open, c.caches[0..rows.users], c.positions, 0..) |*o, cache, at, u| {
-        const before: c_int = @intCast(at % pool);
-        o.* = .{};
-        if (before == 0 or before + @as(c_int, @intCast(rows.count(u))) < pool) continue;
-        var view = try kv.view(c, cache, layer);
-        defer kv.release(c, &view);
-        const held: A = .{ .ctx = view.v.ctx };
-        const sh = shape(held);
-        const width: c_int = @intCast(cfg.index_head_dim);
-        o.* = try g.reshape(try g.slice(held, &.{ 0, 0, sh[2] - before, sh[3] - width }, sh), &.{ before, width });
-    }
     const raw = try m.key.times(g, x);
     if (try fast.indexer.rows(g, &m.pooling, raw, open, tokens, rows.group, cfg.rms_norm_eps)) |y| return y;
     declined.note(.index_rows, fast.indexer.rowsRefusal(g.s, &m.pooling, raw, open, tokens, rows.group));
