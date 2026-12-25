@@ -1,4 +1,5 @@
-`NumpyRng` in `src/engram.zig` and the loop of `src/fast/kernels/ahead.metal` come from mlx-serve (https://github.com/ddalcu/mlx-serve), under its license:
+`NumpyRng` in `src/engram.zig`, the loop of `src/fast/kernels/ahead.metal`, and in that folder `attn_read.metal`, `idx_score.metal`,
+`idx_top.metal`, `idx_top_header.metal` and `expert_plan.metal` come from mlx-serve (https://github.com/ddalcu/mlx-serve), under its license:
 
 MIT License
 
