@@ -7,6 +7,10 @@ const mlx = kit.mlx;
 const run = kit.bases.run;
 const trunk = @import("src/trunk.zig");
 const bill = @import("src/bill.zig");
+const drafter = @import("src/drafter.zig");
+const rounds = @import("src/rounds.zig");
+const weights = @import("src/weights.zig");
+const launch = @import("src/fast/launch.zig");
 pub const config = @import("config.zig");
 
 /// Shown at install and in Settings.
@@ -28,6 +32,8 @@ pub const table = abi.ModelTable{
     .load = &load,
     .unload = &unload,
     .forward = &forward,
+    .release_slot = &releaseSlot,
+    .spec = &.{ .native_drafter = &rounds.Hooks(roundsOf).table },
     .cache = &.{ .layout = &config.layout },
     .weights = &.{ .keep_key = &keepNone },
     .dist = &.{ .plan = &noPlan, .serve = &noStage, .supports_tensor = &supportsTensor, .supports_pipeline = &noPipeline, .rank_bytes = &rankBytes },
@@ -46,7 +52,34 @@ pub const Model = struct {
     base: run.Model(trunk.Trunk),
     weights: kit.mlx_ops.Graph,
     arena: std.heap.ArenaAllocator,
+    rounds: ?rounds.Rounds = null,
+
+    /// From here on the model drafts with `d`.
+    pub fn draftWith(m: *Model, d: drafter.Drafter) !void {
+        const w = &m.base.weights;
+        const picks = try m.arena.allocator().alloc(?mlx.mlx_array, d.facts.targets.len);
+        @memset(picks, null);
+        m.rounds = .{
+            .a = gpa,
+            .s = m.base.s,
+            .d = d,
+            .t = .{ .cfg = w.cfg, .embed = w.embed, .head = w.head, .turns = w.turns, .tp = m.base.tp },
+            .model = m,
+            .forward = &forward,
+            .side = .{ .layers = d.facts.targets, .picks = picks },
+        };
+        w.side = &m.rounds.?.side;
+    }
 };
+
+fn roundsOf(mp: *anyopaque) ?*rounds.Rounds {
+    const m: *Model = @ptrCast(@alignCast(mp));
+    return if (m.rounds) |*r| r else null;
+}
+
+fn releaseSlot(mp: *anyopaque, slot: u32) callconv(.c) void {
+    if (roundsOf(mp)) |r| r.release(slot);
+}
 
 /// The load reads the pack itself: the engine would hold every tensor whole until it is done.
 fn keepNone(_: *const abi.Parsed, _: abi.Str) callconv(.c) bool {
@@ -58,7 +91,7 @@ fn supportsTensor(p: *const abi.Parsed, hosts: u32) callconv(.c) bool {
 }
 
 fn rankBytes(p: *const abi.Parsed, model_dir: abi.Str, rank: u32, _: u32, out: *u64) callconv(.c) abi.Verdict {
-    out.* = bill.rankBytes(std.Io.Threaded.global_single_threaded.io(), gpa, model_dir.slice(), config.of(p), rank) catch |e| return .named(.failed, @errorName(e));
+    out.* = bill.rankBytes(std.Io.Threaded.global_single_threaded.io(), gpa, model_dir.slice(), p, rank) catch |e| return .named(.failed, @errorName(e));
     return .ok;
 }
 
@@ -95,14 +128,19 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
     if (m.base.tp.active() and !supportsTensor(ctx.parsed, m.base.tp.world_size)) return error.DistShardUneven;
     var pack = try kit.weights.load.loadWeightsOpt(std.Io.Threaded.global_single_threaded.io(), gpa, ctx.model_dir.slice(), .{ .shard_experts = true, .nocache = true });
     defer pack.deinit();
-    m.base.weights = try trunk.load(m.arena.allocator(), &m.weights, &pack, c, config.silent(ctx.parsed), m.base.tp);
+    const a = m.arena.allocator();
+    const r: weights.Reader = .{ .g = &m.weights, .src = &pack, .cfg = c, .tp = m.base.tp };
+    m.base.weights = try trunk.load(a, &r, config.silent(ctx.parsed));
+    if (config.drafter(ctx.parsed)) |f| try m.draftWith(try .read(a, &r, f));
     // The wholes that halves were cut from stay in MLX's pool otherwise, at sizes no forward asks for.
     try mlx.check(mlx.mlx_clear_cache());
+    kit.log.info("hy41_tp: kernels {s}; drafter {s}\n", .{ if (launch.ready(s)) "on" else "off, no GPU with a matrix unit", config.draftState(ctx.parsed) });
     return m;
 }
 
 fn unload(mp: *anyopaque) callconv(.c) void {
     const m: *Model = @ptrCast(@alignCast(mp));
+    if (m.rounds) |*r| r.deinit();
     m.weights.deinit();
     m.arena.deinit();
     m.base.shared.deinit();
@@ -111,7 +149,9 @@ fn unload(mp: *anyopaque) callconv(.c) void {
 
 fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
     const m: *Model = @ptrCast(@alignCast(mp));
-    return run.tableForward(trunk.Trunk, &m.base, f, out);
+    const v = run.tableForward(trunk.Trunk, &m.base, f, out);
+    if (m.rounds) |*r| r.remember(f, v.isOk()) catch |e| return .named(.failed, @errorName(e));
+    return v;
 }
 
 pub fn conformanceFixture(a: std.mem.Allocator) !kit.sdk.fixture.Fixture {
@@ -131,5 +171,7 @@ test {
     _ = @import("src/engram.zig");
     _ = @import("src/reference_test.zig");
     _ = @import("src/pair_test.zig");
+    _ = @import("src/drafter_test.zig");
+    _ = @import("src/rounds_test.zig");
     _ = @import("src/fast/fast.zig");
 }

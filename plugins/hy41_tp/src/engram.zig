@@ -5,7 +5,6 @@
 const std = @import("std");
 const kit = @import("mlx_serve");
 const weights = @import("weights.zig");
-const Rows = @import("rows.zig").Rows;
 const config = @import("../config.zig");
 const Config = config.Config;
 
@@ -194,17 +193,18 @@ fn hashed(g: *Graph, t: *const Table, ids: A) !A {
     return g.reshape(try g.astype(try g.add(try g.concat(&orders, 2), t.starts), .int32), &.{ -1, shape(t.starts)[0] });
 }
 
-/// Every table's vectors for the tokens `ids` `[rows]`, `[tables, rows, heads, width]` in F32.
-pub fn lookup(g: *Graph, cfg: *const Config, c: *const Ctx, rows: *const Rows, tables: []const Table, ids: A) !A {
-    const lines = try g.a.alloc(A, rows.users);
+/// Every table's vectors for the tokens `ids` `[users, each]`, or for `held` of them alone (`Rows.within`), `[tables, rows, heads, width]` in F32.
+pub fn lookup(g: *Graph, cfg: *const Config, c: *const Ctx, tables: []const Table, ids: A, held: ?A) !A {
+    const lines = try g.a.alloc(A, @intCast(shape(ids)[0]));
     defer g.a.free(lines);
-    for (lines, 0..) |*l, u| l.* = try withHistory(g, cfg, c, u, try rows.of(g, ids, u));
+    for (lines, 0..) |*l, u| l.* = try withHistory(g, cfg, c, u, try g.sliceAxis(ids, 0, @intCast(u), @intCast(u + 1)));
     const all = try g.concat(lines, 0);
     const heads = ownHeads(c.tp, cfg.hashHeads());
     const read = try g.a.alloc(A, tables.len);
     defer g.a.free(read);
     for (tables, read) |*t, *x| {
-        const row = try g.expandDims(try g.sliceAxis(try hashed(g, t, all), 1, @intCast(heads[0]), @intCast(heads[1])), 0);
+        const every = try g.sliceAxis(try hashed(g, t, all), 1, @intCast(heads[0]), @intCast(heads[1]));
+        const row = try g.expandDims(if (held) |h| try g.take(every, h, 0) else every, 0);
         // Codes and scale travel as one row of bytes.
         const scale = try g.call(mlx.mlx_view, .{ try g.take(t.scales, row, 0), .uint8 });
         x.* = try g.concat(&.{ try g.take(t.codes, row, 0), scale }, 3);

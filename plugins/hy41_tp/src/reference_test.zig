@@ -13,6 +13,7 @@ const declined = @import("declined.zig");
 const config = @import("../config.zig");
 const bill = @import("bill.zig");
 const trunk = @import("trunk.zig");
+const drafter = @import("drafter.zig");
 
 const abi = kit.abi.plugin;
 const testing = std.testing;
@@ -31,9 +32,9 @@ const gpa = std.heap.c_allocator;
 const users = 16;
 
 /// The host's caches, but a forward may not look at what a growing cache holds before it appends to it: MLX would copy the cache whole.
-const Host = struct {
+pub const Host = struct {
     /// The driver's own, from its latest forward.
-    var real: ?*const abi.CacheOps = null;
+    pub var real: ?*const abi.CacheOps = null;
     var guarded: abi.CacheOps = undefined;
     var cfg: *const config.Config = undefined;
 
@@ -55,7 +56,7 @@ const Host = struct {
         return v;
     }
 
-    const served: abi.ModelTable = blk: {
+    pub const served: abi.ModelTable = blk: {
         var t = table;
         t.forward = &forward;
         break :blk t;
@@ -101,6 +102,9 @@ pub const Bench = struct {
         b.seen = .init(0);
         b.t = try .parse(testing.io, a, dir, &.{&Host.served}, "{}");
         errdefer b.t.close(false);
+        // Whatever the kit's host would ask for.
+        b.t.parsed.spec.native_stages = 0;
+        if (format.drafts) try testing.expect(config.draftOn(&b.t.parsed));
         b.t.s = b.g.s;
         var why: abi.Verdict = .{};
         b.t.model = table.load(&.{ .model_dir = .of(dir), .dir = &mem.packDir(), .parsed = &b.t.parsed, .stream = .{ .ctx = b.g.s.ctx }, .dist = dist }, &why) orelse {
@@ -188,8 +192,8 @@ pub const Bench = struct {
     }
 
     /// One forward of `n` rows for each of `who`: the ids behind what its cache holds, from the first again behind the last. The logits `[who * n, vocabulary]`, owned by `g`.
-    /// One user goes alone, as a server has it.
-    fn together(b: *Bench, g: *ops.Graph, caches: []driver.Cache, who: []const usize, n: u32) !A {
+    /// One user goes alone, as a server has it. `counts`: the rows of each of several, at most `n`, as a draft round has them; empty = `n`.
+    fn together(b: *Bench, g: *ops.Graph, caches: []driver.Cache, who: []const usize, n: u32, counts: []const u32) !A {
         const ids = b.ref.get("ids").?;
         try ops.eval(ids);
         const id = mlx.mlx_array_data_int32(ids).?[0..ids_len];
@@ -211,8 +215,13 @@ pub const Bench = struct {
             slots[i] = @intCast(u);
             positions[i] = @intCast(c.pos);
             handles[i] = c.slot.handle();
-            c.pos += n;
+            c.pos += if (counts.len > 0) counts[i] else n;
         }
+        var side: drafter.Side = .{ .counts = counts, .layers = &.{}, .picks = &.{} };
+        defer side.clear();
+        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
+        m.base.weights.side = &side;
+        defer m.base.weights.side = null;
         var out: abi.ForwardOut = .{};
         if (!Host.served.forward(b.t.model, &.{
             .mode = .batched_rows,
@@ -244,28 +253,34 @@ pub const Bench = struct {
             const got = try b.prompt(&g, c, n);
             try expectRow(&g, got, try g.reshape(try g.sliceAxis(want, 1, n - 1, n), &.{ 1, -1 }), "logits of user", u, n - 1);
         }
-        const groups = [_]struct { first: usize, count: usize, rows: u32 }{
+        const groups = [_]struct { first: usize, count: usize, rows: u32, unlike: bool = false }{
             .{ .first = 0, .count = users, .rows = 1 },
             .{ .first = 9, .count = 11, .rows = 1 },
             .{ .first = 0, .count = users, .rows = 8 },
             .{ .first = 14, .count = 3, .rows = 5 },
             .{ .first = 5, .count = 1, .rows = 1 },
-            .{ .first = 3, .count = users, .rows = 3 },
+            .{ .first = 3, .count = users, .rows = 3, .unlike = true },
+            .{ .first = 0, .count = 5, .rows = 8, .unlike = true },
         };
         for (groups) |group| {
             var g = b.g.scope();
             defer g.deinit();
             var who: [users]usize = undefined;
             for (who[0..group.count], 0..) |*u, i| u.* = (group.first + i) % users;
-            const n: c_int = @intCast(group.rows);
-            const got = try b.together(&g, &caches, who[0..group.count], group.rows);
+            var counts: [users]u32 = @splat(group.rows);
+            if (group.unlike) for (&counts, 0..) |*n, i| {
+                n.* = @intCast(1 + (3 * i + 7) % group.rows);
+            };
+            const got = try b.together(&g, &caches, who[0..group.count], group.rows, if (group.unlike) counts[0..group.count] else &.{});
             try ops.eval(got);
             b.seen.update(std.mem.sliceAsBytes(mlx.mlx_array_data_float32(got).?[0..mlx.mlx_array_size(got)]));
-            for (who[0..group.count], 0..) |u, i| {
+            var from: c_int = 0;
+            for (who[0..group.count], counts[0..group.count]) |u, count| {
                 const at: c_int = @intCast(caches[u].pos);
-                const k: c_int = @intCast(i);
+                const n: c_int = @intCast(count);
                 const of = try g.reshape(try g.sliceAxis(want, 1, at - n, at), &.{ n, -1 });
-                try expectRow(&g, try g.sliceAxis(got, 0, k * n, (k + 1) * n), of, "logits of user", u, at - n);
+                try expectRow(&g, try g.sliceAxis(got, 0, from, from + n), of, "logits of user", u, at - n);
+                from += n;
             }
         }
         return 1 + users + groups.len;
@@ -279,12 +294,12 @@ pub const Bench = struct {
         defer for (&caches) |*c| c.deinit();
         // The second fills a ring, the third makes it drop rows and ends inside a token group.
         const parts = [_]u32{ 1000, 1111, 500 };
-        const want = try b.together(&b.g, &caches, &.{0}, 2611 + 9);
+        const want = try b.together(&b.g, &caches, &.{0}, 2611 + 9, &.{});
         try ops.eval(want);
         for (parts) |n| {
             var g = b.g.scope();
             defer g.deinit();
-            try ops.eval(try b.together(&g, &caches, &.{1}, n));
+            try ops.eval(try b.together(&g, &caches, &.{1}, n, &.{}));
         }
         try testing.expect(caches[1].kv.entries[config.of(&b.t.parsed).firstWindow().?].base > 0);
         var kept = try caches[1].snapshot();
@@ -296,7 +311,7 @@ pub const Bench = struct {
             var g = b.g.scope();
             defer g.deinit();
             const n: c_int = @intCast(group.rows);
-            const got = try b.together(&g, &caches, group.who, group.rows);
+            const got = try b.together(&g, &caches, group.who, group.rows, &.{});
             try ops.eval(got);
             b.seen.update(std.mem.sliceAsBytes(mlx.mlx_array_data_float32(got).?[0..mlx.mlx_array_size(got)]));
             for (group.who, 0..) |u, i| {
@@ -360,7 +375,7 @@ test "hy41_tp: a prompt in parts and single steps behind it give them too" {
     }
 }
 
-test "hy41_tp: up to 16 users of unlike length decode 1 to 8 rows each in one forward, and each row says what it does alone" {
+test "hy41_tp: up to 16 users of unlike length decode 1 to 8 rows each in one forward, also unlike numbers of them, and each row says what it does alone" {
     var b: Bench = undefined;
     try b.open(.{}, null, null);
     defer b.close();
@@ -455,16 +470,35 @@ test "hy41_tp: at the release's widths the kernels of attention, index, experts 
     for ([_]u32{ 1, 1, 1, 1, 8 }) |n| try b.unread(&caches[0], n);
     try b.unread(&caches[1], 5);
     try b.unread(&caches[2], 31);
-    for ([_]u32{ 1, 8, 1 }) |n| {
+    for ([_]u32{ 1, 8, 1, 8 }, [_][]const u32{ &.{}, &.{}, &.{}, &.{ 3, 8, 1 } }) |n, counts| {
         var g = b.g.scope();
         defer g.deinit();
-        _ = try b.together(&g, &caches, &.{ 2, 0, 1 }, n);
+        _ = try b.together(&g, &caches, &.{ 2, 0, 1 }, n, counts);
     }
     try testing.expect(declined.seen(.attention).why.eql(.initOne(.no_matrix_unit)));
     try testing.expect(declined.seen(.picks).why.eql(.initOne(.no_matrix_unit)));
     try testing.expect(declined.seen(.index_rows).why.eql(.initOne(.no_matrix_unit)));
     try testing.expect(declined.seen(.experts).why.eql(.initOne(.no_matrix_unit)));
     try testing.expect(declined.seen(.streams).why.eql(.initOne(.no_gpu)));
+}
+
+test "hy41_tp: at the release's widths and types the drafter's attention misses only the GPU" {
+    var b: Bench = undefined;
+    try b.open(.{ .bits = 4, .released = true, .wide = true, .drafts = true }, null, null);
+    defer b.close();
+    forgetDeclined();
+    const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
+    const own = &m.rounds.?;
+    // As a target's indexed layer caches them, after 5 tokens and after about as many as it reads.
+    var from: [2]drafter.Source = undefined;
+    var rows: [2]A = undefined;
+    for (&from, &rows, [_]c_int{ 5, 2041 }) |*f, *x, n| {
+        x.* = try b.g.zeros(&.{ n, 512 + 64 }, .bfloat16);
+        f.* = .{ .past = @intCast(n), .hidden = try b.g.zeros(&.{ 1, 3072 }, .float32), .history = x[0..1] };
+    }
+    // Nothing is computed.
+    _ = try drafter.draft(&own.d, &own.t, &b.g, &from, try b.g.zeros(&.{2}, .int32), 7);
+    try testing.expect(declined.seen(.attention).why.eql(.initOne(.no_matrix_unit)));
 }
 
 fn forgetDeclined() void {
@@ -486,20 +520,21 @@ test "hy41_tp: the kernels together give what the plain path does, for prompts, 
         c.* = try newCache();
     };
     defer for ([_]*[3]driver.Cache{ &fast, &slow }) |cs| for (cs) |*c| c.deinit();
-    const calls = [_]struct { who: []const usize, rows: u32 }{
-        .{ .who = &.{0}, .rows = 2100 }, .{ .who = &.{1}, .rows = 5 },         .{ .who = &.{2}, .rows = 31 },        .{ .who = &.{0}, .rows = 1 },
-        .{ .who = &.{0}, .rows = 8 },    .{ .who = &.{ 2, 0, 1 }, .rows = 1 }, .{ .who = &.{ 1, 0, 2 }, .rows = 8 }, .{ .who = &.{ 0, 2 }, .rows = 1 },
+    const calls = [_]struct { who: []const usize, rows: u32, counts: []const u32 = &.{} }{
+        .{ .who = &.{0}, .rows = 2100 },                               .{ .who = &.{1}, .rows = 5 },         .{ .who = &.{2}, .rows = 31 },        .{ .who = &.{0}, .rows = 1 },
+        .{ .who = &.{0}, .rows = 8 },                                  .{ .who = &.{ 2, 0, 1 }, .rows = 1 }, .{ .who = &.{ 1, 0, 2 }, .rows = 8 }, .{ .who = &.{ 0, 2 }, .rows = 1 },
+        .{ .who = &.{ 2, 0, 1 }, .rows = 8, .counts = &.{ 3, 8, 1 } }, .{ .who = &.{ 0, 2, 1 }, .rows = 1 },
     };
     for (calls, 0..) |call, i| {
         var g = b.g.scope();
         defer g.deinit();
         forgetDeclined();
-        const got = try b.together(&g, &fast, call.who, call.rows);
+        const got = try b.together(&g, &fast, call.who, call.rows, call.counts);
         inline for (comptime std.enums.values(declined.Kernel)) |k| if (declined.seen(k).kit or !declined.seen(k).why.eql(.empty)) {
             std.debug.print("call {d}: {t} took the plain path\n", .{ i, k });
             return error.KernelDeclined;
         };
-        const want = try plain.together(&g, &slow, call.who, call.rows);
+        const want = try plain.together(&g, &slow, call.who, call.rows, call.counts);
         const far = try g.sqrt(try g.div(try g.sum(try g.reshape(try g.square(try g.sub(got, want)), &.{-1}), 0, false), try g.sum(try g.reshape(try g.square(want), &.{-1}), 0, false)));
         try ops.eval(far);
         var d: f32 = undefined;

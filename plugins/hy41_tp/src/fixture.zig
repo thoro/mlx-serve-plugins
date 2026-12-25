@@ -1,4 +1,4 @@
-//! A tiny Hy4.1-flash pack under the release's tensor names, MLX-free: six layers, eight experts, two Engram tables. Each value is a formula of
+//! A tiny Hy4.1-flash pack under the release's tensor names, MLX-free: six layers, eight experts, two Engram tables, a drafter. Each value is a formula of
 //! its tensor's name, so `reference.safetensors` could be made from the same weights by another program.
 
 const std = @import("std");
@@ -7,8 +7,16 @@ const fx = kit.sdk.fixture;
 const tokenizer = kit.sdk.byte_tokenizer;
 const shard = kit.weights.shard;
 const config = @import("../config.zig");
+const Drafter = @import("drafter.zig").Facts;
 
 pub const layers = 6;
+
+const draft_json =
+    \\ "dfly_mask_token_id":245,"dfly_block_size":8,"dfly_logit_correction_num_slots":7,"dfly_rms_norm_eps":1e-5,"dfly_mtp_fusion":"fuse012",
+    \\ "dfly_mlp_type":"dense","dfly_context_local_window":null,"dfly_sample_from_anchor":true,"dfly_attn_causal":true,"dfly_attn_post_proj_norm":true,
+    \\ "dfly_enable_logit_correction":true,"dfly_enable_confidence_head":true,"dfly_confidence_head_with_lc":true,"dfly_has_own_lm_head":false,
+    \\ "dfly_enable_hidden_correction":false,"dfly_enable_ihc":false}
+;
 
 pub const config_json =
     \\{"model_type":"hy_v4_flash","image_token_id":249,"video_token_id":245,"text_config":{"vocab_size":256,"hidden_size":64,
@@ -22,8 +30,9 @@ pub const config_json =
     \\ "n_routed_experts":8,"n_shared_experts":1,"num_experts_per_tok":3,"routed_scaling_factor":3.998,"norm_topk_prob":true,"n_group":1,
     \\ "topk_group":1,"swiglu_limit":1.5,"hc_mult":4,"hc_magnitude":2.0,"hc_eps":1e-6,
     \\ "engram_layer_ids":[2,5],"engram_max_ngram_size":3,"engram_n_head_per_ngram":4,"engram_n_embed_per_ngram":64,"engram_pad_id":248,"engram_seed":0,
-    \\ "engram_layer_head_vocab_sizes":{"2":[[101,103,107,109],[113,127,131,137]],"5":[[139,149,151,157],[163,167,173,179]]}}}
-;
+    \\ "engram_layer_head_vocab_sizes":{"2":[[101,103,107,109],[113,127,131,137]],"5":[[139,149,151,157],[163,167,173,179]]}},
+    \\ "dfly_num_hidden_layers":2,"dfly_target_kv_layers":[1,5],"dfly_target_index_layer":[1,5],"dfly_target_index_topk":32,
+++ draft_json;
 
 /// Three layers of the release's widths, with fewer experts and words: the kernels take no others.
 const wide_json =
@@ -38,8 +47,9 @@ const wide_json =
     \\ "n_routed_experts":17,"n_shared_experts":1,"num_experts_per_tok":16,"routed_scaling_factor":3.998,"norm_topk_prob":true,"n_group":1,
     \\ "topk_group":1,"swiglu_limit":10,"hc_mult":4,"hc_magnitude":2.0,"hc_eps":1e-6,
     \\ "engram_layer_ids":[2],"engram_max_ngram_size":3,"engram_n_head_per_ngram":4,"engram_n_embed_per_ngram":64,"engram_pad_id":248,"engram_seed":0,
-    \\ "engram_layer_head_vocab_sizes":{"2":[[101,103,107,109],[113,127,131,137]]}}}
-;
+    \\ "engram_layer_head_vocab_sizes":{"2":[[101,103,107,109],[113,127,131,137]]}},
+    \\ "dfly_num_hidden_layers":1,"dfly_target_kv_layers":[2],"dfly_target_index_layer":[2],"dfly_target_index_topk":2048,
+++ draft_json;
 
 pub const Format = struct {
     /// The experts' affine codes have this many bits; every other matrix the release tool packs has eight. Null: floats.
@@ -48,6 +58,8 @@ pub const Format = struct {
     decoded: bool = false,
     /// Every tensor in the type the release has it in; F32 otherwise.
     released: bool = false,
+    /// The load brings the drafter.
+    drafts: bool = false,
     /// The release's widths, codes drawn at random (`wide_json`); needs `bits`. The numbers are the same whether `released` or not.
     wide: bool = false,
 };
@@ -87,6 +99,14 @@ fn scaleOf(name: []const u8) f32 {
     };
     for (words) |w| if (std.mem.indexOf(u8, name, w[0]) != null) return w[1];
     return 0.25;
+}
+
+/// The numbers of tensor `name`.
+pub fn fill(name: []const u8, out: []f32) void {
+    var d: Draws = .of(&.{name});
+    const near_one = std.mem.endsWith(u8, name, "_scale") or (std.mem.indexOf(u8, name, "norm") != null and std.mem.endsWith(u8, name, ".weight"));
+    const scale = scaleOf(name);
+    for (out) |*x| x.* = if (near_one) 1 + d.next() / 4 else d.next() * scale;
 }
 
 fn bf16(x: f32) f32 {
@@ -132,8 +152,8 @@ const Pack = struct {
         const wide = [_][]const u8{ "hc_", "learnable_sink", "e_score", "key_gate", "key_value", ".key_norm", "intra_group" };
         const keep = for (wide) |w| {
             if (std.mem.indexOf(u8, name, w) != null) break true;
-        } else !p.format.released;
-        if (keep) return p.put(name, .F32, shape, std.mem.sliceAsBytes(x));
+        } else false;
+        if (!p.format.released or (keep and std.mem.indexOf(u8, name, "dfly") == null)) return p.put(name, .F32, shape, std.mem.sliceAsBytes(x));
         return p.halves(name, shape, x);
     }
 
@@ -147,10 +167,7 @@ const Pack = struct {
         var n: u64 = 1;
         for (shape) |d| n *= d;
         const out = try p.a.alloc(f32, @intCast(n));
-        var d: Draws = .of(&.{name});
-        const near_one = std.mem.endsWith(u8, name, "_scale") or (std.mem.indexOf(u8, name, "norm") != null and std.mem.endsWith(u8, name, ".weight"));
-        const scale = scaleOf(name);
-        for (out) |*x| x.* = if (near_one) 1 + d.next() / 4 else d.next() * scale;
+        fill(name, out);
         if (p.format.wide) for (out) |*x| {
             x.* = bf16(x.*);
         };
@@ -266,11 +283,11 @@ const Pack = struct {
         try p.float(at ++ "unified_pre_gamma", .{layer}, &.{wide});
     }
 
-    fn attention(p: *Pack, layer: usize) !void {
+    /// The attention of a layer with as many heads as the target's `like`.
+    fn attention(p: *Pack, comptime at: []const u8, layer: usize, like: usize) !void {
         const c = p.cfg;
         const wide = c.hidden_size;
-        const at = "model.layers.{d}.self_attn.";
-        const heads: u64 = c.heads(layer);
+        const heads: u64 = c.heads(like);
         try p.matrix(at ++ "q_a_proj.weight", .{layer}, &.{ c.q_lora_rank, wide });
         try p.float(at ++ "q_a_layernorm.weight", .{layer}, &.{c.q_lora_rank});
         try p.matrix(at ++ "q_b_proj.weight", .{layer}, &.{ heads * (c.qk_nope_head_dim + c.qk_rope_head_dim), c.q_lora_rank });
@@ -281,8 +298,12 @@ const Pack = struct {
         try p.float(at ++ "learnable_sink_param", .{layer}, &.{heads});
         try p.matrix(at ++ "o_proj.weight", .{layer}, &.{ wide, heads * c.v_head_dim });
         try p.float(at ++ "post_proj_norm.weight", .{layer}, &.{wide});
-        if (!c.indexed(layer)) return;
-        const index = at ++ "compressed_indexer.";
+    }
+
+    fn indexer(p: *Pack, layer: usize) !void {
+        const c = p.cfg;
+        const wide = c.hidden_size;
+        const index = "model.layers.{d}.self_attn.compressed_indexer.";
         const key = c.index_head_dim;
         try p.float(index ++ "query_projection.weight", .{layer}, &.{ c.index_n_heads * key, c.q_lora_rank });
         try p.float(index ++ "token_key_projection.weight", .{layer}, &.{ key, wide });
@@ -292,6 +313,28 @@ const Pack = struct {
         try p.float(index ++ "intra_group_ape", .{layer}, &.{ config.pool, key });
         try p.float(index ++ "key_norm.weight", .{layer}, &.{key});
         try p.float(index ++ "head_weight_projection.weight", .{layer}, &.{ c.index_n_heads, wide });
+    }
+
+    fn drafter(p: *Pack, d: *const Drafter) !void {
+        const wide = p.cfg.hidden_size;
+        const at = "model.dfly_layers.";
+        const each = at ++ "{d}.";
+        for (d.targets, 0..) |layer, i| {
+            try p.float(each ++ "input_layernorm.weight", .{i}, &.{wide});
+            try p.attention(each ++ "self_attn.", i, layer);
+            try p.float(each ++ "post_attention_layernorm.weight", .{i}, &.{wide});
+            try p.swiglu(each ++ "mlp.", .{i}, p.cfg.intermediate_size);
+        }
+        inline for (.{ "final_norm.weight", "mtp_fusion.enorm.weight", "mtp_fusion.hnorm.weight", "mtp_fusion.gate", "mtp_fusion.gate1", "mtp_fusion.gate2", "logit_correction.hidden_norm.weight", "logit_correction.embed_norm.weight" }) |name| try p.float(at ++ name, .{}, &.{wide});
+        const low: u64 = if (p.format.wide) 128 else 64;
+        try p.matrix(at ++ "mtp_fusion.eh_proj.weight", .{}, &.{ wide, 2 * wide });
+        try p.matrix(at ++ "logit_correction.gate_proj.weight", .{}, &.{ wide, 2 * wide });
+        try p.matrix(at ++ "logit_correction.up_proj.weight", .{}, &.{ wide, 2 * wide });
+        try p.matrix(at ++ "logit_correction.down_proj.weight", .{}, &.{ low, wide });
+        try p.matrix(at ++ "logit_correction.out_proj.weight", .{}, &.{ p.cfg.vocab_size, low });
+        try p.float(at ++ "logit_correction.slot_scale", .{}, &.{d.block - 1});
+        try p.float(at ++ "confidence_head.proj.weight", .{}, &.{ 1, wide + low });
+        try p.float(at ++ "confidence_head.proj.bias", .{}, &.{1});
     }
 
     fn file(p: *Pack) ![]const u8 {
@@ -329,7 +372,8 @@ pub fn files(a: std.mem.Allocator, format: Format, part: ?shard.Shard) ![]const 
         }
         try p.float(at ++ "input_layernorm.weight", .{i}, &.{wide});
         try p.float(at ++ "post_attention_layernorm.weight", .{i}, &.{wide});
-        try p.attention(i);
+        try p.attention(at ++ "self_attn.", i, i);
+        if (c.indexed(i)) try p.indexer(i);
         if (std.mem.indexOfScalar(u32, c.engram_layer_ids, @intCast(i + 1)) != null) try p.engram(i);
         if (c.mlp_layer_types[i] == .dense) {
             try p.swiglu(at ++ "mlp.", .{i}, c.intermediate_size);
@@ -348,6 +392,8 @@ pub fn files(a: std.mem.Allocator, format: Format, part: ?shard.Shard) ![]const 
         try p.swiglu(at ++ "mlp.shared_experts.", .{i}, inner);
         try p.float(at ++ "mlp.combine_output_norm.weight", .{i}, &.{wide});
     }
+    if (!config.draftOn(&parsed)) return error.FixtureConfig;
+    try p.drafter(config.drafter(&parsed).?);
     return a.dupe(fx.File, &.{
         .{ .name = "config.json", .bytes = json },
         .{ .name = "tokenizer.json", .bytes = try tokenizer.json(a, &.{}) },

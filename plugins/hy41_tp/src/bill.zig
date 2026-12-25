@@ -56,7 +56,7 @@ pub fn passRows(_: *const abi.Parsed, _: u64, widest: u32) callconv(.c) u32 {
 
 /// The bytes rank `rank` of a pair holds of the pack in `dir`, from the files' headers: a whole tensor counts with the part it cuts, one
 /// already cut for a rank with all of its bytes.
-pub fn rankBytes(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, c: *const Config, rank: u32) !u64 {
+pub fn rankBytes(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, p: *const abi.Parsed, rank: u32) !u64 {
     var d = try std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true });
     defer d.close(io);
     var sum: u64 = 0;
@@ -71,7 +71,7 @@ pub fn rankBytes(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, c: *const 
         var r = f.reader(io, &buf);
         const len = try r.interface.takeInt(u64, .little);
         if (len > max_header) return error.InvalidSafetensors;
-        sum += try headerBytes(arena.allocator(), try r.interface.readAlloc(arena.allocator(), @intCast(len)), c, rank);
+        sum += try headerBytes(arena.allocator(), try r.interface.readAlloc(arena.allocator(), @intCast(len)), p, rank);
     }
     return sum;
 }
@@ -79,7 +79,7 @@ pub fn rankBytes(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, c: *const 
 const max_header = 100_000_000;
 const Tensor = struct { dtype: []const u8, shape: []const u64, data_offsets: [2]u64 };
 
-fn headerBytes(a: std.mem.Allocator, json: []const u8, c: *const Config, rank: u32) !u64 {
+fn headerBytes(a: std.mem.Allocator, json: []const u8, p: *const abi.Parsed, rank: u32) !u64 {
     const doc = try std.json.parseFromSliceLeaky(std.json.ArrayHashMap(std.json.Value), a, json, .{});
     const meta = doc.map.get("__metadata__") orelse std.json.Value{ .object = .empty };
     const cut: TensorCut = try .parse(a, text(meta, TensorCut.part_key), text(meta, TensorCut.cut_key));
@@ -87,11 +87,11 @@ fn headerBytes(a: std.mem.Allocator, json: []const u8, c: *const Config, rank: u
     var it = doc.map.iterator();
     while (it.next()) |kv| {
         const name = kv.key_ptr.*;
-        if (!config.reads(name)) continue;
+        if (!config.reads(p, name)) continue;
         const t = try std.json.parseFromValueLeaky(Tensor, a, kv.value_ptr.*, .{ .ignore_unknown_fields = true });
         const bytes = try std.math.sub(u64, t.data_offsets[1], t.data_offsets[0]);
-        const own = if (cut.names.contains(name)) null else try config.partOf(c, name, t.shape, rank);
-        const held = if (own) |p| @divExact(bytes, p.len) * (p.to - p.from) else bytes;
+        const own = if (cut.names.contains(name)) null else try config.partOf(config.of(p), name, t.shape, rank);
+        const held = if (own) |x| @divExact(bytes, x.len) * (x.to - x.from) else bytes;
         // BF16 in the pack, F32 in the forward.
         sum += if (config.wide(name) and std.mem.eql(u8, t.dtype, "BF16")) 2 * held else held;
     }

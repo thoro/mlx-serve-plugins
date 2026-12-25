@@ -60,10 +60,10 @@ pub fn indexRows(cfg: *const Config, m: *const Indexer, c: *const Ctx, rows: *co
     const tokens = try g.a.dupe(Token, rows.tokens);
     defer g.a.free(tokens);
     for (tokens) |*t| t.at -= c.positions[t.user] / pool * pool;
-    for (open, c.caches[0..rows.users], c.positions) |*o, cache, at| {
+    for (open, c.caches[0..rows.users], c.positions, 0..) |*o, cache, at, u| {
         const before: c_int = @intCast(at % pool);
         o.* = .{};
-        if (before == 0 or before + c.rows < pool) continue;
+        if (before == 0 or before + @as(c_int, @intCast(rows.count(u))) < pool) continue;
         var view = try kv.view(c, cache, layer);
         defer kv.release(c, &view);
         const held: A = .{ .ctx = view.v.ctx };
@@ -115,7 +115,7 @@ pub fn picks(cfg: *const Config, m: *const Indexer, g: *Graph, rows: *const Rows
     }
     const out = try g.a.alloc(A, rows.users);
     defer g.a.free(out);
-    for (out, index, 0..) |*o, held, u| o.* = try chosen(g, try rows.of(g, q, u), try rows.of(g, share, u), held, rows.tokens[u * rows.each ..][0..rows.each], try rows.of(g, rows.indexed, u), @intCast(best));
+    for (out, index, 0..) |*o, held, u| o.* = try chosen(g, try rows.of(g, q, u), try rows.of(g, share, u), held, rows.tokens[rows.starts[u]..rows.starts[u + 1]], try rows.of(g, rows.indexed, u), @intCast(best));
     return try g.concat(out, 0);
 }
 

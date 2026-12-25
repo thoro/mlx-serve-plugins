@@ -18,7 +18,7 @@ const A = mlx.mlx_array;
 
 /// The link between them. Rank 0 hands in its part and lets rank 1 run up to the same collective; rank 1 joins the two and lets rank 0
 /// go on with the result.
-const Pair = struct {
+pub const Pair = struct {
     ranks: [2]Bench = undefined,
     contexts: [2]fiber.Context = undefined,
     at: usize = 0,
@@ -29,20 +29,22 @@ const Pair = struct {
     /// The parts the ids are read in; without any, 16 users read them, and two go on from a kept prompt.
     parts: ?[]const c_int = null,
     forwards: usize = 0,
+    /// What each rank does in place of reading the reference's ids.
+    job: ?*const fn (*Bench) anyerror!void = null,
     second: anyerror!void = {},
     done: bool = false,
 
     var current: *Pair = undefined;
 
     /// Both from the whole pack, or each from a pack with the part of rank `parts[rank]`.
-    fn open(p: *Pair, format: fixture.Format, parts: ?[2]u32) !void {
+    pub fn open(p: *Pair, format: fixture.Format, parts: ?[2]u32) !void {
         for (&p.ranks, 0..) |*b, rank| {
             errdefer if (rank == 1) p.ranks[0].close();
             try b.open(format, &.{ .ctx = p, .rank = @intCast(rank), .world_size = 2, .all_sum = &sum, .all_gather = &gather }, if (parts) |r| .{ .rank = r[rank], .size = 2 } else null);
         }
     }
 
-    fn close(p: *Pair) void {
+    pub fn close(p: *Pair) void {
         for (&p.ranks) |*b| b.close();
     }
 
@@ -99,6 +101,7 @@ const Pair = struct {
     }
 
     fn read(p: *Pair, rank: usize) !void {
+        if (p.job) |job| return job(&p.ranks[rank]);
         const parts = p.parts orelse {
             p.forwards = try p.ranks[rank].expectUsers() + try p.ranks[rank].expectRestored();
             return;
@@ -109,12 +112,11 @@ const Pair = struct {
         p.forwards = parts.len;
     }
 
-    /// Both ranks read the reference's ids in `parts`, or as several users, each held to its numbers, and say the same to the last bit.
-    fn expectNear(p: *Pair, parts: ?[]const c_int) !void {
+    /// Both ranks at once.
+    pub fn both(p: *Pair) !void {
         const stack = try testing.allocator.alignedAlloc(u8, .@"16", 16 << 20);
         defer testing.allocator.free(stack);
         current = p;
-        p.parts = parts;
         p.done = false;
         p.sums = 0;
         p.gathers = 0;
@@ -129,6 +131,12 @@ const Pair = struct {
         try p.second;
         try first;
         try testing.expect(p.done);
+    }
+
+    /// Both ranks read the reference's ids in `parts`, or as several users, each held to its numbers, and say the same to the last bit.
+    fn expectNear(p: *Pair, parts: ?[]const c_int) !void {
+        p.parts = parts;
+        try p.both();
         try testing.expectEqual(p.ranks[0].seen.final(), p.ranks[1].seen.final());
         try testing.expectEqual(2 * fixture.layers * p.forwards, p.sums);
         // The Engram rows and the logits.
@@ -164,7 +172,7 @@ test "hy41_tp: packs cut for the two ranks give what the whole pack does, and a 
 test "hy41_tp: a rank is billed what its load holds, every number once, from the whole pack and from its own" {
     var p: Pair = .{};
     for ([_]?[2]u32{ null, .{ 0, 1 } }) |parts| {
-        try p.open(.{ .bits = 4, .released = true }, parts);
+        try p.open(.{ .bits = 4, .released = true, .drafts = true }, parts);
         defer p.close();
         for (&p.ranks, 0..) |*b, rank| {
             var path: [std.fs.max_path_bytes]u8 = undefined;
@@ -180,18 +188,26 @@ test "hy41_tp: a rank is billed what its load holds, every number once, from the
     }
 }
 
-/// The bytes of all buffers `g` owns an array of.
+/// The bytes of all numbers `g` owns an array of, each once however many arrays show it.
 fn heldBytes(g: *const ops.Graph) !u64 {
-    var seen: std.AutoHashMapUnmanaged(usize, u64) = .empty;
-    defer seen.deinit(testing.allocator);
+    var parts: std.ArrayList([2]usize) = .empty;
+    defer parts.deinit(testing.allocator);
     for ([_][]const A{ g.owned.buf[0..g.owned.n], g.owned.heap.items }) |xs| for (xs) |x| {
         try ops.eval(x);
-        const at = try seen.getOrPutValue(testing.allocator, @intFromPtr(mlx.mlx_array_data_uint8(x)), 0);
-        at.value_ptr.* = @max(at.value_ptr.*, mlx.mlx_array_size(x) * mlx.mlx_array_itemsize(x));
+        const from = @intFromPtr(mlx.mlx_array_data_uint8(x));
+        try parts.append(testing.allocator, .{ from, from + mlx.mlx_array_size(x) * mlx.mlx_array_itemsize(x) });
     };
+    std.mem.sort([2]usize, parts.items, {}, struct {
+        fn before(_: void, x: [2]usize, y: [2]usize) bool {
+            return x[0] < y[0];
+        }
+    }.before);
     var sum: u64 = 0;
-    var it = seen.valueIterator();
-    while (it.next()) |n| sum += n.*;
+    var end: usize = 0;
+    for (parts.items) |p| {
+        sum += p[1] -| @max(p[0], end);
+        end = @max(end, p[1]);
+    }
     return sum;
 }
 

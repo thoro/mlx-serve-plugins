@@ -110,29 +110,28 @@ const Correction = struct {
 
     fn read(r: *const Reader) !Correction {
         const at = "model.dfly_layers.logit_correction.";
-        const both = try halves(r, try r.joined(at ++ "gate_proj", at ++ "up_proj", .{}, 0), 1);
-        const out = try r.matrix(at ++ "out_proj", .{});
+        const both = try halves(r, try r.joined(at ++ "gate_proj", at ++ "up_proj", .{}, 0));
         return .{
             .row_norm = try r.get(at ++ "hidden_norm.weight", .{}),
             .token_norm = try r.get(at ++ "embed_norm.weight", .{}),
             .row = both[0],
             .token = both[1],
             .down = try r.matrix(at ++ "down_proj", .{}),
-            .out = if (r.tp.world_size == 1) out else (try halves(r, out, 0))[r.tp.rank],
+            .out = try r.matrix(at ++ "out_proj", .{}),
             .scale = try r.get(at ++ "slot_scale", .{}),
         };
     }
 
-    /// The two halves of `m` along `axis`, in buffers of their own; `m` is let go.
-    fn halves(r: *const Reader, m: Matrix, axis: usize) ![2]Matrix {
+    /// The two halves of `m`'s columns, in buffers of their own; `m` is let go.
+    fn halves(r: *const Reader, m: Matrix) ![2]Matrix {
         var out: [2]Matrix = @splat(m);
         inline for (.{ "w", "s", "b" }) |part| if (@field(m, part).ctx != null) {
             const x = @field(m, part);
-            const n = @divExact(shape(x)[axis], 2);
+            const n = @divExact(shape(x)[1], 2);
             for (&out, 0..) |*o, k| {
                 var g = r.g.scope();
                 defer g.deinit();
-                @field(o, part) = try r.own(try g.sliceAxis(x, axis, @as(c_int, @intCast(k)) * n, @as(c_int, @intCast(k + 1)) * n));
+                @field(o, part) = try r.own(try g.sliceAxis(x, 1, @as(c_int, @intCast(k)) * n, @as(c_int, @intCast(k + 1)) * n));
             }
             r.g.drop(x);
         };

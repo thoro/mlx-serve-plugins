@@ -90,12 +90,11 @@ pub fn append(cfg: *const Config, m: *const Attention, c: *const Ctx, rows: *con
     }
     const kept = try g.a.alloc(A, 2 * rows.users);
     errdefer g.a.free(kept);
-    const each: u32 = @intCast(rows.each);
     const window: u32 = if (m.index != null) 0 else cfg.sliding_window;
     const ring = if (m.index != null) 0 else kit.config.sliding_ring.rows(window);
     for (views, c.caches, 0..) |*v, cache, u| {
         const k = try lone(g, try rows.of(g, own, u));
-        const newest = if (m.index != null) 0 else @min(c.positions[u] + each, window + each - 1);
+        const newest = if (m.index != null) 0 else @min(c.positions[u] + rows.count(u), window + rows.count(u) - 1);
         v.* = try kv.appendSliding(c, cache, k, try lone(g, try rows.of(g, extra, u)), newest, window, ring);
         kept[u] = .{ .ctx = v.k.ctx };
         kept[rows.users + u] = .{ .ctx = v.v.ctx };
@@ -104,20 +103,21 @@ pub fn append(cfg: *const Config, m: *const Attention, c: *const Ctx, rows: *con
 }
 
 /// This rank's part of the attention over the rows `x` `[rows, hidden]`, before the ranks' sum. They are the newest of what `held` holds.
-pub fn attention(cfg: *const Config, m: *const Attention, g: *Graph, rows: *const facts.Rows, held: *const Held, x: A) !A {
+/// `picked` takes the rows' `indexer.picks`.
+pub fn attention(cfg: *const Config, m: *const Attention, g: *Graph, rows: *const facts.Rows, held: *const Held, x: A, picked: *?A) !A {
     const angles = if (m.index != null) rows.indexed else rows.window;
     const keys = held.kept[0..rows.users];
     const beside = held.kept[rows.users..];
-    const each: u32 = @intCast(rows.each);
     const window = cfg.sliding_window;
     const q_low = try g.astype(try g.rmsNorm(try m.q_a.times(g, x), m.q_norm, cfg.rms_norm_eps), dtype(x));
     const picks = if (m.index) |*i| try indexer.picks(cfg, i, g, rows, beside, x, q_low) else null;
+    picked.* = picks;
     const reads = try g.a.alloc(fast.attn.Row, rows.tokens.len);
     defer g.a.free(reads);
     for (reads, rows.tokens, 0..) |*r, t, i| {
         const cap: u32 = @intCast(shape(keys[t.user])[2]);
         if (m.index != null) r.* = fast.indexer.run(t, picks != null, cap) else {
-            const end = cap - each + @as(u32, @intCast(i % rows.each)) + 1;
+            const end = cap - (rows.starts[t.user + 1] - @as(u32, @intCast(i))) + 1;
             r.* = .{ .user = t.user, .first = end -| window, .count = @min(end, window), .cap = cap };
         }
     }
@@ -141,7 +141,7 @@ fn lone(g: *Graph, x: A) !A {
 }
 
 /// The rows the cache keeps, from kv_a's product `x`: the latent normed, the rotary part turned.
-fn rowsOf(g: *Graph, x: A, norm: A, angles: A, eps: f32) !A {
+pub fn rowsOf(g: *Graph, x: A, norm: A, angles: A, eps: f32) !A {
     if (try fast.attn.kvRows(g, x, norm, angles, eps)) |y| return y;
     const rank = shape(norm)[0];
     const latent = try g.astype(try g.rmsNorm(try g.sliceAxis(x, 1, 0, rank), norm, eps), dtype(x));
@@ -149,7 +149,7 @@ fn rowsOf(g: *Graph, x: A, norm: A, angles: A, eps: f32) !A {
 }
 
 /// o_proj's input: every head's values times its gate. `bits` is zero for a `kv_b` of floats.
-fn attend(cfg: *const Config, g: *Graph, c: *const fast.attn.Call, bits: c_int) !A {
+pub fn attend(cfg: *const Config, g: *Graph, c: *const fast.attn.Call, bits: c_int) !A {
     if (try fast.attn.attend(g, c)) |y| return y;
     declined.note(.attention, fast.attn.refusal(g.s, c));
     const heads = shape(c.sinks)[0];

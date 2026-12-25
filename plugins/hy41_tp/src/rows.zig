@@ -1,5 +1,5 @@
 //! What all layers of a forward know of its rows: whose they are, where they stand, and how their rotary keys turn. The rows of all users go
-//! through the layers as one matrix, each user's `each` rows behind those of the one before it.
+//! through the layers as one matrix, each user's behind those of the one before it.
 
 const std = @import("std");
 const kit = @import("mlx_serve");
@@ -18,24 +18,30 @@ pub const Token = fast.indexer.Token;
 pub const Rows = struct {
     tokens: []const Token,
     users: usize,
-    each: usize,
+    /// Where each user's rows start, and the end of the last one's.
+    starts: []const u32,
     /// F32 `[rows, rotary]`, the cosines, then the sines: at each row's token on an indexed layer, at its group's first token there, and at
     /// its token on a window layer.
     indexed: A,
     group: A,
     window: A,
 
-    /// `by` is what `turns` gives. The arrays are `g`'s, the tokens its allocator's.
-    pub fn init(g: *Graph, by: A, c: *const Ctx) !Rows {
-        const each: usize = @intCast(c.rows);
+    /// `by` is what `turns` gives, `counts` the rows of each user where they are unlike. The arrays are `g`'s, the rest its allocator's.
+    pub fn init(g: *Graph, by: A, c: *const Ctx, counts: []const u32) !Rows {
         const users: usize = @intCast(c.slots);
-        const n = users * each;
+        const starts = try g.a.alloc(u32, users + 1);
+        errdefer g.a.free(starts);
+        starts[0] = 0;
+        for (starts[0..users], starts[1..], 0..) |from, *to, u| to.* = from + if (counts.len > 0) counts[u] else @as(u32, @intCast(c.rows));
+        const n = starts[users];
         const tokens = try g.a.alloc(Token, n);
         errdefer g.a.free(tokens);
+        for (c.positions[0..users], starts[0..users], starts[1..], 0..) |at, from, to, u| for (tokens[from..to], 0..) |*t, i| {
+            t.* = .{ .user = @intCast(u), .at = at + @as(u32, @intCast(i)) };
+        };
         const places = try g.a.alloc(f32, 3 * n);
         defer g.a.free(places);
-        for (tokens, 0..) |*t, i| {
-            t.* = .{ .user = @intCast(i / each), .at = c.positions[i / each] + @as(u32, @intCast(i % each)) };
+        for (tokens, 0..) |t, i| {
             places[i] = @floatFromInt(t.at);
             places[n + i] = @floatFromInt(t.at / config.pool * config.pool);
             places[2 * n + i] = places[i];
@@ -44,19 +50,33 @@ pub const Rows = struct {
         const both = try g.concat(&.{ try g.cos(angles), try g.sin(angles) }, 2);
         var sets: [3]A = undefined;
         for (&sets, 0..) |*s, i| s.* = try g.reshape(try g.sliceAxis(both, 0, @intCast(i), @intCast(i + 1)), &.{ @intCast(n), -1 });
-        return .{ .tokens = tokens, .users = users, .each = each, .indexed = sets[0], .group = sets[1], .window = sets[2] };
+        return .{ .tokens = tokens, .users = users, .starts = starts, .indexed = sets[0], .group = sets[1], .window = sets[2] };
     }
 
     pub fn deinit(r: *const Rows, g: *Graph) void {
         g.a.free(r.tokens);
+        g.a.free(r.starts);
+    }
+
+    /// Where these rows stand among `[users, each]` that hold as many for all, i32 `[rows]`.
+    pub fn within(r: *const Rows, g: *Graph, each: c_int) !A {
+        const at = try g.a.alloc(i32, r.tokens.len);
+        defer g.a.free(at);
+        for (at, r.tokens, 0..) |*o, t, i| o.* = @as(i32, @intCast(t.user)) * each + @as(i32, @intCast(i - r.starts[t.user]));
+        return g.fromSlice(i32, at, &.{@intCast(at.len)});
+    }
+
+    /// How many of them are user `u`'s.
+    pub fn count(r: *const Rows, u: usize) u32 {
+        return r.starts[u + 1] - r.starts[u];
     }
 
     /// The last row alone, of one user's. It lives no longer than `r`.
     pub fn last(r: *const Rows, g: *Graph) !Rows {
         return .{
-            .tokens = r.tokens[r.each - 1 ..],
+            .tokens = r.tokens[r.tokens.len - 1 ..],
             .users = 1,
-            .each = 1,
+            .starts = &.{ 0, 1 },
             .indexed = try lastOf(g, r.indexed),
             .group = try lastOf(g, r.group),
             .window = try lastOf(g, r.window),
@@ -65,7 +85,7 @@ pub const Rows = struct {
 
     /// The rows of user `u` in `x` `[rows, ..]`.
     pub fn of(r: *const Rows, g: *Graph, x: A, u: usize) !A {
-        return g.sliceAxis(x, 0, @intCast(u * r.each), @intCast((u + 1) * r.each));
+        return g.sliceAxis(x, 0, @intCast(r.starts[u]), @intCast(r.starts[u + 1]));
     }
 };
 

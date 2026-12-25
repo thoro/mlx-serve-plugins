@@ -30,7 +30,7 @@ pub fn dense(g: *Graph, m: *const SwiGlu, x: A) !A {
     return m.down.times(g, try gated(g, try m.gate_up.times(g, x)));
 }
 
-fn gated(g: *Graph, both: A) !A {
+pub fn gated(g: *Graph, both: A) !A {
     const n = @divExact(shape(both)[1], 2);
     return g.mul(try g.silu(try g.sliceAxis(both, 1, 0, n)), try g.sliceAxis(both, 1, n, 2 * n));
 }

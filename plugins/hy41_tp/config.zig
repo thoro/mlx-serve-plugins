@@ -4,6 +4,7 @@ const std = @import("std");
 const kit = @import("mlx_serve");
 const abi = kit.abi.plugin;
 const sliding_ring = kit.config.sliding_ring;
+const Drafter = @import("src/drafter.zig").Facts;
 
 const gpa = std.heap.c_allocator;
 
@@ -168,24 +169,68 @@ const Root = struct {
     video_token_id: u32,
     quantization_config: ?struct {} = null,
 };
-const Document = std.json.Parsed(Root);
+
+/// The drafter's keys, beside `text_config`.
+const DraftKeys = struct {
+    dfly_num_hidden_layers: u32,
+    dfly_target_kv_layers: []const u32,
+    dfly_target_index_layer: []const u32,
+    dfly_target_index_topk: u32,
+    dfly_mask_token_id: u32,
+    dfly_block_size: u32,
+    dfly_logit_correction_num_slots: u32,
+    dfly_rms_norm_eps: f32,
+    dfly_mtp_fusion: enum { fuse012 },
+    dfly_mlp_type: enum { dense },
+    dfly_context_local_window: ?u32,
+    dfly_sample_from_anchor: bool,
+    dfly_attn_causal: bool,
+    dfly_attn_post_proj_norm: bool,
+    dfly_enable_logit_correction: bool,
+    dfly_enable_confidence_head: bool,
+    dfly_confidence_head_with_lc: bool,
+    dfly_has_own_lm_head: bool,
+    dfly_enable_hidden_correction: bool,
+    dfly_enable_ihc: bool,
+
+    /// Null: a form of the drafter this plugin does not serve.
+    fn facts(k: *const DraftKeys, c: *const Config) ?Drafter {
+        const layers = k.dfly_target_kv_layers;
+        if (layers.len == 0 or layers.len != k.dfly_num_hidden_layers or !std.mem.eql(u32, layers, k.dfly_target_index_layer)) return null;
+        for (layers, 0..) |l, i| if (l >= c.num_hidden_layers or !c.indexed(l) or (i > 0 and l <= layers[i - 1])) return null;
+        // The kernels take blocks of 8 rows for 16 users.
+        if (k.dfly_block_size < 2 or k.dfly_block_size > 8 or k.dfly_logit_correction_num_slots != k.dfly_block_size - 1) return null;
+        if (k.dfly_mask_token_id >= c.vocab_size or k.dfly_target_index_topk != c.index_topk or k.dfly_rms_norm_eps != c.rms_norm_eps) return null;
+        for ([_]bool{ k.dfly_sample_from_anchor, k.dfly_attn_causal, k.dfly_attn_post_proj_norm, k.dfly_enable_logit_correction, k.dfly_enable_confidence_head, k.dfly_confidence_head_with_lc }) |on| if (!on) return null;
+        if (k.dfly_has_own_lm_head or k.dfly_enable_hidden_correction or k.dfly_enable_ihc or k.dfly_context_local_window != null) return null;
+        return .{ .targets = layers, .mask_id = k.dfly_mask_token_id, .block = k.dfly_block_size };
+    }
+};
+
+const Document = struct {
+    json: std.json.Parsed(Root),
+    /// The pack's drafter, whether this load uses it or not.
+    drafter: ?Drafter,
+};
+
+/// Whether the host runs a plugin's draft rounds on both ranks of a pair. On another one the plugin loads no drafter.
+const host_drafts = "tensor_drafts";
 
 fn refuse(comptime why: []const u8) abi.Verdict {
     return .refuse(.unsupported, "hy41_tp: " ++ why);
 }
 
 pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.Str, span: ?*const abi.LayerSpan, stub: bool, out: *abi.Parsed) callconv(.c) abi.Verdict {
-    _ = settings_json;
     if (span != null) return refuse("no layer split");
     const doc = gpa.create(Document) catch return .refuse(.failed, "hy41_tp: out of memory");
     // The host frees `config_json` after this call.
-    doc.* = std.json.parseFromSlice(Root, gpa, config_json.slice(), .{ .ignore_unknown_fields = true, .allocate = .alloc_always }) catch {
+    doc.* = .{ .drafter = null, .json = std.json.parseFromSlice(Root, gpa, config_json.slice(), as_named) catch {
         gpa.destroy(doc);
         return refuse("config.json lacks a key of the Hy4.1-flash release, or gives one a value this plugin does not know");
-    };
-    const c = &doc.value.text_config;
+    } };
+    const c = &doc.json.value.text_config;
     out.* = .{ .private = doc };
-    if (doc.value.quantization_config != null) {
+    if (doc.json.value.quantization_config != null) {
         freeParsed(out);
         return refuse("reads its own weight layout only (README), not one named by a quantization_config, as the release's INT4 pack and EXL3 packs are");
     }
@@ -217,54 +262,98 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
     };
     kit.generation.addEos(&out.shell, c.eos_token_id);
     out.cache.sliding_ring = sliding_ring.rows(c.sliding_window);
+    if (std.json.parseFromSliceLeaky(DraftKeys, doc.json.arena.allocator(), config_json.slice(), as_named)) |keys| {
+        doc.drafter = keys.facts(c);
+    } else |_| {}
+    if (@hasField(abi.Caps, host_drafts)) if (draftsAllowed(settings_json.slice()) and draftOn(out)) {
+        @field(out.caps, host_drafts) = true;
+    };
     if (!stub) kit.generation.apply(dir, &out.shell);
     return .ok;
+}
+
+const as_named: std.json.ParseOptions = .{ .ignore_unknown_fields = true, .allocate = .alloc_always };
+
+/// Whether a model's settings leave its drafter on; `--no-mtp` writes them too.
+fn draftsAllowed(settings_json: []const u8) bool {
+    const settings = std.json.parseFromSlice(struct { mtp: ?std.json.Value = null }, gpa, settings_json, .{ .ignore_unknown_fields = true }) catch return true;
+    defer settings.deinit();
+    const v = settings.value.mtp orelse return true;
+    return v != .bool or v.bool;
+}
+
+/// Asks the host for the draft rounds of the pack's drafter, if it has one this plugin serves. The load brings it then.
+pub fn draftOn(p: *abi.Parsed) bool {
+    const f = document(p).drafter orelse return false;
+    p.caps.slot_state = true;
+    p.spec.native_stages = @intCast(f.targets.len);
+    // With the committed token before the drafts.
+    p.spec.native_block = f.block;
+    return true;
+}
+
+/// The drafter this load brings.
+pub fn drafter(p: *const abi.Parsed) ?*const Drafter {
+    return if (p.spec.native_stages > 0) &document(p).drafter.? else null;
+}
+
+/// What the load's log says of it.
+pub fn draftState(p: *const abi.Parsed) []const u8 {
+    if (drafter(p) != null) return "on";
+    if (document(p).drafter == null) return "off, the pack has none that this plugin knows";
+    return if (@hasField(abi.Caps, host_drafts)) "off by the settings" else "off, this server runs none on a pair";
 }
 
 pub fn freeParsed(p: *abi.Parsed) callconv(.c) void {
     if (p.private) |ptr| {
         const doc: *Document = @ptrCast(@alignCast(ptr));
-        doc.deinit();
+        doc.json.deinit();
         gpa.destroy(doc);
     }
     p.private = null;
 }
 
-fn root(p: *const abi.Parsed) *const Root {
-    const doc: *const Document = @ptrCast(@alignCast(p.private.?));
-    return &doc.value;
+fn document(p: *const abi.Parsed) *const Document {
+    return @ptrCast(@alignCast(p.private.?));
 }
 
 pub fn of(p: *const abi.Parsed) *const Config {
-    return &root(p).text_config;
+    return &document(p).json.value.text_config;
 }
 
 /// The tokens Engram adds nothing at: padding, and the places of images and videos.
 pub fn silent(p: *const abi.Parsed) [3]u32 {
-    return .{ root(p).text_config.engram_pad_id, root(p).image_token_id, root(p).video_token_id };
+    const root = &document(p).json.value;
+    return .{ root.text_config.engram_pad_id, root.image_token_id, root.video_token_id };
 }
 
 /// Tokens a key of the index stands for: the kernels know no other number.
 pub const pool = 4;
 
-/// Whether the text model reads the pack's tensor `name`: not the draft layers' and not the image tower's.
-pub fn reads(name: []const u8) bool {
+const draft_layers = "model.dfly_layers.";
+
+/// Whether this load reads the pack's tensor `name`: not the image tower's, and the drafter's only if it drafts.
+pub fn reads(p: *const abi.Parsed, name: []const u8) bool {
+    if (std.mem.startsWith(u8, name, draft_layers)) return drafter(p) != null;
     for ([_][]const u8{ "model.layers.", "model.embed_tokens.", "model.hc_head.", "model.norm.", "lm_head." }) |at| if (std.mem.startsWith(u8, name, at)) return true;
     return false;
 }
 
-/// Whether the forward needs the tensor `name` in F32, whatever type the pack has it in: the router, and the norms that kernels apply.
+/// Whether the forward needs the tensor `name` in F32, whatever type the pack has it in: the router, and the norms and sinks that kernels
+/// apply.
 pub fn wide(name: []const u8) bool {
     if (std.mem.eql(u8, name, "model.norm.weight")) return true;
-    const own = partName(name) orelse return false;
-    const all = [_][]const u8{ "input_layernorm", "self_attn.kv_a_layernorm", "self_attn.compressed_indexer.token_key_norm", "self_attn.post_proj_norm", "post_attention_layernorm", "mlp.gate", "mlp.post_fc2_norm", "mlp.combine_output_norm" };
+    const own = partName(target_layers, name) orelse partName(draft_layers, name) orelse return false;
+    // The release has the drafter's sinks in BF16, the target's in F32.
+    const all = [_][]const u8{ "input_layernorm", "self_attn.learnable_sink_param", "self_attn.kv_a_layernorm", "self_attn.compressed_indexer.token_key_norm", "self_attn.post_proj_norm", "post_attention_layernorm", "mlp.gate", "mlp.post_fc2_norm", "mlp.combine_output_norm" };
     for (all) |x| if (std.mem.eql(u8, own, x)) return true;
     return false;
 }
 
-/// A layer's tensor `name` without the layer and without what a matrix's three parts end in.
-fn partName(name: []const u8) ?[]const u8 {
-    const layers = "model.layers.";
+const target_layers = "model.layers.";
+
+/// The tensor `name` of one of the `layers` without the layer and without what a matrix's three parts end in.
+fn partName(layers: []const u8, name: []const u8) ?[]const u8 {
     if (!std.mem.startsWith(u8, name, layers)) return null;
     const at = std.mem.indexOfScalarPos(u8, name, layers.len, '.') orelse return null;
     return stemOf(name[at + 1 ..]);
@@ -279,10 +368,10 @@ fn stemOf(name: []const u8) []const u8 {
 /// rows and half of the up rows behind them; `heads`, an Engram table's rows by hash heads, each rank those of one n-gram length.
 pub const Cut = enum { rows, cols, vec, gate_up, heads };
 
-/// Null: each rank holds the pack's tensor `name` whole.
+/// Null: each rank holds the pack's tensor `name` whole. Of the drafter it holds all but the last matrix, whose rows are the vocabulary.
 pub fn cutOf(name: []const u8) ?Cut {
-    if (std.mem.eql(u8, stemOf(name), "lm_head")) return .rows;
-    const own = partName(name) orelse return null;
+    for ([_][]const u8{ "lm_head", draft_layers ++ "logit_correction.out_proj" }) |x| if (std.mem.eql(u8, stemOf(name), x)) return .rows;
+    const own = partName(target_layers, name) orelse return null;
     const rules = [_]struct { []const u8, Cut }{
         .{ "self_attn.q_b_proj", .rows },
         .{ "self_attn.kv_b_proj", .rows },
@@ -334,7 +423,7 @@ pub fn partOf(c: *const Config, name: []const u8, whole: []const u64, rank: u32)
 }
 
 fn layerOf(name: []const u8) !u32 {
-    var words = std.mem.splitScalar(u8, name["model.layers.".len..], '.');
+    var words = std.mem.splitScalar(u8, name[target_layers.len..], '.');
     return std.fmt.parseInt(u32, words.first(), 10) catch error.WeightLayout;
 }
 
@@ -434,6 +523,8 @@ test "hy41_tp: a pair shares heads, inner widths, hash heads and the vocabulary;
         .{ at ++ "hc_attn_layer.hc_pre.hc_fn", null },
         .{ "model.embed_tokens.weight", null },
         .{ "model.dfly_layers.0.mlp.down_proj.weight", null },
+        .{ "model.dfly_layers.logit_correction.gate_proj.weight", null },
+        .{ "model.dfly_layers.logit_correction.out_proj.scales", .rows },
     }) |k| {
         errdefer std.debug.print("{s}\n", .{k[0]});
         try testing.expectEqual(k[1], cutOf(k[0]));
@@ -468,6 +559,36 @@ test "hy41_tp: another weight layout, a missing key, an unknown word and a shape
         try testing.expectEqual(abi.Verdict.Code.unsupported, v.code);
         try testing.expect(std.mem.indexOf(u8, v.why.slice(), k.why) != null);
     }
+}
+
+test "hy41_tp: a load drafts by the drafter's own keys, and without it when they name another form" {
+    var p: abi.Parsed = .{};
+    try testing.expect(parseJson(fixture.config_json, &p).isOk());
+    defer freeParsed(&p);
+    try testing.expectEqual(@hasField(abi.Caps, host_drafts), drafter(&p) != null);
+    try testing.expect(draftOn(&p) and p.caps.slot_state);
+    try testing.expectEqual([2]u32{ 2, 8 }, .{ p.spec.native_stages, p.spec.native_block });
+    const d = drafter(&p).?;
+    try testing.expectEqualSlices(u32, &.{ 1, 5 }, d.targets);
+    try testing.expectEqual([2]u32{ 245, 8 }, .{ d.mask_id, d.block });
+    for ([_][2][]const u8{
+        .{ "\"dfly_target_kv_layers\":[1,5]", "\"dfly_target_kv_layers\":[1,4]" },
+        .{ "\"dfly_num_hidden_layers\":2", "\"dfly_num_hidden_layers\":3" },
+        .{ "\"fuse012\"", "\"fuse0\"" },
+        .{ "\"dfly_enable_ihc\":false", "\"dfly_enable_ihc\":true" },
+        .{ "\"dfly_attn_causal\":true", "\"dfly_attn_causal\":false" },
+        .{ "\"dfly_context_local_window\":null", "\"dfly_context_local_window\":64" },
+        .{ "\"dfly_mask_token_id\"", "\"unread\"" },
+    }) |k| {
+        const json = try std.mem.replaceOwned(u8, testing.allocator, fixture.config_json, k[0], k[1]);
+        defer testing.allocator.free(json);
+        try testing.expect(!std.mem.eql(u8, json, fixture.config_json));
+        var other: abi.Parsed = .{};
+        try testing.expect(parseJson(json, &other).isOk());
+        defer freeParsed(&other);
+        try testing.expect(!draftOn(&other) and drafter(&other) == null and !other.caps.slot_state);
+    }
+    for ([_][]const u8{ "", "{}", "{\"mtp\":true}", "{\"mtp\":false}" }, [_]bool{ true, true, true, false }) |json, on| try testing.expectEqual(on, draftsAllowed(json));
 }
 
 test "hy41_tp: two ranks need whole groups in each half" {
