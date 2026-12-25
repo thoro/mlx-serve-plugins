@@ -12,6 +12,8 @@ const Array = l.Array;
 pub fn needNax() !void {
     if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
     if (mlx.noGpuBackend() or mlx.virtualGpu() or !kit.mlx_device.naxAvailable()) return error.SkipZigTest;
+    // As the server does: MLX by itself rounds the rows of its large quantized products to 8 bits.
+    kit.mlx_state.applyMlxInt8Pin();
 }
 
 /// A stream the tests build arrays on, whether or not there is a GPU.

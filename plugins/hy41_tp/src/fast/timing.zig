@@ -23,6 +23,8 @@ const groups = .{ .attention = attention, .router = router, .experts = routed, .
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
     mlx.installErrorHandler();
+    // The products that the server takes, not MLX's 8-bit ones.
+    kit.mlx_state.applyMlxInt8Pin();
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or !l.ready(mlx.gpuStream())) std.process.fatal("these kernels need a Metal GPU with matrix units", .{});
     var known = false;
     inline for (@typeInfo(@TypeOf(groups)).@"struct".field_names) |name| if (args.len < 2 or std.mem.eql(u8, args[1], name)) {
