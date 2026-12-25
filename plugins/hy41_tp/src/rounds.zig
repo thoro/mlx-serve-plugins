@@ -132,11 +132,11 @@ const Gain = struct {
 /// The rounds a group goes without the drafter once its drafts cost more than they bring. Then it tries again.
 const rest_rounds = 32;
 
-/// A round's ms by its rows, the drafter's included: estimates for two M5 Ultra, of which only the ratios matter; `zig build timing -- steps`
-/// prints the steps and the drafter's passes anew. Several requests' rounds go by it; one request's by what the host has timed.
-const group_ms: [max_rows + 1]f32 = blk: {
+/// A group round's ms by its rows, without the drafter's, on two M5 Ultra; only the ratios matter. Other kernels need other numbers:
+/// `zig build timing -- steps` prints a guess, a server's own rounds are better. One request's rounds go by what the host has timed.
+const trunk_ms: [max_rows + 1]f32 = blk: {
     const at = [_]f32{ 1, 2, 4, 8, 16, 32, 64, 128 };
-    const ms = [_]f32{ 10, 11, 13.5, 18, 26, 36, 48, 61 };
+    const ms = [_]f32{ 13.4, 15.3, 18.6, 24, 32.5, 48, 70, 96 };
     var out: [max_rows + 1]f32 = undefined;
     out[0] = 0;
     var k: usize = 0;
@@ -147,13 +147,13 @@ const group_ms: [max_rows + 1]f32 = blk: {
     break :blk out;
 };
 
-fn groupMs(rows: f32) f32 {
-    return group_ms[@min(max_rows, @as(usize, @intFromFloat(@round(rows))))];
+fn trunkMs(rows: f32) f32 {
+    return trunk_ms[@min(max_rows, @as(usize, @intFromFloat(@round(rows))))];
 }
 
-/// The drafter's part of `group_ms`, by the requests it drafts for. The blocks of more are shorter, and its pass is no longer.
+/// What the drafter adds, by the requests it drafts for. The blocks of more are shorter, and its pass is no longer.
 fn drafterMs(requests: usize) f32 {
-    return if (requests == 0) 0 else 1.75 + 0.284 * @as(f32, @floatFromInt(@min(requests, max_rows / 7) - 1));
+    return if (requests == 0) 0 else 4 + 0.4 * @as(f32, @floatFromInt(@min(requests, max_rows / 7) - 1));
 }
 
 /// The drafts of each of `requests` blocks of up to `most`: the drafter reads all blocks in one pass, of no more rows than a round has.
@@ -255,7 +255,11 @@ pub const Rounds = struct {
             o.* = r.records.getPtr(l.slot).?.offer(l);
         }
         // Two ranks may never choose by their own clocks: they would read unlike rows. `round_ms` is rank 0's on both.
-        if (lanes.len > 1) budget.share(offers[0..lanes.len], &group_ms) else {
+        if (lanes.len > 1) {
+            var ms = trunk_ms;
+            for (ms[1..]) |*x| x.* += drafterMs(n);
+            budget.share(offers[0..lanes.len], &ms);
+        } else {
             // The host has weighed its copy, and times rounds whole before it knows what a row costs.
             const timed = fs[0].round_ms.slice();
             if (lanes[0].from != .drafter or timed.len <= lanes[0].n) return;
@@ -438,9 +442,8 @@ pub const Rounds = struct {
                 tokens += @floatFromInt(out.round.accepted);
             },
         };
-        const idle = drafterMs(lanes.len) - drafterMs(drafting);
-        const with = (tokens + more_tokens) / (groupMs(rows + more_rows) - idle);
-        const without = tokens / (groupMs(rows) - drafterMs(lanes.len));
+        const with = (tokens + more_tokens) / (trunkMs(rows + more_rows) + drafterMs(drafting));
+        const without = tokens / trunkMs(rows);
         if (drafting == 0 or with >= 0.95 * without) return;
         for (lanes) |*l| {
             const x = r.records.getPtr(l.slot).?;

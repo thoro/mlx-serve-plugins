@@ -846,7 +846,7 @@ fn lanes(io: std.Io) !void {
 
 // ── a whole step ──
 
-/// What the parts above add up to in a decode step of the model's 42 layers, the first of them dense, for `group_ms` in rounds.zig: one user's
+/// What the parts above add up to in a decode step of the model's 42 layers, the first of them dense, for `trunk_ms` in rounds.zig: one user's
 /// rows up to 8, 16 users' from 16 on. One Mac cannot time the link: its sums and exchanges are an estimate here. A pass of the drafter stands
 /// beside it. Then what the first runs add, in the order a server meets them: a prompt's pass, steps of more and more rows, longer texts. Only a
 /// process that has run nothing else shows them all.
