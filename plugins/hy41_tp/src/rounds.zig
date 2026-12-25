@@ -139,7 +139,7 @@ const most_rest = 4 * rest_rounds;
 /// `zig build timing -- steps` prints a guess, a server's own rounds are better. One request's rounds go by what the host has timed.
 const trunk_ms: [max_rows + 1]f32 = blk: {
     const at = [_]f32{ 1, 2, 4, 8, 16, 32, 64, 128 };
-    const ms = [_]f32{ 13.4, 15.3, 18.6, 24, 32.5, 48, 70, 96 };
+    const ms = [_]f32{ 13.1, 15.3, 18.6, 26.8, 34.1, 47.3, 70, 96 };
     var out: [max_rows + 1]f32 = undefined;
     out[0] = 0;
     var k: usize = 0;
