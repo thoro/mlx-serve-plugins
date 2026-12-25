@@ -94,8 +94,8 @@ const Record = struct {
     }
 };
 
-/// A round's ms by its rows, the drafter's included: estimates for two M5 Ultra, of which only the ratios matter. Several requests' rounds go
-/// by it; one request's by what the host has timed.
+/// A round's ms by its rows, the drafter's included: estimates for two M5 Ultra, of which only the ratios matter; `zig build timing -- steps`
+/// prints the line anew. Several requests' rounds go by it; one request's by what the host has timed.
 const group_ms: [max_rows + 1]f32 = blk: {
     const at = [_]f32{ 1, 2, 4, 8, 16, 32, 64, 128 };
     const ms = [_]f32{ 10, 11, 13.5, 18, 26, 36, 48, 61 };
@@ -219,6 +219,7 @@ pub const Rounds = struct {
             };
             o.* = r.records.getPtr(l.slot).?.offer(l);
         }
+        // Two ranks may never choose by their own clocks: they would read unlike rows. `round_ms` is rank 0's on both.
         if (lanes.len > 1) budget.share(offers[0..lanes.len], &group_ms) else {
             // The host has weighed its copy, and times rounds whole before it knows what a row costs.
             const timed = fs[0].round_ms.slice();
@@ -230,8 +231,8 @@ pub const Rounds = struct {
         for (lanes, offers[0..lanes.len]) |*l, o| l.n = @intCast(o.take);
     }
 
-    /// Fills `lanes`, asked for by `fs`, with drafts: those begun ahead, or new ones. Waits for them: how many rows the round reads hangs on
-    /// them, and a clock may not decide it, as each rank has its own.
+    /// Fills `lanes`, asked for by `fs`, with drafts: those begun ahead, or new ones. Waits for them: whether they are ready is each rank's own
+    /// clock, and how many rows the round reads hangs on them.
     fn guess(r: *Rounds, g: *Graph, fs: []const *const abi.Forward, lanes: []const *Lane) !void {
         var rows: [max_users]usize = undefined;
         const made = if (r.ahead) |*x| for (lanes, rows[0..lanes.len]) |l, *row| {
