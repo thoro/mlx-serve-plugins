@@ -585,6 +585,8 @@ const Router = struct {
     cfg: Config,
     x: Array,
     each: [most]ff.Experts,
+    /// The product without the pick.
+    product: bool = false,
 
     fn init(g: *Graph) !Router {
         // What the choice of the experts reads of either.
@@ -601,14 +603,17 @@ const Router = struct {
 
     fn at(x: *Router, io: std.Io, g: *Graph, rows: usize) !f64 {
         x.x = try normal(g, &.{ @intCast(rows), hidden }, .float32, 1);
-        return time(io, most, hidden * 512 * 4, "{d} rows", .{rows}, x);
+        return time(io, most, hidden * 512 * 4, "{d} rows{s}", .{ rows, if (x.product) ", the product alone" else "" }, x);
     }
 
     /// The plugin's own choice of the experts. The small launch that makes a layer's rows wait for the picks before them stands for the one
     /// that makes them F32 in the model.
     pub fn build(r: *const Router, g: *Graph, layers: usize, first: Array) !Array {
         var x = try g.add(r.x, first);
-        for (r.each[0..layers]) |*m| x = try g.add(r.x, try g.sliceAxis((try ff.route(g, &r.cfg, m, x)).weights, 1, 0, 1));
+        for (r.each[0..layers]) |*m| {
+            const y = if (r.product) try g.matmul(x, try g.transpose(m.router, &.{ 1, 0 })) else (try ff.route(g, &r.cfg, m, x)).weights;
+            x = try g.add(r.x, try g.sliceAxis(y, 1, 0, 1));
+        }
         return x;
     }
 };
@@ -617,7 +622,10 @@ fn router(io: std.Io) !void {
     var g = Graph.init(std.heap.c_allocator, mlx.gpuStream());
     defer g.deinit();
     var x: Router = try .init(&g);
-    for ([_]usize{ 1, 8, 16, 128, 2048 }) |rows| _ = try x.at(io, &g, rows);
+    for ([_]bool{ false, true }) |product| {
+        x.product = product;
+        for ([_]usize{ 1, 8, 16, 128, 2048 }) |rows| _ = try x.at(io, &g, rows);
+    }
 }
 
 // ── hyper-connections ──
