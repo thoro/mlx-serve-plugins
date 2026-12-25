@@ -140,16 +140,18 @@ const Correction = struct {
     }
 };
 
-/// What the target's latest forward leaves for the drafter, for every row it read, one user's behind the other's.
-pub const Left = struct {
-    /// The target layers the drafter reads.
+/// What a forward of the target and the drafter tell each other beside the table's call.
+pub const Side = struct {
+    /// How many of the forward's rows each user has, where they are unlike; the others count for nothing.
+    counts: []const u32 = &.{},
+    /// The target layers the drafter reads. What follows is what a forward leaves of its rows, one user's behind the other's.
     layers: []const u32,
     /// `[rows, hidden]`, behind the final norm.
     hidden: A = .{},
     /// Of each of `layers`: `indexer.picks`, `[rows, best]`.
     picks: []?A,
 
-    pub fn clear(l: *Left) void {
+    pub fn clear(l: *Side) void {
         if (l.hidden.ctx != null) _ = mlx.mlx_array_free(l.hidden);
         l.hidden = .{};
         for (l.picks) |*p| if (p.*) |x| {
@@ -287,9 +289,11 @@ fn pick(d: *const Drafter, t: *const Target, g: *Graph, h: A, first: A, blocks: 
         const token = try normed(g, try g.take(t.embed, before, 0), c.token_norm, eps);
         const both = try g.add(try slot(g, from_row, k), try c.token.times(g, token));
         const low = try g.mul(try c.down.times(g, try ff.gated(g, both)), try g.astype(try g.sliceAxis(c.scale, 0, k, k + 1), dtype(h)));
-        before = try best(g, t.tp, try g.add(try slot(g, logits, k), try c.out.times(g, low)));
+        const says = try g.sigmoid(try g.astype(try g.add(try slot(g, sure, k), try g.matmul(low, d.sure[1])), .float32));
+        const picked = try best(g, t.tp, try g.add(try slot(g, logits, k), try c.out.times(g, low)), says);
+        before = picked.ids;
         id.* = try g.reshape(before, &.{ users, 1 });
-        o.* = try g.sigmoid(try g.astype(try g.add(try slot(g, sure, k), try g.matmul(low, d.sure[1])), .float32));
+        o.* = picked.beside.?;
     }
     return .{ .ids = try g.concat(ids, 1), .sure = try g.concat(odds, 1) };
 }
@@ -304,17 +308,20 @@ fn slot(g: *Graph, x: A, k: c_int) !A {
     return g.reshape(try g.sliceAxis(x, 1, k, k + 1), &.{ shape(x)[0], shape(x)[2] });
 }
 
-/// The likeliest token i32 `[rows]` of the whole vocabulary, from this rank's part of the logits.
-pub fn best(g: *Graph, tp: weights.Tp, logits: A) !A {
+/// The likeliest token i32 `[rows]` of the whole vocabulary, from this rank's part of the logits. `beside`, F32 `[rows, 1]`, comes back as
+/// rank 0 has it: two GPUs need not agree on its last bit, and the ranks must decide alike.
+pub fn best(g: *Graph, tp: weights.Tp, logits: A, beside: ?A) !struct { ids: A, beside: ?A } {
     const own = try g.astype(try g.argmax(logits, 1, true), .int32);
-    if (!tp.active()) return g.reshape(own, &.{-1});
+    if (!tp.active()) return .{ .ids = try g.reshape(own, &.{-1}), .beside = beside };
     const rows = shape(logits)[0];
     const from: f32 = @floatFromInt(@as(c_int, @intCast(tp.rank)) * shape(logits)[1]);
     // An F32 holds a token's id exactly.
-    const mine = try g.concat(&.{ try g.astype(try g.takeAlong(logits, own, 1), .float32), try g.addScalar(try g.astype(own, .float32), from) }, 1);
-    const both = try weights.gathered(g, tp, mine, 1);
-    const second = try g.less(try g.sliceAxis(both, 1, 0, 1), try g.sliceAxis(both, 1, 2, 3));
-    return g.astype(try g.reshape(try g.where(second, try g.sliceAxis(both, 1, 3, 4), try g.sliceAxis(both, 1, 1, 2)), &.{rows}), .int32);
+    const mine = [_]A{ try g.astype(try g.takeAlong(logits, own, 1), .float32), try g.addScalar(try g.astype(own, .float32), from), beside orelse .{} };
+    const n: c_int = if (beside == null) 2 else 3;
+    const both = try weights.gathered(g, tp, try g.concat(mine[0..@intCast(n)], 1), 1);
+    const second = try g.less(try g.sliceAxis(both, 1, 0, 1), try g.sliceAxis(both, 1, n, n + 1));
+    const ids = try g.where(second, try g.sliceAxis(both, 1, n + 1, n + 2), try g.sliceAxis(both, 1, 1, 2));
+    return .{ .ids = try g.astype(try g.reshape(ids, &.{rows}), .int32), .beside = if (beside == null) null else try g.sliceAxis(both, 1, 2, 3) };
 }
 
 fn normed(g: *Graph, x: A, w: A, eps: f32) !A {

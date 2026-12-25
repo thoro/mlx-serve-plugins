@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const kit = @import("mlx_serve");
+const budget = @import("budget.zig");
 const drafter = @import("drafter.zig");
 const fast = @import("fast/fast.zig");
 
@@ -13,6 +14,7 @@ const ops = kit.mlx_ops;
 const A = mlx.mlx_array;
 const Graph = ops.Graph;
 const Verdict = abi.Verdict;
+const learned = kit.spec.rounds;
 const shape = ops.shape;
 
 const max_users = fast.attn.max_users;
@@ -43,18 +45,68 @@ const Trail = struct {
     }
 };
 
-/// A request in a round. Its block is `first` and `n` guesses.
+/// A request in a round. Its block is `ids[0]`, the committed token, and `n` guesses.
 const Lane = struct {
     slot: u32,
     /// Tokens before the block.
     at: u32,
-    first: u32,
+    ids: [abi.max_round_tokens]u32 = undefined,
     n: u32 = 0,
+    /// The guesses are the drafter's, which is `sure` of each; else the host's copy.
     drafted: bool = true,
+    sure: [budget.max_drafts]f32 = undefined,
 
     fn same(l: *const Lane, o: *const Lane) bool {
-        return l.slot == o.slot and l.at == o.at and l.first == o.first;
+        return l.slot == o.slot and l.at == o.at and l.ids[0] == o.ids[0];
     }
+
+    fn block(l: *const Lane) []const u32 {
+        return l.ids[0 .. 1 + l.n];
+    }
+};
+
+/// What is kept of a request until the host releases its slot.
+const Record = struct {
+    const idle_keep = 0.9;
+
+    /// How often guesses the drafter was as sure of have stayed: the head is too sure, and not alike for all texts.
+    drafts: learned.Calibration = .{ .head = true },
+    copies: learned.CopyStats = .{},
+    /// A round broke off with some of its caches moved on: no other may follow.
+    broken: bool = false,
+
+    fn offer(r: *const Record, l: *const Lane) budget.Offer {
+        var each: [budget.max_drafts]f32 = undefined;
+        for (each[0..l.n], l.sure[0..l.n]) |*p, c| p.* = if (l.drafted) r.drafts.probability(c) else r.copies.probability(learned.CopyStats.STRONG);
+        return .init(each[0..l.n]);
+    }
+
+    /// The round of `l` kept `accepted` of its guesses.
+    fn learn(r: *Record, l: *const Lane, accepted: u32) void {
+        // A round without a guess teaches nothing. What is known fades then, or one run of misses would end the drafts for good.
+        if (l.n == 0) for (&r.drafts.hit, &r.drafts.seen) |*hit, *seen| {
+            hit.* *= idle_keep;
+            seen.* *= idle_keep;
+        };
+        if (l.n == 0) return;
+        if (!l.drafted) return r.copies.observe(learned.CopyStats.STRONG, l.n, accepted);
+        for (l.sure[0..@min(l.n, accepted + 1)], 0..) |c, k| r.drafts.observe(c, k < accepted);
+    }
+};
+
+/// A round's ms by its rows, the drafter's included: estimates for two M5 Ultra, of which only the ratios matter. Several requests' rounds go
+/// by it; one request's by what the host has timed.
+const group_ms: [max_rows + 1]f32 = blk: {
+    const at = [_]f32{ 1, 2, 4, 8, 16, 32, 64, 128 };
+    const ms = [_]f32{ 10, 11, 13.5, 18, 26, 36, 48, 61 };
+    var out: [max_rows + 1]f32 = undefined;
+    out[0] = 0;
+    var k: usize = 0;
+    for (out[1..], 1..) |*o, r| {
+        if (r > at[k + 1]) k += 1;
+        o.* = ms[k] + (ms[k + 1] - ms[k]) * (r - at[k]) / (at[k + 1] - at[k]);
+    }
+    break :blk out;
 };
 
 /// Drafts begun while the host settles the round before. The target's next forward takes them or makes them stale. The ranks see the same
@@ -62,8 +114,8 @@ const Lane = struct {
 const Ahead = struct {
     lanes: [max_users]Lane,
     users: usize,
-    /// i32 `[users, depth]`
-    ids: A,
+    /// `[users, drafts]`
+    made: drafter.Drafts,
 };
 
 pub const Rounds = struct {
@@ -71,37 +123,46 @@ pub const Rounds = struct {
     s: mlx.mlx_stream,
     d: drafter.Drafter,
     t: drafter.Target,
-    /// The model and its table's forward, which hands what it leaves to `remember`.
+    /// The model and its table's forward, which calls `remember`.
     model: *anyopaque,
     forward: *const fn (*anyopaque, *const abi.Forward, *abi.ForwardOut) callconv(.c) Verdict,
-    left: drafter.Left,
+    side: drafter.Side,
     trails: std.AutoHashMapUnmanaged(u32, Trail) = .empty,
+    records: std.AutoHashMapUnmanaged(u32, Record) = .empty,
     ahead: ?Ahead = null,
     /// The requests of a `verify` the host has not finished.
     open: [max_users]Lane = undefined,
     n_open: usize = 0,
 
     pub fn deinit(r: *Rounds) void {
-        r.left.clear();
+        r.side.clear();
         r.dropAhead();
         var it = r.trails.valueIterator();
         while (it.next()) |t| t.deinit(r.a);
         r.trails.deinit(r.a);
+        r.records.deinit(r.a);
     }
 
     /// Slot `slot` holds no request any more.
-    pub fn forget(r: *Rounds, slot: u32) void {
+    pub fn release(r: *Rounds, slot: u32) void {
+        r.forget(slot);
+        _ = r.records.remove(slot);
+    }
+
+    fn forget(r: *Rounds, slot: u32) void {
         if (r.trails.fetchRemove(slot)) |t| t.value.deinit(r.a);
     }
 
     fn dropAhead(r: *Rounds) void {
-        if (r.ahead) |x| _ = mlx.mlx_array_free(x.ids);
+        if (r.ahead) |x| for ([_]A{ x.made.ids, x.made.sure }) |y| {
+            _ = mlx.mlx_array_free(y);
+        };
         r.ahead = null;
     }
 
     /// After every forward `f` of the target, one that failed included: takes what it left.
     pub fn remember(r: *Rounds, f: *const abi.Forward, ok: bool) !void {
-        defer r.left.clear();
+        defer r.side.clear();
         r.dropAhead();
         const slots = f.slots.slice();
         for (slots) |slot| r.forget(slot);
@@ -109,79 +170,91 @@ pub const Rounds = struct {
         if (!ok or slots.len == 0 or (f.logits == .none and !f.want_hidden)) return;
         var g: Graph = .init(r.a, r.s);
         defer g.deinit();
-        const rows = @min(@divExact(shape(r.left.hidden)[0], @as(c_int, @intCast(slots.len))), abi.max_round_tokens);
         try r.trails.ensureUnusedCapacity(r.a, @intCast(slots.len));
-        for (slots, f.positions.slice(), 0..) |slot, before, u| {
-            const hidden = try newest(&g, r.left.hidden, slots.len, u, rows);
-            const picks = try r.a.alloc(?A, r.left.picks.len);
+        var behind: u32 = 0;
+        var u = slots.len;
+        while (u > 0) {
+            u -= 1;
+            const own = if (r.side.counts.len > 0) r.side.counts[u] else f.rows;
+            const n = @min(own, abi.max_round_tokens, @as(u32, @intCast(shape(r.side.hidden)[0])));
+            const hidden = try newest(&g, r.side.hidden, behind, n);
+            const picks = try r.a.alloc(?A, r.side.picks.len);
             errdefer r.a.free(picks);
-            for (picks, r.left.picks) |*k, p| k.* = if (p) |x| try newest(&g, x, slots.len, u, rows) else null;
+            for (picks, r.side.picks) |*k, p| k.* = if (p) |x| try newest(&g, x, behind, n) else null;
             for (picks) |*k| if (k.*) |x| {
                 k.* = g.escape(x);
             };
-            const n: u32 = @intCast(rows);
-            r.trails.putAssumeCapacity(slot, .{ .at = before + f.rows - n, .rows = n, .hidden = g.escape(hidden), .picks = picks });
+            r.trails.putAssumeCapacity(slots[u], .{ .at = f.positions.slice()[u] + own - n, .rows = n, .hidden = g.escape(hidden), .picks = picks });
+            behind += own;
         }
     }
 
-    /// The blocks of `lanes`, i32 `[users, rows]`; the tokens behind a shorter one count for nothing.
-    fn blocks(r: *Rounds, g: *Graph, fs: []const abi.Forward, lanes: []Lane) !A {
-        const most: u32 = @min(max_rows / fs.len, abi.max_round_tokens) - 1;
-        var asked: [max_users]Lane = undefined;
-        var which: [max_users]usize = undefined;
+    /// Fills `lanes` with the guesses the round reads.
+    fn plan(r: *Rounds, g: *Graph, fs: []const abi.Forward, lanes: []Lane) !void {
+        var asked: [max_users]*Lane = undefined;
+        var askers: [max_users]*const abi.Forward = undefined;
         var n: usize = 0;
-        var rows: usize = 1;
-        for (fs, lanes, 0..) |*f, *l, u| {
+        for (fs, lanes) |*f, *l| {
             const copy = f.draft_ids.slice();
-            l.* = .{ .slot = f.slots.slice()[0], .at = f.positions.slice()[0], .first = f.tokens.slice()[0], .drafted = copy.len == 0 };
+            const most = @min(f.accept_cap, budget.max_drafts);
+            l.* = .{ .slot = f.slots.slice()[0], .at = f.positions.slice()[0], .drafted = copy.len == 0 };
+            l.ids[0] = f.tokens.slice()[0];
             if (!l.drafted) {
-                l.n = upToStop(u32, copy[0..@min(copy.len, f.accept_cap, most)], f.stop_ids.slice());
-            } else if (r.trails.getPtr(l.slot)) |t| if (t.row(l.at) != null) {
-                l.n = @min(r.d.facts.block - 1, f.accept_cap, most);
-            };
-            if (l.drafted and l.n > 0) {
-                asked[n] = l.*;
-                which[n] = u;
+                l.n = @min(copy.len, most);
+                @memcpy(l.ids[1..][0..l.n], copy[0..l.n]);
+            } else if (r.trails.getPtr(l.slot)) |t| if (most > 0 and t.row(l.at) != null) {
+                l.n = @min(r.d.facts.block - 1, most);
+                asked[n] = l;
+                askers[n] = f;
                 n += 1;
-            }
-            rows = @max(rows, 1 + l.n);
-        }
-        const width: c_int = @intCast(rows);
-        const out = try g.a.alloc(A, lanes.len);
-        defer g.a.free(out);
-        for (fs, lanes, out) |*f, *l, *o| {
-            var ids: [abi.max_round_tokens]i32 = @splat(@intCast(l.first));
-            if (!l.drafted) for (f.draft_ids.slice()[0..l.n], ids[1..][0..l.n]) |id, *x| {
-                x.* = @intCast(id);
             };
-            o.* = try g.fromSlice(i32, ids[0..rows], &.{ 1, width });
         }
-        if (n > 0) {
-            const drafts = try r.guesses(g, fs, asked[0..n], which[0..n]);
-            for (which[0..n], 0..) |u, k| {
-                const own: c_int = @intCast(lanes[u].n);
-                const row = try g.sliceAxis(drafts, 0, @intCast(k), @intCast(k + 1));
-                out[u] = try g.concat(&.{ try g.sliceAxis(out[u], 1, 0, 1), try g.sliceAxis(row, 1, 0, own), try g.sliceAxis(out[u], 1, 1 + own, width) }, 1);
-            }
+        if (n > 0) try r.guess(g, askers[0..n], asked[0..n]);
+        var offers: [max_users]budget.Offer = undefined;
+        for (fs, lanes, offers[0..lanes.len]) |*f, *l, *o| {
+            // The target says a stop itself, so none is read, nor what follows it.
+            for (l.ids[1..][0..l.n], 0..) |id, k| if (std.mem.indexOfScalar(u32, f.stop_ids.slice(), id) != null) {
+                l.n = @intCast(k);
+                break;
+            };
+            o.* = r.records.getPtr(l.slot).?.offer(l);
         }
-        return g.concat(out, 0);
+        if (lanes.len > 1) budget.share(offers[0..lanes.len], &group_ms) else {
+            // The host has weighed its copy, and times rounds whole before it knows what a row costs.
+            const timed = fs[0].round_ms.slice();
+            if (!lanes[0].drafted or timed.len <= lanes[0].n) return;
+            var ms: [abi.max_round_tokens + 1]f32 = undefined;
+            @memcpy(ms[1..][0 .. 1 + lanes[0].n], timed[0 .. 1 + lanes[0].n]);
+            budget.share(offers[0..1], ms[0 .. 2 + lanes[0].n]);
+        }
+        for (lanes, offers[0..lanes.len]) |*l, o| l.n = @intCast(o.take);
     }
 
-    /// Drafts behind `lanes`, whose forwards are `fs[which]`: those begun ahead, or new ones.
-    fn guesses(r: *Rounds, g: *Graph, fs: []const abi.Forward, lanes: []const Lane, which: []const usize) !A {
-        if (r.ahead) |*x| {
-            var rows: [max_users]i32 = undefined;
-            for (lanes, rows[0..lanes.len]) |*l, *row| {
-                row.* = for (x.lanes[0..x.users], 0..) |*o, k| {
-                    if (l.same(o)) break @intCast(k);
-                } else break;
-            } else return g.take(x.ids, try g.fromSlice(i32, rows[0..lanes.len], &.{@intCast(lanes.len)}), 0);
+    /// Fills `lanes`, asked for by `fs`, with drafts: those begun ahead, or new ones. Waits for them: how many rows the round reads hangs on
+    /// them, and a clock may not decide it, as each rank has its own.
+    fn guess(r: *Rounds, g: *Graph, fs: []const *const abi.Forward, lanes: []const *Lane) !void {
+        var rows: [max_users]usize = undefined;
+        const made = if (r.ahead) |*x| for (lanes, rows[0..lanes.len]) |l, *row| {
+            row.* = for (x.lanes[0..x.users], 0..) |*o, k| {
+                if (l.same(o)) break k;
+            } else break null;
+        } else x.made else null;
+        if (made == null) for (rows[0..lanes.len], 0..) |*row, k| {
+            row.* = k;
+        };
+        const drafts = made orelse try r.draft(g, fs, lanes);
+        try ops.evalMany(&.{ drafts.ids, drafts.sure });
+        const width: usize = @intCast(shape(drafts.ids)[1]);
+        const ids = mlx.mlx_array_data_int32(drafts.ids) orelse return error.NoData;
+        const sure = mlx.mlx_array_data_float32(drafts.sure) orelse return error.NoData;
+        for (lanes, rows[0..lanes.len]) |l, row| {
+            for (l.ids[1..][0..l.n], ids[row * width ..][0..l.n]) |*o, id| o.* = @intCast(id);
+            @memcpy(l.sure[0..l.n], sure[row * width ..][0..l.n]);
         }
-        return r.draft(g, fs, lanes, which);
     }
 
-    /// Begins new ones on the GPU.
-    fn draft(r: *Rounds, g: *Graph, fs: []const abi.Forward, lanes: []const Lane, which: []const usize) !A {
+    /// Begins 7 drafts behind each of `lanes` on the GPU.
+    fn draft(r: *Rounds, g: *Graph, fs: []const *const abi.Forward, lanes: []const *Lane) !drafter.Drafts {
         const layers = r.d.layers.len;
         const from = try g.a.alloc(drafter.Source, lanes.len);
         defer g.a.free(from);
@@ -189,7 +262,7 @@ pub const Rounds = struct {
         defer g.a.free(histories);
         const first = try g.a.alloc(i32, lanes.len);
         defer g.a.free(first);
-        for (lanes, which, from, first, 0..) |*l, u, *source, *id, k| {
+        for (lanes, fs, from, first, 0..) |l, f, *source, *id, k| {
             const t = r.trails.getPtr(l.slot).?;
             const row = t.row(l.at).?;
             const own = histories[k * layers ..][0..layers];
@@ -197,42 +270,53 @@ pub const Rounds = struct {
                 var vg = g.scope();
                 defer vg.deinit();
                 var view: abi.KvView = .{};
-                const o = fs[u].cache_ops.?;
-                if (!o.view(fs[u].caches.slice()[0], layer, .{ .ctx = r.s.ctx }, &view).isOk()) return error.DraftCache;
+                const o = f.cache_ops.?;
+                if (!o.view(f.caches.slice()[0], layer, .{ .ctx = r.s.ctx }, &view).isOk()) return error.DraftCache;
                 defer o.release(&view);
                 const cached: A = .{ .ctx = view.k.ctx };
                 const sh = shape(cached);
                 h.* = try g.keep(try drafter.history(&vg, try vg.reshape(cached, &.{ sh[2], sh[3] }), if (p) |x| try vg.sliceAxis(x, 0, row, row + 1) else null, l.at));
             }
             source.* = .{ .past = l.at, .hidden = try g.sliceAxis(t.hidden, 0, row, row + 1), .history = own };
-            id.* = @intCast(l.first);
+            id.* = @intCast(l.ids[0]);
         }
         // Before all else: MLX copies a cache whole when the next forward appends to it while a draft still holds it.
         try ops.asyncMany(histories);
         const out = try drafter.draft(&r.d, &r.t, g, from, try g.fromSlice(i32, first, &.{@intCast(lanes.len)}), r.d.facts.block - 1);
-        try ops.asyncMany(&.{out.ids});
-        return out.ids;
+        // Read by the host as they lie.
+        const made: drafter.Drafts = .{ .ids = try g.contiguous(out.ids), .sure = try g.contiguous(out.sure) };
+        try ops.asyncMany(&.{ made.ids, made.sure });
+        return made;
     }
 
-    /// The target's forward over the blocks `ids`: its rows `[users, rows, hidden]` behind the final norm, or the logits
-    /// `[users * rows, vocabulary]`.
-    fn read(r: *Rounds, g: *Graph, fs: []const abi.Forward, lanes: []const Lane, ids: A, logits: bool) !A {
+    /// The target's forward over the blocks of `lanes`, one behind the other: its rows `[rows, hidden]` behind the final norm, or their
+    /// logits.
+    fn read(r: *Rounds, g: *Graph, fs: []const abi.Forward, lanes: []const Lane, logits: bool) !A {
         var slots: [max_users]u32 = undefined;
         var at: [max_users]u32 = undefined;
+        var counts: [max_users]u32 = undefined;
         var caches: [max_users]abi.Handle = undefined;
         for (fs, lanes, 0..) |*f, *l, u| {
             slots[u] = l.slot;
             at[u] = l.at;
+            counts[u] = 1 + l.n;
             caches[u] = f.caches.slice()[0];
         }
+        // The table's call has as many rows for all; the forward leaves out what lies behind a shorter block.
+        const each = std.mem.max(u32, counts[0..lanes.len]);
+        const tokens = try g.a.alloc(u32, lanes.len * each);
+        defer g.a.free(tokens);
+        @memset(tokens, 0);
+        for (lanes, 0..) |*l, u| @memcpy(tokens[u * each ..][0 .. 1 + l.n], l.block());
+        r.side.counts = counts[0..lanes.len];
+        defer r.side.counts = &.{};
         var out: abi.ForwardOut = .{};
         const v = r.forward(r.model, &.{
             .mode = if (lanes.len == 1) .verify else .batched_rows,
             .logits = if (logits) .all_rows else .none,
             .want_hidden = !logits,
-            .rows = @intCast(shape(ids)[1]),
-            .tokens = .{},
-            .ids = .{ .ctx = ids.ctx },
+            .rows = each,
+            .tokens = .of(tokens),
             .slots = .of(slots[0..lanes.len]),
             .positions = .of(at[0..lanes.len]),
             .caches = .of(caches[0..lanes.len]),
@@ -242,7 +326,9 @@ pub const Rounds = struct {
             kit.log.err("[hy41_tp] a draft round's forward failed: {s}\n", .{v.why.slice()});
             return error.DraftForward;
         }
-        return g.adopt(.{ .ctx = if (logits) out.logits.ctx else out.hidden.ctx });
+        const x = try g.adopt(.{ .ctx = if (logits) out.logits.ctx else out.hidden.ctx });
+        const sh = shape(x);
+        return g.reshape(x, &.{ -1, sh[sh.len - 1] });
     }
 
     /// Whole rounds of greedy requests. The ranks exchange their best tokens, not their logits.
@@ -251,42 +337,46 @@ pub const Rounds = struct {
         defer g.deinit();
         var all: [max_users]Lane = undefined;
         const lanes = all[0..fs.len];
-        const ids = try r.blocks(&g, fs, lanes);
-        const hidden = try r.read(&g, fs, lanes, ids, false);
-        const sh = shape(hidden);
+        try r.plan(&g, fs, lanes);
+        const hidden = try r.read(&g, fs, lanes, false);
         // In F32, as the forward has its logits: BF16 logits tie.
-        var logits = try r.t.head.times(&g, try g.astype(try g.reshape(hidden, &.{ -1, sh[2] }), .float32));
+        var logits = try r.t.head.times(&g, try g.astype(hidden, .float32));
         const mask: A = .{ .ctx = fs[0].suppress_mask.ctx };
         if (mask.ctx != null) {
             const n = shape(logits)[1];
             const from = n * @as(c_int, @intCast(r.t.tp.rank));
             logits = try g.where(try g.sliceAxis(mask, 0, from, from + n), try g.scalarLike(logits, -std.math.inf(f32)), logits);
         }
-        const picks = try drafter.best(&g, r.t.tp, logits);
-        const said = try g.contiguous(ids);
-        try ops.evalMany(&.{ picks, said });
-        const width: usize = @intCast(sh[1]);
-        const pick = (mlx.mlx_array_data_int32(picks) orelse return error.NoData)[0 .. width * fs.len];
-        const block = (mlx.mlx_array_data_int32(said) orelse return error.NoData)[0 .. width * fs.len];
-        for (fs, outs, lanes, 0..) |*f, *out, *l, u| {
-            out.round = accept(block[u * width ..][0 .. 1 + l.n], pick[u * width ..][0 .. 1 + l.n], f.stop_ids.slice());
+        const picks = (try drafter.best(&g, r.t.tp, logits, null)).ids;
+        try ops.eval(picks);
+        const said = (mlx.mlx_array_data_int32(picks) orelse return error.NoData)[0..mlx.mlx_array_size(picks)];
+        var from: usize = 0;
+        for (outs, lanes) |*out, *l| {
+            out.round = accept(l.block(), said[from..][0 .. 1 + l.n]);
             out.round.position = l.at + out.round.n;
+            r.records.getPtr(l.slot).?.learn(l, out.round.accepted);
+            from += 1 + l.n;
         }
         try r.draftAhead(&g, fs, lanes, outs);
     }
 
     /// Begins the drafts of the next round for every request that goes on. One the host copied for mostly copies again.
     fn draftAhead(r: *Rounds, g: *Graph, fs: []const abi.Forward, lanes: []const Lane, outs: []const abi.ForwardOut) !void {
-        var x: Ahead = .{ .lanes = undefined, .users = 0, .ids = undefined };
-        var which: [max_users]usize = undefined;
-        for (fs, lanes, outs, 0..) |*f, *l, *out, u| {
+        var x: Ahead = .{ .lanes = undefined, .users = 0, .made = undefined };
+        var asked: [max_users]*Lane = undefined;
+        var askers: [max_users]*const abi.Forward = undefined;
+        for (fs, lanes, outs) |*f, *l, *out| {
             if (!l.drafted or std.mem.indexOfScalar(u32, f.stop_ids.slice(), out.round.next_token) != null) continue;
-            x.lanes[x.users] = .{ .slot = l.slot, .at = @intCast(out.round.position), .first = out.round.next_token };
-            which[x.users] = u;
+            const next = &x.lanes[x.users];
+            next.* = .{ .slot = l.slot, .at = @intCast(out.round.position) };
+            next.ids[0] = out.round.next_token;
+            asked[x.users] = next;
+            askers[x.users] = f;
             x.users += 1;
         }
         if (x.users == 0) return;
-        x.ids = g.escape(try r.draft(g, fs, x.lanes[0..x.users], which[0..x.users]));
+        const made = try r.draft(g, askers[0..x.users], asked[0..x.users]);
+        x.made = .{ .ids = g.escape(made.ids), .sure = g.escape(made.sure) };
         r.ahead = x;
     }
 
@@ -296,26 +386,22 @@ pub const Rounds = struct {
         var g: Graph = .init(r.a, r.s);
         defer g.deinit();
         const lanes = r.open[0..fs.len];
-        const ids = try r.blocks(&g, fs, lanes);
-        const logits = try r.read(&g, fs, lanes, ids, true);
+        try r.plan(&g, fs, lanes);
+        const logits = try r.read(&g, fs, lanes, true);
         try ops.asyncMany(&.{logits});
-        const said = try g.contiguous(ids);
-        try ops.eval(said);
-        const width: usize = @intCast(shape(ids)[1]);
-        const block = (mlx.mlx_array_data_int32(said) orelse return error.NoData)[0 .. width * fs.len];
-        for (fs, outs, lanes, 0..) |*f, *out, *l, u| {
-            const own = block[u * width ..][0 .. 1 + l.n];
-            l.n = upToStop(i32, own[1..], f.stop_ids.slice());
-            out.round = .{ .n = 1 + l.n, .rows = @intCast(own.len) };
-            for (out.round.tokens[0..out.round.n], own[0..out.round.n]) |*o, id| o.* = @intCast(id);
-            const from: c_int = @intCast(u * width);
-            out.logits = .{ .ctx = g.escape(try g.sliceAxis(logits, 0, from, from + 1 + @as(c_int, @intCast(l.n)))).ctx };
+        var from: c_int = 0;
+        for (outs, lanes) |*out, *l| {
+            const n = 1 + l.n;
+            out.round = .{ .n = n, .rows = n };
+            @memcpy(out.round.tokens[0..n], l.block());
+            out.logits = .{ .ctx = g.escape(try g.sliceAxis(logits, 0, from, from + @as(c_int, @intCast(n)))).ctx };
+            from += @intCast(n);
         }
         r.n_open = fs.len;
     }
 
     /// Whether these rounds can run, before a rank starts a collective: both see the same, so both refuse alike.
-    fn served(r: *const Rounds, fs: []const abi.Forward) Verdict {
+    fn served(r: *Rounds, fs: []const abi.Forward) Verdict {
         const no = struct {
             fn no(comptime why: []const u8) Verdict {
                 return .refuse(.failed, "hy41_tp: " ++ why);
@@ -328,40 +414,38 @@ pub const Rounds = struct {
             for ([_][]const u32{ f.tokens.slice(), f.draft_ids.slice() }) |ids| for (ids) |id| if (id >= r.t.cfg.vocab_size) return no("a token id past the vocabulary");
             if (f.suppress_mask.ctx != fs[0].suppress_mask.ctx) return no("the requests of a draft round share one mask");
             for (fs[0..i]) |*o| if (o.slots.slice()[0] == f.slots.slice()[0]) return no("a request twice in one draft round");
+            const own = r.records.getOrPutValue(r.a, f.slots.slice()[0], .{}) catch return no("out of memory");
+            if (own.value_ptr.broken) return no("a draft round of this request broke off");
         }
         return .ok;
     }
 
-    /// A round broke off with some caches moved on: nothing kept of its requests holds.
+    /// A round broke off. The ranks refuse its requests from now on; the host ends them.
     fn lost(r: *Rounds, fs: []const abi.Forward, e: anyerror) Verdict {
         r.n_open = 0;
         r.dropAhead();
-        for (fs) |*f| r.forget(f.slots.slice()[0]);
+        for (fs) |*f| {
+            r.forget(f.slots.slice()[0]);
+            r.records.getPtr(f.slots.slice()[0]).?.broken = true;
+        }
         kit.log.err("[hy41_tp] a draft round failed: {t}\n", .{e});
         return .named(.failed, @errorName(e));
     }
 };
 
-/// User `u`'s newest `n` rows of `x`, which holds as many of each of `users`.
-fn newest(g: *Graph, x: A, users: usize, u: usize, n: c_int) !A {
-    const end = @divExact(shape(x)[0], @as(c_int, @intCast(users))) * @as(c_int, @intCast(u + 1));
-    return g.sliceAxis(x, 0, end - n, end);
-}
-
-/// How many of `ids` come before the first stop, which the target says itself.
-fn upToStop(comptime Id: type, ids: []const Id, stops: []const u32) u32 {
-    for (ids, 0..) |id, k| if (std.mem.indexOfScalar(u32, stops, @intCast(id)) != null) return @intCast(k);
-    return @intCast(ids.len);
+/// The `n` rows of `x` before its last `behind`.
+fn newest(g: *Graph, x: A, behind: u32, n: u32) !A {
+    const end = shape(x)[0] - @as(c_int, @intCast(behind));
+    return g.sliceAxis(x, 0, end - @as(c_int, @intCast(n)), end);
 }
 
 /// What stays of a block: its first token, then each guess that is the target's own pick behind the token before it.
-fn accept(block: []const i32, picks: []const i32, stops: []const u32) abi.Round {
-    const most = 1 + upToStop(i32, block[1..], stops);
+fn accept(block: []const u32, picks: []const i32) abi.Round {
     var out: abi.Round = .{ .n = 1, .rows = @intCast(block.len) };
-    while (out.n < most and picks[out.n - 1] == block[out.n]) out.n += 1;
+    while (out.n < block.len and picks[out.n - 1] == block[out.n]) out.n += 1;
     out.accepted = out.n - 1;
     out.next_token = @intCast(picks[out.accepted]);
-    for (out.tokens[0..out.n], block[0..out.n]) |*o, id| o.* = @intCast(id);
+    @memcpy(out.tokens[0..out.n], block[0..out.n]);
     return out;
 }
 
@@ -430,12 +514,37 @@ pub fn Hooks(comptime of: fn (*anyopaque) ?*Rounds) type {
         fn finishGroup(m: *anyopaque, slots: [*]const u32, accepted: [*]const u32, outs: [*]abi.ForwardOut, n: u32) callconv(.c) Verdict {
             const r = of(m) orelse return none;
             if (n != r.n_open) return .refuse(.failed, "hy41_tp: not the draft rounds that are open");
-            for (r.open[0..n], slots[0..n], accepted[0..n], outs[0..n]) |*l, slot, k, *out| {
-                if (slot != l.slot or k > l.n) return .refuse(.failed, "hy41_tp: another request or more drafts than were read");
+            for (r.open[0..n], slots[0..n], accepted[0..n]) |*l, slot, k| if (slot != l.slot or k > l.n) return .refuse(.failed, "hy41_tp: another request or more drafts than were read");
+            for (r.open[0..n], accepted[0..n], outs[0..n]) |*l, k, *out| {
                 out.round.position = l.at + 1 + k;
+                if (r.records.getPtr(l.slot)) |own| own.learn(l, k);
             }
             r.n_open = 0;
             return .ok;
         }
     };
+}
+
+test "hy41_tp: a request whose drafts miss offers less until it has read none for a while, and what is copied counts by itself" {
+    const testing = std.testing;
+    var l: Lane = .{ .slot = 1, .at = 0, .n = 3 };
+    l.sure[0..3].* = .{ 0.95, 0.95, 0.95 };
+    var r: Record = .{};
+    const fresh = r.offer(&l);
+    try testing.expectApproxEqAbs(0.95 * 0.95, fresh.chance[1], 1e-5);
+    for (0..12) |_| r.learn(&l, 0);
+    try testing.expect(r.offer(&l).chance[0] < 0.3);
+    const read = l.n;
+    l.n = 0;
+    for (0..40) |_| r.learn(&l, 0);
+    l.n = read;
+    try testing.expectApproxEqAbs(fresh.chance[1], r.offer(&l).chance[1], 0.1);
+    // What was kept before the miss counts as kept.
+    for (0..40) |_| r.learn(&l, 2);
+    try testing.expectApproxEqAbs(2.0 / 3.0, r.offer(&l).chance[0], 0.05);
+    const known = r.drafts;
+    l.drafted = false;
+    for (0..12) |_| r.learn(&l, 0);
+    try testing.expect(r.offer(&l).chance[0] < 0.3);
+    try testing.expectEqual(known, r.drafts);
 }

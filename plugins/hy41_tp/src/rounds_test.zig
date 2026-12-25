@@ -27,43 +27,58 @@ const depth = 7;
 const spoken = [_]u8{ 40, banned + words / 2, banned };
 const banned = 77;
 
-/// Users with prompts as long; the second begins to pick groups within its answer, the third reads picks from the start.
-const prompts = [_]usize{ 5, 27, 41 };
-const answer = 72;
+/// Users with prompts as long; the second begins to pick groups within its answer, the third reads picks from the start. All but the first
+/// three have calls only together, and shorter answers.
+const prompts = [_]usize{ 5, 27, 41 } ++ [_]usize{ 1, 2, 3, 4, 6, 7, 8, 9, 13, 17, 23, 30, 38 };
+const answers = @as([3]usize, @splat(120)) ++ @as([13]usize, @splat(60));
+const longest = 41 + 120;
 
 /// What a user's text is when it is decoded a token at a time, and what the drafter guesses behind each of its tokens.
 const Text = struct {
-    ids: [prompts[prompts.len - 1] + answer]u32 = undefined,
+    ids: [longest]u32 = undefined,
     n: usize = 0,
-    guesses: [prompts[prompts.len - 1] + answer][depth]u32 = undefined,
+    guesses: [longest][depth]u32 = undefined,
 };
 
 const Run = struct {
     b: *Bench,
     m: *plugin.Model,
     mask: A,
+    /// How many of the users there are.
+    users: usize,
     texts: [prompts.len]Text = @splat(.{}),
     caches: [prompts.len]kit.bases.trunk.Cache = undefined,
     next_slot: u32 = 0,
-    slots: [prompts.len]u32 = undefined,
+    slots: [prompts.len]u32 = @splat(0),
+    /// The tokens each user's cache should hold.
+    at: [prompts.len]usize = undefined,
+    kept: usize = 0,
+    refused: usize = 0,
+    unlike: usize = 0,
 
-    /// Reads every user's prompt into a new cache.
-    fn begin(r: *Run) !void {
-        for (&r.caches, &r.slots, &r.texts, prompts) |*c, *slot, *t, n| {
-            c.* = try reference.newCache();
-            r.next_slot += 1;
-            slot.* = r.next_slot;
-            // Some text of the pack's words.
-            for (t.ids[0..n], 0..) |*id, k| id.* = @intCast((k * 37 + n * 11) % 240);
-            c.slot = .{ .kv = &c.kv, .ssm = c.entries };
-        }
+    /// Gives user `u` a slot and an empty cache.
+    fn enter(r: *Run, u: usize) !void {
+        r.caches[u] = try reference.newCache();
+        const c = &r.caches[u];
+        c.slot = .{ .kv = &c.kv, .ssm = c.entries };
+        r.next_slot += 1;
+        r.slots[u] = r.next_slot;
+        r.at[u] = prompts[u];
+    }
+
+    fn leave(r: *Run, u: usize) void {
+        plugin.table.release_slot.?(r.m, r.slots[u]);
+        r.caches[u].deinit();
     }
 
     fn end(r: *Run) void {
-        for (&r.caches, r.slots) |*c, slot| {
-            plugin.table.release_slot.?(r.m, slot);
-            c.deinit();
-        }
+        for (0..r.users) |u| r.leave(u);
+    }
+
+    /// Reads user `u`'s prompt, whose next token is known.
+    fn prompt(r: *Run, u: usize) !void {
+        const t = &r.texts[u];
+        try testing.expectEqual(t.ids[prompts[u]], try r.say(u, t.ids[0..prompts[u]]));
     }
 
     /// The token user `u` says behind `ids`.
@@ -93,10 +108,12 @@ const Run = struct {
 
     /// Decodes all the texts a token at a time. The drafter is asked behind each, from what a forward of one row leaves.
     fn plain(r: *Run) !void {
-        try r.begin();
-        defer r.end();
-        for (&r.texts, prompts, 0..) |*t, from, u| {
+        for (r.texts[0..r.users], prompts[0..r.users], answers[0..r.users], 0..) |*t, from, answer, u| {
+            try r.enter(u);
+            defer r.leave(u);
             t.n = from + answer;
+            // Some text of the pack's words.
+            for (t.ids[0..from], 0..) |*id, k| id.* = @intCast((k * 37 + from * 11) % 240);
             t.ids[from] = try r.say(u, t.ids[0..from]);
             for (from..t.n) |at| {
                 try r.guess(u, at);
@@ -105,19 +122,114 @@ const Run = struct {
         }
     }
 
-    /// Puts what every user will say behind its first `at` tokens in place of the drafts begun ahead.
-    fn tell(r: *Run, at: *const [prompts.len]usize) !void {
+    /// Puts what every user will say in place of the drafts begun ahead, user `u` as sure of all as `sure[u % sure.len]`.
+    fn tell(r: *Run, sure: []const f32) !void {
         const x = &(r.m.rounds.?.ahead orelse return error.NothingBegun);
         var ids: [prompts.len][depth]i32 = undefined;
-        for (x.lanes[0..x.users], ids[0..x.users]) |*l, *row| {
+        var says: [prompts.len][depth]f32 = undefined;
+        for (x.lanes[0..x.users], ids[0..x.users], says[0..x.users]) |*l, *row, *says_row| {
             const u = std.mem.indexOfScalar(u32, &r.slots, l.slot).?;
-            for (row, r.texts[u].ids[at[u] + 1 ..][0..depth]) |*o, id| o.* = @intCast(id);
+            for (row, r.texts[u].ids[r.at[u] + 1 ..][0..depth]) |*o, id| o.* = @intCast(id);
+            says_row.* = @splat(sure[u % sure.len]);
         }
         var g = r.b.g.scope();
         defer g.deinit();
-        const told = try g.fromSlice(i32, @as([*]const i32, @ptrCast(&ids))[0 .. x.users * depth], &.{ @intCast(x.users), depth });
-        _ = mlx.mlx_array_free(x.ids);
-        x.ids = g.escape(told);
+        const shape = [_]c_int{ @intCast(x.users), depth };
+        const told: drafter.Drafts = .{
+            .ids = try g.fromSlice(i32, @as([*]const i32, @ptrCast(&ids))[0 .. x.users * depth], &shape),
+            .sure = try g.fromSlice(f32, @as([*]const f32, @ptrCast(&says))[0 .. x.users * depth], &shape),
+        };
+        for ([_]A{ x.made.ids, x.made.sure }) |y| _ = mlx.mlx_array_free(y);
+        x.made = .{ .ids = g.escape(told.ids), .sure = g.escape(told.sure) };
+    }
+
+    /// One call of the host, checked and committed; false where the plugin refused it.
+    fn play(r: *Run, c: Call) !bool {
+        const n = c.who.len;
+        var tokens: [prompts.len][1]u32 = undefined;
+        var positions: [prompts.len][1]u32 = undefined;
+        var handles: [prompts.len][1]abi.Handle = undefined;
+        var fs: [prompts.len]abi.Forward = undefined;
+        var outs: [prompts.len]abi.ForwardOut = @splat(.{});
+        var slots: [prompts.len]u32 = undefined;
+        var copy: [16]u32 = undefined;
+        const stops: []const u32 = if (c.stop) |*s| s[0..1] else &.{};
+        for (c.who, fs[0..n], 0..) |u, *f, i| {
+            tokens[i] = .{r.texts[u].ids[r.at[u]]};
+            positions[i] = .{@intCast(r.at[u])};
+            handles[i] = .{r.caches[u].slot.handle()};
+            slots[i] = r.slots[u];
+            f.* = .{
+                .mode = .verify,
+                .rows = 1,
+                .tokens = .of(&tokens[i]),
+                .slots = .of(slots[i..][0..1]),
+                .positions = .of(&positions[i]),
+                .caches = .of(&handles[i]),
+                .cache_ops = Host.real,
+                .accept_cap = c.cap,
+                .suppress_mask = .{ .ctx = r.mask.ctx },
+                .stop_ids = .of(stops),
+                .round_ms = .of(c.ms),
+                .draft_temperature = if (c.split) 1 else 0,
+                .settles_round = true,
+            };
+        }
+        if (c.copied > 0) {
+            fs[0].accept_cap = 31;
+            @memcpy(copy[0..c.copied], r.texts[c.who[0]].ids[r.at[c.who[0]] + 1 ..][0..c.copied]);
+            if (c.copied > 4) copy[4] ^= 1;
+            fs[0].draft_ids = .of(copy[0..c.copied]);
+        }
+        if (c.told.len > 0) try r.tell(c.told);
+        const v = if (c.split) hooks.verify_group.?(r.m, &fs, &outs, @intCast(n)) else if (n == 1) hooks.step(r.m, &fs[0], &outs[0]) else hooks.step_group.?(r.m, &fs, &outs, @intCast(n));
+        if (!v.isOk()) {
+            try testing.expect(v.code == .failed);
+            return false;
+        }
+
+        var agreed: [prompts.len]u32 = undefined;
+        for (c.who, fs[0..n], outs[0..n], agreed[0..n]) |u, *f, *out, *k| {
+            const text = r.texts[u].ids[r.at[u]..r.texts[u].n];
+            const guessed: []const u32 = if (f.draft_ids.len > 0) f.draft_ids.slice() else if (c.told.len > 0) text[1..][0..@min(depth, c.cap)] else r.texts[u].guesses[r.at[u]][0..@min(depth, c.cap)];
+            const most = for (guessed, 0..) |id, i| {
+                if (std.mem.indexOfScalar(u32, stops, id) != null) break i;
+            } else guessed.len;
+            const usable = out.round.rows - 1;
+            try testing.expect(usable <= most);
+            // Of one request all are read, unless the host has timed what they cost.
+            if (n == 1 and c.ms.len == 0) try testing.expectEqual(most, usable);
+            if (c.reads) |want| try testing.expectEqual(want, usable);
+            r.unlike += @intFromBool(out.round.rows != outs[0].round.rows);
+            k.* = 0;
+            while (k.* < usable and guessed[k.*] == text[1 + k.*]) k.* += 1;
+            if (f.draft_ids.len == 0) {
+                r.kept += k.*;
+                r.refused += usable - k.*;
+            }
+            if (c.split) {
+                var g = r.b.g.scope();
+                defer g.deinit();
+                try testing.expectEqual(1 + usable, out.round.n);
+                try testing.expectEqualSlices(u32, guessed[0..usable], out.round.tokens[1..out.round.n]);
+                const said = try r.best(&g, try g.adopt(.{ .ctx = out.logits.ctx }));
+                try testing.expectEqual(out.round.n, said.len);
+                for (said[0 .. k.* + 1], text[1..][0 .. k.* + 1]) |id, want| try testing.expectEqual(want, @as(u32, @intCast(id)));
+            } else {
+                try testing.expectEqual(k.*, out.round.accepted);
+                try testing.expectEqual(k.* + 1, out.round.n);
+                try testing.expectEqual(text[k.* + 1], out.round.next_token);
+            }
+            try testing.expectEqualSlices(u32, text[0 .. k.* + 1], out.round.tokens[0 .. k.* + 1]);
+        }
+        if (c.split) try testing.expect(hooks.finish_group.?(r.m, &slots, &agreed, &outs, @intCast(n)).isOk());
+        for (c.who, outs[0..n], agreed[0..n]) |u, *out, k| {
+            r.at[u] += 1 + k;
+            try testing.expectEqual(r.at[u], out.round.position);
+            for (r.caches[u].kv.entries) |*e| try testing.expect(e.offset >= r.at[u]);
+            try r.caches[u].kv.truncate(r.at[u], r.b.g.s);
+        }
+        return true;
     }
 
     /// The drafts behind the first `at` tokens, which the cache holds.
@@ -153,9 +265,16 @@ const Call = struct {
     stop: ?u32 = null,
     /// The host accepts the drafts itself.
     split: bool = false,
-    /// The drafts begun behind the round before are changed for what the model will say: this round reads them.
-    told: bool = false,
+    /// The drafts begun behind the round before are changed for what the model will say, and the drafter is as sure of them: this round
+    /// reads those.
+    told: []const f32 = &.{},
+    /// What the host has timed.
+    ms: []const f32 = &.{},
+    /// The drafts the round must read of each user, where the test can say.
+    reads: ?u32 = null,
 };
+
+const all = [_]usize{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15 };
 
 const calls = [_]Call{
     .{ .who = &.{ 0, 1, 2 } },
@@ -174,15 +293,30 @@ const calls = [_]Call{
     .{ .who = &.{ 0, 1, 2 }, .split = true, .copied = 3 },
     .{ .who = &.{0}, .split = true },
     .{ .who = &.{ 0, 1, 2 } },
-    .{ .who = &.{ 2, 0 }, .told = true },
-    .{ .who = &.{ 0, 2 }, .told = true, .split = true },
+    .{ .who = &.{ 2, 0 }, .told = &.{1} },
+    .{ .who = &.{ 0, 2 }, .told = &.{1}, .split = true },
     .{ .who = &.{ 0, 1, 2 } },
-    .{ .who = &.{ 2, 1, 0 }, .told = true, .stop = spoken[0] },
+    .{ .who = &.{ 2, 1, 0 }, .told = &.{1}, .stop = spoken[0] },
     .{ .who = &.{ 0, 1, 2 } },
-    .{ .who = &.{ 0, 1, 2 }, .told = true, .stop = spoken[1], .split = true },
+    .{ .who = &.{ 0, 1, 2 }, .told = &.{1}, .stop = spoken[1], .split = true },
+    // One request goes by what the host has timed, if it has.
+    .{ .who = &.{0} },
+    .{ .who = &.{0}, .told = &.{1}, .ms = &.{ 10, 11, 12, 13, 14, 15, 16, 17 }, .reads = depth },
+    .{ .who = &.{0}, .told = &.{1}, .ms = &.{ 10, 30, 50, 70, 90, 110, 130, 150 }, .reads = 0 },
+    .{ .who = &.{0}, .told = &.{1}, .ms = &.{ 10, 11, 12, 100, 110, 120, 130, 140 }, .reads = 2 },
+    // The most rows a round reads, then unlike ones.
+    .{ .who = &all },
+    .{ .who = &all, .told = &.{1}, .reads = depth },
+    .{ .who = &all, .split = true },
+    .{ .who = &all },
+    .{ .who = &all, .told = &.{ 0.99, 0.03, 0.6 } },
+    .{ .who = &all, .copied = 14 },
+    .{ .who = &.{ 1, 0, 2 } },
+    .{ .who = &.{ 1, 0, 2 }, .told = &.{ 0.99, 0.03, 0.6 }, .split = true },
 };
 
-fn rounds(b: *Bench) !void {
+/// The tiny model with the rigged head and drafter, the texts of the first `users` decoded and their prompts read.
+fn open(b: *Bench, users: usize) !Run {
     const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
     const w = &m.base.weights;
     const tp = m.base.tp;
@@ -209,92 +343,57 @@ fn rounds(b: *Bench) !void {
 
     var mask: [words]bool = @splat(false);
     mask[banned] = true;
-    var r: Run = .{ .b = b, .m = m, .mask = try b.g.fromSlice(bool, &mask, &.{words}) };
+    var r: Run = .{ .b = b, .m = m, .mask = try b.g.fromSlice(bool, &mask, &.{words}), .users = users };
     try r.plain();
+    for (0..users) |u| try r.enter(u);
+    for (0..users) |u| try r.prompt(u);
+    return r;
+}
 
-    try r.begin();
+fn rounds(b: *Bench) !void {
+    var r = try open(b, prompts.len);
     defer r.end();
-    var at = prompts;
-    for (&r.texts, prompts, 0..) |*t, n, u| try testing.expectEqual(t.ids[n], try r.say(u, t.ids[0..n]));
-    var kept: usize = 0;
-    var refused: usize = 0;
-    for (calls) |c| {
-        const n = c.who.len;
-        var tokens: [prompts.len][1]u32 = undefined;
-        var positions: [prompts.len][1]u32 = undefined;
-        var handles: [prompts.len][1]abi.Handle = undefined;
-        var fs: [prompts.len]abi.Forward = undefined;
-        var outs: [prompts.len]abi.ForwardOut = @splat(.{});
-        var slots: [prompts.len]u32 = undefined;
-        var copy: [16]u32 = undefined;
-        const stops: []const u32 = if (c.stop) |*s| s[0..1] else &.{};
-        for (c.who, fs[0..n], 0..) |u, *f, i| {
-            tokens[i] = .{r.texts[u].ids[at[u]]};
-            positions[i] = .{@intCast(at[u])};
-            handles[i] = .{r.caches[u].slot.handle()};
-            slots[i] = r.slots[u];
-            f.* = .{
-                .mode = .verify,
-                .rows = 1,
-                .tokens = .of(&tokens[i]),
-                .slots = .of(slots[i..][0..1]),
-                .positions = .of(&positions[i]),
-                .caches = .of(&handles[i]),
-                .cache_ops = Host.real,
-                .accept_cap = c.cap,
-                .suppress_mask = .{ .ctx = r.mask.ctx },
-                .stop_ids = .of(stops),
-                .draft_temperature = if (c.split) 1 else 0,
-                .settles_round = true,
-            };
-        }
-        if (c.copied > 0) {
-            fs[0].accept_cap = 31;
-            @memcpy(copy[0..c.copied], r.texts[c.who[0]].ids[at[c.who[0]] + 1 ..][0..c.copied]);
-            if (c.copied > 4) copy[4] ^= 1;
-            fs[0].draft_ids = .of(copy[0..c.copied]);
-        }
-        if (c.told) try r.tell(&at);
-        const v = if (c.split) hooks.verify_group.?(m, &fs, &outs, @intCast(n)) else if (n == 1) hooks.step(m, &fs[0], &outs[0]) else hooks.step_group.?(m, &fs, &outs, @intCast(n));
-        try testing.expect(v.isOk());
+    for (calls) |c| try testing.expect(try r.play(c));
+    try testing.expect(r.kept > 0 and r.refused > 0 and r.unlike > 0);
+}
 
-        var agreed: [prompts.len]u32 = undefined;
-        for (c.who, fs[0..n], outs[0..n], agreed[0..n]) |u, *f, *out, *k| {
-            const text = r.texts[u].ids[at[u]..r.texts[u].n];
-            const guessed: []const u32 = if (f.draft_ids.len > 0) f.draft_ids.slice() else if (c.told) text[1..][0..depth] else r.texts[u].guesses[at[u]][0..@min(depth, c.cap)];
-            const usable = for (guessed, 0..) |id, i| {
-                if (std.mem.indexOfScalar(u32, stops, id) != null) break i;
-            } else guessed.len;
-            k.* = 0;
-            while (k.* < usable and guessed[k.*] == text[1 + k.*]) k.* += 1;
-            if (f.draft_ids.len == 0) {
-                kept += k.*;
-                refused += usable - k.*;
-            }
-            if (c.split) {
-                var g = b.g.scope();
-                defer g.deinit();
-                try testing.expectEqual(1 + usable, out.round.n);
-                try testing.expectEqualSlices(u32, guessed[0..usable], out.round.tokens[1..out.round.n]);
-                const said = try r.best(&g, try g.adopt(.{ .ctx = out.logits.ctx }));
-                try testing.expectEqual(out.round.n, said.len);
-                for (said[0 .. k.* + 1], text[1..][0 .. k.* + 1]) |id, want| try testing.expectEqual(want, @as(u32, @intCast(id)));
-            } else {
-                try testing.expectEqual(k.*, out.round.accepted);
-                try testing.expectEqual(k.* + 1, out.round.n);
-                try testing.expectEqual(text[k.* + 1], out.round.next_token);
-            }
-            try testing.expectEqualSlices(u32, text[0 .. k.* + 1], out.round.tokens[0 .. k.* + 1]);
-        }
-        if (c.split) try testing.expect(hooks.finish_group.?(m, &slots, &agreed, &outs, @intCast(n)).isOk());
-        for (c.who, outs[0..n], agreed[0..n]) |u, *out, k| {
-            at[u] += 1 + k;
-            try testing.expectEqual(at[u], out.round.position);
-            for (r.caches[u].kv.entries) |*e| try testing.expect(e.offset >= at[u]);
-            try r.caches[u].kv.truncate(at[u], b.g.s);
-        }
+/// The plugin's forward, which fails once it has written its caches.
+fn breaksOff(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+    const v = Host.served.forward(m, f, out);
+    if (!v.isOk()) return v;
+    for ([_]*abi.Array{ &out.hidden, &out.logits }) |x| {
+        if (x.ctx != null) _ = mlx.mlx_array_free(.{ .ctx = x.ctx });
+        x.* = .{};
     }
-    try testing.expect(kept > 0 and refused > 0);
+    return .refuse(.failed, "broken off by the test");
+}
+
+fn broken(b: *Bench) !void {
+    var r = try open(b, 3);
+    defer r.end();
+    const own = &r.m.rounds.?;
+    for ([_]bool{ false, true }) |split| {
+        try testing.expect(try r.play(.{ .who = &.{ 0, 1, 2 } }));
+        const held = own.forward;
+        own.forward = &breaksOff;
+        try testing.expect(!try r.play(.{ .who = &.{ 0, 1 }, .split = split }));
+        own.forward = held;
+        // Rows no text has are in their caches: no round follows for them, in whatever company, and none that a rank could wait in.
+        try testing.expect(r.caches[0].kv.entries[0].offset > r.at[0]);
+        try testing.expect(!try r.play(.{ .who = &.{0} }));
+        try testing.expect(!try r.play(.{ .who = &.{ 2, 1 } }));
+        try testing.expect(!try r.play(.{ .who = &.{ 0, 1 }, .split = true }));
+        // Who was not in it goes on.
+        try testing.expect(try r.play(.{ .who = &.{2} }));
+        // So does who begins again.
+        for (0..2) |u| {
+            r.leave(u);
+            try r.enter(u);
+            try r.prompt(u);
+        }
+        try testing.expect(try r.play(.{ .who = &.{ 2, 0, 1 } }));
+        try testing.expect(try r.play(.{ .who = &.{ 0, 1, 2 }, .told = &.{1} }));
+    }
 }
 
 test "hy41_tp: draft rounds of one request and of several commit what the model says a token at a time" {
@@ -306,6 +405,20 @@ test "hy41_tp: draft rounds of one request and of several commit what the model 
 
 test "hy41_tp: two ranks run the same draft rounds" {
     var p: Pair = .{ .job = &rounds };
+    try p.open(.{}, null);
+    defer p.close();
+    try p.both();
+}
+
+test "hy41_tp: after a draft round that broke off, its requests are refused and the others go on" {
+    var b: Bench = undefined;
+    try b.open(.{}, null, null);
+    defer b.close();
+    try broken(&b);
+}
+
+test "hy41_tp: two ranks refuse alike after a draft round that broke off" {
+    var p: Pair = .{ .job = &broken };
     try p.open(.{}, null);
     defer p.close();
     try p.both();
