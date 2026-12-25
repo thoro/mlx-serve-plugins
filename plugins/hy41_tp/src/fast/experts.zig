@@ -13,9 +13,10 @@ pub const max_rows = @import("attn.zig").max_rows;
 /// More rows than this are a prompt's: they go through the kit's sorted gathers, whose tiles share a read among more slots of an expert
 /// than a pass here takes.
 pub const decode_rows = 128;
-/// Up to so many rows go through the kit's vector kernels, which need no plan and fill no tile. They read an expert again for each of its slots,
-/// and round within the activation: such a row has other last bits than among more.
-pub const vector_rows = 1;
+/// Up to so many rows go through the kit's vector kernels, which need no plan and fill no tile. They read an expert again for each of its slots:
+/// among 8 rows of a text enough share one for the tiles to win. And they round within the activation: such a row has other last bits than
+/// among more.
+pub const vector_rows = 4;
 pub const topk = 16;
 /// The matrix unit's tile: slots of an expert a pass takes. Few slots share an expert in decode, and the unit works for a whole tile.
 pub const span = 8;
