@@ -62,6 +62,11 @@ pub const Experts = struct {
             .close = try r.joined(at ++ "routed_expert_up_proj", at ++ "shared_experts.down_proj", .{i}, 1),
         };
     }
+
+    /// What it multiplies by before the experts are known.
+    pub fn next(m: *const Experts) [3]A {
+        return .{ m.router, m.latent.w, m.shared.w };
+    }
 };
 
 pub fn experts(g: *Graph, cfg: *const Config, m: *const Experts, x: A) !A {

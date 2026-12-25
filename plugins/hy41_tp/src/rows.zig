@@ -117,10 +117,10 @@ pub fn after(g: *Graph, x: A, first: []const A) !A {
     return tied(g, &.{x}, first);
 }
 
-/// `x`, which came over the link, as an array of the stream that makes `own`. The GPU waits for the CPU by a fast fence where both are
-/// submitted together, and by a shared event where the GPU's part comes in a later call: this is the GPU's part.
-pub fn landed(g: *Graph, x: A, own: A) !A {
-    return tied(g, &.{ own, x }, &.{own});
+/// `x`, which came over the link, as an array of the stream that makes `own`, computed once `first` is. The GPU waits for the CPU by a fast
+/// fence where both are submitted together, by a shared event where the GPU's part comes in a later call: this is the GPU's part.
+pub fn landed(g: *Graph, x: A, own: A, first: A) !A {
+    return tied(g, &.{ own, x }, &.{first});
 }
 
 /// The last of `xs`, computed once `first` are. MLX runs this on the stream of the first of `xs`.

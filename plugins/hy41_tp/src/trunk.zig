@@ -97,13 +97,16 @@ pub const Trunk = struct {
                     rows = try all.last(g);
                     a = .{ .x = try facts.lastOf(&lg, a.x), .h = try facts.lastOf(&lg, a.h), .gates = try facts.lastOf(&lg, a.gates) };
                 }
-                const read = try c.tp.allSum(&lg, try attn.attention(cfg, &l.attention, &lg, &rows, &held, a.x));
+                const read = try sum(&lg, c.tp, try attn.attention(cfg, &l.attention, &lg, &rows, &held, a.x), a.h, if (prompt) null else switch (l.mlp) {
+                    .dense => null,
+                    .experts => |*e| e.next(),
+                });
                 const m = try streams.enter(&lg, .{ .h = a.h, .gates = a.gates, .y = read, .norm = l.attn_out }, &l.mlp_site, eps);
                 const own = switch (l.mlp) {
                     .dense => |*d| try ff.dense(&lg, d, m.x),
                     .experts => |*e| try ff.experts(&lg, cfg, e, m.x),
                 };
-                const y = if (c.tp.active()) try facts.landed(&lg, try c.tp.allSum(&lg, own), m.h) else own;
+                const y = try sum(&lg, c.tp, own, m.h, if (prompt or i + 1 == w.layers.len) null else w.layers[i + 1].attention.next());
                 const old = x;
                 x = .{ .h = try g.keep(m.h), .gates = try g.keep(m.gates), .y = try g.keep(y), .norm = l.mlp_out };
                 for ([_]A{ old.h, old.gates, old.y }) |o| g.drop(o);
@@ -127,6 +130,14 @@ pub const Trunk = struct {
         return r.finish(g, &c, try g.reshape(last.x, &.{ r.slots, -1, each[2] }), Head, &w.head);
     }
 };
+
+/// The ranks' sum of `part`. The GPU, which makes `own`, reads the matrices `next` while it waits.
+fn sum(g: *Graph, tp: weights.Tp, part: A, own: A, next: ?[3]A) !A {
+    if (!tp.active()) return part;
+    const full = try tp.allSum(g, part);
+    const read = if (next) |n| try fast.ahead.read(g, &n, part) else null;
+    return facts.landed(g, full, own, read orelse own);
+}
 
 const Head = struct {
     pub const Weights = weights.Matrix;

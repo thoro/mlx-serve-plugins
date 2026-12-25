@@ -51,6 +51,11 @@ pub const Attention = struct {
             .index = if (r.cfg.indexed(i)) try .read(r, i) else null,
         };
     }
+
+    /// What a layer multiplies by first.
+    pub fn next(m: *const Attention) [3]A {
+        return .{ m.q_a.w, m.kv_a.w, m.gate.w };
+    }
 };
 
 /// What the layers cache beside the KV rows: every row's token id, and the index rows of the indexed layers so far.
