@@ -653,7 +653,7 @@ const Sites = struct {
     }
 };
 
-/// Every form at every row count, the plugin's own named so.
+/// The forms at every row count, the plugin's own named so.
 fn streams(io: std.Io) !void {
     const d = hidden;
     var g = Graph.init(std.heap.c_allocator, mlx.gpuStream());
@@ -665,7 +665,7 @@ fn streams(io: std.Io) !void {
         // A row's own numbers: its streams read, written and read again.
         const own = rows * 3 * 4 * d * 4;
         const weights = 8 * 4 * d * 4;
-        for ([_]hc.Form{ .{ .row = .{} }, .{ .row = .{ .slices = 48, .threads = 256 } }, .{ .row = .{ .threads = 256 } }, .{ .eight = 4 }, .{ .eight = 8 }, .{ .eight = 16 } }) |form| {
+        for ([_]hc.Form{ .{ .row = .{} }, .{ .row = .{ .threads = 256 } }, .{ .eight = 4 }, .{ .eight = 16 } }) |form| {
             if (r > 128 and form == .row) continue;
             s.by = form;
             const mark = if (std.meta.eql(form, hc.Form.of(r))) ", the plugin's" else "";
