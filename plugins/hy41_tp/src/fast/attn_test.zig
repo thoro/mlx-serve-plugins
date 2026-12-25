@@ -39,10 +39,11 @@ const Inputs = struct {
         return x;
     }
 
-    /// Window rows: each user's newest `count` tokens in a ring, a row further on for each of its rows.
+    /// Window rows: each user's newest `count` tokens in a ring, a row further on for each of its rows. The first user's third row begins in the next
+    /// of `attn.shared`'s tiles.
     fn window(heads: usize, users: usize, per_user: usize, count: usize) !Inputs {
         const x = try init(heads, users, per_user, 520);
-        for (x.rows, 0..) |*r, i| r.* = .{ .user = @intCast(i / per_user), .first = @intCast((17 * (i / per_user) + 100 + i % per_user) % 520), .count = @intCast(count), .cap = 520 };
+        for (x.rows, 0..) |*r, i| r.* = .{ .user = @intCast(i / per_user), .first = @intCast((17 * (i / per_user) + 100 + i % per_user) % 520), .count = @intCast(count), .cap = 520, .token = @intCast(17 * (i / per_user) + 126 + i % per_user) };
         return x;
     }
 
@@ -335,6 +336,62 @@ fn checkShared(comptime together: c_int) !void {
     try checkBy(&first, &.{ 0, 1, 2, 127, 128 }, trials.window(together));
 }
 
+test "hy41_tp attention: in fours every row reads its own tokens, a decode step's in tiles at fixed places of the text" {
+    var out: [attn.decode_rows]attn.Four = undefined;
+    // Three users' rows across the end of a ring, and a text's first ones, which read all tokens so far.
+    var windows = try Inputs.window(16, 3, 7, 512);
+    defer windows.deinit();
+    for (windows.rows[14..], 0..) |*r, i| r.* = .{ .user = 2, .first = 0, .count = @intCast(1 + i), .cap = 520, .token = 0 };
+    for ([_]u32{ 64, 128 }) |tile| {
+        const fours = trials.windowFours(windows.rows, tile, &out);
+        for (fours) |f| {
+            const lead = windows.rows[@intCast(f.row)];
+            try t.expect(@rem(@as(i32, @intCast(lead.token)) - f.from[0], @as(i32, @intCast(tile))) == 0 and f.from[0] < tile);
+        }
+        try expectOwn(&windows, fours);
+    }
+    var block = try Inputs.block(16, 3, 7, 200);
+    defer block.deinit();
+    var rows: [21]attn.Row = undefined;
+    for (&rows, block.rows) |*r, x| r.* = .{ .user = x.user, .first = 0, .count = 200, .cap = 200 };
+    try expectOwn(&block, attn.blockFours(&rows, &out));
+}
+
+/// Every row of `x` is in one of `fours`, once, with the tokens it reads; keys of the blocks' own rows are the tokens after the user's.
+fn expectOwn(x: *Inputs, fours: []const attn.Four) !void {
+    const per = x.rows.len / x.kv.len;
+    var next: usize = 0;
+    for (fours) |f| for (0..@intCast(f.held)) |p| {
+        try t.expectEqual(next, @as(usize, @intCast(f.row)) + p);
+        try t.expectEqual(x.rows[next].user, @as(u32, @intCast(f.user)));
+        try t.expect(f.from[p] >= f.from[0] and f.to[p] <= f.keys);
+        const ids = try x.tokensOf(next);
+        try t.expectEqual(ids.len, @as(usize, @intCast(f.to[p] - f.from[p])));
+        for (ids, @intCast(f.from[p])..) |id, k| {
+            const fresh: usize = @intCast(f.fresh);
+            const place = if (k < fresh) (@as(usize, @intCast(f.first)) + k) % @as(usize, @intCast(f.cap)) else @as(usize, @intCast(f.own)) + k - fresh - @as(usize, @intCast(f.user)) * per + fresh;
+            try t.expectEqual(id, place);
+        }
+        next += 1;
+    };
+    try t.expectEqual(x.rows.len, next);
+}
+
+test "hy41_tp gpu near: a decode step's rows share loads of their window, 1 to 128 rows of up to 16 users" {
+    try tk.needNax();
+    inline for (.{ 64, 128 }) |tile| for ([_]struct { usize, usize, usize, []const usize }{
+        .{ 1, 1, 512, &.{0} }, .{ 1, 8, 512, &.{ 0, 3, 4, 7 } }, .{ 1, 3, 1, &.{ 0, 2 } }, .{ 3, 5, 65, &.{ 0, 4, 14 } }, .{ 16, 1, 512, &.{ 0, 15 } }, .{ 16, 8, 512, &.{ 0, 63, 127 } },
+    }) |s| {
+        var x = try Inputs.window(32, s[0], s[1], s[2]);
+        defer x.deinit();
+        try checkBy(&x, s[3], trials.near(tile));
+    };
+}
+
+test "hy41_tp gpu near: a row has the words of its own one-row call" {
+    inline for (.{ 64, 128 }) |tile| try sameWords(trials.near(tile));
+}
+
 test "hy41_tp gpu trials: one and two rows of a prompt to a load of their window" {
     inline for (.{ 1, 2 }) |together| try checkShared(together);
 }
@@ -367,6 +424,10 @@ test "hy41_tp gpu attention: a drafter's blocks of 1 to 8 rows, up to 16 users, 
 }
 
 test "hy41_tp gpu attention: a draft's row has the words of its own one-row call" {
+    try sameWords(&attn.partials);
+}
+
+fn sameWords(read: *const attn.Read) !void {
     try tk.needNax();
     var x = try Inputs.window(32, 1, 8, 512);
     defer x.deinit();
@@ -374,7 +435,7 @@ test "hy41_tp gpu attention: a draft's row has the words of its own one-row call
     defer g.deinit();
     var kv: [1]l.Array = undefined;
     const c = try x.call(&g, &kv);
-    const all = try tk.words(&g, (try attn.attend(&g, &c)) orelse return error.Declined);
+    const all = try tk.words(&g, (try attn.attendBy(&g, &c, read)) orelse return error.Declined);
     for (0..8) |i| {
         const r: c_int = @intCast(i);
         var one = c;
@@ -382,7 +443,7 @@ test "hy41_tp gpu attention: a draft's row has the words of its own one-row call
         one.gate = try g.sliceAxis(c.gate, 0, r, r + 1);
         one.angles = try g.sliceAxis(c.angles, 0, r, r + 1);
         one.rows = c.rows[i..][0..1];
-        const alone = try tk.words(&g, (try attn.attend(&g, &one)) orelse return error.Declined);
+        const alone = try tk.words(&g, (try attn.attendBy(&g, &one, read)) orelse return error.Declined);
         try t.expectEqualSlices(u16, alone, all[i * alone.len ..][0..alone.len]);
     }
 }

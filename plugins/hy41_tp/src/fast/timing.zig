@@ -17,7 +17,7 @@ const Array = l.Array;
 const Graph = l.Graph;
 
 const hidden = 3072;
-const groups = .{ .attention = attention, .router = router, .experts = routed, .streams = streams, .indexer = index, .drafter = drafter, .head = logits, .loads = loads, .apart = apart, .trials = tried, .wide = wide };
+const groups = .{ .attention = attention, .router = router, .experts = routed, .streams = streams, .indexer = index, .drafter = drafter, .head = logits, .loads = loads, .apart = apart, .near = near, .trials = tried, .wide = wide };
 
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
@@ -120,23 +120,29 @@ fn attention(io: std.Io) !void {
         .{ .h = 16, .users = 16, .per = 8, .picks = 511 },
         window_prompt,
         .{ .h = 16, .users = 1, .per = 2048, .picks = 511 },
-    }) |s| try attended(io, s, &.{});
+    }) |s| try attended(io, s, .none);
 }
 
 /// How much of what several rows load comes from a cache: the same launch and as many loads, over keys that are shared or not.
 fn loads(io: std.Io) !void {
     for ([_]usize{ 8, 128 }) |per| inline for (.{ .same, .neighbouring, .separate }) |keys| {
         std.debug.print("  {t} keys\n", .{keys});
-        try attended(io, .{ .h = 32, .users = 1, .per = per, .keys = keys }, &.{});
+        try attended(io, .{ .h = 32, .users = 1, .per = per, .keys = keys }, .none);
     };
 }
 
-fn drafter(io: std.Io) !void {
-    for ([_]Reads{ .{ .h = 32, .users = 1, .per = 7, .block = 2041 }, .{ .h = 32, .users = 1, .per = 4, .block = 2041 }, .{ .h = 32, .users = 16, .per = 7, .block = 2041 } }) |s| try attended(io, s, &.{});
+/// A decode step's window rows, with a load of the keys for each and with one for up to four.
+fn near(io: std.Io) !void {
+    for ([_][2]usize{ .{ 1, 1 }, .{ 1, 4 }, .{ 1, 8 }, .{ 16, 1 }, .{ 16, 2 }, .{ 16, 4 }, .{ 16, 8 } }) |s| try attended(io, .{ .h = 32, .users = s[0], .per = s[1] }, .near);
 }
 
-/// Times the plugin's reads and, beside them, the trial ones with so many rows to a load of the window.
-fn attended(io: std.Io, s: Reads, comptime together: []const c_int) !void {
+fn drafter(io: std.Io) !void {
+    for ([_]Reads{ .{ .h = 32, .users = 1, .per = 7, .block = 2041 }, .{ .h = 32, .users = 1, .per = 4, .block = 2041 }, .{ .h = 32, .users = 16, .per = 7, .block = 2041 } }) |s| try attended(io, s, .none);
+}
+
+/// Times the plugin's reads and, beside them, trial ones: a prompt's with one and two or with four rows to a load of the window, or a decode step's
+/// in tiles of 64 and 128 keys.
+fn attended(io: std.Io, s: Reads, trial: enum { none, narrow, wide, near }) !void {
     var g = Graph.init(std.heap.c_allocator, mlx.gpuStream());
     defer g.deinit();
     const n = s.users * s.per;
@@ -149,7 +155,7 @@ fn attended(io: std.Io, s: Reads, comptime together: []const c_int) !void {
             .same => @as(usize, @intCast(tokens)) - 1,
             .separate => 512 * i + 511,
         });
-        w.* = if (s.block > 0) .{ .user = @intCast(i / s.per), .first = 0, .count = @intCast(s.block), .cap = @intCast(s.block) } else if (s.picks > 0) .{ .user = @intCast(i / s.per), .first = at / 4 * 4, .count = at % 4 + 1, .cap = @intCast(tokens) } else .{ .user = @intCast(i / s.per), .first = at - 511, .count = 512, .cap = @intCast(tokens) };
+        w.* = if (s.block > 0) .{ .user = @intCast(i / s.per), .first = 0, .count = @intCast(s.block), .cap = @intCast(s.block) } else if (s.picks > 0) .{ .user = @intCast(i / s.per), .first = at / 4 * 4, .count = at % 4 + 1, .cap = @intCast(tokens) } else .{ .user = @intCast(i / s.per), .first = at - 511, .count = 512, .cap = @intCast(tokens), .token = at - 511 };
     }
     var kv: [Attention.layers][attn.max_users]Array = undefined;
     var x: Attention = .{ .calls = undefined };
@@ -175,17 +181,22 @@ fn attended(io: std.Io, s: Reads, comptime together: []const c_int) !void {
     const h: usize = @intCast(s.h);
     const row_loads = n * h / 16 * read * 2 * (attn.row_width + attn.latent);
     const kv_b = h * (attn.key + attn.value) * (attn.latent + 32) + n * h / 16 * read * attn.row_width;
-    const bytes = (if (s.block > 0) row_loads / s.per * ((s.per + 3) / 4) else row_loads) + kv_b;
+    const four_loads = row_loads / s.per * ((s.per + 3) / 4);
+    const bytes = (if (s.block > 0) four_loads else row_loads) + kv_b;
     try time(io, Attention.layers, bytes, "{d} users x {d} rows, {d} heads, {d} tokens a row", .{ s.users, s.per, s.h, read }, &x);
     if (n == 1) try unfilled(io, Attention.layers, bytes, &x);
     if (s.block > 0) {
         for (&x.calls) |*c| c.own = null;
         try time(io, Attention.layers, row_loads + kv_b, "  the same without the blocks' own tokens, a load for each row", .{}, &x);
     }
-    inline for (together) |rows_a_load| {
+    if (trial == .near) inline for (.{ 64, 128 }) |tile| {
+        x.read = trials.near(tile);
+        try time(io, Attention.layers, four_loads + kv_b, "  the same, up to 4 rows to a load, {d} keys a threadgroup", .{tile}, &x);
+    };
+    inline for (.{ 1, 2, 4 }) |rows_a_load| if (trial == if (rows_a_load == 4) .wide else .narrow) {
         x.read = trials.window(rows_a_load);
-        try time(io, Attention.layers, row_loads / @as(comptime_int, rows_a_load) + kv_b, "  the same, {d} rows to a load", .{rows_a_load}, &x);
-    }
+        try time(io, Attention.layers, row_loads / rows_a_load + kv_b, "  the same, {d} rows to a load", .{rows_a_load}, &x);
+    };
 }
 
 // ── experts ──
@@ -287,13 +298,13 @@ fn apart(io: std.Io) !void {
 }
 
 fn tried(io: std.Io) !void {
-    try attended(io, window_prompt, &.{ 1, 2 });
+    try attended(io, window_prompt, .narrow);
     try chosen(io, true);
 }
 
 /// By itself, because a pipeline may be granted fewer than its 512 threads.
 fn wide(io: std.Io) !void {
-    try attended(io, window_prompt, &.{4});
+    try attended(io, window_prompt, .wide);
 }
 
 // ── head ──
