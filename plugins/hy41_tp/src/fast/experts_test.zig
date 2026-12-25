@@ -160,6 +160,15 @@ const Block = struct {
     }
 };
 
+/// The words of `half` for `n` of the rows, from row `from` on.
+fn some(g: *l.Graph, w: *const experts.Weights, h: []const f32, ids: []const u32, wts: []const f32, from: usize, n_rows: usize) ![]const u16 {
+    const r: c_int = @intCast(n_rows);
+    const x = try tk.bf16Array(g, h[from * hidden ..][0 .. n_rows * hidden], &.{ r, hidden });
+    const picked = try g.fromSlice(u32, ids[from * topk ..][0 .. n_rows * topk], &.{ r, topk });
+    const by = try g.fromSlice(f32, wts[from * topk ..][0 .. n_rows * topk], &.{ r, topk });
+    return tk.words(g, (try experts.half(g, w, x, picked, by)) orelse return error.Declined);
+}
+
 fn check(b: *Block, rows: usize, among: u32, look: []const usize) !void {
     var g = l.Graph.init(t.allocator, tk.stream());
     defer g.deinit();
@@ -175,8 +184,16 @@ fn check(b: *Block, rows: usize, among: u32, look: []const usize) !void {
         const plan = try g.contiguous(try experts.plan(&g, ids_array, r, bank));
         try kit.mlx_ops.eval(plan);
         try expectPlan(kit.mlx.mlx_array_data_uint32(plan).?[0 .. 4 + 2 * ids.len], ids);
+        // A row's parts have the same words in a call of its own, whose plan is the constant one.
+        const x = try b.host.normal(rows * k, 1);
+        const all = try tk.words(&g, try experts.passes(&g, &experts.expert_kernel, &w, try tk.bf16Array(&g, x, &.{ r, k }), ids_array, plan, l.gpuCores()));
+        for (look) |i| {
+            const one = try g.fromSlice(u32, ids[i * topk ..][0..topk], &.{ 1, topk });
+            const alone = try experts.passes(&g, &experts.expert_kernel, &w, try tk.bf16Array(&g, x[i * k ..][0..k], &.{ 1, k }), one, try experts.plan(&g, one, 1, bank), l.gpuCores());
+            try t.expectEqualSlices(u16, try tk.words(&g, alone), all[i * topk * k ..][0 .. topk * k]);
+        }
     }
-    const got = try tk.words(&g, (try experts.half(&g, &w, try tk.bf16Array(&g, h, &.{ r, hidden }), ids_array, try g.fromSlice(f32, wts, &.{ r, topk }))) orelse return error.Declined);
+    const got = try some(&g, &w, h, ids, wts, 0, rows);
     for (look) |i| {
         var want: [hidden]f64 = undefined;
         b.want(h[i * hidden ..][0..hidden], ids[i * topk ..][0..topk], wts[i * topk ..][0..topk], &want);
@@ -184,9 +201,17 @@ fn check(b: *Block, rows: usize, among: u32, look: []const usize) !void {
         if (d > 0.012) std.debug.print("{d} bits, row {d} of {d}: distance {d:.5}\n", .{ b.bits, i, rows, d });
         try t.expect(d <= 0.012);
         if (!decode) continue;
-        // The same row in a call of its own, whose plan is the constant one.
-        const alone = try tk.words(&g, (try experts.half(&g, &w, try tk.bf16Array(&g, h[i * hidden ..][0..hidden], &.{ 1, hidden }), try g.fromSlice(u32, ids[i * topk ..][0..topk], &.{ 1, topk }), try g.fromSlice(f32, wts[i * topk ..][0..topk], &.{ 1, topk }))) orelse return error.Declined);
-        try t.expectEqualSlices(u16, alone, got[i * hidden ..][0..hidden]);
+        // From `Packed.few` + 1 rows on the same kernels multiply by the 8-bit matrices, so a row's words are the same.
+        const least = l.Packed.few + 1;
+        if (rows > least) {
+            const from = @min(i, rows - least);
+            const fewer = try some(&g, &w, h, ids, wts, from, least);
+            try t.expectEqualSlices(u16, fewer[(i - from) * hidden ..][0..hidden], got[i * hidden ..][0..hidden]);
+        }
+        // Alone they round otherwise. Four roundings one after the other then move a row's distance by up to 5 % either way.
+        const alone = tk.distance(try some(&g, &w, h, ids, wts, i, 1), &want);
+        if (alone >= 1.06 * d) std.debug.print("{d} bits, row {d} of {d}: distance {d:.5}, alone {d:.5}\n", .{ b.bits, i, rows, d, alone });
+        try t.expect(alone < 1.06 * d);
     }
 }
 

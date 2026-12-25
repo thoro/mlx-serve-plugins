@@ -1,5 +1,5 @@
 //! The output head's product: 8-bit codes, summed and returned in F32, since neighbouring logits of 16 and more tie in BF16. No kernel of its
-//! own: MLX has one for the matrix unit, but takes it from 12 rows on; it multiplies fewer in F32 a row at a time and reads all codes for each.
+//! own: MLX has one for the matrix unit, but takes it from 12 rows on. A few rows are quicker by its vector kernel, and nearer.
 
 const std = @import("std");
 const kit = @import("mlx_serve");
@@ -9,14 +9,14 @@ const tk = @import("testkit.zig");
 const ops = kit.mlx_ops;
 const Array = l.Array;
 
-/// Rows a product has at least, which also gives a row the same words in every product up to so many.
+/// Rows a product has at least, but for a few.
 pub const least = 16;
 
 /// `x` `[R, k]` times the matrix `w` of 8 bits, F32 `[R, n]`.
 pub fn times(g: *l.Graph, w: l.Packed, x: Array, bits: c_int) !Array {
     const rows, const k = ops.shape(x)[0..2].*;
     const wide = try g.astype(x, .float32);
-    if (rows >= least) return g.qmm(wide, w.w, w.scales, w.biases, l.Packed.group, bits);
+    if (rows <= l.Packed.few or rows >= least) return g.qmm(wide, w.w, w.scales, w.biases, l.Packed.group, bits);
     const full = try g.concat(&.{ wide, try g.zeros(&.{ least - rows, k }, .float32) }, 0);
     return g.sliceAxis(try g.qmm(full, w.w, w.scales, w.biases, l.Packed.group, bits), 0, 0, rows);
 }
@@ -48,10 +48,6 @@ fn check(h: *tk.Host, m: *const tk.Matrix, rows: usize, step: usize, near: f64) 
     }
     errdefer std.debug.print("{d} rows: {e}\n", .{ rows, @sqrt(far / size) });
     try t.expect(@sqrt(far / size) < near);
-    if (rows > least) return;
-    // The last row alone has the same words.
-    const alone = try floats(&g, try times(&g, w, try g.sliceAxis(in, 0, r - 1, r), 8));
-    try t.expectEqualSlices(u32, @ptrCast(alone), @ptrCast(got[(rows - 1) * m.n ..]));
 }
 
 fn floats(g: *l.Graph, x: Array) ![]const f32 {
@@ -60,11 +56,11 @@ fn floats(g: *l.Graph, x: Array) ![]const f32 {
     return (kit.mlx.mlx_array_data_float32(c) orelse return error.NoData)[0..kit.mlx.mlx_array_size(c)];
 }
 
-test "hy41_tp head: few rows are filled up, and each is its own" {
+test "hy41_tp head: any number of rows" {
     var h = tk.Host.init(5);
     defer h.deinit();
     const m = try h.matrix(128, 192, 8, 0.05);
-    for ([_]usize{ 1, 3, 15, 16, 17 }) |rows| try check(&h, &m, rows, 1, 1e-5);
+    for ([_]usize{ 1, 5, 6, 15, 16, 17 }) |rows| try check(&h, &m, rows, 1, 1e-5);
 }
 
 test "hy41_tp gpu head: a rank's half of the vocabulary at 1 to 128 rows" {
@@ -72,6 +68,7 @@ test "hy41_tp gpu head: a rank's half of the vocabulary at 1 to 128 rows" {
     var h = tk.Host.init(5);
     defer h.deinit();
     const m = try h.matrix(60416, 3072, 8, 0.05);
+    for ([_]usize{ 1, 2, 5 }) |rows| try check(&h, &m, rows, 97, 1e-5);
     // The matrix unit reads F32 with 11 bits of its 24.
-    for ([_]usize{ 1, 8, 16, 128 }) |rows| try check(&h, &m, rows, 97, 1e-3);
+    for ([_]usize{ 6, 16, 128 }) |rows| try check(&h, &m, rows, 97, 1e-3);
 }

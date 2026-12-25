@@ -14,6 +14,7 @@ const weights = @import("weights.zig");
 const attn = @import("attention.zig");
 const facts = @import("rows.zig");
 const ff = @import("experts.zig");
+const trunk = @import("trunk.zig");
 const config = @import("../config.zig");
 const Config = config.Config;
 
@@ -228,6 +229,8 @@ pub fn block(d: *const Drafter, t: *const Target, g: *Graph, from: []const Sourc
         const after = try lg.add(y, try ff.dense(&lg, &l.mlp, try normed(&lg, y, l.mlp_norm, eps)));
         g.drop(x);
         x = try g.keep(after);
+        // The GPU begins while the host builds the rest. Behind the last layer but one it has enough to do until all is there.
+        if (trunk.submits and i + 1 < d.layers.len) try kit.mlx_ops.asyncMany(&.{x});
     }
     return normed(g, x, d.norm, eps);
 }
