@@ -103,7 +103,7 @@ pub const Trunk = struct {
                     .dense => |*d| try ff.dense(&lg, d, m.x),
                     .experts => |*e| try ff.experts(&lg, cfg, e, m.x),
                 };
-                const y = try c.tp.allSum(&lg, own);
+                const y = if (c.tp.active()) try facts.landed(&lg, try c.tp.allSum(&lg, own), m.h) else own;
                 const old = x;
                 x = .{ .h = try g.keep(m.h), .gates = try g.keep(m.gates), .y = try g.keep(y), .norm = l.mlp_out };
                 for ([_]A{ old.h, old.gates, old.y }) |o| g.drop(o);

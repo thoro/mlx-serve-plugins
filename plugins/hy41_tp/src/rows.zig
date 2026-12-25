@@ -114,12 +114,23 @@ pub fn turned(g: *Graph, x: A, angles: A) !A {
 
 /// `x`, computed once `first` are.
 pub fn after(g: *Graph, x: A, first: []const A) !A {
-    const xs = mlx.mlx_vector_array_new_value(x);
-    defer _ = mlx.mlx_vector_array_free(xs);
+    return tied(g, &.{x}, first);
+}
+
+/// `x`, which came over the link, as an array of the stream that makes `own`. The GPU waits for the CPU by a fast fence where both are
+/// submitted together, and by a shared event where the GPU's part comes in a later call: this is the GPU's part.
+pub fn landed(g: *Graph, x: A, own: A) !A {
+    return tied(g, &.{ own, x }, &.{own});
+}
+
+/// The last of `xs`, computed once `first` are. MLX runs this on the stream of the first of `xs`.
+fn tied(g: *Graph, xs: []const A, first: []const A) !A {
+    const all = mlx.mlx_vector_array_new_data(xs.ptr, xs.len);
+    defer _ = mlx.mlx_vector_array_free(all);
     const deps = mlx.mlx_vector_array_new_data(first.ptr, first.len);
     defer _ = mlx.mlx_vector_array_free(deps);
     var out = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(out);
-    try mlx.check(mlx.mlx_depends(&out, xs, deps));
-    return g.call(mlx.mlx_vector_array_get, .{ out, 0 });
+    try mlx.check(mlx.mlx_depends(&out, all, deps));
+    return g.call(mlx.mlx_vector_array_get, .{ out, xs.len - 1 });
 }
