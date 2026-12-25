@@ -24,7 +24,7 @@ const Graph = l.Graph;
 const Stopwatch = kit.util.io_util.Stopwatch;
 
 pub const hidden = 3072;
-const groups = .{ .attention = attention, .router = router, .experts = routed, .streams = streams, .indexer = index, .drafter = drafter, .head = logits, .products = products, .loads = loads, .steps = steps, .near = near, .trials = tried, .wide = wide, .chains = @import("chains.zig").chains };
+const groups = .{ .attention = attention, .router = router, .experts = routed, .streams = streams, .indexer = index, .drafter = drafter, .head = logits, .products = products, .lanes = lanes, .loads = loads, .steps = steps, .near = near, .trials = tried, .wide = wide, .chains = @import("chains.zig").chains };
 
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
@@ -830,6 +830,17 @@ fn products(io: std.Io) !void {
             m.read = read;
             _ = try time(io, Matrices.most, hidden * (1024 + attn.row_width + @as(usize, @intCast(heads)) * attn.value) * 68 / 64, "  the first three read ahead, {s}", .{if (read == .alone) "nothing else" else "then the row"}, &m);
         }
+    }
+}
+
+/// The kit's row kernel on both sides of its blocks of 16 and 32 rows: in 32 columns at 8 bits and in 64 at 4, there as wide as a dense
+/// model of 27B.
+fn lanes(io: std.Io) !void {
+    var g = Graph.init(std.heap.c_allocator, mlx.gpuStream());
+    defer g.deinit();
+    for ([_][2]c_int{ .{ Drafts.up, 8 }, .{ 17408, 4 } }) |form| {
+        var d: Dense = try .init(&g, form[0], form[1]);
+        for ([_]c_int{ 6, 16, 17, 32, 33, 64, 128 }) |rows| _ = try d.at(io, &g, rows);
     }
 }
 
