@@ -7,7 +7,6 @@ const reference = @import("reference_test.zig");
 const fixture = @import("fixture.zig");
 const drafter = @import("drafter.zig");
 const Pair = @import("pair_test.zig").Pair;
-const tinyDrafter = @import("drafter_test.zig").tinyDrafter;
 
 const abi = kit.abi.plugin;
 const mlx = kit.mlx;
@@ -337,11 +336,11 @@ fn open(b: *Bench, users: usize) !Run {
     var first = try reference.newCache();
     defer first.deinit();
     _ = try b.g.adopt(try b.t.forward(&first, try b.g.zeros(&.{ 1, 1 }, .int32), .{}));
-    var d = try tinyDrafter(b.arena.allocator(), &b.g, w.cfg, tp);
+    m.rounds.?.t.head = w.head;
+    const d = &m.rounds.?.d;
     d.correction.out.w = try b.g.mul(d.correction.out.w, try b.g.fromSlice(f32, heard[tp.rank * rows ..][0..rows], &.{ @intCast(rows), 1 }));
     // Rank 1 is less sure of the same drafts: how many rows a round reads must be rank 0's to say.
     if (tp.rank == 1) d.sure[0] = try b.g.mulScalar(d.sure[0], 0.2);
-    try m.draftWith(d);
 
     var mask: [words]bool = @splat(false);
     mask[banned] = true;
@@ -408,28 +407,28 @@ fn broken(b: *Bench) !void {
 
 test "hy41_tp: draft rounds of one request and of several commit what the model says a token at a time" {
     var b: Bench = undefined;
-    try b.open(.{}, null, null);
+    try b.open(.{ .drafts = true }, null, null);
     defer b.close();
     try rounds(&b);
 }
 
 test "hy41_tp: two ranks run the same draft rounds" {
     var p: Pair = .{ .job = &rounds };
-    try p.open(.{}, null);
+    try p.open(.{ .drafts = true }, null);
     defer p.close();
     try p.both();
 }
 
 test "hy41_tp: after a draft round that broke off, its requests are refused and the others go on" {
     var b: Bench = undefined;
-    try b.open(.{}, null, null);
+    try b.open(.{ .drafts = true }, null, null);
     defer b.close();
     try broken(&b);
 }
 
 test "hy41_tp: two ranks refuse alike after a draft round that broke off" {
     var p: Pair = .{ .job = &broken };
-    try p.open(.{}, null);
+    try p.open(.{ .drafts = true }, null);
     defer p.close();
     try p.both();
 }
