@@ -26,6 +26,7 @@ pub fn build(b: *std.Build) void {
     b.step("fixture", "Write the pair check's pack into an empty folder (-- <dir>)").dependOn(&write.step);
 
     const mlx_lib = b.option([]const u8, "mlx-lib", "The server's MLX lib directory, for gpu-test") orelse return;
+    const filter = b.option([]const []const u8, "test-filter", "Only the gpu-test tests whose name holds this") orelse &.{};
     const m = b.createModule(.{
         .root_source_file = b.path("plugin.zig"),
         .target = root.resolved_target,
@@ -37,7 +38,7 @@ pub fn build(b: *std.Build) void {
         },
     });
     kit_build.testHost(b, m, mlx_lib);
-    const t = b.addTest(.{ .root_module = m });
+    const t = b.addTest(.{ .root_module = m, .filters = filter });
     const run = b.addRunArtifact(t);
     // Never from the cache: launches that race on the GPU can pass once.
     run.has_side_effects = true;
