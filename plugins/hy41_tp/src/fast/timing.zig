@@ -62,20 +62,27 @@ fn constant(g: *Graph, shape: []const c_int, v: f32) !Array {
 
 const runs = 7;
 
-/// Prints the quickest and the middle of `runs` evaluations of what `build` returns, a layer, and returns the quickest in us; the first, which
-/// compiles, is not counted.
+/// What the first runs took longer than the quickest later ones, in ms, in all since it was set to 0. Forms new to the process compile there.
+var first_ms: f64 = 0;
+
+/// Prints the quickest and the middle of `runs` evaluations of what `build` returns, a layer, and returns the quickest in us. The run before
+/// them is not counted; what it took longer stands beside them.
 fn time(io: std.Io, layers: usize, bytes: usize, comptime label: []const u8, args: anytype, ctx: anytype) !f64 {
     var us: [runs]f64 = undefined;
+    var first: f64 = undefined;
     for (0..runs + 1) |i| {
         var g = Graph.init(std.heap.c_allocator, mlx.gpuStream());
         defer g.deinit();
         const out = try ctx.build(&g);
         const clock = kit.util.io_util.Stopwatch.init(io);
         try ops.eval(out);
-        if (i > 0) us[i - 1] = @as(f64, @floatFromInt(clock.read())) / 1e3 / @as(f64, @floatFromInt(layers));
+        const took = @as(f64, @floatFromInt(clock.read())) / 1e3 / @as(f64, @floatFromInt(layers));
+        if (i > 0) us[i - 1] = took else first = took;
     }
     std.mem.sort(f64, &us, {}, std.sort.asc(f64));
-    std.debug.print("  " ++ label ++ ": {d:.1} us a layer (middle {d:.1}), {d:.1} MB read, {d:.0} GB/s\n", args ++ .{ us[0], us[runs / 2], @as(f64, @floatFromInt(bytes)) / 1e6, @as(f64, @floatFromInt(bytes)) / 1e3 / us[0] });
+    first = (first - us[0]) * @as(f64, @floatFromInt(layers)) / 1e3;
+    first_ms += first;
+    std.debug.print("  " ++ label ++ ": {d:.1} us a layer (middle {d:.1}; the first run {d:.1} ms more), {d:.1} MB read, {d:.0} GB/s\n", args ++ .{ us[0], us[runs / 2], first, @as(f64, @floatFromInt(bytes)) / 1e6, @as(f64, @floatFromInt(bytes)) / 1e3 / us[0] });
     return us[0];
 }
 
@@ -141,7 +148,33 @@ fn near(io: std.Io) !void {
 
 fn drafter(io: std.Io) !void {
     for ([_]Reads{ .{ .h = 32, .users = 1, .per = 7, .block = 2041 }, .{ .h = 32, .users = 1, .per = 4, .block = 2041 }, .{ .h = 32, .users = 16, .per = 7, .block = 2041 } }) |s| _ = try attended(io, s, .none);
+    for ([_]c_int{ 4, 5, 6, 8 }) |bits| {
+        var g = Graph.init(std.heap.c_allocator, mlx.gpuStream());
+        defer g.deinit();
+        var d: Dense = .{ .x = undefined, .bits = bits, .each = undefined };
+        for (&d.each) |*e| e.* = .{ .gate_up = try matrix(&g, &.{2 * Dense.up}, hidden, bits), .down = try matrix(&g, &.{hidden}, Dense.up, bits) };
+        for ([_]usize{ 1, 4, 16 }) |blocks| {
+            d.x = try normal(&g, &.{ @intCast(7 * blocks), hidden }, .bfloat16, 1);
+            _ = try time(io, Dense.layers, 3 * Dense.up * hidden * (@as(usize, @intCast(bits)) * 8 + 4) / 64, "{d} blocks of 7 rows, dense products at {d} bits", .{ blocks, bits }, &d);
+        }
+    }
 }
+
+/// The drafter's feed-forward products.
+const Dense = struct {
+    const layers = 5;
+    const up = 3 * hidden;
+    x: Array,
+    bits: c_int,
+    each: [layers]struct { gate_up: l.Packed, down: l.Packed },
+
+    /// A layer's input is the layer before's output.
+    pub fn build(d: *const Dense, g: *Graph) !Array {
+        var x = d.x;
+        for (&d.each) |*e| x = try e.down.times(g, try g.sliceAxis(try e.gate_up.times(g, x, d.bits), 1, 0, up), d.bits);
+        return x;
+    }
+};
 
 /// Times the plugin's reads and, beside them, trial ones: a prompt's with one and two or with four rows to a load of the window, or a decode step's
 /// in tiles of 64 and 128 keys. Returns the plugin's us a layer.
@@ -571,11 +604,13 @@ fn products(io: std.Io) !void {
 // ── a whole step ──
 
 /// What the parts above add up to in a decode step of the model's 42 layers, for `group_ms` in rounds.zig: one user's rows up to 8, 16 users' from
-/// 16 on. One Mac alone cannot time the link, nor this program the drafter: both are estimates here.
+/// 16 on. One Mac alone cannot time the link, nor this program the drafter: both are estimates here. Then what the first runs add, in the order
+/// a server meets them: a prompt's pass, steps of more and more rows, longer texts. Only a process that has run nothing else shows them all.
 fn steps(io: std.Io) !void {
     const sums_ms = 84 * 0.031;
-    const at = [_][2]usize{ .{ 1, 1 }, .{ 1, 2 }, .{ 1, 4 }, .{ 1, 8 }, .{ 16, 1 }, .{ 16, 2 }, .{ 16, 4 }, .{ 16, 8 } };
+    const at = [_][2]usize{ .{ 1, 2048 }, .{ 1, 1 }, .{ 1, 2 }, .{ 1, 4 }, .{ 1, 8 }, .{ 16, 1 }, .{ 16, 2 }, .{ 16, 4 }, .{ 16, 8 } };
     var ms: [at.len]f64 = undefined;
+    var firsts: [at.len]f64 = undefined;
     var g = Graph.init(std.heap.c_allocator, mlx.gpuStream());
     defer g.deinit();
     const w = try expertsOf(&g, 4);
@@ -584,18 +619,32 @@ fn steps(io: std.Io) !void {
     var wide_heads: Matrices = try .init(&g, 32);
     var few_heads: Matrices = try .init(&g, 16);
     var top: Head = .{ .w = try matrix(&g, &.{words}, hidden, 8), .x = undefined, .form = .own };
-    for (at, &ms) |s, *all| {
+    for (at, &ms, &firsts) |s, *all, *first| {
+        first_ms = 0;
         const rows = s[0] * s[1];
         try sites.rows(&g, @intCast(rows));
-        top.x = try normal(&g, &.{ @intCast(rows), hidden }, .bfloat16, 1);
+        // Of a prompt only the last row is asked for its token.
+        const said = if (rows > experts.decode_rows) 1 else rows;
+        top.x = try normal(&g, &.{ @intCast(said), hidden }, .bfloat16, 1);
         const window = try wide_heads.at(io, &g, rows) + try attended(io, .{ .h = 32, .users = s[0], .per = s[1] }, .none);
         const indexed = try few_heads.at(io, &g, rows) + try attended(io, .{ .h = 16, .users = s[0], .per = s[1], .picks = 511 }, .none) + try searched(io, .{ s[0], s[1], 20_000 });
         const each = try half(io, &g, &w, s, false) + try gates.at(io, &g, rows) + 2 * try time(io, Sites.count, 0, "{d} rows, streams", .{rows}, &sites);
-        all.* = (30 * window + 12 * indexed + 42 * each + try time(io, 1, 0, "{d} rows, head", .{rows}, &top)) / 1e3 + sums_ms + @as(f64, if (s[0] == 1) 1.75 else 6);
+        all.* = (30 * window + 12 * indexed + 42 * each + try time(io, 1, 0, "{d} rows, head", .{said}, &top)) / 1e3 + sums_ms + @as(f64, if (s[0] == 1) 1.75 else 6);
+        first.* = first_ms;
+    }
+    // The pick has a form of its own for each doubling of the text up to 32,768 tokens, and one more behind that. The steps above had 20,000.
+    const long = [_]usize{ 3_000, 6_000, 12_000, 48_000 };
+    var longs: [long.len]f64 = undefined;
+    for (long, &longs) |tokens, *first| {
+        first_ms = 0;
+        _ = try searched(io, .{ 1, 1, tokens });
+        first.* = first_ms;
     }
     std.debug.print("rows ", .{});
-    for (at) |s| std.debug.print(" {d},", .{s[0] * s[1]});
+    for (at[1..]) |s| std.debug.print(" {d},", .{s[0] * s[1]});
     std.debug.print("\nms   ", .{});
-    for (ms) |x| std.debug.print(" {d:.1},", .{x});
-    std.debug.print(" {d:.1} of them 84 small sums, 1.8 or 6 the drafter\n", .{sums_ms});
+    for (ms[1..]) |x| std.debug.print(" {d:.1},", .{x});
+    std.debug.print(" {d:.1} of them 84 small sums, 1.8 or 6 the drafter\nfirst runs, ms more, each behind those before it:\n", .{sums_ms});
+    for (at, firsts) |s, x| std.debug.print("  {d} rows: {d:.1}\n", .{ s[0] * s[1], x });
+    for (long, longs) |tokens, x| std.debug.print("  1 row behind {d} tokens: {d:.1}\n", .{ tokens, x });
 }
