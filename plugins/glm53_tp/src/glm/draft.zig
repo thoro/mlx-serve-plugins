@@ -151,6 +151,14 @@ pub const History = struct {
         return @divTrunc(rows + @divTrunc(rows, 4) + 511, 256) * 256;
     }
 
+    /// Files what the slot keeps now, which stands at `f.at`.
+    fn fileInto(h: *const History, f: *forward.Filed) !void {
+        for (std.enums.values(Kept)) |which| {
+            const x = h.state(which);
+            if (x.ctx != null) try f.keep(h.every * (@as(u32, @backingInt(which)) + 1) - 1, .ssm, x);
+        }
+    }
+
     /// Hands what `all` keep to the GPU.
     pub fn submit(all: []const History) !void {
         var roots: [4 * ranks.few_rows]Array = undefined;
@@ -229,6 +237,19 @@ pub fn remember(r: *const Rank, sl: Slots, counts: []const c_int, ids: Array, ou
         try h.settle(0, try g.sliceAxis(output, 1, from - 1, from));
     }
     try History.submit(hs);
+}
+
+/// `remember` for one slot's prompt rows, and files what the layer keeps at `f.at` where that is among them.
+pub fn rememberPast(r: *const Rank, sl: Slots, f: *forward.Filed, ids: Array, output: Array) !void {
+    const rows = mlx.getShape(output)[1];
+    const n = f.before(sl.positions[0], rows) orelse return remember(r, sl, &.{rows}, ids, output);
+    var g = Graph.init(std.heap.c_allocator, r.s());
+    defer g.deinit();
+    try remember(r, sl, &.{n}, try g.sliceAxis(ids, 1, 0, n), try g.sliceAxis(output, 1, 0, n));
+    try History.at(&g, r.trunk.c, sl, f.at).fileInto(f);
+    if (n == rows) return;
+    const rest: Slots = .{ .ops = sl.ops, .caches = sl.caches, .positions = &.{f.at} };
+    try remember(r, rest, &.{rows - n}, try g.sliceAxis(ids, 1, n, rows), try g.sliceAxis(output, 1, n, rows));
 }
 
 /// The layer's outputs `[1, S, H]` for the pairs of `ids` `[1, S]` and `before` `[1, S, H]`, whose attention rows join

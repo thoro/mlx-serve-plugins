@@ -57,6 +57,8 @@ const Ask = struct {
 
 const Job = union(enum) {
     read: A,
+    /// A prompt's rows, the first of which leave a state for the next turn (`Rank.filed`).
+    pass: struct { A, usize },
     draft: Ask,
     /// A new request's prompt, for a slot beside the rank's own.
     join: struct { usize, A },
@@ -110,6 +112,8 @@ const Rank = struct {
     last_request: u32 = 1 + neighbours,
     /// What a group's rounds cost by this rank's own clock.
     clock: []const f32 = &.{},
+    /// The states the last `pass` filed, by layer: conv, ssm.
+    filed: [fixture.layers][2]A = @splat(@splat(.{})),
 
     fn open(dir: []const u8, pd: *const abi.PackDir, d: abi.DistOps, s: mlx.mlx_stream) !Rank {
         var t: driver.Trunk = .{ .table = &root.table, .s = s, .kv_step = false };
@@ -124,6 +128,7 @@ const Rank = struct {
     }
 
     fn close(r: *Rank) void {
+        r.dropFiled();
         r.cache.deinit();
         for (&r.others) |*c| c.deinit();
         r.trunk.close(true);
@@ -148,6 +153,58 @@ const Rank = struct {
         const y = try r.trunk.forward(cache, ids, .{ .hidden = false });
         try mlx.check(mlx.mlx_array_eval(y));
         return y;
+    }
+
+    fn dropFiled(r: *Rank) void {
+        for (&r.filed) |*both| for (both) |*x| {
+            if (x.ctx != null) _ = mlx.mlx_array_free(x.*);
+            x.* = .{};
+        };
+    }
+
+    fn file(ctx: *anyopaque, _: u64, states: []const abi.LayerState) anyerror!void {
+        const r: *Rank = @ptrCast(@alignCast(ctx));
+        r.dropFiled();
+        for (states) |st| for (&r.filed[st.layer], [_]abi.Array{ st.conv, st.ssm }) |*x, from| if (from.ctx != null) {
+            x.* = try kit.mlx_array.materializedOwnedCopy(r.trunk.s, .{ .ctx = from.ctx });
+            try mlx.check(mlx.mlx_array_eval(x.*));
+        };
+    }
+
+    /// The logits of `ids` after what the cache holds, with the states after the first `at` positions filed.
+    fn pass(r: *Rank, ids: A, at: usize) !A {
+        const c = &r.cache;
+        c.slot = .{ .kv = &c.kv, .ssm = c.entries, .checkpoints = &.{ .ctx = r, .file = &file } };
+        var out: abi.ForwardOut = .{};
+        const rows: u32 = @intCast(mlx.getShape(ids)[1]);
+        if (!root.table.forward(r.trunk.model, &.{
+            .mode = .prefill,
+            .rows = rows,
+            .tokens = .{},
+            .ids = .{ .ctx = ids.ctx },
+            .slots = .of(&.{0}),
+            .positions = .of(&.{@intCast(c.pos)}),
+            .caches = .of(&.{c.slot.handle()}),
+            .cache_ops = &cache_ops.For(cache_ops.Entry).ops,
+            .ssm_checkpoints = .of(&.{at}),
+        }, &out).isOk()) return error.ForwardFailed;
+        c.pos += rows;
+        const y: A = .{ .ctx = out.logits.ctx };
+        try mlx.check(mlx.mlx_array_eval(y));
+        return y;
+    }
+
+    /// The next turn's cache: the KV rows and the filed states, both cut at `at`.
+    fn resumeAt(r: *Rank, at: usize) !void {
+        for (r.cache.entries, r.filed) |*e, both| for ([_]*A{ &e.conv_state, &e.ssm_state }, both) |to, from| {
+            if (to.ctx != null) _ = mlx.mlx_array_free(to.*);
+            to.* = .{};
+            if (from.ctx == null) continue;
+            to.* = mlx.mlx_array_new();
+            _ = mlx.mlx_array_set(to, from);
+        };
+        try r.cache.kv.truncate(at, r.trunk.s);
+        r.cache.pos = at;
     }
 
     fn slots(r: *Rank) [1 + neighbours]*driver.Cache {
@@ -187,6 +244,7 @@ const Rank = struct {
     fn do(r: *Rank, job: Job) !Said {
         return switch (job) {
             .read => |ids| .{ .logits = try r.step(ids) },
+            .pass => |x| .{ .logits = try r.pass(x[0], x[1]) },
             .draft => |ask| r.draft(ask),
             .join => |x| blk: {
                 r.release(1 + x[0]);
@@ -658,6 +716,52 @@ test "glm53_tp: a turn that resumes a kept prompt on both ranks answers with the
         defer _ = mlx.mlx_array_free(want);
         try testing.expectEqualSlices(u16, try words(want), try words(got));
     };
+}
+
+test "glm53_tp: a prompt read past the state the next turn starts from leaves both ranks the one its rows leave on their own" {
+    if (skipsHere()) return error.SkipZigTest;
+    var t: Setup = undefined;
+    try t.open();
+    defer t.close();
+    const pair = &t.pair;
+    const buf = try t.arena.allocator().alloc(i32, 4200);
+    var apart: [2]Distance = @splat(.{});
+    // Behind a few rows, inside one span, where the index turns sparse, inside the second of two spans and behind a kept
+    // turn.
+    for ([_][2]usize{ .{ 0, 5 }, .{ 0, 21 }, .{ 0, 2069 }, .{ 0, 4100 }, .{ 20, 87 } }) |turn| {
+        const kept, const at = turn;
+        const read = struct {
+            fn of(p: *Pair, space: []i32, from: usize, end: usize) !void {
+                if (from == end) return;
+                const ids = idsOf(space[0 .. end - from], from);
+                defer _ = mlx.mlx_array_free(ids);
+                _ = mlx.mlx_array_free(try p.step(ids));
+            }
+        }.of;
+        for (&pair.ranks) |*r| try r.clear();
+        try read(pair, buf, 0, kept);
+        const ids = idsOf(buf[0 .. at + 31 - kept], kept);
+        defer _ = mlx.mlx_array_free(ids);
+        (try pair.do(.{ .pass = .{ ids, at } })).deinit();
+        for (&pair.ranks) |*r| {
+            try r.resumeAt(at);
+            std.mem.swap(driver.Cache, &r.cache, &r.others[0]);
+        }
+        // The same rows in calls that end there, and in others.
+        for ([_]usize{ kept, kept + (at - kept) / 2 }, 1..) |cut, k| {
+            for (&pair.ranks) |*r| try r.clear();
+            try read(pair, buf, 0, kept);
+            try read(pair, buf, kept, cut);
+            try read(pair, buf, cut, at);
+            for (&pair.ranks) |*r| std.mem.swap(driver.Cache, &r.cache, &r.others[k]);
+        }
+        for (&pair.ranks) |*r| {
+            try addState(&apart[0], &r.others[0], &r.others[1], t.s);
+            try addState(&apart[1], &r.others[2], &r.others[1], t.s);
+            if (at < 48) try (try Pairs.of(&r.others[0])).expectNear(&(try Pairs.of(&r.others[1])));
+        }
+    }
+    try apart[0].expectNear(apart[1], 5);
 }
 
 /// `ids` as one call.

@@ -42,6 +42,40 @@ pub const Step = struct {
     eval_every: u32 = 0,
     /// Rows a caller may take back: every KDA layer also files the state after each (`rewind`).
     verify: bool = false,
+    /// Takes the states a prompt passes on its way.
+    files: ?*Filed = null,
+};
+
+/// One slot's recurrent states after its first `at` rows, taken from inside a call that reads past them.
+pub const Filed = struct {
+    at: u32,
+    /// By layer; the arrays are `g`'s.
+    states: []abi.LayerState,
+    g: Graph,
+
+    pub fn init(at: u32, layers: usize, s: mlx.mlx_stream) !Filed {
+        const states = try std.heap.c_allocator.alloc(abi.LayerState, layers);
+        for (states, 0..) |*x, i| x.* = .{ .layer = @intCast(i) };
+        return .{ .at = at, .states = states, .g = .init(std.heap.c_allocator, s) };
+    }
+
+    pub fn deinit(f: *Filed) void {
+        f.g.deinit();
+        std.heap.c_allocator.free(f.states);
+    }
+
+    /// How many of the `rows` behind position `from` come before `at`, where it is behind one of them.
+    pub fn before(f: *const Filed, from: u32, rows: c_int) ?c_int {
+        return if (f.at > from and f.at - from <= rows) @intCast(f.at - from) else null;
+    }
+
+    pub fn keep(f: *Filed, layer: u32, which: enum { conv, ssm }, x: Array) !void {
+        const held: abi.Array = .{ .ctx = (try f.g.keep(x)).ctx };
+        switch (which) {
+            .conv => f.states[layer].conv = held,
+            .ssm => f.states[layer].ssm = held,
+        }
+    }
 };
 
 /// A run of a call's rows. A prompt's two spans go through each sublayer one after the other, so one's kernels run
@@ -279,28 +313,45 @@ fn branch(r: *const Rank, st: *const Step, at: u32, normed: Array, lw: *const La
     }
     const part = switch (lw.mixer) {
         .kda => |*la| blk: {
-            if (rows > ranks.few_rows and sl.len() == 1) if (r.kda_plan) |plan| if (try kda.span(r.trunk, sl, li, la, normed, plan)) |y| break :blk y;
-            const steps = rows == sl.len() or st.verify;
-            if (steps and r.kda_tail) if (try kda_tail.step(r, sl, counts, li, la, normed)) |y| break :blk y;
+            const f = st.files orelse break :blk try recurrent(r, st, sl, counts, normed, la, li);
+            const n = f.before(at, rows) orelse break :blk try recurrent(r, st, sl, counts, normed, la, li);
+            // Only the recurrence stops there: the layer's experts read the span's rows at once.
             var g = Graph.init(std.heap.c_allocator, r.s());
             defer g.deinit();
-            var parts: [ranks.few_rows]Array = undefined;
-            var from: c_int = 0;
-            for (parts[0..sl.len()], counts, 0..) |*y, n, i| {
-                y.* = try g.adopt(try slots_mod.kda(r.trunk, sl, i, try g.sliceAxis(normed, 1, from, from + n), la, li, 1, n, !steps, st.verify and n > 1));
-                from += n;
-            }
-            break :blk g.escape(try g.concat(parts[0..sl.len()], 1));
+            const first = try g.adopt(try recurrent(r, st, sl, &.{n}, try g.sliceAxis(normed, 1, 0, n), la, li));
+            try f.keep(li, .conv, sl.state(0, li, .conv));
+            try f.keep(li, .ssm, sl.state(0, li, .ssm));
+            if (n == rows) break :blk g.escape(first);
+            sl.positions = &.{f.at};
+            const rest = try g.adopt(try recurrent(r, st, sl, &.{rows - n}, try g.sliceAxis(normed, 1, n, rows), la, li));
+            break :blk g.escape(try g.concat(&.{ first, rest }, 1));
         },
         .dsa => |*d| blk: {
             var kept: [ranks.few_rows]Kept = undefined;
-            for (kept[0..sl.len()], 0..) |*k, i| k.* = .{ .slots = sl, .index = i, .layer = li, .verify = st.verify };
+            for (kept[0..sl.len()], 0..) |*k, i| k.* = .{ .slots = sl, .index = i, .layer = li, .verify = st.verify, .files = st.files };
             break :blk try dsaAttn(r, kept[0..sl.len()], counts, normed, d);
         },
         .mla => return error.GlmLayerIsMla,
     };
     defer _ = mlx.mlx_array_free(part);
     return ranks.join(r, part);
+}
+
+/// This rank's part of a KDA layer over the rows `x` `[1, S, H]`, the next `counts[i]` of each slot in turn.
+fn recurrent(r: *const Rank, st: *const Step, sl: Slots, counts: []const c_int, x: Array, la: *const trunk.Kda, li: u32) !Array {
+    const rows = mlx.getShape(x)[1];
+    if (rows > ranks.few_rows and sl.len() == 1) if (r.kda_plan) |plan| if (try kda.span(r.trunk, sl, li, la, x, plan)) |y| return y;
+    const steps = rows == sl.len() or st.verify;
+    if (steps and r.kda_tail) if (try kda_tail.step(r, sl, counts, li, la, x)) |y| return y;
+    var g = Graph.init(std.heap.c_allocator, r.s());
+    defer g.deinit();
+    var parts: [ranks.few_rows]Array = undefined;
+    var from: c_int = 0;
+    for (parts[0..sl.len()], counts, 0..) |*y, n, i| {
+        y.* = try g.adopt(try slots_mod.kda(r.trunk, sl, i, try g.sliceAxis(x, 1, from, from + n), la, li, 1, n, !steps, st.verify and n > 1));
+        from += n;
+    }
+    return g.escape(try g.concat(parts[0..sl.len()], 1));
 }
 
 /// One sparse attention layer's rows in a slot's KV cache.
@@ -310,6 +361,7 @@ const Kept = struct {
     layer: u32,
     /// The rows may be taken back (`rewind`).
     verify: bool,
+    files: ?*Filed,
 
     pub const View = slots_mod.View;
 
@@ -358,6 +410,11 @@ pub fn dsaRows(rank: *const Rank, cache: anytype, x: Array, kv_a: Array, d: *con
     const tail = if (at > 0) try cache.tail() else try g.zeros(&.{ 1, before, mlx.getShape(fresh)[2] }, mlx.mlx_array_dtype(fresh));
     const prev = try g.sliceAxis(tail, 1, before - std.math.clamp(at, 1, before), before);
     const pooled = try g.adopt(try glm5.withPooledKeys(g.s, prev, fresh, d.idx_ape, at, ix));
+    if (@TypeOf(cache.*) == Kept) if (cache.files) |f| if (f.before(cache.len(), rows)) |n| {
+        const window = try g.concat(&.{ tail, try g.sliceAxis(pooled, 1, @max(0, n - before), n) }, 1);
+        const end = mlx.getShape(window)[1];
+        try f.keep(cache.layer, .conv, try g.sliceAxis(window, 1, end - before, end));
+    };
     const recent = @min(rows, ranks.few_rows);
     try cache.follow(&g, try g.concat(&.{ tail, try g.sliceAxis(pooled, 1, rows - recent, rows) }, 1), recent);
     return cache.append(latent, try g.reshape(pooled, &.{ 1, 1, rows, -1 }), g.s);
@@ -495,3 +552,15 @@ const Rows = struct {
         return g.reshape(try block.heads(g, attended, c.d.unembed.w), &.{ 1, rows, -1 });
     }
 };
+
+test "glm53_tp: a prompt's state is filed inside the one run of rows that reaches its place" {
+    const t = std.testing;
+    var f: Filed = .{ .at = 100, .states = &.{}, .g = undefined };
+    // Runs that end before the place, at it and past it, and one that begins there.
+    try t.expectEqual(null, f.before(0, 99));
+    try t.expectEqual(100, f.before(0, 100).?);
+    try t.expectEqual(1, f.before(99, 50).?);
+    try t.expectEqual(null, f.before(100, 50));
+    f.at = 40_969;
+    try t.expectEqual(169, f.before(40_800, 200).?);
+}

@@ -24,7 +24,8 @@ experts, layer capture. There are no settings.
 
 - **Prompts.** A prompt goes in passes of up to 8,192 rows, fewer with `--prefill-chunk` or where memory is short. A pass
   of 2,048 rows or more goes through every sublayer as two spans, so one span's kernels run while the other's sum is on
-  the wire. A shorter one goes whole: two spans would read nearly every expert twice. The sums of a call with more than one row travel in BF16. Only a pass's last row gets logits.
+  the wire. A shorter one goes whole: two spans would read nearly every expert twice. The last pass takes a prompt's
+  end along and files the state the next turn starts from on its way. The sums of a call with more than one row travel in BF16. Only a pass's last row gets logits.
 - **Drafts.** Both ranks load the pack's draft layer (the one past the trunk). A round guesses up to three tokens with
   it, or takes the copy of the context the host found, up to 15 tokens, and reads them behind the committed token as
   one block. For a request alone, every row of the block gets the bits plain decode gives it, and so does its greedy

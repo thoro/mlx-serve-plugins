@@ -225,20 +225,31 @@ fn run(m: *Model, ops: *const abi.CacheOps, f: *const abi.Forward, out: *abi.For
     const want: abi.Logits = if (f.want_hidden) .all_rows else f.logits;
     var hidden: std.ArrayList(A) = .empty;
     defer hidden.deinit(gpa);
+    var filed: ?layers.Filed = null;
+    defer if (filed) |*x| x.deinit();
+    const wanted = kit.bases.run.promptCheckpoints(f);
+    if (wanted.len > 1) return error.Glm53TpSeveralCheckpoints;
+    if (wanted.len == 1) filed = try .init(@intCast(wanted[0]), m.cfg.num_hidden_layers, m.rank.trunk.s);
+    const files = if (filed) |*x| x else null;
     var at: c_int = 0;
     while (at < rows) {
         const end = @min(rows, at + fp8.max_rows);
         const pos = [_]u32{f.positions.slice()[0] + @as(u32, @intCast(at))};
-        const st: layers.Step = .{ .slots = .{ .ops = ops, .caches = f.caches.slice(), .positions = &pos }, .counts = &.{end - at}, .eval_every = f.eval_every };
+        const st: layers.Step = .{ .slots = .{ .ops = ops, .caches = f.caches.slice(), .positions = &pos }, .counts = &.{end - at}, .eval_every = f.eval_every, .files = files };
         const part: abi.Logits = if (end < rows and want == .last_row) .none else want;
         const span = try g.sliceAxis(ids, 1, at, end);
         // The draft layer reads every row's output.
         if (try layers.hidden(&m.rank, &st, span, if (m.rank.draft != null) .all_rows else part)) |h| {
             const output = try g.adopt(h);
-            if (m.rank.draft != null) try draft.remember(&m.rank, st.slots, st.counts, span, output);
+            if (m.rank.draft != null) if (files) |x| try draft.rememberPast(&m.rank, st.slots, x, span, output) else try draft.remember(&m.rank, st.slots, st.counts, span, output);
             if (part != .none) try hidden.append(gpa, output);
         }
         at = end;
+    }
+    if (files) |x| {
+        const file = ops.checkpointOp() orelse return error.Glm53TpNoCheckpoints;
+        const v = file(f.caches.slice()[0], x.at, .of(x.states));
+        if (!v.isOk()) return error.Glm53TpCheckpoint;
     }
     if (want == .none) return;
     const all = try g.concat(hidden.items, 1);
