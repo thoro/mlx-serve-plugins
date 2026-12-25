@@ -70,8 +70,9 @@ pub const Levers = struct {
     /// A prompt chunk runs as two halves, one computing while the other's sums cross.
     halves: bool = true,
     /// The shortest chunk that does. Each half reads nearly every expert's weights, so under this the second read takes
-    /// longer than the sums it hides.
-    halves_from: u32 = 2048,
+    /// longer than the sums it hides. On two M5 Ultra behind 24,000 tokens and more a chunk of 1,000 rows took 437 ms
+    /// whole and 466 in halves, one of 2,000 rows 743 and 723: a line through each pair meets near 1,600.
+    halves_from: u32 = 1536,
     weigh: bool = true,
     gdp: Gdp = .block,
     top: Top = .count,
@@ -93,6 +94,11 @@ pub const Levers = struct {
         var out = self;
         inline for (@typeInfo(@TypeOf(changes)).@"struct".field_names) |name| @field(out, name) = @field(changes, name);
         return out;
+    }
+
+    /// Whether a prompt chunk of `rows` runs as two halves.
+    pub fn halved(self: Levers, rows: c_int) bool {
+        return self.halves and rows >= self.halves_from and @import("halves.zig").firstRows(@intCast(rows)) > 0;
     }
 
     /// Whether the experts' sum crosses on its own. A decode step keeps one message.
@@ -203,6 +209,14 @@ test "nemochonk levers: every speedup is on, and FAST adds only the 8-bit weight
     try std.testing.expectEqual(Levers{ .pack = .int8, .int8 = .dense }, from("on", null));
     for ([_][]const u8{ "", "off", "0", "of" }) |v| try std.testing.expectEqual(Levers{}, from(v, null));
     try std.testing.expect(!(Levers{}).splits(32) and (Levers{}).splits(33) and !stock.splits(2048));
+}
+
+test "nemochonk levers: a chunk runs in halves from the width where that pays" {
+    const l: Levers = .{};
+    for ([_]c_int{ 1, 31, 200, 1024, 1535 }) |rows| try std.testing.expect(!l.halved(rows));
+    for ([_]c_int{ 1536, 2000, 2048, 4096 }) |rows| try std.testing.expect(l.halved(rows));
+    // The arm that turns halves on by itself, as the tests of the halves do, cuts every chunk that can be cut.
+    try std.testing.expect(!stock.halved(4096) and stock.with(.{ .halves = true }).halved(128) and !stock.with(.{ .halves = true }).halved(127));
 }
 
 test "nemochonk levers: an expert vote names the picks a row keeps, and only 9 to 32 rows take it" {
