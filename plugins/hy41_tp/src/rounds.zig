@@ -67,30 +67,20 @@ const Lane = struct {
 
 /// What is kept of a request until the host releases its slot.
 const Record = struct {
-    const idle_keep = 0.9;
-
-    /// How often guesses the drafter was as sure of have stayed: the head is too sure, and not alike for all texts.
-    drafts: learned.Calibration = .{ .head = true },
+    /// How many of the host's copied tokens have stayed: they come without a confidence.
     copies: learned.CopyStats = .{},
     /// A round broke off with some of its caches moved on: no other may follow.
     broken: bool = false,
 
     fn offer(r: *const Record, l: *const Lane) budget.Offer {
         var each: [budget.max_drafts]f32 = undefined;
-        for (each[0..l.n], l.sure[0..l.n]) |*p, c| p.* = if (l.drafted) r.drafts.probability(c) else r.copies.probability(learned.CopyStats.STRONG);
+        for (each[0..l.n], l.sure[0..l.n]) |*p, c| p.* = if (l.drafted) c else r.copies.probability(learned.CopyStats.STRONG);
         return .init(each[0..l.n]);
     }
 
     /// The round of `l` kept `accepted` of its guesses.
     fn learn(r: *Record, l: *const Lane, accepted: u32) void {
-        // A round without a guess teaches nothing. What is known fades then, or one run of misses would end the drafts for good.
-        if (l.n == 0) for (&r.drafts.hit, &r.drafts.seen) |*hit, *seen| {
-            hit.* *= idle_keep;
-            seen.* *= idle_keep;
-        };
-        if (l.n == 0) return;
-        if (!l.drafted) return r.copies.observe(learned.CopyStats.STRONG, l.n, accepted);
-        for (l.sure[0..@min(l.n, accepted + 1)], 0..) |c, k| r.drafts.observe(c, k < accepted);
+        if (!l.drafted and l.n > 0) r.copies.observe(learned.CopyStats.STRONG, l.n, accepted);
     }
 };
 
@@ -524,26 +514,15 @@ pub fn Hooks(comptime of: fn (*anyopaque) ?*Rounds) type {
     };
 }
 
-test "hy41_tp: a request whose drafts miss offers less until it has read none for a while, and what is copied counts by itself" {
+test "hy41_tp: a draft counts as its confidences say, a copied token as often as such have stayed" {
     const testing = std.testing;
     var l: Lane = .{ .slot = 1, .at = 0, .n = 3 };
-    l.sure[0..3].* = .{ 0.95, 0.95, 0.95 };
+    l.sure[0..3].* = .{ 0.95, 0.8, 0.5 };
     var r: Record = .{};
-    const fresh = r.offer(&l);
-    try testing.expectApproxEqAbs(0.95 * 0.95, fresh.chance[1], 1e-5);
     for (0..12) |_| r.learn(&l, 0);
-    try testing.expect(r.offer(&l).chance[0] < 0.3);
-    const read = l.n;
-    l.n = 0;
-    for (0..40) |_| r.learn(&l, 0);
-    l.n = read;
-    try testing.expectApproxEqAbs(fresh.chance[1], r.offer(&l).chance[1], 0.1);
-    // What was kept before the miss counts as kept.
-    for (0..40) |_| r.learn(&l, 2);
-    try testing.expectApproxEqAbs(2.0 / 3.0, r.offer(&l).chance[0], 0.05);
-    const known = r.drafts;
+    try testing.expectEqual(0.95 * 0.8, r.offer(&l).chance[1]);
     l.drafted = false;
+    const fresh = r.offer(&l).chance[0];
     for (0..12) |_| r.learn(&l, 0);
-    try testing.expect(r.offer(&l).chance[0] < 0.3);
-    try testing.expectEqual(known, r.drafts);
+    try testing.expect(r.offer(&l).chance[0] < fresh / 2);
 }
