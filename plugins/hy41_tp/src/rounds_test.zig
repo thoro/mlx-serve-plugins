@@ -217,7 +217,7 @@ const Run = struct {
             fs[0].draft_ids = .of(copy[0..c.copied]);
         }
         if (c.mute) fs[0].accept_cap = 0;
-        if (c.told.len > 0) try r.tell(c.who, c.told, c.wrong);
+        if (c.told.len > 0) for (c.who) |u| if (u != c.joins) try r.tell(&.{u}, &.{c.told[u % c.told.len]}, c.wrong);
         const v = if (c.split) hooks.verify_group.?(r.m, &fs, &outs, @intCast(n)) else if (n == 1) hooks.step(r.m, &fs[0], &outs[0]) else hooks.step_group.?(r.m, &fs, &outs, @intCast(n));
         if (!v.isOk()) {
             try testing.expect(v.code == .failed);
@@ -228,7 +228,8 @@ const Run = struct {
         r.rows = 0;
         for (c.who, fs[0..n], outs[0..n], agreed[0..n]) |u, *f, *out, *k| {
             const text = r.texts[u].ids[r.at[u]..r.texts[u].n];
-            const guessed: []const u32 = if (f.draft_ids.len > 0) f.draft_ids.slice() else if (c.wrong) &@as([depth]u32, @splat(banned)) else if (c.told.len > 0) text[1..][0..@min(depth, f.accept_cap)] else r.texts[u].guesses[r.at[u]][0..@min(depth, f.accept_cap)];
+            const own = (c.told.len == 0 and !c.wrong) or u == c.joins;
+            const guessed: []const u32 = if (f.draft_ids.len > 0) f.draft_ids.slice() else if (own) r.texts[u].guesses[r.at[u]][0..@min(depth, f.accept_cap)] else if (c.wrong) &@as([depth]u32, @splat(banned)) else text[1..][0..@min(depth, f.accept_cap)];
             const most = for (guessed, 0..) |id, i| {
                 if (std.mem.indexOfScalar(u32, stops, id) != null) break i;
             } else guessed.len;
@@ -302,6 +303,8 @@ const Call = struct {
     copied: usize = 0,
     /// The host lets the first user have no drafts.
     mute: bool = false,
+    /// This user has no drafts begun ahead, so nothing is told for it: it reads the drafter's own.
+    joins: ?usize = null,
     stop: ?u32 = null,
     /// The host accepts the drafts itself.
     split: bool = false,
@@ -467,9 +470,14 @@ fn keeps(b: *Bench) !void {
     // One of each group: their drafts lie in unlike arrays.
     try r.tell(&.{ 1, 2 }, &.{1}, true);
     try testing.expect(try r.play(.{ .who = &.{ 1, 2 }, .wrong = true, .reads = depth }));
-    // One that decoded plain joins, and the group's drafts are made anew.
-    try r.tell(&.{ 0, 1 }, &.{1}, true);
-    try testing.expect(try r.play(.{ .who = &.{ 0, 4, 1 }, .split = true }));
+    // A copy that stays whole goes on, so no drafts are begun for it; the next round drafts for that request alone. Behind a refused token some are.
+    try testing.expect(try r.play(.{ .who = &.{ 0, 1 }, .copied = 3 }));
+    try testing.expectEqual(0, r.begun(&.{0}));
+    try testing.expect(try r.play(.{ .who = &.{ 0, 1 }, .told = &.{1}, .wrong = true, .joins = 0 }));
+    try testing.expect(try r.play(.{ .who = &.{ 0, 1 }, .copied = 9 }));
+    try testing.expectEqual(2, r.begun(&.{ 0, 1 }));
+    // One that decoded plain joins, and the others keep their drafts.
+    try testing.expect(try r.play(.{ .who = &.{ 0, 4, 1 }, .told = &.{1}, .wrong = true, .joins = 4, .split = true }));
     try testing.expectEqual(0, r.begun(&.{ 0, 4, 1 }));
     // One leaves behind drafts begun for it, and the next request in its slot finds none.
     try testing.expectEqual(1, r.begun(&.{3}));
