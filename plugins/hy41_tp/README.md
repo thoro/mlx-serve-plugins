@@ -3,9 +3,10 @@
 The text model of Tencent's Hy4.1-flash (`model_type` `hy_v4_flash`), on one machine or split over two by tensor
 (`--dist tensor`). Images are not read. **Not run on a Mac yet.**
 
-The release's own drafter, DFly2.1, guesses up to 7 tokens a round, for one request or for several together. It needs a server that
-runs draft rounds on both ranks (`Caps.tensor_drafts`); built against another, the plugin leaves the drafter in the file and decodes a
-token at a time. `--no-mtp` turns it off.
+The release's own drafter, DFly2.1, guesses up to 7 tokens a round, for one request or for several together. A group of greedy
+requests whose drafts do not pay goes 32 rounds without the drafter, then tries again. The drafter needs a server that runs draft
+rounds on both ranks (`Caps.tensor_drafts`); built against another, the plugin leaves it in the file and decodes a token at a time.
+`--no-mtp` turns it off.
 
 In a greedy draft round the two ranks exchange each row's likeliest token and its score. A plain step and a sampled round exchange all
 logits of their rows, 242 KB a row from each rank: the server picks the token there and does not say how.
