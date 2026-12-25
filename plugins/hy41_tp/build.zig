@@ -26,7 +26,7 @@ pub fn build(b: *std.Build) void {
     b.step("gpu-test", "Run every test against the server's MLX").dependOn(&b.addRunArtifact(t).step);
 
     const timing_root = b.createModule(.{
-        .root_source_file = b.path("src/fast/timing.zig"),
+        .root_source_file = b.path("timing.zig"),
         .target = root.resolved_target,
         .optimize = root.optimize,
         .link_libc = true,

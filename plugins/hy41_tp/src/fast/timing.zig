@@ -1,8 +1,11 @@
 //! Times this folder's kernels alone, on random numbers of the release's shapes: `zig build timing -Dmlx-lib=<dir> -- [group]`.
-//! Each line runs a chain of layers with weights of their own, each layer's launch waiting for the one before, as in the model.
+//! Each line runs a chain of layers with weights of their own, each layer waiting for the one before, as in the model.
 
 const std = @import("std");
 const kit = @import("mlx_serve");
+const Config = @import("../../config.zig").Config;
+const dfly = @import("../drafter.zig");
+const ff = @import("../experts.zig");
 const ahead = @import("ahead.zig");
 const attn = @import("attn.zig");
 const experts = @import("experts.zig");
@@ -11,11 +14,13 @@ const head = @import("head.zig");
 const indexer = @import("indexer.zig");
 const l = @import("launch.zig");
 const trials = @import("trials.zig");
+const Coded = @import("../weights.zig").Matrix;
 
 const mlx = kit.mlx;
 const ops = kit.mlx_ops;
 const Array = l.Array;
 const Graph = l.Graph;
+const Stopwatch = kit.util.io_util.Stopwatch;
 
 pub const hidden = 3072;
 const groups = .{ .attention = attention, .router = router, .experts = routed, .streams = streams, .indexer = index, .drafter = drafter, .head = logits, .products = products, .loads = loads, .steps = steps, .apart = apart, .near = near, .trials = tried, .wide = wide, .chains = @import("chains.zig").chains };
@@ -26,6 +31,9 @@ pub fn main(init: std.process.Init) !void {
     // The products that the server takes, not MLX's 8-bit ones.
     kit.mlx_state.applyMlxInt8Pin();
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or !l.ready(mlx.gpuStream())) std.process.fatal("these kernels need a Metal GPU with matrix units", .{});
+    var g = Graph.init(std.heap.c_allocator, mlx.gpuStream());
+    defer g.deinit();
+    warm = try .init(init.io, &g);
     var known = false;
     inline for (@typeInfo(@TypeOf(groups)).@"struct".field_names) |name| if (args.len < 2 or std.mem.eql(u8, args[1], name)) {
         known = true;
@@ -62,30 +70,92 @@ fn constant(g: *Graph, shape: []const c_int, v: f32) !Array {
     return x;
 }
 
+/// Some 10 ms of the matrix unit before each chain. The GPU's clock is up behind it, and the host has handed the chain over before it ends, so
+/// neither a slow clock nor the host's work nor the way to the GPU and back is in a layer's time. Its result, one number, is all but zero.
+const Lead = struct {
+    a: Array,
+    times: usize = 1,
+
+    fn init(io: std.Io, g: *Graph) !Lead {
+        var x: Lead = .{ .a = try normal(g, &.{ 4096, 4096 }, .bfloat16, 1e-3) };
+        while (true) : (x.times *= 2) {
+            // The first evaluation of a length may compile.
+            var took: u64 = 0;
+            for (0..2) |_| {
+                var h = Graph.init(std.heap.c_allocator, mlx.gpuStream());
+                defer h.deinit();
+                const out = try x.work(&h);
+                const clock = Stopwatch.init(io);
+                try ops.eval(out);
+                took = clock.read();
+            }
+            if (took > 10 * std.time.ns_per_ms) return x;
+        }
+    }
+
+    fn work(x: *const Lead, g: *Graph) !Array {
+        var y = x.a;
+        for (0..x.times) |_| y = try g.matmul(y, x.a);
+        return g.astype(try g.reshape(try g.slice(y, &.{ 0, 0 }, &.{ 1, 1 }), &.{1}), .float32);
+    }
+};
+
+var warm: Lead = undefined;
+
 const runs = 7;
 
-/// What the first runs took longer than the quickest later ones, in ms, in all since it was set to 0. Forms new to the process compile there.
+fn us(clock: Stopwatch) f64 {
+    return @as(f64, @floatFromInt(clock.read())) / 1e3;
+}
+
+/// The us of a chain of `layers` by itself.
+fn alone(io: std.Io, layers: usize, ctx: anytype) !f64 {
+    var g = Graph.init(std.heap.c_allocator, mlx.gpuStream());
+    defer g.deinit();
+    const out = try ctx.build(&g, layers, try g.zeros(&.{1}, .float32));
+    const clock = Stopwatch.init(io);
+    try ops.eval(out);
+    return us(clock);
+}
+
+/// The us of the lead with a chain of `layers` behind it, and those the host took to build and hand over the chain.
+fn behindLead(io: std.Io, layers: usize, ctx: anytype) ![2]f64 {
+    var g = Graph.init(std.heap.c_allocator, mlx.gpuStream());
+    defer g.deinit();
+    const first = try warm.work(&g);
+    const clock = Stopwatch.init(io);
+    try ops.asyncMany(&.{first});
+    const from = us(clock);
+    const out = try ctx.build(&g, layers, first);
+    try ops.asyncMany(&.{out});
+    const host = us(clock) - from;
+    try ops.eval(out);
+    return .{ us(clock), host };
+}
+
+/// What the first runs took longer than the second ones, in ms, in all since it was set to 0. Forms new to the process compile there.
 var first_ms: f64 = 0;
 
-/// Prints the quickest and the middle of `runs` evaluations of what `build` returns, a layer, and returns the quickest in us. The run before
-/// them is not counted; what it took longer stands beside them.
-fn time(io: std.Io, layers: usize, bytes: usize, comptime label: []const u8, args: anytype, ctx: anytype) !f64 {
-    var us: [runs]f64 = undefined;
-    var first: f64 = undefined;
-    for (0..runs + 1) |i| {
-        var g = Graph.init(std.heap.c_allocator, mlx.gpuStream());
-        defer g.deinit();
-        const out = try ctx.build(&g);
-        const clock = kit.util.io_util.Stopwatch.init(io);
-        try ops.eval(out);
-        const took = @as(f64, @floatFromInt(clock.read())) / 1e3 / @as(f64, @floatFromInt(layers));
-        if (i > 0) us[i - 1] = took else first = took;
-    }
-    std.mem.sort(f64, &us, {}, std.sort.asc(f64));
-    first = (first - us[0]) * @as(f64, @floatFromInt(layers)) / 1e3;
+/// Prints and returns the us of a layer of `ctx`, which reads `bytes`: what a chain of `layers` takes longer than one of a sixth of them, by the
+/// quickest of `runs` runs each, and by the middle ones. `ctx.build` makes a chain that waits for the number it is given. Beside it stand the
+/// host's us a layer; if they are more, the GPU waited for the host.
+pub fn time(io: std.Io, layers: usize, bytes: usize, comptime label: []const u8, args: anytype, ctx: anytype) !f64 {
+    const n = [_]usize{ @max(1, layers / 6), layers };
+    const first = (try alone(io, n[0], ctx) - try alone(io, n[0], ctx)) / 1e3;
     first_ms += first;
-    std.debug.print("  " ++ label ++ ": {d:.1} us a layer (middle {d:.1}; the first run {d:.1} ms more), {d:.1} MB read, {d:.0} GB/s\n", args ++ .{ us[0], us[runs / 2], first, @as(f64, @floatFromInt(bytes)) / 1e6, @as(f64, @floatFromInt(bytes)) / 1e3 / us[0] });
-    return us[0];
+    var gpu: [2][runs]f64 = undefined;
+    var host: [2][runs]f64 = undefined;
+    for (0..runs) |i| for (n, &gpu, &host) |many, *a, *b| {
+        a[i], b[i] = try behindLead(io, many, ctx);
+    };
+    for ([_]*[runs]f64{ &gpu[0], &gpu[1], &host[0], &host[1] }) |x| std.mem.sort(f64, x, {}, std.sort.asc(f64));
+    const more: f64 = @floatFromInt(n[1] - n[0]);
+    const quickest = (gpu[1][0] - gpu[0][0]) / more;
+    std.debug.print("  " ++ label ++ ": {d:.2} us a layer (middle {d:.2}; the host {d:.2}; the first run {d:.1} ms more), {d:.2} MB read, {d:.0} GB/s\n", args ++ .{
+        quickest,                                  (gpu[1][runs / 2] - gpu[0][runs / 2]) / more, (host[1][0] - host[0][0]) / more, first,
+        @as(f64, @floatFromInt(bytes)) / 1e6, @as(f64, @floatFromInt(bytes)) / 1e3 / quickest,
+    });
+    return quickest;
 }
 
 /// The same launches without the empty threadgroups of `l.filled`.
@@ -98,16 +168,18 @@ fn unfilled(io: std.Io, layers: usize, bytes: usize, ctx: anytype) !void {
 // ── attention ──
 
 const Attention = struct {
-    const layers = 12;
-    calls: [layers]attn.Call,
+    const most = 12;
+    calls: [most]attn.Call,
     read: *const attn.Read = &attn.partials,
 
-    /// A layer's gate is the layer before's output, which has its shape.
-    pub fn build(x: *const Attention, g: *Graph) !Array {
-        var out = x.calls[0].gate;
-        for (x.calls) |c| {
+    /// The layer before's output is a layer's gate, and in its queries by one more small launch: with the gate alone MLX runs the reads of one
+    /// layer beside the end of another.
+    pub fn build(x: *const Attention, g: *Graph, layers: usize, first: Array) !Array {
+        var out = try g.add(x.calls[0].gate, try g.astype(first, .bfloat16));
+        for (x.calls[0..layers]) |c| {
             var call = c;
             call.gate = out;
+            call.q = try g.add(c.q, out);
             out = (try attn.attendBy(g, &call, x.read)) orelse return error.Declined;
         }
         return out;
@@ -153,30 +225,130 @@ fn drafter(io: std.Io) !void {
     for ([_]c_int{ 4, 5, 6, 8 }) |bits| {
         var g = Graph.init(std.heap.c_allocator, mlx.gpuStream());
         defer g.deinit();
-        var d: Dense = .{ .x = undefined, .bits = bits, .each = undefined };
-        for (&d.each) |*e| e.* = .{ .gate_up = try matrix(&g, &.{2 * Dense.up}, hidden, bits), .down = try matrix(&g, &.{hidden}, Dense.up, bits) };
-        for ([_]usize{ 1, 4, 16 }) |blocks| {
-            d.x = try normal(&g, &.{ @intCast(7 * blocks), hidden }, .bfloat16, 1);
-            _ = try time(io, Dense.layers, 3 * Dense.up * hidden * (@as(usize, @intCast(bits)) * 8 + 4) / 64, "{d} blocks of 7 rows, dense products at {d} bits", .{ blocks, bits }, &d);
-        }
+        var d: Dense = try .init(&g, Drafts.up, bits);
+        for ([_]c_int{ 1, 4, 16 }) |blocks| _ = try d.at(io, &g, 7 * blocks);
     }
+    for ([_]usize{ 1, 16 }) |users| _ = try drafted(io, users);
 }
 
-/// The drafter's feed-forward products.
+/// A dense layer's feed-forward products, `up` numbers wide inside.
 const Dense = struct {
-    const layers = 5;
-    const up = 3 * hidden;
-    x: Array,
+    const most = 5;
+    x: Array = undefined,
+    up: c_int,
     bits: c_int,
-    each: [layers]struct { gate_up: l.Packed, down: l.Packed },
+    each: [most]struct { gate_up: l.Packed, down: l.Packed },
+
+    fn init(g: *Graph, up: c_int, bits: c_int) !Dense {
+        var d: Dense = .{ .up = up, .bits = bits, .each = undefined };
+        for (&d.each) |*e| e.* = .{ .gate_up = try matrix(g, &.{2 * up}, hidden, bits), .down = try matrix(g, &.{hidden}, up, bits) };
+        return d;
+    }
+
+    fn at(d: *Dense, io: std.Io, g: *Graph, rows: c_int) !f64 {
+        d.x = try normal(g, &.{ rows, hidden }, .bfloat16, 1);
+        const bytes = 3 * d.up * hidden * @divExact(d.bits * 8 + 4, 4);
+        return time(io, most, @intCast(@divExact(bytes, 16)), "{d} rows, dense products {d} wide at {d} bits", .{ rows, d.up, d.bits }, d);
+    }
 
     /// A layer's input is the layer before's output.
-    pub fn build(d: *const Dense, g: *Graph) !Array {
-        var x = d.x;
-        for (&d.each) |*e| x = try e.down.times(g, try g.sliceAxis(try e.gate_up.times(g, x, d.bits), 1, 0, up), d.bits);
+    pub fn build(d: *const Dense, g: *Graph, layers: usize, first: Array) !Array {
+        var x = try g.add(d.x, try g.astype(first, .bfloat16));
+        for (d.each[0..layers]) |*e| x = try e.down.times(g, try g.sliceAxis(try e.gate_up.times(g, x, d.bits), 1, 0, d.up), d.bits);
         return x;
     }
 };
+
+/// Whole passes of the drafter in the plugin's own code, each behind the last draft of the one before, on one Mac: it asks no other rank for the
+/// better token of its half of the vocabulary.
+const Drafts = struct {
+    const most = 3;
+    const up = 3 * hidden;
+    const depth = 7;
+    /// Tokens a block reads of each target layer.
+    const past = 2041;
+    d: *const dfly.Drafter,
+    t: *const dfly.Target,
+    from: []const dfly.Source,
+
+    pub fn build(x: *const Drafts, g: *Graph, passes: usize, first: Array) !Array {
+        const users: c_int = @intCast(x.from.len);
+        var next = try g.astype(try g.broadcast(first, &.{users}), .int32);
+        for (0..passes) |_| {
+            const made = try dfly.draft(x.d, x.t, g, x.from, next, depth);
+            // How sure it is of a draft is below 1 and adds nothing to a token.
+            const last = try g.add(made.ids, try g.astype(made.sure, .int32));
+            next = try g.reshape(try g.sliceAxis(last, 1, depth - 1, depth), &.{users});
+        }
+        return next;
+    }
+};
+
+fn coded(g: *Graph, n: c_int, k: c_int) !Coded {
+    const m = try matrix(g, &.{n}, k, 8);
+    return .{ .w = m.w, .s = m.scales, .b = m.biases, .bits = 8 };
+}
+
+/// A pass of the drafter for `users` blocks. Returns its us.
+fn drafted(io: std.Io, users: usize) !f64 {
+    var g = Graph.init(std.heap.c_allocator, mlx.gpuStream());
+    defer g.deinit();
+    const heads = 32;
+    const row = try normal(&g, &.{hidden}, .bfloat16, 1);
+    const norm = try normal(&g, &.{hidden}, .float32, 1);
+    var each: [5]@typeInfo(@FieldType(dfly.Drafter, "layers")).pointer.child = undefined;
+    for (&each) |*e| e.* = .{
+        .attn_norm = norm,
+        .attention = .{
+            .q_a = try coded(&g, 1024, hidden),
+            .q_norm = try normal(&g, &.{1024}, .bfloat16, 1),
+            .q_b = try coded(&g, heads * attn.value, 1024),
+            .kv_a = try coded(&g, attn.row_width, hidden),
+            .kv_norm = try normal(&g, &.{attn.latent}, .float32, 1),
+            .kv_b = try coded(&g, heads * (attn.key + attn.value), attn.latent),
+            .gate = try coded(&g, heads * attn.value, hidden),
+            .sinks = try normal(&g, &.{heads}, .float32, 1),
+            .out = try coded(&g, hidden, heads * attn.value),
+            .index = null,
+        },
+        .attn_out = norm,
+        .mlp_norm = norm,
+        .mlp = .{ .gate_up = try coded(&g, 2 * Drafts.up, hidden), .down = try coded(&g, hidden, Drafts.up) },
+    };
+    const low = 128;
+    const d: dfly.Drafter = .{
+        .facts = &.{ .targets = &.{ 25, 29, 33, 37, 41 }, .mask_id = 1, .block = Drafts.depth + 1 },
+        .layers = &each,
+        .norm = row,
+        .first_norm = row,
+        .last_norm = row,
+        .join = try coded(&g, hidden, 2 * hidden),
+        .gates = @splat(row),
+        .correction = .{
+            .row_norm = row,
+            .token_norm = row,
+            .row = try coded(&g, 2 * hidden, hidden),
+            .token = try coded(&g, 2 * hidden, hidden),
+            .down = try coded(&g, low, hidden),
+            .out = try coded(&g, words, low),
+            .scale = try normal(&g, &.{Drafts.depth}, .bfloat16, 1),
+        },
+        .sure = .{ try normal(&g, &.{ hidden, 1 }, .bfloat16, 0.01), try normal(&g, &.{ low, 1 }, .bfloat16, 0.01) },
+        .sure_bias = try normal(&g, &.{1}, .bfloat16, 1),
+    };
+    // What a pass reads of the rest; the kernels take every call, so nothing asks for more.
+    var cfg: Config = undefined;
+    cfg.rms_norm_eps = 1e-5;
+    cfg.hidden_size = hidden;
+    const t: dfly.Target = .{ .cfg = &cfg, .embed = try normal(&g, &.{ words, hidden }, .bfloat16, 1), .head = try coded(&g, words, hidden), .turns = try normal(&g, &.{ 1, 1, attn.rotary / 2 }, .float32, 1), .tp = .{} };
+    var kept: [attn.max_users][each.len]Array = undefined;
+    var from: [attn.max_users]dfly.Source = undefined;
+    for (from[0..users], kept[0..users]) |*f, *k| {
+        for (k) |*a| a.* = try normal(&g, &.{ Drafts.past, attn.row_width }, .bfloat16, 1);
+        f.* = .{ .past = Drafts.past, .hidden = try normal(&g, &.{ 1, hidden }, .bfloat16, 1), .history = k };
+    }
+    return time(io, Drafts.most, 0, "{d} blocks, a whole pass of {d} drafts each", .{ users, Drafts.depth }, &Drafts{ .d = &d, .t = &t, .from = from[0..users] });
+}
 
 /// Times the plugin's reads and, beside them, trial ones: a prompt's with one and two or with four rows to a load of the window, or a decode step's
 /// in tiles of 64 and 128 keys. Returns the plugin's us a layer.
@@ -195,7 +367,7 @@ fn attended(io: std.Io, s: Reads, trial: enum { none, narrow, wide, near }) !f64
         });
         w.* = if (s.block > 0) .{ .user = @intCast(i / s.per), .first = 0, .count = @intCast(s.block), .cap = @intCast(s.block) } else if (s.picks > 0) .{ .user = @intCast(i / s.per), .first = at / 4 * 4, .count = at % 4 + 1, .cap = @intCast(tokens) } else .{ .user = @intCast(i / s.per), .first = at - 511, .count = 512, .cap = @intCast(tokens), .token = at - 511 };
     }
-    var kv: [Attention.layers][attn.max_users]Array = undefined;
+    var kv: [Attention.most][attn.max_users]Array = undefined;
     var x: Attention = .{ .calls = undefined };
     const ids = try std.heap.c_allocator.alloc(i32, n * @as(usize, @intCast(s.picks)));
     defer std.heap.c_allocator.free(ids);
@@ -221,19 +393,19 @@ fn attended(io: std.Io, s: Reads, trial: enum { none, narrow, wide, near }) !f64
     const kv_b = h * (attn.key + attn.value) * (attn.latent + 32) + n * h / 16 * read * attn.row_width;
     const four_loads = row_loads / s.per * ((s.per + 3) / 4);
     const bytes = (if (s.block > 0) four_loads else row_loads) + kv_b;
-    const own = try time(io, Attention.layers, bytes, "{d} users x {d} rows, {d} heads, {d} tokens a row", .{ s.users, s.per, s.h, read }, &x);
-    if (n == 1) try unfilled(io, Attention.layers, bytes, &x);
+    const own = try time(io, Attention.most, bytes, "{d} users x {d} rows, {d} heads, {d} tokens a row", .{ s.users, s.per, s.h, read }, &x);
+    if (n == 1) try unfilled(io, Attention.most, bytes, &x);
     if (s.block > 0) {
         for (&x.calls) |*c| c.own = null;
-        _ = try time(io, Attention.layers, row_loads + kv_b, "  the same without the blocks' own tokens, a load for each row", .{}, &x);
+        _ = try time(io, Attention.most, row_loads + kv_b, "  the same without the blocks' own tokens, a load for each row", .{}, &x);
     }
     if (trial == .near) inline for (.{ 64, 128 }) |tile| {
         x.read = trials.near(tile);
-        _ = try time(io, Attention.layers, four_loads + kv_b, "  the same, up to 4 rows to a load, {d} keys a threadgroup", .{tile}, &x);
+        _ = try time(io, Attention.most, four_loads + kv_b, "  the same, up to 4 rows to a load, {d} keys a threadgroup", .{tile}, &x);
     };
     inline for (.{ 1, 2, 4 }) |rows_a_load| if (trial == if (rows_a_load == 4) .wide else .narrow) {
         x.read = trials.window(rows_a_load);
-        _ = try time(io, Attention.layers, row_loads / rows_a_load + kv_b, "  the same, {d} rows to a load", .{rows_a_load}, &x);
+        _ = try time(io, Attention.most, row_loads / rows_a_load + kv_b, "  the same, {d} rows to a load", .{rows_a_load}, &x);
     };
     return own;
 }
@@ -241,19 +413,24 @@ fn attended(io: std.Io, s: Reads, trial: enum { none, narrow, wide, near }) !f64
 // ── experts ──
 
 const Experts = struct {
-    const layers = 12;
+    const most = 12;
     w: experts.Weights,
     h: Array,
-    ids: [layers]Array,
+    ids: [most]Array,
     weights: Array,
 
     /// A layer's input is the layer before's output.
-    pub fn build(x: *const Experts, g: *Graph) !Array {
-        var h = x.h;
-        for (x.ids) |ids| h = (try experts.half(g, &x.w, h, ids, x.weights)) orelse return error.Declined;
+    pub fn build(x: *const Experts, g: *Graph, layers: usize, first: Array) !Array {
+        var h = try g.add(x.h, try g.astype(first, .bfloat16));
+        for (x.ids[0..layers]) |ids| h = (try experts.half(g, &x.w, h, try behindRows(g, ids, h), x.weights)) orelse return error.Declined;
         return h;
     }
 };
+
+/// `ids` once the rows `h` are there, by two small launches. The plan reads nothing else, so MLX would run it beside the layer before.
+fn behindRows(g: *Graph, ids: Array, h: Array) !Array {
+    return g.where(try g.less(try g.sliceAxis(h, 1, 0, experts.topk), try g.scalarLike(h, 0)), ids, ids);
+}
 
 /// The experts' plan and two products alone.
 const Products = struct {
@@ -261,10 +438,11 @@ const Products = struct {
     kernel: *l.Kernel,
 
     /// A layer's latent rows are the first of the parts of the layer before.
-    pub fn build(p: *const Products, g: *Graph) !Array {
+    pub fn build(p: *const Products, g: *Graph, layers: usize, first: Array) !Array {
         const r = ops.shape(p.x.h)[0];
-        var low = try g.sliceAxis(p.x.h, 1, 0, 1536);
-        for (p.x.ids) |ids| {
+        var low = try g.add(try g.sliceAxis(p.x.h, 1, 0, 1536), try g.astype(first, .bfloat16));
+        for (p.x.ids[0..layers]) |all| {
+            const ids = try behindRows(g, all, low);
             const by = try experts.plan(g, ids, r, 512);
             low = try g.sliceAxis(try experts.passes(g, p.kernel, &p.x.w, low, ids, by, l.gpuCores()), 0, 0, r);
         }
@@ -329,10 +507,10 @@ fn half(io: std.Io, g: *Graph, w: *const experts.Weights, s: [2]usize, forms: bo
     }
     const expert = 3 * inner * latent * (@as(usize, @intCast(w.bits)) * 8 + 4) / 64;
     const dense = hidden * (latent + 2 * inner + latent + inner) * 68 / 64;
-    const what = .{ w.bits, s[0], s[1], named / Experts.layers };
-    if (!forms) return time(io, Experts.layers, named * expert / Experts.layers + dense, "{d} bits, {d} users x {d} rows, {d} experts read", what, &x);
-    const own = try time(io, Experts.layers, named * expert / Experts.layers, "{d} bits, {d} users x {d} rows, {d} experts read, products alone, codes into the matrix unit", what, &Products{ .x = &x, .kernel = &experts.expert_kernel });
-    _ = try time(io, Experts.layers, named * expert / Experts.layers, "  the same, unpacked to BF16 first", .{}, &Products{ .x = &x, .kernel = &trials.unpacked });
+    const what = .{ w.bits, s[0], s[1], named / Experts.most };
+    if (!forms) return time(io, Experts.most, named * expert / Experts.most + dense, "{d} bits, {d} users x {d} rows, {d} experts read", what, &x);
+    const own = try time(io, Experts.most, named * expert / Experts.most, "{d} bits, {d} users x {d} rows, {d} experts read, products alone, codes into the matrix unit", what, &Products{ .x = &x, .kernel = &experts.expert_kernel });
+    _ = try time(io, Experts.most, named * expert / Experts.most, "  the same, unpacked to BF16 first", .{}, &Products{ .x = &x, .kernel = &trials.unpacked });
     return own;
 }
 
@@ -358,62 +536,79 @@ fn wide(io: std.Io) !void {
 const words = 60416;
 
 const Head = struct {
-    w: l.Packed,
-    x: Array,
-    form: enum { own, f32_rows, bf16 },
+    const most = 3;
+    each: [most]l.Packed,
+    x: Array = undefined,
+    form: enum { own, f32_rows, bf16 } = .own,
 
-    /// The likeliest token of each row.
-    pub fn build(h: *const Head, g: *Graph) !Array {
-        const y = switch (h.form) {
-            .own => try head.times(g, h.w, h.x, 8),
-            .f32_rows => try g.qmm(try g.astype(h.x, .float32), h.w.w, h.w.scales, h.w.biases, l.Packed.group, 8),
-            .bf16 => try h.w.times(g, h.x, 8),
-        };
-        return g.argmax(y, 1, false);
+    fn init(g: *Graph) !Head {
+        var h: Head = .{ .each = undefined };
+        for (&h.each) |*w| w.* = try matrix(g, &.{words}, hidden, 8);
+        return h;
+    }
+
+    /// The likeliest token of each row, which the next head's rows wait for.
+    pub fn build(h: *const Head, g: *Graph, layers: usize, first: Array) !Array {
+        var best = first;
+        for (h.each[0..layers]) |w| {
+            const x = try g.add(h.x, try g.astype(best, .bfloat16));
+            best = try g.argmax(switch (h.form) {
+                .own => try head.times(g, w, x, 8),
+                .f32_rows => try g.qmm(try g.astype(x, .float32), w.w, w.scales, w.biases, l.Packed.group, 8),
+                .bf16 => try w.times(g, x, 8),
+            }, 1, true);
+        }
+        return best;
     }
 };
 
 fn logits(io: std.Io) !void {
     var g = Graph.init(std.heap.c_allocator, mlx.gpuStream());
     defer g.deinit();
-    const w = try matrix(&g, &.{words}, hidden, 8);
+    var h: Head = try .init(&g);
     const bytes = words * hidden * 68 / 64;
     for ([_]c_int{ 1, 8, 16, 128 }) |rows| {
-        var h: Head = .{ .w = w, .x = try normal(&g, &.{ rows, hidden }, .bfloat16, 1), .form = .own };
-        _ = try time(io, 1, bytes, "{d} rows and their best tokens, F32", .{rows}, &h);
+        h.x = try normal(&g, &.{ rows, hidden }, .bfloat16, 1);
+        h.form = .own;
+        _ = try time(io, Head.most, bytes, "{d} rows and their best tokens, F32", .{rows}, &h);
         h.form = .f32_rows;
-        if (rows < head.least) _ = try time(io, 1, bytes * @as(usize, @intCast(rows)), "  the same, not filled up", .{}, &h);
+        if (rows < head.least) _ = try time(io, Head.most, bytes * @as(usize, @intCast(rows)), "  the same, not filled up", .{}, &h);
         h.form = .bf16;
-        _ = try time(io, 1, bytes, "  the same in BF16", .{}, &h);
+        _ = try time(io, Head.most, bytes, "  the same in BF16", .{}, &h);
     }
 }
 
 // ── router ──
 
 const Router = struct {
-    const layers = 41;
+    const most = 41;
+    cfg: Config,
     x: Array,
-    bias: Array,
-    weights: [layers]Array,
+    each: [most]ff.Experts,
 
     fn init(g: *Graph) !Router {
-        var x: Router = .{ .x = undefined, .bias = try normal(g, &.{512}, .float32, 0.05), .weights = undefined };
-        for (&x.weights) |*w| w.* = try normal(g, &.{ hidden, 512 }, .float32, 0.02);
+        // What the choice of the experts reads of either.
+        var x: Router = .{ .cfg = undefined, .x = undefined, .each = undefined };
+        x.cfg.num_experts_per_tok = experts.topk;
+        x.cfg.routed_scaling_factor = 3.998;
+        const bias = try normal(g, &.{512}, .float32, 0.05);
+        for (&x.each) |*m| {
+            m.router = try normal(g, &.{ 512, hidden }, .float32, 0.02);
+            m.bias = bias;
+        }
         return x;
     }
 
     fn at(x: *Router, io: std.Io, g: *Graph, rows: usize) !f64 {
         x.x = try normal(g, &.{ @intCast(rows), hidden }, .float32, 1);
-        return time(io, layers, hidden * 512 * 4, "{d} rows", .{rows}, x);
+        return time(io, most, hidden * 512 * 4, "{d} rows", .{rows}, x);
     }
 
-    /// The product as the plain forward makes it, in F32, then the pick; a layer's input waits for the picks before it.
-    pub fn build(r: *const Router, g: *Graph) !Array {
-        var x = r.x;
-        for (&r.weights) |w| {
-            const to = (try experts.route(g, try g.matmul(x, w), r.bias, 3.998)) orelse return error.Declined;
-            x = try g.add(r.x, try g.sliceAxis(to.weights, 1, 0, 1));
-        }
+    /// The plugin's own choice of the experts. The small launch that makes a layer's rows wait for the picks before them stands for the one
+    /// that makes them F32 in the model.
+    pub fn build(r: *const Router, g: *Graph, layers: usize, first: Array) !Array {
+        var x = try g.add(r.x, first);
+        for (r.each[0..layers]) |*m| x = try g.add(r.x, try g.sliceAxis((try ff.route(g, &r.cfg, m, x)).weights, 1, 0, 1));
         return x;
     }
 };
@@ -428,9 +623,9 @@ fn router(io: std.Io) !void {
 // ── hyper-connections ──
 
 const Sites = struct {
-    const count = 84;
+    const most = 84;
     x: hc.Streams,
-    sites: [count]hc.Site,
+    sites: [most]hc.Site,
     /// Threadgroups for each row, or for each eight in one launch or in two, the mixes of eight in so many slices.
     by: union(enum) { own, row: hc.Cut, eight, apart: c_int } = .own,
 
@@ -446,9 +641,10 @@ const Sites = struct {
     }
 
     /// Each sublayer hands its input back as its output.
-    pub fn build(s: *const Sites, g: *Graph) !Array {
+    pub fn build(s: *const Sites, g: *Graph, layers: usize, first: Array) !Array {
         var x = s.x;
-        for (&s.sites) |*site| {
+        x.gates = try g.add(x.gates, first);
+        for (s.sites[0..layers]) |*site| {
             const eps: hc.Eps = .{ .norm = 1e-5, .hc = 1e-3, .magnitude = 1 };
             const in = switch (s.by) {
                 .own => (try hc.enter(g, x, site, eps)) orelse return error.Declined,
@@ -480,18 +676,18 @@ fn sublayers(io: std.Io, forms: bool) !void {
         const weights = 8 * 4 * d * 4;
         const shared = weights * ((rows + 7) / 8) + own;
         s.by = .eight;
-        _ = try time(io, Sites.count, shared, "{d} rows, eight a threadgroup", .{r}, &s);
+        _ = try time(io, Sites.most, shared, "{d} rows, eight a threadgroup", .{r}, &s);
         if (forms) {
             for ([_]c_int{ 4, 8, 16 }) |slices| {
                 s.by = .{ .apart = slices };
-                _ = try time(io, Sites.count, shared, "  the same in two launches, the mixes of eight in {d} threadgroups", .{slices}, &s);
+                _ = try time(io, Sites.most, shared, "  the same in two launches, the mixes of eight in {d} threadgroups", .{slices}, &s);
             }
             continue;
         }
         if (r <= 128) for ([_]hc.Cut{ .{}, .{ .slices = 48, .threads = 256 }, .{ .threads = 256 } }) |by| {
             s.by = .{ .row = by };
-            _ = try time(io, Sites.count, weights * rows + own, "{d} rows, {d} threadgroups of {d} a row", .{ r, by.slices, by.threads }, &s);
-            if (r <= 2) try unfilled(io, Sites.count, weights * rows + own, &s);
+            _ = try time(io, Sites.most, weights * rows + own, "{d} rows, {d} threadgroups of {d} a row", .{ r, by.slices, by.threads }, &s);
+            if (r <= 2) try unfilled(io, Sites.most, weights * rows + own, &s);
         };
     }
 }
@@ -499,18 +695,18 @@ fn sublayers(io: std.Io, forms: bool) !void {
 // ── indexer ──
 
 const Index = struct {
-    const layers = 12;
+    const most = 12;
     q: Array,
     share: Array,
     angles: Array,
-    caches: [layers][attn.max_users]Array,
+    caches: [most][attn.max_users]Array,
     users: usize,
     tokens: []const indexer.Token,
 
     /// A layer waits for the one before by its angles, made from that one's picks in one more small launch.
-    pub fn build(x: *const Index, g: *Graph) !Array {
-        var angles = x.angles;
-        for (&x.caches) |*c| {
+    pub fn build(x: *const Index, g: *Graph, layers: usize, first: Array) !Array {
+        var angles = try g.add(x.angles, first);
+        for (x.caches[0..layers]) |*c| {
             const picked = (try indexer.picks(g, x.q, x.share, c[0..x.users], x.tokens, angles)) orelse return error.Declined;
             angles = try g.astype(try g.sliceAxis(picked, 1, 0, attn.rotary), .float32);
         }
@@ -535,15 +731,15 @@ fn searched(io: std.Io, s: [3]usize) !f64 {
         a.* = try normal(&g, &.{ @intCast(s[2]), indexer.dim }, .bfloat16, 1);
     };
     // Of each user's rows, every fourth.
-    return time(io, Index.layers, s[0] * s[2] / 4 * indexer.dim * 2, "{d} users x {d} rows, {d} tokens", .{ s[0], s[1], s[2] }, &x);
+    return time(io, Index.most, s[0] * s[2] / 4 * indexer.dim * 2, "{d} users x {d} rows, {d} tokens", .{ s[0], s[1], s[2] }, &x);
 }
 
 // ── attention's matrices ──
 
 const Matrices = struct {
-    const layers = 12;
+    const most = 12;
     x: Array,
-    each: [layers]struct { q_a: l.Packed, kv_a: l.Packed, q_b: l.Packed, gate: l.Packed, out: l.Packed },
+    each: [most]struct { q_a: l.Packed, kv_a: l.Packed, q_b: l.Packed, gate: l.Packed, out: l.Packed },
     /// `ahead.read` of what a layer multiplies by first: none, before the layer, or in its place.
     read: enum { none, before, alone } = .none,
 
@@ -557,13 +753,13 @@ const Matrices = struct {
     fn at(m: *Matrices, io: std.Io, g: *Graph, rows: usize) !f64 {
         const outs: usize = @intCast(ops.shape(m.each[0].gate.w)[0]);
         m.x = try normal(g, &.{ @intCast(rows), hidden }, .bfloat16, 1);
-        return time(io, layers, (hidden * (1024 + attn.row_width + 2 * outs) + 1024 * outs) * 68 / 64, "{d} rows, {d} heads", .{ rows, outs / attn.value }, m);
+        return time(io, most, (hidden * (1024 + attn.row_width + 2 * outs) + 1024 * outs) * 68 / 64, "{d} rows, {d} heads", .{ rows, outs / attn.value }, m);
     }
 
     /// A layer's input is the layer before's output.
-    pub fn build(m: *const Matrices, g: *Graph) !Array {
-        var x = m.x;
-        for (&m.each) |*e| {
+    pub fn build(m: *const Matrices, g: *Graph, layers: usize, first: Array) !Array {
+        var x = try g.add(m.x, try g.astype(first, .bfloat16));
+        for (m.each[0..layers]) |*e| {
             if (m.read != .none) {
                 const sums = (try ahead.read(g, &.{ e.q_a.w, e.kv_a.w, e.gate.w }, x)) orelse return error.Declined;
                 x = if (m.read == .alone) sums else try behind(g, x, sums);
@@ -598,18 +794,19 @@ fn products(io: std.Io) !void {
         // What reading ahead saves: the one row's time and the read's alone, less that of both.
         inline for (.{ .alone, .before }) |read| {
             m.read = read;
-            _ = try time(io, Matrices.layers, hidden * (1024 + attn.row_width + @as(usize, @intCast(heads)) * attn.value) * 68 / 64, "  the first three read ahead, {s}", .{if (read == .alone) "nothing else" else "then the row"}, &m);
+            _ = try time(io, Matrices.most, hidden * (1024 + attn.row_width + @as(usize, @intCast(heads)) * attn.value) * 68 / 64, "  the first three read ahead, {s}", .{if (read == .alone) "nothing else" else "then the row"}, &m);
         }
     }
 }
 
 // ── a whole step ──
 
-/// What the parts above add up to in a decode step of the model's 42 layers, for `group_ms` in rounds.zig: one user's rows up to 8, 16 users' from
-/// 16 on. One Mac alone cannot time the link, nor this program the drafter: both are estimates here. Then what the first runs add, in the order
-/// a server meets them: a prompt's pass, steps of more and more rows, longer texts. Only a process that has run nothing else shows them all.
+/// What the parts above add up to in a decode step of the model's 42 layers, the first of them dense, for `group_ms` in rounds.zig: one user's
+/// rows up to 8, 16 users' from 16 on. One Mac cannot time the link: its sums and exchanges are an estimate here. A pass of the drafter stands
+/// beside it. Then what the first runs add, in the order a server meets them: a prompt's pass, steps of more and more rows, longer texts. Only a
+/// process that has run nothing else shows them all.
 fn steps(io: std.Io) !void {
-    const sums_ms = 84 * 0.031;
+    const link_ms = 0.031;
     const at = [_][2]usize{ .{ 1, 2048 }, .{ 1, 1 }, .{ 1, 2 }, .{ 1, 4 }, .{ 1, 8 }, .{ 16, 1 }, .{ 16, 2 }, .{ 16, 4 }, .{ 16, 8 } };
     var ms: [at.len]f64 = undefined;
     var firsts: [at.len]f64 = undefined;
@@ -620,7 +817,8 @@ fn steps(io: std.Io) !void {
     var sites: Sites = try .init(&g);
     var wide_heads: Matrices = try .init(&g, 32);
     var few_heads: Matrices = try .init(&g, 16);
-    var top: Head = .{ .w = try matrix(&g, &.{words}, hidden, 8), .x = undefined, .form = .own };
+    var dense: Dense = try .init(&g, 6912, 8);
+    var top: Head = try .init(&g);
     for (at, &ms, &firsts) |s, *all, *first| {
         first_ms = 0;
         const rows = s[0] * s[1];
@@ -630,10 +828,13 @@ fn steps(io: std.Io) !void {
         top.x = try normal(&g, &.{ @intCast(said), hidden }, .bfloat16, 1);
         const window = try wide_heads.at(io, &g, rows) + try attended(io, .{ .h = 32, .users = s[0], .per = s[1] }, .none);
         const indexed = try few_heads.at(io, &g, rows) + try attended(io, .{ .h = 16, .users = s[0], .per = s[1], .picks = 511 }, .none) + try searched(io, .{ s[0], s[1], 20_000 });
-        const each = try half(io, &g, &w, s, false) + try gates.at(io, &g, rows) + 2 * try time(io, Sites.count, 0, "{d} rows, streams", .{rows}, &sites);
-        all.* = (30 * window + 12 * indexed + 42 * each + try time(io, 1, 0, "{d} rows, head", .{said}, &top)) / 1e3 + sums_ms + @as(f64, if (s[0] == 1) 1.75 else 6);
+        const picked = try half(io, &g, &w, s, false) + try gates.at(io, &g, rows);
+        const mixed = try time(io, Sites.most, 0, "{d} rows, streams", .{rows}, &sites);
+        const once = try dense.at(io, &g, @intCast(rows)) + try time(io, Head.most, 0, "{d} rows, head", .{said}, &top);
+        all.* = (30 * window + 12 * indexed + 41 * picked + 84 * mixed + once) / 1e3;
         first.* = first_ms;
     }
+    const drafts = [_]f64{ try drafted(io, 1), try drafted(io, 16) };
     // The pick has a form of its own for each doubling of the text up to 32,768 tokens, and one more behind that. The steps above had 20,000.
     const long = [_]usize{ 3_000, 6_000, 12_000, 48_000 };
     var longs: [long.len]f64 = undefined;
@@ -645,8 +846,10 @@ fn steps(io: std.Io) !void {
     std.debug.print("rows ", .{});
     for (at[1..]) |s| std.debug.print(" {d},", .{s[0] * s[1]});
     std.debug.print("\nms   ", .{});
-    for (ms[1..]) |x| std.debug.print(" {d:.1},", .{x});
-    std.debug.print(" {d:.1} of them 84 small sums, 1.8 or 6 the drafter\nfirst runs, ms more, each behind those before it:\n", .{sums_ms});
+    for (ms[1..]) |x| std.debug.print(" {d:.1},", .{x + 84 * link_ms});
+    std.debug.print(" {d:.1} of them for 84 small sums over the link, as an estimate\n", .{84 * link_ms});
+    for ([_]usize{ 1, 16 }, drafts) |users, x| std.debug.print("a pass of the drafter for {d} users: {d:.2} ms, {d:.1} of them for its exchanges, as an estimate\n", .{ users, x / 1e3 + Drafts.depth * link_ms, Drafts.depth * link_ms });
+    std.debug.print("a prompt's 2048 rows without the link: {d:.0} ms\nfirst runs, ms more, each behind those before it:\n", .{ms[0]});
     for (at, firsts) |s, x| std.debug.print("  {d} rows: {d:.1}\n", .{ s[0] * s[1], x });
     for (long, longs) |tokens, x| std.debug.print("  1 row behind {d} tokens: {d:.1}\n", .{ tokens, x });
 }

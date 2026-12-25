@@ -125,7 +125,7 @@ const Gain = struct {
 const rest_rounds = 32;
 
 /// A round's ms by its rows, the drafter's included: estimates for two M5 Ultra, of which only the ratios matter; `zig build timing -- steps`
-/// prints the line anew. Several requests' rounds go by it; one request's by what the host has timed.
+/// prints the steps and the drafter's passes anew. Several requests' rounds go by it; one request's by what the host has timed.
 const group_ms: [max_rows + 1]f32 = blk: {
     const at = [_]f32{ 1, 2, 4, 8, 16, 32, 64, 128 };
     const ms = [_]f32{ 10, 11, 13.5, 18, 26, 36, 48, 61 };

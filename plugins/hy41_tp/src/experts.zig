@@ -88,7 +88,7 @@ pub fn experts(g: *Graph, cfg: *const Config, m: *const Experts, x: A) !A {
 }
 
 /// Each row's experts and their weights in F32, `[rows, picks]`. The bias takes part in the choice only.
-fn route(g: *Graph, cfg: *const Config, m: *const Experts, x: A) !fast.experts.Route {
+pub fn route(g: *Graph, cfg: *const Config, m: *const Experts, x: A) !fast.experts.Route {
     const logits = try g.matmul(try g.astype(x, .float32), try g.transpose(m.router, &.{ 1, 0 }));
     const k: c_int = @intCast(cfg.num_experts_per_tok);
     if (k == fast.experts.topk) {
