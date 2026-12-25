@@ -250,8 +250,8 @@ pub fn attendBy(g: *Graph, c: *const Call, read: *const Read) !?Array {
     const r: c_int = @intCast(c.rows.len);
     const h = kit.mlx_ops.shape(c.sinks)[0];
     const p = try read(g, c, try absorb(g, c, r, h), r, h);
-    // A threadgroup joins the splits for all of its simdgroups: few rows spread over more threadgroups instead.
-    const nsg: c_int = if (r <= 16) 2 else 8;
+    // Every threadgroup of a head joins all of its splits for itself, so one takes the head's 256 outputs and shares that work among 8 simdgroups.
+    const nsg = 8;
     const at: l.Grid = .{ .grid = .{ value, h, @divTrunc(r + 15, 16) }, .group = 32 * nsg };
     const args = [_]Array{ p[0], p[1], p[2], c.sinks, c.kv_b.w, c.kv_b.scales, c.kv_b.biases, c.gate };
     const out = try l.launch(g, &out_kernel, &args, at, &.{ .{ "NSG", nsg }, .{ "MAX_SPLITS", max_splits } }, 1, .{.{ &.{ r, h * value }, .bfloat16 }});
