@@ -17,7 +17,8 @@ pub const latent = 512;
 pub const rotary = 64;
 pub const row_width = latent + rotary;
 
-pub const max_rows = 8192;
+/// A prompt's widest pass, and the rest of less than that many rows which the server lets its last pass take too.
+pub const max_rows = 8192 + kit.bases.run.TAIL_MERGE_MAX;
 /// More rows than this are a prompt's: they fill the GPU by themselves.
 pub const decode_rows = 128;
 pub const max_users = 16;
@@ -30,7 +31,8 @@ pub const group = 4;
 const max_splits = budget / 64;
 
 /// Where a query row reads: `count` rows of user `user`'s KV from `first` on, modulo `cap` (a full cache: its length), before its picks.
-pub const Row = extern struct { user: u32, first: u32, count: u32, cap: u32, unused: [4]u32 = @splat(0) };
+/// `token` is the first one's place in the text, for `shared`'s tiles.
+pub const Row = extern struct { user: u32, first: u32, count: u32, cap: u32, token: u32 = 0, unused: [3]u32 = @splat(0) };
 
 pub const Call = struct {
     /// q_b's product BF16 `[R, H * 256]`.
@@ -52,7 +54,7 @@ pub const Call = struct {
     gate: Array,
 };
 
-pub const Refusal = enum { no_matrix_unit, rows, users, heads, formats, reads };
+pub const Refusal = enum { no_gpu, no_matrix_unit, rows, users, heads, formats, reads };
 
 pub fn refusal(s: kit.mlx_ops.Stream, c: *const Call) ?Refusal {
     const ops = kit.mlx_ops;
@@ -85,7 +87,7 @@ pub fn refusal(s: kit.mlx_ops.Stream, c: *const Call) ?Refusal {
         if (c.picks != null or n > decode_rows) return .reads;
         var at: usize = 0;
         while (at < n) {
-            const end = blockEnd(c.rows, at);
+            const end = userEnd(c.rows, at);
             if (end - at > max_block) return .reads;
             for (c.rows[at..end]) |x| if (x.first != 0 or x.count != c.rows[at].count) return .reads;
             at = end;
@@ -95,7 +97,7 @@ pub fn refusal(s: kit.mlx_ops.Stream, c: *const Call) ?Refusal {
 }
 
 /// Where the rows of the user of row `at` end.
-fn blockEnd(rows: []const Row, at: usize) usize {
+pub fn userEnd(rows: []const Row, at: usize) usize {
     var end = at + 1;
     while (end < rows.len and rows[end].user == rows[at].user) end += 1;
     return end;
@@ -126,7 +128,7 @@ fn names(comptime more: [*:0]const u8) [max_users + 3][*:0]const u8 {
     return out;
 }
 const attn_inputs = names("picks");
-const block_inputs = names("own");
+const shared_inputs = names("own");
 
 fn inputs(c: *const Call, q: Array, more: Array, meta: Array) [max_users + 3]Array {
     var out: [max_users + 3]Array = undefined;
@@ -176,40 +178,57 @@ pub fn partials(g: *Graph, c: *const Call, q: Array, r: c_int, h: c_int) anyerro
     });
 }
 
-var block_kernel: l.Kernel = .{
-    .name = "hy41tp_attn_block",
-    .inputs = &block_inputs,
+var shared_kernel: l.Kernel = .{
+    .name = "hy41tp_attn_shared",
+    .inputs = &shared_inputs,
     .outputs = &.{ "pacc", "pm", "pl" },
-    .body = @embedFile("kernels/attn_block.metal"),
+    .body = @embedFile("kernels/attn_shared.metal"),
     .header = nax_header,
 };
 
-/// `partials` for the rows of blocks (`Call.own`): four rows and 16 heads share each load of a key.
-fn blocks(g: *Graph, c: *const Call, q: Array, r: c_int, h: c_int) anyerror![3]Array {
-    var fours: [decode_rows][8]i32 = undefined;
-    var n: usize = 0;
-    var most: usize = 0;
-    var at: usize = 0;
-    while (at < c.rows.len) {
-        const end = blockEnd(c.rows, at);
-        const x = c.rows[at];
-        var from = at;
-        while (from < end) : (from += 4) {
-            fours[n] = .{ @intCast(x.user), @intCast(from), @intCast(@min(4, end - from)), @intCast(from - at), @intCast(x.count), 0, 0, 0 };
-            n += 1;
-        }
-        most = @max(most, x.count + end - at);
-        at = end;
-    }
-    const rows: c_int = @intCast(n);
-    const meta = try g.fromSlice(i32, @as([*]const i32, @ptrCast(&fours))[0 .. 8 * n], &.{ rows, 8 });
-    const args = inputs(c, q, c.own.?, meta);
-    const splits: c_int = @intCast((most + 127) / 128);
+/// Up to four rows of one user, from row `row` of the call on, that share each load of their joined run of `keys` keys. Key 0 is the user's KV row
+/// `first`, modulo `cap`; from key `fresh` on they are `Call.own`'s, from its row `own` on. Row p reads the keys `from[p]` to `to[p]`, none before
+/// `from[0]`.
+pub const Four = extern struct { user: i32, row: i32, held: i32, first: i32, cap: i32, fresh: i32, own: i32, keys: i32, from: [4]i32 = @splat(0), to: [4]i32 = @splat(0) };
+
+/// `partials` for rows in fours: a threadgroup is `tile` (64 or 128) keys for one of them and 16 heads.
+pub fn shared(g: *Graph, c: *const Call, q: Array, r: c_int, h: c_int, fours: []const Four, tile: c_int) ![3]Array {
+    var most: c_int = 0;
+    for (fours) |x| most = @max(most, x.keys);
+    const n: c_int = @intCast(fours.len);
+    const meta = try g.fromSlice(i32, @as([*]const i32, @ptrCast(fours.ptr))[0 .. 16 * fours.len], &.{ n, 16 });
+    const args = inputs(c, q, c.own orelse q, meta);
+    const splits = @divTrunc(most + tile - 1, tile);
     const wide = @divExact(h, 16);
     const parts = [_]c_int{ r, h, splits, latent };
-    return l.launch(g, &block_kernel, &args, .{ .grid = .{ wide * 512, l.filled(rows, wide * splits, l.gpuCores()), splits }, .group = 512 }, &.{}, 3, .{
+    return l.launch(g, &shared_kernel, &args, .{ .grid = .{ wide * 512, l.filled(n, wide * splits, l.gpuCores()), splits }, .group = 512 }, &.{.{ "TILE", tile }}, 3, .{
         .{ &parts, .bfloat16 }, .{ parts[0..3], .float32 }, .{ parts[0..3], .float32 },
     });
+}
+
+/// The rows of blocks (`Call.own`) in fours: each reads all `count` rows of its user, then the block's own up to itself.
+pub fn blockFours(rows: []const Row, out: *[decode_rows]Four) []Four {
+    var n: usize = 0;
+    var at: usize = 0;
+    while (at < rows.len) {
+        const end = userEnd(rows, at);
+        const before: i32 = @intCast(rows[at].count);
+        var row = at;
+        while (row < end) : (row += 4) {
+            const held = @min(4, end - row);
+            const x = &out[n];
+            x.* = .{ .user = @intCast(rows[at].user), .row = @intCast(row), .held = @intCast(held), .first = 0, .cap = before, .fresh = before, .own = @intCast(at), .keys = before + @as(i32, @intCast(row - at + held)) };
+            for (x.to[0..held], row - at + 1..) |*to, own| to.* = before + @as(i32, @intCast(own));
+            n += 1;
+        }
+        at = end;
+    }
+    return out[0..n];
+}
+
+fn blocks(g: *Graph, c: *const Call, q: Array, r: c_int, h: c_int) anyerror![3]Array {
+    var fours: [decode_rows]Four = undefined;
+    return shared(g, c, q, r, h, blockFours(c.rows, &fours), 128);
 }
 
 var out_kernel: l.Kernel = .{
@@ -246,12 +265,17 @@ var row_kernel: l.Kernel = .{
     .body = @embedFile("kernels/kv_row.metal"),
 };
 
-/// The rows the KV keeps, BF16 `[R, 576]`, from kv_a's product `x` of that shape: the latent part normed by `norm` (F32 `[512]`), the rotary
-/// part turned by `angles` (`Call.angles`). Null off the GPU or at another shape.
-pub fn kvRows(g: *Graph, x: Array, norm: Array, angles: Array, eps: f32) !?Array {
+pub fn kvRowsRefusal(s: kit.mlx_ops.Stream, x: Array, norm: Array, angles: Array) ?Refusal {
     const sh = kit.mlx_ops.shape(x);
-    if (sh.len != 2 or !l.is(x, .bfloat16, &.{ sh[0], row_width }) or !l.is(norm, .float32, &.{latent}) or !l.is(angles, .float32, &.{ sh[0], rotary })) return null;
-    if (!kit.mlx.streamIsGpu(g.s)) return null;
+    if (sh.len != 2 or !l.is(x, .bfloat16, &.{ sh[0], row_width }) or !l.is(norm, .float32, &.{latent}) or !l.is(angles, .float32, &.{ sh[0], rotary })) return .formats;
+    return if (kit.mlx.streamIsGpu(s)) null else .no_gpu;
+}
+
+/// The rows the KV keeps, BF16 `[R, 576]`, from kv_a's product `x` of that shape: the latent part normed by `norm` (F32 `[512]`), the rotary
+/// part turned by `angles` (`Call.angles`). Null where `kvRowsRefusal` names a reason.
+pub fn kvRows(g: *Graph, x: Array, norm: Array, angles: Array, eps: f32) !?Array {
+    if (kvRowsRefusal(g.s, x, norm, angles) != null) return null;
+    const sh = kit.mlx_ops.shape(x);
     const out = try l.launch(g, &row_kernel, &.{ x, norm, angles, try g.fromSlice(f32, &.{eps}, &.{1}) }, .{ .grid = .{ sh[0] * 32, 1, 1 }, .group = 32 }, &.{}, 1, .{.{ sh, .bfloat16 }});
     return out[0];
 }

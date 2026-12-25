@@ -5,6 +5,7 @@ pub const ahead = @import("ahead.zig");
 pub const attn = @import("attn.zig");
 pub const experts = @import("experts.zig");
 pub const hc = @import("hc.zig");
+pub const head = @import("head.zig");
 pub const indexer = @import("indexer.zig");
 pub const Packed = @import("launch.zig").Packed;
 
@@ -16,6 +17,7 @@ test {
     _ = @import("experts_test.zig");
     _ = hc;
     _ = @import("hc_test.zig");
+    _ = head;
     _ = indexer;
     _ = @import("indexer_test.zig");
     _ = @import("launch_test.zig");
