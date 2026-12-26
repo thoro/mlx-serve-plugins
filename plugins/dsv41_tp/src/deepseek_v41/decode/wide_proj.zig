@@ -18,10 +18,10 @@ pub const most = nax.max_rows;
 const HEADER = kernelSource("plugins/deepseek_v41/kernels/dec_wide_proj_header.metal");
 const SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_wide_proj.metal");
 
-/// The rows from which the router takes the matrix units: the fewest it was timed at.
-pub const least_router = 192;
-/// The same for the query projections.
-pub const least_query = 192;
+/// The rows from which the router takes the matrix units. At 64 the launch it replaces is faster.
+pub const least_router = 96;
+/// The rows from which the query projections do: the fewest they were timed at.
+pub const least_query = 40;
 
 /// `text` with every pair of `swaps` replaced.
 fn swapped(comptime text: [:0]const u8, comptime swaps: []const [2][]const u8) [:0]const u8 {
