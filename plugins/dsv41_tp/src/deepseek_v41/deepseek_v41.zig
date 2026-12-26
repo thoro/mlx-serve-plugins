@@ -4577,8 +4577,10 @@ pub fn gateLogits(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !A {
 }
 
 /// The router of a few rows: from `twin_from` rows on a simdgroup shares its gate words across four rows and sums two
-/// experts. Each row keeps the one-row reduction order, including a partial final group.
+/// experts. Each row keeps the one-row reduction order, including a partial final group. A wide round's rows go to the
+/// matrix units (`wide_proj.Kernel.router`), which sum in another order.
 pub fn gateRows(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !A {
+    if (m.batch.wide_proj) |k| if (try k.router(sc, ly.gate_w, x)) |y| return y;
     const L = dim(x, 0);
     const E = dim(ly.gate_w, 0);
     const sgs: usize = 8;
