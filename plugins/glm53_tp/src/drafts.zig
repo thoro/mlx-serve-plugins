@@ -85,12 +85,22 @@ pub const Open = struct {
     }
 };
 
-/// The first guess after a greedy round, made while the host settles that round. It serves the next call only, and
-/// only the same slot at `at` with `token`: both ranks see the same calls, so both use it or neither does.
-pub const Ahead = struct {
-    cache: abi.Handle,
+/// Where a request's next greedy round starts, in the numbers the host sends to every rank. Not its cache: a handle is
+/// an address of this process that holds for one call, and the ranks would part.
+pub const Next = struct {
+    request: u32,
     at: u32,
     token: u32,
+
+    fn of(f: *const abi.Forward) Next {
+        return .{ .request = f.slots.slice()[0], .at = f.positions.slice()[0], .token = f.tokens.slice()[0] };
+    }
+};
+
+/// The first guess after a greedy round, made while the host settles that round. It serves the next call only, and
+/// only where that is `next`: both ranks see the same calls, so both use it or neither does.
+pub const Ahead = struct {
+    next: Next,
     /// `[1, 1]`, and the draft layer's output `[1, 1, H]` that gave it.
     id: Array,
     output: Array,
@@ -107,7 +117,7 @@ pub const Ahead = struct {
     }
 
     fn serves(a: *const Ahead, f: *const abi.Forward) bool {
-        return a.cache == f.caches.slice()[0] and a.at == f.positions.slice()[0] and a.token == f.tokens.slice()[0];
+        return std.meta.eql(a.next, Next.of(f));
     }
 };
 
@@ -359,9 +369,7 @@ pub fn step(r: *const Rank, ahead: *?Ahead, f: *const abi.Forward) !abi.Round {
     try draft.History.submit(h[0..1]);
     out.position = o.at[0] + out.n;
     ahead.* = .{
-        .cache = o.caches[0],
-        .at = o.at[0] + out.n,
-        .token = out.next_token,
+        .next = .{ .request = o.requests[0], .at = o.at[0] + out.n, .token = out.next_token },
         .id = g.escape(try g.reshape(try g.sliceAxis(guesses, 0, row, row + 1), &.{ 1, 1 })),
         .output = g.escape(try g.sliceAxis(output, 1, row, row + 1)),
         .leads = g.escape(lead_of),
@@ -432,6 +440,23 @@ test "glm53_tp: a round keeps the guesses the trunk says itself, and never a sto
         try testing.expectEqual(c[3], got.next_token);
         try testing.expectEqual(4, got.rows);
         try testing.expectEqualSlices(u32, ([_]u32{ 4, 5, 6, 7 })[0..c[2]], got.tokens[0..c[2]]);
+    }
+}
+
+test "glm53_tp: a kept guess is known by its request, position and token, wherever a rank holds the cache" {
+    var places: [2]u8 = undefined;
+    const round = struct {
+        fn round(request: *const [1]u32, at: *const [1]u32, token: *const [1]u32, cache: *const [1]abi.Handle) abi.Forward {
+            return .{ .mode = .decode, .rows = 1, .slots = .of(request), .positions = .of(at), .tokens = .of(token), .caches = .of(cache) };
+        }
+    }.round;
+    var ahead: Ahead = undefined;
+    ahead.next = .of(&round(&.{17}, &.{40}, &.{9}, &.{@ptrCast(&places[0])}));
+    // Rank 0 runs a request alone from several places of its scheduler, and its handle moves with the stack.
+    for (&places) |*place| try testing.expect(ahead.serves(&round(&.{17}, &.{40}, &.{9}, &.{@ptrCast(place)})));
+    // A worker holds every request that runs alone in one place.
+    for ([_][3]u32{ .{ 18, 40, 9 }, .{ 17, 41, 9 }, .{ 17, 40, 8 } }) |x| {
+        try testing.expect(!ahead.serves(&round(x[0..1], x[1..2], x[2..3], &.{@ptrCast(&places[0])})));
     }
 }
 

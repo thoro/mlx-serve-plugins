@@ -112,6 +112,10 @@ const Rank = struct {
     last_request: u32 = 1 + neighbours,
     /// What a group's rounds cost by this rank's own clock.
     clock: []const f32 = &.{},
+    /// Where the handle of the next round alone points: rank 0's moves from round to round, as the host's does.
+    places: [2]@FieldType(driver.Cache, "slot") = undefined,
+    place: usize = 0,
+    moves: bool = false,
     /// The states the last `pass` filed, by layer: conv, ssm.
     filed: [fixture.layers][2]A = @splat(@splat(.{})),
 
@@ -268,7 +272,10 @@ const Rank = struct {
     /// The round, then the cut of the KV rows it did not keep, which is the host's.
     fn draft(r: *Rank, ask: Ask) !Said {
         const hooks = root.table.spec.?.native_drafter.?;
-        const f = ask.forward(&.{ask.t1}, r.requests[0..1], &.{@intCast(r.cache.pos)}, &.{r.cache.slot.handle()});
+        if (r.moves) r.place ^= 1;
+        const place = &r.places[r.place];
+        place.* = .{ .kv = &r.cache.kv, .ssm = r.cache.entries };
+        const f = ask.forward(&.{ask.t1}, r.requests[0..1], &.{@intCast(r.cache.pos)}, &.{place.handle()});
         var out: abi.ForwardOut = .{};
         const m = r.trunk.model;
         if (!(if (ask.keep == null) hooks.step(m, &f, &out) else hooks.verify.?(m, &f, &out)).isOk()) return error.DraftFailed;
@@ -598,6 +605,7 @@ const Setup = struct {
         t.pair = .{ .stack = try a.alignedAlloc(u8, .@"16", 16 << 20) };
         t.pair.ranks[0] = try Rank.open(dir, &pd, t.pair.ops(0), t.s);
         errdefer t.pair.ranks[0].close();
+        t.pair.ranks[0].moves = true;
         t.pair.ranks[1] = try Rank.open(dir, &pd, t.pair.ops(1), t.s);
     }
 
@@ -956,7 +964,7 @@ test "glm53_tp: the draft layer has read the same pairs after rounds, plain step
     var at: usize = 20;
     for ([_]usize{ 5, 0, 9, 0, 1 }, 0..) |right, i| {
         try testing.expectEqual(i > 0, model.ahead != null);
-        if (model.ahead) |a| try testing.expect(a.at == at and a.token == said[at]);
+        if (model.ahead) |a| try testing.expect(a.next.at == at and a.next.token == said[at]);
         // One copied id past the right ones is wrong.
         var copy: [10]u32 = said[at + 1 ..][0..10].*;
         copy[right] = (copy[right] + 1) % fixture.vocab;
