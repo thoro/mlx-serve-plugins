@@ -44,4 +44,4 @@ continue to apply to them:
     (Copyright (c) 2024-2026 Apple Inc., MIT), for one BF16 shape.
 
 mlx-serve changed them; its own NOTICE names each change. The text of the Apache License, Version 2.0 is
-LICENSE-APACHE-2.0 in mlx-serve and in the plugin kit this plugin builds against.
+LICENSE-APACHE-2.0 beside this file.

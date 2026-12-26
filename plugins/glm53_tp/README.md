@@ -52,8 +52,17 @@ experts, layer capture. There are no settings.
 
 - An mlx-serve whose tensor ranks run a plugin's own drafter (`Caps.tensor_drafts`), ask it what a rank holds
   (`DistHooks.rank_bytes`) and keep the prompts of models whose state is in the host's caches. mlx-serve main has none of
-  the three yet, and the plugin does not compile against its kit. Build the server and the kit from one tree.
+  the three yet, and the plugin does not compile against its kit. Build the server and the kit from one tree, at the commit in
+  `MLX_SERVE_REF`. A server from before that commit's `folds_prompt_tail` for tensor groups does not save the prompts this version reads, and other
+  servers can misread the plugin's abilities without an error.
 - Two Macs with 256 GB, joined over Thunderbolt. A rank holds about 161 GB of weights.
+
+## Changes since 0.2.0
+
+- Up to 16 requests draft together. Before, four or more wrote without drafts. In a round of more than 16 rows a greedy reply can part from the
+  one the request gets alone, where two tokens are nearly equal; one to three requests keep it word for word.
+- A prompt's last rows are read in the same pass as the rows before them, and a pass of fewer than 2,048 rows goes whole. Both make a
+  conversation's next turn start sooner. They round differently, so a greedy reply can take the other of two nearly equal tokens here too.
 
 ## The pack
 
