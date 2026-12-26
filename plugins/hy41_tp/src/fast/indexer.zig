@@ -152,15 +152,16 @@ pub const Form = struct {
     wide: bool,
     blocks: bool,
 
-    /// Fewer rows or groups than these are quicker by the first form.
-    pub const wide_rows = 192;
-    pub const wide_groups = 8191;
-    pub const block_rows = 64;
-    pub const block_groups = 8190;
+    /// From so many groups, and so many scores in all rows, on a call is long. Timed on an M5 Ultra; below 8K tokens many rows lose a little.
+    pub const long_groups = 8191;
+    pub const long_scores = 1_300_000;
+    /// From so many groups on blocks pick quicker for any number of rows.
+    pub const block_groups = 65535;
 
     /// The form for `tokens` of `users` users that score up to `n` groups.
     pub fn of(tokens: []const Token, users: usize, n: usize) Form {
-        return .{ .wide = tokens.len >= wide_rows and n >= wide_groups and served(tokens, users), .blocks = tokens.len >= block_rows and n > block_groups };
+        const big = n >= long_groups and tokens.len * n >= long_scores;
+        return .{ .wide = big and served(tokens, users), .blocks = big or n >= block_groups };
     }
 
     /// Whether the wide products take the call: one user's rows, whose positions never fall.

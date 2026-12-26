@@ -44,21 +44,25 @@ test "hy41_tp indexer: the pick by blocks covers every score and keeps more bloc
     }
 }
 
-test "hy41_tp indexer: the wide products take one user's rising rows, and a prompt's alone" {
+test "hy41_tp indexer: a long call of one user takes the wide products, any long call and every long text the blocks" {
     const Form = indexer.Form;
-    const rows = Form.wide_rows;
-    if (rows > indexer.max_rows) return;
+    const n = Form.long_groups;
+    const rows = (Form.long_scores + n - 1) / n;
+    if (rows < 2 or rows > indexer.max_rows) return error.SkipZigTest;
     const tokens = try t.allocator.alloc(Token, rows);
     defer t.allocator.free(tokens);
-    for (tokens, 0..) |*k, i| k.* = .{ .user = 0, .at = @intCast(40_000 + i) };
-    try t.expect(Form.of(tokens, 1, Form.wide_groups).wide);
-    try t.expect(!Form.of(tokens, 1, Form.wide_groups - 1).wide);
-    try t.expect(!Form.of(tokens, 2, Form.wide_groups).wide);
-    if (rows > 1) try t.expect(!Form.of(tokens[1..], 1, Form.wide_groups).wide);
-    if (rows > 1) {
-        tokens[rows - 1].at = 3;
-        try t.expect(!Form.of(tokens, 1, Form.wide_groups).wide);
-    }
+    for (tokens, 0..) |*k, i| k.* = .{ .user = 0, .at = @intCast(4 * n + i) };
+    const first: Form = .{ .wide = false, .blocks = false };
+    const picked: Form = .{ .wide = false, .blocks = true };
+    try t.expectEqual(Form{ .wide = true, .blocks = true }, Form.of(tokens, 1, n));
+    try t.expectEqual(first, Form.of(tokens, 1, n - 1));
+    try t.expectEqual(first, Form.of(tokens[1..], 1, n));
+    // Several users, or rows whose positions fall.
+    try t.expectEqual(picked, Form.of(tokens, 2, n));
+    tokens[rows - 1].at = 3;
+    try t.expectEqual(picked, Form.of(tokens, 1, n));
+    // One row of a long text.
+    try t.expectEqual(if (Form.block_groups >= Form.long_scores) first else picked, Form.of(tokens[0..1], 1, @min(Form.block_groups, Form.long_scores - 1)));
     // Whole tiles of 32, an odd count of them in long rows; the other form has no place more than groups.
     const wide: Form = .{ .wide = true, .blocks = true };
     for ([_][2]usize{ .{ 511, 512 }, .{ 2047, 2048 }, .{ 2048, 2080 }, .{ 2081, 2144 }, .{ 262143, 262176 } }) |c| try t.expectEqual(c[1], wide.length(c[0]));
