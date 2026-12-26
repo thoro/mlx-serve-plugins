@@ -103,7 +103,7 @@ Rank zero reads the vision tower from the pack for each image and frees it after
 
 - A greedy round of many requests verifies up to 384 rows, 128 before.
 - With `DSV41TP_EXPERT_VOTE`, rounds of 129 to 256 rows where the server draws the tokens read fewer experts too.
-- A prompt's piece of 257 to 512 tokens runs whole on both Macs. Before, they shared its rows.
+- A prompt's piece of 257 to 1792 tokens runs whole on both Macs. Before, they shared the rows of most lengths.
 
 ## Changes from 0.6.1 to 0.6.2
 
