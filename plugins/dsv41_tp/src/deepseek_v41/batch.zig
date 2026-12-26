@@ -772,7 +772,7 @@ fn attentionParts(sc: *Scope, m: *Model, b: *const Step, li: usize, rows: []cons
                     for (rows[lo..hi], qs[0 .. hi - lo]) |rw, *x| x.* = rw.q;
                     break :blk try sc.concat(qs[0 .. hi - lo], 0);
                 };
-                if (try dkern.attn.usersPartials(sc, ku, m, q, users[0..count], scale, dkern.attn.mostSplits(b.states.len))) |p| {
+                if (try dkern.attn.usersPartials(sc, ku, m, q, users[0..count], scale, b.states.len)) |p| {
                     const logged = &m.batch.users_logged[@intFromBool(picks > 0)];
                     if (!logged.*) {
                         log.info("[dsv41_tp] grouped attention engaged slots={d} rows={d} picks={d}\n", .{ count, hi - lo, picks });
@@ -1457,7 +1457,7 @@ fn checkFewSplits(picks: usize) !void {
     const t = std.testing;
     const slots = 32;
     const each = 4;
-    const caps = [_]usize{ dkern.attn.mostSplits(1), dkern.attn.mostSplits(slots * each) };
+    const steps = [_]usize{ 1, slots * each };
     const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     var sc = Scope.init(t.allocator, s);
@@ -1516,29 +1516,29 @@ fn checkFewSplits(picks: usize) !void {
         }
     }
     const Run = struct {
-        fn heads(scope: *Scope, model: *const Model, k: mlx.mlx_fast_metal_kernel, query: A, all: []const dkern.attn.User, positions_: []const usize, most: usize) !A {
+        fn heads(scope: *Scope, model: *const Model, k: mlx.mlx_fast_metal_kernel, query: A, all: []const dkern.attn.User, positions_: []const usize, total: usize) !A {
             var parts: [slots / dkern.attn.USERS]dkern.attn.Partials = undefined;
             const n = all.len / dkern.attn.USERS;
             const rows = dkern.attn.USERS * each;
             for (parts[0..n], 0..) |*o, i|
-                o.* = try dkern.attn.usersPartials(scope, k, model, try scope.slice(query, 0, i * rows, (i + 1) * rows), all[i * dkern.attn.USERS ..][0..dkern.attn.USERS], 0.0442, most) orelse return error.UsersDeclined;
+                o.* = try dkern.attn.usersPartials(scope, k, model, try scope.slice(query, 0, i * rows, (i + 1) * rows), all[i * dkern.attn.USERS ..][0..dkern.attn.USERS], 0.0442, total) orelse return error.UsersDeclined;
             var runs: [slots / dkern.attn.USERS]A = undefined;
             return scope.concat(try mergeHeads(scope, model, 0, positions_[0 .. n * rows], parts[0..n], &runs), 0);
         }
     };
-    var out: [caps.len]A = undefined;
-    for (&out, caps) |*o, most| o.* = try sc.astype(try Run.heads(&sc, &m, kern, q, &users, &at, most), .float32);
+    var out: [steps.len]A = undefined;
+    for (&out, steps) |*o, total| o.* = try sc.astype(try Run.heads(&sc, &m, kern, q, &users, &at, total), .float32);
     try dsv41.evalAll(&out);
     const size = slots * each * 32 * 512;
     const want = mlx.mlx_array_data_float32(out[0]).?[0..size];
     var top: f32 = 0;
     for (want) |v| top = @max(top, @abs(v));
-    for (out[1..], caps[1..]) |o, most| {
+    for (out[1..], steps[1..]) |o, total| {
         var off: f32 = 0;
         for (want, mlx.mlx_array_data_float32(o).?[0..size]) |a, b| off = @max(off, @abs(a - b));
         // Two BF16 steps at the largest head value.
         t.expect(top > 0 and off <= top / 64) catch |err| {
-            std.debug.print("{d} picks, at most {d} splits: off by {d} of {d}\n", .{ picks, most, off, top });
+            std.debug.print("{d} picks, a step of {d} rows: off by {d} of {d}\n", .{ picks, total, off, top });
             return err;
         };
     }

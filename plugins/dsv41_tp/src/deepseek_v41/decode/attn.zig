@@ -22,8 +22,16 @@ const HD = 512;
 const BK = 128;
 pub const MAX_SPLITS = 8;
 /// Simdgroups a threadgroup: four score the keys; the P V dims are dealt over all of them (4: 128 dims each, 16: 32).
-/// The words are the same on either: a dim's sum over the key blocks does not change.
-const psg: c_int = 16;
+/// The words are the same on either: a dim's sum over the key blocks does not change. Sixteen fill a GPU of 80 cores in
+/// a step of few threadgroups. From 256 on, 16 rows of 8 splits, four finish sooner.
+fn simdgroupsFor(rows: usize, heads: c_int, splits: c_int) c_int {
+    return if (rows * @as(usize, @intCast(@divExact(heads, 16) * splits)) >= 256) 4 else 16;
+}
+
+test "attention groups: four simdgroups from 256 threadgroups a step on" {
+    for ([_]struct { usize, c_int, c_int }{ .{ 1, 8, 16 }, .{ 6, 8, 16 }, .{ 15, 8, 16 }, .{ 16, 8, 4 }, .{ 33, 5, 4 }, .{ 96, 5, 4 }, .{ 31, 4, 16 }, .{ 32, 4, 4 }, .{ 33, 2, 16 }, .{ 64, 2, 4 } }) |c|
+        try std.testing.expectEqual(c[2], simdgroupsFor(c[0], 32, c[1]));
+}
 
 pub fn build() !mlx.mlx_fast_metal_kernel {
     return dsv41.buildKernel("dsv41tp_dec_attn", &INS, &OUTS, SOURCE, HEADER);
@@ -96,7 +104,7 @@ fn splitsFor(keys: usize, most: usize) ?c_int {
 }
 
 /// The splits a grouped step of `rows` rows aims for in each list: past 32 rows the rows themselves keep the cores busy.
-pub fn mostSplits(rows: usize) usize {
+fn mostSplits(rows: usize) usize {
     return if (rows > 32) 2 else MAX_SPLITS;
 }
 
@@ -128,12 +136,12 @@ fn run(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, m: *const dsv41.Dsv41Model, 
     const comp = if (K > 0) try sc.astype(comp_rows, .bfloat16) else win.buf;
     const ids = if (K > 0) try sc.astype(topk, .int32) else meta;
     const ins = [_]A{ q, win.buf, comp, ids, meta, scal, kvnew orelse .{ .ctx = null } };
-    return try launch(sc, kern, ins[0..if (kvnew == null) 6 else 7], qs[0], qs[1], S, K);
+    return try launch(sc, kern, ins[0..if (kvnew == null) 6 else 7], qs[0], qs[1], S, K, simdgroupsFor(@intCast(qs[0]), qs[1], S));
 }
 
 /// One launch of the split kernel, or of the batch of states' (`USERS_SOURCE`), on `inputs`: `R` rows of `H` heads,
-/// each in `S` splits, with `K` picks a row.
-fn launch(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, inputs: []const A, R: c_int, H: c_int, S: c_int, K: c_int) !Partials {
+/// each in `S` splits, with `K` picks a row, on threadgroups of `psg` simdgroups.
+fn launch(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, inputs: []const A, R: c_int, H: c_int, S: c_int, K: c_int, psg: c_int) !Partials {
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ R, H, S, HD }, 4, .float32));
@@ -181,15 +189,20 @@ pub fn servesPicks(k: usize) bool {
 }
 
 /// The split kernel over up to `USERS` slots. Its grid covers all rows, with the split count and the sequence of keys in
-/// each split of the one-row launch. With `most` under 8 a wide launch, whose rows keep the GPU busy, cuts its lists into
-/// fewer: less FP32 to write and to merge, the sums added in another order.
-pub fn usersPartials(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, m: *const dsv41.Dsv41Model, q: A, users: []const User, scale: f32, most: usize) !?Partials {
+/// each split of the one-row launch. A wide step, whose `step` rows keep the GPU busy, cuts its lists into fewer: less FP32
+/// to write and to merge, the sums added in another order.
+pub fn usersPartials(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, m: *const dsv41.Dsv41Model, q: A, users: []const User, scale: f32, step: usize) !?Partials {
+    return usersPartialsOn(sc, kern, m, q, users, scale, step, null);
+}
+
+/// `usersPartials` with `psg` simdgroups a threadgroup, whatever the step would take.
+fn usersPartialsOn(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, m: *const dsv41.Dsv41Model, q: A, users: []const User, scale: f32, step: usize, psg: ?c_int) !?Partials {
     if (!mlx.streamIsGpu(sc.s) or !device.naxAvailable() or users.len == 0 or users.len > USERS or users[0].reads.len == 0) return null;
     const qs = mlx.getShape(q);
     if (qs.len != 3 or qs[2] != HD or @mod(qs[1], 16) != 0 or mlx.mlx_array_dtype(q) != .bfloat16) return null;
     const K = picks(users[0].reads[0]);
     if (!servesPicks(K)) return null;
-    const S = splitsFor(m.cfg.sliding_window + K, most) orelse return null;
+    const S = splitsFor(m.cfg.sliding_window + K, mostSplits(step)) orelse return null;
     const width = 8;
     var meta_v: [USERS * dsv41.RING_SLACK][width]i32 = undefined;
     var inputs: [3 * USERS + 3]A = undefined;
@@ -226,5 +239,66 @@ pub fn usersPartials(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, m: *const dsv4
     }
     inputs[3 * USERS + 1] = meta;
     inputs[3 * USERS + 2] = try sc.keep(mlx.mlx_array_new_data(&[_]f32{scale}, &[_]c_int{1}, 1, .float32));
-    return try launch(sc, kern, &inputs, qs[0], qs[1], S, @intCast(K));
+    return try launch(sc, kern, &inputs, qs[0], qs[1], S, @intCast(K), psg orelse simdgroupsFor(step, qs[1], S));
+}
+
+test "dsv41_tp grouped attention: four and sixteen simdgroups a threadgroup give the same words" {
+    const t = std.testing;
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    var held = Scope.init(t.allocator, mlx.gpuStream());
+    defer held.deinit();
+    const kern = try buildUsers();
+    defer _ = mlx.mlx_fast_metal_kernel_free(kern);
+    var m: dsv41.Dsv41Model = undefined;
+    m.cfg.sliding_window = 128;
+    const cap = m.cfg.sliding_window + dsv41.RING_SLACK;
+    const each = 6;
+    const pool = 700;
+    var key = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(key);
+    try mlx.check(mlx.mlx_random_key(&key, 3));
+    var x = mlx.mlx_array_new();
+    const words = USERS * (each * 32 + cap + pool);
+    try mlx.check(mlx.mlx_random_normal(&x, &[_]c_int{ @intCast(words), HD }, 2, .bfloat16, 0, 0.5, key, held.s));
+    const all = try held.keep(x);
+    const queries = try held.reshape(try held.slice(all, 0, 0, USERS * each * 32), &.{ USERS * each, 32, HD });
+    var random: std.Random.DefaultPrng = .init(9);
+    // A step of 1 to 48 rows is one launch here, one of 96 two of them. Steps past 32 rows cut the lists into fewer splits.
+    for ([_]usize{ 0, 512 }) |k| for ([_]usize{ 1, 96 }) |step| for (1..USERS * each + 1) |rows| {
+        var sc = Scope.init(t.allocator, held.s);
+        defer sc.deinit();
+        var reads: [USERS * each]dsv41.FusedReads = undefined;
+        var users: [USERS]User = undefined;
+        var n: usize = 0;
+        var lo: usize = 0;
+        while (lo < rows) : (n += 1) {
+            const at = USERS * each * 32 + n * (cap + pool);
+            const block = reads[lo..@min(rows, lo + each)];
+            // The first user has fewer keys than a window, and a pick past the end or none counts for nothing.
+            users[n] = .{ .win = .{ .buf = try sc.slice(all, 0, at, at + cap), .cap = cap, .width = HD }, .p0 = if (n == 0) 40 else 997 * n + 131, .reads = block };
+            const comp = try sc.slice(all, 0, at + cap, at + cap + pool);
+            for (block) |*rd| {
+                rd.* = .{ .fresh = null };
+                if (k == 0) continue;
+                rd.comp = comp;
+                var ids: [512]i32 = undefined;
+                for (&ids, 0..) |*id, i| id.* = if (n == 0 and i > 70) -1 else random.random().intRangeLessThan(i32, 0, pool + 8);
+                rd.topk = try sc.ints(&ids, &.{ 1, 512 });
+            }
+            lo += block.len;
+        }
+        const q = try sc.slice(queries, 0, 0, rows);
+        const want = try usersPartialsOn(&sc, kern, &m, q, users[0..n], 0.0442, step, 16) orelse return error.UsersDeclined;
+        const got = try usersPartialsOn(&sc, kern, &m, q, users[0..n], 0.0442, step, 4) orelse return error.UsersDeclined;
+        try dsv41.evalAll(&.{ want.acc, want.m, want.l, got.acc, got.m, got.l });
+        inline for (.{ "acc", "m", "l" }) |f| {
+            const a = @field(want, f);
+            const size = mlx.mlx_array_size(a);
+            const w = mlx.mlx_array_data_float32(a).?[0..size];
+            const g = mlx.mlx_array_data_float32(@field(got, f)).?[0..size];
+            try t.expectEqualSlices(u32, @ptrCast(w), @ptrCast(g));
+            // Neighbouring dims, or a list's splits, do differ.
+            try t.expect(!std.mem.eql(f32, w[0 .. size - 1], g[1..]));
+        }
+    };
 }
