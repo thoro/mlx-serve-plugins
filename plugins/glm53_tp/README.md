@@ -56,6 +56,8 @@ experts, layer capture. There are no settings.
   `MLX_SERVE_REF`. A server from before that commit's `folds_prompt_tail` for tensor groups does not save the prompts this version reads, and other
   servers can misread the plugin's abilities without an error.
 - Two Macs with 256 GB, joined over Thunderbolt. A rank holds about 161 GB of weights.
+  Use the same chip and the same macOS on both: where Metal allows fewer than 1,024 threads a group, `hc_pre` adds its parts
+  in another order, so two unlike Macs can round the same row differently, and no error says so.
 
 ## Speed, 1 to 32 users
 
