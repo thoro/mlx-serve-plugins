@@ -1650,6 +1650,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     // request's first step.
     try warmTwin(m);
     m.batch = try batch.Kernels.init(gpa, m);
+    holdFirstTable(m);
     log.info("deepseek_v41: {d} layers, engram {d} layers, tensor rank {d} of {d}\n", .{ n_layers, m.engrams.len, opts.tp.rank, opts.tp.size });
     return m;
 }
@@ -1837,6 +1838,16 @@ fn keepEngramScales(m: *Dsv41Model) void {
         held += e.table.scales.len;
     }
     log.info("[dsv41-engram] rank={d} resident_scale_bytes={d} load_ms={d}\n", .{ m.tp.rank, held, crt.monotonicMs() - start });
+}
+
+/// A prompt waits for the first Engram table's rows right behind layer 0, for a later table's only layers after that. The
+/// first table's codes are read into the page cache where an eighth of RAM stays available beside them: that takes no
+/// memory from a request, since the system drops cached pages when one needs the room.
+fn holdFirstTable(m: *Dsv41Model) void {
+    if (m.engrams.len < 2) return;
+    const t = &m.engrams[0].table;
+    const lo, const hi = t.range();
+    if (engram.scaleCopyFits((hi - lo) * t.w_stride, system.getAvailableMemBytes(), system.getTotalMemBytes())) t.holdCodes();
 }
 
 fn droppedBytes(gpa: std.mem.Allocator, dir_path: []const u8, drafts: bool) !u64 {
@@ -6912,9 +6923,11 @@ fn sampleRows(m: *const Dsv41Model, hist: []const u32, ids: []const u32) ?[2]usi
             n[t] += 1;
         };
     }
+    // While the first table is held, the others' rows are read past the cache behind the layers before them.
+    const asks = if (m.engrams.len > 1 and m.engrams[0].table.holds()) 1 else m.engrams.len;
     var held: usize = 0;
     var asked: usize = 0;
-    for (m.engrams, 0..) |*e, t| {
+    for (m.engrams[0..asks], 0..) |*e, t| {
         held += e.table.cached(rows[t][0..n[t]]) orelse return null;
         asked += n[t];
     }
