@@ -57,6 +57,11 @@ experts, layer capture. There are no settings.
   servers can misread the plugin's abilities without an error.
 - Two Macs with 256 GB, joined over Thunderbolt. A rank holds about 161 GB of weights.
 
+## Speed, 1 to 32 users
+
+<!-- numbers-glm -->
+<!-- /numbers-glm -->
+
 ## 0.3.1
 
 The same code as 0.3.0, built for the server [`mac-20261227`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261227). Use it only with that server.

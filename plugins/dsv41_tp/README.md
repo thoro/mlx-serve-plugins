@@ -94,6 +94,11 @@ its own codes, and the pack's weights, which score the picks again.
 
 Rank zero reads the vision tower from the pack for each image and frees it afterwards.
 
+## Speed, 1 to 32 users
+
+<!-- numbers-dsv41 -->
+<!-- /numbers-dsv41 -->
+
 ## Changes since 0.6.1
 
 - The load reads the codes of the first Engram table, 49 GB on each Mac, into the system's file cache, if an eighth of the memory stays available
@@ -112,8 +117,8 @@ Two M5 Ultra with 80 GPU cores and 256 GB each, 26 December, greedy, `DSV41TP_EX
 | 44K | 5,146 ms | 4,341 ms | -16 % |
 | 109K | 11,060 ms | 10,571 ms | -4 % |
 
-Tokens a second of all requests together, with drafts. The first task is to write a piece of code from the prompt again; about nine tenths of
-such a reply stand in the prompt, so drafts hit far more often than in new text:
+Tokens a second of all requests together, with drafts. The first task is to write a piece of code from the prompt again; three quarters
+of the tokens came from copied drafts (the server's log), so drafts hit far more often than in new text:
 
 | | 1 request, 0.6.1 | 0.6.2 | 16 at once, 0.6.1 | 0.6.2 |
 |---|---|---|---|---|
