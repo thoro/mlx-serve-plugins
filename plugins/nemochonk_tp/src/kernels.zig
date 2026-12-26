@@ -1803,14 +1803,20 @@ pub fn dsaSparseMqaPrefill(
     return sparsePrefillGroups(sc, q, k_full, v_all, sel_idx, offset, sm_scale, null);
 }
 
-/// Runs the chosen kernel arm where its shape limits allow, and the shipped one elsewhere.
+/// The rows an arm that takes them in groups of `group` runs for `rows` of them.
+pub fn groupedRows(rows: c_int, group: c_int) c_int {
+    return @divTrunc(rows + group - 1, group) * group;
+}
+
+/// Runs the chosen kernel arm where its shape limits allow, and the shipped one elsewhere. The arm takes two rows at a
+/// time: an odd chunk repeats its last row and drops the copy's result, instead of losing the arm for all its rows.
 pub fn sparsePrefillLever(sc: *Scope, q: Array, k_full: Array, v_all: Array, sel_idx: Array, offset: c_int, sm_scale: f32, pick: @import("levers.zig").Mqa) !Array {
     const arm: SparseArm = switch (pick) {
         .stock => return dsaSparseMqaPrefill(sc, q, k_full, v_all, sel_idx, offset, sm_scale),
         .tiled => .{ .sg = 4, .path = .tiled },
     };
     const qsh = mlx.getShape(q);
-    var fits = useMetal(sc.s) and qsh[1] >= 16 and qsh[2] <= 16 and qsh[3] == 256 and @rem(qsh[1], @divExact(arm.sg, 2)) == 0;
+    var fits = useMetal(sc.s) and qsh[1] >= 16 and qsh[2] <= 16 and qsh[3] == 256;
     for ([_]Array{ q, k_full, v_all }) |x| fits = fits and mlx.mlx_array_dtype(x) == .bfloat16;
     if (fits) for ([_]Array{ k_full, v_all }) |x| {
         // This arm reads four values at a time straight from the cache, so its layout must be known. A
@@ -1820,7 +1826,13 @@ pub fn sparsePrefillLever(sc: *Scope, q: Array, k_full: Array, v_all: Array, sel
         const ptr = mlx.mlx_array_data_uint8(x) orelse return error.MissingKV;
         fits = fits and strides[3] == 1 and strides[2] % 4 == 0 and @intFromPtr(ptr) % 8 == 0;
     };
-    return sparsePrefillGroups(sc, q, k_full, v_all, sel_idx, offset, sm_scale, if (fits) arm else null);
+    const rows = qsh[1];
+    const padded = if (fits) groupedRows(rows, @divExact(arm.sg, 2)) else rows;
+    if (padded == rows) return sparsePrefillGroups(sc, q, k_full, v_all, sel_idx, offset, sm_scale, if (fits) arm else null);
+    if (padded != rows + 1) return error.InvalidGroupedShape;
+    const more_q = try sc.concat(&.{ q, try sc.slice(q, 1, rows - 1, rows) }, 1);
+    const more_sel = try sc.concat(&.{ sel_idx, try sc.slice(sel_idx, 0, rows - 1, rows) }, 0);
+    return sc.slice(try sparsePrefillGroups(sc, more_q, k_full, v_all, more_sel, offset, sm_scale, arm), 1, 0, rows);
 }
 
 pub fn sparsePrefillGroups(
@@ -3342,6 +3354,57 @@ test "nemochonk kernels: dsaIndexerScores and dsaSparseMqaPrefill match exact FP
         defer a.free(rh);
         const tol: f32 = if (tc.bf16) 1e-2 else 1e-4;
         try testing.expect(maxAbsDiff(gh, rh) < tol);
+    }
+}
+
+test "nemochonk kernels: an odd chunk pads to whole groups, an even one stays" {
+    for ([_][2]c_int{ .{ 16, 16 }, .{ 17, 18 }, .{ 1000, 1000 }, .{ 1791, 1792 }, .{ 2047, 2048 } }) |x| try testing.expectEqual(x[1], groupedRows(x[0], 2));
+}
+
+test "nemochonk kernels: an odd chunk takes the tiled attention and its rows are those of the even chunk" {
+    if (mlx.noGpuBackend() or mlx.virtualGpu() or !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    const heads = 4;
+    const top = 32;
+    const held = 80;
+    var sc = Scope.init(testing.allocator, s);
+    defer sc.deinit();
+    var prng = std.Random.DefaultPrng.init(0x0dd);
+    const rng = prng.random();
+    const Make = struct {
+        fn normal(c: *Scope, r: std.Random, shape: []const c_int) !Array {
+            var n: usize = 1;
+            for (shape) |d| n *= @intCast(d);
+            const v = try testing.allocator.alloc(f32, n);
+            defer testing.allocator.free(v);
+            for (v) |*x| x.* = r.floatNorm(f32);
+            const y = try c.astype(try c.keep(mlx.mlx_array_new_data(v.ptr, shape.ptr, @intCast(shape.len), .float32)), .bfloat16);
+            try mlx.check(mlx.mlx_array_eval(y));
+            return y;
+        }
+    };
+    for ([_]c_int{ 17, 33 }) |rows| {
+        const q = try Make.normal(&sc, rng, &.{ 1, rows + 1, heads, 256 });
+        const k = try Make.normal(&sc, rng, &.{ 1, 1, held + rows + 1, 288 });
+        const v = try Make.normal(&sc, rng, &.{ 1, 1, held + rows + 1, 256 });
+        var picks: [34 * top]u32 = undefined;
+        // Some picks lie past their own row: the kernel hides them, by the row's own number.
+        for (&picks, 0..) |*p, i| p.* = @intCast((i * 37 + i / top) % @as(usize, @intCast(held + rows + 1)));
+        const sel = try sc.keep(mlx.mlx_array_new_data(&picks, &[_]c_int{ rows + 1, top }, 2, .uint32));
+        const odd_q = try sc.slice(q, 1, 0, rows);
+        const odd_sel = try sc.slice(sel, 0, 0, rows);
+        // The arm itself takes no odd chunk, so the lever is what serves this one.
+        try testing.expectError(error.InvalidGroupedShape, sparsePrefillGroups(&sc, odd_q, k, v, odd_sel, held, 1.0 / 16.0, .{ .sg = 4, .path = .tiled }));
+        const got = try sparsePrefillLever(&sc, odd_q, k, v, odd_sel, held, 1.0 / 16.0, .tiled);
+        const all = try sparsePrefillGroups(&sc, q, k, v, sel, held, 1.0 / 16.0, .{ .sg = 4, .path = .tiled });
+        try testing.expectEqualSlices(c_int, &.{ 1, rows, heads, 256 }, mlx.getShape(got));
+        var same = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(same);
+        try mlx.check(mlx.mlx_array_equal(&same, got, try sc.slice(all, 1, 0, rows), false, s));
+        try mlx.check(mlx.mlx_array_eval(same));
+        var yes = false;
+        try mlx.check(mlx.mlx_array_item_bool(&yes, same));
+        try testing.expect(yes);
     }
 }
 
