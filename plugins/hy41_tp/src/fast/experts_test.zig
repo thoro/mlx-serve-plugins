@@ -89,6 +89,14 @@ test "hy41_tp experts: a call it does not serve is declined by name" {
         try t.expectEqual(.rows, experts.refusal(g.s, &good, try g.zeros(&.{ experts.max_rows + 1, hidden }, .bfloat16), ids, wts));
         const prompt = experts.refusal(g.s, &good, try g.zeros(&.{ 193, hidden }, .bfloat16), try g.zeros(&.{ 193, topk }, .uint32), try g.zeros(&.{ 193, topk }, .float32));
         try t.expect(if (bits == 5 or bits == 6) prompt == .bits else prompt == reason);
+        // The plan of 129 to 192 rows has room for 729 experts, that of 128 for all 1,024.
+        for ([_][3]c_int{ .{ 128, 1024, 1 }, .{ 129, 729, 1 }, .{ 129, 730, 0 }, .{ 192, 729, 1 }, .{ 192, 730, 0 }, .{ 192, 1024, 0 } }) |c| {
+            w = good;
+            w.gate_up = try tk.blank(&g, &.{ c[1], 2, n }, k, bits);
+            w.down = try tk.blank(&g, &.{ c[1], k }, n, bits);
+            const said = experts.refusal(g.s, &w, try g.zeros(&.{ c[0], hidden }, .bfloat16), try g.zeros(&.{ c[0], topk }, .uint32), try g.zeros(&.{ c[0], topk }, .float32));
+            try t.expect(if (c[2] == 1) said == reason else said == .formats);
+        }
     }
 }
 

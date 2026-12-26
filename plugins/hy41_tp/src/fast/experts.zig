@@ -97,6 +97,7 @@ pub fn refusal(s: kit.mlx_ops.Stream, w: *const Weights, h: Array, ids: Array, w
         w.gate_up.has(&.{ d.experts, 2, d.n }, d.k, w.bits) and w.down.has(&.{ d.experts, d.k }, d.n, w.bits) and
         w.latent.has(&.{d.k}, hidden, 8) and w.shared.has(&.{2 * d.n}, hidden, 8) and w.close.has(&.{hidden}, d.k + d.n, 8);
     if (!fits) return .formats;
+    if (d.r > 128 and d.r <= decode_rows and d.experts > 729) return .formats; // The plan of 192 rows takes 12,352 + 28 bytes an expert of 32 KB.
     if (w.blocks) |b| if (w.bits != 4 or !b.gate_up.has(&.{ d.experts, 2, d.n }, d.k, 4) or !b.down.has(&.{ d.experts, d.k }, d.n, 4)) return .formats;
     return if (l.ready(s)) null else .no_matrix_unit;
 }
