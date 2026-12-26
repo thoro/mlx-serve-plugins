@@ -68,7 +68,11 @@ mlx-serve worker --coordinator IP:7100 --device rdma_en3 --model-dir ~/models
 first token was 9 to 10 % shorter, measured with 0.1.0 and Flash on two M5 Ultra, one wave each. The cost: the longest pause of a running answer was 0.83 s with the flag (0.2.0)
 and 0.53 s without it (0.1.0). Leave the flag out if steady output matters more. One user alone sees no difference.
 
-## Changes since 0.1.0
+## 0.2.1
+
+The same code as 0.2.0, built for the server [`mac-20261227`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261227). Use it only with that server.
+
+## Changes in 0.2.0, since 0.1.0
 
 - A prompt pass of fewer than 1,536 rows is no longer halved. Each half read nearly every expert's weights again.
 - A pass with an odd number of rows keeps the faster attention kernel. Before, all its rows ran on the older one, about 0.09 ms a row more

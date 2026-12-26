@@ -57,7 +57,11 @@ experts, layer capture. There are no settings.
   servers can misread the plugin's abilities without an error.
 - Two Macs with 256 GB, joined over Thunderbolt. A rank holds about 161 GB of weights.
 
-## Changes since 0.2.0
+## 0.3.1
+
+The same code as 0.3.0, built for the server [`mac-20261227`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261227). Use it only with that server.
+
+## Changes in 0.3.0, since 0.2.0
 
 - Up to 16 requests draft together. Before, four or more wrote without drafts. In a round of more than 16 rows a greedy reply can part from the
   one the request gets alone, where two tokens are nearly equal; one to three requests keep it word for word.
