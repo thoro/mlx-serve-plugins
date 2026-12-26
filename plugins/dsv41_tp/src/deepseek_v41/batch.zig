@@ -124,7 +124,7 @@ pub const Kernels = struct {
             k.votes = .requested();
             if (k.votes.best != 0) {
                 k.vote = try expert_vote.build();
-                log.info("[dsv41_tp] DSV41TP_EXPERT_VOTE={d} LOSSY: at 33 to 128 rows an expert only one row wants, past its {d} best, is not read\n", .{ k.votes.best, k.votes.best });
+                log.info("[dsv41_tp] DSV41TP_EXPERT_VOTE={d} LOSSY: from 33 rows on an expert only one row wants, past its {d} best, is not read\n", .{ k.votes.best, k.votes.best });
                 if (k.votes.pairs > 0) log.info("[dsv41_tp] DSV41TP_EXPERT_VOTE={d},{d},{d} LOSSY: from {d} rows neither is one two rows want, past their {d} best\n", .{ k.votes.best, k.votes.pairs, k.votes.from, k.votes.from, k.votes.pairs });
             }
         }

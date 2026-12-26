@@ -99,7 +99,13 @@ Rank zero reads the vision tower from the pack for each image and frees it after
 <!-- numbers-dsv41 -->
 <!-- /numbers-dsv41 -->
 
-## Changes since 0.6.1
+## Changes since 0.6.2
+
+- A greedy round of many requests verifies up to 192 rows, 128 before.
+- With `DSV41TP_EXPERT_VOTE`, rounds of 129 to 192 rows where the server draws the tokens read fewer experts too.
+- A prompt's piece of 257 to 512 tokens runs whole on both Macs. Before, they shared its rows.
+
+## Changes from 0.6.1 to 0.6.2
 
 - The load reads the codes of the first Engram table, 49 GB on each Mac, into the system's file cache, if an eighth of the memory stays available
   beside them. A prompt needs that table first. The system can take this memory back at any time.
