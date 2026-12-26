@@ -18,6 +18,7 @@ const log = kit.log;
 const dsv41 = @import("deepseek_v41.zig");
 const ablation = @import("ablation.zig");
 const engram = @import("engram.zig");
+const round_gaps = @import("round_gaps.zig");
 const round = @import("round.zig");
 const engram_wide = @import("engram_wide.zig");
 const sampled = @import("sampled.zig");
@@ -458,10 +459,12 @@ fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u
         defer gpa.free(mine);
         @memcpy(eng_ids[k * mine.len ..][0..mine.len], mine);
     }
+    round_gaps.mark(.hashed);
     var tables: [engram.MAX_LAYERS]*const engram.Table = undefined;
     for (m.engrams, tables[0..m.engrams.len]) |*e, *t| t.* = &e.table;
     const prefetch: ?*engram.Prefetch = if (m.engrams.len > 0) try .start(gpa, tables[0..m.engrams.len], &.{.{ .at = 0, .len = N, .ids = eng_ids }}, cols, N) else null;
     defer if (prefetch) |pf| pf.finish();
+    round_gaps.mark(.reading);
     var flight: dsv41.EngramFlight = .{ .layers = m.engrams };
     defer flight.deinit();
 
@@ -510,6 +513,7 @@ fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u
     const main = if (targets > 0) try sc.concat(b.main[0..targets], -1) else none;
     // Kept unevaluated, a plain step's main rows would hold every copy of the stream they average.
     try dsv41.asyncEvalAll(if (targets > 0 and states[0].verify == null) &.{ result, main } else &.{result});
+    round_gaps.mark(.built);
     for (states) |st| st.n += 1;
     if (targets > 0) try b.saveMain(&sc, main, m.cfg.sliding_window);
     return sc.out(result);
@@ -550,6 +554,7 @@ fn layer(sc: *Scope, m: *Model, b: *Step, li: usize, overlap: bool) !void {
     // Both ranks: the layer's first sum, the gather, its second sum. Submitting the experts submits the first sum.
     if (overlap) {
         try dsv41.asyncEvalAll(&.{experts});
+        round_gaps.mark(.experts);
         try sp.sendEngram(li);
     }
     const mixed = try dsv41.tpDecodeSum(sc, m, experts);
@@ -595,7 +600,10 @@ fn qRows(sc: *Scope, m: *const Model, b: *const Step, li: usize, x: A, sa: *Spli
     var q: [3]A = undefined;
     try dsv41.runRegion(sc, m, li, .q_rows, &.{a[3]}, &q);
     // Submit the first local projections while the CPU prepares the slots' positions.
-    if (li == 0 and mlx.streamIsGpu(sc.s)) try dsv41.asyncEvalAll(&q);
+    if (li == 0 and mlx.streamIsGpu(sc.s)) {
+        try dsv41.asyncEvalAll(&q);
+        round_gaps.mark(.first);
+    }
     return .{ .h = a[3], .q = q[0], .kv = q[1], .qr = q[2] };
 }
 

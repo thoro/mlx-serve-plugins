@@ -4,6 +4,7 @@
 //! copied_from: mlx-serve src/plugins/deepseek_v41/engram.zig at 60ae12c3 (trimmed).
 const std = @import("std");
 const builtin = @import("builtin");
+const round_gaps = @import("round_gaps.zig");
 const log = @import("mlx_serve").log;
 const crt = @import("mlx_serve").util.crt;
 const mlx = @import("mlx_serve").mlx;
@@ -960,6 +961,7 @@ pub const Prefetch = struct {
         for (self.grids) |*g| for (g.transfers, 0..) |*x, layer| {
             if (self.stop.load(.acquire)) return;
             const ok = if (self.prepare(g, layer, x)) |_| true else |_| false;
+            if (layer == 0) round_gaps.tableRead();
             x.state.store(if (ok) done else failed, .release);
         };
         if (self.first_read) self.warmFirstMapping();
