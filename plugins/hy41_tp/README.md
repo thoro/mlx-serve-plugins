@@ -128,7 +128,7 @@ One conversation that grew to 998,368 tokens, context 1,048,576, with 0.3.0:
 ## Changes in 0.2.0
 
 - A new prompt is read faster: its passes go through in two halves, so that one half computes while the other's sums cross the link.
-- A draft round of many requests reads up to 192 tokens, 128 before.
+- A draft round of many requests reads up to 384 tokens, 128 before.
 - A group whose drafts do not pay waits twice as long after each try that fails, up to 128 rounds.
 
 Milliseconds to the first token, two M5 Ultra with 256 GB each, one load each on 26 December:

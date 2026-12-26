@@ -11,8 +11,13 @@ const nax_header = kit.blocks.qmm.lane_qmm.HEADER;
 
 pub const max_rows = @import("attn.zig").max_rows;
 /// More rows than this are a prompt's: they go through the kit's sorted gathers, whose tiles share a read among more slots of an expert
-/// than a pass here takes. The threadgroup's memory has no room for the plan of 256.
+/// than a pass here takes.
 pub const decode_rows = 192;
+/// The rows of a draft round that still go through a plan: `decode_rows`, or up to 384. The timing group `crowd` says from where on the
+/// sorted gathers are quicker.
+pub const round_plan_rows = 384;
+/// What `half` goes by. Only a timing or a test moves it.
+pub var planned: c_int = round_plan_rows;
 /// Up to so many rows go through the kit's vector kernels, which need no plan and fill no tile. They read an expert again for each of its slots:
 /// among 8 rows of one request enough share one for the tiles to win. And they round within the activation: such a row has other last bits
 /// than among more.
@@ -67,6 +72,23 @@ fn blocked(g: *Graph, x: Array, each: c_int) !Array {
     return g.reshape(try g.transpose(seen, &.{ 0, 2, 1, 3 }), sh);
 }
 
+/// The rows a plan's text is made for.
+fn planRows(rows: c_int) c_int {
+    return if (rows <= 128) 128 else if (rows <= decode_rows) decode_rows else 384;
+}
+
+/// Whether the plan fits the threadgroup's 32 KB: a bit a row and a place for each expert, and up to `decode_rows` rows the picks.
+fn planFits(rows: c_int, bank: c_int) bool {
+    const made = planRows(rows);
+    const kept = if (made <= decode_rows) made * topk else 0;
+    return rows <= made and 4 * (kept + bank * (1 + @divExact(made, 32)) + 2 * plan_threads / 32) <= 32 * 1024;
+}
+
+/// Whether more than `decode_rows` rows of such experts have kernels: the kit's sorted gathers.
+pub fn anyRows(bits: c_int, limit: f32) bool {
+    return (bits == 4 or bits == 8) and whole(limit);
+}
+
 pub const Refusal = enum { no_gpu, no_matrix_unit, rows, bits, formats };
 
 /// Each slot's part of the routed sum, `[R * 16, k]`, by slot or where `place` says.
@@ -90,14 +112,14 @@ pub fn refusal(s: kit.mlx_ops.Stream, w: *const Weights, h: Array, ids: Array, w
     const d = shapeOf(w, h) orelse return .formats;
     if (d.r < 1 or d.r > max_rows) return .rows;
     // The kit's sorted gathers know no others.
-    if (d.r > decode_rows and ((w.bits != 4 and w.bits != 8) or !whole(w.limit))) return .bits;
+    if (d.r > decode_rows and !anyRows(w.bits, w.limit)) return .bits;
     const hidden = kit.mlx_ops.shape(h)[1];
     const fits = d.experts > topk and d.experts <= max_experts and l.is(h, .bfloat16, &.{ d.r, hidden }) and
         l.is(ids, .uint32, &.{ d.r, topk }) and l.is(weights, .float32, &.{ d.r, topk }) and
         w.gate_up.has(&.{ d.experts, 2, d.n }, d.k, w.bits) and w.down.has(&.{ d.experts, d.k }, d.n, w.bits) and
         w.latent.has(&.{d.k}, hidden, 8) and w.shared.has(&.{2 * d.n}, hidden, 8) and w.close.has(&.{hidden}, d.k + d.n, 8);
     if (!fits) return .formats;
-    if (d.r > 128 and d.r <= decode_rows and d.experts > 729) return .formats; // The plan of 192 rows takes 12,352 + 28 bytes an expert of 32 KB.
+    if (d.r <= decode_rows and !planFits(d.r, d.experts)) return .formats;
     if (w.blocks) |b| if (w.bits != 4 or !b.gate_up.has(&.{ d.experts, 2, d.n }, d.k, 4) or !b.down.has(&.{ d.experts, d.k }, d.n, 4)) return .formats;
     return if (l.ready(s)) null else .no_matrix_unit;
 }
@@ -127,7 +149,7 @@ var plan_kernel: l.Kernel = .{
 
 pub fn plan(g: *Graph, ids: Array, rows: c_int, experts: c_int) !Array {
     const out = try l.launch(g, &plan_kernel, &.{ids}, .{ .grid = .{ plan_threads, 1, 1 }, .group = plan_threads }, &.{
-        .{ "E", experts }, .{ "TOPK", topk }, .{ "SPAN", span }, .{ "TPG", plan_threads }, .{ "ROWS", if (rows > 128) decode_rows else 128 },
+        .{ "E", experts }, .{ "TOPK", topk }, .{ "SPAN", span }, .{ "TPG", plan_threads }, .{ "ROWS", planRows(rows) },
     }, 1, .{.{ &.{2 + 2 * rows * topk}, .uint32 }});
     return out[0];
 }
@@ -218,7 +240,7 @@ fn sorted(g: *Graph, w: *const Weights, d: Shape, x: Array, ids: Array) !?Parts 
 }
 
 fn partsOfRows(g: *Graph, w: *const Weights, d: Shape, x: Array, ids: Array, apart: bool) !?Parts {
-    if (d.r > decode_rows) return sorted(g, w, d, x, ids);
+    if (d.r > decode_rows and (d.r > planned or !planFits(d.r, d.experts))) return sorted(g, w, d, x, ids);
     if (d.r <= @as(c_int, if (apart) vector_requests else vector_rows)) if (try vectors(g, w, x, ids)) |parts| return .{ .parts = parts };
     return .{ .parts = try passes(g, &expert_kernel, w, x, ids, try plan(g, ids, d.r, d.experts)) };
 }
