@@ -41,7 +41,8 @@ rank's Engram tables are missing or cut for the other rank.
 
 ## Install
 
-Build the plugin with the kit of the server that will load it.
+Build it with the kit of the server commit in `MLX_SERVE_REF`, and load it only there. Under the same interface version other servers can number the
+plugin's abilities in another order: they load the library without an error and misread it.
 
 ```sh
 # From this repository's root. host is an mlx-serve checkout with MLX staged.
@@ -93,7 +94,13 @@ its own codes, and the pack's weights, which score the picks again.
 
 Rank zero reads the vision tower from the pack for each image and frees it afterwards.
 
-## Changes since 0.5.1
+## Changes since 0.6.0
+
+- A request that decoded beside too many others, or beside one that cannot draft, drafts again once they have left. 0.6.0 freed what its
+  drafter reads, so the request stayed without drafts to its end. This also needs the server's half, which the commit in `MLX_SERVE_REF` has.
+- `NOTICE` names oMLX and MLX for the sorted experts' matrix product, and the text of the Apache License 2.0 is in this folder.
+
+## Changes from 0.5.1 to 0.6.0
 
 Against 0.5.1 without any setting, each of these can change the tokens of a reply:
 

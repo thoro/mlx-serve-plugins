@@ -2,8 +2,8 @@
   "name": "dsv41_tp",
   "title": "DeepSeek-V4.1 - two-Mac tensor pair",
   "kind": "model",
-  "version": "0.6.0",
-  "summary": "DeepSeek-V4.1 split across two Macs by tensor: half of every attention head, expert and Engram table on each, served through --dist tensor. Text and images, up to 32 requests in one step, drafts for up to 32 requests in one round with the pack's DSpark stages, and a prompt cache in memory. New in 0.6.0, and both can change tokens against 0.5.1's default: a dense vocabulary head is always converted to 8 bit, and a longer prompt continues from a shorter saved one. Claims only a pack that carries mlx-serve-dsv41_tp.json; a load of such a pack on anything but a two-Mac tensor pair is refused by name.",
+  "version": "0.6.1",
+  "summary": "DeepSeek-V4.1 split across two Macs by tensor: half of every attention head, expert and Engram table on each, served through --dist tensor. Text and images, up to 32 requests in one step, drafts for up to 32 requests in one round with the pack's DSpark stages, and a prompt cache in memory. New in 0.6.1: a request drafts again after steps it shared without drafts. Claims only a pack that carries mlx-serve-dsv41_tp.json; a load of such a pack on anything but a two-Mac tensor pair is refused by name.",
   "models": [
     "DeepSeek-V4.1 MLX packs the server's deepseek_v41 serves (resident experts), with an empty mlx-serve-dsv41_tp.json beside config.json on both Macs"
   ],

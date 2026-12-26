@@ -32,3 +32,11 @@ continue to apply to those portions.
 
 See NOTICE for the list and the required attributions, and LICENSE-APACHE-2.0
 for the text of the Apache License, Version 2.0.
+
+-------------------------------------------------------------------------------
+
+The files src/kernels/moe/gather_qmm_nax*.metal and src/gather_qmm_nax.zig, through mlx-serve, come from
+- oMLX (https://github.com/jundot/omlx), omlx/patches/m5_gather_qmm_nax.py at d6b2b92, Apache License 2.0,
+  Copyright oMLX contributors, trimmed here;
+- which adapts MLX's steel kernels (https://github.com/ml-explore/mlx), MIT License, Copyright (c) 2025 Apple Inc.
+The text of the Apache License 2.0 is in LICENSE-APACHE-2.0 beside this file.
