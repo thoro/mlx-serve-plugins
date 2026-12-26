@@ -1,5 +1,6 @@
 //! A wide round's output projections with the MXFP8 codes fed straight to the matrix unit, where MLX's
-//! product unpacks every weight first. Only the order of the sums differs. The same loop over bf16 weights serves the router.
+//! product unpacks every weight first. Only the order of the sums differs. The same loop over bf16 weights
+//! serves the router and the query projections.
 
 const std = @import("std");
 const mlx = @import("mlx_serve").mlx;
@@ -19,6 +20,8 @@ const SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_wide_proj.metal");
 
 /// The rows from which the router takes the matrix units: the fewest it was timed at.
 pub const least_router = 192;
+/// The same for the query projections.
+pub const least_query = 192;
 
 /// `text` with every pair of `swaps` replaced.
 fn swapped(comptime text: [:0]const u8, comptime swaps: []const [2][]const u8) [:0]const u8 {
@@ -70,6 +73,14 @@ pub const Kernel = struct {
     /// The router's f32 logits of the bf16 rows `x` over the bf16 weight `w`, or null where the launch does not serve them.
     pub fn router(self: Kernel, sc: *dsv41.Scope, w: A, x: A) !?A {
         return self.product(sc, w, x, least_router, 4, .float32);
+    }
+
+    /// `l` over the bf16 rows `x` by the copy of its weight a load keeps, or null without one or where the launch does not serve them.
+    pub fn kept(self: Kernel, sc: *dsv41.Scope, l: *const dsv41.Lin, x: A) !?A {
+        if (l.kept.ctx == null) return null;
+        const s = mlx.getShape(x);
+        if (s.len != 2) return null;
+        return self.product(sc, l.kept, x, least_query, splitOf(@intCast(s[1]), @intCast(s[0])), .bfloat16);
     }
 
     /// `x` `[rows, k]` by `w` `[n, k]`, both bf16, K in `split` parts.
@@ -169,6 +180,10 @@ test "wide proj: declines what it does not serve" {
     var other = l;
     other.qp.bits = 4;
     try testing.expectEqual(null, try none.apply(&sc, &other, try sc.ones(&.{ 64, 128 }, .bfloat16)));
+    try testing.expectEqual(null, try none.kept(&sc, &l, try sc.ones(&.{ 256, 128 }, .bfloat16)));
+    var copied = l;
+    copied.kept = try sc.ones(&.{ 32, 128 }, .bfloat16);
+    try testing.expectEqual(null, try none.kept(&sc, &copied, try sc.ones(&.{ least_query - 1, 128 }, .bfloat16)));
     const gate = try sc.ones(&.{ 384, 512 }, .bfloat16);
     for ([_][]const c_int{ &.{ least_router - 1, 512 }, &.{ most + 1, 512 }, &.{ 256, 1024 } }) |shape| try testing.expectEqual(null, try none.router(&sc, gate, try sc.ones(shape, .bfloat16)));
     try testing.expectEqual(null, try none.router(&sc, gate, try sc.ones(&.{ 256, 512 }, .float32)));
@@ -210,6 +225,28 @@ fn check(gpa: std.mem.Allocator, k: Kernel, p: Case) !void {
 
 /// Rows of the bf16 loop's tests: whole and partly filled tiles, up to a round's limit.
 const dense_rows = [_]usize{ 192, 193, 207, 209, 256, 320, 383, 384 };
+
+test "wide proj: a kept bf16 weight matches MLX's product over its codes to rounding" {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !@import("mlx_serve").mlx_device.naxAvailable()) return error.SkipZigTest;
+    const k = try Kernel.build();
+    defer k.deinit();
+    // The latent and window projection, and the query heads.
+    for ([_]Case{ .{ .n = 1792, .k = 5120 }, .{ .n = 512, .k = 1280 } }) |p| {
+        var sc = dsv41.Scope.init(testing.allocator, mlx.gpuStream());
+        defer sc.deinit();
+        var l = try weights(&sc, 1, p.n, p.k);
+        l.kept = try l.dense(&sc, .bfloat16);
+        for (dense_rows) |rows| {
+            const x = try inputs(&sc, 1, rows, p.k);
+            const want = try product(&sc, &l, x);
+            const got = try k.kept(&sc, &l, x) orelse return error.KeptDeclined;
+            try testing.expectEqualSlices(c_int, mlx.getShape(want), mlx.getShape(got));
+            const e = try nax.compare(&sc, want, got, rows, p.n);
+            try testing.expect(e.control > 0.5);
+            try testing.expect(e.worst < 0.01);
+        }
+    }
+}
 
 test "wide proj: the router's logits match an f32 product to rounding" {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !@import("mlx_serve").mlx_device.naxAvailable()) return error.SkipZigTest;

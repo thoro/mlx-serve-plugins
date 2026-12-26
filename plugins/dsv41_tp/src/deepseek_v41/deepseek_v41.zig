@@ -1683,15 +1683,17 @@ fn evalWeights(m: *Dsv41Model) !void {
 }
 
 /// A tensor pair's encoder layers' linears a wide prompt layer runs dense (`Lin.dense`) held dequantized from the load
-/// on, so a chunk does not dequantize them again. `denseKeepBytes` bills them.
+/// on, so a chunk does not dequantize them again; of the layers behind them only the query projections, for the wide rounds
+/// (`roundRows`), where this Mac runs their kernel. `denseKeepBytes` bills them all.
 fn keepDense(m: *Dsv41Model) !void {
     const enc = @min(m.ced_split orelse return, m.n_layers);
     // `Lin.denseAt` never takes f32 activations.
     if (m.act == .float32) return;
     var bytes: u64 = 0;
-    for (m.layers[0..enc]) |*ly| {
+    const last = if (dkern.int8_head.available()) m.n_layers else enc;
+    for (m.layers[0..last], 0..) |*ly, li| {
         const lins = [_]?*Lin{ if (ly.q_kv) |*l| l else null, &ly.wq_b, &ly.wo_a, &ly.wo_b, if (ly.shared_gu) |*l| l else null, &ly.shared[2] };
-        for (lins) |slot| {
+        for (lins[0..if (li < enc) lins.len else 2]) |slot| {
             const l = slot orelse continue;
             // A layer another Mac holds has no weights; a dense weight has nothing to dequantize.
             if (l.s.ctx == null) continue;
@@ -1703,11 +1705,12 @@ fn keepDense(m: *Dsv41Model) !void {
         }
         try wireLoaded(m);
     }
-    log.info("deepseek_v41: {d} encoder layers' dense weights kept, {d} MiB\n", .{ enc, bytes >> 20 });
+    log.info("deepseek_v41: {d} encoder layers' dense weights kept, and the query projections of {d} more, {d} MiB\n", .{ enc, last - enc, bytes >> 20 });
 }
 
 /// What `keepDense` holds of a pack at `c`'s widths, every weight of it quantized: 16 bits a weight of the encoder
-/// layers' `q_kv`, `wq_b`, `wo_a`, `wo_b` and shared expert. A tensor rank holds its slice of all but `q_kv`.
+/// layers' `q_kv`, `wq_b`, `wo_a`, `wo_b` and shared expert, and of the other layers' `q_kv` and `wq_b`. A tensor rank
+/// holds its slice of all but `q_kv`.
 pub fn denseKeepBytes(c: *const Config) u64 {
     const enc: u64 = cedSplit(c) orelse return 0;
     const d: u64 = c.hidden_size;
@@ -1716,7 +1719,7 @@ pub fn denseKeepBytes(c: *const Config) u64 {
     const wq_b = heads * c.dsv4_q_lora_rank;
     const wo = heads * c.dsv4_o_lora_rank + d * c.dsv4_o_groups * c.dsv4_o_lora_rank;
     const shared_expert = 3 * @as(u64, c.moe_intermediate_size) * d;
-    return enc * (q_kv + wq_b + wo + shared_expert) * 2;
+    return (c.num_hidden_layers * (q_kv + wq_b) + enc * (wo + shared_expert)) * 2;
 }
 
 /// Wires what has loaded so far: the residency policy takes the new buffers into the set (the scheduler applies
@@ -3745,6 +3748,16 @@ pub fn qkvProjWith(sc: *Scope, m: *Dsv41Model, ly: *const Layer, periods: A, x: 
 pub fn qkvRows(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !Proj {
     const latent = try qkvLatent(sc, m, ly, x);
     return .{ .q = try queryHeads(sc, m, ly, latent.qr), .kv = latent.kv, .qr = latent.qr };
+}
+
+/// `qkvRows` of a grouped round: a wide one's products run on the bf16 weights the load keeps (`keepDense`), which round
+/// otherwise. Prompts and lone requests never come here.
+fn roundRows(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !Proj {
+    const k = m.batch.wide_proj orelse return qkvRows(sc, m, ly, x);
+    const f = if (ly.q_kv) |*l| l else return qkvRows(sc, m, ly, x);
+    const latent = try latentOf(sc, m, ly, try k.kept(sc, f, x) orelse return qkvRows(sc, m, ly, x));
+    const q = if (try k.kept(sc, &ly.wq_b, latent.qr)) |y| try sc.reshape(y, &.{ ci(dim(y, 0)), -1, ci(m.cfg.head_dim) }) else try queryHeads(sc, m, ly, latent.qr);
+    return .{ .q = q, .kv = latent.kv, .qr = latent.qr };
 }
 
 fn queryHeads(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, qr: A) !A {
@@ -6791,7 +6804,7 @@ fn RegionBody(comptime kind: Region) type {
                 },
                 // Independent requests need their own positions after the shared projections.
                 .q_rows => {
-                    const pj = try qkvRows(&sc, m, ly, a[0]);
+                    const pj = try roundRows(&sc, m, ly, a[0]);
                     res.* = mlx.mlx_vector_array_new_data(&.{ pj.q, pj.kv, pj.qr }, 3);
                 },
                 // the inverse-roped attention heads -> the attention's output
