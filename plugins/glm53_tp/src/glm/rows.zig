@@ -146,10 +146,11 @@ fn splitGates(g: *Graph, out: Array, rows: c_int) ![3]Array {
 }
 
 /// Every head's rows `x` `[S, h, K]` times that head's own weight `w` `[h, N, K]`: `[S, h, N]`.
-pub fn heads(g: *Graph, x: Array, w: Array) !Array {
+pub fn heads(g: *Graph, x: Array, w: Array) anyerror!Array {
     const ws = mlx.getShape(w);
     const h, const n, const k = ws[0..3].*;
     const rows = mlx.getShape(x)[0];
+    if (rows > max_rows) return g.concat(&.{ try heads(g, try g.sliceAxis(x, 0, 0, max_rows), w), try heads(g, try g.sliceAxis(x, 0, max_rows, rows), w) }, 0);
     const fits = h == 32 and ((k == 256 and n == 512) or (k == 512 and n == 256));
     if (rows > 1 and fits and mlx.streamIsGpu(g.s) and mlx.mlx_array_dtype(x) == .bfloat16 and mlx.mlx_array_dtype(w) == .bfloat16) {
         const kernel = try block.kernel(&heads_kernel, "glm53tp_join_heads", inputs, "out", heads_source, "");

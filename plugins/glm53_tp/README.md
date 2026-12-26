@@ -23,22 +23,30 @@ experts, layer capture. There are no settings.
 ## What it does
 
 - **Prompts.** A prompt goes in passes of up to 8,192 rows, fewer with `--prefill-chunk` or where memory is short. A pass
-  of 34 rows or more goes through every sublayer as two spans, so one span's kernels run while the other's sum is on
-  the wire. The sums of a call with more than one row travel in BF16. Only a pass's last row gets logits.
+  of 2,048 rows or more goes through every sublayer as two spans, so one span's kernels run while the other's sum is on
+  the wire. A shorter one goes whole: two spans would read nearly every expert twice. The last pass takes a prompt's
+  end along and files the state the next turn starts from on its way. The sums of a call with more than one row travel in BF16. Only a pass's last row gets logits.
 - **Drafts.** Both ranks load the pack's draft layer (the one past the trunk). A round guesses up to three tokens with
   it, or takes the copy of the context the host found, up to 15 tokens, and reads them behind the committed token as
-  one block. Every row of a block gets the bits it has alone, so a greedy reply is the one plain decode gives. A greedy
-  request alone reads as many guesses as are worth their rows: by how far each leads the next likeliest token, what such
+  one block. For a request alone, every row of the block gets the bits plain decode gives it, and so does its greedy
+  reply. It reads as many guesses as are worth their rows: by how far each leads the next likeliest token, what such
   leads were worth in its rounds before, and what a round of each width costs on these Macs, timed at load. After a
   greedy round the first guess of the next one is made while the host settles this one. A sampled request gets the
   block's logits and the law its guesses were drawn from, and the host accepts.
 - **Prompt cache.** A rank's state lives in the host's caches: a latent and an index row a token in the sparse
   attention layers, a recurrent state in the others. The host keeps both on each rank and restores them on the next
   turn. The draft layer's rows and the trunk's last output live there too, so a restored prompt drafts at once.
-- **Several requests.** A token for each of up to 16 requests runs as the rows of one forward, with the launches and
-  the sums of a drafted block. The attention and the recurrent state stay each request's own, and a request gets the
-  bits it has alone. Up to three requests draft together: the draft layer guesses for all of them at once, and blocks of
-  one length share a forward. More requests decode a token each.
+- **Several requests.** A token for each of up to 16 requests runs as the rows of one forward, with the launches and the
+  sums of a drafted block. The attention and the recurrent state stay each request's own, and a request gets the bits it
+  has alone. Up to 16 requests draft together: the draft layer guesses for all of them at once, and their blocks, each
+  of its own length, run as one forward of up to 64 rows. Guesses and copies compete for the rows: the plugin adds those
+  likeliest to stay, by what each request's rounds have kept, while they give more tokens a millisecond. Four requests
+  or more draft only where that beats their plain round by 15 %, and otherwise try one guess each every 31 rounds. A
+  round of up to 16 rows keeps every request's bits, and up to three requests never get a wider one. A wider round runs
+  on a prompt's kernels and sums, which round differently: where two tokens are nearly equal, a reply can take the other
+  one and go on from there. On 16 texts of 32 rows each, 13 of the 512 rows (2.5 %) had another first choice in such a
+  round than alone, and 10 when they were read as a prompt. Over a whole reply that adds up: of 16 greedy replies of 300
+  tokens, given at once, 12 code edits and no prose stayed the reply given alone.
 
 ## What it needs
 
@@ -94,6 +102,7 @@ Install on both Macs, set `"enabled": true` for `glm53_tp` in `~/.mlx-serve/plug
 | `src/trunk.zig` | Those weights bound into the kit's KDA-hybrid trunk (copied, trimmed). The kit's own loader can also stream experts, which a plugin cannot link in its tests |
 | `src/rank.zig` | A rank's half of each sublayer, and the sums that join the halves |
 | `src/drafts.zig` | A draft round: guess, read, keep, rewind |
+| `src/budget.zig` | The rows of a group's round: which drafts it reads, and how many |
 | `src/glm/` | The layer loop, hyper-connections, sparse attention, KDA layers, routing and draft layer of our `glm5_next` (copied, trimmed), with their kernels and contracts |
 | `src/fp8/` | The FP8 kernels with their host reference and kernel contract (copied), and the two-rank split held to it |
 | `src/fixture.zig`, `src/pair_test.zig` | A tiny FP8 pack, and both ranks over it in one process against the whole model |

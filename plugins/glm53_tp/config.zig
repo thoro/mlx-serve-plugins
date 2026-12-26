@@ -158,6 +158,8 @@ fn facts(c: *const Config, p: *abi.Parsed) void {
         .moe = c.num_experts > 0,
         .prefix_cache = true,
         .prompt_last_row = true,
+        // The rows behind the state the host keeps would read most experts a second time on their own.
+        .folds_prompt_tail = true,
         .tensor_drafts = drafts(c),
     };
     if (drafts(c)) p.spec = .{ .native_stages = 1, .native_block = 1 + max_drafts };
@@ -205,7 +207,7 @@ test "glm53_tp: the shell names glm5_next_tp, one slot at a time, with a prefix 
     try testing.expect(parseJson(fixture.config_json, &p).isOk());
     defer freeParsed(&p);
     try testing.expectEqualStrings(model_type, p.shell.model_type.slice());
-    try testing.expect(p.caps.batches_decode and p.caps.tensor_batched and p.caps.prefix_cache and !p.caps.images and !p.caps.verify_truncates);
+    try testing.expect(p.caps.batches_decode and p.caps.tensor_batched and p.caps.prefix_cache and p.caps.folds_prompt_tail and !p.caps.images and !p.caps.verify_truncates);
     try testing.expectEqual(16, p.cache.ssm_state.entries);
     try testing.expect(p.caps.tensor_drafts and p.spec.native_block == 4);
     try testing.expectEqualSlices(u32, &.{1}, p.shell.eos[0..p.shell.eos_count]);
