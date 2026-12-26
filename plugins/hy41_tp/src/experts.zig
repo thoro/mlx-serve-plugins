@@ -46,20 +46,25 @@ pub const Experts = struct {
     shared: Matrix,
     /// From the experts' latent sum and the shared expert's inner numbers beside it to the stream.
     close: Matrix,
+    /// `gate_up` and `down` once more, where the load has room for them.
+    blocks: ?fast.experts.Blocks,
 
     pub fn read(r: *const Reader, i: usize) !Experts {
         const at = "model.layers.{d}.mlp.";
         const n: c_int = @intCast(r.cfg.n_routed_experts);
         const k: c_int = @intCast(r.cfg.routed_expert_hidden_size);
         const inner: c_int = @intCast(r.cfg.moe_intermediate_size / r.tp.world_size);
+        const gate_up = try (try r.matrices(at ++ "experts.gate_up_proj", at ++ "experts.gate_up_proj", .{i})).as(r.g, &.{ n, 2, inner });
+        const down = try (try r.matrices(at ++ "experts.down_proj", at ++ "experts.down_proj", .{i})).as(r.g, &.{ n, k });
         return .{
             .router = try r.get(at ++ "gate.weight", .{i}),
             .bias = try r.get(at ++ "gate.e_score_correction_bias", .{i}),
             .latent = try r.matrix(at ++ "routed_expert_down_proj", .{i}),
-            .gate_up = try (try r.matrices(at ++ "experts.gate_up_proj", at ++ "experts.gate_up_proj", .{i})).as(r.g, &.{ n, 2, inner }),
-            .down = try (try r.matrices(at ++ "experts.down_proj", at ++ "experts.down_proj", .{i})).as(r.g, &.{ n, k }),
+            .gate_up = gate_up,
+            .down = down,
             .shared = try r.joined(at ++ "shared_experts.gate_proj", at ++ "shared_experts.up_proj", .{i}, 0),
             .close = try r.joined(at ++ "routed_expert_up_proj", at ++ "shared_experts.down_proj", .{i}, 1),
+            .blocks = if (r.blocks) .{ .gate_up = try r.blocked(gate_up), .down = try r.blocked(down) } else null,
         };
     }
 
@@ -72,7 +77,7 @@ pub const Experts = struct {
 /// `apart`: each row of `x` is another request's.
 pub fn experts(g: *Graph, cfg: *const Config, m: *const Experts, x: A, apart: bool) !A {
     const to = try route(g, cfg, m, x);
-    const w: fast.experts.Weights = .{ .latent = m.latent.codes(), .shared = m.shared.codes(), .close = m.close.codes(), .gate_up = m.gate_up.codes(), .down = m.down.codes(), .bits = m.gate_up.bits, .limit = cfg.swiglu_limit };
+    const w: fast.experts.Weights = .{ .latent = m.latent.codes(), .shared = m.shared.codes(), .close = m.close.codes(), .gate_up = m.gate_up.codes(), .down = m.down.codes(), .bits = m.gate_up.bits, .limit = cfg.swiglu_limit, .blocks = m.blocks };
     if (try fast.experts.half(g, &w, x, to.ids, to.weights, apart)) |y| return y;
     declined.note(.experts, fast.experts.refusal(g.s, &w, x, to.ids, to.weights));
     const rows = shape(x)[0];

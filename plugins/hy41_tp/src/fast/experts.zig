@@ -43,7 +43,29 @@ pub const Weights = struct {
     bits: c_int,
     /// `swiglu_limit`: the experts' gate is held below it, their up within it.
     limit: f32,
+    /// The two banks once more, for `expert_kernel`.
+    blocks: ?Blocks = null,
 };
+
+/// `gate_up` and `down` at 4 bits as `inBlocks` lays them out, in the same shapes. The matrix unit takes a tile of 32 rows, 64 inputs a step: in
+/// rows that is 32 pieces of 32 bytes, 384 or 768 apart, here one run. On an M5 Ultra both products took 12 to 15 % less time at 16 to 128 rows, 10 % at 8.
+pub const Blocks = struct { gate_up: l.Packed, down: l.Packed };
+
+/// The rows of a tile, and so of a block.
+pub const block_rows = 32;
+
+/// `p` `[.., n, k]` at 4 bits, the rows of all its matrices taken together in blocks of 32 rows and 64 inputs: the codes row after row, 32 bytes
+/// each; of the scales and the biases, the 32 of a block. Every word is there once, so it is the same matrix in another order. `n` is a multiple of 32.
+pub fn inBlocks(g: *Graph, p: l.Packed) !l.Packed {
+    return .{ .w = try blocked(g, p.w, 8), .scales = try blocked(g, p.scales, 1), .biases = try blocked(g, p.biases, 1) };
+}
+
+/// `each`: the numbers of `x` for a row's 64 inputs.
+fn blocked(g: *Graph, x: Array, each: c_int) !Array {
+    const sh = kit.mlx_ops.shape(x);
+    const seen = try g.reshape(x, &.{ -1, block_rows, @divExact(sh[sh.len - 1], each), each });
+    return g.reshape(try g.transpose(seen, &.{ 0, 2, 1, 3 }), sh);
+}
 
 pub const Refusal = enum { no_gpu, no_matrix_unit, rows, bits, formats };
 
@@ -75,6 +97,8 @@ pub fn refusal(s: kit.mlx_ops.Stream, w: *const Weights, h: Array, ids: Array, w
         w.gate_up.has(&.{ d.experts, 2, d.n }, d.k, w.bits) and w.down.has(&.{ d.experts, d.k }, d.n, w.bits) and
         w.latent.has(&.{d.k}, hidden, 8) and w.shared.has(&.{2 * d.n}, hidden, 8) and w.close.has(&.{hidden}, d.k + d.n, 8);
     if (!fits) return .formats;
+    if (d.r > 128 and d.r <= decode_rows and d.experts > 729) return .formats; // The plan of 192 rows takes 12,352 + 28 bytes an expert of 32 KB.
+    if (w.blocks) |b| if (w.bits != 4 or !b.gate_up.has(&.{ d.experts, 2, d.n }, d.k, 4) or !b.down.has(&.{ d.experts, d.k }, d.n, 4)) return .formats;
     return if (l.ready(s)) null else .no_matrix_unit;
 }
 
@@ -128,14 +152,15 @@ pub fn itemsOf(d: Shape, outputs: c_int) c_int {
     return @min(slots, d.experts + @divTrunc(slots, span)) * @divExact(outputs, 32);
 }
 
-const Product = struct { x: Array, w: l.Packed, inputs: c_int, outputs: c_int, gated: bool };
+const Product = struct { x: Array, w: l.Packed, inputs: c_int, outputs: c_int, gated: bool, blocked: bool };
 
 fn product(g: *Graph, kernel: *l.Kernel, w: *const Weights, d: Shape, p: Product, ids: Array, lim: Array, by: Array) !Array {
     // The trial form has a simdgroup an item.
     const parts = if (kernel == &expert_kernel) partsOf(p.inputs) else 1;
     const args = [_]Array{ p.x, p.w.w, p.w.scales, p.w.biases, ids, lim, by };
     const out = try l.launch(g, kernel, &args, .{ .grid = .{ itemsOf(d, p.outputs) * parts * 32, 1, 1 }, .group = parts * 32 }, &.{
-        .{ "BITS", w.bits }, .{ "K", p.inputs }, .{ "N", p.outputs }, .{ "TOPK", topk }, .{ "GATED", @intFromBool(p.gated) }, .{ "PARTS", parts },
+        .{ "BITS", w.bits },                     .{ "K", p.inputs }, .{ "N", p.outputs }, .{ "TOPK", topk }, .{ "GATED", @intFromBool(p.gated) }, .{ "PARTS", parts },
+        .{ "BLOCKED", @intFromBool(p.blocked) },
     }, 1, .{.{ &.{ d.r * topk, p.outputs }, .bfloat16 }});
     return out[0];
 }
@@ -151,8 +176,10 @@ var sum_kernel: l.Kernel = .{
 pub fn passes(g: *Graph, kernel: *l.Kernel, w: *const Weights, x: Array, ids: Array, by: Array) !Array {
     const d = shapeOf(w, x).?;
     const lim = try g.fromSlice(f32, &.{w.limit}, &.{1});
-    const act = try product(g, kernel, w, d, .{ .x = x, .w = w.gate_up, .inputs = d.k, .outputs = d.n, .gated = true }, ids, lim, by);
-    return product(g, kernel, w, d, .{ .x = act, .w = w.down, .inputs = d.n, .outputs = d.k, .gated = false }, ids, lim, by);
+    const blocks = kernel == &expert_kernel and w.blocks != null;
+    const bank: Blocks = if (blocks) w.blocks.? else .{ .gate_up = w.gate_up, .down = w.down };
+    const act = try product(g, kernel, w, d, .{ .x = x, .w = bank.gate_up, .inputs = d.k, .outputs = d.n, .gated = true, .blocked = blocks }, ids, lim, by);
+    return product(g, kernel, w, d, .{ .x = act, .w = bank.down, .inputs = d.n, .outputs = d.k, .gated = false, .blocked = blocks }, ids, lim, by);
 }
 
 /// What `passes` gives, by the kit's vector kernels: at most 8 rows. Null where they do not serve a call.

@@ -15,7 +15,7 @@ const decode_rows = @import("src/fast/experts.zig").decode_rows;
 pub const config = @import("config.zig");
 
 /// Shown at install and in Settings.
-pub const version = "0.2.0";
+pub const version = "0.3.0";
 
 pub const plugin = kit.sdk.Plugin{
     .name = "hy41_tp",
@@ -136,18 +136,24 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
     var pack = try kit.weights.load.loadWeightsOpt(std.Io.Threaded.global_single_threaded.io(), gpa, ctx.model_dir.slice(), .{ .shard_experts = true, .nocache = true });
     defer pack.deinit();
     const a = m.arena.allocator();
-    const r: weights.Reader = .{ .g = &m.weights, .src = &pack, .cfg = c, .tp = m.base.tp };
+    const held = try bill.held(std.Io.Threaded.global_single_threaded.io(), gpa, ctx.model_dir.slice(), ctx.parsed, if (m.base.tp.active()) m.base.tp.rank else null);
+    const blocks = bill.blocksHere(ctx.parsed, &held);
+    const r: weights.Reader = .{ .g = &m.weights, .src = &pack, .cfg = c, .tp = m.base.tp, .blocks = blocks == .on };
     m.base.weights = try trunk.load(a, &r, config.silent(ctx.parsed));
     if (config.drafter(ctx.parsed)) |f| try m.draftWith(try .read(a, &r, f));
+    bill.copied.store(if (blocks == .on) held.experts else 0, .monotonic);
+    launch.warms = !bill.leftOut("warm");
     // The wholes that halves were cut from stay in MLX's pool otherwise, at sizes no forward asks for.
     try mlx.check(mlx.mlx_clear_cache());
     kit.log.info("hy41_tp: kernels {s}; drafter {s}\n", .{ if (launch.ready(s)) "on" else "off, no GPU with a matrix unit", config.draftState(ctx.parsed) });
+    kit.log.info("hy41_tp: experts a second time in blocks: {t}, {d} MB\n", .{ blocks, if (blocks == .on) held.experts >> 20 else 0 });
     return m;
 }
 
 fn unload(mp: *anyopaque) callconv(.c) void {
     const m: *Model = @ptrCast(@alignCast(mp));
     m.split.follow(false);
+    bill.copied.store(0, .monotonic);
     if (m.rounds) |*r| r.deinit();
     // The kit's products keep each matrix's scales alive, and a copy of them.
     kit.blocks.qmm.lane_qmm.release(@intFromPtr(m));

@@ -7,6 +7,7 @@ two Macs (`--dist tensor`). Text only. The release's own drafter, DFly2.1, is on
 
 | This plugin | Server |
 |---|---|
+| `hy41_tp` 0.3.0 | [`mac-20261226`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261226), commit `59d543af5` |
 | `hy41_tp` 0.2.0, in [`pair-20261226`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261226) | [`mac-20261226`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261226), commit `59d543af5` |
 | `hy41_tp-0.1.0` | [`mac-20261225`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261225), commit `d264eceb8` |
 
@@ -16,8 +17,12 @@ two Macs (`--dist tensor`). Text only. The release's own drafter, DFly2.1, is on
 ## What it needs
 
 - Two Macs joined over Thunderbolt 5 with RDMA, which needs macOS 26.2 or later. It ran on two M5 Ultra with 256 GB each. No other Mac was tried.
-- Memory: a rank holds 80.8 GB of weights. The peak on each Mac was 87 GB with a prompt of 131,000 tokens and 129.5 GB with one of 1,040,000
-  tokens (an earlier build). Three hours of serving with a context of 1,048,576, 32 requests at once and a prompt cache of 32 GB peaked at 126.8 GB.
+- Memory: a rank holds 80 GB of weights. Where every expert is stored with 4 bits it holds the experts a second time, laid out for the matrix unit:
+  41.8 GB more, 121.7 GB together. It does so only where two contexts of 1,048,576 tokens and 20 GB of kept prompts still fit; the load says which in one line.
+- Peak with the second copy (0.3.0), context 1,048,576: two conversations of 998,368 tokens each, answered at the same time, took 190.6 GB on the first Mac
+  and 173.6 GB on the second. The least free memory was 26 % and 22 %, nothing was swapped out and no request was refused.
+- Peak without it (builds before 0.3.0): 87 GB with a prompt of 131,000 tokens, 129.5 GB with one of 1,040,000 tokens. Three hours of serving with a context
+  of 1,048,576, 32 requests at once and a prompt cache of 32 GB peaked at 126.8 GB.
 - Disk: the release is 441 GB, both packs together are 162 GB. Each Mac needs only its own pack, 81 GB.
 
 ## Make the two packs
@@ -80,7 +85,39 @@ curl http://127.0.0.1:11234/v1/chat/completions -H 'Content-Type: application/js
 
 Both logs say `hy41_tp: kernels on; drafter on`. `--no-mtp` on the first Mac turns the drafter off.
 
-## Changes since 0.1.0
+## Changes since 0.2.0
+
+- 4-bit experts are held a second time in the order in which the matrix unit reads them, where the memory allows it (above).
+- The kernels for 8-bit matrices are compiled at load. Before, the first rounds of several users waited for them.
+
+Tokens a second of all requests together, two M5 Ultra with 256 GB each, context 262,144, one load each on 26 December:
+
+| | First to last token, 0.2.0 | 0.3.0 | While all run, 0.2.0 | 0.3.0 |
+|---|---|---|---|---|
+| Write a piece of code again, 1 request | 297.1 | 311.2 | 297.1 | 311.2 |
+| the same, 4 at once | 480.7 | 500.2 | 723.1 | 769.7 |
+| the same, 16 at once | 652.6 | 694.9 | 1,503.9 | 1,699.4 |
+| Prose, 1 request | 76.4 | 79.6 | 76.4 | 79.6 |
+| the same, 4 at once | 215.0 | 216.7 | 223.4 | 224.4 |
+| the same, 16 at once | 432.1 | 458.0 | 467.9 | 496.8 |
+| Prose without drafts, 1 request | 76.4 | 76.4 | 76.4 | 76.4 |
+| the same, 4 at once | 215.9 | 216.0 | 222.0 | 222.2 |
+| the same, 16 at once | 429.1 | 454.7 | 463.6 | 489.8 |
+
+- One prose request with drafts kept 1.65 tokens a round, 1.53 with 0.2.0, so the two did different work.
+- Greedy replies can differ from those of 0.2.0: 27 of 32 code replies were the same with 16 at once, none of the prose with drafts.
+- Four prompts of 7,402 to 7,951 tokens had their first token after 1,437 to 1,547 ms, 1,442 to 1,556 with 0.2.0: no difference.
+- The peak in this run was 129.5 GB on one Mac and 129.2 GB on the other, 87.8 and 87.5 GB with 0.2.0.
+
+One conversation that grew to 998,368 tokens, context 1,048,576, with 0.3.0:
+
+| Tokens in the conversation | New tokens read | Tokens a second |
+|---|---|---|
+| 498,740 | 498,740 | 3,677 |
+| 748,502 | 249,763 | 2,081 |
+| 998,368 | 249,867 | 1,567 |
+
+## Changes in 0.2.0
 
 - A new prompt is read faster: its passes go through in two halves, so that one half computes while the other's sums cross the link.
 - A draft round of many requests reads up to 192 tokens, 128 before.

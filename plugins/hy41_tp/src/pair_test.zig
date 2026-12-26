@@ -6,6 +6,7 @@ const reference = @import("reference_test.zig");
 const fixture = @import("fixture.zig");
 const plugin = @import("../plugin.zig");
 const table = plugin.table;
+const bill = @import("bill.zig");
 const config = @import("../config.zig");
 const trunk = @import("trunk.zig");
 
@@ -337,7 +338,14 @@ test "hy41_tp: packs cut for the two ranks give what the whole pack does, and a 
 
 test "hy41_tp: a rank is billed what its load holds, every number once, from the whole pack and from its own" {
     var p: Pair = .{};
-    for ([_]?[2]u32{ null, .{ 0, 1 } }) |parts| {
+    const machine = kit.system.memoryOverrides();
+    const was = machine.*;
+    defer machine.* = was;
+    defer bill.matrix_unit = null;
+    bill.matrix_unit = true;
+    // With room for the experts' second copy, and without.
+    for ([_]?[2]u32{ null, .{ 0, 1 }, null, .{ 0, 1 } }, [_]bool{ true, true, false, false }) |parts, room| {
+        machine.device_working_set = if (room) 1 << 40 else 1 << 30;
         try p.open(.{ .bits = 4, .released = true, .drafts = true }, parts);
         defer p.close();
         for (&p.ranks, 0..) |*b, rank| {
@@ -350,6 +358,7 @@ test "hy41_tp: a rank is billed what its load holds, every number once, from the
             const c = config.of(&b.t.parsed);
             const made = c.engram_layer_ids.len * (8 * (2 * c.hashHeads() + 3) + 4) + 3 * 4 * c.qk_rope_head_dim / 2;
             try testing.expectEqual(try heldBytes(&m.weights), billed + made);
+            for (m.base.weights.layers) |*layer| if (layer.mlp == .experts) try testing.expectEqual(room, layer.mlp.experts.blocks != null);
         }
     }
 }

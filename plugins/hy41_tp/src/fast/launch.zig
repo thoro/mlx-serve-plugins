@@ -4,6 +4,7 @@ const std = @import("std");
 const kit = @import("mlx_serve");
 const mlx = kit.mlx;
 const ops = kit.mlx_ops;
+const tk = @import("testkit.zig");
 
 pub const Array = ops.Array;
 pub const Graph = ops.Graph;
@@ -105,7 +106,67 @@ pub const Packed = struct {
     /// words may then round otherwise than among more. Past 128 rows most words are others in their last places than among fewer, since MLX
     /// rounds every weight to BF16 there. Two calls of the kit's kernel would keep them; by its time for 128 rows they take twice MLX's.
     pub fn times(p: Packed, g: *Graph, x: Array, bits: c_int) !Array {
+        if (bits == 8 and warms) try p.warm(x, g.s);
         if (bits != 8 or ops.shape(x)[0] > few) if (try kit.blocks.qmm.lane_qmm.qmm(x, p.w, p.scales, p.biases, @intCast(bits), group, g.s)) |y| return g.adopt(y);
         return g.qmm(x, p.w, p.scales, p.biases, group, bits);
     }
+
+    /// The first call with a matrix of a new shape also runs the kit's kernels for every other number of rows, once. The kit has up to three past
+    /// 16 rows and picks by inputs x outputs x rows; Metal compiles each at its first use, some 0.2 s, and the load's own passes stop at 32 rows.
+    /// Four users with drafts then lost 1.4 s in their first replies, and 16 users 1.6 s.
+    fn warm(p: Packed, x: Array, s: ops.Stream) !void {
+        const n, _ = ops.shape(p.w)[0..2].*;
+        const k = ops.shape(x)[1];
+        if (n >= 1 << 16 or !ready(s) or (try warmed.getOrPut(std.heap.c_allocator, .{ n, k })).found_existing) return;
+        for (warm_rows) |rows| {
+            var g = Graph.init(std.heap.c_allocator, s);
+            defer g.deinit();
+            const y = (try kit.blocks.qmm.lane_qmm.qmm(try g.zeros(&.{ rows, k }, .bfloat16), p.w, p.scales, p.biases, 8, group, g.s)) orelse return;
+            try ops.eval(try g.adopt(y));
+        }
+    }
 };
+
+/// A load turns it on: tests and timings compile what they use.
+pub var warms = false;
+var warmed: std.AutoHashMapUnmanaged([2]c_int, void) = .empty;
+/// A kernel of the kit serves at least 2.6 times the rows it begins at, or to the last of 128, so none lies between two of these.
+const warm_rows = [_]c_int{ 17, 27, 43, 68, 100, 128 };
+
+test "hy41_tp gpu launch: a matrix's first call runs the kit's kernels for every number of rows and changes no word" {
+    try tk.needNax();
+    var h = tk.Host.init(11);
+    defer h.deinit();
+    const n, const k = .{ 2112, 3136 };
+    const m = try h.matrix(n, k, 8, 0.02);
+    const x = try h.normal(8 * k, 1);
+    defer warms = false;
+    var words: [2][]u16 = undefined;
+    for (&words, [_]bool{ false, true }) |*out, on| {
+        var g = Graph.init(std.testing.allocator, tk.stream());
+        defer g.deinit();
+        warms = on;
+        const w = try m.arrays(&g, &.{n});
+        const y = try w.times(&g, try tk.bf16Array(&g, x, &.{ 8, k }), 8);
+        try ops.eval(y);
+        out.* = try h.alloc(u16, 8 * n);
+        @memcpy(out.*, mlx.mlx_array_data_bfloat16(y).?[0 .. 8 * n]);
+        try std.testing.expectEqual(on, warmed.contains(.{ n, k }));
+    }
+    try std.testing.expectEqualSlices(u16, words[0], words[1]);
+}
+
+test "hy41_tp: no kernel of the kit for 8 bits lies between the rows that a load warms" {
+    // The kit's limits for an M5 Ultra (`lane_qmm.limits`), in products.
+    const kind = struct {
+        fn of(products: i64) u2 {
+            return if (products <= 3 << 27) 0 else if (products < 1 << 30) 1 else 2;
+        }
+    }.of;
+    var size: i64 = 1 << 18;
+    while (size < 1 << 28) : (size += size >> 5) {
+        var seen: [3]bool = @splat(false);
+        for (warm_rows) |r| seen[kind(size * r)] = true;
+        for (17..129) |r| try std.testing.expect(seen[kind(size * @as(i64, @intCast(r)))]);
+    }
+}

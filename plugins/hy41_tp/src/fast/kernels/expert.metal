@@ -5,6 +5,7 @@
 // `out` [S, N] holds silu(min(gate, l)) * clamp(up, -l, l). Else: x [S, K] holds a row a slot, `w` is [E, N, K].
 // Weights are packed at BITS (4, 5, 6, 8) in groups of 64 with a scale and a bias: sum_k x_k (s c_k + b) = s (x . c) + b sum_k x_k. Codes of 4
 // and 8 bits go into the matrix unit from the buffer, 5 and 6 are widened to bytes on the way.
+// BLOCKED, 4 bits: the bank is `inBlocks`'s: 32 rows of 64 inputs lie together, 1 KB, and their 32 scales, so a tile's step reads one run and not 32.
 constexpr int GS = 64, KG = K / GS, BLOCKS = N / 32, TILES = GATED ? 2 : 1;
 constexpr bool WIDEN = BITS != 4 && BITS != 8;
 constexpr int WPG = GS * BITS / 32;
@@ -53,8 +54,8 @@ for (int k = sg * KG / PARTS; k < (sg + 1) * KG / PARTS; ++k) {
   for (int t = 0; t < TILES; ++t) {
     float prod[8];
     if constexpr (BITS == 4) {
-      tensor<device uint4b_format, dextents<int32_t, 2>, tensor_inline> codes((device uchar*)w + w0[t] * (K / 2), dextents<int32_t, 2>(K, 32));
-      auto bk = codes.slice(k * GS, 0);
+      tensor<device uint4b_format, dextents<int32_t, 2>, tensor_inline> codes((device uchar*)w + w0[t] * (K / 2) + (BLOCKED ? k * 1024 : 0), dextents<int32_t, 2>(BLOCKED ? GS : K, 32));
+      auto bk = codes.slice(BLOCKED ? 0 : k * GS, 0);
       auto P = op.template get_destination_cooperative_tensor<decltype(a), decltype(bk), float>();
       op.run(a, bk, P);
       for (int e = 0; e < 8; ++e) prod[e] = P[e + (e & 4)];
@@ -86,7 +87,7 @@ for (int k = sg * KG / PARTS; k < (sg + 1) * KG / PARTS; ++k) {
     }
     // Output e: weight row fn + e, from the fifth on 16 further.
     for (int e = 0; e < 8; ++e) {
-      const size_t at = (w0[t] + fn + e + 3 * (e & 4)) * KG + k;
+      const size_t at = BLOCKED ? w0[t] * KG + k * 32 + fn + e + 3 * (e & 4) : (w0[t] + fn + e + 3 * (e & 4)) * KG + k;
       C[t][e] = fma(float(s[at]), prod[e], fma(float(b[at]), xs, C[t][e]));
     }
   }
