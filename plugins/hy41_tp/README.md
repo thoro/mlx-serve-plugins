@@ -98,6 +98,8 @@ Both logs say `hy41_tp: kernels on; drafter on`. `--no-mtp` on the first Mac tur
 - A draft round of many requests reads up to 384 tokens, 192 before.
 - The search for the older tokens that a long conversation attends to takes less time.
 - Pieces of 193 to 384 tokens, of a prompt too, go through the experts' kernels for small steps, so replies can differ from those of 0.3.0.
+- A prompt's last token is read in the pass before it and no longer alone, if the server can still keep the prompt then (a pair needs a server whose
+  host folds for models with sliding layers). A prompt sent again starts from the kept one and reads that token alone, so its reply can differ.
 
 ## Changes from 0.2.0 to 0.3.0
 

@@ -182,19 +182,29 @@ pub const Bench = struct {
         try testing.expectEqual(ids_len, at);
     }
 
-    /// The first `n` ids into `cache`, as a server reads a prompt: the last row's logits `[1, vocabulary]` alone.
+    /// The ids behind the first `at`, from the first again behind the last.
+    fn idsFrom(b: *Bench, at: usize, out: []u32) !void {
+        const ids = b.ref.get("ids").?;
+        try ops.eval(ids);
+        const id = mlx.mlx_array_data_int32(ids).?[0..ids_len];
+        for (out, at..) |*t, k| t.* = @intCast(id[k % id.len]);
+    }
+
+    /// The next `n` ids behind what `cache` holds, as a server reads a prompt: the last row's logits `[1, vocabulary]` alone.
     pub fn prompt(b: *Bench, g: *ops.Graph, cache: *driver.Cache, n: c_int) !A {
+        const at = cache.pos;
+        const tokens = try g.a.alloc(u32, @intCast(n));
+        defer g.a.free(tokens);
+        try b.idsFrom(at, tokens);
         cache.slot = .{ .kv = &cache.kv, .ssm = cache.entries };
-        cache.pos = @intCast(n);
-        const ids = try g.sliceAxis(b.ref.get("ids").?, 0, 0, n);
+        cache.pos += tokens.len;
         var out: abi.ForwardOut = .{};
         if (!Host.served.forward(b.t.model, &.{
-            .mode = .prefill,
+            .mode = if (n == 1) .decode else .prefill,
             .rows = @intCast(n),
-            .tokens = .{},
-            .ids = .{ .ctx = ids.ctx },
+            .tokens = .of(tokens),
             .slots = .of(&.{0}),
-            .positions = .of(&.{0}),
+            .positions = .of(&.{@intCast(at)}),
             .caches = .of(&.{cache.slot.handle()}),
             .cache_ops = Host.real,
         }, &out).isOk()) return error.ForwardFailed;
@@ -203,18 +213,13 @@ pub const Bench = struct {
 
     /// One forward of `n` rows for each of `who`: the ids behind what its cache holds, from the first again behind the last. The logits `[who * n, vocabulary]`, owned by `g`.
     /// One user goes alone, as a server has it. `counts`: the rows of each of several, at most `n`, as a draft round has them; empty = `n`.
-    fn together(b: *Bench, g: *ops.Graph, caches: []driver.Cache, who: []const usize, n: u32, counts: []const u32) !A {
-        const ids = b.ref.get("ids").?;
-        try ops.eval(ids);
-        const id = mlx.mlx_array_data_int32(ids).?[0..ids_len];
+    pub fn together(b: *Bench, g: *ops.Graph, caches: []driver.Cache, who: []const usize, n: u32, counts: []const u32) !A {
         const tokens = try g.a.alloc(u32, who.len * n);
         defer g.a.free(tokens);
         var slots: [users]u32 = undefined;
         var positions: [users]u32 = undefined;
         var handles: [users]abi.Handle = undefined;
-        for (who, 0..) |u, i| {
-            for (tokens[i * n ..][0..n], 0..) |*t, k| t.* = @intCast(id[(caches[u].pos + k) % id.len]);
-        }
+        for (who, 0..) |u, i| try b.idsFrom(caches[u].pos, tokens[i * n ..][0..n]);
         if (who.len == 1) {
             const row = try g.reshape(try g.fromSlice(u32, tokens, &.{@intCast(n)}), &.{ 1, -1 });
             return g.reshape(try g.adopt(try b.t.forward(&caches[who[0]], row, .{ .hidden = false })), &.{ @intCast(n), -1 });

@@ -13,6 +13,7 @@ const trunk = @import("trunk.zig");
 const abi = kit.abi.plugin;
 const mlx = kit.mlx;
 const ops = kit.mlx_ops;
+const driver = kit.bases.trunk;
 const fiber = std.Io.fiber;
 const testing = std.testing;
 const Bench = reference.Bench;
@@ -384,6 +385,57 @@ fn heldBytes(g: *const ops.Graph) !u64 {
         end = @max(end, p[1]);
     }
     return sum;
+}
+
+/// Prompts whose last token is read in the pass before it, as the host folds it in, against the same prompts with a pass of its own for it.
+fn folds(b: *Bench) !void {
+    var caches: [4]driver.Cache = undefined;
+    for (caches[0..2]) |*c| c.* = try reference.newCache();
+    defer for (caches[0..2]) |*c| c.deinit();
+    var g = b.g.scope();
+    defer g.deinit();
+    // Two requests decode meanwhile, and the prompts join them.
+    for (caches[0..2], [_]c_int{ 17, 50 }) |*c, n| try ops.eval(try b.prompt(&g, c, n));
+    // `kept`: the tokens a kept prompt gives them; two of them fill a window's ring.
+    for ([_]struct { kept: c_int = 0, n: c_int }{ .{ .n = 2 }, .{ .n = 30 }, .{ .n = 128 }, .{ .n = 129 }, .{ .n = 2049 }, .{ .kept = 300, .n = 40 }, .{ .kept = 2060, .n = 131 } }) |x| {
+        for (caches[2..]) |*c| c.* = try reference.newCache();
+        defer for (caches[2..]) |*c| c.deinit();
+        if (x.kept > 0) {
+            var first = try reference.newCache();
+            defer first.deinit();
+            try ops.eval(try b.prompt(&g, &first, x.kept));
+            var kept = try first.snapshot();
+            defer kept.deinit();
+            for (caches[2..]) |*c| try c.restore(&kept);
+        }
+        try ops.eval(try b.prompt(&g, &caches[2], x.n - 1));
+        const apart = try b.prompt(&g, &caches[2], 1);
+        const folded = try b.prompt(&g, &caches[3], x.n);
+        try reference.expectRow(&g, folded, apart, "logits of a prompt of", @intCast(x.n), x.n - 1);
+        try testing.expectEqual(try likeliest(&g, apart), try likeliest(&g, folded));
+        for (caches[2].kv.entries, caches[3].kv.entries, 0..) |*p, *q, i| for ([_]A{ p.keys, p.values }, [_]A{ q.keys, q.values }) |k, l| {
+            try testing.expectEqual(p.base, q.base);
+            const rows: c_int = @intCast(caches[2].pos - p.base);
+            try reference.expectRow(&g, try g.sliceAxis(l, 2, 0, rows), try g.sliceAxis(k, 2, 0, rows), "the cache of layer", i, x.n - 1);
+        };
+        for (0..2) |_| {
+            const rows = try b.together(&g, &caches, &.{ 0, 2, 1, 3 }, 1, &.{});
+            try reference.expectRow(&g, try g.sliceAxis(rows, 0, 3, 4), try g.sliceAxis(rows, 0, 1, 2), "a step in a group behind a prompt of", @intCast(x.n), 0);
+        }
+    }
+}
+
+fn likeliest(g: *ops.Graph, logits: A) !u32 {
+    const id = try g.astype(try g.argmax(logits, 1, false), .uint32);
+    try ops.eval(id);
+    return mlx.mlx_array_data_uint32(id).?[0];
+}
+
+test "hy41_tp: two ranks read a prompt's last token in the pass before it as in one of its own" {
+    var p: Pair = .{ .job = &folds };
+    try p.open(.{ .bits = 4 }, null);
+    defer p.close();
+    try p.both();
 }
 
 test "hy41_tp: only two ranks share the model" {

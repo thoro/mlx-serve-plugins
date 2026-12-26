@@ -245,6 +245,8 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
     out.caps = .{
         .moe = true,
         .prompt_last_row = true,
+        // A pass of one row costs more than that row in the pass before it.
+        .folds_prompt_tail = true,
         .batches_decode = true,
         .tensor_batched = true,
         // Each user's rows stay in a cache of their own.
