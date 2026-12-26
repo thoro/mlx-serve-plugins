@@ -713,10 +713,20 @@ pub const Table = struct {
 
     /// The mapping a decode read copies its codes from: the first table's, once the page cache was filled with it
     /// (`holdCodes`) and the scales are in RAM. A `pread` takes the file's lock in the kernel for itself, twice a row, so
-    /// more threads only wait for each other. A page the cache has dropped since is read by its fault: the same bytes.
+    /// more threads only wait for each other.
     fn heldMapping(self: *const Table) ?eg_read.Mapping {
         if (self.scales.len == 0 or !self.held.load(.acquire) or self.past_cache.load(.acquire)) return null;
         return self.first_mapping;
+    }
+
+    /// `heldMapping` where it is the quicker way for the `ids` at `pos`: many rows, and at most 3 of a sample of 64 not in
+    /// the page cache. A row that is not there is read by its fault, the same bytes, but that is dearer than a `pread`.
+    fn quickMapping(self: *const Table, ids: []const u32, pos: []const u32) ?eg_read.Mapping {
+        var sample: [64]u32 = undefined;
+        if (pos.len < 4 * sample.len) return null;
+        const map = self.heldMapping() orelse return null;
+        for (&sample, 0..) |*id, i| id.* = ids[pos[i * pos.len / sample.len]];
+        return if ((self.cached(&sample) orelse 0) + 3 >= sample.len) map else null;
     }
 
     /// `job`'s rows (at most `HELD_ROWS`) the LRU holds copied out of it, the others read on the LRU's pool: from the
@@ -738,12 +748,12 @@ pub const Table = struct {
             pos[np] = @intCast(i);
             np += 1;
         };
-        if (self.heldMapping()) |codes| {
+        if (self.quickMapping(job.ids, pos[0..np])) |codes| {
             const copies: Job.Copies = .{ .job = job, .pos = pos[0..np], .codes = codes };
-            edec.parallel(&copies, std.math.divCeil(usize, np, Job.Copies.rows) catch unreachable, Job.Copies.some);
+            edec.parallel(&copies, std.math.divCeil(usize, np, Job.Copies.rows) catch unreachable, Job.Copies.helpers, Job.Copies.some);
         } else {
             const rest: Job.Parts = .{ .job = job, .pos = pos[0..np], .parts = parts };
-            edec.parallel(&rest, np * parts, Job.Parts.one);
+            edec.parallel(&rest, np * parts, edec.pool_threads, Job.Parts.one);
         }
         if (job.bad.load(.acquire)) return error.EngramRead;
         edec.putMisses(self.fd, job.ids, held[0..n], self.wlen, self.slen, bl, job.w, job.s, job.b);
@@ -840,13 +850,15 @@ pub const Table = struct {
                 };
             }
         };
-        /// The job's rows at `pos` out of the held table's mapping and its scales in RAM, a run of `rows` a work item: a
-        /// round of a few rows wakes no thread.
+        /// The job's rows at `pos` out of the held table's mapping and its scales in RAM, a run of `rows` a work item.
         const Copies = struct {
             job: *Job,
             pos: []const u32,
             codes: eg_read.Mapping,
             const rows = 32;
+            /// With the caller 16 threads. macOS lets 16 page-ins of a file run at a time (`vm_object_pagein_throttle`); a
+            /// thread over that drops its fault, sleeps and starts it again. 64 threads took 6 times as long on cold rows.
+            const helpers = 15;
             fn some(ctx: *const anyopaque, i: usize) void {
                 const c: *const Copies = @ptrCast(@alignCast(ctx));
                 const j = c.job;
