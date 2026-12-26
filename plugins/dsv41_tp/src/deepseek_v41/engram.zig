@@ -267,6 +267,10 @@ pub const Table = struct {
     cfd: c_int = -1,
     /// Set while the page cache has no room for the codes (`pastCache`): they are read through `cfd`.
     past_cache: std.atomic.Value(bool) = .init(false),
+    /// The thread that brings the codes into the page cache (`holdCodes`), and whether they were all read.
+    holder: ?std.Thread = null,
+    hold_stop: std.atomic.Value(bool) = .init(false),
+    held: std.atomic.Value(bool) = .init(false),
     scales: []const u8 = &.{},
     /// The first table's optional pageable view, owned from load until all readers join at unload.
     first_mapping: ?eg_read.Mapping = null,
@@ -322,6 +326,41 @@ pub const Table = struct {
         self.past_cache.store(on and self.cfd >= 0, .release);
     }
 
+    /// Reads this rank's codes in file order on a thread of its own, so that the page cache holds them. The cache keeps
+    /// them only while nothing else needs the memory. `self` must not move until `close`.
+    pub fn holdCodes(self: *Table) void {
+        if (comptime builtin.os.tag == .windows) return;
+        if (self.holder != null) return;
+        self.holder = std.Thread.spawn(.{}, readCodesThrough, .{self}) catch null;
+    }
+
+    fn readCodesThrough(self: *Table) void {
+        const buf = std.heap.page_allocator.alloc(u8, 8 << 20) catch return;
+        defer std.heap.page_allocator.free(buf);
+        const start = crt.monotonicMs();
+        const lo, const hi = self.range();
+        var at = self.codesAt(lo);
+        const end = at + (hi - lo) * self.w_stride;
+        while (at < end) {
+            if (self.hold_stop.load(.acquire)) return;
+            const n: usize = @intCast(@min(buf.len, end - at));
+            const got = crt.pread(self.fd, buf.ptr, n, @intCast(at));
+            if (got <= 0) return log.warn("[dsv41-engram] the first table's codes could not be read ahead: they are read as prompts need them\n", .{});
+            at += @intCast(got);
+        }
+        self.held.store(true, .release);
+        log.info("[dsv41-engram] first table in the page cache: {d} MB in {d} ms\n", .{ (hi - lo) * self.w_stride / 1_000_000, crt.monotonicMs() - start });
+    }
+
+    /// Whether `holdCodes` read every code and the page cache still has them: 7/8 of a sample of the rows.
+    pub fn holds(self: *const Table) bool {
+        if (!self.held.load(.acquire)) return false;
+        var ids: [64]u32 = undefined;
+        const lo, const hi = self.range();
+        for (&ids, 0..) |*id, i| id.* = @intCast(lo + (2 * i + 1) * (hi - lo) / (2 * ids.len));
+        return (self.cached(&ids) orelse 0) * 8 >= ids.len * 7;
+    }
+
     fn wfd(self: *const Table) c_int {
         return if (self.past_cache.load(.acquire)) self.cfd else self.fd;
     }
@@ -372,6 +411,8 @@ pub const Table = struct {
     }
 
     pub fn close(self: *Table) void {
+        self.hold_stop.store(true, .release);
+        if (self.holder) |t| t.join();
         edec.forget();
         if (self.first_mapping) |m| m.close();
         std.heap.page_allocator.free(self.scales);
@@ -561,8 +602,8 @@ pub const Table = struct {
     }
 
     /// The sorted `ids`' rows through the LRU, the misses on up to `cap` threads a run of file offsets each; `pooled` on
-    /// dispatch workers. `mapping`: the codes copied from the table's kept mapping.
-    fn readSorted(self: *const Table, gpa: std.mem.Allocator, ids: []const u32, cap: usize, pooled: bool, mapping: ?eg_read.Mapping) !Raw {
+    /// dispatch workers. `mapping`: the codes copied from the table's kept mapping. `past`: the codes read past the page cache.
+    fn readSorted(self: *const Table, gpa: std.mem.Allocator, ids: []const u32, cap: usize, pooled: bool, mapping: ?eg_read.Mapping, past: bool) !Raw {
         const n = ids.len;
         const raw = try self.allocRaw(gpa, n);
         errdefer raw.deinit(gpa);
@@ -580,6 +621,7 @@ pub const Table = struct {
             bad: std.atomic.Value(bool) = .init(false),
             parts: usize,
             mapped: ?eg_read.Mapping,
+            codes_fd: c_int,
             fn part(ctx: ?*anyopaque, k: usize) callconv(.c) void {
                 const r: *@This() = @ptrCast(@alignCast(ctx.?));
                 r.go(k * r.ids.len / r.parts, (k + 1) * r.ids.len / r.parts);
@@ -589,7 +631,6 @@ pub const Table = struct {
                 var bb: edir.Block = .{};
                 const tb = r.t;
                 const rec = tb.records();
-                const codes_fd = tb.wfd();
                 const len = tb.wlen + (if (rec) tb.slen else 0);
                 for (first..last) |i| {
                     if (r.ok[i]) continue;
@@ -607,7 +648,7 @@ pub const Table = struct {
                             }
                         } else if (rec) {
                             break :blk edir.readRecord(tb.fd, w, s, off);
-                        } else if (!edir.readRow(codes_fd, w, off)) break :blk false;
+                        } else if (!edir.readRow(r.codes_fd, w, off)) break :blk false;
                         break :blk tb.readScales(&sb, s, row) and
                             (tb.mode != .affine or bb.read(tb.fd, r.raw.b[i * tb.slen ..][0..tb.slen], tb.biasesAt(row)));
                     };
@@ -619,7 +660,7 @@ pub const Table = struct {
             }
         };
         const parts = std.math.clamp(n / PAR_ROWS_PER_THREAD, 1, cap);
-        var runs: Runs = .{ .t = self, .ids = ids, .raw = raw, .ok = ok, .parts = parts, .mapped = mapping };
+        var runs: Runs = .{ .t = self, .ids = ids, .raw = raw, .ok = ok, .parts = parts, .mapped = mapping, .codes_fd = if (past and self.cfd >= 0) self.cfd else self.wfd() };
         // Reuse dispatch workers for the first table's short deadlines. Each run owns its row status and bytes.
         if (builtin.os.tag.isDarwin() and parts > 1 and pooled) {
             dispatch_apply_f(parts, dispatch_get_global_queue(qos_user_initiated, 0), &runs, Runs.part);
@@ -820,6 +861,7 @@ pub fn cacheTight(available: u64, total: u64) bool {
     return available < total / 8;
 }
 
+/// Whether `bytes` more of RAM leave an eighth of it available.
 pub fn scaleCopyFits(bytes: u64, available: u64, total: u64) bool {
     return bytes != 0 and total != 0 and available >= bytes and !cacheTight(available - bytes, total);
 }
@@ -1015,7 +1057,9 @@ pub const Prefetch = struct {
         for (sample[0..n], 0..) |*id, i| id.* = ids[i * ids.len / n];
         const warm = self.first_read and g.at == 0 and n > 0 and (t.cached(sample[0..n]) orelse 0) == n;
         const map = if (warm) t.first_mapping else null;
-        return t.readSorted(self.gpa, ids, if (warm) 1 else PAR_THREADS, g.first, map);
+        // The later tables' rows would push the first one's out of the cache. The layers before theirs hide the drive.
+        const past = t != self.tables[0] and self.tables[0].holds();
+        return t.readSorted(self.gpa, ids, if (warm) 1 else PAR_THREADS, g.first, map, past);
     }
 
     fn group(self: *Prefetch, at: usize) !*Grid {
@@ -1330,4 +1374,102 @@ test "dsv41_tp engram cut: a table cut for another rank is refused, its own rank
     defer t.close();
     try testing.expectEqual([2]u64{ 2, 5 }, t.range());
     try testing.expectEqual([2]u64{ 2, 5 }, t.file_rows.?);
+}
+
+/// Two tables of one rank, the later one's prompt rows as a reader hands them over.
+const HoldTest = struct {
+    tables: [2]Table,
+
+    fn open(h: *HoldTest) !void {
+        const sh: Shard = .{ .rank = 0, .size = 1 };
+        h.tables[0] = try openTest(null, sh);
+        errdefer h.tables[0].close();
+        h.tables[1] = try openTest(null, sh);
+        // Outside macOS a table opens no descriptor past the cache: a second one of its file stands in.
+        for (&h.tables) |*t| {
+            t.openCodes();
+            if (t.cfd < 0) t.cfd = std.c.dup(t.fd);
+        }
+    }
+
+    fn close(h: *HoldTest) void {
+        for (&h.tables) |*t| t.close();
+    }
+
+    /// The first table read into the page cache to its end.
+    fn hold(h: *HoldTest) void {
+        h.tables[0].holdCodes();
+        if (h.tables[0].holder) |t| t.join();
+        h.tables[0].holder = null;
+    }
+
+    fn start(h: *HoldTest) !*Prefetch {
+        // Two tokens of two columns a table, with a repeat and out of order.
+        return .start(testing.allocator, &.{ &h.tables[0], &h.tables[1] }, &.{.{ .at = 0, .len = 2, .ids = &.{ 4, 0, 3, 3, 2, 4, 1, 0 }, .prompt_rank = 0 }}, 2, 256);
+    }
+
+    fn rows(h: *HoldTest, layer: usize) !Table.Raw {
+        const pf = try h.start();
+        defer pf.finish();
+        try pf.receive(0, layer, try pf.packet(0, layer));
+        return pf.take(0, layer, 0);
+    }
+};
+
+test "dsv41_tp engram hold: with the first table held a prompt gets the same rows in the same order, the later table's past the cache" {
+    const a = testing.allocator;
+    var h: HoldTest = undefined;
+    try h.open();
+    defer h.close();
+    const want = [2][4]u32{ .{ 4, 0, 2, 4 }, .{ 3, 3, 1, 0 } };
+    for ([_]bool{ false, true }) |held| {
+        if (held) h.hold();
+        try testing.expectEqual(held, h.tables[0].holds());
+        for (0..2) |layer| {
+            const got = try h.rows(layer);
+            defer got.deinit(a);
+            const plain = try h.tables[layer].read(a, &want[layer]);
+            defer plain.deinit(a);
+            try testing.expectEqualSlices(u8, plain.w, got.w);
+            try testing.expectEqualSlices(u8, plain.s, got.s);
+        }
+    }
+    // Only the later table reads through the descriptor past the cache: without it that table alone fails.
+    const cfds = [2]c_int{ h.tables[0].cfd, h.tables[1].cfd };
+    const empty = crt.openRead("/dev/null");
+    defer crt.close(empty);
+    for (&h.tables) |*t| t.cfd = empty;
+    defer for (&h.tables, cfds) |*t, fd| {
+        t.cfd = fd;
+    };
+    const first = try h.rows(0);
+    first.deinit(a);
+    try testing.expectError(error.EngramRead, h.rows(1));
+}
+
+test "dsv41_tp engram hold: a first table that could not be read is not held, and prompts read as before" {
+    var h: HoldTest = undefined;
+    try h.open();
+    defer h.close();
+    const at = h.tables[0].w_off;
+    h.tables[0].w_off = 1 << 40;
+    h.hold();
+    h.tables[0].w_off = at;
+    try testing.expect(!h.tables[0].holds());
+    for (0..2) |layer| {
+        const got = try h.rows(layer);
+        got.deinit(testing.allocator);
+    }
+}
+
+test "dsv41_tp engram hold: a prompt cancelled under its reads and a model unloaded under the hold leave nothing behind" {
+    var h: HoldTest = undefined;
+    try h.open();
+    h.tables[0].holdCodes();
+    const pf = h.start() catch |e| {
+        h.close();
+        return e;
+    };
+    pf.finish();
+    h.close();
 }
