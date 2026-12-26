@@ -64,7 +64,9 @@ experts, layer capture. There are no settings.
 
 ## 0.3.1
 
-The same code as 0.3.0, built for the server [`mac-20261227`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261227). Use it only with that server.
+The code of 0.3.0 with one change, built for the server [`mac-20261227`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261227). Use it only with that server.
+
+It keeps 8 GB of freed buffers for the next step, where that server gives a pair up to 16. `MLX_SERVE_CACHE_LIMIT` in the environment of both Macs sets another limit.
 
 ## Changes in 0.3.0, since 0.2.0
 
