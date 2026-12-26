@@ -15,7 +15,7 @@ pub const max_rows = @import("attn.zig").max_rows;
 pub const decode_rows = 192;
 /// The rows of a draft round that still go through a plan: `decode_rows`, or up to 384. The timing group `crowd` says from where on the
 /// sorted gathers are quicker.
-pub const round_plan_rows = decode_rows;
+pub const round_plan_rows = 384;
 /// What `half` goes by. Only a timing or a test moves it.
 pub var planned: c_int = round_plan_rows;
 /// Up to so many rows go through the kit's vector kernels, which need no plan and fill no tile. They read an expert again for each of its slots:

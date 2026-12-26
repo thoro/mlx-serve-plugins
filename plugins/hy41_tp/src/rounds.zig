@@ -142,7 +142,7 @@ const most_rest = 4 * rest_rounds;
 /// three are computed from kernels timed alone, up to 256 rows, and no server has shown them yet.
 const trunk_ms: [max_rows + 1]f32 = blk: {
     const at = [_]f32{ 1, 2, 4, 8, 16, 32, 64, 128, 192, 256, 320, 384 };
-    const ms = [_]f32{ 13.1, 15.3, 18.6, 26.8, 34.1, 47.3, 70, 96, 110.9, 138, 150, 161 };
+    const ms = [_]f32{ 13.1, 15.3, 18.6, 26.8, 34.1, 47.3, 70, 96, 110.9, 131.2, 140.5, 157.6 };
     var out: [max_rows + 1]f32 = undefined;
     out[0] = 0;
     var k: usize = 0;
