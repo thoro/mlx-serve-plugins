@@ -27,10 +27,10 @@ const spoken = [_]u8{ 40, banned + words / 2, banned };
 const banned = 77;
 
 /// Users with prompts as long; the second begins to pick groups within its answer, the third reads picks from the start. All but the first
-/// three have calls only together, and shorter answers.
+/// three have calls only together, and all but the first four shorter answers.
 const prompts = [_]usize{ 5, 27, 41, 1, 2, 3, 4, 6, 7, 8, 9, 13, 17, 23, 30, 38 } ++ [_]usize{ 25, 10, 11, 12, 31, 14, 15, 16, 18, 19, 20, 35, 22, 24, 1, 28 };
-const answers = @as([3]usize, @splat(120)) ++ @as([29]usize, @splat(60));
-const longest = 41 + 120;
+const answers = @as([4]usize, @splat(160)) ++ @as([28]usize, @splat(60));
+const longest = 41 + 160;
 
 /// What a user's text is when it is decoded a token at a time, and what the drafter guesses behind each of its tokens.
 const Text = struct {
@@ -187,7 +187,7 @@ const Run = struct {
         var fs: [prompts.len]abi.Forward = undefined;
         var outs: [prompts.len]abi.ForwardOut = @splat(.{});
         var slots: [prompts.len]u32 = undefined;
-        var copy: [16]u32 = undefined;
+        var copies: [prompts.len][16]u32 = undefined;
         const stops: []const u32 = if (c.stop) |*s| s[0..1] else &.{};
         for (c.who, fs[0..n], 0..) |u, *f, i| {
             tokens[i] = .{r.texts[u].ids[r.at[u]]};
@@ -210,12 +210,12 @@ const Run = struct {
                 .settles_round = true,
             };
         }
-        if (c.copied > 0) {
-            fs[0].accept_cap = 31;
-            @memcpy(copy[0..c.copied], r.texts[c.who[0]].ids[r.at[c.who[0]] + 1 ..][0..c.copied]);
+        if (c.copied > 0) for (c.who[0..c.copying], fs[0..c.copying], copies[0..c.copying]) |u, *f, *copy| {
+            f.accept_cap = 31;
+            @memcpy(copy[0..c.copied], r.texts[u].ids[r.at[u] + 1 ..][0..c.copied]);
             if (c.copied > 4) copy[4] ^= 1;
-            fs[0].draft_ids = .of(copy[0..c.copied]);
-        }
+            f.draft_ids = .of(copy[0..c.copied]);
+        };
         if (c.mute) fs[0].accept_cap = 0;
         if (c.told.len > 0) for (c.who) |u| if (u != c.joins) try r.tell(&.{u}, &.{c.told[u % c.told.len]}, c.wrong);
         const v = if (c.split) hooks.verify_group.?(r.m, &fs, &outs, @intCast(n)) else if (n == 1) hooks.step(r.m, &fs[0], &outs[0]) else hooks.step_group.?(r.m, &fs, &outs, @intCast(n));
@@ -299,8 +299,9 @@ const Run = struct {
 const Call = struct {
     who: []const usize,
     cap: u32 = depth,
-    /// The host copies this many tokens for the first user, all but the fifth right.
+    /// The host copies this many tokens for each of the first `copying` users, all but the fifth right.
     copied: usize = 0,
+    copying: usize = 1,
     /// The host lets the first user have no drafts.
     mute: bool = false,
     /// This user has no drafts begun ahead, so nothing is told for it: it reads the drafter's own.
@@ -430,8 +431,11 @@ fn crowd(b: *Bench) !void {
         for ([_]bool{ true, false }) |split| try testing.expect(try r.play(.{ .who = who, .split = split }));
         for (who) |u| try testing.expectEqual(@min(depth, 128 / n), r.ahead(u));
         try testing.expect(try r.play(.{ .who = who, .told = &.{1} }));
-        try testing.expectEqual(128, r.rows);
+        try testing.expectEqual(n + n * @min(depth, 128 / n), r.rows);
     }
+    // Copies are longer than the drafter's blocks: with them a round reads as many rows as it may.
+    try testing.expect(try r.play(.{ .who = &everyone, .told = &.{1}, .copied = 15, .copying = 12 }));
+    try testing.expectEqual(192, r.rows);
     // Twelve leave: the short blocks begun for all are read by the others. Then they are back, with drafts from two rounds.
     try r.tell(everyone[12..], &.{1}, true);
     try testing.expect(try r.play(.{ .who = everyone[12..], .wrong = true, .reads = 4 }));
@@ -444,7 +448,7 @@ fn crowd(b: *Bench) !void {
     try r.stepPlain(0);
     try testing.expectEqual(31, r.begun(everyone[1..]));
     try testing.expect(try r.play(.{ .who = everyone[1..], .told = &.{1}, .wrong = true }));
-    try testing.expectEqual(128, r.rows);
+    try testing.expectEqual(31 + 31 * 4, r.rows);
     try testing.expect(try r.play(.{ .who = &everyone, .copied = 9 }));
     try testing.expect(r.kept > 0 and r.refused > 0 and r.unlike > 0);
 }
@@ -494,7 +498,7 @@ fn keeps(b: *Bench) !void {
 /// Drafts that are always wrong, then always right, behind a group's first round, which reads the drafter's own.
 fn rests(b: *Bench) !void {
     var r: Run = undefined;
-    try open(&r, b, 4, 120);
+    try open(&r, b, 4, 160);
     defer r.end();
     const own = &r.m.rounds.?;
     try testing.expect(try r.play(.{ .who = &.{ 0, 1, 2 } }));
@@ -508,7 +512,8 @@ fn rests(b: *Bench) !void {
         }
         while (r.rest() > 0) {
             try testing.expectEqual(0, r.begun(resting));
-            try testing.expect(try r.play(.{ .who = resting, .reads = 0 }));
+            // Sampled rounds rest and count too. Only a greedy one begins drafts for the round behind it.
+            try testing.expect(try r.play(.{ .who = resting, .reads = 0, .split = r.rest() % 2 == 0 }));
             if (own.records.get(r.slots[0]).?.rest != 16) continue;
             // One alone reads drafts all the same, and a group the host's copies.
             try testing.expect(try r.play(.{ .who = &.{1}, .reads = depth }));
@@ -518,7 +523,7 @@ fn rests(b: *Bench) !void {
             try testing.expectEqual(15, own.records.get(r.slots[0]).?.rest);
         }
     }
-    while (r.at[0] + 1 + depth < r.texts[0].n) try testing.expect(try r.play(.{ .who = &.{ 0, 1, 2 }, .told = &.{1}, .reads = depth }));
+    for (0..4) |_| try testing.expect(try r.play(.{ .who = &.{ 0, 1, 2 }, .told = &.{1}, .reads = depth }));
     try testing.expectEqual(0, own.records.get(r.slots[0]).?.rest);
 }
 
@@ -557,6 +562,7 @@ fn broken(b: *Bench) !void {
             try r.enter(u);
             try r.prompt(u);
         }
+        try r.trust();
         try testing.expect(try r.play(.{ .who = &.{ 2, 0, 1 } }));
         try testing.expect(try r.play(.{ .who = &.{ 0, 1, 2 }, .told = &.{1} }));
     }

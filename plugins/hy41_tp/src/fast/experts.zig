@@ -11,12 +11,14 @@ const nax_header = kit.blocks.qmm.lane_qmm.HEADER;
 
 pub const max_rows = @import("attn.zig").max_rows;
 /// More rows than this are a prompt's: they go through the kit's sorted gathers, whose tiles share a read among more slots of an expert
-/// than a pass here takes.
-pub const decode_rows = 128;
+/// than a pass here takes. The threadgroup's memory has no room for the plan of 256.
+pub const decode_rows = 192;
 /// Up to so many rows go through the kit's vector kernels, which need no plan and fill no tile. They read an expert again for each of its slots:
-/// among 8 rows of a text enough share one for the tiles to win. And they round within the activation: such a row has other last bits than
-/// among more.
+/// among 8 rows of one request enough share one for the tiles to win. And they round within the activation: such a row has other last bits
+/// than among more.
 pub const vector_rows = 4;
+/// The same where no two rows are one request's, which share few experts: as many as the kernels take in a call.
+const vector_requests = 8;
 pub const topk = 16;
 /// The matrix unit's tile: slots of an expert a pass takes. Few slots share an expert in decode, and the unit works for a whole tile.
 pub const span = 8;
@@ -101,7 +103,7 @@ var plan_kernel: l.Kernel = .{
 
 pub fn plan(g: *Graph, ids: Array, rows: c_int, experts: c_int) !Array {
     const out = try l.launch(g, &plan_kernel, &.{ids}, .{ .grid = .{ plan_threads, 1, 1 }, .group = plan_threads }, &.{
-        .{ "E", experts }, .{ "TOPK", topk }, .{ "SPAN", span }, .{ "TPG", plan_threads },
+        .{ "E", experts }, .{ "TOPK", topk }, .{ "SPAN", span }, .{ "TPG", plan_threads }, .{ "ROWS", if (rows > 128) decode_rows else 128 },
     }, 1, .{.{ &.{2 + 2 * rows * topk}, .uint32 }});
     return out[0];
 }
@@ -188,21 +190,28 @@ fn sorted(g: *Graph, w: *const Weights, d: Shape, x: Array, ids: Array) !?Parts 
     return .{ .parts = try g.adopt(parts), .place = place };
 }
 
-fn partsOfRows(g: *Graph, w: *const Weights, d: Shape, x: Array, ids: Array) !?Parts {
+fn partsOfRows(g: *Graph, w: *const Weights, d: Shape, x: Array, ids: Array, apart: bool) !?Parts {
     if (d.r > decode_rows) return sorted(g, w, d, x, ids);
-    if (d.r <= vector_rows) if (try vectors(g, w, x, ids)) |parts| return .{ .parts = parts };
+    if (d.r <= @as(c_int, if (apart) vector_requests else vector_rows)) if (try vectors(g, w, x, ids)) |parts| return .{ .parts = parts };
     return .{ .parts = try passes(g, &expert_kernel, w, x, ids, try plan(g, ids, d.r, d.experts)) };
 }
 
-/// This rank's part of the block's output before its norm, BF16 `[R, hidden]`; the ranks' parts add up to it. `h` BF16 `[R, hidden]`, `ids`
-/// u32 and `weights` F32 `[R, 16]` the router's picks, no expert twice in a row. Null where `refusal` names a reason.
-pub fn half(g: *Graph, w: *const Weights, h: Array, ids: Array, weights: Array) !?Array {
-    if (refusal(g.s, w, h, ids, weights) != null) return null;
-    const d = shapeOf(w, h).?;
-    const x = try w.latent.times(g, h, 8);
-    const p = (try partsOfRows(g, w, d, x, ids)) orelse return null;
-    const joined = try l.launch(g, &sum_kernel, &.{ p.parts, weights, try w.shared.times(g, h, 8), p.place orelse ids }, .{ .grid = .{ @divExact(d.k + d.n, 4), d.r, 1 }, .group = 32 }, &.{
+/// What `close` multiplies, BF16 `[R, k + n]`: the routed sum of the latent rows `x` and the shared expert's inner numbers from the product
+/// `beside`. Up to `decode_rows` rows, but for the vector kernels' few, a row's words do not hang on how many are read with it.
+pub fn joined(g: *Graph, w: *const Weights, x: Array, beside: Array, ids: Array, weights: Array, apart: bool) !?Array {
+    const d = shapeOf(w, x).?;
+    const p = (try partsOfRows(g, w, d, x, ids, apart)) orelse return null;
+    const out = try l.launch(g, &sum_kernel, &.{ p.parts, weights, beside, p.place orelse ids }, .{ .grid = .{ @divExact(d.k + d.n, 4), d.r, 1 }, .group = 32 }, &.{
         .{ "N", d.k }, .{ "NS", d.n }, .{ "TOPK", topk }, .{ "SORTED", @intFromBool(p.place != null) },
     }, 1, .{.{ &.{ d.r, d.k + d.n }, .bfloat16 }});
-    return try w.close.times(g, joined[0], 8);
+    return out[0];
+}
+
+/// This rank's part of the block's output before its norm, BF16 `[R, hidden]`; the ranks' parts add up to it. `h` BF16 `[R, hidden]`, `ids`
+/// u32 and `weights` F32 `[R, 16]` the router's picks, no expert twice in a row. `apart`: each row is another request's. Null where `refusal`
+/// names a reason.
+pub fn half(g: *Graph, w: *const Weights, h: Array, ids: Array, weights: Array, apart: bool) !?Array {
+    if (refusal(g.s, w, h, ids, weights) != null) return null;
+    const sum = (try joined(g, w, try w.latent.times(g, h, 8), try w.shared.times(g, h, 8), ids, weights, apart)) orelse return null;
+    return try w.close.times(g, sum, 8);
 }

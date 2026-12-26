@@ -20,7 +20,9 @@ const shape = ops.shape;
 /// Requests a round takes: the caches of two launches, which one pass makes beside each other.
 const max_users = 2 * fast.attn.max_users;
 /// Rows a round reads for all its requests: the kernels take more for a prompt's.
-const max_rows = fast.attn.decode_rows;
+const max_rows = fast.experts.decode_rows;
+/// Rows the drafter reads in a pass.
+const draft_rows = fast.attn.decode_rows;
 
 /// The newest rows a slot's latest forward read: a round goes on behind one of them.
 const Trail = struct {
@@ -88,8 +90,9 @@ const Record = struct {
     /// How many of the host's copied tokens have stayed: they come without a confidence.
     copies: learned.CopyStats = .{},
     gain: Gain = .{},
-    /// The group rounds it still goes without the drafter.
+    /// The group rounds it still goes without the drafter, and how many the next time.
     rest: u32 = 0,
+    wait: u32 = rest_rounds,
     /// Tokens before a round right behind the last one, 0 before the first.
     next: u32 = 0,
     /// The host took plain steps between the last two rounds, as it does while drafts lose.
@@ -115,11 +118,11 @@ const Record = struct {
     }
 };
 
-/// What the drafter brought a request in its last 20 rounds or so. It begins with one good round, so every request is drafted for at first.
+/// What the drafter brought a request in its last 20 rounds or so. It begins with half a good round, so every request is drafted for at first.
 const Gain = struct {
-    read: f32 = 4,
-    kept: f32 = 3,
-    rounds: f32 = 1,
+    read: f32 = 2,
+    kept: f32 = 1.5,
+    rounds: f32 = 0.5,
 
     fn observe(x: *Gain, read: u32, kept: u32) void {
         const keep = 0.95;
@@ -129,14 +132,16 @@ const Gain = struct {
     }
 };
 
-/// The rounds a group goes without the drafter once its drafts cost more than they bring. Then it tries again.
+/// The rounds a group goes without the drafter once its drafts cost more than they bring. Then it tries again, and rests twice as long each
+/// time that fails at once: a trial costs about a round.
 const rest_rounds = 32;
+const most_rest = 4 * rest_rounds;
 
-/// A round's ms by its rows, the drafter's included: estimates for two M5 Ultra, of which only the ratios matter; `zig build timing -- steps`
-/// prints the steps and the drafter's passes anew. Several requests' rounds go by it; one request's by what the host has timed.
-const group_ms: [max_rows + 1]f32 = blk: {
-    const at = [_]f32{ 1, 2, 4, 8, 16, 32, 64, 128 };
-    const ms = [_]f32{ 10, 11, 13.5, 18, 26, 36, 48, 61 };
+/// A group round's ms by its rows, without the drafter's, on two M5 Ultra; only the ratios matter. Other kernels need other numbers:
+/// `zig build timing -- steps` prints a guess, a server's own rounds are better. One request's rounds go by what the host has timed.
+const trunk_ms: [max_rows + 1]f32 = blk: {
+    const at = [_]f32{ 1, 2, 4, 8, 16, 32, 64, 128, 192 };
+    const ms = [_]f32{ 13.1, 15.3, 18.6, 26.8, 34.1, 47.3, 70, 96, 110.9 };
     var out: [max_rows + 1]f32 = undefined;
     out[0] = 0;
     var k: usize = 0;
@@ -147,18 +152,18 @@ const group_ms: [max_rows + 1]f32 = blk: {
     break :blk out;
 };
 
-fn groupMs(rows: f32) f32 {
-    return group_ms[@min(max_rows, @as(usize, @intFromFloat(@round(rows))))];
+fn trunkMs(rows: f32) f32 {
+    return trunk_ms[@min(max_rows, @as(usize, @intFromFloat(@round(rows))))];
 }
 
-/// The drafter's part of `group_ms`, by the requests it drafts for. The blocks of more are shorter, and its pass is no longer.
+/// What the drafter adds, by the requests it drafts for. The blocks of more are shorter, and its pass is no longer.
 fn drafterMs(requests: usize) f32 {
-    return if (requests == 0) 0 else 1.75 + 0.284 * @as(f32, @floatFromInt(@min(requests, max_rows / 7) - 1));
+    return if (requests == 0) 0 else 4 + 0.4 * @as(f32, @floatFromInt(@min(requests, draft_rows / 7) - 1));
 }
 
-/// The drafts of each of `requests` blocks of up to `most`: the drafter reads all blocks in one pass, of no more rows than a round has.
+/// The drafts of each of `requests` blocks of up to `most`: the drafter reads all blocks in one pass.
 fn draftsEach(requests: usize, most: u32) u32 {
-    return @min(most, @as(u32, @intCast(max_rows / requests)));
+    return @min(most, @as(u32, @intCast(draft_rows / requests)));
 }
 
 pub const Rounds = struct {
@@ -255,7 +260,11 @@ pub const Rounds = struct {
             o.* = r.records.getPtr(l.slot).?.offer(l);
         }
         // Two ranks may never choose by their own clocks: they would read unlike rows. `round_ms` is rank 0's on both.
-        if (lanes.len > 1) budget.share(offers[0..lanes.len], &group_ms) else {
+        if (lanes.len > 1) {
+            var ms = trunk_ms;
+            for (ms[1..]) |*x| x.* += drafterMs(n);
+            budget.share(offers[0..lanes.len], &ms);
+        } else {
             // The host has weighed its copy, and times rounds whole before it knows what a row costs.
             const timed = fs[0].round_ms.slice();
             if (lanes[0].from != .drafter or timed.len <= lanes[0].n) return;
@@ -399,7 +408,7 @@ pub const Rounds = struct {
             r.records.getPtr(l.slot).?.learn(l, out.round.accepted);
             from += 1 + l.n;
         }
-        if (group) r.weigh(lanes, outs);
+        if (group) r.weigh(lanes);
         if (!group or !r.resting(fs)) try r.draftAhead(&g, fs, lanes, outs);
     }
 
@@ -409,43 +418,36 @@ pub const Rounds = struct {
         return false;
     }
 
-    /// After a group's round: whether the next ones go without the drafter. It rests if a round of the group as it is gives less than 95 % of
-    /// the tokens a ms that the same round gives without it. No clock is read: the ranks would part.
-    fn weigh(r: *Rounds, lanes: []const Lane, outs: []const abi.ForwardOut) void {
+    /// After a group's round: whether the next ones go without the drafter. It rests if the requests it drafted for would get less than 99 %
+    /// of the tokens a ms, in a round of their own, that they get without drafts. The host's copies stay out of it: beside a neighbour's 15
+    /// tokens a round no draft looks worth its row, but they end sooner than a rest. No clock is read: the ranks would part.
+    fn weigh(r: *Rounds, lanes: []const Lane) void {
         var rested = false;
         for (lanes) |*l| {
-            const x = r.records.getPtr(l.slot).?;
+            // The host may have released one between the halves of a round.
+            const x = r.records.getPtr(l.slot) orelse return;
             rested = rested or x.rest > 0;
             x.rest -|= 1;
         }
         if (rested) return;
         var drafting: usize = 0;
-        // The host's copies are read either way.
-        var rows: f32 = @floatFromInt(lanes.len);
-        var tokens = rows;
-        var more_rows: f32 = 0;
-        var more_tokens: f32 = 0;
-        for (lanes, outs) |*l, *out| switch (l.from) {
-            .nobody => {},
-            .drafter => {
-                const x = &r.records.getPtr(l.slot).?.gain;
-                more_rows += x.read / x.rounds;
-                more_tokens += x.kept / x.rounds;
-                drafting += 1;
-            },
-            .host => {
-                rows += @floatFromInt(l.n);
-                tokens += @floatFromInt(out.round.accepted);
-            },
+        var rows: f32 = 0;
+        var tokens: f32 = 0;
+        for (lanes) |*l| if (l.from == .drafter) {
+            const x = &r.records.getPtr(l.slot).?.gain;
+            rows += 1 + x.read / x.rounds;
+            tokens += 1 + x.kept / x.rounds;
+            drafting += 1;
         };
-        const idle = drafterMs(lanes.len) - drafterMs(drafting);
-        const with = (tokens + more_tokens) / (groupMs(rows + more_rows) - idle);
-        const without = tokens / (groupMs(rows) - drafterMs(lanes.len));
-        if (drafting == 0 or with >= 0.95 * without) return;
+        const plain: f32 = @floatFromInt(drafting);
+        if (drafting == 0 or tokens / (trunkMs(rows) + drafterMs(drafting)) >= 0.99 * plain / trunkMs(plain)) return;
         for (lanes) |*l| {
             const x = r.records.getPtr(l.slot).?;
+            // Drafts that paid for some 16 rounds first: the text has changed.
+            if (x.gain.rounds > 11) x.wait = rest_rounds;
             x.gain = .{};
-            x.rest = rest_rounds;
+            x.rest = x.wait;
+            x.wait = @min(2 * x.wait, most_rest);
         }
     }
 
@@ -476,8 +478,8 @@ pub const Rounds = struct {
         var g: Graph = .init(r.a, r.s);
         defer g.deinit();
         const lanes = r.open[0..fs.len];
-        // Here the host decides for each request whether the drafter pays.
-        try r.plan(&g, fs, lanes, true);
+        // The host leaves out a request whose drafts do not pay, but goes by what a round of one request costs.
+        try r.plan(&g, fs, lanes, fs.len == 1 or !r.resting(fs));
         const logits = try r.read(&g, fs, lanes, true);
         try ops.asyncMany(&.{logits});
         var from: c_int = 0;
@@ -607,8 +609,10 @@ pub fn Hooks(comptime of: fn (*anyopaque) ?*Rounds) type {
             for (r.open[0..n], slots[0..n], accepted[0..n]) |*l, slot, k| if (slot != l.slot or k > l.n) return .refuse(.failed, "hy41_tp: another request or more drafts than were read");
             for (r.open[0..n], accepted[0..n], outs[0..n]) |*l, k, *out| {
                 out.round.position = l.at + 1 + k;
+                out.round.accepted = k;
                 if (r.records.getPtr(l.slot)) |own| own.learn(l, k);
             }
+            if (n > 1) r.weigh(r.open[0..n]);
             r.n_open = 0;
             return .ok;
         }
@@ -628,33 +632,74 @@ test "hy41_tp: a draft counts as its confidences say, a copied token as often as
     try testing.expect(r.offer(&l).chance[0] < fresh / 2);
 }
 
-/// Rounds of a group whose request k reads `each[k][0]` of the drafter's guesses and keeps `each[k][1]`: how many it takes until the group
-/// rests from the drafter, null if it does not in 200.
-fn untilRest(each: []const [2]u32) !?u32 {
-    var r: Rounds = undefined;
-    r.a = std.testing.allocator;
-    r.records = .empty;
-    defer r.records.deinit(r.a);
-    var lanes: [max_users]Lane = undefined;
-    var outs: [max_users]abi.ForwardOut = @splat(.{});
-    for (each, lanes[0..each.len], 0..) |e, *l, k| {
-        l.* = .{ .slot = @intCast(k), .at = 0, .n = e[0], .from = .drafter };
-        try r.records.put(r.a, l.slot, .{});
+test "hy41_tp: a round of 32 requests reads more than 128 rows for drafts that likely stay, not for doubtful ones" {
+    var ms = trunk_ms;
+    for (ms[1..]) |*x| x.* += drafterMs(max_users);
+    for ([_]struct { f32, usize, usize }{ .{ 0.6, 64, 128 }, .{ 0.8, max_rows, max_rows } }) |c| {
+        var offers: [max_users]budget.Offer = @splat(.init(&@as([7]f32, @splat(c[0]))));
+        budget.share(&offers, &ms);
+        var rows: usize = offers.len;
+        for (offers) |o| rows += o.take;
+        try std.testing.expect(rows >= c[1] and rows <= c[2]);
     }
-    for (1..201) |n| {
-        for (each, lanes[0..each.len]) |e, *l| r.records.getPtr(l.slot).?.learn(l, e[1]);
-        r.weigh(lanes[0..each.len], outs[0..each.len]);
-        if (r.records.getPtr(0).?.rest == 0) continue;
-        // It comes back by itself, and forgets what made it rest.
-        for (0..rest_rounds) |k| {
-            try std.testing.expectEqual(rest_rounds - k, r.records.getPtr(0).?.rest);
-            r.weigh(lanes[0..each.len], outs[0..each.len]);
+}
+
+/// A group whose request k reads `each[k][0]` of the drafter's guesses in a round and keeps `each[k][1]`; its last `copying` keep 13 of 15
+/// tokens the host copies.
+const Trial = struct {
+    r: Rounds,
+    lanes: [max_users]Lane,
+    users: usize,
+    copying: usize = 0,
+
+    fn init(users: usize) !Trial {
+        var t: Trial = .{ .r = undefined, .lanes = undefined, .users = users };
+        t.r.a = std.testing.allocator;
+        t.r.records = .empty;
+        errdefer t.deinit();
+        for (t.lanes[0..users], 0..) |*l, k| {
+            l.* = .{ .slot = @intCast(k), .at = 0 };
+            try t.r.records.put(t.r.a, l.slot, .{});
         }
-        try std.testing.expectEqual(0, r.records.getPtr(0).?.rest);
-        try std.testing.expectEqual(Gain{}, r.records.getPtr(0).?.gain);
-        return @intCast(n);
+        return t;
     }
-    return null;
+
+    fn deinit(t: *Trial) void {
+        t.r.records.deinit(t.r.a);
+    }
+
+    fn first(t: *Trial) *Record {
+        return t.r.records.getPtr(0).?;
+    }
+
+    fn round(t: *Trial, each: []const [2]u32) void {
+        const drafts = t.first().rest == 0;
+        for (each, t.lanes[0..t.users], 0..) |e, *l, k| {
+            l.from = if (k + t.copying >= t.users) .host else if (drafts) .drafter else .nobody;
+            l.n, const kept: u32 = switch (l.from) {
+                .host => .{ 15, 13 },
+                .drafter => .{ e[0], e[1] },
+                .nobody => .{ 0, 0 },
+            };
+            t.r.records.getPtr(l.slot).?.learn(l, kept);
+        }
+        t.r.weigh(t.lanes[0..t.users]);
+    }
+
+    /// How many rounds it takes until the group rests from the drafter, null if it does not in 200.
+    fn untilRest(t: *Trial, each: []const [2]u32) ?u32 {
+        for (1..201) |n| {
+            t.round(each);
+            if (t.first().rest > 0) return @intCast(n);
+        }
+        return null;
+    }
+};
+
+fn untilRest(each: []const [2]u32) !?u32 {
+    var t: Trial = try .init(each.len);
+    defer t.deinit();
+    return t.untilRest(each);
 }
 
 test "hy41_tp: a group rests from the drafter when all its drafts together do not pay, whatever one of them does" {
@@ -664,11 +709,44 @@ test "hy41_tp: a group rests from the drafter when all its drafts together do no
     const wrong: [2]u32 = .{ 3, 0 };
     for ([_]usize{ 2, 3, 8, 16, 17, 32 }) |users| {
         for ([_][2]u32{ none, wrong }) |e| {
-            try testing.expect((try untilRest((&@as([max_users][2]u32, @splat(e)))[0..users])).? <= 8);
+            try testing.expect((try untilRest((&@as([max_users][2]u32, @splat(e)))[0..users])).? <= 5);
         }
         try testing.expectEqual(null, try untilRest((&@as([max_users][2]u32, @splat(good)))[0..users]));
     }
     // One request that drafts well does not pay for the drafter's work for 15 others, three do for 13.
     try testing.expect(try untilRest(&([_][2]u32{good} ++ @as([15][2]u32, @splat(none)))) != null);
     try testing.expectEqual(null, try untilRest(&(@as([3][2]u32, @splat(good)) ++ @as([13][2]u32, @splat(none)))));
+    // Nine drafts in eight rounds do not pay for a round as wide as there is, while a small group's rows are cheap.
+    try testing.expect(try untilRest(&(@as([4][2]u32, @splat(.{ 3, 2 })) ++ @as([28][2]u32, @splat(.{ 3, 1 })))) != null);
+    try testing.expectEqual(null, try untilRest(&.{ .{ 5, 2 }, .{ 5, 1 }, .{ 5, 2 }, .{ 5, 1 } }));
+}
+
+test "hy41_tp: a group rests longer each time a trial fails at once, and starts over behind drafts that paid" {
+    const testing = std.testing;
+    const wrong: [16][2]u32 = @splat(.{ 3, 0 });
+    var t: Trial = try .init(wrong.len);
+    defer t.deinit();
+    for ([_]u32{ 32, 64, 128, 128 }) |wait| {
+        try testing.expect(t.untilRest(&wrong).? <= 5);
+        try testing.expectEqual(Gain{}, t.first().gain);
+        for (0..wait) |k| {
+            try testing.expectEqual(wait - k, t.first().rest);
+            t.round(&wrong);
+        }
+        try testing.expectEqual(0, t.first().rest);
+    }
+    for (0..20) |_| t.round(&@as([wrong.len][2]u32, @splat(.{ 5, 4 })));
+    try testing.expect(t.untilRest(&wrong) != null);
+    try testing.expectEqual(rest_rounds, t.first().rest);
+}
+
+test "hy41_tp: what the host copies for others does not send the drafter to rest, nor keep it at work" {
+    const testing = std.testing;
+    for ([_]usize{ 2, 4, 8, 16, 32 }) |users| for ([_][2]u32{ .{ 7, 4 }, .{ 3, 0 } }) |e| {
+        var t: Trial = try .init(users);
+        defer t.deinit();
+        t.copying = users - 1;
+        const rests = t.untilRest((&@as([max_users][2]u32, @splat(e)))[0..users]);
+        try testing.expectEqual(e[1] == 0, rests != null);
+    };
 }

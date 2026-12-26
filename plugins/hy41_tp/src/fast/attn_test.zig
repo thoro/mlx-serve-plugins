@@ -313,6 +313,7 @@ test "hy41_tp gpu attention: window layers at 1, 8, 16, 17, 128 and a prompt's 2
         .{ .users = 16, .per = 8, .count = 512, .rows = &.{ 0, 63, 127 } },
         .{ .users = 1, .per = 200, .count = 512, .rows = &.{ 0, 199 } },
         .{ .users = 2, .per = 65, .count = 129, .rows = &.{ 64, 65 } },
+        .{ .users = 16, .per = 12, .count = 512, .rows = &.{ 0, 100, 191 } },
     }) |s| {
         var x = try Inputs.window(32, s.users, s.per, s.count);
         defer x.deinit();
@@ -402,7 +403,7 @@ test "hy41_tp gpu wide: four rows of a prompt to a load of their window" {
 
 test "hy41_tp gpu attention: indexed layers at 1, 8, 128 and a prompt's 200 rows, with rows that have fewer picks" {
     try tk.needNax();
-    for ([_]struct { usize, usize, []const usize }{ .{ 1, 1, &.{0} }, .{ 1, 8, &.{ 0, 2, 7 } }, .{ 16, 8, &.{ 2, 127 } }, .{ 1, 200, &.{ 2, 199 } } }) |s| {
+    for ([_]struct { usize, usize, []const usize }{ .{ 1, 1, &.{0} }, .{ 1, 8, &.{ 0, 2, 7 } }, .{ 16, 8, &.{ 2, 127 } }, .{ 1, 200, &.{ 2, 199 } }, .{ 16, 12, &.{ 2, 191 } } }) |s| {
         var x = try Inputs.indexed(16, s[0], s[1], 4096);
         defer x.deinit();
         try check(&x, s[2]);

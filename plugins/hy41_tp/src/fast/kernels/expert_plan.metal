@@ -1,9 +1,9 @@
-// expert_plan: the picks `ids` [R, TOPK] of up to 128 rows, expert by expert, for passes of up to SPAN slots of one expert.
+// expert_plan: the picks `ids` [R, TOPK] of up to ROWS rows, expert by expert, for passes of up to SPAN slots of one expert.
 // S = R * TOPK slots. plan[0] = V, the passes; plan[1 + v] (v = 0..V) the first slot of pass v, then S; plan[2 + S + i] the slots
 // (r * TOPK + j) by expert, each expert's in slot order. A slot's place is a popcount over the rows of its expert, so no thread walks every slot.
 // copied_from: plugins/dsv41_tp/src/deepseek_v41/kernels/dec_moe_fp4_twin_plan.metal; edits: a router names an expert once a row and
 // only experts that exist, so the walk over repeated ones is gone; no counter.
-constexpr uint ROWS = 128, NMAX = ROWS * TOPK, BW = ROWS / 32;
+constexpr uint NMAX = ROWS * TOPK, BW = ROWS / 32;
 const uint tid = thread_index_in_threadgroup;
 const uint lane = thread_index_in_simdgroup;
 const uint sg = simdgroup_index_in_threadgroup;

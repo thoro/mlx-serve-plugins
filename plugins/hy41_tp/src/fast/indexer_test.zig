@@ -59,12 +59,12 @@ test "hy41_tp indexer: a call it does not serve is declined by name" {
     try t.expectEqual(.reads, indexer.picksRefusal(g.s, q, share, &index, &.{ .{ .user = 0, .at = 2047 }, good[1] }, angles));
     try t.expectEqual(.formats, indexer.picksRefusal(g.s, q, q, &index, &good, angles));
     try t.expectEqual(.rows, indexer.picksRefusal(g.s, q, share, &index, &.{}, angles));
-    // A prompt's rows read their keys together.
+    // More rows than a launch of a prompt's reads together, of one user and of two.
     var many: [129]Token = @splat(good[0]);
     const wide = .{ try g.zeros(&.{ 129, 16 * dim }, .bfloat16), try g.zeros(&.{ 129, 16 }, .bfloat16), try g.zeros(&.{ 129, 64 }, .float32) };
     try t.expectEqual(also, indexer.picksRefusal(g.s, wide[0], wide[1], &index, &many, wide[2]));
     many[128] = good[1];
-    try t.expectEqual(.users, indexer.picksRefusal(g.s, wide[0], wide[1], &index, &many, wide[2]));
+    try t.expectEqual(also, indexer.picksRefusal(g.s, wide[0], wide[1], &index, &many, wide[2]));
 }
 
 /// Each row's 64 numbers from `d` on, turned by its angles.
@@ -206,6 +206,8 @@ test "hy41_tp gpu indexer: the picks are the best groups before a row's own, for
     try check(&.{ 2, 9000, 2500, 20002 }, 3);
     // A prompt's rows, four of which share a read, and a last three.
     try check(&.{9001}, 131);
+    // As many of several users, whose rows do not begin at every fourth.
+    try check(&.{ 2600, 9000, 2100, 2500 }, 47);
     // Three pieces a row.
     try check(&.{70001}, 2);
 }

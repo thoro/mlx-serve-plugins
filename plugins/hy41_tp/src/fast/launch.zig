@@ -102,7 +102,8 @@ pub const Packed = struct {
     }
 
     /// `x` BF16 `[R, k]` times the matrix, up to 128 rows by the kit's kernel, more by MLX. That is also the quickest for a `few` rows, whose
-    /// words may then round otherwise than among more.
+    /// words may then round otherwise than among more. Past 128 rows most words are others in their last places than among fewer, since MLX
+    /// rounds every weight to BF16 there. Two calls of the kit's kernel would keep them; by its time for 128 rows they take twice MLX's.
     pub fn times(p: Packed, g: *Graph, x: Array, bits: c_int) !Array {
         if (bits != 8 or ops.shape(x)[0] > few) if (try kit.blocks.qmm.lane_qmm.qmm(x, p.w, p.scales, p.biases, @intCast(bits), group, g.s)) |y| return g.adopt(y);
         return g.qmm(x, p.w, p.scales, p.biases, group, bits);

@@ -452,11 +452,12 @@ const Experts = struct {
     h: Array,
     ids: [most]Array,
     weights: Array,
+    apart: bool,
 
     /// A layer's input is the layer before's output.
     pub fn build(x: *const Experts, g: *Graph, layers: usize, first: Array) !Array {
         var h = try g.add(x.h, try g.astype(first, .bfloat16));
-        for (x.ids[0..layers]) |ids| h = (try experts.half(g, &x.w, h, try behindRows(g, ids, h), x.weights)) orelse return error.Declined;
+        for (x.ids[0..layers]) |ids| h = (try experts.half(g, &x.w, h, try behindRows(g, ids, h), x.weights, x.apart)) orelse return error.Declined;
         return h;
     }
 };
@@ -532,7 +533,7 @@ fn half(io: std.Io, g: *Graph, w: *const experts.Weights, s: [2]usize, forms: bo
     var prng = std.Random.DefaultPrng.init(1);
     const rows = s[0] * s[1];
     const r: c_int = @intCast(rows);
-    var x: Experts = .{ .w = w.*, .h = try normal(g, &.{ r, hidden }, .bfloat16, 1), .ids = undefined, .weights = try normal(g, &.{ r, experts.topk }, .float32, 0.2) };
+    var x: Experts = .{ .w = w.*, .h = try normal(g, &.{ r, hidden }, .bfloat16, 1), .ids = undefined, .weights = try normal(g, &.{ r, experts.topk }, .float32, 0.2), .apart = s[1] == 1 };
     var named: usize = 0;
     for (&x.ids) |*a| {
         var ids: [experts.max_rows][experts.topk]u32 = undefined;
@@ -846,7 +847,7 @@ fn lanes(io: std.Io) !void {
 
 // ── a whole step ──
 
-/// What the parts above add up to in a decode step of the model's 42 layers, the first of them dense, for `group_ms` in rounds.zig: one user's
+/// What the parts above add up to in a decode step of the model's 42 layers, the first of them dense, for `trunk_ms` in rounds.zig: one user's
 /// rows up to 8, 16 users' from 16 on. One Mac cannot time the link: its sums and exchanges are an estimate here. A pass of the drafter stands
 /// beside it. Then what the first runs add, in the order a server meets them: a prompt's pass, steps of more and more rows, longer texts. Only a
 /// process that has run nothing else shows them all.

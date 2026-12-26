@@ -438,17 +438,17 @@ test "hy41_tp: MLX's limit for a command buffer is lifted for steps, not for pro
         m.split = .{ .gpu = &gpu, .target_mb = plugin.buffer_mb };
         var cache = try newCache();
         defer cache.deinit();
-        for ([_]c_int{ 200, 1, 8, 129, 1 }) |n| {
+        for ([_]c_int{ 200, 1, 8, 193, 192 }) |n| {
             _ = try b.g.adopt(try b.t.forward(&cache, try b.g.zeros(&.{ 1, n }, .int32), .{ .hidden = false }));
             errdefer std.debug.print("{d} rows\n", .{n});
-            try testing.expectEqual(@as(i32, if (n > 128) 50 else plugin.buffer_mb), Limits.mb);
+            try testing.expectEqual(@as(i32, if (n > 192) 50 else plugin.buffer_mb), Limits.mb);
         }
         // Blocks as unlike as in a draft round: their rows count, not the longest one's for all.
         var two = [_]driver.Cache{ try newCache(), try newCache() };
         defer for (&two) |*c| c.deinit();
-        for ([_][2]u32{ .{ 100, 90 }, .{ 100, 1 } }) |counts| {
+        for ([_][2]u32{ .{ 100, 93 }, .{ 100, 92 } }) |counts| {
             _ = try b.together(&b.g, &two, &.{ 0, 1 }, 100, &counts);
-            try testing.expectEqual(@as(i32, if (counts[1] > 28) 50 else plugin.buffer_mb), Limits.mb);
+            try testing.expectEqual(@as(i32, if (counts[1] > 92) 50 else plugin.buffer_mb), Limits.mb);
         }
     }
     try testing.expectEqual(50, Limits.mb);
@@ -705,12 +705,18 @@ fn expectInPlace(b: *Bench, cache: *driver.Cache, but: ?usize) !void {
 }
 
 test "hy41_tp: a step writes every layer's cache in place, whatever its place in the group" {
+    // MLX's pool may hand out a buffer that is a page too long, and an array in such a one is copied at every write.
+    var pool: usize = undefined;
+    try mlx.check(mlx.mlx_set_cache_limit(&pool, 0));
+    defer _ = mlx.mlx_set_cache_limit(&pool, pool);
+    try mlx.check(mlx.mlx_clear_cache());
     var b: Bench = undefined;
     try b.open(.{}, null, null);
     defer b.close();
     var cache = try newCache();
     defer cache.deinit();
-    try b.stray(&cache, 41);
+    // Of a cache of up to 16 KB MLX shares the rows that the forward asks to have copied.
+    for ([_]c_int{ 128, 128, 41 }) |rows| try b.stray(&cache, rows);
     try expectInPlace(&b, &cache, null);
 }
 
