@@ -625,7 +625,7 @@ fn checkAttentionUsers(m: *const dsv41.Dsv41Model) !void {
             }
             lo += count;
         }
-        const result = try attn.usersPartials(&sc, kern, m, q, &users, scale, attn.MAX_SPLITS);
+        const result = try attn.usersPartials(&sc, kern, m, q, &users, scale, total);
         if (k == 4) {
             try testing.expect(result == null);
             continue;
@@ -932,5 +932,7 @@ pub fn groups(comptime P: type, comptime pack: anytype) !void {
     try checkGroupCommit(rig.m.mdl);
     try rig.runAlone();
     for ([_]usize{ 6, 16 }) |n| try group(P, &rig, n);
+    // The rounds above took their index picks a request at a time, not a row at a time.
+    try testing.expect(rig.m.mdl.batch.picks_logged);
     rig.apart.print("group");
 }

@@ -1650,6 +1650,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     // request's first step.
     try warmTwin(m);
     m.batch = try batch.Kernels.init(gpa, m);
+    holdFirstTable(m);
     log.info("deepseek_v41: {d} layers, engram {d} layers, tensor rank {d} of {d}\n", .{ n_layers, m.engrams.len, opts.tp.rank, opts.tp.size });
     return m;
 }
@@ -1837,6 +1838,16 @@ fn keepEngramScales(m: *Dsv41Model) void {
         held += e.table.scales.len;
     }
     log.info("[dsv41-engram] rank={d} resident_scale_bytes={d} load_ms={d}\n", .{ m.tp.rank, held, crt.monotonicMs() - start });
+}
+
+/// A prompt waits for the first Engram table's rows right behind layer 0, for a later table's only layers after that. The
+/// first table's codes are read into the page cache where an eighth of RAM stays available beside them: that takes no
+/// memory from a request, since the system drops cached pages when one needs the room.
+fn holdFirstTable(m: *Dsv41Model) void {
+    if (m.engrams.len < 2) return;
+    const t = &m.engrams[0].table;
+    const lo, const hi = t.range();
+    if (engram.scaleCopyFits((hi - lo) * t.w_stride, system.getAvailableMemBytes(), system.getTotalMemBytes())) t.holdCodes();
 }
 
 fn droppedBytes(gpa: std.mem.Allocator, dir_path: []const u8, drafts: bool) !u64 {
@@ -5110,6 +5121,37 @@ pub fn fusedPicks(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, rows: *cons
     return out;
 }
 
+/// How many of `count` rows from position `p0` one launch of index picks takes: at most `dkern.max_rows`, all before
+/// the first key or all behind it, and all on one side of the length from which the candidate source keeps blocks.
+pub fn picksRun(g: dkern.topk.Geom, ratio: usize, p0: usize, count: usize) usize {
+    const kind = struct {
+        fn of(geom: dkern.topk.Geom, keys: usize) u2 {
+            return if (keys == 0) 0 else if (keys <= geom.kb * geom.bs) 1 else 2;
+        }
+    }.of;
+    var n: usize = 1;
+    while (n < @min(count, dkern.max_rows) and kind(g, (p0 + n + 1) / ratio) == kind(g, (p0 + 1) / ratio)) n += 1;
+    return n;
+}
+
+/// `fusedPicks` for a run of one state's rows (`picksRun`), their keys already pooled: one launch scores them all and one
+/// picks, each row over the keys it sees. `sh` holds the run's picks and blocks, `out` each row's own. False, with nothing
+/// moved: the kernels decline.
+pub fn picksTogether(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, w: A, q: A, p0: usize, sh: *Shared, out: []FusedReads) !bool {
+    const r: usize = m.ratio(li);
+    const nb = (p0 + out.len) / r;
+    if (nb == 0) return false;
+    const keys = try sc.keep(try st.layers[m.latest(li, Dsv41Model.isOwner)].idx_k.?.view(nb, sc.s));
+    sh.topk = try indexerFused(sc, m, li, w, q, keys, p0, r, sh) orelse return false;
+    const comp = &st.layers[m.latest(li, Dsv41Model.isKvSource)].comp.?;
+    for (out, 0..) |*o, k| o.* = .{
+        .comp = try sc.keep(try comp.view((p0 + k + 1) / r, sc.s)),
+        .topk = try sc.slice(sh.topk, 0, k, k + 1),
+        .fresh = null,
+    };
+    return true;
+}
+
 /// The window as it is now (a handle of its own, taken before the ring's write of `kv_row`)
 /// and those rows, what `dkern.attn.partialsFresh` reads.
 fn attnFresh(sc: *Scope, ls: *const LState, kv_row: A) !dkern.attn.Fresh {
@@ -6881,9 +6923,11 @@ fn sampleRows(m: *const Dsv41Model, hist: []const u32, ids: []const u32) ?[2]usi
             n[t] += 1;
         };
     }
+    // While the first table is held, the others' rows are read past the cache behind the layers before them.
+    const asks = if (m.engrams.len > 1 and m.engrams[0].table.holds()) 1 else m.engrams.len;
     var held: usize = 0;
     var asked: usize = 0;
-    for (m.engrams, 0..) |*e, t| {
+    for (m.engrams[0..asks], 0..) |*e, t| {
         held += e.table.cached(rows[t][0..n[t]]) orelse return null;
         asked += n[t];
     }

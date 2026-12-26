@@ -1332,6 +1332,7 @@ test {
     _ = @import("src/deepseek_v41/expert_vote.zig");
     _ = sampled;
     _ = @import("src/deepseek_v41/vision.zig");
+    _ = @import("src/deepseek_v41/engram.zig");
     _ = @import("src/deepseek_v41/engram_wide.zig");
     _ = @import("src/deepseek_v41/prompt/seq_split.zig");
     _ = @import("src/deepseek_v41/prompt/chunk_plan.zig");
