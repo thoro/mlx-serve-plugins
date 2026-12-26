@@ -443,12 +443,12 @@ test "hy41_tp: MLX's limit for a command buffer is lifted for steps, not for pro
             errdefer std.debug.print("{d} rows\n", .{n});
             try testing.expectEqual(@as(i32, if (n > 192) 50 else plugin.buffer_mb), Limits.mb);
         }
-        // Blocks as unlike as in a draft round: their rows count, not the longest one's for all.
+        // Blocks as unlike as in a draft round, which is a step however many rows it reads.
         var two = [_]driver.Cache{ try newCache(), try newCache() };
         defer for (&two) |*c| c.deinit();
         for ([_][2]u32{ .{ 100, 93 }, .{ 100, 92 } }) |counts| {
             _ = try b.together(&b.g, &two, &.{ 0, 1 }, 100, &counts);
-            try testing.expectEqual(@as(i32, if (counts[1] > 92) 50 else plugin.buffer_mb), Limits.mb);
+            try testing.expectEqual(plugin.buffer_mb, Limits.mb);
         }
     }
     try testing.expectEqual(50, Limits.mb);
@@ -596,6 +596,10 @@ test "hy41_tp gpu forward: the kernels together give what the plain path does, f
         .{ .who = &.{ 0, 2 }, .rows = 1 },
         .{ .who = &.{ 2, 0, 1 }, .rows = 8, .counts = &.{ 3, 8, 1 } },
         .{ .who = &.{ 0, 2, 1 }, .rows = 1 },
+        .{ .who = &every, .rows = 1 },
+        // Rounds past the decode kernels' rows: 208 unlike blocks' and 288.
+        .{ .who = &every, .rows = 16, .counts = &(@as([12]u32, @splat(16)) ++ [_]u32{ 1, 2, 3, 4, 5, 1 }) },
+        .{ .who = &every, .rows = 16, .counts = &@as([18]u32, @splat(16)) },
         .{ .who = &every, .rows = 1 },
     };
     for (calls, 0..) |call, i| {

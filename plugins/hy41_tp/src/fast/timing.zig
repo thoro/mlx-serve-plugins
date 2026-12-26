@@ -24,7 +24,7 @@ const Graph = l.Graph;
 const Stopwatch = kit.util.io_util.Stopwatch;
 
 pub const hidden = 3072;
-const groups = .{ .attention = attention, .router = router, .experts = routed, .streams = streams, .indexer = index, .drafter = drafter, .head = logits, .products = products, .lanes = lanes, .loads = loads, .steps = steps, .near = near, .blocks = blocks, .trials = tried, .wide = wide, .chains = @import("chains.zig").chains };
+const groups = .{ .attention = attention, .router = router, .experts = routed, .streams = streams, .indexer = index, .drafter = drafter, .head = logits, .products = products, .lanes = lanes, .loads = loads, .steps = steps, .near = near, .blocks = blocks, .trials = tried, .wide = wide, .crowd = crowd, .chains = @import("chains.zig").chains };
 
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
@@ -936,4 +936,172 @@ fn steps(io: std.Io) !void {
     std.debug.print("a prompt's 2048 rows without the link: {d:.0} ms\nfirst runs, ms more, each behind those before it:\n", .{ms[0]});
     for (at, firsts) |s, x| std.debug.print("  {d} rows: {d:.1}\n", .{ s[0] * s[1], x });
     for (long, longs) |tokens, x| std.debug.print("  1 row behind {d} tokens: {d:.1}\n", .{ tokens, x });
+}
+
+// ── steps of more than 128 rows ──
+
+/// Reads of the caches in calls of at most 16 users, as the model makes them; `parts` calls of `users` users with `per` rows each.
+const Crowd = struct {
+    parts: usize,
+    users: usize,
+    per: usize,
+
+    fn rows(c: Crowd) usize {
+        return c.parts * c.users * c.per;
+    }
+
+    fn of(c: Crowd, g: *Graph, x: Array, part: usize) !Array {
+        const n: c_int = @intCast(c.users * c.per);
+        const i: c_int = @intCast(part);
+        return g.sliceAxis(x, 0, i * n, (i + 1) * n);
+    }
+};
+
+const max_parts = 2;
+
+const CrowdAttention = struct {
+    const most = 12;
+    c: Crowd,
+    each: [most]struct { q: Array, angles: Array, kv_b: l.Packed, sinks: Array, kv: [max_parts][attn.max_users]Array },
+    rows: []const attn.Row,
+    picks: ?Array,
+    gate: Array,
+
+    pub fn build(x: *const CrowdAttention, g: *Graph, layers: usize, first: Array) !Array {
+        var out = try g.add(x.gate, try g.astype(first, .bfloat16));
+        for (x.each[0..layers]) |*e| {
+            const q = try g.add(e.q, out);
+            var parts: [max_parts]Array = undefined;
+            for (parts[0..x.c.parts], 0..) |*p, i| p.* = (try attn.attend(g, &.{
+                .q = try x.c.of(g, q, i),
+                .angles = try x.c.of(g, e.angles, i),
+                .kv_b = e.kv_b,
+                .kv = e.kv[i][0..x.c.users],
+                .rows = x.rows,
+                .picks = if (x.picks) |all| try x.c.of(g, all, i) else null,
+                .sinks = e.sinks,
+                .gate = try x.c.of(g, out, i),
+            })) orelse return error.Declined;
+            out = if (x.c.parts == 1) parts[0] else try g.concat(parts[0..x.c.parts], 0);
+        }
+        return out;
+    }
+};
+
+fn crowdAttended(io: std.Io, c: Crowd, h: c_int, picked: bool) !f64 {
+    var g = Graph.init(std.heap.c_allocator, mlx.gpuStream());
+    defer g.deinit();
+    const r: c_int = @intCast(c.rows());
+    const tokens: u32 = if (picked) 16384 else 2560;
+    var rows: [384]attn.Row = undefined;
+    for (rows[0 .. c.users * c.per], 0..) |*w, i| {
+        const at: u32 = @intCast(tokens - c.per + i % c.per);
+        const user: u32 = @intCast(i / c.per);
+        w.* = if (picked) .{ .user = user, .first = at / 4 * 4, .count = at % 4 + 1, .cap = tokens } else .{ .user = user, .first = at - 511, .count = 512, .cap = tokens, .token = at - 511 };
+    }
+    var x: CrowdAttention = .{ .c = c, .each = undefined, .rows = rows[0 .. c.users * c.per], .picks = null, .gate = try normal(&g, &.{ r, h * attn.value }, .bfloat16, 1) };
+    if (picked) {
+        const ids = try std.heap.c_allocator.alloc(i32, c.rows() * 511);
+        defer std.heap.c_allocator.free(ids);
+        for (ids, 0..) |*id, i| id.* = @intCast(i % 511 * 7);
+        x.picks = try g.fromSlice(i32, ids, &.{ r, 511 });
+    }
+    for (&x.each) |*e| {
+        e.* = .{
+            .q = try normal(&g, &.{ r, h * attn.value }, .bfloat16, 1),
+            .angles = try normal(&g, &.{ r, attn.rotary }, .float32, 1),
+            .kv_b = try matrix(&g, &.{h * (attn.key + attn.value)}, attn.latent, 8),
+            .sinks = try normal(&g, &.{h}, .float32, 1),
+            .kv = undefined,
+        };
+        for (e.kv[0..c.parts]) |*k| for (k[0..c.users]) |*a| {
+            a.* = try normal(&g, &.{ @intCast(tokens), attn.row_width }, .bfloat16, 1);
+        };
+    }
+    return time(io, CrowdAttention.most, 0, "{d} calls of {d} users x {d} rows, {d} heads", .{ c.parts, c.users, c.per, h }, &x);
+}
+
+const CrowdIndex = struct {
+    const most = 12;
+    c: Crowd,
+    q: Array,
+    share: Array,
+    angles: Array,
+    caches: [most][max_parts][attn.max_users]Array,
+    tokens: []const indexer.Token,
+
+    pub fn build(x: *const CrowdIndex, g: *Graph, layers: usize, first: Array) !Array {
+        var angles = try g.add(x.angles, first);
+        for (x.caches[0..layers]) |*c| {
+            var parts: [max_parts]Array = undefined;
+            for (parts[0..x.c.parts], 0..) |*p, i| p.* = (try indexer.picks(g, try x.c.of(g, x.q, i), try x.c.of(g, x.share, i), c[i][0..x.c.users], x.tokens, try x.c.of(g, angles, i))) orelse return error.Declined;
+            const picked = if (x.c.parts == 1) parts[0] else try g.concat(parts[0..x.c.parts], 0);
+            angles = try g.astype(try g.sliceAxis(picked, 1, 0, attn.rotary), .float32);
+        }
+        return angles;
+    }
+};
+
+fn crowdSearched(io: std.Io, c: Crowd) !f64 {
+    var g = Graph.init(std.heap.c_allocator, mlx.gpuStream());
+    defer g.deinit();
+    const texts = 20_000;
+    const r: c_int = @intCast(c.rows());
+    var tokens: [384]indexer.Token = undefined;
+    for (tokens[0 .. c.users * c.per], 0..) |*k, i| k.* = .{ .user = @intCast(i / c.per), .at = @intCast(texts - c.per + i % c.per) };
+    var x: CrowdIndex = .{ .c = c, .q = try normal(&g, &.{ r, indexer.heads * indexer.dim }, .bfloat16, 1), .share = try normal(&g, &.{ r, indexer.heads }, .bfloat16, 1), .angles = try normal(&g, &.{ r, attn.rotary }, .float32, 1), .caches = undefined, .tokens = tokens[0 .. c.users * c.per] };
+    for (&x.caches) |*e| for (e[0..c.parts]) |*k| for (k[0..c.users]) |*a| {
+        a.* = try normal(&g, &.{ texts, indexer.dim }, .bfloat16, 1);
+    };
+    return time(io, CrowdIndex.most, 0, "{d} calls of {d} users x {d} rows, {d} tokens", .{ c.parts, c.users, c.per, texts }, &x);
+}
+
+/// As `steps`, for rounds of 128 to 384 rows of 16 and 32 users, without the link. The caches are read in the calls the model makes, 16 users each;
+/// the experts by a plan and by the sorted gathers.
+fn crowd(io: std.Io) !void {
+    const at = [_]Crowd{
+        .{ .parts = 1, .users = 16, .per = 8 },  .{ .parts = 1, .users = 16, .per = 12 }, .{ .parts = 1, .users = 16, .per = 16 },
+        .{ .parts = 2, .users = 16, .per = 4 },  .{ .parts = 2, .users = 16, .per = 6 },  .{ .parts = 2, .users = 16, .per = 8 },
+        .{ .parts = 2, .users = 16, .per = 10 }, .{ .parts = 2, .users = 16, .per = 12 },
+    };
+    const names = [_][]const u8{ "window reads", "indexed reads", "pick of the groups", "attention's matrices", "router", "streams", "dense layer, head", "experts, a plan", "experts, sorted" };
+    var ms: [at.len][names.len]f64 = undefined;
+    var g = Graph.init(std.heap.c_allocator, mlx.gpuStream());
+    defer g.deinit();
+    var w = try expertsOf(&g, 4);
+    w.blocks = .{ .gate_up = try inBlocks(&g, w.gate_up), .down = try inBlocks(&g, w.down) };
+    var gates: Router = try .init(&g);
+    var sites: Sites = try .init(&g);
+    var wide_heads: Matrices = try .init(&g, 32);
+    var few_heads: Matrices = try .init(&g, 16);
+    var dense: Dense = try .init(&g, 6912, 8);
+    var top: Head = try .init(&g);
+    defer experts.planned = experts.round_plan_rows;
+    for (at, &ms) |c, *m| {
+        const rows = c.rows();
+        const s = [2]usize{ c.parts * c.users, c.per };
+        try sites.rows(&g, @intCast(rows));
+        top.x = try normal(&g, &.{ @intCast(rows), hidden }, .bfloat16, 1);
+        m[0] = 30 * try crowdAttended(io, c, 32, false);
+        m[1] = 12 * try crowdAttended(io, c, 16, true);
+        m[2] = 12 * try crowdSearched(io, c);
+        m[3] = 30 * try wide_heads.at(io, &g, rows) + 12 * try few_heads.at(io, &g, rows);
+        m[4] = 41 * try gates.at(io, &g, rows);
+        m[5] = 84 * try time(io, Sites.most, 0, "{d} rows, streams", .{rows}, &sites);
+        m[6] = try dense.at(io, &g, @intCast(rows)) + try time(io, Head.most, 0, "{d} rows, head", .{rows}, &top);
+        for ([_]c_int{ 384, 0 }, m[7..9]) |most, *x| {
+            experts.planned = most;
+            // Up to `decode_rows` rows there is only the plan.
+            x.* = 41 * try half(io, &g, &w, s, false);
+        }
+    }
+    // For the script that chooses the cap, a line a load.
+    for (at, ms) |c, m| {
+        std.debug.print("crowd {d} {d}", .{ c.parts * c.users, c.rows() });
+        for (m) |x| std.debug.print(" {d:.2}", .{x / 1e3});
+        std.debug.print("\n", .{});
+    }
+    std.debug.print("crowd-names", .{});
+    for (names) |n| std.debug.print("|{s}", .{n});
+    std.debug.print("\n", .{});
 }

@@ -3,12 +3,14 @@
 // (r * TOPK + j) by expert, each expert's in slot order. A slot's place is a popcount over the rows of its expert, so no thread walks every slot.
 // copied_from: plugins/dsv41_tp/src/deepseek_v41/kernels/dec_moe_fp4_twin_plan.metal; edits: a router names an expert once a row and
 // only experts that exist, so the walk over repeated ones is gone; no counter.
-constexpr uint NMAX = ROWS * TOPK, BW = ROWS / 32;
+// Past 192 rows the threadgroup's memory has no room for the picks, which are read twice then.
+constexpr bool KEPT = ROWS <= 192;
+constexpr uint BW = ROWS / 32;
 const uint tid = thread_index_in_threadgroup;
 const uint lane = thread_index_in_simdgroup;
 const uint sg = simdgroup_index_in_threadgroup;
 const uint n = ids_shape[0] * TOPK;
-threadgroup uint keys[NMAX];
+threadgroup uint keys[KEPT ? ROWS * TOPK : 1];
 threadgroup uint first[E];
 threadgroup uint2 sums[TPG / 32];
 threadgroup atomic_uint rows[E * BW];
@@ -16,7 +18,7 @@ for (uint e = tid; e < uint(E) * BW; e += TPG) atomic_store_explicit(&rows[e], 0
 threadgroup_barrier(mem_flags::mem_threadgroup);
 for (uint i = tid; i < n; i += TPG) {
   const uint key = uint(ids[i]), r = i / TOPK;
-  keys[i] = key;
+  if (KEPT) keys[i] = key;
   atomic_fetch_or_explicit(&rows[key * BW + (r >> 5)], 1u << (r & 31u), memory_order_relaxed);
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
@@ -46,7 +48,7 @@ if (tid == 0) {
   plan[1 + total.y] = total.x;
 }
 for (uint i = tid; i < n; i += TPG) {
-  const uint key = keys[i], r = i / TOPK;
+  const uint key = KEPT ? keys[i] : uint(ids[i]), r = i / TOPK;
   uint before = 0;
   for (uint b = 0; b <= (r >> 5); ++b) {
     const uint v = atomic_load_explicit(&rows[key * BW + b], memory_order_relaxed);

@@ -31,7 +31,7 @@ fn picks(host: *tk.Host, rows: usize, among: u32) ![]u32 {
 /// Every slot once, in passes of up to `span` of one expert.
 fn expectPlan(plan: []const u32, ids: []const u32) !void {
     const slots = ids.len;
-    var seen: [experts.decode_rows * topk]bool = @splat(false);
+    var seen: [384 * topk]bool = @splat(false);
     try t.expect(plan[0] >= 1 and plan[0] <= slots);
     try t.expectEqual(0, plan[1]);
     for (plan[1..][0..plan[0]], plan[2..][0..plan[0]]) |a, b| {
@@ -166,21 +166,26 @@ fn some(g: *l.Graph, w: *const experts.Weights, h: []const f32, ids: []const u32
     return tk.words(g, (try experts.half(g, w, x, picked, by, apart)) orelse return error.Declined);
 }
 
-/// `m` times the rows of `x`, half of them a call.
-fn twice(g: *l.Graph, m: l.Packed, x: l.Array) !l.Array {
+/// `m` times the rows of `x` in calls of no more than the kit's kernel takes.
+fn parted(g: *l.Graph, m: l.Packed, x: l.Array) !l.Array {
     const r = kit.mlx_ops.shape(x)[0];
-    const cut = @divTrunc(r, 2);
-    return g.concat(&.{ try m.times(g, try g.sliceAxis(x, 0, 0, cut), 8), try m.times(g, try g.sliceAxis(x, 0, cut, r), 8) }, 0);
+    const calls = @divTrunc(r - 1, kit.blocks.qmm.lane_qmm.MAX_ROWS) + 1;
+    var out: [4]l.Array = undefined;
+    for (out[0..@intCast(calls)], 0..) |*o, i| {
+        const at: c_int = @intCast(i);
+        o.* = try m.times(g, try g.sliceAxis(x, 0, @divTrunc(at * r, calls), @divTrunc((at + 1) * r, calls)), 8);
+    }
+    return g.concat(out[0..@intCast(calls)], 0);
 }
 
-/// The words of `half` for all rows, its three products in two calls each, so that the kit's kernel takes twice as many rows.
-fn halved(g: *l.Graph, w: *const experts.Weights, h: []const f32, ids: []const u32, wts: []const f32, rows: usize) ![]const u16 {
+/// The words of `half` for all rows, its three products cut into calls, so that the kit's kernel takes them at any number of rows.
+fn inCalls(g: *l.Graph, w: *const experts.Weights, h: []const f32, ids: []const u32, wts: []const f32, rows: usize) ![]const u16 {
     const r: c_int = @intCast(rows);
     const x = try tk.bf16Array(g, h, &.{ r, hidden });
     const picked = try g.fromSlice(u32, ids, &.{ r, topk });
     const by = try g.fromSlice(f32, wts, &.{ r, topk });
-    const sum = (try experts.joined(g, w, try twice(g, w.latent, x), try twice(g, w.shared, x), picked, by, false)) orelse return error.Declined;
-    return tk.words(g, try twice(g, w.close, sum));
+    const sum = (try experts.joined(g, w, try parted(g, w.latent, x), try parted(g, w.shared, x), picked, by, false)) orelse return error.Declined;
+    return tk.words(g, try parted(g, w.close, sum));
 }
 
 fn check(b: *Block, rows: usize, among: u32, look: []const usize) !void {
@@ -193,7 +198,7 @@ fn check(b: *Block, rows: usize, among: u32, look: []const usize) !void {
     const wts = try b.host.alloc(f32, rows * topk);
     for (wts) |*v| v.* = 0.1 + 0.3 * b.host.prng.random().float(f32);
     const ids_array = try g.fromSlice(u32, ids, &.{ r, topk });
-    const decode = rows <= experts.decode_rows;
+    const decode = r <= experts.planned;
     if (decode) {
         const plan = try g.contiguous(try experts.plan(&g, ids_array, r, bank));
         try kit.mlx_ops.eval(plan);
@@ -209,8 +214,8 @@ fn check(b: *Block, rows: usize, among: u32, look: []const usize) !void {
     }
     const got = try some(&g, &w, h, ids, wts, 0, rows, false);
     // Past the rows the kit's kernel takes, MLX makes the three products and rounds their weights to BF16 first: `got` then has other words.
-    // The plugin's own kernels promise the same ones there too, which shows once the kit's kernel multiplies, in two calls.
-    const by_kit = if (decode and rows > kit.blocks.qmm.lane_qmm.MAX_ROWS) try halved(&g, &w, h, ids, wts, rows) else got;
+    // The plugin's own kernels promise the same ones there too, which shows once the kit's kernel multiplies, in several calls.
+    const by_kit = if (decode and rows > kit.blocks.qmm.lane_qmm.MAX_ROWS) try inCalls(&g, &w, h, ids, wts, rows) else got;
     for (look) |i| {
         var want: [hidden]f64 = undefined;
         b.want(h[i * hidden ..][0..hidden], ids[i * topk ..][0..topk], wts[i * topk ..][0..topk], &want);
@@ -242,6 +247,19 @@ test "hy41_tp gpu experts: 4 bits at 1 to 192 rows, with experts more rows picke
     try check(&b, 128, 24, &.{ 64, 127 });
     try check(&b, 129, 24, &.{ 0, 128 });
     try check(&b, 192, 24, &.{ 127, 128, 191 });
+}
+
+test "hy41_tp gpu experts: a plan of 193 to 384 rows gives each row the words it has among few, and the sorted gathers the same sums" {
+    try tk.needNax();
+    defer experts.planned = experts.round_plan_rows;
+    for ([_]c_int{ 384, experts.decode_rows }) |most| {
+        experts.planned = most;
+        var b = try Block.init(4);
+        defer b.host.deinit();
+        try check(&b, 193, 24, &.{ 0, 191, 192 });
+        try check(&b, 256, 24, &.{ 128, 255 });
+        try check(&b, 384, 24, &.{ 0, 255, 256, 383 });
+    }
 }
 
 test "hy41_tp gpu experts: 5 to 8 rows take other kernels where each is another request's, no others do" {

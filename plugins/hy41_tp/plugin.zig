@@ -11,7 +11,8 @@ const drafter = @import("src/drafter.zig");
 const rounds = @import("src/rounds.zig");
 const weights = @import("src/weights.zig");
 const launch = @import("src/fast/launch.zig");
-const decode_rows = @import("src/fast/experts.zig").decode_rows;
+const fast = @import("src/fast/fast.zig");
+const decode_rows = fast.experts.decode_rows;
 pub const config = @import("config.zig");
 
 /// Shown at install and in Settings.
@@ -73,6 +74,12 @@ pub const Model = struct {
             .model = m,
             .forward = &forward,
             .side = .{ .layers = d.facts.targets, .picks = picks },
+        };
+        for (w.layers) |*l| switch (l.mlp) {
+            .experts => |*e| if (e.gate_up.bits != 0 and !fast.experts.anyRows(e.gate_up.bits, w.cfg.swiglu_limit)) {
+                m.rounds.?.most = decode_rows;
+            },
+            .dense => {},
         };
         w.side = &m.rounds.?.side;
     }
@@ -170,7 +177,7 @@ fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv
     var rows: usize = if (counts.len > 0) 0 else f.rows * @max(f.slots.len, 1);
     for (counts) |n| rows += n;
     // Not for a prompt: a command buffer keeps the memory of all its launches until it is over.
-    m.split.follow(rows <= decode_rows);
+    m.split.follow(counts.len > 0 or rows <= decode_rows);
     const v = run.tableForward(trunk.Trunk, &m.base, f, out);
     if (m.rounds) |*r| r.remember(f, v.isOk()) catch |e| return .named(.failed, @errorName(e));
     return v;
