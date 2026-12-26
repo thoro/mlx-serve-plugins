@@ -23,6 +23,7 @@ plugins names the server commit in its own `MLX_SERVE_REF`.
 
 | Server release | Plugin release that fits it |
 |---|---|
+| `mac-NEXT` | `pair-NEXT` |
 | `mac-20261225` | `hy41_tp-0.1.0` |
 | `mac-20261224`, `mac-20261224b` | `pair-20261224` |
 
