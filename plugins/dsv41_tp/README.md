@@ -117,7 +117,7 @@ gather of the table rows the other Mac holds, and the end of a step gathers each
 A greedy round gathers each row's best score and token instead, and a sampled one a few drawn tokens and their masses.
 A step over many requests makes the same exchanges as a step of one, with a row for each request.
 
-A round verifies up to 128 rows, or 256 where the server draws the tokens. When its drafts do not fit, the ones most
+A round verifies up to 256 rows; past 128 a greedy one takes only drafts likely enough to pay for their row. When its drafts do not fit, the ones most
 likely to hold stay. Both Macs decide this from the same gathered numbers, and keep the same tokens.
 
 The same batch gives the same bits again. Another batch shape rounds differently, so a request's tokens can differ

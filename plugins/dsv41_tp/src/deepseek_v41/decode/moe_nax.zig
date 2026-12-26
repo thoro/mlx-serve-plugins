@@ -1,4 +1,4 @@
-//! A rank's experts on the matrix units, for calls of up to 128 rows: up to sixteen slots of an expert a pass, its
+//! A rank's experts on the matrix units, for calls of up to 256 rows: up to sixteen slots of an expert a pass, its
 //! weights read and decoded once for all of them. The sums round in another order than `moe_fp4`'s.
 
 const std = @import("std");
@@ -10,10 +10,11 @@ const fp4 = @import("moe_fp4.zig");
 
 const A = mlx.mlx_array;
 
-pub const max_rows = 128;
+/// The most rows of a round, and of one launch of the experts. The plan of 384 experts takes 21.5 KB of threadgroup memory at 256.
+pub const max_rows = 256;
 
 /// The most rows of a draft group: thirty-two requests with five drafts each.
-pub const draft_rows = 160;
+pub const draft_rows = @max(160, max_rows);
 /// Slots a pass, and rows a shared pass: the matrix unit's tile.
 const span = 16;
 
@@ -221,10 +222,10 @@ test "moe nax: gate/up pulls its items only where the cores are known and the it
     try std.testing.expectEqual(0, pullers(8000, 0));
 }
 
-test "moe nax: serves 33 to 128 rows of a round, to 160 of a draft group" {
+test "moe nax: serves a round from 33 rows to its limit, and a draft group of thirty-two requests" {
     for (0..max_rows + 65) |rows| {
-        try std.testing.expectEqual(rows >= 33 and rows <= 128, serves(rows));
-        try std.testing.expectEqual(rows >= 33 and rows <= 160, servesDraft(rows));
+        try std.testing.expectEqual(rows >= 33 and rows <= max_rows, serves(rows));
+        try std.testing.expectEqual(rows >= 33 and rows <= draft_rows, servesDraft(rows));
     }
 }
 
@@ -245,7 +246,7 @@ test "moe nax: both launches match the twin launches to rounding, with full and 
     var key = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(key);
     try mlx.check(mlx.mlx_random_key(&key, 5));
-    for ([_]usize{ 33, 40, 64, 128, 160 }) |rows| {
+    for ([_]usize{ 33, 40, 64, 128, 160, 192, 256 }) |rows| {
         const g: fp4.Up = .{ .rows = rows, .k = k, .n = n, .topk = topk, .experts = few, .w = try bits(&sc, &.{ few, 2 * n, k / 8 }, 1), .s = try scaleBytes(&sc, &.{ few, 2 * n, k / 32 }, 2), .sw = sw, .ss = try scaleBytes(&sc, &.{ 2 * n, k / 32 }, 4) };
         const d: fp4.Down = .{ .k = n, .n = k, .hc = 1, .nc = fp4.downCols(n, k, 1).?, .w = try bits(&sc, &.{ few, k, n / 8 }, 6), .s = try scaleBytes(&sc, &.{ few, k, n / 32 }, 7), .sw = dw, .ss = try scaleBytes(&sc, &.{ k, n / 32 }, 9) };
         var routes: [draft_rows][topk]u32 = undefined;

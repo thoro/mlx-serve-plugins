@@ -116,7 +116,7 @@ test "wide proj: declines what it does not serve" {
     const none: Kernel = .{ .handle = undefined };
     const w = try sc.ones(&.{ 32, 32 }, .uint32);
     const l: dsv41.Lin = .{ .w = w, .s = w, .qp = .{ .bits = 8, .group_size = 32, .mode = .mxfp8 } };
-    for ([_][]const c_int{ &.{ 32, 128 }, &.{ 129, 128 }, &.{ 64, 64 }, &.{ 2, 64, 128 } }) |shape| try testing.expectEqual(null, try none.apply(&sc, &l, try sc.ones(shape, .bfloat16)));
+    for ([_][]const c_int{ &.{ 32, 128 }, &.{ most + 1, 128 }, &.{ 64, 64 }, &.{ 2, 64, 128 } }) |shape| try testing.expectEqual(null, try none.apply(&sc, &l, try sc.ones(shape, .bfloat16)));
     try testing.expectEqual(null, try none.apply(&sc, &l, try sc.ones(&.{ 64, 128 }, .float32)));
     try testing.expectEqual(null, try none.apply(&sc, &.{ .w = w }, try sc.ones(&.{ 64, 128 }, .bfloat16)));
     var other = l;
@@ -136,7 +136,7 @@ fn check(gpa: std.mem.Allocator, k: Kernel, p: Case) !void {
     var sc = dsv41.Scope.init(gpa, mlx.gpuStream());
     defer sc.deinit();
     const l = try weights(&sc, p.groups, p.n, p.k);
-    for ([_]usize{ 33, 48, 49, 64, 85, 96, 113, 128 }) |rows| {
+    for ([_]usize{ 33, 48, 49, 64, 85, 96, 113, 128, 192, 256 }) |rows| {
         const x = try inputs(&sc, p.groups, rows, p.k);
         const want = try product(&sc, &l, x);
         const got = try k.apply(&sc, &l, x) orelse return error.WideDeclined;

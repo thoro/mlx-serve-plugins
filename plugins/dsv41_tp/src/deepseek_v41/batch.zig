@@ -64,7 +64,7 @@ fn buildSplitMerge() !mlx.mlx_fast_metal_kernel {
 
 /// What a step over several requests launches that one request's step does not.
 pub const Kernels = struct {
-    /// One hc expand for the FFN mixes of 17 to 128 rows.
+    /// One hc expand for the FFN mixes of 17 rows to a round's limit.
     wide_hc: bool = false,
     /// The experts' matrix-unit launches at `dkern.moe_nax.serves` rows; null: the twin launches in parts of `dsv41.tp_moe_cap`.
     moe_nax: ?dkern.moe_nax.Kernels = null,
@@ -994,13 +994,13 @@ fn rowAttention(sc: *Scope, m: *Model, b: *Step, li: usize, x: A, sa: *Split) !A
 }
 
 fn useWideHc(k: *const Kernels, n: usize) bool {
-    return k.wide_hc and n > dsv41.region_rows and n <= 128;
+    return k.wide_hc and n > dsv41.region_rows and n <= dkern.moe_nax.max_rows;
 }
 
-test "dsv41_tp batch: one hc expand serves the FFN mixes of 17 to 128 rows on the release's shape alone" {
+test "dsv41_tp batch: one hc expand serves the FFN mixes of 17 rows to a round's limit on the release's shape alone" {
     for ([_]bool{ false, true }) |enabled| {
         const k: Kernels = .{ .wide_hc = enabled };
-        for (0..max_rows + 1) |n| try std.testing.expectEqual(enabled and n >= 17 and n <= 128, useWideHc(&k, n));
+        for (0..max_rows + 1) |n| try std.testing.expectEqual(enabled and n >= 17 and n <= dkern.moe_nax.max_rows, useWideHc(&k, n));
     }
 }
 
