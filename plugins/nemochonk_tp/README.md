@@ -75,7 +75,9 @@ and 0.53 s without it (0.1.0). Leave the flag out if steady output matters more.
 
 ## 0.2.1
 
-The same code as 0.2.0, built for the server [`mac-20261227`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261227). Use it only with that server.
+The code of 0.2.0 with one change, built for the server [`mac-20261227`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261227). Use it only with that server.
+
+It keeps 8 GB of freed buffers for the next step, where that server gives a pair up to 16. `MLX_SERVE_CACHE_LIMIT` in the environment of both Macs sets another limit.
 
 ## Changes in 0.2.0, since 0.1.0
 
