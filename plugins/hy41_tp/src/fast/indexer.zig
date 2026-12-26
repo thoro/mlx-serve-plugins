@@ -153,10 +153,10 @@ pub const Form = struct {
     blocks: bool,
 
     /// Fewer rows or groups than these are quicker by the first form.
-    pub const wide_rows = 256;
-    pub const wide_groups = 2048;
-    pub const block_rows = 256;
-    pub const block_groups = 8192;
+    pub const wide_rows = 192;
+    pub const wide_groups = 8191;
+    pub const block_rows = 64;
+    pub const block_groups = 8190;
 
     /// The form for `tokens` of `users` users that score up to `n` groups.
     pub fn of(tokens: []const Token, users: usize, n: usize) Form {
