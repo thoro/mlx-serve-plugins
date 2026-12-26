@@ -7,7 +7,7 @@ two Macs (`--dist tensor`). Text only. The release's own drafter, DFly2.1, is on
 
 | This plugin | Server |
 |---|---|
-| `hy41_tp` 0.3.0 | [`mac-20261226`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261226), commit `59d543af5` |
+| `hy41_tp` 0.3.0, in [`pair-20261227`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261227) | [`mac-20261227`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261227), commit `3f07e3416` |
 | `hy41_tp` 0.2.0, in [`pair-20261226`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261226) | [`mac-20261226`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261226), commit `59d543af5` |
 | `hy41_tp-0.1.0` | [`mac-20261225`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261225), commit `d264eceb8` |
 
@@ -21,6 +21,8 @@ two Macs (`--dist tensor`). Text only. The release's own drafter, DFly2.1, is on
   41.8 GB more, 121.7 GB together. It does so only where two contexts of 1,048,576 tokens and 20 GB of kept prompts still fit; the load says which in one line.
 - Peak with the second copy (0.3.0), context 1,048,576: two conversations of 998,368 tokens each, answered at the same time, took 190.6 GB on the first Mac
   and 173.6 GB on the second. The least free memory was 26 % and 22 %, nothing was swapped out and no request was refused.
+  That run used the server of `mac-20261226`, which keeps up to 8 GB of freed buffers. `mac-20261227` keeps up to 16 GB, so up to 8 GB more can be taken. Two such
+  conversations were not tried with it.
 - Peak without it (builds before 0.3.0): 87 GB with a prompt of 131,000 tokens, 129.5 GB with one of 1,040,000 tokens. Three hours of serving with a context
   of 1,048,576, 32 requests at once and a prompt cache of 32 GB peaked at 126.8 GB.
 - Disk: the release is 441 GB, both packs together are 162 GB. Each Mac needs only its own pack, 81 GB.
@@ -47,7 +49,7 @@ Copy `packs/rank0` to the first Mac and `packs/rank1` to the second, under **the
 
 ## Install and start
 
-On both Macs, with the server of `mac-20261226`:
+On both Macs, with the server of `mac-20261227`:
 
 ```sh
 ./mlx-serve plugin install libhy41_tp.dylib
