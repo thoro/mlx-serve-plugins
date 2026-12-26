@@ -94,7 +94,49 @@ its own codes, and the pack's weights, which score the picks again.
 
 Rank zero reads the vision tower from the pack for each image and frees it afterwards.
 
-## Changes since 0.6.0
+## Speed, 1 to 32 users
+
+<!-- numbers-dsv41 -->
+<!-- /numbers-dsv41 -->
+
+## Changes since 0.6.1
+
+- The load reads the codes of the first Engram table, 49 GB on each Mac, into the system's file cache, if an eighth of the memory stays available
+  beside them. A prompt needs that table first. The system can take this memory back at any time.
+- A round with drafts scores and picks the index blocks of all rows of a request in one launch. Before, each row had its own.
+- In steps of 256 threadgroups and more the attention runs with four SIMD groups in each instead of sixteen.
+- The decode kernels read BF16 as a type of its own.
+- The server of `MLX_SERVE_REF` keeps up to 16 GB of freed buffers for a pair, before 8 GB. The numbers below include that.
+
+Two M5 Ultra with 80 GPU cores and 256 GB each, 26 December, greedy, `DSV41TP_EXPERT_VOTE=3,1,65`, one load of each version. First token of a new prompt, median of three:
+
+| New tokens | 0.6.1 | 0.6.2 | Change |
+|---|---|---|---|
+| 8K | 1,059 ms | 1,020 ms | -4 % |
+| 32K | 3,564 ms | 3,212 ms | -10 % |
+| 44K | 5,146 ms | 4,341 ms | -16 % |
+| 109K | 11,060 ms | 10,571 ms | -4 % |
+
+Tokens a second of all requests together, with drafts. The first task is to write a piece of code from the prompt again; three quarters
+of the tokens came from copied drafts (the server's log), so drafts hit far more often than in new text:
+
+| | 1 request, 0.6.1 | 0.6.2 | 16 at once, 0.6.1 | 0.6.2 |
+|---|---|---|---|---|
+| Write code from the prompt again | 269 | 278 | 1,242 | 1,255 |
+| the same behind prompts of 32K tokens | | | 1,157 | 1,208 |
+| A new story | 84 | 85 | 499 | 515 |
+| A new Python module | 179 | 185 | 977 | 978 |
+| Without drafts, code again | 80.9 | 81.6 | 353.7 | 356.9 |
+
+The single waves of the two versions overlap for 16 stories, 16 modules and 16 short pieces of code.
+
+**Which words come back:** without drafts, one request at a time, 12 of 12 replies were the same after a second start of one version, and the same in
+0.6.1 and 0.6.2. With drafts two starts of one version need not write the same words: 1 of 12 replies was the same, in 0.6.1 and in 0.6.2.
+
+**Memory:** two conversations of 998,921 tokens each, answered at the same time, took 182.5 GB on the first Mac and 180.1 GB on the second. The least
+free memory was 24 % and 18 %, and nothing was swapped out.
+
+## Changes from 0.6.0 to 0.6.1
 
 - A request that decoded beside too many others, or beside one that cannot draft, drafts again once they have left. 0.6.0 freed what its
   drafter reads, so the request stayed without drafts to its end. This also needs the server's half, which the commit in `MLX_SERVE_REF` has.

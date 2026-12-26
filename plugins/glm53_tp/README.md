@@ -56,8 +56,21 @@ experts, layer capture. There are no settings.
   `MLX_SERVE_REF`. A server from before that commit's `folds_prompt_tail` for tensor groups does not save the prompts this version reads, and other
   servers can misread the plugin's abilities without an error.
 - Two Macs with 256 GB, joined over Thunderbolt. A rank holds about 161 GB of weights.
+  Use the same chip and the same macOS on both: where Metal allows fewer than 1,024 threads a group, `hc_pre` adds its parts
+  in another order, so two unlike Macs can round the same row differently, and no error says so.
 
-## Changes since 0.2.0
+## Speed, 1 to 32 users
+
+<!-- numbers-glm -->
+<!-- /numbers-glm -->
+
+## 0.3.1
+
+The code of 0.3.0 with one change, built for the server [`mac-20261227`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261227). Use it only with that server.
+
+It keeps 8 GB of freed buffers for the next step, where that server gives a pair up to 16. `MLX_SERVE_CACHE_LIMIT` in the environment of both Macs sets another limit.
+
+## Changes in 0.3.0, since 0.2.0
 
 - Up to 16 requests draft together. Before, four or more wrote without drafts. In a round of more than 16 rows a greedy reply can part from the
   one the request gets alone, where two tokens are nearly equal; one to three requests keep it word for word.

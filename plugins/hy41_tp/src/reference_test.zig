@@ -618,6 +618,40 @@ test "hy41_tp gpu forward: the kernels together give what the plain path does, f
     }
 }
 
+test "hy41_tp gpu forward: a load without room for the experts' blocks says the same words as one with them" {
+    try @import("fast/testkit.zig").needNax();
+    const machine = kit.system.memoryOverrides();
+    const was = machine.*;
+    defer machine.* = was;
+    var benches: [2]Bench = undefined;
+    var opened: usize = 0;
+    defer for (benches[0..opened]) |*b| b.close();
+    for (&benches, [_]u64{ 1 << 40, 1 << 30 }, [_]bool{ true, false }) |*b, bytes, on| {
+        machine.device_working_set = bytes;
+        try b.openOn(mlx.gpuStream(), .{ .bits = 4, .released = true, .wide = true }, null, null);
+        opened += 1;
+        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
+        for (m.base.weights.layers) |*layer| if (layer.mlp == .experts) try testing.expectEqual(on, layer.mlp.experts.blocks != null);
+    }
+    var caches: [2][3]driver.Cache = undefined;
+    for (&caches) |*cs| for (cs) |*c| {
+        c.* = try newCache();
+    };
+    defer for (&caches) |*cs| for (cs) |*c| c.deinit();
+    for ([_]struct { []const usize, u32 }{ .{ &.{0}, 600 }, .{ &.{1}, 40 }, .{ &.{2}, 9 }, .{ &.{0}, 1 }, .{ &.{ 0, 1, 2 }, 1 }, .{ &.{ 1, 0, 2 }, 8 } }) |call| {
+        var g = benches[0].g.scope();
+        defer g.deinit();
+        const with = try benches[0].together(&g, &caches[0], call[0], call[1], &.{});
+        const without = try benches[1].together(&g, &caches[1], call[0], call[1], &.{});
+        const same = try g.call(mlx.mlx_array_equal, .{ with, without, false });
+        try ops.eval(same);
+        var yes: bool = undefined;
+        try mlx.check(mlx.mlx_array_item_bool(&yes, same));
+        errdefer std.debug.print("{d} rows of {d} users\n", .{ call[1], call[0].len });
+        try testing.expect(yes);
+    }
+}
+
 /// The most memory that a pass over `ids` takes beside what is there before it.
 fn taken(b: *Bench, cache: *driver.Cache, ids: A) !u64 {
     var before: usize = undefined;
