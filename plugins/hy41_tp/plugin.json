@@ -2,12 +2,12 @@
   "name": "hy41_tp",
   "title": "Hy4.1-flash - text on two Macs",
   "kind": "model",
-  "version": "0.1.0",
+  "version": "0.2.0",
   "summary": "The text model of Tencent's Hy4.1-flash (hy_v4_flash), split over two Macs by tensor (--dist tensor): four residual streams, gated latent attention with an index over all tokens or a window, routed experts in a latent space, and Engram's n-gram tables. With the release's own drafter, DFly2.1.",
   "models": [
     "tencent/Hy4.1-flash in this plugin's own weight layout (README): affine matrices and FP8 Engram rows, cut for one rank by tools/cut.py; the release's INT4 pack and EXL3 packs are refused by name"
   ],
-  "requires_mlx_serve": "the server release mac-20261225 of thoro/mlx-serve, commit d264eceb8 (MLX_SERVE_REF); no other server is tested",
+  "requires_mlx_serve": "the server release mac-NEXT of thoro/mlx-serve, commit 59d543af5 (MLX_SERVE_REF); no other server is tested",
   "fixture": "kit",
   "test_step": "test",
   "license": "MIT"

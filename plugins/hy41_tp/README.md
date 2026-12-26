@@ -7,12 +7,11 @@ two Macs (`--dist tensor`). Text only. The release's own drafter, DFly2.1, is on
 
 | This plugin | Server |
 |---|---|
+| `hy41_tp` 0.2.0, in `pair-NEXT` | `mac-NEXT`, commit `59d543af5` |
 | `hy41_tp-0.1.0` | [`mac-20261225`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261225), commit `d264eceb8` |
 
-- **Do not load it into `mac-20261224` or `mac-20261224b`.** The plugins of `pair-20261224` (`dsv41_tp`, `nemochonk_tp`, `glm53_tp`) do not
-  fit `mac-20261225` either. These servers number the plugin's abilities in another order under the same interface version, so a wrong pairing
-  loads without an error and is misread.
-- Take the other pair plugins out of `~/.mlx-serve/plugins` before you start `mac-20261225`, or give it a home folder of its own.
+- **Use only these pairs.** Servers number the plugin's abilities in another order under the same interface version, so a wrong pairing loads
+  without an error and is misread. That goes for every pair plugin in `~/.mlx-serve/plugins`, not only for this one.
 
 ## What it needs
 
@@ -43,7 +42,7 @@ Copy `packs/rank0` to the first Mac and `packs/rank1` to the second, under **the
 
 ## Install and start
 
-On both Macs, with the server of `mac-20261225`:
+On both Macs, with the server of `mac-NEXT`:
 
 ```sh
 ./mlx-serve plugin install libhy41_tp.dylib
@@ -77,9 +76,26 @@ curl http://127.0.0.1:11234/v1/chat/completions -H 'Content-Type: application/js
 
 Both logs say `hy41_tp: kernels on; drafter on`. `--no-mtp` on the first Mac turns the drafter off.
 
+## Changes since 0.1.0
+
+- A new prompt is read faster: its passes go through in two halves, so that one half computes while the other's sums cross the link.
+- A draft round of many requests reads up to 192 tokens, 128 before.
+- A group whose drafts do not pay waits twice as long after each try that fails, up to 128 rounds.
+
+Milliseconds to the first token, two M5 Ultra with 256 GB each, one load each on 26 December:
+
+| New tokens of a prompt | 0.1.0 | 0.2.0 |
+|---|---|---|
+| 8K | 1,693 | 1,475 |
+| 32K | 6,551 | 5,823 |
+| 128K | 27,556 | 24,457 |
+| 2,000 more in a conversation | 487 | 459 |
+
+16 requests at once that write code again: 603 and 655 tokens a second.
+
 ## Speed
 
-Two M5 Ultra with 256 GB each, experts at 4 bits, drafter on, greedy, up to 400 tokens a reply, one run each. Tokens a second of all requests together, from
+This table is from 0.1.0. Two M5 Ultra with 256 GB each, experts at 4 bits, drafter on, greedy, up to 400 tokens a reply, one run each. Tokens a second of all requests together, from
 the first token to the last:
 
 | Requests at once | 2 | 4 | 8 | 16 |
@@ -120,8 +136,8 @@ Section 10.1 says what a MaaS business is, 10.3 exempts purely internal use, and
 
 ## How it works
 
-The drafter guesses up to 7 tokens a round, for one request or for several together. A group of greedy requests whose drafts do not pay goes 32 rounds
-without the drafter, then tries again.
+The drafter guesses up to 7 tokens a round, for one request or for several together. A group of requests whose drafts do not pay goes 32 rounds
+without the drafter, then tries again; each time that fails at once it waits twice as long, up to 128 rounds.
 
 In a greedy draft round the two ranks exchange each row's likeliest token and its score. A plain step and a sampled round exchange all
 logits of their rows, 242 KB a row from each rank: the server picks the token there and does not say how.
