@@ -120,6 +120,12 @@ const score_inputs = withCaches(&.{"q"}, &.{ "w", "rot", "meta" });
 var score_kernel: l.Kernel = .{ .name = "hy41tp_idx_score", .inputs = &score_inputs, .outputs = &.{"scores"}, .body = @embedFile("kernels/idx_score.metal"), .header = nax_header };
 var top_kernel: l.Kernel = .{ .name = "hy41tp_idx_top", .inputs = &.{ "scores", "ids", "meta" }, .outputs = &.{ "picks", "best" }, .body = @embedFile("kernels/idx_top.metal"), .header = @embedFile("kernels/idx_top_header.metal") };
 
+// A prompt's rows: the queries rotated, their scores by wide products, and the pick by blocks of 8 groups.
+var turn_kernel: l.Kernel = .{ .name = "hy41tp_idx_turn", .inputs = &.{ "q", "rot" }, .outputs = &.{"turned"}, .body = @embedFile("kernels/idx_turn.metal") };
+var wide_kernel: l.Kernel = .{ .name = "hy41tp_idx_wide", .inputs = &.{ "q", "kv", "w", "meta" }, .outputs = &.{"scores"}, .body = @embedFile("kernels/idx_wide.metal"), .header = nax_header };
+var blocks_kernel: l.Kernel = .{ .name = "hy41tp_idx_blocks", .inputs = &.{ "scores", "meta" }, .outputs = &.{ "blocks", "keys" }, .body = @embedFile("kernels/idx_blocks.metal"), .header = @embedFile("kernels/idx_top_header.metal") };
+var blocks_top_kernel: l.Kernel = .{ .name = "hy41tp_idx_blocks_top", .inputs = &.{ "scores", "blocks", "keys", "meta" }, .outputs = &.{"picks"}, .body = @embedFile("kernels/idx_blocks_top.metal"), .header = @embedFile("kernels/idx_top_header.metal") };
+
 const top_threads = 512;
 /// Scores a thread holds at most.
 const top_each = 16;
@@ -129,6 +135,48 @@ pub fn pieces(n: usize) struct { each: c_int, count: c_int } {
     const each: usize = @min(top_each, std.math.ceilPowerOfTwoAssert(usize, @max(1, (n + top_threads - 1) / top_threads)));
     return .{ .each = @intCast(each), .count = @intCast((n + top_threads * each - 1) / (top_threads * each)) };
 }
+
+/// Groups of a block, and the blocks a piece keeps: at least `best`, so that no pick is lost.
+const block = 8;
+const kept = 512;
+
+/// How the pick by blocks cuts `n` scores a row: the blocks a thread holds, and the pieces.
+pub fn blockPieces(n: usize) struct { each: c_int, count: c_int } {
+    const blocks = (n + block - 1) / block;
+    const each: usize = @min(8, std.math.ceilPowerOfTwoAssert(usize, @max(1, (blocks + top_threads - 1) / top_threads)));
+    return .{ .each = @intCast(each), .count = @intCast(@max(1, (blocks + top_threads * each - 1) / (top_threads * each))) };
+}
+
+/// How a call is scored and how its best are picked. Every form gives the same words.
+pub const Form = struct {
+    wide: bool,
+    blocks: bool,
+
+    /// Fewer rows or groups than these are quicker by the first form.
+    pub const wide_rows = 256;
+    pub const wide_groups = 2048;
+    pub const block_rows = 256;
+    pub const block_groups = 8192;
+
+    /// The form for `tokens` of `users` users that score up to `n` groups.
+    pub fn of(tokens: []const Token, users: usize, n: usize) Form {
+        return .{ .wide = tokens.len >= wide_rows and n >= wide_groups and served(tokens, users), .blocks = tokens.len >= block_rows and n > block_groups };
+    }
+
+    /// Whether the wide products take the call: one user's rows, whose positions never fall.
+    pub fn served(tokens: []const Token, users: usize) bool {
+        if (users != 1) return false;
+        for (tokens[1..], tokens[0 .. tokens.len - 1]) |t, last| if (t.at < last.at) return false;
+        return true;
+    }
+
+    /// The length of a row of scores for `n` groups. The wide products write whole tiles of 32; an odd count of them keeps long rows from
+    /// falling on the same cache lines. What lies behind a row's own groups is never written, and no pick reads it: `meta` has each row's end.
+    pub fn length(f: Form, n: usize) usize {
+        const tiles = (n + 31) / 32;
+        return if (!f.wide) n else 32 * if (n >= 2048) tiles | 1 else tiles;
+    }
+};
 
 pub fn picksRefusal(s: kit.mlx_ops.Stream, q: Array, share: Array, index: []const Array, tokens: []const Token, angles: Array) ?Refusal {
     if (callRefusal(index, tokens)) |why| return why;
@@ -144,18 +192,52 @@ pub fn picksRefusal(s: kit.mlx_ops.Stream, q: Array, share: Array, index: []cons
 /// group before each row's own. Four bytes a row and group before it are held while it runs. Null where `picksRefusal` names a reason.
 pub fn picks(g: *Graph, q: Array, share: Array, index: []const Array, tokens: []const Token, angles: Array) !?Array {
     if (picksRefusal(g.s, q, share, index, tokens, angles) != null) return null;
+    const form: Form = .of(tokens, index.len, groupsOf(tokens));
+    const scored = try scores(g, form, q, share, index, tokens, angles);
+    return try pick(g, form, scored.y, scored.meta);
+}
+
+/// The most groups a row of `tokens` has before its own.
+fn groupsOf(tokens: []const Token) usize {
     var n: usize = 0;
     for (tokens) |t| n = @max(n, t.at / group);
-    const meta = try metaArray(g, tokens, n);
+    return n;
+}
+
+/// The scores F32 `[R, form.length(n)]`, and what the launches know of each row. A call that `picksRefusal` lets pass.
+pub fn scores(g: *Graph, form: Form, q: Array, share: Array, index: []const Array, tokens: []const Token, angles: Array) !struct { y: Array, meta: Array } {
+    const n = groupsOf(tokens);
+    const meta = try metaArray(g, tokens, form.length(n));
     const r: c_int = @intCast(tokens.len);
+    const out: l.Out = .{ &.{ r, @intCast(form.length(n)) }, .float32 };
+    if (form.wide) {
+        std.debug.assert(Form.served(tokens, index.len));
+        const turned = try l.launch(g, &turn_kernel, &.{ q, angles }, .{ .grid = .{ heads * dim / 2, r, 1 }, .group = 128 }, &.{}, 1, .{.{ &.{ r + @rem(r, 2), heads * dim }, .bfloat16 }});
+        const y = try l.launch(g, &wide_kernel, &.{ turned[0], index[0], share, meta }, .{ .grid = .{ @divTrunc(r + 31, 32) * 256, @intCast((n + 255) / 256), 1 }, .group = 256 }, &.{}, 1, .{out});
+        return .{ .y = y[0], .meta = meta };
+    }
     // Rows that read a key together have to be one user's. Few rows fill the GPU better one by one.
     const together: usize = if (tokens.len > attn.decode_rows and index.len == 1) 4 else 1;
     const sets = (tokens.len + together - 1) / together;
     // A tile of 32 groups a threadgroup, until the GPU is full.
     const shares = @min((n + 31) / 32, @max(32, 5120 / sets));
     const args = [_]Array{q} ++ caches(index, q) ++ [_]Array{ share, angles, meta };
-    const scores = try l.launch(g, &score_kernel, &args, .{ .grid = .{ @intCast(sets * 32), @intCast(shares), 1 }, .group = 32 }, &.{.{ "ROWS", @intCast(together) }}, 1, .{.{ &.{ r, @intCast(n) }, .float32 }});
-    var left = scores[0];
+    const y = try l.launch(g, &score_kernel, &args, .{ .grid = .{ @intCast(sets * 32), @intCast(shares), 1 }, .group = 32 }, &.{.{ "ROWS", @intCast(together) }}, 1, .{out});
+    return .{ .y = y[0], .meta = meta };
+}
+
+/// The picks from the scores `y` `[R, n]`, of which row r has `meta[r, 3]`.
+pub fn pick(g: *Graph, form: Form, y: Array, meta: Array) !Array {
+    const r = kit.mlx_ops.shape(y)[0];
+    var n: usize = @intCast(kit.mlx_ops.shape(y)[1]);
+    if (form.blocks) {
+        const cut = blockPieces(n);
+        const shape = [_]c_int{ r, cut.count * kept };
+        const of = try l.launch(g, &blocks_kernel, &.{ y, meta }, .{ .grid = .{ cut.count * top_threads, r, 1 }, .group = top_threads }, &.{ .{ "TG", top_threads }, .{ "EPT", cut.each } }, 2, .{ .{ &shape, .int32 }, .{ &shape, .uint32 } });
+        const got = try l.launch(g, &blocks_top_kernel, &.{ y, of[0], of[1], meta }, .{ .grid = .{ top_threads, r, 1 }, .group = top_threads }, &.{ .{ "TG", top_threads }, .{ "EPT", cut.count }, .{ "K", best } }, 1, .{.{ &.{ r, best }, .int32 }});
+        return got[0];
+    }
+    var left = y;
     var ids: ?Array = null;
     while (true) {
         // The best of every piece, until a row is one piece.

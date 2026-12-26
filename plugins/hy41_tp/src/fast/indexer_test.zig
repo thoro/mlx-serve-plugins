@@ -36,6 +36,35 @@ test "hy41_tp indexer: a row is cut into as few pieces as hold every score" {
     }
 }
 
+test "hy41_tp indexer: the pick by blocks covers every score and keeps more blocks than it picks" {
+    for ([_][3]usize{ .{ 512, 1, 1 }, .{ 4096, 1, 1 }, .{ 4097, 2, 1 }, .{ 32768, 8, 1 }, .{ 32800, 8, 2 }, .{ 262176, 8, 9 } }) |c| {
+        const p = indexer.blockPieces(c[0]);
+        try t.expectEqual(@as(c_int, @intCast(c[1])), p.each);
+        try t.expectEqual(@as(c_int, @intCast(c[2])), p.count);
+    }
+}
+
+test "hy41_tp indexer: the wide products take one user's rising rows, and a prompt's alone" {
+    const Form = indexer.Form;
+    const rows = Form.wide_rows;
+    if (rows > indexer.max_rows) return;
+    const tokens = try t.allocator.alloc(Token, rows);
+    defer t.allocator.free(tokens);
+    for (tokens, 0..) |*k, i| k.* = .{ .user = 0, .at = @intCast(40_000 + i) };
+    try t.expect(Form.of(tokens, 1, Form.wide_groups).wide);
+    try t.expect(!Form.of(tokens, 1, Form.wide_groups - 1).wide);
+    try t.expect(!Form.of(tokens, 2, Form.wide_groups).wide);
+    if (rows > 1) try t.expect(!Form.of(tokens[1..], 1, Form.wide_groups).wide);
+    if (rows > 1) {
+        tokens[rows - 1].at = 3;
+        try t.expect(!Form.of(tokens, 1, Form.wide_groups).wide);
+    }
+    // Whole tiles of 32, an odd count of them in long rows; the other form has no place more than groups.
+    const wide: Form = .{ .wide = true, .blocks = true };
+    for ([_][2]usize{ .{ 511, 512 }, .{ 2047, 2048 }, .{ 2048, 2080 }, .{ 2081, 2144 }, .{ 262143, 262176 } }) |c| try t.expectEqual(c[1], wide.length(c[0]));
+    try t.expectEqual(511, (Form{ .wide = false, .blocks = true }).length(511));
+}
+
 test "hy41_tp indexer: a call it does not serve is declined by name" {
     var g = l.Graph.init(t.allocator, tk.stream());
     defer g.deinit();
@@ -210,4 +239,106 @@ test "hy41_tp gpu indexer: the picks are the best groups before a row's own, for
     try check(&.{ 2600, 9000, 2100, 2500 }, 47);
     // Three pieces a row.
     try check(&.{70001}, 2);
+    // A prompt's rows by the wide products, an odd count.
+    try check(&.{70001}, 515);
+}
+
+/// The best of `y` by a plain sort: higher first, then the lower id; ids rising, -1 behind them.
+fn sorted(host: *tk.Host, y: []const f32) ![]i32 {
+    const ids = try host.alloc(i32, y.len);
+    for (ids, 0..) |*o, i| o.* = @intCast(i);
+    std.mem.sortUnstable(i32, ids, y, struct {
+        fn before(v: []const f32, a: i32, b: i32) bool {
+            const x, const z = .{ v[@intCast(a)], v[@intCast(b)] };
+            return if (x == z) a < b else x > z;
+        }
+    }.before);
+    const out = try host.alloc(i32, best);
+    @memset(out, -1);
+    const n = @min(best, ids.len);
+    std.mem.sortUnstable(i32, ids[0..n], {}, std.sort.asc(i32));
+    @memcpy(out[0..n], ids[0..n]);
+    return out;
+}
+
+/// `r` rows of one user up to token `last`: every form gives the first one's words before each row's own group, and picks what a plain sort picks.
+/// Of every 8 groups 4 have one key and 4 that key with a last bit changed, so scores are equal or nearly everywhere.
+fn same(r: usize, last: u32) !void {
+    var host = tk.Host.init(last);
+    defer host.deinit();
+    var g = l.Graph.init(t.allocator, tk.stream());
+    defer g.deinit();
+    const n = last / 4;
+    const cache = try host.normal(4 * n * dim, 1);
+    for (0..n) |k| if (k % 8 != 0) {
+        const key = cache[(4 * k + 3) * dim ..][0..dim];
+        @memcpy(key, cache[(4 * (k / 8 * 8) + 3) * dim ..][0..dim]);
+        if (k % 8 >= 4) key[(k * 37) % dim] *= 1.0 + 1.0 / 128.0;
+    };
+    const tokens = try host.alloc(Token, r);
+    for (tokens, 0..) |*k, i| k.* = .{ .user = 0, .at = @intCast(last + 1 - r + i) };
+    const w: c_int = @intCast(r);
+    const q = try tk.bf16Array(&g, try host.normal(r * 16 * dim, 1), &.{ w, 16 * dim });
+    const share = try tk.bf16Array(&g, try host.normal(r * 16, 1), &.{ w, 16 });
+    const index = [_]l.Array{try tk.bf16Array(&g, cache, &.{ 1, 1, @intCast(4 * n), dim })};
+    const angles = try g.fromSlice(f32, try host.angles(r), &.{ w, 64 });
+
+    var words: [2][]const f32 = undefined;
+    for (&words, [_]bool{ false, true }) |*out, wide| {
+        const form: indexer.Form = .{ .wide = wide, .blocks = wide };
+        const scored = try indexer.scores(&g, form, q, share, &index, tokens, angles);
+        try kit.mlx_ops.eval(scored.y);
+        const width = form.length(n);
+        out.* = kit.mlx.mlx_array_data_float32(scored.y).?[0 .. r * width];
+        for ([_]bool{ false, true }) |blocks| {
+            const picked = try indexer.pick(&g, .{ .wide = wide, .blocks = blocks }, scored.y, scored.meta);
+            try kit.mlx_ops.eval(picked);
+            const got = kit.mlx.mlx_array_data_int32(picked).?[0 .. r * best];
+            for ([_]usize{ 0, r / 3, r / 2, r - 1 }) |i| try t.expectEqualSlices(i32, try sorted(&host, out.*[i * width ..][0 .. tokens[i].at / 4]), got[i * best ..][0..best]);
+            // Every row, against the form before it.
+            const first = try indexer.pick(&g, .{ .wide = false, .blocks = false }, scored.y, scored.meta);
+            try kit.mlx_ops.eval(first);
+            try t.expectEqualSlices(i32, kit.mlx.mlx_array_data_int32(first).?[0 .. r * best], got);
+        }
+    }
+    const width = (indexer.Form{ .wide = true, .blocks = true }).length(n);
+    for (tokens, 0..) |k, i| try t.expectEqualSlices(u32, @ptrCast(words[0][i * n ..][0 .. k.at / 4]), @ptrCast(words[1][i * width ..][0 .. k.at / 4]));
+}
+
+test "hy41_tp gpu indexer: the wide products and the pick by blocks give the words and picks of the first form and of a plain sort" {
+    try tk.needNax();
+    // Odd and few rows, a last simdgroup of one, two and three rows, and a second half's odd length.
+    for ([_]usize{ 1, 2, 3, 33, 66, 131, 1023 }) |r| try same(r, 9005);
+    // Tiles that end inside, at and behind a run of eight; rows whose groups end in another tile than the last row's.
+    for ([_]u32{ 2051, 2300, 4 * 1024 + 2, 4 * 1025 + 3, 4 * 2047 + 3, 4 * 2048 + 3 }) |last| try same(300, last);
+    // Two pieces of blocks.
+    try same(260, 140_001);
+}
+
+test "hy41_tp gpu indexer: the pick by blocks holds where scores are all equal, zero, negative or end inside a block" {
+    try tk.needNax();
+    var host = tk.Host.init(5);
+    defer host.deinit();
+    for ([_]usize{ 1, 7, 511, 512, 513, 4095, 4097, 32_769, 70_003 }) |n| for (0..5) |kind| {
+        var g = l.Graph.init(t.allocator, tk.stream());
+        defer g.deinit();
+        const y = try host.normal(2 * (n + 9), 1);
+        for (y, 0..) |*v, i| v.* = switch (kind) {
+            0 => v.*,
+            1 => 1,
+            2 => @max(v.*, 0),
+            3 => -@as(f32, @floatFromInt(i % 97)) - 1,
+            else => @floatFromInt(i),
+        };
+        // Behind the groups of a row lies the best score there is; the second row has fewer groups.
+        const ends = [_]usize{ n, @max(1, n / 3) };
+        var meta: [16]i32 = @splat(0);
+        for (ends, 0..) |end, i| {
+            @memset(y[i * (n + 9) + end .. (i + 1) * (n + 9)], std.math.inf(f32));
+            meta[8 * i + 3] = @intCast(end);
+        }
+        const got = try indexer.pick(&g, .{ .wide = false, .blocks = true }, try g.fromSlice(f32, y, &.{ 2, @intCast(n + 9) }), try g.fromSlice(i32, &meta, &.{ 2, 8 }));
+        try kit.mlx_ops.eval(got);
+        for (ends, 0..) |end, i| try t.expectEqualSlices(i32, try sorted(&host, y[i * (n + 9) ..][0..end]), kit.mlx.mlx_array_data_int32(got).?[i * best ..][0..best]);
+    };
 }
