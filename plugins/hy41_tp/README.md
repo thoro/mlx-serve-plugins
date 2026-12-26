@@ -23,6 +23,7 @@ two Macs (`--dist tensor`). Text only. The release's own drafter, DFly2.1, is on
   and 173.6 GB on the second. The least free memory was 26 % and 22 %, nothing was swapped out and no request was refused.
   That run used the server of `mac-20261226`, which keeps up to 8 GB of freed buffers; `mac-20261227` keeps up to 16 GB.
 <!-- memory -->
+- With hy41_tp 0.3.0 on mac-20261227 and its limit of 16 GB, two conversations of 998,368 tokens at the same time peaked at 190.6 GB and 173.6 GB. The least free memory was 23 % and 21 %, and nothing was swapped out.
 <!-- /memory -->
 - Peak without it (builds before 0.3.0): 87 GB with a prompt of 131,000 tokens, 129.5 GB with one of 1,040,000 tokens. Three hours of serving with a context
   of 1,048,576, 32 requests at once and a prompt cache of 32 GB peaked at 126.8 GB.
@@ -94,9 +95,95 @@ Both logs say `hy41_tp: kernels on; drafter on`. `--no-mtp` on the first Mac tur
 ## Speed, 1 to 32 users
 
 <!-- numbers-hy41 -->
+
+#### Decode, all users writing (tok/s, all users together)
+
+| Users | 1 | 2 | 4 | 8 | 16 | 32 |
+|---|---|---|---|---|---|---|
+| code_new | 173 | 243 | 353 | 534 | 782 | 1,185 |
+| code_edit | 360 | 552 | 776 | 1,183 | 1,641† | 1,560† |
+| prose | 78.0 | 137 | 224 | 305 | 496 | 744 |
+| prose, no drafts | 76.3 | – | – | – | 490 | – |
+| tokens a round: new / edit / prose | 4.5 / 10.8 / 1.3 | 3.7 / 11.2 / 1.0 | 3.6 / 11.0 / 1.0 | 3.7 / 11.6 / 1.0 | 3.9 / 10.7 / 1.0 | 3.4 / 7.0 / 1.0 |
+
+Only the time in which every user writes: from the last user's first token to the first user's last one. No new prompt is read in it. Tokens a round: for each user, over the whole reply.
+
+† 16 users: 2 waves, all writing for 8.0 s or more and 32 users: 2 waves, all writing for 11.7 s or more. A run of its own with 1,200 tokens a reply, same prompts, same build.
+
+#### Whole wave, prompts included (tok/s, all users together)
+
+| Users | 1 | 2 | 4 | 8 | 16 | 32 |
+|---|---|---|---|---|---|---|
+| code_new | 173 | 228 | 307 | 465 | 642 | 921 |
+| code_edit | 360 | 431 | 510 | 596 | 688 | 699 |
+| prose | 78.0 | 135 | 215 | 291 | 459 | 662 |
+| prose, no drafts | 76.3 | – | – | – | 454 | – |
+
+From the first token of the first user to the last token of the last one, so the reading of the other users' prompts, one after the other, is in it (up to 12.9 s until the last first token, `code_edit` with 32 users and 1,305 tokens each).
+
+#### One user (tok/s that each user sees, mean)
+
+| Users | 1 | 2 | 4 | 8 | 16 | 32 |
+|---|---|---|---|---|---|---|
+| code_new | 173 | 122 | 92.1 | 67.3 | 49.2 | 35.4 |
+| code_edit | 360 | 256 | 162 | 111 | 73.6 | 42.9 |
+| prose | 78.0 | 68.2 | 55.3 | 37.6 | 30.1 | 22.3 |
+| prose, no drafts | 76.3 | – | – | – | 29.7 | – |
+
+From a user's own first token to their last. Where others' prompts are read meanwhile, that time is in it.
+
+- `code_new` writes a new module. `code_edit` writes a file of about 1,312 tokens again with type hints, so most of the reply stands in the prompt. `prose` writes a story.
+- Drafts copied from the prompt gave 70 % of the tokens of `code_edit`, 70 % with one user and 74 % with 16.
+- Drafts on, greedy, thinking off, every user with a prompt of its own. Tokens a reply: 400; more where † stands.
+- 32 users ran as one group, no request waited for a place. Prompts are read in turn: the last first token came after up to 12.9 s.
+- Middle of 2 waves, 3 with one user; the fastest wave of a point is up to 40 % above its slowest.
+- Two Mac Studio M5 Ultra, 256 GB each, macOS 27.2.1, joined over Thunderbolt; pack made with the plugin's script: experts in 4 bits, the other matrices in 8. One load of the model, 2026-12-26. Started with `MLX_METAL_FAST_SYNCH=1`, `--prefill-decode-share 0`.
+
 <!-- /numbers-hy41 -->
 
 <!-- long-hy41 -->
+
+### Long prompts
+
+One user: a new prompt, then decode of 400 tokens behind it:
+
+| Prompt | First token (s) | Server's own prompt time (s) | Prompt tok/s | Decode, prose, no drafts (tok/s) | Decode, prose with drafts (tok/s) | Decode, new code with drafts (tok/s) |
+|---|---|---|---|---|---|---|
+| 500 | 0.173 | 0.172 | 2,630 | 76.0 | 75.8 | 132 |
+| 8K | 1.54 | 1.54 | 5,285 | 74.6 | 77.6 | 132 |
+| 32K | 5.98 | 5.97 | 5,469 | 72.7 | 76.0 | 160 |
+| 64K | 12.2 | 12.1 | 5,381 | 72.2 | 76.7 | 153 |
+| 128K | 25.6 | 25.6 | 5,121 | 71.7 | 77.6 | 147 |
+| 256K | 57.5 | 57.4 | 4,559 | 71.2 | 74.1 | 147 |
+| 512K | 146.0 | 145.9 | 3,590 | 67.9 | 76.7 | 140 |
+
+One user: a turn in a running chat, 500 new tokens behind a chat that is kept:
+
+| Kept chat | First token (s) | Server's own prompt time (s) | New tokens |
+|---|---|---|---|
+| 8K | 0.176 | 0.174 | 480 |
+| 32K | 0.187 | 0.182 | 480 |
+| 128K | 0.254 | 0.240 | 480 |
+| 256K | 0.343 | 0.316 | 478 |
+| 512K | 0.523 | 0.473 | 482 |
+
+| Prompt | Peak memory, Mac 1 / Mac 2 (GB) | Lowest free memory, Mac 1 / Mac 2 |
+|---|---|---|
+| 500 | 128 / 128 | 47 % / 42 % |
+| 8K | 128 / 129 | 45 % / 38 % |
+| 32K | 135 / 136 | 42 % / 36 % |
+| 64K | 146 / 145 | 37 % / 32 % |
+| 128K | 148 / 148 | 33 % / 31 % |
+| 256K | 152 / 152 | 31 % / 30 % |
+| 512K | 161 / 161 | 30 % / 26 % |
+
+The peak is that of the server's own memory from its start up to the end of that length, with the prompts it keeps. Free memory is the whole Mac's.
+
+- K is 1,024 tokens. Sends: 5 at 500; two at 8K, 32K, 64K, 128K, 256K; one at 512K. The middle is shown, with two sends the mean. Answers behind 500 tokens: one send. Turns: three behind each chat, the middle is shown.
+- The texts are Python sources, another one in every send. Nothing of the text came from the prompt cache, only the chat template's first tokens, at most 19. First token: from sending the request to the first streamed token as the client sees it, on Mac 1 itself, so with chat template, tokenizer and cache look-up. Prompt tok/s is the prompt over that time. The server's own prompt time is from its log.
+- The answers continue the same chat: the long text stays in the prompt cache. New code and stories are not in the prompt. Greedy, thinking off.
+- Two Mac Studio M5 Ultra, 256 GB each, macOS 27.2.1, joined over Thunderbolt; pack made with the plugin's script: experts in 4 bits, the other matrices in 8. One load of the model, 2026-12-26, context 1,048,576. Started with `MLX_METAL_FAST_SYNCH=1`, `--prefill-decode-share 0`, `--prefix-cache-mem 20GB`.
+
 <!-- /long-hy41 -->
 
 ## Changes since 0.2.0

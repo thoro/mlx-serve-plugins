@@ -71,9 +71,112 @@ and 0.53 s without it (0.1.0). Leave the flag out if steady output matters more.
 ## Speed, 1 to 32 users
 
 <!-- numbers-nemo -->
+
+#### Decode, all users writing (tok/s, all users together)
+
+*With `NEMOCHONK_TP_FAST=1`, off by default; it can change answers.*
+
+| Users | 1 | 2 | 4 | 8 | 16 | 32 |
+|---|---|---|---|---|---|---|
+| code_new | 94.1 | 144 | 232 | 332 | 479 | – |
+| code_edit | 96.8 | 160 | 233 | 326 | 463 | – |
+| prose | 85.1 | 138 | 219 | 315 | 496 | – |
+| prose, no drafts | 61.0 | – | – | – | 427 | – |
+| tokens a round: new / edit / prose | 2.3 / 2.5 / 2.1 | 2.3 / 2.6 / 2.1 | 2.3 / 2.5 / 2.1 | 2.4 / 2.5 / 2.1 | 1.7 / 1.8 / 1.7 | 1.7 / 1.8 / 1.7 |
+
+Only the time in which every user writes: from the last user's first token to the first user's last one. No new prompt is read in it. Tokens a round: for each user, over the whole reply.
+
+– at 32 users: the server serves 16 at once, so 32 never write together.
+
+#### Whole wave, prompts included (tok/s, all users together)
+
+*With `NEMOCHONK_TP_FAST=1`, off by default; it can change answers.*
+
+| Users | 1 | 2 | 4 | 8 | 16 | 32 |
+|---|---|---|---|---|---|---|
+| code_new | 94.1 | 141 | 214 | 304 | 401 | 405 |
+| code_edit | 96.8 | 136 | 181 | 226 | 204 | 202 |
+| prose | 85.1 | 136 | 209 | 291 | 414 | 413 |
+| prose, no drafts | 61.0 | – | – | – | 374 | – |
+
+From the first token of the first user to the last token of the last one, so the reading of the other users' prompts, one after the other, is in it (up to 25.6 s until the last first token, `code_edit` with 32 users and 1,263 tokens each).
+
+#### One user (tok/s that each user sees, mean)
+
+*With `NEMOCHONK_TP_FAST=1`, off by default; it can change answers.*
+
+| Users | 1 | 2 | 4 | 8 | 16 | 32 |
+|---|---|---|---|---|---|---|
+| code_new | 94.1 | 72.0 | 58.2 | 41.5 | 28.9 | 27.8 |
+| code_edit | 96.8 | 77.2 | 53.1 | 34.9 | 19.5 | 16.5 |
+| prose | 85.1 | 69.0 | 54.3 | 39.1 | 29.4 | 28.2 |
+| prose, no drafts | 61.0 | – | – | – | 25.8 | – |
+
+From a user's own first token to their last. Where others' prompts are read meanwhile, that time is in it.
+
+- NemoChonk always thinks first; these replies are its thoughts, so `code_edit` has almost nothing to copy. The kinds are what was asked for: a new module, a file of about 1,272 tokens again with type hints, a story.
+- Drafts copied from the prompt gave 2 % of the tokens of `code_edit`, 3 % with one user and 1 % with 16.
+- Drafts on, greedy, thinking at its default, high, every user with a prompt of its own. Tokens a reply: 400 at 1, 2, 4, 8 users; 200 at 16, 32 users.
+- 32 users: the server serves 16 at once. The other 16 waited until an answer had ended; the last first token came after up to 25.6 s.
+- Middle of 2 waves, 3 with one user; the fastest wave of a point is up to 13 % above its slowest.
+- Two Mac Studio M5 Ultra, 256 GB each, macOS 27.2.1, joined over Thunderbolt; pack NemoChonk-Flash-422B-A24B-Preview: experts in MXFP4, the dense weights run in 8 bits. One load of the model, 2026-12-26. Started with `NEMOCHONK_TP_FAST=1`, which is off by default and can change answers; `MLX_SERVE_TP_STEP_OVERLAP=1`, `--prefill-decode-share 0`.
+
+`code_edit` once more with `reasoning_effort: "low"` and every reply to its end (5 of 18 stopped at 3,000 tokens):
+
+- The thoughts: One user: 92 tok/s; 3,000 tokens a reply, 2.5 a round, 3 % copied. One user without drafts: 55 tok/s; 2,866 tokens a reply. 16 users: 442 tok/s together while all are at it, for 7.4 s, 24 a user; 1,160 tokens a reply, 1.8 a round, copies not told apart: 13 % of the whole replies.
+- The code: One user: 1 of 1 replies have none. One user without drafts: 54 tok/s; 134 tokens a reply. 16 users: 1 of 16 replies have none.
+
 <!-- /numbers-nemo -->
 
 <!-- long-nemo -->
+
+### Long prompts
+
+One user: a new prompt, then decode of 400 tokens behind it:
+
+*With `NEMOCHONK_TP_FAST=1`, off by default; it can change answers.*
+
+| Prompt | First token (s) | Server's own prompt time (s) | Prompt tok/s | Decode, prose, no drafts (tok/s) | Decode, prose with drafts (tok/s) | Decode, new code with drafts (tok/s) |
+|---|---|---|---|---|---|---|
+| 500 | 0.320 | 0.291 | 1,420 | 60.8 | 89.3 | 88.1 |
+| 8K | 2.53 | 2.50 | 3,219 | 52.8 | 73.7 | 87.4 |
+| 32K | 9.15 | 9.10 | 3,578 | 50.0 | 72.1 | 87.6 |
+| 64K | 18.2 | 18.1 | 3,594 | 47.7 | 62.8 | 78.8 |
+| 128K | 41.0 | 40.9 | 3,202 | 43.5 | 61.1 | 73.0 |
+| 256K | 109.5 | 109.2 | 2,394 | 37.1 | 54.5 | 67.3 |
+| 512K | 264.7 | 264.3 | 1,980 | 29.0 | 44.4 | 55.9 |
+
+One user: a turn in a running chat, 500 new tokens behind a chat that is kept:
+
+*With `NEMOCHONK_TP_FAST=1`, off by default; it can change answers.*
+
+| Kept chat | First token (s) | Server's own prompt time (s) | New tokens |
+|---|---|---|---|
+| 8K | 0.380 | 0.348 | 502 |
+| 32K | 0.389 | 0.349 | 497 |
+| 128K | 0.475 | 0.398 | 501 |
+| 256K | 0.653 | 0.508 | 498 |
+| 512K | 0.922 | 0.658 | 500 |
+
+*With `NEMOCHONK_TP_FAST=1`, off by default; it can change answers.*
+
+| Prompt | Peak memory, Mac 1 / Mac 2 (GB) | Lowest free memory, Mac 1 / Mac 2 |
+|---|---|---|
+| 500 | 148 / 148 | 38 % / 34 % |
+| 8K | 153 / 154 | 35 % / 33 % |
+| 32K | 158 / 160 | 33 % / 31 % |
+| 64K | 167 / 167 | 30 % / 27 % |
+| 128K | 174 / 174 | 27 % / 25 % |
+| 256K | 185 / 186 | 24 % / 21 % |
+| 512K | 194 / 194 | 20 % / 18 % |
+
+The peak is that of the server's own memory from its start up to the end of that length, with the prompts it keeps. Free memory is the whole Mac's.
+
+- K is 1,024 tokens. Sends: 5 at 500; two at 8K, 32K, 64K, 128K; one at 256K, 512K. The middle is shown, with two sends the mean. Answers behind 500 tokens: one send. Turns: three behind each chat, the middle is shown.
+- The texts are Python sources, another one in every send. Nothing came from the prompt cache. First token: from sending the request to the first streamed token as the client sees it, on Mac 1 itself, so with chat template, tokenizer and cache look-up. Prompt tok/s is the prompt over that time. The server's own prompt time is from its log.
+- The answers continue the same chat: the long text stays in the prompt cache, except at 500, where it was read again for some answers or turns. Greedy. NemoChonk always thinks first: what follows the prompt are its thoughts, for "prose" as for "new code".
+- Two Mac Studio M5 Ultra, 256 GB each, macOS 27.2.1, joined over Thunderbolt; pack NemoChonk-Flash-422B-A24B-Preview: experts in MXFP4, the dense weights run in 8 bits. One load of the model, 2026-12-26, context 528,384. Started with `NEMOCHONK_TP_FAST=1`, which is off by default and can change answers; `MLX_SERVE_TP_STEP_OVERLAP=1`, `--prefill-chunk 4096`, `--prefill-decode-share 0`, `--prefix-cache-mem 24GB`.
+
 <!-- /long-nemo -->
 
 ## 0.2.1

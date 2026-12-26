@@ -62,9 +62,95 @@ experts, layer capture. There are no settings.
 ## Speed, 1 to 32 users
 
 <!-- numbers-glm -->
+
+#### Decode, all users writing (tok/s, all users together)
+
+| Users | 1 | 2 | 4 | 8 | 16 | 32 |
+|---|---|---|---|---|---|---|
+| code_new | 86.9 | 108 | 126 | 148 | 227 | – |
+| code_edit | 122 | 160 | 185 | 301 | 291 | – |
+| prose | 63.1 | 84.9 | 120 | 150 | 177 | – |
+| prose, no drafts | 52.7 | – | – | – | 182 | – |
+| tokens a round: new / edit / prose | 2.8 / 5.4 / 1.8 | 2.4 / 3.9 / 1.6 | 1.5 / 4.1 / 1.0 | 1.1 / 4.3 / 1.0 | 2.2 / 3.4 / 1.1 | 2.4 / 3.5 / 1.1 |
+
+Only the time in which every user writes: from the last user's first token to the first user's last one. No new prompt is read in it. Tokens a round: for each user, over the whole reply.
+
+– at 32 users: the server serves 16 at once, so 32 never write together.
+
+#### Whole wave, prompts included (tok/s, all users together)
+
+| Users | 1 | 2 | 4 | 8 | 16 | 32 |
+|---|---|---|---|---|---|---|
+| code_new | 86.9 | 99.5 | 116 | 135 | 189 | 193 |
+| code_edit | 122 | 103 | 118 | 149 | 159 | 171 |
+| prose | 63.1 | 80.3 | 113 | 137 | 160 | 161 |
+| prose, no drafts | 52.7 | – | – | – | 165 | – |
+
+From the first token of the first user to the last token of the last one, so the reading of the other users' prompts, one after the other, is in it (up to 29.4 s until the last first token, `code_edit` with 32 users and 1,249 tokens each).
+
+#### One user (tok/s that each user sees, mean)
+
+| Users | 1 | 2 | 4 | 8 | 16 | 32 |
+|---|---|---|---|---|---|---|
+| code_new | 86.9 | 54.7 | 32.2 | 18.2 | 13.9 | 13.6 |
+| code_edit | 122 | 81.7 | 47.4 | 31.6 | 18.4 | 16.6 |
+| prose | 63.1 | 44.2 | 29.5 | 18.3 | 10.8 | 10.6 |
+| prose, no drafts | 52.7 | – | – | – | 11.0 | – |
+
+From a user's own first token to their last. Where others' prompts are read meanwhile, that time is in it.
+
+- `code_new` writes a new module. `code_edit` writes a file of about 1,258 tokens again with type hints, so most of the reply stands in the prompt. `prose` writes a story.
+- Drafts copied from the prompt gave 51 % of the tokens of `code_edit`, 57 % with one user and 49 % with 16.
+- Drafts on, greedy, thinking off, every user with a prompt of its own. Tokens a reply: 200.
+- 32 users: the server serves 16 at once. The other 16 waited until an answer had ended; the last first token came after up to 29.4 s.
+- Middle of 2 waves, 3 with one user; the fastest wave of a point is up to 26 % above its slowest.
+- Two Mac Studio M5 Ultra, 256 GB each, macOS 27.2.1, joined over Thunderbolt; the FP8 release. One load of the model, 2026-12-26. Started with `MLX_METAL_FAST_SYNCH=1`, `--prefill-decode-share 0`.
+
 <!-- /numbers-glm -->
 
 <!-- long-glm -->
+
+### Long prompts
+
+One user: a new prompt, then decode of 400 tokens behind it:
+
+| Prompt | First token (s) | Server's own prompt time (s) | Prompt tok/s | Decode, prose, no drafts (tok/s) | Decode, prose with drafts (tok/s) | Decode, new code with drafts (tok/s) |
+|---|---|---|---|---|---|---|
+| 500 | 0.276 | 0.275 | 1,684 | 52.6 | 65.3 | 84.7 |
+| 8K | 1.81 | 1.81 | 4,509 | 49.8 | 59.8 | 81.9 |
+| 32K | 7.34 | 7.33 | 4,459 | 49.0 | 59.4 | 85.8 |
+| 64K | 15.0 | 15.0 | 4,373 | 48.1 | 59.2 | 85.6 |
+| 128K | 31.1 | 31.1 | 4,214 | 46.3 | 60.2 | 81.9 |
+| 256K | 67.4 | 67.4 | 3,887 | 43.1 | 53.9 | 77.5 |
+| 512K | 156.6 | 156.5 | 3,348 | 38.4 | 51.3 | 66.5 |
+
+One user: a turn in a running chat, 500 new tokens behind a chat that is kept:
+
+| Kept chat | First token (s) | Server's own prompt time (s) | New tokens |
+|---|---|---|---|
+| 8K | 0.283 | 0.281 | 504 |
+| 32K | 0.295 | 0.290 | 503 |
+| 128K | 0.362 | 0.348 | 502 |
+| 256K | 0.479 | 0.451 | 502 |
+| 512K | 0.690 | 0.640 | 501 |
+
+| Prompt | Peak memory, Mac 1 / Mac 2 (GB) | Lowest free memory, Mac 1 / Mac 2 |
+|---|---|---|
+| 500 | 167 / 169 | 31 % / 27 % |
+| 8K | 171 / 171 | 29 % / 26 % |
+| 32K | 178 / 176 | 25 % / 23 % |
+| 64K | 190 / 189 | 22 % / 19 % |
+| 128K | 194 / 193 | 19 % / 17 % |
+| 256K | 198 / 197 | 18 % / 16 % |
+| 512K | 203 / 202 | 17 % / 15 % |
+
+The peak is that of the server's own memory from its start up to the end of that length, with the prompts it keeps. Free memory is the whole Mac's.
+
+- K is 1,024 tokens. Sends: 5 at 500; two at 8K, 32K, 64K, 128K, 256K; one at 512K. The middle is shown, with two sends the mean. Answers behind 500 tokens: one send. Turns: three behind each chat, the middle is shown.
+- The texts are Python sources, another one in every send. Nothing came from the prompt cache. First token: from sending the request to the first streamed token as the client sees it, on Mac 1 itself, so with chat template, tokenizer and cache look-up. Prompt tok/s is the prompt over that time. The server's own prompt time is from its log.
+- The answers continue the same chat: the long text stays in the prompt cache, except at 500, where it was read again for some answers or turns. New code and stories are not in the prompt. Greedy, thinking off.
+- Two Mac Studio M5 Ultra, 256 GB each, macOS 27.2.1, joined over Thunderbolt; the FP8 release. One load of the model, 2026-12-26, context 528,384. Started with `MLX_METAL_FAST_SYNCH=1`, `--prefill-chunk 16384`, `--prefill-decode-share 0`, `--prefix-cache-mem 24GB`.
+
 <!-- /long-glm -->
 
 ## 0.3.1

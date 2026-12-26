@@ -97,12 +97,166 @@ Rank zero reads the vision tower from the pack for each image and frees it after
 ## Speed, 1 to 32 users
 
 <!-- numbers-dsv41x -->
+
+### The default
+
+#### Decode, all users writing (tok/s, all users together)
+
+*Default: every row reads its own experts.*
+
+| Users | 1 | 2 | 4 | 8 | 16 | 32 |
+|---|---|---|---|---|---|---|
+| code_new | 195 | 253 | 361 | 534 | 763 | 958 |
+| code_edit | 281 | 400 | 666 | 938 | 1,015† | 981† |
+| prose | 86.8 | 140 | 208 | 308 | 449 | 654 |
+| prose, no drafts | 81.5 | – | – | – | 377 | – |
+| tokens a round: new / edit / prose | 4.8 / 10.0 / 1.3 | 4.6 / 10.0 / 1.8 | 4.6 / 11.6 / 1.8 | 4.6 / 12.1 / 1.8 | 4.5 / 9.7 / 1.8 | 3.9 / 6.2 / 1.8 |
+
+Only the time in which every user writes: from the last user's first token to the first user's last one. No new prompt is read in it. Tokens a round: for each user, over the whole reply.
+
+† 16 users: 2 waves, all writing for 8.1 s or more and 32 users: 2 waves, all writing for 6.2 s or more. A run of its own with 1,200 tokens a reply, same prompts, same build.
+
+#### Whole wave, prompts included (tok/s, all users together)
+
+*Default: every row reads its own experts.*
+
+| Users | 1 | 2 | 4 | 8 | 16 | 32 |
+|---|---|---|---|---|---|---|
+| code_new | 195 | 240 | 327 | 455 | 615 | 735 |
+| code_edit | 281 | 333 | 424 | 510 | 523 | 536 |
+| prose | 86.8 | 133 | 194 | 277 | 389 | 536 |
+| prose, no drafts | 81.5 | – | – | – | 342 | – |
+
+From the first token of the first user to the last token of the last one, so the reading of the other users' prompts, one after the other, is in it (up to 13.7 s until the last first token, `code_edit` with 32 users and 1,311 tokens each).
+
+#### One user (tok/s that each user sees, mean)
+
+*Default: every row reads its own experts.*
+
+| Users | 1 | 2 | 4 | 8 | 16 | 32 |
+|---|---|---|---|---|---|---|
+| code_new | 195 | 130 | 90.0 | 65.0 | 44.9 | 29.2 |
+| code_edit | 281 | 192 | 143 | 93.0 | 55.0 | 31.2 |
+| prose | 86.8 | 70.5 | 51.3 | 37.9 | 27.0 | 19.4 |
+| prose, no drafts | 81.5 | – | – | – | 22.7 | – |
+
+From a user's own first token to their last. Where others' prompts are read meanwhile, that time is in it.
+
+- `code_new` writes a new module. `code_edit` writes a file of about 1,326 tokens again with type hints, so most of the reply stands in the prompt. `prose` writes a story.
+- Drafts copied from the prompt gave 77 % of the tokens of `code_edit`, 75 % with one user and 80 % with 16.
+- Drafts on, greedy, thinking off, every user with a prompt of its own. Tokens a reply: 400; more where † stands.
+- 32 users ran as one group, no request waited for a place. Prompts are read in turn: the last first token came after up to 13.7 s.
+- Middle of 2 waves, 3 with one user; the fastest wave of a point is up to 11 % above its slowest.
+- Two Mac Studio M5 Ultra, 256 GB each, macOS 27.2.1, joined over Thunderbolt; pack DeepSeek-V4.1-Flash-1214-MLX-Serve-Lossless: experts in MXFP4, the shared expert and the dense weights in MXFP8. One load of the model, 2026-12-26. Started with `DSV41TP_EXPERT_VOTE` not set, the default: every row reads its own experts; `--prefill-decode-share 0`.
+
 <!-- /numbers-dsv41x -->
 
 <!-- numbers-dsv41 -->
+
+### With the lossy expert vote
+
+#### Decode, all users writing (tok/s, all users together)
+
+*With `DSV41TP_EXPERT_VOTE=3,1,65`, off by default and lossy.*
+
+| Users | 1 | 2 | 4 | 8 | 16 | 32 |
+|---|---|---|---|---|---|---|
+| code_new | 194 | 259 | 355 | 604 | 952 | 1,212 |
+| code_edit | 301 | 438 | 759 | 1,161 | 1,268† | 1,239† |
+| prose | 87.7 | 139 | 204 | 309 | 506 | 793 |
+| prose, no drafts | 81.7 | – | – | – | 377 | – |
+| tokens a round: new / edit / prose | 4.8 / 11.4 / 1.3 | 4.7 / 11.0 / 1.7 | 4.5 / 11.6 / 1.8 | 4.5 / 12.2 / 1.8 | 4.5 / 9.7 / 1.8 | 3.9 / 5.8 / 1.8 |
+
+Only the time in which every user writes: from the last user's first token to the first user's last one. No new prompt is read in it. Tokens a round: for each user, over the whole reply.
+
+† 16 users: 2 waves, all writing for 6.5 s or more and 32 users: 2 waves, all writing for 5.8 s or more. A run of its own with 1,200 tokens a reply, same prompts, same build.
+
+#### Whole wave, prompts included (tok/s, all users together)
+
+*With `DSV41TP_EXPERT_VOTE=3,1,65`, off by default and lossy.*
+
+| Users | 1 | 2 | 4 | 8 | 16 | 32 |
+|---|---|---|---|---|---|---|
+| code_new | 194 | 245 | 325 | 493 | 724 | 863 |
+| code_edit | 301 | 343 | 456 | 573 | 587 | 594 |
+| prose | 87.7 | 132 | 190 | 279 | 422 | 622 |
+| prose, no drafts | 81.7 | – | – | – | 343 | – |
+
+From the first token of the first user to the last token of the last one, so the reading of the other users' prompts, one after the other, is in it (up to 13.1 s until the last first token, `code_edit` with 32 users and 1,311 tokens each).
+
+#### One user (tok/s that each user sees, mean)
+
+*With `DSV41TP_EXPERT_VOTE=3,1,65`, off by default and lossy.*
+
+| Users | 1 | 2 | 4 | 8 | 16 | 32 |
+|---|---|---|---|---|---|---|
+| code_new | 194 | 130 | 88.9 | 72.0 | 55.5 | 35.5 |
+| code_edit | 301 | 211 | 161 | 109 | 64.1 | 35.4 |
+| prose | 87.7 | 69.5 | 50.3 | 37.8 | 30.2 | 23.1 |
+| prose, no drafts | 81.7 | – | – | – | 22.7 | – |
+
+From a user's own first token to their last. Where others' prompts are read meanwhile, that time is in it.
+
+- `code_new` writes a new module. `code_edit` writes a file of about 1,326 tokens again with type hints, so most of the reply stands in the prompt. `prose` writes a story.
+- Drafts copied from the prompt gave 60 % of the tokens of `code_edit`, 76 % with one user and 61 % with 16.
+- Drafts on, greedy, thinking off, every user with a prompt of its own. Tokens a reply: 400; more where † stands.
+- 32 users ran as one group, no request waited for a place. Prompts are read in turn: the last first token came after up to 13.1 s.
+- Middle of 2 waves, 3 with one user; the fastest wave of a point is up to 19 % above its slowest.
+- Two Mac Studio M5 Ultra, 256 GB each, macOS 27.2.1, joined over Thunderbolt; pack DeepSeek-V4.1-Flash-1214-MLX-Serve-Lossless: experts in MXFP4, the shared expert and the dense weights in MXFP8. One load of the model, 2026-12-26. Started with `DSV41TP_EXPERT_VOTE=3,1,65`, which is off by default and lossy; `--prefill-decode-share 0`.
+
 <!-- /numbers-dsv41 -->
 
 <!-- long-dsv41 -->
+
+### Long prompts
+
+The vote acts only in rounds of 33 rows and more, and one user never has that many. So these numbers and the columns for one user above hold with and without it.
+
+One user: a new prompt, then decode of 400 tokens behind it:
+
+*With `DSV41TP_EXPERT_VOTE=3,1,65`, off by default and lossy.*
+
+| Prompt | First token (s) | Server's own prompt time (s) | Prompt tok/s | Decode, prose, no drafts (tok/s) | Decode, prose with drafts (tok/s) | Decode, new code with drafts (tok/s) |
+|---|---|---|---|---|---|---|
+| 500 | 0.245 | 0.244 | 1,858 | 80.9 | 86.3 | 182 |
+| 8K | 1.00 | 0.999 | 8,121 | 80.0 | 86.0 | 172 |
+| 32K | 3.24 | 3.23 | 10,099 | 79.5 | 88.7 | 171 |
+| 64K | 6.11 | 6.09 | 10,721 | 78.2 | 84.7 | 174 |
+| 128K | 12.7 | 12.7 | 10,337 | 77.6 | 85.2 | 163 |
+| 256K | 25.0 | 25.0 | 10,470 | 77.2 | 85.8 | 153 |
+| 512K | 51.7 | 51.6 | 10,143 | 75.6 | 89.5 | 165 |
+
+One user: a turn in a running chat, 500 new tokens behind a chat that is kept:
+
+*With `DSV41TP_EXPERT_VOTE=3,1,65`, off by default and lossy.*
+
+| Kept chat | First token (s) | Server's own prompt time (s) | New tokens |
+|---|---|---|---|
+| 8K | 0.221 | 0.219 | 472 |
+| 32K | 0.231 | 0.227 | 472 |
+| 128K | 0.262 | 0.247 | 471 |
+| 256K | 0.304 | 0.277 | 469 |
+| 512K | 0.416 | 0.366 | 471 |
+
+*With `DSV41TP_EXPERT_VOTE=3,1,65`, off by default and lossy.*
+
+| Prompt | Peak memory, Mac 1 / Mac 2 (GB) | Lowest free memory, Mac 1 / Mac 2 |
+|---|---|---|
+| 500 | 160 / 161 | 34 % / 30 % |
+| 8K | 161 / 161 | 33 % / 28 % |
+| 32K | 167 / 167 | 29 % / 26 % |
+| 64K | 169 / 169 | 27 % / 25 % |
+| 128K | 171 / 171 | 25 % / 24 % |
+| 256K | 173 / 174 | 25 % / 23 % |
+| 512K | 181 / 181 | 23 % / 19 % |
+
+The peak is that of the server's own memory from its start up to the end of that length, with the prompts it keeps. Free memory is the whole Mac's.
+
+- K is 1,024 tokens. Sends: 5 at 500; two at 8K, 32K, 64K, 128K, 256K; one at 512K. The middle is shown, with two sends the mean. Answers behind 500 tokens: one send. Turns: three behind each chat, the middle is shown.
+- The texts are Python sources, another one in every send. Nothing came from the prompt cache. First token: from sending the request to the first streamed token as the client sees it, on Mac 1 itself, so with chat template, tokenizer and cache look-up. Prompt tok/s is the prompt over that time. The server's own prompt time is from its log.
+- The answers continue the same chat: the long text stays in the prompt cache. New code and stories are not in the prompt. Greedy, thinking off.
+- Two Mac Studio M5 Ultra, 256 GB each, macOS 27.2.1, joined over Thunderbolt; pack DeepSeek-V4.1-Flash-1214-MLX-Serve-Lossless: experts in MXFP4, the shared expert and the dense weights in MXFP8. One load of the model, 2026-12-26, context 1,048,576. Started with `DSV41TP_EXPERT_VOTE=3,1,65`, which is off by default and lossy; `--prefill-chunk 32768`, `--prefill-decode-share 0`, `--prefix-cache-mem 32GB`.
+
 <!-- /long-dsv41 -->
 
 ## Changes since 0.6.1
