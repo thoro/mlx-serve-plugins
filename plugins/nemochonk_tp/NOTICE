@@ -1,5 +1,6 @@
 The files under src/ marked copied_from, and src/kernels/, come from mlx-serve (https://github.com/ddalcu/mlx-serve)
-and from unpublished work on it (commit 18091d328 of thoro/mlx-serve), under its license:
+and from the maintainer's own work on it. The commit 18091d328 those files name is of that work and is not public; what it
+took from mlx-serve was main at 8fff1f70. All of it is under mlx-serve's license:
 
 MIT License
 
@@ -44,4 +45,5 @@ Copyright (c) 2023-2025 Apple Inc., MIT License (the terms above)
 
   * The tile loops and dequantization inside those kernels follow MLX's `steel/gemm/nax.h` and `quantized_nax.h`.
   * The products on the matrix units (`src/sdk/gate_gemm.zig`, `src/kernels/gate_gemm_loop.metal`,
-    `src/kernels/gate_gemm_nt.metal`) follow MLX's `steel/gemm/gemm_nax.h`.
+    `src/kernels/gate_gemm_nt.metal`) are MLX's `steel/gemm/gemm_nax.h` and `steel_gemm_fused_nax.h` with small changes, by
+    way of turboexl3's copy (https://github.com/davidtai/turboexl3).

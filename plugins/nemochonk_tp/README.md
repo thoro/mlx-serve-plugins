@@ -2,7 +2,7 @@
 
 NemoChonk Nano 95B-A7B and Flash 422B-A24B on two Macs, as an outside model plugin. Each Mac holds half of every head
 group and expert and half of the output layer. Both run the same forward on the same ids and join their parts through
-the collectives the host lends a `--dist tensor` load. The model code comes from a mlx-serve branch (see `NOTICE`), with
+the collectives the host lends a `--dist tensor` load. The model code comes from mlx-serve (see `NOTICE`), with
 draft rounds of its own.
 
 The plugin claims a NemoChonk pack only when the pack folder holds `mlx-serve-nemochonk_tp.json` (an empty `{}` is
@@ -18,7 +18,8 @@ enough). Every other NemoChonk pack stays with the server's own plugin. A marked
   round and how often this request's drafts held. A request that starts with some 30 plain steps
   and no draft round costs the head nothing from then on; if it drafts later, the head starts empty.
 - Copies the host finds in the prompt are checked in the same round as the drafts.
-- Prompts run in passes of up to 4,096 rows. `--prefill-chunk` sets another width.
+- Prompts run in passes of up to 4,096 rows. `--prefill-chunk` sets another width. A pass of 1,536 rows or more goes through in two halves,
+  so that one half computes while the other's sums cross the link. A shorter one goes whole.
 - The host's prompt cache. The head starts with an empty history after a restored prompt, so fewer of its drafts hold there.
 
 Quantized (oQ) packs, pipeline mode, streamed experts and steering are not supported.
@@ -43,7 +44,14 @@ it at a close call between two tokens.
 
 - Macs with an M5 or later for full speed. Older Macs take slower kernels with the same results.
 - Two Macs with the same chip, joined over Thunderbolt with RDMA. Groups of 4 or 8 load where the pack's head counts divide.
-- The server and its plugin kit at the commit in `MLX_SERVE_REF`, and the same build of this plugin on every Mac.
+- The server and its plugin kit at the commit in `MLX_SERVE_REF`, and the same build of this plugin on every Mac. Do not load it into another
+  server: under the same interface version it can number the plugin's abilities in another order and misread them without an error.
+
+## Changes since 0.1.0
+
+- A prompt pass of fewer than 1,536 rows is no longer halved. Each half read nearly every expert's weights again.
+- A pass with an odd number of rows keeps the faster attention kernel. Before, all its rows ran on the older one, about 0.09 ms a row more
+  on two M5 Ultra.
 
 ## Build and test
 
