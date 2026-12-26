@@ -47,6 +47,27 @@ it at a close call between two tokens.
 - The server and its plugin kit at the commit in `MLX_SERVE_REF`, and the same build of this plugin on every Mac. Do not load it into another
   server: under the same interface version it can number the plugin's abilities in another order and misread them without an error.
 
+## Start
+
+Put the same pack, under the same folder name and with its marker file, into `~/models` on both Macs. `IP` is the first Mac's address on the Thunderbolt link,
+`rdma_en3` the port that `ibv_devinfo` shows. First Mac:
+
+```sh
+mlx-serve --serve --model-dir ~/models --dist tensor --dist-model ~/models/PACK \
+  --dist-coordinator IP:7100 --dist-device rdma_en3 --host 127.0.0.1 --port 11234 \
+  --ctx-size 200000 --max-concurrent 16 --prefill-decode-share 0
+```
+
+Second Mac, once the first one is listening:
+
+```sh
+mlx-serve worker --coordinator IP:7100 --device rdma_en3 --model-dir ~/models
+```
+
+`--prefill-decode-share 0` lets a prompt that arrives beside running answers go in passes of 2,048 tokens, 1,024 without it. With 4 users the median wait for the
+first token was 9 to 10 % shorter, measured with 0.1.0 and Flash on two M5 Ultra, one wave each. The cost: the longest pause of a running answer was 0.83 s with the flag (0.2.0)
+and 0.53 s without it (0.1.0). Leave the flag out if steady output matters more. One user alone sees no difference.
+
 ## Changes since 0.1.0
 
 - A prompt pass of fewer than 1,536 rows is no longer halved. Each half read nearly every expert's weights again.

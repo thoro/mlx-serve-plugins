@@ -23,11 +23,11 @@ plugins names the server commit in its own `MLX_SERVE_REF`.
 
 | Server release | Plugin release that fits it |
 |---|---|
-| `mac-NEXT` | `pair-NEXT` |
+| `mac-20261226` | `pair-20261226` |
 | `mac-20261225` | `hy41_tp-0.1.0` |
 | `mac-20261224`, `mac-20261224b` | `pair-20261224` |
 
-No other pairing of these works. The server does not refuse a wrong one: it loads the library and misreads what it can do.
+Use only these pairs, and the same versions on both Macs. The server does not refuse a wrong library: it loads it and can misread what it can do.
 
 ## The other plugins
 

@@ -7,7 +7,7 @@ two Macs (`--dist tensor`). Text only. The release's own drafter, DFly2.1, is on
 
 | This plugin | Server |
 |---|---|
-| `hy41_tp` 0.2.0, in `pair-NEXT` | `mac-NEXT`, commit `59d543af5` |
+| `hy41_tp` 0.2.0, in [`pair-20261226`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261226) | [`mac-20261226`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261226), commit `59d543af5` |
 | `hy41_tp-0.1.0` | [`mac-20261225`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261225), commit `d264eceb8` |
 
 - **Use only these pairs.** Servers number the plugin's abilities in another order under the same interface version, so a wrong pairing loads
@@ -42,7 +42,7 @@ Copy `packs/rank0` to the first Mac and `packs/rank1` to the second, under **the
 
 ## Install and start
 
-On both Macs, with the server of `mac-NEXT`:
+On both Macs, with the server of `mac-20261226`:
 
 ```sh
 ./mlx-serve plugin install libhy41_tp.dylib
@@ -57,8 +57,12 @@ First Mac (rank 0, the one that answers requests):
 ```sh
 ./mlx-serve --serve --model-dir ~/models --dist tensor --dist-model ~/models/Hy4.1-flash-tp2 \
   --dist-coordinator IP:7100 --dist-device rdma_en3 --host 127.0.0.1 --port 11234 \
-  --ctx-size 131072 --max-concurrent 32 --prefix-cache-mem 10GB
+  --ctx-size 131072 --max-concurrent 32 --prefix-cache-mem 10GB --prefill-decode-share 0
 ```
+
+`--prefill-decode-share 0` lets a prompt that arrives beside running answers go in passes of 2,048 tokens, 1,024 without it. With 4 users the first token came
+after 1,264 ms on average, 1,824 without it. The cost: a running answer paused for up to 528 ms, 346 without it, and was 20 % slower beside prompts. Leave the flag
+out if steady output matters more. One user alone sees no difference. Measured with 0.2.0 on two M5 Ultra, one load each.
 
 Second Mac (rank 1), once the first one is listening:
 
