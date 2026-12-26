@@ -711,8 +711,17 @@ pub const Table = struct {
         return raw;
     }
 
-    /// `job`'s rows (at most `HELD_ROWS`) the LRU holds copied out of it, the others read on the LRU's
-    /// pool, each read (a repacked table's record, else a row's codes, scales or biases) a work item, then put in the LRU.
+    /// The mapping a decode read copies its codes from: the first table's, once the page cache was filled with it
+    /// (`holdCodes`) and the scales are in RAM. A `pread` takes the file's lock in the kernel for itself, twice a row, so
+    /// more threads only wait for each other. A page the cache has dropped since is read by its fault: the same bytes.
+    fn heldMapping(self: *const Table) ?eg_read.Mapping {
+        if (self.scales.len == 0 or !self.held.load(.acquire) or self.past_cache.load(.acquire)) return null;
+        return self.first_mapping;
+    }
+
+    /// `job`'s rows (at most `HELD_ROWS`) the LRU holds copied out of it, the others read on the LRU's pool: from the
+    /// held table's mapping a run of rows a work item, else each read (a repacked table's record, else a row's codes,
+    /// scales or biases) one. Then they are put in the LRU.
     fn readHeld(self: *const Table, job: *Job) !void {
         const n = job.ids.len;
         if (self.split != null) for (job.ids) |id| {
@@ -729,8 +738,13 @@ pub const Table = struct {
             pos[np] = @intCast(i);
             np += 1;
         };
-        const rest: Job.Parts = .{ .job = job, .pos = pos[0..np], .parts = parts };
-        edec.parallel(&rest, np * parts, Job.Parts.one);
+        if (self.heldMapping()) |codes| {
+            const copies: Job.Copies = .{ .job = job, .pos = pos[0..np], .codes = codes };
+            edec.parallel(&copies, std.math.divCeil(usize, np, Job.Copies.rows) catch unreachable, Job.Copies.some);
+        } else {
+            const rest: Job.Parts = .{ .job = job, .pos = pos[0..np], .parts = parts };
+            edec.parallel(&rest, np * parts, Job.Parts.one);
+        }
         if (job.bad.load(.acquire)) return error.EngramRead;
         edec.putMisses(self.fd, job.ids, held[0..n], self.wlen, self.slen, bl, job.w, job.s, job.b);
     }
@@ -824,6 +838,28 @@ pub const Table = struct {
                     1 => edir.readRow(t.fd, j.s[k * t.slen ..][0..t.slen], t.scalesAt(r)),
                     else => edir.readRow(t.fd, j.b[k * t.slen ..][0..t.slen], t.biasesAt(r)),
                 };
+            }
+        };
+        /// The job's rows at `pos` out of the held table's mapping and its scales in RAM, a run of `rows` a work item: a
+        /// round of a few rows wakes no thread.
+        const Copies = struct {
+            job: *Job,
+            pos: []const u32,
+            codes: eg_read.Mapping,
+            const rows = 32;
+            fn some(ctx: *const anyopaque, i: usize) void {
+                const c: *const Copies = @ptrCast(@alignCast(ctx));
+                const j = c.job;
+                const t = j.t;
+                for (c.pos[i * rows .. @min((i + 1) * rows, c.pos.len)]) |k| {
+                    const r: u64 = j.ids[k];
+                    const codes = if (t.owns(r)) c.codes.row(t.codesAt(r), t.wlen) else null;
+                    if (codes) |bytes| {
+                        @memcpy(j.w[k * t.wlen ..][0..t.wlen], bytes);
+                        if (t.heldScales(j.s[k * t.slen ..][0..t.slen], r)) continue;
+                    }
+                    return j.bad.store(true, .release);
+                }
             }
         };
         /// Every `stride`-th row from `first`, read past the page cache: preads run in parallel where faults on one
@@ -950,11 +986,31 @@ pub const Prefetch = struct {
     fn run(self: *Prefetch) void {
         for (self.grids) |*g| for (g.transfers, 0..) |*x, layer| {
             if (self.stop.load(.acquire)) return;
+            const cold = if (layer == 1 and round_gaps.counting()) self.coldShare(g, layer) else null;
             const ok = if (self.prepare(g, layer, x)) |_| true else |_| false;
-            if (layer == 0) round_gaps.tableRead();
+            if (layer < 2) round_gaps.tableRead(layer, cold);
             x.state.store(if (ok) done else failed, .release);
         };
         if (self.first_read) self.warmFirstMapping();
+    }
+
+    /// Of a sample of the rows this rank is about to read of table `layer`, how many in a hundred the page cache lacks.
+    fn coldShare(self: *const Prefetch, g: *const Grid, layer: usize) ?u32 {
+        const t = self.tables[layer];
+        var sample: [64]u32 = undefined;
+        var n: usize = 0;
+        const stride = self.nc * self.tables.len;
+        const toks = g.ids.len / stride;
+        for (0..4 * sample.len) |i| {
+            // Another column at each step, over all tokens.
+            const id = g.ids[(i * toks / (4 * sample.len)) * stride + layer * self.nc + i * 7 % self.nc];
+            if (!t.owns(id)) continue;
+            sample[n] = id;
+            n += 1;
+            if (n == sample.len) break;
+        }
+        if (n == 0) return null;
+        return @intCast(100 * (n - (t.cached(sample[0..n]) orelse return null)) / n);
     }
 
     /// Each rank sorts the same hashes. A slot names either a local read or a record in its owner's segment.
@@ -1410,12 +1466,22 @@ test "dsv41_tp engram rounds: every round's rows are the table's own, through th
     const path = buf[0..try td.dir.realPath(testing.io, &buf)];
     const ids = try a.alloc(u32, Rounds.most * Rounds.nc);
     defer a.free(ids);
-    for ([_]bool{ false, true }) |resident| for ([_]usize{ 1, 2, 16, 32 }) |users| {
+    for ([_]enum { file, scales, mapped }{ .file, .scales, .mapped }) |from| for ([_]usize{ 1, 2, 16, 32 }) |users| {
         edec.forget();
         var tables: [2]Table = undefined;
         for (&tables, 0..) |*t, r| t.* = try Table.openFor(a, path, 1, Rounds.table_rows, test_dim, .{ .rank = @intCast(r), .size = 2 });
         defer for (&tables) |*t| t.close();
-        if (resident) for (&tables) |*t| try t.keepScales();
+        for (&tables) |*t| {
+            if (from != .file) try t.keepScales();
+            if (from == .mapped) {
+                t.mapFirstCodes();
+                try testing.expect(t.heldMapping() == null);
+                t.holdCodes();
+                if (t.holder) |th| th.join();
+                t.holder = null;
+            }
+            try testing.expect((t.heldMapping() != null) == (from == .mapped));
+        }
         var prng: std.Random.DefaultPrng = .init(users);
         var q: Rounds = .{ .r = prng.random() };
         for (&q.last) |*l| l.* = q.fresh();
@@ -1450,6 +1516,15 @@ test "dsv41_tp engram rounds: every round's rows are the table's own, through th
             try testing.expectEqual(own.items.len, edec.take(tables[0].fd, own.items, tables[0].wlen, tables[0].slen, 0, raw.w, raw.s, raw.b, held));
         }
         if (users == 32) try testing.expectEqual(Rounds.most, widest);
+        // With no memory to spare the codes are read past the cache, not through the mapping.
+        for (&tables) |*t| {
+            t.cfd = t.fd;
+            t.pastCache(true);
+            const tight = t.heldMapping() == null;
+            t.pastCache(false);
+            t.cfd = -1;
+            try testing.expect(tight);
+        }
     };
 }
 

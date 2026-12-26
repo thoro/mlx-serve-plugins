@@ -55,8 +55,10 @@ var entered: i64 = 0;
 var left: i64 = 0;
 var pool_left: usize = 0;
 var pool_entered: usize = 0;
-/// When the reader thread was done with the first table.
-var first_read: std.atomic.Value(i64) = .init(0);
+/// When the reader thread was done with the first and the second table.
+var tables_read: [2]std.atomic.Value(i64) = @splat(.init(0));
+/// Of the second table's rows, how many in a hundred the page cache did not hold before; -1: not known.
+var second_cold: std.atomic.Value(i32) = .init(-1);
 pub var load: Load = .{};
 
 fn listed(tokens: []const u8) bool {
@@ -88,7 +90,8 @@ pub fn begin() void {
     entered = now();
     pool_entered = pool();
     at = @splat(0);
-    first_read.store(0, .monotonic);
+    for (&tables_read) |*t| t.store(0, .monotonic);
+    second_cold.store(-1, .monotonic);
     load = .{};
 }
 
@@ -97,9 +100,20 @@ pub fn mark(m: Mark) void {
     if (state == .on and at[@backingInt(m)] == 0) at[@backingInt(m)] = now();
 }
 
-/// On the reader thread, behind the first table's rows.
-pub fn tableRead() void {
-    if (state == .on) first_read.store(now(), .monotonic);
+/// For the reader thread: whether its extra looks are wanted.
+pub fn counting() bool {
+    return state == .on;
+}
+
+/// On the reader thread, behind the rows of table `k`, of which `cold` in a hundred were not in the page cache.
+pub fn tableRead(k: usize, cold: ?u32) void {
+    if (state != .on) return;
+    if (cold) |share| second_cold.store(@intCast(share), .monotonic);
+    tables_read[k].store(now(), .monotonic);
+}
+
+fn between(from: i64, to: i64) f64 {
+    return if (from == 0 or to == 0) 0 else @as(f64, @floatFromInt(to - from)) / std.time.ns_per_ms;
 }
 
 /// Milliseconds of each part: from the last mark that passed to its own.
@@ -114,18 +128,18 @@ fn parts(start: i64, ends: *const [marks]i64) [marks]f64 {
 }
 
 /// `host`: from the end of the round before to this one, the server's own work (and on rank 1 the wait for its message).
-/// `read`: the first table's rows, from the start of the reading; it runs beside the parts.
+/// `read`: the first table's rows, from the start of the reading; `read2`: the second's behind them, `cold2` in a hundred
+/// not in the page cache. They run beside the parts.
 pub fn end(rank: u32) void {
     if (!on()) return;
     var buf: [512]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
     for (parts(entered, &at), 0..) |ms, k| w.print(" {t}={d:.2}", .{ @as(Mark, @fromBackingInt(@intCast(k))), ms }) catch {};
-    const started = at[@backingInt(Mark.reading)];
-    const done = first_read.load(.monotonic);
-    const read: f64 = if (done == 0 or started == 0) 0 else @as(f64, @floatFromInt(done - started)) / std.time.ns_per_ms;
-    const host: f64 = if (left == 0) 0 else @as(f64, @floatFromInt(entered - left)) / std.time.ns_per_ms;
-    kit.log.info("[round-gaps] rank={d} slots={d} rows={d} copied={d} early={d} late={d} pool_mb={d}>{d} host={d:.2}{s} read={d:.2}\n", .{
-        rank, load.slots, load.rows, load.copied, load.early, load.late, pool_left >> 20, pool_entered >> 20, host, w.buffered(), read,
+    const done = [2]i64{ tables_read[0].load(.monotonic), tables_read[1].load(.monotonic) };
+    const read = between(at[@backingInt(Mark.reading)], done[0]);
+    const host = between(left, entered);
+    kit.log.info("[round-gaps] rank={d} slots={d} rows={d} copied={d} early={d} late={d} pool_mb={d}>{d} host={d:.2}{s} read={d:.2} read2={d:.2} cold2={d}\n", .{
+        rank, load.slots, load.rows, load.copied, load.early, load.late, pool_left >> 20, pool_entered >> 20, host, w.buffered(), read, between(done[0], done[1]), second_cold.load(.monotonic),
     });
     pool_left = pool();
     left = now();
