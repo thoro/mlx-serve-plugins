@@ -5733,8 +5733,11 @@ pub fn runLayers(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const 
     }
 }
 
+/// The rows from which on the ranks share a chunk's rows between them. Fewer run whole on both, which was quicker at 270 to 400 rows.
+const split_rows = 2 * SPAN + 1;
+
 fn sequenceRows(m: *const Dsv41Model, rows: usize, span: usize) ?seq_split.Rows {
-    if (rows <= span or span <= region_rows) return null;
+    if (rows < split_rows or rows <= span or span <= region_rows) return null;
     // Each group's last span also stays past the decode width where a partial can be f32.
     if (rows % span != 0 and rows % span <= region_rows) return null;
     const r = seq_split.Rows.init(rows, span, m.tp.rank);
@@ -5744,6 +5747,14 @@ fn sequenceRows(m: *const Dsv41Model, rows: usize, span: usize) ?seq_split.Rows 
     const k = m.cfg.hidden_size;
     if (ggemm.mlxRegular(@intCast(rows), n, k) != ggemm.mlxRegular(@intCast(r.width), n, k)) return null;
     return r;
+}
+
+test "dsv41_tp: a chunk of up to two spans runs whole on both ranks, a longer one is shared" {
+    var m: Dsv41Model = undefined;
+    m.tp = .{ .rank = 0, .size = 2 };
+    m.cfg = .{ .num_experts = 384, .hidden_size = 5120 };
+    for ([_]struct { usize, bool }{ .{ 273, false }, .{ 400, false }, .{ 512, false }, .{ 544, true }, .{ 768, true } }) |c|
+        try std.testing.expectEqual(c[1], sequenceRows(&m, c[0], SPAN) != null);
 }
 
 const Half = struct {
