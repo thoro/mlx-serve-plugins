@@ -121,10 +121,10 @@ From a user's own first token to their last. Where others' prompts are read mean
 - Middle of 2 waves, 3 with one user; the fastest wave of a point is up to 13 % above its slowest.
 - Two Mac Studio M5 Ultra, 256 GB each, macOS 27.2.1, joined over Thunderbolt; pack NemoChonk-Flash-422B-A24B-Preview: experts in MXFP4, the dense weights run in 8 bits. One load of the model, 2026-12-26. Started with `NEMOCHONK_TP_FAST=1`, which is off by default and can change answers; `MLX_SERVE_TP_STEP_OVERLAP=1`, `--prefill-decode-share 0`.
 
-`code_edit` once more with `reasoning_effort: "low"` and every reply to its end (5 of 18 stopped at 3,000 tokens):
+`code_edit` once more with `reasoning_effort: "low"` and every reply to its end (6 of 22 stopped at 3,000 tokens):
 
-- The thoughts: One user: 92 tok/s; 3,000 tokens a reply, 2.5 a round, 3 % copied. One user without drafts: 55 tok/s; 2,866 tokens a reply. 16 users: 442 tok/s together while all are at it, for 7.4 s, 24 a user; 1,160 tokens a reply, 1.8 a round, copies not told apart: 13 % of the whole replies.
-- The code: One user: 1 of 1 replies have none. One user without drafts: 54 tok/s; 134 tokens a reply. 16 users: 1 of 16 replies have none.
+- The thoughts: One user: 92 tok/s; 3,000 tokens a reply, 2.5 a round, 3 % copied. One user without drafts: 55 tok/s; 2,866 tokens a reply. 4 users: 227 tok/s together while all are at it, for 6.9 s, 54 a user; 978 tokens a reply, 2.3 a round, copies not told apart: 39 % of the whole replies. 16 users: 442 tok/s together while all are at it, for 7.4 s, 24 a user; 1,160 tokens a reply, 1.8 a round, copies not told apart: 13 % of the whole replies.
+- The code: One user: 1 of 1 replies have none. One user without drafts: 54 tok/s; 134 tokens a reply. 4 users: never all at it together for a second, 124 a user; 1,221 tokens a reply, 4.8 a round, copies not told apart: 39 % of the whole replies. 16 users: 1 of 16 replies have none.
 
 <!-- /numbers-nemo -->
 
