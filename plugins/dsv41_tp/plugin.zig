@@ -17,6 +17,7 @@ const batch = @import("src/deepseek_v41/batch.zig");
 const prefix_cache = @import("src/deepseek_v41/prefix.zig");
 const dspark = @import("src/deepseek_v41/dspark.zig");
 const round = @import("src/deepseek_v41/round.zig");
+const round_gaps = @import("src/deepseek_v41/round_gaps.zig");
 const sampled = @import("src/deepseek_v41/sampled.zig");
 const ablation = @import("src/deepseek_v41/ablation.zig");
 const bill_mod = @import("src/deepseek_v41/bill.zig");
@@ -515,7 +516,9 @@ fn openRounds(m: *Model, fs: []const abi.Forward, rounds: []Round, results: []A,
             count += 1;
         }
     }
+    round_gaps.mark(.placed);
     if (early > 0) try dspark.read(m.ahead.picked, ready[0..m.ahead.n], width);
+    round_gaps.mark(.picks);
     m.ahead.clear();
     try dspark.catchUp(m.mdl, gpa, all[0..fs.len]);
     try dspark.draft(m.mdl, gpa, states[0..count], first[0..count], drafts[0..count], width);
@@ -543,6 +546,14 @@ fn openRounds(m: *Model, fs: []const abi.Forward, rounds: []Round, results: []A,
     for (fs, rounds, blocks[0..fs.len]) |*f, *r, *block| {
         @memcpy(r.ids[1..][0..r.block.n], r.block.ids[0..r.block.n]);
         block.* = .{ .st = r.st, .ids = r.ids[0 .. 1 + r.block.n], .law = if (greedy_mask != null) lawOf(f) else .{} };
+    }
+    if (round_gaps.on()) {
+        round_gaps.load = .{ .slots = fs.len, .early = early, .late = count };
+        for (rounds) |*r| {
+            round_gaps.load.rows += 1 + r.block.n;
+            round_gaps.load.copied += @intFromBool(!r.drafted and r.block.n > 0);
+        }
+        round_gaps.mark(.chosen);
     }
     try batch.verify(m.mdl, gpa, blocks[0..fs.len], results, greedy_mask);
 }
@@ -613,11 +624,13 @@ fn stepRounds(m: *Model, fs: []const abi.Forward, outs: []abi.ForwardOut) !void 
     const rounds = m.open[0..fs.len];
     var picks: [round.max_slots]A = undefined;
     const ids = picks[0..fs.len];
+    round_gaps.begin();
     try openRounds(m, fs, rounds, ids, .{ .ctx = fs[0].suppress_mask.ctx });
     defer for (ids) |id| {
         _ = mlx.mlx_array_free(id);
     };
     try dsv41.evalAll(ids);
+    round_gaps.mark(.trunk);
     var accepted: [round.max_slots]u32 = undefined;
     var words: [batch.max_rows]i32 = undefined;
     var rows: usize = 0;
@@ -639,7 +652,10 @@ fn stepRounds(m: *Model, fs: []const abi.Forward, outs: []abi.ForwardOut) !void 
     // The ABI returns only committed tokens. The solo test also needs the first refused proposal.
     if (@import("builtin").is_test and fs.len == 1) Driven.last_block = rounds[0].block;
     try closeRounds(m, rounds, accepted[0..fs.len], outs);
+    round_gaps.mark(.settled);
     try draftAhead(m, fs, rounds, outs);
+    round_gaps.mark(.drafted);
+    round_gaps.end(m.mdl.tp.rank);
 }
 
 /// Submits the drafts the next round needs if every request goes on. One whose next token ends it is left out, and so is a
@@ -1331,6 +1347,7 @@ test {
     _ = @import("src/deepseek_v41/decode/wide_proj.zig");
     _ = @import("src/deepseek_v41/decode/int8_head.zig");
     _ = @import("src/deepseek_v41/expert_vote.zig");
+    _ = @import("src/deepseek_v41/round_gaps.zig");
     _ = sampled;
     _ = @import("src/deepseek_v41/vision.zig");
     _ = @import("src/deepseek_v41/engram.zig");

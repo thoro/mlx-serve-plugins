@@ -28,6 +28,7 @@ const mxfp8_qmv = @import("mlx_serve").blocks.qmm.mxfp8_qmv;
 const dkern = @import("decode/decode.zig");
 const batch = @import("batch.zig");
 const dspark = @import("dspark.zig");
+const round_gaps = @import("round_gaps.zig");
 const images = @import("images.zig");
 const rounds = @import("mlx_serve").spec.rounds;
 const device = @import("mlx_serve").mlx_device;
@@ -6475,6 +6476,7 @@ pub const EngramFlight = struct {
     fn send(f: *EngramFlight, pf: *engram.Prefetch, at: usize, ek: usize) !void {
         const gather = clusterHooks().tp_gather orelse return error.DsvTpNotJoined;
         const bytes = try pf.packet(at, ek);
+        round_gaps.mark(.packet);
         const mine = mlx.mlx_array_new_data(bytes.ptr, &.{ci(bytes.len)}, 1, .uint8);
         defer _ = mlx.mlx_array_free(mine);
         f.all[ek] = try gather(mine);
@@ -6487,6 +6489,7 @@ pub const EngramFlight = struct {
         const all = f.all[ek];
         defer hold(&f.all[ek], none);
         try mlx.check(mlx.mlx_array_eval(all));
+        round_gaps.mark(.table);
         const bytes = mlx.mlx_array_data_uint8(all) orelse return error.EngramRead;
         try pf.receive(at, ek, bytes[0..mlx.mlx_array_size(all)]);
     }
