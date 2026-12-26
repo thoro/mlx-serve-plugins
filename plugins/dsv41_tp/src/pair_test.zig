@@ -577,6 +577,8 @@ fn greedyGroups(comptime P: type, pair: *Pair(P), mask: A) !void {
                 const st = try P.start(m, slots[i]);
                 st.n = 1;
                 try st.hist.append(st.gpa, 7);
+                // Copies that held once: untried ones do not pay for a row past 128.
+                if (p.n > 16) st.copies.observe(16, 5, 5);
                 f.* = .{
                     .mode = .verify,
                     .rows = 1,
