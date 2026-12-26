@@ -93,8 +93,8 @@ pub fn rankBytes(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, p: *const 
     return h.all + if (blocksHere(p, &h) == .on) h.experts else 0;
 }
 
-/// Bytes of a pack's tensors as a load holds them: `all`, and the `experts`' two banks among them. `four`: these are at 4 bits.
-pub const Held = struct { all: u64 = 0, experts: u64 = 0, four: bool = false };
+/// Bytes of a pack's tensors as a load holds them: `all`, and the `experts`' two banks among them. `four`: both are at 4 bits in every layer.
+pub const Held = struct { all: u64 = 0, experts: u64 = 0, four: ?bool = null };
 
 /// Whether a load holds the experts a second time in blocks (`fast/experts.zig`), or why not.
 pub const Blocks = enum { on, left_out, not_4_bits, no_matrix_unit, no_room };
@@ -125,7 +125,7 @@ const kept_prompts = 20 << 30;
 /// `ceiling`: the bytes the GPU may hold.
 fn blocksFor(c: *const Config, h: *const Held, ceiling: u64) Blocks {
     // Two ranks halve `moe_intermediate_size`.
-    if (!h.four or c.routed_expert_hidden_size % block_rows != 0 or c.moe_intermediate_size % (2 * block_rows) != 0) return .not_4_bits;
+    if (h.four != true or c.routed_expert_hidden_size % block_rows != 0 or c.moe_intermediate_size % (2 * block_rows) != 0) return .not_4_bits;
     return if (h.all + h.experts + beside(c) <= ceiling) .on else .no_room;
 }
 
@@ -175,8 +175,12 @@ fn headerBytes(a: std.mem.Allocator, json: []const u8, p: *const abi.Parsed, ran
         sum.all += if (config.wide(name) and std.mem.eql(u8, t.dtype, "BF16")) 2 * part else part;
         if (std.mem.indexOf(u8, name, ".mlp.experts.") == null) continue;
         sum.experts += part;
-        // The gate and up banks keep all their inputs in a rank's part: 8 codes a word.
-        if (std.mem.endsWith(u8, name, ".gate_up_proj.weight") and t.shape[t.shape.len - 1] * 8 == config.of(p).routed_expert_hidden_size) sum.four = true;
+        if (std.mem.endsWith(u8, name, ".scales") or std.mem.endsWith(u8, name, ".biases")) continue;
+        // 8 codes a word. A rank's part keeps all inputs of the gate and up bank, and half of the down bank's.
+        const c = config.of(p);
+        const down = std.mem.indexOf(u8, name, ".down_proj") != null;
+        const inputs = if (!down) c.routed_expert_hidden_size else if (cut.names.contains(name)) c.moe_intermediate_size / 2 else c.moe_intermediate_size;
+        sum.four = sum.four != false and t.shape[t.shape.len - 1] * 8 == inputs;
     }
 }
 
@@ -215,6 +219,56 @@ test "hy41_tp: the experts are held twice only where two contexts of 1M tokens s
     try testing.expectEqual(.not_4_bits, blocksFor(c, &.{ .all = h.all, .experts = h.experts }, need));
     // This pack has two of the release's twelve indexed layers, whose caches grow. The machine lets the GPU hold 240 GiB.
     try testing.expect(need + long_users * 5 * cached(c, longest, 0) < 240 << 30);
+}
+
+test "hy41_tp: the experts are held twice only where both banks of every layer are at 4 bits" {
+    const mem: kit.sdk.fixture.MemDir = .{ .files = &.{} };
+    var p: abi.Parsed = .{};
+    try testing.expect(config.parse(&mem.packDir(), .of(fixture.wide_json), .{}, null, true, &p).isOk());
+    defer config.freeParsed(&p);
+    const c = config.of(&p);
+    // The bits of layer 1's and of layer 2's banks: gate and up, down. 32 bits: floats.
+    for ([_]struct { [4]u64, Blocks }{
+        .{ .{ 4, 4, 4, 4 }, .on },         .{ .{ 4, 5, 4, 5 }, .not_4_bits },  .{ .{ 4, 8, 4, 8 }, .not_4_bits }, .{ .{ 8, 4, 8, 4 }, .not_4_bits },
+        .{ .{ 4, 4, 8, 8 }, .not_4_bits }, .{ .{ 8, 8, 4, 4 }, .not_4_bits },  .{ .{ 4, 4, 4, 6 }, .not_4_bits }, .{ .{ 4, 6, 4, 4 }, .not_4_bits },
+        .{ .{ 8, 8, 8, 8 }, .not_4_bits }, .{ .{ 4, 32, 4, 4 }, .not_4_bits },
+    }) |x| for ([_]bool{ false, true }) |cut| {
+        errdefer std.debug.print("bits {any}, cut {}\n", .{ x[0], cut });
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        const h = try bankHeader(arena.allocator(), &p, x[0], cut);
+        try testing.expectEqual(x[1], blocksFor(c, &h, std.math.maxInt(u64)));
+        // Two layers of two banks, 17 experts each: half of a bank's codes, a scale and a bias of BF16 for 64 of them.
+        const codes = 17 * @as(u64, c.routed_expert_hidden_size) * c.moe_intermediate_size / 2;
+        try testing.expectEqual(codes * (2 * (x[0][0] + x[0][2]) + x[0][1] + x[0][3]) / 8 + 6 * codes / 16, h.experts);
+    };
+}
+
+/// What `headerBytes` makes of rank 1's part of the banks of layers 1 and 2 at `bits`, in a whole pack or in one that is `cut` for the rank.
+fn bankHeader(a: std.mem.Allocator, p: *const abi.Parsed, bits: [4]u64, cut: bool) !Held {
+    const c = config.of(p);
+    const k: u64 = c.routed_expert_hidden_size;
+    const n: u64 = if (cut) c.moe_intermediate_size / 2 else c.moe_intermediate_size;
+    var json: std.ArrayList(u8) = .empty;
+    try json.appendSlice(a, "{");
+    var names: std.ArrayList(u8) = .empty;
+    for (bits, 0..) |b, i| {
+        const down = i % 2 == 1;
+        const rows, const inputs = if (down) .{ k, n } else .{ 2 * n, k };
+        const stem = if (down) "down_proj" else "gate_up_proj";
+        for ([_][]const u8{ "weight", "scales", "biases" }) |end| {
+            const words = std.mem.eql(u8, end, "weight");
+            const last = if (words) inputs * b / 32 else inputs / 64;
+            const name = try std.fmt.allocPrint(a, "model.layers.{d}.mlp.experts.{s}.{s}", .{ 1 + i / 2, stem, end });
+            try json.print(a, "\"{s}\":{{\"dtype\":\"{s}\",\"shape\":[17,{d},{d}],\"data_offsets\":[0,{d}]}},", .{ name, if (words) "U32" else "BF16", rows, last, 17 * rows * last * @as(u64, if (words) 4 else 2) });
+            try names.print(a, "{s}{s}", .{ if (names.items.len == 0) "" else ",", name });
+        }
+    }
+    const cut_of = "\"__metadata__\":{{\"" ++ TensorCut.part_key ++ "\":\"1/2\",\"" ++ TensorCut.cut_key ++ "\":\"{s}\"}}}}";
+    if (cut) try json.print(a, cut_of, .{names.items}) else try json.appendSlice(a, "\"__metadata__\":{}}");
+    var h: Held = .{};
+    try headerBytes(a, json.items, p, 1, &h);
+    return h;
 }
 
 test "hy41_tp: a long context narrows a pass, but no chunk that the launch names" {
