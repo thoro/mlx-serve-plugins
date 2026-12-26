@@ -42,6 +42,9 @@ pub const verify_rows = dsv41.RING_SLACK;
 pub const split_rows = round.default_slots * verify_rows;
 /// The most rows one pass takes.
 pub const max_rows = @max(max_states, split_rows, dkern.moe_nax.max_rows);
+comptime {
+    if (engram.HELD_ROWS < @as(usize, max_rows) * 32) @compileError("a wide round's Engram rows pass the LRU by: raise HELD_ROWS");
+}
 /// The product twins and experts have independent launch limits.
 const launch_rows = @min(gtwin.max_rows, dkern.qmv_twin.max_rows);
 
