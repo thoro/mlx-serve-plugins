@@ -72,6 +72,9 @@ First Mac (rank 0, the one that answers requests):
 after 1,264 ms on average, 1,824 without it. The cost: a running answer paused for up to 528 ms, 346 without it, and was 20 % slower beside prompts. Leave the flag
 out if steady output matters more. One user alone sees no difference. Measured with 0.2.0 on two M5 Ultra, one load each.
 
+For long prompts `--prefill-chunk 8192` is an option, with a context (`--ctx-size`) of up to 256K tokens. A prompt then goes in passes of 8,192 tokens, 4,096 without it. The first
+token came 3 % sooner at 32K tokens, 5 % at 128K and 3 % at 256K, and at 8K at the same time. It takes more memory and was not tested with two conversations of 1M tokens.
+
 Second Mac (rank 1), once the first one is listening:
 
 ```sh
@@ -92,6 +95,9 @@ Both logs say `hy41_tp: kernels on; drafter on`. `--no-mtp` on the first Mac tur
 
 <!-- numbers-hy41 -->
 <!-- /numbers-hy41 -->
+
+<!-- long-hy41 -->
+<!-- /long-hy41 -->
 
 ## Changes since 0.2.0
 

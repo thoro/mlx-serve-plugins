@@ -99,6 +99,9 @@ Rank zero reads the vision tower from the pack for each image and frees it after
 <!-- numbers-dsv41 -->
 <!-- /numbers-dsv41 -->
 
+<!-- long-dsv41 -->
+<!-- /long-dsv41 -->
+
 ## Changes since 0.6.1
 
 - The load reads the codes of the first Engram table, 49 GB on each Mac, into the system's file cache, if an eighth of the memory stays available
@@ -110,6 +113,8 @@ Rank zero reads the vision tower from the pack for each image and frees it after
 
 Two M5 Ultra with 80 GPU cores and 256 GB each, 26 December, greedy, `DSV41TP_EXPERT_VOTE=3,1,65`, one load of each version. First token of a new prompt, median of three:
 
+*With `DSV41TP_EXPERT_VOTE=3,1,65`, off by default and lossy.*
+
 | New tokens | 0.6.1 | 0.6.2 | Change |
 |---|---|---|---|
 | 8K | 1,059 ms | 1,020 ms | -4 % |
@@ -119,6 +124,8 @@ Two M5 Ultra with 80 GPU cores and 256 GB each, 26 December, greedy, `DSV41TP_EX
 
 Tokens a second of all requests together, with drafts. The first task is to write a piece of code from the prompt again; three quarters
 of the tokens came from copied drafts (the server's log), so drafts hit far more often than in new text:
+
+*With `DSV41TP_EXPERT_VOTE=3,1,65`, off by default and lossy.*
 
 | | 1 request, 0.6.1 | 0.6.2 | 16 at once, 0.6.1 | 0.6.2 |
 |---|---|---|---|---|

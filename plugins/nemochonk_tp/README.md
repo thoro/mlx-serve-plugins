@@ -73,6 +73,9 @@ and 0.53 s without it (0.1.0). Leave the flag out if steady output matters more.
 <!-- numbers-nemo -->
 <!-- /numbers-nemo -->
 
+<!-- long-nemo -->
+<!-- /long-nemo -->
+
 ## 0.2.1
 
 The code of 0.2.0 with one change, built for the server [`mac-20261227`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261227). Use it only with that server.

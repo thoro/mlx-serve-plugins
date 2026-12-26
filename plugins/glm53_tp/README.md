@@ -64,6 +64,9 @@ experts, layer capture. There are no settings.
 <!-- numbers-glm -->
 <!-- /numbers-glm -->
 
+<!-- long-glm -->
+<!-- /long-glm -->
+
 ## 0.3.1
 
 The code of 0.3.0 with one change, built for the server [`mac-20261227`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261227). Use it only with that server.
