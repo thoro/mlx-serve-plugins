@@ -126,9 +126,9 @@ pub const Offer = struct {
 };
 
 /// Rows a greedy round takes whatever their chance, and what one more costs: on two M5 Ultra a round of 128 rows takes about 103 ms
-/// and one of 192 about 145, the second by kernels timed alone.
+/// and one of 384 about 226, the second by kernels timed alone. Between them the time grows evenly.
 pub const sure_rows = 128;
-const row_ms: f32 = 0.66;
+const row_ms: f32 = 0.48;
 
 fn roundMs(rows: usize) f32 {
     return 103 + row_ms * (@as(f32, @floatFromInt(rows)) - sure_rows);
@@ -178,13 +178,13 @@ test "dsv41_tp round: identical copied runs share one full expert pass equally" 
 }
 
 test "dsv41_tp round: past 128 rows a likely draft gets a row, a doubtful one does not" {
-    for ([_]struct { f32, usize }{ .{ 0.99, 192 }, .{ 0.5, sure_rows } }) |c| {
+    for ([_]struct { f32, usize }{ .{ 0.99, 384 }, .{ 0.5, sure_rows } }) |c| {
         var offers: [32]Offer = undefined;
         for (&offers) |*o| {
-            o.* = .{ .n = 7 };
-            for (o.chance[0..7], 1..) |*x, k| x.* = std.math.pow(f32, c[0], @floatFromInt(k));
+            o.* = .{ .n = 15 };
+            for (o.chance[0..15], 1..) |*x, k| x.* = std.math.pow(f32, c[0], @floatFromInt(k));
         }
-        fit(&offers, 192, sure_rows);
+        fit(&offers, 384, sure_rows);
         var rows: usize = offers.len;
         for (offers) |o| rows += o.keep;
         try testing.expectEqual(c[1], rows);

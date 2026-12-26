@@ -101,8 +101,8 @@ Rank zero reads the vision tower from the pack for each image and frees it after
 
 ## Changes since 0.6.2
 
-- A greedy round of many requests verifies up to 192 rows, 128 before.
-- With `DSV41TP_EXPERT_VOTE`, rounds of 129 to 192 rows where the server draws the tokens read fewer experts too.
+- A greedy round of many requests verifies up to 384 rows, 128 before.
+- With `DSV41TP_EXPERT_VOTE`, rounds of 129 to 256 rows where the server draws the tokens read fewer experts too.
 - A prompt's piece of 257 to 512 tokens runs whole on both Macs. Before, they shared its rows.
 
 ## Changes from 0.6.1 to 0.6.2
@@ -165,7 +165,7 @@ gather of the table rows the other Mac holds, and the end of a step gathers each
 A greedy round gathers each row's best score and token instead, and a sampled one a few drawn tokens and their masses.
 A step over many requests makes the same exchanges as a step of one, with a row for each request.
 
-A round verifies up to 192 rows, or 256 where the server draws the tokens. Past 128 a greedy one takes only drafts likely
+A round verifies up to 384 rows, or 256 where the server draws the tokens. Past 128 a greedy one takes only drafts likely
 enough to pay for their row. When its drafts do not fit, the ones most likely to hold stay. Both Macs decide this from the same gathered numbers, and keep the same tokens.
 
 The same batch gives the same bits again. Another batch shape rounds differently, so a request's tokens can differ

@@ -530,7 +530,7 @@ fn openRounds(m: *Model, fs: []const abi.Forward, rounds: []Round, results: []A,
     }
     // Long copies can push even a three-token stage past the limit.
     // Split verifies retain the full width requested by the sampling host, up to what one pass holds.
-    const most = if (greedy_mask != null) limit else batch.max_rows;
+    const most = if (greedy_mask != null) limit else batch.split_rows;
     const sure = if (greedy_mask != null) @min(round.sure_rows, most) else most;
     if (rows > sure) {
         var offers: [round.max_slots]round.Offer = undefined;

@@ -37,8 +37,10 @@ const Split = dsv41.Split;
 /// The most requests one plain step takes. A group can have more rows, up to a ring's slack per slot.
 pub const max_states = 32;
 pub const verify_rows = dsv41.RING_SLACK;
-/// The most rows one pass takes: sixteen requests' longest blocks. More requests share them.
-pub const max_rows = @max(max_states, round.default_slots * verify_rows);
+/// The most rows of a round the server scores itself: sixteen requests' longest blocks. More requests share them.
+pub const split_rows = round.default_slots * verify_rows;
+/// The most rows one pass takes.
+pub const max_rows = @max(max_states, split_rows, dkern.moe_nax.max_rows);
 /// The product twins and experts have independent launch limits.
 const launch_rows = @min(gtwin.max_rows, dkern.qmv_twin.max_rows);
 

@@ -1,4 +1,4 @@
-//! A rank's experts on the matrix units, for calls of up to 192 rows: up to sixteen slots of an expert a pass, its
+//! A rank's experts on the matrix units, for calls of up to 384 rows: up to sixteen slots of an expert a pass, its
 //! weights read and decoded once for all of them. The sums round in another order than `moe_fp4`'s.
 
 const std = @import("std");
@@ -10,9 +10,10 @@ const fp4 = @import("moe_fp4.zig");
 
 const A = mlx.mlx_array;
 
-/// The most rows of a greedy round, and of one launch of the experts. The threadgroup's memory has room for 256, but those rows cost more
-/// than their tokens bring.
-pub const max_rows = 192;
+/// The most rows of a greedy round, and of one launch of the experts. The plan's threadgroup memory ends here: 31.0 of 32.8 KB with
+/// `plan_experts` experts and six a row.
+pub const max_rows = 384;
+const plan_experts = 384;
 
 /// The most rows of a draft group: thirty-two requests with five drafts each.
 pub const draft_rows = @max(160, max_rows);
@@ -84,7 +85,7 @@ pub fn fused(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: fp4.Kernels, na
     const g = fp4.upArgs(m, ly, h, idx, wts, draft_rows) orelse return null;
     const d = fp4.downArgs(ly, g.rows, g.n, g.topk, unit.pre, unit, draft_rows) orelse return null;
     const bank = ly.experts.down.w;
-    if (g.experts == 0 or g.experts > 1024 or mlx.getShape(bank)[0] != ci(g.experts)) return null;
+    if (g.experts == 0 or g.experts > plan_experts or mlx.getShape(bank)[0] != ci(g.experts)) return null;
     if (g.k % 128 != 0 or g.n % 128 != 0 or d.n % 32 != 0) return null;
     const plan = try fp4.runTwinPlan(sc, kern, idx, g, span);
     const parts = try runDown(sc, nax, g, d, try runUp(sc, kern, nax, g, h, idx, wts, plan), idx, plan);
@@ -114,7 +115,7 @@ pub fn runDown(sc: *dsv41.Scope, nax: Kernels, g: fp4.Up, d: fp4.Down, act: A, i
 
 const Part = enum { up, down, whole };
 
-/// What one side made: the twin launches cut at their own 64 rows, so up to three pieces.
+/// What one side made: the twin launches cut at their own 64 rows, so up to six pieces.
 const Out = struct {
     parts: [(draft_rows + fp4.twin_rows - 1) / fp4.twin_rows]A = undefined,
     n: usize = 0,
@@ -230,6 +231,40 @@ test "moe nax: serves a round from 33 rows to its limit, and a draft group of th
     }
 }
 
+test "moe nax: the plan of the widest round over all experts is the routes, expert by expert" {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
+    var sc = dsv41.Scope.init(std.testing.allocator, mlx.gpuStream());
+    defer sc.deinit();
+    var kern = try fp4.build(10);
+    defer kern.deinit();
+    const slots = max_rows * topk;
+    var routes: [slots]u32 = undefined;
+    // Popular experts first: from one row up to hundreds each.
+    for (0..max_rows) |r| for (0..topk) |j| {
+        routes[r * topk + j] = @intCast(if (j < 2) j else (r * (j + 1) + 64 * j) % plan_experts);
+    };
+    var want: [2 + 2 * slots]u32 = @splat(0);
+    var at: usize = 0;
+    for (0..plan_experts) |e| {
+        const first = at;
+        for (routes, 0..) |id, i| if (id == e) {
+            if ((at - first) % span == 0) {
+                want[1 + want[0]] = @intCast(at);
+                want[0] += 1;
+            }
+            want[2 + slots + at] = @intCast(i);
+            at += 1;
+        };
+    }
+    want[1 + want[0]] = slots;
+    const none: A = .{ .ctx = null };
+    const g: fp4.Up = .{ .rows = max_rows, .k = 0, .n = 0, .topk = topk, .experts = plan_experts, .w = none, .s = none, .sw = none, .ss = none };
+    const idx = try sc.keep(mlx.mlx_array_new_data(&routes, &[_]c_int{ max_rows, topk }, 2, .uint32));
+    const plan = try fp4.runTwinPlan(&sc, kern, idx, g, span);
+    try dsv41.evalAll(&.{plan});
+    try std.testing.expectEqualSlices(u32, &want, (mlx.mlx_array_data_uint32(plan) orelse return error.NoData)[0..want.len]);
+}
+
 test "moe nax: both launches match the twin launches to rounding, with full and partly filled tiles" {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !@import("mlx_serve").mlx_device.naxAvailable()) return error.SkipZigTest;
     const k = 1024;
@@ -247,7 +282,7 @@ test "moe nax: both launches match the twin launches to rounding, with full and 
     var key = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(key);
     try mlx.check(mlx.mlx_random_key(&key, 5));
-    for ([_]usize{ 33, 40, 64, 128, 160, 192 }) |rows| {
+    for ([_]usize{ 33, 40, 64, 128, 160, 192, 193, 256, 320, 384 }) |rows| {
         const g: fp4.Up = .{ .rows = rows, .k = k, .n = n, .topk = topk, .experts = few, .w = try bits(&sc, &.{ few, 2 * n, k / 8 }, 1), .s = try scaleBytes(&sc, &.{ few, 2 * n, k / 32 }, 2), .sw = sw, .ss = try scaleBytes(&sc, &.{ 2 * n, k / 32 }, 4) };
         const d: fp4.Down = .{ .k = n, .n = k, .hc = 1, .nc = fp4.downCols(n, k, 1).?, .w = try bits(&sc, &.{ few, k, n / 8 }, 6), .s = try scaleBytes(&sc, &.{ few, k, n / 32 }, 7), .sw = dw, .ss = try scaleBytes(&sc, &.{ k, n / 32 }, 9) };
         var routes: [draft_rows][topk]u32 = undefined;
