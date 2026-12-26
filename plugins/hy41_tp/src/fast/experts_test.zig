@@ -153,6 +153,23 @@ fn some(g: *l.Graph, w: *const experts.Weights, h: []const f32, ids: []const u32
     return tk.words(g, (try experts.half(g, w, x, picked, by, apart)) orelse return error.Declined);
 }
 
+/// `m` times the rows of `x`, half of them a call.
+fn twice(g: *l.Graph, m: l.Packed, x: l.Array) !l.Array {
+    const r = kit.mlx_ops.shape(x)[0];
+    const cut = @divTrunc(r, 2);
+    return g.concat(&.{ try m.times(g, try g.sliceAxis(x, 0, 0, cut), 8), try m.times(g, try g.sliceAxis(x, 0, cut, r), 8) }, 0);
+}
+
+/// The words of `half` for all rows, its three products in two calls each, so that the kit's kernel takes twice as many rows.
+fn halved(g: *l.Graph, w: *const experts.Weights, h: []const f32, ids: []const u32, wts: []const f32, rows: usize) ![]const u16 {
+    const r: c_int = @intCast(rows);
+    const x = try tk.bf16Array(g, h, &.{ r, hidden });
+    const picked = try g.fromSlice(u32, ids, &.{ r, topk });
+    const by = try g.fromSlice(f32, wts, &.{ r, topk });
+    const sum = (try experts.joined(g, w, try twice(g, w.latent, x), try twice(g, w.shared, x), picked, by, false)) orelse return error.Declined;
+    return tk.words(g, try twice(g, w.close, sum));
+}
+
 fn check(b: *Block, rows: usize, among: u32, look: []const usize) !void {
     var g = l.Graph.init(t.allocator, tk.stream());
     defer g.deinit();
@@ -178,6 +195,9 @@ fn check(b: *Block, rows: usize, among: u32, look: []const usize) !void {
         }
     }
     const got = try some(&g, &w, h, ids, wts, 0, rows, false);
+    // Past the rows the kit's kernel takes, MLX makes the three products and rounds their weights to BF16 first: `got` then has other words.
+    // The plugin's own kernels promise the same ones there too, which shows once the kit's kernel multiplies, in two calls.
+    const by_kit = if (decode and rows > kit.blocks.qmm.lane_qmm.MAX_ROWS) try halved(&g, &w, h, ids, wts, rows) else got;
     for (look) |i| {
         var want: [hidden]f64 = undefined;
         b.want(h[i * hidden ..][0..hidden], ids[i * topk ..][0..topk], wts[i * topk ..][0..topk], &want);
@@ -185,12 +205,12 @@ fn check(b: *Block, rows: usize, among: u32, look: []const usize) !void {
         if (d > 0.012) std.debug.print("{d} bits, row {d} of {d}: distance {d:.5}\n", .{ b.bits, i, rows, d });
         try t.expect(d <= 0.012);
         if (!decode) continue;
-        // From here on the same kernels multiply, so a row's words are the same.
+        // From here on the same kernels multiply in `by_kit`, so a row's words are the same.
         const least = @max(l.Packed.few, experts.vector_rows) + 1;
         if (rows > least) {
             const from = @min(i, rows - least);
             const fewer = try some(&g, &w, h, ids, wts, from, least, false);
-            try t.expectEqualSlices(u16, fewer[(i - from) * hidden ..][0..hidden], got[i * hidden ..][0..hidden]);
+            try t.expectEqualSlices(u16, fewer[(i - from) * hidden ..][0..hidden], by_kit[i * hidden ..][0..hidden]);
         }
         // Alone it goes through vector kernels, which round the gate, the up, the sigmoid and their first product too: up to a fifth more in all.
         const alone = tk.distance(try some(&g, &w, h, ids, wts, i, 1, false), &want);
