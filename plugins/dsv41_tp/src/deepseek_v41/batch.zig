@@ -355,12 +355,15 @@ const Step = struct {
     }
 
     /// The candidate blocks of `n` rows from `k`, `[n, kb]`: as their launch left them, else joined; none where the rows
-    /// have none. Null: some have.
+    /// have none. Null: some have, or a row holds the block mask of MLX's own path, as wide as the blocks that row sees.
     fn runCands(b: *const Step, sc: *Scope, k: usize, n: usize) !?A {
         const whole = b.run_cands[k];
         if (whole.ctx != null and dim(whole, 0) == n) return whole;
         var have: usize = 0;
-        for (b.cands[k..][0..n]) |c| have += @intFromBool(c.ctx != null);
+        for (b.cands[k..][0..n]) |c| if (c.ctx != null) {
+            if (mlx.mlx_array_dtype(c) != .int32) return null;
+            have += 1;
+        };
         if (have == 0) return none;
         return if (have == n) try sc.concat(b.cands[k..][0..n], 0) else null;
     }
@@ -1395,6 +1398,8 @@ test "dsv41_tp picks together: a run stops at six rows, at the first key and whe
 /// a time.
 const PickRig = struct {
     const kb = 2048;
+    /// The index of a pack: the release's.
+    const Index = struct { heads: c_int = 32, width: c_int = 128, topk: u32 = 512, kb: u32 = kb, bs: u32 = 8 };
     const rows = [2]usize{ 6, 3 };
     const all = rows[0] + rows[1];
     const Slip = enum { none, neighbour_keys, short_last_row, other_key_count };
@@ -1418,12 +1423,12 @@ const PickRig = struct {
         return r.sc.keep(mlx.mlx_array_new_data(vals.ptr, shape.ptr, @intCast(shape.len), .float32));
     }
 
-    fn open(r: *PickRig, s: mlx.mlx_stream, ratio: usize, from: [2]usize) !void {
+    fn open(r: *PickRig, s: mlx.mlx_stream, ix: Index, ratio: usize, from: [2]usize) !void {
         r.* = .{ .sc = .init(std.testing.allocator, s) };
         errdefer r.sc.deinit();
         r.m.s = s;
         r.m.n_layers = 2;
-        r.m.cfg = .{ .dsv4_index_n_heads = 32, .dsv4_index_head_dim = 128, .dsv4_index_topk = 512, .dsv41_kv_sources = 1, .dsv41_index_sources = 3, .dsv41_candidate_source = 0, .dsv41_candidate_topk_blocks = kb, .dsv41_candidate_block_size = 8 };
+        r.m.cfg = .{ .dsv4_index_n_heads = @intCast(ix.heads), .dsv4_index_head_dim = @intCast(ix.width), .dsv4_index_topk = ix.topk, .dsv41_kv_sources = 1, .dsv41_index_sources = 3, .dsv41_candidate_source = 0, .dsv41_candidate_topk_blocks = ix.kb, .dsv41_candidate_block_size = ix.bs };
         for (&r.layers, 0..) |*ly, li| {
             r.m.cfg.dsv4_compress_ratios[li] = @intCast(ratio);
             ly.ratio = @intCast(ratio);
@@ -1436,8 +1441,8 @@ const PickRig = struct {
             const keys = (p0 + n) / ratio;
             for (ls) |*l| l.* = .{ .win = undefined };
             // The newest keys are the loudest: a row that sees one more or one less picks other keys.
-            const loud = try r.sc.mul(try r.noise(&.{ ci(keys), 128 }, 10 + u), try r.sc.where(try r.sc.op2(mlx.mlx_less, try r.sc.reshape(try r.sc.arange(0, keys), &.{ -1, 1 }), try r.sc.i(ci(keys - @min(keys, 8)))), try r.sc.f(1), try r.sc.f(8)));
-            ls[0].idx_k = .{ .width = 128, .dtype = .bfloat16 };
+            const loud = try r.sc.mul(try r.noise(&.{ ci(keys), ix.width }, 10 + u), try r.sc.where(try r.sc.op2(mlx.mlx_less, try r.sc.reshape(try r.sc.arange(0, keys), &.{ -1, 1 }), try r.sc.i(ci(keys - @min(keys, 8)))), try r.sc.f(1), try r.sc.f(8)));
+            ls[0].idx_k = .{ .width = @intCast(ix.width), .dtype = .bfloat16 };
             ls[0].comp = .{ .width = 4, .dtype = .bfloat16 };
             try ls[0].idx_k.?.append(loud, s);
             try ls[0].comp.?.append(try r.noise(&.{ ci(keys), 4 }, 20 + u), s);
@@ -1445,8 +1450,8 @@ const PickRig = struct {
             for (0..n) |i| r.at[k + i] = p0 + i;
             k += n;
         }
-        r.iq = try r.noise(&.{ all, 32, 128 }, 3);
-        r.iw = try r.sc.astype(try r.sc.op1(mlx.mlx_abs, try r.noise(&.{ all, 32 }, 4)), .bfloat16);
+        r.iq = try r.noise(&.{ all, ix.heads, ix.width }, 3);
+        r.iw = try r.sc.astype(try r.sc.op1(mlx.mlx_abs, try r.noise(&.{ all, ix.heads }, 4)), .bfloat16);
     }
 
     fn close(r: *PickRig) void {
@@ -1545,11 +1550,32 @@ test "dsv41_tp picks together: rows that pick every key they see get their own r
         // Its first row sees no key at all.
         .{ .ratio = 2, .from = .{ 0, 9 }, .runs = &.{ 0, 5, 3, 0, 5, 3 } },
     }) |c| {
-        try r.open(s, c.ratio, c.from);
+        try r.open(s, .{}, c.ratio, c.from);
         defer r.close();
         r.m.dec.topk.tg = 1024;
         // Off by one position moves no group of two at every row, but it does at some.
         try r.check(c.runs, if (c.from[0] == 0) &.{} else &.{ .short_last_row, .other_key_count });
+    }
+}
+
+test "dsv41_tp picks together: rows that hold block masks go alone, whatever the masks' widths" {
+    mlx.installErrorHandler(); // so that a failed join is an error here and not the end of the process
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var r: PickRig = undefined;
+    // The fused scorer does not serve these heads: MLX's own path then leaves a mask over the blocks a row sees.
+    const ix: PickRig.Index = .{ .heads = 8, .width = 32, .topk = 4, .kb = 3, .bs = 2 };
+    try r.open(s, ix, 1, .{ 7, 9 });
+    defer r.close();
+    var states: [PickRig.all]*State = undefined;
+    for (&states, 0..) |*st, k| st.* = r.state(k);
+    var b: Step = .{ .slots = 2, .states = &states, .at = &r.at, .sp = undefined };
+    defer b.deinit();
+    for ([_]bool{ true, false }) |own_width| {
+        for (r.at, 0..) |p, k| dsv41.hold(&b.cands[k], try r.sc.zeros(&.{ 1, ci(if (own_width) (p + 1 + ix.bs - 1) / ix.bs else 8) }, .bool_));
+        var out: [PickRig.all]dsv41.FusedReads = undefined;
+        for ([_]usize{ 0, PickRig.rows[0] }) |k| try std.testing.expectEqual(0, try b.pickRun(&r.sc, &r.m, 1, k, r.iw, r.iq, out[k..]));
+        for (b.cands[0..PickRig.all], b.topks[0..PickRig.all]) |c, t| try std.testing.expect(mlx.mlx_array_dtype(c) == .bool_ and dim(c, 0) == 1 and t.ctx == null);
     }
 }
 
@@ -1571,7 +1597,7 @@ test "dsv41_tp picks together: one launch gives each row of a request the picks 
         // Candidate blocks begin in the middle of the first request's rows.
         .{ .ratio = 1, .from = .{ PickRig.kb * 8 - 3, 20000 }, .runs = &.{ 3, 3, 3, 3, 3, 3 } },
     }) |c| {
-        try r.open(s, c.ratio, c.from);
+        try r.open(s, .{}, c.ratio, c.from);
         defer r.close();
         r.m.dec.idx_score = scorer;
         r.m.dec.topk = topk;
