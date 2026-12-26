@@ -62,7 +62,15 @@ fn withMargin(bytes: u64) u64 {
 }
 
 pub fn widestPass(p: *const abi.Parsed, room: u64, context: u64, explicit: u32, ladder: u32) callconv(.c) u32 {
-    return widest(config.of(p), room, context, explicit, ladder, kit.mlx_device.naxAvailable());
+    return widest(config.of(p), withCopy(room, if (leftOut("width")) 0 else copied.load(.monotonic)), context, explicit, ladder, kit.mlx_device.naxAvailable());
+}
+
+/// The bytes of the experts' second copy that a load holds. The host gives a pass a quarter of what the weights leave free, so the copy would halve
+/// the passes: 2,048 rows in place of 4,096, and 7 % more time for a prompt of 8K. `beside` has kept the room for the pass, so its share is given back.
+pub var copied: std.atomic.Value(u64) = .init(0);
+
+fn withCopy(room: u64, copy: u64) u64 {
+    return room + copy / 4;
 }
 
 /// The launch's chunk, or the engine's halved until a pass of it fits `room`; no kernel takes more rows than the limit here. The caches do
@@ -91,9 +99,11 @@ pub const Held = struct { all: u64 = 0, experts: u64 = 0, four: bool = false };
 /// Whether a load holds the experts a second time in blocks (`fast/experts.zig`), or why not.
 pub const Blocks = enum { on, left_out, not_4_bits, no_matrix_unit, no_room };
 
-/// `HY41TP_LEAVE_OUT=blocks` measures a build without the copy.
-fn leftOut() bool {
-    return std.mem.eql(u8, std.mem.span(std.c.getenv("HY41TP_LEAVE_OUT") orelse return false), "blocks");
+/// `HY41TP_LEAVE_OUT=blocks,warm,width` measures a build without the copy, without what `launch.warms` turns on, without `copied`'s share.
+pub fn leftOut(part: []const u8) bool {
+    var parts = std.mem.splitScalar(u8, std.mem.span(std.c.getenv("HY41TP_LEAVE_OUT") orelse return false), ',');
+    while (parts.next()) |x| if (std.mem.eql(u8, x, part)) return true;
+    return false;
 }
 
 /// Stands in for the GPU's matrix unit: a test's.
@@ -101,7 +111,7 @@ pub var matrix_unit: ?bool = null;
 
 /// The bill and the load both ask here. The answer hangs on the pack and the machine, not on what else runs, so they agree.
 pub fn blocksHere(p: *const abi.Parsed, h: *const Held) Blocks {
-    if (leftOut()) return .left_out;
+    if (leftOut("blocks")) return .left_out;
     if (!(matrix_unit orelse kit.mlx_device.naxAvailable())) return .no_matrix_unit;
     return blocksFor(config.of(p), h, kit.system.deviceWorkingSet());
 }
@@ -120,7 +130,7 @@ fn blocksFor(c: *const Config, h: *const Held, ceiling: u64) Blocks {
 }
 
 fn beside(c: *const Config) u64 {
-    const rows = 2048 + rest;
+    const rows = 4096 + rest;
     return long_users * cached(c, longest, c.sliding_window + rows) + withMargin(passBytes(c, longest, rows, true)) + kept_prompts;
 }
 
@@ -222,6 +232,11 @@ test "hy41_tp: a long context narrows a pass, but no chunk that the launch names
     }
     // Two users with a context that long fit beside the pass: this pack has two of the release's twelve indexed layers.
     try testing.expect(2 * 6 * cached(c, million, 0) + withMargin(passBytes(c, million, 2048 + rest, true)) < 4 * room);
+
+    // The second copy leaves the width as it was: here a quarter of 40 GB is missing from the room.
+    try testing.expectEqual(4096, widest(c, withCopy(36_900_000_000, 0), million, 0, 8192, true));
+    try testing.expectEqual(2048, widest(c, withCopy(26_500_000_000, 0), million, 0, 8192, true));
+    try testing.expectEqual(4096, widest(c, withCopy(26_500_000_000, 41_787_850_752), million, 0, 8192, true));
 
     try testing.expectEqual(4096, widest(c, 0, million, 4096, 512, true));
     try testing.expectEqual(8192, widest(c, 0, million, 16384, 512, true));

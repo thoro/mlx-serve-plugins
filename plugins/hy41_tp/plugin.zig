@@ -141,6 +141,8 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
     const r: weights.Reader = .{ .g = &m.weights, .src = &pack, .cfg = c, .tp = m.base.tp, .blocks = blocks == .on };
     m.base.weights = try trunk.load(a, &r, config.silent(ctx.parsed));
     if (config.drafter(ctx.parsed)) |f| try m.draftWith(try .read(a, &r, f));
+    bill.copied.store(if (blocks == .on) held.experts else 0, .monotonic);
+    launch.warms = !bill.leftOut("warm");
     // The wholes that halves were cut from stay in MLX's pool otherwise, at sizes no forward asks for.
     try mlx.check(mlx.mlx_clear_cache());
     kit.log.info("hy41_tp: kernels {s}; drafter {s}\n", .{ if (launch.ready(s)) "on" else "off, no GPU with a matrix unit", config.draftState(ctx.parsed) });
@@ -151,6 +153,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
 fn unload(mp: *anyopaque) callconv(.c) void {
     const m: *Model = @ptrCast(@alignCast(mp));
     m.split.follow(false);
+    bill.copied.store(0, .monotonic);
     if (m.rounds) |*r| r.deinit();
     // The kit's products keep each matrix's scales alive, and a copy of them.
     kit.blocks.qmm.lane_qmm.release(@intFromPtr(m));
