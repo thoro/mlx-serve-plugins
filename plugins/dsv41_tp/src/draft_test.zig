@@ -8,6 +8,8 @@ const abi = kit.abi.plugin;
 const mlx = kit.mlx;
 const device = kit.mlx_device;
 const dsv41 = @import("deepseek_v41/deepseek_v41.zig");
+const dspark = @import("deepseek_v41/dspark.zig");
+const Block = @import("deepseek_v41/round.zig").Block;
 const batch_test = @import("batch_test.zig");
 const Rig = batch_test.Rig;
 const Row = batch_test.Row;
@@ -33,7 +35,7 @@ fn add(h: *std.hash.Wyhash, x: A, s: mlx.mlx_stream) !void {
 }
 
 /// Everything a later step can read of `st`: the window rows in reach, the compressed and index rows in use, the open
-/// pooling groups, the history, the drafter's windows. A ring's slots past the window hold what a rewind left there.
+/// pooling groups, the history, the drafter's windows and the rows they lack. A ring's slots past the window hold what a rewind left there.
 pub fn digest(m: *const dsv41.Dsv41Model, st: *const dsv41.State) !u64 {
     var sc = dsv41.Scope.init(gpa, m.s);
     defer sc.deinit();
@@ -50,6 +52,7 @@ pub fn digest(m: *const dsv41.Dsv41Model, st: *const dsv41.State) !u64 {
         for ([_]A{ ls.pend_kv, ls.pend_gate }) |x| if (x.ctx != null) try add(&h, x, m.s) else h.update("none");
     }
     if (st.n > 0) for (st.ds) |r| try add(&h, try r.read(&sc, lo, st.n), m.s);
+    for (st.late.items) |l| try add(&h, try sc.slice(l.main, 0, l.row, l.row + 1), m.s);
     return h.final();
 }
 
@@ -384,8 +387,7 @@ fn Drive(comptime P: type) type {
             try testing.expectEqual(0, m.slots.count());
         }
 
-        /// A round, then a step beside another request, a different one each time. The drafter then has no windows, and every
-        /// later round is one row.
+        /// A round, then a step beside another request, a different one each time. The rounds after it draft again.
         fn company(self: *Self) !void {
             _ = try self.round(self.tokens[1..4], 3, null);
             const beside: usize = if (self.again) 9 else 5;
@@ -395,8 +397,8 @@ fn Drive(comptime P: type) type {
             if (self.again) try (Row{ .arm = "shared step", .width = 2, .step = self.t, .row = 1 }).check(self.shared, self.row(got, 1));
             self.shared = self.row(got, 1);
             self.t += 1;
-            try testing.expectEqual(0, self.rig.m.slots.get(2).?.ds.len);
-            for (0..3) |_| try testing.expectEqual(1, (try self.round(&.{}, 3, null)).rows);
+            try testing.expectEqual(1, self.rig.m.slots.get(2).?.late.items.len);
+            for (0..3) |_| try testing.expectEqual(4, (try self.round(&.{}, 3, null)).rows);
         }
     };
 }
@@ -429,4 +431,66 @@ pub fn run(comptime P: type, comptime pack: anytype, rank: u32) !void {
         try on.twice(Drive(P).company);
     }
     on.rig.apart.print("draft rounds");
+}
+
+/// Requests that took different numbers of plain batched steps, some more than a window, then draft together: the same
+/// drafts as with their windows written after every step. The rows of one write share their products, so a window's value
+/// may land one code apart.
+pub fn pauses(comptime P: type, comptime pack: anytype) !void {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    var rig: Rig(P) = undefined;
+    try rig.open(pack, 0, true);
+    defer rig.close();
+    const mdl = rig.m.mdl;
+    const window = mdl.cfg.sliding_window;
+    const plain = [_]usize{ 1, 5, window - 1, window, 3 * window + 5 };
+    const N = plain.len;
+    const most = plain[N - 1];
+    var sc = dsv41.Scope.init(gpa, mdl.s);
+    defer sc.deinit();
+    var windows: [2][N][dspark.max_stages]A = undefined;
+    var blocks: [2][N]Block = @splat(@splat(.{}));
+    for (&windows, &blocks, [_]bool{ true, false }) |*kept, *drafted, always| {
+        // One request more takes every step, so that none is a lone one.
+        var states: [N + 1]*dsv41.State = undefined;
+        for (&states, 0..) |*st, i| {
+            _ = try rig.prompt(@intCast(1 + i), i);
+            st.* = rig.m.slots.get(@intCast(1 + i)).?;
+        }
+        defer for (0..N + 1) |i| rig.release(@intCast(1 + i));
+        for (0..most) |t| {
+            var here: [N + 1]*dsv41.State = undefined;
+            var slots: [N + 1]u32 = undefined;
+            var positions: [N + 1]u32 = undefined;
+            var ids: [N + 1]u32 = undefined;
+            var n: usize = 0;
+            for (states, 0..) |st, i| if (i == N or t + plain[i] >= most) {
+                here[n] = st;
+                slots[n] = @intCast(1 + i);
+                positions[n] = @intCast(st.n);
+                ids[n] = @intCast((t * 37 + i * 11) % 96);
+                n += 1;
+            };
+            _ = try rig.call(.batched_rows, slots[0..n], positions[0..n], ids[0..n]);
+            if (always) try dspark.catchUp(mdl, gpa, here[0..n]);
+        }
+        for (states[0..N], plain) |st, k| try testing.expectEqual(if (always) 0 else @min(k, window), st.late.items.len);
+        try dspark.catchUp(mdl, gpa, states[0..N]);
+        for (states[0..N], kept) |st, *rows| {
+            for (st.ds, rows[0..st.ds.len]) |*r, *x| x.* = try r.read(&sc, st.n - @min(st.n, window), st.n);
+            try dsv41.evalAll(rows[0..st.ds.len]);
+        }
+        var out: [N]?*Block = undefined;
+        for (&out, drafted) |*o, *b| o.* = b;
+        try dspark.draft(mdl, gpa, states[0..N], &.{ 3, 14, 15, 92, 65 }, &out, mdl.dspark.?.block);
+    }
+    for (windows[0], windows[1], blocks[0], blocks[1]) |want, got, a, b| {
+        for (want[0..mdl.dspark.?.stages.len], got[0..mdl.dspark.?.stages.len]) |x, y| {
+            const shape = mlx.getShape(x);
+            const diff = try @import("deepseek_v41/decode/moe_nax.zig").compare(&sc, x, y, @intCast(shape[0]), @intCast(shape[1]));
+            try testing.expect(diff.worst < 0.125);
+        }
+        try testing.expectEqual(mdl.dspark.?.block, b.n);
+        try testing.expectEqualSlices(u32, a.ids[0..a.n], b.ids[0..b.n]);
+    }
 }

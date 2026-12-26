@@ -304,7 +304,7 @@ const Step = struct {
     states: []const *State,
     at: []const usize,
     sp: *const dsv41.Spans,
-    /// A verify's main rows at each of the drafter's target layers.
+    /// The rows' main rows at each of the drafter's target layers.
     targets: usize = 0,
     main: [8]A = @splat(none),
     topks: [max_rows]A = @splat(none),
@@ -324,15 +324,19 @@ const Step = struct {
         if (st.verify) |*v| v.mark(li, b.at[k] - v.n0, &st.layers[li]);
     }
 
-    /// Slice each slot's target rows before finish can commit any prefix to its stage windows.
-    fn saveMain(b: *const Step, sc: *Scope) !void {
-        const all = try sc.concat(b.main[0..b.targets], -1);
+    /// Slice each slot's target rows before finish can commit any prefix to its stage windows. A plain step's
+    /// requests share the whole array until a round needs their windows.
+    fn saveMain(b: *const Step, sc: *Scope, all: A, window: usize) !void {
         var lo: usize = 0;
         while (lo < b.states.len) {
             const st = b.states[lo];
-            const v = &st.verify.?;
+            const v = if (st.verify) |*v| v else {
+                try st.keepLate(all, lo, window);
+                lo += 1;
+                continue;
+            };
             const hi = lo + v.rows;
-            if (st.ds.len > 0) dsv41.hold(&v.main, if (v.rows == b.states.len) all else try sc.slice(all, 0, lo, hi));
+            dsv41.hold(&v.main, if (v.rows == b.states.len) all else try sc.slice(all, 0, lo, hi));
             lo = hi;
         }
     }
@@ -348,7 +352,7 @@ const Step = struct {
 };
 
 /// `ids[k]` forwarded at `states[k]`'s end, for each k: the rows' logits `[N, vocab]` f32 in that order (caller frees). N is
-/// 1..`max_states`, no state twice; the requests draft no more. After an error the states are not usable: some layers hold the token and some do not.
+/// 1..`max_states`, no state twice. After an error the states are not usable: some layers hold the token and some do not.
 pub fn step(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u32) !A {
     const N = states.len;
     if (N < 1 or N > max_states or ids.len != N) return error.Dsv41BatchWidth;
@@ -356,9 +360,6 @@ pub fn step(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []co
         if (st.decoder_stale) return error.Dsv41DecodeOnStaleState;
         if (std.mem.indexOfScalar(*State, states[0..k], st) != null) return error.Dsv41BatchState;
     }
-    // Only the plain fallback goes through this entry. A one-row member of a group goes through
-    // verify, so even a tick with no drafts keeps its stage windows current.
-    for (states) |st| st.stopDrafting();
     return run(m, gpa, states, ids, N, null);
 }
 
@@ -407,11 +408,8 @@ fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u
     m.ablation = try .rows(gpa, states);
     defer m.ablation.close(gpa);
     var at: [max_rows]usize = undefined;
-    var targets: usize = 0;
-    for (at[0..N], states, 0..) |*p, st, k| {
-        p.* = if (k > 0 and st == states[k - 1]) at[k - 1] + 1 else st.n;
-        if (st.ds.len > 0) targets = m.dspark.?.targets.len;
-    }
+    const targets: usize = if (m.dspark) |d| d.targets.len else 0;
+    for (at[0..N], states, 0..) |*p, st, k| p.* = if (k > 0 and st == states[k - 1]) at[k - 1] + 1 else st.n;
 
     // Every request's n-grams off its own history, read and exchanged as one grid.
     const cols: usize = if (m.hash) |*h| h.cols() else 0;
@@ -471,9 +469,11 @@ fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u
         try m.batch.draws.pick(&sc, m, try headRows(&sc, m, &b), mask)
     else
         try int8Winners(&sc, m, &b, mask) orelse try dspark.greedyHead(&sc, m, try headRows(&sc, m, &b), mask) else try dsv41.headJoin(&sc, m, try headRows(&sc, m, &b));
-    try dsv41.asyncEvalAll(&.{result});
+    const main = if (targets > 0) try sc.concat(b.main[0..targets], -1) else none;
+    // Kept unevaluated, a plain step's main rows would hold every copy of the stream they average.
+    try dsv41.asyncEvalAll(if (targets > 0 and states[0].verify == null) &.{ result, main } else &.{result});
     for (states) |st| st.n += 1;
-    if (targets > 0) try b.saveMain(&sc);
+    if (targets > 0) try b.saveMain(&sc, main, m.cfg.sliding_window);
     return sc.out(result);
 }
 
@@ -1246,7 +1246,7 @@ test "dsv41_tp group: pooling marks and target rows start over at each slot" {
         dsv41.hold(&st.layers[0].pend_kv, try sc.i(ci(k + 1)));
         batch_step.enter(0, k);
     }
-    try batch_step.saveMain(&sc);
+    try batch_step.saveMain(&sc, main, 4);
     for ([_]*State{ &a, &b }, [_][]const i32{ &.{ 11, 12, 13 }, &.{ 41, 42 } }, [_]usize{ 2, 1 }) |st, want, keep| {
         const x = st.verify.?.main;
         try mlx.check(mlx.mlx_array_eval(x));
@@ -1257,6 +1257,14 @@ test "dsv41_tp group: pooling marks and target rows start over at each slot" {
         var value: i32 = undefined;
         try mlx.check(mlx.mlx_array_item_int32(&value, st.layers[0].pend_kv));
         try t.expectEqual(if (st == &a) @as(i32, 3) else 5, value);
+    }
+    // A plain step's requests keep their own rows of it.
+    const plain: Step = .{ .slots = 2, .states = &.{ &b, &a }, .at = &.{ 7, 15 }, .targets = 1, .sp = undefined };
+    try plain.saveMain(&sc, main, 4);
+    for (plain.states, 0..) |st, k| {
+        try t.expectEqual(1, st.late.items.len);
+        try t.expectEqual(k, st.late.items[0].row);
+        try t.expect(mlx.mlx_array_data_int32(st.late.items[0].main) == mlx.mlx_array_data_int32(main));
     }
 }
 

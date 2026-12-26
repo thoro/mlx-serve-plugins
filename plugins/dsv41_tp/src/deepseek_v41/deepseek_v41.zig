@@ -2135,6 +2135,9 @@ pub const Verify = struct {
     }
 };
 
+/// A plain step's main rows `[requests, targets * dim]` and the request's row in them.
+const Late = struct { main: A, row: usize };
+
 pub const State = struct {
     gpa: std.mem.Allocator,
     n: usize = 0,
@@ -2146,9 +2149,11 @@ pub const State = struct {
     decoder_stale: bool = false,
     /// The request's prompt and its next chunk's Engram rows read ahead (`armPrompt`).
     armed: ?Armed = null,
-    /// DSpark: each stage's window rows of the committed positions; empty where the load does not draft, or no longer for
-    /// this request (`stopDrafting`).
+    /// DSpark: each stage's window rows of the committed positions but the `late` ones; empty where the load does not draft.
     ds: []Ring = &.{},
+    /// The main rows of the last plain steps, at most a window of them and the one of `n - 1` last: `dspark.catchUp` writes
+    /// them into `ds` before anything else reads or writes there.
+    late: std.ArrayList(Late) = .empty,
     /// How often this request kept drafts of each confidence.
     calib: rounds.Calibration = .{ .head = true },
     copies: rounds.CopyStats = .{},
@@ -2164,7 +2169,10 @@ pub const State = struct {
         self.prefix.deinit();
         self.disarm();
         if (self.verify) |*v| v.deinit(self.gpa);
-        self.stopDrafting();
+        self.dropLate();
+        self.late.deinit(self.gpa);
+        for (self.ds) |*r| r.deinit();
+        self.gpa.free(self.ds);
         for (self.layers) |*l| l.deinit();
         self.gpa.free(self.layers);
         self.hist.deinit(self.gpa);
@@ -2175,11 +2183,18 @@ pub const State = struct {
         self.armed = null;
     }
 
-    /// Lets the drafter's windows go: the request decodes on without drafts, and no later step fills them.
-    pub fn stopDrafting(self: *State) void {
-        for (self.ds) |*r| r.deinit();
-        self.gpa.free(self.ds);
-        self.ds = &.{};
+    /// Row `row` of a plain step's `main` for the drafter's windows. Rows a full `window` back no draft reads.
+    pub fn keepLate(self: *State, main: A, row: usize, window: usize) !void {
+        try self.late.ensureTotalCapacity(self.gpa, window);
+        if (self.late.items.len == window) _ = mlx.mlx_array_free(self.late.orderedRemove(0).main);
+        const l = self.late.addOneAssumeCapacity();
+        l.* = .{ .main = none, .row = row };
+        hold(&l.main, main);
+    }
+
+    pub fn dropLate(self: *State) void {
+        for (self.late.items) |l| _ = mlx.mlx_array_free(l.main);
+        self.late.clearRetainingCapacity();
     }
 
     /// The window slots past the new end lie in the ring's slack. Restore the rest of the trunk
@@ -2250,6 +2265,9 @@ pub fn stateBytes(st: *const State) u64 {
         if (l.idx_k) |r| bytes += arrayBytes(r.buf);
     }
     for (st.ds) |r| bytes += arrayBytes(r.buf);
+    bytes += st.late.capacity * @sizeOf(Late);
+    // Its own rows: the step's other requests count theirs.
+    for (st.late.items) |l| bytes += arrayBytes(l.main) / dim(l.main, 0);
     return bytes;
 }
 
@@ -5551,6 +5569,7 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const 
     defer replay_in.deinit();
     if (tail != null or want == .encode) sp.ced = &ced_rows;
     if (tail != null) sp.replay = &replay_in;
+    try dspark.catchUp(m, gpa, &.{st});
     // The drafter's main rows of the spans that run the decoder, where every target layer is (`cedSplit`).
     const targets: usize = if (st.ds.len > 0) m.dspark.?.targets.len else 0;
     const main = try gpa.alloc(A, targets * if (tail != null) n_tail else if (want == .encode) 0 else n_spans);

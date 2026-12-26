@@ -164,41 +164,72 @@ fn commitRows(sc: *Scope, m: *Model, st: *State, main: A, p0: usize, comptime on
 /// rows are consecutive within each slot but have different starting positions.
 /// A null main tells settle the slot has no remaining window work.
 pub fn commitGroup(m: *Model, gpa: std.mem.Allocator, states: []const *State, accepted: []const u32) !void {
-    const kernel = m.batch.kv_row orelse return;
-    if (states.len < 2) return;
+    if (m.batch.kv_row == null or states.len < 2) return;
     for (states) |st| if (st.verify.?.main.ctx == null) return;
-    const d = &m.dspark.?;
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
-    var pos: [round.max_slots * dsv41.RING_SLACK]i32 = undefined;
-    var parts: [round.max_slots]A = undefined;
-    var total: usize = 0;
+    var parts: [round.max_slots]Part = undefined;
     for (states, accepted, parts[0..states.len]) |st, keep, *part| {
         const v = &st.verify.?;
         const n = keep + 1;
         std.debug.assert(n <= v.rows);
-        part.* = if (n == v.rows) v.main else try sc.slice(v.main, 0, 0, n);
-        for (pos[total..][0..n], 0..) |*p, j| p.* = ci(v.n0 + j);
-        total += n;
+        part.* = .{ .st = st, .main = if (n == v.rows) v.main else try sc.slice(v.main, 0, 0, n), .n = n, .p0 = v.n0 };
     }
-    const at = try sc.ints(pos[0..total], &.{ci(total)});
-    const joined = try sc.concat(parts[0..states.len], 0);
-    const x = try commitInput(&sc, m, joined, false);
+    try commitParts(&sc, m, parts[0..states.len]);
+    for (states) |st| dsv41.hold(&st.verify.?.main, none);
+}
+
+/// Writes the rows plain steps left (`State.late`) into the windows, all requests' in one product as a prompt's are:
+/// never more rows than the plain steps since the last write, nor than a window.
+pub fn catchUp(m: *Model, gpa: std.mem.Allocator, states: []const *State) !void {
+    var sc = Scope.init(gpa, m.s);
+    defer sc.deinit();
+    var parts: [round.max_slots]Part = undefined;
+    var n: usize = 0;
+    for (states) |st| if (st.late.items.len > 0) {
+        parts[n] = try latePart(&sc, st);
+        n += 1;
+    };
+    if (n == 0) return;
+    try commitParts(&sc, m, parts[0..n]);
+    for (states) |st| st.dropLate();
+}
+
+/// Consecutive main rows `[n, targets * dim]` of one request, the first at position `p0`.
+const Part = struct { st: *State, main: A, n: usize, p0: usize };
+
+fn latePart(sc: *Scope, st: *State) !Part {
+    const late = st.late.items;
+    const rows = try sc.a.alloc(A, late.len);
+    defer sc.a.free(rows);
+    for (rows, late) |*r, l| r.* = try sc.slice(l.main, 0, l.row, l.row + 1);
+    return .{ .st = st, .main = try sc.concat(rows, 0), .n = late.len, .p0 = st.n - late.len };
+}
+
+fn commitParts(sc: *Scope, m: *Model, parts: []const Part) !void {
+    const d = &m.dspark.?;
+    var mains: [round.max_slots]A = undefined;
+    var pos: std.ArrayList(i32) = .empty;
+    defer pos.deinit(sc.a);
+    for (parts, mains[0..parts.len]) |p, *x| {
+        x.* = p.main;
+        for (0..p.n) |j| try pos.append(sc.a, ci(p.p0 + j));
+    }
+    const at = try sc.ints(pos.items, &.{ci(pos.items.len)});
+    const x = try commitInput(sc, m, try sc.concat(mains[0..parts.len], 0), false);
     var windows: [round.max_slots * max_stages]A = undefined;
     var count: usize = 0;
     for (d.stages, 0..) |*ly, si| {
-        const kv = try dsv41.kvRowOn(&sc, m, kernel, ly, m.rope_plain.fwd, try commitLinear(&sc, m, &ly.wkv, x, false), at);
+        const kv = try dsv41.kvRowOn(sc, m, m.batch.kv_row.?, ly, m.rope_plain.fwd, try commitLinear(sc, m, &ly.wkv, x, false), at);
         var lo: usize = 0;
-        for (states, accepted) |st, keep| {
-            const hi = lo + keep + 1;
-            try st.ds[si].write(try sc.slice(kv, 0, lo, hi), st.verify.?.n0, sc.s);
-            windows[count] = st.ds[si].buf;
+        for (parts) |p| {
+            try p.st.ds[si].write(try sc.slice(kv, 0, lo, lo + p.n), p.p0, sc.s);
+            windows[count] = p.st.ds[si].buf;
             count += 1;
-            lo = hi;
+            lo += p.n;
         }
     }
     try dsv41.asyncEvalAll(windows[0..count]);
-    for (states) |st| dsv41.hold(&st.verify.?.main, none);
 }
 
 /// Draft the slots that need the stages together. A copied block or a one-token verify never enters
@@ -634,5 +665,36 @@ test "dsv41_tp grouped DSpark: wide scores match independent windows across wrap
         try dsv41.evalAll(&.{ got, want });
         try t.expectEqualSlices(c_int, &.{ ci(N * B), H, D }, mlx.getShape(got));
         for (0..N * B * H * D) |i| try t.expectApproxEqAbs(mlx.mlx_array_data_float32(want).?[i], mlx.mlx_array_data_float32(got).?[i], 2e-6);
+    }
+}
+
+test "dsv41_tp plain steps: the windows get a request's own last rows, in order and at their positions" {
+    const t = std.testing;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const window = 128;
+    for ([_]usize{ 1, 5, 127, 128, 300 }) |k| {
+        var sc = Scope.init(t.allocator, s);
+        defer sc.deinit();
+        var st: State = .{ .gpa = t.allocator, .layers = &.{}, .n = 40 };
+        defer st.deinit();
+        var last: A = none;
+        for (0..k) |step| {
+            // Three requests a step. This one changes its row, and row r of step n holds 3n + r.
+            last = try sc.astype(try sc.reshape(try sc.arange(3 * step, 3 * step + 3), &.{ 3, 1 }), .float32);
+            try dsv41.evalAll(&.{last});
+            try st.keepLate(last, step % 3, window);
+            st.n += 1;
+        }
+        const n: usize = @min(k, window);
+        // The step's array itself, not a copy, and a request counts its own row of it.
+        try t.expectEqual(mlx.mlx_array_data_float32(last), mlx.mlx_array_data_float32(st.late.items[n - 1].main));
+        try t.expectEqual(n * @sizeOf(f32), dsv41.stateBytes(&st) - st.late.capacity * @sizeOf(@TypeOf(st.late.items[0])));
+        const part = try latePart(&sc, &st);
+        try t.expectEqual(n, part.n);
+        try t.expectEqual(40 + k - n, part.p0);
+        try dsv41.evalAll(&.{part.main});
+        try t.expectEqualSlices(c_int, &.{ ci(n), 1 }, mlx.getShape(part.main));
+        for (mlx.mlx_array_data_float32(part.main).?[0..n], k - n..) |v, step| try t.expectEqual(@as(f32, @floatFromInt(3 * step + step % 3)), v);
     }
 }
