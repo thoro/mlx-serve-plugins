@@ -79,6 +79,11 @@ test "hy41_tp experts: a call it does not serve is declined by name" {
         w = good;
         w.down = good.gate_up;
         try t.expectEqual(.formats, experts.refusal(g.s, &w, h, ids, wts));
+        w = good;
+        w.blocks = .{ .gate_up = good.gate_up, .down = good.down };
+        try t.expectEqual(if (bits == 4) reason else .formats, experts.refusal(g.s, &w, h, ids, wts));
+        w.blocks.?.down = good.gate_up;
+        try t.expectEqual(.formats, experts.refusal(g.s, &w, h, ids, wts));
         try t.expectEqual(.formats, experts.refusal(g.s, &good, try g.astype(h, .float32), ids, wts));
         try t.expectEqual(.formats, experts.refusal(g.s, &good, h, ids, try g.zeros(&.{ 2, topk }, .float32)));
         try t.expectEqual(.rows, experts.refusal(g.s, &good, try g.zeros(&.{ experts.max_rows + 1, hidden }, .bfloat16), ids, wts));
@@ -275,6 +280,7 @@ test "hy41_tp gpu experts: the vector kernels give the words of the passes on wh
         for ([_]bool{ false, true }) |on_whole| {
             if (on_whole) for ([_]*const tk.Matrix{ &gate_up, &down }) |m| setWhole(&host, m, m == &gate_up);
             var w: experts.Weights = undefined;
+            w.blocks = null;
             w.gate_up = try gate_up.arrays(&g, &.{ bank, 2, n });
             w.down = try down.arrays(&g, &.{ bank, k });
             w.bits = bits;
@@ -340,6 +346,84 @@ test "hy41_tp gpu experts: a prompt's rows by the kit's sorted gathers, 4 and 8 
         defer b.host.deinit();
         try check(&b, 193, 24, &.{ 0, 192 });
         try check(&b, 300, 24, &.{ 1, 299 });
+    }
+}
+
+/// `w` with its banks a second time in blocks.
+fn withBlocks(g: *l.Graph, w: experts.Weights) !experts.Weights {
+    var out = w;
+    out.blocks = .{ .gate_up = try experts.inBlocks(g, w.gate_up), .down = try experts.inBlocks(g, w.down) };
+    return out;
+}
+
+test "hy41_tp experts: in blocks every word of a bank lies once, where the kernel looks for it" {
+    var g = l.Graph.init(t.allocator, tk.stream());
+    defer g.deinit();
+    inline for (.{ .{ &[_]c_int{ 3, 2, 64 }, 192 }, .{ &[_]c_int{ 3, 128 }, 64 } }) |c| {
+        const lead, const inputs = c;
+        const rows = 384;
+        const groups = inputs / 64;
+        var codes: [rows * inputs / 8]u32 = undefined;
+        for (&codes, 0..) |*v, i| v.* = @intCast(i);
+        // Whole numbers that BF16 does not hold all of, so the words count.
+        var numbers: [rows * groups]u16 = undefined;
+        for (&numbers, 0..) |*v, i| v.* = @intCast(i + 1);
+        const wide = lead.* ++ .{inputs / 8};
+        const narrow = lead.* ++ .{groups};
+        const p: l.Packed = .{
+            .w = try g.fromSlice(u32, &codes, &wide),
+            .scales = try g.adopt(kit.mlx.mlx_array_new_data(&numbers, &narrow, narrow.len, .bfloat16)),
+            .biases = try g.adopt(kit.mlx.mlx_array_new_data(&numbers, &narrow, narrow.len, .bfloat16)),
+        };
+        const b = try experts.inBlocks(&g, p);
+        try t.expect(b.has(lead, inputs, 4));
+        const w = try g.contiguous(b.w);
+        try kit.mlx_ops.eval(w);
+        const got = kit.mlx.mlx_array_data_uint32(w).?[0..codes.len];
+        const s = try tk.words(&g, b.scales);
+        const z = try tk.words(&g, b.biases);
+        // expert.metal: a tile's first row `w0`, step `k`, row `r` of the tile.
+        for (0..rows / 32) |tile| for (0..groups) |step| for (0..32) |r| {
+            const w0 = tile * 32;
+            const from = (w0 * (inputs / 2) + step * 1024) / 4 + r * 8;
+            for (got[from..][0..8], 0..) |v, i| try t.expectEqual((w0 + r) * (inputs / 8) + step * 8 + i, v);
+            const at = w0 * groups + step * 32 + r;
+            for ([_]u16{ s[at], z[at] }) |v| try t.expectEqual((w0 + r) * groups + step + 1, v);
+        };
+        var seen: [codes.len]bool = @splat(false);
+        for (got) |v| {
+            try t.expect(!seen[v]);
+            seen[v] = true;
+        }
+    }
+}
+
+test "hy41_tp gpu experts: blocks give the words of the rows at 1, 2, 5 to 36, 40, 64, 128 and 192 rows and in a prompt" {
+    try tk.needNax();
+    var b = try Block.init(4);
+    defer b.host.deinit();
+    const most = 300;
+    const h = try b.host.normal(most * hidden, 1);
+    const ids = try picks(&b.host, most, bank);
+    const wts = try b.host.alloc(f32, most * topk);
+    for (wts) |*v| v.* = 0.1 + 0.3 * b.host.prng.random().float(f32);
+    for (1..most + 1) |rows| {
+        if (std.mem.indexOfScalar(usize, &.{ 1, 2, 40, 64, 128, 192, 193, 300 }, rows) == null and (rows < 5 or rows > 36)) continue;
+        var g = l.Graph.init(t.allocator, tk.stream());
+        defer g.deinit();
+        const w = try b.weights(&g);
+        const both = try withBlocks(&g, w);
+        // One copy with nothing in it shows which of the two a call reads.
+        var hollow = both;
+        hollow.gate_up = try tk.blank(&g, &.{ bank, 2, n }, k, 4);
+        hollow.down = try tk.blank(&g, &.{ bank, k }, n, 4);
+        for ([_]bool{ false, true }) |apart| {
+            errdefer std.debug.print("{d} rows, apart {}\n", .{ rows, apart });
+            const want = try some(&g, &w, h, ids, wts, 0, rows, apart);
+            try t.expectEqualSlices(u16, want, try some(&g, &both, h, ids, wts, 0, rows, apart));
+            const reads = rows > @as(usize, if (apart) 8 else experts.vector_rows) and rows <= experts.decode_rows;
+            try t.expectEqual(reads, std.mem.eql(u16, want, try some(&g, &hollow, h, ids, wts, 0, rows, apart)));
+        }
     }
 }
 

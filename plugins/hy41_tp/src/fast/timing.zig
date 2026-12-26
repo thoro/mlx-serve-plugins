@@ -24,7 +24,7 @@ const Graph = l.Graph;
 const Stopwatch = kit.util.io_util.Stopwatch;
 
 pub const hidden = 3072;
-const groups = .{ .attention = attention, .router = router, .experts = routed, .streams = streams, .indexer = index, .drafter = drafter, .head = logits, .products = products, .lanes = lanes, .loads = loads, .steps = steps, .near = near, .trials = tried, .wide = wide, .chains = @import("chains.zig").chains };
+const groups = .{ .attention = attention, .router = router, .experts = routed, .streams = streams, .indexer = index, .drafter = drafter, .head = logits, .products = products, .lanes = lanes, .loads = loads, .steps = steps, .near = near, .blocks = blocks, .trials = tried, .wide = wide, .chains = @import("chains.zig").chains };
 
 pub fn main(init: std.process.Init) !void {
     const args = try init.minimal.args.toSlice(init.arena.allocator());
@@ -231,7 +231,7 @@ fn drafter(io: std.Io) !void {
         var g = Graph.init(std.heap.c_allocator, mlx.gpuStream());
         defer g.deinit();
         var d: Dense = try .init(&g, Drafts.up, bits);
-        for ([_]c_int{ 1, 4, 16 }) |blocks| _ = try d.at(io, &g, 7 * blocks);
+        for ([_]c_int{ 1, 4, 16 }) |n| _ = try d.at(io, &g, 7 * n);
     }
     for ([_]usize{ 1, 16 }) |users| _ = try drafted(io, users);
 }
@@ -467,10 +467,10 @@ fn behindRows(g: *Graph, ids: Array, h: Array) !Array {
     return g.where(try g.less(try g.sliceAxis(h, 1, 0, experts.topk), try g.scalarLike(h, 0)), ids, ids);
 }
 
-/// The experts' plan and two products alone.
+/// The experts' plan and two products alone. No `kernel`: by the kit's vector kernels, without a plan.
 const Products = struct {
     x: *const Experts,
-    kernel: *l.Kernel,
+    kernel: ?*l.Kernel,
 
     /// A layer's latent rows are the first of the parts of the layer before.
     pub fn build(p: *const Products, g: *Graph, layers: usize, first: Array) !Array {
@@ -478,8 +478,8 @@ const Products = struct {
         var low = try g.add(try g.sliceAxis(p.x.h, 1, 0, 1536), try g.astype(first, .bfloat16));
         for (p.x.ids[0..layers]) |all| {
             const ids = try behindRows(g, all, low);
-            const by = try experts.plan(g, ids, r, 512);
-            low = try g.sliceAxis(try experts.passes(g, p.kernel, &p.x.w, low, ids, by), 0, 0, r);
+            const parts = if (p.kernel) |k| try experts.passes(g, k, &p.x.w, low, ids, try experts.plan(g, ids, r, 512)) else (try experts.vectors(g, &p.x.w, low, ids)) orelse return error.Declined;
+            low = try g.sliceAxis(parts, 0, 0, r);
         }
         return low;
     }
@@ -513,6 +513,38 @@ fn chosen(io: std.Io, forms: bool) !void {
     }
 }
 
+/// The experts' half of a layer at 4 bits with the banks in rows and in blocks.
+fn blocks(io: std.Io) !void {
+    var g = Graph.init(std.heap.c_allocator, mlx.gpuStream());
+    defer g.deinit();
+    const rows = try expertsOf(&g, 4);
+    var both = rows;
+    both.blocks = .{ .gate_up = try inBlocks(&g, rows.gate_up), .down = try inBlocks(&g, rows.down) };
+    for ([_][2]usize{ .{ 1, 5 }, .{ 1, 8 }, .{ 16, 1 }, .{ 16, 2 }, .{ 36, 1 }, .{ 16, 3 }, .{ 16, 4 }, .{ 16, 8 } }) |s| {
+        for ([_]*const experts.Weights{ &rows, &both }, [_][]const u8{ "rows", "blocks" }) |w, name| {
+            std.debug.print("{s}: ", .{name});
+            _ = try half(io, &g, w, s, false);
+        }
+    }
+    // Up to 4 rows, or 8 of different users, the kit's vector kernels read the rows: would the matrix unit on blocks do as well?
+    for ([_][2]usize{ .{ 1, 1 }, .{ 1, 2 }, .{ 1, 4 }, .{ 4, 1 }, .{ 8, 1 } }) |s| {
+        for ([_]*const experts.Weights{ &rows, &both }, [_]?*l.Kernel{ null, &experts.expert_kernel }, [_][]const u8{ "the kit's vectors", "blocks" }) |w, kernel, name| {
+            const x, const named = try routedInput(&g, w, s);
+            _ = try time(io, Experts.most, named * 3 * inner * latent * 36 / 64 / Experts.most, "products alone, {s}: {d} users x {d} rows", .{ name, s[0], s[1] }, &Products{ .x = &x, .kernel = kernel });
+        }
+    }
+}
+
+fn inBlocks(g: *Graph, p: l.Packed) !l.Packed {
+    const b = try experts.inBlocks(g, p);
+    var out = b;
+    for ([_]*Array{ &out.w, &out.scales, &out.biases }) |x| {
+        x.* = try g.contiguous(x.*);
+        try ops.eval(x.*);
+    }
+    return out;
+}
+
 const latent = 1536;
 const inner = 768;
 
@@ -528,8 +560,8 @@ pub fn expertsOf(g: *Graph, bits: c_int) !experts.Weights {
     };
 }
 
-/// `s`: the users and the rows of each. Returns the us a layer.
-fn half(io: std.Io, g: *Graph, w: *const experts.Weights, s: [2]usize, forms: bool) !f64 {
+/// Rows and picks of `s`, the users and the rows of each, and how many experts all layers' picks name.
+fn routedInput(g: *Graph, w: *const experts.Weights, s: [2]usize) !struct { Experts, usize } {
     var prng = std.Random.DefaultPrng.init(1);
     const rows = s[0] * s[1];
     const r: c_int = @intCast(rows);
@@ -540,6 +572,12 @@ fn half(io: std.Io, g: *Graph, w: *const experts.Weights, s: [2]usize, forms: bo
         named += picks(prng.random(), ids[0..rows], s[1]);
         a.* = try g.fromSlice(u32, @as([*]const u32, @ptrCast(&ids))[0 .. rows * experts.topk], &.{ r, experts.topk });
     }
+    return .{ x, named };
+}
+
+/// `s`: the users and the rows of each. Returns the us a layer.
+fn half(io: std.Io, g: *Graph, w: *const experts.Weights, s: [2]usize, forms: bool) !f64 {
+    const x, const named = try routedInput(g, w, s);
     const expert = 3 * inner * latent * (@as(usize, @intCast(w.bits)) * 8 + 4) / 64;
     const dense = hidden * (latent + 2 * inner + latent + inner) * 68 / 64;
     const what = .{ w.bits, s[0], s[1], named / Experts.most };

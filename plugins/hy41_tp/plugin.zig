@@ -136,12 +136,15 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
     var pack = try kit.weights.load.loadWeightsOpt(std.Io.Threaded.global_single_threaded.io(), gpa, ctx.model_dir.slice(), .{ .shard_experts = true, .nocache = true });
     defer pack.deinit();
     const a = m.arena.allocator();
-    const r: weights.Reader = .{ .g = &m.weights, .src = &pack, .cfg = c, .tp = m.base.tp };
+    const held = try bill.held(std.Io.Threaded.global_single_threaded.io(), gpa, ctx.model_dir.slice(), ctx.parsed, if (m.base.tp.active()) m.base.tp.rank else null);
+    const blocks = bill.blocksHere(ctx.parsed, &held);
+    const r: weights.Reader = .{ .g = &m.weights, .src = &pack, .cfg = c, .tp = m.base.tp, .blocks = blocks == .on };
     m.base.weights = try trunk.load(a, &r, config.silent(ctx.parsed));
     if (config.drafter(ctx.parsed)) |f| try m.draftWith(try .read(a, &r, f));
     // The wholes that halves were cut from stay in MLX's pool otherwise, at sizes no forward asks for.
     try mlx.check(mlx.mlx_clear_cache());
     kit.log.info("hy41_tp: kernels {s}; drafter {s}\n", .{ if (launch.ready(s)) "on" else "off, no GPU with a matrix unit", config.draftState(ctx.parsed) });
+    kit.log.info("hy41_tp: experts a second time in blocks: {t}, {d} MB\n", .{ blocks, if (blocks == .on) held.experts >> 20 else 0 });
     return m;
 }
 

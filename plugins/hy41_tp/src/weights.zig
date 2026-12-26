@@ -82,6 +82,8 @@ pub const Reader = struct {
     src: *Pack,
     cfg: *const config.Config,
     tp: Tp,
+    /// Whether the experts are held a second time in blocks (`bill.zig` says when).
+    blocks: bool = false,
 
     /// This rank's part of the pack's tensor `name`, held by `g` and still unread. The map lets go of it.
     fn take(r: *const Reader, g: *Graph, name: []const u8) !A {
@@ -112,6 +114,15 @@ pub const Reader = struct {
         const y = try r.g.adopt(try kit.mlx_array.materializedOwnedCopy(r.g.s, x));
         try kit.mlx_ops.eval(y);
         return y;
+    }
+
+    /// `m` in blocks, in buffers of its own.
+    pub fn blocked(r: *const Reader, m: Matrix) !fast.Packed {
+        if (m.bits != 4) return error.WeightLayout;
+        var g = r.g.scope();
+        defer g.deinit();
+        const p = try fast.experts.inBlocks(&g, m.codes());
+        return .{ .w = try r.own(p.w), .scales = try r.own(p.scales), .biases = try r.own(p.biases) };
     }
 
     pub fn get(r: *const Reader, comptime fmt: []const u8, args: anytype) !A {

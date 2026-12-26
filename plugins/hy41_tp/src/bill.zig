@@ -6,6 +6,7 @@ const abi = kit.abi.plugin;
 const config = @import("../config.zig");
 const Config = config.Config;
 const max_rows = @import("fast/attn.zig").max_rows;
+const block_rows = @import("fast/experts.zig").block_rows;
 /// The rows of a prompt's rest that the host joins to its last pass, and one.
 const rest = kit.bases.run.TAIL_MERGE_MAX;
 const TensorCut = kit.weights.shard.TensorCut;
@@ -78,12 +79,57 @@ pub fn passRows(_: *const abi.Parsed, _: u64, pinned: u32) callconv(.c) u32 {
     return pinned;
 }
 
-/// The bytes rank `rank` of a pair holds of the pack in `dir`, from the files' headers: a whole tensor counts with the part it cuts, one
-/// already cut for a rank with all of its bytes.
+/// The bytes that rank `rank` of a pair holds of the pack in `dir`, and its second copy of the experts where the load makes one.
 pub fn rankBytes(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, p: *const abi.Parsed, rank: u32) !u64 {
+    const h = try held(io, gpa, dir, p, rank);
+    return h.all + if (blocksHere(p, &h) == .on) h.experts else 0;
+}
+
+/// Bytes of a pack's tensors as a load holds them: `all`, and the `experts`' two banks among them. `four`: these are at 4 bits.
+pub const Held = struct { all: u64 = 0, experts: u64 = 0, four: bool = false };
+
+/// Whether a load holds the experts a second time in blocks (`fast/experts.zig`), or why not.
+pub const Blocks = enum { on, left_out, not_4_bits, no_matrix_unit, no_room };
+
+/// `HY41TP_LEAVE_OUT=blocks` measures a build without the copy.
+fn leftOut() bool {
+    return std.mem.eql(u8, std.mem.span(std.c.getenv("HY41TP_LEAVE_OUT") orelse return false), "blocks");
+}
+
+/// Stands in for the GPU's matrix unit: a test's.
+pub var matrix_unit: ?bool = null;
+
+/// The bill and the load both ask here. The answer hangs on the pack and the machine, not on what else runs, so they agree.
+pub fn blocksHere(p: *const abi.Parsed, h: *const Held) Blocks {
+    if (leftOut()) return .left_out;
+    if (!(matrix_unit orelse kit.mlx_device.naxAvailable())) return .no_matrix_unit;
+    return blocksFor(config.of(p), h, kit.system.deviceWorkingSet());
+}
+
+/// The longest context the model takes, and how many requests of that length have to fit beside the copy.
+const longest = 1 << 20;
+const long_users = 2;
+/// For the prompts that the host keeps between requests: as much as our service gives them.
+const kept_prompts = 20 << 30;
+
+/// `ceiling`: the bytes the GPU may hold.
+fn blocksFor(c: *const Config, h: *const Held, ceiling: u64) Blocks {
+    // Two ranks halve `moe_intermediate_size`.
+    if (!h.four or c.routed_expert_hidden_size % block_rows != 0 or c.moe_intermediate_size % (2 * block_rows) != 0) return .not_4_bits;
+    return if (h.all + h.experts + beside(c) <= ceiling) .on else .no_room;
+}
+
+fn beside(c: *const Config) u64 {
+    const rows = 2048 + rest;
+    return long_users * cached(c, longest, c.sliding_window + rows) + withMargin(passBytes(c, longest, rows, true)) + kept_prompts;
+}
+
+/// From the files' headers: a whole tensor counts with the part it cuts, one already cut for a rank with all of its bytes. `rank` null: one
+/// Mac holds everything.
+pub fn held(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, p: *const abi.Parsed, rank: ?u32) !Held {
     var d = try std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true });
     defer d.close(io);
-    var sum: u64 = 0;
+    var sum: Held = .{};
     var files = d.iterate();
     while (try files.next(io)) |entry| {
         if (!std.mem.endsWith(u8, entry.name, ".safetensors")) continue;
@@ -95,7 +141,7 @@ pub fn rankBytes(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, p: *const 
         var r = f.reader(io, &buf);
         const len = try r.interface.takeInt(u64, .little);
         if (len > max_header) return error.InvalidSafetensors;
-        sum += try headerBytes(arena.allocator(), try r.interface.readAlloc(arena.allocator(), @intCast(len)), p, rank);
+        try headerBytes(arena.allocator(), try r.interface.readAlloc(arena.allocator(), @intCast(len)), p, rank, &sum);
     }
     return sum;
 }
@@ -103,23 +149,25 @@ pub fn rankBytes(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, p: *const 
 const max_header = 100_000_000;
 const Tensor = struct { dtype: []const u8, shape: []const u64, data_offsets: [2]u64 };
 
-fn headerBytes(a: std.mem.Allocator, json: []const u8, p: *const abi.Parsed, rank: u32) !u64 {
+fn headerBytes(a: std.mem.Allocator, json: []const u8, p: *const abi.Parsed, rank: ?u32, sum: *Held) !void {
     const doc = try std.json.parseFromSliceLeaky(std.json.ArrayHashMap(std.json.Value), a, json, .{});
     const meta = doc.map.get("__metadata__") orelse std.json.Value{ .object = .empty };
     const cut: TensorCut = try .parse(a, text(meta, TensorCut.part_key), text(meta, TensorCut.cut_key));
-    var sum: u64 = 0;
     var it = doc.map.iterator();
     while (it.next()) |kv| {
         const name = kv.key_ptr.*;
         if (!config.reads(p, name)) continue;
         const t = try std.json.parseFromValueLeaky(Tensor, a, kv.value_ptr.*, .{ .ignore_unknown_fields = true });
         const bytes = try std.math.sub(u64, t.data_offsets[1], t.data_offsets[0]);
-        const own = if (cut.names.contains(name)) null else try config.partOf(config.of(p), name, t.shape, rank);
-        const held = if (own) |x| @divExact(bytes, x.len) * (x.to - x.from) else bytes;
+        const own = if (rank == null or cut.names.contains(name)) null else try config.partOf(config.of(p), name, t.shape, rank.?);
+        const part = if (own) |x| @divExact(bytes, x.len) * (x.to - x.from) else bytes;
         // BF16 in the pack, F32 in the forward.
-        sum += if (config.wide(name) and std.mem.eql(u8, t.dtype, "BF16")) 2 * held else held;
+        sum.all += if (config.wide(name) and std.mem.eql(u8, t.dtype, "BF16")) 2 * part else part;
+        if (std.mem.indexOf(u8, name, ".mlp.experts.") == null) continue;
+        sum.experts += part;
+        // The gate and up banks keep all their inputs in a rank's part: 8 codes a word.
+        if (std.mem.endsWith(u8, name, ".gate_up_proj.weight") and t.shape[t.shape.len - 1] * 8 == config.of(p).routed_expert_hidden_size) sum.four = true;
     }
-    return sum;
 }
 
 fn text(meta: std.json.Value, key: []const u8) ?[]const u8 {
@@ -141,6 +189,22 @@ test "hy41_tp: the bill counts the rows each layer caches" {
     bill(&p, &.{}, &b);
     try testing.expectEqual(2 * 3 * (64 + 8 + 16), b.kv_per_token);
     try testing.expectEqual(2 * (3 * (64 + 8 + 3) + 2 * 16) * (24 + 2048), b.fixed_slot_bytes);
+}
+
+test "hy41_tp: the experts are held twice only where two contexts of 1M tokens still fit" {
+    const mem: kit.sdk.fixture.MemDir = .{ .files = &.{} };
+    var p: abi.Parsed = .{};
+    try testing.expect(config.parse(&mem.packDir(), .of(fixture.wide_json), .{}, null, true, &p).isOk());
+    defer config.freeParsed(&p);
+    const c = config.of(&p);
+    // The release's rank.
+    const h: Held = .{ .all = 79_957_339_912, .experts = 41_787_850_752, .four = true };
+    const need = h.all + h.experts + beside(c);
+    try testing.expectEqual(.on, blocksFor(c, &h, need));
+    try testing.expectEqual(.no_room, blocksFor(c, &h, need - 1));
+    try testing.expectEqual(.not_4_bits, blocksFor(c, &.{ .all = h.all, .experts = h.experts }, need));
+    // This pack has two of the release's twelve indexed layers, whose caches grow. The machine lets the GPU hold 240 GiB.
+    try testing.expect(need + long_users * 5 * cached(c, longest, 0) < 240 << 30);
 }
 
 test "hy41_tp: a long context narrows a pass, but no chunk that the launch names" {

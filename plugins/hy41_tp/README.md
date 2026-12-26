@@ -18,6 +18,8 @@ two Macs (`--dist tensor`). Text only. The release's own drafter, DFly2.1, is on
 - Two Macs joined over Thunderbolt 5 with RDMA, which needs macOS 26.2 or later. It ran on two M5 Ultra with 256 GB each. No other Mac was tried.
 - Memory: a rank holds 80.8 GB of weights. The peak on each Mac was 87 GB with a prompt of 131,000 tokens and 129.5 GB with one of 1,040,000
   tokens (an earlier build). Three hours of serving with a context of 1,048,576, 32 requests at once and a prompt cache of 32 GB peaked at 126.8 GB.
+  With 4-bit experts a rank also holds them a second time, laid out for the matrix unit: 41.8 GB more, in no measurement above. It does so only where
+  two contexts of 1,048,576 tokens and 20 GB of kept prompts still fit; the load says which in one line.
 - Disk: the release is 441 GB, both packs together are 162 GB. Each Mac needs only its own pack, 81 GB.
 
 ## Make the two packs
