@@ -41,6 +41,7 @@ const DENSE_HEADER = swapped(HEADER, &.{
 const DENSE_SOURCE = swapped(SOURCE, &.{
     .{ "const device half* xp = x +", "const device bfloat* xp = x +" },
     .{ "const device uchar* wp = (const device uchar*)w + first * K;", "const device bfloat* wp = w + first * K;" },
+    .{ "  // four scales each\n", "\n" },
     .{ "const device uchar4* sp[8];\n#pragma unroll\nfor (uint j = 0; j < 8; ++j) sp[j] = (const device uchar4*)(scales + (first + j / 4 * 16 + fn + j % 4) * (K / 32));\n", "" },
     .{ "  uchar4 e[8];\n#pragma unroll\n  for (uint j = 0; j < 8; ++j) e[j] = sp[j][q];\n", "" },
     .{ "    float s[8];\n#pragma unroll\n    for (uint j = 0; j < 8; ++j) s[j] = as_type<float>(e[j][b] == 0 ? 0x400000u : uint(e[j][b]) << 23);\n", "" },
@@ -223,20 +224,20 @@ fn check(gpa: std.mem.Allocator, k: Kernel, p: Case) !void {
     }
 }
 
-/// Rows of the bf16 loop's tests: whole and partly filled tiles, up to a round's limit.
-const dense_rows = [_]usize{ 192, 193, 207, 209, 256, 320, 383, 384 };
-
-test "wide proj: a kept bf16 weight matches MLX's product over its codes to rounding" {
+test "wide proj: a kept bf16 weight matches MLX's product over its codes to rounding, at every width" {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !@import("mlx_serve").mlx_device.naxAvailable()) return error.SkipZigTest;
     const k = try Kernel.build();
     defer k.deinit();
     // The latent and window projection, and the query heads.
     for ([_]Case{ .{ .n = 1792, .k = 5120 }, .{ .n = 512, .k = 1280 } }) |p| {
-        var sc = dsv41.Scope.init(testing.allocator, mlx.gpuStream());
-        defer sc.deinit();
-        var l = try weights(&sc, 1, p.n, p.k);
-        l.kept = try l.dense(&sc, .bfloat16);
-        for (dense_rows) |rows| {
+        var held = dsv41.Scope.init(testing.allocator, mlx.gpuStream());
+        defer held.deinit();
+        var l = try weights(&held, 1, p.n, p.k);
+        l.kept = try l.dense(&held, .bfloat16);
+        try dsv41.evalAll(&.{l.kept});
+        for (least_query..most + 1) |rows| {
+            var sc = dsv41.Scope.init(testing.allocator, mlx.gpuStream());
+            defer sc.deinit();
             const x = try inputs(&sc, 1, rows, p.k);
             const want = try product(&sc, &l, x);
             const got = try k.kept(&sc, &l, x) orelse return error.KeptDeclined;
@@ -248,14 +249,16 @@ test "wide proj: a kept bf16 weight matches MLX's product over its codes to roun
     }
 }
 
-test "wide proj: the router's logits match an f32 product to rounding" {
+test "wide proj: the router's logits match an f32 product to rounding, at every width" {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !@import("mlx_serve").mlx_device.naxAvailable()) return error.SkipZigTest;
     const k = try Kernel.build();
     defer k.deinit();
-    var sc = dsv41.Scope.init(testing.allocator, mlx.gpuStream());
-    defer sc.deinit();
-    const w = try inputs(&sc, 1, 384, 5120);
-    for (dense_rows) |rows| {
+    var held = dsv41.Scope.init(testing.allocator, mlx.gpuStream());
+    defer held.deinit();
+    const w = try inputs(&held, 1, 384, 5120);
+    for (least_router..most + 1) |rows| {
+        var sc = dsv41.Scope.init(testing.allocator, mlx.gpuStream());
+        defer sc.deinit();
         const x = try sc.op1(mlx.mlx_negative, try inputs(&sc, 1, rows, 5120));
         const want = try sc.matmul(try sc.astype(x, .float32), try sc.t2(try sc.astype(w, .float32)));
         const got = try k.router(&sc, w, x) orelse return error.RouterDeclined;
