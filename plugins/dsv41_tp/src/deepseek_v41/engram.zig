@@ -1376,19 +1376,24 @@ test "dsv41_tp engram cut: a table cut for another rank is refused, its own rank
     try testing.expectEqual([2]u64{ 2, 5 }, t.file_rows.?);
 }
 
-/// Two tables of one rank, the later one's prompt rows as a reader hands them over.
+/// Two tables of one rank, whose rows a prompt's reader hands over.
 const HoldTest = struct {
     tables: [2]Table,
 
     fn open(h: *HoldTest) !void {
+        var td = testing.tmpDir(.{});
+        defer td.cleanup();
+        try writeTable(testing.io, td.dir, null);
+        var buf: [std.fs.max_path_bytes]u8 = undefined;
+        const path = buf[0..try td.dir.realPath(testing.io, &buf)];
         const sh: Shard = .{ .rank = 0, .size = 1 };
-        h.tables[0] = try openTest(null, sh);
+        h.tables[0] = try .openFor(testing.allocator, path, 1, test_rows, test_dim, sh);
         errdefer h.tables[0].close();
-        h.tables[1] = try openTest(null, sh);
-        // Outside macOS a table opens no descriptor past the cache: a second one of its file stands in.
+        h.tables[1] = try .openFor(testing.allocator, path, 1, test_rows, test_dim, sh);
         for (&h.tables) |*t| {
             t.openCodes();
-            if (t.cfd < 0) t.cfd = std.c.dup(t.fd);
+            // Outside macOS a table opens no descriptor past the cache: a second one of its file stands in.
+            if (t.cfd < 0 and !builtin.os.tag.isDarwin()) t.cfd = std.c.dup(t.fd);
         }
     }
 
@@ -1408,11 +1413,25 @@ const HoldTest = struct {
         return .start(testing.allocator, &.{ &h.tables[0], &h.tables[1] }, &.{.{ .at = 0, .len = 2, .ids = &.{ 4, 0, 3, 3, 2, 4, 1, 0 }, .prompt_rank = 0 }}, 2, 256);
     }
 
+    /// Table `layer`'s rows from the file: a read before this one can have left them in the LRU, which would hide it.
     fn rows(h: *HoldTest, layer: usize) !Table.Raw {
+        edec.forget();
         const pf = try h.start();
         defer pf.finish();
         try pf.receive(0, layer, try pf.packet(0, layer));
         return pf.take(0, layer, 0);
+    }
+
+    fn reads(h: *HoldTest, layer: usize) !bool {
+        const got = h.rows(layer) catch |e| return if (e == error.EngramRead) false else e;
+        got.deinit(testing.allocator);
+        return true;
+    }
+
+    fn expect(ok: bool, comptime what: []const u8, args: anytype) !void {
+        if (ok) return;
+        std.debug.print("engram hold, NOT TRUE: " ++ what ++ "\n", args);
+        return error.TestUnexpectedResult;
     }
 };
 
@@ -1421,20 +1440,23 @@ test "dsv41_tp engram hold: with the first table held a prompt gets the same row
     var h: HoldTest = undefined;
     try h.open();
     defer h.close();
+    for (&h.tables, 0..) |*t, i| try HoldTest.expect(t.cfd >= 0, "table {d} has a descriptor past the cache", .{i});
     const want = [2][4]u32{ .{ 4, 0, 2, 4 }, .{ 3, 3, 1, 0 } };
     for ([_]bool{ false, true }) |held| {
         if (held) h.hold();
-        try testing.expectEqual(held, h.tables[0].holds());
-        for (0..2) |layer| {
+        try HoldTest.expect(h.tables[0].holds() == held, "holds() is {}", .{held});
+        for (want, 0..) |ids, layer| {
             const got = try h.rows(layer);
             defer got.deinit(a);
-            const plain = try h.tables[layer].read(a, &want[layer]);
+            const plain = try h.tables[layer].read(a, &ids);
             defer plain.deinit(a);
-            try testing.expectEqualSlices(u8, plain.w, got.w);
-            try testing.expectEqualSlices(u8, plain.s, got.s);
+            try HoldTest.expect(std.mem.eql(u8, plain.w, got.w), "table {d}'s codes are the file's, held {}", .{ layer, held });
+            try HoldTest.expect(std.mem.eql(u8, plain.s, got.s), "table {d}'s scales are the file's, held {}", .{ layer, held });
+            // `writeTable`: a row's first code names the row.
+            for (ids, 0..) |id, i| try HoldTest.expect(got.w[i * test_dim] == id * 40 % 251, "table {d}'s place {d} holds row {d}, held {}", .{ layer, i, id, held });
         }
     }
-    // Only the later table reads through the descriptor past the cache: without it that table alone fails.
+    // Only the later table reads through the descriptor past the cache: with an empty file there, that table alone fails.
     const cfds = [2]c_int{ h.tables[0].cfd, h.tables[1].cfd };
     const empty = crt.openRead("/dev/null");
     defer crt.close(empty);
@@ -1442,9 +1464,8 @@ test "dsv41_tp engram hold: with the first table held a prompt gets the same row
     defer for (&h.tables, cfds) |*t, fd| {
         t.cfd = fd;
     };
-    const first = try h.rows(0);
-    first.deinit(a);
-    try testing.expectError(error.EngramRead, h.rows(1));
+    try HoldTest.expect(try h.reads(0), "the first table reads through the page cache", .{});
+    try HoldTest.expect(!try h.reads(1), "the later table reads past the cache, and a short read fails", .{});
 }
 
 test "dsv41_tp engram hold: a first table that could not be read is not held, and prompts read as before" {
@@ -1455,21 +1476,15 @@ test "dsv41_tp engram hold: a first table that could not be read is not held, an
     h.tables[0].w_off = 1 << 40;
     h.hold();
     h.tables[0].w_off = at;
-    try testing.expect(!h.tables[0].holds());
-    for (0..2) |layer| {
-        const got = try h.rows(layer);
-        got.deinit(testing.allocator);
-    }
+    try HoldTest.expect(!h.tables[0].holds(), "a table that was not read is not held", .{});
+    for (0..2) |layer| try HoldTest.expect(try h.reads(layer), "table {d} reads as before", .{layer});
 }
 
 test "dsv41_tp engram hold: a prompt cancelled under its reads and a model unloaded under the hold leave nothing behind" {
     var h: HoldTest = undefined;
     try h.open();
+    defer h.close();
     h.tables[0].holdCodes();
-    const pf = h.start() catch |e| {
-        h.close();
-        return e;
-    };
+    const pf = try h.start();
     pf.finish();
-    h.close();
 }
