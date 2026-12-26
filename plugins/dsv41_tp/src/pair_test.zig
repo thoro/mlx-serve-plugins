@@ -1453,8 +1453,9 @@ pub fn pictures(comptime P: type, comptime pack: anytype, comptime tables: bool)
     try pair.open(pack, true);
     defer pair.close();
     const a = testing.allocator;
-    // One span, a split of three, a ragged split, a prompt whose first half is read ahead of the rest, and half layers.
-    const lengths = [_]usize{ 24, 97, 120, 6001, 8192 };
+    // One span, three spans, a ragged end, two lengths every rank runs whole (`split_rows`), a prompt whose first half is read ahead of
+    // the rest, and half layers.
+    const lengths = [_]usize{ 24, 97, 120, 700, 1601, 6001, 8192 };
     const Program = struct {
         ids: []const u32,
         /// Each picture position's row is `scale` times the embedding of a word of its own.
