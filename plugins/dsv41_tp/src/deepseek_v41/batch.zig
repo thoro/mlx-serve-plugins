@@ -91,6 +91,7 @@ pub const Kernels = struct {
     split_merge: ?mlx.mlx_fast_metal_kernel = null,
     users: ?mlx.mlx_fast_metal_kernel = null,
     users_logged: [2]bool = @splat(false),
+    picks_logged: bool = false,
     /// `dkern.wo_a` with a position a row.
     wo_a: ?dkern.wo_a.Kernel = null,
     /// MLX's one-row mxfp8 product over several rows; null where this GPU's words are not MLX's (`twinAgrees`).
@@ -309,11 +310,14 @@ const Step = struct {
     main: [8]A = @splat(none),
     topks: [max_rows]A = @splat(none),
     cands: [max_rows]A = @splat(none),
+    /// The candidate blocks of a run of rows picked together, at its first row; `cands` holds each row's own.
+    run_cands: [max_rows]A = @splat(none),
 
     fn deinit(b: *Step) void {
-        for (b.topks[0..b.states.len], b.cands[0..b.states.len]) |*t, *c| {
+        for (b.topks[0..b.states.len], b.cands[0..b.states.len], b.run_cands[0..b.states.len]) |*t, *c, *r| {
             dsv41.hold(t, none);
             dsv41.hold(c, none);
+            dsv41.hold(r, none);
         }
         for (&b.main) |*x| dsv41.hold(x, none);
     }
@@ -348,6 +352,38 @@ const Step = struct {
     fn keep(b: *Step, k: usize, sh: *const dsv41.Shared) void {
         dsv41.hold(&b.topks[k], sh.topk);
         dsv41.hold(&b.cands[k], sh.cand);
+    }
+
+    /// The candidate blocks of `n` rows from `k`, `[n, kb]`: as their launch left them, else joined; none where the rows
+    /// have none. Null: some have, or a row holds the block mask of MLX's own path, as wide as the blocks that row sees.
+    fn runCands(b: *const Step, sc: *Scope, k: usize, n: usize) !?A {
+        const whole = b.run_cands[k];
+        if (whole.ctx != null and dim(whole, 0) == n) return whole;
+        var have: usize = 0;
+        for (b.cands[k..][0..n]) |c| if (c.ctx != null) {
+            if (mlx.mlx_array_dtype(c) != .int32) return null;
+            have += 1;
+        };
+        if (have == 0) return none;
+        return if (have == n) try sc.concat(b.cands[k..][0..n], 0) else null;
+    }
+
+    /// The picks of the rows of one slot from row `k` on, as many as one launch takes, off the joined queries `iq` and
+    /// weights `iw`: how many rows got them, 0 where a row goes alone.
+    fn pickRun(b: *Step, sc: *Scope, m: *Model, li: usize, k: usize, iw: A, iq: A, out: []dsv41.FusedReads) !usize {
+        const st = b.states[k];
+        var left: usize = 1;
+        while (k + left < b.states.len and b.states[k + left] == st) left += 1;
+        const n = dsv41.picksRun(.of(m), m.layers[li].ratio, b.at[k], left);
+        if (n < 2) return 0;
+        var sh: dsv41.Shared = .{ .cand = try b.runCands(sc, k, n) orelse return 0 };
+        if (!try dsv41.picksTogether(sc, m, st, li, try sc.slice(iw, 0, k, k + n), try sc.slice(iq, 0, k, k + n), b.at[k], &sh, out[0..n])) return 0;
+        dsv41.hold(&b.run_cands[k], sh.cand);
+        for (k..k + n, out[0..n], 0..) |row_k, rd, i| {
+            dsv41.hold(&b.topks[row_k], rd.topk);
+            dsv41.hold(&b.cands[row_k], if (sh.cand.ctx != null) try sc.slice(sh.cand, 0, i, i + 1) else none);
+        }
+        return n;
     }
 };
 
@@ -670,6 +706,8 @@ fn fusedAttention(sc: *Scope, m: *Model, b: *Step, li: usize, x: A, sa: *Split) 
     // key and row caches, since the picks of the row before it still read them.
     const blocks = grouped or (b.slots == 1 and N > 1 and solo == null);
     var reads: [max_rows]dsv41.FusedReads = undefined;
+    // Rows below this one have their picks from a launch they shared.
+    var picked: usize = 0;
     for (b.states, rows[0..N], reads[0..N], 0..) |st, *rw, *rd, k| {
         var sh = b.shared(k);
         if (blocks and (k == 0 or st != b.states[k - 1])) {
@@ -685,6 +723,16 @@ fn fusedAttention(sc: *Scope, m: *Model, b: *Step, li: usize, x: A, sa: *Split) 
             };
         }
         if (!pooled) b.enter(li, k);
+        // A row's keys and pooled rows are in place where its slot pooled as a whole, or the layer pools nothing.
+        if (k >= picked and (blocks or solo != null) and (pooled or m.layers[li].comp == null)) if (joined) |all| if (all.iq) |iq| {
+            const run_rows = try b.pickRun(sc, m, li, k, all.iw.?, iq, reads[k..N]);
+            picked = k + run_rows;
+            if (run_rows > 0 and !m.batch.picks_logged) {
+                log.info("[dsv41_tp] index picks together engaged layer={d} rows={d}\n", .{ li, run_rows });
+                m.batch.picks_logged = true;
+            }
+        };
+        if (k < picked) continue;
         rd.* = if (blocks or solo != null) try dsv41.fusedPicks(sc, m, st, li, rw, b.at[k], 1, &sh, pooled) else try dsv41.fusedReads(sc, m, st, li, rw, b.at[k], &sh);
         b.keep(k, &sh);
     }
@@ -1326,6 +1374,235 @@ test "dsv41_tp batch: a group's rows keep their own request's positions" {
     try dsv41.evalAll(&.{pos});
     const got = mlx.mlx_array_data_int32(pos).?;
     for (at, 0..) |p, i| try t.expectEqual(ci(p), got[i]);
+}
+
+test "dsv41_tp picks together: a run stops at six rows, at the first key and where candidate blocks begin" {
+    const g: dkern.topk.Geom = .{};
+    const edge = g.kb * g.bs;
+    for ([_][4]usize{
+        // ratio, position, rows left, rows in the run
+        .{ 1, 3000, 1, 1 },
+        .{ 1, 3000, 4, 4 },
+        .{ 1, 3000, 9, 6 },
+        .{ 1, 0, 6, 6 },
+        .{ 2, 0, 6, 1 },
+        .{ 2, 1, 6, 6 },
+        .{ 1, g.k - 3, 6, 6 },
+        .{ 1, edge - 3, 6, 3 },
+        .{ 1, edge, 6, 6 },
+        .{ 2, 2 * edge - 2, 6, 3 },
+    }) |c| try std.testing.expectEqual(c[3], dsv41.picksRun(g, c[0], c[1], c[2]));
+}
+
+/// Two requests' rows at an index layer that makes candidate blocks and at one that reads them: together against a row at
+/// a time.
+const PickRig = struct {
+    const kb = 2048;
+    /// The index of a pack: the release's.
+    const Index = struct { heads: c_int = 32, width: c_int = 128, topk: u32 = 512, kb: u32 = kb, bs: u32 = 8 };
+    const rows = [2]usize{ 6, 3 };
+    const all = rows[0] + rows[1];
+    const Slip = enum { none, neighbour_keys, short_last_row, other_key_count };
+
+    sc: Scope,
+    m: Model = undefined,
+    layers: [2]dsv41.Layer = undefined,
+    caches: [2][2]dsv41.LState = undefined,
+    states: [2]State = undefined,
+    at: [all]usize = undefined,
+    iw: A = undefined,
+    iq: A = undefined,
+
+    fn noise(r: *PickRig, shape: []const c_int, seed: u64) !A {
+        var n: usize = 1;
+        for (shape) |d| n *= @intCast(d);
+        const vals = try r.sc.a.alloc(f32, n);
+        defer r.sc.a.free(vals);
+        var rnd: std.Random.DefaultPrng = .init(seed);
+        for (vals) |*v| v.* = 2 * rnd.random().float(f32) - 1;
+        return r.sc.keep(mlx.mlx_array_new_data(vals.ptr, shape.ptr, @intCast(shape.len), .float32));
+    }
+
+    fn open(r: *PickRig, s: mlx.mlx_stream, ix: Index, ratio: usize, from: [2]usize) !void {
+        r.* = .{ .sc = .init(std.testing.allocator, s) };
+        errdefer r.sc.deinit();
+        r.m.s = s;
+        r.m.n_layers = 2;
+        r.m.cfg = .{ .dsv4_index_n_heads = @intCast(ix.heads), .dsv4_index_head_dim = @intCast(ix.width), .dsv4_index_topk = ix.topk, .dsv41_kv_sources = 1, .dsv41_index_sources = 3, .dsv41_candidate_source = 0, .dsv41_candidate_topk_blocks = ix.kb, .dsv41_candidate_block_size = ix.bs };
+        for (&r.layers, 0..) |*ly, li| {
+            r.m.cfg.dsv4_compress_ratios[li] = @intCast(ratio);
+            ly.ratio = @intCast(ratio);
+            ly.comp = null;
+            ly.idx = .{ .wq_b = .{ .w = none }, .weights_proj = .{ .w = none }, .wk = null, .k_norm = none };
+        }
+        r.m.layers = &r.layers;
+        var k: usize = 0;
+        for (&r.states, &r.caches, from, rows, 0..) |*st, *ls, p0, n, u| {
+            const keys = (p0 + n) / ratio;
+            for (ls) |*l| l.* = .{ .win = undefined };
+            // The newest keys are the loudest: a row that sees one more or one less picks other keys.
+            const loud = try r.sc.mul(try r.noise(&.{ ci(keys), ix.width }, 10 + u), try r.sc.where(try r.sc.op2(mlx.mlx_less, try r.sc.reshape(try r.sc.arange(0, keys), &.{ -1, 1 }), try r.sc.i(ci(keys - @min(keys, 8)))), try r.sc.f(1), try r.sc.f(8)));
+            ls[0].idx_k = .{ .width = @intCast(ix.width), .dtype = .bfloat16 };
+            ls[0].comp = .{ .width = 4, .dtype = .bfloat16 };
+            try ls[0].idx_k.?.append(loud, s);
+            try ls[0].comp.?.append(try r.noise(&.{ ci(keys), 4 }, 20 + u), s);
+            st.* = .{ .gpa = std.testing.allocator, .layers = ls };
+            for (0..n) |i| r.at[k + i] = p0 + i;
+            k += n;
+        }
+        r.iq = try r.noise(&.{ all, ix.heads, ix.width }, 3);
+        r.iw = try r.sc.astype(try r.sc.op1(mlx.mlx_abs, try r.noise(&.{ all, ix.heads }, 4)), .bfloat16);
+    }
+
+    fn close(r: *PickRig) void {
+        for (&r.caches) |*ls| for ([_]*dsv41.Rows{ &ls[0].idx_k.?, &ls[0].comp.? }) |x| {
+            _ = mlx.mlx_array_free(x.buf);
+        };
+        r.sc.deinit();
+    }
+
+    fn state(r: *PickRig, k: usize) *State {
+        return &r.states[@intFromBool(k >= rows[0])];
+    }
+
+    /// Whether every row's picks, blocks and key count at both layers are what it gets alone. `slip`: a mistake planted in
+    /// the first layer's shared launch.
+    fn same(r: *PickRig, slip: Slip, runs: *std.ArrayList(usize)) !bool {
+        const sc = &r.sc;
+        var states: [all]*State = undefined;
+        for (&states, 0..) |*st, k| st.* = r.state(k);
+        var b: Step = .{ .slots = 2, .states = &states, .at = &r.at, .sp = undefined };
+        defer b.deinit();
+        var alone: [all]dsv41.Shared = @splat(.{});
+        var equal = true;
+        for (0..2) |li| {
+            var k: usize = 0;
+            while (k < all) {
+                var out: [all]dsv41.FusedReads = undefined;
+                const user: usize = @intFromBool(k >= rows[0]);
+                const mine = r.caches[user][0].idx_k.?;
+                if (li == 0) switch (slip) {
+                    .none => {},
+                    .neighbour_keys => r.caches[user][0].idx_k = r.caches[1 - user][0].idx_k,
+                    .short_last_row => r.at[k] -= 1,
+                    .other_key_count => r.at[k] += 1,
+                };
+                const n = blk: {
+                    defer {
+                        r.caches[user][0].idx_k = mine;
+                        if (li == 0) switch (slip) {
+                            .none, .neighbour_keys => {},
+                            .short_last_row => r.at[k] += 1,
+                            .other_key_count => r.at[k] -= 1,
+                        };
+                    }
+                    break :blk try b.pickRun(sc, &r.m, li, k, r.iw, r.iq, out[k..]);
+                };
+                if (slip == .none) try runs.append(std.testing.allocator, n);
+                if (n == 0) {
+                    var sh = b.shared(k);
+                    const rw = try r.lone(k);
+                    out[k] = try dsv41.fusedPicks(sc, &r.m, r.state(k), li, &rw, r.at[k], 1, &sh, true);
+                    b.keep(k, &sh);
+                }
+                for (k..k + @max(n, 1)) |i| {
+                    const rw = try r.lone(i);
+                    const want = try dsv41.fusedPicks(sc, &r.m, r.state(i), li, &rw, r.at[i], 1, &alone[i], true);
+                    for ([_][2]A{ .{ want.topk, out[i].topk }, .{ want.topk, b.topks[i] }, .{ alone[i].cand, b.cands[i] } }) |pair| {
+                        if ((pair[0].ctx == null) != (pair[1].ctx == null)) equal = false else if (pair[0].ctx != null) equal = try sameBytes(pair[0], pair[1], sc) and equal;
+                    }
+                    const len = struct {
+                        fn of(x: A) usize {
+                            return if (x.ctx == null) 0 else dim(x, 0);
+                        }
+                    }.of;
+                    equal = equal and len(want.comp) == len(out[i].comp);
+                }
+                k += @max(n, 1);
+            }
+        }
+        return equal;
+    }
+
+    fn lone(r: *PickRig, k: usize) !dsv41.FusedRows {
+        return .{ .q = none, .kv = none, .comp = null, .iw = try row(&r.sc, r.iw, k), .iq = try row(&r.sc, r.iq, k) };
+    }
+
+    fn check(r: *PickRig, want: []const usize, slips: []const Slip) !void {
+        var runs: std.ArrayList(usize) = .empty;
+        defer runs.deinit(std.testing.allocator);
+        try std.testing.expect(try r.same(.none, &runs));
+        try std.testing.expectEqualSlices(usize, want, runs.items);
+        for (slips) |slip| std.testing.expect(!try r.same(slip, &runs)) catch |e| {
+            std.debug.print("planted {t} went unseen\n", .{slip});
+            return e;
+        };
+    }
+};
+
+test "dsv41_tp picks together: rows that pick every key they see get their own reach" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var r: PickRig = undefined;
+    for ([_]struct { ratio: usize, from: [2]usize, runs: []const usize }{
+        .{ .ratio = 1, .from = .{ 300, 40 }, .runs = &.{ 6, 3, 6, 3 } },
+        .{ .ratio = 2, .from = .{ 101, 700 }, .runs = &.{ 6, 3, 6, 3 } },
+        // Its first row sees no key at all.
+        .{ .ratio = 2, .from = .{ 0, 9 }, .runs = &.{ 0, 5, 3, 0, 5, 3 } },
+    }) |c| {
+        try r.open(s, .{}, c.ratio, c.from);
+        defer r.close();
+        r.m.dec.topk.tg = 1024;
+        // Off by one position moves no group of two at every row, but it does at some.
+        try r.check(c.runs, if (c.from[0] == 0) &.{} else &.{ .short_last_row, .other_key_count });
+    }
+}
+
+test "dsv41_tp picks together: rows that hold block masks go alone, whatever the masks' widths" {
+    mlx.installErrorHandler(); // so that a failed join is an error here and not the end of the process
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var r: PickRig = undefined;
+    // The fused scorer does not serve these heads: MLX's own path then leaves a mask over the blocks a row sees.
+    const ix: PickRig.Index = .{ .heads = 8, .width = 32, .topk = 4, .kb = 3, .bs = 2 };
+    try r.open(s, ix, 1, .{ 7, 9 });
+    defer r.close();
+    var states: [PickRig.all]*State = undefined;
+    for (&states, 0..) |*st, k| st.* = r.state(k);
+    var b: Step = .{ .slots = 2, .states = &states, .at = &r.at, .sp = undefined };
+    defer b.deinit();
+    for ([_]bool{ true, false }) |own_width| {
+        for (r.at, 0..) |p, k| dsv41.hold(&b.cands[k], try r.sc.zeros(&.{ 1, ci(if (own_width) (p + 1 + ix.bs - 1) / ix.bs else 8) }, .bool_));
+        var out: [PickRig.all]dsv41.FusedReads = undefined;
+        for ([_]usize{ 0, PickRig.rows[0] }) |k| try std.testing.expectEqual(0, try b.pickRun(&r.sc, &r.m, 1, k, r.iw, r.iq, out[k..]));
+        for (b.cands[0..PickRig.all], b.topks[0..PickRig.all]) |c, t| try std.testing.expect(mlx.mlx_array_dtype(c) == .bool_ and dim(c, 0) == 1 and t.ctx == null);
+    }
+}
+
+test "dsv41_tp picks together: one launch gives each row of a request the picks and blocks it gets alone" {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !kit.mlx_device.naxAvailable()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var r: PickRig = undefined;
+    const scorer = try dkern.idx_score.build();
+    defer @constCast(&scorer).deinit();
+    var topk = try dkern.topk.Kernels.build();
+    defer topk.deinit();
+    try dkern.topk.probe(std.testing.allocator, &topk, s);
+    for ([_]struct { ratio: usize, from: [2]usize, runs: []const usize }{
+        .{ .ratio = 1, .from = .{ 3000, 700 }, .runs = &.{ 6, 3, 6, 3 } },
+        .{ .ratio = 2, .from = .{ 9001, 1500 }, .runs = &.{ 6, 3, 6, 3 } },
+        // Some rows pick every key they see, the last ones of the same launch no longer do.
+        .{ .ratio = 1, .from = .{ 508, 900 }, .runs = &.{ 6, 3, 6, 3 } },
+        // Candidate blocks begin in the middle of the first request's rows.
+        .{ .ratio = 1, .from = .{ PickRig.kb * 8 - 3, 20000 }, .runs = &.{ 3, 3, 3, 3, 3, 3 } },
+    }) |c| {
+        try r.open(s, .{}, c.ratio, c.from);
+        defer r.close();
+        r.m.dec.idx_score = scorer;
+        r.m.dec.topk = topk;
+        try r.check(c.runs, &.{ .neighbour_keys, .short_last_row, .other_key_count });
+    }
 }
 
 test "grouped projections keep index rows and recover exact queries on fallback" {
