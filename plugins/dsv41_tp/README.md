@@ -96,6 +96,9 @@ Rank zero reads the vision tower from the pack for each image and frees it after
 
 ## Speed, 1 to 32 users
 
+<!-- numbers-dsv41x -->
+<!-- /numbers-dsv41x -->
+
 <!-- numbers-dsv41 -->
 <!-- /numbers-dsv41 -->
 
