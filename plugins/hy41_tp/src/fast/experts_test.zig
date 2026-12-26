@@ -5,6 +5,7 @@ const kit = @import("mlx_serve");
 const experts = @import("experts.zig");
 const ff = @import("../experts.zig");
 const l = @import("launch.zig");
+const round_rows = @import("../rounds.zig").max_rows;
 const tk = @import("testkit.zig");
 const trials = @import("trials.zig");
 
@@ -31,7 +32,7 @@ fn picks(host: *tk.Host, rows: usize, among: u32) ![]u32 {
 /// Every slot once, in passes of up to `span` of one expert.
 fn expectPlan(plan: []const u32, ids: []const u32) !void {
     const slots = ids.len;
-    var seen: [384 * topk]bool = @splat(false);
+    var seen: [round_rows * topk]bool = @splat(false);
     try t.expect(plan[0] >= 1 and plan[0] <= slots);
     try t.expectEqual(0, plan[1]);
     for (plan[1..][0..plan[0]], plan[2..][0..plan[0]]) |a, b| {
@@ -252,13 +253,14 @@ test "hy41_tp gpu experts: 4 bits at 1 to 192 rows, with experts more rows picke
 test "hy41_tp gpu experts: a plan of 193 to 384 rows gives each row the words it has among few, and the sorted gathers the same sums" {
     try tk.needNax();
     defer experts.planned = experts.round_plan_rows;
-    for ([_]c_int{ 384, experts.decode_rows }) |most| {
+    for ([_]c_int{ round_rows, experts.decode_rows }) |most| {
         experts.planned = most;
         var b = try Block.init(4);
         defer b.host.deinit();
         try check(&b, 193, 24, &.{ 0, 191, 192 });
         try check(&b, 256, 24, &.{ 128, 255 });
-        try check(&b, 384, 24, &.{ 0, 255, 256, 383 });
+        try check(&b, 320, 24, &.{ 255, 256, 319 });
+        try check(&b, round_rows, 24, &.{ 0, 255, 256, round_rows - 1 });
     }
 }
 
@@ -367,11 +369,15 @@ test "hy41_tp gpu experts: 5, 6 and 8 bits" {
 
 test "hy41_tp gpu experts: a prompt's rows by the kit's sorted gathers, 4 and 8 bits" {
     try tk.needNax();
+    defer experts.planned = experts.round_plan_rows;
     for ([_]u4{ 4, 8 }) |bits| {
         var b = try Block.init(bits);
         defer b.host.deinit();
+        experts.planned = experts.decode_rows;
         try check(&b, 193, 24, &.{ 0, 192 });
         try check(&b, 300, 24, &.{ 1, 299 });
+        experts.planned = experts.round_plan_rows;
+        try check(&b, round_rows + 1, 24, &.{ 1, round_rows });
     }
 }
 
@@ -424,17 +430,17 @@ test "hy41_tp experts: in blocks every word of a bank lies once, where the kerne
     }
 }
 
-test "hy41_tp gpu experts: blocks give the words of the rows at 1, 2, 5 to 36, 40, 64, 128 and 192 rows and in a prompt" {
+test "hy41_tp gpu experts: blocks give the words of the rows at 1, 2, 5 to 36, 40, 64, 128 rows and up to a round's most, and one row more does not read them" {
     try tk.needNax();
     var b = try Block.init(4);
     defer b.host.deinit();
-    const most = 300;
+    const most = round_rows + 1;
     const h = try b.host.normal(most * hidden, 1);
     const ids = try picks(&b.host, most, bank);
     const wts = try b.host.alloc(f32, most * topk);
     for (wts) |*v| v.* = 0.1 + 0.3 * b.host.prng.random().float(f32);
     for (1..most + 1) |rows| {
-        if (std.mem.indexOfScalar(usize, &.{ 1, 2, 40, 64, 128, 192, 193, 300 }, rows) == null and (rows < 5 or rows > 36)) continue;
+        if (std.mem.indexOfScalar(usize, &.{ 1, 2, 40, 64, 128, 192, 193, 256, 320, round_rows, most }, rows) == null and (rows < 5 or rows > 36)) continue;
         var g = l.Graph.init(t.allocator, tk.stream());
         defer g.deinit();
         const w = try b.weights(&g);
@@ -447,7 +453,7 @@ test "hy41_tp gpu experts: blocks give the words of the rows at 1, 2, 5 to 36, 4
             errdefer std.debug.print("{d} rows, apart {}\n", .{ rows, apart });
             const want = try some(&g, &w, h, ids, wts, 0, rows, apart);
             try t.expectEqualSlices(u16, want, try some(&g, &both, h, ids, wts, 0, rows, apart));
-            const reads = rows > @as(usize, if (apart) 8 else experts.vector_rows) and rows <= experts.decode_rows;
+            const reads = rows > @as(usize, if (apart) 8 else experts.vector_rows) and rows <= round_rows;
             try t.expectEqual(reads, std.mem.eql(u16, want, try some(&g, &hollow, h, ids, wts, 0, rows, apart)));
         }
     }

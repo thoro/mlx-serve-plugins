@@ -19,8 +19,9 @@ const shape = ops.shape;
 
 /// Requests a round takes: the caches of two launches, which one pass makes beside each other.
 const max_users = 2 * fast.attn.max_users;
-/// Rows a round reads for all its requests. Past `fast.experts.decode_rows` it goes through a prompt's kernels, so its rows have other last bits.
-const max_rows = 384;
+/// Rows a round reads for all its requests. The experts go through a plan up to `fast.experts.round_plan_rows`; MLX makes the 8-bit products past
+/// 128, so those rows have other last bits.
+pub const max_rows = 384;
 /// Rows the drafter reads in a pass.
 const draft_rows = fast.attn.decode_rows;
 
@@ -139,7 +140,7 @@ const most_rest = 4 * rest_rounds;
 
 /// A group round's ms by its rows, without the drafter's, on two M5 Ultra; only the ratios matter. Other kernels need other numbers:
 /// `zig build timing -- steps` prints a guess, a server's own rounds are better. One request's rounds go by what the host has timed. The last
-/// three are computed from kernels timed alone, up to 256 rows, and no server has shown them yet.
+/// three are computed from kernels timed alone, and no server has shown them yet.
 const trunk_ms: [max_rows + 1]f32 = blk: {
     const at = [_]f32{ 1, 2, 4, 8, 16, 32, 64, 128, 192, 256, 320, 384 };
     const ms = [_]f32{ 13.1, 15.3, 18.6, 26.8, 34.1, 47.3, 70, 96, 110.9, 131.2, 140.5, 157.6 };

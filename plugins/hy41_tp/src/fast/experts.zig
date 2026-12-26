@@ -10,11 +10,10 @@ const Graph = l.Graph;
 const nax_header = kit.blocks.qmm.lane_qmm.HEADER;
 
 pub const max_rows = @import("attn.zig").max_rows;
-/// More rows than this are a prompt's: they go through the kit's sorted gathers, whose tiles share a read among more slots of an expert
-/// than a pass here takes.
+/// Up to so many rows a plan keeps the picks in the threadgroup's memory, and every number of bits has kernels.
 pub const decode_rows = 192;
-/// The rows of a draft round that still go through a plan: `decode_rows`, or up to 384. The timing group `crowd` says from where on the
-/// sorted gathers are quicker.
+/// Calls of up to so many rows go through a plan, a prompt's too: `decode_rows`, or up to 384. More go through the kit's sorted gathers, whose
+/// tiles share a read among more slots of an expert than a pass here takes. The timing group `crowd` says from where on they are quicker.
 pub const round_plan_rows = 384;
 /// What `half` goes by. Only a timing or a test moves it.
 pub var planned: c_int = round_plan_rows;

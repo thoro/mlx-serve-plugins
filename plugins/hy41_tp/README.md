@@ -93,7 +93,13 @@ Both logs say `hy41_tp: kernels on; drafter on`. `--no-mtp` on the first Mac tur
 <!-- numbers-hy41 -->
 <!-- /numbers-hy41 -->
 
-## Changes since 0.2.0
+## Changes since 0.3.0
+
+- A draft round of many requests reads up to 384 tokens, 192 before.
+- The search for the older tokens that a long conversation attends to takes less time.
+- Pieces of 193 to 384 tokens, of a prompt too, go through the experts' kernels for small steps, so replies can differ from those of 0.3.0.
+
+## Changes from 0.2.0 to 0.3.0
 
 - 4-bit experts are held a second time in the order in which the matrix unit reads them, where the memory allows it (above).
 - The kernels for 8-bit matrices are compiled at load. Before, the first rounds of several users waited for them.
