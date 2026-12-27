@@ -123,7 +123,8 @@ pub fn refusal(s: kit.mlx_ops.Stream, w: *const Weights, h: Array, ids: Array, w
     return if (l.ready(s)) null else .no_matrix_unit;
 }
 
-pub const Route = struct { ids: Array, weights: Array };
+/// The router's picks, u32 and F32 `[R, 16]`. `twice`: the ids doubled, where the router made them too.
+pub const Route = struct { ids: Array, weights: Array, twice: ?Array = null };
 
 pub fn routeRefusal(s: kit.mlx_ops.Stream, logits: Array, bias: Array) ?Refusal {
     const sh = kit.mlx_ops.shape(logits);
@@ -137,6 +138,30 @@ pub fn route(g: *Graph, logits: Array, bias: Array, scale: f32) !?Route {
     if (routeRefusal(g.s, logits, bias) != null) return null;
     const r = (try kit.blocks.moe.router_kernel.moeRouterTopK(g.s, logits, bias, topk, .sigmoid_bias, true, scale, .float32, 0, 0, null)) orelse return null;
     return .{ .ids = try g.adopt(r.inds), .weights = try g.adopt(r.norm_scores) };
+}
+
+pub var row_route_kernel: l.Kernel = .{
+    .name = "hy41tp_route_row",
+    .inputs = &.{ "x", "w", "bias", "scale", "counter" },
+    .outputs = &.{ "ids", "weights", "twice", "logits" },
+    .body = @embedFile("kernels/route_row.metal"),
+};
+
+/// `route` of the logits `x @ router.T` in one launch, for one row `x` BF16 `[1, D]` and a `router` in BF16 `[E, D]`: the words of MLX's F32
+/// product and of the kit's kernel behind it. Null where it does not serve the call.
+pub fn routeRow(g: *Graph, router: Array, x: Array, bias: Array, scale: f32) !?Route {
+    const sh = kit.mlx_ops.shape(router);
+    if (sh.len != 2 or sh[0] <= topk or sh[0] > max_experts or @rem(sh[0], 32) != 0 or @rem(sh[1], 128) != 0) return null;
+    // From these on MLX cuts its product otherwise.
+    if (sh[1] >= 16 * sh[0]) return null;
+    if (!l.is(router, .bfloat16, sh) or !l.is(x, .bfloat16, &.{ 1, sh[1] }) or !l.is(bias, .float32, sh[0..1]) or !kit.mlx.metalKernelsAvailable() or !kit.mlx.streamIsGpu(g.s)) return null;
+    // The threadgroups count themselves in here, so each launch needs its own. Under 8 numbers MLX would hand them over by value.
+    const counter = try g.fromSlice(u32, &@as([8]u32, @splat(0)), &.{8});
+    const picks: [2]c_int = .{ 1, topk };
+    const out = try l.launch(g, &row_route_kernel, &.{ x, router, bias, try g.fromSlice(f32, &.{scale}, &.{1}), counter }, .{ .grid = .{ sh[0] * 8, 1, 1 }, .group = 128 }, &.{ .{ "E", sh[0] }, .{ "D", sh[1] } }, 4, .{
+        .{ &picks, .uint32 }, .{ &picks, .float32 }, .{ &picks, .uint32 }, .{ sh[0..1], .float32 },
+    });
+    return .{ .ids = out[0], .weights = out[1], .twice = out[2] };
 }
 
 var plan_kernel: l.Kernel = .{
@@ -203,8 +228,8 @@ pub fn passes(g: *Graph, kernel: *l.Kernel, w: *const Weights, x: Array, ids: Ar
     return product(g, kernel, w, d, .{ .x = act, .w = bank.down, .inputs = d.n, .outputs = d.k, .gated = false, .blocked = blocks }, ids, lim, by);
 }
 
-/// What `passes` gives, by the kit's vector kernels: at most 8 rows. Null where they do not serve a call.
-pub fn vectors(g: *Graph, w: *const Weights, x: Array, ids: Array) !?Array {
+/// What `passes` gives, by the kit's vector kernels: at most 8 rows. `twice` as in `Route`. Null where they do not serve a call.
+pub fn vectors(g: *Graph, w: *const Weights, x: Array, ids: Array, twice: ?Array) !?Array {
     if (!whole(w.limit)) return null;
     const d = shapeOf(w, x).?;
     const moe = kit.blocks.moe;
@@ -217,7 +242,7 @@ pub fn vectors(g: *Graph, w: *const Weights, x: Array, ids: Array) !?Array {
         for (&banks, 0..) |*b, from| b[i] = try g.sliceAxis(all, 0, @intCast(from), 2 * d.experts - 1 + @as(c_int, @intCast(from)));
     }
     const gate, const up = banks;
-    const act = (try moe.gather_qmv_rows.gatherQmvGateUpRowsScaled(g.s, x, gate[0], gate[1], gate[2], up[0], up[1], up[2], try g.add(ids, ids), bits, group, .affine, .{ .clamp = @intFromFloat(w.limit) })) orelse return null;
+    const act = (try moe.gather_qmv_rows.gatherQmvGateUpRowsScaled(g.s, x, gate[0], gate[1], gate[2], up[0], up[1], up[2], twice orelse try g.add(ids, ids), bits, group, .affine, .{ .clamp = @intFromFloat(w.limit) })) orelse return null;
     const parts = (try moe.gather_qmv.gatherQmv(g.s, try g.adopt(act), w.down.w, w.down.scales, w.down.biases, try g.reshape(ids, &.{d.r * topk}), bits, group, .affine, true)) orelse return null;
     return try g.adopt(parts);
 }
@@ -238,28 +263,28 @@ fn sorted(g: *Graph, w: *const Weights, d: Shape, x: Array, ids: Array) !?Parts 
     return .{ .parts = try g.adopt(parts), .place = place };
 }
 
-fn partsOfRows(g: *Graph, w: *const Weights, d: Shape, x: Array, ids: Array, apart: bool) !?Parts {
+fn partsOfRows(g: *Graph, w: *const Weights, d: Shape, x: Array, to: Route, apart: bool) !?Parts {
+    const ids = to.ids;
     if (d.r > decode_rows and (d.r > planned or !planFits(d.r, d.experts))) return sorted(g, w, d, x, ids);
-    if (d.r <= @as(c_int, if (apart) vector_requests else vector_rows)) if (try vectors(g, w, x, ids)) |parts| return .{ .parts = parts };
+    if (d.r <= @as(c_int, if (apart) vector_requests else vector_rows)) if (try vectors(g, w, x, ids, to.twice)) |parts| return .{ .parts = parts };
     return .{ .parts = try passes(g, &expert_kernel, w, x, ids, try plan(g, ids, d.r, d.experts)) };
 }
 
 /// What `close` multiplies, BF16 `[R, k + n]`: the routed sum of the latent rows `x` and the shared expert's inner numbers from the product
 /// `beside`. Up to `decode_rows` rows, but for the vector kernels' few, a row's words do not hang on how many are read with it.
-pub fn joined(g: *Graph, w: *const Weights, x: Array, beside: Array, ids: Array, weights: Array, apart: bool) !?Array {
+pub fn joined(g: *Graph, w: *const Weights, x: Array, beside: Array, to: Route, apart: bool) !?Array {
     const d = shapeOf(w, x).?;
-    const p = (try partsOfRows(g, w, d, x, ids, apart)) orelse return null;
-    const out = try l.launch(g, &sum_kernel, &.{ p.parts, weights, beside, p.place orelse ids }, .{ .grid = .{ @divExact(d.k + d.n, 4), d.r, 1 }, .group = 32 }, &.{
+    const p = (try partsOfRows(g, w, d, x, to, apart)) orelse return null;
+    const out = try l.launch(g, &sum_kernel, &.{ p.parts, to.weights, beside, p.place orelse to.ids }, .{ .grid = .{ @divExact(d.k + d.n, 4), d.r, 1 }, .group = 32 }, &.{
         .{ "N", d.k }, .{ "NS", d.n }, .{ "TOPK", topk }, .{ "SORTED", @intFromBool(p.place != null) },
     }, 1, .{.{ &.{ d.r, d.k + d.n }, .bfloat16 }});
     return out[0];
 }
 
-/// This rank's part of the block's output before its norm, BF16 `[R, hidden]`; the ranks' parts add up to it. `h` BF16 `[R, hidden]`, `ids`
-/// u32 and `weights` F32 `[R, 16]` the router's picks, no expert twice in a row. `apart`: each row is another request's. Null where `refusal`
-/// names a reason.
-pub fn half(g: *Graph, w: *const Weights, h: Array, ids: Array, weights: Array, apart: bool) !?Array {
-    if (refusal(g.s, w, h, ids, weights) != null) return null;
-    const sum = (try joined(g, w, try w.latent.times(g, h, 8), try w.shared.times(g, h, 8), ids, weights, apart)) orelse return null;
+/// This rank's part of the block's output before its norm, BF16 `[R, hidden]`; the ranks' parts add up to it. `h` BF16 `[R, hidden]`, `to`
+/// names no expert twice in a row. `apart`: each row is another request's. Null where `refusal` names a reason.
+pub fn half(g: *Graph, w: *const Weights, h: Array, to: Route, apart: bool) !?Array {
+    if (refusal(g.s, w, h, to.ids, to.weights) != null) return null;
+    const sum = (try joined(g, w, try w.latent.times(g, h, 8), try w.shared.times(g, h, 8), to, apart)) orelse return null;
     return try w.close.times(g, sum, 8);
 }

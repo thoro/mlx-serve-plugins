@@ -171,8 +171,9 @@ fn headerBytes(a: std.mem.Allocator, json: []const u8, p: *const abi.Parsed, ran
         const bytes = try std.math.sub(u64, t.data_offsets[1], t.data_offsets[0]);
         const own = if (rank == null or cut.names.contains(name)) null else try config.partOf(config.of(p), name, t.shape, rank.?);
         const part = if (own) |x| @divExact(bytes, x.len) * (x.to - x.from) else bytes;
-        // BF16 in the pack, F32 in the forward.
-        sum.all += if (config.wide(name) and std.mem.eql(u8, t.dtype, "BF16")) 2 * part else part;
+        // BF16 in the pack, F32 in the forward; the router in both (`experts.Experts.narrow`).
+        const router = std.mem.endsWith(u8, name, ".mlp.gate.weight");
+        sum.all += if (config.wide(name) and std.mem.eql(u8, t.dtype, "BF16")) @as(u64, if (router) 3 else 2) * part else part;
         if (std.mem.indexOf(u8, name, ".mlp.experts.") == null) continue;
         sum.experts += part;
         if (std.mem.endsWith(u8, name, ".scales") or std.mem.endsWith(u8, name, ".biases")) continue;

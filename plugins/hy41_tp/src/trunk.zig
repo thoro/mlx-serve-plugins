@@ -330,7 +330,7 @@ const Flow = struct {
         var picked: ?A = null;
         const read = try f.sum(lg, try attn.attention(cfg, &l.attention, lg, &f.rows, &in.held, a.x, &picked), a.h, switch (l.mlp) {
             .dense => null,
-            .experts => |*e| e.next(),
+            .experts => |*e| e.next(f.rows.tokens.len),
         });
         if (f.w.side) |side| if (picked) |p| if (std.mem.indexOfScalar(u32, side.layers, f.c.layer)) |k| {
             if (side.picks[k]) |old| _ = mlx.mlx_array_free(old);

@@ -134,6 +134,16 @@ pub const Reader = struct {
         return r.own(if (config.wide(name)) try g.astype(x, .float32) else x);
     }
 
+    /// A tensor that the forward needs in F32, and the BF16 numbers it was made from, if the pack has those.
+    pub fn both(r: *const Reader, comptime fmt: []const u8, args: anytype) !struct { A, ?A } {
+        var buf: [160]u8 = undefined;
+        var g = r.g.scope();
+        defer g.deinit();
+        const x = try r.take(&g, try std.fmt.bufPrint(&buf, fmt, args));
+        const narrow = if (kit.mlx_ops.dtype(x) == .bfloat16) try r.own(x) else null;
+        return .{ try r.own(try g.astype(x, .float32)), narrow };
+    }
+
     /// The matrix or matrices `stem`: affine codes with their scales and biases, or floats, which the release calls `plain`.
     pub fn matrices(r: *const Reader, comptime stem: []const u8, comptime plain: []const u8, args: anytype) !Matrix {
         var buf: [160]u8 = undefined;

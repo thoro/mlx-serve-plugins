@@ -164,7 +164,7 @@ fn some(g: *l.Graph, w: *const experts.Weights, h: []const f32, ids: []const u32
     const x = try tk.bf16Array(g, h[from * hidden ..][0 .. n_rows * hidden], &.{ r, hidden });
     const picked = try g.fromSlice(u32, ids[from * topk ..][0 .. n_rows * topk], &.{ r, topk });
     const by = try g.fromSlice(f32, wts[from * topk ..][0 .. n_rows * topk], &.{ r, topk });
-    return tk.words(g, (try experts.half(g, w, x, picked, by, apart)) orelse return error.Declined);
+    return tk.words(g, (try experts.half(g, w, x, .{ .ids = picked, .weights = by }, apart)) orelse return error.Declined);
 }
 
 /// `m` times the rows of `x` in calls of no more than the kit's kernel takes.
@@ -185,7 +185,7 @@ fn inCalls(g: *l.Graph, w: *const experts.Weights, h: []const f32, ids: []const 
     const x = try tk.bf16Array(g, h, &.{ r, hidden });
     const picked = try g.fromSlice(u32, ids, &.{ r, topk });
     const by = try g.fromSlice(f32, wts, &.{ r, topk });
-    const sum = (try experts.joined(g, w, try parted(g, w.latent, x), try parted(g, w.shared, x), picked, by, false)) orelse return error.Declined;
+    const sum = (try experts.joined(g, w, try parted(g, w.latent, x), try parted(g, w.shared, x), .{ .ids = picked, .weights = by }, false)) orelse return error.Declined;
     return tk.words(g, try parted(g, w.close, sum));
 }
 
@@ -322,7 +322,7 @@ test "hy41_tp gpu experts: the vector kernels give the words of the passes on wh
                 const low = try tk.bf16Array(&g, x, &.{ r, k });
                 const ids = try g.fromSlice(u32, try picks(&host, rows, bank), &.{ r, topk });
                 const want = try tk.words(&g, try experts.passes(&g, &experts.expert_kernel, &w, low, ids, try experts.plan(&g, ids, r, bank)));
-                const got = try tk.words(&g, (try experts.vectors(&g, &w, low, ids)) orelse return error.Declined);
+                const got = try tk.words(&g, (try experts.vectors(&g, &w, low, ids, null)) orelse return error.Declined);
                 if (on_whole) {
                     try t.expectEqualSlices(u16, want, got);
                     continue;
@@ -333,7 +333,7 @@ test "hy41_tp gpu experts: the vector kernels give the words of the passes on wh
             }
             w.limit = limit + 0.5;
             const one = try g.zeros(&.{ 1, k }, .bfloat16);
-            try t.expectEqual(null, try experts.vectors(&g, &w, one, try g.zeros(&.{ 1, topk }, .uint32)));
+            try t.expectEqual(null, try experts.vectors(&g, &w, one, try g.zeros(&.{ 1, topk }, .uint32), null));
         }
     }
 }
@@ -542,4 +542,69 @@ test "hy41_tp gpu experts: the router's picks are the best of 512 with the bias,
             for (mine, weights[i * topk ..][0..topk]) |e, w| try t.expectApproxEqRel(3.998 * score[e] / sum, w, 2e-6);
         }
     }
+}
+
+fn evaluated(comptime T: type, x: l.Array) ![]const T {
+    try kit.mlx.check(kit.mlx.mlx_array_eval(x));
+    const data = if (T == u32) kit.mlx.mlx_array_data_uint32(x) else kit.mlx.mlx_array_data_float32(x);
+    return data.?[0..kit.mlx.mlx_array_size(x)];
+}
+
+/// The words of a router's picks: ids, doubled ids, weights.
+fn routeWords(g: *l.Graph, to: experts.Route) ![3 * topk]u32 {
+    var out: [3 * topk]u32 = undefined;
+    @memcpy(out[0..topk], try evaluated(u32, to.ids));
+    @memcpy(out[topk..][0..topk], try evaluated(u32, to.twice orelse try g.add(to.ids, to.ids)));
+    for (out[2 * topk ..], try evaluated(f32, to.weights)) |*o, v| o.* = @bitCast(v);
+    return out;
+}
+
+test "hy41_tp gpu experts: a row alone is routed in one launch with the words of the three that more rows take" {
+    try tk.needNax();
+    var host = tk.Host.init(44);
+    defer host.deinit();
+    const random = host.prng.random();
+    var moved: usize = 0;
+    for (0..24) |round| {
+        var g = l.Graph.init(t.allocator, tk.stream());
+        defer g.deinit();
+        const w = try host.normal(512 * hidden, 0.02);
+        const x = try host.normal(hidden, 1);
+        const bias = try host.alloc(f32, 512);
+        for (bias) |*b| b.* = 0.05 * random.floatNorm(f32);
+        // Near ties: rows of the router twice, equal or with one number a last place apart, under one bias. A third of the rounds has none, a third
+        // so many that the last pick lies among them.
+        const pairs: usize = switch (round % 3) {
+            0 => 0,
+            1 => 64,
+            else => 256,
+        };
+        for (0..pairs) |p| {
+            const a = 2 * p;
+            const twin = w[(a + 1) * hidden ..][0..hidden];
+            @memcpy(twin, w[a * hidden ..][0..hidden]);
+            bias[a + 1] = bias[a];
+            if (p % 2 == 1) {
+                const j = random.uintLessThan(usize, hidden);
+                twin[j] = tk.fromBf16(kit.testing.kernel_contract.spec.toBf16(twin[j]) ^ 1);
+            }
+        }
+        const router = try tk.bf16Array(&g, w, &.{ 512, hidden });
+        const wide = try g.astype(router, .float32);
+        const row = try tk.bf16Array(&g, x, &.{ 1, hidden });
+        const by = try g.fromSlice(f32, bias, &.{512});
+        const logits = try ff.affinities(&g, wide, try g.astype(row, .float32));
+        const apart = try routeWords(&g, (try experts.route(&g, logits, by, 3.998)) orelse return error.Declined);
+        const joined = (try experts.routeRow(&g, router, row, by, 3.998)) orelse return error.Declined;
+        errdefer std.debug.print("round {d}\n", .{round});
+        try t.expectEqualSlices(u32, &apart, &try routeWords(&g, joined));
+        try t.expect(joined.twice != null);
+        // The fault: the lanes are added in another order.
+        const held = experts.row_route_kernel;
+        experts.row_route_kernel = try host.faulty(&held, "ushort(16 >> n)", "ushort(1 << n)");
+        defer experts.row_route_kernel = held;
+        const other = try routeWords(&g, (try experts.routeRow(&g, router, row, by, 3.998)) orelse return error.Declined);
+        moved += @intFromBool(!std.mem.eql(u32, &apart, &other));
+    }
+    try t.expect(moved > 0);
 }

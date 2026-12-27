@@ -38,6 +38,8 @@ pub fn gated(g: *Graph, both: A) !A {
 /// `gate_up`: each expert's gate rows, then its up rows.
 pub const Experts = struct {
     router: A,
+    /// The same in BF16, where the pack has it so, for a row alone: half the bytes. More rows go through MLX's F32 products.
+    narrow: ?A,
     bias: A,
     latent: Matrix,
     gate_up: Matrix,
@@ -56,8 +58,10 @@ pub const Experts = struct {
         const inner: c_int = @intCast(r.cfg.moe_intermediate_size / r.tp.world_size);
         const gate_up = try (try r.matrices(at ++ "experts.gate_up_proj", at ++ "experts.gate_up_proj", .{i})).as(r.g, &.{ n, 2, inner });
         const down = try (try r.matrices(at ++ "experts.down_proj", at ++ "experts.down_proj", .{i})).as(r.g, &.{ n, k });
+        const router, const narrow = try r.both(at ++ "gate.weight", .{i});
         return .{
-            .router = try r.get(at ++ "gate.weight", .{i}),
+            .router = router,
+            .narrow = narrow,
             .bias = try r.get(at ++ "gate.e_score_correction_bias", .{i}),
             .latent = try r.matrix(at ++ "routed_expert_down_proj", .{i}),
             .gate_up = gate_up,
@@ -68,9 +72,14 @@ pub const Experts = struct {
         };
     }
 
-    /// What it multiplies by before the experts are known.
-    pub fn next(m: *const Experts) [3]A {
-        return .{ m.router, m.latent.w, m.shared.w };
+    /// The router's numbers that `rows` rows read.
+    fn routerOf(m: *const Experts, rows: usize) A {
+        return if (rows == 1) m.narrow orelse m.router else m.router;
+    }
+
+    /// What it multiplies `rows` rows by before the experts are known.
+    pub fn next(m: *const Experts, rows: usize) [3]A {
+        return .{ m.routerOf(rows), m.latent.w, m.shared.w };
     }
 };
 
@@ -78,7 +87,7 @@ pub const Experts = struct {
 pub fn experts(g: *Graph, cfg: *const Config, m: *const Experts, x: A, apart: bool) !A {
     const to = try route(g, cfg, m, x);
     const w: fast.experts.Weights = .{ .latent = m.latent.codes(), .shared = m.shared.codes(), .close = m.close.codes(), .gate_up = m.gate_up.codes(), .down = m.down.codes(), .bits = m.gate_up.bits, .limit = cfg.swiglu_limit, .blocks = m.blocks };
-    if (try fast.experts.half(g, &w, x, to.ids, to.weights, apart)) |y| return y;
+    if (try fast.experts.half(g, &w, x, to, apart)) |y| return y;
     declined.note(.experts, fast.experts.refusal(g.s, &w, x, to.ids, to.weights));
     const rows = shape(x)[0];
     const low = try m.latent.times(g, x);
@@ -103,8 +112,9 @@ pub fn affinities(g: *Graph, router: A, x: A) !A {
 
 /// Each row's experts and their weights in F32, `[rows, picks]`. The bias takes part in the choice only.
 pub fn route(g: *Graph, cfg: *const Config, m: *const Experts, x: A) !fast.experts.Route {
-    const logits = try affinities(g, m.router, try g.astype(x, .float32));
     const k: c_int = @intCast(cfg.num_experts_per_tok);
+    if (k == fast.experts.topk) if (try fast.experts.routeRow(g, m.routerOf(@intCast(shape(x)[0])), x, m.bias, cfg.routed_scaling_factor)) |to| return to;
+    const logits = try affinities(g, m.router, try g.astype(x, .float32));
     if (k == fast.experts.topk) {
         if (try fast.experts.route(g, logits, m.bias, cfg.routed_scaling_factor)) |to| return to;
         declined.note(.route, fast.experts.routeRefusal(g.s, logits, m.bias));
