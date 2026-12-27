@@ -263,6 +263,7 @@ pub fn splits(c: *const Config, ranks: u32) bool {
 const testing = std.testing;
 const fixture = @import("fixture.zig");
 const config = @import("../config.zig");
+const plugin = @import("../plugin.zig");
 const Graph = kit.mlx_ops.Graph;
 
 /// An expert bank as `[E, n, k]`, whichever way this machine's prompts want it laid out.
@@ -392,11 +393,17 @@ test "glm53_tp: a pack cut for one rank is billed at its own size" {
     const dir = path[0..try td.dir.realPath(testing.io, &path)];
     var c: Config = .{};
     c.num_hidden_layers = 1;
+    const p: kit.abi.plugin.Parsed = .{ .private = &c };
+    const hook = plugin.table.dist.?.rankBytes().?;
     for ([_][]const u8{ whole, part }) |header| {
         const bytes = try std.mem.concat(testing.allocator, u8, &.{ &std.mem.toBytes(@as(u64, header.len)), header });
         defer testing.allocator.free(bytes);
         try td.dir.writeFile(testing.io, .{ .sub_path = "model.safetensors", .data = bytes });
         try testing.expectEqual(8, try residentBytes(testing.io, testing.allocator, dir, &c, 2));
+        var billed: u64 = 0;
+        const v = if (comptime @TypeOf(hook) == *const @TypeOf(plugin.rankBytes)) hook(&p, .of(dir), .of("{}"), 1, 2, &billed) else hook(&p, .of(dir), 1, 2, &billed);
+        try testing.expect(v.isOk());
+        try testing.expectEqual(8, billed);
     }
 }
 

@@ -27,7 +27,7 @@ const fixture = @import("src/fixture.zig");
 pub const config = @import("config.zig");
 
 /// Shown at install and in Settings.
-pub const version = "0.3.1";
+pub const version = "0.4.0";
 
 pub const plugin = kit.sdk.Plugin{
     .name = "glm53_tp",
@@ -41,7 +41,7 @@ pub const table = abi.ModelTable{
     .parse = &config.parse,
     .free_parsed = &config.freeParsed,
     .bill = &bill,
-    .passes = &.{ .widest = &widestPass, .chunk = &passRows, .keeps_pool = true },
+    .passes = &passes,
     .load = &load,
     .unload = &unload,
     .forward = &forward,
@@ -56,7 +56,14 @@ pub const table = abi.ModelTable{
         .finish_group = &draftFinishGroup,
         .group_width = &draftGroupWidth,
     } },
-    .dist = &.{ .plan = &distPlan, .serve = &distServe, .supports_tensor = &supportsTensor, .supports_pipeline = &noPipeline, .rank_bytes = &rankBytes },
+    .dist = &.{ .plan = &distPlan, .serve = &distServe, .supports_tensor = &supportsTensor, .supports_pipeline = &noPipeline, .rank_bytes = rank_hook },
+};
+
+const passes: abi.PassHooks = blk: {
+    var h: abi.PassHooks = .{ .widest = &widestPass, .chunk = &passRows };
+    // mlx-serve main has no such field: there the server empties its buffer pool between two passes.
+    if (@hasField(abi.PassHooks, "keeps_pool")) h.keeps_pool = true;
+    break :blk h;
 };
 
 const Verdict = abi.Verdict;
@@ -355,11 +362,25 @@ fn keepNone(_: *const abi.Parsed, _: abi.Str) callconv(.c) bool {
     return false;
 }
 
+const RankHook = @typeInfo(@FieldType(abi.DistHooks, "rank_bytes")).optional.child;
+
+/// In the order this kit's server calls it: mlx-serve's own, or the one without settings of the fork's releases up to `mac-20261226`.
+/// The server cannot tell them apart when it loads the library, so a kit with any other order must not compile.
+const rank_hook: RankHook = switch (RankHook) {
+    *const @TypeOf(rankBytes) => &rankBytes,
+    *const @TypeOf(rankBytesWithoutSettings) => &rankBytesWithoutSettings,
+    else => @compileError("glm53_tp: this kit's DistHooks.rank_bytes takes its arguments in an order the plugin does not know"),
+};
+
 /// What a rank holds of the pack, whole or cut for it already; both ranks hold the same.
-fn rankBytes(p: *const abi.Parsed, model_dir: abi.Str, _: u32, size: u32, out: *u64) callconv(.c) Verdict {
+pub fn rankBytes(p: *const abi.Parsed, model_dir: abi.Str, _: abi.Str, _: u32, size: u32, out: *u64) callconv(.c) Verdict {
     const io = std.Io.Threaded.global_single_threaded.io();
     out.* = pack.residentBytes(io, gpa, model_dir.slice(), config.of(p), size) catch |e| return Verdict.named(.failed, @errorName(e));
     return .ok;
+}
+
+fn rankBytesWithoutSettings(p: *const abi.Parsed, model_dir: abi.Str, rank: u32, size: u32, out: *u64) callconv(.c) Verdict {
+    return rankBytes(p, model_dir, .of("{}"), rank, size, out);
 }
 
 fn distPlan(_: *const abi.Parsed, _: u32, _: [*]abi.LayerSpan, _: u32) callconv(.c) u32 {
@@ -440,7 +461,7 @@ test "glm53_tp: a prompt pass fills one launch, or takes the launch flag's rows,
     try testing.expect(config.parse(&mem.packDir(), .of(fixture.config_json), .{}, null, true, &p).isOk());
     defer config.freeParsed(&p);
     const hooks = table.passHooks().?;
-    try testing.expect(hooks.keepsPool());
+    if (@hasField(abi.PassHooks, "keeps_pool")) try testing.expect(hooks.keepsPool());
     var b: abi.Bill = .{};
     table.bill(&p, &.{}, &b);
     const room = b.prefill_bytes.?(&p, 65536, 8192, 0, 0);
