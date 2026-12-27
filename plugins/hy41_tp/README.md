@@ -7,6 +7,7 @@ two Macs (`--dist tensor`). Text only. The release's own drafter, DFly2.1, is on
 
 | This plugin | Server |
 |---|---|
+| `hy41_tp` 0.3.3, in [`pair-20261228`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261228) | [`mac-20261228`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261228), commit `303236f18` |
 | `hy41_tp` 0.3.0, in [`pair-20261227`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261227) | [`mac-20261227`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261227), commit `3f07e3416` |
 | `hy41_tp` 0.2.0, in [`pair-20261226`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261226) | [`mac-20261226`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261226), commit `59d543af5` |
 | `hy41_tp-0.1.0` | [`mac-20261225`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261225), commit `d264eceb8` |
@@ -19,11 +20,9 @@ two Macs (`--dist tensor`). Text only. The release's own drafter, DFly2.1, is on
 - Two Macs joined over Thunderbolt 5 with RDMA, which needs macOS 26.2 or later. It ran on two M5 Ultra with 256 GB each. No other Mac was tried.
 - Memory: a rank holds 80 GB of weights. Where every expert is stored with 4 bits it holds the experts a second time, laid out for the matrix unit:
   41.8 GB more, 121.7 GB together. It does so only where two contexts of 1,048,576 tokens and 20 GB of kept prompts still fit; the load says which in one line.
-- Peak with the second copy (0.3.0), context 1,048,576: two conversations of 998,368 tokens each, answered at the same time, took 190.6 GB on the first Mac
-  and 173.6 GB on the second. The least free memory was 26 % and 22 %, nothing was swapped out and no request was refused.
-  That run used the server of `mac-20261226`, which keeps up to 8 GB of freed buffers; `mac-20261227` keeps up to 16 GB.
-<!-- memory -->
-<!-- /memory -->
+- Peak with the second copy, context 1,048,576, on the server of `mac-20261228`: two conversations of 998,368 tokens each, answered at the same time, took
+  156.7 GB on the first Mac and 156.6 GB on the second. The least free memory was 34 % and 28 %, nothing was swapped out and no request was refused.
+  With 0.3.0 on the server of `mac-20261226` the same took 190.6 GB and 173.6 GB.
 - Peak without it (builds before 0.3.0): 87 GB with a prompt of 131,000 tokens, 129.5 GB with one of 1,040,000 tokens. Three hours of serving with a context
   of 1,048,576, 32 requests at once and a prompt cache of 32 GB peaked at 126.8 GB.
 - Disk: the release is 441 GB, both packs together are 162 GB. Each Mac needs only its own pack, 81 GB.
@@ -52,7 +51,7 @@ Do not edit `config.json`: the server pairs only Macs whose copies are the same.
 
 ## Install and start
 
-On both Macs, with the server of `mac-20261227`:
+On both Macs, with the server of `mac-20261228`:
 
 ```sh
 ./mlx-serve plugin install libhy41_tp.dylib
@@ -95,13 +94,28 @@ Both logs say `hy41_tp: kernels on; drafter on`. `--no-mtp` on the first Mac tur
 <!-- numbers-hy41 -->
 <!-- /numbers-hy41 -->
 
-## Changes since 0.3.0
+<!-- long-hy41 -->
+<!-- /long-hy41 -->
+
+Prompts of 256K and 512K tokens were last measured for [`pair-20261227`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261227).
+
+## Changes from 0.3.0 to 0.3.3
+
+For the server [`mac-20261228`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261228). Use it only with that server.
 
 - A draft round of many requests reads up to 384 tokens, 192 before.
 - The search for the older tokens that a long conversation attends to takes less time.
 - Pieces of 193 to 384 tokens, of a prompt too, go through the experts' kernels for small steps, so replies can differ from those of 0.3.0.
-- A prompt's last token is read in the pass before it and no longer alone, if the server can still keep the prompt then (a pair needs a server whose
-  host folds for models with sliding layers). A prompt sent again starts from the kept one and reads that token alone, so its reply can differ.
+- A prompt's last token is read in the pass before it and no longer alone, and the server no longer copies a kept conversation for the next turn. Both are
+  always on. Milliseconds to the first token of a new message, drafts off, the middle of 5 sends, one load each.
+  Before is a build without both, on the server `mac-20261227`, 26 December; now is 0.3.3 on `mac-20261228`, 27 December:
+
+  | New tokens | nothing kept, before | now | 8K kept, before | now | 131K kept, before | now |
+  |---|---|---|---|---|---|---|
+  | about 500 | 174 | 154 | 189 | 164 | 263 | 194 |
+  | about 1,000 | 265 | 242 | 289 | 254 | 366 | 286 |
+
+- A pack is claimed by its marker file `mlx-serve-hy41_tp.json`. A pack made before 0.3.2 needs an empty `{}` under that name in its folder on both Macs.
 
 ## Changes from 0.2.0 to 0.3.0
 
@@ -172,6 +186,10 @@ the first token to the last:
 - **Text only.** A request with an image is refused with a 400.
 - **Two ranks only.** The converter makes packs for two, and no other number was run.
 - A greedy reply with drafts can differ from one without: where two tokens score almost the same, rounding decides.
+- **The same prompt sent twice can be answered in other words.** The first time its last token is read together with the tokens before it. The second time
+  the prompt is kept already and that token is read alone, which rounds differently.
+  In a test 1 of 3 prompts got the same reply again, 3 of 3 before this change.
+- With drafts, two loads of the same build can also choose other words. Without drafts one test reply had the same words in both loads.
 - The packs are rounded (table below), so replies are not those of the original weights word for word.
 
 ## Licence
