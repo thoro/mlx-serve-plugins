@@ -353,7 +353,9 @@ test "hy41_tp: a rank is billed what its load holds, every number once, from the
             var path: [std.fs.max_path_bytes]u8 = undefined;
             const dir = path[0..try b.tmp.dir.realPath(testing.io, &path)];
             var billed: u64 = 0;
-            try testing.expect(table.dist.?.rankBytes().?(&b.t.parsed, .of(dir), @intCast(rank), 2, &billed).isOk());
+            const hook = table.dist.?.rankBytes().?;
+            const v = if (comptime @TypeOf(hook) == *const @TypeOf(plugin.rankBytes)) hook(&b.t.parsed, .of(dir), .of("{}"), @intCast(rank), 2, &billed) else hook(&b.t.parsed, .of(dir), @intCast(rank), 2, &billed);
+            try testing.expect(v.isOk());
             const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
             // The pack has no rotary frequencies, no head sizes, starts and multipliers of the Engram hashes, and no pad entry behind the map.
             const c = config.of(&b.t.parsed);

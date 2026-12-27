@@ -1,7 +1,7 @@
 """finish.py SOURCE RANK_FOLDER: completes one rank pack whose shards are all there (standard library only, runs on any machine).
 
 Checks every shard against its .sha256 and against the source's index (SOURCE needs only its small files, not the weights), then writes
-model.safetensors.index.json, config.json, NOTICE and SHA256SUMS and copies the tokenizer files and the licence. Runs after the shards have been sent, on the machine that has them with their .sha256."""
+model.safetensors.index.json, config.json, mlx-serve-hy41_tp.json (the file by which the plugin claims the pack), NOTICE and SHA256SUMS and copies the tokenizer files and the licence. Runs after the shards have been sent, on the machine that has them with their .sha256."""
 import hashlib, json, os, shutil, sys
 
 src, out = sys.argv[1:3]; index = json.load(open(f'{src}/model.safetensors.index.json'))['weight_map']; where, total, sums, seen = {}, 0, [], {}
@@ -21,6 +21,7 @@ def write(name, text):
     with open(f'{out}/{name}', 'w') as f: f.write(text)
     sums.append(f'{hashlib.sha256(text.encode()).hexdigest()}  {name}\n')
 write('config.json', json.dumps(config, indent=2) + '\n')
+write('mlx-serve-hy41_tp.json', '{}\n')
 write('model.safetensors.index.json', json.dumps({'metadata': {'total_size': total}, 'weight_map': dict(sorted(where.items()))}, indent=1) + '\n')
 write('NOTICE', f'''This is a modified copy of the weights of tencent/Hy4.1-flash, under the licence in the file LICENSE.
 Changes: projections quantized to 8 bits, routed experts to {bits} bits and the draft layers to {drafter} bits, their kv_b_proj to 8 (affine, groups of 64; scales and biases as mx.quantize makes them, but each code

@@ -1,4 +1,5 @@
-//! hy41_tp's claim and parse (MLX-free): the text model of a Hy4.1-flash pack.
+//! hy41_tp's claim and parse (MLX-free): the text model of a Hy4.1-flash pack that carries the file `mlx-serve-hy41_tp.json`. It claims by that
+//! marker only, which outranks a match of the `model_type`, so every other `hy_v4_flash` pack stays with the hy4f plugin.
 
 const std = @import("std");
 const kit = @import("mlx_serve");
@@ -9,7 +10,13 @@ const Drafter = @import("src/drafter.zig").Facts;
 const gpa = std.heap.c_allocator;
 
 pub const model_types = [_][]const u8{"hy_v4_flash"};
-pub const claims = kit.sdk.claimsByType(&model_types);
+/// The file `tools/finish.py` puts into the packs it completes.
+pub const marker = "mlx-serve-hy41_tp.json";
+
+/// A marked pack is this plugin's whatever its weights: `parse` then refuses by name what it cannot read.
+pub fn claims(t: abi.Str, _: abi.Str, dir: *const abi.PackDir) callconv(.c) abi.Claim {
+    return if (std.mem.eql(u8, t.slice(), model_types[0]) and dir.has(marker)) .by_marker else .no;
+}
 
 const Rope = struct { rope_theta: f32, rope_type: enum { default } };
 
@@ -546,6 +553,15 @@ test "hy41_tp: a rank's part of the experts' joined matrix is half of its gate a
     try testing.expectEqual(Part{ .outer = 16, .len = 128, .inner = 64, .from = 64, .to = 128, .shape = .{ 8, 128, 64 } }, gate_up);
     const table = (try partOf(of(&p), "model.layers.1.engram_layer.multi_head_embedding.embedding.weight", &.{ 928, 16 }, 1)).?;
     try testing.expectEqual([2]u64{ 101 + 103 + 107 + 109, 928 }, .{ table.from, table.to });
+}
+
+test "hy41_tp: claims a Hy4.1-flash pack by its marker only" {
+    const cfg: kit.sdk.fixture.File = .{ .name = "config.json", .bytes = fixture.config_json };
+    const marked: kit.sdk.fixture.MemDir = .{ .files = &.{ cfg, .{ .name = marker, .bytes = "{}" } } };
+    const plain: kit.sdk.fixture.MemDir = .{ .files = &.{cfg} };
+    try testing.expectEqual(abi.Claim.by_marker, claims(.of(model_types[0]), .of(fixture.config_json), &marked.packDir()));
+    try testing.expectEqual(abi.Claim.no, claims(.of(model_types[0]), .of(fixture.config_json), &plain.packDir()));
+    try testing.expectEqual(abi.Claim.no, claims(.of("hunyuan_v1_dense"), .of(fixture.config_json), &marked.packDir()));
 }
 
 test "hy41_tp: another weight layout, a missing key, an unknown word and a shape not served are refused by name" {

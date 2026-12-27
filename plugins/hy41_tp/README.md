@@ -46,7 +46,9 @@ python3 tools/finish.py Hy4.1-flash packs/rank1
 - Our packs were cut on Linux, with 2 jobs in 8 GB of memory. Nobody has run the two scripts on macOS yet.
 
 Copy `packs/rank0` to the first Mac and `packs/rank1` to the second, under **the same folder name**, here `~/models/Hy4.1-flash-tp2`.
-`shasum -a 256 -c SHA256SUMS` in that folder checks the copy. Do not edit `config.json`: the server pairs only Macs whose copies are the same.
+`shasum -a 256 -c SHA256SUMS` in that folder checks the copy. The plugin claims a pack only by the file
+`mlx-serve-hy41_tp.json`, which `finish.py` writes. A pack made before 0.3.2 lacks it: put one with `{}` in it beside `config.json` on both Macs.
+Do not edit `config.json`: the server pairs only Macs whose copies are the same.
 
 ## Install and start
 

@@ -16,7 +16,7 @@ const decode_rows = fast.experts.decode_rows;
 pub const config = @import("config.zig");
 
 /// Shown at install and in Settings.
-pub const version = "0.3.1";
+pub const version = "0.3.3";
 
 pub const plugin = kit.sdk.Plugin{
     .name = "hy41_tp",
@@ -26,7 +26,7 @@ pub const plugin = kit.sdk.Plugin{
 
 pub const table = abi.ModelTable{
     .name = .of(plugin.name),
-    .claims = config.claims,
+    .claims = &config.claims,
     .parse = &config.parse,
     .free_parsed = &config.freeParsed,
     .bill = &bill.bill,
@@ -38,12 +38,12 @@ pub const table = abi.ModelTable{
     .spec = &.{ .native_drafter = &rounds.Hooks(roundsOf).table },
     .cache = &.{ .layout = &config.layout },
     .weights = &.{ .keep_key = &keepNone },
-    .dist = &.{ .plan = &noPlan, .serve = &noStage, .supports_tensor = &supportsTensor, .supports_pipeline = &noPipeline, .rank_bytes = &rankBytes },
+    .dist = &.{ .plan = &noPlan, .serve = &noStage, .supports_tensor = &supportsTensor, .supports_pipeline = &noPipeline, .rank_bytes = rank_hook },
 };
 
 const passes: abi.PassHooks = blk: {
     var h: abi.PassHooks = .{ .widest = &bill.widestPass, .chunk = &bill.passRows };
-    // The kit's main has no such field yet: there the server empties its buffer pool between two passes.
+    // mlx-serve main has no such field: there the server empties its buffer pool between two passes.
     if (@hasField(abi.PassHooks, "keeps_pool")) h.keeps_pool = true;
     break :blk h;
 };
@@ -103,9 +103,23 @@ fn supportsTensor(p: *const abi.Parsed, hosts: u32) callconv(.c) bool {
     return hosts == 2 and config.splits(config.of(p));
 }
 
-fn rankBytes(p: *const abi.Parsed, model_dir: abi.Str, rank: u32, _: u32, out: *u64) callconv(.c) abi.Verdict {
+const RankHook = @typeInfo(@FieldType(abi.DistHooks, "rank_bytes")).optional.child;
+
+/// In the order this kit's server calls it: mlx-serve's own, or the one without settings of the releases of github.com/thoro/mlx-serve.
+/// The server cannot tell them apart when it loads the library, so a kit with any other order must not compile.
+const rank_hook: RankHook = switch (RankHook) {
+    *const @TypeOf(rankBytes) => &rankBytes,
+    *const @TypeOf(rankBytesWithoutSettings) => &rankBytesWithoutSettings,
+    else => @compileError("hy41_tp: this kit's DistHooks.rank_bytes takes its arguments in an order the plugin does not know"),
+};
+
+pub fn rankBytes(p: *const abi.Parsed, model_dir: abi.Str, _: abi.Str, rank: u32, _: u32, out: *u64) callconv(.c) abi.Verdict {
     out.* = bill.rankBytes(std.Io.Threaded.global_single_threaded.io(), gpa, model_dir.slice(), p, rank) catch |e| return .named(.failed, @errorName(e));
     return .ok;
+}
+
+fn rankBytesWithoutSettings(p: *const abi.Parsed, model_dir: abi.Str, rank: u32, size: u32, out: *u64) callconv(.c) abi.Verdict {
+    return rankBytes(p, model_dir, .of("{}"), rank, size, out);
 }
 
 fn noPipeline(_: *const abi.Parsed, _: u32) callconv(.c) bool {
