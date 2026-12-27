@@ -181,7 +181,7 @@ fn left(m: *const trunk.Model, li: usize) []const abi.StateSlot {
 pub fn rewind(m: *const trunk.Model, sl: Slots, counts: []const c_int, keep: []const c_int) !void {
     var all: c_int = 0;
     for (counts) |rows| all += rows;
-    // A slice holds the states after every row of the call until the next one: too many of a wide call.
+    // A slice of a kit launch's states holds those after every row until the next call: too many of a wide one.
     const copy = all > ranks.few_rows;
     var g = Graph.init(std.heap.c_allocator, m.s);
     defer g.deinit();
@@ -194,7 +194,19 @@ pub fn rewind(m: *const trunk.Model, sl: Slots, counts: []const c_int, keep: []c
             const window = try g.sliceAxis(sl.state(i, li, .conv_input), 1, end, end + mlx.getShape(sl.state(i, li, .conv))[1]);
             try sl.setState(i, li, .conv, window);
         }
-        if (lw.mixer == .kda and (copy or end < rows)) {
+        const filed = if (lw.mixer == .kda) sl.state(i, li, .state_seq) else Array{};
+        if (filed.ctx != null and mlx.getShape(filed).len == 1) {
+            const heads: c_int = @intCast(m.c.linear_num_value_heads);
+            const la = &lw.mixer.kda;
+            const state = if (end == rows) try kda_tail.lastState(&g, heads, filed) else try kda_tail.back(&g, &.{
+                .conv_w = la.conv_w,
+                .a2 = try g.transpose(la.a2.w, &.{ 1, 0 }),
+                .A_log = la.a_log_h,
+                .dt_bias = la.dt_f32,
+            }, heads, sl.state(i, li, .ssm), sl.state(i, li, .conv_input), filed, end, m.c.kda_gate_lower_bound);
+            try copies.append(std.heap.c_allocator, state);
+            try sl.setState(i, li, .ssm, state);
+        } else if (lw.mixer == .kda and (copy or end < rows)) {
             const now = mlx.getShape(sl.state(i, li, .ssm));
             var state = try g.reshape(try g.sliceAxis(sl.state(i, li, .state_seq), 0, end - 1, end), now);
             if (copy) {
