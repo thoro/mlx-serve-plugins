@@ -287,3 +287,27 @@ pub fn vocabulary(r: *const Rank, g: *Graph, part: Array) !Array {
     const parts = try collective(r, g, part, .gather);
     return g.reshape(try g.transpose(parts, &.{ 1, 0, 2 }), &.{ mlx.getShape(part)[1], -1 });
 }
+
+test "glm53_tp: a round's rows go in products of up to 64, more rows than a round has in one" {
+    const s = if (mlx.metalKernelsAvailable() and !mlx.virtualGpu()) mlx.gpuStream() else mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var g = Graph.init(std.testing.allocator, s);
+    defer g.deinit();
+    const Count = struct {
+        n: *usize,
+
+        pub fn run(c: @This(), x: Array) !Array {
+            c.n.* += 1;
+            var y = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_array_set(&y, x));
+            return y;
+        }
+    };
+    for ([_][2]usize{ .{ 1, 1 }, .{ 64, 1 }, .{ 65, 2 }, .{ budget.max_rows, 4 }, .{ budget.max_rows + 1, 1 }, .{ 9000, 1 } }) |c| {
+        var products: usize = 0;
+        const shape = [_]c_int{ 1, @intCast(c[0]), 2 };
+        const y = try g.adopt(try thin(s, try g.zeros(&shape, .bfloat16), Count{ .n = &products }));
+        try std.testing.expectEqualSlices(c_int, &shape, mlx.getShape(y));
+        try std.testing.expectEqual(c[1], products);
+    }
+}

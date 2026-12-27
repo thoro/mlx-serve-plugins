@@ -597,7 +597,7 @@ const Setup = struct {
         const dir = path[0..try td.dir.realPath(testing.io, &path)];
         const mem: kit.sdk.fixture.MemDir = .{ .files = files };
         const pd = mem.packDir();
-        t.s = mlx.gpuStream();
+        t.s = if (skipsHere()) mlx.mlx_default_cpu_stream_new() else mlx.gpuStream();
         errdefer _ = mlx.mlx_stream_free(t.s);
         t.parted = false;
         t.whole = try Rank.open(dir, &pd, alone(&t.parted), t.s);
@@ -678,6 +678,29 @@ test "glm53_tp: a call asked for its last row's logits alone gives the words tha
         };
         const all = try words(got[0]);
         try testing.expectEqualSlices(u16, all[all.len - fixture.vocab ..], try words(got[1]));
+    }
+}
+
+// Runs without a GPU too: the pack, both ranks' loads and the products behind the trunk need none.
+test "glm53_tp: every row of a round and of a longer prompt gets the logits of its own product" {
+    if (mlx.virtualGpu()) return error.SkipZigTest;
+    var t: Setup = undefined;
+    try t.open();
+    defer t.close();
+    const m: *const root.Model = @ptrCast(@alignCast(t.whole.trunk.model));
+    var g = kit.mlx_ops.Graph.init(testing.allocator, t.s);
+    defer g.deinit();
+    const key = try g.call(mlx.mlx_random_key, .{3});
+    for ([_]c_int{ 17, 64, 65, 256, 257, 700 }) |rows| {
+        const shape = [_]c_int{ 1, rows, fixture.hidden };
+        const h = try g.call(mlx.mlx_random_normal, .{ &shape, shape.len, .bfloat16, 0, 1, key });
+        const got = try g.astype(try g.adopt(try logitsOf(&m.rank, h, false)), .float32);
+        const want = try g.astype(try g.reshape(try g.adopt(try m.rank.trunk.lmHead(h)), &.{ rows, fixture.vocab }), .float32);
+        try testing.expectEqualSlices(c_int, mlx.getShape(want), mlx.getShape(got));
+        // Another order of adding moves the last bits, a row in another's place far more.
+        const most = try g.max(try g.reshape(try g.abs(try g.sub(got, want)), &.{-1}), 0, false);
+        try mlx.check(mlx.mlx_array_eval(most));
+        try testing.expect((mlx.mlx_array_data_float32(most) orelse return error.NoData)[0] < 0.05);
     }
 }
 
