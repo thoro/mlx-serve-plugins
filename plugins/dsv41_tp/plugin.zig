@@ -191,7 +191,7 @@ fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
     dist = d.*;
     const s: mlx.mlx_stream = .{ .ctx = ctx.stream.ctx };
     expert_vote.Setting.logUnusable();
-    const refused = agreeToLoad(d.rank, readiness(ctx, s, d.rank), drafting(ctx), out) catch |e| blk: {
+    const refused = agreeToLoad(readiness(ctx, s, d.rank), drafting(ctx), out) catch |e| blk: {
         std.log.err("dsv41_tp: the ranks' load check failed: {t}", .{e});
         out.* = Verdict.named(.failed, @errorName(e));
         break :blk null;
@@ -247,7 +247,7 @@ fn tablesReady(c: *const config.Config, dir: []const u8, rank: u32) Readiness {
 
 /// The words of a rank's load check: as many as a control message of the host's, so a worker that failed before its load
 /// (whose failure message is then what this gather receives) reads as a refusal here.
-const check_words = 9;
+const check_words = 8;
 const check_magic: i32 = 0x44533431;
 
 /// Whether this load drafts: the pack parsed with a drafter and this launch did not turn it off.
@@ -266,11 +266,11 @@ fn kernelWords() [2]i32 {
 
 /// Both ranks gather each other's readiness before either reads a weight, and refuse together by the first rank's name
 /// that is not ready: alone, one rank would load for minutes and then wait on a peer that refused. Returns that rank.
-fn agreeToLoad(rank: u32, mine: Readiness, drafts: bool, out: *Verdict) !?usize {
+fn agreeToLoad(mine: Readiness, drafts: bool, out: *Verdict) !?usize {
     const kernels = kernelWords();
     // A setting no build knows is gathered too: refused alone, it would leave the other rank waiting.
     const early: u8 = early_work.read() catch early_work.unknown;
-    const row = [check_words]i32{ check_magic, @bitCast(plan_word), @intFromBool(drafts), expert_vote.Setting.requested().word(), kernels[0], kernels[1], early, @intCast(rank), @backingInt(mine) };
+    const row = [check_words]i32{ check_magic, @bitCast(plan_word), @intFromBool(drafts), expert_vote.Setting.requested().word(), kernels[0], kernels[1], early, @backingInt(mine) };
     var all: [2 * check_words]i32 = undefined;
     try gatherWords(&row, &all);
     for ([_][]const i32{ all[0..check_words], all[check_words..] }, 0..) |peer, i| {
@@ -1197,33 +1197,35 @@ test "dsv41_tp: the host's weight load accepts a pack this plugin keeps nothing 
 test "dsv41_tp: one rank's refusal refuses the load on both, by name, before a weight is read" {
     var out: Verdict = .ok;
     dist = .{ .rank = 0, .world_size = 2, .all_sum = &noCollective, .all_gather = fakeGather(0) };
-    try testing.expectEqual(null, try agreeToLoad(0, .ok, false, &out));
+    try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
     try testing.expect(out.isOk());
     // This rank is ready, the other's tables are cut for another rank.
     dist.all_gather = fakeGather(@backingInt(Readiness.wrong_part));
-    try testing.expectEqual(1, try agreeToLoad(0, .ok, false, &out));
+    try testing.expectEqual(1, try agreeToLoad(.ok, false, &out));
     try testing.expectEqual(Verdict.Code.unsupported, out.code);
     try testing.expect(std.mem.indexOf(u8, out.why.slice(), "EngramCutPartMismatch") != null);
     // Both are ready, and only the other loads the drafter.
     out = .ok;
     dist.all_gather = fakeGatherAt(check_words - 3, 1);
-    try testing.expectEqual(null, try agreeToLoad(0, .ok, false, &out));
+    try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
     try testing.expectEqual(Verdict.Code.unsupported, out.code);
     try testing.expect(std.mem.indexOf(u8, out.why.slice(), "mtp setting") != null);
     out = .ok;
     dist.all_gather = fakeGatherAt(check_words - 7, 1);
-    try testing.expectEqual(null, try agreeToLoad(0, .ok, false, &out));
+    try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
     try testing.expectEqual(Verdict.Code.unsupported, out.code);
     try testing.expect(std.mem.indexOf(u8, out.why.slice(), "DSV41TP_START") != null);
+    // The host's control messages have eight words, and a rank that failed early answers with one of them.
+    try testing.expectEqual(8, check_words);
     out = .ok;
     dist.all_gather = fakeGatherAt(check_words - 4, 1);
-    try testing.expectEqual(null, try agreeToLoad(0, .ok, false, &out));
+    try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
     try testing.expectEqual(Verdict.Code.unsupported, out.code);
     try testing.expect(std.mem.indexOf(u8, out.why.slice(), "DSV41TP_EXPERT_VOTE") != null);
     // Here it is this rank that refuses; its row is the first of the two.
     out = .ok;
     dist.all_gather = fakeGather(0);
-    try testing.expectEqual(0, try agreeToLoad(1, .no_nax, false, &out));
+    try testing.expectEqual(0, try agreeToLoad(.no_nax, false, &out));
     try testing.expect(std.mem.indexOf(u8, out.why.slice(), "M5 or later") != null);
 }
 
@@ -1256,7 +1258,7 @@ test "dsv41_tp: two Macs that would pick different kernels refuse the load by na
         device.device_override = mine;
         dist = .{ .ctx = &theirs, .rank = 0, .world_size = 2, .all_sum = &noCollective, .all_gather = &gatherKernels };
         var out: Verdict = .ok;
-        try testing.expectEqual(null, try agreeToLoad(0, .ok, false, &out));
+        try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
         try testing.expectEqual(c.why.len == 0, out.isOk());
         try testing.expect(std.mem.indexOf(u8, out.why.slice(), c.why) != null);
     }
