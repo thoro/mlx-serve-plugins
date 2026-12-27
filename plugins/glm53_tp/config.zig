@@ -146,6 +146,10 @@ pub fn drafts(c: *const Config) bool {
     return c.nextn_layers > 0 and c.attnLayerCount() >= 4;
 }
 
+/// Whether the server's tensor groups keep a prompt whose end the last pass takes along. One that does not keeps no prompt
+/// at all of a model that asks for it, so there the end goes in a pass of its own.
+const folds_prompt_tail = @hasDecl(abi, "tensor_folds_prompt_tail");
+
 /// What a pair serves: text, without streamed experts, the live requests decoding together. Each rank's host keeps that rank's
 /// part of a prompt's state, KV rows and recurrent states alike, and restores it on both; each rank drafts with its own
 /// half of the draft layer.
@@ -159,7 +163,7 @@ fn facts(c: *const Config, p: *abi.Parsed) void {
         .prefix_cache = true,
         .prompt_last_row = true,
         // The rows behind the state the host keeps would read most experts a second time on their own.
-        .folds_prompt_tail = true,
+        .folds_prompt_tail = folds_prompt_tail,
         .tensor_drafts = drafts(c),
     };
     if (drafts(c)) p.spec = .{ .native_stages = 1, .native_block = 1 + max_drafts };
@@ -207,7 +211,7 @@ test "glm53_tp: the shell names glm5_next_tp, one slot at a time, with a prefix 
     try testing.expect(parseJson(fixture.config_json, &p).isOk());
     defer freeParsed(&p);
     try testing.expectEqualStrings(model_type, p.shell.model_type.slice());
-    try testing.expect(p.caps.batches_decode and p.caps.tensor_batched and p.caps.prefix_cache and p.caps.folds_prompt_tail and !p.caps.images and !p.caps.verify_truncates);
+    try testing.expect(p.caps.batches_decode and p.caps.tensor_batched and p.caps.prefix_cache and p.caps.folds_prompt_tail == folds_prompt_tail and !p.caps.images and !p.caps.verify_truncates);
     try testing.expectEqual(16, p.cache.ssm_state.entries);
     try testing.expect(p.caps.tensor_drafts and p.spec.native_block == 4);
     try testing.expectEqualSlices(u32, &.{1}, p.shell.eos[0..p.shell.eos_count]);
