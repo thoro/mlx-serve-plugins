@@ -747,6 +747,7 @@ test "hy41_tp: two ranks decode the same however the starts of their rounds are 
 }
 
 test "hy41_tp: plain steps begun behind the one before say the same, whatever comes in place of the next" {
+    if (!start.hooked) return error.SkipZigTest;
     defer start.set(null);
     var caches: [2]u64 = undefined;
     for ([_]u8{ 0, start.plain, start.plain | start.history | start.tables }) |parts| {
@@ -776,7 +777,32 @@ test "hy41_tp: plain steps begun behind the one before say the same, whatever co
     }
 }
 
+/// What one request's plain steps leave with the setting a load has by itself.
+fn asLoaded(b: *Bench) !void {
+    var r: Run = undefined;
+    try open(&r, b, 1, 40);
+    defer r.end();
+    for (0..6) |_| try testing.expect(try r.play(.{ .who = &.{0}, .cap = 0 }));
+    const want: start.Tally = if (start.hooked) .{ .steps = 6, .begun = 6, .taken = 5 } else .{};
+    try testing.expectEqualDeep(want, r.m.rounds.?.records.get(r.slots[0]).?.tally);
+    // Without the hook the ranks do not even ask each other.
+    try testing.expectEqual(if (start.hooked) true else null, r.m.rounds.?.alike);
+}
+
+test "hy41_tp: plain steps begin early by themselves on a server with the hook, and never on one without" {
+    // A setting of the machine that runs the tests does not count.
+    start.set(start.parse(null, start.hooked));
+    defer start.set(null);
+    var p: Pair = .{ .job = &asLoaded };
+    try p.open(.{ .drafts = true }, null);
+    defer p.close();
+    try p.both();
+    const asks = @hasField(abi.NativeDrafter, "plain_rounds") and hooks.plain_rounds != null;
+    try testing.expectEqual(start.hooked, asks);
+}
+
 test "hy41_tp: plain steps of one machine alone begin early too" {
+    if (!start.hooked) return error.SkipZigTest;
     defer start.set(null);
     start.set(start.plain);
     var b: Bench = undefined;
@@ -787,6 +813,7 @@ test "hy41_tp: plain steps of one machine alone begin early too" {
 }
 
 test "hy41_tp: of two ranks set unlike neither begins plain steps early" {
+    if (!start.hooked) return error.SkipZigTest;
     defer start.set(null);
     var p: Pair = .{ .job = &unlike };
     try p.open(.{ .drafts = true }, null);

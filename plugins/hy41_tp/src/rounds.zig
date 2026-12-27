@@ -230,6 +230,7 @@ pub const Rounds = struct {
     /// Whether both ranks begin plain steps early: asked once a load, at the first step that could. The host's rank calls for such steps, the
     /// other one may be set differently, and their link calls must stay in one order.
     fn agreed(r: *Rounds) !bool {
+        if (!start.hooked) return false;
         if (r.alike) |x| return x;
         const own = start.on(start.plain);
         var both = own;
@@ -240,7 +241,7 @@ pub const Rounds = struct {
             try ops.eval(all);
             const said = (mlx.mlx_array_data_int32(all) orelse return error.NoData)[0..mlx.mlx_array_size(all)];
             both = std.mem.indexOfScalar(i32, said, 0) == null;
-            if (own and !both) kit.log.warn("[hy41_tp] HY41TP_START=4 is not set on the other Mac: no plain step begins early\n", .{});
+            if (own and !both) kit.log.warn("[hy41_tp] HY41TP_START leaves out 4 on the other Mac: no plain step begins early\n", .{});
         }
         r.alike = both;
         return both;
@@ -682,7 +683,7 @@ pub fn Hooks(comptime of: fn (*anyopaque) ?*Rounds) type {
                 .step_group = &stepGroup,
             };
             // A server without the field runs its plain steps through `forward`.
-            if (@hasField(abi.NativeDrafter, "plain_rounds")) t.plain_rounds = &plainRounds;
+            if (start.hooked) t.plain_rounds = &plainRounds;
             break :blk t;
         };
 

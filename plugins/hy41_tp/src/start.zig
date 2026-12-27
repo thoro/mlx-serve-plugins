@@ -1,4 +1,4 @@
-//! `HY41TP_START`: what is handed to the GPU earlier at the start of a draft round or a plain step, a sum of the parts below, 0 unless set.
+//! `HY41TP_START`: what is handed to the GPU earlier at the start of a draft round or a plain step, a sum of the parts below, `plain` unless set.
 //! Each time the GPU's queue runs empty the next hand-over begins about 0.2 ms late, so a small one ahead of a big one costs a start.
 //!
 //! For `history` and `tables` the order of the link calls stays: the drafter's gathers, the tables' rows, then each layer's two sums. So the
@@ -24,18 +24,24 @@ pub const tables: u8 = 2;
 /// One request's plain step waits for the GPU once, and all of the next step up to layer 0 runs behind it, from the pick on the GPU.
 pub const plain: u8 = 4;
 
+/// Whether the server this library is built for asks the drafter for plain steps (`plain_rounds`). Without that they come as forwards, which
+/// begin nothing: `plain` is then off whatever is set, and the ranks do not ask each other about it.
+pub const hooked = @hasField(kit.abi.plugin.NativeDrafter, "plain_rounds");
+
 var setting: ?u8 = null;
 /// For tests: how often each part was used.
 pub var used: struct { history: usize = 0, tables: usize = 0 } = .{};
 
-/// The parts that `text` names; what is no sum of them is none.
-pub fn parse(text: ?[]const u8) u8 {
-    const v = std.fmt.parseInt(u8, text orelse return 0, 10) catch return 0;
-    return if (v & ~(history | tables | plain) != 0) 0 else v;
+/// The parts that `text` names, `plain` where there is none; what is no sum of them is none. `plain` only on a server with the hook.
+pub fn parse(text: ?[]const u8, with_hook: bool) u8 {
+    const all = history | tables | plain;
+    const v = if (text) |t| std.fmt.parseInt(u8, t, 10) catch 0 else plain;
+    if (v & ~all != 0) return 0;
+    return if (with_hook) v else v & ~plain;
 }
 
 pub fn on(part: u8) bool {
-    if (setting == null) setting = parse(if (std.c.getenv("HY41TP_START")) |v| std.mem.span(v) else null);
+    if (setting == null) setting = parse(if (std.c.getenv("HY41TP_START")) |v| std.mem.span(v) else null, hooked);
     return setting.? & part != 0;
 }
 
@@ -86,9 +92,16 @@ pub const Tally = struct {
     }
 };
 
-test "hy41_tp start: a sum of the parts, off unless set" {
-    try std.testing.expectEqual(0, parse(null));
-    try std.testing.expectEqual(history | tables, parse("3"));
-    try std.testing.expectEqual(plain, parse("4"));
-    for ([_][]const u8{ "", "8", "on", "-1" }) |x| try std.testing.expectEqual(0, parse(x));
+test "hy41_tp start: a sum of the parts, the plain step's unless set" {
+    try std.testing.expectEqual(plain, parse(null, true));
+    try std.testing.expectEqual(0, parse("0", true));
+    try std.testing.expectEqual(history | tables, parse("3", true));
+    try std.testing.expectEqual(plain, parse("4", true));
+    for ([_][]const u8{ "", "8", "on", "-1" }) |x| try std.testing.expectEqual(0, parse(x, true));
+}
+
+test "hy41_tp start: on a server without the hook no plain step begins early, whatever is set" {
+    try std.testing.expectEqual(0, parse(null, false));
+    try std.testing.expectEqual(0, parse("4", false));
+    try std.testing.expectEqual(history | tables, parse("7", false));
 }
