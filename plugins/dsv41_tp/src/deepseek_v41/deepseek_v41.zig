@@ -5783,7 +5783,9 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const 
     defer replay_in.deinit();
     if (tail != null or want == .encode) sp.ced = &ced_rows;
     if (tail != null) sp.replay = &replay_in;
-    try dspark.catchUp(m, gpa, &.{st});
+    // A plain step's row waits beside those of the steps before it (`State.late`), as a group's do.
+    const later = L == 1 and tail == null and want == .last and st.ds.len > 0;
+    if (!later) try dspark.catchUp(m, gpa, &.{st});
     // The drafter's main rows of the spans that run the decoder, where every target layer is (`cedSplit`).
     const targets: usize = if (st.ds.len > 0) m.dspark.?.targets.len else 0;
     const main = try gpa.alloc(A, targets * if (tail != null) n_tail else if (want == .encode) 0 else n_spans);
@@ -5827,7 +5829,8 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const 
         const rows = try gpa.alloc(A, sp.xs.len);
         defer gpa.free(rows);
         for (rows, 0..) |*x, k| x.* = try sc.concat(main[k * targets ..][0..targets], -1);
-        try dspark.commitMain(&sc, m, st, try sc.concat(rows, 0), sp.p0);
+        const all = try sc.concat(rows, 0);
+        if (later) try st.keepLate(all, 0, c.sliding_window) else try dspark.commitMain(&sc, m, st, all, sp.p0);
     }
     // The final collapse uses the last layer's FFN mix.
     var h: A = undefined;
@@ -5846,7 +5849,8 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const 
     defer ev.deinit(gpa);
     try ev.append(gpa, logits);
     for (st.layers) |*ls| try appendLayerState(gpa, &ev, ls);
-    for (st.ds) |ring| try ev.append(gpa, ring.buf);
+    // Unevaluated, the row would hold every copy of the stream it averages.
+    if (later) try ev.append(gpa, st.late.getLast().main) else for (st.ds) |ring| try ev.append(gpa, ring.buf);
     try asyncEvalAll(ev.items);
     return sc.out(logits);
 }

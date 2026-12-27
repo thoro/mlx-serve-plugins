@@ -951,6 +951,8 @@ fn run(m: *Model, slot: u32, ids: []const u32, pos: usize, want: abi.Logits, who
             at = end;
             if (progress) |p| @atomicStore(u64, p, at, .monotonic);
         }
+        // A body of one token runs as a plain step does. What is saved of the prompt has its windows written.
+        try dspark.catchUp(mdl, gpa, &.{st});
         try st.prefix.finish(m, m.s, st);
     } else if (pending.len != 0) st.prefix.deinit() else if (ids.len == 1) try shadowStep(m, slot, st, ids[0]);
     const logits = try (if (want == .all_rows) dsv41.extendAll(mdl, gpa, st, ids, left) else dsv41.extendLast(mdl, gpa, st, ids[at..], left));
@@ -1319,6 +1321,7 @@ test "dsv41_tp drafts: the same on the fused decode kernels, in the release's we
 test "dsv41_tp drafts: requests draft after plain batched steps as if their windows had been kept" {
     try draft_test.pauses(Driven, fixture.v41DsparkFiles);
     try draft_test.pauses(Driven, fixture.v41ReleaseDsparkFiles);
+    try draft_test.aloneLater(Driven, fixture.v41ReleaseDsparkFiles);
 }
 
 test "dsv41_tp drafts: both ranks of a pair with Engram tables run the same rounds, whatever drafts they refuse" {

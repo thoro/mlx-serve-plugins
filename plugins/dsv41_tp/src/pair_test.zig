@@ -1136,22 +1136,21 @@ pub fn groups(comptime P: type, comptime pack: anytype) !void {
 /// the final row, both for the first prompt and after extending its saved boundary.
 fn checkPrefixes(comptime P: type, pair: *Pair(P)) !void {
     const Program = struct {
-        logits: [2][4]A = @splat(@splat(.{ .ctx = null })),
-        states: [2][4]u64 = undefined,
+        logits: [2][6]A = @splat(@splat(.{ .ctx = null })),
+        states: [2][6]u64 = undefined,
 
         fn run(p: *@This(), rank: usize, m: *P.Model) !void {
             const h = P.table.cache.aux.?;
             var tokens: [29]u32 = undefined;
             for (&tokens, 0..) |*id, i| id.* = @intCast((3 * i + 1) % 8);
-            var first: abi.Handle = null;
-            defer h.free(m, first);
-            var second: abi.Handle = null;
-            defer h.free(m, second);
-            // The first open group ends at 23. The extended prompt closes it and ends at 28.
-            for ([_]usize{ 24, 24, 29, 29 }, [_]usize{ 0, 23, 23, 28 }, 0..) |len, pos, k| {
+            var saved: [3]abi.Handle = @splat(null);
+            defer for (saved) |s| h.free(m, s);
+            // The first open group ends at 23. The extended prompt closes it and ends at 28; another has a body of one token,
+            // which runs as a plain step does.
+            for ([_]usize{ 24, 24, 29, 29, 25, 25 }, [_]usize{ 0, 23, 23, 28, 23, 24 }, 0..) |len, pos, k| {
                 const slot: u32 = @intCast(100 + k);
                 defer P.table.release_slot.?(m, slot);
-                if (pos != 0) try testing.expect(h.restore_at(m, slot, if (k == 3) second else first, pos).isOk());
+                if (pos != 0) try testing.expect(h.restore_at(m, slot, saved[if (k % 2 == 1) k / 2 else 0], pos).isOk());
                 try testing.expect(h.begin_prompt(m, slot, .of(tokens[0..len]), .{}, pos, k % 2 == 0).isOk());
                 const out = &p.logits[rank][k];
                 if (out.ctx != null) _ = mlx.mlx_array_free(out.*);
@@ -1159,7 +1158,7 @@ fn checkPrefixes(comptime P: type, pair: *Pair(P)) !void {
                 try mlx.check(mlx.mlx_array_eval(out.*));
                 p.states[rank][k] = try digest(m.mdl, m.slots.get(slot).?);
                 if (k % 2 == 0) {
-                    const snap = if (k == 0) &first else &second;
+                    const snap = &saved[k / 2];
                     try testing.expect(h.snapshot(m, slot, snap).isOk() and snap.* != null);
                     var info: abi.AuxSnapshotInfo = .{};
                     try testing.expect(h.describe(m, snap.*, &info).isOk());
@@ -1174,7 +1173,7 @@ fn checkPrefixes(comptime P: type, pair: *Pair(P)) !void {
     };
     try pair.settle(&p);
     for (p.logits[0], p.logits[1]) |a, b| try testing.expect(try same(a, b));
-    for (p.logits, p.states) |logits, states| for ([_]usize{ 0, 2 }) |i| {
+    for (p.logits, p.states) |logits, states| for ([_]usize{ 0, 2, 4 }) |i| {
         try testing.expect(try same(logits[i], logits[i + 1]));
         try testing.expectEqual(states[i], states[i + 1]);
     };
