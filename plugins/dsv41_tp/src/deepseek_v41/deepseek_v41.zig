@@ -436,6 +436,9 @@ pub const EngramLayer = struct {
     table: engram.Table,
 };
 
+/// `Dsv41Model.stride` of a load.
+const hand_over = 4;
+
 /// Rope as MLX `fast_rope` periods (`1 / inv_freq`), and their negation
 /// for the inverse rotation.
 pub const Rope = struct { fwd: A, inv: A };
@@ -459,6 +462,8 @@ pub const Dsv41Model = struct {
     /// CED: the decoder's first layer (`cedSplit`) and the fewest rows a replaying chunk skips.
     ced_split: ?usize = null,
     ced_min_skip: usize = CED_MIN_SKIP,
+    /// Layers a step of few rows hands to the GPU at once (`handsOver`; a test compares with 1).
+    stride: usize = hand_over,
     /// Threads per threadgroup of the hc kernels, all four alike so the wide and decode-width stages sum in one order.
     hc_tg: usize = HC_TG,
     /// Threads per top-k threadgroup (`probeTopkThreads`); the picks are the same at any width.
@@ -5925,7 +5930,7 @@ pub fn runLayers(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const 
             hold(&sp.cands[k], sh.cand);
         }
         const decode = n_spans == 1 and sp.L <= region_rows;
-        if (n_spans > 1 or (decode and li + 1 < hi)) {
+        if (n_spans > 1 or (decode and li + 1 < hi and handsOver(m, sp.lone, li - lo))) {
             var ev: std.ArrayList(A) = .empty;
             defer ev.deinit(gpa);
             for (held) |x| if (x.ctx != null) try ev.append(gpa, x);
@@ -5940,13 +5945,31 @@ pub fn runLayers(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const 
             }
             if (!decode) try evalAll(ev.items) else {
                 // A decode step's graph takes the host about as long as the GPU
-                // takes to run it: hand each layer over as it is built.
+                // takes to run it: hand the layers over as they are built (`handsOver`).
                 const vec = mlx.mlx_vector_array_new_data(ev.items.ptr, ev.items.len);
                 defer _ = mlx.mlx_vector_array_free(vec);
                 try mlx.check(mlx.mlx_async_eval(vec));
             }
         }
     }
+}
+
+/// Whether a decode step hands its layers built so far to the GPU behind this one, `before` layers of the pass before it: each
+/// layer, or in a step of `few` rows the first and every `m.stride`-th behind it. The step's end takes what is left. It
+/// joins link calls, so both ranks must ask with the same facts.
+pub fn handsOver(m: *const Dsv41Model, few: bool, before: usize) bool {
+    return !few or before % m.stride == 0;
+}
+
+test "dsv41_tp lone row: its step hands over the first layer and every fourth behind it, other steps each layer" {
+    var m: Dsv41Model = undefined;
+    m.stride = hand_over;
+    for (0..40) |i| {
+        try std.testing.expectEqual(i % 4 == 0, handsOver(&m, true, i));
+        try std.testing.expect(handsOver(&m, false, i));
+    }
+    m.stride = 1;
+    for (0..40) |i| try std.testing.expect(handsOver(&m, true, i));
 }
 
 /// The rows from which on the ranks share a chunk's rows between them. Fewer run whole on both, which was quicker at 286 to 509 rows.

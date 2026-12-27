@@ -475,8 +475,8 @@ fn startSteps(comptime P: type, pair: *Pair(P), prompt: []const u32) !void {
     }
 }
 
-/// A row alone on a pack with the release's Engram projections, each rank half of them: the logits and state of a pair
-/// that projects them whole, with a gather a table more and the same sums. A rank that takes the other's half must show. Then
+/// A row alone on a pack with the release's Engram projections, each rank half of them and four layers handed over at once: the
+/// logits and state of a pair that projects them whole and hands over each layer, with a gather a table more and the same sums. A rank that takes the other's half must show. Then
 /// the same steps begun early.
 pub fn engramSteps(comptime P: type, comptime pack: anytype) !void {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
@@ -486,7 +486,10 @@ pub fn engramSteps(comptime P: type, comptime pack: anytype) !void {
     const prompt = [_]u32{ 11, 48, 85, 26, 63, 4, 41 };
     const Program = struct {
         const steps = 3;
+        /// Greedy steps as the host's rounds without drafts, layer 0 of each submitted early.
+        early: bool = false,
         logits: [2][steps]A = @splat(@splat(.{ .ctx = null })),
+        ids: [2][steps]u32 = @splat(@splat(0)),
         left: [2][steps]u64 = undefined,
         sums: usize = 0,
         gathers: usize = 0,
@@ -494,13 +497,25 @@ pub fn engramSteps(comptime P: type, comptime pack: anytype) !void {
         fn run(p: *@This(), r: usize, m: *P.Model) !void {
             _ = mlx.mlx_array_free(try P.forward(m, 1, &prompt, 0, .last_row, null));
             defer P.table.release_slot.?(m, 1);
+            P.early.set(if (p.early) P.early.plain else 0);
+            defer P.early.set(0);
             const before = Group.calls[r].items.len;
-            for (&p.logits[r], &p.left[r], 0..) |*o, *left, t| {
-                const id: u32 = @intCast((5 + 37 * t) % 96);
-                const y = try P.forward(m, 1, &.{id}, prompt.len + t, .last_row, null);
-                dsv41.hold(o, y);
-                _ = mlx.mlx_array_free(y);
-                try mlx.check(mlx.mlx_array_eval(o.*));
+            var id: u32 = 5;
+            for (&p.logits[r], &p.ids[r], &p.left[r], 0..) |*o, *next, *left, t| {
+                const pos: u32 = @intCast(prompt.len + t);
+                if (p.early) {
+                    const f: abi.Forward = .{ .mode = .decode, .rows = 1, .tokens = .of(&.{id}), .slots = .of(&.{1}), .positions = .of(&.{pos}), .accept_cap = 0 };
+                    var out: abi.ForwardOut = .{};
+                    try testing.expect(P.drafter.step(m, &f, &out).isOk());
+                    id = out.round.next_token;
+                } else {
+                    const y = try P.forward(m, 1, &.{id}, pos, .last_row, null);
+                    dsv41.hold(o, y);
+                    _ = mlx.mlx_array_free(y);
+                    try mlx.check(mlx.mlx_array_eval(o.*));
+                    id = (id * 7 + 3) % 96;
+                }
+                next.* = id;
                 left.* = try digest(m.mdl, m.slots.get(1).?);
             }
             const mine = Group.calls[r].items[before..];
@@ -513,12 +528,14 @@ pub fn engramSteps(comptime P: type, comptime pack: anytype) !void {
         }
 
         fn alike(p: *const @This(), o: *const @This()) !bool {
-            for (p.logits, o.logits) |a, b| for (a, b) |x, y| if (!try same(x, y)) return false;
-            return std.meta.eql(p.left, o.left);
+            if (!p.early) for (p.logits, o.logits) |a, b| for (a, b) |x, y| if (!try same(x, y)) return false;
+            return std.meta.eql(p.ids, o.ids) and std.meta.eql(p.left, o.left);
         }
     };
     var halves: [2][2]dsv41.Lin = undefined;
     for (pair.ranks, &halves) |m, *mine| {
+        try testing.expectEqual(4, m.mdl.stride);
+        m.mdl.stride = 1;
         try testing.expectEqual(2, m.mdl.engrams.len);
         for (m.mdl.engrams, mine) |*e, *h| {
             h.* = e.half orelse return error.NotHalved;
@@ -528,9 +545,12 @@ pub fn engramSteps(comptime P: type, comptime pack: anytype) !void {
     var want: Program = .{};
     defer want.free();
     try pair.settle(&want);
-    for (pair.ranks, halves) |m, mine| for (m.mdl.engrams, mine) |*e, h| {
-        e.half = h;
-    };
+    var want_early: Program = .{ .early = true };
+    try pair.settle(&want_early);
+    for (pair.ranks, halves) |m, mine| {
+        m.mdl.stride = 4;
+        for (m.mdl.engrams, mine) |*e, h| e.half = h;
+    }
     var got: Program = .{};
     defer got.free();
     try pair.settle(&got);
@@ -538,16 +558,18 @@ pub fn engramSteps(comptime P: type, comptime pack: anytype) !void {
     try testing.expectEqualStrings(Group.calls[0].items, Group.calls[1].items);
     try testing.expectEqual(want.sums, got.sums);
     try testing.expectEqual(want.gathers + 2 * Program.steps, got.gathers);
-    {
-        const e = &pair.ranks[1].mdl.engrams[1];
-        e.half = halves[0][1];
-        defer e.half = halves[1][1];
-        var bad: Program = .{};
-        defer bad.free();
-        try pair.settle(&bad);
-        if (try bad.alike(&want)) return error.FaultNotSeen;
-    }
-    try startSteps(P, &pair, &prompt);
+    var early: Program = .{ .early = true };
+    try pair.settle(&early);
+    try testing.expect(try early.alike(&want_early));
+    try testing.expectEqualStrings(Group.calls[0].items, Group.calls[1].items);
+    try testing.expectEqual(want_early.gathers + 2 * Program.steps, early.gathers);
+    const e = &pair.ranks[1].mdl.engrams[1];
+    e.half = halves[0][1];
+    defer e.half = halves[1][1];
+    var bad: Program = .{};
+    defer bad.free();
+    try pair.settle(&bad);
+    if (try bad.alike(&want)) return error.FaultNotSeen;
 }
 
 /// The halves on a CPU pair without a model: stand-in layers with the model's two sums each, tables at layers 1 and 6. They
