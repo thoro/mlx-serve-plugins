@@ -1,4 +1,4 @@
-//! A lone row's Engram projection, half of its outputs on each rank of a pair: the halves are gathered once.
+//! The Engram projection of up to `max_rows` rows, half of its outputs on each rank of a pair: the halves are gathered once.
 //!
 //! The words are the whole product's. MLX runs one mxfp8 row whose K is a multiple of 256 on `fp_qmv_fast` whatever the
 //! number of outputs N (quantized.cpp `dispatch_qmm_t`: below six rows no choice reads N): a simdgroup computes 4 outputs, lane
@@ -49,6 +49,17 @@ pub fn mine(sc: *Scope, l: *const Lin, rank: usize, ranks: usize) !?Lin {
     return try view(sc, l, rank * n, (rank + 1) * n);
 }
 
+/// The most rows of a step that take halves. The product reads the whole weight at any width.
+pub const max_rows = 8;
+
+/// The rows `[R, ranks * n]` from each rank's part `[R, n]`, which `stream` holds behind the sums before it (`halved`).
+pub fn join(sc: *Scope, m: *const dsv41.Dsv41Model, part: A, stream: A) !A {
+    const sh = mlx.getShape(part);
+    const all = try dsv41.tpGather(sc, (try sc.beside(stream, part))[1]);
+    const ranks = ci(m.tp.size);
+    return sc.reshape(try sc.transpose(try sc.reshape(all, &.{ ranks, sh[0], sh[1] }), &.{ 1, 0, 2 }), &.{ sh[0], ranks * sh[1] });
+}
+
 /// The whole product over the row `x` from each rank's `half` (`mine`); `stream`, the hidden state the row is for, holds the
 /// gather behind the sums before it on both ranks, whatever order MLX walks the graph in. Null for more rows.
 pub fn halved(sc: *Scope, half: *const Lin, x: A, stream: A) !?A {
@@ -58,8 +69,10 @@ pub fn halved(sc: *Scope, half: *const Lin, x: A, stream: A) !?A {
 
 const testing = std.testing;
 
+pub const Sample = struct { l: Lin, x: A };
+
 /// An mxfp8 weight `[n, k]` without infinities and a bf16 row `[1, k]`, evaluated. For tests.
-pub fn sample(sc: *Scope, rnd: std.Random, n: usize, k: usize) !struct { l: Lin, x: A } {
+pub fn sample(sc: *Scope, rnd: std.Random, n: usize, k: usize) !Sample {
     const gpa = std.heap.c_allocator;
     const codes = try gpa.alloc(u32, n * k / 4);
     defer gpa.free(codes);

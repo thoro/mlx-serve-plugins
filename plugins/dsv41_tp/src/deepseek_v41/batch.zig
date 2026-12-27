@@ -21,6 +21,7 @@ const engram = @import("engram.zig");
 const round_gaps = @import("round_gaps.zig");
 const round = @import("round.zig");
 const engram_wide = @import("engram_wide.zig");
+const engram_parts = @import("engram_parts.zig");
 const sampled = @import("sampled.zig");
 const expert_vote = @import("expert_vote.zig");
 const dspark = @import("dspark.zig");
@@ -618,10 +619,17 @@ fn engramIn(sc: *Scope, m: *const Model, sp: *const dsv41.Spans, li: usize) !A {
     for (m.engrams, 0..) |*e, ek| if (e.layer == li) {
         const rows = try sc.reshape(try dsv41.prefetchedEngram(sc, sp, e, ek, 0), &.{ ci(sp.L), -1 });
         const x = try sc.astype(rows, m.act);
-        const wide = if (m.batch.engram_wide) try engram_wide.project(sc, &e.wkv, x) else null;
-        return dsv41.engramGate(sc, m, e.qk, sp.xs[0], wide orelse try rowWords(sc, m, &e.wkv, x));
+        return dsv41.engramGate(sc, m, e.qk, sp.xs[0], try engramRows(sc, m, e, x, sp.xs[0]));
     };
     return sp.xs[0];
+}
+
+/// An Engram layer's projection of `x`, each row the words it has alone. Up to `engram_parts.max_rows` rows each rank computes
+/// half of the outputs, as for a row alone: decided by the step's rows, which both ranks share. `stream`: the rows' hidden state.
+pub fn engramRows(sc: *Scope, m: *const Model, e: *const dsv41.EngramLayer, x: A, stream: A) !A {
+    if (dim(x, 0) <= engram_parts.max_rows) if (e.half) |*h| return engram_parts.join(sc, m, try rowWords(sc, m, h, x), stream);
+    const wide = if (m.batch.engram_wide) try engram_wide.project(sc, &e.wkv, x) else null;
+    return wide orelse rowWords(sc, m, &e.wkv, x);
 }
 
 /// The attention input and query projection of a batch, two compiled regions. The query latent also feeds the indexer.

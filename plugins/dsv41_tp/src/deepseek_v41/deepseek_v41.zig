@@ -430,7 +430,7 @@ pub const Layer = struct {
 pub const EngramLayer = struct {
     layer: usize,
     wkv: Lin,
-    /// This rank's half of `wkv`'s outputs, a view of it, for a row alone; null: both ranks compute the whole (engram_parts.zig).
+    /// This rank's half of `wkv`'s outputs, a view of it, for steps of few rows; null: both ranks compute the whole (engram_parts.zig).
     half: ?Lin = null,
     qk: A, // f32 [hc, dim]: q_weight * k_weight
     table: engram.Table,

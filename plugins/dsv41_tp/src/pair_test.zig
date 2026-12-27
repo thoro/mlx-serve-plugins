@@ -8,6 +8,7 @@ const device = kit.mlx_device;
 const dsv41 = @import("deepseek_v41/deepseek_v41.zig");
 const digest = @import("draft_test.zig").digest;
 const engram_parts = @import("deepseek_v41/engram_parts.zig");
+const batch = @import("deepseek_v41/batch.zig");
 const Apart = @import("batch_test.zig").Apart;
 const testing = std.testing;
 
@@ -476,8 +477,8 @@ fn startSteps(comptime P: type, pair: *Pair(P), prompt: []const u32) !void {
 }
 
 /// A row alone on a pack with the release's Engram projections, each rank half of them and four layers handed over at once: the
-/// logits and state of a pair that projects them whole and hands over each layer, with a gather a table more and the same sums. A rank that takes the other's half must show. Then
-/// the same steps begun early.
+/// logits and state of a pair that projects them whole and hands over each layer, with a gather a table more and the same sums,
+/// also where the steps begin early. A rank that takes the other's half must show.
 pub fn engramSteps(comptime P: type, comptime pack: anytype) !void {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     var pair: Pair(P) = undefined;
@@ -563,6 +564,7 @@ pub fn engramSteps(comptime P: type, comptime pack: anytype) !void {
     try testing.expect(try early.alike(&want_early));
     try testing.expectEqualStrings(Group.calls[0].items, Group.calls[1].items);
     try testing.expectEqual(want_early.gathers + 2 * Program.steps, early.gathers);
+    for ([_]usize{ 2, 3, 5, 8, 9 }) |rows| try fewRows(P, &pair, halves, rows);
     const e = &pair.ranks[1].mdl.engrams[1];
     e.half = halves[0][1];
     defer e.half = halves[1][1];
@@ -572,7 +574,97 @@ pub fn engramSteps(comptime P: type, comptime pack: anytype) !void {
     if (try bad.alike(&want)) return error.FaultNotSeen;
 }
 
-/// The halves on a CPU pair without a model: stand-in layers with the model's two sums each, tables at layers 1 and 6. They
+/// Steps of `rows` requests and rounds of one request's `rows` rows, by pairs that halve the Engram projections and that do not:
+/// the same logits and states, a gather a table more up to eight rows and none past them, in one order on both ranks. The
+/// steps start from empty states, so that a replay has few collectives to settle.
+fn fewRows(comptime P: type, pair: *Pair(P), halves: [2][2]dsv41.Lin, rows: usize) !void {
+    const Program = struct {
+        rows: usize,
+        /// Rounds of one request, else steps of many.
+        rounds: bool,
+        logits: [2][2]A = @splat(@splat(.{ .ctx = null })),
+        left: [2][2][9]u64 = @splat(@splat(@splat(0))),
+        sums: usize = 0,
+        gathers: usize = 0,
+
+        fn run(p: *@This(), r: usize, m: *P.Model) !void {
+            m.ahead.clear();
+            defer m.ahead.clear();
+            var ids: [16]u32 = undefined;
+            for (&ids, 0..) |*id, i| id.* = @intCast((i * 37 + 11) % 96);
+            const slots = [_]u32{ 1, 2, 3, 4, 5, 6, 7, 8, 9 };
+            const n = if (p.rounds) 1 else p.rows;
+            if (p.rounds) _ = mlx.mlx_array_free(try P.forward(m, 1, ids[0..1], 0, .last_row, null)) else for (slots[0..n]) |s| {
+                _ = try P.start(m, s);
+            }
+            defer for (slots[0..n]) |s| P.table.release_slot.?(m, s);
+            const before = Group.calls[r].items.len;
+            for (&p.logits[r], &p.left[r], 0..) |*o, *left, t| {
+                const y = if (p.rounds) try p.round(m, ids[1 + t ..]) else try P.together(m, slots[0..n], ids[t..][0..n], .last_row);
+                dsv41.hold(o, y);
+                _ = mlx.mlx_array_free(y);
+                try mlx.check(mlx.mlx_array_eval(o.*));
+                for (slots[0..n], left[0..n]) |s, *l| l.* = try digest(m.mdl, m.slots.get(s).?);
+            }
+            const mine = Group.calls[r].items[before..];
+            p.sums = std.mem.countScalar(u8, mine, 'S');
+            p.gathers = mine.len - p.sums;
+        }
+
+        /// A verify of `ids`' first rows, half of the drafts kept: its logits.
+        fn round(p: *const @This(), m: *P.Model, ids: []const u32) !A {
+            const pos: u32 = @intCast(m.slots.get(1).?.n);
+            const f: abi.Forward = .{ .mode = .verify, .rows = 1, .tokens = .of(ids[0..1]), .slots = .of(&.{1}), .positions = .of(&.{pos}), .accept_cap = 15, .draft_ids = .of(ids[1..p.rows]) };
+            var out: abi.ForwardOut = .{};
+            const v = P.drafter.verify.?(m, &f, &out);
+            if (!v.isOk()) {
+                std.debug.print("verify: {s}\n", .{v.why.slice()});
+                return error.Round;
+            }
+            const y: A = .{ .ctx = out.logits.ctx };
+            try testing.expectEqual(p.rows, out.round.n);
+            try testing.expect(P.drafter.finish.?(m, @intCast(p.rows / 2), &out).isOk());
+            return y;
+        }
+
+        fn free(p: *@This()) void {
+            for (&p.logits) |*row| for (row) |*y| dsv41.hold(y, .{ .ctx = null });
+        }
+
+        fn alike(p: *const @This(), o: *const @This()) !bool {
+            for (p.logits, o.logits) |a, b| for (a, b) |x, y| if (!try same(x, y)) return false;
+            return std.meta.eql(p.left, o.left);
+        }
+    };
+    const put = struct {
+        fn put(ranks: [2]*P.Model, all: ?[2][2]dsv41.Lin) void {
+            for (ranks, 0..) |m, r| for (m.mdl.engrams, 0..) |*e, k| {
+                e.half = if (all) |h| h[r][k] else null;
+            };
+        }
+    }.put;
+    defer put(pair.ranks, halves);
+    const halved = rows <= engram_parts.max_rows;
+    for ([_]bool{ false, true }) |rounds| {
+        errdefer std.debug.print("{d} rows, rounds={}\n", .{ rows, rounds });
+        // Whole; halves; rank 1 with rank 0's half.
+        var runs: [3]Program = @splat(.{ .rows = rows, .rounds = rounds });
+        defer for (&runs) |*p| p.free();
+        for (&runs, [_]?[2][2]dsv41.Lin{ null, halves, .{ halves[0], halves[0] } }) |*p, h| {
+            put(pair.ranks, h);
+            try pair.settle(p);
+            try testing.expectEqualStrings(Group.calls[0].items, Group.calls[1].items);
+        }
+        try testing.expect(try runs[1].alike(&runs[0]));
+        try testing.expectEqual(runs[0].sums, runs[1].sums);
+        // Two tables, two steps or rounds.
+        try testing.expectEqual(runs[0].gathers + @as(usize, if (halved) 4 else 0), runs[1].gathers);
+        // A round's request took its first token alone, in halves at any width of the round.
+        try testing.expectEqual(!halved and !rounds, try runs[2].alike(&runs[0]));
+    }
+}
+
+/// The halves of one row and of several on a CPU pair without a model: stand-in layers with the model's two sums each, tables at layers 1 and 6. They
 /// give the whole product's words, leave the stream alone and call the link in the declared order, the same on both ranks.
 /// A half taken twice shows.
 pub fn engramLink() !void {
@@ -599,7 +691,13 @@ pub fn engramLink() !void {
     var rnd: std.Random.DefaultPrng = .init(1227);
     const a = try engram_parts.sample(&sc, rnd.random(), 160, 256);
     const b = try engram_parts.sample(&sc, rnd.random(), 160, 256);
-    const want = [2]A{ try a.l.apply(&sc, a.x), try b.l.apply(&sc, b.x) };
+    // Other values in each row, so that two rows or halves that change places show.
+    var xs: [2][9]A = undefined;
+    var ys: [2][9]A = undefined;
+    for ([_]*const engram_parts.Sample{ &a, &b }, &xs, &ys) |e, *x, *y| for (x, y, 0..) |*row, *all, i| {
+        row.* = try sc.astype(try sc.mul(e.x, try sc.f(1.0 + 0.25 * @as(f32, @floatFromInt(i)))), .bfloat16);
+        all.* = try e.l.apply(&sc, row.*);
+    };
     var engrams: [2][2]dsv41.EngramLayer = undefined;
     for (&engrams, 0..) |*es, r| for (es, [_]usize{ 1, 6 }, [_]dsv41.Lin{ a.l, b.l }) |*e, li, l| {
         e.layer = li;
@@ -615,14 +713,14 @@ pub fn engramLink() !void {
             for ([_]*A{ &o.kv[0], &o.kv[1], &o.x }) |y| dsv41.hold(y, .{ .ctx = null });
         }
 
-        fn run(o: *@This(), m: *const dsv41.Dsv41Model, rows: [2]A, lone: bool) !void {
+        fn run(o: *@This(), m: *const dsv41.Dsv41Model, rows: [2]A, by: enum { whole, lone, batch }) !void {
             var in = dsv41.Scope.init(testing.allocator, m.s);
             defer in.deinit();
-            in.lone = lone;
+            in.lone = by == .lone;
             var x = try in.ones(&.{ 1, 32 }, .float32);
             for (0..8) |li| {
                 for (m.engrams, rows, &o.kv) |*e, row, *kv| if (e.layer == li) {
-                    dsv41.hold(kv, try dsv41.engramWkv(&in, e, row, x));
+                    dsv41.hold(kv, try if (by == .batch) batch.engramRows(&in, m, e, row, x) else dsv41.engramWkv(&in, e, row, x));
                     // The gate reads the projection.
                     x = (try in.beside(kv.*, x))[1];
                 };
@@ -640,21 +738,33 @@ pub fn engramLink() !void {
         m.s = s;
         m.act = .bfloat16;
         m.tp = .{ .rank = @intCast(r), .size = 2 };
+        m.batch = .{};
     }
     var plain: Run = .{};
     defer plain.free();
-    for ([_]struct { lone: bool, wrong: bool = false, order: []const u8 }{
-        .{ .lone = false, .order = "SSSSSSSSSSSSSSSS" },
-        .{ .lone = true, .order = "SSGSSSSSSSSSSGSSSS" },
-        .{ .lone = true, .wrong = true, .order = "SSGSSSSSSSSSSGSSSS" },
+    const none = "SSSSSSSSSSSSSSSS";
+    const one = "SSGSSSSSSSSSSGSSSS";
+    for ([_]struct { by: @typeInfo(@TypeOf(Run.run)).@"fn".param_types[3].?, rows: usize = 1, wrong: bool = false, order: []const u8 }{
+        .{ .by = .whole, .order = none },
+        .{ .by = .lone, .order = one },
+        .{ .by = .lone, .wrong = true, .order = one },
+        .{ .by = .batch, .order = one },
+        .{ .by = .batch, .rows = 2, .order = one },
+        .{ .by = .batch, .rows = 3, .order = one },
+        .{ .by = .batch, .rows = 5, .order = one },
+        .{ .by = .batch, .rows = 8, .order = one },
+        .{ .by = .batch, .rows = 5, .wrong = true, .order = one },
+        .{ .by = .batch, .rows = 9, .order = none },
     }) |c| {
+        const rows = [2]A{ try sc.concat(xs[0][0..c.rows], 0), try sc.concat(xs[1][0..c.rows], 0) };
+        const want = [2]A{ try sc.concat(ys[0][0..c.rows], 0), try sc.concat(ys[1][0..c.rows], 0) };
         for (&models, 0..) |*m, r| m.engrams = &engrams[if (c.wrong) 0 else r];
         var got: [2]Run = .{ .{}, .{} };
         defer for (&got) |*g| g.free();
         for (0..Group.parts[0].items.len + 40) |pass| {
             for (&got, &models, 0..) |*g, *m, r| {
                 Group.begin(r);
-                try g.run(m, .{ a.x, b.x }, c.lone);
+                try g.run(m, rows, c.by);
                 try dsv41.evalAll(&.{ g.x, g.kv[0], g.kv[1] });
             }
             if (pass > 0 and try Group.settled()) break;
@@ -675,7 +785,7 @@ pub fn engramLink() !void {
             defer LazyLink.close();
             var g: Run = .{};
             defer g.free();
-            try g.run(m, .{ a.x, b.x }, c.lone);
+            try g.run(m, rows, c.by);
             try LazyLink.chained(c.order.len);
         }
     }
