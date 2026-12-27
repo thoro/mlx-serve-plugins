@@ -7,6 +7,7 @@ const reference = @import("reference_test.zig");
 const fixture = @import("fixture.zig");
 const drafter = @import("drafter.zig");
 const start = @import("start.zig");
+const trunk = @import("trunk.zig");
 const Pair = @import("pair_test.zig").Pair;
 
 const abi = kit.abi.plugin;
@@ -749,15 +750,18 @@ test "hy41_tp: two ranks decode the same however the starts of their rounds are 
 test "hy41_tp: plain steps begun behind the one before say the same, whatever comes in place of the next" {
     if (!start.hooked) return error.SkipZigTest;
     defer start.set(null);
+    defer trunk.submits = true;
     var caches: [2]u64 = undefined;
-    for ([_]u8{ 0, start.plain, start.plain | start.history | start.tables }) |parts| {
+    // First with nothing handed over before the host asks, then with every fourth layer.
+    for ([_]u8{ 0, 0, start.plain, start.plain | start.history | start.tables }, 0..) |parts, i| {
         start.set(parts);
+        trunk.submits = i > 0;
         var p: Pair = .{ .job = &steps };
         try p.open(.{ .drafts = true }, null);
         defer p.close();
         try p.both();
         if (parts == 0) {
-            caches = Left.caches;
+            if (i == 0) caches = Left.caches else try testing.expectEqualDeep(caches, Left.caches);
             for (Left.tallies) |x| for (x) |t| try testing.expectEqualDeep(start.Tally{}, t);
             continue;
         }

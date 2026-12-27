@@ -213,6 +213,7 @@ test "hy41_tp: the host takes this plugin's manifest" {
 
 test {
     _ = config;
+    _ = trunk;
     _ = bill;
     _ = rounds;
     _ = @import("src/budget.zig");

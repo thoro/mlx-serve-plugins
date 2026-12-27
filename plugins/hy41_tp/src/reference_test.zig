@@ -405,7 +405,7 @@ test "hy41_tp: a kept prompt goes on in other caches past a window's ring, whate
     _ = try b.expectRestored();
 }
 
-test "hy41_tp: a forward hands each layer over before the host asks for its result" {
+test "hy41_tp: a forward hands its layers over before the host asks for its result, a row alone the first and every fourth" {
     var b: Bench = undefined;
     try b.open(.{}, null, null);
     defer b.close();
@@ -414,7 +414,8 @@ test "hy41_tp: a forward hands each layer over before the host asks for its resu
     for ([_]c_int{ 5, 1 }) |n| {
         const logits = try b.g.adopt(try b.t.forward(&cache, try b.g.zeros(&.{ 1, n }, .int32), .{ .hidden = false }));
         try mlx.check(mlx.mlx_synchronize(b.g.s));
-        for (cache.kv.entries) |e| for ([_]A{ e.keys, e.values }) |x| try testing.expect(mlx.arrayIsAvailable(x));
+        // Of the six layers a row alone leaves the last, behind 0 and 4, to the host's question.
+        for (cache.kv.entries, 0..) |e, i| for ([_]A{ e.keys, e.values }) |x| try testing.expectEqual(n > 1 or i < 5, mlx.arrayIsAvailable(x));
         try testing.expect(!mlx.arrayIsAvailable(logits));
     }
 }

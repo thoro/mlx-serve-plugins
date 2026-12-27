@@ -141,7 +141,8 @@ pub const Trunk = struct {
                 try f.pass(b.x);
             }
             var sent: Sent = .{};
-            for (@intFromBool(begun != null)..w.layers.len) |i| {
+            const first = @intFromBool(begun != null);
+            for (first..w.layers.len) |i| {
                 {
                     var lg = g.scope();
                     defer lg.deinit();
@@ -149,7 +150,7 @@ pub const Trunk = struct {
                     try f.attentionIn(&lg, i, i + 1 == w.layers.len and last_row and std.mem.indexOfScalar(u32, r.capture_layers, @intCast(i)) == null);
                     try f.feedForwardIn(&lg, i);
                 }
-                if (!submits) continue;
+                if (!submits or !handsOver(rows.tokens.len, i - first)) continue;
                 // The GPU begins with this layer while the next is built. Not before the layer's scope ends: what that holds MLX can neither free
                 // nor write over.
                 try kit.mlx_ops.asyncMany(&.{f.x.y});
@@ -164,6 +165,19 @@ pub const Trunk = struct {
         return r.finish(g, &c, try g.reshape(last.x, &.{ if (counts.len > 0) 1 else r.slots, -1, @intCast(cfg.hidden_size) }), Head, &w.head);
     }
 };
+
+/// Whether the GPU gets what is built once `before` layers of this forward and one more are. The result takes what is left. Handing over
+/// every layer of a row alone made its step 0.2 ms longer on two M5 Ultra.
+fn handsOver(rows: usize, before: usize) bool {
+    return rows != 1 or before % 4 == 0;
+}
+
+test "hy41_tp: a row alone hands over its first layer and every fourth behind it, more rows each layer" {
+    for (0..42) |i| {
+        try std.testing.expectEqual(i % 4 == 0, handsOver(1, i));
+        for ([_]usize{ 2, 8, 200 }) |rows| try std.testing.expect(handsOver(rows, i));
+    }
+}
 
 /// From how many rows on a pair reads one user's prompt pass in two halves, the second one layer part behind the first, and the experts' tile
 /// a cut keeps whole. The words are those of two passes. A narrower pass loses more by reading its experts twice than it waits for the link:
