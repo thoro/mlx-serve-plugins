@@ -1113,6 +1113,15 @@ test "dsv41_tp: a pack splits across exactly two ranks and never by layers" {
     try testing.expect(!d.supportsTensor(&p, 2));
 }
 
+test "dsv41_tp: the library, the package and plugin.json name one version" {
+    // The ranks of a pair compare the library's.
+    const Said = struct { version: []const u8 };
+    const said = try std.json.parseFromSlice(Said, std.testing.allocator, @embedFile("plugin.json"), .{ .ignore_unknown_fields = true });
+    defer said.deinit();
+    try std.testing.expectEqualStrings(said.value.version, version);
+    try std.testing.expect(std.mem.indexOf(u8, @embedFile("build.zig.zon"), "    .version = \"" ++ version ++ "\",") != null);
+}
+
 test "dsv41_tp: the host takes this plugin's manifest" {
     const m = kit.dylib.Manifest(@This(), "pin").value;
     try testing.expect(kit.abi.dylib.negotiate(&m, "pin").isOk());
