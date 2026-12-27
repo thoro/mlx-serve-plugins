@@ -11,6 +11,7 @@ const kit = @import("mlx_serve");
 const fast = @import("fast/fast.zig");
 const declined = @import("declined.zig");
 const weights = @import("weights.zig");
+const start = @import("start.zig");
 const attn = @import("attention.zig");
 const facts = @import("rows.zig");
 const ff = @import("experts.zig");
@@ -153,6 +154,10 @@ pub const Side = struct {
     picks: []?A,
     /// A copy of cached rows that the drafter's pass in flight begins with (`start.history`).
     reading: A = .{},
+    /// The forward stops behind layer 0 and leaves this.
+    make: ?*start.Begun = null,
+    /// The forward goes on behind this in place of its own layer 0.
+    take: ?*const start.Begun = null,
 
     /// Waits until the pass in flight has read the caches: MLX copies a cache whole for an append that comes while it is read.
     pub fn settle(l: *Side) !void {

@@ -186,6 +186,8 @@ fn unload(mp: *anyopaque) callconv(.c) void {
 
 fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
     const m: *Model = @ptrCast(@alignCast(mp));
+    // Whatever comes in place of the step that was begun needs its caches at rest.
+    if (m.rounds) |*r| if (r.side.make == null and r.side.take == null) r.let(f.slots.slice());
     // A round's call has room for its longest block in each request.
     const counts = if (m.base.weights.side) |side| side.counts else &.{};
     var rows: usize = if (counts.len > 0) 0 else f.rows * @max(f.slots.len, 1);
@@ -193,7 +195,8 @@ fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv
     // Not for a prompt: a command buffer keeps the memory of all its launches until it is over.
     m.split.follow(counts.len > 0 or rows <= decode_rows);
     const v = run.tableForward(trunk.Trunk, &m.base, f, out);
-    if (m.rounds) |*r| r.remember(f, v.isOk()) catch |e| return .named(.failed, @errorName(e));
+    // What only begins a step leaves nothing to draft from.
+    if (m.rounds) |*r| if (r.side.make == null) r.remember(f, v.isOk()) catch |e| return .named(.failed, @errorName(e));
     return v;
 }
 

@@ -66,6 +66,8 @@ pub const Trunk = struct {
         var c = r.ctx(g, shared);
         if (w.side) |side| try side.settle();
         const counts = if (w.side) |side| side.counts else &.{};
+        const make: ?*start.Begun = if (w.side) |side| side.make else null;
+        const begun: ?*const start.Begun = if (w.side) |side| side.take else null;
         const rows: facts.Rows = try .init(g, w.turns, &c, counts);
         defer rows.deinit(g);
         // A draft round is a step however many rows it reads.
@@ -83,13 +85,13 @@ pub const Trunk = struct {
             row = try g.take(try g.reshape(row, &.{ -1, @intCast(cfg.hidden_size) }), h, 0);
         }
         row = try g.reshape(row, &.{ n, 1, @intCast(cfg.hidden_size) });
-        const open = try indexer.openRows(cfg, &c, &rows);
+        const open = if (begun) |b| try g.a.dupe(A, b.open) else try indexer.openRows(cfg, &c, &rows);
         defer g.a.free(open);
-        const early = submits and c.tp.active() and w.tables.len > 0 and start.on(start.tables);
-        if (submits and !early) try facts.handOver(g, open, .{});
-        const found: A = if (w.tables.len > 0) try engram.lookup(g, cfg, &c, w.tables, every, taken, if (early) open else null) else .{};
+        const early = submits and c.tp.active() and w.tables.len > 0 and begun == null and (make != null or start.on(start.tables));
+        if (submits and !early and begun == null) try facts.handOver(g, open, .{});
+        const found: A = if (begun) |b| b.found else if (w.tables.len > 0) try engram.lookup(g, cfg, &c, w.tables, every, taken, if (early) open else null) else .{};
         // Nothing before the first table reads its vectors, and the ranks must exchange them ahead of the first sum. Handed over, they are ahead.
-        if (c.tp.active() and w.tables.len > 0 and !early) row = try facts.after(g, row, &.{found});
+        if (c.tp.active() and w.tables.len > 0 and !early and begun == null) row = try facts.after(g, row, &.{found});
         const all: Input = .{ .flat = flat, .row = row, .found = found, .dt = dt };
         const last_row = r.logits == .last_row and !r.want_hidden and r.slots == 1;
         var x: streams.Streams = undefined;
@@ -130,8 +132,16 @@ pub const Trunk = struct {
         } else {
             var f: Flow = try .init(g, w, &r, &c, rows, open, all, if (reads) .reads else .waits);
             defer f.deinit();
+            if (make) |b| {
+                try f.begin(b);
+                return .{};
+            }
+            if (begun) |b| {
+                f.beside.index[0] = b.index;
+                try f.pass(b.x);
+            }
             var sent: Sent = .{};
-            for (0..w.layers.len) |i| {
+            for (@intFromBool(begun != null)..w.layers.len) |i| {
                 {
                     var lg = g.scope();
                     defer lg.deinit();
@@ -145,6 +155,7 @@ pub const Trunk = struct {
                 try kit.mlx_ops.asyncMany(&.{f.x.y});
                 if (prompt) try sent.wait(g, i, f.x.y);
             }
+            if (begun) |b| try f.late(b);
             x = f.x;
         }
         c.g = g;
@@ -215,6 +226,8 @@ const Flow = struct {
     /// What becomes of the GPU's time while a sum is on the link: it waits, it reads what it needs next, or it has other rows' work.
     link: enum { waits, reads, hops },
     x: streams.Streams,
+    /// Takes what layer 0's cache takes.
+    made: ?*start.Begun = null,
 
     fn init(g: *Graph, w: *const Trunk.Weights, r: *const run.Run, c: *Ctx, rows: facts.Rows, open: []const A, in: Input, link: @FieldType(Flow, "link")) !Flow {
         const cfg = w.cfg;
@@ -227,6 +240,45 @@ const Flow = struct {
 
     fn deinit(f: *const Flow) void {
         f.g.a.free(f.beside.index);
+    }
+
+    /// Runs layer 0 for a later forward to `take`, and gives the GPU all of it.
+    fn begin(f: *Flow, b: *start.Begun) !void {
+        const g = f.g;
+        {
+            var lg = g.scope();
+            defer lg.deinit();
+            f.made = b;
+            defer f.made = null;
+            try f.attentionIn(&lg, 0, false);
+            try f.feedForwardIn(&lg, 0);
+        }
+        b.x = .{ .h = g.escape(f.x.h), .gates = g.escape(f.x.gates), .y = g.escape(f.x.y), .norm = f.x.norm };
+        if (f.w.layers[0].attention.index != null) b.index = g.escape(f.beside.index[0]);
+        if (f.found.ctx != null) b.found = g.escape(f.found);
+        b.open = try g.a.dupe(A, f.open);
+        for (b.open) |*o| if (o.ctx != null) {
+            o.* = g.escape(o.*);
+        };
+        // The tables' vectors last: the GPU would wait there for the other rank.
+        var all: [7]A = undefined;
+        var n: usize = 0;
+        for ([_]A{ b.x.y, b.x.h, b.x.gates, b.index, b.row[0], b.row[1], b.found }) |x| if (x.ctx != null) {
+            all[n] = x;
+            n += 1;
+        };
+        try kit.mlx_ops.asyncMany(all[0..n]);
+    }
+
+    /// Writes the row of layer 0 that `b` read into its cache for good, computed with this forward's last row.
+    fn late(f: *Flow, b: *const start.Begun) !void {
+        const g = f.g;
+        f.c.g = g;
+        f.c.layer = 0;
+        var v = try attn.put(f.w.cfg, &f.w.layers[0].attention, f.c, f.c.caches[0], f.c.positions[0], b.row[0], b.row[1]);
+        defer kit.bases.kv.release(f.c, &v);
+        const y = try facts.after(g, f.x.y, &.{ .{ .ctx = v.k.ctx }, .{ .ctx = v.v.ctx } });
+        try f.pass(.{ .h = f.x.h, .gates = f.x.gates, .y = y, .norm = f.x.norm });
     }
 
     /// The row layer `i`'s attention reads, with what the layer keeps of all rows in the caches.
@@ -243,7 +295,11 @@ const Flow = struct {
         };
         const a = try streams.enter(lg, h, &l.attn_site, eps);
         if (l.attention.index) |*index| f.beside.index[i] = try f.g.keep(try indexer.indexRows(cfg, index, f.c, &f.rows, f.open[i * f.rows.users ..][0..f.rows.users], a.x));
-        return .{ .a = a, .held = try attn.append(cfg, &l.attention, f.c, &f.rows, &f.beside, a.x) };
+        const held = try attn.append(cfg, &l.attention, f.c, &f.rows, &f.beside, a.x);
+        if (f.made) |b| for (&b.row, held.row) |*o, x| {
+            o.* = lg.escape(x);
+        };
+        return .{ .a = a, .held = held };
     }
 
     /// Layer `i`'s attention; `f.x` is then what its feed-forward part begins with. `tail`: for the last row alone.

@@ -271,13 +271,17 @@ rows are the vocabulary.
 
 ## A test setting
 
-`HY41TP_START` hands work to the GPU in fewer calls at the start of a draft round. It is off by default and its speed is not measured
-yet. The replies stay the same, and the two Macs need not have the same value. It is a sum of these parts, anything else is 0:
+`HY41TP_START` hands work to the GPU earlier at the start of a draft round or of a plain step. It is off by default. The replies stay
+the same. It is a sum of these parts, anything else is 0:
 
 | Part | Effect |
 |---|---|
 | `1` | The cached rows that the drafter reads go with its first layer. |
 | `2` | The Engram rows go ahead of layer 0, together with the open index rows, and layer 0 does not wait for the other Mac's half. |
+| `4` | One request's greedy plain step waits for the GPU once, and all of the next step up to layer 0 runs behind it. Needs a server that knows `NativeDrafter.plain_rounds`. Its speed is not measured yet. |
+
+`1` and `2` need not be the same on the two Macs. `4` works only if both have it; otherwise neither uses it. With it each request ends with a `[start]` line in both logs: the plain
+steps, and how many of them were begun early, taken and thrown away.
 
 ## Files
 

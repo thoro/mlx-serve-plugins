@@ -67,6 +67,8 @@ pub const Held = struct {
     views: []kit.abi.plugin.KvView,
     /// Each user's KV rows, then what each caches beside them.
     kept: []A,
+    /// What went into the caches of all rows.
+    row: [2]A,
 
     pub fn deinit(h: *const Held) void {
         for (h.views) |*v| kv.release(h.c, v);
@@ -90,16 +92,21 @@ pub fn append(cfg: *const Config, m: *const Attention, c: *const Ctx, rows: *con
     }
     const kept = try g.a.alloc(A, 2 * rows.users);
     errdefer g.a.free(kept);
-    const window: u32 = if (m.index != null) 0 else cfg.sliding_window;
-    const ring = if (m.index != null) 0 else kit.config.sliding_ring.rows(window);
     for (views, c.caches, 0..) |*v, cache, u| {
-        const k = try lone(g, try rows.of(g, own, u));
-        const newest = if (m.index != null) 0 else @min(c.positions[u] + rows.count(u), window + rows.count(u) - 1);
-        v.* = try kv.appendSliding(c, cache, k, try lone(g, try rows.of(g, extra, u)), newest, window, ring);
+        v.* = try put(cfg, m, c, cache, c.positions[u], try rows.of(g, own, u), try rows.of(g, extra, u));
         kept[u] = .{ .ctx = v.k.ctx };
         kept[rows.users + u] = .{ .ctx = v.v.ctx };
     }
-    return .{ .c = c, .views = views, .kept = kept };
+    return .{ .c = c, .views = views, .kept = kept, .row = .{ own, extra } };
+}
+
+/// Writes one user's rows behind the `at` that `cache` holds of layer `c.layer`. The caller releases the view.
+pub fn put(cfg: *const Config, m: *const Attention, c: *const Ctx, cache: kit.abi.plugin.Handle, at: u32, own: A, extra: A) !kit.abi.plugin.KvView {
+    const n: u32 = @intCast(shape(own)[0]);
+    const window: u32 = if (m.index != null) 0 else cfg.sliding_window;
+    const ring = if (m.index != null) 0 else kit.config.sliding_ring.rows(window);
+    const newest = if (m.index != null) 0 else @min(at + n, window + n - 1);
+    return kv.appendSliding(c, cache, try lone(c.g, own), try lone(c.g, extra), newest, window, ring);
 }
 
 /// This rank's part of the attention over the rows `x` `[rows, hidden]`, before the ranks' sum. They are the newest of what `held` holds.

@@ -9,6 +9,7 @@ const drafter = @import("drafter.zig");
 const fast = @import("fast/fast.zig");
 const start = @import("start.zig");
 const trunk = @import("trunk.zig");
+const weights = @import("weights.zig");
 
 const abi = kit.abi.plugin;
 const mlx = kit.mlx;
@@ -102,6 +103,7 @@ const Record = struct {
     gap: bool = false,
     /// A round broke off with some of its caches moved on: no other may follow.
     broken: bool = false,
+    tally: start.Tally = .{},
 
     fn offer(r: *const Record, l: *const Lane) budget.Offer {
         var each: [budget.max_drafts]f32 = undefined;
@@ -186,8 +188,13 @@ pub const Rounds = struct {
     /// The requests of a `verify` the host has not finished.
     open: [max_users]Lane = undefined,
     n_open: usize = 0,
+    /// The plain step submitted behind the last one (`start.plain`).
+    begun: ?start.Begun = null,
+    /// Whether both ranks have `start.plain`, once they have asked each other.
+    alike: ?bool = null,
 
     pub fn deinit(r: *Rounds) void {
+        r.drop();
         r.side.let();
         r.side.clear();
         var it = r.trails.valueIterator();
@@ -199,11 +206,109 @@ pub const Rounds = struct {
     /// Slot `slot` holds no request any more.
     pub fn release(r: *Rounds, slot: u32) void {
         r.forget(slot);
-        _ = r.records.remove(slot);
+        if (r.begun) |b| if (b.slot == slot) r.drop();
+        if (r.records.fetchRemove(slot)) |x| x.value.tally.end(slot);
     }
 
     fn forget(r: *Rounds, slot: u32) void {
         if (r.trails.fetchRemove(slot)) |t| t.value.deinit(r.a);
+    }
+
+    fn drop(r: *Rounds) void {
+        if (r.begun) |*b| b.deinit(r.a);
+        r.begun = null;
+    }
+
+    /// A forward of `slots` that takes no begun step comes. If it is the same request's, its layer 0 appends where the begun one still reads.
+    pub fn let(r: *Rounds, slots: []const u32) void {
+        const b = if (r.begun) |*b| b else return;
+        // An error shows in the forward, which needs the same link.
+        if (std.mem.indexOfScalar(u32, slots, b.slot) != null) ops.eval(b.x.y) catch {};
+        r.drop();
+    }
+
+    /// Whether both ranks begin plain steps early: asked once a load, at the first step that could. The host's rank calls for such steps, the
+    /// other one may be set differently, and their link calls must stay in one order.
+    fn agreed(r: *Rounds) !bool {
+        if (r.alike) |x| return x;
+        const own = start.on(start.plain);
+        var both = own;
+        if (r.t.tp.active()) {
+            var g: Graph = .init(r.a, r.s);
+            defer g.deinit();
+            const all = try weights.exchanged(&g, r.t.tp, try g.fromSlice(i32, &.{@intFromBool(own)}, &.{1}));
+            try ops.eval(all);
+            const said = (mlx.mlx_array_data_int32(all) orelse return error.NoData)[0..mlx.mlx_array_size(all)];
+            both = std.mem.indexOfScalar(i32, said, 0) == null;
+            if (own and !both) kit.log.warn("[hy41_tp] HY41TP_START=4 is not set on the other Mac: no plain step begins early\n", .{});
+        }
+        r.alike = both;
+        return both;
+    }
+
+    /// Whether a plain step's layer 0 can run ahead of it: the drafter reads nothing of that layer.
+    fn begins(r: *const Rounds) bool {
+        return r.t.cfg.num_hidden_layers > 1 and std.mem.indexOfScalar(u32, r.side.layers, 0) == null;
+    }
+
+    /// One request's step without drafts. It picks as a round does, and begins the next step before the host has read the pick.
+    fn plainStep(r: *Rounds, f: *const abi.Forward, out: *abi.ForwardOut) !void {
+        var g: Graph = .init(r.a, r.s);
+        defer g.deinit();
+        var l: Lane = .{ .slot = f.slots.slice()[0], .at = f.positions.slice()[0] };
+        l.ids[0] = f.tokens.slice()[0];
+        const tally = &r.records.getPtr(l.slot).?.tally;
+        const hidden = hidden: {
+            const fits = if (r.begun) |*b| b.slot == l.slot and b.at == l.at and b.id == l.ids[0] else false;
+            if (fits) r.side.take = &r.begun.?;
+            defer if (fits) {
+                r.side.take = null;
+                r.drop();
+            };
+            const x = try r.read(&g, f[0..1], (&l)[0..1], false);
+            tally.steps += 1;
+            tally.taken += @intFromBool(fits);
+            break :hidden x;
+        };
+        const picks = try r.picked(&g, f, hidden);
+        try ops.asyncMany(&.{picks});
+        if (r.begins()) {
+            try r.beginPlain(f, l.at + 1, picks);
+            tally.begun += 1;
+        }
+        try ops.eval(picks);
+        const next: u32 = @intCast((mlx.mlx_array_data_int32(picks) orelse return error.NoData)[0]);
+        if (r.begun) |*b| {
+            b.id = next;
+            if (std.mem.indexOfScalar(u32, f.stop_ids.slice(), next) != null) r.drop();
+        }
+        out.round = .{ .n = 1, .rows = 1, .next_token = next, .position = l.at + 1 };
+        out.round.tokens[0] = l.ids[0];
+    }
+
+    /// Submits the step of the token `id` (i32 `[1]`, on its way) behind `at` others up to layer 0.
+    fn beginPlain(r: *Rounds, f: *const abi.Forward, at: u32, id: A) !void {
+        var b: start.Begun = .{ .slot = f.slots.slice()[0], .at = at };
+        errdefer b.deinit(r.a);
+        r.side.make = &b;
+        defer r.side.make = null;
+        var out: abi.ForwardOut = .{};
+        const v = r.forward(r.model, &.{
+            .mode = .decode,
+            .logits = .none,
+            .rows = 1,
+            .tokens = .{},
+            .ids = .{ .ctx = id.ctx },
+            .slots = f.slots,
+            .positions = .of(&.{at}),
+            .caches = f.caches,
+            .cache_ops = f.cache_ops,
+        }, &out);
+        if (!v.isOk()) {
+            kit.log.err("[hy41_tp] a plain step could not begin: {s}\n", .{v.why.slice()});
+            return error.DraftForward;
+        }
+        r.begun = b;
     }
 
     /// After every forward `f` of the target, one that failed included: takes what it left.
@@ -396,8 +501,21 @@ pub const Rounds = struct {
         return g.reshape(x, &.{ -1, sh[sh.len - 1] });
     }
 
+    /// The likeliest token `f`'s mask allows behind each row `hidden`, i32 `[rows]`.
+    fn picked(r: *const Rounds, g: *Graph, f: *const abi.Forward, hidden: A) !A {
+        var logits = try r.t.head.logits(g, hidden);
+        const mask: A = .{ .ctx = f.suppress_mask.ctx };
+        if (mask.ctx != null) {
+            const n = shape(logits)[1];
+            const from = n * @as(c_int, @intCast(r.t.tp.rank));
+            logits = try g.where(try g.sliceAxis(mask, 0, from, from + n), try g.scalarLike(logits, -std.math.inf(f32)), logits);
+        }
+        return (try drafter.best(g, r.t.tp, logits, null)).ids;
+    }
+
     /// Whole rounds of greedy requests. The ranks exchange their best tokens, not their logits.
     fn step(r: *Rounds, fs: []const abi.Forward, outs: []abi.ForwardOut) !void {
+        if (fs.len == 1 and fs[0].accept_cap == 0 and fs[0].draft_ids.len == 0 and try r.agreed()) return r.plainStep(&fs[0], &outs[0]);
         var g: Graph = .init(r.a, r.s);
         defer g.deinit();
         var all: [max_users]Lane = undefined;
@@ -405,19 +523,12 @@ pub const Rounds = struct {
         const group = lanes.len > 1;
         try r.plan(&g, fs, lanes, !group or !r.resting(fs));
         const hidden = try r.read(&g, fs, lanes, false);
-        var logits = try r.t.head.logits(&g, hidden);
-        const mask: A = .{ .ctx = fs[0].suppress_mask.ctx };
-        if (mask.ctx != null) {
-            const n = shape(logits)[1];
-            const from = n * @as(c_int, @intCast(r.t.tp.rank));
-            logits = try g.where(try g.sliceAxis(mask, 0, from, from + n), try g.scalarLike(logits, -std.math.inf(f32)), logits);
-        }
-        const picks = (try drafter.best(&g, r.t.tp, logits, null)).ids;
+        const picks = try r.picked(&g, &fs[0], hidden);
         try ops.eval(picks);
-        const said = (mlx.mlx_array_data_int32(picks) orelse return error.NoData)[0..mlx.mlx_array_size(picks)];
+        const ids = (mlx.mlx_array_data_int32(picks) orelse return error.NoData)[0..mlx.mlx_array_size(picks)];
         var from: usize = 0;
         for (outs, lanes) |*out, *l| {
-            out.round = accept(l.block(), said[from..][0 .. 1 + l.n]);
+            out.round = accept(l.block(), ids[from..][0 .. 1 + l.n]);
             out.round.position = l.at + out.round.n;
             r.records.getPtr(l.slot).?.learn(l, out.round.accepted);
             from += 1 + l.n;
@@ -530,6 +641,7 @@ pub const Rounds = struct {
     /// A round broke off. The ranks refuse its requests from now on; the host ends them.
     fn lost(r: *Rounds, fs: []const abi.Forward, e: anyerror) Verdict {
         r.n_open = 0;
+        r.drop();
         for (fs) |*f| {
             r.forget(f.slots.slice()[0]);
             r.records.getPtr(f.slots.slice()[0]).?.broken = true;
@@ -558,16 +670,25 @@ fn accept(block: []const u32, picks: []const i32) abi.Round {
 /// The host's calls; `of` finds the rounds of a loaded model, null where it has no drafter.
 pub fn Hooks(comptime of: fn (*anyopaque) ?*Rounds) type {
     return struct {
-        pub const table: abi.NativeDrafter = .{
-            .step = &step,
-            .verify = &verify,
-            .finish = &finish,
-            .active = &active,
-            .verify_group = &verifyGroup,
-            .finish_group = &finishGroup,
-            .group_width = &groupWidth,
-            .step_group = &stepGroup,
+        pub const table: abi.NativeDrafter = blk: {
+            var t: abi.NativeDrafter = .{
+                .step = &step,
+                .verify = &verify,
+                .finish = &finish,
+                .active = &active,
+                .verify_group = &verifyGroup,
+                .finish_group = &finishGroup,
+                .group_width = &groupWidth,
+                .step_group = &stepGroup,
+            };
+            // A server without the field runs its plain steps through `forward`.
+            if (@hasField(abi.NativeDrafter, "plain_rounds")) t.plain_rounds = &plainRounds;
+            break :blk t;
         };
+
+        fn plainRounds(m: *anyopaque) callconv(.c) bool {
+            return of(m) != null and start.on(start.plain);
+        }
 
         const none: Verdict = .refuse(.unsupported, "hy41_tp: this load has no drafter");
 

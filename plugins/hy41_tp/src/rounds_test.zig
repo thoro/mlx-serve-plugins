@@ -528,6 +528,155 @@ fn rests(b: *Bench) !void {
     try testing.expectEqual(0, own.records.get(r.slots[0]).?.rest);
 }
 
+/// Which layers of one cache were appended to, in order.
+const Appends = struct {
+    var inner: *const abi.CacheOps = undefined;
+    /// Not a local: the other rank may still hold it when this one goes on.
+    var table: abi.CacheOps = undefined;
+    var watched: abi.Handle = undefined;
+    var layers: [32]u32 = undefined;
+    var n: usize = 0;
+
+    fn note(cache: abi.Handle, layer: u32) void {
+        if (cache != watched or n == layers.len) return;
+        layers[n] = layer;
+        n += 1;
+    }
+
+    fn append(cache: abi.Handle, layer: u32, k: abi.Array, v: abi.Array, keep: u32, s: abi.Stream, out: *abi.KvView) callconv(.c) abi.Verdict {
+        note(cache, layer);
+        return inner.append(cache, layer, k, v, keep, s, out);
+    }
+
+    fn appendRing(cache: abi.Handle, layer: u32, k: abi.Array, v: abi.Array, keep: u32, window: u32, ring: u32, s: abi.Stream, out: *abi.KvView) callconv(.c) abi.Verdict {
+        note(cache, layer);
+        return inner.append_ring(cache, layer, k, v, keep, window, ring, s, out);
+    }
+};
+
+/// What `steps` leaves of each rank: the users' caches, and the first user's count of its plain steps at the end of each part.
+const Left = struct {
+    var caches: [2]u64 = undefined;
+    var tallies: [2][7]start.Tally = undefined;
+
+    fn hash(r: *Run) !u64 {
+        var h: std.hash.Wyhash = .init(0);
+        var g = r.b.g.scope();
+        defer g.deinit();
+        for (r.caches[0..r.users]) |*c| for (c.kv.entries) |*e| for ([_]A{ e.keys, e.values }) |x| {
+            const sh = ops.shape(x);
+            const rows = try g.contiguous(try g.slice(x, &.{ 0, 0, 0, 0 }, &.{ sh[0], sh[1], @intCast(e.offset - e.base), sh[3] }));
+            try ops.eval(rows);
+            h.update(std.mem.asBytes(&e.offset));
+            h.update((mlx.mlx_array_data_uint8(rows) orelse return error.NoData)[0 .. mlx.mlx_array_size(rows) * mlx.mlx_array_itemsize(rows)]);
+        };
+        return h.final();
+    }
+};
+
+/// The token behind `id` at user `u`'s end, by a step of the plugin's or by a plain forward. The cache is cut back.
+fn behind(r: *Run, u: usize, id: u32, steps_it: bool) !u32 {
+    const said = if (!steps_it) try r.say(u, &.{id}) else said: {
+        var out: abi.ForwardOut = .{};
+        const v = hooks.step(r.m, &.{
+            .mode = .decode,
+            .rows = 1,
+            .tokens = .of(&.{id}),
+            .slots = .of(r.slots[u..][0..1]),
+            .positions = .of(&.{@intCast(r.at[u])}),
+            .caches = .of(&.{r.caches[u].slot.handle()}),
+            .cache_ops = Host.real,
+            .suppress_mask = .{ .ctx = r.mask.ctx },
+            .settles_round = true,
+        }, &out);
+        try testing.expect(v.isOk());
+        break :said out.round.next_token;
+    };
+    try r.caches[u].kv.truncate(r.at[u], r.b.g.s);
+    return said;
+}
+
+/// Plain steps that the plugin runs itself, and all that can come in place of the one it has begun. Each token is checked by `play`.
+fn steps(b: *Bench) !void {
+    var r: Run = undefined;
+    try open(&r, b, 3, 160);
+    defer r.end();
+    const own = &r.m.rounds.?;
+    const rank = r.m.base.tp.rank;
+    const left = &Left.tallies[rank];
+    const tally = struct {
+        fn of(x: *Run) start.Tally {
+            return if (x.m.rounds.?.records.get(x.slots[0])) |y| y.tally else .{};
+        }
+    }.of;
+    const alone: Call = .{ .who = &.{0}, .cap = 0 };
+    // Past the window's rows, and past where the indexed layers begin to pick groups.
+    for (0..48) |_| try testing.expect(try r.play(alone));
+    left[0] = tally(&r);
+    // What the step in the middle of them appends to, in order.
+    if (rank == 0) {
+        const real = Host.real.?;
+        Appends.table = real.*;
+        Appends.table.append = &Appends.append;
+        Appends.table.append_ring = &Appends.appendRing;
+        Appends.inner = real;
+        Appends.watched = r.caches[0].slot.handle();
+        Appends.n = 0;
+        Host.real = &Appends.table;
+        defer Host.real = real;
+        try testing.expect(try r.play(alone));
+    } else try testing.expect(try r.play(alone));
+    // A second user's step, then a step of both together.
+    try testing.expect(try r.play(.{ .who = &.{1}, .cap = 0 }));
+    for (0..2) |_| try testing.expect(try r.play(alone));
+    try testing.expect(try r.play(.{ .who = &.{ 1, 0 }, .cap = 0 }));
+    for (0..2) |_| try testing.expect(try r.play(alone));
+    left[1] = tally(&r);
+    // A plain forward, as a server without the hook runs it.
+    try r.stepPlain(0);
+    for (0..2) |_| try testing.expect(try r.play(alone));
+    left[2] = tally(&r);
+    // The request drafts from here on, its first drafts from what a plain step left; then it rests again.
+    for (0..3) |_| try testing.expect(try r.play(.{ .who = &.{0} }));
+    for (0..2) |_| try testing.expect(try r.play(alone));
+    left[3] = tally(&r);
+    // A stop: nothing is held for a step that does not come. A host that goes on all the same gets its token.
+    try testing.expect(try r.play(.{ .who = &.{0}, .cap = 0, .stop = r.texts[0].ids[r.at[0] + 1] }));
+    try testing.expect(own.begun == null);
+    for (0..2) |_| try testing.expect(try r.play(alone));
+    left[4] = tally(&r);
+    // Other tokens than the one that was picked.
+    for ([_]u32{ 3, 90, 200 }) |id| {
+        if (id == r.texts[0].ids[r.at[0]]) continue;
+        try testing.expect(try r.play(alone));
+        const got = try behind(&r, 0, id, true);
+        try testing.expectEqual(try behind(&r, 0, id, false), got);
+    }
+    left[5] = tally(&r);
+    // Cancelled with a step begun, and the slot's next request.
+    try testing.expect(try r.play(alone));
+    r.leave(0);
+    try testing.expect(own.begun == null);
+    try r.enter(0);
+    try r.prompt(0);
+    for (0..5) |_| try testing.expect(try r.play(alone));
+    left[6] = tally(&r);
+    Left.caches[rank] = try Left.hash(&r);
+}
+
+/// The host's rank is set to begin plain steps, the other is not.
+fn unlike(b: *Bench) !void {
+    var r: Run = undefined;
+    try open(&r, b, 2, 40);
+    defer r.end();
+    for (0..4) |_| {
+        start.set(if (r.m.base.tp.rank == 0) start.plain else 0);
+        try testing.expect(try r.play(.{ .who = &.{0}, .cap = 0 }));
+    }
+    try testing.expectEqual(false, r.m.rounds.?.alike.?);
+    try testing.expectEqual(0, r.m.rounds.?.records.get(r.slots[0]).?.tally.steps);
+}
+
 /// The plugin's forward, which fails once it has written its caches.
 fn breaksOff(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
     const v = Host.served.forward(m, f, out);
@@ -595,6 +744,54 @@ test "hy41_tp: two ranks decode the same however the starts of their rounds are 
         try testing.expectEqual(parts & start.history != 0, start.used.history > 0);
         try testing.expectEqual(parts & start.tables != 0, start.used.tables > 0);
     }
+}
+
+test "hy41_tp: plain steps begun behind the one before say the same, whatever comes in place of the next" {
+    defer start.set(null);
+    var caches: [2]u64 = undefined;
+    for ([_]u8{ 0, start.plain, start.plain | start.history | start.tables }) |parts| {
+        start.set(parts);
+        var p: Pair = .{ .job = &steps };
+        try p.open(.{ .drafts = true }, null);
+        defer p.close();
+        try p.both();
+        if (parts == 0) {
+            caches = Left.caches;
+            for (Left.tallies) |x| for (x) |t| try testing.expectEqualDeep(start.Tally{}, t);
+            continue;
+        }
+        try testing.expectEqualDeep(caches, Left.caches);
+        for (Left.tallies) |x| for (x, [_]start.Tally{
+            .{ .steps = 48, .begun = 48, .taken = 47 },
+            // One goes to the watched step, one to each second step behind another call.
+            .{ .steps = 53, .begun = 53, .taken = 50 },
+            .{ .steps = 55, .begun = 55, .taken = 51 },
+            .{ .steps = 57, .begun = 57, .taken = 52 },
+            .{ .steps = 60, .begun = 60, .taken = 54 },
+            .{ .steps = 66, .begun = 66, .taken = 55 },
+            .{ .steps = 5, .begun = 5, .taken = 4 },
+        }) |got, want| try testing.expectEqualDeep(want, got);
+        // Layer 0's row is written for good behind the last layer; then the next step begins.
+        try testing.expectEqualSlices(u32, &.{ 1, 2, 3, 4, 5, 0, 0 }, Appends.layers[0..Appends.n]);
+    }
+}
+
+test "hy41_tp: plain steps of one machine alone begin early too" {
+    defer start.set(null);
+    start.set(start.plain);
+    var b: Bench = undefined;
+    try b.open(.{ .drafts = true }, null, null);
+    defer b.close();
+    try steps(&b);
+    try testing.expectEqual(47, Left.tallies[0][0].taken);
+}
+
+test "hy41_tp: of two ranks set unlike neither begins plain steps early" {
+    defer start.set(null);
+    var p: Pair = .{ .job = &unlike };
+    try p.open(.{ .drafts = true }, null);
+    defer p.close();
+    try p.both();
 }
 
 test "hy41_tp: two ranks run the same draft rounds of 17, 24 and 32 requests that come and go" {
