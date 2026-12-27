@@ -22,20 +22,17 @@ const retry_every = 31;
 /// The requests whose records are kept: with more of them alive than a round takes, groups draft in turn.
 const max_records = 4 * max_requests;
 
-/// A round's time by its rows, in ms, on two M5 Ultra over Thunderbolt. One rank's part is measured up to 64 rows, the
-/// link's is an estimate. Only the ratios matter.
+/// A round's time by its rows, in ms, on two M5 Ultra over Thunderbolt. One rank's part is measured up to 256 rows: a
+/// further one costs 1.19 ms from 64 to 192, 1.64 behind them. The link's part is an estimate. Only the ratios matter.
 const Cost = struct {
     fixed: f32,
     row: f32,
 
     const exact: Cost = .{ .fixed = 15, .row = 4.4 };
     const wide: Cost = .{ .fixed = 91, .row = 1.22 };
-    /// Computed, not timed: most experts are read already, so a further row brings few new ones, but the BF16 weights are
-    /// read once more for every 64 rows (`rank.thin`).
-    const crowd: Cost = .{ .fixed = 138, .row = 0.59 };
 
     fn of(rows: usize) f32 {
-        const c: Cost = if (rows <= exact_rows) exact else if (rows <= 64) wide else crowd;
+        const c: Cost = if (rows <= exact_rows) exact else wide;
         return c.fixed + c.row * @as(f32, @floatFromInt(rows));
     }
 };
