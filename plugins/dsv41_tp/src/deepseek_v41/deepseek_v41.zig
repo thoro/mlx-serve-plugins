@@ -26,6 +26,7 @@ const system = @import("mlx_serve").system;
 const glm5 = @import("../glm5_next/expand.zig");
 const mxfp8_qmv = @import("mlx_serve").blocks.qmm.mxfp8_qmv;
 const dkern = @import("decode/decode.zig");
+const engram_parts = @import("engram_parts.zig");
 const batch = @import("batch.zig");
 const dspark = @import("dspark.zig");
 const round_gaps = @import("round_gaps.zig");
@@ -80,7 +81,7 @@ pub const Scope = struct {
     a: std.mem.Allocator,
     s: S,
     items: std.ArrayList(A) = .empty,
-    /// In the step of a row alone (`blockFused`), which has launches of its own. A wider step that launches single rows
+    /// In the step of a row alone (`Spans.lone`, `blockFused`), which has launches of its own. A wider step that launches single rows
     /// keeps the kernels of the step.
     lone: bool = false,
 
@@ -110,6 +111,22 @@ pub const Scope = struct {
         var o = mlx.mlx_array_new();
         _ = mlx.mlx_array_set(&o, x);
         return o;
+    }
+    /// `a` and `b` through one node on `a`'s stream: a reader of the second comes behind what makes `a`, on that stream.
+    pub fn beside(sc: *Scope, a: A, b: A) ![2]A {
+        const iv = mlx.mlx_vector_array_new_data(&[_]A{ a, b }, 2);
+        defer _ = mlx.mlx_vector_array_free(iv);
+        const first = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(first);
+        var ov = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(ov);
+        try mlx.check(mlx.mlx_depends(&ov, iv, first));
+        var both: [2]A = undefined;
+        for (&both, 0..) |*o, k| {
+            var y = mlx.mlx_array_new();
+            o.* = try sc.res(mlx.mlx_vector_array_get(&y, ov, k), &y);
+        }
+        return both;
     }
     pub fn op1(sc: *Scope, comptime func: anytype, x: A) !A {
         var o = mlx.mlx_array_new();
@@ -413,6 +430,8 @@ pub const Layer = struct {
 pub const EngramLayer = struct {
     layer: usize,
     wkv: Lin,
+    /// This rank's half of `wkv`'s outputs, a view of it, for a row alone; null: both ranks compute the whole (engram_parts.zig).
+    half: ?Lin = null,
     qk: A, // f32 [hc, dim]: q_weight * k_weight
     table: engram.Table,
 };
@@ -1675,6 +1694,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     }
     try evalWeights(m);
     try packGates(m);
+    try halveEngrams(m);
     try keepDense(m);
     keepEngramScales(m);
     // The gemv twin's launches for the indexer's linears and each Engram layer's plain wkv compiled now, not in a
@@ -1711,6 +1731,19 @@ fn evalWeights(m: *Dsv41Model) !void {
     for (m.engrams) |e| try collectArrays(m.gpa, &xs, .{ e.wkv, e.qk });
     if (m.dspark) |d| try collectArrays(m.gpa, &xs, d.heads);
     try evalAll(xs.items);
+}
+
+/// Each Engram layer's `half`, where its projection can be cut (`engram_parts.mine`). A view of `wkv`: no memory of its own.
+fn halveEngrams(m: *Dsv41Model) !void {
+    for (m.engrams) |*e| {
+        var sc = Scope.init(m.gpa, m.s);
+        defer sc.deinit();
+        var h = try engram_parts.mine(&sc, &e.wkv, m.tp.rank, m.tp.size) orelse continue;
+        try evalAll(&.{ h.w, h.s });
+        h.w = try m.own(sc.out(h.w));
+        h.s = try m.own(sc.out(h.s));
+        e.half = h;
+    }
 }
 
 /// A tensor pair's encoder layers' linears a wide prompt layer runs dense (`Lin.dense`) held dequantized from the load
@@ -5034,7 +5067,7 @@ fn seqGatherOne(sc: *Scope, r: seq_split.Rows, total: usize, x: A) !A {
 }
 
 /// Every tensor rank's `x` stacked on axis 0 in rank order (`ClusterHooksState.tp_gather`); the ranks' shapes match.
-fn tpGather(sc: *Scope, x: A) !A {
+pub fn tpGather(sc: *Scope, x: A) !A {
     const gather = clusterHooks().tp_gather orelse return error.DsvTpNotJoined;
     return sc.keep(try gather(x));
 }
@@ -5058,7 +5091,7 @@ fn moePartialHeads(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, idx
 /// turns the rows into one key per copy plus a shared value, and the gate is
 /// sigmoid of the signed sqrt of a per-copy normalized stream-key dot.
 pub fn engramApply(sc: *Scope, m: *const Dsv41Model, e: *const EngramLayer, x: A, rows: A) !A {
-    const kv = try engramWkv(sc, e, try sc.astype(rows, m.act));
+    const kv = try engramWkv(sc, e, try sc.astype(rows, m.act), x);
     return engramGate(sc, m, e.qk, x, kv);
 }
 
@@ -5066,9 +5099,11 @@ pub fn engramApply(sc: *Scope, m: *const Dsv41Model, e: *const EngramLayer, x: A
 const engram_twin_rows: usize = 16;
 /// An Engram layer's `wkv`, a plain half-type linear, over 2 to `engram_twin_rows` rows on the batched gemv twin
 /// (gemv_twin.zig), each row MLX's one-row words.
-/// One row (MLX's gemv: the same words), a wider call and a call the twin declines keep `wkv.apply`.
-fn engramWkv(sc: *Scope, e: *const EngramLayer, x: A) !A {
+/// One row (MLX's gemv: the same words), a wider call and a call the twin declines keep `wkv.apply`. The step of a row alone
+/// takes an mxfp8 weight in halves, one a rank (engram_parts.zig); `stream` is the hidden state the rows are for.
+pub fn engramWkv(sc: *Scope, e: *const EngramLayer, x: A, stream: A) !A {
     const l = &e.wkv;
+    if (sc.lone) if (e.half) |*h| if (try engram_parts.halved(sc, h, x, stream)) |y| return y;
     const rows = dim(x, 0);
     if (l.s.ctx == null and rows >= 2 and rows <= engram_twin_rows) {
         if (try gtwin.linear(sc.s, x, l.w)) |y| return try sc.keep(y);
@@ -5774,6 +5809,7 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const 
     defer flight.deinit();
     sp.flight = &flight;
     sp.prefetch = prefetch;
+    sp.lone = L == 1 and tail == null and pics.keys.len == 0 and compiledAt(m, 1);
     if (eng_owned) |r| sp.grid = .{ .at = p0, .first = r.start / span };
 
     const enc_hi = if (tail != null or want == .encode) m.ced_split.? else m.n_layers;
@@ -5876,7 +5912,9 @@ pub fn runLayers(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const 
             // layer's evaluation frees each one when its consumers are done.
             var sc = Scope.init(gpa, m.s);
             defer sc.deinit();
+            sc.lone = sp.lone;
             var x = try spanIn(&sc, m, sp, li, k);
+            sc.lone = false;
             const lo_k, const hi_k = sp.bounds(k);
             var sh: Shared = .{ .topk = sp.topks[k], .cand = sp.cands[k], .floor = sp.floor, .img = try sp.imgOf(&sc, lo_k, hi_k) };
             var pre = sp.pres[k];
@@ -6691,6 +6729,8 @@ pub const Spans = struct {
     main: []A = &.{},
     /// Whether each row is a picture's, `[L]` bool; none: the rows hold none.
     img: A = none,
+    /// One text row of one state, whose layers `blockFused` takes.
+    lone: bool = false,
 
     /// Rows `[lo, hi)` of `img`.
     fn imgOf(sp: *const Spans, sc: *Scope, lo: usize, hi: usize) !A {

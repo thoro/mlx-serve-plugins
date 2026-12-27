@@ -401,17 +401,25 @@ fn v41ReleaseLayer(p: *Pack, pfx: []const u8, ratio: u8, kv: bool, ix: bool) !vo
 
 /// A pack in the release's formats (`v41_release_config`), about 200 MB: for the tests, not for a server.
 pub fn v41ReleaseFiles(a: std.mem.Allocator, seed: u64) ![]const File {
-    return v41ReleasePack(a, seed, v41_release_config, 0, false);
+    return v41ReleasePack(a, seed, v41_release_config, 0, false, false);
 }
 
 const release_dspark_config = dsparkConfig(v41_release_config, "0, 2, 2, 1, 1", "3, 4", 4, 2);
 
 /// `v41ReleaseFiles` with two DSpark stages, under the release's names.
 pub fn v41ReleaseDsparkFiles(a: std.mem.Allocator, seed: u64) ![]const File {
-    return v41ReleasePack(a, seed, release_dspark_config, 2, true);
+    return v41ReleasePack(a, seed, release_dspark_config, 2, true, false);
 }
 
-fn v41ReleasePack(a: std.mem.Allocator, seed: u64, config: []const u8, stages: usize, peaked: bool) ![]const File {
+/// `v41ReleaseDsparkFiles` with Engram tables at layers 1 and 4: four heads over 2- and 3-grams, and the release's mxfp8
+/// projection of 256 columns.
+pub fn v41ReleaseEngramFiles(a: std.mem.Allocator, seed: u64) ![]const File {
+    const keys = ", \"engram_layer_ids\": [1, 4], \"engram_num_embeddings\": [928, 1278], \"engram_max_ngram_size\": 3, \"engram_vocab_size\": 101, " ++
+        "\"engram_n_heads\": 4, \"engram_head_dim\": 32, \"engram_pad_token_id\": 263, \"engram_compressed_vocab_size\": 320}}";
+    return v41ReleasePack(a, seed, comptime release_dspark_config[0 .. release_dspark_config.len - 2] ++ keys, 2, true, true);
+}
+
+fn v41ReleasePack(a: std.mem.Allocator, seed: u64, config: []const u8, stages: usize, peaked: bool, tables: bool) ![]const File {
     var p = Pack.init(a, seed);
     try p.affine("embed", &.{v41_vocab}, 1024, 8, 64);
     if (peaked) try p.peaked("head", v41_vocab, 1024, 8, 64, 5, 7, 1.0) else try p.affine("head", &.{v41_vocab}, 1024, 8, 64);
@@ -432,10 +440,43 @@ fn v41ReleasePack(a: std.mem.Allocator, seed: u64, config: []const u8, stages: u
         try p.dense("mtp.1.markov_head.markov_w2.weight", &.{ v41_vocab, ds_rank }, 0.01, 0, true);
         try p.dense("mtp.1.confidence_head.proj.weight", &.{ 1, 1024 + ds_rank }, 0.1, 0, true);
     }
-    return a.dupe(File, &.{
-        .{ .name = "config.json", .bytes = config },
-        .{ .name = "model.safetensors", .bytes = try p.bytes() },
-    });
+    var out: std.ArrayList(File) = .empty;
+    try out.append(a, .{ .name = "config.json", .bytes = config });
+    if (tables) {
+        for ([_]u32{ 1, 4 }, [_]u64{ 928, 1278 }) |li, rows| {
+            var buf: [64]u8 = undefined;
+            try p.norm(try std.fmt.bufPrint(&buf, "layers.{d}.engram.k_weight", .{li}), 1024);
+            try p.dense(try std.fmt.bufPrint(&buf, "layers.{d}.engram.q_weight", .{li}), &.{ 4, 1024 }, 0.1, 1, true);
+            try p.mxfp8(try std.fmt.bufPrint(&buf, "layers.{d}.engram.wkv", .{li}), &.{5 * 1024}, 8 * 32);
+            try out.append(a, .{ .name = try std.fmt.allocPrint(a, "engram/layer{d}.bin", .{li}), .bytes = try tableRows(&p, rows) });
+        }
+        try out.appendSlice(a, &.{
+            .{ .name = "engram/engram-manifest.json", .bytes =
+            \\{"layers":[{"layer_id":1,"file":"layer1.bin","rows":928,"record_bytes":33,"quant":{"bits":8,"group_size":32,"mode":"mxfp8","head_dim":32}},
+            \\{"layer_id":4,"file":"layer4.bin","rows":1278,"record_bytes":33,"quant":{"bits":8,"group_size":32,"mode":"mxfp8","head_dim":32}}]}
+            },
+            .{ .name = "engram-token-map.u32", .bytes = try sameTokens(a) },
+        });
+    }
+    try out.append(a, .{ .name = "model.safetensors", .bytes = try p.bytes() });
+    return out.items;
+}
+
+/// `rows` records of an Engram table: 32 random mxfp8 codes and a scale of one.
+fn tableRows(p: *Pack, rows: u64) ![]u8 {
+    const table = try p.a.alloc(u8, rows * 33);
+    for (0..rows) |r| {
+        for (table[r * 33 ..][0..32]) |*c| c.* = (@as(u8, p.rnd.random().int(u1)) << 7) | (@as(u8, p.rnd.random().intRangeAtMost(u8, 6, 8)) << 3) | p.rnd.random().int(u3);
+        table[r * 33 + 32] = 127;
+    }
+    return table;
+}
+
+/// An Engram token map that maps every id to itself.
+fn sameTokens(a: std.mem.Allocator) ![]const u8 {
+    const map = try a.alloc(u32, v41_vocab);
+    for (map, 0..) |*v, i| v.* = std.mem.nativeToLittle(u32, @intCast(i));
+    return std.mem.sliceAsBytes(map);
 }
 
 /// The byte vocabulary's special tokens, so a server can tokenize and chat over the pack.
@@ -505,22 +546,15 @@ fn v41EngramPack(a: std.mem.Allocator, seed: u64, base: []const u8, stages: usiz
         try p.norm(try std.fmt.bufPrint(&buf, "layers.{d}.engram.k_weight", .{li}), v41_d);
         try p.dense(try std.fmt.bufPrint(&buf, "layers.{d}.engram.q_weight", .{li}), &.{ 4, v41_d }, 0.1, 1, true);
         try p.dense(try std.fmt.bufPrint(&buf, "layers.{d}.engram.wkv.weight", .{li}), &.{ 5 * v41_d, 4 * 32 }, 0.15, 0, true);
-        const table = try a.alloc(u8, rows * 33);
-        for (0..rows) |r| {
-            for (table[r * 33 ..][0..32]) |*c| c.* = (@as(u8, p.rnd.random().int(u1)) << 7) | (@as(u8, p.rnd.random().intRangeAtMost(u8, 6, 8)) << 3) | p.rnd.random().int(u3);
-            table[r * 33 + 32] = 127;
-        }
-        try out.append(a, .{ .name = try std.fmt.allocPrint(a, "engram/layer{d}.bin", .{li}), .bytes = table });
+        try out.append(a, .{ .name = try std.fmt.allocPrint(a, "engram/layer{d}.bin", .{li}), .bytes = try tableRows(&p, rows) });
     }
     const manifest =
         \\{"layers":[{"layer_id":1,"file":"layer1.bin","rows":420,"record_bytes":33,"quant":{"bits":8,"group_size":32,"mode":"mxfp8","head_dim":32}},
         \\{"layer_id":3,"file":"layer3.bin","rows":508,"record_bytes":33,"quant":{"bits":8,"group_size":32,"mode":"mxfp8","head_dim":32}}]}
     ;
-    const map = try a.alloc(u32, v41_vocab);
-    for (map, 0..) |*v, i| v.* = std.mem.nativeToLittle(u32, @intCast(i));
     try out.appendSlice(a, &.{
         .{ .name = "engram/engram-manifest.json", .bytes = manifest },
-        .{ .name = "engram-token-map.u32", .bytes = std.mem.sliceAsBytes(map) },
+        .{ .name = "engram-token-map.u32", .bytes = try sameTokens(a) },
         .{ .name = "model.safetensors", .bytes = try p.bytes() },
     });
     return out.items;

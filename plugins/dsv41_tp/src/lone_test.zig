@@ -7,6 +7,7 @@ const mlx = kit.mlx;
 const device = kit.mlx_device;
 const dsv41 = @import("deepseek_v41/deepseek_v41.zig");
 const dkern = @import("deepseek_v41/decode/decode.zig");
+const parts = @import("deepseek_v41/engram_parts.zig");
 const Rig = @import("batch_test.zig").Rig;
 const testing = std.testing;
 
@@ -280,5 +281,32 @@ pub fn twins(comptime P: type, comptime pack: anytype) !void {
         defer sc.lone = false;
         try expectSame(&want, &.{try run(&sc, k, act, &e, &unit)});
         try expectOther(&want, &.{try run(&sc, wrong, act, &e, &unit)});
+    }
+}
+
+/// The Engram projection at the release's size, cut by outputs: halves, smaller pieces, single tiles at both ends. Two
+/// neighbouring pieces traded must show.
+pub fn cuts() !void {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
+    var rnd: std.Random.DefaultPrng = .init(1227);
+    const n = 25600;
+    for (0..2) |_| {
+        var sc = Scope.init(gpa, mlx.gpuStream());
+        defer sc.deinit();
+        const e = try parts.sample(&sc, rnd.random(), n, 6144);
+        const want = try e.l.apply(&sc, e.x);
+        for ([_]usize{ n / 2, 1256, 312 }) |cols| {
+            var got: std.ArrayList(A) = .empty;
+            defer got.deinit(gpa);
+            for ([_][2]usize{ .{ 0, parts.tile }, .{ n - parts.tile, n } }) |end| {
+                const y = try (try parts.view(&sc, &e.l, end[0], end[1])).apply(&sc, e.x);
+                try expectSame(&.{try sc.slice(want, 1, end[0], end[1])}, &.{y});
+            }
+            var at: usize = 0;
+            while (at < n) : (at += cols) try got.append(gpa, try (try parts.view(&sc, &e.l, at, @min(n, at + cols))).apply(&sc, e.x));
+            try expectSame(&.{want}, &.{try sc.concat(got.items, 1)});
+            std.mem.swap(A, &got.items[0], &got.items[1]);
+            try expectOther(&.{want}, &.{try sc.concat(got.items, 1)});
+        }
     }
 }

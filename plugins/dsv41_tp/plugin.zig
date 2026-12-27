@@ -1549,6 +1549,7 @@ test {
     _ = @import("src/deepseek_v41/vision.zig");
     _ = @import("src/deepseek_v41/engram.zig");
     _ = @import("src/deepseek_v41/engram_wide.zig");
+    _ = @import("src/deepseek_v41/engram_parts.zig");
     _ = @import("src/deepseek_v41/prompt/seq_split.zig");
     _ = @import("src/deepseek_v41/prompt/chunk_plan.zig");
     _ = @import("src/wide_tail.zig");
@@ -1570,6 +1571,18 @@ test "dsv41_tp lone row: wo_a in tiles gives the words of the launch that more r
 
 test "dsv41_tp lone row: down with shared activations gives the words of the launch that more rows take" {
     try lone_test.twins(Driven, fixture.v41ReleaseFiles);
+}
+
+test "dsv41_tp lone row: the Engram projection cut by outputs gives the whole product's words" {
+    try lone_test.cuts();
+}
+
+test "dsv41_tp lone row: a pair that halves the Engram projections ends on the logits of one that does not" {
+    try pair_test.engramSteps(Driven, fixture.v41ReleaseEngramFiles);
+}
+
+test "dsv41_tp lone row: the Engram halves on a CPU pair give the whole product and one order of link calls" {
+    try pair_test.engramLink();
 }
 
 test "dsv41_tp prefix: module-owned text cache is available to the tensor host" {

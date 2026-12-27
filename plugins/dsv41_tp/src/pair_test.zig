@@ -7,6 +7,7 @@ const mlx = kit.mlx;
 const device = kit.mlx_device;
 const dsv41 = @import("deepseek_v41/deepseek_v41.zig");
 const digest = @import("draft_test.zig").digest;
+const engram_parts = @import("deepseek_v41/engram_parts.zig");
 const Apart = @import("batch_test.zig").Apart;
 const testing = std.testing;
 
@@ -22,6 +23,8 @@ const Group = struct {
     var cpu: ?mlx.mlx_stream = null;
     var parts: [2]std.ArrayList(A) = @splat(.empty);
     var prev: [2]std.ArrayList(A) = @splat(.empty);
+    /// Each rank's collectives in this run, in their order: `S` a sum, `G` a gather.
+    var calls: [2]std.ArrayList(u8) = @splat(.empty);
 
     fn ops(r: u32) abi.DistOps {
         return .{ .rank = r, .world_size = 2, .all_sum = &sum, .all_gather = &gather };
@@ -29,6 +32,7 @@ const Group = struct {
 
     fn begin(r: usize) void {
         rank = r;
+        calls[r].clearRetainingCapacity();
         clear(&prev[r]);
         std.mem.swap(std.ArrayList(A), &prev[r], &parts[r]);
     }
@@ -39,6 +43,10 @@ const Group = struct {
             l.deinit(testing.allocator);
             l.* = .empty;
         };
+        for (&calls) |*c| {
+            c.deinit(testing.allocator);
+            c.* = .empty;
+        }
     }
 
     fn clear(l: *std.ArrayList(A)) void {
@@ -70,6 +78,7 @@ const Group = struct {
     }
 
     fn combine(x: A, comptime gathers: bool) !A {
+        try calls[rank].append(testing.allocator, if (gathers) 'G' else 'S');
         const both = try meet(x);
         defer for (both) |a| {
             _ = mlx.mlx_array_free(a);
@@ -465,6 +474,245 @@ fn startSteps(comptime P: type, pair: *Pair(P), prompt: []const u32) !void {
         try testing.expectEqualDeep(P.early.Tally.Count{ .ran = Program.steps, .begun = Program.steps, .taken = Program.steps - 3 }, on);
     }
 }
+
+/// A row alone on a pack with the release's Engram projections, each rank half of them: the logits and state of a pair
+/// that projects them whole, with a gather a table more and the same sums. A rank that takes the other's half must show. Then
+/// the same steps begun early.
+pub fn engramSteps(comptime P: type, comptime pack: anytype) !void {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    var pair: Pair(P) = undefined;
+    try pair.open(pack, true);
+    defer pair.close();
+    const prompt = [_]u32{ 11, 48, 85, 26, 63, 4, 41 };
+    const Program = struct {
+        const steps = 3;
+        logits: [2][steps]A = @splat(@splat(.{ .ctx = null })),
+        left: [2][steps]u64 = undefined,
+        sums: usize = 0,
+        gathers: usize = 0,
+
+        fn run(p: *@This(), r: usize, m: *P.Model) !void {
+            _ = mlx.mlx_array_free(try P.forward(m, 1, &prompt, 0, .last_row, null));
+            defer P.table.release_slot.?(m, 1);
+            const before = Group.calls[r].items.len;
+            for (&p.logits[r], &p.left[r], 0..) |*o, *left, t| {
+                const id: u32 = @intCast((5 + 37 * t) % 96);
+                const y = try P.forward(m, 1, &.{id}, prompt.len + t, .last_row, null);
+                dsv41.hold(o, y);
+                _ = mlx.mlx_array_free(y);
+                try mlx.check(mlx.mlx_array_eval(o.*));
+                left.* = try digest(m.mdl, m.slots.get(1).?);
+            }
+            const mine = Group.calls[r].items[before..];
+            p.sums = std.mem.countScalar(u8, mine, 'S');
+            p.gathers = mine.len - p.sums;
+        }
+
+        fn free(p: *@This()) void {
+            for (&p.logits) |*row| for (row) |*y| dsv41.hold(y, .{ .ctx = null });
+        }
+
+        fn alike(p: *const @This(), o: *const @This()) !bool {
+            for (p.logits, o.logits) |a, b| for (a, b) |x, y| if (!try same(x, y)) return false;
+            return std.meta.eql(p.left, o.left);
+        }
+    };
+    var halves: [2][2]dsv41.Lin = undefined;
+    for (pair.ranks, &halves) |m, *mine| {
+        try testing.expectEqual(2, m.mdl.engrams.len);
+        for (m.mdl.engrams, mine) |*e, *h| {
+            h.* = e.half orelse return error.NotHalved;
+            e.half = null;
+        }
+    }
+    var want: Program = .{};
+    defer want.free();
+    try pair.settle(&want);
+    for (pair.ranks, halves) |m, mine| for (m.mdl.engrams, mine) |*e, h| {
+        e.half = h;
+    };
+    var got: Program = .{};
+    defer got.free();
+    try pair.settle(&got);
+    try testing.expect(try got.alike(&want));
+    try testing.expectEqualStrings(Group.calls[0].items, Group.calls[1].items);
+    try testing.expectEqual(want.sums, got.sums);
+    try testing.expectEqual(want.gathers + 2 * Program.steps, got.gathers);
+    {
+        const e = &pair.ranks[1].mdl.engrams[1];
+        e.half = halves[0][1];
+        defer e.half = halves[1][1];
+        var bad: Program = .{};
+        defer bad.free();
+        try pair.settle(&bad);
+        if (try bad.alike(&want)) return error.FaultNotSeen;
+    }
+    try startSteps(P, &pair, &prompt);
+}
+
+/// The halves on a CPU pair without a model: stand-in layers with the model's two sums each, tables at layers 1 and 6. They
+/// give the whole product's words, leave the stream alone and call the link in the declared order, the same on both ranks.
+/// A half taken twice shows.
+pub fn engramLink() !void {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    Group.cpu = s;
+    defer Group.cpu = null;
+    defer Group.leave();
+    defer dsv41.clusterHooks().* = .{};
+    dsv41.clusterHooks().* = .{
+        .tp_sum = struct {
+            fn call(x: A) !A {
+                return Group.combine(x, false);
+            }
+        }.call,
+        .tp_gather = struct {
+            fn call(x: A) !A {
+                return Group.combine(x, true);
+            }
+        }.call,
+    };
+    var sc = dsv41.Scope.init(testing.allocator, s);
+    defer sc.deinit();
+    var rnd: std.Random.DefaultPrng = .init(1227);
+    const a = try engram_parts.sample(&sc, rnd.random(), 160, 256);
+    const b = try engram_parts.sample(&sc, rnd.random(), 160, 256);
+    const want = [2]A{ try a.l.apply(&sc, a.x), try b.l.apply(&sc, b.x) };
+    var engrams: [2][2]dsv41.EngramLayer = undefined;
+    for (&engrams, 0..) |*es, r| for (es, [_]usize{ 1, 6 }, [_]dsv41.Lin{ a.l, b.l }) |*e, li, l| {
+        e.layer = li;
+        e.wkv = l;
+        e.half = (try engram_parts.mine(&sc, &l, r, 2)).?;
+        try dsv41.evalAll(&.{ e.half.?.w, e.half.?.s });
+    };
+    const Run = struct {
+        kv: [2]A = @splat(.{ .ctx = null }),
+        x: A = .{ .ctx = null },
+
+        fn free(o: *@This()) void {
+            for ([_]*A{ &o.kv[0], &o.kv[1], &o.x }) |y| dsv41.hold(y, .{ .ctx = null });
+        }
+
+        fn run(o: *@This(), m: *const dsv41.Dsv41Model, rows: [2]A, lone: bool) !void {
+            var in = dsv41.Scope.init(testing.allocator, m.s);
+            defer in.deinit();
+            in.lone = lone;
+            var x = try in.ones(&.{ 1, 32 }, .float32);
+            for (0..8) |li| {
+                for (m.engrams, rows, &o.kv) |*e, row, *kv| if (e.layer == li) {
+                    dsv41.hold(kv, try dsv41.engramWkv(&in, e, row, x));
+                    // The gate reads the projection.
+                    x = (try in.beside(kv.*, x))[1];
+                };
+                for (0..2) |_| {
+                    const mine = try in.mul(x, try in.f(if (m.tp.rank == 0) 0.375 else 0.625));
+                    x = try in.astype(try dsv41.tpDecodeSum(&in, m, mine), .float32);
+                    x = try in.mul(x, try in.f(1.0625));
+                }
+            }
+            dsv41.hold(&o.x, x);
+        }
+    };
+    var models: [2]dsv41.Dsv41Model = undefined;
+    for (&models, 0..) |*m, r| {
+        m.s = s;
+        m.act = .bfloat16;
+        m.tp = .{ .rank = @intCast(r), .size = 2 };
+    }
+    var plain: Run = .{};
+    defer plain.free();
+    for ([_]struct { lone: bool, wrong: bool = false, order: []const u8 }{
+        .{ .lone = false, .order = "SSSSSSSSSSSSSSSS" },
+        .{ .lone = true, .order = "SSGSSSSSSSSSSGSSSS" },
+        .{ .lone = true, .wrong = true, .order = "SSGSSSSSSSSSSGSSSS" },
+    }) |c| {
+        for (&models, 0..) |*m, r| m.engrams = &engrams[if (c.wrong) 0 else r];
+        var got: [2]Run = .{ .{}, .{} };
+        defer for (&got) |*g| g.free();
+        for (0..Group.parts[0].items.len + 40) |pass| {
+            for (&got, &models, 0..) |*g, *m, r| {
+                Group.begin(r);
+                try g.run(m, .{ a.x, b.x }, c.lone);
+                try dsv41.evalAll(&.{ g.x, g.kv[0], g.kv[1] });
+            }
+            if (pass > 0 and try Group.settled()) break;
+        }
+        try testing.expect(try Group.settled());
+        for (Group.calls) |calls| try testing.expectEqualStrings(c.order, calls.items);
+        if (plain.x.ctx == null) dsv41.hold(&plain.x, got[0].x);
+        for (got) |g| {
+            try testing.expect(try same(plain.x, g.x));
+            try testing.expectEqual(!c.wrong, try same(want[0], g.kv[0]) and try same(want[1], g.kv[1]));
+        }
+        // The same graphs over a link that runs when MLX evaluates it: each call waits for the one before by data.
+        const eager = dsv41.clusterHooks().*;
+        defer dsv41.clusterHooks().* = eager;
+        dsv41.clusterHooks().* = .{ .tp_sum = LazyLink.sum, .tp_gather = LazyLink.gather };
+        for (&models) |*m| {
+            LazyLink.open(s);
+            defer LazyLink.close();
+            var g: Run = .{};
+            defer g.free();
+            try g.run(m, .{ a.x, b.x }, c.lone);
+            try LazyLink.chained(c.order.len);
+        }
+    }
+}
+
+/// A link that is a lazy node on a stream of its own.
+const LazyLink = struct {
+    var link: mlx.mlx_stream = undefined;
+    var ends: std.ArrayList([2]A) = .empty;
+
+    fn open(s: mlx.mlx_stream) void {
+        link = s;
+    }
+
+    fn close() void {
+        for (ends.items) |e| for (e) |x| {
+            _ = mlx.mlx_array_free(x);
+        };
+        ends.deinit(testing.allocator);
+        ends = .empty;
+    }
+
+    fn keep(x: A, o: A) !A {
+        var e = [2]A{ mlx.mlx_array_new(), mlx.mlx_array_new() };
+        for (&e, [_]A{ x, o }) |*h, y| _ = mlx.mlx_array_set(h, y);
+        try ends.append(testing.allocator, e);
+        return o;
+    }
+
+    fn sum(x: A) !A {
+        var o = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_add(&o, x, x, link));
+        return keep(x, o);
+    }
+
+    fn gather(x: A) !A {
+        const two = mlx.mlx_vector_array_new_data(&.{ x, x }, 2);
+        defer _ = mlx.mlx_vector_array_free(two);
+        var o = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_concatenate_axis(&o, two, 0, link));
+        return keep(x, o);
+    }
+
+    fn there(x: A) !bool {
+        var y = false;
+        try mlx.check(mlx._mlx_array_is_available(&y, x));
+        return y;
+    }
+
+    /// Making a call's input made the result of the call before it, and no later one.
+    fn chained(n: usize) !void {
+        try testing.expectEqual(n, ends.items.len);
+        for (ends.items, 0..) |e, k| {
+            try mlx.check(mlx.mlx_array_eval(e[0]));
+            if (k > 0) try testing.expect(try there(ends.items[k - 1][1]));
+            try testing.expect(!try there(e[1]));
+        }
+    }
+};
 
 /// A CPU pair with identity embeddings and trunk heads. The Markov head strongly prefers
 /// (previous id + 1) % 8. This crosses the shard boundary in both directions. No Metal layers
