@@ -6,6 +6,7 @@ const kit = @import("mlx_serve");
 const mlx = kit.mlx;
 const device = kit.mlx_device;
 const dsv41 = @import("deepseek_v41/deepseek_v41.zig");
+const dkern = @import("deepseek_v41/decode/decode.zig");
 const Rig = @import("batch_test.zig").Rig;
 const testing = std.testing;
 
@@ -61,6 +62,22 @@ fn Bench(comptime P: type) type {
         fn f32s(b: *Self, sc: *Scope, shape: []const c_int) !A {
             return b.words(sc, shape, .float32, 0x83FFFFFF, 0x3C000000);
         }
+
+        /// An mxfp8 (or, with `four`, mxfp4) weight `[lead.., k]`, no code of it infinite.
+        fn quantized(b: *Self, sc: *Scope, lead: []const c_int, k: c_int, four: bool) !dsv41.Lin {
+            var shape: [4]c_int = undefined;
+            @memcpy(shape[0..lead.len], lead);
+            const sh = shape[0 .. lead.len + 1];
+            sh[lead.len] = if (four) @divExact(k, 8) else @divExact(k, 4);
+            const w = try b.words(sc, sh, .uint32, if (four) 0xFFFFFFFF else 0xBFBFBFBF, 0);
+            sh[lead.len] = @divExact(k, 32);
+            const s = try b.words(sc, sh, .uint8, 0x03030303, 0x76767676);
+            return .{ .w = w, .s = s, .qp = .{ .bits = if (four) 4 else 8, .group_size = 32, .mode = if (four) .mxfp4 else .mxfp8 } };
+        }
+
+        fn fp8(b: *Self, sc: *Scope, lead: []const c_int, k: c_int) !dsv41.Lin {
+            return b.quantized(sc, lead, k, false);
+        }
     };
 }
 
@@ -86,6 +103,17 @@ fn expectSame(want: []const A, got: []const A) !void {
 
 fn expectOther(want: []const A, got: []const A) !void {
     if (try differs(want, got) == null) return error.FaultNotSeen;
+}
+
+/// `x` (evaluated uint32) with one sign bit of every word turned, so every output row shows it.
+fn flipped(sc: *Scope, x: A) !A {
+    const n = mlx.mlx_array_size(x);
+    const vals = try gpa.alloc(u32, n);
+    defer gpa.free(vals);
+    @memcpy(std.mem.sliceAsBytes(vals), mlx.mlx_array_data_uint8(x).?[0 .. 4 * n]);
+    for (vals) |*v| v.* ^= 0x80;
+    const shape = mlx.getShape(x);
+    return sc.keep(mlx.mlx_array_new_data(vals.ptr, shape.ptr, @intCast(shape.len), .uint32));
 }
 
 /// The FFN's front of one row at the release's widths, `count` experts; `gate_pairs` filled in.
@@ -141,4 +169,32 @@ pub fn router(comptime P: type, comptime pack: anytype) !void {
         try testing.expect(try dsv41.ffnPreOne(&sc, &b.m, &f.ly, f.x, f.y, &f.sa, &got));
         try expectOther(&want, &got);
     }
+}
+
+/// wq_b on twice the threadgroups, on a layer without and one with an indexer.
+pub fn query(comptime P: type, comptime pack: anytype) !void {
+    var b: Bench(P) = undefined;
+    try b.open(pack);
+    defer b.close();
+    const m = &b.m;
+    m.cfg.num_attention_heads = 32;
+    for (0..rounds) |i| for (m.layers[0..2]) |*from| {
+        var sc = b.scope();
+        defer sc.deinit();
+        var ly = from.*;
+        ly.wq_b = try b.fp8(&sc, &.{16384}, 1280);
+        const in = [_]A{ try b.bf(&sc, &.{ 1, 1280 }), try b.bf(&sc, &.{ 1, 512 }), try b.f32s(&sc, &.{ 1, 24 }), try sc.ints(&.{@intCast(4000 + 77 * i)}, &.{1}) };
+        const run = struct {
+            fn run(s: *Scope, mdl: *const dsv41.Dsv41Model, l: *const dsv41.Layer, x: [4]A) ![6]A {
+                const w = try dkern.wq_b.run(s, mdl, mdl.dec.wq_b, l, x[0], x[1], x[2], x[3]) orelse return error.Declined;
+                return .{ w.q, w.q_idx orelse w.q, w.kv_row, w.sa.pre, w.sa.post, w.sa.comb };
+            }
+        }.run;
+        const want = try run(&sc, m, &ly, in);
+        sc.lone = true;
+        defer sc.lone = false;
+        try expectSame(&want, &try run(&sc, m, &ly, in));
+        ly.wq_b.w = try flipped(&sc, ly.wq_b.w);
+        try expectOther(&want, &try run(&sc, m, &ly, in));
+    };
 }
