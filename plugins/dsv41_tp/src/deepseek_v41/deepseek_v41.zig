@@ -5200,10 +5200,19 @@ fn blockFused(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: *A, 
     const ao = try fusedAttnOut(sc, m, st, li, &rows, p0, reads, if (sc.lone) &beside else null);
     if (sc.lone) {
         if (beside.z.ctx == null) beside.z = try dkern.in_proj.mixes(sc, &m.dec.in_proj, m, ly, x, pre.*);
-        w.sa = try hcSplitWide(sc, m, beside.z, try hcEps(sc, m));
+        w.sa = beside.sa orelse try hcSplitWide(sc, m, beside.z, try hcEps(sc, m));
     }
     return try tpFfn(sc, m, li, x, try ablation.attn(sc, m, li, try tpSum(sc, m, ao)), &w.sa, pre);
 }
+
+/// For tests: where a lone row's two hc splits run. Each goes beside the launch before the last one of its half, so that between the end
+/// of a half and the wait for its sum stands MLX's hand-over alone. Order only: the words stay.
+pub const hc_splits = struct {
+    /// As in wider steps: beside the last launch, in the way of the wait.
+    pub var last = false;
+    /// The splits moved: the attention's, the experts'.
+    pub var moved: [2]usize = @splat(0);
+};
 
 /// The stream mixes of a lone row's layer, put beside the attention launch, which keeps 8 or 16 threadgroups busy and reads under 1 MB.
 pub const Beside = struct {
@@ -5211,11 +5220,21 @@ pub const Beside = struct {
     pre: A,
     /// The mixes, once launched.
     z: A = none,
+    /// Their split, once launched beside wo_a.
+    sa: ?Split = null,
 
     /// `acc`, the attention's output, for its reader: behind the mixes, which are encoded right behind the attention.
     fn put(b: *Beside, sc: *Scope, m: *const Dsv41Model, li: usize, acc: A) !A {
         b.z = try dkern.in_proj.mixes(sc, &m.dec.in_proj, m, &m.layers[li], try sc.after(b.x, acc), b.pre);
         return (try sc.beside(b.z, acc))[1];
+    }
+
+    /// `oa`, wo_a's output, for its reader: behind the split, which reads the mixes as wo_a reads the attention.
+    fn putSplit(b: *Beside, sc: *Scope, m: *const Dsv41Model, oa: A) !A {
+        if (hc_splits.last) return oa;
+        b.sa = try hcSplitWide(sc, m, b.z, try hcEps(sc, m));
+        hc_splits.moved[0] += 1;
+        return (try sc.beside(b.sa.?.comb, oa))[1];
     }
 };
 
@@ -5344,7 +5363,8 @@ pub fn fusedAttnOut(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, rows: *co
     if (try tailPartials(sc, m, rows.q, ls.win, reads.fresh, reads.comp, reads.topk, p0, scale)) |made| {
         var p = made;
         if (beside) |b| p.acc = try b.put(sc, m, li, p.acc);
-        if (try dkern.wo_a.apply(sc, m, ly, m.dec.wo_a, inv, try attnMeta(sc, m, rows.q, ls.win, reads.comp, reads.topk, p0), p.acc, p.m, p.l)) |oa| {
+        if (try dkern.wo_a.apply(sc, m, ly, m.dec.wo_a, inv, try attnMeta(sc, m, rows.q, ls.win, reads.comp, reads.topk, p0), p.acc, p.m, p.l)) |made_oa| {
+            const oa = if (beside) |b| try b.putSplit(sc, m, made_oa) else made_oa;
             if (sc.lone) if (try ownProduct(sc, &ly.wo_b, oa)) |y| return y;
             return ly.wo_b.apply(sc, oa);
         }
@@ -5368,8 +5388,9 @@ fn tpFfn(sc: *Scope, m: *Dsv41Model, li: usize, x: A, ao: A, sa: *const Split, p
     var p: [7]A = undefined;
     try ffnPre(sc, m, li, x, ao, sa, &p);
     pre.* = p[1];
-    const fused = try moeFused(sc, m, ly, p[4], p[5], p[6]);
-    const part = fused orelse try moePartial(sc, m, ly, p[4], p[5], p[6]);
+    // A lone row's split runs beside `up`: `down` is encoded behind both.
+    const first = if (sc.lone and !hc_splits.last) p[3] else none;
+    const part = try moeFusedBehind(sc, m, ly, p[4], p[5], p[6], first) orelse try moePartial(sc, m, ly, p[4], p[5], p[6]);
     const sum = try tpSum(sc, m, part);
     const sp: Split = .{ .pre = p[1], .post = p[2], .comb = p[3] };
     return hcExpand(sc, p[0], sum, &sp);
@@ -5378,13 +5399,18 @@ fn tpFfn(sc: *Scope, m: *Dsv41Model, li: usize, x: A, ao: A, sa: *const Split, p
 /// The routed and shared rows this rank holds on the fused mxfp4 launches or, from the deal's `from` rows, their twin (the
 /// same words a row), as `[R, dim]`; null where they decline or R passes `tp_moe_cap`.
 pub fn moeFused(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, h: A, idx: A, wts: A) !?A {
+    return moeFusedBehind(sc, m, ly, h, idx, wts, none);
+}
+
+/// `moeFused`; its down launch is encoded behind what makes `first`, if set.
+fn moeFusedBehind(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, h: A, idx: A, wts: A, first: A) !?A {
     const kf = m.dec.moe_fp4;
     const R = dim(h, 0);
     if (m.batch.moe_nax) |nax| if (dkern.moe_nax.serves(R)) {
         if (try dkern.moe_nax.fused(sc, m, kf, nax, ly, h, idx, wts, &m.tp_units[R - 1])) |y| return y;
     };
     if (R == 0 or R > tp_moe_cap) return null;
-    return dkern.moe_fp4.fused(sc, m, kf, ly, h, idx, wts, &m.tp_units[R - 1]);
+    return dkern.moe_fp4.fused(sc, m, kf, ly, h, idx, wts, &m.tp_units[R - 1], first);
 }
 
 /// A block up to its FFN: the stream after attention, the FFN's mix and the

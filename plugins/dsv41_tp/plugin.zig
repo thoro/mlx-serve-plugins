@@ -1406,7 +1406,7 @@ test "dsv41_tp start: layer 0 can run ahead behind a prompt of any length" {
     }
 }
 
-test "dsv41_tp ahead: layers begun and let go leave the state as it was, taken they leave the step's" {
+test "dsv41_tp ahead: layers begun and let go leave the state as it was, taken they leave the step's, for a lone row" {
     var p: abi.Parsed = .{};
     try parsedFixture(&p);
     defer config.freeParsed(&p);
@@ -1417,28 +1417,28 @@ test "dsv41_tp ahead: layers begun and let go leave the state as it was, taken t
 }
 
 // A pack without a drafter runs no round, so it begins nothing.
-test "dsv41_tp ahead: a pair's steps with 2 and 4 layers begun give the tokens and state of layer 0 alone" {
+test "dsv41_tp ahead: a pair's steps with 2 and 4 layers begun give the tokens and state of layer 0 alone, for a lone row" {
     try ahead_test.steps(Driven, fixture.v41DsparkFiles, 4, ahead_test.few, &.{ 2, 4 });
 }
 
-test "dsv41_tp ahead: a pair's steps with 2 and 4 layers begun give the tokens and state of layer 0 alone: with Engram tables" {
+test "dsv41_tp ahead: a pair's steps with 2 and 4 layers begun give the tokens and state of layer 0 alone: with Engram tables, for a lone row" {
     try ahead_test.steps(Driven, fixture.v41EngramDsparkFiles, 3, ahead_test.few, &.{ 2, 4 });
 }
 
-test "dsv41_tp ahead: a pair whose begun layers are thrown away at a wrong token, another request, a stop and a draft round" {
+test "dsv41_tp ahead: a pair whose begun layers are thrown away at a wrong token, another request, a stop and a draft round, for a lone row" {
     try ahead_test.steps(Driven, fixture.v41EngramDsparkFiles, 3, ahead_test.each, &.{4});
 }
 
 // The release packs' drafter reads layer 3, so no more than 3 are begun.
-test "dsv41_tp ahead: the same on the release kernels, with the Engram halves, late windows and sparse hand-overs: with Engram tables" {
+test "dsv41_tp ahead: the same on the release kernels, with the Engram halves, late windows and sparse hand-overs: with Engram tables, for a lone row" {
     try ahead_test.steps(Driven, fixture.v41ReleaseEngramFiles, 3, ahead_test.few, &.{4});
 }
 
-test "dsv41_tp ahead: the same on the release kernels, with the Engram halves, late windows and sparse hand-overs: with a drafter" {
+test "dsv41_tp ahead: the same on the release kernels, with the Engram halves, late windows and sparse hand-overs: with a drafter, for a lone row" {
     try ahead_test.steps(Driven, fixture.v41ReleaseDsparkFiles, 3, ahead_test.few, &.{ 2, 4 });
 }
 
-test "dsv41_tp ahead: the same on a link that runs with the GPU, also with a host that is held until the begun layers have run" {
+test "dsv41_tp ahead: the same on a link that runs with the GPU, also with a host that is held until the begun layers have run, for a lone row" {
     try ahead_test.lazy(Driven, fixture.v41EngramDsparkFiles, 3);
     try ahead_test.lazy(Driven, fixture.v41DsparkFiles, 4);
     try ahead_test.lazy(Driven, fixture.v41ReleaseEngramFiles, 3);
@@ -1624,6 +1624,20 @@ test {
     _ = @import("src/wide_tail.zig");
     _ = @import("src/deepseek_v41/prompt/dense_tiles.zig");
     _ = @import("src/deepseek_v41/prompt/woa_bands.zig");
+}
+
+test "dsv41_tp lone row, splits: a pair's plain steps with the splits out of the link's way end on the logits of the old order" {
+    try pair_test.splitSteps(Driven, fixture.v41ReleaseEngramFiles);
+}
+
+test "dsv41_tp lone row, splits: layers begun ahead, taken and thrown away, give the tokens and state of the old order" {
+    try ahead_test.steps(Driven, fixture.v41ReleaseEngramFiles, 3, ahead_test.each, &.{4});
+}
+
+test "dsv41_tp lone row, splits: restored prompts go on with the words of a cold run" {
+    dsv41.hc_splits.moved = @splat(0);
+    try pair_test.prefixes(Driven, fixture.v41ReleaseEngramFiles);
+    for (dsv41.hc_splits.moved) |n| try testing.expect(n > 0);
 }
 
 test "dsv41_tp lone row: the router that reads eight neighbours at once gives the words of the router that more rows take" {

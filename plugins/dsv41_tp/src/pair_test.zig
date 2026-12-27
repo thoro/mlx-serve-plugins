@@ -479,19 +479,15 @@ fn startSteps(comptime P: type, pair: *Pair(P), prompt: []const u32) !void {
     }
 }
 
-/// A row alone on a pack with the release's Engram projections, each rank half of them and four layers handed over at once: the
-/// logits and state of a pair that projects them whole and hands over each layer, with a gather a table more and the same sums,
-/// also where the steps begin early. A rank that takes the other's half must show.
-pub fn engramSteps(comptime P: type, comptime pack: anytype) !void {
-    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
-    var pair: Pair(P) = undefined;
-    try pair.open(pack, true);
-    defer pair.close();
-    const prompt = [_]u32{ 11, 48, 85, 26, 63, 4, 41 };
-    const Program = struct {
+/// Three plain steps of one request behind a short prompt.
+fn PlainSteps(comptime P: type) type {
+    return struct {
         const steps = 3;
+        const prompt = [_]u32{ 11, 48, 85, 26, 63, 4, 41 };
         /// Greedy steps as the host's rounds without drafts, the first layers of each submitted early.
         early: bool = false,
+        /// The order of `hc_splits.last`, which the steps are compared with.
+        splits_last: bool = false,
         logits: [2][steps]A = @splat(@splat(.{ .ctx = null })),
         ids: [2][steps]u32 = @splat(@splat(0)),
         left: [2][steps]u64 = undefined,
@@ -499,6 +495,8 @@ pub fn engramSteps(comptime P: type, comptime pack: anytype) !void {
         gathers: usize = 0,
 
         fn run(p: *@This(), r: usize, m: *P.Model) !void {
+            dsv41.hc_splits.last = p.splits_last;
+            defer dsv41.hc_splits.last = false;
             _ = mlx.mlx_array_free(try P.forward(m, 1, &prompt, 0, .last_row, null));
             defer P.table.release_slot.?(m, 1);
             P.early.set(if (p.early) P.early.plain else 0);
@@ -536,6 +534,55 @@ pub fn engramSteps(comptime P: type, comptime pack: anytype) !void {
             return std.meta.eql(p.ids, o.ids) and std.meta.eql(p.left, o.left);
         }
     };
+}
+
+/// A lone row's steps with both hc splits out of the way of the link's sums: the logits, state and link calls of steps that split last,
+/// also where the steps begin early. Steps of two rows keep their order.
+pub fn splitSteps(comptime P: type, comptime pack: anytype) !void {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    var pair: Pair(P) = undefined;
+    try pair.open(pack, true);
+    defer pair.close();
+    const moved = &dsv41.hc_splits.moved;
+    for ([_]bool{ false, true }) |early| {
+        moved.* = @splat(0);
+        var want: PlainSteps(P) = .{ .early = early, .splits_last = true };
+        defer want.free();
+        try pair.settle(&want);
+        try testing.expectEqual([2]usize{ 0, 0 }, moved.*);
+        var got: PlainSteps(P) = .{ .early = early };
+        defer got.free();
+        try pair.settle(&got);
+        for (moved) |n| try testing.expect(n > 0);
+        try testing.expect(try got.alike(&want));
+        try testing.expectEqualStrings(Group.calls[0].items, Group.calls[1].items);
+        try testing.expectEqual(want.sums, got.sums);
+        try testing.expectEqual(want.gathers, got.gathers);
+    }
+    const Two = struct {
+        fn run(_: *@This(), _: usize, m: *P.Model) !void {
+            for ([_]u32{ 1, 2 }) |s| _ = try P.start(m, s);
+            defer for ([_]u32{ 1, 2 }) |s| P.table.release_slot.?(m, s);
+            const y = try P.together(m, &.{ 1, 2 }, &.{ 4, 6 }, .last_row);
+            defer _ = mlx.mlx_array_free(y);
+            try mlx.check(mlx.mlx_array_eval(y));
+        }
+    };
+    moved.* = @splat(0);
+    var two: Two = .{};
+    try pair.settle(&two);
+    try testing.expectEqual([2]usize{ 0, 0 }, moved.*);
+}
+
+/// A row alone on a pack with the release's Engram projections, each rank half of them and four layers handed over at once: the
+/// logits and state of a pair that projects them whole and hands over each layer, with a gather a table more and the same sums,
+/// also where the steps begin early. A rank that takes the other's half must show.
+pub fn engramSteps(comptime P: type, comptime pack: anytype) !void {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    var pair: Pair(P) = undefined;
+    try pair.open(pack, true);
+    defer pair.close();
+    const Program = PlainSteps(P);
     var halves: [2][2]dsv41.Lin = undefined;
     for (pair.ranks, &halves) |m, *mine| {
         try testing.expectEqual(4, m.mdl.stride);

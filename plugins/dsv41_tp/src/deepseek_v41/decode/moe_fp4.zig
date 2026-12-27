@@ -239,13 +239,17 @@ pub fn runDown(sc: *dsv41.Scope, kern: Kernels, R: usize, K: usize, N: usize, hc
 }
 
 /// A tensor rank's MoE rows `[R, dim]` (bf16 parts): the down's hc expand over `unit` (one copy, no residual, a unit
-/// post) is the MoE output itself. Null where the launches decline.
-pub fn fused(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: Kernels, ly: *const dsv41.Layer, h: A, idx: A, wts: A, unit: *const dsv41.Split) !?A {
+/// post) is the MoE output itself. The down is encoded behind what makes `first`, if set. Null where the launches decline.
+pub fn fused(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: Kernels, ly: *const dsv41.Layer, h: A, idx: A, wts: A, unit: *const dsv41.Split, first: A) !?A {
     const rows = dims(h, 0);
     if (rows >= twin_from and rows <= twin_rows) {
         if (try moeTwin(sc, m, kern, ly, h, idx, wts, unit)) |y| return try sc.reshape(y, &.{ ci(rows), ci(dims(h, 1)) });
     }
-    const act = try moeUp(sc, m, kern, ly, h, idx, wts) orelse return null;
+    var act = try moeUp(sc, m, kern, ly, h, idx, wts) orelse return null;
+    if (first.ctx != null) {
+        act = (try sc.beside(first, act))[1];
+        dsv41.hc_splits.moved[1] += 1;
+    }
     const y = try moeDown(sc, kern, ly, act, idx, unit.pre, unit) orelse return null;
     return try sc.reshape(y, &.{ ci(dims(h, 0)), ci(dims(h, 1)) });
 }

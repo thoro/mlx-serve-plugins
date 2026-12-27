@@ -197,6 +197,7 @@ One user without drafts gets each token sooner again. Two M5 Ultra with 80 GPU c
 | The attention's last product runs on the server's one-row kernel | 145 to 148 |
 | The experts' last product gives each of the shared expert's two outputs a SIMD group | 11 to 28 |
 | The mixes of a layer's stream are computed beside its attention | 21 to 22 |
+| Both splits of a layer's mixes run earlier, out of the way of the wait for the other Mac | 54 to 62 |
 | The best token, the drafter's row and the last collapse with its norm take a launch each (both ranks' best token one more) | about 25, inside the noise |
 
 Each was measured in a trial build, not in this version, and they need not add up. The first part needs a server that sends a step's message

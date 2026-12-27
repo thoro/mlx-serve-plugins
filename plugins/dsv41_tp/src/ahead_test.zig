@@ -1,4 +1,5 @@
-//! More layers than layer 0 of a plain step begun behind the step before (`Dsv41Model.ahead`): the tokens and the state of layer 0 alone.
+//! More layers than layer 0 of a plain step begun behind the step before (`Dsv41Model.ahead`): the tokens and the state of layer 0 alone,
+//! with the hc splits in the order of wider steps.
 
 const std = @import("std");
 const kit = @import("mlx_serve");
@@ -86,6 +87,8 @@ fn Steps(comptime P: type) type {
         prompt: []const u32,
         /// Each rank's layers.
         layers: [2]usize,
+        /// The order of `hc_splits.last`, which the steps are compared with.
+        splits_last: bool = false,
         /// Planted in the layers each step begins.
         fault: Fault = .none,
         drafts: bool,
@@ -98,6 +101,8 @@ fn Steps(comptime P: type) type {
         pub fn run(o: *@This(), r: usize, m: *P.Model) !void {
             P.early.set(P.early.plain);
             defer P.early.set(0);
+            dsv41.hc_splits.last = o.splits_last;
+            defer dsv41.hc_splits.last = false;
             m.mdl.ahead = o.layers[r];
             defer m.mdl.ahead = P.early.most_ahead;
             m.ahead.clear();
@@ -168,7 +173,7 @@ pub fn steps(comptime P: type, comptime pack: anytype, most: usize, events: Even
     const model = pair.ranks[0].mdl;
     const drafts = model.dspark != null and events.stop != none;
     try testing.expectEqual(most, dsv41.aheadLayers(model));
-    var want: Steps(P) = .{ .prompt = &prompt, .layers = .{ 1, 1 }, .drafts = drafts, .events = events };
+    var want: Steps(P) = .{ .prompt = &prompt, .layers = .{ 1, 1 }, .splits_last = true, .drafts = drafts, .events = events };
     try pair.settle(&want);
     for (layers) |n| {
         var got: Steps(P) = .{ .prompt = &prompt, .layers = .{ n, n }, .drafts = drafts, .events = events };
@@ -227,7 +232,7 @@ pub fn lazy(comptime P: type, comptime pack: anytype, most: usize) !void {
     const m = pair.ranks[0];
     const drafts = m.mdl.dspark != null;
     try testing.expectEqual(most, dsv41.aheadLayers(m.mdl));
-    var want: Steps(P) = .{ .prompt = &prompt, .layers = .{ 1, 1 }, .drafts = drafts, .events = every };
+    var want: Steps(P) = .{ .prompt = &prompt, .layers = .{ 1, 1 }, .splits_last = true, .drafts = drafts, .events = every };
     try want.run(0, m);
     for ([_]usize{ 1, 2, 4 }) |n| for ([_]bool{ false, true }) |held| {
         P.early.host_waits = held;
