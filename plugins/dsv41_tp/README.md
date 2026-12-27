@@ -61,7 +61,7 @@ mlx-serve plugin install zig-out/lib/libdsv41_tp.dylib
 Do this on both Macs. Then set `"enabled": true` for `dsv41_tp` in `~/.mlx-serve/plugins.json`, put
 `mlx-serve-dsv41_tp.json` beside each pack's `config.json`, and start the pair with `--dist tensor`.
 
-## The one setting
+## The vote
 
 `DSV41TP_EXPERT_VOTE` trades quality for speed when many requests run together. It is off by default. It is lossy:
 rounds of 33 rows and more read fewer experts, and a reply then depends on the requests it shares a round with. A row
@@ -139,7 +139,7 @@ Whole waves, prompts included, tok/s of all together, 0.6.2 → 0.6.3:
 
 ### With the vote
 
-The same library with `DSV41TP_EXPERT_VOTE=3,1,65`. It is an option with [a price](#the-one-setting).
+The same library with `DSV41TP_EXPERT_VOTE=3,1,65`. It is an option with [a price](#the-vote).
 
 <!-- numbers-dsv41 -->
 
@@ -185,6 +185,27 @@ The vote acts only in rounds of 33 rows and more. One user never has that many, 
 <!-- /long-dsv41 -->
 
 Prompts of 256K and 512K tokens were last measured for [`pair-20261227`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261227).
+
+## Changes from 0.6.3 to 0.6.4
+
+One user without drafts gets each token sooner, in the same words. Two M5 Ultra with 80 GPU cores each, greedy, µs a token
+saved by each part, with the 95 % range where one was taken:
+
+| Part | Saved |
+|---|---|
+| The next step's first layer starts before the host has read the token (`DSV41TP_START=1`, now the default). Needs a server with `NativeDrafter.plain_rounds` | 450 |
+| `wo_a` in 160 smaller groups of threads | 135 (101 to 169) |
+| The drafter's window rows are written before the next draft, all in one product | 109 (102 to 117) |
+| The router reads its row and gate in pairs | 102 (96 to 109) |
+| Each Mac computes half of an Engram projection | 55 (45 to 65) |
+| Four layers go to the GPU at once | 47 (36 to 58) |
+| The experts' last product reads an activation once for two outputs | 45 (35 to 56) |
+| The query projection on twice the groups of threads | 38 (22 to 54) |
+
+Each was measured in a trial build, not in this version, and they need not add up. Steps of several requests and rounds with
+drafts keep their kernels.
+
+- The router is held a second time in the order the pairs need: 157 MB more on each Mac.
 
 ## Changes from 0.6.2 to 0.6.3
 
@@ -295,9 +316,10 @@ pair need an M5 or later and skip elsewhere.
 | `src/deepseek_v41/batch.zig`, `src/deepseek_v41/decode/` | Steps and rounds over several requests, and their kernels |
 | `src/deepseek_v41/prompt/` | How a prompt is cut into chunks, and the kernels of a chunk |
 | `src/deepseek_v41/dspark.zig`, `round.zig`, `sampled.zig` | The drafter, what a round verifies and keeps, sampled draws |
-| `src/deepseek_v41/engram.zig`, `src/engram_table.zig` | The Engram tables and the exchange of their rows |
+| `src/deepseek_v41/engram.zig`, `engram_parts.zig`, `src/engram_table.zig` | The Engram tables, the exchange of their rows, and the projection in halves |
 | `src/deepseek_v41/prefix.zig`, `media.zig`, `ablation.zig`, `expert_vote.zig` | Prompt cache, images, ablation, the setting |
 | `src/pair_test.zig`, `batch_test.zig`, `draft_test.zig` | Both ranks in one process: logits, repeats, draft rounds |
+| `src/lone_test.zig` | The kernels of a row alone against those that more rows take |
 
 Most of `src/` started as a copy of mlx-serve's own DeepSeek-V4.1. A copied file names its source and commit in a
 `copied_from` line, where `(trimmed)` means that code this plugin never runs was cut. See `NOTICE` for the license.
