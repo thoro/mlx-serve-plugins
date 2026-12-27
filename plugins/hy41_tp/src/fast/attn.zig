@@ -258,6 +258,28 @@ pub fn attendBy(g: *Graph, c: *const Call, read: *const Read) !?Array {
     return out[0];
 }
 
+pub var norm_kernel: l.Kernel = .{
+    .name = "hy41tp_q_norm_b",
+    .inputs = &.{ "x", "norm", "w", "s", "b", "eps" },
+    .outputs = &.{"out"},
+    .body = @embedFile("kernels/q_norm_b.metal"),
+};
+
+/// q_b's product of one row's normed latent query, both in one launch: `x` BF16 `[1, K]` as `q_a` gives it, `norm` BF16 `[K]`, `q_b` `[N, K]` at
+/// 8 bits. The words of MLX's norm and product. Null where it does not serve the call.
+pub fn normedProduct(g: *Graph, x: Array, norm: Array, q_b: l.Packed, eps: f32) !?Array {
+    const sh = kit.mlx_ops.shape(x);
+    if (sh.len != 2 or sh[0] != 1 or kit.mlx_ops.shape(q_b.w).len != 2) return null;
+    const k = sh[1];
+    const n = kit.mlx_ops.shape(q_b.w)[0];
+    // MLX norms a longer row with other threadgroups, and multiplies other shapes by another kernel.
+    if (k > 4096 or @rem(k, 512) != 0 or @rem(n, 8) != 0) return null;
+    if (!l.is(x, .bfloat16, sh) or !l.is(norm, .bfloat16, sh[1..]) or !q_b.has(&.{n}, k, 8) or !l.ready(g.s)) return null;
+    const args = [_]Array{ x, norm, q_b.w, q_b.scales, q_b.biases, try g.fromSlice(f32, &.{eps}, &.{1}) };
+    const out = try l.launch(g, &norm_kernel, &args, .{ .grid = .{ n * 8, 1, 1 }, .group = 64 }, &.{.{ "K", k }}, 1, .{.{ &.{ 1, n }, .bfloat16 }});
+    return out[0];
+}
+
 var row_kernel: l.Kernel = .{
     .name = "hy41tp_kv_row",
     .inputs = &.{ "x", "w", "rot", "eps" },

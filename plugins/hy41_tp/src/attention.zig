@@ -116,7 +116,10 @@ pub fn attention(cfg: *const Config, m: *const Attention, g: *Graph, rows: *cons
     const keys = held.kept[0..rows.users];
     const beside = held.kept[rows.users..];
     const window = cfg.sliding_window;
-    const q_low = try g.astype(try g.rmsNorm(try m.q_a.times(g, x), m.q_norm, cfg.rms_norm_eps), dtype(x));
+    const low = try m.q_a.times(g, x);
+    // An indexed layer's picks read the normed query too.
+    const at_once = if (m.index == null and shape(x)[0] == 1 and m.q_b.bits == 8) try fast.attn.normedProduct(g, low, m.q_norm, m.q_b.codes(), cfg.rms_norm_eps) else null;
+    const q_low = if (at_once == null) try g.astype(try g.rmsNorm(low, m.q_norm, cfg.rms_norm_eps), dtype(x)) else low;
     const picks = if (m.index) |*i| try indexer.picks(cfg, i, g, rows, beside, x, q_low) else null;
     picked.* = picks;
     const reads = try g.a.alloc(fast.attn.Row, rows.tokens.len);
@@ -128,7 +131,7 @@ pub fn attention(cfg: *const Config, m: *const Attention, g: *Graph, rows: *cons
             r.* = .{ .user = t.user, .first = end -| window, .count = @min(end, window), .cap = cap };
         }
     }
-    const q = try m.q_b.times(g, q_low);
+    const q = at_once orelse try m.q_b.times(g, q_low);
     const gate = try m.gate.times(g, x);
     const out = try g.a.alloc(A, rows.parts());
     defer g.a.free(out);

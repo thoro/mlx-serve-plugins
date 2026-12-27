@@ -489,3 +489,29 @@ test "hy41_tp gpu attention: the KV's rows are normed and rotated" {
         try t.expect(tk.distance(got[r * attn.row_width ..][0..attn.row_width], &want) < 0.003);
     }
 }
+
+test "hy41_tp gpu attention: a row's query is normed and multiplied in one launch with the words of the two" {
+    try tk.needNax();
+    var host = tk.Host.init(5);
+    defer host.deinit();
+    const k = 1024;
+    for ([_]usize{ 32 * attn.value, 16 * attn.value }) |n| {
+        const m = try host.matrix(n, k, 8, 0.02);
+        for ([_]f32{ 0.01, 1, 3, 40 }) |spread| for (0..4) |_| {
+            var g = l.Graph.init(t.allocator, tk.stream());
+            defer g.deinit();
+            const x = try tk.bf16Array(&g, try host.normal(k, spread), &.{ 1, k });
+            const scales = try host.normal(k, 0.2);
+            for (scales) |*s| s.* = tk.bf16(1 + s.*);
+            const norm = try tk.bf16Array(&g, scales, &.{k});
+            const q_b = try m.arrays(&g, &.{@intCast(n)});
+            const two = try tk.words(&g, try q_b.times(&g, try g.rmsNorm(x, norm, 1e-5), 8));
+            try t.expectEqualSlices(u16, two, try tk.words(&g, (try attn.normedProduct(&g, x, norm, q_b, 1e-5)) orelse return error.Declined));
+            // The fault: the normed numbers are not rounded before the product.
+            const held = attn.norm_kernel;
+            attn.norm_kernel = try host.faulty(&held, "float(bfloat(float(x[k + i]) * inv))", "(float(x[k + i]) * inv)");
+            defer attn.norm_kernel = held;
+            try t.expect(!std.mem.eql(u16, two, try tk.words(&g, (try attn.normedProduct(&g, x, norm, q_b, 1e-5)) orelse return error.Declined)));
+        };
+    }
+}
