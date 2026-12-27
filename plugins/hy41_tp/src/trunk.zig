@@ -66,7 +66,8 @@ pub const Trunk = struct {
         const counts = if (w.side) |side| side.counts else &.{};
         const rows: facts.Rows = try .init(g, w.turns, &c, counts);
         defer rows.deinit(g);
-        const prompt = rows.tokens.len > fast.experts.decode_rows;
+        // A draft round is a step however many rows it reads.
+        const prompt = counts.len == 0 and rows.tokens.len > fast.experts.decode_rows;
         // The ranks' sum of up to 8 rows is over before a layer's matrices are read, so the reading would hold the step up.
         const reads = rows.tokens.len > 8 and !prompt;
         const n: c_int = @intCast(rows.tokens.len);

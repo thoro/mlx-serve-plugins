@@ -11,11 +11,12 @@ const drafter = @import("src/drafter.zig");
 const rounds = @import("src/rounds.zig");
 const weights = @import("src/weights.zig");
 const launch = @import("src/fast/launch.zig");
-const decode_rows = @import("src/fast/experts.zig").decode_rows;
+const fast = @import("src/fast/fast.zig");
+const decode_rows = fast.experts.decode_rows;
 pub const config = @import("config.zig");
 
 /// Shown at install and in Settings.
-pub const version = "0.3.0";
+pub const version = "0.3.3";
 
 pub const plugin = kit.sdk.Plugin{
     .name = "hy41_tp",
@@ -25,7 +26,7 @@ pub const plugin = kit.sdk.Plugin{
 
 pub const table = abi.ModelTable{
     .name = .of(plugin.name),
-    .claims = config.claims,
+    .claims = &config.claims,
     .parse = &config.parse,
     .free_parsed = &config.freeParsed,
     .bill = &bill.bill,
@@ -37,12 +38,12 @@ pub const table = abi.ModelTable{
     .spec = &.{ .native_drafter = &rounds.Hooks(roundsOf).table },
     .cache = &.{ .layout = &config.layout },
     .weights = &.{ .keep_key = &keepNone },
-    .dist = &.{ .plan = &noPlan, .serve = &noStage, .supports_tensor = &supportsTensor, .supports_pipeline = &noPipeline, .rank_bytes = &rankBytes },
+    .dist = &.{ .plan = &noPlan, .serve = &noStage, .supports_tensor = &supportsTensor, .supports_pipeline = &noPipeline, .rank_bytes = rank_hook },
 };
 
 const passes: abi.PassHooks = blk: {
     var h: abi.PassHooks = .{ .widest = &bill.widestPass, .chunk = &bill.passRows };
-    // The kit's main has no such field yet: there the server empties its buffer pool between two passes.
+    // mlx-serve main has no such field: there the server empties its buffer pool between two passes.
     if (@hasField(abi.PassHooks, "keeps_pool")) h.keeps_pool = true;
     break :blk h;
 };
@@ -74,6 +75,12 @@ pub const Model = struct {
             .forward = &forward,
             .side = .{ .layers = d.facts.targets, .picks = picks },
         };
+        for (w.layers) |*l| switch (l.mlp) {
+            .experts => |*e| if (e.gate_up.bits != 0 and !fast.experts.anyRows(e.gate_up.bits, w.cfg.swiglu_limit)) {
+                m.rounds.?.most = decode_rows;
+            },
+            .dense => {},
+        };
         w.side = &m.rounds.?.side;
     }
 };
@@ -96,9 +103,23 @@ fn supportsTensor(p: *const abi.Parsed, hosts: u32) callconv(.c) bool {
     return hosts == 2 and config.splits(config.of(p));
 }
 
-fn rankBytes(p: *const abi.Parsed, model_dir: abi.Str, rank: u32, _: u32, out: *u64) callconv(.c) abi.Verdict {
+const RankHook = @typeInfo(@FieldType(abi.DistHooks, "rank_bytes")).optional.child;
+
+/// In the order this kit's server calls it: mlx-serve's own, or the one without settings of the releases of github.com/thoro/mlx-serve.
+/// The server cannot tell them apart when it loads the library, so a kit with any other order must not compile.
+const rank_hook: RankHook = switch (RankHook) {
+    *const @TypeOf(rankBytes) => &rankBytes,
+    *const @TypeOf(rankBytesWithoutSettings) => &rankBytesWithoutSettings,
+    else => @compileError("hy41_tp: this kit's DistHooks.rank_bytes takes its arguments in an order the plugin does not know"),
+};
+
+pub fn rankBytes(p: *const abi.Parsed, model_dir: abi.Str, _: abi.Str, rank: u32, _: u32, out: *u64) callconv(.c) abi.Verdict {
     out.* = bill.rankBytes(std.Io.Threaded.global_single_threaded.io(), gpa, model_dir.slice(), p, rank) catch |e| return .named(.failed, @errorName(e));
     return .ok;
+}
+
+fn rankBytesWithoutSettings(p: *const abi.Parsed, model_dir: abi.Str, rank: u32, size: u32, out: *u64) callconv(.c) abi.Verdict {
+    return rankBytes(p, model_dir, .of("{}"), rank, size, out);
 }
 
 fn noPipeline(_: *const abi.Parsed, _: u32) callconv(.c) bool {
@@ -170,7 +191,7 @@ fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv
     var rows: usize = if (counts.len > 0) 0 else f.rows * @max(f.slots.len, 1);
     for (counts) |n| rows += n;
     // Not for a prompt: a command buffer keeps the memory of all its launches until it is over.
-    m.split.follow(rows <= decode_rows);
+    m.split.follow(counts.len > 0 or rows <= decode_rows);
     const v = run.tableForward(trunk.Trunk, &m.base, f, out);
     if (m.rounds) |*r| r.remember(f, v.isOk()) catch |e| return .named(.failed, @errorName(e));
     return v;

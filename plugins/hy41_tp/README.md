@@ -7,6 +7,7 @@ two Macs (`--dist tensor`). Text only. The release's own drafter, DFly2.1, is on
 
 | This plugin | Server |
 |---|---|
+| `hy41_tp` 0.3.3, in [`pair-20261228`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261228) | [`mac-20261228`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261228), commit `303236f18` |
 | `hy41_tp` 0.3.0, in [`pair-20261227`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261227) | [`mac-20261227`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261227), commit `3f07e3416` |
 | `hy41_tp` 0.2.0, in [`pair-20261226`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261226) | [`mac-20261226`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261226), commit `59d543af5` |
 | `hy41_tp-0.1.0` | [`mac-20261225`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261225), commit `d264eceb8` |
@@ -19,12 +20,9 @@ two Macs (`--dist tensor`). Text only. The release's own drafter, DFly2.1, is on
 - Two Macs joined over Thunderbolt 5 with RDMA, which needs macOS 26.2 or later. It ran on two M5 Ultra with 256 GB each. No other Mac was tried.
 - Memory: a rank holds 80 GB of weights. Where every expert is stored with 4 bits it holds the experts a second time, laid out for the matrix unit:
   41.8 GB more, 121.7 GB together. It does so only where two contexts of 1,048,576 tokens and 20 GB of kept prompts still fit; the load says which in one line.
-- Peak with the second copy (0.3.0), context 1,048,576: two conversations of 998,368 tokens each, answered at the same time, took 190.6 GB on the first Mac
-  and 173.6 GB on the second. The least free memory was 26 % and 22 %, nothing was swapped out and no request was refused.
-  That run used the server of `mac-20261226`, which keeps up to 8 GB of freed buffers; `mac-20261227` keeps up to 16 GB.
-<!-- memory -->
-- With hy41_tp 0.3.0 on mac-20261227 and its limit of 16 GB, two conversations of 998,368 tokens at the same time peaked at 190.6 GB and 173.6 GB. The least free memory was 23 % and 21 %, and nothing was swapped out.
-<!-- /memory -->
+- Peak with the second copy, context 1,048,576, on the server of `mac-20261228`: two conversations of 998,368 tokens each, answered at the same time, took
+  156.7 GB on the first Mac and 156.6 GB on the second. The least free memory was 34 % and 28 %, nothing was swapped out and no request was refused.
+  With 0.3.0 on the server of `mac-20261226` the same took 190.6 GB and 173.6 GB.
 - Peak without it (builds before 0.3.0): 87 GB with a prompt of 131,000 tokens, 129.5 GB with one of 1,040,000 tokens. Three hours of serving with a context
   of 1,048,576, 32 requests at once and a prompt cache of 32 GB peaked at 126.8 GB.
 - Disk: the release is 441 GB, both packs together are 162 GB. Each Mac needs only its own pack, 81 GB.
@@ -47,11 +45,13 @@ python3 tools/finish.py Hy4.1-flash packs/rank1
 - Our packs were cut on Linux, with 2 jobs in 8 GB of memory. Nobody has run the two scripts on macOS yet.
 
 Copy `packs/rank0` to the first Mac and `packs/rank1` to the second, under **the same folder name**, here `~/models/Hy4.1-flash-tp2`.
-`shasum -a 256 -c SHA256SUMS` in that folder checks the copy. Do not edit `config.json`: the server pairs only Macs whose copies are the same.
+`shasum -a 256 -c SHA256SUMS` in that folder checks the copy. The plugin claims a pack only by the file
+`mlx-serve-hy41_tp.json`, which `finish.py` writes. A pack made before 0.3.2 lacks it: put one with `{}` in it beside `config.json` on both Macs.
+Do not edit `config.json`: the server pairs only Macs whose copies are the same.
 
 ## Install and start
 
-On both Macs, with the server of `mac-20261227`:
+On both Macs, with the server of `mac-20261228`:
 
 ```sh
 ./mlx-serve plugin install libhy41_tp.dylib
@@ -73,9 +73,6 @@ First Mac (rank 0, the one that answers requests):
 after 1,264 ms on average, 1,824 without it. The cost: a running answer paused for up to 528 ms, 346 without it, and was 20 % slower beside prompts. Leave the flag
 out if steady output matters more. One user alone sees no difference. Measured with 0.2.0 on two M5 Ultra, one load each.
 
-For long prompts `--prefill-chunk 8192` is an option, with a context (`--ctx-size`) of up to 256K tokens. A prompt then goes in passes of 8,192 tokens, 4,096 without it. The first
-token came 3 % sooner at 32K tokens, 5 % at 128K and 3 % at 256K, and at 8K at the same time. It takes more memory and was not tested with two conversations of 1M tokens.
-
 Second Mac (rank 1), once the first one is listening:
 
 ```sh
@@ -95,98 +92,32 @@ Both logs say `hy41_tp: kernels on; drafter on`. `--no-mtp` on the first Mac tur
 ## Speed, 1 to 32 users
 
 <!-- numbers-hy41 -->
-
-#### Decode, all users writing (tok/s, all users together)
-
-| Users | 1 | 2 | 4 | 8 | 16 | 32 |
-|---|---|---|---|---|---|---|
-| code_new | 173 | 243 | 353 | 534 | 782 | 1,185 |
-| code_edit | 360 | 552 | 776 | 1,183 | 1,641† | 1,560† |
-| prose | 78.0 | 137 | 224 | 305 | 496 | 744 |
-| prose, no drafts | 76.3 | – | – | – | 490 | – |
-| tokens a round: new / edit / prose | 4.5 / 10.8 / 1.3 | 3.7 / 11.2 / 1.0 | 3.6 / 11.0 / 1.0 | 3.7 / 11.6 / 1.0 | 3.9 / 10.7 / 1.0 | 3.4 / 7.0 / 1.0 |
-
-Only the time in which every user writes: from the last user's first token to the first user's last one. No new prompt is read in it. Tokens a round: for each user, over the whole reply.
-
-† 16 users: 2 waves, all writing for 8.0 s or more and 32 users: 2 waves, all writing for 11.7 s or more. A run of its own with 1,200 tokens a reply, same prompts, same build.
-
-#### Whole wave, prompts included (tok/s, all users together)
-
-| Users | 1 | 2 | 4 | 8 | 16 | 32 |
-|---|---|---|---|---|---|---|
-| code_new | 173 | 228 | 307 | 465 | 642 | 921 |
-| code_edit | 360 | 431 | 510 | 596 | 688 | 699 |
-| prose | 78.0 | 135 | 215 | 291 | 459 | 662 |
-| prose, no drafts | 76.3 | – | – | – | 454 | – |
-
-From the first token of the first user to the last token of the last one, so the reading of the other users' prompts, one after the other, is in it (up to 12.9 s until the last first token, `code_edit` with 32 users and 1,305 tokens each).
-
-#### One user (tok/s that each user sees, mean)
-
-| Users | 1 | 2 | 4 | 8 | 16 | 32 |
-|---|---|---|---|---|---|---|
-| code_new | 173 | 122 | 92.1 | 67.3 | 49.2 | 35.4 |
-| code_edit | 360 | 256 | 162 | 111 | 73.6 | 42.9 |
-| prose | 78.0 | 68.2 | 55.3 | 37.6 | 30.1 | 22.3 |
-| prose, no drafts | 76.3 | – | – | – | 29.7 | – |
-
-From a user's own first token to their last. Where others' prompts are read meanwhile, that time is in it.
-
-- `code_new` writes a new module. `code_edit` writes a file of about 1,312 tokens again with type hints, so most of the reply stands in the prompt. `prose` writes a story.
-- Drafts copied from the prompt gave 70 % of the tokens of `code_edit`, 70 % with one user and 74 % with 16.
-- Drafts on, greedy, thinking off, every user with a prompt of its own. Tokens a reply: 400; more where † stands.
-- 32 users ran as one group, no request waited for a place. Prompts are read in turn: the last first token came after up to 12.9 s.
-- Middle of 2 waves, 3 with one user; the fastest wave of a point is up to 40 % above its slowest.
-- Two Mac Studio M5 Ultra, 256 GB each, macOS 27.2.1, joined over Thunderbolt; pack made with the plugin's script: experts in 4 bits, the other matrices in 8. One load of the model, 2026-12-26. Started with `MLX_METAL_FAST_SYNCH=1`, `--prefill-decode-share 0`.
-
 <!-- /numbers-hy41 -->
 
 <!-- long-hy41 -->
-
-### Long prompts
-
-One user: a new prompt, then decode of 400 tokens behind it:
-
-| Prompt | First token (s) | Server's own prompt time (s) | Prompt tok/s | Decode, prose, no drafts (tok/s) | Decode, prose with drafts (tok/s) | Decode, new code with drafts (tok/s) |
-|---|---|---|---|---|---|---|
-| 500 | 0.173 | 0.172 | 2,630 | 76.0 | 75.8 | 132 |
-| 8K | 1.54 | 1.54 | 5,285 | 74.6 | 77.6 | 132 |
-| 32K | 5.98 | 5.97 | 5,469 | 72.7 | 76.0 | 160 |
-| 64K | 12.2 | 12.1 | 5,381 | 72.2 | 76.7 | 153 |
-| 128K | 25.6 | 25.6 | 5,121 | 71.7 | 77.6 | 147 |
-| 256K | 57.5 | 57.4 | 4,559 | 71.2 | 74.1 | 147 |
-| 512K | 146.0 | 145.9 | 3,590 | 67.9 | 76.7 | 140 |
-
-One user: a turn in a running chat, 500 new tokens behind a chat that is kept:
-
-| Kept chat | First token (s) | Server's own prompt time (s) | New tokens |
-|---|---|---|---|
-| 8K | 0.176 | 0.174 | 480 |
-| 32K | 0.187 | 0.182 | 480 |
-| 128K | 0.254 | 0.240 | 480 |
-| 256K | 0.343 | 0.316 | 478 |
-| 512K | 0.523 | 0.473 | 482 |
-
-| Prompt | Peak memory, Mac 1 / Mac 2 (GB) | Lowest free memory, Mac 1 / Mac 2 |
-|---|---|---|
-| 500 | 128 / 128 | 47 % / 42 % |
-| 8K | 128 / 129 | 45 % / 38 % |
-| 32K | 135 / 136 | 42 % / 36 % |
-| 64K | 146 / 145 | 37 % / 32 % |
-| 128K | 148 / 148 | 33 % / 31 % |
-| 256K | 152 / 152 | 31 % / 30 % |
-| 512K | 161 / 161 | 30 % / 26 % |
-
-The peak is that of the server's own memory from its start up to the end of that length, with the prompts it keeps. Free memory is the whole Mac's.
-
-- K is 1,024 tokens. Sends: 5 at 500; two at 8K, 32K, 64K, 128K, 256K; one at 512K. The middle is shown, with two sends the mean. Answers behind 500 tokens: one send. Turns: three behind each chat, the middle is shown.
-- The texts are Python sources, another one in every send. Nothing of the text came from the prompt cache, only the chat template's first tokens, at most 19. First token: from sending the request to the first streamed token as the client sees it, on Mac 1 itself, so with chat template, tokenizer and cache look-up. Prompt tok/s is the prompt over that time. The server's own prompt time is from its log.
-- The answers continue the same chat: the long text stays in the prompt cache. New code and stories are not in the prompt. Greedy, thinking off.
-- Two Mac Studio M5 Ultra, 256 GB each, macOS 27.2.1, joined over Thunderbolt; pack made with the plugin's script: experts in 4 bits, the other matrices in 8. One load of the model, 2026-12-26, context 1,048,576. Started with `MLX_METAL_FAST_SYNCH=1`, `--prefill-decode-share 0`, `--prefix-cache-mem 20GB`.
-
 <!-- /long-hy41 -->
 
-## Changes since 0.2.0
+Prompts of 256K and 512K tokens were last measured for [`pair-20261227`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261227).
+
+## Changes from 0.3.0 to 0.3.3
+
+For the server [`mac-20261228`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261228). Use it only with that server.
+
+- A draft round of many requests reads up to 384 tokens, 192 before.
+- The search for the older tokens that a long conversation attends to takes less time.
+- Pieces of 193 to 384 tokens, of a prompt too, go through the experts' kernels for small steps, so replies can differ from those of 0.3.0.
+- A prompt's last token is read in the pass before it and no longer alone, and the server no longer copies a kept conversation for the next turn. Both are
+  always on. Milliseconds to the first token of a new message, drafts off, the middle of 5 sends, one load each.
+  Before is a build without both, on the server `mac-20261227`, 26 December; now is 0.3.3 on `mac-20261228`, 27 December:
+
+  | New tokens | nothing kept, before | now | 8K kept, before | now | 131K kept, before | now |
+  |---|---|---|---|---|---|---|
+  | about 500 | 174 | 154 | 189 | 164 | 263 | 194 |
+  | about 1,000 | 265 | 242 | 289 | 254 | 366 | 286 |
+
+- A pack is claimed by its marker file `mlx-serve-hy41_tp.json`. A pack made before 0.3.2 needs an empty `{}` under that name in its folder on both Macs.
+
+## Changes from 0.2.0 to 0.3.0
 
 - 4-bit experts are held a second time in the order in which the matrix unit reads them, where the memory allows it (above).
 - The kernels for 8-bit matrices are compiled at load. Before, the first rounds of several users waited for them.
@@ -255,6 +186,10 @@ the first token to the last:
 - **Text only.** A request with an image is refused with a 400.
 - **Two ranks only.** The converter makes packs for two, and no other number was run.
 - A greedy reply with drafts can differ from one without: where two tokens score almost the same, rounding decides.
+- **The same prompt sent twice can be answered in other words.** The first time its last token is read together with the tokens before it. The second time
+  the prompt is kept already and that token is read alone, which rounds differently.
+  In a test 1 of 3 prompts got the same reply again, 3 of 3 before this change.
+- With drafts, two loads of the same build can also choose other words. Without drafts one test reply had the same words in both loads.
 - The packs are rounded (table below), so replies are not those of the original weights word for word.
 
 ## Licence

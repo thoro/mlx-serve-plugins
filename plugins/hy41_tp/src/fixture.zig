@@ -396,6 +396,7 @@ pub fn files(a: std.mem.Allocator, format: Format, part: ?shard.Shard) ![]const 
     try p.drafter(config.drafter(&parsed).?);
     return a.dupe(fx.File, &.{
         .{ .name = "config.json", .bytes = json },
+        .{ .name = config.marker, .bytes = "{}\n" },
         .{ .name = "tokenizer.json", .bytes = try tokenizer.json(a, &.{}) },
         .{ .name = "tokenizer_config.json", .bytes =
         \\{"chat_template":"{% for m in messages %}{{ m.role }}: {{ m.content }}\n{% endfor %}"}

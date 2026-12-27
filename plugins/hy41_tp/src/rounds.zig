@@ -19,8 +19,9 @@ const shape = ops.shape;
 
 /// Requests a round takes: the caches of two launches, which one pass makes beside each other.
 const max_users = 2 * fast.attn.max_users;
-/// Rows a round reads for all its requests: the kernels take more for a prompt's.
-const max_rows = fast.experts.decode_rows;
+/// Rows a round reads for all its requests. The experts go through a plan up to `fast.experts.round_plan_rows`; MLX makes the 8-bit products past
+/// 128, so those rows have other last bits.
+pub const max_rows = 384;
 /// Rows the drafter reads in a pass.
 const draft_rows = fast.attn.decode_rows;
 
@@ -138,10 +139,11 @@ const rest_rounds = 32;
 const most_rest = 4 * rest_rounds;
 
 /// A group round's ms by its rows, without the drafter's, on two M5 Ultra; only the ratios matter. Other kernels need other numbers:
-/// `zig build timing -- steps` prints a guess, a server's own rounds are better. One request's rounds go by what the host has timed.
+/// `zig build timing -- steps` prints a guess, a server's own rounds are better. One request's rounds go by what the host has timed. The last
+/// three are computed from kernels timed alone, and no server has shown them yet.
 const trunk_ms: [max_rows + 1]f32 = blk: {
-    const at = [_]f32{ 1, 2, 4, 8, 16, 32, 64, 128, 192 };
-    const ms = [_]f32{ 13.1, 15.3, 18.6, 26.8, 34.1, 47.3, 70, 96, 110.9 };
+    const at = [_]f32{ 1, 2, 4, 8, 16, 32, 64, 128, 192, 256, 320, 384 };
+    const ms = [_]f32{ 13.1, 15.3, 18.6, 26.8, 34.1, 47.3, 70, 96, 110.9, 131.2, 140.5, 157.6 };
     var out: [max_rows + 1]f32 = undefined;
     out[0] = 0;
     var k: usize = 0;
@@ -175,6 +177,8 @@ pub const Rounds = struct {
     model: *anyopaque,
     forward: *const fn (*anyopaque, *const abi.Forward, *abi.ForwardOut) callconv(.c) Verdict,
     side: drafter.Side,
+    /// The most rows of a round: fewer than `max_rows` where the experts' weights have no kernels for so many.
+    most: usize = max_rows,
     trails: std.AutoHashMapUnmanaged(u32, Trail) = .empty,
     records: std.AutoHashMapUnmanaged(u32, Record) = .empty,
     /// The requests of a `verify` the host has not finished.
@@ -263,7 +267,7 @@ pub const Rounds = struct {
         if (lanes.len > 1) {
             var ms = trunk_ms;
             for (ms[1..]) |*x| x.* += drafterMs(n);
-            budget.share(offers[0..lanes.len], &ms);
+            budget.share(offers[0..lanes.len], ms[0 .. r.most + 1]);
         } else {
             // The host has weighed its copy, and times rounds whole before it knows what a row costs.
             const timed = fs[0].round_ms.slice();
@@ -635,7 +639,7 @@ test "hy41_tp: a draft counts as its confidences say, a copied token as often as
 test "hy41_tp: a round of 32 requests reads more than 128 rows for drafts that likely stay, not for doubtful ones" {
     var ms = trunk_ms;
     for (ms[1..]) |*x| x.* += drafterMs(max_users);
-    for ([_]struct { f32, usize, usize }{ .{ 0.6, 64, 128 }, .{ 0.8, max_rows, max_rows } }) |c| {
+    for ([_]struct { f32, usize, usize }{ .{ 0.6, 64, 128 }, .{ 0.8, 160, 256 }, .{ 0.9, 192, 256 } }) |c| {
         var offers: [max_users]budget.Offer = @splat(.init(&@as([7]f32, @splat(c[0]))));
         budget.share(&offers, &ms);
         var rows: usize = offers.len;

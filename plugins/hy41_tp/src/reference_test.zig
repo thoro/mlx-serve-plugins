@@ -182,19 +182,29 @@ pub const Bench = struct {
         try testing.expectEqual(ids_len, at);
     }
 
-    /// The first `n` ids into `cache`, as a server reads a prompt: the last row's logits `[1, vocabulary]` alone.
+    /// The ids behind the first `at`, from the first again behind the last.
+    fn idsFrom(b: *Bench, at: usize, out: []u32) !void {
+        const ids = b.ref.get("ids").?;
+        try ops.eval(ids);
+        const id = mlx.mlx_array_data_int32(ids).?[0..ids_len];
+        for (out, at..) |*t, k| t.* = @intCast(id[k % id.len]);
+    }
+
+    /// The next `n` ids behind what `cache` holds, as a server reads a prompt: the last row's logits `[1, vocabulary]` alone.
     pub fn prompt(b: *Bench, g: *ops.Graph, cache: *driver.Cache, n: c_int) !A {
+        const at = cache.pos;
+        const tokens = try g.a.alloc(u32, @intCast(n));
+        defer g.a.free(tokens);
+        try b.idsFrom(at, tokens);
         cache.slot = .{ .kv = &cache.kv, .ssm = cache.entries };
-        cache.pos = @intCast(n);
-        const ids = try g.sliceAxis(b.ref.get("ids").?, 0, 0, n);
+        cache.pos += tokens.len;
         var out: abi.ForwardOut = .{};
         if (!Host.served.forward(b.t.model, &.{
-            .mode = .prefill,
+            .mode = if (n == 1) .decode else .prefill,
             .rows = @intCast(n),
-            .tokens = .{},
-            .ids = .{ .ctx = ids.ctx },
+            .tokens = .of(tokens),
             .slots = .of(&.{0}),
-            .positions = .of(&.{0}),
+            .positions = .of(&.{@intCast(at)}),
             .caches = .of(&.{cache.slot.handle()}),
             .cache_ops = Host.real,
         }, &out).isOk()) return error.ForwardFailed;
@@ -203,18 +213,13 @@ pub const Bench = struct {
 
     /// One forward of `n` rows for each of `who`: the ids behind what its cache holds, from the first again behind the last. The logits `[who * n, vocabulary]`, owned by `g`.
     /// One user goes alone, as a server has it. `counts`: the rows of each of several, at most `n`, as a draft round has them; empty = `n`.
-    fn together(b: *Bench, g: *ops.Graph, caches: []driver.Cache, who: []const usize, n: u32, counts: []const u32) !A {
-        const ids = b.ref.get("ids").?;
-        try ops.eval(ids);
-        const id = mlx.mlx_array_data_int32(ids).?[0..ids_len];
+    pub fn together(b: *Bench, g: *ops.Graph, caches: []driver.Cache, who: []const usize, n: u32, counts: []const u32) !A {
         const tokens = try g.a.alloc(u32, who.len * n);
         defer g.a.free(tokens);
         var slots: [users]u32 = undefined;
         var positions: [users]u32 = undefined;
         var handles: [users]abi.Handle = undefined;
-        for (who, 0..) |u, i| {
-            for (tokens[i * n ..][0..n], 0..) |*t, k| t.* = @intCast(id[(caches[u].pos + k) % id.len]);
-        }
+        for (who, 0..) |u, i| try b.idsFrom(caches[u].pos, tokens[i * n ..][0..n]);
         if (who.len == 1) {
             const row = try g.reshape(try g.fromSlice(u32, tokens, &.{@intCast(n)}), &.{ 1, -1 });
             return g.reshape(try g.adopt(try b.t.forward(&caches[who[0]], row, .{ .hidden = false })), &.{ @intCast(n), -1 });
@@ -443,12 +448,12 @@ test "hy41_tp: MLX's limit for a command buffer is lifted for steps, not for pro
             errdefer std.debug.print("{d} rows\n", .{n});
             try testing.expectEqual(@as(i32, if (n > 192) 50 else plugin.buffer_mb), Limits.mb);
         }
-        // Blocks as unlike as in a draft round: their rows count, not the longest one's for all.
+        // Blocks as unlike as in a draft round, which is a step however many rows it reads.
         var two = [_]driver.Cache{ try newCache(), try newCache() };
         defer for (&two) |*c| c.deinit();
         for ([_][2]u32{ .{ 100, 93 }, .{ 100, 92 } }) |counts| {
             _ = try b.together(&b.g, &two, &.{ 0, 1 }, 100, &counts);
-            try testing.expectEqual(@as(i32, if (counts[1] > 92) 50 else plugin.buffer_mb), Limits.mb);
+            try testing.expectEqual(plugin.buffer_mb, Limits.mb);
         }
     }
     try testing.expectEqual(50, Limits.mb);
@@ -596,6 +601,10 @@ test "hy41_tp gpu forward: the kernels together give what the plain path does, f
         .{ .who = &.{ 0, 2 }, .rows = 1 },
         .{ .who = &.{ 2, 0, 1 }, .rows = 8, .counts = &.{ 3, 8, 1 } },
         .{ .who = &.{ 0, 2, 1 }, .rows = 1 },
+        .{ .who = &every, .rows = 1 },
+        // Rounds past the decode kernels' rows: 208 unlike blocks' and 288.
+        .{ .who = &every, .rows = 16, .counts = &(@as([12]u32, @splat(16)) ++ [_]u32{ 1, 2, 3, 4, 5, 1 }) },
+        .{ .who = &every, .rows = 16, .counts = &@as([18]u32, @splat(16)) },
         .{ .who = &every, .rows = 1 },
     };
     for (calls, 0..) |call, i| {
