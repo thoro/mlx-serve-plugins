@@ -63,9 +63,42 @@ experts, layer capture. The plugin has no settings of its own; for more than 16 
 ## Speed, 1 to 32 users
 
 <!-- numbers-glm -->
+
+While all users write, tok/s of all together, 0.3.1 → 0.4.0:
+
+| Users | 1 | 2 | 4 | 8 | 16 | 32 |
+|---|---|---|---|---|---|---|
+| code_new | 86.9 → 81.4 | 108 → 103 | 126 → 127 | 148 → 147 | 227 → 233 | – → 354 |
+| code_edit | 122 → 128 | 160 → 167 | 185 → 244 | 301 → 344 | – → 358† | – → 566† |
+| prose | 63.1 → 62.5 | 84.9 → 83.7 | 120 → 120 | 150 → 150 | 177 → 180 | – → 264 |
+| prose, no drafts | 52.7 → 52.5 | – | – | – | 182 → 182 | – |
+
+Whole waves, prompts included, tok/s of all together, 0.3.1 → 0.4.0:
+
+| Users | 1 | 2 | 4 | 8 | 16 | 32 |
+|---|---|---|---|---|---|---|
+| code_new | 86.9 → 81.4 | 99.5 → 96.5 | 116 → 117 | 135 → 136 | 189 → 197 | 193 → 274 |
+| code_edit | 122 → 128 | 103 → 124 | 118 → 135 | 149 → 165 | 159 → 179 | 171 → 218 |
+| prose | 63.1 → 62.5 | 80.3 → 79.0 | 113 → 114 | 137 → 138 | 160 → 163 | 161 → 220 |
+| prose, no drafts | 52.7 → 52.5 | – | – | – | 165 → 166 | – |
+
+- Greedy, drafts on where nothing else is said. Tokens a reply: 200; 1,200 where † stands, in a run of its own.
+- The fastest wave of a point lay up to 26 % (before) and 66 % (now) above its slowest. Read smaller differences as none.
+- Before, 16 users had a place and the others waited; now 32 have one (`--max-concurrent 32`), so 32 can write together.
+- `code_edit`: the last release was measured with 200 tokens a reply only (291 tok/s at 16 users). That does not compare with 1,200, so no old figure stands beside †.
+- One user with `code_new`: the table's point has three prompts, other ones on each side. Over 40 equal prompts the speed was the same, 88.2 → 88.3 tok/s, +0.1 % (95 % range -0.1 to +0.4).
+
 <!-- /numbers-glm -->
 
 <!-- long-glm -->
+
+Seconds to the first token, one user, 0.3.1 → 0.4.0:
+
+| | 500 | 8K | 32K | 128K |
+|---|---|---|---|---|
+| A new prompt of this length | 0.276 → 0.271 | 1.81 → 1.79 | 7.34 → 7.33 | 31.1 → 31.0 |
+| 500 new tokens behind a kept chat of this length | – | 0.283 → 0.282 | 0.295 → 0.284 | 0.362 → 0.319 |
+
 <!-- /long-glm -->
 
 Prompts of 256K and 512K tokens were last measured for [`pair-20261227`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261227).
@@ -119,6 +152,9 @@ It keeps 8 GB of freed buffers for the next step, where that server gives a pair
 copied code before you use it. 0.3.1 does it too, and it happens with one user and without drafts.
 
 <!-- copies-glm -->
+
+Measured with 8 to 32 users: 56 of 108 replies that copy a file of code had at least one broken place, 3.3 in 1,000 words. With 0.3.1 and the same questions it was 59 of 102 and 55 of 105 in two loads, 3.2 and 3.5 in 1,000 words. It happens with one user as well. The cause is not known yet.
+
 <!-- /copies-glm -->
 
 ## The pack

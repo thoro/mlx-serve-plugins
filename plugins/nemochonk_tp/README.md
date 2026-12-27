@@ -68,9 +68,47 @@ and 0.53 s without it (0.1.0). Leave the flag out if steady output matters more.
 ## Speed, 1 to 32 users
 
 <!-- numbers-nemo -->
+
+While all users write, tok/s of all together, 0.2.1 → 0.2.3:
+
+*With `NEMOCHONK_TP_FAST=1`, off by default; it can change answers.*
+
+| Users | 1 | 2 | 4 | 8 | 16 | 32 |
+|---|---|---|---|---|---|---|
+| code_new | 94.1 → 93.3 | 144 → 146 | 232 → 243 | 332 → 337 | 479 → 487 | – |
+| code_edit | 96.8 → 92.6 | 160 → 149 | 233 → 230 | 326 → 324 | 463 → 478 | – |
+| prose | 85.1 → 88.6 | 138 → 134 | 219 → 217 | 315 → 321 | 496 → 496 | – |
+| prose, no drafts | 61.0 → 59.0 | – | – | – | 427 → 419 | – |
+
+Whole waves, prompts included, tok/s of all together, 0.2.1 → 0.2.3:
+
+*With `NEMOCHONK_TP_FAST=1`, off by default; it can change answers.*
+
+| Users | 1 | 2 | 4 | 8 | 16 | 32 |
+|---|---|---|---|---|---|---|
+| code_new | 94.1 → 93.3 | 141 → 140 | 214 → 228 | 304 → 305 | 401 → 407 | 405 → 407 |
+| code_edit | 96.8 → 92.6 | 136 → 134 | 181 → 179 | 226 → 225 | 204 → 205 | 202 → 204 |
+| prose | 85.1 → 88.6 | 136 → 132 | 209 → 207 | 291 → 301 | 414 → 419 | 413 → 414 |
+| prose, no drafts | 61.0 → 59.0 | – | – | – | 374 → 370 | – |
+
+- Greedy, drafts on where nothing else is said. Tokens a reply: 400 at 1, 2, 4, 8 users; 200 at 16, 32 users.
+- The fastest wave of a point lay up to 13 % (before) and 15 % (now) above its slowest. Read smaller differences as none.
+- The server takes 16 at once; of 32 users 16 wait. Before, decode steps ran overlapped (`MLX_SERVE_TP_STEP_OVERLAP=1`), which this server no longer has. NemoChonk always thinks first; these replies are its thoughts, so `code_edit` has almost nothing to copy.
+- Two users with `code_edit`: the table's point has two waves, of other prompts on each side. Over 20 equal waves the speed was the same, 149.9 → 150.0 tok/s, +0.1 % (95 % range -0.2 to +0.3).
+
 <!-- /numbers-nemo -->
 
 <!-- long-nemo -->
+
+Seconds to the first token, one user, 0.2.1 → 0.2.3:
+
+*With `NEMOCHONK_TP_FAST=1`, off by default; it can change answers.*
+
+| | 500 | 8K | 32K | 128K |
+|---|---|---|---|---|
+| A new prompt of this length | 0.320 → 0.320 | 2.53 → 2.49 | 9.15 → 9.17 | 41.0 → 41.4 |
+| 500 new tokens behind a kept chat of this length | – | 0.380 → 0.368 | 0.389 → 0.373 | 0.475 → 0.411 |
+
 <!-- /long-nemo -->
 
 Prompts of 256K and 512K tokens were last measured for [`pair-20261227`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261227).

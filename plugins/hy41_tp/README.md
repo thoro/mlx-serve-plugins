@@ -92,9 +92,39 @@ Both logs say `hy41_tp: kernels on; drafter on`. `--no-mtp` on the first Mac tur
 ## Speed, 1 to 32 users
 
 <!-- numbers-hy41 -->
+
+While all users write, tok/s of all together, 0.3.0 → 0.3.3:
+
+| Users | 1 | 2 | 4 | 8 | 16 | 32 |
+|---|---|---|---|---|---|---|
+| code_new | 173 → 171 | 243 → 247 | 353 → 366 | 534 → 550 | 782 → 828 | 1,185 → 1,213 |
+| code_edit | 360 → 359 | 552 → 560 | 776 → 814 | 1,183 → 1,185 | 1,641† → 1,751† | 1,560† → 2,247† |
+| prose | 78.0 → 81.3 | 137 → 137 | 224 → 224 | 305 → 307 | 496 → 498 | 744 → 759 |
+| prose, no drafts | 76.3 → 76.2 | – | – | – | 490 → 491 | – |
+
+Whole waves, prompts included, tok/s of all together, 0.3.0 → 0.3.3:
+
+| Users | 1 | 2 | 4 | 8 | 16 | 32 |
+|---|---|---|---|---|---|---|
+| code_new | 173 → 171 | 228 → 224 | 307 → 326 | 465 → 478 | 642 → 682 | 921 → 997 |
+| code_edit | 360 → 359 | 431 → 442 | 510 → 539 | 596 → 630 | 688 → 733 | 699 → 791 |
+| prose | 78.0 → 81.3 | 135 → 135 | 215 → 218 | 291 → 296 | 459 → 470 | 662 → 696 |
+| prose, no drafts | 76.3 → 76.2 | – | – | – | 454 → 466 | – |
+
+- Greedy, drafts on where nothing else is said. Tokens a reply: 400; 1,200 where † stands, in a run of its own.
+- The fastest wave of a point lay up to 40 % (before) and 34 % (now) above its slowest. Read smaller differences as none.
+
 <!-- /numbers-hy41 -->
 
 <!-- long-hy41 -->
+
+Seconds to the first token, one user, 0.3.0 → 0.3.3:
+
+| | 500 | 8K | 32K | 128K |
+|---|---|---|---|---|
+| A new prompt of this length | 0.173 → 0.153 | 1.54 → 1.51 | 5.98 → 5.94 | 25.6 → 24.9 |
+| 500 new tokens behind a kept chat of this length | – | 0.176 → 0.153 | 0.187 → 0.153 | 0.254 → 0.164 |
+
 <!-- /long-hy41 -->
 
 Prompts of 256K and 512K tokens were last measured for [`pair-20261227`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261227).

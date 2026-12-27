@@ -109,6 +109,32 @@ Rank zero reads the vision tower from the pack for each image and frees it after
 ### Without the vote, the default
 
 <!-- numbers-dsv41x -->
+
+While all users write, tok/s of all together, 0.6.2 → 0.6.3:
+
+*Default: every row reads its own experts.*
+
+| Users | 1 | 2 | 4 | 8 | 16 | 32 |
+|---|---|---|---|---|---|---|
+| code_new | 195 → 192 | 253 → 260 | 361 → 366 | 534 → 557 | 763 → 766 | 958 → 1,021 |
+| code_edit | 281 → 309 | 400 → 427 | 666 → 685 | 938 → 966 | 1,015† → 1,275† | 981† → 1,673† |
+| prose | 86.8 → 88.2 | 140 → 141 | 208 → 211 | 308 → 314 | 449 → 476 | 654 → 674 |
+| prose, no drafts | 81.5 → 81.5 | – | – | – | 377 → 388 | – |
+
+Whole waves, prompts included, tok/s of all together, 0.6.2 → 0.6.3:
+
+*Default: every row reads its own experts.*
+
+| Users | 1 | 2 | 4 | 8 | 16 | 32 |
+|---|---|---|---|---|---|---|
+| code_new | 195 → 192 | 240 → 245 | 327 → 333 | 455 → 464 | 615 → 615 | 735 → 767 |
+| code_edit | 281 → 309 | 333 → 341 | 424 → 443 | 510 → 526 | 523 → 582 | 536 → 624 |
+| prose | 86.8 → 88.2 | 133 → 133 | 194 → 195 | 277 → 282 | 389 → 409 | 536 → 548 |
+| prose, no drafts | 81.5 → 81.5 | – | – | – | 342 → 351 | – |
+
+- Greedy, drafts on where nothing else is said. Tokens a reply: 400; 1,200 where † stands, in a run of its own.
+- The fastest wave of a point lay up to 11 % (before) and 25 % (now) above its slowest. Read smaller differences as none.
+
 <!-- /numbers-dsv41x -->
 
 ### With the vote
@@ -116,9 +142,46 @@ Rank zero reads the vision tower from the pack for each image and frees it after
 The same library with `DSV41TP_EXPERT_VOTE=3,1,65`. It is an option with [a price](#the-one-setting).
 
 <!-- numbers-dsv41 -->
+
+While all users write, tok/s of all together, 0.6.2 → 0.6.3:
+
+*With `DSV41TP_EXPERT_VOTE=3,1,65`, off by default and lossy.*
+
+| Users | 1 | 2 | 4 | 8 | 16 | 32 |
+|---|---|---|---|---|---|---|
+| code_new | 194 → 184 | 259 → 256 | 355 → 361 | 604 → 643 | 952 → 1,010 | 1,212 → 1,282 |
+| code_edit | 301 → 298 | 438 → 458 | 759 → 788 | 1,161 → 1,153 | 1,268† → 1,499† | 1,240† → 1,850† |
+| prose | 87.7 → 90.9 | 139 → 142 | 204 → 210 | 309 → 313 | 506 → 545 | 793 → 823 |
+| prose, no drafts | 81.7 → 81.6 | – | – | – | 377 → 388 | – |
+
+Whole waves, prompts included, tok/s of all together, 0.6.2 → 0.6.3:
+
+*With `DSV41TP_EXPERT_VOTE=3,1,65`, off by default and lossy.*
+
+| Users | 1 | 2 | 4 | 8 | 16 | 32 |
+|---|---|---|---|---|---|---|
+| code_new | 194 → 184 | 245 → 245 | 325 → 329 | 493 → 523 | 724 → 742 | 863 → 912 |
+| code_edit | 301 → 298 | 343 → 353 | 456 → 476 | 573 → 575 | 587 → 636 | 594 → 668 |
+| prose | 87.7 → 90.9 | 132 → 138 | 190 → 196 | 279 → 281 | 422 → 451 | 622 → 637 |
+| prose, no drafts | 81.7 → 81.6 | – | – | – | 343 → 352 | – |
+
+- Greedy, drafts on where nothing else is said. Tokens a reply: 400; 1,200 where † stands, in a run of its own.
+- The fastest wave of a point lay up to 19 % (before) and 28 % (now) above its slowest. Read smaller differences as none.
+- One user with `code_new`: the table's point has three prompts. Over 40 prompts the speed was the same, +0.1 % (95 % range -1.2 to +1.3).
+
 <!-- /numbers-dsv41 -->
 
 <!-- long-dsv41 -->
+
+Seconds to the first token, one user, 0.6.2 → 0.6.3:
+
+| | 500 | 8K | 32K | 128K |
+|---|---|---|---|---|
+| A new prompt of this length | 0.245 → 0.229 | 1.00 → 1.01 | 3.24 → 3.21 | 12.7 → 12.3 |
+| 500 new tokens behind a kept chat of this length | – | 0.221 → 0.210 | 0.231 → 0.218 | 0.262 → 0.238 |
+
+The vote acts only in rounds of 33 rows and more. One user never has that many, so this table holds with and without it.
+
 <!-- /long-dsv41 -->
 
 Prompts of 256K and 512K tokens were last measured for [`pair-20261227`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261227).
