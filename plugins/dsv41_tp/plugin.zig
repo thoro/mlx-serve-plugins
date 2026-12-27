@@ -1287,8 +1287,9 @@ const Driven = struct {
     pub fn agree(ids: []const u32, pics: []const u64, want: abi.Logits) !void {
         _ = try checkRanksAgree(ids, pics, want, false);
     }
-    /// A text step.
+    /// A text step. Like the plugin's own `forward`, it lets an early layer 0 go.
     pub fn forward(m: *plugin_file.Model, slot: u32, ids: []const u32, pos: usize, want: abi.Logits, progress: ?*u64) !A {
+        m.first.clear();
         return run(m, slot, ids, pos, want, false, progress, .{});
     }
     /// A prompt step with `media` at its picture positions, the last row's logits.
