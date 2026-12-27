@@ -1561,6 +1561,10 @@ test "dsv41_tp lone row: wq_b on twice the threadgroups gives the words of the l
     try lone_test.query(Driven, fixture.v41ReleaseFiles);
 }
 
+test "dsv41_tp lone row: wo_a in tiles gives the words of the launch that more rows take" {
+    try lone_test.tiles(Driven, fixture.v41ReleaseFiles);
+}
+
 test "dsv41_tp prefix: module-owned text cache is available to the tensor host" {
     const hooks = table.cache.aux orelse return error.MissingPrefixCache;
     var p: abi.Parsed = .{};

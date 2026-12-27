@@ -605,6 +605,8 @@ pub const Dec = struct {
     /// `dkern.attn.FRESH_SOURCE`.
     attn_fresh: mlx.mlx_fast_metal_kernel,
     wo_a: dkern.wo_a.Kernel,
+    /// For a row alone (`dkern.wo_a.TILES_SOURCE`).
+    wo_a_tiles: dkern.wo_a.Kernel,
     moe_fp4: dkern.moe_fp4.Kernels,
     /// `FFN_PRE_SOURCE`.
     ffn_pre: mlx.mlx_fast_metal_kernel,
@@ -622,6 +624,7 @@ pub const Dec = struct {
             .attn = try dkern.attn.build(),
             .attn_fresh = try dkern.attn.buildFresh(),
             .wo_a = try dkern.wo_a.build(),
+            .wo_a_tiles = try dkern.wo_a.buildTiles(),
             .moe_fp4 = try dkern.moe_fp4.build(cfg.dsv4_swiglu_limit),
             .ffn_pre = try buildKernel("dsv41tp_dec_ffn_pre", &FFN_PRE_INS, &FFN_PRE_OUTS, FFN_PRE_SOURCE, ""),
             .ffn_pre_pairs = try buildKernel("dsv41tp_dec_ffn_pre_pairs", &FFN_PRE_INS, &FFN_PRE_OUTS, FFN_PRE_PAIRS_SOURCE, ""),
@@ -635,6 +638,7 @@ pub const Dec = struct {
         d.topk.deinit();
         d.moe_fp4.deinit();
         d.wo_a.deinit();
+        d.wo_a_tiles.deinit();
         for ([_]mlx.mlx_fast_metal_kernel{ d.wq_b, d.attn, d.attn_fresh, d.ffn_pre, d.ffn_pre_pairs, d.route_one_barrier }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
     }
 };

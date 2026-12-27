@@ -198,3 +198,34 @@ pub fn query(comptime P: type, comptime pack: anytype) !void {
         try expectOther(&want, &try run(&sc, m, &ly, in));
     };
 }
+
+/// wo_a in tiles at the release's width; a kernel whose tiles start in the wrong place must show.
+pub fn tiles(comptime P: type, comptime pack: anytype) !void {
+    var b: Bench(P) = undefined;
+    try b.open(pack);
+    defer b.close();
+    const wo_a = dkern.wo_a;
+    const m = &b.m;
+    const right = m.dec.wo_a_tiles;
+    var wrong = right;
+    wrong.handle = try dsv41.buildKernel("dsv41tp_dec_wo_a_tiles_fault", &wo_a.INS, &wo_a.OUTS, comptime dsv41.patched(wo_a.TILES_SOURCE, "metal::min(tile, 2)", "metal::min(tile, 1)"), wo_a.HEADER);
+    defer wrong.deinit();
+    for (0..rounds) |i| {
+        var sc = b.scope();
+        defer sc.deinit();
+        var ly = m.layers[0];
+        const w = try b.fp8(&sc, &.{ 4, 1024 }, 4096);
+        ly.wo_a = w;
+        ly.sink = try b.f32s(&sc, &.{ 1, 32, 1 });
+        const p = [_]A{ try b.f32s(&sc, &.{ 1, 32, 8, 512 }), try b.f32s(&sc, &.{ 1, 32, 8 }), try sc.ones(&.{ 1, 32, 8 }, .float32) };
+        const inv = dsv41.ropeFor(m, 0).inv;
+        const meta = try sc.ints(&.{ @intCast(4000 + 77 * i), 1, 0, 8, 24, 0 }, &.{6});
+        const want = [_]A{try wo_a.apply(&sc, m, &ly, m.dec.wo_a, inv, meta, p[0], p[1], p[2]) orelse return error.Declined};
+        sc.lone = true;
+        defer sc.lone = false;
+        try expectSame(&want, &.{(try wo_a.apply(&sc, m, &ly, m.dec.wo_a, inv, meta, p[0], p[1], p[2])).?});
+        m.dec.wo_a_tiles = wrong;
+        defer m.dec.wo_a_tiles = right;
+        try expectOther(&want, &.{(try wo_a.apply(&sc, m, &ly, m.dec.wo_a, inv, meta, p[0], p[1], p[2])).?});
+    }
+}
