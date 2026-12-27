@@ -229,3 +229,56 @@ pub fn tiles(comptime P: type, comptime pack: anytype) !void {
         try expectOther(&want, &.{(try wo_a.apply(&sc, m, &ly, m.dec.wo_a, inv, meta, p[0], p[1], p[2])).?});
     }
 }
+
+/// A row's experts at the release's widths: banks of `bank` experts, picks and their weights.
+const Experts = struct { up: dsv41.Lin, down: dsv41.Lin, sup: dsv41.Lin, sdn: dsv41.Lin, idx: A, wts: A };
+const bank = 8;
+const wide = 1152;
+
+fn experts(b: anytype, sc: *Scope) !Experts {
+    var picks: [bank]u32 = .{ 0, 1, 2, 3, 4, 5, 6, 7 };
+    b.rnd.random().shuffle(u32, &picks);
+    return .{
+        .up = try b.quantized(sc, &.{ bank, 2 * wide }, 5120, true),
+        .down = try b.quantized(sc, &.{ bank, 5120 }, wide, true),
+        .sup = try b.fp8(sc, &.{2 * wide}, 5120),
+        .sdn = try b.fp8(sc, &.{5120}, wide),
+        .idx = try sc.keep(mlx.mlx_array_new_data(&picks, &[_]c_int{ 1, 6 }, 2, .uint32)),
+        .wts = try b.f32s(sc, &.{ 1, 6 }),
+    };
+}
+
+/// The FFN's unit expand at the release's width (`tp_units`).
+fn unitOf(sc: *Scope) !dsv41.Split {
+    return .{ .pre = try sc.zeros(&.{ 1, 1, 5120 }, .bfloat16), .post = try sc.ones(&.{ 1, 1 }, .float32), .comb = try sc.zeros(&.{ 1, 1, 1 }, .float32) };
+}
+
+/// The down launch with shared activations; a kernel that gives the second column the first one's shared expert must show.
+pub fn twins(comptime P: type, comptime pack: anytype) !void {
+    var b: Bench(P) = undefined;
+    try b.open(pack);
+    defer b.close();
+    const fp4 = dkern.moe_fp4;
+    const k = b.m.dec.moe_fp4;
+    var wrong = k;
+    wrong.down_twins = try dsv41.buildKernel("dsv41tp_dec_moe_fp4_down_twins_fault", &fp4.DOWN_INS, &.{"out"}, comptime dsv41.patched(fp4.DOWN_TWINS_SOURCE, "sscales, d0 + c + NC, xs", "sscales, d0 + c, xs"), fp4.HEADER);
+    defer _ = mlx.mlx_fast_metal_kernel_free(wrong.down_twins);
+    const run = struct {
+        fn run(sc: *Scope, kern: fp4.Kernels, act: A, e: *const Experts, u: *const dsv41.Split) !A {
+            return fp4.runDown(sc, kern, 1, wide, 5120, 1, 8, 6, act, e.down.w, e.down.s, e.sdn.w, e.sdn.s, e.idx, u.pre, u.post, u.comb);
+        }
+    }.run;
+    try testing.expectEqual(8, fp4.downCols(wide, 5120, 1).?);
+    for (0..rounds) |_| {
+        var sc = b.scope();
+        defer sc.deinit();
+        const e = try experts(&b, &sc);
+        const act = try b.bf(&sc, &.{ 1, 7, wide });
+        const unit = try unitOf(&sc);
+        const want = [_]A{try run(&sc, k, act, &e, &unit)};
+        sc.lone = true;
+        defer sc.lone = false;
+        try expectSame(&want, &.{try run(&sc, k, act, &e, &unit)});
+        try expectOther(&want, &.{try run(&sc, wrong, act, &e, &unit)});
+    }
+}
