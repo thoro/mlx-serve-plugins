@@ -298,6 +298,9 @@ fn ci(v: usize) c_int {
     return @intCast(v);
 }
 
+/// The most rows of a step whose layers go to the GPU a few at a time (`dsv41.handsOver`).
+const few_rows = 8;
+
 /// Part `i` of `n` rows cut into near-equal runs of at most `most`; null past the last.
 fn cut(n: usize, most: usize, i: usize) ?[2]usize {
     const parts = (n + most - 1) / most;
@@ -522,7 +525,12 @@ fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u
 
     var ev: std.ArrayList(A) = .empty;
     defer ev.deinit(gpa);
-    for (@intFromBool(begun != null)..m.n_layers) |li| {
+    const first: usize = @intFromBool(begun != null);
+    // Up to eight rows leave the GPU's hand-overs further apart, as a row alone does. Both ranks run the same rows.
+    const few = N <= few_rows;
+    // The first layer whose states no evaluation has been asked for.
+    var behind = first;
+    for (first..m.n_layers) |li| {
         // The prefetch reader is already running. Layer zero can use its own
         // inputs before the packet for layer one becomes available.
         const overlap = li == 0 and prefetch != null and m.engrams[0].layer == 1 and mlx.streamIsGpu(m.s);
@@ -530,13 +538,15 @@ fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u
         var sc = Scope.init(gpa, m.s);
         defer sc.deinit();
         try layer(&sc, m, &b, li, overlap);
-        // As one request's step: each layer goes to the GPU as it is built.
+        // As one request's step: the layers go to the GPU as they are built. The step's end takes what is left.
+        if (!dsv41.handsOver(m, few, li - first)) continue;
         ev.clearRetainingCapacity();
         try ev.appendSlice(gpa, &.{ sp.xs[0], sp.pres[0] });
         for (states, b.topks[0..N], b.cands[0..N], 0..) |st, t, c, k| {
             for ([_]A{ t, c }) |x| if (x.ctx != null) try ev.append(gpa, x);
-            if (k + 1 == N or states[k + 1] != st) try dsv41.appendLayerState(gpa, &ev, &st.layers[li]);
+            if (k + 1 == N or states[k + 1] != st) for (st.layers[behind .. li + 1]) |*ls| try dsv41.appendLayerState(gpa, &ev, ls);
         }
+        behind = li + 1;
         try dsv41.asyncEvalAll(ev.items);
     }
 
@@ -548,7 +558,11 @@ fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u
         try int8Winners(&sc, m, &b, mask) orelse try dspark.greedyHead(&sc, m, try headRows(&sc, m, &b), mask) else try dsv41.headJoin(&sc, m, try headRows(&sc, m, &b));
     const main = if (targets > 0) try sc.concat(b.main[0..targets], -1) else none;
     // Kept unevaluated, a plain step's main rows would hold every copy of the stream they average.
-    try dsv41.asyncEvalAll(if (targets > 0 and states[0].verify == null) &.{ result, main } else &.{result});
+    ev.clearRetainingCapacity();
+    try ev.append(gpa, result);
+    if (targets > 0 and states[0].verify == null) try ev.append(gpa, main);
+    for (states, 0..) |st, k| if (k + 1 == N or states[k + 1] != st) for (st.layers[behind..m.n_layers]) |*ls| try dsv41.appendLayerState(gpa, &ev, ls);
+    try dsv41.asyncEvalAll(ev.items);
     round_gaps.mark(.built);
     for (states) |st| st.n += 1;
     if (targets > 0) try b.saveMain(&sc, main, m.cfg.sliding_window);

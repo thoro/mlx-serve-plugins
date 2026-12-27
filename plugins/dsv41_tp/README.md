@@ -205,7 +205,8 @@ saved by each part, with the 95 % range where one was taken:
 Each was measured in a trial build, not in this version, and they need not add up. Steps of several requests and rounds with
 drafts keep their kernels.
 
-- Steps and rounds of up to eight rows halve the Engram projections too. The speed of that is not measured.
+- Steps and rounds of up to eight rows halve the Engram projections and hand over four layers at once too. The speed of that is not
+  measured.
 - The router is held a second time in the order the pairs need: 157 MB more on each Mac.
 
 ## Changes from 0.6.2 to 0.6.3

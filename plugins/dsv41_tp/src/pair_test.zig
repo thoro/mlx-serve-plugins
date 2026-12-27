@@ -574,7 +574,8 @@ pub fn engramSteps(comptime P: type, comptime pack: anytype) !void {
     if (try bad.alike(&want)) return error.FaultNotSeen;
 }
 
-/// Steps of `rows` requests and rounds of one request's `rows` rows, by pairs that halve the Engram projections and that do not:
+/// Steps of `rows` requests and rounds of one request's `rows` rows, by pairs that halve the Engram projections, that hand over
+/// four layers at once, and that do neither:
 /// the same logits and states, a gather a table more up to eight rows and none past them, in one order on both ranks. The
 /// steps start from empty states, so that a replay has few collectives to settle.
 fn fewRows(comptime P: type, pair: *Pair(P), halves: [2][2]dsv41.Lin, rows: usize) !void {
@@ -637,30 +638,33 @@ fn fewRows(comptime P: type, pair: *Pair(P), halves: [2][2]dsv41.Lin, rows: usiz
         }
     };
     const put = struct {
-        fn put(ranks: [2]*P.Model, all: ?[2][2]dsv41.Lin) void {
+        fn put(ranks: [2]*P.Model, stride: usize, all: ?[2][2]dsv41.Lin) void {
+            for (ranks) |m| m.mdl.stride = stride;
             for (ranks, 0..) |m, r| for (m.mdl.engrams, 0..) |*e, k| {
                 e.half = if (all) |h| h[r][k] else null;
             };
         }
     }.put;
-    defer put(pair.ranks, halves);
+    defer put(pair.ranks, 4, halves);
     const halved = rows <= engram_parts.max_rows;
     for ([_]bool{ false, true }) |rounds| {
         errdefer std.debug.print("{d} rows, rounds={}\n", .{ rows, rounds });
-        // Whole; halves; rank 1 with rank 0's half.
-        var runs: [3]Program = @splat(.{ .rows = rows, .rounds = rounds });
+        // Whole and each layer; halves; four layers; both; rank 1 with rank 0's half.
+        var runs: [5]Program = @splat(.{ .rows = rows, .rounds = rounds });
         defer for (&runs) |*p| p.free();
-        for (&runs, [_]?[2][2]dsv41.Lin{ null, halves, .{ halves[0], halves[0] } }) |*p, h| {
-            put(pair.ranks, h);
+        for (&runs, [_]usize{ 1, 1, 4, 4, 4 }, [_]?[2][2]dsv41.Lin{ null, halves, null, halves, .{ halves[0], halves[0] } }) |*p, stride, h| {
+            put(pair.ranks, stride, h);
             try pair.settle(p);
             try testing.expectEqualStrings(Group.calls[0].items, Group.calls[1].items);
         }
-        try testing.expect(try runs[1].alike(&runs[0]));
-        try testing.expectEqual(runs[0].sums, runs[1].sums);
-        // Two tables, two steps or rounds.
-        try testing.expectEqual(runs[0].gathers + @as(usize, if (halved) 4 else 0), runs[1].gathers);
+        for (runs[1..4], [_]bool{ true, false, true }) |*p, more| {
+            try testing.expect(try p.alike(&runs[0]));
+            try testing.expectEqual(runs[0].sums, p.sums);
+            // Two tables, two steps or rounds.
+            try testing.expectEqual(runs[0].gathers + @as(usize, if (more and halved) 4 else 0), p.gathers);
+        }
         // A round's request took its first token alone, in halves at any width of the round.
-        try testing.expectEqual(!halved and !rounds, try runs[2].alike(&runs[0]));
+        try testing.expectEqual(!halved and !rounds, try runs[4].alike(&runs[0]));
     }
 }
 
