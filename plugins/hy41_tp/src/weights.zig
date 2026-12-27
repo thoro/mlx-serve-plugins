@@ -173,11 +173,19 @@ pub const Reader = struct {
 
 /// Every rank's `x`, one behind the other on `axis`.
 pub fn gathered(g: *Graph, tp: Tp, x: A, axis: usize) !A {
-    if (!tp.active()) return x;
+    return if (tp.active()) joined(g, try exchanged(g, tp, x), axis) else x;
+}
+
+/// Both ranks' `x` as they come off the link, one behind the other on the first axis.
+pub fn exchanged(g: *Graph, tp: Tp, x: A) !A {
     const d = tp.ops.?;
     var out: kit.abi.plugin.Array = .{};
     if (!d.all_gather(d.ctx, .{ .ctx = x.ctx }, &out).isOk()) return error.DistCollectiveFailed;
-    const all = try g.adopt(.{ .ctx = out.ctx });
-    const n = shape(x)[0];
+    return g.adopt(.{ .ctx = out.ctx });
+}
+
+/// `gathered`, from what `exchanged` gave.
+pub fn joined(g: *Graph, all: A, axis: usize) !A {
+    const n = @divExact(shape(all)[0], 2);
     return g.concat(&.{ try g.sliceAxis(all, 0, 0, n), try g.sliceAxis(all, 0, n, 2 * n) }, @intCast(axis));
 }

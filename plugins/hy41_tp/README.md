@@ -269,6 +269,16 @@ heads, inner widths and vocabulary, half of the gate and half of the up rows of 
 hash heads for two tokens (rank 0) or for three (rank 1). Both ranks hold the drafter whole, but for `logit_correction.out_proj`, whose
 rows are the vocabulary.
 
+## A test setting
+
+`HY41TP_START` hands work to the GPU in fewer calls at the start of a draft round. It is off by default and its speed is not measured
+yet. The replies stay the same, and the two Macs need not have the same value. It is a sum of these parts, anything else is 0:
+
+| Part | Effect |
+|---|---|
+| `1` | The cached rows that the drafter reads go with its first layer. |
+| `2` | The Engram rows go ahead of layer 0, together with the open index rows, and layer 0 does not wait for the other Mac's half. |
+
 ## Files
 
 | File | Holds |
@@ -276,6 +286,7 @@ rows are the vocabulary.
 | `config.zig` | claim, config, cache layout, the cut for two ranks |
 | `plugin.zig` | the table the server calls |
 | `src/trunk.zig` | the forward over all layers, load |
+| `src/start.zig` | `HY41TP_START`, a test setting: what a draft round hands to the GPU in one call instead of two |
 | `src/rows.zig` | whose token each row of a forward is, its place, its rotary angles |
 | `src/weights.zig` | reads the pack, cut to one rank |
 | `src/streams.zig` | the four residual streams |

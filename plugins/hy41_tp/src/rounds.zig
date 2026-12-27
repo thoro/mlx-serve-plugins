@@ -7,6 +7,8 @@ const kit = @import("mlx_serve");
 const budget = @import("budget.zig");
 const drafter = @import("drafter.zig");
 const fast = @import("fast/fast.zig");
+const start = @import("start.zig");
+const trunk = @import("trunk.zig");
 
 const abi = kit.abi.plugin;
 const mlx = kit.mlx;
@@ -186,6 +188,7 @@ pub const Rounds = struct {
     n_open: usize = 0,
 
     pub fn deinit(r: *Rounds) void {
+        r.side.let();
         r.side.clear();
         var it = r.trails.valueIterator();
         while (it.next()) |t| t.deinit(r.a);
@@ -331,12 +334,19 @@ pub const Rounds = struct {
             source.* = .{ .past = l.at, .hidden = try g.sliceAxis(t.hidden, 0, row, row + 1), .history = own };
             id.* = @intCast(l.ids[0]);
         }
-        // Before all else: MLX copies a cache whole when the next forward appends to it while a draft still holds it.
-        try ops.asyncMany(histories);
-        const out = try drafter.draft(&r.d, &r.t, g, from, try g.fromSlice(i32, first, &.{@intCast(lanes.len)}), draftsEach(lanes.len, r.d.facts.block - 1));
+        // Before all else: MLX copies a cache whole when the next forward appends to it while a draft still holds it. With the first layer
+        // they are read as early, and the host waits for the drafts before it appends, or for these (`Side.settle`).
+        const together = start.on(start.history) and trunk.submits and layers > 1;
+        if (!together) try ops.asyncMany(histories);
+        const out = try drafter.draftWith(&r.d, &r.t, g, from, try g.fromSlice(i32, first, &.{@intCast(lanes.len)}), draftsEach(lanes.len, r.d.facts.block - 1), if (together) histories else &.{});
         // Read by the host as they lie.
         const made: drafter.Drafts = .{ .ids = try g.contiguous(out.ids), .sure = try g.contiguous(out.sure) };
         try ops.asyncMany(&.{ made.ids, made.sure });
+        if (together) {
+            start.used.history += 1;
+            r.side.let();
+            r.side.reading = g.escape(histories[0]);
+        }
         for (lanes, 0..) |l, row| {
             const t = r.trails.getPtr(l.slot).?;
             if (t.begun) |*x| x.deinit();

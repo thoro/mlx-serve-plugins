@@ -214,6 +214,7 @@ test {
     _ = rounds;
     _ = @import("src/budget.zig");
     _ = @import("src/engram.zig");
+    _ = @import("src/start.zig");
     _ = @import("src/reference_test.zig");
     _ = @import("src/pair_test.zig");
     _ = @import("src/drafter_test.zig");

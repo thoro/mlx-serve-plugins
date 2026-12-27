@@ -166,6 +166,22 @@ pub fn turned(g: *Graph, x: A, angles: A) !A {
     return if (width == n) tail else g.concat(&.{ try g.sliceAxis(x, last, 0, width - n), tail }, @intCast(last));
 }
 
+/// Gives the GPU those of `xs` that are there, then `last`, in one call.
+pub fn handOver(g: *Graph, xs: []const A, last: A) !void {
+    const there = try g.a.alloc(A, xs.len + 1);
+    defer g.a.free(there);
+    var n: usize = 0;
+    for (xs) |x| if (x.ctx != null) {
+        there[n] = x;
+        n += 1;
+    };
+    if (last.ctx != null) {
+        there[n] = last;
+        n += 1;
+    }
+    if (n > 0) try kit.mlx_ops.asyncMany(there[0..n]);
+}
+
 /// `x`, computed once `first` are.
 pub fn after(g: *Graph, x: A, first: []const A) !A {
     return tied(g, &.{x}, first);

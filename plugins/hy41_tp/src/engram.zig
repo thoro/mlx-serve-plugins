@@ -5,6 +5,8 @@
 const std = @import("std");
 const kit = @import("mlx_serve");
 const weights = @import("weights.zig");
+const facts = @import("rows.zig");
+const start = @import("start.zig");
 const config = @import("../config.zig");
 const Config = config.Config;
 
@@ -197,7 +199,8 @@ fn hashed(g: *Graph, t: *const Table, ids: A) !A {
 }
 
 /// Every table's vectors for the tokens `ids` `[users, each]`, or for `held` of them alone (`Rows.within`), `[tables, rows, heads, width]` in F32.
-pub fn lookup(g: *Graph, cfg: *const Config, c: *const Ctx, tables: []const Table, ids: A, held: ?A) !A {
+/// With `open` the ranks begin to exchange them here, and `open` goes to the GPU in the same call.
+pub fn lookup(g: *Graph, cfg: *const Config, c: *const Ctx, tables: []const Table, ids: A, held: ?A, open: ?[]const A) !A {
     const lines = try g.a.alloc(A, @intCast(shape(ids)[0]));
     defer g.a.free(lines);
     for (lines, 0..) |*l, u| l.* = try withHistory(g, cfg, c, u, try g.sliceAxis(ids, 0, @intCast(u), @intCast(u + 1)));
@@ -212,7 +215,14 @@ pub fn lookup(g: *Graph, cfg: *const Config, c: *const Ctx, tables: []const Tabl
         const scale = try g.call(mlx.mlx_view, .{ try g.take(t.scales, row, 0), .uint8 });
         x.* = try g.concat(&.{ try g.take(t.codes, row, 0), scale }, 3);
     }
-    const found = try weights.gathered(g, c.tp, try g.concat(read, 0), 2);
+    const own = try g.concat(read, 0);
+    const found = if (open) |xs| found: {
+        const both = try weights.exchanged(g, c.tp, own);
+        // Not what the GPU makes of them: its queue would wait there for the other rank.
+        try facts.handOver(g, xs, both);
+        start.used.tables += 1;
+        break :found try weights.joined(g, both, 2);
+    } else try weights.gathered(g, c.tp, own, 2);
     const width: c_int = @intCast(cfg.hashWidth());
     const scale = try g.call(mlx.mlx_view, .{ try g.contiguous(try g.sliceAxis(found, 3, width, width + 2)), .bfloat16 });
     const codes = try g.call(mlx.mlx_from_fp8, .{ try g.sliceAxis(found, 3, 0, width), .bfloat16 });

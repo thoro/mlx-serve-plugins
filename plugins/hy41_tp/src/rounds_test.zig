@@ -6,6 +6,7 @@ const plugin = @import("../plugin.zig");
 const reference = @import("reference_test.zig");
 const fixture = @import("fixture.zig");
 const drafter = @import("drafter.zig");
+const start = @import("start.zig");
 const Pair = @import("pair_test.zig").Pair;
 
 const abi = kit.abi.plugin;
@@ -580,6 +581,20 @@ test "hy41_tp: two ranks run the same draft rounds" {
     try p.open(.{ .drafts = true }, null);
     defer p.close();
     try p.both();
+}
+
+test "hy41_tp: two ranks decode the same however the starts of their rounds are handed to the GPU" {
+    defer start.set(null);
+    for ([_]u8{ 1, 2, 3, 3, 3 }, [_]*const fn (*Bench) anyerror!void{ &rounds, &rounds, &rounds, &keeps, &rests }) |parts, job| {
+        start.set(parts);
+        start.used = .{};
+        var p: Pair = .{ .job = job };
+        try p.open(.{ .drafts = true }, null);
+        defer p.close();
+        try p.both();
+        try testing.expectEqual(parts & start.history != 0, start.used.history > 0);
+        try testing.expectEqual(parts & start.tables != 0, start.used.tables > 0);
+    }
 }
 
 test "hy41_tp: two ranks run the same draft rounds of 17, 24 and 32 requests that come and go" {

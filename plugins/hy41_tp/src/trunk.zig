@@ -6,6 +6,7 @@ const std = @import("std");
 const kit = @import("mlx_serve");
 const weights = @import("weights.zig");
 const facts = @import("rows.zig");
+const start = @import("start.zig");
 const streams = @import("streams.zig");
 const attn = @import("attention.zig");
 const indexer = @import("indexer.zig");
@@ -63,6 +64,7 @@ pub const Trunk = struct {
         const cfg = w.cfg;
         const eps = streams.epsOf(cfg);
         var c = r.ctx(g, shared);
+        if (w.side) |side| try side.settle();
         const counts = if (w.side) |side| side.counts else &.{};
         const rows: facts.Rows = try .init(g, w.turns, &c, counts);
         defer rows.deinit(g);
@@ -83,10 +85,11 @@ pub const Trunk = struct {
         row = try g.reshape(row, &.{ n, 1, @intCast(cfg.hidden_size) });
         const open = try indexer.openRows(cfg, &c, &rows);
         defer g.a.free(open);
-        if (submits) try handOver(g, open);
-        const found: A = if (w.tables.len > 0) try engram.lookup(g, cfg, &c, w.tables, every, taken) else .{};
-        // Nothing before the first table reads its vectors, and the ranks must exchange them ahead of the first sum.
-        if (c.tp.active() and w.tables.len > 0) row = try facts.after(g, row, &.{found});
+        const early = submits and c.tp.active() and w.tables.len > 0 and start.on(start.tables);
+        if (submits and !early) try facts.handOver(g, open, .{});
+        const found: A = if (w.tables.len > 0) try engram.lookup(g, cfg, &c, w.tables, every, taken, if (early) open else null) else .{};
+        // Nothing before the first table reads its vectors, and the ranks must exchange them ahead of the first sum. Handed over, they are ahead.
+        if (c.tp.active() and w.tables.len > 0 and !early) row = try facts.after(g, row, &.{found});
         const all: Input = .{ .flat = flat, .row = row, .found = found, .dt = dt };
         const last_row = r.logits == .last_row and !r.want_hidden and r.slots == 1;
         var x: streams.Streams = undefined;
@@ -318,18 +321,6 @@ const Flow = struct {
         return facts.landed(g, full, own, read orelse own);
     }
 };
-
-/// Gives the GPU those of `xs` that are there.
-fn handOver(g: *Graph, xs: []const A) !void {
-    const there = try g.a.alloc(A, xs.len);
-    defer g.a.free(there);
-    var n: usize = 0;
-    for (xs) |x| if (x.ctx != null) {
-        there[n] = x;
-        n += 1;
-    };
-    if (n > 0) try kit.mlx_ops.asyncMany(there[0..n]);
-}
 
 const Head = struct {
     pub const Weights = weights.Matrix;
