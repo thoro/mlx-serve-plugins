@@ -147,6 +147,7 @@ pub fn attention(cfg: *const Config, m: *const Attention, g: *Graph, rows: *cons
             .picks = if (picks) |all| try p.of(g, all) else null,
             .sinks = m.sinks,
             .gate = try p.of(g, gate),
+            .alone = rows.tokens.len == 1,
         }, m.kv_b.bits);
     }
     const values = try g.concat(out, 0);

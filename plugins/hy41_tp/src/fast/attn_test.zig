@@ -515,3 +515,33 @@ test "hy41_tp gpu attention: a row's query is normed and multiplied in one launc
         };
     }
 }
+
+/// The words of `attend` for the call `c`.
+fn wordsOf(g: *l.Graph, c: *const attn.Call) ![]const u16 {
+    return tk.words(g, (try attn.attend(g, c)) orelse return error.Declined);
+}
+
+test "hy41_tp gpu attention: a row alone goes over the vector units, within the rounding of the matrix unit's words" {
+    try tk.needNax();
+    for ([_]usize{ 16, 32 }) |heads| for ([_]usize{ 65, 512, 0 }) |count| {
+        // 0: an indexed layer's row, 2,048 keys in 32 splits.
+        var x = if (count == 0) try Inputs.indexed(heads, 1, 1, 4096) else try Inputs.window(heads, 1, 1, count);
+        defer x.deinit();
+        var g = l.Graph.init(t.allocator, tk.stream());
+        defer g.deinit();
+        var kv: [1]l.Array = undefined;
+        var c = try x.call(&g, &kv);
+        const beside = try x.host.alloc(f64, heads * attn.value);
+        for (beside, try wordsOf(&g, &c)) |*o, v| o.* = tk.fromBf16(v);
+        c.alone = true;
+        const apart = tk.distance(try wordsOf(&g, &c), beside);
+        // The fault: two lanes of `absorb` change places.
+        const held = attn.absorb_vec_kernel;
+        attn.absorb_vec_kernel = try x.host.faulty(&held, "part * CW + cw;", "part * CW + (cw ^ 1);");
+        defer attn.absorb_vec_kernel = held;
+        const faulty = tk.distance(try wordsOf(&g, &c), beside);
+        errdefer std.debug.print("{d} heads, {d} tokens: {d:.5}, with the fault {d:.5}\n", .{ heads, count, apart, faulty });
+        try t.expect(apart < 0.006);
+        try t.expect(faulty > 0.03);
+    };
+}

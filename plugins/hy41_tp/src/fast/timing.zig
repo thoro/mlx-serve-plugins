@@ -184,6 +184,7 @@ const Attention = struct {
         for (x.calls[0..layers]) |c| {
             var call = c;
             call.gate = out;
+            call.alone = c.rows.len == 1;
             call.q = try g.add(c.q, out);
             out = (try attn.attendBy(g, &call, x.read)) orelse return error.Declined;
         }

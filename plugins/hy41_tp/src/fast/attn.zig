@@ -52,6 +52,9 @@ pub const Call = struct {
     sinks: Array,
     /// linear_gate's product BF16 `[R, H * 256]`.
     gate: Array,
+    /// Whether the step reads this one row and no other: `absorb` and `attn_out` then run on the vector units. The matrix unit works out 16 rows
+    /// however many there are. The two round otherwise, so a row beside others keeps the matrix unit's words.
+    alone: bool = false,
 };
 
 pub const Refusal = enum { no_gpu, no_matrix_unit, rows, users, heads, formats, reads };
@@ -111,10 +114,35 @@ var absorb_kernel: l.Kernel = .{
     .header = nax_header,
 };
 
+pub var absorb_vec_kernel: l.Kernel = .{
+    .name = "hy41tp_absorb_vec",
+    .inputs = &.{ "q", "w", "s", "b", "rot" },
+    .outputs = &.{"out"},
+    .body = @embedFile("kernels/absorb_vec.metal"),
+};
+
+var out_vec_kernel: l.Kernel = .{
+    .name = "hy41tp_out_vec",
+    .inputs = &.{ "pacc", "pm", "pl", "sink", "w", "s", "b", "gate" },
+    .outputs = &.{"out"},
+    .body = @embedFile("kernels/out_vec.metal"),
+};
+
+/// The threadgroups a head's columns are cut into by the kernels on the vector units: 128 in all. Null for a call that is not theirs.
+fn vectorParts(c: *const Call, r: c_int, h: c_int) ?c_int {
+    return if (c.alone and r == 1 and c.own == null and (h == 16 or h == 32)) @divExact(128, h) else null;
+}
+
 /// The queries in the KV rows' space, BF16 `[R, H, 576]`.
 fn absorb(g: *Graph, c: *const Call, r: c_int, h: c_int) !Array {
+    const args = [_]Array{ c.q, c.kv_b.w, c.kv_b.scales, c.kv_b.biases, c.angles };
+    const shape = [_]c_int{ r, h, row_width };
+    if (vectorParts(c, r, h)) |parts| {
+        const y = try l.launch(g, &absorb_vec_kernel, &args, .{ .grid = .{ parts * 256, h, 1 }, .group = 256 }, &.{ .{ "PC", parts }, .{ "ROWS", 1 } }, 1, .{.{ &shape, .bfloat16 }});
+        return y[0];
+    }
     const at: l.Grid = .{ .grid = .{ latent / 64 * 64, h, @divTrunc(r + 15, 16) }, .group = 64 };
-    const out = try l.launch(g, &absorb_kernel, &.{ c.q, c.kv_b.w, c.kv_b.scales, c.kv_b.biases, c.angles }, at, &.{}, 1, .{.{ &.{ r, h, row_width }, .bfloat16 }});
+    const out = try l.launch(g, &absorb_kernel, &args, at, &.{}, 1, .{.{ &shape, .bfloat16 }});
     return out[0];
 }
 
@@ -250,10 +278,14 @@ pub fn attendBy(g: *Graph, c: *const Call, read: *const Read) !?Array {
     const r: c_int = @intCast(c.rows.len);
     const h = kit.mlx_ops.shape(c.sinks)[0];
     const p = try read(g, c, try absorb(g, c, r, h), r, h);
+    const args = [_]Array{ p[0], p[1], p[2], c.sinks, c.kv_b.w, c.kv_b.scales, c.kv_b.biases, c.gate };
+    if (vectorParts(c, r, h)) |parts| {
+        const y = try l.launch(g, &out_vec_kernel, &args, .{ .grid = .{ parts * 256, h, 1 }, .group = 256 }, &.{ .{ "PC", parts }, .{ "ROWS", 1 }, .{ "MAX_SPLITS", max_splits } }, 1, .{.{ &.{ r, h * value }, .bfloat16 }});
+        return y[0];
+    }
     // Every threadgroup of a head joins all of its splits for itself, so one takes the head's 256 outputs and shares that work among 8 simdgroups.
     const nsg = 8;
     const at: l.Grid = .{ .grid = .{ value, h, @divTrunc(r + 15, 16) }, .group = 32 * nsg };
-    const args = [_]Array{ p[0], p[1], p[2], c.sinks, c.kv_b.w, c.kv_b.scales, c.kv_b.biases, c.gate };
     const out = try l.launch(g, &out_kernel, &args, at, &.{ .{ "NSG", nsg }, .{ "MAX_SPLITS", max_splits } }, 1, .{.{ &.{ r, h * value }, .bfloat16 }});
     return out[0];
 }
