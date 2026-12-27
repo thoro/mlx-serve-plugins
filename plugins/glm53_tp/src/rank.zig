@@ -86,6 +86,14 @@ pub fn project(r: *const Rank, l: *const trunk.Linear, x: Array) !Array {
 /// The rows MLX's matrix kernel for few rows takes. It adds a wider product in another order, so a row's words change.
 const thin_rows = 64;
 
+/// Where the piece of a round's `rows` that starts at `from` ends. MLX adds a product of one row, of up to 5, 10 and 15 each
+/// in an order of its own, so no piece has fewer rows than the narrowest round that comes here.
+fn pieceEnd(from: c_int, rows: c_int) c_int {
+    const left = rows - from;
+    if (left <= thin_rows) return rows;
+    return from + @as(c_int, if (left <= thin_rows + few_rows) thin_rows / 2 else thin_rows);
+}
+
 /// `x` `[1, S, K]` through a BF16 projection, a group's round: every row has the words it has in one of up to
 /// `thin_rows`, whatever the others read. More rows than a round has are a prompt's, in one product.
 pub fn thin(s: mlx.mlx_stream, x: Array, call: anytype) !Array {
@@ -96,9 +104,10 @@ pub fn thin(s: mlx.mlx_stream, x: Array, call: anytype) !Array {
     var parts: [@divExact(budget.max_rows, thin_rows)]Array = undefined;
     var n: usize = 0;
     var from: c_int = 0;
-    while (from < rows) : (from += thin_rows) {
-        parts[n] = try g.adopt(try call.run(try g.sliceAxis(x, 1, from, @min(rows, from + thin_rows))));
-        n += 1;
+    while (from < rows) : (n += 1) {
+        const end = pieceEnd(from, rows);
+        parts[n] = try g.adopt(try call.run(try g.sliceAxis(x, 1, from, end)));
+        from = end;
     }
     return g.escape(try g.concat(parts[0..n], 1));
 }
@@ -309,5 +318,55 @@ test "glm53_tp: a round's rows go in products of up to 64, more rows than a roun
         const y = try g.adopt(try thin(s, try g.zeros(&shape, .bfloat16), Count{ .n = &products }));
         try std.testing.expectEqualSlices(c_int, &shape, mlx.getShape(y));
         try std.testing.expectEqual(c[1], products);
+    }
+}
+
+test "glm53_tp: a round's pieces cover it in order, and none is narrower than a round that is not cut" {
+    for (few_rows + 1..budget.max_rows + 1) |n| {
+        const rows: c_int = @intCast(n);
+        var from: c_int = 0;
+        var pieces: usize = 0;
+        while (from < rows) : (pieces += 1) {
+            const end = pieceEnd(from, rows);
+            errdefer std.debug.print("{d} rows, {d} to {d}\n", .{ rows, from, end });
+            try std.testing.expect(end - from > few_rows and end - from <= thin_rows and end <= rows);
+            from = end;
+        }
+        try std.testing.expectEqual((n + thin_rows - 1) / thin_rows, pieces);
+    }
+}
+
+test "glm53_tp: a row of a round has the bits it has among 64, whatever the round's width" {
+    if (comptime !mlx.metalKernelsAvailable()) return error.SkipZigTest;
+    if (mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var g = Graph.init(std.testing.allocator, s);
+    defer g.deinit();
+    const Matmul = struct {
+        s: mlx.mlx_stream,
+        w: Array,
+
+        pub fn run(c: @This(), x: Array) !Array {
+            var y = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(y);
+            try mlx.check(mlx.mlx_matmul(&y, x, c.w, c.s));
+            return y;
+        }
+    };
+    const key = try g.call(mlx.mlx_random_key, .{11});
+    const x = try g.call(mlx.mlx_random_normal, .{ &[_]c_int{ 1, budget.max_rows, 4096 }, 3, mlx.mlx_dtype.bfloat16, 0, 1, key });
+    // The narrow gates and a wide projection, in the loader's transposed view.
+    for ([_]c_int{ 32, 128, 4096 }) |out| {
+        const w = try g.call(mlx.mlx_random_normal, .{ &[_]c_int{ out, 4096 }, 2, mlx.mlx_dtype.bfloat16, 0, 0.0156, key });
+        const call: Matmul = .{ .s = s, .w = try g.transpose(w, &.{ 1, 0 }) };
+        var among: [budget.max_rows / thin_rows]Array = undefined;
+        for (&among, 0..) |*y, i| y.* = try g.adopt(try call.run(try g.sliceAxis(x, 1, @intCast(i * thin_rows), @intCast((i + 1) * thin_rows))));
+        const want = try g.concat(&among, 1);
+        for ([_]c_int{ 17, 33, 63, 65, 66, 70, 75, 79, 80, 97, 129, 143, 160, 193, 213, 256 }) |rows| {
+            errdefer std.debug.print("{d} rows to {d}\n", .{ rows, out });
+            const got = try g.adopt(try thin(s, try g.sliceAxis(x, 1, 0, rows), call));
+            try kit.mlx_ops.expectBitEqual(got, try g.sliceAxis(want, 1, 0, rows));
+        }
     }
 }
