@@ -23,16 +23,19 @@ const retry_every = 31;
 const max_records = 4 * max_requests;
 
 /// A round's time by its rows, in ms, on two M5 Ultra over Thunderbolt. One rank's part is measured up to 256 rows: a
-/// further one costs 1.19 ms from 64 to 192, 1.64 behind them. The link's part is an estimate. Only the ratios matter.
+/// further one costs 1.06 ms from 64 to 96, 0.50 behind them. The link's part is an estimate. Only the ratios matter.
 const Cost = struct {
     fixed: f32,
     row: f32,
 
     const exact: Cost = .{ .fixed = 15, .row = 4.4 };
     const wide: Cost = .{ .fixed = 91, .row = 1.22 };
+    /// By then nearly every expert is read, and a further row adds its own arithmetic alone.
+    const crowd: Cost = .{ .fixed = 148.6, .row = 0.62 };
+    const crowd_rows = 96;
 
     fn of(rows: usize) f32 {
-        const c: Cost = if (rows <= exact_rows) exact else wide;
+        const c: Cost = if (rows <= exact_rows) exact else if (rows <= crowd_rows) wide else crowd;
         return c.fixed + c.row * @as(f32, @floatFromInt(rows));
     }
 };
@@ -265,6 +268,16 @@ test "glm53_tp: requests that copy leave the others of a full group their guesse
     share(&offers);
     for (offers[0..5]) |o| try testing.expectEqual(max_drafts, o.take);
     for (offers[5..]) |o| try testing.expectEqual(3, o.take);
+}
+
+test "glm53_tp: a draft too unsure for a round of 64 rows is read in a crowded one" {
+    for ([_]struct { usize, usize }{ .{ 3, 3 }, .{ 5, 7 } }) |c| {
+        var each: [7]f32 = @splat(0.999);
+        each[c[0]] = 0.45;
+        var offers = alike(max_requests, each[0 .. c[0] + 2]);
+        share(&offers);
+        for (offers) |o| try testing.expectEqual(c[1], o.take);
+    }
 }
 
 test "glm53_tp: a round's time never falls with its rows" {
