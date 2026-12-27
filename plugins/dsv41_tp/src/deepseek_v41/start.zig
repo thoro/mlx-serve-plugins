@@ -1,5 +1,5 @@
 //! Work submitted before the host has read what a step or a draft round picked, by `DSV41TP_START` (a sum of the parts below,
-//! 0 unless set; both Macs must have the same). `plain` and `drafter` answer as without them, `layer` rounds like a wider round.
+//! `plain` unless set; both Macs must have the same). `plain` and `drafter` answer as without them, `layer` rounds like a wider round.
 //!
 //! The order of the link calls, alike on both ranks. `E`: a table's rows (gather), `S`: a layer's two sums, `H`: the head
 //! (gather), `D`: the drafter's sums and gathers.
@@ -27,20 +27,25 @@ pub const shadow: u8 = 8;
 /// What the ranks compare for a setting that is no such sum.
 pub const unknown: u8 = 255;
 
+/// Whether the server this library is built for asks the drafter for plain steps (`plain_rounds`). Without that they come as
+/// forwards, which begin nothing: `plain` is then off whatever is set.
+pub const hooked = @hasField(kit.abi.plugin.NativeDrafter, "plain_rounds");
+
 const every: u8 = plain | drafter | layer | shadow;
 var setting: ?u8 = null;
 
-/// The parts that `text` names. Anything but a sum of them is refused at load: `error.Dsv41TpStart`.
-pub fn parse(text: ?[]const u8) !u8 {
-    const t = text orelse return 0;
-    const v = std.fmt.parseInt(u8, t, 10) catch return error.Dsv41TpStart;
-    return if (v & ~every != 0) error.Dsv41TpStart else v;
+/// The parts that `text` names, `plain` where there is none; `plain` only on a server with the hook. Anything but a sum of them is
+/// refused at load: `error.Dsv41TpStart`.
+pub fn parse(text: ?[]const u8, with_hook: bool) !u8 {
+    const v = if (text) |t| std.fmt.parseInt(u8, t, 10) catch return error.Dsv41TpStart else plain;
+    if (v & ~every != 0) return error.Dsv41TpStart;
+    return if (with_hook) v else v & ~plain;
 }
 
 /// Reads the variable; the load calls it before the ranks compare.
 pub fn read() !u8 {
     const v = std.c.getenv("DSV41TP_START");
-    setting = try parse(if (v) |p| std.mem.span(p) else null);
+    setting = try parse(if (v) |p| std.mem.span(p) else null, hooked);
     return setting.?;
 }
 
@@ -71,10 +76,18 @@ pub fn set(parts: u8) void {
     setting = parts;
 }
 
-test "dsv41_tp start: a sum of the parts, off unless set, anything else refused" {
+test "dsv41_tp start: a sum of the parts, the plain step's unless set, anything else refused" {
     const t = std.testing;
-    try t.expectEqual(0, try parse(null));
-    try t.expectEqual(plain | layer, try parse("5"));
-    try t.expectEqual(every, try parse("15"));
-    for ([_][]const u8{ "", "16", "-1", "on", "300" }) |x| try t.expectError(error.Dsv41TpStart, parse(x));
+    try t.expectEqual(plain, try parse(null, true));
+    try t.expectEqual(0, try parse("0", true));
+    try t.expectEqual(plain | layer, try parse("5", true));
+    try t.expectEqual(every, try parse("15", true));
+    for ([_][]const u8{ "", "16", "-1", "on", "300" }) |x| for ([_]bool{ true, false }) |h| try t.expectError(error.Dsv41TpStart, parse(x, h));
+}
+
+test "dsv41_tp start: on a server without the hook no plain step begins early, whatever is set" {
+    const t = std.testing;
+    try t.expectEqual(0, try parse(null, false));
+    try t.expectEqual(0, try parse("1", false));
+    try t.expectEqual(drafter | layer, try parse("7", false));
 }

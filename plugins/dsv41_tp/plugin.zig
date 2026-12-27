@@ -480,7 +480,7 @@ pub const native_drafter: abi.NativeDrafter = .{
 /// `native_drafter`, and with a kit that has the field, that a round without drafts is this model's plain step.
 const drafter_table: abi.NativeDrafter = blk: {
     var t = native_drafter;
-    if (@hasField(abi.NativeDrafter, "plain_rounds")) t.plain_rounds = &plainRounds;
+    if (early_work.hooked) t.plain_rounds = &plainRounds;
     break :blk t;
 };
 
@@ -1195,6 +1195,7 @@ test "dsv41_tp: the host's weight load accepts a pack this plugin keeps nothing 
 }
 
 test "dsv41_tp: one rank's refusal refuses the load on both, by name, before a weight is read" {
+    defer early_work.set(0);
     var out: Verdict = .ok;
     dist = .{ .rank = 0, .world_size = 2, .all_sum = &noCollective, .all_gather = fakeGather(0) };
     try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
@@ -1217,6 +1218,8 @@ test "dsv41_tp: one rank's refusal refuses the load on both, by name, before a w
     try testing.expect(std.mem.indexOf(u8, out.why.slice(), "DSV41TP_START") != null);
     // The host's control messages have eight words, and a rank that failed early answers with one of them.
     try testing.expectEqual(8, check_words);
+    // Without the variable the plain step's part is on where the server asks for it.
+    if (std.c.getenv("DSV41TP_START") == null) try testing.expectEqual(early_work.hooked, plainRounds(&out));
     out = .ok;
     dist.all_gather = fakeGatherAt(check_words - 4, 1);
     try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
@@ -1242,6 +1245,7 @@ fn gatherKernels(ctx: ?*anyopaque, x: abi.Array, out: *abi.Array) callconv(.c) V
 }
 
 test "dsv41_tp: two Macs that would pick different kernels refuse the load by name" {
+    defer early_work.set(0);
     const mine: device.Device = .{ .gen = 17, .dies = 2, .nax = true, .os = .{ 27, 0 }, .gpu_cores = 80 };
     var cases: [6]struct { other: device.Device, why: []const u8 } = @splat(.{ .other = mine, .why = "" });
     cases[1].other.os = .{ 27, 3 };

@@ -237,14 +237,14 @@ free memory was 24 % and 18 %, and nothing was swapped out.
   drafter reads, so the request stayed without drafts to its end. This also needs the server's half, which the commit in `MLX_SERVE_REF` has.
 - `NOTICE` names oMLX and MLX for the sorted experts' matrix product, and the text of the Apache License 2.0 is in this folder.
 
-## A test setting
+## A setting
 
-`DSV41TP_START` submits work before the host has read the token it follows, for one request alone. It is off by default,
-its speed is not measured yet, and both Macs need the same value, a sum of 1, 2, 4 and 8:
+`DSV41TP_START` submits work before the host has read the token it follows, for one request alone. It is `1` unless set, `0`
+switches all of it off, and both Macs need the same value, a sum of 1, 2, 4 and 8. The speed of 2 and 4 is not measured:
 
 | Part | Effect |
 |---|---|
-| `1` | A greedy plain step waits for the GPU once, and layer 0 of the next step runs behind it. Needs a server that knows `NativeDrafter.plain_rounds`; without it nothing changes. Same tokens. |
+| `1` | A greedy plain step waits for the GPU once, and layer 0 of the next step runs behind it. Needs a server that knows `NativeDrafter.plain_rounds`; with a library built for any other it stays off. Same tokens. |
 | `2` | A draft round starts the next drafts before the host has read the last ones' result. Same tokens. |
 | `4` | Layer 0 of the next round runs before the host has chosen how many drafts it verifies. Rounds like a wider round, so a reply can differ. |
 | `8` | Plain steps draft too, nothing uses the drafts, and rank 0 logs a `[shadow]` line for each block. Slower: for counting only. |
