@@ -2183,6 +2183,8 @@ pub const State = struct {
     copies: rounds.CopyStats = .{},
     /// `start.shadow`'s blocks.
     watch: @import("shadow.zig").Watch = .{},
+    /// What `start` did for this request.
+    tally: @import("start.zig").Tally = .{},
     verify: ?Verify = null,
     prefix: @import("prefix.zig").Capture = .{},
     /// The ablation every row of this state was computed under; null: none.
@@ -5568,10 +5570,11 @@ pub const Begun = struct {
     }
 };
 
-/// Whether layer 0 of `st`'s next `rows` rows can run ahead: it moves nothing but its window, and reads no table.
+/// Whether layer 0 of `st`'s next `rows` rows can run ahead: it moves nothing but its window, and reads no table. A state
+/// stays `armed` past its prompt, which says nothing here: what a prompt reads ahead are table rows.
 pub fn canBegin(m: *const Dsv41Model, st: *const State, rows: usize) bool {
     if (m.n_layers < 2 or m.ratio(0) != 0 or rows > RING_SLACK) return false;
-    if (st.ablation != null or st.verify != null or st.decoder_stale or st.armed != null) return false;
+    if (st.ablation != null or st.verify != null or st.decoder_stale) return false;
     for (m.engrams) |e| if (e.layer == 0) return false;
     return if (m.dspark) |*d| d.target(0) == null else true;
 }

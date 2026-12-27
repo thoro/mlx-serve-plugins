@@ -103,6 +103,7 @@ const Model = struct {
         if (m.first.slot == slot) m.first.clear();
         const e = m.slots.fetchRemove(slot) orelse return;
         if (e.value.verify != null) m.discard();
+        e.value.tally.end(slot);
         e.value.deinit();
         gpa.destroy(e.value);
     }
@@ -151,6 +152,14 @@ const First = struct {
         o.rows = 0;
     }
 };
+
+test "dsv41_tp start: an early layer 0 serves only the request, position and token it was submitted for" {
+    const o: First = .{ .slot = 1, .pos = 5, .id = 7, .rows = 1 };
+    try testing.expect(o.match(1, 5, 7) == &o.begun);
+    for ([_][3]u32{ .{ 2, 5, 7 }, .{ 1, 6, 7 }, .{ 1, 5, 8 } }) |k| try testing.expect(o.match(k[0], k[1], k[2]) == null);
+    const none: First = .{ .slot = 1, .pos = 5, .id = 7 };
+    try testing.expect(none.match(1, 5, 7) == null);
+}
 
 /// The host's collectives for this load: the copied model's sum and gather hooks reach them here.
 var dist: abi.DistOps = undefined;
@@ -601,6 +610,8 @@ fn openRounds(m: *Model, fs: []const abi.Forward, rounds: []Round, results: []A,
         round_gaps.mark(.chosen);
     }
     try batch.verify(m.mdl, gpa, blocks[0..fs.len], results, greedy_mask, begun);
+    for (rounds) |*r| r.st.tally.round.ran += 1;
+    if (begun != null) rounds[0].st.tally.round.taken += 1;
 }
 
 /// Commits the round's token and its first `accepted` drafts; the rest leave no trace.
@@ -649,11 +660,17 @@ fn plainRound(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
     const pick = blk: {
         defer m.first.clear();
         const begun = if (m.first.rows == 1) m.first.match(slot, st.n, id) else null;
-        break :blk try dsv41.stepPick(m.mdl, gpa, st, id, &.{ .begun = begun, .mask = .{ .ctx = f.suppress_mask.ctx } });
+        const pick = try dsv41.stepPick(m.mdl, gpa, st, id, &.{ .begun = begun, .mask = .{ .ctx = f.suppress_mask.ctx } });
+        st.tally.step.ran += 1;
+        st.tally.step.taken += @intFromBool(begun != null);
+        break :blk pick;
     };
     defer _ = mlx.mlx_array_free(pick);
     const begins = dsv41.canBegin(m.mdl, st, 1);
-    if (begins) try dsv41.beginStep(m.mdl, gpa, st, pick, &m.first.begun);
+    if (begins) {
+        try dsv41.beginStep(m.mdl, gpa, st, pick, &m.first.begun);
+        st.tally.step.begun += 1;
+    }
     try dsv41.evalAll(&.{pick});
     const next: u32 = @intCast((mlx.mlx_array_data_int32(pick) orelse return error.NoData)[0]);
     if (begins) {
@@ -739,6 +756,7 @@ fn stepRounds(m: *Model, fs: []const abi.Forward, outs: []abi.ForwardOut) !void 
         const free = try dspark.freeAfter(&sc, ids[0], r.ids[1..][0..r.block.n], r.st.verify.?.n0);
         m.ahead.width = draftWidth(m, 1);
         m.ahead.picked = try dspark.submitFree(m.mdl, gpa, r.st, free, m.ahead.width);
+        r.st.tally.drafts += 1;
     }
     try dsv41.evalAll(ids);
     round_gaps.mark(.trunk);
@@ -792,6 +810,7 @@ fn beginRound(m: *Model) !void {
     defer sc.deinit();
     const ids = try dspark.roundIds(&sc, try sc.ints(&.{@intCast(lane.first)}, &.{1}), a.picked, a.width);
     try batch.begin(m.mdl, gpa, st, ids, &m.first.begun);
+    st.tally.round.begun += 1;
     m.first = .{ .slot = lane.slot, .pos = lane.pos, .id = lane.first, .rows = 1 + a.width, .begun = m.first.begun };
 }
 
@@ -1322,6 +1341,28 @@ test "dsv41_tp drafts: a rewind leaves the state the kept rows alone leave" {
     const m = bareModel(&mdl, config.of(&p));
     defer _ = mlx.mlx_stream_free(m.s);
     try draft_test.rewinds(&mdl);
+}
+
+test "dsv41_tp start: layer 0 can run ahead behind a prompt of any length" {
+    var p: abi.Parsed = .{};
+    try parsedFixture(&p);
+    defer config.freeParsed(&p);
+    var mdl: dsv41.Dsv41Model = undefined;
+    const m = bareModel(&mdl, config.of(&p));
+    defer _ = mlx.mlx_stream_free(m.s);
+    mdl.engrams = &.{};
+    var st = try dsv41.initState(&mdl, gpa);
+    defer st.deinit();
+    const ids: [40]u32 = @splat(3);
+    for ([_]usize{ 5, 40 }) |n| {
+        // As a restored prompt's tail, which reads no table here.
+        st.n = 1;
+        try dsv41.armPrompt(&mdl, &st, ids[0..n], false);
+        try testing.expectEqual(n > dsv41.region_rows, st.armed != null);
+        st.n += n;
+        for ([_]usize{ 1, dsv41.RING_SLACK }) |rows| try testing.expect(dsv41.canBegin(&mdl, &st, rows));
+        try testing.expect(!dsv41.canBegin(&mdl, &st, dsv41.RING_SLACK + 1));
+    }
 }
 
 test "dsv41_tp batch: a row beside 1 to 34 others keeps its bytes in any company" {

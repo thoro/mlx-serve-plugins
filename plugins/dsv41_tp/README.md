@@ -249,6 +249,9 @@ its speed is not measured yet, and both Macs need the same value, a sum of 1, 2,
 | `4` | Layer 0 of the next round runs before the host has chosen how many drafts it verifies. Rounds like a wider round, so a reply can differ. |
 | `8` | Plain steps draft too, nothing uses the drafts, and rank 0 logs a `[shadow]` line for each block. Slower: for counting only. |
 
+With it on, each request ends with a `[start]` line in both logs: the plain steps that waited once, how many layers 0 they
+began, took and threw away, the same for the draft rounds, and the rounds that started the next drafts early.
+
 ## Changes from 0.5.1 to 0.6.0
 
 Against 0.5.1 without any setting, each of these can change the tokens of a reply:

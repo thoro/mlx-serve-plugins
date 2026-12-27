@@ -276,6 +276,7 @@ pub fn drafts(comptime P: type, comptime pack: anytype) !void {
         /// Whether a round finds the drafts the one before it submitted. A copied round has none after it.
         ahead: bool = false,
         parts: u8 = 0,
+        tally: [2]P.early.Tally = undefined,
 
         fn run(p: *@This(), r: usize, m: *P.Model) !void {
             P.early.set(p.parts);
@@ -319,6 +320,7 @@ pub fn drafts(comptime P: type, comptime pack: anytype) !void {
                 t1 = o.next_token;
                 pos = @intCast(o.position);
             }
+            p.tally[r] = m.slots.get(2).?.tally;
         }
 
         fn pick(logits: A) !u32 {
@@ -363,6 +365,8 @@ pub fn drafts(comptime P: type, comptime pack: anytype) !void {
     var begun: Program = .{ .prompt = p.prompt, .ahead = true, .parts = P.early.drafter | P.early.layer };
     try pair.settle(&begun);
     try testing.expectEqualDeep(begun.rounds[0], begun.rounds[1]);
+    // Five rounds, the second a copy: it takes no layer 0 and leaves none.
+    for (begun.tally) |t| try testing.expectEqualDeep(P.early.Tally{ .round = .{ .ran = 5, .begun = 4, .taken = 2 }, .drafts = 4 }, t);
     var alike: usize = 0;
     for (p.rounds[0], begun.rounds[0]) |a, b| alike += @intFromBool(std.meta.eql(a, b));
     std.debug.print("PAIR START {d} of {d} rounds are the same with layer 0 submitted early\n", .{ alike, p.rounds[0].len });
@@ -415,12 +419,11 @@ fn startSteps(comptime P: type, pair: *Pair(P), prompt: []const u32) !void {
         parts: u8,
         ids: [2][steps]u32 = undefined,
         left: [2][steps]u64 = undefined,
-        taken: usize = 0,
+        count: [2]P.early.Tally.Count = undefined,
 
         fn run(o: *@This(), r: usize, m: *P.Model) !void {
             P.early.set(o.parts);
             defer P.early.set(0);
-            o.taken = 0;
             const n: u32 = @intCast(o.prompt.len);
             for ([_]u32{ 1, 2 }) |slot| _ = mlx.mlx_array_free(try P.forward(m, slot, o.prompt, 0, .last_row, null));
             var id: u32 = 5;
@@ -429,7 +432,6 @@ fn startSteps(comptime P: type, pair: *Pair(P), prompt: []const u32) !void {
                 if (t == 4) id = (id + 9) % 96;
                 if (t == 7) _ = mlx.mlx_array_free(try P.forward(m, 2, &.{3}, n, .last_row, null));
                 const pos: u32 = n + @as(u32, @intCast(t));
-                o.taken += @intFromBool(m.first.match(1, pos, id) != null);
                 const f: abi.Forward = .{ .mode = .decode, .rows = 1, .tokens = .of(&.{id}), .slots = .of(&.{1}), .positions = .of(&.{pos}), .accept_cap = 0 };
                 var out: abi.ForwardOut = .{};
                 if (o.parts == 0) {
@@ -448,6 +450,7 @@ fn startSteps(comptime P: type, pair: *Pair(P), prompt: []const u32) !void {
                 o.ids[r][t] = id;
                 o.left[r][t] = try digest(m.mdl, m.slots.get(1).?);
             }
+            o.count[r] = m.slots.get(1).?.tally.step;
         }
     };
     var want: Program = .{ .prompt = prompt, .parts = 0 };
@@ -457,7 +460,10 @@ fn startSteps(comptime P: type, pair: *Pair(P), prompt: []const u32) !void {
     try testing.expectEqual(want.ids, got.ids);
     try testing.expectEqual(want.left, got.left);
     // Not the first step, not the changed token; the other request is a plain forward and lets the early layer go.
-    try testing.expectEqual(Program.steps - 3, got.taken);
+    for (want.count, got.count) |off, on| {
+        try testing.expectEqualDeep(P.early.Tally.Count{}, off);
+        try testing.expectEqualDeep(P.early.Tally.Count{ .ran = Program.steps, .begun = Program.steps, .taken = Program.steps - 3 }, on);
+    }
 }
 
 /// A CPU pair with identity embeddings and trunk heads. The Markov head strongly prefers
@@ -888,6 +894,7 @@ fn startRounds(comptime P: type, pair: *Pair(P), mask: A) !void {
         rounds: [2][plan.len]abi.Round = undefined,
         /// The rows of each link call in order: 0 for a trunk's pick, else a draft position's requests.
         calls: [2]std.ArrayList(u32) = @splat(.empty),
+        tally: [2]P.early.Tally = undefined,
 
         fn run(p: *@This(), rank: usize, m: *P.Model) !void {
             P.early.set(p.parts);
@@ -920,6 +927,7 @@ fn startRounds(comptime P: type, pair: *Pair(P), mask: A) !void {
                 next[i] = o.next_token;
                 at[i] = @intCast(o.position);
             }
+            p.tally[rank] = m.slots.get(300).?.tally;
             try testing.expectEqual(0, m.ahead.n);
             try testing.expectEqual(@as(?*anyopaque, null), m.ahead.picked.ctx);
             p.calls[rank].clearRetainingCapacity();
@@ -941,6 +949,13 @@ fn startRounds(comptime P: type, pair: *Pair(P), mask: A) !void {
         try pair.settle(&p);
         try testing.expectEqualSlices(u32, p.calls[0].items, p.calls[1].items);
         try testing.expectEqualDeep(want.rounds, p.rounds);
+        // This request's eleven calls, four of them plain. No layer here to begin.
+        const alone: u32 = if (parts & P.early.plain != 0) 4 else 0;
+        for (p.tally) |t| {
+            try testing.expectEqualDeep(P.early.Tally.Count{ .ran = alone }, t.step);
+            try testing.expectEqualDeep(P.early.Tally.Count{ .ran = 11 - alone }, t.round);
+            try testing.expectEqual(parts & P.early.drafter != 0, t.drafts > 0);
+        }
         // The drafter goes out before the host has read whether the token ends the request: one launch more, of three calls.
         if (parts == P.early.drafter) try testing.expectEqual(want.calls[0].items.len + 3, p.calls[0].items.len);
         if (parts == P.early.plain or parts == P.early.layer) try testing.expectEqualSlices(u32, want.calls[0].items, p.calls[0].items);

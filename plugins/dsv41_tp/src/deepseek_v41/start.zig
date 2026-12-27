@@ -12,6 +12,7 @@
 //! the next call takes it, so an end, a cancellation or a second request leaves no collective half met.
 
 const std = @import("std");
+const kit = @import("mlx_serve");
 
 /// A lone request's plain step is a round without drafts: one wait, and layer 0 of the next step behind the head.
 pub const plain: u8 = 1;
@@ -46,6 +47,24 @@ pub fn read() !u8 {
 pub fn on(part: u8) bool {
     return (setting orelse 0) & part != 0;
 }
+
+/// What one request's steps and rounds did with the work submitted early. One that was begun and not taken was thrown away.
+pub const Tally = struct {
+    pub const Count = struct { ran: u32 = 0, begun: u32 = 0, taken: u32 = 0 };
+    /// Plain steps that waited once, and their layer 0.
+    step: Count = .{},
+    /// Draft rounds, and their layer 0.
+    round: Count = .{},
+    /// Rounds that started the next drafts behind their trunk.
+    drafts: u32 = 0,
+
+    /// The request's line at its end, with the setting on.
+    pub fn end(t: *const Tally, slot: u32) void {
+        if ((setting orelse 0) == 0 or t.step.ran + t.round.ran == 0) return;
+        const s, const r = .{ t.step, t.round };
+        kit.log.info("[start] slot={d} steps={d} begun={d} taken={d} thrown={d} rounds={d} begun={d} taken={d} thrown={d} drafts={d}\n", .{ slot, s.ran, s.begun, s.taken, s.begun - s.taken, r.ran, r.begun, r.taken, r.begun - r.taken, t.drafts });
+    }
+};
 
 /// For tests.
 pub fn set(parts: u8) void {
