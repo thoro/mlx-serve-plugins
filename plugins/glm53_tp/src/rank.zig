@@ -44,6 +44,9 @@ pub const Rank = struct {
 /// is then what plain decode says.
 pub const few_rows = glm5.HC_PRE_MAX_ROWS;
 
+/// The most slots of a call.
+pub const max_slots = budget.max_requests;
+
 fn collective(r: *const Rank, g: *Graph, x: Array, comptime which: enum { sum, gather }) !Array {
     var out: abi.Array = .{};
     const f = if (which == .sum) r.dist.all_sum else r.dist.all_gather;

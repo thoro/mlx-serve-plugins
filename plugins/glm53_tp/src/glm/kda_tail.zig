@@ -198,7 +198,7 @@ pub fn step(r: *const Rank, sl: Slots, counts: []const c_int, li: u32, la: *cons
     // Undo the loader's transpose views so the kernel reads contiguous rows.
     const a2 = try g.transpose(la.a2.w, &.{ 1, 0 });
     const z2 = try g.transpose(la.z2.w, &.{ 1, 0 });
-    var parts: [block.max_rows]Array = undefined;
+    var parts: [ranks.max_slots]Array = undefined;
     var from: c_int = 0;
     for (parts[0..sl.len()], counts, 0..) |*part, each, i| {
         const end = from + each;

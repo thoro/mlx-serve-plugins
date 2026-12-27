@@ -72,8 +72,8 @@ const Job = union(enum) {
     leave: []const Ask,
 };
 
-/// The slots beside a rank's own: with it, one more than a launch takes.
-const neighbours: usize = few_rows;
+/// The slots beside a rank's own: with it, one more than two launches take, and than a group has.
+const neighbours: usize = @import("budget.zig").max_requests;
 
 /// The host's caches for a call of a few rows, which never looks at the KV rows before it appends: MLX would copy them
 /// whole.
@@ -1125,6 +1125,14 @@ fn bf16(a: std.mem.Allocator, x: A, s: mlx.mlx_stream) ![]const u16 {
 }
 
 test "glm53_tp: sixteen requests read their blocks in one forward, each row as near to its own words as a prompt's is, and keep no more memory for it" {
+    try blocksOf(16);
+}
+
+test "glm53_tp: thirty-two requests read their blocks in one forward as sixteen do" {
+    try blocksOf(32);
+}
+
+fn blocksOf(comptime size: usize) !void {
     if (skipsHere()) return error.SkipZigTest;
     var t: Setup = undefined;
     try t.open();
@@ -1132,18 +1140,18 @@ test "glm53_tp: sixteen requests read their blocks in one forward, each row as n
     const pair = &t.pair;
     const a = t.arena.allocator();
     const turns = 3;
-    var guests: [few_rows]Guest = undefined;
+    var guests: [size]Guest = undefined;
     for (&guests, 0..) |*x, i| {
         x.* = try .of(a, i);
         const prompt = call(@ptrCast(x.prompt));
         defer _ = mlx.mlx_array_free(prompt);
         (if (i == 0) try pair.do(.{ .read = prompt }) else try pair.do(.{ .join = .{ i - 1, prompt } })).deinit();
     }
-    var rounds: [turns][few_rows]abi.Round = undefined;
+    var rounds: [turns][size]abi.Round = undefined;
     var got: [turns][]const u16 = undefined;
     var held: [turns]usize = undefined;
     for (&rounds, &got, &held, 0..) |*said_rounds, *said_words, *bytes, turn| {
-        var asks: [few_rows]Ask = undefined;
+        var asks: [size]Ask = undefined;
         for (&asks, &guests, 0..) |*ask, *x, i| {
             const copy = try a.alloc(u32, x.copies);
             for (copy, 1..) |*id, n| id.* = Guest.token(i, turn, n);
@@ -1155,13 +1163,13 @@ test "glm53_tp: sixteen requests read their blocks in one forward, each row as n
         const said = try pair.do(.{ .group = &asks });
         defer said.deinit();
         try testing.expectEqual(one_forward, pair.meetings - before);
-        said_rounds.* = said.rounds[0..few_rows].*;
+        said_rounds.* = said.rounds[0..size].*;
         said_words.* = try bf16(a, said.logits, t.s);
         bytes.* = kit.testing.parity.mlxSettledActiveBytes(t.s);
         var rows: u32 = 0;
         for (said_rounds) |x| rows += x.rows;
         // The first one is wider than the rows MLX's kernel for few rows takes.
-        try testing.expect(if (turn == 0) rows > 64 else if (turn == 1) rows > few_rows else rows == few_rows);
+        try testing.expect(if (turn == 0) rows > 64 else if (turn == 1) rows > size else rows == size);
     }
     // A verified row's states are 64 KB a KDA layer and rank.
     try testing.expect(held[0] -| held[2] < 4 << 20);

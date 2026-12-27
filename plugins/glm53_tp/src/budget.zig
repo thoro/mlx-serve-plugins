@@ -5,9 +5,9 @@ const std = @import("std");
 const rounds = @import("mlx_serve").spec.rounds;
 
 /// The most requests of a round.
-pub const max_requests = 16;
-/// The most rows it reads: every request's widest block. What a round's rows cost keeps it narrower.
-pub const max_rows = max_requests * exact_rows;
+pub const max_requests = 32;
+/// The most rows it reads: the widest block of 16 requests. What a round's rows cost keeps it narrower, for 32 too.
+pub const max_rows = 256;
 /// The most drafts of one request, guessed or copied.
 pub const max_drafts = rounds.MAX_DRAFTS;
 /// The widest round whose rows each get the words they have alone.
@@ -64,7 +64,7 @@ pub const Offer = struct {
 
 /// The most rows a round of `requests` reads. A request's bill holds the states of `exact_rows` of them.
 pub fn limit(requests: usize) usize {
-    return if (requests <= exact_requests) exact_rows else requests * exact_rows;
+    return if (requests <= exact_requests) exact_rows else @min(max_rows, requests * exact_rows);
 }
 
 /// Fills every offer's `take`.
@@ -229,17 +229,21 @@ test "glm53_tp: a full group reads three guesses each where nearly all stay, two
         .{ .{ 0.72, 0.58, 0.45 }, 2 },
         .{ .{ 0.2, 0.2, 0.2 }, 0 },
     }) |c| {
-        var offers = alike(max_requests, &c[0]);
-        share(&offers);
-        for (offers) |o| try testing.expectEqual(c[1], o.take);
+        inline for (.{ 16, max_requests }) |n| {
+            var offers = alike(n, &c[0]);
+            share(&offers);
+            for (offers) |o| try testing.expectEqual(c[1], o.take);
+        }
     }
 }
 
 test "glm53_tp: a round never reads more than its rows, and up to three requests stay within an exact one" {
     const long: [max_drafts]f32 = @splat(0.99);
-    var most = alike(max_requests, &long);
-    share(&most);
-    try testing.expectEqual(max_rows, rowsOf(&most));
+    inline for (.{ 16, max_requests }) |n| {
+        var most = alike(n, &long);
+        share(&most);
+        try testing.expectEqual(max_rows, rowsOf(&most));
+    }
     try testing.expectEqual(4 * exact_rows, limit(4));
     inline for (.{ 2, 3 }) |n| {
         var few = alike(n, &long);
@@ -251,7 +255,7 @@ test "glm53_tp: a round never reads more than its rows, and up to three requests
 
 test "glm53_tp: the drafts likeliest to stay are read first, whoever offers them" {
     const copy: [max_drafts]f32 = @splat(0.98);
-    var offers = alike(max_requests, &.{ 0.9, 0.2, 0.2 });
+    var offers = alike(16, &.{ 0.9, 0.2, 0.2 });
     for (offers[0..4]) |*o| o.* = .init(&copy);
     offers[15] = .init(&.{});
     share(&offers);
@@ -263,7 +267,7 @@ test "glm53_tp: the drafts likeliest to stay are read first, whoever offers them
 
 test "glm53_tp: requests that copy leave the others of a full group their guesses" {
     const copy: [max_drafts]f32 = @splat(0.98);
-    var offers = alike(max_requests, &.{ 0.8, 0.8, 0.8 });
+    var offers = alike(16, &.{ 0.8, 0.8, 0.8 });
     for (offers[0..5]) |*o| o.* = .init(&copy);
     share(&offers);
     for (offers[0..5]) |o| try testing.expectEqual(max_drafts, o.take);
@@ -274,7 +278,7 @@ test "glm53_tp: a draft too unsure for a round of 64 rows is read in a crowded o
     for ([_]struct { usize, usize }{ .{ 3, 3 }, .{ 5, 7 } }) |c| {
         var each: [7]f32 = @splat(0.999);
         each[c[0]] = 0.45;
-        var offers = alike(max_requests, each[0 .. c[0] + 2]);
+        var offers = alike(16, each[0 .. c[0] + 2]);
         share(&offers);
         for (offers) |o| try testing.expectEqual(c[1], o.take);
     }
@@ -310,7 +314,7 @@ test "glm53_tp: in a larger group a request whose guesses were refused tries one
     var r: Record = .{};
     for (0..20) |_| r.learn(.guess, 3, 0);
     for (0..200) |_| r.learn(.guess, 0, 0);
-    for ([_]usize{ 4, 8, max_requests }) |n| for ([_]bool{ false, true }) |retry| {
+    for ([_]usize{ 4, 8, 16, max_requests }) |n| for ([_]bool{ false, true }) |retry| {
         var offers: [max_requests]Offer = undefined;
         for (offers[0..n]) |*o| o.* = r.offer(.guess, 3, false, .{ .requests = n, .retry = retry });
         share(offers[0..n]);
@@ -323,7 +327,8 @@ test "glm53_tp: a larger group whose guesses seldom stay reads plain rounds, and
     const poor = [_]f32{ 0.59, 0.42, 0.43 };
     const easy = [_]f32{ 0.95, 0.93, 0.93 };
     var prng: std.Random.DefaultPrng = .init(7);
-    for ([_]usize{ 4, 8, max_requests }) |n| {
+    // Among 32 a further row is so cheap that even these guesses pay.
+    for ([_]usize{ 4, 8, 16 }) |n| {
         var b: Book = .{};
         var drafted: [2]usize = @splat(0);
         for (0..600) |turn| {
