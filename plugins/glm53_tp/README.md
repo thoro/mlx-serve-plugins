@@ -18,7 +18,8 @@ enough). Every other pack stays with the server. A marked pack is refused by nam
   `weight_block_size` [128, 128].
 
 **Served:** text, for several requests at once, with drafts and the prompt cache. **Not served:** images, streamed
-experts, layer capture. There are no settings.
+experts, layer capture. The plugin has no settings of its own; for more than 16 users at once start rank 0 with
+`--max-concurrent 32` (see 0.4.0 below).
 
 ## What it does
 
@@ -60,6 +61,8 @@ experts, layer capture. There are no settings.
   in another order, so two unlike Macs can round the same row differently, and no error says so.
 
 ## Speed, 1 to 32 users
+
+These tables were measured with 0.3.1 and 16 places. What 0.4.0 changes stands under [0.4.0](#040).
 
 <!-- numbers-glm -->
 
@@ -152,6 +155,34 @@ The peak is that of the server's own memory from its start up to the end of that
 - Two Mac Studio M5 Ultra, 256 GB each, macOS 27.2.1, joined over Thunderbolt; the FP8 release. One load of the model, 2026-12-26, context 528,384. Started with `MLX_METAL_FAST_SYNCH=1`, `--prefill-chunk 16384`, `--prefill-decode-share 0`, `--prefix-cache-mem 24GB`.
 
 <!-- /long-glm -->
+
+## 0.4.0
+
+**32 users at once.** Start rank 0 with `--max-concurrent 32`; Mac 2 needs no flag. With 16, as before, requests 17 to 32
+wait until an answer has ended. More than 32 is not measured.
+
+Whole waves, prompts included, 0.4.0 against 0.3.1:
+
+| Users | Seconds a wave, 0.3.1 (two loads) | 0.4.0 | Gain |
+|---|---|---|---|
+| 8 | 18.9 / 19.4 | 17.9 | +6.9 % |
+| 16 | 34.9 / 35.1 | 30.5 | +14.8 % |
+| 32 | 65.2 / 66.0 | 46.5 | +41.1 % |
+
+0.3.1 ran with 16 places, 0.4.0 with 32. Every user has a Python file of about 5,000 characters written again with one name
+changed; 450 tokens a reply, greedy, thinking off, three waves of each width, one load, 27 December 2026. Both ran
+on the server `mac-20261227`; on the server this version is built for, the gain is not measured yet.
+
+**Memory.** With 32 places and a context of 200,000 the server's peak was 174.8 GB on Mac 1 and 174.7 GB on Mac 2, and at
+least 27 % and 26 % of each Mac's 256 GB stayed free. That is with these prompts of 1,100 to 1,800 tokens and
+`--prefix-cache-mem 10GB`. 32 long chats at once need more, and that is not measured.
+
+**Words.** One user got the same reply as with 0.3.1 in 8 of 8 cases. With 8 to 32 users, 85 of 168 replies had the words
+of one load of 0.3.1 and 82 those of another; those two loads agree with each other in 80.
+
+- In a round of more than 64 rows, the projections that MLX multiplies are cut into pieces of 17 to 64 rows, so a row's part
+  there does not depend on how many others are read with it.
+- A round of more than 16 rows keeps one recurrent state a request and layer instead of one a row.
 
 ## 0.3.1
 
