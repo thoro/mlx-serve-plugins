@@ -121,6 +121,7 @@ const testing = std.testing;
 const plugin = @import("../plugin.zig");
 const dsa = @import("dsa.zig");
 const moe = @import("moe.zig");
+const rank_bytes = @import("rank_bytes.zig");
 const MockGroup = @import("mlx_serve").testing.tensor_group.MockGroup;
 const conformance = @import("mlx_serve").testing.conformance;
 const Loaded = conformance.Loaded;
@@ -165,9 +166,9 @@ pub fn loadTestRank(pack: *const Loaded, ops: *const abi.DistOps) !*plugin.Model
 }
 
 pub fn expectRankBytes(parsed: *const abi.Parsed, path: []const u8, ops: *const abi.DistOps, m: *const plugin.Model) !void {
-    const bill = plugin.table.dist.?.rankBytes() orelse return error.MissingRankBytes;
+    const bill = if (rank_bytes.host_asks) plugin.table.dist.?.rankBytes() orelse return error.MissingRankBytes else &rank_bytes.rankBytes;
     var billed: u64 = 0;
-    const v = bill(parsed, .of(path), ops.rank, ops.world_size, &billed);
+    const v = if (comptime @TypeOf(bill) == *const @TypeOf(rank_bytes.rankBytes)) bill(parsed, .of(path), .of("{}"), ops.rank, ops.world_size, &billed) else bill(parsed, .of(path), ops.rank, ops.world_size, &billed);
     if (!v.isOk()) {
         std.debug.print("{s}: {s}\n", .{ path, v.why.slice() });
         return error.RankBytesRefused;
@@ -1171,6 +1172,33 @@ test "nemochonk tensor: rank zero alone loads the image tower, and image rows gi
         try one.forward(&ids, 0, .none, true);
         const off = try parity.maxAbsDiffF32(got, .{ .ctx = one.out.hidden.ctx }, pack.stream);
         if (media.ctx != null) try testing.expect(off <= 1e-4) else try testing.expect(off > 1e-2);
+    }
+}
+
+test "nemochonk tensor: without images rank zero's bill leaves out the image tower, as rank one's always does" {
+    var tmp = testing.tmpDir(.{});
+    defer tmp.cleanup();
+    const header =
+        \\{"tok_embeddings.weight":{"dtype":"BF16","shape":[4,8],"data_offsets":[0,64]},"vision_encoder.patch_conv.weight":{"dtype":"BF16","shape":[4,3,1,1],"data_offsets":[64,88]}}
+    ;
+    var file: [8 + header.len + 88]u8 = @splat(0);
+    std.mem.writeInt(u64, file[0..8], header.len, .little);
+    @memcpy(file[8..][0..header.len], header);
+    try tmp.dir.writeFile(testing.io, .{ .sub_path = "model.safetensors", .data = &file });
+    var path: [std.fs.max_path_bytes]u8 = undefined;
+    const dir = path[0..try tmp.dir.realPath(testing.io, &path)];
+    var cfg: plugin.config.Config = .{ .vision = .{} };
+    const parsed: abi.Parsed = .{ .private = &cfg, .caps = .{ .images = true } };
+    const Case = struct { rank: u32, settings: []const u8, tower: u64 };
+    for ([_]Case{
+        .{ .rank = 0, .settings = "{}", .tower = 24 },
+        .{ .rank = 0, .settings = "", .tower = 24 },
+        .{ .rank = 0, .settings = "{\"vision\":false}", .tower = 0 },
+        .{ .rank = 1, .settings = "{}", .tower = 0 },
+    }) |c| {
+        var billed: u64 = 0;
+        try testing.expect(rank_bytes.rankBytes(&parsed, .of(dir), .of(c.settings), c.rank, 2, &billed).isOk());
+        try testing.expectEqual(64 + c.tower, billed);
     }
 }
 
