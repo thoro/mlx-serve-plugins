@@ -5544,9 +5544,66 @@ fn queueEngramGrids(m: *Dsv41Model, gpa: std.mem.Allocator, st: *const State, ta
     return pf;
 }
 
+/// Layer 0 of a request's next rows, submitted before the host knew their tokens: the stream and the mix it leaves. Its
+/// window rows lie past the state's end, in the ring's slack, where the next write of those positions replaces them. So
+/// one that is not used is only let go.
+pub const Begun = struct {
+    x: A = none,
+    pre: A = none,
+
+    pub fn clear(b: *Begun) void {
+        hold(&b.x, none);
+        hold(&b.pre, none);
+    }
+};
+
+/// Whether layer 0 of `st`'s next `rows` rows can run ahead: it moves nothing but its window, and reads no table.
+pub fn canBegin(m: *const Dsv41Model, st: *const State, rows: usize) bool {
+    if (m.n_layers < 2 or m.ratio(0) != 0 or rows > RING_SLACK) return false;
+    if (st.ablation != null or st.verify != null or st.decoder_stale or st.armed != null) return false;
+    for (m.engrams) |e| if (e.layer == 0) return false;
+    return if (m.dspark) |*d| d.target(0) == null else true;
+}
+
+/// The stream and mix entering layer 0 for the tokens `ids` (int32 `[L]`, evaluated or not), into `sp`'s only span.
+pub fn enterTokens(sc: *Scope, m: *Dsv41Model, sp: *const Spans, ids: A) !void {
+    const L = ci(dim(ids, 0));
+    const emb = try m.embed.rows(sc, ids, m.act);
+    hold(&sp.xs[0], try sc.broadcast(try sc.expand(emb, 1), &.{ L, ci(m.cfg.dsv4_hc_mult), ci(m.cfg.hidden_size) }));
+    hold(&sp.pres[0], try onehotPre(sc, m, dim(ids, 0)));
+}
+
+/// Submits layer 0 of the plain step after `st`'s last one, on the token `id` (int32 `[1]`) that step picked.
+pub fn beginStep(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, id: A, out: *Begun) !void {
+    std.debug.assert(canBegin(m, st, 1));
+    m.ablation = try .one(gpa, st);
+    defer m.ablation.close(gpa);
+    var held: [4]A = @splat(none);
+    defer for (&held) |*x| hold(x, none);
+    const sp = spansOf(&held, 1, 1, 1, st.n);
+    var sc = Scope.init(gpa, m.s);
+    defer sc.deinit();
+    try enterTokens(&sc, m, &sp, id);
+    var sh: Shared = .{};
+    var pre = sp.pres[0];
+    const x = try block(&sc, m, st, 0, sp.xs[0], &pre, st.n, &sh);
+    try asyncEvalAll(&.{ x, pre, st.layers[0].win.buf });
+    hold(&out.x, x);
+    hold(&out.pre, pre);
+}
+
+/// What a lone request's plain step does past `extendLast`: it goes on behind the layer 0 submitted early, and picks its
+/// token on the ranks' own columns under `mask`.
+pub const Solo = struct { begun: ?*const Begun, mask: A };
+
+/// A plain step of one token that ends in the picked id (int32 `[1]`), submitted and not waited for. The caller frees it.
+pub fn stepPick(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, id: u32, solo: *const Solo) !A {
+    return extendChunk(m, gpa, st, &.{id}, .last, 0, .{}, solo);
+}
+
 /// One pass over `ids` at the state's end: a prompt chunk whose next one is `next` rows (0: none), or a decode-width
-/// step. `pics`: the rows of its image positions.
-fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const u32, want: Want, next: usize, pics: images.Rows) !A {
+/// step. `pics`: the rows of its image positions. `solo`: a plain step that ends in its pick.
+fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const u32, want: Want, next: usize, pics: images.Rows, solo: ?*const Solo) !A {
     if (want == .encode and m.ced_split == null) return error.Dsv41EncodeUnsupported;
     const c = &m.cfg;
     const L = ids.len;
@@ -5596,7 +5653,11 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const 
     sp.ncols = if (m.hash) |*hs| hs.cols() else 0;
     var img: A = none;
     defer hold(&img, none);
-    {
+    const begun = if (solo) |o| o.begun else null;
+    if (begun) |b| {
+        hold(&sp.xs[0], b.x);
+        hold(&sp.pres[0], b.pre);
+    } else {
         var sc = Scope.init(gpa, m.s);
         defer sc.deinit();
         var emb = try m.embed.rows(&sc, try sc.ints(@ptrCast(ids), &.{ci(L)}), m.act);
@@ -5637,7 +5698,9 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const 
     }
     @memset(main, none);
     if (tail == null) sp.main = main;
-    try runLayers(m, gpa, st, &sp, held, 0, enc_hi);
+    // Behind an early layer 0 the first table's rows are the first thing the link carries.
+    if (begun != null) try sp.sendEngram(0);
+    try runLayers(m, gpa, st, &sp, held, @intFromBool(begun != null), enc_hi);
     if (want == .encode) {
         try cedCompressFrom(m, gpa, st, &sp, enc_hi, ced_rows);
         st.decoder_stale = true;
@@ -5683,7 +5746,7 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const 
         for (sp.xs, sp.pres) |x, pre| try parts.append(gpa, try hcCollapse(&sc, x, pre));
         h = try sc.concat(parts.items, 0);
     }
-    const logits = try headLogits(&sc, m, h);
+    const logits = if (solo) |o| try dspark.greedyHead(&sc, m, try headOf(&sc, m, h), o.mask) else try headLogits(&sc, m, h);
     var ev: std.ArrayList(A) = .empty;
     defer ev.deinit(gpa);
     try ev.append(gpa, logits);
@@ -6865,7 +6928,7 @@ pub fn armPrompt(m: *Dsv41Model, st: *State, prompt: []const u32, whole: bool) !
 
 /// Every row's logits.
 pub fn extendAll(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const u32, pics: images.Rows) !A {
-    return extendChunk(m, gpa, st, ids, .all, 0, pics);
+    return extendChunk(m, gpa, st, ids, .all, 0, pics, null);
 }
 
 /// Whether a prompt chunk with more of its prompt behind it runs the encoder alone (`Want.encode`): the last chunk's
@@ -7000,12 +7063,12 @@ fn coldLead(m: *const Dsv41Model, st: *const State, ids: []const u32) usize {
 fn extendCold(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const u32, want: Want, pics: images.Rows) !A {
     const lead = coldLead(m, st, ids);
     const p1 = st.n + ids.len;
-    if (lead == 0) return extendChunk(m, gpa, st, ids, want, nextRows(m, st, p1), pics);
+    if (lead == 0) return extendChunk(m, gpa, st, ids, want, nextRows(m, st, p1), pics, null);
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
     const first, const rest = try pics.split(&sc, if (pics.keys.len > 0) m.imageRows(ids[0..lead]) else 0);
-    _ = try extendChunk(m, gpa, st, ids[0..lead], .encode, ids.len - lead, first);
-    return extendChunk(m, gpa, st, ids[lead..], want, nextRows(m, st, p1), rest);
+    _ = try extendChunk(m, gpa, st, ids[0..lead], .encode, ids.len - lead, first, null);
+    return extendChunk(m, gpa, st, ids[lead..], want, nextRows(m, st, p1), rest, null);
 }
 
 // ── tests ──

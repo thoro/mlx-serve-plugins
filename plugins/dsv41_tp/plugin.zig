@@ -18,6 +18,7 @@ const prefix_cache = @import("src/deepseek_v41/prefix.zig");
 const dspark = @import("src/deepseek_v41/dspark.zig");
 const round = @import("src/deepseek_v41/round.zig");
 const round_gaps = @import("src/deepseek_v41/round_gaps.zig");
+const early_work = @import("src/deepseek_v41/start.zig");
 const sampled = @import("src/deepseek_v41/sampled.zig");
 const ablation = @import("src/deepseek_v41/ablation.zig");
 const bill_mod = @import("src/deepseek_v41/bill.zig");
@@ -50,7 +51,7 @@ pub const table = abi.ModelTable{
     .cache = &.{ .layout = &layout, .state_bytes = &stateBytes, .aux = &prefix_cache.Hooks(Model).table },
     .weights = &.{ .keep_key = &keepNone, .resident_bytes = &residentBytes },
     .media = &media.Hooks(Model).table,
-    .spec = if (config.host_drafts) &.{ .native_drafter = &native_drafter } else null,
+    .spec = if (config.host_drafts) &.{ .native_drafter = &drafter_table } else null,
     .dist = &.{ .plan = &distPlan, .serve = &distServe, .supports_tensor = &supportsTensor, .supports_pipeline = &noPipeline },
 };
 
@@ -70,6 +71,7 @@ const Model = struct {
     open: [round.max_slots]Round = undefined,
     n_open: usize = 0,
     ahead: Ahead = .{},
+    first: First = .{},
     /// The pack's directory, where the vision tower is read for a picture (`media.zig`).
     dir: [:0]const u8 = "",
 
@@ -97,6 +99,7 @@ const Model = struct {
     }
 
     pub fn drop(m: *Model, slot: u32) void {
+        if (m.first.slot == slot) m.first.clear();
         const e = m.slots.fetchRemove(slot) orelse return;
         if (e.value.verify != null) m.discard();
         e.value.deinit();
@@ -126,6 +129,25 @@ const Ahead = struct {
     pub fn clear(a: *Ahead) void {
         dsv41.hold(&a.picked, .{ .ctx = null });
         a.n = 0;
+    }
+};
+
+/// Layer 0 submitted before its step (`start`), for the request at `pos` whose next token is `id`: `rows` of it, one.
+/// None: 0. Whatever else runs next lets it go.
+const First = struct {
+    slot: u32 = 0,
+    pos: usize = 0,
+    id: u32 = 0,
+    rows: usize = 0,
+    begun: dsv41.Begun = .{},
+
+    pub fn match(o: *const First, slot: u32, pos: usize, id: u32) ?*const dsv41.Begun {
+        return if (o.rows > 0 and o.slot == slot and o.pos == pos and o.id == id) &o.begun else null;
+    }
+
+    fn clear(o: *First) void {
+        o.begun.clear();
+        o.rows = 0;
     }
 };
 
@@ -215,7 +237,7 @@ fn tablesReady(c: *const config.Config, dir: []const u8, rank: u32) Readiness {
 
 /// The words of a rank's load check: as many as a control message of the host's, so a worker that failed before its load
 /// (whose failure message is then what this gather receives) reads as a refusal here.
-const check_words = 8;
+const check_words = 9;
 const check_magic: i32 = 0x44533431;
 
 /// Whether this load drafts: the pack parsed with a drafter and this launch did not turn it off.
@@ -236,7 +258,9 @@ fn kernelWords() [2]i32 {
 /// that is not ready: alone, one rank would load for minutes and then wait on a peer that refused. Returns that rank.
 fn agreeToLoad(rank: u32, mine: Readiness, drafts: bool, out: *Verdict) !?usize {
     const kernels = kernelWords();
-    const row = [check_words]i32{ check_magic, @bitCast(plan_word), @intFromBool(drafts), expert_vote.Setting.requested().word(), kernels[0], kernels[1], @intCast(rank), @backingInt(mine) };
+    // A setting no build knows is gathered too: refused alone, it would leave the other rank waiting.
+    const early: u8 = early_work.read() catch early_work.unknown;
+    const row = [check_words]i32{ check_magic, @bitCast(plan_word), @intFromBool(drafts), expert_vote.Setting.requested().word(), kernels[0], kernels[1], early, @intCast(rank), @backingInt(mine) };
     var all: [2 * check_words]i32 = undefined;
     try gatherWords(&row, &all);
     for ([_][]const i32{ all[0..check_words], all[check_words..] }, 0..) |peer, i| {
@@ -254,6 +278,10 @@ fn agreeToLoad(rank: u32, mine: Readiness, drafts: bool, out: *Verdict) !?usize 
         }
         if (peer[3] != row[3]) {
             out.* = Verdict.refuse(.unsupported, "dsv41_tp: DSV41TP_EXPERT_VOTE must match on both Macs");
+            return null;
+        }
+        if (peer[6] != row[6] or early == early_work.unknown) {
+            out.* = Verdict.refuse(.unsupported, "dsv41_tp: DSV41TP_START must be unset or 1 on both Macs");
             return null;
         }
         const r = std.enums.fromInt(Readiness, peer[check_words - 1]) orelse return error.Dsv41TpLoadCheck;
@@ -301,6 +329,7 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream, rank: u32) !*Model {
 fn unload(mp: *anyopaque) callconv(.c) void {
     const m: *Model = @ptrCast(@alignCast(mp));
     m.ahead.clear();
+    m.first.clear();
     var it = m.slots.valueIterator();
     while (it.next()) |st| {
         st.*.deinit();
@@ -326,6 +355,7 @@ fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv
     for (ids) |t| if (t >= m.cfg.vocab_size) return Verdict.refuse(.failed, "dsv41_tp: token id past the vocabulary");
     const slots: []const u32 = if (f.slots.len > 0) f.slots.slice() else &.{0};
     const positions: []const u32 = if (f.positions.len > 0) f.positions.slice() else &.{0};
+    m.first.clear();
     const fresh = f.mode != .batched_rows and positions[0] == 0;
     if (!fresh) for (slots, positions) |slot, pos| if (m.at(slot, pos) == null) return Verdict.refuse(.failed, "dsv41_tp: the position does not follow the slot's state");
     var pics: images.Rows = if (f.media.ctx == null) .{} else m.pictures(ids, .{ .ctx = f.media.ctx }) catch |e| return Verdict.named(.failed, @errorName(e));
@@ -437,6 +467,17 @@ pub const native_drafter: abi.NativeDrafter = .{
     .step_group = &draftStepGroup,
 };
 
+/// `native_drafter`, and with a kit that has the field, that a round without drafts is this model's plain step.
+const drafter_table: abi.NativeDrafter = blk: {
+    var t = native_drafter;
+    if (@hasField(abi.NativeDrafter, "plain_rounds")) t.plain_rounds = &plainRounds;
+    break :blk t;
+};
+
+fn plainRounds(_: *anyopaque) callconv(.c) bool {
+    return early_work.on(early_work.plain);
+}
+
 fn groupWidth(mp: *anyopaque) callconv(.c) u32 {
     const m: *Model = @ptrCast(@alignCast(mp));
     return @intCast(m.mdl.batch.group_slots);
@@ -520,6 +561,7 @@ fn openRounds(m: *Model, fs: []const abi.Forward, rounds: []Round, results: []A,
     if (early > 0) try dspark.read(m.ahead.picked, ready[0..m.ahead.n], width);
     round_gaps.mark(.picks);
     m.ahead.clear();
+    m.first.clear();
     try dspark.catchUp(m.mdl, gpa, all[0..fs.len]);
     try dspark.draft(m.mdl, gpa, states[0..count], first[0..count], drafts[0..count], width);
     var blocks: [round.max_slots]batch.Block = undefined;
@@ -570,6 +612,7 @@ fn closeRound(m: *Model, r: *const Round, accepted: u32) !void {
 fn roundLost(m: *Model, rounds: []const Round, e: anyerror) Verdict {
     m.n_open = 0;
     m.ahead.clear();
+    m.first.clear();
     for (rounds) |*r| m.drop(r.slot);
     std.log.err("dsv41_tp: the draft round failed: {t}", .{e});
     return Verdict.named(.failed, @errorName(e));
@@ -582,9 +625,39 @@ fn draftStep(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callco
     const served = roundServed(m, f);
     if (!served.isOk()) return served;
     if (m.n_open != 0) return Verdict.refuse(.failed, "dsv41_tp: a verify is still open");
+    if (early_work.on(early_work.plain) and f.accept_cap == 0 and f.draft_ids.len == 0) {
+        m.open[0] = .{ .slot = f.slots.slice()[0], .st = undefined, .ids = undefined };
+        plainRound(m, f, out) catch |e| return roundLost(m, m.open[0..1], e);
+        return .ok;
+    }
     const one: *[1]abi.ForwardOut = @ptrCast(out);
     stepRounds(m, &.{f.*}, one) catch |e| return roundLost(m, m.open[0..1], e);
     return .ok;
+}
+
+/// A plain step as a round without drafts: the forward `extendLast` runs, its pick on both ranks, one wait. Layer 0 of the
+/// step after it goes out behind the head, from the pick on the GPU.
+fn plainRound(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
+    const slot = f.slots.slice()[0];
+    const id = f.tokens.slice()[0];
+    const st = m.at(slot, f.positions.slice()[0]).?;
+    m.ahead.clear();
+    const pick = blk: {
+        defer m.first.clear();
+        const begun = if (m.first.rows == 1) m.first.match(slot, st.n, id) else null;
+        break :blk try dsv41.stepPick(m.mdl, gpa, st, id, &.{ .begun = begun, .mask = .{ .ctx = f.suppress_mask.ctx } });
+    };
+    defer _ = mlx.mlx_array_free(pick);
+    const begins = dsv41.canBegin(m.mdl, st, 1);
+    if (begins) try dsv41.beginStep(m.mdl, gpa, st, pick, &m.first.begun);
+    try dsv41.evalAll(&.{pick});
+    const next: u32 = @intCast((mlx.mlx_array_data_int32(pick) orelse return error.NoData)[0]);
+    if (begins) {
+        m.first = .{ .slot = slot, .pos = st.n, .id = next, .rows = 1, .begun = m.first.begun };
+        if (std.mem.indexOfScalar(u32, f.stop_ids.slice(), next) != null) m.first.clear();
+    }
+    out.round = .{ .n = 1, .accepted = 0, .next_token = next, .rows = 1, .position = st.n };
+    out.round.tokens[0] = id;
 }
 
 fn lawOf(f: *const abi.Forward) sampled.Law {
@@ -988,7 +1061,7 @@ fn fakeGatherAt(comptime back: usize, comptime skew: i32) *const fn (?*anyopaque
             var other = mlx.mlx_array_new();
             defer _ = mlx.mlx_array_free(other);
             const n: usize = mlx.mlx_array_size(a);
-            var add: [8]i32 = @splat(0);
+            var add: [check_words]i32 = @splat(0);
             add[n - 1 - back] = skew;
             const bump = mlx.mlx_array_new_data(&add, &[_]c_int{ 1, @intCast(n) }, 2, .int32);
             defer _ = mlx.mlx_array_free(bump);
@@ -1055,6 +1128,11 @@ test "dsv41_tp: one rank's refusal refuses the load on both, by name, before a w
     try testing.expectEqual(Verdict.Code.unsupported, out.code);
     try testing.expect(std.mem.indexOf(u8, out.why.slice(), "mtp setting") != null);
     out = .ok;
+    dist.all_gather = fakeGatherAt(check_words - 7, 1);
+    try testing.expectEqual(null, try agreeToLoad(0, .ok, false, &out));
+    try testing.expectEqual(Verdict.Code.unsupported, out.code);
+    try testing.expect(std.mem.indexOf(u8, out.why.slice(), "DSV41TP_START") != null);
+    out = .ok;
     dist.all_gather = fakeGatherAt(check_words - 4, 1);
     try testing.expectEqual(null, try agreeToLoad(0, .ok, false, &out));
     try testing.expectEqual(Verdict.Code.unsupported, out.code);
@@ -1116,6 +1194,7 @@ const Driven = struct {
     pub const config = plugin_file.config;
     pub const table = plugin_file.table;
     pub const drafter = plugin_file.native_drafter;
+    pub const early = early_work;
     pub const load = loadModel;
     pub const start = plugin_file.Model.start;
     pub const unload = plugin_file.unload;
@@ -1348,6 +1427,7 @@ test {
     _ = @import("src/deepseek_v41/decode/int8_head.zig");
     _ = @import("src/deepseek_v41/expert_vote.zig");
     _ = @import("src/deepseek_v41/round_gaps.zig");
+    _ = early_work;
     _ = sampled;
     _ = @import("src/deepseek_v41/vision.zig");
     _ = @import("src/deepseek_v41/engram.zig");

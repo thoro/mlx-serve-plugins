@@ -352,6 +352,7 @@ pub fn drafts(comptime P: type, comptime pack: anytype) !void {
     try pair.settle(&early);
     try testing.expectEqualDeep(p.rounds, early.rounds);
     try testing.expectEqual(p.left, early.left);
+    try startSteps(P, &pair, &p.prompt);
     var split: Program = .{ .prompt = p.prompt, .was = &p };
     try pair.settle(&split);
     try testing.expectEqual(p.left, split.left);
@@ -389,6 +390,60 @@ pub fn drafts(comptime P: type, comptime pack: anytype) !void {
     try pair.settle(&late);
     try testing.expectEqualDeep(late.rounds[0], late.rounds[1]);
     for (late.rounds[0]) |o| try testing.expectEqual(4, o.rows);
+}
+
+/// Plain steps as rounds, layer 0 of each submitted behind the one before: the tokens and the state of the plain steps, also
+/// where the early layer is for another token than the one that comes, or another request runs in between.
+fn startSteps(comptime P: type, pair: *Pair(P), prompt: []const u32) !void {
+    const Program = struct {
+        const steps = 12;
+        prompt: []const u32,
+        parts: u8,
+        ids: [2][steps]u32 = undefined,
+        left: [2][steps]u64 = undefined,
+        taken: usize = 0,
+
+        fn run(o: *@This(), r: usize, m: *P.Model) !void {
+            P.early.set(o.parts);
+            defer P.early.set(0);
+            o.taken = 0;
+            const n: u32 = @intCast(o.prompt.len);
+            for ([_]u32{ 1, 2 }) |slot| _ = mlx.mlx_array_free(try P.forward(m, slot, o.prompt, 0, .last_row, null));
+            var id: u32 = 5;
+            for (0..steps) |t| {
+                // The token the step before did not pick.
+                if (t == 4) id = (id + 9) % 96;
+                if (t == 7) _ = mlx.mlx_array_free(try P.forward(m, 2, &.{3}, n, .last_row, null));
+                const pos: u32 = n + @as(u32, @intCast(t));
+                o.taken += @intFromBool(m.first.match(1, pos, id) != null);
+                const f: abi.Forward = .{ .mode = .decode, .rows = 1, .tokens = .of(&.{id}), .slots = .of(&.{1}), .positions = .of(&.{pos}), .accept_cap = 0 };
+                var out: abi.ForwardOut = .{};
+                if (o.parts == 0) {
+                    const logits = try P.forward(m, 1, &.{id}, pos, .last_row, null);
+                    defer _ = mlx.mlx_array_free(logits);
+                    var best = mlx.mlx_array_new();
+                    defer _ = mlx.mlx_array_free(best);
+                    try mlx.check(mlx.mlx_argmax_axis(&best, logits, -1, false, mlx.gpuStream()));
+                    try mlx.check(mlx.mlx_array_eval(best));
+                    id = (mlx.mlx_array_data_uint32(best) orelse return error.NoData)[0];
+                } else {
+                    try testing.expect(P.drafter.step(m, &f, &out).isOk());
+                    try testing.expectEqual(pos + 1, out.round.position);
+                    id = out.round.next_token;
+                }
+                o.ids[r][t] = id;
+                o.left[r][t] = try digest(m.mdl, m.slots.get(1).?);
+            }
+        }
+    };
+    var want: Program = .{ .prompt = prompt, .parts = 0 };
+    try pair.settle(&want);
+    var got: Program = .{ .prompt = prompt, .parts = P.early.plain };
+    try pair.settle(&got);
+    try testing.expectEqual(want.ids, got.ids);
+    try testing.expectEqual(want.left, got.left);
+    // Not the first step, not the changed token; the other request is a plain forward and lets the early layer go.
+    try testing.expectEqual(Program.steps - 3, got.taken);
 }
 
 /// A CPU pair with identity embeddings and trunk heads. The Markov head strongly prefers
@@ -549,6 +604,7 @@ pub fn cpuGroups(comptime P: type) !void {
     try greedyGroups(P, &pair, mask);
     try groupEdges(P, &models[0], mask);
     try aheadRounds(P, &pair, mask);
+    try startRounds(P, &pair, mask);
     try sampledGroups(P, &pair, mask);
     try checkPrefixes(P, &pair);
     try checkPictures(P, &pair);
@@ -805,6 +861,74 @@ fn aheadRounds(comptime P: type, pair: *Pair(P), mask: A) !void {
     // Three gathers a launch, one a trunk pass.
     try testing.expectEqualSlices(u32, &.{ 4, 4, 4, 0, 4, 4, 4, 4, 4, 4, 0, 4, 4, 4, 4, 4, 4, 0, 4, 4, 4, 3, 3, 3, 0, 1, 1, 1, 1, 1, 1, 0, 1, 1, 1 }, runs[0].launches[0].items);
     try testing.expectEqualSlices(u32, &.{ 4, 4, 4, 0, 4, 4, 4, 0, 4, 4, 4, 1, 1, 1, 0, 4, 4, 4, 0, 1, 1, 1, 0, 1, 1, 1 }, runs[1].launches[0].items);
+}
+
+/// A lone request by every kind of round, with `start` on and off: the same tokens at the same positions, and
+/// the ranks' link calls in one order. What is submitted early and not taken (a copy, another request, an end) changes nothing.
+fn startRounds(comptime P: type, pair: *Pair(P), mask: A) !void {
+    const Program = struct {
+        const Kind = enum { draft, plain, copy, other, end };
+        const plan = [_]Kind{ .draft, .draft, .plain, .plain, .draft, .copy, .draft, .other, .plain, .other, .plain, .draft, .end };
+        mask: abi.Array,
+        parts: u8,
+        rounds: [2][plan.len]abi.Round = undefined,
+        /// The rows of each link call in order: 0 for a trunk's pick, else a draft position's requests.
+        calls: [2]std.ArrayList(u32) = @splat(.empty),
+
+        fn run(p: *@This(), rank: usize, m: *P.Model) !void {
+            P.early.set(p.parts);
+            defer P.early.set(0);
+            defer m.ahead.clear();
+            var next: [2]u32 = .{ 2, 5 };
+            var at: [2]u32 = .{ 1, 1 };
+            for (0..2) |i| {
+                const st = try P.start(m, @intCast(300 + i));
+                st.n = 1;
+                try st.hist.append(st.gpa, 7);
+            }
+            for (plan, &p.rounds[rank]) |kind, *o| {
+                const i: usize = if (kind == .other) 1 else 0;
+                const slot: u32 = @intCast(300 + i);
+                var out: abi.ForwardOut = .{};
+                const f: abi.Forward = .{
+                    .mode = .decode,
+                    .rows = 1,
+                    .tokens = .of(next[i..][0..1]),
+                    .slots = .of(&.{slot}),
+                    .positions = .of(at[i..][0..1]),
+                    .accept_cap = if (kind == .plain) 0 else 5,
+                    .draft_ids = if (kind == .copy) .of(&.{ 3, 3 }) else .{},
+                    .stop_ids = if (kind == .end) .of(&.{ 0, 1, 2, 3, 4, 5, 6, 7 }) else .{},
+                    .suppress_mask = p.mask,
+                };
+                try testing.expect(P.drafter.step(m, &f, &out).isOk());
+                o.* = out.round;
+                next[i] = o.next_token;
+                at[i] = @intCast(o.position);
+            }
+            try testing.expectEqual(0, m.ahead.n);
+            try testing.expectEqual(@as(?*anyopaque, null), m.ahead.picked.ctx);
+            p.calls[rank].clearRetainingCapacity();
+            for (Group.parts[rank].items) |x| {
+                const sh = mlx.getShape(x);
+                try p.calls[rank].append(testing.allocator, if (sh[1] == 3) @intCast(sh[0]) else 0);
+            }
+        }
+    };
+    var want: Program = .{ .mask = .{ .ctx = mask.ctx }, .parts = 0 };
+    defer for (&want.calls) |*l| l.deinit(testing.allocator);
+    try pair.settle(&want);
+    var kept: u32 = 0;
+    for (want.rounds[0]) |o| kept += o.accepted;
+    try testing.expect(kept > 0);
+    for ([_]u8{P.early.plain}) |parts| {
+        var p: Program = .{ .mask = .{ .ctx = mask.ctx }, .parts = @intCast(parts) };
+        defer for (&p.calls) |*l| l.deinit(testing.allocator);
+        try pair.settle(&p);
+        try testing.expectEqualSlices(u32, p.calls[0].items, p.calls[1].items);
+        try testing.expectEqualDeep(want.rounds, p.rounds);
+        try testing.expectEqualSlices(u32, want.calls[0].items, p.calls[0].items);
+    }
 }
 
 fn freeLogits(outs: []const abi.ForwardOut) void {

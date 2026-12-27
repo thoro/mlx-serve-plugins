@@ -237,6 +237,15 @@ free memory was 24 % and 18 %, and nothing was swapped out.
   drafter reads, so the request stayed without drafts to its end. This also needs the server's half, which the commit in `MLX_SERVE_REF` has.
 - `NOTICE` names oMLX and MLX for the sorted experts' matrix product, and the text of the Apache License 2.0 is in this folder.
 
+## A test setting
+
+`DSV41TP_START` submits work before the host has read the token it follows, for one request alone. It is off by default,
+its speed is not measured yet, and both Macs need the same value, `1`:
+
+| Part | Effect |
+|---|---|
+| `1` | A greedy plain step waits for the GPU once, and layer 0 of the next step runs behind it. Needs a server that knows `NativeDrafter.plain_rounds`; without it nothing changes. Same tokens. |
+
 ## Changes from 0.5.1 to 0.6.0
 
 Against 0.5.1 without any setting, each of these can change the tokens of a reply:
@@ -245,7 +254,7 @@ Against 0.5.1 without any setting, each of these can change the tokens of a repl
 - A longer prompt continues from a shorter saved one. 0.5.1 read it cold.
 - What `DSV41TP_SPEED=all` turned on is always on, so rounds of many requests round as they did under it.
 
-`DSV41TP_EXPERT_VOTE` is the only variable left. The others have no effect.
+`DSV41TP_EXPERT_VOTE` and `DSV41TP_START` are the only variables left. The others have no effect.
 
 ## How it is split
 
