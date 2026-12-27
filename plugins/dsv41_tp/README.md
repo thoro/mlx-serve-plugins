@@ -41,7 +41,8 @@ rank's Engram tables are missing or cut for the other rank.
 
 ## Install
 
-Build it with the kit of the server commit in `MLX_SERVE_REF`, and load it only there. Under the same interface version other servers can number the
+The library of [`pair-20261228`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261228) belongs to the server [`mac-20261228`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261228). Use it only there. To build it
+yourself take the kit of the server commit in `MLX_SERVE_REF`. Under the same interface version other servers can number the
 plugin's abilities in another order: they load the library without an error and misread it.
 
 ```sh
@@ -71,6 +72,15 @@ is one token of one request, a draft included.
 | `3` | Each row keeps its 3 strongest experts. A weaker pick that no other row shares moves to the row's next best expert that is read anyway. |
 | `3,1,65` | The same up to 64 rows. From 65 rows each row keeps only its strongest expert, and a weaker pick that only two rows share moves too. |
 
+**The price.** With `3,1,65` 1,623 of 1,947 test questions were answered right, without the vote 1,653: 68 were lost and 38 won (exact McNemar test,
+p 0.005). Many requests ran together, so most of the tokens came from rounds with more than 64 rows. What it gains in speed stands [below](#speed-1-to-32-users).
+
+| Tests | Questions | Right without the vote | with `3,1,65` | p |
+|---|---|---|---|---|
+| General: AIME, MATH-500, MMLU-Pro, IFEval | 1,263 | 1,141 | 1,122 | 0.020 |
+| Writing a file again with type hints | 438 | 302 | 290 | 0.088 |
+| Code: HumanEval+, CanItEdit | 246 | 210 | 211 | 1.000 |
+
 The first two numbers can be 1 to 5, the third 33 to 128. Any other value turns the vote off, and each rank then logs
 `DSV41TP_EXPERT_VOTE=<value> cannot be used: the vote is off` at load. Set it in the environment of both processes: a
 load with two different values is refused.
@@ -96,10 +106,26 @@ Rank zero reads the vision tower from the pack for each image and frees it after
 
 ## Speed, 1 to 32 users
 
+### Without the vote, the default
+
+<!-- numbers-dsv41x -->
+<!-- /numbers-dsv41x -->
+
+### With the vote
+
+The same library with `DSV41TP_EXPERT_VOTE=3,1,65`. It is an option with [a price](#the-one-setting).
+
 <!-- numbers-dsv41 -->
 <!-- /numbers-dsv41 -->
 
-## Changes since 0.6.2
+<!-- long-dsv41 -->
+<!-- /long-dsv41 -->
+
+Prompts of 256K and 512K tokens were last measured for [`pair-20261227`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261227).
+
+## Changes from 0.6.2 to 0.6.3
+
+For the server [`mac-20261228`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261228). Use it only with that server.
 
 - A greedy round of many requests verifies up to 384 rows, 128 before.
 - With `DSV41TP_EXPERT_VOTE`, rounds of 129 to 256 rows where the server draws the tokens read fewer experts too.
@@ -112,7 +138,7 @@ Rank zero reads the vision tower from the pack for each image and frees it after
 - A round with drafts scores and picks the index blocks of all rows of a request in one launch. Before, each row had its own.
 - In steps of 256 threadgroups and more the attention runs with four SIMD groups in each instead of sixteen.
 - The decode kernels read BF16 as a type of its own.
-- The server of `MLX_SERVE_REF` keeps up to 16 GB of freed buffers for a pair, before 8 GB. The numbers below include that.
+- The server `mac-20261227` keeps up to 16 GB of freed buffers for a pair, before 8 GB. The numbers below include that.
 
 Two M5 Ultra with 80 GPU cores and 256 GB each, 26 December, greedy, `DSV41TP_EXPERT_VOTE=3,1,65`, one load of each version. First token of a new prompt, median of three:
 
