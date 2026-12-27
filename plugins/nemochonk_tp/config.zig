@@ -687,7 +687,6 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
             .tensor_batched = true,
             // The MTP head drafts inside the plugin, on every rank (`draft.zig`).
             .tensor_drafts = c.mtp != null,
-            .tensor_lazy_ids = true,
             .slot_state = c.mtp != null,
             // Without a head, prompt lookup drafts. It reads the first layer's capture: without one it replays from the verify's
             // start, and a worker's captures cannot go back that far.
@@ -721,6 +720,7 @@ pub fn parse(dir: *const abi.PackDir, config_json: abi.Str, settings_json: abi.S
             },
         },
     };
+    if (@hasField(abi.Caps, "tensor_lazy_ids")) p.caps.tensor_lazy_ids = true;
 
     const s = &p.shell;
     s.* = .{
@@ -870,7 +870,12 @@ fn passChunk(_: *const abi.Parsed, _: u64, widest: u32) callconv(.c) u32 {
     return widest;
 }
 
-pub const passes: abi.PassHooks = .{ .widest = &widestPass, .chunk = &passChunk, .keeps_pool = true };
+/// A host without `keeps_pool` empties its buffer pool between two passes.
+pub const passes: abi.PassHooks = blk: {
+    var h: abi.PassHooks = .{ .widest = &widestPass, .chunk = &passChunk };
+    if (@hasField(abi.PassHooks, "keeps_pool")) h.keeps_pool = true;
+    break :blk h;
+};
 
 // ── tests ──
 
@@ -944,7 +949,7 @@ test "nemochonk config: real Nano 95B-A7B params.json parses all 72 sublayers in
     try testing.expectEqual(abi.MtpLayout.none, p.spec.mtp_layout);
     try testing.expectEqual(1, p.spec.native_stages);
     try testing.expectEqual(4, p.spec.native_block);
-    try testing.expect(p.caps.tensor_drafts and !p.caps.tensor_follows_verify and p.caps.tensor_lazy_ids);
+    try testing.expect(p.caps.tensor_drafts and !p.caps.tensor_follows_verify);
     const mc = c.mtp.?;
     try testing.expectEqual(MtpNormStrategy.megatron, mc.norm_strategy);
     try testing.expect(mc.is_moe and mc.shortcut_moe);
@@ -984,6 +989,17 @@ test "nemochonk config: a prompt pass takes 4,096 rows, the launch's width, or a
     var b: abi.Bill = .{};
     bill(&p, &.{}, &b);
     try testing.expect(b.prefill_bytes.?(&p, 65536, 2048, 0, 0) < room and room < 16 << 30);
+}
+
+test "nemochonk config: a host that can keep its buffer pool between two passes is asked to" {
+    if (@hasField(abi.PassHooks, "keeps_pool")) try testing.expect(passes.keeps_pool) else return error.SkipZigTest;
+}
+
+test "nemochonk config: a host that sends token ids unevaluated hears that the plugin takes them" {
+    var p: abi.Parsed = .{};
+    try testing.expect(parseJson(@embedFile("tests/fixtures/nemochonk.json"), true, &p).isOk());
+    defer freeParsed(&p);
+    if (@hasField(abi.Caps, "tensor_lazy_ids")) try testing.expect(p.caps.tensor_lazy_ids) else return error.SkipZigTest;
 }
 
 test "nemochonk tensor: ranks follow verify only where prompt lookup rolls back from a capture" {

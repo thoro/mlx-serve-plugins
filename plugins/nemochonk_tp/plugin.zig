@@ -47,13 +47,18 @@ pub const table = abi.ModelTable{
     .weights = &.{ .keep_key = &weights_mod.keepKey, .resident_bytes = &rank_bytes.residentBytes },
     .spec = &.{ .native_drafter = &draft.hooks },
     .release_slot = &draft.releaseSlot,
-    .dist = &.{
+    .dist = &dist,
+};
+
+const dist: abi.DistHooks = blk: {
+    var d: abi.DistHooks = .{
         .plan = &planByEngine,
         .serve = &servePipeline,
         .supports_tensor = &config.supportsTensor,
         .supports_pipeline = &supportsPipeline,
-        .rank_bytes = &rank_bytes.rankBytes,
-    },
+    };
+    if (rank_bytes.host_asks) d.rank_bytes = rank_bytes.hook;
+    break :blk d;
 };
 
 fn planByEngine(_: *const abi.Parsed, _: u32, _: [*]abi.LayerSpan, _: u32) callconv(.c) u32 {
