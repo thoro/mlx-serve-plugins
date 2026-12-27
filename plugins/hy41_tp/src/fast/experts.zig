@@ -4,6 +4,7 @@
 const std = @import("std");
 const kit = @import("mlx_serve");
 const l = @import("launch.zig");
+const after = @import("../rows.zig").after;
 
 const Array = l.Array;
 const Graph = l.Graph;
@@ -147,18 +148,18 @@ pub var row_route_kernel: l.Kernel = .{
     .body = @embedFile("kernels/route_row.metal"),
 };
 
-/// `route` of the logits `x @ router.T` in one launch, for one row `x` BF16 `[1, D]` and a `router` in BF16 `[E, D]`: the words of MLX's F32
-/// product and of the kit's kernel behind it. Null where it does not serve the call.
+/// `route` of the logits `x @ router.T` in one launch, for one row `x` BF16 `[1, D]` and a `router` in BF16 `[512, D]`, as the release has it: the
+/// words of MLX's F32 product and of the kit's kernel behind it. Null where it does not serve the call.
 pub fn routeRow(g: *Graph, router: Array, x: Array, bias: Array, scale: f32) !?Route {
     const sh = kit.mlx_ops.shape(router);
-    if (sh.len != 2 or sh[0] <= topk or sh[0] > max_experts or @rem(sh[0], 32) != 0 or @rem(sh[1], 128) != 0) return null;
+    if (sh.len != 2 or sh[0] != 512 or @rem(sh[1], 512) != 0) return null;
     // From these on MLX cuts its product otherwise.
     if (sh[1] >= 16 * sh[0]) return null;
     if (!l.is(router, .bfloat16, sh) or !l.is(x, .bfloat16, &.{ 1, sh[1] }) or !l.is(bias, .float32, sh[0..1]) or !kit.mlx.metalKernelsAvailable() or !kit.mlx.streamIsGpu(g.s)) return null;
     // The threadgroups count themselves in here, so each launch needs its own. Under 8 numbers MLX would hand them over by value.
     const counter = try g.fromSlice(u32, &@as([8]u32, @splat(0)), &.{8});
     const picks: [2]c_int = .{ 1, topk };
-    const out = try l.launch(g, &row_route_kernel, &.{ x, router, bias, try g.fromSlice(f32, &.{scale}, &.{1}), counter }, .{ .grid = .{ sh[0] * 8, 1, 1 }, .group = 128 }, &.{ .{ "E", sh[0] }, .{ "D", sh[1] } }, 4, .{
+    const out = try l.launch(g, &row_route_kernel, &.{ x, router, bias, try g.fromSlice(f32, &.{scale}, &.{1}), counter }, .{ .grid = .{ sh[0] * 16, 1, 1 }, .group = 128 }, &.{ .{ "E", sh[0] }, .{ "D", sh[1] } }, 4, .{
         .{ &picks, .uint32 }, .{ &picks, .float32 }, .{ &picks, .uint32 }, .{ sh[0..1], .float32 },
     });
     return .{ .ids = out[0], .weights = out[1], .twice = out[2] };
@@ -281,10 +282,16 @@ pub fn joined(g: *Graph, w: *const Weights, x: Array, beside: Array, to: Route, 
     return out[0];
 }
 
+/// What the experts read, one row's behind the shared expert's product: that runs beside the router then, not beside the experts' gate/up.
+pub fn behindShared(g: *Graph, latent: Array, shared: Array) !Array {
+    return if (kit.mlx_ops.shape(latent)[0] == 1) after(g, latent, &.{shared}) else latent;
+}
+
 /// This rank's part of the block's output before its norm, BF16 `[R, hidden]`; the ranks' parts add up to it. `h` BF16 `[R, hidden]`, `to`
 /// names no expert twice in a row. `apart`: each row is another request's. Null where `refusal` names a reason.
 pub fn half(g: *Graph, w: *const Weights, h: Array, to: Route, apart: bool) !?Array {
     if (refusal(g.s, w, h, to.ids, to.weights) != null) return null;
-    const sum = (try joined(g, w, try w.latent.times(g, h, 8), try w.shared.times(g, h, 8), to, apart)) orelse return null;
+    const beside = try w.shared.times(g, h, 8);
+    const sum = (try joined(g, w, try behindShared(g, try w.latent.times(g, h, 8), beside), beside, to, apart)) orelse return null;
     return try w.close.times(g, sum, 8);
 }

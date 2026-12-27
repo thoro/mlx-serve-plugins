@@ -608,3 +608,59 @@ test "hy41_tp gpu experts: a row alone is routed in one launch with the words of
     }
     try t.expect(moved > 0);
 }
+
+test "hy41_tp gpu experts: of equal scores a row alone picks those that more rows pick, in their order" {
+    try tk.needNax();
+    var host = tk.Host.init(78);
+    defer host.deinit();
+    const random = host.prng.random();
+    var moved: [2]usize = @splat(0);
+    for (0..20) |round| {
+        var g = l.Graph.init(t.allocator, tk.stream());
+        defer g.deinit();
+        const w = try host.normal(512 * hidden, 0.02);
+        const bias = try host.alloc(f32, 512);
+        for (bias) |*b| b.* = 0.05 * random.floatNorm(f32);
+        switch (round % 5) {
+            // Equal keys: all of them, and every seventh.
+            1 => {
+                for (1..512) |e| @memcpy(w[e * hidden ..][0..hidden], w[0..hidden]);
+                @memset(bias, 0.1);
+            },
+            2 => for (0..512) |e| {
+                const like = e % 7;
+                if (e >= 7) @memcpy(w[e * hidden ..][0..hidden], w[like * hidden ..][0..hidden]);
+                bias[e] = bias[like];
+            },
+            // All 16 among 32 neighbours, and in the last places.
+            3 => for (bias[32 * round ..][0..32]) |*b| {
+                b.* += 5;
+            },
+            4 => for (bias[496..]) |*b| {
+                b.* += 5;
+            },
+            else => {},
+        }
+        const router = try tk.bf16Array(&g, w, &.{ 512, hidden });
+        const row = try tk.bf16Array(&g, try host.normal(hidden, 1), &.{ 1, hidden });
+        const by = try g.fromSlice(f32, bias, &.{512});
+        errdefer std.debug.print("round {d}\n", .{round});
+        const logits = try ff.affinities(&g, try g.astype(router, .float32), try g.astype(row, .float32));
+        const apart = try routeWords(&g, (try experts.route(&g, logits, by, 3.998)) orelse return error.Declined);
+        try t.expectEqualSlices(u32, &apart, &try routeWords(&g, (try experts.routeRow(&g, router, row, by, 3.998)) orelse return error.Declined));
+        // The faults: the lanes are added in another order; of equal keys in a lane the later expert goes first.
+        for ([_][2][]const u8{ .{ "ushort(16 >> n)", "ushort(1 << n)" }, .{ "if (mine[i] > top)", "if (mine[i] >= top)" } }, &moved) |f, *m| {
+            const held = experts.row_route_kernel;
+            experts.row_route_kernel = try host.faulty(&held, f[0], f[1]);
+            defer experts.row_route_kernel = held;
+            const other = try routeWords(&g, (try experts.routeRow(&g, router, row, by, 3.998)) orelse return error.Declined);
+            m.* += @intFromBool(!std.mem.eql(u32, &apart, &other));
+        }
+    }
+    try t.expect(moved[0] > 0 and moved[1] >= 4);
+
+    // Another number of experts goes the way of more rows.
+    var g = l.Graph.init(t.allocator, tk.stream());
+    defer g.deinit();
+    try t.expectEqual(null, try experts.routeRow(&g, try g.zeros(&.{ 256, hidden }, .bfloat16), try g.zeros(&.{ 1, hidden }, .bfloat16), try g.zeros(&.{256}, .float32), 1));
+}

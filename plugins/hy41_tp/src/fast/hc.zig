@@ -85,7 +85,14 @@ pub fn refusal(s: kit.mlx_ops.Stream, x: Streams, site: *const Site) ?Refusal {
 
 const inputs = [_][*:0]const u8{ "y", "y_norm", "gates_in", "stream_in", "eps" };
 
-var row_kernel: l.Kernel = .{ .name = "hy41tp_hc_row", .inputs = &(inputs ++ .{ "fn", "scale", "base", "x_norm", "counter" }), .outputs = &.{ "x", "gates", "stream", "parts" }, .body = @embedFile("kernels/hc_row.metal") };
+const row_inputs = inputs ++ [_][*:0]const u8{ "fn", "scale", "base", "x_norm", "counter" };
+const row_outputs = [_][*:0]const u8{ "x", "gates", "stream", "parts" };
+pub var row_kernel: l.Kernel = .{ .name = "hy41tp_hc_row", .inputs = &row_inputs, .outputs = &row_outputs, .body = @embedFile("kernels/hc_row.metal") };
+/// For one row. It reads `stream_in` after it has written `stream`. MLX gives each output of such a launch a buffer of its own (`CustomKernel::eval_gpu`).
+pub var row_one_kernel: l.Kernel = .{ .name = "hy41tp_hc_row_one", .inputs = &row_inputs, .outputs = &row_outputs, .body = @embedFile("kernels/hc_row_one.metal") };
+const five_outputs = row_outputs ++ [_][*:0]const u8{"coeff"};
+/// The same, whose last threadgroup also gives `coeff`.
+pub var row_five_kernel: l.Kernel = .{ .name = "hy41tp_hc_row_five", .inputs = &row_inputs, .outputs = &five_outputs, .body = @embedFile("kernels/hc_row_one.metal") ++ @embedFile("kernels/hc_row_five.metal") };
 var mix_kernel: l.Kernel = .{ .name = "hy41tp_hc_mix", .inputs = &(inputs ++ .{"fn"}), .outputs = &.{ "stream", "parts" }, .body = @embedFile("kernels/hc_mix.metal"), .header = "#include <metal_simdgroup_matrix>\n" };
 var close_kernel: l.Kernel = .{ .name = "hy41tp_hc_close", .inputs = &.{ "parts", "stream", "eps", "scale", "base", "x_norm" }, .outputs = &.{ "x", "gates" }, .body = @embedFile("kernels/hc_close.metal") };
 var stream_kernel: l.Kernel = .{ .name = "hy41tp_hc_stream", .inputs = &inputs, .outputs = &.{"stream"}, .body = @embedFile("kernels/hc_stream.metal") };
@@ -111,12 +118,7 @@ pub fn enterBy(g: *Graph, x: Streams, site: *const Site, eps: Eps, by: Form) !En
     const gates: l.Out = .{ &.{ r, 2 * mult }, .float32 };
     switch (by) {
         .row => |cut| {
-            // The threadgroups of a row count themselves in here, so each launch needs its own.
-            const counter = try g.fromSlice(u32, &@as([most_rows]u32, @splat(0)), &.{most_rows});
-            const at: l.Grid = .{ .grid = .{ cut.slices * cut.threads, l.filled(r, cut.slices, l.gpuCores()), 1 }, .group = cut.threads };
-            const out = try l.launch(g, &row_kernel, &.{ x.y, x.norm, x.gates, x.h, e, site.mixes, site.scale, site.base, site.norm, counter }, at, &.{
-                .{ "D", d }, .{ "MIX", mix }, .{ "NT", cut.slices }, .{ "TPG", cut.threads },
-            }, 4, .{ rows, gates, .{ sh, .float32 }, .{ &.{ r * cut.slices, mix + 1 }, .float32 } });
+            const out = try rowLaunch(false, g, x, site, e, cut);
             return .{ .x = out[0], .gates = out[1], .h = out[2] };
         },
         .eight => |slices| {
@@ -129,6 +131,28 @@ pub fn enterBy(g: *Graph, x: Streams, site: *const Site, eps: Eps, by: Form) !En
             return .{ .x = out[0], .gates = out[1], .h = mixed[0] };
         },
     }
+}
+
+/// The launch of `Form.row`; `five`: with `coeff`, of one row.
+fn rowLaunch(comptime five: bool, g: *Graph, x: Streams, site: *const Site, e: Array, cut: Cut) ![if (five) 5 else 4]Array {
+    const sh = kit.mlx_ops.shape(x.h);
+    const r = sh[0];
+    const d = sh[2];
+    const mix = kit.mlx_ops.shape(site.mixes)[0];
+    // The threadgroups of a row count themselves in here, so each launch needs its own.
+    const counter = try g.fromSlice(u32, &@as([most_rows]u32, @splat(0)), &.{most_rows});
+    const at: l.Grid = .{ .grid = .{ cut.slices * cut.threads, l.filled(r, cut.slices, l.gpuCores()), 1 }, .group = cut.threads };
+    const kernel = if (five) &row_five_kernel else if (r == 1) &row_one_kernel else &row_kernel;
+    const outs = [_]l.Out{ .{ &.{ r, d }, .bfloat16 }, .{ &.{ r, 2 * mult }, .float32 }, .{ sh, .float32 }, .{ &.{ r * cut.slices, mix + 1 }, .float32 } };
+    return l.launch(g, kernel, &.{ x.y, x.norm, x.gates, x.h, e, site.mixes, site.scale, site.base, site.norm, counter }, at, &.{
+        .{ "D", d }, .{ "MIX", mix }, .{ "NT", cut.slices }, .{ "TPG", cut.threads },
+    }, if (five) 5 else 4, if (five) outs ++ [_]l.Out{.{ &.{8}, .float32 }} else outs);
+}
+
+/// `enter` for one row that `refusal` serves, and the numbers which join products of five rows to one of `x` (`five.zig`), F32 `[8]`.
+pub fn enterFive(g: *Graph, x: Streams, site: *const Site, eps: Eps) !struct { Entered, Array } {
+    const out = try rowLaunch(true, g, x, site, try epsArray(g, eps), .{});
+    return .{ .{ .x = out[0], .gates = out[1], .h = out[2] }, out[4] };
 }
 
 /// The streams with the last sublayer's output in them, F32 `[R, 4, D]`: for a layer that adds to them itself. Null as `enter`.

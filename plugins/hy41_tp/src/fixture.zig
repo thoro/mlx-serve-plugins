@@ -51,6 +51,14 @@ pub const wide_json =
     \\ "dfly_num_hidden_layers":1,"dfly_target_kv_layers":[2],"dfly_target_index_layer":[2],"dfly_target_index_topk":2048,
 ++ draft_json;
 
+/// `wide_json` with the heads that one machine of a pair holds: some kernels take no more.
+const half_json = half: {
+    @setEvalBranchQuota(20_000);
+    const both = "\"num_attention_heads\":32,\"swa_num_attention_heads\":64";
+    const at = std.mem.indexOf(u8, wide_json, both).?;
+    break :half wide_json[0..at] ++ "\"num_attention_heads\":16,\"swa_num_attention_heads\":32" ++ wide_json[at + both.len ..];
+};
+
 pub const Format = struct {
     /// The experts' affine codes have this many bits; every other matrix the release tool packs has eight. Null: floats.
     bits: ?u5 = null,
@@ -60,8 +68,12 @@ pub const Format = struct {
     released: bool = false,
     /// The load brings the drafter.
     drafts: bool = false,
-    /// The release's widths, codes drawn at random (`wide_json`); needs `bits`. The numbers are the same whether `released` or not.
+    /// Every number as BF16 has it, so that the pack holds the same ones whether `released` or not. `wide` ones always do.
+    rounded: bool = false,
+    /// The release's widths, codes drawn at random (`wide_json`); needs `bits`.
     wide: bool = false,
+    /// With `wide`: half of the heads, as each machine of a pair has them.
+    half: bool = false,
 };
 
 const lookup = 250;
@@ -168,7 +180,7 @@ const Pack = struct {
         for (shape) |d| n *= d;
         const out = try p.a.alloc(f32, @intCast(n));
         fill(name, out);
-        if (p.format.wide) for (out) |*x| {
+        if (p.format.wide or p.format.rounded) for (out) |*x| {
             x.* = bf16(x.*);
         };
         return out;
@@ -350,7 +362,7 @@ const Pack = struct {
 /// The pack, or the part of it one rank of a pair holds.
 pub fn files(a: std.mem.Allocator, format: Format, part: ?shard.Shard) ![]const fx.File {
     const none: fx.MemDir = .{ .files = &.{} };
-    const json = if (format.wide) wide_json else config_json;
+    const json = if (!format.wide) config_json else if (format.half) half_json else wide_json;
     var parsed: kit.abi.plugin.Parsed = .{};
     if (!config.parse(&none.packDir(), .of(json), .{}, null, true, &parsed).isOk()) return error.FixtureConfig;
     defer config.freeParsed(&parsed);

@@ -123,7 +123,7 @@ fn pooled(g: *Graph, w: *const fast.indexer.Weights, x: A, open: A, angles: A, e
 /// it may read. `index` holds the users' index rows, `q_low` the attention's normed query latents.
 pub fn picks(cfg: *const Config, m: *const Indexer, g: *Graph, rows: *const Rows, index: []const A, x: A, q_low: A) !?A {
     const best = cfg.index_topk / pool - 1;
-    if (!needed(rows.tokens, best)) return null;
+    if (!picking(cfg, rows)) return null;
     const q = try m.query.times(g, q_low);
     const share = try m.heads.times(g, x);
     const tokens = try rows.seated(g);
@@ -150,6 +150,11 @@ pub fn picks(cfg: *const Config, m: *const Indexer, g: *Graph, rows: *const Rows
         o.* = try g.concat(each, 0);
     }
     return try g.concat(out, 0);
+}
+
+/// Whether `picks` makes any for `rows`.
+pub fn picking(cfg: *const Config, rows: *const Rows) bool {
+    return needed(rows.tokens, cfg.index_topk / pool - 1);
 }
 
 /// Whether one of `tokens` has more than `best` groups before its own.

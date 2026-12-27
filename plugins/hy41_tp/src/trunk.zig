@@ -136,12 +136,10 @@ pub const Trunk = struct {
                 try f.begin(b);
                 return .{};
             }
-            if (begun) |b| {
-                f.beside.index[0] = b.index;
-                try f.pass(b.x);
-            }
+            const first = if (begun) |b| b.layers else 0;
+            if (begun) |b| try f.goOn(b);
+            var late = begun;
             var sent: Sent = .{};
-            const first = @intFromBool(begun != null);
             for (first..w.layers.len) |i| {
                 {
                     var lg = g.scope();
@@ -153,10 +151,15 @@ pub const Trunk = struct {
                 if (!submits or !handsOver(rows.tokens.len, i - first)) continue;
                 // The GPU begins with this layer while the next is built. Not before the layer's scope ends: what that holds MLX can neither free
                 // nor write over.
+                if (late) |b| if (i >= (first + w.layers.len) / 2) {
+                    try f.write(b, .now);
+                    late = null;
+                    continue;
+                };
                 try kit.mlx_ops.asyncMany(&.{f.x.y});
                 if (prompt) try sent.wait(g, i, f.x.y);
             }
-            if (begun) |b| try f.late(b);
+            if (late) |b| try f.write(b, .last);
             x = f.x;
         }
         c.g = g;
@@ -225,6 +228,9 @@ const Sent = struct {
     }
 };
 
+/// For tests: how many products an Engram layer found made.
+pub var products_early: usize = 0;
+
 /// Rows on their way through the layers.
 const Flow = struct {
     g: *Graph,
@@ -235,12 +241,16 @@ const Flow = struct {
     open: []const A,
     beside: attn.Beside,
     found: A,
+    /// `engram.rowsAtOnce` of it, once a layer has asked.
+    ready: ?A = null,
+    /// Products of the next table, made beside earlier launches (`withProduct`).
+    made_early: [engram.most_early]A = @splat(.{}),
     silent: A,
     dt: kit.mlx_ops.Dtype,
     /// What becomes of the GPU's time while a sum is on the link: it waits, it reads what it needs next, or it has other rows' work.
     link: enum { waits, reads, hops },
     x: streams.Streams,
-    /// Takes what layer 0's cache takes.
+    /// Takes what each layer's cache takes.
     made: ?*start.Begun = null,
 
     fn init(g: *Graph, w: *const Trunk.Weights, r: *const run.Run, c: *Ctx, rows: facts.Rows, open: []const A, in: Input, link: @FieldType(Flow, "link")) !Flow {
@@ -256,43 +266,105 @@ const Flow = struct {
         f.g.a.free(f.beside.index);
     }
 
-    /// Runs layer 0 for a later forward to `take`, and gives the GPU all of it.
+    /// Runs the first `b.layers` layers for a later forward to `take`. The GPU gets layer 0 at once, with what the ranks exchange for all
+    /// layers, and the others as `handsOver` says, the last at the end.
     fn begin(f: *Flow, b: *start.Begun) !void {
         const g = f.g;
-        {
-            var lg = g.scope();
-            defer lg.deinit();
-            f.made = b;
-            defer f.made = null;
-            try f.attentionIn(&lg, 0, false);
-            try f.feedForwardIn(&lg, 0);
-        }
-        b.x = .{ .h = g.escape(f.x.h), .gates = g.escape(f.x.gates), .y = g.escape(f.x.y), .norm = f.x.norm };
-        if (f.w.layers[0].attention.index != null) b.index = g.escape(f.beside.index[0]);
+        f.made = b;
+        defer f.made = null;
         if (f.found.ctx != null) b.found = g.escape(f.found);
         b.open = try g.a.dupe(A, f.open);
         for (b.open) |*o| if (o.ctx != null) {
             o.* = g.escape(o.*);
         };
-        // The tables' vectors last: the GPU would wait there for the other rank.
-        var all: [7]A = undefined;
-        var n: usize = 0;
-        for ([_]A{ b.x.y, b.x.h, b.x.gates, b.index, b.row[0], b.row[1], b.found }) |x| if (x.ctx != null) {
-            all[n] = x;
-            n += 1;
-        };
-        try kit.mlx_ops.asyncMany(all[0..n]);
+        for (0..b.layers) |i| {
+            {
+                var lg = g.scope();
+                defer lg.deinit();
+                try f.attentionIn(&lg, i, false);
+                try f.feedForwardIn(&lg, i);
+            }
+            if (f.w.layers[i].attention.index != null) b.index[i] = g.escape(f.beside.index[i]);
+            if (i > 0 and i + 1 < b.layers and !handsOver(1, i)) continue;
+            // The tables' vectors last: the GPU would wait there for the other rank.
+            var all: [7]A = undefined;
+            var n: usize = 0;
+            for ([_]A{ f.x.y, f.x.h, f.x.gates, b.index[i], b.row[i][0], b.row[i][1], if (i == 0) b.found else .{} }) |x| if (x.ctx != null) {
+                all[n] = x;
+                n += 1;
+            };
+            try kit.mlx_ops.asyncMany(all[0..n]);
+        }
+        b.x = .{ .h = g.escape(f.x.h), .gates = g.escape(f.x.gates), .y = g.escape(f.x.y), .norm = f.x.norm };
+        const side = f.w.side.?;
+        // This forward's; the next one's own must not find them there.
+        b.picks = try g.a.dupe(?A, side.picks);
+        @memset(side.picks, null);
     }
 
-    /// Writes the row of layer 0 that `b` read into its cache for good, computed with this forward's last row.
-    fn late(f: *Flow, b: *const start.Begun) !void {
-        const g = f.g;
-        f.c.g = g;
-        f.c.layer = 0;
-        var v = try attn.put(f.w.cfg, &f.w.layers[0].attention, f.c, f.c.caches[0], f.c.positions[0], b.row[0], b.row[1]);
-        defer kit.bases.kv.release(f.c, &v);
-        const y = try facts.after(g, f.x.y, &.{ .{ .ctx = v.k.ctx }, .{ .ctx = v.v.ctx } });
-        try f.pass(.{ .h = f.x.h, .gates = f.x.gates, .y = y, .norm = f.x.norm });
+    /// Goes on behind the layers of `b`.
+    fn goOn(f: *Flow, b: *const start.Begun) !void {
+        @memcpy(f.beside.index[0..b.layers], b.index[0..b.layers]);
+        for (f.w.side.?.picks, b.picks) |*o, p| if (p) |x| {
+            if (o.*) |old| _ = mlx.mlx_array_free(old);
+            o.* = f.g.escape(x);
+        };
+        try f.pass(b.x);
+    }
+
+    /// Writes the rows that `b`'s layers read into their caches for good: with the layers built so far, in one hand-over, or with this
+    /// forward's last row.
+    fn write(f: *Flow, b: *const start.Begun, when: enum { now, last }) !void {
+        var lg = f.g.scope();
+        defer lg.deinit();
+        f.c.g = &lg;
+        var views: [start.most_layers]kit.abi.plugin.KvView = @splat(.{});
+        defer for (&views) |*v| kit.bases.kv.release(f.c, v);
+        var all: [1 + 2 * start.most_layers]A = undefined;
+        for (views[0..b.layers], b.row[0..b.layers], 0..) |*v, row, i| {
+            f.c.layer = @intCast(i);
+            v.* = try attn.put(f.w.cfg, &f.w.layers[i].attention, f.c, f.c.caches[0], f.c.positions[0], row[0], row[1]);
+            all[1 + 2 * i ..][0..2].* = .{ .{ .ctx = v.k.ctx }, .{ .ctx = v.v.ctx } };
+        }
+        const n = 1 + 2 * b.layers;
+        start.used.late += n - 1;
+        start.used.late_calls += 1;
+        switch (when) {
+            .now => {
+                all[0] = f.x.y;
+                try kit.mlx_ops.asyncMany(all[0..n]);
+            },
+            .last => try f.pass(.{ .h = f.x.h, .gates = f.x.gates, .y = try facts.after(&lg, f.x.y, all[1..n]), .norm = f.x.norm }),
+        }
+    }
+
+    /// Sublayer `half` (0 attention, 1 feed-forward) of layer `i` reads `x`. Where a table comes within the next sublayers, as many as it has
+    /// products, one of those goes beside the launch that made `x`: few cores work there, and it reads almost nothing. Not in front of the
+    /// first sum: the GPU would wait there for the ranks to exchange the tables' rows.
+    fn withProduct(f: *Flow, lg: *Graph, i: usize, half: usize, x: A) !A {
+        if (f.rows.tokens.len != 1) return x;
+        const at = 2 * i + half;
+        const layers = if (f.made) |b| b.layers else f.w.layers.len;
+        for (f.w.tables, 0..) |*t, k| {
+            const n = t.products();
+            // A step begun ahead that ends before the table would make them for nothing.
+            if (n > engram.most_early or at == 0 or at >= 2 * t.at or at + n < 2 * t.at or t.at >= layers) continue;
+            const j = at + n - 2 * t.at;
+            const y = try t.matrix(j).times(lg, try f.tableRow(lg, t, k));
+            f.made_early[j] = try f.g.keep(y);
+            return facts.beside(lg, x, y);
+        }
+        return x;
+    }
+
+    /// What table `k`'s products read, `[rows, ..]`. One row's of all tables are made in one launch, with the first table's.
+    fn tableRow(f: *Flow, lg: *Graph, t: *const engram.Table, k: usize) !A {
+        const n: c_int = @intCast(k);
+        if (f.ready == null and f.rows.tokens.len == 1 and f.dt == .bfloat16) if (try engram.rowsAtOnce(lg, f.w.tables, f.found)) |all| {
+            f.ready = try f.g.keep(all);
+        };
+        if (f.ready) |all| return lg.sliceAxis(all, 0, n, n + 1);
+        return engram.rowOf(lg, t, try lg.reshape(try lg.sliceAxis(f.found, 0, n, n + 1), shape(f.found)[1..]), f.dt);
     }
 
     /// The row layer `i`'s attention reads, with what the layer keeps of all rows in the caches.
@@ -304,13 +376,22 @@ const Flow = struct {
         f.c.layer = @intCast(i);
         var h = f.x;
         for (f.w.tables, 0..) |*t, k| if (t.at == i) {
-            const e = try lg.reshape(try lg.sliceAxis(f.found, 0, @intCast(k), @intCast(k + 1)), shape(f.found)[1..]);
-            h = try streams.settled(lg, try engram.addedTo(lg, t, try streams.settle(lg, h, eps), e, f.silent, f.dt), f.dt);
+            const row = try f.tableRow(lg, t, k);
+            h = try streams.settled(lg, try engram.addedTo(lg, t, try streams.settle(lg, h, eps), row, &f.made_early, f.silent), f.dt);
+            for (&f.made_early) |*y| if (y.ctx != null) {
+                products_early += 1;
+                f.g.drop(y.*);
+                y.* = .{};
+            };
         };
-        const a = try streams.enter(lg, h, &l.attn_site, eps);
+        var early = try attn.begin(cfg, &l.attention, lg, &f.rows, h, &l.attn_site, eps);
+        var a = if (early) |*e| e.first.a else try streams.enter(lg, h, &l.attn_site, eps);
+        // The first readers of that launch: they wait for its numbers, or for `x`.
+        const read = if (early) |*e| &e.first.coeff else &a.x;
+        read.* = try f.withProduct(lg, i, 0, read.*);
         if (l.attention.index) |*index| f.beside.index[i] = try f.g.keep(try indexer.indexRows(cfg, index, f.c, &f.rows, f.open[i * f.rows.users ..][0..f.rows.users], a.x));
-        const held = try attn.append(cfg, &l.attention, f.c, &f.rows, &f.beside, a.x);
-        if (f.made) |b| for (&b.row, held.row) |*o, x| {
+        const held = try attn.append(cfg, &l.attention, f.c, &f.rows, &f.beside, a.x, if (early) |*e| e else null);
+        if (f.made) |b| for (&b.row[i], held.row) |*o, x| {
             o.* = lg.escape(x);
         };
         return .{ .a = a, .held = held };
@@ -343,7 +424,8 @@ const Flow = struct {
         const cfg = f.w.cfg;
         const l = &f.w.layers[i];
         const eps = streams.epsOf(cfg);
-        const m = try streams.enter(lg, f.x, &l.mlp_site, eps);
+        var m = try streams.enter(lg, f.x, &l.mlp_site, eps);
+        m.x = try f.withProduct(lg, i, 1, m.x);
         const own = switch (l.mlp) {
             .dense => |*d| try ff.dense(lg, d, m.x),
             .experts => |*e| try ff.experts(lg, cfg, e, m.x, f.rows.users == f.rows.tokens.len),

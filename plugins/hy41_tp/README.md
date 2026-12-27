@@ -129,6 +129,25 @@ Seconds to the first token, one user, 0.3.0 → 0.3.3:
 
 Prompts of 256K and 512K tokens were last measured for [`pair-20261227`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261227).
 
+## Changes from 0.3.4 to 0.3.5
+
+One user's steps without drafts are faster again. Two M5 Ultra with 256 GB each, 27 December, greedy, µs a step saved by each part:
+
+| Part | Saved | Words |
+|---|---|---|
+| The router of 512 experts in 64 groups of threads | 272 | same |
+| The first two products of a layer's attention run beside the launch that makes their input, from the five rows it is a sum of | 154 to 199 | **other rounding** |
+| A sublayer's streams are made twice and not read back | 176 | same |
+| Attention's last product in a shorter kernel for reads of 449 to 2,048 tokens | 133 for those of more than 512 | same |
+| Four layers of the next step begin before the server has read the token, where 0.3.4 began one | 122, on a server that sends a step's message past the queue of the link | same |
+| The logits straight from BF16 scales, the Engram rows of both tables in one launch, an indexed layer's query norm inside the product behind it, the pick in one launch on each side of the link | 55, 45, 42, 25 | same |
+| An Engram layer's products beside earlier launches | 14, inside the noise | same |
+
+Each was measured in a trial build, not in this version, and they need not add up. The launches also come in another order, with fewer waits between them.
+Beside the same step in F32 the five rows' error is 0.59 to 0.93 of the one before. A greedy reply can differ from one of 0.3.4.
+
+Both Macs need the same version: the order of the link's calls changed.
+
 ## Changes from 0.3.3 to 0.3.4
 
 One user's steps without drafts are faster. Two M5 Ultra with 256 GB each, 27 December, milliseconds a step, each change switched on and off within one load:
@@ -295,7 +314,7 @@ the same. It is a sum of these parts, anything else is 0:
 |---|---|
 | `1` | The cached rows that the drafter reads go with its first layer. |
 | `2` | The Engram rows go ahead of layer 0, together with the open index rows, and layer 0 does not wait for the other Mac's half. |
-| `4` | One request's greedy plain step waits for the GPU once, and all of the next step up to layer 0 runs behind it. Needs a server that knows `NativeDrafter.plain_rounds`; with a library built for any other it stays off. |
+| `4` | One request's greedy plain step waits for the GPU once, and the first four layers of the next step run behind it. Needs a server that knows `NativeDrafter.plain_rounds`; with a library built for any other it stays off. |
 
 `1` and `2` need not be the same on the two Macs. `4` works only if both have it; otherwise neither uses it. With it each request ends with a `[start]` line in both logs: the plain
 steps, and how many of them were begun early, taken and thrown away.

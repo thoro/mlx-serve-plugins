@@ -83,14 +83,19 @@ pub const Experts = struct {
     }
 };
 
+/// For tests: is shown each call's picks.
+pub var watch: ?*const fn (A) anyerror!void = null;
+
 /// `apart`: each row of `x` is another request's.
 pub fn experts(g: *Graph, cfg: *const Config, m: *const Experts, x: A, apart: bool) !A {
     const to = try route(g, cfg, m, x);
+    if (watch) |f| try f(to.ids);
     const w: fast.experts.Weights = .{ .latent = m.latent.codes(), .shared = m.shared.codes(), .close = m.close.codes(), .gate_up = m.gate_up.codes(), .down = m.down.codes(), .bits = m.gate_up.bits, .limit = cfg.swiglu_limit, .blocks = m.blocks };
     if (try fast.experts.half(g, &w, x, to, apart)) |y| return y;
     declined.note(.experts, fast.experts.refusal(g.s, &w, x, to.ids, to.weights));
     const rows = shape(x)[0];
-    const low = try m.latent.times(g, x);
+    const beside = try m.shared.times(g, x);
+    const low = try fast.experts.behindShared(g, try m.latent.times(g, x), beside);
     const sh = shape(m.gate_up.w);
     const inner = sh[2];
     const both = try (try m.gate_up.as(g, &.{ sh[0], 2 * inner })).picked(g, try g.reshape(low, &.{ rows, 1, 1, -1 }), to.ids);
@@ -99,7 +104,7 @@ pub fn experts(g: *Graph, cfg: *const Config, m: *const Experts, x: A, apart: bo
     const up = try g.call(mlx.mlx_clip, .{ try g.sliceAxis(both, 3, inner, 2 * inner), try g.neg(most), most });
     const each = try m.down.picked(g, try g.mul(gate, up), to.ids);
     const routed = try g.sum(try g.mul(try g.reshape(each, &.{ rows, shape(to.ids)[1], -1 }), try g.expandDims(to.weights, 2)), 1, false);
-    return m.close.times(g, try g.concat(&.{ try g.astype(routed, dtype(x)), try gated(g, try m.shared.times(g, x)) }, 1));
+    return m.close.times(g, try g.concat(&.{ try g.astype(routed, dtype(x)), try gated(g, beside) }, 1));
 }
 
 /// F32 `x @ router.T`. A few rows go as a batch of vectors: one launch in which each keeps the kernel, and so the words, that it has alone.

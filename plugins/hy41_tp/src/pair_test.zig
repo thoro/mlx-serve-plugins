@@ -9,6 +9,8 @@ const table = plugin.table;
 const bill = @import("bill.zig");
 const config = @import("../config.zig");
 const trunk = @import("trunk.zig");
+const fast = @import("fast/fast.zig");
+const five_test = @import("fast/five_test.zig");
 
 const abi = kit.abi.plugin;
 const mlx = kit.mlx;
@@ -157,6 +159,17 @@ test "hy41_tp: two ranks give the reference's streams and logits, with two sums 
     try p.expectNear(&.{98});
     try p.expectNear(&.{ 37, 53, 1, 1, 1, 1, 1, 1, 1, 1 });
     try p.expectNear(null);
+}
+
+test "hy41_tp five: two ranks give the reference's streams and logits from the five rows" {
+    defer fast.five.steps = fast.five.kernels;
+    fast.five.steps = five_test.operations;
+    five_test.entered = 0;
+    var p: Pair = .{};
+    try p.open(.{}, null);
+    defer p.close();
+    try p.expectNear(&.{ 37, 53, 1, 1, 1, 1, 1, 1, 1, 1 });
+    try testing.expect(five_test.entered > 0);
 }
 
 /// The reference's ids `at` to `at + n` into `cache`, as a server reads a prompt's part: the last row's logits.
@@ -321,6 +334,84 @@ test "hy41_tp: a pair's decode step is built before its ids are known, and says 
     }
 }
 
+/// `Later`'s link, which keeps what goes into each exchange and what comes out.
+const Order = struct {
+    var in: [4 * fixture.layers]A = undefined;
+    var got: [4 * fixture.layers]A = undefined;
+    var gathers: [4 * fixture.layers]bool = undefined;
+    var n: usize = 0;
+    var keeps = false;
+
+    fn Link(comptime gather: bool) type {
+        return struct {
+            fn exchange(ctx: ?*anyopaque, x: abi.Array, out: *abi.Array) callconv(.c) abi.Verdict {
+                const v = Later(gather).exchange(ctx, x, out);
+                if (!keeps or !v.isOk()) return v;
+                for ([_]*A{ &in[n], &got[n] }, [_]?*anyopaque{ x.ctx, out.ctx }) |o, from| {
+                    o.* = mlx.mlx_array_new();
+                    mlx.check(mlx.mlx_array_set(o, .{ .ctx = from })) catch |e| return .named(.failed, @errorName(e));
+                }
+                gathers[n] = gather;
+                n += 1;
+                return v;
+            }
+        };
+    }
+
+    fn clear() void {
+        for (in[0..n], got[0..n]) |x, y| {
+            _ = mlx.mlx_array_free(x);
+            _ = mlx.mlx_array_free(y);
+        }
+        n = 0;
+    }
+};
+
+test "hy41_tp: a step's exchanges cross the link in one order, each behind the one before it, also with the five rows" {
+    trunk.submits = false;
+    defer trunk.submits = true;
+    defer fast.five.steps = fast.five.kernels;
+    var b: Bench = undefined;
+    try b.open(.{}, &.{ .rank = 0, .world_size = 2, .all_sum = &Order.Link(false).exchange, .all_gather = &Order.Link(true).exchange }, null);
+    defer b.close();
+    // The first forward tells the test's host the server's cache functions.
+    var first = try reference.newCache();
+    defer first.deinit();
+    _ = try b.g.adopt(try b.t.forward(&first, try b.g.zeros(&.{ 1, 1 }, .int32), .{}));
+    var plain: usize = 0;
+    var kinds: @TypeOf(Order.gathers) = undefined;
+    // Without a GPU the kernels decline.
+    for ([_]fast.five.Steps{ fast.five.kernels, five_test.operations }, 0..) |by, k| {
+        fast.five.steps = by;
+        five_test.entered = 0;
+        var g = b.g.scope();
+        defer g.deinit();
+        var cache = try reference.newCache();
+        defer cache.deinit();
+        try ops.eval(try b.prompt(&g, &cache, 20));
+        Order.keeps = true;
+        defer Order.keeps = false;
+        defer Order.clear();
+        const logits = try g.adopt(try b.t.forward(&cache, try g.fromSlice(i32, &.{7}, &.{ 1, 1 }), .{ .hidden = false }));
+        try testing.expectEqual(k == 1, five_test.entered > 0);
+        if (k == 0) {
+            plain = Order.n;
+            kinds = Order.gathers;
+            try testing.expect(plain >= 2 * fixture.layers);
+        }
+        try testing.expectEqual(plain, Order.n);
+        try testing.expectEqualSlices(bool, kinds[0..plain], Order.gathers[0..plain]);
+        // What an exchange sends is made of all that came before it, and of nothing that comes later: no walk of the graph can change the order.
+        for (0..plain) |i| {
+            errdefer std.debug.print("exchange {d} of {d}\n", .{ i, plain });
+            try ops.eval(Order.in[i]);
+            // The logits' own exchange, if there is one, ends the step.
+            for (Order.got[0..plain], 0..) |x, j| try testing.expectEqual(j < i, mlx.arrayIsAvailable(x));
+        }
+        try ops.eval(logits);
+    }
+}
+
 test "hy41_tp: packs cut for the two ranks give what the whole pack does, and a rank refuses the other's" {
     const format: fixture.Format = .{ .bits = 4 };
     var whole: Bench = undefined;
@@ -447,4 +538,21 @@ test "hy41_tp: only two ranks share the model" {
     try testing.expect(table.parse(&mem.packDir(), .of(fixture.config_json), .{}, null, true, &parsed).isOk());
     defer table.free_parsed(&parsed);
     try testing.expect(d.supportsTensor(&parsed, 2) and !d.supportsTensor(&parsed, 4) and !d.supportsPipeline(&parsed, 2));
+}
+
+test "hy41_tp: a launch that another is put behind is computed with it" {
+    var g = ops.Graph.init(testing.allocator, @import("fast/testkit.zig").stream());
+    defer g.deinit();
+    inline for (.{ fast.attn.gateBehind, fast.experts.behindShared, @import("rows.zig").beside }) |tie| {
+        const x = try g.square(try g.full(&.{ 1, 8 }, try g.scalar(3, .float32), .float32));
+        const first = try g.square(try g.ones(&.{ 1, 8 }, .float32));
+        const y = try tie(&g, x, first);
+        try ops.eval(y);
+        try testing.expect(mlx.arrayIsAvailable(first));
+        try testing.expectEqual(9, mlx.mlx_array_data_float32(y).?[0]);
+    }
+    // More rows than one wait for nothing.
+    const first = try g.square(try g.ones(&.{ 2, 8 }, .float32));
+    try ops.eval(try fast.experts.behindShared(&g, try g.square(try g.ones(&.{ 2, 8 }, .float32)), first));
+    try testing.expect(!mlx.arrayIsAvailable(first));
 }

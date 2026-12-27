@@ -7,6 +7,11 @@ const mlx = kit.mlx;
 const ops = kit.mlx_ops;
 const driver = kit.bases.trunk;
 const fixture = @import("fixture.zig");
+const attn = @import("fast/attn.zig");
+const hc = @import("fast/hc.zig");
+const five = @import("fast/five.zig");
+const five_test = @import("fast/five_test.zig");
+const ff = @import("experts.zig");
 const plugin = @import("../plugin.zig");
 const table = plugin.table;
 const declined = @import("declined.zig");
@@ -92,7 +97,7 @@ pub const Bench = struct {
         return b.openOn(mlx.mlx_default_cpu_stream_new(), format, dist, part);
     }
 
-    fn openOn(b: *Bench, s: mlx.mlx_stream, format: fixture.Format, dist: ?*const abi.DistOps, part: ?kit.weights.shard.Shard) !void {
+    pub fn openOn(b: *Bench, s: mlx.mlx_stream, format: fixture.Format, dist: ?*const abi.DistOps, part: ?kit.weights.shard.Shard) !void {
         const a = testing.allocator;
         b.tmp = testing.tmpDir(.{});
         errdefer b.tmp.cleanup();
@@ -350,7 +355,9 @@ pub const Bench = struct {
     fn stray(b: *Bench, cache: *driver.Cache, n: c_int) !void {
         var g = b.g.scope();
         defer g.deinit();
-        const logits = try g.adopt(try b.t.forward(cache, try g.reshape(try g.arange(100, @floatFromInt(100 + n), 1, .int32), &.{ 1, n }), .{ .hidden = false }));
+        var ids: [2100]i32 = undefined;
+        for (ids[0..@intCast(n)], 0..) |*id, i| id.* = @intCast((100 + i) % 240);
+        const logits = try g.adopt(try b.t.forward(cache, try g.fromSlice(i32, ids[0..@intCast(n)], &.{ 1, n }), .{ .hidden = false }));
         try ops.eval(logits);
     }
 };
@@ -711,6 +718,385 @@ test "hy41_tp gpu forward: the prompt bill holds what the kernels allocate" {
             errdefer std.debug.print("{d} tokens: {d} bytes allocated, {d} billed\n", .{ 2048 * n, got, billed });
             if (i > 0) try testing.expect(got <= billed);
         }
+    }
+}
+
+/// Prints how many numbers of `x` and `y` differ, and the first place that does.
+fn printPlace(g: *ops.Graph, x: A, y: A) !void {
+    const same = try g.astype(try g.reshape(try g.equal(x, y), &.{-1}), .int32);
+    const other = try g.sub(try g.scalar(1, .int32), same);
+    const count = try g.sum(other, 0, false);
+    const first = try g.call(mlx.mlx_argmax_axis, .{ other, 0, false });
+    const place = try g.astype(first, .int32);
+    var n: [2]i32 = undefined;
+    for ([_]A{ count, place }, &n) |a, *o| {
+        try ops.eval(a);
+        try mlx.check(mlx.mlx_array_item_int32(o, a));
+    }
+    var v: [2]f32 = undefined;
+    for ([_]A{ x, y }, &v) |a, *o| {
+        const one = try g.astype(try g.sliceAxis(try g.reshape(a, &.{-1}), 0, n[1], n[1] + 1), .float32);
+        try ops.eval(one);
+        try mlx.check(mlx.mlx_array_item_float32(o, one));
+    }
+    std.debug.print("  {d} numbers differ, the first at {d} of the flat array: {e}, {e}\n", .{ n[0], n[1], v[0], v[1] });
+}
+
+/// Single steps behind a prompt of `behind` tokens give the same words with a row's own texts of attn_out and of the streams as with the longer
+/// ones, after every layer, in the logits and in the caches.
+fn expectSameWords(b: *Bench, behind: c_int) !void {
+    const layers = config.of(&b.t.parsed).num_hidden_layers;
+    const own = [_]*@TypeOf(attn.out_vec_kernel){ &attn.out_vec_8_kernel, &attn.out_vec_32_kernel, &hc.row_one_kernel };
+    var longer = [_]@TypeOf(attn.out_vec_kernel){ attn.out_vec_kernel, attn.out_vec_kernel, hc.row_kernel };
+    // A text runs once its kernel is there.
+    for (own) |k| k.handle = null;
+    for (&longer) |*k| k.handle = null;
+    var caches: [2]driver.Cache = undefined;
+    for (&caches) |*c| c.* = try newCache();
+    defer for (&caches) |*c| c.deinit();
+    for (&caches) |*c| try b.stray(c, behind);
+    for (0..5) |n| {
+        var g = b.g.scope();
+        defer g.deinit();
+        const ids = try g.fromSlice(i32, &.{@as(i32, @intCast(100 + 7 * n))}, &.{ 1, 1 });
+        var which: [fixture.layers]u32 = undefined;
+        for (&which, 0..) |*v, i| v.* = @intCast(i);
+        var said: [2][1 + 3 * fixture.layers]A = undefined;
+        for (&caches, &said, 0..) |*cache, *got, k| {
+            if (k == 0) for (own, &longer) |x, *y| std.mem.swap(@TypeOf(y.*), x, y);
+            defer if (k == 0) for (own, &longer) |x, *y| std.mem.swap(@TypeOf(y.*), x, y);
+            var streams: [fixture.layers]A = @splat(.{});
+            got[0] = try g.adopt(try b.t.forward(cache, ids, .{ .hidden = false, .capture_layers = which[0..layers], .captured = streams[0..layers] }));
+            for (streams[0..layers], cache.kv.entries[0..layers], 0..) |x, *e, i| {
+                got[1 + 3 * i] = try g.adopt(x);
+                for ([_]A{ e.keys, e.values }, 2..) |y, at| got[3 * i + at] = try g.sliceAxis(y, 2, 0, @min(ops.shape(y)[2], behind + 1 + @as(c_int, @intCast(n))));
+            }
+        }
+        for (said[0][0 .. 1 + 3 * layers], said[1][0 .. 1 + 3 * layers], 0..) |x, y, i| {
+            const same = try g.call(mlx.mlx_array_equal, .{ x, y, false });
+            try ops.eval(same);
+            var yes: bool = undefined;
+            try mlx.check(mlx.mlx_array_item_bool(&yes, same));
+            if (yes) continue;
+            const what = if (i == 0) "logits" else ([_][]const u8{ "streams", "keys", "values" })[(i - 1) % 3];
+            std.debug.print("OTHER WORDS: {d} tokens cached, step {d}, layer {d}, {s} {any}\n", .{ behind, n, if (i == 0) layers else (i - 1) / 3, what, ops.shape(x) });
+            try printPlace(&g, x, y);
+            return error.OtherWords;
+        }
+    }
+    for ([_]bool{ own[0].handle != null or own[1].handle != null, longer[0].handle != null or longer[1].handle != null }) |ran| try testing.expect(ran or behind < 449);
+    try testing.expect(own[2].handle != null and longer[2].handle != null);
+}
+
+test "hy41_tp five: single steps from the five rows give the reference's streams after every layer and its logits" {
+    defer five.steps = five.kernels;
+    five.steps = five_test.operations;
+    // Floats, then codes.
+    for ([_]fixture.Format{ .{}, .{ .bits = 4 } }) |format| {
+        var b: Bench = undefined;
+        try b.open(format, null, null);
+        defer b.close();
+        if (format.bits != null) b.want = try b.numbers();
+        var cache = try newCache();
+        defer cache.deinit();
+        five_test.entered = 0;
+        // One by one from the first token: an indexed layer begins so until it picks groups.
+        try b.expectNear(&cache, 0, &(@as([40]c_int, @splat(1)) ++ [_]c_int{ 47, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1, 1 }));
+        try testing.expect(five_test.entered > 0);
+    }
+}
+
+test "hy41_tp: a step alone makes the second table's five products and one of the first's early, more rows none" {
+    var b: Bench = undefined;
+    try b.open(.{}, null, null);
+    defer b.close();
+    var cache = try newCache();
+    defer cache.deinit();
+    // The tables stand before layers 1 and 4.
+    for ([_]struct { c_int, usize }{ .{ 3, 0 }, .{ 1, 6 } }) |x| {
+        trunk.products_early = 0;
+        try b.stray(&cache, x[0]);
+        errdefer std.debug.print("{d} rows\n", .{x[0]});
+        try testing.expectEqual(x[1], trunk.products_early);
+    }
+}
+
+test "hy41_tp gpu forward: a row's own texts give single steps the words of the longer ones, after every layer, in the logits and the caches" {
+    try @import("fast/testkit.zig").needNax();
+    defer five.steps = five.kernels;
+    // attn_out's texts take up to 32 heads: every layer of half a model, of a whole one the indexed layers alone, and reads of 449 tokens or
+    // more. Behind 2,100 tokens the indexed layers pick groups.
+    for ([_]struct { half: bool, behind: c_int }{
+        .{ .half = false, .behind = 41 },
+        .{ .half = false, .behind = 460 },
+        .{ .half = true, .behind = 460 },
+        .{ .half = true, .behind = 1000 },
+        .{ .half = true, .behind = 2100 },
+    }) |x| {
+        errdefer std.debug.print("{s} the heads, {d} tokens cached\n", .{ if (x.half) "half" else "all", x.behind });
+        var b: Bench = undefined;
+        try b.openOn(mlx.gpuStream(), .{ .bits = 4, .released = true, .wide = true, .half = x.half }, null, null);
+        defer b.close();
+        // The attention's streams have a text of their own where a layer begins with the five rows.
+        for ([_]bool{ false, true }) |with| {
+            five.steps = five.kernels;
+            if (!with) five.steps.enter = &five_test.declines;
+            try expectSameWords(&b, x.behind);
+        }
+    }
+}
+
+/// The experts a step picked, its expert halves one after the other.
+const Picks = struct {
+    var ids: [fixture.layers]A = undefined;
+    var n: usize = 0;
+
+    fn see(x: A) !void {
+        ids[n] = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_array_set(&ids[n], x));
+        n += 1;
+    }
+
+    fn clear() void {
+        for (ids[0..n]) |x| _ = mlx.mlx_array_free(x);
+        n = 0;
+    }
+};
+
+/// What `Nearer` looks at behind each layer of a step: the row its cache took, and the streams.
+const Seen = struct {
+    row: [fixture.layers]A = @splat(.{}),
+    streams: [fixture.layers]A = @splat(.{}),
+    /// The set of experts each expert half picked, a bit for each.
+    picks: [fixture.layers]u64 = @splat(0),
+};
+
+/// Whether the five rows (`fast/five.zig`) bring a step further from the same step in F32 than the products of their sum, which more rows take: single
+/// steps of one text, each from the same caches for all, those of the sum's steps.
+const Nearer = struct {
+    /// The release's types and F32, the same numbers.
+    b: [2]Bench,
+    /// The sum's, the five rows', F32's.
+    caches: [3]driver.Cache,
+    layers: usize,
+
+    const whats = [_][]const u8{ "cache row", "streams" };
+    /// The logarithms of the distances of the five rows over the sum's, by layer and by `whats`.
+    const Sums = struct { n: f64 = 0, sum: f64 = 0, squares: f64 = 0, one: f64 = 0, five: f64 = 0, most: f64 = 0 };
+    const Table = [fixture.layers][whats.len]Sums;
+
+    /// The five rows' steps.
+    var ours: five.Steps = undefined;
+
+    fn open(x: *Nearer, s: mlx.mlx_stream, format: fixture.Format) !void {
+        var f = format;
+        f.rounded = true;
+        f.released = false;
+        try x.b[1].openOn(s, f, null, null);
+        errdefer x.b[1].close();
+        f.released = true;
+        try x.b[0].openOn(s, f, null, null);
+        x.layers = config.of(&x.b[0].t.parsed).num_hidden_layers;
+    }
+
+    fn close(x: *Nearer) void {
+        for (&x.b) |*b| b.close();
+    }
+
+    /// `n` steps behind a prompt of `behind` tokens, into `sums`; `other` counts what other experts left out.
+    fn run(x: *Nearer, behind: c_int, n: usize, sums: *Table, other: *usize) !void {
+        five.steps.enter = &five_test.declines;
+        for (&x.caches) |*c| c.* = try newCache();
+        defer for (&x.caches) |*c| c.deinit();
+        for (&x.caches, [_]usize{ 0, 0, 1 }) |*c, which| try x.b[which].stray(c, behind);
+        try x.level();
+        try x.add(n, 100 + behind, sums, other);
+    }
+
+    /// The five rows' distance over the sum's, the mean of the steps' logarithms, and the most it may be: twice what chance leaves in a mean of so many
+    /// steps with their spread, and never over 15 %. One step proves nothing: there either way of rounding is up to 3 times as near as the other.
+    fn verdict(o: *const Sums) struct { got: f64, most: f64 } {
+        const mean = o.sum / o.n;
+        const spread = @sqrt(@max(0, o.squares / o.n - mean * mean));
+        return .{ .got = mean, .most = @min(2 * spread / @sqrt(o.n), @log(1.15)) };
+    }
+
+    /// The layers and `whats` where the five rows are further away than they may be.
+    fn further(sums: *const Table, layers: usize) usize {
+        var n: usize = 0;
+        for (sums[0..layers]) |*of| for (of) |*o| if (o.n > 0) {
+            const v = verdict(o);
+            // No number at all is further too.
+            n += @intFromBool(!(v.got <= v.most));
+        };
+        return n;
+    }
+
+    fn check(x: *Nearer, how: five.Steps, lengths: []const c_int, n: usize) !void {
+        defer five.steps = five.kernels;
+        five.steps = how;
+        ours = how;
+        var sums: Table = @splat(@splat(.{}));
+        var other: usize = 0;
+        for (lengths) |behind| {
+            const before = sums[0][0].squares;
+            try x.run(behind, n, &sums, &other);
+            // Had they declined at this length, both distances would be the same.
+            try testing.expect(sums[0][0].squares > before);
+        }
+        print(&sums, x.layers, other);
+        // In the first layer nothing is picked before both comparisons, and behind the others most are left.
+        try testing.expectEqual(@as(f64, @floatFromInt(n * lengths.len)), sums[0][1].n);
+        try testing.expect(4 * other <= n * lengths.len * x.layers * whats.len);
+        try testing.expectEqual(0, further(&sums, x.layers));
+        // The faults: the numbers of the first launch with yinv left out, or with one stream's gate at zero. Where `y` is zero, as in the
+        // first layer, the first of them cannot show: the cache row of any layer will do.
+        base = how;
+        for ([_]*const @TypeOf(noInverse){ &noInverse, &noStream }) |bad| {
+            ours.enter = bad;
+            var wrong: Table = @splat(@splat(.{}));
+            try x.run(lengths[0], 4, &wrong, &other);
+            errdefer print(&wrong, x.layers, other);
+            var worst: f64 = 0;
+            for (wrong[0..x.layers]) |*of| if (of[0].n > 0) {
+                worst = @max(worst, verdict(&of[0]).got);
+            };
+            try testing.expect(further(&wrong, x.layers) > 0 and worst > @log(3.0));
+        }
+    }
+
+    var base: five.Steps = undefined;
+
+    fn noInverse(g: *ops.Graph, c: *const five.Call) !?five.First {
+        var f = try base.enter(g, c) orelse return null;
+        const yinv = try g.sliceAxis(f.coeff, 0, 6, 7);
+        const one = try g.ones(&.{1}, .float32);
+        f.coeff = try g.call(mlx.mlx_divide, .{ f.coeff, try g.concat(&.{ one, one, one, one, yinv, one, one, one }, 0) });
+        return f;
+    }
+
+    fn noStream(g: *ops.Graph, c: *const five.Call) !?five.First {
+        var f = try base.enter(g, c) orelse return null;
+        f.coeff = try g.mul(f.coeff, try g.fromSlice(f32, &.{ 1, 0, 1, 1, 1, 1, 1, 1 }, &.{8}));
+        return f;
+    }
+
+    /// Gives all caches what the sum's hold.
+    fn level(x: *Nearer) !void {
+        var g = x.b[0].g.scope();
+        defer g.deinit();
+        for (x.caches[1..], [_]ops.Dtype{ .bfloat16, .float32 }) |*c, dt| for (c.kv.entries[0..x.layers], x.caches[0].kv.entries[0..x.layers]) |*to, *from| {
+            try testing.expectEqual(from.base, to.base);
+            for ([_]*A{ &to.keys, &to.values }, [_]A{ from.keys, from.values }) |o, v| {
+                try testing.expectEqualSlices(c_int, ops.shape(v), ops.shape(o.*));
+                // Numbers of its own: no cache may write into another's.
+                const own = try g.contiguous(try g.astype(try g.addScalar(try g.astype(v, .float32), 0), dt));
+                try ops.eval(own);
+                try mlx.check(mlx.mlx_array_set(o, own));
+            }
+        };
+    }
+
+    fn step(x: *Nearer, g: *ops.Graph, which: usize, id: i32) !Seen {
+        five.steps.enter = if (which == 1) ours.enter else &five_test.declines;
+        const b = &x.b[@intFromBool(which == 2)];
+        const cache = &x.caches[which];
+        var layers: [fixture.layers]u32 = undefined;
+        for (&layers, 0..) |*v, i| v.* = @intCast(i);
+        var out: Seen = .{};
+        defer Picks.clear();
+        const at = cache.kv.step;
+        const logits = try g.adopt(try b.t.forward(cache, try g.fromSlice(i32, &.{id}, &.{ 1, 1 }), .{ .hidden = false, .capture_layers = layers[0..x.layers], .captured = out.streams[0..x.layers] }));
+        try ops.eval(logits);
+        for (out.streams[0..x.layers], out.row[0..x.layers], cache.kv.entries[0..x.layers]) |*s, *r, *e| {
+            s.* = try g.astype(try g.adopt(s.*), .float32);
+            const row: c_int = @intCast(at - e.base);
+            r.* = try g.contiguous(try g.astype(try g.sliceAxis(e.keys, 2, row, row + 1), .float32));
+            try ops.evalMany(&.{ s.*, r.* });
+        }
+        for (Picks.ids[0..Picks.n], out.picks[0..Picks.n]) |ids, *set| {
+            const flat = try g.contiguous(try g.astype(ids, .int32));
+            try ops.eval(flat);
+            for (mlx.mlx_array_data_int32(flat).?[0..mlx.mlx_array_size(flat)]) |k| set.* |= @as(u64, 1) << @intCast(k);
+        }
+        return out;
+    }
+
+    fn far(g: *ops.Graph, got: A, want: A) !f64 {
+        const size = mlx.mlx_array_size(want);
+        try testing.expectEqual(size, mlx.mlx_array_size(got));
+        const flat = [_]A{ try g.contiguous(got), try g.contiguous(want) };
+        try ops.evalMany(&flat);
+        var d: f64 = 0;
+        var s: f64 = 0;
+        for (mlx.mlx_array_data_float32(flat[0]).?[0..size], mlx.mlx_array_data_float32(flat[1]).?[0..size]) |a, b| {
+            d += (@as(f64, a) - b) * (@as(f64, a) - b);
+            s += @as(f64, b) * b;
+        }
+        return @sqrt(d / s);
+    }
+
+    /// Adds `n` steps to `sums`. A layer behind other picks than F32's, of the sum's step or the five rows', is left out and counted in `other`.
+    fn add(x: *Nearer, n: usize, first: i32, sums: *Table, other: *usize) !void {
+        ff.watch = &Picks.see;
+        defer ff.watch = null;
+        for (0..n) |k| {
+            var g = x.b[0].g.scope();
+            defer g.deinit();
+            const id = @mod(first + 37 * @as(i32, @intCast(k)), 240);
+            var s: [3]Seen = undefined;
+            for (&s, 0..) |*o, which| o.* = try x.step(&g, which, id);
+            var same = true;
+            for (0..x.layers) |i| {
+                // The first layer's second half has no experts.
+                const early = [_]bool{ same, same and (i == 0 or (s[0].picks[i - 1] == s[2].picks[i - 1] and s[1].picks[i - 1] == s[2].picks[i - 1])) };
+                same = early[1];
+                for (&sums[i], early, 0..) |*o, fits, what| {
+                    if (!fits) {
+                        other.* += 1;
+                        continue;
+                    }
+                    const pick = struct {
+                        fn of(v: *const Seen, layer: usize, w: usize) A {
+                            return if (w == 0) v.row[layer] else v.streams[layer];
+                        }
+                    }.of;
+                    const one = try far(&g, pick(&s[0], i, what), pick(&s[2], i, what));
+                    const five_ = try far(&g, pick(&s[1], i, what), pick(&s[2], i, what));
+                    const l = @log(five_ / one);
+                    o.* = .{ .n = o.n + 1, .sum = o.sum + l, .squares = o.squares + l * l, .one = o.one + one, .five = o.five + five_, .most = @max(o.most, l) };
+                }
+            }
+            try x.level();
+        }
+    }
+
+    fn print(sums: *const Table, layers: usize, other: usize) void {
+        for (sums[0..layers], 0..) |*of, i| for (of, whats) |*o, what| {
+            if (o.n == 0) continue;
+            const v = verdict(o);
+            std.debug.print("[five] layer {d}, {s}: {d} steps, from F32 their sum {e:.3}, five rows {e:.3}; ratio {d:.3}, may be {d:.3}; one step up to {d:.2}\n", .{ i, what, o.n, o.one / o.n, o.five / o.n, @exp(v.got), @exp(v.most), @exp(o.most) });
+        };
+        std.debug.print("[five] {d} comparisons left out behind other experts\n", .{other});
+    }
+};
+
+test "hy41_tp five: beside F32 the five rows in MLX's operations bring a step no further away than their sum, and planted faults do" {
+    var x: Nearer = undefined;
+    try x.open(mlx.mlx_default_cpu_stream_new(), .{ .bits = 4 });
+    defer x.close();
+    // Short of 32 tokens, where the indexed layers begin to pick groups and make them one by one.
+    try x.check(five_test.operations, &.{ 3, 10, 17 }, 12);
+}
+
+test "hy41_tp gpu five: beside F32 the five rows bring a step no further away than their sum, and planted faults do" {
+    try @import("fast/testkit.zig").needNax();
+    for ([_]bool{ false, true }) |half| {
+        errdefer std.debug.print("{s} the heads\n", .{if (half) "half" else "all"});
+        var x: Nearer = undefined;
+        try x.open(mlx.gpuStream(), .{ .bits = 4, .wide = true, .half = half });
+        defer x.close();
+        try x.check(five.kernels, &.{ 41, 460, 1000 }, 12);
     }
 }
 

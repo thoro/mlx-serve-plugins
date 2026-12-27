@@ -1,22 +1,37 @@
-// route_row: one row's router in one launch: the E logits x @ w^T in F32 from BF16 numbers, the 16 best by sigmoid + bias, their weights, and
-// their ids doubled, which name the experts' gates among the gate and up rows.
-// The sums are those of MLX's F32 matrix by vector product (gemv.h: 4 rows a simdgroup, a lane takes 4 inputs of each 128, the lanes are
-// added in halves); BF16 numbers are the same in F32. The picks are the statements of the kit's router (router.fmt.metal, sigmoid_bias).
-// A threadgroup is 4 simdgroups; the last of the E / 16 to count itself in picks.
+// route_row: one row's router of 512 experts in one launch: the E logits x @ w^T in F32 from BF16 numbers, the 16 best by sigmoid + bias, their
+// weights, and their ids doubled, which name the experts' gates among the gate and up rows.
+// The sums are those of MLX's F32 matrix by vector product (gemv.h: a lane takes 4 inputs of each 128, the lanes are added in halves); BF16
+// numbers are the same in F32. The picks are the statements of the kit's router (router.fmt.metal, sigmoid_bias).
+// A simdgroup sums two rows of the router and asks for four strips of 128 inputs before it uses the first. The last of the E / 8 threadgroups to
+// count itself in picks.
 #pragma METAL fp contract(off)
-constexpr int NT = E / 16, EACH = E / 32, PICKS = 16;
+constexpr int NT = E / 8, EACH = E / 32, PICKS = 16;
 const int sg = int(simdgroup_index_in_threadgroup), lane = int(thread_index_in_simdgroup), tid = int(thread_index_in_threadgroup);
-const int e0 = (int(threadgroup_position_in_grid.x) * 4 + sg) * 4;
-float acc[4];
-for (int r = 0; r < 4; ++r) acc[r] = 0.0f;
-for (int k = lane * 4; k < D; k += 128) {
-  const float4 v = float4(*(const device vec<bfloat, 4>*)(x + k));
-  for (int r = 0; r < 4; ++r) {
-    const float4 c = float4(*(const device vec<bfloat, 4>*)(w + size_t(e0 + r) * D + k));
-    for (int j = 0; j < 4; ++j) acc[r] = metal::fma(c[j], v[j], acc[r]);
+const int e0 = (int(threadgroup_position_in_grid.x) * 4 + sg) * 2;
+float acc[2] = {0.0f, 0.0f};
+const device bfloat4* xv = (const device bfloat4*)x + lane;
+const device bfloat4* wv = (const device bfloat4*)w + e0 * (D / 4) + lane;
+#pragma clang loop unroll(disable)
+for (int block = 0; block < D / 4; block += 128) {
+  bfloat4 v[4], a[4], b[4];
+  #pragma clang loop unroll(full)
+  for (int i = 0; i < 4; ++i) {
+    const int k = block + 32 * i;
+    v[i] = xv[k];
+    a[i] = wv[k];
+    b[i] = wv[k + D / 4];
+  }
+  #pragma clang loop unroll(full)
+  for (int i = 0; i < 4; ++i) {
+    const float4 p = float4(v[i]), q = float4(a[i]), r = float4(b[i]);
+    #pragma clang loop unroll(full)
+    for (int j = 0; j < 4; ++j) {
+      acc[0] = metal::fma(q[j], p[j], acc[0]);
+      acc[1] = metal::fma(r[j], p[j], acc[1]);
+    }
   }
 }
-for (int r = 0; r < 4; ++r) {
+for (int r = 0; r < 2; ++r) {
   float s = acc[r];
   for (int n = 0; n < 5; ++n) s = s + simd_shuffle_xor(s, ushort(16 >> n));
   if (lane == 0) atomic_store_explicit((device atomic_float*)logits + e0 + r, s, memory_order_relaxed);

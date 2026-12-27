@@ -187,6 +187,11 @@ pub fn after(g: *Graph, x: A, first: []const A) !A {
     return tied(g, &.{x}, first);
 }
 
+/// `x`, whose readers also wait for `other`. MLX encodes `other` right behind what makes `x`, so the two run side by side.
+pub fn beside(g: *Graph, x: A, other: A) !A {
+    return tied(g, &.{ other, x }, &.{});
+}
+
 /// `x`, which came over the link, as an array of the stream that makes `own`, computed once `first` is. The GPU waits for the CPU by a fast
 /// fence where both are submitted together, by a shared event where the GPU's part comes in a later call: this is the GPU's part.
 pub fn landed(g: *Graph, x: A, own: A, first: A) !A {

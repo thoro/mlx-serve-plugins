@@ -6,6 +6,7 @@
 //! layer's two sums, `H`: the pick (gather).
 //!   plain step, off:       E S0 S1 .. H | wait | E S0 S1 .. H
 //!   plain step, `plain`:   S1 .. H E' S0' | wait | S1 .. H E' S0'     (': of the next step)
+//!   with N layers begun:   SN .. H E' S0' .. S(N-1)' | wait | the same
 //! What is begun is asked for by what both ranks hold alike and always runs to its end, so a stop, a cancellation or a second request
 //! leaves no call half met.
 //! The numbers stay too: the same arrays are computed by the same launches.
@@ -21,7 +22,7 @@ const A = mlx.mlx_array;
 pub const history: u8 = 1;
 /// The tables' rows go with the open index rows, before layer 0 is built, and layer 0 does not wait for the ranks to exchange them.
 pub const tables: u8 = 2;
-/// One request's plain step waits for the GPU once, and all of the next step up to layer 0 runs behind it, from the pick on the GPU.
+/// One request's plain step waits for the GPU once, and the first `layers` layers of the next one run behind it, from the pick on the GPU.
 pub const plain: u8 = 4;
 
 /// Whether the server this library is built for asks the drafter for plain steps (`plain_rounds`). Without that they come as forwards, which
@@ -30,7 +31,13 @@ pub const hooked = @hasField(kit.abi.plugin.NativeDrafter, "plain_rounds");
 
 var setting: ?u8 = null;
 /// For tests: how often each part was used.
-pub var used: struct { history: usize = 0, tables: usize = 0 } = .{};
+pub var used: struct {
+    history: usize = 0,
+    tables: usize = 0,
+    /// Rows written behind the read of a begun layer, two a layer and each a launch, and the hand-overs they went with.
+    late: usize = 0,
+    late_calls: usize = 0,
+} = .{};
 
 /// The parts that `text` names, `plain` where there is none; what is no sum of them is none. `plain` only on a server with the hook.
 pub fn parse(text: ?[]const u8, with_hook: bool) u8 {
@@ -50,33 +57,47 @@ pub fn set(parts: ?u8) void {
     setting = parts;
 }
 
-/// A plain step's part up to layer 0, submitted before the host knew its token: what the layers behind read of it.
+/// The most layers of a plain step that begin ahead of it.
+pub const most_layers = 4;
+/// How many do. Tests compare with fewer. It joins link calls: both ranks must have the same.
+pub var layers: u32 = most_layers;
+
+/// A plain step's first layers, submitted before the host knew its token: what the layers behind read of them.
 ///
-/// Layer 0's cache grows, and MLX copies a cache whole if an append meets a read in flight. The host cuts the row this wrote off again, as it
-/// cuts refused drafts, and the step that takes this writes it once more behind its last layer, when the read is long over.
+/// Their caches grow, and MLX copies a cache whole if an append meets a read in flight. The host cuts the rows these wrote off again, as it
+/// cuts refused drafts, and the step that takes this writes them once more when the reads are long over, with a hand-over in
+/// its middle. Behind its last layer the next step's appends would come while the GPU still has the launch that orders the writes, which holds the
+/// caches: MLX then copies them.
 pub const Begun = struct {
     slot: u32,
     /// Tokens before its row, and the row's token once the host knows it.
     at: u32,
     id: u32 = 0,
-    /// The streams behind layer 0; `norm` is the weights'.
+    /// Layers 0 to `layers` - 1 are here.
+    layers: u32 = 1,
+    /// The streams behind the last of them; `norm` is the weights'.
     x: streams.Streams = .{ .h = .{}, .gates = .{}, .y = .{}, .norm = .{} },
     found: A = .{},
     /// `indexer.openRows`, the slice this owner's.
     open: []A = &.{},
-    /// Layer 0's index row, if it has one.
-    index: A = .{},
-    /// What layer 0's cache takes of the row.
-    row: [2]A = @splat(.{}),
+    /// `drafter.Side.picks` of these layers, the slice this owner's.
+    picks: []?A = &.{},
+    /// Each layer's index row, if it has one.
+    index: [most_layers]A = @splat(.{}),
+    /// What each layer's cache takes of the row.
+    row: [most_layers][2]A = @splat(@splat(.{})),
 
     pub fn deinit(b: *Begun, a: std.mem.Allocator) void {
-        for ([_]A{ b.x.h, b.x.gates, b.x.y, b.found, b.index, b.row[0], b.row[1] }) |x| if (x.ctx != null) {
-            _ = mlx.mlx_array_free(x);
-        };
-        for (b.open) |x| if (x.ctx != null) {
-            _ = mlx.mlx_array_free(x);
-        };
+        for ([_]A{ b.x.h, b.x.gates, b.x.y, b.found }) |x| free(x);
+        for (b.index, b.row) |i, row| for ([_]A{ i, row[0], row[1] }) |x| free(x);
+        for (b.open) |x| free(x);
+        for (b.picks) |p| if (p) |x| free(x);
         a.free(b.open);
+        a.free(b.picks);
+    }
+
+    fn free(x: A) void {
+        if (x.ctx != null) _ = mlx.mlx_array_free(x);
     }
 };
 
@@ -85,10 +106,12 @@ pub const Tally = struct {
     steps: u32 = 0,
     begun: u32 = 0,
     taken: u32 = 0,
+    /// Layers of the last one begun.
+    layers: u32 = 0,
 
     /// The request's line at its end.
     pub fn end(t: *const Tally, slot: u32) void {
-        if (t.steps > 0) kit.log.info("[start] slot={d} steps={d} begun={d} taken={d} thrown={d}\n", .{ slot, t.steps, t.begun, t.taken, t.begun - t.taken });
+        if (t.steps > 0) kit.log.info("[start] slot={d} steps={d} begun={d} taken={d} thrown={d} layers={d}\n", .{ slot, t.steps, t.begun, t.taken, t.begun - t.taken, t.layers });
     }
 };
 

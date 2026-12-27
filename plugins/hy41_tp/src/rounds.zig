@@ -219,7 +219,7 @@ pub const Rounds = struct {
         r.begun = null;
     }
 
-    /// A forward of `slots` that takes no begun step comes. If it is the same request's, its layer 0 appends where the begun one still reads.
+    /// A forward of `slots` that takes no begun step comes. If it is the same request's, its first layers append where the begun ones still read.
     pub fn let(r: *Rounds, slots: []const u32) void {
         const b = if (r.begun) |*b| b else return;
         // An error shows in the forward, which needs the same link.
@@ -247,11 +247,6 @@ pub const Rounds = struct {
         return both;
     }
 
-    /// Whether a plain step's layer 0 can run ahead of it: the drafter reads nothing of that layer.
-    fn begins(r: *const Rounds) bool {
-        return r.t.cfg.num_hidden_layers > 1 and std.mem.indexOfScalar(u32, r.side.layers, 0) == null;
-    }
-
     /// One request's step without drafts. It picks as a round does, and begins the next step before the host has read the pick.
     fn plainStep(r: *Rounds, f: *const abi.Forward, out: *abi.ForwardOut) !void {
         var g: Graph = .init(r.a, r.s);
@@ -273,9 +268,12 @@ pub const Rounds = struct {
         };
         const picks = try r.picked(&g, f, hidden);
         try ops.asyncMany(&.{picks});
-        if (r.begins()) {
-            try r.beginPlain(f, l.at + 1, picks);
+        // One layer at least is left for the step itself.
+        const n = @min(start.layers, r.t.cfg.num_hidden_layers - 1);
+        if (n > 0) {
+            try r.beginPlain(f, l.at + 1, picks, n);
             tally.begun += 1;
+            tally.layers = n;
         }
         try ops.eval(picks);
         const next: u32 = @intCast((mlx.mlx_array_data_int32(picks) orelse return error.NoData)[0]);
@@ -287,9 +285,9 @@ pub const Rounds = struct {
         out.round.tokens[0] = l.ids[0];
     }
 
-    /// Submits the step of the token `id` (i32 `[1]`, on its way) behind `at` others up to layer 0.
-    fn beginPlain(r: *Rounds, f: *const abi.Forward, at: u32, id: A) !void {
-        var b: start.Begun = .{ .slot = f.slots.slice()[0], .at = at };
+    /// Submits the first `layers` layers of the step of the token `id` (i32 `[1]`, on its way) behind `at` others.
+    fn beginPlain(r: *Rounds, f: *const abi.Forward, at: u32, id: A, layers: u32) !void {
+        var b: start.Begun = .{ .slot = f.slots.slice()[0], .at = at, .layers = layers };
         errdefer b.deinit(r.a);
         r.side.make = &b;
         defer r.side.make = null;
@@ -511,6 +509,7 @@ pub const Rounds = struct {
             const from = n * @as(c_int, @intCast(r.t.tp.rank));
             logits = try g.where(try g.sliceAxis(mask, 0, from, from + n), try g.scalarLike(logits, -std.math.inf(f32)), logits);
         }
+        if (try drafter.bestRow(g, r.t.tp, logits)) |id| return id;
         return (try drafter.best(g, r.t.tp, logits, null)).ids;
     }
 

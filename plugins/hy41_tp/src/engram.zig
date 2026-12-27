@@ -7,6 +7,7 @@ const kit = @import("mlx_serve");
 const weights = @import("weights.zig");
 const facts = @import("rows.zig");
 const start = @import("start.zig");
+const fast = @import("fast/fast.zig");
 const config = @import("../config.zig");
 const Config = config.Config;
 
@@ -24,6 +25,10 @@ const eps = std.math.floatEps(f32);
 /// Tokens an n-gram reaches back.
 const back = 2;
 
+/// The products of a table that a step of one row makes beside earlier launches (`Flow.withProduct`): the value's and a key's for each of four
+/// streams.
+pub const most_early = 5;
+
 /// One table and what turns its rows into an addition to the streams of the layer `at`.
 pub const Table = struct {
     at: usize,
@@ -40,7 +45,16 @@ pub const Table = struct {
     gamma: A,
     streams: []const Stream,
 
-    const Stream = struct { key: Biased, key_norm: A, query_norm: A, scale: A };
+    /// Matrix `i` of `products()`: the value's, then each stream's key's. They read the table's row and nothing of the streams.
+    pub fn matrix(t: *const Table, i: usize) Matrix {
+        return if (i == 0) t.value.m else t.streams[i - 1].key.m;
+    }
+
+    pub fn products(t: *const Table) usize {
+        return 1 + t.streams.len;
+    }
+
+    pub const Stream = struct { key: Biased, key_norm: A, query_norm: A, scale: A };
 
     pub fn read(a: std.mem.Allocator, r: *const Reader, id: u32) !Table {
         const cfg = r.cfg;
@@ -76,8 +90,8 @@ pub const Table = struct {
         for (starts) |*s| s.* -= first;
         const norms = try a.alloc(A, heads);
         for (norms, 0..) |*x, h| x.* = try g.expandDims(try parts.get(at ++ "lookup_per_head_norms.{d}.weight", .{ i, h }), 0);
-        const streams = try a.alloc(Stream, cfg.hc_mult);
-        for (streams, 0..) |*s, k| s.* = .{
+        const each = try a.alloc(Stream, cfg.hc_mult);
+        for (each, 0..) |*s, k| s.* = .{
             .key = try .read(r, at ++ "key_projs.{d}", .{ i, k }),
             .key_norm = try r.get(at ++ "norm_key.{d}.weight", .{ i, k }),
             .query_norm = try r.get(at ++ "norm_query.{d}.weight", .{ i, k }),
@@ -94,7 +108,7 @@ pub const Table = struct {
             .head_norms = try r.own(try g.concat(norms, 0)),
             .value = try .read(r, at ++ "value_proj", .{i}),
             .gamma = try r.get(at ++ "unified_pre_gamma", .{i}),
-            .streams = streams,
+            .streams = each,
         };
         for (&t.odd, multipliers(cfg.engram_seed, id, @intCast(most))) |*x, m| x.* = try longs(r.g, &.{m});
         if (kit.mlx_ops.dtype(t.codes) != .uint8 or kit.mlx_ops.dtype(t.scales) != .bfloat16 or shape(t.codes)[0] != held or shape(t.scales)[0] != held) {
@@ -113,8 +127,9 @@ const Biased = struct {
         return .{ .m = try r.matrix(stem, args), .bias = try r.get(stem ++ ".bias", args) };
     }
 
-    fn times(b: *const Biased, g: *Graph, x: A) !A {
-        return g.add(try b.m.times(g, x), b.bias);
+    /// `ready` is the matrix's product where it is there already.
+    fn times(b: *const Biased, g: *Graph, x: A, ready: A) !A {
+        return g.add(if (ready.ctx != null) ready else try b.m.times(g, x), b.bias);
     }
 };
 
@@ -230,17 +245,30 @@ pub fn lookup(g: *Graph, cfg: *const Config, c: *const Ctx, tables: []const Tabl
     return g.astype(try g.mul(codes, scale), .float32);
 }
 
-/// The streams `x` `[rows, streams, hidden]` with table `t`'s vectors `e` `[rows, heads, width]` added, except at the tokens `silent`. `dt` is
-/// the type of the rows a matrix reads.
-pub fn addedTo(g: *Graph, t: *const Table, x: A, e: A, silent: A, dt: kit.mlx_ops.Dtype) !A {
+/// Table `t`'s vectors `e` `[rows, heads, width]` as its products read them, `[rows, heads * width]` in the type `dt`.
+pub fn rowOf(g: *Graph, t: *const Table, e: A, dt: kit.mlx_ops.Dtype) !A {
+    return g.astype(try g.reshape(try g.mul(try g.rmsNorm(e, .{}, eps), t.head_norms), &.{ shape(e)[0], -1 }), dt);
+}
+
+/// `rowOf` of every table for the one token of `found` `[tables, 1, heads, width]`, `[tables, heads * width]`, in one launch. Null where that does
+/// not serve it.
+pub fn rowsAtOnce(g: *Graph, tables: []const Table, found: A) !?A {
+    if (tables.len > fast.engram.most_tables) return null;
+    var norms: [fast.engram.most_tables]A = undefined;
+    for (norms[0..tables.len], tables) |*n, *t| n.* = t.head_norms;
+    return fast.engram.rows(g, found, norms[0..tables.len], eps);
+}
+
+/// The streams `x` `[rows, streams, hidden]` with what table `t` makes of its `row` (`rowOf`) added, except at the tokens `silent`.
+/// `made`: those of `t.matrix` whose products are there already.
+pub fn addedTo(g: *Graph, t: *const Table, x: A, row: A, made: *const [most_early]A, silent: A) !A {
     const sh = shape(x);
-    const row = try g.astype(try g.reshape(try g.mul(try g.rmsNorm(e, .{}, eps), t.head_norms), &.{ sh[0], -1 }), dt);
-    const main = try g.astype(try g.mul(try g.rmsNorm(try t.value.times(g, row), .{}, eps), t.gamma), .float32);
+    const main = try g.astype(try g.mul(try g.rmsNorm(try t.value.times(g, row, made[0]), .{}, eps), t.gamma), .float32);
     const adds = try g.a.alloc(A, t.streams.len);
     defer g.a.free(adds);
     for (t.streams, adds, 0..) |*s, *y, i| {
         const k: c_int = @intCast(i);
-        const key = try g.rmsNorm(try s.key.times(g, row), s.key_norm, eps);
+        const key = try g.rmsNorm(try s.key.times(g, row, if (1 + i < made.len) made[1 + i] else .{}), s.key_norm, eps);
         const query = try g.rmsNorm(try g.reshape(try g.sliceAxis(x, 1, k, k + 1), &.{ sh[0], sh[2] }), s.query_norm, eps);
         const dot = try g.mulScalar(try g.sum(try g.mul(try g.astype(key, .float32), query), 1, true), 1 / @sqrt(@as(f32, @floatFromInt(sh[2]))));
         const root = try g.sqrt(try g.maximum(try g.abs(dot), try g.scalar(1e-6, .float32)));

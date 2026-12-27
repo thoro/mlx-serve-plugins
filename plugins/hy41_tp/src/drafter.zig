@@ -154,9 +154,9 @@ pub const Side = struct {
     picks: []?A,
     /// A copy of cached rows that the drafter's pass in flight begins with (`start.history`).
     reading: A = .{},
-    /// The forward stops behind layer 0 and leaves this.
+    /// The forward stops behind its first `layers` layers and leaves this.
     make: ?*start.Begun = null,
-    /// The forward goes on behind this in place of its own layer 0.
+    /// The forward goes on behind this in place of its own first layers.
     take: ?*const start.Begun = null,
 
     /// Waits until the pass in flight has read the caches: MLX copies a cache whole for an append that comes while it is read.
@@ -367,6 +367,13 @@ pub fn best(g: *Graph, tp: weights.Tp, logits: A, beside: ?A) !struct { ids: A, 
     const second = try g.less(try g.sliceAxis(both, 1, 0, 1), try g.sliceAxis(both, 1, n, n + 1));
     const ids = try g.where(second, try g.sliceAxis(both, 1, n + 1, n + 2), try g.sliceAxis(both, 1, 1, 2));
     return .{ .ids = try g.astype(try g.reshape(ids, &.{rows}), .int32), .beside = if (beside == null) null else try g.sliceAxis(both, 1, 2, 3) };
+}
+
+/// `best` of one row in one launch before the link and one behind it, i32 `[1]`. Null where it does not serve the call, on both ranks alike.
+pub fn bestRow(g: *Graph, tp: weights.Tp, logits: A) !?A {
+    if (!tp.active() or shape(logits)[0] != 1) return null;
+    const own = (try fast.small.pickRow(g, logits, @floatFromInt(@as(c_int, @intCast(tp.rank)) * shape(logits)[1]))) orelse return null;
+    return try fast.small.pickOfTwo(g, try weights.exchanged(g, tp, own));
 }
 
 fn normed(g: *Graph, x: A, w: A, eps: f32) !A {

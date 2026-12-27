@@ -7,6 +7,8 @@ const reference = @import("reference_test.zig");
 const fixture = @import("fixture.zig");
 const drafter = @import("drafter.zig");
 const start = @import("start.zig");
+const fast = @import("fast/fast.zig");
+const five_test = @import("fast/five_test.zig");
 const trunk = @import("trunk.zig");
 const Pair = @import("pair_test.zig").Pair;
 
@@ -559,12 +561,32 @@ const Appends = struct {
 const Left = struct {
     var caches: [2]u64 = undefined;
     var tallies: [2][7]start.Tally = undefined;
+    /// What the drafter would have read behind the plain steps before its first drafts: the target's row and its layers' picks.
+    var trails: [2]u64 = undefined;
+
+    fn trail(r: *Run, h: *std.hash.Wyhash) !void {
+        const t = r.m.rounds.?.trails.get(r.slots[0]) orelse return error.NoTrail;
+        var g = r.b.g.scope();
+        defer g.deinit();
+        for ([_]?A{ t.hidden, t.picks[0], t.picks[1] }) |x| {
+            h.update(&.{@intFromBool(x != null)});
+            const rows = try g.contiguous(x orelse continue);
+            try ops.eval(rows);
+            h.update((mlx.mlx_array_data_uint8(rows) orelse return error.NoData)[0 .. mlx.mlx_array_size(rows) * mlx.mlx_array_itemsize(rows)]);
+        }
+    }
+
+    /// How many layers the steps began early.
+    var layers: [2]u32 = undefined;
 
     fn hash(r: *Run) !u64 {
         var h: std.hash.Wyhash = .init(0);
         var g = r.b.g.scope();
         defer g.deinit();
         for (r.caches[0..r.users]) |*c| for (c.kv.entries) |*e| for ([_]A{ e.keys, e.values }) |x| {
+            // The drafter's layers have none before its first pass.
+            h.update(&.{@intFromBool(x.ctx != null)});
+            if (x.ctx == null) continue;
             const sh = ops.shape(x);
             const rows = try g.contiguous(try g.slice(x, &.{ 0, 0, 0, 0 }, &.{ sh[0], sh[1], @intCast(e.offset - e.base), sh[3] }));
             try ops.eval(rows);
@@ -575,26 +597,46 @@ const Left = struct {
     }
 };
 
+/// The counts of user `u`'s plain steps alone.
+fn counts(r: *Run, u: usize) start.Tally {
+    const t = (r.m.rounds.?.records.get(r.slots[u]) orelse return .{}).tally;
+    return .{ .steps = t.steps, .begun = t.begun, .taken = t.taken };
+}
+
+fn layersOf(r: *Run, u: usize) u32 {
+    return if (r.m.rounds.?.records.get(r.slots[u])) |x| x.tally.layers else 0;
+}
+
 /// The token behind `id` at user `u`'s end, by a step of the plugin's or by a plain forward. The cache is cut back.
 fn behind(r: *Run, u: usize, id: u32, steps_it: bool) !u32 {
-    const said = if (!steps_it) try r.say(u, &.{id}) else said: {
-        var out: abi.ForwardOut = .{};
-        const v = hooks.step(r.m, &.{
-            .mode = .decode,
-            .rows = 1,
-            .tokens = .of(&.{id}),
-            .slots = .of(r.slots[u..][0..1]),
-            .positions = .of(&.{@intCast(r.at[u])}),
-            .caches = .of(&.{r.caches[u].slot.handle()}),
-            .cache_ops = Host.real,
-            .suppress_mask = .{ .ctx = r.mask.ctx },
-            .settles_round = true,
-        }, &out);
-        try testing.expect(v.isOk());
-        break :said out.round.next_token;
-    };
+    const said = if (steps_it) try stepped(r, u, id) else try r.say(u, &.{id});
     try r.caches[u].kv.truncate(r.at[u], r.b.g.s);
     return said;
+}
+
+/// `behind` a step of the plugin's, and user `u` goes on from there.
+fn next(r: *Run, u: usize, id: u32) !u32 {
+    const said = try stepped(r, u, id);
+    r.at[u] += 1;
+    try r.caches[u].kv.truncate(r.at[u], r.b.g.s);
+    return said;
+}
+
+fn stepped(r: *Run, u: usize, id: u32) !u32 {
+    var out: abi.ForwardOut = .{};
+    const v = hooks.step(r.m, &.{
+        .mode = .decode,
+        .rows = 1,
+        .tokens = .of(&.{id}),
+        .slots = .of(r.slots[u..][0..1]),
+        .positions = .of(&.{@intCast(r.at[u])}),
+        .caches = .of(&.{r.caches[u].slot.handle()}),
+        .cache_ops = Host.real,
+        .suppress_mask = .{ .ctx = r.mask.ctx },
+        .settles_round = true,
+    }, &out);
+    try testing.expect(v.isOk());
+    return out.round.next_token;
 }
 
 /// Plain steps that the plugin runs itself, and all that can come in place of the one it has begun. Each token is checked by `play`.
@@ -607,13 +649,20 @@ fn steps(b: *Bench) !void {
     const left = &Left.tallies[rank];
     const tally = struct {
         fn of(x: *Run) start.Tally {
-            return if (x.m.rounds.?.records.get(x.slots[0])) |y| y.tally else .{};
+            return counts(x, 0);
         }
     }.of;
     const alone: Call = .{ .who = &.{0}, .cap = 0 };
     // Past the window's rows, and past where the indexed layers begin to pick groups.
-    for (0..48) |_| try testing.expect(try r.play(alone));
+    var read: std.hash.Wyhash = .init(0);
+    for (0..48) |_| {
+        try testing.expect(try r.play(alone));
+        try Left.trail(&r, &read);
+    }
+    // The last of them picked groups in both layers.
+    for (own.trails.get(r.slots[0]).?.picks) |x| try testing.expect(x != null);
     left[0] = tally(&r);
+    Left.layers[rank] = layersOf(&r, 0);
     // What the step in the middle of them appends to, in order.
     if (rank == 0) {
         const real = Host.real.?;
@@ -636,6 +685,8 @@ fn steps(b: *Bench) !void {
     // A plain forward, as a server without the hook runs it.
     try r.stepPlain(0);
     for (0..2) |_| try testing.expect(try r.play(alone));
+    try Left.trail(&r, &read);
+    Left.trails[rank] = read.final();
     left[2] = tally(&r);
     // The request drafts from here on, its first drafts from what a plain step left; then it rests again.
     for (0..3) |_| try testing.expect(try r.play(.{ .who = &.{0} }));
@@ -677,6 +728,39 @@ fn unlike(b: *Bench) !void {
     try testing.expectEqual(false, r.m.rounds.?.alike.?);
     try testing.expectEqual(0, r.m.rounds.?.records.get(r.slots[0]).?.tally.steps);
 }
+
+/// A long text whose plain steps let the windows' ring caches drop rows.
+const Wraps = struct {
+    const n_steps = 24;
+    var said: [2][n_steps]u32 = undefined;
+    var caches: [2]u64 = undefined;
+
+    fn job(b: *Bench) !void {
+        var r: Run = undefined;
+        try open(&r, b, 1, 2);
+        defer r.end();
+        r.leave(0);
+        try r.enter(0);
+        const c = &r.caches[0];
+        const entry = &c.kv.entries[2];
+        const rank = r.m.base.tp.rank;
+        var ids: [1024]u32 = undefined;
+        for (&ids, 0..) |*id, k| id.* = @intCast((k * 37 + 11) % 240);
+        var id: u32 = undefined;
+        for ([_]usize{ 1024, 1024, 100 }) |n| id = try r.say(0, ids[0..n]);
+        // Up to ten rows before the buffer is full.
+        const free = @as(usize, @intCast(ops.shape(entry.keys)[2])) - (entry.offset - entry.base);
+        if (free > 10) id = try r.say(0, ids[0..@min(free - 10, ids.len)]);
+        r.at[0] = c.kv.step;
+        const before = entry.base;
+        for (&said[rank]) |*o| {
+            id = try next(&r, 0, id);
+            o.* = id;
+        }
+        try testing.expect(entry.base > before);
+        Wraps.caches[rank] = try Left.hash(&r);
+    }
+};
 
 /// The plugin's forward, which fails once it has written its caches.
 fn breaksOff(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
@@ -733,18 +817,36 @@ test "hy41_tp: two ranks run the same draft rounds" {
     try p.both();
 }
 
-test "hy41_tp: two ranks decode the same however the starts of their rounds are handed to the GPU" {
+fn startsSame(parts: u8, job: *const fn (*Bench) anyerror!void) !void {
     defer start.set(null);
-    for ([_]u8{ 1, 2, 3, 3, 3 }, [_]*const fn (*Bench) anyerror!void{ &rounds, &rounds, &rounds, &keeps, &rests }) |parts, job| {
-        start.set(parts);
-        start.used = .{};
-        var p: Pair = .{ .job = job };
-        try p.open(.{ .drafts = true }, null);
-        defer p.close();
-        try p.both();
-        try testing.expectEqual(parts & start.history != 0, start.used.history > 0);
-        try testing.expectEqual(parts & start.tables != 0, start.used.tables > 0);
-    }
+    start.set(parts);
+    start.used = .{};
+    var p: Pair = .{ .job = job };
+    try p.open(.{ .drafts = true }, null);
+    defer p.close();
+    try p.both();
+    try testing.expectEqual(parts & start.history != 0, start.used.history > 0);
+    try testing.expectEqual(parts & start.tables != 0, start.used.tables > 0);
+}
+
+test "hy41_tp: two ranks decode the same however the starts of their rounds are handed to the GPU: part 1" {
+    try startsSame(1, &rounds);
+}
+
+test "hy41_tp: two ranks decode the same however the starts of their rounds are handed to the GPU: part 2" {
+    try startsSame(2, &rounds);
+}
+
+test "hy41_tp: two ranks decode the same however the starts of their rounds are handed to the GPU: both parts" {
+    try startsSame(3, &rounds);
+}
+
+test "hy41_tp: two ranks decode the same however the starts of their rounds are handed to the GPU: both parts, groups that take turns" {
+    try startsSame(3, &keeps);
+}
+
+test "hy41_tp: two ranks decode the same however the starts of their rounds are handed to the GPU: both parts, drafts that are always wrong" {
+    try startsSame(3, &rests);
 }
 
 test "hy41_tp: plain steps begun behind the one before say the same, whatever comes in place of the next" {
@@ -766,6 +868,7 @@ test "hy41_tp: plain steps begun behind the one before say the same, whatever co
             continue;
         }
         try testing.expectEqualDeep(caches, Left.caches);
+        for (Left.layers) |n| try testing.expectEqual(start.most_layers, n);
         for (Left.tallies) |x| for (x, [_]start.Tally{
             .{ .steps = 48, .begun = 48, .taken = 47 },
             // One goes to the watched step, one to each second step behind another call.
@@ -776,8 +879,186 @@ test "hy41_tp: plain steps begun behind the one before say the same, whatever co
             .{ .steps = 66, .begun = 66, .taken = 55 },
             .{ .steps = 5, .begun = 5, .taken = 4 },
         }) |got, want| try testing.expectEqualDeep(want, got);
-        // Layer 0's row is written for good behind the last layer; then the next step begins.
-        try testing.expectEqualSlices(u32, &.{ 1, 2, 3, 4, 5, 0, 0 }, Appends.layers[0..Appends.n]);
+        try expectAppends(start.most_layers);
+    }
+}
+
+/// How many layers a test's plain steps begin; null: none early.
+fn setLayers(n: ?u32) void {
+    start.set(if (n == null) 0 else start.plain);
+    start.layers = n orelse start.most_layers;
+}
+
+fn unsetLayers() void {
+    start.set(null);
+    start.layers = start.most_layers;
+}
+
+/// What the watched step of `steps` appends to: its own layers, the rows of the `n` begun ones for good, then the `n` of the next step. No
+/// hand-over comes between the middle of six layers and the last one: the late rows go with the last row.
+fn expectAppends(n: usize) !void {
+    var want: [4 * fixture.layers]u32 = undefined;
+    var len: usize = 0;
+    for ([_][2]usize{ .{ n, fixture.layers }, .{ 0, n }, .{ 0, n } }) |of| for (of[0]..of[1]) |i| {
+        want[len] = @intCast(i);
+        len += 1;
+    };
+    try testing.expectEqualSlices(u32, want[0..len], Appends.layers[0..Appends.n]);
+}
+
+/// `layers` begun ahead against a run that begins nothing early. `rows`: from the five rows in MLX's operations. They are the step's own, or
+/// a begun step would say something else.
+fn aheadSame(layers: u32, rows: bool) !void {
+    if (!start.hooked) return error.SkipZigTest;
+    defer unsetLayers();
+    defer fast.five.steps = fast.five.kernels;
+    if (rows) fast.five.steps = five_test.operations;
+    var caches: @TypeOf(Left.caches) = undefined;
+    var trails: @TypeOf(Left.trails) = undefined;
+    for ([_]?u32{ null, layers }) |n| {
+        errdefer std.debug.print("{?d} layers\n", .{n});
+        setLayers(n);
+        five_test.entered = 0;
+        var p: Pair = .{ .job = &steps };
+        try p.open(.{ .drafts = true }, null);
+        defer p.close();
+        try p.both();
+        try testing.expectEqual(rows, five_test.entered > 0);
+        if (n == null) {
+            caches = Left.caches;
+            trails = Left.trails;
+            continue;
+        }
+        try testing.expectEqualDeep(caches, Left.caches);
+        try testing.expectEqualDeep(trails, Left.trails);
+        for (Left.tallies, Left.layers) |x, got| {
+            try testing.expectEqual(layers, got);
+            for (x, [_][2]u32{ .{ 48, 47 }, .{ 53, 50 }, .{ 55, 51 }, .{ 57, 52 }, .{ 60, 54 }, .{ 66, 55 }, .{ 5, 4 } }) |t, want| {
+                try testing.expectEqualDeep(start.Tally{ .steps = want[0], .begun = want[0], .taken = want[1] }, t);
+            }
+        }
+        try expectAppends(layers);
+    }
+}
+
+test "hy41_tp ahead: with 1 to 4 layers begun two ranks say the same and leave the same caches, whatever comes in place of the next step: 1 layer" {
+    try aheadSame(1, false);
+}
+
+test "hy41_tp ahead: with 1 to 4 layers begun two ranks say the same and leave the same caches, whatever comes in place of the next step: 2 layers" {
+    try aheadSame(2, false);
+}
+
+test "hy41_tp ahead: with 1 to 4 layers begun two ranks say the same and leave the same caches, whatever comes in place of the next step: 4 layers" {
+    try aheadSame(4, false);
+}
+
+test "hy41_tp ahead: from the five rows too two ranks say what they say without a lead, and leave the same caches: 1 layer" {
+    try aheadSame(1, true);
+}
+
+test "hy41_tp ahead: from the five rows too two ranks say what they say without a lead, and leave the same caches: 4 layers" {
+    try aheadSame(4, true);
+}
+
+test "hy41_tp ahead: one machine alone begins 1 to 4 layers and says the same" {
+    if (!start.hooked) return error.SkipZigTest;
+    defer unsetLayers();
+    var caches: u64 = undefined;
+    for ([_]?u32{ null, 1, 2, 4 }) |n| {
+        setLayers(n);
+        var b: Bench = undefined;
+        try b.open(.{ .drafts = true }, null, null);
+        defer b.close();
+        try steps(&b);
+        if (n == null) caches = Left.caches[0] else try testing.expectEqual(caches, Left.caches[0]);
+        try testing.expectEqual(n orelse 0, Left.layers[0]);
+        try testing.expectEqual(@as(u32, if (n == null) 0 else 47), Left.tallies[0][0].taken);
+    }
+}
+
+/// Each of `layers` begun ahead past the windows' ends against a run that begins nothing early.
+fn ringsSame(layers: []const u32) !void {
+    if (!start.hooked) return error.SkipZigTest;
+    defer unsetLayers();
+    var said: @TypeOf(Wraps.said) = undefined;
+    var caches: [2]u64 = undefined;
+    for (0..layers.len + 1) |i| {
+        const n: ?u32 = if (i == 0) null else layers[i - 1];
+        errdefer std.debug.print("{?d} layers\n", .{n});
+        setLayers(n);
+        start.used = .{};
+        var p: Pair = .{ .job = &Wraps.job };
+        try p.open(.{ .drafts = true }, null);
+        defer p.close();
+        try p.both();
+        if (n) |x| {
+            try testing.expectEqualDeep(said, Wraps.said);
+            try testing.expectEqualDeep(caches, Wraps.caches);
+            // Two launches a layer, all in one hand-over, in each step that took a begun one, on each rank.
+            const taken = 2 * (Wraps.n_steps - 1);
+            try testing.expectEqual(taken, start.used.late_calls);
+            try testing.expectEqual(2 * taken * @as(usize, x), start.used.late);
+        } else {
+            said = Wraps.said;
+            caches = Wraps.caches;
+        }
+    }
+}
+
+test "hy41_tp ahead: the windows' rings drop rows inside begun layers, and the words and caches stay the same: up to 2 layers" {
+    try ringsSame(&.{ 1, 2 });
+}
+
+test "hy41_tp ahead: the windows' rings drop rows inside begun layers, and the words and caches stay the same: 4 layers" {
+    try ringsSame(&.{4});
+}
+
+/// `n_steps` plain steps behind `past` tokens at the release's widths, on the GPU: the words, then the caches.
+fn wideSteps(b: *Bench, past: usize, said: []u32) !u64 {
+    const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
+    var first = try reference.newCache();
+    defer first.deinit();
+    _ = try b.g.adopt(try b.t.forward(&first, try b.g.zeros(&.{ 1, 1 }, .int32), .{}));
+    var mask: [words]bool = @splat(false);
+    mask[banned] = true;
+    var r: Run = .{ .b = b, .m = m, .mask = try b.g.fromSlice(bool, &mask, &.{words}), .users = 1 };
+    try r.enter(0);
+    defer r.leave(0);
+    const c = &r.caches[0];
+    c.kv.reserve(past + 64);
+    var ids: [512]u32 = undefined;
+    for (&ids, 0..) |*id, k| id.* = @intCast((k * 37 + 11) % 240);
+    var id: u32 = undefined;
+    for (0..past / ids.len) |_| id = try r.say(0, &ids);
+    r.at[0] = c.kv.step;
+    for (said) |*o| {
+        id = try next(&r, 0, id);
+        o.* = id;
+    }
+    return Left.hash(&r);
+}
+
+test "hy41_tp gpu ahead: at the release's widths the kernels say the same words and leave the same caches with 1 and 2 layers begun" {
+    if (!start.hooked) return error.SkipZigTest;
+    try @import("fast/testkit.zig").needNax();
+    defer unsetLayers();
+    var said: [2][40]u32 = undefined;
+    var caches: u64 = undefined;
+    for ([_]?u32{ null, 1, 2 }) |n| {
+        errdefer std.debug.print("{?d} layers\n", .{n});
+        setLayers(n);
+        var b: Bench = undefined;
+        try b.openOn(mlx.gpuStream(), .{ .bits = 4, .released = true, .wide = true, .drafts = true }, null, null);
+        defer b.close();
+        const got = try wideSteps(&b, 3584, &said[1]);
+        if (n == null) {
+            said[0] = said[1];
+            caches = got;
+            continue;
+        }
+        try testing.expectEqualSlices(u32, &said[0], &said[1]);
+        try testing.expectEqual(caches, got);
     }
 }
 
@@ -787,7 +1068,7 @@ fn asLoaded(b: *Bench) !void {
     try open(&r, b, 1, 40);
     defer r.end();
     for (0..6) |_| try testing.expect(try r.play(.{ .who = &.{0}, .cap = 0 }));
-    const want: start.Tally = if (start.hooked) .{ .steps = 6, .begun = 6, .taken = 5 } else .{};
+    const want: start.Tally = if (start.hooked) .{ .steps = 6, .begun = 6, .taken = 5, .layers = start.most_layers } else .{};
     try testing.expectEqualDeep(want, r.m.rounds.?.records.get(r.slots[0]).?.tally);
     // Without the hook the ranks do not even ask each other.
     try testing.expectEqual(if (start.hooked) true else null, r.m.rounds.?.alike);

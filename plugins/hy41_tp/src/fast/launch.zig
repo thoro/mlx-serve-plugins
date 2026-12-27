@@ -59,6 +59,18 @@ pub fn launch(g: *Graph, k: *Kernel, args: []const Array, at: Grid, ints: []cons
     return got;
 }
 
+/// The kernel text `text` with `to` in place of `from`, which it holds once.
+pub fn edited(comptime text: []const u8, comptime from: []const u8, comptime to: []const u8) [:0]const u8 {
+    comptime {
+        @setEvalBranchQuota(1_000_000);
+        const at = std.mem.indexOf(u8, text, from) orelse @compileError("the kernel's text has no \"" ++ from ++ "\"");
+        const rest = text[at + from.len ..];
+        if (std.mem.indexOf(u8, rest, from) != null) @compileError("the kernel's text has more than one \"" ++ from ++ "\"");
+        const whole = (text[0..at] ++ to ++ rest).* ++ [_:0]u8{};
+        return &whole;
+    }
+}
+
 pub fn gpuCores() c_int {
     return @intCast(kit.mlx_device.device().gpu_cores);
 }

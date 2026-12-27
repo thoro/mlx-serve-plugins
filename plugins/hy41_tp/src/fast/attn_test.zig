@@ -59,6 +59,13 @@ const Inputs = struct {
         return x;
     }
 
+    /// An indexed layer's row before it picks groups: it reads all `count` tokens.
+    fn whole(heads: usize, count: usize) !Inputs {
+        const x = try init(heads, 1, 1, attn.budget);
+        x.rows[0] = .{ .user = 0, .first = 0, .count = @intCast(count), .cap = attn.budget };
+        return x;
+    }
+
     /// The rows of drafters' blocks: a user's KV is what each reads, up to its own row, with the block's rows as the last ones.
     fn block(heads: usize, users: usize, per_user: usize, before: usize) !Inputs {
         const x = try init(heads, users, per_user, before + per_user);
@@ -490,6 +497,11 @@ test "hy41_tp gpu attention: the KV's rows are normed and rotated" {
     }
 }
 
+/// The words of `attend` for the call `c`.
+fn wordsOf(g: *l.Graph, c: *const attn.Call) ![]const u16 {
+    return tk.words(g, (try attn.attend(g, c)) orelse return error.Declined);
+}
+
 test "hy41_tp gpu attention: a row's query is normed and multiplied in one launch with the words of the two" {
     try tk.needNax();
     var host = tk.Host.init(5);
@@ -516,11 +528,6 @@ test "hy41_tp gpu attention: a row's query is normed and multiplied in one launc
     }
 }
 
-/// The words of `attend` for the call `c`.
-fn wordsOf(g: *l.Graph, c: *const attn.Call) ![]const u16 {
-    return tk.words(g, (try attn.attend(g, c)) orelse return error.Declined);
-}
-
 test "hy41_tp gpu attention: a row alone goes over the vector units, within the rounding of the matrix unit's words" {
     try tk.needNax();
     for ([_]usize{ 16, 32 }) |heads| for ([_]usize{ 65, 512, 0 }) |count| {
@@ -544,4 +551,101 @@ test "hy41_tp gpu attention: a row alone goes over the vector units, within the 
         try t.expect(apart < 0.006);
         try t.expect(faulty > 0.03);
     };
+}
+
+test "hy41_tp gpu attention: attn_out of 8 splits has the words of the text for fewer, and other reads do not take it" {
+    try tk.needNax();
+    for ([_]usize{ 16, 32 }) |heads| for ([_]usize{ 449, 512, 448, 65, 0 }) |count| {
+        // 0: an indexed layer's row, 2,048 keys in 32 splits.
+        var x = if (count == 0) try Inputs.indexed(heads, 1, 1, 4096) else try Inputs.window(heads, 1, 1, count);
+        defer x.deinit();
+        var g = l.Graph.init(t.allocator, tk.stream());
+        defer g.deinit();
+        var kv: [1]l.Array = undefined;
+        var c = try x.call(&g, &kv);
+        c.alone = true;
+        errdefer std.debug.print("{d} heads, {d} tokens\n", .{ heads, count });
+        const short = [_]*l.Kernel{ &attn.out_vec_8_kernel, &attn.out_vec_32_kernel };
+        const own = [_]l.Kernel{ short[0].*, short[1].* };
+        const longer = longer: {
+            for (short) |k| k.* = attn.out_vec_kernel;
+            defer for (short, own) |k, o| {
+                k.* = o;
+            };
+            break :longer try wordsOf(&g, &c);
+        };
+        try t.expectEqualSlices(u16, longer, try wordsOf(&g, &c));
+        // The indexed layer's row takes the text for more splits, which the next test holds to its words.
+        const fits = count == 449 or count == 512;
+        // The faults: every value takes the first one's gate; the splits' sums are weighed by the scores of four of them.
+        for ([_][2][]const u8{ .{ "simd_shuffle(factor, ushort(j))", "simd_shuffle(factor, ushort(0))" }, .{ "const float m = pm[h * S + (lane & 7)]", "const float m = pm[h * S + (lane & 3)]" } }) |f| {
+            const held = attn.out_vec_8_kernel;
+            attn.out_vec_8_kernel = try x.host.faulty(&held, f[0], f[1]);
+            defer attn.out_vec_8_kernel = held;
+            try t.expectEqual(!fits, std.mem.eql(u16, longer, try wordsOf(&g, &c)));
+        }
+    };
+}
+
+test "hy41_tp gpu attention: attn_out of 9 to 32 splits has the words of the text for fewer, and other reads do not take it" {
+    try tk.needNax();
+    // 0: a row that picks groups, 2,045 keys in 32 splits. The others: 1, 8, 9, 13, 16, 17, 31, 32 and 32 splits, the last one full or not.
+    for ([_]usize{ 16, 32 }) |heads| for ([_]usize{ 0, 64, 512, 513, 800, 1024, 1025, 1984, 1985, 2048 }) |count| {
+        var x = if (count == 0) try Inputs.indexed(heads, 1, 1, 4096) else try Inputs.whole(heads, count);
+        defer x.deinit();
+        var g = l.Graph.init(t.allocator, tk.stream());
+        defer g.deinit();
+        var kv: [1]l.Array = undefined;
+        var c = try x.call(&g, &kv);
+        c.alone = true;
+        errdefer std.debug.print("{d} heads, {d} tokens\n", .{ heads, count });
+        const short = [_]*l.Kernel{ &attn.out_vec_8_kernel, &attn.out_vec_32_kernel };
+        const own = [_]l.Kernel{ short[0].*, short[1].* };
+        const longer = longer: {
+            for (short) |k| k.* = attn.out_vec_kernel;
+            defer for (short, own) |k, o| {
+                k.* = o;
+            };
+            break :longer try wordsOf(&g, &c);
+        };
+        try t.expectEqualSlices(u16, longer, try wordsOf(&g, &c));
+        const fits = count == 0 or count > 512;
+        // The faults: every value takes the first one's gate; the splits' sums are weighed by the scores of four of them.
+        for ([_][2][]const u8{ .{ "simd_shuffle(factor, ushort(j))", "simd_shuffle(factor, ushort(0))" }, .{ "pm[h*S+lane]", "pm[h*S+(lane & 3)]" } }) |f| {
+            const held = attn.out_vec_32_kernel;
+            attn.out_vec_32_kernel = try x.host.faulty(&held, f[0], f[1]);
+            defer attn.out_vec_32_kernel = held;
+            try t.expectEqual(!fits, std.mem.eql(u16, longer, try wordsOf(&g, &c)));
+        }
+    };
+}
+
+test "hy41_tp gpu attention: a cache row alone, by 256 threads, has the words of a row beside others, by 32" {
+    try tk.needNax();
+    var host = tk.Host.init(77);
+    defer host.deinit();
+    var g = l.Graph.init(t.allocator, tk.stream());
+    defer g.deinit();
+    for ([_]f32{ 1e-3, 0.3, 3, 100, 0 }) |spread| {
+        const x = try tk.bf16Array(&g, try host.normal(2 * attn.row_width, spread), &.{ 2, attn.row_width });
+        const norm = try g.fromSlice(f32, try host.normal(attn.latent, 1), &.{attn.latent});
+        const angles = try g.fromSlice(f32, try host.angles(2), &.{ 2, attn.rotary });
+        errdefer std.debug.print("spread {d}\n", .{spread});
+        const both = try tk.words(&g, (try attn.kvRows(&g, x, norm, angles, 1e-5)) orelse return error.Declined);
+        for (0..2) |k| {
+            const at: c_int = @intCast(k);
+            const row = try g.sliceAxis(x, 0, at, at + 1);
+            const turn = try g.sliceAxis(angles, 0, at, at + 1);
+            const beside = both[k * attn.row_width ..][0..attn.row_width];
+            try t.expectEqualSlices(u16, beside, try tk.words(&g, (try attn.kvRows(&g, row, norm, turn, 1e-5)) orelse return error.Declined));
+            // The faults, which zeros hide: the latent is not normed; the rotary part takes a cosine for a sine.
+            if (spread == 0) continue;
+            for ([_][2][]const u8{ .{ "bfloat2(scale * (v * norm))", "bfloat2(scale * v)" }, .{ "sn = rot[ROT / 2 + lane]", "sn = rot[lane]" } }) |f| {
+                const held = attn.row_one_kernel;
+                attn.row_one_kernel = try host.faulty(&held, f[0], f[1]);
+                defer attn.row_one_kernel = held;
+                try t.expect(!std.mem.eql(u16, beside, try tk.words(&g, (try attn.kvRows(&g, row, norm, turn, 1e-5)) orelse return error.Declined)));
+            }
+        }
+    }
 }

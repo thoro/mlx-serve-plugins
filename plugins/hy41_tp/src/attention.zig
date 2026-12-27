@@ -69,6 +69,8 @@ pub const Held = struct {
     kept: []A,
     /// What went into the caches of all rows.
     row: [2]A,
+    /// q_b's product of the rows, where the append waits for it or it came from `Early`.
+    q: ?A = null,
 
     pub fn deinit(h: *const Held) void {
         for (h.views) |*v| kv.release(h.c, v);
@@ -77,11 +79,27 @@ pub const Held = struct {
     }
 };
 
-/// Appends to the caches what they keep of the rows `x` `[rows, hidden]`. The result lives no longer than `c`'s graph.
-pub fn append(cfg: *const Config, m: *const Attention, c: *const Ctx, rows: *const facts.Rows, beside: *const Beside, x: A) !Held {
+/// The beginning of a layer that reads one row (`fast/five.zig`): what the four launches read, and what the first of them made.
+pub const Early = struct { call: fast.five.Call, first: fast.five.First };
+
+/// Enters a layer with q_a's and kv_a's products beside the launch that makes their input. Null where they come behind that launch: more
+/// rows than one, picks, which read the normed query and wait for `x`'s index row anyway, or weights that the kernels do not take.
+pub fn begin(cfg: *const Config, m: *const Attention, g: *Graph, rows: *const facts.Rows, x: fast.hc.Streams, site: *const fast.hc.Site, eps: fast.hc.Eps) !?Early {
+    if (rows.tokens.len != 1 or (m.index != null and indexer.picking(cfg, rows))) return null;
+    const call: fast.five.Call = .{ .x = x, .site = site, .q_a = m.q_a.codes(), .q_norm = m.q_norm, .q_b = m.q_b.codes(), .kv_a = m.kv_a.codes(), .kv_norm = m.kv_norm, .angles = if (m.index != null) rows.indexed else rows.window, .eps = eps };
+    return .{ .call = call, .first = try fast.five.steps.enter(g, &call) orelse return null };
+}
+
+/// Appends to the caches what they keep of the rows `x` `[rows, hidden]`, from `early`'s products if the layer began so. The result lives no
+/// longer than `c`'s graph.
+pub fn append(cfg: *const Config, m: *const Attention, c: *const Ctx, rows: *const facts.Rows, beside: *const Beside, x: A, early: ?*const Early) !Held {
     const g = c.g;
     const angles = if (m.index != null) rows.indexed else rows.window;
-    const own = try rowsOf(g, try m.kv_a.times(g, x), m.kv_norm, angles, cfg.rms_norm_eps);
+    var own = if (early) |e| try fast.five.steps.cacheRow(g, &e.call, &e.first) else try rowsOf(g, try m.kv_a.times(g, x), m.kv_norm, angles, cfg.rms_norm_eps);
+    const q = if (early) |e| try fast.five.steps.query(g, &e.call, &e.first) else if (rows.tokens.len == 1) try query(cfg, m, g, rows, x) else null;
+    // The query's product before the append, which then runs beside `absorb`: a barrier less. MLX encodes a launch as late as its readers allow,
+    // and gave kv_a, or of the five rows' products q_a's, a level of its own.
+    if (q) |first| own = try facts.after(g, own, &.{first});
     const extra = if (cfg.guest(c.layer)) |i| try g.concat(&.{ beside.ids, beside.index[i] }, 1) else if (m.index != null) beside.index[c.layer] else beside.ids;
 
     const views = try g.a.alloc(kit.abi.plugin.KvView, rows.users);
@@ -97,7 +115,19 @@ pub fn append(cfg: *const Config, m: *const Attention, c: *const Ctx, rows: *con
         kept[u] = .{ .ctx = v.k.ctx };
         kept[rows.users + u] = .{ .ctx = v.v.ctx };
     }
-    return .{ .c = c, .views = views, .kept = kept, .row = .{ own, extra } };
+    return .{ .c = c, .views = views, .kept = kept, .row = .{ own, extra }, .q = q };
+}
+
+/// q_b's product of the rows `x`. Null for an indexed layer with more rows than one, or whose picks read the normed query too.
+fn query(cfg: *const Config, m: *const Attention, g: *Graph, rows: *const facts.Rows, x: A) !?A {
+    if (m.index != null and (rows.tokens.len != 1 or indexer.picking(cfg, rows))) return null;
+    const low = try m.q_a.times(g, x);
+    if (shape(x)[0] == 1 and m.q_b.bits == 8) if (try fast.attn.normedProduct(g, low, m.q_norm, m.q_b.codes(), cfg.rms_norm_eps)) |q| return q;
+    return try m.q_b.times(g, try normed(cfg, m, g, low, x));
+}
+
+fn normed(cfg: *const Config, m: *const Attention, g: *Graph, low: A, x: A) !A {
+    return g.astype(try g.rmsNorm(low, m.q_norm, cfg.rms_norm_eps), dtype(x));
 }
 
 /// Writes one user's rows behind the `at` that `cache` holds of layer `c.layer`. The caller releases the view.
@@ -116,10 +146,9 @@ pub fn attention(cfg: *const Config, m: *const Attention, g: *Graph, rows: *cons
     const keys = held.kept[0..rows.users];
     const beside = held.kept[rows.users..];
     const window = cfg.sliding_window;
-    const low = try m.q_a.times(g, x);
-    // An indexed layer's picks read the normed query too.
-    const at_once = if (m.index == null and shape(x)[0] == 1 and m.q_b.bits == 8) try fast.attn.normedProduct(g, low, m.q_norm, m.q_b.codes(), cfg.rms_norm_eps) else null;
-    const q_low = if (at_once == null) try g.astype(try g.rmsNorm(low, m.q_norm, cfg.rms_norm_eps), dtype(x)) else low;
+    const ready = held.q orelse try query(cfg, m, g, rows, x);
+    const q_low = if (ready == null) try normed(cfg, m, g, try m.q_a.times(g, x), x) else x;
+    // Without picks nothing reads the query here.
     const picks = if (m.index) |*i| try indexer.picks(cfg, i, g, rows, beside, x, q_low) else null;
     picked.* = picks;
     const reads = try g.a.alloc(fast.attn.Row, rows.tokens.len);
@@ -131,7 +160,7 @@ pub fn attention(cfg: *const Config, m: *const Attention, g: *Graph, rows: *cons
             r.* = .{ .user = t.user, .first = end -| window, .count = @min(end, window), .cap = cap };
         }
     }
-    const q = at_once orelse try m.q_b.times(g, q_low);
+    const q = ready orelse try m.q_b.times(g, q_low);
     const gate = try m.gate.times(g, x);
     const out = try g.a.alloc(A, rows.parts());
     defer g.a.free(out);
@@ -185,6 +214,7 @@ pub fn attend(cfg: *const Config, g: *Graph, c: *const fast.attn.Call, bits: c_i
     const out = try g.a.alloc(A, c.kv.len);
     defer g.a.free(out);
     var from: usize = 0;
+    var gate = c.gate;
     for (c.kv, out, 0..) |held, *o, u| {
         var to = from;
         while (to < c.rows.len and c.rows[to].user == u) to += 1;
@@ -197,10 +227,11 @@ pub fn attend(cfg: *const Config, g: *Graph, c: *const fast.attn.Call, bits: c_i
         const row = try g.concat(&.{ try to_keys.back(g, try g.sliceAxis(q, 2, 0, nope)), turned }, 2);
         const reads = try mask(g, c.rows[from..to], if (c.picks) |p| try g.sliceAxis(p, 0, cut[0], cut[1]) else null, shape(cached)[0]);
         const summed = try read(g, row, cached, reads, sinks, @intCast(cfg.kv_lora_rank));
+        if (c.alone) gate = try fast.attn.gateBehind(g, gate, summed);
         o.* = try g.reshape(try g.transpose(try to_values.each(g, summed), &.{ 1, 0, 2 }), &.{ n, heads * wide });
         from = to;
     }
-    return g.astype(try g.mul(try g.concat(out, 0), try g.sigmoid(c.gate)), dtype(c.q));
+    return g.astype(try g.mul(try g.concat(out, 0), try g.sigmoid(gate)), dtype(c.q));
 }
 
 /// `[rows, tokens]`, true where a row reads a token of its user's cache: its run, and the groups it picked.

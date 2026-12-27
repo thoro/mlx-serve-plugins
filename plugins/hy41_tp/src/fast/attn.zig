@@ -5,6 +5,7 @@
 const std = @import("std");
 const kit = @import("mlx_serve");
 const l = @import("launch.zig");
+const after = @import("../rows.zig").after;
 
 const Array = l.Array;
 const Graph = l.Graph;
@@ -52,8 +53,9 @@ pub const Call = struct {
     sinks: Array,
     /// linear_gate's product BF16 `[R, H * 256]`.
     gate: Array,
-    /// Whether the step reads this one row and no other: `absorb` and `attn_out` then run on the vector units. The matrix unit works out 16 rows
-    /// however many there are. The two round otherwise, so a row beside others keeps the matrix unit's words.
+    /// Whether the step reads this one row and no other: `absorb` and `attn_out` then run on the vector units, where `vectorParts` serves the
+    /// call, and the gate's product beside the reads (`gateBehind`). The matrix unit works out 16 rows however many there are. The two round
+    /// otherwise, so a row beside others keeps the matrix unit's words.
     alone: bool = false,
 };
 
@@ -121,14 +123,32 @@ pub var absorb_vec_kernel: l.Kernel = .{
     .body = @embedFile("kernels/absorb_vec.metal"),
 };
 
-var out_vec_kernel: l.Kernel = .{
+const out_inputs = [_][*:0]const u8{ "pacc", "pm", "pl", "sink", "w", "s", "b", "gate" };
+pub var out_vec_kernel: l.Kernel = .{
     .name = "hy41tp_out_vec",
-    .inputs = &.{ "pacc", "pm", "pl", "sink", "w", "s", "b", "gate" },
+    .inputs = &out_inputs,
     .outputs = &.{"out"},
     .body = @embedFile("kernels/out_vec.metal"),
 };
 
-/// The threadgroups a head's columns are cut into by the kernels on the vector units: 128 in all. Null for a call that is not theirs.
+/// The splits `out_vec_8` takes.
+const short_splits = 8;
+pub var out_vec_8_kernel: l.Kernel = .{
+    .name = "hy41tp_out_vec_8",
+    .inputs = &out_inputs,
+    .outputs = &.{"out"},
+    .body = @embedFile("kernels/out_vec_8.metal"),
+};
+
+/// More splits than `short_splits`, up to `max_splits`.
+pub var out_vec_32_kernel: l.Kernel = .{
+    .name = "hy41tp_out_vec_32",
+    .inputs = &out_inputs,
+    .outputs = &.{"out"},
+    .body = @embedFile("kernels/out_vec_32.metal"),
+};
+
+/// The threadgroups a head's columns are cut into by the kernels on the vector units: 128 in all. Null where they do not serve the call.
 fn vectorParts(c: *const Call, r: c_int, h: c_int) ?c_int {
     return if (c.alone and r == 1 and c.own == null and (h == 16 or h == 32)) @divExact(128, h) else null;
 }
@@ -261,7 +281,7 @@ fn blocks(g: *Graph, c: *const Call, q: Array, r: c_int, h: c_int) anyerror![3]A
 
 var out_kernel: l.Kernel = .{
     .name = "hy41tp_attn_out",
-    .inputs = &.{ "pacc", "pm", "pl", "sink", "w", "s", "b", "gate" },
+    .inputs = &out_inputs,
     .outputs = &.{"out"},
     .body = @embedFile("kernels/attn_out.metal"),
     .header = nax_header,
@@ -272,14 +292,29 @@ pub fn attend(g: *Graph, c: *const Call) !?Array {
     return attendBy(g, c, if (c.own != null) &blocks else &partials);
 }
 
+/// The gate's product, encoded behind `read`, which does not wait for it: MLX walks the graph from its end, so of the two that this ties, the
+/// first is encoded last.
+pub fn gateBehind(g: *Graph, gate: Array, read: Array) !Array {
+    return after(g, gate, &.{read});
+}
+
 /// `attend` with the reads made by `read`, which must serve the call.
 pub fn attendBy(g: *Graph, c: *const Call, read: *const Read) !?Array {
     if (refusal(g.s, c) != null) return null;
     const r: c_int = @intCast(c.rows.len);
     const h = kit.mlx_ops.shape(c.sinks)[0];
     const p = try read(g, c, try absorb(g, c, r, h), r, h);
-    const args = [_]Array{ p[0], p[1], p[2], c.sinks, c.kv_b.w, c.kv_b.scales, c.kv_b.biases, c.gate };
+    const args = [_]Array{ p[0], p[1], p[2], c.sinks, c.kv_b.w, c.kv_b.scales, c.kv_b.biases, if (c.alone) try gateBehind(g, c.gate, p[0]) else c.gate };
     if (vectorParts(c, r, h)) |parts| {
+        const splits = kit.mlx_ops.shape(p[1])[2];
+        if (splits == short_splits) {
+            const y = try l.launch(g, &out_vec_8_kernel, &args, .{ .grid = .{ 8 * 256, h, 1 }, .group = 256 }, &.{ .{ "PC", 8 }, .{ "ROWS", 1 }, .{ "MAX_SPLITS", short_splits } }, 1, .{.{ &.{ r, h * value }, .bfloat16 }});
+            return y[0];
+        }
+        if (splits > short_splits) {
+            const y = try l.launch(g, &out_vec_32_kernel, &args, .{ .grid = .{ 8 * 256, h, 1 }, .group = 256 }, &.{ .{ "PC", 8 }, .{ "ROWS", 1 }, .{ "MAX_SPLITS", max_splits }, .{ "FULL", @intFromBool(splits == max_splits) } }, 1, .{.{ &.{ r, h * value }, .bfloat16 }});
+            return y[0];
+        }
         const y = try l.launch(g, &out_vec_kernel, &args, .{ .grid = .{ parts * 256, h, 1 }, .group = 256 }, &.{ .{ "PC", parts }, .{ "ROWS", 1 }, .{ "MAX_SPLITS", max_splits } }, 1, .{.{ &.{ r, h * value }, .bfloat16 }});
         return y[0];
     }
@@ -297,26 +332,41 @@ pub var norm_kernel: l.Kernel = .{
     .body = @embedFile("kernels/q_norm_b.metal"),
 };
 
-/// q_b's product of one row's normed latent query, both in one launch: `x` BF16 `[1, K]` as `q_a` gives it, `norm` BF16 `[K]`, `q_b` `[N, K]` at
-/// 8 bits. The words of MLX's norm and product. Null where it does not serve the call.
-pub fn normedProduct(g: *Graph, x: Array, norm: Array, q_b: l.Packed, eps: f32) !?Array {
-    const sh = kit.mlx_ops.shape(x);
-    if (sh.len != 2 or sh[0] != 1 or kit.mlx_ops.shape(q_b.w).len != 2) return null;
-    const k = sh[1];
+/// The inputs of a `q_b` that `normedProduct`'s text takes with `norm`.
+pub fn normedWidth(norm: Array, q_b: l.Packed) ?c_int {
+    const sh = kit.mlx_ops.shape(norm);
+    if (sh.len != 1 or kit.mlx_ops.shape(q_b.w).len != 2) return null;
+    const k = sh[0];
     const n = kit.mlx_ops.shape(q_b.w)[0];
     // MLX norms a longer row with other threadgroups, and multiplies other shapes by another kernel.
     if (k > 4096 or @rem(k, 512) != 0 or @rem(n, 8) != 0) return null;
-    if (!l.is(x, .bfloat16, sh) or !l.is(norm, .bfloat16, sh[1..]) or !q_b.has(&.{n}, k, 8) or !l.ready(g.s)) return null;
+    return if (l.is(norm, .bfloat16, sh) and q_b.has(&.{n}, k, 8)) k else null;
+}
+
+/// q_b's product of one row's normed latent query, both in one launch: `x` BF16 `[1, K]` as `q_a` gives it, `norm` BF16 `[K]`, `q_b` `[N, K]` at
+/// 8 bits. The words of MLX's norm and product. Null where it does not serve the call.
+pub fn normedProduct(g: *Graph, x: Array, norm: Array, q_b: l.Packed, eps: f32) !?Array {
+    const k = normedWidth(norm, q_b) orelse return null;
+    const n = kit.mlx_ops.shape(q_b.w)[0];
+    if (!l.is(x, .bfloat16, &.{ 1, k }) or !l.ready(g.s)) return null;
     const args = [_]Array{ x, norm, q_b.w, q_b.scales, q_b.biases, try g.fromSlice(f32, &.{eps}, &.{1}) };
     const out = try l.launch(g, &norm_kernel, &args, .{ .grid = .{ n * 8, 1, 1 }, .group = 64 }, &.{.{ "K", k }}, 1, .{.{ &.{ 1, n }, .bfloat16 }});
     return out[0];
 }
 
+const row_inputs = [_][*:0]const u8{ "x", "w", "rot", "eps" };
 var row_kernel: l.Kernel = .{
     .name = "hy41tp_kv_row",
-    .inputs = &.{ "x", "w", "rot", "eps" },
+    .inputs = &row_inputs,
     .outputs = &.{"out"},
     .body = @embedFile("kernels/kv_row.metal"),
+};
+
+pub var row_one_kernel: l.Kernel = .{
+    .name = "hy41tp_kv_row_one",
+    .inputs = &row_inputs,
+    .outputs = &.{"out"},
+    .body = @embedFile("kernels/kv_row_one.metal"),
 };
 
 pub fn kvRowsRefusal(s: kit.mlx_ops.Stream, x: Array, norm: Array, angles: Array) ?Refusal {
@@ -330,6 +380,8 @@ pub fn kvRowsRefusal(s: kit.mlx_ops.Stream, x: Array, norm: Array, angles: Array
 pub fn kvRows(g: *Graph, x: Array, norm: Array, angles: Array, eps: f32) !?Array {
     if (kvRowsRefusal(g.s, x, norm, angles) != null) return null;
     const sh = kit.mlx_ops.shape(x);
-    const out = try l.launch(g, &row_kernel, &.{ x, norm, angles, try g.fromSlice(f32, &.{eps}, &.{1}) }, .{ .grid = .{ sh[0] * 32, 1, 1 }, .group = 32 }, &.{}, 1, .{.{ sh, .bfloat16 }});
+    const alone = sh[0] == 1;
+    const at: l.Grid = if (alone) .{ .grid = .{ 256, 1, 1 }, .group = 256 } else .{ .grid = .{ sh[0] * 32, 1, 1 }, .group = 32 };
+    const out = try l.launch(g, if (alone) &row_one_kernel else &row_kernel, &.{ x, norm, angles, try g.fromSlice(f32, &.{eps}, &.{1}) }, at, &.{}, 1, .{.{ sh, .bfloat16 }});
     return out[0];
 }
