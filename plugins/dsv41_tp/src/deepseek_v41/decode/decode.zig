@@ -14,6 +14,7 @@ pub const moe_fp4 = @import("moe_fp4.zig");
 pub const moe_nax = @import("moe_nax.zig");
 pub const wide_proj = @import("wide_proj.zig");
 pub const int8_head = @import("int8_head.zig");
+pub const ends = @import("ends.zig");
 
 /// Maximum rows in a solo decode launch or a group projection tile.
 pub const max_rows = 6;

@@ -6,6 +6,7 @@ const kit = @import("mlx_serve");
 const mlx = kit.mlx;
 const device = kit.mlx_device;
 const dsv41 = @import("deepseek_v41/deepseek_v41.zig");
+const dspark = @import("deepseek_v41/dspark.zig");
 const dkern = @import("deepseek_v41/decode/decode.zig");
 const parts = @import("deepseek_v41/engram_parts.zig");
 const Rig = @import("batch_test.zig").Rig;
@@ -322,6 +323,73 @@ pub fn output(comptime P: type, comptime pack: anytype) !void {
         l.w = try flipped(&sc, l.w);
         try testing.expect(try furthest(&sc, want, (try dsv41.ownProduct(&sc, &l, x)).?) > 0.01);
     }
+}
+
+/// Each launch at a lone step's end at the release's widths, against the chain that other steps take. Planted: other inputs, and in each
+/// text a fault: a simdgroup's sum left out, the last of equal scores, two streams exchanged, the last of equal ranks.
+pub fn ends(comptime P: type, comptime pack: anytype) !void {
+    var b: Bench(P) = undefined;
+    try b.open(pack);
+    defer b.close();
+    const m = &b.m;
+    const d = 5120;
+    m.cfg.hidden_size = d;
+    const e = dkern.ends;
+    const k = m.dec.ends;
+    const wrong: e.Kernels = .{
+        .last = try dsv41.buildKernel("dsv41tp_dec_last_fault", &dkern.in_proj.STAGE_INS, &dkern.in_proj.STAGE_OUTS, comptime dsv41.patched(e.LAST_SOURCE, "lane < uint(NSG)", "lane + 1 < uint(NSG)"), dkern.in_proj.HEADER),
+        .best = try dsv41.buildKernel("dsv41tp_dec_best_fault", &e.BEST_INS, &.{"best"}, comptime dsv41.patched(e.BEST_SOURCE, "if (v > top)", "if (v >= top)"), ""),
+        .token = try dsv41.buildKernel("dsv41tp_dec_token_fault", &e.TOKEN_INS, &.{"id"}, comptime dsv41.patched(e.TOKEN_SOURCE, "] > bests", "] >= bests"), ""),
+        .main = try dsv41.buildKernel("dsv41tp_dec_main_fault", &e.MAIN_INS, &.{"mains"}, comptime dsv41.patched(e.MAIN_SOURCE, "k == 1 ? x1 : x2", "k == 1 ? x2 : x1"), ""),
+    };
+    defer wrong.deinit();
+    var ties_seen = false;
+    var ranks_seen = false;
+    for (0..rounds) |i| {
+        var sc = b.scope();
+        defer sc.deinit();
+        m.norm = try b.bf(&sc, &.{d});
+        var xs: [e.targets]A = undefined;
+        for (&xs) |*x| x.* = try b.bf(&sc, &.{ 1, 4, d });
+        const pre = try b.f32s(&sc, &.{ 1, 4 });
+
+        const h = [_]A{try sc.rms(try dsv41.hcCollapse(&sc, xs[0], pre), m.norm, m.cfg.rms_norm_eps)};
+        try expectSame(&h, &.{(try e.last(&sc, m, k.last, xs[0], pre)).?});
+        try expectOther(&h, &.{(try e.last(&sc, m, k.last, xs[1], pre)).?});
+        try expectOther(&h, &.{(try e.last(&sc, m, wrong.last, xs[0], pre)).?});
+
+        var rows: [e.targets]A = undefined;
+        for (&rows, xs) |*r, x| r.* = try dspark.mainRow(&sc, m, x);
+        const main = [_]A{try sc.concat(&rows, -1)};
+        try expectSame(&main, &.{try e.mainRows(&sc, m, k.main, &xs)});
+        try expectOther(&main, &.{try e.mainRows(&sc, m, k.main, &.{ xs[1], xs[0], xs[2] })});
+        try expectOther(&main, &.{try e.mainRows(&sc, m, wrong.main, &xs)});
+
+        // 16 bits of a score leave ties in plenty; the third round has one highest score in many columns.
+        const n = 64640;
+        var logits = try b.words(&sc, &.{ 1, n }, .bfloat16, if (i == 2) 0x000F000F else 0x83FF83FF, 0x3C003C00);
+        const blocked = try gpa.alloc(bool, 2 * n);
+        defer gpa.free(blocked);
+        for (blocked) |*x| x.* = b.rnd.random().boolean();
+        const mask = try sc.keep(mlx.mlx_array_new_data(blocked.ptr, &[_]c_int{2 * n}, 1, .bool_));
+        for ([_]usize{ 0, 1 }) |r| for ([_]A{ .{ .ctx = null }, mask }) |lo| {
+            const part: dsv41.HeadPart = .{ .lin = undefined, .lo = r * n, .hi = (r + 1) * n, .rows = n, .size = 2 };
+            const best = [_]A{try dspark.localBest(&sc, &part, logits, lo)};
+            try expectSame(&best, &.{(try e.best(&sc, k.best, &part, logits, lo)).?});
+            if (try differs(&best, &.{(try e.best(&sc, wrong.best, &part, logits, lo)).?}) != null) ties_seen = true;
+            const other = try b.bf(&sc, &.{ 1, n });
+            try expectOther(&best, &.{(try e.best(&sc, k.best, &part, other, lo)).?});
+            logits = try b.words(&sc, &.{ 1, n }, .bfloat16, if (i == 2) 0x000F000F else 0x83FF83FF, 0x3C003C00);
+        };
+        const part: dsv41.HeadPart = .{ .lin = undefined, .lo = 0, .hi = n, .rows = n, .size = 2 };
+        for ([_][4]f32{ .{ 3, 17, 5, 64639 }, .{ 5, 17, 5, 4 }, .{ 6, 9, -5, 4 }, .{ -std.math.inf(f32), 0, -std.math.inf(f32), 0 } }) |v| {
+            const all = try sc.keep(mlx.mlx_array_new_data(&v, &[_]c_int{ 2, 2 }, 2, .float32));
+            const id = [_]A{try dspark.rankBest(&sc, &part, all)};
+            try expectSame(&id, &.{(try e.token(&sc, k.token, &part, all)).?});
+            if (try differs(&id, &.{(try e.token(&sc, wrong.token, &part, all)).?}) != null) ranks_seen = true;
+        }
+    }
+    try testing.expect(ties_seen and ranks_seen);
 }
 
 /// The largest difference of two rows over the first one's mean size.

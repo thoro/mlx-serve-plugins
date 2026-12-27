@@ -15,13 +15,13 @@ const v41 = @import("../deepseek_v41.zig");
 const A = mlx.mlx_array;
 
 const MAIN_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_in_proj.metal");
-const STAGE_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_in_proj_stage.metal");
+pub const STAGE_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_in_proj_stage.metal");
 /// bf16 pairs from a word, and the mxfp8 e4m3 pair decode.
-const HEADER = mxfp8_qmv.HEADER ++ kernelSource("plugins/deepseek_v41/kernels/dec_in_proj_header.metal");
+pub const HEADER = mxfp8_qmv.HEADER ++ kernelSource("plugins/deepseek_v41/kernels/dec_in_proj_header.metal");
 const MAIN_INS = [_][*:0]const u8{ "x", "cpre", "attn_w", "eps", "hin", "fn_w", "scale", "base", "wq", "wsc", "wp", "cw" };
 const MAIN_OUTS = [_][*:0]const u8{ "h", "qa", "kv", "iw", "comp", "z" };
-const STAGE_INS = [_][*:0]const u8{ "x", "cpre", "w", "eps" };
-const STAGE_OUTS = [_][*:0]const u8{"h"};
+pub const STAGE_INS = [_][*:0]const u8{ "x", "cpre", "w", "eps" };
+pub const STAGE_OUTS = [_][*:0]const u8{"h"};
 
 /// The first Apple GPU family (M3) that runs its 640-thread groups at every row count: M1 and M2 cap a pipeline's
 /// threads by its registers, and R = 6 with bf16 rows compiles for fewer.

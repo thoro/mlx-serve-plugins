@@ -545,7 +545,7 @@ pub const Dsv41Model = struct {
     comp_mem16: bool = false,
     comp_ultra: bool = false,
     /// Tensor parallel: this rank's rows of the LM head (`vocabRange`). Every rank projects
-    /// its part of each step's logits and the parts are gathered (`headLogits`); rank 0 still holds the whole head.
+    /// its part of each step's logits and the parts are gathered (`headJoin`); rank 0 still holds the whole head.
     head_part: HeadPart,
     /// `moeFused`'s unit expand at rows 1..`moe_nax.draft_rows` (`.pre` the zero stream): views of one, made once at load.
     tp_units: [dkern.moe_nax.draft_rows]Split = undefined,
@@ -645,6 +645,7 @@ pub const Dec = struct {
     moe_fp4: dkern.moe_fp4.Kernels,
     /// `FFN_PRE_SOURCE`.
     ffn_pre: mlx.mlx_fast_metal_kernel,
+    ends: dkern.ends.Kernels,
     /// `FFN_PRE_LONE_SOURCE`.
     ffn_pre_lone: mlx.mlx_fast_metal_kernel,
     /// `ROUTE_ONE_BARRIER_SOURCE`.
@@ -662,6 +663,7 @@ pub const Dec = struct {
             .wo_a_tiles = try dkern.wo_a.buildTiles(),
             .moe_fp4 = try dkern.moe_fp4.build(cfg.dsv4_swiglu_limit),
             .ffn_pre = try buildKernel("dsv41tp_dec_ffn_pre", &FFN_PRE_INS, &FFN_PRE_OUTS, FFN_PRE_SOURCE, ""),
+            .ends = try .build(),
             .ffn_pre_lone = try buildKernel("dsv41tp_dec_ffn_pre_lone", &FFN_PRE_INS, &FFN_PRE_OUTS, FFN_PRE_LONE_SOURCE, ""),
             .route_one_barrier = try buildKernel("dsv41tp_route_one_barrier", &.{ "logits", "bias", "scal" }, &.{ "idx", "wts" }, ROUTE_ONE_BARRIER_SOURCE, ""),
         };
@@ -674,6 +676,7 @@ pub const Dec = struct {
         d.moe_fp4.deinit();
         d.wo_a.deinit();
         d.wo_a_tiles.deinit();
+        d.ends.deinit();
         for ([_]mlx.mlx_fast_metal_kernel{ d.wq_b, d.attn, d.attn_fresh, d.ffn_pre, d.ffn_pre_lone, d.route_one_barrier }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
     }
 };
@@ -722,12 +725,6 @@ pub fn ownRows(m: *Dsv41Model, x: A, lo: usize, hi: usize) !A {
     const o = try m.own(try array_util.materializedOwnedCopy(m.s, v));
     try mlx.check(mlx.mlx_array_eval(o));
     return o;
-}
-
-/// The logits `[L, vocab]` f32 of the collapsed rows `h`: the head over the final norm, or under a vocabulary split this
-/// rank's part gathered with every other rank's.
-fn headLogits(sc: *Scope, m: *const Dsv41Model, h: A) !A {
-    return headJoin(sc, m, try headOf(sc, m, h));
 }
 
 /// Every rank's head rows `part` (`headOf`) gathered into the logits `[L, vocab]` f32.
@@ -5979,6 +5976,7 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const 
     }
     @memset(main, none);
     if (tail == null) sp.main = main;
+    sp.streams = sp.lone and dkern.ends.servesMain(m, targets);
     const first: usize = if (begun) |b| b.layers else 0;
     // The begun layers had the first table's row.
     if (late != null) flight.sent[0] = true;
@@ -6015,23 +6013,30 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const 
     if (main.len > 0) {
         const rows = try gpa.alloc(A, sp.xs.len);
         defer gpa.free(rows);
-        for (rows, 0..) |*x, k| x.* = try sc.concat(main[k * targets ..][0..targets], -1);
+        for (rows, 0..) |*x, k| {
+            const of = main[k * targets ..][0..targets];
+            x.* = if (sp.streams) try dkern.ends.mainRows(&sc, m, m.dec.ends.main, of) else try sc.concat(of, -1);
+        }
         const all = try sc.concat(rows, 0);
         if (later) try st.keepLate(all, 0, c.sliding_window) else try dspark.commitMain(&sc, m, st, all, sp.p0);
     }
     // The final collapse uses the last layer's FFN mix.
     var h: A = undefined;
+    var normed: ?A = null;
+    sc.lone = sp.lone;
     if (want == .last) {
         const k = sp.xs.len - 1;
         const rows = dim(sp.xs[k], 0);
-        h = try hcCollapse(&sc, try sc.slice(sp.xs[k], 0, rows - 1, rows), try sc.slice(sp.pres[k], 0, rows - 1, rows));
+        if (sc.lone) normed = try dkern.ends.last(&sc, m, m.dec.ends.last, sp.xs[k], sp.pres[k]);
+        if (normed == null) h = try hcCollapse(&sc, try sc.slice(sp.xs[k], 0, rows - 1, rows), try sc.slice(sp.pres[k], 0, rows - 1, rows));
     } else {
         var parts: std.ArrayList(A) = .empty;
         defer parts.deinit(gpa);
         for (sp.xs, sp.pres) |x, pre| try parts.append(gpa, try hcCollapse(&sc, x, pre));
         h = try sc.concat(parts.items, 0);
     }
-    const logits = if (solo) |o| try dspark.greedyHead(&sc, m, try headOf(&sc, m, h), o.mask) else try headLogits(&sc, m, h);
+    const part = if (normed) |xn| try vocabPart(&sc, &m.head_part, xn) else try headOf(&sc, m, h);
+    const logits = if (solo) |o| try dspark.greedyHead(&sc, m, part, o.mask) else try headJoin(&sc, m, part);
     var ev: std.ArrayList(A) = .empty;
     defer ev.deinit(gpa);
     try ev.append(gpa, logits);
@@ -6902,6 +6907,8 @@ pub const Spans = struct {
     replay: ?*ReplayIn = null,
     /// The drafter's main row of each span at each target layer, `[span * targets + target]`; empty: none is taken.
     main: []A = &.{},
+    /// `main` holds the streams themselves, for one launch at the step's end (`dkern.ends.mainRows`).
+    streams: bool = false,
     /// Whether each row is a picture's, `[L]` bool; none: the rows hold none.
     img: A = none,
     /// One text row of one state, whose layers `blockFused` takes.
@@ -7100,7 +7107,7 @@ pub fn spanIn(sc: *Scope, m: *Dsv41Model, sp: *const Spans, li: usize, k: usize)
         const er = try sc.reshape(try prefetchedEngram(sc, sp, e, ek, k), &.{ ci(hi - lo), -1 });
         x = try keepPictures(sc, try sp.imgOf(sc, lo, hi), x, try engramApply(sc, m, e, x, er));
     }
-    if (sp.main.len > 0) if (m.dspark.?.target(li)) |t| hold(&sp.main[k * m.dspark.?.targets.len + t], try dspark.mainRow(sc, m, x));
+    if (sp.main.len > 0) if (m.dspark.?.target(li)) |t| hold(&sp.main[k * m.dspark.?.targets.len + t], if (sp.streams) x else try dspark.mainRow(sc, m, x));
     return x;
 }
 

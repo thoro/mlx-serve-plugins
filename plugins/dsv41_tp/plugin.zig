@@ -1419,6 +1419,9 @@ test "dsv41_tp ahead: layers begun and let go leave the state as it was, taken t
 // A pack without a drafter runs no round, so it begins nothing.
 test "dsv41_tp ahead: a pair's steps with 2 and 4 layers begun give the tokens and state of layer 0 alone" {
     try ahead_test.steps(Driven, fixture.v41DsparkFiles, 4, ahead_test.few, &.{ 2, 4 });
+}
+
+test "dsv41_tp ahead: a pair's steps with 2 and 4 layers begun give the tokens and state of layer 0 alone: with Engram tables" {
     try ahead_test.steps(Driven, fixture.v41EngramDsparkFiles, 3, ahead_test.few, &.{ 2, 4 });
 }
 
@@ -1427,8 +1430,11 @@ test "dsv41_tp ahead: a pair whose begun layers are thrown away at a wrong token
 }
 
 // The release packs' drafter reads layer 3, so no more than 3 are begun.
-test "dsv41_tp ahead: the same on the release kernels, with the Engram halves, late windows and sparse hand-overs" {
+test "dsv41_tp ahead: the same on the release kernels, with the Engram halves, late windows and sparse hand-overs: with Engram tables" {
     try ahead_test.steps(Driven, fixture.v41ReleaseEngramFiles, 3, ahead_test.few, &.{4});
+}
+
+test "dsv41_tp ahead: the same on the release kernels, with the Engram halves, late windows and sparse hand-overs: with a drafter" {
     try ahead_test.steps(Driven, fixture.v41ReleaseDsparkFiles, 3, ahead_test.few, &.{ 2, 4 });
 }
 
@@ -1626,6 +1632,10 @@ test "dsv41_tp lone row: the router that reads eight neighbours at once gives th
 
 test "dsv41_tp lone row: the first launch without its mixes and the mixes beside give the words of the launch that more rows take" {
     try lone_test.mixes(Driven, fixture.v41ReleaseFiles);
+}
+
+test "dsv41_tp lone row: a step's last launches give the words of the chains that other steps take" {
+    try lone_test.ends(Driven, fixture.v41ReleaseFiles);
 }
 
 test "dsv41_tp lone row: wo_b on the kit's kernel stays within its rounding" {

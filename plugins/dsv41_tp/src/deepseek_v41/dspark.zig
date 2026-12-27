@@ -12,6 +12,7 @@ const kit = @import("mlx_serve");
 const mlx = kit.mlx;
 const log = kit.log;
 const dsv41 = @import("deepseek_v41.zig");
+const ends = @import("decode/ends.zig");
 const round = @import("round.zig");
 const batch = @import("batch.zig");
 const Partials = @import("decode/attn.zig").Partials;
@@ -578,7 +579,13 @@ pub fn greedyHead(sc: *Scope, m: *const Model, logits: A, mask: A) !A {
         const kept = if (mask.ctx == null) all else try sc.where(mask, try sc.f(-std.math.inf(f32)), all);
         return sc.astype(try argmax(sc, kept), .int32);
     }
-    return joinBest(sc, m, try localBest(sc, part, logits, mask));
+    if (!sc.lone) return joinBest(sc, m, try localBest(sc, part, logits, mask));
+    // Either form of a rank's best has the same words, and the ranks gather once either way.
+    const k = m.dec.ends;
+    const best = try ends.best(sc, k.best, part, logits, mask) orelse return joinBest(sc, m, try localBest(sc, part, logits, mask));
+    const gather = dsv41.clusterHooks().tp_gather orelse return error.DsvTpNotJoined;
+    const all = try sc.keep(try gather(best));
+    return try ends.token(sc, k.token, part, all) orelse rankBest(sc, part, all);
 }
 
 /// The ranks' own winners, `[rows, 2]` of score and local column, as the vocabulary's ids.
