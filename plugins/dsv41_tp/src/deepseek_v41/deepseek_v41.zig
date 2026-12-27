@@ -80,6 +80,9 @@ pub const Scope = struct {
     a: std.mem.Allocator,
     s: S,
     items: std.ArrayList(A) = .empty,
+    /// In the step of a row alone (`blockFused`), which has launches of its own. A wider step that launches single rows
+    /// keeps the kernels of the step.
+    lone: bool = false,
 
     pub fn init(a: std.mem.Allocator, s: S) Scope {
         return .{ .a = a, .s = s };
@@ -392,6 +395,7 @@ pub const Layer = struct {
     comp: ?Comp,
     idx: ?Idx,
     gate_w: A, // [E, dim], read in f32 by `GATE_SOURCE`
+    gate_pairs: A = none, // gate_w re-ordered for one row (`packGate`); none where `gatePairs` says no
     gate_bias: A, // f32 [1, E]
     gate_bias_vl: A = none, // f32 [1, E]: the bias a picture's rows pick experts by; none where images are off
     top_k: usize,
@@ -604,6 +608,8 @@ pub const Dec = struct {
     moe_fp4: dkern.moe_fp4.Kernels,
     /// `FFN_PRE_SOURCE`.
     ffn_pre: mlx.mlx_fast_metal_kernel,
+    /// `FFN_PRE_PAIRS_SOURCE`.
+    ffn_pre_pairs: mlx.mlx_fast_metal_kernel,
     /// `ROUTE_ONE_BARRIER_SOURCE`.
     route_one_barrier: mlx.mlx_fast_metal_kernel,
 
@@ -618,6 +624,7 @@ pub const Dec = struct {
             .wo_a = try dkern.wo_a.build(),
             .moe_fp4 = try dkern.moe_fp4.build(cfg.dsv4_swiglu_limit),
             .ffn_pre = try buildKernel("dsv41tp_dec_ffn_pre", &FFN_PRE_INS, &FFN_PRE_OUTS, FFN_PRE_SOURCE, ""),
+            .ffn_pre_pairs = try buildKernel("dsv41tp_dec_ffn_pre_pairs", &FFN_PRE_INS, &FFN_PRE_OUTS, FFN_PRE_PAIRS_SOURCE, ""),
             .route_one_barrier = try buildKernel("dsv41tp_route_one_barrier", &.{ "logits", "bias", "scal" }, &.{ "idx", "wts" }, ROUTE_ONE_BARRIER_SOURCE, ""),
         };
     }
@@ -628,7 +635,7 @@ pub const Dec = struct {
         d.topk.deinit();
         d.moe_fp4.deinit();
         d.wo_a.deinit();
-        for ([_]mlx.mlx_fast_metal_kernel{ d.wq_b, d.attn, d.attn_fresh, d.ffn_pre, d.route_one_barrier }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        for ([_]mlx.mlx_fast_metal_kernel{ d.wq_b, d.attn, d.attn_fresh, d.ffn_pre, d.ffn_pre_pairs, d.route_one_barrier }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
     }
 };
 
@@ -1391,6 +1398,13 @@ pub const HC_STAGE_OUTS = [_][*:0]const u8{ "h_out", "z" };
 /// The FFN's hc stage (`HC_STAGE_X_SOURCE`'s head and expand), the router's logits (`GATE_SOURCE`'s
 /// lane sums) and the top-k (`ROUTE_SOURCE`'s statements) as one launch: `ffnPreOne`.
 pub const FFN_PRE_SOURCE = HC_STAGE_HEAD ++ HC_STAGE_LOAD_EXPAND ++ kernelSource("plugins/deepseek_v41/kernels/dec_ffn_pre_tail.metal");
+/// `FFN_PRE_SOURCE` for one row on `Layer.gate_pairs`: the row lies in threadgroup memory in the gate's new order, so a lane
+/// reads both in pairs that sit side by side with its neighbours'. The same products in the same order.
+pub const FFN_PRE_PAIRS_SOURCE = patched(
+    replaced(FFN_PRE_SOURCE, "  const int E = gw_shape[0];", "  metal::atomic_thread_fence(", kernelSource("plugins/deepseek_v41/kernels/dec_gate_pairs.metal") ++ "\n"),
+    "else t_h[d] = hn;",
+    "else t_h[((d & ~255) + (d & 6) * 32 + ((d >> 2) & 62) + (d & 1))] = hn;",
+);
 pub const FFN_PRE_INS = HC_STAGE_X_INS ++ [_][*:0]const u8{ "gw", "bias", "scal", "counter" };
 pub const FFN_PRE_OUTS = [_][*:0]const u8{ "h_out", "z", "x1", "logits", "idx", "wts" };
 /// Words of a launch's arrival counter: one a row, zeroed for every launch (so a launch never counts on another's
@@ -1462,6 +1476,17 @@ pub fn patched(comptime text: [:0]const u8, comptime old: []const u8, comptime n
         buf[n] = 0;
         const final = buf;
         return &final;
+    }
+}
+
+/// `patched` of the stretch of `text` from its only `from` up to the next `to`.
+pub fn replaced(comptime text: [:0]const u8, comptime from: []const u8, comptime to: []const u8, comptime new: []const u8) [:0]const u8 {
+    comptime {
+        @setEvalBranchQuota(40 * text.len + 10_000);
+        if (std.mem.count(u8, text, from) != 1) @compileError("kernel text is not there exactly once: " ++ from);
+        const at = std.mem.indexOf(u8, text, from).?;
+        const end = std.mem.indexOfPos(u8, text, at, to) orelse @compileError("kernel text is not there: " ++ to);
+        return patched(text, text[at..end], new);
     }
 }
 
@@ -1645,6 +1670,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
         m.lhs_gu = try m.own(mlx.mlx_array_new_data(&ks, &[_]c_int{ 1, ci(k) }, 2, .uint32));
     }
     try evalWeights(m);
+    try packGates(m);
     try keepDense(m);
     keepEngramScales(m);
     // The gemv twin's launches for the indexer's linears and each Engram layer's plain wkv compiled now, not in a
@@ -1816,6 +1842,7 @@ pub fn residentDiskBytes(gpa: std.mem.Allocator, dir: []const u8, cfg: *const Co
     if (useEngramScales((scales + 1) / 2)) total +|= scales;
     // The whole model's copies: the host bills a tensor rank its share of the whole.
     total +|= denseKeepBytes(cfg);
+    total +|= gatePairBytes(cfg);
     return total;
 }
 
@@ -2706,6 +2733,53 @@ pub fn hcExpandPreNorm(sc: *Scope, m: *const Dsv41Model, x: A, y: A, sp: *const 
 /// Experts a router threadgroup of `ffnPreOne` takes.
 const ffn_pre_ge: usize = 8;
 
+/// Whether a router of `experts` over `width` inputs is held in pairs too, for a row alone.
+fn gatePairs(experts: usize, width: usize) bool {
+    return width % 256 == 0 and experts % ffn_pre_ge == 0;
+}
+
+/// `gate_w` in `FFN_PRE_PAIRS_SOURCE`'s order. Of a stretch of 256 inputs a lane takes eight neighbours, as four pairs: here
+/// pair p of every lane, then pair p + 1.
+pub fn packGate(sc: *Scope, w: A) !A {
+    const E = ci(dim(w, 0));
+    const D = ci(dim(w, 1));
+    const cut = try sc.reshape(w, &.{ E, @divExact(D, 256), 32, 4, 2 });
+    return sc.reshape(try sc.transpose(cut, &.{ 0, 1, 3, 2, 4 }), &.{ E, D });
+}
+
+/// Every trunk layer's `gate_pairs`, beside the gate that more rows read. `gatePairBytes` bills them.
+fn packGates(m: *Dsv41Model) !void {
+    for (m.layers[0..m.n_layers]) |*ly| {
+        // A layer another Mac holds has no weights.
+        if (ly.gate_w.ctx == null) continue;
+        if (!gatePairs(dim(ly.gate_w, 0), dim(ly.gate_w, 1)) or mlx.mlx_array_dtype(ly.gate_w) != .bfloat16) continue;
+        var sc = Scope.init(m.gpa, m.s);
+        defer sc.deinit();
+        ly.gate_pairs = try m.own(sc.out(try packGate(&sc, ly.gate_w)));
+        try evalAll(&.{ly.gate_pairs});
+    }
+    try wireLoaded(m);
+}
+
+/// What `packGates` holds on both ranks of a pair together: each has every router whole.
+pub fn gatePairBytes(c: *const Config) u64 {
+    if (!gatePairs(c.num_experts, c.hidden_size)) return 0;
+    return 2 * @as(u64, c.num_hidden_layers) * c.num_experts * c.hidden_size * 2;
+}
+
+test "dsv41_tp: the bill holds a router copy a layer on each rank, where the router can be held in pairs" {
+    var c: Config = undefined;
+    c.num_hidden_layers = 40;
+    c.num_experts = 384;
+    c.hidden_size = 5120;
+    try std.testing.expectEqual(2 * 40 * 384 * 5120 * 2, gatePairBytes(&c));
+    c.hidden_size = 5184;
+    try std.testing.expectEqual(0, gatePairBytes(&c));
+    c.hidden_size = 5120;
+    c.num_experts = 380;
+    try std.testing.expectEqual(0, gatePairBytes(&c));
+}
+
 /// The `.ffn_pre` region's outputs (the new stream, the FFN's pre, post, comb, its normed
 /// input, routes and weights) from one launch of `FFN_PRE_SOURCE` and the split beside it. False (nothing launched)
 /// where the shapes are not the kernel's: the region runs. One state's rows take it one at a time (more rows'
@@ -2723,6 +2797,7 @@ pub fn ffnPreOne(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, y: A,
     const dt = mlx.mlx_array_dtype(x);
     if (L < 1 or L > ffn_pre_counter_words or mix != (2 + nh) * nh or E > tg or ge * 32 > tg or D % 256 != 0 or D > 8192 or dim(ly.gate_w, 1) != D or K < 1 or K > E) return false;
     const ng = (E + ge - 1) / ge;
+    const pairs = sc.lone and L == 1 and ly.gate_pairs.ctx != null and dt == .bfloat16;
     const eps = try hcEps(sc, m);
     const scal = try sc.keep(mlx.mlx_array_new_data(&[_]f32{m.cfg.router_scaling_factor}, &[_]c_int{1}, 1, .float32));
     const counter = try sc.keep(mlx.mlx_array_new_data(&std.mem.zeroes([ffn_pre_counter_words]u32), &[_]c_int{ffn_pre_counter_words}, 1, .uint32));
@@ -2739,11 +2814,11 @@ pub fn ffnPreOne(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, y: A,
     inline for (.{ .{ "TG", tg }, .{ "HC", nh }, .{ "ND", (D + tg - 1) / tg }, .{ "DD", D }, .{ "GE", ge }, .{ "NGT", ng }, .{ "TOPK", K } }) |t| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, t[0], ci(t[1])));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "NORM", m.cfg.moe_route_norm and K > 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", dt));
-    const iv = mlx.mlx_vector_array_new_data(&[_]A{ x, try sc.astype(y, dt), sa.post, sa.comb, sa.pre, ly.ffn_norm, hc.fn_w, hc.scale, hc.base, eps, ly.gate_w, ly.gate_bias, scal, counter }, 14);
+    const iv = mlx.mlx_vector_array_new_data(&[_]A{ x, try sc.astype(y, dt), sa.post, sa.comb, sa.pre, ly.ffn_norm, hc.fn_w, hc.scale, hc.base, eps, if (pairs) ly.gate_pairs else ly.gate_w, ly.gate_bias, scal, counter }, 14);
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, m.dec.ffn_pre, iv, cfg, sc.s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, if (pairs) m.dec.ffn_pre_pairs else m.dec.ffn_pre, iv, cfg, sc.s));
     var o: [6]A = undefined; // h_out, z, x1, logits, idx, wts
     for (&o, 0..) |*a, i| {
         a.* = mlx.mlx_array_new();
@@ -5094,6 +5169,8 @@ pub fn block(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: *A, p
 fn blockFused(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, pre: *A, p0: usize, sh: *Shared) !?A {
     const ly = &m.layers[li];
     const L = dim(x, 0);
+    sc.lone = L == 1;
+    defer sc.lone = false;
     const a = try dkern.in_proj.run(sc, &m.dec.in_proj, m, ly, x, pre.*) orelse return null;
     const w = try dkern.wq_b.run(sc, m, m.dec.wq_b, ly, a.qa, a.kv, a.z, try dkern.wq_b.rowsAt(sc, p0, L)) orelse return null;
     const rows: FusedRows = .{ .q = w.q, .kv = w.kv_row, .comp = a.comp, .iw = a.iw, .iq = w.q_idx };

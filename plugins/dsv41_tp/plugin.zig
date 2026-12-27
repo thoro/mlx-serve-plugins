@@ -1039,6 +1039,7 @@ const testing = std.testing;
 const pair_test = @import("src/pair_test.zig");
 const batch_test = @import("src/batch_test.zig");
 const draft_test = @import("src/draft_test.zig");
+const lone_test = @import("src/lone_test.zig");
 
 fn noCollective(_: ?*anyopaque, _: abi.Array, _: *abi.Array) callconv(.c) Verdict {
     return Verdict.refuse(.failed, "no collective in a test");
@@ -1550,6 +1551,10 @@ test {
     _ = @import("src/wide_tail.zig");
     _ = @import("src/deepseek_v41/prompt/dense_tiles.zig");
     _ = @import("src/deepseek_v41/prompt/woa_bands.zig");
+}
+
+test "dsv41_tp lone row: the router on pairs gives the words of the router that more rows take" {
+    try lone_test.router(Driven, fixture.v41ReleaseFiles);
 }
 
 test "dsv41_tp prefix: module-owned text cache is available to the tensor host" {
