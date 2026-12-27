@@ -4,6 +4,7 @@
 //! copied_from: mlx-serve src/plugins/deepseek_v41/engram.zig at 60ae12c3 (trimmed).
 const std = @import("std");
 const builtin = @import("builtin");
+const round_gaps = @import("round_gaps.zig");
 const log = @import("mlx_serve").log;
 const crt = @import("mlx_serve").util.crt;
 const mlx = @import("mlx_serve").mlx;
@@ -710,8 +711,27 @@ pub const Table = struct {
         return raw;
     }
 
-    /// `job`'s rows (at most `HELD_ROWS`) the LRU holds copied out of it, the others read on the LRU's
-    /// pool, each read (a repacked table's record, else a row's codes, scales or biases) a work item, then put in the LRU.
+    /// The mapping a decode read copies its codes from: the first table's, once the page cache was filled with it
+    /// (`holdCodes`) and the scales are in RAM. A `pread` takes the file's lock in the kernel for itself, twice a row, so
+    /// more threads only wait for each other.
+    fn heldMapping(self: *const Table) ?eg_read.Mapping {
+        if (self.scales.len == 0 or !self.held.load(.acquire) or self.past_cache.load(.acquire)) return null;
+        return self.first_mapping;
+    }
+
+    /// `heldMapping` where it is the quicker way for the `ids` at `pos`: many rows, and at most 3 of a sample of 64 not in
+    /// the page cache. A row that is not there is read by its fault, the same bytes, but that is dearer than a `pread`.
+    fn quickMapping(self: *const Table, ids: []const u32, pos: []const u32) ?eg_read.Mapping {
+        var sample: [64]u32 = undefined;
+        if (pos.len < 4 * sample.len) return null;
+        const map = self.heldMapping() orelse return null;
+        for (&sample, 0..) |*id, i| id.* = ids[pos[i * pos.len / sample.len]];
+        return if ((self.cached(&sample) orelse 0) + 3 >= sample.len) map else null;
+    }
+
+    /// `job`'s rows (at most `HELD_ROWS`) the LRU holds copied out of it, the others read on the LRU's pool: from the
+    /// held table's mapping a run of rows a work item, else each read (a repacked table's record, else a row's codes,
+    /// scales or biases) one. Then they are put in the LRU.
     fn readHeld(self: *const Table, job: *Job) !void {
         const n = job.ids.len;
         if (self.split != null) for (job.ids) |id| {
@@ -728,8 +748,13 @@ pub const Table = struct {
             pos[np] = @intCast(i);
             np += 1;
         };
-        const rest: Job.Parts = .{ .job = job, .pos = pos[0..np], .parts = parts };
-        edec.parallel(&rest, np * parts, Job.Parts.one);
+        if (self.quickMapping(job.ids, pos[0..np])) |codes| {
+            const copies: Job.Copies = .{ .job = job, .pos = pos[0..np], .codes = codes };
+            edec.parallel(&copies, std.math.divCeil(usize, np, Job.Copies.rows) catch unreachable, Job.Copies.helpers, Job.Copies.some);
+        } else {
+            const rest: Job.Parts = .{ .job = job, .pos = pos[0..np], .parts = parts };
+            edec.parallel(&rest, np * parts, edec.pool_threads, Job.Parts.one);
+        }
         if (job.bad.load(.acquire)) return error.EngramRead;
         edec.putMisses(self.fd, job.ids, held[0..n], self.wlen, self.slen, bl, job.w, job.s, job.b);
     }
@@ -825,30 +850,44 @@ pub const Table = struct {
                 };
             }
         };
+        /// The job's rows at `pos` out of the held table's mapping and its scales in RAM, a run of `rows` a work item.
+        const Copies = struct {
+            job: *Job,
+            pos: []const u32,
+            codes: eg_read.Mapping,
+            const rows = 32;
+            /// With the caller 16 threads. macOS lets 16 page-ins of a file run at a time (`vm_object_pagein_throttle`); a
+            /// thread over that drops its fault, sleeps and starts it again. 64 threads took 6 times as long on cold rows.
+            const helpers = 15;
+            fn some(ctx: *const anyopaque, i: usize) void {
+                const c: *const Copies = @ptrCast(@alignCast(ctx));
+                const j = c.job;
+                const t = j.t;
+                for (c.pos[i * rows .. @min((i + 1) * rows, c.pos.len)]) |k| {
+                    const r: u64 = j.ids[k];
+                    const codes = if (t.owns(r)) c.codes.row(t.codesAt(r), t.wlen) else null;
+                    if (codes) |bytes| {
+                        @memcpy(j.w[k * t.wlen ..][0..t.wlen], bytes);
+                        if (t.heldScales(j.s[k * t.slen ..][0..t.slen], r)) continue;
+                    }
+                    return j.bad.store(true, .release);
+                }
+            }
+        };
         /// Every `stride`-th row from `first`, read past the page cache: preads run in parallel where faults on one
         /// mapping would serialize.
         fn run(self: *Job, first: usize, stride: usize) bool {
             const t = self.t;
-            const rec = t.records();
+            const parts = t.rowReads();
             var i = first;
             while (i < self.ids.len) : (i += stride) {
                 const r: u64 = self.ids[i];
-                if (rec) {
-                    // a repacked table: the row's record, its codes then its scales, in one read
-                    if (!t.owns(r) or !edir.readRecord(t.fd, self.w[i * t.wlen ..][0..t.wlen], self.s[i * t.slen ..][0..t.slen], t.codesAt(r))) {
-                        self.bad.store(true, .release);
-                        return false;
-                    }
-                    continue;
-                }
-                if (!t.owns(r) or
-                    !edir.readRow(t.wfd(), self.w[i * t.wlen ..][0..t.wlen], t.codesAt(r)) or
-                    !edir.readRow(t.fd, self.s[i * t.slen ..][0..t.slen], t.scalesAt(r)) or
-                    (t.mode == .affine and !edir.readRow(t.fd, self.b[i * t.slen ..][0..t.slen], t.biasesAt(r))))
-                {
-                    self.bad.store(true, .release);
-                    return false;
-                }
+                const good = t.owns(r) and for (0..parts) |part| {
+                    if (!Parts.readPart(t, self, i, r, part)) break false;
+                } else true;
+                if (good) continue;
+                self.bad.store(true, .release);
+                return false;
             }
             return true;
         }
@@ -959,10 +998,31 @@ pub const Prefetch = struct {
     fn run(self: *Prefetch) void {
         for (self.grids) |*g| for (g.transfers, 0..) |*x, layer| {
             if (self.stop.load(.acquire)) return;
+            const cold = if (layer == 1 and round_gaps.counting()) self.coldShare(g, layer) else null;
             const ok = if (self.prepare(g, layer, x)) |_| true else |_| false;
+            if (layer < 2) round_gaps.tableRead(layer, cold);
             x.state.store(if (ok) done else failed, .release);
         };
         if (self.first_read) self.warmFirstMapping();
+    }
+
+    /// Of a sample of the rows this rank is about to read of table `layer`, how many in a hundred the page cache lacks.
+    fn coldShare(self: *const Prefetch, g: *const Grid, layer: usize) ?u32 {
+        const t = self.tables[layer];
+        var sample: [64]u32 = undefined;
+        var n: usize = 0;
+        const stride = self.nc * self.tables.len;
+        const toks = g.ids.len / stride;
+        for (0..4 * sample.len) |i| {
+            // Another column at each step, over all tokens.
+            const id = g.ids[(i * toks / (4 * sample.len)) * stride + layer * self.nc + i * 7 % self.nc];
+            if (!t.owns(id)) continue;
+            sample[n] = id;
+            n += 1;
+            if (n == sample.len) break;
+        }
+        if (n == 0) return null;
+        return @intCast(100 * (n - (t.cached(sample[0..n]) orelse return null)) / n);
     }
 
     /// Each rank sorts the same hashes. A slot names either a local read or a record in its owner's segment.
@@ -1177,8 +1237,9 @@ pub const Prefetch = struct {
 
 /// The most rows read a row a GCD work item (`Table.read`).
 const GCD_ROWS = 512;
-/// The most ids a decode read takes through the LRU (`Table.readHeld`): 64 rows at up to 32 columns (the release: 24).
-const HELD_ROWS = 64 * 32;
+/// The most ids a decode read takes through the LRU (`Table.readHeld`): the widest round's 384 rows at up to 32 columns
+/// (the release: 24); `batch.zig` checks it against that round.
+pub const HELD_ROWS = 384 * 32;
 comptime {
     if (HELD_ROWS < GCD_ROWS) @compileError("HELD_ROWS below GCD_ROWS");
 }
@@ -1277,21 +1338,34 @@ const test_dim = 64;
 /// A pack directory holding one raw fp8 table of `test_rows` rows: whole, or `part`'s rows of it as `dist-cut` leaves
 /// them (the rank part, the cut names and the whole row count in the header).
 fn writeTable(io: std.Io, dir: std.Io.Dir, part: ?Shard) !void {
-    const lo, const hi = if (part) |sh| table_files.rowRange(sh, test_rows) else [2]u64{ 0, test_rows };
+    return writeRows(io, dir, part, test_rows);
+}
+
+/// A test row's code byte `c`, and its scale byte `c`: together they name the row among 60,000.
+fn testCode(row: u64, c: usize) u8 {
+    return @intCast((row * 40 + c) % 251);
+}
+fn testScale(row: u64, c: usize) u8 {
+    return @truncate(120 + row * 2 + c + 3 * (row / 251));
+}
+
+fn writeRows(io: std.Io, dir: std.Io.Dir, part: ?Shard, comptime rows: u64) !void {
+    const lo, const hi = if (part) |sh| table_files.rowRange(sh, rows) else [2]u64{ 0, rows };
     const n: usize = @intCast(hi - lo);
     var meta_buf: [256]u8 = undefined;
-    const meta = if (part) |sh| try std.fmt.bufPrint(&meta_buf, "\"__metadata__\":{{\"mlx_serve.tensor_part\":\"{d}/{d}\",\"mlx_serve.tensor_cut\":\"t.weight,t.scale\",\"mlx_serve.engram_rows.t.weight\":\"{d}\"}},", .{ sh.rank, sh.size, test_rows }) else "";
+    const meta = if (part) |sh| try std.fmt.bufPrint(&meta_buf, "\"__metadata__\":{{\"mlx_serve.tensor_part\":\"{d}/{d}\",\"mlx_serve.tensor_cut\":\"t.weight,t.scale\",\"mlx_serve.engram_rows.t.weight\":\"{d}\"}},", .{ sh.rank, sh.size, rows }) else "";
     var hdr_buf: [512]u8 = undefined;
     const hdr = try std.fmt.bufPrint(&hdr_buf, "{{{s}\"t.weight\":{{\"dtype\":\"F8_E4M3\",\"shape\":[{d},64],\"data_offsets\":[0,{d}]}},\"t.scale\":{{\"dtype\":\"F8_E8M0\",\"shape\":[{d},2],\"data_offsets\":[{d},{d}]}}}}", .{ meta, n, n * 64, n, n * 64, n * 66 });
-    var file: [8 + 512 + test_rows * 66]u8 = undefined;
+    const file = try testing.allocator.alloc(u8, 8 + 512 + rows * 66);
+    defer testing.allocator.free(file);
     std.mem.writeInt(u64, file[0..8], hdr.len, .little);
     @memcpy(file[8..][0..hdr.len], hdr);
     const data = file[8 + hdr.len ..][0 .. n * 66];
     // Every byte names its row and place, so a row taken from another offset shows.
     for (0..n) |i| {
         const row = lo + i;
-        for (data[i * 64 ..][0..64], 0..) |*b, c| b.* = @intCast((row * 40 + c) % 251);
-        for (data[n * 64 + i * 2 ..][0..2], 0..) |*b, c| b.* = @intCast(120 + row * 2 + c);
+        for (data[i * 64 ..][0..64], 0..) |*b, c| b.* = testCode(row, c);
+        for (data[n * 64 + i * 2 ..][0..2], 0..) |*b, c| b.* = testScale(row, c);
     }
     try dir.createDirPath(io, "engram");
     try dir.writeFile(io, .{ .sub_path = "engram/t.safetensors", .data = file[0 .. 8 + hdr.len + data.len] });
@@ -1350,6 +1424,146 @@ test "dsv41_tp engram split: each rank's exchanged rows are a whole table's, fro
             try testing.expectEqualSlices(u8, want.s, got.s);
         }
     };
+}
+
+/// The requests of a run of rounds, as the server drives them: each round copied drafts, early ones, late ones or none,
+/// cut to the round's rows; a prefix is kept, the rest leaves no trace; now and then one ends and another takes its slot.
+const Rounds = struct {
+    const table_rows = 24_000;
+    const nc = 24;
+    const most = 384;
+    r: std.Random,
+    /// A request's last two committed tokens: a row's ids hash them with the row's own.
+    last: [32][2]u32 = undefined,
+
+    fn fresh(q: *Rounds) [2]u32 {
+        return .{ q.r.uintLessThan(u32, 40), q.r.uintLessThan(u32, 40) };
+    }
+
+    /// The round's rows, their ids in `ids`, and each request's state after it.
+    fn next(q: *Rounds, users: usize, ids: []u32) usize {
+        var n: usize = 0;
+        for (q.last[0..users], 0..) |*last, u| {
+            if (q.r.uintLessThan(u32, 12) == 0) last.* = q.fresh();
+            const drafts: usize = switch (q.r.uintLessThan(u32, 8)) {
+                0 => 0,
+                1, 2 => 5,
+                else => 15,
+            };
+            // Every request after this one still gets its committed token's row.
+            const rows = @min(1 + drafts, most - n - (users - u - 1));
+            const kept = 1 + q.r.uintLessThan(usize, rows);
+            var seen = last.*;
+            for (0..rows) |k| {
+                const tok = q.r.uintLessThan(u32, 40);
+                for (ids[(n + k) * nc ..][0..nc], 0..) |*id, c| {
+                    const h = std.hash.Wyhash.hash(c, std.mem.asBytes(&[3]u32{ seen[0], seen[1], tok }));
+                    id.* = @intCast(h % table_rows);
+                }
+                seen = .{ seen[1], tok };
+                if (k + 1 == kept) last.* = seen;
+            }
+            n += rows;
+        }
+        return n;
+    }
+};
+
+test "dsv41_tp engram rounds: every round's rows are the table's own, through the LRU at every width" {
+    const a = testing.allocator;
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    try writeRows(testing.io, td.dir, null, Rounds.table_rows);
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = buf[0..try td.dir.realPath(testing.io, &buf)];
+    const ids = try a.alloc(u32, Rounds.most * Rounds.nc);
+    defer a.free(ids);
+    for ([_]enum { file, scales, mapped }{ .file, .scales, .mapped }) |from| for ([_]usize{ 1, 2, 16, 32 }) |users| {
+        edec.forget();
+        var tables: [2]Table = undefined;
+        for (&tables, 0..) |*t, r| t.* = try Table.openFor(a, path, 1, Rounds.table_rows, test_dim, .{ .rank = @intCast(r), .size = 2 });
+        defer for (&tables) |*t| t.close();
+        for (&tables) |*t| {
+            if (from != .file) try t.keepScales();
+            if (from == .mapped) {
+                t.mapFirstCodes();
+                try testing.expect(t.heldMapping() == null);
+                t.holdCodes();
+                if (t.holder) |th| th.join();
+                t.holder = null;
+            }
+            try testing.expect((t.heldMapping() != null) == (from == .mapped));
+        }
+        var prng: std.Random.DefaultPrng = .init(users);
+        var q: Rounds = .{ .r = prng.random() };
+        for (&q.last) |*l| l.* = q.fresh();
+        var widest: usize = 0;
+        for (0..12) |_| {
+            const n = q.next(users, ids);
+            widest = @max(widest, n);
+            const want = ids[0 .. n * Rounds.nc];
+            var readers: [2]*Prefetch = undefined;
+            var made: usize = 0;
+            defer for (readers[0..made]) |pf| pf.finish();
+            for (&tables, &readers) |*t, *pf| {
+                pf.* = try .start(a, &.{t}, &.{.{ .at = 0, .len = n, .ids = want }}, Rounds.nc, n);
+                made += 1;
+            }
+            const wire = try std.mem.concat(a, u8, &.{ try readers[0].packet(0, 0), try readers[1].packet(0, 0) });
+            defer a.free(wire);
+            for (readers) |pf| {
+                try pf.receive(0, 0, wire);
+                const got = try pf.take(0, 0, 0);
+                defer got.deinit(a);
+                try expectRows(want, got);
+            }
+            // The round's rows are in the LRU: the next round finds them there.
+            var own: std.ArrayList(u32) = .empty;
+            defer own.deinit(a);
+            for (want) |row| if (tables[0].owns(row)) try own.append(a, row);
+            const raw = try tables[0].allocRaw(a, own.items.len);
+            defer raw.deinit(a);
+            const held = try a.alloc(bool, own.items.len);
+            defer a.free(held);
+            try testing.expectEqual(own.items.len, edec.take(tables[0].fd, own.items, tables[0].wlen, tables[0].slen, 0, raw.w, raw.s, raw.b, held));
+        }
+        if (users == 32) try testing.expectEqual(Rounds.most, widest);
+        // With no memory to spare the codes are read past the cache, not through the mapping.
+        for (&tables) |*t| {
+            t.cfd = t.fd;
+            t.pastCache(true);
+            const tight = t.heldMapping() == null;
+            t.pastCache(false);
+            t.cfd = -1;
+            try testing.expect(tight);
+        }
+    };
+}
+
+fn expectRows(ids: []const u32, got: Table.Raw) !void {
+    for (ids, 0..) |row, i| {
+        for (got.w[i * 64 ..][0..64], 0..) |b, c| if (b != testCode(row, c)) return error.WrongCodes;
+        for (got.s[i * 2 ..][0..2], 0..) |b, c| if (b != testScale(row, c)) return error.WrongScales;
+    }
+}
+
+test "dsv41_tp engram rounds: a read too wide for the LRU gives the same rows, the scales from RAM or the file" {
+    const a = testing.allocator;
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    try writeRows(testing.io, td.dir, null, Rounds.table_rows);
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    var t = try Table.openFor(a, buf[0..try td.dir.realPath(testing.io, &buf)], 1, Rounds.table_rows, test_dim, null);
+    defer t.close();
+    const ids = try a.alloc(u32, HELD_ROWS + 1);
+    defer a.free(ids);
+    for (ids, 0..) |*id, i| id.* = @intCast(i * 7 % Rounds.table_rows);
+    for ([_]bool{ false, true }) |resident| {
+        if (resident) try t.keepScales();
+        const got = try t.readDecode(a, ids);
+        defer got.deinit(a);
+        try expectRows(ids, got);
+    }
 }
 
 test "dsv41_tp engram split: a rank's failed read fails the exchange on both ranks" {

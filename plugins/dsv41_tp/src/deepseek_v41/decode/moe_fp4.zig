@@ -290,8 +290,9 @@ pub fn twinLaunch(sc: *dsv41.Scope, k: mlx.mlx_fast_metal_kernel, ins: []const A
 /// The plan holds entry offsets followed by the flattened slot IDs in expert order.
 pub fn runTwinPlan(sc: *dsv41.Scope, kern: Kernels, idx: A, g: Up, span: usize) !A {
     const shape = [_]c_int{ci(3 + 2 * g.rows * g.topk)};
+    // Memory in steps of rows: MLX compiles a kernel anew for every other constant.
     return twinLaunch(sc, kern.twin_plan, &.{idx}, &shape, .uint32, .{ twin_threads, 1 }, twin_threads, &.{
-        .{ "E", g.experts }, .{ "TOPK", g.topk }, .{ "NMAX", @max(twin_rows, g.rows) * g.topk }, .{ "TPG", twin_threads },
+        .{ "E", g.experts }, .{ "TOPK", g.topk }, .{ "NMAX", std.mem.alignForward(usize, g.rows, twin_rows) * g.topk }, .{ "TPG", twin_threads },
         .{ "SPAN", span },
     }, false);
 }

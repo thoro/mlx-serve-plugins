@@ -18,6 +18,7 @@ const log = kit.log;
 const dsv41 = @import("deepseek_v41.zig");
 const ablation = @import("ablation.zig");
 const engram = @import("engram.zig");
+const round_gaps = @import("round_gaps.zig");
 const round = @import("round.zig");
 const engram_wide = @import("engram_wide.zig");
 const sampled = @import("sampled.zig");
@@ -37,8 +38,13 @@ const Split = dsv41.Split;
 /// The most requests one plain step takes. A group can have more rows, up to a ring's slack per slot.
 pub const max_states = 32;
 pub const verify_rows = dsv41.RING_SLACK;
-/// The most rows one pass takes: sixteen requests' longest blocks. More requests share them.
-pub const max_rows = @max(max_states, round.default_slots * verify_rows);
+/// The most rows of a round the server scores itself: sixteen requests' longest blocks. More requests share them.
+pub const split_rows = round.default_slots * verify_rows;
+/// The most rows one pass takes.
+pub const max_rows = @max(max_states, split_rows, dkern.moe_nax.max_rows);
+comptime {
+    if (engram.HELD_ROWS < @as(usize, max_rows) * 32) @compileError("a wide round's Engram rows pass the LRU by: raise HELD_ROWS");
+}
 /// The product twins and experts have independent launch limits.
 const launch_rows = @min(gtwin.max_rows, dkern.qmv_twin.max_rows);
 
@@ -64,7 +70,7 @@ fn buildSplitMerge() !mlx.mlx_fast_metal_kernel {
 
 /// What a step over several requests launches that one request's step does not.
 pub const Kernels = struct {
-    /// One hc expand for the FFN mixes of 17 to 128 rows.
+    /// One hc expand for the FFN mixes of 17 rows to a round's limit.
     wide_hc: bool = false,
     /// The experts' matrix-unit launches at `dkern.moe_nax.serves` rows; null: the twin launches in parts of `dsv41.tp_moe_cap`.
     moe_nax: ?dkern.moe_nax.Kernels = null,
@@ -124,7 +130,7 @@ pub const Kernels = struct {
             k.votes = .requested();
             if (k.votes.best != 0) {
                 k.vote = try expert_vote.build();
-                log.info("[dsv41_tp] DSV41TP_EXPERT_VOTE={d} LOSSY: at 33 to 128 rows an expert only one row wants, past its {d} best, is not read\n", .{ k.votes.best, k.votes.best });
+                log.info("[dsv41_tp] DSV41TP_EXPERT_VOTE={d} LOSSY: from 33 rows on an expert only one row wants, past its {d} best, is not read\n", .{ k.votes.best, k.votes.best });
                 if (k.votes.pairs > 0) log.info("[dsv41_tp] DSV41TP_EXPERT_VOTE={d},{d},{d} LOSSY: from {d} rows neither is one two rows want, past their {d} best\n", .{ k.votes.best, k.votes.pairs, k.votes.from, k.votes.from, k.votes.pairs });
             }
         }
@@ -456,10 +462,12 @@ fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u
         defer gpa.free(mine);
         @memcpy(eng_ids[k * mine.len ..][0..mine.len], mine);
     }
+    round_gaps.mark(.hashed);
     var tables: [engram.MAX_LAYERS]*const engram.Table = undefined;
     for (m.engrams, tables[0..m.engrams.len]) |*e, *t| t.* = &e.table;
     const prefetch: ?*engram.Prefetch = if (m.engrams.len > 0) try .start(gpa, tables[0..m.engrams.len], &.{.{ .at = 0, .len = N, .ids = eng_ids }}, cols, N) else null;
     defer if (prefetch) |pf| pf.finish();
+    round_gaps.mark(.reading);
     var flight: dsv41.EngramFlight = .{ .layers = m.engrams };
     defer flight.deinit();
 
@@ -508,6 +516,7 @@ fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u
     const main = if (targets > 0) try sc.concat(b.main[0..targets], -1) else none;
     // Kept unevaluated, a plain step's main rows would hold every copy of the stream they average.
     try dsv41.asyncEvalAll(if (targets > 0 and states[0].verify == null) &.{ result, main } else &.{result});
+    round_gaps.mark(.built);
     for (states) |st| st.n += 1;
     if (targets > 0) try b.saveMain(&sc, main, m.cfg.sliding_window);
     return sc.out(result);
@@ -548,6 +557,7 @@ fn layer(sc: *Scope, m: *Model, b: *Step, li: usize, overlap: bool) !void {
     // Both ranks: the layer's first sum, the gather, its second sum. Submitting the experts submits the first sum.
     if (overlap) {
         try dsv41.asyncEvalAll(&.{experts});
+        round_gaps.mark(.experts);
         try sp.sendEngram(li);
     }
     const mixed = try dsv41.tpDecodeSum(sc, m, experts);
@@ -593,7 +603,10 @@ fn qRows(sc: *Scope, m: *const Model, b: *const Step, li: usize, x: A, sa: *Spli
     var q: [3]A = undefined;
     try dsv41.runRegion(sc, m, li, .q_rows, &.{a[3]}, &q);
     // Submit the first local projections while the CPU prepares the slots' positions.
-    if (li == 0 and mlx.streamIsGpu(sc.s)) try dsv41.asyncEvalAll(&q);
+    if (li == 0 and mlx.streamIsGpu(sc.s)) {
+        try dsv41.asyncEvalAll(&q);
+        round_gaps.mark(.first);
+    }
     return .{ .h = a[3], .q = q[0], .kv = q[1], .qr = q[2] };
 }
 
@@ -994,13 +1007,13 @@ fn rowAttention(sc: *Scope, m: *Model, b: *Step, li: usize, x: A, sa: *Split) !A
 }
 
 fn useWideHc(k: *const Kernels, n: usize) bool {
-    return k.wide_hc and n > dsv41.region_rows and n <= 128;
+    return k.wide_hc and n > dsv41.region_rows and n <= dkern.moe_nax.max_rows;
 }
 
-test "dsv41_tp batch: one hc expand serves the FFN mixes of 17 to 128 rows on the release's shape alone" {
+test "dsv41_tp batch: one hc expand serves the FFN mixes of 17 rows to a round's limit on the release's shape alone" {
     for ([_]bool{ false, true }) |enabled| {
         const k: Kernels = .{ .wide_hc = enabled };
-        for (0..max_rows + 1) |n| try std.testing.expectEqual(enabled and n >= 17 and n <= 128, useWideHc(&k, n));
+        for (0..max_rows + 1) |n| try std.testing.expectEqual(enabled and n >= 17 and n <= dkern.moe_nax.max_rows, useWideHc(&k, n));
     }
 }
 
