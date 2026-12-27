@@ -16,7 +16,7 @@ const decode_rows = fast.experts.decode_rows;
 pub const config = @import("config.zig");
 
 /// Shown at install and in Settings.
-pub const version = "0.3.3";
+pub const version = "0.3.5";
 
 pub const plugin = kit.sdk.Plugin{
     .name = "hy41_tp",
@@ -205,6 +205,15 @@ pub fn conformanceFixture(a: std.mem.Allocator) !kit.sdk.fixture.Fixture {
 }
 
 // ── tests ──
+
+test "hy41_tp: the library, the package and plugin.json name one version" {
+    // The ranks of a pair compare the library's.
+    const Said = struct { version: []const u8 };
+    const said = try std.json.parseFromSlice(Said, std.testing.allocator, @embedFile("plugin.json"), .{ .ignore_unknown_fields = true });
+    defer said.deinit();
+    try std.testing.expectEqualStrings(said.value.version, version);
+    try std.testing.expect(std.mem.indexOf(u8, @embedFile("build.zig.zon"), "    .version = \"" ++ version ++ "\",") != null);
+}
 
 test "hy41_tp: the host takes this plugin's manifest" {
     const M = kit.dylib.Manifest(@This(), "test");
