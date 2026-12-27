@@ -728,7 +728,7 @@ pub fn fusedProjections(sc: *Scope, m: *Model, ly: *const dsv41.Layer, at: []con
         const pos = try positions(sc, at[lo..hi]);
         const xr = if (at.len <= dkern.max_rows) x else try sc.slice(x, 0, lo, hi);
         const pr = if (at.len <= dkern.max_rows) pre else try sc.slice(pre, 0, lo, hi);
-        const a = try dkern.in_proj.run(sc, &m.dec.in_proj, m, ly, xr, pr) orelse return null;
+        const a = try dkern.in_proj.run(sc, &m.dec.in_proj, m, ly, xr, pr, true) orelse return null;
         const w = try dkern.wq_b.run(sc, m, m.dec.wq_b, ly, a.qa, a.kv, a.z, pos) orelse return null;
         ins[i] = a;
         sas[i] = w.sa;
@@ -809,7 +809,7 @@ fn fusedAttention(sc: *Scope, m: *Model, b: *Step, li: usize, x: A, sa: *Split) 
     var ys: [max_rows]A = undefined;
     for (ys[0..N], b.states, 0..) |*y, st, k| {
         rows[k].q = try queryRow(sc, rows[k], qblock, k);
-        y.* = try dsv41.fusedAttnOut(sc, m, st, li, &rows[k], b.at[k], reads[k]);
+        y.* = try dsv41.fusedAttnOut(sc, m, st, li, &rows[k], b.at[k], reads[k], null);
     }
     return try sc.concat(ys[0..N], 0);
 }

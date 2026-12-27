@@ -1,0 +1,339 @@
+//! The Engram tables' rows of a token the host does not know yet. A plain step begun ahead (`beginStep`) puts layers on the GPU
+//! whose table row hangs on the token still being picked: the row is an input that comes late. So is the second table's row in
+//! the step that takes those layers: the host queues it and builds on, where it would wait for the link.
+//!
+//! A row enters the graph as a tensor of a file that MLX loads when it runs the graph: this rank's part of the rows, and where
+//! each row lies in both ranks' parts. MLX reads it on a thread of its own. The first table's waits for the pick, looks all
+//! tables' rows up and starts their read, so nothing here waits for the host: MLX may hold the host in any submission until work
+//! ends that waits for this row (`scheduler::wait_for_capacity`). The link's stream waits behind the read, so each table's gather
+//! keeps its place in the order of calls: the first behind layer 0's sums, the second where `sendEngram` puts it in other steps.
+
+const std = @import("std");
+const mlx = @import("mlx_serve").mlx;
+const dsv41 = @import("deepseek_v41.zig");
+const engram = @import("engram.zig");
+const round_gaps = @import("round_gaps.zig");
+
+const A = mlx.mlx_array;
+const none: A = .{ .ctx = null };
+
+/// Planted in tests. `slow`: a row comes 20 ms late. `host_first`: the later tables' rows only come once the host has submitted the
+/// whole step; `host_waited` says that it did not get there. `unread`: the later tables' read fails. `exchanged`: each table's row
+/// is the other's. `old`: the later tables' rows are those of the token before.
+pub var planted: enum { none, slow, host_first, unread, exchanged, old } = .none;
+pub var host_waited = std.atomic.Value(bool).init(false);
+
+/// A rank's part: a status word, then the codes, scales and biases of up to `nc` rows. The size does not depend on the token,
+/// which the ranks do not know when they build the gather.
+pub const Shape = struct {
+    nc: usize,
+    wlen: usize,
+    slen: usize,
+    affine: bool,
+
+    /// Null where the codes are no whole words.
+    pub fn of(t: *const engram.Table, nc: usize) ?Shape {
+        if (nc == 0 or t.split == null or t.wlen == 0 or t.wlen % 4 != 0) return null;
+        return .{ .nc = nc, .wlen = t.wlen, .slen = t.slen, .affine = t.mode == .affine };
+    }
+
+    fn scales(z: Shape) usize {
+        return if (z.affine) 2 * z.slen else z.slen;
+    }
+
+    pub fn part(z: Shape) usize {
+        return 4 + std.mem.alignForward(usize, z.nc * (z.wlen + z.scales()), 4);
+    }
+
+    /// The places of the rows: words for the codes, bytes for the rest.
+    pub fn places(z: Shape) usize {
+        return z.nc * (z.wlen / 4 + z.scales());
+    }
+
+    /// The bytes of a table's tensor: the part, then the places.
+    pub fn size(z: Shape) usize {
+        return z.part() + 4 * z.places();
+    }
+
+    /// `x`, a table's read, as this rank's part. A failed read says so in the status word, for both ranks.
+    pub fn fillPart(z: Shape, x: *const engram.Prefetch.Transfer, out: []u8) void {
+        @memset(out, 0);
+        const rec = z.wlen + z.scales();
+        if (x.bytes.len < 4 or x.bytes[0] != 0) {
+            out[0] = 1;
+            return;
+        }
+        for (0..@min(z.nc, (x.bytes.len - 4) / rec)) |k| {
+            const row = x.bytes[4 + k * rec ..][0..rec];
+            @memcpy(out[4 + k * z.wlen ..][0..z.wlen], row[0..z.wlen]);
+            @memcpy(out[4 + z.nc * z.wlen + k * z.slen ..][0..z.slen], row[z.wlen..][0..z.slen]);
+            if (z.affine) @memcpy(out[4 + z.nc * (z.wlen + z.slen) + k * z.slen ..][0..z.slen], row[z.wlen + z.slen ..][0..z.slen]);
+        }
+    }
+
+    pub fn fillPlaces(z: Shape, x: *const engram.Prefetch.Transfer, out: []i32) void {
+        const words = z.wlen / 4;
+        for (x.slots, 0..) |sl, j| {
+            const from = sl.owner * z.part() + 4;
+            for (out[j * words ..][0..words], 0..) |*o, c| o.* = @intCast(from / 4 + sl.index * words + c);
+            for (0..if (z.affine) 2 else 1) |b| {
+                const base = from + z.nc * (z.wlen + b * z.slen) + sl.index * z.slen;
+                for (out[z.nc * (words + b * z.slen) + j * z.slen ..][0..z.slen], 0..) |*o, c| o.* = @intCast(base + c);
+            }
+        }
+    }
+};
+
+/// How a pick becomes its rows: `start` begins their read. It runs on the host's thread or on MLX's, whichever sees the pick first.
+pub const Source = struct {
+    ctx: *anyopaque,
+    start: *const fn (s: *const Source, id: u32) anyerror!*engram.Prefetch,
+    /// The token's place, and the compressed tokens before it that its hashes read.
+    at: usize,
+    before: [engram.MAX_NGRAM]u32 = undefined,
+    len: usize = 0,
+
+    /// Keeps the end of `hist`.
+    pub fn keep(s: *Source, hist: []const u32) void {
+        s.len = @min(hist.len, s.before.len);
+        @memcpy(s.before[0..s.len], hist[hist.len - s.len ..]);
+    }
+};
+
+pub const most = engram.MAX_LAYERS;
+
+pub const Late = struct {
+    const State = enum(u8) { waiting, starting, given, failed, refused };
+    /// A read may hold the GPU this long. macOS ends a process whose GPU work stands still for some seconds.
+    const most_ns: i64 = std.time.ns_per_s;
+
+    a: std.mem.Allocator,
+    /// The host's hold and MLX's reader's.
+    refs: std.atomic.Value(u32) = .init(1),
+    state: std.atomic.Value(State) = .init(.waiting),
+    /// The read of every table's row, once it is `given`.
+    pf: ?*engram.Prefetch = null,
+    source: Source,
+    /// The token, being picked. MLX's threads look at it, so no other array may stand for this one, and only one of them at a
+    /// time (`looking`): the first look at a finished array drops its event, without a lock.
+    pick: A,
+    looking: std.atomic.Value(bool) = .init(false),
+    /// The host's word that it built and submitted the step, for tests.
+    closed: std.atomic.Value(bool) = .init(false),
+    /// The file's head: its length and its table of tensors.
+    head: []u8 = &.{},
+    pos: usize = 0,
+    rows: [engram.MAX_LAYERS]Row = @splat(.{}),
+    /// The first `n` tables come late.
+    n: usize,
+
+    /// A table's rows: codes, scales and biases, and both ranks' parts. None before `send`.
+    pub const Row = struct {
+        shape: Shape = undefined,
+        read: A = none,
+        w: A = none,
+        s: A = none,
+        b: A = none,
+        told: A = none,
+    };
+
+    /// The caller's until `close`. Takes `pick` over: submitted, int32, and no one else's array. Nothing runs yet.
+    pub fn open(a: std.mem.Allocator, shapes: []const Shape, source: Source, pick: A) !*Late {
+        const l = a.create(Late) catch |e| {
+            _ = mlx.mlx_array_free(pick);
+            return e;
+        };
+        l.* = .{ .a = a, .source = source, .pick = pick, .n = shapes.len };
+        errdefer l.close();
+        for (shapes, l.rows[0..l.n]) |z, *r| r.shape = z;
+        var text: [512]u8 = undefined;
+        var json = std.Io.Writer.fixed(text[8..]);
+        for (0..l.n) |ek| {
+            const lo = l.offset(ek);
+            const hi = l.offset(ek + 1);
+            try json.print("{c}\"{d}\":{{\"dtype\":\"U8\",\"shape\":[{d}],\"data_offsets\":[{d},{d}]}}", .{ @as(u8, if (ek == 0) '{' else ','), ek, hi - lo, lo, hi });
+        }
+        try json.writeByte('}');
+        std.mem.writeInt(u64, text[0..8], json.end, .little);
+        l.head = try a.dupe(u8, text[0 .. 8 + json.end]);
+
+        // The link's own stream: what it runs waits its turn there.
+        const cpu = mlx.mlx_default_cpu_stream_new();
+        defer _ = mlx.mlx_stream_free(cpu);
+        var tensors = mlx.mlx_map_string_to_array_new();
+        defer _ = mlx.mlx_map_string_to_array_free(tensors);
+        var meta = mlx.mlx_map_string_to_string_new();
+        defer _ = mlx.mlx_map_string_to_string_free(meta);
+        _ = l.refs.fetchAdd(1, .monotonic);
+        const reader = mlx.mlx_io_reader_new(l, vtable);
+        defer _ = mlx.mlx_io_reader_free(reader);
+        try mlx.check(mlx.mlx_load_safetensors_reader(&tensors, &meta, reader, cpu));
+        const names = [most][*:0]const u8{ "0", "1", "2", "3" };
+        for (l.rows[0..l.n], names[0..l.n]) |*r, name| {
+            r.read = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_map_string_to_array_get(&r.read, tensors, name));
+        }
+        return l;
+    }
+
+    /// Where table `ek`'s tensor starts behind the head.
+    fn offset(l: *const Late, ek: usize) usize {
+        var at: usize = 0;
+        for (l.rows[0..ek]) |*r| at += r.shape.size();
+        return at;
+    }
+
+    /// Queues table `ek`'s read and its `gather` on the link's stream, behind all that was submitted before, and makes the arrays
+    /// its layer takes. Waits for nothing. They go alone: the server's MLX lets no graph go to the GPU behind a read of the same
+    /// graph before that read has ended.
+    pub fn send(l: *Late, ek: usize, gather: *const fn (A) anyerror!A) !void {
+        const cpu = mlx.mlx_default_cpu_stream_new();
+        defer _ = mlx.mlx_stream_free(cpu);
+        var sc = dsv41.Scope.init(l.a, cpu);
+        defer sc.deinit();
+        const r = &l.rows[ek];
+        const z = r.shape;
+        const n = z.part();
+        dsv41.hold(&r.told, try sc.keep(try gather(try sc.slice(r.read, 0, 0, n))));
+        try dsv41.asyncEvalAll(&.{r.told});
+        const places = try sc.view(try sc.slice(r.read, 0, n, z.size()), .int32);
+        const words = z.nc * (z.wlen / 4);
+        const w_at = try sc.reshape(try sc.slice(places, 0, 0, words), &.{ @intCast(z.nc), @intCast(z.wlen / 4) });
+        dsv41.hold(&r.w, try sc.take(try sc.view(r.told, .uint32), w_at, 0));
+        for ([_]*A{ &r.s, &r.b }, 0..) |to, k| {
+            if (k == 1 and !z.affine) break;
+            const lo = words + k * z.nc * z.slen;
+            const at = try sc.reshape(try sc.slice(places, 0, lo, lo + z.nc * z.slen), &.{ @intCast(z.nc), @intCast(z.slen) });
+            const x = try sc.take(r.told, at, 0);
+            dsv41.hold(to, if (z.affine) try sc.view(x, .bfloat16) else x);
+        }
+    }
+
+    /// Begins the read for the token `id`, unless someone has.
+    fn begin(l: *Late, id: u32) void {
+        if (l.state.cmpxchgStrong(.waiting, .starting, .acq_rel, .acquire) != null) return;
+        l.pf = l.source.start(&l.source, id) catch null;
+        l.state.store(if (l.pf != null) .given else .failed, .release);
+    }
+
+    /// The host knows the token too: from here on `pf` stands.
+    pub fn settle(l: *Late, id: u32) !void {
+        l.begin(id);
+        if (l.begun() != .given) return error.EngramRead;
+    }
+
+    fn begun(l: *const Late) State {
+        while (true) {
+            const s = l.state.load(.acquire);
+            if (s != .starting) return s;
+            std.Thread.yield() catch {};
+        }
+    }
+
+    /// The host is done with the rows. Before anyone saw the pick, MLX's read ends now, and the status word tells both ranks.
+    /// Nothing reads the tables for this row any more when it returns.
+    pub fn close(l: *Late) void {
+        _ = l.state.cmpxchgStrong(.waiting, .refused, .acq_rel, .acquire);
+        if (l.begun() == .given) l.pf.?.settle();
+        for (l.rows[0..l.n]) |*r| for ([_]*A{ &r.w, &r.s, &r.b, &r.told, &r.read }) |x| dsv41.hold(x, none);
+        l.closed.store(true, .release);
+        l.drop();
+    }
+
+    fn drop(l: *Late) void {
+        if (l.refs.fetchSub(1, .acq_rel) != 1) return;
+        if (l.pf) |pf| pf.finish();
+        _ = mlx.mlx_array_free(l.pick);
+        l.a.free(l.head);
+        l.a.destroy(l);
+    }
+
+    /// Whether both ranks read their rows: `told`, both parts, once a step that used them has ended.
+    pub fn check(told: A) !void {
+        try mlx.check(mlx.mlx_array_eval(told));
+        const n = mlx.mlx_array_size(told);
+        const bytes = mlx.mlx_array_data_uint8(told) orelse return error.EngramRead;
+        for ([_]usize{ 0, n / 2 }) |i| if (bytes[i] != 0) return error.EngramRead;
+    }
+
+    /// Fills table `ek`'s tensor on MLX's thread, once the pick is there and its read has ended.
+    fn fill(l: *Late, ek: usize, data: []align(4) u8) void {
+        while (l.state.load(.acquire) == .waiting) {
+            if (l.looking.swap(true, .acquire)) {
+                std.Thread.yield() catch {};
+                continue;
+            }
+            defer l.looking.store(false, .release);
+            var there = false;
+            if (mlx._mlx_array_is_available(&there, l.pick) == 0 and there) {
+                if (mlx.mlx_array_data_int32(l.pick)) |id| l.begin(@intCast(id[0]));
+            } else std.Thread.yield() catch {};
+        }
+        const z = l.rows[ek].shape;
+        @memset(data, 0);
+        data[0] = 1;
+        if (l.begun() != .given or !l.plant(ek)) return;
+        const x = l.pf.?.within(l.source.at, if (planted == .exchanged) l.n - 1 - ek else ek, most_ns) orelse return;
+        z.fillPart(x, data[0..z.part()]);
+        z.fillPlaces(x, @ptrCast(@as([]align(4) u8, @alignCast(data[z.part()..]))));
+    }
+
+    /// `planted` before table `ek`'s rows are taken. False: they are not to be read.
+    fn plant(l: *const Late, ek: usize) bool {
+        const t0 = round_gaps.now();
+        switch (planted) {
+            .slow => while (round_gaps.now() - t0 < 20 * std.time.ns_per_ms) std.Thread.yield() catch {},
+            .host_first => if (ek > 0) while (!l.closed.load(.acquire)) {
+                if (round_gaps.now() - t0 > most_ns) {
+                    host_waited.store(true, .release);
+                    break;
+                }
+                std.Thread.yield() catch {};
+            },
+            .unread => return ek == 0,
+            else => {},
+        }
+        return true;
+    }
+
+    fn of(ctx: ?*anyopaque) *Late {
+        return @ptrCast(@alignCast(ctx.?));
+    }
+    fn yes(_: ?*anyopaque) callconv(.c) bool {
+        return true;
+    }
+    fn tell(ctx: ?*anyopaque) callconv(.c) usize {
+        return of(ctx).pos;
+    }
+    fn seek(ctx: ?*anyopaque, off: i64, whence: c_int) callconv(.c) c_int {
+        const l = of(ctx);
+        const base: i64 = switch (whence) {
+            0 => 0,
+            1 => @intCast(l.pos),
+            else => @intCast(l.head.len + l.offset(l.n)),
+        };
+        l.pos = @intCast(base + off);
+        return 0;
+    }
+    fn read(ctx: ?*anyopaque, data: [*]u8, n: usize) callconv(.c) usize {
+        const l = of(ctx);
+        @memcpy(data[0..n], l.head[l.pos..][0..n]);
+        l.pos += n;
+        return n;
+    }
+    fn readAt(ctx: ?*anyopaque, data: [*]u8, n: usize, off: usize) callconv(.c) usize {
+        const l = of(ctx);
+        for (0..l.n) |ek| if (off == l.head.len + l.offset(ek)) l.fill(ek, @alignCast(data[0..n]));
+        return n;
+    }
+    fn write(_: ?*anyopaque, _: [*]const u8, _: usize) callconv(.c) usize {
+        return 0;
+    }
+    fn label(_: ?*anyopaque) callconv(.c) [*:0]const u8 {
+        return "a late Engram row";
+    }
+    fn free(ctx: ?*anyopaque) callconv(.c) void {
+        of(ctx).drop();
+    }
+    const vtable: mlx.mlx_io_vtable = .{ .is_open = yes, .good = yes, .tell = tell, .seek = seek, .read = read, .read_at_offset = readAt, .write = write, .label = label, .free = free };
+};

@@ -18,20 +18,20 @@ const A = mlx.mlx_array;
 /// pass reruns both ranks' whole program until no part changes (a part depends only on those before it, so a pass fixes
 /// at least one more). A part not there yet stands as zeros, or as this rank's own with `echo`, which the ranks' check of
 /// a prompt takes. Sums add in rank order on both ranks.
-const Group = struct {
+pub const Group = struct {
     var rank: usize = 0;
     var echo: bool = false;
     var cpu: ?mlx.mlx_stream = null;
     var parts: [2]std.ArrayList(A) = @splat(.empty);
     var prev: [2]std.ArrayList(A) = @splat(.empty);
     /// Each rank's collectives in this run, in their order: `S` a sum, `G` a gather.
-    var calls: [2]std.ArrayList(u8) = @splat(.empty);
+    pub var calls: [2]std.ArrayList(u8) = @splat(.empty);
 
     fn ops(r: u32) abi.DistOps {
         return .{ .rank = r, .world_size = 2, .all_sum = &sum, .all_gather = &gather };
     }
 
-    fn begin(r: usize) void {
+    pub fn begin(r: usize) void {
         rank = r;
         calls[r].clearRetainingCapacity();
         clear(&prev[r]);
@@ -122,7 +122,7 @@ fn same(a: A, b: A) !bool {
 }
 
 /// Both ranks' models over one pack.
-fn Pair(comptime P: type) type {
+pub fn Pair(comptime P: type) type {
     return struct {
         const Self = @This();
         arena: std.heap.ArenaAllocator,
@@ -130,7 +130,9 @@ fn Pair(comptime P: type) type {
         parsed: abi.Parsed = .{},
         ranks: [2]*P.Model = undefined,
 
-        fn open(self: *Self, comptime pack: anytype, with_drafter: bool) !void {
+        pub fn open(self: *Self, comptime pack: anytype, with_drafter: bool) !void {
+            // `Group` runs a call as the graph is built.
+            P.early.eager_link = true;
             self.* = .{ .arena = .init(testing.allocator), .td = testing.tmpDir(.{}) };
             errdefer self.arena.deinit();
             errdefer self.td.cleanup();
@@ -155,7 +157,8 @@ fn Pair(comptime P: type) type {
             }
         }
 
-        fn close(self: *Self) void {
+        pub fn close(self: *Self) void {
+            P.early.eager_link = false;
             for (self.ranks) |m| P.unload(m);
             Group.leave();
             P.config.freeParsed(&self.parsed);
@@ -164,7 +167,7 @@ fn Pair(comptime P: type) type {
         }
 
         /// Runs `program` (`run(rank, model)`) on both ranks until no collective's part changes.
-        fn settle(self: *Self, program: anytype) !void {
+        pub fn settle(self: *Self, program: anytype) !void {
             var passes: usize = 2;
             var pass: usize = 0;
             while (pass < passes) : (pass += 1) {
@@ -487,7 +490,7 @@ pub fn engramSteps(comptime P: type, comptime pack: anytype) !void {
     const prompt = [_]u32{ 11, 48, 85, 26, 63, 4, 41 };
     const Program = struct {
         const steps = 3;
-        /// Greedy steps as the host's rounds without drafts, layer 0 of each submitted early.
+        /// Greedy steps as the host's rounds without drafts, the first layers of each submitted early.
         early: bool = false,
         logits: [2][steps]A = @splat(@splat(.{ .ctx = null })),
         ids: [2][steps]u32 = @splat(@splat(0)),
@@ -563,7 +566,9 @@ pub fn engramSteps(comptime P: type, comptime pack: anytype) !void {
     try pair.settle(&early);
     try testing.expect(try early.alike(&want_early));
     try testing.expectEqualStrings(Group.calls[0].items, Group.calls[1].items);
-    try testing.expectEqual(want_early.gathers + 2 * Program.steps, early.gathers);
+    // The last step begins the first table's layer once more.
+    try testing.expect(dsv41.aheadLayers(pair.ranks[0].mdl) > pair.ranks[0].mdl.engrams[0].layer);
+    try testing.expectEqual(want_early.gathers + 2 * Program.steps + 1, early.gathers);
     for ([_]usize{ 2, 3, 5, 8, 9 }) |rows| try fewRows(P, &pair, halves, rows);
     const e = &pair.ranks[1].mdl.engrams[1];
     e.half = halves[0][1];

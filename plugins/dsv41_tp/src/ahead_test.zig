@@ -1,0 +1,269 @@
+//! More layers than layer 0 of a plain step begun behind the step before (`Dsv41Model.ahead`): the tokens and the state of layer 0 alone.
+
+const std = @import("std");
+const kit = @import("mlx_serve");
+const abi = kit.abi.plugin;
+const mlx = kit.mlx;
+const device = kit.mlx_device;
+const dsv41 = @import("deepseek_v41/deepseek_v41.zig");
+const late_rows = @import("deepseek_v41/late_rows.zig");
+const pair_test = @import("pair_test.zig");
+const draft_test = @import("draft_test.zig");
+const Group = pair_test.Group;
+const testing = std.testing;
+const gpa = std.heap.c_allocator;
+
+const A = mlx.mlx_array;
+
+/// What a step that takes begun layers can get wrong: the compressing layer's row (layer 2 in the release) is not taken, or those of layers 1
+/// and 2 are exchanged.
+const Fault = enum {
+    none,
+    late_row,
+    swapped,
+
+    fn plant(f: Fault, st: *const dsv41.State, b: *dsv41.Begun) void {
+        switch (f) {
+            .none => {},
+            .late_row => {
+                var was: dsv41.Untouched = .of(st, b.layers);
+                for (1..b.layers) |li| if (st.layers[li].comp != null) std.mem.swap(dsv41.Moved, &b.moved[li], &was.was[li]);
+                for (&was.was) |*v| v.clear();
+            },
+            .swapped => std.mem.swap(dsv41.Moved, &b.moved[1], &b.moved[2]),
+        }
+    }
+};
+
+/// The state's side alone, on rows made up for each layer, so it needs no GPU: `n` layers of a step begun, then let go or
+/// taken, at every parity of the pool and past the window's end. A fault in what they moved must show.
+pub fn states(mdl: *dsv41.Dsv41Model) !void {
+    for ([_]usize{ 2, 4 }) |want| for (1..40) |before| {
+        const n = @min(want, mdl.n_layers - 1);
+        for ([_]Fault{ .none, .late_row, .swapped }) |fault| {
+            // Layer 2 is the first with more than a window.
+            if (fault != .none and n < 3) continue;
+            var plain = try dsv41.initState(mdl, gpa);
+            defer plain.deinit();
+            var st = try dsv41.initState(mdl, gpa);
+            defer st.deinit();
+            for (0..before) |t| for ([_]*dsv41.State{ &plain, &st }) |x| try draft_test.step(mdl, x, t, t);
+            const old = try draft_test.digest(mdl, &st);
+            var begun: dsv41.Begun = .{};
+            defer begun.clear();
+            // One for a token that does not come, then the right one.
+            for ([_]usize{ 1000, before }) |id| {
+                begun.clear();
+                var was: dsv41.Untouched = .of(&st, n);
+                try draft_test.layers(mdl, &st, before, id, 0, n);
+                was.back(&st, &begun);
+                try testing.expectEqual(n, begun.layers);
+                try testing.expectEqual(old, try draft_test.digest(mdl, &st));
+            }
+            fault.plant(&st, &begun);
+            begun.adopt(&st);
+            try draft_test.layers(mdl, &st, before, before, n, st.layers.len);
+            try st.hist.append(gpa, @intCast(before));
+            st.n += 1;
+            try draft_test.step(mdl, &plain, before, before);
+            const right = try draft_test.digest(mdl, &plain) == try draft_test.digest(mdl, &st);
+            try testing.expectEqual(fault == .none, right);
+        }
+    };
+}
+
+/// The steps where something comes between: a token that was not the pick, another request's step before, a stop token whose
+/// turn goes on.
+const Events = struct { count: usize, wrong: usize = none, other: usize = none, stop: usize = none };
+const none = 99;
+const most_steps = 12;
+/// Between any two of them layers are begun and taken.
+const every: Events = .{ .count = most_steps, .wrong = 4, .other = 7, .stop = 9 };
+
+/// Plain steps as the host's rounds, a round with drafts behind them, and a request that ends with layers begun.
+fn Steps(comptime P: type) type {
+    return struct {
+        prompt: []const u32,
+        /// Each rank's layers.
+        layers: [2]usize,
+        /// Planted in the layers each step begins.
+        fault: Fault = .none,
+        drafts: bool,
+        events: Events,
+        ids: [2][most_steps]u32 = @splat(@splat(0)),
+        left: [2][most_steps + 1]u64 = @splat(@splat(0)),
+        last: [2]abi.Round = @splat(.{}),
+        tally: [2]P.early.Tally = undefined,
+
+        pub fn run(o: *@This(), r: usize, m: *P.Model) !void {
+            P.early.set(P.early.plain);
+            defer P.early.set(0);
+            m.mdl.ahead = o.layers[r];
+            defer m.mdl.ahead = P.early.most_ahead;
+            m.ahead.clear();
+            defer m.ahead.clear();
+            const n: u32 = @intCast(o.prompt.len);
+            for ([_]u32{ 1, 2, 3 }) |slot| _ = mlx.mlx_array_free(try P.forward(m, slot, o.prompt, 0, .last_row, null));
+            var id: u32 = 5;
+            for (0..o.events.count) |t| {
+                if (t == o.events.wrong) id = (id + 9) % 96;
+                // Another request's step, then a wide one of two others.
+                if (t == o.events.other) {
+                    _ = mlx.mlx_array_free(try P.forward(m, 2, &.{3}, n, .last_row, null));
+                    _ = mlx.mlx_array_free(try P.together(m, &.{ 2, 3 }, &.{ 4, 6 }, .last_row));
+                }
+                const pos: u32 = n + @as(u32, @intCast(t));
+                var stops: [256]u32 = undefined;
+                for (&stops, 0..) |*s, i| s.* = @intCast(i);
+                const f: abi.Forward = .{ .mode = .decode, .rows = 1, .tokens = .of(&.{id}), .slots = .of(&.{1}), .positions = .of(&.{pos}), .accept_cap = 0, .stop_ids = if (t == o.events.stop) .of(&stops) else .{} };
+                var out: abi.ForwardOut = .{};
+                if (late_rows.planted == .unread) try P.plain(m, &f, &out) else try testing.expect(P.drafter.step(m, &f, &out).isOk());
+                if (o.fault != .none and m.first.rows == 1) o.fault.plant(m.slots.get(1).?, &m.first.begun);
+                try testing.expectEqual(pos + 1, out.round.position);
+                id = out.round.next_token;
+                if (t == o.events.stop and id < stops.len) try testing.expectEqual(0, m.first.rows);
+                o.ids[r][t] = id;
+                o.left[r][t] = try draft_test.digest(m.mdl, m.slots.get(1).?);
+            }
+            o.tally[r] = m.slots.get(1).?.tally;
+            if (o.drafts) {
+                const f: abi.Forward = .{ .mode = .decode, .rows = 1, .tokens = .of(&.{id}), .slots = .of(&.{1}), .positions = .of(&.{n + @as(u32, @intCast(o.events.count))}), .accept_cap = 3 };
+                var out: abi.ForwardOut = .{};
+                try testing.expect(P.drafter.step(m, &f, &out).isOk());
+                o.last[r] = out.round;
+            }
+            o.left[r][o.events.count] = try draft_test.digest(m.mdl, m.slots.get(1).?);
+            for ([_]u32{ 1, 2, 3 }) |slot| P.table.release_slot.?(m, slot);
+        }
+
+        /// `rank`'s tokens and states are those of `want`, and its count of begun layers is right.
+        fn expect(o: *const @This(), want: *const @This(), rank: usize, most: usize) !void {
+            try testing.expectEqual(want.ids[rank], o.ids[rank]);
+            try testing.expectEqual(want.left[rank], o.left[rank]);
+            try testing.expectEqualDeep(want.last[rank], o.last[rank]);
+            const t = o.tally[rank];
+            // Every step begins. Not taken: the first and those behind an event. A stop id past the list ends nothing.
+            const e = o.events;
+            const stopped = e.stop < e.count and o.ids[rank][e.stop] < 256;
+            const lost = 1 + @as(usize, @intFromBool(e.wrong < e.count)) + @intFromBool(e.other < e.count) + @intFromBool(stopped);
+            try testing.expectEqualDeep(P.early.Tally.Count{ .ran = @intCast(e.count), .begun = @intCast(e.count), .taken = @intCast(e.count - lost) }, t.step);
+            try testing.expectEqual(e.count * @min(o.layers[rank], most), t.layers);
+        }
+    };
+}
+
+fn promptOf(out: []u32) void {
+    for (out, 0..) |*t, i| t.* = @intCast((i * 37 + 11) % 96);
+}
+
+/// `most`: the layers the pack lets a step begin. Two ranks, whose link needs a pass for each call behind the first that is new,
+/// so the steps are few. `lazy` has them all.
+pub fn steps(comptime P: type, comptime pack: anytype, most: usize, events: Events, layers: []const usize) !void {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    var pair: pair_test.Pair(P) = undefined;
+    try pair.open(pack, true);
+    defer pair.close();
+    var prompt: [33]u32 = undefined;
+    promptOf(&prompt);
+    const model = pair.ranks[0].mdl;
+    const drafts = model.dspark != null and events.stop != none;
+    try testing.expectEqual(most, dsv41.aheadLayers(model));
+    var want: Steps(P) = .{ .prompt = &prompt, .layers = .{ 1, 1 }, .drafts = drafts, .events = events };
+    try pair.settle(&want);
+    for (layers) |n| {
+        var got: Steps(P) = .{ .prompt = &prompt, .layers = .{ n, n }, .drafts = drafts, .events = events };
+        try pair.settle(&got);
+        for (0..2) |r| try got.expect(&want, r, most);
+        try testing.expectEqualStrings(Group.calls[0].items, Group.calls[1].items);
+    }
+    // Unlike numbers that nobody compared: the ranks' calls part.
+    var unlike: Steps(P) = .{ .prompt = &prompt, .layers = .{ 4, 2 }, .drafts = drafts, .events = events };
+    for (pair.ranks, 0..) |m, r| {
+        Group.begin(r);
+        unlike.run(r, m) catch {};
+    }
+    if (std.mem.eql(u8, Group.calls[0].items, Group.calls[1].items)) return error.FaultNotSeen;
+}
+
+pub const few: Events = .{ .count = 4 };
+/// Every event once, on two ranks.
+pub const each: Events = .{ .count = 6, .wrong = 2, .other = 4, .stop = 4 };
+
+/// A link whose other rank sends what this one does, on the stream and at the time the server's link runs.
+const Echo = struct {
+    fn call(comptime gathers: bool) *const fn (?*anyopaque, abi.Array, *abi.Array) callconv(.c) abi.Verdict {
+        return &struct {
+            fn f(_: ?*anyopaque, x: abi.Array, out: *abi.Array) callconv(.c) abi.Verdict {
+                const s = mlx.mlx_default_cpu_stream_new();
+                defer _ = mlx.mlx_stream_free(s);
+                const a: A = .{ .ctx = x.ctx };
+                var o = mlx.mlx_array_new();
+                const rc = if (gathers) blk: {
+                    const two = mlx.mlx_vector_array_new_data(&[_]A{ a, a }, 2);
+                    defer _ = mlx.mlx_vector_array_free(two);
+                    break :blk mlx.mlx_concatenate_axis(&o, two, 0, s);
+                } else mlx.mlx_add(&o, a, a, s);
+                if (rc != 0) return .refuse(.failed, "echo");
+                out.* = .{ .ctx = o.ctx };
+                return .ok;
+            }
+        }.f;
+    }
+};
+
+/// One rank over `Echo`: here the pick, the begun layers and the late row meet in the order they have on the pair. Every number of
+/// layers with every event, also with the host held until the begun layers have run, as MLX may hold it in a submission.
+pub fn lazy(comptime P: type, comptime pack: anytype, most: usize) !void {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    var pair: pair_test.Pair(P) = undefined;
+    try pair.open(pack, true);
+    defer pair.close();
+    defer P.early.host_waits = false;
+    defer late_rows.planted = .none;
+    P.early.eager_link = false;
+    P.dist.* = .{ .rank = 0, .world_size = 2, .all_sum = Echo.call(false), .all_gather = Echo.call(true) };
+    var prompt: [97]u32 = undefined;
+    promptOf(&prompt);
+    const m = pair.ranks[0];
+    const drafts = m.mdl.dspark != null;
+    try testing.expectEqual(most, dsv41.aheadLayers(m.mdl));
+    var want: Steps(P) = .{ .prompt = &prompt, .layers = .{ 1, 1 }, .drafts = drafts, .events = every };
+    try want.run(0, m);
+    for ([_]usize{ 1, 2, 4 }) |n| for ([_]bool{ false, true }) |held| {
+        P.early.host_waits = held;
+        defer P.early.host_waits = false;
+        var got: Steps(P) = .{ .prompt = &prompt, .layers = .{ n, n }, .drafts = drafts, .events = every };
+        try got.run(0, m);
+        try got.expect(&want, 0, most);
+    };
+    for ([_]Fault{ .late_row, .swapped }) |fault| {
+        var bad: Steps(P) = .{ .prompt = &prompt, .layers = .{ 4, 4 }, .fault = fault, .drafts = drafts, .events = every };
+        bad.run(0, m) catch continue;
+        if (std.meta.eql(bad.left[0], want.left[0])) return error.FaultNotSeen;
+    }
+    if (m.mdl.engrams.len < 2) return;
+    // Rows 20 ms late, and the second table's only once the host has submitted the whole step: the same words. Then the faults.
+    late_rows.host_waited.store(false, .release);
+    for ([_]@TypeOf(late_rows.planted){ .slow, .host_first, .exchanged, .old, .unread }) |plant| {
+        late_rows.planted = plant;
+        defer late_rows.planted = .none;
+        var got: Steps(P) = .{ .prompt = &prompt, .layers = .{ 4, 4 }, .drafts = drafts, .events = every };
+        const ran = got.run(0, m);
+        switch (plant) {
+            .slow, .host_first => {
+                try ran;
+                try got.expect(&want, 0, most);
+                try testing.expect(!late_rows.host_waited.load(.acquire));
+            },
+            .unread => {
+                try testing.expectError(error.EngramRead, ran);
+                m.first.clear();
+                for ([_]u32{ 1, 2, 3 }) |slot| P.table.release_slot.?(m, slot);
+            },
+            else => {
+                try ran;
+                if (std.meta.eql(got.left[0], want.left[0])) return error.FaultNotSeen;
+            },
+        }
+    }
+}

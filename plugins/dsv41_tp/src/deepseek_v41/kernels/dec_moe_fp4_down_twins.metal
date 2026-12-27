@@ -1,16 +1,16 @@
 // Two columns per four lanes. Reuse each activation load and conversion
 // across both, with one independent dot and scale accumulator per column.
+// The shared expert's two columns have a simdgroup each, TOPK and TOPK + 1.
 const uint r = threadgroup_position_in_grid.y;
 const uint sgi = simdgroup_index_in_threadgroup;
 const uint lane = thread_index_in_simdgroup;
 const uint first = lane & 3u, c = lane >> 2;
 const uint d0 = threadgroup_position_in_grid.x * 2 * NC;
 threadgroup float part[2 * NC * (TOPK + 1)];
-const device T* xs = x + sgi * K;
+const device T* xs = x + metal::min(sgi, uint(TOPK)) * K;
 float2 acc = float2(0.0f);
-if (sgi == uint(TOPK)) {
-  acc.x = dec_fp4_down_shared<K, T>(sw, sscales, d0 + c, xs, first, 4u);
-  acc.y = dec_fp4_down_shared<K, T>(sw, sscales, d0 + c + NC, xs, first, 4u);
+if (sgi >= uint(TOPK)) {
+  acc.x = dec_fp4_down_shared<K, T>(sw, sscales, d0 + c + (sgi - uint(TOPK)) * NC, xs, first, 4u);
 } else {
   const size_t row = size_t(inds[sgi]) * N + d0 + c;
   const device uint4* wp = (const device uint4*)w + row * (K / 32);
@@ -40,6 +40,8 @@ acc.y += simd_shuffle_xor(acc.y, ushort(2));
 acc.x += simd_shuffle_xor(acc.x, ushort(1));
 acc.y += simd_shuffle_xor(acc.y, ushort(1));
 if (first == 0) {
-  part[c * (TOPK + 1) + sgi] = acc.x;
-  part[(c + NC) * (TOPK + 1) + sgi] = acc.y;
+  if (sgi < uint(TOPK)) {
+    part[c * (TOPK + 1) + sgi] = acc.x;
+    part[(c + NC) * (TOPK + 1) + sgi] = acc.y;
+  } else part[(c + (sgi - uint(TOPK)) * NC) * (TOPK + 1) + TOPK] = acc.x;
 }

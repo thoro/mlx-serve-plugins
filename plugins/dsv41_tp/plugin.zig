@@ -19,6 +19,7 @@ const dspark = @import("src/deepseek_v41/dspark.zig");
 const round = @import("src/deepseek_v41/round.zig");
 const round_gaps = @import("src/deepseek_v41/round_gaps.zig");
 const early_work = @import("src/deepseek_v41/start.zig");
+const late_rows = @import("src/deepseek_v41/late_rows.zig");
 const shadow = @import("src/deepseek_v41/shadow.zig");
 const sampled = @import("src/deepseek_v41/sampled.zig");
 const ablation = @import("src/deepseek_v41/ablation.zig");
@@ -30,7 +31,7 @@ const fixture = @import("src/deepseek_v4/fixture.zig");
 pub const config = @import("config.zig");
 
 /// Shown at install and in Settings.
-pub const version = "0.6.4";
+pub const version = "0.6.5";
 
 pub const plugin = kit.sdk.Plugin{
     .name = "dsv41_tp",
@@ -134,8 +135,9 @@ const Ahead = struct {
     }
 };
 
-/// Layer 0 submitted before its step or round (`start`), for the request at `pos` whose next token is `id`: `rows` of it, one
-/// for a plain step, a round's whole width behind the drafts in `Ahead`. None: 0. Whatever else runs next lets it go.
+/// The first layers submitted before their step, or layer 0 before its round (`start`), for the request at `pos` whose next
+/// token is `id`: `rows` of it, one for a plain step, a round's whole width behind the drafts in `Ahead`. None: 0. Whatever
+/// else runs next lets it go.
 const First = struct {
     slot: u32 = 0,
     pos: usize = 0,
@@ -147,7 +149,7 @@ const First = struct {
         return if (o.rows > 0 and o.slot == slot and o.pos == pos and o.id == id) &o.begun else null;
     }
 
-    fn clear(o: *First) void {
+    pub fn clear(o: *First) void {
         o.begun.clear();
         o.rows = 0;
     }
@@ -649,36 +651,61 @@ fn draftStep(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callco
     return .ok;
 }
 
-/// A plain step as a round without drafts: the forward `extendLast` runs, its pick on both ranks, one wait. Layer 0 of the
-/// step after it goes out behind the head, from the pick on the GPU.
+/// A plain step as a round without drafts: the forward `extendLast` runs, its pick on both ranks, one wait. The first
+/// layers of the step after it go out behind the head, from the pick on the GPU.
 fn plainRound(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
     const slot = f.slots.slice()[0];
     const id = f.tokens.slice()[0];
     const st = m.at(slot, f.positions.slice()[0]).?;
     m.ahead.clear();
     try shadowStep(m, slot, st, id);
+    // Both ranks' word on the late rows this step's layers read.
+    var told: [late_rows.most]A = @splat(.{ .ctx = null });
+    defer for (&told) |*x| dsv41.hold(x, .{ .ctx = null });
+    const layers = dsv41.aheadLayers(m.mdl);
+    const reads = m.mdl.engrams.len > 0 and m.mdl.engrams[0].layer < layers;
+    var twin: A = .{ .ctx = null };
+    defer dsv41.hold(&twin, .{ .ctx = null });
     const pick = blk: {
         defer m.first.clear();
         const begun = if (m.first.rows == 1) m.first.match(slot, st.n, id) else null;
-        const pick = try dsv41.stepPick(m.mdl, gpa, st, id, &.{ .begun = begun, .mask = .{ .ctx = f.suppress_mask.ctx } });
+        const pick = try dsv41.stepPick(m.mdl, gpa, st, id, &.{ .begun = begun, .mask = .{ .ctx = f.suppress_mask.ctx }, .twin = if (reads) &twin else null });
         st.tally.step.ran += 1;
         st.tally.step.taken += @intFromBool(begun != null);
+        if (begun) |b| if (b.late) |l| for (&told, &l.rows) |*x, *r| dsv41.hold(x, r.told);
         break :blk pick;
     };
     defer _ = mlx.mlx_array_free(pick);
     const begins = dsv41.canBegin(m.mdl, st, 1);
     if (begins) {
-        try dsv41.beginStep(m.mdl, gpa, st, pick, &m.first.begun);
+        const late = if (reads) blk: {
+            const own = twin;
+            twin = .{ .ctx = null };
+            var shapes: [late_rows.most]late_rows.Shape = undefined;
+            break :blk try late_rows.Late.open(gpa, dsv41.lateShapes(m.mdl, &shapes), dsv41.lateSource(m.mdl, st), own);
+        } else null;
+        m.first.begun.late = late;
+        if (late) |l| if (early_work.eager_link) try l.settle(try picked(pick));
+        try dsv41.beginStep(m.mdl, gpa, st, pick, layers, &m.first.begun);
         st.tally.step.begun += 1;
+        st.tally.layers += @intCast(layers);
+        if (early_work.host_waits) try dsv41.evalAll(&.{m.first.begun.x});
     }
-    try dsv41.evalAll(&.{pick});
-    const next: u32 = @intCast((mlx.mlx_array_data_int32(pick) orelse return error.NoData)[0]);
+    const next = try picked(pick);
+    // The GPU and both links wait for this row. Mostly MLX's thread has begun its read by now.
+    if (m.first.begun.late) |l| try l.settle(next);
+    for (told) |x| if (x.ctx != null) try late_rows.Late.check(x);
     if (begins) {
         m.first = .{ .slot = slot, .pos = st.n, .id = next, .rows = 1, .begun = m.first.begun };
         if (std.mem.indexOfScalar(u32, f.stop_ids.slice(), next) != null) m.first.clear();
     }
     out.round = .{ .n = 1, .accepted = 0, .next_token = next, .rows = 1, .position = st.n };
     out.round.tokens[0] = id;
+}
+
+fn picked(pick: A) !u32 {
+    try dsv41.evalAll(&.{pick});
+    return @intCast((mlx.mlx_array_data_int32(pick) orelse return error.NoData)[0]);
 }
 
 /// `early_work.shadow`: drafts for the plain step of `id` at `st`'s end and only watches what becomes of them.
@@ -1042,6 +1069,7 @@ const pair_test = @import("src/pair_test.zig");
 const batch_test = @import("src/batch_test.zig");
 const draft_test = @import("src/draft_test.zig");
 const lone_test = @import("src/lone_test.zig");
+const ahead_test = @import("src/ahead_test.zig");
 
 fn noCollective(_: ?*anyopaque, _: abi.Array, _: *abi.Array) callconv(.c) Verdict {
     return Verdict.refuse(.failed, "no collective in a test");
@@ -1292,6 +1320,8 @@ const Driven = struct {
     pub const unload = plugin_file.unload;
     pub const dist = &plugin_file.dist;
     pub const together = runBatch;
+    /// A plain step whose failure is the test's own, so it is not logged.
+    pub const plain = plainRound;
 
     pub fn agree(ids: []const u32, pics: []const u64, want: abi.Logits) !void {
         _ = try checkRanksAgree(ids, pics, want, false);
@@ -1374,6 +1404,38 @@ test "dsv41_tp start: layer 0 can run ahead behind a prompt of any length" {
         for ([_]usize{ 1, dsv41.RING_SLACK }) |rows| try testing.expect(dsv41.canBegin(&mdl, &st, rows));
         try testing.expect(!dsv41.canBegin(&mdl, &st, dsv41.RING_SLACK + 1));
     }
+}
+
+test "dsv41_tp ahead: layers begun and let go leave the state as it was, taken they leave the step's" {
+    var p: abi.Parsed = .{};
+    try parsedFixture(&p);
+    defer config.freeParsed(&p);
+    var mdl: dsv41.Dsv41Model = undefined;
+    const m = bareModel(&mdl, config.of(&p));
+    defer _ = mlx.mlx_stream_free(m.s);
+    try ahead_test.states(&mdl);
+}
+
+// A pack without a drafter runs no round, so it begins nothing.
+test "dsv41_tp ahead: a pair's steps with 2 and 4 layers begun give the tokens and state of layer 0 alone" {
+    try ahead_test.steps(Driven, fixture.v41DsparkFiles, 4, ahead_test.few, &.{ 2, 4 });
+    try ahead_test.steps(Driven, fixture.v41EngramDsparkFiles, 3, ahead_test.few, &.{ 2, 4 });
+}
+
+test "dsv41_tp ahead: a pair whose begun layers are thrown away at a wrong token, another request, a stop and a draft round" {
+    try ahead_test.steps(Driven, fixture.v41EngramDsparkFiles, 3, ahead_test.each, &.{4});
+}
+
+// The release packs' drafter reads layer 3, so no more than 3 are begun.
+test "dsv41_tp ahead: the same on the release kernels, with the Engram halves, late windows and sparse hand-overs" {
+    try ahead_test.steps(Driven, fixture.v41ReleaseEngramFiles, 3, ahead_test.few, &.{4});
+    try ahead_test.steps(Driven, fixture.v41ReleaseDsparkFiles, 3, ahead_test.few, &.{ 2, 4 });
+}
+
+test "dsv41_tp ahead: the same on a link that runs with the GPU, also with a host that is held until the begun layers have run" {
+    try ahead_test.lazy(Driven, fixture.v41EngramDsparkFiles, 3);
+    try ahead_test.lazy(Driven, fixture.v41DsparkFiles, 4);
+    try ahead_test.lazy(Driven, fixture.v41ReleaseEngramFiles, 3);
 }
 
 test "dsv41_tp batch: a row beside 1 to 34 others keeps its bytes in any company" {
@@ -1544,6 +1606,7 @@ test {
     _ = @import("src/deepseek_v41/expert_vote.zig");
     _ = @import("src/deepseek_v41/round_gaps.zig");
     _ = early_work;
+    _ = late_rows;
     _ = shadow;
     _ = sampled;
     _ = @import("src/deepseek_v41/vision.zig");
@@ -1557,8 +1620,16 @@ test {
     _ = @import("src/deepseek_v41/prompt/woa_bands.zig");
 }
 
-test "dsv41_tp lone row: the router on pairs gives the words of the router that more rows take" {
+test "dsv41_tp lone row: the router that reads eight neighbours at once gives the words of the router that more rows take" {
     try lone_test.router(Driven, fixture.v41ReleaseFiles);
+}
+
+test "dsv41_tp lone row: the first launch without its mixes and the mixes beside give the words of the launch that more rows take" {
+    try lone_test.mixes(Driven, fixture.v41ReleaseFiles);
+}
+
+test "dsv41_tp lone row: wo_b on the kit's kernel stays within its rounding" {
+    try lone_test.output(Driven, fixture.v41ReleaseFiles);
 }
 
 test "dsv41_tp lone row: wq_b on twice the threadgroups gives the words of the launch that more rows take" {

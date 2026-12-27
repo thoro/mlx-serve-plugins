@@ -86,9 +86,16 @@ pub fn rewinds(mdl: *dsv41.Dsv41Model) !void {
 
 /// Token `id` at position `n`: what a one-row step moves in each layer, with rows made from the id.
 pub fn step(mdl: *dsv41.Dsv41Model, st: *dsv41.State, n: usize, id: usize) !void {
+    try layers(mdl, st, n, id, 0, st.layers.len);
+    try st.hist.append(gpa, @intCast(id));
+    st.n += 1;
+}
+
+/// The part of layers `[lo, hi)` in `step`.
+pub fn layers(mdl: *dsv41.Dsv41Model, st: *dsv41.State, n: usize, id: usize, lo: usize, hi: usize) !void {
     var sc = dsv41.Scope.init(gpa, mdl.s);
     defer sc.deinit();
-    for (st.layers, 0..) |*ls, li| {
+    for (st.layers[lo..hi], lo..) |*ls, li| {
         if (st.verify) |*v| v.mark(li, n - v.n0, ls);
         const value = try sc.f(@floatFromInt(id * 64 + li));
         try ls.win.write(try filled(&sc, value, ls.win.width), n, mdl.s);
@@ -103,8 +110,6 @@ pub fn step(mdl: *dsv41.Dsv41Model, st: *dsv41.State, n: usize, id: usize) !void
         try comp.append(pooled, mdl.s);
         if (ls.idx_k) |*x| try x.append(try filled(&sc, value, x.width), mdl.s);
     }
-    try st.hist.append(gpa, @intCast(id));
-    st.n += 1;
 }
 
 fn filled(sc: *dsv41.Scope, value: A, width: usize) !A {

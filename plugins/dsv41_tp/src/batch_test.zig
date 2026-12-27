@@ -492,7 +492,7 @@ const projected = [_][]const u8{ "h", "qa", "kv", "iw", "comp", "z", "q", "q_idx
 fn projectionOutputs(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, x: A, pre: A, pos: A) ![projected.len]A {
     const dkern = @import("deepseek_v41/decode/decode.zig");
     const ly = &m.layers[1]; // ratio two, including the indexer and f32 compressor.
-    const a = try dkern.in_proj.run(sc, &m.dec.in_proj, m, ly, x, pre) orelse return error.DeclinedInput;
+    const a = try dkern.in_proj.run(sc, &m.dec.in_proj, m, ly, x, pre, true) orelse return error.DeclinedInput;
     const w = try dkern.wq_b.run(sc, m, m.dec.wq_b, ly, a.qa, a.kv, a.z, pos) orelse return error.DeclinedQuery;
     return .{ a.h, a.qa, a.kv, a.iw.?, a.comp.?, a.z, w.q, w.q_idx.?, w.kv_row, w.sa.pre, w.sa.post, w.sa.comb };
 }

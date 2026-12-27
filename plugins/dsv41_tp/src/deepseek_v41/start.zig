@@ -4,7 +4,7 @@
 //! The order of the link calls, alike on both ranks. `E`: a table's rows (gather), `S`: a layer's two sums, `H`: the head
 //! (gather), `D`: the drafter's sums and gathers.
 //!   plain step, off:       E1 S0 S1 .. H | wait, wait | E1 S0 ..
-//!   plain step, `plain`:   E1 S1 .. H S0' | wait | E1 S1 .. H S0'     (S0': layer 0 of the next step)
+//!   plain step, `plain`:   EN SN .. H S0' E1' S1' .. | wait | SN ..   (': the next step's first N layers; E1' is a late row, late_rows.zig)
 //!   round, off:            S0 E1 S1 .. H | wait | D | wait | S0 E1 ..
 //!   round, `drafter`:      S0 E1 S1 .. H D | wait, wait | S0 E1 ..
 //!   round, `layer`:        E1 S1 .. H D S0' | wait | E1 S1 ..
@@ -14,7 +14,7 @@
 const std = @import("std");
 const kit = @import("mlx_serve");
 
-/// A lone request's plain step is a round without drafts: one wait, and layer 0 of the next step behind the head.
+/// A lone request's plain step is a round without drafts: one wait, and the first layers of the next step behind the head.
 pub const plain: u8 = 1;
 /// The drafter starts from the accept count on the GPU.
 pub const drafter: u8 = 2;
@@ -23,6 +23,13 @@ pub const drafter: u8 = 2;
 pub const layer: u8 = 4;
 /// A test: plain steps draft too, nothing uses the drafts, and a log line tells how many were right.
 pub const shadow: u8 = 8;
+
+/// The most layers of the next plain step that are begun ahead (`Dsv41Model.ahead`).
+pub const most_ahead = 4;
+/// For tests: a link that runs a call when the graph is built. The late row must then be given before it is asked for.
+pub var eager_link = false;
+/// For tests: the host waits for the begun layers before it looks at the pick, as MLX may make it.
+pub var host_waits = false;
 
 /// What the ranks compare for a setting that is no such sum.
 pub const unknown: u8 = 255;
@@ -56,10 +63,12 @@ pub fn on(part: u8) bool {
 /// What one request's steps and rounds did with the work submitted early. One that was begun and not taken was thrown away.
 pub const Tally = struct {
     pub const Count = struct { ran: u32 = 0, begun: u32 = 0, taken: u32 = 0 };
-    /// Plain steps that waited once, and their layer 0.
+    /// Plain steps that waited once, and the layers they began.
     step: Count = .{},
     /// Draft rounds, and their layer 0.
     round: Count = .{},
+    /// The layers all those plain steps began.
+    layers: u32 = 0,
     /// Rounds that started the next drafts behind their trunk.
     drafts: u32 = 0,
 
@@ -67,7 +76,7 @@ pub const Tally = struct {
     pub fn end(t: *const Tally, slot: u32) void {
         if ((setting orelse 0) == 0 or t.step.ran + t.round.ran == 0) return;
         const s, const r = .{ t.step, t.round };
-        kit.log.info("[start] slot={d} steps={d} begun={d} taken={d} thrown={d} rounds={d} begun={d} taken={d} thrown={d} drafts={d}\n", .{ slot, s.ran, s.begun, s.taken, s.begun - s.taken, r.ran, r.begun, r.taken, r.begun - r.taken, t.drafts });
+        kit.log.info("[start] slot={d} steps={d} begun={d} taken={d} thrown={d} rounds={d} begun={d} taken={d} thrown={d} drafts={d} layers={d}\n", .{ slot, s.ran, s.begun, s.taken, s.begun - s.taken, r.ran, r.begun, r.taken, r.begun - r.taken, t.drafts, t.layers });
     }
 };
 

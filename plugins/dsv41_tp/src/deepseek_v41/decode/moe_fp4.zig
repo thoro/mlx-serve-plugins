@@ -13,8 +13,8 @@ const A = mlx.mlx_array;
 
 pub const UP_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_moe_fp4_up.metal");
 pub const DOWN_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_moe_fp4_down.metal");
-/// `DOWN_SOURCE` for one row and NC = 8, two columns to four lanes: an activation is read once for both. A column's units,
-/// their order and its reduction (index bit 1, then bit 0) are `DOWN_SOURCE`'s.
+/// `DOWN_SOURCE` for one row and NC = 8, two columns to four lanes: an activation is read once for both, and the shared
+/// expert's two columns have a simdgroup each. A column's units, their order and its reduction (index bit 1, then bit 0) are `DOWN_SOURCE`'s.
 pub const DOWN_TWINS_SOURCE = dsv41.patched(
     dsv41.replaced(DOWN_SOURCE, "const uint r = threadgroup_position_in_grid.y;", "threadgroup_barrier(", kernelSource("plugins/deepseek_v41/kernels/dec_moe_fp4_down_twins.metal") ++ "\n"),
     "lane < uint(NC * HC)",
@@ -222,8 +222,8 @@ pub fn runDown(sc: *dsv41.Scope, kern: Kernels, R: usize, K: usize, N: usize, hc
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     const shape = [_]c_int{ ci(R), ci(hc), ci(N) };
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &shape, shape.len, .bfloat16));
-    const tg = 32 * (topk + 1);
     const twins = downTwins(sc.lone, R, N, hc, nc);
+    const tg = 32 * (topk + 1 + @intFromBool(twins));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(N / (if (twins) 2 * nc else nc) * tg), ci(R), 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, ci(tg), 1, 1));
     inline for (.{ .{ "K", K }, .{ "N", N }, .{ "TOPK", topk }, .{ "HC", hc }, .{ "NC", nc } }) |t| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, t[0], ci(t[1])));

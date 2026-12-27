@@ -186,6 +186,24 @@ The vote acts only in rounds of 33 rows and more. One user never has that many, 
 
 Prompts of 256K and 512K tokens were last measured for [`pair-20261227`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261227).
 
+## Changes from 0.6.4 to 0.6.5
+
+One user without drafts gets each token sooner again. Two M5 Ultra with 80 GPU cores each, greedy, µs a token saved by each part:
+
+| Part | Saved |
+|---|---|
+| Up to four layers of the next step start before the host has read the token, where 0.6.4 started one. The rows of both Engram tables come late and hold nobody | 217 |
+| The router reads eight neighbours of its row and gate at once, in a shorter kernel | 191 to 196 |
+| The attention's last product runs on the server's one-row kernel | 145 to 148 |
+| The experts' last product gives each of the shared expert's two outputs a SIMD group | 11 to 28 |
+| The mixes of a layer's stream are computed beside its attention | 21 to 22 |
+
+Each was measured in a trial build, not in this version, and they need not add up. The first part needs a server that sends a step's message
+past the queue of the link; without that it can cost time. All but the attention's last product keep their words. That one adds in another order, so a reply can
+differ from 0.6.4's; its error against float64 is the same.
+
+The router is no longer held a second time: 157 MB less on each Mac than 0.6.4.
+
 ## Changes from 0.6.3 to 0.6.4
 
 One user without drafts gets each token sooner, in the same words. Two M5 Ultra with 80 GPU cores each, greedy, µs a token
@@ -267,13 +285,13 @@ switches all of it off, and both Macs need the same value, a sum of 1, 2, 4 and 
 
 | Part | Effect |
 |---|---|
-| `1` | A greedy plain step waits for the GPU once, and layer 0 of the next step runs behind it. Needs a server that knows `NativeDrafter.plain_rounds`; with a library built for any other it stays off. Same tokens. |
+| `1` | A greedy plain step waits for the GPU once, and up to four layers of the next step run behind it. Needs a server that knows `NativeDrafter.plain_rounds`; with a library built for any other it stays off. Same tokens. |
 | `2` | A draft round starts the next drafts before the host has read the last ones' result. Same tokens. |
 | `4` | Layer 0 of the next round runs before the host has chosen how many drafts it verifies. Rounds like a wider round, so a reply can differ. |
 | `8` | Plain steps draft too, nothing uses the drafts, and rank 0 logs a `[shadow]` line for each block. Slower: for counting only. |
 
-With it on, each request ends with a `[start]` line in both logs: the plain steps that waited once, how many layers 0 they
-began, took and threw away, the same for the draft rounds, and the rounds that started the next drafts early.
+With it on, each request ends with a `[start]` line in both logs: the plain steps that waited once, how many next steps they
+began, took and threw away, the same for the draft rounds, the rounds that started the next drafts early, and the layers all plain steps began.
 
 ## Changes from 0.5.1 to 0.6.0
 
@@ -319,9 +337,11 @@ pair need an M5 or later and skip elsewhere.
 | `src/deepseek_v41/prompt/` | How a prompt is cut into chunks, and the kernels of a chunk |
 | `src/deepseek_v41/dspark.zig`, `round.zig`, `sampled.zig` | The drafter, what a round verifies and keeps, sampled draws |
 | `src/deepseek_v41/engram.zig`, `engram_parts.zig`, `src/engram_table.zig` | The Engram tables, the exchange of their rows, and the projection in halves |
+| `src/deepseek_v41/start.zig`, `late_rows.zig` | What starts before the host has read a token, and the table rows of a token still being picked |
 | `src/deepseek_v41/prefix.zig`, `media.zig`, `ablation.zig`, `expert_vote.zig` | Prompt cache, images, ablation, the setting |
 | `src/pair_test.zig`, `batch_test.zig`, `draft_test.zig` | Both ranks in one process: logits, repeats, draft rounds |
 | `src/lone_test.zig` | The kernels of a row alone against those that more rows take |
+| `src/ahead_test.zig` | Steps whose first layers were begun ahead against steps that begin layer 0 alone |
 
 Most of `src/` started as a copy of mlx-serve's own DeepSeek-V4.1. A copied file names its source and commit in a
 `copied_from` line, where `(trimmed)` means that code this plugin never runs was cut. See `NOTICE` for the license.

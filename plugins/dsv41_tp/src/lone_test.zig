@@ -1,5 +1,5 @@
 //! Each launch of a lone row's step (`Scope.lone`) against the one that wider steps take, on random inputs at the release's
-//! widths, one tensor rank's half of them: the same raw words, and a planted fault that must show. On a Mac's GPU only.
+//! widths, one tensor rank's half of them: the same raw words (`output`: the same but for rounding), and a planted fault that must show. On a Mac's GPU only.
 
 const std = @import("std");
 const kit = @import("mlx_serve");
@@ -117,48 +117,32 @@ fn flipped(sc: *Scope, x: A) !A {
     return sc.keep(mlx.mlx_array_new_data(vals.ptr, shape.ptr, @intCast(shape.len), .uint32));
 }
 
-/// The FFN's front of one row at the release's widths, `count` experts; `gate_pairs` filled in.
+/// The FFN's front of one row at the release's widths, `count` experts.
 fn front(b: anytype, sc: *Scope, count: c_int) !struct { ly: dsv41.Layer, x: A, y: A, sa: dsv41.Split } {
     const d = 5120;
     var ly = b.m.layers[0];
     ly.hc_ffn = .{ .fn_w = try b.f32s(sc, &.{ 24, 4 * d }), .scale = try b.f32s(sc, &.{24}), .base = try b.f32s(sc, &.{24}) };
     ly.ffn_norm = try b.bf(sc, &.{d});
     ly.gate_w = try b.bf(sc, &.{ count, d });
-    ly.gate_pairs = try dsv41.packGate(sc, ly.gate_w);
     ly.gate_bias = try b.f32s(sc, &.{ 1, count });
     ly.top_k = 6;
-    try dsv41.evalAll(&.{ly.gate_pairs});
     const z = try b.f32s(sc, &.{ 1, 24 });
     return .{ .ly = ly, .x = try b.bf(sc, &.{ 1, 4, d }), .y = try b.bf(sc, &.{ 1, d }), .sa = try dsv41.hcSplitWide(sc, &b.m, z, try dsv41.hcEps(sc, &b.m)) };
 }
 
-test "dsv41_tp lone row: a lane meets its inputs in today's order in the router's pairs" {
-    // `packGate` puts pair p of lane l, element b of stretch s at s * 256 + p * 64 + l * 2 + b; the kernel stores its row by bits.
-    for (0..5120) |d| {
-        const s, const l, const p, const e = .{ d / 256, d / 8 % 32, d / 2 % 4, d % 2 };
-        try testing.expectEqual(s * 256 + p * 64 + l * 2 + e, (d & ~@as(usize, 255)) + (d & 6) * 32 + ((d >> 2) & 62) + (d & 1));
-    }
-    for (0..32) |lane| {
-        var seen: usize = 0;
-        var at = lane * 2;
-        while (at < 5120) : (at += 64) for (0..2) |e| {
-            const today = seen / 8 * 256 + lane * 8 + seen % 8;
-            try testing.expectEqual((today & ~@as(usize, 255)) + (today & 6) * 32 + ((today >> 2) & 62) + (today & 1), at + e);
-            seen += 1;
-        };
-        try testing.expectEqual(160, seen);
-    }
-}
-
-/// The router on pairs: stream, mixes, normed row, picks and weights. The planted fault is a gate left in its old order.
+/// The router that reads eight neighbours at once: stream, mixes, normed row, picks and weights. A kernel whose lanes take two strips in
+/// the other order must show.
 pub fn router(comptime P: type, comptime pack: anytype) !void {
     var b: Bench(P) = undefined;
     try b.open(pack);
     defer b.close();
+    const right = b.m.dec.ffn_pre_lone;
+    const wrong = try dsv41.buildKernel("dsv41tp_dec_ffn_pre_lone_fault", &dsv41.FFN_PRE_INS, &dsv41.FFN_PRE_OUTS, comptime dsv41.patched(dsv41.FFN_PRE_LONE_SOURCE, "xs[j] = row8[block + 32 * j];", "xs[j] = row8[block + 32 * (j ^ 1)];"), "");
+    defer _ = mlx.mlx_fast_metal_kernel_free(wrong);
     for (0..rounds) |_| {
         var sc = b.scope();
         defer sc.deinit();
-        var f = try front(&b, &sc, 384);
+        const f = try front(&b, &sc, 384);
         var want: [7]A = undefined;
         var got: [7]A = undefined;
         try testing.expect(try dsv41.ffnPreOne(&sc, &b.m, &f.ly, f.x, f.y, &f.sa, &want));
@@ -166,7 +150,8 @@ pub fn router(comptime P: type, comptime pack: anytype) !void {
         defer sc.lone = false;
         try testing.expect(try dsv41.ffnPreOne(&sc, &b.m, &f.ly, f.x, f.y, &f.sa, &got));
         try expectSame(&want, &got);
-        f.ly.gate_pairs = f.ly.gate_w;
+        b.m.dec.ffn_pre_lone = wrong;
+        defer b.m.dec.ffn_pre_lone = right;
         try testing.expect(try dsv41.ffnPreOne(&sc, &b.m, &f.ly, f.x, f.y, &f.sa, &got));
         try expectOther(&want, &got);
     }
@@ -198,6 +183,41 @@ pub fn query(comptime P: type, comptime pack: anytype) !void {
         ly.wq_b.w = try flipped(&sc, ly.wq_b.w);
         try expectOther(&want, &try run(&sc, m, &ly, in));
     };
+}
+
+/// The first launch without its mixes and the mixes beside it, with their split, at the release's widths. Mixes of another stream must show.
+pub fn mixes(comptime P: type, comptime pack: anytype) !void {
+    var b: Bench(P) = undefined;
+    try b.open(pack);
+    defer b.close();
+    const m = &b.m;
+    const d = 5120;
+    m.cfg.hidden_size = d;
+    const k = &m.dec.in_proj;
+    for (0..rounds) |_| {
+        var sc = b.scope();
+        defer sc.deinit();
+        var ly = m.layers[0];
+        ly.idx = null;
+        ly.comp = null;
+        ly.q_kv = try b.fp8(&sc, &.{1792}, d);
+        ly.hc_attn = .{ .fn_w = try b.f32s(&sc, &.{ 24, 4 * d }), .scale = try b.f32s(&sc, &.{24}), .base = try b.f32s(&sc, &.{24}) };
+        ly.attn_norm = try b.bf(&sc, &.{d});
+        ly.wq_b = try b.fp8(&sc, &.{16384}, 1280);
+        m.cfg.num_attention_heads = 32;
+        const x = try b.bf(&sc, &.{ 1, 4, d });
+        const pre = try b.f32s(&sc, &.{ 1, 4 });
+        const one = try dkern.in_proj.run(&sc, k, m, &ly, x, pre, true) orelse return error.Declined;
+        const w = try dkern.wq_b.run(&sc, m, m.dec.wq_b, &ly, one.qa, one.kv, one.z, try sc.ints(&.{77}, &.{1})) orelse return error.Declined;
+        const want = [_]A{ one.h, one.qa, one.kv, one.z, w.sa.pre, w.sa.post, w.sa.comb };
+        const two = try dkern.in_proj.run(&sc, k, m, &ly, x, pre, false) orelse return error.Declined;
+        for ([_]A{ x, try b.bf(&sc, &.{ 1, 4, d }) }, 0..) |of, i| {
+            const z = try dkern.in_proj.mixes(&sc, k, m, &ly, of, pre);
+            const sa = try dsv41.hcSplitWide(&sc, m, z, try dsv41.hcEps(&sc, m));
+            const got = [_]A{ two.h, two.qa, two.kv, z, sa.pre, sa.post, sa.comb };
+            if (i == 0) try expectSame(&want, &got) else try expectOther(want[3..4], got[3..4]);
+        }
+    }
 }
 
 /// wo_a in tiles at the release's width; a kernel whose tiles start in the wrong place must show.
@@ -262,7 +282,7 @@ pub fn twins(comptime P: type, comptime pack: anytype) !void {
     const fp4 = dkern.moe_fp4;
     const k = b.m.dec.moe_fp4;
     var wrong = k;
-    wrong.down_twins = try dsv41.buildKernel("dsv41tp_dec_moe_fp4_down_twins_fault", &fp4.DOWN_INS, &.{"out"}, comptime dsv41.patched(fp4.DOWN_TWINS_SOURCE, "sscales, d0 + c + NC, xs", "sscales, d0 + c, xs"), fp4.HEADER);
+    wrong.down_twins = try dsv41.buildKernel("dsv41tp_dec_moe_fp4_down_twins_fault", &fp4.DOWN_INS, &.{"out"}, comptime dsv41.patched(fp4.DOWN_TWINS_SOURCE, "d0 + c + (sgi - uint(TOPK)) * NC, xs", "d0 + c, xs"), fp4.HEADER);
     defer _ = mlx.mlx_fast_metal_kernel_free(wrong.down_twins);
     const run = struct {
         fn run(sc: *Scope, kern: fp4.Kernels, act: A, e: *const Experts, u: *const dsv41.Split) !A {
@@ -282,6 +302,42 @@ pub fn twins(comptime P: type, comptime pack: anytype) !void {
         try expectSame(&want, &.{try run(&sc, k, act, &e, &unit)});
         try expectOther(&want, &.{try run(&sc, wrong, act, &e, &unit)});
     }
+}
+
+/// wo_b on the kit's kernel rounds apart from MLX's: no value may be further off than a hundredth of the mean size, and a
+/// weight with a sign turned in every word must be.
+pub fn output(comptime P: type, comptime pack: anytype) !void {
+    var b: Bench(P) = undefined;
+    try b.open(pack);
+    defer b.close();
+    for (0..rounds) |_| {
+        var sc = b.scope();
+        defer sc.deinit();
+        var l = try b.fp8(&sc, &.{5120}, 4096);
+        const x = try b.bf(&sc, &.{ 1, 4096 });
+        const want = try sc.astype(try l.apply(&sc, x), .float32);
+        const near = try furthest(&sc, want, try dsv41.ownProduct(&sc, &l, x) orelse return error.Declined);
+        std.debug.print("lone row: wo_b at most {e:.2} of the mean size from MLX's\n", .{near});
+        try testing.expect(near < 0.01);
+        l.w = try flipped(&sc, l.w);
+        try testing.expect(try furthest(&sc, want, (try dsv41.ownProduct(&sc, &l, x)).?) > 0.01);
+    }
+}
+
+/// The largest difference of two rows over the first one's mean size.
+fn furthest(sc: *Scope, want: A, got: A) !f64 {
+    const g = try sc.astype(got, .float32);
+    try dsv41.evalAll(&.{ want, g });
+    const n = mlx.mlx_array_size(want);
+    try testing.expectEqual(n, mlx.mlx_array_size(g));
+    var sum: f64 = 0;
+    var most: f64 = 0;
+    for (mlx.mlx_array_data_float32(want).?[0..n], mlx.mlx_array_data_float32(g).?[0..n]) |a, c| {
+        try testing.expect(std.math.isFinite(a) and std.math.isFinite(c));
+        sum += @abs(a);
+        most = @max(most, @abs(@as(f64, a) - c));
+    }
+    return most / (sum / @as(f64, @floatFromInt(n)));
 }
 
 /// The Engram projection at the release's size, cut by outputs: halves, smaller pieces, single tiles at both ends. Two
