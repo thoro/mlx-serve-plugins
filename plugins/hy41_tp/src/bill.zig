@@ -213,7 +213,7 @@ test "hy41_tp: the experts are held twice only where two contexts of 1M tokens s
     defer config.freeParsed(&p);
     const c = config.of(&p);
     // The release's rank.
-    const h: Held = .{ .all = 79_957_339_912, .experts = 41_787_850_752, .four = true };
+    const h: Held = .{ .all = 80_086_314_760, .experts = 41_787_850_752, .four = true };
     const need = h.all + h.experts + beside(c);
     try testing.expectEqual(.on, blocksFor(c, &h, need));
     try testing.expectEqual(.no_room, blocksFor(c, &h, need - 1));
@@ -270,6 +270,21 @@ fn bankHeader(a: std.mem.Allocator, p: *const abi.Parsed, bits: [4]u64, cut: boo
     var h: Held = .{};
     try headerBytes(a, json.items, p, 1, &h);
     return h;
+}
+
+test "hy41_tp: the bill counts a router in F32 and in BF16, another tensor that the forward needs in F32 once" {
+    const mem: kit.sdk.fixture.MemDir = .{ .files = &.{} };
+    var p: abi.Parsed = .{};
+    try testing.expect(config.parse(&mem.packDir(), .of(fixture.wide_json), .{}, null, true, &p).isOk());
+    defer config.freeParsed(&p);
+    for ([_]struct { []const u8, u64 }{ .{ "model.layers.1.mlp.gate.weight", 6 }, .{ "model.layers.1.input_layernorm.weight", 4 }, .{ "model.embed_tokens.weight", 2 } }) |x| {
+        var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+        defer arena.deinit();
+        const json = try std.fmt.allocPrint(arena.allocator(), "{{\"{s}\":{{\"dtype\":\"BF16\",\"shape\":[17,64],\"data_offsets\":[0,2176]}}}}", .{x[0]});
+        var h: Held = .{};
+        try headerBytes(arena.allocator(), json, &p, 1, &h);
+        try testing.expectEqual(17 * 64 * x[1], h.all);
+    }
 }
 
 test "hy41_tp: a long context narrows a pass, but no chunk that the launch names" {

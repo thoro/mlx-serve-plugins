@@ -129,6 +129,22 @@ Seconds to the first token, one user, 0.3.0 → 0.3.3:
 
 Prompts of 256K and 512K tokens were last measured for [`pair-20261227`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261227).
 
+## Changes from 0.3.3 to 0.3.4
+
+One user's steps without drafts are faster. Two M5 Ultra with 256 GB each, 27 December, milliseconds a step, each change switched on and off within one load:
+
+| Change | ms a step | 95 % range | Words |
+|---|---|---|---|
+| The router, its picks and their weights in one launch, from BF16 weights | -0.42 | -0.44 to -0.40 | same |
+| Attention's two products beside the reads on the vector units | -0.32 | -0.37 to -0.28 | **other rounding** |
+| A step's layers go to the GPU four at a time | -0.20 | -0.24 to -0.17 | same |
+| A window layer's query norm inside the product behind it | -0.05 | -0.06 to -0.05 | same |
+
+- The next plain step begins before the server has read the token of the one before: 13.03 -> 12.56 ms a step, one load each. This needs a server that knows
+  `NativeDrafter.plain_rounds`, which `mac-20261228` does not. `HY41TP_START=0` switches it off.
+- A greedy reply can differ from one of 0.3.3.
+- The routers are held in F32 and in BF16: 129 MB more a Mac.
+
 ## Changes from 0.3.0 to 0.3.3
 
 For the server [`mac-20261228`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261228). Use it only with that server.
@@ -246,7 +262,8 @@ Section 10.1 says what a MaaS business is, 10.3 exempts purely internal use, and
 The drafter guesses up to 7 tokens a round, for one request or for several together. A group of requests whose drafts do not pay goes 32 rounds
 without the drafter, then tries again; each time that fails at once it waits twice as long, up to 128 rounds.
 
-In a greedy draft round the two ranks exchange each row's likeliest token and its score. A plain step and a sampled round exchange all
+In a greedy draft round the two ranks exchange each row's likeliest token and its score, and so they do in a greedy plain step where the server knows
+`NativeDrafter.plain_rounds`. Any other plain step and a sampled round exchange all
 logits of their rows, 242 KB a row from each rank: the server picks the token there and does not say how.
 
 ## How the pack stores its tensors
