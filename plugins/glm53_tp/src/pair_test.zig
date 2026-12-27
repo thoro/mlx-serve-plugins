@@ -1107,7 +1107,7 @@ const Guest = struct {
     fn of(a: std.mem.Allocator, i: usize) !Guest {
         const prompt = try a.alloc(i32, if (i == 1) 1020 else 20 + 3 * i);
         _ = mlx.mlx_array_free(idsOf(prompt, 91 * i));
-        return .{ .prompt = prompt, .copies = if (i % 4 == 0) 8 else i % 4 };
+        return .{ .prompt = prompt, .copies = if (i % 4 == 0) 15 else i % 4 };
     }
 
     /// The `n`th id of round `turn`, the committed one first.
@@ -1160,7 +1160,7 @@ test "glm53_tp: sixteen requests read their blocks in one forward, each row as n
         bytes.* = kit.testing.parity.mlxSettledActiveBytes(t.s);
         var rows: u32 = 0;
         for (said_rounds) |x| rows += x.rows;
-        try testing.expect(if (turn == 0) rows == 64 else if (turn == 1) rows > few_rows else rows == few_rows);
+        try testing.expect(if (turn == 0) rows == 100 else if (turn == 1) rows > few_rows else rows == few_rows);
     }
     // A verified row's states are 64 KB a KDA layer and rank.
     try testing.expect(held[0] -| held[2] < 4 << 20);

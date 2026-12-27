@@ -39,7 +39,7 @@ experts, layer capture. There are no settings.
 - **Several requests.** A token for each of up to 16 requests runs as the rows of one forward, with the launches and the
   sums of a drafted block. The attention and the recurrent state stay each request's own, and a request gets the bits it
   has alone. Up to 16 requests draft together: the draft layer guesses for all of them at once, and their blocks, each
-  of its own length, run as one forward of up to 64 rows. Guesses and copies compete for the rows: the plugin adds those
+  of its own length, run as one forward of up to 16 rows a request. Guesses and copies compete for the rows: the plugin adds those
   likeliest to stay, by what each request's rounds have kept, while they give more tokens a millisecond. Four requests
   or more draft only where that beats their plain round by 15 %, and otherwise try one guess each every 31 rounds. A
   round of up to 16 rows keeps every request's bits, and up to three requests never get a wider one. A wider round runs

@@ -6,8 +6,8 @@ const rounds = @import("mlx_serve").spec.rounds;
 
 /// The most requests of a round.
 pub const max_requests = 16;
-/// The most rows it reads.
-pub const max_rows = 64;
+/// The most rows it reads: every request's widest block. What a round's rows cost keeps it narrower.
+pub const max_rows = max_requests * exact_rows;
 /// The most drafts of one request, guessed or copied.
 pub const max_drafts = rounds.MAX_DRAFTS;
 /// The widest round whose rows each get the words they have alone.
@@ -22,17 +22,19 @@ const retry_every = 31;
 /// The requests whose records are kept: with more of them alive than a round takes, groups draft in turn.
 const max_records = 4 * max_requests;
 
-/// A round's time by its rows, in ms, on two M5 Ultra over Thunderbolt. One rank's part is measured, the link's is an
-/// estimate. Only the ratios matter.
+/// A round's time by its rows, in ms, on two M5 Ultra over Thunderbolt. One rank's part is measured up to 64 rows, the
+/// link's is an estimate. Only the ratios matter.
 const Cost = struct {
     fixed: f32,
     row: f32,
 
     const exact: Cost = .{ .fixed = 15, .row = 4.4 };
     const wide: Cost = .{ .fixed = 91, .row = 1.22 };
+    /// Computed, not timed: most experts are read already, so a further row brings few new ones.
+    const crowd: Cost = .{ .fixed = 137, .row = 0.5 };
 
     fn of(rows: usize) f32 {
-        const c: Cost = if (rows <= exact_rows) exact else wide;
+        const c: Cost = if (rows <= exact_rows) exact else if (rows <= 64) wide else crowd;
         return c.fixed + c.row * @as(f32, @floatFromInt(rows));
     }
 };
@@ -59,9 +61,9 @@ pub const Offer = struct {
     }
 };
 
-/// The most rows a round of `requests` reads.
+/// The most rows a round of `requests` reads. A request's bill holds the states of `exact_rows` of them.
 pub fn limit(requests: usize) usize {
-    return if (requests <= exact_requests) exact_rows else max_rows;
+    return if (requests <= exact_requests) exact_rows else requests * exact_rows;
 }
 
 /// Fills every offer's `take`.
@@ -237,6 +239,7 @@ test "glm53_tp: a round never reads more than its rows, and up to three requests
     var most = alike(max_requests, &long);
     share(&most);
     try testing.expectEqual(max_rows, rowsOf(&most));
+    try testing.expectEqual(4 * exact_rows, limit(4));
     inline for (.{ 2, 3 }) |n| {
         var few = alike(n, &long);
         share(&few);
@@ -247,14 +250,27 @@ test "glm53_tp: a round never reads more than its rows, and up to three requests
 
 test "glm53_tp: the drafts likeliest to stay are read first, whoever offers them" {
     const copy: [max_drafts]f32 = @splat(0.98);
-    var offers = alike(max_requests, &.{ 0.9, 0.5, 0.5 });
+    var offers = alike(max_requests, &.{ 0.9, 0.2, 0.2 });
     for (offers[0..4]) |*o| o.* = .init(&copy);
     offers[15] = .init(&.{});
     share(&offers);
     try testing.expect(rowsOf(&offers) <= max_rows);
-    for (offers[0..4]) |o| try testing.expect(o.take >= 5);
+    for (offers[0..4]) |o| try testing.expectEqual(max_drafts, o.take);
     for (offers[4..15]) |o| try testing.expectEqual(1, o.take);
     try testing.expectEqual(0, offers[15].take);
+}
+
+test "glm53_tp: requests that copy leave the others of a full group their guesses" {
+    const copy: [max_drafts]f32 = @splat(0.98);
+    var offers = alike(max_requests, &.{ 0.8, 0.8, 0.8 });
+    for (offers[0..5]) |*o| o.* = .init(&copy);
+    share(&offers);
+    for (offers[0..5]) |o| try testing.expectEqual(max_drafts, o.take);
+    for (offers[5..]) |o| try testing.expectEqual(3, o.take);
+}
+
+test "glm53_tp: a round's time never falls with its rows" {
+    for (1..max_rows) |n| try testing.expect(Cost.of(n) < Cost.of(n + 1));
 }
 
 test "glm53_tp: a request's record follows its own rounds, and a new request starts afresh" {
