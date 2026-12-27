@@ -240,13 +240,14 @@ free memory was 24 % and 18 %, and nothing was swapped out.
 ## A test setting
 
 `DSV41TP_START` submits work before the host has read the token it follows, for one request alone. It is off by default,
-its speed is not measured yet, and both Macs need the same value, a sum of 1, 2 and 4:
+its speed is not measured yet, and both Macs need the same value, a sum of 1, 2, 4 and 8:
 
 | Part | Effect |
 |---|---|
 | `1` | A greedy plain step waits for the GPU once, and layer 0 of the next step runs behind it. Needs a server that knows `NativeDrafter.plain_rounds`; without it nothing changes. Same tokens. |
 | `2` | A draft round starts the next drafts before the host has read the last ones' result. Same tokens. |
 | `4` | Layer 0 of the next round runs before the host has chosen how many drafts it verifies. Rounds like a wider round, so a reply can differ. |
+| `8` | Plain steps draft too, nothing uses the drafts, and rank 0 logs a `[shadow]` line for each block. Slower: for counting only. |
 
 ## Changes from 0.5.1 to 0.6.0
 

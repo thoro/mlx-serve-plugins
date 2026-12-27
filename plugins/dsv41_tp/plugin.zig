@@ -19,6 +19,7 @@ const dspark = @import("src/deepseek_v41/dspark.zig");
 const round = @import("src/deepseek_v41/round.zig");
 const round_gaps = @import("src/deepseek_v41/round_gaps.zig");
 const early_work = @import("src/deepseek_v41/start.zig");
+const shadow = @import("src/deepseek_v41/shadow.zig");
 const sampled = @import("src/deepseek_v41/sampled.zig");
 const ablation = @import("src/deepseek_v41/ablation.zig");
 const bill_mod = @import("src/deepseek_v41/bill.zig");
@@ -281,7 +282,7 @@ fn agreeToLoad(rank: u32, mine: Readiness, drafts: bool, out: *Verdict) !?usize 
             return null;
         }
         if (peer[6] != row[6] or early == early_work.unknown) {
-            out.* = Verdict.refuse(.unsupported, "dsv41_tp: DSV41TP_START must be the same sum of 1, 2 and 4 on both Macs");
+            out.* = Verdict.refuse(.unsupported, "dsv41_tp: DSV41TP_START must be the same sum of 1, 2, 4 and 8 on both Macs");
             return null;
         }
         const r = std.enums.fromInt(Readiness, peer[check_words - 1]) orelse return error.Dsv41TpLoadCheck;
@@ -644,6 +645,7 @@ fn plainRound(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
     const id = f.tokens.slice()[0];
     const st = m.at(slot, f.positions.slice()[0]).?;
     m.ahead.clear();
+    try shadowStep(m, slot, st, id);
     const pick = blk: {
         defer m.first.clear();
         const begun = if (m.first.rows == 1) m.first.match(slot, st.n, id) else null;
@@ -660,6 +662,30 @@ fn plainRound(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
     }
     out.round = .{ .n = 1, .accepted = 0, .next_token = next, .rows = 1, .position = st.n };
     out.round.tokens[0] = id;
+}
+
+/// `early_work.shadow`: drafts for the plain step of `id` at `st`'s end and only watches what becomes of them.
+fn shadowStep(m: *Model, slot: u32, st: *dsv41.State, id: u32) !void {
+    if (!early_work.on(early_work.shadow) or m.mdl.dspark == null) return;
+    var block: round.Block = .{};
+    try dspark.catchUp(m.mdl, gpa, &.{st});
+    try dspark.draft(m.mdl, gpa, &.{st}, &.{id}, &.{&block}, draftWidth(m, 1));
+    st.watch.add(st.n, block, false);
+    st.watch.see(st.n, id, shadow.Log{ .rank = m.mdl.tp.rank, .slot = slot });
+    st.watch.rest += 1;
+}
+
+/// The same for a round that drafted: its whole block, whatever part of it the round verified.
+fn shadowRound(m: *Model, r: *const Round, n0: usize, o: *const abi.Round) void {
+    if (!early_work.on(early_work.shadow)) return;
+    if (r.drafted) {
+        var block = r.block;
+        block.n = @intCast(draftWidth(m, 1));
+        r.st.watch.add(n0, block, true);
+    }
+    for (o.tokens[0..o.n], n0..) |id, pos| r.st.watch.see(pos, id, shadow.Log{ .rank = m.mdl.tp.rank, .slot = r.slot });
+    r.st.watch.rest = 0;
+    r.st.watch.last = .{ o.accepted, o.rows - 1 };
 }
 
 fn lawOf(f: *const abi.Forward) sampled.Law {
@@ -739,7 +765,10 @@ fn stepRounds(m: *Model, fs: []const abi.Forward, outs: []abi.ForwardOut) !void 
     try closeRounds(m, rounds, accepted[0..fs.len], outs);
     round_gaps.mark(.settled);
     if (freed) takeFreed(m, &fs[0], &rounds[0], &outs[0]) else try draftAhead(m, fs, rounds, outs);
-    if (fs.len == 1) try beginRound(m);
+    if (fs.len == 1) {
+        shadowRound(m, &rounds[0], outs[0].round.position - outs[0].round.n, &outs[0].round);
+        try beginRound(m);
+    }
     round_gaps.mark(.drafted);
     round_gaps.end(m.mdl.tp.rank);
 }
@@ -904,7 +933,7 @@ fn run(m: *Model, slot: u32, ids: []const u32, pos: usize, want: abi.Logits, who
             if (progress) |p| @atomicStore(u64, p, at, .monotonic);
         }
         try st.prefix.finish(m, m.s, st);
-    } else if (pending.len != 0) st.prefix.deinit();
+    } else if (pending.len != 0) st.prefix.deinit() else if (ids.len == 1) try shadowStep(m, slot, st, ids[0]);
     const logits = try (if (want == .all_rows) dsv41.extendAll(mdl, gpa, st, ids, left) else dsv41.extendLast(mdl, gpa, st, ids[at..], left));
     if (progress) |p| @atomicStore(u64, p, ids.len, .monotonic);
     return handOut(m, logits, want);
@@ -1463,6 +1492,7 @@ test {
     _ = @import("src/deepseek_v41/expert_vote.zig");
     _ = @import("src/deepseek_v41/round_gaps.zig");
     _ = early_work;
+    _ = shadow;
     _ = sampled;
     _ = @import("src/deepseek_v41/vision.zig");
     _ = @import("src/deepseek_v41/engram.zig");

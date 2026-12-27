@@ -935,7 +935,7 @@ fn startRounds(comptime P: type, pair: *Pair(P), mask: A) !void {
     var kept: u32 = 0;
     for (want.rounds[0]) |o| kept += o.accepted;
     try testing.expect(kept > 0);
-    for (1..8) |parts| {
+    for (1..16) |parts| {
         var p: Program = .{ .mask = .{ .ctx = mask.ctx }, .parts = @intCast(parts) };
         defer for (&p.calls) |*l| l.deinit(testing.allocator);
         try pair.settle(&p);

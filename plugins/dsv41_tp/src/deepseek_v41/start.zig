@@ -20,11 +20,13 @@ pub const drafter: u8 = 2;
 /// Layer 0 of the next round runs on the free token and every draft before the host has cut them. Its rows then share
 /// kernels of the full width: rounding.
 pub const layer: u8 = 4;
+/// A test: plain steps draft too, nothing uses the drafts, and a log line tells how many were right.
+pub const shadow: u8 = 8;
 
 /// What the ranks compare for a setting that is no such sum.
 pub const unknown: u8 = 255;
 
-const every: u8 = plain | drafter | layer;
+const every: u8 = plain | drafter | layer | shadow;
 var setting: ?u8 = null;
 
 /// The parts that `text` names. Anything but a sum of them is refused at load: `error.Dsv41TpStart`.
@@ -54,6 +56,6 @@ test "dsv41_tp start: a sum of the parts, off unless set, anything else refused"
     const t = std.testing;
     try t.expectEqual(0, try parse(null));
     try t.expectEqual(plain | layer, try parse("5"));
-    try t.expectEqual(every, try parse("7"));
-    for ([_][]const u8{ "", "8", "-1", "on", "300" }) |x| try t.expectError(error.Dsv41TpStart, parse(x));
+    try t.expectEqual(every, try parse("15"));
+    for ([_][]const u8{ "", "16", "-1", "on", "300" }) |x| try t.expectError(error.Dsv41TpStart, parse(x));
 }

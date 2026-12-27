@@ -2181,6 +2181,8 @@ pub const State = struct {
     /// How often this request kept drafts of each confidence.
     calib: rounds.Calibration = .{ .head = true },
     copies: rounds.CopyStats = .{},
+    /// `start.shadow`'s blocks.
+    watch: @import("shadow.zig").Watch = .{},
     verify: ?Verify = null,
     prefix: @import("prefix.zig").Capture = .{},
     /// The ablation every row of this state was computed under; null: none.
