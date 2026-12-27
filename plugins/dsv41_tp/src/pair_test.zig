@@ -275,8 +275,11 @@ pub fn drafts(comptime P: type, comptime pack: anytype) !void {
         best: [2][5][4]u32 = undefined,
         /// Whether a round finds the drafts the one before it submitted. A copied round has none after it.
         ahead: bool = false,
+        parts: u8 = 0,
 
         fn run(p: *@This(), r: usize, m: *P.Model) !void {
+            P.early.set(p.parts);
+            defer P.early.set(0);
             const n: u32 = p.prompt.len;
             m.ahead.clear();
             const mine = &p.plain[r];
@@ -352,6 +355,17 @@ pub fn drafts(comptime P: type, comptime pack: anytype) !void {
     try pair.settle(&early);
     try testing.expectEqualDeep(p.rounds, early.rounds);
     try testing.expectEqual(p.left, early.left);
+    // The drafter behind the trunk, on the GPU's accept count: the same words. The early layer 0 rounds as a full round.
+    var freed: Program = .{ .prompt = p.prompt, .ahead = true, .parts = P.early.drafter };
+    try pair.settle(&freed);
+    try testing.expectEqualDeep(p.rounds, freed.rounds);
+    try testing.expectEqual(p.left, freed.left);
+    var begun: Program = .{ .prompt = p.prompt, .ahead = true, .parts = P.early.drafter | P.early.layer };
+    try pair.settle(&begun);
+    try testing.expectEqualDeep(begun.rounds[0], begun.rounds[1]);
+    var alike: usize = 0;
+    for (p.rounds[0], begun.rounds[0]) |a, b| alike += @intFromBool(std.meta.eql(a, b));
+    std.debug.print("PAIR START {d} of {d} rounds are the same with layer 0 submitted early\n", .{ alike, p.rounds[0].len });
     try startSteps(P, &pair, &p.prompt);
     var split: Program = .{ .prompt = p.prompt, .was = &p };
     try pair.settle(&split);
@@ -863,7 +877,7 @@ fn aheadRounds(comptime P: type, pair: *Pair(P), mask: A) !void {
     try testing.expectEqualSlices(u32, &.{ 4, 4, 4, 0, 4, 4, 4, 0, 4, 4, 4, 1, 1, 1, 0, 4, 4, 4, 0, 1, 1, 1, 0, 1, 1, 1 }, runs[1].launches[0].items);
 }
 
-/// A lone request by every kind of round, with `start` on and off: the same tokens at the same positions, and
+/// A lone request by every kind of round, with each part of `start` on and off: the same tokens at the same positions, and
 /// the ranks' link calls in one order. What is submitted early and not taken (a copy, another request, an end) changes nothing.
 fn startRounds(comptime P: type, pair: *Pair(P), mask: A) !void {
     const Program = struct {
@@ -921,13 +935,15 @@ fn startRounds(comptime P: type, pair: *Pair(P), mask: A) !void {
     var kept: u32 = 0;
     for (want.rounds[0]) |o| kept += o.accepted;
     try testing.expect(kept > 0);
-    for ([_]u8{P.early.plain}) |parts| {
+    for (1..8) |parts| {
         var p: Program = .{ .mask = .{ .ctx = mask.ctx }, .parts = @intCast(parts) };
         defer for (&p.calls) |*l| l.deinit(testing.allocator);
         try pair.settle(&p);
         try testing.expectEqualSlices(u32, p.calls[0].items, p.calls[1].items);
         try testing.expectEqualDeep(want.rounds, p.rounds);
-        try testing.expectEqualSlices(u32, want.calls[0].items, p.calls[0].items);
+        // The drafter goes out before the host has read whether the token ends the request: one launch more, of three calls.
+        if (parts == P.early.drafter) try testing.expectEqual(want.calls[0].items.len + 3, p.calls[0].items.len);
+        if (parts == P.early.plain or parts == P.early.layer) try testing.expectEqualSlices(u32, want.calls[0].items, p.calls[0].items);
     }
 }
 

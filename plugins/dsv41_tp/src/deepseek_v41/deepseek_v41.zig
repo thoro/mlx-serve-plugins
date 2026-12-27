@@ -2053,6 +2053,15 @@ pub const Ring = struct {
         for (lo..hi, 0..) |p, k| idx[k] = @intCast(p % self.cap);
         return sc.take(self.buf, try sc.ints(idx[0 .. hi - lo], &.{ci(hi - lo)}), 0);
     }
+
+    /// The `n` rows before the position `end`, an int32 scalar the host need not know; at least `n` of them are written.
+    pub fn readBefore(self: *const Ring, sc: *Scope, end: A, n: usize) !A {
+        std.debug.assert(n <= self.cap);
+        var back: [512]i32 = undefined;
+        for (back[0..n], 0..) |*b, k| b.* = @as(i32, @intCast(k)) - @as(i32, @intCast(n));
+        const at = try sc.add(try sc.ints(back[0..n], &.{ci(n)}), end);
+        return sc.take(self.buf, try sc.op2(mlx.mlx_remainder, at, try sc.i(ci(self.cap))), 0);
+    }
 };
 
 pub const LState = struct {

@@ -132,8 +132,8 @@ const Ahead = struct {
     }
 };
 
-/// Layer 0 submitted before its step (`start`), for the request at `pos` whose next token is `id`: `rows` of it, one.
-/// None: 0. Whatever else runs next lets it go.
+/// Layer 0 submitted before its step or round (`start`), for the request at `pos` whose next token is `id`: `rows` of it, one
+/// for a plain step, a round's whole width behind the drafts in `Ahead`. None: 0. Whatever else runs next lets it go.
 const First = struct {
     slot: u32 = 0,
     pos: usize = 0,
@@ -281,7 +281,7 @@ fn agreeToLoad(rank: u32, mine: Readiness, drafts: bool, out: *Verdict) !?usize 
             return null;
         }
         if (peer[6] != row[6] or early == early_work.unknown) {
-            out.* = Verdict.refuse(.unsupported, "dsv41_tp: DSV41TP_START must be unset or 1 on both Macs");
+            out.* = Verdict.refuse(.unsupported, "dsv41_tp: DSV41TP_START must be the same sum of 1, 2 and 4 on both Macs");
             return null;
         }
         const r = std.enums.fromInt(Readiness, peer[check_words - 1]) orelse return error.Dsv41TpLoadCheck;
@@ -561,7 +561,9 @@ fn openRounds(m: *Model, fs: []const abi.Forward, rounds: []Round, results: []A,
     if (early > 0) try dspark.read(m.ahead.picked, ready[0..m.ahead.n], width);
     round_gaps.mark(.picks);
     m.ahead.clear();
-    m.first.clear();
+    // Layer 0 of just these drafts: the two are submitted together.
+    const begun = if (fs.len == 1 and early == 1 and greedy_mask != null and m.first.rows > 1) m.first.match(rounds[0].slot, rounds[0].st.n, rounds[0].ids[0]) else null;
+    defer m.first.clear();
     try dspark.catchUp(m.mdl, gpa, all[0..fs.len]);
     try dspark.draft(m.mdl, gpa, states[0..count], first[0..count], drafts[0..count], width);
     var blocks: [round.max_slots]batch.Block = undefined;
@@ -597,7 +599,7 @@ fn openRounds(m: *Model, fs: []const abi.Forward, rounds: []Round, results: []A,
         }
         round_gaps.mark(.chosen);
     }
-    try batch.verify(m.mdl, gpa, blocks[0..fs.len], results, greedy_mask);
+    try batch.verify(m.mdl, gpa, blocks[0..fs.len], results, greedy_mask, begun);
 }
 
 /// Commits the round's token and its first `accepted` drafts; the rest leave no trace.
@@ -702,6 +704,16 @@ fn stepRounds(m: *Model, fs: []const abi.Forward, outs: []abi.ForwardOut) !void 
     defer for (ids) |id| {
         _ = mlx.mlx_array_free(id);
     };
+    // The next drafter goes out behind the trunk, on the accept count both ranks work out on the GPU.
+    const freed = early_work.on(early_work.drafter) and fs.len == 1 and rounds[0].drafted and dspark.canFree(m.mdl, rounds[0].st, rounds[0].st.verify.?.n0);
+    if (freed) {
+        const r = &rounds[0];
+        var sc = dsv41.Scope.init(gpa, m.s);
+        defer sc.deinit();
+        const free = try dspark.freeAfter(&sc, ids[0], r.ids[1..][0..r.block.n], r.st.verify.?.n0);
+        m.ahead.width = draftWidth(m, 1);
+        m.ahead.picked = try dspark.submitFree(m.mdl, gpa, r.st, free, m.ahead.width);
+    }
     try dsv41.evalAll(ids);
     round_gaps.mark(.trunk);
     var accepted: [round.max_slots]u32 = undefined;
@@ -726,9 +738,32 @@ fn stepRounds(m: *Model, fs: []const abi.Forward, outs: []abi.ForwardOut) !void 
     if (@import("builtin").is_test and fs.len == 1) Driven.last_block = rounds[0].block;
     try closeRounds(m, rounds, accepted[0..fs.len], outs);
     round_gaps.mark(.settled);
-    try draftAhead(m, fs, rounds, outs);
+    if (freed) takeFreed(m, &fs[0], &rounds[0], &outs[0]) else try draftAhead(m, fs, rounds, outs);
+    if (fs.len == 1) try beginRound(m);
     round_gaps.mark(.drafted);
     round_gaps.end(m.mdl.tp.rank);
+}
+
+/// The drafts submitted on the GPU's accept count are those of the token the round ended on, unless that token ends it.
+fn takeFreed(m: *Model, f: *const abi.Forward, r: *const Round, out: *const abi.ForwardOut) void {
+    const next = out.round.next_token;
+    if (std.mem.indexOfScalar(u32, f.stop_ids.slice(), next) != null) return m.ahead.clear();
+    m.ahead.lanes[0] = .{ .slot = r.slot, .pos = r.st.n, .first = next };
+    m.ahead.n = 1;
+}
+
+/// Layer 0 of a lone request's next round, on its token and every draft in `ahead`: the host cuts them while it runs.
+fn beginRound(m: *Model) !void {
+    const a = &m.ahead;
+    if (!early_work.on(early_work.layer) or a.n != 1) return;
+    const lane = a.lanes[0];
+    const st = m.slots.get(lane.slot).?;
+    if (!dsv41.canBegin(m.mdl, st, 1 + a.width)) return;
+    var sc = dsv41.Scope.init(gpa, m.s);
+    defer sc.deinit();
+    const ids = try dspark.roundIds(&sc, try sc.ints(&.{@intCast(lane.first)}, &.{1}), a.picked, a.width);
+    try batch.begin(m.mdl, gpa, st, ids, &m.first.begun);
+    m.first = .{ .slot = lane.slot, .pos = lane.pos, .id = lane.first, .rows = 1 + a.width, .begun = m.first.begun };
 }
 
 /// Submits the drafts the next round needs if every request goes on. One whose next token ends it is left out, and so is a
