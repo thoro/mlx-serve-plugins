@@ -84,10 +84,10 @@ pub fn project(r: *const Rank, l: *const trunk.Linear, x: Array) !Array {
 const thin_rows = 64;
 
 /// `x` `[1, S, K]` through a BF16 projection, a group's round: every row has the words it has in one of up to
-/// `thin_rows`, whatever the others read.
+/// `thin_rows`, whatever the others read. More rows than a round has are a prompt's, in one product.
 pub fn thin(s: mlx.mlx_stream, x: Array, call: anytype) !Array {
     const rows = mlx.getShape(x)[1];
-    if (rows <= thin_rows) return call.run(x);
+    if (rows <= thin_rows or rows > budget.max_rows) return call.run(x);
     var g = Graph.init(std.heap.c_allocator, s);
     defer g.deinit();
     var parts: [@divExact(budget.max_rows, thin_rows)]Array = undefined;
