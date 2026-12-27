@@ -115,6 +115,10 @@ pub fn serves(c: *const kit.bases.kda_hybrid.config.Config, s: mlx.mlx_stream) !
     return true;
 }
 
+fn product(g: *Graph, m: *const trunk.Model, l: *const trunk.Linear, x: Array) !Array {
+    return g.adopt(try ranks.thin(g.s, x, ranks.Product{ .m = m, .l = l }));
+}
+
 /// The layer's part of the rows `x` `[1, S, H]` on the slots' states, `counts[i]` rows of slot i: its token, or a verified
 /// block, whose rows each file the state after them for a rewind; null before a slot's first row.
 pub fn step(r: *const Rank, sl: Slots, counts: []const c_int, li: u32, la: *const trunk.Kda, x: Array) !?Array {
@@ -124,8 +128,8 @@ pub fn step(r: *const Rank, sl: Slots, counts: []const c_int, li: u32, la: *cons
     defer g.deinit();
     const rows = mlx.getShape(x)[1];
     const joined = if (rows > 1 and rows <= block.max_rows) try block.gates(&g, x, la) else null;
-    const z, const a, const b = joined orelse .{ try g.adopt(try m.mm(&la.z, x)), try g.adopt(try m.mm(&la.a, x)), try g.adopt(try m.mm(&la.b, x)) };
-    const qkv = try g.adopt(try ranks.project(r, &la.qkv, x));
+    const z, const a, const b = joined orelse .{ try product(&g, m, &la.z, x), try product(&g, m, &la.a, x), try product(&g, m, &la.b, x) };
+    const qkv = try g.adopt(try ranks.thin(g.s, x, ranks.Project{ .r = r, .l = &la.qkv }));
     // Undo the loader's transpose views so the kernel reads contiguous rows.
     const a2 = try g.transpose(la.a2.w, &.{ 1, 0 });
     const z2 = try g.transpose(la.z2.w, &.{ 1, 0 });
@@ -158,5 +162,5 @@ pub fn step(r: *const Rank, sl: Slots, counts: []const c_int, li: u32, la: *cons
         try sl.setState(i, li, .conv, if (each == 1) out[1] else try g.sliceAxis(out[1], 1, each, each + 3));
         try sl.setState(i, li, .ssm, if (each == 1) out[2] else try g.sliceAxis(out[2], 0, each - 1, each));
     }
-    return g.escape(try g.adopt(try ranks.project(r, &la.out, try g.concat(parts[0..sl.len()], 1))));
+    return g.escape(try g.adopt(try ranks.thin(g.s, try g.concat(parts[0..sl.len()], 1), ranks.Project{ .r = r, .l = &la.out })));
 }

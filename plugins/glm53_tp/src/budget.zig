@@ -30,8 +30,9 @@ const Cost = struct {
 
     const exact: Cost = .{ .fixed = 15, .row = 4.4 };
     const wide: Cost = .{ .fixed = 91, .row = 1.22 };
-    /// Computed, not timed: most experts are read already, so a further row brings few new ones.
-    const crowd: Cost = .{ .fixed = 137, .row = 0.5 };
+    /// Computed, not timed: most experts are read already, so a further row brings few new ones, but the BF16 weights are
+    /// read once more for every 64 rows (`rank.thin`).
+    const crowd: Cost = .{ .fixed = 138, .row = 0.59 };
 
     fn of(rows: usize) f32 {
         const c: Cost = if (rows <= exact_rows) exact else if (rows <= 64) wide else crowd;

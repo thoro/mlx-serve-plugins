@@ -18,6 +18,7 @@ const one_row = @import("glm/one_row.zig");
 const block = @import("glm/rows.zig");
 const prefetch = @import("glm/prefetch.zig");
 const Draft = @import("glm/draft.zig").Draft;
+const budget = @import("budget.zig");
 
 const Array = mlx.mlx_array;
 
@@ -78,6 +79,53 @@ pub fn project(r: *const Rank, l: *const trunk.Linear, x: Array) !Array {
     if (mlx.getShape(x)[1] > few_rows) return fp8.linear(x, l.w, l.s, r.s());
     return block.tiled(r.s(), x, fp8_rows, Linear{ .r = r, .l = l });
 }
+
+/// The rows MLX's matrix kernel for few rows takes. It adds a wider product in another order, so a row's words change.
+const thin_rows = 64;
+
+/// `x` `[1, S, K]` through a BF16 projection, a group's round: every row has the words it has in one of up to
+/// `thin_rows`, whatever the others read.
+pub fn thin(s: mlx.mlx_stream, x: Array, call: anytype) !Array {
+    const rows = mlx.getShape(x)[1];
+    if (rows <= thin_rows) return call.run(x);
+    var g = Graph.init(std.heap.c_allocator, s);
+    defer g.deinit();
+    var parts: [@divExact(budget.max_rows, thin_rows)]Array = undefined;
+    var n: usize = 0;
+    var from: c_int = 0;
+    while (from < rows) : (from += thin_rows) {
+        parts[n] = try g.adopt(try call.run(try g.sliceAxis(x, 1, from, @min(rows, from + thin_rows))));
+        n += 1;
+    }
+    return g.escape(try g.concat(parts[0..n], 1));
+}
+
+/// `project` and the trunk's plain product as calls of `thin`.
+pub const Project = struct {
+    r: *const Rank,
+    l: *const trunk.Linear,
+
+    pub fn run(c: Project, x: Array) !Array {
+        return project(c.r, c.l, x);
+    }
+};
+
+pub const Product = struct {
+    m: *const trunk.Model,
+    l: *const trunk.Linear,
+
+    pub fn run(c: Product, x: Array) !Array {
+        return c.m.mm(c.l, x);
+    }
+};
+
+const Head = struct {
+    m: *const trunk.Model,
+
+    pub fn run(c: Head, x: Array) !Array {
+        return c.m.lmHead(x);
+    }
+};
 
 const Linear = struct {
     r: *const Rank,
@@ -215,7 +263,7 @@ fn readAhead(r: *const Rank, g: *Graph, li: u32, part: Array, full: Array) !Arra
 /// The rows a head reads for the last one's logits: enough that they are the words it has among every row's.
 pub const tail_rows = kit.bases.kda_hybrid.host.head_tail_rows;
 
-/// The logits `[S, V]` of `h` `[1, S, H]`, or of its last row alone.
+/// The logits `[S, V]` of a round's rows `h` `[1, S, H]`, or of a prompt's last row alone.
 pub fn logits(r: *const Rank, h: Array, last: bool) !Array {
     var g = Graph.init(std.heap.c_allocator, r.s());
     defer g.deinit();
@@ -225,7 +273,8 @@ pub fn logits(r: *const Rank, h: Array, last: bool) !Array {
         return g.escape(try vocabulary(r, &g, try g.adopt(try block.dense(g.s, read, try g.transpose(r.trunk.head.w, &.{ 1, 0 })))));
     }
     const read = if (last and rows > tail_rows) try g.sliceAxis(h, 1, rows - tail_rows, rows) else h;
-    const part = try g.adopt(try r.trunk.lmHead(read));
+    const head: Head = .{ .m = r.trunk };
+    const part = try g.adopt(if (last) try head.run(read) else try thin(g.s, read, head));
     const held = mlx.getShape(read)[1];
     return g.escape(try vocabulary(r, &g, if (last) try g.sliceAxis(part, 1, held - 1, held) else part));
 }

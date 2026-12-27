@@ -483,7 +483,9 @@ const Rows = struct {
         const m = c.rank.trunk;
         const ix = indexer(m.c);
         const end = mlx.getShape(c.x)[1];
-        const q = try g.adopt(try ranks.project(c.rank, &c.d.idx_wq_b, try g.sliceAxis(c.low, 1, from, end)));
+        const low = try g.sliceAxis(c.low, 1, from, end);
+        const wide: ranks.Project = .{ .r = c.rank, .l = &c.d.idx_wq_b };
+        const q = try g.adopt(if (c.counts.len > 1) try ranks.thin(g.s, low, wide) else try wide.run(low));
         const w = try g.astype(try g.adopt(try m.mm(&c.d.idx_wproj, try g.sliceAxis(c.x, 1, from, end))), .float32);
         return .{ .q = try g.reshape(q, &.{ 1, end - from, ix.heads, ix.head_dim }), .w = try g.mulScalar(w, 1.0 / @sqrt(@as(f32, @floatFromInt(ix.heads)))) };
     }
