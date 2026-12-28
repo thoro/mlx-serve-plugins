@@ -1039,7 +1039,7 @@ fn wideSteps(b: *Bench, past: usize, said: []u32) !u64 {
     return Left.hash(&r);
 }
 
-test "hy41_tp gpu ahead: at the release's widths the kernels say the same words and leave the same caches with 1 and 2 layers begun" {
+test "hy41_tp gpu one row: at the release's widths the kernels say the same words and leave the same caches with 1 and 2 layers begun" {
     if (!start.hooked) return error.SkipZigTest;
     try @import("fast/testkit.zig").needNax();
     defer unsetLayers();

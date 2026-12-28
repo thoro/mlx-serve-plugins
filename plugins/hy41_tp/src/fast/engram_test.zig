@@ -101,7 +101,7 @@ const Gate = struct {
     }
 };
 
-test "hy41_tp gpu engram gate: a table's part in the streams by one launch has the words of the launches it takes the place of" {
+test "hy41_tp gpu one row: an Engram table's part in the streams by one launch has the words of the launches it takes the place of" {
     try tk.needNax();
     ours.gate_kernel.handle = null;
     var h = tk.Host.init(73);
@@ -137,4 +137,127 @@ test "hy41_tp gpu engram gate: a table's part in the streams by one launch has t
             try t.expect(!std.mem.eql(u32, if (silent) quiet else today, try c.streams(&g, true, silent)));
         }
     }
+}
+
+/// A table whose rows' codes are their own numbers, four bytes each, with a scale of their own.
+const Numbered = struct {
+    const names = 120833;
+
+    /// The map's `names` are those of a release: many tokens count as one, the last entry is the pad's.
+    fn table(a: std.mem.Allocator, g: *l.Graph, rand: std.Random, id: u32, size: i64) !engram.Table {
+        const map = try a.alloc(i32, names);
+        for (map) |*m| m.* = rand.intRangeAtMost(i32, 0, 92619);
+        map[7] = 92619;
+        map[8] = 0;
+        // The pad's entry is the last one: its neighbour must be another number, or a read of that one would not show.
+        map[names - 2] = 1234;
+        map[names - 1] = 43210;
+        const sizes = try a.alloc(i64, heads);
+        const starts = try a.alloc(i64, heads);
+        var rows: i64 = 0;
+        for (sizes, starts) |*n, *from| {
+            n.* = size + rand.intRangeLessThan(i64, 0, @divTrunc(size, 8));
+            from.* = rows;
+            rows += n.*;
+        }
+        const codes = try a.alloc(u32, @intCast(rows));
+        const scales = try a.alloc(i32, codes.len);
+        for (codes, scales, 0..) |*c, *s, i| {
+            c.* = @intCast(i);
+            s.* = rand.int(u16);
+        }
+        const count: c_int = @intCast(codes.len);
+        var x: engram.Table = undefined;
+        x.names = try g.fromSlice(i32, map, &.{names});
+        x.sizes = try engram.longs(g, sizes);
+        x.starts = try engram.longs(g, starts);
+        x.codes = try g.call(kit.mlx.mlx_view, .{ try g.fromSlice(u32, codes, &.{ count, 1 }), .uint8 });
+        x.scales = try g.call(kit.mlx.mlx_view, .{ try g.astype(try g.fromSlice(i32, scales, &.{ count, 1 }), .uint16), .bfloat16 });
+        x.host = .{ .odd = engram.multipliers(0, id, 92619), .sizes = sizes, .starts = starts };
+        for (&x.odd, x.host.odd) |*o, m| o.* = try engram.longs(g, &.{m});
+        try kit.mlx_ops.evalMany(&.{ x.names, x.codes, x.scales });
+        return x;
+    }
+
+    /// The token of round `i` behind two others: the map's ends, its largest and smallest entry, ids past it, the pad's, then any.
+    fn tokens(rand: std.Random, i: usize) [3]i32 {
+        const edges = [_]i32{ 0, 1, 7, 8, names - 2, names - 1, names, names + 500, 120002 };
+        var out: [3]i32 = undefined;
+        for (&out, 0..) |*x, k| x.* = if (i < edges.len * edges.len) edges[(if (k == 2) i / edges.len else i + 4 * k) % edges.len] else rand.intRangeLessThan(i32, 0, names);
+        return out;
+    }
+
+    fn equal(g: *l.Graph, a: l.Array, b: l.Array) !bool {
+        const same = try g.call(kit.mlx.mlx_array_equal, .{ a, b, false });
+        try kit.mlx_ops.eval(same);
+        var yes: bool = undefined;
+        try kit.mlx.check(kit.mlx.mlx_array_item_bool(&yes, same));
+        return yes;
+    }
+};
+
+/// The bytes of `tables` for the last of `ids` by the launches that serve every other call.
+fn plainBytes(g: *l.Graph, tables: []const engram.Table, ids: [3]i32, own: [2]u32) !l.Array {
+    var each_of: [4]l.Array = undefined;
+    for (each_of[0..tables.len], tables) |*x, *of| x.* = try engram.bytesOf(g, of, try engram.hashed(g, of, try g.fromSlice(i32, &ids, &.{ 1, 3 })), own);
+    return g.concat(each_of[0..tables.len], 0);
+}
+
+test "hy41_tp gpu one row: a token's rows of all Engram tables in one launch are the bytes of the launches it takes the place of" {
+    try tk.needNax();
+    var arena: std.heap.ArenaAllocator = .init(t.allocator);
+    defer arena.deinit();
+    var held = l.Graph.init(t.allocator, tk.stream());
+    defer held.deinit();
+    var h = tk.Host.init(76);
+    defer h.deinit();
+    var rng: std.Random.DefaultPrng = .init(76);
+    var tables: [4]engram.Table = undefined;
+    for (&tables, 0..) |*x, i| x.* = try Numbered.table(arena.allocator(), &held, rng.random(), @intCast(2 + 10 * i), 40009);
+    const faults = [_][2][]const u8{
+        .{ "names[metal::min(past[1]", "names[metal::min(past[0]" },
+        .{ "if (FIRST + h >= HALF)", "if (FIRST + h > HALF)" },
+        .{ "min(id[0], NAMES - 1)", "min(id[0], NAMES - 2)" },
+        .{ "i == W ? uchar", "i != W ? uchar" },
+    };
+    const names = [_][]const u8{ "older_tokens_swapped", "head_8_looks_one_back", "pads_entry_missed", "scale_bytes_swapped" };
+    // Of 16 rounds of three calls. Heads 0 to 7 have no head 8, and in one round the oldest token counts as 0.
+    const least = [_]usize{ 45, 30, 48, 45 };
+    var seen: [4]usize = @splat(0);
+    var bad: [4]l.Kernel = undefined;
+    for (&bad, faults, names) |*k, f, name| {
+        k.* = try h.faulty(&ours.hash_kernel, f[0], f[1]);
+        k.name = try std.fmt.allocPrintSentinel(arena.allocator(), "hy41tp_hash_row_{s}", .{name}, 0);
+    }
+    for (0..250) |i| for ([_][2]u32{ .{ 0, 8 }, .{ 8, 16 }, .{ 0, 16 } }) |own| {
+        var g = l.Graph.init(t.allocator, tk.stream());
+        defer g.deinit();
+        const ids = Numbered.tokens(rng.random(), i);
+        const id = try g.fromSlice(i32, ids[2..], &.{1});
+        const past = try g.fromSlice(i32, ids[0..2], &.{2});
+        const count = 1 + i % 4;
+        const today = try plainBytes(&g, tables[0..count], ids, own);
+        errdefer std.debug.print("ids {any}, own {any}, {d} tables\n", .{ ids, own, count });
+        try t.expect(try Numbered.equal(&g, today, (try engram.hashedAtOnce(&g, tables[0..count], own, id, past)) orelse return error.Declined));
+        // Rounds with four tables. A fault can hide in one: id 8 counts as 0, and then the oldest token changes no hash.
+        if (i % 16 == 3) for (&bad, &seen, 0..) |*k, *n, which| {
+            const kept = ours.hash_kernel;
+            ours.hash_kernel = k.*;
+            defer {
+                k.* = ours.hash_kernel;
+                ours.hash_kernel = kept;
+            }
+            // The pad's entry is read for an id past the map.
+            const newest = if (which == 2) Numbered.names - 1 else ids[2];
+            const right = if (which == 2) try plainBytes(&g, &tables, .{ ids[0], ids[1], newest }, own) else today;
+            const wrong = (try engram.hashedAtOnce(&g, &tables, own, try g.fromSlice(i32, &.{newest}, &.{1}), past)) orelse return error.Declined;
+            n.* += @intFromBool(!try Numbered.equal(&g, right, wrong));
+        };
+    };
+    var hidden = false;
+    for (names, seen, least) |name, n, want| {
+        std.debug.print("hash_row, planted fault {s}: seen in {d} of 48 calls, at least {d} wanted\n", .{ name, n, want });
+        hidden = hidden or n < want;
+    }
+    try t.expect(!hidden);
 }

@@ -89,7 +89,7 @@ pub const Trunk = struct {
         defer g.a.free(open);
         const early = submits and c.tp.active() and w.tables.len > 0 and begun == null and (make != null or start.on(start.tables));
         if (submits and !early and begun == null) try facts.handOver(g, open, .{});
-        const found: A = if (begun) |b| b.found else if (w.tables.len > 0) try engram.lookup(g, cfg, &c, w.tables, every, taken, if (early) open else null) else .{};
+        const found: A = if (begun) |b| b.found else if (w.tables.len > 0) try engram.lookup(g, cfg, &c, w.tables, every, taken, if (make) |b| b.past else null, if (early) open else null) else .{};
         // Nothing before the first table reads its vectors, and the ranks must exchange them ahead of the first sum. Handed over, they are ahead.
         if (c.tp.active() and w.tables.len > 0 and !early and begun == null) row = try facts.after(g, row, &.{found});
         const all: Input = .{ .flat = flat, .row = row, .found = found, .dt = dt };

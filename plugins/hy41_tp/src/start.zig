@@ -73,6 +73,9 @@ pub const Begun = struct {
     /// Tokens before its row, and the row's token once the host knows it.
     at: u32,
     id: u32 = 0,
+    /// The token before its row, and the two before it where the host knows both.
+    before: u32,
+    past: ?[2]u32,
     /// Layers 0 to `layers` - 1 are here.
     layers: u32 = 1,
     /// The streams behind the last of them; `norm` is the weights'.

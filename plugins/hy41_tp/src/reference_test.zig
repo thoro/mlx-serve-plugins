@@ -553,6 +553,7 @@ test "hy41_tp: at the release's widths the kernels of attention, index, experts,
     try testing.expect(declined.seen(.experts).why.eql(.initOne(.no_matrix_unit)));
     try testing.expect(declined.seen(.streams).why.eql(.initOne(.no_gpu)));
     try testing.expect(declined.seen(.engram_gate).why.eql(.initOne(.no_gpu)));
+    try testing.expect(declined.seen(.engram_hash).why.eql(.initOne(.no_gpu)));
     try testing.expect(declined.seen(.kv_rows).why.eql(.initOne(.no_gpu)));
     try testing.expect(declined.seen(.route).why.eql(.initOne(.no_gpu)));
 }
@@ -790,7 +791,7 @@ fn expectSameWords(b: *Bench, behind: c_int) !void {
     }
     for ([_]bool{ own[0].handle != null or own[1].handle != null, longer[0].handle != null or longer[1].handle != null }) |ran| try testing.expect(ran or behind < 449);
     try testing.expect(own[2].handle != null and longer[2].handle != null);
-    try testing.expect(rows_at_once.gate_kernel.handle != null);
+    try testing.expect(rows_at_once.gate_kernel.handle != null and rows_at_once.hash_kernel.handle != null);
 }
 
 test "hy41_tp five: single steps from the five rows give the reference's streams after every layer and its logits" {
@@ -826,7 +827,7 @@ test "hy41_tp: a step alone makes the second table's five products and one of th
     }
 }
 
-test "hy41_tp gpu forward: a row's own texts give single steps the words of the longer ones, after every layer, in the logits and the caches" {
+test "hy41_tp gpu one row: its own texts give single steps the words of the longer ones, after every layer, in the logits and the caches" {
     try @import("fast/testkit.zig").needNax();
     defer five.steps = five.kernels;
     // attn_out's texts take up to 32 heads: every layer of half a model, of a whole one the indexed layers alone, and reads of 449 tokens or
@@ -848,6 +849,36 @@ test "hy41_tp gpu forward: a row's own texts give single steps the words of the 
             if (!with) five.steps.enter = &five_test.declines;
             try expectSameWords(&b, x.behind);
         }
+    }
+}
+
+test "hy41_tp gpu one row: a chat's first tokens, one a step, find the same Engram rows in one launch, with none, one and more before them" {
+    try @import("fast/testkit.zig").needNax();
+    defer rows_at_once.at_once = true;
+    var b: Bench = undefined;
+    try b.openOn(mlx.gpuStream(), .{ .bits = 4, .released = true, .wide = true }, null, null);
+    defer b.close();
+    var caches: [2]driver.Cache = undefined;
+    for (&caches) |*c| c.* = try newCache();
+    defer for (&caches) |*c| c.deinit();
+    // A text runs once its kernel is there.
+    rows_at_once.hash_kernel.handle = null;
+    for (0..6) |n| {
+        var g = b.g.scope();
+        defer g.deinit();
+        const ids = try g.fromSlice(i32, &.{@as(i32, @intCast(90 + 11 * n))}, &.{ 1, 1 });
+        var logits: [2]A = undefined;
+        for (&logits, &caches, [_]bool{ false, true }) |*x, *cache, one| {
+            rows_at_once.at_once = one;
+            x.* = try g.adopt(try b.t.forward(cache, ids, .{ .hidden = false }));
+            try testing.expectEqual(one or n > 0, rows_at_once.hash_kernel.handle != null);
+        }
+        const same = try g.call(mlx.mlx_array_equal, .{ logits[0], logits[1], false });
+        try ops.eval(same);
+        var yes: bool = undefined;
+        try mlx.check(mlx.mlx_array_item_bool(&yes, same));
+        errdefer std.debug.print("{d} tokens before it\n", .{n});
+        try testing.expect(yes);
     }
 }
 

@@ -254,9 +254,13 @@ pub const Rounds = struct {
         var l: Lane = .{ .slot = f.slots.slice()[0], .at = f.positions.slice()[0] };
         l.ids[0] = f.tokens.slice()[0];
         const tally = &r.records.getPtr(l.slot).?.tally;
+        var past: ?[2]u32 = null;
         const hidden = hidden: {
             const fits = if (r.begun) |*b| b.slot == l.slot and b.at == l.at and b.id == l.ids[0] else false;
-            if (fits) r.side.take = &r.begun.?;
+            if (fits) {
+                r.side.take = &r.begun.?;
+                past = .{ r.begun.?.before, l.ids[0] };
+            }
             defer if (fits) {
                 r.side.take = null;
                 r.drop();
@@ -271,7 +275,7 @@ pub const Rounds = struct {
         // One layer at least is left for the step itself.
         const n = @min(start.layers, r.t.cfg.num_hidden_layers - 1);
         if (n > 0) {
-            try r.beginPlain(f, l.at + 1, picks, n);
+            try r.beginPlain(f, .{ .slot = l.slot, .at = l.at + 1, .before = l.ids[0], .past = past, .layers = n }, picks);
             tally.begun += 1;
             tally.layers = n;
         }
@@ -285,9 +289,9 @@ pub const Rounds = struct {
         out.round.tokens[0] = l.ids[0];
     }
 
-    /// Submits the first `layers` layers of the step of the token `id` (i32 `[1]`, on its way) behind `at` others.
-    fn beginPlain(r: *Rounds, f: *const abi.Forward, at: u32, id: A, layers: u32) !void {
-        var b: start.Begun = .{ .slot = f.slots.slice()[0], .at = at, .layers = layers };
+    /// Submits the first layers of the step `what`, of the token `id` (i32 `[1]`, on its way).
+    fn beginPlain(r: *Rounds, f: *const abi.Forward, what: start.Begun, id: A) !void {
+        var b = what;
         errdefer b.deinit(r.a);
         r.side.make = &b;
         defer r.side.make = null;
@@ -299,7 +303,7 @@ pub const Rounds = struct {
             .tokens = .{},
             .ids = .{ .ctx = id.ctx },
             .slots = f.slots,
-            .positions = .of(&.{at}),
+            .positions = .of(&.{b.at}),
             .caches = f.caches,
             .cache_ops = f.cache_ops,
         }, &out);

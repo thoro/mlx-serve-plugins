@@ -37,6 +37,8 @@ pub const Table = struct {
     /// The id each token counts as in the hashes; the entry past the last is the pad token's, for every token the release's map lacks.
     names: A,
     odd: [back + 1]A,
+    /// The numbers of the hashes as the host has them.
+    host: Host,
     /// Each hash head's rows, and the first of them in this rank's part where it holds the head.
     sizes: A,
     starts: A,
@@ -57,6 +59,8 @@ pub const Table = struct {
     pub fn products(t: *const Table) usize {
         return 1 + t.streams.len;
     }
+
+    pub const Host = struct { odd: [back + 1]i64, sizes: []const i64, starts: []const i64 };
 
     pub const Stream = struct { key: Biased, key_norm: A, query_norm: A, scale: A };
 
@@ -119,6 +123,7 @@ pub const Table = struct {
             .at = i,
             .names = names,
             .odd = undefined,
+            .host = .{ .odd = multipliers(cfg.engram_seed, id, @intCast(most)), .sizes = sizes, .starts = starts },
             .sizes = try longs(r.g, sizes),
             .starts = try longs(r.g, starts),
             .codes = try r.get(at ++ "multi_head_embedding.embedding.weight", .{i}),
@@ -129,7 +134,7 @@ pub const Table = struct {
             .streams = each,
             .vectors = .{ .bias = stacked[0], .key_norm = stacked[1], .query_norm = stacked[2], .scale = stacked[3], .gamma = gamma },
         };
-        for (&t.odd, multipliers(cfg.engram_seed, id, @intCast(most))) |*x, m| x.* = try longs(r.g, &.{m});
+        for (&t.odd, t.host.odd) |*x, m| x.* = try longs(r.g, &.{m});
         if (kit.mlx_ops.dtype(t.codes) != .uint8 or kit.mlx_ops.dtype(t.scales) != .bfloat16 or shape(t.codes)[0] != held or shape(t.scales)[0] != held) {
             kit.log.err("hy41_tp: layer {d}'s Engram table is not stored as this plugin reads it, or has not the rows the config names\n", .{i});
             return error.WeightLayout;
@@ -154,12 +159,12 @@ fn ownHeads(tp: weights.Tp, heads: u32) [2]u32 {
     return .{ tp.rank * n, (tp.rank + 1) * n };
 }
 
-fn longs(g: *Graph, x: []const i64) !A {
+pub fn longs(g: *Graph, x: []const i64) !A {
     return g.adopt(mlx.mlx_array_new_data(x.ptr, &.{@intCast(x.len)}, 1, .int64));
 }
 
 /// The odd factors layer `id`'s hashes multiply its last tokens with; `most` is the largest entry of its token map.
-fn multipliers(seed: u32, id: u32, most: u32) [back + 1]i64 {
+pub fn multipliers(seed: u32, id: u32, most: u32) [back + 1]i64 {
     const bound = @as(u64, std.math.maxInt(i64)) / (most + 1) / 2;
     var rng: NumpyRng = .init(seed + 10007 * id);
     var out: [back + 1]i64 = undefined;
@@ -187,33 +192,25 @@ fn idsOf(g: *Graph, x: A) !A {
     return g.reshape(try g.sum(each, 3, false), &.{ 1, shape(x)[2] });
 }
 
-/// User `u`'s ids of this forward behind those of the two tokens before it, `[1, back + rows]`: the cached ones, or the pad token at the start.
-fn withHistory(g: *Graph, cfg: *const Config, c: *const Ctx, u: usize, ids: A) !A {
+/// User `u`'s ids of the two tokens before this forward, i32 `[1, back]`: `past`, or the cached ones behind the pad token at the start.
+fn history(g: *Graph, cfg: *const Config, c: *const Ctx, u: usize, past: ?[back]u32) !A {
+    if (past) |p| return g.fromSlice(i32, &.{ @intCast(p[0]), @intCast(p[1]) }, &.{ 1, back });
     const known: c_int = @intCast(@min(back, c.positions[u]));
-    var parts: [3]A = undefined;
-    var n: usize = 0;
-    if (known < back) {
-        const pads: [back]i32 = @splat(@intCast(cfg.engram_pad_id));
-        parts[n] = try g.fromSlice(i32, pads[0..@intCast(back - known)], &.{ 1, back - known });
-        n += 1;
-    }
-    if (known > 0) {
-        var view = try kv.view(c, c.caches[u], cfg.firstWindow().?);
-        defer kv.release(c, &view);
-        // A slice that outlives this keeps the layer's append from writing in place.
-        var lg = g.scope();
-        defer lg.deinit();
-        const cached: A = .{ .ctx = view.v.ctx };
-        const end = shape(cached)[2];
-        parts[n] = try g.keep(try idsOf(&lg, try lg.sliceAxis(cached, 2, end - known, end)));
-        n += 1;
-    }
-    parts[n] = try g.reshape(ids, &.{ 1, -1 });
-    return g.concat(parts[0 .. n + 1], 1);
+    const pads: [back]i32 = @splat(@intCast(cfg.engram_pad_id));
+    if (known == 0) return g.fromSlice(i32, &pads, &.{ 1, back });
+    var view = try kv.view(c, c.caches[u], cfg.firstWindow().?);
+    defer kv.release(c, &view);
+    // A slice that outlives this keeps the layer's append from writing in place.
+    var lg = g.scope();
+    defer lg.deinit();
+    const cached: A = .{ .ctx = view.v.ctx };
+    const end = shape(cached)[2];
+    const ids = try g.keep(try idsOf(&lg, try lg.sliceAxis(cached, 2, end - known, end)));
+    return if (known == back) ids else g.concat(&.{ try g.fromSlice(i32, pads[0..@intCast(back - known)], &.{ 1, back - known }), ids }, 1);
 }
 
 /// The row of table `t` each hash head reads for each token, `[rows, heads]`; each user's `ids` start `back` tokens early.
-fn hashed(g: *Graph, t: *const Table, ids: A) !A {
+pub fn hashed(g: *Graph, t: *const Table, ids: A) !A {
     const all = shape(ids)[1];
     const names = try g.astype(try g.take(t.names, try g.minimum(ids, try g.fromSlice(i32, &.{shape(t.names)[0] - 1}, &.{1})), 0), .int64);
     const half = @divExact(shape(t.sizes)[0], back);
@@ -228,24 +225,59 @@ fn hashed(g: *Graph, t: *const Table, ids: A) !A {
     return g.reshape(try g.astype(try g.add(try g.concat(&orders, 2), t.starts), .int32), &.{ -1, shape(t.starts)[0] });
 }
 
-/// Every table's vectors for the tokens `ids` `[users, each]`, or for `held` of them alone (`Rows.within`), `[tables, rows, heads, width]` in F32.
-/// With `open` the ranks begin to exchange them here, and `open` goes to the GPU in the same call.
-pub fn lookup(g: *Graph, cfg: *const Config, c: *const Ctx, tables: []const Table, ids: A, held: ?A, open: ?[]const A) !A {
+/// Codes and scale of the rows `[rows, all heads]` that this rank holds, `[1, rows, heads, width + 2]`: they travel as one row of bytes.
+pub fn bytesOf(g: *Graph, t: *const Table, rows: A, heads: [2]u32) !A {
+    const row = try g.expandDims(try g.sliceAxis(rows, 1, @intCast(heads[0]), @intCast(heads[1])), 0);
+    const scale = try g.call(mlx.mlx_view, .{ try g.take(t.scales, row, 0), .uint8 });
+    return g.concat(&.{ try g.take(t.codes, row, 0), scale }, 3);
+}
+
+/// The bytes of all tables for the token `id` behind `past` `[1, back]`, both i32, by one launch: what `bytesOf` gives of each, one behind the
+/// other. Null where that does not serve them.
+pub fn hashedAtOnce(g: *Graph, tables: []const Table, heads: [2]u32, id: A, past: A) !?A {
+    const of = try g.a.alloc(fast.engram.Hashed, tables.len);
+    defer g.a.free(of);
+    var law: std.ArrayList(i64) = .empty;
+    defer law.deinit(g.a);
+    for (tables, of) |*t, *x| {
+        x.* = .{ .names = t.names, .codes = t.codes, .scales = t.scales };
+        try law.appendSlice(g.a, &t.host.odd);
+        for (t.host.sizes[heads[0]..heads[1]], t.host.starts[heads[0]..heads[1]]) |n, from| try law.appendSlice(g.a, &.{ n, from });
+    }
+    const half: u32 = @intCast(@divExact(tables[0].host.sizes.len, back));
+    const laws = try longs(g, law.items);
+    const one = try g.reshape(id, &.{1});
+    const two = try g.reshape(past, &.{back});
+    if (try fast.engram.hashed(g, of, laws, heads, half, one, two)) |x| return x;
+    declined.note(.engram_hash, fast.engram.hashRefusal(g.s, of, laws, heads, one, two));
+    return null;
+}
+
+/// This rank's bytes of every table for the tokens of `lookup`, `[tables, rows, own heads, width + 2]`.
+fn bytes(g: *Graph, cfg: *const Config, c: *const Ctx, tables: []const Table, ids: A, held: ?A, past: ?[back]u32) !A {
+    const heads = ownHeads(c.tp, cfg.hashHeads());
+    // Made once: a second slice of the cache would keep the layer's append from writing in place.
+    const lone: ?A = if (held == null and shape(ids)[0] == 1 and shape(ids)[1] == 1) try history(g, cfg, c, 0, past) else null;
+    if (fast.engram.at_once) if (lone) |before| if (try hashedAtOnce(g, tables, heads, ids, before)) |x| return x;
     const lines = try g.a.alloc(A, @intCast(shape(ids)[0]));
     defer g.a.free(lines);
-    for (lines, 0..) |*l, u| l.* = try withHistory(g, cfg, c, u, try g.sliceAxis(ids, 0, @intCast(u), @intCast(u + 1)));
+    for (lines, 0..) |*l, u| l.* = try g.concat(&.{ lone orelse try history(g, cfg, c, u, null), try g.sliceAxis(ids, 0, @intCast(u), @intCast(u + 1)) }, 1);
+    // Each user's ids start `back` tokens early.
     const all = try g.concat(lines, 0);
-    const heads = ownHeads(c.tp, cfg.hashHeads());
     const read = try g.a.alloc(A, tables.len);
     defer g.a.free(read);
     for (tables, read) |*t, *x| {
-        const every = try g.sliceAxis(try hashed(g, t, all), 1, @intCast(heads[0]), @intCast(heads[1]));
-        const row = try g.expandDims(if (held) |h| try g.take(every, h, 0) else every, 0);
-        // Codes and scale travel as one row of bytes.
-        const scale = try g.call(mlx.mlx_view, .{ try g.take(t.scales, row, 0), .uint8 });
-        x.* = try g.concat(&.{ try g.take(t.codes, row, 0), scale }, 3);
+        const every = try hashed(g, t, all);
+        x.* = try bytesOf(g, t, if (held) |h| try g.take(every, h, 0) else every, heads);
     }
-    const own = try g.concat(read, 0);
+    return g.concat(read, 0);
+}
+
+/// Every table's vectors for the tokens `ids` `[users, each]`, or for `held` of them alone (`Rows.within`), `[tables, rows, heads, width]` in F32.
+/// `past`: the ids of the two tokens before a single one, where the host knows them.
+/// With `open` the ranks begin to exchange them here, and `open` goes to the GPU in the same call.
+pub fn lookup(g: *Graph, cfg: *const Config, c: *const Ctx, tables: []const Table, ids: A, held: ?A, past: ?[back]u32, open: ?[]const A) !A {
+    const own = try bytes(g, cfg, c, tables, ids, held, past);
     const found = if (open) |xs| found: {
         const both = try weights.exchanged(g, c.tp, own);
         // Not what the GPU makes of them: its queue would wait there for the other rank.
