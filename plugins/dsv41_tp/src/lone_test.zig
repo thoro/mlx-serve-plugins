@@ -388,18 +388,118 @@ fn flat(sc: *Scope, x: A) !A {
     return sc.res(mlx.mlx_contiguous(&y, x, false, sc.s), &y);
 }
 
-/// A text that the load cannot compile: the load goes on, says so, and a step has the words of the text before it, which was made in its place.
+/// The attention over a list that is not full, in the splits that hold a key alone and in all eight, each through wo_a: the same words before and behind
+/// the first full window, whichever text wo_a has. A split too few and cuts by the number launched must show.
+pub fn lists(comptime P: type, comptime pack: anytype) !void {
+    var b: Bench(P) = undefined;
+    try b.open(pack);
+    defer b.close();
+    const attn = dkern.attn;
+    const m = &b.m;
+    try testing.expectEqual(dsv41.Made{ .first = true, .live = true }, m.dec.made);
+    const cap = m.cfg.sliding_window + dsv41.RING_SLACK;
+    const scale: f32 = 0.0442;
+    const recut = try dsv41.buildKernel("dsv41tp_dec_attn_live_fault", &attn.FRESH_INS, &attn.OUTS, attn.FRESH_SOURCE, attn.HEADER);
+    defer _ = mlx.mlx_fast_metal_kernel_free(recut);
+    var seen: [attn.MAX_SPLITS + 1]bool = @splat(false);
+    var recuts: usize = 0;
+    for ([_]usize{ 7, 40, 61, 127, 128, 200, 299, 361, 431, 432, 511 }) |p0| for ([_]usize{ 1, 2 }) |ratio| {
+        var sc = b.scope();
+        defer sc.deinit();
+        sc.lone = true;
+        errdefer std.debug.print("live splits: row at {d}, ratio {d}\n", .{ p0, ratio });
+        const reach = (p0 + 1) / ratio;
+        var ids: [512]i32 = undefined;
+        for (&ids, 0..) |*id, i| id.* = if (i < reach) @intCast(i) else -1;
+        const topk = try sc.ints(&ids, &.{ 1, 512 });
+        const q = try b.bf(&sc, &.{ 1, 32, 512 });
+        const comp = try b.bf(&sc, &.{ @intCast(reach), 512 });
+        const f: attn.Fresh = .{ .ring = .{ .buf = try b.bf(&sc, &.{ @intCast(cap), 512 }), .cap = cap, .width = 512 }, .kv = try b.bf(&sc, &.{ 1, 512 }) };
+        var ly = m.layers[0];
+        ly.wo_a = try b.fp8(&sc, &.{ 4, 1024 }, 4096);
+        ly.sink = try b.f32s(&sc, &.{ 1, 32, 1 });
+        const out = struct {
+            fn out(c: *Scope, mdl: *const dsv41.Dsv41Model, layer: *const dsv41.Layer, at: usize, p: attn.Partials) ![1]A {
+                return .{try dkern.wo_a.apply(c, mdl, layer, mdl.dec.wo_a, dsv41.ropeFor(mdl, 0).inv, try c.ints(&.{ @intCast(at), 1, 0, 8, 24, 0 }, &.{6}), p.acc, p.m, p.l) orelse return error.Declined};
+            }
+        }.out;
+        const all = try attn.partialsFresh(&sc, m.dec.attn_fresh, m, q, f, comp, topk, p0, scale) orelse return error.Declined;
+        const want = try out(&sc, m, &ly, p0, all);
+        const n = attn.liveSplits(m.cfg.sliding_window, 512, p0, reach);
+        seen[n] = true;
+        if (n == attn.MAX_SPLITS) continue;
+        const few = try attn.partialsLive(&sc, m.dec.attn_live, m, q, f, comp, topk, p0, scale, n) orelse return error.Declined;
+        try testing.expectEqual(@as(c_int, @intCast(n)), few.splits);
+        try expectSame(&.{ try flat(&sc, try sc.slice(all.acc, 2, 0, n)), try flat(&sc, try sc.slice(all.m, 2, 0, n)), try flat(&sc, try sc.slice(all.l, 2, 0, n)) }, &.{ few.acc, few.m, few.l });
+        for ([_]bool{ false, true }) |first| {
+            m.dec.made.first = first;
+            defer m.dec.made.first = true;
+            try expectSame(&want, &try out(&sc, m, &ly, p0, few));
+            if (n > 1) {
+                const less: attn.Partials = .{ .acc = try sc.slice(few.acc, 2, 0, n - 1), .m = try sc.slice(few.m, 2, 0, n - 1), .l = try sc.slice(few.l, 2, 0, n - 1), .splits = few.splits - 1 };
+                try expectOther(&want, &try out(&sc, m, &ly, p0, less));
+            }
+        }
+        // Cut by the number launched, where such a split holds its keys: the splits themselves are others.
+        const total: usize = @as(usize, @min(p0 + 1, 128)) + 512;
+        if (n > 1 and (total + n - 1) / n <= 128) {
+            const other = (try attn.partialsLive(&sc, recut, m, q, f, comp, topk, p0, scale, n)).?;
+            try expectOther(&.{few.acc}, &.{other.acc});
+            recuts += 1;
+        }
+    };
+    try testing.expect(recuts > 0);
+    // Every count of splits a list can have here ran.
+    for (seen[2..], 2..) |s, n| if (!s) {
+        std.debug.print("live splits: no list of {d}\n", .{n});
+        return error.SplitsNotSeen;
+    };
+}
+
+/// The picks of a list with a place for every key, from scores that are no number, of either sign, or -inf: every key the row reaches, in order, then -1.
+/// `livePartials` leaves out splits by their number alone.
+pub fn fullLists(comptime P: type, comptime pack: anytype) !void {
+    var b: Bench(P) = undefined;
+    try b.open(pack);
+    defer b.close();
+    const m = &b.m;
+    // No number: positive, negative, and the one whose order is that of an empty place.
+    const odd = [_]u32{ 0x7FC00000, 0xFFC00000, 0xFFFFFFFF, 0x7F800000, 0xFF800000 };
+    for ([_]usize{ 1, 9, 62, 300, 511, 512 }) |n| for (0..odd.len + 2) |kind| for ([_]usize{ 1, 2 }) |ratio| {
+        errdefer std.debug.print("full lists: {d} keys, scores {d}, ratio {d}\n", .{ n, kind, ratio });
+        var sc = b.scope();
+        defer sc.deinit();
+        sc.lone = true;
+        var scores: [512]u32 = undefined;
+        for (scores[0..n], 0..) |*s, i| {
+            const drawn = (b.rnd.random().int(u32) & 0x83FFFFFF) + 0x3C000000;
+            s.* = if (kind < odd.len) odd[kind] else if (kind == odd.len and i % 3 != 0) odd[b.rnd.random().uintLessThan(usize, odd.len)] else drawn;
+        }
+        const x = try sc.keep(mlx.mlx_array_new_data(&scores, &[_]c_int{ 1, @intCast(n) }, 2, .float32));
+        // The row reaches all keys but, for an even kind, the last.
+        const reach = if (kind % 2 == 0 and n > 1) n - 1 else n;
+        const got = (try dkern.topk.select(&sc, m, &m.dec.topk, .{ .scores = x, .p0 = reach * ratio - 1, .ratio = ratio }) orelse return error.Declined).picks;
+        var ids: [512]i32 = undefined;
+        for (&ids, 0..) |*id, i| id.* = if (i < reach) @intCast(i) else -1;
+        try expectSame(&.{try sc.ints(&ids, &.{ 1, 512 })}, &.{got});
+    };
+}
+
+/// Texts that the load cannot compile, each alone and both: the load goes on, says so, and a step has the words of the texts before them.
 pub fn unmade(comptime P: type, comptime pack: anytype) !void {
     var b: Bench(P) = undefined;
     try b.open(pack);
     defer b.close();
     const m = &b.m;
-    try testing.expectEqual(dsv41.Made{ .first = true }, m.dec.made);
     const wo_a = dkern.wo_a;
-    const right = m.dec.wo_a_first;
-    var broken = right;
-    broken.handle = try dsv41.buildKernel("dsv41tp_dec_wo_a_first_unmade", &wo_a.INS, &wo_a.OUTS, comptime dsv41.patched(wo_a.FIRST_SOURCE, "float2 ask[S];", "float2 ask[S]; no such word;"), wo_a.HEADER);
-    defer broken.deinit();
+    const attn = dkern.attn;
+    const right = .{ m.dec.wo_a_first, m.dec.attn_live };
+    var first = right[0];
+    first.handle = try dsv41.buildKernel("dsv41tp_dec_wo_a_first_unmade", &wo_a.INS, &wo_a.OUTS, comptime dsv41.patched(wo_a.FIRST_SOURCE, "float2 ask[S];", "float2 ask[S]; no such word;"), wo_a.HEADER);
+    defer first.deinit();
+    // It fails for lists of five splits only: one count that cannot be made leaves out the text.
+    const live = try dsv41.buildKernel("dsv41tp_dec_attn_live_unmade", &attn.FRESH_INS, &attn.OUTS, comptime dsv41.patched(attn.LIVE_SOURCE, "threadgroup int sel[BK];", "static_assert(S != 5, \"planted\"); threadgroup int sel[BK];"), attn.HEADER);
+    defer _ = mlx.mlx_fast_metal_kernel_free(live);
     var sc = b.scope();
     defer sc.deinit();
     sc.lone = true;
@@ -409,13 +509,16 @@ pub fn unmade(comptime P: type, comptime pack: anytype) !void {
     const meta = try sc.ints(&.{ 61, 1, 0, 8, 24, 0 }, &.{6});
     const inv = dsv41.ropeFor(m, 2).inv;
     const want = [_]A{(try wo_a.apply(&sc, m, ly, m.dec.wo_a, inv, meta, p[0], p[1], p[2])).?};
-    const was = dsv41.lone_lists.firsts;
-    m.dec.wo_a_first = broken;
-    defer m.dec.wo_a_first = right;
-    try dsv41.warmLone(m);
-    try testing.expect(!m.dec.made.first);
-    try expectSame(&want, &.{(try wo_a.apply(&sc, m, ly, m.dec.wo_a, inv, meta, p[0], p[1], p[2])).?});
-    try testing.expectEqual(was, dsv41.lone_lists.firsts);
+    for ([_][2]bool{ .{ true, true }, .{ false, true }, .{ true, false }, .{ false, false } }) |sound| {
+        errdefer std.debug.print("texts that compile: {any}\n", .{sound});
+        m.dec.wo_a_first = if (sound[0]) right[0] else first;
+        m.dec.attn_live = if (sound[1]) right[1] else live;
+        try dsv41.warmLone(m);
+        try testing.expectEqual(dsv41.Made{ .first = sound[0], .live = sound[1] }, m.dec.made);
+        const was = dsv41.lone_lists.firsts;
+        try expectSame(&want, &.{(try wo_a.apply(&sc, m, ly, m.dec.wo_a, inv, meta, p[0], p[1], p[2])).?});
+        try testing.expectEqual(@intFromBool(sound[0]), dsv41.lone_lists.firsts - was);
+    }
 }
 
 /// A row's experts at the release's widths: banks of `bank` experts, picks and their weights.

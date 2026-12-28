@@ -12,6 +12,7 @@ const engram_decode = @import("deepseek_v41/decode/engram_decode.zig");
 const host_watch = @import("deepseek_v41/host_watch.zig");
 const pair_test = @import("pair_test.zig");
 const inside_test = @import("inside_test.zig");
+const attn = @import("deepseek_v41/decode/decode.zig").attn;
 const draft_test = @import("draft_test.zig");
 const Group = pair_test.Group;
 const testing = std.testing;
@@ -503,6 +504,52 @@ pub fn floors(comptime P: type, comptime pack: anytype, most: usize) !void {
         std.debug.print("ahead, floors: {d} gathers a run without, {d} with, {d} steps ran twice\n", .{ calls[0][1], calls[1][1], runs[1].tally[0].again });
         try testing.expectEqual(calls[0][0], calls[1][0]);
         try testing.expectEqual(calls[0][1] + runs[1].plain(0), calls[1][1]);
+    }
+}
+
+/// Plain steps over `Echo` on the release's wo_a and lists: with wo_a that asks for the splits first, without the splits that hold no key, and with both,
+/// the tokens and state of the same steps without them; every layer of a row alone counted, those thrown away too.
+pub fn splits(comptime P: type, comptime pack: anytype, most: usize) !void {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    var pair: pair_test.Pair(P) = undefined;
+    try pair.open(pack, true);
+    defer pair.close();
+    P.early.eager_link = false;
+    P.dist.* = .{ .rank = 0, .world_size = 2, .all_sum = Echo.call(false), .all_gather = Echo.call(true) };
+    var prompt: [97]u32 = undefined;
+    promptOf(&prompt);
+    const m = pair.ranks[0];
+    try testing.expectEqual(dsv41.Made{ .first = true, .live = true }, m.mdl.dec.made);
+    defer m.mdl.dec.made = .{ .first = true, .live = true };
+    // A pass at `p`: layer 0 has no list, in 1 and 2 it holds half the tokens, in 3 and 4 all.
+    const emptyAt = struct {
+        fn at(p: usize) usize {
+            var n: usize = 0;
+            for ([_]usize{ 2, 2, 1, 1 }) |ratio| n += 8 - attn.liveSplits(128, 512, p, (p + 1) / ratio);
+            return n;
+        }
+    }.at;
+    const lists = &dsv41.lone_lists;
+    var want: Steps(P) = undefined;
+    for ([_]dsv41.Made{ .{}, .{ .first = true }, .{ .live = true }, .{ .first = true, .live = true }, .{ .first = true, .live = true } }, [_]usize{ 1, 1, 1, 1, 4 }, 0..) |made, n, k| {
+        m.mdl.dec.made = made;
+        var got: Steps(P) = .{ .prompt = &prompt, .layers = .{ n, n }, .drafts = true, .events = every, .refused = true };
+        lists.firsts, lists.empty, lists.left = .{ 0, 0, 0 };
+        try got.run(0, m);
+        if (k == 0) want = got;
+        try got.expect(&want, 0, most);
+        const lone = got.lone(0, m.mdl.n_layers, most);
+        std.debug.print("SPLITS {any}: first {d}, empty {d}, left out {d}, {d} layers\n", .{ made, lists.firsts, lists.empty, lists.left, lone });
+        try testing.expectEqual(if (made.first) lone else 0, lists.firsts);
+        // The three prompts' last rows, the steps, the other request's one, and the one behind the refused drafts.
+        var all: usize = 3 * emptyAt(prompt.len - 1) + emptyAt(prompt.len) + emptyAt(got.behind[0][1].position - 1);
+        for (0..every.count) |t| all += emptyAt(prompt.len + t);
+        // Of the layers thrown away, 1 and 2 have lists: five or six empty splits each.
+        const begun = @min(n, most);
+        const thrown = (lone - got.passes() * m.mdl.n_layers) / begun;
+        const more = lists.empty - all;
+        if (begun > 1) try testing.expect(more >= 10 * thrown and more <= 12 * thrown) else try testing.expectEqual(0, more);
+        try testing.expectEqual(if (made.live) lists.empty else 0, lists.left);
     }
 }
 

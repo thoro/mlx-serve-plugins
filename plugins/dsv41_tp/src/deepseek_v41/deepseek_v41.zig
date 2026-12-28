@@ -655,6 +655,8 @@ pub const Dec = struct {
     attn: mlx.mlx_fast_metal_kernel,
     /// `dkern.attn.FRESH_SOURCE`.
     attn_fresh: mlx.mlx_fast_metal_kernel,
+    /// For a row alone whose list is not full (`dkern.attn.LIVE_SOURCE`).
+    attn_live: mlx.mlx_fast_metal_kernel,
     wo_a: dkern.wo_a.Kernel,
     /// For a row alone (`dkern.wo_a.TILES_SOURCE`), where the load could not make `wo_a_first`.
     wo_a_tiles: dkern.wo_a.Kernel,
@@ -684,6 +686,7 @@ pub const Dec = struct {
             .wq_b = try dkern.wq_b.build(),
             .attn = try dkern.attn.build(),
             .attn_fresh = try dkern.attn.buildFresh(),
+            .attn_live = try dkern.attn.buildLive(),
             .wo_a = try dkern.wo_a.build(),
             .wo_a_tiles = try dkern.wo_a.buildTiles(),
             .wo_a_first = try dkern.wo_a.buildFirst(),
@@ -709,7 +712,7 @@ pub const Dec = struct {
         d.wo_a_first.deinit();
         d.ends.deinit();
         d.head4.deinit();
-        for ([_]mlx.mlx_fast_metal_kernel{ d.wq_b, d.ring, d.attn, d.attn_fresh, d.ffn_pre, d.ffn_pre_lone, d.ffn_pre_wait, d.wo_b_ring, d.route_one_barrier }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        for ([_]mlx.mlx_fast_metal_kernel{ d.wq_b, d.ring, d.attn, d.attn_fresh, d.attn_live, d.ffn_pre, d.ffn_pre_lone, d.ffn_pre_wait, d.wo_b_ring, d.route_one_barrier }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
     }
 };
 
@@ -1830,6 +1833,8 @@ fn warmTwin(m: *Dsv41Model) !void {
 pub const Made = struct {
     /// `Dec.wo_a_first`.
     first: bool = false,
+    /// `Dec.attn_live`.
+    live: bool = false,
 };
 
 /// Compiles a lone row's texts for each count of splits, each by itself over zeros. One that cannot be made leaves the text that it replaces in its
@@ -1847,11 +1852,29 @@ pub fn warmLone(m: *Dsv41Model) !void {
         log.warn("[dsv41] one row's wo_a: the text that asks for the splits first cannot be made here, the one before it stays\n", .{});
         _ = try warmWoA(m, li, m.dec.wo_a_tiles);
     }
-    log.info("[dsv41] one row's attention: its texts made in {d} ms, splits asked for first: {s}\n", .{ crt.monotonicMs() - start, onOff(m.dec.made.first) });
+    // Behind the last split with a key every count is one, the full list's and the window's alone are the text that wider steps take.
+    const live = try warmAttn(m, li, m.dec.attn_live, true, 1, dkern.attn.MAX_SPLITS);
+    m.dec.made.live = live orelse false;
+    if (live == false) log.warn("[dsv41] one row's attention: the text that leaves out the splits without a key cannot be made here, all of them run\n", .{});
+    for ([_]bool{ true, false }) |list| _ = try warmAttn(m, li, m.dec.attn_fresh, list, 0, 1);
+    log.info("[dsv41] one row's attention: its texts made in {d} ms, splits asked for first: {s}, those without a key left out: {s}\n", .{ crt.monotonicMs() - start, onOff(m.dec.made.first), onOff(m.dec.made.live) });
 }
 
 fn onOff(x: bool) []const u8 {
     return if (x) "on" else "off";
+}
+
+/// Whether the attention's `kern` can be made for the counts of splits from `lo` to under `hi` (0: as it cuts itself); null where it does not serve such
+/// a list, or every list has a key in all its splits.
+fn warmAttn(m: *Dsv41Model, li: usize, kern: mlx.mlx_fast_metal_kernel, list: bool, lo: usize, hi: usize) !?bool {
+    if (list and (m.layers[li].ratio == 0 or dkern.attn.liveSplits(m.cfg.sliding_window, m.cfg.dsv4_index_topk, 0, 0) == dkern.attn.MAX_SPLITS)) return null;
+    for (lo..hi) |splits| {
+        var sc = Scope.init(m.gpa, m.s);
+        defer sc.deinit();
+        const p = try dkern.attn.blank(&sc, kern, m, mlx.mlx_array_size(m.layers[li].sink), list, if (splits == 0) null else splits) orelse return null;
+        evalAll(&.{ p.acc, p.m, p.l }) catch return false;
+    }
+    return true;
 }
 
 /// Whether `kern` can be made for every count of splits; null where it does not serve the layer.
@@ -5355,6 +5378,9 @@ pub const lone_start = struct {
 pub const lone_lists = struct {
     /// wo_a's launches that asked for the splits first.
     pub var firsts: usize = 0;
+    /// The splits without a key of its lists, and those of them that were left out.
+    pub var empty: usize = 0;
+    pub var left: usize = 0;
 };
 
 /// The stream mixes of a lone row's layer, put beside the attention launch, which keeps 8 or 16 threadgroups busy and reads under 1 MB.
@@ -5496,6 +5522,26 @@ pub fn tailPartials(sc: *Scope, m: *const Dsv41Model, q: A, win: Ring, fresh: ?d
 
 var attn_fresh_logged = false;
 
+/// `tailPartials` of a lone row without the splits that hold no key. Null: all of them run.
+///
+/// Only for a list of the full `index_topk` places over no more keys: whoever made it, its picks stand in the first places, as many as there are keys
+/// or fewer, and the rest is -1. `dkern.topk.reachPicks` never looks at a score. `select` keeps as many places as there are keys whatever the scores
+/// are, no number among them too, and where it drops a block of them the others move up. The chain's lists have a place a key (`indexerRows`).
+fn livePartials(sc: *Scope, m: *const Dsv41Model, q: A, reads: FusedReads, p0: usize, scale: f32) !?dkern.attn.Partials {
+    if (!sc.lone or reads.comp.ctx == null or reads.topk.ctx == null) return null;
+    const f = reads.fresh orelse return null;
+    const places = m.cfg.dsv4_index_topk;
+    if (dim(reads.topk, 1) != places or dim(reads.comp, 0) > places) return null;
+    const all = dkern.attn.MAX_SPLITS;
+    const n = dkern.attn.liveSplits(m.cfg.sliding_window, places, p0, dim(reads.comp, 0));
+    if (n >= all) return null;
+    lone_lists.empty += all - n;
+    if (!m.dec.made.live) return null;
+    const p = try dkern.attn.partialsLive(sc, m.dec.attn_live, m, q, f, reads.comp, reads.topk, p0, scale, n) orelse return null;
+    lone_lists.left += all - n;
+    return p;
+}
+
 /// The scale of attention's scores.
 pub fn attnScale(m: *const Dsv41Model) f32 {
     return 1.0 / @sqrt(@as(f32, @floatFromInt(m.cfg.head_dim)));
@@ -5517,7 +5563,7 @@ pub fn fusedAttnOut(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, rows: *co
     const ls = &st.layers[li];
     const scale = attnScale(m);
     const inv = ropeFor(m, li).inv;
-    if (try tailPartials(sc, m, rows.q, ls.win, reads.fresh, reads.comp, reads.topk, p0, scale)) |made| {
+    if (try livePartials(sc, m, rows.q, reads, p0, scale) orelse try tailPartials(sc, m, rows.q, ls.win, reads.fresh, reads.comp, reads.topk, p0, scale)) |made| {
         var p = made;
         if (beside) |b| p.acc = try b.put(sc, m, li, p.acc);
         // The ring's launch runs beside the attention too. MLX's two would put a level between the attention and wo_a.

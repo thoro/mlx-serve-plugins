@@ -1819,6 +1819,18 @@ test "dsv41_tp lone row: wo_a that asks for the splits first gives the words of 
     try lone_test.asks(Driven, fixture.v41ReleaseListTrunkFiles);
 }
 
+test "dsv41_tp lone row: a list's splits without a key can be left out, before and behind a full window" {
+    try lone_test.lists(Driven, fixture.v41ReleaseListTrunkFiles);
+}
+
+test "dsv41_tp lone row: a list with a place for every key holds them in order whatever their scores, no number too" {
+    try lone_test.fullLists(Driven, fixture.v41ReleaseListTrunkFiles);
+}
+
+test "dsv41_tp lone row, steps: splits asked for first and those without a key left out keep tokens and state, every layer counted" {
+    try ahead_test.splits(Driven, fixture.v41ReleaseListFiles, 3);
+}
+
 test "dsv41_tp lone row: a text that the load cannot compile leaves the one before it in place" {
     try lone_test.unmade(Driven, fixture.v41ReleaseListTrunkFiles);
 }
