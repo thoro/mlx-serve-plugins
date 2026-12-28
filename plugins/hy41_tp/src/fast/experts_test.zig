@@ -344,6 +344,26 @@ test "hy41_tp experts: one row's second product is cut from the text of the kit 
     try t.expectEqual(4307791102161794596, std.hash.Wyhash.hash(0, experts.down_row_kernel.header));
 }
 
+test "hy41_tp experts: a load takes each form of a bank for one row's text once, also behind a bank that has no text" {
+    var g = l.Graph.init(t.allocator, tk.stream());
+    defer g.deinit();
+    var forms: experts.RowForms = .{};
+    for ([_]struct { bits: c_int, inner: c_int, new: bool }{
+        .{ .bits = 8, .inner = 768, .new = true },
+        .{ .bits = 4, .inner = 768, .new = true },
+        .{ .bits = 4, .inner = 768, .new = false },
+        .{ .bits = 4, .inner = 1536, .new = true },
+        .{ .bits = 8, .inner = 768, .new = false },
+        .{ .bits = 4, .inner = 1536, .new = false },
+    }) |b| {
+        const side = try g.zeros(&.{ 2, 64, @divExact(b.inner, 64) }, .bfloat16);
+        var w: experts.Weights = undefined;
+        w.bits = b.bits;
+        w.down = .{ .w = try g.zeros(&.{ 2, 64, @divExact(b.inner * b.bits, 32) }, .uint32), .scales = side, .biases = side };
+        try t.expectEqual(b.new, forms.isNew(&w));
+    }
+}
+
 test "hy41_tp gpu one row, experts: the second product has the words of the kit's kernel, a word left out shows, and a text that Metal refuses is not launched again" {
     try tk.needNax();
     defer experts.down_row_ready = true;

@@ -18,7 +18,7 @@ const decode_rows = fast.experts.decode_rows;
 pub const config = @import("config.zig");
 
 /// Shown at install and in Settings.
-pub const version = "0.3.11";
+pub const version = "0.3.12";
 
 pub const plugin = kit.sdk.Plugin{
     .name = "hy41_tp",
@@ -95,14 +95,17 @@ pub const Model = struct {
             if (n > 0 or !fast.five.query_wide_ready) break;
         }
         fast.experts.down_row_ready = true;
+        var forms: fast.experts.RowForms = .{};
         for (w.layers) |*x| switch (x.mlp) {
             .dense => {},
             .experts => |*e| if (e.gate_up.bits != 0) {
-                made += fast.experts.makeRow(&g, &e.codes(w.cfg.swiglu_limit)) catch |err| no: {
+                const bank = e.codes(w.cfg.swiglu_limit);
+                if (!forms.isNew(&bank)) continue;
+                made += fast.experts.makeRow(&g, &bank) catch |err| {
                     fast.experts.down_row_ready = false;
-                    break :no left("the experts' second product", err);
+                    _ = left("the experts' second product", err);
+                    break;
                 };
-                break;
             },
         };
         if (m.rounds) |*r| made += r.makePick(&g) catch |err| no: {
@@ -236,6 +239,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
     try mlx.check(mlx.mlx_clear_cache());
     kit.log.info("hy41_tp: kernels {s}; drafter {s}\n", .{ if (launch.ready(s)) "on" else "off, no GPU with a matrix unit", config.draftState(ctx.parsed) });
     if (!start.hooked and m.rounds != null) kit.log.warn("[hy41_tp] built for a server without plain_rounds: no plain step begins early, whatever server loads it\n", .{});
+    if (start.hooked and m.rounds != null) if (start.note(start.read())) |x| kit.log.warn("[hy41_tp] {s}\n", .{x});
     m.makeTexts();
     if (m.base.tp.active()) {
         kit.log.info("hy41_tp: one row's launches that ring and wait for the link themselves: {s}\n", .{if (waits.counts() != null) "on" else "off, this server's MLX has none"});
@@ -266,6 +270,7 @@ fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv
     if (m.rounds) |*r| if (r.side.make == null and r.side.take == null) r.let(f.slots.slice());
     // A round's call has room for its longest block in each request.
     const counts = if (m.base.weights.side) |side| side.counts else &.{};
+    if (m.rounds) |*r| if (r.side.make == null and counts.len == 0) r.sent(f);
     var rows: usize = if (counts.len > 0) 0 else f.rows * @max(f.slots.len, 1);
     for (counts) |n| rows += n;
     // Not for a prompt: a command buffer keeps the memory of all its launches until it is over.

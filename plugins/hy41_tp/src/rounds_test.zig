@@ -1352,3 +1352,93 @@ test "hy41_tp gpu one row: a load of a rank makes the pick's kernels, with the h
     try testing.expectEqual(2, try own.makePick(&g));
     try testing.expect(fast.small.pick_kernel.handle != null);
 }
+
+/// Cache calls that fail at layer 3 for the layers begun ahead of a step.
+const BreaksOff = struct {
+    var inner: *const abi.CacheOps = undefined;
+    var table: abi.CacheOps = undefined;
+    var own: *@import("rounds.zig").Rounds = undefined;
+    var failed: usize = 0;
+
+    fn fails(layer: u32) bool {
+        const x = layer == 3 and own.side.make != null;
+        failed += @intFromBool(x);
+        return x;
+    }
+
+    fn append(cache: abi.Handle, layer: u32, k: abi.Array, v: abi.Array, keep: u32, s: abi.Stream, out: *abi.KvView) callconv(.c) abi.Verdict {
+        if (fails(layer)) return .refuse(.failed, "failed by the test");
+        return inner.append(cache, layer, k, v, keep, s, out);
+    }
+
+    fn appendRing(cache: abi.Handle, layer: u32, k: abi.Array, v: abi.Array, keep: u32, window: u32, ring: u32, s: abi.Stream, out: *abi.KvView) callconv(.c) abi.Verdict {
+        if (fails(layer)) return .refuse(.failed, "failed by the test");
+        return inner.append_ring(cache, layer, k, v, keep, window, ring, s, out);
+    }
+};
+
+test "hy41_tp: one machine whose next plain step breaks off inside its layers leaves nothing of it to another request" {
+    if (!start.hooked) return error.SkipZigTest;
+    defer start.set(null);
+    start.set(true);
+    var b: Bench = undefined;
+    try b.open(.{ .drafts = true }, null, null);
+    defer b.close();
+    var r: Run = undefined;
+    // User 2 reads picks from the start, user 0 none.
+    try open(&r, &b, 3, 40);
+    defer r.end();
+    const own = &r.m.rounds.?;
+    try testing.expect(try r.play(.{ .who = &.{2}, .cap = 0 }));
+    {
+        const real = Host.real.?;
+        BreaksOff.inner = real;
+        BreaksOff.table = real.*;
+        BreaksOff.table.append = &BreaksOff.append;
+        BreaksOff.table.append_ring = &BreaksOff.appendRing;
+        BreaksOff.own = own;
+        Host.real = &BreaksOff.table;
+        defer Host.real = real;
+        try testing.expect(try r.play(.{ .who = &.{2}, .cap = 0 }));
+    }
+    try testing.expectEqual(1, BreaksOff.failed);
+    var left: usize = 0;
+    for (own.side.picks) |p| left += @intFromBool(p != null);
+    for (0..4) |_| {
+        try testing.expect(try r.play(.{ .who = &.{0} }));
+    }
+    try testing.expectEqual(0, left);
+}
+
+test "hy41_tp: the server's own steps of one row count as not asked for, prompts and rounds do not, and its question ends the count" {
+    if (!start.hooked) return error.SkipZigTest;
+    defer start.set(null);
+    start.set(true);
+    var b: Bench = undefined;
+    try b.open(.{ .drafts = true }, null, null);
+    defer b.close();
+    var r: Run = undefined;
+    try open(&r, &b, 3, 40);
+    defer r.end();
+    const own = &r.m.rounds.?.unasked;
+    own.* = .{};
+    try r.stepPlain(1);
+    try r.stepPlain(1);
+    try testing.expectEqual(2, own.steps);
+    // A round with drafts, one without, and the prompt of another request.
+    try testing.expect(try r.play(.{ .who = &.{2} }));
+    try testing.expect(try r.play(.{ .who = &.{2}, .cap = 0 }));
+    r.leave(0);
+    try r.enter(0);
+    try r.prompt(0);
+    try testing.expectEqual(2, own.steps);
+    // Switched off, nothing is missed.
+    start.set(false);
+    try r.stepPlain(1);
+    try testing.expectEqual(2, own.steps);
+    try testing.expect(!hooks.plain_rounds.?(r.m));
+    start.set(true);
+    try testing.expect(own.asked and hooks.plain_rounds.?(r.m));
+    try r.stepPlain(1);
+    try testing.expectEqual(2, own.steps);
+}

@@ -191,6 +191,7 @@ pub const Rounds = struct {
     begun: ?start.Begun = null,
     /// Whether both ranks begin them, once they have asked each other.
     alike: ?bool = null,
+    unasked: start.Unasked = .{},
 
     pub fn deinit(r: *Rounds) void {
         r.drop();
@@ -302,6 +303,8 @@ pub const Rounds = struct {
     fn beginPlain(r: *Rounds, f: *const abi.Forward, what: start.Begun, id: A) !void {
         var b = what;
         errdefer b.deinit(r.a);
+        // The picks of the layers that ran would stay for the next request: `remember` takes nothing of a begun step.
+        errdefer r.side.clear();
         r.side.make = &b;
         defer r.side.make = null;
         var out: abi.ForwardOut = .{};
@@ -321,6 +324,12 @@ pub const Rounds = struct {
             return error.DraftForward;
         }
         r.begun = b;
+    }
+
+    /// A forward `f` of the server's own comes, not a round's. The log says once if plain steps come this way and none was asked for.
+    pub fn sent(r: *Rounds, f: *const abi.Forward) void {
+        if (start.on() and r.unasked.step(f, if (r.t.tp.active()) r.t.tp.rank else 0))
+            kit.log.warn("[hy41_tp] {d} steps of one row came as forwards, and this server has not asked for plain_rounds yet: if it does not know it, no plain step begins early\n", .{start.Unasked.enough});
     }
 
     /// After every forward `f` of the target, one that failed included: takes what it left.
@@ -709,7 +718,9 @@ pub fn Hooks(comptime of: fn (*anyopaque) ?*Rounds) type {
         };
 
         fn plainRounds(m: *anyopaque) callconv(.c) bool {
-            return of(m) != null and start.on();
+            const r = of(m) orelse return false;
+            r.unasked.asked = true;
+            return start.on();
         }
 
         const none: Verdict = .refuse(.unsupported, "hy41_tp: this load has no drafter");

@@ -28,14 +28,51 @@ pub fn parse(text: ?[]const u8, with_hook: bool) bool {
     return with_hook and if (text) |t| std.mem.eql(u8, t, "4") else true;
 }
 
+/// What the load says of the value `text`; null where it is on.
+pub fn note(text: ?[]const u8) ?[]const u8 {
+    if (parse(text, true)) return null;
+    if (std.mem.eql(u8, text.?, "0")) return "HY41TP_START is 0: no plain step begins early";
+    return "HY41TP_START has an unknown value, which counts as 0: no plain step begins early. Unset or 4 is on, 0 is off";
+}
+
+pub fn read() ?[]const u8 {
+    return if (std.c.getenv("HY41TP_START")) |v| std.mem.span(v) else null;
+}
+
 pub fn on() bool {
-    if (setting == null) setting = parse(if (std.c.getenv("HY41TP_START")) |v| std.mem.span(v) else null, hooked);
+    if (setting == null) setting = parse(read(), hooked);
     return setting.?;
 }
 
 /// For tests; null reads the variable again.
 pub fn set(early: ?bool) void {
     setting = early;
+}
+
+/// Whether the server that loaded this library asks for plain steps. Only what it does tells: one older than `plain_rounds` reads past the field,
+/// and nothing it hands to a load names its version. It sends each plain step as a forward.
+pub const Unasked = struct {
+    asked: bool = false,
+    steps: u32 = 0,
+
+    /// So many steps of one row come as forwards before the log says so. A server that knows the field does not ask for a request with
+    /// penalties, a grammar or log-probabilities either, so the line says what was seen, not what the server is.
+    pub const enough = 32;
+
+    /// The forward `f` of the server's own comes. True once a load, on the rank the server asks, if it asked for nothing until then.
+    pub fn step(u: *Unasked, f: *const Forward, rank: u32) bool {
+        if (u.asked or rank != 0 or u.steps == enough) return false;
+        if (f.mode == .prefill or f.rows != 1 or f.slots.len > 1 or ofPrompt(f)) return false;
+        u.steps += 1;
+        return u.steps == enough;
+    }
+};
+
+const Forward = kit.abi.plugin.Forward;
+
+/// Whether `f` is a prompt's, as far as the server says it: the call of an older one ends before the field.
+fn ofPrompt(f: *const Forward) bool {
+    return f.size >= @offsetOf(Forward, "prefill") + @sizeOf(bool) and f.prefill;
 }
 
 /// The most layers of a plain step that begin ahead of it.
@@ -104,6 +141,52 @@ pub const Tally = struct {
 test "hy41_tp start: on unless set, off with 0 and with what no build knew as this alone" {
     for ([_]?[]const u8{ null, "4" }) |x| try std.testing.expect(parse(x, true));
     for ([_][]const u8{ "0", "", "1", "2", "3", "7", "8", "on", "-1" }) |x| try std.testing.expect(!parse(x, true));
+}
+
+test "hy41_tp start: a server that never asks for plain steps is told once, one that asked and the other rank never" {
+    const t = std.testing;
+    const f = oneRow;
+    var old: Unasked = .{};
+    for (1..Unasked.enough) |_| try t.expect(!old.step(&f, 0));
+    try t.expect(old.step(&f, 0));
+    for (0..3 * Unasked.enough) |_| try t.expect(!old.step(&f, 0));
+    var new: Unasked = .{};
+    for (1..Unasked.enough) |_| try t.expect(!new.step(&f, 0));
+    new.asked = true;
+    for (0..3 * Unasked.enough) |_| try t.expect(!new.step(&f, 0));
+    var other: Unasked = .{};
+    for (0..3 * Unasked.enough) |_| try t.expect(!other.step(&f, 1));
+}
+
+const oneRow: Forward = .{ .mode = .decode, .rows = 1, .tokens = .of(&.{7}), .slots = .of(&.{1}), .positions = .of(&.{5}) };
+
+test "hy41_tp start: only a step of one request and one row counts, not a prompt whole or its last row" {
+    const t = std.testing;
+    var fs: [6]Forward = @splat(oneRow);
+    fs[1].mode = .batched_rows;
+    // An older server ends the call before the field: what lies there is not its word.
+    fs[2].prefill = true;
+    fs[2].size = @offsetOf(Forward, "prefill");
+    fs[3].prefill = true;
+    fs[4].rows = 2;
+    fs[5].slots = .of(&.{ 1, 2 });
+    for (fs, [_]u32{ 1, 1, 1, 0, 0, 0 }) |f, want| {
+        var u: Unasked = .{};
+        _ = u.step(&f, 0);
+        try t.expectEqual(want, u.steps);
+    }
+    var u: Unasked = .{};
+    var whole = oneRow;
+    whole.mode = .prefill;
+    _ = u.step(&whole, 0);
+    try t.expectEqual(0, u.steps);
+}
+
+test "hy41_tp start: the load tells off from a value it does not know, and says nothing where it is on" {
+    const t = std.testing;
+    for ([_]?[]const u8{ null, "4" }) |x| try t.expectEqual(null, note(x));
+    try t.expect(std.mem.indexOf(u8, note("0").?, "unknown") == null);
+    for ([_][]const u8{ "", "1", "2", "8", "on", "00" }) |x| try t.expect(std.mem.indexOf(u8, note(x).?, "unknown") != null);
 }
 
 test "hy41_tp start: on a server without the hook no plain step begins early, whatever is set" {

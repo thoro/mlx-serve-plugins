@@ -296,6 +296,24 @@ fn downRow(g: *Graph, w: *const Weights, d: Shape, act: Array, ids: Array) !Arra
     }, 1, .{.{ &.{ topk, d.k }, .bfloat16 }}))[0];
 }
 
+/// The forms of the banks a load has seen: what the text of one row's second product takes from a bank.
+pub const RowForms = struct {
+    seen: [8][4]c_int = undefined,
+    n: usize = 0,
+
+    /// Whether no bank of the form of `w` came before. Past `seen` each counts as new: a text made twice costs a launch, one left out a reply's wait.
+    pub fn isNew(f: *RowForms, w: *const Weights) bool {
+        const sh = kit.mlx_ops.shape(w.down.w);
+        const form: [4]c_int = .{ sh[1], @divTrunc(sh[2] * 32, w.bits), w.bits, @intCast(@backingInt(kit.mlx.mlx_array_dtype(w.down.scales))) };
+        for (f.seen[0..f.n]) |s| if (std.mem.eql(c_int, &s, &form)) return false;
+        if (f.n < f.seen.len) {
+            f.seen[f.n] = form;
+            f.n += 1;
+        }
+        return true;
+    }
+};
+
 /// Has Metal compile that text for the bank of `w`: one first launched in a reply would stop it. How many it made.
 pub fn makeRow(g: *Graph, w: *const Weights) !usize {
     const sh = kit.mlx_ops.shape(w.gate_up.w);

@@ -130,6 +130,16 @@ Seconds to the first token, one user, 0.3.0 → 0.3.3:
 
 Prompts of 256K and 512K tokens were last measured for [`pair-20261227`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261227).
 
+## Changes from 0.3.11 to 0.3.12
+
+Small faults, found by reading. No speed was measured.
+
+- One Mac alone: if the next plain step broke off inside its layers, the picks of the layers that ran stayed behind, and the next request could draft from
+  them. Its words were right, since the model checks every draft, but fewer drafts were kept. Two Macs end the link there.
+- The load makes one row's kernel for the experts' second product in every form the pack has. Before, it stopped at the first expert layer, and with
+  a pack whose layers differ a reply waited for Metal's compiler.
+- The log says at load if `HY41TP_START` is `0` or has an unknown value, and once if the server sends plain steps without asking for `plain_rounds`.
+
 ## Changes from 0.3.10 to 0.3.11
 
 One user's steps without drafts, two M5 Ultra with 256 GB each, 28 December, greedy, µs a step saved, in brackets the 95 % range:
@@ -262,7 +272,7 @@ One user's steps without drafts are faster. Two M5 Ultra with 256 GB each, 27 De
 
 - The next plain step begins before the server has read the token of the one before: 13.03 -> 12.56 ms a step, one load each. This needs a server that knows
   `NativeDrafter.plain_rounds`, which `mac-20261228` does not. `HY41TP_START=0` switches it off.
-- A greedy reply can differ from one of 0.3.3.
+- A greedy reply can differ from one of 0.3.3, one with drafts too: a round that reads one row, and the last layer of a prompt, take the kernels of one row.
 - The routers are held in F32 and in BF16: 129 MB more a Mac.
 
 ## Changes from 0.3.0 to 0.3.3
@@ -408,8 +418,17 @@ rows are the vocabulary.
 
 ## A setting
 
-One request's greedy plain step waits for the GPU once, and the first four layers of the next step run behind it. `HY41TP_START=0` switches that off;
-the replies stay the same. It needs a server that knows `NativeDrafter.plain_rounds`. A library built for any other never does it, and says so when it loads.
+One request's greedy plain step waits for the GPU once, and the first four layers of the next step run behind it. The replies stay the same.
+
+| `HY41TP_START` | |
+|---|---|
+| unset, or `4` | on |
+| `0` | off; the log says so at load |
+| anything else | off; the log says at load that the value is unknown |
+
+It needs a server that knows `NativeDrafter.plain_rounds`. A library built for any other never does it, and says so when it loads. An older server that loads
+this library does not say that it is older. So the log of the first Mac has one line when 32 steps of one row have come as forwards and the server has not
+asked for `plain_rounds` until then. A newer server does not ask for requests with penalties, a grammar or log-probabilities: if only such came, the line means nothing.
 
 It works only if both Macs have it on, otherwise neither does it. With it each request ends with a `[start]` line in both logs at the level `debug`: the
 plain steps, and how many of them were begun early, taken and thrown away. Another request's prompt between two plain steps throws the begun layers away.
