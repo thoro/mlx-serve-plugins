@@ -1450,7 +1450,7 @@ test "dsv41_tp ahead: the same on the release kernels, with the Engram halves, l
 test "dsv41_tp ahead: the same on a link that runs with the GPU, also with a host that is held until the begun layers have run, for a lone row" {
     try ahead_test.lazy(Driven, fixture.v41EngramDsparkFiles, 3);
     try ahead_test.lazy(Driven, fixture.v41DsparkFiles, 4);
-    try ahead_test.lazy(Driven, fixture.v41ReleaseEngramFiles, 3);
+    try ahead_test.lazy(Driven, fixture.v41ReleaseWholeFiles, 3);
 }
 
 test "dsv41_tp batch: a row beside 1 to 34 others keeps its bytes in any company" {
@@ -1635,18 +1635,32 @@ test {
     _ = @import("src/deepseek_v41/prompt/woa_bands.zig");
 }
 
-test "dsv41_tp lone row, splits: a pair's plain steps with the splits out of the link's way end on the logits of the old order" {
-    try pair_test.splitSteps(Driven, fixture.v41ReleaseEngramFiles);
+test "dsv41_tp lone row, steps: a pair's plain steps with the splits out of the link's way and the short start end on the logits of wider launches" {
+    try pair_test.loneSteps(Driven, fixture.v41ReleaseWholeFiles);
 }
 
-test "dsv41_tp lone row, splits: layers begun ahead, taken and thrown away, give the tokens and state of the old order" {
-    try ahead_test.steps(Driven, fixture.v41ReleaseEngramFiles, 3, ahead_test.each, &.{4});
+test "dsv41_tp lone row, steps: layers begun ahead, taken and thrown away, give the tokens and state of wider launches" {
+    try ahead_test.steps(Driven, fixture.v41ReleaseWholeFiles, 3, ahead_test.each, &.{4});
 }
 
-test "dsv41_tp lone row, splits: restored prompts go on with the words of a cold run" {
-    dsv41.hc_splits.moved = @splat(0);
-    try pair_test.prefixes(Driven, fixture.v41ReleaseEngramFiles);
-    for (dsv41.hc_splits.moved) |n| try testing.expect(n > 0);
+test "dsv41_tp lone row, steps: restored prompts go on with the words of a cold run" {
+    pair_test.forgetLone();
+    try pair_test.prefixes(Driven, fixture.v41ReleaseWholeFiles);
+    for (pair_test.loneRan()[0..3]) |n| try testing.expect(n > 0);
+}
+
+test "dsv41_tp lone row: layer 0's stream and mix out of the embedding in its copies have the words of the small launches" {
+    var p: abi.Parsed = .{};
+    try parsedFixture(&p);
+    defer config.freeParsed(&p);
+    var mdl: dsv41.Dsv41Model = undefined;
+    const m = bareModel(&mdl, config.of(&p));
+    defer _ = mlx.mlx_stream_free(m.s);
+    try ahead_test.entry(&mdl);
+}
+
+test "dsv41_tp lone row: a row goes into the window ring by one launch with the words of MLX's two" {
+    try lone_test.rings(Driven, fixture.v41ReleaseFiles);
 }
 
 test "dsv41_tp lone row: the router that reads eight neighbours at once gives the words of the router that more rows take" {

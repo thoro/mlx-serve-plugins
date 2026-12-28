@@ -479,6 +479,22 @@ fn startSteps(comptime P: type, pair: *Pair(P), prompt: []const u32) !void {
     }
 }
 
+/// Whether a lone row's steps split and start as wider ones do.
+pub fn widerLaunches(on: bool) void {
+    dsv41.hc_splits.last = on;
+    dsv41.lone_start.off = on;
+}
+
+/// What ran of a lone row's own order and start since `forgetLone`.
+pub fn loneRan() [4]usize {
+    return dsv41.hc_splits.moved ++ dsv41.lone_start.ran;
+}
+
+pub fn forgetLone() void {
+    dsv41.hc_splits.moved = @splat(0);
+    dsv41.lone_start.ran = @splat(0);
+}
+
 /// Three plain steps of one request behind a short prompt.
 fn PlainSteps(comptime P: type) type {
     return struct {
@@ -486,8 +502,8 @@ fn PlainSteps(comptime P: type) type {
         const prompt = [_]u32{ 11, 48, 85, 26, 63, 4, 41 };
         /// Greedy steps as the host's rounds without drafts, the first layers of each submitted early.
         early: bool = false,
-        /// The order of `hc_splits.last`, which the steps are compared with.
-        splits_last: bool = false,
+        /// The launches of wider steps, which the steps are compared with.
+        wider: bool = false,
         logits: [2][steps]A = @splat(@splat(.{ .ctx = null })),
         ids: [2][steps]u32 = @splat(@splat(0)),
         left: [2][steps]u64 = undefined,
@@ -495,8 +511,8 @@ fn PlainSteps(comptime P: type) type {
         gathers: usize = 0,
 
         fn run(p: *@This(), r: usize, m: *P.Model) !void {
-            dsv41.hc_splits.last = p.splits_last;
-            defer dsv41.hc_splits.last = false;
+            widerLaunches(p.wider);
+            defer widerLaunches(false);
             _ = mlx.mlx_array_free(try P.forward(m, 1, &prompt, 0, .last_row, null));
             defer P.table.release_slot.?(m, 1);
             P.early.set(if (p.early) P.early.plain else 0);
@@ -536,24 +552,24 @@ fn PlainSteps(comptime P: type) type {
     };
 }
 
-/// A lone row's steps with both hc splits out of the way of the link's sums: the logits, state and link calls of steps that split last,
-/// also where the steps begin early. Steps of two rows keep their order.
-pub fn splitSteps(comptime P: type, comptime pack: anytype) !void {
+/// A lone row's steps with both hc splits out of the way of the link's sums and with the short start: the logits, state and link calls of
+/// steps launched as wider ones, also where the steps begin early. Steps of two rows keep their launches.
+pub fn loneSteps(comptime P: type, comptime pack: anytype) !void {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     var pair: Pair(P) = undefined;
     try pair.open(pack, true);
     defer pair.close();
-    const moved = &dsv41.hc_splits.moved;
     for ([_]bool{ false, true }) |early| {
-        moved.* = @splat(0);
-        var want: PlainSteps(P) = .{ .early = early, .splits_last = true };
+        forgetLone();
+        var want: PlainSteps(P) = .{ .early = early, .wider = true };
         defer want.free();
         try pair.settle(&want);
-        try testing.expectEqual([2]usize{ 0, 0 }, moved.*);
+        for (loneRan()) |n| try testing.expectEqual(0, n);
         var got: PlainSteps(P) = .{ .early = early };
         defer got.free();
         try pair.settle(&got);
-        for (moved) |n| try testing.expect(n > 0);
+        // Only a step begun early takes its token on the GPU.
+        for (loneRan(), 0..) |n, i| try testing.expectEqual(early or i < 3, n > 0);
         try testing.expect(try got.alike(&want));
         try testing.expectEqualStrings(Group.calls[0].items, Group.calls[1].items);
         try testing.expectEqual(want.sums, got.sums);
@@ -568,10 +584,10 @@ pub fn splitSteps(comptime P: type, comptime pack: anytype) !void {
             try mlx.check(mlx.mlx_array_eval(y));
         }
     };
-    moved.* = @splat(0);
+    forgetLone();
     var two: Two = .{};
     try pair.settle(&two);
-    try testing.expectEqual([2]usize{ 0, 0 }, moved.*);
+    for (loneRan()) |n| try testing.expectEqual(0, n);
 }
 
 /// A row alone on a pack with the release's Engram projections, each rank half of them and four layers handed over at once: the

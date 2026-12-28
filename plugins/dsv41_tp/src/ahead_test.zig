@@ -1,5 +1,5 @@
 //! More layers than layer 0 of a plain step begun behind the step before (`Dsv41Model.ahead`): the tokens and the state of layer 0 alone,
-//! with the hc splits in the order of wider steps.
+//! with the launches of wider steps.
 
 const std = @import("std");
 const kit = @import("mlx_serve");
@@ -87,8 +87,8 @@ fn Steps(comptime P: type) type {
         prompt: []const u32,
         /// Each rank's layers.
         layers: [2]usize,
-        /// The order of `hc_splits.last`, which the steps are compared with.
-        splits_last: bool = false,
+        /// The launches of wider steps, which the steps are compared with.
+        wider: bool = false,
         /// Planted in the layers each step begins.
         fault: Fault = .none,
         drafts: bool,
@@ -101,8 +101,8 @@ fn Steps(comptime P: type) type {
         pub fn run(o: *@This(), r: usize, m: *P.Model) !void {
             P.early.set(P.early.plain);
             defer P.early.set(0);
-            dsv41.hc_splits.last = o.splits_last;
-            defer dsv41.hc_splits.last = false;
+            pair_test.widerLaunches(o.wider);
+            defer pair_test.widerLaunches(false);
             m.mdl.ahead = o.layers[r];
             defer m.mdl.ahead = P.early.most_ahead;
             m.ahead.clear();
@@ -173,7 +173,7 @@ pub fn steps(comptime P: type, comptime pack: anytype, most: usize, events: Even
     const model = pair.ranks[0].mdl;
     const drafts = model.dspark != null and events.stop != none;
     try testing.expectEqual(most, dsv41.aheadLayers(model));
-    var want: Steps(P) = .{ .prompt = &prompt, .layers = .{ 1, 1 }, .splits_last = true, .drafts = drafts, .events = events };
+    var want: Steps(P) = .{ .prompt = &prompt, .layers = .{ 1, 1 }, .wider = true, .drafts = drafts, .events = events };
     try pair.settle(&want);
     for (layers) |n| {
         var got: Steps(P) = .{ .prompt = &prompt, .layers = .{ n, n }, .drafts = drafts, .events = events };
@@ -232,7 +232,7 @@ pub fn lazy(comptime P: type, comptime pack: anytype, most: usize) !void {
     const m = pair.ranks[0];
     const drafts = m.mdl.dspark != null;
     try testing.expectEqual(most, dsv41.aheadLayers(m.mdl));
-    var want: Steps(P) = .{ .prompt = &prompt, .layers = .{ 1, 1 }, .splits_last = true, .drafts = drafts, .events = every };
+    var want: Steps(P) = .{ .prompt = &prompt, .layers = .{ 1, 1 }, .wider = true, .drafts = drafts, .events = every };
     try want.run(0, m);
     for ([_]usize{ 1, 2, 4 }) |n| for ([_]bool{ false, true }) |held| {
         P.early.host_waits = held;
@@ -271,4 +271,52 @@ pub fn lazy(comptime P: type, comptime pack: anytype, most: usize) !void {
             },
         }
     }
+}
+
+/// Layer 0's stream and mix for a token that the GPU picked, out of the embedding in its copies: the words of the first of two rows, which
+/// take the small launches.
+pub fn entry(m: *dsv41.Dsv41Model) !void {
+    const hc = m.cfg.dsv4_hc_mult;
+    const d = m.cfg.hidden_size;
+    var own = dsv41.Scope.init(gpa, m.s);
+    defer own.deinit();
+    const n = 97;
+    const table = try gpa.alloc(f32, n * d);
+    defer gpa.free(table);
+    var rnd: std.Random.DefaultPrng = .init(1228);
+    for (table) |*v| v.* = rnd.random().floatNorm(f32);
+    m.act = .bfloat16;
+    m.embed = .{ .w = try own.astype(try own.keep(mlx.mlx_array_new_data(table.ptr, &[_]c_int{ n, @intCast(d) }, 2, .float32)), .bfloat16) };
+    for ([_]i32{ 0, 1, 48, n - 1 }) |id| {
+        var words: [3][2]A = @splat(@splat(.{ .ctx = null }));
+        defer for (&words) |*w| for (w) |*x| dsv41.hold(x, .{ .ctx = null });
+        dsv41.lone_start.ran = @splat(0);
+        // The last: another token, which must show.
+        for (&words, [_][]const i32{ &.{ id - 1, 6 }, &.{id - 1}, &.{5} }) |*w, ids| {
+            var held: [4]A = @splat(.{ .ctx = null });
+            defer for (&held) |*x| dsv41.hold(x, .{ .ctx = null });
+            const sp = dsv41.spansOf(&held, 1, 1, 1, 0);
+            var sc = dsv41.Scope.init(gpa, m.s);
+            defer sc.deinit();
+            // Ids that no host has seen yet.
+            try dsv41.enterTokens(&sc, m, &sp, try sc.add(try sc.ints(ids, &.{@intCast(ids.len)}), try sc.ints(&.{1}, &.{1})));
+            for (w, [_]A{ sp.xs[0], sp.pres[0] }) |*x, y| dsv41.hold(x, try sc.keep(try flat(&sc, try sc.slice(y, 0, 0, 1))));
+            try dsv41.evalAll(w);
+        }
+        try testing.expectEqual(2, dsv41.lone_start.ran[1]);
+        for ([_]usize{ 2 * hc * d, 4 * hc }, 0..) |size, i| {
+            const want = words[0][i];
+            const got = words[1][i];
+            try testing.expectEqual(size, mlx.mlx_array_size(want) * mlx.mlx_array_itemsize(want));
+            try testing.expectEqualSlices(c_int, mlx.getShape(want), mlx.getShape(got));
+            try testing.expectEqualSlices(u8, mlx.mlx_array_data_uint8(want).?[0..size], mlx.mlx_array_data_uint8(got).?[0..size]);
+        }
+        if (std.mem.eql(u8, mlx.mlx_array_data_uint8(words[0][0]).?[0 .. 2 * d], mlx.mlx_array_data_uint8(words[2][0]).?[0 .. 2 * d])) return error.FaultNotSeen;
+    }
+}
+
+fn flat(sc: *dsv41.Scope, x: A) !A {
+    var y = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_contiguous(&y, x, false, sc.s));
+    return y;
 }

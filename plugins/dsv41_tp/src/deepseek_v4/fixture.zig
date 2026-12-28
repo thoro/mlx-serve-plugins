@@ -361,15 +361,30 @@ pub const v41_release_config =
     \\  "hc_sinkhorn_iters": 20, "hc_eps": 1e-6}}
 ;
 
-fn v41ReleaseLayer(p: *Pack, pfx: []const u8, ratio: u8, kv: bool, ix: bool) !void {
+/// How many experts a release-format pack has, and how wide they are.
+const Experts = struct { n: u32 = 4, wide: u32 = 2048 };
+/// The router takes eight experts a threadgroup, and half of 2,304 is the release's half of an expert, whose down launch takes eight
+/// columns a threadgroup: what a lone row's router and `down` need.
+const release_experts: Experts = .{ .n = 8, .wide = 2304 };
+
+fn releaseConfig(comptime x: Experts) []const u8 {
+    const a = "\"moe_intermediate_size\": 2048";
+    const b = "\"n_routed_experts\": 4";
+    const i = std.mem.indexOf(u8, v41_release_config, a).?;
+    const j = std.mem.indexOf(u8, v41_release_config, b).?;
+    return v41_release_config[0..i] ++ std.fmt.comptimePrint("\"moe_intermediate_size\": {d}", .{x.wide}) ++ v41_release_config[i + a.len .. j] ++
+        std.fmt.comptimePrint("\"n_routed_experts\": {d}", .{x.n}) ++ v41_release_config[j + b.len ..];
+}
+
+fn v41ReleaseLayer(p: *Pack, pfx: []const u8, ratio: u8, kv: bool, ix: bool, x: Experts) !void {
     const d = 1024;
     const hd = 512;
     const ql = 1280;
     const h = 32;
     const og = 4;
     const ol = 256;
-    const inter = 2048;
-    const e = 4;
+    const inter = x.wide;
+    const e = x.n;
     var buf: [160]u8 = undefined;
     const at = struct {
         fn f(b: []u8, pf: []const u8, name: []const u8) ![]const u8 {
@@ -401,36 +416,51 @@ fn v41ReleaseLayer(p: *Pack, pfx: []const u8, ratio: u8, kv: bool, ix: bool) !vo
 
 /// A pack in the release's formats (`v41_release_config`), about 200 MB: for the tests, not for a server.
 pub fn v41ReleaseFiles(a: std.mem.Allocator, seed: u64) ![]const File {
-    return v41ReleasePack(a, seed, v41_release_config, 0, false, false);
+    return v41ReleasePack(a, seed, v41_release_config, 0, false, false, false, .{});
 }
 
-const release_dspark_config = dsparkConfig(v41_release_config, "0, 2, 2, 1, 1", "3, 4", 4, 2);
+const release_dspark_config = releaseDsparkConfig(.{});
+
+fn releaseDsparkConfig(comptime x: Experts) []const u8 {
+    return dsparkConfig(releaseConfig(x), "0, 2, 2, 1, 1", "3, 4", x.n, 2);
+}
 
 /// `v41ReleaseFiles` with two DSpark stages, under the release's names.
 pub fn v41ReleaseDsparkFiles(a: std.mem.Allocator, seed: u64) ![]const File {
-    return v41ReleasePack(a, seed, release_dspark_config, 2, true, false);
+    return v41ReleasePack(a, seed, release_dspark_config, 2, true, false, false, .{});
 }
 
 /// `v41ReleaseDsparkFiles` with Engram tables at layers 1 and 4: four heads over 2- and 3-grams, and the release's mxfp8
 /// projection of 256 columns.
 pub fn v41ReleaseEngramFiles(a: std.mem.Allocator, seed: u64) ![]const File {
-    const keys = ", \"engram_layer_ids\": [1, 4], \"engram_num_embeddings\": [928, 1278], \"engram_max_ngram_size\": 3, \"engram_vocab_size\": 101, " ++
-        "\"engram_n_heads\": 4, \"engram_head_dim\": 32, \"engram_pad_token_id\": 263, \"engram_compressed_vocab_size\": 320}}";
-    return v41ReleasePack(a, seed, comptime release_dspark_config[0 .. release_dspark_config.len - 2] ++ keys, 2, true, true);
+    return releaseEngramFiles(a, seed, false, .{});
 }
 
-fn v41ReleasePack(a: std.mem.Allocator, seed: u64, config: []const u8, stages: usize, peaked: bool, tables: bool) ![]const File {
+/// `v41ReleaseEngramFiles` with the release's BF16 embedding, and with experts enough and of a width that a lone row's steps take every
+/// launch they take in the release.
+pub fn v41ReleaseWholeFiles(a: std.mem.Allocator, seed: u64) ![]const File {
+    return releaseEngramFiles(a, seed, true, release_experts);
+}
+
+fn releaseEngramFiles(a: std.mem.Allocator, seed: u64, dense: bool, comptime x: Experts) ![]const File {
+    const config = comptime releaseDsparkConfig(x);
+    const keys = ", \"engram_layer_ids\": [1, 4], \"engram_num_embeddings\": [928, 1278], \"engram_max_ngram_size\": 3, \"engram_vocab_size\": 101, " ++
+        "\"engram_n_heads\": 4, \"engram_head_dim\": 32, \"engram_pad_token_id\": 263, \"engram_compressed_vocab_size\": 320}}";
+    return v41ReleasePack(a, seed, comptime config[0 .. config.len - 2] ++ keys, 2, true, true, dense, x);
+}
+
+fn v41ReleasePack(a: std.mem.Allocator, seed: u64, config: []const u8, stages: usize, peaked: bool, tables: bool, dense: bool, x: Experts) ![]const File {
     var p = Pack.init(a, seed);
-    try p.affine("embed", &.{v41_vocab}, 1024, 8, 64);
+    if (dense) try p.dense("embed.weight", &.{ v41_vocab, 1024 }, 0.05, 0, true) else try p.affine("embed", &.{v41_vocab}, 1024, 8, 64);
     if (peaked) try p.peaked("head", v41_vocab, 1024, 8, 64, 5, 7, 1.0) else try p.affine("head", &.{v41_vocab}, 1024, 8, 64);
     try p.norm("norm.weight", 1024);
     for ([_]u8{ 0, 2, 2, 1, 1 }, 0..) |ratio, li| {
         var pfx_buf: [32]u8 = undefined;
-        try v41ReleaseLayer(&p, try std.fmt.bufPrint(&pfx_buf, "layers.{d}", .{li}), ratio, li == 1 or li == 3, li == 1 or li == 3 or li == 4);
+        try v41ReleaseLayer(&p, try std.fmt.bufPrint(&pfx_buf, "layers.{d}", .{li}), ratio, li == 1 or li == 3, li == 1 or li == 3 or li == 4, x);
     }
     for (0..stages) |st| {
         var buf: [32]u8 = undefined;
-        try v41ReleaseLayer(&p, try std.fmt.bufPrint(&buf, "mtp.{d}", .{st}), 0, false, false);
+        try v41ReleaseLayer(&p, try std.fmt.bufPrint(&buf, "mtp.{d}", .{st}), 0, false, false, x);
     }
     if (stages > 0) {
         try p.mxfp8("mtp.0.main_proj", &.{1024}, 1024 * ds_targets.len);

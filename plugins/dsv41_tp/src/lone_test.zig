@@ -408,6 +408,33 @@ fn furthest(sc: *Scope, want: A, got: A) !f64 {
     return most / (sum / @as(f64, @floatFromInt(n)));
 }
 
+/// A row in the window ring by one launch at the release's width, at every kind of slot, against `Ring.write`; the row one slot further must show.
+pub fn rings(comptime P: type, comptime pack: anytype) !void {
+    var b: Bench(P) = undefined;
+    try b.open(pack);
+    defer b.close();
+    const right = b.m.dec.ring;
+    const wrong = try dsv41.buildKernel("dsv41tp_dec_ring_fault", &dkern.ring.INS, &dkern.ring.OUTS, comptime dsv41.patched(dkern.ring.SOURCE, "uint(slot[0])", "uint(slot[0]) + 1"), "");
+    defer _ = mlx.mlx_fast_metal_kernel_free(wrong);
+    const cap = 144;
+    for ([_]usize{ 0, 1, 77, cap - 2, cap, 5 * cap + 100 }) |p0| {
+        var sc = b.scope();
+        defer sc.deinit();
+        // Any 16 bits, the ones that are no number among them: a copy keeps them.
+        const old = try b.words(&sc, &.{ cap, 512 }, .bfloat16, 0xFFFFFFFF, 0);
+        const row = try b.words(&sc, &.{ 1, 512 }, .bfloat16, 0xFFFFFFFF, 0);
+        var ring: dsv41.Ring = .{ .buf = .{ .ctx = null }, .cap = cap, .width = 512 };
+        dsv41.hold(&ring.buf, old);
+        defer dsv41.hold(&ring.buf, .{ .ctx = null });
+        const got = [_]A{try dkern.ring.put(&sc, right, &ring, row, p0) orelse return error.Declined};
+        const bad = [_]A{try dkern.ring.put(&sc, wrong, &ring, row, p0) orelse return error.Declined};
+        try testing.expect(try dkern.ring.put(&sc, right, &ring, try sc.astype(row, .float32), p0) == null);
+        try ring.write(row, p0, sc.s);
+        try expectSame(&.{ring.buf}, &got);
+        try expectOther(&.{ring.buf}, &bad);
+    }
+}
+
 /// The Engram projection at the release's size, cut by outputs: halves, smaller pieces, single tiles at both ends. Two
 /// neighbouring pieces traded must show.
 pub fn cuts() !void {

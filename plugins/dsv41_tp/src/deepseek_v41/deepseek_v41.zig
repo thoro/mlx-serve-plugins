@@ -646,6 +646,7 @@ pub const Dec = struct {
     /// `FFN_PRE_SOURCE`.
     ffn_pre: mlx.mlx_fast_metal_kernel,
     ends: dkern.ends.Kernels,
+    ring: mlx.mlx_fast_metal_kernel,
     /// `FFN_PRE_LONE_SOURCE`.
     ffn_pre_lone: mlx.mlx_fast_metal_kernel,
     /// `ROUTE_ONE_BARRIER_SOURCE`.
@@ -664,6 +665,7 @@ pub const Dec = struct {
             .moe_fp4 = try dkern.moe_fp4.build(cfg.dsv4_swiglu_limit),
             .ffn_pre = try buildKernel("dsv41tp_dec_ffn_pre", &FFN_PRE_INS, &FFN_PRE_OUTS, FFN_PRE_SOURCE, ""),
             .ends = try .build(),
+            .ring = try dkern.ring.build(),
             .ffn_pre_lone = try buildKernel("dsv41tp_dec_ffn_pre_lone", &FFN_PRE_INS, &FFN_PRE_OUTS, FFN_PRE_LONE_SOURCE, ""),
             .route_one_barrier = try buildKernel("dsv41tp_route_one_barrier", &.{ "logits", "bias", "scal" }, &.{ "idx", "wts" }, ROUTE_ONE_BARRIER_SOURCE, ""),
         };
@@ -677,7 +679,7 @@ pub const Dec = struct {
         d.wo_a.deinit();
         d.wo_a_tiles.deinit();
         d.ends.deinit();
-        for ([_]mlx.mlx_fast_metal_kernel{ d.wq_b, d.attn, d.attn_fresh, d.ffn_pre, d.ffn_pre_lone, d.route_one_barrier }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        for ([_]mlx.mlx_fast_metal_kernel{ d.wq_b, d.ring, d.attn, d.attn_fresh, d.ffn_pre, d.ffn_pre_lone, d.route_one_barrier }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
     }
 };
 
@@ -5214,6 +5216,14 @@ pub const hc_splits = struct {
     pub var moved: [2]usize = @splat(0);
 };
 
+/// For tests: the short start of a lone row's step. Same words.
+pub const lone_start = struct {
+    /// The window rows by MLX's two launches, layer 0's stream and mix by its small ones, as in wider steps.
+    pub var off = false;
+    /// The window rows that one launch wrote, and the streams that came out of the embedding in their copies.
+    pub var ran: [2]usize = @splat(0);
+};
+
 /// The stream mixes of a lone row's layer, put beside the attention launch, which keeps 8 or 16 threadgroups busy and reads under 1 MB.
 pub const Beside = struct {
     x: A,
@@ -5243,13 +5253,26 @@ pub const Beside = struct {
 pub const FusedRows = struct { q: A, kv: A, comp: ?A, iw: ?A, iq: ?A };
 
 /// What a state's rows attend past their window, and the window before their own rows went in.
-pub const FusedReads = struct { comp: A = none, topk: A = none, fresh: ?dkern.attn.Fresh };
+pub const FusedReads = struct {
+    comp: A = none,
+    topk: A = none,
+    fresh: ?dkern.attn.Fresh,
+    /// The window ring with a lone row in it, where one launch of our own wrote it.
+    ring: A = none,
+};
 
 /// A state's window write, pool step and index picks for its rows at p0: all of the layer that moves the state.
 pub fn fusedReads(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, rows: *const FusedRows, p0: usize, sh: *Shared) !FusedReads {
-    const fresh = try writeWindow(sc, &st.layers[li], rows.kv, p0);
+    const ls = &st.layers[li];
+    const fresh = try attnFresh(sc, ls, rows.kv);
+    const ring = if (sc.lone and !lone_start.off) try dkern.ring.put(sc, m.dec.ring, &ls.win, rows.kv, p0) else null;
+    if (ring) |buf| {
+        hold(&ls.win.buf, buf);
+        lone_start.ran[0] += 1;
+    } else try ls.win.write(rows.kv, p0, sc.s);
     var out = try fusedPicks(sc, m, st, li, rows, p0, dim(rows.kv, 0), sh, false);
     out.fresh = fresh;
+    out.ring = ring orelse none;
     return out;
 }
 
@@ -5363,6 +5386,8 @@ pub fn fusedAttnOut(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, rows: *co
     if (try tailPartials(sc, m, rows.q, ls.win, reads.fresh, reads.comp, reads.topk, p0, scale)) |made| {
         var p = made;
         if (beside) |b| p.acc = try b.put(sc, m, li, p.acc);
+        // The ring's launch runs beside the attention too. MLX's two would put a level between the attention and wo_a.
+        if (reads.ring.ctx != null) p.acc = (try sc.beside(reads.ring, p.acc))[1];
         if (try dkern.wo_a.apply(sc, m, ly, m.dec.wo_a, inv, try attnMeta(sc, m, rows.q, ls.win, reads.comp, reads.topk, p0), p.acc, p.m, p.l)) |made_oa| {
             const oa = if (beside) |b| try b.putSplit(sc, m, made_oa) else made_oa;
             if (sc.lone) if (try ownProduct(sc, &ly.wo_b, oa)) |y| return y;
@@ -5817,8 +5842,20 @@ pub fn canBegin(m: *const Dsv41Model, st: *const State, rows: usize) bool {
 /// The stream and mix entering layer 0 for the tokens `ids` (int32 `[L]`, evaluated or not), into `sp`'s only span.
 pub fn enterTokens(sc: *Scope, m: *Dsv41Model, sp: *const Spans, ids: A) !void {
     const L = ci(dim(ids, 0));
+    const hc = m.cfg.dsv4_hc_mult;
+    if (L == 1 and m.embed.s.ctx == null and !lone_start.off) {
+        // One gather of the row's copies, and the mix from the host: MLX's copy and the mix's four small launches are gone.
+        const rows = try m.embed.rows(sc, try sc.broadcast(ids, &.{ci(hc)}), m.act);
+        hold(&sp.xs[0], try sc.reshape(rows, &.{ 1, ci(hc), ci(m.cfg.hidden_size) }));
+        const first = try sc.a.alloc(f32, hc);
+        defer sc.a.free(first);
+        for (first, 0..) |*v, i| v.* = if (i == 0) 1 else 0;
+        hold(&sp.pres[0], try sc.keep(mlx.mlx_array_new_data(first.ptr, &[_]c_int{ 1, ci(hc) }, 2, .float32)));
+        lone_start.ran[1] += 1;
+        return;
+    }
     const emb = try m.embed.rows(sc, ids, m.act);
-    hold(&sp.xs[0], try sc.broadcast(try sc.expand(emb, 1), &.{ L, ci(m.cfg.dsv4_hc_mult), ci(m.cfg.hidden_size) }));
+    hold(&sp.xs[0], try sc.broadcast(try sc.expand(emb, 1), &.{ L, ci(hc), ci(m.cfg.hidden_size) }));
     hold(&sp.pres[0], try onehotPre(sc, m, dim(ids, 0)));
 }
 
