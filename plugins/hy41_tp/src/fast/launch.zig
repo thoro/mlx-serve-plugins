@@ -34,8 +34,8 @@ pub const Kernel = struct {
 pub const Out = struct { []const c_int, ops.Dtype };
 pub const Int = struct { [*:0]const u8, c_int };
 
-/// Threads in all and in a group; MLX rounds nothing, so `grid` is a multiple of `group`.
-pub const Grid = struct { grid: [3]c_int, group: c_int };
+/// Threads in all and in a group, `group` by `tall`; MLX rounds nothing, so `grid` is a multiple of them.
+pub const Grid = struct { grid: [3]c_int, group: c_int, tall: c_int = 1 };
 
 pub fn launch(g: *Graph, k: *Kernel, args: []const Array, at: Grid, ints: []const Int, comptime n: usize, outs: [n]Out) ![n]Array {
     std.debug.assert(args.len == k.inputs.len and n == k.outputs.len and @rem(at.grid[0], at.group) == 0);
@@ -43,7 +43,7 @@ pub fn launch(g: *Graph, k: *Kernel, args: []const Array, at: Grid, ints: []cons
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     for (outs) |o| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, o[0].ptr, o[0].len, o[1]));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, at.grid[0], at.grid[1], at.grid[2]));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, at.group, 1, 1));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, at.group, at.tall, 1));
     for (ints) |i| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, i[0], i[1]));
     const iv = mlx.mlx_vector_array_new_data(args.ptr, args.len);
     defer _ = mlx.mlx_vector_array_free(iv);

@@ -62,6 +62,34 @@ pub const Model = struct {
     rounds: ?rounds.Rounds = null,
     split: kit.host.BufferSplit = .{},
 
+    /// Has Metal compile the kernels that one row's step launches with its lengths as constants: here, and in no reply. Where it cannot, such steps keep
+    /// the launches that more rows take.
+    fn makeTexts(m: *Model) void {
+        if (!launch.ready(m.base.s)) return;
+        const w = &m.base.weights;
+        const from = kit.util.io_util.nowMsMonotonic(std.Io.Threaded.global_single_threaded.io());
+        var g: kit.mlx_ops.Graph = .init(gpa, m.base.s);
+        defer g.deinit();
+        var made: usize = 0;
+        fast.experts.down_row_ready = true;
+        for (w.layers) |*x| switch (x.mlp) {
+            .dense => {},
+            .experts => |*e| if (e.gate_up.bits != 0) {
+                made += fast.experts.makeRow(&g, &e.codes(w.cfg.swiglu_limit)) catch |err| no: {
+                    fast.experts.down_row_ready = false;
+                    break :no left("the experts' second product", err);
+                };
+                break;
+            },
+        };
+        kit.log.info("hy41_tp: {d} kernels for one row made in {d} ms\n", .{ made, kit.util.io_util.nowMsMonotonic(std.Io.Threaded.global_single_threaded.io()) - from });
+    }
+
+    fn left(what: []const u8, err: anyerror) usize {
+        kit.log.info("hy41_tp: one row's kernel for {s} could not be made ({t}): it takes the one of more rows\n", .{ what, err });
+        return 0;
+    }
+
     /// From here on the model drafts with `d`.
     pub fn draftWith(m: *Model, d: drafter.Drafter) !void {
         const w = &m.base.weights;
@@ -180,6 +208,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
     // The wholes that halves were cut from stay in MLX's pool otherwise, at sizes no forward asks for.
     try mlx.check(mlx.mlx_clear_cache());
     kit.log.info("hy41_tp: kernels {s}; drafter {s}\n", .{ if (launch.ready(s)) "on" else "off, no GPU with a matrix unit", config.draftState(ctx.parsed) });
+    m.makeTexts();
     if (m.base.tp.active()) {
         kit.log.info("hy41_tp: one row's launches that ring and wait for the link themselves: {s}\n", .{if (waits.counts() != null) "on" else "off, this server's MLX has none"});
     }

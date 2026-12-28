@@ -338,6 +338,52 @@ test "hy41_tp gpu experts: the vector kernels give the words of the passes on wh
     }
 }
 
+test "hy41_tp experts: one row's second product is cut from the text of the kit that it was compared with" {
+    // Another number: the kit's kernel changed. Run the test below on a Mac, and then take the new number.
+    try t.expectEqual(14010485220348803364, std.hash.Wyhash.hash(0, experts.down_text));
+    try t.expectEqual(4307791102161794596, std.hash.Wyhash.hash(0, experts.down_row_kernel.header));
+}
+
+test "hy41_tp gpu one row, experts: the second product has the words of the kit's kernel, a word left out shows, and a text that Metal refuses is not launched again" {
+    try tk.needNax();
+    defer experts.down_row_ready = true;
+    // A rank's half of the experts, and a whole one. 8 bits stay with the kit's kernel.
+    for ([_]usize{ 768, 1536 }) |inner| for ([_]u4{ 4, 8 }) |bits| {
+        errdefer std.debug.print("{d} inner numbers, {d} bits\n", .{ inner, bits });
+        const each: c_int = @intCast(inner);
+        var host = tk.Host.init(inner + bits);
+        defer host.deinit();
+        var g = l.Graph.init(t.allocator, tk.stream());
+        defer g.deinit();
+        const gate_up = try host.matrix(bank * 2 * inner, k, bits, 0.12);
+        const down = try host.matrix(bank * k, inner, bits, 0.02);
+        var w: experts.Weights = undefined;
+        w.blocks = null;
+        w.gate_up = try gate_up.arrays(&g, &.{ bank, 2, each });
+        w.down = try down.arrays(&g, &.{ bank, k });
+        w.bits = bits;
+        w.limit = limit;
+        const own = experts.down_row_kernel;
+        defer experts.down_row_kernel = own;
+        try t.expectEqual(@intFromBool(bits == 4), try experts.makeRow(&g, &w));
+        for (0..4) |_| {
+            const x = try tk.bf16Array(&g, try host.normal(k, 1), &.{ 1, k });
+            const ids = try g.fromSlice(u32, try picks(&host, 1, bank), &.{ 1, topk });
+            experts.down_row_ready = false;
+            const want = try tk.words(&g, (try experts.vectors(&g, &w, x, ids, null)) orelse return error.Declined);
+            experts.down_row_ready = true;
+            try t.expectEqualSlices(u16, want, try tk.words(&g, (try experts.vectors(&g, &w, x, ids, null)) orelse return error.Declined));
+            if (bits != 4) continue;
+            experts.down_row_kernel = try host.faulty(&own, "i < IT; ++i) {", "i < IT - 1; ++i) {");
+            try t.expect(!std.mem.eql(u16, want, try tk.words(&g, (try experts.vectors(&g, &w, x, ids, null)) orelse return error.Declined)));
+            experts.down_row_kernel = own;
+        }
+        if (bits != 4) continue;
+        experts.down_row_kernel = try host.faulty(&own, "constexpr int N = OUTER;", "constexpr int N = no_such_name;");
+        try t.expect(std.meta.isError(experts.makeRow(&g, &w)));
+    };
+}
+
 test "hy41_tp gpu trials: experts unpacked to BF16 first give the same parts but for rounding" {
     try tk.needNax();
     const rows = 17;

@@ -77,6 +77,10 @@ pub const Experts = struct {
         return if (rows == 1) m.narrow orelse m.router else m.router;
     }
 
+    pub fn codes(m: *const Experts, limit: f32) fast.experts.Weights {
+        return .{ .latent = m.latent.codes(), .shared = m.shared.codes(), .close = m.close.codes(), .gate_up = m.gate_up.codes(), .down = m.down.codes(), .bits = m.gate_up.bits, .limit = limit, .blocks = m.blocks };
+    }
+
     /// What it multiplies `rows` rows by before the experts are known.
     pub fn next(m: *const Experts, rows: usize) [3]A {
         return .{ m.routerOf(rows), m.latent.w, m.shared.w };
@@ -90,7 +94,7 @@ pub var watch: ?*const fn (A) anyerror!void = null;
 pub fn experts(g: *Graph, cfg: *const Config, m: *const Experts, x: A, apart: bool) !A {
     const to = try route(g, cfg, m, x);
     if (watch) |f| try f(to.ids);
-    const w: fast.experts.Weights = .{ .latent = m.latent.codes(), .shared = m.shared.codes(), .close = m.close.codes(), .gate_up = m.gate_up.codes(), .down = m.down.codes(), .bits = m.gate_up.bits, .limit = cfg.swiglu_limit, .blocks = m.blocks };
+    const w = m.codes(cfg.swiglu_limit);
     if (try fast.experts.half(g, &w, x, to, apart)) |y| return y;
     declined.note(.experts, fast.experts.refusal(g.s, &w, x, to.ids, to.weights));
     const rows = shape(x)[0];

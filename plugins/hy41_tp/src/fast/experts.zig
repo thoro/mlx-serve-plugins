@@ -252,8 +252,57 @@ pub fn vectors(g: *Graph, w: *const Weights, x: Array, ids: Array, twice: ?Array
     }
     const gate, const up = banks;
     const act = (try moe.gather_qmv_rows.gatherQmvGateUpRowsScaled(g.s, x, gate[0], gate[1], gate[2], up[0], up[1], up[2], twice orelse try g.add(ids, ids), bits, group, .affine, .{ .clamp = @intFromFloat(w.limit) })) orelse return null;
+    if (d.r == 1 and down_row_ready and downRowTakes(g, w, d)) return try downRow(g, w, d, try g.adopt(act), try g.reshape(ids, &.{topk}));
     const parts = (try moe.gather_qmv.gatherQmv(g.s, try g.adopt(act), w.down.w, w.down.scales, w.down.biases, try g.reshape(ids, &.{d.r * topk}), bits, group, .affine, true)) orelse return null;
     return try g.adopt(parts);
+}
+
+/// One row's second product: the kit's text for a bank with a row for each expert, with the lengths as constants, and each lane's words asked for
+/// before the first is used. Same words. It is edited while this compiles, so a change of the kit's comes along or stops the build.
+pub var down_row_kernel: l.Kernel = .{
+    .name = "hy41tp_down_row",
+    .inputs = &.{ "x", "w_q", "scales", "biases", "inds" },
+    .outputs = &.{"y"},
+    .header = kit.blocks.moe.gather_qmv.GQMV_AFFINE_HEADER,
+    .body = body: {
+        @setEvalBranchQuota(1_000_000);
+        var text: [:0]const u8 = down_text;
+        for ([_][2][]const u8{
+            .{ "int K = int(K_size);", "typedef bfloat T;\nconstexpr int K = INNER;" },
+            .{ "int N = int(N_size);", "constexpr int N = OUTER;" },
+            .{ "int K_by_p = K / VPW;", "constexpr int K_by_p = K / VPW;\nstatic_assert(K_by_p % 32 == 0, \"whole rounds of 32 lanes\");" },
+            .{ "int K_by_w =", "constexpr int K_by_w =" },
+            .{ "int K_by_gs =", "constexpr int K_by_gs =" },
+            .{ "float a0 = 0.0f,", "constexpr int IT = K_by_p / 32;\nmlxserve_pack_t<BITS> pw[IT];\n#pragma clang loop unroll(full)\nfor (int i = 0; i < IT; ++i) pw[i] = mlxserve_qpack<BITS>(w_q, wbase, int(lane) + 32 * i);\nfloat a0 = 0.0f," },
+            .{ "for (int pack = int(lane); pack < K_by_p; pack += 32) {\n", "#pragma clang loop unroll(full)\nfor (int i = 0; i < IT; ++i) {\n  const int pack = int(lane) + 32 * i;\n" },
+            .{ "mlxserve_pack_t<BITS> packed = mlxserve_qpack<BITS>(w_q, wbase, pack);", "mlxserve_pack_t<BITS> packed = pw[i];" },
+        }) |e| text = l.edited(text, e[0], e[1]);
+        break :body text;
+    },
+};
+/// The kit's text.
+pub const down_text = kit.blocks.moe.gather_qmv.GQMV_SOURCES[0][1];
+/// Whether one row's step may launch it: not once a load could not make it.
+pub var down_row_ready = true;
+
+/// Whether it takes this bank: whole rounds of 32 words a row, groups of 8 output rows.
+fn downRowTakes(g: *Graph, w: *const Weights, d: Shape) bool {
+    return kit.mlx.streamIsGpu(g.s) and w.bits == 4 and @rem(d.n, 8 * 32) == 0 and @rem(d.k, 8) == 0;
+}
+
+fn downRow(g: *Graph, w: *const Weights, d: Shape, act: Array, ids: Array) !Array {
+    return (try l.launch(g, &down_row_kernel, &.{ act, w.down.w, w.down.scales, w.down.biases, ids }, .{ .grid = .{ 32, d.k, topk }, .group = 32, .tall = 8 }, &.{
+        .{ "GS", l.Packed.group }, .{ "BITS", w.bits }, .{ "ACT2", 0 }, .{ "INNER", d.n }, .{ "OUTER", d.k },
+    }, 1, .{.{ &.{ topk, d.k }, .bfloat16 }}))[0];
+}
+
+/// Has Metal compile that text for the bank of `w`: one first launched in a reply would stop it. How many it made.
+pub fn makeRow(g: *Graph, w: *const Weights) !usize {
+    const sh = kit.mlx_ops.shape(w.gate_up.w);
+    const d: Shape = .{ .r = 1, .k = @divTrunc(sh[3] * 32, w.bits), .n = sh[2], .experts = sh[0] };
+    if (!downRowTakes(g, w, d)) return 0;
+    try kit.mlx_ops.eval(try downRow(g, w, d, try g.zeros(&.{ topk, d.n }, .bfloat16), try g.zeros(&.{topk}, .uint32)));
+    return 1;
 }
 
 /// A prompt's, expert by expert. Null where one of the kit's kernels does not hold what it checks on its first use.
