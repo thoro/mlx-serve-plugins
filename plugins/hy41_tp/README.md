@@ -436,6 +436,25 @@ plain steps, and how many of them were begun early, taken and thrown away. Anoth
 A request with a temperature takes the same steps where the server knows `NativeDrafter.plain_sampled`: the server's sampler picks from the whole row, and
 the replies for a seed stay the same. The Macs exchange the row and the token, where a greedy step exchanges 8 bytes or 16. `HY41TP_SAMPLED=0` switches that off;
 it is read when the model loads, on the Mac that takes the requests.
+### The wait between two draft rounds
+
+One to four requests with drafts. The GPU no longer waits while the server reads the drafts or the picks:
+
+| Off with | |
+|---|---|
+| `HY41TP_ROUND_START=0` | the next round starts, and runs layer 0, before its drafts are read. The rows are picked while layer 0 runs |
+| `HY41TP_DRAFT_BEHIND=0` | the drafter runs behind the trunk. The GPU counts the accepted drafts itself |
+
+The first works with a temperature too, the second does not: there the server draws the tokens and says which drafts stay. With five or more requests in a
+round neither does anything. A round of fewer than 8 rows computes layer 0 with all 8 and rounds there as 8 rows do, so its words can differ from those
+with the first one off. The second changes no word.
+
+A form runs if both Macs have it on. The log says at load which ones are off. At the level `debug` each request ends with a `[gap]` line in both logs, and the load
+with the sum:
+
+- `begun`, `taken`, `thrown`: rounds whose layer 0 was handed over early, and what became of it. `ahead`: how many of them before the drafts were ready.
+- `cut`, `rows`: rounds that went on with fewer rows after layer 0, and how many rows that dropped.
+- `drafted`, `read`, `unread`, `left`: drafter passes begun behind the trunk, those used, those let go, and rounds that had to draft the old way.
 
 ## Files
 
@@ -445,6 +464,7 @@ it is read when the model loads, on the Mac that takes the requests.
 | `plugin.zig` | the table the server calls |
 | `src/trunk.zig` | the forward over all layers, load |
 | `src/start.zig` | `HY41TP_START`: the first layers of the next plain step, begun behind the one before |
+| `src/gap.zig`, `src/trial.zig` | the two trials between draft rounds with their counts, and the bits that switch trials on |
 | `src/rows.zig` | whose token each row of a forward is, its place, its rotary angles |
 | `src/weights.zig` | reads the pack, cut to one rank |
 | `src/streams.zig` | the four residual streams |

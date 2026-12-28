@@ -139,6 +139,10 @@ pub const Trunk = struct {
             if (begun) |b| try f.goOn(b);
             var late = begun;
             var sent: Sent = .{};
+            // Those that go on, once `side.choose` has said so.
+            var fewer: ?facts.Rows = null;
+            defer if (fewer) |*some| some.deinit(g);
+            var wide = rows.tokens.len;
             for (first..w.layers.len) |i| {
                 {
                     var lg = g.scope();
@@ -147,7 +151,15 @@ pub const Trunk = struct {
                     try f.attentionIn(&lg, i, i + 1 == w.layers.len and last_row and std.mem.indexOfScalar(u32, r.capture_layers, @intCast(i)) == null);
                     try f.feedForwardIn(&lg, i);
                 }
-                if (!submits or !handsOver(rows.tokens.len, i - first)) continue;
+                if (i == 0) if (w.side) |side| if (side.choose) |choose| {
+                    try f.land();
+                    if (submits) try kit.mlx_ops.asyncMany(&.{f.x.y});
+                    try choose.call(choose.ctx);
+                    fewer = try f.leading(side.counts);
+                    if (fewer) |some| wide = some.tokens.len;
+                    continue;
+                };
+                if (!submits or !handsOver(wide, i - first)) continue;
                 // A sum handed over by itself is waited for as MLX does. So the launch that reads it goes too, which the next layer builds first. Not
                 // the first one of a step that nothing was begun for: the GPU has nothing else to do.
                 if (f.x.waits and i + 1 < w.layers.len and (i > first or begun != null)) {
@@ -254,7 +266,7 @@ const Flow = struct {
     r: *const run.Run,
     c: *Ctx,
     rows: facts.Rows,
-    open: []const A,
+    open: []A,
     beside: attn.Beside,
     found: A,
     /// `engram.rowsAtOnce` of it, once a layer has asked.
@@ -271,7 +283,7 @@ const Flow = struct {
     /// The next layer hands over what is built once it has the launch that reads the last sum; `late`, whose rows are written then.
     due: ?struct { late: ?*const start.Begun = null } = null,
 
-    fn init(g: *Graph, w: *const Trunk.Weights, r: *const run.Run, c: *Ctx, rows: facts.Rows, open: []const A, in: Input, link: @FieldType(Flow, "link")) !Flow {
+    fn init(g: *Graph, w: *const Trunk.Weights, r: *const run.Run, c: *Ctx, rows: facts.Rows, open: []A, in: Input, link: @FieldType(Flow, "link")) !Flow {
         const cfg = w.cfg;
         const each = [_]c_int{ @intCast(rows.tokens.len), @intCast(cfg.hc_mult), @intCast(cfg.hidden_size) };
         const x = try streams.settled(g, try g.broadcast(try g.astype(in.row, .float32), &each), in.dt);
@@ -319,6 +331,33 @@ const Flow = struct {
         // This forward's; the next one's own must not find them there.
         b.picks = try g.a.dupe(?A, side.picks);
         @memset(side.picks, null);
+    }
+
+    /// Behind layer 0, goes on with the first `counts[u]` rows of each user. The rows then, whose slices are the caller's to free; null if that is all.
+    fn leading(f: *Flow, counts: []const u32) !?facts.Rows {
+        const g = f.g;
+        const was = f.rows;
+        var n: usize = 0;
+        for (counts) |x| n += x;
+        if (n == was.tokens.len) return null;
+        const now = try was.leading(g, counts);
+        errdefer now.deinit(g);
+        try f.pass(.{ .h = try was.leadingOf(g, f.x.h, 0, counts), .gates = try was.leadingOf(g, f.x.gates, 0, counts), .y = try was.leadingOf(g, f.x.y, 0, counts), .norm = f.x.norm });
+        f.beside.ids = try was.leadingOf(g, f.beside.ids, 0, counts);
+        if (f.w.layers[0].attention.index != null) f.beside.index[0] = try was.leadingOf(g, f.beside.index[0], 0, counts);
+        f.silent = try was.leadingOf(g, f.silent, 0, counts);
+        if (f.found.ctx != null) f.found = try was.leadingOf(g, f.found, 1, counts);
+        for (f.w.side.?.picks) |*p| if (p.*) |x| {
+            p.* = g.escape(try was.leadingOf(g, x, 0, counts));
+            _ = mlx.mlx_array_free(x);
+        };
+        // Fewer rows may leave a group open that all would have finished: its first rows are then not asked for.
+        for (counts, f.c.positions[0..now.users], 0..) |x, at, u| if (!indexer.finishes(at, x)) {
+            for (0..f.w.layers.len) |i| f.open[i * now.users + u] = .{};
+        };
+        f.rows = now;
+        if (n <= 8 and f.link == .reads) f.link = .waits;
+        return now;
     }
 
     /// Goes on behind the layers of `b`.

@@ -49,6 +49,11 @@ pub const Indexer = struct {
     }
 };
 
+/// Whether `n` rows from token `at` on finish a group that was open.
+pub fn finishes(at: u32, n: u32) bool {
+    return at % pool != 0 and at % pool + n >= pool;
+}
+
 /// For each layer, for each user, the first index rows `[before, width]` of the group that was open and that the user's rows finish; nothing
 /// where they finish none. They are copies, for a forward to make before its first append: MLX writes a cache in place only once every read of
 /// it has ended, and the append comes many layers later. The slice is the graph's allocator's.
@@ -62,7 +67,7 @@ pub fn openRows(cfg: *const Config, c: *const Ctx, rows: *const Rows) ![]A {
     const width: c_int = @intCast(cfg.index_head_dim);
     for (c.caches[0..rows.users], c.positions, 0..) |cache, at, u| {
         const before: c_int = @intCast(at % pool);
-        if (before == 0 or before + @as(c_int, @intCast(rows.count(u))) < pool) continue;
+        if (!finishes(at, rows.count(u))) continue;
         for (0..cfg.num_hidden_layers) |i| if (cfg.indexed(i)) {
             var view = try kv.view(c, cache, @intCast(cfg.keeper(i)));
             defer kv.release(c, &view);

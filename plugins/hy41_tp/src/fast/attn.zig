@@ -49,6 +49,8 @@ pub const Call = struct {
     /// The rows' own KV rows, BF16 `[R, 576]`, where no cache holds them: a drafter's blocks, each the neighbouring rows of one user. All
     /// rows of a block read the same `rows` from 0 on, and then the block's own up to themselves.
     own: ?Array = null,
+    /// With `own`: what the GPU adds to each user's `count`, i32 `[users]`, zero or less. The keys left out weigh nothing.
+    less: ?Array = null,
     /// F32 `[H]`.
     sinks: Array,
     /// linear_gate's product BF16 `[R, H * 256]`.
@@ -89,6 +91,7 @@ pub fn refusal(s: kit.mlx_ops.Stream, c: *const Call) ?Refusal {
         const sh = ops.shape(c.kv[x.user]);
         if (x.cap > sh[sh.len - 2]) return .reads;
     }
+    if (c.less) |x| if (c.own == null or !l.is(x, .int32, &.{@intCast(c.kv.len)})) return .formats;
     if (c.own) |own| {
         if (!l.is(own, .bfloat16, &.{ r, row_width })) return .formats;
         if (c.picks != null or n > decode_rows) return .reads;
@@ -263,7 +266,8 @@ pub fn shared(g: *Graph, c: *const Call, q: Array, r: c_int, h: c_int, fours: []
     var most: c_int = 0;
     for (fours) |x| most = @max(most, x.keys);
     const n: c_int = @intCast(fours.len);
-    const meta = try g.fromSlice(i32, @as([*]const i32, @ptrCast(fours.ptr))[0 .. 16 * fours.len], &.{ n, 16 });
+    var meta = try g.fromSlice(i32, @as([*]const i32, @ptrCast(fours.ptr))[0 .. 16 * fours.len], &.{ n, 16 });
+    if (c.less) |less| meta = try g.add(meta, try shorter(g, fours, less));
     const args = inputs(c, q, c.own orelse q, meta);
     const splits = @divTrunc(most + tile - 1, tile);
     const wide = @divExact(h, 16);
@@ -271,6 +275,20 @@ pub fn shared(g: *Graph, c: *const Call, q: Array, r: c_int, h: c_int, fours: []
     return l.launch(g, &shared_kernel, &args, .{ .grid = .{ wide * 512, l.filled(n, wide * splits, l.gpuCores()), splits }, .group = 512 }, &.{.{ "TILE", tile }}, 3, .{
         .{ &parts, .bfloat16 }, .{ parts[0..3], .float32 }, .{ parts[0..3], .float32 },
     });
+}
+
+/// What `Call.less` adds to the facts of `fours`: the block's own keys follow the last one read, so all that is counted from there moves.
+fn shorter(g: *Graph, fours: []const Four, less: Array) !Array {
+    const n: c_int = @intCast(fours.len);
+    var users: [decode_rows]i32 = undefined;
+    var moves: [decode_rows]Four = undefined;
+    for (fours, users[0..fours.len], moves[0..fours.len]) |*f, *u, *m| {
+        u.* = f.user;
+        m.* = .{ .user = 0, .row = 0, .held = 0, .first = 0, .cap = 0, .fresh = 1, .own = 0, .keys = 1 };
+        for (m.to[0..@intCast(f.held)]) |*to| to.* = 1;
+    }
+    const by = try g.reshape(try g.take(less, try g.fromSlice(i32, users[0..fours.len], &.{n}), 0), &.{ n, 1 });
+    return g.mul(by, try g.fromSlice(i32, @as([*]const i32, @ptrCast(&moves))[0 .. 16 * fours.len], &.{ n, 16 }));
 }
 
 /// The rows of blocks (`Call.own`) in fours: each reads all `count` rows of its user, then the block's own up to itself.

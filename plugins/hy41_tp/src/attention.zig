@@ -267,7 +267,8 @@ pub fn attend(cfg: *const Config, g: *Graph, c: *const fast.attn.Call, bits: c_i
         const q = try g.mulScalar(try g.astype(try g.transpose(split, &.{ 1, 0, 2 }), .float32), 1 / @sqrt(@as(f32, @floatFromInt(nope + rope))));
         const turned = try facts.turned(g, try g.sliceAxis(q, 2, nope, nope + rope), try g.sliceAxis(c.angles, 0, cut[0], cut[1]));
         const row = try g.concat(&.{ try to_keys.back(g, try g.sliceAxis(q, 2, 0, nope)), turned }, 2);
-        const reads = try mask(g, c.rows[from..to], if (c.picks) |p| try g.sliceAxis(p, 0, cut[0], cut[1]) else null, shape(cached)[0]);
+        const less = if (c.less) |x| try g.sliceAxis(x, 0, @intCast(u), @intCast(u + 1)) else null;
+        const reads = try mask(g, c.rows[from..to], less, if (c.picks) |p| try g.sliceAxis(p, 0, cut[0], cut[1]) else null, shape(cached)[0]);
         const summed = try read(g, row, cached, reads, sinks, @intCast(cfg.kv_lora_rank));
         if (c.alone) gate = try fast.attn.gateBehind(g, gate, summed);
         o.* = try g.reshape(try g.transpose(try to_values.each(g, summed), &.{ 1, 0, 2 }), &.{ n, heads * wide });
@@ -277,7 +278,7 @@ pub fn attend(cfg: *const Config, g: *Graph, c: *const fast.attn.Call, bits: c_i
 }
 
 /// `[rows, tokens]`, true where a row reads a token of its user's cache: its run, and the groups it picked.
-fn mask(g: *Graph, rows: []const fast.attn.Row, picks: ?A, tokens: c_int) !A {
+fn mask(g: *Graph, rows: []const fast.attn.Row, less: ?A, picks: ?A, tokens: c_int) !A {
     const n: c_int = @intCast(rows.len);
     const ends = try g.a.alloc(i32, 2 * rows.len);
     defer g.a.free(ends);
@@ -287,7 +288,8 @@ fn mask(g: *Graph, rows: []const fast.attn.Row, picks: ?A, tokens: c_int) !A {
     }
     const token = try g.arange(0, @floatFromInt(tokens), 1, .int32);
     const from = try g.fromSlice(i32, ends[0..rows.len], &.{ n, 1 });
-    const to = try g.fromSlice(i32, ends[rows.len..], &.{ n, 1 });
+    var to = try g.fromSlice(i32, ends[rows.len..], &.{ n, 1 });
+    if (less) |x| to = try g.add(to, x);
     const own = try g.call(mlx.mlx_logical_and, .{ try g.call(mlx.mlx_greater_equal, .{ token, from }), try g.less(token, to) });
     const p = picks orelse return own;
     const groups = @divFloor(tokens + config.pool - 1, config.pool);

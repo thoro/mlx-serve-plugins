@@ -6,6 +6,8 @@ const plugin = @import("../plugin.zig");
 const reference = @import("reference_test.zig");
 const fixture = @import("fixture.zig");
 const drafter = @import("drafter.zig");
+const gap = @import("gap.zig");
+const forms = @import("forms.zig");
 const start = @import("start.zig");
 const fast = @import("fast/fast.zig");
 const launch = @import("fast/launch.zig");
@@ -175,6 +177,16 @@ const Run = struct {
         }
     }
 
+    /// Of the drafts begun ahead for user `u`, all from number `right` on become `id`.
+    fn spoil(r: *Run, u: usize, right: usize, id: u32) !void {
+        const x = &r.m.rounds.?.trails.getPtr(r.slots[u]).?.begun.?;
+        var ids: [depth]i32 = undefined;
+        for (&ids, 0..) |*o, k| o.* = @intCast(if (k < right) r.texts[u].ids[r.at[u] + 1 + k] else id);
+        const n = r.ahead(u);
+        _ = mlx.mlx_array_free(x.made.ids);
+        x.made.ids = r.b.g.escape(try r.b.g.fromSlice(i32, ids[0..@intCast(n)], &.{ 1, n }));
+    }
+
     /// User `u` decodes a token without drafts.
     fn stepPlain(r: *Run, u: usize) !void {
         const t = &r.texts[u];
@@ -228,6 +240,7 @@ const Run = struct {
         };
         if (c.mute) fs[0].accept_cap = 0;
         if (c.told.len > 0) for (c.who) |u| if (u != c.joins) try r.tell(&.{u}, &.{c.told[u % c.told.len]}, c.wrong);
+        if (c.right) |x| try r.spoil(c.who[0], x[0], x[1]);
         const v = if (c.split) hooks.verify_group.?(r.m, &fs, &outs, @intCast(n)) else if (n == 1) hooks.step(r.m, &fs[0], &outs[0]) else hooks.step_group.?(r.m, &fs, &outs, @intCast(n));
         if (!v.isOk()) {
             try testing.expect(v.code == .failed);
@@ -239,7 +252,12 @@ const Run = struct {
         for (c.who, fs[0..n], outs[0..n], agreed[0..n]) |u, *f, *out, *k| {
             const text = r.texts[u].ids[r.at[u]..r.texts[u].n];
             const own = (c.told.len == 0 and !c.wrong) or u == c.joins;
-            const guessed: []const u32 = if (f.draft_ids.len > 0) f.draft_ids.slice() else if (own) r.texts[u].guesses[r.at[u]][0..@min(depth, f.accept_cap)] else if (c.wrong) &@as([depth]u32, @splat(banned)) else text[1..][0..@min(depth, f.accept_cap)];
+            const likely: []const u32 = if (f.draft_ids.len > 0) f.draft_ids.slice() else if (own) r.texts[u].guesses[r.at[u]][0..@min(depth, f.accept_cap)] else if (c.wrong) &@as([depth]u32, @splat(banned)) else text[1..][0..@min(depth, f.accept_cap)];
+            var changed: [depth]u32 = @splat(0);
+            if (c.right) |x| for (&changed, text[1..][0..depth], 0..) |*o, id, i| {
+                o.* = if (i < x[0]) id else x[1];
+            };
+            const guessed = if (c.right != null) changed[0..@min(depth, f.accept_cap)] else likely;
             const most = for (guessed, 0..) |id, i| {
                 if (std.mem.indexOfScalar(u32, stops, id) != null) break i;
             } else guessed.len;
@@ -324,6 +342,8 @@ const Call = struct {
     told: []const f32 = &.{},
     /// They are changed for a token that nobody says.
     wrong: bool = false,
+    /// With `told`, of one user: so many of the drafts are what the model will say, the others this token.
+    right: ?struct { usize, u32 } = null,
     /// What the host has timed.
     ms: []const f32 = &.{},
     /// The drafts the round must read of each user, where the test can say.
@@ -1639,4 +1659,328 @@ test "hy41_tp: the server's own steps of one row count as not asked for, prompts
     try testing.expect(own.asked and hooks.plain_rounds.?(r.m));
     try r.stepPlain(1);
     try testing.expectEqual(2, own.steps);
+}
+
+/// Rounds of one to four requests with `gap.zig`'s forms, and all that can come between them.
+const Gapped = struct {
+    var caches: [2]u64 = undefined;
+    var counted: [2]gap.Count = undefined;
+
+    /// A round of users who all read the drafter's guesses. Those begun behind it must be the drafter's own at the host's place.
+    fn round(r: *Run, c: Call) !void {
+        const all_counts = &r.m.rounds.?.counts.all;
+        const was = all_counts.*;
+        if (!try r.play(c)) return error.Refused;
+        const starts: u64 = @intFromBool(forms.on(.start));
+        if (all_counts.begun != was.begun + starts or all_counts.taken != was.taken + starts) return error.NotBegun;
+        if (forms.on(.behind) and !c.split and all_counts.drafted + all_counts.left == was.drafted + was.left) return error.NotDrafted;
+        if (!c.split) for (c.who) |u| try drafts(r, u);
+    }
+
+    fn drafts(r: *Run, u: usize) !void {
+        const x = (r.m.rounds.?.trails.get(r.slots[u]) orelse return).begun orelse return;
+        if (x.at != r.at[u] or x.first != r.texts[u].ids[r.at[u]]) return error.OtherPlace;
+        try ops.eval(x.made.ids);
+        const n: usize = @intCast(ops.shape(x.made.ids)[1]);
+        for ((mlx.mlx_array_data_int32(x.made.ids) orelse return error.NoData)[x.row * n ..][0..n], r.texts[u].guesses[r.at[u]][0..n]) |got, want| {
+            if (got != want) return error.OtherDrafts;
+        }
+    }
+
+    fn job(b: *Bench) !void {
+        var r: Run = undefined;
+        try open(&r, b, 4, 160);
+        defer r.end();
+        try r.trust();
+        const rank = r.m.base.tp.rank;
+        // The drafter's own guesses.
+        for (0..3) |u| for (0..5) |_| try round(&r, .{ .who = &.{u} });
+        // Each number of rows, by the host's times: all but `n` drafts cost too much.
+        for (0..depth + 1) |n| {
+            var ms: [depth + 1]f32 = undefined;
+            for (&ms, 0..) |*x, i| x.* = if (i <= n) 10 + 0.1 * @as(f32, @floatFromInt(i)) else 1000 * @as(f32, @floatFromInt(i));
+            try round(&r, .{ .who = &.{n % 2}, .told = &.{1}, .ms = &ms, .reads = @intCast(n) });
+        }
+        // A stop word at each place.
+        for (0..depth + 1) |n| try round(&r, .{ .who = &.{0}, .told = &.{1}, .right = .{ n, 99 }, .stop = 99, .reads = @intCast(n) });
+        // A smaller cap, none at all, and back.
+        try round(&r, .{ .who = &.{1}, .cap = 2 });
+        try testing.expect(try r.play(.{ .who = &.{1}, .cap = 0 }));
+        for (0..2) |_| try testing.expect(try r.play(.{ .who = &.{1} }));
+        try round(&r, .{ .who = &.{1} });
+        // The host's copy in place of the drafts, and what follows it.
+        try testing.expect(try r.play(.{ .who = &.{1}, .copied = 3 }));
+        for (0..2) |_| try round(&r, .{ .who = &.{1} });
+        try testing.expect(try r.play(.{ .who = &.{1}, .copied = 9 }));
+        for (0..2) |_| try round(&r, .{ .who = &.{1} });
+        // A second request joins, with unlike rows, and goes; sampled rounds between.
+        for (0..3) |_| try round(&r, .{ .who = &.{ 1, 3 } });
+        try round(&r, .{ .who = &.{ 3, 1 }, .told = &.{ 0.99, 0.03 } });
+        try round(&r, .{ .who = &.{ 1, 3 }, .split = true });
+        for (0..2) |_| try round(&r, .{ .who = &.{ 1, 3 } });
+        try testing.expect(try r.play(.{ .who = &.{ 1, 3 }, .copied = 9 }));
+        // Three and four, with unlike rows, and sampled.
+        // The drafter goes behind the trunk only where a text has more groups than an indexed layer picks, so the shortest one grows first.
+        while (r.at[3] < 32) try round(&r, .{ .who = &.{3} });
+        for (0..2) |_| try round(&r, .{ .who = &.{ 0, 1, 3 } });
+        try round(&r, .{ .who = &.{ 1, 0, 3 }, .told = &.{ 0.99, 0.03, 0.6 } });
+        for (0..2) |_| try round(&r, .{ .who = &.{ 0, 1, 2, 3 } });
+        try round(&r, .{ .who = &.{ 3, 1, 0, 2 }, .told = &.{ 0.03, 0.99, 0.5, 0.9 } });
+        try round(&r, .{ .who = &.{ 0, 1, 2, 3 }, .split = true });
+        try round(&r, .{ .who = &.{ 0, 1, 2, 3 } });
+        try round(&r, .{ .who = &.{3} });
+        try round(&r, .{ .who = &.{3}, .split = true });
+        try round(&r, .{ .who = &.{3} });
+        // A stop is what the model says: nothing stays for a round that does not come. The host goes on all the same.
+        try round(&r, .{ .who = &.{3}, .told = &.{1}, .right = .{ 0, banned }, .stop = r.texts[3].ids[r.at[3] + 1] });
+        try testing.expectEqual(0, r.begun(&.{3}));
+        try testing.expect(try r.play(.{ .who = &.{3} }));
+        // Cancelled, and the slot's next request.
+        const slot = r.slots[3];
+        r.leave(3);
+        try r.enter(3);
+        r.slots[3] = slot;
+        try r.prompt(3);
+        for (0..12) |_| try round(&r, .{ .who = &.{3} });
+        caches[rank] = try Left.hash(&r);
+        counted[rank] = r.m.rounds.?.counts.all;
+    }
+};
+
+/// Each number of rows read and each number of drafts kept, from each place in a token group.
+fn grid(b: *Bench) !void {
+    var r: Run = undefined;
+    try open(&r, b, 4, 160);
+    defer r.end();
+    for (0..4) |place| for (0..2) |keeping| for (0..depth + 1) |n| {
+        if (r.at[place] % 4 != place) try Gapped.round(&r, .{ .who = &.{place}, .told = if (r.begun(&.{place}) > 0) &.{1} else &.{}, .right = if (r.begun(&.{place}) > 0) .{ (place + 3 - r.at[place] % 4) % 4, banned } else null });
+        // The first round of a request reads the drafter's own guesses.
+        while (r.at[place] % 4 != place or r.begun(&.{place}) == 0) try Gapped.round(&r, .{ .who = &.{place}, .cap = 1 });
+        const from = r.at[place];
+        if (keeping == 1) {
+            try Gapped.round(&r, .{ .who = &.{place}, .told = &.{1}, .right = .{ n, banned }, .reads = depth });
+            try testing.expectEqual(from + 1 + n, r.at[place]);
+            continue;
+        }
+        var ms: [depth + 1]f32 = undefined;
+        for (&ms, 0..) |*x, i| x.* = if (i <= n) 10 + 0.1 * @as(f32, @floatFromInt(i)) else 1000 * @as(f32, @floatFromInt(i));
+        try Gapped.round(&r, .{ .who = &.{place}, .told = &.{1}, .right = .{ n / 2, banned }, .ms = &ms, .reads = @intCast(n) });
+    };
+    Gapped.caches[r.m.base.tp.rank] = try Left.hash(&r);
+    Gapped.counted[r.m.base.tp.rank] = r.m.rounds.?.counts.all;
+}
+
+fn gapped(job: *const fn (*Bench) anyerror!void, mask: u16, pair: bool) !gap.Count {
+    defer forms.set(forms.every);
+    if (!pair) {
+        var b: Bench = undefined;
+        try b.open(.{ .drafts = true }, null, null);
+        defer b.close();
+        forms.set(mask);
+        try job(&b);
+        return Gapped.counted[0];
+    }
+    var p: Pair = .{ .job = job };
+    try p.open(.{ .drafts = true }, null);
+    defer p.close();
+    forms.set(mask);
+    try p.both();
+    try testing.expectEqualDeep(Gapped.counted[0], Gapped.counted[1]);
+    return Gapped.counted[0];
+}
+
+const with_start = forms.mask(&.{.start});
+const with_behind = forms.mask(&.{.behind});
+
+/// `job` with both bits off, then with `mask`: `want`, but for `ahead`, which is a clock's. Drafts begun behind the trunk are the same ones, so the same
+/// rounds leave the same caches.
+fn gappedAs(job: *const fn (*Bench) anyerror!void, mask: u16, pair: bool, want: gap.Count) !void {
+    const off = try gapped(job, 0, pair);
+    try testing.expectEqualDeep(gap.Count{ .rounds = want.rounds }, off);
+    const caches = Gapped.caches;
+    var got = try gapped(job, mask, pair);
+    try testing.expect(got.ahead <= got.begun);
+    got.ahead = 0;
+    errdefer std.debug.print("\nerror: GAP: counted {any}\n", .{got});
+    try testing.expectEqualDeep(want, got);
+    if (mask == with_behind) for (0..if (pair) 2 else 1) |rank| try testing.expectEqual(caches[rank], Gapped.caches[rank]);
+}
+
+const mixed_start: gap.Count = .{ .rounds = 97, .begun = 94, .taken = 94, .cut = 29, .rows = 218 };
+const mixed_behind: gap.Count = .{ .rounds = 97, .drafted = 98, .read = 89, .thrown = 5, .left = 14 };
+const mixed_both: gap.Count = .{ .rounds = 97, .begun = 94, .taken = 94, .cut = 29, .rows = 218, .drafted = 98, .read = 89, .thrown = 5, .left = 14 };
+const grid_start: gap.Count = .{ .rounds = 121, .begun = 121, .taken = 121, .cut = 28, .rows = 112 };
+const grid_behind: gap.Count = .{ .rounds = 121, .drafted = 117, .read = 113, .thrown = 0, .left = 4 };
+const grid_both: gap.Count = .{ .rounds = 121, .begun = 121, .taken = 121, .cut = 28, .rows = 112, .drafted = 117, .read = 113, .thrown = 0, .left = 4 };
+
+test "hy41_tp gap: one machine says the same, whatever comes between rounds: start" {
+    try gappedAs(&Gapped.job, with_start, false, mixed_start);
+}
+
+test "hy41_tp gap: one machine says the same, whatever comes between rounds: behind" {
+    try gappedAs(&Gapped.job, with_behind, false, mixed_behind);
+}
+
+test "hy41_tp gap: one machine says the same, whatever comes between rounds: both" {
+    try gappedAs(&Gapped.job, with_start | with_behind, false, mixed_both);
+}
+
+test "hy41_tp gap: two ranks say the same, whatever comes between rounds: start" {
+    try gappedAs(&Gapped.job, with_start, true, mixed_start);
+}
+
+test "hy41_tp gap: two ranks say the same, whatever comes between rounds: behind" {
+    try gappedAs(&Gapped.job, with_behind, true, mixed_behind);
+}
+
+test "hy41_tp gap: two ranks say the same, whatever comes between rounds: both" {
+    try gappedAs(&Gapped.job, with_start | with_behind, true, mixed_both);
+}
+
+test "hy41_tp gap: each number of rows and of drafts kept from each place in a token group, two ranks: start" {
+    try gappedAs(&grid, with_start, true, grid_start);
+}
+
+test "hy41_tp gap: each number of rows and of drafts kept from each place in a token group, two ranks: behind" {
+    try gappedAs(&grid, with_behind, true, grid_behind);
+}
+
+test "hy41_tp gap: each number of rows and of drafts kept from each place in a token group, two ranks: both" {
+    try gappedAs(&grid, with_start | with_behind, true, grid_both);
+}
+
+fn othersSame(job: *const fn (*Bench) anyerror!void) !void {
+    defer forms.set(forms.every);
+    var p: Pair = .{ .job = job };
+    try p.open(.{ .drafts = true }, null);
+    defer p.close();
+    forms.set(with_start | with_behind);
+    try p.both();
+}
+
+test "hy41_tp gap: all other rounds of two ranks say the same with both on: mixed" {
+    try othersSame(&rounds);
+}
+
+test "hy41_tp gap: all other rounds of two ranks say the same with both on: kept drafts" {
+    try othersSame(&keeps);
+}
+
+test "hy41_tp gap: all other rounds of two ranks say the same with both on: rests" {
+    try othersSame(&rests);
+}
+
+test "hy41_tp gap: all other rounds of two ranks say the same with both on: broken off" {
+    try othersSame(&broken);
+}
+
+test "hy41_tp gap: a draft too many counted on the GPU is found, and so are layers never begun" {
+    defer forms.set(forms.every);
+    defer gap.fault = .none;
+    gap.fault = .count;
+    try testing.expectError(error.OtherDrafts, gapped(&Gapped.job, with_behind, false));
+    gap.fault = .never;
+    try testing.expectError(error.NotBegun, gapped(&Gapped.job, with_start, false));
+    try testing.expectError(error.NotDrafted, gapped(&Gapped.job, with_behind, false));
+}
+
+/// Rounds of 8 rows at the release's widths, behind a text long enough that the indexed layers pick groups: what each says and the drafts behind it.
+const Wide = struct {
+    const n = 24;
+    out: [n]abi.Round = undefined,
+    drafts: [n][depth]i32 = undefined,
+    caches: u64 = 0,
+    count: gap.Count = .{},
+
+    /// `truth`: what rounds of 8 rows say that keep no draft, of which round i is told i % 8 tokens; without it those rounds, whose words go to
+    /// `words_out`. Plain steps would not do: one row rounds unlike eight, and this model's words hang on last places.
+    fn run(w: *Wide, b: *Bench, m: *plugin.Model, mask: A, truth: ?[]const u32, words_out: []u32) !void {
+        var r: Run = .{ .b = b, .m = m, .mask = mask, .users = 1, .next_slot = @intCast(m.rounds.?.counts.all.rounds + 1000) };
+        try r.enter(0);
+        defer r.leave(0);
+        const c = &r.caches[0];
+        c.kv.reserve(2560 + 256);
+        var ids: [512]u32 = undefined;
+        for (&ids, 0..) |*id, k| id.* = @intCast((k * 37 + 11) % 240);
+        var id: u32 = undefined;
+        for (0..5) |_| id = try r.say(0, &ids);
+        r.at[0] = c.kv.step;
+        const before = m.rounds.?.counts.all;
+        var at: usize = 0;
+        for (0..if (truth == null) words_out.len else n) |i| {
+            if (truth == null) words_out[i] = id;
+            var out: abi.ForwardOut = .{};
+            const v = hooks.step(m, &.{
+                .mode = .verify,
+                .rows = 1,
+                .tokens = .of(&.{id}),
+                .slots = .of(r.slots[0..1]),
+                .positions = .of(&.{@intCast(r.at[0])}),
+                .caches = .of(&.{c.slot.handle()}),
+                .cache_ops = Host.real,
+                .accept_cap = depth,
+                .suppress_mask = .{ .ctx = mask.ctx },
+                .settles_round = true,
+            }, &out);
+            try testing.expect(v.isOk());
+            for (out.round.tokens[out.round.n..]) |*x| x.* = 0;
+            if (truth != null) w.out[i] = out.round else try testing.expectEqual(1, out.round.n);
+            r.at[0] = out.round.position;
+            at += out.round.n;
+            id = out.round.next_token;
+            try c.kv.truncate(r.at[0], b.g.s);
+            const x = &m.rounds.?.trails.getPtr(r.slots[0]).?.begun.?;
+            try ops.eval(x.made.ids);
+            var next_ids: [depth]i32 = @splat(banned);
+            if (truth) |told| {
+                @memcpy(&w.drafts[i], (mlx.mlx_array_data_int32(x.made.ids) orelse return error.NoData)[0..depth]);
+                for (next_ids[0 .. i % 8], told[at + 1 ..][0 .. i % 8]) |*o, word| o.* = @intCast(word);
+            }
+            _ = mlx.mlx_array_free(x.made.ids);
+            x.made.ids = b.g.escape(try b.g.fromSlice(i32, &next_ids, &.{ 1, depth }));
+        }
+        w.caches = try Left.hash(&r);
+        w.count = .{ .begun = m.rounds.?.counts.all.begun - before.begun, .taken = m.rounds.?.counts.all.taken - before.taken, .drafted = m.rounds.?.counts.all.drafted - before.drafted };
+    }
+};
+
+test "hy41_tp gap: gpu, at the release's widths rounds of 8 rows say the same words, draft the same and leave the same caches with each bit" {
+    try @import("fast/testkit.zig").needNax();
+    defer forms.set(forms.every);
+    var b: Bench = undefined;
+    try b.openOn(mlx.gpuStream(), .{ .bits = 4, .released = true, .wide = true, .drafts = true }, null, null);
+    defer b.close();
+    forms.set(0);
+    const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
+    var first = try reference.newCache();
+    defer first.deinit();
+    _ = try b.g.adopt(try b.t.forward(&first, try b.g.zeros(&.{ 1, 1 }, .int32), .{}));
+    var off: [words]bool = @splat(false);
+    off[banned] = true;
+    const mask = try b.g.fromSlice(bool, &off, &.{words});
+    var truth: [Wide.n * 8 + 16]u32 = undefined;
+    var want: Wide = .{};
+    try want.run(&b, m, mask, null, &truth);
+    try want.run(&b, m, mask, &truth, &.{});
+    var most: u32 = 0;
+    for (want.out) |x| most = @max(most, x.accepted);
+    // Rounds that keep drafts are what this is for.
+    try testing.expect(most >= 5);
+    try testing.expectEqual(gap.Count{}, want.count);
+    for ([_]forms.Mask{ with_start, with_behind, with_start | with_behind }) |bits| {
+        errdefer std.debug.print("mask {x}\n", .{bits});
+        forms.set(bits);
+        var got: Wide = .{};
+        try got.run(&b, m, mask, &truth, &.{});
+        const starts: u64 = if (forms.on(.start)) Wide.n else 0;
+        // The first round of a request finds no drafts begun for it, and those behind it are begun as always or behind the trunk.
+        const drafts: u64 = if (forms.on(.behind)) Wide.n else 0;
+        try testing.expectEqual(gap.Count{ .begun = starts, .taken = starts, .drafted = drafts }, got.count);
+        for (want.out, got.out, want.drafts, got.drafts) |x, y, dx, dy| {
+            try testing.expectEqualSlices(u32, x.tokens[0..x.n], y.tokens[0..y.n]);
+            try testing.expectEqual(x.next_token, y.next_token);
+            try testing.expectEqualSlices(i32, &dx, &dy);
+        }
+        try testing.expectEqual(want.caches, got.caches);
+    }
 }

@@ -102,6 +102,33 @@ pub const Rows = struct {
         };
     }
 
+    /// The first `counts[u]` rows of each user. The slices are `g`'s allocator's.
+    pub fn leading(r: *const Rows, g: *Graph, counts: []const u32) !Rows {
+        const starts = try g.a.alloc(u32, r.users + 1);
+        errdefer g.a.free(starts);
+        starts[0] = 0;
+        for (starts[0..r.users], starts[1..], counts) |from, *to, n| to.* = from + n;
+        const tokens = try g.a.alloc(Token, starts[r.users]);
+        errdefer g.a.free(tokens);
+        for (counts, r.starts[0..r.users], starts[0..r.users]) |n, from, to| @memcpy(tokens[to..][0..n], r.tokens[from..][0..n]);
+        return .{
+            .tokens = tokens,
+            .users = r.users,
+            .starts = starts,
+            .indexed = try r.leadingOf(g, r.indexed, 0, counts),
+            .group = try r.leadingOf(g, r.group, 0, counts),
+            .window = try r.leadingOf(g, r.window, 0, counts),
+        };
+    }
+
+    /// Those rows of `x`, which has these along `axis`.
+    pub fn leadingOf(r: *const Rows, g: *Graph, x: A, axis: usize, counts: []const u32) !A {
+        const each = try g.a.alloc(A, r.users);
+        defer g.a.free(each);
+        for (each, counts, r.starts[0..r.users]) |*o, n, from| o.* = try g.sliceAxis(x, axis, @intCast(from), @intCast(from + n));
+        return if (each.len == 1) each[0] else g.concat(each, @intCast(axis));
+    }
+
     /// The rows of user `u` in `x` `[rows, ..]`.
     pub fn of(r: *const Rows, g: *Graph, x: A, u: usize) !A {
         return g.sliceAxis(x, 0, @intCast(r.starts[u]), @intCast(r.starts[u + 1]));

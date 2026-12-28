@@ -144,11 +144,13 @@ pub const Pair = struct {
     /// Both ranks read the reference's ids in `parts`, or as several users, each held to its numbers, and say the same to the last bit.
     fn expectNear(p: *Pair, parts: ?[]const c_int) !void {
         p.parts = parts;
+        const asks = @intFromBool(!@as(*plugin.Model, @ptrCast(@alignCast(p.ranks[0].t.model))).asked);
         try p.both();
         try testing.expectEqual(p.ranks[0].seen.final(), p.ranks[1].seen.final());
         try testing.expectEqual(2 * fixture.layers * p.forwards, p.sums);
         // The Engram rows and the logits.
-        try testing.expectEqual(2 * p.forwards, p.gathers);
+        // The first forward asks once for the other rank's forms.
+        try testing.expectEqual(2 * p.forwards + asks, p.gathers);
     }
 };
 

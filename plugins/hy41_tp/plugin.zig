@@ -12,6 +12,7 @@ const rounds = @import("src/rounds.zig");
 const weights = @import("src/weights.zig");
 const launch = @import("src/fast/launch.zig");
 const start = @import("src/start.zig");
+const forms = @import("src/forms.zig");
 const waits = @import("src/fast/waits.zig");
 const fast = @import("src/fast/fast.zig");
 const decode_rows = fast.experts.decode_rows;
@@ -62,6 +63,8 @@ pub const Model = struct {
     arena: std.heap.ArenaAllocator,
     rounds: ?rounds.Rounds = null,
     split: kit.host.BufferSplit = .{},
+    /// Whether the ranks know each other's `forms`.
+    asked: bool = false,
 
     /// Has Metal compile the kernels that one row's step launches with its lengths as constants: here, and in no reply. Where it cannot, such steps keep
     /// the launches that more rows take.
@@ -95,12 +98,12 @@ pub const Model = struct {
             if (n > 0 or !fast.five.query_wide_ready) break;
         }
         fast.experts.down_row_ready = true;
-        var forms: fast.experts.RowForms = .{};
+        var seen: fast.experts.RowForms = .{};
         for (w.layers) |*x| switch (x.mlp) {
             .dense => {},
             .experts => |*e| if (e.gate_up.bits != 0) {
                 const bank = e.codes(w.cfg.swiglu_limit);
-                if (!forms.isNew(&bank)) continue;
+                if (!seen.isNew(&bank)) continue;
                 made += fast.experts.makeRow(&g, &bank) catch |err| {
                     fast.experts.down_row_ready = false;
                     _ = left("the experts' second product", err);
@@ -214,6 +217,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
     m.split = .of(ctx.host, buffer_mb);
     m.base.tp = try .fromLoadCtx(ctx);
     if (m.base.tp.active() and !supportsTensor(ctx.parsed, m.base.tp.world_size)) return error.DistShardUneven;
+    forms.load();
     var pack = try kit.weights.load.loadWeightsOpt(std.Io.Threaded.global_single_threaded.io(), gpa, ctx.model_dir.slice(), .{ .shard_experts = true, .nocache = true });
     defer pack.deinit();
     const a = m.arena.allocator();
@@ -252,6 +256,19 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
     return m;
 }
 
+/// Asks the other rank, before the first pass, which forms it has on. Not in the load: a worker whose load failed would not answer.
+fn agree(m: *Model) !void {
+    m.asked = true;
+    if (!m.base.tp.active()) return;
+    var g: kit.mlx_ops.Graph = .init(gpa, m.base.s);
+    defer g.deinit();
+    const all = try weights.exchanged(&g, m.base.tp, try g.fromSlice(i32, &.{forms.own()}, &.{1}));
+    try kit.mlx_ops.eval(all);
+    var common = forms.every;
+    for ((mlx.mlx_array_data_int32(all) orelse return error.NoData)[0..mlx.mlx_array_size(all)]) |w| common &= @intCast(w);
+    forms.agree(common);
+}
+
 fn unload(mp: *anyopaque) callconv(.c) void {
     const m: *Model = @ptrCast(@alignCast(mp));
     m.split.follow(false);
@@ -267,6 +284,7 @@ fn unload(mp: *anyopaque) callconv(.c) void {
 
 fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
     const m: *Model = @ptrCast(@alignCast(mp));
+    if (!m.asked) agree(m) catch |e| return .named(.failed, @errorName(e));
     // Whatever comes in place of the step that was begun needs its caches at rest.
     if (m.rounds) |*r| if (r.side.make == null and r.side.take == null) r.let(f.slots.slice());
     // A round's call has room for its longest block in each request.
@@ -310,6 +328,8 @@ test {
     _ = @import("src/budget.zig");
     _ = @import("src/engram.zig");
     _ = @import("src/start.zig");
+    _ = forms;
+    _ = @import("src/gap.zig");
     _ = @import("src/reference_test.zig");
     _ = @import("src/pair_test.zig");
     _ = @import("src/drafter_test.zig");

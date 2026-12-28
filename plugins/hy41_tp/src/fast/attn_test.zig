@@ -431,6 +431,41 @@ test "hy41_tp gpu attention: a drafter's blocks of 1 to 8 rows, up to 16 users, 
     }
 }
 
+test "hy41_tp gap: gpu attention, a drafter's block reads a history that the GPU shortens as one that is as long" {
+    try tk.needNax();
+    for ([_]struct { usize, usize, usize }{ .{ 1, 7, 2045 }, .{ 1, 7, 61 }, .{ 2, 7, 126 }, .{ 2, 7, 128 }, .{ 1, 7, 1 }, .{ 3, 5, 125 }, .{ 1, 1, 200 } }) |s| {
+        var x = try Inputs.block(32, s[0], s[1], s[2]);
+        defer x.deinit();
+        var g = l.Graph.init(t.allocator, tk.stream());
+        defer g.deinit();
+        var kv: [attn.max_users]l.Array = undefined;
+        var rows: [attn.decode_rows]attn.Row = undefined;
+        const c = try x.blockCall(&g, kv[0..s[0]], rows[0..x.rows.len]);
+        const want = try tk.words(&g, (try attn.attend(&g, &c)) orelse return error.Declined);
+        var longer: [attn.max_users]l.Array = undefined;
+        var reads: [attn.decode_rows]attn.Row = undefined;
+        var less: [attn.max_users]i32 = undefined;
+        for (longer[0..s[0]], c.kv, less[0..s[0]], 0..) |*o, a, *n, u| {
+            // Rows that would weigh most, and not as many for each user.
+            const more: c_int = if (u % 2 == 0) 3 else 1;
+            o.* = try g.concat(&.{ a, try g.astype(try g.mulScalar(try g.ones(&.{ more, attn.row_width }, .float32), 9), .bfloat16) }, 0);
+            n.* = -more;
+        }
+        for (reads[0..x.rows.len], c.rows) |*r, own| {
+            r.* = own;
+            r.count += @intCast(-less[own.user]);
+            r.cap = r.count;
+        }
+        var short = c;
+        short.kv = longer[0..s[0]];
+        short.rows = reads[0..x.rows.len];
+        short.less = try g.fromSlice(i32, less[0..s[0]], &.{@intCast(s[0])});
+        try t.expectEqualSlices(u16, want, try tk.words(&g, (try attn.attend(&g, &short)) orelse return error.Declined));
+        short.less = null;
+        try t.expect(!std.mem.eql(u16, want, try tk.words(&g, (try attn.attend(&g, &short)) orelse return error.Declined)));
+    }
+}
+
 test "hy41_tp gpu attention: a draft's row has the words of its own one-row call" {
     try sameWords(&attn.partials);
 }
