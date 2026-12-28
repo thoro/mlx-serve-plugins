@@ -1547,11 +1547,11 @@ test "dsv41_tp rows: draft rounds of 2 to 4 users keep each request's bytes in a
 }
 
 test "dsv41_tp rows, gaps: drafts and layer 0 begun before the host reads leave tokens and state, behind any prompt and whatever comes between" {
-    try gap_test.contexts(Driven, fixture.v41DsparkFiles);
+    try gap_test.contexts(Driven, fixture.v41DsparkFiles, false);
 }
 
 test "dsv41_tp rows, gaps: the same on the release kernels" {
-    try gap_test.contexts(Driven, fixture.v41ReleaseDsparkFiles);
+    try gap_test.contexts(Driven, fixture.v41ReleaseDsparkFiles, true);
 }
 
 test "dsv41_tp rows, gaps: a round and a plain step on the leading rows of a wider layer 0 have the words they have on their own rows" {
@@ -1571,11 +1571,11 @@ test "dsv41_tp rows, gaps: the same nearness on the release kernels" {
 }
 
 test "dsv41_tp rows, gaps: both ranks of a pair with Engram tables run the same rounds and link calls" {
-    try gap_test.ranks(Driven, fixture.v41EngramDsparkFiles);
+    try gap_test.ranks(Driven, fixture.v41EngramDsparkFiles, false);
 }
 
 test "dsv41_tp rows, gaps: both ranks of a pair on the release kernels run the same rounds and link calls" {
-    try gap_test.ranks(Driven, fixture.v41ReleaseDsparkFiles);
+    try gap_test.ranks(Driven, fixture.v41ReleaseDsparkFiles, true);
 }
 
 test "dsv41_tp: of two heads the lesser one's way holds for both ranks, whichever it is, and a load that failed on one is refused on both" {

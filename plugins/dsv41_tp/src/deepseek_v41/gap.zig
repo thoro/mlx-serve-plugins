@@ -14,11 +14,14 @@ pub const Parts = packed struct(u8) {
     /// Layer 0 of the next round goes out behind the drafter, for the token and every draft. A round of fewer rows then has layer 0 in the
     /// rounding of the full width.
     begun: bool = false,
-    _: u6 = 0,
+    /// The drafter's five rows run on the joined projections and output that several requests' drafts take. The drafts may be others, the reply's
+    /// words are not. A pack without those formats keeps the drafter's own launches.
+    joined: bool = false,
+    _: u5 = 0,
 };
 
 /// What runs with the setting on.
-pub const shipped: Parts = .{ .freed = true, .begun = true };
+pub const shipped: Parts = .{ .freed = true, .begun = true, .joined = true };
 
 /// What the ranks compare for a setting that is neither 0 nor 1.
 pub const unknown = narrow.unknown;
@@ -68,7 +71,12 @@ pub const Early = struct {
     }
 };
 
-pub const Counts = struct { drafts: Early = .{}, layer: Early = .{} };
+pub const Counts = struct {
+    drafts: Early = .{},
+    layer: Early = .{},
+    /// A lone request's drafter layers on the joined launches.
+    joined: u32 = 0,
+};
 
 pub fn counts() *Counts {
     return &all;
@@ -84,11 +92,11 @@ fn less(a: anytype, b: @TypeOf(a)) @TypeOf(a) {
 pub fn end(slot: ?u32) void {
     const c = if (slot == null) all else less(all, told);
     told = all;
-    if (c.drafts.begun + c.layer.begun == 0) return;
+    if (c.drafts.begun + c.layer.begun + c.joined == 0) return;
     const d = &c.drafts;
     const l = &c.layer;
-    const line = "[gap] {s} {d}: drafts could {d} begun {d} taken {d} thrown {d} wrong {d}, layer 0 could {d} begun {d} taken {d} cut {d} plain {d} thrown {d}\n";
-    const args = .{ if (slot == null) "load" else "slot", slot orelse 0, d.could, d.begun, d.taken, d.thrown, d.wrong, l.could, l.begun, l.taken, l.cut, l.plain, l.thrown };
+    const line = "[gap] {s} {d}: drafts could {d} begun {d} taken {d} thrown {d} wrong {d}, layer 0 could {d} begun {d} taken {d} cut {d} plain {d} thrown {d}, joined {d}\n";
+    const args = .{ if (slot == null) "load" else "slot", slot orelse 0, d.could, d.begun, d.taken, d.thrown, d.wrong, l.could, l.begun, l.taken, l.cut, l.plain, l.thrown, c.joined };
     if (slot == null) log.info(line, args) else log.debug(line, args);
 }
 

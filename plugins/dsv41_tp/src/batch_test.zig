@@ -675,7 +675,7 @@ fn checkWoA(m: *const dsv41.Dsv41Model) !void {
     }
     // Include odd runs past three, where the vector loop takes a final unpaired row.
     for (2..17) |n| {
-        const got = try batch.joinedWoA(&sc, m, &m.layers[0], m.batch.wo_a.?, at[0..n], parts[0..n]) orelse return error.BatchWoADeclined;
+        const got = try batch.joinedWoA(&sc, m, &m.layers[0], m.batch.wo_a.?, at[0..n], null, parts[0..n]) orelse return error.BatchWoADeclined;
         try dsv41.evalAll(&.{got});
         for (lone[0..n], 0..) |y, i| try expectRow("wo_a", got, n, i, y);
     }

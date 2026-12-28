@@ -15,6 +15,7 @@ const dsv41 = @import("deepseek_v41.zig");
 const ends = @import("decode/ends.zig");
 const head4 = @import("decode/head4.zig");
 const early_work = @import("start.zig");
+const gap = @import("gap.zig");
 const round = @import("round.zig");
 const batch = @import("batch.zig");
 const Partials = @import("decode/attn.zig").Partials;
@@ -374,14 +375,14 @@ fn stage(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si: us
 fn attention(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si: usize, x: A, pre: A, sa: *dsv41.Split, end: ?A) !A {
     const n = dim(x, 0);
     const B = @divExact(n, states.len);
-    const few = states.len > 1 and n <= dsv41.region_rows;
+    const few = (states.len > 1 or gap.on().joined) and n <= dsv41.region_rows;
     const wide = states.len > 1 and !few and m.batch.rope != null and m.batch.kv_row != null;
     var at: [dsv41.region_rows]usize = undefined;
     var fused: [dsv41.region_rows]dsv41.FusedRows = undefined;
     if (few) for (states, 0..) |st, i| {
-        for (at[i * B ..][0..B], 0..) |*pos, j| pos.* = st.n + j;
+        for (at[i * B ..][0..B], 0..) |*pos, j| pos.* = if (end == null) st.n + j else j;
     };
-    const runs = if (few) try batch.fusedProjections(sc, m, ly, at[0..n], x, pre, sa, &fused) else null;
+    const runs = if (few) try batch.fusedProjections(sc, m, ly, at[0..n], end, x, pre, sa, &fused) else null;
     const rows: dsv41.Proj = if (runs) |parts| blk: {
         var q: [dsv41.region_rows]A = undefined;
         var kv: [dsv41.region_rows]A = undefined;
@@ -431,7 +432,10 @@ fn attention(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si
             .l = block.sum,
             .splits = 1,
         };
-        if (try batch.fusedOutput(sc, m, ly, at[0..n], parts[0..states.len])) |ao| return ao;
+        if (try batch.fusedOutput(sc, m, ly, at[0..n], end, parts[0..states.len])) |ao| {
+            if (states.len == 1 and runs != null) gap.counts().joined += 1;
+            return ao;
+        }
     }
     var heads: [round.max_slots]A = undefined;
     for (states, blocks[0..states.len], heads[0..states.len]) |st, block, *h| {

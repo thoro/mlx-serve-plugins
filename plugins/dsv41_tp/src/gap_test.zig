@@ -184,6 +184,19 @@ fn Story(comptime P: type) type {
                 try testing.expect(x[0].whole());
                 try testing.expectEqual(if (x[1]) x[0].could else 0, x[0].begun);
             }
+            if (!o.parts.joined) try testing.expectEqual(0, c.joined);
+        }
+
+        /// The tokens a request got in a row, up to a cancel.
+        fn words(o: *const Self, out: *[most * 8]u32) []const u32 {
+            var n: usize = 0;
+            for (o.plan, o.rounds[0][0..o.plan.len]) |kind, got| {
+                if (kind == .cancel) break;
+                if (kind == .other) continue;
+                @memcpy(out[n..][0..got.n], got.tokens[0..got.n]);
+                n += got.n;
+            }
+            return out[0..n];
         }
     };
 }
@@ -230,8 +243,20 @@ fn runs() bool {
     return mlx.metalKernelsAvailable() and !mlx.virtualGpu() and device.naxAvailable();
 }
 
+/// One reply, as far as both runs got: a round's end lies elsewhere once a draft was refused in one of them alone.
+fn sameWords(want: anytype, got: @TypeOf(want)) !void {
+    var a: [most * 8]u32 = undefined;
+    var b: [most * 8]u32 = undefined;
+    const x = want.words(&a);
+    const y = got.words(&b);
+    const same = @min(x.len, y.len);
+    try testing.expect(same > 0);
+    try testing.expectEqualSlices(u32, x[0..same], y[0..same]);
+}
+
 /// One rank over a whole model, behind prompts around the window and longer: nothing that began early changes a token or the state.
-pub fn contexts(comptime P: type, comptime pack: anytype) !void {
+/// `fused`: the pack has the formats of the joined kernels. Any other keeps its drafts too.
+pub fn contexts(comptime P: type, comptime pack: anytype, fused: bool) !void {
     if (!runs()) return error.SkipZigTest;
     var rig: batch_test.Rig(P) = undefined;
     try rig.open(pack, 0, true);
@@ -262,6 +287,24 @@ pub fn contexts(comptime P: type, comptime pack: anytype) !void {
             if (parts.begun) try testing.expect(l.taken > 0 and l.thrown > 0 and (l.cut > 0) == (plan.ptr == &cut) and (l.plain > 0) == rests);
             if (parts.freed) try testing.expect(d.taken > 0 and d.thrown > 0);
         }
+        // The drafter on the joined kernels, from the host's place and from the GPU's: the same drafts. The reply is today's.
+        errdefer std.debug.print("gap: the drafter on the joined kernels\n", .{});
+        var host: Run = .{ .plan = plan, .n = n, .law = law, .parts = .{ .joined = true } };
+        try host.run(0, rig.m);
+        var gpu: Run = .{ .plan = plan, .n = n, .law = law, .parts = .{ .joined = true, .freed = true } };
+        try gpu.run(0, rig.m);
+        for ([_]*const Run{ &host, &gpu }) |x| {
+            try x.ran(0);
+            try testing.expectEqual(fused, x.counts[0].joined > 0);
+        }
+        try testing.expectEqualDeep(host.rounds[0], gpu.rounds[0]);
+        try testing.expectEqualSlices(u64, &host.left[0], &gpu.left[0]);
+        if (!fused) {
+            try testing.expectEqualDeep(want.rounds[0], host.rounds[0]);
+            try testing.expectEqualSlices(u64, &want.left[0], &host.left[0]);
+        }
+        // A round's draws hang on its number, so only the greedy reply can be laid beside today's; a stop word's place hangs on the drafts.
+        if (law.temperature == 0 and plan.ptr == &whole) try sameWords(&want, &host);
     };
     // A stream of other rows must show.
     var want: Story(P) = .{ .plan = &whole, .n = 16 };
@@ -271,8 +314,8 @@ pub fn contexts(comptime P: type, comptime pack: anytype) !void {
     try testing.expect(!std.mem.eql(u64, &want.left[0], &bad.left[0]));
 }
 
-/// Two ranks over a whole model: the same rounds, and one order of link calls.
-pub fn ranks(comptime P: type, comptime pack: anytype) !void {
+/// Two ranks over a whole model: the same rounds, and one order of link calls. `fused` as in `contexts`.
+pub fn ranks(comptime P: type, comptime pack: anytype, fused: bool) !void {
     if (!runs()) return error.SkipZigTest;
     var pair: pair_test.Pair(P) = undefined;
     try pair.open(pack, true);
@@ -283,12 +326,16 @@ pub fn ranks(comptime P: type, comptime pack: anytype) !void {
         try pair.settle(&want);
         try want.agrees();
         var first: Story(P) = undefined;
-        for ([_]Parts{ freed, begun, both }) |parts| {
+        for ([_]Parts{ freed, begun, both, gap.shipped }) |parts| {
             errdefer std.debug.print("gap: {any}, plan of {d}\n", .{ parts, plan.len });
             var got: Story(P) = .{ .plan = plan, .n = 16, .parts = parts };
             try pair.settle(&got);
             try got.agrees();
             try testing.expectEqualStrings(pair_test.Group.calls[0].items, pair_test.Group.calls[1].items);
+            if (parts.joined) {
+                try testing.expectEqual(fused, got.counts[0].joined > 0);
+                if (fused) continue;
+            }
             if (parts.begun and !parts.freed) first = got;
             // As in `contexts`: a cut round's words are held against the same cut.
             const like = if (parts.begun and plan.len == cutting.len) &first else &want;
