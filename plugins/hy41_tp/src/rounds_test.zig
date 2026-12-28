@@ -1273,3 +1273,39 @@ test "hy41_tp: of two groups that take turns, only the one whose drafts do not p
         try testing.expectEqual(2, r.begun(&.{ 2, 3 }));
     }
 }
+
+/// Two plain steps of the first request, with the second one's prompt between them or not; whether the second step took what was begun.
+const Joined = struct {
+    var joins: bool = false;
+    var taken: [2]u32 = undefined;
+
+    fn job(b: *Bench) !void {
+        var r: Run = undefined;
+        try open(&r, b, 2, 40);
+        defer r.end();
+        try testing.expect(try r.play(.{ .who = &.{0}, .cap = 0 }));
+        try testing.expect(r.m.rounds.?.begun != null);
+        if (joins) {
+            r.leave(1);
+            try r.enter(1);
+            try r.prompt(1);
+            try testing.expect(r.m.rounds.?.begun == null);
+        }
+        try testing.expect(try r.play(.{ .who = &.{0}, .cap = 0 }));
+        taken[r.m.base.tp.rank] = counts(&r, 0).taken;
+    }
+};
+
+test "hy41_tp: another request's prompt between two plain steps lets the begun layers go on both ranks, and the words stay" {
+    if (!start.hooked) return error.SkipZigTest;
+    defer start.set(null);
+    start.set(start.plain);
+    for ([_]bool{ false, true }) |x| {
+        Joined.joins = x;
+        var p: Pair = .{ .job = &Joined.job };
+        try p.open(.{ .drafts = true }, null);
+        defer p.close();
+        try p.both();
+        try testing.expectEqual(@as([2]u32, @splat(@intFromBool(!x))), Joined.taken);
+    }
+}

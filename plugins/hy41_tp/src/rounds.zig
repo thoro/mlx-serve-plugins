@@ -220,6 +220,10 @@ pub const Rounds = struct {
     }
 
     /// A forward of `slots` that takes no begun step comes. If it is the same request's, its first layers append where the begun ones still read.
+    ///
+    /// Another request's lets go too, though it touches none of this one's caches: the next step of this one then begins at layer 0. To keep them
+    /// was not shown to be safe. What is begun waits for the link inside its launches, in the GPU's queue in front of that forward's, and the wait
+    /// has a limit. Letting go here frees the arrays and calls nothing back.
     pub fn let(r: *Rounds, slots: []const u32) void {
         const b = if (r.begun) |*b| b else return;
         // An error shows in the forward, which needs the same link.
