@@ -1312,3 +1312,50 @@ test "hy41_tp: another request's prompt between two plain steps lets the begun l
         try testing.expectEqual(@as([2]u32, @splat(@intFromBool(!x))), Joined.taken);
     }
 }
+
+/// The plugin's forward, which fails for the layers begun ahead of a step once it has written their caches.
+fn breaksOffAhead(m: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
+    const own: *plugin.Model = @ptrCast(@alignCast(m));
+    const v = Host.served.forward(m, f, out);
+    return if (v.isOk() and own.rounds.?.side.make != null) .refuse(.failed, "broken off by the test") else v;
+}
+
+/// Plain steps whose next one cannot begin: one machine goes on, two ranks refuse the request from there on, both alike.
+fn noLead(b: *Bench) !void {
+    var r: Run = undefined;
+    try open(&r, b, 2, 40);
+    defer r.end();
+    const own = &r.m.rounds.?;
+    const pair = r.m.base.tp.active();
+    const alone: Call = .{ .who = &.{0}, .cap = 0 };
+    for (0..2) |_| try testing.expect(try r.play(alone));
+    const held = own.forward;
+    own.forward = &breaksOffAhead;
+    for (0..3) |_| try testing.expectEqual(!pair, try r.play(alone));
+    try testing.expect(own.begun == null);
+    own.forward = held;
+    for (0..3) |_| try testing.expectEqual(!pair, try r.play(alone));
+    try testing.expect(try r.play(.{ .who = &.{1}, .cap = 0 }));
+    // Of the eight steps the third took what the second had begun, and the last two what the ones before them had.
+    if (!pair) try testing.expectEqualDeep(start.Tally{ .steps = 8, .begun = 5, .taken = 4 }, counts(&r, 0));
+}
+
+test "hy41_tp: a plain step keeps its token where the next one cannot begin: one machine goes on" {
+    if (!start.hooked) return error.SkipZigTest;
+    defer start.set(null);
+    start.set(start.plain);
+    var b: Bench = undefined;
+    try b.open(.{ .drafts = true }, null, null);
+    defer b.close();
+    try noLead(&b);
+}
+
+test "hy41_tp: where the next plain step cannot begin two ranks refuse the request alike" {
+    if (!start.hooked) return error.SkipZigTest;
+    defer start.set(null);
+    start.set(start.plain);
+    var p: Pair = .{ .job = &noLead };
+    try p.open(.{ .drafts = true }, null);
+    defer p.close();
+    try p.both();
+}

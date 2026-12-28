@@ -280,9 +280,15 @@ pub const Rounds = struct {
         // One layer at least is left for the step itself.
         const n = @min(start.layers, r.t.cfg.num_hidden_layers - 1);
         if (n > 0) {
-            try r.beginPlain(f, .{ .slot = l.slot, .at = l.at + 1, .before = l.ids[0], .past = past, .layers = n }, picks);
-            tally.begun += 1;
-            tally.layers = n;
+            if (r.beginPlain(f, .{ .slot = l.slot, .at = l.at + 1, .before = l.ids[0], .past = past, .layers = n }, picks)) {
+                tally.begun += 1;
+                tally.layers = n;
+            } else |e| {
+                // This step's token is on its way all the same. But of two ranks the other may have begun, and its link calls would meet the next
+                // ones of any request: the round fails, and the server ends the link.
+                if (r.t.tp.active()) return e;
+                kit.log.warn("[hy41_tp] the next plain step begins without a lead: {t}\n", .{e});
+            }
         }
         try ops.eval(picks);
         const next: u32 = @intCast((mlx.mlx_array_data_int32(picks) orelse return error.NoData)[0]);
