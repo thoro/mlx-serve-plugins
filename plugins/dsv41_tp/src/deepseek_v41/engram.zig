@@ -1759,23 +1759,15 @@ test "dsv41_tp engram hold: a prompt cancelled under its reads and a model unloa
 const Gate = struct {
     open: std.atomic.Value(bool) = .init(false),
     word: i32 = 0,
-    at: usize = 0,
     stream: mlx.mlx_stream = undefined,
-
-    const head = "{\"x\":{\"dtype\":\"I32\",\"shape\":[1],\"data_offsets\":[0,4]}}";
 
     fn pick(g: *Gate, id: i32) !mlx.mlx_array {
         g.word = id;
         g.stream = mlx.mlx_stream_new_device(mlx.mlx_device_new_type(.cpu, 0));
-        var tensors = mlx.mlx_map_string_to_array_new();
-        defer _ = mlx.mlx_map_string_to_array_free(tensors);
-        var meta = mlx.mlx_map_string_to_string_new();
-        defer _ = mlx.mlx_map_string_to_string_free(meta);
-        const reader = mlx.mlx_io_reader_new(g, vtable);
-        defer _ = mlx.mlx_io_reader_free(reader);
-        try mlx.check(mlx.mlx_load_safetensors_reader(&tensors, &meta, reader, g.stream));
+        const raw = try @import("late_array.zig").bytes(.{ .ctx = g, .fill = &fill, .free = &free }, @sizeOf(i32), g.stream);
+        defer _ = mlx.mlx_array_free(raw);
         var x = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_map_string_to_array_get(&x, tensors, "x"));
+        try mlx.check(mlx.mlx_view(&x, raw, .int32, g.stream));
         const vec = mlx.mlx_vector_array_new_data(&[_]mlx.mlx_array{x}, 1);
         defer _ = mlx.mlx_vector_array_free(vec);
         try mlx.check(mlx.mlx_async_eval(vec));
@@ -1788,48 +1780,13 @@ const Gate = struct {
         _ = mlx.mlx_stream_free(g.stream);
     }
 
-    fn of(ctx: ?*anyopaque) *Gate {
-        return @ptrCast(@alignCast(ctx.?));
-    }
-    fn yes(_: ?*anyopaque) callconv(.c) bool {
-        return true;
-    }
-    fn tell(ctx: ?*anyopaque) callconv(.c) usize {
-        return of(ctx).at;
-    }
-    fn seek(ctx: ?*anyopaque, off: i64, whence: c_int) callconv(.c) c_int {
-        const g = of(ctx);
-        const base: i64 = switch (whence) {
-            0 => 0,
-            1 => @intCast(g.at),
-            else => 8 + head.len + 4,
-        };
-        g.at = @intCast(base + off);
-        return 0;
-    }
-    fn read(ctx: ?*anyopaque, data: [*]u8, n: usize) callconv(.c) usize {
-        const g = of(ctx);
-        var all: [8 + head.len]u8 = undefined;
-        std.mem.writeInt(u64, all[0..8], head.len, .little);
-        @memcpy(all[8..], head);
-        @memcpy(data[0..n], all[g.at..][0..n]);
-        g.at += n;
-        return n;
-    }
-    fn readAt(ctx: ?*anyopaque, data: [*]u8, n: usize, _: usize) callconv(.c) usize {
-        const g = of(ctx);
+    fn fill(ctx: *anyopaque, out: []u8) void {
+        const g: *Gate = @ptrCast(@alignCast(ctx));
         while (!g.open.load(.acquire)) std.Thread.yield() catch {};
-        @memcpy(data[0..n], std.mem.asBytes(&g.word)[0..n]);
-        return n;
+        @memcpy(out, std.mem.asBytes(&g.word));
     }
-    fn write(_: ?*anyopaque, _: [*]const u8, _: usize) callconv(.c) usize {
-        return 0;
-    }
-    fn label(_: ?*anyopaque) callconv(.c) [*:0]const u8 {
-        return "a gate";
-    }
-    fn free(_: ?*anyopaque) callconv(.c) void {}
-    const vtable: mlx.mlx_io_vtable = .{ .is_open = yes, .good = yes, .tell = tell, .seek = seek, .read = read, .read_at_offset = readAt, .write = write, .label = label, .free = free };
+
+    fn free(_: *anyopaque) void {}
 };
 
 test "dsv41_tp ahead: both tables' rows of a pick made after their graph was submitted come without the host, a refusal reaches both ranks" {

@@ -192,7 +192,7 @@ fn Steps(comptime P: type) type {
                     continue;
                 }
                 var f: abi.Forward = .{ .mode = .decode, .rows = 1, .tokens = .of(&.{id}), .slots = .of(&.{1}), .positions = .of(&.{pos}), .accept_cap = 0, .stop_ids = if (t == o.events.stop) .of(&stops) else .{} };
-                const sampler: P.early.Sampler = if (comptime P.early.samples) .{ .ctx = &dice, .pick = &pair_test.Dice.pick };
+                const sampler = if (comptime P.early.samples) P.early.Sampler{ .ctx = &dice, .pick = &pair_test.Dice.pick } else {};
                 if (!o.redraws) dice.at = t;
                 if (comptime P.early.samples) if (o.how == .sampled) {
                     f.sampler = &sampler;

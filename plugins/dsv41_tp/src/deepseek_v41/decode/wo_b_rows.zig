@@ -14,7 +14,7 @@ const per = 32;
 pub const INS = [_][*:0]const u8{ "x", "w_q", "scales" };
 pub const SOURCE = blk: {
     @setEvalBranchQuota(1_000_000);
-    const text: [:0]const u8 = qmv.SOURCE ++ "";
+    const text: [:0]const u8 = kit.mlx_kernels.source("kernels/qmm/mxfp8_qmv.metal") ++ "";
     break :blk dsv41.patched(text,
         \\    const device T* xr = x + (size_t)m * K + k;
         \\    float d = 0.0f;
