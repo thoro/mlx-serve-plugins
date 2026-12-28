@@ -756,9 +756,12 @@ fn plainSampled(_: *anyopaque) callconv(.c) bool {
     return early_work.sampled();
 }
 
-/// How many requests' plain steps come as one round.
+/// The most requests whose plain steps come as one round. The server prices them for each number of requests by four plain steps, which costs more
+/// than it saves where many come and go and drafts pay.
+const most_together = 4;
+
 fn plainGroup(_: *anyopaque) callconv(.c) u32 {
-    return if (early_work.together()) batch.max_states else 0;
+    return if (early_work.together()) most_together else 0;
 }
 
 fn groupWidth(mp: *anyopaque) callconv(.c) u32 {
@@ -2050,7 +2053,7 @@ test "dsv41_tp together: the server sends groups only with both settings on" {
     for ([_]bool{ false, true }) |on| for ([_]bool{ false, true }) |both| {
         early_work.set(on);
         early_work.setTogether(both);
-        try testing.expectEqual(if (on and both) @as(u32, 32) else 0, drafter_table.plain_group.?(undefined));
+        try testing.expectEqual(if (on and both) @as(u32, 4) else 0, drafter_table.plain_group.?(undefined));
     };
 }
 
