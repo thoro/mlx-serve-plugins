@@ -192,6 +192,28 @@ The vote acts only in rounds of 33 rows and more. One user never has that many, 
 
 Prompts of 256K and 512K tokens were last measured for [`pair-20261227`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261227).
 
+## Changes from 0.6.12 to 0.6.13
+
+- **Plain steps of 2 to 32 users.** The GPU picks each user's token, and up to four layers of the next step start before the host has read them. A step
+  waits for the GPU once. `DSV41TP_TOGETHER=0` turns it off. It needs a server that knows `NativeDrafter.plain_group`; with the server's rule for groups,
+  requests that may draft get such steps too while drafts do not pay.
+- **Plain steps of 2 to 4 users** also run the launches that one user's rounds got in 0.6.12, and the input and query launch of such a round. The words
+  round otherwise. `DSV41TP_ROWS=0` turns them off, with one user's.
+- **One user's rounds with drafts**: the next drafts start behind the trunk, and the drafter runs on joined launches. See `DSV41TP_GAP` below.
+- No drafts are started behind a round that read none of its own: a plain step comes next.
+- Late rows of the Engram tables are read without the server's safetensors reader.
+
+Two M5 Ultra with 80 GPU cores each, 28 December, new code, plain steps, in trial builds, not in this version. What the two give together was not measured.
+
+| Users | A step before | Next step started early | The launches of few rows | Tokens a second a user with those launches |
+|---|---|---|---|---|
+| 2 | 15.4 ms | -7.3 % | -1.16 ms (-1.52 to -0.80) | 64.8 → 70.1 |
+| 4 | 21.4 ms | -5.2 % | -1.61 ms (-2.75 to -0.46) | 46.7 → 50.5 |
+| 8 | 30.4 ms | -3.9 % | not used | – |
+| 32 | 60.3 ms | -1.5 % | not used | – |
+
+The third column is the mean of three loads, with drafts off, greedy and with a temperature. The ranges are 95 %.
+
 ## Changes from 0.6.11 to 0.6.12
 
 One user's rounds with drafts run three launches in other forms. `DSV41TP_ROWS=0` brings back those of 0.6.11.
@@ -421,7 +443,14 @@ A request with a temperature takes the same steps where the server knows `Native
 row, and the replies for a seed stay the same. The Macs exchange the row and the token. `DSV41TP_SAMPLED=0` switches that off; it is read when the
 model loads, on the Mac that takes the requests.
 
-`DSV41TP_ROWS` is `1` unless set; `0` turns the forms of 0.6.12 for 2 to 6 rows off. Both Macs need the same value, and any other refuses the load.
+`DSV41TP_ROWS` is `1` unless set; `0` turns the forms of 0.6.12 for 2 to 6 rows off, and with them those for plain steps of 2 to 4 users. Both Macs need the
+same value, and any other refuses the load.
+
+`DSV41TP_TOGETHER` is `1` unless set; `0` gives several users' plain steps back to the server's own picks, one step at a time. `DSV41TP_START=0` does so too.
+Both Macs need the same value, and any other refuses the load. The begun layers are used when the next step has the same users in the same order, with the
+tokens the GPU picked. Else they are thrown away, and after several in a row the plugin begins more seldom. Nothing is begun for a request that ends with
+the step. A request with a temperature needs the server's sampler, which sees the whole row; without it it draws in a round of its own. Each request ends
+with a `[start] .. beside others` line in both logs at `info`: steps, begun, taken, thrown away.
 
 `DSV41TP_GAP` is `1` unless set; `0` turns two things off that one user's draft rounds do. Both Macs need the same value, and any other refuses the load.
 
@@ -448,7 +477,8 @@ Against 0.5.1 without any setting, each of these can change the tokens of a repl
 - A longer prompt continues from a shorter saved one. 0.5.1 read it cold.
 - What `DSV41TP_SPEED=all` turned on is always on, so rounds of many requests round as they did under it.
 
-`DSV41TP_EXPERT_VOTE`, `DSV41TP_START`, `DSV41TP_SAMPLED`, `DSV41TP_ROWS` and `DSV41TP_GAP` are the only variables left. The others have no effect.
+`DSV41TP_EXPERT_VOTE`, `DSV41TP_START`, `DSV41TP_SAMPLED`, `DSV41TP_ROWS`, `DSV41TP_GAP` and
+`DSV41TP_TOGETHER` are the only variables left. The others have no effect.
 
 ## How it is split
 
@@ -489,6 +519,8 @@ pair need an M5 or later and skip elsewhere.
 | `src/pair_test.zig`, `batch_test.zig`, `draft_test.zig` | Both ranks in one process: logits, repeats, draft rounds |
 | `src/lone_test.zig` | The kernels of a row alone against those that more rows take |
 | `src/ahead_test.zig` | Steps whose first layers were begun ahead against steps that begin layer 0 alone |
+| `src/together_test.zig`, `gap_test.zig` | Several users' plain steps, and one user's drafts begun early, against those that begin nothing |
+| `src/rows_test.zig` | The launches of few rows against those of a row alone |
 
 Most of `src/` started as a copy of mlx-serve's own DeepSeek-V4.1. A copied file names its source and commit in a
 `copied_from` line, where `(trimmed)` means that code this plugin never runs was cut. See `NOTICE` for the license.
