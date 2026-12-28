@@ -203,7 +203,7 @@ One user without drafts also gets each token sooner, in the same words. Two M5 U
 | Part | Behind a short prompt | Behind 1,850 tokens |
 |---|---|---|
 | The attention's last product asks for the attention's sums before its first weights, where it waited for the weights first | 61 | 73 |
-| The attention runs only over the parts of its list that hold a key. The list has 512 places, mostly empty behind a short prompt, and none from 866 tokens on | 23 | – |
+| The attention runs only over the parts of its list that hold a key. The list has 512 places, mostly empty behind a short prompt and full in every layer from 866 tokens on | 23 | – |
 
 Measured in a trial build, not in this version; all 224 replies had the same words. The load compiles these kernels, so no reply waits for one. If one
 cannot be compiled the kernel of 0.6.9 stays in its place, and the log says so once. Steps of several rows, drafts and prompts run as before.

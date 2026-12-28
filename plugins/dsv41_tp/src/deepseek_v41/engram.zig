@@ -2020,6 +2020,25 @@ test "dsv41_tp ahead: a row the drive hands over too late is told to both ranks 
     for (&tables, 0..) |*t, k| t.* = try openTest(null, .{ .rank = @intCast(k), .size = 2 });
     defer for (&tables) |*t| t.close();
     const z = late.Shape.of(&tables[0], nc).?;
+    // The step that runs again reads as every other step does: it waits past that limit, and has its rows.
+    {
+        Slow.ready.store(false, .release);
+        const src: late.Source = .{ .ctx = &tables[0], .start = &Slow.start, .at = 7 };
+        const t0 = round_gaps.now();
+        const pf = try Slow.start(&src, 5);
+        const drive = try std.Thread.spawn(.{}, struct {
+            fn f() void {
+                _ = std.c.nanosleep(&.{ .sec = 0, .nsec = late.Late.most_ns + 100 * std.time.ns_per_ms }, null);
+                Slow.ready.store(true, .release);
+            }
+        }.f, .{});
+        defer drive.join();
+        const sent = try pf.packet(7, 0);
+        try testing.expect(round_gaps.now() - t0 > late.Late.most_ns);
+        try testing.expect(sent.len > 4 and sent[0] == 0);
+        while (!pf.ended.load(.acquire)) std.Thread.yield() catch {};
+        pf.finish();
+    }
     // A step runs on the rows, or the layers begun on them are thrown away: then not even the wait's end is waited for.
     for (0..2) |r| for ([_]bool{ true, false }) |taken| {
         Slow.ready.store(false, .release);

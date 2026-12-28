@@ -32,7 +32,7 @@ const fixture = @import("src/deepseek_v4/fixture.zig");
 pub const config = @import("config.zig");
 
 /// Shown at install and in Settings.
-pub const version = "0.6.9";
+pub const version = "0.6.10";
 
 pub const plugin = kit.sdk.Plugin{
     .name = "dsv41_tp",
@@ -451,6 +451,8 @@ fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv
     for (ids) |t| if (t >= m.cfg.vocab_size) return Verdict.refuse(.failed, "dsv41_tp: token id past the vocabulary");
     const slots: []const u32 = if (f.slots.len > 0) f.slots.slice() else &.{0};
     const positions: []const u32 = if (f.positions.len > 0) f.positions.slice() else &.{0};
+    // Another request's too, so another user's prompt costs a plain step the layers begun for it. Kept, they would stand in front of the prompt's launches
+    // while they wait for the link, a wait that has an end (`fence_inside`). Nobody has shown that they cannot reach it.
     m.first.clear();
     const fresh = f.mode != .batched_rows and positions[0] == 0;
     if (!fresh) for (slots, positions) |slot, pos| if (m.at(slot, pos) == null) return Verdict.refuse(.failed, "dsv41_tp: the position does not follow the slot's state");
@@ -771,6 +773,7 @@ fn plainRound(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
         } else null;
         m.first.begun.late = late;
         if (late) |l| if (early_work.eager_link) l.settle(try picked(pick));
+        // An error here ends the round though its token is known: the other rank may have begun already, and its link calls would meet this rank's next ones.
         try dsv41.beginStep(m.mdl, gpa, st, pick, layers, &m.first.begun);
         st.tally.step.begun += 1;
         st.tally.layers += @intCast(layers);
