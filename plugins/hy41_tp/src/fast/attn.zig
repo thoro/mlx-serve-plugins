@@ -133,15 +133,6 @@ pub var out_vec_kernel: l.Kernel = .{
     .body = @embedFile("kernels/out_vec.metal"),
 };
 
-/// Of a read with at least `short_splits` splits. Its text for `short_splits` alone, with a lane for each, is the shorter one.
-const short_splits = 8;
-pub var out_vec_early_kernel: l.Kernel = .{
-    .name = "hy41tp_out_vec_early",
-    .inputs = &out_inputs,
-    .outputs = &.{"out"},
-    .body = @embedFile("kernels/out_vec_early.metal"),
-};
-
 /// The threadgroups a head's columns are cut into by the kernels on the vector units: 128 in all. Null where they do not serve the call.
 fn vectorParts(c: *const Call, r: c_int, h: c_int) ?c_int {
     return if (c.alone and r == 1 and c.own == null and (h == 16 or h == 32)) @divExact(128, h) else null;
@@ -309,14 +300,11 @@ pub fn attendBy(g: *Graph, c: *const Call, read: *const Read) !?Array {
     const h = kit.mlx_ops.shape(c.sinks)[0];
     const p = try read(g, c, c.absorbed orelse try absorb(g, c, r, h), r, h);
     const args = [_]Array{ p[0], p[1], p[2], c.sinks, c.kv_b.w, c.kv_b.scales, c.kv_b.biases, if (c.alone) try gateBehind(g, c.gate, p[0]) else c.gate };
-    if (vectorParts(c, r, h)) |parts| {
+    if (vectorParts(c, r, h) != null) {
+        // A lane for each split. The text with 8 is the shorter one, and shorter still where all are there.
         const splits = kit.mlx_ops.shape(p[1])[2];
-        if (splits >= short_splits) {
-            const most: c_int = if (splits == short_splits) short_splits else max_splits;
-            const y = try l.launch(g, &out_vec_early_kernel, &args, .{ .grid = .{ 8 * 256, h, 1 }, .group = 256 }, &.{ .{ "PC", 8 }, .{ "ROWS", 1 }, .{ "MAX_SPLITS", most }, .{ "FULL", @intFromBool(splits == most) } }, 1, .{.{ &.{ r, h * value }, .bfloat16 }});
-            return y[0];
-        }
-        const y = try l.launch(g, &out_vec_kernel, &args, .{ .grid = .{ parts * 256, h, 1 }, .group = 256 }, &.{ .{ "PC", parts }, .{ "ROWS", 1 }, .{ "MAX_SPLITS", max_splits } }, 1, .{.{ &.{ r, h * value }, .bfloat16 }});
+        const most: c_int = if (splits <= 8) 8 else max_splits;
+        const y = try l.launch(g, &out_vec_kernel, &args, .{ .grid = .{ 8 * 256, h, 1 }, .group = 256 }, &.{ .{ "MAX_SPLITS", most }, .{ "FULL", @intFromBool(splits == most) } }, 1, .{.{ &.{ r, h * value }, .bfloat16 }});
         return y[0];
     }
     // Every threadgroup of a head joins all of its splits for itself, so one takes the head's 256 outputs and shares that work among 8 simdgroups.

@@ -553,7 +553,36 @@ test "hy41_tp gpu attention: a row alone goes over the vector units, within the 
     };
 }
 
-test "hy41_tp gpu one row, attention: attn_out of 8 to 32 splits has the words of the text for fewer, and fewer do not take it" {
+/// `out_vec` with nothing shared, asked for early or left out: each simdgroup joins the splits for itself and works out its 4 values one by one.
+pub const plain_out_vec: l.Kernel = .{ .name = "hy41tp_plain_out_vec", .inputs = &.{ "pacc", "pm", "pl", "sink", "w", "s", "b", "gate" }, .outputs = &.{"out"}, .body =
+    \\#pragma METAL fp contract(off)
+    \\const int S = pm_shape[2], h = threadgroup_position_in_grid.y, lane = thread_index_in_simdgroup;
+    \\const int first = (threadgroup_position_in_grid.x * 8 + simdgroup_index_in_threadgroup) * 4;
+    \\float most = sink[h];
+    \\for (int j = 0; j < S; ++j) most = metal::max(most, pm[h * S + j]);
+    \\float e[32], total = metal::precise::exp(sink[h] - most);
+    \\for (int j = 0; j < S; ++j) {
+    \\  e[j] = pl[h * S + j] > 0.0f ? metal::precise::exp(pm[h * S + j] - most) : 0.0f;
+    \\  total = metal::fma(pl[h * S + j], e[j], total);
+    \\}
+    \\float z[16], z4[4];
+    \\for (int i = 0; i < 16; ++i) {
+    \\  z[i] = 0.0f;
+    \\  for (int j = 0; j < S; ++j) z[i] = metal::fma(e[j] / total, pacc[(h * S + j) * 512 + lane * 16 + i], z[i]);
+    \\}
+    \\for (int i = 0; i < 4; ++i) z4[i] = (z[i] + z[4 + i]) + (z[8 + i] + z[12 + i]);
+    \\const float zs = (z4[0] + z4[1]) + (z4[2] + z4[3]);
+    \\for (int v = first; v < first + 4; ++v) {
+    \\  const int row = h * 448 + 192 + v, at = row * 8 + lane / 4;
+    \\  float d[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+    \\  for (int i = 0; i < 16; ++i) d[i % 4] = metal::fma(z[i], float((w[row * 128 + lane * 4 + i / 4] >> (i % 4 * 8)) & 255u), d[i % 4]);
+    \\  const float y = simd_sum(metal::fma(float(s[at]), (d[0] + d[1]) + (d[2] + d[3]), float(b[at]) * zs));
+    \\  const float x = float(gate[h * 256 + v]), g = 1.0f / (1.0f + metal::precise::exp(metal::abs(x)));
+    \\  if (lane == 0) out[h * 256 + v] = bfloat(y * (x < 0.0f ? g : 1.0f - g));
+    \\}
+};
+
+test "hy41_tp gpu one row, attention: attn_out has a plain text's words, up to 2,048 keys" {
     try tk.needNax();
     // 0: a row that picks groups, 2,045 keys in 32 splits. The others: 1, 2, 7, 8, 8, 9, 13, 16, 17, 31, 32 and 32 splits, the last one full or not.
     for ([_]usize{ 16, 32 }) |heads| for ([_]usize{ 0, 64, 65, 448, 449, 512, 513, 800, 1024, 1025, 1984, 1985, 2048 }) |count| {
@@ -565,7 +594,7 @@ test "hy41_tp gpu one row, attention: attn_out of 8 to 32 splits has the words o
         var c = try x.call(&g, &kv);
         c.alone = true;
         errdefer std.debug.print("{d} heads, {d} tokens\n", .{ heads, count });
-        try joins(&x.host, &g, &c, &attn.partials, count == 0 or count > 448);
+        try joins(&x.host, &g, &c, &attn.partials, if (count == 0) 32 else (count + 63) / 64);
     };
 }
 
@@ -598,7 +627,7 @@ const Splits = struct {
     }
 };
 
-test "hy41_tp gpu one row, attention: attn_out of every number of splits, with empty heads, has the words of the text for fewer than 8" {
+test "hy41_tp gpu one row, attention: attn_out has a plain text's words for every number of splits, with empty heads" {
     try tk.needNax();
     for ([_]usize{ 16, 32 }) |heads| {
         var x = try Inputs.window(heads, 1, 1, 512);
@@ -613,25 +642,32 @@ test "hy41_tp gpu one row, attention: attn_out of every number of splits, with e
             var c = try x.call(&g, &kv);
             c.alone = true;
             errdefer std.debug.print("{d} heads, {d} splits\n", .{ heads, splits });
-            try joins(&x.host, &g, &c, &Splits.read, splits >= 8);
+            try joins(&x.host, &g, &c, &Splits.read, splits);
         }
     }
 }
 
-/// `c`'s words are those of `out_vec`. A planted fault in the text for more splits changes them where the call takes that one, `early`.
-fn joins(host: *tk.Host, g: *l.Graph, c: *const attn.Call, read: *const attn.Read, early: bool) !void {
-    const k = &attn.out_vec_early_kernel;
+/// `c`'s words, of a read in `splits` splits, are those of `plain_out_vec`, and planted faults change them.
+fn joins(host: *tk.Host, g: *l.Graph, c: *const attn.Call, read: *const attn.Read, splits: usize) !void {
+    const k = &attn.out_vec_kernel;
     const own = k.*;
     defer k.* = own;
-    k.* = attn.out_vec_kernel;
-    const longer = try readBy(g, c, read);
+    k.* = plain_out_vec;
+    const want = try readBy(g, c, read);
     k.* = own;
-    try t.expectEqualSlices(u16, longer, try readBy(g, c, read));
-    // Every value takes the first one's gate; the splits' sums are weighed by the scores of four of them; the last split is left out.
-    for ([_][2][]const u8{ .{ "simd_shuffle(factor, ushort(j))", "simd_shuffle(factor, ushort(0))" }, .{ "pm[h * S + lane]", "pm[h * S + (lane & 3)]" }, .{ "if (j < S) acc", "if (j < S - 1) acc" } }) |f| {
+    try t.expectEqualSlices(u16, want, try readBy(g, c, read));
+    for ([_]struct { []const u8, []const u8, bool }{
+        // Every value takes the first one's gate; the last split is left out.
+        .{ "simd_shuffle(factor, ushort(j))", "simd_shuffle(factor, ushort(0))", true },
+        .{ "if (j < S) acc", "if (j < S - 1) acc", true },
+        // The splits' sums are weighed by the scores of four of them.
+        .{ "pm[h * S + lane]", "pm[h * S + (lane & 3)]", splits > 4 },
+        // A lane behind the last split has weight.
+        .{ "ushort(j)), total) : total;", "ushort(j)), total) : total + 1.0f;", splits != 8 and splits != 32 },
+    }) |f| {
         k.* = try host.faulty(&own, f[0], f[1]);
-        errdefer std.debug.print("fault {s}\n", .{f[1]});
-        try t.expectEqual(!early, std.mem.eql(u16, longer, try readBy(g, c, read)));
+        errdefer std.debug.print("{d} splits, fault {s}\n", .{ splits, f[1] });
+        try t.expectEqual(!f[2], std.mem.eql(u16, want, try readBy(g, c, read)));
     }
 }
 

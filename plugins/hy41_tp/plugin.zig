@@ -17,7 +17,7 @@ const decode_rows = fast.experts.decode_rows;
 pub const config = @import("config.zig");
 
 /// Shown at install and in Settings.
-pub const version = "0.3.8";
+pub const version = "0.3.9";
 
 pub const plugin = kit.sdk.Plugin{
     .name = "hy41_tp",

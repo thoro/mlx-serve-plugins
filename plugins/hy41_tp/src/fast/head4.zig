@@ -55,6 +55,8 @@ pub const Upper = struct {
             }
             // Both sums' roundings: at most 7 + 8 + 2 + k / 256 + 31 a side, under 140 of 2^-24 = 8.4e-6 of the summands' length for k <= 5120.
             o.* = std.math.nextAfter(f32, @floatCast((@sqrt(left) + 1e-5 * @sqrt(all)) * (1 + 1e-6)), std.math.inf(f32));
+            // Room for what the GPU flushes to 0 on the way, under 1e-33 a score: the shortest row that the bound serves has a length of 1e-10.
+            o.* += 1e-20;
             // The kernels' numbers stay finite for a row of up to 1e15.
             if (!(o.* < 1e6)) return null;
         }

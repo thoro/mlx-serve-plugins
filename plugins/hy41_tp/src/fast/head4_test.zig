@@ -51,7 +51,13 @@ const Rows = struct {
         const none = try h.alloc(f32, k);
         @memset(none, 0);
         try r.add(h, "zeros", none);
-        // Past what the bound serves: every column stays open.
+        // On either side of the shortest and the longest row that the bound serves, 1e-10 and 1e15.
+        for ([_]f32{ 1e-10, 1e15 }) |length| {
+            try r.add(h, "just within the limits", try measured(h, if (length < 1) 1.02 * length else 0.98 * length));
+            try r.add(h, "squares just past the limits", try measured(h, if (length < 1) 0.98 * length else 1.02 * length));
+        }
+        // Past it every column stays open.
+        try r.add(h, "numbers below the normal ones", try h.normal(k, 1e-39));
         try r.add(h, "squares that vanish", try h.normal(k, 1e-25));
         try r.add(h, "squares past F32", try h.normal(k, 1e25));
         for ([_]f32{ std.math.nan(f32), inf, -inf }) |odd| {
@@ -62,6 +68,15 @@ const Rows = struct {
         // Some of the scores pass F32's largest number, then all of them.
         for ([_]f32{ 1e35, 2e35, 1e36 }) |spread| try r.add(h, "scores past F32", try h.normal(k, spread));
         return r;
+    }
+
+    /// A drawn row of `length`.
+    fn measured(h: *tk.Host, length: f32) ![]f32 {
+        const x = try h.normal(k, 1);
+        var sq: f32 = 0;
+        for (x) |v| sq += v * v;
+        for (x) |*v| v.* = tk.bf16(v.* * (length / @sqrt(sq)));
+        return x;
     }
 
     fn add(r: *Rows, h: *tk.Host, name: []const u8, x: []f32) !void {

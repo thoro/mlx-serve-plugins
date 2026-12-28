@@ -130,6 +130,21 @@ Seconds to the first token, one user, 0.3.0 → 0.3.3:
 
 Prompts of 256K and 512K tokens were last measured for [`pair-20261227`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261227).
 
+## Changes from 0.3.8 to 0.3.9
+
+One user's steps without drafts in a chat of up to 448 tokens, two M5 Ultra with 256 GB each, 28 December, greedy, µs a step saved:
+
+| Part | Saved | 95 % range | Words |
+|---|---|---|---|
+| Attention's last launch for reads of 1 to 448 tokens too, which took an older and slower one | 207 | 196 to 218 | same in 136 of 136 replies |
+
+With the three parts of 0.3.8 a step takes 8.256 ms where it took 8.541 without all four, 121.1 tok/s for one user. It was measured in a trial build with prompts of
+about 62 tokens and 300 written, not in this version. Behind more than 448 tokens a step takes what it took in 0.3.8.
+
+The bound of the head's second copy now has room for numbers so small that the GPU takes them for zero. No text's rows come near that.
+
+No reply should change against 0.3.6, for the reasons given below for 0.3.8.
+
 ## Changes from 0.3.7 to 0.3.8
 
 One user's steps without drafts, two M5 Ultra with 256 GB each, 28 December, greedy, µs a step saved:
