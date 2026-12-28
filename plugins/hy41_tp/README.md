@@ -130,6 +130,25 @@ Seconds to the first token, one user, 0.3.0 → 0.3.3:
 
 Prompts of 256K and 512K tokens were last measured for [`pair-20261227`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261227).
 
+## Changes from 0.3.10 to 0.3.11
+
+One user's steps without drafts, two M5 Ultra with 256 GB each, 28 December, greedy, µs a step saved, in brackets the 95 % range:
+
+| Part | Chat of about 62 tokens | About 4,000 tokens | Words |
+|---|---|---|---|
+| The query's product where a layer begins with five rows, by 256 threads a group in place of 64 | 50 (35 to 65) | 42 (23 to 62) | same |
+
+It was measured in a trial build with a switch, not in this version. More than one row in a step does not take it.
+
+A reader's findings in 0.3.9:
+
+- A head whose scales or biases are F32 loads. Before, the load ended with `WeightLayout` where the memory had room for the head's second copy.
+- With `HY41TP_START=0` on one Mac only, each plain step began a whole pass of the drafter that nobody read. Now none does.
+- The load makes the greedy pick's kernels too. The server's warm requests do not run again for a new build of this plugin.
+- One Mac alone keeps a token whose next step cannot begin. Two Macs still end that request.
+- `HY41TP_START=1` and `2` are gone. `0` is off, unset and `4` are on, anything else is off.
+- `MLX_SERVE_REF` names a server with `NativeDrafter.plain_rounds`. A library built without it says so at load.
+
 ## Changes from 0.3.9 to 0.3.10
 
 One user's steps without drafts, two M5 Ultra with 256 GB each, 28 December, greedy, µs a step saved:
