@@ -253,12 +253,8 @@ fn Steps(comptime P: type) type {
 
         /// Those of `lone` whose launches leave the wait to MLX: a step whose host waits for the tables, up to the last one's layer.
         fn patient(o: *const @This(), rank: usize, mdl: *const dsv41.Dsv41Model, most: usize) usize {
-            const e = mdl.engrams;
-            if (e.len == 0) return 0;
-            const last = e[e.len - 1].layer;
-            const begun = @min(o.layers[rank], most);
             const taken = o.events.count - o.lost(rank);
-            return (o.passes() - taken) * last + if (e[0].layer < begun) 0 else taken * (last - begun);
+            return pair_test.patient(mdl, o.passes() - taken, taken, @min(o.layers[rank], most));
         }
     };
 }

@@ -596,8 +596,17 @@ pub fn loneSteps(comptime P: type, comptime pack: anytype) !void {
     for (loneRan()) |n| try testing.expectEqual(0, n);
 }
 
+/// The layers whose launches leave the wait for their sums to MLX (`Scope.patient`), in `cold` steps that begin at layer 0 and `taken` ones that go
+/// on behind `begun` layers: those up to the last table's, unless the rows come late.
+pub fn patient(mdl: *const dsv41.Dsv41Model, cold: usize, taken: usize, begun: usize) usize {
+    const e = mdl.engrams;
+    if (e.len == 0) return 0;
+    const last = e[e.len - 1].layer;
+    return cold * last + if (e[0].layer < begun) 0 else taken * (last - begun);
+}
+
 /// A lone row's steps over a link on the CPU's stream, on the launches that ring and wait themselves: the logits, state and link calls of
-/// MLX's launches. Both ends of every sum cross so on both ranks.
+/// MLX's launches. Every sum is rung for so on both ranks, and waited for but in the layers of `patient`.
 pub fn crossing(comptime P: type, comptime pack: anytype) !void {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     try inside_test.needFastFences();
@@ -621,10 +630,14 @@ pub fn crossing(comptime P: type, comptime pack: anytype) !void {
         try testing.expectEqual(want.gathers, got.gathers);
         // Three steps, and the layers of a fourth that nobody takes.
         const mdl = pair.ranks[0].mdl;
-        const sums: u64 = 2 * (PlainSteps(P).steps * mdl.n_layers + if (early) dsv41.aheadLayers(mdl) else 0);
+        const steps = PlainSteps(P).steps;
+        const begun = if (early) dsv41.aheadLayers(mdl) else 0;
+        const sums: u64 = 2 * (steps * mdl.n_layers + begun);
+        const cold: usize = if (early) 1 else steps;
+        const waited = sums - 2 * patient(mdl, cold, steps - cold, begun);
         for (want.crossed, got.crossed) |w, g| {
             try testing.expectEqual([2]u64{ 0, 0 }, w);
-            try testing.expectEqual([2]u64{ sums, sums }, g);
+            try testing.expectEqual([2]u64{ waited, sums }, g);
         }
     }
 }
