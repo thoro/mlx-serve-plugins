@@ -293,5 +293,6 @@ pub fn half(g: *Graph, w: *const Weights, h: Array, to: Route, apart: bool) !?Ar
     if (refusal(g.s, w, h, to.ids, to.weights) != null) return null;
     const beside = try w.shared.times(g, h, 8);
     const sum = (try joined(g, w, try behindShared(g, try w.latent.times(g, h, 8), beside), beside, to, apart)) orelse return null;
+    if (try w.close.ringing(g, sum)) |y| return y;
     return try w.close.times(g, sum, 8);
 }

@@ -28,6 +28,7 @@ test {
     _ = indexer;
     _ = @import("indexer_test.zig");
     _ = @import("launch_test.zig");
+    if (@import("launch.zig").rings) _ = @import("ring_test.zig");
     _ = small;
     _ = @import("small_test.zig");
 }

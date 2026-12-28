@@ -59,6 +59,9 @@ pub fn launch(g: *Graph, k: *Kernel, args: []const Array, at: Grid, ints: []cons
     return got;
 }
 
+/// Whether the server this library is built for has products that ring for the CPU inside their own launch. Its MLX says once more at run time.
+pub const rings = @hasDecl(kit.blocks, "fence_inside");
+
 /// The kernel text `text` with `to` in place of `from`, which it holds once.
 pub fn edited(comptime text: []const u8, comptime from: []const u8, comptime to: []const u8) [:0]const u8 {
     comptime {
@@ -121,6 +124,14 @@ pub const Packed = struct {
         if (bits == 8 and warms) try p.warm(x, g.s);
         if (bits != 8 or ops.shape(x)[0] > few) if (try kit.blocks.qmm.lane_qmm.qmm(x, p.w, p.scales, p.biases, @intCast(bits), group, g.s)) |y| return g.adopt(y);
         return g.qmm(x, p.w, p.scales, p.biases, group, bits);
+    }
+
+    /// `times` of one row at 8 bits, the same words, by a kernel that rings for the CPU itself where the row crosses to it, in place of a launch of
+    /// MLX's behind it. The array must go to the link as it is: a view, a reshape or `rows.after` between them gets MLX's launch. Null for more
+    /// rows, and where the kit or this MLX has no such kernel.
+    pub fn ringing(p: Packed, g: *Graph, x: Array) !?Array {
+        if (!rings or ops.shape(x)[0] != 1) return null;
+        return try g.adopt(try kit.blocks.qmm.rowqmv.ringing(x, p.w, p.scales, p.biases, 8, group, g.s) orelse return null);
     }
 
     /// The first call with a matrix of a new shape also runs the kit's kernels for every other number of rows, once. The kit has up to three past

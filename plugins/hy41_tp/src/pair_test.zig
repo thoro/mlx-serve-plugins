@@ -272,9 +272,9 @@ test "hy41_tp: while one half's sum is on the link the GPU has the other half's 
 }
 
 /// A link to a rank like this one that, as a server's, only adds its exchange to the graph.
-fn Later(comptime gathers: bool) type {
+pub fn Later(comptime gathers: bool) type {
     return struct {
-        fn exchange(_: ?*anyopaque, x: abi.Array, out: *abi.Array) callconv(.c) abi.Verdict {
+        pub fn exchange(_: ?*anyopaque, x: abi.Array, out: *abi.Array) callconv(.c) abi.Verdict {
             const s = mlx.mlx_default_cpu_stream_new();
             defer _ = mlx.mlx_stream_free(s);
             const part: A = .{ .ctx = x.ctx };

@@ -8,6 +8,7 @@ const fixture = @import("fixture.zig");
 const drafter = @import("drafter.zig");
 const start = @import("start.zig");
 const fast = @import("fast/fast.zig");
+const launch = @import("fast/launch.zig");
 const five_test = @import("fast/five_test.zig");
 const trunk = @import("trunk.zig");
 const Pair = @import("pair_test.zig").Pair;
@@ -1014,8 +1015,9 @@ test "hy41_tp ahead: the windows' rings drop rows inside begun layers, and the w
     try ringsSame(&.{4});
 }
 
-/// `n_steps` plain steps behind `past` tokens at the release's widths, on the GPU: the words, then the caches.
-fn wideSteps(b: *Bench, past: usize, said: []u32) !u64 {
+/// Plain steps behind `past` tokens at the release's widths, on the GPU: the words, then the caches. Step `wrong` reads another token than the one
+/// picked. `rung`: what the steps' products rang.
+fn wideSteps(b: *Bench, past: usize, said: []u32, wrong: ?usize, rung: ?*u64) !u64 {
     const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
     var first = try reference.newCache();
     defer first.deinit();
@@ -1032,10 +1034,12 @@ fn wideSteps(b: *Bench, past: usize, said: []u32) !u64 {
     var id: u32 = undefined;
     for (0..past / ids.len) |_| id = try r.say(0, &ids);
     r.at[0] = c.kv.step;
-    for (said) |*o| {
-        id = try next(&r, 0, id);
+    const before = if (rung != null) ringsNow() else 0;
+    for (said, 0..) |*o, i| {
+        id = try next(&r, 0, if (wrong == i) (id + 1) % banned else id);
         o.* = id;
     }
+    if (rung) |n| n.* = ringsNow() - before;
     return Left.hash(&r);
 }
 
@@ -1051,7 +1055,7 @@ test "hy41_tp gpu one row: at the release's widths the kernels say the same word
         var b: Bench = undefined;
         try b.openOn(mlx.gpuStream(), .{ .bits = 4, .released = true, .wide = true, .drafts = true }, null, null);
         defer b.close();
-        const got = try wideSteps(&b, 3584, &said[1]);
+        const got = try wideSteps(&b, 3584, &said[1], null, null);
         if (n == null) {
             said[0] = said[1];
             caches = got;
@@ -1059,6 +1063,43 @@ test "hy41_tp gpu one row: at the release's widths the kernels say the same word
         }
         try testing.expectEqualSlices(u32, &said[0], &said[1]);
         try testing.expectEqual(caches, got);
+    }
+}
+
+fn ringsNow() u64 {
+    return if (comptime launch.rings) kit.blocks.fence_inside.counts().?[1] else 0;
+}
+
+test "hy41_tp gpu one row: over a link steps with 2 layers begun say the same words with the products that ring themselves, on either rank" {
+    if (!start.hooked or !launch.rings) return error.SkipZigTest;
+    try @import("fast/testkit.zig").needNax();
+    const ring = @import("fast/ring_test.zig");
+    try ring.needFastFences();
+    if (kit.blocks.fence_inside.counts() == null) return error.MlxWithoutThePatch;
+    const Later = @import("pair_test.zig").Later;
+    const kernel = &kit.blocks.qmm.rowqmv.ring_kernel;
+    const own = kernel.*;
+    defer kernel.* = own;
+    const plain = try ring.withoutRing();
+    defer _ = mlx.mlx_fast_metal_kernel_free(plain);
+    defer unsetLayers();
+    setLayers(2);
+    for (0..2) |rank| {
+        var said: [2][12]u32 = undefined;
+        var caches: [2]u64 = undefined;
+        for (&said, &caches, [_]?mlx.mlx_fast_metal_kernel{ plain, own }, [_]u64{ 0, 12 * 5 + 2 * 3 }) |*words_of, *left, k, want| {
+            errdefer std.debug.print("rank {d}, {d} rings wanted\n", .{ rank, want });
+            kernel.* = k;
+            var b: Bench = undefined;
+            try b.openOn(mlx.gpuStream(), .{ .bits = 4, .released = true, .wide = true, .half = true, .drafts = true }, &.{ .rank = @intCast(rank), .world_size = 2, .all_sum = &Later(false).exchange, .all_gather = &Later(true).exchange }, null);
+            defer b.close();
+            var rung: u64 = undefined;
+            left.* = try wideSteps(&b, 512, words_of, 5, &rung);
+            // A step's five products, and the three of each of the two begun steps that nothing took: at the other token and at the end.
+            try testing.expectEqual(want, rung);
+        }
+        try testing.expectEqualSlices(u32, &said[0], &said[1]);
+        try testing.expectEqual(caches[0], caches[1]);
     }
 }
 

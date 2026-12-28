@@ -137,8 +137,12 @@ One user's steps without drafts are faster once more. Two M5 Ultra with 256 GB e
 |---|---|---|---|
 | What an Engram table adds to the streams, made of its products in one launch | 240 | 219 to 262 | same |
 | The hashes of a token and the rows they read of all Engram tables in one launch | 66 | 48 to 83 | same |
+| The two products of a layer that go to the link tell the CPU themselves that they are done, without a launch of MLX's behind each | 31 in a short chat, 84 behind 1,815 tokens | | same |
 
 Each was measured in a trial build, not in this version, and they need not add up.
+
+The last one needs a server whose MLX has the patch `mlx-metal-fence-inside`, and a library built with that server's kit. `mac-20261228` has it not: MLX's launches
+run there as before. The load says in the log which way it is.
 
 ## Changes from 0.3.4 to 0.3.5
 

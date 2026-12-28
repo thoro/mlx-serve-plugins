@@ -11,6 +11,7 @@ const attn = @import("fast/attn.zig");
 const hc = @import("fast/hc.zig");
 const five = @import("fast/five.zig");
 const rows_at_once = @import("fast/engram.zig");
+const fast_launch = @import("fast/launch.zig");
 const five_test = @import("fast/five_test.zig");
 const ff = @import("experts.zig");
 const plugin = @import("../plugin.zig");
@@ -879,6 +880,57 @@ test "hy41_tp gpu one row: a chat's first tokens, one a step, find the same Engr
         try mlx.check(mlx.mlx_array_item_bool(&yes, same));
         errdefer std.debug.print("{d} tokens before it\n", .{n});
         try testing.expect(yes);
+    }
+}
+
+test "hy41_tp gpu one row: steps whose sums cross to the CPU have the same words with the products that ring themselves" {
+    if (!fast_launch.rings) return error.SkipZigTest;
+    try @import("fast/testkit.zig").needNax();
+    const ring = @import("fast/ring_test.zig");
+    try ring.needFastFences();
+    const Later = @import("pair_test.zig").Later;
+    const counts = kit.blocks.fence_inside.counts;
+    const kernel = &kit.blocks.qmm.rowqmv.ring_kernel;
+    trunk.submits = false;
+    defer trunk.submits = true;
+    var b: Bench = undefined;
+    try b.openOn(mlx.gpuStream(), .{ .bits = 4, .released = true, .wide = true, .half = true }, &.{ .rank = 0, .world_size = 2, .all_sum = &Later(false).exchange, .all_gather = &Later(true).exchange }, null);
+    defer b.close();
+    const plain = try ring.withoutRing();
+    defer _ = mlx.mlx_fast_metal_kernel_free(plain);
+    const steps = 5;
+    for ([_]c_int{ 41, 1000 }) |behind| {
+        errdefer std.debug.print("{d} tokens cached\n", .{behind});
+        var caches: [2]driver.Cache = undefined;
+        for (&caches) |*c| c.* = try newCache();
+        defer for (&caches) |*c| c.deinit();
+        for (&caches) |*c| try b.stray(c, behind);
+        for (0..steps) |k| {
+            var g = b.g.scope();
+            defer g.deinit();
+            const ids = try g.fromSlice(i32, &.{@as(i32, @intCast(90 + 11 * k))}, &.{ 1, 1 });
+            var logits: [2]A = undefined;
+            for (&logits, &caches, [_]bool{ false, true }) |*x, *cache, rings| {
+                const own = kernel.*;
+                if (!rings) kernel.* = plain;
+                defer if (!rings) {
+                    kernel.* = own;
+                };
+                const before = counts() orelse return error.MlxWithoutThePatch;
+                x.* = try g.adopt(try b.t.forward(cache, ids, .{ .hidden = false }));
+                try ops.eval(x.*);
+                const now = counts().?;
+                // Each layer's attention, and the experts of all but the dense layer.
+                const each = 2 * config.of(&b.t.parsed).num_hidden_layers - 1;
+                try testing.expectEqual(if (rings) each else 0, now[1] - before[1]);
+                try testing.expectEqual(before[0], now[0]);
+            }
+            const same = try g.call(mlx.mlx_array_equal, .{ logits[0], logits[1], false });
+            try ops.eval(same);
+            var yes: bool = undefined;
+            try mlx.check(mlx.mlx_array_item_bool(&yes, same));
+            try testing.expect(yes);
+        }
     }
 }
 
