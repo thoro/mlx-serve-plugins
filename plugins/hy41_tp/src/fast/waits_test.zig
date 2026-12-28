@@ -172,7 +172,7 @@ const Rig = struct {
             how.* = if (links == .mixed and i % 2 == 1) null else slow;
         }
         for (&r.want, 0..) |*want, i| {
-            try r.chain(&r.g, i, false, want);
+            try r.chain(&r.g, i, false, false, want);
             try evalAll(want);
         }
         try t.expectEqual(before, fence_inside.counts().?);
@@ -185,12 +185,15 @@ const Rig = struct {
         r.host.deinit();
     }
 
-    /// Set `i`'s chain, on the launches MLX waits in front of or on those that ring and wait themselves.
-    fn chain(r: *Rig, g: *Graph, i: usize, own: bool, out: *Out) !void {
+    /// Set `i`'s chain, on the launches MLX waits in front of or on those that ring and wait themselves. `drop`: the products' handles are gone before the
+    /// evaluation, as in serving, so that the CPU writes the sum over the product's own values.
+    fn chain(r: *Rig, g: *Graph, i: usize, own: bool, drop: bool, out: *Out) !void {
         var x = r.first[i];
         for (0..hops) |k| {
             const in = try g.concat(&.{ x, r.rest[i] }, 1);
-            const made = if (own) (try r.w.ringing(g, in)) orelse return error.Declined else try r.w.times(g, in, 8);
+            var gone = g.scope();
+            defer gone.deinit();
+            const made = if (own) (try r.w.ringing(if (drop) &gone else g, in)) orelse return error.Declined else try r.w.times(g, in, 8);
             const sum = try link(g, r.cpu, made, r.part, k % 3, r.links[i]);
             const y = if (own) sum else try facts.landed(g, sum, made, made);
             var s = r.call.x;
@@ -224,12 +227,13 @@ const Rig = struct {
     /// The next chain on the launches that ring and wait themselves: the first array with other words.
     pub fn next(r: *Rig) !?usize {
         const i = r.turn % sets;
+        const drop = r.turn / sets % 2 == 1;
         r.turn += 1;
         var g = r.g.scope();
         defer g.deinit();
         var got: Out = undefined;
         const before = fence_inside.counts().?;
-        try r.chain(&g, i, true, &got);
+        try r.chain(&g, i, true, drop, &got);
         try evalAll(&got);
         const now = fence_inside.counts().?;
         // Each sum's two ends, and nothing else.
