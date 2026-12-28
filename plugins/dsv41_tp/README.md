@@ -200,6 +200,8 @@ steps without asking for `plain_rounds`. In 0.6.10 plain steps were slower then 
 The load also makes the kernels that pick one user's greedy token, with and without blocked tokens. Before, the first greedy reply waited for Metal's
 compiler. How long was not measured. If one cannot be compiled, a slower way gives the same token, and the log says so.
 
+That neither Mac can share its half of the head, because both servers' MLX has no kernels for it, is a warning now. It costs speed only.
+
 ## Changes from 0.6.9 to 0.6.10
 
 - **A pair where only one Mac can share its half of the head loads again.** 0.6.9 refused it. Now neither Mac shares, and where only one has the second copy

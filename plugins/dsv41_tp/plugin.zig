@@ -295,7 +295,9 @@ fn shareAs(m: *Model, mine: Floors, out: *Verdict) !void {
     // The load made the texts of what this rank can by itself.
     if (out.isOk() and agreed.to.both() != mine.both()) try dsv41.warmPick(m.mdl, part.shares);
     if (!out.isOk() or part.upper == null or agreed.rank != null) return;
-    kit.log.info("dsv41_tp: one user's token, each Mac's half of the head tells the other what its best column reaches: {s}\n", .{if (part.shares) "on" else "off, the servers' MLX has no kernels for it or Metal did not make them"});
+    const what = "dsv41_tp: one user's token, each Mac's half of the head tells the other what its best column reaches: ";
+    // Off costs speed, so it is not among the lines that a load always has.
+    if (part.shares) kit.log.info(what ++ "on\n", .{}) else std.log.warn(what ++ "off, the servers' MLX has no kernels for it or Metal did not make them", .{});
 }
 
 /// What a rank finds before it reads any weight. Each refusal names itself the same way on both ranks.
