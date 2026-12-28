@@ -31,12 +31,21 @@ pub const hooked = @hasField(kit.abi.plugin.NativeDrafter, "plain_rounds");
 pub const samples = hooked and @hasField(kit.abi.plugin.NativeDrafter, "plain_sampled");
 pub const Sampler = if (samples) kit.abi.plugin.Sampler else anyopaque;
 
+/// Whether it sends the plain steps of several requests as one round (`plain_group`).
+pub const groups = samples and @hasField(kit.abi.plugin.NativeDrafter, "plain_group");
+
+/// Whether no step follows from this request's pick.
+pub fn endsHere(f: *const kit.abi.plugin.Forward) bool {
+    return if (comptime groups) f.endsHere() else false;
+}
+
 pub fn samplerOf(f: *const kit.abi.plugin.Forward) ?*const Sampler {
     return if (comptime samples) f.samplerOf() else null;
 }
 
 var setting = false;
 var draws = false;
+var joint = false;
 
 /// Anything but 0 and 1 is refused at load: `error.Dsv41TpStart`.
 pub fn parse(text: ?[]const u8, with_hook: bool) !bool {
@@ -52,6 +61,26 @@ pub fn read() !bool {
     const d = std.c.getenv("DSV41TP_SAMPLED");
     draws = parseSampled(if (d) |p| std.mem.span(p) else null, samples);
     return setting;
+}
+
+/// Reads `DSV41TP_TOGETHER`, 1 unless set, 0 for none; both Macs must have the same. With it the plain steps of several requests are one round:
+/// the picks in the step, one wait, and the first layers of the next step behind the head. What the ranks compare, behind `read`.
+pub fn readTogether() u8 {
+    const v = std.c.getenv("DSV41TP_TOGETHER");
+    joint = false;
+    const text = if (v) |p| std.mem.span(p) else "1";
+    joint = 1 == std.fmt.parseInt(u1, text, 10) catch return unknown;
+    return @intFromBool(joint);
+}
+
+/// Whether several requests' plain steps are one round. Never without `on`, or on a server that does not send them so.
+pub fn together() bool {
+    return groups and setting and joint;
+}
+
+/// For tests.
+pub fn setTogether(to: bool) void {
+    joint = to;
 }
 
 /// What the load says where no plain step begins early; null where they do. An unknown value has refused the load by then.
@@ -111,6 +140,8 @@ pub var unasked: Unasked = .{};
 pub const Tally = struct {
     pub const Count = struct { ran: u32 = 0, begun: u32 = 0, taken: u32 = 0 };
     step: Count = .{},
+    /// Its plain steps beside other requests', as one round of them all.
+    group: Count = .{},
     /// The layers all of them began.
     layers: u32 = 0,
     /// Steps that ran twice, for want of a late row.
@@ -120,6 +151,8 @@ pub const Tally = struct {
     /// The request's lines at its end, with the setting on.
     pub fn end(t: *const Tally, slot: u32) void {
         const s = t.step;
+        const g = t.group;
+        if (setting and g.ran > 0) kit.log.info("[start] slot={d} beside others: steps={d} begun={d} taken={d} thrown={d} again={d}\n", .{ slot, g.ran, g.begun, g.taken, g.begun - g.taken, t.again });
         if (!setting or s.ran == 0) return;
         kit.log.debug("[start] slot={d} steps={d} begun={d} taken={d} thrown={d} layers={d} again={d}\n", .{ slot, s.ran, s.begun, s.taken, s.begun - s.taken, t.layers, t.again });
         t.crossed.end(s.ran);

@@ -1186,6 +1186,7 @@ pub fn cpuGroups(comptime P: type) !void {
     try aheadRounds(P, &pair, mask);
     try startRounds(P, &pair, mask);
     try drawnSteps(P, &pair);
+    try @import("together_test.zig").cpu(P, &pair, mask);
     try sampledGroups(P, &pair, mask);
     try checkPrefixes(P, &pair);
     try checkPictures(P, &pair);

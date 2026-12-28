@@ -1818,8 +1818,8 @@ test "dsv41_tp ahead: both tables' rows of a pick made after their graph was sub
         fn of(tables: *[2]Table, at: usize) !*Prefetch {
             return .start(std.heap.c_allocator, &.{ &tables[0], &tables[1] }, &.{.{ .at = at, .len = 1, .ids = @ptrCast(&ids) }}, nc, 32);
         }
-        fn start(s: *const late.Source, id: u32) !*Prefetch {
-            try testing.expectEqual(5, id);
+        fn start(s: *const late.Source, picked: []const u32) !*Prefetch {
+            try testing.expectEqualSlices(u32, &.{5}, picked);
             return of(@ptrCast(@alignCast(s.ctx)), s.at);
         }
     };
@@ -1876,7 +1876,7 @@ test "dsv41_tp ahead: both tables' rows of a pick made after their graph was sub
         }
         switch (end) {
             .alone, .unread, .slow => gate.open.store(true, .release),
-            .host => l.settle(5),
+            .host => l.settle(&.{5}),
             .dropped => {},
         }
         if (end != .dropped and end != .host) for (held) |h| try mlx.check(mlx.mlx_array_eval(h[2]));
@@ -1944,7 +1944,7 @@ test "dsv41_tp ahead: a row the drive hands over too late is told to both ranks 
         var place: usize = 0;
 
         /// A read under way until `ready`.
-        fn start(s: *const late.Source, _: u32) !*Prefetch {
+        fn start(s: *const late.Source, _: []const u32) !*Prefetch {
             const t: *Table = @ptrCast(@alignCast(s.ctx));
             const pf = try Prefetch.start(std.heap.c_allocator, &.{t}, &.{.{ .at = 7, .len = 1, .ids = &ids }}, nc, 32);
             _ = try pf.packet(7, 0);
@@ -1982,7 +1982,7 @@ test "dsv41_tp ahead: a row the drive hands over too late is told to both ranks 
         Slow.ready.store(false, .release);
         const src: late.Source = .{ .ctx = &tables[0], .start = &Slow.start, .at = 7 };
         const t0 = round_gaps.now();
-        const pf = try Slow.start(&src, 5);
+        const pf = try Slow.start(&src, &.{5});
         const drive = try std.Thread.spawn(.{}, struct {
             fn f() void {
                 _ = std.c.nanosleep(&.{ .sec = 0, .nsec = late.Late.most_ns + 100 * std.time.ns_per_ms }, null);
@@ -2013,7 +2013,7 @@ test "dsv41_tp ahead: a row the drive hands over too late is told to both ranks 
         defer _ = mlx.mlx_array_free(told);
         try mlx.check(mlx.mlx_array_set(&told, l.rows[0].told));
         gate.open.store(true, .release);
-        l.settle(5);
+        l.settle(&.{5});
         const t0 = round_gaps.now();
         l.taken = taken;
         l.close();

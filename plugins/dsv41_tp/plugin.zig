@@ -77,6 +77,7 @@ const Model = struct {
     n_open: usize = 0,
     ahead: Ahead = .{},
     first: First = .{},
+    together: Together = .{},
     /// The pack's directory, where the vision tower is read for a picture (`media.zig`).
     dir: [:0]const u8 = "",
 
@@ -84,6 +85,12 @@ const Model = struct {
     fn discard(m: *Model) void {
         for (m.open[0..m.n_open]) |*r| r.st.discard(m.mdl);
         m.n_open = 0;
+    }
+
+    /// Lets the layers begun ahead go: something else runs.
+    fn letGo(m: *Model) void {
+        m.first.clear();
+        m.together.clear();
     }
 
     /// `slot`'s state, fresh: a forward at position 0 starts its request over.
@@ -106,6 +113,7 @@ const Model = struct {
     pub fn drop(m: *Model, slot: u32) void {
         if (m.first.slot == slot) m.first.clear();
         if (m.ahead.sent and m.ahead.lanes[0].slot == slot) m.ahead.clear();
+        if (m.together.holds(slot)) m.together.clear();
         const e = m.slots.fetchRemove(slot) orelse return;
         if (e.value.verify != null) m.discard();
         e.value.tally.end(slot);
@@ -182,6 +190,115 @@ test "dsv41_tp start: an early layer 0 serves only the request, position and tok
     for ([_][3]u32{ .{ 2, 5, 7 }, .{ 1, 6, 7 }, .{ 1, 5, 8 } }) |k| try testing.expect(o.match(k[0], k[1], k[2]) == null);
     const none: First = .{ .slot = 1, .pos = 5, .id = 7 };
     try testing.expect(none.match(1, 5, 7) == null);
+}
+
+/// `First` for a group's plain step: the same requests in the same order, each at its place and with its token.
+const Together = struct {
+    slots: [batch.max_states]u32 = undefined,
+    pos: [batch.max_states]usize = undefined,
+    ids: [batch.max_states]u32 = undefined,
+    n: usize = 0,
+    there: bool = false,
+    begun: batch.Begun = .{},
+    /// So many steps begin nothing: what was begun has been thrown away `lost` times in a row, as a prompt read between the steps or
+    /// draft rounds of others beside them do. Once, as when a request joins, costs no step. Both ranks run the same steps, so they
+    /// count alike.
+    rest: u32 = 0,
+    lost: u3 = 0,
+    /// Taken in a row. Eight show that nothing comes between the steps now.
+    row: u8 = 0,
+
+    pub fn match(o: *const Together, slots: []const u32, pos: []const usize, ids: []const u32) ?*const batch.Begun {
+        const n = slots.len;
+        if (!o.there or n != o.n or !std.mem.eql(u32, slots, o.slots[0..n]) or !std.mem.eql(usize, pos, o.pos[0..n]) or !std.mem.eql(u32, ids, o.ids[0..n])) return null;
+        return &o.begun;
+    }
+
+    fn holds(o: *const Together, slot: u32) bool {
+        return o.there and std.mem.indexOfScalar(u32, o.slots[0..o.n], slot) != null;
+    }
+
+    /// Whether this step begins the next one.
+    fn begins(o: *Together) bool {
+        if (o.rest == 0) return true;
+        o.rest -= 1;
+        return false;
+    }
+
+    /// A step took the layers.
+    fn took(o: *Together) void {
+        o.there = false;
+        o.row +|= 1;
+        if (o.row >= 8) o.lost = 0;
+        o.rest = 0;
+        o.begun.clear();
+    }
+
+    pub fn clear(o: *Together) void {
+        if (o.there) {
+            o.row = 0;
+            o.lost = @min(o.lost + 1, 4);
+            o.rest = (@as(u32, 1) << o.lost) - 2;
+        }
+        o.there = false;
+        o.begun.clear();
+    }
+};
+
+test "dsv41_tp together: early layers serve only the same requests, places, tokens and order" {
+    var o: Together = .{ .n = 2, .there = true };
+    o.slots[0..2].* = .{ 1, 2 };
+    o.pos[0..2].* = .{ 5, 9 };
+    o.ids[0..2].* = .{ 7, 8 };
+    try testing.expect(o.match(&.{ 1, 2 }, &.{ 5, 9 }, &.{ 7, 8 }) == &o.begun);
+    try testing.expect(o.match(&.{ 2, 1 }, &.{ 9, 5 }, &.{ 8, 7 }) == null);
+    try testing.expect(o.match(&.{ 1, 3 }, &.{ 5, 9 }, &.{ 7, 8 }) == null);
+    try testing.expect(o.match(&.{ 1, 2 }, &.{ 5, 10 }, &.{ 7, 8 }) == null);
+    try testing.expect(o.match(&.{ 1, 2 }, &.{ 5, 9 }, &.{ 7, 9 }) == null);
+    try testing.expect(o.match(&.{1}, &.{5}, &.{7}) == null);
+    try testing.expect(o.match(&.{ 1, 2, 3 }, &.{ 5, 9, 1 }, &.{ 7, 8, 1 }) == null);
+    try testing.expect(o.holds(2) and !o.holds(3));
+}
+
+test "dsv41_tp together: what is always thrown away is begun ever more seldom, and each time again once it is taken" {
+    var o: Together = .{};
+    var begun: [64]bool = undefined;
+    for (&begun) |*b| {
+        b.* = o.begins();
+        o.there = b.*;
+        o.clear();
+    }
+    var n: usize = 0;
+    for (begun) |b| n += @intFromBool(b);
+    try testing.expectEqualSlices(bool, &.{ true, true, false, false, true, false, false }, begun[0..7]);
+    try testing.expectEqual(7, n);
+    while (!o.begins()) {}
+    for (0..8) |_| {
+        o.there = true;
+        o.took();
+    }
+    try testing.expect(o.begins() and o.lost == 0);
+}
+
+test "dsv41_tp together: layers that every draft round throws away are begun more seldom, also when the steps between took some" {
+    // `plainTogether`'s and `openRounds`' use of `Together`: 60 times some plain steps, then a draft round.
+    for ([_]usize{ 1, 2, 3 }) |plain| {
+        var o: Together = .{};
+        var thrown: usize = 0;
+        for (0..60) |_| {
+            for (0..plain) |_| {
+                const fits = o.there;
+                if (!fits) o.clear();
+                const begins = fits or o.begins();
+                if (fits) o.took();
+                o.there = begins;
+            }
+            thrown += @intFromBool(o.there);
+            o.clear();
+        }
+        errdefer std.debug.print("together: {d} plain steps between two draft rounds, thrown {d} of 60\n", .{ plain, thrown });
+        try testing.expect(thrown <= 15);
+    }
 }
 
 /// The host's collectives for this load: the copied model's sum and gather hooks reach them here.
@@ -384,8 +501,9 @@ fn agreeToLoad(mine: Readiness, drafts: bool, out: *Verdict) !?usize {
     const early: u8 = if (early_work.read()) |on| @intFromBool(on) else |_| early_work.unknown;
     const few = narrow.read();
     const ahead = gap.read();
-    const shaped = @as(i32, ahead) << 16 | @as(i32, few) << 8 | early;
-    const row = [check_words]i32{ check_magic, @bitCast(plan_word), @intFromBool(drafts), expert_vote.Setting.requested().word(), kernels[0], kernels[1], shaped, @backingInt(mine) };
+    const grouped = early_work.readTogether();
+    const switches = [4]u8{ early, few, ahead, grouped };
+    const row = [check_words]i32{ check_magic, @bitCast(plan_word), @intFromBool(drafts), expert_vote.Setting.requested().word(), kernels[0], kernels[1], @bitCast(switches), @backingInt(mine) };
     var all: [2 * check_words]i32 = undefined;
     try gatherWords(&row, &all);
     for ([_][]const i32{ all[0..check_words], all[check_words..] }, 0..) |peer, i| {
@@ -405,15 +523,20 @@ fn agreeToLoad(mine: Readiness, drafts: bool, out: *Verdict) !?usize {
             out.* = Verdict.refuse(.unsupported, "dsv41_tp: DSV41TP_EXPERT_VOTE must match on both Macs");
             return null;
         }
-        if (peer[6] >> 16 != ahead or ahead == gap.unknown) {
+        const theirs: [4]u8 = @bitCast(peer[6]);
+        if (theirs[3] != grouped or grouped == early_work.unknown) {
+            out.* = Verdict.refuse(.unsupported, "dsv41_tp: DSV41TP_TOGETHER must be 0 or 1, the same on both Macs");
+            return null;
+        }
+        if (theirs[2] != ahead or ahead == gap.unknown) {
             out.* = Verdict.refuse(.unsupported, "dsv41_tp: DSV41TP_GAP must be 0 or 1, the same on both Macs");
             return null;
         }
-        if (peer[6] >> 8 & 0xff != few or few == narrow.unknown) {
+        if (theirs[1] != few or few == narrow.unknown) {
             out.* = Verdict.refuse(.unsupported, "dsv41_tp: DSV41TP_ROWS must be 0 or 1, the same on both Macs");
             return null;
         }
-        if (peer[6] != row[6] or early == early_work.unknown) {
+        if (theirs[0] != early or early == early_work.unknown) {
             out.* = Verdict.refuse(.unsupported, "dsv41_tp: DSV41TP_START must be 0 or 1, the same on both Macs");
             return null;
         }
@@ -463,7 +586,7 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream, rank: u32) !*Model {
 fn unload(mp: *anyopaque) callconv(.c) void {
     const m: *Model = @ptrCast(@alignCast(mp));
     m.ahead.clear();
-    m.first.clear();
+    m.letGo();
     gap.end(null);
     engram.Prefetch.quiet();
     var it = m.slots.valueIterator();
@@ -495,7 +618,7 @@ fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv
     const positions: []const u32 = if (f.positions.len > 0) f.positions.slice() else &.{0};
     // Another request's too, so another user's prompt costs a plain step the layers begun for it. Kept, they would stand in front of the prompt's launches
     // while they wait for the link, a wait that has an end (`fence_inside`). Nobody has shown that they cannot reach it.
-    m.first.clear();
+    m.letGo();
     const fresh = f.mode != .batched_rows and positions[0] == 0;
     if (!fresh) for (slots, positions) |slot, pos| if (m.at(slot, pos) == null) return Verdict.refuse(.failed, "dsv41_tp: the position does not follow the slot's state");
     var pics: images.Rows = if (f.media.ctx == null) .{} else m.pictures(ids, .{ .ctx = f.media.ctx }) catch |e| return Verdict.named(.failed, @errorName(e));
@@ -612,6 +735,7 @@ const drafter_table: abi.NativeDrafter = blk: {
     var t = native_drafter;
     if (early_work.hooked) t.plain_rounds = &plainRounds;
     if (early_work.samples) t.plain_sampled = &plainSampled;
+    if (early_work.groups) t.plain_group = &plainGroup;
     break :blk t;
 };
 
@@ -622,6 +746,11 @@ fn plainRounds(_: *anyopaque) callconv(.c) bool {
 
 fn plainSampled(_: *anyopaque) callconv(.c) bool {
     return early_work.sampled();
+}
+
+/// How many requests' plain steps come as one round.
+fn plainGroup(_: *anyopaque) callconv(.c) u32 {
+    return if (early_work.together()) batch.max_states else 0;
 }
 
 fn groupWidth(mp: *anyopaque) callconv(.c) u32 {
@@ -710,7 +839,7 @@ fn openRounds(m: *Model, fs: []const abi.Forward, rounds: []Round, results: []A,
     }
     round_gaps.mark(.picks);
     m.ahead.clear();
-    m.first.clear();
+    m.letGo();
     try dspark.catchUp(m.mdl, gpa, all[0..fs.len]);
     try dspark.draft(m.mdl, gpa, states[0..count], first[0..count], drafts[0..count], width);
     var blocks: [round.max_slots]batch.Block = undefined;
@@ -761,7 +890,7 @@ fn closeRound(m: *Model, r: *const Round, accepted: u32) !void {
 fn roundLost(m: *Model, rounds: []const Round, e: anyerror) Verdict {
     m.n_open = 0;
     m.ahead.clear();
-    m.first.clear();
+    m.letGo();
     for (rounds) |*r| m.drop(r.slot);
     std.log.err("dsv41_tp: the draft round failed: {t}", .{e});
     return Verdict.named(.failed, @errorName(e));
@@ -792,6 +921,7 @@ fn plainRound(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
     const id = f.tokens.slice()[0];
     const st = m.at(slot, f.positions.slice()[0]).?;
     m.ahead.clear();
+    m.together.clear();
     // Both ranks' word on the late rows this step's layers read.
     var told: [late_rows.most]A = @splat(.{ .ctx = null });
     defer for (&told) |*x| dsv41.hold(x, .{ .ctx = null });
@@ -822,10 +952,10 @@ fn plainRound(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
             const own = twin;
             twin = .{ .ctx = null };
             var shapes: [late_rows.most]late_rows.Shape = undefined;
-            break :blk try late_rows.Late.open(gpa, dsv41.lateShapes(m.mdl, &shapes), dsv41.lateSource(m.mdl, st), own);
+            break :blk try late_rows.Late.open(gpa, dsv41.lateShapes(m.mdl, 1, &shapes), dsv41.lateSource(m.mdl, st), own);
         } else null;
         m.first.begun.late = late;
-        if (late) |l| if (early_work.eager_link) l.settle(try picked(pick));
+        if (late) |l| if (early_work.eager_link) l.settle(&.{try picked(pick)});
         // An error here ends the round though its token is known: the other rank may have begun already, and its link calls would meet this rank's next ones.
         try dsv41.beginStep(m.mdl, gpa, st, pick, layers, &m.first.begun);
         st.tally.step.begun += 1;
@@ -834,7 +964,7 @@ fn plainRound(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
     }
     var next = try picked(pick);
     // The GPU and both links wait for this row. Mostly MLX's thread has begun its read by now.
-    if (m.first.begun.late) |l| l.settle(next);
+    if (m.first.begun.late) |l| l.settle(&.{next});
     const said = try late_rows.Late.said(&told);
     const again = !std.meta.eql(said, @splat(.there));
     if (again) next = try stepAgain(m, st, id, f, &before.?, said);
@@ -902,8 +1032,143 @@ fn draftStepGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.Forward
     if (m.n_open != 0) return Verdict.refuse(.failed, "dsv41_tp: a verify is still open");
     const served = groupServed(m, fs[0..n]);
     if (!served.isOk()) return served;
+    if (plainOnly(fs[0..n])) {
+        for (fs[0..n], m.open[0..n]) |*f, *r| r.* = .{ .slot = f.slots.slice()[0], .st = undefined, .ids = undefined };
+        plainTogether(m, fs[0..n], outs[0..n]) catch |e| return roundLost(m, m.open[0..n], e);
+        return .ok;
+    }
     stepRounds(m, fs[0..n], outs[0..n]) catch |e| return roundLost(m, m.open[0..n], e);
     return .ok;
+}
+
+/// Whether the round asks for no draft of anyone: the host's plain group (`NativeDrafter.plain_group`), or greedy drafters at the end of
+/// their budgets, whose picks are the same. Drafters that sample without the host's sampler draw by their own law, in a round.
+fn plainOnly(fs: []const abi.Forward) bool {
+    if (fs.len < 2 or fs.len > batch.max_states or !early_work.together()) return false;
+    const drawn = early_work.samplerOf(&fs[0]) != null;
+    for (fs) |*f| if (f.accept_cap != 0 or f.draft_ids.len != 0 or (!drawn and f.draft_temperature > 0)) return false;
+    return true;
+}
+
+/// `plainRound` for several requests: the step `runBatch` runs, its picks on both ranks, one wait. The first layers of the step after
+/// it go out behind the head for the requests that go on.
+fn plainTogether(m: *Model, fs: []const abi.Forward, outs: []abi.ForwardOut) !void {
+    const n = fs.len;
+    // What the stages drafted ahead for others stays, as beside a batched forward.
+    m.first.clear();
+    var states: [batch.max_states]*dsv41.State = undefined;
+    var slots: [batch.max_states]u32 = undefined;
+    var pos: [batch.max_states]usize = undefined;
+    var ids: [batch.max_states]u32 = undefined;
+    // The rows of the requests that go on.
+    var on: [batch.max_states]u32 = undefined;
+    var staying: [batch.max_states]*dsv41.State = undefined;
+    var k: usize = 0;
+    const o = &m.together;
+    var begins = true;
+    for (fs, 0..) |*f, i| {
+        slots[i] = f.slots.slice()[0];
+        ids[i] = f.tokens.slice()[0];
+        states[i] = m.at(slots[i], f.positions.slice()[0]).?;
+        pos[i] = states[i].n;
+        if (early_work.endsHere(f)) continue;
+        begins = begins and dsv41.canBegin(m.mdl, states[i]);
+        on[k] = @intCast(i);
+        staying[k] = states[i];
+        k += 1;
+    }
+    const begun = o.match(slots[0..n], pos[0..n], ids[0..n]);
+    if (begun == null) o.clear();
+    // One request goes on alone, in steps of its own.
+    begins = begins and k > 1 and (begun != null or o.begins());
+    var told: [late_rows.most]A = @splat(.{ .ctx = null });
+    defer for (&told) |*x| dsv41.hold(x, .{ .ctx = null });
+    const layers = dsv41.aheadLayers(m.mdl);
+    const reads = begins and m.mdl.engrams.len > 0 and m.mdl.engrams[0].layer < layers;
+    var next: A = .{ .ctx = null };
+    defer dsv41.hold(&next, .{ .ctx = null });
+    var twin: A = .{ .ctx = null };
+    defer dsv41.hold(&twin, .{ .ctx = null });
+    var before: [batch.max_states]dsv41.Before = undefined;
+    var kept: usize = 0;
+    defer for (before[0..kept]) |*b| b.deinit(gpa);
+    var plain: batch.Plain = .{ .mask = .{ .ctx = fs[0].suppress_mask.ctx }, .sampler = early_work.samplerOf(&fs[0]) };
+    const picks = blk: {
+        defer if (begun != null) o.took();
+        const late = if (begun) |b| b.late else null;
+        if (late != null) for (states[0..n]) |st| {
+            before[kept] = try .of(gpa, st);
+            kept += 1;
+        };
+        plain.begun = begun;
+        if (begins) {
+            plain.on = on[0..k];
+            plain.next = &next;
+            if (reads) plain.twin = &twin;
+        }
+        const picks = try batch.stepPicks(m.mdl, gpa, states[0..n], ids[0..n], &plain);
+        for (states[0..n]) |st| {
+            st.tally.group.ran += 1;
+            st.tally.group.taken += @intFromBool(begun != null);
+        }
+        if (late) |l| for (&told, &l.rows) |*x, *r| dsv41.hold(x, r.told);
+        break :blk picks;
+    };
+    defer _ = mlx.mlx_array_free(picks);
+    if (begins) {
+        errdefer o.begun.clear();
+        if (reads) {
+            const own = twin;
+            twin = .{ .ctx = null };
+            var shapes: [late_rows.most]late_rows.Shape = undefined;
+            o.begun.late = try .open(gpa, dsv41.lateShapes(m.mdl, k, &shapes), dsv41.lateSourceOf(m.mdl, staying[0..k]), own);
+        }
+        if (o.begun.late) |l| if (early_work.eager_link) {
+            var first: [batch.max_states]u32 = undefined;
+            try pickedAll(next, first[0..k]);
+            l.settle(first[0..k]);
+        };
+        try batch.begin(m.mdl, gpa, staying[0..k], next, layers, &o.begun);
+        for (staying[0..k]) |st| st.tally.group.begun += 1;
+        if (early_work.host_waits) try dsv41.evalAll(&.{o.begun.x});
+    }
+    var got: [batch.max_states]u32 = undefined;
+    try pickedAll(picks, got[0..n]);
+    for (on[0..k], 0..) |i, j| {
+        o.slots[j] = slots[i];
+        o.pos[j] = states[i].n;
+        o.ids[j] = got[i];
+    }
+    // The GPU and both links wait for these rows.
+    if (o.begun.late) |l| l.settle(o.ids[0..k]);
+    const said = try late_rows.Late.said(&told);
+    if (!std.meta.eql(said, @splat(.there))) {
+        // As in `stepAgain`: the layers begun stand on wrong tokens.
+        o.begun.clear();
+        for (before[0..n], states[0..n]) |*b, st| b.back(st);
+        const again = try batch.stepPicks(m.mdl, gpa, states[0..n], ids[0..n], &.{ .mask = plain.mask, .sampler = plain.sampler });
+        defer _ = mlx.mlx_array_free(again);
+        try pickedAll(again, got[0..n]);
+        for (states[0..n]) |st| st.tally.again += 1;
+        std.log.warn("dsv41_tp: Engram rows for a plain step of {d} requests, rank 0: {s}, rank 1: {s}; the step ran again with reads the host waits for", .{ n, rowsWord(said[0]), rowsWord(said[1]) });
+    } else if (begins) {
+        o.n = k;
+        o.there = true;
+        // The host sends no step of a request that stopped, so the next group is another.
+        for (on[0..k], o.ids[0..k]) |i, id| if (std.mem.indexOfScalar(u32, fs[i].stop_ids.slice(), id) != null) {
+            o.took();
+            break;
+        };
+    }
+    for (outs, states[0..n], ids[0..n], got[0..n]) |*out, st, id, next_id| {
+        out.round = .{ .n = 1, .accepted = 0, .next_token = next_id, .rows = 1, .position = st.n };
+        out.round.tokens[0] = id;
+    }
+}
+
+fn pickedAll(picks: A, out: []u32) !void {
+    try dsv41.evalAll(&.{picks});
+    for (out, (mlx.mlx_array_data_int32(picks) orelse return error.NoData)[0..out.len]) |*o, id| o.* = @intCast(id);
 }
 
 /// Evaluate all winner IDs together, then settle each slot to its own prefix in host order.
@@ -1217,6 +1482,7 @@ const rows_test = @import("src/rows_test.zig");
 const gap_test = @import("src/gap_test.zig");
 const head4_test = @import("src/head4_test.zig");
 const ahead_test = @import("src/ahead_test.zig");
+const together_test = @import("src/together_test.zig");
 const inside_test = if (inside.known) @import("src/inside_test.zig") else struct {};
 
 fn noCollective(_: ?*anyopaque, _: abi.Array, _: *abi.Array) callconv(.c) Verdict {
@@ -1423,6 +1689,11 @@ test "dsv41_tp: one rank's refusal refuses the load on both, by name, before a w
     // Without the variable the plain step's part is on where the server asks for it.
     if (std.c.getenv("DSV41TP_START") == null) try testing.expectEqual(early_work.hooked, plainRounds(&out));
     out = .ok;
+    dist.all_gather = fakeGatherAt(check_words - 7, 1 << 24);
+    try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
+    try testing.expectEqual(Verdict.Code.unsupported, out.code);
+    try testing.expect(std.mem.indexOf(u8, out.why.slice(), "DSV41TP_TOGETHER") != null);
+    out = .ok;
     dist.all_gather = fakeGatherAt(check_words - 4, 1);
     try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
     try testing.expectEqual(Verdict.Code.unsupported, out.code);
@@ -1609,7 +1880,7 @@ const Driven = struct {
     }
     /// A text step. Like the plugin's own `forward`, it lets an early layer 0 go.
     pub fn forward(m: *plugin_file.Model, slot: u32, ids: []const u32, pos: usize, want: abi.Logits, progress: ?*u64) !A {
-        m.first.clear();
+        m.letGo();
         return run(m, slot, ids, pos, want, false, progress, .{});
     }
     /// A prompt step with `media` at its picture positions, the last row's logits.
@@ -1724,6 +1995,30 @@ test "dsv41_tp sampled: the same on the release kernels and a head that shares i
 test "dsv41_tp sampled: the same on a link that runs with the GPU and a host held until the begun layers have run, for a lone row" {
     try ahead_test.drawnHeld(Driven, fixture.v41EngramDsparkFiles);
     try ahead_test.drawnHeld(Driven, fixture.v41ReleaseWholeFiles);
+}
+
+test "dsv41_tp together: several users' plain steps of a pair say and leave what batched forwards do, greedy and drawn, with layers begun, a join, a leave, a stop and drafts beside them" {
+    try together_test.settled(Driven, fixture.v41EngramDsparkFiles, 3);
+}
+
+test "dsv41_tp together: the same for 2 to 32 users on a link that runs with the GPU, with late rows that do not come, and faults show" {
+    try together_test.lazy(Driven, fixture.v41EngramDsparkFiles, 3);
+    try together_test.lazy(Driven, fixture.v41DsparkFiles, 4);
+}
+
+test "dsv41_tp together: the same for 2 to 32 users on the release kernels" {
+    try together_test.lazy(Driven, fixture.v41ReleaseWholeFiles, 3);
+}
+
+test "dsv41_tp together: the server sends groups only with both settings on" {
+    if (!early_work.groups) return error.SkipZigTest;
+    defer early_work.set(false);
+    defer early_work.setTogether(false);
+    for ([_]bool{ false, true }) |on| for ([_]bool{ false, true }) |both| {
+        early_work.set(on);
+        early_work.setTogether(both);
+        try testing.expectEqual(if (on and both) @as(u32, 32) else 0, drafter_table.plain_group.?(undefined));
+    };
 }
 
 test "dsv41_tp start: the server gets sampled steps served only beside the early start" {

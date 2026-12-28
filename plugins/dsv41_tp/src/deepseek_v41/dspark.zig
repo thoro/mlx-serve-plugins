@@ -602,6 +602,11 @@ pub fn greedyHead(sc: *Scope, m: *const Model, logits: A, mask: A) !A {
 /// The draw of the host's sampler from a lone row, int32 `[1]`. It needs every logit, so the ranks' `logits` are the whole head's. Both ranks
 /// take rank 0's draw, for two GPUs need not sample one row alike.
 pub fn drawnHead(sc: *Scope, m: *const Model, logits: A, sampler: *const early_work.Sampler) !A {
+    return drawnRows(sc, m, logits, sampler, 1);
+}
+
+/// `drawnHead` of `n` requests' rows, whose sampler draws for all of them at once: int32 `[n]`.
+pub fn drawnRows(sc: *Scope, m: *const Model, logits: A, sampler: *const early_work.Sampler, n: usize) !A {
     if (comptime !early_work.samples) return error.NoSampler;
     const row = try dsv41.headJoin(sc, m, logits);
     var id: kit.abi.plugin.Array = .{};
@@ -610,10 +615,10 @@ pub fn drawnHead(sc: *Scope, m: *const Model, logits: A, sampler: *const early_w
         kit.log.err("dsv41_tp: the server's sampler refused a row: {s}\n", .{v.why.slice()});
         return error.NoDraw;
     }
-    const own = try sc.astype(try sc.reshape(try sc.keep(.{ .ctx = id.ctx }), &.{1}), .int32);
+    const own = try sc.astype(try sc.reshape(try sc.keep(.{ .ctx = id.ctx }), &.{@intCast(n)}), .int32);
     if (m.tp.size == 1) return own;
     const gather = dsv41.clusterHooks().tp_gather orelse return error.DsvTpNotJoined;
-    return sc.slice(try sc.keep(try gather(own)), 0, 0, 1);
+    return sc.slice(try sc.keep(try gather(own)), 0, 0, n);
 }
 
 /// `joinBest` of a lone row.

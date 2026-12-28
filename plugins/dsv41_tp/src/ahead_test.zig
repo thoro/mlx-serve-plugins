@@ -62,7 +62,8 @@ pub fn states(mdl: *dsv41.Dsv41Model) !void {
                 begun.clear();
                 var was: dsv41.Untouched = .of(&st, n);
                 try draft_test.layers(mdl, &st, before, id, 0, n);
-                was.back(&st, &begun);
+                was.back(&st, &begun.moved);
+                begun.layers = n;
                 try testing.expectEqual(n, begun.layers);
                 try testing.expectEqual(old, try draft_test.digest(mdl, &st));
             }
@@ -97,7 +98,7 @@ fn twice(mdl: *dsv41.Dsv41Model) !void {
         const n = @min(4, mdl.n_layers - 1);
         var was: dsv41.Untouched = .of(&st, n);
         try draft_test.layers(mdl, &st, at + 1, 2000, 0, n);
-        was.back(&st, &begun);
+        was.back(&st, &begun.moved);
         const last = for (st.layers, 0..) |*ls, li| {
             if (ls.comp != null) break li;
         } else unreachable;
@@ -411,8 +412,8 @@ pub fn drawnHeld(comptime P: type, comptime pack: anytype) !void {
 }
 
 /// A link whose other rank sends what this one does, on the stream and at the time the server's link runs.
-const Echo = struct {
-    fn call(comptime gathers: bool) *const fn (?*anyopaque, abi.Array, *abi.Array) callconv(.c) abi.Verdict {
+pub const Echo = struct {
+    pub fn call(comptime gathers: bool) *const fn (?*anyopaque, abi.Array, *abi.Array) callconv(.c) abi.Verdict {
         return &struct {
             fn f(_: ?*anyopaque, x: abi.Array, out: *abi.Array) callconv(.c) abi.Verdict {
                 const s = mlx.mlx_default_cpu_stream_new();

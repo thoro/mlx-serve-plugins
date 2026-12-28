@@ -11,6 +11,8 @@
 //! The GPU stands still while it waits for a row, on both ranks, so the wait has an end (`Late.most_ns`). A row that is not there by
 //! then, or could not be read, comes as zeros with a status word that both ranks see (`said`). The step it was for is then run again
 //! from the state before it, with reads the host waits for, as long as the drive takes.
+//!
+//! A step of several requests has one read for the rows of all their tokens.
 
 const std = @import("std");
 const mlx = @import("mlx_serve").mlx;
@@ -78,7 +80,7 @@ pub const Shape = struct {
         @memset(out, 0);
         const rec = z.wlen + z.scales();
         if (x.bytes.len < 4 or x.bytes[0] != 0) {
-            out[0] = @intFromEnum(Status.failed);
+            out[0] = @backingInt(Status.failed);
             return;
         }
         for (0..@min(z.nc, (x.bytes.len - 4) / rec)) |k| {
@@ -105,19 +107,32 @@ pub const Shape = struct {
 /// How a pick becomes its rows: `start` begins their read. It runs on the host's thread or on MLX's, whichever sees the pick first.
 pub const Source = struct {
     ctx: *anyopaque,
-    start: *const fn (s: *const Source, id: u32) anyerror!*engram.Prefetch,
-    /// The token's place, and the compressed tokens before it that its hashes read.
+    /// `ids`: a token of each request, in the order of `keep`.
+    start: *const fn (s: *const Source, ids: []const u32) anyerror!*engram.Prefetch,
+    /// The place of the read's rows: the token's own for one request, 0 for several.
     at: usize,
-    before: [engram.MAX_NGRAM]u32 = undefined,
-    len: usize = 0,
+    /// The requests, and the compressed tokens before each one's that its hashes read.
+    n: usize = 0,
+    before: [most_users][engram.MAX_NGRAM]u32 = undefined,
+    len: [most_users]usize = undefined,
     rank: u32 = 0,
 
-    /// Keeps the end of `hist`.
-    pub fn keep(s: *Source, hist: []const u32) void {
-        s.len = @min(hist.len, s.before.len);
-        @memcpy(s.before[0..s.len], hist[hist.len - s.len ..]);
+    /// One more request: keeps the end of its `tokens`.
+    pub fn keep(s: *Source, tokens: []const u32) void {
+        const to = &s.before[s.n];
+        const len = @min(tokens.len, to.len);
+        @memcpy(to[0..len], tokens[tokens.len - len ..]);
+        s.len[s.n] = len;
+        s.n += 1;
+    }
+
+    pub fn hist(s: *const Source, k: usize) []const u32 {
+        return s.before[k][0..s.len[k]];
     }
 };
+
+/// The most requests whose rows come as one read.
+pub const most_users = 32;
 
 pub const most = engram.MAX_LAYERS;
 
@@ -139,7 +154,7 @@ pub const Late = struct {
     taken: bool = false,
     unwanted: std.atomic.Value(bool) = .init(false),
     source: Source,
-    /// The token, being picked. MLX's threads look at it, so no other array may stand for this one, and only one of them at a
+    /// The token of each request (int32), being picked. MLX's threads look at it, so no other array may stand for this one, and only one of them at a
     /// time (`looking`): the first look at a finished array drops its event, without a lock.
     pick: A,
     looking: std.atomic.Value(bool) = .init(false),
@@ -212,17 +227,17 @@ pub const Late = struct {
         }
     }
 
-    /// Begins the read for the token `id`, unless someone has.
-    fn begin(l: *Late, id: u32) void {
+    /// Begins the read for the tokens `ids`, unless someone has.
+    fn begin(l: *Late, ids: []const u32) void {
         if (l.state.cmpxchgStrong(.waiting, .starting, .acq_rel, .acquire) != null) return;
         l.began = round_gaps.now();
-        l.pf = l.source.start(&l.source, id) catch null;
+        l.pf = l.source.start(&l.source, ids) catch null;
         l.state.store(if (l.pf != null) .given else .failed, .release);
     }
 
-    /// The host knows the token too. A read that cannot begin is told like one that fails: one rank alone must not end the step.
-    pub fn settle(l: *Late, id: u32) void {
-        l.begin(id);
+    /// The host knows the tokens too. A read that cannot begin is told like one that fails: one rank alone must not end the step.
+    pub fn settle(l: *Late, ids: []const u32) void {
+        l.begin(ids);
         _ = l.begun();
     }
 
@@ -272,7 +287,7 @@ pub const Late = struct {
             try mlx.check(mlx.mlx_array_eval(x));
             const n = mlx.mlx_array_size(x);
             const bytes = mlx.mlx_array_data_uint8(x) orelse return error.NoData;
-            for (&worst, [_]usize{ 0, n / 2 }) |*w, i| w.* = @enumFromInt(@max(@intFromEnum(w.*), bytes[i]));
+            for (&worst, [_]usize{ 0, n / 2 }) |*w, i| w.* = @fromBackingInt(@intCast(@max(@backingInt(w.*), bytes[i])));
         }
         return worst;
     }
@@ -287,15 +302,15 @@ pub const Late = struct {
             defer l.looking.store(false, .release);
             var there = false;
             if (mlx._mlx_array_is_available(&there, l.pick) == 0 and there) {
-                if (mlx.mlx_array_data_int32(l.pick)) |id| l.begin(@intCast(id[0]));
+                if (mlx.mlx_array_data_int32(l.pick)) |ids| l.begin(@ptrCast(ids[0..@max(l.source.n, 1)]));
             } else std.Thread.yield() catch {};
         }
         const z = l.rows[ek].shape;
         @memset(data, 0);
-        data[0] = @intFromEnum(Status.failed);
+        data[0] = @backingInt(Status.failed);
         if (l.begun() != .given or !l.plant(ek)) return;
         const x = l.rowsOf(if (planted == .exchanged) l.n - 1 - ek else ek) catch |e| {
-            if (e == error.TooLate) data[0] = @intFromEnum(Status.slow);
+            if (e == error.TooLate) data[0] = @backingInt(Status.slow);
             return;
         };
         z.fillPart(x, data[0..z.part()]);

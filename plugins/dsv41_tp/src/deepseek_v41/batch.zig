@@ -27,6 +27,8 @@ const expert_vote = @import("expert_vote.zig");
 const dspark = @import("dspark.zig");
 const dkern = @import("decode/decode.zig");
 const narrow = @import("narrow.zig");
+const early_work = @import("start.zig");
+const late_rows = @import("late_rows.zig");
 const wob = @import("decode/wo_b.zig");
 const gtwin = @import("decode/gemv_twin.zig");
 
@@ -407,7 +409,102 @@ pub fn step(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []co
         if (st.decoder_stale) return error.Dsv41DecodeOnStaleState;
         if (std.mem.indexOfScalar(*State, states[0..k], st) != null) return error.Dsv41BatchState;
     }
-    return run(m, gpa, states, ids, N, null);
+    return run(m, gpa, states, ids, N, null, null);
+}
+
+/// The first layers of a group's next plain step, submitted before the host knew its tokens: `dsv41.Begun` for a row a request.
+pub const Begun = struct {
+    x: A = none,
+    pre: A = none,
+    topks: [max_states]A = @splat(none),
+    cands: [max_states]A = @splat(none),
+    layers: usize = 0,
+    moved: [max_states][early_work.most_ahead]dsv41.Moved = @splat(@splat(.{})),
+    late: ?*late_rows.Late = null,
+
+    pub fn clear(b: *Begun) void {
+        for ([_]*A{ &b.x, &b.pre }) |x| dsv41.hold(x, none);
+        for (&b.topks, &b.cands) |*t, *c| {
+            dsv41.hold(t, none);
+            dsv41.hold(c, none);
+        }
+        for (&b.moved) |*of| for (of) |*v| v.clear();
+        if (b.late) |l| l.close();
+        b.late = null;
+        b.layers = 0;
+    }
+};
+
+/// A group's plain step that ends in its picks. It goes on behind the layers `begun` for the same rows. The model picks under
+/// `mask`, or the host's `sampler` does, which knows the mask itself.
+pub const Plain = struct {
+    begun: ?*const Begun = null,
+    mask: A,
+    sampler: ?*const early_work.Sampler = null,
+    /// The rows that go on, and their picks: `next` as the ids of the step behind, `twin` once more `[rows, 1]`, submitted with the
+    /// step, for another thread to look at.
+    on: []const u32 = &.{},
+    next: ?*A = null,
+    twin: ?*A = null,
+};
+
+/// `step` that ends in the picked ids (int32 `[N]`), submitted and not waited for. The caller frees them.
+pub fn stepPicks(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u32, plain: *const Plain) !A {
+    if (states.len < 2 or states.len > max_states or ids.len != states.len) return error.Dsv41BatchWidth;
+    for (states) |st| if (st.decoder_stale) return error.Dsv41DecodeOnStaleState;
+    // The model's own picks, not a round's draws.
+    m.batch.draws.begin();
+    return run(m, gpa, states, ids, states.len, plain.mask, plain);
+}
+
+/// Submits the first `layers` layers (`dsv41.aheadLayers`) of the plain step behind the states' last one, on the tokens `ids`
+/// (int32 `[N]`) that step picked: `dsv41.beginStep` for several requests. The states stay as they are.
+pub fn begin(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: A, layers: usize, out: *Begun) !void {
+    const N = states.len;
+    std.debug.assert(N >= 2 and N <= max_states and layers <= early_work.most_ahead);
+    m.ablation = try .rows(gpa, states);
+    defer m.ablation.close(gpa);
+    var at: [max_states]usize = undefined;
+    for (at[0..N], states) |*p, st| p.* = st.n;
+    var held: [4]A = @splat(none);
+    defer for (&held) |*x| dsv41.hold(x, none);
+    var sp = dsv41.spansOf(&held, 1, N, N, 0);
+    sp.ncols = if (m.hash) |*h| h.cols() else 0;
+    sp.late = out.late;
+    var b: Step = .{ .slots = N, .states = states, .at = at[0..N], .sp = &sp };
+    defer b.deinit();
+    var was: [max_states]dsv41.Untouched = undefined;
+    for (was[0..N], states) |*w, st| w.* = .of(st, layers);
+    defer for (was[0..N], states, out.moved[0..N]) |*w, st, *to| w.back(st, to);
+    {
+        var sc = Scope.init(gpa, m.s);
+        defer sc.deinit();
+        try dsv41.enterTokens(&sc, m, &sp, ids);
+    }
+    var ev: std.ArrayList(A) = .empty;
+    defer ev.deinit(gpa);
+    for (0..layers) |li| {
+        var sc = Scope.init(gpa, m.s);
+        defer sc.deinit();
+        try layer(&sc, m, &b, li, false);
+        // Layer 0 goes alone: the late rows cross behind its sums.
+        if (li != 0 and li + 1 != layers) continue;
+        ev.clearRetainingCapacity();
+        try ev.appendSlice(gpa, &.{ sp.xs[0], sp.pres[0] });
+        for (states, b.topks[0..N], b.cands[0..N]) |st, t, c| {
+            for ([_]A{ t, c }) |x| if (x.ctx != null) try ev.append(gpa, x);
+            for (st.layers[@min(li, 1) .. li + 1]) |*ls| try dsv41.appendLayerState(gpa, &ev, ls);
+        }
+        try dsv41.asyncEvalAll(ev.items);
+        if (li == 0 and layers > 1) if (out.late) |l| try l.send(0, dsv41.clusterHooks().tp_gather orelse return error.DsvTpNotJoined);
+    }
+    dsv41.hold(&out.x, sp.xs[0]);
+    dsv41.hold(&out.pre, sp.pres[0]);
+    for (out.topks[0..N], out.cands[0..N], b.topks[0..N], b.cands[0..N]) |*t, *c, bt, bc| {
+        dsv41.hold(t, bt);
+        dsv41.hold(c, bc);
+    }
+    out.layers = layers;
 }
 
 pub const Block = struct { st: *State, ids: []const u32, law: sampled.Law = .{} };
@@ -440,7 +537,7 @@ pub fn verify(m: *Model, gpa: std.mem.Allocator, blocks: []const Block, results:
     }
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
-    const all = try sc.keep(try run(m, gpa, states[0..n], ids[0..n], blocks.len, greedy_mask));
+    const all = try sc.keep(try run(m, gpa, states[0..n], ids[0..n], blocks.len, greedy_mask, null));
     var lo: usize = 0;
     for (blocks, results) |block, *out| {
         const hi = lo + block.ids.len;
@@ -450,7 +547,7 @@ pub fn verify(m: *Model, gpa: std.mem.Allocator, blocks: []const Block, results:
     for (results) |*out| out.* = sc.out(out.*);
 }
 
-fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u32, slots: usize, greedy_mask: ?A) !A {
+fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u32, slots: usize, greedy_mask: ?A, plain: ?*const Plain) !A {
     const N = states.len;
     m.ablation = try .rows(gpa, states);
     defer m.ablation.close(gpa);
@@ -458,19 +555,25 @@ fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u
     const targets: usize = if (m.dspark) |d| d.targets.len else 0;
     for (at[0..N], states, 0..) |*p, st, k| p.* = if (k > 0 and st == states[k - 1]) at[k - 1] + 1 else st.n;
 
+    const begun = if (plain) |p| p.begun else null;
+    const late = if (begun) |g| g.late else null;
+    if (late) |l| {
+        l.taken = true;
+        for (states, ids) |st, id| try st.hist.append(st.gpa, m.compressedId(id, false));
+    }
     // Every request's n-grams off its own history, read and exchanged as one grid.
     const cols: usize = if (m.hash) |*h| h.cols() else 0;
-    const eng_ids = try gpa.alloc(u32, N * m.engrams.len * cols);
+    const eng_ids = try gpa.alloc(u32, if (late != null) 0 else N * m.engrams.len * cols);
     defer gpa.free(eng_ids);
-    for (states, 0..) |st, k| {
+    if (late == null) for (states, 0..) |st, k| {
         const mine = try dsv41.engramIds(m, gpa, st, ids[k..][0..1], false);
         defer gpa.free(mine);
         @memcpy(eng_ids[k * mine.len ..][0..mine.len], mine);
-    }
+    };
     round_gaps.mark(.hashed);
     var tables: [engram.MAX_LAYERS]*const engram.Table = undefined;
     for (m.engrams, tables[0..m.engrams.len]) |*e, *t| t.* = &e.table;
-    const prefetch: ?*engram.Prefetch = if (m.engrams.len > 0) try .start(gpa, tables[0..m.engrams.len], &.{.{ .at = 0, .len = N, .ids = eng_ids }}, cols, N) else null;
+    const prefetch: ?*engram.Prefetch = if (m.engrams.len > 0 and late == null) try .start(gpa, tables[0..m.engrams.len], &.{.{ .at = 0, .len = N, .ids = eng_ids }}, cols, N) else null;
     defer if (prefetch) |pf| pf.finish();
     round_gaps.mark(.reading);
     var flight: dsv41.EngramFlight = .{ .layers = m.engrams };
@@ -482,9 +585,18 @@ fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u
     sp.ncols = cols;
     sp.prefetch = prefetch;
     sp.flight = &flight;
+    sp.late = late;
     var b: Step = .{ .slots = slots, .states = states, .at = at[0..N], .sp = &sp, .targets = targets };
     defer b.deinit();
-    {
+    if (begun) |g| {
+        dsv41.hold(&sp.xs[0], g.x);
+        dsv41.hold(&sp.pres[0], g.pre);
+        for (b.topks[0..N], b.cands[0..N], g.topks[0..N], g.cands[0..N]) |*t, *c, gt, gc| {
+            dsv41.hold(t, gt);
+            dsv41.hold(c, gc);
+        }
+        for (states, g.moved[0..N]) |st, *of| for (1..g.layers) |li| of[li].write(&st.layers[li]);
+    } else {
         var sc = Scope.init(gpa, m.s);
         defer sc.deinit();
         try dsv41.enterTokens(&sc, m, &sp, try sc.ints(@ptrCast(ids), &.{ci(N)}));
@@ -494,9 +606,13 @@ fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u
     defer ev.deinit(gpa);
     // Up to eight rows leave the GPU's hand-overs further apart, as a row alone does. Both ranks run the same rows.
     const few = N <= few_rows;
+    const first: usize = if (begun) |g| g.layers else 0;
+    // The begun layers had the first table's rows.
+    if (late != null) flight.sent[0] = true;
+    if (first > 0) try sp.sendEngram(first - 1);
     // The first layer whose states no evaluation has been asked for.
-    var behind: usize = 0;
-    for (0..m.n_layers) |li| {
+    var behind = first;
+    for (first..m.n_layers) |li| {
         // The prefetch reader is already running. Layer zero can use its own
         // inputs before the packet for layer one becomes available.
         const overlap = li == 0 and prefetch != null and m.engrams[0].layer == 1 and mlx.streamIsGpu(m.s);
@@ -505,7 +621,7 @@ fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u
         defer sc.deinit();
         try layer(&sc, m, &b, li, overlap);
         // As one request's step: the layers go to the GPU as they are built. The step's end takes what is left.
-        if (!dsv41.handsOver(m, few, li)) continue;
+        if (!dsv41.handsOver(m, few, li - first)) continue;
         ev.clearRetainingCapacity();
         try ev.appendSlice(gpa, &.{ sp.xs[0], sp.pres[0] });
         for (states, b.topks[0..N], b.cands[0..N], 0..) |st, t, c, k| {
@@ -518,7 +634,8 @@ fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u
 
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
-    const result = if (greedy_mask) |mask| if (m.batch.draws.sampled)
+    const sampler = if (plain) |p| p.sampler else null;
+    const result = if (sampler) |x| try dspark.drawnRows(&sc, m, try headRows(&sc, m, &b), x, N) else if (greedy_mask) |mask| if (m.batch.draws.sampled)
         try m.batch.draws.pick(&sc, m, try headRows(&sc, m, &b), mask)
     else
         try int8Winners(&sc, m, &b, mask) orelse try dspark.greedyHead(&sc, m, try headRows(&sc, m, &b), mask) else try dsv41.headJoin(&sc, m, try headRows(&sc, m, &b));
@@ -526,6 +643,12 @@ fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u
     // Kept unevaluated, a plain step's main rows would hold every copy of the stream they average.
     ev.clearRetainingCapacity();
     try ev.append(gpa, result);
+    if (plain) |p| if (p.on.len > 0) {
+        const next = if (p.on.len == N) result else try sc.take(result, try sc.ints(@ptrCast(p.on), &.{ci(p.on.len)}), 0);
+        if (p.next) |to| dsv41.hold(to, next);
+        if (p.twin) |to| dsv41.hold(to, try sc.reshape(next, &.{ ci(p.on.len), 1 }));
+        for ([_]?*A{ p.next, p.twin }) |to| if (to) |x| try ev.append(gpa, x.*);
+    };
     if (targets > 0 and states[0].verify == null) try ev.append(gpa, main);
     for (states, 0..) |st, k| if (k + 1 == N or states[k + 1] != st) for (st.layers[behind..m.n_layers]) |*ls| try dsv41.appendLayerState(gpa, &ev, ls);
     try dsv41.asyncEvalAll(ev.items);

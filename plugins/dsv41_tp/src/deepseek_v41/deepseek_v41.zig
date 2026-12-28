@@ -618,7 +618,7 @@ pub const Dsv41Model = struct {
 
     /// A token's Engram id. A picture's positions take no part in an n-gram. In a step without `pictures` the image
     /// token is text.
-    fn compressedId(self: *const Dsv41Model, t: u32, pictures: bool) u32 {
+    pub fn compressedId(self: *const Dsv41Model, t: u32, pictures: bool) u32 {
         if (pictures and self.cfg.dsv41_vision and t == self.cfg.image_token_id) return engram.Hash.DEAD;
         return if (t < self.token_map.len) self.token_map[t] else 0;
     }
@@ -6094,7 +6094,7 @@ pub const Moved = struct {
         hold(&v.pend_gate, ls.pend_gate);
     }
 
-    fn write(v: *const Moved, ls: *LState) void {
+    pub fn write(v: *const Moved, ls: *LState) void {
         if (ls.comp) |*r| r.used = v.comp;
         if (ls.idx_k) |*r| r.used = v.idx_k;
         hold(&ls.pend_kv, v.pend_kv);
@@ -6118,14 +6118,13 @@ pub const Untouched = struct {
         return u;
     }
 
-    /// Puts what the layers moved into `out` and `st` back to what it was.
-    pub fn back(u: *Untouched, st: *State, out: *Begun) void {
+    /// Puts what the layers moved into `moved` and `st` back to what it was.
+    pub fn back(u: *Untouched, st: *State, moved: *[early_work.most_ahead]Moved) void {
         for (1..u.layers) |li| {
-            out.moved[li].read(&st.layers[li]);
+            moved[li].read(&st.layers[li]);
             u.was[li].write(&st.layers[li]);
             u.was[li].clear();
         }
-        out.layers = u.layers;
     }
 };
 
@@ -6194,7 +6193,7 @@ pub const Begun = struct {
 pub fn aheadLayers(m: *const Dsv41Model) usize {
     var n: usize = @min(m.ahead, m.n_layers -| 1, early_work.most_ahead);
     var shapes: [engram.MAX_LAYERS]late_rows.Shape = undefined;
-    const late = lateShapes(m, &shapes).len > 0;
+    const late = lateShapes(m, 1, &shapes).len > 0;
     for (m.engrams, 0..) |*e, ek| if (e.layer < n and (ek != 0 or !late)) {
         n = e.layer;
     };
@@ -6260,7 +6259,8 @@ pub fn beginStep(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, id: A, laye
         // Behind layer 0's sums.
         if (out.late) |l| try l.send(0, clusterHooks().tp_gather orelse return error.DsvTpNotJoined);
         var was: Untouched = .of(st, layers);
-        defer was.back(st, out);
+        defer was.back(st, &out.moved);
+        out.layers = layers;
         try runLayers(m, gpa, st, &sp, &held, 1, layers);
         var ev: std.ArrayList(A) = .empty;
         defer ev.deinit(gpa);
@@ -6271,9 +6271,9 @@ pub fn beginStep(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, id: A, laye
     for ([_]*A{ &out.x, &out.pre, &out.topk, &out.cand }, held) |to, x| hold(to, x);
 }
 
-/// The tables' shapes in `out`, for rows that come late; none unless every table's can.
-pub fn lateShapes(m: *const Dsv41Model, out: *[engram.MAX_LAYERS]late_rows.Shape) []const late_rows.Shape {
-    const nc = if (m.hash) |*hs| hs.cols() else return out[0..0];
+/// The tables' shapes in `out`, for the rows of `users` tokens that come late; none unless every table's can.
+pub fn lateShapes(m: *const Dsv41Model, users: usize, out: *[engram.MAX_LAYERS]late_rows.Shape) []const late_rows.Shape {
+    const nc = users * if (m.hash) |*hs| hs.cols() else return out[0..0];
     for (m.engrams, 0..) |*e, ek| out[ek] = late_rows.Shape.of(&e.table, nc) orelse return out[0..0];
     return out[0..m.engrams.len];
 }
@@ -6285,21 +6285,50 @@ pub fn lateSource(m: *Dsv41Model, st: *const State) late_rows.Source {
     return s;
 }
 
-/// Reads nothing of a state: MLX's thread may run it while the host builds.
-fn startRow(s: *const late_rows.Source, id: u32) !*engram.Prefetch {
-    const m: *Dsv41Model = @ptrCast(@alignCast(s.ctx));
+/// The table rows of the token after each state's last one, for a step of all of them: one grid, as `batch.run` reads it.
+pub fn lateSourceOf(m: *Dsv41Model, states: []const *const State) late_rows.Source {
+    var s: late_rows.Source = .{ .ctx = m, .start = &startRows, .at = 0, .rank = m.tp.rank };
+    for (states) |st| s.keep(st.hist.items);
+    return s;
+}
+
+const most_rows = engram.MAX_LAYERS * engram.MAX_COLS;
+
+/// Request `k`'s table rows for the token `id`. Reads nothing of a state: MLX's thread may run it while the host builds.
+fn rowsOf(m: *const Dsv41Model, s: *const late_rows.Source, k: usize, id: u32, own: []u32) void {
     const hs = &m.hash.?;
-    var ids: [engram.MAX_LAYERS * engram.MAX_COLS]u32 = undefined;
-    const own = ids[0 .. m.engrams.len * hs.cols()];
-    hs.rows(s.before[0..s.len], &.{m.compressedId(id, false)}, own);
+    const hist = s.hist(k);
+    hs.rows(hist, &.{m.compressedId(id, false)}, own);
     if (late_rows.planted == .old) {
-        var old: [ids.len]u32 = undefined;
-        hs.rows(s.before[0 .. s.len - 1], &.{s.before[s.len - 1]}, old[0..own.len]);
+        var old: [most_rows]u32 = undefined;
+        hs.rows(hist[0 .. hist.len - 1], &.{hist[hist.len - 1]}, old[0..own.len]);
         @memcpy(own[hs.cols()..], old[hs.cols()..own.len]);
     }
+}
+
+fn tablesOf(m: *const Dsv41Model, out: *[engram.MAX_LAYERS]*const engram.Table) []const *const engram.Table {
+    for (m.engrams, out[0..m.engrams.len]) |*e, *x| x.* = &e.table;
+    return out[0..m.engrams.len];
+}
+
+fn startRow(s: *const late_rows.Source, ids: []const u32) !*engram.Prefetch {
+    const m: *Dsv41Model = @ptrCast(@alignCast(s.ctx));
+    const cols = m.hash.?.cols();
+    var rows: [most_rows]u32 = undefined;
+    const own = rows[0 .. m.engrams.len * cols];
+    rowsOf(m, s, 0, ids[0], own);
     var tables: [engram.MAX_LAYERS]*const engram.Table = undefined;
-    for (m.engrams, tables[0..m.engrams.len]) |*e, *x| x.* = &e.table;
-    return .start(std.heap.c_allocator, tables[0..m.engrams.len], &.{engramSpec(m, s.at, 1, own, m.span, null, null)}, hs.cols(), m.span);
+    return .start(std.heap.c_allocator, tablesOf(m, &tables), &.{engramSpec(m, s.at, 1, own, m.span, null, null)}, cols, m.span);
+}
+
+fn startRows(s: *const late_rows.Source, ids: []const u32) !*engram.Prefetch {
+    const m: *Dsv41Model = @ptrCast(@alignCast(s.ctx));
+    const cols = m.hash.?.cols();
+    const each = m.engrams.len * cols;
+    var rows: [late_rows.most_users * most_rows]u32 = undefined;
+    for (ids, 0..) |id, k| rowsOf(m, s, k, id, rows[k * each ..][0..each]);
+    var tables: [engram.MAX_LAYERS]*const engram.Table = undefined;
+    return .start(std.heap.c_allocator, tablesOf(m, &tables), &.{.{ .at = 0, .len = ids.len, .ids = rows[0 .. ids.len * each] }}, cols, ids.len);
 }
 
 /// What a lone request's plain step does past `extendLast`: it goes on behind the layers submitted early, and picks its
