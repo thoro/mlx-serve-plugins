@@ -1815,6 +1815,14 @@ test "dsv41_tp lone row: wo_a in tiles gives the words of the launch that more r
     try lone_test.tiles(Driven, fixture.v41ReleaseFiles);
 }
 
+test "dsv41_tp lone row: wo_a that asks for the splits first gives the words of the tiles, with equal scores, empty splits and sums that are no number too" {
+    try lone_test.asks(Driven, fixture.v41ReleaseListTrunkFiles);
+}
+
+test "dsv41_tp lone row: a text that the load cannot compile leaves the one before it in place" {
+    try lone_test.unmade(Driven, fixture.v41ReleaseListTrunkFiles);
+}
+
 test "dsv41_tp lone row: down with shared activations gives the words of the launch that more rows take" {
     try lone_test.twins(Driven, fixture.v41ReleaseFiles);
 }

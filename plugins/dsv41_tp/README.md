@@ -198,6 +198,15 @@ Prompts of 256K and 512K tokens were last measured for [`pair-20261227`](https:/
   of the head, neither uses one. One line in both logs says so, with the rank and the reason: `one user's token: rank 1 has no room for the head's second
   copy in 4 bits, so neither Mac uses one: every token comes from the whole head`. The words are the same either way.
 
+One user without drafts also gets each token sooner, in the same words. Two M5 Ultra with 80 GPU cores each, 28 December, greedy, µs a token saved by each part:
+
+| Part | Behind a short prompt | Behind 1,850 tokens |
+|---|---|---|
+| The attention's last product asks for the attention's sums before its first weights, where it waited for the weights first | 61 | 73 |
+
+Measured in a trial build, not in this version; all 224 replies had the same words. The load compiles these kernels, so no reply waits for one. If one
+cannot be compiled the kernel of 0.6.9 stays in its place, and the log says so once. Steps of several rows, drafts and prompts run as before.
+
 ## Changes from 0.6.8 to 0.6.9
 
 One user without drafts gets each token sooner once more, in the same words: 56 µs a token (95 % range 43 to 68; two M5 Ultra with 80 GPU cores each,

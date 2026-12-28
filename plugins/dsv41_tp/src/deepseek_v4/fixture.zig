@@ -361,8 +361,9 @@ pub const v41_release_config =
     \\  "hc_sinkhorn_iters": 20, "hc_eps": 1e-6}}
 ;
 
-/// How many experts a release-format pack has, how wide they are, and its vocabulary.
-const Experts = struct { n: u32 = 4, wide: u32 = 2048, vocab: u32 = v41_vocab };
+/// How many experts a release-format pack has, how wide they are, and its vocabulary. `lora`: wo_a's outputs a group. `lists`: the release's window of
+/// 128 rows and lists of 512 picks.
+const Experts = struct { n: u32 = 4, wide: u32 = 2048, vocab: u32 = v41_vocab, lora: u32 = 256, lists: bool = false };
 /// The router takes eight experts a threadgroup, and half of 2,304 is the release's half of an expert, whose down launch takes eight
 /// columns a threadgroup: what a lone row's router and `down` need.
 const release_experts: Experts = .{ .n = 8, .wide = 2304 };
@@ -370,15 +371,23 @@ const release_experts: Experts = .{ .n = 8, .wide = 2304 };
 const release_head: Experts = .{ .n = 8, .wide = 2304, .vocab = 2048 };
 
 fn releaseConfig(comptime x: Experts) []const u8 {
-    @setEvalBranchQuota(20_000);
-    const v = "\"vocab_size\": 320";
-    const a = "\"moe_intermediate_size\": 2048";
-    const b = "\"n_routed_experts\": 4";
-    const o = std.mem.indexOf(u8, v41_release_config, v).?;
-    const i = std.mem.indexOf(u8, v41_release_config, a).?;
-    const j = std.mem.indexOf(u8, v41_release_config, b).?;
-    return v41_release_config[0..o] ++ std.fmt.comptimePrint("\"vocab_size\": {d}", .{x.vocab}) ++ v41_release_config[o + v.len .. i] ++ std.fmt.comptimePrint("\"moe_intermediate_size\": {d}", .{x.wide}) ++ v41_release_config[i + a.len .. j] ++
-        std.fmt.comptimePrint("\"n_routed_experts\": {d}", .{x.n}) ++ v41_release_config[j + b.len ..];
+    comptime {
+        @setEvalBranchQuota(200_000);
+        var t: []const u8 = v41_release_config;
+        t = swapped(t, "\"vocab_size\": 320", std.fmt.comptimePrint("\"vocab_size\": {d}", .{x.vocab}));
+        t = swapped(t, "\"moe_intermediate_size\": 2048", std.fmt.comptimePrint("\"moe_intermediate_size\": {d}", .{x.wide}));
+        t = swapped(t, "\"n_routed_experts\": 4", std.fmt.comptimePrint("\"n_routed_experts\": {d}", .{x.n}));
+        t = swapped(t, "\"o_lora_rank\": 256", std.fmt.comptimePrint("\"o_lora_rank\": {d}", .{x.lora}));
+        if (x.lists) for ([_][2][]const u8{ .{ "\"sliding_window\": 8", "\"sliding_window\": 128" }, .{ "\"index_topk\": 4", "\"index_topk\": 512" }, .{ "\"candidate_topk_blocks\": 2", "\"candidate_topk_blocks\": 64" } }) |c| {
+            t = swapped(t, c[0], c[1]);
+        };
+        return t;
+    }
+}
+
+fn swapped(comptime t: []const u8, comptime a: []const u8, comptime b: []const u8) []const u8 {
+    const i = std.mem.indexOf(u8, t, a).?;
+    return t[0..i] ++ b ++ t[i + a.len ..];
 }
 
 fn v41ReleaseLayer(p: *Pack, pfx: []const u8, ratio: u8, kv: bool, ix: bool, x: Experts) !void {
@@ -387,7 +396,7 @@ fn v41ReleaseLayer(p: *Pack, pfx: []const u8, ratio: u8, kv: bool, ix: bool, x: 
     const ql = 1280;
     const h = 32;
     const og = 4;
-    const ol = 256;
+    const ol = x.lora;
     const inter = x.wide;
     const e = x.n;
     var buf: [160]u8 = undefined;
@@ -450,6 +459,19 @@ pub fn v41ReleaseWholeFiles(a: std.mem.Allocator, seed: u64) ![]const File {
 /// `v41ReleaseWholeFiles` with 2,048 tokens, whose scores are drawn: a rank's half of such a head is held in 4 bits too.
 pub fn v41ReleaseHeadFiles(a: std.mem.Allocator, seed: u64) ![]const File {
     return releaseEngramFiles(a, seed, true, release_head);
+}
+
+/// The release's wo_a, window and lists: what a lone row's wo_a in tiles and a list's empty splits need.
+const release_lists: Experts = .{ .n = release_experts.n, .wide = release_experts.wide, .lora = 1024, .lists = true };
+
+/// `v41ReleaseWholeFiles` with `release_lists`.
+pub fn v41ReleaseListFiles(a: std.mem.Allocator, seed: u64) ![]const File {
+    return releaseEngramFiles(a, seed, true, release_lists);
+}
+
+/// `v41ReleaseFiles` with `release_lists`.
+pub fn v41ReleaseListTrunkFiles(a: std.mem.Allocator, seed: u64) ![]const File {
+    return v41ReleasePack(a, seed, comptime releaseConfig(release_lists), 0, false, false, false, release_lists);
 }
 
 fn releaseEngramFiles(a: std.mem.Allocator, seed: u64, dense: bool, comptime x: Experts) ![]const File {

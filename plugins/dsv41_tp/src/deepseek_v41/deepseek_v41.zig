@@ -656,8 +656,11 @@ pub const Dec = struct {
     /// `dkern.attn.FRESH_SOURCE`.
     attn_fresh: mlx.mlx_fast_metal_kernel,
     wo_a: dkern.wo_a.Kernel,
-    /// For a row alone (`dkern.wo_a.TILES_SOURCE`).
+    /// For a row alone (`dkern.wo_a.TILES_SOURCE`), where the load could not make `wo_a_first`.
     wo_a_tiles: dkern.wo_a.Kernel,
+    /// For a row alone (`dkern.wo_a.FIRST_SOURCE`).
+    wo_a_first: dkern.wo_a.Kernel,
+    made: Made = .{},
     moe_fp4: dkern.moe_fp4.Kernels,
     /// `FFN_PRE_SOURCE`.
     ffn_pre: mlx.mlx_fast_metal_kernel,
@@ -683,6 +686,7 @@ pub const Dec = struct {
             .attn_fresh = try dkern.attn.buildFresh(),
             .wo_a = try dkern.wo_a.build(),
             .wo_a_tiles = try dkern.wo_a.buildTiles(),
+            .wo_a_first = try dkern.wo_a.buildFirst(),
             .moe_fp4 = try dkern.moe_fp4.build(cfg.dsv4_swiglu_limit),
             .ffn_pre = try buildKernel("dsv41tp_dec_ffn_pre", &FFN_PRE_INS, &FFN_PRE_OUTS, FFN_PRE_SOURCE, ""),
             .ends = try .build(),
@@ -702,6 +706,7 @@ pub const Dec = struct {
         d.moe_fp4.deinit();
         d.wo_a.deinit();
         d.wo_a_tiles.deinit();
+        d.wo_a_first.deinit();
         d.ends.deinit();
         d.head4.deinit();
         for ([_]mlx.mlx_fast_metal_kernel{ d.wq_b, d.ring, d.attn, d.attn_fresh, d.ffn_pre, d.ffn_pre_lone, d.ffn_pre_wait, d.wo_b_ring, d.route_one_barrier }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
@@ -1804,6 +1809,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     // The gemv twin's launches for the indexer's linears and each Engram layer's plain wkv compiled now, not in a
     // request's first step.
     try warmTwin(m);
+    try warmLone(m);
     m.batch = try batch.Kernels.init(gpa, m);
     holdFirstTable(m);
     log.info("deepseek_v41: {d} layers, engram {d} layers, tensor rank {d} of {d}\n", .{ n_layers, m.engrams.len, opts.tp.rank, opts.tp.size });
@@ -1817,6 +1823,47 @@ fn warmTwin(m: *Dsv41Model) !void {
         if (iw.wk) |*wk| if (wk.s.ctx == null) try gtwin.warm(m.s, wk.w);
     };
     for (m.engrams) |*e| if (e.wkv.s.ctx == null) try gtwin.warm(m.s, e.wkv.w);
+}
+
+/// Which of a lone row's own texts the load made, for every count of splits a step can have (`warmLone`). A step runs no other of them, so none is
+/// compiled in a reply.
+pub const Made = struct {
+    /// `Dec.wo_a_first`.
+    first: bool = false,
+};
+
+/// Compiles a lone row's texts for each count of splits, each by itself over zeros. One that cannot be made leaves the text that it replaces in its
+/// place, and one line of the log says so. Nothing where the pack's shapes have no such launch.
+pub fn warmLone(m: *Dsv41Model) !void {
+    m.dec.made = .{};
+    if (!mlx.streamIsGpu(m.s)) return;
+    const start = crt.monotonicMs();
+    const li = for (m.layers[0..m.n_layers], 0..) |*ly, i| {
+        if (ly.ratio > 0) break i;
+    } else 0;
+    const first = try warmWoA(m, li, m.dec.wo_a_first) orelse return;
+    m.dec.made.first = first;
+    if (!first) {
+        log.warn("[dsv41] one row's wo_a: the text that asks for the splits first cannot be made here, the one before it stays\n", .{});
+        _ = try warmWoA(m, li, m.dec.wo_a_tiles);
+    }
+    log.info("[dsv41] one row's attention: its texts made in {d} ms, splits asked for first: {s}\n", .{ crt.monotonicMs() - start, onOff(m.dec.made.first) });
+}
+
+fn onOff(x: bool) []const u8 {
+    return if (x) "on" else "off";
+}
+
+/// Whether `kern` can be made for every count of splits; null where it does not serve the layer.
+fn warmWoA(m: *Dsv41Model, li: usize, kern: dkern.wo_a.Kernel) !?bool {
+    for (1..dkern.attn.MAX_SPLITS + 1) |splits| {
+        var sc = Scope.init(m.gpa, m.s);
+        defer sc.deinit();
+        sc.lone = true;
+        const y = try dkern.wo_a.blank(&sc, m, &m.layers[li], kern, ropeFor(m, li).inv, splits) orelse return null;
+        evalAll(&.{y}) catch return false;
+    }
+    return true;
 }
 
 /// Every array the model reads, evaluated one layer at a time. A compiled region captures its layer's weights,
@@ -5302,6 +5349,12 @@ pub const lone_start = struct {
     pub var off = false;
     /// The window rows that one launch wrote, and the streams that came out of the embedding in their copies.
     pub var ran: [2]usize = @splat(0);
+};
+
+/// For tests: what a lone row's attention ran.
+pub const lone_lists = struct {
+    /// wo_a's launches that asked for the splits first.
+    pub var firsts: usize = 0;
 };
 
 /// The stream mixes of a lone row's layer, put beside the attention launch, which keeps 8 or 16 threadgroups busy and reads under 1 MB.

@@ -87,6 +87,18 @@ pub fn buildTiles() !Kernel {
     return .{ .handle = try dsv41.buildKernel("dsv41tp_dec_wo_a_tiles", &INS, &OUTS, TILES_SOURCE, HEADER), .positions = .consecutive, .tiled = true };
 }
 
+/// `TILES_SOURCE` with the splits' rows and scores asked for in front of the first weights, not behind them, and merged by all 256 threads.
+/// The operations and their order are `TILES_SOURCE`'s, so are the words. A split whose sum is no number makes its head none in either.
+pub const FIRST_SOURCE = dsv41.patched(
+    dsv41.replaced(TILES_SOURCE, "  for (int it = tid; it < R * D4; it += NTHR) {\n", "  threadgroup_barrier(metal::mem_flags::mem_threadgroup);\n\n  // Past three rows", kernelSource("plugins/deepseek_v41/kernels/dec_wo_a_first_merge.metal")),
+    "  const device uint4* w4 = (const device uint4*)w",
+    kernelSource("plugins/deepseek_v41/kernels/dec_wo_a_first_ask.metal") ++ "  const device uint4* w4 = (const device uint4*)w",
+);
+
+pub fn buildFirst() !Kernel {
+    return .{ .handle = try dsv41.buildKernel("dsv41tp_dec_wo_a_first", &INS, &OUTS, FIRST_SOURCE, HEADER), .positions = .consecutive, .tiled = true };
+}
+
 /// The head's width: 32 lanes of 16 channels.
 const HD = 512;
 /// The most words an arrival counter has: a word per tile of every group.
@@ -221,12 +233,28 @@ pub fn launch(sc: *Scope, kern: Kernel, rd: usize, odt: mlx.mlx_dtype, ins: [8]A
 /// Null (the caller's chain runs) off the GPU, where wo_a is not the release's 8-bit mxfp8 of group 32, or past the rows,
 /// splits or head width `plan` declines.
 pub fn apply(sc: *Scope, m: *const dsv41.Dsv41Model, ly: *const dsv41.Layer, kern: Kernel, inv: A, meta: A, pacc: A, pm: A, pl: A) !?A {
-    const wo = &ly.wo_a;
-    if (wo.s.ctx == null or wo.qp.mode != .mxfp8 or wo.qp.bits != 8 or wo.qp.group_size != 32) return null;
-    const ins: [8]A = .{ pacc, pm, pl, ly.sink, meta, inv, wo.w, wo.s };
+    const ins = inputs(ly, inv, meta, pacc, pm, pl) orelse return null;
+    if (sc.lone and m.dec.made.first) if (try launch(sc, m.dec.wo_a_first, m.cfg.dsv4_rope_head_dim, m.act, ins, lone)) |y| {
+        dsv41.lone_lists.firsts += 1;
+        return y;
+    };
     if (sc.lone) if (try launch(sc, m.dec.wo_a_tiles, m.cfg.dsv4_rope_head_dim, m.act, ins, lone)) |y| return y;
     if (try launch(sc, kern, m.cfg.dsv4_rope_head_dim, m.act, ins, lone)) |y| return y;
     return launch(sc, kern, m.cfg.dsv4_rope_head_dim, m.act, ins, .{});
+}
+
+fn inputs(ly: *const dsv41.Layer, inv: A, meta: A, pacc: A, pm: A, pl: A) ?[8]A {
+    const wo = &ly.wo_a;
+    if (wo.s.ctx == null or wo.qp.mode != .mxfp8 or wo.qp.bits != 8 or wo.qp.group_size != 32) return null;
+    return .{ pacc, pm, pl, ly.sink, meta, inv, wo.w, wo.s };
+}
+
+/// A lone row's launch of `kern`, one of the texts in tiles, over `splits` empty splits. Null where a step's is not served.
+pub fn blank(sc: *Scope, m: *const dsv41.Dsv41Model, ly: *const dsv41.Layer, kern: Kernel, inv: A, splits: usize) !?A {
+    const S = ci(splits);
+    const H = ci(mlx.mlx_array_size(ly.sink));
+    const ins = inputs(ly, inv, try sc.ints(&@as([6]i32, @splat(0)), &.{6}), try sc.zeros(&.{ 1, H, S, HD }, .float32), try sc.zeros(&.{ 1, H, S }, .float32), try sc.zeros(&.{ 1, H, S }, .float32)) orelse return null;
+    return launch(sc, kern, m.cfg.dsv4_rope_head_dim, m.act, ins, lone);
 }
 
 test "wo_a: the tiles hold every output of a head once, and their launch is the one that was timed" {

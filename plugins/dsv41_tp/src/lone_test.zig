@@ -299,6 +299,125 @@ pub fn tiles(comptime P: type, comptime pack: anytype) !void {
     }
 }
 
+/// wo_a that asks for the splits first, against the tiles that ask for them last: one to eight splits, scores apart, all alike with the sink's among
+/// them, splits without a key, and one whose sum is no number. A split's row taken for another's and a split left out must show.
+pub fn asks(comptime P: type, comptime pack: anytype) !void {
+    var b: Bench(P) = undefined;
+    try b.open(pack);
+    defer b.close();
+    const wo_a = dkern.wo_a;
+    const m = &b.m;
+    try testing.expect(m.dec.made.first);
+    const right = m.dec.wo_a_first;
+    var wrong = [_]wo_a.Kernel{ right, right };
+    wrong[0].handle = try dsv41.buildKernel("dsv41tp_dec_wo_a_first_fault_row", &wo_a.INS, &wo_a.OUTS, comptime dsv41.patched(wo_a.FIRST_SOURCE, "ask[j] = rows2[j * (D / 2)]", "ask[j] = rows2[((j + 1) % S) * (D / 2)]"), wo_a.HEADER);
+    defer wrong[0].deinit();
+    wrong[1].handle = try dsv41.buildKernel("dsv41tp_dec_wo_a_first_fault_left", &wo_a.INS, &wo_a.OUTS, comptime dsv41.patched(wo_a.FIRST_SOURCE, "pl[base + lane] : 0.0f;", "(lane == 1 ? 0.0f : pl[base + lane]) : 0.0f;"), wo_a.HEADER);
+    defer wrong[1].deinit();
+    const nan = std.math.nan(f32);
+    const inf = std.math.inf(f32);
+    const was = dsv41.lone_lists.firsts;
+    var launches: usize = 0;
+    for (1..9) |s| for ([_]enum { apart, alike, empty, nan_mass, nan_score }{ .apart, .alike, .empty, .nan_mass, .nan_score }) |kind| {
+        if (kind == .empty and s < 3) continue;
+        errdefer std.debug.print("wo_a first: {d} splits, {t}\n", .{ s, kind });
+        var sc = b.scope();
+        defer sc.deinit();
+        sc.lone = true;
+        const S: c_int = @intCast(s);
+        var ly = m.layers[0];
+        ly.wo_a = try b.fp8(&sc, &.{ 4, 1024 }, 4096);
+        ly.sink = if (kind == .alike) try sc.ones(&.{ 1, 32, 1 }, .float32) else try b.f32s(&sc, &.{ 1, 32, 1 });
+        var p = [_]A{ try b.f32s(&sc, &.{ 1, 32, S, 512 }), if (kind == .alike) try sc.ones(&.{ 1, 32, S }, .float32) else try b.f32s(&sc, &.{ 1, 32, S }), try sc.ones(&.{ 1, 32, S }, .float32) };
+        // The splits from `from` on: without a key, or as the attention leaves one that met a score which is no number.
+        const from = if (kind == .empty) 2 else s - 1;
+        const n: c_int = @intCast(s - from);
+        const tail: ?[3]f32 = switch (kind) {
+            .apart, .alike => null,
+            .empty => .{ 0, -inf, 0 },
+            .nan_mass => .{ nan, -inf, nan },
+            .nan_score => .{ nan, nan, nan },
+        };
+        if (tail) |v| for (&p, [_][]const c_int{ &.{ 1, 32, n, 512 }, &.{ 1, 32, n }, &.{ 1, 32, n } }, v) |*x, shape, k| {
+            const end = try sc.astype(try sc.broadcast(try sc.f(k), shape), .float32);
+            x.* = if (from == 0) try flat(&sc, end) else try sc.concat(&.{ try sc.slice(x.*, 2, 0, from), end }, 2);
+        };
+        const inv = dsv41.ropeFor(m, 0).inv;
+        const meta = try sc.ints(&.{ @intCast(61 + 977 * s), 1, 0, 8, 24, 0 }, &.{6});
+        const run = struct {
+            fn run(c: *Scope, mdl: *dsv41.Dsv41Model, layer: *const dsv41.Layer, i: A, at: A, x: [3]A, first: bool) ![1]A {
+                mdl.dec.made.first = first;
+                defer mdl.dec.made.first = true;
+                return .{try dkern.wo_a.apply(c, mdl, layer, mdl.dec.wo_a, i, at, x[0], x[1], x[2]) orelse return error.Declined};
+            }
+        }.run;
+        const want = try run(&sc, m, &ly, inv, meta, p, false);
+        const got = try run(&sc, m, &ly, inv, meta, p, true);
+        launches += 1;
+        if (kind == .nan_mass or kind == .nan_score) {
+            // Which bits a number that is none has is nobody's promise.
+            try expectSame(&try numbers(&sc, want[0]), &try numbers(&sc, got[0]));
+            continue;
+        }
+        try expectSame(&want, &got);
+        if (kind == .empty) {
+            try expectSame(&want, &try run(&sc, m, &ly, inv, meta, .{ try sc.slice(p[0], 2, 0, 2), try sc.slice(p[1], 2, 0, 2), try sc.slice(p[2], 2, 0, 2) }, true));
+            launches += 1;
+        }
+        if (s < 2) continue;
+        // Equal weights hide which row was whose.
+        for (wrong[if (kind == .alike) 1 else 0..]) |w| {
+            m.dec.wo_a_first = w;
+            defer m.dec.wo_a_first = right;
+            try expectOther(&want, &try run(&sc, m, &ly, inv, meta, p, true));
+            launches += 1;
+        }
+    };
+    try testing.expectEqual(launches, dsv41.lone_lists.firsts - was);
+}
+
+/// Where `x` is a number, and those numbers with zeros for the rest.
+fn numbers(sc: *Scope, x: A) ![2]A {
+    const y = try sc.astype(x, .float32);
+    const is = try sc.op2(mlx.mlx_equal, y, y);
+    return .{ is, try sc.where(is, y, try sc.f(0)) };
+}
+
+fn flat(sc: *Scope, x: A) !A {
+    var y = mlx.mlx_array_new();
+    return sc.res(mlx.mlx_contiguous(&y, x, false, sc.s), &y);
+}
+
+/// A text that the load cannot compile: the load goes on, says so, and a step has the words of the text before it, which was made in its place.
+pub fn unmade(comptime P: type, comptime pack: anytype) !void {
+    var b: Bench(P) = undefined;
+    try b.open(pack);
+    defer b.close();
+    const m = &b.m;
+    try testing.expectEqual(dsv41.Made{ .first = true }, m.dec.made);
+    const wo_a = dkern.wo_a;
+    const right = m.dec.wo_a_first;
+    var broken = right;
+    broken.handle = try dsv41.buildKernel("dsv41tp_dec_wo_a_first_unmade", &wo_a.INS, &wo_a.OUTS, comptime dsv41.patched(wo_a.FIRST_SOURCE, "float2 ask[S];", "float2 ask[S]; no such word;"), wo_a.HEADER);
+    defer broken.deinit();
+    var sc = b.scope();
+    defer sc.deinit();
+    sc.lone = true;
+    const ly = &m.layers[2];
+    const heads: c_int = @intCast(mlx.mlx_array_size(ly.sink));
+    const p = [_]A{ try b.f32s(&sc, &.{ 1, heads, 8, 512 }), try b.f32s(&sc, &.{ 1, heads, 8 }), try sc.ones(&.{ 1, heads, 8 }, .float32) };
+    const meta = try sc.ints(&.{ 61, 1, 0, 8, 24, 0 }, &.{6});
+    const inv = dsv41.ropeFor(m, 2).inv;
+    const want = [_]A{(try wo_a.apply(&sc, m, ly, m.dec.wo_a, inv, meta, p[0], p[1], p[2])).?};
+    const was = dsv41.lone_lists.firsts;
+    m.dec.wo_a_first = broken;
+    defer m.dec.wo_a_first = right;
+    try dsv41.warmLone(m);
+    try testing.expect(!m.dec.made.first);
+    try expectSame(&want, &.{(try wo_a.apply(&sc, m, ly, m.dec.wo_a, inv, meta, p[0], p[1], p[2])).?});
+    try testing.expectEqual(was, dsv41.lone_lists.firsts);
+}
+
 /// A row's experts at the release's widths: banks of `bank` experts, picks and their weights.
 pub const Experts = struct { up: dsv41.Lin, down: dsv41.Lin, sup: dsv41.Lin, sdn: dsv41.Lin, idx: A, wts: A };
 const bank = 8;
