@@ -469,6 +469,41 @@ test "hy41_tp experts: a router with fewer experts than picks is declined" {
     try t.expect(why == null or why == .no_gpu);
 }
 
+test "hy41_tp gpu experts: one row passes over experts whose key is no number, as more rows do, and never names one past the last" {
+    try tk.needNax();
+    var host = tk.Host.init(79);
+    defer host.deinit();
+    const random = host.prng.random();
+    const nan = std.math.nan(f32);
+    var seen: usize = 0;
+    for (0..8) |round| {
+        var g = l.Graph.init(t.allocator, tk.stream());
+        defer g.deinit();
+        const router = try tk.bf16Array(&g, try host.normal(512 * hidden, 0.02), &.{ 512, hidden });
+        const x = try host.normal(hidden, 1);
+        const row = try tk.bf16Array(&g, x, &.{ 1, hidden });
+        const bias = try host.alloc(f32, 512);
+        for (bias) |*b| b.* = if (random.uintLessThan(u8, 3) == 0) nan else 0.05 * random.floatNorm(f32);
+        const by = try g.fromSlice(f32, bias, &.{512});
+        errdefer std.debug.print("round {d}\n", .{round});
+        const logits = try ff.affinities(&g, try g.astype(router, .float32), try g.astype(row, .float32));
+        const apart = try routeWords(&g, (try experts.route(&g, logits, by, 3.998)) orelse return error.Declined);
+        try t.expectEqualSlices(u32, &apart, &try routeWords(&g, (try experts.routeRow(&g, router, row, by, 3.998)) orelse return error.Declined));
+        {
+            const held = experts.row_route_kernel;
+            experts.row_route_kernel = try host.faulty(&held, "k > -INFINITY ? k : -INFINITY", "k");
+            defer experts.row_route_kernel = held;
+            const other = try routeWords(&g, (try experts.routeRow(&g, router, row, by, 3.998)) orelse return error.Declined);
+            seen += @intFromBool(!std.mem.eql(u32, &apart, &other));
+        }
+        // No number at all: the first 16 experts.
+        @memset(x, nan);
+        const none = try routeWords(&g, (try experts.routeRow(&g, router, try tk.bf16Array(&g, x, &.{ 1, hidden }), by, 3.998)) orelse return error.Declined);
+        for (none[0..topk], none[topk..][0..topk], 0..) |id, twice, i| try t.expectEqual([2]u32{ @intCast(i), @intCast(2 * i) }, [2]u32{ id, twice });
+    }
+    try t.expect(seen > 0);
+}
+
 /// F32 `x @ router.T` of `rows` from row `from` on.
 fn affinities(g: *l.Graph, router: l.Array, x: []const f32, from: usize, rows: usize) ![]const f32 {
     const y = try ff.affinities(g, router, try g.fromSlice(f32, x[from * hidden ..][0 .. rows * hidden], &.{ @intCast(rows), hidden }));

@@ -47,7 +47,7 @@ atomic_thread_fence(mem_flags::mem_device, memory_order_seq_cst, thread_scope_de
 
 // The 16 best by two rankings, of equal keys the lowest expert first. They lie in the 16 of the 64 groups of 8 neighbours whose best key is highest: a
 // group left out has 16 others before it, each with a key that is higher, or equal with a lower expert. So the 64 best keys are ranked, then the 128
-// keys of the 16 groups.
+// keys of the 16 groups. A key that is no number counts as the lowest: beside it every rank is still given once, so each place is written, by one thread.
 threadgroup float4 quads[E / 4];
 threadgroup float4 peaks[NT / 4];
 threadgroup float4 cand[32];
@@ -60,7 +60,8 @@ for (int e = tid; e < E; e += 128) {
   const float l = atomic_load_explicit((device atomic_float*)logits + e, memory_order_relaxed);
   const float y = 1.0f / (1.0f + metal::precise::exp(metal::abs(l)));
   const float s = l < 0.0f ? y : 1.0f - y;
-  key[e] = s + bias[e];
+  const float k = s + bias[e];
+  key[e] = k > -INFINITY ? k : -INFINITY;
   raw[e] = s;
 }
 threadgroup_barrier(mem_flags::mem_threadgroup);
