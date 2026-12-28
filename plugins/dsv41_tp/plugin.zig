@@ -984,9 +984,10 @@ fn takeFreed(m: *Model, f: *const abi.Forward, r: *const Round, out: *const abi.
 }
 
 /// Submits the drafts the next round needs if every request goes on. One whose next token ends it is left out, and so is a
-/// solo request the host copied for: it mostly copies again.
+/// solo request the host copied for: it mostly copies again. So is a solo request whose drafter believed in none of its
+/// drafts: a plain step comes next.
 fn draftAhead(m: *Model, fs: []const abi.Forward, rounds: []const Round, outs: []const abi.ForwardOut) !void {
-    if (rounds.len == 1 and !rounds[0].drafted) return;
+    if (rounds.len == 1 and (!rounds[0].drafted or rounds[0].block.n == 0)) return;
     const a = &m.ahead;
     var states: [round.max_slots]*dsv41.State = undefined;
     var first: [round.max_slots]u32 = undefined;
