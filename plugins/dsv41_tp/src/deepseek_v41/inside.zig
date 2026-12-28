@@ -40,31 +40,36 @@ pub fn build(name: [*:0]const u8, ins: []const [*:0]const u8, outs: []const [*:0
     return buildKernel(name, ins, outs, src, fence.HEADER ++ header);
 }
 
-/// What crossed so during one request, said once a process.
+/// What crossed so during one request, and the longest wait of any launch since the last such line.
 pub const Count = struct {
     /// Plain steps of a reply that are enough to tell.
     const enough = 32;
-    var said = false;
+    var warned = false;
     from: ?[2]u64 = null,
     owed: u64 = 0,
 
     /// Before the request's first plain step. `owed`: the sums of one such step.
     pub fn begin(c: *Count, owed: usize) void {
-        if (said) return;
         c.from = counts();
         c.owed = owed;
     }
 
     /// At its end. Another request's steps in between are in the numbers too.
     pub fn end(c: *const Count, steps: u32) void {
+        if (comptime !known) return;
         const was = c.from orelse return;
-        if (said or steps < enough) return;
+        if (steps < enough) return;
         const now = counts() orelse return;
-        said = true;
         const waited, const rung = .{ now[0] - was[0], now[1] - was[1] };
         const owed = c.owed * steps;
-        kit.log.info("dsv41_tp: inside the launches: of {d} sums in {d} steps {d} rung for, {d} waited for\n", .{ owed, steps, rung, waited });
-        if (missing(rung, waited, owed)) |what| std.log.warn("dsv41_tp: launches {s} the link themselves for under half of the sums, though this server's MLX can: without MLX_METAL_FAST_SYNCH=1 they do for none", .{what});
+        if (fence.longest()) |l|
+            kit.log.info("dsv41_tp: inside the launches: of {d} sums in {d} steps {d} rung for, {d} waited for; {f}\n", .{ owed, steps, rung, waited, l })
+        else
+            kit.log.info("dsv41_tp: inside the launches: of {d} sums in {d} steps {d} rung for, {d} waited for\n", .{ owed, steps, rung, waited });
+        if (warned) return;
+        const what = missing(rung, waited, owed) orelse return;
+        warned = true;
+        std.log.warn("dsv41_tp: launches {s} the link themselves for under half of the sums, though this server's MLX can: without MLX_METAL_FAST_SYNCH=1 they do for none", .{what});
     }
 
     fn missing(rung: u64, waited: u64, owed: u64) ?[]const u8 {
