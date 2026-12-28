@@ -20,6 +20,7 @@ const declined = @import("declined.zig");
 const config = @import("../config.zig");
 const bill = @import("bill.zig");
 const trunk = @import("trunk.zig");
+const attention = @import("attention.zig");
 const drafter = @import("drafter.zig");
 
 const abi = kit.abi.plugin;
@@ -771,6 +772,8 @@ fn expectSameWords(b: *Bench, behind: c_int) !void {
             if (k == 0) for (own, &longer) |x, *y| std.mem.swap(@TypeOf(y.*), x, y);
             defer if (k == 0) for (own, &longer) |x, *y| std.mem.swap(@TypeOf(y.*), x, y);
             rows_at_once.at_once = k == 1;
+            attention.ties = k == 1;
+            defer attention.ties = true;
             var streams: [fixture.layers]A = @splat(.{});
             got[0] = try g.adopt(try b.t.forward(cache, ids, .{ .hidden = false, .capture_layers = which[0..layers], .captured = streams[0..layers] }));
             for (streams[0..layers], cache.kv.entries[0..layers], 0..) |x, *e, i| {
@@ -825,6 +828,22 @@ test "hy41_tp: a step alone makes the second table's five products and one of th
         try b.stray(&cache, x[0]);
         errdefer std.debug.print("{d} rows\n", .{x[0]});
         try testing.expectEqual(x[1], trunk.products_early);
+    }
+}
+
+test "hy41_tp: a step alone ties the index rows of the layers that pick groups, and with and without that it gives the reference's streams" {
+    defer attention.ties = true;
+    for ([_]bool{ true, false }) |ties| {
+        attention.ties = ties;
+        var b: Bench = undefined;
+        try b.open(.{}, null, null);
+        defer b.close();
+        var cache = try newCache();
+        defer cache.deinit();
+        attention.tied = 0;
+        // More rows than one, one behind too few tokens to pick from, more again, and eleven that pick. Layers 0, 1 and 5 have an index.
+        try b.expectNear(&cache, 0, &([_]c_int{ 3, 1, 83 } ++ @as([11]c_int, @splat(1))));
+        try testing.expectEqual(@as(usize, if (ties) 11 * 3 else 0), attention.tied);
     }
 }
 

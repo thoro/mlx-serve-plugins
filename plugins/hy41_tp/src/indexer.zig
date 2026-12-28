@@ -120,12 +120,15 @@ fn pooled(g: *Graph, w: *const fast.indexer.Weights, x: A, open: A, angles: A, e
 }
 
 /// The groups each row reads beside its own, i32 `[rows, best]`, ascending, -1 behind them where it has fewer; null while no row has more than
-/// it may read. `index` holds the users' index rows, `q_low` the attention's normed query latents.
-pub fn picks(cfg: *const Config, m: *const Indexer, g: *Graph, rows: *const Rows, index: []const A, x: A, q_low: A) !?A {
+/// it may read. `caches` hold the users' index rows, `q_low` the attention's normed query latents. `behind`: of one
+/// user, whose cache is read behind the two products, so that its append runs beside them (`attention.Long`).
+pub fn picks(cfg: *const Config, m: *const Indexer, g: *Graph, rows: *const Rows, caches: []const A, x: A, q_low: A, behind: bool) !?A {
     const best = cfg.index_topk / pool - 1;
     if (!picking(cfg, rows)) return null;
     const q = try m.query.times(g, q_low);
     const share = try m.heads.times(g, x);
+    const tied = [1]A{if (behind) try facts.after(g, caches[0], &.{ q, share }) else .{}};
+    const index = if (behind) &tied else caches;
     const tokens = try rows.seated(g);
     defer g.a.free(tokens);
     const out = try g.a.alloc(A, rows.parts());

@@ -73,6 +73,8 @@ pub const Held = struct {
     q: ?A = null,
     /// `absorbed` of `q`.
     absorbed: ?A = null,
+    /// `Long.low`.
+    low: ?A = null,
 
     pub fn deinit(h: *const Held) void {
         for (h.views) |*v| kv.release(h.c, v);
@@ -98,6 +100,30 @@ pub fn firstQuery(cfg: *const Config, m: *const Attention, g: *Graph, rows: *con
     return if (rows.tokens.len == 1) try query(cfg, m, g, rows, x) else null;
 }
 
+/// What an indexed layer that picks groups for one row makes before its index row.
+///
+/// The scores read the cache behind its append, so they wait for `x`'s index row, whose chain is three launches long: key, row, append. MLX encodes a
+/// launch as late as its readers allow and gave each of the three a barrier of its own, between those of the query's chain. Each goes behind the
+/// launches that can run beside the one before it, and so beside the query's.
+pub const Long = struct {
+    /// The products of q_a and kv_a, beside which the index row's key is made.
+    raw: [2]A,
+    /// The normed query, and the row the KV keeps: beside them the index row is made.
+    low: A,
+    own: A,
+
+    /// Null for any other layer, and for more rows.
+    pub fn of(cfg: *const Config, m: *const Attention, g: *Graph, rows: *const facts.Rows, x: A) !?Long {
+        if (!ties or m.index == null or rows.tokens.len != 1 or !indexer.picking(cfg, rows)) return null;
+        tied += 1;
+        const raw = .{ try m.q_a.times(g, x), try m.kv_a.times(g, x) };
+        return .{ .raw = raw, .low = try normed(cfg, m, g, raw[0], x), .own = try rowsOf(g, raw[1], m.kv_norm, rows.indexed, cfg.rms_norm_eps) };
+    }
+};
+/// For tests: whether layers take `Long`, and how many did.
+pub var ties = true;
+pub var tied: usize = 0;
+
 /// One row's `absorb` of the query `q`, for the layer's index row to wait for: that then runs beside the longer reads of the cache. Its key's product
 /// `raw` stays beside `q`'s.
 pub fn absorbed(m: *const Attention, g: *Graph, rows: *const facts.Rows, q: A, raw: A) !?A {
@@ -105,11 +131,11 @@ pub fn absorbed(m: *const Attention, g: *Graph, rows: *const facts.Rows, q: A, r
 }
 
 /// Appends to the caches what they keep of the rows `x` `[rows, hidden]`, from `early`'s products if the layer began so. `q` is `firstQuery`'s. The
-/// result lives no longer than `c`'s graph.
-pub fn append(cfg: *const Config, m: *const Attention, c: *const Ctx, rows: *const facts.Rows, beside: *const Beside, x: A, early: ?*const Early, q: ?A) !Held {
+/// `long` is `Long.of`'s. The result lives no longer than `c`'s graph.
+pub fn append(cfg: *const Config, m: *const Attention, c: *const Ctx, rows: *const facts.Rows, beside: *const Beside, x: A, early: ?*const Early, q: ?A, long: ?*const Long) !Held {
     const g = c.g;
     const angles = if (m.index != null) rows.indexed else rows.window;
-    var own = if (early) |e| try fast.five.steps.cacheRow(g, &e.call, &e.first) else try rowsOf(g, try m.kv_a.times(g, x), m.kv_norm, angles, cfg.rms_norm_eps);
+    var own = if (long) |s| s.own else if (early) |e| try fast.five.steps.cacheRow(g, &e.call, &e.first) else try rowsOf(g, try m.kv_a.times(g, x), m.kv_norm, angles, cfg.rms_norm_eps);
     // The query's product before the append, which then runs beside `absorb`: a barrier less. MLX encodes a launch as late as its readers allow,
     // and gave kv_a, or of the five rows' products q_a's, a level of its own.
     if (q) |first| own = try facts.after(g, own, &.{first});
@@ -128,7 +154,7 @@ pub fn append(cfg: *const Config, m: *const Attention, c: *const Ctx, rows: *con
         kept[u] = .{ .ctx = v.k.ctx };
         kept[rows.users + u] = .{ .ctx = v.v.ctx };
     }
-    return .{ .c = c, .views = views, .kept = kept, .row = .{ own, extra }, .q = q };
+    return .{ .c = c, .views = views, .kept = kept, .row = .{ own, extra }, .q = q, .low = if (long) |s| s.low else null };
 }
 
 /// q_b's product of the rows `x`. Null for an indexed layer with more rows than one, or whose picks read the normed query too.
@@ -160,9 +186,9 @@ pub fn attention(cfg: *const Config, m: *const Attention, g: *Graph, rows: *cons
     const beside = held.kept[rows.users..];
     const window = cfg.sliding_window;
     const ready = held.q orelse try query(cfg, m, g, rows, x);
-    const q_low = if (ready == null) try normed(cfg, m, g, try m.q_a.times(g, x), x) else x;
+    const q_low = held.low orelse if (ready == null) try normed(cfg, m, g, try m.q_a.times(g, x), x) else x;
     // Without picks nothing reads the query here.
-    const picks = if (m.index) |*i| try indexer.picks(cfg, i, g, rows, beside, x, q_low) else null;
+    const picks = if (m.index) |*i| try indexer.picks(cfg, i, g, rows, beside, x, q_low, held.low != null) else null;
     picked.* = picks;
     const reads = try g.a.alloc(fast.attn.Row, rows.tokens.len);
     defer g.a.free(reads);
