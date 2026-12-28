@@ -104,12 +104,12 @@ pub fn expectSame(want: []const A, got: []const A) !void {
     return error.OtherWords;
 }
 
-fn expectOther(want: []const A, got: []const A) !void {
+pub fn expectOther(want: []const A, got: []const A) !void {
     if (try differs(want, got) == null) return error.FaultNotSeen;
 }
 
 /// `x` (evaluated uint32) with one sign bit of every word turned, so every output row shows it.
-fn flipped(sc: *Scope, x: A) !A {
+pub fn flipped(sc: *Scope, x: A) !A {
     const n = mlx.mlx_array_size(x);
     const vals = try gpa.alloc(u32, n);
     defer gpa.free(vals);

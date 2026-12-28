@@ -20,6 +20,7 @@ const dspark = @import("src/deepseek_v41/dspark.zig");
 const round = @import("src/deepseek_v41/round.zig");
 const round_gaps = @import("src/deepseek_v41/round_gaps.zig");
 const early_work = @import("src/deepseek_v41/start.zig");
+const narrow = @import("src/deepseek_v41/narrow.zig");
 const inside = @import("src/deepseek_v41/inside.zig");
 const late_rows = @import("src/deepseek_v41/late_rows.zig");
 const sampled = @import("src/deepseek_v41/sampled.zig");
@@ -32,7 +33,7 @@ const fixture = @import("src/deepseek_v4/fixture.zig");
 pub const config = @import("config.zig");
 
 /// Shown at install and in Settings.
-pub const version = "0.6.11";
+pub const version = "0.6.12";
 
 pub const plugin = kit.sdk.Plugin{
     .name = "dsv41_tp",
@@ -362,7 +363,9 @@ fn agreeToLoad(mine: Readiness, drafts: bool, out: *Verdict) !?usize {
     const kernels = kernelWords();
     // A setting no build knows is gathered too: refused alone, it would leave the other rank waiting.
     const early: u8 = if (early_work.read()) |on| @intFromBool(on) else |_| early_work.unknown;
-    const row = [check_words]i32{ check_magic, @bitCast(plan_word), @intFromBool(drafts), expert_vote.Setting.requested().word(), kernels[0], kernels[1], early, @backingInt(mine) };
+    const few = narrow.read();
+    const shaped = @as(i32, few) << 8 | early;
+    const row = [check_words]i32{ check_magic, @bitCast(plan_word), @intFromBool(drafts), expert_vote.Setting.requested().word(), kernels[0], kernels[1], shaped, @backingInt(mine) };
     var all: [2 * check_words]i32 = undefined;
     try gatherWords(&row, &all);
     for ([_][]const i32{ all[0..check_words], all[check_words..] }, 0..) |peer, i| {
@@ -380,6 +383,10 @@ fn agreeToLoad(mine: Readiness, drafts: bool, out: *Verdict) !?usize {
         }
         if (peer[3] != row[3]) {
             out.* = Verdict.refuse(.unsupported, "dsv41_tp: DSV41TP_EXPERT_VOTE must match on both Macs");
+            return null;
+        }
+        if (peer[6] >> 8 != few or few == narrow.unknown) {
+            out.* = Verdict.refuse(.unsupported, "dsv41_tp: DSV41TP_ROWS must be 0 or 1, the same on both Macs");
             return null;
         }
         if (peer[6] != row[6] or early == early_work.unknown) {
@@ -1138,6 +1145,7 @@ const pair_test = @import("src/pair_test.zig");
 const batch_test = @import("src/batch_test.zig");
 const draft_test = @import("src/draft_test.zig");
 const lone_test = @import("src/lone_test.zig");
+const rows_test = @import("src/rows_test.zig");
 const head4_test = @import("src/head4_test.zig");
 const ahead_test = @import("src/ahead_test.zig");
 const inside_test = if (inside.known) @import("src/inside_test.zig") else struct {};
@@ -1307,6 +1315,7 @@ test "dsv41_tp: the host's weight load accepts a pack this plugin keeps nothing 
 
 test "dsv41_tp: one rank's refusal refuses the load on both, by name, before a weight is read" {
     defer early_work.set(false);
+    defer narrow.set(false);
     var out: Verdict = .ok;
     dist = .{ .rank = 0, .world_size = 2, .all_sum = &noCollective, .all_gather = fakeGather(0) };
     try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
@@ -1327,6 +1336,12 @@ test "dsv41_tp: one rank's refusal refuses the load on both, by name, before a w
     try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
     try testing.expectEqual(Verdict.Code.unsupported, out.code);
     try testing.expect(std.mem.indexOf(u8, out.why.slice(), "DSV41TP_START") != null);
+    // The other rank has the few rows' launches in the other setting: a word of its own above the one before.
+    out = .ok;
+    dist.all_gather = fakeGatherAt(check_words - 7, 1 << 8);
+    try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
+    try testing.expectEqual(Verdict.Code.unsupported, out.code);
+    try testing.expect(std.mem.indexOf(u8, out.why.slice(), "DSV41TP_ROWS") != null);
     // The host's control messages have eight words, and a rank that failed early answers with one of them.
     try testing.expectEqual(8, check_words);
     // Without the variable the plain step's part is on where the server asks for it.
@@ -1341,6 +1356,30 @@ test "dsv41_tp: one rank's refusal refuses the load on both, by name, before a w
     dist.all_gather = fakeGather(0);
     try testing.expectEqual(0, try agreeToLoad(.no_nax, false, &out));
     try testing.expect(std.mem.indexOf(u8, out.why.slice(), "M5 or later") != null);
+}
+
+test "dsv41_tp rows: stream, router and picks of 2 to 6 rows in one launch, on the words of each row's own" {
+    try rows_test.router(Driven, fixture.v41ReleaseFiles);
+}
+
+test "dsv41_tp rows: the query's product on the words of each row's own" {
+    try rows_test.query(Driven, fixture.v41ReleaseFiles);
+}
+
+test "dsv41_tp rows: the output product on vectors has the lone row's words and stays as near to float64 as MLX's" {
+    try rows_test.output(Driven, fixture.v41ReleaseFiles);
+}
+
+test "dsv41_tp rows: one user's verify of 2 to 8 rows, and a fault in each launch shows where it serves" {
+    try rows_test.verifies(Driven, fixture.v41ReleaseDsparkFiles);
+}
+
+test "dsv41_tp rows: plain steps of 2 to 9 users, with requests that join, end and step alone" {
+    try rows_test.steps(Driven, fixture.v41ReleaseFiles);
+}
+
+test "dsv41_tp rows: draft rounds of 2 to 4 users keep each request's bytes in any company" {
+    try rows_test.rounds(Driven, fixture.v41ReleaseDsparkFiles);
 }
 
 test "dsv41_tp: of two heads the lesser one's way holds for both ranks, whichever it is, and a load that failed on one is refused on both" {
@@ -1395,6 +1434,7 @@ fn gatherKernels(ctx: ?*anyopaque, x: abi.Array, out: *abi.Array) callconv(.c) V
 
 test "dsv41_tp: two Macs that would pick different kernels refuse the load by name" {
     defer early_work.set(false);
+    defer narrow.set(false);
     const mine: device.Device = .{ .gen = 17, .dies = 2, .nax = true, .os = .{ 27, 0 }, .gpu_cores = 80 };
     var cases: [6]struct { other: device.Device, why: []const u8 } = @splat(.{ .other = mine, .why = "" });
     cases[1].other.os = .{ 27, 3 };
@@ -1787,6 +1827,7 @@ test {
     _ = @import("src/deepseek_v41/expert_vote.zig");
     _ = @import("src/deepseek_v41/round_gaps.zig");
     _ = early_work;
+    _ = narrow;
     _ = late_rows;
     _ = @import("src/deepseek_v41/host_watch.zig");
     _ = sampled;

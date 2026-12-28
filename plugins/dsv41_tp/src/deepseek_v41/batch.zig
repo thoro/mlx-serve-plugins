@@ -26,6 +26,7 @@ const sampled = @import("sampled.zig");
 const expert_vote = @import("expert_vote.zig");
 const dspark = @import("dspark.zig");
 const dkern = @import("decode/decode.zig");
+const narrow = @import("narrow.zig");
 const wob = @import("decode/wo_b.zig");
 const gtwin = @import("decode/gemv_twin.zig");
 
@@ -561,7 +562,7 @@ fn layer(sc: *Scope, m: *Model, b: *Step, li: usize, overlap: bool) !void {
     var sa: Split = undefined;
     const ao = try fusedAttention(sc, m, b, li, x, &sa) orelse try rowAttention(sc, m, b, li, x, &sa);
     const attended = try ablation.attn(sc, m, li, try dsv41.tpDecodeSum(sc, m, ao));
-    const p = try ffnIn(sc, m, li, x, attended, &sa);
+    const p = try ffnIn(sc, m, li, x, attended, &sa, b.slots);
     const experts = (if (m.batch.moe_nax != null and sp.L > dsv41.tp_moe_cap) try expertRows(sc, m, ly, p[4..7], dkern.moe_nax.max_rows) else null) orelse
         try expertRows(sc, m, ly, p[4..7], dsv41.tp_moe_cap) orelse
         (if (sp.L > dkern.moe_fp4.max_rows) try expertRows(sc, m, ly, p[4..7], dkern.moe_fp4.max_rows) else null) orelse
@@ -814,13 +815,14 @@ fn soloOut(sc: *Scope, m: *const Model, b: *const Step, li: usize, q: A, fresh: 
     // matrix unit projection. Its positions start at b.at[0].
     if (reads.len >= 4) {
         if (try dkern.wo_a.apply(sc, m, ly, m.dec.wo_a, ly.rope(m).inv, try positions(sc, b.at), p.acc, p.m, p.l)) |oa| {
+            if (try rowsOut(sc, m, ly, oa)) |out| return out;
             if (reads.len == wob.rows) if (m.batch.solo_wo_b) |k| {
                 if (try k.apply(sc, &ly.wo_b, oa)) |out| return out;
             };
             return try ly.wo_b.apply(sc, oa);
         }
     }
-    return fusedOutput(sc, m, ly, b.at, &.{p});
+    return trunkOutput(sc, m, ly, b.at, &.{p});
 }
 
 fn pickWidth(rd: dsv41.FusedReads) usize {
@@ -879,7 +881,7 @@ fn joinedOut(sc: *Scope, m: *Model, b: *const Step, li: usize, rows: []const dsv
     const ly = &m.layers[li];
     // The solo MXFP8 kernel keeps the merged heads in f32 through inverse RoPE
     // and sums wo_a in head order. A BF16 merge can change the next index picks.
-    if (solo) return if (ready) |parts| try fusedOutput(sc, m, ly, b.at, parts) else null;
+    if (solo) return if (ready) |parts| try trunkOutput(sc, m, ly, b.at, parts) else null;
     var runs: [max_rows]A = undefined;
     if (ready) |parts| return try attnOutRows(sc, m, li, try mergeHeads(sc, m, li, b.at, parts, &runs));
     // Even when a split kernel declines, only the scores and inverse RoPE are per request.
@@ -973,6 +975,20 @@ pub fn fusedOutput(sc: *Scope, m: *const Model, ly: *const dsv41.Layer, at: []co
     return try rowWords(sc, m, &ly.wo_b, oa);
 }
 
+/// `fusedOutput` of one user's rows of the trunk. The drafter's keep the words they had, and with them the drafts.
+fn trunkOutput(sc: *Scope, m: *const Model, ly: *const dsv41.Layer, at: []const usize, parts: []const dkern.attn.Partials) !?A {
+    if (narrow.output(at.len)) if (m.batch.wo_a) |kw| if (isMxfp8(&ly.wo_a)) {
+        const oa = try joinedWoA(sc, m, ly, kw, at, parts) orelse return null;
+        return try rowsOut(sc, m, ly, oa) orelse try rowWords(sc, m, &ly.wo_b, oa);
+    };
+    return fusedOutput(sc, m, ly, at, parts);
+}
+
+/// wo_b on vectors, where that serves the round's rows.
+fn rowsOut(sc: *Scope, m: *const Model, ly: *const dsv41.Layer, oa: A) !?A {
+    return if (narrow.output(dim(oa, 0))) dkern.wo_b_rows.apply(sc, m.dec.wo_b_rows, &ly.wo_b, oa) else null;
+}
+
 /// Merge adjacent rows with the same split count. Each has its own inverse RoPE position.
 pub fn joinedWoA(sc: *Scope, m: *const Model, ly: *const dsv41.Layer, kw: dkern.wo_a.Kernel, at: []const usize, parts: []const dkern.attn.Partials) !?A {
     var oas: [max_rows]A = undefined;
@@ -1057,13 +1073,14 @@ pub fn draftExperts(sc: *Scope, m: *const Model, ly: *const dsv41.Layer, h: A) !
     return dkern.moe_nax.fused(sc, m, m.dec.moe_fp4, nax, ly, h, r.idx, r.wts, &m.tp_units[N - 1]);
 }
 
-pub fn ffnIn(sc: *Scope, m: *const Model, li: usize, x: A, ao: A, sa: *const Split) ![7]A {
+pub fn ffnIn(sc: *Scope, m: *const Model, li: usize, x: A, ao: A, sa: *const Split, slots: usize) ![7]A {
     const N = dim(x, 0);
     var out: [7]A = undefined;
     if (N == 1) {
         try dsv41.ffnPre(sc, m, li, x, ao, sa, &out);
         return out;
     }
+    if (slots == 1 and narrow.router(N) and mlx.streamIsGpu(sc.s) and try dsv41.ffnPreOne(sc, m, &m.layers[li], x, ao, sa, &out)) return out;
     if (N > dsv41.region_rows and mlx.streamIsGpu(sc.s)) {
         // A wide stage otherwise rebuilds each expanded row for every mix.
         // On the aligned Flash shape the wide mix visits each lane in the same order.
@@ -1270,7 +1287,7 @@ test "dsv41_tp batch: CPU fallback runs ffn_pre once per cut up to a full verify
         if (n > max_states and n != 33 and n != 79 and n != max_rows) continue;
         calls = 0;
         const x = try sc.ints(ids[0..n], &.{ci(n)});
-        const ys = try ffnIn(&sc, &m, 0, x, x, &.{ .pre = x, .post = x, .comb = x });
+        const ys = try ffnIn(&sc, &m, 0, x, x, &.{ .pre = x, .post = x, .comb = x }, 2);
         try std.testing.expectEqual((n + 15) / 16, calls);
         try dsv41.evalAll(&ys);
         for (ys) |y| {

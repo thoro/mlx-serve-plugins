@@ -192,6 +192,32 @@ The vote acts only in rounds of 33 rows and more. One user never has that many, 
 
 Prompts of 256K and 512K tokens were last measured for [`pair-20261227`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261227).
 
+## Changes from 0.6.11 to 0.6.12
+
+One user's rounds with drafts run three launches in other forms. `DSV41TP_ROWS=0` brings back those of 0.6.11.
+
+| Form | Rows | Words |
+|---|---|---|
+| The hidden stream, the router and its picks in one launch | 2 to 6 | the same |
+| The attention's last product (`wo_b`) on vectors | 2 to 5 | rounded otherwise: a row has the words it has alone |
+| The query product (`wq_b`) on twice the threadgroups | 2 and 3 | the same |
+
+Two M5 Ultra with 80 GPU cores each, 28 December, one user, µs a round (standard error), in a trial build, not in this version:
+
+| Rows | One launch, code | One launch, prose | `wo_b`, code | `wo_b`, prose |
+|---|---|---|---|---|
+| 2 | – | -531 (9) | – | -499 (26) |
+| 3 | -215 (19) | -205 (6) | -588 (36) | -558 (14) |
+| 4 | -129 (16) | -132 (5) | -380 (69) | -462 (35) |
+| 5 | -167 (13) | -190 (17) | -230 (33) | -142 (68) |
+| 6 | -58 (11) | -98 (36) | +97 (43) | +97 (223) |
+
+The third form saves little: 26 µs (8) at 2 rows of prose and 45 (10) at 3 rows of code, and 6 µs (14) more at 3 rows of prose by another reading.
+Several users keep the launches and the words of 0.6.11. Their rounds with drafts have more rows, and on one Mac the first two forms are slower from
+7 rows on. In plain steps of 4 users no gain was found: -14 µs a step (95 % range -151 to 123) and +29 (-77 to 135). A prompt runs as before.
+
+A request with a temperature takes the plain steps of a greedy one, see `DSV41TP_SAMPLED` below.
+
 ## Changes from 0.6.10 to 0.6.11
 
 The log says at load if `DSV41TP_START` is `0` or the library was built for a server without `plain_rounds`, and once if the server sends plain
@@ -395,6 +421,8 @@ A request with a temperature takes the same steps where the server knows `Native
 row, and the replies for a seed stay the same. The Macs exchange the row and the token. `DSV41TP_SAMPLED=0` switches that off; it is read when the
 model loads, on the Mac that takes the requests.
 
+`DSV41TP_ROWS` is `1` unless set; `0` turns the forms of 0.6.12 for 2 to 6 rows off. Both Macs need the same value, and any other refuses the load.
+
 ## Changes from 0.5.1 to 0.6.0
 
 Against 0.5.1 without any setting, each of these can change the tokens of a reply:
@@ -403,7 +431,7 @@ Against 0.5.1 without any setting, each of these can change the tokens of a repl
 - A longer prompt continues from a shorter saved one. 0.5.1 read it cold.
 - What `DSV41TP_SPEED=all` turned on is always on, so rounds of many requests round as they did under it.
 
-`DSV41TP_EXPERT_VOTE`, `DSV41TP_START` and `DSV41TP_SAMPLED` are the only variables left. The others have no effect.
+`DSV41TP_EXPERT_VOTE`, `DSV41TP_START`, `DSV41TP_SAMPLED` and `DSV41TP_ROWS` are the only variables left. The others have no effect.
 
 ## How it is split
 

@@ -30,6 +30,7 @@ const early_work = @import("start.zig");
 const late_rows = @import("late_rows.zig");
 const host_watch = @import("host_watch.zig");
 const engram_parts = @import("engram_parts.zig");
+const narrow = @import("narrow.zig");
 const inside = @import("inside.zig");
 const batch = @import("batch.zig");
 const dspark = @import("dspark.zig");
@@ -674,6 +675,10 @@ pub const Dec = struct {
     ffn_pre_wait: mlx.mlx_fast_metal_kernel,
     /// `dkern.wo_b_ring.SOURCE`.
     wo_b_ring: mlx.mlx_fast_metal_kernel,
+    /// `FFN_PRE_ROWS_SOURCE`.
+    ffn_pre_rows: mlx.mlx_fast_metal_kernel,
+    /// `dkern.wo_b_rows.SOURCE`.
+    wo_b_rows: mlx.mlx_fast_metal_kernel,
     head4: dkern.head4.Kernels,
     /// `ROUTE_ONE_BARRIER_SOURCE`.
     route_one_barrier: mlx.mlx_fast_metal_kernel,
@@ -697,6 +702,8 @@ pub const Dec = struct {
             .ffn_pre_lone = try buildKernel("dsv41tp_dec_ffn_pre_lone", &FFN_PRE_INS, &FFN_PRE_OUTS, FFN_PRE_LONE_SOURCE, ""),
             .ffn_pre_wait = try inside.build("dsv41tp_dec_ffn_pre_wait", &FFN_PRE_INS, &FFN_PRE_OUTS, FFN_PRE_WAIT_SOURCE, "", .{ .waits = &.{"y"} }),
             .wo_b_ring = if (comptime inside.known) try dkern.wo_b_ring.build() else .{ .ctx = null },
+            .ffn_pre_rows = try buildKernel("dsv41tp_dec_ffn_pre_rows", &FFN_PRE_INS, &FFN_PRE_OUTS, FFN_PRE_ROWS_SOURCE, ""),
+            .wo_b_rows = try dkern.wo_b_rows.build(),
             .head4 = try .init(),
             .route_one_barrier = try buildKernel("dsv41tp_route_one_barrier", &.{ "logits", "bias", "scal" }, &.{ "idx", "wts" }, ROUTE_ONE_BARRIER_SOURCE, ""),
         };
@@ -712,7 +719,7 @@ pub const Dec = struct {
         d.wo_a_first.deinit();
         d.ends.deinit();
         d.head4.deinit();
-        for ([_]mlx.mlx_fast_metal_kernel{ d.wq_b, d.ring, d.attn, d.attn_fresh, d.attn_live, d.ffn_pre, d.ffn_pre_lone, d.ffn_pre_wait, d.wo_b_ring, d.route_one_barrier }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        for ([_]mlx.mlx_fast_metal_kernel{ d.wq_b, d.ring, d.attn, d.attn_fresh, d.attn_live, d.ffn_pre, d.ffn_pre_lone, d.ffn_pre_wait, d.wo_b_ring, d.ffn_pre_rows, d.wo_b_rows, d.route_one_barrier }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
     }
 };
 
@@ -1541,6 +1548,17 @@ pub const FFN_PRE_WAIT_SOURCE = blk: {
     }) |p| t = patched(t, p[0], p[1]);
     break :blk t;
 };
+/// `FFN_PRE_LONE_SOURCE` for several rows, a line of the grid each (narrow.zig).
+pub const FFN_PRE_ROWS_SOURCE = blk: {
+    var t: [:0]const u8 = FFN_PRE_LONE_SOURCE;
+    for ([_][2][]const u8{
+        .{ "constexpr int l = 0;", "const int l = threadgroup_position_in_grid.y;" },
+        .{ "logits + e0, v0", "logits + size_t(l) * E + e0, v0" },
+        .{ "logits + e, metal::memory_order_relaxed)", "logits + size_t(l) * E + e, metal::memory_order_relaxed)" },
+        .{ "    idx[e] = pick;\n    wts[e] = ", "    idx[l * TOPK + e] = pick;\n    wts[l * TOPK + e] = " },
+    }) |p| t = patched(t, p[0], p[1]);
+    break :blk t;
+};
 pub const FFN_PRE_INS = HC_STAGE_X_INS ++ [_][*:0]const u8{ "gw", "bias", "scal", "counter" };
 pub const FFN_PRE_OUTS = [_][*:0]const u8{ "h_out", "z", "x1", "logits", "idx", "wts" };
 /// Words of a launch's arrival counter: one a row, zeroed for every launch (so a launch never counts on another's
@@ -1813,6 +1831,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     // request's first step.
     try warmTwin(m);
     try warmLone(m);
+    try warmRows(m);
     m.batch = try batch.Kernels.init(gpa, m);
     holdFirstTable(m);
     log.info("deepseek_v41: {d} layers, engram {d} layers, tensor rank {d} of {d}\n", .{ n_layers, m.engrams.len, opts.tp.rank, opts.tp.size });
@@ -1864,6 +1883,52 @@ pub fn warmLone(m: *Dsv41Model) !void {
     if (live == false) log.warn("[dsv41] one row's attention: the text that leaves out the splits without a key cannot be made here, all of them run\n", .{});
     for ([_]bool{ true, false }) |list| _ = try warmAttn(m, li, m.dec.attn_fresh, list, 0, 1);
     log.info("[dsv41] one row's attention: its texts made in {d} ms, splits asked for first: {s}, those without a key left out: {s}\n", .{ crt.monotonicMs() - start, onOff(m.dec.made.first), onOff(m.dec.made.live) });
+}
+
+/// Compiles the launches of narrow.zig over zeros, for each count of rows they serve. One that cannot be made fails the load.
+pub fn warmRows(m: *Dsv41Model) !void {
+    if (!narrow.on() or !mlx.streamIsGpu(m.s)) return;
+    const start = crt.monotonicMs();
+    var texts: usize = 0;
+    for (narrow.least..narrow.most + 1) |rows| {
+        errdefer log.warn("[rows] the launches of {d} rows cannot be made here\n", .{rows});
+        // A layer without an indexer and one of each ratio: their query launches are texts of their own.
+        var seen: [3]bool = @splat(false);
+        for (m.layers[0..m.n_layers]) |*ly| {
+            const kind: usize = if (ly.idx == null) 0 else if (ly.ratio == 1) 1 else 2;
+            if (seen[kind]) continue;
+            texts += try makeRows(m, ly, rows, std.mem.indexOfScalar(bool, &seen, true) == null);
+            seen[kind] = true;
+        }
+    }
+    log.info("[rows] {d} launches of 2 to {d} rows made in {d} ms\n", .{ texts, narrow.most, crt.monotonicMs() - start });
+}
+
+/// `rows` rows' launches on `ly`, its query launch alone unless `all`: how many.
+fn makeRows(m: *Dsv41Model, ly: *const Layer, rows: usize, all: bool) !usize {
+    var sc = Scope.init(m.gpa, m.s);
+    defer sc.deinit();
+    const D = ci(m.cfg.hidden_size);
+    const R = ci(rows);
+    var n: usize = 0;
+    if (narrow.query(rows)) if (try dkern.wq_b.run(&sc, m, m.dec.wq_b, ly, try sc.zeros(&.{ R, 1280 }, m.act), try sc.zeros(&.{ R, 512 }, m.act), try sc.zeros(&.{ R, 24 }, .float32), try dkern.wq_b.rowsAt(&sc, 0, rows))) |w| {
+        try evalAll(&.{ w.q, w.kv_row, w.sa.comb });
+        n += 1;
+    };
+    if (!all) return n;
+    if (m.cfg.dsv4_hc_mult == 4 and narrow.router(rows)) {
+        const one = Split{ .pre = try sc.zeros(&.{ R, 4 }, .float32), .post = try sc.zeros(&.{ R, 4 }, .float32), .comb = try sc.zeros(&.{ R, 4, 4 }, .float32) };
+        var out: [7]A = undefined;
+        if (try ffnPreOne(&sc, m, ly, try sc.zeros(&.{ R, 4, D }, m.act), try sc.zeros(&.{ R, D }, m.act), &one, &out)) {
+            try evalAll(&out);
+            n += 1;
+        }
+    }
+    if (narrow.output(rows)) if (try dkern.wo_b_rows.apply(&sc, m.dec.wo_b_rows, &ly.wo_b, try sc.zeros(&.{ R, 4 * mlx.getShape(ly.wo_b.w)[1] }, .bfloat16))) |y| {
+        try evalAll(&.{y});
+        n += 1;
+    };
+    return n;
 }
 
 /// Compiles what picks a lone greedy row's token, over zeros and without the link: the short head's launches in the form of ranks that share their
@@ -3049,7 +3114,8 @@ pub fn ffnPreOne(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, y: A,
     const dt = mlx.mlx_array_dtype(x);
     if (L < 1 or L > ffn_pre_counter_words or mix != (2 + nh) * nh or E > tg or ge * 32 > tg or D % 256 != 0 or D > 8192 or dim(ly.gate_w, 1) != D or K < 1 or K > E) return false;
     const ng = (E + ge - 1) / ge;
-    const lone = sc.lone and L == 1 and D % 1024 == 0 and D % tg == 0 and ge == 8 and E % ge == 0 and dim(ly.gate_bias, 0) == 1 and dt == .bfloat16 and mlx.mlx_array_dtype(ly.gate_w) == .bfloat16;
+    // The lone row's text and, from two rows, its form for several want the release's shape.
+    const wide = (sc.lone or L > 1) and D % 1024 == 0 and D % tg == 0 and ge == 8 and E % ge == 0 and dim(ly.gate_bias, 0) == 1 and dt == .bfloat16 and mlx.mlx_array_dtype(ly.gate_w) == .bfloat16;
     const eps = try hcEps(sc, m);
     const scal = try sc.keep(mlx.mlx_array_new_data(&[_]f32{m.cfg.router_scaling_factor}, &[_]c_int{1}, 1, .float32));
     const counter = try sc.keep(mlx.mlx_array_new_data(&std.mem.zeroes([ffn_pre_counter_words]u32), &[_]c_int{ffn_pre_counter_words}, 1, .uint32));
@@ -3070,7 +3136,7 @@ pub fn ffnPreOne(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, y: A,
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, if (lone and sc.waitsInside()) m.dec.ffn_pre_wait else if (lone) m.dec.ffn_pre_lone else m.dec.ffn_pre, iv, cfg, sc.s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, if (!wide) m.dec.ffn_pre else if (L > 1) m.dec.ffn_pre_rows else if (sc.waitsInside()) m.dec.ffn_pre_wait else m.dec.ffn_pre_lone, iv, cfg, sc.s));
     var o: [6]A = undefined; // h_out, z, x1, logits, idx, wts
     for (&o, 0..) |*a, i| {
         a.* = mlx.mlx_array_new();
