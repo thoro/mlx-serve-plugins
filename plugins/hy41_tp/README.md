@@ -129,6 +129,17 @@ Seconds to the first token, one user, 0.3.0 → 0.3.3:
 
 Prompts of 256K and 512K tokens were last measured for [`pair-20261227`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261227).
 
+## Changes from 0.3.5 to 0.3.6
+
+One user's steps without drafts are faster once more. Two M5 Ultra with 256 GB each, 28 December, greedy, µs a step saved by each part:
+
+| Part | Saved | 95 % range | Words |
+|---|---|---|---|
+| What an Engram table adds to the streams, made of its products in one launch | 240 | 219 to 262 | same |
+| The hashes of a token and the rows they read of all Engram tables in one launch | 66 | 48 to 83 | same |
+
+Each was measured in a trial build, not in this version, and they need not add up.
+
 ## Changes from 0.3.4 to 0.3.5
 
 One user's steps without drafts are faster again. Two M5 Ultra with 256 GB each, 27 December, greedy, µs a step saved by each part:
