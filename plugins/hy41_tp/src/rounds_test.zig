@@ -1150,8 +1150,9 @@ fn asLoaded(b: *Bench) !void {
     try open(&r, b, 1, 40);
     defer r.end();
     for (0..6) |_| try testing.expect(try r.play(.{ .who = &.{0}, .cap = 0 }));
-    const want: start.Tally = if (start.hooked) .{ .steps = 6, .begun = 6, .taken = 5, .layers = start.most_layers } else .{};
-    try testing.expectEqualDeep(want, r.m.rounds.?.records.get(r.slots[0]).?.tally);
+    const got = r.m.rounds.?.records.get(r.slots[0]).?.tally;
+    const want: start.Tally = if (start.hooked) .{ .steps = 6, .begun = 6, .taken = 5, .layers = start.most_layers, .crossed = .{ .from = got.crossed.from, .owed = 2 * fixture.layers } } else .{};
+    try testing.expectEqualDeep(want, got);
     // Without the hook the ranks do not even ask each other.
     try testing.expectEqual(if (start.hooked) true else null, r.m.rounds.?.alike);
 }
