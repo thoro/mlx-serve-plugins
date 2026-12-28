@@ -149,6 +149,8 @@ builds with a switch for each part, not in this version. µs a round or step sav
 - Two numbers in a cell are two windows. A switch that changed nothing read -18 (19) and +34 (9) in them, and 0 with 4 users (95 % range: -44 to +44).
 - The first two parts together saved 626 µs a round with one user, and 823 with two users on code. Three and four users were not measured with them.
 - What all parts give together is not measured. In the trial builds each group ran without the other.
+- **One part of no measured use:** the experts of 5 rows of one request on the vector units (`HY41TP_ROWS_EXPERTS=0`), -35 µs a round of 5 rows with a standard error of
+  143. Another rounding.
 - **Words can change.** With `HY41TP_ROWS_PRODUCTS` a product of 2 to 8 rows gives each row the number it gets alone. In 0.3.12 it took MLX's kernel for few rows (2 to 5)
   or the matrix unit (6 to 8). Where two tokens score almost the same, the other one can win. The error against exact sums is at most 5 % above the
   matrix unit's. One user's plain steps and passes of more than 8 rows keep their numbers.
@@ -474,7 +476,7 @@ the replies for a seed stay the same. The Macs exchange the row and the token, w
 it is read when the model loads, on the Mac that takes the requests.
 ### Steps and rounds of a few rows
 
-`HY41TP_ROWS_ROUTER`, `HY41TP_ROWS_PRODUCTS`, `HY41TP_ROWS_HANDOVER`, `HY41TP_ROWS_WAIT`, `HY41TP_ROWS_TWICE` and `HY41TP_DRAFT_PICKS` are on unless they are set to anything but `1`. All
+`HY41TP_ROWS_ROUTER`, `HY41TP_ROWS_PRODUCTS`, `HY41TP_ROWS_HANDOVER`, `HY41TP_ROWS_WAIT`, `HY41TP_ROWS_TWICE`, `HY41TP_ROWS_EXPERTS` and `HY41TP_DRAFT_PICKS` are on unless they are set to anything but `1`. All
 switches of this kind are read when the model loads, and a form runs if both Macs have it on. The log says at load which ones are off. At the level
 `debug` each request ends with a `[rows]` line that counts the passes of 2 to 8 rows and what they launched.
 

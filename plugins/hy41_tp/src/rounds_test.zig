@@ -1992,8 +1992,8 @@ const Stacked = struct {
     const most_users = 4;
     const Shape = struct { users: usize, cap: u32, drawn: bool };
     const shapes = blk: {
-        var out: [8]Shape = undefined;
-        for ([_]struct { usize, u32 }{ .{ 1, 7 }, .{ 2, 3 }, .{ 3, 1 }, .{ 4, 1 } }, 0..) |x, i| for ([_]bool{ false, true }, 0..) |drawn, k| {
+        var out: [10]Shape = undefined;
+        for ([_]struct { usize, u32 }{ .{ 1, 7 }, .{ 1, 4 }, .{ 2, 3 }, .{ 3, 1 }, .{ 4, 1 } }, 0..) |x, i| for ([_]bool{ false, true }, 0..) |drawn, k| {
             out[2 * i + k] = .{ .users = x[0], .cap = x[1], .drawn = drawn };
         };
         break :blk out;
@@ -2021,6 +2021,7 @@ const Stacked = struct {
             // One layer of the wide pack's three goes over, and that is the one behind the begun layer 0; without a GPU the pack has six.
             .fourth => by.handed < by.layers - 1,
             .many => if (gpu) by.many > 0 else null,
+            .near => if (gpu and x.users == 1 and x.cap == 4) by.nears > 0 else null,
             .chain => if (gpu and x.users == 1) by.chained == by.drafts and by.drafts > 0 else null,
             .inside => if (gpu) by.waited > 0 else b.left > a.left,
             .again => if (gpu) by.twice > 0 else null,

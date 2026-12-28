@@ -95,6 +95,7 @@ fn expected(c: Call, mask: forms.Mask, gpu: bool, pair: bool, p: Pack) forms.Cou
         .rows = n,
         .layers = layers - cut,
         .routed = if (gpu and p.routed and has(mask, .route) != 0) layers - 1 - cut else 0,
+        .nears = if (gpu and n == 5 and c.who.len != 5 and has(mask, .near) != 0) layers - 1 - cut else 0,
         .handed = if (has(mask, .fourth) != 0) p.fourth else layers,
         .waited = if (gpu and pair) left(c, mask, p) else 0,
         // Two a layer and the head's, but for what has one row.
@@ -259,7 +260,7 @@ test "hy41_tp gpu forms: on the GPU too, with the release's widths: all together
     var b: Bench = undefined;
     try b.openOn(@import("fast/testkit.zig").stream(), .{ .bits = 4, .released = true, .wide = true }, null, null);
     defer b.close();
-    for ([_]u32{ 0, 2100 }) |behind| try expectForms(&b, only(&.{.many}), &.{only(&.{ .many, .route, .fourth, .again })}, true, behind);
+    for ([_]u32{ 0, 2100 }) |behind| try expectForms(&b, forms.rounding, &.{forms.rounding | only(&.{ .route, .fourth, .again })}, true, behind);
 }
 
 test "hy41_tp gpu forms: on the GPU too, with the release's widths: the streams made twice, alone and with all" {
