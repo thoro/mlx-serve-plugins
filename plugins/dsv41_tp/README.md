@@ -212,6 +212,7 @@ Two M5 Ultra with 80 GPU cores each, 28 December, new code, plain steps, in tria
 | 8 | 30.4 ms | -3.9 % | not used | – |
 | 32 | 60.3 ms | -1.5 % | not used | – |
 
+At 8 users the input and query launch lost about 0.4 ms a step in a short run (48 replies), and the other two showed no sure gain.
 The third column is the mean of three loads, with drafts off, greedy and with a temperature. The ranges are 95 %.
 
 ## Changes from 0.6.11 to 0.6.12

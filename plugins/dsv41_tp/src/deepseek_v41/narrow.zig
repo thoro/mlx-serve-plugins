@@ -15,7 +15,7 @@ const output_most = 5;
 /// wq_b on twice the threadgroups, in the same words, the drafter's launches too:
 const query_most = 3;
 /// Several users with a row each take the router and the output above and the fused projections of a solo round, whose rows have the words of a lone
-/// step's. 2 and 4 users were faster by 8 %; more were not measured on two Macs.
+/// step's. 2 and 4 users were faster by 8 %. At 8 the projections, two launches there, lost 0.4 ms a step and the other two showed no sure gain.
 const users_most = 4;
 
 /// What the ranks compare for a setting that is neither 0 nor 1.
