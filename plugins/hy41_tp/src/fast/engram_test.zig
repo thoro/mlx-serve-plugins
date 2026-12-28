@@ -261,3 +261,40 @@ test "hy41_tp gpu one row: a token's rows of all Engram tables in one launch are
     }
     try t.expect(!hidden);
 }
+
+test "hy41_tp one row: calls that an Engram launch does not take are declined by name" {
+    var g = l.Graph.init(t.allocator, tk.stream());
+    defer g.deinit();
+    var h = tk.Host.init(77);
+    defer h.deinit();
+    var c: Gate = undefined;
+    try c.init(&h, &g, 2, 1);
+    const silent = try g.zeros(&.{1}, .bool_);
+    const v = &c.table.vectors;
+    // Null on a GPU with kernels.
+    const why = ours.gateRefusal(g.s, c.x, v, &c.products, silent);
+    try t.expect(why == null or why == .no_gpu);
+    var x = c.x;
+    x.y = try g.astype(x.y, .float32);
+    try t.expectEqual(.streams, ours.gateRefusal(g.s, x, v, &c.products, silent));
+    const two: hc.Streams = .{ .h = try g.zeros(&.{ 2, hc.mult, width }, .float32), .gates = try g.zeros(&.{ 2, 2 * hc.mult }, .float32), .y = try g.zeros(&.{ 2, width }, .bfloat16), .norm = c.x.norm };
+    try t.expectEqual(.rows, ours.gateRefusal(g.s, two, v, &c.products, silent));
+    const wide: hc.Streams = .{ .h = try g.zeros(&.{ 1, hc.mult, 6144 }, .float32), .gates = c.x.gates, .y = try g.zeros(&.{ 1, 6144 }, .bfloat16), .norm = try g.zeros(&.{6144}, .float32) };
+    try t.expectEqual(.width, ours.gateRefusal(g.s, wide, v, &c.products, silent));
+    // As a pack holds the scales whose every vector is F32.
+    var other = v.*;
+    other.scale = try g.astype(v.scale, .float32);
+    try t.expectEqual(.formats, ours.gateRefusal(g.s, c.x, &other, &c.products, silent));
+    try t.expectEqual(.formats, ours.gateRefusal(g.s, c.x, v, &c.products, try g.zeros(&.{2}, .bool_)));
+
+    const table: ours.Hashed = .{ .names = try g.zeros(&.{9}, .int32), .codes = try g.zeros(&.{ 20, 6 }, .uint8), .scales = try g.zeros(&.{ 20, 1 }, .bfloat16) };
+    const laws = try g.zeros(&.{2 * (3 + 2 * 8)}, .int64);
+    const id = try g.zeros(&.{1}, .int32);
+    const past = try g.zeros(&.{2}, .int32);
+    try t.expectEqual(why, ours.hashRefusal(g.s, &.{ table, table }, laws, .{ 8, 16 }, id, past));
+    try t.expectEqual(.tables, ours.hashRefusal(g.s, &.{}, laws, .{ 8, 16 }, id, past));
+    try t.expectEqual(.tables, ours.hashRefusal(g.s, &@as([5]ours.Hashed, @splat(table)), laws, .{ 8, 16 }, id, past));
+    try t.expectEqual(.formats, ours.hashRefusal(g.s, &.{ table, table }, laws, .{ 0, 16 }, id, past));
+    try t.expectEqual(.formats, ours.hashRefusal(g.s, &.{ table, table }, laws, .{ 8, 16 }, try g.zeros(&.{1}, .uint32), past));
+    try t.expectEqual(.formats, ours.hashRefusal(g.s, &.{ table, .{ .names = table.names, .codes = table.codes, .scales = try g.zeros(&.{ 19, 1 }, .bfloat16) } }, laws, .{ 8, 16 }, id, past));
+}
