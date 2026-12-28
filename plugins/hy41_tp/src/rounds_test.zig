@@ -1985,7 +1985,7 @@ test "hy41_tp gap: gpu, at the release's widths rounds of 8 rows say the same wo
     }
 }
 
-/// The same draft rounds of 2 to 8 rows with all of `forms.zig` off, then on: what each says, the drafts behind it, the caches, and in every round what ran.
+/// The same draft rounds of 2 to 8 rows with the forms of `forms.zig` off that keep every word, then with all on: what each says, the drafts behind it, the caches, and in every round what ran.
 /// One rank of a pair, over a link that runs when MLX evaluates it.
 const Stacked = struct {
     const n = 6;
@@ -2020,6 +2020,7 @@ const Stacked = struct {
             .route => if (gpu) by.routed == by.layers - 1 else null,
             // One layer of the wide pack's three goes over, and that is the one behind the begun layer 0; without a GPU the pack has six.
             .fourth => by.handed < by.layers - 1,
+            .many => if (gpu) by.many > 0 else null,
             .chain => if (gpu and x.users == 1) by.chained == by.drafts and by.drafts > 0 else null,
             .inside => if (gpu) by.waited > 0 else b.left > a.left,
             .again => if (gpu) by.twice > 0 else null,
@@ -2152,7 +2153,7 @@ const Stacked = struct {
         const mask = try b.g.fromSlice(bool, &off, &.{words});
         for (shapes) |x| {
             errdefer std.debug.print("rank {d}, {any}\n", .{ rank, x });
-            forms.set(0);
+            forms.set(forms.rounding);
             // Rounds that keep nothing say what comes, a word each: near enough to what longer rounds say.
             var truth: [most_users][8 * n]u32 = @splat(@splat(banned));
             const alone = try run(&b, mask, x, gpu, null, false);
@@ -2171,7 +2172,7 @@ const Stacked = struct {
             for (std.enums.values(forms.Form)) |f| {
                 errdefer std.debug.print("without {s}\n", .{@tagName(f)});
                 forms.set(forms.every & ~(@as(forms.Mask, 1) << @intFromEnum(f)));
-                try testing.expectEqualDeep(want, try run(&b, mask, x, gpu, &truth, false));
+                if (forms.rounding & ~forms.own() == 0) try testing.expectEqualDeep(want, try run(&b, mask, x, gpu, &truth, false));
                 if (did(f, x, gpu, .{ .forms = .{}, .gap = .{}, .left = 0 }, .{ .forms = .{ .layers = 2 }, .gap = .{}, .left = 0 }) != null)
                     try testing.expectError(error.DidNotRun, run(&b, mask, x, gpu, &truth, true));
             }

@@ -164,7 +164,11 @@ fn expectForms(b: *Bench, base: forms.Mask, masks: []const forms.Mask, gpu: bool
                 } else x.* = try b.together(&g, cs, call.who, call.rows, call.counts);
                 try ops.eval(x.*);
                 own.* = (fast.waits.used.sums - sums.sums) - (fast.waits.used.handed - sums.handed);
-                const got = forms.count.since(was);
+                var got = forms.count.since(was);
+                // How many products a layer has depends on the pack; that there are some, and only where asked, does not.
+                const many = gpu and has(m, .many) != 0 and forms.few(rowsOf(call));
+                try testing.expectEqual(many, got.many > 0);
+                got.many = 0;
                 const want = expected(call, m, gpu, pair, pack);
                 errdefer std.debug.print("\nerror: FORMS: launched {any}\nerror: FORMS: expected {any}\n", .{ got, want });
                 try testing.expectEqual(want, got);
@@ -255,7 +259,7 @@ test "hy41_tp gpu forms: on the GPU too, with the release's widths: all together
     var b: Bench = undefined;
     try b.openOn(@import("fast/testkit.zig").stream(), .{ .bits = 4, .released = true, .wide = true }, null, null);
     defer b.close();
-    for ([_]u32{ 0, 2100 }) |behind| try expectForms(&b, 0, &.{only(&.{ .route, .fourth, .again })}, true, behind);
+    for ([_]u32{ 0, 2100 }) |behind| try expectForms(&b, only(&.{.many}), &.{only(&.{ .many, .route, .fourth, .again })}, true, behind);
 }
 
 test "hy41_tp gpu forms: on the GPU too, with the release's widths: the streams made twice, alone and with all" {

@@ -140,6 +140,7 @@ builds with a switch for each part, not in this version. µs a round or step sav
 | A round's first layer starts before its drafts are read | `HY41TP_ROUND_START=0` | 356 | – | rounds of fewer than 8 rows can differ |
 | The drafter runs behind the trunk | `HY41TP_DRAFT_BEHIND=0` | 270 | – | same |
 | The router, its pick and the weights in one launch | `HY41TP_ROWS_ROUTER=0` | not measured alone | 668 | same |
+| Every 8-bit product of 2 to 8 rows by one vector kernel | `HY41TP_ROWS_PRODUCTS=0` | 1,507 (151) | 396 | another rounding |
 | The new streams are made twice, not read back | `HY41TP_ROWS_TWICE=0` | 605 (37), 682 (42) | 483 | same |
 | A block's drafts are picked in fewer launches | `HY41TP_DRAFT_PICKS=0` | 277 (15), 259 (16) | – | same |
 | The launch that reads the Macs' sum waits for it itself | `HY41TP_ROWS_WAIT=0` | 230 (15), 231 (8) | 196 | same |
@@ -148,6 +149,9 @@ builds with a switch for each part, not in this version. µs a round or step sav
 - Two numbers in a cell are two windows. A switch that changed nothing read -18 (19) and +34 (9) in them, and 0 with 4 users (95 % range: -44 to +44).
 - The first two parts together saved 626 µs a round with one user, and 823 with two users on code. Three and four users were not measured with them.
 - What all parts give together is not measured. In the trial builds each group ran without the other.
+- **Words can change.** With `HY41TP_ROWS_PRODUCTS` a product of 2 to 8 rows gives each row the number it gets alone. In 0.3.12 it took MLX's kernel for few rows (2 to 5)
+  or the matrix unit (6 to 8). Where two tokens score almost the same, the other one can win. The error against exact sums is at most 5 % above the
+  matrix unit's. One user's plain steps and passes of more than 8 rows keep their numbers.
 - **A request with a temperature** takes one user's plain steps with one wait too, and the next step's first layers behind it (`HY41TP_SAMPLED=0`). Such a step
   took 8.61 ms, worked out from whole replies of a trial build. The replies for a seed stay the same.
 
@@ -470,7 +474,7 @@ the replies for a seed stay the same. The Macs exchange the row and the token, w
 it is read when the model loads, on the Mac that takes the requests.
 ### Steps and rounds of a few rows
 
-`HY41TP_ROWS_ROUTER`, `HY41TP_ROWS_HANDOVER`, `HY41TP_ROWS_WAIT`, `HY41TP_ROWS_TWICE` and `HY41TP_DRAFT_PICKS` are on unless they are set to anything but `1`. All
+`HY41TP_ROWS_ROUTER`, `HY41TP_ROWS_PRODUCTS`, `HY41TP_ROWS_HANDOVER`, `HY41TP_ROWS_WAIT`, `HY41TP_ROWS_TWICE` and `HY41TP_DRAFT_PICKS` are on unless they are set to anything but `1`. All
 switches of this kind are read when the model loads, and a form runs if both Macs have it on. The log says at load which ones are off. At the level
 `debug` each request ends with a `[rows]` line that counts the passes of 2 to 8 rows and what they launched.
 

@@ -4,6 +4,7 @@ const std = @import("std");
 const kit = @import("mlx_serve");
 const experts = @import("experts.zig");
 const ff = @import("../experts.zig");
+const few_forms = @import("../forms.zig");
 const l = @import("launch.zig");
 const round_rows = @import("../rounds.zig").max_rows;
 const tk = @import("testkit.zig");
@@ -190,6 +191,16 @@ fn inCalls(g: *l.Graph, w: *const experts.Weights, h: []const f32, ids: []const 
 }
 
 fn check(b: *Block, rows: usize, among: u32, look: []const usize) !void {
+    defer few_forms.set(few_forms.every);
+    // More rows than the forms are for run once: a second bank of weights costs memory.
+    for (@as([]const few_forms.Mask, if (rows <= few_forms.most_rows) &.{ 0, few_forms.every } else &.{0})) |mask| {
+        few_forms.set(mask);
+        errdefer std.debug.print("with the forms 0x{x}\n", .{mask});
+        try checkOnce(b, rows, among, look);
+    }
+}
+
+fn checkOnce(b: *Block, rows: usize, among: u32, look: []const usize) !void {
     var g = l.Graph.init(t.allocator, tk.stream());
     defer g.deinit();
     const w = try b.weights(&g);

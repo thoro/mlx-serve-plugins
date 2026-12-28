@@ -10,6 +10,9 @@ pub const Form = enum(u4) {
     route = 2,
     /// The same passes: the GPU gets the first layer and every fourth behind it, not each.
     fourth = 4,
+    /// Passes of 2 to 8 rows and the drafter's blocks: 8-bit products by a vector kernel that gives each row the words it has alone
+    /// (`fast.Packed.many`). Another rounding than without it: there MLX has a kernel of its own for 2 to 5 rows, and from 6 on the matrix unit has another.
+    many = 5,
     /// A lone block's drafts are picked one after the other in four launches and the confidence's few each (`fast.small.Chain`), not in some twenty.
     chain = 6,
     /// Passes of 2 to 8 rows on a pair: the launch that reads a sum of all rows waits for the link itself (`fast.waits`), as one row's does.
@@ -25,6 +28,7 @@ pub const Form = enum(u4) {
         return switch (f) {
             .route => "HY41TP_ROWS_ROUTER",
             .fourth => "HY41TP_ROWS_HANDOVER",
+            .many => "HY41TP_ROWS_PRODUCTS",
             .chain => "HY41TP_DRAFT_PICKS",
             .inside => "HY41TP_ROWS_WAIT",
             .again => "HY41TP_ROWS_TWICE",
@@ -43,6 +47,8 @@ pub fn mask(comptime forms: []const Form) Mask {
 }
 
 pub const every: Mask = mask(std.enums.values(Form));
+/// Those that change a number's last places. The others keep every word.
+pub const rounding: Mask = mask(&.{.many});
 
 var active: Mask = every;
 
@@ -107,6 +113,8 @@ pub const Count = struct {
     layers: u64 = 0,
     /// `route`'s launches.
     routed: u64 = 0,
+    /// `many`'s products.
+    many: u64 = 0,
     /// Hand-overs inside the passes.
     handed: u64 = 0,
     /// Streams' launches that waited for the link, and those that made the streams twice.
@@ -143,7 +151,7 @@ pub fn tell(slot: u32) void {
     };
     const n = count.since(S.was);
     S.was = count;
-    if (n.passes > 0) kit.log.debug("[rows] slot={d} passes {d} rows {d} layers {d} routed {d} handed {d} waited {d} twice {d} drafts {d} chained {d}\n", .{ slot, n.passes, n.rows, n.layers, n.routed, n.handed, n.waited, n.twice, n.drafts, n.chained });
+    if (n.passes > 0) kit.log.debug("[rows] slot={d} passes {d} rows {d} layers {d} routed {d} many {d} handed {d} waited {d} twice {d} drafts {d} chained {d}\n", .{ slot, n.passes, n.rows, n.layers, n.routed, n.many, n.handed, n.waited, n.twice, n.drafts, n.chained });
 }
 
 test "hy41_tp forms: only 2 to 8 rows ask" {
