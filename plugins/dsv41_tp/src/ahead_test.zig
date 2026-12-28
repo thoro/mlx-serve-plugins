@@ -150,8 +150,8 @@ fn Steps(comptime P: type) type {
         tally: [2]P.early.Tally = undefined,
 
         pub fn run(o: *@This(), r: usize, m: *P.Model) !void {
-            P.early.set(P.early.plain);
-            defer P.early.set(0);
+            P.early.set(true);
+            defer P.early.set(false);
             pair_test.widerLaunches(o.wider);
             defer pair_test.widerLaunches(false);
             m.mdl.ahead = o.layers[r];
@@ -179,10 +179,10 @@ fn Steps(comptime P: type) type {
                 const f: abi.Forward = .{ .mode = .decode, .rows = 1, .tokens = .of(&.{id}), .slots = .of(&.{1}), .positions = .of(&.{pos}), .accept_cap = 0, .stop_ids = if (t == o.events.stop) .of(&stops) else .{} };
                 var out: abi.ForwardOut = .{};
                 if (o.broken != none) try P.plain(m, &f, &out) else try testing.expect(P.drafter.step(m, &f, &out).isOk());
-                if (o.fault != .none and m.first.rows == 1) o.fault.plant(m.slots.get(1).?, &m.first.begun);
+                if (o.fault != .none and m.first.there) o.fault.plant(m.slots.get(1).?, &m.first.begun);
                 try testing.expectEqual(pos + 1, out.round.position);
                 id = out.round.next_token;
-                if (t == o.events.stop and id < stops.len) try testing.expectEqual(0, m.first.rows);
+                if (t == o.events.stop and id < stops.len) try testing.expect(!m.first.there);
                 o.ids[r][t] = id;
                 o.left[r][t] = try draft_test.digest(m.mdl, m.slots.get(1).?);
             }

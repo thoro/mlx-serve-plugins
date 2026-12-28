@@ -2168,14 +2168,6 @@ pub const Ring = struct {
         return sc.take(self.buf, try sc.ints(idx[0 .. hi - lo], &.{ci(hi - lo)}), 0);
     }
 
-    /// The `n` rows before the position `end`, an int32 scalar the host need not know; at least `n` of them are written.
-    pub fn readBefore(self: *const Ring, sc: *Scope, end: A, n: usize) !A {
-        std.debug.assert(n <= self.cap);
-        var back: [512]i32 = undefined;
-        for (back[0..n], 0..) |*b, k| b.* = @as(i32, @intCast(k)) - @as(i32, @intCast(n));
-        const at = try sc.add(try sc.ints(back[0..n], &.{ci(n)}), end);
-        return sc.take(self.buf, try sc.op2(mlx.mlx_remainder, at, try sc.i(ci(self.cap))), 0);
-    }
 };
 
 pub const LState = struct {
@@ -2295,8 +2287,6 @@ pub const State = struct {
     /// How often this request kept drafts of each confidence.
     calib: rounds.Calibration = .{ .head = true },
     copies: rounds.CopyStats = .{},
-    /// `start.shadow`'s blocks.
-    watch: @import("shadow.zig").Watch = .{},
     /// What `start` did for this request.
     tally: @import("start.zig").Tally = .{},
     verify: ?Verify = null,
@@ -5845,10 +5835,10 @@ pub const Before = struct {
     }
 };
 
-/// The first layers of a request's next rows, submitted before the host knew their tokens: what the last of them hands down.
+/// The first layers of a request's next plain step, submitted before the host knew its token: what the last of them hands down.
 /// Their window rows lie past the state's end, in the ring's slack, and their compressed rows and keys past the rows in use,
 /// where the next write of those positions replaces them. What else a layer moves stands here until a step takes the layers
-/// (`adopt`). So a begun part that is not used is only let go. Behind layer 0 it is one plain step's.
+/// (`adopt`). So a begun part that is not used is only let go.
 pub const Begun = struct {
     x: A = none,
     pre: A = none,
@@ -5890,10 +5880,10 @@ pub fn aheadLayers(m: *const Dsv41Model) usize {
     return @max(n, 1);
 }
 
-/// Whether layer 0 of `st`'s next `rows` rows can run ahead: it moves nothing but its window, and reads no table. A state
+/// Whether layer 0 of `st`'s next row can run ahead: it moves nothing but its window, and reads no table. A state
 /// stays `armed` past its prompt, which says nothing here: what a prompt reads ahead are table rows.
-pub fn canBegin(m: *const Dsv41Model, st: *const State, rows: usize) bool {
-    if (m.n_layers < 2 or m.ratio(0) != 0 or rows > RING_SLACK) return false;
+pub fn canBegin(m: *const Dsv41Model, st: *const State) bool {
+    if (m.n_layers < 2 or m.ratio(0) != 0) return false;
     if (st.ablation != null or st.verify != null or st.decoder_stale) return false;
     for (m.engrams) |e| if (e.layer == 0) return false;
     return if (m.dspark) |*d| d.target(0) == null else true;
@@ -5922,7 +5912,7 @@ pub fn enterTokens(sc: *Scope, m: *Dsv41Model, sp: *const Spans, ids: A) !void {
 /// Submits the first `layers` layers (`aheadLayers`) of the plain step after `st`'s last one, on the token `id` (int32 `[1]`)
 /// that step picked. The state stays as it is. `out.late`: the tables' rows, where one of the layers reads the first's.
 pub fn beginStep(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, id: A, layers: usize, out: *Begun) !void {
-    std.debug.assert(canBegin(m, st, 1) and layers <= early_work.most_ahead);
+    std.debug.assert(canBegin(m, st) and layers <= early_work.most_ahead);
     m.ablation = try .one(gpa, st);
     defer m.ablation.close(gpa);
     var held: [4]A = @splat(none);

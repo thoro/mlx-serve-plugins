@@ -406,16 +406,14 @@ pub fn step(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []co
         if (st.decoder_stale) return error.Dsv41DecodeOnStaleState;
         if (std.mem.indexOfScalar(*State, states[0..k], st) != null) return error.Dsv41BatchState;
     }
-    return run(m, gpa, states, ids, N, null, null);
+    return run(m, gpa, states, ids, N, null);
 }
 
 pub const Block = struct { st: *State, ids: []const u32, law: sampled.Law = .{} };
 
 /// Open one verify per slot. Each caller-owned result covers just its block. Greedy steps supply
 /// a greedy_mask (possibly empty) for token ids, drawn by each block's law. Split verifies need full logits.
-/// `begun`: the lone block's layer 0, submitted early for at least its rows (`begin`).
-pub fn verify(m: *Model, gpa: std.mem.Allocator, blocks: []const Block, results: []A, greedy_mask: ?A, begun: ?*const dsv41.Begun) !void {
-    std.debug.assert(begun == null or blocks.len == 1);
+pub fn verify(m: *Model, gpa: std.mem.Allocator, blocks: []const Block, results: []A, greedy_mask: ?A) !void {
     if (blocks.len == 0 or blocks.len > round.max_slots or blocks.len != results.len) return error.Dsv41BatchWidth;
     var total: usize = 0;
     for (blocks) |block| total += block.ids.len;
@@ -441,7 +439,7 @@ pub fn verify(m: *Model, gpa: std.mem.Allocator, blocks: []const Block, results:
     }
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
-    const all = try sc.keep(try run(m, gpa, states[0..n], ids[0..n], blocks.len, greedy_mask, begun));
+    const all = try sc.keep(try run(m, gpa, states[0..n], ids[0..n], blocks.len, greedy_mask));
     var lo: usize = 0;
     for (blocks, results) |block, *out| {
         const hi = lo + block.ids.len;
@@ -451,35 +449,7 @@ pub fn verify(m: *Model, gpa: std.mem.Allocator, blocks: []const Block, results:
     for (results) |*out| out.* = sc.out(out.*);
 }
 
-/// Submits layer 0 of a lone request's next round: `ids` (int32 `[rows]`, evaluated or not) at `st`'s end. The round takes
-/// the leading rows it keeps of the stream it leaves.
-pub fn begin(m: *Model, gpa: std.mem.Allocator, st: *State, ids: A, out: *dsv41.Begun) !void {
-    const n = dim(ids, 0);
-    std.debug.assert(dsv41.canBegin(m, st, n));
-    var states: [verify_rows]*State = @splat(st);
-    var at: [verify_rows]usize = undefined;
-    for (at[0..n], st.n..) |*p, pos| p.* = pos;
-    m.ablation = try .rows(gpa, states[0..n]);
-    defer m.ablation.close(gpa);
-    // The layer writes a verify's rows as one block. It pools none, so what it notes for a rewind stays empty.
-    var pend: [2 * verify_rows]A = @splat(none);
-    st.verify = .{ .n0 = st.n, .rows = n, .pend = &pend };
-    defer st.verify = null;
-    var held: [4]A = @splat(none);
-    defer for (&held) |*x| dsv41.hold(x, none);
-    var sp = dsv41.spansOf(&held, 1, n, n, 0);
-    var b: Step = .{ .slots = 1, .states = states[0..n], .at = at[0..n], .sp = &sp };
-    defer b.deinit();
-    var sc = Scope.init(gpa, m.s);
-    defer sc.deinit();
-    try dsv41.enterTokens(&sc, m, &sp, ids);
-    try layer(&sc, m, &b, 0, false);
-    try dsv41.asyncEvalAll(&.{ sp.xs[0], sp.pres[0], st.layers[0].win.buf });
-    dsv41.hold(&out.x, sp.xs[0]);
-    dsv41.hold(&out.pre, sp.pres[0]);
-}
-
-fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u32, slots: usize, greedy_mask: ?A, begun: ?*const dsv41.Begun) !A {
+fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u32, slots: usize, greedy_mask: ?A) !A {
     const N = states.len;
     m.ablation = try .rows(gpa, states);
     defer m.ablation.close(gpa);
@@ -516,21 +486,16 @@ fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u
     {
         var sc = Scope.init(gpa, m.s);
         defer sc.deinit();
-        if (begun) |g| {
-            dsv41.hold(&sp.xs[0], try sc.slice(g.x, 0, 0, N));
-            dsv41.hold(&sp.pres[0], try sc.slice(g.pre, 0, 0, N));
-        } else try dsv41.enterTokens(&sc, m, &sp, try sc.ints(@ptrCast(ids), &.{ci(N)}));
+        try dsv41.enterTokens(&sc, m, &sp, try sc.ints(@ptrCast(ids), &.{ci(N)}));
     }
-    if (begun != null) try sp.sendEngram(0);
 
     var ev: std.ArrayList(A) = .empty;
     defer ev.deinit(gpa);
-    const first: usize = @intFromBool(begun != null);
     // Up to eight rows leave the GPU's hand-overs further apart, as a row alone does. Both ranks run the same rows.
     const few = N <= few_rows;
     // The first layer whose states no evaluation has been asked for.
-    var behind = first;
-    for (first..m.n_layers) |li| {
+    var behind: usize = 0;
+    for (0..m.n_layers) |li| {
         // The prefetch reader is already running. Layer zero can use its own
         // inputs before the packet for layer one becomes available.
         const overlap = li == 0 and prefetch != null and m.engrams[0].layer == 1 and mlx.streamIsGpu(m.s);
@@ -539,7 +504,7 @@ fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u
         defer sc.deinit();
         try layer(&sc, m, &b, li, overlap);
         // As one request's step: the layers go to the GPU as they are built. The step's end takes what is left.
-        if (!dsv41.handsOver(m, few, li - first)) continue;
+        if (!dsv41.handsOver(m, few, li)) continue;
         ev.clearRetainingCapacity();
         try ev.appendSlice(gpa, &.{ sp.xs[0], sp.pres[0] });
         for (states, b.topks[0..N], b.cands[0..N], 0..) |st, t, c, k| {

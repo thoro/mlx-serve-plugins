@@ -186,6 +186,22 @@ The vote acts only in rounds of 33 rows and more. One user never has that many, 
 
 Prompts of 256K and 512K tokens were last measured for [`pair-20261227`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261227).
 
+## Changes from 0.6.6 to 0.6.7
+
+- **A slow drive no longer ends the pair.** In a plain step of one user the rows of both Engram tables come late, while the GPUs already work. 0.6.5 and
+  0.6.6 waited 1 s for them, and then the step failed on both Macs. Now the wait ends 250 ms after the read began. Both Macs then run that step again from the
+  state before it, with reads the host waits for, as long as the drive takes. The words stay the same. Each time both logs say so: `Engram rows for
+  a plain step, rank 0: there, rank 1: not there after 250 ms; the step ran again with reads the host waits for, in N ms`. A read that fails there too ends the
+  request as before.
+- Why 250 ms: while a row is missing the GPUs of both Macs stand still, for everyone. Running a step again costs about as much as a step, some 10 ms, and the
+  drive's time. So a longer wait gains nothing.
+- **What the limit on a launch's wait covers.** A launch that waits for the other Mac's part itself gives up after 6,500,000 looks, about 2.7 s (1.6 to 3.3 s by how
+  long a look takes), and both servers end. Only steps of one row have such launches. The first 2,000 waits of a server have no limit, since the other Mac may
+  still compile its kernels. The layers in front of a table that the host waits for leave the wait to MLX, which has no limit of its own, and so do steps
+  of several rows. New in this version is the part about the table: before, a slow read there could trip the limit.
+- `DSV41TP_START` is `0` or `1`. The parts 2, 4 and 8 are gone.
+- The `[start]` line at a request's end is in the log at level `debug` only.
+
 ## Changes from 0.6.5 to 0.6.6
 
 One user without drafts gets each token sooner once more, in the same words. Two M5 Ultra with 80 GPU cores each, 28 December, greedy, µs a token saved by
@@ -303,17 +319,11 @@ free memory was 24 % and 18 %, and nothing was swapped out.
 ## A setting
 
 `DSV41TP_START` submits work before the host has read the token it follows, for one request alone. It is `1` unless set, `0`
-switches all of it off, and both Macs need the same value, a sum of 1, 2, 4 and 8. The speed of 2 and 4 is not measured:
+switches it off, and both Macs need the same value. A greedy plain step then waits for the GPU once, and up to four layers of the next step run
+behind it, with the same tokens. It needs a server that knows `NativeDrafter.plain_rounds`. With a library built for any other it stays off.
 
-| Part | Effect |
-|---|---|
-| `1` | A greedy plain step waits for the GPU once, and up to four layers of the next step run behind it. Needs a server that knows `NativeDrafter.plain_rounds`; with a library built for any other it stays off. Same tokens. |
-| `2` | A draft round starts the next drafts before the host has read the last ones' result. Same tokens. |
-| `4` | Layer 0 of the next round runs before the host has chosen how many drafts it verifies. Rounds like a wider round, so a reply can differ. |
-| `8` | Plain steps draft too, nothing uses the drafts, and rank 0 logs a `[shadow]` line for each block. Slower: for counting only. |
-
-With it on, each request ends with a `[start]` line in both logs: the plain steps that waited once, how many next steps they
-began, took and threw away, the same for the draft rounds, the rounds that started the next drafts early, and the layers all plain steps began.
+With it on, each request ends with a `[start]` line in both logs, at level `debug`: the plain steps that waited once, how many next steps they
+began, took and threw away, the layers they began, and the steps that ran again for want of a late row.
 
 ## Changes from 0.5.1 to 0.6.0
 

@@ -237,67 +237,20 @@ fn commitParts(sc: *Scope, m: *Model, parts: []const Part) !void {
 /// this batch. The stages share projections and sums, the Markov chains share one gather per position.
 pub fn draft(m: *Model, gpa: std.mem.Allocator, states: []const *State, first: []const u32, blocks: []const ?*round.Block, B: usize) !void {
     if (states.len == 0) return;
-    const picked = try propose(m, gpa, states, first, B, null);
+    const picked = try propose(m, gpa, states, first, B);
     defer _ = mlx.mlx_array_free(picked);
     try read(picked, blocks, B);
 }
 
 /// `draft` submitted and not waited for: `read` takes the words. The caller frees them.
 pub fn submit(m: *Model, gpa: std.mem.Allocator, states: []const *State, first: []const u32, B: usize) !A {
-    const picked = try propose(m, gpa, states, first, B, null);
+    const picked = try propose(m, gpa, states, first, B);
     errdefer _ = mlx.mlx_array_free(picked);
     try dsv41.asyncEvalAll(&.{picked});
     return picked;
 }
 
-/// A lone request's next token (int32 `[1]`) and its position (int32 scalar), still on the GPU.
-pub const Free = struct { id: A, pos: A };
-
-/// Whether a lone request that commits at least one token after `n` can draft from a `Free`: its window is full whatever
-/// the round keeps, so only the position moves.
-pub fn canFree(m: *const Model, st: *const State, n: usize) bool {
-    return st.ds.len == 0 or n + 1 >= m.cfg.sliding_window;
-}
-
-/// The free token behind a verify of `drafts` at `n0`, whose picks are `best` (int32, a row each): the pick after the
-/// last kept draft, by `round.kept`'s rule.
-pub fn freeAfter(sc: *Scope, best: A, drafts: []const u32, n0: usize) !Free {
-    var want: [round.max_drafts + 1]i32 = undefined;
-    for (drafts, want[0..drafts.len]) |d, *w| w.* = ci(d);
-    want[drafts.len] = -1; // no pick: the last row never agrees
-    const rows = drafts.len + 1;
-    const flat = try sc.reshape(best, &.{ci(rows)});
-    const same = try sc.op2(mlx.mlx_equal, flat, try sc.ints(want[0..rows], &.{ci(rows)}));
-    const kept = try sc.astype(try argmax(sc, try sc.sub(try sc.i(1), try sc.astype(same, .int32))), .int32);
-    return .{ .id = try sc.take(flat, try sc.reshape(kept, &.{1}), 0), .pos = try sc.add(kept, try sc.i(ci(n0 + 1))) };
-}
-
-/// `submit` for a lone request whose next token is still on the GPU. The rows of `st`'s open verify all go into the
-/// windows first: those past the kept ones lie in the ring's slack.
-pub fn submitFree(m: *Model, gpa: std.mem.Allocator, st: *State, free: Free, B: usize) !A {
-    const v = &st.verify.?;
-    if (v.main.ctx != null) {
-        var sc = Scope.init(gpa, m.s);
-        defer sc.deinit();
-        if (v.rows == 1) try commitMain(&sc, m, st, v.main, v.n0) else try commitPrefix(&sc, m, st, v.main, v.n0);
-        try st.evalDrafter();
-        dsv41.hold(&v.main, none);
-    }
-    const picked = try propose(m, gpa, &.{st}, &.{0}, B, free);
-    errdefer _ = mlx.mlx_array_free(picked);
-    try dsv41.asyncEvalAll(&.{picked});
-    return picked;
-}
-
-/// The tokens of a lone request's next round, int32 `[1 + B]`: `id`, then the drafts in `picked`, none read yet.
-pub fn roundIds(sc: *Scope, id: A, picked: A, B: usize) !A {
-    const pairs = try sc.reshape(picked, &.{ ci(B), 2 });
-    const drafts = try sc.astype(try sc.reshape(try sc.slice(pairs, 1, 0, 1), &.{ci(B)}), .int32);
-    return sc.concat(&.{ id, drafts }, 0);
-}
-
-/// `first` and the states' ends are read off the host's, or for a lone request off `free`.
-fn propose(m: *Model, gpa: std.mem.Allocator, states: []const *State, first: []const u32, B: usize, free: ?Free) !A {
+fn propose(m: *Model, gpa: std.mem.Allocator, states: []const *State, first: []const u32, B: usize) !A {
     const d = &m.dspark.?;
     const c = &m.cfg;
     std.debug.assert(B > 0 and B <= d.block);
@@ -309,16 +262,14 @@ fn propose(m: *Model, gpa: std.mem.Allocator, states: []const *State, first: []c
         if (st.decoder_stale) return error.Dsv41DecodeOnStaleState;
         ids[i * B] = @intCast(t1);
     }
-    const known = try sc.ints(ids[0 .. N * B], &.{ci(N * B)});
-    const all = if (free) |f| (if (B == 1) f.id else try sc.concat(&.{ f.id, try sc.slice(known, 0, 1, B) }, 0)) else known;
-    const emb = try m.embed.rows(&sc, all, m.act);
+    const emb = try m.embed.rows(&sc, try sc.ints(ids[0 .. N * B], &.{ci(N * B)}), m.act);
     var x = try sc.broadcast(try sc.expand(emb, 1), &.{ ci(N * B), ci(c.dsv4_hc_mult), ci(c.hidden_size) });
     var pre = try dsv41.onehotPre(&sc, m, N * B);
     for (d.stages, 0..) |*ly, si| {
-        x = try stage(&sc, m, ly, states, si, x, &pre, if (free) |f| f.pos else null);
+        x = try stage(&sc, m, ly, states, si, x, &pre);
         try dsv41.asyncEvalAll(&.{ x, pre });
     }
-    return sc.out(try pickIds(&sc, m, try dsv41.hcCollapse(&sc, x, pre), if (free) |f| f.id else try sc.ints(@ptrCast(first), &.{ci(N)})));
+    return sc.out(try pickIds(&sc, m, try dsv41.hcCollapse(&sc, x, pre), try sc.ints(@ptrCast(first), &.{ci(N)})));
 }
 
 /// Waits for a group's words. `blocks` has an entry for each of its slots, null where the block is no longer wanted.
@@ -335,9 +286,9 @@ pub fn read(picked: A, blocks: []const ?*round.Block, B: usize) !void {
     }
 }
 
-fn stage(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si: usize, x: A, pre: *A, end: ?A) !A {
+fn stage(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si: usize, x: A, pre: *A) !A {
     var sa: dsv41.Split = undefined;
-    const ao = try attention(sc, m, ly, states, si, x, pre.*, &sa, end);
+    const ao = try attention(sc, m, ly, states, si, x, pre.*, &sa);
     const y = try dsv41.tpSum(sc, m, ao);
     const pf = try dsv41.hcExpandPreNorm(sc, m, x, y, &sa, sa.pre, &ly.hc_ffn, ly.ffn_norm);
     pre.* = pf.sp.pre;
@@ -352,9 +303,8 @@ fn stage(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si: us
 }
 
 /// Draft positions are contiguous within each slot. A launch can cross a slot boundary,
-/// but every query attends to its own committed window and its entire proposal block. `end`: a lone state's, where the
-/// host does not know it yet.
-fn attention(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si: usize, x: A, pre: A, sa: *dsv41.Split, end: ?A) !A {
+/// but every query attends to its own committed window and its entire proposal block.
+fn attention(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si: usize, x: A, pre: A, sa: *dsv41.Split) !A {
     const n = dim(x, 0);
     const B = @divExact(n, states.len);
     const few = states.len > 1 and n <= dsv41.region_rows;
@@ -400,9 +350,9 @@ fn attention(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si
             .kv = try sc.slice(rows.kv, 0, i * B, (i + 1) * B),
             .qr = none,
         };
-        const pj = if (runs != null) mine else try dsv41.ropeProj(sc, m, ly, m.rope_plain.fwd, mine, end orelse try sc.i(ci(st.n)));
+        const pj = if (runs != null) mine else try dsv41.ropeProj(sc, m, ly, m.rope_plain.fwd, mine, try sc.i(ci(st.n)));
         const window: usize = m.cfg.sliding_window;
-        const seen = if (end) |e| try st.ds[si].readBefore(sc, e, window) else try st.ds[si].read(sc, st.n - @min(st.n, window), st.n);
+        const seen = try st.ds[si].read(sc, st.n - @min(st.n, window), st.n);
         block.* = try blockScores(sc, m, ly, seen, pj);
     }
     if (few) {
@@ -420,7 +370,7 @@ fn attention(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si
     for (states, blocks[0..states.len], heads[0..states.len]) |st, block, *h| {
         const total = try sc.add(block.sum, try sc.op1(mlx.mlx_exp, try sc.sub(ly.sink, block.top)));
         const normalized = try sc.astype(try sc.div(block.acc, total), m.act);
-        h.* = try dsv41.ropeTail(sc, m, normalized, m.rope_plain.inv, end orelse try sc.i(ci(st.n)), 1.0);
+        h.* = try dsv41.ropeTail(sc, m, normalized, m.rope_plain.inv, try sc.i(ci(st.n)), 1.0);
     }
     const joined = try sc.concat(heads[0..states.len], 0);
     return dsv41.attnOutRoped(sc, m, ly, joined);
@@ -614,37 +564,6 @@ pub fn rankBest(sc: *Scope, part: *const dsv41.HeadPart, gathered: A) !A {
     const local = try sc.astype(try sc.takeAlong(ids, rank, 0), .int32);
     const offset = try sc.mul(try sc.astype(rank, .int32), try sc.i(ci(part.rows)));
     return sc.reshape(try sc.add(local, offset), &.{ci(rows)});
-}
-
-test "dsv41_tp free token: the GPU's accept count, token and position are the host's, and the window ends there" {
-    const t = std.testing;
-    const s = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(s);
-    var sc = Scope.init(t.allocator, s);
-    defer sc.deinit();
-    const cap = 144;
-    var cells: [cap]i32 = undefined;
-    for (&cells, 0..) |*c, k| c.* = @intCast(k);
-    const ring: dsv41.Ring = .{ .buf = try sc.ints(&cells, &.{ cap, 1 }), .cap = cap, .width = 1 };
-    const cases = [_]struct { best: []const i32, drafts: []const u32 }{
-        .{ .best = &.{7}, .drafts = &.{} },
-        .{ .best = &.{ 9, 2, 4 }, .drafts = &.{ 9, 2 } },
-        .{ .best = &.{ 9, 2, 4 }, .drafts = &.{ 9, 3 } },
-        // Right again behind a wrong one.
-        .{ .best = &.{ 9, 2, 4, 1 }, .drafts = &.{ 8, 2, 4 } },
-        .{ .best = &.{ 0, 0, 0, 0, 0, 0 }, .drafts = &.{ 0, 0, 0, 0, 0 } },
-    };
-    for (cases) |c| for ([_]usize{ 127, 143, 288, 5000 }) |n0| {
-        const kept = round.kept(c.best, c.drafts);
-        const free = try freeAfter(&sc, try sc.ints(c.best, &.{ci(c.best.len)}), c.drafts, n0);
-        const end = n0 + 1 + kept;
-        const got = try ring.readBefore(&sc, free.pos, 128);
-        const want = try ring.read(&sc, end - 128, end);
-        try dsv41.evalAll(&.{ free.id, free.pos, got, want });
-        try t.expectEqual(c.best[kept], (mlx.mlx_array_data_int32(free.id) orelse return error.NoData)[0]);
-        try t.expectEqual(end, @as(usize, @intCast((mlx.mlx_array_data_int32(free.pos) orelse return error.NoData)[0])));
-        try t.expectEqualSlices(i32, (mlx.mlx_array_data_int32(want) orelse return error.NoData)[0..128], (mlx.mlx_array_data_int32(got) orelse return error.NoData)[0..128]);
-    };
 }
 
 test "dsv41_tp solo greedy: rank-local winners agree with the full masked vocabulary, including ties and padding" {
