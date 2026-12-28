@@ -530,7 +530,7 @@ pub fn greedyHead(sc: *Scope, m: *const Model, logits: A, mask: A) !A {
         const kept = if (mask.ctx == null) all else try sc.where(mask, try sc.f(-std.math.inf(f32)), all);
         return sc.astype(try argmax(sc, kept), .int32);
     }
-    if (!sc.lone) return joinBest(sc, m, try localBest(sc, part, logits, mask));
+    if (!sc.lone or !m.dec.made.best) return joinBest(sc, m, try localBest(sc, part, logits, mask));
     // Either form of a rank's best has the same words, and the ranks gather once either way.
     const best = try ends.best(sc, m.dec.ends.best, part, logits, mask) orelse return joinBest(sc, m, try localBest(sc, part, logits, mask));
     return joinOne(sc, m, best);
@@ -541,7 +541,8 @@ fn joinOne(sc: *Scope, m: *const Model, best: A) !A {
     const part = &m.head_part;
     const gather = dsv41.clusterHooks().tp_gather orelse return error.DsvTpNotJoined;
     const all = try sc.keep(try gather(best));
-    return try ends.token(sc, m.dec.ends.token, part, all) orelse rankBest(sc, part, all);
+    if (m.dec.made.token) if (try ends.token(sc, m.dec.ends.token, part, all)) |id| return id;
+    return rankBest(sc, part, all);
 }
 
 /// `greedyHead` of the lone normed row `xn` without the head's product (decode/head4.zig). With `HeadPart.shares` the ranks gather once more, so then both

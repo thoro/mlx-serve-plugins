@@ -194,8 +194,11 @@ Prompts of 256K and 512K tokens were last measured for [`pair-20261227`](https:/
 
 ## Changes from 0.6.10 to 0.6.11
 
-Only the log is new. It says at load if `DSV41TP_START` is `0` or the library was built for a server without `plain_rounds`, and once if the server sends plain
+The log says at load if `DSV41TP_START` is `0` or the library was built for a server without `plain_rounds`, and once if the server sends plain
 steps without asking for `plain_rounds`. In 0.6.10 plain steps were slower then and no line said why.
+
+The load also makes the kernels that pick one user's greedy token, with and without blocked tokens. Before, the first greedy reply waited for Metal's
+compiler. How long was not measured. If one cannot be compiled, a slower way gives the same token, and the log says so.
 
 ## Changes from 0.6.9 to 0.6.10
 

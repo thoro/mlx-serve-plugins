@@ -235,8 +235,9 @@ const Floors = enum(i32) {
     no_kernels,
     shared,
 
-    fn of(part: *const dsv41.HeadPart) Floors {
-        if (part.upper != null) return if (head4.canShare()) .shared else .no_kernels;
+    fn of(m: *const dsv41.Dsv41Model) Floors {
+        const part = &m.head_part;
+        if (part.upper != null) return if (head4.canShare() and m.dec.made.pair) .shared else .no_kernels;
         return if (part.without == .no_room) .no_room else .unserved;
     }
 
@@ -253,8 +254,8 @@ const Floors = enum(i32) {
         return switch (f) {
             .lost => "its load failed",
             .no_room => "has no room for the head's second copy in 4 bits, so neither Mac uses one: every token comes from the whole head",
-            .unserved => "cannot make the head's second copy in 4 bits, so neither Mac uses one: every token comes from the whole head",
-            .no_kernels => "cannot tell the other what its half of the head reaches, its server's MLX has no kernels for it: neither Mac does",
+            .unserved => "cannot make the head's second copy in 4 bits or its kernels, so neither Mac uses one: every token comes from the whole head",
+            .no_kernels => "cannot tell the other what its half of the head reaches, its server's MLX has no kernels for it or Metal did not make them: neither Mac does",
             .shared => "",
         };
     }
@@ -283,7 +284,7 @@ fn agreeOnFloors(mine: Floors, out: *Verdict) !struct { to: Floors, rank: ?usize
 
 /// Behind the load: the ranks use of the head's short way (`dspark.shortHead`) what both can.
 fn shareFloors(m: *Model, out: *Verdict) !void {
-    return shareAs(m, .of(&m.mdl.head_part), out);
+    return shareAs(m, .of(m.mdl), out);
 }
 
 fn shareAs(m: *Model, mine: Floors, out: *Verdict) !void {
@@ -291,8 +292,10 @@ fn shareAs(m: *Model, mine: Floors, out: *Verdict) !void {
     const agreed = try agreeOnFloors(mine, out);
     part.shares = agreed.to == .shared;
     if (agreed.to.both() == .neither) dsv41.dropUpper(m.mdl);
+    // The load made the texts of what this rank can by itself.
+    if (out.isOk() and agreed.to.both() != mine.both()) try dsv41.warmPick(m.mdl, part.shares);
     if (!out.isOk() or part.upper == null or agreed.rank != null) return;
-    kit.log.info("dsv41_tp: one user's token, each Mac's half of the head tells the other what its best column reaches: {s}\n", .{if (part.shares) "on" else "off, the servers' MLX has no kernels for it"});
+    kit.log.info("dsv41_tp: one user's token, each Mac's half of the head tells the other what its best column reaches: {s}\n", .{if (part.shares) "on" else "off, the servers' MLX has no kernels for it or Metal did not make them"});
 }
 
 /// What a rank finds before it reads any weight. Each refusal names itself the same way on both ranks.
@@ -1813,6 +1816,10 @@ test "dsv41_tp lone row: wo_b on the kit's kernel stays within its rounding" {
 
 test "dsv41_tp lone row, head: the token's score and column without the head's whole product are those with it, also of equal, blocked, hidden and infinite ones" {
     try head4_test.short(Driven, fixture.v41ReleaseFiles);
+}
+
+test "dsv41_tp lone row, head: a text of the pick that the load cannot compile leaves the next slower way, with the same token" {
+    try head4_test.unmade(Driven, fixture.v41ReleaseFiles);
 }
 
 test "dsv41_tp lone row, head: planted faults in its launches show" {

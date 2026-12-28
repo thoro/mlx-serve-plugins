@@ -1835,6 +1835,11 @@ pub const Made = struct {
     first: bool = false,
     /// `Dec.attn_live`.
     live: bool = false,
+    /// What picks a greedy row's token (`warmPick`), true until a load finds that it cannot be made: `head4`'s launches of ranks that share their
+    /// floors, `ends.best` and `ends.token`.
+    pair: bool = true,
+    best: bool = true,
+    token: bool = true,
 };
 
 /// Compiles a lone row's texts for each count of splits, each by itself over zeros. One that cannot be made leaves the text that it replaces in its
@@ -1842,6 +1847,7 @@ pub const Made = struct {
 pub fn warmLone(m: *Dsv41Model) !void {
     m.dec.made = .{};
     if (!mlx.streamIsGpu(m.s)) return;
+    try warmPick(m, dkern.head4.canShare());
     const start = crt.monotonicMs();
     const li = for (m.layers[0..m.n_layers], 0..) |*ly, i| {
         if (ly.ratio > 0) break i;
@@ -1858,6 +1864,84 @@ pub fn warmLone(m: *Dsv41Model) !void {
     if (live == false) log.warn("[dsv41] one row's attention: the text that leaves out the splits without a key cannot be made here, all of them run\n", .{});
     for ([_]bool{ true, false }) |list| _ = try warmAttn(m, li, m.dec.attn_fresh, list, 0, 1);
     log.info("[dsv41] one row's attention: its texts made in {d} ms, splits asked for first: {s}, those without a key left out: {s}\n", .{ crt.monotonicMs() - start, onOff(m.dec.made.first), onOff(m.dec.made.live) });
+}
+
+/// Compiles what picks a lone greedy row's token, over zeros and without the link: the short head's launches in the form of ranks that share their
+/// floors or in the other, or `ends.best` where there is no second copy, and `ends.token`. One that cannot be made leaves the next slower way, in the same
+/// words, and a line in the log. The load calls this before the ranks tell each other what they can, and again where the other one can do less.
+pub fn warmPick(m: *Dsv41Model, shares: bool) !void {
+    const start = crt.monotonicMs();
+    const made = &m.dec.made;
+    const part = &m.head_part;
+    if (part.upper != null) {
+        const pair = shares and part.size == 2 and made.pair;
+        if (pair and !try shortMade(m, true)) {
+            made.pair = false;
+            log.warn("[dsv41] one row's token: the texts by which the ranks share their floors cannot be made here, neither rank shares\n", .{});
+        }
+        if (!(pair and made.pair) and !try shortMade(m, false)) {
+            dropUpper(m);
+            log.warn("[dsv41] one row's token: the short head's texts cannot be made here, every token comes from the whole head\n", .{});
+        }
+    }
+    if (part.upper == null and made.best and !try bestMade(m)) {
+        made.best = false;
+        log.warn("[dsv41] one row's token: the text of a rank's best cannot be made here, MLX's launches find it\n", .{});
+    }
+    if (part.size > 1 and made.token and !try tokenMade(m)) {
+        made.token = false;
+        log.warn("[dsv41] one row's token: the text that takes the better rank's cannot be made here, MLX's launches do\n", .{});
+    }
+    log.info("[dsv41] one row's token: its texts made in {d} ms, from the {s} head\n", .{ crt.monotonicMs() - start, if (part.upper == null) "whole" else "short" });
+}
+
+/// The mask of a pick's text: the server's has a word for every column, and one without blocked tokens hands none. Each is a text of its own.
+fn blankMask(sc: *Scope, m: *const Dsv41Model, masked: bool) !A {
+    return if (masked) sc.zeros(&.{ci(m.head_part.rows * m.head_part.size)}, .bool_) else none;
+}
+
+fn shortMade(m: *Dsv41Model, shares: bool) !bool {
+    const twice = struct {
+        /// A pair whose ranks say the same.
+        fn twice(bar: A) !A {
+            const v = mlx.mlx_vector_array_new_data(&[2]A{ bar, bar }, 2);
+            defer _ = mlx.mlx_vector_array_free(v);
+            var both = mlx.mlx_array_new();
+            errdefer _ = mlx.mlx_array_free(both);
+            try mlx.check(mlx.mlx_concatenate_axis(&both, v, 0, mlx.gpuStream()));
+            return both;
+        }
+    }.twice;
+    const part = &m.head_part;
+    const upper = part.upper.?;
+    for ([_]bool{ true, false }) |masked| {
+        var sc = Scope.init(m.gpa, m.s);
+        defer sc.deinit();
+        sc.lone = true;
+        const x = try sc.zeros(&.{ 1, mlx.getShape(upper.w)[1] * 8 }, .bfloat16);
+        const got = try dkern.head4.pick(&sc, &m.dec.head4, part, upper, x, try blankMask(&sc, m, masked), if (shares) &twice else null) orelse return true;
+        evalAll(&.{ got.best, got.full }) catch return false;
+    }
+    return true;
+}
+
+fn bestMade(m: *Dsv41Model) !bool {
+    for ([_]bool{ true, false }) |masked| {
+        var sc = Scope.init(m.gpa, m.s);
+        defer sc.deinit();
+        const logits = try sc.zeros(&.{ 1, ci(m.head_part.rows) }, .bfloat16);
+        const y = try dkern.ends.best(&sc, m.dec.ends.best, &m.head_part, logits, try blankMask(&sc, m, masked)) orelse return true;
+        evalAll(&.{y}) catch return false;
+    }
+    return true;
+}
+
+fn tokenMade(m: *Dsv41Model) !bool {
+    var sc = Scope.init(m.gpa, m.s);
+    defer sc.deinit();
+    const y = try dkern.ends.token(&sc, m.dec.ends.token, &m.head_part, try sc.zeros(&.{ ci(m.head_part.size), 2 }, .float32)) orelse return true;
+    evalAll(&.{y}) catch return false;
+    return true;
 }
 
 fn onOff(x: bool) []const u8 {

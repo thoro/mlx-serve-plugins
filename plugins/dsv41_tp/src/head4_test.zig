@@ -259,6 +259,67 @@ pub fn short(comptime P: type, comptime pack: anytype) !void {
     }
 }
 
+/// Each text of the pick alone that Metal refuses: what the load says of it, and the whole head's token by the way that is left.
+pub fn unmade(comptime P: type, comptime pack: anytype) !void {
+    var h: Half(P) = .{};
+    try h.open(pack, 1024, 0);
+    defer h.close();
+    const m = &h.m;
+    m.head_part = h.part;
+    m.dec.head4 = h.kern;
+    const own = m.dec;
+    const pairs = head4.canShare();
+    var held = h.b.scope();
+    defer held.deinit();
+    held.lone = true;
+    const x = try h.along(&held, 41, 8, 0.02);
+    const logits = try dsv41.vocabPart(&held, &m.head_part, x);
+    const mask = try held.zeros(&.{2048}, .bool_);
+    const want = [_]A{try dspark.greedyHead(&held, m, logits, mask)};
+    try dsv41.evalAll(&want);
+    const bad = "no such word;\n";
+    const ends = dkern.ends;
+    inline for (.{ "", "coarse", "lead", "rest", "last", "lead_ring", "rest_pair", "best", "token" }) |name| {
+        errdefer std.debug.print("head4: the text that is not made: {s}\n", .{name});
+        const whole = comptime std.mem.eql(u8, name, "best");
+        const ring = comptime std.mem.eql(u8, name, "lead_ring") or std.mem.eql(u8, name, "rest_pair");
+        const plain = comptime std.mem.eql(u8, name, "lead") or std.mem.eql(u8, name, "rest");
+        const token = comptime std.mem.eql(u8, name, "token");
+        const always = comptime std.mem.eql(u8, name, "coarse") or std.mem.eql(u8, name, "last");
+        m.dec = own;
+        defer m.dec = own;
+        dsv41.dropUpper(m);
+        if (!whole) m.head_part.upper = try head4.Upper.of(m, &m.head_part.lin) orelse return error.Declined;
+        const kern: mlx.mlx_fast_metal_kernel = if (comptime name.len == 0) .{ .ctx = null } else if (whole)
+            try dsv41.buildKernel("dsv41tp_dec_best_unmade", &ends.BEST_INS, &.{"best"}, bad ++ ends.BEST_SOURCE, "")
+        else if (token)
+            try dsv41.buildKernel("dsv41tp_dec_token_unmade", &ends.TOKEN_INS, &.{"id"}, bad ++ ends.TOKEN_SOURCE, "")
+        else blk: {
+            const t: head4.Text = comptime @field(.{ .coarse = head4.COARSE, .lead = head4.LEAD, .rest = head4.REST, .last = head4.LAST, .lead_ring = head4.LEAD_RING, .rest_pair = head4.REST_PAIR }, name);
+            break :blk try dsv41.buildKernel(t.name ++ "_unmade", t.ins, t.outs, bad ++ t.source, t.header);
+        };
+        defer if (kern.ctx != null) {
+            _ = mlx.mlx_fast_metal_kernel_free(kern);
+        };
+        if (comptime whole or token) @field(m.dec.ends, name) = kern else if (comptime name.len > 0) @field(m.dec.head4, name) = kern;
+        m.dec.made = .{};
+        try dsv41.warmPick(m, pairs);
+        // The other rank cannot share, as `shareAs` finds it.
+        if (pairs) try dsv41.warmPick(m, false);
+        const stays = !whole and !always and !plain;
+        try testing.expectEqual(stays, m.head_part.upper != null);
+        try testing.expectEqual(dsv41.Made{ .pair = !(pairs and (ring or always)), .best = !whole, .token = !token }, m.dec.made);
+        var sc = h.b.scope();
+        defer sc.deinit();
+        sc.lone = true;
+        try expectSame(&want, &.{try dspark.greedyHead(&sc, m, logits, mask)});
+        if (stays) {
+            const got = (try head4.pick(&sc, &m.dec.head4, &m.head_part, m.head_part.upper.?, x, mask, null)).?;
+            try expectSame(&.{(try ends.best(&sc, own.ends.best, &m.head_part, logits, mask)).?}, &.{got.best});
+        }
+    }
+}
+
 fn planted(comptime t: head4.Text, comptime from: []const u8, comptime to: []const u8) head4.Text {
     const own = comptime std.mem.indexOf(u8, t.source, from) != null;
     return comptime .{
