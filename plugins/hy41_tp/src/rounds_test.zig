@@ -2167,13 +2167,20 @@ const Stacked = struct {
                 kept += k;
             };
             try testing.expect(kept > 0);
+            // With `start` layer 0 has the rows too that the round then leaves out. The Mac's CPU rounds a product by how many rows it has, so there
+            // the caches of the other forms are held against those of `start` alone. The GPU gives a row the same words beside any others.
+            var begun = want;
+            if (!gpu) {
+                forms.set(forms.rounding | with_start);
+                begun.caches = (try run(&b, mask, x, gpu, &truth, false)).caches;
+            }
             forms.set(forms.every);
-            try testing.expectEqualDeep(want, try run(&b, mask, x, gpu, &truth, true));
+            try testing.expectEqualDeep(begun, try run(&b, mask, x, gpu, &truth, true));
             // Each form left out by itself: the words stay, and what ran is found to lack it.
             for (std.enums.values(forms.Form)) |f| {
                 errdefer std.debug.print("without {s}\n", .{@tagName(f)});
                 forms.set(forms.every & ~(@as(forms.Mask, 1) << @intFromEnum(f)));
-                if (forms.rounding & ~forms.own() == 0) try testing.expectEqualDeep(want, try run(&b, mask, x, gpu, &truth, false));
+                if (forms.rounding & ~forms.own() == 0) try testing.expectEqualDeep(if (f == .start) want else begun, try run(&b, mask, x, gpu, &truth, false));
                 if (did(f, x, gpu, .{ .forms = .{}, .gap = .{}, .left = 0 }, .{ .forms = .{ .layers = 2 }, .gap = .{}, .left = 0 }) != null)
                     try testing.expectError(error.DidNotRun, run(&b, mask, x, gpu, &truth, true));
             }
