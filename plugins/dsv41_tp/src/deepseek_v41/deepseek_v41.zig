@@ -29,6 +29,7 @@ const dkern = @import("decode/decode.zig");
 const early_work = @import("start.zig");
 const late_rows = @import("late_rows.zig");
 const engram_parts = @import("engram_parts.zig");
+const inside = @import("inside.zig");
 const batch = @import("batch.zig");
 const dspark = @import("dspark.zig");
 const round_gaps = @import("round_gaps.zig");
@@ -649,6 +650,8 @@ pub const Dec = struct {
     ring: mlx.mlx_fast_metal_kernel,
     /// `FFN_PRE_LONE_SOURCE`.
     ffn_pre_lone: mlx.mlx_fast_metal_kernel,
+    /// `FFN_PRE_WAIT_SOURCE`.
+    ffn_pre_wait: mlx.mlx_fast_metal_kernel,
     /// `ROUTE_ONE_BARRIER_SOURCE`.
     route_one_barrier: mlx.mlx_fast_metal_kernel,
 
@@ -667,6 +670,7 @@ pub const Dec = struct {
             .ends = try .build(),
             .ring = try dkern.ring.build(),
             .ffn_pre_lone = try buildKernel("dsv41tp_dec_ffn_pre_lone", &FFN_PRE_INS, &FFN_PRE_OUTS, FFN_PRE_LONE_SOURCE, ""),
+            .ffn_pre_wait = try inside.build("dsv41tp_dec_ffn_pre_wait", &FFN_PRE_INS, &FFN_PRE_OUTS, FFN_PRE_WAIT_SOURCE, "", .{ .waits = &.{"y"} }),
             .route_one_barrier = try buildKernel("dsv41tp_route_one_barrier", &.{ "logits", "bias", "scal" }, &.{ "idx", "wts" }, ROUTE_ONE_BARRIER_SOURCE, ""),
         };
     }
@@ -679,7 +683,7 @@ pub const Dec = struct {
         d.wo_a.deinit();
         d.wo_a_tiles.deinit();
         d.ends.deinit();
-        for ([_]mlx.mlx_fast_metal_kernel{ d.wq_b, d.ring, d.attn, d.attn_fresh, d.ffn_pre, d.ffn_pre_lone, d.route_one_barrier }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        for ([_]mlx.mlx_fast_metal_kernel{ d.wq_b, d.ring, d.attn, d.attn_fresh, d.ffn_pre, d.ffn_pre_lone, d.ffn_pre_wait, d.route_one_barrier }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
     }
 };
 
@@ -1456,6 +1460,15 @@ pub const FFN_PRE_LONE_SOURCE = blk: {
         .{ "    for (int r = 0; r < TOPK; ++r) sum +=", "    #pragma clang loop unroll(disable)\n    for (int r = 0; r < TOPK; ++r) sum +=" },
         .{ "    for (int r = 0; r < TOPK; ++r) {\n      idx", "    #pragma clang loop unroll(disable)\n    for (int r = 0; r < TOPK; ++r) {\n      idx" },
         .{ "  for (int g = 0; g < TG / 32; ++g) { a +=", "  #pragma clang loop unroll_count(8)\n  for (int g = 0; g < TG / 32; ++g) { a +=" },
+    }) |p| t = patched(t, p[0], p[1]);
+    break :blk t;
+};
+/// `FFN_PRE_LONE_SOURCE` that waits itself for `y`, the ranks' sum (inside.zig), once each router lane has asked for its first weights.
+pub const FFN_PRE_WAIT_SOURCE = blk: {
+    var t: [:0]const u8 = FFN_PRE_LONE_SOURCE;
+    for ([_][2][]const u8{
+        .{ "float v[HC][ND];", kernelSource("plugins/deepseek_v41/kernels/dec_ffn_pre_wait.metal") ++ "\nfloat v[HC][ND];" },
+        .{ "float(y[size_t(l) * D + d])", "float(mlxserve_wait_get(y, uint(d)))" },
     }) |p| t = patched(t, p[0], p[1]);
     break :blk t;
 };
@@ -2837,7 +2850,7 @@ pub fn ffnPreOne(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, y: A,
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, if (lone) m.dec.ffn_pre_lone else m.dec.ffn_pre, iv, cfg, sc.s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, if (lone and inside.waits()) m.dec.ffn_pre_wait else if (lone) m.dec.ffn_pre_lone else m.dec.ffn_pre, iv, cfg, sc.s));
     var o: [6]A = undefined; // h_out, z, x1, logits, idx, wts
     for (&o, 0..) |*a, i| {
         a.* = mlx.mlx_array_new();
@@ -3086,6 +3099,7 @@ pub fn hcExpand(sc: *Scope, x: A, y: A, sp: *const Split) !A {
     const L = dim(x, 0);
     const x4 = try sc.reshape(x, &.{ 1, ci(L), ci(dim(x, 1)), ci(dim(x, 2)) });
     const c: glm5.Collapsed = .{ .post = sp.post, .comb = sp.comb };
+    if (sc.lone and inside.waits()) if (try glm5.expandWaiting(sc.s, y, x4, &c)) |o| return sc.reshape(try sc.keep(o), mlx.getShape(x));
     const o = try sc.keep(try glm5.expand(sc.s, try sc.expand(y, 0), x4, &c));
     return sc.reshape(o, mlx.getShape(x));
 }
@@ -5369,9 +5383,10 @@ pub fn attnScale(m: *const Dsv41Model) f32 {
 }
 
 /// `l.apply(x)` for an mxfp8 linear on the kit's one-row kernel: one launch of our own text, which adds in another order than
-/// MLX's, so the last bits differ. Null where the kit's kernel does not serve it.
+/// MLX's, so the last bits differ. It rings for the link itself where it can (inside.zig). Null where the kit's kernel does not serve it.
 pub fn ownProduct(sc: *Scope, l: *const Lin, x: A) !?A {
     if (l.s.ctx == null or l.b.ctx != null or l.qp.mode != .mxfp8 or l.qp.bits != 8 or l.qp.group_size != 32) return null;
+    if (comptime inside.known) if (inside.rings()) if (try mxfp8_qmv.ringing(x, l.w, l.s, sc.s)) |y| return try sc.keep(y);
     const y = try mxfp8_qmv.linear(x, l.w, l.s, sc.s) orelse return null;
     return try sc.keep(y);
 }

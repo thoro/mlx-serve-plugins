@@ -195,8 +195,14 @@ each part:
 |---|---|
 | The token's row goes into a layer's window by one launch beside the attention, where MLX copied the window and wrote the row behind it | 45 |
 | The begun layer 0's stream comes out of the embedding in its four copies, without four small launches | 13 |
+| The launches that make a sum's part, the attention's last product and the experts', tell the CPU themselves that it is there, without a launch of MLX's behind each | 83 |
+| The launches that read a sum, the router and the streams' expand, wait for it themselves, without a launch of MLX's in front of each | 109 |
 
-Each was measured in a trial build, not in this version, and they need not add up.
+Each was measured in a trial build, not in this version. All four in one build saved 246 (95 % range 223 to 270): 9.98 to 9.73 ms a token.
+
+The last two need a server whose MLX has the patch `mlx-metal-fence-inside`, a library built with that server's kit, and `MLX_METAL_FAST_SYNCH=1` when the
+server starts. Without them MLX's launches run there as before. The load says in the log whether MLX has the patch, and the end of the first
+reply of 32 plain steps says how many launches did it: `inside the launches: N rung, M waited in S steps`, with a warning where none did.
 
 ## Changes from 0.6.4 to 0.6.5
 

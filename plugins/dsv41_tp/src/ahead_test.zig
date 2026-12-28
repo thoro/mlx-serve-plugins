@@ -9,6 +9,7 @@ const device = kit.mlx_device;
 const dsv41 = @import("deepseek_v41/deepseek_v41.zig");
 const late_rows = @import("deepseek_v41/late_rows.zig");
 const pair_test = @import("pair_test.zig");
+const inside_test = @import("inside_test.zig");
 const draft_test = @import("draft_test.zig");
 const Group = pair_test.Group;
 const testing = std.testing;
@@ -78,6 +79,7 @@ pub fn states(mdl: *dsv41.Dsv41Model) !void {
 const Events = struct { count: usize, wrong: usize = none, other: usize = none, stop: usize = none };
 const none = 99;
 const most_steps = 12;
+const slots = [_]u32{ 1, 2, 3 };
 /// Between any two of them layers are begun and taken.
 const every: Events = .{ .count = most_steps, .wrong = 4, .other = 7, .stop = 9 };
 
@@ -92,10 +94,13 @@ fn Steps(comptime P: type) type {
         /// Planted in the layers each step begins.
         fault: Fault = .none,
         drafts: bool,
+        /// Behind them a round whose drafts are refused, and a step that takes no begun layers.
+        refused: bool = false,
         events: Events,
         ids: [2][most_steps]u32 = @splat(@splat(0)),
         left: [2][most_steps + 1]u64 = @splat(@splat(0)),
         last: [2]abi.Round = @splat(.{}),
+        behind: [2][2]abi.Round = @splat(@splat(.{})),
         tally: [2]P.early.Tally = undefined,
 
         pub fn run(o: *@This(), r: usize, m: *P.Model) !void {
@@ -108,7 +113,7 @@ fn Steps(comptime P: type) type {
             m.ahead.clear();
             defer m.ahead.clear();
             const n: u32 = @intCast(o.prompt.len);
-            for ([_]u32{ 1, 2, 3 }) |slot| _ = mlx.mlx_array_free(try P.forward(m, slot, o.prompt, 0, .last_row, null));
+            for (slots) |slot| _ = mlx.mlx_array_free(try P.forward(m, slot, o.prompt, 0, .last_row, null));
             var id: u32 = 5;
             for (0..o.events.count) |t| {
                 if (t == o.events.wrong) id = (id + 9) % 96;
@@ -136,9 +141,19 @@ fn Steps(comptime P: type) type {
                 var out: abi.ForwardOut = .{};
                 try testing.expect(P.drafter.step(m, &f, &out).isOk());
                 o.last[r] = out.round;
+                id = out.round.next_token;
             }
+            if (o.refused) for (&o.behind[r], [_]u32{ 3, 0 }) |*round, cap| {
+                const pos: u32 = @intCast(m.slots.get(1).?.n);
+                const f: abi.Forward = .{ .mode = .decode, .rows = 1, .tokens = .of(&.{id}), .slots = .of(&.{1}), .positions = .of(&.{pos}), .accept_cap = cap, .draft_ids = if (cap > 0) .of(&.{ 91, 17, 64 }) else .{} };
+                var out: abi.ForwardOut = .{};
+                try testing.expect(P.drafter.step(m, &f, &out).isOk());
+                round.* = out.round;
+                id = out.round.next_token;
+            };
+            if (o.refused) try testing.expect(o.behind[r][0].rows == 4 and o.behind[r][0].accepted < 3);
             o.left[r][o.events.count] = try draft_test.digest(m.mdl, m.slots.get(1).?);
-            for ([_]u32{ 1, 2, 3 }) |slot| P.table.release_slot.?(m, slot);
+            for (slots) |slot| P.table.release_slot.?(m, slot);
         }
 
         /// `rank`'s tokens and states are those of `want`, and its count of begun layers is right.
@@ -146,13 +161,26 @@ fn Steps(comptime P: type) type {
             try testing.expectEqual(want.ids[rank], o.ids[rank]);
             try testing.expectEqual(want.left[rank], o.left[rank]);
             try testing.expectEqualDeep(want.last[rank], o.last[rank]);
+            try testing.expectEqualDeep(want.behind[rank], o.behind[rank]);
             const t = o.tally[rank];
-            // Every step begins. Not taken: the first and those behind an event. A stop id past the list ends nothing.
+            const e = o.events;
+            try testing.expectEqualDeep(P.early.Tally.Count{ .ran = @intCast(e.count), .begun = @intCast(e.count), .taken = @intCast(e.count - o.lost(rank)) }, t.step);
+            try testing.expectEqual(e.count * @min(o.layers[rank], most), t.layers);
+        }
+
+        /// Every step begins. Not taken: the first and those behind an event. A stop id past the list ends nothing.
+        fn lost(o: *const @This(), rank: usize) usize {
             const e = o.events;
             const stopped = e.stop < e.count and o.ids[rank][e.stop] < 256;
-            const lost = 1 + @as(usize, @intFromBool(e.wrong < e.count)) + @intFromBool(e.other < e.count) + @intFromBool(stopped);
-            try testing.expectEqualDeep(P.early.Tally.Count{ .ran = @intCast(e.count), .begun = @intCast(e.count), .taken = @intCast(e.count - lost) }, t.step);
-            try testing.expectEqual(e.count * @min(o.layers[rank], most), t.layers);
+            return 1 + @as(usize, @intFromBool(e.wrong < e.count)) + @intFromBool(e.other < e.count) + @intFromBool(stopped);
+        }
+
+        /// The layers that `run` built for a row alone, of `layers` a pass, with those thrown away: as many as were begun and not taken. A fresh
+        /// prompt's last id is such a pass too: the plugin takes it as a step of its own behind the chunks.
+        fn lone(o: *const @This(), rank: usize, layers: usize, most: usize) usize {
+            const behind = @intFromBool(o.refused);
+            const passes = slots.len + o.events.count + @intFromBool(o.events.other < o.events.count) + behind;
+            return passes * layers + (o.lost(rank) + behind) * @min(o.layers[rank], most);
         }
     };
 }
@@ -270,6 +298,39 @@ pub fn lazy(comptime P: type, comptime pack: anytype, most: usize) !void {
                 if (std.meta.eql(got.left[0], want.left[0])) return error.FaultNotSeen;
             },
         }
+    }
+}
+
+/// Plain steps over `Echo`, whose sums run on the CPU's stream: with the launches that ring and wait themselves, begun layers or not, the
+/// tokens and state of the same steps on MLX's launches, in steps thrown away and behind refused drafts too. Both arrays of every sum of every
+/// layer cross that way, and no other.
+pub fn inside(comptime P: type, comptime pack: anytype, most: usize) !void {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    try inside_test.needFastFences();
+    const counts = kit.blocks.fence_inside.counts;
+    if (counts() == null) return error.MlxWithoutThePatch;
+    var pair: pair_test.Pair(P) = undefined;
+    try pair.open(pack, true);
+    defer pair.close();
+    P.early.eager_link = false;
+    P.dist.* = .{ .rank = 0, .world_size = 2, .all_sum = Echo.call(false), .all_gather = Echo.call(true) };
+    var prompt: [97]u32 = undefined;
+    promptOf(&prompt);
+    const m = pair.ranks[0];
+    try testing.expect(m.mdl.dspark != null);
+    defer inside_test.Way.both.set();
+    var want: Steps(P) = undefined;
+    for ([_]inside_test.Way{ .{}, .{ .rings = true }, .{ .waits = true }, .both, .both }, [_]usize{ 1, 1, 1, 1, 4 }, 0..) |way, n, k| {
+        way.set();
+        var got: Steps(P) = .{ .prompt = &prompt, .layers = .{ n, n }, .drafts = true, .events = every, .refused = true };
+        const before = counts().?;
+        try got.run(0, m);
+        const now = counts().?;
+        if (k == 0) want = got;
+        try got.expect(&want, 0, most);
+        const sums: u64 = 2 * got.lone(0, m.mdl.n_layers, most);
+        std.debug.print("INSIDE {d} layers begun: {d} rung, {d} waited for, of {d} sums\n", .{ n, now[1] - before[1], now[0] - before[0], sums });
+        try testing.expectEqual([2]u64{ if (way.waits) sums else 0, if (way.rings) sums else 0 }, [2]u64{ now[0] - before[0], now[1] - before[1] });
     }
 }
 

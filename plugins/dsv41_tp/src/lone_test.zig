@@ -8,6 +8,7 @@ const device = kit.mlx_device;
 const dsv41 = @import("deepseek_v41/deepseek_v41.zig");
 const dspark = @import("deepseek_v41/dspark.zig");
 const dkern = @import("deepseek_v41/decode/decode.zig");
+const inside = @import("deepseek_v41/inside.zig");
 const parts = @import("deepseek_v41/engram_parts.zig");
 const Rig = @import("batch_test.zig").Rig;
 const testing = std.testing;
@@ -19,25 +20,25 @@ const gpa = std.heap.c_allocator;
 const rounds = 4;
 
 /// The release fixture's kernels and settings under arrays of the real widths. `m` is a copy to change freely.
-fn Bench(comptime P: type) type {
+pub fn Bench(comptime P: type) type {
     return struct {
         const Self = @This();
         rig: Rig(P),
         m: dsv41.Dsv41Model,
         rnd: std.Random.DefaultPrng,
 
-        fn open(b: *Self, comptime pack: anytype) !void {
+        pub fn open(b: *Self, comptime pack: anytype) !void {
             if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
             try b.rig.open(pack, 1, false);
             b.m = b.rig.m.mdl.*;
             b.rnd = .init(1227);
         }
 
-        fn close(b: *Self) void {
+        pub fn close(b: *Self) void {
             b.rig.close();
         }
 
-        fn scope(b: *Self) Scope {
+        pub fn scope(b: *Self) Scope {
             return .init(gpa, b.m.s);
         }
 
@@ -57,7 +58,7 @@ fn Bench(comptime P: type) type {
         }
 
         /// Values of both signs over eight exponents: the order of a sum shows in its rounding.
-        fn bf(b: *Self, sc: *Scope, shape: []const c_int) !A {
+        pub fn bf(b: *Self, sc: *Scope, shape: []const c_int) !A {
             return b.words(sc, shape, .bfloat16, 0x83FF83FF, 0x3C003C00);
         }
 
@@ -77,14 +78,14 @@ fn Bench(comptime P: type) type {
             return .{ .w = w, .s = s, .qp = .{ .bits = if (four) 4 else 8, .group_size = 32, .mode = if (four) .mxfp4 else .mxfp8 } };
         }
 
-        fn fp8(b: *Self, sc: *Scope, lead: []const c_int, k: c_int) !dsv41.Lin {
+        pub fn fp8(b: *Self, sc: *Scope, lead: []const c_int, k: c_int) !dsv41.Lin {
             return b.quantized(sc, lead, k, false);
         }
     };
 }
 
 /// The first of `a` whose bytes are not `b`'s.
-fn differs(a: []const A, b: []const A) !?usize {
+pub fn differs(a: []const A, b: []const A) !?usize {
     try testing.expectEqual(a.len, b.len);
     try dsv41.evalAll(a);
     try dsv41.evalAll(b);
@@ -119,7 +120,7 @@ fn flipped(sc: *Scope, x: A) !A {
 }
 
 /// The FFN's front of one row at the release's widths, `count` experts.
-fn front(b: anytype, sc: *Scope, count: c_int) !struct { ly: dsv41.Layer, x: A, y: A, sa: dsv41.Split } {
+pub fn front(b: anytype, sc: *Scope, count: c_int) !struct { ly: dsv41.Layer, x: A, y: A, sa: dsv41.Split } {
     const d = 5120;
     var ly = b.m.layers[0];
     ly.hc_ffn = .{ .fn_w = try b.f32s(sc, &.{ 24, 4 * d }), .scale = try b.f32s(sc, &.{24}), .base = try b.f32s(sc, &.{24}) };
@@ -134,6 +135,9 @@ fn front(b: anytype, sc: *Scope, count: c_int) !struct { ly: dsv41.Layer, x: A, 
 /// The router that reads eight neighbours at once: stream, mixes, normed row, picks and weights. A kernel whose lanes take two strips in
 /// the other order must show.
 pub fn router(comptime P: type, comptime pack: anytype) !void {
+    // The text without a wait: inside_test.zig has the other.
+    inside.waits_off = true;
+    defer inside.waits_off = false;
     var b: Bench(P) = undefined;
     try b.open(pack);
     defer b.close();
@@ -253,11 +257,11 @@ pub fn tiles(comptime P: type, comptime pack: anytype) !void {
 }
 
 /// A row's experts at the release's widths: banks of `bank` experts, picks and their weights.
-const Experts = struct { up: dsv41.Lin, down: dsv41.Lin, sup: dsv41.Lin, sdn: dsv41.Lin, idx: A, wts: A };
+pub const Experts = struct { up: dsv41.Lin, down: dsv41.Lin, sup: dsv41.Lin, sdn: dsv41.Lin, idx: A, wts: A };
 const bank = 8;
-const wide = 1152;
+pub const wide = 1152;
 
-fn experts(b: anytype, sc: *Scope) !Experts {
+pub fn experts(b: anytype, sc: *Scope) !Experts {
     var picks: [bank]u32 = .{ 0, 1, 2, 3, 4, 5, 6, 7 };
     b.rnd.random().shuffle(u32, &picks);
     return .{
@@ -271,12 +275,15 @@ fn experts(b: anytype, sc: *Scope) !Experts {
 }
 
 /// The FFN's unit expand at the release's width (`tp_units`).
-fn unitOf(sc: *Scope) !dsv41.Split {
+pub fn unitOf(sc: *Scope) !dsv41.Split {
     return .{ .pre = try sc.zeros(&.{ 1, 1, 5120 }, .bfloat16), .post = try sc.ones(&.{ 1, 1 }, .float32), .comb = try sc.zeros(&.{ 1, 1, 1 }, .float32) };
 }
 
 /// The down launch with shared activations; a kernel that gives the second column the first one's shared expert must show.
 pub fn twins(comptime P: type, comptime pack: anytype) !void {
+    // The text that does not ring: inside_test.zig has the other.
+    inside.rings_off = true;
+    defer inside.rings_off = false;
     var b: Bench(P) = undefined;
     try b.open(pack);
     defer b.close();

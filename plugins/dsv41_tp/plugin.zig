@@ -19,6 +19,7 @@ const dspark = @import("src/deepseek_v41/dspark.zig");
 const round = @import("src/deepseek_v41/round.zig");
 const round_gaps = @import("src/deepseek_v41/round_gaps.zig");
 const early_work = @import("src/deepseek_v41/start.zig");
+const inside = @import("src/deepseek_v41/inside.zig");
 const late_rows = @import("src/deepseek_v41/late_rows.zig");
 const shadow = @import("src/deepseek_v41/shadow.zig");
 const sampled = @import("src/deepseek_v41/sampled.zig");
@@ -335,6 +336,7 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream, rank: u32) !*Model {
     dsv41.clusterHooks().tp_gather = collective(.gather);
     errdefer dsv41.clusterHooks().* = .{};
     m.mdl = try dsv41.init(gpa, &m.cfg, &m.weights, s, .{ .tp = sh, .pack_dir = dir, .drafts = drafting(ctx) });
+    kit.log.info("dsv41_tp: one row's launches that ring and wait for the link themselves: {s}\n", .{if (inside.counts() != null) "on" else "off, this server's MLX has none"});
     return m;
 }
 
@@ -666,6 +668,7 @@ fn plainRound(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
     const reads = m.mdl.engrams.len > 0 and m.mdl.engrams[0].layer < layers;
     var twin: A = .{ .ctx = null };
     defer dsv41.hold(&twin, .{ .ctx = null });
+    if (st.tally.step.ran == 0) st.tally.crossed.begin();
     const pick = blk: {
         defer m.first.clear();
         const begun = if (m.first.rows == 1) m.first.match(slot, st.n, id) else null;
@@ -1070,6 +1073,7 @@ const batch_test = @import("src/batch_test.zig");
 const draft_test = @import("src/draft_test.zig");
 const lone_test = @import("src/lone_test.zig");
 const ahead_test = @import("src/ahead_test.zig");
+const inside_test = if (inside.known) @import("src/inside_test.zig") else struct {};
 
 fn noCollective(_: ?*anyopaque, _: abi.Array, _: *abi.Array) callconv(.c) Verdict {
     return Verdict.refuse(.failed, "no collective in a test");
@@ -1628,6 +1632,8 @@ test {
     _ = @import("src/deepseek_v41/engram.zig");
     _ = @import("src/deepseek_v41/engram_wide.zig");
     _ = @import("src/deepseek_v41/engram_parts.zig");
+    _ = inside;
+    _ = inside_test;
     _ = @import("src/deepseek_v41/prompt/seq_split.zig");
     _ = @import("src/deepseek_v41/prompt/chunk_plan.zig");
     _ = @import("src/wide_tail.zig");
@@ -1701,6 +1707,34 @@ test "dsv41_tp lone row: a pair that halves the Engram projections ends on the l
 
 test "dsv41_tp lone row: the Engram halves on a CPU pair give the whole product and one order of link calls" {
     try pair_test.engramLink();
+}
+
+test "dsv41_tp lone row, inside: the ringing and waiting kernels give the plain ones' words across the CPU" {
+    if (comptime inside.known) try inside_test.chains(Driven, fixture.v41ReleaseFiles);
+}
+
+test "dsv41_tp lone row, inside: a value rung before it is written shows" {
+    if (comptime inside.known) try inside_test.faults(Driven, fixture.v41ReleaseFiles, .rung_first);
+}
+
+test "dsv41_tp lone row, inside: values that go out through the caches show" {
+    if (comptime inside.known) try inside_test.faults(Driven, fixture.v41ReleaseFiles, .cached);
+}
+
+test "dsv41_tp lone row, inside: a sum read before the wait shows" {
+    if (comptime inside.known) try inside_test.faults(Driven, fixture.v41ReleaseFiles, .read_first);
+}
+
+test "dsv41_tp lone row, inside: steps begun ahead, thrown away and behind refused drafts keep tokens and state, and every sum crosses so" {
+    if (comptime inside.known) try ahead_test.inside(Driven, fixture.v41ReleaseWholeFiles, 3);
+}
+
+test "dsv41_tp lone row, inside: a pair whose sums cross the CPU ends on the logits of MLX's launches" {
+    if (comptime inside.known) try pair_test.crossing(Driven, fixture.v41ReleaseWholeFiles);
+}
+
+test "dsv41_tp lone row, inside: soak, off unless DSV41TP_SOAK_S names its seconds" {
+    if (comptime inside.known) try inside_test.soak(Driven, fixture.v41ReleaseFiles);
 }
 
 test "dsv41_tp prefix: module-owned text cache is available to the tensor host" {

@@ -9,6 +9,8 @@ const dsv41 = @import("deepseek_v41/deepseek_v41.zig");
 const digest = @import("draft_test.zig").digest;
 const engram_parts = @import("deepseek_v41/engram_parts.zig");
 const batch = @import("deepseek_v41/batch.zig");
+const inside = @import("deepseek_v41/inside.zig");
+const inside_test = @import("inside_test.zig");
 const Apart = @import("batch_test.zig").Apart;
 const testing = std.testing;
 
@@ -22,6 +24,8 @@ pub const Group = struct {
     var rank: usize = 0;
     var echo: bool = false;
     var cpu: ?mlx.mlx_stream = null;
+    /// The collectives run on `cpu` when MLX evaluates the step, as the server's link does: their arrays cross.
+    var crosses: bool = false;
     var parts: [2]std.ArrayList(A) = @splat(.empty);
     var prev: [2]std.ArrayList(A) = @splat(.empty);
     /// Each rank's collectives in this run, in their order: `S` a sum, `G` a gather.
@@ -33,6 +37,8 @@ pub const Group = struct {
 
     pub fn begin(r: usize) void {
         rank = r;
+        // What the other rank left unread must not run in this one's steps.
+        for (parts[1 - r].items) |x| _ = mlx.mlx_array_eval(x);
         calls[r].clearRetainingCapacity();
         clear(&prev[r]);
         std.mem.swap(std.ArrayList(A), &prev[r], &parts[r]);
@@ -57,7 +63,7 @@ pub const Group = struct {
 
     /// Both ranks' parts of this collective, this rank's kept for the other's next run.
     fn meet(x: A) ![2]A {
-        try mlx.check(mlx.mlx_array_eval(x));
+        if (!crosses) try mlx.check(mlx.mlx_array_eval(x));
         var kept = mlx.mlx_array_new();
         try mlx.check(mlx.mlx_array_set(&kept, x));
         try parts[rank].append(testing.allocator, kept);
@@ -91,7 +97,7 @@ pub const Group = struct {
             defer _ = mlx.mlx_vector_array_free(vec);
             try mlx.check(mlx.mlx_concatenate_axis(&o, vec, 0, cpu orelse mlx.gpuStream()));
         } else try mlx.check(mlx.mlx_add(&o, both[0], both[1], cpu orelse mlx.gpuStream()));
-        try mlx.check(mlx.mlx_array_eval(o));
+        if (!crosses) try mlx.check(mlx.mlx_array_eval(o));
         return o;
     }
 
@@ -504,6 +510,9 @@ fn PlainSteps(comptime P: type) type {
         early: bool = false,
         /// The launches of wider steps, which the steps are compared with.
         wider: bool = false,
+        /// The steps' collectives run on the CPU's stream, where the arrays of both ranks' sums cross. What crossed inside the launches.
+        crosses: bool = false,
+        crossed: [2][2]u64 = @splat(@splat(0)),
         logits: [2][steps]A = @splat(@splat(.{ .ctx = null })),
         ids: [2][steps]u32 = @splat(@splat(0)),
         left: [2][steps]u64 = undefined,
@@ -517,6 +526,21 @@ fn PlainSteps(comptime P: type) type {
             defer P.table.release_slot.?(m, 1);
             P.early.set(if (p.early) P.early.plain else 0);
             defer P.early.set(0);
+            if (p.crosses) {
+                Group.cpu = mlx.mlx_default_cpu_stream_new();
+                Group.crosses = true;
+                P.early.eager_link = false;
+            }
+            defer if (p.crosses) {
+                P.early.eager_link = true;
+                Group.crosses = false;
+                _ = mlx.mlx_stream_free(Group.cpu.?);
+                Group.cpu = null;
+            };
+            const was = inside.counts() orelse .{ 0, 0 };
+            defer if (inside.counts()) |now| {
+                p.crossed[r] = .{ now[0] - was[0], now[1] - was[1] };
+            };
             const before = Group.calls[r].items.len;
             var id: u32 = 5;
             for (&p.logits[r], &p.ids[r], &p.left[r], 0..) |*o, *next, *left, t| {
@@ -588,6 +612,39 @@ pub fn loneSteps(comptime P: type, comptime pack: anytype) !void {
     var two: Two = .{};
     try pair.settle(&two);
     for (loneRan()) |n| try testing.expectEqual(0, n);
+}
+
+/// A lone row's steps over a link on the CPU's stream, on the launches that ring and wait themselves: the logits, state and link calls of
+/// MLX's launches. Both ends of every sum cross so on both ranks.
+pub fn crossing(comptime P: type, comptime pack: anytype) !void {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    try inside_test.needFastFences();
+    if (inside.counts() == null) return error.MlxWithoutThePatch;
+    var pair: Pair(P) = undefined;
+    try pair.open(pack, true);
+    defer pair.close();
+    defer inside_test.Way.both.set();
+    for ([_]bool{ false, true }) |early| {
+        (inside_test.Way{}).set();
+        var want: PlainSteps(P) = .{ .early = early, .crosses = true };
+        defer want.free();
+        try pair.settle(&want);
+        inside_test.Way.both.set();
+        var got: PlainSteps(P) = .{ .early = early, .crosses = true };
+        defer got.free();
+        try pair.settle(&got);
+        try testing.expect(try got.alike(&want));
+        try testing.expectEqualStrings(Group.calls[0].items, Group.calls[1].items);
+        try testing.expectEqual(want.sums, got.sums);
+        try testing.expectEqual(want.gathers, got.gathers);
+        // Three steps, and the layers of a fourth that nobody takes.
+        const mdl = pair.ranks[0].mdl;
+        const sums: u64 = 2 * (PlainSteps(P).steps * mdl.n_layers + if (early) dsv41.aheadLayers(mdl) else 0);
+        for (want.crossed, got.crossed) |w, g| {
+            try testing.expectEqual([2]u64{ 0, 0 }, w);
+            try testing.expectEqual([2]u64{ sums, sums }, g);
+        }
+    }
 }
 
 /// A row alone on a pack with the release's Engram projections, each rank half of them and four layers handed over at once: the
