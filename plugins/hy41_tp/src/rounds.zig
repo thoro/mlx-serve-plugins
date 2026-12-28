@@ -531,6 +531,8 @@ pub const Rounds = struct {
         var all: [max_users]Lane = undefined;
         const lanes = all[0..fs.len];
         const group = lanes.len > 1;
+        // A plain step that does not begin the next one, as on two ranks set unlike. The next is one more, and nobody would read its drafts.
+        const bare = !group and fs[0].accept_cap == 0 and fs[0].draft_ids.len == 0;
         try r.plan(&g, fs, lanes, !group or !r.resting(fs));
         const hidden = try r.read(&g, fs, lanes, false);
         const picks = try r.picked(&g, &fs[0], hidden);
@@ -544,7 +546,7 @@ pub const Rounds = struct {
             from += 1 + l.n;
         }
         if (group) r.weigh(lanes);
-        if (!group or !r.resting(fs)) try r.draftAhead(&g, fs, lanes, outs);
+        if (!bare and (!group or !r.resting(fs))) try r.draftAhead(&g, fs, lanes, outs);
     }
 
     /// Whether one of a group's requests still rests: then all do, so that they try again together.

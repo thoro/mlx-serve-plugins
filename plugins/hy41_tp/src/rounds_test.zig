@@ -717,14 +717,17 @@ fn steps(b: *Bench) !void {
     Left.caches[rank] = try Left.hash(&r);
 }
 
-/// The host's rank is set to begin plain steps, the other is not.
+/// The host's rank is set to begin plain steps, the other is not. The host then asks for plain steps, whose drafts nobody would read.
 fn unlike(b: *Bench) !void {
     var r: Run = undefined;
     try open(&r, b, 2, 40);
     defer r.end();
-    for (0..4) |_| {
-        start.set(if (r.m.base.tp.rank == 0) start.plain else 0);
+    const rank = r.m.base.tp.rank;
+    for (0..6) |_| {
+        start.set(if (rank == 0) start.plain else 0);
+        if (rank == 0) try testing.expect(hooks.plain_rounds.?(r.m));
         try testing.expect(try r.play(.{ .who = &.{0}, .cap = 0 }));
+        try testing.expectEqual(0, r.ahead(0));
     }
     try testing.expectEqual(false, r.m.rounds.?.alike.?);
     try testing.expectEqual(0, r.m.rounds.?.records.get(r.slots[0]).?.tally.steps);
@@ -1199,7 +1202,7 @@ test "hy41_tp: plain steps of one machine alone begin early too" {
     try testing.expectEqual(47, Left.tallies[0][0].taken);
 }
 
-test "hy41_tp: of two ranks set unlike neither begins plain steps early" {
+test "hy41_tp: of two ranks set unlike neither begins plain steps early, nor drafts behind them" {
     if (!start.hooked) return error.SkipZigTest;
     defer start.set(null);
     var p: Pair = .{ .job = &unlike };
