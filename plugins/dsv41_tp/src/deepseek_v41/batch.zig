@@ -838,18 +838,23 @@ fn fusedAttention(sc: *Scope, m: *Model, b: *Step, li: usize, x: A, sa: *Split) 
     var joined: ?dsv41.FusedRows = null;
     const grouped = b.slots > 1 and m.batch.users != null;
     var launches: [max_projection_runs]dsv41.FusedRows = undefined;
-    const runs = if (b.slots > 1) null else try fusedProjections(sc, m, &m.layers[li], b.at, null, x, b.sp.pres[0], sa, &launches);
+    const runs = if (b.slots > 1 and !narrow.users(N, b.slots)) null else try fusedProjections(sc, m, &m.layers[li], b.at, null, x, b.sp.pres[0], sa, &launches);
     if (runs) |parts| {
         if (parts.len == 1) {
             joined = parts[0];
-            if (N > 1) solo = parts[0];
+            if (N > 1 and b.slots == 1) solo = parts[0];
+        }
+        // As behind `qRows`: the GPU has work while the host prepares the slots.
+        if (b.slots > 1 and li == 0 and mlx.streamIsGpu(sc.s)) {
+            for (parts) |part| try dsv41.asyncEvalAll(&.{ part.q, part.kv });
+            round_gaps.mark(.first);
         }
         var lo: usize = 0;
         for (parts) |part| {
             const hi = lo + dim(part.q, 0);
             // A solo block already writes the full window and reads the full
             // queries. Materialize individual queries only if soloOut declines.
-            try splitProjections(sc, rows[lo..hi], part, solo != null);
+            try splitProjections(sc, rows[lo..hi], part, solo != null or (grouped and joined != null));
             lo = hi;
         }
     } else {
@@ -939,7 +944,7 @@ fn soloOut(sc: *Scope, m: *const Model, b: *const Step, li: usize, q: A, fresh: 
     // matrix unit projection. Its positions start at b.at[0].
     if (reads.len >= 4) {
         if (try dkern.wo_a.apply(sc, m, ly, m.dec.wo_a, ly.rope(m).inv, try positions(sc, b.at, null), p.acc, p.m, p.l)) |oa| {
-            if (try rowsOut(sc, m, ly, oa)) |out| return out;
+            if (try rowsOut(sc, m, ly, oa, 1)) |out| return out;
             if (reads.len == wob.rows) if (m.batch.solo_wo_b) |k| {
                 if (try k.apply(sc, &ly.wo_b, oa)) |out| return out;
             };
@@ -1007,17 +1012,23 @@ fn joinedOut(sc: *Scope, m: *Model, b: *const Step, li: usize, rows: []const dsv
     // and sums wo_a in head order. A BF16 merge can change the next index picks.
     if (solo) return if (ready) |parts| try trunkOutput(sc, m, ly, b.at, parts) else null;
     var runs: [max_rows]A = undefined;
-    if (ready) |parts| return try attnOutRows(sc, m, li, try mergeHeads(sc, m, li, b.at, parts, &runs));
+    if (ready) |parts| return try attnOutRows(sc, m, li, try mergeHeads(sc, m, li, b.at, parts, &runs), b.slots);
     // Even when a split kernel declines, only the scores and inverse RoPE are per request.
     const heads = runs[0..b.states.len];
     for (heads, b.states, b.at, rows, reads, 0..) |*o, st, n, rw, rd, k|
         o.* = try dsv41.attnDecode(sc, m, ly, try queryRow(sc, rw, qblock, k), st.layers[li].win, rd.comp, rd.topk, n, dsv41.attnScale(m), dsv41.ropeFor(m, li).inv);
-    return try attnOutRows(sc, m, li, heads);
+    return try attnOutRows(sc, m, li, heads, b.slots);
 }
 
 /// The grouped wo_a and wo_b take every row, even across changes of split count.
-fn attnOutRows(sc: *Scope, m: *const Model, li: usize, runs: []const A) !A {
+fn attnOutRows(sc: *Scope, m: *const Model, li: usize, runs: []const A, slots: usize) !A {
     const heads = try sc.concat(runs, 0);
+    const rows = dim(heads, 0);
+    if (narrow.output(rows, slots)) {
+        const ly = &m.layers[li];
+        const grouped = try sc.transpose(try sc.reshape(heads, &.{ ci(rows), ci(dim(ly.wo_a.w, 0)), -1 }), &.{ 1, 0, 2 });
+        if (try rowsOut(sc, m, ly, try dsv41.attnOutA(sc, m, ly, grouped, null, false), slots)) |ao| return ao;
+    }
     var ao: [1]A = undefined;
     try dsv41.runRegion(sc, m, li, .attn_out, &.{heads}, &ao);
     return ao[0];
@@ -1103,16 +1114,16 @@ pub fn fusedOutput(sc: *Scope, m: *const Model, ly: *const dsv41.Layer, at: []co
 
 /// `fusedOutput` of one user's rows of the trunk. The drafter's keep the words they had, and with them the drafts.
 fn trunkOutput(sc: *Scope, m: *const Model, ly: *const dsv41.Layer, at: []const usize, parts: []const dkern.attn.Partials) !?A {
-    if (narrow.output(at.len)) if (m.batch.wo_a) |kw| if (isMxfp8(&ly.wo_a)) {
+    if (narrow.output(at.len, 1)) if (m.batch.wo_a) |kw| if (isMxfp8(&ly.wo_a)) {
         const oa = try joinedWoA(sc, m, ly, kw, at, null, parts) orelse return null;
-        return try rowsOut(sc, m, ly, oa) orelse try rowWords(sc, m, &ly.wo_b, oa);
+        return try rowsOut(sc, m, ly, oa, 1) orelse try rowWords(sc, m, &ly.wo_b, oa);
     };
     return fusedOutput(sc, m, ly, at, null, parts);
 }
 
-/// wo_b on vectors, where that serves the round's rows.
-fn rowsOut(sc: *Scope, m: *const Model, ly: *const dsv41.Layer, oa: A) !?A {
-    return if (narrow.output(dim(oa, 0))) dkern.wo_b_rows.apply(sc, m.dec.wo_b_rows, &ly.wo_b, oa) else null;
+/// wo_b on vectors, where that serves the step's rows.
+fn rowsOut(sc: *Scope, m: *const Model, ly: *const dsv41.Layer, oa: A, slots: usize) !?A {
+    return if (narrow.output(dim(oa, 0), slots)) dkern.wo_b_rows.apply(sc, m.dec.wo_b_rows, &ly.wo_b, oa) else null;
 }
 
 /// Merge adjacent rows with the same split count. Each has its own inverse RoPE position.
@@ -1206,7 +1217,7 @@ pub fn ffnIn(sc: *Scope, m: *const Model, li: usize, x: A, ao: A, sa: *const Spl
         try dsv41.ffnPre(sc, m, li, x, ao, sa, &out);
         return out;
     }
-    if (slots == 1 and narrow.router(N) and mlx.streamIsGpu(sc.s) and try dsv41.ffnPreOne(sc, m, &m.layers[li], x, ao, sa, &out)) return out;
+    if (narrow.router(N, slots) and mlx.streamIsGpu(sc.s) and try dsv41.ffnPreOne(sc, m, &m.layers[li], x, ao, sa, &out)) return out;
     if (N > dsv41.region_rows and mlx.streamIsGpu(sc.s)) {
         // A wide stage otherwise rebuilds each expanded row for every mix.
         // On the aligned Flash shape the wide mix visits each lane in the same order.
@@ -1334,7 +1345,7 @@ test "dsv41_tp batch: the compiled attn_out fallback projects all heads in one c
         calls = 0;
         const first = try sc.ints(ids[0..1], &.{1});
         const rest = try sc.ints(ids[1..n], &.{ci(n - 1)});
-        const y = try attnOutRows(&sc, &m, 0, &.{ first, rest });
+        const y = try attnOutRows(&sc, &m, 0, &.{ first, rest }, 1);
         try t.expectEqual(1, calls);
         try dsv41.evalAll(&.{y});
         try t.expectEqual(n, dim(y, 0));

@@ -1904,19 +1904,24 @@ pub fn warmRows(m: *Dsv41Model) !void {
     log.info("[rows] {d} launches of 2 to {d} rows made in {d} ms\n", .{ texts, narrow.most, crt.monotonicMs() - start });
 }
 
-/// `rows` rows' launches on `ly`, its query launch alone unless `all`: how many.
+/// `rows` rows' launches on `ly`, its projections alone unless `all`: how many.
 fn makeRows(m: *Dsv41Model, ly: *const Layer, rows: usize, all: bool) !usize {
     var sc = Scope.init(m.gpa, m.s);
     defer sc.deinit();
     const D = ci(m.cfg.hidden_size);
     const R = ci(rows);
     var n: usize = 0;
-    if (narrow.query(rows)) if (try dkern.wq_b.run(&sc, m, m.dec.wq_b, ly, try sc.zeros(&.{ R, 1280 }, m.act), try sc.zeros(&.{ R, 512 }, m.act), try sc.zeros(&.{ R, 24 }, .float32), try dkern.wq_b.rowsAt(&sc, 0, rows))) |w| {
+    const users = narrow.users(rows, rows);
+    if (users) if (try dkern.in_proj.run(&sc, &m.dec.in_proj, m, ly, try sc.zeros(&.{ R, 4, D }, m.act), try sc.zeros(&.{ R, 4 }, .float32), true)) |a| {
+        try evalAll(&.{ a.qa, a.kv, a.z });
+        n += 1;
+    };
+    if (narrow.query(rows) or users) if (try dkern.wq_b.run(&sc, m, m.dec.wq_b, ly, try sc.zeros(&.{ R, 1280 }, m.act), try sc.zeros(&.{ R, 512 }, m.act), try sc.zeros(&.{ R, 24 }, .float32), try dkern.wq_b.rowsAt(&sc, 0, rows))) |w| {
         try evalAll(&.{ w.q, w.kv_row, w.sa.comb });
         n += 1;
     };
     if (!all) return n;
-    if (m.cfg.dsv4_hc_mult == 4 and narrow.router(rows)) {
+    if (m.cfg.dsv4_hc_mult == 4 and (narrow.router(rows, 1) or users)) {
         const one = Split{ .pre = try sc.zeros(&.{ R, 4 }, .float32), .post = try sc.zeros(&.{ R, 4 }, .float32), .comb = try sc.zeros(&.{ R, 4, 4 }, .float32) };
         var out: [7]A = undefined;
         if (try ffnPreOne(&sc, m, ly, try sc.zeros(&.{ R, 4, D }, m.act), try sc.zeros(&.{ R, D }, m.act), &one, &out)) {
@@ -1924,7 +1929,7 @@ fn makeRows(m: *Dsv41Model, ly: *const Layer, rows: usize, all: bool) !usize {
             n += 1;
         }
     }
-    if (narrow.output(rows)) if (try dkern.wo_b_rows.apply(&sc, m.dec.wo_b_rows, &ly.wo_b, try sc.zeros(&.{ R, 4 * mlx.getShape(ly.wo_b.w)[1] }, .bfloat16))) |y| {
+    if (narrow.output(rows, 1) or users) if (try dkern.wo_b_rows.apply(&sc, m.dec.wo_b_rows, &ly.wo_b, try sc.zeros(&.{ R, 4 * mlx.getShape(ly.wo_b.w)[1] }, .bfloat16))) |y| {
         try evalAll(&.{y});
         n += 1;
     };
@@ -4344,7 +4349,7 @@ pub fn attnOutRoped(sc: *Scope, m: *Dsv41Model, ly: *const Layer, r: A) !A {
 }
 
 /// The grouped `wo_a` of heads already grouped and inverse-roped `[og, L, in]`: `[L, og * o_lora]` in `m.act`.
-fn attnOutA(sc: *Scope, m: *Dsv41Model, ly: *const Layer, ob: A, dense_wo_a: ?A, words: bool) !A {
+pub fn attnOutA(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, ob: A, dense_wo_a: ?A, words: bool) !A {
     return sc.astype(try regroupRows(sc, &.{try attnOutGrouped(sc, ly, ob, dense_wo_a)}, words), m.act);
 }
 

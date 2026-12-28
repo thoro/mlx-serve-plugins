@@ -234,20 +234,82 @@ pub fn output(comptime P: type, comptime pack: anytype) !void {
     try testing.expectEqual(null, try k.apply(&sc, b.m.dec.wo_b_rows, &odd, try b.bf(&sc, &.{ 2, 4096 })));
 }
 
-/// The kernels of the launches, each with a fault: rows behind the first that read its mix, and halves of an input block traded.
-const Faulty = struct {
+/// The fused input and query launches over rows of several users: each row the words of its lone step's, whichever rows are beside it, on a layer of
+/// each kind.
+pub fn users(comptime P: type, comptime pack: anytype) !void {
+    var b: lone.Bench(P) = undefined;
+    try b.open(pack);
+    defer b.close();
+    defer narrow.set(false);
+    const m = b.rig.m.mdl;
+    const hc: c_int = @intCast(m.cfg.dsv4_hc_mult);
+    for (m.layers[0..m.n_layers]) |*ly| for (narrow.least..narrow.most + 1) |n| {
+        errdefer std.debug.print("rows: {d} users' projections\n", .{n});
+        var sc = b.scope();
+        defer sc.deinit();
+        const x = try b.bf(&sc, &.{ ci(n), hc, @intCast(m.cfg.hidden_size) });
+        const pre = try b.f32s(&sc, &.{ ci(n), hc });
+        var at: [narrow.most]usize = undefined;
+        for (at[0..n], 0..) |*p, i| p.* = 3 + 97 * i;
+        narrow.set(true);
+        const got = try projections(&sc, m, ly, at[0..n], x, pre);
+        narrow.set(false);
+        var each: [narrow.most][8]A = undefined;
+        for (each[0..n], 0..) |*o, i| o.* = try projections(&sc, m, ly, at[i..][0..1], try sc.slice(x, 0, i, i + 1), try sc.slice(pre, 0, i, i + 1));
+        const want = try joined(&sc, 8, each[0..n]);
+        try lone.expectSame(&want, &got);
+        // Planted: the last two users' places traded.
+        std.mem.swap(usize, &at[n - 1], &at[n - 2]);
+        try lone.expectOther(&want, &try projections(&sc, m, ly, at[0..n], x, pre));
+    };
+}
+
+fn projections(sc: *Scope, m: *dsv41.Dsv41Model, ly: *const dsv41.Layer, at: []const usize, x: A, pre: A) ![8]A {
+    var sa: dsv41.Split = undefined;
+    var parts: [4]dsv41.FusedRows = undefined;
+    const got = try batch.fusedProjections(sc, m, ly, at, null, x, pre, &sa, &parts) orelse return error.Declined;
+    var out: [8]A = undefined;
+    inline for (.{ "q", "kv", "comp", "iw", "iq" }, 0..) |f, j| {
+        var xs: [4]A = undefined;
+        for (got, xs[0..got.len]) |p, *y| {
+            const v = @field(p, f);
+            y.* = if (@TypeOf(v) == A) v else v orelse p.kv;
+        }
+        out[j] = try sc.concat(xs[0..got.len], 0);
+    }
+    out[5..8].* = .{ sa.pre, sa.post, sa.comb };
+    return out;
+}
+
+/// The kernels of the launches, each with a fault: rows behind the first that read its mix, in the projections and in the router, and halves of an
+/// input block traded.
+pub const Faulty = struct {
+    pub const Which = enum { projections, router, output };
+    projections: mlx.mlx_fast_metal_kernel,
     router: mlx.mlx_fast_metal_kernel,
     output: mlx.mlx_fast_metal_kernel,
 
-    fn build() !Faulty {
+    pub fn build() !Faulty {
         return .{
+            .projections = try dsv41.buildKernel("dsv41tp_dec_wq_b_model_fault", &dkern.wq_b.INS, &dkern.wq_b.OUTS, comptime dsv41.patched(dkern.wq_b.SOURCE, "zr = z + l * MIX;", "zr = z;"), dkern.wq_b.HEADER),
             .router = try dsv41.buildKernel("dsv41tp_dec_ffn_pre_model_fault", &dsv41.FFN_PRE_INS, &dsv41.FFN_PRE_OUTS, comptime dsv41.patched(dsv41.FFN_PRE_SOURCE, "cp[j] = cpre[l * HC + j]", "cp[j] = cpre[j]"), ""),
             .output = try dsv41.buildKernel("dsv41tp_dec_wo_b_rows_model_fault", &dkern.wo_b_rows.INS, &.{"y"}, comptime dsv41.patched(dkern.wo_b_rows.SOURCE, "xs[i / 4][i % 4]", "xs[1 - i / 4][i % 4]"), kit.blocks.qmm.mxfp8_qmv.HEADER),
         };
     }
 
-    fn deinit(f: Faulty) void {
-        for ([_]mlx.mlx_fast_metal_kernel{ f.router, f.output }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+    pub fn deinit(f: Faulty) void {
+        for ([_]mlx.mlx_fast_metal_kernel{ f.projections, f.router, f.output }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+    }
+
+    pub fn plant(f: Faulty, dec: *dsv41.Dec, which: Which) void {
+        switch (which) {
+            .projections => dec.wq_b = f.projections,
+            .router => {
+                dec.ffn_pre = f.router;
+                dec.ffn_pre_rows = f.router;
+            },
+            .output => dec.wo_b_rows = f.output,
+        }
     }
 
     /// `run` with each fault in place shows it exactly where its launch serves `rows` rows of `slots` requests: so the launch ran there, and
@@ -255,13 +317,13 @@ const Faulty = struct {
     fn check(f: Faulty, mdl: *dsv41.Dsv41Model, rows: usize, slots: usize, want: u64, context: anytype) !void {
         const right = mdl.dec;
         defer mdl.dec = right;
-        mdl.dec.ffn_pre = f.router;
-        mdl.dec.ffn_pre_rows = f.router;
-        errdefer std.debug.print("rows: a fault in the launch of {d} rows of {d}\n", .{ rows, slots });
-        try testing.expectEqual(slots == 1 and narrow.router(rows), want != try context.run());
-        mdl.dec = right;
-        mdl.dec.wo_b_rows = f.output;
-        try testing.expectEqual(slots == 1 and narrow.output(rows), want != try context.run());
+        // One user's rounds had the fused projections before, at every count.
+        for (std.enums.values(Which), [_]bool{ slots == 1 or narrow.users(rows, slots), narrow.router(rows, slots), narrow.output(rows, slots) }) |which, runs| {
+            errdefer std.debug.print("rows: a fault in the {t} of {d} rows of {d}\n", .{ which, rows, slots });
+            mdl.dec = right;
+            f.plant(&mdl.dec, which);
+            try testing.expectEqual(runs, want != try context.run());
+        }
     }
 };
 
@@ -292,7 +354,7 @@ pub fn verifies(comptime P: type, comptime pack: anytype) !void {
         narrow.set(true);
         const one = try Verify(P).of(&rig, k, n, n);
         const two = try Verify(P).of(&rig, k, n, 1);
-        if (!narrow.output(n)) {
+        if (!narrow.output(n, 1)) {
             try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(before.logits), std.mem.sliceAsBytes(one.logits));
             try testing.expectEqual(before.state, one.state);
         }
@@ -345,7 +407,9 @@ fn Verify(comptime P: type) type {
     };
 }
 
-/// Plain steps of 2 to 9 users with the setting on are what they are with it off, and a fault in the launches does not show. Then requests that end, join and step alone between two steps, on new slots and on ones used before.
+/// Plain steps of 2 to 9 users with the setting on: a request's rows are the same whatever requests are beside it, a fault in a launch shows where the
+/// forms serve and nowhere else, and there every step is what it is with the setting off. Then requests that end, join and step alone between two
+/// steps, on new slots and on ones used before.
 pub fn steps(comptime P: type, comptime pack: anytype) !void {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     var rig: Rig(P) = undefined;
@@ -361,7 +425,7 @@ pub fn steps(comptime P: type, comptime pack: anytype) !void {
         const before = try rig.places(n, 0, 0);
         narrow.set(true);
         const now = try rig.places(n, 0, 0);
-        for (before, now) |a, c| try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(a), std.mem.sliceAsBytes(c));
+        if (!narrow.users(n, n)) for (before, now) |a, c| try testing.expectEqualSlices(u8, std.mem.sliceAsBytes(a), std.mem.sliceAsBytes(c));
         try rig.company(n);
         const Again = struct {
             rig: *Rig(P),
@@ -370,7 +434,7 @@ pub fn steps(comptime P: type, comptime pack: anytype) !void {
                 return hashed((try c.rig.placesOn(c.n, 0, 0, c.rig.m.mdl.dec))[0]);
             }
         };
-        try faulty.check(rig.m.mdl, n, 2, hashed(now[0]), Again{ .rig = &rig, .n = n });
+        try faulty.check(rig.m.mdl, n, n, hashed(now[0]), Again{ .rig = &rig, .n = n });
     }
     rig.recording = true;
     try rig.churn(false);

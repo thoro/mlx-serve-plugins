@@ -1717,6 +1717,10 @@ test "dsv41_tp rows: the output product on vectors has the lone row's words and 
     try rows_test.output(Driven, fixture.v41ReleaseFiles);
 }
 
+test "dsv41_tp rows: several users' projections on the words of each row's lone step" {
+    try rows_test.users(Driven, fixture.v41ReleaseFiles);
+}
+
 test "dsv41_tp rows: one user's verify of 2 to 8 rows, and a fault in each launch shows where it serves" {
     try rows_test.verifies(Driven, fixture.v41ReleaseDsparkFiles);
 }
@@ -2008,6 +2012,10 @@ test "dsv41_tp together: the same for 2 to 32 users on a link that runs with the
 
 test "dsv41_tp together: the same for 2 to 32 users on the release kernels" {
     try together_test.lazy(Driven, fixture.v41ReleaseWholeFiles, 3);
+}
+
+test "dsv41_tp together: a step's trunk and its begun layers both run the launches of few rows, where those serve" {
+    try together_test.forms(Driven, fixture.v41ReleaseWholeFiles);
 }
 
 test "dsv41_tp together: the server sends groups only with both settings on" {

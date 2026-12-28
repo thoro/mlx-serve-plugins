@@ -1,5 +1,6 @@
-//! The launches of 2 to 6 rows of one user's draft round. `DSV41TP_ROWS`, 1 unless set, 0 for none; both Macs must have the same. Each form serves
-//! the row counts it was faster at. Several users keep the launches they had: their plain steps showed no gain, and from 7 rows on both forms lose.
+//! The launches of few rows: 2 to 6 of one user's draft round, and the plain step of 2 to 4 users. `DSV41TP_ROWS`, 1 unless set, 0 for none; both Macs
+//! must have the same. Each form serves the row counts it was faster at. Draft rounds of several users keep the launches they had: they have more rows,
+//! and from 7 on the forms lose.
 
 const std = @import("std");
 
@@ -13,6 +14,9 @@ const router_most = 6;
 const output_most = 5;
 /// wq_b on twice the threadgroups, in the same words, the drafter's launches too:
 const query_most = 3;
+/// Several users with a row each take the router and the output above and the fused projections of a solo round, whose rows have the words of a lone
+/// step's. 2 and 4 users were faster by 8 %; more were not measured on two Macs.
+const users_most = 4;
 
 /// What the ranks compare for a setting that is neither 0 nor 1.
 pub const unknown: u8 = 255;
@@ -48,16 +52,21 @@ fn serves(top: usize, rows: usize) bool {
     return setting and rows >= least and rows <= top;
 }
 
-pub fn router(rows: usize) bool {
-    return serves(router_most, rows);
+/// Several users' step with a row each: a plain one.
+pub fn users(rows: usize, slots: usize) bool {
+    return slots > 1 and rows == slots and serves(users_most, rows);
+}
+
+pub fn router(rows: usize, slots: usize) bool {
+    return if (slots == 1) serves(router_most, rows) else users(rows, slots);
 }
 
 pub fn query(rows: usize) bool {
     return serves(query_most, rows);
 }
 
-pub fn output(rows: usize) bool {
-    return serves(output_most, rows);
+pub fn output(rows: usize, slots: usize) bool {
+    return if (slots == 1) serves(output_most, rows) else users(rows, slots);
 }
 
 test "dsv41_tp rows: on unless set to 0, anything but 0 and 1 refused" {
@@ -74,9 +83,12 @@ test "dsv41_tp rows: each form serves its own counts, and none with the setting 
     for ([_]bool{ false, true }) |x| {
         set(x);
         for (0..most + 3) |n| {
-            try t.expectEqual(x and n >= 2 and n <= 6, router(n));
-            try t.expectEqual(x and n >= 2 and n <= 5, output(n));
+            try t.expectEqual(x and n >= 2 and n <= 6, router(n, 1));
+            try t.expectEqual(x and n >= 2 and n <= 5, output(n, 1));
             try t.expectEqual(x and n >= 2 and n <= 3, query(n));
+            for (2..most + 3) |slots| for ([_]bool{ users(n, slots), router(n, slots), output(n, slots) }) |on_here|
+                try t.expectEqual(x and n == slots and n <= 4, on_here);
+            try t.expect(!users(n, 1));
         }
     }
 }

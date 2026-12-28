@@ -11,6 +11,8 @@ const late_rows = @import("deepseek_v41/late_rows.zig");
 const pair_test = @import("pair_test.zig");
 const ahead_test = @import("ahead_test.zig");
 const draft_test = @import("draft_test.zig");
+const narrow = @import("deepseek_v41/narrow.zig");
+const Faulty = @import("rows_test.zig").Faulty;
 const Group = pair_test.Group;
 const testing = std.testing;
 
@@ -33,6 +35,8 @@ const Dice = struct {
     s: mlx.mlx_stream,
     rank: usize,
     calls: usize = 0,
+    /// The kernels from here on. The step's trunk is built, the next one's layers are not.
+    then: ?struct { of: *dsv41.Dec, to: dsv41.Dec } = null,
 
     fn throw(d: *const Dice, logits: A) !A {
         var sc = dsv41.Scope.init(testing.allocator, d.s);
@@ -57,6 +61,7 @@ const Dice = struct {
         const x: A = .{ .ctx = logits.ctx };
         if (mlx.arrayIsAvailable(x)) return .refuse(.failed, "the step waited for its logits");
         d.calls += 1;
+        if (d.then) |t| t.of.* = t.to;
         id.* = .{ .ctx = (d.throw(x) catch |e| return .named(.failed, @errorName(e))).ctx };
         return .ok;
     }
@@ -68,6 +73,8 @@ fn Steps(comptime P: type) type {
     return struct {
         const count = 12;
         const leaves = 2;
+        /// It takes the layers that step 5 began.
+        pub const struck = 6;
         n: usize,
         /// Batched forwards and the host's own picks behind them: how it runs today.
         today: bool = false,
@@ -79,9 +86,14 @@ fn Steps(comptime P: type) type {
         reads: bool = true,
         /// What two users' begun layers moved is exchanged.
         exchanged: bool = false,
+        /// A kernel with a fault, for all of step `struck` but the layers begun before it, or for those alone.
+        fault: ?struct { kernels: *const Faulty, which: Faulty.Which, begun: bool } = null,
         ids: [2][count][most_users]u32 = @splat(@splat(@splat(0))),
         left: [2][count]u64 = @splat(@splat(0)),
         beside: [2][2]abi.Round = @splat(@splat(.{})),
+        /// The small groups' round of drafts behind the steps, and the states it leaves.
+        behind: [2][4]abi.Round = @splat(@splat(.{})),
+        kept: [2]u64 = @splat(0),
         tally: [2]P.early.Tally = undefined,
 
         fn length(user: usize) u32 {
@@ -140,6 +152,30 @@ fn Steps(comptime P: type) type {
                 try o.step(r, m, t, users[0..o.n], &next);
             }
             o.tally[r] = m.slots.get(slotOf(0)).?.tally;
+            if (o.n <= o.behind[r].len) try o.draft(r, m, users[0..o.n], &next);
+        }
+
+        /// All users go on in one round, the first without a draft: the drafter still has the rows of the steps it rested in.
+        fn draft(o: *@This(), r: usize, m: *P.Model, users: []const usize, next: []const u32) !void {
+            var slots: [4]u32 = undefined;
+            var pos: [4]u32 = undefined;
+            var fs: [4]abi.Forward = undefined;
+            var outs: [4]abi.ForwardOut = @splat(.{});
+            for (users, 0..) |user, k| {
+                slots[k] = slotOf(user);
+                pos[k] = @intCast(m.slots.get(slots[k]).?.n);
+                fs[k] = .{ .mode = .verify, .rows = 1, .tokens = .of(next[user..][0..1]), .slots = .of(slots[k..][0..1]), .positions = .of(pos[k..][0..1]), .accept_cap = if (k == 0) 0 else 3, .settles_round = true, .suppress_mask = .{ .ctx = o.mask.ctx }, .draft_temperature = if (o.drawn) 1.5 else 0, .draft_seed = if (o.drawn) 40 + user else 0 };
+            }
+            const v = P.drafter.step_group.?(m, &fs, &outs, @intCast(users.len));
+            errdefer std.debug.print("together: the round of drafts behind the steps: {s}\n", .{v.why.slice()});
+            try testing.expect(v.isOk());
+            var sum = std.hash.Wyhash.init(0);
+            for (o.behind[r][0..users.len], outs[0..users.len], slots[0..users.len]) |*to, out, slot| {
+                to.* = out.round;
+                sum.update(std.mem.asBytes(&try draft_test.digest(m.mdl, m.slots.get(slot).?)));
+            }
+            o.kept[r] = sum.final();
+            try testing.expectEqual(1, o.behind[r][0].rows);
         }
 
         fn slotOf(user: usize) u32 {
@@ -167,6 +203,17 @@ fn Steps(comptime P: type) type {
                 try mlx.check(mlx.mlx_array_eval(got));
                 for (users, (mlx.mlx_array_data_int32(got) orelse return error.NoData)[0..n]) |user, id| next[user] = @intCast(id);
             } else {
+                const right = m.mdl.dec;
+                defer m.mdl.dec = right;
+                if (o.fault) |f| {
+                    var bad = right;
+                    f.kernels.plant(&bad, f.which);
+                    if (f.begun and t == struck - 1) dice.then = .{ .of = &m.mdl.dec, .to = bad };
+                    if (!f.begun and t == struck) {
+                        m.mdl.dec = bad;
+                        dice.then = .{ .of = &m.mdl.dec, .to = right };
+                    }
+                }
                 const sampler: P.early.Sampler = .{ .ctx = &dice, .pick = &Dice.pick };
                 var stops: [4096]u32 = undefined;
                 for (stops[0..o.vocab], 0..) |*s, i| s.* = @intCast(i);
@@ -202,6 +249,8 @@ fn Steps(comptime P: type) type {
             try testing.expectEqualDeep(want.ids[rank], o.ids[rank]);
             try testing.expectEqualDeep(want.left[rank], o.left[rank]);
             try testing.expectEqualDeep(want.beside[rank], o.beside[rank]);
+            try testing.expectEqualDeep(want.behind[rank], o.behind[rank]);
+            try testing.expectEqual(want.kept[rank], o.kept[rank]);
         }
 
         /// `same`, and the counts: every step begins, and those behind the start, the join, the new order, the other token, the stop and the
@@ -349,4 +398,39 @@ pub fn lazy(comptime P: type, comptime pack: anytype, most: usize) !void {
             }
         }
     };
+}
+
+/// Small groups on the launches of few rows (narrow.zig): each step says and leaves what a batched forward does, which has them too. A fault in one of
+/// the launches shows in the step it is planted for, in its own layers and in those begun for it, where the launches serve that many users.
+pub fn forms(comptime P: type, comptime pack: anytype) !void {
+    if (comptime !P.early.groups) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    var pair: pair_test.Pair(P) = undefined;
+    try pair.open(pack, true);
+    defer pair.close();
+    P.early.eager_link = false;
+    P.dist.* = .{ .rank = 0, .world_size = 2, .all_sum = ahead_test.Echo.call(false), .all_gather = ahead_test.Echo.call(true) };
+    defer narrow.set(false);
+    narrow.set(true);
+    const m = pair.ranks[0];
+    const faulty: Faulty = try .build();
+    defer faulty.deinit();
+    for ([_]usize{ 2, 3, 4, 8 }) |n| {
+        var want: Steps(P) = .{ .n = n, .today = true, .drawn = true, .vocab = m.cfg.vocab_size };
+        try want.run(0, m);
+        var good = want;
+        good.today = false;
+        try good.run(0, m);
+        try good.expect(&want, 0, true);
+        for (std.enums.values(Faulty.Which)) |which| for ([_]bool{ false, true }) |begun| {
+            errdefer std.debug.print("together: {d} users, a fault in the {t}, in the begun layers {}\n", .{ n, which, begun });
+            var bad = good;
+            bad.fault = .{ .kernels = &faulty, .which = which, .begun = begun };
+            try bad.run(0, m);
+            const at = Steps(P).struck;
+            try testing.expectEqualSlices(u64, want.left[0][0..at], bad.left[0][0..at]);
+            try testing.expectEqual(narrow.users(n, n), want.left[0][at] != bad.left[0][at]);
+            try testing.expectEqual(6, bad.tally[0].group.taken);
+        };
+    }
 }
