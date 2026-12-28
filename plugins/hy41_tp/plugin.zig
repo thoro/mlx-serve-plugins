@@ -71,6 +71,17 @@ pub const Model = struct {
         var g: kit.mlx_ops.Graph = .init(gpa, m.base.s);
         defer g.deinit();
         var made: usize = 0;
+        fast.attn.short_rows_ready = true;
+        for (w.layers) |*x| {
+            const a = &x.attention;
+            if (a.kv_b.bits != 8) continue;
+            const n = fast.attn.makeRow(&g, a.kv_b.codes(), a.sinks) catch |err| no: {
+                fast.attn.short_rows_ready = false;
+                break :no left("the attention's output", err);
+            };
+            made += n;
+            if (n > 0 or !fast.attn.short_rows_ready) break;
+        }
         fast.experts.down_row_ready = true;
         for (w.layers) |*x| switch (x.mlp) {
             .dense => {},

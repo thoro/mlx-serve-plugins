@@ -133,6 +133,30 @@ pub var out_vec_kernel: l.Kernel = .{
     .body = @embedFile("kernels/out_vec.metal"),
 };
 
+/// Whether a read of 1 to 7 splits takes a text for just as many: not once a load could not make them. Then it takes the one for 8.
+pub var short_rows_ready = true;
+
+/// attn_out of one row. A lane for each split: a text for each number of them up to 8, and one of 32 lanes, shorter where all are there.
+fn outRow(g: *Graph, args: *const [out_inputs.len]Array, h: c_int, splits: c_int) !Array {
+    const most: c_int = if (splits > 8) max_splits else if (short_rows_ready) splits else 8;
+    return (try l.launch(g, &out_vec_kernel, args, .{ .grid = .{ 8 * 256, h, 1 }, .group = 256 }, &.{ .{ "MAX_SPLITS", most }, .{ "FULL", @intFromBool(splits == most) } }, 1, .{.{ &.{ 1, h * value }, .bfloat16 }}))[0];
+}
+
+/// Has Metal compile the texts of `outRow`, on a layer's own `kv_b` and `sinks`: one first launched in a reply would stop it. MLX makes a text of its
+/// arguments' types, so they are those of `attendBy`. How many it made; none for a layer that the kernel does not serve.
+pub fn makeRow(g: *Graph, kv_b: l.Packed, sinks: Array) !usize {
+    const h = kit.mlx_ops.shape(sinks)[0];
+    if (h != 16 and h != 32) return 0;
+    const gate = try g.zeros(&.{ 1, h * value }, .bfloat16);
+    const splits = [_]c_int{ 1, 2, 3, 4, 5, 6, 7, 8, 9, max_splits };
+    for (splits) |n| {
+        const scores = try g.zeros(&.{ 1, h, n }, .float32);
+        const sums = try g.zeros(&.{ 1, h, n, latent }, .float32);
+        try kit.mlx_ops.eval(try outRow(g, &.{ sums, scores, scores, sinks, kv_b.w, kv_b.scales, kv_b.biases, gate }, h, n));
+    }
+    return splits.len;
+}
+
 /// The threadgroups a head's columns are cut into by the kernels on the vector units: 128 in all. Null where they do not serve the call.
 fn vectorParts(c: *const Call, r: c_int, h: c_int) ?c_int {
     return if (c.alone and r == 1 and c.own == null and (h == 16 or h == 32)) @divExact(128, h) else null;
@@ -301,11 +325,7 @@ pub fn attendBy(g: *Graph, c: *const Call, read: *const Read) !?Array {
     const p = try read(g, c, c.absorbed orelse try absorb(g, c, r, h), r, h);
     const args = [_]Array{ p[0], p[1], p[2], c.sinks, c.kv_b.w, c.kv_b.scales, c.kv_b.biases, if (c.alone) try gateBehind(g, c.gate, p[0]) else c.gate };
     if (vectorParts(c, r, h) != null) {
-        // A lane for each split. The text with 8 is the shorter one, and shorter still where all are there.
-        const splits = kit.mlx_ops.shape(p[1])[2];
-        const most: c_int = if (splits <= 8) 8 else max_splits;
-        const y = try l.launch(g, &out_vec_kernel, &args, .{ .grid = .{ 8 * 256, h, 1 }, .group = 256 }, &.{ .{ "MAX_SPLITS", most }, .{ "FULL", @intFromBool(splits == most) } }, 1, .{.{ &.{ r, h * value }, .bfloat16 }});
-        return y[0];
+        return try outRow(g, &args, h, kit.mlx_ops.shape(p[1])[2]);
     }
     // Every threadgroup of a head joins all of its splits for itself, so one takes the head's 256 outputs and shares that work among 8 simdgroups.
     const nsg = 8;

@@ -1,7 +1,7 @@
 // out_vec: attn_out for one row on the vector units: attn_read's splits joined, each head's latent sum turned into its 256 values and gated.
 // A threadgroup is one head and 32 of its values, 8 simdgroups of 4 values each; a lane reads 16 inputs of a value at once.
 // The gate's factors are made while the weights load. Up to 16 splits' sums are asked for before their weights are known, by all 256 threads, and
-// the largest score is one reduction; the sums keep their order. MAX_SPLITS lanes, 8 or 32: one behind the last split loads nothing and adds nothing.
+// the largest score is one reduction; the sums keep their order. MAX_SPLITS lanes, 1 to 8 or 32: one behind the last split loads nothing and adds nothing.
 // FULL: all of them are there.
 #pragma METAL fp contract(off)
 constexpr int KEY = 192, VAL = 256, PER_HEAD = 448, LAT = 512, NR = 4;

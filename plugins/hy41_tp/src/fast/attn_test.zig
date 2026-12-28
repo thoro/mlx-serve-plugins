@@ -647,8 +647,37 @@ test "hy41_tp gpu one row, attention: attn_out has a plain text's words for ever
     }
 }
 
-/// `c`'s words, of a read in `splits` splits, are those of `plain_out_vec`, and planted faults change them.
+test "hy41_tp gpu one row, attention: a load makes ten texts of attn_out, and one that Metal refuses is an error" {
+    try tk.needNax();
+    for ([_]usize{ 16, 32, 64 }) |heads| {
+        var x = try Inputs.window(heads, 1, 1, 512);
+        defer x.deinit();
+        var g = l.Graph.init(t.allocator, tk.stream());
+        defer g.deinit();
+        var kv: [1]l.Array = undefined;
+        const c = try x.call(&g, &kv);
+        try t.expectEqual(@as(usize, if (heads == 64) 0 else 10), try attn.makeRow(&g, c.kv_b, c.sinks));
+        if (heads == 64) continue;
+        const own = attn.out_vec_kernel;
+        defer attn.out_vec_kernel = own;
+        attn.out_vec_kernel = try x.host.faulty(&own, "const int H = pm_shape[1];", "const int H = no_such_name;");
+        try t.expect(std.meta.isError(attn.makeRow(&g, c.kv_b, c.sinks)));
+    }
+}
+
+/// `c`'s words, of a read in `splits` splits, are those of `plain_out_vec`, and planted faults change them: with a text for each number of splits up
+/// to 7, and with the text of 8 in their place.
 fn joins(host: *tk.Host, g: *l.Graph, c: *const attn.Call, read: *const attn.Read, splits: usize) !void {
+    defer attn.short_rows_ready = true;
+    for ([_]bool{ true, false }) |ready| {
+        if (!ready and splits >= 8) break;
+        attn.short_rows_ready = ready;
+        const text: usize = if (splits <= 8) 8 else 32;
+        try joinsBy(host, g, c, read, splits, if (ready and splits < 8) splits else text);
+    }
+}
+
+fn joinsBy(host: *tk.Host, g: *l.Graph, c: *const attn.Call, read: *const attn.Read, splits: usize, lanes: usize) !void {
     const k = &attn.out_vec_kernel;
     const own = k.*;
     defer k.* = own;
@@ -663,10 +692,10 @@ fn joins(host: *tk.Host, g: *l.Graph, c: *const attn.Call, read: *const attn.Rea
         // The splits' sums are weighed by the scores of four of them.
         .{ "pm[h * S + lane]", "pm[h * S + (lane & 3)]", splits > 4 },
         // A lane behind the last split has weight.
-        .{ "ushort(j)), total) : total;", "ushort(j)), total) : total + 1.0f;", splits != 8 and splits != 32 },
+        .{ "ushort(j)), total) : total;", "ushort(j)), total) : total + 1.0f;", splits != lanes },
     }) |f| {
         k.* = try host.faulty(&own, f[0], f[1]);
-        errdefer std.debug.print("{d} splits, fault {s}\n", .{ splits, f[1] });
+        errdefer std.debug.print("{d} splits, {d} lanes, fault {s}\n", .{ splits, lanes, f[1] });
         try t.expectEqual(!f[2], std.mem.eql(u16, want, try readBy(g, c, read)));
     }
 }
