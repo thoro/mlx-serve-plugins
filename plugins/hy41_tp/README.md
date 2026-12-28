@@ -130,6 +130,23 @@ Seconds to the first token, one user, 0.3.0 → 0.3.3:
 
 Prompts of 256K and 512K tokens were last measured for [`pair-20261227`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261227).
 
+## Changes from 0.3.9 to 0.3.10
+
+One user's steps without drafts, two M5 Ultra with 256 GB each, 28 December, greedy, µs a step saved:
+
+| Part | Chat of about 62 tokens, 300 written | About 4,000 tokens, 300 written | Words |
+|---|---|---|---|
+| The experts' second product, a kernel with its sizes as constants | 31 (8 to 55) | 36 (17 to 55) | same |
+| Attention's last launch, a kernel for each number of splits from 1 to 7 | 35 (26 to 44) | not used there | same |
+| Past 2,048 tokens: an indexed layer's index row is made beside the launches in front of its picks | not used there | 49 (40 to 57) | same |
+
+In brackets the 95 % range. It was measured in a trial build with one switch for each part, not in this version.
+
+The load makes these kernels, so no reply waits for Metal's compiler, and logs how many and how long it took. Where one cannot be made the load says so, and
+one user's steps take the kernel they took in 0.3.9. The last layer of a prompt goes on with one row and has the first part too.
+
+Several users in one step, rounds with drafts and prompts otherwise have more than one row and none of the three parts: they take what they took in 0.3.9.
+
 ## Changes from 0.3.8 to 0.3.9
 
 One user's steps without drafts in a chat of up to 448 tokens, two M5 Ultra with 256 GB each, 28 December, greedy, µs a step saved:
