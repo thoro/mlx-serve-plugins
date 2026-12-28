@@ -76,6 +76,59 @@ pub fn buildFresh() !mlx.mlx_fast_metal_kernel {
     return dsv41.buildKernel("dsv41tp_dec_attn_fresh", &FRESH_INS, &OUTS, FRESH_SOURCE, HEADER);
 }
 
+/// `FRESH_SOURCE` for a launch of the first splits only of a list cut into MAX_SPLITS: the cuts stay where all eight have them.
+pub const LIVE_SOURCE = dsv41.patched(FRESH_SOURCE, "const int chunk = (total + S - 1) / S;", std.fmt.comptimePrint("const int chunk = (total + {d}) / {d};", .{ MAX_SPLITS - 1, MAX_SPLITS }));
+
+pub fn buildLive() !mlx.mlx_fast_metal_kernel {
+    return dsv41.buildKernel("dsv41tp_dec_attn_live", &FRESH_INS, &OUTS, LIVE_SOURCE, HEADER);
+}
+
+/// The splits that hold a key, of the MAX_SPLITS that a row at `p0` cuts its window and its list of `K` places into, where only the first `reach`
+/// places can be picks. The splits left out would have been zeros behind a score of -inf, which add nothing. All MAX_SPLITS where the row's keys are
+/// cut into fewer.
+pub fn liveSplits(window: usize, K: usize, p0: usize, reach: usize) usize {
+    if (splitsFor(window + K, MAX_SPLITS) != MAX_SPLITS) return MAX_SPLITS;
+    const nw = @min(p0 + 1, window);
+    const chunk = (nw + K + MAX_SPLITS - 1) / MAX_SPLITS;
+    return (nw + @min(reach, K) + chunk - 1) / chunk;
+}
+
+test "attention splits: those with a key, by the kernel's own cuts" {
+    const window = 128;
+    for ([_]usize{ 90, 256, 512 }) |K| for (0..700) |p0| for ([_]usize{ 1, 2 }) |ratio| {
+        const reach = (p0 + 1) / ratio;
+        const nw = @min(p0 + 1, window);
+        const total = nw + K;
+        const chunk = (total + MAX_SPLITS - 1) / MAX_SPLITS;
+        var held: usize = 0;
+        for (0..MAX_SPLITS) |sp| {
+            const lo = @min(total, sp * chunk);
+            const hi = @min(total, lo + chunk);
+            if (hi > lo and lo < nw + reach) held = sp + 1;
+        }
+        try std.testing.expectEqual(if (K == 90) MAX_SPLITS else held, liveSplits(window, K, p0, reach));
+    };
+    // 62 tokens: two of eight, at 300 with every token a key six, from 433 on all.
+    for ([_][2]usize{ .{ 61, 2 }, .{ 299, 6 }, .{ 431, 7 }, .{ 432, 8 }, .{ 2000, 8 } }) |c| try std.testing.expectEqual(c[1], liveSplits(window, 512, c[0], c[0] + 1));
+}
+
+/// `partialsFresh` for a lone row, of its first `splits` splits only (`liveSplits`). `kern`: `LIVE_SOURCE`. The rest of the list must be -1.
+pub fn partialsLive(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, m: *const dsv41.Dsv41Model, q: A, f: Fresh, comp_rows: A, topk: A, p0: usize, scale: f32, splits: usize) !?Partials {
+    const ks = mlx.getShape(f.kv);
+    if (dimOf(q, 0) != 1 or ks.len != 2 or ks[0] != 1 or ks[1] != HD or mlx.mlx_array_dtype(f.kv) != .bfloat16) return null;
+    return runIn(sc, kern, m, q, f.ring, comp_rows, topk, p0, scale, f.kv, @intCast(splits));
+}
+
+/// A lone row's launch on `kern` over zeros of the shapes that a step has: with a list of picks or the window alone, in `splits` splits or, null, as
+/// `FRESH_SOURCE` cuts it. Null: not served.
+pub fn blank(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, m: *const dsv41.Dsv41Model, heads: usize, list: bool, splits: ?usize) !?Partials {
+    const cap = m.cfg.sliding_window + dsv41.RING_SLACK;
+    const ring: dsv41.Ring = .{ .buf = try sc.zeros(&.{ @intCast(cap), HD }, .bfloat16), .cap = cap, .width = HD };
+    const comp: A = if (list) try sc.zeros(&.{ 1, HD }, .bfloat16) else .{ .ctx = null };
+    const topk: A = if (list) try sc.zeros(&.{ 1, @intCast(m.cfg.dsv4_index_topk) }, .int32) else .{ .ctx = null };
+    return runIn(sc, kern, m, try sc.zeros(&.{ 1, @intCast(heads), HD }, .bfloat16), ring, comp, topk, 0, 1, try sc.zeros(&.{ 1, HD }, .bfloat16), if (splits) |s| @intCast(s) else null);
+}
+
 /// A call's window before its rows were written, and those rows (`partialsFresh`).
 pub const Fresh = struct { ring: dsv41.Ring, kv: A };
 
@@ -122,6 +175,11 @@ pub fn partials(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, m: *const dsv41.Dsv
 
 /// `kvnew`: the call's own window rows, which `FRESH_SOURCE` takes as one more input.
 fn run(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, m: *const dsv41.Dsv41Model, q: A, win: dsv41.Ring, comp_rows: A, topk: A, p0: usize, scale: f32, kvnew: ?A) !?Partials {
+    return runIn(sc, kern, m, q, win, comp_rows, topk, p0, scale, kvnew, null);
+}
+
+/// `run` in `splits` splits, where the kernel does not cut by their number (`LIVE_SOURCE`).
+fn runIn(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, m: *const dsv41.Dsv41Model, q: A, win: dsv41.Ring, comp_rows: A, topk: A, p0: usize, scale: f32, kvnew: ?A, splits: ?c_int) !?Partials {
     if (!mlx.streamIsGpu(sc.s)) return null;
     const qs = mlx.getShape(q);
     if (qs.len != 3 or qs[2] != HD or @mod(qs[1], 16) != 0 or qs[0] < 1 or qs[0] > decode.max_rows) return null;
@@ -129,7 +187,7 @@ fn run(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, m: *const dsv41.Dsv41Model, 
     const K: c_int = if (comp_rows.ctx != null) dimOf(topk, 1) else 0;
     const nc: c_int = if (K > 0) dimOf(comp_rows, 0) else 0;
     if (K > 0 and nc == 0) return null;
-    const S = splitsFor(m.cfg.sliding_window + @as(usize, @intCast(K)), MAX_SPLITS) orelse return null;
+    const S = splits orelse splitsFor(m.cfg.sliding_window + @as(usize, @intCast(K)), MAX_SPLITS) orelse return null;
     const scal = try sc.keep(mlx.mlx_array_new_data(&[_]f32{scale}, &[_]c_int{1}, 1, .float32));
     const meta_v = [_]i32{ @intCast(p0), nc, @intCast(m.cfg.sliding_window), @intCast(win.cap) };
     const meta = try sc.ints(&meta_v, &.{meta_v.len});
@@ -225,7 +283,10 @@ fn usersPartialsOn(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, m: *const dsv41.
         }
         inputs[1 + ui] = u.win.buf;
         inputs[1 + USERS + ui] = if (K > 0) try sc.astype(u.reads[u.reads.len - 1].comp, .bfloat16) else u.win.buf;
-        if (K > 0) inputs[1 + 2 * USERS + ui] = try sc.astype(try sc.concat(ids[0..u.reads.len], 0), .int32);
+        if (K > 0) inputs[1 + 2 * USERS + ui] = try sc.astype(blk: {
+            const list = u.reads[0].list;
+            break :blk if (list.ctx != null and dimOf(list, 0) == u.reads.len) list else try sc.concat(ids[0..u.reads.len], 0);
+        }, .int32);
     }
     if (rows != qs[0]) return null;
     const meta = try sc.ints(@as([*]const i32, @ptrCast(&meta_v))[0 .. rows * width], &.{ @intCast(rows), width });

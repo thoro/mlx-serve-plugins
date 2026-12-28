@@ -41,7 +41,7 @@ rank's Engram tables are missing or cut for the other rank.
 
 ## Install
 
-The library of [`pair-20261228`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261228) belongs to the server [`mac-20261228`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261228). Use it only there. To build it
+The library of [`pair-20261229`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261229) belongs to the server [`mac-20261229`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261229). Use it only there. To build it
 yourself take the kit of the server commit in `MLX_SERVE_REF`. Under the same interface version other servers can number the
 plugin's abilities in another order: they load the library without an error and misread it.
 
@@ -61,7 +61,7 @@ mlx-serve plugin install zig-out/lib/libdsv41_tp.dylib
 Do this on both Macs. Then set `"enabled": true` for `dsv41_tp` in `~/.mlx-serve/plugins.json`, put
 `mlx-serve-dsv41_tp.json` beside each pack's `config.json`, and start the pair with `--dist tensor`.
 
-## The one setting
+## The vote
 
 `DSV41TP_EXPERT_VOTE` trades quality for speed when many requests run together. It is off by default. It is lossy:
 rounds of 33 rows and more read fewer experts, and a reply then depends on the requests it shares a round with. A row
@@ -102,6 +102,12 @@ A vocabulary head that the pack stores dense is always converted to 8 bit at loa
 macOS 27 and later, greedy rounds of 33 rows and more read an int8 copy instead. It takes about 1 GB more on each Mac:
 its own codes, and the pack's weights, which score the picks again.
 
+One user's plain steps without sampling read a third form, the upper four bits of the 8-bit codes: 166 MB on each Mac, counted with the weights. The load
+makes it where an eighth of the memory stays available beside it, and says in the log how long that took. Without it every token comes from the whole head.
+Where the server's MLX lets a kernel look at the link itself, the two Macs also tell each other what their best column reaches. What only one Mac can do,
+neither does: if one has no room for the copy, the other lets go of its own, and if one has no such server, neither tells. The pair loads, and one line in
+both logs names the rank and the reason.
+
 Rank zero reads the vision tower from the pack for each image and frees it afterwards.
 
 ## Speed, 1 to 32 users
@@ -139,7 +145,7 @@ Whole waves, prompts included, tok/s of all together, 0.6.2 → 0.6.3:
 
 ### With the vote
 
-The same library with `DSV41TP_EXPERT_VOTE=3,1,65`. It is an option with [a price](#the-one-setting).
+The same library with `DSV41TP_EXPERT_VOTE=3,1,65`. It is an option with [a price](#the-vote).
 
 <!-- numbers-dsv41 -->
 
@@ -185,6 +191,198 @@ The vote acts only in rounds of 33 rows and more. One user never has that many, 
 <!-- /long-dsv41 -->
 
 Prompts of 256K and 512K tokens were last measured for [`pair-20261227`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261227).
+
+## Changes from 0.6.12 to 0.6.13
+
+For the server [`mac-20261229`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261229). Use it only with that server.
+
+- **Plain steps of 2 to 32 users.** The GPU picks each user's token, and up to four layers of the next step start before the host has read them. A step
+  waits for the GPU once. `DSV41TP_TOGETHER=0` turns it off. It needs a server that knows `NativeDrafter.plain_group`; with the server's rule for groups,
+  requests that may draft get such steps too while drafts do not pay.
+- **Plain steps of 2 to 4 users** also run the launches that one user's rounds got in 0.6.12, and the input and query launch of such a round. The words
+  round otherwise. `DSV41TP_ROWS=0` turns them off, with one user's.
+- **One user's rounds with drafts**: the next drafts start behind the trunk, and the drafter runs on joined launches. See `DSV41TP_GAP` below.
+- **8 users and more**, plain steps and rounds with drafts: the attention's index work goes a kind of launch at a time, for all users, and no longer user
+  by user. The words are the same. `DSV41TP_INDEX=0` turns it off.
+- No drafts are started behind a round that read none of its own: a plain step comes next.
+- Late rows of the Engram tables are read without the server's safetensors reader.
+
+Two M5 Ultra with 80 GPU cores each, 28 December, new code, plain steps, in trial builds, not in this version. What the two give together was not measured.
+
+| Users | A step before | Next step started early | The launches of few rows | Tokens a second a user with those launches |
+|---|---|---|---|---|
+| 2 | 15.4 ms | -7.3 % | -1.16 ms (-1.52 to -0.80) | 64.8 → 70.1 |
+| 4 | 21.4 ms | -5.2 % | -1.61 ms (-2.75 to -0.46) | 46.7 → 50.5 |
+| 8 | 30.4 ms | -3.9 % | not used | – |
+| 32 | 60.3 ms | -1.5 % | not used | – |
+
+At 8 users the input and query launch lost about 0.4 ms a step in a short run (48 replies), and the other two showed no sure gain.
+The third column is the mean of three loads, with drafts off, greedy and with a temperature. The ranges are 95 %.
+
+The index work of 8, 16 and 32 users, with drafts and without, contexts of 1,200 to 7,500 tokens: 1.7 % (±0.7) less time a token over 16 cells, in a trial
+build without the early start of the next step.
+
+## Changes from 0.6.11 to 0.6.12
+
+One user's rounds with drafts run three launches in other forms. `DSV41TP_ROWS=0` brings back those of 0.6.11.
+
+| Form | Rows | Words |
+|---|---|---|
+| The hidden stream, the router and its picks in one launch | 2 to 6 | the same |
+| The attention's last product (`wo_b`) on vectors | 2 to 5 | rounded otherwise: a row has the words it has alone |
+| The query product (`wq_b`) on twice the threadgroups | 2 and 3 | the same |
+
+Two M5 Ultra with 80 GPU cores each, 28 December, one user, µs a round (standard error), in a trial build, not in this version:
+
+| Rows | One launch, code | One launch, prose | `wo_b`, code | `wo_b`, prose |
+|---|---|---|---|---|
+| 2 | – | -531 (9) | – | -499 (26) |
+| 3 | -215 (19) | -205 (6) | -588 (36) | -558 (14) |
+| 4 | -129 (16) | -132 (5) | -380 (69) | -462 (35) |
+| 5 | -167 (13) | -190 (17) | -230 (33) | -142 (68) |
+| 6 | -58 (11) | -98 (36) | +97 (43) | +97 (223) |
+
+The third form saves little: 26 µs (8) at 2 rows of prose and 45 (10) at 3 rows of code, and 6 µs (14) more at 3 rows of prose by another reading.
+Several users keep the launches and the words of 0.6.11. Their rounds with drafts have more rows, and on one Mac the first two forms are slower from
+7 rows on. In plain steps of 4 users no gain was found: -14 µs a step (95 % range -151 to 123) and +29 (-77 to 135). A prompt runs as before.
+
+A request with a temperature takes the plain steps of a greedy one, see `DSV41TP_SAMPLED` below.
+
+## Changes from 0.6.10 to 0.6.11
+
+The log says at load if `DSV41TP_START` is `0` or the library was built for a server without `plain_rounds`, and once if the server sends plain
+steps without asking for `plain_rounds`. In 0.6.10 plain steps were slower then and no line said why.
+
+The load also makes the kernels that pick one user's greedy token, with and without blocked tokens. Before, the first greedy reply waited for Metal's
+compiler. How long was not measured. If one cannot be compiled, a slower way gives the same token, and the log says so.
+
+That neither Mac can share its half of the head, because both servers' MLX has no kernels for it, is a warning now. It costs speed only.
+
+## Changes from 0.6.9 to 0.6.10
+
+- **A pair where only one Mac can share its half of the head loads again.** 0.6.9 refused it. Now neither Mac shares, and where only one has the second copy
+  of the head, neither uses one. One line in both logs says so, with the rank and the reason: `one user's token: rank 1 has no room for the head's second
+  copy in 4 bits, so neither Mac uses one: every token comes from the whole head`. The words are the same either way.
+
+One user without drafts also gets each token sooner, in the same words. Two M5 Ultra with 80 GPU cores each, 28 December, greedy, µs a token saved by each part:
+
+| Part | Behind a short prompt | Behind 1,850 tokens |
+|---|---|---|
+| The attention's last product asks for the attention's sums before its first weights, where it waited for the weights first | 61 | 73 |
+| The attention runs only over the parts of its list that hold a key. The list has 512 places, mostly empty behind a short prompt and full in every layer from 866 tokens on | 23 | – |
+
+Measured in a trial build, not in this version; all 224 replies had the same words. The load compiles these kernels, so no reply waits for one. If one
+cannot be compiled the kernel of 0.6.9 stays in its place, and the log says so once. Steps of several rows, drafts and prompts run as before.
+
+## Changes from 0.6.8 to 0.6.9
+
+One user without drafts gets each token sooner once more, in the same words: 56 µs a token (95 % range 43 to 68; two M5 Ultra with 80 GPU cores each,
+28 December, greedy, a trial build, not this version). All 120 replies had the same words.
+
+- **What is new.** Each Mac scores its half of the head's columns. The one without the best column had many left that could still win its own half. Now
+  both tell each other what their best one reaches, and leave out what cannot reach the higher of the two. Nothing waits for that word: if it comes late,
+  the Mac scores more columns, and the token is the same.
+- **One exchange more a plain step**, 16 bytes from each Mac, and for nothing else: not for layers begun early and thrown away, not in a round with drafts,
+  not for sampled replies or several users at once. A step that runs again after a slow read of an Engram table has it twice.
+- **A new reason to refuse a load**, in 0.6.9 only: just one of the two Macs can do this.
+
+## Changes from 0.6.7 to 0.6.8
+
+One user without drafts gets each token sooner, in the same words. Two M5 Ultra with 80 GPU cores each, 28 December, greedy, µs a token saved by each part:
+
+| Part | Saved |
+|---|---|
+| The token from the upper four bits of the head's codes: only the columns that can still win are scored in full | 36 |
+| The router finds its six experts by two rankings, where it took one round for each | 20 |
+| The attention's last product runs in 160 threadgroups, where 1,280 had to report before the CPU was told | 56 |
+| The pick of the token from a whole head reads four neighbours at a time | 15 |
+
+Each was measured in a trial build, not in this version. The last one now serves only where the first does not, so the two do not add up.
+
+- **No reply should change.** Each part picks or adds the same numbers in the same order. The kernel tests compare every word with the launches that wider
+  steps take, or with the whole head's pick. A column of the head is left out only where a bound that holds for every row says that it cannot win.
+- One exception, not seen in any reply: a router's key that is no number. It counts as the lowest key. Where fewer than six keys are numbers, the lowest
+  experts fill up.
+- Steps of several rows, sampled replies and drafts use the whole head as before.
+
+## Changes from 0.6.6 to 0.6.7
+
+- **A slow drive no longer ends the pair.** In a plain step of one user the rows of both Engram tables come late, while the GPUs already work. 0.6.5 and
+  0.6.6 waited 1 s for them, and then the step failed on both Macs. Now the wait ends 250 ms after the read began. Both Macs then run that step again from the
+  state before it, with reads the host waits for, as long as the drive takes. The words stay the same. Each time both logs say so: `Engram rows for
+  a plain step, rank 0: there, rank 1: not there after 250 ms; the step ran again with reads the host waits for, in N ms`. A read that fails there too ends the
+  request as before.
+- Why 250 ms: while a row is missing the GPUs of both Macs stand still, for everyone. Running a step again costs about as much as a step, some 10 ms, and the
+  drive's time. So a longer wait gains nothing.
+- **What the limit on a launch's wait covers.** A launch that waits for the other Mac's part itself gives up after 6,500,000 looks, about 2.7 s (1.6 to 3.3 s by how
+  long a look takes), and both servers end. Only steps of one row have such launches. The first 2,000 waits of a server have no limit, since the other Mac may
+  still compile its kernels. The layers in front of a table that the host waits for leave the wait to MLX, which has no limit of its own, and so do steps
+  of several rows. New in this version is the part about the table: before, a slow read there could trip the limit.
+- `DSV41TP_START` is `0` or `1`. The parts 2, 4 and 8 are gone.
+- The `[start]` line at a request's end is in the log at level `debug` only.
+
+## Changes from 0.6.5 to 0.6.6
+
+One user without drafts gets each token sooner once more, in the same words. Two M5 Ultra with 80 GPU cores each, 28 December, greedy, µs a token saved by
+each part:
+
+| Part | Saved |
+|---|---|
+| The token's row goes into a layer's window by one launch beside the attention, where MLX copied the window and wrote the row behind it | 45 |
+| The begun layer 0's stream comes out of the embedding in its four copies, without four small launches | 13 |
+| The launches that make a sum's part, the attention's last product and the experts', tell the CPU themselves that it is there, without a launch of MLX's behind each | 83 |
+| The launches that read a sum, the router and the streams' expand, wait for it themselves, without a launch of MLX's in front of each | 109 |
+
+Each was measured in a trial build, not in this version. All four in one build saved 246 (95 % range 223 to 270): 9.98 to 9.73 ms a token.
+
+The last two need a server whose MLX has the patch `mlx-metal-fence-inside`, a library built with that server's kit, and `MLX_METAL_FAST_SYNCH=1` when the
+server starts. Without them MLX's launches run there as before. The load says in the log whether MLX has the patch, and the end of each
+reply of 32 plain steps says how many sums crossed so: `inside the launches: of O sums in S steps N rung for, M waited for`, once with a warning where under half did.
+Behind it stands the longest wait of a launch since the last such line, whichever request it was for.
+A launch that waits some seconds for a sum gives up: then the server sends nothing more over the link, ends its requests with an error and exits.
+
+## Changes from 0.6.4 to 0.6.5
+
+One user without drafts gets each token sooner again. Two M5 Ultra with 80 GPU cores each, greedy, µs a token saved by each part:
+
+| Part | Saved |
+|---|---|
+| Up to four layers of the next step start before the host has read the token, where 0.6.4 started one. The rows of both Engram tables come late and hold nobody | 217 |
+| The router reads eight neighbours of its row and gate at once, in a shorter kernel | 191 to 196 |
+| The attention's last product runs on the server's one-row kernel | 145 to 148 |
+| The experts' last product gives each of the shared expert's two outputs a SIMD group | 11 to 28 |
+| The mixes of a layer's stream are computed beside its attention | 21 to 22 |
+| Both splits of a layer's mixes run earlier, out of the way of the wait for the other Mac | 54 to 62 |
+| The best token, the drafter's row and the last collapse with its norm take a launch each (both ranks' best token one more) | about 25, inside the noise |
+
+Each was measured in a trial build, not in this version, and they need not add up. The first part needs a server that sends a step's message
+past the queue of the link; without that it can cost time. All but the attention's last product keep their words. That one adds in another order, so a reply can
+differ from 0.6.4's; its error against float64 is the same.
+
+The router is no longer held a second time: 157 MB less on each Mac than 0.6.4.
+
+## Changes from 0.6.3 to 0.6.4
+
+One user without drafts gets each token sooner, in the same words. Two M5 Ultra with 80 GPU cores each, greedy, µs a token
+saved by each part, with the 95 % range where one was taken:
+
+| Part | Saved |
+|---|---|
+| The next step's first layer starts before the host has read the token (`DSV41TP_START=1`, now the default). Needs a server with `NativeDrafter.plain_rounds` | 450 |
+| `wo_a` in 160 smaller groups of threads | 135 (101 to 169) |
+| The drafter's window rows are written before the next draft, all in one product | 109 (102 to 117) |
+| The router reads its row and gate in pairs | 102 (96 to 109) |
+| Each Mac computes half of an Engram projection | 55 (45 to 65) |
+| Four layers go to the GPU at once | 47 (36 to 58) |
+| The experts' last product reads an activation once for two outputs | 45 (35 to 56) |
+| The query projection on twice the groups of threads | 38 (22 to 54) |
+
+Each was measured in a trial build, not in this version, and they need not add up. Steps of several requests and rounds with
+drafts keep their kernels.
+
+- Steps and rounds of up to eight rows halve the Engram projections and hand over four layers at once too. The speed of that is not
+  measured.
+- The router is held a second time in the order the pairs need: 157 MB more on each Mac.
 
 ## Changes from 0.6.2 to 0.6.3
 
@@ -237,6 +435,51 @@ free memory was 24 % and 18 %, and nothing was swapped out.
   drafter reads, so the request stayed without drafts to its end. This also needs the server's half, which the commit in `MLX_SERVE_REF` has.
 - `NOTICE` names oMLX and MLX for the sorted experts' matrix product, and the text of the Apache License 2.0 is in this folder.
 
+## A setting
+
+`DSV41TP_START` submits work before the host has read the token it follows, for one request alone. It is `1` unless set, `0`
+switches it off, and both Macs need the same value. Any other value refuses the load. A greedy plain step then waits for the GPU once, and up to four layers of the next step run
+behind it, with the same tokens. It needs a server that knows `NativeDrafter.plain_rounds`. With a library built for any other it stays off,
+and the log says so at load, as it does for `0`. An older server that loads this library does not say that it is older. So the log of the first Mac has one
+line when 32 steps of one row have come as forwards and the server has not asked for `plain_rounds` until then. A newer server does not ask for
+requests with penalties, a grammar or log-probabilities: if only such came, the line means nothing.
+
+With it on, each request ends with a `[start]` line in both logs, at level `debug`: the plain steps that waited once, how many next steps they
+began, took and threw away, the layers they began, and the steps that ran again for want of a late row.
+
+A request with a temperature takes the same steps where the server knows `NativeDrafter.plain_sampled`: the server's sampler picks from the whole
+row, and the replies for a seed stay the same. The Macs exchange the row and the token. `DSV41TP_SAMPLED=0` switches that off; it is read when the
+model loads, on the Mac that takes the requests.
+
+`DSV41TP_ROWS` is `1` unless set; `0` turns the forms of 0.6.12 for 2 to 6 rows off, and with them those for plain steps of 2 to 4 users. Both Macs need the
+same value, and any other refuses the load.
+
+`DSV41TP_TOGETHER` is `1` unless set; `0` gives several users' plain steps back to the server's own picks, one step at a time. `DSV41TP_START=0` does so too.
+Both Macs need the same value, and any other refuses the load. The begun layers are used when the next step has the same users in the same order, with the
+tokens the GPU picked. Else they are thrown away, and after several in a row the plugin begins more seldom. Nothing is begun for a request that ends with
+the step. A request with a temperature needs the server's sampler, which sees the whole row; without it it draws in a round of its own. Each request ends
+with a `[start] .. beside others` line in both logs at `info`: steps, begun, taken, thrown away.
+
+`DSV41TP_GAP` is `1` unless set; `0` turns two things off that one user's draft rounds do. Both Macs need the same value, and any other refuses the load.
+
+- The next drafts go out behind the trunk, before the host has read the round: the GPU counts the drafts that stay. The words are the same. A request of
+  fewer than 128 tokens starts them as before.
+- The drafter runs on the launches that several users' drafts take. It can draft other tokens, and then a round has other rows and can round otherwise.
+
+Two M5 Ultra with 80 GPU cores each, 28 December, one user, greedy, µs a round (95 % range), in a trial build on 0.6.11, not in this version:
+
+| Part | Code | Prose |
+|---|---|---|
+| The drafts behind the trunk | -194 (-218 to -170) | -189 (-251 to -128) |
+| The joined launches | -155 (-176 to -134) | -134 (-217 to -52) |
+
+Requests with a temperature and thinking take the same path. Where the server draws itself (`top_k` together with `top_p`, penalties, a grammar) nothing
+starts early, and with several users neither part acts. Each request ends with a `[gap]` line in both logs at level `debug`, and the load with one at
+`info`: how many drafts could start early, did, were taken and thrown away, and the drafter's layers on the joined launches.
+
+`DSV41TP_INDEX` is `1` unless set; `0` gives 8 users and more the index work user by user again, in the same words. Both Macs need the same value, and any
+other refuses the load. A layer stays user by user in a step where a user's keys are so many that blocks of them are picked first.
+
 ## Changes from 0.5.1 to 0.6.0
 
 Against 0.5.1 without any setting, each of these can change the tokens of a reply:
@@ -245,7 +488,8 @@ Against 0.5.1 without any setting, each of these can change the tokens of a repl
 - A longer prompt continues from a shorter saved one. 0.5.1 read it cold.
 - What `DSV41TP_SPEED=all` turned on is always on, so rounds of many requests round as they did under it.
 
-`DSV41TP_EXPERT_VOTE` is the only variable left. The others have no effect.
+`DSV41TP_EXPERT_VOTE`, `DSV41TP_START`, `DSV41TP_SAMPLED`, `DSV41TP_ROWS`, `DSV41TP_GAP`,
+`DSV41TP_TOGETHER` and `DSV41TP_INDEX` are the only variables left. The others have no effect.
 
 ## How it is split
 
@@ -280,9 +524,14 @@ pair need an M5 or later and skip elsewhere.
 | `src/deepseek_v41/batch.zig`, `src/deepseek_v41/decode/` | Steps and rounds over several requests, and their kernels |
 | `src/deepseek_v41/prompt/` | How a prompt is cut into chunks, and the kernels of a chunk |
 | `src/deepseek_v41/dspark.zig`, `round.zig`, `sampled.zig` | The drafter, what a round verifies and keeps, sampled draws |
-| `src/deepseek_v41/engram.zig`, `src/engram_table.zig` | The Engram tables and the exchange of their rows |
+| `src/deepseek_v41/engram.zig`, `engram_parts.zig`, `src/engram_table.zig` | The Engram tables, the exchange of their rows, and the projection in halves |
+| `src/deepseek_v41/start.zig`, `late_rows.zig` | What starts before the host has read a token, and the table rows of a token still being picked |
 | `src/deepseek_v41/prefix.zig`, `media.zig`, `ablation.zig`, `expert_vote.zig` | Prompt cache, images, ablation, the setting |
 | `src/pair_test.zig`, `batch_test.zig`, `draft_test.zig` | Both ranks in one process: logits, repeats, draft rounds |
+| `src/lone_test.zig` | The kernels of a row alone against those that more rows take |
+| `src/ahead_test.zig` | Steps whose first layers were begun ahead against steps that begin layer 0 alone |
+| `src/together_test.zig`, `gap_test.zig` | Several users' plain steps, and one user's drafts begun early, against those that begin nothing |
+| `src/rows_test.zig` | The launches of few rows against those of a row alone |
 
 Most of `src/` started as a copy of mlx-serve's own DeepSeek-V4.1. A copied file names its source and commit in a
 `copied_from` line, where `(trimmed)` means that code this plugin never runs was cut. See `NOTICE` for the license.
