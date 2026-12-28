@@ -112,6 +112,8 @@ Rank zero reads the vision tower from the pack for each image and frees it after
 
 ## Speed, 1 to 32 users
 
+These tables were measured with 0.6.3. The speeds of this version are in the notes of [`pair-20261229`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261229).
+
 ### Without the vote, the default
 
 <!-- numbers-dsv41x -->

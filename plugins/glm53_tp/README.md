@@ -51,6 +51,7 @@ experts, layer capture. The plugin has no settings of its own; for more than 16 
 
 ## What it needs
 
+- The library of [`pair-20261229`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261229) belongs to the server [`mac-20261229`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261229), commit `eb4da2451`. Use it only there.
 - An mlx-serve whose tensor ranks run a plugin's own drafter (`Caps.tensor_drafts`), ask it what a rank holds
   (`DistHooks.rank_bytes`) and keep the prompts of models whose state is in the host's caches. mlx-serve main has none of
   the three yet, and the plugin does not compile against its kit. Build the server and the kit from one tree, at the commit in

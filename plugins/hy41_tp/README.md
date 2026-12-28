@@ -7,6 +7,7 @@ two Macs (`--dist tensor`). Text only. The release's own drafter, DFly2.1, is on
 
 | This plugin | Server |
 |---|---|
+| `hy41_tp` 0.3.13, in [`pair-20261229`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261229) | [`mac-20261229`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261229), commit `eb4da2451` |
 | `hy41_tp` 0.3.3, in [`pair-20261228`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261228) | [`mac-20261228`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261228), commit `303236f18` |
 | `hy41_tp` 0.3.0, in [`pair-20261227`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261227) | [`mac-20261227`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261227), commit `3f07e3416` |
 | `hy41_tp` 0.2.0, in [`pair-20261226`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261226) | [`mac-20261226`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261226), commit `59d543af5` |
@@ -52,7 +53,7 @@ Do not edit `config.json`: the server pairs only Macs whose copies are the same.
 
 ## Install and start
 
-On both Macs, with the server of `mac-20261228`:
+On both Macs, with the server of `mac-20261229`:
 
 ```sh
 ./mlx-serve plugin install libhy41_tp.dylib
@@ -91,6 +92,8 @@ curl http://127.0.0.1:11234/v1/chat/completions -H 'Content-Type: application/js
 Both logs say `hy41_tp: kernels on; drafter on`. `--no-mtp` on the first Mac turns the drafter off.
 
 ## Speed, 1 to 32 users
+
+These tables were measured with 0.3.3. The speeds of this version are in the notes of [`pair-20261229`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261229).
 
 <!-- numbers-hy41 -->
 
