@@ -344,6 +344,7 @@ fn unload(mp: *anyopaque) callconv(.c) void {
     const m: *Model = @ptrCast(@alignCast(mp));
     m.ahead.clear();
     m.first.clear();
+    engram.Prefetch.quiet();
     var it = m.slots.valueIterator();
     while (it.next()) |st| {
         st.*.deinit();
@@ -669,9 +670,14 @@ fn plainRound(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
     var twin: A = .{ .ctx = null };
     defer dsv41.hold(&twin, .{ .ctx = null });
     if (st.tally.step.ran == 0) st.tally.crossed.begin(2 * m.mdl.n_layers);
+    var before: ?dsv41.Before = null;
+    defer if (before) |*b| b.deinit(gpa);
     const pick = blk: {
         defer m.first.clear();
         const begun = if (m.first.rows == 1) m.first.match(slot, st.n, id) else null;
+        if (begun) |b| if (b.late != null) {
+            before = try .of(gpa, st);
+        };
         const pick = try dsv41.stepPick(m.mdl, gpa, st, id, &.{ .begun = begun, .mask = .{ .ctx = f.suppress_mask.ctx }, .twin = if (reads) &twin else null });
         st.tally.step.ran += 1;
         st.tally.step.taken += @intFromBool(begun != null);
@@ -688,22 +694,47 @@ fn plainRound(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
             break :blk try late_rows.Late.open(gpa, dsv41.lateShapes(m.mdl, &shapes), dsv41.lateSource(m.mdl, st), own);
         } else null;
         m.first.begun.late = late;
-        if (late) |l| if (early_work.eager_link) try l.settle(try picked(pick));
+        if (late) |l| if (early_work.eager_link) l.settle(try picked(pick));
         try dsv41.beginStep(m.mdl, gpa, st, pick, layers, &m.first.begun);
         st.tally.step.begun += 1;
         st.tally.layers += @intCast(layers);
         if (early_work.host_waits) try dsv41.evalAll(&.{m.first.begun.x});
     }
-    const next = try picked(pick);
+    var next = try picked(pick);
     // The GPU and both links wait for this row. Mostly MLX's thread has begun its read by now.
-    if (m.first.begun.late) |l| try l.settle(next);
-    for (told) |x| if (x.ctx != null) try late_rows.Late.check(x);
-    if (begins) {
+    if (m.first.begun.late) |l| l.settle(next);
+    const said = try late_rows.Late.said(&told);
+    const again = !std.meta.eql(said, @splat(.there));
+    if (again) next = try stepAgain(m, st, id, f, &before.?, said);
+    if (begins and !again) {
         m.first = .{ .slot = slot, .pos = st.n, .id = next, .rows = 1, .begun = m.first.begun };
         if (std.mem.indexOfScalar(u32, f.stop_ids.slice(), next) != null) m.first.clear();
     }
     out.round = .{ .n = 1, .accepted = 0, .next_token = next, .rows = 1, .position = st.n };
     out.round.tokens[0] = id;
+}
+
+/// The plain step that just ran, once more: a rank had no late row for it. Both ranks come here, by the same word. The layers begun
+/// behind it stand on a wrong token and go. The host waits for this run's rows, however long the drive takes, and nothing is begun
+/// behind it, so a drive that stays slow costs time only. A read that fails here too ends the round as in any other step.
+fn stepAgain(m: *Model, st: *dsv41.State, id: u32, f: *const abi.Forward, before: *const dsv41.Before, said: [2]late_rows.Status) !u32 {
+    m.first.clear();
+    before.back(st);
+    const t0 = round_gaps.now();
+    const pick = try dsv41.stepPick(m.mdl, gpa, st, id, &.{ .begun = null, .mask = .{ .ctx = f.suppress_mask.ctx } });
+    defer _ = mlx.mlx_array_free(pick);
+    const next = try picked(pick);
+    st.tally.again += 1;
+    std.log.warn("dsv41_tp: Engram rows for a plain step, rank 0: {s}, rank 1: {s}; the step ran again with reads the host waits for, in {d} ms", .{ rowsWord(said[0]), rowsWord(said[1]), @divTrunc(round_gaps.now() - t0, std.time.ns_per_ms) });
+    return next;
+}
+
+fn rowsWord(s: late_rows.Status) []const u8 {
+    return switch (s) {
+        .there => "there",
+        .slow => std.fmt.comptimePrint("not there after {d} ms", .{late_rows.Late.most_ns / std.time.ns_per_ms}),
+        else => "not read",
+    };
 }
 
 fn picked(pick: A) !u32 {
@@ -1440,6 +1471,10 @@ test "dsv41_tp ahead: a pair's steps with 2 and 4 layers begun give the tokens a
 
 test "dsv41_tp ahead: a pair whose begun layers are thrown away at a wrong token, another request, a stop and a draft round, for a lone row" {
     try ahead_test.steps(Driven, fixture.v41EngramDsparkFiles, 3, ahead_test.each, &.{4});
+}
+
+test "dsv41_tp ahead: a pair runs a step again where late rows are not there in time on either rank or both, for a lone row" {
+    try ahead_test.stuck(Driven, fixture.v41EngramDsparkFiles);
 }
 
 // The release packs' drafter reads layer 3, so no more than 3 are begun.

@@ -72,13 +72,15 @@ pub const Tally = struct {
     layers: u32 = 0,
     /// Rounds that started the next drafts behind their trunk.
     drafts: u32 = 0,
+    /// Plain steps that ran twice, for want of a late row.
+    again: u32 = 0,
     crossed: inside.Count = .{},
 
     /// The request's line at its end, with the setting on.
     pub fn end(t: *const Tally, slot: u32) void {
         if ((setting orelse 0) == 0 or t.step.ran + t.round.ran == 0) return;
         const s, const r = .{ t.step, t.round };
-        kit.log.info("[start] slot={d} steps={d} begun={d} taken={d} thrown={d} rounds={d} begun={d} taken={d} thrown={d} drafts={d} layers={d}\n", .{ slot, s.ran, s.begun, s.taken, s.begun - s.taken, r.ran, r.begun, r.taken, r.begun - r.taken, t.drafts, t.layers });
+        kit.log.info("[start] slot={d} steps={d} begun={d} taken={d} thrown={d} rounds={d} begun={d} taken={d} thrown={d} drafts={d} layers={d} again={d}\n", .{ slot, s.ran, s.begun, s.taken, s.begun - s.taken, r.ran, r.begun, r.taken, r.begun - r.taken, t.drafts, t.layers, t.again });
         t.crossed.end(s.ran);
     }
 };

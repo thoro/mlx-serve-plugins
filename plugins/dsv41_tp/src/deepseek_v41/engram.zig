@@ -926,6 +926,13 @@ pub const Prefetch = struct {
     /// A prompt's first grid reads a table whose sampled rows are cached whole on one thread, and once its reads are done
     /// touches its first table's rows through the table's kept mapping (`warmFirstMapping`).
     first_read: bool = false,
+    /// The thread is through with the tables.
+    ended: std.atomic.Value(bool) = .init(false),
+    /// The next in `parked`.
+    next: ?*Prefetch = null,
+    /// The prefetches whose threads may still read a table, and those let go while they did (`leave`).
+    var running: std.atomic.Value(u32) = .init(0);
+    var parked: std.atomic.Value(?*Prefetch) = .init(null);
     /// A split grid keeps the full chunk's [token][table][column] hashes. Its runs select len local positions.
     pub const Spec = struct { at: usize, len: usize, ids: []const u32, runs: ?Positions = null, prompt_rank: ?u32 = null, first: bool = false };
 
@@ -977,6 +984,8 @@ pub const Prefetch = struct {
             .nc = nc,
             .first_read = prompt and specs[0].at == 0,
         };
+        _ = running.fetchAdd(1, .monotonic);
+        errdefer _ = running.fetchSub(1, .release);
         if (comptime builtin.os.tag.isDarwin()) if (!prompt) if (dispatch_semaphore_create(0)) |sem| {
             self.gcd_end = sem;
             dispatch_async_f(dispatch_get_global_queue(qos_user_initiated, 0), self, runItem);
@@ -1001,6 +1010,10 @@ pub const Prefetch = struct {
     }
 
     fn run(self: *Prefetch) void {
+        defer {
+            self.ended.store(true, .release);
+            _ = running.fetchSub(1, .release);
+        }
         for (self.grids) |*g| for (g.transfers, 0..) |*x, layer| {
             if (self.stop.load(.acquire)) return;
             const cold = if (layer == 1 and round_gaps.counting()) self.coldShare(g, layer) else null;
@@ -1139,20 +1152,38 @@ pub const Prefetch = struct {
         return x.bytes;
     }
 
-    /// Table `layer`'s rows at `at`; null if the read failed or takes longer than `ns`.
-    pub fn within(self: *Prefetch, at: usize, layer: usize, ns: i64) ?*const Transfer {
-        const x = &(self.group(at) catch return null).transfers[layer];
-        const t0 = round_gaps.now();
+    /// Table `layer`'s rows at `at`. `error.TooLate`: they are not there at `end` (`round_gaps.now`), or when `off` turns true.
+    pub fn by(self: *Prefetch, at: usize, layer: usize, end: i64, off: *const std.atomic.Value(bool)) !*const Transfer {
+        const x = &(try self.group(at)).transfers[layer];
         while (x.state.load(.acquire) == pending) {
-            if (round_gaps.now() - t0 > ns) return null;
+            if (off.load(.acquire) or round_gaps.now() > end) return error.TooLate;
             std.Thread.yield() catch {};
         }
-        return if (x.state.load(.acquire) == done) x else null;
+        return if (x.state.load(.acquire) == done) x else error.EngramRead;
     }
 
-    /// Waits until no table is read any more.
-    pub fn settle(self: *const Prefetch) void {
-        for (self.grids) |*g| for (g.transfers) |*x| while (x.state.load(.acquire) == pending) std.Thread.yield() catch {};
+    /// `finish` for a caller who must not wait for the drive: a read still under way is freed by a later `reap`.
+    pub fn leave(self: *Prefetch) void {
+        self.stop.store(true, .release);
+        if (self.ended.load(.acquire)) return self.finish();
+        self.next = parked.load(.monotonic);
+        while (parked.cmpxchgWeak(self.next, self, .release, .monotonic)) |head| self.next = head;
+    }
+
+    /// Frees what `leave` left behind and has ended.
+    pub fn reap() void {
+        if (parked.load(.monotonic) == null) return;
+        var it = parked.swap(null, .acquire);
+        while (it) |pf| {
+            it = pf.next;
+            pf.leave();
+        }
+    }
+
+    /// Waits until no prefetch reads a table: before the tables close. Nobody may start one meanwhile.
+    pub fn quiet() void {
+        while (running.load(.acquire) != 0) std.Thread.yield() catch {};
+        reap();
     }
 
     pub fn receive(self: *Prefetch, at: usize, layer: usize, wire: []const u8) !void {
@@ -1848,6 +1879,7 @@ test "dsv41_tp ahead: both tables' rows of a pick made after their graph was sub
             t.* = try openTest(null, .{ .rank = @intCast(k), .size = 2 });
         };
         defer for (&tables) |*pair| for (pair) |*t| t.close();
+        defer Prefetch.quiet();
         const z = late.Shape.of(&tables[0][0], nc).?;
         const peer = try Read.of(&tables[1 - r], 7);
         defer peer.finish();
@@ -1887,20 +1919,23 @@ test "dsv41_tp ahead: both tables' rows of a pick made after their graph was sub
         }
         switch (end) {
             .alone, .unread, .slow => gate.open.store(true, .release),
-            .host => try l.settle(5),
+            .host => l.settle(5),
             .dropped => {},
         }
         if (end != .dropped and end != .host) for (held) |h| try mlx.check(mlx.mlx_array_eval(h[2]));
+        l.taken = end != .dropped;
         l.close();
         gate.open.store(true, .release);
         for (held, ids, 0..) |h, of, ek| {
             if (end == .dropped or (end == .unread and ek == 1)) {
-                try testing.expectError(error.EngramRead, late.Late.check(h[2]));
+                var told: [2]late.Status = @splat(.there);
+                told[r] = .failed;
+                try testing.expectEqual(told, try late.Late.said(&.{h[2]}));
                 continue;
             }
             const want = try whole.read(a, &of);
             defer want.deinit(a);
-            try late.Late.check(h[2]);
+            try testing.expectEqual([2]late.Status{ .there, .there }, try late.Late.said(&.{h[2]}));
             for (h[0..2]) |x| try mlx.check(mlx.mlx_array_eval(x));
             try testing.expectEqualSlices(c_int, &.{ nc, test_dim / 4 }, mlx.getShape(h[0]));
             try testing.expectEqualSlices(u8, want.w, mlx.mlx_array_data_uint8(h[0]).?[0..want.w.len]);
@@ -1939,4 +1974,86 @@ test "dsv41_tp ahead: the places name each row's codes, scales and biases in the
             try testing.expectEqual(1 + @as(usize, sl.owner) * 100 + sl.index * 20 + c, parts[at]);
         };
     }
+}
+
+test "dsv41_tp ahead: a row the drive hands over too late is told to both ranks when the wait ends, and nobody waits for its read" {
+    const late = @import("late_rows.zig");
+    const nc = 8;
+    const ids = [nc]u32{ 0, 4, 1, 2, 1, 3, 4, 2 };
+    const Slow = struct {
+        /// The drive hands the rows over.
+        var ready: std.atomic.Value(bool) = .init(false);
+        var other: mlx.mlx_array = undefined;
+        var place: usize = 0;
+
+        /// A read under way until `ready`.
+        fn start(s: *const late.Source, _: u32) !*Prefetch {
+            const t: *Table = @ptrCast(@alignCast(s.ctx));
+            const pf = try Prefetch.start(std.heap.c_allocator, &.{t}, &.{.{ .at = 7, .len = 1, .ids = &ids }}, nc, 32);
+            _ = try pf.packet(7, 0);
+            while (!pf.ended.load(.acquire)) std.Thread.yield() catch {};
+            pf.ended.store(false, .release);
+            _ = Prefetch.running.fetchAdd(1, .monotonic);
+            pf.grids[0].transfers[0].state.store(Prefetch.pending, .release);
+            const thread = try std.Thread.spawn(.{}, struct {
+                fn f(to: *Prefetch) void {
+                    while (!ready.load(.acquire)) std.Thread.yield() catch {};
+                    to.grids[0].transfers[0].state.store(Prefetch.done, .release);
+                    to.ended.store(true, .release);
+                    _ = Prefetch.running.fetchSub(1, .release);
+                }
+            }.f, .{pf});
+            thread.detach();
+            return pf;
+        }
+        fn gather(x: mlx.mlx_array) !mlx.mlx_array {
+            const s = mlx.mlx_default_cpu_stream_new();
+            defer _ = mlx.mlx_stream_free(s);
+            const two = mlx.mlx_vector_array_new_data(&if (place == 0) [2]mlx.mlx_array{ x, other } else [2]mlx.mlx_array{ other, x }, 2);
+            defer _ = mlx.mlx_vector_array_free(two);
+            var o = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_concatenate_axis(&o, two, 0, s));
+            return o;
+        }
+    };
+    var tables: [2]Table = undefined;
+    for (&tables, 0..) |*t, k| t.* = try openTest(null, .{ .rank = @intCast(k), .size = 2 });
+    defer for (&tables) |*t| t.close();
+    const z = late.Shape.of(&tables[0], nc).?;
+    // A step runs on the rows, or the layers begun on them are thrown away: then not even the wait's end is waited for.
+    for (0..2) |r| for ([_]bool{ true, false }) |taken| {
+        Slow.ready.store(false, .release);
+        Slow.place = r;
+        const there = try testing.allocator.alloc(u8, z.part());
+        defer testing.allocator.free(there);
+        @memset(there, 0);
+        Slow.other = mlx.mlx_array_new_data(there.ptr, &[_]c_int{@intCast(there.len)}, 1, .uint8);
+        defer _ = mlx.mlx_array_free(Slow.other);
+        var gate: Gate = .{};
+        const l = try late.Late.open(std.heap.c_allocator, &.{z}, .{ .ctx = &tables[r], .start = &Slow.start, .at = 7 }, try gate.pick(5));
+        defer gate.close();
+        try l.send(0, &Slow.gather);
+        var told = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(told);
+        try mlx.check(mlx.mlx_array_set(&told, l.rows[0].told));
+        gate.open.store(true, .release);
+        l.settle(5);
+        const t0 = round_gaps.now();
+        l.taken = taken;
+        l.close();
+        const closed = round_gaps.now() - t0;
+        var want: [2]late.Status = @splat(.there);
+        want[r] = .slow;
+        try testing.expectEqual(want, try late.Late.said(&.{ .{ .ctx = null }, told }));
+        const waited = round_gaps.now() - t0;
+        const most = late.Late.most_ns;
+        try testing.expect(closed < most / 2);
+        try testing.expect(if (taken) waited > most / 2 and waited < 4 * most else waited < most / 2);
+        // The read is still under way: it is kept, and freed once it has ended.
+        Prefetch.reap();
+        try testing.expect(Prefetch.running.load(.acquire) == 1);
+        Slow.ready.store(true, .release);
+        Prefetch.quiet();
+        try testing.expect(Prefetch.parked.load(.acquire) == null);
+    };
 }

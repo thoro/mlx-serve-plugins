@@ -88,6 +88,9 @@ pub const Scope = struct {
     /// In the step of a row alone (`Spans.lone`, `blockFused`), which has launches of its own. A wider step that launches single rows
     /// keeps the kernels of the step.
     lone: bool = false,
+    /// This layer's sums may stand behind a table that a host still reads (`Spans.behindRead`): its launches wait for them MLX's way,
+    /// which has no limit.
+    patient: bool = false,
 
     pub fn init(a: std.mem.Allocator, s: S) Scope {
         return .{ .a = a, .s = s };
@@ -115,6 +118,10 @@ pub const Scope = struct {
         var o = mlx.mlx_array_new();
         _ = mlx.mlx_array_set(&o, x);
         return o;
+    }
+    /// Whether a launch of a lone row waits for its sum itself.
+    fn waitsInside(sc: *const Scope) bool {
+        return sc.lone and !sc.patient and inside.waits();
     }
     fn depends(sc: *Scope, comptime n: usize, xs: *const [n]A, first: []const A) ![n]A {
         const iv = mlx.mlx_vector_array_new_data(xs, n);
@@ -2851,7 +2858,7 @@ pub fn ffnPreOne(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, y: A,
     defer _ = mlx.mlx_vector_array_free(iv);
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
-    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, if (lone and inside.waits()) m.dec.ffn_pre_wait else if (lone) m.dec.ffn_pre_lone else m.dec.ffn_pre, iv, cfg, sc.s));
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, if (lone and sc.waitsInside()) m.dec.ffn_pre_wait else if (lone) m.dec.ffn_pre_lone else m.dec.ffn_pre, iv, cfg, sc.s));
     var o: [6]A = undefined; // h_out, z, x1, logits, idx, wts
     for (&o, 0..) |*a, i| {
         a.* = mlx.mlx_array_new();
@@ -3100,7 +3107,7 @@ pub fn hcExpand(sc: *Scope, x: A, y: A, sp: *const Split) !A {
     const L = dim(x, 0);
     const x4 = try sc.reshape(x, &.{ 1, ci(L), ci(dim(x, 1)), ci(dim(x, 2)) });
     const c: glm5.Collapsed = .{ .post = sp.post, .comb = sp.comb };
-    if (sc.lone and inside.waits()) if (try glm5.expandWaiting(sc.s, y, x4, &c)) |o| return sc.reshape(try sc.keep(o), mlx.getShape(x));
+    if (sc.waitsInside()) if (try glm5.expandWaiting(sc.s, y, x4, &c)) |o| return sc.reshape(try sc.keep(o), mlx.getShape(x));
     const o = try sc.keep(try glm5.expand(sc.s, try sc.expand(y, 0), x4, &c));
     return sc.reshape(o, mlx.getShape(x));
 }
@@ -5807,6 +5814,37 @@ pub const Untouched = struct {
     }
 };
 
+/// A state before a plain step, for running that step again. The step's window rows lie past the end and its other rows past those
+/// in use, where the second run writes the same places.
+pub const Before = struct {
+    layers: []Moved,
+    n: usize,
+    hist: usize,
+
+    pub fn of(gpa: std.mem.Allocator, st: *const State) !Before {
+        const layers = try gpa.alloc(Moved, st.layers.len);
+        for (layers, st.layers) |*v, *ls| {
+            v.* = .{};
+            v.read(ls);
+        }
+        return .{ .layers = layers, .n = st.n, .hist = st.hist.items.len };
+    }
+
+    /// Once, behind one plain step. A full `State.late` stays short of the row the step dropped, whose place the second run needs.
+    pub fn back(b: *const Before, st: *State) void {
+        std.debug.assert(st.n == b.n + 1);
+        for (b.layers, st.layers) |*v, *ls| v.write(ls);
+        st.n = b.n;
+        st.hist.shrinkRetainingCapacity(b.hist);
+        if (st.ds.len > 0) _ = mlx.mlx_array_free(st.late.pop().?.main);
+    }
+
+    pub fn deinit(b: *Before, gpa: std.mem.Allocator) void {
+        for (b.layers) |*v| v.clear();
+        gpa.free(b.layers);
+    }
+};
+
 /// The first layers of a request's next rows, submitted before the host knew their tokens: what the last of them hands down.
 /// Their window rows lie past the state's end, in the ring's slack, and their compressed rows and keys past the rows in use,
 /// where the next write of those positions replaces them. What else a layer moves stands here until a step takes the layers
@@ -5840,8 +5878,10 @@ pub const Begun = struct {
 /// late. A second table's cannot, and a layer the drafter reads is left to the step.
 pub fn aheadLayers(m: *const Dsv41Model) usize {
     var n: usize = @min(m.ahead, m.n_layers -| 1, early_work.most_ahead);
-    for (m.engrams, 0..) |*e, ek| if (e.layer < n) {
-        if (ek != 0 or late_rows.Shape.of(&e.table, m.hash.?.cols()) == null) n = e.layer;
+    var shapes: [engram.MAX_LAYERS]late_rows.Shape = undefined;
+    const late = lateShapes(m, &shapes).len > 0;
+    for (m.engrams, 0..) |*e, ek| if (e.layer < n and (ek != 0 or !late)) {
+        n = e.layer;
     };
     if (m.dspark) |*d| for (0..n) |li| if (d.target(li) != null) {
         n = li;
@@ -5916,16 +5956,16 @@ pub fn beginStep(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, id: A, laye
     for ([_]*A{ &out.x, &out.pre, &out.topk, &out.cand }, held) |to, x| hold(to, x);
 }
 
-/// The shapes of the tables whose rows can come late, from the first on, in `out`.
+/// The tables' shapes in `out`, for rows that come late; none unless every table's can.
 pub fn lateShapes(m: *const Dsv41Model, out: *[engram.MAX_LAYERS]late_rows.Shape) []const late_rows.Shape {
     const nc = if (m.hash) |*hs| hs.cols() else return out[0..0];
-    for (m.engrams, 0..) |*e, ek| out[ek] = late_rows.Shape.of(&e.table, nc) orelse return out[0..ek];
+    for (m.engrams, 0..) |*e, ek| out[ek] = late_rows.Shape.of(&e.table, nc) orelse return out[0..0];
     return out[0..m.engrams.len];
 }
 
 /// The table rows of the token after `st`'s last one, for the layers that wait for them. The history stays as it is.
 pub fn lateSource(m: *Dsv41Model, st: *const State) late_rows.Source {
-    var s: late_rows.Source = .{ .ctx = m, .start = &startRow, .at = st.n };
+    var s: late_rows.Source = .{ .ctx = m, .start = &startRow, .at = st.n, .rank = m.tp.rank };
     s.keep(st.hist.items);
     return s;
 }
@@ -5984,13 +6024,16 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const 
     }
     const begun = if (solo) |o| o.begun else null;
     const late = if (begun) |b| b.late else null;
-    if (late != null) try st.hist.append(st.gpa, m.compressedId(ids[0], false));
+    if (late) |l| {
+        l.taken = true;
+        try st.hist.append(st.gpa, m.compressedId(ids[0], false));
+    }
     const eng_ids = if (late != null) try gpa.alloc(u32, 0) else try engramIds(m, gpa, st, ids, pics.keys.len > 0);
     defer gpa.free(eng_ids);
-    const prefetch: ?*engram.Prefetch = if (late) |l| l.pf.? else if (eng_on) try engramPrefetch(m, gpa, st, eng_tables, ids, eng_ids, next, eng_owned) else null;
+    const prefetch: ?*engram.Prefetch = if (eng_on and late == null) try engramPrefetch(m, gpa, st, eng_tables, ids, eng_ids, next, eng_owned) else null;
     defer if (prefetch) |pf| {
         const kept = if (st.armed) |*a| a.ahead == pf else false;
-        if (!kept and late == null) pf.finish();
+        if (!kept) pf.finish();
     };
 
     // What crosses layers: each span's stream and mix, the picks attention layers hand down; then the same for the
@@ -6156,6 +6199,7 @@ pub fn runLayers(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const 
             var sc = Scope.init(gpa, m.s);
             defer sc.deinit();
             sc.lone = sp.lone;
+            sc.patient = sp.behindRead(li);
             var x = try spanIn(&sc, m, sp, li, k);
             sc.lone = false;
             const lo_k, const hi_k = sp.bounds(k);
@@ -7002,15 +7046,21 @@ pub const Spans = struct {
 
     pub fn sendEngram(sp: *const Spans, li: usize) !void {
         const f = sp.flight orelse return;
-        const pf = sp.prefetch orelse return;
         for (f.layers, 0..) |*e, ek| if (e.layer == li + 1 and !f.sent[ek]) {
-            if (sp.late) |l| if (ek < l.n) {
+            if (sp.late) |l| {
                 try l.send(ek, clusterHooks().tp_gather orelse return error.DsvTpNotJoined);
                 f.sent[ek] = true;
-                continue;
-            };
-            try f.send(pf, sp.p0, ek);
+            } else if (sp.prefetch) |pf| try f.send(pf, sp.p0, ek);
         };
+    }
+
+    /// Whether a host stops for a table's rows behind layer `li`. The rank whose drive is slow hands no layer over meanwhile, for as
+    /// long as the drive takes, and the other rank's launches of the layers up to that table wait for them.
+    fn behindRead(sp: *const Spans, li: usize) bool {
+        if (sp.prefetch == null) return false;
+        const f = sp.flight orelse return false;
+        for (f.layers) |*e| if (e.layer > li) return true;
+        return false;
     }
 
     fn takeEngram(sp: *const Spans, pf: *engram.Prefetch, layer: usize, k: usize) !engram.Table.Raw {
@@ -7160,11 +7210,11 @@ fn cedReplayIn(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Sp
 }
 
 pub fn prefetchedEngram(sc: *Scope, sp: *const Spans, e: *const EngramLayer, ek: usize, k: usize) !A {
-    if (sp.late) |l| if (ek < l.n) {
+    if (sp.late) |l| {
         const r = &l.rows[ek];
         if (r.told.ctx == null) return error.EngramRead;
         return sc.keep(try e.table.dequantArrays(r.w, r.s, r.b, sc.s));
-    };
+    }
     const lo, const hi = sp.bounds(k);
     const pf = sp.prefetch orelse return error.EngramRead;
     const raw = try sp.takeEngram(pf, ek, k);

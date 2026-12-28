@@ -7,6 +7,10 @@
 //! tables' rows up and starts their read, so nothing here waits for the host: MLX may hold the host in any submission until work
 //! ends that waits for this row (`scheduler::wait_for_capacity`). The link's stream waits behind the read, so each table's gather
 //! keeps its place in the order of calls: the first behind layer 0's sums, the second where `sendEngram` puts it in other steps.
+//!
+//! The GPU stands still while it waits for a row, on both ranks, so the wait has an end (`Late.most_ns`). A row that is not there by
+//! then, or could not be read, comes as zeros with a status word that both ranks see (`said`). The step it was for is then run again
+//! from the state before it, with reads the host waits for, as long as the drive takes.
 
 const std = @import("std");
 const mlx = @import("mlx_serve").mlx;
@@ -20,10 +24,21 @@ const none: A = .{ .ctx = null };
 const is_test = @import("builtin").is_test;
 
 /// Planted in tests. `slow`: a row comes 20 ms late. `host_first`: the later tables' rows only come once the host has submitted the
-/// whole step, or stands still before; `hosts` says which. `unread`: the later tables' read fails. `exchanged`: each table's row
-/// is the other's. `old`: the later tables' rows are those of the token before.
-pub var planted: enum { none, slow, host_first, unread, exchanged, old } = .none;
+/// whole step, or stands still before; `hosts` says which. `unread`: the later tables' late read fails. `stuck`: no row is there in time
+/// on the ranks of `stuck_on`. `exchanged`: each table's row is the other's. `old`: the later tables' rows are those of the token before.
+pub var planted: enum { none, slow, host_first, unread, stuck, exchanged, old } = .none;
+pub var stuck_on: [2]bool = @splat(true);
 pub var hosts: host_watch.Ends = .{};
+
+/// A rank's status word.
+pub const Status = enum(u8) {
+    there,
+    /// The read failed, or never began.
+    failed,
+    /// Not there in time.
+    slow,
+    _,
+};
 
 /// A rank's part: a status word, then the codes, scales and biases of up to `nc` rows. The size does not depend on the token,
 /// which the ranks do not know when they build the gather.
@@ -62,7 +77,7 @@ pub const Shape = struct {
         @memset(out, 0);
         const rec = z.wlen + z.scales();
         if (x.bytes.len < 4 or x.bytes[0] != 0) {
-            out[0] = 1;
+            out[0] = @intFromEnum(Status.failed);
             return;
         }
         for (0..@min(z.nc, (x.bytes.len - 4) / rec)) |k| {
@@ -94,6 +109,7 @@ pub const Source = struct {
     at: usize,
     before: [engram.MAX_NGRAM]u32 = undefined,
     len: usize = 0,
+    rank: u32 = 0,
 
     /// Keeps the end of `hist`.
     pub fn keep(s: *Source, hist: []const u32) void {
@@ -106,15 +122,21 @@ pub const most = engram.MAX_LAYERS;
 
 pub const Late = struct {
     const State = enum(u8) { waiting, starting, given, failed, refused };
-    /// A read may hold the GPU this long. macOS ends a process whose GPU work stands still for some seconds.
-    const most_ns: i64 = std.time.ns_per_s;
+    /// All tables' rows may keep the GPU waiting this long from the start of their read. A plain step is about 10 ms, and running it
+    /// again costs about that, so a longer wait gains nothing: it only holds the GPU from everyone else. The other rank's launches
+    /// stand as long, and those that wait for the link themselves give up after 1.6 s at the least (`mlx-metal-fence-inside`).
+    pub const most_ns: i64 = 250 * std.time.ns_per_ms;
 
     a: std.mem.Allocator,
     /// The host's hold and MLX's reader's.
     refs: std.atomic.Value(u32) = .init(1),
     state: std.atomic.Value(State) = .init(.waiting),
-    /// The read of every table's row, once it is `given`.
+    /// The read of every table's row, once it is `given`, and when it began.
     pf: ?*engram.Prefetch = null,
+    began: i64 = 0,
+    /// A step runs on these rows (`dsv41.stepPick`). Closed without one, no read is waited for: the link's next call stands behind it.
+    taken: bool = false,
+    unwanted: std.atomic.Value(bool) = .init(false),
     source: Source,
     /// The token, being picked. MLX's threads look at it, so no other array may stand for this one, and only one of them at a
     /// time (`looking`): the first look at a finished array drops its event, without a lock.
@@ -127,7 +149,7 @@ pub const Late = struct {
     head: []u8 = &.{},
     pos: usize = 0,
     rows: [engram.MAX_LAYERS]Row = @splat(.{}),
-    /// The first `n` tables come late.
+    /// The tables: all come late.
     n: usize,
 
     /// A table's rows: codes, scales and biases, and both ranks' parts. None before `send`.
@@ -142,6 +164,7 @@ pub const Late = struct {
 
     /// The caller's until `close`. Takes `pick` over: submitted, int32, and no one else's array. Nothing runs yet.
     pub fn open(a: std.mem.Allocator, shapes: []const Shape, source: Source, pick: A) !*Late {
+        engram.Prefetch.reap();
         const l = a.create(Late) catch |e| {
             _ = mlx.mlx_array_free(pick);
             return e;
@@ -216,14 +239,15 @@ pub const Late = struct {
     /// Begins the read for the token `id`, unless someone has.
     fn begin(l: *Late, id: u32) void {
         if (l.state.cmpxchgStrong(.waiting, .starting, .acq_rel, .acquire) != null) return;
+        l.began = round_gaps.now();
         l.pf = l.source.start(&l.source, id) catch null;
         l.state.store(if (l.pf != null) .given else .failed, .release);
     }
 
-    /// The host knows the token too: from here on `pf` stands.
-    pub fn settle(l: *Late, id: u32) !void {
+    /// The host knows the token too. A read that cannot begin is told like one that fails: one rank alone must not end the step.
+    pub fn settle(l: *Late, id: u32) void {
         l.begin(id);
-        if (l.begun() != .given) return error.EngramRead;
+        _ = l.begun();
     }
 
     fn begun(l: *const Late) State {
@@ -235,10 +259,12 @@ pub const Late = struct {
     }
 
     /// The host is done with the rows. Before anyone saw the pick, MLX's read ends now, and the status word tells both ranks.
-    /// Nothing reads the tables for this row any more when it returns.
+    /// No read begins any more when it returns. It does not wait for one under way: the other rank's launches may stand waiting for
+    /// this host (`Prefetch.quiet` waits, before the tables close).
     pub fn close(l: *Late) void {
+        if (!l.taken) l.unwanted.store(true, .release);
         _ = l.state.cmpxchgStrong(.waiting, .refused, .acq_rel, .acquire);
-        if (l.begun() == .given) l.pf.?.settle();
+        _ = l.begun();
         for (l.rows[0..l.n]) |*r| for ([_]*A{ &r.w, &r.s, &r.b, &r.told, &r.read }) |x| dsv41.hold(x, none);
         l.closed.store(true, .release);
         l.drop();
@@ -246,18 +272,24 @@ pub const Late = struct {
 
     fn drop(l: *Late) void {
         if (l.refs.fetchSub(1, .acq_rel) != 1) return;
-        if (l.pf) |pf| pf.finish();
+        if (l.pf) |pf| pf.leave();
         _ = mlx.mlx_array_free(l.pick);
         l.a.free(l.head);
         l.a.destroy(l);
     }
 
-    /// Whether both ranks read their rows: `told`, both parts, once a step that used them has ended.
-    pub fn check(told: A) !void {
-        try mlx.check(mlx.mlx_array_eval(told));
-        const n = mlx.mlx_array_size(told);
-        const bytes = mlx.mlx_array_data_uint8(told) orelse return error.EngramRead;
-        for ([_]usize{ 0, n / 2 }) |i| if (bytes[i] != 0) return error.EngramRead;
+    /// Each rank's word on its rows of all tables: `told`, a table's parts each (none: skipped), once a step that used them has ended.
+    /// Alike on both ranks.
+    pub fn said(told: []const A) ![2]Status {
+        var worst: [2]Status = @splat(.there);
+        for (told) |x| {
+            if (x.ctx == null) continue;
+            try mlx.check(mlx.mlx_array_eval(x));
+            const n = mlx.mlx_array_size(x);
+            const bytes = mlx.mlx_array_data_uint8(x) orelse return error.NoData;
+            for (&worst, [_]usize{ 0, n / 2 }) |*w, i| w.* = @enumFromInt(@max(@intFromEnum(w.*), bytes[i]));
+        }
+        return worst;
     }
 
     /// Fills table `ek`'s tensor on MLX's thread, once the pick is there and its read has ended.
@@ -275,11 +307,19 @@ pub const Late = struct {
         }
         const z = l.rows[ek].shape;
         @memset(data, 0);
-        data[0] = 1;
+        data[0] = @intFromEnum(Status.failed);
         if (l.begun() != .given or !l.plant(ek)) return;
-        const x = l.pf.?.within(l.source.at, if (planted == .exchanged) l.n - 1 - ek else ek, most_ns) orelse return;
+        const x = l.rowsOf(if (planted == .exchanged) l.n - 1 - ek else ek) catch |e| {
+            if (e == error.TooLate) data[0] = @intFromEnum(Status.slow);
+            return;
+        };
         z.fillPart(x, data[0..z.part()]);
         z.fillPlaces(x, @ptrCast(@as([]align(4) u8, @alignCast(data[z.part()..]))));
+    }
+
+    fn rowsOf(l: *const Late, ek: usize) !*const engram.Prefetch.Transfer {
+        if (planted == .stuck and stuck_on[l.source.rank]) return error.TooLate;
+        return l.pf.?.by(l.source.at, ek, l.began + most_ns, &l.unwanted);
     }
 
     /// `planted` before table `ek`'s rows are taken. False: they are not to be read.
@@ -287,7 +327,7 @@ pub const Late = struct {
         const t0 = round_gaps.now();
         switch (planted) {
             .slow => while (round_gaps.now() - t0 < 20 * std.time.ns_per_ms) std.Thread.yield() catch {},
-            .host_first => if (is_test and ek > 0) host_watch.until(&l.closed, l.host, most_ns, &hosts),
+            .host_first => if (is_test and ek > 0) host_watch.until(&l.closed, l.host, std.time.ns_per_s, &hosts),
             .unread => return ek == 0,
             else => {},
         }
