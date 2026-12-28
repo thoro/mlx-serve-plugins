@@ -148,6 +148,35 @@ pub var row_route_kernel: l.Kernel = .{
     .body = @embedFile("kernels/route_row.metal"),
 };
 
+/// The same for a few rows, a row of threadgroups each, with `route_weights` behind the pick: no launch between the two could run beside the
+/// experts, whose plan waits for all ids.
+pub var rows_route_kernel: l.Kernel = .{
+    .name = "hy41tp_route_rows",
+    .inputs = &.{ "x", "w", "bias", "counter", "scale" },
+    .outputs = &.{ "ids", "weights", "twice", "logits" },
+    .body = body: {
+        @setEvalBranchQuota(4_000_000);
+        var text: [:0]const u8 = @embedFile("kernels/route_row.metal");
+        for ([_][2][]const u8{
+            .{ "const int e0 =", "const int row = int(threadgroup_position_in_grid.y);\nconst int e0 =" },
+            .{ "(const device bfloat4*)x + lane;", "(const device bfloat4*)x + row * (D / 4) + lane;" },
+            .{ "logits + e0 + r, s", "logits + row * E + e0 + r, s" },
+            .{ "counter, 1u", "counter + row, 1u" },
+            .{ "logits + e, memory", "logits + row * E + e, memory" },
+            .{ "ids[lane] = pick;", "ids[row * PICKS + lane] = pick;" },
+            .{ "twice[lane] =", "twice[row * PICKS + lane] =" },
+            .{ "  sigmoids[lane] = raw[pick];\n", "" },
+        }) |e| text = l.edited(text, e[0], e[1]);
+        var weights: [:0]const u8 = @embedFile("kernels/route_weights.metal");
+        for ([_][2][]const u8{
+            .{ "#pragma METAL fp contract(off)\nconstexpr int PICKS = 16;\nconst int lane = int(thread_index_in_simdgroup);\n", "" },
+            .{ "sigmoids[lane]", "raw[pick]" },
+            .{ "weights[lane]", "weights[row * PICKS + lane]" },
+        }) |e| weights = l.edited(weights, e[0], e[1]);
+        break :body text ++ weights;
+    },
+};
+
 pub var route_weights_kernel: l.Kernel = .{
     .name = "hy41tp_route_weights",
     .inputs = &.{ "sigmoids", "scale" },
@@ -158,19 +187,51 @@ pub var route_weights_kernel: l.Kernel = .{
 /// `route` of the logits `x @ router.T` in one launch and a small one for the weights, for one row `x` BF16 `[1, D]` and a `router` in BF16 `[512, D]`, as the release has it: the
 /// words of MLX's F32 product and of the kit's kernel behind it. Null where it does not serve the call.
 pub fn routeRow(g: *Graph, router: Array, x: Array, bias: Array, scale: f32) !?Route {
+    if (!routes(g, router, x, bias, 1)) return null;
     const sh = kit.mlx_ops.shape(router);
-    if (sh.len != 2 or sh[0] != 512 or @rem(sh[1], 512) != 0) return null;
-    // From these on MLX cuts its product otherwise.
-    if (sh[1] >= 16 * sh[0]) return null;
-    if (!l.is(router, .bfloat16, sh) or !l.is(x, .bfloat16, &.{ 1, sh[1] }) or !l.is(bias, .float32, sh[0..1]) or !kit.mlx.metalKernelsAvailable() or !kit.mlx.streamIsGpu(g.s)) return null;
-    // The threadgroups count themselves in here, so each launch needs its own. Under 8 numbers MLX would hand them over by value.
-    const counter = try g.fromSlice(u32, &@as([8]u32, @splat(0)), &.{8});
+    const counter = try routeCounter(g);
     const picks: [2]c_int = .{ 1, topk };
     const out = try l.launch(g, &row_route_kernel, &.{ x, router, bias, counter }, .{ .grid = .{ sh[0] * 16, 1, 1 }, .group = 128 }, &.{ .{ "E", sh[0] }, .{ "D", sh[1] } }, 4, .{
         .{ &picks, .uint32 }, .{ &picks, .float32 }, .{ &picks, .uint32 }, .{ sh[0..1], .float32 },
     });
     const weights = try l.launch(g, &route_weights_kernel, &.{ out[1], try g.fromSlice(f32, &.{scale}, &.{1}) }, .{ .grid = .{ 32, 1, 1 }, .group = 32 }, &.{}, 1, .{.{ &picks, .float32 }});
     return .{ .ids = out[0], .weights = weights[0], .twice = out[2] };
+}
+
+/// Whether the launches of `routeRow` and `routeRows` serve a call of `rows`.
+fn routes(g: *Graph, router: Array, x: Array, bias: Array, rows: c_int) bool {
+    const sh = kit.mlx_ops.shape(router);
+    if (sh.len != 2 or sh[0] != 512 or @rem(sh[1], 512) != 0) return false;
+    // From these on MLX cuts its product otherwise.
+    if (sh[1] >= 16 * sh[0]) return false;
+    return l.is(router, .bfloat16, sh) and l.is(x, .bfloat16, &.{ rows, sh[1] }) and l.is(bias, .float32, sh[0..1]) and kit.mlx.metalKernelsAvailable() and kit.mlx.streamIsGpu(g.s);
+}
+
+/// Rows of a `routeRows`.
+pub const route_rows = 8;
+
+/// The threadgroups of each row count themselves in here, so each launch needs its own. Under 8 numbers MLX would hand them over by value.
+fn routeCounter(g: *Graph) !Array {
+    return g.fromSlice(u32, &@as([route_rows]u32, @splat(0)), &.{route_rows});
+}
+
+/// `routeRow` for 2 to 8 rows `x` BF16 `[R, D]`, all in one launch. Each row has the words it has alone. Null where it does not serve the call.
+pub fn routeRows(g: *Graph, router: Array, x: Array, bias: Array, scale: f32) !?Route {
+    const r = kit.mlx_ops.shape(x)[0];
+    if (r < 2 or r > route_rows or !routes(g, router, x, bias, r)) return null;
+    const sh = kit.mlx_ops.shape(router);
+    const picks: [2]c_int = .{ r, topk };
+    const out = try l.launch(g, &rows_route_kernel, &.{ x, router, bias, try routeCounter(g), try g.fromSlice(f32, &.{scale}, &.{1}) }, .{ .grid = .{ sh[0] * 16, r, 1 }, .group = 128 }, &.{ .{ "E", sh[0] }, .{ "D", sh[1] } }, 4, .{
+        .{ &picks, .uint32 }, .{ &picks, .float32 }, .{ &picks, .uint32 }, .{ &.{ r, sh[0] }, .float32 },
+    });
+    return .{ .ids = out[0], .weights = out[1], .twice = out[2] };
+}
+
+/// Has Metal compile `routeRows`' text, on a layer's own router: one first launched in a reply would stop it. How many it made.
+pub fn makeRoute(g: *Graph, router: Array, bias: Array) !usize {
+    const to = (try routeRows(g, router, try g.zeros(&.{ route_rows, kit.mlx_ops.shape(router)[1] }, .bfloat16), bias, 1)) orelse return 0;
+    try kit.mlx_ops.eval(to.ids);
+    return 1;
 }
 
 var plan_kernel: l.Kernel = .{

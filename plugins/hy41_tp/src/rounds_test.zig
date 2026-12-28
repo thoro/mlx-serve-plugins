@@ -1984,3 +1984,213 @@ test "hy41_tp gap: gpu, at the release's widths rounds of 8 rows say the same wo
         try testing.expectEqual(want.caches, got.caches);
     }
 }
+
+/// The same draft rounds of 2 to 8 rows with all of `forms.zig` off, then on: what each says, the drafts behind it, the caches, and in every round what ran.
+/// One rank of a pair, over a link that runs when MLX evaluates it.
+const Stacked = struct {
+    const n = 6;
+    const most_users = 4;
+    const Shape = struct { users: usize, cap: u32, drawn: bool };
+    const shapes = blk: {
+        var out: [8]Shape = undefined;
+        for ([_]struct { usize, u32 }{ .{ 1, 7 }, .{ 2, 3 }, .{ 3, 1 }, .{ 4, 1 } }, 0..) |x, i| for ([_]bool{ false, true }, 0..) |drawn, k| {
+            out[2 * i + k] = .{ .users = x[0], .cap = x[1], .drawn = drawn };
+        };
+        break :blk out;
+    };
+    /// Each user's words a round, up to 8, and its drafts behind it.
+    const Said = struct {
+        words: [n][most_users][8]u32 = @splat(@splat(@splat(0))),
+        kept: [n][most_users]u32 = @splat(@splat(0)),
+        drafts: [n][most_users][depth]i32 = @splat(@splat(@splat(0))),
+        caches: u64 = 0,
+    };
+
+    /// What one round launched.
+    const Ran = struct { forms: forms.Count, gap: gap.Count, left: u64 };
+
+    fn counted(m: *const plugin.Model) Ran {
+        return .{ .forms = forms.count, .gap = m.rounds.?.counts.all, .left = fast.waits.used.sums - fast.waits.used.handed };
+    }
+
+    /// Whether form `f` ran in the round between `a` and `b`. Null: it cannot in such a round.
+    fn did(f: forms.Form, x: Shape, gpu: bool, a: Ran, b: Ran) ?bool {
+        const by = b.forms.since(a.forms);
+        return switch (f) {
+            .route => if (gpu) by.routed == by.layers - 1 else null,
+            // One layer of the wide pack's three goes over, and that is the one behind the begun layer 0; without a GPU the pack has six.
+            .fourth => by.handed < by.layers - 1,
+            .chain => if (gpu and x.users == 1) by.chained == by.drafts and by.drafts > 0 else null,
+            .inside => if (gpu) by.waited > 0 else b.left > a.left,
+            .again => if (gpu) by.twice > 0 else null,
+            .start => b.gap.taken == a.gap.taken + 1,
+            // The host draws the tokens of a sampled round, so nothing can stand behind them.
+            .behind => if (x.drawn) null else b.gap.drafted == a.gap.drafted + x.users,
+        };
+    }
+
+    /// `told`: words to put in place of the drafts, round i `i % (cap + 1)` right ones; without them none is right. `ran`: whether to ask what ran.
+    fn run(b: *Bench, mask: A, x: Shape, gpu: bool, told: ?*const [most_users][8 * n]u32, ran: bool) !Said {
+        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
+        const own = &m.rounds.?;
+        const S = struct {
+            var slot: u32 = 5000;
+        };
+        S.slot += 100;
+        var r: Run = .{ .b = b, .m = m, .mask = mask, .users = x.users, .next_slot = S.slot };
+        var ids: [512]u32 = undefined;
+        var word: [most_users]u32 = undefined;
+        var at: [most_users]usize = @splat(0);
+        var here: usize = 0;
+        defer for (0..here) |u| r.leave(u);
+        for (0..x.users) |u| {
+            try r.enter(u);
+            here += 1;
+            if (gpu) r.caches[u].kv.reserve(2560 + 256);
+            for (&ids, 0..) |*id, k| id.* = @intCast((k * (37 + 2 * u) + 11) % 240);
+            for (0..if (gpu) 5 else 1) |_| word[u] = try r.say(u, ids[0 .. (if (gpu) ids.len else 96) - 7 * u]);
+            r.at[u] = r.caches[u].kv.step;
+        }
+        var said: Said = .{};
+        for (0..n) |i| {
+            for (r.slots[0..x.users]) |slot| try own.records.put(own.a, slot, .{ .gain = .{ .read = 4e6, .kept = 3e6, .rounds = 1e6 } });
+            var tokens: [most_users][1]u32 = undefined;
+            var positions: [most_users][1]u32 = undefined;
+            var handles: [most_users][1]abi.Handle = undefined;
+            var fs: [most_users]abi.Forward = undefined;
+            var outs: [most_users]abi.ForwardOut = @splat(.{});
+            for (fs[0..x.users], 0..) |*f, u| {
+                tokens[u] = .{word[u]};
+                positions[u] = .{@intCast(r.at[u])};
+                handles[u] = .{r.caches[u].slot.handle()};
+                f.* = .{
+                    .mode = .verify,
+                    .rows = 1,
+                    .tokens = .of(&tokens[u]),
+                    .slots = .of(r.slots[u..][0..1]),
+                    .positions = .of(&positions[u]),
+                    .caches = .of(&handles[u]),
+                    .cache_ops = Host.real,
+                    .accept_cap = x.cap,
+                    .suppress_mask = .{ .ctx = mask.ctx },
+                    .draft_temperature = if (x.drawn) 1 else 0,
+                    .settles_round = true,
+                };
+            }
+            const before = counted(m);
+            const users: u32 = @intCast(x.users);
+            const v = if (x.drawn) hooks.verify_group.?(m, &fs, &outs, users) else if (users == 1) hooks.step(m, &fs[0], &outs[0]) else hooks.step_group.?(m, &fs, &outs, users);
+            try testing.expect(v.isOk());
+            var agreed: [most_users]u32 = @splat(0);
+            if (x.drawn) for (outs[0..x.users], agreed[0..x.users], 0..) |*out, *k, u| {
+                var g = b.g.scope();
+                defer g.deinit();
+                const best = try r.best(&g, try g.adopt(.{ .ctx = out.logits.ctx }));
+                // Which drafts stay is the host's to say. No next token is known here, so none are begun: the round began with the drafter's own.
+                k.* = @intCast(@min((i + u) % (x.cap + 1), out.round.n - 1));
+                word[u] = @intCast(best[k.*]);
+                for (said.words[i][u][0..best.len], best) |*o, id| o.* = @intCast(id);
+                for (said.drafts[i][u][0 .. out.round.n - 1], out.round.tokens[1..out.round.n]) |*o, id| o.* = @intCast(id);
+            };
+            if (x.drawn) try testing.expect(hooks.finish_group.?(m, &r.slots, &agreed, &outs, users).isOk());
+            for (outs[0..x.users], 0..) |*out, u| {
+                const k = if (x.drawn) agreed[u] else out.round.accepted;
+                if (!x.drawn) word[u] = out.round.next_token;
+                said.kept[i][u] = k;
+                if (!x.drawn) {
+                    @memcpy(said.words[i][u][0..k], out.round.tokens[1..][0..k]);
+                    said.words[i][u][k] = word[u];
+                }
+                r.at[u] += 1 + k;
+                at[u] += 1 + k;
+                try testing.expectEqual(r.at[u], out.round.position);
+                try r.caches[u].kv.truncate(r.at[u], b.g.s);
+                if (x.drawn) continue;
+                const y = &(own.trails.getPtr(r.slots[u]).?.begun orelse return error.NothingBegun);
+                try ops.eval(y.made.ids);
+                const each: usize = @intCast(ops.shape(y.made.ids)[1]);
+                @memcpy(said.drafts[i][u][0..each], (mlx.mlx_array_data_int32(y.made.ids) orelse return error.NoData)[y.row * each ..][0..each]);
+            }
+            // The first round of a request finds no drafts to begin with.
+            if (ran and i > 0) for (std.enums.values(forms.Form)) |f| {
+                if (did(f, x, gpu, before, counted(m)) orelse true) continue;
+                if (forms.on(f)) std.debug.print("\nerror: STACK: round {d}: {s} did not run: {any} {any}\n", .{ i, @tagName(f), forms.count.since(before.forms), own.counts.all });
+                return error.DidNotRun;
+            };
+            if (!x.drawn) for (0..x.users) |u| {
+                const y = &own.trails.getPtr(r.slots[u]).?.begun.?;
+                const each = ops.shape(y.made.ids)[1];
+                var planted: [depth]i32 = @splat(banned);
+                if (told) |truth| for (planted[0 .. (i + 1 + u) % (x.cap + 1)], truth[u][at[u] + 1 ..][0 .. (i + 1 + u) % (x.cap + 1)]) |*o, w| {
+                    o.* = @intCast(w);
+                };
+                const sure: [depth]f32 = @splat(1);
+                for ([_]A{ y.made.ids, y.made.sure }) |z| _ = mlx.mlx_array_free(z);
+                y.row = 0;
+                y.made = .{ .ids = b.g.escape(try b.g.fromSlice(i32, planted[0..@intCast(each)], &.{ 1, each })), .sure = b.g.escape(try b.g.fromSlice(f32, sure[0..@intCast(each)], &.{ 1, each })) };
+            };
+        }
+        said.caches = try Left.hash(&r);
+        return said;
+    }
+
+    fn same(gpu: bool, rank: u32) !void {
+        const Later = @import("pair_test.zig").Later;
+        defer fast.waits.forced = null;
+        defer forms.set(forms.every);
+        if (!gpu) fast.waits.forced = true;
+        const link: kit.abi.plugin.DistOps = .{ .rank = rank, .world_size = 2, .all_sum = &Later(false).exchange, .all_gather = &Later(true).exchange };
+        const pack: fixture.Format = .{ .bits = 4, .released = true, .wide = gpu, .many = gpu, .drafts = true };
+        var b: Bench = undefined;
+        if (gpu) try b.openOn(mlx.gpuStream(), pack, &link, null) else try b.open(pack, &link, null);
+        defer b.close();
+        var first = try reference.newCache();
+        defer first.deinit();
+        _ = try b.g.adopt(try b.t.forward(&first, try b.g.zeros(&.{ 1, 1 }, .int32), .{}));
+        var off: [words]bool = @splat(false);
+        off[banned] = true;
+        const mask = try b.g.fromSlice(bool, &off, &.{words});
+        for (shapes) |x| {
+            errdefer std.debug.print("rank {d}, {any}\n", .{ rank, x });
+            forms.set(0);
+            // Rounds that keep nothing say what comes, a word each: near enough to what longer rounds say.
+            var truth: [most_users][8 * n]u32 = @splat(@splat(banned));
+            const alone = try run(&b, mask, x, gpu, null, false);
+            for (alone.words, 0..) |by, i| for (by, 0..) |w, u| {
+                truth[u][i + 1] = w[0];
+            };
+            const want = try run(&b, mask, x, gpu, &truth, false);
+            var kept: u32 = 0;
+            for (want.kept) |by| for (by) |k| {
+                kept += k;
+            };
+            try testing.expect(kept > 0);
+            forms.set(forms.every);
+            try testing.expectEqualDeep(want, try run(&b, mask, x, gpu, &truth, true));
+            // Each form left out by itself: the words stay, and what ran is found to lack it.
+            for (std.enums.values(forms.Form)) |f| {
+                errdefer std.debug.print("without {s}\n", .{@tagName(f)});
+                forms.set(forms.every & ~(@as(forms.Mask, 1) << @intFromEnum(f)));
+                try testing.expectEqualDeep(want, try run(&b, mask, x, gpu, &truth, false));
+                if (did(f, x, gpu, .{ .forms = .{}, .gap = .{}, .left = 0 }, .{ .forms = .{ .layers = 2 }, .gap = .{}, .left = 0 }) != null)
+                    try testing.expectError(error.DidNotRun, run(&b, mask, x, gpu, &truth, true));
+            }
+        }
+    }
+};
+
+test "hy41_tp forms stack: all forms run in one round of a pair's rank, of 1 to 4 requests, greedy and drawn by the host, and say what none of them says: rank 0" {
+    try Stacked.same(false, 0);
+}
+
+test "hy41_tp forms stack: all forms run in one round of a pair's rank, of 1 to 4 requests, greedy and drawn by the host, and say what none of them says: rank 1" {
+    try Stacked.same(false, 1);
+}
+
+test "hy41_tp forms stack: gpu, at the release's widths all forms run in one round and say what none of them says, on either rank" {
+    if (!launch.rings) return error.SkipZigTest;
+    try @import("fast/testkit.zig").needNax();
+    try @import("fast/ring_test.zig").needFastFences();
+    if (fast.waits.counts() == null) return error.MlxWithoutThePatch;
+    for (0..2) |rank| try Stacked.same(true, @intCast(rank));
+}

@@ -8,6 +8,7 @@ const attn = @import("attn.zig");
 const engram = @import("engram.zig");
 const engram_test = @import("engram_test.zig");
 const facts = @import("../rows.zig");
+const forms = @import("../forms.zig");
 const five = @import("five.zig");
 const five_test = @import("five_test.zig");
 const hc = @import("hc.zig");
@@ -339,6 +340,129 @@ test "hy41_tp gpu one row, inside: a sum read before the wait shows in each laun
 
 test "hy41_tp gpu one row, inside: a sum read through the caches shows in each launch that waits" {
     try faults(cached);
+}
+
+/// Sums of a few rows, each read by a sublayer's streams or the head's.
+const Few = struct {
+    const hops = 12;
+    const Out = [3 * hops]Array;
+    first: Array,
+    rest: Array,
+    part: Array,
+    slow: Array,
+    x: hc.Streams,
+
+    fn init(r: *Rig, n: c_int) !Few {
+        const g, const h = .{ &r.g, &r.host };
+        const u: usize = @intCast(n);
+        var x = r.call.x;
+        x.h = try g.fromSlice(f32, try h.normal(u * 4 * width, 1), &.{ n, 4, width });
+        x.gates = try g.fromSlice(f32, try h.normal(u * 8, 1), &.{ n, 8 });
+        const many = @max(2, @divTrunc(kit.mlx_ops.shape(r.links[0].?)[0], n));
+        const slow = try g.zeros(&.{ many, n, width }, .bfloat16);
+        const f: Few = .{
+            .first = try tk.bf16Array(g, try h.normal(u * width, 1), &.{ n, width }),
+            .rest = try tk.bf16Array(g, try h.normal(u * (inner - width), 1), &.{ n, inner - width }),
+            .part = try tk.bf16Array(g, try h.normal(u * width, 1), &.{ n, width }),
+            .slow = slow,
+            .x = x,
+        };
+        try evalAll(&.{ f.first, f.rest, f.part, f.slow, x.h, x.gates });
+        return f;
+    }
+
+    /// The ranks' sum; every other link is slow.
+    fn sum(f: *const Few, r: *Rig, g: *Graph, made: Array, slow: bool) !Array {
+        const y = try plus(g, r.cpu, made, f.part);
+        if (!slow) return y;
+        const n = kit.mlx_ops.shape(y)[0];
+        const all = try plus(g, r.cpu, y, f.slow);
+        var one = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_slice(&one, all, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, n, width }, 3, &[_]c_int{ 1, 1, 1 }, 3, r.cpu));
+        var flat = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_reshape(&flat, try g.adopt(one), &[_]c_int{ n, width }, 2, r.cpu));
+        return plus(g, r.cpu, try g.adopt(flat), f.part);
+    }
+
+    fn chain(f: *const Few, r: *Rig, g: *Graph, own: bool, out: *Out) !void {
+        var x = f.first;
+        for (0..hops) |k| {
+            const made = try r.w.times(g, try g.concat(&.{ x, f.rest }, 1), 8);
+            const y = try f.sum(r, g, made, k % 2 == 0);
+            var s = f.x;
+            s.y = if (own) y else try facts.landed(g, y, made, made);
+            s.waits = own;
+            const e = try hc.enter(g, s, if (k % 3 == 2) &r.head else &r.site, r.call.eps) orelse return error.Declined;
+            out[3 * k ..][0..3].* = .{ e.x, e.h, e.gates };
+            x = e.x;
+        }
+    }
+
+    /// The first array with other words than `want`, on launches that wait.
+    fn other(f: *const Few, r: *Rig, want: *const Out) !?usize {
+        var g = r.g.scope();
+        defer g.deinit();
+        var got: Out = undefined;
+        const before = fence_inside.counts().?;
+        try f.chain(r, &g, true, &got);
+        try evalAll(&got);
+        try t.expectEqual(hops, fence_inside.counts().?[0] - before[0]);
+        for (want, &got, 0..) |a, b, k| if (!std.mem.eql(u8, try bytes(a), try bytes(b))) return k;
+        return null;
+    }
+};
+
+const few_texts = [_]struct { *l.Kernel, forms.Mask }{ .{ &hc.rows_wait_kernel, 0 }, .{ &hc.rows_again_wait_kernel, forms.mask(&.{.again}) } };
+/// `x` for a launch of a few rows.
+fn ofRows(comptime x: []const u8, comptime reads: usize) []const u8 {
+    return comptime waits.replaced(x, ")y + 4 * i;", ")y + uint(row) * D + 4 * i;", reads);
+}
+
+test "hy41_tp gpu forms: inside: a few rows' streams that wait for the sum themselves give the words of MLX's way, and planted faults show" {
+    var r: Rig = undefined;
+    try r.open(.slow);
+    defer r.close();
+    defer forms.set(forms.every);
+    for ([_]c_int{ 2, 3, 5, 6, 8 }) |n| {
+        const f: Few = try .init(&r, n);
+        forms.set(0);
+        var want: Few.Out = undefined;
+        try f.chain(&r, &r.g, false, &want);
+        try evalAll(&want);
+        for (few_texts) |x| {
+            errdefer std.debug.print("\nerror: inside: {d} rows, {s}\n", .{ n, x[0].name });
+            forms.set(x[1]);
+            for (0..20) |_| try t.expectEqual(null, try f.other(&r, &want));
+            if (n != 2 and n != 8) continue;
+            const good = x[0].*;
+            // Every row takes the first one's sum; the sum is read before the wait; it is read behind the wait, but through the caches.
+            for ([_][]const u8{ waits.prologue, ofRows(read_first, 1), ofRows(cached, 2) }, 0..) |bad, i| {
+                x[0].* = try r.host.faulty(&good, hc.rows_prologue, bad);
+                defer {
+                    if (x[0].handle) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+                    x[0].* = good;
+                }
+                for (0..200) |_| {
+                    if (try f.other(&r, &want) != null) break;
+                } else {
+                    std.debug.print("\nerror: inside: fault {d} in {s} not seen at {d} rows\n", .{ i, good.name, n });
+                    return error.FaultNotSeen;
+                }
+            }
+            try t.expectEqual(null, try f.other(&r, &want));
+        }
+    }
+}
+
+test "hy41_tp forms: inside: a few rows' texts that wait read the sum behind the wait alone, each row its own" {
+    for ([_][]const u8{ hc.rows_wait_text, hc.rows_again_wait_text }) |text| {
+        try fence_inside.check(text, .{ .waits = &.{"y"} });
+        try t.expectEqual(4, std.mem.count(u8, text, "mlxserve_wait_get(y, "));
+        try t.expectEqual(4, std.mem.count(u8, text, "mlxserve_wait_get(y, uint(row) * D + 4 * i"));
+        try t.expect(std.mem.indexOf(u8, text, "y[row") == null and std.mem.indexOf(u8, text, ")y)[") == null);
+        // A threadgroup past the rows leaves before it waits.
+        try t.expect(std.mem.indexOf(u8, text, ">= y_shape[0]) return;").? < std.mem.indexOf(u8, text, "mlxserve_wait(").?);
+    }
 }
 
 test "hy41_tp one row, inside: the texts that wait read the sum behind the wait alone, and the check finds a text with a planted fault" {

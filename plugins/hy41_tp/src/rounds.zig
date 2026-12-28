@@ -723,6 +723,19 @@ pub const Rounds = struct {
         return if (comptime start.samples) f.samplerOf() else null;
     }
 
+    /// Has Metal compile the texts of `forms.Form.chain`, on the drafter's own matrices and without the link. How many.
+    pub fn makeChain(r: *const Rounds, g: *Graph) !usize {
+        const c = &r.d.correction;
+        const both = shape(c.token.w)[0];
+        const n = shape(c.out.w)[0];
+        const chain: fast.small.Chain = .{ .embed = r.t.embed, .norm = c.token_norm, .token = c.token.codes(), .row = try g.zeros(&.{ 1, 1, both }, .bfloat16), .down = c.down.codes(), .scale = try g.astype(c.scale, .bfloat16), .out = c.out.codes(), .logits = try g.zeros(&.{ 1, 1, n }, .float32), .eps = r.t.cfg.rms_norm_eps };
+        if (!fast.small.chains(g, &chain)) return 0;
+        const low = try fast.small.chainLow(g, &chain, try g.zeros(&.{1}, .int32), 0);
+        const own = try fast.small.chainPick(g, &chain, low, try g.zeros(&.{ 1, 1 }, .float32), 0, 0);
+        try ops.eval(try fast.small.pickOfTwo(g, try g.concat(&.{ own, own }, 0)));
+        return 4;
+    }
+
     /// Has Metal compile what picks a greedy row's token on two ranks (`picked`), on a row of zeros and without the link. How many texts it made.
     pub fn makePick(r: *const Rounds, g: *Graph) !usize {
         if (!r.t.tp.active()) return 0;

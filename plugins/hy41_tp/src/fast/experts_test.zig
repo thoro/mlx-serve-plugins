@@ -774,3 +774,93 @@ test "hy41_tp gpu experts: of equal scores one row picks those that more rows pi
     defer g.deinit();
     try t.expectEqual(null, try experts.routeRow(&g, try g.zeros(&.{ 256, hidden }, .bfloat16), try g.zeros(&.{ 1, hidden }, .bfloat16), try g.zeros(&.{256}, .float32), 1));
 }
+
+/// The words of row `i` of a router's picks for `rows` rows.
+fn rowWords(g: *l.Graph, to: experts.Route, i: usize) ![3 * topk]u32 {
+    const at: c_int = @intCast(i);
+    return routeWords(g, .{ .ids = try g.contiguous(try g.sliceAxis(to.ids, 0, at, at + 1)), .weights = try g.contiguous(try g.sliceAxis(to.weights, 0, at, at + 1)), .twice = try g.contiguous(try g.sliceAxis(to.twice.?, 0, at, at + 1)) });
+}
+
+test "hy41_tp gpu experts: 2 to 8 rows are routed in one launch, each with the words it has alone and in the launches apart" {
+    try tk.needNax();
+    var host = tk.Host.init(81);
+    defer host.deinit();
+    const random = host.prng.random();
+    var seen: [8]usize = @splat(0);
+    for (0..35) |round| {
+        const rows = 2 + round % 7;
+        const r: c_int = @intCast(rows);
+        var g = l.Graph.init(t.allocator, tk.stream());
+        defer g.deinit();
+        const w = try host.normal(512 * hidden, 0.02);
+        const x = try host.normal(rows * hidden, 1);
+        const bias = try host.alloc(f32, 512);
+        for (bias) |*b| b.* = 0.05 * random.floatNorm(f32);
+        switch (round % 5) {
+            // Equal keys: all of them, every seventh, or 256 near ties.
+            1 => {
+                for (1..512) |e| @memcpy(w[e * hidden ..][0..hidden], w[0..hidden]);
+                @memset(bias, 0.1);
+            },
+            2 => for (7..512) |e| {
+                @memcpy(w[e * hidden ..][0..hidden], w[e % 7 * hidden ..][0..hidden]);
+                bias[e] = bias[e % 7];
+            },
+            3 => for (0..256) |p| {
+                const twin = w[(2 * p + 1) * hidden ..][0..hidden];
+                @memcpy(twin, w[2 * p * hidden ..][0..hidden]);
+                bias[2 * p + 1] = bias[2 * p];
+                const j = random.uintLessThan(usize, hidden);
+                if (p % 2 == 1) twin[j] = tk.fromBf16(kit.testing.kernel_contract.spec.toBf16(twin[j]) ^ 1);
+            },
+            // All 16 among 32 neighbours.
+            4 => for (bias[14 * round ..][0..32]) |*b| {
+                b.* += 5;
+            },
+            else => {},
+        }
+        const router = try tk.bf16Array(&g, w, &.{ 512, hidden });
+        const many = try tk.bf16Array(&g, x, &.{ r, hidden });
+        const by = try g.fromSlice(f32, bias, &.{512});
+        errdefer std.debug.print("round {d}, {d} rows\n", .{ round, rows });
+        const apart = (try experts.route(&g, try ff.affinities(&g, try g.astype(router, .float32), try g.astype(many, .float32)), by, 3.998)) orelse return error.Declined;
+        const joined = (try experts.routeRows(&g, router, many, by, 3.998)) orelse return error.Declined;
+        var want: [8][3 * topk]u32 = undefined;
+        for (want[0..rows], 0..) |*o, i| {
+            errdefer std.debug.print("row {d}\n", .{i});
+            const at: c_int = @intCast(i);
+            o.* = try routeWords(&g, (try experts.routeRow(&g, router, try g.contiguous(try g.sliceAxis(many, 0, at, at + 1)), by, 3.998)) orelse return error.Declined);
+            try t.expectEqualSlices(u32, o, &try rowWords(&g, joined, i));
+            const twice = try g.add(apart.ids, apart.ids);
+            try t.expectEqualSlices(u32, o, &try rowWords(&g, .{ .ids = apart.ids, .weights = apart.weights, .twice = twice }, i));
+        }
+        // The faults: another order of the lanes; half of each group; the best group not compared; the later of equal keys first; the row before's
+        // numbers; the weights of a neighbour, in two places; the doubled ids of one.
+        for ([_][2][]const u8{
+            .{ "ushort(16 >> n)", "ushort(1 << n)" },
+            .{ "i < 8; ++i) top", "i < 4; ++i) top" },
+            .{ "int q = 0; q < 32;", "int q = 2; q < 32;" },
+            .{ "w[i] < me", "w[i] > me" },
+            .{ "x + row * (D / 4)", "x + max(row - 1, 0) * (D / 4)" },
+            .{ "raw[pick]", "raw[pick ^ 1]" },
+            .{ "weights[row * PICKS + lane]", "weights[row * PICKS + (lane ^ 1)]" },
+            .{ "twice[row * PICKS + lane] =", "twice[row * PICKS + (lane ^ 1)] =" },
+        }, &seen) |f, *m| {
+            const held = experts.rows_route_kernel;
+            experts.rows_route_kernel = try host.faulty(&held, f[0], f[1]);
+            defer experts.rows_route_kernel = held;
+            const other = (try experts.routeRows(&g, router, many, by, 3.998)) orelse return error.Declined;
+            var differs = false;
+            for (want[0..rows], 0..) |*o, i| differs = differs or !std.mem.eql(u32, o, &try rowWords(&g, other, i));
+            m.* += @intFromBool(differs);
+        }
+    }
+    errdefer std.debug.print("faults seen in {any} of 35 rounds\n", .{seen});
+    try t.expect(seen[0] > 0);
+    for (seen[1..]) |m| try t.expect(m >= 7);
+
+    // One row, nine and another number of experts go other ways.
+    var g = l.Graph.init(t.allocator, tk.stream());
+    defer g.deinit();
+    for ([_][2]c_int{ .{ 512, 1 }, .{ 512, 9 }, .{ 256, 4 } }) |x| try t.expectEqual(null, try experts.routeRows(&g, try g.zeros(&.{ x[0], hidden }, .bfloat16), try g.zeros(&.{ x[1], hidden }, .bfloat16), try g.zeros(&.{x[0]}, .float32), 1));
+}

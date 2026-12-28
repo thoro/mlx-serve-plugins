@@ -7,6 +7,7 @@ const kit = @import("mlx_serve");
 const weights = @import("weights.zig");
 const facts = @import("rows.zig");
 const start = @import("start.zig");
+const forms = @import("forms.zig");
 const streams = @import("streams.zig");
 const attn = @import("attention.zig");
 const indexer = @import("indexer.zig");
@@ -74,6 +75,7 @@ pub const Trunk = struct {
         // The ranks' sum of up to 8 rows is over before a layer's matrices are read, so the reading would hold the step up.
         const reads = rows.tokens.len > 8 and !prompt;
         const n: c_int = @intCast(rows.tokens.len);
+        if (w.side == null or w.side.?.choose == null) forms.pass(rows.tokens.len);
         var row = try r.input(g, try g.take(w.embed, ids, 0), ids);
         const dt = dtype(row);
         const every = try g.astype(try g.reshape(ids, &.{ r.slots, r.rows }), .int32);
@@ -157,9 +159,11 @@ pub const Trunk = struct {
                     try choose.call(choose.ctx);
                     fewer = try f.leading(side.counts);
                     if (fewer) |some| wide = some.tokens.len;
+                    forms.pass(wide);
                     continue;
                 };
                 if (!submits or !handsOver(wide, i - first)) continue;
+                forms.ran(.handed, wide);
                 // A sum handed over by itself is waited for as MLX does. So the launch that reads it goes too, which the next layer builds first. Not
                 // the first one of a step that nothing was begun for: the GPU has nothing else to do.
                 if (f.x.waits and i + 1 < w.layers.len and (i > first or begun != null)) {
@@ -195,15 +199,20 @@ pub const Trunk = struct {
 };
 
 /// Whether the GPU gets what is built once `before` layers of this forward and one more are. The result takes what is left. Handing over
-/// every layer of a row alone made its step 0.2 ms longer on two M5 Ultra.
+/// every layer of a row alone made its step 0.2 ms longer on two M5 Ultra, and of a few rows a round 0.07 ms.
 fn handsOver(rows: usize, before: usize) bool {
-    return rows != 1 or before % 4 == 0;
+    return (rows != 1 and !forms.takes(.fourth, rows)) or before % 4 == 0;
 }
 
-test "hy41_tp: a row alone hands over its first layer and every fourth behind it, more rows each layer" {
+test "hy41_tp: one to eight rows hand over their first layer and every fourth behind it, more rows each layer" {
+    defer forms.set(forms.every);
     for (0..42) |i| {
-        try std.testing.expectEqual(i % 4 == 0, handsOver(1, i));
-        for ([_]usize{ 2, 8, 200 }) |rows| try std.testing.expect(handsOver(rows, i));
+        for ([_]forms.Mask{ 0, forms.every }) |mask| {
+            forms.set(mask);
+            try std.testing.expectEqual(i % 4 == 0, handsOver(1, i));
+            for ([_]usize{ 2, 8 }) |rows| try std.testing.expectEqual(mask == 0 or i % 4 == 0, handsOver(rows, i));
+            for ([_]usize{ 9, 200 }) |rows| try std.testing.expect(handsOver(rows, i));
+        }
     }
 }
 
@@ -431,6 +440,8 @@ const Flow = struct {
         const eps = streams.epsOf(cfg);
         f.c.g = lg;
         f.c.layer = @intCast(i);
+        // A table's launch waits itself for one row's sum, not for more.
+        if (f.rows.tokens.len != 1) for (f.w.tables) |*t| if (t.at == i) try f.land();
         var h = f.x;
         for (f.w.tables, 0..) |*t, k| if (t.at == i) {
             const row = try f.tableRow(lg, t, k);
@@ -488,6 +499,7 @@ const Flow = struct {
         const in = try f.append(lg, i);
         defer in.held.deinit();
         var a = in.a;
+        if (!tail) forms.ran(.layers, f.rows.tokens.len);
         if (tail) {
             f.rows = try f.rows.last(f.g);
             a = .{ .x = try facts.lastOf(lg, a.x), .h = try facts.lastOf(lg, a.h), .gates = try facts.lastOf(lg, a.gates) };
@@ -550,7 +562,7 @@ const Flow = struct {
 
     /// Whether the launch that reads the next sum waits for it itself: then nothing may stand between the two.
     fn waits(f: *const Flow) bool {
-        return f.c.tp.active() and f.rows.tokens.len == 1 and f.link == .waits and f.dt == .bfloat16 and fast.waits.on();
+        return f.c.tp.active() and (f.rows.tokens.len == 1 or forms.takes(.inside, f.rows.tokens.len)) and f.link == .waits and f.dt == .bfloat16 and fast.waits.on();
     }
 
     /// Makes `x.y` an array of the GPU's, if it is a sum that its reader was to wait for: MLX waits for it.

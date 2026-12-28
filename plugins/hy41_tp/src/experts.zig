@@ -4,6 +4,7 @@
 const kit = @import("mlx_serve");
 const fast = @import("fast/fast.zig");
 const declined = @import("declined.zig");
+const forms = @import("forms.zig");
 const weights = @import("weights.zig");
 const Config = @import("../config.zig").Config;
 
@@ -122,7 +123,12 @@ pub fn affinities(g: *Graph, router: A, x: A) !A {
 /// Each row's experts and their weights in F32, `[rows, picks]`. The bias takes part in the choice only.
 pub fn route(g: *Graph, cfg: *const Config, m: *const Experts, x: A) !fast.experts.Route {
     const k: c_int = @intCast(cfg.num_experts_per_tok);
-    if (k == fast.experts.topk) if (try fast.experts.routeRow(g, m.routerOf(@intCast(shape(x)[0])), x, m.bias, cfg.routed_scaling_factor)) |to| return to;
+    const rows: usize = @intCast(shape(x)[0]);
+    if (k == fast.experts.topk and forms.takes(.route, rows)) if (m.narrow) |narrow| if (try fast.experts.routeRows(g, narrow, x, m.bias, cfg.routed_scaling_factor)) |to| {
+        forms.ran(.routed, rows);
+        return to;
+    };
+    if (k == fast.experts.topk) if (try fast.experts.routeRow(g, m.routerOf(rows), x, m.bias, cfg.routed_scaling_factor)) |to| return to;
     const logits = try affinities(g, m.router, try g.astype(x, .float32));
     if (k == fast.experts.topk) {
         if (try fast.experts.route(g, logits, m.bias, cfg.routed_scaling_factor)) |to| return to;

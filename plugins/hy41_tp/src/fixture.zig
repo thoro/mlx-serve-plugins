@@ -59,6 +59,20 @@ const half_json = half: {
     break :half wide_json[0..at] ++ "\"num_attention_heads\":16,\"swa_num_attention_heads\":32" ++ wide_json[at + both.len ..];
 };
 
+/// `wide_json` with the release's 512 experts, each a twelfth as wide: the launch that joins router and pick takes no fewer.
+const many_json = many: {
+    @setEvalBranchQuota(40_000);
+    var out: []const u8 = wide_json;
+    for ([_][2][]const u8{
+        .{ "\"moe_intermediate_size\":1536,\"routed_expert_hidden_size\":1536", "\"moe_intermediate_size\":128,\"routed_expert_hidden_size\":128" },
+        .{ "\"n_routed_experts\":17", "\"n_routed_experts\":512" },
+    }) |e| {
+        const at = std.mem.indexOf(u8, out, e[0]).?;
+        out = out[0..at] ++ e[1] ++ out[at + e[0].len ..];
+    }
+    break :many out;
+};
+
 pub const Format = struct {
     /// The experts' affine codes have this many bits; every other matrix the release tool packs has eight. Null: floats.
     bits: ?u5 = null,
@@ -76,6 +90,8 @@ pub const Format = struct {
     long_scales: bool = false,
     /// With `wide`: half of the heads, as each machine of a pair has them. A link halves them once more.
     half: bool = false,
+    /// With `wide`: 512 small experts in place of 17 of the release's width.
+    many: bool = false,
 };
 
 const lookup = 250;
@@ -371,7 +387,7 @@ const Pack = struct {
 /// The pack, or the part of it one rank of a pair holds.
 pub fn files(a: std.mem.Allocator, format: Format, part: ?shard.Shard) ![]const fx.File {
     const none: fx.MemDir = .{ .files = &.{} };
-    const json = if (!format.wide) config_json else if (format.half) half_json else wide_json;
+    const json = if (!format.wide) config_json else if (format.many) many_json else if (format.half) half_json else wide_json;
     var parsed: kit.abi.plugin.Parsed = .{};
     if (!config.parse(&none.packDir(), .of(json), .{}, null, true, &parsed).isOk()) return error.FixtureConfig;
     defer config.freeParsed(&parsed);

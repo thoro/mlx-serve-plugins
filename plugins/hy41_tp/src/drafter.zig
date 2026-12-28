@@ -17,6 +17,7 @@ const facts = @import("rows.zig");
 const ff = @import("experts.zig");
 const trunk = @import("trunk.zig");
 const config = @import("../config.zig");
+const forms = @import("forms.zig");
 const Config = config.Config;
 
 const mlx = kit.mlx;
@@ -355,8 +356,24 @@ fn pick(d: *const Drafter, t: *const Target, g: *Graph, h: A, first: A, blocks: 
     const odds = try g.a.alloc(A, @intCast(each));
     defer g.a.free(odds);
     var before = first;
+    const chain: fast.small.Chain = .{ .embed = t.embed, .norm = c.token_norm, .token = c.token.codes(), .row = from_row, .down = c.down.codes(), .scale = try g.astype(c.scale, .bfloat16), .out = c.out.codes(), .logits = logits, .eps = eps };
+    // One block alone: `forms.Form.chain`.
+    const joined = blocks == 1 and forms.on(.chain) and t.tp.active() and fast.small.chains(g, &chain);
+    if (blocks == 1) forms.count.drafts += @intCast(each);
+    if (joined) forms.count.chained += @intCast(each);
     for (ids, odds, 0..) |*id, *o, i| {
         const k: c_int = @intCast(i);
+        if (joined) {
+            const low = try fast.small.chainLow(g, &chain, try g.reshape(before, &.{1}), k);
+            const says = try g.sigmoid(try g.astype(try g.add(try slot(g, sure, k), try g.matmul(low, d.sure[1])), .float32));
+            const from: f32 = @floatFromInt(@as(c_int, @intCast(t.tp.rank)) * shape(logits)[2]);
+            const both = try weights.exchanged(g, t.tp, try fast.small.chainPick(g, &chain, low, says, from, k));
+            before = try fast.small.pickOfTwo(g, both);
+            id.* = try g.reshape(before, &.{ 1, 1 });
+            // As rank 0 has it, like `best`.
+            o.* = try g.sliceAxis(try g.sliceAxis(both, 0, 0, 1), 1, 2, 3);
+            continue;
+        }
         const token = try normed(g, try g.take(t.embed, before, 0), c.token_norm, eps);
         const both = try g.add(try slot(g, from_row, k), try c.token.times(g, token));
         const low = try g.mul(try c.down.times(g, try ff.gated(g, both)), try g.astype(try g.sliceAxis(c.scale, 0, k, k + 1), dtype(h)));

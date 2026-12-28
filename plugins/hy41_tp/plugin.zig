@@ -111,6 +111,16 @@ pub const Model = struct {
                 };
             },
         };
+        if (forms.on(.route)) for (w.layers) |*x| switch (x.mlp) {
+            .dense => {},
+            .experts => |*e| if (e.narrow) |narrow| {
+                made += fast.experts.makeRoute(&g, narrow, e.bias) catch |err| left("the router of a few rows", err);
+                break;
+            },
+        };
+        if (forms.on(.chain)) if (m.rounds) |*r| {
+            made += r.makeChain(&g) catch |err| left("the drafter's picks", err);
+        };
         if (m.rounds) |*r| made += r.makePick(&g) catch |err| no: {
             kit.log.info("hy41_tp: the pick's kernels could not be made ({t}): the first greedy reply compiles them\n", .{err});
             break :no 0;
@@ -155,6 +165,7 @@ fn roundsOf(mp: *anyopaque) ?*rounds.Rounds {
 
 fn releaseSlot(mp: *anyopaque, slot: u32) callconv(.c) void {
     if (roundsOf(mp)) |r| r.release(slot);
+    forms.tell(slot);
 }
 
 /// The load reads the pack itself: the engine would hold every tensor whole until it is done.
@@ -330,6 +341,7 @@ test {
     _ = @import("src/start.zig");
     _ = forms;
     _ = @import("src/gap.zig");
+    _ = @import("src/forms_test.zig");
     _ = @import("src/reference_test.zig");
     _ = @import("src/pair_test.zig");
     _ = @import("src/drafter_test.zig");

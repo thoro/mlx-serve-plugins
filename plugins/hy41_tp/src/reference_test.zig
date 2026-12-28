@@ -421,7 +421,7 @@ test "hy41_tp: a forward hands its layers over before the host asks for its resu
     defer b.close();
     var cache = try newCache();
     defer cache.deinit();
-    for ([_]c_int{ 5, 1 }) |n| {
+    for ([_]c_int{ 12, 1 }) |n| {
         const logits = try b.g.adopt(try b.t.forward(&cache, try b.g.zeros(&.{ 1, n }, .int32), .{ .hidden = false }));
         try mlx.check(mlx.mlx_synchronize(b.g.s));
         // Of the six layers a row alone leaves the last, behind 0 and 4, to the host's question.

@@ -76,3 +76,79 @@ test "hy41_tp gpu pick: the last of equal logits is seen as a fault" {
     defer small.pick_kernel = held;
     try t.expect((try floats(&g, (try small.pickRow(&g, logits, 0)) orelse return error.Declined))[1] != 7);
 }
+
+test "hy41_tp gpu pick: a lone block's drafts are picked with the words of MLX's chain, and planted faults are seen" {
+    try tk.needNax();
+    var h = tk.Host.init(76);
+    defer h.deinit();
+    const k = 3072;
+    const low = 128;
+    const n = 60416;
+    const slots = 7;
+    const eps = 1e-5;
+    const token_w = try h.matrix(2 * k, k, 8, 0.02);
+    const down = try h.matrix(low, k, 8, 0.02);
+    const out = try h.matrix(n, low, 8, 0.05);
+    var seen: [6]usize = @splat(0);
+    for (0..slots) |i| {
+        var g = l.Graph.init(t.allocator, tk.stream());
+        defer g.deinit();
+        const at: c_int = @intCast(i);
+        const from: f32 = if (i % 2 == 0) 0 else n;
+        const id = try g.fromSlice(i32, &.{@as(i32, @intCast(9 * i))}, &.{1});
+        const about = try h.normal(k, 0.2);
+        for (about) |*v| v.* = tk.bf16(1 + v.*);
+        const bias = try h.normal(2, 1);
+        const logits = try h.alloc(f32, slots * n);
+        for (logits) |*v| v.* = 3 * h.prng.random().floatNorm(f32);
+        const c: small.Chain = .{
+            .embed = try tk.bf16Array(&g, try h.normal(64 * k, 0.05), &.{ 64, k }),
+            .norm = try tk.bf16Array(&g, about, &.{k}),
+            .token = try token_w.arrays(&g, &.{2 * k}),
+            .row = try tk.bf16Array(&g, try h.normal(slots * 2 * k, 2), &.{ 1, slots, 2 * k }),
+            .down = try down.arrays(&g, &.{low}),
+            .scale = try tk.bf16Array(&g, try h.normal(slots, 1), &.{slots}),
+            .out = try out.arrays(&g, &.{n}),
+            .logits = try g.fromSlice(f32, logits, &.{ 1, slots, n }),
+            .eps = eps,
+        };
+        try t.expect(small.chains(&g, &c));
+        const says = try g.fromSlice(f32, bias[0..1], &.{ 1, 1 });
+        // `drafter.pick`, one draft.
+        const y = try c.token.times(&g, try g.rmsNorm(try g.take(c.embed, id, 0), c.norm, eps), 8);
+        const both = try g.add(try g.reshape(try g.sliceAxis(c.row, 1, at, at + 1), &.{ 1, 2 * k }), y);
+        const gated = try g.mul(try g.silu(try g.sliceAxis(both, 1, 0, k)), try g.sliceAxis(both, 1, k, 2 * k));
+        const want_low = try g.mul(try c.down.times(&g, gated, 8), try g.sliceAxis(c.scale, 0, at, at + 1));
+        const sums = try g.add(try g.reshape(try g.sliceAxis(c.logits, 1, at, at + 1), &.{ 1, n }), try c.out.times(&g, want_low, 8));
+        const place = try token32(&g, sums);
+        const want = [4]f32{ (try floats(&g, sums))[place], from + @as(f32, @floatFromInt(place)), bias[0], 0 };
+        errdefer std.debug.print("slot {d}\n", .{i});
+        const got_low = try small.chainLow(&g, &c, id, at);
+        try t.expectEqualSlices(u16, try tk.words(&g, want_low), try tk.words(&g, got_low));
+        try t.expectEqualSlices(f32, &want, try floats(&g, try small.chainPick(&g, &c, got_low, says, from, at)));
+        // The faults: the token before's row, one rounding left out, up in place of gate, the first slot's scale; the first slot's logits, no correction.
+        for ([_]struct { *l.Kernel, []const u8, []const u8 }{
+            .{ &small.token_kernel, "size_t(id[0])", "size_t(id[0] ^ 1)" },
+            .{ &small.low_kernel, "const bfloat x = silu * u;", "const float x = float(silu) * float(u);" },
+            .{ &small.low_kernel, "(g < 0) ? y : 1 - y", "(u < 0) ? y : 1 - y" },
+            .{ &small.low_kernel, "scale[slot[0]]", "scale[slot[0] ^ 1]" },
+            .{ &small.chain_kernel, "size_t(slot[0]) * N", "size_t(slot[0] ^ 1) * N" },
+            .{ &small.chain_kernel, "+ float(more[i])", "+ 0.0f * float(more[i])" },
+        }, &seen, 0..) |f, *m, which| {
+            // Slot 6 has no neighbour above it.
+            if (i == 6) continue;
+            const held = f[0].*;
+            f[0].* = try h.faulty(&held, f[1], f[2]);
+            defer f[0].* = held;
+            const bad = try small.chainLow(&g, &c, id, at);
+            const differs = if (which < 4) !std.mem.eql(u16, try tk.words(&g, want_low), try tk.words(&g, bad)) else !std.mem.eql(f32, &want, try floats(&g, try small.chainPick(&g, &c, bad, says, from, at)));
+            m.* += @intFromBool(differs);
+        }
+    }
+    errdefer std.debug.print("faults seen {any} of 6\n", .{seen});
+    for (seen) |m| try t.expect(m >= 5);
+}
+
+fn token32(g: *l.Graph, x: l.Array) !usize {
+    return @intCast(try token(try g.astype(try g.argmax(x, 1, true), .int32)));
+}
