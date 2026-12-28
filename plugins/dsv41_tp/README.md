@@ -41,7 +41,7 @@ rank's Engram tables are missing or cut for the other rank.
 
 ## Install
 
-The library of [`pair-20261228`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261228) belongs to the server [`mac-20261228`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261228). Use it only there. To build it
+The library of [`pair-20261229`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261229) belongs to the server [`mac-20261229`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261229). Use it only there. To build it
 yourself take the kit of the server commit in `MLX_SERVE_REF`. Under the same interface version other servers can number the
 plugin's abilities in another order: they load the library without an error and misread it.
 
@@ -193,6 +193,8 @@ The vote acts only in rounds of 33 rows and more. One user never has that many, 
 Prompts of 256K and 512K tokens were last measured for [`pair-20261227`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261227).
 
 ## Changes from 0.6.12 to 0.6.13
+
+For the server [`mac-20261229`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261229). Use it only with that server.
 
 - **Plain steps of 2 to 32 users.** The GPU picks each user's token, and up to four layers of the next step start before the host has read them. A step
   waits for the GPU once. `DSV41TP_TOGETHER=0` turns it off. It needs a server that knows `NativeDrafter.plain_group`; with the server's rule for groups,
