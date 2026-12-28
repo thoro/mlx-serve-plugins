@@ -20,6 +20,7 @@ two Macs (`--dist tensor`). Text only. The release's own drafter, DFly2.1, is on
 - Two Macs joined over Thunderbolt 5 with RDMA, which needs macOS 26.2 or later. It ran on two M5 Ultra with 256 GB each. No other Mac was tried.
 - Memory: a rank holds 80 GB of weights. Where every expert is stored with 4 bits it holds the experts a second time, laid out for the matrix unit:
   41.8 GB more, 121.7 GB together. It does so only where two contexts of 1,048,576 tokens and 20 GB of kept prompts still fit; the load says which in one line.
+  Of the head it holds the upper four bits a second time by the same rule, 0.09 GB, and says so in a line of its own.
 - Peak with the second copy, context 1,048,576, on the server of `mac-20261228`: two conversations of 998,368 tokens each, answered at the same time, took
   156.7 GB on the first Mac and 156.6 GB on the second. The least free memory was 34 % and 28 %, nothing was swapped out and no request was refused.
   With 0.3.0 on the server of `mac-20261226` the same took 190.6 GB and 173.6 GB.
@@ -128,6 +129,189 @@ Seconds to the first token, one user, 0.3.0 → 0.3.3:
 <!-- /long-hy41 -->
 
 Prompts of 256K and 512K tokens were last measured for [`pair-20261227`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261227).
+
+## Changes from 0.3.12 to 0.3.13
+
+Draft rounds of 1 to 4 users and steps of 2 to 8 rows take less time. Two M5 Ultra with 256 GB each, 28 December, new code and prose, greedy, measured in trial
+builds with a switch for each part, not in this version. µs a round or step saved, in brackets the standard error where it was worked out:
+
+| Part | Off with | 1 user, drafts | 4 users, no drafts | Words |
+|---|---|---|---|---|
+| A round's first layer starts before its drafts are read | `HY41TP_ROUND_START=0` | 356 | – | rounds of fewer than 8 rows can differ |
+| The drafter runs behind the trunk | `HY41TP_DRAFT_BEHIND=0` | 270 | – | same |
+| The router, its pick and the weights in one launch | `HY41TP_ROWS_ROUTER=0` | not measured alone | 668 | same |
+| Every 8-bit product of 2 to 8 rows by one vector kernel | `HY41TP_ROWS_PRODUCTS=0` | 1,507 (151) | 396 | another rounding |
+| The new streams are made twice, not read back | `HY41TP_ROWS_TWICE=0` | 605 (37), 682 (42) | 483 | same |
+| A block's drafts are picked in fewer launches | `HY41TP_DRAFT_PICKS=0` | 277 (15), 259 (16) | – | same |
+| The launch that reads the Macs' sum waits for it itself | `HY41TP_ROWS_WAIT=0` | 230 (15), 231 (8) | 196 | same |
+| The GPU gets the first layer and every fourth, not each | `HY41TP_ROWS_HANDOVER=0` | 70 (13), 59 (19) | 57 | same |
+
+- Two numbers in a cell are two windows. A switch that changed nothing read -18 (19) and +34 (9) in them, and 0 with 4 users (95 % range: -44 to +44).
+- The first two parts together saved 626 µs a round with one user, and 823 with two users on code. Three and four users were not measured with them.
+- What all parts give together is not measured. In the trial builds each group ran without the other.
+- **One part of no measured use:** the experts of 5 rows of one request on the vector units (`HY41TP_ROWS_EXPERTS=0`), -35 µs a round of 5 rows with a standard error of
+  143. Another rounding.
+- **Words can change.** With `HY41TP_ROWS_PRODUCTS` a product of 2 to 8 rows gives each row the number it gets alone. In 0.3.12 it took MLX's kernel for few rows (2 to 5)
+  or the matrix unit (6 to 8). Where two tokens score almost the same, the other one can win. The error against exact sums is at most 5 % above the
+  matrix unit's. One user's plain steps and passes of more than 8 rows keep their numbers.
+- **A request with a temperature** takes one user's plain steps with one wait too, and the next step's first layers behind it (`HY41TP_SAMPLED=0`). Such a step
+  took 8.61 ms, worked out from whole replies of a trial build. The replies for a seed stay the same.
+
+Which requests take what:
+
+| | 1 user, greedy | 1 user, temperature | 2 to 4 users | 8 and more |
+|---|---|---|---|---|
+| `HY41TP_ROUND_START` | yes | yes | yes | no: 5 users and more are not measured |
+| `HY41TP_DRAFT_BEHIND` | yes, but for the few rounds where a text passes 2,048 tokens | no: the server draws and says which drafts stay | greedy yes, with a temperature no | no |
+| `HY41TP_DRAFT_PICKS` | yes | yes | no: it serves one block of drafts | no |
+| `HY41TP_ROWS_…` | rounds of 2 to 8 rows | rounds of 2 to 8 rows | rounds and plain steps of 2 to 8 rows in all | plain steps of 8 users; no more rows |
+
+A round is counted by the rows that go on behind layer 0. No two parts exclude each other: a test runs all of them in one round.
+
+## Changes from 0.3.11 to 0.3.12
+
+Small faults, found by reading. No speed was measured.
+
+- One Mac alone: if the next plain step broke off inside its layers, the picks of the layers that ran stayed behind, and the next request could draft from
+  them. Its words were right, since the model checks every draft, but fewer drafts were kept. Two Macs end the link there.
+- The load makes one row's kernel for the experts' second product in every form the pack has. Before, it stopped at the first expert layer, and with
+  a pack whose layers differ a reply waited for Metal's compiler.
+- The log says at load if `HY41TP_START` is `0` or has an unknown value, and once if the server sends plain steps without asking for `plain_rounds`.
+
+## Changes from 0.3.10 to 0.3.11
+
+One user's steps without drafts, two M5 Ultra with 256 GB each, 28 December, greedy, µs a step saved, in brackets the 95 % range:
+
+| Part | Chat of about 62 tokens | About 4,000 tokens | Words |
+|---|---|---|---|
+| The query's product where a layer begins with five rows, by 256 threads a group in place of 64 | 50 (35 to 65) | 42 (23 to 62) | same |
+
+It was measured in a trial build with a switch, not in this version. More than one row in a step does not take it.
+
+A reader's findings in 0.3.9:
+
+- A head whose scales or biases are F32 loads. Before, the load ended with `WeightLayout` where the memory had room for the head's second copy.
+- With `HY41TP_START=0` on one Mac only, each plain step began a whole pass of the drafter that nobody read. Now none does.
+- The load makes the greedy pick's kernels too. The server's warm requests do not run again for a new build of this plugin.
+- One Mac alone keeps a token whose next step cannot begin. Two Macs still end that request.
+- `HY41TP_START=1` and `2` are gone. `0` is off, unset and `4` are on, anything else is off.
+- `MLX_SERVE_REF` names a server with `NativeDrafter.plain_rounds`. A library built without it says so at load.
+
+## Changes from 0.3.9 to 0.3.10
+
+One user's steps without drafts, two M5 Ultra with 256 GB each, 28 December, greedy, µs a step saved:
+
+| Part | Chat of about 62 tokens, 300 written | About 4,000 tokens, 300 written | Words |
+|---|---|---|---|
+| The experts' second product, a kernel with its sizes as constants | 31 (8 to 55) | 36 (17 to 55) | same |
+| Attention's last launch, a kernel for each number of splits from 1 to 7 | 35 (26 to 44) | not used there | same |
+| Past 2,048 tokens: an indexed layer's index row is made beside the launches in front of its picks | not used there | 49 (40 to 57) | same |
+
+In brackets the 95 % range. It was measured in a trial build with one switch for each part, not in this version.
+
+The load makes these kernels, so no reply waits for Metal's compiler, and logs how many and how long it took. Where one cannot be made the load says so, and
+one user's steps take the kernel they took in 0.3.9. The last layer of a prompt goes on with one row and has the first part too.
+
+Several users in one step, rounds with drafts and prompts otherwise have more than one row and none of the three parts: they take what they took in 0.3.9.
+
+## Changes from 0.3.8 to 0.3.9
+
+One user's steps without drafts in a chat of up to 448 tokens, two M5 Ultra with 256 GB each, 28 December, greedy, µs a step saved:
+
+| Part | Saved | 95 % range | Words |
+|---|---|---|---|
+| Attention's last launch for reads of 1 to 448 tokens too, which took an older and slower one | 207 | 196 to 218 | same in 136 of 136 replies |
+
+With the three parts of 0.3.8 a step takes 8.256 ms where it took 8.541 without all four, 121.1 tok/s for one user. It was measured in a trial build with prompts of
+about 62 tokens and 300 written, not in this version. Behind more than 448 tokens a step takes what it took in 0.3.8.
+
+The bound of the head's second copy now has room for numbers so small that the GPU takes them for zero. No text's rows come near that.
+
+No reply should change against 0.3.6, for the reasons given below for 0.3.8.
+
+## Changes from 0.3.7 to 0.3.8
+
+One user's steps without drafts, two M5 Ultra with 256 GB each, 28 December, greedy, µs a step saved:
+
+| Part | Short chat | Behind 1,900 tokens | Words |
+|---|---|---|---|
+| The token from a second copy of the head with the upper four bits of its codes: only the columns that can still win are scored in full | 62.9 (50.1 to 75.7) | 61.9 (50.8 to 72.9) | same |
+| Attention's last launch asks for the sums it joins before it knows their weights, from 449 tokens on | – | 61.0 (40.9 to 81.2) | same |
+| An indexed layer's index row beside the reads of the cache, no longer in front of them, up to 2,048 tokens | 23.1 (4.6 to 41.6) | 11.3 (2.5 to 20.1) | same |
+| All three | 86.3: 8.546 → 8.460 ms | 137.5: 8.649 → 8.512 ms | same in 256 of 256 replies |
+
+In brackets the 95 % range. It was measured in a trial build that already had the router of 0.3.7, not in this version.
+
+- **The head's second copy** takes 93 MB on each Mac and is part of what the server counts as weights. The load makes it and says how long that took. Where it does not
+  fit, the load says `no_room` and every token comes from the whole head as before. Steps of more than one row, sampled replies and Macs without the matrix unit
+  use the whole head too.
+- **No reply should change against 0.3.6.** The parts of 0.3.7 and 0.3.8 choose and add the same numbers in the same order. The kernel tests compare every word
+  with the launches they take the place of, and 256 of 256 replies in the trial build were the same with the parts on and off. A column of the head is
+  left out only where a bound that holds for every row says that it cannot win. One exception, not seen in any reply: a router's key that is no number (0.3.7).
+
+## Changes from 0.3.6 to 0.3.7
+
+One user's steps without drafts, two M5 Ultra with 256 GB each, 28 December, greedy, µs a step saved:
+
+| Part | Saved | 95 % range | Words |
+|---|---|---|---|
+| The router's 16 experts by two rankings, not in 16 rounds, and their weights in a launch beside the experts' first products | 82 | 68 to 96 | same |
+
+It was measured in a trial build, not in this version. A router's key that is no number now counts as the lowest; that came after the measurement.
+
+## Changes from 0.3.5 to 0.3.6
+
+One user's steps without drafts are faster once more. Two M5 Ultra with 256 GB each, 28 December, greedy, µs a step saved by each part:
+
+| Part | Saved | 95 % range | Words |
+|---|---|---|---|
+| What an Engram table adds to the streams, made of its products in one launch | 240 | 219 to 262 | same |
+| The hashes of a token and the rows they read of all Engram tables in one launch | 66 | 48 to 83 | same |
+| The two products of a layer that go to the link tell the CPU themselves that they are done, without a launch of MLX's behind each | 31 in a short chat, 84 behind 1,815 tokens | | same |
+| The launches that read the ranks' sum wait for it themselves, without a launch of MLX's in front of each; a layer's first two products are in one launch with the streams' mix, so that one launch reads the sum | 218 in a short chat, 216 behind 1,815 tokens | 200 to 237 in the short chat | same |
+
+Each was measured in a trial build, not in this version, and they need not add up.
+
+The last two need a server whose MLX has the patch `mlx-metal-fence-inside`, a library built with that server's kit, and `MLX_METAL_FAST_SYNCH=1` when the server
+starts. `mac-20261228` does not have the patch: MLX's launches run there as before. The load says in the log whether MLX has it, and the end of each reply of
+32 plain steps says how many sums crossed so: `inside the launches: of O sums in S steps N rung for, M waited for`, once with a warning where under half did.
+Behind it stands the longest wait of a launch since the last such line, whichever request it was for.
+A launch that waits some seconds for a sum gives up: then the server sends nothing more over the link, ends its requests with an error and exits.
+
+## Changes from 0.3.4 to 0.3.5
+
+One user's steps without drafts are faster again. Two M5 Ultra with 256 GB each, 27 December, greedy, µs a step saved by each part:
+
+| Part | Saved | Words |
+|---|---|---|
+| The router of 512 experts in 64 groups of threads | 272 | same |
+| The first two products of a layer's attention run beside the launch that makes their input, from the five rows it is a sum of | 154 to 199 | **other rounding** |
+| A sublayer's streams are made twice and not read back | 176 | same |
+| Attention's last product in a shorter kernel for reads of 449 to 2,048 tokens | 133 for those of more than 512 | same |
+| Four layers of the next step begin before the server has read the token, where 0.3.4 began one | 122, on a server that sends a step's message past the queue of the link | same |
+| The logits straight from BF16 scales, the Engram rows of both tables in one launch, an indexed layer's query norm inside the product behind it, the pick in one launch on each side of the link | 55, 45, 42, 25 | same |
+| An Engram layer's products beside earlier launches | 14, inside the noise | same |
+
+Each was measured in a trial build, not in this version, and they need not add up. The launches also come in another order, with fewer waits between them.
+Beside the same step in F32 the five rows' error is 0.59 to 0.93 of the one before. A greedy reply can differ from one of 0.3.4.
+
+Both Macs need the same version: the order of the link's calls changed.
+
+## Changes from 0.3.3 to 0.3.4
+
+One user's steps without drafts are faster. Two M5 Ultra with 256 GB each, 27 December, milliseconds a step, each change switched on and off within one load:
+
+| Change | ms a step | 95 % range | Words |
+|---|---|---|---|
+| The router, its picks and their weights in one launch, from BF16 weights | -0.42 | -0.44 to -0.40 | same |
+| Attention's two products beside the reads on the vector units | -0.32 | -0.37 to -0.28 | **other rounding** |
+| A step's layers go to the GPU four at a time | -0.20 | -0.24 to -0.17 | same |
+| A window layer's query norm inside the product behind it | -0.05 | -0.06 to -0.05 | same |
+
+- The next plain step begins before the server has read the token of the one before: 13.03 -> 12.56 ms a step, one load each. This needs a server that knows
+  `NativeDrafter.plain_rounds`, which `mac-20261228` does not. `HY41TP_START=0` switches it off.
+- A greedy reply can differ from one of 0.3.3, one with drafts too: a round that reads one row, and the last layer of a prompt, take the kernels of one row.
+- The routers are held in F32 and in BF16: 129 MB more a Mac.
 
 ## Changes from 0.3.0 to 0.3.3
 
@@ -246,7 +430,8 @@ Section 10.1 says what a MaaS business is, 10.3 exempts purely internal use, and
 The drafter guesses up to 7 tokens a round, for one request or for several together. A group of requests whose drafts do not pay goes 32 rounds
 without the drafter, then tries again; each time that fails at once it waits twice as long, up to 128 rounds.
 
-In a greedy draft round the two ranks exchange each row's likeliest token and its score. A plain step and a sampled round exchange all
+In a greedy draft round the two ranks exchange each row's likeliest token and its score, and so they do in a greedy plain step where the server knows
+`NativeDrafter.plain_rounds`. Any other plain step and a sampled round exchange all
 logits of their rows, 242 KB a row from each rank: the server picks the token there and does not say how.
 
 ## How the pack stores its tensors
@@ -269,6 +454,52 @@ heads, inner widths and vocabulary, half of the gate and half of the up rows of 
 hash heads for two tokens (rank 0) or for three (rank 1). Both ranks hold the drafter whole, but for `logit_correction.out_proj`, whose
 rows are the vocabulary.
 
+## A setting
+
+One request's greedy plain step waits for the GPU once, and the first four layers of the next step run behind it. The replies stay the same.
+
+| `HY41TP_START` | |
+|---|---|
+| unset, or `4` | on |
+| `0` | off; the log says so at load |
+| anything else | off; the log says at load that the value is unknown |
+
+It needs a server that knows `NativeDrafter.plain_rounds`. A library built for any other never does it, and says so when it loads. An older server that loads
+this library does not say that it is older. So the log of the first Mac has one line when 32 steps of one row have come as forwards and the server has not
+asked for `plain_rounds` until then. A newer server does not ask for requests with penalties, a grammar or log-probabilities: if only such came, the line means nothing.
+
+It works only if both Macs have it on, otherwise neither does it. With it each request ends with a `[start]` line in both logs at the level `debug`: the
+plain steps, and how many of them were begun early, taken and thrown away. Another request's prompt between two plain steps throws the begun layers away.
+
+A request with a temperature takes the same steps where the server knows `NativeDrafter.plain_sampled`: the server's sampler picks from the whole row, and
+the replies for a seed stay the same. The Macs exchange the row and the token, where a greedy step exchanges 8 bytes or 16. `HY41TP_SAMPLED=0` switches that off;
+it is read when the model loads, on the Mac that takes the requests.
+### Steps and rounds of a few rows
+
+`HY41TP_ROWS_ROUTER`, `HY41TP_ROWS_PRODUCTS`, `HY41TP_ROWS_HANDOVER`, `HY41TP_ROWS_WAIT`, `HY41TP_ROWS_TWICE`, `HY41TP_ROWS_EXPERTS` and `HY41TP_DRAFT_PICKS` are on unless they are set to anything but `1`. All
+switches of this kind are read when the model loads, and a form runs if both Macs have it on. The log says at load which ones are off. At the level
+`debug` each request ends with a `[rows]` line that counts the passes of 2 to 8 rows and what they launched.
+
+### The wait between two draft rounds
+
+One to four requests with drafts. The GPU no longer waits while the server reads the drafts or the picks:
+
+| Off with | |
+|---|---|
+| `HY41TP_ROUND_START=0` | the next round starts, and runs layer 0, before its drafts are read. The rows are picked while layer 0 runs |
+| `HY41TP_DRAFT_BEHIND=0` | the drafter runs behind the trunk. The GPU counts the accepted drafts itself |
+
+The first works with a temperature too, the second does not: there the server draws the tokens and says which drafts stay. With five or more requests in a
+round neither does anything. A round of fewer than 8 rows computes layer 0 with all 8 and rounds there as 8 rows do, so its words can differ from those
+with the first one off. The second changes no word.
+
+A form runs if both Macs have it on. The log says at load which ones are off. At the level `debug` each request ends with a `[gap]` line in both logs, and the load
+with the sum:
+
+- `begun`, `taken`, `thrown`: rounds whose layer 0 was handed over early, and what became of it. `ahead`: how many of them before the drafts were ready.
+- `cut`, `rows`: rounds that went on with fewer rows after layer 0, and how many rows that dropped.
+- `drafted`, `read`, `unread`, `left`: drafter passes begun behind the trunk, those used, those let go, and rounds that had to draft the old way.
+
 ## Files
 
 | File | Holds |
@@ -276,6 +507,9 @@ rows are the vocabulary.
 | `config.zig` | claim, config, cache layout, the cut for two ranks |
 | `plugin.zig` | the table the server calls |
 | `src/trunk.zig` | the forward over all layers, load |
+| `src/start.zig` | `HY41TP_START`: the first layers of the next plain step, begun behind the one before |
+| `src/forms.zig` | what a round or a step of a few rows does otherwise than the plainest way, a switch each |
+| `src/gap.zig` | the two forms between draft rounds, with their counts |
 | `src/rows.zig` | whose token each row of a forward is, its place, its rotary angles |
 | `src/weights.zig` | reads the pack, cut to one rank |
 | `src/streams.zig` | the four residual streams |

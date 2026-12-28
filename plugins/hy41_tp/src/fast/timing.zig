@@ -163,13 +163,6 @@ pub fn time(io: std.Io, layers: usize, bytes: usize, comptime label: []const u8,
     return quickest;
 }
 
-/// The same launches without the empty threadgroups of `l.filled`.
-fn unfilled(io: std.Io, layers: usize, bytes: usize, ctx: anytype) !void {
-    l.fills = false;
-    defer l.fills = true;
-    _ = try time(io, layers, bytes, "  the same, not filled up", .{}, ctx);
-}
-
 // ── attention ──
 
 const Attention = struct {
@@ -184,6 +177,7 @@ const Attention = struct {
         for (x.calls[0..layers]) |c| {
             var call = c;
             call.gate = out;
+            call.alone = c.rows.len == 1;
             call.q = try g.add(c.q, out);
             out = (try attn.attendBy(g, &call, x.read)) orelse return error.Declined;
         }
@@ -428,7 +422,6 @@ fn attended(io: std.Io, s: Reads, trial: enum { none, narrow, wide, near }) !f64
     const four_loads = row_loads / s.per * ((s.per + 3) / 4);
     const bytes = (if (s.block > 0) four_loads else row_loads) + kv_b;
     const own = try time(io, Attention.most, bytes, "{d} users x {d} rows, {d} heads, {d} tokens a row", .{ s.users, s.per, s.h, read }, &x);
-    if (n == 1) try unfilled(io, Attention.most, bytes, &x);
     if (s.block > 0) {
         for (&x.calls) |*c| c.own = null;
         _ = try time(io, Attention.most, row_loads + kv_b, "  the same without the blocks' own tokens, a load for each row", .{}, &x);
@@ -457,7 +450,7 @@ const Experts = struct {
     /// A layer's input is the layer before's output.
     pub fn build(x: *const Experts, g: *Graph, layers: usize, first: Array) !Array {
         var h = try g.add(x.h, try g.astype(first, .bfloat16));
-        for (x.ids[0..layers]) |ids| h = (try experts.half(g, &x.w, h, try behindRows(g, ids, h), x.weights, x.apart)) orelse return error.Declined;
+        for (x.ids[0..layers]) |ids| h = (try experts.half(g, &x.w, h, .{ .ids = try behindRows(g, ids, h), .weights = x.weights }, x.apart)) orelse return error.Declined;
         return h;
     }
 };
@@ -478,7 +471,7 @@ const Products = struct {
         var low = try g.add(try g.sliceAxis(p.x.h, 1, 0, 1536), try g.astype(first, .bfloat16));
         for (p.x.ids[0..layers]) |all| {
             const ids = try behindRows(g, all, low);
-            const parts = if (p.kernel) |k| try experts.passes(g, k, &p.x.w, low, ids, try experts.plan(g, ids, r, 512)) else (try experts.vectors(g, &p.x.w, low, ids)) orelse return error.Declined;
+            const parts = if (p.kernel) |k| try experts.passes(g, k, &p.x.w, low, ids, try experts.plan(g, ids, r, 512)) else (try experts.vectors(g, &p.x.w, low, ids, null)) orelse return error.Declined;
             low = try g.sliceAxis(parts, 0, 0, r);
         }
         return low;
@@ -664,15 +657,19 @@ const Router = struct {
         x.cfg.routed_scaling_factor = 3.998;
         const bias = try normal(g, &.{512}, .float32, 0.05);
         for (&x.each) |*m| {
-            m.router = try normal(g, &.{ 512, hidden }, .float32, 0.02);
+            m.narrow = try normal(g, &.{ 512, hidden }, .bfloat16, 0.02);
+            m.router = try g.astype(m.narrow.?, .float32);
+            try ops.eval(m.router);
             m.bias = bias;
         }
         return x;
     }
 
     fn at(x: *Router, io: std.Io, g: *Graph, rows: usize) !f64 {
-        x.x = try normal(g, &.{ @intCast(rows), hidden }, .float32, 1);
-        return time(io, most, hidden * 512 * 4, "{d} rows{s}", .{ rows, switch (x.part) {
+        // In the model the rows are BF16; more than one is made F32 first, which `build` leaves to its small launch.
+        const lone = rows == 1 and x.part == .whole;
+        x.x = try normal(g, &.{ @intCast(rows), hidden }, if (lone) .bfloat16 else .float32, 1);
+        return time(io, most, @as(usize, hidden * 512) * @as(usize, if (lone) 2 else 4), "{d} rows{s}", .{ rows, switch (x.part) {
             .whole => "",
             .matrices => ", the product alone by matrices",
             .vectors => ", the product alone by vectors",
@@ -682,14 +679,15 @@ const Router = struct {
     /// The plugin's own choice of the experts. The small launch that makes a layer's rows wait for the picks before them stands for the one
     /// that makes them F32 in the model.
     pub fn build(r: *const Router, g: *Graph, layers: usize, first: Array) !Array {
-        var x = try g.add(r.x, first);
+        const dt = ops.dtype(r.x);
+        var x = try g.add(r.x, try g.astype(first, dt));
         for (r.each[0..layers]) |*m| {
             const y = switch (r.part) {
                 .whole => (try ff.route(g, &r.cfg, m, x)).weights,
                 .matrices => try g.matmul(x, try g.transpose(m.router, &.{ 1, 0 })),
                 .vectors => try g.reshape(try g.matmul(m.router, try g.reshape(x, &.{ -1, hidden, 1 })), &.{ -1, 512 }),
             };
-            x = try g.add(r.x, try g.sliceAxis(y, 1, 0, 1));
+            x = try g.add(r.x, try g.astype(try g.sliceAxis(y, 1, 0, 1), dt));
         }
         return x;
     }
@@ -760,7 +758,6 @@ fn streams(io: std.Io) !void {
                 .row => |by| try time(io, Sites.most, weights * rows + own, "{d} rows, {d} threadgroups of {d} a row{s}", .{ r, by.slices, by.threads, mark }, &s),
                 .eight => |slices| try time(io, Sites.most, weights * ((rows + 7) / 8) + own, "{d} rows, two launches, the mixes of eight in {d} threadgroups{s}", .{ r, slices, mark }, &s),
             };
-            if (r <= 2 and form == .row) try unfilled(io, Sites.most, weights * rows + own, &s);
         }
     }
 }
