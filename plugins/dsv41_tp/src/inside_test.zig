@@ -147,6 +147,8 @@ fn chain(b: anytype, sc: *Scope, in: *const Inputs, cpu: mlx.mlx_stream, rest: ?
         const oa = try sc.slice(h, -1, 0, 4096);
         var gone = Scope.init(sc.a, sc.s);
         defer gone.deinit();
+        // Else `down` is the launch of several rows, which does not ring.
+        gone.lone = true;
         const makers = if (drop) &gone else sc;
         const y = try dsv41.ownProduct(makers, &in.wo_b, oa) orelse return error.Declined;
         const attn = try link(sc, cpu, y, in.part, k % 4, rest);
@@ -223,6 +225,7 @@ fn Rig(comptime P: type) type {
             // Each sum's two ends, and nothing else.
             const then = fence_inside.counts().?;
             const each: u64 = 2 * hops;
+            errdefer std.debug.print("inside: of {d} sums {d} rung for, {d} waited for, {any}, the makers' handles {s}\n", .{ each, then[1] - before[1], then[0] - before[0], way, if (drop) "gone" else "held" });
             try testing.expectEqual(if (way.waits) each else 0, then[0] - before[0]);
             try testing.expectEqual(if (way.rings) each else 0, then[1] - before[1]);
             return other;
