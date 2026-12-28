@@ -130,6 +130,38 @@ Seconds to the first token, one user, 0.3.0 → 0.3.3:
 
 Prompts of 256K and 512K tokens were last measured for [`pair-20261227`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261227).
 
+## Changes from 0.3.12 to 0.3.13
+
+Draft rounds of 1 to 4 users and steps of 2 to 8 rows take less time. Two M5 Ultra with 256 GB each, 28 December, new code and prose, greedy, measured in trial
+builds with a switch for each part, not in this version. µs a round or step saved, in brackets the standard error where it was worked out:
+
+| Part | Off with | 1 user, drafts | 4 users, no drafts | Words |
+|---|---|---|---|---|
+| A round's first layer starts before its drafts are read | `HY41TP_ROUND_START=0` | 356 | – | rounds of fewer than 8 rows can differ |
+| The drafter runs behind the trunk | `HY41TP_DRAFT_BEHIND=0` | 270 | – | same |
+| The router, its pick and the weights in one launch | `HY41TP_ROWS_ROUTER=0` | not measured alone | 668 | same |
+| The new streams are made twice, not read back | `HY41TP_ROWS_TWICE=0` | 605 (37), 682 (42) | 483 | same |
+| A block's drafts are picked in fewer launches | `HY41TP_DRAFT_PICKS=0` | 277 (15), 259 (16) | – | same |
+| The launch that reads the Macs' sum waits for it itself | `HY41TP_ROWS_WAIT=0` | 230 (15), 231 (8) | 196 | same |
+| The GPU gets the first layer and every fourth, not each | `HY41TP_ROWS_HANDOVER=0` | 70 (13), 59 (19) | 57 | same |
+
+- Two numbers in a cell are two windows. A switch that changed nothing read -18 (19) and +34 (9) in them, and 0 with 4 users (95 % range: -44 to +44).
+- The first two parts together saved 626 µs a round with one user, and 823 with two users on code. Three and four users were not measured with them.
+- What all parts give together is not measured. In the trial builds each group ran without the other.
+- **A request with a temperature** takes one user's plain steps with one wait too, and the next step's first layers behind it (`HY41TP_SAMPLED=0`). Such a step
+  took 8.61 ms, worked out from whole replies of a trial build. The replies for a seed stay the same.
+
+Which requests take what:
+
+| | 1 user, greedy | 1 user, temperature | 2 to 4 users | 8 and more |
+|---|---|---|---|---|
+| `HY41TP_ROUND_START` | yes | yes | yes | no: 5 users and more are not measured |
+| `HY41TP_DRAFT_BEHIND` | yes, but for the few rounds where a text passes 2,048 tokens | no: the server draws and says which drafts stay | greedy yes, with a temperature no | no |
+| `HY41TP_DRAFT_PICKS` | yes | yes | no: it serves one block of drafts | no |
+| `HY41TP_ROWS_…` | rounds of 2 to 8 rows | rounds of 2 to 8 rows | rounds and plain steps of 2 to 8 rows in all | plain steps of 8 users; no more rows |
+
+A round is counted by the rows that go on behind layer 0. No two parts exclude each other: a test runs all of them in one round.
+
 ## Changes from 0.3.11 to 0.3.12
 
 Small faults, found by reading. No speed was measured.
@@ -436,6 +468,12 @@ plain steps, and how many of them were begun early, taken and thrown away. Anoth
 A request with a temperature takes the same steps where the server knows `NativeDrafter.plain_sampled`: the server's sampler picks from the whole row, and
 the replies for a seed stay the same. The Macs exchange the row and the token, where a greedy step exchanges 8 bytes or 16. `HY41TP_SAMPLED=0` switches that off;
 it is read when the model loads, on the Mac that takes the requests.
+### Steps and rounds of a few rows
+
+`HY41TP_ROWS_ROUTER`, `HY41TP_ROWS_HANDOVER`, `HY41TP_ROWS_WAIT`, `HY41TP_ROWS_TWICE` and `HY41TP_DRAFT_PICKS` are on unless they are set to anything but `1`. All
+switches of this kind are read when the model loads, and a form runs if both Macs have it on. The log says at load which ones are off. At the level
+`debug` each request ends with a `[rows]` line that counts the passes of 2 to 8 rows and what they launched.
+
 ### The wait between two draft rounds
 
 One to four requests with drafts. The GPU no longer waits while the server reads the drafts or the picks:
@@ -464,7 +502,8 @@ with the sum:
 | `plugin.zig` | the table the server calls |
 | `src/trunk.zig` | the forward over all layers, load |
 | `src/start.zig` | `HY41TP_START`: the first layers of the next plain step, begun behind the one before |
-| `src/gap.zig`, `src/trial.zig` | the two trials between draft rounds with their counts, and the bits that switch trials on |
+| `src/forms.zig` | what a round or a step of a few rows does otherwise than the plainest way, a switch each |
+| `src/gap.zig` | the two forms between draft rounds, with their counts |
 | `src/rows.zig` | whose token each row of a forward is, its place, its rotary angles |
 | `src/weights.zig` | reads the pack, cut to one rank |
 | `src/streams.zig` | the four residual streams |
