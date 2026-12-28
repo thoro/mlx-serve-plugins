@@ -194,18 +194,34 @@ pub fn Pair(comptime P: type) type {
             self.arena.deinit();
         }
 
-        /// The ranks' word behind their loads, that their heads share their floors. The heads get their copy in 4 bits also where a full Mac left it out.
+        /// The head's copy in 4 bits, also where a full Mac left it out.
+        pub fn copyHead(m: *P.Model) !void {
+            const part = &m.mdl.head_part;
+            if (part.upper == null) part.upper = try dkern.head4.Upper.of(m.mdl, &part.lin) orelse return error.Declined;
+        }
+
+        /// The ranks' word behind their loads, that their heads share their floors.
         pub fn share(self: *Self) !void {
             for (self.ranks, 0..) |m, r| {
                 P.dist.* = Group.ops(@intCast(r));
-                const part = &m.mdl.head_part;
-                if (part.upper == null) part.upper = try dkern.head4.Upper.of(m.mdl, &part.lin) orelse return error.Declined;
+                try copyHead(m);
                 var out: abi.Verdict = .ok;
                 try P.share(m, &out);
                 try testing.expect(out.isOk());
-                if (!part.shares) return error.MlxWithoutThePatch;
+                if (!m.mdl.head_part.shares) return error.MlxWithoutThePatch;
             }
             Group.floors = true;
+        }
+
+        /// Behind the loads rank `rank` says `word` and the other what it can. Twice: the first rank meets the other's word in the second pass.
+        pub fn shareUnlike(self: *Self, rank: usize, word: P.Floors) !void {
+            for (0..2) |_| for (self.ranks, 0..) |m, r| {
+                Group.begin(r);
+                P.dist.* = Group.ops(@intCast(r));
+                var out: abi.Verdict = .ok;
+                try P.shareAs(m, if (r == rank) word else .shared, &out);
+                try testing.expect(out.isOk());
+            };
         }
 
         /// Runs `program` (`run(rank, model)`) on both ranks until no collective's part changes.

@@ -360,6 +360,8 @@ pub const HeadPart = struct {
     int8: ?dkern.int8_head.Weights = null,
     /// The upper halves of its codes, for a lone row's token (`dspark.shortHead`). Null: every token comes from the whole head.
     upper: ?dkern.head4.Upper = null,
+    /// Why there is no `upper`.
+    without: enum { unserved, no_room } = .unserved,
     /// Such a token's ranks tell each other what their best columns reach (`head4.Share`). One gather more on the link: set only once both ranks have said
     /// that they can.
     shares: bool = false,
@@ -735,7 +737,18 @@ fn headPart(m: *Dsv41Model, w: *Weights, l: Lin, t: Shard) !HeadPart {
         int8 = try dkern.int8_head.load(m, p.w);
         p = try quantizeLin(m, w, p, 8, 64);
     }
-    return .{ .lin = p, .lo = r.lo, .hi = r.hi, .rows = r.rows, .size = t.size, .int8 = int8, .upper = try upperOf(m, &p, t.size) };
+    var part: HeadPart = .{ .lin = p, .lo = r.lo, .hi = r.hi, .rows = r.rows, .size = t.size, .int8 = int8 };
+    try addUpper(m, &part);
+    return part;
+}
+
+/// Lets go of the head's second copy: every token comes from the whole head.
+pub fn dropUpper(m: *Dsv41Model) void {
+    const u = m.head_part.upper orelse return;
+    m.head_part.upper = null;
+    for ([_]A{ u.w, u.far }) |x| _ = disown(m, x);
+    // A load is under way: its memory goes back to the system.
+    _ = mlx.mlx_clear_cache();
 }
 
 /// The bytes of the second copy that a lone row's token reads beside a head of `rows` rows; 0 where this machine or the head has no kernels for it.
@@ -743,23 +756,27 @@ fn upperBytes(rows: u64, width: u64) u64 {
     return if (mlx.metalKernelsAvailable() and !mlx.virtualGpu() and device.naxAvailable()) dkern.head4.Upper.bytes(rows, width) else 0;
 }
 
-/// The second copy of the rank's head `p`, or null, and a line of the log about either. None where one of the `ranks` has no kernels for its part.
-fn upperOf(m: *Dsv41Model, p: *const Lin, ranks: usize) !?dkern.head4.Upper {
-    for (0..ranks) |i| {
-        const r = vocabRange(m.vocab, i, ranks);
-        if (upperBytes(r.hi - r.lo, m.cfg.hidden_size) == 0) return null;
+/// Gives the rank's head `part` its second copy, or the reason why not, and a line of the log about either. None where one of the ranks has no kernels
+/// for its part.
+fn addUpper(m: *Dsv41Model, part: *HeadPart) !void {
+    const p = &part.lin;
+    for (0..part.size) |i| {
+        const r = vocabRange(m.vocab, i, part.size);
+        if (upperBytes(r.hi - r.lo, m.cfg.hidden_size) == 0) return;
     }
     const bytes = upperBytes(@intCast(dim(p.w, 0)), m.cfg.hidden_size);
-    const why = if (!ramFits(bytes)) "no room" else blk: {
+    const why = if (!ramFits(bytes)) blk: {
+        part.without = .no_room;
+        break :blk "no room";
+    } else blk: {
         // The file's reading does not count.
         try evalAll(&.{ p.w, p.s, p.b });
         const start = crt.monotonicMs();
-        const upper = try dkern.head4.Upper.of(m, p) orelse break :blk "a head that it does not serve";
+        part.upper = try dkern.head4.Upper.of(m, p) orelse break :blk "a head that it does not serve";
         log.info("[dsv41] the head a second time in 4 bits: {d} MB, made in {d} ms\n", .{ bytes / 1_000_000, crt.monotonicMs() - start });
-        return upper;
+        return;
     };
     log.info("[dsv41] the head a second time in 4 bits: {s}, every token comes from the whole head\n", .{why});
-    return null;
 }
 
 /// Rows `[lo, hi)` of the 2-D `x`, in a buffer of their own, evaluated and owned by `m`.
@@ -1022,13 +1039,18 @@ fn evalOne(x: A) !A {
     return x;
 }
 
-/// Free `x` wherever it is held: the model's owned list or the weights map.
-pub fn release(m: *Dsv41Model, w: *Weights, x: A) void {
-    if (x.ctx == null) return;
+/// Frees `x` where the model owns it. False: it does not.
+fn disown(m: *Dsv41Model, x: A) bool {
     for (m.owned.items, 0..) |o, i| if (o.ctx == x.ctx) {
         _ = mlx.mlx_array_free(m.owned.swapRemove(i));
-        return;
+        return true;
     };
+    return false;
+}
+
+/// Free `x` wherever it is held: the model's owned list or the weights map.
+pub fn release(m: *Dsv41Model, w: *Weights, x: A) void {
+    if (x.ctx == null or disown(m, x)) return;
     var it = w.map.iterator();
     while (it.next()) |kv| if (kv.value_ptr.ctx == x.ctx) {
         w.remove(kv.key_ptr.*);

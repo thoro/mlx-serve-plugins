@@ -104,8 +104,9 @@ its own codes, and the pack's weights, which score the picks again.
 
 One user's plain steps without sampling read a third form, the upper four bits of the 8-bit codes: 166 MB on each Mac, counted with the weights. The load
 makes it where an eighth of the memory stays available beside it, and says in the log how long that took. Without it every token comes from the whole head.
-Where the server's MLX lets a kernel look at the link itself, the two Macs also tell each other what their best column reaches. Both must do so or
-neither: a pair where only one Mac has the room or such a server is refused at load, and the reason names it.
+Where the server's MLX lets a kernel look at the link itself, the two Macs also tell each other what their best column reaches. What only one Mac can do,
+neither does: if one has no room for the copy, the other lets go of its own, and if one has no such server, neither tells. The pair loads, and one line in
+both logs names the rank and the reason.
 
 Rank zero reads the vision tower from the pack for each image and frees it afterwards.
 
@@ -191,6 +192,12 @@ The vote acts only in rounds of 33 rows and more. One user never has that many, 
 
 Prompts of 256K and 512K tokens were last measured for [`pair-20261227`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261227).
 
+## Changes from 0.6.9 to 0.6.10
+
+- **A pair where only one Mac can share its half of the head loads again.** 0.6.9 refused it. Now neither Mac shares, and where only one has the second copy
+  of the head, neither uses one. One line in both logs says so, with the rank and the reason: `one user's token: rank 1 has no room for the head's second
+  copy in 4 bits, so neither Mac uses one: every token comes from the whole head`. The words are the same either way.
+
 ## Changes from 0.6.8 to 0.6.9
 
 One user without drafts gets each token sooner once more, in the same words: 56 µs a token (95 % range 43 to 68; two M5 Ultra with 80 GPU cores each,
@@ -201,7 +208,7 @@ One user without drafts gets each token sooner once more, in the same words: 56 
   the Mac scores more columns, and the token is the same.
 - **One exchange more a plain step**, 16 bytes from each Mac, and for nothing else: not for layers begun early and thrown away, not in a round with drafts,
   not for sampled replies or several users at once. A step that runs again after a slow read of an Engram table has it twice.
-- **A new reason to refuse a load:** only one of the two Macs can do this. Until 0.6.8 each could have the second copy of the head for itself.
+- **A new reason to refuse a load**, in 0.6.9 only: just one of the two Macs can do this.
 
 ## Changes from 0.6.7 to 0.6.8
 

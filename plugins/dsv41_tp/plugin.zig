@@ -222,13 +222,44 @@ fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
     return null;
 }
 
-/// What a rank says behind its load: whether its half of the head can share its floor (`HeadPart.shares`), or that the load failed. Known only then: the
-/// head's second copy depends on the memory that the weights left.
-const Floors = enum(i32) { own, shared, lost };
+/// What a rank says behind its load: how far its half of the head serves one user's token, or that the load failed. Known only then: the head's second
+/// copy depends on the memory that the weights left.
+const Floors = enum(i32) {
+    lost,
+    no_room,
+    unserved,
+    /// It has the copy, but cannot share its floor (`HeadPart.shares`).
+    no_kernels,
+    shared,
 
-/// Both ranks' `Floors`, and a refusal unless they are alike: a floor is a gather more in a step, and one rank alone would wait in it.
-/// Whether both share.
-fn agreeOnFloors(mine: Floors, out: *Verdict) !bool {
+    fn of(part: *const dsv41.HeadPart) Floors {
+        if (part.upper != null) return if (head4.canShare()) .shared else .no_kernels;
+        return if (part.without == .no_room) .no_room else .unserved;
+    }
+
+    /// What both ranks can do where the lesser one can do this.
+    fn both(f: Floors) enum { neither, copy, shared } {
+        return switch (f) {
+            .lost, .no_room, .unserved => .neither,
+            .no_kernels => .copy,
+            .shared => .shared,
+        };
+    }
+
+    fn why(f: Floors) []const u8 {
+        return switch (f) {
+            .lost => "its load failed",
+            .no_room => "has no room for the head's second copy in 4 bits, so neither Mac uses one: every token comes from the whole head",
+            .unserved => "cannot make the head's second copy in 4 bits, so neither Mac uses one: every token comes from the whole head",
+            .no_kernels => "cannot tell the other what its half of the head reaches, its server's MLX has no kernels for it: neither Mac does",
+            .shared => "",
+        };
+    }
+};
+
+/// Both ranks' `Floors`, and a refusal where a load failed. A floor is a gather more in a step, so both ranks have to share or neither: the lesser of the
+/// two words holds for both, and where they differ in what they allow, the log of each says which rank it was and why. `rank`: that one.
+fn agreeOnFloors(mine: Floors, out: *Verdict) !struct { to: Floors, rank: ?usize = null } {
     var row: [check_words]i32 = @splat(0);
     row[0] = check_magic;
     row[check_words - 1] = @backingInt(mine);
@@ -239,20 +270,26 @@ fn agreeOnFloors(mine: Floors, out: *Verdict) !bool {
         o.* = if (peer[0] == check_magic) std.enums.fromInt(Floors, peer[check_words - 1]) orelse return error.Dsv41TpLoadCheck else .lost;
     if (said[0] == .lost or said[1] == .lost) {
         out.* = Verdict.refuse(.failed, "dsv41_tp: the load failed on one of the Macs (its log says why)");
-        return false;
+        return .{ .to = .lost };
     }
-    if (said[0] != said[1]) {
-        out.* = Verdict.refuse(.unsupported, "dsv41_tp: one user's token comes from the head in 4 bits with a shared floor on one Mac only (each log says which): give both the same free memory and the same server build");
-        return false;
-    }
-    return mine == .shared;
+    const less: usize = @intFromBool(@backingInt(said[1]) < @backingInt(said[0]));
+    if (said[0].both() == said[1].both()) return .{ .to = said[less] };
+    std.log.warn("dsv41_tp: one user's token: rank {d} {s}", .{ less, said[less].why() });
+    return .{ .to = said[less], .rank = less };
 }
 
+/// Behind the load: the ranks use of the head's short way (`dspark.shortHead`) what both can.
 fn shareFloors(m: *Model, out: *Verdict) !void {
+    return shareAs(m, .of(&m.mdl.head_part), out);
+}
+
+fn shareAs(m: *Model, mine: Floors, out: *Verdict) !void {
     const part = &m.mdl.head_part;
-    const able = part.upper != null and head4.canShare();
-    if (part.upper != null) kit.log.info("dsv41_tp: one row's token, this Mac's half of the head tells the other what its best column reaches: {s}\n", .{if (able) "on" else "off, this server's MLX has no kernels for it"});
-    part.shares = try agreeOnFloors(if (able) .shared else .own, out);
+    const agreed = try agreeOnFloors(mine, out);
+    part.shares = agreed.to == .shared;
+    if (agreed.to.both() == .neither) dsv41.dropUpper(m.mdl);
+    if (!out.isOk() or part.upper == null or agreed.rank != null) return;
+    kit.log.info("dsv41_tp: one user's token, each Mac's half of the head tells the other what its best column reaches: {s}\n", .{if (part.shares) "on" else "off, the servers' MLX has no kernels for it"});
 }
 
 /// What a rank finds before it reads any weight. Each refusal names itself the same way on both ranks.
@@ -1285,29 +1322,42 @@ test "dsv41_tp: one rank's refusal refuses the load on both, by name, before a w
     try testing.expect(std.mem.indexOf(u8, out.why.slice(), "M5 or later") != null);
 }
 
-test "dsv41_tp: ranks whose heads would not both share their floors refuse the load by name, and so does one whose other rank's load failed" {
+test "dsv41_tp: of two heads the lesser one's way holds for both ranks, whichever it is, and a load that failed on one is refused on both" {
     dist = .{ .rank = 0, .world_size = 2, .all_sum = &noCollective, .all_gather = undefined };
-    const Said = struct { mine: Floors, gather: *const fn (?*anyopaque, abi.Array, *abi.Array) callconv(.c) Verdict, why: []const u8 = "", shares: bool = false };
+    const Said = struct { mine: Floors, gather: *const fn (?*anyopaque, abi.Array, *abi.Array) callconv(.c) Verdict, to: Floors = .lost, rank: ?usize = null };
     for ([_]Said{
-        .{ .mine = .own, .gather = fakeGather(0) },
-        .{ .mine = .shared, .gather = fakeGather(0), .shares = true },
-        .{ .mine = .own, .gather = fakeGather(1), .why = "on one Mac only" },
-        .{ .mine = .shared, .gather = fakeGather(-1), .why = "on one Mac only" },
-        .{ .mine = .own, .gather = fakeGather(2), .why = "failed on one of the Macs" },
-        .{ .mine = .shared, .gather = fakeGather(1), .why = "failed on one of the Macs" },
-        .{ .mine = .lost, .gather = fakeGather(-1), .why = "failed on one of the Macs" },
+        .{ .mine = .shared, .gather = fakeGather(0), .to = .shared },
+        .{ .mine = .no_kernels, .gather = fakeGather(0), .to = .no_kernels },
+        .{ .mine = .no_room, .gather = fakeGather(0), .to = .no_room },
+        // The other one is the lesser, then this one.
+        .{ .mine = .shared, .gather = fakeGather(-1), .to = .no_kernels, .rank = 1 },
+        .{ .mine = .no_kernels, .gather = fakeGather(1), .to = .no_kernels, .rank = 0 },
+        .{ .mine = .shared, .gather = fakeGather(-3), .to = .no_room, .rank = 1 },
+        .{ .mine = .no_room, .gather = fakeGather(3), .to = .no_room, .rank = 0 },
+        .{ .mine = .no_kernels, .gather = fakeGather(-1), .to = .unserved, .rank = 1 },
+        .{ .mine = .unserved, .gather = fakeGather(2), .to = .unserved, .rank = 0 },
+        // Neither has a copy, for reasons of their own: nothing changes on either.
+        .{ .mine = .no_room, .gather = fakeGather(1), .to = .no_room },
+        .{ .mine = .shared, .gather = fakeGather(-4) },
+        .{ .mine = .lost, .gather = fakeGather(4) },
         // A control message of the host in place of the other rank's words.
-        .{ .mine = .shared, .gather = fakeGatherAt(check_words - 1, 1), .why = "failed on one of the Macs" },
+        .{ .mine = .shared, .gather = fakeGatherAt(check_words - 1, 1) },
     }) |x| {
         dist.all_gather = x.gather;
         var out: Verdict = .ok;
-        try testing.expectEqual(x.shares, try agreeOnFloors(x.mine, &out));
-        try testing.expectEqual(x.why.len == 0, out.isOk());
-        try testing.expect(std.mem.indexOf(u8, out.why.slice(), x.why) != null);
+        const got = try agreeOnFloors(x.mine, &out);
+        try testing.expectEqual(x.to, got.to);
+        try testing.expectEqual(x.rank, got.rank);
+        try testing.expectEqual(x.to != .lost, out.isOk());
+        if (x.to == .lost) try testing.expect(std.mem.indexOf(u8, out.why.slice(), "failed on one of the Macs") != null);
     }
     dist.all_gather = fakeGather(9);
     var out: Verdict = .ok;
-    try testing.expectError(error.Dsv41TpLoadCheck, agreeOnFloors(.own, &out));
+    try testing.expectError(error.Dsv41TpLoadCheck, agreeOnFloors(.shared, &out));
+}
+
+test "dsv41_tp lone row, head: a pair where one rank has no copy of the head, or cannot share it, serves with what both can" {
+    if (comptime inside.known) try ahead_test.unlikeHeads(Driven, fixture.v41ReleaseHeadFiles);
 }
 
 /// A gather whose other rank sends this one's row with the kernel words at `ctx`.
@@ -1363,7 +1413,9 @@ const Driven = struct {
     pub const drafter = plugin_file.native_drafter;
     pub const early = early_work;
     pub const load = loadModel;
+    pub const Floors = plugin_file.Floors;
     pub const share = shareFloors;
+    pub const shareAs = plugin_file.shareAs;
     pub const start = plugin_file.Model.start;
     pub const unload = plugin_file.unload;
     pub const dist = &plugin_file.dist;

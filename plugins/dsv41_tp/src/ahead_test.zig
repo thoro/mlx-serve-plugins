@@ -506,6 +506,40 @@ pub fn floors(comptime P: type, comptime pack: anytype, most: usize) !void {
     }
 }
 
+/// A pair where one rank, either of them, has no copy of its half of the head, or cannot share its floor: behind the load both do what the lesser can,
+/// their link calls are alike, without the gathers of the floors, and the tokens and states are those of the pair that shares.
+pub fn unlikeHeads(comptime P: type, comptime pack: anytype) !void {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    var pair: pair_test.Pair(P) = undefined;
+    try pair.open(pack, true);
+    defer pair.close();
+    try pair.share();
+    var prompt: [33]u32 = undefined;
+    promptOf(&prompt);
+    const plan: Steps(P) = .{ .prompt = &prompt, .layers = .{ 1, 1 }, .drafts = false, .events = few };
+    var want = plan;
+    try pair.settle(&want);
+    const gathers = std.mem.countScalar(u8, Group.calls[0].items, 'G');
+    for ([_]P.Floors{ .no_kernels, .no_room, .unserved }) |word| for (0..2) |rank| {
+        errdefer std.debug.print("heads unlike: rank {d} says {t}\n", .{ rank, word });
+        for (pair.ranks) |m| try pair_test.Pair(P).copyHead(m);
+        const owned = [2]usize{ pair.ranks[0].mdl.owned.items.len, pair.ranks[1].mdl.owned.items.len };
+        if (word != .no_kernels) dsv41.dropUpper(pair.ranks[rank].mdl);
+        try pair.shareUnlike(rank, word);
+        for (pair.ranks, owned) |m, n| {
+            try testing.expect(!m.mdl.head_part.shares);
+            try testing.expectEqual(word == .no_kernels, m.mdl.head_part.upper != null);
+            // The copy's two arrays are gone, not only out of use.
+            try testing.expectEqual(if (word == .no_kernels) n else n - 2, m.mdl.owned.items.len);
+        }
+        var got = plan;
+        try pair.settle(&got);
+        for (0..2) |r| try got.same(&want, r);
+        try testing.expectEqualStrings(Group.calls[0].items, Group.calls[1].items);
+        try testing.expectEqual(gathers - want.plain(0), std.mem.countScalar(u8, Group.calls[0].items, 'G'));
+    };
+}
+
 /// Layer 0's stream and mix for a token that the GPU picked, out of the embedding in its copies: the words of the first of two rows, which
 /// take the small launches.
 pub fn entry(m: *dsv41.Dsv41Model) !void {
