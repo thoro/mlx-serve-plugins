@@ -7,7 +7,7 @@
   "models": [
     "NemoChonk Nano and Flash as published (params.json with raw MXFP4 experts and BF16 dense weights), with an empty mlx-serve-nemochonk_tp.json in the pack folder on every Mac"
   ],
-  "requires_mlx_serve": "the server release mac-20261229 of thoro/mlx-serve, commit 0353b63d7 (MLX_SERVE_REF); no other server is tested",
+  "requires_mlx_serve": "the server release mac-20261229 of thoro/mlx-serve, commit e85f8b774 (MLX_SERVE_REF); no other server is tested",
   "fixture": "kit",
   "test_step": "test",
   "license": "MIT"
