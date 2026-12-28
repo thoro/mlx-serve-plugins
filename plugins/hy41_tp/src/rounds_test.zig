@@ -98,9 +98,14 @@ const Run = struct {
 
     /// The token user `u` says behind `ids`.
     fn say(r: *Run, u: usize, ids: []const u32) !u32 {
-        const c = &r.caches[u];
         var g = r.b.g.scope();
         defer g.deinit();
+        return @intCast((try r.best(&g, try r.row(&g, u, ids)))[0]);
+    }
+
+    /// The last logits of a forward of `ids` as the server's serial path runs it, good as long as `g`.
+    fn row(r: *Run, g: *ops.Graph, u: usize, ids: []const u32) !A {
+        const c = &r.caches[u];
         var out: abi.ForwardOut = .{};
         if (!Host.served.forward(r.m, &.{
             .mode = if (ids.len == 1) .decode else .prefill,
@@ -111,7 +116,7 @@ const Run = struct {
             .caches = .of(&.{c.slot.handle()}),
             .cache_ops = Host.real,
         }, &out).isOk()) return error.ForwardFailed;
-        return @intCast((try r.best(&g, try g.adopt(.{ .ctx = out.logits.ctx })))[0]);
+        return g.adopt(.{ .ctx = out.logits.ctx });
     }
 
     /// The likeliest token the host allows of each row, good as long as `g`.
@@ -617,15 +622,23 @@ fn behind(r: *Run, u: usize, id: u32, steps_it: bool) !u32 {
 
 /// `behind` a step of the plugin's, and user `u` goes on from there.
 fn next(r: *Run, u: usize, id: u32) !u32 {
-    const said = try stepped(r, u, id);
+    return nextOf(r, u, id, null);
+}
+
+fn nextOf(r: *Run, u: usize, id: u32, dice: ?*Dice) !u32 {
+    const said = try steppedOf(r, u, id, dice);
     r.at[u] += 1;
     try r.caches[u].kv.truncate(r.at[u], r.b.g.s);
     return said;
 }
 
 fn stepped(r: *Run, u: usize, id: u32) !u32 {
+    return steppedOf(r, u, id, null);
+}
+
+fn steppedOf(r: *Run, u: usize, id: u32, dice: ?*Dice) !u32 {
     var out: abi.ForwardOut = .{};
-    const v = hooks.step(r.m, &.{
+    var f: abi.Forward = .{
         .mode = .decode,
         .rows = 1,
         .tokens = .of(&.{id}),
@@ -635,10 +648,101 @@ fn stepped(r: *Run, u: usize, id: u32) !u32 {
         .cache_ops = Host.real,
         .suppress_mask = .{ .ctx = r.mask.ctx },
         .settles_round = true,
-    }, &out);
-    try testing.expect(v.isOk());
+    };
+    if (comptime start.samples) if (dice) |d| {
+        f.sampler = &.{ .ctx = d, .pick = &Dice.pick };
+        try testing.expect(hooks.step(r.m, &f, &out).isOk());
+        return out.round.next_token;
+    };
+    try testing.expect(hooks.step(r.m, &f, &out).isOk());
     return out.round.next_token;
 }
+
+/// A sampler like the server's: its mask, a temperature, a key of its own for each draw. As the server's on rank 1 it only names the least
+/// likely token.
+const Dice = struct {
+    mask: A,
+    s: mlx.mlx_stream,
+    rank: u32,
+    draws: u64 = 0,
+
+    /// The draw from `logits`, by whoever asks.
+    fn throw(d: *Dice, g: *ops.Graph, logits: A) !A {
+        const row = try g.where(d.mask, try g.scalar(-std.math.inf(f32), .float32), try g.reshape(logits, &.{ 1, -1 }));
+        var key = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_random_key(&key, 7 + d.draws));
+        d.draws += 1;
+        var id = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_random_categorical(&id, try g.mulScalar(row, 1.0 / 0.7), -1, try g.adopt(key), d.s));
+        return g.adopt(id);
+    }
+
+    /// The serial path's token: `throw`, waited for.
+    fn read(d: *Dice, g: *ops.Graph, logits: A) !u32 {
+        const x = try g.astype(try d.throw(g, logits), .int32);
+        try ops.eval(x);
+        return @intCast((mlx.mlx_array_data_int32(x) orelse return error.NoData)[0]);
+    }
+
+    fn pick(ctx: *anyopaque, logits: abi.Array, id: *abi.Array) callconv(.c) abi.Verdict {
+        const d: *Dice = @ptrCast(@alignCast(ctx));
+        const x: A = .{ .ctx = logits.ctx };
+        if (mlx.arrayIsAvailable(x)) return .refuse(.failed, "the step waited for its logits");
+        var g: ops.Graph = .init(gpa, d.s);
+        defer g.deinit();
+        const got = (if (d.rank == 0) d.throw(&g, x) else g.argmax(g.mulScalar(x, -1) catch return .refuse(.failed, "rank 1"), -1, false)) catch |e| return .named(.failed, @errorName(e));
+        id.* = .{ .ctx = g.escape(got).ctx };
+        return .ok;
+    }
+};
+
+/// What a job of `Drawn` runs, and what each rank saw.
+const Drawn = struct {
+    const n = 40;
+    var sampled: bool = true;
+    /// Rank 1 is not set to begin plain steps.
+    var parted: bool = false;
+    var tallies: [2]start.Tally = undefined;
+
+    /// One request token by token as the server's serial path runs it, then again by the plugin's steps: the same words and caches.
+    fn job(b: *Bench) !void {
+        var r: Run = undefined;
+        try open(&r, b, 2, 40);
+        defer r.end();
+        const rank = r.m.base.tp.rank;
+        var want: [n]u32 = undefined;
+        var caches: u64 = undefined;
+        for (0..2) |k| {
+            if (k == 1) {
+                r.leave(0);
+                try r.enter(0);
+                try r.prompt(0);
+            }
+            // The serial path draws on rank 0 alone too, but here nobody sends rank 1 the token.
+            var dice: Dice = .{ .mask = r.mask, .s = b.g.s, .rank = if (k == 0) 0 else rank };
+            var id = r.texts[0].ids[prompts[0]];
+            for (&want) |*w| {
+                if (parted) start.set(rank == 0);
+                if (k == 1) {
+                    id = try nextOf(&r, 0, id, if (sampled) &dice else null);
+                    try testing.expectEqual(w.*, id);
+                    continue;
+                }
+                var g = r.b.g.scope();
+                defer g.deinit();
+                const row = try r.row(&g, 0, &.{id});
+                id = if (sampled) try dice.read(&g, row) else @intCast((try r.best(&g, row))[0]);
+                r.at[0] += 1;
+                w.* = id;
+            }
+            if (k == 0) caches = try Left.hash(&r) else try testing.expectEqual(caches, try Left.hash(&r));
+        }
+        tallies[rank] = counts(&r, 0);
+        var unlikes: usize = 0;
+        for (want[1..], want[0 .. n - 1]) |x, y| unlikes += @intFromBool(x != y);
+        if (sampled) try testing.expect(unlikes > n / 2);
+    }
+};
 
 /// Plain steps that the plugin runs itself, and all that can come in place of the one it has begun. Each token is checked by `play`.
 fn steps(b: *Bench) !void {
@@ -992,6 +1096,11 @@ test "hy41_tp ahead: the windows' rings drop rows inside begun layers, and the w
 /// Plain steps behind `past` tokens at the release's widths, on the GPU: the words, then the caches. Step `wrong` reads another token than the one
 /// picked. `crossed`: of the steps' sums.
 fn wideSteps(b: *Bench, past: usize, said: []u32, wrong: ?usize, crossed: ?*Crossed) !u64 {
+    return wideStepsOf(b, past, said, wrong, crossed, .greedy);
+}
+
+/// `how`: the plugin's greedy steps, its steps with the host's sampler, or forwards with that sampler behind each.
+fn wideStepsOf(b: *Bench, past: usize, said: []u32, wrong: ?usize, crossed: ?*Crossed, how: enum { greedy, sampled, serial }) !u64 {
     const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
     var first = try reference.newCache();
     defer first.deinit();
@@ -1009,8 +1118,14 @@ fn wideSteps(b: *Bench, past: usize, said: []u32, wrong: ?usize, crossed: ?*Cros
     for (0..past / ids.len) |_| id = try r.say(0, &ids);
     r.at[0] = c.kv.step;
     const before: Crossed = .now();
+    var dice: Dice = .{ .mask = r.mask, .s = b.g.s, .rank = 0 };
     for (said, 0..) |*o, i| {
-        id = try next(&r, 0, if (wrong == i) (id + 1) % banned else id);
+        const from = if (wrong == i) (id + 1) % banned else id;
+        if (how == .serial) {
+            var g = b.g.scope();
+            defer g.deinit();
+            id = try dice.read(&g, try r.row(&g, 0, &.{from}));
+        } else id = try nextOf(&r, 0, from, if (how == .sampled) &dice else null);
         o.* = id;
     }
     if (crossed) |n| n.* = Crossed.now().since(before);
@@ -1037,6 +1152,89 @@ test "hy41_tp gpu one row: at the release's widths the kernels say the same word
         }
         try testing.expectEqualSlices(u32, &said[0], &said[1]);
         try testing.expectEqual(caches, got);
+    }
+}
+
+test "hy41_tp sampled gpu one row: at the release's widths a sampled request's own steps say what forwards and the sampler say" {
+    if (!start.samples) return error.SkipZigTest;
+    try @import("fast/testkit.zig").needNax();
+    defer unsetLayers();
+    var said: [2][40]u32 = undefined;
+    var caches: u64 = undefined;
+    for ([_]?u32{ null, 0, 2, 4 }) |n| {
+        errdefer std.debug.print("{?d} layers\n", .{n});
+        setLayers(n);
+        var b: Bench = undefined;
+        try b.openOn(mlx.gpuStream(), .{ .bits = 4, .released = true, .wide = true, .drafts = true }, null, null);
+        defer b.close();
+        const got = try wideStepsOf(&b, 3584, &said[1], null, null, if (n == null) .serial else .sampled);
+        if (n == null) {
+            said[0] = said[1];
+            caches = got;
+            continue;
+        }
+        try testing.expectEqualSlices(u32, &said[0], &said[1]);
+        try testing.expectEqual(caches, got);
+    }
+}
+
+test "hy41_tp sampled: two ranks go on from rank 0's draw and say what the serial path says, for one gather more a step" {
+    if (!start.samples) return error.SkipZigTest;
+    defer unsetLayers();
+    defer Drawn.sampled = true;
+    for ([_]u32{ 0, 1, 4 }) |n| {
+        setLayers(n);
+        var gathers: [2]usize = undefined;
+        for ([_]bool{ false, true }, &gathers) |sampled, *k| {
+            errdefer std.debug.print("{d} layers, sampled {}\n", .{ n, sampled });
+            Drawn.sampled = sampled;
+            var p: Pair = .{ .job = &Drawn.job };
+            try p.open(.{ .drafts = true }, null);
+            defer p.close();
+            try p.both();
+            k.* = p.gathers;
+            const early: u32 = if (n > 0) Drawn.n else 0;
+            for (Drawn.tallies) |t| try testing.expectEqualDeep(start.Tally{ .steps = Drawn.n, .begun = early, .taken = early -| 1 }, t);
+        }
+        try testing.expectEqual(gathers[0] + Drawn.n, gathers[1]);
+    }
+}
+
+test "hy41_tp sampled: ranks set unlike run the steps without beginning any, and one machine alone begins them" {
+    if (!start.samples) return error.SkipZigTest;
+    defer unsetLayers();
+    defer Drawn.parted = false;
+    setLayers(2);
+    Drawn.parted = true;
+    var p: Pair = .{ .job = &Drawn.job };
+    try p.open(.{ .drafts = true }, null);
+    defer p.close();
+    try p.both();
+    for (Drawn.tallies) |t| try testing.expectEqualDeep(start.Tally{ .steps = Drawn.n }, t);
+    Drawn.parted = false;
+    setLayers(2);
+    var b: Bench = undefined;
+    try b.open(.{ .drafts = true }, null, null);
+    defer b.close();
+    try Drawn.job(&b);
+    try testing.expectEqual(Drawn.n - 1, Drawn.tallies[0].taken);
+}
+
+test "hy41_tp sampled: the server gets sampled steps served where the load was set so, beside the early start" {
+    if (!start.samples) return error.SkipZigTest;
+    defer unsetLayers();
+    defer start.setSampled(null);
+    for ([_]bool{ false, true }) |set| {
+        start.setSampled(set);
+        var b: Bench = undefined;
+        try b.open(.{ .drafts = true }, null, null);
+        defer b.close();
+        // Only what the load saw counts.
+        start.setSampled(!set);
+        for ([_]bool{ false, true }) |early| {
+            start.set(early);
+            try testing.expectEqual(set and early, hooks.plain_sampled.?(b.t.model));
+        }
     }
 }
 

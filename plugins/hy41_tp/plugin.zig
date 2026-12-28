@@ -133,6 +133,7 @@ pub const Model = struct {
             .model = m,
             .forward = &forward,
             .side = .{ .layers = d.facts.targets, .picks = picks },
+            .sampled = start.sampled(),
         };
         for (w.layers) |*l| switch (l.mlp) {
             .experts => |*e| if (e.gate_up.bits != 0 and !fast.experts.anyRows(e.gate_up.bits, w.cfg.swiglu_limit)) {

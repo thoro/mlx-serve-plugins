@@ -192,6 +192,9 @@ pub const Rounds = struct {
     /// Whether both ranks begin them, once they have asked each other.
     alike: ?bool = null,
     unasked: start.Unasked = .{},
+    /// Whether the host may send a sampled request's plain steps here (`start.sampled`, as it was at the load). Rank 0's alone counts: the
+    /// other rank runs what it is sent.
+    sampled: bool = false,
 
     pub fn deinit(r: *Rounds) void {
         r.drop();
@@ -250,8 +253,9 @@ pub const Rounds = struct {
         return both;
     }
 
-    /// One request's step without drafts. It picks as a round does, and begins the next step before the host has read the pick.
-    fn plainStep(r: *Rounds, f: *const abi.Forward, out: *abi.ForwardOut) !void {
+    /// One request's step without drafts. It picks as a round does, or by the host's sampler, and begins up to `most` layers of the next step before
+    /// the host has read the pick.
+    fn plainStep(r: *Rounds, f: *const abi.Forward, out: *abi.ForwardOut, most: u32) !void {
         var g: Graph = .init(r.a, r.s);
         defer g.deinit();
         var l: Lane = .{ .slot = f.slots.slice()[0], .at = f.positions.slice()[0] };
@@ -274,10 +278,10 @@ pub const Rounds = struct {
             tally.taken += @intFromBool(fits);
             break :hidden x;
         };
-        const picks = try r.picked(&g, f, hidden);
+        const picks = if (samplerOf(f) != null) try r.drawn(&g, f, hidden) else try r.picked(&g, f, hidden);
         try ops.asyncMany(&.{picks});
         // One layer at least is left for the step itself.
-        const n = @min(start.layers, r.t.cfg.num_hidden_layers - 1);
+        const n = @min(most, r.t.cfg.num_hidden_layers - 1);
         if (n > 0) {
             if (r.beginPlain(f, .{ .slot = l.slot, .at = l.at + 1, .before = l.ids[0], .past = past, .layers = n }, picks)) {
                 tally.begun += 1;
@@ -529,6 +533,26 @@ pub const Rounds = struct {
         return (try drafter.best(g, r.t.tp, logits, null)).ids;
     }
 
+    /// The draw of the host's sampler from the row behind `hidden`, i32 `[1]`: rank 0's on both ranks, for two GPUs need not sample one row alike.
+    /// It needs every logit, so the head runs whole, without the bounds of `fast.head4`.
+    fn drawn(r: *const Rounds, g: *Graph, f: *const abi.Forward, hidden: A) !A {
+        if (comptime !start.samples) return error.NoSampler;
+        const sampler = f.samplerOf().?;
+        const row = try weights.gathered(g, r.t.tp, try r.t.head.logits(g, hidden), 1);
+        var out: abi.Array = .{};
+        const v = sampler.pick(sampler.ctx, .{ .ctx = row.ctx }, &out);
+        if (!v.isOk()) {
+            kit.log.err("[hy41_tp] the server's sampler refused a row: {s}\n", .{v.why.slice()});
+            return error.NoDraw;
+        }
+        const own = try g.astype(try g.reshape(try g.adopt(.{ .ctx = out.ctx }), &.{1}), .int32);
+        return if (r.t.tp.active()) g.sliceAxis(try weights.exchanged(g, r.t.tp, own), 0, 0, 1) else own;
+    }
+
+    fn samplerOf(f: *const abi.Forward) if (start.samples) ?*const abi.Sampler else ?*const anyopaque {
+        return if (comptime start.samples) f.samplerOf() else null;
+    }
+
     /// Has Metal compile what picks a greedy row's token on two ranks (`picked`), on a row of zeros and without the link. How many texts it made.
     pub fn makePick(r: *const Rounds, g: *Graph) !usize {
         if (!r.t.tp.active()) return 0;
@@ -544,7 +568,11 @@ pub const Rounds = struct {
 
     /// Whole rounds of greedy requests. The ranks exchange their best tokens, not their logits.
     fn step(r: *Rounds, fs: []const abi.Forward, outs: []abi.ForwardOut) !void {
-        if (fs.len == 1 and fs[0].accept_cap == 0 and fs[0].draft_ids.len == 0 and try r.agreed()) return r.plainStep(&fs[0], &outs[0]);
+        if (fs.len == 1 and fs[0].accept_cap == 0 and fs[0].draft_ids.len == 0) {
+            const begins = try r.agreed();
+            // A sampled step has no other way: on ranks set unlike it begins nothing.
+            if (begins or samplerOf(&fs[0]) != null) return r.plainStep(&fs[0], &outs[0], if (begins) start.layers else 0);
+        }
         var g: Graph = .init(r.a, r.s);
         defer g.deinit();
         var all: [max_users]Lane = undefined;
@@ -714,6 +742,7 @@ pub fn Hooks(comptime of: fn (*anyopaque) ?*Rounds) type {
             };
             // A server without the field runs its plain steps through `forward`.
             if (start.hooked) t.plain_rounds = &plainRounds;
+            if (start.samples) t.plain_sampled = &plainSampled;
             break :blk t;
         };
 
@@ -721,6 +750,10 @@ pub fn Hooks(comptime of: fn (*anyopaque) ?*Rounds) type {
             const r = of(m) orelse return false;
             r.unasked.asked = true;
             return start.on();
+        }
+
+        fn plainSampled(m: *anyopaque) callconv(.c) bool {
+            return (of(m) orelse return false).sampled and start.on();
         }
 
         const none: Verdict = .refuse(.unsupported, "hy41_tp: this load has no drafter");

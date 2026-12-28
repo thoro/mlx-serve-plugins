@@ -5,6 +5,7 @@
 //! sums, `H`: the pick (gather).
 //!   off:                   E S0 S1 .. H | wait | E S0 S1 .. H
 //!   with N layers begun:   SN .. H E' S0' .. S(N-1)' | wait | SN .. H E' S0' .. S(N-1)'     (': of the next step)
+//!   the same, sampled:     SN .. R I E' S0' .. S(N-1)' | wait | the same     (R: the whole row, I: rank 0's token)
 //! What is begun is asked for by what both ranks hold alike and always runs to its end, so a stop, a cancellation or a second request
 //! leaves no call half met.
 //! The numbers stay too: the same arrays are computed by the same launches.
@@ -20,6 +21,9 @@ const A = mlx.mlx_array;
 /// Whether the server this library is built for asks the drafter for plain steps (`plain_rounds`). Without that they come as forwards, which
 /// begin nothing: it is then off whatever is set, and the ranks do not ask each other about it.
 pub const hooked = @hasField(kit.abi.plugin.NativeDrafter, "plain_rounds");
+
+/// Whether that server also hands its sampler to a step (`Forward.sampler`).
+pub const samples = hooked and @hasField(kit.abi.plugin.NativeDrafter, "plain_sampled");
 
 var setting: ?bool = null;
 
@@ -73,6 +77,22 @@ const Forward = kit.abi.plugin.Forward;
 /// Whether `f` is a prompt's, as far as the server says it: the call of an older one ends before the field.
 fn ofPrompt(f: *const Forward) bool {
     return f.size >= @offsetOf(Forward, "prefill") + @sizeOf(bool) and f.prefill;
+}
+
+var draws: ?bool = null;
+
+/// Whether sampled requests' plain steps begin early too, where the greedy ones do: unless `HY41TP_SAMPLED=0`. Asked at the load.
+pub fn sampled() bool {
+    return draws orelse parseSampled(if (std.c.getenv("HY41TP_SAMPLED")) |v| std.mem.span(v) else null, samples);
+}
+
+fn parseSampled(text: ?[]const u8, with_sampler: bool) bool {
+    return with_sampler and if (text) |t| std.mem.eql(u8, t, "1") else true;
+}
+
+/// For tests; null reads the variable again.
+pub fn setSampled(to: ?bool) void {
+    draws = to;
 }
 
 /// The most layers of a plain step that begin ahead of it.
@@ -187,6 +207,12 @@ test "hy41_tp start: the load tells off from a value it does not know, and says 
     for ([_]?[]const u8{ null, "4" }) |x| try t.expectEqual(null, note(x));
     try t.expect(std.mem.indexOf(u8, note("0").?, "unknown") == null);
     for ([_][]const u8{ "", "1", "2", "8", "on", "00" }) |x| try t.expect(std.mem.indexOf(u8, note(x).?, "unknown") != null);
+}
+
+test "hy41_tp sampled: on unless set to anything but 1, and never on a server that hands no sampler" {
+    for ([_]?[]const u8{ null, "1" }) |x| try std.testing.expect(parseSampled(x, true));
+    for ([_][]const u8{ "0", "", "2", "on" }) |x| try std.testing.expect(!parseSampled(x, true));
+    for ([_]?[]const u8{ null, "0", "1" }) |x| try std.testing.expect(!parseSampled(x, false));
 }
 
 test "hy41_tp start: on a server without the hook no plain step begins early, whatever is set" {

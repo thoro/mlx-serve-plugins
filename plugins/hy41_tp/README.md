@@ -433,6 +433,10 @@ asked for `plain_rounds` until then. A newer server does not ask for requests wi
 It works only if both Macs have it on, otherwise neither does it. With it each request ends with a `[start]` line in both logs at the level `debug`: the
 plain steps, and how many of them were begun early, taken and thrown away. Another request's prompt between two plain steps throws the begun layers away.
 
+A request with a temperature takes the same steps where the server knows `NativeDrafter.plain_sampled`: the server's sampler picks from the whole row, and
+the replies for a seed stay the same. The Macs exchange the row and the token, where a greedy step exchanges 8 bytes or 16. `HY41TP_SAMPLED=0` switches that off;
+it is read when the model loads, on the Mac that takes the requests.
+
 ## Files
 
 | File | Holds |
