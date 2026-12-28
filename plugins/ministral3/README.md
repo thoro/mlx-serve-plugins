@@ -10,7 +10,7 @@ position `p` is multiplied by `1 + beta * ln(1 + floor(p / window))` (`llama_4_s
 
 ## 0.1.4
 
-The same code as 0.1.3, built for the server [`mac-20261228`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261228). Use it only with that server.
+The same code as 0.1.3, built for the server [`mac-20261229`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261229). Use it only with that server.
 
 ## 0.1.3
 

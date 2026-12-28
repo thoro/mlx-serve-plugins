@@ -105,7 +105,7 @@ Prompts of 256K and 512K tokens were last measured for [`pair-20261227`](https:/
 
 ## 0.4.1
 
-The same code as 0.4.0, built for the server [`mac-20261228`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261228). Use it only with that server. The tables above were measured with 0.4.0.
+The same code as 0.4.0, built for the server [`mac-20261229`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261229). Use it only with that server. The tables above were measured with 0.4.0.
 
 - The number of drafts a round checks follows what earlier rounds kept. Those counts are now filed by the result of the round before; until now they were filed by the round's own result. The rule comes from the server's plugin kit.
 
