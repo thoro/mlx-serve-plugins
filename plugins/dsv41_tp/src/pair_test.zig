@@ -1184,6 +1184,7 @@ pub fn cpuGroups(comptime P: type) !void {
     try groupEdges(P, &models[0], mask);
     try aheadRounds(P, &pair, mask);
     try startRounds(P, &pair, mask);
+    try drawnSteps(P, &pair);
     try sampledGroups(P, &pair, mask);
     try checkPrefixes(P, &pair);
     try checkPictures(P, &pair);
@@ -1509,6 +1510,119 @@ fn startRounds(comptime P: type, pair: *Pair(P), mask: A) !void {
     try testing.expectEqualDeep(want.rounds, got.rounds);
     // Four of this request's calls are plain. No layer here to begin.
     for (got.tally) |t| try testing.expectEqualDeep(P.early.Tally.Count{ .ran = 4 }, t.step);
+}
+
+/// A sampler like the server's: its mask, a temperature, a key of its own for each draw. As the server's on rank 1 it only
+/// names the least likely token.
+pub const Dice = struct {
+    mask: A = .{ .ctx = null },
+    temperature: f32 = 0.7,
+    s: mlx.mlx_stream,
+    rank: usize,
+    draws: u64 = 0,
+    /// The draw of the step that runs, as the server's sampler keeps it where a step runs again; null: every call draws anew.
+    at: ?u64 = null,
+
+    /// The draw from `logits`, by whoever asks.
+    pub fn throw(d: *Dice, logits: A) !A {
+        var sc = dsv41.Scope.init(testing.allocator, d.s);
+        defer sc.deinit();
+        const row = try sc.reshape(logits, &.{ 1, -1 });
+        const kept = if (d.mask.ctx == null) row else try sc.where(d.mask, try sc.f(-std.math.inf(f32)), row);
+        var key = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_random_key(&key, 7 + d.draws));
+        d.draws += 1;
+        var id = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_random_categorical(&id, try sc.mul(kept, try sc.f(1 / d.temperature)), -1, try sc.keep(key), d.s));
+        return id;
+    }
+
+    /// The serial path's token: `throw`, waited for.
+    pub fn read(d: *Dice, logits: A) !u32 {
+        const id = try d.throw(logits);
+        defer _ = mlx.mlx_array_free(id);
+        try mlx.check(mlx.mlx_array_eval(id));
+        return (mlx.mlx_array_data_uint32(id) orelse return error.NoData)[0];
+    }
+
+    fn least(d: *Dice, logits: A) !A {
+        var sc = dsv41.Scope.init(testing.allocator, d.s);
+        defer sc.deinit();
+        var id = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_argmax_axis(&id, try sc.mul(logits, try sc.f(-1)), -1, false, d.s));
+        return id;
+    }
+
+    pub fn pick(ctx: *anyopaque, logits: abi.Array, id: *abi.Array) callconv(.c) abi.Verdict {
+        const d: *Dice = @ptrCast(@alignCast(ctx));
+        const x: A = .{ .ctx = logits.ctx };
+        if (mlx.arrayIsAvailable(x)) return .refuse(.failed, "the step waited for its logits");
+        if (d.at) |n| d.draws = n;
+        const got = (if (d.rank == 0) d.throw(x) else d.least(x)) catch |e| return .named(.failed, @errorName(e));
+        id.* = .{ .ctx = got.ctx };
+        return .ok;
+    }
+};
+
+/// A sampled request's plain steps: both ranks go on from rank 0's draw and say what forwards and the same draws say. A step
+/// gathers the row and the token. With the setting off the call is refused, never answered greedily.
+fn drawnSteps(comptime P: type, pair: *Pair(P)) !void {
+    if (comptime !P.early.samples) return;
+    const Program = struct {
+        const n = 24;
+        mask: A,
+        serial: bool,
+        ids: [2][n]u32 = undefined,
+
+        fn run(p: *@This(), rank: usize, m: *P.Model) !void {
+            P.early.set(true);
+            defer P.early.set(false);
+            const st = try P.start(m, 400);
+            st.n = 1;
+            try st.hist.append(st.gpa, 7);
+            // The row is one token's; warm enough that the others come too.
+            var dice: Dice = .{ .mask = p.mask, .temperature = 4, .s = m.s, .rank = if (p.serial) 0 else rank };
+            const sampler: abi.Sampler = .{ .ctx = &dice, .pick = &Dice.pick };
+            var id: u32 = 2;
+            for (&p.ids[rank], 1..) |*o, at| {
+                if (p.serial) {
+                    const row = try dsv41.extendLast(m.mdl, std.heap.c_allocator, st, &.{id}, .{});
+                    defer _ = mlx.mlx_array_free(row);
+                    id = try dice.read(row);
+                } else {
+                    const pos: u32 = @intCast(at);
+                    const f: abi.Forward = .{ .mode = .decode, .rows = 1, .tokens = .of(&.{id}), .slots = .of(&.{400}), .positions = .of(&.{pos}), .accept_cap = 0, .suppress_mask = .{ .ctx = p.mask.ctx }, .sampler = &sampler };
+                    var out: abi.ForwardOut = .{};
+                    P.early.set(false);
+                    try testing.expect(!P.drafter.step(m, &f, &out).isOk());
+                    P.early.set(true);
+                    try testing.expect(P.drafter.step(m, &f, &out).isOk());
+                    try testing.expectEqual(pos + 1, out.round.position);
+                    id = out.round.next_token;
+                }
+                o.* = id;
+            }
+            if (p.serial) return;
+            try testing.expectEqual(n, dice.draws + if (rank == 0) @as(u64, 0) else n);
+            const parts = Group.parts[rank].items;
+            try testing.expectEqual(2 * n, parts.len);
+            for (0..n) |k| {
+                try testing.expectEqualSlices(c_int, &.{ 1, 4 }, mlx.getShape(parts[2 * k]));
+                try testing.expectEqualSlices(c_int, &.{1}, mlx.getShape(parts[2 * k + 1]));
+            }
+        }
+    };
+    const blocked = [_]bool{ false, false, false, false, false, true, false, false };
+    const own = mlx.mlx_array_new_data(&blocked, &.{8}, 1, .bool_);
+    defer _ = mlx.mlx_array_free(own);
+    var want: Program = .{ .mask = own, .serial = true };
+    try pair.settle(&want);
+    var got: Program = .{ .mask = own, .serial = false };
+    try pair.settle(&got);
+    try testing.expectEqualDeep(want.ids, got.ids);
+    var seen: [8]bool = @splat(false);
+    for (want.ids[0]) |id| seen[id] = true;
+    try testing.expect(!seen[5] and std.mem.countScalar(bool, &seen, true) > 3);
 }
 
 fn freeLogits(outs: []const abi.ForwardOut) void {

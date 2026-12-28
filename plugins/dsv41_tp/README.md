@@ -391,6 +391,10 @@ requests with penalties, a grammar or log-probabilities: if only such came, the 
 With it on, each request ends with a `[start]` line in both logs, at level `debug`: the plain steps that waited once, how many next steps they
 began, took and threw away, the layers they began, and the steps that ran again for want of a late row.
 
+A request with a temperature takes the same steps where the server knows `NativeDrafter.plain_sampled`: the server's sampler picks from the whole
+row, and the replies for a seed stay the same. The Macs exchange the row and the token. `DSV41TP_SAMPLED=0` switches that off; it is read when the
+model loads, on the Mac that takes the requests.
+
 ## Changes from 0.5.1 to 0.6.0
 
 Against 0.5.1 without any setting, each of these can change the tokens of a reply:
@@ -399,7 +403,7 @@ Against 0.5.1 without any setting, each of these can change the tokens of a repl
 - A longer prompt continues from a shorter saved one. 0.5.1 read it cold.
 - What `DSV41TP_SPEED=all` turned on is always on, so rounds of many requests round as they did under it.
 
-`DSV41TP_EXPERT_VOTE` and `DSV41TP_START` are the only variables left. The others have no effect.
+`DSV41TP_EXPERT_VOTE`, `DSV41TP_START` and `DSV41TP_SAMPLED` are the only variables left. The others have no effect.
 
 ## How it is split
 

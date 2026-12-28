@@ -142,6 +142,10 @@ fn Steps(comptime P: type) type {
         /// Behind them a round whose drafts are refused, and a step that takes no begun layers.
         refused: bool = false,
         events: Events,
+        /// Greedy steps, steps with the host's sampler, or forwards with that sampler behind each. The last two draw alike.
+        how: enum { greedy, sampled, serial } = .greedy,
+        /// A step that runs again draws anew: the fault that a seed must not show.
+        redraws: bool = false,
         /// From this step on the drive no longer hands the second table's rows over. The step's error is `run`'s.
         broken: usize = none,
         ids: [2][most_steps]u32 = @splat(@splat(0)),
@@ -162,6 +166,7 @@ fn Steps(comptime P: type) type {
             const n: u32 = @intCast(o.prompt.len);
             for (slots) |slot| _ = mlx.mlx_array_free(try P.forward(m, slot, o.prompt, 0, .last_row, null));
             var id: u32 = 5;
+            var dice: pair_test.Dice = .{ .temperature = 1.5, .s = m.s, .rank = if (o.how == .serial) 0 else r };
             for (0..o.events.count) |t| {
                 if (t == o.events.wrong) id = (id + 9) % 96;
                 // Another request's step, then a wide one of two others.
@@ -177,7 +182,21 @@ fn Steps(comptime P: type) type {
                     table.w_off = 1 << 40;
                     engram_decode.forget();
                 }
-                const f: abi.Forward = .{ .mode = .decode, .rows = 1, .tokens = .of(&.{id}), .slots = .of(&.{1}), .positions = .of(&.{pos}), .accept_cap = 0, .stop_ids = if (t == o.events.stop) .of(&stops) else .{} };
+                if (o.how == .serial) {
+                    m.first.clear();
+                    const row = try dsv41.extendLast(m.mdl, gpa, m.slots.get(1).?, &.{id}, .{});
+                    defer _ = mlx.mlx_array_free(row);
+                    id = try dice.read(row);
+                    o.ids[r][t] = id;
+                    o.left[r][t] = try draft_test.digest(m.mdl, m.slots.get(1).?);
+                    continue;
+                }
+                var f: abi.Forward = .{ .mode = .decode, .rows = 1, .tokens = .of(&.{id}), .slots = .of(&.{1}), .positions = .of(&.{pos}), .accept_cap = 0, .stop_ids = if (t == o.events.stop) .of(&stops) else .{} };
+                const sampler: P.early.Sampler = if (comptime P.early.samples) .{ .ctx = &dice, .pick = &pair_test.Dice.pick };
+                if (!o.redraws) dice.at = t;
+                if (comptime P.early.samples) if (o.how == .sampled) {
+                    f.sampler = &sampler;
+                };
                 var out: abi.ForwardOut = .{};
                 if (o.broken != none) try P.plain(m, &f, &out) else try testing.expect(P.drafter.step(m, &f, &out).isOk());
                 if (o.fault != .none and m.first.there) o.fault.plant(m.slots.get(1).?, &m.first.begun);
@@ -327,6 +346,67 @@ pub fn stuck(comptime P: type, comptime pack: anytype) !void {
         try pair.settle(&got);
         for (0..2) |r| try got.expectAgain(w, r);
         try testing.expectEqualStrings(Group.calls[0].items, Group.calls[1].items);
+    };
+}
+
+/// Sampled steps of a pair with 1, 2 and 4 layers begun, whatever comes between: the tokens and states of forwards and the same draws. The same where
+/// late rows are not there in time, so that steps run again: each keeps its draw, or a seed's words would hang on the drive.
+pub fn drawn(comptime P: type, comptime pack: anytype, most: usize) !void {
+    if (comptime !P.early.samples) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    var pair: pair_test.Pair(P) = undefined;
+    try pair.open(pack, true);
+    defer pair.close();
+    if (pair.ranks[0].mdl.head_part.upper != null) try pair.share();
+    defer late_rows.planted = .none;
+    var prompt: [33]u32 = undefined;
+    promptOf(&prompt);
+    var want: Steps(P) = .{ .prompt = &prompt, .layers = .{ 1, 1 }, .drafts = false, .events = each, .how = .serial };
+    try pair.settle(&want);
+    // The draws are no fixed word: most differ from the one before.
+    var unlikes: usize = 0;
+    for (want.ids[0][1..each.count], want.ids[0][0 .. each.count - 1]) |x, y| unlikes += @intFromBool(x != y);
+    try testing.expect(unlikes > each.count / 2);
+    for ([_]usize{ 1, 2, 4 }) |n| {
+        errdefer std.debug.print("ahead, sampled: {d} layers begun\n", .{n});
+        var got: Steps(P) = .{ .prompt = &prompt, .layers = .{ n, n }, .drafts = false, .events = each, .how = .sampled };
+        try pair.settle(&got);
+        for (0..2) |r| try got.expect(&want, r, most);
+        try testing.expectEqualStrings(Group.calls[0].items, Group.calls[1].items);
+    }
+    if (pair.ranks[0].mdl.engrams.len < 2) return;
+    late_rows.planted = .stuck;
+    for ([_]bool{ false, true }) |redraws| {
+        var got: Steps(P) = .{ .prompt = &prompt, .layers = .{ 4, 4 }, .drafts = false, .events = each, .how = .sampled, .redraws = redraws };
+        try pair.settle(&got);
+        if (!redraws) {
+            for (0..2) |r| try got.expectAgain(&want, r);
+        } else if (std.meta.eql(got.ids, want.ids)) return error.FaultNotSeen;
+    }
+}
+
+/// `lazy` for sampled steps: the row and the token cross in front of the late row, and a host held until the begun layers have run changes nothing.
+pub fn drawnHeld(comptime P: type, comptime pack: anytype) !void {
+    if (comptime !P.early.samples) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    var pair: pair_test.Pair(P) = undefined;
+    try pair.open(pack, true);
+    defer pair.close();
+    defer P.early.host_waits = false;
+    P.early.eager_link = false;
+    P.dist.* = .{ .rank = 0, .world_size = 2, .all_sum = Echo.call(false), .all_gather = Echo.call(true) };
+    var prompt: [97]u32 = undefined;
+    promptOf(&prompt);
+    const m = pair.ranks[0];
+    const most = dsv41.aheadLayers(m.mdl);
+    var want: Steps(P) = .{ .prompt = &prompt, .layers = .{ 1, 1 }, .drafts = false, .events = every, .how = .serial };
+    try want.run(0, m);
+    for ([_]usize{ 1, 2, 4 }) |n| for ([_]bool{ false, true }) |held| {
+        P.early.host_waits = held;
+        errdefer std.debug.print("ahead, sampled, a link with the GPU: {d} layers of a step begun, host held {}\n", .{ n, held });
+        var got: Steps(P) = .{ .prompt = &prompt, .layers = .{ n, n }, .drafts = false, .events = every, .how = .sampled };
+        try got.run(0, m);
+        try got.expect(&want, 0, most);
     };
 }
 

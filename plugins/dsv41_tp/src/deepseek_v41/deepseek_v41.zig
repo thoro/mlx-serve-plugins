@@ -6229,8 +6229,8 @@ fn startRow(s: *const late_rows.Source, id: u32) !*engram.Prefetch {
 }
 
 /// What a lone request's plain step does past `extendLast`: it goes on behind the layers submitted early, and picks its
-/// token on the ranks' own columns under `mask`. `twin`: gets the pick once more, submitted with it, for another thread to look at.
-pub const Solo = struct { begun: ?*const Begun, mask: A, twin: ?*A = null };
+/// token on the ranks' own columns under `mask`, or by the host's `sampler`, which knows the mask itself. `twin`: gets the pick once more, submitted with it, for another thread to look at.
+pub const Solo = struct { begun: ?*const Begun, mask: A, twin: ?*A = null, sampler: ?*const early_work.Sampler = null };
 
 /// A plain step of one token that ends in the picked id (int32 `[1]`), submitted and not waited for. The caller frees it.
 pub fn stepPick(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, id: u32, solo: *const Solo) !A {
@@ -6402,12 +6402,15 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const 
         for (sp.xs, sp.pres) |x, pre| try parts.append(gpa, try hcCollapse(&sc, x, pre));
         h = try sc.concat(parts.items, 0);
     }
+    // A sampler needs every logit, so the short head serves greedy steps only.
+    const greedy = if (solo) |o| o.sampler == null else false;
     // The launch above serves the release's width only, the short head others too.
-    if (sc.lone and normed == null and solo != null and m.head_part.upper != null) normed = try sc.rms(h, m.norm, c.rms_norm_eps);
-    const short = if (normed != null and solo != null) try dspark.shortHead(&sc, m, st, normed.?, solo.?.mask) else null;
+    if (sc.lone and normed == null and greedy and m.head_part.upper != null) normed = try sc.rms(h, m.norm, c.rms_norm_eps);
+    const short = if (normed != null and greedy) try dspark.shortHead(&sc, m, st, normed.?, solo.?.mask) else null;
     const logits = short orelse blk: {
         const part = if (normed) |xn| try vocabPart(&sc, &m.head_part, xn) else try headOf(&sc, m, h);
-        break :blk if (solo) |o| try dspark.greedyHead(&sc, m, part, o.mask) else try headJoin(&sc, m, part);
+        const o = solo orelse break :blk try headJoin(&sc, m, part);
+        break :blk if (o.sampler) |x| try dspark.drawnHead(&sc, m, part, x) else try dspark.greedyHead(&sc, m, part, o.mask);
     };
     var ev: std.ArrayList(A) = .empty;
     defer ev.deinit(gpa);

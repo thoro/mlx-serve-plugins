@@ -5,6 +5,7 @@
 //! The order of the link calls, alike on both ranks. `E`: a table's rows (gather), `S`: a layer's two sums, `H`: the head (gather).
 //!   off:  E1 S0 S1 .. H | wait, wait | E1 S0 ..
 //!   on:   EN SN .. H S0' E1' S1' .. | wait | SN ..   (': the next step's first N layers; E1' is a late row, late_rows.zig)
+//!   on, sampled:   EN SN .. R I S0' E1' S1' .. | wait | SN ..   (R: the whole row, I: rank 0's token)
 //! Early work is asked for by what both ranks hold alike (the plan, the gathered picks), and it is submitted whether or not
 //! the next call takes it, so an end, a cancellation or a second request leaves no collective half met.
 
@@ -26,7 +27,16 @@ pub const unknown: u8 = 255;
 /// forwards, which begin nothing, whatever is set.
 pub const hooked = @hasField(kit.abi.plugin.NativeDrafter, "plain_rounds");
 
+/// Whether that server also hands its sampler to a step (`Forward.sampler`).
+pub const samples = hooked and @hasField(kit.abi.plugin.NativeDrafter, "plain_sampled");
+pub const Sampler = if (samples) kit.abi.plugin.Sampler else anyopaque;
+
+pub fn samplerOf(f: *const kit.abi.plugin.Forward) ?*const Sampler {
+    return if (comptime samples) f.samplerOf() else null;
+}
+
 var setting = false;
+var draws = false;
 
 /// Anything but 0 and 1 is refused at load: `error.Dsv41TpStart`.
 pub fn parse(text: ?[]const u8, with_hook: bool) !bool {
@@ -39,6 +49,8 @@ pub fn read() !bool {
     const v = std.c.getenv("DSV41TP_START");
     unasked = .{};
     setting = try parse(if (v) |p| std.mem.span(p) else null, hooked);
+    const d = std.c.getenv("DSV41TP_SAMPLED");
+    draws = parseSampled(if (d) |p| std.mem.span(p) else null, samples);
     return setting;
 }
 
@@ -46,6 +58,21 @@ pub fn read() !bool {
 pub fn note(is_on: bool, with_hook: bool) ?[]const u8 {
     if (!with_hook) return "this library is built for a server without plain_rounds: no plain step begins early, whatever server loads it";
     return if (is_on) null else "DSV41TP_START is 0: no plain step begins early";
+}
+
+fn parseSampled(text: ?[]const u8, with_sampler: bool) bool {
+    return with_sampler and if (text) |t| std.mem.eql(u8, t, "1") else true;
+}
+
+/// Whether sampled requests take the same plain steps: with the setting on, unless `DSV41TP_SAMPLED=0`. Rank 0's alone counts, for the other
+/// rank runs what it is sent.
+pub fn sampled() bool {
+    return draws and setting;
+}
+
+/// For tests.
+pub fn setSampled(to: bool) void {
+    draws = to;
 }
 
 pub fn on() bool {
@@ -156,6 +183,13 @@ test "dsv41_tp start: the load says why no plain step begins early, and nothing 
     try t.expectEqual(null, note(true, true));
     try t.expect(std.mem.indexOf(u8, note(false, true).?, "DSV41TP_START is 0") != null);
     for ([_]bool{ true, false }) |x| try t.expect(std.mem.indexOf(u8, note(x, false).?, "built for a server without") != null);
+}
+
+test "dsv41_tp start: sampled steps are on unless set to anything but 1, and never on a server that hands no sampler" {
+    const t = std.testing;
+    for ([_]?[]const u8{ null, "1" }) |x| try t.expect(parseSampled(x, true));
+    for ([_][]const u8{ "0", "", "2", "on" }) |x| try t.expect(!parseSampled(x, true));
+    for ([_]?[]const u8{ null, "0", "1" }) |x| try t.expect(!parseSampled(x, false));
 }
 
 test "dsv41_tp start: on a server without the hook no plain step begins early, whatever is set" {

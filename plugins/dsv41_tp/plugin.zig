@@ -579,12 +579,17 @@ pub const native_drafter: abi.NativeDrafter = .{
 const drafter_table: abi.NativeDrafter = blk: {
     var t = native_drafter;
     if (early_work.hooked) t.plain_rounds = &plainRounds;
+    if (early_work.samples) t.plain_sampled = &plainSampled;
     break :blk t;
 };
 
 fn plainRounds(_: *anyopaque) callconv(.c) bool {
     early_work.unasked.asked = true;
     return early_work.on();
+}
+
+fn plainSampled(_: *anyopaque) callconv(.c) bool {
+    return early_work.sampled();
 }
 
 fn groupWidth(mp: *anyopaque) callconv(.c) u32 {
@@ -727,7 +732,7 @@ fn roundLost(m: *Model, rounds: []const Round, e: anyerror) Verdict {
     return Verdict.named(.failed, @errorName(e));
 }
 
-/// A greedy request's round, whole (`NativeDrafter.step`). Every rank runs it and ends on the same tokens: the drafts, how
+/// A greedy request's round, or a sampled one's plain step, whole (`NativeDrafter.step`). Every rank runs it and ends on the same tokens: the drafts, how
 /// many are verified and the trunk's picks all come from gathered words and the host's own.
 fn draftStep(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) Verdict {
     const m: *Model = @ptrCast(@alignCast(mp));
@@ -739,6 +744,7 @@ fn draftStep(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callco
         plainRound(m, f, out) catch |e| return roundLost(m, m.open[0..1], e);
         return .ok;
     }
+    if (early_work.samplerOf(f) != null) return Verdict.refuse(.unsupported, "dsv41_tp: only a plain step with DSV41TP_START calls a sampler");
     const one: *[1]abi.ForwardOut = @ptrCast(out);
     stepRounds(m, &.{f.*}, one) catch |e| return roundLost(m, m.open[0..1], e);
     return .ok;
@@ -758,7 +764,8 @@ fn plainRound(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
     const reads = m.mdl.engrams.len > 0 and m.mdl.engrams[0].layer < layers;
     var twin: A = .{ .ctx = null };
     defer dsv41.hold(&twin, .{ .ctx = null });
-    if (st.tally.step.ran == 0) st.tally.crossed.begin(2 * m.mdl.n_layers + @intFromBool(m.mdl.head_part.shares));
+    const sampler = early_work.samplerOf(f);
+    if (st.tally.step.ran == 0) st.tally.crossed.begin(2 * m.mdl.n_layers + @intFromBool(m.mdl.head_part.shares and sampler == null));
     var before: ?dsv41.Before = null;
     defer if (before) |*b| b.deinit(gpa);
     const pick = blk: {
@@ -767,7 +774,7 @@ fn plainRound(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
         if (begun) |b| if (b.late != null) {
             before = try .of(gpa, st);
         };
-        const pick = try dsv41.stepPick(m.mdl, gpa, st, id, &.{ .begun = begun, .mask = .{ .ctx = f.suppress_mask.ctx }, .twin = if (reads) &twin else null });
+        const pick = try dsv41.stepPick(m.mdl, gpa, st, id, &.{ .begun = begun, .mask = .{ .ctx = f.suppress_mask.ctx }, .twin = if (reads) &twin else null, .sampler = sampler });
         st.tally.step.ran += 1;
         st.tally.step.taken += @intFromBool(begun != null);
         if (begun) |b| if (b.late) |l| for (&told, &l.rows) |*x, *r| dsv41.hold(x, r.told);
@@ -811,7 +818,7 @@ fn stepAgain(m: *Model, st: *dsv41.State, id: u32, f: *const abi.Forward, before
     m.first.clear();
     before.back(st);
     const t0 = round_gaps.now();
-    const pick = try dsv41.stepPick(m.mdl, gpa, st, id, &.{ .begun = null, .mask = .{ .ctx = f.suppress_mask.ctx } });
+    const pick = try dsv41.stepPick(m.mdl, gpa, st, id, &.{ .begun = null, .mask = .{ .ctx = f.suppress_mask.ctx }, .sampler = early_work.samplerOf(f) });
     defer _ = mlx.mlx_array_free(pick);
     const next = try picked(pick);
     st.tally.again += 1;
@@ -1571,6 +1578,30 @@ test "dsv41_tp ahead: a pair whose begun layers are thrown away at a wrong token
 
 test "dsv41_tp ahead: a pair runs a step again where late rows are not there in time on either rank or both, for a lone row" {
     try ahead_test.stuck(Driven, fixture.v41EngramDsparkFiles);
+}
+
+test "dsv41_tp sampled: a pair's steps with the host's sampler say and leave what forwards and the same draws do, also where a step runs again, for a lone row" {
+    try ahead_test.drawn(Driven, fixture.v41EngramDsparkFiles, 3);
+}
+
+test "dsv41_tp sampled: the same on the release kernels and a head that shares its floors, for a lone row" {
+    if (comptime inside.known) try ahead_test.drawn(Driven, fixture.v41ReleaseHeadFiles, 3);
+}
+
+test "dsv41_tp sampled: the same on a link that runs with the GPU and a host held until the begun layers have run, for a lone row" {
+    try ahead_test.drawnHeld(Driven, fixture.v41EngramDsparkFiles);
+    try ahead_test.drawnHeld(Driven, fixture.v41ReleaseWholeFiles);
+}
+
+test "dsv41_tp start: the server gets sampled steps served only beside the early start" {
+    if (!early_work.samples) return error.SkipZigTest;
+    defer early_work.set(false);
+    defer early_work.setSampled(false);
+    for ([_]bool{ false, true }) |draws| for ([_]bool{ false, true }) |early| {
+        early_work.setSampled(draws);
+        early_work.set(early);
+        try testing.expectEqual(draws and early, drafter_table.plain_sampled.?(undefined));
+    };
 }
 
 // The release packs' drafter reads layer 3, so no more than 3 are begun.
