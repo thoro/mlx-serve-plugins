@@ -192,6 +192,11 @@ The vote acts only in rounds of 33 rows and more. One user never has that many, 
 
 Prompts of 256K and 512K tokens were last measured for [`pair-20261227`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261227).
 
+## Changes from 0.6.10 to 0.6.11
+
+Only the log is new. It says at load if `DSV41TP_START` is `0` or the library was built for a server without `plain_rounds`, and once if the server sends plain
+steps without asking for `plain_rounds`. In 0.6.10 plain steps were slower then and no line said why.
+
 ## Changes from 0.6.9 to 0.6.10
 
 - **A pair where only one Mac can share its half of the head loads again.** 0.6.9 refused it. Now neither Mac shares, and where only one has the second copy
@@ -372,8 +377,11 @@ free memory was 24 % and 18 %, and nothing was swapped out.
 ## A setting
 
 `DSV41TP_START` submits work before the host has read the token it follows, for one request alone. It is `1` unless set, `0`
-switches it off, and both Macs need the same value. A greedy plain step then waits for the GPU once, and up to four layers of the next step run
-behind it, with the same tokens. It needs a server that knows `NativeDrafter.plain_rounds`. With a library built for any other it stays off.
+switches it off, and both Macs need the same value. Any other value refuses the load. A greedy plain step then waits for the GPU once, and up to four layers of the next step run
+behind it, with the same tokens. It needs a server that knows `NativeDrafter.plain_rounds`. With a library built for any other it stays off,
+and the log says so at load, as it does for `0`. An older server that loads this library does not say that it is older. So the log of the first Mac has one
+line when 32 steps of one row have come as forwards and the server has not asked for `plain_rounds` until then. A newer server does not ask for
+requests with penalties, a grammar or log-probabilities: if only such came, the line means nothing.
 
 With it on, each request ends with a `[start]` line in both logs, at level `debug`: the plain steps that waited once, how many next steps they
 began, took and threw away, the layers they began, and the steps that ran again for want of a late row.

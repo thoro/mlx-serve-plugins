@@ -32,7 +32,7 @@ const fixture = @import("src/deepseek_v4/fixture.zig");
 pub const config = @import("config.zig");
 
 /// Shown at install and in Settings.
-pub const version = "0.6.10";
+pub const version = "0.6.11";
 
 pub const plugin = kit.sdk.Plugin{
     .name = "dsv41_tp",
@@ -216,7 +216,10 @@ fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
         std.log.err("dsv41_tp: the ranks' check behind the load failed: {t}", .{e});
         out.* = Verdict.named(.failed, @errorName(e));
     };
-    if (out.isOk()) return m;
+    if (out.isOk()) {
+        if (m.mdl.dspark != null) if (early_work.note(early_work.on(), early_work.hooked)) |x| std.log.warn("dsv41_tp: {s}", .{x});
+        return m;
+    }
     std.log.warn("dsv41_tp: the load is refused: {s}", .{out.why.slice()});
     unload(m);
     return null;
@@ -449,6 +452,8 @@ fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv
     const ablates = ablationServed(m, f);
     if (!ablates.isOk()) return ablates;
     for (ids) |t| if (t >= m.cfg.vocab_size) return Verdict.refuse(.failed, "dsv41_tp: token id past the vocabulary");
+    if (early_work.on() and m.mdl.dspark != null and early_work.unasked.step(f, dist.rank))
+        std.log.warn("dsv41_tp: {d} steps of one row came as forwards, and this server has not asked for plain_rounds yet: if it does not know it, no plain step begins early", .{early_work.Unasked.enough});
     const slots: []const u32 = if (f.slots.len > 0) f.slots.slice() else &.{0};
     const positions: []const u32 = if (f.positions.len > 0) f.positions.slice() else &.{0};
     // Another request's too, so another user's prompt costs a plain step the layers begun for it. Kept, they would stand in front of the prompt's launches
@@ -573,6 +578,7 @@ const drafter_table: abi.NativeDrafter = blk: {
 };
 
 fn plainRounds(_: *anyopaque) callconv(.c) bool {
+    early_work.unasked.asked = true;
     return early_work.on();
 }
 
@@ -1397,6 +1403,33 @@ test "dsv41_tp: two Macs that would pick different kernels refuse the load by na
         try testing.expectEqual(c.why.len == 0, out.isOk());
         try testing.expect(std.mem.indexOf(u8, out.why.slice(), c.why) != null);
     }
+}
+
+test "dsv41_tp start: the server's own steps of one row count as not asked for, prompts and steps of more do not, and its question ends the count" {
+    if (!early_work.hooked or !mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    var rig: batch_test.Rig(Driven) = undefined;
+    try rig.open(fixture.v41DsparkFiles, 0, true);
+    defer rig.close();
+    defer early_work.unasked = .{};
+    defer early_work.set(false);
+    early_work.set(true);
+    early_work.unasked = .{};
+    const own = &early_work.unasked;
+    for ([_]u32{ 1, 2 }) |slot| _ = try rig.call(.prefill, &.{slot}, &.{0}, &.{ 5, 6, 7 });
+    try testing.expectEqual(0, own.steps);
+    _ = try rig.call(.decode, &.{1}, &.{3}, &.{8});
+    _ = try rig.call(.batched_rows, &.{1}, &.{4}, &.{9});
+    try testing.expectEqual(2, own.steps);
+    _ = try rig.call(.batched_rows, &.{ 1, 2 }, &.{ 5, 3 }, &.{ 9, 9 });
+    try testing.expectEqual(2, own.steps);
+    // Switched off, nothing is missed.
+    early_work.set(false);
+    _ = try rig.call(.decode, &.{1}, &.{6}, &.{8});
+    try testing.expectEqual(2, own.steps);
+    early_work.set(true);
+    try testing.expect(plainRounds(rig.m));
+    _ = try rig.call(.decode, &.{1}, &.{7}, &.{8});
+    try testing.expectEqual(2, own.steps);
 }
 
 test "dsv41_tp: both ranks of a pair end prompts, steps and batched steps on the same logits" {
