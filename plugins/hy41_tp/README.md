@@ -129,6 +129,16 @@ Seconds to the first token, one user, 0.3.0 → 0.3.3:
 
 Prompts of 256K and 512K tokens were last measured for [`pair-20261227`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261227).
 
+## Changes from 0.3.6 to 0.3.7
+
+One user's steps without drafts, two M5 Ultra with 256 GB each, 28 December, greedy, µs a step saved:
+
+| Part | Saved | 95 % range | Words |
+|---|---|---|---|
+| The router's 16 experts by two rankings, not in 16 rounds, and their weights in a launch beside the experts' first products | 82 | 68 to 96 | same |
+
+It was measured in a trial build, not in this version. A router's key that is no number now counts as the lowest; that came after the measurement.
+
 ## Changes from 0.3.5 to 0.3.6
 
 One user's steps without drafts are faster once more. Two M5 Ultra with 256 GB each, 28 December, greedy, µs a step saved by each part:
