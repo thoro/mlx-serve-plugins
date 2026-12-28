@@ -83,6 +83,17 @@ pub const Model = struct {
             made += n;
             if (n > 0 or !fast.attn.short_rows_ready) break;
         }
+        fast.five.query_wide_ready = true;
+        for (w.layers) |*x| {
+            const a = &x.attention;
+            if (a.q_b.bits != 8) continue;
+            const n = fast.five.makeRow(&g, a.q_norm, a.q_b.codes()) catch |err| no: {
+                fast.five.query_wide_ready = false;
+                break :no left("the query", err);
+            };
+            made += n;
+            if (n > 0 or !fast.five.query_wide_ready) break;
+        }
         fast.experts.down_row_ready = true;
         for (w.layers) |*x| switch (x.mlp) {
             .dense => {},

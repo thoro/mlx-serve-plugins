@@ -314,7 +314,22 @@ test "hy41_tp gpu five: the query and the cache row from five rows are no furthe
             const call = try c.call(&g, &site);
             const sum = (try Got.ofSum(&g, &call)).far(&w);
             const first = (try five.kernels.enter(&g, &call)) orelse return error.Declined;
-            const new = (try Got.of(&g, five.kernels, &call, &first)).far(&w);
+            const words = try Got.of(&g, five.kernels, &call, &first);
+            const new = words.far(&w);
+            // The query by 256 threads a group against the text of 64: the same words, and others with one of the norm's sums or a piece left out.
+            const held_wide = five.query_wide_kernel;
+            inline for (.{ .{ "lane < N / 128 ? sums", "lane < N / 128 - 1 ? sums" }, .{ "i < 5; ++i) mine", "i < 4; ++i) mine" } }) |f| {
+                five.query_wide_kernel = try c.host.faulty(&held_wide, f[0], f[1]);
+                defer five.query_wide_kernel = held_wide;
+                try t.expect(!std.mem.eql(u16, words.q, (try Got.of(&g, five.kernels, &call, &first)).q));
+            }
+            five.query_wide_kernel.handle = null;
+            try t.expectEqual(1, try five.makeRow(&g, call.q_norm, call.q_b));
+            try t.expect(five.query_wide_kernel.handle != null);
+            // From here on the text of 64, into which the faults below go.
+            five.query_wide_ready = false;
+            defer five.query_wide_ready = true;
+            try t.expectEqualSlices(u16, words.q, (try Got.of(&g, five.kernels, &call, &first)).q);
             errdefer std.debug.print("{d} heads, round {d}: sum {any}, five rows {any}\n", .{ heads, round, sum, new });
             for (sum, new) |a, b| try t.expect(b <= a);
             // The faults: a wrong scalar, another made of the wrong gates, no row of `y`.

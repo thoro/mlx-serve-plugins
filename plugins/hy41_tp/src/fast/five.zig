@@ -101,19 +101,56 @@ fn enter(g: *Graph, c: *const Call) !?First {
 const join = @embedFile("kernels/five_join.metal");
 const exact = "#pragma METAL fp contract(off)\n";
 
+const query_inputs = [_][*:0]const u8{ "pieces", "coeff", "norm", "w", "s", "b", "eps" };
+// The sum is F32, so nothing is rounded between it and the product.
+const query_text = exact ++ join ++ l.edited(l.edited(@embedFile("kernels/q_norm_b.metal"), exact, ""), "float(bfloat(float(norm[k + i]) * float(bfloat(float(x[k + i]) * inv))))", "float(norm[k + i]) * (x[k + i] * inv)");
+
 pub var query_kernel: l.Kernel = .{
     .name = "hy41tp_five_q_norm_b",
-    .inputs = &.{ "pieces", "coeff", "norm", "w", "s", "b", "eps" },
+    .inputs = &query_inputs,
     .outputs = &.{"out"},
-    // The sum is F32, so nothing is rounded between it and the product.
-    .body = exact ++ join ++ l.edited(l.edited(@embedFile("kernels/q_norm_b.metal"), exact, ""), "float(bfloat(float(norm[k + i]) * float(bfloat(float(x[k + i]) * inv))))", "float(norm[k + i]) * (x[k + i] * inv)"),
+    .body = query_text,
 };
+
+/// The same launch by groups of 256 threads: a simdgroup makes one of the norm's sums, not all of them, and a quarter of the groups read the five
+/// pieces. Same words.
+pub var query_wide_kernel: l.Kernel = .{
+    .name = "hy41tp_five_q_norm_b_wide",
+    .inputs = &query_inputs,
+    .outputs = &.{"out"},
+    .body = body: {
+        @setEvalBranchQuota(100_000);
+        const at = std.mem.indexOf(u8, query_text, "const float inv =").?;
+        break :body exact ++ @embedFile("kernels/five_wide.metal") ++ l.edited(query_text[at..], "const int row = (int(threadgroup_position_in_grid.x) * 2 + int(simdgroup_index_in_threadgroup)) * 4;\n", "");
+    },
+};
+
+/// Off where a load could not make `query_wide_kernel`: then `query_kernel` serves.
+pub var query_wide_ready = true;
+
+fn wide(n: c_int, k: c_int) bool {
+    return k == 1024 and @rem(n, 32) == 0;
+}
+
+/// Has Metal compile `query_wide_kernel`, on a layer's own matrix: one first launched in a reply would stop it. How many it made.
+pub fn makeRow(g: *Graph, q_norm: Array, q_b: l.Packed) !usize {
+    const k = attn.normedWidth(q_norm, q_b) orelse return 0;
+    const n = kit.mlx_ops.shape(q_b.w)[0];
+    if (!wide(n, k)) return 0;
+    try kit.mlx_ops.eval(try queryBy(g, &.{ try g.zeros(&.{ 5, k }, .float32), try g.zeros(&.{8}, .float32), q_norm, q_b.w, q_b.scales, q_b.biases, try g.fromSlice(f32, &.{1e-6}, &.{1}) }, n, k, true));
+    return 1;
+}
 
 fn query(g: *Graph, c: *const Call, f: *const First) !Array {
     const n = kit.mlx_ops.shape(c.q_b.w)[0];
     const k = kit.mlx_ops.shape(f.q)[1];
-    const out = try l.launch(g, &query_kernel, &.{ f.q, f.coeff, c.q_norm, c.q_b.w, c.q_b.scales, c.q_b.biases, try g.fromSlice(f32, &.{c.eps.norm}, &.{1}) }, .{ .grid = .{ n * 8, 1, 1 }, .group = 64 }, &.{ .{ "K", k }, .{ "N", k }, .{ "JOINERS", 64 } }, 1, .{.{ &.{ 1, n }, .bfloat16 }});
-    return out[0];
+    return queryBy(g, &.{ f.q, f.coeff, c.q_norm, c.q_b.w, c.q_b.scales, c.q_b.biases, try g.fromSlice(f32, &.{c.eps.norm}, &.{1}) }, n, k, query_wide_ready and wide(n, k));
+}
+
+fn queryBy(g: *Graph, args: *const [query_inputs.len]Array, n: c_int, k: c_int, widely: bool) !Array {
+    const outs = .{.{ &.{ 1, n }, .bfloat16 }};
+    if (widely) return (try l.launch(g, &query_wide_kernel, args, .{ .grid = .{ n * 8, 1, 1 }, .group = 256 }, &.{ .{ "K", k }, .{ "N", k } }, 1, outs))[0];
+    return (try l.launch(g, &query_kernel, args, .{ .grid = .{ n * 8, 1, 1 }, .group = 64 }, &.{ .{ "K", k }, .{ "N", k }, .{ "JOINERS", 64 } }, 1, outs))[0];
 }
 
 pub var cache_kernel: l.Kernel = .{
