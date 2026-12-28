@@ -153,24 +153,10 @@ pub const Side = struct {
     hidden: A = .{},
     /// Of each of `layers`: `indexer.picks`, `[rows, best]`.
     picks: []?A,
-    /// A copy of cached rows that the drafter's pass in flight begins with (`start.history`).
-    reading: A = .{},
     /// The forward stops behind its first `layers` layers and leaves this.
     make: ?*start.Begun = null,
     /// The forward goes on behind this in place of its own first layers.
     take: ?*const start.Begun = null,
-
-    /// Waits until the pass in flight has read the caches: MLX copies a cache whole for an append that comes while it is read.
-    pub fn settle(l: *Side) !void {
-        if (l.reading.ctx == null) return;
-        defer l.let();
-        try kit.mlx_ops.eval(l.reading);
-    }
-
-    pub fn let(l: *Side) void {
-        if (l.reading.ctx != null) _ = mlx.mlx_array_free(l.reading);
-        l.reading = .{};
-    }
 
     pub fn clear(l: *Side) void {
         if (l.hidden.ctx != null) _ = mlx.mlx_array_free(l.hidden);
@@ -205,20 +191,15 @@ pub fn history(g: *Graph, cached: A, picks: ?A, past: u32) !A {
 /// A row a block, a column a draft: the tokens i32, and how sure the drafter is of each, F32 from 0 to 1.
 pub const Drafts = struct { ids: A, sure: A };
 
-/// `draft`, whose first layer goes to the GPU together with `with`.
-pub fn draftWith(d: *const Drafter, t: *const Target, g: *Graph, from: []const Source, first: A, depth: usize, with: []const A) !Drafts {
-    std.debug.assert(from.len > 0 and depth > 0 and depth < d.facts.block);
-    return pick(d, t, g, try block(d, t, g, from, first, depth, with), first, from.len);
-}
-
 /// `depth` drafts behind each of the target's next tokens `first`, i32 `[blocks]`.
 pub fn draft(d: *const Drafter, t: *const Target, g: *Graph, from: []const Source, first: A, depth: usize) !Drafts {
-    return draftWith(d, t, g, from, first, depth, &.{});
+    std.debug.assert(from.len > 0 and depth > 0 and depth < d.facts.block);
+    return pick(d, t, g, try block(d, t, g, from, first, depth), first, from.len);
 }
 
 /// The blocks' rows `[blocks * each, hidden]` behind the drafter's last norm. A row reads its block up to itself, so rows past the last draft
-/// would change nothing. `with`: what goes to the GPU ahead of the first layer, in the same call.
-pub fn block(d: *const Drafter, t: *const Target, g: *Graph, from: []const Source, first: A, each: usize, with: []const A) !A {
+/// would change nothing.
+pub fn block(d: *const Drafter, t: *const Target, g: *Graph, from: []const Source, first: A, each: usize) !A {
     const eps = t.cfg.rms_norm_eps;
     const users: c_int = @intCast(from.len);
     const rows: c_int = @intCast(each);
@@ -255,7 +236,7 @@ pub fn block(d: *const Drafter, t: *const Target, g: *Graph, from: []const Sourc
         g.drop(x);
         x = try g.keep(after);
         // The GPU begins while the host builds the rest. Behind the last layer but one it has enough to do until all is there.
-        if (trunk.submits and i + 1 < d.layers.len) try facts.handOver(g, if (i == 0) with else &.{}, x);
+        if (trunk.submits and i + 1 < d.layers.len) try facts.handOver(g, &.{}, x);
     }
     return normed(g, x, d.norm, eps);
 }

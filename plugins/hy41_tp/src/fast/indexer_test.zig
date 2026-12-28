@@ -14,8 +14,8 @@ const Token = indexer.Token;
 const none: l.Array = .{ .ctx = null };
 
 test "hy41_tp indexer: a row reads its own group and picks, or all tokens where every group fits" {
-    try t.expect(!indexer.needed(&.{ .{ .user = 0, .at = 2047 }, .{ .user = 1, .at = 3 } }));
-    try t.expect(indexer.needed(&.{ .{ .user = 0, .at = 3 }, .{ .user = 1, .at = 2048 } }));
+    try t.expect(!indexer.needed(&.{ .{ .user = 0, .at = 2047 }, .{ .user = 1, .at = 3 } }, indexer.best));
+    try t.expect(indexer.needed(&.{ .{ .user = 0, .at = 3 }, .{ .user = 1, .at = 2048 } }, indexer.best));
     try t.expectEqual(attn.Row{ .user = 1, .first = 2048, .count = 3, .cap = 4096 }, indexer.run(.{ .user = 1, .at = 2050 }, true, 4096));
     try t.expectEqual(attn.Row{ .user = 0, .first = 0, .count = 2048, .cap = 4096 }, indexer.run(.{ .user = 0, .at = 2047 }, false, 4096));
     // The own group's tokens and 511 groups are what `attend` takes at most.

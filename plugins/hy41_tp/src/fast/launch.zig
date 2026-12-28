@@ -78,13 +78,10 @@ pub fn gpuCores() c_int {
     return @intCast(kit.mlx_device.device().gpu_cores);
 }
 
-/// The timing program turns `filled` off to compare.
-pub var fills = true;
-
 /// Rows for the grid of a launch in which a row takes `each` large threadgroups. The GPU runs a few dozen of those faster when empty ones
 /// fill it up to its cores: the kernel returns at once in a row past the call's.
 pub fn filled(rows: c_int, each: c_int, cores: c_int) c_int {
-    return if (fills and rows * each >= 16) @max(rows, @divTrunc(cores + each - 1, each)) else rows;
+    return if (rows * each >= 16) @max(rows, @divTrunc(cores + each - 1, each)) else rows;
 }
 
 /// Whether the stream runs on a GPU with matrix units.

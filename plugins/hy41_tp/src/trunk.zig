@@ -64,7 +64,6 @@ pub const Trunk = struct {
         const cfg = w.cfg;
         const eps = streams.epsOf(cfg);
         var c = r.ctx(g, shared);
-        if (w.side) |side| try side.settle();
         const counts = if (w.side) |side| side.counts else &.{};
         const make: ?*start.Begun = if (w.side) |side| side.make else null;
         const begun: ?*const start.Begun = if (w.side) |side| side.take else null;
@@ -87,7 +86,7 @@ pub const Trunk = struct {
         row = try g.reshape(row, &.{ n, 1, @intCast(cfg.hidden_size) });
         const open = if (begun) |b| try g.a.dupe(A, b.open) else try indexer.openRows(cfg, &c, &rows);
         defer g.a.free(open);
-        const early = submits and c.tp.active() and w.tables.len > 0 and begun == null and (make != null or start.on(start.tables));
+        const early = submits and c.tp.active() and w.tables.len > 0 and make != null;
         if (submits and !early and begun == null) try facts.handOver(g, open, .{});
         const found: A = if (begun) |b| b.found else if (w.tables.len > 0) try engram.lookup(g, cfg, &c, w.tables, every, taken, if (make) |b| b.past else null, if (early) open else null) else .{};
         // Nothing before the first table reads its vectors, and the ranks must exchange them ahead of the first sum. Handed over, they are ahead.
@@ -348,8 +347,6 @@ const Flow = struct {
             all[at + 2 * i ..][0..2].* = .{ .{ .ctx = v.k.ctx }, .{ .ctx = v.v.ctx } };
         }
         const n = at + 2 * b.layers;
-        start.used.late += n - at;
-        start.used.late_calls += 1;
         switch (when) {
             .now => |xs| {
                 @memcpy(all[0..at], xs);

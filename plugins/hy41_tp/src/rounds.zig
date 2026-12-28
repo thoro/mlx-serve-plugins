@@ -8,7 +8,6 @@ const budget = @import("budget.zig");
 const drafter = @import("drafter.zig");
 const fast = @import("fast/fast.zig");
 const start = @import("start.zig");
-const trunk = @import("trunk.zig");
 const weights = @import("weights.zig");
 
 const abi = kit.abi.plugin;
@@ -188,14 +187,13 @@ pub const Rounds = struct {
     /// The requests of a `verify` the host has not finished.
     open: [max_users]Lane = undefined,
     n_open: usize = 0,
-    /// The plain step submitted behind the last one (`start.plain`).
+    /// The plain step submitted behind the last one (`start.zig`).
     begun: ?start.Begun = null,
-    /// Whether both ranks have `start.plain`, once they have asked each other.
+    /// Whether both ranks begin them, once they have asked each other.
     alike: ?bool = null,
 
     pub fn deinit(r: *Rounds) void {
         r.drop();
-        r.side.let();
         r.side.clear();
         var it = r.trails.valueIterator();
         while (it.next()) |t| t.deinit(r.a);
@@ -236,7 +234,7 @@ pub const Rounds = struct {
     fn agreed(r: *Rounds) !bool {
         if (!start.hooked) return false;
         if (r.alike) |x| return x;
-        const own = start.on(start.plain);
+        const own = start.on();
         var both = own;
         if (r.t.tp.active()) {
             var g: Graph = .init(r.a, r.s);
@@ -245,7 +243,7 @@ pub const Rounds = struct {
             try ops.eval(all);
             const said = (mlx.mlx_array_data_int32(all) orelse return error.NoData)[0..mlx.mlx_array_size(all)];
             both = std.mem.indexOfScalar(i32, said, 0) == null;
-            if (own and !both) kit.log.warn("[hy41_tp] HY41TP_START leaves out 4 on the other Mac: no plain step begins early\n", .{});
+            if (own and !both) kit.log.warn("[hy41_tp] HY41TP_START switches it off on the other Mac: no plain step begins early\n", .{});
         }
         r.alike = both;
         return both;
@@ -453,19 +451,12 @@ pub const Rounds = struct {
             source.* = .{ .past = l.at, .hidden = try g.sliceAxis(t.hidden, 0, row, row + 1), .history = own };
             id.* = @intCast(l.ids[0]);
         }
-        // Before all else: MLX copies a cache whole when the next forward appends to it while a draft still holds it. With the first layer
-        // they are read as early, and the host waits for the drafts before it appends, or for these (`Side.settle`).
-        const together = start.on(start.history) and trunk.submits and layers > 1;
-        if (!together) try ops.asyncMany(histories);
-        const out = try drafter.draftWith(&r.d, &r.t, g, from, try g.fromSlice(i32, first, &.{@intCast(lanes.len)}), draftsEach(lanes.len, r.d.facts.block - 1), if (together) histories else &.{});
+        // Before all else: MLX copies a cache whole when the next forward appends to it while a draft still holds it.
+        try ops.asyncMany(histories);
+        const out = try drafter.draft(&r.d, &r.t, g, from, try g.fromSlice(i32, first, &.{@intCast(lanes.len)}), draftsEach(lanes.len, r.d.facts.block - 1));
         // Read by the host as they lie.
         const made: drafter.Drafts = .{ .ids = try g.contiguous(out.ids), .sure = try g.contiguous(out.sure) };
         try ops.asyncMany(&.{ made.ids, made.sure });
-        if (together) {
-            start.used.history += 1;
-            r.side.let();
-            r.side.reading = g.escape(histories[0]);
-        }
         for (lanes, 0..) |l, row| {
             const t = r.trails.getPtr(l.slot).?;
             if (t.begun) |*x| x.deinit();
@@ -705,7 +696,7 @@ pub fn Hooks(comptime of: fn (*anyopaque) ?*Rounds) type {
         };
 
         fn plainRounds(m: *anyopaque) callconv(.c) bool {
-            return of(m) != null and start.on(start.plain);
+            return of(m) != null and start.on();
         }
 
         const none: Verdict = .refuse(.unsupported, "hy41_tp: this load has no drafter");

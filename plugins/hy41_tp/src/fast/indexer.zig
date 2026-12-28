@@ -111,9 +111,9 @@ pub fn rows(g: *Graph, w: *const Weights, x: Array, index: []const Array, tokens
     return out[0];
 }
 
-/// Whether some row has more groups before its own than it may read. If none has, `picks` has nothing to leave out.
-pub fn needed(tokens: []const Token) bool {
-    for (tokens) |t| if (t.at / group > best) return true;
+/// Whether some row has more groups before its own than the `most` it may read. If none has, `picks` has nothing to leave out.
+pub fn needed(tokens: []const Token, most: usize) bool {
+    for (tokens) |t| if (t.at / group > most) return true;
     return false;
 }
 
@@ -190,7 +190,7 @@ pub fn picksRefusal(s: kit.mlx_ops.Stream, q: Array, share: Array, index: []cons
     if (callRefusal(index, tokens)) |why| return why;
     const r: c_int = @intCast(tokens.len);
     if (!l.is(q, .bfloat16, &.{ r, heads * dim }) or !l.is(share, .bfloat16, &.{ r, heads }) or !l.is(angles, .float32, &.{ r, attn.rotary })) return .formats;
-    if (!needed(tokens)) return .reads;
+    if (!needed(tokens, best)) return .reads;
     for (tokens) |t| if (!holds(index[t.user], t.at / group * group)) return .reads;
     return if (l.ready(s)) null else .no_matrix_unit;
 }

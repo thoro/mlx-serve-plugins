@@ -163,13 +163,6 @@ pub fn time(io: std.Io, layers: usize, bytes: usize, comptime label: []const u8,
     return quickest;
 }
 
-/// The same launches without the empty threadgroups of `l.filled`.
-fn unfilled(io: std.Io, layers: usize, bytes: usize, ctx: anytype) !void {
-    l.fills = false;
-    defer l.fills = true;
-    _ = try time(io, layers, bytes, "  the same, not filled up", .{}, ctx);
-}
-
 // ── attention ──
 
 const Attention = struct {
@@ -429,7 +422,6 @@ fn attended(io: std.Io, s: Reads, trial: enum { none, narrow, wide, near }) !f64
     const four_loads = row_loads / s.per * ((s.per + 3) / 4);
     const bytes = (if (s.block > 0) four_loads else row_loads) + kv_b;
     const own = try time(io, Attention.most, bytes, "{d} users x {d} rows, {d} heads, {d} tokens a row", .{ s.users, s.per, s.h, read }, &x);
-    if (n == 1) try unfilled(io, Attention.most, bytes, &x);
     if (s.block > 0) {
         for (&x.calls) |*c| c.own = null;
         _ = try time(io, Attention.most, row_loads + kv_b, "  the same without the blocks' own tokens, a load for each row", .{}, &x);
@@ -766,7 +758,6 @@ fn streams(io: std.Io) !void {
                 .row => |by| try time(io, Sites.most, weights * rows + own, "{d} rows, {d} threadgroups of {d} a row{s}", .{ r, by.slices, by.threads, mark }, &s),
                 .eight => |slices| try time(io, Sites.most, weights * ((rows + 7) / 8) + own, "{d} rows, two launches, the mixes of eight in {d} threadgroups{s}", .{ r, slices, mark }, &s),
             };
-            if (r <= 2 and form == .row) try unfilled(io, Sites.most, weights * rows + own, &s);
         }
     }
 }

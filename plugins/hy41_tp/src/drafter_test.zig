@@ -86,7 +86,7 @@ const Bench = struct {
         const rows = try g.fromSlice(i32, order, &.{@intCast(which.len)});
         const first = try g.take(b.ref.get("ids").?, try g.take(b.ref.get("past").?, rows, 0), 0);
         const n: c_int = @intCast(drafts);
-        const h = try drafter.block(b.d, b.t, &g, from, first, drafts, &.{});
+        const h = try drafter.block(b.d, b.t, &g, from, first, drafts);
         try expectClose(&g, try g.reshape(h, &.{ @intCast(which.len), n, 64 }), try g.sliceAxis(try g.take(b.ref.get("hidden").?, rows, 0), 1, 0, n));
         const got = try drafter.draft(b.d, b.t, &g, from, first, drafts);
         try expectClose(&g, got.sure, try g.sliceAxis(try g.take(b.ref.get("confidence").?, rows, 0), 1, 0, n));

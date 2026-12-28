@@ -136,7 +136,7 @@ pub fn picks(cfg: *const Config, m: *const Indexer, g: *Graph, rows: *const Rows
     for (out, 0..) |*o, i| {
         const p = rows.part(i);
         const own_q, const own_share, const held, const some, const angles = .{ try p.of(g, q), try p.of(g, share), index[p.first..p.last], tokens[p.from..p.to], try p.of(g, rows.indexed) };
-        if (!needed(some, best)) {
+        if (!fast.indexer.needed(some, best)) {
             o.* = try every(g, some, best);
             continue;
         }
@@ -157,13 +157,7 @@ pub fn picks(cfg: *const Config, m: *const Indexer, g: *Graph, rows: *const Rows
 
 /// Whether `picks` makes any for `rows`.
 pub fn picking(cfg: *const Config, rows: *const Rows) bool {
-    return needed(rows.tokens, cfg.index_topk / pool - 1);
-}
-
-/// Whether one of `tokens` has more than `best` groups before its own.
-fn needed(tokens: []const Token, best: usize) bool {
-    for (tokens) |t| if (t.at / pool > best) return true;
-    return false;
+    return fast.indexer.needed(rows.tokens, cfg.index_topk / pool - 1);
 }
 
 /// The picks of `tokens` that may read every group before their own.
@@ -178,7 +172,7 @@ fn every(g: *Graph, tokens: []const Token, best: usize) !A {
 
 /// One user's picks.
 fn chosen(g: *Graph, q: A, share: A, held: A, tokens: []const Token, angles: A, most: usize) !A {
-    if (!needed(tokens, most)) return every(g, tokens, most);
+    if (!fast.indexer.needed(tokens, most)) return every(g, tokens, most);
     const n: c_int = @intCast(tokens.len);
     const best: c_int = @intCast(most);
     const groups: c_int = @intCast(tokens[tokens.len - 1].at / pool);

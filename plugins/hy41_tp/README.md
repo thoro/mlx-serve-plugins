@@ -389,17 +389,11 @@ rows are the vocabulary.
 
 ## A setting
 
-`HY41TP_START` hands work to the GPU earlier at the start of a draft round or of a plain step. It is `4` unless set, `0` switches all of it off. The replies stay
-the same. It is a sum of these parts, anything else is 0:
+One request's greedy plain step waits for the GPU once, and the first four layers of the next step run behind it. `HY41TP_START=0` switches that off;
+the replies stay the same. It needs a server that knows `NativeDrafter.plain_rounds`. A library built for any other never does it, and says so when it loads.
 
-| Part | Effect |
-|---|---|
-| `1` | The cached rows that the drafter reads go with its first layer. |
-| `2` | The Engram rows go ahead of layer 0, together with the open index rows, and layer 0 does not wait for the other Mac's half. |
-| `4` | One request's greedy plain step waits for the GPU once, and the first four layers of the next step run behind it. Needs a server that knows `NativeDrafter.plain_rounds`; with a library built for any other it stays off. |
-
-`1` and `2` need not be the same on the two Macs. `4` works only if both have it; otherwise neither uses it. With it each request ends with a `[start]` line in both logs: the plain
-steps, and how many of them were begun early, taken and thrown away.
+It works only if both Macs have it on, otherwise neither does it. With it each request ends with a `[start]` line in both logs at the level `debug`: the
+plain steps, and how many of them were begun early, taken and thrown away. Another request's prompt between two plain steps throws the begun layers away.
 
 ## Files
 
@@ -408,7 +402,7 @@ steps, and how many of them were begun early, taken and thrown away.
 | `config.zig` | claim, config, cache layout, the cut for two ranks |
 | `plugin.zig` | the table the server calls |
 | `src/trunk.zig` | the forward over all layers, load |
-| `src/start.zig` | `HY41TP_START`: what goes to the GPU earlier at the start of a draft round or a plain step |
+| `src/start.zig` | `HY41TP_START`: the first layers of the next plain step, begun behind the one before |
 | `src/rows.zig` | whose token each row of a forward is, its place, its rotary angles |
 | `src/weights.zig` | reads the pack, cut to one rank |
 | `src/streams.zig` | the four residual streams |

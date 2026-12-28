@@ -724,7 +724,7 @@ fn unlike(b: *Bench) !void {
     defer r.end();
     const rank = r.m.base.tp.rank;
     for (0..6) |_| {
-        start.set(if (rank == 0) start.plain else 0);
+        start.set(rank == 0);
         if (rank == 0) try testing.expect(hooks.plain_rounds.?(r.m));
         try testing.expect(try r.play(.{ .who = &.{0}, .cap = 0 }));
         try testing.expectEqual(0, r.ahead(0));
@@ -738,6 +738,8 @@ const Wraps = struct {
     const n_steps = 24;
     var said: [2][n_steps]u32 = undefined;
     var caches: [2]u64 = undefined;
+    var ran: [2]start.Tally = undefined;
+    var layers: [2]u32 = undefined;
 
     fn job(b: *Bench) !void {
         var r: Run = undefined;
@@ -763,6 +765,8 @@ const Wraps = struct {
         }
         try testing.expect(entry.base > before);
         Wraps.caches[rank] = try Left.hash(&r);
+        ran[rank] = counts(&r, 0);
+        Wraps.layers[rank] = layersOf(&r, 0);
     }
 };
 
@@ -821,52 +825,20 @@ test "hy41_tp: two ranks run the same draft rounds" {
     try p.both();
 }
 
-fn startsSame(parts: u8, job: *const fn (*Bench) anyerror!void) !void {
-    defer start.set(null);
-    start.set(parts);
-    start.used = .{};
-    var p: Pair = .{ .job = job };
-    try p.open(.{ .drafts = true }, null);
-    defer p.close();
-    try p.both();
-    try testing.expectEqual(parts & start.history != 0, start.used.history > 0);
-    try testing.expectEqual(parts & start.tables != 0, start.used.tables > 0);
-}
-
-test "hy41_tp: two ranks decode the same however the starts of their rounds are handed to the GPU: part 1" {
-    try startsSame(1, &rounds);
-}
-
-test "hy41_tp: two ranks decode the same however the starts of their rounds are handed to the GPU: part 2" {
-    try startsSame(2, &rounds);
-}
-
-test "hy41_tp: two ranks decode the same however the starts of their rounds are handed to the GPU: both parts" {
-    try startsSame(3, &rounds);
-}
-
-test "hy41_tp: two ranks decode the same however the starts of their rounds are handed to the GPU: both parts, groups that take turns" {
-    try startsSame(3, &keeps);
-}
-
-test "hy41_tp: two ranks decode the same however the starts of their rounds are handed to the GPU: both parts, drafts that are always wrong" {
-    try startsSame(3, &rests);
-}
-
 test "hy41_tp: plain steps begun behind the one before say the same, whatever comes in place of the next" {
     if (!start.hooked) return error.SkipZigTest;
     defer start.set(null);
     defer trunk.submits = true;
     var caches: [2]u64 = undefined;
     // First with nothing handed over before the host asks, then with every fourth layer.
-    for ([_]u8{ 0, 0, start.plain, start.plain | start.history | start.tables }, 0..) |parts, i| {
-        start.set(parts);
+    for ([_]bool{ false, false, true }, 0..) |early, i| {
+        start.set(early);
         trunk.submits = i > 0;
         var p: Pair = .{ .job = &steps };
         try p.open(.{ .drafts = true }, null);
         defer p.close();
         try p.both();
-        if (parts == 0) {
+        if (!early) {
             if (i == 0) caches = Left.caches else try testing.expectEqualDeep(caches, Left.caches);
             for (Left.tallies) |x| for (x) |t| try testing.expectEqualDeep(start.Tally{}, t);
             continue;
@@ -889,7 +861,7 @@ test "hy41_tp: plain steps begun behind the one before say the same, whatever co
 
 /// How many layers a test's plain steps begin; null: none early.
 fn setLayers(n: ?u32) void {
-    start.set(if (n == null) 0 else start.plain);
+    start.set(n != null);
     start.layers = n orelse start.most_layers;
 }
 
@@ -991,7 +963,6 @@ fn ringsSame(layers: []const u32) !void {
         const n: ?u32 = if (i == 0) null else layers[i - 1];
         errdefer std.debug.print("{?d} layers\n", .{n});
         setLayers(n);
-        start.used = .{};
         var p: Pair = .{ .job = &Wraps.job };
         try p.open(.{ .drafts = true }, null);
         defer p.close();
@@ -999,10 +970,10 @@ fn ringsSame(layers: []const u32) !void {
         if (n) |x| {
             try testing.expectEqualDeep(said, Wraps.said);
             try testing.expectEqualDeep(caches, Wraps.caches);
-            // Two launches a layer, all in one hand-over, in each step that took a begun one, on each rank.
-            const taken = 2 * (Wraps.n_steps - 1);
-            try testing.expectEqual(taken, start.used.late_calls);
-            try testing.expectEqual(2 * taken * @as(usize, x), start.used.late);
+            for (Wraps.ran, Wraps.layers) |t, got| {
+                try testing.expectEqualDeep(start.Tally{ .steps = Wraps.n_steps, .begun = Wraps.n_steps, .taken = Wraps.n_steps - 1 }, t);
+                try testing.expectEqual(x, got);
+            }
         } else {
             said = Wraps.said;
             caches = Wraps.caches;
@@ -1194,7 +1165,7 @@ test "hy41_tp: plain steps begin early by themselves on a server with the hook, 
 test "hy41_tp: plain steps of one machine alone begin early too" {
     if (!start.hooked) return error.SkipZigTest;
     defer start.set(null);
-    start.set(start.plain);
+    start.set(true);
     var b: Bench = undefined;
     try b.open(.{ .drafts = true }, null, null);
     defer b.close();
@@ -1302,7 +1273,7 @@ const Joined = struct {
 test "hy41_tp: another request's prompt between two plain steps lets the begun layers go on both ranks, and the words stay" {
     if (!start.hooked) return error.SkipZigTest;
     defer start.set(null);
-    start.set(start.plain);
+    start.set(true);
     for ([_]bool{ false, true }) |x| {
         Joined.joins = x;
         var p: Pair = .{ .job = &Joined.job };
@@ -1343,7 +1314,7 @@ fn noLead(b: *Bench) !void {
 test "hy41_tp: a plain step keeps its token where the next one cannot begin: one machine goes on" {
     if (!start.hooked) return error.SkipZigTest;
     defer start.set(null);
-    start.set(start.plain);
+    start.set(true);
     var b: Bench = undefined;
     try b.open(.{ .drafts = true }, null, null);
     defer b.close();
@@ -1353,7 +1324,7 @@ test "hy41_tp: a plain step keeps its token where the next one cannot begin: one
 test "hy41_tp: where the next plain step cannot begin two ranks refuse the request alike" {
     if (!start.hooked) return error.SkipZigTest;
     defer start.set(null);
-    start.set(start.plain);
+    start.set(true);
     var p: Pair = .{ .job = &noLead };
     try p.open(.{ .drafts = true }, null);
     defer p.close();

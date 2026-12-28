@@ -7,7 +7,6 @@ const kit = @import("mlx_serve");
 const weights = @import("weights.zig");
 const facts = @import("rows.zig");
 const declined = @import("declined.zig");
-const start = @import("start.zig");
 const streams = @import("streams.zig");
 const fast = @import("fast/fast.zig");
 const config = @import("../config.zig");
@@ -282,7 +281,6 @@ pub fn lookup(g: *Graph, cfg: *const Config, c: *const Ctx, tables: []const Tabl
         const both = try weights.exchanged(g, c.tp, own);
         // Not what the GPU makes of them: its queue would wait there for the other rank.
         try facts.handOver(g, xs, both);
-        start.used.tables += 1;
         break :found try weights.joined(g, both, 2);
     } else try weights.gathered(g, c.tp, own, 2);
     const width: c_int = @intCast(cfg.hashWidth());
