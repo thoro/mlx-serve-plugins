@@ -84,6 +84,8 @@ fn Steps(comptime P: type) type {
         vocab: u32,
         /// Prompts come as forwards; else each state just stands at its place.
         reads: bool = true,
+        /// The pause behind layers thrown away stays as the plugin sets it. Without it every step begins, so each event meets begun layers.
+        pauses: bool = false,
         /// What two users' begun layers moved is exchanged.
         exchanged: bool = false,
         /// A kernel with a fault, for all of step `struck` but the layers begun before it, or for those alone.
@@ -148,6 +150,10 @@ fn Steps(comptime P: type) type {
                     try testing.expect(P.drafter.step(m, &f, &out).isOk());
                     o.beside[r][t - 9] = out.round;
                     next[drafter] = out.round.next_token;
+                }
+                if (!o.pauses) {
+                    m.together.lost = 0;
+                    m.together.rest = 0;
                 }
                 try o.step(r, m, t, users[0..o.n], &next);
             }
@@ -254,11 +260,14 @@ fn Steps(comptime P: type) type {
         }
 
         /// `same`, and the counts: every step begins, and those behind the start, the join, the new order, the other token, the stop and the
-        /// second round of drafts take nothing. `begins`: the pack has layers to begin.
+        /// second round of drafts take nothing. `begins`: the pack has layers to begin. With the pause, nothing begins for two steps behind the second
+        /// throw and for six behind the third. Two users throw nothing at the join, for nothing was begun behind the step in front of it.
         fn expect(o: *const @This(), want: *const @This(), rank: usize, begins: bool) !void {
             try o.same(want, rank);
             const got = o.tally[rank];
-            try testing.expectEqualDeep(P.early.Tally.Count{ .ran = count, .begun = if (begins) count - @as(u32, @intFromBool(o.n == 2)) else 0, .taken = if (begins) 6 else 0 }, got.group);
+            const two = @intFromBool(o.n == 2);
+            const begun: u32 = if (o.pauses) 8 - @as(u32, two) else count - @as(u32, two);
+            try testing.expectEqualDeep(P.early.Tally.Count{ .ran = count, .begun = if (begins) begun else 0, .taken = if (!begins) 0 else if (o.pauses) 4 else 6 }, got.group);
             try testing.expectEqual(0, got.again);
         }
 
@@ -366,11 +375,13 @@ pub fn lazy(comptime P: type, comptime pack: anytype, most: usize) !void {
         errdefer std.debug.print("together, a link with the GPU: {d} users, drawn {}\n", .{ n, drawn });
         var want: Steps(P) = .{ .n = n, .today = true, .drawn = drawn, .vocab = m.cfg.vocab_size };
         try want.run(0, m);
-        for ([_]bool{ false, true }) |held| {
+        for ([_]bool{ false, true, false }, [_]bool{ false, false, true }) |held, pauses| {
+            errdefer std.debug.print("together: the host waits {}, pauses {}\n", .{ held, pauses });
             P.early.host_waits = held;
             defer P.early.host_waits = false;
             var got = want;
             got.today = false;
+            got.pauses = pauses;
             try got.run(0, m);
             try got.expect(&want, 0, true);
         }
