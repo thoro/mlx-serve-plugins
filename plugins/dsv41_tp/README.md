@@ -423,18 +423,22 @@ model loads, on the Mac that takes the requests.
 
 `DSV41TP_ROWS` is `1` unless set; `0` turns the forms of 0.6.12 for 2 to 6 rows off. Both Macs need the same value, and any other refuses the load.
 
-`DSV41TP_GAP` is `1` unless set; `0` turns off what one user's draft round starts before the host has read the round before, and the drafter's joined launches. Both Macs need the same
-value, and any other refuses the load. Two things start early:
+`DSV41TP_GAP` is `1` unless set; `0` turns two things off that one user's draft rounds do. Both Macs need the same value, and any other refuses the load.
 
-- The next drafts, behind the trunk: the GPU counts the drafts that stay. The words are the same. A request of fewer than 128 tokens starts them as before.
-- Layer 0 of the next round, behind the drafts, for the token and every draft. The round then takes the rows it verifies, a plain step the first one.
-  A round of fewer rows has layer 0 in the rounding of the full width, so its words can differ from those with `0`.
+- The next drafts go out behind the trunk, before the host has read the round: the GPU counts the drafts that stay. The words are the same. A request of
+  fewer than 128 tokens starts them as before.
+- The drafter runs on the launches that several users' drafts take. It can draft other tokens, and then a round has other rows and can round otherwise.
 
-One user's drafter also runs on the launches that several users' drafts take. Its drafts can differ from those with `0`, a greedy reply's words do not.
+Two M5 Ultra with 80 GPU cores each, 28 December, one user, greedy, µs a round (95 % range), in a trial build on 0.6.11, not in this version:
 
-Greedy requests, requests with a temperature and thinking take the same path. Where the server draws itself (`top_k` together with `top_p`, penalties, a grammar)
-and with several users nothing of this starts. Each request ends with a `[gap]` line in both logs at level `debug`, and the load with one at `info`: what could
-start, what did, and how much was taken, cut and thrown away.
+| Part | Code | Prose |
+|---|---|---|
+| The drafts behind the trunk | -194 (-218 to -170) | -189 (-251 to -128) |
+| The joined launches | -155 (-176 to -134) | -134 (-217 to -52) |
+
+Requests with a temperature and thinking take the same path. Where the server draws itself (`top_k` together with `top_p`, penalties, a grammar) nothing
+starts early, and with several users neither part acts. Each request ends with a `[gap]` line in both logs at level `debug`, and the load with one at
+`info`: how many drafts could start early, did, were taken and thrown away, and the drafter's layers on the joined launches.
 
 ## Changes from 0.5.1 to 0.6.0
 

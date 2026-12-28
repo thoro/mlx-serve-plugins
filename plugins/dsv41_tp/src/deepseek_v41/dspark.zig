@@ -307,13 +307,6 @@ pub fn submitFree(m: *Model, gpa: std.mem.Allocator, st: *State, free: Free, B: 
     return picked;
 }
 
-/// The tokens of a lone request's next round, int32 `[1 + B]`: `id`, then the drafts in `picked`, none read yet.
-pub fn roundIds(sc: *Scope, id: u32, picked: A, B: usize) !A {
-    const pairs = try sc.reshape(picked, &.{ ci(B), 2 });
-    const drafts = try sc.astype(try sc.reshape(try sc.slice(pairs, 1, 0, 1), &.{ci(B)}), .int32);
-    return sc.concat(&.{ try sc.ints(&.{ci(id)}, &.{1}), drafts }, 0);
-}
-
 /// `first` and the states' ends are read off the host's, or for a lone request off `free`.
 fn propose(m: *Model, gpa: std.mem.Allocator, states: []const *State, first: []const u32, B: usize, free: ?Free) !A {
     const d = &m.dspark.?;

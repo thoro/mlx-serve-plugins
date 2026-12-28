@@ -157,89 +157,24 @@ const Ahead = struct {
     }
 };
 
-/// The first layers of a plain step submitted before it (`start`), for the request at `pos` whose next token is `id`; or layer 0 of its next round
-/// (`beginRound`), of `rows` rows: `id` and all the drafts in `Ahead`. Whatever else runs next lets them go.
+/// The first layers of a plain step submitted before it (`start`), for the request at `pos` whose next token is `id`. Whatever else
+/// runs next lets them go.
 const First = struct {
     slot: u32 = 0,
     pos: usize = 0,
     id: u32 = 0,
     there: bool = false,
-    rows: usize = 1,
     begun: dsv41.Begun = .{},
 
     pub fn match(o: *const First, slot: u32, pos: usize, id: u32) ?*const dsv41.Begun {
-        return if (o.there and o.rows == 1 and o.slot == slot and o.pos == pos and o.id == id) &o.begun else null;
-    }
-
-    /// A round's layer 0 where the server rests its drafts: a plain step takes its first row.
-    fn plain(o: *First, s: mlx.mlx_stream, slot: u32, pos: usize, id: u32) !void {
-        if (!o.there or o.rows == 1 or o.slot != slot or o.pos != pos or o.id != id) return;
-        try o.begun.firstRow(gpa, s);
-        o.rows = 1;
-        const l = &gap.counts().layer;
-        l.taken += 1;
-        l.cut += 1;
-        l.plain += 1;
-    }
-
-    /// The layer 0 of the round of `rows` rows at `pos`, whose drafts are those in `Ahead`; the caller's to clear.
-    fn round(o: *First, slot: u32, pos: usize, id: u32, rows: usize) ?dsv41.Begun {
-        if (!o.there or o.rows == 1 or rows > o.rows or o.slot != slot or o.pos != pos or o.id != id) return null;
-        const l = &gap.counts().layer;
-        l.taken += 1;
-        l.cut += @intFromBool(rows < o.rows);
-        defer o.* = .{};
-        return o.begun;
+        return if (o.there and o.slot == slot and o.pos == pos and o.id == id) &o.begun else null;
     }
 
     pub fn clear(o: *First) void {
-        if (o.there and o.rows > 1) gap.counts().layer.thrown += 1;
         o.begun.clear();
         o.there = false;
-        o.rows = 1;
     }
 };
-
-test "dsv41_tp rows, gaps: a round's layer 0 gives its leading rows once, to its own request, and is counted" {
-    defer gap.set(.{});
-    const s = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(s);
-    var sc = dsv41.Scope.init(testing.allocator, s);
-    defer sc.deinit();
-    const c = &gap.counts().layer;
-    const Way = union(enum) { rows: usize, plain, other: [3]u32 };
-    const ways = [_]Way{ .{ .rows = 1 }, .{ .rows = 3 }, .{ .rows = 4 }, .plain, .{ .other = .{ 2, 5, 7 } }, .{ .other = .{ 1, 6, 7 } }, .{ .other = .{ 1, 5, 8 } }, .{ .rows = 5 } };
-    for (ways) |way| {
-        gap.set(.{});
-        var o: First = .{ .slot = 1, .pos = 5, .id = 7, .there = true, .rows = 4 };
-        dsv41.hold(&o.begun.x, try sc.ints(&.{ 10, 11, 12, 13 }, &.{ 4, 1 }));
-        dsv41.hold(&o.begun.pre, try sc.ints(&.{ 20, 21, 22, 23 }, &.{ 4, 1 }));
-        // No plain step's.
-        try testing.expect(o.match(1, 5, 7) == null);
-        var taken: ?dsv41.Begun = switch (way) {
-            .rows => |n| o.round(1, 5, 7, n),
-            .other => |k| o.round(k[0], k[1], k[2], 4),
-            .plain => null,
-        };
-        defer if (taken) |*b| b.clear();
-        if (way == .other) try o.plain(s, way.other[0], way.other[1], way.other[2]);
-        if (way == .plain) {
-            try o.plain(s, 1, 5, 7);
-            const b = o.match(1, 5, 7).?;
-            try testing.expectEqualSlices(c_int, &.{ 1, 1 }, mlx.getShape(b.x));
-            try mlx.check(mlx.mlx_array_eval(b.pre));
-            try testing.expectEqual(20, mlx.mlx_array_data_int32(b.pre).?[0]);
-        }
-        o.clear();
-        const fits = way == .plain or (way == .rows and way.rows <= 4);
-        try testing.expectEqual(way == .rows and way.rows <= 4, taken != null);
-        try testing.expectEqual(@intFromBool(fits), c.taken);
-        try testing.expectEqual(@intFromBool(!fits), c.thrown);
-        try testing.expectEqual(@intFromBool(way == .plain or (way == .rows and way.rows < 4)), c.cut);
-        try testing.expectEqual(@intFromBool(way == .plain), c.plain);
-        try testing.expect(o.begun.x.ctx == null and o.round(1, 5, 7, 4) == null);
-    }
-}
 
 test "dsv41_tp start: an early layer 0 serves only the request, position and token it was submitted for" {
     const o: First = .{ .slot = 1, .pos = 5, .id = 7, .there = true };
@@ -775,9 +710,7 @@ fn openRounds(m: *Model, fs: []const abi.Forward, rounds: []Round, results: []A,
     }
     round_gaps.mark(.picks);
     m.ahead.clear();
-    // Layer 0 went out for these drafts alone.
-    const lone = fs.len == 1 and early == 1;
-    if (!lone) m.first.clear();
+    m.first.clear();
     try dspark.catchUp(m.mdl, gpa, all[0..fs.len]);
     try dspark.draft(m.mdl, gpa, states[0..count], first[0..count], drafts[0..count], width);
     var blocks: [round.max_slots]batch.Block = undefined;
@@ -813,10 +746,7 @@ fn openRounds(m: *Model, fs: []const abi.Forward, rounds: []Round, results: []A,
         }
         round_gaps.mark(.chosen);
     }
-    var begun: ?dsv41.Begun = if (lone) m.first.round(rounds[0].slot, rounds[0].st.n, rounds[0].ids[0], 1 + rounds[0].block.n) else null;
-    defer if (begun) |*b| b.clear();
-    m.first.clear();
-    try batch.verify(m.mdl, gpa, blocks[0..fs.len], results, greedy_mask, if (begun) |*b| b else null);
+    try batch.verify(m.mdl, gpa, blocks[0..fs.len], results, greedy_mask);
 }
 
 /// Commits the round's token and its first `accepted` drafts; the rest leave no trace.
@@ -875,7 +805,6 @@ fn plainRound(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
     defer if (before) |*b| b.deinit(gpa);
     const pick = blk: {
         defer m.first.clear();
-        try m.first.plain(m.s, slot, st.n, id);
         const begun = m.first.match(slot, st.n, id);
         if (begun) |b| if (b.late != null) {
             before = try .of(gpa, st);
@@ -1020,7 +949,6 @@ fn stepRounds(m: *Model, fs: []const abi.Forward, outs: []abi.ForwardOut) !void 
         m.ahead.clear();
         try draftAhead(m, fs, rounds, outs);
     }
-    if (fs.len == 1) try beginRound(m);
     round_gaps.mark(.drafted);
     round_gaps.end(m.mdl.tp.rank);
 }
@@ -1053,24 +981,6 @@ fn takeFreed(m: *Model, f: *const abi.Forward, r: *const Round, out: *const abi.
     if (std.mem.indexOfScalar(u32, f.stop_ids.slice(), next) != null) return m.ahead.clear();
     m.ahead.lanes[0] = .{ .slot = r.slot, .pos = r.st.n, .first = next };
     m.ahead.n = 1;
-}
-
-/// Layer 0 of a lone request's next round goes out behind the drafter, on the round's token and every draft in `ahead`. The host reads
-/// the drafts and cuts them while it runs. Layer 1 reads a table by the drafts' numbers and waits for the host.
-fn beginRound(m: *Model) !void {
-    const a = &m.ahead;
-    if (a.n != 1) return;
-    const lane = a.lanes[0];
-    const st = m.slots.get(lane.slot).?;
-    if (!dsv41.canBegin(m.mdl, st) or 1 + a.width > batch.verify_rows) return;
-    gap.counts().layer.could += 1;
-    if (!gap.on().begun) return;
-    var sc = dsv41.Scope.init(gpa, m.s);
-    defer sc.deinit();
-    const ids = try dspark.roundIds(&sc, lane.first, a.picked, a.width);
-    try batch.begin(m.mdl, gpa, st, ids, &m.first.begun);
-    m.first = .{ .slot = lane.slot, .pos = lane.pos, .id = lane.first, .there = true, .rows = 1 + a.width, .begun = m.first.begun };
-    gap.counts().layer.begun += 1;
 }
 
 /// Submits the drafts the next round needs if every request goes on. One whose next token ends it is left out, and so is a
@@ -1546,28 +1456,12 @@ test "dsv41_tp rows: draft rounds of 2 to 4 users keep each request's bytes in a
     try rows_test.rounds(Driven, fixture.v41ReleaseDsparkFiles);
 }
 
-test "dsv41_tp rows, gaps: drafts and layer 0 begun before the host reads leave tokens and state, behind any prompt and whatever comes between" {
+test "dsv41_tp rows, gaps: drafts begun before the host reads leave tokens and state, behind any prompt and whatever comes between" {
     try gap_test.contexts(Driven, fixture.v41DsparkFiles, false);
 }
 
 test "dsv41_tp rows, gaps: the same on the release kernels" {
     try gap_test.contexts(Driven, fixture.v41ReleaseDsparkFiles, true);
-}
-
-test "dsv41_tp rows, gaps: a round and a plain step on the leading rows of a wider layer 0 have the words they have on their own rows" {
-    try gap_test.cuts(Driven, fixture.v41DsparkFiles);
-}
-
-test "dsv41_tp rows, gaps: the same cuts on the release kernels" {
-    try gap_test.cuts(Driven, fixture.v41ReleaseDsparkFiles);
-}
-
-test "dsv41_tp rows, gaps: the rows of a wider layer 0 are as near to f32 as those of a round's own width" {
-    try gap_test.rounding(Driven, fixture.v41DsparkFiles);
-}
-
-test "dsv41_tp rows, gaps: the same nearness on the release kernels" {
-    try gap_test.rounding(Driven, fixture.v41ReleaseDsparkFiles);
 }
 
 test "dsv41_tp rows, gaps: both ranks of a pair with Engram tables run the same rounds and link calls" {

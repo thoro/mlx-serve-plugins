@@ -6183,14 +6183,6 @@ pub const Begun = struct {
         b.layers = 1;
     }
 
-    /// Of a round's layer 0 (`batch.begin`) the first row, for a plain step in the round's place.
-    pub fn firstRow(b: *Begun, gpa: std.mem.Allocator, s: S) !void {
-        std.debug.assert(b.layers == 1 and b.topk.ctx == null and b.cand.ctx == null);
-        var sc = Scope.init(gpa, s);
-        defer sc.deinit();
-        for ([_]*A{ &b.x, &b.pre }) |x| hold(x, try sc.slice(x.*, 0, 0, 1));
-    }
-
     /// The state goes on behind the begun layers.
     pub fn adopt(b: *const Begun, st: *State) void {
         for (1..b.layers) |li| b.moved[li].write(&st.layers[li]);
