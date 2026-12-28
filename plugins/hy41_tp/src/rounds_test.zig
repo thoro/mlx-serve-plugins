@@ -1330,3 +1330,25 @@ test "hy41_tp: where the next plain step cannot begin two ranks refuse the reque
     defer p.close();
     try p.both();
 }
+
+test "hy41_tp gpu one row: a load of a rank makes the pick's kernels, with the head's second copy and without" {
+    try @import("fast/testkit.zig").needNax();
+    const Later = @import("pair_test.zig").Later;
+    const machine = kit.system.memoryOverrides();
+    const was = machine.*;
+    defer machine.* = was;
+    machine.device_working_set = 1 << 40;
+    fast.head4.kernels.last.handle = null;
+    var b: Bench = undefined;
+    try b.openOn(mlx.gpuStream(), .{ .bits = 4, .released = true, .wide = true, .drafts = true }, &.{ .rank = 0, .world_size = 2, .all_sum = &Later(false).exchange, .all_gather = &Later(true).exchange }, null);
+    defer b.close();
+    try testing.expect(fast.head4.kernels.last.handle != null);
+    const own = &@as(*plugin.Model, @ptrCast(@alignCast(b.t.model))).rounds.?;
+    var g = b.g.scope();
+    defer g.deinit();
+    try testing.expectEqual(5, try own.makePick(&g));
+    own.t.upper = null;
+    fast.small.pick_kernel.handle = null;
+    try testing.expectEqual(2, try own.makePick(&g));
+    try testing.expect(fast.small.pick_kernel.handle != null);
+}

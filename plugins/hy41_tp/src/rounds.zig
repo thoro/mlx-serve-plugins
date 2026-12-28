@@ -520,6 +520,19 @@ pub const Rounds = struct {
         return (try drafter.best(g, r.t.tp, logits, null)).ids;
     }
 
+    /// Has Metal compile what picks a greedy row's token on two ranks (`picked`), on a row of zeros and without the link. How many texts it made.
+    pub fn makePick(r: *const Rounds, g: *Graph) !usize {
+        if (!r.t.tp.active()) return 0;
+        const hidden = try g.zeros(&.{ 1, @intCast(r.t.cfg.hidden_size) }, .bfloat16);
+        if (r.t.upper) |upper| if (try fast.head4.pick(g, r.t.head.codes(), upper, hidden, null, 0)) |own| {
+            try ops.eval(try fast.small.pickOfTwo(g, try g.concat(&.{ own, own }, 0)));
+            return 5;
+        };
+        const own = (try fast.small.pickRow(g, try r.t.head.logits(g, hidden), 0)) orelse return 0;
+        try ops.eval(try fast.small.pickOfTwo(g, try g.concat(&.{ own, own }, 0)));
+        return 2;
+    }
+
     /// Whole rounds of greedy requests. The ranks exchange their best tokens, not their logits.
     fn step(r: *Rounds, fs: []const abi.Forward, outs: []abi.ForwardOut) !void {
         if (fs.len == 1 and fs[0].accept_cap == 0 and fs[0].draft_ids.len == 0 and try r.agreed()) return r.plainStep(&fs[0], &outs[0]);

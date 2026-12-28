@@ -94,6 +94,10 @@ pub const Model = struct {
                 break;
             },
         };
+        if (m.rounds) |*r| made += r.makePick(&g) catch |err| no: {
+            kit.log.info("hy41_tp: the pick's kernels could not be made ({t}): the first greedy reply compiles them\n", .{err});
+            break :no 0;
+        };
         kit.log.info("hy41_tp: {d} kernels for one row made in {d} ms\n", .{ made, kit.util.io_util.nowMsMonotonic(std.Io.Threaded.global_single_threaded.io()) - from });
     }
 
