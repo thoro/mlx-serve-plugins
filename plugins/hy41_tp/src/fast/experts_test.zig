@@ -559,7 +559,7 @@ fn routeWords(g: *l.Graph, to: experts.Route) ![3 * topk]u32 {
     return out;
 }
 
-test "hy41_tp gpu experts: a row alone is routed in one launch with the words of the three that more rows take" {
+test "hy41_tp gpu experts: one row is routed in two launches with the words of the three that more rows take" {
     try tk.needNax();
     var host = tk.Host.init(44);
     defer host.deinit();
@@ -609,12 +609,12 @@ test "hy41_tp gpu experts: a row alone is routed in one launch with the words of
     try t.expect(moved > 0);
 }
 
-test "hy41_tp gpu experts: of equal scores a row alone picks those that more rows pick, in their order" {
+test "hy41_tp gpu experts: of equal scores one row picks those that more rows pick, in their order" {
     try tk.needNax();
     var host = tk.Host.init(78);
     defer host.deinit();
     const random = host.prng.random();
-    var moved: [2]usize = @splat(0);
+    var seen: [5]usize = @splat(0);
     for (0..20) |round| {
         var g = l.Graph.init(t.allocator, tk.stream());
         defer g.deinit();
@@ -648,16 +648,25 @@ test "hy41_tp gpu experts: of equal scores a row alone picks those that more row
         const logits = try ff.affinities(&g, try g.astype(router, .float32), try g.astype(row, .float32));
         const apart = try routeWords(&g, (try experts.route(&g, logits, by, 3.998)) orelse return error.Declined);
         try t.expectEqualSlices(u32, &apart, &try routeWords(&g, (try experts.routeRow(&g, router, row, by, 3.998)) orelse return error.Declined));
-        // The faults: the lanes are added in another order; of equal keys in a lane the later expert goes first.
-        for ([_][2][]const u8{ .{ "ushort(16 >> n)", "ushort(1 << n)" }, .{ "if (mine[i] > top)", "if (mine[i] >= top)" } }, &moved) |f, *m| {
-            const held = experts.row_route_kernel;
-            experts.row_route_kernel = try host.faulty(&held, f[0], f[1]);
-            defer experts.row_route_kernel = held;
+        // The faults: the lanes are added in another order; half of each group is not looked at; the best group is not compared; of equal keys
+        // the later expert goes first; a weight is its neighbour's.
+        for ([_]struct { *l.Kernel, []const u8, []const u8 }{
+            .{ &experts.row_route_kernel, "ushort(16 >> n)", "ushort(1 << n)" },
+            .{ &experts.row_route_kernel, "i < 8; ++i) top", "i < 4; ++i) top" },
+            .{ &experts.row_route_kernel, "int q = 0; q < 32;", "int q = 2; q < 32;" },
+            .{ &experts.row_route_kernel, "w[i] < me", "w[i] > me" },
+            .{ &experts.route_weights_kernel, "sigmoids[lane]", "sigmoids[lane ^ 1]" },
+        }, &seen) |f, *m| {
+            const held = f[0].*;
+            f[0].* = try host.faulty(&held, f[1], f[2]);
+            defer f[0].* = held;
             const other = try routeWords(&g, (try experts.routeRow(&g, router, row, by, 3.998)) orelse return error.Declined);
             m.* += @intFromBool(!std.mem.eql(u32, &apart, &other));
         }
     }
-    try t.expect(moved[0] > 0 and moved[1] >= 4);
+    errdefer std.debug.print("faults seen in {any} of 20 rounds\n", .{seen});
+    try t.expect(seen[0] > 0);
+    for (seen[1..]) |m| try t.expect(m >= 4);
 
     // Another number of experts goes the way of more rows.
     var g = l.Graph.init(t.allocator, tk.stream());

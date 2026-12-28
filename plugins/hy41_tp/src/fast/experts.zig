@@ -143,12 +143,19 @@ pub fn route(g: *Graph, logits: Array, bias: Array, scale: f32) !?Route {
 
 pub var row_route_kernel: l.Kernel = .{
     .name = "hy41tp_route_row",
-    .inputs = &.{ "x", "w", "bias", "scale", "counter" },
-    .outputs = &.{ "ids", "weights", "twice", "logits" },
+    .inputs = &.{ "x", "w", "bias", "counter" },
+    .outputs = &.{ "ids", "sigmoids", "twice", "logits" },
     .body = @embedFile("kernels/route_row.metal"),
 };
 
-/// `route` of the logits `x @ router.T` in one launch, for one row `x` BF16 `[1, D]` and a `router` in BF16 `[512, D]`, as the release has it: the
+pub var route_weights_kernel: l.Kernel = .{
+    .name = "hy41tp_route_weights",
+    .inputs = &.{ "sigmoids", "scale" },
+    .outputs = &.{"weights"},
+    .body = @embedFile("kernels/route_weights.metal"),
+};
+
+/// `route` of the logits `x @ router.T` in one launch and a small one for the weights, for one row `x` BF16 `[1, D]` and a `router` in BF16 `[512, D]`, as the release has it: the
 /// words of MLX's F32 product and of the kit's kernel behind it. Null where it does not serve the call.
 pub fn routeRow(g: *Graph, router: Array, x: Array, bias: Array, scale: f32) !?Route {
     const sh = kit.mlx_ops.shape(router);
@@ -159,10 +166,11 @@ pub fn routeRow(g: *Graph, router: Array, x: Array, bias: Array, scale: f32) !?R
     // The threadgroups count themselves in here, so each launch needs its own. Under 8 numbers MLX would hand them over by value.
     const counter = try g.fromSlice(u32, &@as([8]u32, @splat(0)), &.{8});
     const picks: [2]c_int = .{ 1, topk };
-    const out = try l.launch(g, &row_route_kernel, &.{ x, router, bias, try g.fromSlice(f32, &.{scale}, &.{1}), counter }, .{ .grid = .{ sh[0] * 16, 1, 1 }, .group = 128 }, &.{ .{ "E", sh[0] }, .{ "D", sh[1] } }, 4, .{
+    const out = try l.launch(g, &row_route_kernel, &.{ x, router, bias, counter }, .{ .grid = .{ sh[0] * 16, 1, 1 }, .group = 128 }, &.{ .{ "E", sh[0] }, .{ "D", sh[1] } }, 4, .{
         .{ &picks, .uint32 }, .{ &picks, .float32 }, .{ &picks, .uint32 }, .{ sh[0..1], .float32 },
     });
-    return .{ .ids = out[0], .weights = out[1], .twice = out[2] };
+    const weights = try l.launch(g, &route_weights_kernel, &.{ out[1], try g.fromSlice(f32, &.{scale}, &.{1}) }, .{ .grid = .{ 32, 1, 1 }, .group = 32 }, &.{}, 1, .{.{ &picks, .float32 }});
+    return .{ .ids = out[0], .weights = weights[0], .twice = out[2] };
 }
 
 var plan_kernel: l.Kernel = .{
