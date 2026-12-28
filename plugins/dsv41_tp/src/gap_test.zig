@@ -59,6 +59,8 @@ fn Story(comptime P: type) type {
         rounds: [2][most]abi.Round = @splat(@splat(.{})),
         left: [2][most]u64 = @splat(@splat(0)),
         counts: [2]gap.Counts = @splat(.{}),
+        /// Rounds of the drafter that read none of its drafts.
+        bare: [2]u32 = @splat(0),
 
         fn begin(o: *const Self, m: *P.Model, slot: u32) !u32 {
             if (o.n == 0) {
@@ -79,6 +81,7 @@ fn Story(comptime P: type) type {
             gap.set(o.parts);
             defer gap.set(.{});
             m.ahead.clear();
+            o.bare[r] = 0;
             const block = m.mdl.dspark.?.block;
             var at: [2]u32 = undefined;
             var next: [2]u32 = .{ 2, 5 };
@@ -132,7 +135,15 @@ fn Story(comptime P: type) type {
                     return error.Round;
                 }
                 got.* = out.round;
-                if (kind == .stop and m.ahead.n == 0) try testing.expectEqual(stop[0], got.next_token);
+                if (f.accept_cap > 0 and f.draft_ids.len == 0) {
+                    // Behind drafts nobody believed in a plain step comes: nothing is begun for a round that will not be. Behind all others it is.
+                    const ends = kind == .stop and stop[0] == got.next_token;
+                    try testing.expectEqual(@as(usize, @intFromBool(got.rows > 1 and !ends)), m.ahead.n);
+                    if (got.rows == 1) {
+                        try testing.expect(!m.ahead.sent);
+                        o.bare[r] += 1;
+                    }
+                }
                 next[i] = got.next_token;
                 at[i] = @intCast(got.position);
                 const st = m.slots.get(slot).?;
@@ -191,6 +202,7 @@ fn Story(comptime P: type) type {
 pub fn cpuRounds(comptime P: type, pair: *pair_test.Pair(P)) !void {
     const laws = [_]sampled.Law{ .{}, .{ .temperature = 1.5 }, .{ .temperature = 1.5, .top_p = 0.7 }, .{ .temperature = 1.5, .top_k = 3 }, .{ .temperature = 3, .min_p = 0.5 }, .{ .temperature = 1.5, .top_p = 0.2 } };
     var left_open: u32 = 0;
+    var bare: u32 = 0;
     var kept: u32 = 0;
     for (laws, 0..) |law, l| for ([_][]const Kind{ &whole, &cut, &@as([most]Kind, @splat(.draft)) }, 0..) |plan, w| for (0..if (l == 0) 1 else 3) |seed| {
         errdefer std.debug.print("gap: law {d}, plan {d}, seed {d}\n", .{ l, w, seed });
@@ -207,12 +219,14 @@ pub fn cpuRounds(comptime P: type, pair: *pair_test.Pair(P)) !void {
         const c = &got.counts[0];
         try testing.expect(c.drafts.begun == c.drafts.could and c.drafts.taken > 0 and c.drafts.thrown > 0);
         try testing.expect(want.counts[0].drafts.could == c.drafts.could and want.counts[0].drafts.begun == 0);
-        // The last round's are always thrown.
-        if (w == 2) left_open += c.drafts.thrown - 1;
+        // The last round's, if it began any, are always thrown.
+        if (w == 2) left_open += c.drafts.thrown -| 1;
         for (&got.rounds[0]) |*x| kept += x.accepted;
+        try testing.expectEqual(want.bare[0], got.bare[0]);
+        bare += got.bare[0];
     };
     std.debug.print("GAP {d} drafts kept, {d} times the host drew a row and the drafts went\n", .{ kept, left_open });
-    try testing.expect(kept > 0 and left_open > 0);
+    try testing.expect(kept > 0 and left_open > 0 and bare > 0);
     // The GPU's word or place is not the host's.
     for ([_]Fault{ .token, .place }) |fault| {
         var bad: Story(P) = .{ .plan = &@as([4]Kind, @splat(.draft)), .parts = freed, .fault = fault };

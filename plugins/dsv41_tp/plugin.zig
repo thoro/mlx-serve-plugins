@@ -957,7 +957,8 @@ fn stepRounds(m: *Model, fs: []const abi.Forward, outs: []abi.ForwardOut) !void 
 /// the GPU, and no host reads anything in between. Whether they went.
 fn draftFreed(m: *Model, rounds: []const Round, best: A) !bool {
     const r = &rounds[0];
-    if (rounds.len != 1 or !r.drafted or !dspark.canFree(m.mdl, r.st, r.st.verify.?.n0)) return false;
+    // A round that read none of its drafts: a plain step comes next, as in `draftAhead`.
+    if (rounds.len != 1 or !r.drafted or r.block.n == 0 or !dspark.canFree(m.mdl, r.st, r.st.verify.?.n0)) return false;
     gap.counts().drafts.could += 1;
     if (!gap.on().freed) return false;
     const a = &m.ahead;
