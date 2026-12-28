@@ -72,7 +72,7 @@ pub const Format = struct {
     rounded: bool = false,
     /// The release's widths, codes drawn at random (`wide_json`); needs `bits`.
     wide: bool = false,
-    /// With `wide`: half of the heads, as each machine of a pair has them.
+    /// With `wide`: half of the heads, as each machine of a pair has them. A link halves them once more.
     half: bool = false,
 };
 

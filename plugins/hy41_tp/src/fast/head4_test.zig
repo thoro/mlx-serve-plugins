@@ -233,7 +233,10 @@ test "hy41_tp gpu one row, head4: a rank's half of the release's head" {
     var held = l.Graph.init(t.allocator, tk.stream());
     defer held.deinit();
     const w = try m.arrays(&held, &.{n});
+    const io = std.Io.Threaded.global_single_threaded.io();
+    const from = kit.util.io_util.nowMsMonotonic(io);
     const u: head4.Upper = (try head4.Upper.of(&held, w)).?;
+    std.debug.print("head4: the copy of a rank's half of the release's head is made in {d} ms\n", .{kit.util.io_util.nowMsMonotonic(io) - from});
     for (0..6) |i| {
         var g = held.scope();
         defer g.deinit();

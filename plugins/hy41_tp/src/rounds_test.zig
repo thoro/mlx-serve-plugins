@@ -1115,14 +1115,15 @@ fn insideSame(gpu: bool, rank: u32) !void {
             rings.* = own;
         };
         const link: kit.abi.plugin.DistOps = .{ .rank = rank, .world_size = 2, .all_sum = &Later(false).exchange, .all_gather = &Later(true).exchange };
-        const pack: fixture.Format = .{ .bits = 4, .released = true, .wide = gpu, .half = gpu, .drafts = true };
+        // All heads of the release: the link halves them, and a rank has the 16 and 32 that the kernels of one row serve.
+        const pack: fixture.Format = .{ .bits = 4, .released = true, .wide = gpu, .drafts = true };
         var b: Bench = undefined;
         if (gpu) try b.openOn(mlx.gpuStream(), pack, &link, null) else try b.open(pack, &link, null);
         defer b.close();
         if (gpu) {
             // The words of the whole head, then of its second copy, with the banned word's mask.
             const upper = &@as(*plugin.Model, @ptrCast(@alignCast(b.t.model))).rounds.?.t.upper;
-            try testing.expect(upper.* != null);
+            if (upper.* == null) return error.NoSecondCopyOfTheHead;
             if (!inside) upper.* = null;
             fast.head4.kernels.last.handle = null;
             fast.indexer.late_kernel.handle = null;
@@ -1132,7 +1133,7 @@ fn insideSame(gpu: bool, rank: u32) !void {
         if (gpu) {
             try testing.expectEqual(inside, fast.head4.kernels.last.handle != null);
             // No context here is long enough to pick groups: the index rows wait for the query.
-            try testing.expect(fast.indexer.late_kernel.handle != null);
+            if (fast.indexer.late_kernel.handle == null) return error.IndexRowsDidNotWait;
         }
         // Two sums a layer: of 12 steps, and of the 2 begun layers that nothing took at the other token and at the end. The dense layer's do not ring.
         const sums = 2 * (12 * layers + 2 * 2);
