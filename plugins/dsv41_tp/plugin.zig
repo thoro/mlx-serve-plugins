@@ -21,6 +21,7 @@ const round = @import("src/deepseek_v41/round.zig");
 const round_gaps = @import("src/deepseek_v41/round_gaps.zig");
 const early_work = @import("src/deepseek_v41/start.zig");
 const narrow = @import("src/deepseek_v41/narrow.zig");
+const group_index = @import("src/deepseek_v41/group_index.zig");
 const gap = @import("src/deepseek_v41/gap.zig");
 const inside = @import("src/deepseek_v41/inside.zig");
 const late_rows = @import("src/deepseek_v41/late_rows.zig");
@@ -502,8 +503,10 @@ fn agreeToLoad(mine: Readiness, drafts: bool, out: *Verdict) !?usize {
     const few = narrow.read();
     const ahead = gap.read();
     const grouped = early_work.readTogether();
+    const by_kind = group_index.read();
     const switches = [4]u8{ early, few, ahead, grouped };
-    const row = [check_words]i32{ check_magic, @bitCast(plan_word), @intFromBool(drafts), expert_vote.Setting.requested().word(), kernels[0], kernels[1], @bitCast(switches), @backingInt(mine) };
+    const more = [4]u8{ @intFromBool(drafts), by_kind, 0, 0 };
+    const row = [check_words]i32{ check_magic, @bitCast(plan_word), @bitCast(more), expert_vote.Setting.requested().word(), kernels[0], kernels[1], @bitCast(switches), @backingInt(mine) };
     var all: [2 * check_words]i32 = undefined;
     try gatherWords(&row, &all);
     for ([_][]const i32{ all[0..check_words], all[check_words..] }, 0..) |peer, i| {
@@ -513,6 +516,11 @@ fn agreeToLoad(mine: Readiness, drafts: bool, out: *Verdict) !?usize {
         }
         if (peer[1] != row[1]) {
             out.* = Verdict.refuse(.unsupported, "dsv41_tp: the two Macs run different builds of this plugin");
+            return null;
+        }
+        const theirs_more: [4]u8 = @bitCast(peer[2]);
+        if (theirs_more[1] != by_kind or by_kind == group_index.unknown) {
+            out.* = Verdict.refuse(.unsupported, "dsv41_tp: DSV41TP_INDEX must be 0 or 1, the same on both Macs");
             return null;
         }
         if (peer[2] != row[2]) {
@@ -1483,6 +1491,7 @@ const gap_test = @import("src/gap_test.zig");
 const head4_test = @import("src/head4_test.zig");
 const ahead_test = @import("src/ahead_test.zig");
 const together_test = @import("src/together_test.zig");
+const group_test = @import("src/group_test.zig");
 const inside_test = if (inside.known) @import("src/inside_test.zig") else struct {};
 
 fn noCollective(_: ?*anyopaque, _: abi.Array, _: *abi.Array) callconv(.c) Verdict {
@@ -1651,6 +1660,7 @@ test "dsv41_tp: the host's weight load accepts a pack this plugin keeps nothing 
 test "dsv41_tp: one rank's refusal refuses the load on both, by name, before a weight is read" {
     defer early_work.set(false);
     defer narrow.set(false);
+    defer group_index.set(false);
     defer gap.set(.{});
     var out: Verdict = .ok;
     dist = .{ .rank = 0, .world_size = 2, .all_sum = &noCollective, .all_gather = fakeGather(0) };
@@ -1667,6 +1677,12 @@ test "dsv41_tp: one rank's refusal refuses the load on both, by name, before a w
     try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
     try testing.expectEqual(Verdict.Code.unsupported, out.code);
     try testing.expect(std.mem.indexOf(u8, out.why.slice(), "mtp setting") != null);
+    // The order of many users' index work stands above it in the same word.
+    out = .ok;
+    dist.all_gather = fakeGatherAt(check_words - 3, 1 << 8);
+    try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
+    try testing.expectEqual(Verdict.Code.unsupported, out.code);
+    try testing.expect(std.mem.indexOf(u8, out.why.slice(), "DSV41TP_INDEX") != null);
     out = .ok;
     dist.all_gather = fakeGatherAt(check_words - 7, 1);
     try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
@@ -1802,6 +1818,7 @@ fn gatherKernels(ctx: ?*anyopaque, x: abi.Array, out: *abi.Array) callconv(.c) V
 test "dsv41_tp: two Macs that would pick different kernels refuse the load by name" {
     defer early_work.set(false);
     defer narrow.set(false);
+    defer group_index.set(false);
     defer gap.set(.{});
     const mine: device.Device = .{ .gen = 17, .dies = 2, .nax = true, .os = .{ 27, 0 }, .gpu_cores = 80 };
     var cases: [6]struct { other: device.Device, why: []const u8 } = @splat(.{ .other = mine, .why = "" });
@@ -2016,6 +2033,14 @@ test "dsv41_tp together: the same for 2 to 32 users on the release kernels" {
 
 test "dsv41_tp together: a step's trunk and its begun layers both run the launches of few rows, where those serve" {
     try together_test.forms(Driven, fixture.v41ReleaseWholeFiles);
+}
+
+test "dsv41_tp group index: many users' index work by kind leaves the words and states it leaves user by user" {
+    try group_test.words(Driven, fixture.v41ReleasePickFiles);
+}
+
+test "dsv41_tp group index: the same in many users' plain steps and the layers begun early" {
+    try together_test.byKind(Driven, fixture.v41ReleasePickFiles);
 }
 
 test "dsv41_tp together: the server sends groups only with both settings on" {

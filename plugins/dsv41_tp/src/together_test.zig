@@ -12,6 +12,7 @@ const pair_test = @import("pair_test.zig");
 const ahead_test = @import("ahead_test.zig");
 const draft_test = @import("draft_test.zig");
 const narrow = @import("deepseek_v41/narrow.zig");
+const group_index = @import("deepseek_v41/group_index.zig");
 const Faulty = @import("rows_test.zig").Faulty;
 const Group = pair_test.Group;
 const testing = std.testing;
@@ -443,5 +444,42 @@ pub fn forms(comptime P: type, comptime pack: anytype) !void {
             try testing.expectEqual(narrow.users(n, n), want.left[0][at] != bad.left[0][at]);
             try testing.expectEqual(6, bad.tally[0].group.taken);
         };
+    }
+}
+
+/// Many users with their index work by kind (group_index.zig): what user by user leaves. The layers begun early run it too.
+pub fn byKind(comptime P: type, comptime pack: anytype) !void {
+    if (comptime !P.early.groups) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    var pair: pair_test.Pair(P) = undefined;
+    try pair.open(pack, true);
+    defer pair.close();
+    P.early.eager_link = false;
+    P.dist.* = .{ .rank = 0, .world_size = 2, .all_sum = ahead_test.Echo.call(false), .all_gather = ahead_test.Echo.call(true) };
+    defer group_index.set(false);
+    const m = pair.ranks[0];
+    // One of 9 users leaves for a step: every step has 8 and more.
+    for ([_]usize{ 9, 32 }) |n| {
+        errdefer std.debug.print("together: {d} users, index work by kind\n", .{n});
+        group_index.set(false);
+        var want: Steps(P) = .{ .n = n, .today = true, .drawn = true, .vocab = m.cfg.vocab_size };
+        try want.run(0, m);
+        try testing.expectEqual(0, group_index.ran);
+        group_index.set(true);
+        var plain = want;
+        try plain.run(0, m);
+        try plain.same(&want, 0);
+        const steps = group_index.ran;
+        group_index.set(true);
+        var good = want;
+        good.today = false;
+        try good.run(0, m);
+        try good.expect(&want, 0, true);
+        // Every layer of a step once, and those begun in vain on top.
+        const count = good.tally[0].group;
+        const vain = count.begun - count.taken;
+        errdefer std.debug.print("layers by kind: {d} without early work, {d} with it, {d} begun in vain\n", .{ steps, group_index.ran, vain });
+        try testing.expect(steps > 0 and vain > 0 and group_index.ran > steps);
+        try testing.expectEqual(0, (group_index.ran - steps) % vain);
     }
 }

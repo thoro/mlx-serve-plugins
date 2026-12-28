@@ -469,6 +469,17 @@ pub fn v41ReleaseListFiles(a: std.mem.Allocator, seed: u64) ![]const File {
     return releaseEngramFiles(a, seed, true, release_lists);
 }
 
+/// `v41ReleaseDsparkFiles` whose rows pick 8 keys and keep 128 before blocks are cut: prompts of some tens of tokens have more keys than picks, and
+/// caches of 64 rows grow before blocks are cut.
+pub fn v41ReleasePickFiles(a: std.mem.Allocator, seed: u64) ![]const File {
+    const config = comptime blk: {
+        @setEvalBranchQuota(200_000);
+        const t = swapped(release_dspark_config, "\"index_topk\": 4", "\"index_topk\": 8");
+        break :blk swapped(t, "\"candidate_topk_blocks\": 2", "\"candidate_topk_blocks\": 16");
+    };
+    return v41ReleasePack(a, seed, config, 2, true, false, false, .{});
+}
+
 /// `v41ReleaseFiles` with `release_lists`.
 pub fn v41ReleaseListTrunkFiles(a: std.mem.Allocator, seed: u64) ![]const File {
     return v41ReleasePack(a, seed, comptime releaseConfig(release_lists), 0, false, false, false, release_lists);

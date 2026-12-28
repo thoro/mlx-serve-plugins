@@ -27,6 +27,7 @@ const expert_vote = @import("expert_vote.zig");
 const dspark = @import("dspark.zig");
 const dkern = @import("decode/decode.zig");
 const narrow = @import("narrow.zig");
+const group_index = @import("group_index.zig");
 const early_work = @import("start.zig");
 const late_rows = @import("late_rows.zig");
 const wob = @import("decode/wo_b.zig");
@@ -312,7 +313,7 @@ fn cut(n: usize, most: usize, i: usize) ?[2]usize {
 
 /// What crosses layers in a step: every row of the stream and its mix in one array each (`sp`, one span for the
 /// batch), and the picks each row's layers hand down.
-const Step = struct {
+pub const Step = struct {
     slots: usize,
     /// Row k is `states[k]`'s token at position `at[k]`.
     states: []const *State,
@@ -325,9 +326,12 @@ const Step = struct {
     cands: [max_rows]A = @splat(none),
     /// The candidate blocks of a run of rows picked together, at its first row; `cands` holds each row's own.
     run_cands: [max_rows]A = @splat(none),
+    /// The picks of a request's rows from this one on, in one array; `topks` holds each row's own.
+    lists: [max_rows]A = @splat(none),
 
     fn deinit(b: *Step) void {
-        for (b.topks[0..b.states.len], b.cands[0..b.states.len], b.run_cands[0..b.states.len]) |*t, *c, *r| {
+        for (b.topks[0..b.states.len], b.cands[0..b.states.len], b.run_cands[0..b.states.len], b.lists[0..b.states.len]) |*t, *c, *r, *l| {
+            dsv41.hold(l, none);
             dsv41.hold(t, none);
             dsv41.hold(c, none);
             dsv41.hold(r, none);
@@ -365,6 +369,7 @@ const Step = struct {
     fn keep(b: *Step, k: usize, sh: *const dsv41.Shared) void {
         dsv41.hold(&b.topks[k], sh.topk);
         dsv41.hold(&b.cands[k], sh.cand);
+        dsv41.hold(&b.lists[k], none);
     }
 
     /// The candidate blocks of `n` rows from `k`, `[n, kb]`: as their launch left them, else joined; none where the rows
@@ -394,6 +399,7 @@ const Step = struct {
         dsv41.hold(&b.run_cands[k], sh.cand);
         for (k..k + n, out[0..n], 0..) |row_k, rd, i| {
             dsv41.hold(&b.topks[row_k], rd.topk);
+            dsv41.hold(&b.lists[row_k], none);
             dsv41.hold(&b.cands[row_k], if (sh.cand.ctx != null) try sc.slice(sh.cand, 0, i, i + 1) else none);
         }
         return n;
@@ -868,6 +874,9 @@ fn fusedAttention(sc: *Scope, m: *Model, b: *Step, li: usize, x: A, sa: *Split) 
     // key and row caches, since the picks of the row before it still read them.
     const blocks = grouped or (b.slots == 1 and N > 1 and solo == null);
     var reads: [max_rows]dsv41.FusedReads = undefined;
+    if (grouped) if (joined) |*all| if (try group_index.reads(sc, m, b, li, all, reads[0..N])) {
+        return joinedOut(sc, m, b, li, rows[0..N], reads[0..N], all.q);
+    };
     // Rows below this one have their picks from a launch they shared.
     var picked: usize = 0;
     for (b.states, rows[0..N], reads[0..N], 0..) |st, *rw, *rd, k| {

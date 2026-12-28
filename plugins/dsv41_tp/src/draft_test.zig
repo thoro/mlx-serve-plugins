@@ -38,24 +38,47 @@ fn add(h: *std.hash.Wyhash, x: A, s: mlx.mlx_stream) !void {
 /// pooling groups, the history, the drafter's windows and the rows they lack. A ring's slots past the window hold what a rewind left there,
 /// a drafter's slots of the rows it lacks what was there before them.
 pub fn digest(m: *const dsv41.Dsv41Model, st: *const dsv41.State) !u64 {
+    var all: std.ArrayList(u64) = .empty;
+    defer all.deinit(gpa);
+    try digests(m, st, gpa, &all);
+    return std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(all.items));
+}
+
+/// What `digests` leaves of each layer, in this order; behind the layers the drafter's windows, the rows they lack, and the history.
+pub const layer_parts = [_][]const u8{ "window", "pooled rows", "index keys", "open group" };
+
+/// `digest` part by part.
+pub fn digests(m: *const dsv41.Dsv41Model, st: *const dsv41.State, a: std.mem.Allocator, out: *std.ArrayList(u64)) !void {
     var sc = dsv41.Scope.init(gpa, m.s);
     defer sc.deinit();
-    var h = std.hash.Wyhash.init(0);
     const lo = st.n - @min(st.n, m.cfg.sliding_window);
-    h.update(std.mem.asBytes(&st.n));
-    h.update(std.mem.sliceAsBytes(st.hist.items));
     for (st.layers) |*ls| {
+        var h = std.hash.Wyhash.init(0);
         if (st.n > 0) try add(&h, try ls.win.read(&sc, lo, st.n), m.s);
-        for ([_]?dsv41.Rows{ ls.comp, ls.idx_k }) |rows| if (rows) |r| {
-            h.update(std.mem.asBytes(&r.used));
-            if (r.used > 0) try add(&h, try sc.slice(r.buf, 0, 0, r.used), m.s);
-        };
+        try out.append(a, h.final());
+        for ([_]?dsv41.Rows{ ls.comp, ls.idx_k }) |rows| {
+            h = .init(0);
+            if (rows) |r| {
+                h.update(std.mem.asBytes(&r.used));
+                if (r.used > 0) try add(&h, try sc.slice(r.buf, 0, 0, r.used), m.s);
+            }
+            try out.append(a, h.final());
+        }
+        h = .init(0);
         for ([_]A{ ls.pend_kv, ls.pend_gate }) |x| if (x.ctx != null) try add(&h, x, m.s) else h.update("none");
+        try out.append(a, h.final());
     }
+    var h = std.hash.Wyhash.init(0);
     const written = st.n - st.late.items.len;
     if (written > lo) for (st.ds) |r| try add(&h, try r.read(&sc, lo, written), m.s);
+    try out.append(a, h.final());
+    h = .init(0);
     for (st.late.items) |l| try add(&h, try sc.slice(l.main, 0, l.row, l.row + 1), m.s);
-    return h.final();
+    try out.append(a, h.final());
+    h = .init(0);
+    h.update(std.mem.asBytes(&st.n));
+    h.update(std.mem.sliceAsBytes(st.hist.items));
+    try out.append(a, h.final());
 }
 
 /// A verify of every length, kept to every length, leaves `mdl`'s state as the kept rows alone leave it. Random rows stand for

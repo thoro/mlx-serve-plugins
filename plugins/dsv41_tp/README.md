@@ -200,6 +200,8 @@ Prompts of 256K and 512K tokens were last measured for [`pair-20261227`](https:/
 - **Plain steps of 2 to 4 users** also run the launches that one user's rounds got in 0.6.12, and the input and query launch of such a round. The words
   round otherwise. `DSV41TP_ROWS=0` turns them off, with one user's.
 - **One user's rounds with drafts**: the next drafts start behind the trunk, and the drafter runs on joined launches. See `DSV41TP_GAP` below.
+- **8 users and more**, plain steps and rounds with drafts: the attention's index work goes a kind of launch at a time, for all users, and no longer user
+  by user. The words are the same. `DSV41TP_INDEX=0` turns it off.
 - No drafts are started behind a round that read none of its own: a plain step comes next.
 - Late rows of the Engram tables are read without the server's safetensors reader.
 
@@ -214,6 +216,9 @@ Two M5 Ultra with 80 GPU cores each, 28 December, new code, plain steps, in tria
 
 At 8 users the input and query launch lost about 0.4 ms a step in a short run (48 replies), and the other two showed no sure gain.
 The third column is the mean of three loads, with drafts off, greedy and with a temperature. The ranges are 95 %.
+
+The index work of 8, 16 and 32 users, with drafts and without, contexts of 1,200 to 7,500 tokens: 1.7 % (±0.7) less time a token over 16 cells, in a trial
+build without the early start of the next step.
 
 ## Changes from 0.6.11 to 0.6.12
 
@@ -470,6 +475,9 @@ Requests with a temperature and thinking take the same path. Where the server dr
 starts early, and with several users neither part acts. Each request ends with a `[gap]` line in both logs at level `debug`, and the load with one at
 `info`: how many drafts could start early, did, were taken and thrown away, and the drafter's layers on the joined launches.
 
+`DSV41TP_INDEX` is `1` unless set; `0` gives 8 users and more the index work user by user again, in the same words. Both Macs need the same value, and any
+other refuses the load. A layer stays user by user in a step where a user's keys are so many that blocks of them are picked first.
+
 ## Changes from 0.5.1 to 0.6.0
 
 Against 0.5.1 without any setting, each of these can change the tokens of a reply:
@@ -478,8 +486,8 @@ Against 0.5.1 without any setting, each of these can change the tokens of a repl
 - A longer prompt continues from a shorter saved one. 0.5.1 read it cold.
 - What `DSV41TP_SPEED=all` turned on is always on, so rounds of many requests round as they did under it.
 
-`DSV41TP_EXPERT_VOTE`, `DSV41TP_START`, `DSV41TP_SAMPLED`, `DSV41TP_ROWS`, `DSV41TP_GAP` and
-`DSV41TP_TOGETHER` are the only variables left. The others have no effect.
+`DSV41TP_EXPERT_VOTE`, `DSV41TP_START`, `DSV41TP_SAMPLED`, `DSV41TP_ROWS`, `DSV41TP_GAP`,
+`DSV41TP_TOGETHER` and `DSV41TP_INDEX` are the only variables left. The others have no effect.
 
 ## How it is split
 

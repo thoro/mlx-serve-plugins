@@ -623,7 +623,7 @@ pub const Dsv41Model = struct {
         return if (t < self.token_map.len) self.token_map[t] else 0;
     }
 
-    fn isKvSource(self: *const Dsv41Model, l: usize) bool {
+    pub fn isKvSource(self: *const Dsv41Model, l: usize) bool {
         return l < self.n_layers and (self.cfg.dsv41_kv_sources >> @intCast(l)) & 1 != 0;
     }
     fn isIndexSource(self: *const Dsv41Model, l: usize) bool {
@@ -634,14 +634,14 @@ pub const Dsv41Model = struct {
     }
     /// The latest layer at or above `l` that matches `pred` (config parse
     /// proved one exists wherever a compressed layer asks).
-    fn latest(self: *const Dsv41Model, l: usize, comptime pred: fn (*const Dsv41Model, usize) bool) usize {
+    pub fn latest(self: *const Dsv41Model, l: usize, comptime pred: fn (*const Dsv41Model, usize) bool) usize {
         var j = l + 1;
         while (j > 0) : (j -= 1) {
             if (pred(self, j - 1)) return j - 1;
         }
         unreachable;
     }
-    fn isOwner(self: *const Dsv41Model, l: usize) bool {
+    pub fn isOwner(self: *const Dsv41Model, l: usize) bool {
         return self.isKvSource(l) and self.isIndexSource(l);
     }
 };
@@ -2401,7 +2401,7 @@ pub const Rows = struct {
     }
 
     /// Rows [0, n) (caller frees).
-    fn view(self: *const Rows, n: usize, s: S) !A {
+    pub fn view(self: *const Rows, n: usize, s: S) !A {
         var o = mlx.mlx_array_new();
         errdefer _ = mlx.mlx_array_free(o);
         try mlx.check(mlx.mlx_slice(&o, self.buf, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ ci(n), ci(self.width) }, 2, &[_]c_int{ 1, 1 }, 2, s));
@@ -2549,7 +2549,7 @@ pub const Verify = struct {
 
     /// A ratio-two pool leaves the last projection untouched at every odd prefix.
     /// The initial prefix is marked before the launch. Closed groups have no pending rows.
-    fn markPooled(v: *Verify, sc: *Scope, li: usize, proj: A) !void {
+    pub fn markPooled(v: *Verify, sc: *Scope, li: usize, proj: A) !void {
         std.debug.assert(dim(proj, 0) == v.rows);
         const width = @divExact(dim(proj, 1), 2);
         for (1..v.rows) |k| {
@@ -5579,6 +5579,8 @@ pub const FusedReads = struct {
     comp: A = none,
     topk: A = none,
     fresh: ?dkern.attn.Fresh,
+    /// At a request's first row: the picks of all its rows in this step, `[rows, k]`, where one array holds them.
+    list: A = none,
     /// The window ring with a lone row in it, where one launch of our own wrote it.
     ring: A = none,
 };

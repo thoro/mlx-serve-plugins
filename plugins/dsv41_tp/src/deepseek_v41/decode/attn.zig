@@ -283,7 +283,10 @@ fn usersPartialsOn(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, m: *const dsv41.
         }
         inputs[1 + ui] = u.win.buf;
         inputs[1 + USERS + ui] = if (K > 0) try sc.astype(u.reads[u.reads.len - 1].comp, .bfloat16) else u.win.buf;
-        if (K > 0) inputs[1 + 2 * USERS + ui] = try sc.astype(try sc.concat(ids[0..u.reads.len], 0), .int32);
+        if (K > 0) inputs[1 + 2 * USERS + ui] = try sc.astype(blk: {
+            const list = u.reads[0].list;
+            break :blk if (list.ctx != null and dimOf(list, 0) == u.reads.len) list else try sc.concat(ids[0..u.reads.len], 0);
+        }, .int32);
     }
     if (rows != qs[0]) return null;
     const meta = try sc.ints(@as([*]const i32, @ptrCast(&meta_v))[0 .. rows * width], &.{ @intCast(rows), width });
