@@ -93,13 +93,17 @@ fn least(cpu: mlx.mlx_stream, x: Array, part: Array, rest: ?Array) !f64 {
 fn slowRest(g: *Graph, cpu: mlx.mlx_stream, x: Array, part: Array) !Array {
     const few = 16;
     const one = (try least(cpu, x, part, try zeros(g, cpu, 2 * few)) - try least(cpu, x, part, try zeros(g, cpu, few))) / few;
-    const rows: c_int = @intFromFloat(@ceil(std.math.clamp(slow_us / @max(one, 1e-3), 1, 1024)));
-    const rest = try zeros(g, cpu, rows);
-    // What the slow part adds to a plain sum: the rest is MLX's own way through an evaluation.
-    const took = try least(cpu, x, part, rest) - try least(cpu, x, part, null);
-    std.debug.print("inside: a slow link takes {d:.1} us longer ({d} rows)\n", .{ took, rows });
-    if (took < 20) return error.LinkNotSlow;
-    return rest;
+    var rows: c_int = @intFromFloat(@ceil(std.math.clamp(slow_us / @max(one, 1e-3), 1, 1024)));
+    // Beside other work `one` may come out too large, and the link too quick: then more rows, measured again.
+    for (0..4) |_| {
+        const rest = try zeros(g, cpu, rows);
+        // What the slow part adds to a plain sum: the rest is MLX's own way through an evaluation.
+        const took = try least(cpu, x, part, rest) - try least(cpu, x, part, null);
+        std.debug.print("inside: a slow link takes {d:.1} us longer ({d} rows)\n", .{ took, rows });
+        if (took >= 20) return rest;
+        rows *= 2;
+    }
+    return error.LinkNotSlow;
 }
 
 test "hy41_tp one row, inside: the readers' slow link takes its time and changes no word" {
