@@ -186,6 +186,18 @@ The vote acts only in rounds of 33 rows and more. One user never has that many, 
 
 Prompts of 256K and 512K tokens were last measured for [`pair-20261227`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261227).
 
+## Changes from 0.6.5 to 0.6.6
+
+One user without drafts gets each token sooner once more, in the same words. Two M5 Ultra with 80 GPU cores each, 28 December, greedy, µs a token saved by
+each part:
+
+| Part | Saved |
+|---|---|
+| The token's row goes into a layer's window by one launch beside the attention, where MLX copied the window and wrote the row behind it | 45 |
+| The begun layer 0's stream comes out of the embedding in its four copies, without four small launches | 13 |
+
+Each was measured in a trial build, not in this version, and they need not add up.
+
 ## Changes from 0.6.4 to 0.6.5
 
 One user without drafts gets each token sooner again. Two M5 Ultra with 80 GPU cores each, greedy, µs a token saved by each part:
