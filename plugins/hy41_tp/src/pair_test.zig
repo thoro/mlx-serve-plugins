@@ -459,6 +459,26 @@ test "hy41_tp: a rank is billed what its load holds, every number once, from the
     }
 }
 
+test "hy41_tp: a head with F32 scales loads without the second copy, with and without room for one, and is billed none" {
+    const machine = kit.system.memoryOverrides();
+    const was = machine.*;
+    defer machine.* = was;
+    defer bill.matrix_unit = null;
+    bill.matrix_unit = true;
+    for ([_]bool{ true, false }) |long| for ([_]u64{ 1 << 40, 1 << 30 }) |room| {
+        errdefer std.debug.print("F32: {}, {d} GiB\n", .{ long, room >> 30 });
+        machine.device_working_set = room;
+        var p: Pair = .{};
+        try p.open(.{ .bits = 4, .released = true, .wide = true, .drafts = true, .long_scales = long }, null);
+        defer p.close();
+        for (&p.ranks) |*r| {
+            const m: *plugin.Model = @ptrCast(@alignCast(r.t.model));
+            // BF16 scales are the control: with room there is a copy.
+            try testing.expectEqual(!long and room == 1 << 40, m.rounds.?.t.upper != null);
+        }
+    };
+}
+
 /// The bytes of all numbers `g` owns an array of, each once however many arrays show it.
 fn heldBytes(g: *const ops.Graph) !u64 {
     var parts: std.ArrayList([2]usize) = .empty;

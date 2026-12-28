@@ -72,6 +72,8 @@ pub const Format = struct {
     rounded: bool = false,
     /// The release's widths, codes drawn at random (`wide_json`); needs `bits`.
     wide: bool = false,
+    /// The scales and biases of the head's codes in F32, as another tool may write them.
+    long_scales: bool = false,
     /// With `wide`: half of the heads, as each machine of a pair has them. A link halves them once more.
     half: bool = false,
 };
@@ -177,6 +179,11 @@ const Pack = struct {
         return p.put(name, .BF16, shape, std.mem.sliceAsBytes(out));
     }
 
+    fn sides(p: *Pack, name: []const u8, shape: []const u64, x: []const f32) !void {
+        if (p.format.long_scales and std.mem.startsWith(u8, name, "lm_head.")) return p.put(name, .F32, shape, std.mem.sliceAsBytes(x));
+        return p.halves(name, shape, x);
+    }
+
     fn values(p: *Pack, name: []const u8, shape: []const u64) ![]f32 {
         var n: u64 = 1;
         for (shape) |d| n *= d;
@@ -242,8 +249,8 @@ const Pack = struct {
         const stem = if (std.mem.endsWith(u8, name, ".weight")) name[0 .. name.len - ".weight".len] else name;
         try p.put(try std.fmt.allocPrint(p.a, "{s}.weight", .{stem}), .U32, try std.mem.concat(p.a, u64, &.{ outer, &.{in * bits / 32} }), std.mem.sliceAsBytes(words));
         const side = try std.mem.concat(p.a, u64, &.{ outer, &.{in / config.group} });
-        try p.halves(try std.fmt.allocPrint(p.a, "{s}.scales", .{stem}), side, scales);
-        try p.halves(try std.fmt.allocPrint(p.a, "{s}.biases", .{stem}), side, biases);
+        try p.sides(try std.fmt.allocPrint(p.a, "{s}.scales", .{stem}), side, scales);
+        try p.sides(try std.fmt.allocPrint(p.a, "{s}.biases", .{stem}), side, biases);
     }
 
     fn swiglu(p: *Pack, comptime at: []const u8, args: anytype, inner: u64) !void {

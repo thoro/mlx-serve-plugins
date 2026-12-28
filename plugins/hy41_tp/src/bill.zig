@@ -96,8 +96,9 @@ pub fn rankBytes(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, p: *const 
 }
 
 /// Bytes of a pack's tensors as a load holds them: `all`, and the `experts`' two banks among them. `four`: both are at 4 bits in every layer.
-/// `head`: what the head's second copy would take beside them; 0 where nothing reads one.
-pub const Held = struct { all: u64 = 0, experts: u64 = 0, four: ?bool = null, head: u64 = 0 };
+/// `head`: what the head's second copy would take beside them; 0 where nothing reads one. `head_bf16`: its scales and biases are BF16, as the
+/// kernels of the copy read them.
+pub const Held = struct { all: u64 = 0, experts: u64 = 0, four: ?bool = null, head: u64 = 0, head_bf16: bool = true };
 
 /// Which second copies a load makes. The bill and the load both ask here. The answer hangs on the pack and the machine, not on what else runs, so
 /// they agree.
@@ -112,7 +113,7 @@ pub const Copies = struct {
     /// `ceiling`: the bytes the GPU may hold. The experts' copy goes first: it saves more.
     fn of(c: *const Config, h: *const Held, unit: bool, no_blocks: bool, ceiling: u64) Copies {
         var x: Copies = .{ .blocks = if (no_blocks) .left_out else if (!unit) .no_matrix_unit else blocksFor(c, h, ceiling), .head = .on };
-        if (h.head == 0) x.head = .unused else if (!unit) x.head = .no_matrix_unit else if (h.all + x.bytes(h) + beside(c) > ceiling) x.head = .no_room;
+        if (h.head == 0) x.head = .unused else if (!h.head_bf16) x.head = .scales_not_bf16 else if (!unit) x.head = .no_matrix_unit else if (h.all + x.bytes(h) + beside(c) > ceiling) x.head = .no_room;
         return x;
     }
 
@@ -122,8 +123,8 @@ pub const Copies = struct {
 };
 
 /// Whether a load holds the upper halves of the head's codes a second time (`fast/head4.zig`), or why not. `unused`: no pair, no rounds, or another
-/// format. `no_bound`: the load finds a column that has none.
-pub const HeadCopy = enum { on, unused, no_matrix_unit, no_room, no_bound };
+/// format. `scales_not_bf16`: a tool wrote the head's scales or biases in another type. `no_bound`: the load finds a column that has none.
+pub const HeadCopy = enum { on, unused, scales_not_bf16, no_matrix_unit, no_room, no_bound };
 
 /// Whether a load holds the experts a second time in blocks (`fast/experts.zig`), or why not.
 pub const Blocks = enum { on, left_out, not_4_bits, no_matrix_unit, no_room };
@@ -201,6 +202,7 @@ fn headerBytes(a: std.mem.Allocator, json: []const u8, p: *const abi.Parsed, ran
             const k = config.of(p).hidden_size;
             if (std.mem.eql(u8, t.dtype, "U32") and t.shape[1] * 4 == k) sum.head = Upper.bytes(part / k, k);
         }
+        if (std.mem.eql(u8, name, "lm_head.scales") or std.mem.eql(u8, name, "lm_head.biases")) sum.head_bf16 = sum.head_bf16 and std.mem.eql(u8, t.dtype, "BF16");
         if (std.mem.indexOf(u8, name, ".mlp.experts.") == null) continue;
         sum.experts += part;
         if (std.mem.endsWith(u8, name, ".scales") or std.mem.endsWith(u8, name, ".biases")) continue;
@@ -347,6 +349,9 @@ test "hy41_tp one row: the head's second copy is billed to a rank whose rounds r
         try testing.expectEqual(x[5], got.bytes(&h));
     }
     try testing.expectEqual(.unused, Copies.of(c, &.{ .all = h.all }, true, false, need).head);
+    var other = h;
+    other.head_bf16 = false;
+    try testing.expectEqual(.scales_not_bf16, Copies.of(c, &other, true, false, need + h.head).head);
 }
 
 test "hy41_tp: a long context narrows a pass, but no chunk that the launch names" {
