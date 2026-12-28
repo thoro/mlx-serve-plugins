@@ -675,9 +675,9 @@ const Router = struct {
 
     fn at(x: *Router, io: std.Io, g: *Graph, rows: usize) !f64 {
         // In the model the rows are BF16; more than one is made F32 first, which `build` leaves to its small launch.
-        const alone = rows == 1 and x.part == .whole;
-        x.x = try normal(g, &.{ @intCast(rows), hidden }, if (alone) .bfloat16 else .float32, 1);
-        return time(io, most, @as(usize, hidden * 512) * @as(usize, if (alone) 2 else 4), "{d} rows{s}", .{ rows, switch (x.part) {
+        const lone = rows == 1 and x.part == .whole;
+        x.x = try normal(g, &.{ @intCast(rows), hidden }, if (lone) .bfloat16 else .float32, 1);
+        return time(io, most, @as(usize, hidden * 512) * @as(usize, if (lone) 2 else 4), "{d} rows{s}", .{ rows, switch (x.part) {
             .whole => "",
             .matrices => ", the product alone by matrices",
             .vectors => ", the product alone by vectors",
