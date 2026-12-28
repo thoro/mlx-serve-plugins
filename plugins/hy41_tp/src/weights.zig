@@ -116,6 +116,29 @@ pub const Reader = struct {
         return y;
     }
 
+    /// The arrays `xs`, of one shape and type, one behind the other on a new first axis in a buffer of their own. `xs` then show their parts of it.
+    pub fn shown(r: *const Reader, xs: []A) !A {
+        var g = r.g.scope();
+        defer g.deinit();
+        const first = xs[0];
+        const each = try g.a.alloc(A, xs.len);
+        defer g.a.free(each);
+        for (each, xs) |*y, x| {
+            if (!std.mem.eql(c_int, shape(x), shape(first)) or kit.mlx_ops.dtype(x) != kit.mlx_ops.dtype(first)) return error.WeightLayout;
+            y.* = try g.expandDims(x, 0);
+        }
+        const all = try r.own(try g.concat(each, 0));
+        for (xs, 0..) |*x, i| x.* = try r.shownPart(try g.reshape(try g.sliceAxis(all, 0, @intCast(i), @intCast(i + 1)), shape(first)));
+        return all;
+    }
+
+    /// `x`, a part of an array that `r` holds, made now: no copy, and no forward cuts it again.
+    fn shownPart(r: *const Reader, x: A) !A {
+        const y = try r.g.keep(x);
+        try kit.mlx_ops.eval(y);
+        return y;
+    }
+
     /// `m` in blocks, in buffers of its own.
     pub fn blocked(r: *const Reader, m: Matrix) !fast.Packed {
         if (m.bits != 4) return error.WeightLayout;

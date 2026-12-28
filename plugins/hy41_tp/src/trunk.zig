@@ -377,7 +377,7 @@ const Flow = struct {
         var h = f.x;
         for (f.w.tables, 0..) |*t, k| if (t.at == i) {
             const row = try f.tableRow(lg, t, k);
-            h = try streams.settled(lg, try engram.addedTo(lg, t, try streams.settle(lg, h, eps), row, &f.made_early, f.silent), f.dt);
+            h = try streams.settled(lg, try engram.settledWith(lg, t, h, row, &f.made_early, f.silent, eps), f.dt);
             for (&f.made_early) |*y| if (y.ctx != null) {
                 products_early += 1;
                 f.g.drop(y.*);

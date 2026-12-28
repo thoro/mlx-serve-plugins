@@ -10,6 +10,7 @@ const fixture = @import("fixture.zig");
 const attn = @import("fast/attn.zig");
 const hc = @import("fast/hc.zig");
 const five = @import("fast/five.zig");
+const rows_at_once = @import("fast/engram.zig");
 const five_test = @import("fast/five_test.zig");
 const ff = @import("experts.zig");
 const plugin = @import("../plugin.zig");
@@ -519,7 +520,7 @@ test "hy41_tp: a pack in the release's types caches in BF16, and its streams and
     for (cache.kv.entries) |e| for ([_]A{ e.keys, e.values }) |x| try testing.expectEqual(.bfloat16, ops.dtype(x));
 }
 
-test "hy41_tp: at the release's widths the kernels of attention, index, experts and streams miss only the GPU" {
+test "hy41_tp: at the release's widths the kernels of attention, index, experts, streams and Engram tables miss only the GPU" {
     var b: Bench = undefined;
     try b.open(.{ .bits = 4, .released = true, .wide = true }, null, null);
     defer b.close();
@@ -551,6 +552,7 @@ test "hy41_tp: at the release's widths the kernels of attention, index, experts 
     try testing.expect(declined.seen(.index_rows).why.eql(.initOne(.no_matrix_unit)));
     try testing.expect(declined.seen(.experts).why.eql(.initOne(.no_matrix_unit)));
     try testing.expect(declined.seen(.streams).why.eql(.initOne(.no_gpu)));
+    try testing.expect(declined.seen(.engram_gate).why.eql(.initOne(.no_gpu)));
     try testing.expect(declined.seen(.kv_rows).why.eql(.initOne(.no_gpu)));
     try testing.expect(declined.seen(.route).why.eql(.initOne(.no_gpu)));
 }
@@ -742,8 +744,8 @@ fn printPlace(g: *ops.Graph, x: A, y: A) !void {
     std.debug.print("  {d} numbers differ, the first at {d} of the flat array: {e}, {e}\n", .{ n[0], n[1], v[0], v[1] });
 }
 
-/// Single steps behind a prompt of `behind` tokens give the same words with a row's own texts of attn_out and of the streams as with the longer
-/// ones, after every layer, in the logits and in the caches.
+/// Single steps behind a prompt of `behind` tokens give the same words with a row's own texts of attn_out and of the streams and an Engram layer's
+/// own launches as with the longer ones, after every layer, in the logits and in the caches.
 fn expectSameWords(b: *Bench, behind: c_int) !void {
     const layers = config.of(&b.t.parsed).num_hidden_layers;
     const own = [_]*@TypeOf(attn.out_vec_kernel){ &attn.out_vec_8_kernel, &attn.out_vec_32_kernel, &hc.row_one_kernel };
@@ -751,6 +753,7 @@ fn expectSameWords(b: *Bench, behind: c_int) !void {
     // A text runs once its kernel is there.
     for (own) |k| k.handle = null;
     for (&longer) |*k| k.handle = null;
+    defer rows_at_once.at_once = true;
     var caches: [2]driver.Cache = undefined;
     for (&caches) |*c| c.* = try newCache();
     defer for (&caches) |*c| c.deinit();
@@ -765,6 +768,7 @@ fn expectSameWords(b: *Bench, behind: c_int) !void {
         for (&caches, &said, 0..) |*cache, *got, k| {
             if (k == 0) for (own, &longer) |x, *y| std.mem.swap(@TypeOf(y.*), x, y);
             defer if (k == 0) for (own, &longer) |x, *y| std.mem.swap(@TypeOf(y.*), x, y);
+            rows_at_once.at_once = k == 1;
             var streams: [fixture.layers]A = @splat(.{});
             got[0] = try g.adopt(try b.t.forward(cache, ids, .{ .hidden = false, .capture_layers = which[0..layers], .captured = streams[0..layers] }));
             for (streams[0..layers], cache.kv.entries[0..layers], 0..) |x, *e, i| {
@@ -786,6 +790,7 @@ fn expectSameWords(b: *Bench, behind: c_int) !void {
     }
     for ([_]bool{ own[0].handle != null or own[1].handle != null, longer[0].handle != null or longer[1].handle != null }) |ran| try testing.expect(ran or behind < 449);
     try testing.expect(own[2].handle != null and longer[2].handle != null);
+    try testing.expect(rows_at_once.gate_kernel.handle != null);
 }
 
 test "hy41_tp five: single steps from the five rows give the reference's streams after every layer and its logits" {

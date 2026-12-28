@@ -62,7 +62,7 @@ pub const Entered = struct {
 
 pub const Refusal = enum { no_gpu, width, formats };
 
-fn streamsRefusal(s: kit.mlx_ops.Stream, x: Streams) ?Refusal {
+pub fn streamsRefusal(s: kit.mlx_ops.Stream, x: Streams) ?Refusal {
     const sh = kit.mlx_ops.shape(x.h);
     if (sh.len != 3 or sh[0] < 1 or sh[1] != mult) return .formats;
     const r = sh[0];

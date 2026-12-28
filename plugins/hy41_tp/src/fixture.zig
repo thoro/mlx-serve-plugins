@@ -165,7 +165,9 @@ const Pack = struct {
         const keep = for (wide) |w| {
             if (std.mem.indexOf(u8, name, w) != null) break true;
         } else false;
-        if (!p.format.released or (keep and std.mem.indexOf(u8, name, "dfly") == null)) return p.put(name, .F32, shape, std.mem.sliceAsBytes(x));
+        // The drafter's and the Engram tables' are all BF16 there, also `unified_per_hc_scales`.
+        const narrow = std.mem.indexOf(u8, name, "dfly") != null or std.mem.indexOf(u8, name, "engram_layer") != null;
+        if (!p.format.released or (keep and !narrow)) return p.put(name, .F32, shape, std.mem.sliceAsBytes(x));
         return p.halves(name, shape, x);
     }
 

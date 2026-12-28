@@ -6,7 +6,9 @@ const std = @import("std");
 const kit = @import("mlx_serve");
 const weights = @import("weights.zig");
 const facts = @import("rows.zig");
+const declined = @import("declined.zig");
 const start = @import("start.zig");
+const streams = @import("streams.zig");
 const fast = @import("fast/fast.zig");
 const config = @import("../config.zig");
 const Config = config.Config;
@@ -44,6 +46,8 @@ pub const Table = struct {
     value: Biased,
     gamma: A,
     streams: []const Stream,
+    /// The streams' vectors and the biases, those of a kind one behind the other in one buffer, of which the fields above show their parts.
+    vectors: fast.engram.Vectors,
 
     /// Matrix `i` of `products()`: the value's, then each stream's key's. They read the table's row and nothing of the streams.
     pub fn matrix(t: *const Table, i: usize) Matrix {
@@ -90,13 +94,27 @@ pub const Table = struct {
         for (starts) |*s| s.* -= first;
         const norms = try a.alloc(A, heads);
         for (norms, 0..) |*x, h| x.* = try g.expandDims(try parts.get(at ++ "lookup_per_head_norms.{d}.weight", .{ i, h }), 0);
-        const each = try a.alloc(Stream, cfg.hc_mult);
+        // `kinds`: the value's bias and the keys', then of each stream the key's norm, the query's and the scale.
+        const n = cfg.hc_mult;
+        const kinds = try a.alloc([]A, 4);
+        for (kinds, 0..) |*k, kind| k.* = try a.alloc(A, if (kind == 0) 1 + n else n);
+        kinds[0][0] = try parts.get(at ++ "value_proj.bias", .{i});
+        for (0..n) |k| {
+            kinds[0][1 + k] = try parts.get(at ++ "key_projs.{d}.bias", .{ i, k });
+            kinds[1][k] = try parts.get(at ++ "norm_key.{d}.weight", .{ i, k });
+            kinds[2][k] = try parts.get(at ++ "norm_query.{d}.weight", .{ i, k });
+            kinds[3][k] = try parts.get(at ++ "unified_per_hc_scales.{d}", .{ i, k });
+        }
+        var stacked: [4]A = undefined;
+        for (&stacked, kinds) |*all, k| all.* = try r.shown(k);
+        const each = try a.alloc(Stream, n);
         for (each, 0..) |*s, k| s.* = .{
-            .key = try .read(r, at ++ "key_projs.{d}", .{ i, k }),
-            .key_norm = try r.get(at ++ "norm_key.{d}.weight", .{ i, k }),
-            .query_norm = try r.get(at ++ "norm_query.{d}.weight", .{ i, k }),
-            .scale = try r.get(at ++ "unified_per_hc_scales.{d}", .{ i, k }),
+            .key = .{ .m = try r.matrix(at ++ "key_projs.{d}", .{ i, k }), .bias = kinds[0][1 + k] },
+            .key_norm = kinds[1][k],
+            .query_norm = kinds[2][k],
+            .scale = kinds[3][k],
         };
+        const gamma = try r.get(at ++ "unified_pre_gamma", .{i});
         var t: Table = .{
             .at = i,
             .names = names,
@@ -106,9 +124,10 @@ pub const Table = struct {
             .codes = try r.get(at ++ "multi_head_embedding.embedding.weight", .{i}),
             .scales = try r.get(at ++ "multi_head_embedding.embedding.scales", .{i}),
             .head_norms = try r.own(try g.concat(norms, 0)),
-            .value = try .read(r, at ++ "value_proj", .{i}),
-            .gamma = try r.get(at ++ "unified_pre_gamma", .{i}),
+            .value = .{ .m = try r.matrix(at ++ "value_proj", .{i}), .bias = kinds[0][0] },
+            .gamma = gamma,
             .streams = each,
+            .vectors = .{ .bias = stacked[0], .key_norm = stacked[1], .query_norm = stacked[2], .scale = stacked[3], .gamma = gamma },
         };
         for (&t.odd, multipliers(cfg.engram_seed, id, @intCast(most))) |*x, m| x.* = try longs(r.g, &.{m});
         if (kit.mlx_ops.dtype(t.codes) != .uint8 or kit.mlx_ops.dtype(t.scales) != .bfloat16 or shape(t.codes)[0] != held or shape(t.scales)[0] != held) {
@@ -122,10 +141,6 @@ pub const Table = struct {
 const Biased = struct {
     m: Matrix,
     bias: A,
-
-    fn read(r: *const Reader, comptime stem: []const u8, args: anytype) !Biased {
-        return .{ .m = try r.matrix(stem, args), .bias = try r.get(stem ++ ".bias", args) };
-    }
 
     /// `ready` is the matrix's product where it is there already.
     fn times(b: *const Biased, g: *Graph, x: A, ready: A) !A {
@@ -257,6 +272,19 @@ pub fn rowsAtOnce(g: *Graph, tables: []const Table, found: A) !?A {
     var norms: [fast.engram.most_tables]A = undefined;
     for (norms[0..tables.len], tables) |*n, *t| n.* = t.head_norms;
     return fast.engram.rows(g, found, norms[0..tables.len], eps);
+}
+
+/// The streams of `x` with what waits in it and what table `t` makes of its `row` added; the rest as `addedTo`. One row takes one launch.
+pub fn settledWith(g: *Graph, t: *const Table, x: streams.Streams, row: A, made: *const [most_early]A, silent: A, hc_eps: fast.hc.Eps) !A {
+    var ready = made.*;
+    if (fast.engram.at_once and shape(row)[0] == 1 and t.products() == most_early) {
+        for (&ready, 0..) |*p, i| if (p.ctx == null) {
+            p.* = try t.matrix(i).times(g, row);
+        };
+        if (try fast.engram.added(g, x, &t.vectors, &ready, silent, hc_eps.norm, eps)) |h| return h;
+        declined.note(.engram_gate, fast.engram.gateRefusal(g.s, x, &t.vectors, &ready, silent));
+    }
+    return addedTo(g, t, try streams.settle(g, x, hc_eps), row, &ready, silent);
 }
 
 /// The streams `x` `[rows, streams, hidden]` with what table `t` makes of its `row` (`rowOf`) added, except at the tokens `silent`.
