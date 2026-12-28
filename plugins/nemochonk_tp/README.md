@@ -113,6 +113,12 @@ Seconds to the first token, one user, 0.2.1 → 0.2.3:
 
 Prompts of 256K and 512K tokens were last measured for [`pair-20261227`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261227).
 
+## 0.2.4
+
+The model's code of 0.2.3, built for the server [`mac-20261228`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261228). Use it only with that server. The tables above were measured with 0.2.3.
+
+- The library names its version, and the two Macs compare it when the model loads. Before, two different versions of this plugin could pair without an error.
+
 ## Changes from 0.2.1 to 0.2.3
 
 For the server [`mac-20261228`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261228). Use it only with that server.

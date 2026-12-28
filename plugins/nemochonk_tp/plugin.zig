@@ -31,6 +31,8 @@ pub const kernels = @import("src/kernels.zig");
 pub const config = @import("config.zig");
 
 pub const plugin = config.plugin;
+/// The library reports it, and the Macs of a pair compare it.
+pub const version = "0.2.4";
 
 pub const table = abi.ModelTable{
     .name = abi.Str.of(plugin.name),
@@ -725,6 +727,13 @@ test {
     _ = @import("src/gdp_test.zig");
     _ = @import("src/proof_test.zig");
     _ = own_pool;
+}
+
+test "nemochonk_tp: the library, the package and plugin.json name one version" {
+    const said = try std.json.parseFromSlice(struct { version: []const u8 }, std.testing.allocator, @embedFile("plugin.json"), .{ .ignore_unknown_fields = true });
+    defer said.deinit();
+    try std.testing.expectEqualStrings(said.value.version, version);
+    try std.testing.expect(std.mem.indexOf(u8, @embedFile("build.zig.zon"), "    .version = \"" ++ version ++ "\",") != null);
 }
 
 test "nemochonk_tp passes what `mlx-serve plugin check` runs" {
