@@ -423,6 +423,17 @@ model loads, on the Mac that takes the requests.
 
 `DSV41TP_ROWS` is `1` unless set; `0` turns the forms of 0.6.12 for 2 to 6 rows off. Both Macs need the same value, and any other refuses the load.
 
+`DSV41TP_GAP` is `1` unless set; `0` turns off what one user's draft round starts before the host has read the round before. Both Macs need the same
+value, and any other refuses the load. Two things start early:
+
+- The next drafts, behind the trunk: the GPU counts the drafts that stay. The words are the same. A request of fewer than 128 tokens starts them as before.
+- Layer 0 of the next round, behind the drafts, for the token and every draft. The round then takes the rows it verifies, a plain step the first one.
+  A round of fewer rows has layer 0 in the rounding of the full width, so its words can differ from those with `0`.
+
+Greedy requests, requests with a temperature and thinking take the same path. Where the server draws itself (`top_k` together with `top_p`, penalties, a grammar)
+and with several users nothing of this starts. Each request ends with a `[gap]` line in both logs at level `debug`, and the load with one at `info`: what could
+start, what did, and how much was taken, cut and thrown away.
+
 ## Changes from 0.5.1 to 0.6.0
 
 Against 0.5.1 without any setting, each of these can change the tokens of a reply:
@@ -431,7 +442,7 @@ Against 0.5.1 without any setting, each of these can change the tokens of a repl
 - A longer prompt continues from a shorter saved one. 0.5.1 read it cold.
 - What `DSV41TP_SPEED=all` turned on is always on, so rounds of many requests round as they did under it.
 
-`DSV41TP_EXPERT_VOTE`, `DSV41TP_START`, `DSV41TP_SAMPLED` and `DSV41TP_ROWS` are the only variables left. The others have no effect.
+`DSV41TP_EXPERT_VOTE`, `DSV41TP_START`, `DSV41TP_SAMPLED`, `DSV41TP_ROWS` and `DSV41TP_GAP` are the only variables left. The others have no effect.
 
 ## How it is split
 

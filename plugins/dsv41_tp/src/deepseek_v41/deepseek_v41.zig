@@ -2452,6 +2452,14 @@ pub const Ring = struct {
         return sc.take(self.buf, try sc.ints(idx[0 .. hi - lo], &.{ci(hi - lo)}), 0);
     }
 
+    /// The `n` rows before the position `end`, an int32 scalar the host need not know; at least `n` of them are written.
+    pub fn readBefore(self: *const Ring, sc: *Scope, end: A, n: usize) !A {
+        std.debug.assert(n <= self.cap);
+        var back: [512]i32 = undefined;
+        for (back[0..n], 0..) |*b, k| b.* = @as(i32, @intCast(k)) - @as(i32, @intCast(n));
+        const at = try sc.add(try sc.ints(back[0..n], &.{ci(n)}), end);
+        return sc.take(self.buf, try sc.op2(mlx.mlx_remainder, at, try sc.i(ci(self.cap))), 0);
+    }
 };
 
 pub const LState = struct {
@@ -6173,6 +6181,14 @@ pub const Begun = struct {
         if (b.late) |l| l.close();
         b.late = null;
         b.layers = 1;
+    }
+
+    /// Of a round's layer 0 (`batch.begin`) the first row, for a plain step in the round's place.
+    pub fn firstRow(b: *Begun, gpa: std.mem.Allocator, s: S) !void {
+        std.debug.assert(b.layers == 1 and b.topk.ctx == null and b.cand.ctx == null);
+        var sc = Scope.init(gpa, s);
+        defer sc.deinit();
+        for ([_]*A{ &b.x, &b.pre }) |x| hold(x, try sc.slice(x.*, 0, 0, 1));
     }
 
     /// The state goes on behind the begun layers.

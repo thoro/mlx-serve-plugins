@@ -19,8 +19,8 @@ pub const unknown: u8 = 255;
 
 var setting = false;
 
-/// Anything but 0 and 1 is refused at load: `error.Dsv41TpRows`.
-fn parse(text: ?[]const u8) !bool {
+/// Anything but 0 and 1 is refused at load. gap.zig's setting too.
+pub fn parse(text: ?[]const u8) !bool {
     const t = text orelse return true;
     return 1 == std.fmt.parseInt(u1, t, 10) catch return error.Dsv41TpRows;
 }

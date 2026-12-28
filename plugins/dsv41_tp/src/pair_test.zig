@@ -1182,6 +1182,7 @@ pub fn cpuGroups(comptime P: type) !void {
     const mask = try sc.keep(mlx.mlx_array_new_data(&blocked, &.{8}, 1, .bool_));
     try greedyGroups(P, &pair, mask);
     try groupEdges(P, &models[0], mask);
+    try @import("gap_test.zig").cpuRounds(P, &pair);
     try aheadRounds(P, &pair, mask);
     try startRounds(P, &pair, mask);
     try drawnSteps(P, &pair);
