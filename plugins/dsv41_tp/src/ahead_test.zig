@@ -297,8 +297,8 @@ pub const few: Events = .{ .count = 4 };
 pub const each: Events = .{ .count = 6, .wrong = 2, .other = 4, .stop = 4 };
 
 /// A pair where late rows are not there in time on rank 0, on rank 1, on both, at every step that has some: a wrong token, another
-/// request and a stop in between, and an end with layers begun. Tokens and states of a drive that is never slow, and the same calls on
-/// both ranks.
+/// request and a stop in between. It ends by a round with drafts, or as a request that is cancelled: let go with layers begun, whose rows
+/// are still to come. The next run then starts behind it. Tokens and states of a drive that is never slow, and the same calls on both ranks.
 pub fn stuck(comptime P: type, comptime pack: anytype) !void {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     var pair: pair_test.Pair(P) = undefined;
@@ -308,17 +308,20 @@ pub fn stuck(comptime P: type, comptime pack: anytype) !void {
     defer late_rows.stuck_on = @splat(true);
     var prompt: [33]u32 = undefined;
     promptOf(&prompt);
-    var want: Steps(P) = .{ .prompt = &prompt, .layers = .{ 1, 1 }, .wider = true, .drafts = true, .events = each };
-    try pair.settle(&want);
-    late_rows.planted = .stuck;
-    for ([_][2]bool{ .{ true, false }, .{ false, true }, .{ true, true } }) |on| {
-        errdefer std.debug.print("ahead, late rows not there in time: rank 0 {}, rank 1 {}\n", .{ on[0], on[1] });
-        late_rows.stuck_on = on;
-        var got: Steps(P) = .{ .prompt = &prompt, .layers = .{ 4, 4 }, .drafts = true, .events = each };
-        try pair.settle(&got);
-        for (0..2) |r| try got.expectAgain(&want, r);
-        try testing.expectEqualStrings(Group.calls[0].items, Group.calls[1].items);
+    var want: [2]Steps(P) = undefined;
+    for (&want, [_]bool{ false, true }) |*w, drafts| {
+        w.* = .{ .prompt = &prompt, .layers = .{ 1, 1 }, .wider = true, .drafts = drafts, .events = each };
+        try pair.settle(w);
     }
+    late_rows.planted = .stuck;
+    for ([_][2]bool{ .{ true, false }, .{ false, true }, .{ true, true } }) |on| for (&want) |*w| {
+        errdefer std.debug.print("ahead, late rows not there in time: rank 0 {}, rank 1 {}, drafts {}\n", .{ on[0], on[1], w.drafts });
+        late_rows.stuck_on = on;
+        var got: Steps(P) = .{ .prompt = &prompt, .layers = .{ 4, 4 }, .drafts = w.drafts, .events = each };
+        try pair.settle(&got);
+        for (0..2) |r| try got.expectAgain(w, r);
+        try testing.expectEqualStrings(Group.calls[0].items, Group.calls[1].items);
+    };
 }
 
 /// A link whose other rank sends what this one does, on the stream and at the time the server's link runs.
