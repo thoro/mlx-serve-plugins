@@ -8,6 +8,7 @@ const mlx = kit.mlx;
 const device = kit.mlx_device;
 const dsv41 = @import("deepseek_v41/deepseek_v41.zig");
 const late_rows = @import("deepseek_v41/late_rows.zig");
+const host_watch = @import("deepseek_v41/host_watch.zig");
 const pair_test = @import("pair_test.zig");
 const inside_test = @import("inside_test.zig");
 const draft_test = @import("draft_test.zig");
@@ -245,8 +246,9 @@ const Echo = struct {
 };
 
 /// One rank over `Echo`: here the pick, the begun layers and the late row meet in the order they have on the pair. Every number of
-/// layers with every event, also with the host held until the begun layers have run, as MLX may hold it in a submission.
-pub fn lazy(comptime P: type, comptime pack: anytype, most: usize) !void {
+/// layers with every event, also with the host held until the begun layers have run, as MLX may hold it in a submission. `brakes`: behind a late
+/// row the pack's step may have more tasks than MLX lets wait, so that its brake may hold the host until the row is there.
+pub fn lazy(comptime P: type, comptime pack: anytype, most: usize, brakes: bool) !void {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     var pair: pair_test.Pair(P) = undefined;
     try pair.open(pack, true);
@@ -265,6 +267,7 @@ pub fn lazy(comptime P: type, comptime pack: anytype, most: usize) !void {
     for ([_]usize{ 1, 2, 4 }) |n| for ([_]bool{ false, true }) |held| {
         P.early.host_waits = held;
         defer P.early.host_waits = false;
+        errdefer std.debug.print("ahead, a link with the GPU: {d} layers of a step begun, host held {}\n", .{ n, held });
         var got: Steps(P) = .{ .prompt = &prompt, .layers = .{ n, n }, .drafts = drafts, .events = every };
         try got.run(0, m);
         try got.expect(&want, 0, most);
@@ -276,17 +279,24 @@ pub fn lazy(comptime P: type, comptime pack: anytype, most: usize) !void {
     }
     if (m.mdl.engrams.len < 2) return;
     // Rows 20 ms late, and the second table's only once the host has submitted the whole step: the same words. Then the faults.
-    late_rows.host_waited.store(false, .release);
     for ([_]@TypeOf(late_rows.planted){ .slow, .host_first, .exchanged, .old, .unread }) |plant| {
         late_rows.planted = plant;
         defer late_rows.planted = .none;
+        late_rows.hosts = .{};
+        errdefer std.debug.print("ahead, late rows: plant '{t}'; {f}\n", .{ plant, stood(&late_rows.hosts) });
         var got: Steps(P) = .{ .prompt = &prompt, .layers = .{ 4, 4 }, .drafts = drafts, .events = every };
         const ran = got.run(0, m);
         switch (plant) {
             .slow, .host_first => {
                 try ran;
                 try got.expect(&want, 0, most);
-                try testing.expect(!late_rows.host_waited.load(.acquire));
+                if (plant == .slow) continue;
+                const h = &late_rows.hosts;
+                std.debug.print("ahead, late rows: {f}\n", .{stood(h)});
+                try testing.expect(h.came > 0);
+                if (h.at(.evaluating) + h.at(.building) > 0) return error.WeHoldTheHost;
+                if (h.at(.submitting) > 0 and !brakes) return error.MlxHoldsTheHost;
+                if (h.slow > 0) return error.MacTooSlow;
             },
             .unread => {
                 try testing.expectError(error.EngramRead, ran);
@@ -299,6 +309,15 @@ pub fn lazy(comptime P: type, comptime pack: anytype, most: usize) !void {
             },
         }
     }
+}
+
+/// Where the host stood while a late row waited for it to submit the step.
+fn stood(h: *const host_watch.Ends) std.fmt.Alt(*const host_watch.Ends, tell) {
+    return .{ .data = h };
+}
+
+fn tell(h: *const host_watch.Ends, w: *std.Io.Writer) !void {
+    try w.print("the host submitted the step first {d} times, was held {d} times in MLX's submission, {d} in an evaluation of ours, {d} elsewhere, was at work but late {d} times", .{ h.came, h.at(.submitting), h.at(.evaluating), h.at(.building), h.slow });
 }
 
 /// Plain steps over `Echo`, whose sums run on the CPU's stream: with the launches that ring and wait themselves, begun layers or not, the

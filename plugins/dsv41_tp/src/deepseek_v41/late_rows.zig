@@ -13,15 +13,17 @@ const mlx = @import("mlx_serve").mlx;
 const dsv41 = @import("deepseek_v41.zig");
 const engram = @import("engram.zig");
 const round_gaps = @import("round_gaps.zig");
+const host_watch = @import("host_watch.zig");
 
 const A = mlx.mlx_array;
 const none: A = .{ .ctx = null };
+const is_test = @import("builtin").is_test;
 
 /// Planted in tests. `slow`: a row comes 20 ms late. `host_first`: the later tables' rows only come once the host has submitted the
-/// whole step; `host_waited` says that it did not get there. `unread`: the later tables' read fails. `exchanged`: each table's row
+/// whole step, or stands still before; `hosts` says which. `unread`: the later tables' read fails. `exchanged`: each table's row
 /// is the other's. `old`: the later tables' rows are those of the token before.
 pub var planted: enum { none, slow, host_first, unread, exchanged, old } = .none;
-pub var host_waited = std.atomic.Value(bool).init(false);
+pub var hosts: host_watch.Ends = .{};
 
 /// A rank's part: a status word, then the codes, scales and biases of up to `nc` rows. The size does not depend on the token,
 /// which the ranks do not know when they build the gather.
@@ -120,6 +122,7 @@ pub const Late = struct {
     looking: std.atomic.Value(bool) = .init(false),
     /// The host's word that it built and submitted the step, for tests.
     closed: std.atomic.Value(bool) = .init(false),
+    host: if (is_test) @TypeOf(host_watch.self()) else void = if (is_test) 0 else {},
     /// The file's head: its length and its table of tensors.
     head: []u8 = &.{},
     pos: usize = 0,
@@ -144,6 +147,7 @@ pub const Late = struct {
             return e;
         };
         l.* = .{ .a = a, .source = source, .pick = pick, .n = shapes.len };
+        if (is_test) l.host = host_watch.self();
         errdefer l.close();
         for (shapes, l.rows[0..l.n]) |z, *r| r.shape = z;
         var text: [512]u8 = undefined;
@@ -283,13 +287,7 @@ pub const Late = struct {
         const t0 = round_gaps.now();
         switch (planted) {
             .slow => while (round_gaps.now() - t0 < 20 * std.time.ns_per_ms) std.Thread.yield() catch {},
-            .host_first => if (ek > 0) while (!l.closed.load(.acquire)) {
-                if (round_gaps.now() - t0 > most_ns) {
-                    host_waited.store(true, .release);
-                    break;
-                }
-                std.Thread.yield() catch {};
-            },
+            .host_first => if (is_test and ek > 0) host_watch.until(&l.closed, l.host, most_ns, &hosts),
             .unread => return ek == 0,
             else => {},
         }

@@ -1452,9 +1452,9 @@ test "dsv41_tp ahead: the same on the release kernels, with the Engram halves, l
 }
 
 test "dsv41_tp ahead: the same on a link that runs with the GPU, also with a host that is held until the begun layers have run, for a lone row" {
-    try ahead_test.lazy(Driven, fixture.v41EngramDsparkFiles, 3);
-    try ahead_test.lazy(Driven, fixture.v41DsparkFiles, 4);
-    try ahead_test.lazy(Driven, fixture.v41ReleaseWholeFiles, 3);
+    try ahead_test.lazy(Driven, fixture.v41EngramDsparkFiles, 3, true);
+    try ahead_test.lazy(Driven, fixture.v41DsparkFiles, 4, false);
+    try ahead_test.lazy(Driven, fixture.v41ReleaseWholeFiles, 3, false);
 }
 
 test "dsv41_tp batch: a row beside 1 to 34 others keeps its bytes in any company" {
@@ -1626,6 +1626,7 @@ test {
     _ = @import("src/deepseek_v41/round_gaps.zig");
     _ = early_work;
     _ = late_rows;
+    _ = @import("src/deepseek_v41/host_watch.zig");
     _ = shadow;
     _ = sampled;
     _ = @import("src/deepseek_v41/vision.zig");

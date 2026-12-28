@@ -28,6 +28,7 @@ const mxfp8_qmv = @import("mlx_serve").blocks.qmm.mxfp8_qmv;
 const dkern = @import("decode/decode.zig");
 const early_work = @import("start.zig");
 const late_rows = @import("late_rows.zig");
+const host_watch = @import("host_watch.zig");
 const engram_parts = @import("engram_parts.zig");
 const inside = @import("inside.zig");
 const batch = @import("batch.zig");
@@ -5482,6 +5483,8 @@ fn asyncEval(x: A) !void {
 pub fn evalAll(xs: []const A) !void {
     const vec = mlx.mlx_vector_array_new_data(xs.ptr, xs.len);
     defer _ = mlx.mlx_vector_array_free(vec);
+    host_watch.enter(.evaluating);
+    defer host_watch.leave();
     try mlx.check(mlx.mlx_eval(vec));
 }
 
@@ -5489,6 +5492,8 @@ pub fn evalAll(xs: []const A) !void {
 pub fn asyncEvalAll(xs: []const A) !void {
     const vec = mlx.mlx_vector_array_new_data(xs.ptr, xs.len);
     defer _ = mlx.mlx_vector_array_free(vec);
+    host_watch.enter(.submitting);
+    defer host_watch.leave();
     try mlx.check(mlx.mlx_async_eval(vec));
 }
 
@@ -6176,13 +6181,9 @@ pub fn runLayers(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const 
                 try mlx.check(mlx.mlx_async_eval(vec));
                 continue;
             }
-            if (!decode) try evalAll(ev.items) else {
-                // A decode step's graph takes the host about as long as the GPU
-                // takes to run it: hand the layers over as they are built (`handsOver`).
-                const vec = mlx.mlx_vector_array_new_data(ev.items.ptr, ev.items.len);
-                defer _ = mlx.mlx_vector_array_free(vec);
-                try mlx.check(mlx.mlx_async_eval(vec));
-            }
+            // A decode step's graph takes the host about as long as the GPU
+            // takes to run it: hand the layers over as they are built (`handsOver`).
+            if (decode) try asyncEvalAll(ev.items) else try evalAll(ev.items);
         }
     }
 }
