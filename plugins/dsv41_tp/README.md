@@ -202,7 +202,8 @@ Each was measured in a trial build, not in this version. All four in one build s
 
 The last two need a server whose MLX has the patch `mlx-metal-fence-inside`, a library built with that server's kit, and `MLX_METAL_FAST_SYNCH=1` when the
 server starts. Without them MLX's launches run there as before. The load says in the log whether MLX has the patch, and the end of the first
-reply of 32 plain steps says how many launches did it: `inside the launches: N rung, M waited in S steps`, with a warning where none did.
+reply of 32 plain steps says how many sums crossed so: `inside the launches: of O sums in S steps N rung for, M waited for`, with a warning where under half did.
+A launch that waits about 1.5 s for a sum gives up: then the server sends nothing more over the link, ends its requests with an error and exits.
 
 ## Changes from 0.6.4 to 0.6.5
 

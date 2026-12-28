@@ -136,20 +136,24 @@ fn slowRest(sc: *Scope, cpu: mlx.mlx_stream, x: A, part: A) !A {
     return rest;
 }
 
-/// `rest`: of every link of the chain, null for quick ones.
-fn chain(b: anytype, sc: *Scope, in: *const Inputs, cpu: mlx.mlx_stream, rest: ?A, way: Way, out: *[hops * per_hop]A) !void {
+/// `rest`: of every link of the chain, null for quick ones. `drop`: the makers' handles are gone before the evaluation, as in serving, so that the
+/// CPU writes the sum over the maker's own values.
+fn chain(b: anytype, sc: *Scope, in: *const Inputs, cpu: mlx.mlx_stream, rest: ?A, way: Way, drop: bool, out: *[hops * per_hop]A) !void {
     way.set();
     defer Way.both.set();
     sc.lone = true;
     var h = in.h;
     for (0..hops) |k| {
         const oa = try sc.slice(h, -1, 0, 4096);
-        const y = try dsv41.ownProduct(sc, &in.wo_b, oa) orelse return error.Declined;
+        var gone = Scope.init(sc.a, sc.s);
+        defer gone.deinit();
+        const makers = if (drop) &gone else sc;
+        const y = try dsv41.ownProduct(makers, &in.wo_b, oa) orelse return error.Declined;
         const attn = try link(sc, cpu, y, in.part, k % 4, rest);
         var p: [7]A = undefined;
         try testing.expect(try dsv41.ffnPreOne(sc, &b.m, &in.ly, in.x[k], attn, &in.sa, &p));
-        const made = try fp4.runDown(sc, b.m.dec.moe_fp4, 1, wide, D, 1, 8, 6, in.act[k], in.e.down.w, in.e.down.s, in.e.sdn.w, in.e.sdn.s, in.e.idx, try sc.reshape(p[4], &.{ 1, 1, D }), in.unit.post, in.unit.comb);
-        const ffn = try link(sc, cpu, try sc.reshape(made, &.{ 1, D }), in.part, (k + 1) % 4, rest);
+        const made = try fp4.runDown(makers, b.m.dec.moe_fp4, 1, wide, D, 1, 8, 6, in.act[k], in.e.down.w, in.e.down.s, in.e.sdn.w, in.e.sdn.s, in.e.idx, try sc.reshape(p[4], &.{ 1, 1, D }), in.unit.post, in.unit.comb);
+        const ffn = try link(sc, cpu, try makers.reshape(made, &.{ 1, D }), in.part, (k + 1) % 4, rest);
         const o = out[k * per_hop ..][0..per_hop];
         o[0] = attn;
         o[1] = ffn;
@@ -193,7 +197,7 @@ fn Rig(comptime P: type) type {
                     slow = try slowRest(&r.sc, r.cpu, in.h, in.part);
                 }
                 rest.* = if (links == .mixed and i % 2 == 1) null else slow;
-                try chain(&r.b, &r.sc, in, r.cpu, rest.*, .{}, want);
+                try chain(&r.b, &r.sc, in, r.cpu, rest.*, .{}, false, want);
                 try dsv41.evalAll(want);
             }
             try testing.expectEqual(before, fence_inside.counts().?);
@@ -208,12 +212,13 @@ fn Rig(comptime P: type) type {
         /// The next chain: the first array with other words.
         fn next(r: *Self, way: Way) !?usize {
             const i = r.turn % sets;
+            const drop = r.turn / sets % 2 == 1;
             r.turn += 1;
             var sc = r.b.scope();
             defer sc.deinit();
             var got: [hops * per_hop]A = undefined;
             const before = fence_inside.counts().?;
-            try chain(&r.b, &sc, &r.in[i], r.cpu, r.rest[i], way, &got);
+            try chain(&r.b, &sc, &r.in[i], r.cpu, r.rest[i], way, drop, &got);
             const other = try lone_test.differs(&r.want[i], &got);
             // Each sum's two ends, and nothing else.
             const then = fence_inside.counts().?;
@@ -250,6 +255,8 @@ pub const Fault = enum {
     cached,
     /// A reader takes its values before the wait.
     read_first,
+    /// A reader takes its values behind the wait, but through the caches, which hold what a look before the wait brought there.
+    read_cached,
 };
 
 const ring_out = "mlxserve_ring(out_fence_ring, out_fence_ring_value, threadgroups_per_grid.x);";
@@ -260,17 +267,30 @@ const plain_put = blk: {
     break :blk dsv41.patched(fence_inside.HEADER, "*(volatile coherent(system) device uint*)y = ", "*(volatile device uint*)y = ");
 };
 const FFN_PRE_READ_FIRST = blk: {
-    const wait = "if (tid == 0) mlxserve_wait(y_fence_wait, y_fence_wait_value);";
+    const wait = "if (tid == 0) mlxserve_wait(y_fence_wait, y_fence_wait_value, y_fence_wait_late);";
     const t = dsv41.patched(dsv41.FFN_PRE_WAIT_SOURCE, wait, "float soon[ND];\nfor (int c = 0; c < ND; ++c) soon[c] = float(y[int(tid) + c * TG]);\n" ++ wait);
     break :blk dsv41.patched(t, "float(mlxserve_wait_get(y, uint(d)))", "soon[c]");
 };
 const EXPAND_READ_FIRST = blk: {
     // Volatile: `x` is read once and used behind the wait, and the compiler may move a plain read there.
     const soon = "const volatile device T* early = x + 4 * d4;\nconst float4 soon = float4(float(early[0]), float(early[1]), float(early[2]), float(early[3]));\n";
-    const wait = "if (thread_index_in_threadgroup == 0) mlxserve_wait(x_fence_wait, x_fence_wait_value);";
+    const wait = "if (thread_index_in_threadgroup == 0) mlxserve_wait(x_fence_wait, x_fence_wait_value, x_fence_wait_late);";
     const t = dsv41.patched(glm5_expand.EXPAND_WAIT_SOURCE, wait, soon ++ wait);
-    break :blk dsv41.patched(t, "float4(vec<T, 4>(mlxserve_wait_get(x, 4 * d4), mlxserve_wait_get(x, 4 * d4 + 1), mlxserve_wait_get(x, 4 * d4 + 2), mlxserve_wait_get(x, 4 * d4 + 3)))", "soon");
+    break :blk dsv41.patched(t, expand_gets, "soon");
 };
+
+const FFN_PRE_READ_CACHED = blk: {
+    const wait = "if (tid == 0) mlxserve_wait(y_fence_wait, y_fence_wait_value, y_fence_wait_late);";
+    const t = dsv41.patched(dsv41.FFN_PRE_WAIT_SOURCE, wait, "const volatile device ushort* plain = (const volatile device ushort*)y;\nfor (int c = 0; c < ND; ++c) { const ushort soon = plain[int(tid) + c * TG]; (void)soon; }\n" ++ wait);
+    break :blk dsv41.patched(t, "float(mlxserve_wait_get(y, uint(d)))", "float(as_type<bfloat>(ushort(plain[uint(d)])))");
+};
+const EXPAND_READ_CACHED = blk: {
+    const soon = "const volatile device ushort* plain = (const volatile device ushort*)x + 4 * d4;\nfor (int c = 0; c < 4; ++c) { const ushort soon = plain[c]; (void)soon; }\n";
+    const wait = "if (thread_index_in_threadgroup == 0) mlxserve_wait(x_fence_wait, x_fence_wait_value, x_fence_wait_late);";
+    const t = dsv41.patched(glm5_expand.EXPAND_WAIT_SOURCE, wait, soon ++ wait);
+    break :blk dsv41.patched(t, expand_gets, "float4(vec<T, 4>(as_type<T>(ushort(plain[0])), as_type<T>(ushort(plain[1])), as_type<T>(ushort(plain[2])), as_type<T>(ushort(plain[3]))))");
+};
+const expand_gets = "float4(vec<T, 4>(mlxserve_wait_get(x, 4 * d4), mlxserve_wait_get(x, 4 * d4 + 1), mlxserve_wait_get(x, 4 * d4 + 2), mlxserve_wait_get(x, 4 * d4 + 3)))";
 
 test "dsv41_tp lone row, inside: the tests' slow link takes its time and changes no word" {
     const cpu = mlx.mlx_default_cpu_stream_new();
@@ -291,23 +311,24 @@ test "dsv41_tp lone row, inside: the tests' slow link takes its time and changes
     try testing.expectEqual(null, try lone_test.differs(&.{quick}, &.{slow}));
 }
 
-test "dsv41_tp lone row, inside: the check of the texts passes the four and finds two of the planted faults without a GPU" {
+test "dsv41_tp lone row, inside: the check of the texts passes the four and finds the planted faults it can without a GPU" {
     try fence_inside.check(mxfp8_qmv.RING_SOURCE, .{ .rings = &.{"y"} });
     try fence_inside.check(fp4.DOWN_RING_SOURCE, .{ .rings = &.{"out"} });
     try fence_inside.check(dsv41.FFN_PRE_WAIT_SOURCE, .{ .waits = &.{"y"} });
     try fence_inside.check(glm5_expand.EXPAND_WAIT_SOURCE, .{ .waits = &.{"x"} });
     const rung = comptime ring_out ++ "\n" ++ dsv41.patched(fp4.DOWN_RING_SOURCE, ring_out, "");
     try testing.expectError(error.FenceTextMismatch, fence_inside.check(rung, .{ .rings = &.{"out"} }));
-    try testing.expectError(error.FenceTextMismatch, fence_inside.check(FFN_PRE_READ_FIRST, .{ .waits = &.{"y"} }));
-    try testing.expectError(error.FenceTextMismatch, fence_inside.check(EXPAND_READ_FIRST, .{ .waits = &.{"x"} }));
+    for ([_][]const u8{ FFN_PRE_READ_FIRST, FFN_PRE_READ_CACHED }) |text| try testing.expectError(error.FenceTextMismatch, fence_inside.check(text, .{ .waits = &.{"y"} }));
+    for ([_][]const u8{ EXPAND_READ_FIRST, EXPAND_READ_CACHED }) |text| try testing.expectError(error.FenceTextMismatch, fence_inside.check(text, .{ .waits = &.{"x"} }));
 }
 
-/// The fault in one kernel after the other, each until it shows. The good kernels show nothing before and behind it.
+/// The fault in one kernel after the other, each until it shows; `read_cached` may stay unseen, as a chip may keep nothing of the look before the
+/// wait, and the log says so. The good kernels show nothing before and behind it.
 pub fn faults(comptime P: type, comptime pack: anytype, fault: Fault) !void {
     var r: Rig(P) = undefined;
     try r.open(pack, .slow);
     defer r.close();
-    const way: Way = if (fault == .read_first) .{ .waits = true } else .{ .rings = true };
+    const way: Way = if (fault == .read_first or fault == .read_cached) .{ .waits = true } else .{ .rings = true };
     // The kit's and expand's kernels are built at their first launch.
     try testing.expectEqual(null, try r.next(.both));
     const kernel = dsv41.buildKernel;
@@ -328,6 +349,10 @@ pub fn faults(comptime P: type, comptime pack: anytype, fault: Fault) !void {
             .{ .slot = route, .name = "router", .k = try kernel("dsv41tp_ffn_pre_read_first", &dsv41.FFN_PRE_INS, &dsv41.FFN_PRE_OUTS, FFN_PRE_READ_FIRST, fence_inside.HEADER) },
             .{ .slot = &glm5_expand.wait_kernel.?, .name = "expand", .k = try kernel("dsv41tp_expand_read_first", &.{ "x", "res", "post", "comb" }, &.{"out"}, EXPAND_READ_FIRST, fence_inside.HEADER) },
         },
+        .read_cached => .{
+            .{ .slot = route, .name = "router", .k = try kernel("dsv41tp_ffn_pre_read_cached", &dsv41.FFN_PRE_INS, &dsv41.FFN_PRE_OUTS, FFN_PRE_READ_CACHED, fence_inside.HEADER) },
+            .{ .slot = &glm5_expand.wait_kernel.?, .name = "expand", .k = try kernel("dsv41tp_expand_read_cached", &.{ "x", "res", "post", "comb" }, &.{"out"}, EXPAND_READ_CACHED, fence_inside.HEADER) },
+        },
     };
     defer for (plants) |p| {
         _ = mlx.mlx_fast_metal_kernel_free(p.k);
@@ -341,7 +366,8 @@ pub fn faults(comptime P: type, comptime pack: anytype, fault: Fault) !void {
         const n = for (0..most) |n| {
             if (try r.next(way) != null) break n + 1;
         } else {
-            std.debug.print("inside: {t} in {s} not seen in {d} chains\n", .{ fault, p.name, most });
+            std.debug.print("inside: {t} in {s} not seen in {d} chains{s}\n", .{ fault, p.name, most, if (fault == .read_cached) ": this chip does not show it, so right words do not prove that the read goes past the caches" else "" });
+            if (fault == .read_cached) continue;
             return error.FaultNotSeen;
         };
         std.debug.print("inside: {t} in {s} seen in chain {d}\n", .{ fault, p.name, n });

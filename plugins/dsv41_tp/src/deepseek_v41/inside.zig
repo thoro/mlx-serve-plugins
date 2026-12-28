@@ -46,10 +46,13 @@ pub const Count = struct {
     const enough = 32;
     var said = false;
     from: ?[2]u64 = null,
+    owed: u64 = 0,
 
-    /// Before the request's first plain step.
-    pub fn begin(c: *Count) void {
-        if (!said) c.from = counts();
+    /// Before the request's first plain step. `owed`: the sums of one such step.
+    pub fn begin(c: *Count, owed: usize) void {
+        if (said) return;
+        c.from = counts();
+        c.owed = owed;
     }
 
     /// At its end. Another request's steps in between are in the numbers too.
@@ -59,20 +62,22 @@ pub const Count = struct {
         const now = counts() orelse return;
         said = true;
         const waited, const rung = .{ now[0] - was[0], now[1] - was[1] };
-        kit.log.info("dsv41_tp: inside the launches: {d} rung, {d} waited in {d} steps\n", .{ rung, waited, steps });
-        if (missing(rung, waited)) |what| std.log.warn("dsv41_tp: no launch {s} the link itself, though this server's MLX can: it must start with MLX_METAL_FAST_SYNCH=1", .{what});
+        const owed = c.owed * steps;
+        kit.log.info("dsv41_tp: inside the launches: of {d} sums in {d} steps {d} rung for, {d} waited for\n", .{ owed, steps, rung, waited });
+        if (missing(rung, waited, owed)) |what| std.log.warn("dsv41_tp: launches {s} the link themselves for under half of the sums, though this server's MLX can: without MLX_METAL_FAST_SYNCH=1 they do for none", .{what});
     }
 
-    fn missing(rung: u64, waited: u64) ?[]const u8 {
-        if (rung > 0 and waited > 0) return null;
-        return if (rung + waited == 0) "rang or waited for" else if (rung == 0) "rang for" else "waited for";
+    fn missing(rung: u64, waited: u64, owed: u64) ?[]const u8 {
+        const few_rung, const few_waited = .{ 2 * rung < owed, 2 * waited < owed };
+        if (!few_rung and !few_waited) return null;
+        return if (few_rung and few_waited) "rang and waited for" else if (few_rung) "rang for" else "waited for";
     }
 };
 
-test "dsv41_tp lone row, inside: a reply in which no launch rang or waited itself is told by name" {
+test "dsv41_tp lone row, inside: a reply in which launches rang or waited themselves for under half of the sums is told by name" {
     const t = std.testing;
-    try t.expectEqual(null, Count.missing(80, 80));
-    try t.expectEqualStrings("rang for", Count.missing(0, 80).?);
-    try t.expectEqualStrings("waited for", Count.missing(80, 0).?);
-    try t.expectEqualStrings("rang or waited for", Count.missing(0, 0).?);
+    try t.expectEqual(null, Count.missing(80, 40, 80));
+    try t.expectEqualStrings("rang for", Count.missing(39, 80, 80).?);
+    try t.expectEqualStrings("waited for", Count.missing(80, 39, 80).?);
+    try t.expectEqualStrings("rang and waited for", Count.missing(0, 0, 80).?);
 }

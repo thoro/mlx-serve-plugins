@@ -668,7 +668,7 @@ fn plainRound(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
     const reads = m.mdl.engrams.len > 0 and m.mdl.engrams[0].layer < layers;
     var twin: A = .{ .ctx = null };
     defer dsv41.hold(&twin, .{ .ctx = null });
-    if (st.tally.step.ran == 0) st.tally.crossed.begin();
+    if (st.tally.step.ran == 0) st.tally.crossed.begin(2 * m.mdl.n_layers);
     const pick = blk: {
         defer m.first.clear();
         const begun = if (m.first.rows == 1) m.first.match(slot, st.n, id) else null;
@@ -1720,6 +1720,10 @@ test "dsv41_tp lone row, inside: a value rung before it is written shows" {
 
 test "dsv41_tp lone row, inside: values that go out through the caches show" {
     if (comptime inside.known) try inside_test.faults(Driven, fixture.v41ReleaseFiles, .cached);
+}
+
+test "dsv41_tp lone row, inside: a sum read through the caches changes words, or the log says that this chip does not show it" {
+    if (comptime inside.known) try inside_test.faults(Driven, fixture.v41ReleaseFiles, .read_cached);
 }
 
 test "dsv41_tp lone row, inside: a sum read before the wait shows" {
