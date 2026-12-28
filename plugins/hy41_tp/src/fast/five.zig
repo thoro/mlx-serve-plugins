@@ -2,8 +2,9 @@
 //!
 //! `hc.enter` gives `x = x_norm xinv sum_i p_i (h_i + g_i yinv y_norm y)`, with `p`, `yinv` and `xinv` numbers. So a product of `x` is
 //! `xinv (sum_i p_i W(x_norm h_i) + yinv sum_i p_i g_i W(x_norm y_norm y))`: five rows, all there when the link's sum lands. `enter` launches the
-//! products of the five beside its own launch, which gives the numbers too; `query` and `cacheRow` begin with the sum. `x` stays for the
-//! layer's other readers. Rounds otherwise than the products of `x`: that is rounded to BF16, the five rows are not.
+//! products of the five beside its own launch, which gives the numbers too, or in it where that waits for the sum itself; `query` and `cacheRow`
+//! begin with the sum. `x` stays for the layer's other readers. Rounds otherwise than the products of `x`: that is rounded to BF16, the five rows
+//! are not.
 
 const std = @import("std");
 const kit = @import("mlx_serve");
@@ -63,6 +64,7 @@ pub fn refusal(s: kit.mlx_ops.Stream, c: *const Call) ?Refusal {
     const d = sh[2];
     const k = attn.normedWidth(c.q_norm, c.q_b) orelse return .formats;
     if (kit.mlx_ops.shape(c.site.mixes)[0] != 2 * hc.mult or !c.q_a.has(&.{k}, d, 8) or !c.kv_a.has(&.{attn.row_width}, d, 8)) return .formats;
+    if (c.x.waits and (@rem(k, hc.product_outputs) != 0 or @rem(attn.row_width, hc.product_outputs) != 0)) return .formats;
     if (!l.is(c.kv_norm, .float32, &.{attn.latent}) or !l.is(c.angles, .float32, &.{ 1, attn.rotary })) return .formats;
     if (!kit.mlx.metalKernelsAvailable() or !kit.mlx.streamIsGpu(s)) return .no_gpu;
     // `attn.normedProduct` takes the row only there, and the rest of the attention.
@@ -88,6 +90,10 @@ pub fn product(g: *Graph, x: hc.Streams, x_norm: Array, w: l.Packed, by: Cut) !A
 
 fn enter(g: *Graph, c: *const Call) !?First {
     if (refusal(g.s, c) != null) return null;
+    if (c.x.waits) {
+        const a, const coeff, const rows = try hc.enterWithProducts(g, c.x, c.site, c.eps, c.q_a, c.kv_a);
+        return .{ .a = a, .coeff = coeff, .q = rows[0], .kv = rows[1] };
+    }
     const a, const coeff = try hc.enterFive(g, c.x, c.site, c.eps);
     return .{ .a = a, .coeff = coeff, .q = try product(g, c.x, c.site.norm, c.q_a, cut), .kv = try product(g, c.x, c.site.norm, c.kv_a, cut) };
 }

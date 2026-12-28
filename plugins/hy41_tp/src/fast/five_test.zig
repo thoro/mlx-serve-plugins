@@ -115,7 +115,7 @@ test "hy41_tp five: a layer it does not serve is declined by name" {
 }
 
 /// One layer's beginning in numbers of the host.
-const Case = struct {
+pub const Case = struct {
     host: tk.Host,
     h: []f32,
     gates: []f32,
@@ -132,7 +132,7 @@ const Case = struct {
     kv_norm: []f32,
     angles: []f32,
 
-    fn init(seed: u64, heads: usize) !Case {
+    pub fn init(seed: u64, heads: usize) !Case {
         var c: Case = undefined;
         c.host = .init(seed);
         const r = &c.host;
@@ -155,7 +155,7 @@ const Case = struct {
     }
 
     /// A row. `cancels`: the streams with `y` added are 100 times as large as their gated sum, in pairs that undo each other.
-    fn row(c: *Case, cancels: bool) !void {
+    pub fn row(c: *Case, cancels: bool) !void {
         const r = &c.host;
         c.scale = try r.normal(2, 1);
         c.base = try r.normal(8, 0.5);
@@ -180,7 +180,7 @@ const Case = struct {
         c.h = small;
     }
 
-    fn call(c: *const Case, g: *Graph, site: *hc.Site) !five.Call {
+    pub fn call(c: *const Case, g: *Graph, site: *hc.Site) !five.Call {
         site.* = .{ .mixes = try g.fromSlice(f32, c.mixes, &.{ 8, 4 * width }), .scale = try g.fromSlice(f32, c.scale, &.{2}), .base = try g.fromSlice(f32, c.base, &.{8}), .norm = try g.fromSlice(f32, c.x_norm, &.{width}) };
         return .{
             .x = .{ .h = try g.fromSlice(f32, c.h, &.{ 1, 4, width }), .gates = try g.fromSlice(f32, c.gates, &.{ 1, 8 }), .y = try tk.bf16Array(g, c.y, &.{ 1, width }), .norm = try g.fromSlice(f32, c.y_norm, &.{width}) },

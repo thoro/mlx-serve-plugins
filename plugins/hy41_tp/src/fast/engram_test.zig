@@ -50,14 +50,14 @@ test "hy41_tp gpu engram: the rows of all Engram tables in one launch have the w
 }
 
 /// One row before a table: streams, what waits in them, the table's vectors and its products. Every number is held as the release holds it.
-const Gate = struct {
+pub const Gate = struct {
     x: hc.Streams,
     table: engram.Table,
     each: [hc.mult]engram.Table.Stream,
     products: [engram.most_early]l.Array,
 
     /// `size`: the streams' spread; `lean`: how far the keys lean towards their stream, so that the gates open or close.
-    fn init(c: *Gate, h: *tk.Host, g: *l.Graph, size: f32, lean: f32) !void {
+    pub fn init(c: *Gate, h: *tk.Host, g: *l.Graph, size: f32, lean: f32) !void {
         const rows = try h.normal(hc.mult * width, size);
         c.x = .{
             .h = try g.fromSlice(f32, rows, &.{ 1, hc.mult, width }),

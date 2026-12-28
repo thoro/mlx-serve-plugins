@@ -1016,8 +1016,8 @@ test "hy41_tp ahead: the windows' rings drop rows inside begun layers, and the w
 }
 
 /// Plain steps behind `past` tokens at the release's widths, on the GPU: the words, then the caches. Step `wrong` reads another token than the one
-/// picked. `rung`: what the steps' products rang.
-fn wideSteps(b: *Bench, past: usize, said: []u32, wrong: ?usize, rung: ?*u64) !u64 {
+/// picked. `crossed`: of the steps' sums.
+fn wideSteps(b: *Bench, past: usize, said: []u32, wrong: ?usize, crossed: ?*Crossed) !u64 {
     const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
     var first = try reference.newCache();
     defer first.deinit();
@@ -1034,12 +1034,12 @@ fn wideSteps(b: *Bench, past: usize, said: []u32, wrong: ?usize, rung: ?*u64) !u
     var id: u32 = undefined;
     for (0..past / ids.len) |_| id = try r.say(0, &ids);
     r.at[0] = c.kv.step;
-    const before = if (rung != null) ringsNow() else 0;
+    const before: Crossed = .now();
     for (said, 0..) |*o, i| {
         id = try next(&r, 0, if (wrong == i) (id + 1) % banned else id);
         o.* = id;
     }
-    if (rung) |n| n.* = ringsNow() - before;
+    if (crossed) |n| n.* = Crossed.now().since(before);
     return Left.hash(&r);
 }
 
@@ -1066,41 +1066,82 @@ test "hy41_tp gpu one row: at the release's widths the kernels say the same word
     }
 }
 
-fn ringsNow() u64 {
-    return if (comptime launch.rings) kit.blocks.fence_inside.counts().?[1] else 0;
-}
+/// Which sums of the plain steps cross inside the launches.
+const Crossed = struct {
+    /// By MLX's count.
+    waited: u64,
+    rung: u64,
+    /// By the trunk's: the sums left to their readers, and of these the ones handed over before.
+    sums: u64,
+    handed: u64,
 
-test "hy41_tp gpu one row: over a link steps with 2 layers begun say the same words with the products that ring themselves, on either rank" {
-    if (!start.hooked or !launch.rings) return error.SkipZigTest;
-    try @import("fast/testkit.zig").needNax();
-    const ring = @import("fast/ring_test.zig");
-    try ring.needFastFences();
-    if (kit.blocks.fence_inside.counts() == null) return error.MlxWithoutThePatch;
+    fn now() Crossed {
+        const n = fast.waits.counts() orelse .{ 0, 0 };
+        return .{ .waited = n[0], .rung = n[1], .sums = fast.waits.used.sums, .handed = fast.waits.used.handed };
+    }
+
+    fn since(a: Crossed, b: Crossed) Crossed {
+        return .{ .waited = a.waited - b.waited, .rung = a.rung - b.rung, .sums = a.sums - b.sums, .handed = a.handed - b.handed };
+    }
+};
+
+/// Plain steps with 2 layers begun, beside a rank that hands in what this one does, over a link that runs when MLX evaluates the step: with the
+/// launches that ring and wait themselves against MLX's way. Without a GPU the small pack, where the trunk leaves the sums to their readers all the
+/// same and MLX waits for each.
+fn insideSame(gpu: bool, rank: u32) !void {
+    if (!start.hooked) return error.SkipZigTest;
     const Later = @import("pair_test.zig").Later;
-    const kernel = &kit.blocks.qmm.rowqmv.ring_kernel;
-    const own = kernel.*;
-    defer kernel.* = own;
-    const plain = try ring.withoutRing();
-    defer _ = mlx.mlx_fast_metal_kernel_free(plain);
+    defer fast.waits.forced = null;
+    defer fast.five.steps = fast.five.kernels;
+    if (!gpu) fast.five.steps = five_test.operations;
     defer unsetLayers();
     setLayers(2);
-    for (0..2) |rank| {
-        var said: [2][12]u32 = undefined;
-        var caches: [2]u64 = undefined;
-        for (&said, &caches, [_]?mlx.mlx_fast_metal_kernel{ plain, own }, [_]u64{ 0, 12 * 5 + 2 * 3 }) |*words_of, *left, k, want| {
-            errdefer std.debug.print("rank {d}, {d} rings wanted\n", .{ rank, want });
-            kernel.* = k;
-            var b: Bench = undefined;
-            try b.openOn(mlx.gpuStream(), .{ .bits = 4, .released = true, .wide = true, .half = true, .drafts = true }, &.{ .rank = @intCast(rank), .world_size = 2, .all_sum = &Later(false).exchange, .all_gather = &Later(true).exchange }, null);
-            defer b.close();
-            var rung: u64 = undefined;
-            left.* = try wideSteps(&b, 512, words_of, 5, &rung);
-            // A step's five products, and the three of each of the two begun steps that nothing took: at the other token and at the end.
-            try testing.expectEqual(want, rung);
-        }
-        try testing.expectEqualSlices(u32, &said[0], &said[1]);
-        try testing.expectEqual(caches[0], caches[1]);
+    const layers: u64 = if (gpu) 3 else fixture.layers;
+    var said: [2][12]u32 = undefined;
+    var caches: [2]u64 = undefined;
+    for (&said, &caches, [_]bool{ false, true }) |*words_of, *left, inside| {
+        errdefer std.debug.print("rank {d}, inside: {}\n", .{ rank, inside });
+        fast.waits.forced = if (!inside) false else if (gpu) null else true;
+        const rings = if (launch.rings) &kit.blocks.qmm.rowqmv.ring_kernel else {};
+        const own = if (launch.rings) rings.* else {};
+        if (launch.rings and gpu and !inside) rings.* = try @import("fast/ring_test.zig").withoutRing();
+        defer if (launch.rings and gpu and !inside) {
+            _ = mlx.mlx_fast_metal_kernel_free(rings.*.?);
+            rings.* = own;
+        };
+        const link: kit.abi.plugin.DistOps = .{ .rank = rank, .world_size = 2, .all_sum = &Later(false).exchange, .all_gather = &Later(true).exchange };
+        const pack: fixture.Format = .{ .bits = 4, .released = true, .wide = gpu, .half = gpu, .drafts = true };
+        var b: Bench = undefined;
+        if (gpu) try b.openOn(mlx.gpuStream(), pack, &link, null) else try b.open(pack, &link, null);
+        defer b.close();
+        var n: Crossed = undefined;
+        left.* = try wideSteps(&b, 512, words_of, 5, &n);
+        // Two sums a layer: of 12 steps, and of the 2 begun layers that nothing took at the other token and at the end. The dense layer's do not ring.
+        const sums = 2 * (12 * layers + 2 * 2);
+        // MLX waits for the last sum of both begun layers, and for one a step: the first layer's if nothing was begun for it, else the last one's.
+        const handed = 12 * 2 + 12;
+        var want: Crossed = .{ .waited = 0, .rung = 0, .sums = 0, .handed = 0 };
+        if (inside) want = .{ .waited = if (gpu) sums - handed else 0, .rung = if (gpu) sums - (12 + 2) else 0, .sums = sums, .handed = handed };
+        try testing.expectEqualDeep(want, n);
     }
+    try testing.expectEqualSlices(u32, &said[0], &said[1]);
+    try testing.expectEqual(caches[0], caches[1]);
+}
+
+test "hy41_tp gpu one row, inside: over a link steps with 2 layers begun say the same words and every sum crosses as it should, on either rank" {
+    if (!launch.rings) return error.SkipZigTest;
+    try @import("fast/testkit.zig").needNax();
+    try @import("fast/ring_test.zig").needFastFences();
+    if (fast.waits.counts() == null) return error.MlxWithoutThePatch;
+    for (0..2) |rank| try insideSame(true, @intCast(rank));
+}
+
+test "hy41_tp one row, inside: without a GPU too each sum is left to its reader or handed over, and the words are the same: rank 0" {
+    try insideSame(false, 0);
+}
+
+test "hy41_tp one row, inside: without a GPU too each sum is left to its reader or handed over, and the words are the same: rank 1" {
+    try insideSame(false, 1);
 }
 
 /// What one request's plain steps leave with the setting a load has by itself.

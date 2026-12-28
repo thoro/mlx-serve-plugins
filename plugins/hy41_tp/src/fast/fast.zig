@@ -10,6 +10,7 @@ pub const hc = @import("hc.zig");
 pub const head = @import("head.zig");
 pub const indexer = @import("indexer.zig");
 pub const small = @import("small.zig");
+pub const waits = @import("waits.zig");
 pub const Packed = @import("launch.zig").Packed;
 
 test {
@@ -29,6 +30,8 @@ test {
     _ = @import("indexer_test.zig");
     _ = @import("launch_test.zig");
     if (@import("launch.zig").rings) _ = @import("ring_test.zig");
+    if (@import("launch.zig").rings) _ = @import("waits_test.zig");
     _ = small;
     _ = @import("small_test.zig");
+    _ = waits;
 }

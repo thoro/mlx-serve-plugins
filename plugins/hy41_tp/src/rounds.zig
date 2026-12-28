@@ -265,6 +265,7 @@ pub const Rounds = struct {
                 r.side.take = null;
                 r.drop();
             };
+            if (tally.steps == 0) tally.crossed.begin();
             const x = try r.read(&g, f[0..1], (&l)[0..1], false);
             tally.steps += 1;
             tally.taken += @intFromBool(fits);

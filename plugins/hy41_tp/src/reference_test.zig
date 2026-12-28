@@ -883,7 +883,7 @@ test "hy41_tp gpu one row: a chat's first tokens, one a step, find the same Engr
     }
 }
 
-test "hy41_tp gpu one row: steps whose sums cross to the CPU have the same words with the products that ring themselves" {
+test "hy41_tp gpu one row: steps whose sums cross to the CPU have the same words with the launches that ring and wait themselves" {
     if (!fast_launch.rings) return error.SkipZigTest;
     try @import("fast/testkit.zig").needNax();
     const ring = @import("fast/ring_test.zig");
@@ -891,6 +891,8 @@ test "hy41_tp gpu one row: steps whose sums cross to the CPU have the same words
     const Later = @import("pair_test.zig").Later;
     const counts = kit.blocks.fence_inside.counts;
     const kernel = &kit.blocks.qmm.rowqmv.ring_kernel;
+    const waits = &@import("fast/waits.zig").forced;
+    defer waits.* = null;
     trunk.submits = false;
     defer trunk.submits = true;
     var b: Bench = undefined;
@@ -899,7 +901,8 @@ test "hy41_tp gpu one row: steps whose sums cross to the CPU have the same words
     const plain = try ring.withoutRing();
     defer _ = mlx.mlx_fast_metal_kernel_free(plain);
     const steps = 5;
-    for ([_]c_int{ 41, 1000 }) |behind| {
+    // Behind 2,100 tokens the last layer picks groups, and enters by itself.
+    for ([_]c_int{ 41, 1000, 2100 }) |behind| {
         errdefer std.debug.print("{d} tokens cached\n", .{behind});
         var caches: [2]driver.Cache = undefined;
         for (&caches) |*c| c.* = try newCache();
@@ -910,20 +913,21 @@ test "hy41_tp gpu one row: steps whose sums cross to the CPU have the same words
             defer g.deinit();
             const ids = try g.fromSlice(i32, &.{@as(i32, @intCast(90 + 11 * k))}, &.{ 1, 1 });
             var logits: [2]A = undefined;
-            for (&logits, &caches, [_]bool{ false, true }) |*x, *cache, rings| {
+            for (&logits, &caches, [_]bool{ false, true }) |*x, *cache, inside| {
                 const own = kernel.*;
-                if (!rings) kernel.* = plain;
-                defer if (!rings) {
+                if (!inside) kernel.* = plain;
+                waits.* = if (inside) null else false;
+                defer if (!inside) {
                     kernel.* = own;
                 };
                 const before = counts() orelse return error.MlxWithoutThePatch;
                 x.* = try g.adopt(try b.t.forward(cache, ids, .{ .hidden = false }));
                 try ops.eval(x.*);
                 const now = counts().?;
-                // Each layer's attention, and the experts of all but the dense layer.
-                const each = 2 * config.of(&b.t.parsed).num_hidden_layers - 1;
-                try testing.expectEqual(if (rings) each else 0, now[1] - before[1]);
-                try testing.expectEqual(before[0], now[0]);
+                // Two sums a layer, each with one launch that reads it. The dense layer's own part does not ring.
+                const sums = 2 * config.of(&b.t.parsed).num_hidden_layers;
+                const want: [2]u64 = if (inside) .{ sums, sums - 1 } else .{ 0, 0 };
+                try testing.expectEqual(want, [2]u64{ now[0] - before[0], now[1] - before[1] });
             }
             const same = try g.call(mlx.mlx_array_equal, .{ logits[0], logits[1], false });
             try ops.eval(same);

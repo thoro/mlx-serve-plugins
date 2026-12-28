@@ -11,6 +11,7 @@ const drafter = @import("src/drafter.zig");
 const rounds = @import("src/rounds.zig");
 const weights = @import("src/weights.zig");
 const launch = @import("src/fast/launch.zig");
+const waits = @import("src/fast/waits.zig");
 const fast = @import("src/fast/fast.zig");
 const decode_rows = fast.experts.decode_rows;
 pub const config = @import("config.zig");
@@ -168,8 +169,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
     try mlx.check(mlx.mlx_clear_cache());
     kit.log.info("hy41_tp: kernels {s}; drafter {s}\n", .{ if (launch.ready(s)) "on" else "off, no GPU with a matrix unit", config.draftState(ctx.parsed) });
     if (m.base.tp.active()) {
-        const inside = if (comptime launch.rings) kit.blocks.fence_inside.counts() != null else false;
-        kit.log.info("hy41_tp: products that ring for the link themselves: {s}\n", .{if (inside) "on" else "off, this server's MLX has none"});
+        kit.log.info("hy41_tp: one row's launches that ring and wait for the link themselves: {s}\n", .{if (waits.counts() != null) "on" else "off, this server's MLX has none"});
     }
     kit.log.info("hy41_tp: experts a second time in blocks: {t}, {d} MB\n", .{ blocks, if (blocks == .on) held.experts >> 20 else 0 });
     return m;

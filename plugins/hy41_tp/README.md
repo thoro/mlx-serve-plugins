@@ -138,11 +138,13 @@ One user's steps without drafts are faster once more. Two M5 Ultra with 256 GB e
 | What an Engram table adds to the streams, made of its products in one launch | 240 | 219 to 262 | same |
 | The hashes of a token and the rows they read of all Engram tables in one launch | 66 | 48 to 83 | same |
 | The two products of a layer that go to the link tell the CPU themselves that they are done, without a launch of MLX's behind each | 31 in a short chat, 84 behind 1,815 tokens | | same |
+| The launches that read the ranks' sum wait for it themselves, without a launch of MLX's in front of each; a layer's first two products are in one launch with the streams' mix, so that one launch reads the sum | 218 in a short chat, 216 behind 1,815 tokens | 200 to 237 in the short chat | same |
 
 Each was measured in a trial build, not in this version, and they need not add up.
 
-The last one needs a server whose MLX has the patch `mlx-metal-fence-inside`, and a library built with that server's kit. `mac-20261228` has it not: MLX's launches
-run there as before. The load says in the log which way it is.
+The last two need a server whose MLX has the patch `mlx-metal-fence-inside`, a library built with that server's kit, and `MLX_METAL_FAST_SYNCH=1` when the server
+starts. `mac-20261228` does not have the patch: MLX's launches run there as before. The load says in the log whether MLX has it, and the end of the first reply of
+32 plain steps says how many launches did it: `inside the launches: N rung, M waited in S steps`, with a warning where none did.
 
 ## Changes from 0.3.4 to 0.3.5
 

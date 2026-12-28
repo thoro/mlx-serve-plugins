@@ -6,6 +6,7 @@ const std = @import("std");
 const kit = @import("mlx_serve");
 const l = @import("launch.zig");
 const hc = @import("hc.zig");
+const waits = @import("waits.zig");
 
 const Array = l.Array;
 const Graph = l.Graph;
@@ -104,11 +105,22 @@ pub const Vectors = struct {
     gamma: Array,
 };
 
-pub var gate_kernel: l.Kernel = .{
+const plain_gate: l.Kernel = .{
     .name = "hy41tp_engram_gate",
     .inputs = &.{ "y", "y_norm", "gates_in", "stream_in", "eps", "value", "key0", "key1", "key2", "key3", "bias", "key_norm", "query_norm", "gamma", "scale", "silent" },
     .outputs = &.{"out"},
     .body = @embedFile("kernels/engram_gate.metal"),
+};
+
+pub const gate_wait_text = waits.waiting(@embedFile("kernels/engram_gate.metal"), "threadgroup float y_sums[ADDER_SGS]", &.{.{ "float(y[d])", "float(landed[d])", 3 }});
+pub var gate_kernel = plain_gate;
+/// The same that waits for `y` itself.
+pub var gate_wait_kernel: l.Kernel = blk: {
+    var k = plain_gate;
+    k.name = "hy41tp_engram_gate_wait";
+    k.body = gate_wait_text;
+    k.header = waits.header;
+    break :blk k;
 };
 
 /// Why `added` does not serve these arrays.
@@ -134,6 +146,6 @@ pub fn added(g: *Graph, x: hc.Streams, v: *const Vectors, products: *const [1 + 
     const by = try g.fromSlice(f32, &.{ norm, eps, 1 / @sqrt(@as(f32, @floatFromInt(d))) }, &.{3});
     const threads = @divExact(d, 4);
     const args = [_]Array{ x.y, x.norm, x.gates, x.h, by } ++ products.* ++ [_]Array{ v.bias, v.key_norm, v.query_norm, v.gamma, v.scale, silent };
-    const out = try l.launch(g, &gate_kernel, &args, .{ .grid = .{ hc.mult * threads, 1, 1 }, .group = threads }, &.{.{ "D", d }}, 1, .{.{ &.{ 1, hc.mult, d }, .float32 }});
+    const out = try l.launch(g, if (x.waits) &gate_wait_kernel else &gate_kernel, &args, .{ .grid = .{ hc.mult * threads, 1, 1 }, .group = threads }, &.{.{ "D", d }}, 1, .{.{ &.{ 1, hc.mult, d }, .float32 }});
     return out[0];
 }

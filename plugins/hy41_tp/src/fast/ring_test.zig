@@ -203,19 +203,28 @@ fn seconds() i64 {
 }
 
 test "hy41_tp gpu one row, inside: soak, off unless HY41TP_SOAK_S names its seconds, an hour at most" {
-    const text = std.c.getenv("HY41TP_SOAK_S") orelse return;
-    const time = @min(std.fmt.parseInt(i64, std.mem.span(text), 10) catch return error.BadSoakSeconds, 3600);
+    const time = try soakSeconds() orelse return;
     var r: Rig = undefined;
     try r.open();
     defer r.close();
+    try soak(&r, time, 2 * hops, tell);
+}
+
+pub fn soakSeconds() !?i64 {
+    const text = std.c.getenv("HY41TP_SOAK_S") orelse return null;
+    return @min(std.fmt.parseInt(i64, std.mem.span(text), 10) catch return error.BadSoakSeconds, 3600);
+}
+
+/// `r`'s chains of `sums` sums for `time` seconds, a try each; `tells` prints where one has other words.
+pub fn soak(r: anytype, time: i64, sums: usize, tells: *const fn (usize) void) !void {
     const start = seconds();
     var ran: usize = 0;
     var wrong: usize = 0;
     while (seconds() - start < time) : (ran += 1) if (try r.next()) |at| {
         wrong += 1;
-        if (wrong <= 10) tell(at);
+        if (wrong <= 10) tells(at);
     };
-    std.debug.print("SOAK {d} s: {d} sums rung inside the kernels, {d} chains of {d} wrong\n", .{ seconds() - start, ran * 2 * hops, wrong, ran });
+    std.debug.print("SOAK {d} s: {d} sums crossed inside the kernels, {d} chains of {d} wrong\n", .{ seconds() - start, ran * sums, wrong, ran });
     if (wrong > 0) return error.OtherWords;
     if (ran == 0) return error.NothingRan;
 }

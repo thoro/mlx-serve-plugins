@@ -14,6 +14,7 @@
 const std = @import("std");
 const kit = @import("mlx_serve");
 const streams = @import("streams.zig");
+const waits = @import("fast/waits.zig");
 
 const mlx = kit.mlx;
 const A = mlx.mlx_array;
@@ -111,10 +112,12 @@ pub const Tally = struct {
     taken: u32 = 0,
     /// Layers of the last one begun.
     layers: u32 = 0,
+    crossed: waits.Count = .{},
 
     /// The request's line at its end.
     pub fn end(t: *const Tally, slot: u32) void {
         if (t.steps > 0) kit.log.info("[start] slot={d} steps={d} begun={d} taken={d} thrown={d} layers={d}\n", .{ slot, t.steps, t.begun, t.taken, t.begun - t.taken, t.layers });
+        t.crossed.end(t.steps);
     }
 };
 
