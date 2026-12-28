@@ -13,6 +13,7 @@ const mlx = kit.mlx;
 const log = kit.log;
 const dsv41 = @import("deepseek_v41.zig");
 const ends = @import("decode/ends.zig");
+const head4 = @import("decode/head4.zig");
 const round = @import("round.zig");
 const batch = @import("batch.zig");
 const Partials = @import("decode/attn.zig").Partials;
@@ -531,11 +532,23 @@ pub fn greedyHead(sc: *Scope, m: *const Model, logits: A, mask: A) !A {
     }
     if (!sc.lone) return joinBest(sc, m, try localBest(sc, part, logits, mask));
     // Either form of a rank's best has the same words, and the ranks gather once either way.
-    const k = m.dec.ends;
-    const best = try ends.best(sc, k.best, part, logits, mask) orelse return joinBest(sc, m, try localBest(sc, part, logits, mask));
+    const best = try ends.best(sc, m.dec.ends.best, part, logits, mask) orelse return joinBest(sc, m, try localBest(sc, part, logits, mask));
+    return joinOne(sc, m, best);
+}
+
+/// `joinBest` of a lone row.
+fn joinOne(sc: *Scope, m: *const Model, best: A) !A {
+    const part = &m.head_part;
     const gather = dsv41.clusterHooks().tp_gather orelse return error.DsvTpNotJoined;
     const all = try sc.keep(try gather(best));
-    return try ends.token(sc, k.token, part, all) orelse rankBest(sc, part, all);
+    return try ends.token(sc, m.dec.ends.token, part, all) orelse rankBest(sc, part, all);
+}
+
+/// `greedyHead` of the lone normed row `xn` without the head's product (decode/head4.zig). The ranks gather the same two numbers either way, so they need
+/// not be alike. Null: not served.
+pub fn shortHead(sc: *Scope, m: *const Model, xn: A, mask: A) !?A {
+    const upper = m.head_part.upper orelse return null;
+    return try joinOne(sc, m, try head4.pick(sc, &m.dec.head4, &m.head_part, upper, xn, mask) orelse return null);
 }
 
 /// The ranks' own winners, `[rows, 2]` of score and local column, as the vocabulary's ids.

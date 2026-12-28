@@ -31,7 +31,7 @@ const fixture = @import("src/deepseek_v4/fixture.zig");
 pub const config = @import("config.zig");
 
 /// Shown at install and in Settings.
-pub const version = "0.6.7";
+pub const version = "0.6.8";
 
 pub const plugin = kit.sdk.Plugin{
     .name = "dsv41_tp",
@@ -1034,6 +1034,7 @@ const pair_test = @import("src/pair_test.zig");
 const batch_test = @import("src/batch_test.zig");
 const draft_test = @import("src/draft_test.zig");
 const lone_test = @import("src/lone_test.zig");
+const head4_test = @import("src/head4_test.zig");
 const ahead_test = @import("src/ahead_test.zig");
 const inside_test = if (inside.known) @import("src/inside_test.zig") else struct {};
 
@@ -1634,7 +1635,7 @@ test "dsv41_tp lone row: a row goes into the window ring by one launch with the 
     try lone_test.rings(Driven, fixture.v41ReleaseFiles);
 }
 
-test "dsv41_tp lone row: the router that reads eight neighbours at once gives the words of the router that more rows take" {
+test "dsv41_tp lone row: the router gives the words of the router that more rows take, equal keys and keys that are no number too" {
     try lone_test.router(Driven, fixture.v41ReleaseFiles);
 }
 
@@ -1648,6 +1649,26 @@ test "dsv41_tp lone row: a step's last launches give the words of the chains tha
 
 test "dsv41_tp lone row: wo_b on the kit's kernel stays within its rounding" {
     try lone_test.output(Driven, fixture.v41ReleaseFiles);
+}
+
+test "dsv41_tp lone row, head: the token's score and column without the head's whole product are those with it, also of equal, blocked, hidden and infinite ones" {
+    try head4_test.short(Driven, fixture.v41ReleaseFiles);
+}
+
+test "dsv41_tp lone row, head: planted faults in its launches show" {
+    try head4_test.shortFaults(Driven, fixture.v41ReleaseFiles);
+}
+
+test "dsv41_tp lone row, head: every column of a rank's half lies within the bound, and two faults break it" {
+    try head4_test.shortBound(Driven, fixture.v41ReleaseFiles);
+}
+
+test "dsv41_tp lone row, inside: wo_b in groups of 32 outputs gives the words of the kit's groups of four" {
+    if (comptime inside.known) try lone_test.ringOutput(Driven, fixture.v41ReleaseFiles);
+}
+
+test "dsv41_tp lone row, inside: a ring by too few of a launch's groups shows" {
+    if (comptime inside.known) try inside_test.faults(Driven, fixture.v41ReleaseFiles, .short_count);
 }
 
 test "dsv41_tp lone row: wq_b on twice the threadgroups gives the words of the launch that more rows take" {

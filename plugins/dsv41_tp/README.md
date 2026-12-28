@@ -102,6 +102,9 @@ A vocabulary head that the pack stores dense is always converted to 8 bit at loa
 macOS 27 and later, greedy rounds of 33 rows and more read an int8 copy instead. It takes about 1 GB more on each Mac:
 its own codes, and the pack's weights, which score the picks again.
 
+One user's plain steps without sampling read a third form, the upper four bits of the 8-bit codes: 166 MB on each Mac, counted with the weights. The load
+makes it where an eighth of the memory stays available beside it, and says in the log how long that took. Without it every token comes from the whole head.
+
 Rank zero reads the vision tower from the pack for each image and frees it afterwards.
 
 ## Speed, 1 to 32 users
@@ -185,6 +188,25 @@ The vote acts only in rounds of 33 rows and more. One user never has that many, 
 <!-- /long-dsv41 -->
 
 Prompts of 256K and 512K tokens were last measured for [`pair-20261227`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261227).
+
+## Changes from 0.6.7 to 0.6.8
+
+One user without drafts gets each token sooner, in the same words. Two M5 Ultra with 80 GPU cores each, 28 December, greedy, µs a token saved by each part:
+
+| Part | Saved |
+|---|---|
+| The token from the upper four bits of the head's codes: only the columns that can still win are scored in full | 36 |
+| The router finds its six experts by two rankings, where it took one round for each | 20 |
+| The attention's last product runs in 160 threadgroups, where 1,280 had to report before the CPU was told | 56 |
+| The pick of the token from a whole head reads four neighbours at a time | 15 |
+
+Each was measured in a trial build, not in this version. The last one now serves only where the first does not, so the two do not add up.
+
+- **No reply should change.** Each part picks or adds the same numbers in the same order. The kernel tests compare every word with the launches that wider
+  steps take, or with the whole head's pick. A column of the head is left out only where a bound that holds for every row says that it cannot win.
+- One exception, not seen in any reply: a router's key that is no number. It counts as the lowest key. Where fewer than six keys are numbers, the lowest
+  experts fill up.
+- Steps of several rows, sampled replies and drafts use the whole head as before.
 
 ## Changes from 0.6.6 to 0.6.7
 

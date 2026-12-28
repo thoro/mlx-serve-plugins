@@ -7,6 +7,7 @@ const kit = @import("mlx_serve");
 const mlx = kit.mlx;
 const fence_inside = kit.blocks.fence_inside;
 const mxfp8_qmv = kit.blocks.qmm.mxfp8_qmv;
+const wo_b_ring = @import("deepseek_v41/decode/decode.zig").wo_b_ring;
 const dsv41 = @import("deepseek_v41/deepseek_v41.zig");
 const fp4 = @import("deepseek_v41/decode/decode.zig").moe_fp4;
 const glm5_expand = @import("glm5_next/expand.zig");
@@ -150,7 +151,7 @@ fn chain(b: anytype, sc: *Scope, in: *const Inputs, cpu: mlx.mlx_stream, rest: ?
         // Else `down` is the launch of several rows, which does not ring.
         gone.lone = true;
         const makers = if (drop) &gone else sc;
-        const y = try dsv41.ownProduct(makers, &in.wo_b, oa) orelse return error.Declined;
+        const y = try dsv41.ownProduct(makers, &b.m, &in.wo_b, oa) orelse return error.Declined;
         const attn = try link(sc, cpu, y, in.part, k % 4, rest);
         var p: [7]A = undefined;
         try testing.expect(try dsv41.ffnPreOne(sc, &b.m, &in.ly, in.x[k], attn, &in.sa, &p));
@@ -256,6 +257,8 @@ pub const Fault = enum {
     rung_first,
     /// A maker's values stay in the GPU's caches.
     cached,
+    /// A maker's ring goes by the eighth part of its groups.
+    short_count,
     /// A reader takes its values before the wait.
     read_first,
     /// A reader takes its values behind the wait, but through the caches, which hold what a look before the wait brought there.
@@ -315,7 +318,7 @@ test "dsv41_tp lone row, inside: the tests' slow link takes its time and changes
 }
 
 test "dsv41_tp lone row, inside: the check of the texts passes the four and finds the planted faults it can without a GPU" {
-    try fence_inside.check(mxfp8_qmv.RING_SOURCE, .{ .rings = &.{"y"} });
+    try fence_inside.check(wo_b_ring.SOURCE, .{ .rings = &.{"y"} });
     try fence_inside.check(fp4.DOWN_RING_SOURCE, .{ .rings = &.{"out"} });
     try fence_inside.check(dsv41.FFN_PRE_WAIT_SOURCE, .{ .waits = &.{"y"} });
     try fence_inside.check(glm5_expand.EXPAND_WAIT_SOURCE, .{ .waits = &.{"x"} });
@@ -332,21 +335,26 @@ pub fn faults(comptime P: type, comptime pack: anytype, fault: Fault) !void {
     try r.open(pack, .slow);
     defer r.close();
     const way: Way = if (fault == .read_first or fault == .read_cached) .{ .waits = true } else .{ .rings = true };
-    // The kit's and expand's kernels are built at their first launch.
+    // Expand's kernel is built at its first launch.
     try testing.expectEqual(null, try r.next(.both));
     const kernel = dsv41.buildKernel;
     const down = &r.b.m.dec.moe_fp4.down_ring;
+    const wo_b = &r.b.m.dec.wo_b_ring;
     const route = &r.b.m.dec.ffn_pre_wait;
-    const ins = [_][*:0]const u8{ "x", "w_q", "scales" };
+    const ins = wo_b_ring.INS;
     const Plant = struct { slot: *mlx.mlx_fast_metal_kernel, k: mlx.mlx_fast_metal_kernel, name: []const u8 };
     const plants: [2]Plant = switch (fault) {
         .rung_first => .{
             .{ .slot = down, .name = "down", .k = try kernel("dsv41tp_down_ring_first", &fp4.DOWN_INS, &.{"out"}, comptime first_thread ++ ring_out ++ "\n" ++ dsv41.patched(fp4.DOWN_RING_SOURCE, ring_out, ""), fence_inside.HEADER ++ fp4.HEADER) },
-            .{ .slot = &mxfp8_qmv.ring_kernel.?, .name = "wo_b", .k = try kernel("dsv41tp_qmv_ring_first", &ins, &.{"y"}, comptime first_thread ++ ring_y ++ "\n" ++ dsv41.patched(mxfp8_qmv.RING_SOURCE, ring_y, ""), fence_inside.HEADER ++ mxfp8_qmv.HEADER) },
+            .{ .slot = wo_b, .name = "wo_b", .k = try kernel("dsv41tp_wo_b_ring_first", &ins, &.{"y"}, comptime first_thread ++ ring_y ++ "\n" ++ dsv41.patched(wo_b_ring.SOURCE, ring_y, ""), fence_inside.HEADER ++ mxfp8_qmv.HEADER) },
         },
         .cached => .{
             .{ .slot = down, .name = "down", .k = try kernel("dsv41tp_down_ring_cached", &fp4.DOWN_INS, &.{"out"}, fp4.DOWN_RING_SOURCE, plain_put ++ fp4.HEADER) },
-            .{ .slot = &mxfp8_qmv.ring_kernel.?, .name = "wo_b", .k = try kernel("dsv41tp_qmv_ring_cached", &ins, &.{"y"}, mxfp8_qmv.RING_SOURCE, plain_put ++ mxfp8_qmv.HEADER) },
+            .{ .slot = wo_b, .name = "wo_b", .k = try kernel("dsv41tp_wo_b_ring_cached", &ins, &.{"y"}, wo_b_ring.SOURCE, plain_put ++ mxfp8_qmv.HEADER) },
+        },
+        .short_count => .{
+            .{ .slot = down, .name = "down", .k = try kernel("dsv41tp_down_ring_short", &fp4.DOWN_INS, &.{"out"}, comptime dsv41.patched(fp4.DOWN_RING_SOURCE, "threadgroups_per_grid.x);", "threadgroups_per_grid.x / 8u);"), fence_inside.HEADER ++ fp4.HEADER) },
+            .{ .slot = wo_b, .name = "wo_b", .k = try kernel("dsv41tp_wo_b_ring_short", &ins, &.{"y"}, comptime dsv41.patched(wo_b_ring.SOURCE, "threadgroups_per_grid.y);", "threadgroups_per_grid.y / 8u);"), fence_inside.HEADER ++ mxfp8_qmv.HEADER) },
         },
         .read_first => .{
             .{ .slot = route, .name = "router", .k = try kernel("dsv41tp_ffn_pre_read_first", &dsv41.FFN_PRE_INS, &dsv41.FFN_PRE_OUTS, FFN_PRE_READ_FIRST, fence_inside.HEADER) },

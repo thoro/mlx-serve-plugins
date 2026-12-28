@@ -62,7 +62,7 @@ pub fn Bench(comptime P: type) type {
             return b.words(sc, shape, .bfloat16, 0x83FF83FF, 0x3C003C00);
         }
 
-        fn f32s(b: *Self, sc: *Scope, shape: []const c_int) !A {
+        pub fn f32s(b: *Self, sc: *Scope, shape: []const c_int) !A {
             return b.words(sc, shape, .float32, 0x83FFFFFF, 0x3C000000);
         }
 
@@ -98,7 +98,7 @@ pub fn differs(a: []const A, b: []const A) !?usize {
     return null;
 }
 
-fn expectSame(want: []const A, got: []const A) !void {
+pub fn expectSame(want: []const A, got: []const A) !void {
     const i = try differs(want, got) orelse return;
     std.debug.print("lone row: other words in output {d}\n", .{i});
     return error.OtherWords;
@@ -132,8 +132,9 @@ pub fn front(b: anytype, sc: *Scope, count: c_int) !struct { ly: dsv41.Layer, x:
     return .{ .ly = ly, .x = try b.bf(sc, &.{ 1, 4, d }), .y = try b.bf(sc, &.{ 1, d }), .sa = try dsv41.hcSplitWide(sc, &b.m, z, try dsv41.hcEps(sc, &b.m)) };
 }
 
-/// The router that reads eight neighbours at once: stream, mixes, normed row, picks and weights. A kernel whose lanes take two strips in
-/// the other order must show.
+/// The router of a lone row: stream, mixes, normed row, picks and weights. Rounds without a gate, where the biases alone order the experts, leave
+/// many equal keys, and some that are no number: those are passed over, and where fewer than the picks are numbers the lowest experts fill up.
+/// Planted: two strips in the other order, a ranking that leaves out the first eight, a sum without the last pick, a NaN ranked as it comes.
 pub fn router(comptime P: type, comptime pack: anytype) !void {
     // The text without a wait: inside_test.zig has the other.
     inside.waits_off = true;
@@ -142,12 +143,36 @@ pub fn router(comptime P: type, comptime pack: anytype) !void {
     try b.open(pack);
     defer b.close();
     const right = b.m.dec.ffn_pre_lone;
-    const wrong = try dsv41.buildKernel("dsv41tp_dec_ffn_pre_lone_fault", &dsv41.FFN_PRE_INS, &dsv41.FFN_PRE_OUTS, comptime dsv41.patched(dsv41.FFN_PRE_LONE_SOURCE, "xs[j] = row8[block + 32 * j];", "xs[j] = row8[block + 32 * (j ^ 1)];"), "");
-    defer _ = mlx.mlx_fast_metal_kernel_free(wrong);
-    for (0..rounds) |_| {
+    const nan = std.math.nan(f32);
+    const faults = .{
+        .{ "xs[j] = row8[block + 32 * j];", "xs[j] = row8[block + 32 * (j ^ 1)];" },
+        .{ "int q = 0; q < RANKED / 4; q += 2", "int q = 2; q < RANKED / 4; q += 2" },
+        .{ "r < TOPK; ++r) sum +=", "r < TOPK - 1; ++r) sum +=" },
+        .{ "k > -INFINITY ? k : -INFINITY", "k" },
+    };
+    var wrong: [faults.len]mlx.mlx_fast_metal_kernel = undefined;
+    inline for (faults, &wrong) |f, *k| k.* = try dsv41.buildKernel("dsv41tp_dec_ffn_pre_lone_fault", &dsv41.FFN_PRE_INS, &dsv41.FFN_PRE_OUTS, comptime dsv41.patched(dsv41.FFN_PRE_LONE_SOURCE, f[0], f[1]), "");
+    defer for (wrong) |k| {
+        _ = mlx.mlx_fast_metal_kernel_free(k);
+    };
+    var seen: [faults.len]usize = @splat(0);
+    for (0..5 * rounds) |round| {
         var sc = b.scope();
         defer sc.deinit();
-        const f = try front(&b, &sc, 384);
+        var f = try front(&b, &sc, 384);
+        if (round >= rounds) {
+            f.ly.gate_w = try sc.zeros(&.{ 384, 5120 }, .bfloat16);
+            var bias: [384]f32 = undefined;
+            for (&bias, 0..) |*v, e| v.* = switch (round % 5) {
+                0 => 0,
+                1 => if (e % 8 == 7) 1 else -1,
+                2 => if (e >= 376) 2 else -1,
+                3 => @as(f32, @floatFromInt(b.rnd.random().uintLessThan(u32, 9))) / 4,
+                else => if (b.rnd.random().uintLessThan(u32, 3) == 0) nan else b.rnd.random().floatNorm(f32),
+            };
+            f.ly.gate_bias = try sc.keep(mlx.mlx_array_new_data(&bias, &[_]c_int{ 1, 384 }, 2, .float32));
+        }
+        errdefer std.debug.print("lone row: the router's round {d}\n", .{round});
         var want: [7]A = undefined;
         var got: [7]A = undefined;
         try testing.expect(try dsv41.ffnPreOne(&sc, &b.m, &f.ly, f.x, f.y, &f.sa, &want));
@@ -155,11 +180,29 @@ pub fn router(comptime P: type, comptime pack: anytype) !void {
         defer sc.lone = false;
         try testing.expect(try dsv41.ffnPreOne(&sc, &b.m, &f.ly, f.x, f.y, &f.sa, &got));
         try expectSame(&want, &got);
-        b.m.dec.ffn_pre_lone = wrong;
-        defer b.m.dec.ffn_pre_lone = right;
-        try testing.expect(try dsv41.ffnPreOne(&sc, &b.m, &f.ly, f.x, f.y, &f.sa, &got));
-        try expectOther(&want, &got);
+        for (wrong, &seen) |k, *n| {
+            b.m.dec.ffn_pre_lone = k;
+            defer b.m.dec.ffn_pre_lone = right;
+            try testing.expect(try dsv41.ffnPreOne(&sc, &b.m, &f.ly, f.x, f.y, &f.sa, &got));
+            n.* += @intFromBool(try differs(&want, &got) != null);
+        }
     }
+    std.debug.print("lone row: the router's faults seen in {any} of {d} rounds\n", .{ seen, 5 * rounds });
+    for (seen) |n| try testing.expect(n > 0);
+    // Two numbers among the keys: both, then the lowest of the others. Wider steps may pick others there.
+    var sc = b.scope();
+    defer sc.deinit();
+    sc.lone = true;
+    var f = try front(&b, &sc, 384);
+    f.ly.gate_w = try sc.zeros(&.{ 384, 5120 }, .bfloat16);
+    var bias: [384]f32 = @splat(nan);
+    bias[2] = 1;
+    bias[200] = 2;
+    f.ly.gate_bias = try sc.keep(mlx.mlx_array_new_data(&bias, &[_]c_int{ 1, 384 }, 2, .float32));
+    var got: [7]A = undefined;
+    try testing.expect(try dsv41.ffnPreOne(&sc, &b.m, &f.ly, f.x, f.y, &f.sa, &got));
+    try dsv41.evalAll(&got);
+    try testing.expectEqualSlices(u32, &.{ 200, 2, 0, 1, 3, 4 }, mlx.mlx_array_data_uint32(got[5]).?[0..6]);
 }
 
 /// wq_b on twice the threadgroups, on a layer without and one with an indexer.
@@ -324,12 +367,37 @@ pub fn output(comptime P: type, comptime pack: anytype) !void {
         var l = try b.fp8(&sc, &.{5120}, 4096);
         const x = try b.bf(&sc, &.{ 1, 4096 });
         const want = try sc.astype(try l.apply(&sc, x), .float32);
-        const near = try furthest(&sc, want, try dsv41.ownProduct(&sc, &l, x) orelse return error.Declined);
+        const near = try furthest(&sc, want, try dsv41.ownProduct(&sc, &b.m, &l, x) orelse return error.Declined);
         std.debug.print("lone row: wo_b at most {e:.2} of the mean size from MLX's\n", .{near});
         try testing.expect(near < 0.01);
         l.w = try flipped(&sc, l.w);
-        try testing.expect(try furthest(&sc, want, (try dsv41.ownProduct(&sc, &l, x)).?) > 0.01);
+        try testing.expect(try furthest(&sc, want, (try dsv41.ownProduct(&sc, &b.m, &l, x)).?) > 0.01);
     }
+}
+
+/// wo_b's launch that rings, in threadgroups of 32 outputs, against the kit's plain one, where nothing crosses. Two pairs of a group traded must
+/// show, and outputs that are not whole groups go to the plain one.
+pub fn ringOutput(comptime P: type, comptime pack: anytype) !void {
+    var b: Bench(P) = undefined;
+    try b.open(pack);
+    defer b.close();
+    if (inside.counts() == null) return error.MlxWithoutThePatch;
+    const k = dkern.wo_b_ring;
+    const wrong = try inside.build("dsv41tp_dec_wo_b_ring32_fault", &k.INS, &.{"y"}, comptime dsv41.patched(k.SOURCE, "made[j], made[j + 1]", "made[j ^ 2], made[(j ^ 2) + 1]"), kit.blocks.qmm.mxfp8_qmv.HEADER, .{ .rings = &.{"y"} });
+    defer _ = mlx.mlx_fast_metal_kernel_free(wrong);
+    for (0..rounds) |_| for ([_]c_int{ 5120, 32, 5124 }) |n| {
+        var sc = b.scope();
+        defer sc.deinit();
+        const l = try b.fp8(&sc, &.{n}, 4096);
+        const x = try b.bf(&sc, &.{ 1, 4096 });
+        const got = try k.apply(&sc, b.m.dec.wo_b_ring, &l, x);
+        try testing.expectEqual(@rem(n, k.per) == 0, got != null);
+        inside.rings_off = true;
+        defer inside.rings_off = false;
+        const want = try dsv41.ownProduct(&sc, &b.m, &l, x) orelse return error.Declined;
+        try expectSame(&.{want}, &.{got orelse continue});
+        try expectOther(&.{want}, &.{(try k.apply(&sc, wrong, &l, x)).?});
+    };
 }
 
 /// Each launch at a lone step's end at the release's widths, against the chain that other steps take. Planted: other inputs, and in each

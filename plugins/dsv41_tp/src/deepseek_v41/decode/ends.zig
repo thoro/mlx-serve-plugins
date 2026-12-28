@@ -16,15 +16,15 @@ pub const LAST_SOURCE = dsv41.patched(in_proj.STAGE_SOURCE,
     \\for (int g = 0; g < NSG; ++g) tot += ps[g];
 , "const float tot = simd_sum(lane < uint(NSG) ? ps[lane] : 0.0f);");
 
-/// The first of the highest scores and its column, both f32.
+/// The first of the highest scores and its column, both f32. A thread reads four neighbours at a time.
 pub const BEST_SOURCE =
     \\constexpr uint NT = 1024;
     \\const uint t = thread_position_in_threadgroup.x, lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
     \\threadgroup float tops[32];
     \\threadgroup uint ats[32];
     \\float top = -INFINITY;
-    \\uint at = t;
-    \\for (uint i = t; i < uint(N); i += NT) {
+    \\uint at = 4 * t;
+    \\for (uint n = 4 * t; n < uint(N); n += 4 * NT) for (uint i = n; i < metal::min(n + 4, uint(N)); ++i) {
     \\  float v = float(logits[i]);
     \\  if (MASKED && blocked[LO + i] != 0) v = -INFINITY;
     \\  if (v > top) { top = v; at = i; }
@@ -92,7 +92,7 @@ fn ci(v: usize) c_int {
     return @intCast(v);
 }
 
-fn is(x: A, dt: mlx.mlx_dtype, shape: []const usize) bool {
+pub fn is(x: A, dt: mlx.mlx_dtype, shape: []const usize) bool {
     if (mlx.mlx_array_dtype(x) != dt) return false;
     const have = mlx.getShape(x);
     if (have.len != shape.len) return false;
@@ -100,9 +100,14 @@ fn is(x: A, dt: mlx.mlx_dtype, shape: []const usize) bool {
     return true;
 }
 
-const Out = struct { shape: [2]usize, dims: usize = 2, dt: mlx.mlx_dtype };
+/// Whether `mask` says of each column of `part` whether it is blocked.
+pub fn covers(mask: A, part: *const dsv41.HeadPart) bool {
+    return mlx.mlx_array_dtype(mask) == .bool_ and mlx.getShape(mask).len == 1 and mlx.getShape(mask)[0] >= ci(part.hi);
+}
 
-fn launch(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, ins: []const A, out: Out, threads: usize, group: usize, ints: anytype) !A {
+pub const Out = struct { shape: [2]usize, dims: usize = 2, dt: mlx.mlx_dtype };
+
+pub fn launch(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, ins: []const A, out: Out, threads: usize, group: usize, ints: anytype) !A {
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     const shape = [_]c_int{ ci(out.shape[0]), ci(out.shape[1]) };
@@ -134,7 +139,7 @@ pub fn best(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, part: *const dsv41.Head
     const n = part.hi - part.lo;
     if (n < 1024 or !is(logits, .bfloat16, &.{ 1, part.rows })) return null;
     const masked = mask.ctx != null;
-    if (masked and (mlx.mlx_array_dtype(mask) != .bool_ or mlx.getShape(mask).len != 1 or mlx.getShape(mask)[0] < ci(part.hi))) return null;
+    if (masked and !covers(mask, part)) return null;
     // Without a mask the kernel does not read its second input.
     return try launch(sc, kern, &.{ logits, if (masked) mask else logits }, .{ .shape = .{ 1, 2 }, .dt = .float32 }, 1024, 1024, .{ .{ "N", n }, .{ "LO", part.lo }, .{ "MASKED", @as(usize, @intFromBool(masked)) } });
 }

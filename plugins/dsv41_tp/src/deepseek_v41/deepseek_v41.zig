@@ -358,6 +358,8 @@ pub const HeadPart = struct {
     size: usize,
     /// The same columns for a wide round (int8_head.zig); null where the matrix units do not serve them.
     int8: ?dkern.int8_head.Weights = null,
+    /// The upper halves of its codes, for a lone row's token (`dspark.shortHead`). Null: every token comes from the whole head.
+    upper: ?dkern.head4.Upper = null,
 };
 
 /// Rank `rank` of `size`'s rows of a `vocab`-row head: `ceil(vocab / size)` each, the last rank what remains.
@@ -660,6 +662,9 @@ pub const Dec = struct {
     ffn_pre_lone: mlx.mlx_fast_metal_kernel,
     /// `FFN_PRE_WAIT_SOURCE`.
     ffn_pre_wait: mlx.mlx_fast_metal_kernel,
+    /// `dkern.wo_b_ring.SOURCE`.
+    wo_b_ring: mlx.mlx_fast_metal_kernel,
+    head4: dkern.head4.Kernels,
     /// `ROUTE_ONE_BARRIER_SOURCE`.
     route_one_barrier: mlx.mlx_fast_metal_kernel,
 
@@ -679,6 +684,8 @@ pub const Dec = struct {
             .ring = try dkern.ring.build(),
             .ffn_pre_lone = try buildKernel("dsv41tp_dec_ffn_pre_lone", &FFN_PRE_INS, &FFN_PRE_OUTS, FFN_PRE_LONE_SOURCE, ""),
             .ffn_pre_wait = try inside.build("dsv41tp_dec_ffn_pre_wait", &FFN_PRE_INS, &FFN_PRE_OUTS, FFN_PRE_WAIT_SOURCE, "", .{ .waits = &.{"y"} }),
+            .wo_b_ring = if (comptime inside.known) try dkern.wo_b_ring.build() else .{ .ctx = null },
+            .head4 = try .init(),
             .route_one_barrier = try buildKernel("dsv41tp_route_one_barrier", &.{ "logits", "bias", "scal" }, &.{ "idx", "wts" }, ROUTE_ONE_BARRIER_SOURCE, ""),
         };
     }
@@ -691,7 +698,8 @@ pub const Dec = struct {
         d.wo_a.deinit();
         d.wo_a_tiles.deinit();
         d.ends.deinit();
-        for ([_]mlx.mlx_fast_metal_kernel{ d.wq_b, d.ring, d.attn, d.attn_fresh, d.ffn_pre, d.ffn_pre_lone, d.ffn_pre_wait, d.route_one_barrier }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        d.head4.deinit();
+        for ([_]mlx.mlx_fast_metal_kernel{ d.wq_b, d.ring, d.attn, d.attn_fresh, d.ffn_pre, d.ffn_pre_lone, d.ffn_pre_wait, d.wo_b_ring, d.route_one_barrier }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
     }
 };
 
@@ -724,7 +732,28 @@ fn headPart(m: *Dsv41Model, w: *Weights, l: Lin, t: Shard) !HeadPart {
         int8 = try dkern.int8_head.load(m, p.w);
         p = try quantizeLin(m, w, p, 8, 64);
     }
-    return .{ .lin = p, .lo = r.lo, .hi = r.hi, .rows = r.rows, .size = t.size, .int8 = int8 };
+    return .{ .lin = p, .lo = r.lo, .hi = r.hi, .rows = r.rows, .size = t.size, .int8 = int8, .upper = try upperOf(m, &p) };
+}
+
+/// The bytes of the second copy that a lone row's token reads beside a head of `rows` rows; 0 where this machine or the head has no kernels for it.
+fn upperBytes(rows: u64, width: u64) u64 {
+    return if (mlx.metalKernelsAvailable() and !mlx.virtualGpu() and device.naxAvailable()) dkern.head4.Upper.bytes(rows, width) else 0;
+}
+
+/// The second copy of the rank's head `p`, or null, and a line of the log about either.
+fn upperOf(m: *Dsv41Model, p: *const Lin) !?dkern.head4.Upper {
+    const bytes = upperBytes(@intCast(dim(p.w, 0)), m.cfg.hidden_size);
+    if (bytes == 0) return null;
+    const why = if (!ramFits(bytes)) "no room" else blk: {
+        // The file's reading does not count.
+        try evalAll(&.{ p.w, p.s, p.b });
+        const start = crt.monotonicMs();
+        const upper = try dkern.head4.Upper.of(m, p) orelse break :blk "a head that it does not serve";
+        log.info("[dsv41] the head a second time in 4 bits: {d} MB, made in {d} ms\n", .{ bytes / 1_000_000, crt.monotonicMs() - start });
+        return upper;
+    };
+    log.info("[dsv41] the head a second time in 4 bits: {s}, every token comes from the whole head\n", .{why});
+    return null;
 }
 
 /// Rows `[lo, hi)` of the 2-D `x`, in a buffer of their own, evaluated and owned by `m`.
@@ -1449,24 +1478,20 @@ pub const HC_STAGE_OUTS = [_][*:0]const u8{ "h_out", "z" };
 /// lane sums) and the top-k (`ROUTE_SOURCE`'s statements) as one launch: `ffnPreOne`.
 pub const FFN_PRE_SOURCE = HC_STAGE_HEAD ++ HC_STAGE_LOAD_EXPAND ++ kernelSource("plugins/deepseek_v41/kernels/dec_ffn_pre_tail.metal");
 /// `FFN_PRE_SOURCE` for one row of a one-row bias whose strips fill the width: a lane reads eight neighbours of its row and of the gate at
-/// once, four strips together. The bounds are fixed, the row's guards are gone, and the picks have one loop body in place of a copy each, only
-/// thread 0 keeping them. The same products and partials, added in the same order.
+/// once, four strips together, the bounds are fixed and the row's guards are gone. The same products and partials, added in the same order. The
+/// picks come from two rankings in place of a round each: the same ones in the same order, with the same weights.
 pub const FFN_PRE_LONE_SOURCE = blk: {
-    var t: [:0]const u8 = replaced(FFN_PRE_SOURCE, "  const int E = gw_shape[0];", "  metal::atomic_thread_fence(", kernelSource("plugins/deepseek_v41/kernels/dec_gate_wide.metal") ++ "\n");
+    const gate = replaced(FFN_PRE_SOURCE, "  const int E = gw_shape[0];", "  metal::atomic_thread_fence(", kernelSource("plugins/deepseek_v41/kernels/dec_gate_wide.metal") ++ "\n");
+    var t = replaced(gate, "  // route.metal's picks, sums and weights from here", "  return;\n}\nconst int m = int(role) - 1;", kernelSource("plugins/deepseek_v41/kernels/dec_pick_ranks.metal"));
     for ([_][2][]const u8{
+        .{ "threadgroup float t_s[TG], t_v[TOPK * (TG / 32)];\nthreadgroup int t_i[TOPK * (TG / 32)];", "constexpr int KEPT = NGT < TOPK ? NGT : TOPK, RANKED = 8 * KEPT > NGT ? 8 * KEPT : (NGT + 7) / 8 * 8;\nthreadgroup float t_s[TG];\nthreadgroup float4 keys[GE * NGT / 4], cand[RANKED / 4], who[RANKED / 4];\nthreadgroup int pk[TOPK];" },
         .{ "threadgroup T t_h[DD];", "threadgroup uint4 row_storage[DD / 8];\nthreadgroup T* t_h = (threadgroup T*)row_storage;" },
         .{ "const int l = threadgroup_position_in_grid.y;", "constexpr int l = 0;" },
         .{ "const int D = x_shape[2], N = fn_shape[1];", "constexpr int D = DD, N = HC * DD;" },
         .{ "  for (int i = 0; i < HC; ++i) v[i][c] = 0.0f;", "" },
         .{ "  if (d < D) {\n    const auto pr", "  {\n    const auto pr" },
-        .{ "threadgroup bool last;\n", "threadgroup bool last;\nthreadgroup int pk[TOPK]; // Only thread 0 stores and reads pk.\n" },
         .{ "  for (int g = 0; g < TG / 32; ++g) tot += t_a[g];", "  #pragma clang loop unroll_count(8)\n  for (int g = 0; g < TG / 32; ++g) tot += t_a[g];" },
         .{ "    if (d < D) {\n      const T hn", "    {\n      const T hn" },
-        .{ "bias[(bias_shape[0] == 1 ? 0 : l) * E + e]", "bias[e]" },
-        .{ "  int pk[TOPK];\n  #pragma clang loop unroll(full)\n", "  #pragma clang loop unroll(disable)\n" },
-        .{ "    pk[r] = pick;", "    if (e == 0) pk[r] = pick;" },
-        .{ "    for (int r = 0; r < TOPK; ++r) sum +=", "    #pragma clang loop unroll(disable)\n    for (int r = 0; r < TOPK; ++r) sum +=" },
-        .{ "    for (int r = 0; r < TOPK; ++r) {\n      idx", "    #pragma clang loop unroll(disable)\n    for (int r = 0; r < TOPK; ++r) {\n      idx" },
         .{ "  for (int g = 0; g < TG / 32; ++g) { a +=", "  #pragma clang loop unroll_count(8)\n  for (int g = 0; g < TG / 32; ++g) { a +=" },
     }) |p| t = patched(t, p[0], p[1]);
     break :blk t;
@@ -1927,15 +1952,27 @@ pub fn residentDiskBytes(gpa: std.mem.Allocator, dir: []const u8, cfg: *const Co
     // Its rows' LRU fills on every load.
     if (cfg.dsv41_n_engram_layers > 0) total +|= edec.lru_bytes;
     // Check room for the local copy. The bill is for the whole group, before the host takes a rank's share.
-    if (useEngramScales((scales + 1) / 2)) total +|= scales;
+    if (ramFits((scales + 1) / 2)) total +|= scales;
+    const upper = upperBytes(cfg.vocab_size, cfg.hidden_size);
+    if (ramFits((upper + 1) / 2)) total +|= upper;
     // The whole model's copies: the host bills a tensor rank its share of the whole.
     total +|= denseKeepBytes(cfg);
     return total;
 }
 
-/// Whether a load keeps the Engram tables' scales in RAM: only a tensor pair's (`pair`), whose prompt grid reads them,
-/// where the copy leaves an eighth of RAM available (`engram.scaleCopyFits`).
-fn useEngramScales(bytes: u64) bool {
+test "dsv41_tp lone row, head: a load is billed for the head's second copy where it makes one" {
+    var c: Config = .{ .hidden_size = 5120, .vocab_size = 64 };
+    const gpa = std.testing.allocator;
+    const without = try residentDiskBytes(gpa, ".", &c, 1 << 40, true);
+    c.vocab_size = 129280;
+    const copy = upperBytes(c.vocab_size, c.hidden_size);
+    try std.testing.expectEqual(if (mlx.metalKernelsAvailable() and !mlx.virtualGpu() and device.naxAvailable()) @as(u64, 2 * 64640 * 2564) else 0, copy);
+    try std.testing.expectEqual(without + if (ramFits((copy + 1) / 2)) copy else 0, try residentDiskBytes(gpa, ".", &c, 1 << 40, true));
+}
+
+/// Whether a load makes a copy of `bytes` beside its weights, the Engram tables' scales or the head's upper halves: where that leaves an eighth of
+/// RAM available (`engram.scaleCopyFits`). The bill asks here too.
+fn ramFits(bytes: u64) bool {
     if (bytes == 0) return false;
     const total = std.process.totalSystemMemory() catch return false;
     const used = system.getNonFileMemBytes();
@@ -1945,7 +1982,7 @@ fn useEngramScales(bytes: u64) bool {
 fn keepEngramScales(m: *Dsv41Model) void {
     var bytes: u64 = 0;
     for (m.engrams) |*e| bytes +|= e.table.scaleBytes();
-    if (!useEngramScales(bytes)) return;
+    if (!ramFits(bytes)) return;
     const start = crt.monotonicMs();
     var held: usize = 0;
     for (m.engrams) |*e| {
@@ -2827,7 +2864,7 @@ pub fn ffnPreOne(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, y: A,
     const dt = mlx.mlx_array_dtype(x);
     if (L < 1 or L > ffn_pre_counter_words or mix != (2 + nh) * nh or E > tg or ge * 32 > tg or D % 256 != 0 or D > 8192 or dim(ly.gate_w, 1) != D or K < 1 or K > E) return false;
     const ng = (E + ge - 1) / ge;
-    const lone = sc.lone and L == 1 and D % 1024 == 0 and D % tg == 0 and E % ge == 0 and dim(ly.gate_bias, 0) == 1 and dt == .bfloat16 and mlx.mlx_array_dtype(ly.gate_w) == .bfloat16;
+    const lone = sc.lone and L == 1 and D % 1024 == 0 and D % tg == 0 and ge == 8 and E % ge == 0 and dim(ly.gate_bias, 0) == 1 and dt == .bfloat16 and mlx.mlx_array_dtype(ly.gate_w) == .bfloat16;
     const eps = try hcEps(sc, m);
     const scal = try sc.keep(mlx.mlx_array_new_data(&[_]f32{m.cfg.router_scaling_factor}, &[_]c_int{1}, 1, .float32));
     const counter = try sc.keep(mlx.mlx_array_new_data(&std.mem.zeroes([ffn_pre_counter_words]u32), &[_]c_int{ffn_pre_counter_words}, 1, .uint32));
@@ -5381,10 +5418,10 @@ pub fn attnScale(m: *const Dsv41Model) f32 {
 }
 
 /// `l.apply(x)` for an mxfp8 linear on the kit's one-row kernel: one launch of our own text, which adds in another order than
-/// MLX's, so the last bits differ. It rings for the link itself where it can (inside.zig). Null where the kit's kernel does not serve it.
-pub fn ownProduct(sc: *Scope, l: *const Lin, x: A) !?A {
+/// MLX's, so the last bits differ. It rings for the link itself where it can (decode/wo_b_ring.zig). Null where the kit's kernel does not serve it.
+pub fn ownProduct(sc: *Scope, m: *const Dsv41Model, l: *const Lin, x: A) !?A {
     if (l.s.ctx == null or l.b.ctx != null or l.qp.mode != .mxfp8 or l.qp.bits != 8 or l.qp.group_size != 32) return null;
-    if (comptime inside.known) if (inside.rings()) if (try mxfp8_qmv.ringing(x, l.w, l.s, sc.s)) |y| return try sc.keep(y);
+    if (comptime inside.known) if (inside.rings()) if (try dkern.wo_b_ring.apply(sc, m.dec.wo_b_ring, l, x)) |y| return y;
     const y = try mxfp8_qmv.linear(x, l.w, l.s, sc.s) orelse return null;
     return try sc.keep(y);
 }
@@ -5403,7 +5440,7 @@ pub fn fusedAttnOut(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, rows: *co
         if (reads.ring.ctx != null) p.acc = (try sc.beside(reads.ring, p.acc))[1];
         if (try dkern.wo_a.apply(sc, m, ly, m.dec.wo_a, inv, try attnMeta(sc, m, rows.q, ls.win, reads.comp, reads.topk, p0), p.acc, p.m, p.l)) |made_oa| {
             const oa = if (beside) |b| try b.putSplit(sc, m, made_oa) else made_oa;
-            if (sc.lone) if (try ownProduct(sc, &ly.wo_b, oa)) |y| return y;
+            if (sc.lone) if (try ownProduct(sc, m, &ly.wo_b, oa)) |y| return y;
             return ly.wo_b.apply(sc, oa);
         }
     }
@@ -6151,8 +6188,11 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const 
         for (sp.xs, sp.pres) |x, pre| try parts.append(gpa, try hcCollapse(&sc, x, pre));
         h = try sc.concat(parts.items, 0);
     }
-    const part = if (normed) |xn| try vocabPart(&sc, &m.head_part, xn) else try headOf(&sc, m, h);
-    const logits = if (solo) |o| try dspark.greedyHead(&sc, m, part, o.mask) else try headJoin(&sc, m, part);
+    const short = if (normed != null and solo != null) try dspark.shortHead(&sc, m, normed.?, solo.?.mask) else null;
+    const logits = short orelse blk: {
+        const part = if (normed) |xn| try vocabPart(&sc, &m.head_part, xn) else try headOf(&sc, m, h);
+        break :blk if (solo) |o| try dspark.greedyHead(&sc, m, part, o.mask) else try headJoin(&sc, m, part);
+    };
     var ev: std.ArrayList(A) = .empty;
     defer ev.deinit(gpa);
     try ev.append(gpa, logits);
