@@ -20,6 +20,7 @@ two Macs (`--dist tensor`). Text only. The release's own drafter, DFly2.1, is on
 - Two Macs joined over Thunderbolt 5 with RDMA, which needs macOS 26.2 or later. It ran on two M5 Ultra with 256 GB each. No other Mac was tried.
 - Memory: a rank holds 80 GB of weights. Where every expert is stored with 4 bits it holds the experts a second time, laid out for the matrix unit:
   41.8 GB more, 121.7 GB together. It does so only where two contexts of 1,048,576 tokens and 20 GB of kept prompts still fit; the load says which in one line.
+  Of the head it holds the upper four bits a second time by the same rule, 0.09 GB, and says so in a line of its own.
 - Peak with the second copy, context 1,048,576, on the server of `mac-20261228`: two conversations of 998,368 tokens each, answered at the same time, took
   156.7 GB on the first Mac and 156.6 GB on the second. The least free memory was 34 % and 28 %, nothing was swapped out and no request was refused.
   With 0.3.0 on the server of `mac-20261226` the same took 190.6 GB and 173.6 GB.
@@ -128,6 +129,26 @@ Seconds to the first token, one user, 0.3.0 → 0.3.3:
 <!-- /long-hy41 -->
 
 Prompts of 256K and 512K tokens were last measured for [`pair-20261227`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261227).
+
+## Changes from 0.3.7 to 0.3.8
+
+One user's steps without drafts, two M5 Ultra with 256 GB each, 28 December, greedy, µs a step saved:
+
+| Part | Short chat | Behind 1,900 tokens | Words |
+|---|---|---|---|
+| The token from a second copy of the head with the upper four bits of its codes: only the columns that can still win are scored in full | 62.9 (50.1 to 75.7) | 61.9 (50.8 to 72.9) | same |
+| Attention's last launch asks for the sums it joins before it knows their weights, from 449 tokens on | – | 61.0 (40.9 to 81.2) | same |
+| An indexed layer's index row beside the reads of the cache, no longer in front of them, up to 2,048 tokens | 23.1 (4.6 to 41.6) | 11.3 (2.5 to 20.1) | same |
+| All three | 86.3: 8.546 → 8.460 ms | 137.5: 8.649 → 8.512 ms | same in 256 of 256 replies |
+
+In brackets the 95 % range. It was measured in a trial build that already had the router of 0.3.7, not in this version.
+
+- **The head's second copy** takes 93 MB on each Mac and is part of what the server counts as weights. The load makes it and says how long that took. Where it does not
+  fit, the load says `no_room` and every token comes from the whole head as before. Steps of more than one row, sampled replies and Macs without the matrix unit
+  use the whole head too.
+- **No reply should change against 0.3.6.** The parts of 0.3.7 and 0.3.8 choose and add the same numbers in the same order. The kernel tests compare every word
+  with the launches they take the place of, and 256 of 256 replies in the trial build were the same with the parts on and off. A column of the head is
+  left out only where a bound that holds for every row says that it cannot win. One exception, not seen in any reply: a router's key that is no number (0.3.7).
 
 ## Changes from 0.3.6 to 0.3.7
 

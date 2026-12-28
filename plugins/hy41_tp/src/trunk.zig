@@ -425,8 +425,16 @@ const Flow = struct {
         // The first readers of that launch: they wait for its numbers, or for `x`.
         const read = if (early) |*e| &e.first.coeff else &a.x;
         read.* = try f.withProduct(lg, i, 0, read.*);
-        if (l.attention.index) |*index| f.beside.index[i] = try f.g.keep(try indexer.indexRows(cfg, index, f.c, &f.rows, f.open[i * f.rows.users ..][0..f.rows.users], a.x));
-        const held = try attn.append(cfg, &l.attention, f.c, &f.rows, &f.beside, a.x, if (early) |*e| e else null);
+        const begun = if (early) |*e| e else null;
+        const q = try attn.firstQuery(cfg, &l.attention, lg, &f.rows, a.x, begun);
+        var absorbed: ?A = null;
+        if (l.attention.index) |*index| {
+            const raw = try index.key.times(lg, a.x);
+            if (q) |x| absorbed = try attn.absorbed(&l.attention, lg, &f.rows, x, raw);
+            f.beside.index[i] = try f.g.keep(try indexer.indexRows(cfg, index, f.c, &f.rows, f.open[i * f.rows.users ..][0..f.rows.users], raw, absorbed));
+        }
+        var held = try attn.append(cfg, &l.attention, f.c, &f.rows, &f.beside, a.x, begun, q);
+        held.absorbed = absorbed;
         if (f.made) |b| for (&b.row[i], held.row) |*o, x| {
             o.* = lg.escape(x);
         };

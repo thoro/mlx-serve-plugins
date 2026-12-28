@@ -71,6 +71,8 @@ pub const Held = struct {
     row: [2]A,
     /// q_b's product of the rows, where the append waits for it or it came from `Early`.
     q: ?A = null,
+    /// `absorbed` of `q`.
+    absorbed: ?A = null,
 
     pub fn deinit(h: *const Held) void {
         for (h.views) |*v| kv.release(h.c, v);
@@ -90,13 +92,24 @@ pub fn begin(cfg: *const Config, m: *const Attention, g: *Graph, rows: *const fa
     return .{ .call = call, .first = try fast.five.steps.enter(g, &call) orelse return null };
 }
 
-/// Appends to the caches what they keep of the rows `x` `[rows, hidden]`, from `early`'s products if the layer began so. The result lives no
-/// longer than `c`'s graph.
-pub fn append(cfg: *const Config, m: *const Attention, c: *const Ctx, rows: *const facts.Rows, beside: *const Beside, x: A, early: ?*const Early) !Held {
+/// q_b's product of one row, which goes before the append, or of the rows of `early`. Null where the attention makes it.
+pub fn firstQuery(cfg: *const Config, m: *const Attention, g: *Graph, rows: *const facts.Rows, x: A, early: ?*const Early) !?A {
+    if (early) |e| return try fast.five.steps.query(g, &e.call, &e.first);
+    return if (rows.tokens.len == 1) try query(cfg, m, g, rows, x) else null;
+}
+
+/// One row's `absorb` of the query `q`, for the layer's index row to wait for: that then runs beside the longer reads of the cache. Its key's product
+/// `raw` stays beside `q`'s.
+pub fn absorbed(m: *const Attention, g: *Graph, rows: *const facts.Rows, q: A, raw: A) !?A {
+    return if (rows.tokens.len == 1) fast.attn.absorbed(g, try facts.after(g, q, &.{raw}), rows.indexed, m.kv_b.codes(), m.sinks) else null;
+}
+
+/// Appends to the caches what they keep of the rows `x` `[rows, hidden]`, from `early`'s products if the layer began so. `q` is `firstQuery`'s. The
+/// result lives no longer than `c`'s graph.
+pub fn append(cfg: *const Config, m: *const Attention, c: *const Ctx, rows: *const facts.Rows, beside: *const Beside, x: A, early: ?*const Early, q: ?A) !Held {
     const g = c.g;
     const angles = if (m.index != null) rows.indexed else rows.window;
     var own = if (early) |e| try fast.five.steps.cacheRow(g, &e.call, &e.first) else try rowsOf(g, try m.kv_a.times(g, x), m.kv_norm, angles, cfg.rms_norm_eps);
-    const q = if (early) |e| try fast.five.steps.query(g, &e.call, &e.first) else if (rows.tokens.len == 1) try query(cfg, m, g, rows, x) else null;
     // The query's product before the append, which then runs beside `absorb`: a barrier less. MLX encodes a launch as late as its readers allow,
     // and gave kv_a, or of the five rows' products q_a's, a level of its own.
     if (q) |first| own = try facts.after(g, own, &.{first});
@@ -177,6 +190,7 @@ pub fn attention(cfg: *const Config, m: *const Attention, g: *Graph, rows: *cons
             .sinks = m.sinks,
             .gate = try p.of(g, gate),
             .alone = rows.tokens.len == 1,
+            .absorbed = held.absorbed,
         }, m.kv_b.bits);
     }
     const values = try g.concat(out, 0);

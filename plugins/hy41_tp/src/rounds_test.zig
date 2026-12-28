@@ -1097,6 +1097,11 @@ fn insideSame(gpu: bool, rank: u32) !void {
     defer unsetLayers();
     setLayers(2);
     const layers: u64 = if (gpu) 3 else fixture.layers;
+    // Room for the second copies on any machine.
+    const machine = kit.system.memoryOverrides();
+    const was = machine.*;
+    defer machine.* = was;
+    machine.device_working_set = 1 << 40;
     var said: [2][12]u32 = undefined;
     var caches: [2]u64 = undefined;
     for (&said, &caches, [_]bool{ false, true }) |*words_of, *left, inside| {
@@ -1114,8 +1119,21 @@ fn insideSame(gpu: bool, rank: u32) !void {
         var b: Bench = undefined;
         if (gpu) try b.openOn(mlx.gpuStream(), pack, &link, null) else try b.open(pack, &link, null);
         defer b.close();
+        if (gpu) {
+            // The words of the whole head, then of its second copy, with the banned word's mask.
+            const upper = &@as(*plugin.Model, @ptrCast(@alignCast(b.t.model))).rounds.?.t.upper;
+            try testing.expect(upper.* != null);
+            if (!inside) upper.* = null;
+            fast.head4.kernels.last.handle = null;
+            fast.indexer.late_kernel.handle = null;
+        }
         var n: Crossed = undefined;
         left.* = try wideSteps(&b, 512, words_of, 5, &n);
+        if (gpu) {
+            try testing.expectEqual(inside, fast.head4.kernels.last.handle != null);
+            // No context here is long enough to pick groups: the index rows wait for the query.
+            try testing.expect(fast.indexer.late_kernel.handle != null);
+        }
         // Two sums a layer: of 12 steps, and of the 2 begun layers that nothing took at the other token and at the end. The dense layer's do not ring.
         const sums = 2 * (12 * layers + 2 * 2);
         // MLX waits for the last sum of both begun layers, and for one a step: the first layer's if nothing was begun for it, else the last one's.

@@ -7,6 +7,7 @@ const config = @import("../config.zig");
 const Config = config.Config;
 const max_rows = @import("fast/attn.zig").max_rows;
 const block_rows = @import("fast/experts.zig").block_rows;
+const Upper = @import("fast/head4.zig").Upper;
 /// The rows of a prompt's rest that the host joins to its last pass, and one.
 const rest = kit.bases.run.TAIL_MERGE_MAX;
 const TensorCut = kit.weights.shard.TensorCut;
@@ -65,8 +66,9 @@ pub fn widestPass(p: *const abi.Parsed, room: u64, context: u64, explicit: u32, 
     return widest(config.of(p), withCopy(room, if (leftOut("width")) 0 else copied.load(.monotonic)), context, explicit, ladder, kit.mlx_device.naxAvailable());
 }
 
-/// The bytes of the experts' second copy that a load holds. The host gives a pass a quarter of what the weights leave free, so the copy would halve
-/// the passes: 2,048 rows in place of 4,096, and 7 % more time for a prompt of 8K. `beside` has kept the room for the pass, so its share is given back.
+/// The bytes of the second copies that a load holds, nearly all the experts'. The host gives a pass a quarter of what the weights leave free, so they
+/// would halve the passes: 2,048 rows in place of 4,096, and 7 % more time for a prompt of 8K. `beside` has kept the room for the pass, so their share
+/// is given back.
 pub var copied: std.atomic.Value(u64) = .init(0);
 
 fn withCopy(room: u64, copy: u64) u64 {
@@ -87,14 +89,41 @@ pub fn passRows(_: *const abi.Parsed, _: u64, pinned: u32) callconv(.c) u32 {
     return pinned;
 }
 
-/// The bytes that rank `rank` of a pair holds of the pack in `dir`, and its second copy of the experts where the load makes one.
+/// The bytes that rank `rank` of a pair holds of the pack in `dir`, and its second copies of the experts and the head where the load makes them.
 pub fn rankBytes(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, p: *const abi.Parsed, rank: u32) !u64 {
     const h = try held(io, gpa, dir, p, rank);
-    return h.all + if (blocksHere(p, &h) == .on) h.experts else 0;
+    return h.all + Copies.here(p, &h).bytes(&h);
 }
 
 /// Bytes of a pack's tensors as a load holds them: `all`, and the `experts`' two banks among them. `four`: both are at 4 bits in every layer.
-pub const Held = struct { all: u64 = 0, experts: u64 = 0, four: ?bool = null };
+/// `head`: what the head's second copy would take beside them; 0 where nothing reads one.
+pub const Held = struct { all: u64 = 0, experts: u64 = 0, four: ?bool = null, head: u64 = 0 };
+
+/// Which second copies a load makes. The bill and the load both ask here. The answer hangs on the pack and the machine, not on what else runs, so
+/// they agree.
+pub const Copies = struct {
+    blocks: Blocks,
+    head: HeadCopy,
+
+    pub fn here(p: *const abi.Parsed, h: *const Held) Copies {
+        return of(config.of(p), h, matrix_unit orelse kit.mlx_device.naxAvailable(), leftOut("blocks"), kit.system.deviceWorkingSet());
+    }
+
+    /// `ceiling`: the bytes the GPU may hold. The experts' copy goes first: it saves more.
+    fn of(c: *const Config, h: *const Held, unit: bool, no_blocks: bool, ceiling: u64) Copies {
+        var x: Copies = .{ .blocks = if (no_blocks) .left_out else if (!unit) .no_matrix_unit else blocksFor(c, h, ceiling), .head = .on };
+        if (h.head == 0) x.head = .unused else if (!unit) x.head = .no_matrix_unit else if (h.all + x.bytes(h) + beside(c) > ceiling) x.head = .no_room;
+        return x;
+    }
+
+    pub fn bytes(x: Copies, h: *const Held) u64 {
+        return (if (x.blocks == .on) h.experts else 0) + if (x.head == .on) h.head else 0;
+    }
+};
+
+/// Whether a load holds the upper halves of the head's codes a second time (`fast/head4.zig`), or why not. `unused`: no pair, no rounds, or another
+/// format. `no_bound`: the load finds a column that has none.
+pub const HeadCopy = enum { on, unused, no_matrix_unit, no_room, no_bound };
 
 /// Whether a load holds the experts a second time in blocks (`fast/experts.zig`), or why not.
 pub const Blocks = enum { on, left_out, not_4_bits, no_matrix_unit, no_room };
@@ -108,13 +137,6 @@ pub fn leftOut(part: []const u8) bool {
 
 /// Stands in for the GPU's matrix unit: a test's.
 pub var matrix_unit: ?bool = null;
-
-/// The bill and the load both ask here. The answer hangs on the pack and the machine, not on what else runs, so they agree.
-pub fn blocksHere(p: *const abi.Parsed, h: *const Held) Blocks {
-    if (leftOut("blocks")) return .left_out;
-    if (!(matrix_unit orelse kit.mlx_device.naxAvailable())) return .no_matrix_unit;
-    return blocksFor(config.of(p), h, kit.system.deviceWorkingSet());
-}
 
 /// The longest context the model takes, and how many requests of that length have to fit beside the copy.
 const longest = 1 << 20;
@@ -174,6 +196,11 @@ fn headerBytes(a: std.mem.Allocator, json: []const u8, p: *const abi.Parsed, ran
         // BF16 in the pack, F32 in the forward; the router in both (`experts.Experts.narrow`).
         const router = std.mem.endsWith(u8, name, ".mlp.gate.weight");
         sum.all += if (config.wide(name) and std.mem.eql(u8, t.dtype, "BF16")) @as(u64, if (router) 3 else 2) * part else part;
+        // A lone row of a pair's rounds reads the copy (`rounds.Rounds.picked`).
+        if (rank != null and std.mem.eql(u8, name, "lm_head.weight") and config.drafter(p) != null) {
+            const k = config.of(p).hidden_size;
+            if (std.mem.eql(u8, t.dtype, "U32") and t.shape[1] * 4 == k) sum.head = Upper.bytes(part / k, k);
+        }
         if (std.mem.indexOf(u8, name, ".mlp.experts.") == null) continue;
         sum.experts += part;
         if (std.mem.endsWith(u8, name, ".scales") or std.mem.endsWith(u8, name, ".biases")) continue;
@@ -285,6 +312,41 @@ test "hy41_tp: the bill counts a router in F32 and in BF16, another tensor that 
         try headerBytes(arena.allocator(), json, &p, 1, &h);
         try testing.expectEqual(17 * 64 * x[1], h.all);
     }
+}
+
+test "hy41_tp one row: the head's second copy is billed to a rank whose rounds read it, where it fits beside the experts'" {
+    const mem: kit.sdk.fixture.MemDir = .{ .files = &.{} };
+    var p: abi.Parsed = .{};
+    try testing.expect(config.parse(&mem.packDir(), .of(fixture.wide_json), .{}, null, true, &p).isOk());
+    defer config.freeParsed(&p);
+    try testing.expect(config.draftOn(&p));
+    const c = config.of(&p);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    // 256 columns of 3072 codes at 8 bits, and at 4.
+    for ([_]struct { ?u32, u64, u64 }{ .{ 0, 768, 128 * 1541 }, .{ 1, 768, 128 * 1541 }, .{ 1, 384, 0 }, .{ null, 768, 0 } }) |x| {
+        const json = try std.fmt.allocPrint(arena.allocator(), "{{\"lm_head.weight\":{{\"dtype\":\"U32\",\"shape\":[256,{d}],\"data_offsets\":[0,{d}]}}}}", .{ x[1], 1024 * x[1] });
+        var h: Held = .{};
+        try headerBytes(arena.allocator(), json, &p, x[0], &h);
+        try testing.expectEqual(x[2], h.head);
+        try testing.expectEqual(1024 * x[1] / @as(u64, if (x[0] == null) 1 else 2), h.all);
+    }
+    // The release's rank: the experts' copy goes first, and where only that one fits the head goes without.
+    const h: Held = .{ .all = 80_086_314_760, .experts = 41_787_850_752, .four = true, .head = Upper.bytes(60416, 3072) };
+    const need = h.all + h.experts + beside(c);
+    for ([_]struct { u64, bool, bool, Blocks, HeadCopy, u64 }{
+        .{ need + h.head, true, false, .on, .on, h.experts + h.head },
+        .{ need + h.head - 1, true, false, .on, .no_room, h.experts },
+        .{ need - 1, true, false, .no_room, .on, h.head },
+        .{ need - h.experts, true, false, .no_room, .no_room, 0 },
+        .{ need + h.head, true, true, .left_out, .on, h.head },
+        .{ need + h.head, false, false, .no_matrix_unit, .no_matrix_unit, 0 },
+    }) |x| {
+        const got: Copies = .of(c, &h, x[1], x[2], x[0]);
+        try testing.expectEqual(Copies{ .blocks = x[3], .head = x[4] }, got);
+        try testing.expectEqual(x[5], got.bytes(&h));
+    }
+    try testing.expectEqual(.unused, Copies.of(c, &.{ .all = h.all }, true, false, need).head);
 }
 
 test "hy41_tp: a long context narrows a pass, but no chunk that the launch names" {

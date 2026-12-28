@@ -507,13 +507,14 @@ pub const Rounds = struct {
 
     /// The likeliest token `f`'s mask allows behind each row `hidden`, i32 `[rows]`.
     fn picked(r: *const Rounds, g: *Graph, f: *const abi.Forward, hidden: A) !A {
-        var logits = try r.t.head.logits(g, hidden);
         const mask: A = .{ .ctx = f.suppress_mask.ctx };
-        if (mask.ctx != null) {
-            const n = shape(logits)[1];
-            const from = n * @as(c_int, @intCast(r.t.tp.rank));
-            logits = try g.where(try g.sliceAxis(mask, 0, from, from + n), try g.scalarLike(logits, -std.math.inf(f32)), logits);
-        }
+        const n = shape(r.t.head.w)[0];
+        const from = n * @as(c_int, @intCast(r.t.tp.rank));
+        const blocked: ?A = if (mask.ctx != null) try g.sliceAxis(mask, 0, from, from + n) else null;
+        if (r.t.upper) |upper| if (try fast.head4.pick(g, r.t.head.codes(), upper, hidden, blocked, @floatFromInt(from))) |own|
+            return fast.small.pickOfTwo(g, try weights.exchanged(g, r.t.tp, own));
+        var logits = try r.t.head.logits(g, hidden);
+        if (blocked) |b| logits = try g.where(b, try g.scalarLike(logits, -std.math.inf(f32)), logits);
         if (try drafter.bestRow(g, r.t.tp, logits)) |id| return id;
         return (try drafter.best(g, r.t.tp, logits, null)).ids;
     }

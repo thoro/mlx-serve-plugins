@@ -57,6 +57,8 @@ pub const Call = struct {
     /// call, and the gate's product beside the reads (`gateBehind`). The matrix unit works out 16 rows however many there are. The two round
     /// otherwise, so a row beside others keeps the matrix unit's words.
     alone: bool = false,
+    /// `absorbed` of `q`, where something else waits for it too.
+    absorbed: ?Array = null,
 };
 
 pub const Refusal = enum { no_gpu, no_matrix_unit, rows, users, heads, formats, reads };
@@ -131,26 +133,28 @@ pub var out_vec_kernel: l.Kernel = .{
     .body = @embedFile("kernels/out_vec.metal"),
 };
 
-/// The splits `out_vec_8` takes.
+/// Of a read with at least `short_splits` splits. Its text for `short_splits` alone, with a lane for each, is the shorter one.
 const short_splits = 8;
-pub var out_vec_8_kernel: l.Kernel = .{
-    .name = "hy41tp_out_vec_8",
+pub var out_vec_early_kernel: l.Kernel = .{
+    .name = "hy41tp_out_vec_early",
     .inputs = &out_inputs,
     .outputs = &.{"out"},
-    .body = @embedFile("kernels/out_vec_8.metal"),
-};
-
-/// More splits than `short_splits`, up to `max_splits`.
-pub var out_vec_32_kernel: l.Kernel = .{
-    .name = "hy41tp_out_vec_32",
-    .inputs = &out_inputs,
-    .outputs = &.{"out"},
-    .body = @embedFile("kernels/out_vec_32.metal"),
+    .body = @embedFile("kernels/out_vec_early.metal"),
 };
 
 /// The threadgroups a head's columns are cut into by the kernels on the vector units: 128 in all. Null where they do not serve the call.
 fn vectorParts(c: *const Call, r: c_int, h: c_int) ?c_int {
     return if (c.alone and r == 1 and c.own == null and (h == 16 or h == 32)) @divExact(128, h) else null;
+}
+
+/// `absorb` of one row on the vector units, for `Call.absorbed`; the arguments are the call's. Null where it does not serve them.
+pub fn absorbed(g: *Graph, q: Array, angles: Array, kv_b: l.Packed, sinks: Array) !?Array {
+    const sh = kit.mlx_ops.shape(sinks);
+    if (sh.len != 1) return null;
+    const h = sh[0];
+    const c: Call = .{ .q = q, .angles = angles, .kv_b = kv_b, .kv = &.{}, .rows = &.{}, .sinks = sinks, .gate = q, .alone = true };
+    if (vectorParts(&c, 1, h) == null or !l.is(q, .bfloat16, &.{ 1, h * value }) or !l.is(angles, .float32, &.{ 1, rotary }) or !kv_b.has(&.{h * (key + value)}, latent, 8) or !l.ready(g.s)) return null;
+    return try absorb(g, &c, 1, h);
 }
 
 /// The queries in the KV rows' space, BF16 `[R, H, 576]`.
@@ -303,16 +307,13 @@ pub fn attendBy(g: *Graph, c: *const Call, read: *const Read) !?Array {
     if (refusal(g.s, c) != null) return null;
     const r: c_int = @intCast(c.rows.len);
     const h = kit.mlx_ops.shape(c.sinks)[0];
-    const p = try read(g, c, try absorb(g, c, r, h), r, h);
+    const p = try read(g, c, c.absorbed orelse try absorb(g, c, r, h), r, h);
     const args = [_]Array{ p[0], p[1], p[2], c.sinks, c.kv_b.w, c.kv_b.scales, c.kv_b.biases, if (c.alone) try gateBehind(g, c.gate, p[0]) else c.gate };
     if (vectorParts(c, r, h)) |parts| {
         const splits = kit.mlx_ops.shape(p[1])[2];
-        if (splits == short_splits) {
-            const y = try l.launch(g, &out_vec_8_kernel, &args, .{ .grid = .{ 8 * 256, h, 1 }, .group = 256 }, &.{ .{ "PC", 8 }, .{ "ROWS", 1 }, .{ "MAX_SPLITS", short_splits } }, 1, .{.{ &.{ r, h * value }, .bfloat16 }});
-            return y[0];
-        }
-        if (splits > short_splits) {
-            const y = try l.launch(g, &out_vec_32_kernel, &args, .{ .grid = .{ 8 * 256, h, 1 }, .group = 256 }, &.{ .{ "PC", 8 }, .{ "ROWS", 1 }, .{ "MAX_SPLITS", max_splits }, .{ "FULL", @intFromBool(splits == max_splits) } }, 1, .{.{ &.{ r, h * value }, .bfloat16 }});
+        if (splits >= short_splits) {
+            const most: c_int = if (splits == short_splits) short_splits else max_splits;
+            const y = try l.launch(g, &out_vec_early_kernel, &args, .{ .grid = .{ 8 * 256, h, 1 }, .group = 256 }, &.{ .{ "PC", 8 }, .{ "ROWS", 1 }, .{ "MAX_SPLITS", most }, .{ "FULL", @intFromBool(splits == most) } }, 1, .{.{ &.{ r, h * value }, .bfloat16 }});
             return y[0];
         }
         const y = try l.launch(g, &out_vec_kernel, &args, .{ .grid = .{ parts * 256, h, 1 }, .group = 256 }, &.{ .{ "PC", parts }, .{ "ROWS", 1 }, .{ "MAX_SPLITS", max_splits } }, 1, .{.{ &.{ r, h * value }, .bfloat16 }});

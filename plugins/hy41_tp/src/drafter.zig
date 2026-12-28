@@ -32,7 +32,8 @@ const pool = config.pool;
 pub const Facts = struct { targets: []const u32, mask_id: u32, block: u32 };
 
 /// What the drafter reads of the target's weights: the embedding, this rank's rows of the head, and `rows.turns`.
-pub const Target = struct { cfg: *const Config, embed: A, head: Matrix, turns: A, tp: weights.Tp };
+/// `upper`: the head's second copy, for one row of a pair's (`Rounds.picked`).
+pub const Target = struct { cfg: *const Config, embed: A, head: Matrix, turns: A, tp: weights.Tp, upper: ?fast.head4.Upper = null };
 
 const Layer = struct {
     attn_norm: A,

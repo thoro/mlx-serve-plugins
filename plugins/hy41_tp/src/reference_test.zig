@@ -750,8 +750,8 @@ fn printPlace(g: *ops.Graph, x: A, y: A) !void {
 /// own launches as with the longer ones, after every layer, in the logits and in the caches.
 fn expectSameWords(b: *Bench, behind: c_int) !void {
     const layers = config.of(&b.t.parsed).num_hidden_layers;
-    const own = [_]*@TypeOf(attn.out_vec_kernel){ &attn.out_vec_8_kernel, &attn.out_vec_32_kernel, &hc.row_one_kernel };
-    var longer = [_]@TypeOf(attn.out_vec_kernel){ attn.out_vec_kernel, attn.out_vec_kernel, hc.row_kernel };
+    const own = [_]*@TypeOf(attn.out_vec_kernel){ &attn.out_vec_early_kernel, &hc.row_one_kernel };
+    var longer = [_]@TypeOf(attn.out_vec_kernel){ attn.out_vec_kernel, hc.row_kernel };
     // A text runs once its kernel is there.
     for (own) |k| k.handle = null;
     for (&longer) |*k| k.handle = null;
@@ -790,8 +790,8 @@ fn expectSameWords(b: *Bench, behind: c_int) !void {
             return error.OtherWords;
         }
     }
-    for ([_]bool{ own[0].handle != null or own[1].handle != null, longer[0].handle != null or longer[1].handle != null }) |ran| try testing.expect(ran or behind < 449);
-    try testing.expect(own[2].handle != null and longer[2].handle != null);
+    for ([_]bool{ own[0].handle != null, longer[0].handle != null }) |ran| try testing.expect(ran or behind < 449);
+    try testing.expect(own[1].handle != null and longer[1].handle != null);
     try testing.expect(rows_at_once.gate_kernel.handle != null and rows_at_once.hash_kernel.handle != null);
 }
 

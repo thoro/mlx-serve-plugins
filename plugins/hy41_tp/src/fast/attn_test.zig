@@ -553,11 +553,11 @@ test "hy41_tp gpu attention: a row alone goes over the vector units, within the 
     };
 }
 
-test "hy41_tp gpu attention: attn_out of 8 splits has the words of the text for fewer, and other reads do not take it" {
+test "hy41_tp gpu one row, attention: attn_out of 8 to 32 splits has the words of the text for fewer, and fewer do not take it" {
     try tk.needNax();
-    for ([_]usize{ 16, 32 }) |heads| for ([_]usize{ 449, 512, 448, 65, 0 }) |count| {
-        // 0: an indexed layer's row, 2,048 keys in 32 splits.
-        var x = if (count == 0) try Inputs.indexed(heads, 1, 1, 4096) else try Inputs.window(heads, 1, 1, count);
+    // 0: a row that picks groups, 2,045 keys in 32 splits. The others: 1, 2, 7, 8, 8, 9, 13, 16, 17, 31, 32 and 32 splits, the last one full or not.
+    for ([_]usize{ 16, 32 }) |heads| for ([_]usize{ 0, 64, 65, 448, 449, 512, 513, 800, 1024, 1025, 1984, 1985, 2048 }) |count| {
+        var x = if (count == 0) try Inputs.indexed(heads, 1, 1, 4096) else if (count <= 512) try Inputs.window(heads, 1, 1, count) else try Inputs.whole(heads, count);
         defer x.deinit();
         var g = l.Graph.init(t.allocator, tk.stream());
         defer g.deinit();
@@ -565,59 +565,78 @@ test "hy41_tp gpu attention: attn_out of 8 splits has the words of the text for 
         var c = try x.call(&g, &kv);
         c.alone = true;
         errdefer std.debug.print("{d} heads, {d} tokens\n", .{ heads, count });
-        const short = [_]*l.Kernel{ &attn.out_vec_8_kernel, &attn.out_vec_32_kernel };
-        const own = [_]l.Kernel{ short[0].*, short[1].* };
-        const longer = longer: {
-            for (short) |k| k.* = attn.out_vec_kernel;
-            defer for (short, own) |k, o| {
-                k.* = o;
-            };
-            break :longer try wordsOf(&g, &c);
-        };
-        try t.expectEqualSlices(u16, longer, try wordsOf(&g, &c));
-        // The indexed layer's row takes the text for more splits, which the next test holds to its words.
-        const fits = count == 449 or count == 512;
-        // The faults: every value takes the first one's gate; the splits' sums are weighed by the scores of four of them.
-        for ([_][2][]const u8{ .{ "simd_shuffle(factor, ushort(j))", "simd_shuffle(factor, ushort(0))" }, .{ "const float m = pm[h * S + (lane & 7)]", "const float m = pm[h * S + (lane & 3)]" } }) |f| {
-            const held = attn.out_vec_8_kernel;
-            attn.out_vec_8_kernel = try x.host.faulty(&held, f[0], f[1]);
-            defer attn.out_vec_8_kernel = held;
-            try t.expectEqual(!fits, std.mem.eql(u16, longer, try wordsOf(&g, &c)));
-        }
+        try joins(&x.host, &g, &c, &attn.partials, count == 0 or count > 448);
     };
 }
 
-test "hy41_tp gpu attention: attn_out of 9 to 32 splits has the words of the text for fewer, and other reads do not take it" {
-    try tk.needNax();
-    // 0: a row that picks groups, 2,045 keys in 32 splits. The others: 1, 8, 9, 13, 16, 17, 31, 32 and 32 splits, the last one full or not.
-    for ([_]usize{ 16, 32 }) |heads| for ([_]usize{ 0, 64, 512, 513, 800, 1024, 1025, 1984, 1985, 2048 }) |count| {
-        var x = if (count == 0) try Inputs.indexed(heads, 1, 1, 4096) else try Inputs.whole(heads, count);
-        defer x.deinit();
-        var g = l.Graph.init(t.allocator, tk.stream());
-        defer g.deinit();
-        var kv: [1]l.Array = undefined;
-        var c = try x.call(&g, &kv);
-        c.alone = true;
-        errdefer std.debug.print("{d} heads, {d} tokens\n", .{ heads, count });
-        const short = [_]*l.Kernel{ &attn.out_vec_8_kernel, &attn.out_vec_32_kernel };
-        const own = [_]l.Kernel{ short[0].*, short[1].* };
-        const longer = longer: {
-            for (short) |k| k.* = attn.out_vec_kernel;
-            defer for (short, own) |k, o| {
-                k.* = o;
-            };
-            break :longer try wordsOf(&g, &c);
-        };
-        try t.expectEqualSlices(u16, longer, try wordsOf(&g, &c));
-        const fits = count == 0 or count > 512;
-        // The faults: every value takes the first one's gate; the splits' sums are weighed by the scores of four of them.
-        for ([_][2][]const u8{ .{ "simd_shuffle(factor, ushort(j))", "simd_shuffle(factor, ushort(0))" }, .{ "pm[h*S+lane]", "pm[h*S+(lane & 3)]" } }) |f| {
-            const held = attn.out_vec_32_kernel;
-            attn.out_vec_32_kernel = try x.host.faulty(&held, f[0], f[1]);
-            defer attn.out_vec_32_kernel = held;
-            try t.expectEqual(!fits, std.mem.eql(u16, longer, try wordsOf(&g, &c)));
+/// Reads with made-up splits in place of the KV's: one head has none, one has two, one has equal scores, and one's sink is far below.
+const Splits = struct {
+    var host: tk.Host = undefined;
+    var count: usize = 0;
+
+    /// The same numbers at every call.
+    fn read(g: *l.Graph, _: *const attn.Call, _: l.Array, _: c_int, h: c_int) anyerror![3]l.Array {
+        host.prng = .init(count);
+        const heads: usize = @intCast(h);
+        const s: c_int = @intCast(count);
+        const score = try host.normal(heads * count, 3);
+        const mass = try host.normal(heads * count, 1);
+        for (mass) |*v| v.* = @exp(v.*);
+        for (0..count) |j| {
+            if (j >= 2) {
+                score[count + j] = -std.math.inf(f32);
+                mass[count + j] = 0;
+            }
+            score[2 * count + j] = -std.math.inf(f32);
+            mass[2 * count + j] = 0;
+            score[3 * count + j] = 7;
+            score[4 * count + j] += 60;
         }
-    };
+        const sums = try host.normal(heads * count * attn.latent, 1);
+        for (sums, 0..) |*v, i| v.* *= mass[i / attn.latent];
+        return .{ try g.fromSlice(f32, sums, &.{ 1, h, s, attn.latent }), try g.fromSlice(f32, score, &.{ 1, h, s }), try g.fromSlice(f32, mass, &.{ 1, h, s }) };
+    }
+};
+
+test "hy41_tp gpu one row, attention: attn_out of every number of splits, with empty heads, has the words of the text for fewer than 8" {
+    try tk.needNax();
+    for ([_]usize{ 16, 32 }) |heads| {
+        var x = try Inputs.window(heads, 1, 1, 512);
+        defer x.deinit();
+        for (1..33) |splits| {
+            Splits.host = tk.Host.init(0);
+            defer Splits.host.deinit();
+            Splits.count = splits;
+            var g = l.Graph.init(t.allocator, tk.stream());
+            defer g.deinit();
+            var kv: [1]l.Array = undefined;
+            var c = try x.call(&g, &kv);
+            c.alone = true;
+            errdefer std.debug.print("{d} heads, {d} splits\n", .{ heads, splits });
+            try joins(&x.host, &g, &c, &Splits.read, splits >= 8);
+        }
+    }
+}
+
+/// `c`'s words are those of `out_vec`. A planted fault in the text for more splits changes them where the call takes that one, `early`.
+fn joins(host: *tk.Host, g: *l.Graph, c: *const attn.Call, read: *const attn.Read, early: bool) !void {
+    const k = &attn.out_vec_early_kernel;
+    const own = k.*;
+    defer k.* = own;
+    k.* = attn.out_vec_kernel;
+    const longer = try readBy(g, c, read);
+    k.* = own;
+    try t.expectEqualSlices(u16, longer, try readBy(g, c, read));
+    // Every value takes the first one's gate; the splits' sums are weighed by the scores of four of them; the last split is left out.
+    for ([_][2][]const u8{ .{ "simd_shuffle(factor, ushort(j))", "simd_shuffle(factor, ushort(0))" }, .{ "pm[h * S + lane]", "pm[h * S + (lane & 3)]" }, .{ "if (j < S) acc", "if (j < S - 1) acc" } }) |f| {
+        k.* = try host.faulty(&own, f[0], f[1]);
+        errdefer std.debug.print("fault {s}\n", .{f[1]});
+        try t.expectEqual(!early, std.mem.eql(u16, longer, try readBy(g, c, read)));
+    }
+}
+
+fn readBy(g: *l.Graph, c: *const attn.Call, read: *const attn.Read) ![]const u16 {
+    return tk.words(g, (try attn.attendBy(g, c, read)) orelse return error.Declined);
 }
 
 test "hy41_tp gpu attention: a cache row alone, by 256 threads, has the words of a row beside others, by 32" {

@@ -75,20 +75,20 @@ pub fn openRows(cfg: *const Config, c: *const Ctx, rows: *const Rows) ![]A {
     return out;
 }
 
-/// The index rows `[rows, width]` of the layer input `x`; `open` is this layer's part of `openRows`.
-pub fn indexRows(cfg: *const Config, m: *const Indexer, c: *const Ctx, rows: *const Rows, open: []const A, x: A) !A {
+/// The index rows `[rows, width]` from `key`'s product `raw` of the layer input; `open` is this layer's part of `openRows`. The launch waits for
+/// `behind`.
+pub fn indexRows(cfg: *const Config, m: *const Indexer, c: *const Ctx, rows: *const Rows, open: []const A, raw: A, behind: ?A) !A {
     const g = c.g;
     // A row's place counts from the first token of the group its user's rows begin in.
     const tokens = try rows.seated(g);
     defer g.a.free(tokens);
     for (tokens, rows.tokens) |*t, whose| t.at -= c.positions[whose.user] / pool * pool;
-    const raw = try m.key.times(g, x);
     const out = try g.a.alloc(A, rows.parts());
     defer g.a.free(out);
     for (out, 0..) |*o, i| {
         const p = rows.part(i);
         const own, const opened, const some, const angles = .{ try p.of(g, raw), open[p.first..p.last], tokens[p.from..p.to], try p.of(g, rows.group) };
-        o.* = try fast.indexer.rows(g, &m.pooling, own, opened, some, angles, cfg.rms_norm_eps) orelse plain: {
+        o.* = try fast.indexer.rows(g, &m.pooling, own, opened, some, angles, cfg.rms_norm_eps, behind) orelse plain: {
             declined.note(.index_rows, fast.indexer.rowsRefusal(g.s, &m.pooling, own, opened, some, angles));
             const each = try g.a.alloc(A, opened.len);
             defer g.a.free(each);

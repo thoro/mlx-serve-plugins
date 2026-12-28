@@ -78,8 +78,12 @@ fn metaArray(g: *Graph, tokens: []const Token, n: usize) !Array {
     return g.fromSlice(i32, @as([*]const i32, @ptrCast(meta.ptr))[0 .. 8 * meta.len], &.{ @intCast(meta.len), 8 });
 }
 
-const row_inputs = withCaches(&.{"x"}, &.{ "key_norm", "value", "gate", "place", "group_norm", "rot", "meta", "eps" });
+const row_last = [_][*:0]const u8{ "key_norm", "value", "gate", "place", "group_norm", "rot", "meta", "eps" };
+const row_inputs = withCaches(&.{"x"}, &row_last);
+const late_inputs = withCaches(&.{"x"}, &(row_last ++ [_][*:0]const u8{"behind"}));
 var row_kernel: l.Kernel = .{ .name = "hy41tp_idx_row", .inputs = &row_inputs, .outputs = &.{"out"}, .body = @embedFile("kernels/idx_row.metal") };
+/// The same text with an input it does not read: MLX launches it behind what makes that, with a barrier between them.
+pub var late_kernel: l.Kernel = .{ .name = "hy41tp_idx_row_late", .inputs = &late_inputs, .outputs = &.{"out"}, .body = @embedFile("kernels/idx_row.metal") };
 
 pub fn rowsRefusal(s: kit.mlx_ops.Stream, w: *const Weights, x: Array, index: []const Array, tokens: []const Token, angles: Array) ?Refusal {
     if (callRefusal(index, tokens)) |why| return why;
@@ -95,12 +99,15 @@ pub fn rowsRefusal(s: kit.mlx_ops.Stream, w: *const Weights, x: Array, index: []
 }
 
 /// The index rows of `tokens`, BF16 `[R, 128]`, from their keys `x` (token_key_projection's product, that shape) and their users' caches
-/// so far. `angles` as `attn.Call.angles`, but each row's of its group's first token. Null where `rowsRefusal` names a reason.
-pub fn rows(g: *Graph, w: *const Weights, x: Array, index: []const Array, tokens: []const Token, angles: Array, eps: f32) !?Array {
+/// so far. `angles` as `attn.Call.angles`, but each row's of its group's first token. `behind`: an array the launch waits
+/// for. Null where `rowsRefusal` names a reason.
+pub fn rows(g: *Graph, w: *const Weights, x: Array, index: []const Array, tokens: []const Token, angles: Array, eps: f32, behind: ?Array) !?Array {
     if (rowsRefusal(g.s, w, x, index, tokens, angles) != null) return null;
     const r: c_int = @intCast(tokens.len);
     const args = [_]Array{x} ++ caches(index, x) ++ [_]Array{ w.key_norm, w.value, w.gate, w.place, w.group_norm, angles, try metaArray(g, tokens, 0), try g.fromSlice(f32, &.{eps}, &.{1}) };
-    const out = try l.launch(g, &row_kernel, &args, .{ .grid = .{ r * 128, 1, 1 }, .group = 128 }, &.{}, 1, .{.{ &.{ r, dim }, .bfloat16 }});
+    const at: l.Grid = .{ .grid = .{ r * 128, 1, 1 }, .group = 128 };
+    const outs = .{.{ &.{ r, dim }, .bfloat16 }};
+    const out = if (behind) |first| try l.launch(g, &late_kernel, &(args ++ [_]Array{first}), at, &.{}, 1, outs) else try l.launch(g, &row_kernel, &args, at, &.{}, 1, outs);
     return out[0];
 }
 

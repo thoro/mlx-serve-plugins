@@ -17,7 +17,7 @@ const decode_rows = fast.experts.decode_rows;
 pub const config = @import("config.zig");
 
 /// Shown at install and in Settings.
-pub const version = "0.3.7";
+pub const version = "0.3.8";
 
 pub const plugin = kit.sdk.Plugin{
     .name = "hy41_tp",
@@ -159,11 +159,23 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
     defer pack.deinit();
     const a = m.arena.allocator();
     const held = try bill.held(std.Io.Threaded.global_single_threaded.io(), gpa, ctx.model_dir.slice(), ctx.parsed, if (m.base.tp.active()) m.base.tp.rank else null);
-    const blocks = bill.blocksHere(ctx.parsed, &held);
-    const r: weights.Reader = .{ .g = &m.weights, .src = &pack, .cfg = c, .tp = m.base.tp, .blocks = blocks == .on };
+    var copies: bill.Copies = .here(ctx.parsed, &held);
+    const r: weights.Reader = .{ .g = &m.weights, .src = &pack, .cfg = c, .tp = m.base.tp, .blocks = copies.blocks == .on };
     m.base.weights = try trunk.load(a, &r, config.silent(ctx.parsed));
     if (config.drafter(ctx.parsed)) |f| try m.draftWith(try .read(a, &r, f));
-    bill.copied.store(if (blocks == .on) held.experts else 0, .monotonic);
+    const nowMs = kit.util.io_util.nowMsMonotonic;
+    const io = std.Io.Threaded.global_single_threaded.io();
+    var ms: i64 = 0;
+    if (m.rounds) |*x| if (copies.head == .on) {
+        const head = m.base.weights.head.codes();
+        // The file's reading does not count.
+        try kit.mlx_ops.eval(head.w);
+        ms = nowMs(io);
+        x.t.upper = try .of(&m.weights, head);
+        ms = nowMs(io) - ms;
+        if (x.t.upper == null) copies.head = .no_bound;
+    };
+    bill.copied.store(copies.bytes(&held), .monotonic);
     launch.warms = !bill.leftOut("warm");
     // The wholes that halves were cut from stay in MLX's pool otherwise, at sizes no forward asks for.
     try mlx.check(mlx.mlx_clear_cache());
@@ -171,7 +183,10 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
     if (m.base.tp.active()) {
         kit.log.info("hy41_tp: one row's launches that ring and wait for the link themselves: {s}\n", .{if (waits.counts() != null) "on" else "off, this server's MLX has none"});
     }
-    kit.log.info("hy41_tp: experts a second time in blocks: {t}, {d} MB\n", .{ blocks, if (blocks == .on) held.experts >> 20 else 0 });
+    kit.log.info("hy41_tp: experts a second time in blocks: {t}, {d} MB\n", .{ copies.blocks, if (copies.blocks == .on) held.experts >> 20 else 0 });
+    if (copies.head == .on) {
+        kit.log.info("hy41_tp: the head a second time in 4 bits: on, {d} MB, made in {d} ms\n", .{ held.head / 1_000_000, ms });
+    } else kit.log.info("hy41_tp: the head a second time in 4 bits: {t}, every token comes from the whole head\n", .{copies.head});
     return m;
 }
 

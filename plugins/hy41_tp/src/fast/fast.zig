@@ -8,6 +8,7 @@ pub const experts = @import("experts.zig");
 pub const five = @import("five.zig");
 pub const hc = @import("hc.zig");
 pub const head = @import("head.zig");
+pub const head4 = @import("head4.zig");
 pub const indexer = @import("indexer.zig");
 pub const small = @import("small.zig");
 pub const waits = @import("waits.zig");
@@ -26,6 +27,8 @@ test {
     _ = hc;
     _ = @import("hc_test.zig");
     _ = head;
+    _ = head4;
+    _ = @import("head4_test.zig");
     _ = indexer;
     _ = @import("indexer_test.zig");
     _ = @import("launch_test.zig");

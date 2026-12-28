@@ -435,10 +435,11 @@ test "hy41_tp: a rank is billed what its load holds, every number once, from the
     defer machine.* = was;
     defer bill.matrix_unit = null;
     bill.matrix_unit = true;
-    // With room for the experts' second copy, and without.
-    for ([_]?[2]u32{ null, .{ 0, 1 }, null, .{ 0, 1 } }, [_]bool{ true, true, false, false }) |parts, room| {
+    // With room for the second copies, and without. Only the release's widths have a head to copy.
+    for ([_]?[2]u32{ null, .{ 0, 1 }, null, .{ 0, 1 }, .{ 0, 1 }, .{ 0, 1 } }, [_]bool{ true, true, false, false, true, false }, 0..) |parts, room, i| {
+        const wide = i > 3;
         machine.device_working_set = if (room) 1 << 40 else 1 << 30;
-        try p.open(.{ .bits = 4, .released = true, .drafts = true }, parts);
+        try p.open(.{ .bits = 4, .released = true, .wide = wide, .drafts = true }, parts);
         defer p.close();
         for (&p.ranks, 0..) |*b, rank| {
             var path: [std.fs.max_path_bytes]u8 = undefined;
@@ -452,6 +453,7 @@ test "hy41_tp: a rank is billed what its load holds, every number once, from the
             const c = config.of(&b.t.parsed);
             const made = c.engram_layer_ids.len * (8 * (2 * c.hashHeads() + 3) + 4) + 3 * 4 * c.qk_rope_head_dim / 2;
             try testing.expectEqual(try heldBytes(&m.weights), billed + made);
+            try testing.expectEqual(room and wide, m.rounds.?.t.upper != null);
             for (m.base.weights.layers) |*layer| if (layer.mlp == .experts) try testing.expectEqual(room, layer.mlp.experts.blocks != null);
         }
     }
