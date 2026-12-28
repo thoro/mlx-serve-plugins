@@ -361,18 +361,23 @@ pub const v41_release_config =
     \\  "hc_sinkhorn_iters": 20, "hc_eps": 1e-6}}
 ;
 
-/// How many experts a release-format pack has, and how wide they are.
-const Experts = struct { n: u32 = 4, wide: u32 = 2048 };
+/// How many experts a release-format pack has, how wide they are, and its vocabulary.
+const Experts = struct { n: u32 = 4, wide: u32 = 2048, vocab: u32 = v41_vocab };
 /// The router takes eight experts a threadgroup, and half of 2,304 is the release's half of an expert, whose down launch takes eight
 /// columns a threadgroup: what a lone row's router and `down` need.
 const release_experts: Experts = .{ .n = 8, .wide = 2304 };
+/// And a rank's half of the head long enough for the head in 4 bits.
+const release_head: Experts = .{ .n = 8, .wide = 2304, .vocab = 2048 };
 
 fn releaseConfig(comptime x: Experts) []const u8 {
+    @setEvalBranchQuota(20_000);
+    const v = "\"vocab_size\": 320";
     const a = "\"moe_intermediate_size\": 2048";
     const b = "\"n_routed_experts\": 4";
+    const o = std.mem.indexOf(u8, v41_release_config, v).?;
     const i = std.mem.indexOf(u8, v41_release_config, a).?;
     const j = std.mem.indexOf(u8, v41_release_config, b).?;
-    return v41_release_config[0..i] ++ std.fmt.comptimePrint("\"moe_intermediate_size\": {d}", .{x.wide}) ++ v41_release_config[i + a.len .. j] ++
+    return v41_release_config[0..o] ++ std.fmt.comptimePrint("\"vocab_size\": {d}", .{x.vocab}) ++ v41_release_config[o + v.len .. i] ++ std.fmt.comptimePrint("\"moe_intermediate_size\": {d}", .{x.wide}) ++ v41_release_config[i + a.len .. j] ++
         std.fmt.comptimePrint("\"n_routed_experts\": {d}", .{x.n}) ++ v41_release_config[j + b.len ..];
 }
 
@@ -442,17 +447,22 @@ pub fn v41ReleaseWholeFiles(a: std.mem.Allocator, seed: u64) ![]const File {
     return releaseEngramFiles(a, seed, true, release_experts);
 }
 
+/// `v41ReleaseWholeFiles` with 2,048 tokens, whose scores are drawn: a rank's half of such a head is held in 4 bits too.
+pub fn v41ReleaseHeadFiles(a: std.mem.Allocator, seed: u64) ![]const File {
+    return releaseEngramFiles(a, seed, true, release_head);
+}
+
 fn releaseEngramFiles(a: std.mem.Allocator, seed: u64, dense: bool, comptime x: Experts) ![]const File {
     const config = comptime releaseDsparkConfig(x);
     const keys = ", \"engram_layer_ids\": [1, 4], \"engram_num_embeddings\": [928, 1278], \"engram_max_ngram_size\": 3, \"engram_vocab_size\": 101, " ++
         "\"engram_n_heads\": 4, \"engram_head_dim\": 32, \"engram_pad_token_id\": 263, \"engram_compressed_vocab_size\": 320}}";
-    return v41ReleasePack(a, seed, comptime config[0 .. config.len - 2] ++ keys, 2, true, true, dense, x);
+    return v41ReleasePack(a, seed, comptime config[0 .. config.len - 2] ++ keys, 2, x.vocab == v41_vocab, true, dense, x);
 }
 
 fn v41ReleasePack(a: std.mem.Allocator, seed: u64, config: []const u8, stages: usize, peaked: bool, tables: bool, dense: bool, x: Experts) ![]const File {
     var p = Pack.init(a, seed);
-    if (dense) try p.dense("embed.weight", &.{ v41_vocab, 1024 }, 0.05, 0, true) else try p.affine("embed", &.{v41_vocab}, 1024, 8, 64);
-    if (peaked) try p.peaked("head", v41_vocab, 1024, 8, 64, 5, 7, 1.0) else try p.affine("head", &.{v41_vocab}, 1024, 8, 64);
+    if (dense) try p.dense("embed.weight", &.{ x.vocab, 1024 }, 0.05, 0, true) else try p.affine("embed", &.{x.vocab}, 1024, 8, 64);
+    if (peaked) try p.peaked("head", x.vocab, 1024, 8, 64, 5, 7, 1.0) else try p.affine("head", &.{x.vocab}, 1024, 8, 64);
     try p.norm("norm.weight", 1024);
     for ([_]u8{ 0, 2, 2, 1, 1 }, 0..) |ratio, li| {
         var pfx_buf: [32]u8 = undefined;
@@ -466,8 +476,8 @@ fn v41ReleasePack(a: std.mem.Allocator, seed: u64, config: []const u8, stages: u
         try p.mxfp8("mtp.0.main_proj", &.{1024}, 1024 * ds_targets.len);
         try p.norm("mtp.0.main_norm.weight", 1024);
         try p.norm("mtp.1.norm.weight", 1024);
-        try p.dense("mtp.1.markov_head.markov_w1.weight", &.{ v41_vocab, ds_rank }, 0.01, 0, true);
-        try p.dense("mtp.1.markov_head.markov_w2.weight", &.{ v41_vocab, ds_rank }, 0.01, 0, true);
+        try p.dense("mtp.1.markov_head.markov_w1.weight", &.{ x.vocab, ds_rank }, 0.01, 0, true);
+        try p.dense("mtp.1.markov_head.markov_w2.weight", &.{ x.vocab, ds_rank }, 0.01, 0, true);
         try p.dense("mtp.1.confidence_head.proj.weight", &.{ 1, 1024 + ds_rank }, 0.1, 0, true);
     }
     var out: std.ArrayList(File) = .empty;
@@ -485,7 +495,7 @@ fn v41ReleasePack(a: std.mem.Allocator, seed: u64, config: []const u8, stages: u
             \\{"layers":[{"layer_id":1,"file":"layer1.bin","rows":928,"record_bytes":33,"quant":{"bits":8,"group_size":32,"mode":"mxfp8","head_dim":32}},
             \\{"layer_id":4,"file":"layer4.bin","rows":1278,"record_bytes":33,"quant":{"bits":8,"group_size":32,"mode":"mxfp8","head_dim":32}}]}
             },
-            .{ .name = "engram-token-map.u32", .bytes = try sameTokens(a) },
+            .{ .name = "engram-token-map.u32", .bytes = try sameTokens(a, x.vocab) },
         });
     }
     try out.append(a, .{ .name = "model.safetensors", .bytes = try p.bytes() });
@@ -502,10 +512,10 @@ fn tableRows(p: *Pack, rows: u64) ![]u8 {
     return table;
 }
 
-/// An Engram token map that maps every id to itself.
-fn sameTokens(a: std.mem.Allocator) ![]const u8 {
-    const map = try a.alloc(u32, v41_vocab);
-    for (map, 0..) |*v, i| v.* = std.mem.nativeToLittle(u32, @intCast(i));
+/// An Engram token map of `n` ids: each of the first `v41_vocab` to itself, the others over them again.
+fn sameTokens(a: std.mem.Allocator, n: usize) ![]const u8 {
+    const map = try a.alloc(u32, n);
+    for (map, 0..) |*v, i| v.* = std.mem.nativeToLittle(u32, @intCast(i % v41_vocab));
     return std.mem.sliceAsBytes(map);
 }
 
@@ -584,7 +594,7 @@ fn v41EngramPack(a: std.mem.Allocator, seed: u64, base: []const u8, stages: usiz
     ;
     try out.appendSlice(a, &.{
         .{ .name = "engram/engram-manifest.json", .bytes = manifest },
-        .{ .name = "engram-token-map.u32", .bytes = try sameTokens(a) },
+        .{ .name = "engram-token-map.u32", .bytes = try sameTokens(a, v41_vocab) },
         .{ .name = "model.safetensors", .bytes = try p.bytes() },
     });
     return out.items;

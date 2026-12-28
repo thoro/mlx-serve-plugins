@@ -16,6 +16,9 @@ const fence = if (known) kit.blocks.fence_inside else struct {
     pub const Fences = struct { rings: []const []const u8 = &.{}, waits: []const []const u8 = &.{} };
 };
 
+/// What goes before the header of a kernel that rings or waits itself.
+pub const HEADER = if (known) fence.HEADER else "";
+
 /// For tests: MLX's launches for one end or the other.
 pub var rings_off = false;
 pub var waits_off = false;
@@ -37,7 +40,7 @@ pub fn waits() bool {
 pub fn build(name: [*:0]const u8, ins: []const [*:0]const u8, outs: []const [*:0]const u8, comptime src: [:0]const u8, comptime header: [:0]const u8, f: fence.Fences) !mlx.mlx_fast_metal_kernel {
     if (comptime !known) return .{ .ctx = null };
     try fence.check(src, f);
-    return buildKernel(name, ins, outs, src, fence.HEADER ++ header);
+    return buildKernel(name, ins, outs, src, HEADER ++ header);
 }
 
 /// What crossed so during one request, and the longest wait of any launch since the last such line.

@@ -9,6 +9,7 @@ const dsv41 = @import("deepseek_v41/deepseek_v41.zig");
 const digest = @import("draft_test.zig").digest;
 const engram_parts = @import("deepseek_v41/engram_parts.zig");
 const batch = @import("deepseek_v41/batch.zig");
+const dkern = @import("deepseek_v41/decode/decode.zig");
 const inside = @import("deepseek_v41/inside.zig");
 const inside_test = @import("inside_test.zig");
 const Apart = @import("batch_test.zig").Apart;
@@ -26,6 +27,8 @@ pub const Group = struct {
     var cpu: ?mlx.mlx_stream = null;
     /// The collectives run on `cpu` when MLX evaluates the step, as the server's link does: their arrays cross.
     var crosses: bool = false;
+    /// The ranks' heads share their floors (`Pair.share`).
+    var floors: bool = false;
     var parts: [2]std.ArrayList(A) = @splat(.empty);
     var prev: [2]std.ArrayList(A) = @splat(.empty);
     /// Each rank's collectives in this run, in their order: `S` a sum, `G` a gather.
@@ -50,6 +53,7 @@ pub const Group = struct {
             l.deinit(testing.allocator);
             l.* = .empty;
         };
+        floors = false;
         for (&calls) |*c| {
             c.deinit(testing.allocator);
             c.* = .empty;
@@ -111,12 +115,30 @@ pub const Group = struct {
         return .ok;
     }
 
+    /// Of two ranks' bests that share their floors only the higher is the same in every run: the other depends on when the floor came.
     fn settled() !bool {
-        for (parts, prev) |now, was| {
-            if (now.items.len != was.items.len) return false;
-            for (now.items, was.items) |a, b| if (!try same(a, b)) return false;
-        }
+        for (parts, prev) |now, was| if (now.items.len != was.items.len) return false;
+        for (parts, prev) |now, was| for (now.items, was.items, 0..) |a, b, k| {
+            if (try same(a, b)) continue;
+            if (!floors) return false;
+            const higher = try best(parts, k) orelse return false;
+            if (!std.meta.eql(higher, try best(prev, k) orelse return false)) return false;
+        };
         return true;
+    }
+
+    /// The words of the higher of the ranks' two bests, the first rank's of equal ones, and that rank. Null: collective `k` is not of such bests.
+    fn best(of: [2]std.ArrayList(A), k: usize) !?[3]u32 {
+        var words: [2][2]f32 = undefined;
+        for (&words, of) |*w, l| {
+            if (k >= l.items.len) return null;
+            const x = l.items[k];
+            if (mlx.mlx_array_dtype(x) != .float32 or !std.mem.eql(c_int, mlx.getShape(x), &.{ 1, 2 })) return null;
+            try mlx.check(mlx.mlx_array_eval(x));
+            w.* = (mlx.mlx_array_data_float32(x) orelse return error.NoData)[0..2].*;
+        }
+        const r: u32 = @intFromBool(words[1][0] > words[0][0]);
+        return .{ @bitCast(words[r][0]), @bitCast(words[r][1]), r };
     }
 };
 
@@ -170,6 +192,20 @@ pub fn Pair(comptime P: type) type {
             P.config.freeParsed(&self.parsed);
             self.td.cleanup();
             self.arena.deinit();
+        }
+
+        /// The ranks' word behind their loads, that their heads share their floors. The heads get their copy in 4 bits also where a full Mac left it out.
+        pub fn share(self: *Self) !void {
+            for (self.ranks, 0..) |m, r| {
+                P.dist.* = Group.ops(@intCast(r));
+                const part = &m.mdl.head_part;
+                if (part.upper == null) part.upper = try dkern.head4.Upper.of(m.mdl, &part.lin) orelse return error.Declined;
+                var out: abi.Verdict = .ok;
+                try P.share(m, &out);
+                try testing.expect(out.isOk());
+                if (!part.shares) return error.MlxWithoutThePatch;
+            }
+            Group.floors = true;
         }
 
         /// Runs `program` (`run(rank, model)`) on both ranks until no collective's part changes.
@@ -606,7 +642,8 @@ pub fn patient(mdl: *const dsv41.Dsv41Model, cold: usize, taken: usize, begun: u
 }
 
 /// A lone row's steps over a link on the CPU's stream, on the launches that ring and wait themselves: the logits, state and link calls of
-/// MLX's launches. Every sum is rung for so on both ranks, and waited for but in the layers of `patient`.
+/// MLX's launches. Every sum is rung for so on both ranks, and waited for but in the layers of `patient`. So are the floors of the head's halves, one a
+/// greedy step, on either way.
 pub fn crossing(comptime P: type, comptime pack: anytype) !void {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     try inside_test.needFastFences();
@@ -614,6 +651,7 @@ pub fn crossing(comptime P: type, comptime pack: anytype) !void {
     var pair: Pair(P) = undefined;
     try pair.open(pack, true);
     defer pair.close();
+    try pair.share();
     defer inside_test.Way.both.set();
     for ([_]bool{ false, true }) |early| {
         (inside_test.Way{}).set();
@@ -636,8 +674,9 @@ pub fn crossing(comptime P: type, comptime pack: anytype) !void {
         const cold: usize = if (early) 1 else steps;
         const waited = sums - 2 * patient(mdl, cold, steps - cold, begun);
         for (want.crossed, got.crossed) |w, g| {
-            try testing.expectEqual([2]u64{ 0, 0 }, w);
-            try testing.expectEqual([2]u64{ waited, sums }, g);
+            const floors: u64 = if (early) steps else 0;
+            try testing.expectEqual([2]u64{ floors, floors }, w);
+            try testing.expectEqual([2]u64{ waited + floors, sums + floors }, g);
         }
     }
 }

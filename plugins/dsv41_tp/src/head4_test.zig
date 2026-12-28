@@ -6,6 +6,8 @@ const mlx = @import("mlx_serve").mlx;
 const dsv41 = @import("deepseek_v41/deepseek_v41.zig");
 const dspark = @import("deepseek_v41/dspark.zig");
 const dkern = @import("deepseek_v41/decode/decode.zig");
+const inside = @import("deepseek_v41/inside.zig");
+const inside_test = @import("inside_test.zig");
 const lone_test = @import("lone_test.zig");
 const Bench = lone_test.Bench;
 const differs = lone_test.differs;
@@ -18,7 +20,7 @@ const gpa = std.heap.c_allocator;
 const head4 = dkern.head4;
 const inf = std.math.inf(f32);
 
-/// A rank's half of a made head, held in the codes a load makes, and its upper halves. Of its columns 41, 73 and 700 are the same.
+/// A rank's half of a made head, held in the codes a load makes, and its upper halves. Of its columns 41, 73, 700, 1033 and 1524 are the same.
 fn Half(comptime P: type) type {
     return struct {
         const Self = @This();
@@ -53,10 +55,10 @@ fn Half(comptime P: type) type {
                 s.* = 0x3A00 + @as(u16, r.int(u7));
                 o.* = 0xBD80 + @as(u16, r.int(u7));
             }
-            for ([_]usize{ 73, 700 }) |c| {
+            for ([_]usize{ 73, 700, 1033, 1524 }) |c| if (c < n) {
                 @memcpy(h.codes[c * k ..][0..k], h.codes[41 * k ..][0..k]);
                 for ([_][]u16{ h.scales, h.biases }) |x| @memcpy(x[c * k / 64 ..][0 .. k / 64], x[41 * k / 64 ..][0 .. k / 64]);
-            }
+            };
             h.sc = h.b.scope();
             errdefer h.sc.deinit();
             const rows: c_int = @intCast(n);
@@ -208,14 +210,19 @@ fn Half(comptime P: type) type {
 
         /// Whether the case's best is the whole product's, both words of it.
         fn same(h: *const Self, sc: *Scope, c: Case) !bool {
-            const got = try head4.pick(sc, &h.kern, &h.part, h.part.upper.?, c.x, c.mask) orelse return error.Declined;
-            return try differs(&.{try h.whole(sc, c)}, &.{got}) == null;
+            const got = try head4.pick(sc, &h.kern, &h.part, h.part.upper.?, c.x, c.mask, null) orelse return error.Declined;
+            return try differs(&.{try h.whole(sc, c)}, &.{got.best}) == null;
         }
 
-        /// Whether the bound rules a case's columns out: not for a row that it does not serve, whose columns all stay open.
+        /// Whether the bound rules a case's columns out: not for a row that it does not serve, whose columns all stay open. And the count of those scored
+        /// in full: all that are not blocked, or fewer.
         fn ruled(h: *const Self, sc: *Scope, c: Case) !void {
-            const bar = (try head4.look(sc, &h.kern, &h.part, h.part.upper.?, c.x, c.mask))[1];
-            try dsv41.evalAll(&.{bar});
+            const bar = (try head4.look(sc, &h.kern, &h.part, h.part.upper.?, c.x, c.mask, false))[1];
+            const got = (try head4.pick(sc, &h.kern, &h.part, h.part.upper.?, c.x, c.mask, null)).?;
+            try dsv41.evalAll(&.{ bar, got.full });
+            const full = mlx.mlx_array_data_float32(got.full).?[0];
+            const rows: f32 = @floatFromInt(h.part.rows);
+            if (c.open) try testing.expectEqual(rows, full) else if (std.mem.eql(u8, c.name, "every column blocked")) try testing.expectEqual(0, full) else try testing.expect(full >= 1 and full <= rows);
             const all = c.open or std.mem.eql(u8, c.name, "every column blocked");
             errdefer std.debug.print("head4: {s}: the row's length is {d}\n", .{ c.name, mlx.mlx_array_data_float32(bar).?[1] });
             try testing.expectEqual(all, mlx.mlx_array_data_float32(bar).?[1] < 0);
@@ -240,14 +247,14 @@ pub fn short(comptime P: type, comptime pack: anytype) !void {
         }
         // The hidden columns do win, though their coarse scores say otherwise.
         for ((try h.cases(&sc))[9..13], [_]f32{ 5, 300, 900, 1023 }) |c, column| {
-            const got = (try head4.pick(&sc, &h.kern, &h.part, h.part.upper.?, c.x, c.mask)).?;
-            try dsv41.evalAll(&.{got});
-            try testing.expectEqual(column, mlx.mlx_array_data_float32(got).?[1]);
+            const got = (try head4.pick(&sc, &h.kern, &h.part, h.part.upper.?, c.x, c.mask, null)).?;
+            try dsv41.evalAll(&.{got.best});
+            try testing.expectEqual(column, mlx.mlx_array_data_float32(got.best).?[1]);
         }
         // Rows and masks of another kind go to the whole head.
         const x = try h.along(&sc, 0, 0, 1);
         for ([_][2]A{ .{ try sc.astype(x, .float32), .{ .ctx = null } }, .{ try sc.concat(&.{ x, x }, 0), .{ .ctx = null } }, .{ x, try sc.zeros(&.{100}, .bool_) } }) |bad| {
-            try testing.expect(try head4.pick(&sc, &h.kern, &h.part, h.part.upper.?, bad[0], bad[1]) == null);
+            try testing.expect(try head4.pick(&sc, &h.kern, &h.part, h.part.upper.?, bad[0], bad[1], null) == null);
         }
     }
 }
@@ -296,6 +303,225 @@ pub fn shortFaults(comptime P: type, comptime pack: anytype) !void {
     }
 }
 
+/// The ranks' halves of one made head of 2,048 columns, each with `head4.Share`: the pair's best against the whole head's.
+fn Halves(comptime P: type) type {
+    return struct {
+        const Self = @This();
+        const n = 1024;
+        /// When the pair's floor comes. `there`: with the launch. `crosses`: by the CPU, as fast as MLX goes, or behind an add of so many rows.
+        const Link = union(enum) { none, there, crosses: c_int };
+        const links = [_]Link{ .none, .there, .{ .crosses = 0 }, .{ .crosses = 1 << 12 }, .{ .crosses = 1 << 16 } };
+        /// What the next `gather` does.
+        const Meet = struct {
+            var cpu: mlx.mlx_stream = undefined;
+            var sc: *Scope = undefined;
+            var rank: usize = 0;
+            var other: A = undefined;
+            var link: Link = .there;
+            /// In place of this step's.
+            var stale: ?A = null;
+
+            fn gather(bar: A) !A {
+                if (stale) |x| return sc.out(x);
+                const s = if (link == .there) sc.s else cpu;
+                var mine = bar;
+                if (link == .crosses and link.crosses > 0) {
+                    var o = mlx.mlx_array_new();
+                    const zeros = try sc.res(mlx.mlx_zeros(&o, &[_]c_int{ link.crosses, 4 }, 2, .float32, cpu), &o);
+                    var y = mlx.mlx_array_new();
+                    const many = try sc.res(mlx.mlx_add(&y, bar, zeros, cpu), &y);
+                    var z = mlx.mlx_array_new();
+                    const row = try sc.res(mlx.mlx_slice(&z, many, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ 1, 4 }, 2, &[_]c_int{ 1, 1 }, 2, cpu), &z);
+                    var r = mlx.mlx_array_new();
+                    mine = try sc.res(mlx.mlx_reshape(&r, row, &[_]c_int{4}, 1, cpu), &r);
+                }
+                const v = mlx.mlx_vector_array_new_data(&if (rank == 0) [2]A{ mine, other } else [2]A{ other, mine }, 2);
+                defer _ = mlx.mlx_vector_array_free(v);
+                var both = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_concatenate_axis(&both, v, 0, s));
+                return both;
+            }
+        };
+        const Got = struct { score: f32, column: f32, full: [2]f32, tie: bool, both: A };
+
+        whole: Half(P) = .{},
+        part: [2]dsv41.HeadPart = undefined,
+
+        fn open(p: *Self, comptime pack: anytype) !void {
+            try p.whole.open(pack, 2 * n, 0);
+            errdefer p.whole.close();
+            try inside_test.needFastFences();
+            if (!head4.canShare()) return error.MlxWithoutThePatch;
+            const sc = &p.whole.sc;
+            const lin, const up = .{ p.whole.part.lin, p.whole.part.upper.? };
+            for (&p.part, 0..) |*o, r| {
+                const lo, const hi = .{ r * n, (r + 1) * n };
+                o.* = .{ .lin = lin, .lo = lo, .hi = hi, .rows = n, .size = 2, .upper = .{ .w = try rows(sc, up.w, lo, hi), .far = try rows(sc, up.far, lo, hi) } };
+                inline for (.{ "w", "s", "b" }) |f| @field(o.lin, f) = try rows(sc, @field(lin, f), lo, hi);
+                try dsv41.evalAll(&.{ o.lin.w, o.lin.s, o.lin.b, o.upper.?.w, o.upper.?.far });
+            }
+            Meet.cpu = mlx.mlx_default_cpu_stream_new();
+        }
+
+        fn close(p: *Self) void {
+            _ = mlx.mlx_stream_free(Meet.cpu);
+            p.whole.close();
+        }
+
+        fn rows(sc: *Scope, x: A, lo: usize, hi: usize) !A {
+            return sc.slice(x, 0, @intCast(lo), @intCast(hi));
+        }
+
+        const Case = struct { c: Half(P).Case, near_bound: bool = false };
+
+        fn cases(p: *Self, sc: *Scope) ![36]Case {
+            const h = &p.whole;
+            var all: [36]Case = undefined;
+            for (all[0..29], try h.cases(sc)) |*o, c| o.* = .{ .c = c };
+            // As near a bound as one can be: an equal column of the other half then lies a rounding away from the floor.
+            for (all[29..33], [_]f32{ 8, 6.3, 5.1, -7.7 }) |*o, s| o.* = .{ .c = .{ .name = "equal columns in both halves", .x = try h.along(sc, 41, s, 0.02) }, .near_bound = true };
+            all[33] = .{ .c = .{ .name = "hidden", .x = try h.hidden(sc, 1300) } };
+            var first: [n]usize = undefined;
+            for (&first, 0..) |*o, i| o.* = i;
+            all[34] = .{ .c = .{ .name = "rank 0 all blocked, its first column the highest", .x = try h.along(sc, 0, 8, 0.02), .mask = try h.blocks(sc, &first, 0) } };
+            all[35] = .{ .c = .{ .name = "the best in the second half", .x = try h.along(sc, 1700, 8, 0.02) } };
+            return all;
+        }
+
+        /// The pair's best over `link`.
+        fn best(p: *Self, sc: *Scope, of: Case, link: Link) !Got {
+            const c, const kern = .{ of.c, &p.whole.kern };
+            var bars: [2]A = undefined;
+            var ups: [2]head4.Upper = undefined;
+            for (&p.part, &bars, &ups) |*part, *bar, *up| {
+                up.* = part.upper.?;
+                const near, bar.* = try head4.look(sc, kern, part, up.*, c.x, c.mask, true);
+                try dsv41.evalAll(&.{ near, bar.* });
+                if (of.near_bound) up.far = try nearest(sc, part, c.x, near, bar.*);
+            }
+            Meet.sc, Meet.link = .{ sc, link };
+            var got: [2]head4.Best = undefined;
+            var share: ?head4.Share = &Meet.gather;
+            if (link == .none) share = null;
+            for (&p.part, &ups, &got, 0..) |*part, up, *o, r| {
+                Meet.rank, Meet.other = .{ r, bars[1 - r] };
+                o.* = try head4.pick(sc, kern, part, up, c.x, c.mask, share) orelse return error.Declined;
+            }
+            const before = inside.counts().?;
+            try dsv41.evalAll(&.{ got[0].best, got[1].best, got[0].full, got[1].full });
+            const then = inside.counts().?;
+            const each: u64 = if (link == .crosses and Meet.stale == null) 2 else 0;
+            try testing.expectEqual([2]u64{ each, each }, [2]u64{ then[0] - before[0], then[1] - before[1] });
+            const a, const b = .{ mlx.mlx_array_data_float32(got[0].best).?[0..2], mlx.mlx_array_data_float32(got[1].best).?[0..2] };
+            const w = b[0] > a[0];
+            const it = if (w) b else a;
+            Meet.rank, Meet.other, Meet.link = .{ 0, bars[1], .there };
+            const both = if (Meet.stale == null) try sc.keep(try Meet.gather(bars[0])) else none;
+            return .{ .score = it[0], .column = it[1] + if (w) @as(f32, n) else 0, .full = .{ mlx.mlx_array_data_float32(got[0].full).?[0], mlx.mlx_array_data_float32(got[1].full).?[0] }, .tie = a[0] == b[0] and a[0] > -inf, .both = both };
+        }
+
+        const none = A{ .ctx = null };
+
+        /// A bound that holds for the row `x` alone and hardly more.
+        fn nearest(sc: *Scope, part: *const dsv41.HeadPart, x: A, near: A, bar: A) !A {
+            var floats = part.lin;
+            floats.s = try sc.astype(floats.s, .float32);
+            floats.b = try sc.astype(floats.b, .float32);
+            const full = try floats.apply(sc, try sc.astype(x, .float32));
+            try dsv41.evalAll(&.{full});
+            const length = mlx.mlx_array_data_float32(bar).?[1];
+            try testing.expect(length > 0);
+            var bound: [n]f32 = undefined;
+            for (&bound, mlx.mlx_array_data_float32(full).?[0..n], mlx.mlx_array_data_float32(near).?[0..n]) |*o, a, b| o.* = @abs(a - b) / length * 1.00001 + 1e-9;
+            return sc.keep(mlx.mlx_array_new_data(&bound, &[_]c_int{n}, 1, .float32));
+        }
+
+        fn same(p: *Self, sc: *Scope, of: Case, g: Got) !bool {
+            const want = try p.whole.whole(sc, of.c);
+            try dsv41.evalAll(&.{want});
+            const w = mlx.mlx_array_data_float32(want).?[0..2];
+            return @as(u32, @bitCast(w[0])) == @as(u32, @bitCast(g.score)) and w[1] == g.column;
+        }
+    };
+}
+
+/// The pair's token is the whole head's whenever the shared floor comes, and the floor leaves columns out.
+pub fn shared(comptime P: type, comptime pack: anytype) !void {
+    const H = Halves(P);
+    var p: H = .{};
+    try p.open(pack);
+    defer p.close();
+    var held = p.whole.b.scope();
+    defer held.deinit();
+    var open: [H.links.len]f64 = @splat(0);
+    var ties: usize = 0;
+    var bad: usize = 0;
+    for (try p.cases(&held), 0..) |c, i| for (H.links, &open) |link, *sum| for (0..if (link == .crosses) 4 else 1) |_| {
+        var sc = p.whole.b.scope();
+        defer sc.deinit();
+        const g = try p.best(&sc, c, link);
+        sum.* += g.full[0] + g.full[1];
+        ties += @intFromBool(g.tie);
+        if (try p.same(&sc, c, g)) continue;
+        std.debug.print("head4: shared floor: other words: case {d}, {s}, {any}: {d} at {d}\n", .{ i, c.c.name, link, g.score, g.column });
+        bad += 1;
+    };
+    for (open[2..]) |*x| x.* /= 4;
+    std.debug.print("head4: columns in full of all cases: own floors {d}, the pair's there at once {d}, by the CPU {d}, later {d}, late {d}; {d} ties\n", .{ open[0], open[1], open[2], open[3], open[4], ties });
+    try testing.expectEqual(0, bad);
+    try testing.expect(ties > 0);
+    try testing.expect(open[1] < open[0]);
+    for (open[2..]) |x| try testing.expect(x >= open[1] and x <= open[0]);
+}
+
+/// A floor one step too high, that of the last step, that of a rank without a leader, and another column's bound give other words.
+pub fn sharedFaults(comptime P: type, comptime pack: anytype) !void {
+    const H = Halves(P);
+    var p: H = .{};
+    try p.open(pack);
+    defer p.close();
+    var held = p.whole.b.scope();
+    defer held.deinit();
+    const all = try p.cases(&held);
+    defer H.Meet.stale = null;
+    var seen: usize = 0;
+    var last: ?A = null;
+    for (all) |c| {
+        var sc = p.whole.b.scope();
+        defer sc.deinit();
+        H.Meet.stale = null;
+        const right = try p.best(&sc, c, .there);
+        try dsv41.evalAll(&.{right.both});
+        if (last) |x| {
+            H.Meet.stale = x;
+            seen += @intFromBool(!try p.same(&sc, c, try p.best(&sc, c, .there)));
+        }
+        last = try held.keep(held.out(right.both));
+    }
+    H.Meet.stale = null;
+    std.debug.print("head4: the floor of the last step: seen in {d} cases\n", .{seen});
+    try testing.expect(seen > 0);
+    inline for (.{
+        planted(head4.REST_PAIR, "at > most) most = at;", "at > most) most = at + metal::abs(at) * 0.0079f;"),
+        planted(head4.REST_PAIR, "head4_word(both + 4 * r + 1) >= 0.0f && ", ""),
+        planted(head4.REST_PAIR, "open &= simd_sum(reach >= most_of_both ? 1u << uint(lane) : 0u);", "open &= simd_sum(reach >= most_of_both ? 1u << uint(lane ^ 1) : 0u);"),
+    }, 0..) |text, i| {
+        const slot = &p.whole.kern.rest_pair;
+        const right = slot.*;
+        defer slot.* = right;
+        slot.* = try head4.build(text);
+        defer _ = mlx.mlx_fast_metal_kernel_free(slot.*);
+        seen = 0;
+        for (all) |c| {
+            var sc = p.whole.b.scope();
+            defer sc.deinit();
+            seen += @intFromBool(!try p.same(&sc, c, try p.best(&sc, c, .there)));
+        }
+        std.debug.print("head4: shared floor, fault {d}: seen in {d} cases\n", .{ i, seen });
+        try testing.expect(seen > 0);
+    }
+}
+
 /// The bound itself, which the proof stands on: for every column of a rank's half, the score before its rounding to 16 bits lies within it of the coarse
 /// one, for drawn rows and for the worst there are. That the words are the same shows this only where a column just misses it.
 pub fn shortBound(comptime P: type, comptime pack: anytype) !void {
@@ -323,7 +549,7 @@ pub fn shortBound(comptime P: type, comptime pack: anytype) !void {
         try expectSame(&.{try h.part.lin.apply(&sc, x)}, &.{try sc.astype(full, .bfloat16)});
         for ([_]mlx.mlx_fast_metal_kernel{ right, wrong }, &most, 0..) |kern, *top, fault| {
             h.kern.coarse = kern;
-            const near, const bar = try head4.look(&sc, &h.kern, &h.part, h.part.upper.?, x, .{ .ctx = null });
+            const near, const bar = try head4.look(&sc, &h.kern, &h.part, h.part.upper.?, x, .{ .ctx = null }, false);
             try dsv41.evalAll(&.{ full, near, bar });
             const length: f64 = mlx.mlx_array_data_float32(bar).?[1];
             try testing.expect(length > 0);

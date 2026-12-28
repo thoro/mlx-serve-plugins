@@ -13,6 +13,7 @@ const dsv41 = @import("src/deepseek_v41/deepseek_v41.zig");
 const engram = @import("src/deepseek_v41/engram.zig");
 const expert_vote = @import("src/deepseek_v41/expert_vote.zig");
 const int8_head = @import("src/deepseek_v41/decode/int8_head.zig");
+const head4 = @import("src/deepseek_v41/decode/head4.zig");
 const batch = @import("src/deepseek_v41/batch.zig");
 const prefix_cache = @import("src/deepseek_v41/prefix.zig");
 const dspark = @import("src/deepseek_v41/dspark.zig");
@@ -31,7 +32,7 @@ const fixture = @import("src/deepseek_v4/fixture.zig");
 pub const config = @import("config.zig");
 
 /// Shown at install and in Settings.
-pub const version = "0.6.8";
+pub const version = "0.6.9";
 
 pub const plugin = kit.sdk.Plugin{
     .name = "dsv41_tp",
@@ -105,6 +106,7 @@ const Model = struct {
         const e = m.slots.fetchRemove(slot) orelse return;
         if (e.value.verify != null) m.discard();
         e.value.tally.end(slot);
+        if (m.mdl.head_part.upper != null) e.value.scored.end(gpa, slot, e.value.tally.step.ran);
         e.value.deinit();
         gpa.destroy(e.value);
     }
@@ -199,14 +201,58 @@ fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
     };
     if (refused) |r| std.log.warn("dsv41_tp: rank {d} refused the load: {s}", .{ r, out.why.slice() });
     if (!out.isOk()) return null;
-    return loadModel(ctx, s, d.rank) catch |e| {
+    const m = loadModel(ctx, s, d.rank) catch |e| {
         std.log.err("dsv41_tp: load failed: {t}", .{e});
         out.* = switch (@as(anyerror, e)) {
             error.OutOfMemory => Verdict.refuse(.failed, "dsv41_tp: out of memory"),
             else => Verdict.named(.failed, @errorName(e)),
         };
+        // The other rank asks behind its own load, and would wait for an answer.
+        var unread: Verdict = .ok;
+        _ = agreeOnFloors(.lost, &unread) catch {};
         return null;
     };
+    shareFloors(m, out) catch |e| {
+        std.log.err("dsv41_tp: the ranks' check behind the load failed: {t}", .{e});
+        out.* = Verdict.named(.failed, @errorName(e));
+    };
+    if (out.isOk()) return m;
+    std.log.warn("dsv41_tp: the load is refused: {s}", .{out.why.slice()});
+    unload(m);
+    return null;
+}
+
+/// What a rank says behind its load: whether its half of the head can share its floor (`HeadPart.shares`), or that the load failed. Known only then: the
+/// head's second copy depends on the memory that the weights left.
+const Floors = enum(i32) { own, shared, lost };
+
+/// Both ranks' `Floors`, and a refusal unless they are alike: a floor is a gather more in a step, and one rank alone would wait in it.
+/// Whether both share.
+fn agreeOnFloors(mine: Floors, out: *Verdict) !bool {
+    var row: [check_words]i32 = @splat(0);
+    row[0] = check_magic;
+    row[check_words - 1] = @backingInt(mine);
+    var all: [2 * check_words]i32 = undefined;
+    try gatherWords(&row, &all);
+    var said: [2]Floors = undefined;
+    for (&said, [_][]const i32{ all[0..check_words], all[check_words..] }) |*o, peer|
+        o.* = if (peer[0] == check_magic) std.enums.fromInt(Floors, peer[check_words - 1]) orelse return error.Dsv41TpLoadCheck else .lost;
+    if (said[0] == .lost or said[1] == .lost) {
+        out.* = Verdict.refuse(.failed, "dsv41_tp: the load failed on one of the Macs (its log says why)");
+        return false;
+    }
+    if (said[0] != said[1]) {
+        out.* = Verdict.refuse(.unsupported, "dsv41_tp: one user's token comes from the head in 4 bits with a shared floor on one Mac only (each log says which): give both the same free memory and the same server build");
+        return false;
+    }
+    return mine == .shared;
+}
+
+fn shareFloors(m: *Model, out: *Verdict) !void {
+    const part = &m.mdl.head_part;
+    const able = part.upper != null and head4.canShare();
+    if (part.upper != null) kit.log.info("dsv41_tp: one row's token, this Mac's half of the head tells the other what its best column reaches: {s}\n", .{if (able) "on" else "off, this server's MLX has no kernels for it"});
+    part.shares = try agreeOnFloors(if (able) .shared else .own, out);
 }
 
 /// What a rank finds before it reads any weight. Each refusal names itself the same way on both ranks.
@@ -662,7 +708,7 @@ fn plainRound(m: *Model, f: *const abi.Forward, out: *abi.ForwardOut) !void {
     const reads = m.mdl.engrams.len > 0 and m.mdl.engrams[0].layer < layers;
     var twin: A = .{ .ctx = null };
     defer dsv41.hold(&twin, .{ .ctx = null });
-    if (st.tally.step.ran == 0) st.tally.crossed.begin(2 * m.mdl.n_layers);
+    if (st.tally.step.ran == 0) st.tally.crossed.begin(2 * m.mdl.n_layers + @intFromBool(m.mdl.head_part.shares));
     var before: ?dsv41.Before = null;
     defer if (before) |*b| b.deinit(gpa);
     const pick = blk: {
@@ -1239,6 +1285,31 @@ test "dsv41_tp: one rank's refusal refuses the load on both, by name, before a w
     try testing.expect(std.mem.indexOf(u8, out.why.slice(), "M5 or later") != null);
 }
 
+test "dsv41_tp: ranks whose heads would not both share their floors refuse the load by name, and so does one whose other rank's load failed" {
+    dist = .{ .rank = 0, .world_size = 2, .all_sum = &noCollective, .all_gather = undefined };
+    const Said = struct { mine: Floors, gather: *const fn (?*anyopaque, abi.Array, *abi.Array) callconv(.c) Verdict, why: []const u8 = "", shares: bool = false };
+    for ([_]Said{
+        .{ .mine = .own, .gather = fakeGather(0) },
+        .{ .mine = .shared, .gather = fakeGather(0), .shares = true },
+        .{ .mine = .own, .gather = fakeGather(1), .why = "on one Mac only" },
+        .{ .mine = .shared, .gather = fakeGather(-1), .why = "on one Mac only" },
+        .{ .mine = .own, .gather = fakeGather(2), .why = "failed on one of the Macs" },
+        .{ .mine = .shared, .gather = fakeGather(1), .why = "failed on one of the Macs" },
+        .{ .mine = .lost, .gather = fakeGather(-1), .why = "failed on one of the Macs" },
+        // A control message of the host in place of the other rank's words.
+        .{ .mine = .shared, .gather = fakeGatherAt(check_words - 1, 1), .why = "failed on one of the Macs" },
+    }) |x| {
+        dist.all_gather = x.gather;
+        var out: Verdict = .ok;
+        try testing.expectEqual(x.shares, try agreeOnFloors(x.mine, &out));
+        try testing.expectEqual(x.why.len == 0, out.isOk());
+        try testing.expect(std.mem.indexOf(u8, out.why.slice(), x.why) != null);
+    }
+    dist.all_gather = fakeGather(9);
+    var out: Verdict = .ok;
+    try testing.expectError(error.Dsv41TpLoadCheck, agreeOnFloors(.own, &out));
+}
+
 /// A gather whose other rank sends this one's row with the kernel words at `ctx`.
 fn gatherKernels(ctx: ?*anyopaque, x: abi.Array, out: *abi.Array) callconv(.c) Verdict {
     const a: A = .{ .ctx = x.ctx };
@@ -1292,6 +1363,7 @@ const Driven = struct {
     pub const drafter = plugin_file.native_drafter;
     pub const early = early_work;
     pub const load = loadModel;
+    pub const share = shareFloors;
     pub const start = plugin_file.Model.start;
     pub const unload = plugin_file.unload;
     pub const dist = &plugin_file.dist;
@@ -1659,6 +1731,18 @@ test "dsv41_tp lone row, head: planted faults in its launches show" {
     try head4_test.shortFaults(Driven, fixture.v41ReleaseFiles);
 }
 
+test "dsv41_tp lone row, head: a pair whose halves share their floors gives the whole head's token whenever the other's floor comes, and scores fewer columns" {
+    if (comptime inside.known) try head4_test.shared(Driven, fixture.v41ReleaseFiles);
+}
+
+test "dsv41_tp lone row, head: a floor of the last step, one too high, one of a rank without a leader and another column's bound show" {
+    if (comptime inside.known) try head4_test.sharedFaults(Driven, fixture.v41ReleaseFiles);
+}
+
+test "dsv41_tp lone row, head: a pair's steps share their floors once each, also with layers thrown away and when run again, and rounds and other users do not" {
+    if (comptime inside.known) try ahead_test.floors(Driven, fixture.v41ReleaseHeadFiles, 3);
+}
+
 test "dsv41_tp lone row, head: every column of a rank's half lies within the bound, and two faults break it" {
     try head4_test.shortBound(Driven, fixture.v41ReleaseFiles);
 }
@@ -1716,11 +1800,11 @@ test "dsv41_tp lone row, inside: a sum read before the wait shows" {
 }
 
 test "dsv41_tp lone row, inside: steps begun ahead, thrown away and behind refused drafts keep tokens and state, and every sum crosses so" {
-    if (comptime inside.known) try ahead_test.inside(Driven, fixture.v41ReleaseWholeFiles, 3);
+    if (comptime inside.known) try ahead_test.inside(Driven, fixture.v41ReleaseHeadFiles, 3);
 }
 
 test "dsv41_tp lone row, inside: a pair whose sums cross the CPU ends on the logits of MLX's launches" {
-    if (comptime inside.known) try pair_test.crossing(Driven, fixture.v41ReleaseWholeFiles);
+    if (comptime inside.known) try pair_test.crossing(Driven, fixture.v41ReleaseHeadFiles);
 }
 
 test "dsv41_tp lone row, inside: soak, off unless DSV41TP_SOAK_S names its seconds" {

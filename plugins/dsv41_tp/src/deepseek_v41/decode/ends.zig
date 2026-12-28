@@ -108,10 +108,17 @@ pub fn covers(mask: A, part: *const dsv41.HeadPart) bool {
 pub const Out = struct { shape: [2]usize, dims: usize = 2, dt: mlx.mlx_dtype };
 
 pub fn launch(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, ins: []const A, out: Out, threads: usize, group: usize, ints: anytype) !A {
+    return (try launches(1, sc, kern, ins, .{out}, threads, group, ints))[0];
+}
+
+/// `launch` of a kernel with `n` outputs.
+pub fn launches(comptime n: usize, sc: *Scope, kern: mlx.mlx_fast_metal_kernel, ins: []const A, outs: [n]Out, threads: usize, group: usize, ints: anytype) ![n]A {
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    const shape = [_]c_int{ ci(out.shape[0]), ci(out.shape[1]) };
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &shape, out.dims, out.dt));
+    for (outs) |out| {
+        const shape = [_]c_int{ ci(out.shape[0]), ci(out.shape[1]) };
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &shape, out.dims, out.dt));
+    }
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(threads), 1, 1));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, ci(group), 1, 1));
     inline for (ints) |t| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, t[0], ci(t[1])));
@@ -121,8 +128,12 @@ pub fn launch(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, ins: []const A, out: 
     var ov = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(ov);
     try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern, iv, cfg, sc.s));
-    var y = mlx.mlx_array_new();
-    return sc.res(mlx.mlx_vector_array_get(&y, ov, 0), &y);
+    var ys: [n]A = undefined;
+    for (&ys, 0..) |*o, i| {
+        var y = mlx.mlx_array_new();
+        o.* = try sc.res(mlx.mlx_vector_array_get(&y, ov, i), &y);
+    }
+    return ys;
 }
 
 /// The normed collapse `[1, D]` of the stream `x` `[1, 4, D]` with the mix `pre` `[1, 4]`. Null: not served.

@@ -544,11 +544,15 @@ fn joinOne(sc: *Scope, m: *const Model, best: A) !A {
     return try ends.token(sc, m.dec.ends.token, part, all) orelse rankBest(sc, part, all);
 }
 
-/// `greedyHead` of the lone normed row `xn` without the head's product (decode/head4.zig). The ranks gather the same two numbers either way, so they need
-/// not be alike. Null: not served.
-pub fn shortHead(sc: *Scope, m: *const Model, xn: A, mask: A) !?A {
-    const upper = m.head_part.upper orelse return null;
-    return try joinOne(sc, m, try head4.pick(sc, &m.dec.head4, &m.head_part, upper, xn, mask) orelse return null);
+/// `greedyHead` of the lone normed row `xn` without the head's product (decode/head4.zig). With `HeadPart.shares` the ranks gather once more, so then both
+/// come here or neither; without it they gather the same two numbers either way. Null: not served.
+pub fn shortHead(sc: *Scope, m: *const Model, st: *State, xn: A, mask: A) !?A {
+    const part = &m.head_part;
+    const upper = part.upper orelse return null;
+    const share: ?head4.Share = if (part.shares) dsv41.clusterHooks().tp_gather orelse return error.DsvTpNotJoined else null;
+    const got = try head4.pick(sc, &m.dec.head4, part, upper, xn, mask, share) orelse return null;
+    try st.scored.add(st.gpa, got.full, share != null);
+    return try joinOne(sc, m, got.best);
 }
 
 /// The ranks' own winners, `[rows, 2]` of score and local column, as the vocabulary's ids.

@@ -360,6 +360,9 @@ pub const HeadPart = struct {
     int8: ?dkern.int8_head.Weights = null,
     /// The upper halves of its codes, for a lone row's token (`dspark.shortHead`). Null: every token comes from the whole head.
     upper: ?dkern.head4.Upper = null,
+    /// Such a token's ranks tell each other what their best columns reach (`head4.Share`). One gather more on the link: set only once both ranks have said
+    /// that they can.
+    shares: bool = false,
 };
 
 /// Rank `rank` of `size`'s rows of a `vocab`-row head: `ceil(vocab / size)` each, the last rank what remains.
@@ -732,7 +735,7 @@ fn headPart(m: *Dsv41Model, w: *Weights, l: Lin, t: Shard) !HeadPart {
         int8 = try dkern.int8_head.load(m, p.w);
         p = try quantizeLin(m, w, p, 8, 64);
     }
-    return .{ .lin = p, .lo = r.lo, .hi = r.hi, .rows = r.rows, .size = t.size, .int8 = int8, .upper = try upperOf(m, &p) };
+    return .{ .lin = p, .lo = r.lo, .hi = r.hi, .rows = r.rows, .size = t.size, .int8 = int8, .upper = try upperOf(m, &p, t.size) };
 }
 
 /// The bytes of the second copy that a lone row's token reads beside a head of `rows` rows; 0 where this machine or the head has no kernels for it.
@@ -740,10 +743,13 @@ fn upperBytes(rows: u64, width: u64) u64 {
     return if (mlx.metalKernelsAvailable() and !mlx.virtualGpu() and device.naxAvailable()) dkern.head4.Upper.bytes(rows, width) else 0;
 }
 
-/// The second copy of the rank's head `p`, or null, and a line of the log about either.
-fn upperOf(m: *Dsv41Model, p: *const Lin) !?dkern.head4.Upper {
+/// The second copy of the rank's head `p`, or null, and a line of the log about either. None where one of the `ranks` has no kernels for its part.
+fn upperOf(m: *Dsv41Model, p: *const Lin, ranks: usize) !?dkern.head4.Upper {
+    for (0..ranks) |i| {
+        const r = vocabRange(m.vocab, i, ranks);
+        if (upperBytes(r.hi - r.lo, m.cfg.hidden_size) == 0) return null;
+    }
     const bytes = upperBytes(@intCast(dim(p.w, 0)), m.cfg.hidden_size);
-    if (bytes == 0) return null;
     const why = if (!ramFits(bytes)) "no room" else blk: {
         // The file's reading does not count.
         try evalAll(&.{ p.w, p.s, p.b });
@@ -2326,6 +2332,8 @@ pub const State = struct {
     copies: rounds.CopyStats = .{},
     /// What `start` did for this request.
     tally: @import("start.zig").Tally = .{},
+    /// What the head's short way did for this request (`dspark.shortHead`).
+    scored: dkern.head4.Scored = .{},
     verify: ?Verify = null,
     prefix: @import("prefix.zig").Capture = .{},
     /// The ablation every row of this state was computed under; null: none.
@@ -2336,6 +2344,7 @@ pub const State = struct {
     pub fn deinit(self: *State) void {
         if (self.ablation) |a| a.deinit();
         self.prefix.deinit();
+        self.scored.deinit(self.gpa);
         self.disarm();
         if (self.verify) |*v| v.deinit(self.gpa);
         self.dropLate();
@@ -6188,7 +6197,9 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const 
         for (sp.xs, sp.pres) |x, pre| try parts.append(gpa, try hcCollapse(&sc, x, pre));
         h = try sc.concat(parts.items, 0);
     }
-    const short = if (normed != null and solo != null) try dspark.shortHead(&sc, m, normed.?, solo.?.mask) else null;
+    // The launch above serves the release's width only, the short head others too.
+    if (sc.lone and normed == null and solo != null and m.head_part.upper != null) normed = try sc.rms(h, m.norm, c.rms_norm_eps);
+    const short = if (normed != null and solo != null) try dspark.shortHead(&sc, m, st, normed.?, solo.?.mask) else null;
     const logits = short orelse blk: {
         const part = if (normed) |xn| try vocabPart(&sc, &m.head_part, xn) else try headOf(&sc, m, h);
         break :blk if (solo) |o| try dspark.greedyHead(&sc, m, part, o.mask) else try headJoin(&sc, m, part);

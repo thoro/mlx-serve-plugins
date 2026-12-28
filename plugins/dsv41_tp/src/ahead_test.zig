@@ -247,6 +247,11 @@ fn Steps(comptime P: type) type {
             return o.passes() * layers + (o.lost(rank) + @intFromBool(o.refused)) * @min(o.layers[rank], most);
         }
 
+        /// The greedy steps of one row that ran, a step that ran again twice: each has a head of its own.
+        fn plain(o: *const @This(), rank: usize) usize {
+            return o.events.count + @intFromBool(o.refused) + o.tally[rank].again;
+        }
+
         fn passes(o: *const @This()) usize {
             return slots.len + o.events.count + @intFromBool(o.events.other < o.events.count) + @intFromBool(o.refused);
         }
@@ -430,7 +435,7 @@ fn tell(h: *const host_watch.Ends, w: *std.Io.Writer) !void {
 
 /// Plain steps over `Echo`, whose sums run on the CPU's stream: with the launches that ring and wait themselves, begun layers or not, the
 /// tokens and state of the same steps on MLX's launches, in steps thrown away and behind refused drafts too. Both arrays of every sum of every
-/// layer cross that way, and no other, but for the waits where a host stops for a table (`patient`).
+/// layer cross that way, and no other, but for the waits where a host stops for a table (`patient`), and the head's floors, one a greedy step alone.
 pub fn inside(comptime P: type, comptime pack: anytype, most: usize) !void {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     try inside_test.needFastFences();
@@ -439,6 +444,7 @@ pub fn inside(comptime P: type, comptime pack: anytype, most: usize) !void {
     var pair: pair_test.Pair(P) = undefined;
     try pair.open(pack, true);
     defer pair.close();
+    try pair.share();
     P.early.eager_link = false;
     P.dist.* = .{ .rank = 0, .world_size = 2, .all_sum = Echo.call(false), .all_gather = Echo.call(true) };
     var prompt: [97]u32 = undefined;
@@ -458,7 +464,45 @@ pub fn inside(comptime P: type, comptime pack: anytype, most: usize) !void {
         const sums: u64 = 2 * got.lone(0, m.mdl.n_layers, most);
         const waited = sums - 2 * got.patient(0, m.mdl, most);
         std.debug.print("INSIDE {d} layers begun: {d} rung, {d} waited for, of {d} sums\n", .{ n, now[1] - before[1], now[0] - before[0], sums });
-        try testing.expectEqual([2]u64{ if (way.waits) waited else 0, if (way.rings) sums else 0 }, [2]u64{ now[0] - before[0], now[1] - before[1] });
+        const heads = got.plain(0);
+        try testing.expectEqual([2]u64{ heads + if (way.waits) waited else 0, heads + if (way.rings) sums else 0 }, [2]u64{ now[0] - before[0], now[1] - before[1] });
+    }
+}
+
+/// A pair whose halves of the head share their floors against the same pair without: the same tokens and states, and on both ranks one gather more for
+/// every plain step that ran, and for nothing else. Not for layers begun and thrown away, a round with drafts, a prompt or steps with other users; once
+/// more for a step that ran again because one rank had no late row.
+pub fn floors(comptime P: type, comptime pack: anytype, most: usize) !void {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    var pair: pair_test.Pair(P) = undefined;
+    try pair.open(pack, true);
+    defer pair.close();
+    try pair.share();
+    defer late_rows.planted = .none;
+    defer late_rows.stuck_on = @splat(true);
+    var prompt: [33]u32 = undefined;
+    promptOf(&prompt);
+    for ([_]bool{ false, true }) |slow| {
+        late_rows.planted = if (slow) .stuck else .none;
+        late_rows.stuck_on = .{ false, true };
+        var runs: [2]Steps(P) = undefined;
+        var calls: [2][2]usize = undefined;
+        for (&runs, &calls, [_]bool{ false, true }) |*o, *n, on| {
+            for (pair.ranks) |m| m.mdl.head_part.shares = on;
+            o.* = .{ .prompt = &prompt, .layers = .{ 4, 4 }, .drafts = true, .refused = true, .events = each };
+            try pair.settle(o);
+            try testing.expectEqualStrings(Group.calls[0].items, Group.calls[1].items);
+            const mine = Group.calls[0].items;
+            n.* = .{ std.mem.countScalar(u8, mine, 'S'), std.mem.countScalar(u8, mine, 'G') };
+        }
+        for (0..2) |r| {
+            if (slow) try runs[1].expectAgain(&runs[0], r) else try runs[1].expect(&runs[0], r, most);
+            try testing.expectEqual(runs[0].tally[r].again, runs[1].tally[r].again);
+            try testing.expect(slow or runs[1].lost(r) > 1);
+        }
+        std.debug.print("ahead, floors: {d} gathers a run without, {d} with, {d} steps ran twice\n", .{ calls[0][1], calls[1][1], runs[1].tally[0].again });
+        try testing.expectEqual(calls[0][0], calls[1][0]);
+        try testing.expectEqual(calls[0][1] + runs[1].plain(0), calls[1][1]);
     }
 }
 
