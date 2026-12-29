@@ -41,7 +41,7 @@ rank's Engram tables are missing or cut for the other rank.
 
 ## Install
 
-The library of [`pair-20261229`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261229) belongs to the server [`mac-20261229`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261229). Use it only there. To build it
+The library of [`pair-20261229b`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261229b) belongs to the server [`mac-20261229c`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261229c). Use it only there. To build it
 yourself take the kit of the server commit in `MLX_SERVE_REF`. Under the same interface version other servers can number the
 plugin's abilities in another order: they load the library without an error and misread it.
 
@@ -193,6 +193,14 @@ The vote acts only in rounds of 33 rows and more. One user never has that many, 
 <!-- /long-dsv41 -->
 
 Prompts of 256K and 512K tokens were last measured for [`pair-20261227`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261227).
+
+## Changes from 0.6.13 to 0.6.14
+
+For the server [`mac-20261229c`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261229c). Use it only with that server.
+
+- **A question asked beside a chat starts at the chat's end.** A prompt's state is now taken where the server asks, four tokens before the prompt's end. A
+  request that repeats the chat and ends in another question, as Claude Code's progress labels for its agents do, then reads the question only. Before, the
+  kept state was too long for it by a few tokens, and it read the chat's last turn again. `MLX_SERVE_SAVE_BEFORE_REPLY=0` on the server turns it off.
 
 ## Changes from 0.6.12 to 0.6.13
 

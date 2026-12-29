@@ -23,14 +23,15 @@ plugins names the server commit in its own `MLX_SERVE_REF`.
 
 | Server release | Plugin release that fits it |
 |---|---|
-| `mac-20261229` | `pair-20261229` |
+| `mac-20261229c` | `pair-20261229b` |
+| `mac-20261229`, `mac-20261229b` | `pair-20261229` |
 | `mac-20261228` | `pair-20261228` |
 | `mac-20261227` | `pair-20261227` |
 | `mac-20261226` | `pair-20261226` |
 | `mac-20261225` | `hy41_tp-0.1.0` |
 | `mac-20261224`, `mac-20261224b` | `pair-20261224` |
 
-`pair-20261229` holds `hy41_tp` 0.3.13, `dsv41_tp` 0.6.13, `nemochonk_tp` 0.2.4, `glm53_tp` 0.4.1 and `ministral3` 0.1.4.
+`pair-20261229b` holds `hy41_tp` 0.3.14, `dsv41_tp` 0.6.14, `nemochonk_tp` 0.2.5, `glm53_tp` 0.4.2 and `ministral3` 0.1.5.
 
 Use only these pairs, and the same versions on both Macs. The server does not refuse a wrong library: it loads it and can misread what it can do.
 

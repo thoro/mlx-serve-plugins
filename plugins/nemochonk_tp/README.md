@@ -39,7 +39,7 @@ it at a close call between two tokens.
 
 ## What it needs
 
-- The library of [`pair-20261229`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261229) belongs to the server [`mac-20261229`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261229), commit `e85f8b774`. Use it only there.
+- The library of [`pair-20261229b`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261229b) belongs to the server [`mac-20261229c`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261229c), commit `6aa5dea30`. Use it only there.
 - Macs with an M5 or later for full speed. Older Macs take slower kernels with the same results.
 - Two Macs with the same chip, joined over Thunderbolt with RDMA. Groups of 4 or 8 load where the pack's head counts divide.
 - The server and its plugin kit at the commit in `MLX_SERVE_REF`, and the same build of this plugin on every Mac. Do not load it into another
@@ -113,6 +113,10 @@ Seconds to the first token, one user, 0.2.1 → 0.2.3:
 <!-- /long-nemo -->
 
 Prompts of 256K and 512K tokens were last measured for [`pair-20261227`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261227).
+
+## 0.2.5
+
+The same code as 0.2.4, built for the server [`mac-20261229c`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261229c). Use it only with that server.
 
 ## 0.2.4
 
