@@ -2744,6 +2744,41 @@ test "rows-once review: a chat's short turn is kept, also behind a question aske
     try chat.expectRows(1660);
 }
 
+test "rv dsv41_tp prefix: a saved prompt keeps its rows whatever other requests of the chat do" {
+    var p: abi.Parsed = .{};
+    try parsedFixture(&p);
+    defer config.freeParsed(&p);
+    var mdl: dsv41.Dsv41Model = undefined;
+    var m = bareModel(&mdl, config.of(&p));
+    defer _ = mlx.mlx_stream_free(m.s);
+    var stages: [2]dsv41.Layer = undefined;
+    mdl.dspark = .{ .stages = &stages, .targets = &.{}, .block = 3, .heads = undefined };
+    defer m.slots.deinit(gpa);
+    const h = Chat.h;
+    var chat: Chat = .{ .m = &m, .base = 0 };
+    defer h.free(&m, chat.kept[0]);
+    var texts: [3][1801]u32 = undefined;
+    for (&texts, 0..) |*text, k| for (text, 0..) |*v, i| {
+        v.* = @intCast(if (i < 1600) (i * 13 + 5) % 97 else 7 + k);
+    };
+    const prompt = try draft_test.digest(&mdl, try chat.turn(1, null, texts[0][0..1601], 0));
+    // The first request still answers when a second one goes on from the prompt and is saved.
+    _ = try chat.turn(1, 0, &texts[0], null);
+    _ = try chat.turn(2, 0, &texts[1], 1);
+    releaseSlot(&m, 2);
+    // No request goes on from the middle of that state.
+    var part: abi.Handle = null;
+    try testing.expect(!h.slice(&m, chat.kept[1], 800, &part).isOk() and part == null);
+    // A third one from the prompt; the saved state is evicted, and the first request ends.
+    _ = try chat.turn(3, 0, &texts[2], null);
+    h.free(&m, chat.kept[1]);
+    releaseSlot(&m, 1);
+    try testing.expect(h.restore_at(&m, 4, chat.kept[0], 1600).isOk());
+    try testing.expectEqual(prompt, try draft_test.digest(&mdl, m.at(4, 1600).?));
+    releaseSlot(&m, 4);
+    releaseSlot(&m, 3);
+}
+
 test "dsv41_tp prefix: what a chat keeps is not restored once a step broke off in its rows" {
     var p: abi.Parsed = .{};
     try parsedFixture(&p);

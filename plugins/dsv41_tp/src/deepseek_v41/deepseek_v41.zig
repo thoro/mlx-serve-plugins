@@ -3816,6 +3816,7 @@ pub fn codeVectors(sc: *Scope, m: *const Dsv41Model, x: A, cast: bool, balance: 
 fn keyCodes(sc: *Scope, m: *const Dsv41Model, st: *const State, li: usize) !?IdxCodes {
     const rows = &st.layers[m.latest(li, Dsv41Model.isOwner)].idx_k.?;
     if (rows.used == 0 or rows.width != idx8.channels or rows.dtype != .bfloat16) return null;
+    if (!rows.whole()) return error.RowsGone;
     var codes = try codeVectors(sc, m, rows.array(), false, .layer(li));
     codes.n = rows.used;
     return codes;
@@ -8026,6 +8027,32 @@ test "dsv41_tp solo verify: a pooled projection restores every pending prefix at
             }
         }
     };
+}
+
+test "dsv41_tp prefix: index keys that another request's failed step may have spoiled are not coded" {
+    const t = std.testing;
+    mlx.installErrorHandler();
+    defer mlx.dropLatchedErrorUnless(false);
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var m: Dsv41Model = undefined;
+    m.n_layers = 1;
+    m.cfg = .{ .dsv41_kv_sources = 1, .dsv41_index_sources = 1 };
+    m.idx_i8_code_kernel = .{ .ctx = null };
+    var sc = Scope.init(t.allocator, s);
+    defer sc.deinit();
+    var keys = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(keys);
+    try mlx.check(mlx.mlx_ones(&keys, &.{ 4, idx8.channels }, 2, .bfloat16, s));
+    var writer: Rows = .{ .width = idx8.channels, .dtype = .bfloat16 };
+    defer writer.deinit();
+    try writer.append(keys, s);
+    var layers = [_]LState{.{ .win = try Ring.init(4, 1, .bfloat16, s), .idx_k = try writer.hold(.live) }};
+    defer layers[0].deinit();
+    const st: State = .{ .gpa = t.allocator, .layers = &layers };
+    try writer.append(keys, s);
+    mlx.latchErrorForTest("[METAL] Command buffer execution failed: Insufficient Memory");
+    try t.expectError(error.RowsGone, keyCodes(&sc, &m, &st, 0));
 }
 
 test "dsv41_tp solo verify: a full round pools in one launch with each row's words, and its caches stay in place" {
