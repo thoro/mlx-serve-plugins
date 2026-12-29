@@ -98,6 +98,11 @@ start, continues from there. A longer prompt that continues is cut into other ch
 it rounds differently and its reply can differ. A saved prompt cannot be cut shorter, so prompts that share only a start
 gain from the cache when the server saves that start on its own. Images and ablation are part of the match.
 
+A chat's saved states and the request that goes on from the last one hold their compressed rows and index keys once, on both
+Macs. A state adds only its windows and open groups. A request that leaves the chat in the middle gets a copy of the rows, and
+if it adds few tokens (up to 256, and a sixteenth of the chat) no state of it is saved. `DSV41TP_ROWS_ONCE=0`, on both Macs,
+gives each state its own copy again.
+
 A vocabulary head that the pack stores dense is always converted to 8 bit at load, and no setting keeps it dense. On
 macOS 27 and later, greedy rounds of 33 rows and more read an int8 copy instead. It takes about 1 GB more on each Mac:
 its own codes, and the pack's weights, which score the picks again.

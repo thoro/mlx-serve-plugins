@@ -151,13 +151,17 @@ const Layer = struct {
         var at: [2 * most_rows]*A = undefined;
         for (made, 0..) |*p, i| at[2 * i ..][0..2].* = .{ &p.comp, &p.idx_k };
         try behind(l.sc, at[0 .. 2 * made.len]);
-        for (l.users, made, 0..) |u, p, i| {
+        var n: usize = 0;
+        for (l.users, made) |u, p| {
             const ls = l.cache(u);
             if (p.idx_k.ctx != null) try ls.idx_k.?.append(p.idx_k, l.sc.s);
             if (p.comp.ctx != null) try ls.comp.?.append(p.comp, l.sc.s);
-            at[2 * i ..][0..2].* = .{ &ls.comp.?.buf, &ls.idx_k.?.buf };
+            for ([_]*const dsv41.Rows{ &ls.comp.?, &ls.idx_k.? }) |r| if (r.place()) |x| {
+                at[n] = x;
+                n += 1;
+            };
         }
-        try cachesBehind(l.sc, at[0 .. 2 * made.len]);
+        try cachesBehind(l.sc, at[0..n]);
     }
 
     /// The picks of the `n` rows from `k` on are `x`.

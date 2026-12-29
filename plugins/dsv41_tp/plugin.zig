@@ -111,6 +111,12 @@ const Model = struct {
         return if (st.n == pos and st.verify == null) st else null;
     }
 
+    /// `slot`'s step broke off.
+    fn fail(m: *Model, slot: u32) void {
+        if (m.slots.get(slot)) |st| st.spoil();
+        m.drop(slot);
+    }
+
     pub fn drop(m: *Model, slot: u32) void {
         if (m.first.slot == slot) m.first.clear();
         if (m.ahead.sent and m.ahead.lanes[0].slot == slot) m.ahead.clear();
@@ -505,7 +511,8 @@ fn agreeToLoad(mine: Readiness, drafts: bool, out: *Verdict) !?usize {
     const grouped = early_work.readTogether();
     const by_kind = group_index.read();
     const switches = [4]u8{ early, few, ahead, grouped };
-    const more = [4]u8{ @intFromBool(drafts), by_kind, 0, 0 };
+    const rows_once = prefix_cache.read();
+    const more = [4]u8{ @intFromBool(drafts), by_kind, rows_once, 0 };
     const row = [check_words]i32{ check_magic, @bitCast(plan_word), @bitCast(more), expert_vote.Setting.requested().word(), kernels[0], kernels[1], @bitCast(switches), @backingInt(mine) };
     var all: [2 * check_words]i32 = undefined;
     try gatherWords(&row, &all);
@@ -521,6 +528,10 @@ fn agreeToLoad(mine: Readiness, drafts: bool, out: *Verdict) !?usize {
         const theirs_more: [4]u8 = @bitCast(peer[2]);
         if (theirs_more[1] != by_kind or by_kind == group_index.unknown) {
             out.* = Verdict.refuse(.unsupported, "dsv41_tp: DSV41TP_INDEX must be 0 or 1, the same on both Macs");
+            return null;
+        }
+        if (theirs_more[2] != rows_once or rows_once == prefix_cache.unknown) {
+            out.* = Verdict.refuse(.unsupported, "dsv41_tp: DSV41TP_ROWS_ONCE must be 0 or 1, the same on both Macs");
             return null;
         }
         if (peer[2] != row[2]) {
@@ -644,7 +655,7 @@ fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv
     const progress = if (f.size >= @offsetOf(abi.Forward, "progress") + @sizeOf(?*u64)) f.progress else null;
     const logits = (if (f.mode == .batched_rows) runBatch(m, slots, ids, f.logits) else runArmed(m, f, slots[0], ids, positions[0], whole, progress, pics)) catch |e| {
         // Some layers hold the step's rows and some do not: a retry at the same position must not find these states.
-        for (slots) |slot| m.drop(slot);
+        for (slots) |slot| m.fail(slot);
         std.log.err("dsv41_tp: the forward failed: {t}", .{e});
         return Verdict.named(.failed, @errorName(e));
     };
@@ -904,7 +915,7 @@ fn roundLost(m: *Model, rounds: []const Round, e: anyerror) Verdict {
     m.n_open = 0;
     m.ahead.clear();
     m.letGo();
-    for (rounds) |*r| m.drop(r.slot);
+    for (rounds) |*r| m.fail(r.slot);
     std.log.err("dsv41_tp: the draft round failed: {t}", .{e});
     return Verdict.named(.failed, @errorName(e));
 }
@@ -1439,7 +1450,7 @@ fn stateBytes(mp: *anyopaque) callconv(.c) u64 {
     const m: *Model = @ptrCast(@alignCast(mp));
     var bytes: u64 = 0;
     var it = m.slots.valueIterator();
-    while (it.next()) |st| bytes += @sizeOf(dsv41.State) + dsv41.stateBytes(st.*);
+    while (it.next()) |st| bytes += @sizeOf(dsv41.State) + dsv41.stateBytes(st.*, .once);
     return bytes;
 }
 
@@ -1689,6 +1700,11 @@ test "dsv41_tp: one rank's refusal refuses the load on both, by name, before a w
     try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
     try testing.expectEqual(Verdict.Code.unsupported, out.code);
     try testing.expect(std.mem.indexOf(u8, out.why.slice(), "DSV41TP_INDEX") != null);
+    out = .ok;
+    dist.all_gather = fakeGatherAt(check_words - 3, 1 << 16);
+    try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
+    try testing.expectEqual(Verdict.Code.unsupported, out.code);
+    try testing.expect(std.mem.indexOf(u8, out.why.slice(), "DSV41TP_ROWS_ONCE") != null);
     out = .ok;
     dist.all_gather = fakeGatherAt(check_words - 7, 1);
     try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
@@ -2484,7 +2500,10 @@ test "dsv41_tp prefix: both pool parities survive wrap, row growth, donor releas
         defer h.free(&m, snap);
         const bill = h.bytes(&m, snap);
         try testing.expect(bill > @sizeOf(dsv41.State));
-        try testing.expectEqual(held - bill, stateBytes(&m));
+        // The live request answers for the rows both hold.
+        const own = h.held_bytes.?(&m, snap);
+        try testing.expect(own < bill);
+        try testing.expectEqual(held - own, stateBytes(&m));
         var again: abi.Handle = snap;
         try testing.expect(h.snapshot(&m, 1, &again).isOk() and again == null);
         releaseSlot(&m, 1);
@@ -2502,7 +2521,9 @@ test "dsv41_tp prefix: both pool parities survive wrap, row growth, donor releas
         try testing.expect(sliced == null);
         try testing.expect(h.slice(&m, snap, n, &sliced).isOk());
         defer h.free(&m, sliced);
-        try testing.expectEqual(bill, h.bytes(&m, sliced));
+        // Alone, a state's rows move into a buffer no longer than they need.
+        try testing.expect(h.bytes(&m, snap) <= bill);
+        try testing.expectEqual(h.bytes(&m, snap), h.bytes(&m, sliced));
         // Four concurrent consumers can advance and release in any order.
         for ([_]abi.Handle{ snap, sliced, snap, snap }, 2..) |source, k|
             try testing.expect(h.restore_at(&m, @intCast(k), source, n).isOk());
@@ -2517,6 +2538,156 @@ test "dsv41_tp prefix: both pool parities survive wrap, row growth, donor releas
             releaseSlot(&m, slot);
         }
     }
+}
+
+/// Requests that go on from each other's kept states, and what MLX holds for them.
+const Chat = struct {
+    m: *Model,
+    base: usize,
+    /// Every row of the test's longest text once, in all layers that keep them.
+    row: u64 = 0,
+    kept: [4]abi.Handle = @splat(null),
+    const h = table.cache.aux.?;
+
+    /// Runs `text` but its last token on `slot`, from `kept[from]`, and keeps the state at `to`.
+    fn turn(c: *Chat, slot: u32, from: ?usize, text: []const u32, to: usize) !*dsv41.State {
+        var info: abi.AuxSnapshotInfo = .{ .n = 0 };
+        if (from) |k| {
+            try testing.expect(h.describe(c.m, c.kept[k], &info).isOk() and h.restore_at(c.m, slot, c.kept[k], info.n).isOk());
+        }
+        try testing.expect(h.begin_prompt(c.m, slot, .of(text), .{}, info.n, true).isOk());
+        const st = c.m.at(slot, @intCast(info.n)).?;
+        for (text[st.n .. text.len - 1], 0..) |id, i| {
+            try prefixTestStep(c.m, st, id);
+            if (i % 40 == 39) _ = try draft_test.digest(c.m.mdl, st);
+        }
+        try st.prefix.finish(c.m, c.m.s, st);
+        try testing.expect(h.snapshot(c.m, slot, &c.kept[to]).isOk());
+        _ = try draft_test.digest(c.m.mdl, st);
+        return st;
+    }
+
+    fn active() usize {
+        var n: usize = 0;
+        _ = mlx.mlx_get_active_memory(&n);
+        return n;
+    }
+
+    /// What the states are billed: the live ones, and the kept ones as the server asks for them.
+    fn billed(c: *const Chat) u64 {
+        var sum = stateBytes(c.m);
+        for (c.kept) |k| sum += h.held_bytes.?(c.m, k);
+        return sum;
+    }
+
+    /// The rows are what MLX holds, `rows` of them; the windows and open groups of every state are small beside them.
+    fn expectRows(c: *const Chat, rows: usize) !void {
+        for (0..200) |_| {
+            _ = mlx.mlx_synchronize(c.m.s);
+            if (active() - c.base <= c.billed()) break;
+            kit.util.crt.sleepMs(1);
+        }
+        errdefer std.debug.print("chat: {d} rows, {d} bytes held, {d} billed\n", .{ rows, active() - c.base, c.billed() });
+        try testing.expect(active() - c.base <= c.billed());
+        try testing.expect(active() - c.base >= rows * c.row);
+        // The buffers grow by a quarter.
+        try testing.expect(c.billed() <= rows * c.row * 5 / 4 + 600_000);
+    }
+};
+
+test "dsv41_tp prefix: a chat's states hold its rows once, a question beside it leaves no copy, and the last one gives them back" {
+    var p: abi.Parsed = .{};
+    try parsedFixture(&p);
+    defer config.freeParsed(&p);
+    var mdl: dsv41.Dsv41Model = undefined;
+    var m = bareModel(&mdl, config.of(&p));
+    defer _ = mlx.mlx_stream_free(m.s);
+    var stages: [2]dsv41.Layer = undefined;
+    mdl.dspark = .{ .stages = &stages, .targets = &.{}, .block = 3, .heads = undefined };
+    defer m.slots.deinit(gpa);
+    var cache: usize = 0;
+    // A buffer from MLX's cache can be a little larger than asked for.
+    _ = mlx.mlx_set_cache_limit(&cache, 0);
+    defer _ = mlx.mlx_set_cache_limit(&cache, cache);
+    _ = mlx.mlx_clear_cache();
+    var chat: Chat = .{ .m = &m, .base = Chat.active() };
+    for (0..m.cfg.num_hidden_layers) |li| {
+        if (mdl.isKvSource(li)) chat.row += 2 * m.cfg.head_dim / m.cfg.dsv4_compress_ratios[li];
+        if (mdl.isOwner(li)) chat.row += 2 * m.cfg.dsv4_index_head_dim / m.cfg.dsv4_compress_ratios[li];
+    }
+    const h = Chat.h;
+    var text: [2001]u32 = undefined;
+    for (&text, 0..) |*v, i| v.* = @intCast((i * 13 + 5) % 97);
+
+    // A prompt, its answer, and the next turn behind the answer, whose request is still alive.
+    _ = try chat.turn(1, null, text[0..1601], 0);
+    const answered = try chat.turn(1, 0, text[0..1801], 1);
+    const answer = try draft_test.digest(&mdl, answered);
+    releaseSlot(&m, 1);
+    const going = try chat.turn(2, 1, &text, 2);
+    try chat.expectRows(2000);
+    const whole = try draft_test.digest(&mdl, going);
+
+    // Beside the prompt, a request of 60 tokens more: it reads from the same start, and nothing of it stays.
+    var other = text;
+    for (other[1600..]) |*id| id.* = 7;
+    const beside = try chat.turn(3, 0, other[0..1661], 3);
+    try testing.expect(chat.kept[3] == null);
+    try chat.expectRows(2000 + 1660);
+    try testing.expect(try draft_test.digest(&mdl, beside) != answer);
+    releaseSlot(&m, 3);
+    try chat.expectRows(2000);
+    // One that goes on for longer is another chat.
+    const fork = try chat.turn(3, 0, other[0..1801], 3);
+    try testing.expect(chat.kept[3] != null);
+    try chat.expectRows(2000 + 1800);
+    const forked = try draft_test.digest(&mdl, fork);
+    releaseSlot(&m, 3);
+
+    // Every state still gives what it was, after all that was written in the rows it shares.
+    for ([_]struct { usize, usize, u64 }{ .{ 1, 1800, answer }, .{ 2, 2000, whole }, .{ 3, 1800, forked } }) |x| {
+        try testing.expect(h.restore_at(&m, 4, chat.kept[x[0]], x[1]).isOk());
+        try testing.expectEqual(x[2], try draft_test.digest(&mdl, m.at(4, x[1]).?));
+        releaseSlot(&m, 4);
+    }
+    releaseSlot(&m, 2);
+    // The rows go with the last holder, and a short state left alone does not keep a long buffer.
+    for ([_]struct { usize, usize }{ .{ 2, 1800 + 1800 }, .{ 3, 1800 }, .{ 1, 1600 } }) |x| {
+        h.free(&m, chat.kept[x[0]]);
+        chat.kept[x[0]] = null;
+        try testing.expectEqual(0, stateBytes(&m));
+        try chat.expectRows(x[1]);
+    }
+    h.free(&m, chat.kept[0]);
+    chat.kept[0] = null;
+    try testing.expectEqual(0, chat.billed());
+    try testing.expectEqual(chat.base, Chat.active());
+}
+
+test "dsv41_tp prefix: what a chat keeps is not restored once a step broke off in its rows" {
+    var p: abi.Parsed = .{};
+    try parsedFixture(&p);
+    defer config.freeParsed(&p);
+    var mdl: dsv41.Dsv41Model = undefined;
+    var m = bareModel(&mdl, config.of(&p));
+    defer _ = mlx.mlx_stream_free(m.s);
+    var stages: [2]dsv41.Layer = undefined;
+    mdl.dspark = .{ .stages = &stages, .targets = &.{}, .block = 3, .heads = undefined };
+    defer m.slots.deinit(gpa);
+    var chat: Chat = .{ .m = &m, .base = 0 };
+    var text: [80]u32 = undefined;
+    for (&text, 0..) |*v, i| v.* = @intCast(i);
+    _ = try chat.turn(1, null, &text, 0);
+    var other = text;
+    other[0] = 9;
+    _ = try chat.turn(2, null, &other, 1);
+    defer for (chat.kept) |k| Chat.h.free(&m, k);
+    m.fail(1);
+    try testing.expectEqual(1, m.slots.count());
+    releaseSlot(&m, 2);
+    try testing.expect(!Chat.h.restore_at(&m, 3, chat.kept[0], 79).isOk());
+    try testing.expect(Chat.h.restore_at(&m, 3, chat.kept[1], 79).isOk());
+    releaseSlot(&m, 3);
 }
 
 test "dsv41_tp prefix: validate before replacing a live slot, advance a matching boundary and clear cold retries" {

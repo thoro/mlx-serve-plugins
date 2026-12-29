@@ -1655,7 +1655,7 @@ const PickRig = struct {
 
     fn close(r: *PickRig) void {
         for (&r.caches) |*ls| for ([_]*dsv41.Rows{ &ls[0].idx_k.?, &ls[0].comp.? }) |x| {
-            _ = mlx.mlx_array_free(x.buf);
+            x.deinit();
         };
         r.sc.deinit();
     }

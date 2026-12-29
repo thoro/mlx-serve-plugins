@@ -2357,57 +2357,9 @@ fn initEngram(m: *Dsv41Model, w: *Weights, dir: []const u8, split: ?Shard) !void
 
 // ── per-request state ────────────────────────────────────────────────────
 
-/// Append-only rows on the GPU, growing by a quarter; a rollback is offset-only.
-pub const Rows = struct {
-    buf: A = none,
-    used: usize = 0,
-    cap: usize = 0,
-    width: usize,
-    dtype: mlx.mlx_dtype,
-
-    fn deinit(self: *Rows) void {
-        if (self.buf.ctx != null) _ = mlx.mlx_array_free(self.buf);
-    }
-
-    pub fn append(self: *Rows, x: A, s: S) !void {
-        const n = dim(x, 0);
-        if (n == 0) return;
-        const end = try std.math.add(usize, self.used, n);
-        if (end > self.cap) {
-            const cap = @max(end, @max(64, self.cap + self.cap / 4));
-            var z = mlx.mlx_array_new();
-            try mlx.check(mlx.mlx_zeros(&z, &[_]c_int{ ci(cap), ci(self.width) }, 2, self.dtype, s));
-            if (self.used > 0) {
-                const old = try self.view(self.used, s);
-                defer _ = mlx.mlx_array_free(old);
-                const zeros = z;
-                defer _ = mlx.mlx_array_free(zeros);
-                var up = mlx.mlx_array_new();
-                try mlx.check(mlx.mlx_slice_update(&up, zeros, old, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ ci(self.used), ci(self.width) }, 2, &[_]c_int{ 1, 1 }, 2, s));
-                z = up;
-            }
-            if (self.buf.ctx != null) _ = mlx.mlx_array_free(self.buf);
-            self.buf = z;
-            self.cap = cap;
-        }
-        var xc = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(xc);
-        try mlx.check(mlx.mlx_astype(&xc, x, self.dtype, s));
-        var up = mlx.mlx_array_new();
-        try mlx.check(mlx.mlx_slice_update(&up, self.buf, xc, &[_]c_int{ ci(self.used), 0 }, 2, &[_]c_int{ ci(end), ci(self.width) }, 2, &[_]c_int{ 1, 1 }, 2, s));
-        _ = mlx.mlx_array_free(self.buf);
-        self.buf = up;
-        self.used = end;
-    }
-
-    /// Rows [0, n) (caller frees).
-    pub fn view(self: *const Rows, n: usize, s: S) !A {
-        var o = mlx.mlx_array_new();
-        errdefer _ = mlx.mlx_array_free(o);
-        try mlx.check(mlx.mlx_slice(&o, self.buf, &[_]c_int{ 0, 0 }, 2, &[_]c_int{ ci(n), ci(self.width) }, 2, &[_]c_int{ 1, 1 }, 2, s));
-        return o;
-    }
-};
+/// Append-only rows on the GPU, growing by a quarter; a rollback is offset-only. The states of one chat hold them together
+/// (`prefix.zig`).
+pub const Rows = @import("mlx_serve").shared_rows.Rows;
 
 /// The window's rows by absolute position in a ring of window + slack rows.
 pub const Ring = struct {
@@ -2479,11 +2431,14 @@ pub const LState = struct {
 
     fn deinit(self: *LState) void {
         self.win.deinit();
-        if (self.comp) |*r| r.deinit();
-        if (self.idx_k) |*r| r.deinit();
+        self.dropRows();
         if (self.pend_kv.ctx != null) _ = mlx.mlx_array_free(self.pend_kv);
         if (self.pend_gate.ctx != null) _ = mlx.mlx_array_free(self.pend_gate);
         self.idx8.deinit();
+    }
+
+    pub fn dropRows(self: *LState) void {
+        for ([_]*?Rows{ &self.comp, &self.idx_k }) |x| if (x.*) |*r| r.deinit();
     }
 };
 
@@ -2610,6 +2565,23 @@ pub const State = struct {
         self.hist.deinit(self.gpa);
     }
 
+    /// Where these rows were copied from a chat's that somebody still holds (`Rows.copiedAt`), in tokens.
+    pub fn branchedAt(self: *const State) ?usize {
+        for (self.layers) |*l| if (l.comp) |r| return self.n * (r.copiedAt() orelse return null) / r.used;
+        return null;
+    }
+
+    /// Whether what the state's rows were when it was taken is still in them.
+    pub fn whole(self: *const State) bool {
+        for (self.layers) |*l| for ([_]?Rows{ l.comp, l.idx_k }) |x| if (x) |r| if (!r.whole()) return false;
+        return true;
+    }
+
+    /// A step broke off in these rows: no state that holds them may be restored.
+    pub fn spoil(self: *const State) void {
+        for (self.layers) |*l| for ([_]?Rows{ l.comp, l.idx_k }) |x| if (x) |r| r.spoil();
+    }
+
     fn disarm(self: *State) void {
         if (self.armed) |*a| a.deinit(self.gpa);
         self.armed = null;
@@ -2678,6 +2650,9 @@ pub const State = struct {
     }
 };
 
+/// Whether rows that several states hold count in each of them, or in one alone (`Rows.billed`).
+pub const Bill = enum { whole, once };
+
 fn arrayBytes(a: A) u64 {
     if (a.ctx == null) return 0;
     return @as(u64, mlx.mlx_array_size(a)) * @as(u64, mlx.mlx_array_itemsize(a));
@@ -2685,16 +2660,17 @@ fn arrayBytes(a: A) u64 {
 
 /// The decode state's resident bytes: every layer's window ring, compressed and indexer rows (their
 /// capacity, as allocated) and open pooling group, and the drafter's windows. It lives outside the KVCache.
-pub fn stateBytes(st: *const State) u64 {
+pub fn stateBytes(st: *const State, bill: Bill) u64 {
     var bytes: u64 = st.hist.capacity * @sizeOf(u32) + st.layers.len * @sizeOf(LState) + st.ds.len * @sizeOf(Ring);
-    bytes += st.prefix.bytes();
+    bytes += st.prefix.bytes(bill);
     if (st.armed) |a| bytes += a.prompt.len * @sizeOf(u32);
     for (st.layers) |*l| {
         bytes += arrayBytes(l.idx8.ke);
         for (l.idx8.qe[0..l.idx8.n_qe]) |q| bytes += arrayBytes(q);
         bytes += arrayBytes(l.win.buf) + arrayBytes(l.pend_kv) + arrayBytes(l.pend_gate);
-        if (l.comp) |r| bytes += arrayBytes(r.buf);
-        if (l.idx_k) |r| bytes += arrayBytes(r.buf);
+        for ([_]?Rows{ l.comp, l.idx_k }) |x| if (x) |r| {
+            bytes += if (bill == .once) r.billed() else r.bytes();
+        };
     }
     for (st.ds) |r| bytes += arrayBytes(r.buf);
     bytes += st.late.capacity * @sizeOf(Late);
@@ -3846,7 +3822,7 @@ pub fn codeVectors(sc: *Scope, m: *const Dsv41Model, x: A, cast: bool, balance: 
 fn keyCodes(sc: *Scope, m: *const Dsv41Model, st: *const State, li: usize) !?IdxCodes {
     const rows = &st.layers[m.latest(li, Dsv41Model.isOwner)].idx_k.?;
     if (rows.used == 0 or rows.width != idx8.channels or rows.dtype != .bfloat16) return null;
-    var codes = try codeVectors(sc, m, rows.buf, false, .layer(li));
+    var codes = try codeVectors(sc, m, rows.array(), false, .layer(li));
     codes.n = rows.used;
     return codes;
 }
@@ -7731,8 +7707,7 @@ pub fn hold(slot: *A, x: A) void {
 
 pub fn appendLayerState(gpa: std.mem.Allocator, ev: *std.ArrayList(A), ls: *const LState) !void {
     try ev.append(gpa, ls.win.buf);
-    if (ls.comp) |r| if (r.buf.ctx != null) try ev.append(gpa, r.buf);
-    if (ls.idx_k) |r| if (r.buf.ctx != null) try ev.append(gpa, r.buf);
+    for ([_]?Rows{ ls.comp, ls.idx_k }) |x| if (x) |r| if (r.array().ctx != null) try ev.append(gpa, r.array());
     // A chunk on the wide scorer has no launch that reads its key exponents, so they are made here.
     if (ls.idx8.ke.ctx != null) try ev.append(gpa, ls.idx8.ke);
     if (ls.pend_kv.ctx != null) try ev.append(gpa, ls.pend_kv);
@@ -8076,7 +8051,7 @@ test "dsv41_tp solo verify: a full round pools in one launch with each row's wor
         }
         /// Where a cache's rows live: an append that copied them leaves another address.
         fn place(r: *const Rows) usize {
-            return @intFromPtr(mlx.mlx_array_data_uint8(r.buf).?);
+            return @intFromPtr(mlx.mlx_array_data_uint8(r.array()).?);
         }
     };
     var m: Dsv41Model = undefined;
@@ -8114,7 +8089,7 @@ test "dsv41_tp solo verify: a full round pools in one launch with each row's wor
                 hold(&ls.pend_kv, try noise.of(&sc, &.{ 1, 512 }, .float32, 7));
                 hold(&ls.pend_gate, try noise.of(&sc, &.{ 1, 512 }, .float32, 8));
             }
-            try evalAll(&.{ ls.comp.?.buf, ls.idx_k.?.buf });
+            try evalAll(&.{ ls.comp.?.array(), ls.idx_k.?.array() });
             try mlx.check(mlx.mlx_synchronize(s)); // a running command buffer holds what it wrote
             const before = [_]usize{ noise.place(&ls.comp.?), noise.place(&ls.idx_k.?) };
             var round = Scope.init(t.allocator, s);
@@ -8124,7 +8099,7 @@ test "dsv41_tp solo verify: a full round pools in one launch with each row's wor
                 @memset(st.verify.?.pend, none);
                 defer st.verify.?.deinit(t.allocator);
                 try t.expect(try poolVerify(&round, &m, &st, 0, proj));
-                try evalAll(&.{ ls.comp.?.buf, ls.idx_k.?.buf });
+                try evalAll(&.{ ls.comp.?.array(), ls.idx_k.?.array() });
                 try t.expectEqual(before, [_]usize{ noise.place(&ls.comp.?), noise.place(&ls.idx_k.?) });
             } else for (0..n) |k| try t.expect(try compressFused(&round, &m, &st, 0, try round.slice(proj, 0, k, k + 1), p0 + k));
             const end = (p0 + n) / ratio;

@@ -60,7 +60,7 @@ pub fn digests(m: *const dsv41.Dsv41Model, st: *const dsv41.State, a: std.mem.Al
             h = .init(0);
             if (rows) |r| {
                 h.update(std.mem.asBytes(&r.used));
-                if (r.used > 0) try add(&h, try sc.slice(r.buf, 0, 0, r.used), m.s);
+                if (r.used > 0) try add(&h, try sc.slice(r.array(), 0, 0, r.used), m.s);
             }
             try out.append(a, h.final());
         }

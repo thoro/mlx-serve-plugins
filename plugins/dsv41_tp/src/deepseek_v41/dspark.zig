@@ -834,7 +834,7 @@ test "dsv41_tp plain steps: the windows get a request's own last rows, in order 
         const n: usize = @min(k, window);
         // The step's array itself, not a copy, and a request counts its own row of it.
         try t.expectEqual(mlx.mlx_array_data_float32(last), mlx.mlx_array_data_float32(st.late.items[n - 1].main));
-        try t.expectEqual(n * @sizeOf(f32), dsv41.stateBytes(&st) - st.late.capacity * @sizeOf(@TypeOf(st.late.items[0])));
+        try t.expectEqual(n * @sizeOf(f32), dsv41.stateBytes(&st, .whole) - st.late.capacity * @sizeOf(@TypeOf(st.late.items[0])));
         const part = try latePart(&sc, &st);
         try t.expectEqual(n, part.n);
         try t.expectEqual(40 + k - n, part.p0);
