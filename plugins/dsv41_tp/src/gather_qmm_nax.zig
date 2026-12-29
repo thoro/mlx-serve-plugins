@@ -5,7 +5,9 @@ const std = @import("std");
 const kernelSource = @import("kernel_text.zig").source;
 const mlx = @import("mlx_serve").mlx;
 const log = @import("mlx_serve").log;
+const device = @import("mlx_serve").mlx_device;
 const fp4 = @import("mlx_serve").blocks.moe.moe_fp4;
+const one_buffer = @import("deepseek_v41/prompt/one_buffer.zig");
 
 /// The gathers' shared header, after the one fp4 scale decode its `Fp4Q` reads.
 pub const NAX_HEADER = fp4.SCALE ++ kernelSource("plugins/kernels/moe/gather_qmm_nax_header.metal");
@@ -49,6 +51,58 @@ pub fn plan(rows: c_int, experts: c_int, k: c_int, n: c_int, paired: bool) Plan 
     if (k >= 1024 and per_expert < 48) return .{ .sched = .db, .bm = 64, .bk = 64, .gx = 32, .pad = 0 };
     if (k < 1024 or per_expert < 96 or !paired) return .{ .sched = .db, .bm = 96, .bk = 64, .gx = 32, .pad = 0 };
     return .{ .sched = .seg, .bm = 128, .bk = 128, .gx = 32, .pad = 8192 };
+}
+
+/// The plan a prompt's launch and its counting sort take: `plan`'s, or the one-buffer schedule for the pack's own experts (one_buffer.zig). Where a
+/// prompt is cut and which calls count as alike still follows `plan`.
+pub fn promptPlan(rows: c_int, experts: c_int, k: c_int, n: c_int, paired: bool, mxfp4: bool) Plan {
+    const base = plan(rows, experts, k, n, paired);
+    if (!one_buffer.on() or !mxfp4 or experts != 384 or rows < one_buffer.least * experts or rows >= one_buffer.end * experts) return base;
+    if (if (paired) k != 5120 or n != 1152 else k != 1152 or n != 5120) return base;
+    return .{ .sched = .seg, .bm = if (rows < 48 * experts) 64 else 128, .bk = 128, .gx = base.gx, .pad = 0 };
+}
+
+test "dsv41_tp one buffer: only the pack's experts at 1,024 to 6,143 rows take it, and only while it is on" {
+    const t = std.testing;
+    defer one_buffer.set(false);
+    for ([_]bool{ false, true }) |on| {
+        one_buffer.set(on);
+        for ([_]c_int{ 192, 1023, 1024, 2048, 3071, 3072, 4096, 6143, 6144, 8192, 16384 }) |tokens| for ([_]bool{ false, true }) |paired| {
+            const rows = 6 * tokens;
+            const k: c_int = if (paired) 5120 else 1152;
+            const n: c_int = if (paired) 1152 else 5120;
+            const base = plan(rows, 384, k, n, paired);
+            const p = promptPlan(rows, 384, k, n, paired, true);
+            if (on and tokens >= 1024 and tokens < 6144) {
+                try t.expect(base.sched == .db);
+                try t.expectEqual(Plan{ .sched = .seg, .bm = if (tokens < 3072) 64 else 128, .bk = 128, .gx = base.gx, .pad = 0 }, p);
+            } else try t.expectEqual(base, p);
+            try t.expectEqual(base, promptPlan(rows, 384, k, n, paired, false));
+            try t.expectEqual(plan(rows, 384, k, n + 64, paired), promptPlan(rows, 384, k, n + 64, paired, true));
+            try t.expectEqual(plan(rows, 192, k, n, paired), promptPlan(rows, 192, k, n, paired, true));
+        };
+    }
+}
+
+test "dsv41_tp one buffer: each of its plans gives MLX's own words on this chip, by itself, through a row map and in pairs" {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    defer one_buffer.set(false);
+    one_buffer.set(true);
+    const s = mlx.gpuStream();
+    for ([_]c_int{ 1024, 2048, 2600, 3072, 4096, 6143 }) |tokens| for ([_]bool{ false, true }) |paired| {
+        const k: c_int = if (paired) 5120 else 1152;
+        const p = promptPlan(6 * tokens, 384, k, if (paired) 1152 else 5120, paired, true);
+        try std.testing.expectEqual(.seg, p.sched);
+        var key: CanaryKey = .{ .plan = p, .bits = 4, .group = 32, .align_n = true, .align_k = @rem(k, p.bk) == 0, .mx = true };
+        errdefer std.debug.print("one buffer: {d} rows, paired {}, {any}\n", .{ tokens, paired, p });
+        try std.testing.expect(try canary(key, s));
+        if (!paired) continue;
+        try std.testing.expect(try canaryMapped(key, false, s));
+        for ([_]Act{ .chain, .f32 }) |act| {
+            key.act = act;
+            try std.testing.expect(try canaryMapped(key, true, s));
+        }
+    };
 }
 
 fn supported(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: mlx.mlx_array, idx: mlx.mlx_array, bits: u32, group: u32, mx: bool, row_map: ?mlx.mlx_array) bool {
@@ -406,7 +460,7 @@ pub fn sortedGather(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: m
     if (!supported(x, w, sc, bi, idx, bits, group, mx, null)) return null;
     const xs = mlx.getShape(x);
     const ws = mlx.getShape(w);
-    const p = plan(xs[0], ws[0], xs[2], ws[1], false);
+    const p = promptPlan(xs[0], ws[0], xs[2], ws[1], false, mx and group == 32 and bits == 4);
     const key: CanaryKey = .{ .plan = p, .bits = bits, .group = group, .align_n = @rem(ws[1], 64) == 0, .align_k = @rem(xs[2], p.bk) == 0, .mx = mx };
     if (!armed(key, s)) return null;
     const use_tiles: ?Tiles = if (pre_tiles) |t| if (t.bm == p.bm) t else null else null;
@@ -611,12 +665,14 @@ pub fn sortedGateUpFused(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_ar
     const xs = mlx.getShape(x);
     if (@rem(ws[1], 64) != 0) return null;
     const n = @divExact(ws[1], 2);
-    const p = plan(mlx.getShape(idx)[0], ws[0], xs[2], n, true);
+    const pairs = mlx.getShape(idx)[0];
+    const p = promptPlan(pairs, ws[0], xs[2], n, true, mx and group == 32 and bits == 4);
     const key: CanaryKey = .{ .plan = p, .bits = bits, .group = group, .align_n = @rem(n, 64) == 0, .align_k = @rem(xs[2], p.bk) == 0, .mx = mx };
     var pk = key;
     pk.act = act;
     if (!armed(key, s) or !armedMapped(key, false, s) or !armedMapped(pk, true, s)) return null;
     const out = try launchMapped(x, row_map, w, sc, bi, idx, .{ .w = w, .sc = sc, .bi = bi, .sigtab = sigtab, .row_wt = row_wt, .limit = limit, .up_off = n, .act = act }, pre_tiles, bits, group, mx, p, s);
+    if (!std.meta.eql(p, plan(pairs, ws[0], xs[2], n, true))) one_buffer.note(pairs);
     if (!paired_engaged_logged) {
         paired_engaged_logged = true;
         log.info("[gather-nax] paired SwiGLU engaged (fused bank, {s} activation): M={d} E={d} N={d} K={d}\n", .{ @tagName(act), mlx.getShape(idx)[0], ws[0], n, xs[2] });

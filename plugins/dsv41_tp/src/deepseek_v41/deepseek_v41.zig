@@ -4914,7 +4914,11 @@ fn promptRoutes(sc: *Scope, m: *const Dsv41Model, e: *const Experts, x: A, idx: 
     if (experts < 1 or experts > csort.max_experts) return sortRoutes(sc, x, idx, wts);
     const n: c_int = @intCast(mlx.mlx_array_size(idx));
     const inter = if (e.gu) |gu| @divExact(mlx.getShape(gu.w)[1], 2) else mlx.getShape(e.gate.w)[1];
-    const bm = csort.Widths.forBanks(n, experts, mlx.getShape(x)[1], inter, e.gu != null);
+    const bm = csort.Widths.forBanks(n, experts, mlx.getShape(x)[1], inter, .{
+        .paired = e.gu != null,
+        .gate_mx = if (e.gu) |gu| gu.qp.mode == .mxfp4 else false,
+        .down_mx = e.down.qp.mode == .mxfp4,
+    });
     const r = try csort.sort(sc, x, idx, wts, experts, bm);
     if (!csort_logged) {
         log.info("[dsv41-moe-csort] engaged on rank {d}: {d} pairs, {d} experts, gate/up BM {d}, down BM {d}\n", .{ m.tp.rank, n, experts, bm.gate, bm.down });

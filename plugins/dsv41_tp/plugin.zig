@@ -25,6 +25,7 @@ const narrow = @import("src/deepseek_v41/narrow.zig");
 const group_index = @import("src/deepseek_v41/group_index.zig");
 const few_rows = @import("src/deepseek_v41/prompt/few_rows.zig");
 const held_rows = @import("src/deepseek_v41/prompt/held_rows.zig");
+const one_buffer = @import("src/deepseek_v41/prompt/one_buffer.zig");
 const tables = @import("src/deepseek_v41/tables.zig");
 const gap = @import("src/deepseek_v41/gap.zig");
 const inside = @import("src/deepseek_v41/inside.zig");
@@ -512,10 +513,12 @@ const Later = packed struct(u8) {
 const Beside = packed struct(u8) {
     drafts: bool,
     held_rows: u2,
-    _: u5 = 0,
+    one_buffer: u2,
+    _: u3 = 0,
 
     const names = .{
         .{ "held_rows", "DSV41TP_HELD_ROWS" },
+        .{ "one_buffer", "DSV41TP_PROMPT_SEG" },
     };
 };
 
@@ -551,7 +554,7 @@ fn agreeToLoad(mine: Readiness, drafts: bool, out: *Verdict) !?usize {
         .tables = @truncate(tables.read()),
         .row_steps = @truncate(row_steps.read()),
     };
-    const beside: Beside = .{ .drafts = drafts, .held_rows = @truncate(held_rows.read()) };
+    const beside: Beside = .{ .drafts = drafts, .held_rows = @truncate(held_rows.read()), .one_buffer = @truncate(one_buffer.read()) };
     const more = [4]u8{ @bitCast(beside), by_kind, rows_once, @bitCast(later) };
     const row = [check_words]i32{ check_magic, @bitCast(plan_word), @bitCast(more), expert_vote.Setting.requested().word(), kernels[0], kernels[1], @bitCast(switches), @backingInt(mine) };
     var all: [2 * check_words]i32 = undefined;
@@ -1782,6 +1785,7 @@ test "dsv41_tp: one rank's refusal refuses the load on both, by name, before a w
     defer group_index.set(false);
     defer few_rows.set(false);
     defer held_rows.set(false);
+    defer one_buffer.set(false);
     defer group_index.setLong(false);
     defer tables.set(false);
     defer row_steps.set(false);
@@ -1980,6 +1984,7 @@ test "dsv41_tp: two Macs that would pick different kernels refuse the load by na
     defer group_index.set(false);
     defer few_rows.set(false);
     defer held_rows.set(false);
+    defer one_buffer.set(false);
     defer group_index.setLong(false);
     defer tables.set(false);
     defer row_steps.set(false);
@@ -2440,6 +2445,8 @@ test {
     _ = @import("src/deepseek_v41/prompt/chunk_plan.zig");
     _ = few_rows;
     _ = held_rows;
+    _ = one_buffer;
+    _ = @import("src/gather_qmm_nax.zig");
     _ = tables;
     _ = @import("src/wide_tail.zig");
     _ = @import("src/deepseek_v41/prompt/dense_tiles.zig");
