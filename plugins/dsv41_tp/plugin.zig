@@ -22,6 +22,7 @@ const round_gaps = @import("src/deepseek_v41/round_gaps.zig");
 const early_work = @import("src/deepseek_v41/start.zig");
 const narrow = @import("src/deepseek_v41/narrow.zig");
 const group_index = @import("src/deepseek_v41/group_index.zig");
+const few_rows = @import("src/deepseek_v41/prompt/few_rows.zig");
 const gap = @import("src/deepseek_v41/gap.zig");
 const inside = @import("src/deepseek_v41/inside.zig");
 const late_rows = @import("src/deepseek_v41/late_rows.zig");
@@ -486,6 +487,16 @@ fn tablesReady(c: *const config.Config, dir: []const u8, rank: u32) Readiness {
 const check_words = 8;
 const check_magic: i32 = 0x44533431;
 
+/// Settings that share one byte of the check, whose words are all taken: 0, 1, or 3 for a value that is neither.
+const Later = packed struct(u8) {
+    prompt_end: u2,
+    free: u6 = 0,
+
+    const names = .{
+        .{ "prompt_end", "DSV41TP_PROMPT_END_KERNELS" },
+    };
+};
+
 /// Whether this load drafts: the pack parsed with a drafter and this launch did not turn it off.
 fn drafting(ctx: *const abi.LoadCtx) bool {
     return config.drafts(ctx.parsed) and config.draftsAllowed(ctx.settings_json.slice());
@@ -512,7 +523,10 @@ fn agreeToLoad(mine: Readiness, drafts: bool, out: *Verdict) !?usize {
     const by_kind = group_index.read();
     const switches = [4]u8{ early, few, ahead, grouped };
     const rows_once = prefix_cache.read();
-    const more = [4]u8{ @intFromBool(drafts), by_kind, rows_once, 0 };
+    const later: Later = .{
+        .prompt_end = @truncate(few_rows.read()),
+    };
+    const more = [4]u8{ @intFromBool(drafts), by_kind, rows_once, @bitCast(later) };
     const row = [check_words]i32{ check_magic, @bitCast(plan_word), @bitCast(more), expert_vote.Setting.requested().word(), kernels[0], kernels[1], @bitCast(switches), @backingInt(mine) };
     var all: [2 * check_words]i32 = undefined;
     try gatherWords(&row, &all);
@@ -534,6 +548,11 @@ fn agreeToLoad(mine: Readiness, drafts: bool, out: *Verdict) !?usize {
             out.* = Verdict.refuse(.unsupported, "dsv41_tp: DSV41TP_ROWS_ONCE must be 0 or 1, the same on both Macs");
             return null;
         }
+        const theirs_later: Later = @bitCast(theirs_more[3]);
+        inline for (Later.names) |x| if (@field(theirs_later, x[0]) != @field(later, x[0]) or @field(later, x[0]) > 1) {
+            out.* = Verdict.refuse(.unsupported, "dsv41_tp: " ++ x[1] ++ " must be 0 or 1, the same on both Macs");
+            return null;
+        };
         if (peer[2] != row[2]) {
             out.* = Verdict.refuse(.unsupported, "dsv41_tp: one Mac loads the pack's drafter and the other does not: give the model the same mtp setting on both");
             return null;
@@ -1678,6 +1697,7 @@ test "dsv41_tp: one rank's refusal refuses the load on both, by name, before a w
     defer early_work.set(false);
     defer narrow.set(false);
     defer group_index.set(false);
+    defer few_rows.set(false);
     defer gap.set(.{});
     var out: Verdict = .ok;
     dist = .{ .rank = 0, .world_size = 2, .all_sum = &noCollective, .all_gather = fakeGather(0) };
@@ -1705,6 +1725,13 @@ test "dsv41_tp: one rank's refusal refuses the load on both, by name, before a w
     try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
     try testing.expectEqual(Verdict.Code.unsupported, out.code);
     try testing.expect(std.mem.indexOf(u8, out.why.slice(), "DSV41TP_ROWS_ONCE") != null);
+    out = .ok;
+    // The byte that several settings share, two bits each. A value that is neither 0 nor 1 stays one.
+    try testing.expectEqual(3, @as(u2, @truncate(narrow.unknown)));
+    dist.all_gather = fakeGatherAt(check_words - 3, 1 << 24);
+    try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
+    try testing.expectEqual(Verdict.Code.unsupported, out.code);
+    try testing.expect(std.mem.indexOf(u8, out.why.slice(), "DSV41TP_PROMPT_END_KERNELS") != null);
     out = .ok;
     dist.all_gather = fakeGatherAt(check_words - 7, 1);
     try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
@@ -1841,6 +1868,7 @@ test "dsv41_tp: two Macs that would pick different kernels refuse the load by na
     defer early_work.set(false);
     defer narrow.set(false);
     defer group_index.set(false);
+    defer few_rows.set(false);
     defer gap.set(.{});
     const mine: device.Device = .{ .gen = 17, .dies = 2, .nax = true, .os = .{ 27, 0 }, .gpu_cores = 80 };
     var cases: [6]struct { other: device.Device, why: []const u8 } = @splat(.{ .other = mine, .why = "" });
@@ -2110,6 +2138,10 @@ test "dsv41_tp batch: the same on the fused decode kernels, in the release's wei
     try batch_test.run(Driven, fixture.v41ReleaseFiles, 1);
 }
 
+test "dsv41_tp prompt end: a piece of few rows on a step's launches of the experts, any other on the prompt's" {
+    try batch_test.promptEnd(Driven, fixture.v41ReleaseFiles);
+}
+
 /// A model with everything a slot's state is made from and nothing a forward launches, so it needs no GPU.
 fn bareModel(mdl: *dsv41.Dsv41Model, c: *const config.Config) Model {
     mdl.dspark = null;
@@ -2283,6 +2315,7 @@ test {
     _ = inside_test;
     _ = @import("src/deepseek_v41/prompt/seq_split.zig");
     _ = @import("src/deepseek_v41/prompt/chunk_plan.zig");
+    _ = few_rows;
     _ = @import("src/wide_tail.zig");
     _ = @import("src/deepseek_v41/prompt/dense_tiles.zig");
     _ = @import("src/deepseek_v41/prompt/woa_bands.zig");

@@ -42,6 +42,7 @@ const seq_split = @import("prompt/seq_split.zig");
 const chunk_plan = @import("prompt/chunk_plan.zig");
 const wide_tail = @import("../wide_tail.zig");
 const csort = @import("prompt/moe_csort.zig");
+const few_rows = @import("prompt/few_rows.zig");
 const tkeep = @import("prompt/transient_keep.zig");
 const qtail = @import("prompt/q_tail.zig");
 const hcf = @import("prompt/hc_fuse.zig");
@@ -5106,7 +5107,17 @@ pub fn shared(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !A {
 
 pub fn moe(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, img: A) !A {
     const r = try routePrompt(sc, m, ly, try gateLogits(sc, m, ly, x), img);
-    return tpSum(sc, m, try moePartial(sc, m, ly, x, r.idx, r.wts));
+    return tpSum(sc, m, try promptExperts(sc, m, ly, x, r.idx, r.wts));
+}
+
+/// `moePartial` of a prompt's piece, on a step's launches where it has few rows (few_rows.zig) and they serve the layer.
+pub fn promptExperts(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, idx: A, wts: A) !A {
+    const rows = dim(x, 0);
+    if (few_rows.serves(rows)) if (try moeFused(sc, m, ly, x, idx, wts)) |y| {
+        few_rows.note(rows);
+        return y;
+    };
+    return moePartial(sc, m, ly, x, idx, wts);
 }
 
 /// The most rows a rank's fused mxfp4 MoE takes (`moeFused`).

@@ -9,6 +9,7 @@ const abi = kit.abi.plugin;
 const mlx = kit.mlx;
 const device = kit.mlx_device;
 const dsv41 = @import("deepseek_v41/deepseek_v41.zig");
+const few_rows = @import("deepseek_v41/prompt/few_rows.zig");
 const batch = @import("deepseek_v41/batch.zig");
 const attn = @import("deepseek_v41/decode/attn.zig");
 const wo_a = @import("deepseek_v41/decode/wo_a.zig");
@@ -738,6 +739,63 @@ fn checkMoeTwin(m: *dsv41.Dsv41Model) !void {
             try expectRow("moe_twin", y, n, i, experts[i]);
         }
     }
+}
+
+/// A prompt's piece of few rows has the words of the same rows in a step while the setting is on, and any other piece the words of the prompt's
+/// launches. The two differ by rounding only.
+fn checkPromptEnd(m: *dsv41.Dsv41Model) !void {
+    defer few_rows.set(false);
+    const cap = few_rows.most + 8;
+    const ly = &m.layers[0];
+    const k = 2;
+    var sc = dsv41.Scope.init(gpa, m.s);
+    defer sc.deinit();
+    var rnd: std.Random.DefaultPrng = .init(61);
+    const x = try randomArray(&sc, rnd.random(), &.{ cap, @intCast(m.cfg.hidden_size) }, m.act);
+    var routes: [cap][k]u32 = undefined;
+    for (&routes, 0..) |*r, i| {
+        r[i % 2] = 0;
+        r[1 - i % 2] = @intCast(1 + i % 3);
+    }
+    const idx = try sc.keep(mlx.mlx_array_new_data(&routes, &[_]c_int{ cap, k }, 2, .uint32));
+    const weights = try randomArray(&sc, rnd.random(), &.{ cap, k }, .float32);
+    for ([_]usize{ 16, 17, 32, 33, 128, few_rows.most, few_rows.most + 1 }) |n| {
+        const h = try sc.slice(x, 0, 0, n);
+        const ids = try sc.slice(idx, 0, 0, n);
+        const wts = try sc.slice(weights, 0, 0, n);
+        const step = try dsv41.moeFused(&sc, m, ly, h, ids, wts) orelse return error.StepExpertsDeclined;
+        const prompt = try dsv41.moePartial(&sc, m, ly, h, ids, wts);
+        for ([_]bool{ false, true }) |on| {
+            few_rows.set(on);
+            const got = try dsv41.promptExperts(&sc, m, ly, h, ids, wts);
+            try dsv41.evalAll(&.{ step, prompt, got });
+            try expectRows("prompt end", got, n, 0, if (on and n > 16 and n <= few_rows.most) step else prompt);
+        }
+        const diff = try @import("deepseek_v41/decode/moe_nax.zig").compare(&sc, step, prompt, n, @intCast(m.cfg.hidden_size));
+        try testing.expect(diff.control > 0.5);
+        try testing.expect(diff.worst < 0.01);
+    }
+}
+
+/// `checkPromptEnd`, then a whole prompt of 40 rows with the setting off and on: every layer's experts take the launches it names.
+pub fn promptEnd(comptime P: type, comptime pack: anytype) !void {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    var rig: Rig(P) = undefined;
+    try rig.open(pack, 0, false);
+    defer rig.close();
+    try checkPromptEnd(rig.m.mdl);
+    defer few_rows.set(false);
+    const wide = std.mem.indexOfScalar(usize, &lens, 40).?;
+    var out: [2][]const f32 = undefined;
+    for (&out, [_]bool{ false, true }) |*o, on| {
+        few_rows.set(on);
+        o.* = try rig.prompt(1, wide);
+        rig.release(1);
+        try testing.expectEqual(if (on) rig.m.mdl.n_layers else 0, few_rows.ran);
+    }
+    // No limit on how far the logits move: rounding of this size in the prompt's own launches moves this small model's further.
+    try testing.expect(!std.mem.eql(f32, out[0], out[1]));
+    for (out[1]) |x| try testing.expect(std.math.isFinite(x));
 }
 
 fn checkQmvTwin(m: *const dsv41.Dsv41Model) !void {

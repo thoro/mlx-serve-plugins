@@ -494,6 +494,23 @@ starts early, and with several users neither part acts. Each request ends with a
 `DSV41TP_INDEX` is `1` unless set; `0` gives 8 users and more the index work user by user again, in the same words. Both Macs need the same value, and any
 other refuses the load. A layer stays user by user in a step where a user's keys are so many that blocks of them are picked first.
 
+`DSV41TP_PROMPT_END_KERNELS` is `1` unless set; `0` turns off what a prompt's pieces of 17 to 192 rows do: their experts run on the launches of many users'
+steps, which read each expert once for all its rows. These pieces are a longer prompt's last 128 rows in layers 20 to 39 and a short prompt in all layers.
+The sums run in another order and round less often, so words can change. Both Macs need the same value, and any other refuses the load.
+
+Two M5 Ultra with 80 GPU cores each, 29 December, 119 prompts, each read with it and without, in one load of a trial build, not in this version. The whole
+request for one token, middle value, and what it saves with the 95 % range:
+
+| New tokens | Without | With | Saved |
+|---|---|---|---|
+| 100 | 146.4 ms | 122.4 ms | 23.8 (22.7 to 25.4) |
+| 141 | 170.4 ms | 144.2 ms | 25.5 (24.7 to 28.0) |
+| 500 | 218.6 ms | 207.0 ms | 11.6 (11.1 to 12.2) |
+| 2,000 | 407.2 ms | 395.0 ms | 11.9 (10.6 to 12.5) |
+| 6,000 | 844.1 ms | 833.9 ms | 14.4 (5.6 to 18.1) |
+
+The first token was the same in 97 of 102 prompts. In the other five the first choice led the second by 0 to 0.625 in the logarithm of its probability.
+
 ## Changes from 0.5.1 to 0.6.0
 
 Against 0.5.1 without any setting, each of these can change the tokens of a reply:
@@ -503,7 +520,7 @@ Against 0.5.1 without any setting, each of these can change the tokens of a repl
 - What `DSV41TP_SPEED=all` turned on is always on, so rounds of many requests round as they did under it.
 
 `DSV41TP_EXPERT_VOTE`, `DSV41TP_START`, `DSV41TP_SAMPLED`, `DSV41TP_ROWS`, `DSV41TP_GAP`,
-`DSV41TP_TOGETHER` and `DSV41TP_INDEX` are the only variables left. The others have no effect.
+`DSV41TP_TOGETHER`, `DSV41TP_INDEX`, `DSV41TP_ROWS_ONCE` and `DSV41TP_PROMPT_END_KERNELS` are the only variables left. The others have no effect.
 
 ## How it is split
 
