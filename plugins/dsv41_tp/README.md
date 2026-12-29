@@ -212,6 +212,9 @@ For the server commit in [`MLX_SERVE_REF`](MLX_SERVE_REF). Use it only with that
     rows they also read their next weights ahead, which is not in these numbers. `DSV41TP_PROMPT_SEG=0` turns both off.
 - **Prompts of 2,500 to 6,400 new tokens run in the form that was fastest at their size**: 24 ms less of 509 with 3,000 new tokens, 64 of 657 with 4,200, 76 of
   724 with 5,000, 112 of 877 with 6,200, in one load of a trial build with the changes above. `DSV41TP_PROMPT_FORMS=0` turns it off.
+- **Two users and more who write at a temperature: 7.0 % more tokens a second** (3.5 to 10.7), measured with 28 in a trial build. Their drafts are drawn
+  from the drafter's own probabilities in place of its best word. Replies follow the model's own probabilities as before, but the same seed can give
+  other words. `DSV41TP_DRAWN=0` brings the old drafts back.
 
 All settings must be the same on both Macs. The numbers are under [A setting](#a-setting).
 
@@ -565,6 +568,22 @@ Two M5 Ultra with 80 GPU cores each, 29 December, 28 users, temperature 1.0, dra
 
 A load starts without a price and keeps the widths of 0.6.16 until it has one: after 18, 110 and 124 such rounds in three loads.
 
+`DSV41TP_DRAWN` defaults to `1`. Set it to `0` on both Macs to restore greedy proposals. A mismatch or any other value refuses the load.
+In groups of two or more, the stages sample drafts for requests with positive temperature, no filter and the group's suppress mask.
+Copies, greedy and filtered requests, other masks and single requests keep their previous rule. The server still settles split verifies.
+
+The greedy chain sets the widths. A second chain uses its own previous token and samples at the request's temperature.
+Each Mac keeps scores within ln(50) of its own best and removes stop ids. The two halves together define the proposal distribution `q`.
+The model's masked distribution `p` gives forbidden words zero chance of acceptance. A proposal stays with probability `min(1, p/q)`.
+On the first refusal, one extra gather across the group draws replacements from the positive part of `p - q`. If every proposal stays,
+the bonus comes from `p`. The output follows `p`, though the same seed can produce different tokens after a switch.
+During verification of sampled proposals the whole group skips `DSV41TP_EXPERT_VOTE`, so later drafts cannot change earlier probabilities.
+
+On two M5 Ultra Macs with 28 writers, temperature 1 and thinking on, the trial gained **7.0% tokens per second**
+(95% range +3.5% to +10.7%, 201 blocks of ten rounds in one load, 29 December). New code gained 8.7% and prose 3.4%
+(−0.2% to +7.7% for prose). With `MLX_SERVE_DIAG=round-gaps`, compare total tokens per total time and check
+`drawn_offered`, `drawn_kept`, `drawn_refused`, `drawn_missed` and `old_why` for fallback counts.
+
 `DSV41TP_PROMPT_END_KERNELS` is `1` unless set; `0` turns off what a prompt's pieces of 17 to 192 rows do: their experts run on the launches of many users'
 steps, which read each expert once for all its rows. These pieces are a longer prompt's last 128 rows in layers 20 to 39 and a short prompt in all layers.
 The sums run in another order and round less often, so words can change. Both Macs need the same value, and any other refuses the load.
@@ -664,7 +683,7 @@ Against 0.5.1 without any setting, each of these can change the tokens of a repl
 - What `DSV41TP_SPEED=all` turned on is always on, so rounds of many requests round as they did under it.
 
 `DSV41TP_EXPERT_VOTE`, `DSV41TP_START`, `DSV41TP_SAMPLED`, `DSV41TP_ROWS`, `DSV41TP_GAP`,
-`DSV41TP_TOGETHER`, `DSV41TP_INDEX`, `DSV41TP_INDEX_LONG`, `DSV41TP_TABLES`, `DSV41TP_ROWS_ONCE`, `DSV41TP_ROW_STEPS`,
+`DSV41TP_TOGETHER`, `DSV41TP_INDEX`, `DSV41TP_INDEX_LONG`, `DSV41TP_TABLES`, `DSV41TP_ROWS_ONCE`, `DSV41TP_ROW_STEPS`, `DSV41TP_DRAWN`,
 `DSV41TP_PROMPT_END_KERNELS`, `DSV41TP_HELD_ROWS`, `DSV41TP_PROMPT_SEG`, `DSV41TP_PROMPT_FORMS` and `DSV41TP_WHOLE_TAIL` are the only variables left. The
 others have no effect.
 
@@ -690,7 +709,8 @@ zig build fixture -- <new folder>    # a tiny marked pack, to try a real pair wi
 ```
 
 `gpu-test` also runs on a machine without a GPU, on MLX's CPU backend. The tests of the Metal kernels and of a whole
-pair need an M5 or later and skip elsewhere.
+pair need an M5 or later and skip elsewhere. Add `-Dtest-filter='dsv41_tp drawn'` to run the two-rank sampling tests,
+including the masked server entry and the distribution of the first token and the second given the first.
 
 ## Layout
 
@@ -700,7 +720,7 @@ pair need an M5 or later and skip elsewhere.
 | `src/deepseek_v41/deepseek_v41.zig` | The model |
 | `src/deepseek_v41/batch.zig`, `src/deepseek_v41/decode/` | Steps and rounds over several requests, and their kernels |
 | `src/deepseek_v41/prompt/` | How a prompt is cut into chunks, and the kernels of a chunk |
-| `src/deepseek_v41/dspark.zig`, `round.zig`, `sampled.zig` | The drafter, what a round verifies and keeps, sampled draws |
+| `src/deepseek_v41/dspark.zig`, `round.zig`, `sampled.zig`, `drawn.zig` | The drafter, what a round verifies and keeps, sampled draws |
 | `src/deepseek_v41/engram.zig`, `engram_parts.zig`, `src/engram_table.zig` | The Engram tables, the exchange of their rows, and the projection in halves |
 | `src/deepseek_v41/start.zig`, `late_rows.zig` | What starts before the host has read a token, and the table rows of a token still being picked |
 | `src/deepseek_v41/prefix.zig`, `media.zig`, `ablation.zig`, `expert_vote.zig` | Prompt cache, images, ablation, the setting |
