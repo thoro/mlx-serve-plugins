@@ -43,7 +43,7 @@ const fixture = @import("src/deepseek_v4/fixture.zig");
 pub const config = @import("config.zig");
 
 /// Shown at install and in Settings.
-pub const version = "0.6.18";
+pub const version = "0.6.19";
 
 pub const plugin = kit.sdk.Plugin{
     .name = "dsv41_tp",
