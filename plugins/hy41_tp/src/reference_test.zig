@@ -42,8 +42,8 @@ const users = 38;
 /// The host's caches, but a forward may look at what they hold only before its first append, and at a growing cache only where no window keeps
 /// the same rows: MLX would copy the cache whole.
 pub const Host = struct {
-    /// The driver's own, from its latest forward.
-    pub var real: ?*const abi.CacheOps = null;
+    /// The driver's own.
+    pub var real: ?*const abi.CacheOps = &kit.testing.cache_ops.For(kit.testing.cache_ops.Entry).ops;
     var guarded: abi.CacheOps = undefined;
     var cfg: *const config.Config = undefined;
     var appended: bool = false;
