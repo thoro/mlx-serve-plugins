@@ -2549,20 +2549,24 @@ const Chat = struct {
     kept: [4]abi.Handle = @splat(null),
     const h = table.cache.aux.?;
 
-    /// Runs `text` but its last token on `slot`, from `kept[from]`, and keeps the state at `to`.
-    fn turn(c: *Chat, slot: u32, from: ?usize, text: []const u32, to: usize) !*dsv41.State {
+    /// Runs `text` but its last token on `slot`, from `kept[from]`, and keeps the state at `to`. Without `to` the server
+    /// asks for none, as for a question beside the chat.
+    fn turn(c: *Chat, slot: u32, from: ?usize, text: []const u32, to: ?usize) !*dsv41.State {
         var info: abi.AuxSnapshotInfo = .{ .n = 0 };
         if (from) |k| {
             try testing.expect(h.describe(c.m, c.kept[k], &info).isOk() and h.restore_at(c.m, slot, c.kept[k], info.n).isOk());
         }
-        try testing.expect(h.begin_prompt(c.m, slot, .of(text), .{}, info.n, true).isOk());
+        try testing.expect(h.begin_prompt(c.m, slot, .of(text), .{}, info.n, to != null).isOk());
         const st = c.m.at(slot, @intCast(info.n)).?;
         for (text[st.n .. text.len - 1], 0..) |id, i| {
             try prefixTestStep(c.m, st, id);
             if (i % 40 == 39) _ = try draft_test.digest(c.m.mdl, st);
         }
         try st.prefix.finish(c.m, c.m.s, st);
-        try testing.expect(h.snapshot(c.m, slot, &c.kept[to]).isOk());
+        var kept: abi.Handle = null;
+        try testing.expect(h.snapshot(c.m, slot, &kept).isOk());
+        try testing.expectEqual(to != null, kept != null);
+        if (to) |k| c.kept[k] = kept;
         _ = try draft_test.digest(c.m.mdl, st);
         return st;
     }
@@ -2631,15 +2635,13 @@ test "dsv41_tp prefix: a chat's states hold its rows once, a question beside it 
     // Beside the prompt, a request of 60 tokens more: it reads from the same start, and nothing of it stays.
     var other = text;
     for (other[1600..]) |*id| id.* = 7;
-    const beside = try chat.turn(3, 0, other[0..1661], 3);
-    try testing.expect(chat.kept[3] == null);
+    const beside = try chat.turn(3, 0, other[0..1661], null);
     try chat.expectRows(2000 + 1660);
     try testing.expect(try draft_test.digest(&mdl, beside) != answer);
     releaseSlot(&m, 3);
     try chat.expectRows(2000);
-    // One that goes on for longer is another chat.
+    // Another chat from the same start is kept.
     const fork = try chat.turn(3, 0, other[0..1801], 3);
-    try testing.expect(chat.kept[3] != null);
     try chat.expectRows(2000 + 1800);
     const forked = try draft_test.digest(&mdl, fork);
     releaseSlot(&m, 3);
@@ -2662,6 +2664,84 @@ test "dsv41_tp prefix: a chat's states hold its rows once, a question beside it 
     chat.kept[0] = null;
     try testing.expectEqual(0, chat.billed());
     try testing.expectEqual(chat.base, Chat.active());
+}
+
+test "rows-once review: a question asked while its chat rests leaves no more behind than one asked during a turn, its answer saved or not" {
+    var p: abi.Parsed = .{};
+    try parsedFixture(&p);
+    defer config.freeParsed(&p);
+    var mdl: dsv41.Dsv41Model = undefined;
+    var m = bareModel(&mdl, config.of(&p));
+    defer _ = mlx.mlx_stream_free(m.s);
+    var stages: [2]dsv41.Layer = undefined;
+    mdl.dspark = .{ .stages = &stages, .targets = &.{}, .block = 3, .heads = undefined };
+    defer m.slots.deinit(gpa);
+    var cache: usize = 0;
+    _ = mlx.mlx_set_cache_limit(&cache, 0);
+    defer _ = mlx.mlx_set_cache_limit(&cache, cache);
+    _ = mlx.mlx_clear_cache();
+    var text: [2001]u32 = undefined;
+    for (&text, 0..) |*v, i| v.* = @intCast((i * 13 + 5) % 97);
+    var other = text;
+    for (other[1600..]) |*id| id.* = 7;
+    var held: [3]usize = undefined;
+    for (&held, [_]bool{ false, true, true }, [_]bool{ true, true, false }) |*to, rests, answered| {
+        var chat: Chat = .{ .m = &m, .base = Chat.active() };
+        defer for (chat.kept) |k| Chat.h.free(&m, k);
+        _ = try chat.turn(1, null, text[0..1601], 0);
+        if (answered) _ = try chat.turn(1, 0, text[0..1801], 1);
+        releaseSlot(&m, 1);
+        const from: usize = @intFromBool(answered);
+        // The chat's next turn runs while the question is asked, or comes behind it: the agent waited for its tool.
+        if (!rests) _ = try chat.turn(2, from, &text, 2);
+        _ = try chat.turn(3, 0, other[0..1661], null);
+        releaseSlot(&m, 3);
+        if (rests) _ = try chat.turn(2, from, &text, 2);
+        releaseSlot(&m, 2);
+        for (0..20) |_| {
+            _ = mlx.mlx_synchronize(m.s);
+            kit.util.crt.sleepMs(1);
+        }
+        to.* = Chat.active() - chat.base;
+        std.debug.print("rests {}, answer saved {}: {d} bytes held, {d} billed\n", .{ rests, answered, to.*, chat.billed() });
+    }
+    try testing.expect(held[1] <= held[0] + held[0] / 10);
+    try testing.expect(held[2] <= held[0] + held[0] / 10);
+}
+
+test "rows-once review: a chat's short turn is kept, also behind a question asked while the chat rested" {
+    var p: abi.Parsed = .{};
+    try parsedFixture(&p);
+    defer config.freeParsed(&p);
+    var mdl: dsv41.Dsv41Model = undefined;
+    var m = bareModel(&mdl, config.of(&p));
+    defer _ = mlx.mlx_stream_free(m.s);
+    var stages: [2]dsv41.Layer = undefined;
+    mdl.dspark = .{ .stages = &stages, .targets = &.{}, .block = 3, .heads = undefined };
+    defer m.slots.deinit(gpa);
+    var cache: usize = 0;
+    _ = mlx.mlx_set_cache_limit(&cache, 0);
+    defer _ = mlx.mlx_set_cache_limit(&cache, cache);
+    _ = mlx.mlx_clear_cache();
+    var chat: Chat = .{ .m = &m, .base = Chat.active() };
+    for (0..m.cfg.num_hidden_layers) |li| {
+        if (mdl.isKvSource(li)) chat.row += 2 * m.cfg.head_dim / m.cfg.dsv4_compress_ratios[li];
+        if (mdl.isOwner(li)) chat.row += 2 * m.cfg.dsv4_index_head_dim / m.cfg.dsv4_compress_ratios[li];
+    }
+    defer for (chat.kept) |k| Chat.h.free(&m, k);
+    var text: [2001]u32 = undefined;
+    for (&text, 0..) |*v, i| v.* = @intCast((i * 13 + 5) % 97);
+    var other = text;
+    for (other[1600..]) |*id| id.* = 7;
+    _ = try chat.turn(1, null, text[0..1601], 0);
+    releaseSlot(&m, 1);
+    _ = try chat.turn(3, 0, other[0..1661], null);
+    releaseSlot(&m, 3);
+    // A tool's short answer: the chat's own next prompt.
+    _ = try chat.turn(2, 0, text[0..1661], 2);
+    releaseSlot(&m, 2);
+    try testing.expect(chat.kept[2] != null);
+    try chat.expectRows(1660);
 }
 
 test "dsv41_tp prefix: what a chat keeps is not restored once a step broke off in its rows" {

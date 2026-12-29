@@ -120,13 +120,6 @@ const Snapshot = struct {
     }
 };
 
-/// What is asked beside a chat (Claude Code's progress lines) runs in a copy of the chat's rows. A state of it would keep the
-/// copy for the few tokens it adds, which are soon read again.
-fn beside(st: *const dsv41.State) bool {
-    const from = st.branchedAt() orelse return false;
-    return st.n - from <= @min(256, st.n / 16);
-}
-
 pub const Capture = struct {
     /// Kept only until begin_prompt checks the restored tokens against the new prompt.
     restored: []u32 = &.{},
@@ -149,7 +142,7 @@ pub const Capture = struct {
     }
 
     pub fn finish(c: *Capture, owner: *anyopaque, s: mlx.mlx_stream, st: *const dsv41.State) !void {
-        if (c.armed and !beside(st)) c.ready = try Snapshot.create(owner, s, st, c.prompt[0..c.at], true);
+        if (c.armed) c.ready = try Snapshot.create(owner, s, st, c.prompt[0..c.at], true);
         gpa.free(c.prompt);
         c.prompt = &.{};
         c.armed = false;

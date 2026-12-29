@@ -2565,12 +2565,6 @@ pub const State = struct {
         self.hist.deinit(self.gpa);
     }
 
-    /// Where these rows were copied from a chat's that somebody still holds (`Rows.copiedAt`), in tokens.
-    pub fn branchedAt(self: *const State) ?usize {
-        for (self.layers) |*l| if (l.comp) |r| return self.n * (r.copiedAt() orelse return null) / r.used;
-        return null;
-    }
-
     /// Whether what the state's rows were when it was taken is still in them.
     pub fn whole(self: *const State) bool {
         for (self.layers) |*l| for ([_]?Rows{ l.comp, l.idx_k }) |x| if (x) |r| if (!r.whole()) return false;
