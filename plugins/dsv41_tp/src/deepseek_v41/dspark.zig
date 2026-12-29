@@ -8,6 +8,7 @@
 //! copied_from: mlx-serve src/plugins/deepseek_v41/deepseek_v41.zig at 60ae12c3 (`draftBatchedUnder`, adapted).
 
 const std = @import("std");
+const drawn = @import("drawn.zig");
 const kit = @import("mlx_serve");
 const mlx = kit.mlx;
 const log = kit.log;
@@ -239,15 +240,19 @@ fn commitParts(sc: *Scope, m: *Model, parts: []const Part) !void {
 /// Draft the slots that need the stages together. A copied block or a one-token verify never enters
 /// this batch. The stages share projections and sums, the Markov chains share one gather per position.
 pub fn draft(m: *Model, gpa: std.mem.Allocator, states: []const *State, first: []const u32, blocks: []const ?*round.Block, B: usize) !void {
+    return draftWith(m, gpa, states, first, blocks, B, null);
+}
+
+pub fn draftWith(m: *Model, gpa: std.mem.Allocator, states: []const *State, first: []const u32, blocks: []const ?*round.Block, B: usize, plan: ?*const drawn.Plan) !void {
     if (states.len == 0) return;
-    const picked = try propose(m, gpa, states, first, B, null);
+    const picked = try propose(m, gpa, states, first, B, null, plan);
     defer _ = mlx.mlx_array_free(picked);
     try read(picked, blocks, B);
 }
 
 /// `draft` submitted and not waited for: `read` takes the words. The caller frees them.
-pub fn submit(m: *Model, gpa: std.mem.Allocator, states: []const *State, first: []const u32, B: usize) !A {
-    const picked = try propose(m, gpa, states, first, B, null);
+pub fn submit(m: *Model, gpa: std.mem.Allocator, states: []const *State, first: []const u32, B: usize, plan: ?*const drawn.Plan) !A {
+    const picked = try propose(m, gpa, states, first, B, null, plan);
     errdefer _ = mlx.mlx_array_free(picked);
     try dsv41.asyncEvalAll(&.{picked});
     return picked;
@@ -301,14 +306,14 @@ pub fn submitFree(m: *Model, gpa: std.mem.Allocator, st: *State, free: Free, B: 
         try st.evalDrafter();
         dsv41.hold(&v.main, none);
     }
-    const picked = try propose(m, gpa, &.{st}, &.{0}, B, free);
+    const picked = try propose(m, gpa, &.{st}, &.{0}, B, free, null);
     errdefer _ = mlx.mlx_array_free(picked);
     try dsv41.asyncEvalAll(&.{picked});
     return picked;
 }
 
 /// `first` and the states' ends are read off the host's, or for a lone request off `free`.
-fn propose(m: *Model, gpa: std.mem.Allocator, states: []const *State, first: []const u32, B: usize, free: ?Free) !A {
+fn propose(m: *Model, gpa: std.mem.Allocator, states: []const *State, first: []const u32, B: usize, free: ?Free, plan: ?*const drawn.Plan) !A {
     const d = &m.dspark.?;
     const c = &m.cfg;
     std.debug.assert(B > 0 and B <= d.block);
@@ -329,7 +334,7 @@ fn propose(m: *Model, gpa: std.mem.Allocator, states: []const *State, first: []c
         x = try stage(&sc, m, ly, states, si, x, &pre, if (free) |f| f.pos else null);
         try dsv41.asyncEvalAll(&.{ x, pre });
     }
-    return sc.out(try pickIds(&sc, m, try dsv41.hcCollapse(&sc, x, pre), if (free) |f| f.id else try sc.ints(@ptrCast(first), &.{ci(N)})));
+    return sc.out(try pickIds(&sc, m, try dsv41.hcCollapse(&sc, x, pre), if (free) |f| f.id else try sc.ints(@ptrCast(first), &.{ci(N)}), plan));
 }
 
 /// Waits for a group's words. `blocks` has an entry for each of its slots, null where the block is no longer wanted.
@@ -508,14 +513,15 @@ fn position(sc: *Scope, x: A, k: usize) !A {
 
 /// [N, 2 * B] alternating ids and confidence logits. For each slot, the first rank with the largest
 /// logit supplies the id. Rank zero always supplies the confidence used to price the verify rows.
-fn pickIds(sc: *Scope, m: *Model, h: A, first: A) !A {
+/// With a sampling plan, flatten these pairs and append the proposal probabilities and ids for the same host read.
+fn pickIds(sc: *Scope, m: *Model, h: A, first: A, plan: ?*const drawn.Plan) !A {
     const gather = dsv41.clusterHooks().tp_gather orelse return error.DsvTpNotJoined;
-    return pickWith(sc, m, h, first, gather, if (m.batch.markov) |*k| k else null);
+    return pickWith(sc, m, h, first, gather, if (m.batch.markov) |*k| k else null, plan);
 }
 
 const Markov = @import("markov.zig").Kernels;
 
-fn pickWith(sc: *Scope, m: *const Model, h: A, first: A, gather: *const fn (A) anyerror!A, kernels: ?*const Markov) !A {
+fn pickWith(sc: *Scope, m: *const Model, h: A, first: A, gather: *const fn (A) anyerror!A, kernels: ?*const Markov, plan: ?*const drawn.Plan) !A {
     const hd = &m.dspark.?.heads;
     const part = &m.head_part;
     const N = dim(first, 0);
@@ -524,22 +530,31 @@ fn pickWith(sc: *Scope, m: *const Model, h: A, first: A, gather: *const fn (A) a
     const normed = try sc.rms(h, hd.norm, m.cfg.rms_norm_eps);
     const wide = if (m.batch.int8_head) |k| (if (part.int8) |*w| try k.scores(sc, w, normed) else null) else null;
     const scores2d = try sc.astype(wide orelse try part.lin.apply(sc, normed), .float32);
-    if (N == 1 and B == 5) {
+    // A group can consume one ahead lane or compact to just one late lane.
+    if (plan == null and N == 1 and B == 5) {
         if (kernels) |mk| return mk.chain(sc, m, scores2d, h, first, gather);
     }
     const logits = try sc.reshape(scores2d, &shape);
     const hidden = try sc.reshape(try sc.astype(h, .float32), &shape);
+    var chain: ?drawn.Chain = if (plan) |p| try .init(sc, p, part) else null;
     var cur = first;
     var out: [round.max_drafts]A = undefined;
     for (out[0..B], 0..) |*o, k| {
-        const e = try sc.take(hd.embed, cur, 0);
-        const bias = try sc.astype(try sc.matmul(e, try sc.t2(hd.head)), .float32);
-        const row = try sc.add(try position(sc, logits, k), bias);
+        // The first bias serves both chains. Later positions use the previous
+        // greedy ids followed by the sampled ids. Only greedy ids set confidence.
+        const two = chain != null and k != 0;
+        const inputs = if (two) try sc.concat(&.{ cur, chain.?.prev }, 0) else cur;
+        const embeddings = try sc.take(hd.embed, inputs, 0);
+        const bias = try sc.astype(try sc.matmul(embeddings, try sc.t2(hd.head)), .float32);
+        const e = if (two) try sc.slice(embeddings, 0, 0, N) else embeddings;
+        const base = try position(sc, logits, k);
+        const row = try sc.add(base, if (two) try sc.slice(bias, 0, 0, N) else bias);
         const id = try sc.add(try sc.astype(try argmax(sc, row), .float32), try sc.f(@floatFromInt(part.lo)));
         const conf = try sc.matmul(try sc.concat(&.{ try position(sc, hidden, k), try sc.astype(e, .float32) }, -1), try sc.t2(hd.conf));
         const mine = try sc.concat(&.{ try sc.max(row, -1, true), try sc.expand(id, 1), conf }, -1);
         // [rank, slot, (score, id, confidence)] -> [slot, rank, 3].
-        const all = try sc.transpose(try sc.reshape(try sc.keep(try gather(mine)), &.{ ci(part.size), ci(N), 3 }), &.{ 1, 0, 2 });
+        const gathered = if (chain) |*c| try c.exchange(sc, k, mine, row, base, bias, gather) else try sc.keep(try gather(mine));
+        const all = try sc.transpose(try sc.reshape(gathered, &.{ ci(part.size), ci(N), 3 }), &.{ 1, 0, 2 });
         const scores = try sc.reshape(try sc.slice(all, 2, 0, 1), &.{ ci(N), ci(part.size) });
         const ids = try sc.reshape(try sc.slice(all, 2, 1, 2), &.{ ci(N), ci(part.size) });
         const picked = try sc.takeAlong(ids, try sc.expand(try argmax(sc, scores), 1), 1);
@@ -547,7 +562,8 @@ fn pickWith(sc: *Scope, m: *const Model, h: A, first: A, gather: *const fn (A) a
         o.* = try sc.concat(&.{ picked, sure }, -1);
         cur = try sc.astype(try sc.reshape(picked, &.{ci(N)}), .int32);
     }
-    return sc.concat(out[0..B], -1);
+    const greedy = try sc.concat(out[0..B], -1);
+    return if (chain) |*c| c.finish(sc, greedy, B) else greedy;
 }
 
 /// Compile all five positions during loading. Duplicate this rank's local
@@ -569,8 +585,8 @@ pub fn checkedMarkov(gpa: std.mem.Allocator, m: *const Model) !?Markov {
     const raw = try sc.reshape(try sc.arange(0, 5 * 5120), &.{ 5, 5120 });
     const h = try sc.astype(try sc.op1(mlx.mlx_sin, try sc.astype(raw, .float32)), .bfloat16);
     const first = try sc.ints(&.{41}, &.{1});
-    const ref = try pickWith(&sc, m, h, first, &localGather, null);
-    const got = try pickWith(&sc, m, h, first, &localGather, &k);
+    const ref = try pickWith(&sc, m, h, first, &localGather, null, null);
+    const got = try pickWith(&sc, m, h, first, &localGather, &k, null);
     try dsv41.evalAll(&.{ ref, got });
     const want = mlx.mlx_array_data_uint8(ref) orelse return error.NoData;
     const have = mlx.mlx_array_data_uint8(got) orelse return error.NoData;

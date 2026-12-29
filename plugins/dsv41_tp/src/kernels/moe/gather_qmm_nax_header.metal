@@ -464,7 +464,8 @@ template <
     typename Q,
     typename G,
     bool ALIGN_N,
-    bool ALIGN_K>
+    bool ALIGN_K,
+    bool LOOK>
 METAL_FUNC void gather_seg(
     const device T* x,
     const device uint8_t* w,
@@ -518,11 +519,12 @@ METAL_FUNC void gather_seg(
   const int left = int(desc.w) - row_start - tm;
   const short fetched = rounded <= left ? rounded : sgp_sm;
   dispatch_bool(fetched == kSM, [&](auto kAlignedM) {
+    if (LOOK && K_it > 0 && loads && row_live) loader.fetch(0);
     for (int k = 0; k < K_it; k++) {
       threadgroup_barrier(mem_flags::mem_threadgroup);
       if (loads) {
         if (row_live) {
-          loader.fetch(k);
+          if constexpr (!LOOK) loader.fetch(k);
           loader.store(Ws);
         } else {
           loader.zero(Ws);
@@ -530,6 +532,9 @@ METAL_FUNC void gather_seg(
       }
       threadgroup_barrier(mem_flags::mem_threadgroup);
 
+      // Keep the next packed words and scales private across the four
+      // 32-deep products. The next iteration's first barrier protects Ws.
+      if (LOOK && k + 1 < K_it && loads && row_live) loader.fetch(k + 1);
       STEEL_PRAGMA_NO_UNROLL
       for (int kk1 = 0; kk1 < G::kBK; kk1 += kSK) {
         if (sg_active) {

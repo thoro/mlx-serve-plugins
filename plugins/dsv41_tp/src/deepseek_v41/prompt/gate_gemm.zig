@@ -202,7 +202,14 @@ fn launchWith(s: mlx.mlx_stream, kern: mlx.mlx_fast_metal_kernel, ins: []const A
 /// f16 on the pack) as the launch (lazy, the caller owns them); null where it declines (fewer rows than MLX's
 /// regular kernel takes, other shapes or types: the chain).
 pub fn router(s: mlx.mlx_stream, x: A, w: A) !?A {
+    return routerForRows(s, x, w, null);
+}
+
+/// A row partition changes only M. Run the same f32 accumulation as
+/// the unsliced regular launch even if MLX would split K at local M.
+/// Where the original split K, the caller must gather before routing.
+pub fn routerForRows(s: mlx.mlx_stream, x: A, w: A, rows: ?u32) !?A {
     const mnk = shapeOf(x, w) orelse return null;
-    if (!mlxRegular(mnk[0], mnk[1], mnk[2])) return null;
+    if (!mlxRegular(rows orelse mnk[0], mnk[1], mnk[2])) return null;
     return try launchWith(s, try kernel(.gate), &.{ x, w }, .float32, tile, mnk, null);
 }

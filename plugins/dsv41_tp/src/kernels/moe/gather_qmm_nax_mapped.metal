@@ -17,7 +17,7 @@ if constexpr (SCHED == 1) {
       Ws, simdgroup_index_in_threadgroup, thread_index_in_simdgroup, sigtab, params[2],
       row_wt);
 } else {
-  omlx_gqmm::gather_mapped_seg<T, Q, G, ALIGN_N, ALIGN_K, EPI, F32ACT>(x, rmap,
+  omlx_gqmm::gather_mapped_seg<T, Q, G, ALIGN_N, ALIGN_K, EPI, F32ACT, LOOK>(x, rmap,
       (const device uint8_t*)w, (const device uint8_t*)up_w, q, uq, desc, y_col,
       y, params[0], params[1], Ws, simdgroup_index_in_threadgroup,
       thread_index_in_simdgroup, sigtab, params[2], row_wt);

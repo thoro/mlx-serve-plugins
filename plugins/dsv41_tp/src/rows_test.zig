@@ -160,9 +160,8 @@ pub fn query(comptime P: type, comptime pack: anytype) !void {
     };
 }
 
-/// `l`'s product with the bf16 rows `x` in float64 on the CPU.
-fn exact(sc: *Scope, l: *const dsv41.Lin, x: A) ![]f64 {
-    const w = try l.dense(sc, .float32);
+/// The product of the f32 weight `w` with the bf16 rows `x` in float64 on the CPU.
+fn exact(sc: *Scope, w: A, x: A) ![]f64 {
     const xf = try sc.astype(x, .float32);
     try dsv41.evalAll(&.{ w, xf });
     const n: usize = @intCast(mlx.getShape(w)[0]);
@@ -193,6 +192,35 @@ fn apart(sc: *Scope, want: []const f64, y: A) !f64 {
     return @sqrt(e / all);
 }
 
+/// A prompt's last `n` rows in a pass of their own and inside one of 4,196 (whole_tail.zig), each against float64. By themselves MLX sums their router in three
+/// parts of K, and under 1,024 rows their output product reads the packed weight. The router's sums are f32: in one chain they may be some times further off
+/// than in parts, and stay a hundred times under what a row's own bf16 rounding moves them (4.6e-4 and more, calculated). Rows one place off must show.
+pub fn tails(comptime P: type, comptime pack: anytype) !void {
+    var b: lone.Bench(P) = undefined;
+    try b.open(pack);
+    defer b.close();
+    const pass = 4196;
+    const looked = 32;
+    for ([_]usize{ 512, 1000, 1428, 1706 }) |n| for ([_]bool{ true, false }) |gate| {
+        const what = if (gate) "router" else "wo_b";
+        errdefer std.debug.print("rows: {s} of a prompt's last {d} rows\n", .{ what, n });
+        var sc = b.scope();
+        defer sc.deinit();
+        const f = try lone.front(&b, &sc, 384);
+        const l = try b.fp8(&sc, &.{d}, 4096);
+        const x = try b.bf(&sc, &.{ pass, if (gate) d else 4096 });
+        var y: [2]A = undefined;
+        for (&y, [_]A{ try sc.slice(x, 0, pass - n, pass), x }) |*o, in| o.* = if (gate) try dsv41.gateLogits(&sc, &b.m, &f.ly, in) else try l.apply(&sc, in);
+        const truth = try exact(&sc, if (gate) try sc.astype(f.ly.gate_w, .float32) else try l.dense(&sc, .float32), try sc.slice(x, 0, pass - looked, pass));
+        defer gpa.free(truth);
+        const own = try apart(&sc, truth, try sc.slice(y[0], 0, n - looked, n));
+        const inner = try apart(&sc, truth, try sc.slice(y[1], 0, pass - looked, pass));
+        std.debug.print("rows: {s} of a prompt's last {d} rows, error against float64 {e:.3} in a pass of their own, {e:.3} inside a longer one\n", .{ what, n, own, inner });
+        try testing.expect(inner <= if (gate) @max(own, 4.6e-6) else 1.1 * own);
+        try testing.expect(try apart(&sc, truth, try sc.slice(y[1], 0, pass - looked - 1, pass - 1)) > 0.1);
+    };
+}
+
 /// wo_b of 2 to 6 rows on vectors: the words of the kit's one-row kernel, a row at a time, and no further from float64 than what serves those rows
 /// today. Two halves of an input block traded, and a row in place of another, must show.
 pub fn output(comptime P: type, comptime pack: anytype) !void {
@@ -219,7 +247,7 @@ pub fn output(comptime P: type, comptime pack: anytype) !void {
         const got = try k.apply(&sc, b.m.dec.wo_b_rows, &l, x) orelse return error.Declined;
         try lone.expectSame(&want, &.{got});
         for (wrong) |w| try lone.expectOther(&want, &.{(try k.apply(&sc, w, &l, x)).?});
-        const truth = try exact(&sc, &l, x);
+        const truth = try exact(&sc, try l.dense(&sc, .float32), x);
         defer gpa.free(truth);
         const ours = try apart(&sc, truth, got);
         const today = try apart(&sc, truth, if (n < 4) try batch.rowWords(&sc, &b.m, &l, x) else try l.apply(&sc, x));
