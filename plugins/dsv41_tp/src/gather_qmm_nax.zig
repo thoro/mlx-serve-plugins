@@ -16,7 +16,8 @@ fn headerFor(comptime tail: [:0]const u8) [*:0]const u8 {
     return NAX_HEADER ++ tail;
 }
 
-pub const Plan = struct { sched: enum { seg, db }, bm: c_int, bk: c_int, gx: c_int, pad: c_int };
+/// `look`: seg reads the packed weights of the next depth step before the matrix calls of this one.
+pub const Plan = struct { sched: enum { seg, db }, bm: c_int, bk: c_int, gx: c_int, pad: c_int, look: bool = false };
 pub const memfed_plan = Plan{ .sched = .seg, .bm = 128, .bk = 128, .gx = 32, .pad = 0 };
 /// The paired epilogue's arithmetic on the two rounded products: `chain` rounds at each of MLX's bf16 SwiGLU ops and
 /// at the weight; `f32` runs the clamp, SwiGLU and weight in f32 and rounds once.
@@ -57,26 +58,29 @@ pub fn plan(rows: c_int, experts: c_int, k: c_int, n: c_int, paired: bool) Plan 
 /// prompt is cut and which calls count as alike still follows `plan`.
 pub fn promptPlan(rows: c_int, experts: c_int, k: c_int, n: c_int, paired: bool, mxfp4: bool) Plan {
     const base = plan(rows, experts, k, n, paired);
-    if (!one_buffer.on() or !mxfp4 or experts != 384 or rows < one_buffer.least * experts or rows >= one_buffer.end * experts) return base;
+    if (!one_buffer.on() or !mxfp4 or experts != 384 or @rem(rows, 6) != 0) return base;
     if (if (paired) k != 5120 or n != 1152 else k != 1152 or n != 5120) return base;
-    return .{ .sched = .seg, .bm = if (rows < 48 * experts) 64 else 128, .bk = 128, .gx = base.gx, .pad = 0 };
+    // All six experts of a token are in one call.
+    const tile = one_buffer.of(@divExact(rows, 6)) orelse return base;
+    return .{ .sched = .seg, .bm = tile.bm, .bk = 128, .gx = base.gx, .pad = 0, .look = tile.look };
 }
 
-test "dsv41_tp one buffer: only the pack's experts at 1,024 to 6,143 rows take it, and only while it is on" {
+test "dsv41_tp one buffer: only the pack's experts at 1,280 to 6,143 rows take it, and only while it is on" {
     const t = std.testing;
     defer one_buffer.set(false);
     for ([_]bool{ false, true }) |on| {
         one_buffer.set(on);
-        for ([_]c_int{ 192, 1023, 1024, 2048, 3071, 3072, 4096, 6143, 6144, 8192, 16384 }) |tokens| for ([_]bool{ false, true }) |paired| {
+        for ([_]c_int{ 192, 1024, 1279, 1280, 1536, 1792, 2048, 2049, 2303, 2304, 3071, 3072, 4096, 6143, 6144, 16384 }) |tokens| for ([_]bool{ false, true }) |paired| {
             const rows = 6 * tokens;
             const k: c_int = if (paired) 5120 else 1152;
             const n: c_int = if (paired) 1152 else 5120;
             const base = plan(rows, 384, k, n, paired);
             const p = promptPlan(rows, 384, k, n, paired, true);
-            if (on and tokens >= 1024 and tokens < 6144) {
+            if (on and tokens >= 1280 and tokens < 6144) {
                 try t.expect(base.sched == .db);
-                try t.expectEqual(Plan{ .sched = .seg, .bm = if (tokens < 3072) 64 else 128, .bk = 128, .gx = base.gx, .pad = 0 }, p);
+                try t.expectEqual(Plan{ .sched = .seg, .bm = if (tokens < 3072) 64 else 128, .bk = 128, .gx = if (tokens < 2304) 0 else 32, .pad = 0, .look = tokens <= 2048 }, p);
             } else try t.expectEqual(base, p);
+            try t.expectEqual(plan(rows + 1, 384, k, n, paired), promptPlan(rows + 1, 384, k, n, paired, true));
             try t.expectEqual(base, promptPlan(rows, 384, k, n, paired, false));
             try t.expectEqual(plan(rows, 384, k, n + 64, paired), promptPlan(rows, 384, k, n + 64, paired, true));
             try t.expectEqual(plan(rows, 192, k, n, paired), promptPlan(rows, 192, k, n, paired, true));
@@ -89,10 +93,11 @@ test "dsv41_tp one buffer: each of its plans gives MLX's own words on this chip,
     defer one_buffer.set(false);
     one_buffer.set(true);
     const s = mlx.gpuStream();
-    for ([_]c_int{ 1024, 2048, 2600, 3072, 4096, 6143 }) |tokens| for ([_]bool{ false, true }) |paired| {
+    for ([_]c_int{ 1280, 2048, 2049, 2600, 3072, 6143 }) |tokens| for ([_]bool{ false, true }) |paired| {
         const k: c_int = if (paired) 5120 else 1152;
         const p = promptPlan(6 * tokens, 384, k, if (paired) 1152 else 5120, paired, true);
         try std.testing.expectEqual(.seg, p.sched);
+        try std.testing.expectEqual(tokens <= 2048, p.look);
         var key: CanaryKey = .{ .plan = p, .bits = 4, .group = 32, .align_n = true, .align_k = @rem(k, p.bk) == 0, .mx = true };
         errdefer std.debug.print("one buffer: {d} rows, paired {}, {any}\n", .{ tokens, paired, p });
         try std.testing.expect(try canary(key, s));
@@ -240,6 +245,7 @@ fn mmConfig(key: MmKey) !mlx.mlx_fast_metal_kernel_config {
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BK", key.plan.bk));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "GX", key.plan.gx));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "PAD", key.plan.pad));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "LOOK", key.plan.look));
     if (key.mapped) {
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "EPI", if (key.paired) 1 + @as(c_int, @intCast(key.limit)) else 0));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "F32ACT", key.act == .f32));

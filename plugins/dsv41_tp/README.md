@@ -208,8 +208,8 @@ For the server commit in [`MLX_SERVE_REF`](MLX_SERVE_REF). Use it only with that
 - **A kept chat's next prompt gets its first token sooner**, in the same words. Two changes, each measured by itself in a trial build:
   - The rows of the first Engram table are copied out of memory, where they lie anyway, in place of one read each: 19 ms less of 310 with 1,100 new
     tokens, 46 of 569 with 3,000, 132 of 1,084 with 8,000. `DSV41TP_HELD_ROWS=0` turns it off.
-  - Passes of 1,024 to 6,143 rows run their experts on the schedule of the longer ones: 4 ms less with 1,100 new tokens, 15 with 3,000.
-    `DSV41TP_PROMPT_SEG=0` turns it off.
+  - Passes of 1,280 to 6,143 rows run their experts on the schedule of the longer ones: 13 ms less with 2,000 new tokens, 15 with 3,000. Up to 2,048
+    rows they also read their next weights ahead, which is not in these numbers. `DSV41TP_PROMPT_SEG=0` turns both off.
 - **Prompts of 2,500 to 6,400 new tokens run in the form that was fastest at their size**: 24 ms less of 509 with 3,000 new tokens, 64 of 657 with 4,200, 76 of
   724 with 5,000, 112 of 877 with 6,200, in one load of a trial build with the changes above. `DSV41TP_PROMPT_FORMS=0` turns it off.
 
@@ -585,7 +585,21 @@ The first token was the same in 97 of 102 prompts. In the other five the first c
 `DSV41TP_HELD_ROWS` is `1` unless set; `0` reads the rows of the first Engram table one by one again when a prompt starts behind kept rows. It acts only
 while the table lies in memory: 64 rows are sampled before each read, and with more than 3 missing the prompt reads as before.
 
-`DSV41TP_PROMPT_SEG` is `1` unless set; `0` gives a prompt's experts of 1,024 to 6,143 rows a call the schedule of 0.6.17 again.
+`DSV41TP_PROMPT_SEG` is `1` unless set; `0` gives a prompt's experts of 1,280 to 6,143 rows a call the schedule of 0.6.17 again. Calls of up to 2,048 rows
+also read the packed weights of the next 128 inputs before the matrix calls of these. One M5 Ultra with 80 GPU cores, 29 December, one layer's experts
+alone with weights that were not in the cache, against the schedule of 0.6.17, five turns, for picks spread evenly over the experts and for uneven ones:
+
+| Rows a call | The schedule alone | With the weights read ahead |
+|---|---|---|
+| 1,024 | +2.4 / +0.4 % | not timed |
+| 1,280 | -4.1 / -2.5 % | **-8.5 / -4.3 %** |
+| 1,536 | -7.8 / -4.9 % | **-14.2 / -6.3 %** |
+| 2,048 | -11.5 / -8.1 % | **-17.3 / -9.2 %** |
+| 3,072 | **uneven -9.6 %** | uneven -5.0 % |
+| 4,096 | **uneven -7.1 %** | uneven -3.6 % |
+
+The bold form is the one that runs, the schedule alone also from 2,049 to 3,071 rows. Below 1,280 rows the old one stays. Every result was equal to the
+last bit. The pair's two tables further down were measured with the schedule alone, from 1,024 rows on.
 
 `DSV41TP_PROMPT_FORMS` is `1` unless set; `0` runs every prompt pass in its plain form. The forms are lines of one table, by the rows of the pass, in
 `src/deepseek_v41/prompt/forms.zig`: whether the pass is cut in two halves, and how its sums cross between the Macs. A form has a line only where it was surely
