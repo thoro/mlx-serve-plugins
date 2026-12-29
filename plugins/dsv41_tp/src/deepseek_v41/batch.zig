@@ -1639,6 +1639,7 @@ fn RigOf(comptime counts: []const usize) type {
             r.* = .{ .sc = .init(std.testing.allocator, s) };
             errdefer r.sc.deinit();
             r.m.s = s;
+            r.m.tp = .{ .rank = 0, .size = 1 };
             r.m.n_layers = 2;
             r.m.cfg = .{ .dsv4_index_n_heads = @intCast(ix.heads), .dsv4_index_head_dim = @intCast(ix.width), .dsv4_index_topk = ix.topk, .dsv41_kv_sources = 1, .dsv41_index_sources = 3, .dsv41_candidate_source = ix.source, .dsv41_candidate_topk_blocks = ix.kb, .dsv41_candidate_block_size = ix.bs };
             for (&r.layers, 0..) |*ly, li| {
@@ -1722,33 +1723,43 @@ fn RigOf(comptime counts: []const usize) type {
         }
 
         /// Whether `group_index` leaves the picks, blocks and lists of the step's own loop at both layers. Null: it does not take a layer.
-        fn byKind(r: *Rig, slip: Slip) !?bool {
-            var states: [2][all]*State = undefined;
+        /// `pair`: on both ranks of one, which share the users.
+        fn byKind(r: *Rig, slip: Slip, pair: bool) !?bool {
+            var states: [3][all]*State = undefined;
             var today = r.step(&states[0]);
             defer today.deinit();
-            var kind = r.step(&states[1]);
-            defer kind.deinit();
+            var both: [2]Step = .{ r.step(&states[1]), r.step(&states[2]) };
+            defer for (&both) |*b| b.deinit();
+            const kinds = both[0..if (pair) 2 else 1];
+            defer r.m.tp = .{ .rank = 0, .size = 1 };
             const rows_of: dsv41.FusedRows = .{ .q = none, .kv = none, .comp = null, .iw = r.iw, .iq = r.iq };
             var equal = true;
             for (0..2) |li| {
                 {
                     r.plant(slip, 0, false);
                     defer r.plant(slip, 0, true);
-                    if (!try group_index.picksOf(&r.sc, &r.m, &kind, li, &rows_of)) return null;
+                    // A rank learns what the other sends when the layer is made for the second time.
+                    for (0..if (pair) 2 else 1) |turn| for (kinds, 0..) |*kind, rank| {
+                        r.m.tp = .{ .rank = @intCast(rank), .size = @intCast(kinds.len) };
+                        TwoRanks.begin(rank, turn == 1);
+                        if (!try group_index.picksOf(&r.sc, &r.m, kind, li, &rows_of)) return null;
+                    };
                 }
                 var out: [all]dsv41.FusedReads = undefined;
                 var k: usize = 0;
                 while (k < all) {
                     const n = @max(try r.own(&today, li, k, .none, out[k..]), 1);
-                    for (k..k + n) |i| {
-                        equal = try r.equals(today.topks[i], kind.topks[i]) and equal;
-                        equal = try r.equals(today.cands[i], kind.cands[i]) and equal;
+                    for (kinds) |*kind| {
+                        for (k..k + n) |i| {
+                            equal = try r.equals(today.topks[i], kind.topks[i]) and equal;
+                            equal = try r.equals(today.cands[i], kind.cands[i]) and equal;
+                        }
+                        const list = kind.lists[k];
+                        equal = equal and (list.ctx == null) == (today.topks[k].ctx == null) and (list.ctx == null or dim(list, 0) == n);
+                        if (list.ctx != null and dim(list, 0) == n) for (k..k + n, 0..) |i, at| {
+                            equal = try r.equals(today.topks[i], try r.sc.slice(list, 0, at, at + 1)) and equal;
+                        };
                     }
-                    const list = kind.lists[k];
-                    equal = equal and (list.ctx == null) == (today.topks[k].ctx == null) and (list.ctx == null or dim(list, 0) == n);
-                    if (list.ctx != null and dim(list, 0) == n) for (k..k + n, 0..) |i, at| {
-                        equal = try r.equals(today.topks[i], try r.sc.slice(list, 0, at, at + 1)) and equal;
-                    };
                     k += n;
                 }
             }
@@ -1846,6 +1857,43 @@ const FakeLaunch = struct {
     }
 };
 
+/// The link of a pair whose ranks are built one after the other in this process.
+const TwoRanks = struct {
+    var rank: usize = 0;
+    /// Both parts are known.
+    var known = false;
+    var asked: usize = 0;
+    var sent: [2]A = @splat(none);
+    /// For a planted fault: the parts arrive in the other order.
+    var crossed = false;
+
+    fn begin(who: usize, second: bool) void {
+        rank = who;
+        known = second;
+        asked = 0;
+    }
+
+    fn gather(x: A) anyerror!A {
+        asked += 1;
+        // A layer has one.
+        if (asked != 1 or mlx.mlx_array_dtype(x) != .int32 or mlx.getShape(x).len != 1) return error.UnlikeRanks;
+        if (!known) dsv41.hold(&sent[rank], x);
+        const parts = if (known) sent else [2]A{ x, x };
+        if (dim(parts[0], 0) != dim(parts[1], 0)) return error.UnlikeRanks;
+        const v = mlx.mlx_vector_array_new_data(&.{ parts[@intFromBool(crossed)], parts[@intFromBool(!crossed)] }, 2);
+        defer _ = mlx.mlx_vector_array_free(v);
+        const s = mlx.mlx_default_cpu_stream_new();
+        defer _ = mlx.mlx_stream_free(s);
+        var o = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_concatenate_axis(&o, v, 0, s));
+        return o;
+    }
+
+    fn close() void {
+        for (&sent) |*x| dsv41.hold(x, none);
+    }
+};
+
 /// Requests of any lengths at once: one long among short, some on both sides of a length where the route changes, all long, and drawn ones.
 /// Each gets the picks, blocks and lists of the step's own loop, with the long ones' setting in every layer, without it where no request is long.
 fn anyLengths(s: mlx.mlx_stream, kernels: ?struct { scorer: dkern.idx_score.Kernels, topk: dkern.topk.Kernels }) !void {
@@ -1862,7 +1910,16 @@ fn anyLengths(s: mlx.mlx_stream, kernels: ?struct { scorer: dkern.idx_score.Kern
         .{ 9000, 140000, 510, 7000, 270000, 16000 },
     };
     defer group_index.setLong(false);
+    defer group_index.setShared(false);
+    defer group_index.least_spared = group_index.least_spared_default;
     defer group_index.most_scores = group_index.most_scores_default;
+    const hooks = dsv41.clusterHooks().*;
+    dsv41.clusterHooks().tp_gather = TwoRanks.gather;
+    defer dsv41.clusterHooks().* = hooks;
+    defer TwoRanks.close();
+    // Of the layers with users dealt out: the scores of all, and of the rank with more.
+    var dealt: [2]u64 = @splat(0);
+    var all_dealt = true;
     var rnd: std.Random.DefaultPrng = .init(20261229);
     var declined: usize = 0;
     const drawn = 8;
@@ -1897,7 +1954,7 @@ fn anyLengths(s: mlx.mlx_stream, kernels: ?struct { scorer: dkern.idx_score.Kern
             }
             FakeLaunch.order = 0;
             group_index.setLong(true);
-            try t.expectEqual(true, try r.byKind(.none));
+            try t.expectEqual(true, try r.byKind(.none, false));
             o.* = FakeLaunch.order;
             if (rank > 0) break;
             var long = false;
@@ -1905,10 +1962,36 @@ fn anyLengths(s: mlx.mlx_stream, kernels: ?struct { scorer: dkern.idx_score.Kern
             try t.expectEqual(@as(u32, if (long) 2 else 0), group_index.long_ran);
             for ([_]Rig.Slip{ .neighbour_keys, .short_last_row, .other_key_count }) |slip| {
                 errdefer std.debug.print("planted {t} went unseen\n", .{slip});
-                try t.expectEqual(false, try r.byKind(slip));
+                try t.expectEqual(false, try r.byKind(slip, false));
+            }
+            {
+                // On a pair each rank scores its own users, and both have all picks.
+                group_index.setShared(true);
+                defer group_index.setShared(false);
+                group_index.least_spared = 1;
+                group_index.shared_ran = 0;
+                group_index.shared_all = 0;
+                group_index.shared_most = 0;
+                try t.expectEqual(true, try r.byKind(.none, true));
+                // Two layers, two ranks, two turns.
+                all_dealt = all_dealt and group_index.shared_ran == 8;
+                dealt[0] += group_index.shared_all;
+                dealt[1] += group_index.shared_most;
+                for ([_]Rig.Slip{ .neighbour_keys, .short_last_row, .other_key_count }) |slip| {
+                    errdefer std.debug.print("planted {t} went unseen on a pair\n", .{slip});
+                    try t.expectEqual(false, try r.byKind(slip, true));
+                }
+                TwoRanks.crossed = true;
+                defer TwoRanks.crossed = false;
+                try t.expectEqual(false, try r.byKind(.none, true));
+                // Too little to spare: both score all, and nothing crosses.
+                group_index.least_spared = std.math.maxInt(usize);
+                group_index.shared_ran = 0;
+                try t.expectEqual(true, try r.byKind(.none, true));
+                try t.expectEqual(0, group_index.shared_ran);
             }
             group_index.setLong(false);
-            try t.expectEqual(if (long) null else true, try r.byKind(.none));
+            try t.expectEqual(if (long) null else true, try r.byKind(.none, false));
             declined += @intFromBool(long);
             if (kernels != null) {
                 order[1] = o.*;
@@ -1918,6 +2001,8 @@ fn anyLengths(s: mlx.mlx_stream, kernels: ?struct { scorer: dkern.idx_score.Kern
         try t.expectEqual(order[0], order[1]);
     }
     try t.expect(declined > 10 and declined < 4 * fixed.len + drawn);
+    errdefer std.debug.print("the rank with more has {d} of {d} thousand scores\n", .{ dealt[1], dealt[0] });
+    try t.expect(all_dealt and dealt[1] * 2 >= dealt[0] and dealt[1] * 10 < dealt[0] * 7);
 }
 
 test "dsv41_tp picks together: requests of any lengths go through the same launches by kind as one by one" {

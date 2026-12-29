@@ -2,6 +2,8 @@
 //! user after the other leave the GPU waiting at each user's chain of four. Same words. `DSV41TP_INDEX`, 1 unless set, 0 for none; both Macs must
 //! have the same. Plain steps and rounds with drafts of `least` users and more, and the layers of their next step begun early.
 //! `DSV41TP_INDEX_LONG`, the same way, for the layers in which a user has more keys than one threadgroup picks from.
+//! `DSV41TP_INDEX_SHARED`, 0 unless set until the pair has shown a gain: each Mac scores and picks for its own part of the users, and one gather a layer gives both the picks. The work
+//! grows with the users' texts, the gather does not. The pools and the keys stay whole on both.
 
 const std = @import("std");
 const kit = @import("mlx_serve");
@@ -39,6 +41,16 @@ var long_setting = false;
 /// The layers with a long user that went this way.
 pub var long_ran: u32 = 0;
 
+var shared_setting = false;
+/// Scores of a layer, rows times keys, that the Mac with more of them must be spared before the users are dealt out: 60 us at the 87 ps a score that a
+/// probe of 8,000 keys gave, against 35 to 50 for a gather.
+pub var least_spared: usize = least_spared_default;
+pub const least_spared_default = 700_000;
+/// The layers whose users were dealt out, and of their scores in thousands: all, and those of the Mac with more.
+pub var shared_ran: u32 = 0;
+pub var shared_all: u64 = 0;
+pub var shared_most: u64 = 0;
+
 /// Reads the variable; the load calls it before the ranks compare.
 pub fn read() u8 {
     const v = std.c.getenv("DSV41TP_INDEX");
@@ -65,6 +77,18 @@ pub fn readLong() u8 {
 pub fn setLong(to: bool) void {
     long_setting = to;
     long_ran = 0;
+}
+
+/// `DSV41TP_INDEX_SHARED`, behind `read`.
+pub fn readShared() u8 {
+    const v = std.c.getenv("DSV41TP_INDEX_SHARED");
+    setShared(false);
+    shared_setting = narrow.parse(if (v) |p| std.mem.span(p) else "0") catch return unknown;
+    return @intFromBool(shared_setting);
+}
+
+pub fn setShared(to: bool) void {
+    shared_setting = to;
 }
 
 pub fn serves(slots: usize) bool {
@@ -124,11 +148,43 @@ const Run = struct {
     x: A = none,
     begun: topk.Begun = undefined,
     out: topk.Out = undefined,
+    /// The rank that scores it, where the users are dealt out.
+    owner: usize = 0,
 
     fn scores(r: *const Run, g: topk.Geom) usize {
         return if (r.cand.ctx != null) g.kb * g.bs else r.keys;
     }
+
+    fn work(r: *const Run, g: topk.Geom) usize {
+        return r.n * r.scores(g);
+    }
 };
+
+const ranks = 2;
+
+/// Gives each run to a rank, the dearest first, to the one with less work so far; both ranks hold the same runs. False: one rank would be spared too
+/// little, nothing is dealt.
+fn deal(runs: []Run, g: topk.Geom) bool {
+    var order: [most_rows]u16 = undefined;
+    for (order[0..runs.len], 0..) |*o, i| o.* = @intCast(i);
+    std.mem.sort(u16, order[0..runs.len], .{ runs, g }, struct {
+        fn dearer(c: struct { []Run, topk.Geom }, a: u16, b: u16) bool {
+            const x, const y = .{ c[0][a].work(c[1]), c[0][b].work(c[1]) };
+            return if (x == y) a < b else x > y;
+        }
+    }.dearer);
+    var work: [ranks]usize = @splat(0);
+    for (order[0..runs.len]) |i| {
+        const to = @intFromBool(work[1] < work[0]);
+        runs[i].owner = to;
+        work[to] += runs[i].work(g);
+    }
+    if (@min(work[0], work[1]) < least_spared) return false;
+    shared_ran +%= 1;
+    shared_all +%= (work[0] + work[1]) / 1000;
+    shared_most +%= @max(work[0], work[1]) / 1000;
+    return true;
+}
 
 const Layer = struct {
     sc: *Scope,
@@ -261,17 +317,83 @@ const Layer = struct {
             runs[n] = r.*;
             n += 1;
         }
+        const kept = runs[0..n];
+        if (shared_setting and l.m.tp.size == ranks and deal(kept, l.g)) {
+            // This rank's own to the front, in their order.
+            const own = try l.sc.a.alloc(Run, n);
+            defer l.sc.a.free(own);
+            var k: usize = 0;
+            for (kept) |r| if (r.owner == l.m.tp.rank) {
+                own[k] = r;
+                k += 1;
+            };
+            try l.pickAll(own[0..k]);
+            try l.join(kept, own[0..k]);
+        } else try l.pickAll(kept);
+        for (kept) |*r| try l.keep(r, r.out.picks, r.out.cand);
+    }
+
+    fn pickAll(l: *const Layer, runs: []Run) !void {
         var lo: usize = 0;
-        while (lo < n) {
+        while (lo < runs.len) {
             var hi = lo;
             var bytes: usize = 0;
-            while (hi < n) : (hi += 1) {
-                bytes += runs[hi].n * runs[hi].scores(l.g) * @sizeOf(f32);
+            while (hi < runs.len) : (hi += 1) {
+                bytes += runs[hi].work(l.g) * @sizeOf(f32);
                 if (hi > lo and bytes > most_scores) break;
             }
             try l.pickTogether(runs[lo..hi]);
             lo = hi;
         }
+    }
+
+    /// Whether run `r` leaves candidate blocks for the later layers, read off its length as `topk` does.
+    fn leaves(l: *const Layer, r: *const Run) bool {
+        return l.makes() and r.cand.ctx == null and (r.keys + l.g.bs - 1) / l.g.bs > l.g.kb;
+    }
+
+    /// Every run's picks and blocks from the rank that made them: one gather, the picks of a rank's rows in their order, then their blocks, filled up to
+    /// the longer part. Behind this layer's queries, so that it stands behind the sums before them on both ranks, one without a run too.
+    fn join(l: *const Layer, runs: []Run, own: []const Run) !void {
+        const sc = l.sc;
+        // Numbers in front of a run's picks, and of its blocks, in its rank's part.
+        var picks_at: [ranks]usize = @splat(0);
+        var blocks_at: [ranks]usize = @splat(0);
+        for (runs) |*r| {
+            picks_at[r.owner] += r.n * l.g.k;
+            if (l.leaves(r)) blocks_at[r.owner] += r.n * l.g.kb;
+        }
+        const len = @max(picks_at[0] + blocks_at[0], picks_at[1] + blocks_at[1]);
+        var parts: [2 * most_rows + 1]A = undefined;
+        var n: usize = 0;
+        for ([_]bool{ false, true }) |blocks| for (own) |*r| {
+            const x = if (blocks) r.out.cand else r.out.picks;
+            if (blocks and !l.leaves(r)) continue;
+            if (x.ctx == null) return error.Dsv41TpGroupIndex;
+            parts[n] = try sc.reshape(x, &.{-1});
+            n += 1;
+        };
+        const mine = picks_at[l.m.tp.rank] + blocks_at[l.m.tp.rank];
+        if (mine < len) {
+            parts[n] = try sc.zeros(&.{@intCast(len - mine)}, .int32);
+            n += 1;
+        }
+        const stream = l.all.iq.?;
+        const all = try dsv41.tpGather(sc, (try sc.beside(stream, try sc.concat(parts[0..n], 0)))[1]);
+        // One node of the GPU's reads it: a launch waits once for every input that comes from the link.
+        const both = (try sc.beside(stream, all))[1];
+        blocks_at = .{ picks_at[0], len + picks_at[1] };
+        picks_at = .{ 0, len };
+        for (runs) |*r| {
+            r.out = .{ .picks = try l.part(both, &picks_at[r.owner], r.n, l.g.k) };
+            if (l.leaves(r)) r.out.cand = try l.part(both, &blocks_at[r.owner], r.n, l.g.kb);
+        }
+    }
+
+    fn part(l: *const Layer, x: A, at: *usize, rows: usize, width: usize) !A {
+        const lo = at.*;
+        at.* += rows * width;
+        return l.sc.reshape(try l.sc.slice(x, 0, lo, at.*), &.{ @intCast(rows), @intCast(width) });
     }
 
     /// All scores, then all picks, then the merges of the longest rows.
@@ -298,7 +420,6 @@ const Layer = struct {
             at[2 * i ..][0..2].* = .{ &r.out.picks, &r.out.cand };
         }
         if (merges) try behind(sc, at[0 .. 2 * runs.len]);
-        for (runs) |*r| try l.keep(r, r.out.picks, r.out.cand);
     }
 };
 
