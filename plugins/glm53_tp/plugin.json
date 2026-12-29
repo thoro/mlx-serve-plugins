@@ -7,7 +7,7 @@
   "models": [
     "zai-org/GLM-5.3-Flash as released (E4M3 weights on 128 x 128 scale blocks, dynamic activation scales), whole or cut for one rank, with an empty mlx-serve-glm53_tp.json beside config.json on both Macs"
   ],
-  "requires_mlx_serve": "the server release mac-20261229 of thoro/mlx-serve, commit e85f8b774 (MLX_SERVE_REF); no other server is tested",
+  "requires_mlx_serve": "the server branch int/server-1237 of thoro/mlx-serve, commit e53172b14 (MLX_SERVE_REF); no other server is tested",
   "fixture": "kit",
   "test_step": "test",
   "license": "MIT"
