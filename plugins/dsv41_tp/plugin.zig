@@ -3161,3 +3161,7 @@ test "dsv41_tp prefix: real Engram and DSpark ranks replay exact and extended bo
 test "prompt exchange: NAX release pair logits and state" {
     try pair_test.promptExchange(Driven, fixture.v41ReleaseFiles);
 }
+
+test "prompt exchange: logits and state of a short pass the Macs share, in five random texts, and two planted faults" {
+    try pair_test.sharedRows(Driven, fixture.v41ReleaseFiles);
+}
