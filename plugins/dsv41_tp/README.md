@@ -198,6 +198,18 @@ The vote acts only in rounds of 33 rows and more. One user never has that many, 
 
 Prompts of 256K and 512K tokens were last measured for [`pair-20261227`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261227).
 
+## Changes from 0.6.17 to 0.6.18
+
+For the server commit in [`MLX_SERVE_REF`](MLX_SERVE_REF). Use it only with that server.
+
+- **A kept chat's next prompt gets its first token sooner**, in the same words. Two changes, each measured by itself in a trial build:
+  - The rows of the first Engram table are copied out of memory, where they lie anyway, in place of one read each: 19 ms less of 310 with 1,100 new
+    tokens, 46 of 569 with 3,000, 132 of 1,084 with 8,000. `DSV41TP_HELD_ROWS=0` turns it off.
+  - Passes of 1,024 to 6,143 rows run their experts on the schedule of the longer ones: 4 ms less with 1,100 new tokens, 15 with 3,000.
+    `DSV41TP_PROMPT_SEG=0` turns it off.
+
+Both settings must be the same on both Macs. The numbers are under [A setting](#a-setting).
+
 ## Changes from 0.6.16 to 0.6.17
 
 For the server commit in [`MLX_SERVE_REF`](MLX_SERVE_REF). Use it only with that server.
@@ -565,6 +577,25 @@ request for one token, middle value, and what it saves with the 95 % range:
 
 The first token was the same in 97 of 102 prompts. In the other five the first choice led the second by 0 to 0.625 in the logarithm of its probability.
 
+`DSV41TP_HELD_ROWS` is `1` unless set; `0` reads the rows of the first Engram table one by one again when a prompt starts behind kept rows. It acts only
+while the table lies in memory: 64 rows are sampled before each read, and with more than 3 missing the prompt reads as before.
+
+`DSV41TP_PROMPT_SEG` is `1` unless set; `0` gives a prompt's experts of 1,024 to 6,143 rows a call the schedule of 0.6.17 again.
+
+Both Macs need the same values, and any other refuses the load. Neither changes a word.
+
+Two M5 Ultra with 80 GPU cores each, 29 December, new texts behind a kept chat of 30,000 tokens, each read once with every setting, in one load of a trial
+build, not in this version. Time to the first token, and what each saves by itself, with half of the 95 % range:
+
+| New tokens | 0.6.17 | Held rows | Experts |
+|---|---|---|---|
+| 1,100 | 309.6 ms | 19.3 ± 1.2 | 4.0 ± 1.2 |
+| 2,000 | 437.0 ms | 34.3 ± 3.3 | 12.7 ± 3.3 |
+| 3,000 | 569.2 ms | 46.0 ± 2.3 | 14.9 ± 2.3 |
+| 4,200 | 786.2 ms | 43.8 ± 4.8 | 20.9 ± 4.8 |
+| 6,200 | 982.0 ms | 104.6 ± 8.7 | does not act |
+| 8,000 | 1,083.7 ms | 132.4 ± 10.9 | 21.6 ± 10.9 |
+
 ## Changes from 0.5.1 to 0.6.0
 
 Against 0.5.1 without any setting, each of these can change the tokens of a reply:
@@ -574,8 +605,8 @@ Against 0.5.1 without any setting, each of these can change the tokens of a repl
 - What `DSV41TP_SPEED=all` turned on is always on, so rounds of many requests round as they did under it.
 
 `DSV41TP_EXPERT_VOTE`, `DSV41TP_START`, `DSV41TP_SAMPLED`, `DSV41TP_ROWS`, `DSV41TP_GAP`,
-`DSV41TP_TOGETHER`, `DSV41TP_INDEX`, `DSV41TP_INDEX_LONG`, `DSV41TP_TABLES`, `DSV41TP_ROWS_ONCE`, `DSV41TP_ROW_STEPS` and
-`DSV41TP_PROMPT_END_KERNELS` are the only variables left. The others have no effect.
+`DSV41TP_TOGETHER`, `DSV41TP_INDEX`, `DSV41TP_INDEX_LONG`, `DSV41TP_TABLES`, `DSV41TP_ROWS_ONCE`, `DSV41TP_ROW_STEPS`,
+`DSV41TP_PROMPT_END_KERNELS`, `DSV41TP_HELD_ROWS` and `DSV41TP_PROMPT_SEG` are the only variables left. The others have no effect.
 
 ## How it is split
 
