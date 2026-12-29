@@ -43,6 +43,7 @@ const chunk_plan = @import("prompt/chunk_plan.zig");
 const wide_tail = @import("../wide_tail.zig");
 const csort = @import("prompt/moe_csort.zig");
 const few_rows = @import("prompt/few_rows.zig");
+const forms = @import("prompt/forms.zig");
 const tkeep = @import("prompt/transient_keep.zig");
 const qtail = @import("prompt/q_tail.zig");
 const hcf = @import("prompt/hc_fuse.zig");
@@ -4191,6 +4192,12 @@ fn ownedQkvLatent(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, tota
         dim(f.w, 0) > 64 and ggemm.mlxRegular(@intCast(r.width), @intCast(dim(f.w, 0)), m.cfg.hidden_size))
         return qkvLatent(sc, m, ly, x);
 
+    // A short owner can be below denseAt even though the unsplit pass
+    // was dense. Keep the very same weight and regular reduction.
+    if (ly.q_kv) |*f| if (r.width < DENSE_ROWS and f.denseAt(total, m.act) and
+        dim(f.w, 0) > 64 and ggemm.mlxRegular(@intCast(r.width), @intCast(dim(f.w, 0)), m.cfg.hidden_size))
+        return latentOf(sc, m, ly, try sc.matmul(x, try sc.t2(try f.dense(sc, m.act))));
+
     // Keep the baseline dispatch and tile position. Only this rank's rows leave the projection.
     const mine = try sc.slice(x, 0, 0, r.len());
     const other = try sc.zeros(&.{ ci(total - r.len()), ci(dim(x, 1)) }, mlx.mlx_array_dtype(x));
@@ -5160,8 +5167,9 @@ fn padRows(sc: *Scope, x: A, rows: usize) !A {
     return sc.concat(&.{ x, try sc.zeros(tail[0..shape.len], mlx.mlx_array_dtype(x)) }, 0);
 }
 
-fn seqScatter(sc: *Scope, m: *const Dsv41Model, r: seq_split.Rows, x: A) !A {
-    return sumStrip(sc, m, try padRows(sc, try sc.astype(x, m.act), 2 * r.width));
+fn seqScatter(sc: *Scope, m: *const Dsv41Model, r: seq_split.Rows, x: A, scatter: bool) !A {
+    const sent = try padRows(sc, try sc.astype(x, m.act), 2 * r.width);
+    return if (scatter) exchangeStrip(sc, m, sent) else sumStrip(sc, m, sent);
 }
 
 /// `x` summed over the ranks, this rank's half of its rows: the host lends a whole sum and no scatter, so the strip is a
@@ -5180,6 +5188,21 @@ fn sumStrip(sc: *Scope, m: *const Dsv41Model, x: A) !A {
     stop[0] = start[0] + rows;
     var o = mlx.mlx_array_new();
     return sc.res(mlx.mlx_slice(&o, all, &start, sh.len, &stop, sh.len, &strides, sh.len, cpu), &o);
+}
+
+/// A real two-rank scatter using the host's gather. Each rank sends
+/// the other owner's partial rows. For its own rows it adds its local
+/// partial to the peer's in rank order, with just the final BF16 round.
+/// The CPU collective is submitted alone. Leave the GPU read lazy.
+fn exchangeStrip(sc: *Scope, m: *const Dsv41Model, x: A) !A {
+    const n = @divExact(dim(x, 0), 2);
+    const rank = m.tp.rank;
+    const halves = [2]A{ try sc.slice(x, 0, 0, n), try sc.slice(x, 0, n, 2 * n) };
+    const peer = 1 - rank;
+    const both = try halfHop(sc, try tpGather(sc, halves[peer]));
+    const other = try sc.slice(both, 0, peer * n, (peer + 1) * n);
+    const mine = halves[rank];
+    return if (rank == 0) sc.add(mine, other) else sc.add(other, mine);
 }
 
 /// A GPU-stream alias of `x`, a collective's result on the CPU stream: the same buffer, read as bits and back. Evaluated
@@ -5957,7 +5980,25 @@ const HalfShape = struct {
     }
 };
 
+/// The least rows of a half that the table cuts (`forms.Form.cut`).
+const least_half = 1024;
+
+/// Only change a pass that would stay whole. Keep complete spans in A
+/// and use the original regular router for both halves (seqLogits).
+fn shortCut(m: *const Dsv41Model, rows: usize, span: usize) ?usize {
+    if (!forms.of(rows).cut or span != SPAN or rows < 2 * least_half or rows >= WIDE_HALVES) return null;
+    if (m.ced_split == null or (rows % span != 0 and rows % span <= region_rows)) return null;
+    if (!ggemm.mlxRegular(@intCast(rows), m.cfg.num_experts, m.cfg.hidden_size)) return null;
+    if (rows >= 6144 and stockHalfCut(m, rows, span) != null) return null;
+    const a = (rows + span) / (2 * span) * span;
+    return if (@min(a, rows - a) >= least_half) a else null;
+}
+
 pub fn promptHalfCut(m: *const Dsv41Model, rows: usize, span: usize) ?usize {
+    return shortCut(m, rows, span) orelse stockHalfCut(m, rows, span);
+}
+
+fn stockHalfCut(m: *const Dsv41Model, rows: usize, span: usize) ?usize {
     if (m.ced_split == null) return null;
     const shape: HalfShape = .{ .m = m, .rows = rows, .span = span };
     const half_max = halfMax(m, rows);
@@ -6529,6 +6570,7 @@ pub fn runLayers(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const 
     // Wide spans run a layer's row-wise stages over the whole chunk, attention's core per span.
     const wide = n_spans > 1 and sp.span > region_rows;
     const seq = if (wide and sp.floor == null) sequenceRows(m, sp.L, sp.span) else null;
+    if (wide and sp.floor == null) forms.note(sp.L);
     // The kept projection outputs: a kept set no wide layer of this pass took is let go at its end.
     defer tkeep.drop();
     var first_layer = lo;
@@ -6536,9 +6578,15 @@ pub fn runLayers(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const 
         first_layer = @min(hi, m.ced_split.?);
         try runHalfLayers(m, gpa, st, sp, held, lo, first_layer, cut);
     };
+    var ahead: ?Normed = null;
+    defer if (ahead) |pa| freeNormed(pa);
     for (first_layer..hi) |li| {
         if (!wide) try sp.sendEngram(li);
-        if (wide) try wideLayer(m, gpa, st, sp, li, li + 1 < hi, seq) else for (0..n_spans) |k| {
+        if (wide) {
+            const next = try wideLayer(m, gpa, st, sp, li, li + 1 < hi, seq, ahead);
+            if (ahead) |pa| freeNormed(pa);
+            ahead = next;
+        } else for (0..n_spans) |k| {
             // A span's intermediates are dropped as soon as it is built, so the
             // layer's evaluation frees each one when its consumers are done.
             var sc = Scope.init(gpa, m.s);
@@ -6600,10 +6648,13 @@ test "dsv41_tp lone row: its step hands over the first layer and every fourth be
 const split_rows = 7 * SPAN + 1;
 
 fn sequenceRows(m: *const Dsv41Model, rows: usize, span: usize) ?seq_split.Rows {
-    if (rows < split_rows or rows <= span or span <= region_rows) return null;
+    if (rows <= span or span <= region_rows) return null;
     // Each group's last span also stays past the decode width where a partial can be f32.
     if (rows % span != 0 and rows % span <= region_rows) return null;
     const r = seq_split.Rows.init(rows, span, m.tp.rank);
+    // A cut must also select the matching Engram grid before runLayers.
+    if (shortCut(m, rows, span) != null) return r;
+    if (rows < split_rows) return null;
     // Keep the baseline dense projection and router kernel classes at their row-count crossovers.
     if (rows >= DENSE_ROWS and r.width < DENSE_ROWS) return null;
     const n = m.cfg.num_experts;
@@ -6613,6 +6664,8 @@ fn sequenceRows(m: *const Dsv41Model, rows: usize, span: usize) ?seq_split.Rows 
 }
 
 test "dsv41_tp: a chunk of up to seven spans runs whole on both ranks, one of two wide halves is shared" {
+    defer forms.force(null);
+    forms.force(.{});
     var m: Dsv41Model = undefined;
     m.tp = .{ .rank = 0, .size = 2 };
     m.cfg = .{ .num_experts = 384, .hidden_size = 5120 };
@@ -6641,7 +6694,7 @@ const Half = struct {
     fn expertSum(h: *const Half, sc: *Scope, m: *Dsv41Model, part: A) !A {
         var tmp = Scope.init(sc.a, sc.s);
         defer tmp.deinit();
-        return sc.keep(tmp.out(try halfMoeSum(&tmp, m, h.rows, part)));
+        return sc.keep(tmp.out(try halfMoeSum(&tmp, m, h.rows, part, h.sp.scatter())));
     }
 };
 
@@ -6654,6 +6707,7 @@ fn halfViews(sp: *const Spans, cut: usize, rank: u32, whole: *[4]A) [2]Half {
         const past = (end + sp.span - 1) / sp.span;
         const r = seq_split.Rows.init(end - start, sp.span, rank);
         half.* = .{ .rows = r, .sp = .{
+            .chunk_rows = sp.L,
             .half = if (i == 0) .a else .b,
             .xs = sp.xs[first..past],
             .pres = sp.pres[first..past],
@@ -6687,8 +6741,12 @@ fn runHalfLayers(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const 
     var whole: [4]A = @splat(none);
     defer for (&whole) |*w| hold(w, none);
     for (sp.whole) |*w| hold(w, none);
-    const a, var b = try pictureHalves(&views, sp, cut, m.tp.rank, &whole);
+    var a, var b = try pictureHalves(&views, sp, cut, m.tp.rank, &whole);
     b.sp.expert_tail = retainedExpertTail(m, sp.L);
+    if (shortCut(m, sp.L, sp.span) != null) {
+        a.sp.parent_rows = sp.L;
+        b.sp.parent_rows = sp.L;
+    }
 
     // An encode pass ends in CED's compressor at layer `hi`. Its rows cross in place of the stream, and in a replaying
     // chunk the rows its decoder replays with them.
@@ -6849,11 +6907,15 @@ fn ownedEngram(sc: *Scope, m: *Dsv41Model, sp: *const Spans, li: usize, r: seq_s
 }
 
 fn wideInput(sc: *Scope, m: *Dsv41Model, sp: *const Spans, li: usize, seq: ?seq_split.Rows) !WideInput {
+    return wideInputAfter(sc, m, sp, li, seq, null);
+}
+
+fn wideInputAfter(sc: *Scope, m: *Dsv41Model, sp: *const Spans, li: usize, seq: ?seq_split.Rows, ahead: ?Normed) !WideInput {
     const ly = &m.layers[li];
     const input = try wideStream(sc, m, sp, li, seq);
     const x = input.x;
     const pres = input.pres;
-    const pa = try attnHcWide(sc, m, x, pres, ly);
+    const pa = ahead orelse try attnHcWide(sc, m, x, pres, ly);
     const pos = try sc.i(ci(sp.p0));
     // The heads unroped and their roped tail apart, where the gather reads them.
     const q_tail = m.cfg.dsv4_rope_head_dim == 64 and m.cfg.head_dim % 64 == 0;
@@ -6984,13 +7046,18 @@ fn wideAttention(sc: *Scope, m: *Dsv41Model, st: *State, sp: *const Spans, li: u
             // A full piece's span hands back its grouped `wo_a` rows, or with `piece_woa` its grouped heads: the piece
             // joins and projects them.
             heads[n_heads] = if (piece_woa == null) try sc.keep(ssc.out(try attnOutGrouped(&ssc, ly, o_k, dense_woa))) else ssc.out(o_k);
-        } else heads[n_heads] = try sc.keep(try wideOut(&ssc, m, ly, o_k, dense_woa, seq == null));
+        } else {
+            const y = try sc.keep(try wideOut(&ssc, m, ly, o_k, dense_woa, seq == null));
+            // Without sequence ownership these sums normally stay lazy
+            // until the FFN. Commit one per span before building the next.
+            heads[n_heads] = if (seq == null and sp.pipelined(m)) try halfHop(sc, y) else y;
+        }
         n_heads += 1;
         // Each piece's scatter starts at its last span. A joined piece's `wo_b` was its own stage.
         if (pieces) |pc| while (n_sums < pc.readyAfter(k)) : (n_sums += 1) {
             const joined = piece_join and pc.full(n_sums, sp.L);
             if (stages) |*sg| try sg.commit(gpa, &.{ pc.spansOf(n_sums, 0), pc.spansOf(n_sums, 1) });
-            sums[n_sums] = try seqSumCross(sc, m, try sc.keep(if (joined)
+            sums[n_sums] = try seqSumCross(sc, m, sp.scatter(), try sc.keep(if (joined)
                 try seqSumInputJoined(m, gpa, ly, pc, n_sums, heads[0..n_heads], wob_dense, piece_woa)
             else
                 try seqSumInput(m, gpa, pc, n_sums, heads[0..n_heads])));
@@ -7026,14 +7093,14 @@ fn wideAttention(sc: *Scope, m: *Dsv41Model, st: *State, sp: *const Spans, li: u
 /// once over all of the chunk's rows, attention's state-bound core per span, the MoE over `moe_rows` at a
 /// time. A span-wide linear fills a few threadgroups per GPU core; the chunk's rows fill the GPU. New streams and mixes land in `sp.xs` / `sp.pres`.
 /// `next_wide`: layer `li + 1` runs wide over the same spans next.
-fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Spans, li: usize, next_wide: bool, seq: ?seq_split.Rows) !void {
+fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Spans, li: usize, next_wide: bool, seq: ?seq_split.Rows, ahead: ?Normed) !?Normed {
     // The kept projection outputs: the last wide layer's kept projection outputs to MLX's cache, for this layer's.
     tkeep.release();
     const n_spans = sp.xs.len;
     const ly = &m.layers[li];
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
-    const in = try wideInput(&sc, m, sp, li, seq);
+    const in = try wideInputAfter(&sc, m, sp, li, seq, ahead);
     try sp.sendEngram(li);
     const x = in.x;
     const pa = in.pa;
@@ -7041,12 +7108,26 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
     const y = try wideAttention(&sc, m, st, sp, li, in, seq, null);
     if (seq) |r| {
         const routed_in = try seqRoutes(&sc, m, sp, li, r, x, y, &pa.sp);
-        const mo = try seqScatter(&sc, m, r, try seqExpertGroups(&sc, m, sp, ly, routed_in.in));
-        try seqFinish(&sc, sp, r, routed_in.pf, mo, !next_wide or targetOf(m, sp, li + 1));
+        if (sp.pipelined(m)) {
+            const next = try pipeExperts(&sc, m, sp, li, next_wide, r, routed_in);
+            tkeep.layerEnd(&.{ pj.q, pa.h, pj.qt }, next_wide);
+            return next;
+        }
+        const mo = try seqScatter(&sc, m, r, try seqExpertGroups(&sc, m, sp, ly, routed_in.in), sp.scatter());
+        try finishWhole(&sc, m, sp, li, next_wide, r, routed_in.pf, try hcExpand(&sc, routed_in.pf.x1, mo, &routed_in.pf.sp));
         tkeep.layerEnd(&.{ pj.q, pa.h, pj.qt }, next_wide);
-        return;
+        return null;
     }
     const pf = try ffnHcWide(&sc, m, x, y, &pa.sp, ly);
+    if (sp.pipelined(m)) {
+        const routes = try routePrompt(&sc, m, ly, try gateLogits(&sc, m, ly, pf.h), sp.img);
+        const next = try pipeExperts(&sc, m, sp, li, next_wide, null, .{
+            .pf = pf,
+            .in = .{ .h = pf.h, .idx = routes.idx, .wts = routes.wts },
+        });
+        tkeep.layerEnd(&.{ pj.q, pa.h, pj.qt }, next_wide);
+        return next;
+    }
     const group = @max(1, m.moe_rows / sp.span);
     var k0: usize = 0;
     var k1: usize = 0;
@@ -7079,6 +7160,7 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
     // the teardown for the next wide layer of the pass: `wq_b`'s heads first, the attention norm's rows, the roped
     // tail.
     tkeep.layerEnd(&.{ pj.q, pa.h, pj.qt }, next_wide);
+    return null;
 }
 
 const SeqSpanProjection = enum { compress, index_weights };
@@ -7127,7 +7209,8 @@ pub fn seqSumInputJoined(m: *Dsv41Model, gpa: std.mem.Allocator, ly: *const Laye
 /// The sum over the ranks of one piece `sent` (`seqSumInput`), each rank its own half (`sumStrip`). It
 /// starts now with `sent` in its evaluation (`halfHop`), so the ranks run their collectives in build order and the
 /// CPU stream waits for `sent` in MLX's fence (`seqGatherStart`).
-fn seqSumCross(sc: *Scope, m: *const Dsv41Model, sent: A) !A {
+fn seqSumCross(sc: *Scope, m: *const Dsv41Model, scatter: bool, sent: A) !A {
+    if (scatter) return exchangeStrip(sc, m, sent);
     return halfHop(sc, try sumStrip(sc, m, sent));
 }
 
@@ -7174,9 +7257,9 @@ const SeqMoeIn = struct {
 
 /// The router's logits of this rank's rows of `local`: its own GEMM over them where MLX runs its regular kernel, else
 /// the baseline GEMM over every row `all`, cut to this rank's. Null: the fallback needs `all`.
-fn seqLogits(sc: *Scope, m: *Dsv41Model, ly: *const Layer, r: seq_split.Rows, local: A, all: ?A) !?A {
+fn seqLogits(sc: *Scope, m: *Dsv41Model, ly: *const Layer, base_rows: usize, r: seq_split.Rows, local: A, all: ?A) !?A {
     // The fallback GEMM chooses its K partitions by row count. The experts already need every input row.
-    if (try ggemm.router(sc.s, local, ly.gate_w)) |y| return try sc.slice(try sc.keep(y), 0, 0, r.len());
+    if (try ggemm.routerForRows(sc.s, local, ly.gate_w, @intCast(base_rows))) |y| return try sc.slice(try sc.keep(y), 0, 0, r.len());
     const h = all orelse return null;
     return try sc.slice(try gateLogits(sc, m, ly, h), 0, r.start, r.end);
 }
@@ -7186,13 +7269,13 @@ fn seqLogits(sc: *Scope, m: *Dsv41Model, ly: *const Layer, r: seq_split.Rows, lo
 fn seqMoeInPacked(sc: *Scope, m: *Dsv41Model, sp: *const Spans, ly: *const Layer, r: seq_split.Rows, pf: *const Staged) !SeqMoeIn {
     const sent = try seqPack(sc, r, &.{pf.h});
     var h: [1]A = undefined;
-    var logits = try seqLogits(sc, m, ly, r, pf.h, null);
+    var logits = try seqLogits(sc, m, ly, sp.parent_rows orelse sp.L, r, pf.h, null);
     // The router's fallback reads every row: the MoE input crosses before it.
     const early = logits == null;
     var input: A = none;
     if (early) {
         try seqGatherPacked(sc, r, sp.L, &sent, &h);
-        logits = try seqLogits(sc, m, ly, r, pf.h, h[0]);
+        logits = try seqLogits(sc, m, ly, sp.parent_rows orelse sp.L, r, pf.h, h[0]);
     } else input = try seqGatherStart(sc, &sent);
     const routes = try routePrompt(sc, m, ly, logits.?, try sp.imgOf(sc, r.start, r.end));
     const pair = try seqPack(sc, r, &.{ routes.idx, routes.wts });
@@ -7207,7 +7290,7 @@ fn seqMoeInPacked(sc: *Scope, m: *Dsv41Model, sp: *const Spans, ly: *const Layer
 fn halfMoeIn(sc: *Scope, m: *Dsv41Model, sp: *const Spans, ly: *const Layer, r: seq_split.Rows, pf: *const Staged) !SeqMoeIn {
     var h: [1]A = undefined;
     try halfGather(sc, sp, r, &.{pf.h}, &h);
-    const logits = (try seqLogits(sc, m, ly, r, pf.h, h[0])).?;
+    const logits = (try seqLogits(sc, m, ly, sp.parent_rows orelse sp.L, r, pf.h, h[0])).?;
     const routes = try routePrompt(sc, m, ly, logits, try sp.imgOf(sc, r.start, r.end));
     var both: [2]A = undefined;
     try halfGather(sc, sp, r, &.{ routes.idx, routes.wts }, &both);
@@ -7222,6 +7305,171 @@ fn seqRoutes(sc: *Scope, m: *Dsv41Model, sp: *const Spans, li: usize, r: seq_spl
     const pf = try ffnHcWide(sc, m, x, y, sa, ly);
     const in = if (sp.half != null) try halfMoeIn(sc, m, sp, ly, r, &pf) else try seqMoeInPacked(sc, m, sp, ly, r, &pf);
     return .{ .pf = pf, .in = in };
+}
+
+/// The two halves of each expert's output matrix are adjacent, including
+/// the scales. View them as separate experts. The route and each live tile
+/// [start, expert, count, 0] change only in the expert field.
+fn bandTiles(sc: *Scope, t: gather_nax.Tiles, band: u32) !gather_nax.Tiles {
+    const factor = try sc.keep(mlx.mlx_array_new_data(&[_]u32{ 1, 2, 1, 1 }, &.{4}, 1, .uint32));
+    const offset = try sc.keep(mlx.mlx_array_new_data(&[_]u32{ 0, band, 0, 0 }, &.{4}, 1, .uint32));
+    const scaled = try sc.mul(try sc.reshape(t.tiles, &.{ -1, 4 }), factor);
+    var out = t;
+    out.tiles = try sc.reshape(if (band == 0) scaled else try sc.add(scaled, offset), &.{-1});
+    return out;
+}
+
+fn bandBank(sc: *Scope, b: *const Bank) !Bank {
+    const w = mlx.getShape(b.w);
+    return .{
+        .w = try sc.reshape(b.w, &.{ w[0] * 2, @divExact(w[1], 2), w[2] }),
+        .s = try sc.reshape(b.s, &.{ w[0] * 2, @divExact(w[1], 2), ci(dim(b.s, 2)) }),
+        .qp = b.qp,
+    };
+}
+
+const DownBands = struct {
+    r: Sorted,
+    act: A,
+    shared_act: A,
+    shared_w: A,
+    bank: Bank,
+
+    fn down(b: *const DownBands, sc: *Scope, band: u32) !A {
+        const ids = try sc.add(try sc.mul(b.r.sidx, try sc.u(2)), try sc.u(band));
+        const bank = &b.bank;
+        const tiles = if (b.r.down_tiles) |t| try bandTiles(sc, t, band) else null;
+        const out = if (verify_qmm_nax.verifyQmmNaxAvailable())
+            try gather_nax.sortedBands(b.act, bank.w, bank.s, bank.b, ids, tiles, bank.qp.bits, bank.qp.group_size, true, sc.s, 2)
+        else
+            null;
+        const dn = if (out) |y| try sc.keep(y) else try gatherMm(sc, b.act, bank, none, ids, true);
+        const rows = dim(b.shared_act, 0);
+        const n = dim(bank.w, 1);
+        const w = try sc.slice(b.shared_w, 0, band * n, (band + 1) * n);
+        return sc.keep(try ggemm.launchCombine(sc.s, b.shared_act, w, try sc.reshape(dn, &.{ -1, ci(n) }), b.r.inv, ggemm.combineTile(rows, n), .{ @intCast(rows), @intCast(n), @intCast(dim(w, 1)) }, @intCast(b.r.k)));
+    }
+};
+
+/// A local kernel decline must never change which collectives we issue.
+/// On other packs take the same three pieces from the stock product.
+const PipeDown = union(enum) {
+    bands: DownBands,
+    whole: A,
+
+    fn init(sc: *Scope, m: *Dsv41Model, ly: *const Layer, in: SeqMoeIn) !PipeDown {
+        const b = &ly.experts.down;
+        if (b.qp.mode == .mxfp4 and b.s.ctx != null and dim(b.w, 1) % 128 == 0 and
+            dim(b.w, 0) <= 1024) if (try combineEpiWeight(sc, m, ly, in.h)) |w|
+        {
+            const sh = (try sharedWideAct(sc, m, ly, in.h)).?;
+            const r, const act = try moeGateUp(sc, m, &ly.experts, in.h, in.idx, in.wts, null);
+            return .{ .bands = .{ .r = r, .act = act, .shared_act = sh, .shared_w = w, .bank = try bandBank(sc, b) } };
+        };
+        return .{ .whole = try moePartial(sc, m, ly, in.h, in.idx, in.wts) };
+    }
+
+    fn columns(p: *const PipeDown, sc: *Scope, band: u32) !A {
+        switch (p.*) {
+            .bands => |*b| return b.down(sc, band),
+            .whole => |y| {
+                const n = @divExact(dim(y, 1), 2);
+                const x = try sc.slice(y, 1, band * n, (band + 1) * n);
+                var o = mlx.mlx_array_new();
+                return sc.res(mlx.mlx_contiguous(&o, x, false, sc.s), &o);
+            },
+        }
+    }
+};
+
+/// A piece always consists of the same relative rows from both owners.
+/// Whole passes without ownership instead sum every real row once.
+fn pipeCross(sc: *Scope, m: *const Dsv41Model, seq: ?seq_split.Rows, scatter: bool, y: A, lo: usize, hi: usize) !A {
+    const part = try sc.astype(y, m.act);
+    if (seq) |r| {
+        const full = try padRows(sc, part, 2 * r.width);
+        const sent = if (hi - lo == r.width) full else try joinRows(sc, &.{
+            try sc.slice(full, 0, lo, hi), try sc.slice(full, 0, r.width + lo, r.width + hi),
+        });
+        return seqSumCross(sc, m, scatter, sent);
+    }
+    return halfHop(sc, try tpSum(sc, m, try sc.slice(part, 0, lo, hi)));
+}
+
+const PipeRows = struct {
+    cut: usize,
+    parts: [2]A,
+};
+
+/// Keep a large first piece above the pair's nominal four MiB
+/// striping threshold when two equal pieces would each fall below it.
+/// The prefix feeds only row-wise operations, so 64-row tiles suffice.
+fn pipeCut(n: usize, row_bytes: usize) usize {
+    const threshold = 4 << 20;
+    const half = n / 128 * 64;
+    const stripe = std.mem.alignForward(usize, threshold / row_bytes + 1, 64);
+    return if (half < stripe and stripe + 64 <= n) stripe else half;
+}
+
+fn pipeSums(sc: *Scope, m: *const Dsv41Model, seq: ?seq_split.Rows, scatter: bool, p: *const PipeDown, rows: usize) !PipeRows {
+    const n = if (seq) |r| r.width else rows;
+    // BF16 over half the hidden columns. A sum without scatter
+    // carries the two owners' rows together.
+    const owners: usize = if (seq != null and !scatter) 2 else 1;
+    const cut = pipeCut(n, m.cfg.hidden_size * owners);
+    // The first sum goes out before even building the second down.
+    const left = try pipeCross(sc, m, seq, scatter, try p.columns(sc, 0), 0, n);
+    const right = try p.columns(sc, 1);
+    var parts: [2]A = undefined;
+    for (&parts, [2]usize{ 0, cut }, [2]usize{ cut, n }) |*part, lo, hi| {
+        const sum = try pipeCross(sc, m, seq, scatter, right, lo, hi);
+        part.* = try sc.concat(&.{ try sc.slice(left, 0, lo, hi), sum }, 1);
+    }
+    return .{ .cut = cut, .parts = parts };
+}
+
+fn freeNormed(pa: Normed) void {
+    for ([_]A{ pa.h, pa.sp.pre, pa.sp.post, pa.sp.comb }) |x| _ = mlx.mlx_array_free(x);
+}
+
+fn pipeExperts(sc: *Scope, m: *Dsv41Model, sp: *const Spans, li: usize, next: bool, seq: ?seq_split.Rows, input: ExpertInput) !?Normed {
+    const pf = input.pf;
+    const p = try PipeDown.init(sc, m, &m.layers[li], input.in);
+    const sums = try pipeSums(sc, m, seq, sp.scatter(), &p, sp.L);
+    const n = dim(pf.x1, 0);
+    // Only a plain next layer reads the expanded rows unchanged. An
+    // Engram or drafter target needs wideStream's normal preparation.
+    const early = next and !targetOf(m, sp, li + 1) and (for (m.engrams) |e| {
+        if (e.layer == li + 1) break false;
+    } else true);
+    var xs: [2]A = undefined;
+    var pa: [2]Normed = undefined;
+    for (&xs, sums.parts, [2]usize{ 0, sums.cut }, [2]usize{ sums.cut, n }, 0..) |*x, sum, lo, hi, i| {
+        const split: Split = .{
+            .pre = try sc.slice(pf.sp.pre, 0, lo, hi),
+            .post = try sc.slice(pf.sp.post, 0, lo, hi),
+            .comb = try sc.slice(pf.sp.comb, 0, lo, hi),
+        };
+        x.* = try hcExpand(sc, try sc.slice(pf.x1, 0, lo, hi), sum, &split);
+        if (early) pa[i] = try attnHcWide(sc, m, x.*, split.pre, &m.layers[li + 1]);
+        // Commit the prefix alone before the first reader of the last
+        // sum. Its expansion and next-layer norm can run under that sum.
+        if (i == 0) {
+            if (early) try asyncEvalAll(&.{ pa[i].h, pa[i].sp.comb }) else try asyncEval(x.*);
+        }
+    }
+    const local = try joinRows(sc, &xs);
+    if (seq) |r| {
+        try finishWhole(sc, m, sp, li, next, r, pf, local);
+    } else {
+        try publishRows(sc, sp, .{ .start = 0, .end = n, .width = n }, pf, local, false);
+    }
+    if (!early) return null;
+    const h = try joinRows(sc, &.{ pa[0].h, pa[1].h });
+    const pre = try joinRows(sc, &.{ pa[0].sp.pre, pa[1].sp.pre });
+    const post = try joinRows(sc, &.{ pa[0].sp.post, pa[1].sp.post });
+    const comb = try joinRows(sc, &.{ pa[0].sp.comb, pa[1].sp.comb });
+    return .{ .h = sc.out(h), .sp = .{ .pre = sc.out(pre), .post = sc.out(post), .comb = sc.out(comb) } };
 }
 
 /// Join one partial per MoE group, in prompt order, for a single scatter.
@@ -7249,7 +7497,9 @@ fn halfExpertPart(sc: *Scope, m: *const Dsv41Model, sp: *const Spans, ly: *const
     const rows = sp.L - sp.expert_tail;
     if (rows == 0) return moePartialHeads(sc, m, ly, in.h, in.idx, in.wts, heads);
     const wide = if (sp.expert_tail == 0) in else try in.slice(sc, 0, rows);
-    const width = halfExpertWidth(m, rows, sp.span);
+    // Short halves keep their own tile height. Padding a 1024-row
+    // half to 4096 here would erase the point of moving the cut.
+    const width = if (sp.parent_rows != null) rows else halfExpertWidth(m, rows, sp.span);
     const h = try padRows(sc, wide.h, width);
     const idx = try padRows(sc, wide.idx, width);
     const wts = try padRows(sc, wide.wts, width);
@@ -7271,12 +7521,33 @@ fn halfExperts(sc: *Scope, m: *Dsv41Model, sp: *const Spans, li: usize, in: SeqM
 }
 
 /// A half's MoE sum: its scatter starts now, after every GPU array committed so far (`halfHop`).
-fn halfMoeSum(sc: *Scope, m: *Dsv41Model, r: seq_split.Rows, part: A) !A {
-    return halfHop(sc, try seqScatter(sc, m, r, part));
+fn halfMoeSum(sc: *Scope, m: *Dsv41Model, r: seq_split.Rows, part: A, scatter: bool) !A {
+    const x = try seqScatter(sc, m, r, part, scatter);
+    return if (scatter) x else halfHop(sc, x);
 }
 
 fn seqFinish(sc: *Scope, sp: *const Spans, r: seq_split.Rows, pf: Staged, mo: A, gather_stream: bool) !void {
-    const local = try hcExpand(sc, pf.x1, mo, &pf.sp);
+    try publishRows(sc, sp, r, pf, try hcExpand(sc, pf.x1, mo, &pf.sp), gather_stream);
+}
+
+/// Reuse the halves' CED handoff on a whole row-split pass. A full
+/// stream still crosses if any replay row could be outside rank 1.
+fn finishWhole(sc: *Scope, m: *Dsv41Model, sp: *const Spans, li: usize, next: bool, r: seq_split.Rows, pf: Staged, local: A) !void {
+    if (forms.of(sp.L).ced and !next and sp.L <= MOE_ROWS and sp.whole.len == 2 and
+        li + 1 == m.ced_split and m.layers[li + 1].comp != null) if (sp.ced) |slot|
+    {
+        const h = Half{ .sp = sp.*, .rows = r };
+        if (replayFits(sp, &h)) {
+            try publishRows(sc, sp, r, pf, local, false);
+            hold(slot, try cedHalf(sc, m, sp, &h, li + 1));
+            if (sp.replay) |out| try replayRows(sc, m, &h, out);
+            return;
+        }
+    };
+    try publishRows(sc, sp, r, pf, local, !next or targetOf(m, sp, li + 1));
+}
+
+fn publishRows(sc: *Scope, sp: *const Spans, r: seq_split.Rows, pf: Staged, local: A, gather_stream: bool) !void {
     // The pass's last layer hands every rank the whole stream and mix. Packed with the mix the stream would be copied
     // whole, so each crosses alone.
     var stream = [2]A{ local, pf.sp.pre };
@@ -7364,6 +7635,10 @@ pub const Spans = struct {
     /// The original grid and the slot of this view's first prefetched span.
     grid: ?struct { at: usize, first: usize, slot: usize = 0 } = null,
     half: ?enum { a, b } = null,
+    /// The rows of the pass this half belongs to: they pick its form.
+    chunk_rows: ?usize = null,
+    /// In a half that the table cut, the whole pass's router dispatch width.
+    parent_rows: ?usize = null,
     /// Final rows of half B whose experts keep the plain split's last call width.
     expert_tail: usize = 0,
     /// A replay tail's first position (`Shared.floor`).
@@ -7371,10 +7646,10 @@ pub const Spans = struct {
     /// two held slots, the last wide layer's whole stream `[L, hc, D]` and FFN mix,
     /// whose row slices `xs` / `pres` hold (none: not one array's slices); empty: no slots.
     whole: []A = &.{},
-    /// An encode pass: where its halves put CED's compressor rows of every span
-    /// (`cedHalf`), gathered in place of the stream. Left none when the halves did not run.
+    /// An encode pass: where row owners put CED's compressor rows of every span
+    /// (`cedHalf`), gathered in place of the stream. Otherwise left none.
     ced: ?*A = null,
-    /// A replaying chunk, with `ced`: where its halves put the rows the decoder replays
+    /// A replaying chunk, with `ced`: where owners put the rows the decoder replays
     /// (`replayRows`), gathered with CED's rows in place of the whole stream.
     replay: ?*ReplayIn = null,
     /// The drafter's main row of each span at each target layer, `[span * targets + target]`; empty: none is taken.
@@ -7387,6 +7662,17 @@ pub const Spans = struct {
     lone: bool = false,
     /// A step begun ahead, and the one that takes it: the tables' rows, which come late.
     late: ?*late_rows.Late = null,
+
+    fn pipelined(sp: *const Spans, m: *const Dsv41Model) bool {
+        return forms.of(sp.L).pipe and sp.half == null and sp.floor == null and sp.span == SPAN and
+            sp.L >= DENSE_ROWS and sp.L <= @min(MOE_ROWS, m.moe_rows / SPAN * SPAN) and
+            sp.whole.len == 2 and m.cfg.hidden_size % 2 == 0;
+    }
+
+    fn scatter(sp: *const Spans) bool {
+        const rows = sp.chunk_rows orelse sp.L;
+        return forms.of(rows).scatter and rows <= MOE_ROWS and sp.floor == null;
+    }
 
     /// Rows `[lo, hi)` of `img`.
     fn imgOf(sp: *const Spans, sc: *Scope, lo: usize, hi: usize) !A {
@@ -7794,7 +8080,7 @@ fn wholeServes(m: *const Dsv41Model, rows: usize, lead: usize) bool {
 }
 
 fn wideCalls(m: *const Dsv41Model, rows: usize) bool {
-    if (promptHalfCut(m, rows, m.span) != null and retainedExpertTail(m, rows) == 0) return true;
+    if (stockHalfCut(m, rows, m.span) != null and retainedExpertTail(m, rows) == 0) return true;
     const group = @max(1, m.moe_rows / m.span) * m.span;
     if (rows > group and !wideExpertShape(&m.cfg, group)) return false;
     return wideExpertShape(&m.cfg, (rows - 1) % group + 1);
@@ -8180,4 +8466,243 @@ test "dsv41_tp solo verify: one window write preserves each query's causal prefi
             for (mlx.mlx_array_data_int32(prefix).?[0..window], 0..) |got, i| try t.expectEqual(ci(keep + i), got);
         }
     }
+}
+
+test "prompt exchange: router crossover, cuts, ragged spans and both Engram grids" {
+    const t = std.testing;
+    defer forms.force(null);
+    var m: Dsv41Model = undefined;
+    m.cfg = rankConfig(&.{ .hidden_size = 5120, .num_experts = 384, .num_experts_per_tok = 6, .moe_intermediate_size = 2304, .num_attention_heads = 64, .dsv4_o_groups = 8 }, 2);
+    m.ced_split = 20;
+    try t.expectEqual(832, pipeCut(1024, 5120));
+    try t.expectEqual(448, pipeCut(512, 10240));
+    try t.expectEqual(1024, pipeCut(2048, 10240));
+    for (512..8193) |n| for ([_]usize{ 1024, 5120, 10240 }) |bytes| {
+        const cut = pipeCut(n, bytes);
+        try t.expect(cut % 64 == 0 and cut >= 64 and n - cut >= 64);
+    };
+    for ([_]u32{ 0, 1 }) |rank| {
+        m.tp = .{ .rank = rank, .size = 2 };
+        forms.force(.{});
+        for ([_]usize{ 1024, 2048, 3072, 4096, 5120, 6144, 6400, 6656, 8192 }) |n| {
+            try t.expectEqual(n >= 4096, sequenceRows(&m, n, SPAN) != null);
+            try t.expectEqual(n >= 6656, promptHalfCut(&m, n, SPAN) != null);
+        }
+        try t.expectEqual(null, promptHalfCut(&m, 6416, SPAN));
+        try t.expectEqual(3328, promptHalfCut(&m, 6417, SPAN).?);
+        forms.force(.{ .cut = true });
+        try t.expectEqual(null, shortCut(&m, 6417, SPAN));
+        for ([_]usize{ 1024, 2047, 2049, 2064, 3073, 6416 - 15 }) |n| try t.expectEqual(null, shortCut(&m, n, SPAN));
+        for ([_]usize{ 2048, 4096, 6144 }) |n| {
+            try t.expectEqual(n / 2, promptHalfCut(&m, n, SPAN).?);
+            for ([_]usize{ n, n + 93, n + 256, 8192 }) |rows| {
+                const r = sequenceRows(&m, rows, SPAN).?;
+                const runs = engramRuns(&m, rows, SPAN, r);
+                const cut = promptHalfCut(&m, rows, SPAN).?;
+                var held: [128]A = @splat(none);
+                var whole: [4]A = @splat(none);
+                const sp = spansOf(&held, (rows + SPAN - 1) / SPAN, SPAN, rows, 0);
+                for (halfViews(&sp, cut, rank, &whole), runs) |v, run| {
+                    try t.expectEqual(rows, v.sp.chunk_rows.?);
+                    try t.expectEqual(run[0], v.sp.p0 + v.rows.start);
+                    try t.expectEqual(run[1], v.sp.p0 + v.rows.end);
+                }
+            }
+        }
+    }
+}
+
+test "prompt exchange: CPU pair compares every word and catches five bad exchanges" {
+    const pair = @import("../pair_test.zig");
+    const t = std.testing;
+    defer forms.force(null);
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const Case = struct {
+        s: S,
+        n: usize,
+        form: forms.Form,
+
+        pub fn run(c: @This(), rank: u32, check: bool) !void {
+            forms.force(c.form);
+            var m: Dsv41Model = undefined;
+            m.s = c.s;
+            m.act = .bfloat16;
+            m.cfg = .{ .hidden_size = 5120, .num_experts = 384 };
+            m.tp = .{ .rank = rank, .size = 2 };
+            m.ced_split = 20;
+            var sc = Scope.init(t.allocator, c.s);
+            defer sc.deinit();
+            const n = c.n;
+            const data = try t.allocator.alloc(f32, n * 8);
+            defer t.allocator.free(data);
+            for (data, 0..) |*x, i| x.* = @floatFromInt((i * (11 + @as(usize, rank) * 12) + 37 * rank) % 97);
+            const part = try sc.astype(try sc.keep(mlx.mlx_array_new_data(data.ptr, &.{ ci(n), 8 }, 2, .float32)), .bfloat16);
+            const ref = try tpSum(&sc, &m, part);
+            const seq = sequenceRows(&m, n, SPAN);
+            var actual: A = undefined;
+            var broken: A = undefined;
+            var want = ref;
+            if (c.form.cut) {
+                const cut = promptHalfCut(&m, n, SPAN).?;
+                var held: [128]A = @splat(none);
+                var whole: [4]A = @splat(none);
+                const sp = spansOf(&held, (n + SPAN - 1) / SPAN, SPAN, n, 0);
+                var all: [2]A = undefined;
+                for (halfViews(&sp, cut, rank, &whole), &all) |v, *out| {
+                    const x = try sc.slice(part, 0, v.sp.p0, v.sp.p0 + v.sp.L);
+                    const y = try v.expertSum(&sc, &m, x);
+                    out.* = try seqGatherOne(&sc, v.rows, v.sp.L, y);
+                }
+                actual = try joinRows(&sc, &all);
+                broken = try joinRows(&sc, &.{ all[1], all[0] });
+            } else if (c.form.pipe) {
+                const p: PipeDown = .{ .whole = part };
+                const result = try pipeSums(&sc, &m, seq, c.form.scatter, &p, n);
+                actual = try joinRows(&sc, &result.parts);
+                const left = try sc.slice(actual, 1, 0, 4);
+                broken = try sc.concat(&.{ left, left }, 1);
+                if (seq) |r| {
+                    actual = try seqGatherOne(&sc, r, n, actual);
+                    broken = try seqGatherOne(&sc, r, n, broken);
+                }
+            } else if (c.form.ced) {
+                const r = seq.?;
+                const local = try sumStrip(&sc, &m, try padRows(&sc, part, 2 * r.width));
+                var whole = [2]A{ local, try sc.astype(local, .float32) };
+                var replay: ReplayIn = .{ .rows = 128 };
+                defer replay.deinit();
+                var h: Half = .{ .rows = r, .sp = spansOf(&.{}, 0, SPAN, n, 0) };
+                h.sp.whole = &whole;
+                h.sp.replay = &replay;
+                try t.expect(replayFits(&h.sp, &h));
+                var projection: [1]A = undefined;
+                try halfGather(&sc, &h.sp, r, &.{try sc.slice(local, 0, 0, r.len())}, &projection);
+                try replayRows(&sc, &m, &h, &replay);
+                want = try sc.slice(ref, 0, n - replay.rows, n);
+                if (check) {
+                    try t.expect(try pair.same(ref, projection[0]));
+                    try t.expect(try pair.same(want, replay.x));
+                    try t.expect(try pair.same(try sc.astype(want, .float32), replay.pre));
+                }
+                // A plausible off-by-one in the packed replay.
+                h.rows.end -= 1;
+                try replayRows(&sc, &m, &h, &replay);
+                if (check) try t.expect(!try pair.same(want, replay.x));
+                return;
+            } else if (c.form.scatter) {
+                const r = seq.?;
+                const full = try padRows(&sc, part, 2 * r.width);
+                want = try sumStrip(&sc, &m, full);
+                actual = try seqSumCross(&sc, &m, true, full);
+                // Send the local rows in place of the other owner's.
+                const mine = try sc.slice(full, 0, r.start, r.start + r.width);
+                broken = try seqSumCross(&sc, &m, true, try joinRows(&sc, &.{ mine, mine }));
+            } else {
+                const r = seq.?;
+                const local = try seqScatter(&sc, &m, r, part, false);
+                actual = try seqGatherOne(&sc, r, n, local);
+                const other = seq_split.Rows.init(n, SPAN, 1 - rank);
+                const wrong = try sc.slice(ref, 0, other.start, other.end);
+                broken = try seqGatherOne(&sc, r, n, wrong);
+            }
+            if (check) {
+                try t.expect(try pair.same(want, actual));
+                try t.expect(!try pair.same(want, broken));
+            }
+        }
+    };
+    for ([_]Case{
+        .{ .s = s, .n = 2048, .form = .{ .cut = true } },
+        .{ .s = s, .n = 4189, .form = .{ .cut = true } },
+        .{ .s = s, .n = 6144, .form = .{ .cut = true } },
+        .{ .s = s, .n = 4189, .form = .{ .cut = true, .scatter = true } },
+        .{ .s = s, .n = 1024, .form = .{ .pipe = true } },
+        .{ .s = s, .n = 2048, .form = .{ .pipe = true } },
+        .{ .s = s, .n = 4096, .form = .{ .pipe = true } },
+        .{ .s = s, .n = 5183, .form = .{ .pipe = true, .scatter = true } },
+        .{ .s = s, .n = 4096, .form = .{ .scatter = true } },
+        .{ .s = s, .n = 4189, .form = .{ .ced = true } },
+    }) |c| try pair.cpuExchange(s, c);
+}
+
+test "prompt exchange: down bands keep offsets, counts, scales and expert order" {
+    const t = std.testing;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var sc = Scope.init(t.allocator, s);
+    defer sc.deinit();
+    const tags = [_]u32{ 0, 0, 3, 0, 3, 2, 1, 0, 4, 383, 17, 0 };
+    const bank = Bank{
+        .w = try sc.reshape(try sc.arange(0, 384 * 8 * 4), &.{ 384, 8, 4 }),
+        .s = try sc.reshape(try sc.arange(0, 384 * 8), &.{ 384, 8, 1 }),
+    };
+    const halves = try bandBank(&sc, &bank);
+    const t0 = gather_nax.Tiles{ .tiles = try sc.keep(mlx.mlx_array_new_data(&tags, &.{12}, 1, .uint32)), .count = try sc.u(3), .max_tiles = 3, .bm = 64 };
+    for ([_]u32{ 0, 1 }) |band| {
+        const tt = try bandTiles(&sc, t0, band);
+        try mlx.check(mlx.mlx_array_eval(tt.tiles));
+        const values = mlx.mlx_array_data_uint32(tt.tiles) orelse return error.NoData;
+        for (0..3) |i| {
+            const at = i * 4;
+            const e = tags[at + 1];
+            const id = values[at + 1];
+            try t.expectEqual(2 * e + band, id);
+            try t.expectEqual(tags[at], values[at]);
+            try t.expectEqual(tags[at + 2], values[at + 2]);
+            try t.expectEqual(0, values[at + 3]);
+            for ([_]A{ bank.w, bank.s }, [_]A{ halves.w, halves.s }) |full, half| {
+                const expected = try sc.slice(try sc.slice(full, 0, e, e + 1), 1, band * 4, band * 4 + 4);
+                const found = try sc.slice(half, 0, id, id + 1);
+                try t.expect(try @import("../pair_test.zig").same(expected, found));
+            }
+        }
+    }
+}
+
+test "prompt exchange: NAX router words at 512, 1024 and 1536 owner rows" {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const t = std.testing;
+    var sc = Scope.init(t.allocator, mlx.gpuStream());
+    defer sc.deinit();
+    const data = try t.allocator.alloc(f32, 3072 * 5120);
+    defer t.allocator.free(data);
+    var prng: std.Random.DefaultPrng = .init(41);
+    for (data) |*x| x.* = prng.random().float(f32) - 0.5;
+    const xs = try sc.astype(try sc.keep(mlx.mlx_array_new_data(data.ptr, &.{ 3072, 5120 }, 2, .float32)), .bfloat16);
+    const w = try sc.astype(try sc.keep(mlx.mlx_array_new_data(data[257..].ptr, &.{ 384, 5120 }, 2, .float32)), .float16);
+    try t.expectEqual(null, try ggemm.routerForRows(sc.s, try sc.slice(xs, 0, 0, 512), w, 1024));
+    for ([_]usize{ 2048, 3072 }) |n| {
+        const full = try sc.keep((try ggemm.router(sc.s, try sc.slice(xs, 0, 0, n), w)).?);
+        for ([_]usize{ n / 4, n / 2 }) |width| {
+            const start = n - width;
+            const ref = try sc.slice(full, 0, start, n);
+            const owner = try sc.slice(xs, 0, start, n);
+            const out = try sc.keep((try ggemm.routerForRows(sc.s, owner, w, @intCast(n))).?);
+            try t.expect(try @import("../pair_test.zig").same(ref, out));
+        }
+    }
+}
+
+/// Check every expert output before any sum, with both ranks' real
+/// fixture banks. Also reject a repeated left half of the down product.
+pub fn checkPipeDown(m: *Dsv41Model) !void {
+    const t = std.testing;
+    const same = @import("../pair_test.zig").same;
+    var sc = Scope.init(t.allocator, m.s);
+    defer sc.deinit();
+    const ly = &m.layers[0];
+    const data = try t.allocator.alloc(f32, 1024 * m.cfg.hidden_size);
+    defer t.allocator.free(data);
+    var prng: std.Random.DefaultPrng = .init(4107);
+    for (data) |*x| x.* = prng.random().float(f32) - 0.5;
+    const h = try sc.astype(try sc.keep(mlx.mlx_array_new_data(data.ptr, &.{ 1024, ci(m.cfg.hidden_size) }, 2, .float32)), m.act);
+    const routes = try routePrompt(&sc, m, ly, try gateLogits(&sc, m, ly, h), none);
+    const ref = try moePartial(&sc, m, ly, h, routes.idx, routes.wts);
+    const p = try PipeDown.init(&sc, m, ly, .{ .h = h, .idx = routes.idx, .wts = routes.wts });
+    try t.expect(p == .bands);
+    const left = try p.columns(&sc, 0);
+    const right = try p.columns(&sc, 1);
+    try t.expect(try same(ref, try sc.concat(&.{ left, right }, 1)));
+    try t.expect(!try same(ref, try sc.concat(&.{ left, left }, 1)));
 }

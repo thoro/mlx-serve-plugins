@@ -143,7 +143,7 @@ pub const Group = struct {
     }
 };
 
-fn same(a: A, b: A) !bool {
+pub fn same(a: A, b: A) !bool {
     if (mlx.mlx_array_dtype(a) != mlx.mlx_array_dtype(b) or !std.mem.eql(c_int, mlx.getShape(a), mlx.getShape(b))) return false;
     for ([_]A{ a, b }) |x| try mlx.check(mlx.mlx_array_eval(x));
     const n = mlx.mlx_array_size(a) * mlx.mlx_array_itemsize(a);
@@ -850,22 +850,8 @@ fn fewRows(comptime P: type, pair: *Pair(P), halves: [2][2]dsv41.Lin, rows: usiz
 pub fn engramLink() !void {
     const s = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
-    Group.cpu = s;
-    defer Group.cpu = null;
-    defer Group.leave();
-    defer dsv41.clusterHooks().* = .{};
-    dsv41.clusterHooks().* = .{
-        .tp_sum = struct {
-            fn call(x: A) !A {
-                return Group.combine(x, false);
-            }
-        }.call,
-        .tp_gather = struct {
-            fn call(x: A) !A {
-                return Group.combine(x, true);
-            }
-        }.call,
-    };
+    cpuHooks(s);
+    defer endCpu();
     var sc = dsv41.Scope.init(testing.allocator, s);
     defer sc.deinit();
     var rnd: std.Random.DefaultPrng = .init(1227);
@@ -2568,4 +2554,134 @@ pub fn pictures(comptime P: type, comptime pack: anytype, comptime tables: bool)
 
 fn pictureStep(comptime P: type, m: *P.Model, slot: u32, ids: []const u32, pos: usize, media: ?A) !A {
     return P.seen(m, slot, ids, pos, media orelse return P.forward(m, slot, ids, pos, .last_row, null));
+}
+
+fn cpuHooks(s: mlx.mlx_stream) void {
+    Group.cpu = s;
+    dsv41.clusterHooks().* = .{
+        .tp_sum = struct {
+            fn call(x: A) !A {
+                return Group.combine(x, false);
+            }
+        }.call,
+        .tp_gather = struct {
+            fn call(x: A) !A {
+                return Group.combine(x, true);
+            }
+        }.call,
+    };
+}
+
+fn endCpu() void {
+    dsv41.clusterHooks().* = .{};
+    Group.leave();
+    Group.cpu = null;
+}
+
+fn sameCalls() !void {
+    try testing.expectEqualSlices(u8, Group.calls[0].items, Group.calls[1].items);
+    try testing.expect(Group.calls[0].items.len != 0);
+    for (Group.parts[0].items, Group.parts[1].items) |x, y| {
+        try testing.expectEqual(mlx.mlx_array_dtype(x), mlx.mlx_array_dtype(y));
+        try testing.expectEqualSlices(c_int, mlx.getShape(x), mlx.getShape(y));
+    }
+}
+
+/// Both rank programs exercise the real prompt exchanges. Also run a
+/// final checked pass after convergence so a terminal output gets tested.
+pub fn cpuExchange(s: mlx.mlx_stream, program: anytype) !void {
+    cpuHooks(s);
+    defer endCpu();
+    var check = false;
+    for (0..10) |_| {
+        for (0..2) |r| {
+            Group.begin(r);
+            try program.run(@as(u32, @intCast(r)), check);
+        }
+        try sameCalls();
+        if (check) return testing.expect(try Group.settled());
+        check = try Group.settled();
+    }
+    return error.NoConvergence;
+}
+
+/// NAX fixture. Compare both final logits and everything the next step
+/// can observe. The release fixture has a smaller K than the real router.
+pub fn promptExchange(comptime P: type, comptime pack: anytype) !void {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const forms = @import("deepseek_v41/prompt/forms.zig");
+    defer forms.force(null);
+    var pair: Pair(P) = undefined;
+    try pair.open(pack, false);
+    defer pair.close();
+    for (pair.ranks) |m| {
+        m.mdl.span = dsv41.SPAN;
+        try testing.expectEqual(3, m.mdl.ced_split.?);
+        try testing.expect(m.mdl.layers[3].comp != null);
+        try dsv41.checkPipeDown(m.mdl);
+    }
+    const Program = struct {
+        prompt: []const u32,
+        logits: [2]A = @splat(.{ .ctx = null }),
+        states: [2]u64 = undefined,
+        baseline: [3]usize = undefined,
+
+        fn run(p: *@This(), r: usize, m: *P.Model) !void {
+            P.dist.* = Group.ops(@intCast(r));
+            const st = try P.start(m, 1);
+            defer P.table.release_slot.?(m, 1);
+            const y = try dsv41.extendLast(m.mdl, std.heap.c_allocator, st, p.prompt, .{});
+            if (p.logits[r].ctx != null) _ = mlx.mlx_array_free(p.logits[r]);
+            p.logits[r] = y;
+            try mlx.check(mlx.mlx_array_eval(y));
+            p.states[r] = try digest(m.mdl, st);
+        }
+
+        fn free(p: *@This()) void {
+            for (p.logits) |y| if (y.ctx != null) {
+                _ = mlx.mlx_array_free(y);
+            };
+        }
+
+        fn compare(p: *@This(), models: *Pair(P), form: forms.Form) !void {
+            Group.leave();
+            forms.force(form);
+            errdefer std.debug.print("prompt exchange: {d} rows, {any}\n", .{ p.prompt.len, form });
+            var other: @This() = .{ .prompt = p.prompt };
+            defer other.free();
+            try models.settle(&other);
+            try sameCalls();
+            try testing.expect(!std.meta.eql(p.baseline, bytes()));
+            for (p.logits, other.logits) |a, b| try testing.expect(try same(a, b));
+            try testing.expectEqualSlices(u64, &p.states, &other.states);
+        }
+
+        fn bytes() [3]usize {
+            var n = [3]usize{ 0, 0, 0 };
+            for (Group.calls[0].items, Group.parts[0].items) |op, x| {
+                n[0] += 1;
+                n[if (op == 'S') @as(usize, 1) else 2] += mlx.mlx_array_size(x) * mlx.mlx_array_itemsize(x);
+            }
+            return n;
+        }
+    };
+    var ids: [4096]u32 = undefined;
+    for (&ids, 0..) |*id, i| id.* = @intCast((37 * i + i / 17) % 251);
+    for ([_]usize{ 1024, 2048, 4096 }) |n| {
+        Group.leave();
+        forms.force(.{});
+        var base: Program = .{ .prompt = ids[0..n] };
+        defer base.free();
+        try pair.settle(&base);
+        try sameCalls();
+        base.baseline = Program.bytes();
+        try base.compare(&pair, .{ .pipe = true });
+        if (n >= 2048) {
+            try base.compare(&pair, .{ .cut = true });
+            try base.compare(&pair, .{ .cut = true, .scatter = true });
+            try base.compare(&pair, .{ .scatter = true });
+            try base.compare(&pair, .{ .ced = true });
+            try base.compare(&pair, .{ .pipe = true, .scatter = true, .ced = true });
+        }
+    }
 }

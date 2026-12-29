@@ -582,7 +582,11 @@ while the table lies in memory: 64 rows are sampled before each read, and with m
 
 `DSV41TP_PROMPT_SEG` is `1` unless set; `0` gives a prompt's experts of 1,024 to 6,143 rows a call the schedule of 0.6.17 again.
 
-Both Macs need the same values, and any other refuses the load. Neither changes a word.
+`DSV41TP_PROMPT_FORMS` is `1` unless set; `0` runs every prompt pass in its plain form. The forms are lines of one table, by the rows of the pass, in
+`src/deepseek_v41/prompt/forms.zig`: whether the pass is cut in two halves, and how its sums cross between the Macs. The table is empty in this version,
+so both values do the same.
+
+Both Macs need the same values, and any other refuses the load. The first two change no word.
 
 Two M5 Ultra with 80 GPU cores each, 29 December, new texts behind a kept chat of 30,000 tokens, each read once with every setting, in one load of a trial
 build, not in this version. Time to the first token, and what each saves by itself, with half of the 95 % range:
@@ -606,7 +610,7 @@ Against 0.5.1 without any setting, each of these can change the tokens of a repl
 
 `DSV41TP_EXPERT_VOTE`, `DSV41TP_START`, `DSV41TP_SAMPLED`, `DSV41TP_ROWS`, `DSV41TP_GAP`,
 `DSV41TP_TOGETHER`, `DSV41TP_INDEX`, `DSV41TP_INDEX_LONG`, `DSV41TP_TABLES`, `DSV41TP_ROWS_ONCE`, `DSV41TP_ROW_STEPS`,
-`DSV41TP_PROMPT_END_KERNELS`, `DSV41TP_HELD_ROWS` and `DSV41TP_PROMPT_SEG` are the only variables left. The others have no effect.
+`DSV41TP_PROMPT_END_KERNELS`, `DSV41TP_HELD_ROWS`, `DSV41TP_PROMPT_SEG` and `DSV41TP_PROMPT_FORMS` are the only variables left. The others have no effect.
 
 ## How it is split
 
