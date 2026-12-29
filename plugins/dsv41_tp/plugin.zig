@@ -1709,6 +1709,7 @@ const head4_test = @import("src/head4_test.zig");
 const ahead_test = @import("src/ahead_test.zig");
 const together_test = @import("src/together_test.zig");
 const group_test = @import("src/group_test.zig");
+const law_test = @import("src/law_test.zig");
 const inside_test = if (inside.known) @import("src/inside_test.zig") else struct {};
 
 fn noCollective(_: ?*anyopaque, _: abi.Array, _: *abi.Array) callconv(.c) Verdict {
@@ -2219,6 +2220,10 @@ test "dsv41_tp drawn pair: mixed rounds, changing membership and reuse" {
 
 test "dsv41_tp drawn chat: registered step_group offers drafts under the shared suppress mask" {
     try pair_test.cpuFixture(Driven, .chat);
+}
+
+test "dsv41_tp drawn replies: 1,500 rounds through step_group keep the model's own probabilities, the same words on both ranks" {
+    try law_test.replies(Driven);
 }
 
 test "dsv41_tp group: CPU ranks agree on mixed drafts and rewind each slot to its own prefix" {
