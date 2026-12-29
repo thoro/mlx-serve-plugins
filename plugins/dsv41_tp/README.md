@@ -198,6 +198,15 @@ The vote acts only in rounds of 33 rows and more. One user never has that many, 
 
 Prompts of 256K and 512K tokens were last measured for [`pair-20261227`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261227).
 
+## Changes from 0.6.16 to 0.6.17
+
+For the server commit in [`MLX_SERVE_REF`](MLX_SERVE_REF). Use it only with that server.
+
+- **17 users and more with drafts: 3.7 to 3.9 % more tokens a second**, measured in a trial build. A round takes about 8.5 ms longer each time its rows
+  pass a multiple of 16. The plugin learns that price while it runs and moves a round's end to such a step where that brings more tokens a second. The
+  rounds are cut elsewhere, so words can change. `DSV41TP_ROW_STEPS=0` turns it off; it must be the same on both Macs. The numbers are under
+  [A setting](#a-setting).
+
 ## Changes from 0.6.14 to 0.6.16
 
 For the server commit in [`MLX_SERVE_REF`](MLX_SERVE_REF). Use it only with that server. 0.6.15 is the number of a draft for another collection of plugins.
