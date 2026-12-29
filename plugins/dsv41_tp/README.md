@@ -210,6 +210,8 @@ For the server commit in [`MLX_SERVE_REF`](MLX_SERVE_REF). Use it only with that
     tokens, 46 of 569 with 3,000, 132 of 1,084 with 8,000. `DSV41TP_HELD_ROWS=0` turns it off.
   - Passes of 1,024 to 6,143 rows run their experts on the schedule of the longer ones: 4 ms less with 1,100 new tokens, 15 with 3,000.
     `DSV41TP_PROMPT_SEG=0` turns it off.
+- **Prompts of 2,500 to 6,400 new tokens run in the form that was fastest at their size**: 24 ms less of 509 with 3,000 new tokens, 64 of 657 with 4,200, 76 of
+  724 with 5,000, 112 of 877 with 6,200, in one load of a trial build with the changes above. `DSV41TP_PROMPT_FORMS=0` turns it off.
 
 All settings must be the same on both Macs. The numbers are under [A setting](#a-setting).
 
@@ -586,8 +588,9 @@ while the table lies in memory: 64 rows are sampled before each read, and with m
 `DSV41TP_PROMPT_SEG` is `1` unless set; `0` gives a prompt's experts of 1,024 to 6,143 rows a call the schedule of 0.6.17 again.
 
 `DSV41TP_PROMPT_FORMS` is `1` unless set; `0` runs every prompt pass in its plain form. The forms are lines of one table, by the rows of the pass, in
-`src/deepseek_v41/prompt/forms.zig`: whether the pass is cut in two halves, and how its sums cross between the Macs. The table is empty in this version,
-so both values do the same.
+`src/deepseek_v41/prompt/forms.zig`: whether the pass is cut in two halves, and how its sums cross between the Macs. A form has a line only where it was surely
+faster at two neighbouring sizes. In a test on a small pack no form changed a bit of the logits or the kept state at 1,024, 2,048 and 4,096 rows, and on the
+pair every first token was the same (144 of 144).
 
 `DSV41TP_WHOLE_TAIL` is `1` unless set; `0` gives a prompt's last 512 to 1,706 rows behind a multiple of 8,192 a pass of their own, as up to 0.6.17. That
 cut came from a server whose prompts ran in chunks of 8,192 rows: MLX multiplies so few rows by the router's weights in another order of additions, and
@@ -618,6 +621,22 @@ one of 30,000, whose end falls into the range at 3,500 and 4,200 new tokens and 
 | 3,500 | 558.2 ms | +82.6 ± 3.8 | 2,772 + 728 |
 | 4,200 | 657.4 ms | +73.4 ± 2.4 | 2,772 + 1,428 |
 | 5,000 | 723.6 ms | -4.9 ± 3.2 | 5,000 |
+
+The forms by size, same load, ms to the first token against the plain form. The table takes the bold one; at 1,500 and 2,000 new tokens no form was faster:
+
+| New tokens | Plain | Cut in halves, each Mac sends only the rows the other owns | Whole, the same, and behind layer 19 only the rows still needed |
+|---|---|---|---|
+| 2,500 | 452.0 ms | **-2.6 ± 1.7** | does not act |
+| 3,000 | 509.4 ms | **-23.6 ± 2.6** | does not act |
+| 3,500 | 558.2 ms | -14.5 ± 3.8 | **-35.9 ± 3.8** |
+| 4,090 | 625.2 ms | **-50.6 ± 3.6** | -31.5 ± 3.6 |
+| 4,200 | 657.4 ms | **-63.9 ± 2.0** | -46.0 ± 2.0 |
+| 5,000 | 723.6 ms | **-75.6 ± 3.2** | -44.2 ± 3.2 |
+| 5,600 | 785.0 ms | **-70.0 ± 7.0** | -46.1 ± 7.0 |
+| 6,200 | 876.5 ms | **-111.6 ± 10.3** | -53.0 ± 10.3 |
+
+From 6,417 rows on a pass has halves of its own and no line. There the second column's exchange alone gave -4.2 ± 1.9 ms at 7,000 new tokens and -3.3 ± 1.8 at
+8,000, and +14.0 ± 10.9 at 8,000 in another load.
 
 In the log of real agents' prompts of that day the cut ones with 1,800 to 32,768 new tokens took 50 ms longer than others of their length (95 % range 42 to
 58, 225 of 1,770 prompts).

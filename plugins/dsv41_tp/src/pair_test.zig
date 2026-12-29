@@ -2681,6 +2681,7 @@ pub fn promptExchange(comptime P: type, comptime pack: anytype) !void {
             try base.compare(&pair, .{ .cut = true, .scatter = true });
             try base.compare(&pair, .{ .scatter = true });
             try base.compare(&pair, .{ .ced = true });
+            try base.compare(&pair, .{ .scatter = true, .ced = true });
             try base.compare(&pair, .{ .pipe = true, .scatter = true, .ced = true });
         }
     }

@@ -1,5 +1,5 @@
 //! How a prompt's pass runs, by its rows: whether it is cut in two halves where it would run whole, and how its sums cross between the Macs. One
-//! table for all of it, to be filled from a run of the pair that reads the same texts in every form. On the release fixture no form changed a bit of the
+//! table for all of it, from a run of the pair that read the same texts in every form (`table`). On the release fixture no form changed a bit of the
 //! logits or the kept state at 1,024, 2,048 and 4,096 rows (M5 Ultra, 29 December).
 //! `DSV41TP_PROMPT_FORMS`, 1 unless set, 0 for the plain form at every size; both Macs must have the same.
 
@@ -20,8 +20,21 @@ pub const Form = struct {
 
 pub const Line = struct { from: usize, form: Form };
 
-/// A line holds from its rows on up to the next line. Below the first a pass keeps the plain form. Empty until the pair has been timed.
-const table = [_]Line{};
+/// A line holds from its rows on up to the next line. Below the first a pass keeps the plain form.
+/// Two M5 Ultra, 29 December, 1,500 to 8,000 new tokens behind a kept chat of 33,200, one load, ms to the first token against the plain form, 95 %:
+/// cut and scatter -2.6 (1.7) at 2,500, -23.6 (2.6) at 3,000, -14.5 (3.8) at 3,500, -50.6 (3.6) at 4,090, -63.9 (2.0) at 4,200, -75.6 (3.2) at 5,000,
+/// -70.0 (7.0) at 5,600, -111.6 (10.3) at 6,200; scatter and ced -35.9 (3.8) at 3,500, -31.5 (3.6) at 4,090, less than the cut from there on.
+/// A line stands only where its form was surely faster at two neighbouring sizes. No form was at 1,500 and 2,000. At 8,000 scatter alone was 3.3 ms (1.8)
+/// faster here and 14 (11) slower in another load, so nothing is sure there.
+const table = [_]Line{
+    .{ .from = 2496, .form = .{ .cut = true, .scatter = true } },
+    // From here on the Macs share an uncut pass's rows, which scatter and ced need.
+    .{ .from = 3329, .form = .{ .scatter = true, .ced = true } },
+    // From here on the first half has 2,048 rows, as at 4,090. The two forms' times cross at about 3,810 (calculated).
+    .{ .from = 3840, .form = .{ .cut = true, .scatter = true } },
+    // Past the cut's last rows: a longer pass has halves of its own.
+    .{ .from = 6417, .form = .{} },
+};
 
 /// What the ranks compare for a setting that is neither 0 nor 1.
 pub const unknown = narrow.unknown;
@@ -82,6 +95,17 @@ test "dsv41_tp prompt forms: a line holds up to the next one, and off is the pla
         set(on);
         for ([_]usize{ 1, 1500, 3000, 6200, 8000, 32768 }) |rows| try t.expectEqual(pick(on, &table, rows), of(rows));
     }
+}
+
+test "dsv41_tp prompt forms: each size the pair was timed at has the form that was surely fastest there" {
+    const t = std.testing;
+    defer set(false);
+    set(true);
+    const cut: Form = .{ .cut = true, .scatter = true };
+    const shared: Form = .{ .scatter = true, .ced = true };
+    // New tokens. The last four are a step of their own.
+    for ([_]usize{ 1500, 2000, 2500, 3000, 3500, 4090, 4200, 5000, 5600, 6200, 7000, 8000 }, [_]Form{ .{}, .{}, cut, cut, shared, cut, cut, cut, cut, cut, .{}, .{} }) |tokens, want|
+        try t.expectEqual(want, of(tokens - 4));
 }
 
 test "dsv41_tp prompt forms: the table's lines ascend, and none asks for what a cut pass cannot do" {
