@@ -2586,13 +2586,15 @@ const Chat = struct {
 
     /// The rows are what MLX holds, `rows` of them; the windows and open groups of every state are small beside them.
     fn expectRows(c: *const Chat, rows: usize) !void {
+        // Metal rounds each buffer up to a page of 16 KB, which nobody is billed for. One copy of the rows is seven times this.
+        const pages: usize = if (mlx.metalKernelsAvailable()) 4 * 16384 else 0;
         for (0..200) |_| {
             _ = mlx.mlx_synchronize(c.m.s);
-            if (active() - c.base <= c.billed()) break;
+            if (active() - c.base <= c.billed() + pages) break;
             kit.util.crt.sleepMs(1);
         }
         errdefer std.debug.print("chat: {d} rows, {d} bytes held, {d} billed\n", .{ rows, active() - c.base, c.billed() });
-        try testing.expect(active() - c.base <= c.billed());
+        try testing.expect(active() - c.base <= c.billed() + pages);
         try testing.expect(active() - c.base >= rows * c.row);
         // The buffers grow by a quarter.
         try testing.expect(c.billed() <= rows * c.row * 5 / 4 + 600_000);
