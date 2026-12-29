@@ -24,6 +24,7 @@ const early_work = @import("src/deepseek_v41/start.zig");
 const narrow = @import("src/deepseek_v41/narrow.zig");
 const group_index = @import("src/deepseek_v41/group_index.zig");
 const few_rows = @import("src/deepseek_v41/prompt/few_rows.zig");
+const held_rows = @import("src/deepseek_v41/prompt/held_rows.zig");
 const tables = @import("src/deepseek_v41/tables.zig");
 const gap = @import("src/deepseek_v41/gap.zig");
 const inside = @import("src/deepseek_v41/inside.zig");
@@ -507,6 +508,17 @@ const Later = packed struct(u8) {
     };
 };
 
+/// And those that stand beside the drafter in its byte.
+const Beside = packed struct(u8) {
+    drafts: bool,
+    held_rows: u2,
+    _: u5 = 0,
+
+    const names = .{
+        .{ "held_rows", "DSV41TP_HELD_ROWS" },
+    };
+};
+
 /// Whether this load drafts: the pack parsed with a drafter and this launch did not turn it off.
 fn drafting(ctx: *const abi.LoadCtx) bool {
     return config.drafts(ctx.parsed) and config.draftsAllowed(ctx.settings_json.slice());
@@ -539,7 +551,8 @@ fn agreeToLoad(mine: Readiness, drafts: bool, out: *Verdict) !?usize {
         .tables = @truncate(tables.read()),
         .row_steps = @truncate(row_steps.read()),
     };
-    const more = [4]u8{ @intFromBool(drafts), by_kind, rows_once, @bitCast(later) };
+    const beside: Beside = .{ .drafts = drafts, .held_rows = @truncate(held_rows.read()) };
+    const more = [4]u8{ @bitCast(beside), by_kind, rows_once, @bitCast(later) };
     const row = [check_words]i32{ check_magic, @bitCast(plan_word), @bitCast(more), expert_vote.Setting.requested().word(), kernels[0], kernels[1], @bitCast(switches), @backingInt(mine) };
     var all: [2 * check_words]i32 = undefined;
     try gatherWords(&row, &all);
@@ -561,11 +574,13 @@ fn agreeToLoad(mine: Readiness, drafts: bool, out: *Verdict) !?usize {
             out.* = Verdict.refuse(.unsupported, "dsv41_tp: DSV41TP_ROWS_ONCE must be 0 or 1, the same on both Macs");
             return null;
         }
-        const theirs_later: Later = @bitCast(theirs_more[3]);
-        inline for (Later.names) |x| if (@field(theirs_later, x[0]) != @field(later, x[0]) or @field(later, x[0]) > 1) {
-            out.* = Verdict.refuse(.unsupported, "dsv41_tp: " ++ x[1] ++ " must be 0 or 1, the same on both Macs");
-            return null;
-        };
+        inline for (.{ later, beside }, .{ theirs_more[3], theirs_more[0] }) |here, byte| {
+            const there: @TypeOf(here) = @bitCast(byte);
+            inline for (@TypeOf(here).names) |x| if (@field(there, x[0]) != @field(here, x[0]) or @field(here, x[0]) > 1) {
+                out.* = Verdict.refuse(.unsupported, "dsv41_tp: " ++ x[1] ++ " must be 0 or 1, the same on both Macs");
+                return null;
+            };
+        }
         if (peer[2] != row[2]) {
             out.* = Verdict.refuse(.unsupported, "dsv41_tp: one Mac loads the pack's drafter and the other does not: give the model the same mtp setting on both");
             return null;
@@ -1766,6 +1781,7 @@ test "dsv41_tp: one rank's refusal refuses the load on both, by name, before a w
     defer narrow.set(false);
     defer group_index.set(false);
     defer few_rows.set(false);
+    defer held_rows.set(false);
     defer group_index.setLong(false);
     defer tables.set(false);
     defer row_steps.set(false);
@@ -1785,6 +1801,14 @@ test "dsv41_tp: one rank's refusal refuses the load on both, by name, before a w
     try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
     try testing.expectEqual(Verdict.Code.unsupported, out.code);
     try testing.expect(std.mem.indexOf(u8, out.why.slice(), "mtp setting") != null);
+    // The settings beside the drafter in its byte, two bits each.
+    inline for (Beside.names, 0..) |x, i| {
+        out = .ok;
+        dist.all_gather = fakeGatherAt(check_words - 3, 1 << (1 + 2 * i));
+        try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
+        try testing.expectEqual(Verdict.Code.unsupported, out.code);
+        try testing.expect(std.mem.indexOf(u8, out.why.slice(), x[1]) != null);
+    }
     // The order of many users' index work stands above it in the same word.
     out = .ok;
     dist.all_gather = fakeGatherAt(check_words - 3, 1 << 8);
@@ -1955,6 +1979,7 @@ test "dsv41_tp: two Macs that would pick different kernels refuse the load by na
     defer narrow.set(false);
     defer group_index.set(false);
     defer few_rows.set(false);
+    defer held_rows.set(false);
     defer group_index.setLong(false);
     defer tables.set(false);
     defer row_steps.set(false);
@@ -2414,6 +2439,7 @@ test {
     _ = @import("src/deepseek_v41/prompt/seq_split.zig");
     _ = @import("src/deepseek_v41/prompt/chunk_plan.zig");
     _ = few_rows;
+    _ = held_rows;
     _ = tables;
     _ = @import("src/wide_tail.zig");
     _ = @import("src/deepseek_v41/prompt/dense_tiles.zig");

@@ -17,6 +17,7 @@ const QuantMode = @import("mlx_serve").quant.params.QuantMode;
 const eg_read = @import("prompt/engram_read.zig");
 const edir = @import("prompt/engram_direct.zig");
 const edec = @import("decode/engram_decode.zig");
+const held_rows = @import("prompt/held_rows.zig");
 
 pub const Positions = [2][2]usize;
 
@@ -722,12 +723,28 @@ pub const Table = struct {
 
     /// `heldMapping` where it is the quicker way for the `ids` at `pos`: many rows, and at most 3 of a sample of 64 not in
     /// the page cache. A row that is not there is read by its fault, the same bytes, but that is dearer than a `pread`.
-    fn quickMapping(self: *const Table, ids: []const u32, pos: []const u32) ?eg_read.Mapping {
+    /// No `pos`: all of them.
+    fn quickMapping(self: *const Table, ids: []const u32, pos: ?[]const u32) ?eg_read.Mapping {
         var sample: [64]u32 = undefined;
-        if (pos.len < 4 * sample.len) return null;
+        const n = if (pos) |p| p.len else ids.len;
+        if (n < 4 * sample.len) return null;
         const map = self.heldMapping() orelse return null;
-        for (&sample, 0..) |*id, i| id.* = ids[pos[i * pos.len / sample.len]];
+        for (&sample, 0..) |*id, i| id.* = ids[if (pos) |p| p[i * n / sample.len] else i * n / sample.len];
         return if ((self.cached(&sample) orelse 0) + 3 >= sample.len) map else null;
+    }
+
+    /// The `ids`' rows out of the held table's mapping, past the LRU: a row there is no nearer than here.
+    fn readMapped(self: *const Table, gpa: std.mem.Allocator, ids: []const u32, codes: eg_read.Mapping) !Raw {
+        const raw = try self.allocRaw(gpa, ids.len);
+        errdefer raw.deinit(gpa);
+        const pos = try gpa.alloc(u32, ids.len);
+        defer gpa.free(pos);
+        for (pos, 0..) |*p, i| p.* = @intCast(i);
+        var job: Job = .{ .t = self, .ids = ids, .w = raw.w, .s = raw.s, .b = raw.b };
+        const copies: Job.Copies = .{ .job = &job, .pos = pos, .codes = codes };
+        edec.parallel(&copies, std.math.divCeil(usize, ids.len, Job.Copies.rows) catch unreachable, Job.Copies.helpers, Job.Copies.some);
+        if (job.bad.load(.acquire)) return error.EngramRead;
+        return raw;
     }
 
     /// `job`'s rows (at most `HELD_ROWS`) the LRU holds copied out of it, the others read on the LRU's pool: from the
@@ -927,6 +944,8 @@ pub const Prefetch = struct {
     /// A prompt's first grid reads a table whose sampled rows are cached whole on one thread, and once its reads are done
     /// touches its first table's rows through the table's kept mapping (`warmFirstMapping`).
     first_read: bool = false,
+    /// A prompt's grids behind position 0 read the held first table through its mapping (held_rows.zig).
+    from_held: bool = false,
     /// The thread is through with the tables.
     ended: std.atomic.Value(bool) = .init(false),
     /// The next in `parked`.
@@ -984,6 +1003,7 @@ pub const Prefetch = struct {
             .span = span,
             .nc = nc,
             .first_read = prompt and specs[0].at == 0,
+            .from_held = prompt and held_rows.on(),
         };
         _ = running.fetchAdd(1, .monotonic);
         errdefer _ = running.fetchSub(1, .release);
@@ -1136,6 +1156,10 @@ pub const Prefetch = struct {
         for (sample[0..n], 0..) |*id, i| id.* = ids[i * ids.len / n];
         const warm = self.first_read and g.at == 0 and n > 0 and (t.cached(sample[0..n]) orelse 0) == n;
         const map = if (warm) t.first_mapping else null;
+        if (self.from_held and !warm) if (t.quickMapping(ids, null)) |codes| {
+            held_rows.note(ids.len);
+            return t.readMapped(self.gpa, ids, codes);
+        };
         // The later tables' rows would push the first one's out of the cache. The layers before theirs hide the drive.
         const past = t != self.tables[0] and self.tables[0].holds();
         return t.readSorted(self.gpa, ids, if (warm) 1 else PAR_THREADS, g.first, map, past);
@@ -1605,6 +1629,73 @@ fn expectRows(ids: []const u32, got: Table.Raw) !void {
     for (ids, 0..) |row, i| {
         for (got.w[i * 64 ..][0..64], 0..) |b, c| if (b != testCode(row, c)) return error.WrongCodes;
         for (got.s[i * 2 ..][0..2], 0..) |b, c| if (b != testScale(row, c)) return error.WrongScales;
+    }
+}
+
+test "dsv41_tp held rows: a kept chat's next prompt gets the same rows out of the held table, and a pread where it is not held" {
+    const a = testing.allocator;
+    var td = testing.tmpDir(.{});
+    defer td.cleanup();
+    try writeRows(testing.io, td.dir, null, Rounds.table_rows);
+    var buf: [std.fs.max_path_bytes]u8 = undefined;
+    const path = buf[0..try td.dir.realPath(testing.io, &buf)];
+    defer held_rows.set(false);
+    const nc = Rounds.nc;
+    const ids = try a.alloc(u32, 900 * nc);
+    defer a.free(ids);
+    // With repeats, as a text has them.
+    for (ids, 0..) |*id, i| id.* = @intCast((i % 17_000) * 7919 % Rounds.table_rows);
+    var tables: [2]Table = undefined;
+    for (&tables, 0..) |*t, r| t.* = try Table.openFor(a, path, 1, Rounds.table_rows, test_dim, .{ .rank = @intCast(r), .size = 2 });
+    defer for (&tables) |*t| t.close();
+    const State = enum { file, held, tight };
+    for ([_]State{ .file, .held, .tight }) |state| {
+        for (&tables) |*t| switch (state) {
+            .file => {},
+            .held => {
+                try t.keepScales();
+                t.mapFirstCodes();
+                t.holdCodes();
+                if (t.holder) |th| th.join();
+                t.holder = null;
+            },
+            .tight => {
+                t.cfd = t.fd;
+                t.pastCache(true);
+            },
+        };
+        defer if (state == .tight) for (&tables) |*t| {
+            t.pastCache(false);
+            t.cfd = -1;
+        };
+        for ([_]bool{ false, true }) |on| for ([_]usize{ 0, 58_000 }) |at| for ([_]usize{ 17, 30, 900 }) |len| {
+            // Neither reads what the other left in the LRU.
+            edec.forget();
+            held_rows.set(on);
+            const want = ids[0 .. len * nc];
+            var readers: [2]*Prefetch = undefined;
+            var made: usize = 0;
+            defer for (readers[0..made]) |pf| pf.finish();
+            // Half the tokens a rank, as a split chunk; the shorter ones whole.
+            const half = len / 2;
+            for (&tables, &readers, 0..) |*t, *pf, r| {
+                const runs: Positions = .{ .{ r * half, half + r * (len - half) }, .{ 0, 0 } };
+                pf.* = try .start(a, &.{t}, &.{.{ .at = at, .len = if (len < 900) len else half, .ids = want, .runs = if (len < 900) null else runs, .prompt_rank = @intCast(r) }}, nc, len);
+                made += 1;
+            }
+            const wire = try std.mem.concat(a, u8, &.{ try readers[0].packet(at, 0), try readers[1].packet(at, 0) });
+            defer a.free(wire);
+            for (readers, 0..) |pf, r| {
+                try pf.receive(at, 0, wire);
+                const got = try pf.take(at, 0, 0);
+                defer got.deinit(a);
+                try expectRows(if (len < 900) want else want[r * half * nc ..][0 .. half * nc], got);
+            }
+            // 17 tokens leave a rank fewer rows than a sample of the page cache is worth. A prompt from position 0 has its own way.
+            errdefer std.debug.print("held rows: {t}, on {}, at {d}, {d} tokens, {d} reads\n", .{ state, on, at, len, held_rows.ran.load(.monotonic) });
+            const takes = on and state == .held and at > 0 and len > 17;
+            try testing.expectEqual(@as(u32, if (takes) 2 else 0), held_rows.ran.load(.monotonic));
+        };
     }
 }
 
