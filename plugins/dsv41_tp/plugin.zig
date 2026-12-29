@@ -1892,6 +1892,8 @@ test "dsv41_tp: one rank's refusal refuses the load on both, by name, before a w
     dist = .{ .rank = 0, .world_size = 2, .all_sum = &noCollective, .all_gather = fakeGather(0) };
     try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
     try testing.expect(out.isOk());
+    // Without the variable the load turns drawn drafts on.
+    if (std.c.getenv("DSV41TP_DRAWN") == null) try testing.expect(drawn.serves(2));
     // This rank is ready, the other's tables are cut for another rank.
     dist.all_gather = fakeGather(@backingInt(Readiness.wrong_part));
     try testing.expectEqual(1, try agreeToLoad(.ok, false, &out));
