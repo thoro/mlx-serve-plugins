@@ -1742,6 +1742,11 @@ fn RigOf(comptime counts: []const usize) type {
                     for (0..if (pair) 2 else 1) |turn| for (kinds, 0..) |*kind, rank| {
                         r.m.tp = .{ .rank = @intCast(rank), .size = @intCast(kinds.len) };
                         TwoRanks.begin(rank, turn == 1);
+                        // The blocks this layer has left would be read as an earlier layer's.
+                        if (li == r.m.cfg.dsv41_candidate_source) for (kind.cands[0..all], kind.run_cands[0..all]) |*c, *whole| {
+                            dsv41.hold(c, none);
+                            dsv41.hold(whole, none);
+                        };
                         if (!try group_index.picksOf(&r.sc, &r.m, kind, li, &rows_of)) return null;
                     };
                 }
@@ -1979,7 +1984,11 @@ fn anyLengths(s: mlx.mlx_stream, kernels: ?struct { scorer: dkern.idx_score.Kern
                 dealt[1] += group_index.shared_most;
                 for ([_]Rig.Slip{ .neighbour_keys, .short_last_row, .other_key_count }) |slip| {
                     errdefer std.debug.print("planted {t} went unseen on a pair\n", .{slip});
-                    try t.expectEqual(false, try r.byKind(slip, true));
+                    // Keys that do not fit the rows make a part of another length than both ranks count on: refused by name, not sent.
+                    try t.expectEqual(false, r.byKind(slip, true) catch |err| switch (err) {
+                        error.Dsv41TpGroupIndex => false,
+                        else => return err,
+                    });
                 }
                 TwoRanks.crossed = true;
                 defer TwoRanks.crossed = false;
