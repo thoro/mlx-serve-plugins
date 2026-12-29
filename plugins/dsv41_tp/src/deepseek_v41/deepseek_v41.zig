@@ -2540,6 +2540,10 @@ pub const State = struct {
     /// How often this request kept drafts of each confidence.
     calib: rounds.Calibration = .{ .head = true },
     copies: rounds.CopyStats = .{},
+    /// Greedy confidence predicts different keep rates for sampled proposals.
+    draw_calib: rounds.Calibration = .{ .head = true },
+    /// A snapshot can serve other requests. Never clone the live request's seed.
+    draw_seed: ?u64 = null,
     /// What `start` did for this request.
     tally: @import("start.zig").Tally = .{},
     /// What the head's short way did for this request (`dspark.shortHead`).

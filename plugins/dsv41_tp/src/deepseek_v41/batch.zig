@@ -96,6 +96,8 @@ pub const Kernels = struct {
     draft_act: ?@import("draft_act.zig").Activation = null,
     markov: ?@import("markov.zig").Kernels = null,
     draws: sampled.Draws = .{},
+    /// Only during a verify with drafts sampled from the stage head.
+    proposals: ?*@import("drawn.zig").Verify = null,
     /// What the rounds of many requests took.
     price: row_steps.Price = .{},
     /// The query, window and merge kernels with a position a row.
@@ -1207,6 +1209,8 @@ fn wideRoutes(sc: *Scope, m: *const Model, ly: *const dsv41.Layer, h: A, rule: ?
     const logits = try dsv41.gateRows(sc, m, ly, h);
     const own = try dsv41.routeFrom(sc, m, ly, logits);
     const r = rule orelse return own;
+    // A later proposal must never vote on the target law of an earlier one.
+    if (!draft and m.batch.proposals != null) return own;
     const kern = m.batch.vote orelse return own;
     expert_vote.note(dim(h, 0), r, m.tp.rank, draft);
     return dsv41.routeOn(sc, kern, .of(m, ly), logits, .{ .picks = own.idx, .rule = r });

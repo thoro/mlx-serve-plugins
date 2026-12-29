@@ -91,7 +91,7 @@ fn clone(a: std.mem.Allocator, stream: mlx.mlx_stream, st: *const dsv41.State, c
     if (gathered.items.len != 0) try dsv41.asyncEvalAll(gathered.items);
     sc.items.clearRetainingCapacity();
     // Per-chunk scorer hints, speculative work and asynchronous Engram reads are transient.
-    return .{ .gpa = a, .n = st.n, .layers = layers, .ds = ds, .hist = .fromOwnedSlice(hist), .calib = st.calib, .copies = st.copies, .ablation = armed, .pictures = st.pictures };
+    return .{ .gpa = a, .n = st.n, .layers = layers, .ds = ds, .hist = .fromOwnedSlice(hist), .calib = st.calib, .draw_calib = st.draw_calib, .copies = st.copies, .ablation = armed, .pictures = st.pictures };
 }
 
 const Snapshot = struct {

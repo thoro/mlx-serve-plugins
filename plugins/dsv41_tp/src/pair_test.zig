@@ -14,6 +14,8 @@ const inside = @import("deepseek_v41/inside.zig");
 const inside_test = @import("inside_test.zig");
 const Apart = @import("batch_test.zig").Apart;
 const row_steps = @import("deepseek_v41/row_steps.zig");
+const gaps = @import("deepseek_v41/round_gaps.zig");
+const drawn = @import("deepseek_v41/drawn.zig");
 const testing = std.testing;
 
 const A = mlx.mlx_array;
@@ -25,6 +27,7 @@ const A = mlx.mlx_array;
 pub const Group = struct {
     var rank: usize = 0;
     var echo: bool = false;
+    var priming_residuals = false;
     var cpu: ?mlx.mlx_stream = null;
     /// The collectives run on `cpu` when MLX evaluates the step, as the server's link does: their arrays cross.
     var crosses: bool = false;
@@ -103,6 +106,28 @@ pub const Group = struct {
             try mlx.check(mlx.mlx_concatenate_axis(&o, vec, 0, cpu orelse mlx.gpuStream()));
         } else try mlx.check(mlx.mlx_add(&o, both[0], both[1], cpu orelse mlx.gpuStream()));
         if (!crosses) try mlx.check(mlx.mlx_array_eval(o));
+        // A missing peer can leave both residuals zero, or a wholly masked
+        // rank with 0/0 for its target scale. Use a provisional word only in
+        // the replay result, never in the saved sends. Repeat unaided below.
+        if (priming_residuals and mlx.getShape(x).len == 2 and mlx.getShape(x)[1] == 2) {
+            const n = mlx.mlx_array_size(x);
+            const data = mlx.mlx_array_data_float32(o).?[0 .. 2 * n];
+            var provisional: [4 * 32]f32 = undefined;
+            @memcpy(provisional[0..data.len], data);
+            var changed = false;
+            var i: usize = 0;
+            while (i < n) : (i += 2) if (!(data[i] + data[n + i] > 0)) {
+                provisional[i] = 1;
+                provisional[n + i] = 0;
+                changed = true;
+            };
+            if (changed) {
+                const shape = mlx.getShape(o);
+                const alt = mlx.mlx_array_new_data(&provisional, shape.ptr, 2, .float32);
+                _ = mlx.mlx_array_free(o);
+                o = alt;
+            }
+        }
         return o;
     }
 
@@ -1030,6 +1055,10 @@ const LazyLink = struct {
 /// (previous id + 1) % 8. This crosses the shard boundary in both directions. No Metal layers
 /// run, but the draft head, collectives, batched verify, history and settle are the plugin's own.
 pub fn cpuGroups(comptime P: type) !void {
+    return cpuFixture(P, .basic);
+}
+
+pub fn cpuFixture(comptime P: type, comptime fixture: enum { basic, mixed, chat }) !void {
     const nd = P.drafter;
     try testing.expect(nd.verify_group != null and nd.finish_group != null and nd.step_group != null);
     const s = mlx.mlx_default_cpu_stream_new();
@@ -1079,7 +1108,7 @@ pub fn cpuGroups(comptime P: type) !void {
         mdl.dspark = .{
             .stages = &.{},
             .targets = &.{},
-            .block = 3,
+            .block = if (fixture == .chat) 5 else 3,
             .heads = .{
                 .main_proj = undefined,
                 .main_norm = undefined,
@@ -1101,6 +1130,16 @@ pub fn cpuGroups(comptime P: type) !void {
         m.slots.deinit(std.heap.c_allocator);
     };
     try testing.expectEqual(16, nd.group_width.?(&models[0]));
+    const blocked = [_]bool{ true, true, true, false, true, true, true, true };
+    const mask = try sc.keep(mlx.mlx_array_new_data(&blocked, &.{8}, 1, .bool_));
+    if (fixture != .basic) {
+        gaps.enableForTest(true);
+        defer gaps.enableForTest(false);
+        drawn.set(true);
+        defer drawn.set(false);
+        if (fixture == .chat) return maskedGroups(P, &pair, mask);
+        return drawnGroups(P, &pair, mask);
+    }
 
     const Program = struct {
         const slots = [_]u32{ 91, 4, 17 };
@@ -1179,8 +1218,6 @@ pub fn cpuGroups(comptime P: type) !void {
             try testing.expectEqualDeep(models[0].slots.get(slot).?.calib, models[1].slots.get(slot).?.calib);
         }
     }
-    const blocked = [_]bool{ true, true, true, false, true, true, true, true };
-    const mask = try sc.keep(mlx.mlx_array_new_data(&blocked, &.{8}, 1, .bool_));
     try greedyGroups(P, &pair, mask);
     try groupEdges(P, &models[0], mask);
     try @import("gap_test.zig").cpuRounds(P, &pair);
@@ -2568,4 +2605,247 @@ pub fn pictures(comptime P: type, comptime pack: anytype, comptime tables: bool)
 
 fn pictureStep(comptime P: type, m: *P.Model, slot: u32, ids: []const u32, pos: usize, media: ?A) !A {
     return P.seen(m, slot, ids, pos, media orelse return P.forward(m, slot, ids, pos, .last_row, null));
+}
+
+/// Fill missing packets for the first passes only. Check both ranks again
+/// without provisional residuals, including every collective's order and shape.
+fn replayDrawn(pair: anytype, program: anytype) !void {
+    {
+        Group.priming_residuals = true;
+        defer Group.priming_residuals = false;
+        try pair.settle(program);
+    }
+    try pair.settle(program);
+    try testing.expectEqualDeep(program.trace[0], program.trace[1]);
+    try testing.expectEqualStrings(Group.calls[0].items, Group.calls[1].items);
+    for (Group.parts[0].items, Group.parts[1].items) |a, b| try testing.expectEqualSlices(c_int, mlx.getShape(a), mlx.getShape(b));
+}
+
+/// Use the published table and round counters. The model mask
+/// leaves only word 3 on rank zero. Rank one's entire target half is empty,
+/// even when it owns the proposal. Stops constrain the drafts separately.
+fn maskedGroups(comptime P: type, pair: *Pair(P), mask: A) !void {
+    const nd = P.table.spec.?.native_drafter.?;
+    const sizes = [_]u32{ 28, 27, 26 };
+    const Trace = struct {
+        loads: [sizes.len]gaps.Load = undefined,
+        rounds: [sizes.len][28]abi.Round = @splat(@splat(.{})),
+    };
+    const Program = struct {
+        mask: A,
+        trace: [2]Trace = undefined,
+
+        fn run(p: *@This(), rank: usize, m: *P.Model) !void {
+            defer m.ahead.clear();
+            m.mdl.batch.group_slots = 32;
+            m.mdl.batch.round_rows = 384;
+            m.mdl.batch.price = .{};
+            const tr = &p.trace[rank];
+            tr.* = .{};
+            var slots: [28]u32 = undefined;
+            var tokens: [28]u32 = undefined;
+            var pos: [28]u32 = @splat(1);
+            for (&slots, &tokens, 0..) |*slot, *token, i| {
+                slot.* = @intCast(700 + i);
+                token.* = if (i % 2 == 0) 2 else 6;
+                const st = try P.start(m, slot.*);
+                st.n = 1;
+                try st.hist.append(st.gpa, 7);
+            }
+            for (sizes, 0..) |n, turn| {
+                var fs: [28]abi.Forward = undefined;
+                var outs: [28]abi.ForwardOut = @splat(.{});
+                for (fs[0..n], 0..) |*f, i| f.* = .{
+                    .mode = .verify,
+                    .rows = 1,
+                    .settles_round = true,
+                    .slots = .of(slots[i..][0..1]),
+                    .positions = .of(pos[i..][0..1]),
+                    .tokens = .of(tokens[i..][0..1]),
+                    .accept_cap = if (i == 1) 0 else 5,
+                    .draft_ids = if (i == 0 and turn == 0) .of(&.{ 3, 3 }) else .{},
+                    .stop_ids = .of(&.{5}),
+                    .draft_temperature = 1,
+                    .draft_seed = 2000 + 32 * turn + i,
+                    .suppress_mask = .{ .ctx = p.mask.ctx },
+                };
+                try testing.expect(nd.step_group.?(m, &fs, &outs, n).isOk());
+                tr.loads[turn] = gaps.load;
+                for (outs[0..n], 0..) |out, i| {
+                    tr.rounds[turn][i] = out.round;
+                    tokens[i] = out.round.next_token;
+                    pos[i] = @intCast(out.round.position);
+                }
+            }
+        }
+    };
+    row_steps.set(true);
+    defer row_steps.set(false);
+    var p: Program = .{ .mask = mask };
+    try replayDrawn(pair, &p);
+    for (p.trace[0].loads, p.trace[0].rounds, sizes, 0..) |load, rows, n, turn| {
+        try testing.expect(load.offered > 0);
+        try testing.expectEqual(n, load.slots);
+        const copies: usize = @intFromBool(turn == 0);
+        try testing.expectEqual(copies, load.why.get(.copy));
+        try testing.expectEqual(1, load.why.get(.cap));
+        try testing.expectEqual(1 + copies, load.old);
+        try testing.expectEqual(if (turn == 0) @as(usize, 0) else n - 1, load.early);
+        var offers: usize = 0;
+        var kept: usize = 0;
+        var refused: usize = 0;
+        for (rows[0..n], 0..) |r, i| {
+            try testing.expectEqual(3, r.next_token);
+            for (r.tokens[1..r.n]) |id| try testing.expectEqual(3, id);
+            if (i == 1 or i < copies) continue;
+            offers += r.rows - 1;
+            kept += r.accepted;
+            refused += @intFromBool(r.accepted + 1 < r.rows);
+        }
+        try testing.expectEqual(offers, load.offered);
+        try testing.expectEqual(kept, load.kept);
+        try testing.expectEqual(refused, load.refused);
+        try testing.expect(load.refused > 0);
+        std.debug.print("drawn chat slots={d} early={d} drawn_offered={d} drawn_kept={d} drawn_refused={d} old_slots={d}\n", .{ n, load.early, load.offered, load.kept, load.refused, load.old });
+    }
+}
+
+fn drawnGroups(comptime P: type, pair: *Pair(P), mask: A) !void {
+    const Block = @import("deepseek_v41/round.zig").Block;
+    const writers = 7;
+    const Trace = struct {
+        rounds: [3][writers]abi.Round = undefined,
+        blocks: [3][writers]Block = undefined,
+        drawing: [3][writers]bool = undefined,
+    };
+    const Program = struct {
+        on: bool,
+        masked: enum { all, one, mixed, none } = .none,
+        mask: A,
+        other: A = .{ .ctx = null },
+        trace: [2]Trace = undefined,
+
+        fn run(p: *@This(), rank: usize, m: *P.Model) !void {
+            drawn.set(p.on);
+            defer m.ahead.clear();
+            const tr = &p.trace[rank];
+            tr.* = .{};
+            var tokens = [_]u32{ 6, 1, 3, 5, 0, 2, 7, 4 };
+            var pos: [8]u32 = @splat(1);
+            var slots: [8]u32 = undefined;
+            for (&slots, 0..) |*slot, i| slot.* = @intCast(600 + i);
+            for (0..3) |turn| {
+                // A request ends after the first round, a new one joins,
+                // the other six reorder and reuse their own proposals.
+                if (turn == 1) m.drop(slots[6]);
+                const new: []const u32 = switch (turn) {
+                    0 => slots[0..writers],
+                    1 => slots[writers..],
+                    else => slots[0..0],
+                };
+                for (new) |slot| {
+                    const st = try P.start(m, slot);
+                    st.n = 1;
+                    try st.hist.append(st.gpa, 7);
+                }
+                const order = if (turn == 0) [writers]usize{ 0, 1, 2, 3, 4, 5, 6 } else [writers]usize{ 7, 1, 2, 3, 5, 4, 0 };
+                var fs: [writers]abi.Forward = undefined;
+                var outs: [writers]abi.ForwardOut = @splat(.{});
+                for (&fs, order) |*f, i| {
+                    f.* = .{
+                        .mode = .verify,
+                        .rows = 1,
+                        .settles_round = true,
+                        .accept_cap = 3,
+                        .tokens = .of(tokens[i..][0..1]),
+                        .positions = .of(pos[i..][0..1]),
+                        .slots = .of(slots[i..][0..1]),
+                        .draft_temperature = if (i == 1) 0 else 2.5,
+                        .draft_seed = if (i == 1) 0 else 1000 + 32 * turn + i,
+                        .draft_ids = if (i == 2) .of(&.{ 3, 3 }) else .{},
+                        .top_k = if (i == 3 and turn == 0) 2 else 0,
+                        .top_p = if (i == 3 and turn == 1) 0.75 else 1,
+                        .min_p = if (i == 3 and turn == 2) 0.5 else 0,
+                        .suppress_mask = .{ .ctx = switch (p.masked) {
+                            .none => null,
+                            .all => p.mask.ctx,
+                            .one => if (i == 5) p.mask.ctx else null,
+                            .mixed => if (i == 5) p.other.ctx else p.mask.ctx,
+                        } },
+                        .stop_ids = if (i == 4) .of(&.{6}) else .{},
+                    };
+                }
+                const res = P.drafter.step_group.?(m, &fs, &outs, writers);
+                if (!res.isOk()) {
+                    std.debug.print("drawn pair failed {s}\n", .{res.why.slice()});
+                    return error.RoundFailed;
+                }
+                const why = gaps.load.why;
+                try testing.expectEqual(1, why.get(.filter));
+                try testing.expectEqual(1, why.get(.copy));
+                try testing.expectEqual(@as(usize, @intFromBool(p.masked == .one or p.masked == .mixed)), why.get(.mask));
+                try testing.expectEqual(if (p.on) @as(usize, 1) else 5, why.get(.greedy));
+                try testing.expectEqual(gaps.load.old, why.get(.filter) + why.get(.copy) + why.get(.mask) + why.get(.greedy) + why.get(.missed));
+                for (outs, order, 0..) |o, i, j| {
+                    const r = &m.open[j];
+                    tr.rounds[turn][j] = o.round;
+                    tr.blocks[turn][j] = r.block;
+                    tr.drawing[turn][j] = r.drawing;
+                    try testing.expectEqual(r.st.n, o.round.position);
+                    if (i == 4) try testing.expect(std.mem.indexOfScalar(u32, r.block.ids[0..r.block.n], 6) == null);
+                    if (!Group.priming_residuals and fs[j].suppress_mask.ctx != null) {
+                        const allowed: u32 = if (fs[j].suppress_mask.ctx == p.mask.ctx) 3 else 7;
+                        try testing.expectEqual(allowed, o.round.next_token);
+                        for (o.round.tokens[1..o.round.n]) |id| try testing.expectEqual(allowed, id);
+                    }
+                    tokens[i] = o.round.next_token;
+                    pos[i] = @intCast(o.round.position);
+                }
+            }
+            const st = m.slots.get(slots[0]).?;
+            const cp = m.slots.get(slots[2]).?;
+            const base: kit.spec.rounds.Calibration = .{ .head = true };
+            try testing.expectEqual(p.on, !std.meta.eql(base, st.draw_calib));
+            try testing.expectEqual(!p.on, !std.meta.eql(base, st.calib));
+            try testing.expect(!std.meta.eql(kit.spec.rounds.CopyStats{}, cp.copies));
+        }
+
+        fn check(p: *@This(), link: *Pair(P)) !void {
+            try replayDrawn(link, p);
+            for (p.trace[0].drawing, 0..) |turn, k| for (turn, 0..) |t, j| {
+                const different = (p.masked == .one or p.masked == .mixed) and j == (if (k == 0) @as(usize, 5) else 4);
+                try testing.expectEqual(!different and p.on and (j == 0 or j >= 4), t);
+            };
+        }
+    };
+    var control: Program = .{ .on = false, .mask = mask };
+    try control.check(pair);
+    const count = Group.parts[0].items.len;
+    const blocked = [_]bool{ true, true, true, true, true, true, true, false };
+    const other = mlx.mlx_array_new_data(&blocked, &.{8}, 1, .bool_);
+    defer _ = mlx.mlx_array_free(other);
+    var candidate: Program = .{ .on = true, .mask = mask, .other = other };
+    try candidate.check(pair);
+    for (candidate.trace[0].rounds, control.trace[0].rounds, 0..) |a, b, k| {
+        for (a, b, 0..) |out, ref, j| {
+            if (j >= 1 and j <= 3) try testing.expectEqualDeep(ref, out);
+            if (j != 4 and j != 5) try testing.expectEqual(ref.rows, out.rows);
+            try testing.expectEqualDeep(control.trace[0].blocks[k][j].sure, candidate.trace[0].blocks[k][j].sure);
+        }
+    }
+    var residual: usize = 0;
+    for (Group.parts[0].items) |x| if (mlx.getShape(x)[1] == 2) {
+        residual += 1;
+    };
+    try testing.expect(residual > 0 and residual <= 3);
+    try testing.expectEqual(count + residual, Group.parts[0].items.len);
+    const first = candidate.trace[0];
+    try candidate.check(pair);
+    try testing.expectEqualDeep(first, candidate.trace[0]);
+    candidate.masked = .one;
+    try candidate.check(pair);
+    candidate.masked = .mixed;
+    try candidate.check(pair);
+    candidate.masked = .all;
+    try candidate.check(pair);
 }
