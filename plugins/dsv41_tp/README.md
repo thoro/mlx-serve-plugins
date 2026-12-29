@@ -202,13 +202,16 @@ Prompts of 256K and 512K tokens were last measured for [`pair-20261227`](https:/
 
 For the server commit in [`MLX_SERVE_REF`](MLX_SERVE_REF). Use it only with that server.
 
+- **A prompt is no longer read in two passes because of where its chat ends.** Where that end lay 512 to 1,706 rows behind a multiple of 8,192, counted from the
+  chat's first token, those last rows ran as a pass of their own and read all experts once more. That was one in eight of real agents' prompts with 1,000
+  new tokens and more. The cut cost 83 ms more with 3,500 new tokens and 73 with 4,200. Words can change. `DSV41TP_WHOLE_TAIL=0` cuts as before.
 - **A kept chat's next prompt gets its first token sooner**, in the same words. Two changes, each measured by itself in a trial build:
   - The rows of the first Engram table are copied out of memory, where they lie anyway, in place of one read each: 19 ms less of 310 with 1,100 new
     tokens, 46 of 569 with 3,000, 132 of 1,084 with 8,000. `DSV41TP_HELD_ROWS=0` turns it off.
   - Passes of 1,024 to 6,143 rows run their experts on the schedule of the longer ones: 4 ms less with 1,100 new tokens, 15 with 3,000.
     `DSV41TP_PROMPT_SEG=0` turns it off.
 
-Both settings must be the same on both Macs. The numbers are under [A setting](#a-setting).
+All settings must be the same on both Macs. The numbers are under [A setting](#a-setting).
 
 ## Changes from 0.6.16 to 0.6.17
 
@@ -586,6 +589,13 @@ while the table lies in memory: 64 rows are sampled before each read, and with m
 `src/deepseek_v41/prompt/forms.zig`: whether the pass is cut in two halves, and how its sums cross between the Macs. The table is empty in this version,
 so both values do the same.
 
+`DSV41TP_WHOLE_TAIL` is `1` unless set; `0` gives a prompt's last 512 to 1,706 rows behind a multiple of 8,192 a pass of their own, as up to 0.6.17. That
+cut came from a server whose prompts ran in chunks of 8,192 rows: MLX multiplies so few rows by the router's weights in another order of additions, and
+the longer passes copied it to give the same words. It was never made for speed. A new prompt's first pass keeps the cut where it would be longer than
+32,768 rows with the tail. What the rows round to, against float64: the router's sums are 5.6e-7 off in a longer pass and 1.9 to 3.1e-7 in one of their
+own (calculated), where the rounding of a row's own numbers before the router moves them by 4.6e-4 to 1.7e-3. The longer pass is the one that the prompts
+of all other chats ran already.
+
 Both Macs need the same values, and any other refuses the load. The first two change no word.
 
 Two M5 Ultra with 80 GPU cores each, 29 December, new texts behind a kept chat of 30,000 tokens, each read once with every setting, in one load of a trial
@@ -600,6 +610,18 @@ build, not in this version. Time to the first token, and what each saves by itse
 | 6,200 | 982.0 ms | 104.6 ± 8.7 | does not act |
 | 8,000 | 1,083.7 ms | 132.4 ± 10.9 | 21.6 ± 10.9 |
 
+The cut tail, another load of that trial build with the first two on: the same new tokens behind a chat of 33,200 tokens, where nothing is cut, and behind
+one of 30,000, whose end falls into the range at 3,500 and 4,200 new tokens and not at 5,000:
+
+| New tokens | Behind 33,200 | Behind 30,000 | Passes behind 30,000 |
+|---|---|---|---|
+| 3,500 | 558.2 ms | +82.6 ± 3.8 | 2,772 + 728 |
+| 4,200 | 657.4 ms | +73.4 ± 2.4 | 2,772 + 1,428 |
+| 5,000 | 723.6 ms | -4.9 ± 3.2 | 5,000 |
+
+In the log of real agents' prompts of that day the cut ones with 1,800 to 32,768 new tokens took 50 ms longer than others of their length (95 % range 42 to
+58, 225 of 1,770 prompts).
+
 ## Changes from 0.5.1 to 0.6.0
 
 Against 0.5.1 without any setting, each of these can change the tokens of a reply:
@@ -610,7 +632,8 @@ Against 0.5.1 without any setting, each of these can change the tokens of a repl
 
 `DSV41TP_EXPERT_VOTE`, `DSV41TP_START`, `DSV41TP_SAMPLED`, `DSV41TP_ROWS`, `DSV41TP_GAP`,
 `DSV41TP_TOGETHER`, `DSV41TP_INDEX`, `DSV41TP_INDEX_LONG`, `DSV41TP_TABLES`, `DSV41TP_ROWS_ONCE`, `DSV41TP_ROW_STEPS`,
-`DSV41TP_PROMPT_END_KERNELS`, `DSV41TP_HELD_ROWS`, `DSV41TP_PROMPT_SEG` and `DSV41TP_PROMPT_FORMS` are the only variables left. The others have no effect.
+`DSV41TP_PROMPT_END_KERNELS`, `DSV41TP_HELD_ROWS`, `DSV41TP_PROMPT_SEG`, `DSV41TP_PROMPT_FORMS` and `DSV41TP_WHOLE_TAIL` are the only variables left. The
+others have no effect.
 
 ## How it is split
 

@@ -27,6 +27,7 @@ const few_rows = @import("src/deepseek_v41/prompt/few_rows.zig");
 const held_rows = @import("src/deepseek_v41/prompt/held_rows.zig");
 const one_buffer = @import("src/deepseek_v41/prompt/one_buffer.zig");
 const prompt_forms = @import("src/deepseek_v41/prompt/forms.zig");
+const whole_tail = @import("src/deepseek_v41/prompt/whole_tail.zig");
 const tables = @import("src/deepseek_v41/tables.zig");
 const gap = @import("src/deepseek_v41/gap.zig");
 const inside = @import("src/deepseek_v41/inside.zig");
@@ -525,6 +526,18 @@ const Beside = packed struct(u8) {
     };
 };
 
+/// And one more byte of such settings.
+const More = packed struct(u8) {
+    rows_once: u2,
+    whole_tail: u2,
+    _: u4 = 0,
+
+    const names = .{
+        .{ "rows_once", "DSV41TP_ROWS_ONCE" },
+        .{ "whole_tail", "DSV41TP_WHOLE_TAIL" },
+    };
+};
+
 /// Whether this load drafts: the pack parsed with a drafter and this launch did not turn it off.
 fn drafting(ctx: *const abi.LoadCtx) bool {
     return config.drafts(ctx.parsed) and config.draftsAllowed(ctx.settings_json.slice());
@@ -550,7 +563,7 @@ fn agreeToLoad(mine: Readiness, drafts: bool, out: *Verdict) !?usize {
     const grouped = early_work.readTogether();
     const by_kind = group_index.read();
     const switches = [4]u8{ early, few, ahead, grouped };
-    const rows_once = prefix_cache.read();
+    const third: More = .{ .rows_once = @truncate(prefix_cache.read()), .whole_tail = @truncate(whole_tail.read()) };
     const later: Later = .{
         .prompt_end = @truncate(few_rows.read()),
         .index_long = @truncate(group_index.readLong()),
@@ -558,7 +571,7 @@ fn agreeToLoad(mine: Readiness, drafts: bool, out: *Verdict) !?usize {
         .row_steps = @truncate(row_steps.read()),
     };
     const beside: Beside = .{ .drafts = drafts, .held_rows = @truncate(held_rows.read()), .one_buffer = @truncate(one_buffer.read()), .prompt_forms = @truncate(prompt_forms.read()) };
-    const more = [4]u8{ @bitCast(beside), by_kind, rows_once, @bitCast(later) };
+    const more = [4]u8{ @bitCast(beside), by_kind, @bitCast(third), @bitCast(later) };
     const row = [check_words]i32{ check_magic, @bitCast(plan_word), @bitCast(more), expert_vote.Setting.requested().word(), kernels[0], kernels[1], @bitCast(switches), @backingInt(mine) };
     var all: [2 * check_words]i32 = undefined;
     try gatherWords(&row, &all);
@@ -576,11 +589,7 @@ fn agreeToLoad(mine: Readiness, drafts: bool, out: *Verdict) !?usize {
             out.* = Verdict.refuse(.unsupported, "dsv41_tp: DSV41TP_INDEX must be 0 or 1, the same on both Macs");
             return null;
         }
-        if (theirs_more[2] != rows_once or rows_once == prefix_cache.unknown) {
-            out.* = Verdict.refuse(.unsupported, "dsv41_tp: DSV41TP_ROWS_ONCE must be 0 or 1, the same on both Macs");
-            return null;
-        }
-        inline for (.{ later, beside }, .{ theirs_more[3], theirs_more[0] }) |here, byte| {
+        inline for (.{ third, later, beside }, theirs_more[2..4].* ++ theirs_more[0..1].*) |here, byte| {
             const there: @TypeOf(here) = @bitCast(byte);
             inline for (@TypeOf(here).names) |x| if (@field(there, x[0]) != @field(here, x[0]) or @field(here, x[0]) > 1) {
                 out.* = Verdict.refuse(.unsupported, "dsv41_tp: " ++ x[1] ++ " must be 0 or 1, the same on both Macs");
@@ -1790,6 +1799,7 @@ test "dsv41_tp: one rank's refusal refuses the load on both, by name, before a w
     defer held_rows.set(false);
     defer one_buffer.set(false);
     defer prompt_forms.set(false);
+    defer whole_tail.set(false);
     defer group_index.setLong(false);
     defer tables.set(false);
     defer row_steps.set(false);
@@ -1823,11 +1833,13 @@ test "dsv41_tp: one rank's refusal refuses the load on both, by name, before a w
     try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
     try testing.expectEqual(Verdict.Code.unsupported, out.code);
     try testing.expect(std.mem.indexOf(u8, out.why.slice(), "DSV41TP_INDEX") != null);
-    out = .ok;
-    dist.all_gather = fakeGatherAt(check_words - 3, 1 << 16);
-    try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
-    try testing.expectEqual(Verdict.Code.unsupported, out.code);
-    try testing.expect(std.mem.indexOf(u8, out.why.slice(), "DSV41TP_ROWS_ONCE") != null);
+    inline for ([_][]const u8{ "DSV41TP_ROWS_ONCE", "DSV41TP_WHOLE_TAIL" }, 0..) |x, i| {
+        out = .ok;
+        dist.all_gather = fakeGatherAt(check_words - 3, 1 << (16 + 2 * i));
+        try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
+        try testing.expectEqual(Verdict.Code.unsupported, out.code);
+        try testing.expect(std.mem.indexOf(u8, out.why.slice(), x) != null);
+    }
     out = .ok;
     // The byte that several settings share, two bits each. A value that is neither 0 nor 1 stays one.
     try testing.expectEqual(3, @as(u2, @truncate(narrow.unknown)));
@@ -1898,6 +1910,10 @@ test "dsv41_tp rows: the query's product on the words of each row's own" {
 
 test "dsv41_tp rows: the output product on vectors has the lone row's words and stays as near to float64 as MLX's" {
     try rows_test.output(Driven, fixture.v41ReleaseFiles);
+}
+
+test "dsv41_tp prompt tail: its router and output product, in a pass of its own and inside a longer one, against float64" {
+    try rows_test.tails(Driven, fixture.v41ReleaseFiles);
 }
 
 test "dsv41_tp rows: several users' projections on the words of each row's lone step" {
@@ -1990,6 +2006,7 @@ test "dsv41_tp: two Macs that would pick different kernels refuse the load by na
     defer held_rows.set(false);
     defer one_buffer.set(false);
     defer prompt_forms.set(false);
+    defer whole_tail.set(false);
     defer group_index.setLong(false);
     defer tables.set(false);
     defer row_steps.set(false);
@@ -2452,6 +2469,7 @@ test {
     _ = held_rows;
     _ = one_buffer;
     _ = prompt_forms;
+    _ = whole_tail;
     _ = @import("src/gather_qmm_nax.zig");
     _ = tables;
     _ = @import("src/wide_tail.zig");

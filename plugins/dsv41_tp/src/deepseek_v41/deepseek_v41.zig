@@ -44,6 +44,7 @@ const wide_tail = @import("../wide_tail.zig");
 const csort = @import("prompt/moe_csort.zig");
 const few_rows = @import("prompt/few_rows.zig");
 const forms = @import("prompt/forms.zig");
+const whole_tail = @import("prompt/whole_tail.zig");
 const tkeep = @import("prompt/transient_keep.zig");
 const qtail = @import("prompt/q_tail.zig");
 const hcf = @import("prompt/hc_fuse.zig");
@@ -8130,13 +8131,13 @@ pub const prompt_chunk: usize = 32768;
 
 /// Where the prompt chunk at `pos` ends, for a prompt whose first `prefix` ids run in chunks (its last id is a step of
 /// its own). A tail under `ride_rows` joins the last chunk, the first chunk takes a tail of up to half its width, and a
-/// tail too short for the router's regular GEMM runs alone. Both ranks cut by this rule alone, and the read-ahead asks it
-/// for the next chunk.
+/// tail too short for the router's regular GEMM runs alone where its chunk would be longer than `prompt_chunk`, or with
+/// `whole_tail` off anywhere. Both ranks cut by this rule alone, and the read-ahead asks it for the next chunk.
 pub fn chunkEnd(m: *const Dsv41Model, pos: usize, prefix: usize) usize {
     const full = @min(pos + prompt_chunk, prefix);
     const merged = if (prefix - full < seq_split.ride_rows) prefix else full;
     const wide = wide_tail.end(pos, prefix, prompt_chunk, merged, wide_tail.Mode.first.bound(pos, prompt_chunk, 2 * seq_split.wide_half_rows));
-    return wide_tail.alone(.of(MOE_ROWS, seq_split.ride_rows, m.cfg.hidden_size), pos, prefix, wide);
+    return whole_tail.end(pos, wide, wide_tail.alone(.of(MOE_ROWS, seq_split.ride_rows, m.cfg.hidden_size), pos, prefix, wide), prompt_chunk);
 }
 
 /// The rows of `st`'s armed prompt's chunk at `p1`; 0 where the chunks end there.
@@ -8193,6 +8194,54 @@ test "dsv41_tp prompt cut: a prompt's chunks are the ones the server's pair cuts
         }
         try t.expectEqual(c.prefix, at);
     }
+}
+
+test "dsv41_tp prompt tail: a pass that holds its tail keeps it, one longer than a chunk gives it away, and off cuts as before" {
+    const t = std.testing;
+    defer whole_tail.set(false);
+    var m: Dsv41Model = undefined;
+    m.cfg = .{};
+    m.cfg.hidden_size = 5120;
+    const grid = MOE_ROWS;
+    // Where the pass starts, where the prompt ends, the pass's end with the setting off and on.
+    for ([_][4]usize{
+        // 4,200 new tokens behind 29,996.
+        .{ 29996, 34192, 4 * grid, 34192 },
+        .{ 29996, 41992, 5 * grid, 41992 },
+        .{ 700, grid + 512, grid, grid + 512 },
+        .{ 700, grid + 1706, grid, grid + 1706 },
+        // A new prompt of just one chunk, and the longest later pass.
+        .{ 0, 3 * grid + 1000, 3 * grid, 3 * grid + 1000 },
+        .{ 1000, prompt_chunk + 1000, prompt_chunk, prompt_chunk + 1000 },
+        .{ prompt_chunk, 7 * grid + 1000, 7 * grid, 7 * grid + 1000 },
+        // Longer than a chunk: the tail runs by itself either way.
+        .{ 0, prompt_chunk + 1000, prompt_chunk, prompt_chunk },
+        .{ 0, 5 * grid + 1000, 5 * grid, 5 * grid },
+        // Nothing to cut: tails under and over, one the pass starts behind, and a full chunk before the last.
+        .{ 700, grid + 511, grid + 511, grid + 511 },
+        .{ 700, grid + 1707, grid + 1707, grid + 1707 },
+        .{ grid, grid + 1000, grid + 1000, grid + 1000 },
+        .{ prompt_chunk, 2 * prompt_chunk + 1000, 2 * prompt_chunk, 2 * prompt_chunk },
+    }) |c| for ([_]bool{ false, true }, c[2..]) |on, want| {
+        whole_tail.set(on);
+        try t.expectEqual(want, chunkEnd(&m, c[0], c[1]));
+    };
+    // At any start and end a pass with the setting on is one of the pass's two ends, and no longer than a chunk where they differ.
+    var kept: usize = 0;
+    var pos: usize = 0;
+    while (pos < 2 * prompt_chunk) : (pos += 331) {
+        var prefix = pos + 1;
+        while (prefix < pos + 2 * prompt_chunk) : (prefix += 97) {
+            whole_tail.set(false);
+            const before = chunkEnd(&m, pos, prefix);
+            whole_tail.set(true);
+            const now = chunkEnd(&m, pos, prefix);
+            if (now == before) continue;
+            kept += 1;
+            try t.expect(now == prefix and now - pos <= prompt_chunk and before % grid == 0);
+        }
+    }
+    try t.expect(kept > 1000);
 }
 
 test "dsv41_tp prompt cut: a chunk runs whole only at the position both ranks agreed on, and on one set of tiles" {

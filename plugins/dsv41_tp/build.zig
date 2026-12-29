@@ -26,7 +26,12 @@ pub fn build(b: *std.Build) void {
     b.step("fixture", "Write the pair check's pack into an empty folder (-- <dir>)").dependOn(&write.step);
 
     const mlx_lib = b.option([]const u8, "mlx-lib", "The server's MLX lib directory, for gpu-test") orelse return;
-    const filter = b.option([]const []const u8, "test-filter", "Only the gpu-test tests whose name holds this") orelse &.{};
+    const filters = b.option([]const []const u8, "test-filter", "Only the gpu-test tests whose name holds this, or one of several with | between") orelse &.{};
+    var filter: []const []const u8 = &.{};
+    for (filters) |f| {
+        var parts = std.mem.splitScalar(u8, f, '|');
+        while (parts.next()) |x| filter = std.mem.concat(b.allocator, []const u8, &.{ filter, &.{x} }) catch @panic("OOM");
+    }
     const m = b.createModule(.{
         .root_source_file = b.path("plugin.zig"),
         .target = root.resolved_target,
