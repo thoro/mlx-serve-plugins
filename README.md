@@ -23,6 +23,7 @@ plugins names the server commit in its own `MLX_SERVE_REF`.
 
 | Server release | Plugin release that fits it |
 |---|---|
+| `mac-20261230a` | `pair-20261230a` |
 | `mac-20261229d` | `pair-20261229c` |
 | `mac-20261229c` | `pair-20261229b` |
 | `mac-20261229`, `mac-20261229b` | `pair-20261229` |
@@ -32,7 +33,7 @@ plugins names the server commit in its own `MLX_SERVE_REF`.
 | `mac-20261225` | `hy41_tp-0.1.0` |
 | `mac-20261224`, `mac-20261224b` | `pair-20261224` |
 
-`pair-20261229c` holds `hy41_tp` 0.3.15, `dsv41_tp` 0.6.16, `nemochonk_tp` 0.2.6, `glm53_tp` 0.4.3 and `ministral3` 0.1.6.
+`pair-20261230a` holds `hy41_tp` 0.3.16, `dsv41_tp` 0.6.18, `nemochonk_tp` 0.2.7, `glm53_tp` 0.4.4 and `ministral3` 0.1.7.
 
 Use only these pairs, and the same versions on both Macs. The server does not refuse a wrong library: it loads it and can misread what it can do.
 
@@ -41,7 +42,8 @@ Use only these pairs, and the same versions on both Macs. The server does not re
 [`MLX_SERVE_REF`](MLX_SERVE_REF) in this folder pins the server and the plugin kit to
 [`4b17a0194`](https://github.com/ddalcu/mlx-serve/commit/4b17a0194ce5279a4f0d7176b610f4ac7b6e0ccf) on upstream main.
 That commit merged the [Qwen4 trunk hook (#1803)](https://github.com/ddalcu/mlx-serve/pull/1803), which
-[all four Clef-2 packs](plugins/clef2#build-and-check) use.
+[all four Clef-2 packs](plugins/clef2#build-and-check) use. The `ministral3` library of a pair release is built for that
+release's server, which the plugin's own `MLX_SERVE_REF` names.
 
 `tools/copy_blocks.py` copies SDK files the kit does not export into a plugin, marks their source with `copied_from`
 and rewires their imports to the kit.

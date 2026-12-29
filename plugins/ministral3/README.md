@@ -8,6 +8,10 @@ The model is a Llama decoder with YaRN rope and Llama 4's query temperature: aft
 position `p` is multiplied by `1 + beta * ln(1 + floor(p / window))` (`llama_4_scaling_beta`, the window being
 `original_max_position_embeddings`). Inside the first window the factor is 1.
 
+## 0.1.7
+
+The same code as 0.1.6, built for the server [`mac-20261230a`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261230a). Use it only with that server.
+
 ## 0.1.6
 
 The same code as 0.1.5, built for the server [`mac-20261229d`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261229d). Use it only with that server.

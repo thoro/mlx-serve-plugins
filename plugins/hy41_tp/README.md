@@ -7,6 +7,7 @@ two Macs (`--dist tensor`). Text only. The release's own drafter, DFly2.1, is on
 
 | This plugin | Server |
 |---|---|
+| `hy41_tp` 0.3.16, in [`pair-20261230a`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261230a) | [`mac-20261230a`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261230a), commit `7de4bf52e` |
 | `hy41_tp` 0.3.15, in [`pair-20261229c`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261229c) | [`mac-20261229d`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261229d), commit `966e768d2` |
 | `hy41_tp` 0.3.14, in [`pair-20261229b`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261229b) | [`mac-20261229c`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261229c), commit `6aa5dea30` |
 | `hy41_tp` 0.3.13, in [`pair-20261229`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261229) | [`mac-20261229`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261229), commit `e85f8b774` |
@@ -134,6 +135,10 @@ Seconds to the first token, one user, 0.3.0 → 0.3.3:
 <!-- /long-hy41 -->
 
 Prompts of 256K and 512K tokens were last measured for [`pair-20261227`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261227).
+
+## 0.3.16
+
+The same code as 0.3.15, built for the server [`mac-20261230a`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261230a). Use it only with that server.
 
 ## 0.3.15
 
