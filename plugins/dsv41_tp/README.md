@@ -198,6 +198,18 @@ The vote acts only in rounds of 33 rows and more. One user never has that many, 
 
 Prompts of 256K and 512K tokens were last measured for [`pair-20261227`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261227).
 
+## Changes from 0.6.14 to 0.6.16
+
+For the server commit in [`MLX_SERVE_REF`](MLX_SERVE_REF). Use it only with that server. 0.6.15 is the number of a draft for another collection of plugins.
+
+- **Many users with long chats.** The index work of all users goes together also when some of their chats are longer than 16,384 tokens, and a round's
+  attention launches are no longer submitted one by one. The words are the same. `DSV41TP_INDEX_LONG=0` and `DSV41TP_TABLES=0` turn them off.
+- **Short prompts and the end of every prompt.** Pieces of 17 to 192 rows run their experts on the launches of many users' steps: a prompt of 100 new
+  tokens took 122 ms in place of 146, one of 500 tokens and more 12 ms less. Words can change. `DSV41TP_PROMPT_END_KERNELS=0` turns it off.
+- **A chat's kept states hold its compressed rows and index keys once**, where each had a copy of 3.4 MB per 1,000 tokens. `DSV41TP_ROWS_ONCE=0` turns it off.
+
+What each saves is under [A setting](#a-setting), measured in a trial build with the first two parts. All four settings must be the same on both Macs.
+
 ## Changes from 0.6.13 to 0.6.14
 
 For the server [`mac-20261229c`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261229c). Use it only with that server.
