@@ -13,6 +13,7 @@ const ahead_test = @import("ahead_test.zig");
 const draft_test = @import("draft_test.zig");
 const narrow = @import("deepseek_v41/narrow.zig");
 const group_index = @import("deepseek_v41/group_index.zig");
+const wide_buffers = @import("deepseek_v41/tables.zig");
 const Faulty = @import("rows_test.zig").Faulty;
 const Group = pair_test.Group;
 const testing = std.testing;
@@ -444,6 +445,47 @@ pub fn forms(comptime P: type, comptime pack: anytype) !void {
             try testing.expectEqual(narrow.users(n, n), want.left[0][at] != bad.left[0][at]);
             try testing.expectEqual(6, bad.tally[0].group.taken);
         };
+    }
+}
+
+/// A group's rounds raise MLX's limit of a command buffer (tables.zig) and leave it as it was.
+pub fn bufferLimit(comptime P: type, comptime pack: anytype) !void {
+    if (comptime !P.early.groups) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const Limits = struct {
+        var mb: i32 = 50;
+        var most: i32 = 50;
+        fn move(_: ?*anyopaque, ops: i32, to: i32, was_ops: *i32, was_mb: *i32) callconv(.c) kit.abi.plugin.Verdict {
+            _ = ops;
+            was_ops.* = 50;
+            was_mb.* = mb;
+            if (to > 0) mb = to;
+            most = @max(most, mb);
+            return .ok;
+        }
+    };
+    kit.host.BufferSplit.resetForTest();
+    defer kit.host.BufferSplit.resetForTest();
+    var gpu: kit.abi.host.HostGpu = undefined;
+    gpu.ctx = null;
+    gpu.command_buffer_limits = &Limits.move;
+    var pair: pair_test.Pair(P) = undefined;
+    try pair.open(pack, true);
+    defer pair.close();
+    P.early.eager_link = false;
+    P.dist.* = .{ .rank = 0, .world_size = 2, .all_sum = ahead_test.Echo.call(false), .all_gather = ahead_test.Echo.call(true) };
+    const m = pair.ranks[0];
+    m.split = .{ .gpu = &gpu, .target_mb = wide_buffers.mb };
+    defer m.split = .{};
+    defer wide_buffers.set(false);
+    for ([_]bool{ false, true }) |on| {
+        wide_buffers.set(on);
+        Limits.most = 50;
+        var run: Steps(P) = .{ .n = 9, .today = false, .drawn = true, .vocab = m.cfg.vocab_size };
+        try run.run(0, m);
+        try testing.expect(wide_buffers.asked > 0);
+        try testing.expectEqual(@as(i32, if (on) wide_buffers.mb else 50), Limits.most);
+        try testing.expectEqual(50, Limits.mb);
     }
 }
 

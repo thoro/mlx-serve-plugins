@@ -504,7 +504,15 @@ not in this version, each form switched every 10 rounds. Without them a round of
 | Setting | Saved a round (95 % range) |
 |---|---|
 | `DSV41TP_INDEX_LONG` | 2.80 ms (1.85 to 3.79) |
+| `DSV41TP_TABLES` | 1.68 ms (0.70 to 2.84) |
+| Both, with two more forms that are not in this version | 3.17 ms (1.94 to 4.20) |
 | None, for the noise | -0.03 ms (-1.03 to 1.02) |
+
+8 users showed no loss with all of them on (-0.45 ms saved of 59.6, -1.20 to 0.36), and one user's rounds of equal rows differed by 0.1 %.
+
+`DSV41TP_TABLES` is `1` unless set; `0` leaves MLX's own limit of a command buffer alone. MLX ends a buffer once its launches bind more than 50 x 2^20
+numbers, which one attention launch over eight chats of 13,000 tokens does, so nearly every such launch was submitted by itself. A round of several users
+raises the limit to 512 and puts it back. The words are the same. Both Macs need the same value, and any other refuses the load.
 
 `DSV41TP_PROMPT_END_KERNELS` is `1` unless set; `0` turns off what a prompt's pieces of 17 to 192 rows do: their experts run on the launches of many users'
 steps, which read each expert once for all its rows. These pieces are a longer prompt's last 128 rows in layers 20 to 39 and a short prompt in all layers.
@@ -532,7 +540,8 @@ Against 0.5.1 without any setting, each of these can change the tokens of a repl
 - What `DSV41TP_SPEED=all` turned on is always on, so rounds of many requests round as they did under it.
 
 `DSV41TP_EXPERT_VOTE`, `DSV41TP_START`, `DSV41TP_SAMPLED`, `DSV41TP_ROWS`, `DSV41TP_GAP`,
-`DSV41TP_TOGETHER`, `DSV41TP_INDEX`, `DSV41TP_INDEX_LONG`, `DSV41TP_ROWS_ONCE` and `DSV41TP_PROMPT_END_KERNELS` are the only variables left. The others have no effect.
+`DSV41TP_TOGETHER`, `DSV41TP_INDEX`, `DSV41TP_INDEX_LONG`, `DSV41TP_TABLES`, `DSV41TP_ROWS_ONCE` and `DSV41TP_PROMPT_END_KERNELS`
+are the only variables left. The others have no effect.
 
 ## How it is split
 

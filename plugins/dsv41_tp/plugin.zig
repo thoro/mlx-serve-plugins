@@ -23,6 +23,7 @@ const early_work = @import("src/deepseek_v41/start.zig");
 const narrow = @import("src/deepseek_v41/narrow.zig");
 const group_index = @import("src/deepseek_v41/group_index.zig");
 const few_rows = @import("src/deepseek_v41/prompt/few_rows.zig");
+const tables = @import("src/deepseek_v41/tables.zig");
 const gap = @import("src/deepseek_v41/gap.zig");
 const inside = @import("src/deepseek_v41/inside.zig");
 const late_rows = @import("src/deepseek_v41/late_rows.zig");
@@ -82,6 +83,8 @@ const Model = struct {
     together: Together = .{},
     /// The pack's directory, where the vision tower is read for a picture (`media.zig`).
     dir: [:0]const u8 = "",
+    /// MLX's limits of a command buffer, moved for a group's rounds (tables.zig).
+    split: kit.host.BufferSplit = .{},
 
     /// A replacement verify or a release abandons the whole outstanding group. No row was committed.
     fn discard(m: *Model) void {
@@ -491,11 +494,13 @@ const check_magic: i32 = 0x44533431;
 const Later = packed struct(u8) {
     prompt_end: u2,
     index_long: u2,
-    free: u4 = 0,
+    tables: u2,
+    free: u2 = 0,
 
     const names = .{
         .{ "prompt_end", "DSV41TP_PROMPT_END_KERNELS" },
         .{ "index_long", "DSV41TP_INDEX_LONG" },
+        .{ "tables", "DSV41TP_TABLES" },
     };
 };
 
@@ -528,6 +533,7 @@ fn agreeToLoad(mine: Readiness, drafts: bool, out: *Verdict) !?usize {
     const later: Later = .{
         .prompt_end = @truncate(few_rows.read()),
         .index_long = @truncate(group_index.readLong()),
+        .tables = @truncate(tables.read()),
     };
     const more = [4]u8{ @intFromBool(drafts), by_kind, rows_once, @bitCast(later) };
     const row = [check_words]i32{ check_magic, @bitCast(plan_word), @bitCast(more), expert_vote.Setting.requested().word(), kernels[0], kernels[1], @bitCast(switches), @backingInt(mine) };
@@ -614,6 +620,7 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream, rank: u32) !*Model {
     errdefer m.weights.deinit();
     m.dir = try gpa.dupeSentinel(u8, dir, 0);
     errdefer gpa.free(m.dir);
+    m.split = .of(ctx.host, tables.mb);
     const sh: kit.weights.shard.Shard = .{ .rank = rank, .size = 2, .stages = true };
     try shard.shardExperts(&m.weights, sh);
     dsv41.clusterHooks().tp_sum = collective(.sum);
@@ -628,6 +635,7 @@ fn unload(mp: *anyopaque) callconv(.c) void {
     const m: *Model = @ptrCast(@alignCast(mp));
     m.ahead.clear();
     m.letGo();
+    m.split.follow(false);
     gap.end(null);
     engram.Prefetch.quiet();
     var it = m.slots.valueIterator();
@@ -1078,6 +1086,8 @@ fn draftStepGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.Forward
     if (m.n_open != 0) return Verdict.refuse(.failed, "dsv41_tp: a verify is still open");
     const served = groupServed(m, fs[0..n]);
     if (!served.isOk()) return served;
+    m.split.follow(tables.serves(n));
+    defer m.split.follow(false);
     if (plainOnly(fs[0..n])) {
         for (fs[0..n], m.open[0..n]) |*f, *r| r.* = .{ .slot = f.slots.slice()[0], .st = undefined, .ids = undefined };
         plainTogether(m, fs[0..n], outs[0..n]) catch |e| return roundLost(m, m.open[0..n], e);
@@ -1702,6 +1712,7 @@ test "dsv41_tp: one rank's refusal refuses the load on both, by name, before a w
     defer group_index.set(false);
     defer few_rows.set(false);
     defer group_index.setLong(false);
+    defer tables.set(false);
     defer gap.set(.{});
     var out: Verdict = .ok;
     dist = .{ .rank = 0, .world_size = 2, .all_sum = &noCollective, .all_gather = fakeGather(0) };
@@ -1741,6 +1752,11 @@ test "dsv41_tp: one rank's refusal refuses the load on both, by name, before a w
     try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
     try testing.expectEqual(Verdict.Code.unsupported, out.code);
     try testing.expect(std.mem.indexOf(u8, out.why.slice(), "DSV41TP_INDEX_LONG") != null);
+    out = .ok;
+    dist.all_gather = fakeGatherAt(check_words - 3, 1 << 28);
+    try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
+    try testing.expectEqual(Verdict.Code.unsupported, out.code);
+    try testing.expect(std.mem.indexOf(u8, out.why.slice(), "DSV41TP_TABLES") != null);
     out = .ok;
     dist.all_gather = fakeGatherAt(check_words - 7, 1);
     try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
@@ -1879,6 +1895,7 @@ test "dsv41_tp: two Macs that would pick different kernels refuse the load by na
     defer group_index.set(false);
     defer few_rows.set(false);
     defer group_index.setLong(false);
+    defer tables.set(false);
     defer gap.set(.{});
     const mine: device.Device = .{ .gen = 17, .dies = 2, .nax = true, .os = .{ 27, 0 }, .gpu_cores = 80 };
     var cases: [6]struct { other: device.Device, why: []const u8 } = @splat(.{ .other = mine, .why = "" });
@@ -2101,6 +2118,10 @@ test "dsv41_tp group index: many users' index work by kind leaves the words and 
 
 test "dsv41_tp group index: the same in many users' plain steps and the layers begun early" {
     try together_test.byKind(Driven, fixture.v41ReleasePickFiles);
+}
+
+test "dsv41_tp tables: a group's rounds raise the limit of a command buffer and put it back, only with the setting on" {
+    try together_test.bufferLimit(Driven, fixture.v41ReleasePickFiles);
 }
 
 test "dsv41_tp together: the server sends groups only with both settings on" {
@@ -2326,6 +2347,7 @@ test {
     _ = @import("src/deepseek_v41/prompt/seq_split.zig");
     _ = @import("src/deepseek_v41/prompt/chunk_plan.zig");
     _ = few_rows;
+    _ = tables;
     _ = @import("src/wide_tail.zig");
     _ = @import("src/deepseek_v41/prompt/dense_tiles.zig");
     _ = @import("src/deepseek_v41/prompt/woa_bands.zig");
