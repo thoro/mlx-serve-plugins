@@ -382,7 +382,11 @@ const Refused = struct {
     pub fn apply(r: *const Refused, all: A, words: []i32) !void {
         const p = mlx.mlx_array_data_float32(all) orelse return error.NoData;
         for (0..r.n) |j| {
-            words[@intCast(r.rows[j])] = try replacement(p[2 * j ..][0..2].*, p[2 * (r.n + j) ..][0..2].*, r.shard[j]);
+            const a = p[2 * j ..][0..2].*;
+            const b = p[2 * (r.n + j) ..][0..2].*;
+            // p = q but for rounding: nothing is left over, and the row keeps the model's own pick.
+            if (a[0] + b[0] == 0) continue;
+            words[@intCast(r.rows[j])] = try replacement(a, b, r.shard[j]);
         }
     }
 };
@@ -398,4 +402,22 @@ pub fn replacement(a: [2]f32, b: [2]f32, u: f32) !i32 {
     const total = a[0] + b[0];
     if (!(total > 0)) return error.EmptyResidual;
     return @intFromFloat(if (u * total < a[0]) a[1] else b[1]);
+}
+
+test "dsv41_tp drawn: a refusal with nothing left over keeps the model's own pick, a number that is none fails" {
+    var r: Refused = .{ .n = 2 };
+    r.rows[0..2].* = .{ 1, 3 };
+    r.shard[0..2].* = .{ 0.5, 0.5 };
+    var words = [_]i32{ 10, 11, 12, 13 };
+    // rank 0's (mass, word) of both rows, then rank 1's
+    var both = [_]f32{ 0, 7, 0.25, 8, 0, 9, 0, 9 };
+    const shape = [_]c_int{ 4, 2 };
+    const all = mlx.mlx_array_new_data(&both, &shape, 2, .float32);
+    defer _ = mlx.mlx_array_free(all);
+    try r.apply(all, &words);
+    try std.testing.expectEqualSlices(i32, &.{ 10, 11, 12, 8 }, &words);
+    both[0] = std.math.nan(f32);
+    const bad = mlx.mlx_array_new_data(&both, &shape, 2, .float32);
+    defer _ = mlx.mlx_array_free(bad);
+    try std.testing.expectError(error.EmptyResidual, r.apply(bad, &words));
 }
