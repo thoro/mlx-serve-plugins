@@ -66,6 +66,11 @@ const Case = struct {
     odd: usize = 0,
     steps: usize = 6,
 
+    /// Whether a user comes to over 128 keys, from which this pack cuts blocks, in the layers with a key a token.
+    fn long(c: Case) bool {
+        return @max(c.odd, c.least) > 100;
+    }
+
     fn length(c: Case, user: usize) usize {
         if (user == 2 and c.odd != 0) return c.odd;
         return c.least + user * 7 % (c.spread + 1);
@@ -176,27 +181,36 @@ pub fn words(comptime P: type, comptime pack: anytype) !void {
         .{ .n = 8, .least = 58, .spread = 4 },
         .{ .n = 9, .rows = 6, .least = 58, .spread = 4 },
         .{ .n = 9, .least = 61, .odd = 126 },
+        // One long user among short ones in rounds, users on both sides of that length, all of them past it.
+        .{ .n = 9, .rows = 8, .odd = 140 },
+        .{ .n = 9, .least = 118, .spread = 36 },
+        .{ .n = 16, .rows = 6, .least = 118, .spread = 36 },
+        .{ .n = 9, .rows = 6, .least = 130, .spread = 24 },
     };
+    defer group_index.setLong(false);
     var layers: u32 = 0;
     for (rig.m.mdl.layers[0..rig.m.mdl.n_layers]) |*ly| layers += @intFromBool(ly.idx != null);
     // Every case, whatever the one before gave.
     var bad: usize = 0;
-    for (cases) |c| {
+    for (cases) |c| for ([_]bool{ false, true }) |together| {
+        // The setting changes nothing where no user is long.
+        if (together and !c.long()) continue;
+        group_index.setLong(together);
         const want = try follow(P, &rig, false, c);
         const got = try follow(P, &rig, true, c);
         const n = want.differs(&got, false);
-        // A step with a user of over 128 keys leaves the layers with a key a token as they are.
+        // Without it a step with a user of over 128 keys leaves the layers with a key a token as they are.
         const due = got.wide * layers;
-        const ran = if (c.odd < 100) got.ran == due else got.ran > 0 and got.ran < due;
+        const ran = if (together or !c.long()) got.ran == due else got.ran > 0 and got.ran < due;
         if (n == 0 and ran and want.ran == 0) continue;
         bad += 1;
-        std.debug.print("group index: {any}: {d} differences, {d} layers by kind, at most {d}{s}\n", .{ c, n, got.ran, due, if (ran) "" else ", NOT THE LAYERS DUE" });
+        std.debug.print("group index: {any}, long ones too: {}: {d} differences, {d} layers by kind, at most {d}{s}\n", .{ c, together, n, got.ran, due, if (ran) "" else ", NOT THE LAYERS DUE" });
         _ = want.differs(&got, true);
         // Once more each: does it stay?
         const today = try follow(P, &rig, false, c);
         const again = try follow(P, &rig, true, c);
         std.debug.print("  again: user by user against itself {d}, by kind against user by user {d}, against itself {d}\n", .{ want.differs(&today, false), want.differs(&again, false), got.differs(&again, false) });
-    }
+    };
     try faults(P, &rig);
     try testing.expectEqual(0, bad);
 }

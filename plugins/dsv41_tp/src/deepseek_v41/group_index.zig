@@ -1,6 +1,7 @@
 //! The index work of many users' step, a kind of launch at a time: all pool steps, all key appends, all scores, then all picks. The same launches one
 //! user after the other leave the GPU waiting at each user's chain of four. Same words. `DSV41TP_INDEX`, 1 unless set, 0 for none; both Macs must
 //! have the same. Plain steps and rounds with drafts of `least` users and more, and the layers of their next step begun early.
+//! `DSV41TP_INDEX_LONG`, the same way, for the layers in which a user has more keys than one threadgroup picks from.
 
 const std = @import("std");
 const kit = @import("mlx_serve");
@@ -23,12 +24,20 @@ const topk = dkern.topk;
 pub const least = 8;
 const most_rows: usize = batch.max_rows;
 
+/// Bytes of scores a layer's launches make side by side. More users than that take turns.
+pub var most_scores: usize = most_scores_default;
+pub const most_scores_default = 64 << 20;
+
 /// What the ranks compare for a setting that is neither 0 nor 1.
 pub const unknown = narrow.unknown;
 
 var setting = false;
 /// For tests: the layers whose index work went this way.
 pub var ran: u32 = 0;
+
+var long_setting = false;
+/// The layers with a long user that went this way.
+pub var long_ran: u32 = 0;
 
 /// Reads the variable; the load calls it before the ranks compare.
 pub fn read() u8 {
@@ -42,6 +51,20 @@ pub fn read() u8 {
 pub fn set(to: bool) void {
     setting = to;
     ran = 0;
+}
+
+/// `DSV41TP_INDEX_LONG`, behind `read`. One long user otherwise sends the layer back to user by user for all.
+pub fn readLong() u8 {
+    const v = std.c.getenv("DSV41TP_INDEX_LONG");
+    setLong(false);
+    long_setting = narrow.parse(if (v) |p| std.mem.span(p) else null) catch return unknown;
+    return @intFromBool(long_setting);
+}
+
+/// For tests.
+pub fn setLong(to: bool) void {
+    long_setting = to;
+    long_ran = 0;
 }
 
 pub fn serves(slots: usize) bool {
@@ -89,6 +112,24 @@ fn cachesBehind(sc: *Scope, xs: []const *A) !void {
 /// A user's rows in a step: rows lo..lo + n, at positions p0..
 const User = struct { lo: usize, n: usize, p0: usize };
 
+/// A user's rows that one launch of each kind takes.
+const Run = struct {
+    lo: usize,
+    n: usize,
+    p0: usize,
+    /// The keys its last row sees.
+    keys: usize,
+    /// The candidate blocks its rows score alone, none where they score every key.
+    cand: A,
+    x: A = none,
+    begun: topk.Begun = undefined,
+    out: topk.Out = undefined,
+
+    fn scores(r: *const Run, g: topk.Geom) usize {
+        return if (r.cand.ctx != null) g.kb * g.bs else r.keys;
+    }
+};
+
 const Layer = struct {
     sc: *Scope,
     m: *Model,
@@ -116,14 +157,39 @@ const Layer = struct {
         return (p + 1) / l.ratio;
     }
 
-    /// Whether the index kernels take every row of this layer, none of them long enough for candidate blocks: decided before any state moves.
-    fn indexServes(l: *const Layer) bool {
-        const q = l.all.iq orelse return false;
-        const w = l.all.iw orelse return false;
-        for (l.users) |u| if (l.seen(u.p0 + u.n - 1) > @min(l.g.kb * l.g.bs, topk.registers(&l.m.dec.topk)) or l.keysOf(u).dtype != .bfloat16) return false;
-        for (l.b.cands[0..l.b.states.len]) |c| if (c.ctx != null) return false;
+    /// Whether this layer makes the candidate blocks the later ones read.
+    fn makes(l: *const Layer) bool {
+        return l.li == l.m.cfg.dsv41_candidate_source;
+    }
+
+    /// The runs of every row of this layer, or null where the index kernels do not take one of them: decided before any state moves, by
+    /// what both ranks hold alike. A run past one threadgroup's keys or with candidate blocks goes with the others by a setting of its own.
+    fn indexRuns(l: *const Layer, buf: []Run) !?[]Run {
+        const q = l.all.iq orelse return null;
+        const w = l.all.iw orelse return null;
         const qt = mlx.mlx_array_dtype(q);
-        return (qt == .float32 or qt == .bfloat16) and mlx.mlx_array_dtype(w) == .bfloat16 and mlx.getShape(q).len == 3 and dim(q, 1) == idx.heads and dim(q, 2) == idx.channels and l.g.k <= 1024;
+        if ((qt != .float32 and qt != .bfloat16) or mlx.mlx_array_dtype(w) != .bfloat16 or mlx.getShape(q).len != 3 or dim(q, 1) != idx.heads or dim(q, 2) != idx.channels) return null;
+        const k = &l.m.dec.topk;
+        var long = false;
+        var n: usize = 0;
+        for (l.users) |u| {
+            if (l.keysOf(u).dtype != .bfloat16) return null;
+            var i: usize = 0;
+            while (i < u.n) : (n += 1) {
+                const rows = dsv41.picksRun(l.g, l.ratio, u.p0 + i, u.n - i);
+                const r = &buf[n];
+                r.* = .{ .lo = u.lo + i, .n = rows, .p0 = u.p0 + i, .keys = (u.p0 + i + rows) / l.ratio, .cand = try l.b.runCands(l.sc, u.lo + i, rows) orelse return null };
+                i += rows;
+                long = long or r.cand.ctx != null or r.keys > @min(l.g.kb * l.g.bs, topk.registers(k));
+                if (r.keys > 0 and !topk.serves(l.g, k, rows, r.scores(l.g), r.cand.ctx != null, l.makes())) return null;
+            }
+        }
+        if (long) {
+            if (!long_setting) return null;
+            if (long_ran == 0) kit.log.info("[dsv41-index] {d} users' index work goes by kind with a long chat among them\n", .{l.users.len});
+            long_ran +|= 1;
+        }
+        return buf[0..n];
     }
 
     /// A pool step for each user. False, with nothing moved: the kernel declines.
@@ -164,54 +230,88 @@ const Layer = struct {
         try cachesBehind(l.sc, at[0..n]);
     }
 
-    /// The picks of the `n` rows from `k` on are `x`.
-    fn keep(l: *const Layer, k: usize, n: usize, x: A) !void {
+    /// The picks of run `r` are `x`, the blocks its rows leave the later layers `cand`.
+    fn keep(l: *const Layer, r: *const Run, x: A, cand: A) !void {
         const b = l.b;
-        for (k..k + n, 0..) |r, i| {
-            dsv41.hold(&b.topks[r], if (n == 1 or x.ctx == null) x else try l.sc.slice(x, 0, i, i + 1));
-            dsv41.hold(&b.lists[r], none);
+        for (r.lo..r.lo + r.n, 0..) |k, i| {
+            dsv41.hold(&b.topks[k], try l.rowOf(r, x, i));
+            dsv41.hold(&b.lists[k], none);
+            if (l.makes()) dsv41.hold(&b.cands[k], try l.rowOf(r, cand, i));
         }
-        dsv41.hold(&b.lists[k], x);
+        dsv41.hold(&b.lists[r.lo], x);
+        if (l.makes()) dsv41.hold(&b.run_cands[r.lo], cand);
     }
 
-    fn picks(l: *const Layer) !void {
-        const Run = struct { lo: usize, n: usize, p0: usize, x: A };
-        var runs: [most_rows]Run = undefined;
+    fn rowOf(l: *const Layer, r: *const Run, x: A, i: usize) !A {
+        return if (r.n == 1 or x.ctx == null) x else l.sc.slice(x, 0, i, i + 1);
+    }
+
+    fn picks(l: *const Layer, runs: []Run) !void {
+        // The runs whose scores are looked at.
         var n: usize = 0;
-        const sc = l.sc;
-        for (l.users) |u| {
-            var i: usize = 0;
-            while (i < u.n) {
-                const p0 = u.p0 + i;
-                const rows = dsv41.picksRun(l.g, l.ratio, p0, u.n - i);
-                const lo = u.lo + i;
-                i += rows;
-                const nb = (p0 + rows) / l.ratio;
-                if (nb == 0) {
-                    try l.keep(lo, rows, none);
-                    continue;
-                }
-                if (try topk.reachPicks(sc, l.g, &l.m.dec.topk, rows, nb, p0, l.ratio)) |x| {
-                    try l.keep(lo, rows, x);
-                    continue;
-                }
-                const keys = try sc.keep(try l.keysOf(u).view(nb, sc.s));
-                const x = try idx.scores(sc, &l.m.dec.idx_score, try sc.slice(l.all.iq.?, 0, lo, lo + rows), try sc.slice(l.all.iw.?, 0, lo, lo + rows), keys, p0, l.ratio, null) orelse return error.Dsv41TpGroupIndex;
-                runs[n] = .{ .lo = lo, .n = rows, .p0 = p0, .x = x };
-                n += 1;
+        for (runs) |*r| {
+            if (r.keys == 0) {
+                try l.keep(r, none, none);
+                continue;
             }
+            if (r.cand.ctx == null) if (try topk.reachPicks(l.sc, l.g, &l.m.dec.topk, r.n, r.keys, r.p0, l.ratio)) |x| {
+                try l.keep(r, x, none);
+                continue;
+            };
+            runs[n] = r.*;
+            n += 1;
         }
-        var at: [most_rows]*A = undefined;
-        for (runs[0..n], at[0..n]) |*r, *x| x.* = &r.x;
-        try behind(sc, at[0..n]);
-        for (runs[0..n]) |*r| {
-            const out = try topk.select(sc, l.m, &l.m.dec.topk, .{ .scores = r.x, .p0 = r.p0, .ratio = l.ratio }) orelse return error.Dsv41TpGroupIndex;
-            r.x = out.picks;
+        var lo: usize = 0;
+        while (lo < n) {
+            var hi = lo;
+            var bytes: usize = 0;
+            while (hi < n) : (hi += 1) {
+                bytes += runs[hi].n * runs[hi].scores(l.g) * @sizeOf(f32);
+                if (hi > lo and bytes > most_scores) break;
+            }
+            try l.pickTogether(runs[lo..hi]);
+            lo = hi;
         }
-        try behind(sc, at[0..n]);
-        for (runs[0..n]) |r| try l.keep(r.lo, r.n, r.x);
+    }
+
+    /// All scores, then all picks, then the merges of the longest rows.
+    fn pickTogether(l: *const Layer, runs: []Run) !void {
+        const sc = l.sc;
+        const k = &l.m.dec.topk;
+        var at: [2 * most_rows]*A = undefined;
+        for (runs, at[0..runs.len]) |*r, *x| {
+            const st = l.b.states[r.lo];
+            const keys = try sc.keep(try st.layers[l.m.latest(l.li, Model.isOwner)].idx_k.?.view(r.keys, sc.s));
+            r.x = try idx.scores(sc, &l.m.dec.idx_score, try sc.slice(l.all.iq.?, 0, r.lo, r.lo + r.n), try sc.slice(l.all.iw.?, 0, r.lo, r.lo + r.n), keys, r.p0, l.ratio, if (r.cand.ctx != null) r.cand else null) orelse return error.Dsv41TpGroupIndex;
+            x.* = &r.x;
+        }
+        try behind(sc, at[0..runs.len]);
+        var merges = false;
+        for (runs, 0..) |*r, i| {
+            r.begun = try topk.begin(sc, l.m, k, .{ .scores = r.x, .cand = r.cand, .p0 = r.p0, .ratio = l.ratio, .made = l.makes() }) orelse return error.Dsv41TpGroupIndex;
+            merges = merges or r.begun.merge != null;
+            at[2 * i ..][0..2].* = r.begun.first();
+        }
+        try behind(sc, at[0 .. 2 * runs.len]);
+        for (runs, 0..) |*r, i| {
+            r.out = try r.begun.finish(sc, k);
+            at[2 * i ..][0..2].* = .{ &r.out.picks, &r.out.cand };
+        }
+        if (merges) try behind(sc, at[0 .. 2 * runs.len]);
+        for (runs) |*r| try l.keep(r, r.out.picks, r.out.cand);
     }
 };
+
+/// For tests: the picks of layer `li`, whose keys are there. False: the step's own loop does it.
+pub fn picksOf(sc: *Scope, m: *Model, b: *batch.Step, li: usize, all: *const dsv41.FusedRows) !bool {
+    var buf: [most_rows]User = undefined;
+    const l: Layer = .{ .sc = sc, .m = m, .b = b, .li = li, .all = all, .users = usersOf(b, &buf), .g = .of(m), .ratio = @max(m.layers[li].ratio, 1) };
+    const held = try sc.a.alloc(Run, b.states.len);
+    defer sc.a.free(held);
+    try l.picks(try l.indexRuns(held) orelse return false);
+    ran +%= 1;
+    return true;
+}
 
 /// What the step's rows read in layer `li`: its pool steps, index picks and window writes, `all` their projections. False, with nothing moved: the
 /// step's own loop does it.
@@ -223,14 +323,16 @@ pub fn reads(sc: *Scope, m: *Model, b: *batch.Step, li: usize, all: *const dsv41
     const l: Layer = .{ .sc = sc, .m = m, .b = b, .li = li, .all = all, .users = users, .g = .of(m), .ratio = @max(ly.ratio, 1) };
     // A layer that pools without an index is one the pool kernel declines.
     if (ly.comp != null and ly.idx == null) return false;
-    if (ly.idx != null and !l.indexServes()) return false;
+    const held = try sc.a.alloc(Run, if (ly.idx != null) b.states.len else 0);
+    defer sc.a.free(held);
+    const runs = if (ly.idx != null) try l.indexRuns(held) orelse return false else held[0..0];
     var made: [most_rows]idx.Pooled = undefined;
     if (ly.comp != null and !try l.pools(made[0..users.len])) return false;
 
     // From here on states move.
     if (ly.comp != null) try l.takePooled(made[0..users.len]);
     if (ly.idx != null) {
-        try l.picks();
+        try l.picks(runs);
         ran +%= 1;
     }
     const latents = if (ly.ratio > 0) m.latest(li, Model.isKvSource) else 0;

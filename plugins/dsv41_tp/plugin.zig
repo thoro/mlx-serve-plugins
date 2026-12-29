@@ -490,10 +490,12 @@ const check_magic: i32 = 0x44533431;
 /// Settings that share one byte of the check, whose words are all taken: 0, 1, or 3 for a value that is neither.
 const Later = packed struct(u8) {
     prompt_end: u2,
-    free: u6 = 0,
+    index_long: u2,
+    free: u4 = 0,
 
     const names = .{
         .{ "prompt_end", "DSV41TP_PROMPT_END_KERNELS" },
+        .{ "index_long", "DSV41TP_INDEX_LONG" },
     };
 };
 
@@ -525,6 +527,7 @@ fn agreeToLoad(mine: Readiness, drafts: bool, out: *Verdict) !?usize {
     const rows_once = prefix_cache.read();
     const later: Later = .{
         .prompt_end = @truncate(few_rows.read()),
+        .index_long = @truncate(group_index.readLong()),
     };
     const more = [4]u8{ @intFromBool(drafts), by_kind, rows_once, @bitCast(later) };
     const row = [check_words]i32{ check_magic, @bitCast(plan_word), @bitCast(more), expert_vote.Setting.requested().word(), kernels[0], kernels[1], @bitCast(switches), @backingInt(mine) };
@@ -1698,6 +1701,7 @@ test "dsv41_tp: one rank's refusal refuses the load on both, by name, before a w
     defer narrow.set(false);
     defer group_index.set(false);
     defer few_rows.set(false);
+    defer group_index.setLong(false);
     defer gap.set(.{});
     var out: Verdict = .ok;
     dist = .{ .rank = 0, .world_size = 2, .all_sum = &noCollective, .all_gather = fakeGather(0) };
@@ -1732,6 +1736,11 @@ test "dsv41_tp: one rank's refusal refuses the load on both, by name, before a w
     try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
     try testing.expectEqual(Verdict.Code.unsupported, out.code);
     try testing.expect(std.mem.indexOf(u8, out.why.slice(), "DSV41TP_PROMPT_END_KERNELS") != null);
+    out = .ok;
+    dist.all_gather = fakeGatherAt(check_words - 3, 1 << 26);
+    try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
+    try testing.expectEqual(Verdict.Code.unsupported, out.code);
+    try testing.expect(std.mem.indexOf(u8, out.why.slice(), "DSV41TP_INDEX_LONG") != null);
     out = .ok;
     dist.all_gather = fakeGatherAt(check_words - 7, 1);
     try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
@@ -1869,6 +1878,7 @@ test "dsv41_tp: two Macs that would pick different kernels refuse the load by na
     defer narrow.set(false);
     defer group_index.set(false);
     defer few_rows.set(false);
+    defer group_index.setLong(false);
     defer gap.set(.{});
     const mine: device.Device = .{ .gen = 17, .dies = 2, .nax = true, .os = .{ 27, 0 }, .gpu_cores = 80 };
     var cases: [6]struct { other: device.Device, why: []const u8 } = @splat(.{ .other = mine, .why = "" });
