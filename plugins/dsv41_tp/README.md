@@ -526,6 +526,19 @@ not in this version, each form switched every 10 rounds. Without them a round of
 numbers, which one attention launch over eight chats of 13,000 tokens does, so nearly every such launch was submitted by itself. A round of several users
 raises the limit to 512 and puts it back. The words are the same. Both Macs need the same value, and any other refuses the load.
 
+`DSV41TP_ROW_STEPS` is `1` unless set; `0` gives rounds of 17 users and more the draft widths of 0.6.16 again. Both Macs need the same value, and any other
+refuses the load.
+
+Two M5 Ultra with 80 GPU cores each, 29 December, 28 users, temperature 1.0, drafts on, in one load of a trial build, not in this version, switched every
+10 rounds:
+
+| Chats | Tokens a second (95 % range) | A round | Rounds |
+|---|---|---|---|
+| 12,000 to 80,000 tokens | +3.74 % (+0.16 to +7.75) | 8.5 ms shorter | 637 |
+| Short | +3.89 % (+2.96 to +4.73) | 7.7 ms shorter | 924 |
+
+A load starts without a price and keeps the widths of 0.6.16 until it has one: after 18, 110 and 124 such rounds in three loads.
+
 `DSV41TP_PROMPT_END_KERNELS` is `1` unless set; `0` turns off what a prompt's pieces of 17 to 192 rows do: their experts run on the launches of many users'
 steps, which read each expert once for all its rows. These pieces are a longer prompt's last 128 rows in layers 20 to 39 and a short prompt in all layers.
 The sums run in another order and round less often, so words can change. Both Macs need the same value, and any other refuses the load.
@@ -552,8 +565,8 @@ Against 0.5.1 without any setting, each of these can change the tokens of a repl
 - What `DSV41TP_SPEED=all` turned on is always on, so rounds of many requests round as they did under it.
 
 `DSV41TP_EXPERT_VOTE`, `DSV41TP_START`, `DSV41TP_SAMPLED`, `DSV41TP_ROWS`, `DSV41TP_GAP`,
-`DSV41TP_TOGETHER`, `DSV41TP_INDEX`, `DSV41TP_INDEX_LONG`, `DSV41TP_TABLES`, `DSV41TP_ROWS_ONCE` and `DSV41TP_PROMPT_END_KERNELS`
-are the only variables left. The others have no effect.
+`DSV41TP_TOGETHER`, `DSV41TP_INDEX`, `DSV41TP_INDEX_LONG`, `DSV41TP_TABLES`, `DSV41TP_ROWS_ONCE`, `DSV41TP_ROW_STEPS` and
+`DSV41TP_PROMPT_END_KERNELS` are the only variables left. The others have no effect.
 
 ## How it is split
 

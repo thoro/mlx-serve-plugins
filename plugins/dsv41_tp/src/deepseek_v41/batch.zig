@@ -20,6 +20,7 @@ const ablation = @import("ablation.zig");
 const engram = @import("engram.zig");
 const round_gaps = @import("round_gaps.zig");
 const round = @import("round.zig");
+const row_steps = @import("row_steps.zig");
 const engram_wide = @import("engram_wide.zig");
 const engram_parts = @import("engram_parts.zig");
 const sampled = @import("sampled.zig");
@@ -95,6 +96,8 @@ pub const Kernels = struct {
     draft_act: ?@import("draft_act.zig").Activation = null,
     markov: ?@import("markov.zig").Kernels = null,
     draws: sampled.Draws = .{},
+    /// What the rounds of many requests took.
+    price: row_steps.Price = .{},
     /// The query, window and merge kernels with a position a row.
     rope: ?mlx.mlx_fast_metal_kernel = null,
     kv_row: ?mlx.mlx_fast_metal_kernel = null,
@@ -582,7 +585,7 @@ fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u
     const prefetch: ?*engram.Prefetch = if (m.engrams.len > 0 and late == null) try .start(gpa, tables[0..m.engrams.len], &.{.{ .at = 0, .len = N, .ids = eng_ids }}, cols, N) else null;
     defer if (prefetch) |pf| pf.finish();
     round_gaps.mark(.reading);
-    var flight: dsv41.EngramFlight = .{ .layers = m.engrams };
+    var flight: dsv41.EngramFlight = .{ .layers = m.engrams, .price = if (plain == null and row_steps.serves(slots)) &m.batch.price else null };
     defer flight.deinit();
 
     var held: [4]A = @splat(none);

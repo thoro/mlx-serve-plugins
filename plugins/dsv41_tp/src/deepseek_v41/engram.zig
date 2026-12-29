@@ -5,6 +5,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const round_gaps = @import("round_gaps.zig");
+const row_steps = @import("row_steps.zig");
 const log = @import("mlx_serve").log;
 const crt = @import("mlx_serve").util.crt;
 const mlx = @import("mlx_serve").mlx;
@@ -1111,7 +1112,7 @@ pub const Prefetch = struct {
             }
             if (crosses) counts[owner] += 1;
         }
-        // A failed read still joins the same gather. Its status word fails the layer on every rank.
+        // A failed read still joins the same gather. Its status byte fails the layer on every rank. The three behind it are free (row_steps.zig).
         const width = t.recordBytes();
         x.bytes = try a.alloc(u8, 4 + std.mem.alignForward(usize, std.mem.max(usize, &counts) * width, 4));
         @memset(x.bytes, 0);
@@ -1145,7 +1146,7 @@ pub const Prefetch = struct {
         return error.EngramRead;
     }
 
-    pub fn packet(self: *Prefetch, at: usize, layer: usize) ![]const u8 {
+    pub fn packet(self: *Prefetch, at: usize, layer: usize) ![]u8 {
         const x = &(try self.group(at)).transfers[layer];
         while (x.state.load(.acquire) == pending) std.Thread.yield() catch {};
         if (x.state.load(.acquire) != done) return error.EngramRead;
@@ -1426,7 +1427,7 @@ fn writeRows(io: std.Io, dir: std.Io.Dir, part: ?Shard, comptime rows: u64) !voi
         "{\"weight_key\":\"t.weight\",\"weight_file\":\"engram/t.safetensors\",\"scale_key\":\"t.scale\",\"scale_file\":\"engram/t.safetensors\",\"bits\":null}}}}" });
 }
 
-fn openTest(part: ?Shard, rank: Shard) !Table {
+pub fn openTest(part: ?Shard, rank: Shard) !Table {
     var td = testing.tmpDir(.{});
     defer td.cleanup();
     try writeTable(testing.io, td.dir, part);
@@ -1448,7 +1449,7 @@ test "dsv41_tp engram split: each rank's exchanged rows are a whole table's, fro
         var readers: [2]*Prefetch = undefined;
         var made: usize = 0;
         defer for (readers[0..made]) |pf| pf.finish();
-        var packets: [2][]const u8 = undefined;
+        var packets: [2][]u8 = undefined;
         for (&tables, 0..) |*t, r| {
             const sh: Shard = .{ .rank = @intCast(r), .size = 2 };
             t.* = try openTest(if (cut) sh else null, sh);
@@ -1463,9 +1464,17 @@ test "dsv41_tp engram split: each rank's exchanged rows are a whole table's, fro
             made += 1;
             packet.* = try pf.*.packet(7, 0);
         }
+        // The time of a round before crosses in the same packets, and the rows stay what they are.
+        var prices: [2]row_steps.Price = @splat(.{});
+        for (&prices, packets, 0..) |*p, packet, r| {
+            p.ran(28, 97, @intCast((120 + 7 * r) * std.time.ns_per_ms));
+            p.tell(packet);
+        }
         const wire = try std.mem.concat(a, u8, &packets);
         defer a.free(wire);
-        for (readers, 0..) |pf, r| {
+        for (readers, &prices, 0..) |pf, *p, r| {
+            p.told(wire);
+            try testing.expectEqual(120, p.at[0]);
             try pf.receive(7, 0, wire);
             try testing.expect(try pf.received(7, 0));
             const got = try pf.take(7, 0, 0);

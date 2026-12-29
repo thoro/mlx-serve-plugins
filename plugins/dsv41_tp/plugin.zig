@@ -19,6 +19,7 @@ const prefix_cache = @import("src/deepseek_v41/prefix.zig");
 const dspark = @import("src/deepseek_v41/dspark.zig");
 const round = @import("src/deepseek_v41/round.zig");
 const round_gaps = @import("src/deepseek_v41/round_gaps.zig");
+const row_steps = @import("src/deepseek_v41/row_steps.zig");
 const early_work = @import("src/deepseek_v41/start.zig");
 const narrow = @import("src/deepseek_v41/narrow.zig");
 const group_index = @import("src/deepseek_v41/group_index.zig");
@@ -78,6 +79,7 @@ const Model = struct {
     /// Split verifies awaiting rank zero's counts, in the order it sent them. A solo verify uses entry zero.
     open: [round.max_slots]Round = undefined,
     n_open: usize = 0,
+    look: row_steps.Look = .{},
     ahead: Ahead = .{},
     first: First = .{},
     together: Together = .{},
@@ -495,12 +497,13 @@ const Later = packed struct(u8) {
     prompt_end: u2,
     index_long: u2,
     tables: u2,
-    free: u2 = 0,
+    row_steps: u2,
 
     const names = .{
         .{ "prompt_end", "DSV41TP_PROMPT_END_KERNELS" },
         .{ "index_long", "DSV41TP_INDEX_LONG" },
         .{ "tables", "DSV41TP_TABLES" },
+        .{ "row_steps", "DSV41TP_ROW_STEPS" },
     };
 };
 
@@ -534,6 +537,7 @@ fn agreeToLoad(mine: Readiness, drafts: bool, out: *Verdict) !?usize {
         .prompt_end = @truncate(few_rows.read()),
         .index_long = @truncate(group_index.readLong()),
         .tables = @truncate(tables.read()),
+        .row_steps = @truncate(row_steps.read()),
     };
     const more = [4]u8{ @intFromBool(drafts), by_kind, rows_once, @bitCast(later) };
     const row = [check_words]i32{ check_magic, @bitCast(plan_word), @bitCast(more), expert_vote.Setting.requested().word(), kernels[0], kernels[1], @bitCast(switches), @backingInt(mine) };
@@ -853,8 +857,8 @@ fn draftWidth(m: *const Model, slots: usize) usize {
 }
 
 /// The host can mix copies, stage drafts and plain tokens in one verify. Compact just the stage
-/// inputs, then put every block back in host order for the single trunk pass.
-fn openRounds(m: *Model, fs: []const abi.Forward, rounds: []Round, results: []A, greedy_mask: ?A) !void {
+/// inputs, then put every block back in host order for the single trunk pass. Returns how many requests the stages drafted for in here.
+fn openRounds(m: *Model, fs: []const abi.Forward, rounds: []Round, results: []A, greedy_mask: ?A) !usize {
     var all: [round.max_slots]*dsv41.State = undefined;
     var states: [round.max_slots]*dsv41.State = undefined;
     var first: [round.max_slots]u32 = undefined;
@@ -898,11 +902,14 @@ fn openRounds(m: *Model, fs: []const abi.Forward, rounds: []Round, results: []A,
     try dspark.draft(m.mdl, gpa, states[0..count], first[0..count], drafts[0..count], width);
     var blocks: [round.max_slots]batch.Block = undefined;
     var rows = fs.len;
-    for (fs, rounds) |*f, *r| {
+    // Every draft a request may verify, before the rules cut it.
+    var offered: [round.max_slots]u32 = undefined;
+    for (fs, rounds, offered[0..fs.len]) |*f, *r, *all_of| {
         if (r.drafted) {
             const n = round.allowed(r.block.ids[0..r.block.n], f.accept_cap, f.stop_ids.slice());
+            all_of.* = n;
             r.block.n = round.worth(&r.block, n, &r.st.calib, f.round_ms.slice());
-        }
+        } else all_of.* = r.block.n;
         rows += r.block.n;
     }
     // Long copies can push even a three-token stage past the limit.
@@ -917,6 +924,7 @@ fn openRounds(m: *Model, fs: []const abi.Forward, rounds: []Round, results: []A,
         round.fit(offers[0..fs.len], most, sure);
         for (rounds, offers[0..fs.len]) |*r, o| r.block.n = o.keep;
     }
+    if (greedy_mask != null and row_steps.serves(fs.len)) endOnStep(m, rounds, offered[0..fs.len], most);
     for (fs, rounds, blocks[0..fs.len]) |*f, *r, *block| {
         @memcpy(r.ids[1..][0..r.block.n], r.block.ids[0..r.block.n]);
         block.* = .{ .st = r.st, .ids = r.ids[0 .. 1 + r.block.n], .law = if (greedy_mask != null) lawOf(f) else .{} };
@@ -930,6 +938,37 @@ fn openRounds(m: *Model, fs: []const abi.Forward, rounds: []Round, results: []A,
         round_gaps.mark(.chosen);
     }
     try batch.verify(m.mdl, gpa, blocks[0..fs.len], results, greedy_mask);
+    return count;
+}
+
+/// Moves the end of a round of many requests to a step of its price where that buys more tokens a ms (`round.toStep`). Both ranks decide alike: the
+/// confidences, the counts and the price are the same words on both.
+fn endOnStep(m: *Model, rounds: []Round, offered: []const u32, limit: usize) void {
+    const price = &m.mdl.batch.price;
+    var buf: [round.max_slots]round.Offer = undefined;
+    const offers = buf[0..rounds.len];
+    var own = rounds.len;
+    for (rounds, offers, offered) |*r, *o, n| {
+        const rule = r.block.n;
+        own += rule;
+        r.block.n = n;
+        o.* = .from(&r.block, if (r.drafted) &r.st.calib else null, &r.st.copies);
+        r.block.n = rule;
+    }
+    const known = round.toStep(offers, own, limit, price) != null;
+    if (round_gaps.on()) {
+        m.look.n = rounds.len;
+        for (rounds, offers, m.look.lanes[0..rounds.len]) |*r, *o, *lane| lane.* = .{
+            .slot = r.slot,
+            .rule = r.block.n,
+            .new = if (known) o.keep else r.block.n,
+            .ids = r.block.ids,
+            .chance = o.chance,
+        };
+    }
+    if (known) for (rounds, offers) |*r, o| {
+        r.block.n = o.keep;
+    };
 }
 
 /// Commits the round's token and its first `accepted` drafts; the rest leave no trace.
@@ -1233,7 +1272,9 @@ fn stepRounds(m: *Model, fs: []const abi.Forward, outs: []abi.ForwardOut) !void 
     var picks: [round.max_slots]A = undefined;
     const ids = picks[0..fs.len];
     round_gaps.begin();
-    try openRounds(m, fs, rounds, ids, .{ .ctx = fs[0].suppress_mask.ctx });
+    const many = row_steps.serves(fs.len);
+    const t0 = if (many) round_gaps.now() else 0;
+    const late = try openRounds(m, fs, rounds, ids, .{ .ctx = fs[0].suppress_mask.ctx });
     defer for (ids) |id| {
         _ = mlx.mlx_array_free(id);
     };
@@ -1271,6 +1312,20 @@ fn stepRounds(m: *Model, fs: []const abi.Forward, outs: []abi.ForwardOut) !void 
         try draftAhead(m, fs, rounds, outs);
     }
     round_gaps.mark(.drafted);
+    if (many) {
+        const ns = round_gaps.now() - t0;
+        if (m.look.n == fs.len) {
+            var nexts: [round.max_slots]u32 = undefined;
+            var places: [round.max_slots]usize = undefined;
+            for (rounds, outs, nexts[0..fs.len], places[0..fs.len]) |*r, *out, *next, *at_n| {
+                next.* = out.round.next_token;
+                at_n.* = r.st.n;
+            }
+            _ = m.look.end(m.mdl.tp.rank, accepted[0..fs.len], nexts[0..fs.len], places[0..fs.len], &m.mdl.batch.price, ns);
+        }
+        // A round that waited for a new request's drafts is no price of its rows.
+        if (late == 0) m.mdl.batch.price.ran(fs.len, rows, ns);
+    }
     round_gaps.end(m.mdl.tp.rank);
 }
 
@@ -1357,7 +1412,7 @@ fn draftVerifyGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.Forwa
     if (!served.isOk()) return served;
     const rounds = m.open[0..n];
     var logits: [round.max_slots]A = undefined;
-    openRounds(m, fs[0..n], rounds, logits[0..n], null) catch |e| return roundLost(m, rounds, e);
+    _ = openRounds(m, fs[0..n], rounds, logits[0..n], null) catch |e| return roundLost(m, rounds, e);
     m.n_open = n;
     for (rounds, logits[0..n], outs[0..n]) |*r, x, *out| {
         const rows = 1 + r.block.n;
@@ -1713,6 +1768,7 @@ test "dsv41_tp: one rank's refusal refuses the load on both, by name, before a w
     defer few_rows.set(false);
     defer group_index.setLong(false);
     defer tables.set(false);
+    defer row_steps.set(false);
     defer gap.set(.{});
     var out: Verdict = .ok;
     dist = .{ .rank = 0, .world_size = 2, .all_sum = &noCollective, .all_gather = fakeGather(0) };
@@ -1757,6 +1813,11 @@ test "dsv41_tp: one rank's refusal refuses the load on both, by name, before a w
     try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
     try testing.expectEqual(Verdict.Code.unsupported, out.code);
     try testing.expect(std.mem.indexOf(u8, out.why.slice(), "DSV41TP_TABLES") != null);
+    out = .ok;
+    dist.all_gather = fakeGatherAt(check_words - 3, 1 << 30);
+    try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
+    try testing.expectEqual(Verdict.Code.unsupported, out.code);
+    try testing.expect(std.mem.indexOf(u8, out.why.slice(), "DSV41TP_ROW_STEPS") != null);
     out = .ok;
     dist.all_gather = fakeGatherAt(check_words - 7, 1);
     try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
@@ -1896,6 +1957,7 @@ test "dsv41_tp: two Macs that would pick different kernels refuse the load by na
     defer few_rows.set(false);
     defer group_index.setLong(false);
     defer tables.set(false);
+    defer row_steps.set(false);
     defer gap.set(.{});
     const mine: device.Device = .{ .gen = 17, .dies = 2, .nax = true, .os = .{ 27, 0 }, .gpu_cores = 80 };
     var cases: [6]struct { other: device.Device, why: []const u8 } = @splat(.{ .other = mine, .why = "" });
@@ -2014,6 +2076,10 @@ test "dsv41_tp ablation: both ranks of a pair ablate every path a request's rows
 
 test "dsv41_tp group: CPU ranks agree on mixed drafts and rewind each slot to its own prefix" {
     try pair_test.cpuGroups(Driven);
+}
+
+test "dsv41_tp row steps: a model loaded again has no price of a round" {
+    try pair_test.loadsAgain(Driven, fixture.v41DsparkFiles);
 }
 
 test "dsv41_tp group: both ranks repeat verified IDs, logits and rewinds with Engram" {
@@ -2332,6 +2398,7 @@ test {
     _ = @import("src/deepseek_v41/decode/int8_head.zig");
     _ = @import("src/deepseek_v41/expert_vote.zig");
     _ = @import("src/deepseek_v41/round_gaps.zig");
+    _ = row_steps;
     _ = early_work;
     _ = narrow;
     _ = gap;

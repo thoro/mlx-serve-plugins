@@ -13,6 +13,7 @@ const dkern = @import("deepseek_v41/decode/decode.zig");
 const inside = @import("deepseek_v41/inside.zig");
 const inside_test = @import("inside_test.zig");
 const Apart = @import("batch_test.zig").Apart;
+const row_steps = @import("deepseek_v41/row_steps.zig");
 const testing = std.testing;
 
 const A = mlx.mlx_array;
@@ -1188,6 +1189,9 @@ pub fn cpuGroups(comptime P: type) !void {
     try drawnSteps(P, &pair);
     try @import("together_test.zig").cpu(P, &pair, mask);
     try sampledGroups(P, &pair, mask);
+    try stepRows(P, &pair, mask);
+    try timesLast(P, &pair, mask);
+    try timeCrosses();
     try checkPrefixes(P, &pair);
     try checkPictures(P, &pair);
 }
@@ -1296,6 +1300,197 @@ fn greedyGroups(comptime P: type, pair: *Pair(P), mask: A) !void {
             try testing.expectEqualSlices(c_int, &.{ rows, 2 }, mlx.getShape(parts.items[3]));
         }
     };
+}
+
+/// A round of `slots`: each brings six copied drafts, or with `copies` off three stage drafts. A request without a state starts at one token.
+fn manyRound(comptime P: type, m: *P.Model, mask: abi.Array, slots: []const u32, copies: bool, outs: []abi.ForwardOut) !void {
+    m.mdl.batch.group_slots = 32;
+    m.mdl.batch.round_rows = 384;
+    defer m.mdl.batch.group_slots = 16;
+    defer m.mdl.batch.round_rows = 64;
+    var at: [32]u32 = undefined;
+    var fs: [32]abi.Forward = undefined;
+    for (fs[0..slots.len], at[0..slots.len], slots, 0..) |*f, *n, *slot, i| {
+        const st = m.slots.get(slot.*) orelse fresh: {
+            const new = try P.start(m, slot.*);
+            new.n = 1;
+            try new.hist.append(new.gpa, 7);
+            new.copies.observe(16, 5, 5);
+            break :fresh new;
+        };
+        n.* = @intCast(st.n);
+        f.* = .{ .mode = .verify, .rows = 1, .tokens = .of(&.{6}), .slots = .of(slot[0..1]), .positions = .of(n[0..1]), .accept_cap = 6, .draft_ids = .of(&.{ 6, 6, 6, 6, 6, 6 }), .suppress_mask = mask, .settles_round = true };
+        if (copies) continue;
+        // Three stage drafts of an even chance each, of which the lone request's prices leave one.
+        f.draft_ids = .{};
+        f.round_ms = .of(&.{ 10, 11, 20, 40 });
+        // One request may not draft, so that 16 of them do not end on a step by themselves.
+        if (i == 0) f.accept_cap = 0;
+    }
+    try testing.expect(P.drafter.step_group.?(m, &fs, outs.ptr, @intCast(slots.len)).isOk());
+    for (outs[0..slots.len], slots) |o, slot| try testing.expectEqual(o.round.position, m.slots.get(slot).?.n);
+}
+
+const many_slots = blk: {
+    var s: [32]u32 = undefined;
+    for (&s, 0..) |*x, i| x.* = 500 + i;
+    break :blk s;
+};
+
+/// Rounds of 16 and 28 requests, all copies, with the choice of a round's end by the steps of its price on and off, and with prices that know
+/// nothing: both ranks verify the same rows, 28 end on a step only where the choice is on and the price known, and 16 never change.
+fn stepRows(comptime P: type, pair: *Pair(P), mask: A) !void {
+    const Program = struct {
+        n: u32,
+        mask: abi.Array,
+        price: row_steps.Price,
+        copies: bool,
+        on: bool,
+        rows: [2]u32 = @splat(0),
+        rounds: [2][32]abi.Round = undefined,
+
+        fn run(p: *@This(), rank: usize, m: *P.Model) !void {
+            defer m.ahead.clear();
+            const price = &m.mdl.batch.price;
+            price.* = p.price;
+            defer price.* = .{};
+            for (many_slots) |s| m.drop(s);
+            var outs: [32]abi.ForwardOut = @splat(.{});
+            try manyRound(P, m, p.mask, many_slots[0..p.n], p.copies, &outs);
+            p.rows[rank] = 0;
+            for (outs[0..p.n], p.rounds[rank][0..p.n]) |o, *r| {
+                r.* = o.round;
+                p.rows[rank] += o.round.rows;
+            }
+            // The round's time waits for the next exchange. A round that made its drafts itself took longer and does not count.
+            try testing.expectEqual(p.on and p.copies and p.n >= 17, price.last != null);
+            if (price.last) |l| try testing.expect(l.slots == p.n and l.rows == p.rows[rank] and price.word > 0);
+        }
+    };
+    defer row_steps.set(false);
+    // Per request 6 copies: 196 rows of 28, and 112 of 16. With one stage draft each but the first 55, and the step at 64 takes nine more that the rule had cut.
+    // 16 and fewer keep the rule's own, also off a step.
+    for ([_]struct { u32, bool, bool, bool, u32 }{
+        .{ 28, true, true, true, 192 },  .{ 28, true, false, true, 196 }, .{ 28, true, true, false, 196 },
+        .{ 16, true, true, true, 112 },  .{ 16, true, false, true, 112 }, .{ 17, true, true, true, 112 },
+        .{ 17, true, false, true, 119 }, .{ 28, false, true, true, 64 },  .{ 28, false, false, true, 55 },
+        .{ 16, false, true, true, 31 },  .{ 16, false, false, true, 31 }, .{ 15, false, true, true, 29 },
+    }) |c| {
+        const n, const copies, const on, const known, const rows = c;
+        row_steps.set(on);
+        var p: Program = .{ .n = n, .mask = .{ .ctx = mask.ctx }, .copies = copies, .on = on, .price = if (known) row_steps.stairs(110, 0.03, 8) else .{} };
+        errdefer std.debug.print("{d} requests, copies {}, on {}, known {}: {any} rows\n", .{ n, copies, on, known, p.rows });
+        try pair.settle(&p);
+        for (p.rounds[0][0..n], p.rounds[1][0..n]) |a, b| try testing.expectEqualDeep(a, b);
+        try testing.expectEqual([2]u32{ rows, rows }, p.rows);
+    }
+}
+
+/// Rounds of many with what comes between them: three requests are cancelled, which the host carries out behind the round they are in, then few write, then
+/// many again. Each time is learned once, with its own round's requests and rows, and both ranks end with the price that rank 0's clock gives.
+fn timesLast(comptime P: type, pair: *Pair(P), mask: A) !void {
+    // Not sure of its steps, so the rounds keep the rule's widths.
+    var known = row_steps.stairs(110, 0.03, 8);
+    known.doubt = (row_steps.Price{}).doubt;
+    const Program = struct {
+        mask: abi.Array,
+        known: row_steps.Price,
+        prices: [2]row_steps.Price = undefined,
+        rows: [2][4]usize = undefined,
+
+        /// What the first table's exchange does in front of a round (`EngramFlight`): the trunk here has no layers. Each rank has a clock of its own.
+        fn exchange(price: *row_steps.Price, rank: usize) !void {
+            price.word = @intCast(11800 + 900 * rank);
+            var packet: [8]u8 = @splat(0);
+            price.tell(&packet);
+            const mine = mlx.mlx_array_new_data(&packet, &.{8}, 1, .uint8);
+            defer _ = mlx.mlx_array_free(mine);
+            const all = try Group.combine(mine, true);
+            defer _ = mlx.mlx_array_free(all);
+            try mlx.check(mlx.mlx_array_eval(all));
+            price.told(mlx.mlx_array_data_uint8(all).?[0..16]);
+        }
+
+        fn run(p: *@This(), rank: usize, m: *P.Model) !void {
+            defer m.ahead.clear();
+            const price = &m.mdl.batch.price;
+            price.* = p.known;
+            defer price.* = .{};
+            for (many_slots) |s| m.drop(s);
+            for ([_][]const u32{ many_slots[0..28], many_slots[3..28], many_slots[3..11], many_slots[3..31] }, &p.rows[rank]) |slots, *rows| {
+                if (row_steps.serves(slots.len)) try exchange(price, rank);
+                var outs: [32]abi.ForwardOut = @splat(.{});
+                try manyRound(P, m, p.mask, slots, true, &outs);
+                rows.* = 0;
+                for (outs[0..slots.len]) |o| rows.* += o.round.rows;
+                // Behind the few the time of the 25 still waits.
+                const waits = price.last orelse return error.NotTimed;
+                try testing.expectEqual(if (slots.len == 8) 25 else slots.len, waits.slots);
+                if (slots.len == 28) for (many_slots[0..3]) |s| P.table.release_slot.?(m, s);
+            }
+            try exchange(price, rank);
+            p.prices[rank] = price.*;
+        }
+    };
+    defer row_steps.set(false);
+    row_steps.set(true);
+    var p: Program = .{ .mask = .{ .ctx = mask.ctx }, .known = known };
+    try pair.settle(&p);
+    try testing.expectEqual(p.rows[0], p.rows[1]);
+    for ([_]usize{ 28, 25, 28 }, [_]usize{ 0, 1, 3 }) |n, i| known.learn(n, p.rows[0][i], 118);
+    for (p.prices) |price| {
+        try testing.expect(price.last == null and price.seen == known.seen);
+        try testing.expect(std.meta.eql(price.at, known.at) and std.meta.eql(price.doubt, known.doubt));
+    }
+}
+
+/// The price of a round belongs to the loaded model: the same pack loaded again has none.
+pub fn loadsAgain(comptime P: type, comptime pack: anytype) !void {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    for (0..2) |_| {
+        var pair: Pair(P) = undefined;
+        try pair.open(pack, true);
+        defer pair.close();
+        for (pair.ranks) |m| {
+            const price = &m.mdl.batch.price;
+            try testing.expect(price.seen == 0 and price.last == null);
+            price.* = row_steps.stairs(110, 0.03, 8);
+            price.ran(28, 97, 118 * std.time.ns_per_ms);
+        }
+    }
+}
+
+/// The first table's exchange, as a round of many requests runs it, hands the time of the round before to the price; one without a price does not.
+fn timeCrosses() !void {
+    const engram = @import("deepseek_v41/engram.zig");
+    const hooks = dsv41.clusterHooks().*;
+    defer dsv41.clusterHooks().* = hooks;
+    dsv41.clusterHooks().tp_gather = struct {
+        fn twice(x: A) anyerror!A {
+            const both = mlx.mlx_vector_array_new_data(&[_]A{ x, x }, 2);
+            defer _ = mlx.mlx_vector_array_free(both);
+            const s = mlx.mlx_default_cpu_stream_new();
+            defer _ = mlx.mlx_stream_free(s);
+            var o = mlx.mlx_array_new();
+            if (mlx.mlx_concatenate_axis(&o, both, 0, s) != 0) return error.Gather;
+            return o;
+        }
+    }.twice;
+    var table = try engram.openTest(null, .{ .rank = 0, .size = 2 });
+    defer table.close();
+    var price: row_steps.Price = .{};
+    for ([_]bool{ false, true }) |timed| {
+        const pf = try engram.Prefetch.start(testing.allocator, &.{&table}, &.{.{ .at = 0, .len = 1, .ids = &.{ 0, 1 } }}, 2, 4);
+        defer pf.finish();
+        var flight: dsv41.EngramFlight = .{ .layers = &.{}, .price = if (timed) &price else null };
+        defer flight.deinit();
+        price.ran(28, 97, 118 * std.time.ns_per_ms);
+        try flight.receive(pf, 0, 0);
+        try testing.expect(try pf.received(0, 0));
+        try testing.expectEqual(@intFromBool(timed), price.seen);
+        try testing.expectEqual(timed, price.last == null);
+    }
+    try testing.expectEqual(118, price.at[0]);
 }
 
 /// Whole rounds of sampled requests beside a greedy one: both ranks commit the same tokens, the kept drafts and the next

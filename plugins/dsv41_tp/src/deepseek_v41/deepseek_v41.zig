@@ -7312,6 +7312,8 @@ pub const EngramFlight = struct {
     layers: []const EngramLayer,
     all: [engram.MAX_LAYERS]A = @splat(none),
     sent: [engram.MAX_LAYERS]bool = @splat(false),
+    /// The first table's exchange carries the time of the round before for it.
+    price: ?*@import("row_steps.zig").Price = null,
 
     pub fn deinit(f: *EngramFlight) void {
         for (&f.all) |*x| hold(x, none);
@@ -7321,6 +7323,7 @@ pub const EngramFlight = struct {
         const gather = clusterHooks().tp_gather orelse return error.DsvTpNotJoined;
         const bytes = try pf.packet(at, ek);
         round_gaps.mark(.packet);
+        if (ek == 0) if (f.price) |p| p.tell(bytes);
         const mine = mlx.mlx_array_new_data(bytes.ptr, &.{ci(bytes.len)}, 1, .uint8);
         defer _ = mlx.mlx_array_free(mine);
         f.all[ek] = try gather(mine);
@@ -7328,15 +7331,16 @@ pub const EngramFlight = struct {
         try asyncEval(f.all[ek]);
     }
 
-    fn receive(f: *EngramFlight, pf: *engram.Prefetch, at: usize, ek: usize) !void {
+    pub fn receive(f: *EngramFlight, pf: *engram.Prefetch, at: usize, ek: usize) !void {
         // A first-layer table has no preceding layer to launch it.
         if (f.all[ek].ctx == null) try f.send(pf, at, ek);
         const all = f.all[ek];
         defer hold(&f.all[ek], none);
         try mlx.check(mlx.mlx_array_eval(all));
         round_gaps.mark(.table);
-        const bytes = mlx.mlx_array_data_uint8(all) orelse return error.EngramRead;
-        try pf.receive(at, ek, bytes[0..mlx.mlx_array_size(all)]);
+        const bytes = (mlx.mlx_array_data_uint8(all) orelse return error.EngramRead)[0..mlx.mlx_array_size(all)];
+        if (ek == 0) if (f.price) |p| p.told(bytes);
+        try pf.receive(at, ek, bytes);
     }
 };
 
