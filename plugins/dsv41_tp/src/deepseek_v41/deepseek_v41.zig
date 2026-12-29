@@ -8150,15 +8150,15 @@ pub const LEAD_MIN: usize = 4096;
 /// The fewest rows both halves of which run on the wide tiles.
 const WIDE_HALVES: usize = 6656;
 
-/// Whether this rank would run the first chunk of a prompt's rows `ids` at `pos`, which follow `hist`, whole: the page cache holds
-/// its Engram rows, so a lead has nothing to hide. The ranks hold different rows, so both must say so (`armPrompt`).
+/// Whether this rank would run the first chunk of a prompt's rows `ids` at `pos`, which follow `hist`, whole: the page cache holds so
+/// many of its rows of the first Engram table that a lead costs more than it hides. The ranks hold different rows, so both must say so (`armPrompt`).
 pub fn firstWhole(m: *const Dsv41Model, hist: []const u32, pos: usize, ids: []const u32) bool {
     if (ids.len <= LEAD_MIN) return false;
     const rows = chunkEnd(m, pos, pos + ids.len - 1) - pos;
     const lead = leadRows(rows, false);
     if (lead == 0 or !wholeServes(m, rows, lead)) return false;
     const held, const asked = sampleRows(m, hist, ids[0..rows]) orelse return false;
-    return chunk_plan.warm(held, asked);
+    return chunk_plan.warm(held, asked, rows);
 }
 
 /// Whether a chunk of `rows` rows runs whole on the tiles its lead and its rest run on, so the cut moves no word. A chunk
@@ -8177,16 +8177,18 @@ fn wideCalls(m: *const Dsv41Model, rows: usize) bool {
     return wideExpertShape(&m.cfg, (rows - 1) % group + 1);
 }
 
-/// How many of the Engram rows this rank reads for a sample of `ids`, which follow `hist`, the page cache holds, and how
-/// many it asked for. Nothing is read. Null where the kernel cannot be asked or the codes go past a tight cache.
+/// How many of the first Engram table's rows this rank reads for a sample of `ids`, which follow `hist`, the page cache holds, and
+/// how many it asked for. The later tables have no say: their rows are read behind the layers before theirs. Nothing is read. Null
+/// where the kernel cannot be asked or the codes go past a tight cache.
 fn sampleRows(m: *const Dsv41Model, hist: []const u32, ids: []const u32) ?[2]usize {
     const hs = &(m.hash orelse return null);
-    if (m.engrams.len != hs.n_layers or engramCacheTight()) return null;
+    if (m.engrams.len == 0 or m.engrams.len != hs.n_layers or engramCacheTight()) return null;
     const nc = hs.cols();
     const orders = hs.max_ngram - 1;
     const probes = @min(chunk_plan.probe_tokens, ids.len);
-    var rows: [engram.MAX_LAYERS][chunk_plan.probe_tokens * (engram.MAX_NGRAM - 1)]u32 = undefined;
-    var n: [engram.MAX_LAYERS]usize = @splat(0);
+    const first = &m.engrams[0].table;
+    var rows: [chunk_plan.probe_tokens * (engram.MAX_NGRAM - 1)]u32 = undefined;
+    var n: usize = 0;
     for (0..probes) |i| {
         const p = chunk_plan.position(ids.len, probes, i);
         var back: [engram.MAX_NGRAM]u32 = undefined;
@@ -8198,22 +8200,14 @@ fn sampleRows(m: *const Dsv41Model, hist: []const u32, ids: []const u32) ?[2]usi
         var out: [engram.MAX_LAYERS * engram.MAX_COLS]u32 = undefined;
         hs.rows(back[0..have], &.{m.compressedId(ids[p], true)}, out[0 .. hs.n_layers * nc]);
         // One head of each n-gram size: the heads of one n-gram were read together.
-        for (m.engrams, 0..) |*e, t| for (0..orders) |o| {
-            const id = out[t * nc + o * hs.heads];
-            if (!e.table.owns(id)) continue;
-            rows[t][n[t]] = id;
-            n[t] += 1;
-        };
+        for (0..orders) |o| {
+            const id = out[o * hs.heads];
+            if (!first.owns(id)) continue;
+            rows[n] = id;
+            n += 1;
+        }
     }
-    // While the first table is held, the others' rows are read past the cache behind the layers before them.
-    const asks = if (m.engrams.len > 1 and m.engrams[0].table.holds()) 1 else m.engrams.len;
-    var held: usize = 0;
-    var asked: usize = 0;
-    for (m.engrams[0..asks], 0..) |*e, t| {
-        held += e.table.cached(rows[t][0..n[t]]) orelse return null;
-        asked += n[t];
-    }
-    return .{ held, asked };
+    return .{ first.cached(rows[0..n]) orelse return null, n };
 }
 
 /// The rows of a prompt's chunk: past 16384 rows it runs as two wide halves.
@@ -8358,6 +8352,53 @@ test "dsv41_tp prompt cut: a chunk runs whole only at the position both ranks ag
     try t.expectEqual(0, coldLead(&m, &st, &ids));
     st.n = 0;
     try t.expectEqual(4096, coldLead(&m, &st, &ids));
+}
+
+test "dsv41_tp prompt cut: a chunk whose first table is mostly in the page cache runs whole, whatever the second table's share, on both ranks" {
+    const t = std.testing;
+    if (engramCacheTight()) return error.SkipZigTest;
+    const nc = 24;
+    var hash: engram.Hash = .{ .n_layers = 2, .max_ngram = 4, .heads = 8, .pad = 0 };
+    for (0..2) |l| {
+        for (hash.mult[l][0..4], 0..) |*x, k| x.* = 1_000_003 * (2 * k + 1) + 20_014 * l;
+        for (0..nc) |c| {
+            // Every column all over the table, so that a sample meets as many pages as there are.
+            hash.primes[l][c] = engram.shared_rows;
+            hash.offsets[l][c] = 0;
+        }
+    }
+    var map: [5000]u32 = undefined;
+    for (&map, 0..) |*v, i| v.* = @intCast(i);
+    var ids: [32769]u32 = undefined;
+    var rng = std.Random.DefaultPrng.init(5);
+    for (&ids) |*id| id.* = rng.random().uintLessThan(u32, map.len);
+    for (0..2) |rank| {
+        var tables: [2]EngramLayer = undefined;
+        for (&tables, 0..) |*e, i| {
+            errdefer for (tables[0..i]) |*x| x.table.close();
+            e.table = try engram.openShared(.{ .rank = @intCast(rank), .size = 2 });
+        }
+        defer for (&tables) |*e| e.table.close();
+        var m: Dsv41Model = undefined;
+        m.cfg = .{ .hidden_size = 5120, .moe_intermediate_size = 768, .num_experts = 256, .num_experts_per_tok = 8 };
+        m.span = SPAN;
+        m.moe_rows = MOE_ROWS;
+        m.ced_split = 1;
+        m.tp = .{ .rank = @intCast(rank), .size = 2 };
+        m.token_map = &map;
+        m.hash = hash;
+        m.engrams = &tables;
+        // Held of the first and of the second table in 100, the longest chunk that runs whole, the shortest that sends a lead.
+        for ([_][4]usize{ .{ 100, 0, 32768, 0 }, .{ 100, 100, 32768, 0 }, .{ 80, 30, 8192, 32768 }, .{ 80, 0, 8192, 32768 }, .{ 50, 0, 5298, 8192 }, .{ 10, 30, 0, 4739 }, .{ 10, 100, 0, 4739 }, .{ 0, 100, 0, 4739 } }) |case| {
+            for (&tables, case[0..2]) |*e, share| if (!try engram.shareOf(&e.table, share)) return error.SkipZigTest;
+            for ([_]usize{ 4739, 5298, 6182, 8192, 32768 }) |rows| {
+                const whole = firstWhole(&m, ids[0..9], 9, ids[0 .. rows + 1]);
+                if (rows > case[2] and (case[3] == 0 or rows < case[3])) continue;
+                errdefer std.debug.print("rank {d}, held {d} and {d} of 100, {d} rows: whole {}\n", .{ rank, case[0], case[1], rows, whole });
+                try t.expectEqual(rows <= case[2], whole);
+            }
+        }
+    }
 }
 
 test "dsv41_tp images: a picture's positions join no n-gram, and without a picture the image token is text" {

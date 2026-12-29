@@ -224,6 +224,10 @@ For the server commit in [`MLX_SERVE_REF`](MLX_SERVE_REF). Use it only with that
 - **Two users and more who write at a temperature: 7.0 % more tokens a second** (3.5 to 10.7), measured with 28 in a trial build. Their drafts are drawn
   from the drafter's own probabilities in place of its best word. Replies follow the model's own probabilities as before, but the same seed can give
   other words. `DSV41TP_DRAWN=0` brings the old drafts back.
+- **The first Engram table stays in the system's file cache while many chats run.** The rows of the second table are now always read past that cache. Read
+  through it by rounds, and by prompts once an eighth of the first table was gone, they took the first one's place: 70 to 76 % of it were left after 12 minutes with 32 requests. A
+  prompt of 4,096 new tokens and more was then cut in two. It now runs in one pass while the drive has to bring fewer than 3,072 of its rows of the first
+  table. The speed of this is not measured yet.
 
 All settings must be the same on both Macs. The numbers are under [A setting](#a-setting).
 
