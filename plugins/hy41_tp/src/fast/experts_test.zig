@@ -607,10 +607,10 @@ test "hy41_tp gpu experts: a prompt's rows through one weight tile a group keep 
     var b = try Block.init(4);
     defer b.host.deinit();
     defer single.streams = false;
-    const most = 143;
+    const most = 192;
     const x = try b.host.normal(most * k, 1);
-    // Rows for 28 to 95 an expert of the bank; with 17 of its 24 picked, some have no tile and some more than one.
-    for ([_]u32{ bank, 17 }) |among| for ([_]usize{ 42, 57, 72, 100, 131, most }) |rows| {
+    // Rows for 28 to 128 an expert of the bank; with 17 of its 24 picked, some have no tile and some more than one.
+    for ([_]u32{ bank, 17 }) |among| for ([_]usize{ 42, 57, 72, 100, 143, 150, most }) |rows| {
         errdefer std.debug.print("{d} rows, {d} experts\n", .{ rows, among });
         const by = try sortedOnHost(b.host.arena.allocator(), try picks(&b.host, rows, among), bank);
         var g = l.Graph.init(t.allocator, tk.stream());
