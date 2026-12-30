@@ -106,7 +106,7 @@ test "hy41_tp gpu products: a few rows are as near to the true ones as by the ki
     try t.expect(others * 500 < all);
 }
 
-test "hy41_tp gpu products: from 65 rows on those of 3,072 outputs and more are MLX's where a trial asks for it, as near to the true ones as the kit's" {
+test "hy41_tp gpu products: from 28 rows on those of 3,072 outputs and more are MLX's where a trial asks for it, as near to the true ones as the kit's" {
     try tk.needNax();
     defer l.mlx_from = l.lane_rows + 1;
     var h = tk.Host.init(13);
@@ -125,7 +125,7 @@ test "hy41_tp gpu products: from 65 rows on those of 3,072 outputs and more are 
             for (row, x[r * k ..][0..k]) |*o, v| o.* = v;
             for (want[r * n ..][0..n], 0..) |*o, i| o.* = m.dot(i, row);
         }
-        for ([_]usize{ 64, 65, 97, 128 }) |rows| {
+        for ([_]usize{ 27, 28, 65, 128 }) |rows| {
             const in = try tk.bf16Array(&g, x[0 .. rows * k], &.{ @intCast(rows), @intCast(k) });
             const kits = try tk.words(&g, try g.adopt((try lane.qmm(in, p.w, p.scales, p.biases, 8, l.Packed.group, g.s)).?));
             const plain = try tk.words(&g, try g.qmm(in, p.w, p.scales, p.biases, l.Packed.group, 8));
