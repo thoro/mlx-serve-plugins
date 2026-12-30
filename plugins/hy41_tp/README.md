@@ -136,6 +136,25 @@ Seconds to the first token, one user, 0.3.0 → 0.3.3:
 
 Prompts of 256K and 512K tokens were last measured for [`pair-20261227`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261227).
 
+## Changes from 0.3.16 to 0.3.17
+
+**Requests with a temperature are drafted from the drafter's own chances, no longer with its best word.** `HY41TP_DRAWN=0` on one Mac turns it off on both.
+Two M5 Ultra with 256 GB each, 30 December, temperature 1.0 with thinking, no filter, old and new form in turn within one load, tok/s of all writers:
+
+| | Before | Now | Gain, 95 % range |
+|---|---|---|---|
+| 28 users, new code | 626 | 811 | +29.5 % (27.9 to 31.1) |
+| 28 users, prose | 641 | 697 | +8.8 % (6.1 to 11.4) |
+| 1 user, new code | 119 | 129 | +8.5 % (4.3 to 13.5) |
+| 1 user, prose | 116 | 116 | +0.5 % (-0.9 to +2.6) |
+
+- A switch that changed nothing read +0.6 % with 28 users and +0.7 % (-1.0 to +2.4) with one. Groups of 2 to 19 users and other temperatures were not measured.
+- One user's figures cover the whole reply, also its stretches without drafts: 58 % of the time on code, 80 % on prose.
+- It needs a temperature and no `top_p`, `top_k` or `min_p`. One request with a filter sends its whole group the way of 0.3.16. Greedy requests are as before.
+- Every word keeps the model's own chances: the plugin checks a draft against them, replaces a refused one from the difference and draws the word behind the
+  last draft from the model. **The words for a seed change** against 0.3.16.
+- For one to four such users the first layer starts before the drafts are read and the drafter behind the trunk, as for greedy requests.
+
 ## 0.3.16
 
 The same code as 0.3.15, built for the server [`mac-20261230a`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261230a). Use it only with that server.
@@ -175,24 +194,13 @@ builds with a switch for each part, not in this version. µs a round or step sav
 - **A request with a temperature** takes one user's plain steps with one wait too, and the next step's first layers behind it (`HY41TP_SAMPLED=0`). Such a step
   took 8.61 ms, worked out from whole replies of a trial build. The replies for a seed stay the same.
 
-Set `HY41TP_DRAWN=1` on both Macs to draw DFly drafts for one or more requests with unfiltered sampling and a shared mask.
-It defaults off. Greedy confidence still sets the widths. Each half proposes from corrected scores within ln(50) of its own best,
-excluding stops. The plugin checks against the masked target at the request temperature, replaces a refusal from the positive
-difference and draws the bonus from the target. Copies keep their point mass. Filtered requests use the server's split check.
-
-With one to four sampled requests all drafting, layer 0 can read the drawn words while the host prices their widths.
-The next block can start behind the target's picks. It uses the preceding round's seed and the absolute position
-selected by the GPU's kept count, even when that start is disabled and the host supplies the count instead.
-Changing the batch, first token, temperature or stops discards the block and its proposal coins. The new call
-draws fresh proposals. Acceptance, replacements and bonus words always use the settling round's seed.
-Switching from best-word drafts to drawn drafts can change seeded text.
-
 Which requests take what by default:
 
 | | 1 user, greedy | 1 user, temperature | 2 to 4 users | 8 and more |
 |---|---|---|---|---|
 | `HY41TP_ROUND_START` | yes | yes | yes | no: 5 users and more are not measured |
-| `HY41TP_DRAFT_BEHIND` | yes, but for the few rounds where a text passes 2,048 tokens | no: the server draws and says which drafts stay | greedy yes, with a temperature no | no |
+| `HY41TP_DRAWN` | – | yes, without a filter | with a temperature and without a filter | the same |
+| `HY41TP_DRAFT_BEHIND` | yes, but for the few rounds where a text passes 2,048 tokens | with `HY41TP_DRAWN`; else no, the server says which drafts stay | the same | no |
 | `HY41TP_DRAFT_PICKS` | yes | yes | no: it serves one block of drafts | no |
 | `HY41TP_ROWS_…` | rounds of 2 to 8 rows | rounds of 2 to 8 rows | rounds and plain steps of 2 to 8 rows in all | plain steps of 8 users; no more rows |
 
