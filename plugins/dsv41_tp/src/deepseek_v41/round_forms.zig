@@ -51,7 +51,9 @@ pub const Plan = struct {
 };
 
 var active: u16 = all;
-threadlocal var small_group = false;
+/// Whose round this thread runs: none, up to four users, more.
+const Who = enum { none, small, wide };
+threadlocal var who: Who = .none;
 
 pub fn use(mask: u16) void {
     active = mask;
@@ -59,32 +61,32 @@ pub fn use(mask: u16) void {
 
 pub fn current() u16 {
     // The rank check must also see an invalid request, before any group runs.
-    return if (small_group) 0 else active;
+    return if (who == .small) 0 else active;
 }
 
 /// Long copied drafts can put even four users above a wide kernel's row threshold.
 /// Two ranks can run on separate threads in the same process.
-pub fn enter(slots: usize) bool {
-    const saved = small_group;
-    small_group = slots <= 4;
+pub fn enter(slots: usize) Who {
+    const saved = who;
+    who = if (slots <= 4) .small else .wide;
     return saved;
 }
 
-pub fn leave(saved: bool) void {
-    small_group = saved;
+pub fn leave(saved: Who) void {
+    who = saved;
 }
 
 pub inline fn on(form: Form) bool {
-    if (small_group) return false;
+    if (who == .small) return false;
     const requested = active & bit(form) != 0;
     return switch (form) {
         .pack_latent => trial.enabled(.pack_latent, requested),
         .pool_pages => trial.enabled(.pool_pages, requested),
         .draft_out => trial.enabled(.draft_out, requested),
         .draft_layers => trial.enabled(.draft_layers, requested),
-        // Two bits that are not on trial with rounds of a group. There they stand for these.
-        .eight_parts => trial.enabled(.early_inputs, requested),
-        .heads_codes => trial.enabled(.full_window, requested),
+        // Two bits of a prompt's pass. In a group's round, and only there, they stand for these.
+        .eight_parts => if (who == .wide) trial.enabled(.early_inputs, requested) else requested,
+        .heads_codes => if (who == .wide) trial.enabled(.full_window, requested) else requested,
         else => requested,
     };
 }
@@ -117,6 +119,8 @@ test "dsv41_tp round forms: eight parts and heads on codes run only where asked,
             try t.expectEqual(slots > 4 and m & 1 << 7 != 0, on(.eight_parts));
             try t.expectEqual(slots > 4 and m & 1 << 14 != 0, on(.heads_codes));
         }
+        // A prompt's piece outside a round keeps its launches: there the two bits mean something else.
+        try t.expect(!on(.eight_parts) and !on(.heads_codes));
     }
 }
 
