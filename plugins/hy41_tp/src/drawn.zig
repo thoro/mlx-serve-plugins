@@ -419,6 +419,74 @@ fn settle(g: *Graph, both: A, draft: A, side: A) !A {
     return g.where(try g.greater(keeps, try g.scalar(0, .float32)), try g.astype(draft, .float32), replacement);
 }
 
+// The verifier's own p, q and row map, after widths are fixed. The two extra gathers invalidate timings.
+fn prefixScore(parent: *Graph, tp: weights.Tp, c: *const Chain, lanes: anytype, p: A, mapping: A, draft: A) !void {
+    var scope = parent.scope();
+    defer scope.deinit();
+    const g = &scope;
+    const cols = shape(p)[1];
+    const lo = ci(tp.rank) * cols;
+    const q = try g.take(try g.padAxis(try g.concat(c.q[0..c.depth], 0), 0, 0, 1), mapping, 0);
+    const index = try g.sub(draft, try g.fromSlice(i32, &.{lo}, &.{1}));
+    const local = try g.minimum(try g.maximum(index, try g.zeros(&.{1}, .int32)), try g.fromSlice(i32, &.{cols - 1}, &.{1}));
+    const prob = try g.takeAlong(p, local, 1);
+    const offered = try g.takeAlong(q, local, 1);
+    const alt = try g.argmax(q, 1, true);
+    const best_q = try g.takeAlong(q, alt, 1);
+    const best_p = try g.takeAlong(p, alt, 1);
+    const more = try g.maximum(try g.sub(p, q), try g.scalar(0, .float32));
+    const temps = [_]f32{ 0.7, 0.85, 1.2, 1.4 };
+    var laws: [temps.len]A = undefined;
+    var sums: [1 + temps.len]A = undefined;
+    sums[0] = try g.sum(more, 1, true);
+    for (temps, &laws, 1..) |t, *law, k| {
+        law.* = try g.call(mlx.mlx_power, .{ q, try g.scalar(1 / t, .float32) });
+        sums[k] = try g.sum(law.*, 1, true);
+    }
+    const totals = try weights.gathered(g, tp, try g.concat(&sums, 1), 1);
+    const tv = try g.add(try col(g, totals, 0), try col(g, totals, sums.len));
+    var overlaps: [temps.len]A = undefined;
+    var norms: [temps.len]A = undefined;
+    for (laws, &overlaps, &norms, 1..) |law, *overlap, *norm, i| {
+        const total = try g.add(try col(g, totals, ci(i)), try col(g, totals, ci(i + sums.len)));
+        norm.* = try g.maximum(total, try g.scalar(1e-20, .float32));
+        overlap.* = try g.sum(try g.minimum(p, try g.div(law, norm.*)), 1, true);
+    }
+    const second = try g.sum(try g.minimum(more, try g.mul(q, tv)), 1, true);
+    const duplicate = try g.sum(try g.mul(q, q), 1, true);
+    const zero = try g.scalar(0, .float32);
+    const missing = try g.sum(try g.where(try g.equal(q, zero), p, zero), 1, true);
+    const packet = try g.concat(&.{ prob, offered, best_q, best_p, tv, second, duplicate, try g.concat(&overlaps, 1), try g.concat(&norms, 1), missing }, 1);
+    const both = try g.contiguous(try weights.gathered(g, tp, packet, 1));
+    try ops.eval(both);
+    if (tp.rank != 0) return;
+    const data = mlx.mlx_array_data_float32(both) orelse return error.NoData;
+    var at: usize = 0;
+    for (lanes, 0..) |*l, lane| {
+        if (l.draw_row != null and l.n > 0) {
+            var buf: [depth_limit * 17 * 8]u8 = undefined;
+            var w: std.Io.Writer = .fixed(&buf);
+            for (0..l.n) |k| {
+                const row = data[(at + k) * 32 ..][0..32];
+                const left = row[0..16];
+                const right = row[16..32];
+                const owner = if (l.ids[1 + k] < @as(u32, @intCast(cols))) left else right;
+                const best = if (left[2] >= right[2]) left else right;
+                // hy.py consumes f32 bits. TV and the four normalizers are already global.
+                const fields = [17]f32{
+                    owner[0],           owner[1],             l.sure[k],          best[2],            best[3],
+                    left[4],            left[5] + right[5],   left[6] + right[6], left[7] + right[7], left[8] + right[8],
+                    left[9] + right[9], left[10] + right[10], left[11],           left[12],           left[13],
+                    left[14],           left[15] + right[15],
+                };
+                for (fields) |value| try w.print("{x:0>8}", .{@as(u32, @bitCast(value))});
+            }
+            kit.log.info("[hy-prefix] lane={d} data={s}\n", .{ lane, w.buffered() });
+        }
+        at += l.n + 1;
+    }
+}
+
 /// Each q row is addressed by its original block and depth, even when
 /// neighbours copied or the width budget shortened a block.
 pub fn verify(g: *Graph, tp: weights.Tp, c: *const Chain, fs: []const abi.Forward, lanes: anytype, logits: A) !A {
@@ -460,6 +528,8 @@ pub fn verify(g: *Graph, tp: weights.Tp, c: *const Chain, fs: []const abi.Forwar
     const p = try whole(g, both, own.mass, safe, tp.rank);
     const draft = try g.fromSlice(i32, ids, &.{ rows, 1 });
     const mapping = try g.fromSlice(i32, map, &.{rows});
+    if (fs.len > 1 and c.depth > 0 and tp.active() and forms.on(.prefix_score))
+        try prefixScore(g, tp, c, lanes, p.mass, mapping, draft);
     var picks = if (c.fused and forms.on(.draw_fused) and cols == shape(c.q[0])[1]) blk: {
         const own_check = try fast.check(g, tp.rank, p.mass, c.q[0..c.depth], mapping, draft, args);
         const all = try weights.exchanged(g, tp, own_check.packet);

@@ -45,6 +45,8 @@ pub const Form = enum(u5) {
     wide_router = 22,
     /// Rounds of 5 to 32 users with a temperature: the next drafts are drawn at a round's end, not when the server calls again (`Rounds.drawAhead`).
     drafter_behind = 26,
+    /// Trial: gather probability summaries in a separate diagnostic block.
+    prefix_score = 29,
 
     pub fn variable(f: Form) [:0]const u8 {
         return switch (f) {
@@ -67,6 +69,7 @@ pub const Form = enum(u5) {
             .short_path => "HY41TP_SHORT_PATH",
             .wide_router => "HY41TP_WIDE_ROUTER",
             .drafter_behind => "HY41TP_DRAFTER_BEHIND",
+            .prefix_score => "HY41TP_PREFIX_SCORE",
         };
     }
 };

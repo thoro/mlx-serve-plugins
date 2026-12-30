@@ -988,6 +988,24 @@ pub const Rounds = struct {
         }
         try r.commit(lanes, outs, picks);
         if (fs.len > gap.most_users) return r.drawAhead(&g, fs, lanes, outs);
+        if (r.t.tp.rank == 0 and fs.len > 1 and forms.on(.prefix_score)) {
+            var score_tokens: usize = 0;
+            var score_rows: usize = 0;
+            var score_kept: usize = 0;
+            var score_offered: usize = 0;
+            var counts: [2 * max_users]u8 = undefined;
+            var w: std.Io.Writer = .fixed(&counts);
+            for (lanes, outs) |*l, *out| {
+                try w.print("{x:0>2}", .{out.round.accepted});
+                score_tokens += out.round.n;
+                score_rows += out.round.rows;
+                if (l.draw_row != null) {
+                    score_offered += l.n;
+                    score_kept += out.round.accepted;
+                }
+            }
+            kit.log.info("[hy-total] slots={d} rows={d} tokens={d} offered={d} kept={d} accepted={s}\n", .{ fs.len, score_rows, score_tokens, score_offered, score_kept, w.buffered() });
+        }
         if (!reserve) return;
         const rests = fs.len > 1 and r.resting(fs);
         if (behind) r.placed(fs, lanes, outs, rests);
