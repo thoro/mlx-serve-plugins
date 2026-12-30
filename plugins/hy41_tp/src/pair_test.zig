@@ -605,6 +605,124 @@ test "hy41_tp: a rank is billed what its load holds, every number once, from the
     }
 }
 
+test "hy41_tp BF16 head: both ranks read the pack's own words and logits, whole or cut" {
+    const tk = @import("fast/testkit.zig");
+    const trial = @import("trial.zig");
+    trial.test_wanted = true;
+    defer trial.test_wanted = null;
+    const k = 64;
+    const n = 128;
+    var want: [2 * n * k]f32 = undefined;
+    fixture.fill("lm_head.weight", &want);
+    var basis: [2 * k]f32 = @splat(0);
+    basis[0] = 1;
+    basis[2 * k - 1] = 1;
+    for ([_]?[2]u32{ null, .{ 0, 1 } }) |parts| {
+        var p: Pair = .{};
+        try p.open(.{ .released = true, .drafts = true }, parts);
+        defer p.close();
+        for (&p.ranks, 0..) |*b, rank| {
+            const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
+            const head = m.base.weights.head;
+            try testing.expectEqual(0, head.bits);
+            try testing.expect(head.head_bf16 == null);
+            try testing.expectEqual(head.w.ctx, m.rounds.?.t.head.w.ctx);
+            try testing.expectEqual(.bfloat16, ops.dtype(head.w));
+            const own = want[rank * n * k ..][0 .. n * k];
+            for (try tk.words(&b.g, head.w), own) |got, v| try testing.expectEqual(tk.bf16(v), tk.fromBf16(got));
+            const y = try head.logits(&b.g, try tk.bf16Array(&b.g, &basis, &.{ 2, k }));
+            try ops.eval(y);
+            try testing.expectEqual(.float32, ops.dtype(y));
+            const scores = mlx.mlx_array_data_float32(y).?[0 .. 2 * n];
+            for (0..n) |i| {
+                try testing.expectEqual(tk.bf16(own[i * k]), scores[i]);
+                try testing.expectEqual(tk.bf16(own[i * k + k - 1]), scores[n + i]);
+            }
+        }
+    }
+}
+
+test "hy41_tp BF16 head: a pair bills and holds just its own expanded rows, shared with the drafter" {
+    const tk = @import("fast/testkit.zig");
+    const trial = @import("trial.zig");
+    trial.test_wanted = true;
+    defer trial.test_wanted = null;
+    const machine = kit.system.memoryOverrides();
+    const was = machine.*;
+    defer machine.* = was;
+    machine.device_working_set = 1 << 40;
+    bill.matrix_unit = true;
+    defer bill.matrix_unit = null;
+    const n = 128;
+    const k = 3072;
+    var p: Pair = .{};
+    try p.open(.{ .bits = 4, .wide = true, .released = true, .drafts = true }, .{ 0, 1 });
+    defer p.close();
+    for (&p.ranks, 0..) |*b, rank| {
+        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
+        const head = m.base.weights.head;
+        const copy = head.head_bf16 orelse return error.MissingHead;
+        try testing.expectEqual(copy.ctx, m.rounds.?.t.head.head_bf16.?.ctx);
+        try testing.expectEqualSlices(c_int, &.{ n, k }, ops.shape(copy));
+        try testing.expectEqual(8, head.bits);
+        const codes = std.mem.sliceAsBytes(mlx.mlx_array_data_uint32(head.w).?[0 .. n * k / 4]);
+        const scales = try tk.words(&b.g, head.s);
+        const biases = try tk.words(&b.g, head.b);
+        const words = try tk.words(&b.g, copy);
+        for (words, codes, 0..) |word, code, i| {
+            const v = tk.fromBf16(scales[i / 64]) * @as(f32, @floatFromInt(code)) + tk.fromBf16(biases[i / 64]);
+            try testing.expectEqual(tk.bf16(v), tk.fromBf16(word));
+        }
+        var path: [std.fs.max_path_bytes]u8 = undefined;
+        const dir = path[0..try b.tmp.dir.realPath(testing.io, &path)];
+        const h = try bill.held(testing.io, testing.allocator, dir, &b.t.parsed, @intCast(rank));
+        try testing.expectEqual(2 * n * k, h.expanded);
+        try testing.expectEqual(h.head + h.expanded, bill.copied.load(.monotonic));
+        const c = config.of(&b.t.parsed);
+        const made = c.engram_layer_ids.len * (8 * (2 * c.hashHeads() + 3) + 4) + 3 * 4 * c.qk_rope_head_dim / 2;
+        try testing.expectEqual(try heldBytes(&m.weights), h.all + h.head + h.expanded + made);
+    }
+}
+
+test "hy41_tp BF16 head: a peer without room vetoes the copy on either side of the link" {
+    const Peer = struct {
+        var rank: usize = undefined;
+        var saw_vote: bool = false;
+
+        fn gather(_: ?*anyopaque, x: abi.Array, out: *abi.Array) callconv(.c) abi.Verdict {
+            const a: A = .{ .ctx = x.ctx };
+            ops.eval(a) catch |err| return .named(.failed, @errorName(err));
+            const local = mlx.mlx_array_data_int32(a).?[0];
+            const peer = plugin.loadWord(fast.experts.oneExperts());
+            saw_vote = local != peer;
+            var pair: [2]i32 = @splat(peer);
+            pair[rank] = local;
+            out.ctx = mlx.mlx_array_new_data(&pair, &.{2}, 1, .int32).ctx;
+            return .ok;
+        }
+    };
+    const trial = @import("trial.zig");
+    trial.test_wanted = true;
+    defer trial.test_wanted = null;
+    const machine = kit.system.memoryOverrides();
+    const was = machine.*;
+    defer machine.* = was;
+    machine.device_working_set = 1 << 40;
+    bill.matrix_unit = true;
+    defer bill.matrix_unit = null;
+    for (0..2) |rank| {
+        Peer.rank = rank;
+        Peer.saw_vote = false;
+        var b: Bench = undefined;
+        try b.open(.{ .bits = 4, .wide = true, .released = true, .drafts = true }, &.{ .rank = @intCast(rank), .world_size = 2, .all_sum = &Later(false).exchange, .all_gather = &Peer.gather }, null);
+        defer b.close();
+        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
+        try testing.expect(Peer.saw_vote);
+        try testing.expect(m.base.weights.head.head_bf16 == null and m.rounds.?.t.head.head_bf16 == null);
+        try testing.expect(m.rounds.?.t.upper != null);
+    }
+}
+
 test "hy41_tp: a head with F32 scales loads without the second copy, with and without room for one, and is billed none" {
     const machine = kit.system.memoryOverrides();
     const was = machine.*;

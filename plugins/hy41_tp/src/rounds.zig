@@ -875,8 +875,10 @@ pub const Rounds = struct {
         const n = shape(r.t.head.w)[0];
         const from = n * @as(c_int, @intCast(r.t.tp.rank));
         const blocked: ?A = if (mask.ctx != null) try g.sliceAxis(mask, 0, from, from + n) else null;
-        if (r.t.upper) |upper| if (try fast.head4.pick(g, r.t.head.codes(), upper, hidden, blocked, @floatFromInt(from))) |own|
+        if (r.t.upper) |upper| if (try fast.head4.pick(g, r.t.head.codes(), upper, hidden, blocked, @floatFromInt(from))) |own| {
+            forms.heads.codes += 1;
             return fast.small.pickOfTwo(g, try weights.exchanged(g, r.t.tp, own));
+        };
         var logits = try r.t.head.logits(g, hidden);
         if (blocked) |b| logits = try g.where(b, try g.scalarLike(logits, -std.math.inf(f32)), logits);
         if (try drafter.bestRow(g, r.t.tp, logits)) |id| return id;
@@ -1743,4 +1745,46 @@ test "hy41_tp: what the host copies for others does not send the drafter to rest
         const rests = t.untilRest((&@as([max_users][2]u32, @splat(e)))[0..users]);
         try testing.expectEqual(e[1] == 0, rests != null);
     };
+}
+
+test "hy41_tp BF16 head: a real pick and draft share the switch, a lone step keeps the codes" {
+    const tk = @import("fast/testkit.zig");
+    const bill = @import("bill.zig");
+    const Later = @import("pair_test.zig").Later;
+    const plugin = @import("../plugin.zig");
+    const machine = kit.system.memoryOverrides();
+    const was = machine.*;
+    defer machine.* = was;
+    machine.device_working_set = 1 << 40;
+    bill.matrix_unit = true;
+    defer bill.matrix_unit = null;
+    trial.test_wanted = true;
+    defer trial.test_wanted = null;
+    var b: @import("reference_test.zig").Bench = undefined;
+    try b.openOn(tk.stream(), .{ .bits = 4, .wide = true, .drafts = true, .released = true }, &.{ .rank = 0, .world_size = 2, .all_sum = &Later(false).exchange, .all_gather = &Later(true).exchange }, null);
+    defer b.close();
+    const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
+    const r = &m.rounds.?;
+    try std.testing.expect(r.t.upper != null and r.t.head.head_bf16 != null);
+    trial.load(true);
+    defer trial.load(false);
+    var g = b.g.scope();
+    defer g.deinit();
+    const f = std.mem.zeroes(abi.Forward);
+    const one = try g.zeros(&.{ 1, 3072 }, .bfloat16);
+    const two = try g.zeros(&.{ 2, 3072 }, .bfloat16);
+    const kv = try g.zeros(&.{ 1, 576 }, .bfloat16);
+    const first = try g.fromSlice(i32, &.{7}, &.{1});
+    for ([_]u32{ 0, 8, 0 }) |mask| {
+        try std.testing.expect(trial.pass(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, mask }, 0, 7));
+        const before = forms.heads;
+        try ops.eval(try r.picked(&g, &f, one));
+        try std.testing.expectEqual(before.codes + 1, forms.heads.codes);
+        try ops.eval(try r.picked(&g, &f, two));
+        const d = try drafter.draft(&r.d, &r.t, &g, &.{.{ .past = 1, .hidden = one, .history = &.{kv} }}, first, 3);
+        try ops.eval(d.ids);
+        const use = mask == 8 and fast.ready(g.s);
+        try std.testing.expectEqual(before.codes + @as(u64, if (use) 1 else 3), forms.heads.codes);
+        try std.testing.expectEqual(before.expanded + @as(u64, if (use) 2 else 0), forms.heads.expanded);
+    }
 }
