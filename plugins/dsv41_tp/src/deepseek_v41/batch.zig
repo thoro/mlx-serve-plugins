@@ -2464,7 +2464,7 @@ fn checkFewSplits(picks: usize) !void {
     }
 }
 
-test "dsv41_tp batch: query heads roped in their product keep the words of the product and the rope launch" {
+test "dsv41_tp batch: query heads roped in their product, from either copy of the weight, keep the words of the product and the rope launch" {
     const t = std.testing;
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !kit.mlx_device.naxAvailable()) return error.SkipZigTest;
     const s = mlx.gpuStream();
@@ -2488,7 +2488,13 @@ test "dsv41_tp batch: query heads roped in their product keep the words of the p
     };
     var m: Model = undefined;
     m.cfg.dsv4_rope_head_dim = 64;
-    const l: dsv41.Lin = .{ .w = none, .kept = try Draw.normal(&held, 1, &.{ 1024, 1280 }) };
+    var l: dsv41.Lin = .{ .w = none, .kept = try Draw.normal(&held, 1, &.{ 1024, 1280 }) };
+    l.blocks = try dkern.wide_proj.blocksOf(&held, l.kept);
+    const was = group_index.sharedOn();
+    defer {
+        trial.off();
+        group_index.setShared(was);
+    }
     const periods = try held.astype(try held.arange(1, 33), .float32);
     const most = @min(max_rows, dkern.wide_proj.most);
     const all = try Draw.normal(&held, 2, &.{ ci(most), 1280 });
@@ -2500,9 +2506,13 @@ test "dsv41_tp batch: query heads roped in their product keep the words of the p
         const x = try sc.slice(all, 0, 0, rows);
         const pos = try positions(&sc, at[0..rows], null);
         const heads = [_]c_int{ ci(rows), 2, 512 };
+        trial.set(&.{});
         const y = try k.kept(&sc, &l, x) orelse return error.KeptDeclined;
+        trial.set(&.{.heads_blocks});
+        try t.expect(try sameBytes(y, try k.kept(&sc, &l, x) orelse return error.KeptDeclined, &sc));
         const want = try dsv41.ropeQatOn(&sc, &m, rope, try sc.reshape(y, &heads), periods, pos, 1, null, null);
-        for ([_]A{ pos, try sc.add(pos, try sc.i(1)) }, [_]bool{ true, false }) |p, same| {
+        for ([_]A{ pos, pos, try sc.add(pos, try sc.i(1)) }, [_]bool{ true, true, false }, 0..) |p, same, i| {
+            trial.set(if (i == 0) &.{} else &.{.heads_blocks});
             const got = try k.roped(&sc, &l, x, .{ .pos = p, .periods = periods, .head = 512, .last = 64 }) orelse return error.RopedDeclined;
             try t.expectEqual(same, try sameBytes(want, try sc.reshape(got, &heads), &sc));
         }

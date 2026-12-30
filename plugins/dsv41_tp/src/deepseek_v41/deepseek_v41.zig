@@ -49,6 +49,7 @@ const tkeep = @import("prompt/transient_keep.zig");
 const qtail = @import("prompt/q_tail.zig");
 const hcf = @import("prompt/hc_fuse.zig");
 const hc_mix_g = @import("prompt/hc_mix_g.zig");
+const trial = @import("trial.zig");
 const csplit = @import("prompt/comp_split.zig");
 const dense_tiles = @import("prompt/dense_tiles.zig");
 const wbands = @import("prompt/woa_bands.zig");
@@ -314,6 +315,8 @@ pub const Lin = struct {
     /// The weight dequantized at load and held by the model (`keepDense`): `dense` hands it back in its dtype, so a
     /// prompt chunk does not dequantize it again. None: `dense` dequantizes at each call.
     kept: A = none,
+    /// `kept` in another order (`wide_proj.blocksOf`); none outside a trial.
+    blocks: A = none,
 
     pub fn apply(self: *const Lin, sc: *Scope, x: A) !A {
         const w = try self.denseFor(sc, x) orelse return self.quantized(sc, x);
@@ -2103,6 +2106,16 @@ fn keepDense(m: *Dsv41Model) !void {
             l.kept = try m.own(d);
             try mlx.check(mlx.mlx_array_eval(d));
             bytes += arrayBytes(d);
+            // Not in `denseKeepBytes`: a trial's load has the room.
+            if (l == &ly.wq_b and trial.listens() and dkern.int8_head.available()) {
+                var sc = Scope.init(m.gpa, m.s);
+                defer sc.deinit();
+                var b = mlx.mlx_array_new();
+                try mlx.check(mlx.mlx_array_set(&b, try dkern.wide_proj.blocksOf(&sc, d)));
+                l.blocks = try m.own(b);
+                try mlx.check(mlx.mlx_array_eval(b));
+                bytes += arrayBytes(b);
+            }
         }
         try wireLoaded(m);
     }

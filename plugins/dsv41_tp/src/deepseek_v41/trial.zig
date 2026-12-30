@@ -22,6 +22,8 @@ pub const Form = enum(u4) {
     compress_once = 5,
     /// The latent and window product keeps four parts of K up to 128 rows (`wide_proj.keptSplit`).
     keep4 = 6,
+    /// The query heads' weight in contiguous blocks of 32 x 32 (`wide_proj.blocksOf`), a second copy that only a trial's load makes.
+    heads_blocks = 7,
     /// Nothing changes, so what a client shows for it is the noise.
     dummy = 15,
 };

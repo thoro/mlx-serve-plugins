@@ -71,6 +71,16 @@ const ROPED_SOURCE = swapped(DENSE_SOURCE, &.{.{
     \\  const uint r = fm
 }});
 
+/// The same over a weight whose blocks of 32 x 32 each lie in one piece (`blocksOf`): the operations and the words are the same.
+const BLOCKS_HEADER = swapped(DENSE_HEADER, &.{
+    .{ "  // The last live row", "  const metal::array<int, 2> blocks{1, 32};\n  // The last live row" },
+    .{ ", ext(32, 32), strides)", ", ext(32, 32), blocks)" },
+});
+const in_blocks = [_][2][]const u8{
+    .{ "dec_wide_dot<32>(xp + k0, wp + k0, K,", "dec_wide_dot<32>(xp + k0, wp + k0 * 32, K," },
+    .{ "dec_wide_dot<16>(xp + k0, wp + k0, K,", "dec_wide_dot<16>(xp + k0, wp + k0 * 32, K," },
+};
+
 fn ci(v: usize) c_int {
     return @intCast(v);
 }
@@ -78,6 +88,13 @@ fn ci(v: usize) c_int {
 /// Parts of K, a simdgroup each: short parts let a small launch's groups finish together, more rows need fewer.
 fn splitOf(k: usize, rows: usize) usize {
     return if (k < 2048) 1 else if (k < 4096 or rows > 96) 2 else 4;
+}
+
+/// The dense weight `w` `[n, k]` with the 32 x 32 numbers that the matrix unit reads at a time in one piece, n and k whole blocks.
+pub fn blocksOf(sc: *dsv41.Scope, w: A) !A {
+    const s = mlx.getShape(w);
+    const cut = try sc.transpose(try sc.reshape(w, &.{ @divExact(s[0], 32), 32, @divExact(s[1], 32), 32 }), &.{ 0, 2, 1, 3 });
+    return sc.reshape(cut, &.{ s[0], s[1] });
 }
 
 /// `splitOf` of a kept bf16 weight: four parts of a long K stay faster up to 128 rows.
@@ -90,27 +107,34 @@ pub const Kernel = struct {
     codes: mlx.mlx_fast_metal_kernel,
     dense: mlx.mlx_fast_metal_kernel,
     dense_roped: mlx.mlx_fast_metal_kernel,
+    blocks: mlx.mlx_fast_metal_kernel,
+    blocks_roped: mlx.mlx_fast_metal_kernel,
 
     pub fn build() !Kernel {
         const codes = try dsv41.buildKernel("dsv41tp_dec_wide_proj", &.{ "x", "w", "scales" }, &.{"y"}, SOURCE, HEADER);
         errdefer _ = mlx.mlx_fast_metal_kernel_free(codes);
         const dense = try dsv41.buildKernel("dsv41tp_dec_wide_dense", &.{ "x", "w" }, &.{"y"}, DENSE_SOURCE, DENSE_HEADER);
         errdefer _ = mlx.mlx_fast_metal_kernel_free(dense);
-        return .{ .codes = codes, .dense = dense, .dense_roped = try dsv41.buildKernel("dsv41tp_dec_wide_roped", &.{ "x", "w", "periods", "off" }, &.{"y"}, ROPED_SOURCE, DENSE_HEADER) };
+        const dense_roped = try dsv41.buildKernel("dsv41tp_dec_wide_roped", &.{ "x", "w", "periods", "off" }, &.{"y"}, ROPED_SOURCE, DENSE_HEADER);
+        errdefer _ = mlx.mlx_fast_metal_kernel_free(dense_roped);
+        const blocks = try dsv41.buildKernel("dsv41tp_dec_wide_blocks", &.{ "x", "w" }, &.{"y"}, comptime swapped(DENSE_SOURCE, &in_blocks), BLOCKS_HEADER);
+        errdefer _ = mlx.mlx_fast_metal_kernel_free(blocks);
+        const blocks_roped = try dsv41.buildKernel("dsv41tp_dec_wide_blocks_roped", &.{ "x", "w", "periods", "off" }, &.{"y"}, comptime swapped(ROPED_SOURCE, &in_blocks), BLOCKS_HEADER);
+        return .{ .codes = codes, .dense = dense, .dense_roped = dense_roped, .blocks = blocks, .blocks_roped = blocks_roped };
     }
 
     pub fn deinit(self: Kernel) void {
-        for ([_]mlx.mlx_fast_metal_kernel{ self.codes, self.dense, self.dense_roped }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        for ([_]mlx.mlx_fast_metal_kernel{ self.codes, self.dense, self.dense_roped, self.blocks, self.blocks_roped }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
     }
 
     /// The router's f32 logits of the bf16 rows `x` over the bf16 weight `w`, or null where the launch does not serve them.
     pub fn router(self: Kernel, sc: *dsv41.Scope, w: A, x: A) !?A {
-        return self.product(sc, w, x, least_router, 4, .float32);
+        return denseRows(self.dense, sc, w, x, least_router, 4, .float32);
     }
 
     /// The compressor's f32 rows, as `router`'s; null below the fewest rows it was timed at.
     pub fn compressor(self: Kernel, sc: *dsv41.Scope, w: A, x: A) !?A {
-        return self.product(sc, w, x, least_query, 4, .float32);
+        return denseRows(self.dense, sc, w, x, least_query, 4, .float32);
     }
 
     /// `l` over the bf16 rows `x` by the copy of its weight a load keeps, or null without one or where the launch does not serve them.
@@ -118,17 +142,24 @@ pub const Kernel = struct {
         if (l.kept.ctx == null) return null;
         const s = mlx.getShape(x);
         if (s.len != 2) return null;
-        return self.product(sc, l.kept, x, least_query, keptSplit(@intCast(s[1]), @intCast(s[0])), .bfloat16);
+        const split = keptSplit(@intCast(s[1]), @intCast(s[0]));
+        const new = shapeOf(l.kept, x, least_query, split) != null and inBlocks(l);
+        return denseRows(if (new) self.blocks else self.dense, sc, if (new) l.blocks else l.kept, x, least_query, split, .bfloat16);
     }
 
     /// `x` `[rows, k]` by `w` `[n, k]`, both bf16, K in `split` parts.
-    fn product(self: Kernel, sc: *dsv41.Scope, w: A, x: A, from: usize, split: usize, out: mlx.mlx_dtype) !?A {
+    fn denseRows(kern: mlx.mlx_fast_metal_kernel, sc: *dsv41.Scope, w: A, x: A, from: usize, split: usize, out: mlx.mlx_dtype) !?A {
         const p = shapeOf(w, x, from, split) orelse return null;
         const h = try sc.reshape(x, &.{ 1, ci(p.rows), ci(p.k) });
-        return try launch(self.dense, sc, &.{ h, w }, 2, out, p);
+        return try launch(kern, sc, &.{ h, w }, 2, out, p);
     }
 
-    /// What `product` serves.
+    /// Whether this launch reads the copy in blocks.
+    fn inBlocks(l: *const dsv41.Lin) bool {
+        return l.blocks.ctx != null and trial.take(.heads_blocks);
+    }
+
+    /// What `denseRows` serves.
     fn shapeOf(w: A, x: A, from: usize, split: usize) ?Shape {
         const s = mlx.getShape(x);
         const t = mlx.getShape(w);
@@ -148,7 +179,8 @@ pub const Kernel = struct {
         p.head = r.head;
         p.last = r.last;
         const h = try sc.reshape(x, &.{ 1, ci(p.rows), ci(p.k) });
-        return try launch(self.dense_roped, sc, &.{ h, l.kept, r.periods, r.pos }, 2, .bfloat16, p);
+        const new = inBlocks(l);
+        return try launch(if (new) self.blocks_roped else self.dense_roped, sc, &.{ h, if (new) l.blocks else l.kept, r.periods, r.pos }, 2, .bfloat16, p);
     }
 
     /// `l` over `x` `[rows, k]` or `[groups, rows, k]` in bf16, or null where the launch does not serve them.
@@ -229,7 +261,7 @@ const Case = struct { groups: usize = 1, n: usize, k: usize };
 test "wide proj: declines what it does not serve" {
     var sc = dsv41.Scope.init(testing.allocator, mlx.mlx_default_cpu_stream_new());
     defer sc.deinit();
-    const none: Kernel = .{ .codes = undefined, .dense = undefined, .dense_roped = undefined };
+    const none: Kernel = .{ .codes = undefined, .dense = undefined, .dense_roped = undefined, .blocks = undefined, .blocks_roped = undefined };
     const w = try sc.ones(&.{ 32, 32 }, .uint32);
     const l: dsv41.Lin = .{ .w = w, .s = w, .qp = .{ .bits = 8, .group_size = 32, .mode = .mxfp8 } };
     for ([_][]const c_int{ &.{ 32, 128 }, &.{ most + 1, 128 }, &.{ 64, 64 }, &.{ 2, 64, 128 } }) |shape| try testing.expectEqual(null, try none.apply(&sc, &l, try sc.ones(shape, .bfloat16)));
