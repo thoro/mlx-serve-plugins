@@ -2520,6 +2520,141 @@ test "hy41_tp drawn: fused Metal law over 200704 rounds on two ranks" {
     try testing.expectEqual(pair.ranks[0].seen.final(), pair.ranks[1].seen.final());
 }
 
+/// A batch that some have left since it was drawn (`Rounds.held`): the others get the words that a batch of them alone gives, for the same coins.
+const Shrunk = struct {
+    const cols = 128;
+    const deep = 3;
+    const drawn = 6;
+    /// Who is still there, by the rows they were drawn in, and how many drafts the round reads of each. Behind them one who has none.
+    const rows = [_]usize{ 5, 2, 0, 3 };
+    const reads = [_]u32{ 3, 1, 2, 0, 0 };
+    const total = 3 + 1 + 2 + reads.len;
+    const Lane = struct { draw_row: ?usize = null, n: u32, ids: [8]u32 = @splat(0) };
+    const turns = 40;
+
+    var metal = false;
+
+    fn said(g: *ops.Graph, tp: anytype, c: *const drawing.Chain, fs: []const abi.Forward, words_of: *const [drawn][deep]i32, logits: A) ![total]i32 {
+        var lanes: [reads.len]Lane = undefined;
+        var asked: [rows.len]*Lane = undefined;
+        for (&lanes, reads) |*l, n| l.* = .{ .n = n };
+        for (&asked, lanes[0..rows.len]) |*o, *l| o.* = l;
+        try c.replace(&asked);
+        for (asked, rows) |l, row| for (l.ids[1..][0..l.n], words_of[row][0..l.n]) |id, want| try testing.expectEqual(want, @as(i32, @intCast(id)));
+        const picks = try drawing.verify(g, tp, c, fs, &lanes, logits);
+        try ops.eval(picks);
+        return (mlx.mlx_array_data_int32(picks) orelse return error.NoData)[0..total].*;
+    }
+
+    fn job(b: *Bench) !void {
+        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
+        const tp = m.base.tp;
+        const lo = tp.rank * cols;
+        const stream = if (metal) mlx.gpuStream() else b.g.s;
+        defer if (metal) {
+            _ = mlx.mlx_stream_free(stream);
+        };
+        // The same numbers on both ranks.
+        var prng: std.Random.DefaultPrng = .init(45);
+        const random = prng.random();
+        var stayed: usize = 0;
+        var refused: usize = 0;
+        var wrong: usize = 0;
+        for (0..turns) |turn| {
+            var g = ops.Graph.init(b.g.a, stream);
+            defer g.deinit();
+            var law: [deep][drawn][2 * cols]f32 = undefined;
+            var words_of: [drawn][deep]i32 = undefined;
+            var q: [deep]A = undefined;
+            for (&law, &q, 0..) |*each, *x, k| {
+                var own: [drawn][cols]f32 = undefined;
+                for (each, &own, 0..) |*w, *o, row| {
+                    var sum: f32 = 0;
+                    for (w) |*v| {
+                        v.* = @exp(2 * random.floatNorm(f32));
+                        sum += v.*;
+                    }
+                    for (w) |*v| v.* /= sum;
+                    var u = random.float(f32);
+                    words_of[row][k] = for (w, 0..) |v, id| {
+                        u -= v;
+                        if (u < 0) break @intCast(id);
+                    } else 2 * cols - 1;
+                    o.* = w[lo..][0..cols].*;
+                }
+                x.* = try g.fromSlice(f32, @ptrCast(&own), &.{ drawn, cols });
+            }
+            // Near the law of the drafts, so that some stay.
+            var scores: [total][cols]f32 = undefined;
+            var at: usize = 0;
+            for (reads, 0..) |n, i| for (0..n + 1) |k| {
+                for (0..2 * cols) |id| {
+                    const x = random.floatNorm(f32) + if (k < n) @log(law[k][rows[i]][id]) else 0.0;
+                    if (id >= lo and id < lo + cols) scores[at][id - lo] = x;
+                }
+                at += 1;
+            };
+            const logits = try g.fromSlice(f32, @ptrCast(&scores), &.{ total, cols });
+            var fs: [reads.len]abi.Forward = undefined;
+            var places: [reads.len]u32 = undefined;
+            var requests: [rows.len]*const abi.Forward = undefined;
+            for (&fs, &places, 0..) |*f, *place, i| {
+                place.* = @intCast(31 + turn * 9 + i);
+                f.* = .{ .mode = .verify, .tokens = .{}, .rows = 1, .positions = .of(place[0..1]), .draft_temperature = 1, .draft_seed = turn * reads.len + i };
+            }
+            for (&requests, fs[0..rows.len]) |*o, *f| o.* = f;
+            var batch: drawing.Chain = .{ .fs = &requests, .depth = deep, .fused = metal, .rows = &rows, .batch = drawn };
+            batch.words = try g.fromSlice(i32, @ptrCast(&words_of), &.{ drawn, deep });
+            @memcpy(batch.q[0..deep], &q);
+            var alone: drawing.Chain = .{ .fs = &requests, .depth = deep, .fused = metal };
+            const left = try g.fromSlice(i32, &.{ 5, 2, 0, 3 }, &.{rows.len});
+            alone.words = try g.contiguous(try g.take(batch.words, left, 0));
+            for (alone.q[0..deep], q) |*o, x| o.* = try g.take(x, left, 0);
+            const got = try said(&g, tp, &batch, &fs, &words_of, logits);
+            try testing.expectEqualSlices(i32, &(try said(&g, tp, &alone, &fs, &words_of, logits)), &got);
+            // The planted fault: the laws are looked up as if those who left had never been in the batch.
+            batch.batch = rows.len;
+            wrong += @intFromBool(!std.mem.eql(i32, &got, &(try said(&g, tp, &batch, &fs, &words_of, logits))));
+            b.seen.update(std.mem.sliceAsBytes(&got));
+            at = 0;
+            for (reads, 0..) |n, i| {
+                for (0..n) |k| if (got[at + k] == words_of[rows[i]][k]) {
+                    stayed += 1;
+                } else {
+                    refused += 1;
+                };
+                at += n + 1;
+            }
+        }
+        errdefer std.debug.print("stayed {d}, refused {d}, the fault seen in {d} of {d} turns\n", .{ stayed, refused, wrong, turns });
+        try testing.expect(stayed > turns / 2 and refused > turns / 2);
+        try testing.expect(wrong > turns / 2);
+    }
+
+    fn both(on_metal: bool) !void {
+        metal = on_metal;
+        var pair: Pair = .{ .job = &job };
+        try pair.open(.{}, null);
+        defer pair.close();
+        forms.set(forms.every | forms.drawn);
+        const was = forms.count;
+        try pair.both();
+        try testing.expectEqual(@as(u64, if (on_metal) 2 * 3 * turns else 0), forms.count.since(was).draw_checks);
+        try testing.expectEqual(pair.ranks[0].seen.final(), pair.ranks[1].seen.final());
+    }
+};
+
+test "hy41_tp drawn: those left of a batch get the words of a batch of them alone, and a planted fault shows" {
+    defer forms.set(forms.every);
+    try Shrunk.both(false);
+}
+
+test "hy41_tp drawn: gpu, those left of a batch get the words of a batch of them alone, and a planted fault shows" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    defer forms.set(forms.every);
+    try Shrunk.both(true);
+}
+
 const DrawnReplay = struct {
     const gaps = with_start | with_behind;
     var active: forms.Mask = 0;
