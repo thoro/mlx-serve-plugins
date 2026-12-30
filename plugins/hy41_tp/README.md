@@ -96,23 +96,27 @@ curl http://127.0.0.1:11234/v1/chat/completions -H 'Content-Type: application/js
 
 Both logs say `hy41_tp: kernels on; drafter on`. `--no-mtp` on the first Mac turns the drafter off.
 
-### Trial for prompt passes
+### Prompt passes
 
-Set `HY41TP_READ_ONCE=1` on both ranks before loading to try a single sorted expert call across the two halves of one prompt pass.
-The ranks negotiate the switch before the first forward. Any other value or an unset variable on either rank keeps the usual schedule.
-Look for `HY41TP_READ_ONCE on both ranks` in the log.
+An ordinary single prompt pass of 960 rows or more runs in two halves. Both halves read the experts in one launch, including a short
+tail merged into the widest pass. If a peer supports the joint launch only through 2,560 rows, both keep that upper limit.
+`HY41TP_READ_ONCE=0` on either Mac gives each half its own launch again on both Macs and raises the threshold for halves to 1,536 rows.
+Each half keeps its attention, router and last expert product. If a kernel declines, the halves launch their experts apart, with
+the agreed order of sums on the link.
 
-The trial applies to passes already split in two, from 1,536 through 2,560 rows. Both halves keep their attention, router and final expert
-projection. With the 4-bit sorted kernels they share the routed gate/up, down and weighted sum. A declined kernel falls back to the separate
-expert calls with the same order of link sums on both ranks. Pass boundaries and decode rounds stay as configured.
+The sorted experts of a prompt read the 64-input copy of the weights that the rounds use. `HY41TP_PROMPT_BLOCKS=0` goes back to the other copy; each
+Mac decides for itself. Words stay the same with both.
 
-Set `HY41TP_INDEX_SHARE=1` on both ranks before loading to split index scoring and group selection in a long prompt.
-This option is independent of `HY41TP_READ_ONCE` and uses the same agreement. Any other value or no setting keeps selection local.
-Look for `HY41TP_INDEX_SHARE on both ranks` in the log.
-
-The pass must already be split in two and begin with at least 32,768 tokens in the cache. In each part, the first rank picks groups
+Behind a long chat the two Macs share the search of the index. `HY41TP_INDEX_SHARE=0` on either Mac turns that off on both.
+The pass must be split in two and begin with at least 32,768 tokens in the cache. In each part, the first rank picks groups
 for the first half of the rows and the second rank for the rest. They exchange the selected group IDs before reading attention.
 Both ranks keep every cache row. The last layer reads a single query as usual. Writing rounds and unsplit passes stay local.
+
+### Less memory: the experts held once
+
+A load keeps the 4-bit experts twice where both fit beside two contexts of 1M tokens: as rows and as 64-input blocks. Every reader takes the blocks too.
+`HY41TP_ONE_EXPERTS=1` on both Macs keeps only those and frees 41.8 GB on each. Words stay the same. If only one Mac has it, the load ends with
+`HY41TP_ONE_EXPERTS_Mismatch`. It is off by default.
 
 ## Speed, 1 to 32 users
 
@@ -158,7 +162,17 @@ Prompts of 256K and 512K tokens were last measured for [`pair-20261227`](https:/
 
 ## Changes from 0.3.17 to 0.3.18
 
-Groups of five or more requests use the following changes by default. Prompts and groups of one to four keep the launches of 0.3.17.
+Changes for long chats and for reading. Words stay the same, but passes of 960 to 1,535 rows run in halves now and round as two passes do. Two M5 Ultra with 256 GB each, each change switched in turn within one load. The first three with 32 agents (95 % range), the others with one user, 2 to 4 pairs a size (least to most):
+
+| Change | Effect |
+|---|---|
+| The host works out which rows of a long chat a round's drafts read, where the GPU took six small launches a request and layer (`HY41TP_HOST_PLACES=0`) | -1.8 ms of a round of 89 (-2.3 to -1.5) |
+| Both halves of a prompt pass read the experts in one launch (`HY41TP_READ_ONCE=0`) | -16.7 ms of a pass of 412 with 1,536 to 2,560 rows (-19.2 to -14.1) |
+| Prompts read the experts' 64-input copy (`HY41TP_PROMPT_BLOCKS=0`) | -11.9 ms of the same pass (-14.4 to -9.5), -9.4 of 235 with 385 to 1,535 rows (-12.1 to -6.9) |
+| Behind 32,768 tokens and more each Mac searches the index for half the rows (`HY41TP_INDEX_SHARE=0`) | first token of 4,000 new tokens behind 100,000: -31 ms of 793 (-36 to -29); behind 33,200 -11 of 780 for 4,200, -6 of 411 for 2,000 |
+| Halves from 960 rows on, not 1,536 (with `HY41TP_READ_ONCE`) | -9 ms of 229 for 1,000 new tokens (-9 to -4), -10 of 289 for 1,200 behind 33,200 (-12 to -8) |
+
+Groups of five or more requests also use the following changes by default.
 The [switches for larger groups](#rounds-of-five-or-more-requests) work independently.
 
 | Form | What changes | Effect on words |
@@ -591,6 +605,7 @@ Both Macs read these variables at load. Unset or `1` enables a form. Set it to `
 
 | Off with | When it runs |
 |---|---|
+| `HY41TP_HOST_PLACES=0` | Rounds with drafts where a chat is over 2,048 tokens and the host has already read the picks; groups of one to four mostly draft before that |
 | `HY41TP_MIX_UNROLL=0` | Stream mix from 17 rows on, with 3,072 columns and 4 or 16 slices |
 | `HY41TP_TWO_PARTS=0` | More than 16 requests when all parts can use the attention kernels |
 | `HY41TP_FEW_SPLITS=0` | At least 28 rows read together, for attention calls with several requests and up to 128 rows each |

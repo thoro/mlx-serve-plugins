@@ -9,11 +9,30 @@ const bank = @import("fast/experts.zig");
 const ff = @import("experts.zig");
 const Config = @import("../config.zig").Config;
 
-pub fn requested(value: ?[]const u8) bool {
-    return std.mem.eql(u8, value orelse return false, "1");
+/// `HY41TP_READ_ONCE` and `HY41TP_INDEX_SHARE`: on, but for `0`.
+pub fn wanted(value: ?[]const u8) bool {
+    return !std.mem.eql(u8, value orelse return true, "0");
 }
 
-pub const max_rows = 2560;
+// A peer with only the first version of read-once stops here.
+const original_rows = 2560;
+
+/// Only for a pass already cut in two. The ranks must agree on the order of sums
+/// even if just one has the blocked weights or accepts a kernel.
+pub fn takes(enabled: bool, wide: bool, rows: c_int) bool {
+    const limit: c_int = if (wide) bank.max_rows else original_rows;
+    return enabled and rows <= limit;
+}
+
+test "hy41_tp read once: keep the schedule through changes of sorted tile and a merged tail" {
+    for ([_]c_int{ 2048, 2560, 2561, 3071, 3072, 3713, 3839, 3840, 4096, 6144, 7680, 8192, 8703, 8704 }) |rows| {
+        try std.testing.expect(takes(wanted(null), true, rows));
+        try std.testing.expect(!takes(wanted("0"), true, rows));
+    }
+    try std.testing.expect(takes(true, false, 2560));
+    try std.testing.expect(!takes(true, false, 2561));
+    try std.testing.expect(!takes(true, true, bank.max_rows + 1));
+}
 
 const Front = struct {
     low: A,
@@ -67,10 +86,8 @@ pub fn products(g: *Graph, cfg: *const Config, m: *const ff.Experts, x: A, y: A)
     return pair;
 }
 
-test "hy41_tp read once: opt in only with a literal one" {
-    try std.testing.expect(!requested(null));
-    for ([_][]const u8{ "", "0", "01", "yes", "1 " }) |v| try std.testing.expect(!requested(v));
-    try std.testing.expect(requested("1"));
+test "hy41_tp read once: on but for a zero" {
+    try std.testing.expect(wanted(null) and wanted("1") and !wanted("0"));
 }
 
 test "hy41_tp gpu read once: combined sorted products keep every BF16 word of both closes" {
@@ -80,9 +97,21 @@ test "hy41_tp gpu read once: combined sorted products keep every BF16 word of bo
     var root = Graph.init(std.testing.allocator, kit.mlx.gpuStream());
     defer root.deinit();
     const w = try timing.expertsOf(&root, 4);
+    const previous = bank.prompt_blocks;
+    defer bank.prompt_blocks = previous;
+    bank.prompt_blocks = true;
+    // The wider joins must read the blocks. A silent fallback would multiply by zeros.
+    var blocked = w;
+    blocked.blocks = .{ .gate_up = try bank.inBlocks(&root, w.gate_up), .down = try bank.inBlocks(&root, w.down) };
+    blocked.gate_up = try tk.blank(&root, &.{ 512, 2, 768 }, 1536, 4);
+    blocked.down = try tk.blank(&root, &.{ 512, 1536 }, 768, 4);
     var prng = std.Random.DefaultPrng.init(42);
-    // Mean 24 to 40 slots/expert per half. At the join the gate/up tile grows to 96.
-    for ([_][2]c_int{ .{ 768, 768 }, .{ 1024, 1024 }, .{ 1021, 1027 }, .{ 1151, 1150 }, .{ 1280, 1280 } }) |sizes| {
+    // Include both changes of tile (3,072 gate/up, 3,840 down), odd cuts and a merged tail.
+    for ([_][2]c_int{
+        .{ 768, 768 },   .{ 1024, 1024 }, .{ 1021, 1027 }, .{ 1151, 1150 }, .{ 1280, 1280 },
+        .{ 1533, 1539 }, .{ 1853, 1860 }, .{ 1920, 1920 }, .{ 2048, 2048 }, .{ 3069, 3075 },
+        .{ 4096, 4096 }, .{ 4349, 4354 }, .{ 4352, 4352 },
+    }) |sizes| {
         var g = root.scope();
         defer g.deinit();
         var front: [2]Front = undefined;
@@ -100,7 +129,8 @@ test "hy41_tp gpu read once: combined sorted products keep every BF16 word of bo
             try ops.eval(ref.*);
             f.* = try Front.project(&g, &w, x, to);
         }
-        const got = (try together(&g, &w, front[0], front[1])) orelse return error.Declined;
+        const source = if (sizes[0] + sizes[1] > original_rows) &blocked else &w;
+        const got = (try together(&g, source, front[0], front[1])) orelse return error.Declined;
         for (want, got) |old, new| try std.testing.expectEqualSlices(u16, try tk.words(&g, old), try tk.words(&g, new));
     }
 }

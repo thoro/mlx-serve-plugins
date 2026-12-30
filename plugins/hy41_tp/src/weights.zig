@@ -84,6 +84,7 @@ pub const Reader = struct {
     tp: Tp,
     /// Whether the experts are held a second time in blocks (`bill.zig` says when).
     blocks: bool = false,
+    blocks_only: bool = false,
 
     /// This rank's part of the pack's tensor `name`, held by `g` and still unread. The map lets go of it.
     fn take(r: *const Reader, g: *Graph, name: []const u8) !A {
@@ -139,12 +140,25 @@ pub const Reader = struct {
         return y;
     }
 
+    // A native bank must not escape this scope on a blocks-only load. In particular get() adopts
+    // into the reader's graph, so a scope just around the transpose would still keep the native copy.
+    pub fn expertBank(r: *const Reader, comptime stem: []const u8, layer: usize, lead: []const c_int) !Matrix {
+        if (!r.blocks_only) return (try r.matrices(stem, stem, .{layer})).as(r.g, lead);
+        var tmp = r.g.scope();
+        defer tmp.deinit();
+        var local = r.*;
+        local.g = &tmp;
+        const rows = try (try local.matrices(stem, stem, .{layer})).as(&tmp, lead);
+        const b = try r.blocked(rows);
+        return .{ .w = b.w, .s = b.scales, .b = b.biases, .bits = 4 };
+    }
+
     /// `m` in blocks, in buffers of its own.
     pub fn blocked(r: *const Reader, m: Matrix) !fast.Packed {
         if (m.bits != 4) return error.WeightLayout;
         var g = r.g.scope();
         defer g.deinit();
-        const p = try fast.experts.inBlocks(&g, m.codes());
+        const p = if (r.blocks_only) try fast.experts.onlyBlocks(&g, m.codes()) else try fast.experts.inBlocks(&g, m.codes());
         return .{ .w = try r.own(p.w), .scales = try r.own(p.scales), .biases = try r.own(p.biases) };
     }
 

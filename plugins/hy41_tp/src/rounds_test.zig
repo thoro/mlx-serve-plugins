@@ -313,8 +313,8 @@ const Run = struct {
         for (&history, own.d.facts.targets, trail.picks) |*h, layer, p| {
             const kv = r.caches[u].kv.entries[layer].key_view;
             const sh = ops.shape(kv);
-            const last = trail.from + @as(c_int, @intCast(trail.rows));
-            const picks = if (p) |x| try g.sliceAxis(x, 0, last - 1, last) else null;
+            const later = trail.back - @as(c_int, @intCast(trail.rows));
+            const picks = if (p) |x| try g.sliceAxis(x, 0, ops.shape(x)[0] - later - 1, ops.shape(x)[0] - later) else null;
             h.* = try drafter.history(&g, try g.reshape(kv, &.{ sh[2], sh[3] }), picks, @intCast(at));
         }
         const rows = ops.shape(trail.hidden)[0];

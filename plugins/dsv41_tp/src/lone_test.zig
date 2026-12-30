@@ -491,6 +491,8 @@ pub fn fullLists(comptime P: type, comptime pack: anytype) !void {
 
 /// Texts that the load cannot compile, each alone and both: the load goes on, says so, and a step has the words of the texts before them.
 pub fn unmade(comptime P: type, comptime pack: anytype) !void {
+    // The next test in this process must not find the planted error.
+    defer _ = mlx.takeErrorIf("Unable to build metal library");
     var b: Bench(P) = undefined;
     try b.open(pack);
     defer b.close();

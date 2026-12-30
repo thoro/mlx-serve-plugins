@@ -261,6 +261,8 @@ pub fn short(comptime P: type, comptime pack: anytype) !void {
 
 /// Each text of the pick alone that Metal refuses: what the load says of it, and the whole head's token by the way that is left.
 pub fn unmade(comptime P: type, comptime pack: anytype) !void {
+    // The next test in this process must not find the planted error.
+    defer _ = mlx.takeErrorIf("Unable to build metal library");
     var h: Half(P) = .{};
     try h.open(pack, 1024, 0);
     defer h.close();

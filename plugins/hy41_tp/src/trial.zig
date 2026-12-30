@@ -19,9 +19,9 @@ pub const magic = [2]u32{ 90817, 7321 };
 /// Ids in front of the masks.
 const head = 6;
 pub const most_masks = 512;
-/// `short_halves`: prompt passes of 896 rows and more run in halves, not only those of 1,536. Only useful with `read_once`.
-pub const Lever = enum(u4) { host_places = 0, read_once = 1, prompt_blocks = 2, index_share = 3, short_halves = 4 };
-const every: u32 = 0b11111 | 1 << 15;
+/// `short_halves`: prompt passes of 896 rows and more run in halves, not only those of 960. Only with `read_once`.
+pub const Lever = enum(u4) { host_places = 0, read_once = 1, prompt_blocks = 2, index_share = 3, short_halves = 4, read_wide = 5 };
+const every: u32 = 0b111111 | 1 << 15;
 const halved_from = 896;
 
 const State = struct {
@@ -29,6 +29,7 @@ const State = struct {
     says: bool = false,
     read_once: ?*bool = null,
     index_share: ?*bool = null,
+    read_wide: ?*bool = null,
     masks: [most_masks]u16 = undefined,
     /// 0: no control prompt yet.
     len: usize = 0,
@@ -55,11 +56,17 @@ fn says() bool {
 }
 
 /// Behind the ranks' first exchange. `once`: the pack's `read_once`, which both ranks must have allowed.
-pub fn load(once: *bool, share: *bool) void {
+pub fn load(once: *bool, share: *bool, wide: *bool) void {
     const both = if (std.c.getenv("MLXTP_TRIAL")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
-    st = .{ .listens = both, .says = says(), .read_once = if (once.*) once else null, .index_share = if (share.*) share else null };
+    st = .{
+        .listens = both,
+        .says = says(),
+        .read_once = if (once.*) once else null,
+        .index_share = if (share.*) share else null,
+        .read_wide = if (once.* and wide.*) wide else null,
+    };
     const no = " (not allowed)";
-    if (both) log.info("[trial] host_places=0 read_once=1{s} prompt_blocks=2 index_share=3{s} short_halves=4 dummy=15\n", .{ if (once.*) "" else no, if (share.*) "" else no });
+    if (both) log.info("[trial] host_places=0 read_once=1{s} prompt_blocks=2 index_share=3{s} short_halves=4 read_wide=5{s} dummy=15\n", .{ if (once.*) "" else no, if (share.*) "" else no, if (st.read_wide != null) "" else no });
 }
 
 fn apply() void {
@@ -67,7 +74,8 @@ fn apply() void {
     forms.set(if (st.now & 1 != 0) forms.own() | bit else forms.own() & ~bit);
     if (st.read_once) |x| x.* = st.now & 2 != 0;
     if (st.index_share) |x| x.* = st.now & 8 != 0;
-    halves.from = if (st.now & 16 != 0) halved_from else 1536;
+    if (st.read_wide) |x| x.* = st.now & 32 != 0;
+    halves.once_from = if (st.now & 16 != 0) halved_from else 960;
     experts.prompt_blocks = st.now & 4 != 0;
 }
 
@@ -147,9 +155,11 @@ test "hy41_tp trial: a mask holds for its rounds of several requests, then the n
     const t = std.testing;
     const was = forms.own();
     const blocks = experts.prompt_blocks;
+    const from = halves.once_from;
     defer {
         forms.set(was);
         experts.prompt_blocks = blocks;
+        halves.once_from = from;
         st = .{};
     }
     const F = kit.abi.plugin.Forward;
@@ -171,5 +181,34 @@ test "hy41_tp trial: a mask holds for its rounds of several requests, then the n
         const on = k / 2 % 2 == 1;
         try t.expectEqual(on, once and experts.prompt_blocks);
         try t.expectEqual(if (on) forms.every else forms.every & ~forms.mask(&.{.host_places}), forms.own());
+    }
+}
+
+test "hy41_tp trial: switch only the extension of read once on both ranks" {
+    const t = std.testing;
+    const was = forms.own();
+    const blocks = experts.prompt_blocks;
+    const from = halves.once_from;
+    defer {
+        forms.set(was);
+        experts.prompt_blocks = blocks;
+        halves.once_from = from;
+        st = .{};
+    }
+    const ids = [_]u32{ 1, magic[0], magic[1], 1, 0, 2, 14, 46, 1 };
+    const many: [2]kit.abi.plugin.Forward = @splat(std.mem.zeroes(kit.abi.plugin.Forward));
+    for ([_]bool{ true, false }) |agreed| {
+        var once = true;
+        var share = true;
+        var wide = agreed;
+        load(&once, &share, &wide);
+        st.listens = true;
+        try t.expect(pass(&ids, 0, ids.len));
+        try t.expect(!wide);
+        for (0..4) |i| {
+            round(&many);
+            try t.expect(once and share and experts.prompt_blocks);
+            try t.expectEqual(agreed and i % 2 == 1, wide);
+        }
     }
 }

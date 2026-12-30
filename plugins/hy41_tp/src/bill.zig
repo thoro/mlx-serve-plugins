@@ -98,7 +98,7 @@ pub fn rankBytes(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, p: *const 
 /// Bytes of a pack's tensors as a load holds them: `all`, and the `experts`' two banks among them. `four`: both are at 4 bits in every layer.
 /// `head`: what the head's second copy would take beside them; 0 where nothing reads one. `head_bf16`: its scales and biases are BF16, as the
 /// kernels of the copy read them.
-pub const Held = struct { all: u64 = 0, experts: u64 = 0, four: ?bool = null, head: u64 = 0, head_bf16: bool = true };
+pub const Held = struct { all: u64 = 0, experts: u64 = 0, four: ?bool = null, affine: bool = true, head: u64 = 0, head_bf16: bool = true };
 
 /// Which second copies a load makes. The bill and the load both ask here. The answer hangs on the pack and the machine, not on what else runs, so
 /// they agree.
@@ -112,7 +112,8 @@ pub const Copies = struct {
 
     /// `ceiling`: the bytes the GPU may hold. The experts' copy goes first: it saves more.
     fn of(c: *const Config, h: *const Held, unit: bool, no_blocks: bool, ceiling: u64) Copies {
-        var x: Copies = .{ .blocks = if (no_blocks) .left_out else if (!unit) .no_matrix_unit else blocksFor(c, h, ceiling), .head = .on };
+        const one = @import("fast/experts.zig").oneExperts();
+        var x: Copies = .{ .blocks = if (no_blocks) .left_out else if (!unit) .no_matrix_unit else if (one) onlyFor(c, h, ceiling) else blocksFor(c, h, ceiling), .head = .on };
         if (h.head == 0) x.head = .unused else if (!h.head_bf16) x.head = .scales_not_bf16 else if (!unit) x.head = .no_matrix_unit else if (h.all + x.bytes(h) + beside(c) > ceiling) x.head = .no_room;
         return x;
     }
@@ -127,7 +128,7 @@ pub const Copies = struct {
 pub const HeadCopy = enum { on, unused, scales_not_bf16, no_matrix_unit, no_room, no_bound };
 
 /// Whether a load holds the experts a second time in blocks (`fast/experts.zig`), or why not.
-pub const Blocks = enum { on, left_out, not_4_bits, no_matrix_unit, no_room };
+pub const Blocks = enum { on, only, left_out, not_4_bits, no_matrix_unit, no_room };
 
 /// `HY41TP_LEAVE_OUT=blocks,warm,width` measures a build without the copy, without what `launch.warms` turns on, without `copied`'s share.
 pub fn leftOut(part: []const u8) bool {
@@ -150,6 +151,12 @@ fn blocksFor(c: *const Config, h: *const Held, ceiling: u64) Blocks {
     // Two ranks halve `moe_intermediate_size`.
     if (h.four != true or c.routed_expert_hidden_size % block_rows != 0 or c.moe_intermediate_size % (2 * block_rows) != 0) return .not_4_bits;
     return if (h.all + h.experts + beside(c) <= ceiling) .on else .no_room;
+}
+
+// The single copy is in all. The room for chats is free for staging while the load is in progress.
+fn onlyFor(c: *const Config, h: *const Held, ceiling: u64) Blocks {
+    if (h.four != true or !h.affine or c.routed_expert_hidden_size % 64 != 0 or c.moe_intermediate_size % 128 != 0) return .not_4_bits;
+    return if (h.all + beside(c) <= ceiling) .only else .no_room;
 }
 
 fn beside(c: *const Config) u64 {
@@ -205,7 +212,9 @@ fn headerBytes(a: std.mem.Allocator, json: []const u8, p: *const abi.Parsed, ran
         if (std.mem.eql(u8, name, "lm_head.scales") or std.mem.eql(u8, name, "lm_head.biases")) sum.head_bf16 = sum.head_bf16 and std.mem.eql(u8, t.dtype, "BF16");
         if (std.mem.indexOf(u8, name, ".mlp.experts.") == null) continue;
         sum.experts += part;
-        if (std.mem.endsWith(u8, name, ".scales") or std.mem.endsWith(u8, name, ".biases")) continue;
+        const side = std.mem.endsWith(u8, name, ".scales") or std.mem.endsWith(u8, name, ".biases");
+        sum.affine = sum.affine and std.mem.eql(u8, t.dtype, if (side) "BF16" else "U32");
+        if (side) continue;
         // 8 codes a word. A rank's part keeps all inputs of the gate and up bank, and half of the down bank's.
         const c = config.of(p);
         const down = std.mem.indexOf(u8, name, ".down_proj") != null;
@@ -246,6 +255,10 @@ test "hy41_tp: the experts are held twice only where two contexts of 1M tokens s
     const need = h.all + h.experts + beside(c);
     try testing.expectEqual(.on, blocksFor(c, &h, need));
     try testing.expectEqual(.no_room, blocksFor(c, &h, need - 1));
+    const one = need - h.experts;
+    try testing.expectEqual(.only, onlyFor(c, &h, one));
+    try testing.expectEqual(.no_room, onlyFor(c, &h, one - 1));
+    try testing.expectEqual(.not_4_bits, onlyFor(c, &.{ .four = true, .affine = false }, need));
     try testing.expectEqual(.not_4_bits, blocksFor(c, &.{ .all = h.all, .experts = h.experts }, need));
     // This pack has two of the release's twelve indexed layers, whose caches grow. The machine lets the GPU hold 240 GiB.
     try testing.expect(need + long_users * 5 * cached(c, longest, 0) < 240 << 30);
@@ -268,6 +281,7 @@ test "hy41_tp: the experts are held twice only where both banks of every layer a
         defer arena.deinit();
         const h = try bankHeader(arena.allocator(), &p, x[0], cut);
         try testing.expectEqual(x[1], blocksFor(c, &h, std.math.maxInt(u64)));
+        try testing.expectEqual(if (x[1] == .on) Blocks.only else Blocks.not_4_bits, onlyFor(c, &h, std.math.maxInt(u64)));
         // Two layers of two banks, 17 experts each: half of a bank's codes, a scale and a bias of BF16 for 64 of them.
         const codes = 17 * @as(u64, c.routed_expert_hidden_size) * c.moe_intermediate_size / 2;
         try testing.expectEqual(codes * (2 * (x[0][0] + x[0][2]) + x[0][1] + x[0][3]) / 8 + 6 * codes / 16, h.experts);
@@ -352,6 +366,19 @@ test "hy41_tp one row: the head's second copy is billed to a rank whose rounds r
     var other = h;
     other.head_bf16 = false;
     try testing.expectEqual(.scales_not_bf16, Copies.of(c, &other, true, false, need + h.head).head);
+
+    const reader = @import("fast/experts.zig");
+    reader.test_one = true;
+    defer reader.test_one = null;
+    const one = need - h.experts;
+    const exact = Copies.of(c, &h, true, false, one);
+    try testing.expectEqual(Copies{ .blocks = .only, .head = .no_room }, exact);
+    try testing.expectEqual(one, withCopy(one, exact.bytes(&h)));
+    const both = Copies.of(c, &h, true, false, one + h.head);
+    try testing.expectEqual(Copies{ .blocks = .only, .head = .on }, both);
+    try testing.expectEqual(h.head, both.bytes(&h));
+    try testing.expectEqual(.left_out, Copies.of(c, &h, true, true, need).blocks);
+    try testing.expectEqual(.no_matrix_unit, Copies.of(c, &h, false, false, need).blocks);
 }
 
 test "hy41_tp: a long context narrows a pass, but no chunk that the launch names" {
