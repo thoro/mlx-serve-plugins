@@ -9,7 +9,6 @@ const kit = @import("mlx_serve");
 const mlx = kit.mlx;
 const kernelSource = @import("../../kernel_text.zig").source;
 const dsv41 = @import("../deepseek_v41.zig");
-const narrow = @import("../narrow.zig");
 const ends = @import("ends.zig");
 const ggemm = @import("../prompt/gate_gemm.zig");
 const testing = std.testing;
@@ -21,11 +20,17 @@ const Handle = mlx.mlx_fast_metal_kernel;
 pub const env = "DSV41TP_HEAD_8BIT";
 var setting = false;
 
-/// The setting for the ranks' check: 0, 1, or `narrow.unknown`, which no load takes.
+/// What the ranks compare for a setting that is neither 0 nor 1. No load takes it.
+const unknown: u8 = 255;
+
+/// The setting for the ranks' check. The load calls it before they compare.
 pub fn read() u8 {
-    const v = std.c.getenv(env);
-    setting = false;
-    setting = narrow.parse(if (v) |p| std.mem.span(p) else "0") catch return narrow.unknown;
+    return configure(if (std.c.getenv(env)) |v| std.mem.span(v) else "0");
+}
+
+fn configure(v: []const u8) u8 {
+    set(false);
+    setting = 1 == std.fmt.parseInt(u1, v, 10) catch return unknown;
     return @intFromBool(setting);
 }
 
@@ -104,8 +109,12 @@ pub const Own = struct {
 test "dsv41_tp head: the setting is 0 or 1" {
     const held = setting;
     defer setting = held;
+    for ([_][]const u8{ "0", "1", "", "2", "-1", "on" }, [_]u8{ 0, 1, unknown, unknown, unknown, unknown }) |v, want| {
+        set(true);
+        try testing.expectEqual(want, configure(v));
+        try testing.expectEqual(want == 1, rounded());
+    }
     set(true);
-    try testing.expect(rounded());
     if (std.c.getenv(env) == null) {
         try testing.expectEqual(0, read());
         try testing.expect(!rounded());
