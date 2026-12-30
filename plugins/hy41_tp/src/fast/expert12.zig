@@ -81,8 +81,10 @@ pub fn joined(g: *Graph, b: *const Banks, x: Array, beside: Array, to: experts.R
             const place = try g.adopt(sort.inverse);
             const by = try g.adopt(sort.sorted);
             const row = try g.adopt(sort.lhs);
-            const act = try sorted(g, try g.reshape(x, &.{ d.r, 1, d.k }), &b.gate_up, by, row, d.n, limit);
-            const parts = try sorted(g, act, &b.down, by, null, d.k, limit);
+            // `prompt`, once this file has one: the stream's frame from 400 rows on, the sorted tiles below it. Same arguments.
+            const take = if (comptime @hasDecl(@This(), "prompt")) @field(@This(), "prompt") else sorted;
+            const act = try take(g, try g.reshape(x, &.{ d.r, 1, d.k }), &b.gate_up, by, row, d.n, limit);
+            const parts = try take(g, act, &b.down, by, null, d.k, limit);
             launched.sorted += 1;
             return try experts.sumOf(g, parts, place, to, beside, d.r, d.k, d.n);
         },
