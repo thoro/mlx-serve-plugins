@@ -545,16 +545,31 @@ const Hosted = struct {
     /// Not the testing allocator: on the second rank's own stack its trace of the caller runs off the stack's end.
     const lists = std.heap.c_allocator;
 
-    /// What the drafter keeps of each slot's last forward, as numbers.
-    fn kept(g: *ops.Graph, m: *plugin.Model, to: *std.ArrayList(f32)) !void {
-        const r = if (m.rounds) |*x| x else return;
-        for (0..writers + 1) |slot| {
-            const t = r.trails.get(@intCast(slot)) orelse return error.NoTrail;
-            try to.appendSlice(lists, &.{ @floatFromInt(t.at), @floatFromInt(t.rows), @floatFromInt(t.back) });
-            for (t.picks) |p| try numbers(g, p orelse continue, to);
-            try numbers(g, t.hidden, to);
+    /// What the drafter keeps of each slot's last forward: where its rows stand with the groups they picked, and the rows' numbers.
+    const Kept = struct {
+        places: std.ArrayList(f32) = .empty,
+        hidden: std.ArrayList(f32) = .empty,
+
+        fn take(k: *Kept, g: *ops.Graph, m: *plugin.Model) !void {
+            const r = if (m.rounds) |*x| x else return;
+            for (0..writers + 1) |slot| {
+                const t = r.trails.get(@intCast(slot)) orelse return error.NoTrail;
+                try k.places.appendSlice(lists, &.{ @floatFromInt(t.at), @floatFromInt(t.rows), @floatFromInt(t.back) });
+                for (t.picks) |p| {
+                    const all = p orelse continue;
+                    // A pass leaves the picks of its last part's rows. The drafter reads those of the trail's own alone, from `back` rows before their end.
+                    const n = ops.shape(all)[0];
+                    try numbers(g, if (same_cut) all else try g.sliceAxis(all, 0, n - t.back, n), &k.places);
+                }
+                try numbers(g, t.hidden, &k.hidden);
+            }
         }
-    }
+
+        fn deinit(k: *Kept) void {
+            k.places.deinit(lists);
+            k.hidden.deinit(lists);
+        }
+    };
 
     fn numbers(g: *ops.Graph, x: A, to: *std.ArrayList(f32)) !void {
         const f = try g.astype(x, .float32);
@@ -570,8 +585,8 @@ const Hosted = struct {
         var who: [writers]usize = undefined;
         for (&who, 1..) |*u, i| u.* = i;
         var said: [2][4]A = undefined;
-        var drafter: [2]std.ArrayList(f32) = .{ .empty, .empty };
-        defer for (&drafter) |*d| d.deinit(lists);
+        var drafter: [2]Kept = .{ .{}, .{} };
+        defer for (&drafter) |*d| d.deinit();
         for (&said, &drafter, 0..) |*o, *d, world| {
             // The prompt's, then the writers'.
             var caches: [writers + 1]Cache = undefined;
@@ -583,7 +598,7 @@ const Hosted = struct {
             o[0] = try readBeside(b, &g, &caches[0], 0, 90, if (world == 1) &offer else null);
             // An offer that the pass did not take: the host's round comes behind it.
             o[1] = in.logits orelse try round(b, &g, &caches, &who, 2);
-            try kept(&g, m, d);
+            try d.take(&g, m);
             // Long chats: every writer's trail has picks of its own, in both worlds.
             if (shortest > 32) try testing.expect(picked(m) >= writers);
             o[2] = try readBeside(b, &g, &caches[0], 90, 1, null);
@@ -594,7 +609,8 @@ const Hosted = struct {
             try testing.expectEqual(size, mlx.mlx_array_size(got));
             try alike(mlx.mlx_array_data_float32(want).?[0..size], mlx.mlx_array_data_float32(got).?[0..size]);
         }
-        try alike(drafter[0].items, drafter[1].items);
+        try testing.expectEqualSlices(f32, drafter[0].places.items, drafter[1].places.items);
+        try alike(drafter[0].hidden.items, drafter[1].hidden.items);
     }
 };
 
