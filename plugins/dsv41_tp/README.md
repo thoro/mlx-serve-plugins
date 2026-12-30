@@ -206,6 +206,8 @@ For the server commit in [`MLX_SERVE_REF`](MLX_SERVE_REF). Use it only with that
   37 of 450 with 2,500, 40 of 507 with 3,000, measured in one load of a trial build. The two Macs share the rows of such a pass, which ran whole on both. Words
   can change: the router and the query projection round otherwise for fewer rows. The first token was the same in 228 of 234 readings, and in the other
   six two words were nearly level. `DSV41TP_PROMPT_FORMS=0` turns it off, with the forms of 0.6.18.
+- **Many users with long chats: 1.5 ms less a round** (1.0 to 1.9) of 121, with 28 users whose chats held 30,000 to 160,000 tokens, in the same words. The
+  chats are dealt out by their length, and each Mac searches the index for its own part. `DSV41TP_INDEX_SHARED=0` turns it off.
 
 ## Changes from 0.6.17 to 0.6.18
 
@@ -552,6 +554,10 @@ other refuses the load.
 5 of the 8 index layers from a chat of 16,384 tokens on, all 8 from 32,768. The words are the same. Both Macs need the same value, and any other refuses
 the load. It has no effect with `DSV41TP_INDEX=0`, and a chat of over about a million keys sends the layer back in any case.
 
+`DSV41TP_INDEX_SHARED` is `1` unless set; with `0` both Macs score every key of every chat, as before 0.6.19. A layer is dealt out only where that spares
+each Mac at least 700,000 scores, rows times keys, because the picks then cross the link once a layer. Rounds of few users or short chats stay as they
+were. The words are the same. Both Macs need the same value, and any other refuses the load. It has no effect with `DSV41TP_INDEX=0`.
+
 Two M5 Ultra with 80 GPU cores each, 29 December, 28 users with chats of 12,000 to 80,000 tokens, temperature 1.0, drafts on, in one load of a trial build,
 not in this version, each form switched every 10 rounds. Without them a round of 97 rows took 117.1 ms:
 
@@ -716,7 +722,7 @@ Against 0.5.1 without any setting, each of these can change the tokens of a repl
 - What `DSV41TP_SPEED=all` turned on is always on, so rounds of many requests round as they did under it.
 
 `DSV41TP_EXPERT_VOTE`, `DSV41TP_START`, `DSV41TP_SAMPLED`, `DSV41TP_ROWS`, `DSV41TP_GAP`,
-`DSV41TP_TOGETHER`, `DSV41TP_INDEX`, `DSV41TP_INDEX_LONG`, `DSV41TP_TABLES`, `DSV41TP_ROWS_ONCE`, `DSV41TP_ROW_STEPS`, `DSV41TP_DRAWN`,
+`DSV41TP_TOGETHER`, `DSV41TP_INDEX`, `DSV41TP_INDEX_LONG`, `DSV41TP_INDEX_SHARED`, `DSV41TP_TABLES`, `DSV41TP_ROWS_ONCE`, `DSV41TP_ROW_STEPS`, `DSV41TP_DRAWN`,
 `DSV41TP_PROMPT_END_KERNELS`, `DSV41TP_HELD_ROWS`, `DSV41TP_PROMPT_SEG`, `DSV41TP_PROMPT_FORMS` and `DSV41TP_WHOLE_TAIL` are the only variables left. The
 others have no effect.
 

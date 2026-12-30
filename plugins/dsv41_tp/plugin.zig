@@ -534,12 +534,13 @@ const More = packed struct(u8) {
     rows_once: u2,
     whole_tail: u2,
     drawn: u2,
-    _: u2 = 0,
+    index_shared: u2,
 
     const names = .{
         .{ "rows_once", "DSV41TP_ROWS_ONCE" },
         .{ "whole_tail", "DSV41TP_WHOLE_TAIL" },
         .{ "drawn", "DSV41TP_DRAWN" },
+        .{ "index_shared", "DSV41TP_INDEX_SHARED" },
     };
 };
 
@@ -568,7 +569,7 @@ fn agreeToLoad(mine: Readiness, drafts: bool, out: *Verdict) !?usize {
     const grouped = early_work.readTogether();
     const by_kind = group_index.read();
     const switches = [4]u8{ early, few, ahead, grouped };
-    const third: More = .{ .rows_once = @truncate(prefix_cache.read()), .whole_tail = @truncate(whole_tail.read()), .drawn = @truncate(drawn.read()) };
+    const third: More = .{ .rows_once = @truncate(prefix_cache.read()), .whole_tail = @truncate(whole_tail.read()), .drawn = @truncate(drawn.read()), .index_shared = @truncate(group_index.readShared()) };
     const later: Later = .{
         .prompt_end = @truncate(few_rows.read()),
         .index_long = @truncate(group_index.readLong()),
@@ -1885,6 +1886,7 @@ test "dsv41_tp: one rank's refusal refuses the load on both, by name, before a w
     defer prompt_forms.set(false);
     defer whole_tail.set(false);
     defer group_index.setLong(false);
+    defer group_index.setShared(false);
     defer tables.set(false);
     defer row_steps.set(false);
     defer drawn.set(false);
@@ -1920,7 +1922,7 @@ test "dsv41_tp: one rank's refusal refuses the load on both, by name, before a w
     try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
     try testing.expectEqual(Verdict.Code.unsupported, out.code);
     try testing.expect(std.mem.indexOf(u8, out.why.slice(), "DSV41TP_INDEX") != null);
-    inline for ([_][]const u8{ "DSV41TP_ROWS_ONCE", "DSV41TP_WHOLE_TAIL", "DSV41TP_DRAWN" }, 0..) |x, i| {
+    inline for ([_][]const u8{ "DSV41TP_ROWS_ONCE", "DSV41TP_WHOLE_TAIL", "DSV41TP_DRAWN", "DSV41TP_INDEX_SHARED" }, 0..) |x, i| {
         out = .ok;
         dist.all_gather = fakeGatherAt(check_words - 3, 1 << (16 + 2 * i));
         try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
@@ -2095,6 +2097,7 @@ test "dsv41_tp: two Macs that would pick different kernels refuse the load by na
     defer prompt_forms.set(false);
     defer whole_tail.set(false);
     defer group_index.setLong(false);
+    defer group_index.setShared(false);
     defer tables.set(false);
     defer row_steps.set(false);
     defer drawn.set(false);
