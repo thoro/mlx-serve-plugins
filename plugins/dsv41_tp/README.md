@@ -41,7 +41,7 @@ rank's Engram tables are missing or cut for the other rank.
 
 ## Install
 
-The library of [`pair-20261230a`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261230a) belongs to the server [`mac-20261230a`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261230a). Use it only there. To build it
+The library of [`pair-20261230b`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261230b) belongs to the server [`mac-20261230b`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261230b). Use it only there. To build it
 yourself take the kit of the server commit in `MLX_SERVE_REF`. Under the same interface version other servers can number the
 plugin's abilities in another order: they load the library without an error and misread it.
 

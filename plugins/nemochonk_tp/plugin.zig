@@ -32,7 +32,7 @@ pub const config = @import("config.zig");
 
 pub const plugin = config.plugin;
 /// The library reports it, and the Macs of a pair compare it.
-pub const version = "0.2.7";
+pub const version = "0.2.8";
 
 pub const table = abi.ModelTable{
     .name = abi.Str.of(plugin.name),
