@@ -5532,8 +5532,10 @@ fn nearlySame(sc: *Scope, a: A, b: A) !bool {
 /// `moePartial` of a prompt's piece, on a step's launches where it has few rows (few_rows.zig) and they serve the layer.
 pub fn promptExperts(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, idx: A, wts: A) !A {
     const rows = dim(x, 0);
-    if (few_rows.serves(rows)) if (try moeFusedBehind(sc, m, ly, x, idx, wts, none, false)) |y| {
+    const extended = few_rows.extended(rows, m.rider != null);
+    if (few_rows.serves(rows) or extended) if (try moeFusedBehind(sc, m, ly, x, idx, wts, none, false)) |y| {
         few_rows.note(rows);
+        if (extended) trial.note(.prompt_nax);
         return y;
     };
     return moePartial(sc, m, ly, x, idx, wts);

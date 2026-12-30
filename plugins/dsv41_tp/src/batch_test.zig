@@ -777,6 +777,61 @@ fn checkPromptEnd(m: *dsv41.Dsv41Model) !void {
     }
 }
 
+/// Check the requested and actual launch on both sides of each trial boundary.
+/// For eligible widths the ordinary round is the reference for the trial.
+fn checkPromptNax(m: *dsv41.Dsv41Model) !void {
+    const trial = @import("deepseek_v41/trial.zig");
+    const nax = @import("deepseek_v41/decode/moe_nax.zig");
+    const pair = struct {
+        fn agree(_: trial.Words) !void {}
+    };
+    defer _ = trial.begin(null);
+    defer few_rows.set(false);
+    const cap = few_rows.trial_most + 1;
+    const ly = &m.layers[0];
+    const k = 2;
+    var sc = dsv41.Scope.init(gpa, m.s);
+    defer sc.deinit();
+    var rnd: std.Random.DefaultPrng = .init(62);
+    const x = try randomArray(&sc, rnd.random(), &.{ cap, @intCast(m.cfg.hidden_size) }, m.act);
+    var routes: [cap][k]u32 = undefined;
+    for (&routes, 0..) |*r, i| {
+        r[i % 2] = 0;
+        r[1 - i % 2] = @intCast(1 + i % 3);
+    }
+    const idx = try sc.keep(mlx.mlx_array_new_data(&routes, &[_]c_int{ cap, k }, 2, .uint32));
+    const weights = try randomArray(&sc, rnd.random(), &.{ cap, k }, .float32);
+    _ = trial.begin("1");
+    for ([_]usize{ 192, 193, 224, 256, 320, 383, 384, cap }) |n| {
+        var s = dsv41.Scope.init(gpa, m.s);
+        defer s.deinit();
+        const h = try s.slice(x, 0, 0, n);
+        const ids = try s.slice(idx, 0, 0, n);
+        const wts = try s.slice(weights, 0, 0, n);
+        const prompt = try dsv41.moePartial(&s, m, ly, h, ids, wts);
+        const step = if (n <= few_rows.trial_most)
+            try dsv41.moeFused(&s, m, ly, h, ids, wts) orelse return error.StepExpertsDeclined
+        else
+            prompt;
+        for ([_]bool{ true, false }) |release| {
+            few_rows.set(release);
+            try trial.begins(&.{ 1, 90817, 7321, 0, 0, 2, 1, 257 }, 0, pair.agree);
+            for ([_]bool{ false, true }) |on| {
+                try trial.begins(&.{ 11, 12 }, 30000, pair.agree);
+                const got = try dsv41.promptExperts(&s, m, ly, h, ids, wts);
+                try dsv41.evalAll(&.{ step, prompt, got });
+                const extra = release and on and n > 192 and n <= few_rows.trial_most;
+                try testing.expectEqual(if (extra) trial.bit(.prompt_nax) else 0, trial.observed.took);
+                try expectRows("prompt nax", got, n, 0, if ((release and n == 192) or extra) step else prompt);
+            }
+        }
+        if (n <= few_rows.trial_most) {
+            const diff = try nax.compare(&s, step, prompt, n, @intCast(m.cfg.hidden_size));
+            try testing.expect(diff.control > 0.5 and diff.worst < 0.01);
+        }
+    }
+}
+
 /// `checkPromptEnd`, then a whole prompt of 40 rows with the setting off and on: every layer's experts take the launches it names.
 pub fn promptEnd(comptime P: type, comptime pack: anytype) !void {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
@@ -784,6 +839,7 @@ pub fn promptEnd(comptime P: type, comptime pack: anytype) !void {
     try rig.open(pack, 0, false);
     defer rig.close();
     try checkPromptEnd(rig.m.mdl);
+    try checkPromptNax(rig.m.mdl);
     defer few_rows.set(false);
     const wide = std.mem.indexOfScalar(usize, &lens, 40).?;
     var out: [2][]const f32 = undefined;
