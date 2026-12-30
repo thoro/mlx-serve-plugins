@@ -7364,6 +7364,13 @@ fn wideInputAfter(sc: *Scope, m: *Dsv41Model, sp: *const Spans, li: usize, seq: 
     return .{ .x = x, .pa = pa, .src = src };
 }
 
+/// Whether a trial sends the attention sums of a pass of `spans` spans, whole on both ranks, one by one. The same on every rank.
+pub fn sendsSpanSums(spans: usize) bool {
+    if (spans < 2 or !trial.enabled(.span_sums, false)) return false;
+    trial.note(.span_sums);
+    return true;
+}
+
 /// A tensor rank gets its owned, summed rows. An ordinary layer gets its projected attention output.
 fn wideAttention(sc: *Scope, m: *Dsv41Model, st: *State, sp: *const Spans, li: usize, in: WideInput, seq: ?seq_split.Rows, under: ?*HalfUnder) !A {
     const gpa = sc.a;
@@ -7376,6 +7383,7 @@ fn wideAttention(sc: *Scope, m: *Dsv41Model, st: *State, sp: *const Spans, li: u
     const heads = try gpa.alloc(A, n_spans);
     defer gpa.free(heads);
     var n_heads: usize = 0;
+    const early = seq == null and (sp.pipelined(m) or sendsSpanSums(n_spans));
     const og: c_int = @intCast(m.cfg.dsv4_o_groups);
     // The chunk's spans share one dequantized `wo_a` (`DENSE_ROWS`).
     const dense_woa: ?A = if (ly.wo_a.s.ctx != null and sp.L >= DENSE_ROWS) try ly.wo_a.dense(sc, m.act) else null;
@@ -7485,9 +7493,9 @@ fn wideAttention(sc: *Scope, m: *Dsv41Model, st: *State, sp: *const Spans, li: u
             heads[n_heads] = if (piece_woa == null) try sc.keep(ssc.out(try attnOutGrouped(&ssc, ly, o_k, dense_woa))) else ssc.out(o_k);
         } else {
             const y = try sc.keep(try wideOut(&ssc, m, ly, o_k, dense_woa, seq == null));
-            // Without sequence ownership these sums normally stay lazy
-            // until the FFN. Commit one per span before building the next.
-            heads[n_heads] = if (seq == null and sp.pipelined(m)) try halfHop(sc, y) else y;
+            // Left lazy, every span's sum would start behind the last span's work, and the GPU would wait for all of them.
+            // Sent now, one crosses while the next span is computed: the same launches in another order.
+            heads[n_heads] = if (early) try halfHop(sc, y) else y;
         }
         n_heads += 1;
         // Each piece's scatter starts at its last span. A joined piece's `wo_b` was its own stage.

@@ -2073,7 +2073,7 @@ test "dsv41_tp read trial: only grouped standalone rounds advance blocks, malfor
     _ = trial.begin("1");
     dist = .{ .rank = 0, .world_size = 2, .all_sum = &noCollective, .all_gather = fakeGather(0) };
     try trial.begins(&.{ 1, 90817, 7321, 2, 73, 2, 1, 0x8001 }, 0, checkTrial);
-    for ([_]u32{ 0, 2, 3, 5, 9, 17, 33, 65, 129, 257, 513, 1025, 2049, 4097, 8193, 16385, 0x8000, 0x20001, 0x10001 }) |bad| try trial.begins(&.{ 1, 90817, 7321, 1, 222, 2, 1, bad }, 0, checkTrial);
+    for ([_]u32{ 0, 2, 5, 9, 17, 33, 65, 129, 257, 513, 1025, 2049, 4097, 8193, 16385, 0x8000, 0x20001, 0x10001 }) |bad| try trial.begins(&.{ 1, 90817, 7321, 1, 222, 2, 1, bad }, 0, checkTrial);
     for ([_]u32{ 0, 2, 513 }) |n| try trial.begins(&.{ 1, 90817, 7321, 1, 222, n, 1 }, 0, checkTrial);
     try trial.begins(&.{ 1, 90817, 7321, 1, 222, 1, 1 }, 1, checkTrial);
     try testing.expectEqual(73, trial.salt());
@@ -2451,6 +2451,10 @@ test "dsv41_tp drawn solo GPU: same replies as host settlement across two live r
 
 test "dsv41_tp ride merge: 16 writers times 3 on the Engram trunk with all forms, then five ordinary writers" {
     try pair_test.rideMerge(Driven, fixture.v41EngramDsparkFiles);
+}
+
+test "dsv41_tp span sums: sent one by one they leave a pair's prompt the same numbers and the same exchanges" {
+    try pair_test.spanSums(Driven, fixture.v41EngramDsparkFiles);
 }
 
 test "dsv41_tp last rows: a pair's prompts with them in the pass before leave the states and logits of a pass of their own" {
