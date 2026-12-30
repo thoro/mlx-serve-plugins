@@ -166,6 +166,7 @@ struct AffineQ {
   using WT = T;
   STEEL_CONST int kBits = BITS;
   STEEL_CONST int kGroup = GS;
+  STEEL_CONST bool kPairs = false;
   const device T* scales;
   const device T* biases;
 
@@ -188,11 +189,12 @@ struct AffineQ {
 
 // FP4: e2m1 nibbles under a byte scale per GS, no biases (the bias pointer is a
 // dummy): e8m0 per 32 (MXFP4) or e4m3 per 16 (NVFP4). Decoded as MLX's fp4_e2m1 /
-// fp8_e8m0 / fp8_e4m3 do; s * v is exact in fp32.
-template <typename T, int GS>
+// fp8_e8m0 / fp8_e4m3 do; s * v is exact in fp32. PAIRS: two codes of a word at a time, to the same words.
+template <typename T, int GS, bool PAIRS = false>
 struct Fp4Q {
   using WT = T;
   STEEL_CONST int kBits = 4;
+  STEEL_CONST bool kPairs = PAIRS;
   STEEL_CONST int kGroup = GS;
   const device uint8_t* scales;
   const device T* biases;
@@ -209,6 +211,19 @@ struct Fp4Q {
   }
   METAL_FUNC static WT dq(thread const P& p, const uint32_t q) {
     return static_cast<WT>(p.s * mlxserve_fp4_e2m1_value(q));
+  }
+  // The eight codes of a word. Codes j and j + 4 are placed in the halves of a half2, magnitude at bit 9 and sign at bit 15: their values times
+  // 2^-14, exact, as in mlxserve_fp4_e2m1_value.
+  METAL_FUNC static vec<WT, 8> word(thread const P& p, const uint w) {
+    const half2 a = as_type<half2>(((w << 9) & 0x0e000e00u) | ((w << 12) & 0x80008000u));
+    const half2 b = as_type<half2>(((w << 5) & 0x0e000e00u) | ((w << 8) & 0x80008000u));
+    const half2 c = as_type<half2>(((w << 1) & 0x0e000e00u) | ((w << 4) & 0x80008000u));
+    const half2 d = as_type<half2>(((w >> 3) & 0x0e000e00u) | (w & 0x80008000u));
+    const float s = p.s * 16384.0f;
+    vec<WT, 8> v;
+    v[0] = WT(s * float(a.x)); v[1] = WT(s * float(b.x)); v[2] = WT(s * float(c.x)); v[3] = WT(s * float(d.x));
+    v[4] = WT(s * float(a.y)); v[5] = WT(s * float(b.y)); v[6] = WT(s * float(c.y)); v[7] = WT(s * float(d.y));
+    return v;
   }
 };
 
@@ -339,9 +354,13 @@ struct TileLoader {
     for (short i = 0; i < kWords; i++) {
       if (col + i * kPer < k_valid) {
         vec<WT, kPer> v;
-        STEEL_PRAGMA_UNROLL
-        for (short j = 0; j < kPer; j++) {
-          v[j] = Q::dq(p[i / kWPG], (raw[i] >> (kBits * j)) & kMask);
+        if constexpr (Q::kPairs) {
+          v = Q::word(p[i / kWPG], raw[i]);
+        } else {
+          STEEL_PRAGMA_UNROLL
+          for (short j = 0; j < kPer; j++) {
+            v[j] = Q::dq(p[i / kWPG], (raw[i] >> (kBits * j)) & kMask);
+          }
         }
         *(threadgroup vec<WT, kPer>*)(dst + i * kPer) = v;
       }

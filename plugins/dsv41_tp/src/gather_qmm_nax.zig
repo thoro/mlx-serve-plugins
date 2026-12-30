@@ -8,6 +8,7 @@ const log = @import("mlx_serve").log;
 const device = @import("mlx_serve").mlx_device;
 const fp4 = @import("mlx_serve").blocks.moe.moe_fp4;
 const one_buffer = @import("deepseek_v41/prompt/one_buffer.zig");
+const trial = @import("deepseek_v41/trial.zig");
 
 /// The gathers' shared header, after the one fp4 scale decode its `Fp4Q` reads.
 pub const NAX_HEADER = fp4.SCALE ++ kernelSource("plugins/kernels/moe/gather_qmm_nax_header.metal");
@@ -29,9 +30,11 @@ var scan_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var mm_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var mapped_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var paired_kernel: ?mlx.mlx_fast_metal_kernel = null;
-var canaries: std.AutoHashMapUnmanaged(CanaryKey, bool) = .{};
-var mapped_canaries: std.AutoHashMapUnmanaged(CanaryKey, bool) = .{};
-var paired_canaries: std.AutoHashMapUnmanaged(CanaryKey, bool) = .{};
+/// What the canaries said: with one code at a time, and with two (`inPairs`).
+const Verdicts = [2]std.AutoHashMapUnmanaged(CanaryKey, bool);
+var canaries: Verdicts = @splat(.{});
+var mapped_canaries: Verdicts = @splat(.{});
+var paired_canaries: Verdicts = @splat(.{});
 var fringe_logged = false;
 var engaged_logged = false;
 var mapped_engaged_logged = false;
@@ -111,6 +114,43 @@ test "dsv41_tp one buffer: each of its plans gives MLX's own words on this chip,
         for ([_]Act{ .chain, .f32 }) |act| {
             key.act = act;
             try std.testing.expect(try canaryMapped(key, true, s));
+        }
+    };
+}
+
+test "dsv41_tp code pairs: two FP4 codes at a time give MLX's own words at every width of a prompt's calls, and only a trial's bit asks for them" {
+    const t = std.testing;
+    const agree = struct {
+        fn same(_: trial.Words) anyerror!void {}
+    }.same;
+    defer _ = trial.begin(null);
+    defer one_buffer.set(false);
+    _ = trial.begin(null);
+    try t.expect(!inPairs());
+    _ = trial.begin("1");
+    try t.expect(!inPairs());
+    const masks = [_]u32{ trial.bit(.index_shared), trial.bit(.index_shared) | trial.bit(.code_pairs) };
+    try trial.begins(&([_]u32{ 1, trial.magic[0], trial.magic[1], 0, 0, masks.len } ++ masks), 0, agree);
+    try trial.begins(&.{ 11, 12 }, 0, agree);
+    try t.expect(!inPairs());
+    try trial.begins(&.{ 11, 12 }, 0, agree);
+    try t.expect(inPairs());
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    one_buffer.set(true);
+    const s = mlx.gpuStream();
+    for ([_]c_int{ 193, 512, 1024, 1280, 2600, 3072, 6144, 8192 }) |tokens| for ([_]bool{ false, true }) |paired| {
+        const k: c_int = if (paired) 5120 else 1152;
+        const p = promptPlan(6 * tokens, 384, k, if (paired) 1152 else 5120, paired, true);
+        var key: CanaryKey = .{ .plan = p, .bits = 4, .group = 32, .align_n = true, .align_k = @rem(k, p.bk) == 0, .mx = true };
+        errdefer std.debug.print("code pairs: {d} rows, paired {}, {any}\n", .{ tokens, paired, p });
+        trial.observed.took = 0;
+        try t.expect(try canary(key, s));
+        try t.expectEqual(trial.bit(.code_pairs), trial.observed.took);
+        if (!paired) continue;
+        try t.expect(try canaryMapped(key, false, s));
+        for ([_]Act{ .chain, .f32 }) |act| {
+            key.act = act;
+            try t.expect(try canaryMapped(key, true, s));
         }
     };
 }
@@ -225,6 +265,11 @@ pub fn scanTiles(idx: mlx.mlx_array, m: c_int, e: c_int, bm: c_int, s: mlx.mlx_s
     return .{ .tiles = tiles, .count = try outputAt(outs, 1), .max_tiles = max_tiles, .bm = bm };
 }
 
+/// Whether the gathers unpack two FP4 codes at a time, to the same words. Until a load has shown it, only a trial's bit asks.
+fn inPairs() bool {
+    return trial.enabled(.code_pairs, false);
+}
+
 /// Caller frees the config.
 fn mmConfig(key: MmKey) !mlx.mlx_fast_metal_kernel_config {
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
@@ -251,6 +296,8 @@ fn mmConfig(key: MmKey) !mlx.mlx_fast_metal_kernel_config {
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "GX", key.plan.gx));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "PAD", key.plan.pad));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "LOOK", key.plan.look));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "PAIRS", key.mx and inPairs()));
+    if (key.mx and inPairs()) trial.note(.code_pairs);
     if (key.mapped) {
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "EPI", if (key.paired) 1 + @as(c_int, @intCast(key.limit)) else 0));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "F32ACT", key.act == .f32));
@@ -452,7 +499,8 @@ fn modeName(mx: bool, group: u32) [*:0]const u8 {
 }
 
 fn armed(key: CanaryKey, s: mlx.mlx_stream) bool {
-    if (canaries.get(key)) |ok| return ok;
+    const cache = &canaries[@intFromBool(inPairs())];
+    if (cache.get(key)) |ok| return ok;
     // The canary runs inside a prefill forward: an error an earlier op latched belongs to
     // that forward and must reach its check, so drop only a latch the canary raised.
     const had_error = mlx.errorPending();
@@ -460,7 +508,7 @@ fn armed(key: CanaryKey, s: mlx.mlx_stream) bool {
         mlx.dropLatchedErrorUnless(had_error);
         break :blk false;
     };
-    canaries.put(std.heap.c_allocator, key, ok) catch return false;
+    cache.put(std.heap.c_allocator, key, ok) catch return false;
     if (!ok) log.warn("[gather-nax] disabled for {d}-bit group={d} {s} bm={d} bk={d} aligned-N={any} aligned-K={any}: canary mismatch\n", .{ key.bits, key.group, @tagName(key.plan.sched), key.plan.bm, key.plan.bk, key.align_n, key.align_k });
     return ok;
 }
@@ -642,7 +690,7 @@ fn f32SwiGLU(gate: mlx.mlx_array, up: mlx.mlx_array, row_wt: mlx.mlx_array, s: m
 }
 
 fn armedMapped(key: CanaryKey, paired: bool, s: mlx.mlx_stream) bool {
-    const cache = if (paired) &paired_canaries else &mapped_canaries;
+    const cache = &(if (paired) &paired_canaries else &mapped_canaries)[@intFromBool(inPairs())];
     if (cache.get(key)) |ok| return ok;
     const had_error = mlx.errorPending();
     const ok = canaryMapped(key, paired, s) catch blk: {
