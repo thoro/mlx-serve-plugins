@@ -91,8 +91,10 @@ pub const Draws = struct {
         const half: Half = try .init(sc, &m.head_part, logits, mask, d);
         const all = if (m.batch.proposals) |v| try v.exchange(sc, &m.head_part, half, d.n, gather) else try sc.keep(try gather(half.sent));
         const drawn: Drawn = try .init(sc, &m.head_part, all, d);
-        if (!d.filtered) return drawn.words(sc, d, none);
-        return drawn.words(sc, d, try sc.keep(try gather(try half.above(sc, &m.head_part, &drawn))));
+        const above = if (d.filtered) try sc.keep(try gather(try half.above(sc, &m.head_part, &drawn))) else none;
+        const best = try drawn.words(sc, d, above);
+        if (m.batch.proposals) |v| return v.finish(sc, &m.head_part, &drawn, best, d.n, gather);
+        return best;
     }
 
     /// The words of the rows no try settled. Every rank reads the same joined rows with the same random numbers.

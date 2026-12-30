@@ -45,6 +45,8 @@ pub const Load = struct {
     /// Slots the host copied for.
     copied: usize = 0,
     /// Slots drafted early whose drafts the round took.
+    reused: usize = 0,
+    /// A drawn chain begun on the GPU behind this trunk.
     early: usize = 0,
     /// Slots drafted inside the round.
     late: usize = 0,
@@ -157,11 +159,11 @@ pub fn end(rank: u32) void {
     const read = between(at[@backingInt(Mark.reading)], done[0]);
     const host = between(left, entered);
     const why = load.why;
-    kit.log.info("[round-gaps] rank={d} slots={d} rows={d} copied={d} early={d} late={d} pool_mb={d}>{d} host={d:.2}{s} read={d:.2} read2={d:.2} cold2={d}" ++
+    kit.log.info("[round-gaps] rank={d} slots={d} rows={d} copied={d} early={d} reused={d} late={d} pool_mb={d}>{d} host={d:.2}{s} read={d:.2} read2={d:.2} cold2={d}" ++
         " tokens={d} drawn_offered={d} drawn_kept={d} drawn_refused={d} old_slots={d} drawn_missed={d}" ++
         " old_why=mask:{d}/filter:{d}/greedy:{d}/copy:{d}/cap:{d}/missed:{d}\n", .{
-        rank,        load.slots,   load.rows, load.copied,  load.early, load.late,        pool_left >> 20, pool_entered >> 20, host,             w.buffered(),   read,          between(done[0], done[1]), second_cold.load(.monotonic),
-        load.tokens, load.offered, load.kept, load.refused, load.old,   why.get(.missed), why.get(.mask),  why.get(.filter),   why.get(.greedy), why.get(.copy), why.get(.cap), why.get(.missed),
+        rank,        load.slots,   load.rows, load.copied,  load.early, load.reused,      load.late,      pool_left >> 20,  pool_entered >> 20, host,           w.buffered(),  read,             between(done[0], done[1]), second_cold.load(.monotonic),
+        load.tokens, load.offered, load.kept, load.refused, load.old,   why.get(.missed), why.get(.mask), why.get(.filter), why.get(.greedy),   why.get(.copy), why.get(.cap), why.get(.missed),
     });
     pool_left = pool();
     left = now();

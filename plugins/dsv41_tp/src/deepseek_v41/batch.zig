@@ -24,6 +24,7 @@ const row_steps = @import("row_steps.zig");
 const engram_wide = @import("engram_wide.zig");
 const engram_parts = @import("engram_parts.zig");
 const sampled = @import("sampled.zig");
+const FusedDraw = @import("draw_fused.zig").Kernels;
 const expert_vote = @import("expert_vote.zig");
 const dspark = @import("dspark.zig");
 const dkern = @import("decode/decode.zig");
@@ -95,6 +96,7 @@ pub const Kernels = struct {
     int8_head: ?dkern.int8_head.Kernel = null,
     draft_act: ?@import("draft_act.zig").Activation = null,
     markov: ?@import("markov.zig").Kernels = null,
+    draw_fused: ?FusedDraw = null,
     draws: sampled.Draws = .{},
     /// Only during a verify with drafts sampled from the stage head.
     proposals: ?*@import("drawn.zig").Verify = null,
@@ -126,6 +128,7 @@ pub const Kernels = struct {
         k.split_merge = try buildSplitMerge();
         k.draft_act = try @import("draft_act.zig").Activation.init(gpa, m);
         k.markov = try dspark.checkedMarkov(gpa, m);
+        if (k.markov != null and @import("drawn.zig").on()) k.draw_fused = try .init();
         // `hcStage` restarts each lane at each copy. An aligned copy visits the wide mix's flattened columns in order.
         k.wide_hc = dsv41.hcFused() and
             m.hc_tg == 1024 and m.act == .bfloat16 and m.cfg.hidden_size == 5120 and m.cfg.dsv4_hc_mult == 4;
@@ -167,7 +170,15 @@ pub const Kernels = struct {
         return k;
     }
 
+    /// Count drawing requests, including those in a mixed group. The ordinary graph wins at 16.
+    pub fn fusedDraw(k: *const Kernels, n: usize) ?*const FusedDraw {
+        const max_draws = 4;
+        if (n == 0 or n > max_draws) return null;
+        return if (k.draw_fused) |*f| f else null;
+    }
+
     pub fn deinit(k: *Kernels) void {
+        if (k.draw_fused) |*f| f.deinit();
         if (k.markov) |*mk| mk.deinit();
         if (k.draft_act) |*a| a.deinit();
         if (k.moe_nax) |x| x.deinit();
@@ -2514,4 +2525,11 @@ fn checkPairedMerge(rows: [4]usize, sa: usize, sb: usize, seed: u64) !void {
         try t.expectEqual(2, odd.len);
         try t.expect(try sameBytes(try sc.slice(ref[0], 0, 0, three), try sc.concat(odd, 0), &sc));
     }
+}
+
+test "dsv41_tp drawn: fused proposals and replacements count drawing requests only" {
+    var k: Kernels = .{};
+    try std.testing.expect(k.fusedDraw(1) == null);
+    k.draw_fused = @as(FusedDraw, undefined);
+    for (0..round.max_slots + 1) |n| try std.testing.expectEqual(n >= 1 and n <= 4, k.fusedDraw(n) != null);
 }

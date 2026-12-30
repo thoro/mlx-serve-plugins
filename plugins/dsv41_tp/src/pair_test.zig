@@ -1044,7 +1044,7 @@ pub fn cpuGroups(comptime P: type) !void {
     return cpuFixture(P, .basic);
 }
 
-pub fn cpuFixture(comptime P: type, comptime fixture: enum { basic, mixed, chat }) !void {
+pub fn cpuFixture(comptime P: type, comptime fixture: enum { basic, mixed, chat, solo }) !void {
     const nd = P.drafter;
     try testing.expect(nd.verify_group != null and nd.finish_group != null and nd.step_group != null);
     const s = mlx.mlx_default_cpu_stream_new();
@@ -1094,7 +1094,7 @@ pub fn cpuFixture(comptime P: type, comptime fixture: enum { basic, mixed, chat 
         mdl.dspark = .{
             .stages = &.{},
             .targets = &.{},
-            .block = if (fixture == .chat) 5 else 3,
+            .block = if (fixture == .chat or fixture == .solo) 5 else 3,
             .heads = .{
                 .main_proj = undefined,
                 .main_norm = undefined,
@@ -1123,6 +1123,7 @@ pub fn cpuFixture(comptime P: type, comptime fixture: enum { basic, mixed, chat 
         defer gaps.enableForTest(false);
         drawn.set(true);
         defer drawn.set(false);
+        if (fixture == .solo) return soloDraws(P, &pair, mask);
         if (fixture == .chat) return maskedGroups(P, &pair, mask);
         return drawnGroups(P, &pair, mask);
     }
@@ -2987,7 +2988,7 @@ fn maskedGroups(comptime P: type, pair: *Pair(P), mask: A) !void {
         try testing.expectEqual(copies, load.why.get(.copy));
         try testing.expectEqual(1, load.why.get(.cap));
         try testing.expectEqual(1 + copies, load.old);
-        try testing.expectEqual(if (turn == 0) @as(usize, 0) else n - 1, load.early);
+        try testing.expectEqual(if (turn == 0) @as(usize, 0) else n - 1, load.reused);
         var offers: usize = 0;
         var kept: usize = 0;
         var refused: usize = 0;
@@ -3003,7 +3004,7 @@ fn maskedGroups(comptime P: type, pair: *Pair(P), mask: A) !void {
         try testing.expectEqual(kept, load.kept);
         try testing.expectEqual(refused, load.refused);
         try testing.expect(load.refused > 0);
-        std.debug.print("drawn chat slots={d} early={d} drawn_offered={d} drawn_kept={d} drawn_refused={d} old_slots={d}\n", .{ n, load.early, load.offered, load.kept, load.refused, load.old });
+        std.debug.print("drawn chat slots={d} reused={d} drawn_offered={d} drawn_kept={d} drawn_refused={d} old_slots={d}\n", .{ n, load.reused, load.offered, load.kept, load.refused, load.old });
     }
 }
 
@@ -3145,4 +3146,114 @@ fn drawnGroups(comptime P: type, pair: *Pair(P), mask: A) !void {
     try candidate.check(pair);
     candidate.masked = .all;
     try candidate.check(pair);
+}
+
+/// The server calls step_group with one slot even for a sampled round of one
+/// row. The real five-position head gives rows 2-6, long copies give 7-8.
+fn soloDraws(comptime P: type, pair: *Pair(P), mask: A) !void {
+    const gap = @import("deepseek_v41/gap.zig");
+    const nd = P.table.spec.?.native_drafter.?;
+    const caps = [_]u32{ 1, 2, 3, 4, 5, 0, 6, 7, 5, 5, 5, 5, 0, 5, 5, 0, 5 };
+    const Trace = struct {
+        rounds: [caps.len]abi.Round = undefined,
+        loads: [caps.len]gaps.Load = undefined,
+        free: [caps.len]bool = undefined,
+        ahead: [caps.len]usize = undefined,
+        ids: [caps.len]@import("deepseek_v41/round.zig").Block = undefined,
+    };
+    const Program = struct {
+        mask: A,
+        trace: [2]Trace = undefined,
+
+        fn run(p: *@This(), rank: usize, m: *P.Model) !void {
+            gap.set(.{ .freed = true });
+            defer gap.set(.{});
+            defer m.ahead.clear();
+            const st = try P.start(m, 820);
+            st.n = 1;
+            try st.hist.append(st.gpa, 7);
+            var token: u32 = 2;
+            var pos: u32 = 1;
+            const tr = &p.trace[rank];
+            for (caps, 0..) |cap, i| {
+                // A pending late read must decline an otherwise reusable
+                // solo lane. This fixture has no Engram tables to fetch.
+                if (i == 11) m.first.begun.late = try .open(testing.allocator, &.{}, dsv41.lateSource(m.mdl, st), mlx.mlx_array_new_int(@intCast(token)));
+                const f: abi.Forward = .{
+                    .mode = .verify,
+                    .rows = 1,
+                    .settles_round = true,
+                    .slots = .of(&.{820}),
+                    .positions = .of(&.{pos}),
+                    .tokens = .of(&.{token}),
+                    .accept_cap = cap,
+                    .draft_ids = if (i == 6 or i == 7) .of(&.{ 3, 3, 3, 3, 3, 3, 3 }) else .{},
+                    // Behind word 3, stop 6 cuts the greedy width to two even on a reused lane.
+                    .stop_ids = if (i == 13 or i == 14) .of(&.{6}) else if (i == caps.len - 1) .of(&.{3}) else .{},
+                    .top_k = if (i == 8) 2 else 0,
+                    .draft_temperature = 1,
+                    .draft_seed = 2000 + i,
+                    .suppress_mask = .{ .ctx = p.mask.ctx },
+                };
+                var out: abi.ForwardOut = .{};
+                try testing.expect(nd.step_group.?(m, @ptrCast(&f), @ptrCast(&out), 1).isOk());
+                tr.rounds[i] = out.round;
+                tr.loads[i] = gaps.load;
+                tr.free[i] = m.ahead.sent;
+                tr.ahead[i] = m.ahead.proposals.n;
+                tr.ids[i] = m.open[0].block;
+                token = out.round.next_token;
+                pos += out.round.n;
+                try testing.expectEqual(pos, st.n);
+                try testing.expectEqual(pos, out.round.position);
+                if (m.ahead.n != 0) {
+                    try testing.expectEqual(pos, m.ahead.lanes[0].pos);
+                    try testing.expectEqual(token, m.ahead.lanes[0].first);
+                }
+                if (i == caps.len - 1 and token == 3) try testing.expectEqual(0, m.ahead.n);
+            }
+            try testing.expectEqual(0, gap.counts().drafts.wrong);
+        }
+    };
+    var p: Program = .{ .mask = mask };
+    drawn.set(false);
+    try replayDrawn(pair, &p);
+    const control = p.trace[0];
+    try testing.expect(control.free[0]);
+    for (control.loads) |l| try testing.expectEqual(0, l.offered);
+    drawn.set(true);
+    try replayDrawn(pair, &p);
+    const got = p.trace[0];
+    for (caps, got.rounds, got.loads, 0..) |cap, r, l, i| {
+        const width = if (i == 13 or i == 14) 2 else cap;
+        try testing.expectEqual(width + 1, r.rows);
+        try testing.expectEqual(3, r.next_token);
+        for (r.tokens[1..r.n]) |id| try testing.expectEqual(3, id);
+        try testing.expectEqualDeep(control.ids[i].sure, got.ids[i].sure);
+        const sampled = width > 0 and (i < 5 or i >= 10);
+        try testing.expectEqual(if (sampled) width else 0, l.offered);
+        try testing.expectEqual(@intFromBool(i == 4 or i == 10), l.early);
+        try testing.expectEqual(l.early == 1, got.free[i]);
+        if (sampled) {
+            try testing.expectEqual(r.accepted, l.kept);
+            try testing.expectEqual(@intFromBool(r.accepted < width), l.refused);
+        }
+    }
+    try testing.expectEqual(1, got.loads[0].kept);
+    try testing.expectEqual(1, got.loads[1].refused);
+    try testing.expectEqual(1, got.loads[1].reused);
+    try testing.expectEqual(1, got.loads[8].why.get(.filter));
+    try testing.expect(!got.free[8]);
+    try testing.expectEqual(1, got.loads[9].why.get(.missed));
+    try testing.expectEqual(1, got.ahead[9]);
+    try testing.expectEqual(1, got.loads[10].reused);
+    try testing.expectEqual(1, got.loads[14].reused);
+    try testing.expectEqual(0, got.ahead[caps.len - 1]);
+    try replayDrawn(pair, &p);
+    try testing.expectEqualDeep(got, p.trace[0]);
+    p.mask = .{ .ctx = null };
+    try replayDrawn(pair, &p);
+    const first = p.trace[0];
+    try replayDrawn(pair, &p);
+    try testing.expectEqualDeep(first, p.trace[0]);
 }
