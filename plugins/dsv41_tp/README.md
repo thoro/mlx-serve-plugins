@@ -198,6 +198,15 @@ The vote acts only in rounds of 33 rows and more. One user never has that many, 
 
 Prompts of 256K and 512K tokens were last measured for [`pair-20261227`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261227).
 
+## Changes from 0.6.18 to 0.6.19
+
+For the server commit in [`MLX_SERVE_REF`](MLX_SERVE_REF). Use it only with that server.
+
+- **Prompts of 1,000 to 3,800 new tokens get their first token sooner**: 9 ms less of 274 with 1,000 new tokens, 8 of 311 with 1,300, 25 of 391 with 2,000,
+  37 of 450 with 2,500, 40 of 507 with 3,000, measured in one load of a trial build. The two Macs share the rows of such a pass, which ran whole on both. Words
+  can change: the router and the query projection round otherwise for fewer rows. The first token was the same in 228 of 234 readings, and in the other
+  six two words were nearly level. `DSV41TP_PROMPT_FORMS=0` turns it off, with the forms of 0.6.18.
+
 ## Changes from 0.6.17 to 0.6.18
 
 For the server commit in [`MLX_SERVE_REF`](MLX_SERVE_REF). Use it only with that server.
@@ -215,6 +224,10 @@ For the server commit in [`MLX_SERVE_REF`](MLX_SERVE_REF). Use it only with that
 - **Two users and more who write at a temperature: 7.0 % more tokens a second** (3.5 to 10.7), measured with 28 in a trial build. Their drafts are drawn
   from the drafter's own probabilities in place of its best word. Replies follow the model's own probabilities as before, but the same seed can give
   other words. `DSV41TP_DRAWN=0` brings the old drafts back.
+- **The first Engram table stays in the system's file cache while many chats run.** The rows of the second table are now always read past that cache. Read
+  through it by rounds, and by prompts once an eighth of the first table was gone, they took the first one's place: 70 to 76 % of it were left after 12 minutes with 32 requests. A
+  prompt of 4,096 new tokens and more was then cut in two. It now runs in one pass while the drive has to bring fewer than 3,072 of its rows of the first
+  table. The speed of this is not measured yet.
 
 All settings must be the same on both Macs. The numbers are under [A setting](#a-setting).
 
@@ -621,9 +634,10 @@ The bold form is the one that runs, the schedule alone also from 2,049 to 3,071 
 last bit. The pair's two tables further down were measured with the schedule alone, from 1,024 rows on.
 
 `DSV41TP_PROMPT_FORMS` is `1` unless set; `0` runs every prompt pass in its plain form. The forms are lines of one table, by the rows of the pass, in
-`src/deepseek_v41/prompt/forms.zig`: whether the pass is cut in two halves, and how its sums cross between the Macs. A form has a line only where it was surely
-faster at two neighbouring sizes. In a test on a small pack no form changed a bit of the logits or the kept state at 1,024, 2,048 and 4,096 rows, and on the
-pair every first token was the same (144 of 144).
+`src/deepseek_v41/prompt/forms.zig`: whether the pass is cut in two halves, whether the Macs share its rows, and how its sums cross between the Macs. A form has a
+line only where it was surely faster at two neighbouring sizes. In a test on a small pack the cut and the exchange changed no bit of the logits or the kept
+state at 1,024, 2,048 and 4,096 rows, and on the pair every first token was the same (144 of 144). Sharing the rows of a pass that ran whole before rounds
+otherwise. A test holds it against the whole pass in five random texts at five sizes, to within what the same rows in two passes differ by.
 
 `DSV41TP_WHOLE_TAIL` is `1` unless set; `0` gives a prompt's last 512 to 1,706 rows behind a multiple of 8,192 a pass of their own, as up to 0.6.17. That
 cut came from a server whose prompts ran in chunks of 8,192 rows: MLX multiplies so few rows by the router's weights in another order of additions, and
@@ -655,13 +669,13 @@ one of 30,000, whose end falls into the range at 3,500 and 4,200 new tokens and 
 | 4,200 | 657.4 ms | +73.4 ± 2.4 | 2,772 + 1,428 |
 | 5,000 | 723.6 ms | -4.9 ± 3.2 | 5,000 |
 
-The forms by size, same load, ms to the first token against the plain form. The table takes the bold one; at 1,500 and 2,000 new tokens no form was faster:
+The forms by size, same load, ms to the first token against the plain form. From 3,840 rows on the table takes the bold one:
 
 | New tokens | Plain | Cut in halves, each Mac sends only the rows the other owns | Whole, the same, and behind layer 19 only the rows still needed |
 |---|---|---|---|
-| 2,500 | 452.0 ms | **-2.6 ± 1.7** | does not act |
-| 3,000 | 509.4 ms | **-23.6 ± 2.6** | does not act |
-| 3,500 | 558.2 ms | -14.5 ± 3.8 | **-35.9 ± 3.8** |
+| 2,500 | 452.0 ms | -2.6 ± 1.7 | does not act |
+| 3,000 | 509.4 ms | -23.6 ± 2.6 | does not act |
+| 3,500 | 558.2 ms | -14.5 ± 3.8 | -35.9 ± 3.8 |
 | 4,090 | 625.2 ms | **-50.6 ± 3.6** | -31.5 ± 3.6 |
 | 4,200 | 657.4 ms | **-63.9 ± 2.0** | -46.0 ± 2.0 |
 | 5,000 | 723.6 ms | **-75.6 ± 3.2** | -44.2 ± 3.2 |
@@ -670,6 +684,25 @@ The forms by size, same load, ms to the first token against the plain form. The 
 
 From 6,417 rows on a pass has halves of its own and no line. There the second column's exchange alone gave -4.2 ± 1.9 ms at 7,000 new tokens and -3.3 ± 1.8 at
 8,000, and +14.0 ± 10.9 at 8,000 in another load.
+
+Rows shared, another load of a trial build on the same day, with the held rows and the schedule alone. Behind a kept chat of 33,200 tokens, 6 to 8 texts a size,
+each read once in every form, ms to the first token with half of the 95 % range. The table takes the bold ones:
+
+| New tokens | Plain | Rows shared, on Mac 1 + Mac 2 | Cut in halves |
+|---|---|---|---|
+| 300 | 208.0 ms | +21.4 ± 0.6 (256 + 44) | |
+| 500 | 203.7 ms | -0.5 ± 0.5 (256 + 244) | |
+| 750 | 237.4 ms | +5.8 ± 0.7 (512 + 238) | |
+| 1,000 | 274.2 ms | **-8.8 ± 0.6** (512 + 488) | |
+| 1,300 | 310.8 ms | **-7.8 ± 0.9** (768 + 532) | |
+| 1,600 | 343.9 ms | **-6.2 ± 0.9** (1,024 + 576) | |
+| 2,000 | 390.9 ms | **-24.7 ± 0.8** (1,024 + 976) | |
+| 2,500 | 449.9 ms | **-37.2 ± 1.1** (1,280 + 1,220) | -0.5 ± 1.1 |
+| 3,000 | 507.4 ms | **-40.0 ± 1.0** (1,536 + 1,464) | -23.8 ± 1.0 |
+| 3,500 | 557.2 ms | **-41.4 ± 1.3** (1,792 + 1,708) | -14.8 ± 1.3 |
+
+A Mac takes whole blocks of 256 rows, so at 1,041 rows one has 768 and the other 273. From 1,025 to 1,115 rows a pass therefore runs whole: shared it would
+take up to 3 ms longer (calculated from the sizes measured). A pass with 1 to 16 rows past a multiple of 256 also runs whole, as before.
 
 In the log of real agents' prompts of that day the cut ones with 1,800 to 32,768 new tokens took 50 ms longer than others of their length (95 % range 42 to
 58, 225 of 1,770 prompts).

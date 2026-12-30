@@ -2724,6 +2724,171 @@ pub fn promptExchange(comptime P: type, comptime pack: anytype) !void {
     }
 }
 
+/// `x` as numbers, behind what `to` holds.
+fn addPart(a: std.mem.Allocator, to: *std.ArrayList([]const f32), sc: *dsv41.Scope, x: A) !void {
+    var own = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(own);
+    try mlx.check(mlx.mlx_contiguous(&own, try sc.astype(x, .float32), false, sc.s));
+    try mlx.check(mlx.mlx_array_eval(own));
+    try to.append(a, try a.dupe(f32, (mlx.mlx_array_data_float32(own) orelse return error.NoData)[0..mlx.mlx_array_size(own)]));
+}
+
+/// What a later step can read of `st`, a slice a part.
+fn addState(a: std.mem.Allocator, to: *std.ArrayList([]const f32), mdl: *const dsv41.Dsv41Model, st: *const dsv41.State) !void {
+    var sc = dsv41.Scope.init(testing.allocator, mdl.s);
+    defer sc.deinit();
+    const lo = st.n - @min(st.n, mdl.cfg.sliding_window);
+    for (st.layers) |*ls| {
+        try addPart(a, to, &sc, try ls.win.read(&sc, lo, st.n));
+        for ([_]?dsv41.Rows{ ls.comp, ls.idx_k }) |x| if (x) |r| if (r.used > 0) try addPart(a, to, &sc, try sc.slice(r.array(), 0, 0, r.used));
+        for ([_]A{ ls.pend_kv, ls.pend_gate }) |x| if (x.ctx != null) try addPart(a, to, &sc, x);
+    }
+    for (st.ds) |r| try addPart(a, to, &sc, try r.read(&sc, lo, st.n));
+}
+
+/// How far `b` lies from `a`, as a share of `a`.
+fn share(a: []const f32, b: []const f32) !f64 {
+    try testing.expectEqual(a.len, b.len);
+    var size: f64 = 0;
+    var diff: f64 = 0;
+    for (a, b) |x, y| {
+        size += @as(f64, x) * x;
+        diff += @as(f64, x - y) * (x - y);
+    }
+    try testing.expect(std.math.isFinite(diff));
+    return @sqrt(diff / @max(size, 1e-30));
+}
+
+/// A prompt pass, or two, and what it leaves: the logits, then the state's parts.
+fn SharedPass(comptime P: type) type {
+    return struct {
+        const Self = @This();
+        ids: []const u32,
+        /// The rows of a first pass; 0: one pass.
+        first: usize,
+        arena: std.heap.ArenaAllocator,
+        parts: [2]std.ArrayList([]const f32) = @splat(.empty),
+
+        fn init(ids: []const u32, first: usize) Self {
+            return .{ .ids = ids, .first = first, .arena = .init(testing.allocator) };
+        }
+
+        fn run(p: *Self, rank: usize, m: *P.Model) !void {
+            P.dist.* = Group.ops(@intCast(rank));
+            const st = try P.start(m, 1);
+            defer P.table.release_slot.?(m, 1);
+            if (p.first > 0) try dsv41.extendPrompt(m.mdl, std.heap.c_allocator, st, p.ids[0..p.first], p.ids.len - p.first, .{});
+            const y = try dsv41.extendLast(m.mdl, std.heap.c_allocator, st, p.ids[p.first..], .{});
+            defer _ = mlx.mlx_array_free(y);
+            var sc = dsv41.Scope.init(testing.allocator, m.s);
+            defer sc.deinit();
+            const a = p.arena.allocator();
+            p.parts[rank].clearRetainingCapacity();
+            try addPart(a, &p.parts[rank], &sc, y);
+            try addState(a, &p.parts[rank], m.mdl, st);
+        }
+
+        /// The logits' distance from `base`'s, the middle and the furthest part's.
+        fn off(p: *const Self, base: *const Self) ![3]f64 {
+            var d: [512]f64 = undefined;
+            const want = base.parts[0].items;
+            try testing.expectEqual(want.len, p.parts[0].items.len);
+            for (d[0..want.len], want, p.parts[0].items) |*x, a, b| x.* = try share(a, b);
+            const logits = d[0];
+            std.mem.sort(f64, d[0..want.len], {}, std.sort.asc(f64));
+            return .{ logits, d[want.len / 2], d[want.len - 1] };
+        }
+    };
+}
+
+/// A short pass whose rows the two Macs share, against the same pass whole on both: the logits and all that a later step reads.
+/// The owner's products run in other kernels, so the parts are compared by their distance. A random model has near ties, and one that falls the
+/// other way moves the logits of its text by up to a half and the middle part by a few hundredths, also between two forms of today.
+/// So several random texts are read. A form's nearest text must lie within what the same rows in two passes do, and at least one step of bf16: a
+/// fault shows in every text, a tie in some. And no text's middle part may lie further than a tie moves it. Planted: the two Macs' query
+/// heads, and their rows of the shared expert, in each other's place, which must show in every text.
+pub fn sharedRows(comptime P: type, comptime pack: anytype) !void {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const table = @import("deepseek_v41/prompt/forms.zig");
+    defer table.force(null);
+    defer table.swapped = .none;
+    var pair: Pair(P) = undefined;
+    try pair.open(pack, false);
+    defer pair.close();
+    for (pair.ranks) |m| m.mdl.span = dsv41.SPAN;
+    const Program = SharedPass(P);
+    const Form = struct { name: []const u8, form: table.Form = .{}, swapped: @TypeOf(table.swapped) = .none };
+    const shared: table.Form = .{ .share = true, .scatter = true, .ced = true };
+    const forms = [_]Form{
+        .{ .name = "two passes" },
+        .{ .name = "shared", .form = shared },
+        .{ .name = "PLANTED heads", .form = shared, .swapped = .heads },
+        .{ .name = "PLANTED shared expert", .form = shared, .swapped = .act },
+    };
+    const texts = 5;
+    // The furthest a tie may move the middle part. Seen: 0.035 on the text of twins. The planted faults: 0.73 and 1.32.
+    const tie = 0.1;
+    var bad = false;
+    for ([_]usize{ 460, 1024, 1100, 1996, 2996 }) |n| {
+        var d: [forms.len][texts][2]f64 = undefined;
+        for (0..texts) |t| {
+            var ids: [2996]u32 = undefined;
+            var rnd = std.Random.DefaultPrng.init(t);
+            for (&ids) |*id| id.* = rnd.random().uintLessThan(u32, 251);
+            Group.leave();
+            table.force(.{});
+            var base: Program = .init(ids[0..n], 0);
+            defer base.arena.deinit();
+            try pair.settle(&base);
+            const whole = Group.calls[0].items.len;
+            for (forms, 0..) |f, i| {
+                // Of 1,024 rows both Macs have as many, so each one's rows fit in the other's place.
+                if (f.swapped != .none and n != 1024) continue;
+                Group.leave();
+                table.force(f.form);
+                table.swapped = f.swapped;
+                defer table.swapped = .none;
+                // The second pass replays a window of its own rows.
+                var p: Program = .init(ids[0..n], if (i == 0) @max(dsv41.SPAN, n / 2 / dsv41.SPAN * dsv41.SPAN) else 0);
+                defer p.arena.deinit();
+                try pair.settle(&p);
+                try sameCalls();
+                for (p.parts[0].items, p.parts[1].items) |a, b| try testing.expectEqualSlices(f32, a, b);
+                d[i][t] = (try p.off(&base))[0..2].*;
+                // The Macs trade more in a shared pass.
+                if (i > 0) try testing.expect(Group.calls[0].items.len > whole);
+            }
+        }
+        var limit: [2]f64 = undefined;
+        for (forms, 0..) |f, i| {
+            if (f.swapped != .none and n != 1024) continue;
+            var least: [2]f64 = @splat(std.math.inf(f64));
+            var most: [2]f64 = @splat(0);
+            std.debug.print("SHARED {d} rows, {s}, from the whole pass, logits / middle part a text:", .{ n, f.name });
+            for (d[i]) |x| {
+                std.debug.print(" {e:.1}/{e:.1}", .{ x[0], x[1] });
+                for (&least, &most, x) |*lo, *hi, v| {
+                    lo.* = @min(lo.*, v);
+                    hi.* = @max(hi.*, v);
+                }
+            }
+            std.debug.print("\n", .{});
+            if (i == 0) for (&limit, least) |*l, x| {
+                l.* = 4 * @max(x, 1.0 / 256.0);
+            };
+            const right = if (f.swapped == .none)
+                least[0] <= limit[0] and least[1] <= limit[1] and most[1] <= tie
+            else
+                least[0] > limit[0] and least[1] > @max(limit[1], tie);
+            if (!right) {
+                std.debug.print("  {s}: the limits are {e:.2} and {e:.2} for the nearest text, {d} for a middle part\n", .{ if (f.swapped != .none) "the planted fault does not show" else "too far off", limit[0], limit[1], tie });
+                bad = true;
+            }
+        }
+    }
+    try testing.expect(!bad);
+}
+
 /// Fill missing packets for the first passes only. Check both ranks again
 /// without provisional residuals, including every collective's order and shape.
 fn replayDrawn(pair: anytype, program: anytype) !void {
