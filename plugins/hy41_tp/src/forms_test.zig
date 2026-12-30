@@ -8,6 +8,8 @@ const reference = @import("reference_test.zig");
 const forms = @import("forms.zig");
 const plugin = @import("../plugin.zig");
 const fast = @import("fast/fast.zig");
+const launch = @import("fast/launch.zig");
+const Matrix = @import("weights.zig").Matrix;
 
 const mlx = kit.mlx;
 const ops = kit.mlx_ops;
@@ -226,22 +228,13 @@ test "hy41_tp forms: a few rows hand over the first layer and every fourth where
     }
 }
 
-/// The distance of `x` from `y` over `y`'s size.
-fn apart(g: *ops.Graph, x: A, y: A) !f32 {
-    const d = try g.call(mlx.mlx_sum, .{ try g.square(try g.sub(x, y)), false });
-    const ratio = try g.sqrt(try g.div(d, try g.call(mlx.mlx_sum, .{ try g.square(y), false })));
-    try ops.eval(ratio);
-    var v: f32 = undefined;
-    try mlx.check(mlx.mlx_array_item_float32(&v, ratio));
-    return v;
+/// The products of a round of `rows` rows that kept blocks serve: four a layer, two in the first one, which is dense.
+fn keptProducts(s: mlx.mlx_stream, rows: usize, layers: usize) usize {
+    return if (launch.ready(s) and fast.small_wide.takes(rows)) 4 * layers - 2 else 0;
 }
 
-/// Compare against serial attention, `small`: the packed products of the same small matrices, `keys`: attention's queries by the codes of `kv_b`.
-fn expectCrowdWith(b: *Bench, behind: c_int, kind: enum { serial, small, keys }) !void {
-    const kept = fast.small_wide;
-    defer kept.refuse = false;
-    const by = fast.keys;
-    defer by.on = false;
+/// Compare against serial attention.
+fn expectCrowd(b: *Bench, behind: c_int) !void {
     const layers = @as(*plugin.Model, @ptrCast(@alignCast(b.t.model))).base.weights.layers.len;
     defer fast.attn.refuse_batch = false;
     var caches: [2][20]driver.Cache = undefined;
@@ -265,23 +258,13 @@ fn expectCrowdWith(b: *Bench, behind: c_int, kind: enum { serial, small, keys })
         defer g.deinit();
         var said: [2]A = undefined;
         for (&said, &caches, [_]bool{ false, true }) |*x, *cs, second| {
-            fast.attn.refuse_batch = !second and kind == .serial;
-            kept.refuse = !second and kind == .small;
-            by.on = second and kind == .keys;
-            const made = kept.ran;
-            const keyed = by.ran;
+            fast.attn.refuse_batch = !second;
+            const made = fast.small_wide.ran;
             x.* = try b.together(&g, cs, &who, round[0], round[1]);
-            // The rows are 20, 77 and 100. The first layer is dense: it has q_a and kv_a alone.
-            try testing.expectEqual(if (!kept.refuse and kind == .small and round[0] > 1) 4 * layers - 2 else 0, kept.ran - made);
-            // Twenty users are two calls of the attention.
-            try testing.expectEqual(if (by.on) 2 * layers else 0, by.ran - keyed);
+            // The rows are 20, 77 and 100.
+            const rows: usize = @intCast(ops.shape(x.*)[0]);
+            try testing.expectEqual(keptProducts(b.g.s, rows, layers), fast.small_wide.ran - made);
             try ops.eval(x.*);
-        }
-        if (kind == .small or kind == .keys) {
-            const far = try apart(&g, said[1], said[0]);
-            errdefer std.debug.print("\nerror: the logits are {e} apart\n", .{far});
-            try testing.expect(far < 0.05);
-            continue;
         }
         errdefer std.debug.print("\nerror: FORMS: rounds of {d} rows\n", .{round[0]});
         if (!try sameWords(&g, said[0], said[1])) return error.OtherLogits;
@@ -292,25 +275,153 @@ test "hy41_tp forms: a round of 20 users, whose attention is two calls, has the 
     var b: Bench = undefined;
     try b.open(.{ .bits = 4, .released = true }, null, null);
     defer b.close();
-    try expectCrowdWith(&b, 9, .serial);
+    try expectCrowd(&b, 9);
 }
 
-test "hy41_tp gpu small_wide: rounds of 77 and 100 rows read each layer's own kept blocks, one of 20 rows none, and the logits stay near" {
-    try @import("fast/testkit.zig").needNax();
-    var b: Bench = undefined;
-    try b.openOn(@import("fast/testkit.zig").stream(), .{ .bits = 4, .released = true, .wide = true, .many = true }, null, null);
-    defer b.close();
-    try expectCrowdWith(&b, 9, .small);
+/// Rounds of 20 users, 20, 77 and 100 rows, by two arms of one load, each time from the same caches, and beside the same numbers in F32. Two roundings
+/// lie as far apart as either lies from F32: some hundredths of the logits, for now and then another of the 512 experts is picked. So the arms are not
+/// held to each other: what counts is which one is further from F32.
+const Beside = struct {
+    const crowd = 20;
+    const counts = blk: {
+        var c: [crowd]u32 = undefined;
+        for (&c, 0..) |*n, i| n.* = 1 + i % 7;
+        break :blk c;
+    };
+    /// What the second arm has and the first has not: the kept blocks of the small matrices, the kept key rows, or nothing.
+    const What = enum { small, keys, nothing };
+
+    /// The release's types, and F32.
+    b: [2]Bench,
+    caches: [3][crowd]driver.Cache,
+
+    fn open(x: *Beside, s: mlx.mlx_stream, format: fixture.Format, keys: bool) !void {
+        var f = format;
+        f.rounded = true;
+        try x.b[1].openOn(s, f, null, null);
+        errdefer x.b[1].close();
+        f.released = true;
+        fast.keys.asked = keys;
+        defer fast.keys.asked = false;
+        try x.b[0].openOn(s, f, null, null);
+    }
+
+    fn close(x: *Beside) void {
+        for (&x.b) |*b| b.close();
+    }
+
+    fn model(x: *Beside) *plugin.Model {
+        return @ptrCast(@alignCast(x.b[0].t.model));
+    }
+
+    /// The planted fault: the first two indexed layers have each other's numbers.
+    fn exchange(x: *Beside, what: What) void {
+        const layers = @constCast(x.model().base.weights.layers);
+        const a = &layers[0].attention;
+        const c = for (layers[1..]) |*l| {
+            if (l.attention.index != null) break &l.attention;
+        } else unreachable;
+        switch (what) {
+            .small => std.mem.swap(?A, &a.q_a.wide, &c.q_a.wide),
+            .keys => std.mem.swap(?A, &a.keys, &c.keys),
+            .nothing => std.mem.swap(Matrix, &a.q_a, &c.q_a),
+        }
+    }
+
+    /// The distance of `x` from `y` over `y`'s size.
+    fn far(x: []const f32, y: []const f32) f64 {
+        var d: f64 = 0;
+        var s: f64 = 0;
+        for (x, y) |a, b| {
+            d += (@as(f64, a) - b) * (@as(f64, a) - b);
+            s += @as(f64, b) * b;
+        }
+        return @sqrt(d / s);
+    }
+
+    /// How much further from F32 the second arm's logits are than the first's: the mean logarithm over the 197 rows. `fault`: with `exchange`.
+    fn further(x: *Beside, what: What, fault: bool) !f64 {
+        const s = x.b[0].g.s;
+        const layers = x.model().base.weights.layers.len;
+        defer fast.small_wide.refuse = false;
+        defer fast.keys.on = false;
+        for (&x.caches) |*cs| for (cs) |*c| {
+            c.* = try reference.newCache();
+        };
+        defer for (&x.caches) |*cs| for (cs) |*c| c.deinit();
+        for (&x.caches, 0..) |*cs, arm| for (cs, 0..) |*c, i| {
+            var g = x.b[arm / 2].g.scope();
+            defer g.deinit();
+            try ops.eval(try x.b[arm / 2].prompt(&g, c, @intCast(9 + i % 5)));
+        };
+        var who: [crowd]usize = undefined;
+        for (&who, 0..) |*u, i| u.* = i;
+        var sum: f64 = 0;
+        var count: f64 = 0;
+        for ([_]struct { u32, []const u32 }{ .{ 1, &.{} }, .{ 7, &counts }, .{ 5, &.{} } }) |round| {
+            var g = x.b[0].g.scope();
+            defer g.deinit();
+            for (x.caches[1..], [_]?ops.Dtype{ null, .float32 }) |*cs, dt| for (cs, &x.caches[0]) |*to, *from| try reference.copyRows(&g, to, from, layers, dt);
+            var said: [3][]const f32 = undefined;
+            var words: usize = undefined;
+            for (&said, &x.caches, 0..) |*o, *cs, arm| {
+                if (fault and arm == 1) x.exchange(what);
+                defer if (fault and arm == 1) x.exchange(what);
+                fast.small_wide.refuse = what == .small and arm == 0;
+                fast.keys.on = what == .keys and arm == 1;
+                const made = fast.small_wide.ran;
+                const keyed = fast.keys.ran;
+                const y = try g.contiguous(try g.astype(try x.b[arm / 2].together(&g, cs, &who, round[0], round[1]), .float32));
+                try ops.eval(y);
+                words = @intCast(ops.shape(y)[1]);
+                o.* = mlx.mlx_array_data_float32(y).?[0..mlx.mlx_array_size(y)];
+                // Every kernel declines F32.
+                try testing.expectEqual(if (arm == 2 or fast.small_wide.refuse) 0 else keptProducts(s, o.len / words, layers), fast.small_wide.ran - made);
+                // Twenty users are two calls of the attention.
+                try testing.expectEqual(if (fast.keys.on) 2 * layers else 0, fast.keys.ran - keyed);
+            }
+            const rows = said[2].len / words;
+            var here: f64 = 0;
+            for (0..rows) |r| {
+                const row = said[2][r * words ..][0..words];
+                here += @log(far(said[1][r * words ..][0..words], row) / far(said[0][r * words ..][0..words], row));
+            }
+            std.debug.print("[beside] {t}{s}, {d} rows: from F32 {e:.3} without, {e:.3} with, apart {e:.3}; a row's ratio {d:.3}\n", .{
+                what, if (fault) " exchanged" else "", rows, far(said[0], said[2]), far(said[1], said[2]), far(said[1], said[0]), @exp(here / @as(f64, @floatFromInt(rows))),
+            });
+            sum += here;
+            count += @floatFromInt(rows);
+        }
+        return sum / count;
+    }
+
+    fn check(what: What) !void {
+        try @import("fast/testkit.zig").needNax();
+        var x: Beside = undefined;
+        try x.open(@import("fast/testkit.zig").stream(), .{ .bits = 4, .wide = true, .many = true, .own = true }, what == .keys);
+        defer x.close();
+        const got = try x.further(what, false);
+        const wrong = try x.further(what, true);
+        errdefer std.debug.print("\nerror: BESIDE: {t}: {d:.3} times as far from F32, with two layers' numbers exchanged {d:.3}\n", .{ what, @exp(got), @exp(wrong) });
+        try testing.expect(got <= @log(1.15));
+        try testing.expect(wrong > @log(2.0));
+    }
+};
+
+test "hy41_tp forms: two equal arms of a round are equally far from F32, and one that reads another layer's matrix is further" {
+    var x: Beside = undefined;
+    try x.open(mlx.mlx_default_cpu_stream_new(), .{ .bits = 4 }, false);
+    defer x.close();
+    try testing.expectEqual(0, try x.further(.nothing, false));
+    try testing.expect(try x.further(.nothing, true) > @log(2.0));
 }
 
-test "hy41_tp gpu key rows: rounds of 20, 77 and 100 rows read each layer's own kept rows, and the logits stay near" {
-    try @import("fast/testkit.zig").needNax();
-    fast.keys.asked = true;
-    defer fast.keys.asked = false;
-    var b: Bench = undefined;
-    try b.openOn(@import("fast/testkit.zig").stream(), .{ .bits = 4, .released = true, .wide = true, .many = true }, null, null);
-    defer b.close();
-    try expectCrowdWith(&b, 9, .keys);
+test "hy41_tp gpu small_wide: rounds of 77 and 100 rows read each layer's own kept blocks, one of 20 rows none, and are no further from F32" {
+    try Beside.check(.small);
+}
+
+test "hy41_tp gpu key rows: rounds of 20, 77 and 100 rows read each layer's own kept rows, and are no further from F32" {
+    try Beside.check(.keys);
 }
 
 test "hy41_tp gpu forms: a round of 20 users on the GPU too, with the release's widths, below and past 2,048 tokens" {
@@ -318,7 +429,7 @@ test "hy41_tp gpu forms: a round of 20 users on the GPU too, with the release's 
     var b: Bench = undefined;
     try b.openOn(@import("fast/testkit.zig").stream(), .{ .bits = 4, .released = true, .wide = true }, null, null);
     defer b.close();
-    for ([_]c_int{ 9, 2100 }) |behind| try expectCrowdWith(&b, behind, .serial);
+    for ([_]c_int{ 9, 2100 }) |behind| try expectCrowd(&b, behind);
 }
 
 test "hy41_tp gpu forms: on the GPU too, with the release's widths: a router of another number of experts is left to the launches apart" {
