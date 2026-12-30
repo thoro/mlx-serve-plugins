@@ -9,6 +9,7 @@ const std = @import("std");
 const kit = @import("mlx_serve");
 const forms = @import("forms.zig");
 const experts = @import("fast/fast.zig").experts;
+const halves = &@import("trunk.zig").halves;
 const log = kit.log;
 const clock = kit.util.io_util;
 const io = std.Io.Threaded.global_single_threaded;
@@ -18,13 +19,16 @@ pub const magic = [2]u32{ 90817, 7321 };
 /// Ids in front of the masks.
 const head = 6;
 pub const most_masks = 512;
-pub const Lever = enum(u4) { host_places = 0, read_once = 1, prompt_blocks = 2 };
-const every: u32 = 0b111 | 1 << 15;
+/// `short_halves`: prompt passes of 896 rows and more run in halves, not only those of 1,536. Only useful with `read_once`.
+pub const Lever = enum(u4) { host_places = 0, read_once = 1, prompt_blocks = 2, index_share = 3, short_halves = 4 };
+const every: u32 = 0b11111 | 1 << 15;
+const halved_from = 896;
 
 const State = struct {
     listens: bool = false,
     says: bool = false,
     read_once: ?*bool = null,
+    index_share: ?*bool = null,
     masks: [most_masks]u16 = undefined,
     /// 0: no control prompt yet.
     len: usize = 0,
@@ -51,16 +55,19 @@ fn says() bool {
 }
 
 /// Behind the ranks' first exchange. `once`: the pack's `read_once`, which both ranks must have allowed.
-pub fn load(once: *bool) void {
+pub fn load(once: *bool, share: *bool) void {
     const both = if (std.c.getenv("MLXTP_TRIAL")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
-    st = .{ .listens = both, .says = says(), .read_once = if (once.*) once else null };
-    if (both) log.info("[trial] host_places=0 read_once=1{s} prompt_blocks=2 dummy=15\n", .{if (once.*) "" else " (not allowed)"});
+    st = .{ .listens = both, .says = says(), .read_once = if (once.*) once else null, .index_share = if (share.*) share else null };
+    const no = " (not allowed)";
+    if (both) log.info("[trial] host_places=0 read_once=1{s} prompt_blocks=2 index_share=3{s} short_halves=4 dummy=15\n", .{ if (once.*) "" else no, if (share.*) "" else no });
 }
 
 fn apply() void {
     const bit = forms.mask(&.{.host_places});
     forms.set(if (st.now & 1 != 0) forms.own() | bit else forms.own() & ~bit);
     if (st.read_once) |x| x.* = st.now & 2 != 0;
+    if (st.index_share) |x| x.* = st.now & 8 != 0;
+    halves.from = if (st.now & 16 != 0) halved_from else 1536;
     experts.prompt_blocks = st.now & 4 != 0;
 }
 

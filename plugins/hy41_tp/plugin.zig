@@ -290,7 +290,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
 fn agree(m: *Model) !void {
     m.asked = true;
     errdefer m.asked = false;
-    defer trial.load(&m.base.weights.read_once);
+    defer trial.load(&m.base.weights.read_once, &m.base.weights.index_share);
     if (!m.base.tp.active()) return;
     var g: kit.mlx_ops.Graph = .init(gpa, m.base.s);
     defer g.deinit();
