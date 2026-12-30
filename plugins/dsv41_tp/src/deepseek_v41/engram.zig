@@ -408,7 +408,8 @@ pub const Table = struct {
             const n = @min(back_block, len - at);
             const pages = (n + page - 1) / page;
             var in: [back_block / std.heap.page_size_min]u8 = undefined;
-            if (std.c.mincore(@alignCast(base + at), n, &in) != 0) return null;
+            const block: [*]align(std.heap.page_size_min) u8 = @alignCast(base + at);
+            if (std.c.mincore(block, n, &in) != 0) return null;
             var p: usize = 0;
             while (p < pages) {
                 if (in[p] & 1 != 0) {
