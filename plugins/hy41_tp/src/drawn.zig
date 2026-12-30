@@ -231,6 +231,13 @@ pub const Chain = struct {
     q: [depth_limit]A = undefined,
     words: A = .{},
     reserved: ?A = null,
+    /// Of a batch that some have left: the row each of `fs` has, and how many rows it was drawn with. Empty: a row for each of `fs`.
+    rows: []const usize = &.{},
+    batch: usize = 0,
+
+    fn width(c: *const Chain) usize {
+        return if (c.rows.len > 0) c.batch else c.fs.len;
+    }
 
     pub fn save(c: *const Chain, g: *Graph) Saved {
         var s: Saved = .{ .words = g.escape(c.words), .depth = c.depth, .fused = c.fused };
@@ -258,6 +265,14 @@ pub const Chain = struct {
         const rows = try g.a.alloc(Coins, seeds.len);
         defer g.a.free(rows);
         for (rows, seeds, c.fs) |*row, seed, f| row.* = nextCoins(seed, f.positions.slice()[0]);
+        c.reserved = try g.fromSlice(f32, @ptrCast(rows), &.{ ci(rows.len), 2 * depth_limit });
+    }
+
+    /// The same at the end of the round before, whose requests `fs` are: their next blocks stand at `at`.
+    pub fn follow(c: *Chain, g: *Graph, at: []const u32) !void {
+        const rows = try g.a.alloc(Coins, at.len);
+        defer g.a.free(rows);
+        for (rows, at, c.fs) |*row, place, f| row.* = nextCoins(f.draft_seed, place);
         c.reserved = try g.fromSlice(f32, @ptrCast(rows), &.{ ci(rows.len), 2 * depth_limit });
     }
 
@@ -357,8 +372,9 @@ pub const Chain = struct {
         if (c.depth == 0) return;
         try ops.eval(c.words);
         const ids = mlx.mlx_array_data_int32(c.words) orelse return error.NoData;
-        for (lanes, c.fs, 0..) |l, f, row| {
+        for (lanes, c.fs, 0..) |l, f, i| {
             if (f.draft_temperature == 0) continue;
+            const row = if (c.rows.len > 0) c.rows[i] else i;
             l.draw_row = row;
             for (l.ids[1..][0..l.n], 0..) |*id, k| {
                 const x = ids[row * c.depth + k];
@@ -422,7 +438,7 @@ pub fn verify(g: *Graph, tp: weights.Tp, c: *const Chain, fs: []const abi.Forwar
         for (0..l.n + 1) |k| {
             const proposed = l.draw_row != null and k < l.n;
             ids[at] = if (proposed) @intCast(l.ids[k + 1]) else -1;
-            map[at] = if (proposed) ci(k * c.fs.len + l.draw_row.?) else ci(c.depth * c.fs.len);
+            map[at] = if (proposed) ci(k * c.width() + l.draw_row.?) else ci(c.depth * c.width());
             params[at * 4 ..][0..4].* = .{ f.draft_temperature, unit(f, k, .keep), unit(f, k, .residual), unit(f, k, .side) };
             at += 1;
         }
