@@ -268,6 +268,35 @@ test "hy41_tp gpu streams: a prompt's streams written over the old ones have the
     }
 }
 
+test "hy41_tp gpu streams: a prompt's rows in pieces have the words they have in one launch" {
+    try tk.needNax();
+    defer hc.in_place = false;
+    defer hc.prompt_pairs = false;
+    const most = 905;
+    var c = try Case.init(most, 8);
+    defer c.host.deinit();
+    var g = l.Graph.init(t.allocator, tk.stream());
+    defer g.deinit();
+    const x = try c.streams(&g);
+    const site = try c.site(&g);
+    for ([_]bool{ false, true }) |on| for ([_]usize{ 385, 500, most }) |n| {
+        hc.in_place = on;
+        hc.prompt_pairs = on;
+        errdefer std.debug.print("{d} rows\n", .{n});
+        var few = g.scope();
+        defer few.deinit();
+        const whole = (try chain(&few, try rowsOf(&few, x, 0, n), &site))[1];
+        const cut = n / 128 * 64;
+        for ([_][2]usize{ .{ 0, cut }, .{ cut, n } }) |of| {
+            var rows = try rowsOf(&few, x, of[0], of[1]);
+            rows.pass = @intCast(n);
+            const got = (try chain(&few, rows, &site))[1];
+            const want: Made = .{ .x = whole.x[of[0] * width .. of[1] * width], .gates = whole.gates[of[0] * 8 .. of[1] * 8], .h = whole.h[of[0] * all .. of[1] * all] };
+            try t.expect(got.same(&want));
+        }
+    };
+}
+
 test "hy41_tp streams: written in place, the gates stand for the launch, as the streams are an older launch's array" {
     defer hc.in_place = false;
     var g = l.Graph.init(t.allocator, tk.stream());
@@ -304,7 +333,7 @@ fn chain(g: *l.Graph, x: hc.Streams, site: *const hc.Site) ![2]Made {
     var third: hc.Entered = undefined;
     for (0..4) |i| {
         const e = (try hc.enter(g, now, site, eps)) orelse return error.Declined;
-        now = .{ .h = e.h, .gates = e.gates, .y = e.x, .norm = x.norm, .own = e.own };
+        now = .{ .h = e.h, .gates = e.gates, .y = e.x, .norm = x.norm, .own = e.own, .pass = x.pass };
         if (i == 2) third = e;
     }
     const last: hc.Entered = .{ .x = now.y, .gates = now.gates, .h = now.h };

@@ -5,6 +5,7 @@ const kit = @import("mlx_serve");
 const fast = @import("fast/fast.zig");
 const declined = @import("declined.zig");
 const forms = @import("forms.zig");
+const pieces = @import("pieces.zig");
 const order = @import("rows.zig");
 const Rows = order.Rows;
 const weights = @import("weights.zig");
@@ -110,14 +111,22 @@ pub const Experts = struct {
 pub var watch: ?*const fn (A) anyerror!void = null;
 
 pub fn experts(g: *Graph, cfg: *const Config, m: *const Experts, x: A, batch: *const Rows) !A {
+    return (try expertsIn(g, cfg, m, x, batch, &.{}))[0];
+}
+
+/// `experts` in `cut`'s pieces, its last product too where the fast path makes it. A rank that declines that path cuts the finished rows: the
+/// ranks' sums must stay the same ones.
+pub fn expertsIn(g: *Graph, cfg: *const Config, m: *const Experts, x: A, batch: *const Rows, cut: *const pieces.Cut) ![pieces.most]A {
     const apart = batch.users == batch.tokens.len;
     var made: ?fast.experts.Made = if (fast.experts.beside_router.takes(shape(x)[0])) .{ try m.latent.times(g, x), try m.shared.times(g, x) } else null;
     const to = try routeWith(g, cfg, m, x, batch.large, if (made) |*two| two else &.{});
     if (watch) |f| try f(to.ids);
     const w = m.codes(cfg.swiglu_limit);
-    if (try fast.experts.halfWith(g, &w, x, to, apart, made)) |y| return y;
+    if (cut.n > 1) {
+        if (try fast.experts.beforeClose(g, &w, x, to, apart, made)) |sum| return cut.times(g, &m.close, sum);
+    } else if (try fast.experts.halfWith(g, &w, x, to, apart, made)) |y| return cut.parts(g, y);
     declined.note(.experts, fast.experts.refusal(g.s, &w, x, to.ids, to.weights));
-    if (!m.blocks_only) return picked(g, cfg, m, x, to, made);
+    if (!m.blocks_only) return cut.parts(g, try picked(g, cfg, m, x, to, made));
 
     // MLX gathers accept only ordinary rows. Finish this layer here, before another inverse can be queued.
     var tmp = g.scope();
@@ -127,7 +136,7 @@ pub fn experts(g: *Graph, cfg: *const Config, m: *const Experts, x: A, batch: *c
     native.down = try rowsOf(&tmp, m.down);
     const y = try picked(&tmp, cfg, &native, x, to, made);
     try kit.mlx_ops.eval(y);
-    return g.keep(y);
+    return cut.parts(g, try g.keep(y));
 }
 
 fn rowsOf(g: *Graph, b: Matrix) !Matrix {

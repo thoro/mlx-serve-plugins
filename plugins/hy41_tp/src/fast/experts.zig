@@ -597,12 +597,17 @@ pub fn half(g: *Graph, w: *const Weights, h: Array, to: Route, apart: bool) !?Ar
 
 /// `half` with its first two products already made.
 pub fn halfWith(g: *Graph, w: *const Weights, h: Array, to: Route, apart: bool, made: ?Made) !?Array {
+    const sum = (try beforeClose(g, w, h, to, apart, made)) orelse return null;
+    if (try w.close.ringing(g, sum)) |y| return y;
+    return try w.close.times(g, sum, 8);
+}
+
+/// What the last product of `halfWith` reads: the experts' latent sum, the shared expert's inner numbers beside it.
+pub fn beforeClose(g: *Graph, w: *const Weights, h: Array, to: Route, apart: bool, made: ?Made) !?Array {
     if (refusal(g.s, w, h, to.ids, to.weights) != null) return null;
     // The latent rows, the shared expert's inner numbers, the picks.
     var in: [3]Array = if (made) |two| .{ two[0], two[1], to.ids } else .{ try w.latent.times(g, h, 8), try w.shared.times(g, h, 8), to.ids };
     if (products_first and kit.mlx_ops.shape(h)[0] > planned) try @import("../rows.zig").together(g, &in, &.{});
     const picks: Route = .{ .ids = in[2], .weights = to.weights, .twice = to.twice };
-    const sum = (try joined(g, w, try behindShared(g, in[0], in[1]), in[1], picks, apart)) orelse return null;
-    if (try w.close.ringing(g, sum)) |y| return y;
-    return try w.close.times(g, sum, 8);
+    return joined(g, w, try behindShared(g, in[0], in[1]), in[1], picks, apart);
 }
