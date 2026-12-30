@@ -187,16 +187,16 @@ test "hy41_tp gpu streams: the unrolled mix gives the same words" {
     try tk.needNax();
     const was = forms.own();
     defer forms.set(was);
-    var c = try Case.init(128, 8);
+    var c = try Case.init(256, 8);
     defer c.host.deinit();
     var g = l.Graph.init(t.allocator, tk.stream());
     defer g.deinit();
     const x = try c.streams(&g);
     const site = try c.site(&g);
-    for ([_]usize{ 17, 23, 28, 45, 64, 96, 97, 121, 128 }) |n| {
+    for ([_]usize{ 17, 23, 28, 45, 64, 96, 97, 121, 128, 129, 144, 187, 256 }) |n| {
         var few = g.scope();
         defer few.deinit();
-        const rows = try rowsOf(&few, x, 128 - n, 128);
+        const rows = try rowsOf(&few, x, 256 - n, 256);
         var words: [2][]const u16 = undefined;
         var sums: [2][2][]const f32 = undefined;
         for (0..2) |k| {

@@ -135,7 +135,7 @@ const five_part = waits.replaced(
     1,
 );
 var mix_kernel: l.Kernel = .{ .name = "hy41tp_hc_mix", .inputs = &(inputs ++ .{"fn"}), .outputs = &.{ "stream", "parts" }, .body = @embedFile("kernels/hc_mix.metal"), .header = "#include <metal_simdgroup_matrix>\n" };
-/// The same words. The squares' loop read one float at a time, now 32 a turn: half of the launch at up to 128 rows.
+/// The same words. The squares' loop read one float at a time, now 32 a turn: 17 to 20 us less a launch at every width.
 var mix_unrolled_kernel: l.Kernel = .{ .name = "hy41tp_hc_mix_unrolled", .inputs = &(inputs ++ .{"fn"}), .outputs = &.{ "stream", "parts" }, .body = mix_unrolled_text, .header = "#include <metal_simdgroup_matrix>\n" };
 const mix_unrolled_text = l.edited(@embedFile("kernels/hc_mix.metal"), "  if (r0 + sg < rows) for (int d = lane;", "  if (r0 + sg < rows)\n#pragma clang loop unroll_count(32)\n  for (int d = lane;");
 var close_kernel: l.Kernel = .{ .name = "hy41tp_hc_close", .inputs = &.{ "parts", "stream", "eps", "scale", "base", "x_norm" }, .outputs = &.{ "x", "gates" }, .body = @embedFile("kernels/hc_close.metal") };
@@ -168,8 +168,8 @@ pub fn enterBy(g: *Graph, x: Streams, site: *const Site, eps: Eps, by: Form) !En
         .eight => |slices| {
             const eights = @divTrunc(r + 7, 8);
             const ints = [_]l.Int{ .{ "D", d }, .{ "MIX", mix }, .{ "NT", slices } };
-            // Measured with Hy4.1's streams in 16 slices only.
-            const unrolled = forms.on(.mix_unroll) and slices == 16 and d == 3072 and mix == 2 * mult;
+            // Measured with Hy4.1's streams, in 16 slices and in 4.
+            const unrolled = forms.on(.mix_unroll) and (slices == 16 or slices == 4) and d == 3072 and mix == 2 * mult;
             const mixed = try l.launch(g, if (unrolled) &mix_unrolled_kernel else &mix_kernel, &.{ x.y, x.norm, x.gates, x.h, e, site.mixes }, .{ .grid = .{ slices * 256, l.filled(eights, slices, l.gpuCores()), 1 }, .group = 256 }, &ints, 2, .{
                 .{ sh, .float32 }, .{ &.{ eights * slices, 72 }, .float32 },
             });
