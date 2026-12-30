@@ -671,8 +671,8 @@ fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u
     sp.late = late;
     var b: Step = .{ .slots = slots, .states = states, .at = at[0..N], .sp = &sp, .targets = targets };
     defer b.deinit();
-    // A round inside a prompt's chunk hands its layers over in two parts, each with its own launches.
-    b.mix_wait = useMixWait(&m.batch, slots, N, chunk != null);
+    // A round inside a prompt's chunk hands its layers over in two parts, each with its own launches: the mix beside the sum only where asked.
+    b.mix_wait = useMixWait(&m.batch, slots, N, chunk != null and !ride_rounds.mixes());
     if (begun) |g| {
         dsv41.hold(&sp.xs[0], g.x);
         dsv41.hold(&sp.pres[0], g.pre);
@@ -774,6 +774,11 @@ pub fn mixesBeside(k: *const Kernels, n: usize) bool {
     return k.pair_mix and useWideHc(k, n);
 }
 
+/// Whether a round of `slots` requests and `n` rows on its own has the mix beside the sum: what `ride_rounds.mixes` can give a riding one.
+pub fn mixServes(m: *const Model, slots: usize, n: usize) bool {
+    return useMixWait(&m.batch, slots, n, false);
+}
+
 fn canPrepare(m: *const Model, next: usize) bool {
     if (next >= m.n_layers) return false;
     // Engram changes the stream before its norm.
@@ -789,6 +794,8 @@ pub fn sumAndMix(sc: *Scope, m: *const Model, local: A, x: A, hc: *const dsv41.H
     const pair = try sc.beside(local, x);
     const sum = try linkSum(sc, m, pair[0], now);
     out.* = try dsv41.hcMixSplitWide(sc, m, pair[1], hc, try dsv41.hcEps(sc, m));
+    // The sum's reader comes with a later launch, which must not take the mix along behind its wait.
+    if (now) try dsv41.asyncEvalAll(&.{ out.pre, out.post, out.comb });
     return sum;
 }
 
@@ -822,6 +829,8 @@ const Ride = struct {
     sc: ?Scope = null,
     ffn: [7]A = undefined,
     rider: *const ride_rounds.Rider = undefined,
+    /// Both parts of a layer take the same form: `layer`'s `prepare`.
+    prepare: bool = false,
 
     fn close(r: *Ride) void {
         if (r.sc) |*sc| sc.deinit();
@@ -847,7 +856,9 @@ const Ride = struct {
         if (r.behind.* < li and !r.few) try handOver(r.gpa, r.b, r.ev, r.behind, li);
         try r.b.sp.sendEngram(li);
         r.sc = Scope.init(r.gpa, r.m.s);
-        r.ffn = try toExperts(&r.sc.?, r.m, r.b, li, false, now);
+        r.prepare = r.b.mix_wait and canPrepare(r.m, li + 1);
+        if (r.prepare) ride_rounds.noteMix();
+        r.ffn = try toExperts(&r.sc.?, r.m, r.b, li, r.prepare, now);
     }
 
     fn back(ctx: *anyopaque, li: usize, part: A, now: bool) anyerror!void {
@@ -855,7 +866,7 @@ const Ride = struct {
         defer r.close();
         // Where the next layer goes ahead, the round's sum starts here and `ahead` hands over what reads it: the prompt's sum then waits for neither.
         const leads = r.rider.leads;
-        try behindExperts(&r.sc.?, r.m, r.b, li, r.ffn[0..4], part, false, leads);
+        try behindExperts(&r.sc.?, r.m, r.b, li, r.ffn[0..4], part, r.prepare, leads);
         if (now and !leads and dsv41.handsOver(r.m, r.few, li)) try handOver(r.gpa, r.b, r.ev, r.behind, li + 1);
     }
 };

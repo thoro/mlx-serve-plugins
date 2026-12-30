@@ -2553,6 +2553,9 @@ pub fn rideMerge(comptime P: type, comptime pack: anytype) !void {
     const Program = struct {
         seeds: *const Prefixes,
         ride: bool,
+        /// The riding round keeps the streams' mix beside the link's sum (`ride_rounds.mixes`).
+        mix: bool = false,
+        mixed: u32 = 0,
         rounds: [2][2][slots.len]abi.Round = @splat(@splat(@splat(.{}))),
         arena: std.heap.ArenaAllocator = .init(testing.allocator),
         capture: bool = false,
@@ -2603,6 +2606,8 @@ pub fn rideMerge(comptime P: type, comptime pack: anytype) !void {
             defer for (slots) |slot| m.drop(slot);
             defer m.ahead.clear();
             ride_rounds.set(p.ride);
+            ride_rounds.mix_setting = p.mix;
+            defer ride_rounds.mix_setting = false;
             for (slots, 0..) |slot, i| try testing.expect(h.restore_at(m, slot, p.seeds.snapshots[rank][i % 4], starts[i % 4]).isOk());
             try testing.expect(h.begin_prompt_at.?(m, prompt, .of(ids[0..21]), .{}, 0, 17).isOk());
             var host: Host = .{ .m = m, .rounds = &p.rounds[rank] };
@@ -2616,6 +2621,9 @@ pub fn rideMerge(comptime P: type, comptime pack: anytype) !void {
             try mlx.check(mlx.mlx_array_eval(out));
             try testing.expectEqual(@intFromBool(p.ride), host.calls);
             try testing.expect(m.mdl.chunk == null and m.mdl.rider == null);
+            // Without the form no layer of a riding round takes it.
+            if (!p.mix) try testing.expectEqual(0, ride_rounds.mixed);
+            p.mixed = ride_rounds.mixed;
             if (p.ride) {
                 try testing.expectEqualDeep(pending, price.*);
                 try testing.expectEqual([2]u32{ 1, 48 }, ride_rounds.ran);
@@ -2649,7 +2657,7 @@ pub fn rideMerge(comptime P: type, comptime pack: anytype) !void {
             try testing.expectEqual(@intFromBool(p.ride), ride_rounds.ran[0]);
         }
     };
-    var ps = [_]Program{ .{ .seeds = &seeds, .ride = false }, .{ .seeds = &seeds, .ride = true } };
+    var ps = [_]Program{ .{ .seeds = &seeds, .ride = false }, .{ .seeds = &seeds, .ride = true }, .{ .seeds = &seeds, .ride = true, .mix = true } };
     defer for (&ps) |*p| p.arena.deinit();
     for (&ps) |*p| {
         Group.leave();
@@ -2665,23 +2673,28 @@ pub fn rideMerge(comptime P: type, comptime pack: anytype) !void {
         try testing.expectEqualDeep(p.rounds[0], p.rounds[1]);
         for (p.parts[0], p.parts[1]) |left, right| for (left, right) |x, y| try testing.expectEqualSlices(f32, x.x, y.x);
     }
-    for (ps[0].rounds[0], ps[1].rounds[0], widths) |apart, hosted, n| {
+    for (ps[1..]) |*q| for (ps[0].rounds[0], q.rounds[0], widths) |apart, hosted, n| {
         var alike: usize = 0;
         for (apart[0..n], hosted[0..n]) |a, b| alike += @intFromBool(std.meta.eql(a, b));
-        std.debug.print("RIDE MERGE {d} of {d} rounds identical\n", .{ alike, n });
+        std.debug.print("RIDE MERGE {d} of {d} rounds identical, {d} layers of the riding round with the mix beside the sum\n", .{ alike, n, q.mixed });
         try testing.expect(if (how == .exact) alike == n else 4 * alike >= n);
-    }
+    };
+    // The third form runs where a round of this width has the mix on its own: the release's shape on a pair's chip. Elsewhere it is the second form
+    // again and shows only that the setting alone changes nothing.
+    const serves = batch.mixServes(pair.ranks[0].mdl, slots.len, 3 * slots.len);
+    if (!serves) std.debug.print("RIDE MERGE: no mix beside the sum on this shape, the third form is the second\n", .{});
+    try testing.expectEqual(serves, ps[2].mixed > 0);
     var truth = try Truth.open(pack, "fixtures/ride_rounds_engram.bin");
     defer truth.close();
     var most: f64 = 0;
-    for (ps[0].parts[0], ps[1].parts[0]) |apart, hosted| {
+    for (ps[0].parts[0], ps[1].parts[0], ps[2].parts[0]) |apart, hosted, mixed| {
         // Each quartet reuses the first prompt and the same four exact histories.
         truth.seen.shrinkRetainingCapacity(8);
-        try truth.measure(&.{ apart, hosted });
-        if (how == .exact) most = @max(most, try furthestRide(apart, hosted));
+        try truth.measure(&.{ apart, hosted, mixed });
+        if (how == .exact) most = @max(most, try furthestRide(apart, hosted), try furthestRide(apart, mixed));
     }
     if (comptime builtin.os.tag == .linux) try testing.expectEqual(0, answers.strangers);
-    if (how == .metal) return truth.verdict(&.{ "apart", "hosted" });
+    if (how == .metal) return truth.verdict(&.{ "apart", "hosted", "hosted, mix inside" });
     std.debug.print("RIDE MERGE at most {d:.7} apart, {d} writers excluded from reference\n", .{ most, truth.left_out });
     try testing.expectEqual(0, truth.left_out);
     try testing.expect(most < 0.005);
