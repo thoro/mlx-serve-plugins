@@ -1,5 +1,5 @@
 //! Readers of the primary expert banks when their only layout is 32 rows by tile_inputs.
-//! The kit owns the arithmetic. Match every address in its text, including both copies in fetch and fetch_tail.
+//! Keep the kit's arithmetic, including its vector reduction and the sorted tail loads.
 
 const std = @import("std");
 const kit = @import("mlx_serve");
@@ -83,16 +83,65 @@ pub fn rowKernel(comptime plain: l.Kernel) l.Kernel {
     return k;
 }
 
+// Four adjacent leaves share a lane from four rows up. Match the M5 reduction tree.
+fn downFold(slots: c_int) c_int {
+    return if (slots >= 4 * 16) 4 else 1;
+}
+
+fn fewGrid(gated: bool, k: c_int, n: c_int, slots: c_int) ?l.Grid {
+    if (tile_inputs != 64 or slots < 16 or slots > 128 or @rem(slots, 16) != 0) return null;
+    if (gated) {
+        if (k != 1536 or n != 768) return null;
+        const tall: c_int = if (slots == 16) 4 else if (slots == 32) 8 else 16;
+        return .{ .grid = .{ 32, n, slots }, .group = 32, .tall = tall };
+    }
+    if (k != 768 or n != 1536) return null;
+    const fold = downFold(slots);
+    return .{ .grid = .{ 32, @divExact(n, fold), slots }, .group = 32, .tall = @divExact(16, fold) };
+}
+
+var few_gate: l.Kernel = .{
+    .name = "hy41tp_few_gate",
+    .inputs = &.{ "x", "wg_q", "g_scales", "g_biases", "wu_q", "u_scales", "u_biases", "inds", "sigtab" },
+    .outputs = &.{"y"},
+    .header = mv.GQMV_AFFINE_HEADER,
+    .body = @embedFile("kernels/expert_few_gu.metal"),
+};
+var few_down: l.Kernel = .{
+    .name = "hy41tp_few_down",
+    .inputs = &.{ "x", "w_q", "scales", "biases", "inds" },
+    .outputs = &.{"y"},
+    .header = mv.GQMV_AFFINE_HEADER,
+    .body = @embedFile("kernels/expert_few_down.metal"),
+};
+
 pub fn gateUp(g: *Graph, x: Array, gate: [3]Array, up: [3]Array, twice: Array, n: c_int, limit: c_int) !Array {
     const r, const k = kit.mlx_ops.shape(x)[0..2].*;
     const top = kit.mlx_ops.shape(twice)[1];
     const table = try kit.blocks.mlp.fused_activations.swigluSigTable(g.s, .bfloat16, std.heap.c_allocator);
+    if (fewGrid(true, k, n, r * top)) |at| {
+        return (try l.launch(g, &few_gate, &.{ x, gate[0], gate[1], gate[2], up[0], up[1], up[2], twice, table }, at, &.{
+            .{ "INNER", k }, .{ "OUTER", n }, .{ "TOPK", top }, .{ "LIMIT", limit },
+        }, 1, .{.{ &.{ r, top, n }, .bfloat16 }}))[0];
+    }
     return (try l.launch(g, &gate_kernel, &.{ x, gate[0], gate[1], gate[2], up[0], up[1], up[2], twice, table, scalar(k), scalar(n), table, table }, .{ .grid = .{ 32, n, r * top }, .group = 32, .tall = height }, &.{
         .{ "TB", groups(k) }, .{ "GS", 64 }, .{ "BITS", 4 }, .{ "KP", @divExact(k, 8) }, .{ "TOPK", top }, .{ "ONE_ROW", 0 }, .{ "LIMIT", limit }, .{ "GSCALE", 0 }, .{ "USCALE", 0 },
     }, 1, .{.{ &.{ r, top, n }, .bfloat16 }}))[0];
 }
 
+// Shared by the one-row warm-up and the few-row path. Preserve the old generic launch on a failed warm-up.
+pub fn fewDown(g: *Graph, x: Array, w: l.Packed, ids: Array) !?Array {
+    const m = kit.mlx_ops.shape(ids)[0];
+    const n = kit.mlx_ops.shape(w.w)[1];
+    const k = kit.mlx_ops.shape(w.scales)[2] * 64;
+    const at = fewGrid(false, k, n, m) orelse return null;
+    return (try l.launch(g, &few_down, &.{ x, w.w, w.scales, w.biases, ids }, at, &.{
+        .{ "INNER", k }, .{ "OUTER", n }, .{ "FOLD", downFold(m) },
+    }, 1, .{.{ &.{ m, n }, .bfloat16 }}))[0];
+}
+
 pub fn down(g: *Graph, x: Array, w: l.Packed, ids: Array) !Array {
+    if (@import("experts.zig").down_row_ready) if (try fewDown(g, x, w, ids)) |parts| return parts;
     const m = kit.mlx_ops.shape(ids)[0];
     const n = kit.mlx_ops.shape(w.w)[1];
     const k = kit.mlx_ops.shape(w.scales)[2] * 64;
@@ -222,4 +271,29 @@ fn launch(g: *Graph, x: Array, w: l.Packed, ids: Array, row: ?Array, table: Arra
     }
     const params = try g.fromSlice(i32, &.{ width, k }, &.{2});
     return (try l.launch(g, if (key.tb == 1) &Readers(1).sorted_kernel else &Readers(tile_inputs / 64).sorted_kernel, &.{ x, w.w, w.scales, w.biases, t.tiles, t.count, params }, at, &ints, 1, out))[0];
+}
+
+test "hy41_tp few rows: whole rank tiles cover every slot and leave other input strides alone" {
+    const t = std.testing;
+    for ([_][2]c_int{ .{ 1536, 768 }, .{ 768, 1536 } }) |shape| {
+        const k, const n = shape;
+        const gated = k == 1536;
+        try t.expect(fewGrid(!gated, k, n, 16) == null);
+        for ([_]c_int{ 0, 15, 17, 144 }) |slots| try t.expect(fewGrid(gated, k, n, slots) == null);
+        for (1..9) |r| {
+            const slots = @as(c_int, @intCast(r)) * 16;
+            const at = fewGrid(gated, k, n, slots) orelse return error.RankShapeDeclined;
+            try t.expectEqual(32, at.group);
+            try t.expectEqual(32, at.grid[0]);
+            const fold: c_int = if (k == 768 and r >= 4) 4 else 1;
+            const tall: c_int = if (k == 768) (if (r >= 4) 4 else 16) else if (r == 1) 4 else if (r == 2) 8 else 16;
+            try t.expectEqual(tall, at.tall);
+            try t.expectEqual(n, at.grid[1] * fold);
+            try t.expectEqual(slots, at.grid[2]);
+            try t.expectEqual(0, @rem(at.grid[1], at.tall));
+            try t.expect(at.tall > 0 and at.tall <= 32);
+            try t.expect(fewGrid(gated, k - 64, n, slots) == null);
+            try t.expect(fewGrid(gated, k, n - 32, slots) == null);
+        }
+    }
 }

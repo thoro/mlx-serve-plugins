@@ -940,3 +940,32 @@ test "hy41_tp gpu experts: 2 to 8 rows are routed in one launch, each with the w
     defer g.deinit();
     for ([_][2]c_int{ .{ 512, 1 }, .{ 512, 9 }, .{ 256, 4 } }) |x| try t.expectEqual(null, try experts.routeRows(&g, try g.zeros(&.{ x[0], hidden }, .bfloat16), try g.zeros(&.{ x[1], hidden }, .bfloat16), try g.zeros(&.{x[0]}, .float32), 1));
 }
+
+test "hy41_tp gpu few rows: both blocked products give the kit's words before any slot sum" {
+    try tk.needNax();
+    const single = @import("expert_blocks.zig");
+    const moe = kit.blocks.moe;
+    var host = tk.Host.init(526);
+    defer host.deinit();
+    var g = l.Graph.init(t.allocator, tk.stream());
+    defer g.deinit();
+    const gate = try (try host.matrix(bank * n, k, 4, 0.12)).arrays(&g, &.{ bank, n });
+    const up = try (try host.matrix(bank * n, k, 4, 0.12)).arrays(&g, &.{ bank, n });
+    const down = try (try host.matrix(bank * k, n, 4, 0.02)).arrays(&g, &.{ bank, k });
+    const a = try experts.onlyBlocks(&g, gate);
+    const b = try experts.onlyBlocks(&g, up);
+    const c = try experts.onlyBlocks(&g, down);
+    for (1..9) |rows| {
+        var scope = g.scope();
+        defer scope.deinit();
+        const r: c_int = @intCast(rows);
+        const x = try tk.bf16Array(&scope, try host.normal(rows * k, 1), &.{ r, k });
+        const ids = try scope.fromSlice(u32, try picks(&host, rows, bank), &.{ r, topk });
+        const want = try scope.adopt((try moe.gather_qmv_rows.gatherQmvGateUpRowsScaled(scope.s, x, gate.w, gate.scales, gate.biases, up.w, up.scales, up.biases, ids, 4, 64, .affine, .{ .clamp = limit })) orelse return error.Declined);
+        const got = try single.gateUp(&scope, x, .{ a.w, a.scales, a.biases }, .{ b.w, b.scales, b.biases }, ids, n, limit);
+        try t.expectEqualSlices(u16, try tk.words(&scope, want), try tk.words(&scope, got));
+        const slots = try scope.reshape(ids, &.{r * topk});
+        const expected = try scope.adopt((try moe.gather_qmv.gatherQmv(scope.s, want, down.w, down.scales, down.biases, slots, 4, 64, .affine, true)) orelse return error.Declined);
+        try t.expectEqualSlices(u16, try tk.words(&scope, expected), try tk.words(&scope, try single.down(&scope, got, c, slots)));
+    }
+}
