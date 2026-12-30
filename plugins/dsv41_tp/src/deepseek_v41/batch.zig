@@ -128,7 +128,7 @@ pub const Kernels = struct {
         k.split_merge = try buildSplitMerge();
         k.draft_act = try @import("draft_act.zig").Activation.init(gpa, m);
         k.markov = try dspark.checkedMarkov(gpa, m);
-        if (k.markov != null and @import("drawn.zig").on()) k.draw_fused = try .init();
+        if (k.markov != null and @import("drawn.zig").on()) k.draw_fused = FusedDraw.probe(gpa, m);
         // `hcStage` restarts each lane at each copy. An aligned copy visits the wide mix's flattened columns in order.
         k.wide_hc = dsv41.hcFused() and
             m.hc_tg == 1024 and m.act == .bfloat16 and m.cfg.hidden_size == 5120 and m.cfg.dsv4_hc_mult == 4;

@@ -31,8 +31,11 @@ for (uint b = sg; b < 256; b += 8) {
     const uint col = b * 256 + lane * 8;
     float sum = 0.0f;
     if (col < V) {
-        for (uint i = 0; i < 8; ++i)
-            sum += metal::max(0.0f, p[col + i] * ps - q[col + i] * qs);
+        for (uint i = 0; i < 8; ++i) {
+            // Preserve a NaN in the exchanged sum. Zero keeps the ordinary pick.
+            const float d = p[col + i] * ps - q[col + i] * qs;
+            sum += d < 0.0f ? 0.0f : d;
+        }
     }
     sum = metal::simd_sum(sum);
     if (!lane) blocks[b] = sum;
@@ -40,8 +43,8 @@ for (uint b = sg; b < 256; b += 8) {
 threadgroup_barrier(metal::mem_flags::mem_threadgroup);
 const DrawPick block = draw_select(blocks[tid], choices[j + 4], true, sg, lane, totals, &picked);
 const uint col = block.index * 256 + tid;
-const float w = col < V ? metal::max(0.0f, p[col] * ps - q[col] * qs) : 0.0f;
-const DrawPick word = draw_select(w, block.rest, false, sg, lane, totals, &picked);
+const float d = col < V ? p[col] * ps - q[col] * qs : 0.0f;
+const DrawPick word = draw_select(d < 0.0f ? 0.0f : d, block.rest, false, sg, lane, totals, &picked);
 if (!tid) {
     sent[2 * r] = block.total;
     sent[2 * r + 1] = float(lo + block.index * 256 + word.index);

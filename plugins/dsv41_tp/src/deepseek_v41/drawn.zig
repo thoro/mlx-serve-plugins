@@ -427,7 +427,8 @@ pub const Verify = struct {
         const nonempty = try sc.op2(mlx.mlx_greater, total, try sc.f(0));
         const use = try sc.op2(mlx.mlx_logical_and, try sc.op2(mlx.mlx_equal, at, ix), try sc.reshape(nonempty, &.{1}));
         const rest = try sc.where(use, try sc.reshape(id, &.{1}), best);
-        return sc.where(try sc.op2(mlx.mlx_less, at, first), try sc.ints(@ptrCast(v.ids[0 .. b.n + 1]), &.{ci(b.n + 1)}), rest);
+        const words = try sc.where(try sc.op2(mlx.mlx_less, at, first), try sc.ints(@ptrCast(v.ids[0 .. b.n + 1]), &.{ci(b.n + 1)}), rest);
+        return sc.where(try sc.op2(mlx.mlx_greater_equal, try sc.reshape(total, &.{1}), try sc.f(0)), words, try sc.i(sampled.invalid));
     }
 
     /// Called behind the ordinary read of all target picks. Accepted

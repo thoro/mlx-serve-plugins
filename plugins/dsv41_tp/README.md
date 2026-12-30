@@ -621,6 +621,9 @@ A load starts without a price and keeps the widths of 0.6.16 until it has one: a
 `DSV41TP_DRAWN` defaults to `1`. Set it to `0` on both Macs to restore greedy proposals. A mismatch or any other value refuses the load.
 The stages sample drafts for a single request or a group at positive temperature without a filter. In a group the request must share
 the first request's suppress mask. Copies, greedy and filtered requests and other masks keep their previous rule. The server still settles split verifies.
+With `DSV41TP_GAP` on and a full window, one request using top-p, top-k or min-p can start its next greedy drafts before
+the host reads the result. If the host has to draw the next word, both Macs discard those drafts. A sampled request can also
+start greedy drafts behind a copy. A missing proposal uses the greedy picks for this round and prepares sampled drafts for the next.
 
 The greedy chain sets the widths. A second chain uses its own previous token and samples at the request's temperature.
 Each Mac keeps scores within ln(50) of its own best and removes stop ids. The two halves together define the proposal distribution `q`.
@@ -629,7 +632,9 @@ The first refusal draws a replacement from the positive part of `p - q`. If ever
 For one continuing request the GPUs exchange a replacement even when they end up using the bonus. The host handles groups
 and rounds that cannot start early, including cuts at a limit or a stop word. It asks for replacements only on a refusal.
 For one request, both paths use the same probabilities from the model. Groups keep their previous calculation.
-When both Macs support the fused kernels, they combine the operations for one to four requests drawing drafts. Larger draws use the previous graph.
+At load each Mac runs the fused chain and checks both acceptance and replacement without using the link. If either check fails
+on either Mac, both use the previous graph. Otherwise the fused kernels serve one to four requests drawing drafts, even in a
+larger group. More than four use the previous graph. **Groups with two to four drawing requests have yet to be measured on the pair.**
 The output still follows `p`. The fused kernels add weights in a different order, so rounding can change a seeded reply even in a small group.
 During verification of sampled proposals the whole group skips `DSV41TP_EXPERT_VOTE`, so later drafts cannot change earlier probabilities.
 
@@ -637,7 +642,7 @@ On two M5 Ultra Macs with 28 writers, temperature 1 and thinking on, the trial g
 (95% range +3.5% to +10.7%, 201 blocks of ten rounds in one load, 29 December). New code gained 8.7% and prose 3.4%
 (−0.2% to +7.7% for prose). With `MLX_SERVE_DIAG=round-gaps`, compare total tokens per total time and check
 `drawn_offered`, `drawn_kept`, `drawn_refused`, `drawn_missed` and `old_why` for fallback counts. `reused` counts slots that used drafts
-prepared earlier. `early=1` means the GPUs started the next sampled drafts before the host read this round.
+prepared earlier. `early=1` means the GPUs started the next drafts before the host read this round.
 
 `DSV41TP_PROMPT_END_KERNELS` is `1` unless set; `0` turns off what a prompt's pieces of 17 to 192 rows do: their experts run on the launches of many users'
 steps, which read each expert once for all its rows. These pieces are a longer prompt's last 128 rows in layers 20 to 39 and a short prompt in all layers.

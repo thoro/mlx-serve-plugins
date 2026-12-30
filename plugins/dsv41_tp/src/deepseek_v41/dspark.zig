@@ -287,7 +287,7 @@ pub fn canFree(m: *const Model, st: *const State, n: usize) bool {
 pub fn freeAfter(sc: *Scope, best: A, drafts: []const u32, n0: usize) !Free {
     var want: [round.max_drafts + 1]i32 = undefined;
     for (drafts, want[0..drafts.len]) |d, *w| w.* = ci(d);
-    want[drafts.len] = -2; // no pick: the last row never agrees
+    want[drafts.len] = -3; // neither a pick nor a host draw (-1) or failed row (-2)
     const rows = drafts.len + 1;
     const flat = try sc.reshape(best, &.{ci(rows)});
     const same = try sc.op2(mlx.mlx_equal, flat, try sc.ints(want[0..rows], &.{ci(rows)}));
@@ -571,7 +571,7 @@ fn pickWith(sc: *Scope, m: *const Model, h: A, first: A, gather: *const fn (A) a
 
 /// Compile all five positions during loading. Duplicate this rank's local
 /// result so the probe can never take part in a production collective.
-fn localGather(x: A) !A {
+pub fn localGather(x: A) !A {
     const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     var sc = Scope.init(std.heap.c_allocator, s);

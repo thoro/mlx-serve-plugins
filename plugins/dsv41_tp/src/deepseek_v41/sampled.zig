@@ -18,6 +18,8 @@ const none: A = .{ .ctx = null };
 const inf = std.math.inf(f32);
 
 pub const tries = 4;
+/// Also emitted by draw_settle.metal. Only -1 requests a host draw.
+pub const invalid = -2;
 /// Columns a block. A draw finds its block by the blocks' masses and its column inside it.
 const block_cols = 256;
 
@@ -93,8 +95,13 @@ pub const Draws = struct {
         const drawn: Drawn = try .init(sc, &m.head_part, all, d);
         const above = if (d.filtered) try sc.keep(try gather(try half.above(sc, &m.head_part, &drawn))) else none;
         const best = try drawn.words(sc, d, above);
-        if (m.batch.proposals) |v| return v.finish(sc, &m.head_part, &drawn, best, d.n, gather);
-        return best;
+        const words = if (m.batch.proposals) |v| blk: {
+            const ids = try v.finish(sc, &m.head_part, &drawn, best, d.n, gather);
+            if (v.gpu and v.fused != null) return ids; // draw_settle checks the same totals
+            break :blk ids;
+        } else best;
+        const total = try sc.reshape(drawn.total, &.{ci(d.n)});
+        return sc.where(try sc.op2(mlx.mlx_greater_equal, total, try sc.f(0)), words, try sc.i(invalid));
     }
 
     /// The words of the rows no try settled. Every rank reads the same joined rows with the same random numbers.
@@ -104,6 +111,7 @@ pub const Draws = struct {
         var open: [max]i32 = undefined;
         var n: usize = 0;
         for (words, 0..) |w, i| if (w < 0) {
+            if (w == invalid) return error.EmptyResidual;
             open[n] = @intCast(i);
             n += 1;
         };

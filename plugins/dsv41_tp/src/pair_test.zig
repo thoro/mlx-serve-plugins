@@ -2908,6 +2908,9 @@ pub fn sharedRows(comptime P: type, comptime pack: anytype) !void {
 /// Fill missing packets for the first passes only. Check both ranks again
 /// without provisional residuals, including every collective's order and shape.
 fn replayDrawn(pair: anytype, program: anytype) !void {
+    // An earlier mask's empty half can meet the new mask's other empty
+    // half and give a spurious NaN. Start each replay with a fresh peer.
+    Group.leave();
     {
         Group.priming_residuals = true;
         defer Group.priming_residuals = false;
@@ -3163,6 +3166,7 @@ fn soloDraws(comptime P: type, pair: *Pair(P), mask: A) !void {
     };
     const Program = struct {
         mask: A,
+        filter: enum { top_k, top_p, min_p } = .top_k,
         trace: [2]Trace = undefined,
 
         fn run(p: *@This(), rank: usize, m: *P.Model) !void {
@@ -3190,7 +3194,9 @@ fn soloDraws(comptime P: type, pair: *Pair(P), mask: A) !void {
                     .draft_ids = if (i == 6 or i == 7) .of(&.{ 3, 3, 3, 3, 3, 3, 3 }) else .{},
                     // Behind word 3, stop 6 cuts the greedy width to two even on a reused lane.
                     .stop_ids = if (i == 13 or i == 14) .of(&.{6}) else if (i == caps.len - 1) .of(&.{3}) else .{},
-                    .top_k = if (i == 8) 2 else 0,
+                    .top_k = if (i == 8 and p.filter == .top_k) 2 else 0,
+                    .top_p = if (i == 8 and p.filter == .top_p) 0.8 else 1,
+                    .min_p = if (i == 8 and p.filter == .min_p) 0.1 else 0,
                     .draft_temperature = 1,
                     .draft_seed = 2000 + i,
                     .suppress_mask = .{ .ctx = p.mask.ctx },
@@ -3232,7 +3238,7 @@ fn soloDraws(comptime P: type, pair: *Pair(P), mask: A) !void {
         try testing.expectEqualDeep(control.ids[i].sure, got.ids[i].sure);
         const sampled = width > 0 and (i < 5 or i >= 10);
         try testing.expectEqual(if (sampled) width else 0, l.offered);
-        try testing.expectEqual(@intFromBool(i == 4 or i == 10), l.early);
+        try testing.expectEqual(@intFromBool(i == 4 or (i >= 6 and i <= 10)), l.early);
         try testing.expectEqual(l.early == 1, got.free[i]);
         if (sampled) {
             try testing.expectEqual(r.accepted, l.kept);
@@ -3243,7 +3249,7 @@ fn soloDraws(comptime P: type, pair: *Pair(P), mask: A) !void {
     try testing.expectEqual(1, got.loads[1].refused);
     try testing.expectEqual(1, got.loads[1].reused);
     try testing.expectEqual(1, got.loads[8].why.get(.filter));
-    try testing.expect(!got.free[8]);
+    for (got.ahead[6..9]) |n| try testing.expectEqual(0, n);
     try testing.expectEqual(1, got.loads[9].why.get(.missed));
     try testing.expectEqual(1, got.ahead[9]);
     try testing.expectEqual(1, got.loads[10].reused);
@@ -3251,6 +3257,12 @@ fn soloDraws(comptime P: type, pair: *Pair(P), mask: A) !void {
     try testing.expectEqual(0, got.ahead[caps.len - 1]);
     try replayDrawn(pair, &p);
     try testing.expectEqualDeep(got, p.trace[0]);
+    inline for (.{ .top_p, .min_p }) |filter| {
+        p.filter = filter;
+        try replayDrawn(pair, &p);
+        try testing.expect(p.trace[0].free[8] and p.trace[0].ahead[8] == 0);
+    }
+    p.filter = .top_k;
     p.mask = .{ .ctx = null };
     try replayDrawn(pair, &p);
     const first = p.trace[0];

@@ -426,8 +426,7 @@ const Floors = enum(i32) {
 fn agreeOnFloors(mine: Floors, can_fuse: bool, out: *Verdict) !struct { to: Floors, rank: ?usize = null, fused: bool = false } {
     var row: [check_words]i32 = @splat(0);
     row[0] = check_magic;
-    // A different local Markov probe result must not split the arithmetic
-    // of the shard coin. Reuse a spare word in the post-load exchange.
+    // Both ranks must have run and checked the fused chain and settlement.
     row[check_words - 2] = @intFromBool(can_fuse);
     row[check_words - 1] = @backingInt(mine);
     var all: [2 * check_words]i32 = undefined;
@@ -1086,7 +1085,7 @@ fn roundLost(m: *Model, rounds: []const Round, e: anyerror) Verdict {
     m.ahead.clear();
     m.letGo();
     for (rounds) |*r| m.fail(r.slot);
-    std.log.err("dsv41_tp: the draft round failed: {t}", .{e});
+    kit.log.err("dsv41_tp: the draft round failed: {t}\n", .{e});
     return Verdict.named(.failed, @errorName(e));
 }
 
@@ -1390,10 +1389,11 @@ fn stepRounds(m: *Model, fs: []const abi.Forward, outs: []abi.ForwardOut) !void 
     defer for (ids) |id| {
         _ = mlx.mlx_array_free(id);
     };
-    // A missed proposal needs draftAhead to recover q. A filter may need a host pick.
+    // Only a drawn block awaiting host settlement lacks its final picks.
+    // A filter can still leave a row open. Discard that start below.
     const gpu = work.verify.gpu;
-    const sent = fs.len == 1 and (gpu or !drawn.on() or lawOf(&fs[0]).temperature == 0) and
-        try draftFreed(m, &rounds[0], ids[0], if (gpu) &fs[0] else null);
+    const sent = fs.len == 1 and (gpu or !rounds[0].drawing) and
+        try draftFreed(m, &rounds[0], ids[0], &fs[0]);
     try dsv41.evalAll(ids);
     round_gaps.mark(.trunk);
     var accepted: [round.max_slots]u32 = undefined;
@@ -1447,7 +1447,7 @@ fn stepRounds(m: *Model, fs: []const abi.Forward, outs: []abi.ForwardOut) !void 
         if (late == 0) m.mdl.batch.price.ran(fs.len, rows, ns);
     }
     if (round_gaps.counting()) {
-        round_gaps.load.early = @intFromBool(gpu and sent);
+        round_gaps.load.early = @intFromBool(sent);
         round_gaps.load.refused = if (gpu) @intFromBool(accepted[0] < rounds[0].block.n) else refused;
         for (rounds, accepted[0..fs.len]) |*r, n| {
             round_gaps.load.tokens += 1 + n;
@@ -1459,22 +1459,29 @@ fn stepRounds(m: *Model, fs: []const abi.Forward, outs: []abi.ForwardOut) !void 
 
 /// The drafts of a lone request's next round go out behind its trunk, whose picks are `best`: both ranks work the accept count out on
 /// the GPU, and no host reads anything in between. Whether they went.
-fn draftFreed(m: *Model, r: *const Round, best: A, draw: ?*const abi.Forward) !bool {
+fn draftFreed(m: *Model, r: *const Round, best: A, f: *const abi.Forward) !bool {
+    // Keep greedy and draws-off copy traffic unchanged.
+    if (!r.drafted and (!drawn.on() or lawOf(f).temperature == 0)) return false;
     // A round that read none of its drafts: a plain step comes next, as in `draftAhead`.
-    if (!r.drafted or r.block.n == 0 or !dspark.canFree(m.mdl, r.st, r.st.verify.?.n0)) return false;
+    if (r.block.n == 0 or !dspark.canFree(m.mdl, r.st, r.st.verify.?.n0)) return false;
     gap.counts().drafts.could += 1;
     if (!gap.on().freed) return false;
     const a = &m.ahead;
     var sc = dsv41.Scope.init(gpa, m.s);
     defer sc.deinit();
     const n0 = r.st.verify.?.n0;
-    const free = try dspark.freeAfter(&sc, best, r.ids[1..][0..r.block.n], n0);
+    var free = try dspark.freeAfter(&sc, best, r.ids[1..][0..r.block.n], n0);
+    // Preserve MLX's negative indexing on discarded starts (-1 takes the
+    // last embedding), including for Metal kernels that index by unsigned id.
+    if (m.mdl.batch.draws.sampled) free.id = try sc.op2(mlx.mlx_remainder, free.id, try sc.i(@intCast(m.mdl.vocab)));
     const width = draftWidth(m, 1);
     var plan: drawn.Plan = .{ .store = &a.proposals };
-    if (draw) |f| {
-        plan.add(0, .{ .key = .{ .seed = r.st.draw_seed.?, .start = n0 + 1 }, .temperature = lawOf(f).temperature, .stops = f.stop_ids.slice() });
+    // Recover q immediately after a miss, even though this block was greedy.
+    if (r.drafted and drawn.on()) if (drawn.Request.init(r.st, lawOf(f), f.stop_ids.slice())) |req| {
+        plan.add(0, req);
+        plan.store.keys[0].start = n0 + 1;
         try plan.fromFree(&sc, free.pos, 1 + r.block.n, width);
-    }
+    };
     a.picked = try dspark.submitFree(m.mdl, gpa, r.st, free, width, plan.active());
     dsv41.hold(&a.free.id, free.id);
     dsv41.hold(&a.free.pos, free.pos);
@@ -2611,6 +2618,7 @@ test {
     _ = late_rows;
     _ = @import("src/deepseek_v41/host_watch.zig");
     _ = sampled;
+    _ = @import("src/deepseek_v41/draw_fused.zig");
     _ = @import("src/deepseek_v41/drawn_test.zig");
     _ = @import("src/deepseek_v41/vision.zig");
     _ = @import("src/deepseek_v41/engram.zig");

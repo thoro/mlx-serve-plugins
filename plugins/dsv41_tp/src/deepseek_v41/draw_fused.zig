@@ -10,6 +10,7 @@ const A = mlx.mlx_array;
 const Kernel = mlx.mlx_fast_metal_kernel;
 const Scope = model.Scope;
 const Gather = *const fn (A) anyerror!A;
+const duplicate = @import("dspark.zig").localGather;
 
 const vocab = 64640;
 const chunks = vocab / 128;
@@ -53,7 +54,7 @@ pub const Kernels = struct {
     residual: Kernel,
     settle: Kernel,
 
-    pub fn init() !Kernels {
+    fn init() !Kernels {
         const scores = try model.buildKernel("dsv41tp_draw_scores", &.{ "lg", "emb", "mh", "prev", "lanes", "stops", "cfg" }, &.{ "scores", "peaks" }, @embedFile("kernels/draw_scores.metal"), header);
         errdefer _ = mlx.mlx_fast_metal_kernel_free(scores);
         const mass = try model.buildKernel("dsv41tp_draw_mass", &.{ "scores", "peaks", "hout", "prev", "emb", "cw", "temps", "cfg" }, &.{ "triple", "mass", "sums" }, @embedFile("kernels/draw_mass.metal"), header);
@@ -64,7 +65,7 @@ pub const Kernels = struct {
         errdefer _ = mlx.mlx_fast_metal_kernel_free(join);
         const residual = try model.buildKernel("dsv41tp_draw_residual", &.{ "target", "q0", "q1", "q2", "q3", "q4", "choices", "joined", "scales", "norms", "cfg" }, &.{ "sent", "decision" }, @embedFile("kernels/draw_residual.metal"), select);
         errdefer _ = mlx.mlx_fast_metal_kernel_free(residual);
-        const settle = try model.buildKernel("dsv41tp_draw_settle", &.{ "both", "decision", "drafts", "ordinary", "cfg" }, &.{"words"}, @embedFile("kernels/draw_settle.metal"), math);
+        const settle = try model.buildKernel("dsv41tp_draw_settle", &.{ "both", "decision", "drafts", "ordinary", "norms", "cfg" }, &.{"words"}, @embedFile("kernels/draw_settle.metal"), math);
         return .{ .scores = scores, .mass = mass, .pick = pick, .join = join, .residual = residual, .settle = settle };
     }
 
@@ -72,12 +73,95 @@ pub const Kernels = struct {
         for ([_]Kernel{ k.scores, k.mass, k.pick, k.join, k.residual, k.settle }) |v| _ = mlx.mlx_fast_metal_kernel_free(v);
     }
 
+    pub fn probe(gpa: std.mem.Allocator, mdl: *const model.Dsv41Model) ?Kernels {
+        if (mlx.errorPending()) return null;
+        return checked(gpa, mdl) catch |err| {
+            var buf: [1024]u8 = undefined;
+            @import("mlx_serve").log.info("[dsv41_tp] using MLX for drawn drafts, fused probe failed with {s}\n", .{mlx.takeError(&buf) orelse @errorName(err)});
+            return null;
+        };
+    }
+
+    /// MLX compiles at evaluation, specializing inputs shorter than eight
+    /// elements as constant pointers. Exercise both tiles and every signature
+    /// locally before either rank advertises success. Reuse the loaded weights.
+    fn checked(gpa: std.mem.Allocator, mdl: *const model.Dsv41Model) !Kernels {
+        var k = try init();
+        errdefer k.deinit();
+        var sc = Scope.init(gpa, mdl.s);
+        defer sc.deinit();
+        const col = try sc.arange(0, vocab);
+        const last = try sc.op2(mlx.mlx_equal, col, try sc.i(vocab - 1));
+        const logits = try sc.where(last, try sc.f(0), try sc.f(-std.math.inf(f32)));
+        const part = &mdl.head_part;
+        const id: u32 = @intCast(part.hi - 1);
+        // (lanes, drawing, depth) crosses eight for previous ids, greedy
+        // triples, coins and history. Only the last column has support.
+        for ([_][3]usize{ .{ 1, 1, 1 }, .{ 2, 2, 2 }, .{ 3, 1, 2 }, .{ 8, 4, 1 } }) |shape| {
+            const n, const m, const w = shape;
+            var store: drawn.Store = .{};
+            defer store.clear();
+            var plan: drawn.Plan = .{ .store = &store };
+            for (0..m) |i| plan.add(i, .{ .key = .{ .seed = i, .start = 1 }, .temperature = 1, .stops = &.{} });
+            const c = try drawn.Chain.init(&sc, &plan, part);
+            const lg = try sc.broadcast(logits, &.{ ci(n * w), vocab });
+            const h = try sc.zeros(&.{ ci(n * w), 5120 }, .bfloat16);
+            const got = try k.chain(&sc, mdl, &c, lg, h, try sc.zeros(&.{ci(n)}, .int32), n, w, duplicate);
+            try model.evalAll(&.{got});
+            const p = mlx.mlx_array_data_float32(got) orelse return error.NoData;
+            const word: f32 = @floatFromInt(id);
+            for (0..n * w) |i| if (p[2 * i] != word or !std.math.isFinite(p[2 * i + 1])) return error.BadDrawChain;
+            for (0..m * w) |i| {
+                const j = store.offset + 3 * i;
+                if (p[j] != word or p[j + 1] != 0.5 or p[j + 2] != 0.5) return error.BadDrawChain;
+            }
+            if (n == 1) try k.checkPicks(&sc, part.lo, store.mass[0], col);
+        }
+        if (mlx.errorPending()) return error.MlxError;
+        return k;
+    }
+
+    // The target either agrees with q or puts all its mass on column 17.
+    // Check the kept prefix and bonus, the replacement and the host packet.
+    fn checkPicks(k: *const Kernels, sc: *Scope, lo: usize, q: A, col: A) !void {
+        const other = try sc.astype(try sc.op2(mlx.mlx_equal, col, try sc.i(17)), .float32);
+        const ids: [4]u32 = @splat(@intCast(lo + vocab - 1));
+        const masses: [3]A = @splat(q);
+        var choices: [3]Choice = undefined;
+        for (&choices, 0..) |*c, i| c.* = .{ @floatFromInt(i), 0.5, 0.5, 0.5, 0.5, 0.5 };
+        for (1..4) |w| {
+            const rows = ci(w + 1);
+            const scales = try sc.ones(&.{ 2 * rows, 1 }, .float32);
+            const norms = try sc.broadcast(try sc.f(2), &.{ rows, 1 });
+            const ordinary = try sc.zeros(&.{rows}, .int32);
+            for ([_]bool{ true, false }) |keep| {
+                const target = try sc.broadcast(if (keep) q else other, &.{ rows, vocab });
+                const joined = try sc.broadcast(try sc.f(if (keep) 1 else 0), &.{ 2 * rows, 12 });
+                const got = try k.settleGpu(sc, lo, target, masses[0..w], choices[0..w], joined, scales, norms, ordinary, ids[0 .. w + 1], duplicate);
+                try model.evalAll(&.{got});
+                const words = mlx.mlx_array_data_int32(got) orelse return error.NoData;
+                for (0..w + 1) |i| {
+                    const want = if (keep and i < w) ids[i] else if (!keep and i == 0) lo + 17 else 0;
+                    if (words[i] != want) return error.BadDrawPick;
+                }
+            }
+        }
+        for (1..3) |n| {
+            const shape = [_]c_int{ ci(n), vocab };
+            const packet = try k.hostPacket(sc, lo, try sc.broadcast(other, &shape), try sc.broadcast(q, &shape), choices[0..n]);
+            try model.evalAll(&.{packet});
+            const data = mlx.mlx_array_data_float32(packet) orelse return error.NoData;
+            for (0..n) |i| if (data[2 * i] != 0.5 or data[2 * i + 1] != @as(f32, @floatFromInt(lo + 17))) return error.BadDrawPacket;
+        }
+    }
+
     pub fn chain(k: *const Kernels, sc: *Scope, mdl: *const model.Dsv41Model, c: *const drawn.Chain, logits: A, h: A, first: A, n: usize, width: usize, gather: Gather) !A {
         const s = c.s;
         const m = s.n;
         std.debug.assert(m > 0 and m <= n and n <= round.max_slots and width > 0 and width <= 5);
         const hd = &mdl.dspark.?.heads;
-        const mask = if (c.mask.ctx != null) c.mask else try sc.keep(mlx.mlx_array_new_data(&[_]bool{false}, &.{1}, 1, .bool_));
+        // Give the unused mask the same Metal address space as a real mask.
+        const mask = if (c.mask.ctx != null) c.mask else try sc.keep(mlx.mlx_array_new_data(&@as([8]bool, @splat(false)), &.{8}, 1, .bool_));
         const coins = if (c.next.ctx != null) c.next else blk: {
             var data: [round.max_slots * 5 * 2]f32 = undefined;
             for (s.keys[0..m], 0..) |key, r| for (0..width) |j| {
@@ -128,7 +212,7 @@ pub const Kernels = struct {
         const drafts = try sc.ints(@ptrCast(ids), &.{ci(ids.len)});
         const packet = try k.remainder(sc, target, q, data, joined, scales, norms, cfg, 1);
         const both = try sc.keep(try gather(packet[0]));
-        return (try launch(sc, k.settle, &.{ both, packet[1], drafts, ordinary, cfg }, 1, .{
+        return (try launch(sc, k.settle, &.{ both, packet[1], drafts, ordinary, norms, cfg }, 1, .{
             .{ &.{ci(ids.len)}, .int32 },
         }, 1, 32, 0))[0];
     }
@@ -147,16 +231,6 @@ pub const Kernels = struct {
     }
 };
 
-// Duplicate a local packet in place of a link. A flat law has exact
-// integer block sums even for the short block at the end of the shard.
-fn duplicate(x: A) !A {
-    const s = mlx.gpuStream();
-    defer _ = mlx.mlx_stream_free(s);
-    var sc = Scope.init(std.testing.allocator, s);
-    defer sc.deinit();
-    return sc.out(try sc.concat(&.{ x, x }, 0));
-}
-
 test "dsv41_tp drawn fused: real Flash half, compact lanes, q, GPU and host residual packets" {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !@import("mlx_serve").mlx_device.naxAvailable()) return error.SkipZigTest;
     const s = mlx.gpuStream();
@@ -164,9 +238,7 @@ test "dsv41_tp drawn fused: real Flash half, compact lanes, q, GPU and host resi
     var sc = Scope.init(std.testing.allocator, s);
     defer sc.deinit();
     var mdl: model.Dsv41Model = undefined;
-    mdl.batch = .{ .draw_fused = try .init() };
-    defer mdl.batch.draw_fused.?.deinit();
-    const kernels = mdl.batch.fusedDraw(1).?;
+    mdl.s = s;
     mdl.dspark = .{ .stages = &.{}, .targets = &.{}, .block = 5, .heads = .{
         .main_proj = undefined,
         .main_norm = undefined,
@@ -176,6 +248,9 @@ test "dsv41_tp drawn fused: real Flash half, compact lanes, q, GPU and host resi
         .conf = try sc.zeros(&.{ 1, 5376 }, .float32),
     } };
     mdl.head_part = .{ .lo = 0, .hi = vocab, .rows = vocab, .size = 2, .lin = undefined };
+    mdl.batch = .{ .draw_fused = try Kernels.checked(std.testing.allocator, &mdl) };
+    defer mdl.batch.draw_fused.?.deinit();
+    const kernels = mdl.batch.fusedDraw(1).?;
     var store: drawn.Store = .{};
     defer store.clear();
     var plan: drawn.Plan = .{ .store = &store };
@@ -222,5 +297,13 @@ test "dsv41_tp drawn fused: real Flash half, compact lanes, q, GPU and host resi
         try std.testing.expectEqual(kept, round.kept(&words, &ids));
         if (kept < 5) try std.testing.expectEqual(17, words[kept]);
         try std.testing.expectEqualSlices(i32, &words, mlx.mlx_array_data_int32(gpu).?[0..6]);
+        if (kept == 0) {
+            // Leave the normalizers intact to test the residual sum itself.
+            model.hold(&v.mass, try sc.broadcast(try sc.f(std.math.nan(f32)), &.{ 6, vocab }));
+            const bad = try v.finish(&sc, part, &draw, ordinary, 6, duplicate);
+            try model.evalAll(&.{bad});
+            try std.testing.expectEqual(sampled.invalid, mlx.mlx_array_data_int32(bad).?[0]);
+            try std.testing.expectError(error.EmptyResidual, v.settle(&sc, part, &words, duplicate));
+        }
     }
 }

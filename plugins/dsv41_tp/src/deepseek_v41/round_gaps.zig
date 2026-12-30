@@ -46,7 +46,7 @@ pub const Load = struct {
     copied: usize = 0,
     /// Slots drafted early whose drafts the round took.
     reused: usize = 0,
-    /// A drawn chain begun on the GPU behind this trunk.
+    /// The next drafts began on the GPU behind this trunk.
     early: usize = 0,
     /// Slots drafted inside the round.
     late: usize = 0,
