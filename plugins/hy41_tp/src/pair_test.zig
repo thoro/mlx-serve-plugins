@@ -467,6 +467,21 @@ const Hosted = struct {
     /// The shortest writer's chat before the round, in tokens; each next one's has three more. A row behind more than 32 tokens of the
     /// tiny pack picks groups (`indexer.picks`), and the drafter keeps them for the writer's next block.
     var shortest: usize = 4;
+    /// Whether the pass is cut the same way both times. Else its numbers are only near.
+    var same_cut = true;
+
+    fn alike(want: []const f32, got: []const f32) !void {
+        if (same_cut) return testing.expectEqualSlices(f32, want, got);
+        try testing.expectEqual(want.len, got.len);
+        var most: f32 = 0;
+        var apart: f32 = 0;
+        for (want, got) |x, y| {
+            most = @max(most, @abs(x));
+            apart = @max(apart, @abs(x - y));
+        }
+        errdefer std.debug.print("apart by {d} of {d}\n", .{ apart, most });
+        try testing.expect(most > 0 and apart <= 0.02 * most);
+    }
 
     /// How many picks of a target layer the writers' trails hold.
     fn picked(m: *plugin.Model) usize {
@@ -530,16 +545,31 @@ const Hosted = struct {
     /// Not the testing allocator: on the second rank's own stack its trace of the caller runs off the stack's end.
     const lists = std.heap.c_allocator;
 
-    /// What the drafter keeps of each slot's last forward, as numbers.
-    fn kept(g: *ops.Graph, m: *plugin.Model, to: *std.ArrayList(f32)) !void {
-        const r = if (m.rounds) |*x| x else return;
-        for (0..writers + 1) |slot| {
-            const t = r.trails.get(@intCast(slot)) orelse return error.NoTrail;
-            try to.appendSlice(lists, &.{ @floatFromInt(t.at), @floatFromInt(t.rows), @floatFromInt(t.back) });
-            for (t.picks) |p| try numbers(g, p orelse continue, to);
-            try numbers(g, t.hidden, to);
+    /// What the drafter keeps of each slot's last forward: where its rows stand with the groups they picked, and the rows' numbers.
+    const Kept = struct {
+        places: std.ArrayList(f32) = .empty,
+        hidden: std.ArrayList(f32) = .empty,
+
+        fn take(k: *Kept, g: *ops.Graph, m: *plugin.Model) !void {
+            const r = if (m.rounds) |*x| x else return;
+            for (0..writers + 1) |slot| {
+                const t = r.trails.get(@intCast(slot)) orelse return error.NoTrail;
+                try k.places.appendSlice(lists, &.{ @floatFromInt(t.at), @floatFromInt(t.rows), @floatFromInt(t.back) });
+                for (t.picks) |p| {
+                    const all = p orelse continue;
+                    // A pass leaves the picks of its last part's rows. The drafter reads those of the trail's own alone, from `back` rows before their end.
+                    const n = ops.shape(all)[0];
+                    try numbers(g, if (same_cut) all else try g.sliceAxis(all, 0, n - t.back, n), &k.places);
+                }
+                try numbers(g, t.hidden, &k.hidden);
+            }
         }
-    }
+
+        fn deinit(k: *Kept) void {
+            k.places.deinit(lists);
+            k.hidden.deinit(lists);
+        }
+    };
 
     fn numbers(g: *ops.Graph, x: A, to: *std.ArrayList(f32)) !void {
         const f = try g.astype(x, .float32);
@@ -555,8 +585,8 @@ const Hosted = struct {
         var who: [writers]usize = undefined;
         for (&who, 1..) |*u, i| u.* = i;
         var said: [2][4]A = undefined;
-        var drafter: [2]std.ArrayList(f32) = .{ .empty, .empty };
-        defer for (&drafter) |*d| d.deinit(lists);
+        var drafter: [2]Kept = .{ .{}, .{} };
+        defer for (&drafter) |*d| d.deinit();
         for (&said, &drafter, 0..) |*o, *d, world| {
             // The prompt's, then the writers'.
             var caches: [writers + 1]Cache = undefined;
@@ -568,7 +598,7 @@ const Hosted = struct {
             o[0] = try readBeside(b, &g, &caches[0], 0, 90, if (world == 1) &offer else null);
             // An offer that the pass did not take: the host's round comes behind it.
             o[1] = in.logits orelse try round(b, &g, &caches, &who, 2);
-            try kept(&g, m, d);
+            try d.take(&g, m);
             // Long chats: every writer's trail has picks of its own, in both worlds.
             if (shortest > 32) try testing.expect(picked(m) >= writers);
             o[2] = try readBeside(b, &g, &caches[0], 90, 1, null);
@@ -577,9 +607,10 @@ const Hosted = struct {
         for (said[0], said[1]) |want, got| {
             const size = mlx.mlx_array_size(want);
             try testing.expectEqual(size, mlx.mlx_array_size(got));
-            try testing.expectEqualSlices(f32, mlx.mlx_array_data_float32(want).?[0..size], mlx.mlx_array_data_float32(got).?[0..size]);
+            try alike(mlx.mlx_array_data_float32(want).?[0..size], mlx.mlx_array_data_float32(got).?[0..size]);
         }
-        try testing.expectEqualSlices(f32, drafter[0].items, drafter[1].items);
+        try testing.expectEqualSlices(f32, drafter[0].places.items, drafter[1].places.items);
+        try alike(drafter[0].hidden.items, drafter[1].hidden.items);
     }
 };
 
@@ -634,6 +665,60 @@ test "hy41_tp ride: a round of the writers inside a prompt's pass says what it s
     try testing.expectEqual(4, ride.ran[0]);
     try testing.expectEqual(4 * (fixture.layers - 1), ride.ran[1]);
     try testing.expectEqual(sums, p.sums);
+}
+
+test "hy41_tp ride: a pass too narrow for halves is cut in two for the round that rides in it, and only then" {
+    if (!ride.available) return error.SkipZigTest;
+    _ = alarm(200);
+    defer _ = alarm(0);
+    var p: Pair = .{};
+    try p.open(.{ .bits = 4, .drafts = true }, null);
+    defer p.close();
+    const own = trunk.halves;
+    defer trunk.halves = own;
+    trunk.halves = .{ .from = 200, .once_from = 200, .tile = 4 };
+    const least = ride.least_writers;
+    const rows = ride.short_rows;
+    defer {
+        ride.on = false;
+        ride.agreed = false;
+        ride.short = false;
+        ride.least_writers = least;
+        ride.short_rows = rows;
+        ride.ran = .{ 0, 0 };
+        ride.shorts = 0;
+        Hosted.same_cut = true;
+    }
+    for (&p.ranks) |*b| {
+        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
+        m.base.weights.read_once = true;
+    }
+    p.job = &Hosted.job;
+    // The model's first forward takes back all that a trial has set.
+    try p.both();
+    const sums = p.sums;
+    ride.on = true;
+    ride.agreed = true;
+    ride.least_writers = 2;
+    ride.ran = .{ 0, 0 };
+    // Without its own lever, and with it where the pass has a row too few: whole, and the round behind it.
+    for ([_]bool{ false, true }) |short| {
+        ride.short = short;
+        ride.short_rows = 91;
+        try p.both();
+        try testing.expectEqual(0, ride.ran[0]);
+        try testing.expectEqual(sums, p.sums);
+    }
+    // Its own lever alone.
+    ride.on = false;
+    ride.short_rows = 90;
+    Hosted.same_cut = false;
+    try p.both();
+    try testing.expectEqual(2, ride.ran[0]);
+    try testing.expectEqual(2 * (fixture.layers - 1), ride.ran[1]);
+    try testing.expectEqual(2, ride.shorts);
+    // The halves meet twice as often as the whole pass, but for the last layer, of which the first one only caches.
+    try testing.expectEqual(sums + 2 * fixture.layers - 2, p.sums);
 }
 
 test "hy41_tp ride: writers whose chats are long enough to pick groups keep their own picks through a round inside a pass, and the pass its own" {

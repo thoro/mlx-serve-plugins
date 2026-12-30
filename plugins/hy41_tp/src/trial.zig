@@ -31,9 +31,9 @@ const head = 6;
 pub const most_masks = 512;
 /// `route_scan`: the way to a prompt's experts, the kit's wide scan and the two products of the rows beside the router; and
 /// the stream mix in the text that wide rounds have. A round of 9 to 384 rows has those two products beside the router, too.
-/// `rows_first`: a prompt's pass sends the tables' rows and its first launch off before the rest of its first layer is built.
+/// `ride_short`: a writers' round rides in a pass of 129 to 959 rows, which is cut in two for it; `ride_rounds` has the wider ones.
 /// `ride_rounds`: a writers' round reads its experts in a prompt pass's launches, where the host offers one (`ride.zig`).
-pub const Lever = enum(u4) { host_places = 0, read_once = 1, prompt_blocks = 2, index_share = 3, rows_first = 4, ride_rounds = 5, few_rows = 6, route_scan = 7, expert_stream = 8, absorb_four = 9, expert_words = 10, engram_rows = 11, small_wide = 12, wide_products = 13, draft_halves = 14 };
+pub const Lever = enum(u4) { host_places = 0, read_once = 1, prompt_blocks = 2, index_share = 3, ride_short = 4, ride_rounds = 5, few_rows = 6, route_scan = 7, expert_stream = 8, absorb_four = 9, expert_words = 10, engram_rows = 11, small_wide = 12, wide_products = 13, draft_halves = 14 };
 const every: u32 = 0b1111111 | 1 << 7 | 1 << 8 | 1 << 9 | 1 << 10 | 1 << 11 | 1 << 12 | 1 << 13 | 1 << 14 | 1 << 15;
 
 const State = struct {
@@ -78,7 +78,8 @@ fn says() bool {
 /// Behind the ranks' first exchange. `once`: the pack's `read_once`, which both ranks must have allowed. `both`: every rank has
 /// `MLXTP_TRIAL=1`; one that listened alone would turn its forms, and with them the order of the sums, without its peer.
 pub fn load(once: *bool, share: *bool, wide: *bool, both: bool) void {
-    trunk.rows_first = false;
+    ride.short = false;
+    ride.shorts = 0;
     attn.absorb_four = false;
     single.few_rows = null;
     single.streams = false;
@@ -109,7 +110,7 @@ pub fn load(once: *bool, share: *bool, wide: *bool, both: bool) void {
         .index_share = if (share.*) share else null,
     };
     const no = " (not allowed)";
-    if (both) log.info("[trial] host_places=0 read_once=1{s} prompt_blocks=2 index_share=3{s} rows_first=4 ride_rounds=5{s} few_rows=6 route_scan=7 expert_stream=8 expert_words=10 engram_rows=11 absorb_four=9 small_wide=12 wide_products=13 draft_halves=14 dummy=15\n", .{ if (once.*) "" else no, if (share.*) "" else no, if (ride.available and once.*) "" else no });
+    if (both) log.info("[trial] host_places=0 read_once=1{s} prompt_blocks=2 index_share=3{s} ride_short=4{s} ride_rounds=5{s} few_rows=6 route_scan=7 expert_stream=8 expert_words=10 engram_rows=11 absorb_four=9 small_wide=12 wide_products=13 draft_halves=14 dummy=15\n", .{ if (once.*) "" else no, if (share.*) "" else no, if (ride.available and once.*) "" else no, if (ride.available and once.*) "" else no });
 }
 
 fn apply() void {
@@ -118,7 +119,7 @@ fn apply() void {
     if (st.read_once) |x| x.* = st.now & 2 != 0;
     if (st.index_share) |x| x.* = st.now & 8 != 0;
     ride.on = st.now & 32 != 0;
-    trunk.rows_first = st.now & 16 != 0;
+    ride.short = st.now & 16 != 0;
     experts.prompt_blocks = st.now & 4 != 0;
     attn.absorb_four = st.now & (1 << @backingInt(Lever.absorb_four)) != 0;
     single.few_rows = st.now & 64 != 0;
@@ -515,13 +516,13 @@ test "hy41_tp trial: bit 7 also puts a round's two small products beside the rou
     }
 }
 
-test "hy41_tp trial: bit 4 alone sends a prompt's table rows off before its first layer is built" {
+test "hy41_tp trial: bit 4 alone lets a round ride in a narrow pass" {
     const t = std.testing;
     const was = forms.own();
     const blocks = experts.prompt_blocks;
     const few = single.few_rows;
     const words = experts.words.on;
-    const first = trunk.rows_first;
+    const short = ride.short;
     defer {
         st = .{};
         apply();
@@ -529,13 +530,14 @@ test "hy41_tp trial: bit 4 alone sends a prompt's table rows off before its firs
         single.few_rows = few;
         experts.words.on = words;
         forms.set(was);
-        trunk.rows_first = first;
+        ride.short = short;
     }
     const from = halves.once_from;
     for ([_]u16{ 0, 1 << 4, 47, 47 | 1 << 4, 1 << 15 }) |mask| {
         st = .{ .now = mask };
         apply();
-        try t.expectEqual(mask & 1 << 4 != 0, trunk.rows_first);
+        try t.expectEqual(mask & 1 << 4 != 0, ride.short);
+        try t.expectEqual(mask & 1 << 5 != 0, ride.on);
         try t.expectEqual(from, halves.once_from);
     }
 }

@@ -334,6 +334,7 @@ test "hy41_tp gpu experts: the vector kernels give the words of the passes on wh
             if (on_whole) for ([_]*const tk.Matrix{ &gate_up, &down }) |m| setWhole(&host, m, m == &gate_up);
             var w: experts.Weights = undefined;
             w.blocks = null;
+            w.blocks_only = false;
             w.gate_up = try gate_up.arrays(&g, &.{ bank, 2, n });
             w.down = try down.arrays(&g, &.{ bank, k });
             w.bits = bits;
@@ -404,6 +405,7 @@ test "hy41_tp gpu one row, experts: the second product has the words of the kit'
         const down = try host.matrix(bank * k, inner, bits, 0.02);
         var w: experts.Weights = undefined;
         w.blocks = null;
+        w.blocks_only = false;
         w.gate_up = try gate_up.arrays(&g, &.{ bank, 2, each });
         w.down = try down.arrays(&g, &.{ bank, k });
         w.bits = bits;

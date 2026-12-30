@@ -23,6 +23,13 @@ pub var agreed = false;
 /// The fewest writers whose round is worth a later first word of the prompt: a round of up to 8 rows shares no layer (`trunk.zig`), so
 /// both ranks decline its offer before the host begins it. Changed by tests alone.
 pub var least_writers: u32 = 9;
+/// The trial's lever `ride_short`, apart from `on`: a pass too narrow for halves is cut in two all the same where a round rides in it. A cut
+/// costs a narrow pass a second reading of its experts; with a round all three parts read them once.
+pub var short = false;
+/// The fewest rows of such a pass: each half has a tile of the experts. Changed by tests alone.
+pub var short_rows: c_int = 129;
+/// Those passes.
+pub var shorts: u32 = 0;
 /// The rounds that rode, and the layers they shared.
 pub var ran: [2]u32 = .{ 0, 0 };
 /// Layers a round's forward ran a pass's with so far, and those of them whose experts all three read in one launch: a round's line says
@@ -42,10 +49,16 @@ pub const State = struct {
     hosting: ?*anyopaque = null,
     took: bool = false,
 
+    /// Whether `take` gives the offer. `narrow`: the pass has too few rows to be cut in halves without a round.
+    pub fn wants(s: *const State, narrow: bool) bool {
+        const c = s.offered orelse return false;
+        return (if (narrow) short else on) and agreed and c.decoding >= least_writers;
+    }
+
     /// The offer, where a round is to ride in this pass: at most once.
-    pub fn take(s: *State) ?*const Company {
-        const c = s.offered orelse return null;
-        if (!on or !agreed or c.decoding < least_writers) return null;
+    pub fn take(s: *State, narrow: bool) ?*const Company {
+        if (!s.wants(narrow)) return null;
+        const c = s.offered.?;
         s.offered = null;
         s.took = true;
         holding += 1;
@@ -64,6 +77,12 @@ pub fn note(rows: usize, rode: usize) void {
     ran[1] +|= @intCast(rode);
 }
 
+/// A pass of `rows` rows was cut for its round alone.
+pub fn noteShort(rows: c_int) void {
+    if (shorts == 0) log.info("[hy41-ride-rounds] a pass of {d} rows was cut in two for the round that rides in it\n", .{rows});
+    shorts +|= 1;
+}
+
 test "hy41_tp ride: an offer is taken once, with the lever on and enough writers" {
     const none = struct {
         fn round(_: ?*anyopaque) callconv(.c) abi.Verdict {
@@ -75,19 +94,27 @@ test "hy41_tp ride: an offer is taken once, with the lever on and enough writers
     agreed = true;
     var c: Company = .{ .decoding = 9, .ctx = null, .round = &none.round };
     var s: State = .{};
-    try std.testing.expect(s.take() == null);
+    try std.testing.expect(s.take(false) == null);
     s.offered = &c;
-    try std.testing.expect(s.take() == null);
+    try std.testing.expect(s.take(false) == null);
     on = true;
     c.decoding = 8;
-    try std.testing.expect(s.take() == null);
+    try std.testing.expect(s.take(false) == null);
     c.decoding = 9;
     agreed = false;
-    try std.testing.expect(s.take() == null);
+    try std.testing.expect(s.take(false) == null);
     agreed = true;
     defer holding = 0;
-    try std.testing.expect(s.take() == &c);
+    // A narrow pass asks its own lever, and that one no other pass.
+    try std.testing.expect(s.take(true) == null);
+    defer short = false;
+    short = true;
+    on = false;
+    try std.testing.expect(!s.wants(false) and s.wants(true));
+    on = true;
+    short = false;
+    try std.testing.expect(s.take(false) == &c);
     try std.testing.expect(s.took and holding == 1);
-    try std.testing.expect(s.take() == null);
+    try std.testing.expect(s.take(false) == null);
     try std.testing.expectEqual(1, holding);
 }

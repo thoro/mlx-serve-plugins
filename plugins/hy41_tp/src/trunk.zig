@@ -107,7 +107,10 @@ pub const Trunk = struct {
         const all: Input = .{ .flat = flat, .row = row, .found = found, .dt = dt };
         const last_row = r.logits == .last_row and !r.want_hidden and r.slots == 1;
         var x: streams.Streams = undefined;
-        if (cutOf(&r, &c, w.read_once, counts.len > 0)) |cut| {
+        const once = read_trial.takes(w.read_once, w.read_wide, n);
+        const narrow = n < cutFrom(true);
+        const rides = if (w.riding) |state| narrow and once and state.wants(true) else false;
+        if (cutOf(&r, &c, w.read_once, counts.len > 0, rides)) |cut| {
             const second = [_]u32{c.positions[0] + @as(u32, @intCast(cut))};
             var ctx_a = c;
             var ctx_b = c;
@@ -128,10 +131,10 @@ pub const Trunk = struct {
             defer b.deinit();
             if (lead) a.due = .{};
             var sent: Sent = .{};
-            const once = read_trial.takes(w.read_once, w.read_wide, n);
             var both: Halves = .{ .a = &a, .b = &b, .sent = &sent, .last_row = last_row };
             // The layers a round of the writers takes with it; the rest follow here.
-            if (once) if (w.riding) |state| if (state.take()) |company| {
+            if (once) if (w.riding) |state| if (state.take(narrow)) |company| {
+                if (narrow) ride.noteShort(n);
                 // Nothing of this pass is on its way over the link when the host begins the round.
                 for (open) |o| if (o.ctx != null) try kit.mlx_ops.eval(o);
                 if (found.ctx != null) try kit.mlx_ops.eval(found);
@@ -265,8 +268,10 @@ test "hy41_tp read once: passes are cut from 960 rows on, without it from 1,536"
 }
 
 /// Where a prompt pass is cut in two, or null: at the end of a token group and of a tile, counted from the group its rows begin in.
-fn cutOf(r: *const run.Run, c: *const Ctx, once: bool, uneven: bool) ?c_int {
-    if (!c.tp.active() or r.slots != 1 or uneven or !submits or r.rows < cutFrom(once)) return null;
+/// `rides`: a round will ride in it, a narrow one too (`ride.short`).
+fn cutOf(r: *const run.Run, c: *const Ctx, once: bool, uneven: bool, rides: bool) ?c_int {
+    const from = if (rides) @min(ride.short_rows, cutFrom(once)) else cutFrom(once);
+    if (!c.tp.active() or r.slots != 1 or uneven or !submits or r.rows < from) return null;
     if (r.logits == .all_rows or r.want_hidden or r.capture_layers.len > 0) return null;
     const tile = halves.tile;
     const before: c_int = @intCast(c.positions[0] % config.pool);
