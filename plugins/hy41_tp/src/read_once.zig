@@ -51,6 +51,12 @@ const Front = struct {
     }
 };
 
+/// Whether each half has a sum launch of its own behind the joint products. The first half's sum then waits for nothing of the second's, whose
+/// shared product and sum run while the first one's crosses the link: the GPU had only the second close to do in that time. Set by a trial alone.
+pub var behind_send = false;
+/// Calls that did.
+pub var sent_first: usize = 0;
+
 /// The rows returned to the close products stay in their original order. Sorting
 /// and the inverse use the same numbering because all arrays are the parts in turn.
 fn together(comptime n: usize, g: *Graph, w: *const bank.Weights, parts: [n]Front) !?[n]A {
@@ -66,8 +72,13 @@ fn together(comptime n: usize, g: *Graph, w: *const bank.Weights, parts: [n]Fron
         weights[i] = if (ops.dtype(p.route.weights) == ops.dtype(parts[0].route.weights)) p.route.weights else try g.astype(p.route.weights, ops.dtype(parts[0].route.weights));
     }
     const to: bank.Route = .{ .ids = try g.concat(&ids, 0), .weights = try g.concat(&weights, 0) };
-    const middle = (try bank.joined(g, w, try g.concat(&low, 0), try g.concat(&shared, 0), to, false)) orelse return null;
     var out: [n]A = undefined;
+    if (behind_send) if (try bank.joinedEach(n, g, w, try g.concat(&low, 0), shared, to)) |middles| {
+        for (middles, &out) |x, *o| o.* = try w.close.times(g, x, 8);
+        sent_first +%= 1;
+        return out;
+    };
+    const middle = (try bank.joined(g, w, try g.concat(&low, 0), try g.concat(&shared, 0), to, false)) orelse return null;
     var at: c_int = 0;
     for (parts, &out) |p, *o| {
         const rows = ops.shape(p.low)[0];
@@ -180,8 +191,15 @@ test "hy41_tp gpu read once: combined sorted products keep every BF16 word of bo
             f.* = try Front.project(&g, &w, x, to);
         }
         const source = if (sizes[0] + sizes[1] > original_rows) &blocked else &w;
-        const got = (try together(2, &g, source, front)) orelse return error.Declined;
-        for (want, got) |old, new| try std.testing.expectEqualSlices(u16, try tk.words(&g, old), try tk.words(&g, new));
+        defer behind_send = false;
+        for ([_]bool{ false, true }) |each| {
+            behind_send = each;
+            const before = sent_first;
+            const got = (try together(2, &g, source, front)) orelse return error.Declined;
+            try std.testing.expectEqual(before + @intFromBool(each), sent_first);
+            // B's first: A must not lean on having been made before it.
+            for ([_]usize{ 1, 0 }) |i| try std.testing.expectEqualSlices(u16, try tk.words(&g, want[i]), try tk.words(&g, got[i]));
+        }
     }
 }
 
@@ -222,6 +240,10 @@ test "hy41_tp gpu read once: a round's rows that ride have the sorted kernel's w
         }
         const source = if (sizes[0] + sizes[1] + sizes[2] > original_rows) &blocked else &w;
         const got = (try together(3, &g, source, front)) orelse return error.Declined;
+        behind_send = true;
+        defer behind_send = false;
+        for (got, (try together(3, &g, source, front)) orelse return error.Declined) |old, new| try std.testing.expectEqualSlices(u16, try tk.words(&g, old), try tk.words(&g, new));
+        behind_send = false;
         for (alone[0..2], got[0..2]) |old, new| try std.testing.expectEqualSlices(u16, try tk.words(&g, old), try tk.words(&g, new));
         // Whichever rows share its launch, and from either copy of the weights.
         const other = (try together(2, &g, &w, .{ front[2], front[0] })) orelse return error.Declined;

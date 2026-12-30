@@ -557,10 +557,34 @@ fn partsOfRows(g: *Graph, w: *const Weights, d: Shape, x: Array, to: Route, apar
 pub fn joined(g: *Graph, w: *const Weights, x: Array, beside: Array, to: Route, apart: bool) !?Array {
     const d = shapeOf(w, x).?;
     const p = (try partsOfRows(g, w, d, x, to, apart)) orelse return null;
-    const out = try l.launch(g, &sum_kernel, &.{ p.parts, to.weights, beside, p.place orelse to.ids }, .{ .grid = .{ @divExact(d.k + d.n, 4), d.r, 1 }, .group = 32 }, &.{
+    return try summed(g, d, p, to.weights, beside, p.place orelse to.ids);
+}
+
+/// The rows' sum launch: `weights`, `beside` and `at` hold one row for each it makes, `p.parts` of a sorted call may hold more.
+fn summed(g: *Graph, d: Shape, p: Parts, weights: Array, beside: Array, at: Array) !Array {
+    const r = kit.mlx_ops.shape(beside)[0];
+    const out = try l.launch(g, &sum_kernel, &.{ p.parts, weights, beside, at }, .{ .grid = .{ @divExact(d.k + d.n, 4), r, 1 }, .group = 32 }, &.{
         .{ "N", d.k }, .{ "NS", d.n }, .{ "TOPK", topk }, .{ "SORTED", @intFromBool(p.place != null) },
-    }, 1, .{.{ &.{ d.r, d.k + d.n }, .bfloat16 }});
+    }, 1, .{.{ &.{ r, d.k + d.n }, .bfloat16 }});
     return out[0];
+}
+
+/// `joined` of all rows of `besides`, which stand in turn in `x` and `to`, with a sum launch for each: what only the later ones need, their
+/// `beside` too, is then made behind the first one's end. Null as `joined`, or where the rows' parts lie by slot. Same words.
+pub fn joinedEach(comptime n: usize, g: *Graph, w: *const Weights, x: Array, besides: [n]Array, to: Route) !?[n]Array {
+    const d = shapeOf(w, x).?;
+    if (d.r <= planned) return null;
+    const p = (try partsOfRows(g, w, d, x, to, false)) orelse return null;
+    const place = try g.reshape(p.place.?, &.{ d.r, topk });
+    var out: [n]Array = undefined;
+    var from: c_int = 0;
+    for (besides, &out) |beside, *o| {
+        const end = from + kit.mlx_ops.shape(beside)[0];
+        o.* = try summed(g, d, p, try g.sliceAxis(to.weights, 0, from, end), beside, try g.sliceAxis(place, 0, from, end));
+        from = end;
+    }
+    std.debug.assert(from == d.r);
+    return out;
 }
 
 /// What the experts read, one row's behind the shared expert's product: that runs beside the router then, not beside the experts' gate/up.
