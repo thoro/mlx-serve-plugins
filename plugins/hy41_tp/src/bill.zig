@@ -350,6 +350,9 @@ test "hy41_tp one row: the head's second copy is billed to a rank whose rounds r
     // The release's rank: the experts' copy goes first, and where only that one fits the head goes without.
     const h: Held = .{ .all = 80_086_314_760, .experts = 41_787_850_752, .four = true, .head = Upper.bytes(60416, 3072) };
     const need = h.all + h.experts + beside(c);
+    const reader = @import("fast/experts.zig");
+    reader.test_one = false;
+    defer reader.test_one = null;
     for ([_]struct { u64, bool, bool, Blocks, HeadCopy, u64 }{
         .{ need + h.head, true, false, .on, .on, h.experts + h.head },
         .{ need + h.head - 1, true, false, .on, .no_room, h.experts },
@@ -367,9 +370,7 @@ test "hy41_tp one row: the head's second copy is billed to a rank whose rounds r
     other.head_bf16 = false;
     try testing.expectEqual(.scales_not_bf16, Copies.of(c, &other, true, false, need + h.head).head);
 
-    const reader = @import("fast/experts.zig");
-    reader.test_one = true;
-    defer reader.test_one = null;
+    reader.test_one = null;
     const one = need - h.experts;
     const exact = Copies.of(c, &h, true, false, one);
     try testing.expectEqual(Copies{ .blocks = .only, .head = .no_room }, exact);

@@ -562,6 +562,8 @@ test "hy41_tp: a rank is billed what its load holds, every number once, from the
     defer machine.* = was;
     defer bill.matrix_unit = null;
     bill.matrix_unit = true;
+    fast.experts.test_one = false;
+    defer fast.experts.test_one = null;
     // With room for the second copies, and without. Only the release's widths have a head to copy.
     for ([_]?[2]u32{ null, .{ 0, 1 }, null, .{ 0, 1 }, .{ 0, 1 }, .{ 0, 1 } }, [_]bool{ true, true, false, false, true, false }, 0..) |parts, room, i| {
         const wide = i > 3;
@@ -726,15 +728,13 @@ test "hy41_tp one experts: disagreeing switches refuse the load by name" {
     }
 }
 
-test "hy41_tp one experts: a whole or cut rank holds and bills only blocks" {
+test "hy41_tp one experts: without a setting a whole or cut rank holds and bills only blocks" {
     const machine = kit.system.memoryOverrides();
     const was = machine.*;
     defer machine.* = was;
     machine.device_working_set = 1 << 40;
     bill.matrix_unit = true;
     defer bill.matrix_unit = null;
-    fast.experts.test_one = true;
-    defer fast.experts.test_one = null;
     for ([_]?[2]u32{ null, .{ 0, 1 } }) |parts| {
         var p: Pair = .{};
         try p.open(.{ .bits = 4, .released = true }, parts);

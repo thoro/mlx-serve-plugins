@@ -24,11 +24,10 @@ two Macs (`--dist tensor`). Text only. The release's own drafter, DFly2.1, is on
 ## What it needs
 
 - Two Macs joined over Thunderbolt 5 with RDMA, which needs macOS 26.2 or later. It ran on two M5 Ultra with 256 GB each. No other Mac was tried.
-- Memory: a rank holds 80 GB of weights. Where every expert is stored with 4 bits it holds the experts a second time, laid out for the matrix unit:
-  41.8 GB more, 121.7 GB together. It does so only where two contexts of 1,048,576 tokens and 20 GB of kept prompts still fit; the load says which in one line.
-  Of the head it holds the upper four bits a second time by the same rule, 0.09 GB, and says so in a line of its own.
-- Peak with the second copy, context 1,048,576, on the server of `mac-20261228`: two conversations of 998,368 tokens each, answered at the same time, took
-  156.7 GB on the first Mac and 156.6 GB on the second. The least free memory was 34 % and 28 %, nothing was swapped out and no request was refused.
+- Memory: a rank holds 80 GB of weights. Before 0.3.18 it held 4-bit experts twice, 41.8 GB more; see [the experts held once](#less-memory-the-experts-held-once).
+  Of the head it holds the upper four bits a second time where two contexts of 1,048,576 tokens and 20 GB of kept prompts still fit, 0.09 GB, and says so in a line of its own.
+- Peak of a version that held the experts twice, context 1,048,576, on the server of `mac-20261228`: two conversations of 998,368 tokens each, answered at the
+  same time, took 156.7 GB on the first Mac and 156.6 GB on the second. The least free memory was 34 % and 28 %, nothing was swapped out and no request was refused.
   With 0.3.0 on the server of `mac-20261226` the same took 190.6 GB and 173.6 GB.
 - Peak without it (builds before 0.3.0): 87 GB with a prompt of 131,000 tokens, 129.5 GB with one of 1,040,000 tokens. Three hours of serving with a context
   of 1,048,576, 32 requests at once and a prompt cache of 32 GB peaked at 126.8 GB.
@@ -104,8 +103,8 @@ tail merged into the widest pass. If a peer supports the joint launch only throu
 Each half keeps its attention, router and last expert product. If a kernel declines, the halves launch their experts apart, with
 the agreed order of sums on the link.
 
-The sorted experts of a prompt read the 64-input copy of the weights that the rounds use. `HY41TP_PROMPT_BLOCKS=0` goes back to the other copy; each
-Mac decides for itself. Words stay the same with both.
+The sorted experts of a prompt read the weights in the same 64-input blocks as the rounds. Where a load holds the experts twice, `HY41TP_PROMPT_BLOCKS=0` goes
+back to the other copy; each Mac decides for itself. Words stay the same with both.
 
 Behind a long chat the two Macs share the search of the index. `HY41TP_INDEX_SHARE=0` on either Mac turns that off on both.
 The pass must be split in two and begin with at least 32,768 tokens in the cache. In each part, the first rank picks groups
@@ -114,9 +113,12 @@ Both ranks keep every cache row. The last layer reads a single query as usual. W
 
 ### Less memory: the experts held once
 
-A load keeps the 4-bit experts twice where both fit beside two contexts of 1M tokens: as rows and as 64-input blocks. Every reader takes the blocks too.
-`HY41TP_ONE_EXPERTS=1` on both Macs keeps only those and frees 41.8 GB on each. Words stay the same. If only one Mac has it, the load ends with
-`HY41TP_ONE_EXPERTS_Mismatch`. It is off by default.
+A load holds the 4-bit experts once, as 64-input blocks. Earlier versions held them as rows too, 41.8 GB more on each Mac.
+`HY41TP_ONE_EXPERTS=0` on both Macs brings the second copy back, where it fits beside two contexts of 1M tokens and 20 GB of kept prompts. Words stay the same.
+If the two Macs differ, the load ends with `HY41TP_ONE_EXPERTS_Mismatch`.
+
+Two M5 Ultra with 256 GB each, up to 32 short chats, one load each: the peak went from 131.9 to 89.7 GB. A round took 0.23 ms longer of 15.2 for two users who
+write prose (95 % range 0.08 to 0.40) and 0.39 ms longer of 18.1 for four (0.16 to 0.61). One user, new code for two and four, and eight users showed no clear difference.
 
 ## Speed, 1 to 32 users
 
@@ -170,6 +172,7 @@ Changes for long chats and for reading. Words stay the same, but passes of 960 t
 | Both halves of a prompt pass read the experts in one launch (`HY41TP_READ_ONCE=0`) | -16.7 ms of a pass of 412 with 1,536 to 2,560 rows (-19.2 to -14.1) |
 | Prompts read the experts' 64-input copy (`HY41TP_PROMPT_BLOCKS=0`) | -11.9 ms of the same pass (-14.4 to -9.5), -9.4 of 235 with 385 to 1,535 rows (-12.1 to -6.9) |
 | Behind 32,768 tokens and more each Mac searches the index for half the rows (`HY41TP_INDEX_SHARE=0`) | first token of 4,000 new tokens behind 100,000: -31 ms of 793 (-36 to -29); behind 33,200 -11 of 780 for 4,200, -6 of 411 for 2,000 |
+| The experts are held once, not twice (`HY41TP_ONE_EXPERTS=0`) | 42 GB less on each Mac; speed [above](#less-memory-the-experts-held-once) |
 | Halves from 960 rows on, not 1,536 (with `HY41TP_READ_ONCE`) | -9 ms of 229 for 1,000 new tokens (-9 to -4), -10 of 289 for 1,200 behind 33,200 (-12 to -8) |
 
 Groups of five or more requests also use the following changes by default.

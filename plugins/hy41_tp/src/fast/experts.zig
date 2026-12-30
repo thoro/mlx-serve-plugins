@@ -14,9 +14,10 @@ const nax_header = kit.blocks.qmm.lane_qmm.HEADER;
 
 pub var test_one: ?bool = null;
 
+/// Whether a load holds the experts only as blocks. `HY41TP_ONE_EXPERTS=0` holds them as rows too, where there is room.
 pub fn oneExperts() bool {
     if (@import("builtin").is_test) if (test_one) |one| return one;
-    return std.mem.eql(u8, std.mem.span(std.c.getenv("HY41TP_ONE_EXPERTS") orelse return false), "1");
+    return enabled(if (std.c.getenv("HY41TP_ONE_EXPERTS")) |v| std.mem.span(v) else null);
 }
 
 pub const max_rows = @import("attn.zig").max_rows;
