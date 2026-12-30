@@ -44,6 +44,7 @@ const wide_tail = @import("../wide_tail.zig");
 const csort = @import("prompt/moe_csort.zig");
 const few_rows = @import("prompt/few_rows.zig");
 const forms = @import("prompt/forms.zig");
+const ride_rounds = @import("prompt/ride_rounds.zig");
 const whole_tail = @import("prompt/whole_tail.zig");
 const tkeep = @import("prompt/transient_keep.zig");
 const qtail = @import("prompt/q_tail.zig");
@@ -547,6 +548,9 @@ pub const Dsv41Model = struct {
     dec: Dec,
     /// What a step over several states adds to them (`batch.zig`).
     batch: batch.Kernels = .{},
+    /// A prompt's last chunk that waits for a round to take it, and the round that rides while it runs (prompt/ride_rounds.zig).
+    chunk: ?*ride_rounds.Chunk = null,
+    rider: ?*ride_rounds.Rider = null,
     /// The drafter's stages and heads (`dspark.zig`); null where the load does not draft.
     dspark: ?dspark.Weights = null,
     /// One-token decode's routed-gather input indices (what `gather_qmm` builds
@@ -1708,6 +1712,9 @@ fn unserved(key: []const u8) bool {
     const k = if (std.mem.startsWith(u8, key, weights_load.dsv41_text_prefix)) key[weights_load.dsv41_text_prefix.len..] else key;
     return std.mem.startsWith(u8, k, "mtp.");
 }
+
+/// Only the exact-state tests load a plugin with f32 activations.
+pub var load_act: mlx.mlx_dtype = .bfloat16;
 
 pub const InitOpts = struct {
     /// The activation dtype; tests run f32 against the f32 reference.
@@ -5169,19 +5176,176 @@ fn sharedWideAct(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !?A {
 }
 
 pub fn shared(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !A {
-    if (try sharedWideAct(sc, m, ly, x)) |act| return ly.shared[2].apply(sc, act);
+    return ly.shared[2].apply(sc, try sharedAct(sc, m, ly, x));
+}
+
+fn sharedAct(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !A {
+    if (try sharedWideAct(sc, m, ly, x)) |act| return act;
     const g, const u = if (ly.shared_gu) |*gu| blk: {
         const y = try gu.apply(sc, x);
         const n = dim(y, -1) / 2;
         break :blk .{ try sc.slice(y, -1, 0, n), try sc.slice(y, -1, n, 2 * n) };
     } else .{ try ly.shared[0].apply(sc, x), try ly.shared[1].apply(sc, x) };
     const sh = try clampedSwiglu(sc, g, u, m.cfg.dsv4_swiglu_limit);
-    return ly.shared[2].apply(sc, try sc.astype(sh, m.act));
+    return sc.astype(sh, m.act);
 }
 
 pub fn moe(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, img: A) !A {
     const r = try routePrompt(sc, m, ly, try gateLogits(sc, m, ly, x), img);
-    return tpSum(sc, m, try promptExperts(sc, m, ly, x, r.idx, r.wts));
+    const j = try Joined.of(sc, m, ly, .{ .h = x, .idx = r.idx, .wts = r.wts });
+    return tpSum(sc, m, try j.part(sc, try j.few(sc, m, ly) orelse try promptExperts(sc, m, ly, j.in.h, j.in.idx, j.in.wts), true));
+}
+
+/// What an expert launch of a prompt's last chunk reads: its rows, and behind them those of the round that rides (ride_rounds.zig).
+const Joined = struct {
+    in: SeqMoeIn,
+    own: usize,
+    rider: ?*ride_rounds.Rider = null,
+
+    /// The round joins the first launch that asks at the layer it waits at.
+    fn of(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, in: SeqMoeIn) !Joined {
+        const own = dim(in.h, 0);
+        const r = m.rider orelse return .{ .in = in, .own = own };
+        if (r.next == m.n_layers or &m.layers[r.next] != ly) return .{ .in = in, .own = own };
+        const more = try r.front(r.ctx, r.next);
+        std.debug.assert(dim(more[0], 0) == r.rows);
+        var all: [3]A = undefined;
+        for (&all, [_]A{ in.h, in.idx, in.wts }, more) |*o, a, b| o.* = try sc.concat(&.{ a, try sc.astype(b, mlx.mlx_array_dtype(a)) }, 0);
+        // A shared pass already made the prompt's activation under the gathers.
+        const act = if (in.act.ctx == null) none else try joinRows(sc, &.{ in.act, try sharedAct(sc, m, ly, try sc.slice(all[0], 0, own, own + r.rows)) });
+        return .{ .in = .{ .h = all[0], .idx = all[1], .wts = all[2], .act = act }, .own = own, .rider = r };
+    }
+
+    /// Both together on a step's launches, where a prompt's end would take them alone (few_rows.zig).
+    fn few(j: *const Joined, sc: *Scope, m: *const Dsv41Model, ly: *const Layer) !?A {
+        if (j.rider == null or (j.own > 0 and !few_rows.serves(j.own)) or dim(j.in.h, 0) > dkern.moe_nax.max_rows) return null;
+        return moeFused(sc, m, ly, j.in.h, j.in.idx, j.in.wts);
+    }
+
+    /// The prompt's rows of the part `y`; the others end the round's layer, whose launches a skewed layer (`now` false) leaves for later.
+    fn part(j: *const Joined, sc: *Scope, y: A, now: bool) !A {
+        const r = j.rider orelse return y;
+        try r.back(r.ctx, r.next, try sc.slice(y, 0, j.own, j.own + r.rows), now);
+        r.next += 1;
+        return sc.slice(y, 0, 0, j.own);
+    }
+};
+
+test "dsv41_tp ride rounds: an expert launch of both gives the prompt and the round each its own rows, once a layer" {
+    const t = std.testing;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var sc = Scope.init(t.allocator, s);
+    defer sc.deinit();
+    var rng: std.Random.DefaultPrng = .init(5);
+    const drawn = struct {
+        fn of(scope: *Scope, r: *std.Random.DefaultPrng, comptime shape: []const c_int) !A {
+            var v: [
+                blk: {
+                    var n: usize = 1;
+                    for (shape) |d| n *= @intCast(d);
+                    break :blk n;
+                }
+            ]f32 = undefined;
+            for (&v) |*x| x.* = r.random().floatNorm(f32);
+            return scope.keep(mlx.mlx_array_new_data(&v, shape.ptr, shape.len, .float32));
+        }
+    }.of;
+    var layers: [3]Layer = undefined;
+    for (&layers) |*ly| {
+        ly.shared_gu = null;
+        for (&ly.shared, [_]A{ try drawn(&sc, &rng, &.{ 6, 8 }), try drawn(&sc, &rng, &.{ 6, 8 }), try drawn(&sc, &rng, &.{ 8, 6 }) }) |*l, w| l.* = .{ .w = w };
+        ly.experts = .{ .gate = .{ .w = try drawn(&sc, &rng, &.{ 4, 6, 8 }) }, .up = .{ .w = try drawn(&sc, &rng, &.{ 4, 6, 8 }) }, .down = .{ .w = try drawn(&sc, &rng, &.{ 4, 8, 6 }) } };
+    }
+    var m: Dsv41Model = undefined;
+    m.s = s;
+    m.act = .float32;
+    m.cfg = .{ .num_experts = 4, .hidden_size = 8, .moe_intermediate_size = 6, .dsv4_swiglu_limit = 0 };
+    m.lhs_gu = none;
+    m.lhs_dn = none;
+    m.layers = &layers;
+    m.n_layers = layers.len;
+    m.moe_rows = 4;
+    m.batch = .{};
+    m.dec.moe_fp4 = std.mem.zeroes(dkern.moe_fp4.Kernels);
+    const Round = struct {
+        in: SeqMoeIn,
+        got: A = none,
+        backs: usize = 0,
+
+        fn front(ctx: *anyopaque, _: usize) anyerror![3]A {
+            const r: *@This() = @ptrCast(@alignCast(ctx));
+            return .{ r.in.h, r.in.idx, r.in.wts };
+        }
+        fn back(ctx: *anyopaque, _: usize, y: A, _: bool) anyerror!void {
+            const r: *@This() = @ptrCast(@alignCast(ctx));
+            hold(&r.got, y);
+            r.backs += 1;
+        }
+    };
+    // Several groups, and a launch past `region_rows`, need Metal.
+    const Form = enum { group, short_joins, tail, cut };
+    for (std.enums.values(Form)) |form| {
+        const L: usize = switch (form) {
+            .group => 3,
+            .short_joins => 7,
+            .tail, .cut => 5,
+        };
+        var routes: [13 * 2]i32 = undefined;
+        for (&routes, 0..) |*e, i| e.* = @intCast((i / 2 + (i % 2) * (1 + i % 3)) % 4);
+        const all: SeqMoeIn = .{ .h = try drawn(&sc, &rng, &.{ 13, 8 }), .idx = try sc.ints(&routes, &.{ 13, 2 }), .wts = try drawn(&sc, &rng, &.{ 13, 2 }) };
+        const mine = try all.slice(&sc, 0, L);
+        var round: Round = .{ .in = try all.slice(&sc, 10, 13) };
+        defer hold(&round.got, none);
+        var rider: ride_rounds.Rider = .{ .ctx = &round, .rows = 3, .front = &Round.front, .back = &Round.back };
+        m.rider = &rider;
+        defer m.rider = null;
+        var sp: Spans = undefined;
+        sp.L = L;
+        sp.span = 2;
+        sp.expert_tail = if (form == .cut) 0 else L;
+        sp.parent_rows = if (form == .cut) 2 * L else null;
+        const half = form == .tail or form == .cut;
+        if (form == .group) {
+            var ready = mine;
+            ready.act = try sharedAct(&sc, &m, &layers[0], mine.h);
+            const joined = try Joined.of(&sc, &m, &layers[0], ready);
+            try t.expect(try nearlySame(&sc, joined.in.act, try sharedAct(&sc, &m, &layers[0], joined.in.h)));
+        }
+        for (0..layers.len + 1) |step| {
+            // Another layer's launch, a drafter's stage or a second chunk's, takes nobody along.
+            const ly = &layers[step % layers.len];
+            const y = if (half) try halfExpertPart(&sc, &m, &sp, ly, mine, null, true) else try seqExpertGroups(&sc, &m, &sp, ly, mine);
+            const alone = try moePartial(&sc, &m, ly, mine.h, mine.idx, mine.wts);
+            try t.expect(try nearlySame(&sc, y, alone));
+            try t.expectEqual(@min(step + 1, layers.len), rider.next);
+            try t.expectEqual(rider.next, round.backs);
+            if (step < layers.len) try t.expect(try nearlySame(&sc, round.got, try moePartial(&sc, &m, ly, round.in.h, round.in.idx, round.in.wts)));
+        }
+        // A half that lets nobody ride leaves the round where it waits.
+        if (half) {
+            rider.next = 0;
+            _ = try halfExpertPart(&sc, &m, &sp, &layers[0], mine, null, false);
+            try t.expectEqual(0, rider.next);
+        }
+    }
+}
+
+/// For a test: the same shape and no word further apart than f32 rounding.
+fn nearlySame(sc: *Scope, a: A, b: A) !bool {
+    if (!std.mem.eql(c_int, mlx.getShape(a), mlx.getShape(b))) return false;
+    for ([_]A{ a, b }) |x| try mlx.check(mlx.mlx_array_eval(x));
+    var own: [2]A = undefined;
+    for (&own, [_]A{ a, b }) |*o, x| {
+        var c = mlx.mlx_array_new();
+        o.* = try sc.res(mlx.mlx_contiguous(&c, try sc.astype(x, .float32), false, sc.s), &c);
+        try mlx.check(mlx.mlx_array_eval(o.*));
+    }
+    const n = mlx.mlx_array_size(a);
+    const x = (mlx.mlx_array_data_float32(own[0]) orelse return error.NoData)[0..n];
+    const y = (mlx.mlx_array_data_float32(own[1]) orelse return error.NoData)[0..n];
+    for (x, y) |u, v| if (!(@abs(u - v) <= 1e-4 * (1 + @abs(v)))) return false;
+    return true;
 }
 
 /// `moePartial` of a prompt's piece, on a step's launches where it has few rows (few_rows.zig) and they serve the layer.
@@ -6444,6 +6608,10 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const 
     const c = &m.cfg;
     const L = ids.len;
     const tail = cedTail(m, st, L, want);
+    // An encode-only pass omits decoder layers.
+    const rider = m.rider;
+    if (want == .encode) m.rider = null;
+    defer m.rider = rider;
     if (st.decoder_stale and want != .encode and tail == null) return error.Dsv41DecodeOnStaleState;
     m.ablation = try .one(gpa, st);
     defer m.ablation.close(gpa);
@@ -6750,10 +6918,10 @@ const Half = struct {
     }
 
     /// The experts' part (`halfExperts`); `expertSum` starts its sum.
-    fn expertPart(h: *const Half, sc: *Scope, m: *Dsv41Model, li: usize, in: SeqMoeIn) !A {
+    fn expertPart(h: *const Half, sc: *Scope, m: *Dsv41Model, li: usize, in: SeqMoeIn, rides: bool) !A {
         var tmp = Scope.init(sc.a, sc.s);
         defer tmp.deinit();
-        return sc.keep(tmp.out(try halfExperts(&tmp, m, &h.sp, li, in)));
+        return sc.keep(tmp.out(try halfExperts(&tmp, m, &h.sp, li, in, rides)));
     }
 
     fn expertSum(h: *const Half, sc: *Scope, m: *Dsv41Model, part: A) !A {
@@ -6841,10 +7009,10 @@ fn runHalfLayers(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const 
         // A's experts run in two parts with B's FFN side between them. B's attention sum crosses under A's gate
         // and up gathers, and B's MoE input and routes cross under A's down gathers. A's MoE sum then crosses
         // under B's gate and up gathers. The words are the same: only the order of work and collectives changes.
-        const part_a = try a.expertPart(&sc, m, li, route_a.in);
+        const part_a = try a.expertPart(&sc, m, li, route_a.in, false);
         const route_b = try seqRoutes(&sc, m, &b.sp, li, b.rows, pre_b.x, attn_b, &pre_b.pa.sp);
         const moe_a = try a.expertSum(&sc, m, part_a);
-        const part_b = try b.expertPart(&sc, m, li, route_b.in);
+        const part_b = try b.expertPart(&sc, m, li, route_b.in, true);
 
         try seqFinish(&sc, &a.sp, a.rows, route_a.pf, moe_a, last and ced == null);
 
@@ -7561,10 +7729,18 @@ fn seqExpertGroups(sc: *Scope, m: *const Dsv41Model, sp: *const Spans, ly: *cons
     // A short last group joins the one before it.
     const joins = tailRides(sp.L, sp.L / group * group);
     if (in.act.ctx != null) {
-        if (try combineEpiWeight(sc, m, ly, in.h)) |w| return moePrefillEpi(sc, m, ly, in.h, in.idx, in.wts, in.act, w, null);
-        return moePrefillHeads(sc, m, ly, in.h, in.idx, in.wts, try ly.shared[2].apply(sc, in.act), null);
+        const j = try Joined.of(sc, m, ly, in);
+        const x = j.in;
+        const part = if (try combineEpiWeight(sc, m, ly, x.h)) |w|
+            try moePrefillEpi(sc, m, ly, x.h, x.idx, x.wts, x.act, w, null)
+        else
+            try moePrefillHeads(sc, m, ly, x.h, x.idx, x.wts, try ly.shared[2].apply(sc, x.act), null);
+        return j.part(sc, part, true);
     }
-    if (sp.L <= group or (joins and sp.L < 2 * group)) return moePartial(sc, m, ly, in.h, in.idx, in.wts);
+    if (sp.L <= group or (joins and sp.L < 2 * group)) {
+        const j = try Joined.of(sc, m, ly, in);
+        return j.part(sc, try moePartial(sc, m, ly, j.in.h, j.in.idx, j.in.wts), true);
+    }
     const parts = try sc.a.alloc(A, (sp.L + group - 1) / group - @intFromBool(joins));
     defer sc.a.free(parts);
     for (parts, 0..) |*part, g| {
@@ -7574,35 +7750,51 @@ fn seqExpertGroups(sc: *Scope, m: *const Dsv41Model, sp: *const Spans, ly: *cons
         var gsc = Scope.init(sc.a, sc.s);
         defer gsc.deinit();
         const group_in = try in.slice(&gsc, lo, hi);
-        part.* = try sc.keep(gsc.out(try moePartial(&gsc, m, ly, group_in.h, group_in.idx, group_in.wts)));
+        const j: Joined = if (g + 1 == parts.len) try .of(&gsc, m, ly, group_in) else .{ .in = group_in, .own = hi - lo };
+        part.* = try sc.keep(gsc.out(try j.part(&gsc, try moePartial(&gsc, m, ly, j.in.h, j.in.idx, j.in.wts), true)));
     }
     return joinRows(sc, parts);
 }
 
-/// `heads`: see `moePrefillHeads`.
-fn halfExpertPart(sc: *Scope, m: *const Dsv41Model, sp: *const Spans, ly: *const Layer, in: SeqMoeIn, heads: ?*std.ArrayList(A)) !A {
+/// `heads`: see `moePrefillHeads`. `rides`: a round's rows may join, in the rows the launch is padded by or in the tail's.
+fn halfExpertPart(sc: *Scope, m: *const Dsv41Model, sp: *const Spans, ly: *const Layer, in: SeqMoeIn, heads: ?*std.ArrayList(A), rides: bool) !A {
     const rows = sp.L - sp.expert_tail;
-    if (rows == 0) return moePartialHeads(sc, m, ly, in.h, in.idx, in.wts, heads);
-    const wide = if (sp.expert_tail == 0) in else try in.slice(sc, 0, rows);
-    // Short halves keep their own tile height. Padding a 1024-row
-    // half to 4096 here would erase the point of moving the cut.
+    // A short cut keeps its own tile height, so padding cannot take the round.
     const width = if (sp.parent_rows != null) rows else halfExpertWidth(m, rows, sp.span);
+    if (rides) if (m.rider) |r| if (sp.expert_tail == 0) {
+        const fits = width >= rows + r.rows;
+        const none_of_it: SeqMoeIn = try in.slice(sc, 0, 0);
+        const j = try Joined.of(sc, m, ly, if (fits) in else none_of_it);
+        if (j.rider != null and fits) {
+            const all = try moePartialHeads(sc, m, ly, try padRows(sc, j.in.h, width), try padRows(sc, j.in.idx, width), try padRows(sc, j.in.wts, width), heads);
+            return j.part(sc, all, false);
+        }
+        // No room: the round's rows run on a step's launches, as they do alone.
+        if (j.rider != null) _ = try j.part(sc, try j.few(sc, m, ly) orelse try moePartial(sc, m, ly, j.in.h, j.in.idx, j.in.wts), false);
+    };
+    if (rows == 0) return tailPart(sc, m, ly, in, heads, rides);
+    const wide = if (sp.expert_tail == 0) in else try in.slice(sc, 0, rows);
     const h = try padRows(sc, wide.h, width);
     const idx = try padRows(sc, wide.idx, width);
     const wts = try padRows(sc, wide.wts, width);
     const all = try moePartialHeads(sc, m, ly, h, idx, wts, heads);
     const part = if (rows == width) all else try sc.slice(all, 0, 0, rows);
     if (sp.expert_tail == 0) return part;
-    const tail = try in.slice(sc, rows, sp.L);
-    return sc.concat(&.{ part, try moePartialHeads(sc, m, ly, tail.h, tail.idx, tail.wts, heads) }, 0);
+    return sc.concat(&.{ part, try tailPart(sc, m, ly, try in.slice(sc, rows, sp.L), heads, rides) }, 0);
+}
+
+/// The expert launch of a half's last rows, which are a call of their own.
+fn tailPart(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, tail: SeqMoeIn, heads: ?*std.ArrayList(A), rides: bool) !A {
+    const j: Joined = if (rides) try .of(sc, m, ly, tail) else .{ .in = tail, .own = dim(tail.h, 0) };
+    return j.part(sc, try moePartialHeads(sc, m, ly, j.in.h, j.in.idx, j.in.wts, heads), false);
 }
 
 /// A half's expert part, built but not summed. Its gate and up gathers are committed now, so GPU work committed before
 /// its sum runs ahead of its down gathers and its shared expert.
-fn halfExperts(sc: *Scope, m: *Dsv41Model, sp: *const Spans, li: usize, in: SeqMoeIn) !A {
+fn halfExperts(sc: *Scope, m: *Dsv41Model, sp: *const Spans, li: usize, in: SeqMoeIn, rides: bool) !A {
     var heads: std.ArrayList(A) = .empty;
     defer heads.deinit(sc.a);
-    const part = try halfExpertPart(sc, m, sp, &m.layers[li], in, &heads);
+    const part = try halfExpertPart(sc, m, sp, &m.layers[li], in, &heads, rides);
     try asyncEvalAll(heads.items);
     return part;
 }

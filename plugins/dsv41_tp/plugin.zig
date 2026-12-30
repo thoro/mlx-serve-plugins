@@ -24,6 +24,7 @@ const early_work = @import("src/deepseek_v41/start.zig");
 const narrow = @import("src/deepseek_v41/narrow.zig");
 const group_index = @import("src/deepseek_v41/group_index.zig");
 const few_rows = @import("src/deepseek_v41/prompt/few_rows.zig");
+const ride_rounds = @import("src/deepseek_v41/prompt/ride_rounds.zig");
 const held_rows = @import("src/deepseek_v41/prompt/held_rows.zig");
 const one_buffer = @import("src/deepseek_v41/prompt/one_buffer.zig");
 const prompt_forms = @import("src/deepseek_v41/prompt/forms.zig");
@@ -540,6 +541,18 @@ const Beside = packed struct(u8) {
     };
 };
 
+/// The index setting occupied a byte on its own. Both fields keep a code for an invalid value.
+const IndexAndRide = packed struct(u8) {
+    index: u2,
+    ride: u2,
+    _: u4 = 0,
+
+    const names = .{
+        .{ "index", "DSV41TP_INDEX" },
+        .{ "ride", "DSV41TP_RIDE_ROUNDS" },
+    };
+};
+
 /// And one more byte of such settings.
 const More = packed struct(u8) {
     rows_once: u2,
@@ -578,7 +591,7 @@ fn agreeToLoad(mine: Readiness, drafts: bool, out: *Verdict) !?usize {
     const few = narrow.read();
     const ahead = gap.read();
     const grouped = early_work.readTogether();
-    const by_kind = group_index.read();
+    const by_kind: IndexAndRide = .{ .index = @truncate(group_index.read()), .ride = @truncate(ride_rounds.read()) };
     const switches = [4]u8{ early, few, ahead, grouped };
     const third: More = .{ .rows_once = @truncate(prefix_cache.read()), .whole_tail = @truncate(whole_tail.read()), .drawn = @truncate(drawn.read()), .index_shared = @truncate(group_index.readShared()) };
     const later: Later = .{
@@ -588,7 +601,7 @@ fn agreeToLoad(mine: Readiness, drafts: bool, out: *Verdict) !?usize {
         .row_steps = @truncate(row_steps.read()),
     };
     const beside: Beside = .{ .drafts = drafts, .held_rows = @truncate(held_rows.read()), .one_buffer = @truncate(one_buffer.read()), .prompt_forms = @truncate(prompt_forms.read()) };
-    const more = [4]u8{ @bitCast(beside), by_kind, @bitCast(third), @bitCast(later) };
+    const more = [4]u8{ @bitCast(beside), @bitCast(by_kind), @bitCast(third), @bitCast(later) };
     const row = [check_words]i32{ check_magic, @bitCast(plan_word), @bitCast(more), expert_vote.Setting.requested().word(), kernels[0], kernels[1], @bitCast(switches), @backingInt(mine) };
     var all: [2 * check_words]i32 = undefined;
     try gatherWords(&row, &all);
@@ -602,11 +615,7 @@ fn agreeToLoad(mine: Readiness, drafts: bool, out: *Verdict) !?usize {
             return null;
         }
         const theirs_more: [4]u8 = @bitCast(peer[2]);
-        if (theirs_more[1] != by_kind or by_kind == group_index.unknown) {
-            out.* = Verdict.refuse(.unsupported, "dsv41_tp: DSV41TP_INDEX must be 0 or 1, the same on both Macs");
-            return null;
-        }
-        inline for (.{ third, later, beside }, theirs_more[2..4].* ++ theirs_more[0..1].*) |here, byte| {
+        inline for (.{ by_kind, third, later, beside }, theirs_more[1..4].* ++ theirs_more[0..1].*) |here, byte| {
             const there: @TypeOf(here) = @bitCast(byte);
             inline for (@TypeOf(here).names) |x| if (@field(there, x[0]) != @field(here, x[0]) or @field(here, x[0]) > 1) {
                 out.* = Verdict.refuse(.unsupported, "dsv41_tp: " ++ x[1] ++ " must be 0 or 1, the same on both Macs");
@@ -677,7 +686,7 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream, rank: u32) !*Model {
     dsv41.clusterHooks().tp_sum = collective(.sum);
     dsv41.clusterHooks().tp_gather = collective(.gather);
     errdefer dsv41.clusterHooks().* = .{};
-    m.mdl = try dsv41.init(gpa, &m.cfg, &m.weights, s, .{ .tp = sh, .pack_dir = dir, .drafts = drafting(ctx) });
+    m.mdl = try dsv41.init(gpa, &m.cfg, &m.weights, s, .{ .act = dsv41.load_act, .tp = sh, .pack_dir = dir, .drafts = drafting(ctx) });
     kit.log.info("dsv41_tp: one row's launches that ring and wait for the link themselves: {s}\n", .{if (inside.counts() != null) "on; one that waits for about 2.7 s gives up and both servers end, but for the first 2,000 waits, the layers in front of a table the host waits for, and steps of several rows" else "off, this server's MLX has none"});
     return m;
 }
@@ -1235,7 +1244,8 @@ fn draftStepGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.Forward
     if (m.n_open != 0) return Verdict.refuse(.failed, "dsv41_tp: a verify is still open");
     const served = groupServed(m, fs[0..n]);
     if (!served.isOk()) return served;
-    m.split.follow(tables.serves(n));
+    // A round inside a prompt keeps the pass's buffer limits on both ranks.
+    m.split.follow(m.mdl.chunk == null and tables.serves(n));
     defer m.split.follow(false);
     if (plainOnly(fs[0..n])) {
         for (fs[0..n], m.open[0..n]) |*f, *r| r.* = .{ .slot = f.slots.slice()[0], .st = undefined, .ids = undefined };
@@ -1382,7 +1392,8 @@ fn stepRounds(m: *Model, fs: []const abi.Forward, outs: []abi.ForwardOut) !void 
     var picks: [round.max_slots]A = undefined;
     const ids = picks[0..fs.len];
     round_gaps.begin();
-    const many = row_steps.serves(fs.len);
+    // A round timed with a prompt chunk would overprice its rows.
+    const many = m.mdl.chunk == null and row_steps.serves(fs.len);
     const t0 = if (many) round_gaps.now() else 0;
     var work: drawn.Work = .{};
     defer work.clear();
@@ -1622,13 +1633,50 @@ fn checkRanksAgree(ids: []const u32, pics: []const u64, want: abi.Logits, whole:
 fn runArmed(m: *Model, f: *const abi.Forward, slot: u32, ids: []const u32, pos: usize, whole: bool, progress: ?*u64, pics: images.Rows) !A {
     const st = m.at(slot, pos) orelse if (pos == 0) try m.start(slot) else return error.Dsv41TpPosition;
     try ablation.arm(m.mdl, st, f, 0);
-    return run(m, slot, ids, pos, f.logits, whole, progress, pics);
+    return run(m, slot, ids, pos, f.logits, whole, progress, pics, ride_rounds.offered(f));
+}
+
+/// The host can re-enter for other slots, so only hold the prompt state, never a pointer into the slots map.
+const LastChunk = struct {
+    mdl: *dsv41.Dsv41Model,
+    st: *dsv41.State,
+    ids: []const u32,
+
+    fn go(ctx: *anyopaque) anyerror!void {
+        const c: *LastChunk = @ptrCast(@alignCast(ctx));
+        try dsv41.extendPrompt(c.mdl, gpa, c.st, c.ids, 1, .{});
+    }
+
+    fn inCompany(c: *LastChunk, company: *const ride_rounds.Company, behind: bool, draft_picks: A) !void {
+        if (behind or draft_picks.ctx != null) {
+            // A short continuation may have skipped the prompt gather. Finish the drafts' exchanges
+            // and any earlier chunks before handing over the link, keeping the picks for the round.
+            var ev: std.ArrayList(A) = .empty;
+            defer ev.deinit(gpa);
+            if (draft_picks.ctx != null) try ev.append(gpa, draft_picks);
+            if (behind) for (c.st.layers) |*ls| try dsv41.appendLayerState(gpa, &ev, ls);
+            try dsv41.evalAll(ev.items);
+        }
+        var chunk: ride_rounds.Chunk = .{ .ctx = c, .run = &go };
+        c.mdl.chunk = &chunk;
+        {
+            defer c.mdl.chunk = null;
+            if (!company.round(company.ctx).isOk()) return error.Dsv41CompanyLost;
+        }
+        try chunk.finish();
+    }
+};
+
+fn companyFor(m: *const Model, st: *const dsv41.State, company: ?*const ride_rounds.Company, rows: usize) ?*const ride_rounds.Company {
+    const c = company orelse return null;
+    if (st.ablation != null or m.n_open != 0 or m.mdl.chunk != null or !ride_rounds.asks(c.decoding, rows)) return null;
+    return c;
 }
 
 /// One slot's rows at `pos`. A fresh prompt runs as the server's own pair runs it: every id but the last in chunks, the last
 /// as a step of its own, with the ids before it from where the host saves the prompt (`prefix.Capture.at`). `whole`: as
 /// `dsv41.armPrompt`'s. `pics`: the rows of the ids' picture positions.
-fn run(m: *Model, slot: u32, ids: []const u32, pos: usize, want: abi.Logits, whole: bool, progress: ?*u64, pics: images.Rows) !A {
+fn run(m: *Model, slot: u32, ids: []const u32, pos: usize, want: abi.Logits, whole: bool, progress: ?*u64, pics: images.Rows, company: ?*const ride_rounds.Company) !A {
     const mdl = m.mdl;
     const st = m.at(slot, pos) orelse if (pos == 0) try m.start(slot) else return error.Dsv41TpPosition;
     const pending = st.prefix.prompt;
@@ -1644,7 +1692,11 @@ fn run(m: *Model, slot: u32, ids: []const u32, pos: usize, want: abi.Logits, who
         while (at < prefix) {
             const end = dsv41.chunkEnd(mdl, pos + at, pos + prefix) - pos;
             const chunk, left = try left.split(&sc, if (left.keys.len > 0) mdl.imageRows(ids[at..end]) else 0);
-            try dsv41.extendPrompt(mdl, gpa, st, ids[at..end], prefix + 1 - end, chunk);
+            const host = if (end == prefix and pics.keys.len == 0) companyFor(m, st, company, end - at) else null;
+            if (host) |c| {
+                var last: LastChunk = .{ .mdl = mdl, .st = st, .ids = ids[at..end] };
+                try last.inCompany(c, at != 0, m.ahead.picked);
+            } else try dsv41.extendPrompt(mdl, gpa, st, ids[at..end], prefix + 1 - end, chunk);
             at = end;
             if (progress) |p| @atomicStore(u64, p, at, .monotonic);
         }
@@ -1915,6 +1967,7 @@ test "dsv41_tp: one rank's refusal refuses the load on both, by name, before a w
     defer early_work.set(false);
     defer narrow.set(false);
     defer group_index.set(false);
+    defer ride_rounds.set(true);
     defer few_rows.set(false);
     defer held_rows.set(false);
     defer one_buffer.set(false);
@@ -1957,6 +2010,11 @@ test "dsv41_tp: one rank's refusal refuses the load on both, by name, before a w
     try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
     try testing.expectEqual(Verdict.Code.unsupported, out.code);
     try testing.expect(std.mem.indexOf(u8, out.why.slice(), "DSV41TP_INDEX") != null);
+    out = .ok;
+    dist.all_gather = fakeGatherAt(check_words - 3, 1 << 10);
+    try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
+    try testing.expectEqual(Verdict.Code.unsupported, out.code);
+    try testing.expect(std.mem.indexOf(u8, out.why.slice(), "DSV41TP_RIDE_ROUNDS") != null);
     inline for ([_][]const u8{ "DSV41TP_ROWS_ONCE", "DSV41TP_WHOLE_TAIL", "DSV41TP_DRAWN", "DSV41TP_INDEX_SHARED" }, 0..) |x, i| {
         out = .ok;
         dist.all_gather = fakeGatherAt(check_words - 3, 1 << (16 + 2 * i));
@@ -2140,6 +2198,7 @@ test "dsv41_tp: two Macs that would pick different kernels refuse the load by na
     defer early_work.set(false);
     defer narrow.set(false);
     defer group_index.set(false);
+    defer ride_rounds.set(true);
     defer few_rows.set(false);
     defer held_rows.set(false);
     defer one_buffer.set(false);
@@ -2233,13 +2292,17 @@ const Driven = struct {
     /// A text step. Like the plugin's own `forward`, it lets an early layer 0 go.
     pub fn forward(m: *plugin_file.Model, slot: u32, ids: []const u32, pos: usize, want: abi.Logits, progress: ?*u64) !A {
         m.letGo();
-        return run(m, slot, ids, pos, want, false, progress, .{});
+        return run(m, slot, ids, pos, want, false, progress, .{}, null);
+    }
+    pub fn hosting(m: *plugin_file.Model, slot: u32, ids: []const u32, pos: usize, company: ?*const ride_rounds.Company) !A {
+        m.letGo();
+        return run(m, slot, ids, pos, .last_row, false, null, .{}, company);
     }
     /// A prompt step with `media` at its picture positions, the last row's logits.
     pub fn seen(m: *plugin_file.Model, slot: u32, ids: []const u32, pos: usize, media_rows: A) !A {
         var pics = try m.pictures(ids, media_rows);
         defer pics.deinit(gpa);
-        return run(m, slot, ids, pos, .last_row, false, null, pics);
+        return run(m, slot, ids, pos, .last_row, false, null, pics, null);
     }
 };
 const plugin_file = @This();
@@ -2284,6 +2347,26 @@ test "dsv41_tp drawn replies: 1,500 rounds through step_group keep the model's o
 
 test "dsv41_tp drawn solo GPU: same replies as host settlement across two live ranks" {
     try law_test.replies(Driven, true);
+}
+
+test "dsv41_tp ride rounds: a round inside a prompt's last chunk leaves every request where its own pass does" {
+    try pair_test.rideRounds(Driven, fixture.v41EngramDsparkFiles, "fixtures/ride_rounds_engram.bin");
+}
+
+test "dsv41_tp ride rounds: the same on the release kernels" {
+    try pair_test.rideRounds(Driven, fixture.v41ReleaseDsparkFiles, "fixtures/ride_rounds_release.bin");
+}
+
+test "dsv41_tp ride rounds: the measure lets rounding pass" {
+    try pair_test.rideRoundsRounded(Driven, fixture.v41EngramDsparkFiles, "fixtures/ride_rounds_engram.bin", 1);
+}
+
+test "dsv41_tp ride rounds: in exact arithmetic a round inside leaves what the passes apart leave" {
+    try pair_test.rideRoundsExact(Driven, fixture.v41EngramDsparkFiles, "fixtures/ride_rounds_engram.bin", false);
+}
+
+test "dsv41_tp ride rounds: the same in exact arithmetic on the release's pack" {
+    try pair_test.rideRoundsExact(Driven, fixture.v41ReleaseDsparkFiles, "fixtures/ride_rounds_release.bin", true);
 }
 
 test "dsv41_tp group: CPU ranks agree on mixed drafts and rewind each slot to its own prefix" {

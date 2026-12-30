@@ -21,6 +21,7 @@ const engram = @import("engram.zig");
 const round_gaps = @import("round_gaps.zig");
 const round = @import("round.zig");
 const row_steps = @import("row_steps.zig");
+const ride_rounds = @import("prompt/ride_rounds.zig");
 const engram_wide = @import("engram_wide.zig");
 const engram_parts = @import("engram_parts.zig");
 const sampled = @import("sampled.zig");
@@ -597,7 +598,9 @@ fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u
     const prefetch: ?*engram.Prefetch = if (m.engrams.len > 0 and late == null) try .start(gpa, tables[0..m.engrams.len], &.{.{ .at = 0, .len = N, .ids = eng_ids }}, cols, N) else null;
     defer if (prefetch) |pf| pf.finish();
     round_gaps.mark(.reading);
-    var flight: dsv41.EngramFlight = .{ .layers = m.engrams, .price = if (plain == null and row_steps.serves(slots)) &m.batch.price else null };
+    // A prompt's chunk that waits runs inside this trunk. An ablation belongs to one pass, so rows under one leave it.
+    const chunk: ?*ride_rounds.Chunk = if (m.chunk) |c| (if (c.state == .waits and begun == null and m.ablation.parts.len == 0 and slots >= ride_rounds.least_writers) c else null) else null;
+    var flight: dsv41.EngramFlight = .{ .layers = m.engrams, .price = if (chunk == null and plain == null and row_steps.serves(slots)) &m.batch.price else null };
     defer flight.deinit();
 
     var held: [4]A = @splat(none);
@@ -633,7 +636,19 @@ fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u
     if (first > 0) try sp.sendEngram(first - 1);
     // The first layer whose states no evaluation has been asked for.
     var behind = first;
-    for (first..m.n_layers) |li| {
+    // Behind a prompt's chunk: the layers it left.
+    var from = first;
+    if (chunk) |c| {
+        var ride: Ride = .{ .m = m, .gpa = gpa, .b = &b, .few = few, .ev = &ev, .behind = &behind };
+        defer ride.close();
+        var rider: ride_rounds.Rider = .{ .ctx = &ride, .rows = N, .front = &Ride.front, .back = &Ride.back };
+        m.rider = &rider;
+        defer m.rider = null;
+        try c.go();
+        from = rider.next;
+        ride_rounds.note(N, from, m.n_layers);
+    }
+    for (from..m.n_layers) |li| {
         // The prefetch reader is already running. Layer zero can use its own
         // inputs before the packet for layer one becomes available.
         const overlap = li == 0 and prefetch != null and m.engrams[0].layer == 1 and mlx.streamIsGpu(m.s);
@@ -642,15 +657,7 @@ fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u
         defer sc.deinit();
         try layer(&sc, m, &b, li, overlap);
         // As one request's step: the layers go to the GPU as they are built. The step's end takes what is left.
-        if (!dsv41.handsOver(m, few, li - first)) continue;
-        ev.clearRetainingCapacity();
-        try ev.appendSlice(gpa, &.{ sp.xs[0], sp.pres[0] });
-        for (states, b.topks[0..N], b.cands[0..N], 0..) |st, t, c, k| {
-            for ([_]A{ t, c }) |x| if (x.ctx != null) try ev.append(gpa, x);
-            if (k + 1 == N or states[k + 1] != st) for (st.layers[behind .. li + 1]) |*ls| try dsv41.appendLayerState(gpa, &ev, ls);
-        }
-        behind = li + 1;
-        try dsv41.asyncEvalAll(ev.items);
+        if (dsv41.handsOver(m, few, li - first)) try handOver(gpa, &b, &ev, &behind, li + 1);
     }
 
     var sc = Scope.init(gpa, m.s);
@@ -694,19 +701,60 @@ fn headRows(sc: *Scope, m: *const Model, b: *const Step) !A {
     return dsv41.headOf(sc, m, try dsv41.hcCollapse(sc, b.sp.xs[0], b.sp.pres[0]));
 }
 
+/// The layers from `behind` up to `end`, all built, go to the GPU.
+fn handOver(gpa: std.mem.Allocator, b: *const Step, ev: *std.ArrayList(A), behind: *usize, end: usize) !void {
+    const N = b.states.len;
+    ev.clearRetainingCapacity();
+    try ev.appendSlice(gpa, &.{ b.sp.xs[0], b.sp.pres[0] });
+    for (b.states, b.topks[0..N], b.cands[0..N], 0..) |st, t, c, k| {
+        for ([_]A{ t, c }) |x| if (x.ctx != null) try ev.append(gpa, x);
+        if (k + 1 == N or b.states[k + 1] != st) for (st.layers[behind.*..end]) |*ls| try dsv41.appendLayerState(gpa, ev, ls);
+    }
+    behind.* = end;
+    try dsv41.asyncEvalAll(ev.items);
+}
+
+/// The trunk's layers as a prompt's chunk runs them inside its own, a layer in two parts around the experts of both (prompt/ride_rounds.zig).
+const Ride = struct {
+    m: *Model,
+    gpa: std.mem.Allocator,
+    b: *Step,
+    few: bool,
+    ev: *std.ArrayList(A),
+    behind: *usize,
+    /// The layer between its two parts.
+    sc: ?Scope = null,
+    ffn: [7]A = undefined,
+
+    fn close(r: *Ride) void {
+        if (r.sc) |*sc| sc.deinit();
+        r.sc = null;
+    }
+
+    fn front(ctx: *anyopaque, li: usize) anyerror![3]A {
+        const r: *Ride = @ptrCast(@alignCast(ctx));
+        std.debug.assert(r.sc == null);
+        if (r.behind.* < li and !r.few) try handOver(r.gpa, r.b, r.ev, r.behind, li);
+        try r.b.sp.sendEngram(li);
+        r.sc = Scope.init(r.gpa, r.m.s);
+        r.ffn = try toExperts(&r.sc.?, r.m, r.b, li);
+        return r.ffn[4..7].*;
+    }
+
+    fn back(ctx: *anyopaque, li: usize, part: A, now: bool) anyerror!void {
+        const r: *Ride = @ptrCast(@alignCast(ctx));
+        defer r.close();
+        try behindExperts(&r.sc.?, r.m, r.b, r.ffn[0..4], part);
+        if (now and dsv41.handsOver(r.m, r.few, li)) try handOver(r.gpa, r.b, r.ev, r.behind, li + 1);
+    }
+};
+
 /// Layer `li` over every request's row: `dsv41.block` with its two sums joined.
 /// `overlap`: the wait for the next layer's Engram packet runs behind this layer's experts.
 fn layer(sc: *Scope, m: *Model, b: *Step, li: usize, overlap: bool) !void {
     const ly = &m.layers[li];
     const sp = b.sp;
-    const x = try engramIn(sc, m, sp, li);
-    if (b.targets > 0) if (m.dspark.?.target(li)) |t| {
-        dsv41.hold(&b.main[t], try dspark.mainRow(sc, m, x));
-    };
-    var sa: Split = undefined;
-    const ao = try fusedAttention(sc, m, b, li, x, &sa) orelse try rowAttention(sc, m, b, li, x, &sa);
-    const attended = try ablation.attn(sc, m, li, try dsv41.tpDecodeSum(sc, m, ao));
-    const p = try ffnIn(sc, m, li, x, attended, &sa, b.slots);
+    const p = try toExperts(sc, m, b, li);
     const experts = (if (m.batch.moe_nax != null and sp.L > dsv41.tp_moe_cap) try expertRows(sc, m, ly, p[4..7], dkern.moe_nax.max_rows) else null) orelse
         try expertRows(sc, m, ly, p[4..7], dsv41.tp_moe_cap) orelse
         (if (sp.L > dkern.moe_fp4.max_rows) try expertRows(sc, m, ly, p[4..7], dkern.moe_fp4.max_rows) else null) orelse
@@ -717,9 +765,27 @@ fn layer(sc: *Scope, m: *Model, b: *Step, li: usize, overlap: bool) !void {
         round_gaps.mark(.experts);
         try sp.sendEngram(li);
     }
+    try behindExperts(sc, m, b, p[0..4], experts);
+}
+
+/// Layer `li` up to its experts, as `ffnIn` leaves it: the FFN's stream and mix, then the experts' input, routes and weights.
+fn toExperts(sc: *Scope, m: *Model, b: *Step, li: usize) ![7]A {
+    const sp = b.sp;
+    const x = try engramIn(sc, m, sp, li);
+    if (b.targets > 0) if (m.dspark.?.target(li)) |t| {
+        dsv41.hold(&b.main[t], try dspark.mainRow(sc, m, x));
+    };
+    var sa: Split = undefined;
+    const ao = try fusedAttention(sc, m, b, li, x, &sa) orelse try rowAttention(sc, m, b, li, x, &sa);
+    const attended = try ablation.attn(sc, m, li, try dsv41.tpDecodeSum(sc, m, ao));
+    return ffnIn(sc, m, li, x, attended, &sa, b.slots);
+}
+
+/// The layer's end: the ranks' parts summed and folded into the stream, `ffn` as `toExperts` left its first four.
+fn behindExperts(sc: *Scope, m: *const Model, b: *Step, ffn: *const [4]A, experts: A) !void {
     const mixed = try dsv41.tpDecodeSum(sc, m, experts);
-    dsv41.hold(&sp.xs[0], try dsv41.hcExpand(sc, p[0], mixed, &.{ .pre = p[1], .post = p[2], .comb = p[3] }));
-    dsv41.hold(&sp.pres[0], p[1]);
+    dsv41.hold(&b.sp.xs[0], try dsv41.hcExpand(sc, ffn[0], mixed, &.{ .pre = ffn[1], .post = ffn[2], .comb = ffn[3] }));
+    dsv41.hold(&b.sp.pres[0], ffn[1]);
 }
 
 /// This rank's experts over every row's normed input, routes and weights `h`, at most `most` rows a launch; null where the

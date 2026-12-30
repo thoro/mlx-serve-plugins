@@ -362,6 +362,8 @@ pub fn replies(comptime P: type, comptime solo: bool) !void {
         mdl.n_layers = 0;
         mdl.span = dsv41.SPAN;
         mdl.ced_split = null;
+        mdl.chunk = null;
+        mdl.rider = null;
         mdl.batch = .{};
         mdl.engrams = &.{};
         mdl.hash = .{ .n_layers = 0, .max_ngram = 2, .heads = 1, .pad = 0 };
