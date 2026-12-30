@@ -32,8 +32,9 @@ pub const most_masks = 512;
 /// the stream mix in the text that wide rounds have. A round of 9 to 384 rows has those two products beside the router, too.
 /// `rows_first`: a prompt's pass sends the tables' rows and its first launch off before the rest of its first layer is built.
 /// `ride_rounds`: a writers' round reads its experts in a prompt pass's launches, where the host offers one (`ride.zig`).
-pub const Lever = enum(u4) { host_places = 0, read_once = 1, prompt_blocks = 2, index_share = 3, rows_first = 4, ride_rounds = 5, few_rows = 6, route_scan = 7, expert_stream = 8, absorb_four = 9, expert_words = 10, engram_rows = 11, wide_products = 13, draft_halves = 14 };
-const every: u32 = 0b1111111 | 1 << 7 | 1 << 8 | 1 << 9 | 1 << 10 | 1 << 11 | 1 << 13 | 1 << 14 | 1 << 15;
+/// `ride_short`, beside that one: in a pass of 129 to 959 rows too.
+pub const Lever = enum(u4) { host_places = 0, read_once = 1, prompt_blocks = 2, index_share = 3, rows_first = 4, ride_rounds = 5, few_rows = 6, route_scan = 7, expert_stream = 8, absorb_four = 9, expert_words = 10, engram_rows = 11, ride_short = 12, wide_products = 13, draft_halves = 14 };
+const every: u32 = 0b1111111 | 1 << 7 | 1 << 8 | 1 << 9 | 1 << 10 | 1 << 11 | 1 << 12 | 1 << 13 | 1 << 14 | 1 << 15;
 
 const State = struct {
     listens: bool = false,
@@ -80,6 +81,8 @@ pub fn load(once: *bool, share: *bool, wide: *bool, both: bool) void {
     single.few_rows = null;
     single.streams = false;
     ride.on = false;
+    ride.short = false;
+    ride.shorts = 0;
     ride.ran = .{ 0, 0 };
     engram.many_rows = false;
     route_sort.scan_wide = false;
@@ -102,7 +105,7 @@ pub fn load(once: *bool, share: *bool, wide: *bool, both: bool) void {
         .index_share = if (share.*) share else null,
     };
     const no = " (not allowed)";
-    if (both) log.info("[trial] host_places=0 read_once=1{s} prompt_blocks=2 index_share=3{s} rows_first=4 ride_rounds=5{s} few_rows=6 route_scan=7 expert_stream=8 expert_words=10 engram_rows=11 absorb_four=9 wide_products=13 draft_halves=14 dummy=15\n", .{ if (once.*) "" else no, if (share.*) "" else no, if (ride.available and once.*) "" else no });
+    if (both) log.info("[trial] host_places=0 read_once=1{s} prompt_blocks=2 index_share=3{s} rows_first=4 ride_rounds=5{s} few_rows=6 route_scan=7 expert_stream=8 expert_words=10 engram_rows=11 absorb_four=9 ride_short=12 wide_products=13 draft_halves=14 dummy=15\n", .{ if (once.*) "" else no, if (share.*) "" else no, if (ride.available and once.*) "" else no });
 }
 
 fn apply() void {
@@ -111,6 +114,7 @@ fn apply() void {
     if (st.read_once) |x| x.* = st.now & 2 != 0;
     if (st.index_share) |x| x.* = st.now & 8 != 0;
     ride.on = st.now & 32 != 0;
+    ride.short = st.now & 1 << 12 != 0;
     trunk.rows_first = st.now & 16 != 0;
     experts.prompt_blocks = st.now & 4 != 0;
     attn.absorb_four = st.now & (1 << @backingInt(Lever.absorb_four)) != 0;
@@ -449,7 +453,7 @@ test "hy41_tp trial: bit 9 accepts the absorb schedule on both ranks and rejects
     }
 }
 
-test "hy41_tp trial: two bits alone set whose products are MLX's from 28 rows on, and which rounds are drafted in halves" {
+test "hy41_tp trial: three bits alone set whose products are MLX's from 28 rows on, which rounds are drafted in halves, and whether a narrow pass is cut for its round" {
     const t = std.testing;
     const was = forms.own();
     const blocks = experts.prompt_blocks;
@@ -467,7 +471,7 @@ test "hy41_tp trial: two bits alone set whose products are MLX's from 28 rows on
         forms.set(was);
     }
     const lanes = products.Packed.inLanes;
-    for ([_]u16{ 0, 1 << 13, 1 << 14, 1 << 15 }) |mask| {
+    for ([_]u16{ 0, 1 << 12, 1 << 13, 1 << 14, 1 << 15 }) |mask| {
         st = .{ .now = mask };
         apply();
         for ([_]usize{ 576, 1024, 1536, 3072, 4096, 18432 }) |outputs| {
@@ -476,6 +480,7 @@ test "hy41_tp trial: two bits alone set whose products are MLX's from 28 rows on
             for ([_]usize{ 28, 64, 128 }) |rows| try t.expectEqual(mask != 1 << 13 or outputs < 3072, lanes(rows, outputs));
         }
         try t.expectEqual(@as(?usize, if (mask == 1 << 14) drafter.many else null), drafter.halves_from);
+        try t.expectEqual(mask == 1 << 12, ride.short);
     }
 }
 

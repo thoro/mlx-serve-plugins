@@ -23,6 +23,13 @@ pub var agreed = false;
 /// The fewest writers whose round is worth a later first word of the prompt: a round of up to 8 rows shares no layer (`trunk.zig`), so
 /// both ranks decline its offer before the host begins it. Changed by tests alone.
 pub var least_writers: u32 = 9;
+/// The trial's lever `ride_short`: a pass too narrow for halves is cut in two all the same where a round rides in it. A cut costs a narrow pass
+/// a second reading of its experts; with a round all three parts read them once.
+pub var short = false;
+/// The fewest rows of such a pass: each half has a tile of the experts. Changed by tests alone.
+pub var short_rows: c_int = 129;
+/// Those passes.
+pub var shorts: u32 = 0;
 /// The rounds that rode, and the layers they shared.
 pub var ran: [2]u32 = .{ 0, 0 };
 /// Layers a round's forward ran a pass's with so far, and those of them whose experts all three read in one launch: a round's line says
@@ -42,10 +49,16 @@ pub const State = struct {
     hosting: ?*anyopaque = null,
     took: bool = false,
 
+    /// Whether `take` gives the offer.
+    pub fn wants(s: *const State) bool {
+        const c = s.offered orelse return false;
+        return on and agreed and c.decoding >= least_writers;
+    }
+
     /// The offer, where a round is to ride in this pass: at most once.
     pub fn take(s: *State) ?*const Company {
-        const c = s.offered orelse return null;
-        if (!on or !agreed or c.decoding < least_writers) return null;
+        if (!s.wants()) return null;
+        const c = s.offered.?;
         s.offered = null;
         s.took = true;
         holding += 1;
@@ -62,6 +75,12 @@ pub fn note(rows: usize, rode: usize) void {
     if (ran[0] == 0) log.info("[hy41-ride-rounds] a round of {d} rows runs in a prompt's pass through {d} layers, {d} with one expert read so far\n", .{ rows, rode, joined });
     ran[0] +|= 1;
     ran[1] +|= @intCast(rode);
+}
+
+/// A pass of `rows` rows was cut for its round alone.
+pub fn noteShort(rows: c_int) void {
+    if (shorts == 0) log.info("[hy41-ride-rounds] a pass of {d} rows was cut in two for the round that rides in it\n", .{rows});
+    shorts +|= 1;
 }
 
 test "hy41_tp ride: an offer is taken once, with the lever on and enough writers" {

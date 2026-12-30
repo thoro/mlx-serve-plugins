@@ -467,6 +467,21 @@ const Hosted = struct {
     /// The shortest writer's chat before the round, in tokens; each next one's has three more. A row behind more than 32 tokens of the
     /// tiny pack picks groups (`indexer.picks`), and the drafter keeps them for the writer's next block.
     var shortest: usize = 4;
+    /// Whether the pass is cut the same way both times. Else its numbers are only near.
+    var same_cut = true;
+
+    fn alike(want: []const f32, got: []const f32) !void {
+        if (same_cut) return testing.expectEqualSlices(f32, want, got);
+        try testing.expectEqual(want.len, got.len);
+        var most: f32 = 0;
+        var apart: f32 = 0;
+        for (want, got) |x, y| {
+            most = @max(most, @abs(x));
+            apart = @max(apart, @abs(x - y));
+        }
+        errdefer std.debug.print("apart by {d} of {d}\n", .{ apart, most });
+        try testing.expect(most > 0 and apart <= 0.02 * most);
+    }
 
     /// How many picks of a target layer the writers' trails hold.
     fn picked(m: *plugin.Model) usize {
@@ -577,9 +592,9 @@ const Hosted = struct {
         for (said[0], said[1]) |want, got| {
             const size = mlx.mlx_array_size(want);
             try testing.expectEqual(size, mlx.mlx_array_size(got));
-            try testing.expectEqualSlices(f32, mlx.mlx_array_data_float32(want).?[0..size], mlx.mlx_array_data_float32(got).?[0..size]);
+            try alike(mlx.mlx_array_data_float32(want).?[0..size], mlx.mlx_array_data_float32(got).?[0..size]);
         }
-        try testing.expectEqualSlices(f32, drafter[0].items, drafter[1].items);
+        try alike(drafter[0].items, drafter[1].items);
     }
 };
 
@@ -634,6 +649,58 @@ test "hy41_tp ride: a round of the writers inside a prompt's pass says what it s
     try testing.expectEqual(4, ride.ran[0]);
     try testing.expectEqual(4 * (fixture.layers - 1), ride.ran[1]);
     try testing.expectEqual(sums, p.sums);
+}
+
+test "hy41_tp ride: a pass too narrow for halves is cut in two for the round that rides in it, and only then" {
+    if (!ride.available) return error.SkipZigTest;
+    _ = alarm(200);
+    defer _ = alarm(0);
+    var p: Pair = .{};
+    try p.open(.{ .bits = 4, .drafts = true }, null);
+    defer p.close();
+    const own = trunk.halves;
+    defer trunk.halves = own;
+    trunk.halves = .{ .from = 200, .once_from = 200, .tile = 4 };
+    const least = ride.least_writers;
+    const rows = ride.short_rows;
+    defer {
+        ride.on = false;
+        ride.agreed = false;
+        ride.short = false;
+        ride.least_writers = least;
+        ride.short_rows = rows;
+        ride.ran = .{ 0, 0 };
+        ride.shorts = 0;
+        Hosted.same_cut = true;
+    }
+    for (&p.ranks) |*b| {
+        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
+        m.base.weights.read_once = true;
+    }
+    p.job = &Hosted.job;
+    // The model's first forward takes back all that a trial has set.
+    try p.both();
+    const sums = p.sums;
+    ride.on = true;
+    ride.agreed = true;
+    ride.least_writers = 2;
+    ride.ran = .{ 0, 0 };
+    // Without its own lever, and with it where the pass has a row too few: whole, and the round behind it.
+    for ([_]bool{ false, true }) |short| {
+        ride.short = short;
+        ride.short_rows = 91;
+        try p.both();
+        try testing.expectEqual(0, ride.ran[0]);
+        try testing.expectEqual(sums, p.sums);
+    }
+    ride.short_rows = 90;
+    Hosted.same_cut = false;
+    try p.both();
+    try testing.expectEqual(2, ride.ran[0]);
+    try testing.expectEqual(2 * (fixture.layers - 1), ride.ran[1]);
+    try testing.expectEqual(2, ride.shorts);
+    // The halves meet twice as often as the whole pass, but for the last layer, of which the first one only caches.
+    try testing.expectEqual(sums + 2 * fixture.layers - 2, p.sums);
 }
 
 test "hy41_tp ride: writers whose chats are long enough to pick groups keep their own picks through a round inside a pass, and the pass its own" {

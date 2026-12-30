@@ -94,8 +94,9 @@ pub fn products(g: *Graph, cfg: *const Config, m: *const ff.Experts, x: A, y: A)
     return pair;
 }
 
+/// Halves of a pass that was cut for its round alone have few rows each (`ride.short`): there the three parts' rows count, not a half's.
 fn takesHalves(g: *const Graph, cfg: *const Config, m: *const ff.Experts, x: A, y: A) bool {
-    return ops.shape(x)[0] > bank.planned and ops.shape(y)[0] > bank.planned and
+    return (@import("ride.zig").short or (ops.shape(x)[0] > bank.planned and ops.shape(y)[0] > bank.planned)) and
         cfg.num_experts_per_tok == bank.topk and m.gate_up.bits == 4 and
         @import("fast/launch.zig").ready(g.s);
 }
