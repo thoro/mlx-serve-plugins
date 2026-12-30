@@ -39,7 +39,8 @@ pub fn gated(g: *Graph, both: A) !A {
 /// `gate_up`: each expert's gate rows, then its up rows.
 pub const Experts = struct {
     router: A,
-    /// The same in BF16, where the pack has it so, for a row alone: half the bytes. More rows go through MLX's F32 products.
+    /// The same in BF16, where the pack has it so, for a row alone and for the lever `wide_router`: half the
+    /// bytes. All other rows go through MLX's F32 products.
     narrow: ?A,
     bias: A,
     latent: Matrix,
@@ -75,7 +76,7 @@ pub const Experts = struct {
 
     /// The router's numbers that `rows` rows read.
     fn routerOf(m: *const Experts, rows: usize) A {
-        return if (rows == 1) m.narrow orelse m.router else m.router;
+        return if (rows == 1 or fast.router_wide.takes(rows)) m.narrow orelse m.router else m.router;
     }
 
     pub fn codes(m: *const Experts, limit: f32) fast.experts.Weights {
@@ -120,6 +121,17 @@ pub fn affinities(g: *Graph, router: A, x: A) !A {
     return g.reshape(try g.matmul(router, try g.reshape(x, &.{ r, d, 1 })), &.{ r, shape(router)[0] });
 }
 
+/// The same by the lever `wide_router`, where a pass asks for it. The first call says whether it ran: a trial must show that.
+fn many(g: *Graph, m: *const Experts, x: A) !?A {
+    const rows: usize = @intCast(shape(x)[0]);
+    if (!fast.router_wide.takes(rows)) return null;
+    const y = if (m.narrow) |narrow| try fast.router_wide.affinities(g, narrow, x) else null;
+    if (!told) kit.log.info("hy41_tp: wide_router {s} the first pass that asks, of {d} rows\n", .{ if (y != null) "serves" else "DECLINES", rows });
+    told = true;
+    return y;
+}
+var told = false;
+
 /// Each row's experts and their weights in F32, `[rows, picks]`. The bias takes part in the choice only.
 pub fn route(g: *Graph, cfg: *const Config, m: *const Experts, x: A) !fast.experts.Route {
     const k: c_int = @intCast(cfg.num_experts_per_tok);
@@ -129,7 +141,7 @@ pub fn route(g: *Graph, cfg: *const Config, m: *const Experts, x: A) !fast.exper
         return to;
     };
     if (k == fast.experts.topk) if (try fast.experts.routeRow(g, m.routerOf(rows), x, m.bias, cfg.routed_scaling_factor)) |to| return to;
-    const logits = try affinities(g, m.router, try g.astype(x, .float32));
+    const logits = try many(g, m, x) orelse try affinities(g, m.router, try g.astype(x, .float32));
     if (k == fast.experts.topk) {
         if (try fast.experts.route(g, logits, m.bias, cfg.routed_scaling_factor)) |to| return to;
         declined.note(.route, fast.experts.routeRefusal(g.s, logits, m.bias));

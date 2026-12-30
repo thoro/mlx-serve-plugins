@@ -33,6 +33,8 @@ pub const Form = enum(u5) {
     round_prices = 16,
     /// Trial: a group's drafts count as often as such have stayed (`chances.zig`), not as the drafter says.
     true_chances = 17,
+    /// Trial: the router of 33 to 192 rows from its BF16 numbers on the matrix units (`fast.router_wide`). Another rounding.
+    wide_router = 22,
 
     pub fn variable(f: Form) [:0]const u8 {
         return switch (f) {
@@ -49,6 +51,7 @@ pub const Form = enum(u5) {
             .never_rest => "HY41TP_NEVER_REST",
             .round_prices => "HY41TP_ROUND_PRICES",
             .true_chances => "HY41TP_TRUE_CHANCES",
+            .wide_router => "HY41TP_WIDE_ROUTER",
         };
     }
 };
