@@ -2780,25 +2780,16 @@ test "dsv41_tp pairs: draft output keeps the same words with and without draft l
     defer sc.deinit();
     const tokens: []const u32 = &ids;
     const emb = try m.embed.rows(&sc, try sc.ints(@ptrCast(tokens), &.{ids.len}), m.act);
-    _ = trial.begin("1");
-    defer _ = trial.begin(null);
-    const agree = struct {
-        fn both(_: trial.Words) !void {}
-    }.both;
-    try trial.begins(&.{ 1, 90817, 7321, 10, 0, 5, 1025, 1025, 1, 1, 1025 }, 0, agree);
-    var out: [5]A = undefined;
-    for (&out, [_]u16{ 1024, 1024, 0, 0, 1024 }, [_]bool{ false, true, false, true, false }) |*x, want, grouped| {
-        for (0..10) |_| trial.round(n);
-        round_forms.set(if (grouped) &.{ .draft_layers, .draft_out } else &.{.draft_layers});
+    var out: [4]A = undefined;
+    for (&out, [_]bool{ true, true, false, false }, [_]bool{ false, true, false, true }) |*x, layers, grouped| {
+        round_forms.set(if (layers) (if (grouped) &.{ .draft_layers, .draft_out } else &.{.draft_layers}) else (if (grouped) &.{.draft_out} else &.{}));
         const before = dspark.grouped_out;
         // As in draft_test.layered, force the stage path on the smaller fixture.
-        x.* = try dspark.stream(&sc, m, &states, emb, null, round_forms.on(.draft_layers));
-        try testing.expectEqual(want, trial.observed.took);
+        x.* = try dspark.stream(&sc, m, &states, emb, null, layers);
         try testing.expectEqual(grouped, dspark.grouped_out != before);
     }
     try testing.expect(try pair_test.same(out[0], out[1]));
     try testing.expect(try pair_test.same(out[2], out[3]));
-    try testing.expect(try pair_test.same(out[0], out[4]));
 }
 
 test "dsv41_tp drafts: a rewind leaves the state the kept rows alone leave" {

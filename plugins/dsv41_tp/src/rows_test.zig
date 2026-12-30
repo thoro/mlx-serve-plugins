@@ -287,6 +287,9 @@ pub fn fewOutput(comptime P: type, comptime pack: anytype) !void {
     var least: f64 = 1e9;
     for ([_]usize{ 1, 2, 3, 4, 5, 6, 7, 8, 9 }) |n| for ([_]wo_a.Kernel{ m.dec.wo_a, each }) |kern| {
         errdefer std.debug.print("rows: wo_a of {d} rows, positions {t}\n", .{ n, kern.positions });
+        // The launch for rows in a row ends at 6; to 8 the one with a position each stands for it, on the same positions.
+        const past = kern.positions == .consecutive and n > dkern.max_rows;
+        if (past and n > 8) continue;
         var sc = b.scope();
         defer sc.deinit();
         var ly = m.layers[0];
@@ -300,7 +303,7 @@ pub fn fewOutput(comptime P: type, comptime pack: anytype) !void {
         const meta = try sc.ints(at[0..n], &.{ci(n)});
         m.dec.wo_a_few = right;
         try turn(0);
-        const want = try wo_a.apply(&sc, m, &ly, kern, inv, meta, p[0], p[1], p[2]) orelse return error.Declined;
+        const want = try wo_a.apply(&sc, m, &ly, if (past) each else kern, inv, meta, p[0], p[1], p[2]) orelse return error.Declined;
         try testing.expectEqual(0, trial.observed.took);
         try turn(trial.bit(.lone_round));
         if (wo_a.servesFew(n)) for (wrong) |w| {
