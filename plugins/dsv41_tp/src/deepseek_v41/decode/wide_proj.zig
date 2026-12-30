@@ -101,6 +101,11 @@ pub const Kernel = struct {
         return self.product(sc, w, x, least_router, 4, .float32);
     }
 
+    /// The compressor's f32 rows, as `router`'s; null below the fewest rows it was timed at.
+    pub fn compressor(self: Kernel, sc: *dsv41.Scope, w: A, x: A) !?A {
+        return self.product(sc, w, x, least_query, 4, .float32);
+    }
+
     /// `l` over the bf16 rows `x` by the copy of its weight a load keeps, or null without one or where the launch does not serve them.
     pub fn kept(self: Kernel, sc: *dsv41.Scope, l: *const dsv41.Lin, x: A) !?A {
         if (l.kept.ctx == null) return null;
@@ -301,23 +306,25 @@ test "wide proj: a kept bf16 weight matches MLX's product over its codes to roun
     }
 }
 
-test "wide proj: the router's logits match an f32 product to rounding, at every width" {
+test "wide proj: the router's logits and the compressor's rows match an f32 product to rounding, at every width" {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !@import("mlx_serve").mlx_device.naxAvailable()) return error.SkipZigTest;
     const k = try Kernel.build();
     defer k.deinit();
     var held = dsv41.Scope.init(testing.allocator, mlx.gpuStream());
     defer held.deinit();
     const w = try inputs(&held, 1, 384, 5120);
-    for (least_router..most + 1) |rows| {
+    for (least_query..most + 1) |rows| {
         var sc = dsv41.Scope.init(testing.allocator, mlx.gpuStream());
         defer sc.deinit();
         const x = try sc.op1(mlx.mlx_negative, try inputs(&sc, 1, rows, 5120));
         const want = try sc.matmul(try sc.astype(x, .float32), try sc.t2(try sc.astype(w, .float32)));
-        const got = try k.router(&sc, w, x) orelse return error.RouterDeclined;
-        try testing.expectEqual(.float32, mlx.mlx_array_dtype(got));
-        try testing.expectEqualSlices(c_int, mlx.getShape(want), mlx.getShape(got));
-        const e = try nax.compare(&sc, want, got, rows, 384);
-        try testing.expect(e.control > 0.5);
-        try testing.expect(e.worst < 0.001);
+        for ([_]?A{ if (rows < least_router) null else try k.router(&sc, w, x) orelse return error.RouterDeclined, try k.compressor(&sc, w, x) orelse return error.CompressorDeclined }) |y| {
+            const got = y orelse continue;
+            try testing.expectEqual(.float32, mlx.mlx_array_dtype(got));
+            try testing.expectEqualSlices(c_int, mlx.getShape(want), mlx.getShape(got));
+            const e = try nax.compare(&sc, want, got, rows, 384);
+            try testing.expect(e.control > 0.5);
+            try testing.expect(e.worst < 0.001);
+        }
     }
 }

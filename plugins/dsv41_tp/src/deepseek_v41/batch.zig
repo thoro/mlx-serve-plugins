@@ -797,8 +797,11 @@ pub fn projectBlock(sc: *Scope, m: *Model, li: usize, at: []const usize, q: Quer
         if (ly.ratio == 1) {
             comp = try indexRows(sc, m, &cw.wkv, q.h);
         } else {
+            if (m.batch.wide_proj) |k| if (dim(q.h, 0) >= dkern.wide_proj.least_query and trial.take(.compress_once)) {
+                comp = try k.compressor(sc, cw.wkv.w, q.h);
+            };
             const h = try sc.astype(q.h, .float32);
-            comp = if (dsv41.denseF32xServes(&cw.wkv, h)) try dsv41.denseF32xRows(sc, m, &cw.wkv, h) else try eachRow(sc, &cw.wkv, h);
+            if (comp == null) comp = if (dsv41.denseF32xServes(&cw.wkv, h)) try dsv41.denseF32xRows(sc, m, &cw.wkv, h) else try eachRow(sc, &cw.wkv, h);
         }
     }
     var iw: ?A = null;

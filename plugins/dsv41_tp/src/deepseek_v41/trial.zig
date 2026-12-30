@@ -18,6 +18,8 @@ pub const Form = enum(u4) {
     index_shared = 0,
     /// A wide round's query heads are roped inside their product (`wide_proj.Kernel.roped`).
     rope_in = 4,
+    /// A round's compressor reads its matrix once for every row (`wide_proj.Kernel.compressor`): rounds otherwise.
+    compress_once = 5,
     /// Nothing changes, so what a client shows for it is the noise.
     dummy = 15,
 };
