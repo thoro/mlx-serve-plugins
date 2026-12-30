@@ -4,6 +4,7 @@ const std = @import("std");
 const kit = @import("mlx_serve");
 const mlx = kit.mlx;
 const fast = @import("fast/fast.zig");
+const bf16_head = @import("fast/plain.zig");
 const config = @import("../config.zig");
 
 const A = mlx.mlx_array;
@@ -29,7 +30,9 @@ pub const Matrix = struct {
 
     /// `x @ W^T` in F32, for `x` `[rows, in]`: the head's logits.
     pub fn logits(m: Matrix, g: *Graph, x: A) !A {
-        return if (m.bits == 0) m.each(g, try g.astype(x, .float32)) else fast.head.times(g, m.codes(), x, m.bits);
+        if (m.bits != 0) return fast.head.times(g, m.codes(), x, m.bits);
+        if (try bf16_head.logits(g, x, m.w)) |y| return y;
+        return m.each(g, try g.astype(x, .float32));
     }
 
     /// `x @ W^T`, for `x` `[matrices, rows, in]`.
@@ -277,4 +280,8 @@ pub fn exchanged(g: *Graph, tp: Tp, x: A) !A {
 pub fn joined(g: *Graph, all: A, axis: usize) !A {
     const n = @divExact(shape(all)[0], 2);
     return g.concat(&.{ try g.sliceAxis(all, 0, 0, n), try g.sliceAxis(all, 0, n, 2 * n) }, @intCast(axis));
+}
+
+test {
+    _ = bf16_head;
 }
