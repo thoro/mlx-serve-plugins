@@ -145,6 +145,7 @@ pub fn round(fs: []const kit.abi.plugin.Forward) void {
 pub fn ended(rank: u32, lanes: anytype, outs: []const kit.abi.plugin.ForwardOut) void {
     if (!st.open) return;
     st.open = false;
+    tally(lanes, outs).tell(rank, st.seq);
     const end = clock.nowUsMonotonic(io.io());
     var rows: usize = 0;
     var tokens: usize = 0;
@@ -171,6 +172,42 @@ pub fn ended(rank: u32, lanes: anytype, outs: []const kit.abi.plugin.ForwardOut)
     st.reads = 0;
     st.read_rows = 0;
     st.seq += 1;
+}
+
+/// How many requests of a round read 0 to 7 of the drafter's guesses, and how many of each kept all they read. A request that reads all the drafter
+/// made for it and keeps them could have kept more: the count says what deeper blocks for such requests are worth.
+const Tally = struct {
+    read: [8]u32 = @splat(0),
+    whole: [8]u32 = @splat(0),
+
+    fn tell(t: Tally, rank: u32, seq: u32) void {
+        const r, const w = .{ t.read, t.whole };
+        log.info("[hy-lanes] rank={d} seq={d} read={d},{d},{d},{d},{d},{d},{d},{d} whole={d},{d},{d},{d},{d},{d},{d},{d}\n", .{ rank, seq, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7] });
+    }
+};
+
+fn tally(lanes: anytype, outs: []const kit.abi.plugin.ForwardOut) Tally {
+    var t: Tally = .{};
+    for (lanes, outs) |*l, *out| {
+        if (l.draw_row == null) continue;
+        const n = @min(l.n, 7);
+        t.read[n] += 1;
+        t.whole[n] += @intFromBool(out.round.accepted == l.n);
+    }
+    return t;
+}
+
+test "hy41_tp trial: the lanes' line counts the requests by the drafts they read, and those that kept all" {
+    const t = std.testing;
+    const Lane = struct { draw_row: ?usize, n: usize };
+    const Out = kit.abi.plugin.ForwardOut;
+    var outs: [5]Out = @splat(.{});
+    // A copy has no row of the drafter's; two read four and one of them keeps all; one reads none; one reads three and keeps two.
+    const lanes = [_]Lane{ .{ .draw_row = null, .n = 6 }, .{ .draw_row = 0, .n = 4 }, .{ .draw_row = 1, .n = 4 }, .{ .draw_row = 2, .n = 0 }, .{ .draw_row = 3, .n = 3 } };
+    for (&outs, [_]u32{ 6, 4, 1, 0, 2 }) |*o, kept| o.round.accepted = @intCast(kept);
+    const got = tally(&lanes, &outs);
+    try t.expectEqualSlices(u32, &.{ 1, 0, 0, 1, 2, 0, 0, 0 }, &got.read);
+    try t.expectEqualSlices(u32, &.{ 1, 0, 0, 0, 1, 0, 0, 0 }, &got.whole);
 }
 
 test "hy41_tp trial: a mask holds for its rounds of several requests, then the next one" {
