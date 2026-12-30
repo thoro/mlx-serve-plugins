@@ -2453,6 +2453,17 @@ test "dsv41_tp ride merge: 16 writers times 3 on the Engram trunk with all forms
     try pair_test.rideMerge(Driven, fixture.v41EngramDsparkFiles);
 }
 
+test "dsv41_tp ride merge: TRACE rounding drawn from ten seeds" {
+    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
+    for (1..11) |seed| {
+        std.debug.print("SEED {d}\n", .{seed});
+        pair_test.rideMergeRounded(Driven, fixture.v41EngramDsparkFiles, seed) catch |e| switch (e) {
+            error.SkipZigTest => return e,
+            else => std.debug.print("SEED {d}: {t}\n", .{ seed, e }),
+        };
+    }
+}
+
 test "dsv41_tp span sums: sent one by one they leave a pair's prompt the same numbers and the same exchanges" {
     try pair_test.spanSums(Driven, fixture.v41EngramDsparkFiles);
 }
@@ -3453,6 +3464,10 @@ test "dsv41_tp images: the same with Engram tables, resumed from a prefix and af
 
 test "dsv41_tp prefix: real Engram and DSpark ranks replay exact and extended boundaries" {
     try pair_test.prefixes(Driven, fixture.v41EngramDsparkFiles);
+}
+
+test "dsv41_tp prefix: in exact arithmetic a restored prompt leaves what a cold one leaves whose last rows ride" {
+    try pair_test.prefixesExact(Driven, fixture.v41EngramDsparkFiles);
 }
 
 test "prompt exchange: NAX release pair logits and state" {
