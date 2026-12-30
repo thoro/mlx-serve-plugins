@@ -125,7 +125,7 @@ test "hy41_tp gpu products: from 28 rows on those of 3,072 outputs and more are 
             for (row, x[r * k ..][0..k]) |*o, v| o.* = v;
             for (want[r * n ..][0..n], 0..) |*o, i| o.* = m.dot(i, row);
         }
-        for ([_]usize{ 27, 28, 65, 128 }) |rows| {
+        for ([_]usize{ 27, 28, 40, 64, 65, 128 }) |rows| {
             const in = try tk.bf16Array(&g, x[0 .. rows * k], &.{ @intCast(rows), @intCast(k) });
             const kits = try tk.words(&g, try g.adopt((try lane.qmm(in, p.w, p.scales, p.biases, 8, l.Packed.group, g.s)).?));
             const plain = try tk.words(&g, try g.qmm(in, p.w, p.scales, p.biases, l.Packed.group, 8));
