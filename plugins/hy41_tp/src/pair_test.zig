@@ -10,6 +10,7 @@ const bill = @import("bill.zig");
 const config = @import("../config.zig");
 const trunk = @import("trunk.zig");
 const ride = @import("ride.zig");
+const pieces = @import("pieces.zig");
 const fast = @import("fast/fast.zig");
 const five_test = @import("fast/five_test.zig");
 
@@ -373,10 +374,10 @@ test "hy41_tp read once: both halves reach the experts together and keep the pro
     try testing.expectEqualSlices(c_int, &.{ 1, 1 }, p.widths[p.sums - 2 .. p.sums]);
 }
 
-/// What a pass of 66 rows behind 23 kept ones and the six steps behind it say on each rank: kept with the tables' rows in their old place,
-/// held to with the rows sent off first.
+/// What a pass of 66 rows behind 23 kept ones and the six steps behind it say on each rank: kept, or with `hold` held to what was kept.
 const Led = struct {
     var kept: [2][7][]f32 = undefined;
+    var hold = false;
 
     fn job(b: *Bench) !void {
         const rank = @intFromBool(b == &Pair.current.ranks[1]);
@@ -390,7 +391,7 @@ const Led = struct {
         for (&kept[rank], 0..) |*to, k| {
             const x = try readPart(b, &g, &cache, if (k == 0) 23 else 88 + @as(c_int, @intCast(k)), if (k == 0) 66 else 1);
             const said = mlx.mlx_array_data_float32(x).?[0..mlx.mlx_array_size(x)];
-            if (trunk.rows_first) try testing.expectEqualSlices(f32, to.*, said) else to.* = try reference.gpa.dupe(f32, said);
+            if (hold) try testing.expectEqualSlices(f32, to.*, said) else to.* = try reference.gpa.dupe(f32, said);
         }
     }
 
@@ -406,6 +407,7 @@ test "hy41_tp rows first: a prompt whose table rows leave before its first layer
     const own = trunk.halves;
     defer trunk.halves = own;
     defer trunk.rows_first = false;
+    defer Led.hold = false;
     p.job = &Led.job;
     // The first forward alone asks for the other rank's forms, one gather more.
     trunk.rows_first = false;
@@ -418,12 +420,14 @@ test "hy41_tp rows first: a prompt whose table rows leave before its first layer
             m.base.weights.read_once = once;
         }
         trunk.rows_first = false;
+        Led.hold = false;
         const led = trunk.passes_led;
         try p.both();
         defer Led.forget();
         try testing.expectEqual(led, trunk.passes_led);
         const sums, const gathers, const widths = .{ p.sums, p.gathers, p.widths };
         trunk.rows_first = true;
+        Led.hold = true;
         try p.both();
         // The driver's forward, the kept start and the pass, on both ranks, and none of the steps.
         try testing.expectEqual(led + 2 * 3, trunk.passes_led);
@@ -432,6 +436,38 @@ test "hy41_tp rows first: a prompt whose table rows leave before its first layer
         const seen = @min(sums, widths.len);
         try testing.expectEqualSlices(c_int, widths[0..seen], p.widths[0..seen]);
     };
+}
+
+test "hy41_tp pieces: a pair's prompt pass whose sums cross in pieces says to the last bit what it says with whole ones, and so do six steps behind it" {
+    var p: Pair = .{};
+    try p.open(.{ .bits = 4, .drafts = true }, null);
+    defer p.close();
+    const own = pieces.tile;
+    defer pieces.tile = own;
+    defer pieces.least = null;
+    defer Led.hold = false;
+    pieces.tile = 4;
+    p.job = &Led.job;
+    try p.both();
+    defer Led.forget();
+    const whole = p.sums;
+    Led.hold = true;
+    // The kept start of 23 rows is one piece each time.
+    for ([_]c_int{ 33, 22, 16 }, 2..) |least, n| {
+        pieces.least = least;
+        const was = pieces.passes;
+        try p.both();
+        try testing.expectEqual(was + 2, pieces.passes);
+        // Of the last layer one row goes on.
+        try testing.expectEqual(whole + (n - 1) * (2 * fixture.layers - 2), p.sums);
+    }
+    pieces.least = 45;
+    p.job = &Halved(0, 90, 0).alone;
+    try p.both();
+    const before = 2 * fixture.layers;
+    try testing.expectEqual(before + 4 * (fixture.layers - 1) + 2, p.sums);
+    for (0..fixture.layers - 1) |i| try testing.expectEqualSlices(c_int, &.{ 44, 46, 44, 46 }, p.widths[before + 4 * i ..][0..4]);
+    try testing.expectEqualSlices(c_int, &.{ 1, 1 }, p.widths[p.sums - 2 .. p.sums]);
 }
 
 /// Ends the process after so many seconds: a test that stands still must not hold a place of the shared Linux queue.
