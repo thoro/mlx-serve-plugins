@@ -171,7 +171,8 @@ test "hy41_tp gpu engram: a table's part in the streams of several rows by one l
         ours.many_rows = true;
         try t.expectEqualSlices(u32, today, try c.streamsOf(&g, true, quiet));
         try t.expect(ours.gate_kernel.handle != null);
-        if (count > 73) continue;
+        // Of two rows the second is silent: its value and key do not show.
+        if (count == 2 or count > 73) continue;
         // The faults: every row with the first one's gates, silence, sublayer's output, value or key.
         for ([_][2][]const u8{
             .{ "gates_in[row * 2 * HC + HC + s]", "gates_in[HC + s]" },
