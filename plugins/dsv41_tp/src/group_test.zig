@@ -220,7 +220,7 @@ pub fn words(comptime P: type, comptime pack: anytype) !void {
 pub fn forms(comptime P: type, comptime pack: anytype) !void {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     defer round_forms.use(round_forms.all);
-    round_forms.set(&.{.heads_blocks});
+    round_forms.set(&.{ .heads_blocks, .pack_latent, .draft_out });
     var rig: Rig(P) = undefined;
     try rig.open(pack, 0, true);
     defer rig.close();
@@ -228,7 +228,7 @@ pub fn forms(comptime P: type, comptime pack: anytype) !void {
     try testing.expect(for (rig.m.mdl.layers) |ly| {
         if (ly.wq_b.blocks.ctx != null) break true;
     } else false);
-    const exact = [_]round_forms.Form{ .one_merge, .rope_in, .heads_blocks };
+    const exact = [_]round_forms.Form{ .one_merge, .rope_in, .heads_blocks, .pack_latent, .pool_pages, .draft_out };
     const sets = [_][]const round_forms.Form{ exact[0..1], exact[1..2], exact[2..3], &exact };
     var bad: usize = 0;
     // Two, three and four blocks of users, one user without a key, one with more keys than the others.

@@ -3,6 +3,7 @@
 //! The codes stay on disk. A split MXFP8 table can keep its scales in RAM for prompt reads.
 //! copied_from: mlx-serve src/plugins/deepseek_v41/engram.zig at 60ae12c3 (trimmed).
 const std = @import("std");
+const trial = @import("trial.zig");
 const builtin = @import("builtin");
 const round_gaps = @import("round_gaps.zig");
 const row_steps = @import("row_steps.zig");
@@ -1167,7 +1168,10 @@ pub const Prefetch = struct {
 
     pub fn packet(self: *Prefetch, at: usize, layer: usize) ![]u8 {
         const x = &(try self.group(at)).transfers[layer];
+        const timed = trial.listens() and trial.observed.rows > 1 and layer < trial.observed.waited.len;
+        const from = if (timed) round_gaps.now() else 0;
         while (x.state.load(.acquire) == pending) std.Thread.yield() catch {};
+        if (timed) trial.observed.waited[layer] += round_gaps.now() - from;
         if (x.state.load(.acquire) != done) return error.EngramRead;
         return x.bytes;
     }

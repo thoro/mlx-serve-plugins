@@ -18,12 +18,14 @@ const batch = @import("src/deepseek_v41/batch.zig");
 const prefix_cache = @import("src/deepseek_v41/prefix.zig");
 const dspark = @import("src/deepseek_v41/dspark.zig");
 const round = @import("src/deepseek_v41/round.zig");
+const trial = @import("src/deepseek_v41/trial.zig");
 const round_gaps = @import("src/deepseek_v41/round_gaps.zig");
 const row_steps = @import("src/deepseek_v41/row_steps.zig");
 const early_work = @import("src/deepseek_v41/start.zig");
 const narrow = @import("src/deepseek_v41/narrow.zig");
 const group_index = @import("src/deepseek_v41/group_index.zig");
 const few_rows = @import("src/deepseek_v41/prompt/few_rows.zig");
+const last_rows = @import("src/deepseek_v41/prompt/last_rows.zig");
 const ride_rounds = @import("src/deepseek_v41/prompt/ride_rounds.zig");
 const held_rows = @import("src/deepseek_v41/prompt/held_rows.zig");
 const one_buffer = @import("src/deepseek_v41/prompt/one_buffer.zig");
@@ -555,16 +557,27 @@ const Beside = packed struct(u8) {
     };
 };
 
-/// The index setting occupied a byte on its own. Both fields keep a code for an invalid value.
+/// The index setting occupied a byte on its own. All fields keep a code for an invalid value.
 const IndexAndRide = packed struct(u8) {
     index: u2,
     ride: u2,
-    _: u4 = 0,
+    last: u2,
+    short_span: u2,
 
     const names = .{
         .{ "index", "DSV41TP_INDEX" },
         .{ "ride", "DSV41TP_RIDE_ROUNDS" },
+        .{ "last", "DSV41TP_LAST_ROWS" },
+        .{ "short_span", "DSV41TP_SHORT_SPAN" },
     };
+};
+
+/// Keep the eight-word load exchange, including the original gap bit.
+const GapAndTrial = packed struct(u8) {
+    gap: u2,
+    half: u2,
+    trial_mode: u2,
+    _: u2 = 0,
 };
 
 /// And one more byte of such settings.
@@ -605,10 +618,19 @@ fn agreeToLoad(mine: Readiness, drafts: bool, out: *Verdict) !?usize {
     // A setting no build knows is gathered too: refused alone, it would leave the other rank waiting.
     const early: u8 = if (early_work.read()) |on| @intFromBool(on) else |_| early_work.unknown;
     const few = narrow.read();
-    const ahead = gap.read();
+    const ahead: GapAndTrial = .{
+        .gap = @truncate(gap.read()),
+        .half = @truncate(ride_rounds.readHalf()),
+        .trial_mode = trial.read(),
+    };
     const grouped = early_work.readTogether();
-    const by_kind: IndexAndRide = .{ .index = @truncate(group_index.read()), .ride = @truncate(ride_rounds.read()) };
-    const switches = [4]u8{ early, few, ahead, grouped };
+    const by_kind: IndexAndRide = .{
+        .index = @truncate(group_index.read()),
+        .ride = @truncate(ride_rounds.read()),
+        .last = @truncate(last_rows.read()),
+        .short_span = @truncate(prompt_forms.readShortSpan()),
+    };
+    const switches = [4]u8{ early, few, @bitCast(ahead), grouped };
     const third: More = .{ .rows_once = @truncate(prefix_cache.read()), .whole_tail = @truncate(whole_tail.read()), .drawn = @truncate(drawn.read()), .index_shared = @truncate(group_index.readShared()) };
     const later: Later = .{
         .prompt_end = @truncate(few_rows.read()),
@@ -650,7 +672,7 @@ fn agreeToLoad(mine: Readiness, drafts: bool, out: *Verdict) !?usize {
             return null;
         }
         if (peer[5] >> 8 != round_forms.current() or round_forms.current() == round_forms.unknown) {
-            out.* = Verdict.refuse(.unsupported, "dsv41_tp: DSV41TP_ROUND_FORMS must be the same mask on both Macs, with only bits 1 through 9 set or zero");
+            out.* = Verdict.refuse(.unsupported, "dsv41_tp: DSV41TP_ROUND_FORMS must be the same mask on both Macs, with only bits 1 through 12 set or zero");
             return null;
         }
         const theirs: [4]u8 = @bitCast(peer[6]);
@@ -658,7 +680,16 @@ fn agreeToLoad(mine: Readiness, drafts: bool, out: *Verdict) !?usize {
             out.* = Verdict.refuse(.unsupported, "dsv41_tp: DSV41TP_TOGETHER must be 0 or 1, the same on both Macs");
             return null;
         }
-        if (theirs[2] != ahead or ahead == gap.unknown) {
+        const other: GapAndTrial = @bitCast(theirs[2]);
+        if (other.trial_mode != ahead.trial_mode or ahead.trial_mode > 1) {
+            out.* = Verdict.refuse(.unsupported, "dsv41_tp: MLXTP_TRIAL must be unset on both Macs or 1 on both");
+            return null;
+        }
+        if (other.half != ahead.half or ahead.half > 1) {
+            out.* = Verdict.refuse(.unsupported, "dsv41_tp: DSV41TP_RIDE_HALF must be 0 or 1, the same on both Macs");
+            return null;
+        }
+        if (other.gap != ahead.gap or ahead.gap > 1) {
             out.* = Verdict.refuse(.unsupported, "dsv41_tp: DSV41TP_GAP must be 0 or 1, the same on both Macs");
             return null;
         }
@@ -684,6 +715,12 @@ fn agreeToLoad(mine: Readiness, drafts: bool, out: *Verdict) !?usize {
 }
 
 /// `row` of both ranks, in rank order.
+fn checkTrial(words: trial.Words) !void {
+    var got: [2 * words.len]i32 = undefined;
+    try gatherWords(&words, &got);
+    if (!std.mem.eql(i32, got[0..words.len], got[words.len..])) return error.Dsv41TpRanksDisagree;
+}
+
 fn gatherWords(row: []const i32, all: []i32) !void {
     const x = mlx.mlx_array_new_data(row.ptr, &[_]c_int{ 1, @intCast(row.len) }, 2, .int32);
     defer _ = mlx.mlx_array_free(x);
@@ -760,6 +797,10 @@ fn forwardOne(mp: *anyopaque, f: *const abi.Forward, company: ?*const ride_round
     // while they wait for the link, a wait that has an end (`fence_inside`). Nobody has shown that they cannot reach it.
     m.letGo();
     const fresh = f.mode != .batched_rows and positions[0] == 0;
+    // Before picture processing, cache-boundary cuts, riders or the first whole-chunk vote.
+    const reading = trial.listens() and f.mode != .batched_rows and (fresh or ids.len > 1);
+    if (reading) trial.begins(ids, positions[0], checkTrial) catch |e| return Verdict.named(.failed, @errorName(e));
+    defer if (reading) trial.finish();
     if (!fresh) for (slots, positions) |slot, pos| if (m.at(slot, pos) == null) return Verdict.refuse(.failed, "dsv41_tp: the position does not follow the slot's state");
     var pics: images.Rows = if (f.media.ctx == null) .{} else m.pictures(ids, .{ .ctx = f.media.ctx }) catch |e| return Verdict.named(.failed, @errorName(e));
     defer pics.deinit(gpa);
@@ -768,7 +809,8 @@ fn forwardOne(mp: *anyopaque, f: *const abi.Forward, company: ?*const ride_round
         const held = m.at(slots[0], positions[0]);
         const hist: []const u32 = if (fresh) &.{} else held.?.hist.items;
         const body = if (held) |st| st.prefix.body(positions[0], ids) else ids.len - 1;
-        break :blk checkRanksAgree(ids, pics.keys, f.logits, dsv41.firstWhole(m.mdl, hist, positions[0], ids[0 .. body + 1])) catch |e| {
+        const chunked = body + riders(m, f.logits, positions[0], ids, body);
+        break :blk checkRanksAgree(ids, pics.keys, f.logits, dsv41.firstWhole(m.mdl, hist, positions[0], ids[0..chunked])) catch |e| {
             std.log.err("dsv41_tp: the ranks do not hold the same prompt: {t}", .{e});
             return Verdict.named(.failed, @errorName(e));
         };
@@ -1419,6 +1461,7 @@ fn pickedAll(picks: A, out: []u32) !void {
 
 /// Evaluate all winner IDs together, then settle each slot to its own prefix in host order.
 fn stepRounds(m: *Model, fs: []const abi.Forward, outs: []abi.ForwardOut) !void {
+    if (m.mdl.chunk == null) trial.round(fs.len);
     const was_small = round_forms.enter(fs.len);
     defer round_forms.leave(was_small);
     const rounds = m.open[0..fs.len];
@@ -1682,18 +1725,38 @@ fn runArmed(m: *Model, f: *const abi.Forward, slot: u32, ids: []const u32, pos: 
     return run(m, slot, ids, pos, f.logits, whole, progress, pics, company);
 }
 
+/// How many of a prompt step's rows behind the `prefix` that runs in chunks ride in the last one (last_rows.zig): all or none.
+fn riders(m: *const Model, want: abi.Logits, pos: usize, ids: []const u32, prefix: usize) usize {
+    if (!last_rows.on() or want == .all_rows) return 0;
+    // An image token without its picture is text in a step of its own.
+    if (m.mdl.imageRows(ids[prefix..]) > 0) return 0;
+    return if (dsv41.lastRide(m.mdl, pos, prefix, ids.len)) ids.len - prefix else 0;
+}
+
 /// The host can re-enter for other slots, so only hold the prompt state, never a pointer into the slots map.
 const LastChunk = struct {
     mdl: *dsv41.Dsv41Model,
     st: *dsv41.State,
     ids: []const u32,
+    cut: ?usize,
+    logits: ?A = null,
 
     fn go(ctx: *anyopaque) anyerror!void {
         const c: *LastChunk = @ptrCast(@alignCast(ctx));
-        try dsv41.extendPrompt(c.mdl, gpa, c.st, c.ids, 1, .{});
+        try c.extend(.{});
+    }
+
+    fn extend(c: *LastChunk, pics: images.Rows) !void {
+        if (c.cut) |at| {
+            try c.st.cutAt(c.mdl, at);
+            c.logits = try dsv41.extendLast(c.mdl, gpa, c.st, c.ids, pics);
+        } else try dsv41.extendPrompt(c.mdl, gpa, c.st, c.ids, 1, pics);
     }
 
     fn inCompany(c: *LastChunk, company: *const ride_rounds.Company, behind: bool, draft_picks: A) !void {
+        errdefer if (c.logits) |x| {
+            _ = mlx.mlx_array_free(x);
+        };
         if (behind or draft_picks.ctx != null) {
             // A short continuation may have skipped the prompt gather. Finish the drafts' exchanges
             // and any earlier chunks before handing over the link, keeping the picks for the round.
@@ -1719,8 +1782,8 @@ fn companyFor(m: *const Model, st: *const dsv41.State, company: ?*const ride_rou
     return c;
 }
 
-/// One slot's rows at `pos`. A fresh prompt runs as the server's own pair runs it: every id but the last in chunks, the last
-/// as a step of its own, with the ids before it from where the host saves the prompt (`prefix.Capture.at`). `whole`: as
+/// One slot's rows at `pos`. A fresh prompt normally runs to the capture point in chunks, then the remaining ids
+/// as a step of their own. When those ids ride, take the snapshot inside the extended final chunk. `whole`: as
 /// `dsv41.armPrompt`'s. `pics`: the rows of the ids' picture positions.
 fn run(m: *Model, slot: u32, ids: []const u32, pos: usize, want: abi.Logits, whole: bool, progress: ?*u64, pics: images.Rows, company: ?*const ride_rounds.Company) !A {
     const mdl = m.mdl;
@@ -1730,18 +1793,31 @@ fn run(m: *Model, slot: u32, ids: []const u32, pos: usize, want: abi.Logits, who
         return error.Dsv41TpPromptMismatch;
     var sc = dsv41.Scope.init(gpa, m.s);
     defer sc.deinit();
+    const timing = trial.listens() and ids.len > 1;
+    const t0 = if (timing) round_gaps.now() else 0;
+    const before = ride_rounds.ran[0];
     var at: usize = 0;
     var left = pics;
+    var joined: ?A = null;
     if ((pos == 0 or pending.len != 0) and want != .all_rows) {
         const prefix = st.prefix.body(pos, ids);
-        try dsv41.armPrompt(mdl, st, if (pending.len != 0) pending[0 .. pos + prefix + 1] else ids, whole);
-        while (at < prefix) {
-            const end = dsv41.chunkEnd(mdl, pos + at, pos + prefix) - pos;
+        const rode = riders(m, want, pos, ids, prefix);
+        const chunked = prefix + rode;
+        defer if (rode > 0) st.dropCut();
+        errdefer if (joined) |x| {
+            _ = mlx.mlx_array_free(x);
+        };
+        try dsv41.armPrompt(mdl, st, if (pending.len != 0) pending[0..@min(pending.len, pos + chunked + 1)] else ids, pos + chunked, whole);
+        while (at < chunked) {
+            const end = dsv41.chunkEnd(mdl, pos + at, pos + chunked) - pos;
             const chunk, left = try left.split(&sc, if (left.keys.len > 0) mdl.imageRows(ids[at..end]) else 0);
-            const host = if (end == prefix and pics.keys.len == 0) companyFor(m, st, company, end - at) else null;
-            if (host) |c| {
-                var last: LastChunk = .{ .mdl = mdl, .st = st, .ids = ids[at..end] };
-                try last.inCompany(c, at != 0, m.ahead.picked);
+            if (end == chunked) {
+                var last: LastChunk = .{ .mdl = mdl, .st = st, .ids = ids[at..end], .cut = if (rode > 0) pos + prefix else null };
+                const host = if (pics.keys.len == 0) companyFor(m, st, company, end - at) else null;
+                if (host) |c| {
+                    try last.inCompany(c, at != 0, m.ahead.picked);
+                } else try last.extend(chunk);
+                joined = last.logits;
             } else try dsv41.extendPrompt(mdl, gpa, st, ids[at..end], prefix + 1 - end, chunk);
             at = end;
             if (progress) |p| @atomicStore(u64, p, at, .monotonic);
@@ -1749,9 +1825,21 @@ fn run(m: *Model, slot: u32, ids: []const u32, pos: usize, want: abi.Logits, who
         // A body of one token runs as a plain step does. What is saved of the prompt has its windows written.
         try dspark.catchUp(mdl, gpa, &.{st});
         try st.prefix.finish(m, m.s, st);
+        if (rode > 0) last_rows.note(rode);
     } else if (pending.len != 0) st.prefix.deinit();
-    const logits = try (if (want == .all_rows) dsv41.extendAll(mdl, gpa, st, ids, left) else dsv41.extendLast(mdl, gpa, st, ids[at..], left));
+    const logits = joined orelse try (if (want == .all_rows) dsv41.extendAll(mdl, gpa, st, ids, left) else dsv41.extendLast(mdl, gpa, st, ids[at..], left));
     if (progress) |p| @atomicStore(u64, p, ids.len, .monotonic);
+    if (timing) {
+        // Count the wait the host would otherwise do immediately afterwards.
+        errdefer _ = mlx.mlx_array_free(logits);
+        try mlx.check(mlx.mlx_array_eval(logits));
+        const obs = trial.observed;
+        const ms = 1e-6;
+        kit.log.info("[trial] prompt: {d} rows behind {d}, {d} rode, mask 0x{x}, {d:.1} ms, waited {d:.1} and {d:.1} ms for its table rows, took 0x{x}, {d} rows ahead, {d} rounds inside\n", .{
+            ids.len,                                     pos,                                         obs.rode, trial.mask(), @as(f64, @floatFromInt(round_gaps.now() - t0)) * ms,
+            @as(f64, @floatFromInt(obs.waited[0])) * ms, @as(f64, @floatFromInt(obs.waited[1])) * ms, obs.took, obs.lead,     ride_rounds.ran[0] -% before,
+        });
+    }
     return handOut(m, logits, want);
 }
 
@@ -2011,10 +2099,135 @@ test "dsv41_tp: the host's weight load accepts a pack this plugin keeps nothing 
     try testing.expectEqual(0, w.count());
 }
 
+test "dsv41_tp read trial: unset leaves release settings, cache and control-looking prompts alone" {
+    defer _ = trial.begin(null);
+    defer last_rows.set(false);
+    defer ride_rounds.setHalf(false);
+    defer round_forms.use(round_forms.all);
+    const ctrl = [_]u32{ 1, 90817, 7321, 0, 0, 1, 0x807f };
+    _ = trial.begin("1");
+    dist = .{ .rank = 0, .world_size = 2, .all_sum = &noCollective, .all_gather = fakeGather(0) };
+    try trial.begins(&ctrl, 0, checkTrial);
+    try testing.expect(last_rows.on() and round_forms.on(.draft_out));
+    // Reload with no variable. Even the literal control takes no extra collective.
+    try testing.expectEqual(0, trial.begin(null));
+    dist.all_gather = &noCollective;
+    last_rows.set(false);
+    ride_rounds.setHalf(false);
+    round_forms.use(round_forms.all);
+    try trial.begins(&ctrl, 0, checkTrial);
+    trial.round(32);
+    try testing.expect(!trial.listens() and trial.mask() == 0 and trial.keeps(6400) and trial.salt() == 0);
+    try testing.expect(!last_rows.on() and !trial.enabled(.short_span, false));
+    try testing.expectEqual(256, ride_rounds.halfWidth(512, 256, 96, 512));
+    for (std.enums.values(round_forms.Form)) |form| try testing.expectEqual(round_forms.bit(form) & round_forms.all != 0, round_forms.on(form));
+    last_rows.set(true);
+    ride_rounds.setHalf(true);
+    round_forms.set(&.{.pack_latent});
+    try testing.expect(last_rows.on() and round_forms.on(.pack_latent));
+    try testing.expectEqual(352, ride_rounds.halfWidth(512, 256, 96, 512));
+}
+
+test "dsv41_tp read trial: compare before switching, including a restored prompt and repeated masks" {
+    defer _ = trial.begin(null);
+    defer round_forms.use(round_forms.all);
+    try testing.expectEqual(3, trial.begin("0"));
+    try testing.expect(!trial.listens());
+    _ = trial.begin("1");
+    dist = .{ .rank = 0, .world_size = 2, .all_sum = &noCollective, .all_gather = fakeGatherAt(7, 1) };
+    const ctrl = [_]u32{ 1, 90817, 7321, 0, 500, 3, 0x807f, 9, 9, 111 };
+    try testing.expectError(error.Dsv41TpRanksDisagree, trial.begins(&ctrl, 0, checkTrial));
+    try testing.expectEqual(0, trial.mask());
+    dist.all_gather = fakeGather(0);
+    try trial.begins(&ctrl, 0, checkTrial);
+    const read = [_]u32{ 3, 4, 5 };
+    try trial.begins(&read, 0, checkTrial);
+    try testing.expect(trial.keeps(500) and !trial.keeps(501) and trial.salt() == 0);
+    try testing.expect(last_rows.on() and trial.enabled(.short_span, false));
+    try testing.expect(round_forms.on(.pack_latent) and round_forms.on(.pool_pages) and round_forms.on(.draft_out));
+    try testing.expectEqual(352, ride_rounds.halfWidth(512, 256, 96, 512));
+    try testing.expectEqual(0, trial.observed.took);
+    trial.note(.last_rows);
+    trial.note(.draft_out);
+    try testing.expectEqual(0x22, trial.observed.took);
+    try trial.begins(&.{5}, 3, checkTrial);
+    trial.round(32);
+    try testing.expectEqual(0x807f, trial.mask());
+    try trial.begins(&read, 500, checkTrial);
+    try testing.expectEqual(9, trial.mask());
+    try testing.expectEqual(0, trial.observed.took);
+    try testing.expect(!last_rows.on() and !trial.enabled(.short_span, true));
+    try testing.expect(round_forms.on(.pack_latent) and !round_forms.on(.pool_pages) and !round_forms.on(.draft_out));
+    try testing.expectEqual(256, ride_rounds.halfWidth(512, 256, 96, 512));
+    {
+        const small = round_forms.enter(4);
+        defer round_forms.leave(small);
+        try testing.expect(!round_forms.on(.pack_latent));
+    }
+    dist.all_gather = fakeGatherAt(5, -1);
+    try testing.expectError(error.Dsv41TpRanksDisagree, trial.begins(&read, 500, checkTrial));
+    try testing.expectEqual(1, trial.block());
+    dist.all_gather = fakeGather(0);
+    try trial.begins(&read, 500, checkTrial);
+    try testing.expectEqual(2, trial.block());
+    try trial.begins(&read, 0, checkTrial);
+    try testing.expectEqual(0x807f, trial.mask());
+}
+
+test "dsv41_tp read trial: only grouped standalone rounds advance blocks, malformed controls keep the schedule" {
+    defer _ = trial.begin(null);
+    _ = trial.begin("1");
+    dist = .{ .rank = 0, .world_size = 2, .all_sum = &noCollective, .all_gather = fakeGather(0) };
+    try trial.begins(&.{ 1, 90817, 7321, 2, 73, 2, 17, 33 }, 0, checkTrial);
+    for ([_]u32{ 0, 2, 0x81, 0x10001 }) |bad| try trial.begins(&.{ 1, 90817, 7321, 1, 222, 2, 1, bad }, 0, checkTrial);
+    for ([_]u32{ 0, 2, 513 }) |n| try trial.begins(&.{ 1, 90817, 7321, 1, 222, n, 1 }, 0, checkTrial);
+    try trial.begins(&.{ 1, 90817, 7321, 1, 222, 1, 1 }, 1, checkTrial);
+    try testing.expectEqual(73, trial.salt());
+    for ([_]u16{ 17, 17, 33, 33, 17 }, 0..) |which, i| {
+        trial.round(32);
+        trial.round(1);
+        try trial.begins(&.{ 100, 101 }, 12, checkTrial);
+        try testing.expectEqual(i / 2, trial.block());
+        try testing.expectEqual(which, trial.mask());
+        try testing.expectEqual(which == 17, round_forms.on(.pool_pages));
+        try testing.expectEqual(which == 33, round_forms.on(.draft_out));
+    }
+}
+
+test "dsv41_tp read trial: where each prompt has its own mask, one longer than the kept length is handed to no cache" {
+    const h = table.cache.aux.?;
+    defer _ = trial.begin(null);
+    dist = .{ .rank = 0, .world_size = 2, .all_sum = &noCollective, .all_gather = fakeGather(0) };
+    var p: abi.Parsed = .{};
+    try parsedFixture(&p);
+    defer config.freeParsed(&p);
+    var mdl: dsv41.Dsv41Model = undefined;
+    var m = bareModel(&mdl, config.of(&p));
+    defer _ = mlx.mlx_stream_free(m.s);
+    defer m.slots.deinit(gpa);
+    defer releaseSlot(&m, 1);
+    const ids = [_]u32{ 1, 2, 3, 4, 5 };
+    const st = try m.start(1);
+    for (ids[0..3]) |id| try prefixTestStep(&m, st, id);
+    _ = trial.begin("1");
+    for ([_]struct { u32, u32, bool }{ .{ 0, 3, true }, .{ 0, 2, false }, .{ 1, 2, true } }) |c| {
+        try trial.begins(&.{ 1, trial.magic[0], trial.magic[1], c[0], c[1], 1, 1 }, 0, checkTrial);
+        try testing.expect(h.begin_prompt(&m, 1, .of(ids[0..4]), .{}, 3, true).isOk());
+        var snap: abi.Handle = null;
+        try testing.expect(h.snapshot(&m, 1, &snap).isOk());
+        try testing.expectEqual(c[2], snap != null);
+        h.free(&m, snap);
+        try testing.expect(st.prefix.ready == null);
+    }
+}
+
 test "dsv41_tp: one rank's refusal refuses the load on both, by name, before a weight is read" {
+    defer ride_rounds.setHalf(false);
     defer early_work.set(false);
     defer narrow.set(false);
     defer group_index.set(false);
+    defer last_rows.set(false);
+    defer prompt_forms.short_span = false;
     defer ride_rounds.set(true);
     defer few_rows.set(false);
     defer held_rows.set(false);
@@ -2072,6 +2285,16 @@ test "dsv41_tp: one rank's refusal refuses the load on both, by name, before a w
     try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
     try testing.expectEqual(Verdict.Code.unsupported, out.code);
     try testing.expect(std.mem.indexOf(u8, out.why.slice(), "DSV41TP_RIDE_ROUNDS") != null);
+    out = .ok;
+    dist.all_gather = fakeGatherAt(check_words - 3, 1 << 12);
+    try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
+    try testing.expectEqual(Verdict.Code.unsupported, out.code);
+    try testing.expect(std.mem.indexOf(u8, out.why.slice(), "DSV41TP_LAST_ROWS") != null);
+    out = .ok;
+    dist.all_gather = fakeGatherAt(check_words - 3, 1 << 14);
+    try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
+    try testing.expectEqual(Verdict.Code.unsupported, out.code);
+    try testing.expect(std.mem.indexOf(u8, out.why.slice(), "DSV41TP_SHORT_SPAN") != null);
     inline for ([_][]const u8{ "DSV41TP_ROWS_ONCE", "DSV41TP_WHOLE_TAIL", "DSV41TP_DRAWN", "DSV41TP_INDEX_SHARED" }, 0..) |x, i| {
         out = .ok;
         dist.all_gather = fakeGatherAt(check_words - 3, 1 << (16 + 2 * i));
@@ -2118,6 +2341,13 @@ test "dsv41_tp: one rank's refusal refuses the load on both, by name, before a w
     try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
     try testing.expectEqual(Verdict.Code.unsupported, out.code);
     try testing.expect(std.mem.indexOf(u8, out.why.slice(), "DSV41TP_GAP") != null);
+    inline for (.{ "DSV41TP_RIDE_HALF", "MLXTP_TRIAL" }, 0..) |name, i| {
+        out = .ok;
+        dist.all_gather = fakeGatherAt(check_words - 7, 1 << (18 + 2 * i));
+        try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
+        try testing.expectEqual(Verdict.Code.unsupported, out.code);
+        try testing.expect(std.mem.indexOf(u8, out.why.slice(), name) != null);
+    }
     // The host's control messages have eight words, and a rank that failed early answers with one of them.
     try testing.expectEqual(8, check_words);
     // Without the variable the plain step's part is on where the server asks for it.
@@ -2134,6 +2364,7 @@ test "dsv41_tp: one rank's refusal refuses the load on both, by name, before a w
     try testing.expect(std.mem.indexOf(u8, out.why.slice(), "DSV41TP_EXPERT_VOTE") != null);
     defer round_forms.use(round_forms.all);
     inline for (std.enums.values(round_forms.Form)) |f| {
+        round_forms.use(round_forms.all | round_forms.bit(f));
         out = .ok;
         dist.all_gather = fakeGatherAt(check_words - 6, -(@as(i32, round_forms.bit(f)) << 8));
         try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
@@ -2283,6 +2514,8 @@ test "dsv41_tp: two Macs that would pick different kernels refuse the load by na
     defer early_work.set(false);
     defer narrow.set(false);
     defer group_index.set(false);
+    defer last_rows.set(false);
+    defer prompt_forms.short_span = false;
     defer ride_rounds.set(true);
     defer few_rows.set(false);
     defer held_rows.set(false);
@@ -2438,6 +2671,26 @@ test "dsv41_tp ride merge: 16 writers times 3 on the Engram trunk with all forms
     try pair_test.rideMerge(Driven, fixture.v41EngramDsparkFiles);
 }
 
+test "dsv41_tp last rows: a pair's prompts with them in the pass before leave the states and logits of a pass of their own" {
+    try pair_test.lastRows(Driven, fixture.v41EngramDsparkFiles, "fixtures/last_rows_engram.bin");
+}
+
+test "dsv41_tp last rows: the same on the release kernels" {
+    try pair_test.lastRows(Driven, fixture.v41ReleaseDsparkFiles, "fixtures/last_rows_release.bin");
+}
+
+test "dsv41_tp last rows: in exact arithmetic they leave what a pass of their own leaves" {
+    try pair_test.lastRowsExact(Driven, fixture.v41EngramDsparkFiles, "fixtures/last_rows_engram.bin", false);
+}
+
+test "dsv41_tp last rows: the same in exact arithmetic on the release's pack" {
+    try pair_test.lastRowsExact(Driven, fixture.v41ReleaseDsparkFiles, "fixtures/last_rows_release.bin", true);
+}
+
+test "dsv41_tp last rows: the measure lets rounding pass and stops a replay that is too short" {
+    try pair_test.lastRowsRounded(Driven, fixture.v41EngramDsparkFiles, "fixtures/last_rows_engram.bin", 1);
+}
+
 test "dsv41_tp ride rounds: a round inside a prompt's last chunk leaves every request where its own pass does" {
     try pair_test.rideRounds(Driven, fixture.v41EngramDsparkFiles, "fixtures/ride_rounds_engram.bin");
 }
@@ -2498,7 +2751,7 @@ test "dsv41_tp start: layer 0 can run ahead behind a prompt of any length" {
     for ([_]usize{ 5, 40 }) |n| {
         // As a restored prompt's tail, which reads no table here.
         st.n = 1;
-        try dsv41.armPrompt(&mdl, &st, ids[0..n], false);
+        try dsv41.armPrompt(&mdl, &st, ids[0..n], n - 1, false);
         try testing.expectEqual(n > dsv41.region_rows, st.armed != null);
         st.n += n;
         try testing.expect(dsv41.canBegin(&mdl, &st));
@@ -2786,9 +3039,11 @@ test {
     _ = @import("src/deepseek_v41/decode/wide_proj.zig");
     _ = @import("src/deepseek_v41/decode/int8_head.zig");
     _ = @import("src/deepseek_v41/expert_vote.zig");
+    _ = trial;
     _ = @import("src/deepseek_v41/round_gaps.zig");
     _ = row_steps;
     _ = round_forms;
+    _ = group_index;
     _ = early_work;
     _ = narrow;
     _ = gap;
@@ -2808,6 +3063,7 @@ test {
     _ = few_rows;
     _ = held_rows;
     _ = one_buffer;
+    _ = last_rows;
     _ = prompt_forms;
     _ = whole_tail;
     _ = @import("src/gather_qmm_nax.zig");
@@ -3415,4 +3671,71 @@ test "prompt exchange: NAX release pair logits and state" {
 
 test "prompt exchange: logits and state of a short pass the Macs share, in five random texts, and two planted faults" {
     try pair_test.sharedRows(Driven, fixture.v41ReleaseFiles);
+}
+
+test "dsv41_tp last rows: the state cut out behind them is the one kept before them, and both go on alike" {
+    const h = table.cache.aux.?;
+    var p: abi.Parsed = .{};
+    try parsedFixture(&p);
+    defer config.freeParsed(&p);
+    var mdl: dsv41.Dsv41Model = undefined;
+    var m = bareModel(&mdl, config.of(&p));
+    defer _ = mlx.mlx_stream_free(m.s);
+    var stages: [2]dsv41.Layer = undefined;
+    mdl.dspark = .{ .stages = &stages, .targets = &.{}, .block = 3, .heads = undefined };
+    defer m.slots.deinit(gpa);
+    defer prefix_cache.set(true);
+    var tokens: [320]u32 = undefined;
+    for (&tokens, 0..) |*v, i| v.* = @intCast((i * 13 + 5) % 97);
+    const slack = dsv41.RING_SLACK;
+    for ([_]bool{ true, false }) |once| for ([_]usize{ 1, 61, 62, 287 }) |at| for ([_]usize{ 1, 4, slack, slack + 1 }) |behind| {
+        prefix_cache.set(once);
+        const text = tokens[0 .. at + behind];
+        var kept: [2]abi.Handle = @splat(null);
+        defer for (kept) |k| h.free(&m, k);
+        var ends: [2]u64 = undefined;
+        for (&kept, &ends, 0..) |*k, *end, rides| {
+            const slot: u32 = @intCast(1 + rides);
+            try testing.expect(h.begin_prompt_at.?(&m, slot, .of(text), .{}, 0, at).isOk());
+            const st = m.at(slot, 0).?;
+            if (rides == 1) try st.cutAt(&mdl, at);
+            for (text, 0..) |id, i| {
+                if (rides == 0 and i == at) try st.prefix.finish(&m, m.s, st);
+                if (st.cut) |*c| for (0..mdl.n_layers) |li| {
+                    const comp = st.layers[li].comp orelse continue;
+                    var sc = dsv41.Scope.init(gpa, m.s);
+                    defer sc.deinit();
+                    // What `draft_test.step` pools.
+                    const value = try sc.f(@floatFromInt(@as(usize, id) * 64 + li));
+                    try c.mark(&sc, li, m.cfg.dsv4_compress_ratios[li], try sc.broadcast(value, &.{ 1, @intCast(2 * comp.width) }), i);
+                };
+                try prefixTestStep(&m, st, id);
+            }
+            if (rides == 1) try st.prefix.finish(&m, m.s, st);
+            st.dropCut();
+            try testing.expect(h.snapshot(&m, slot, k).isOk() and k.* != null);
+            var info: abi.AuxSnapshotInfo = .{};
+            try testing.expect(h.describe(&m, k.*, &info).isOk());
+            try testing.expectEqualSlices(u32, text[0..at], info.ids.slice());
+            end.* = try draft_test.digest(&mdl, st);
+        }
+        try testing.expectEqual(ends[0], ends[1]);
+        // The requests above still hold the rows, then nobody else does.
+        for ([_]bool{ true, false }) |shared| {
+            if (!shared) for ([_]u32{ 1, 2 }) |slot| releaseSlot(&m, slot);
+            var found: [2][2]u64 = undefined;
+            for (kept, &found, 5..) |k, *f, slot| {
+                try testing.expect(h.restore_at(&m, @intCast(slot), k, at).isOk());
+                const st = m.at(@intCast(slot), at).?;
+                f[0] = try draft_test.digest(&mdl, st);
+                for (0..9) |i| try prefixTestStep(&m, st, @intCast(70 + i));
+                f[1] = try draft_test.digest(&mdl, st);
+                releaseSlot(&m, @intCast(slot));
+            }
+            // One row more than the rings' slack writes over the window's first.
+            const whole = behind <= slack or at + behind <= m.cfg.sliding_window + slack;
+            try testing.expectEqual(whole, found[0][0] == found[1][0]);
+            try testing.expect(!whole or found[0][1] == found[1][1]);
+        }
+    };
 }

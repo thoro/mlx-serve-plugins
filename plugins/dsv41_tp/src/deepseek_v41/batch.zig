@@ -12,6 +12,7 @@
 //! round apart from the plain steps'.
 
 const std = @import("std");
+const trial = @import("trial.zig");
 const kit = @import("mlx_serve");
 const mlx = kit.mlx;
 const log = kit.log;
@@ -142,6 +143,7 @@ pub const Kernels = struct {
     engram_wide: bool = false,
     /// A wide round's output projections; with it the index layers' products take every row at once.
     wide_proj: ?dkern.wide_proj.Kernel = null,
+    draft_rope: ?mlx.mlx_fast_metal_kernel = null,
     int8_head: ?dkern.int8_head.Kernel = null,
     draft_act: ?@import("draft_act.zig").Activation = null,
     markov: ?@import("markov.zig").Kernels = null,
@@ -186,6 +188,7 @@ pub const Kernels = struct {
         const nax = kit.mlx_device.naxAvailable();
         k.engram_wide = nax;
         if (dkern.int8_head.available()) k.wide_proj = try dkern.wide_proj.Kernel.build();
+        if (k.wide_proj != null and m.dspark != null and (trial.listens() or round_forms.on(.draft_out))) k.draft_rope = try buildDraftRope();
         if (m.head_part.int8 != null) k.int8_head = try dkern.int8_head.Kernel.build();
         if (nax) {
             k.moe_nax = try dkern.moe_nax.build();
@@ -237,6 +240,7 @@ pub const Kernels = struct {
         k.draws.drop();
         if (k.vote) |x| _ = mlx.mlx_fast_metal_kernel_free(x);
         if (k.rope) |x| _ = mlx.mlx_fast_metal_kernel_free(x);
+        if (k.draft_rope) |x| _ = mlx.mlx_fast_metal_kernel_free(x);
         if (k.kv_row) |x| _ = mlx.mlx_fast_metal_kernel_free(x);
         if (k.merge) |x| _ = mlx.mlx_fast_metal_kernel_free(x);
         if (k.split_merge) |x| _ = mlx.mlx_fast_metal_kernel_free(x);
@@ -1232,6 +1236,20 @@ fn attnOutRows(sc: *Scope, m: *const Model, li: usize, runs: []const A, slots: u
 fn buildRope() !mlx.mlx_fast_metal_kernel {
     const rope = comptime dsv41.patched(dsv41.ROPE_TAIL_SOURCE, "float(row + off)", "float(off[row])");
     return dsv41.buildKernel("dsv41tp_rope_rows", &.{ "x", "periods", "off", "scal" }, &.{"out"}, rope, dsv41.FP8_HEADER);
+}
+
+/// DSpark's F32 quotient rounds to BF16 before rotation and again before conversion
+/// to half. Store groups of 4096 side by side in memory in wo_a's [group, row, K] order.
+fn buildDraftRope() !mlx.mlx_fast_metal_kernel {
+    const src = comptime blk: {
+        const patch = dsv41.patched;
+        var s = patch(dsv41.ROPE_TAIL_SOURCE, "float(row + off)", "float(off[row])");
+        s = patch(s, "float(x[i])", "float(bfloat(x[i]))");
+        s = patch(s, "float(x[b]), x2 = float(x[b + 1])", "float(bfloat(x[b])), x2 = float(bfloat(x[b + 1]))");
+        s = patch(s, "r = float(T(", "r = float(bfloat(");
+        break :blk patch(s, "out[i] = OT(T(r));", "out[(size_t(i % ROW / 4096) * x_shape[0] + row) * 4096 + i % 4096] = OT(float(bfloat(r)));");
+    };
+    return dsv41.buildKernel("dsv41tp_draft_rope_out", &.{ "x", "periods", "off", "scal" }, &.{"out"}, src, dsv41.FP8_HEADER);
 }
 
 /// `at`, or `at` behind the int32 scalar `base`.
@@ -2755,6 +2773,48 @@ fn checkFewSplits(picks: usize) !void {
             std.debug.print("{d} picks, a step of {d} rows: off by {d} of {d}\n", .{ picks, total, off, top });
             return err;
         };
+    }
+}
+
+test "dsv41_tp copies: draft inverse rope and both products keep every word" {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !kit.mlx_device.naxAvailable()) return error.SkipZigTest;
+    const t = std.testing;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var held = Scope.init(t.allocator, s);
+    defer held.deinit();
+    var m: Model = undefined;
+    m.act = .bfloat16;
+    m.cfg.dsv4_rope_head_dim = 64;
+    m.rope_plain.inv = try held.astype(try held.arange(1, 33), .float32);
+    m.batch = .{};
+    defer m.batch.deinit();
+    m.batch.rope = try buildRope();
+    m.batch.draft_rope = try buildDraftRope();
+    m.batch.wide_proj = try dkern.wide_proj.Kernel.build();
+    var ly: dsv41.Layer = undefined;
+    ly.wo_a = try dkern.wide_proj.weights(&held, 4, 1024, 4096);
+    ly.wo_b = try dkern.wide_proj.weights(&held, 1, 5120, 4096);
+    for (dkern.wide_proj.least..dkern.wide_proj.most + 1) |rows| {
+        var sc = Scope.init(t.allocator, s);
+        defer sc.deinit();
+        const key = try sc.keep(blk: {
+            var seed = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_random_key(&seed, 5));
+            break :blk seed;
+        });
+        var x = mlx.mlx_array_new();
+        const raw = try sc.res(mlx.mlx_random_normal(&x, &.{ ci(rows), 32, 512 }, 3, .float32, 0, 1, key, s), &x);
+        var p: [dkern.wide_proj.most]i32 = undefined;
+        for (p[0..rows], 0..) |*pos, i| pos.* = @intCast((i / 6 * 31337) % 170000 + i % 6);
+        const pos = try sc.ints(p[0..rows], &.{ci(rows)});
+        const old = try dsv41.ropeQatOn(&sc, &m, m.batch.rope.?, try sc.astype(raw, .bfloat16), m.rope_plain.inv, pos, 1, null, null);
+        const transposed = try sc.transpose(try sc.reshape(old, &.{ ci(rows), 4, 4096 }), &.{ 1, 0, 2 });
+        const got = try dspark.groupedRope(&sc, &m, raw, pos, 4);
+        try t.expect(try sameBytes(try sc.astype(transposed, .float16), got, &sc));
+        const want = try dsv41.attnOutRoped(&sc, &m, &ly, old);
+        const y = try m.batch.wide_proj.?.both(&sc, &ly.wo_a, &ly.wo_b, got);
+        try t.expect(try sameBytes(want, y, &sc));
     }
 }
 
