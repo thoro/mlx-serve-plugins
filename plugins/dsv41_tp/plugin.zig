@@ -1816,6 +1816,7 @@ fn run(m: *Model, slot: u32, ids: []const u32, pos: usize, want: abi.Logits, who
                 const host = if (pics.keys.len == 0) companyFor(m, st, company, end - at) else null;
                 if (host) |c| {
                     try last.inCompany(c, at != 0, m.ahead.picked);
+                    if (ride_rounds.ran[0] != before) ride_rounds.noteChunk(end - at);
                 } else try last.extend(chunk);
                 joined = last.logits;
             } else try dsv41.extendPrompt(mdl, gpa, st, ids[at..end], prefix + 1 - end, chunk);
@@ -2697,6 +2698,14 @@ test "dsv41_tp ride rounds: a round inside a prompt's last chunk leaves every re
 
 test "dsv41_tp ride rounds: the same on the release kernels" {
     try pair_test.rideRounds(Driven, fixture.v41ReleaseDsparkFiles, "fixtures/ride_rounds_release.bin");
+}
+
+test "dsv41_tp ride ahead: a round's next attention in the wait for a shared prompt's sum changes no bit and one place on the link" {
+    try pair_test.rideAhead(Driven, fixture.v41EngramDsparkFiles, false);
+}
+
+test "dsv41_tp ride ahead: the same on the release kernels" {
+    try pair_test.rideAhead(Driven, fixture.v41ReleaseDsparkFiles, true);
 }
 
 test "dsv41_tp ride rounds: the measure lets rounding pass" {

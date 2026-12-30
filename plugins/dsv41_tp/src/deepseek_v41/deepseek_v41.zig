@@ -5419,7 +5419,10 @@ fn sharedAct(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !A {
 pub fn moe(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, img: A) !A {
     const r = try routePrompt(sc, m, ly, try gateLogits(sc, m, ly, x), img);
     const j = try Joined.of(sc, m, ly, .{ .h = x, .idx = r.idx, .wts = r.wts });
-    return tpSum(sc, m, try j.part(sc, try j.few(sc, m, ly) orelse try promptExperts(sc, m, ly, j.in.h, j.in.idx, j.in.wts), true));
+    const part = try j.part(sc, try j.few(sc, m, ly) orelse try promptExperts(sc, m, ly, j.in.h, j.in.idx, j.in.wts), true);
+    // The round's next attention goes to the GPU behind this sum.
+    if (j.rider) |rider| if (rider.leads) return sumAs(sc, m, part, m.act, true);
+    return tpSum(sc, m, part);
 }
 
 /// What an expert launch of a prompt's last chunk reads: its rows, and behind them those of the round that rides (ride_rounds.zig).
@@ -5800,17 +5803,26 @@ fn promptSumRun(rows: usize, span: usize, halves: bool) usize {
 /// `x` summed over the two ranks, in `m.act`: bf16 parts as they are, one rounding of their f32 sum as the cast back
 /// makes (JACCL rounds on the CPU, so a tie can land apart); a wider part wider at decode width, so the sum rounds once.
 pub fn tpSum(sc: *Scope, m: *const Dsv41Model, x: A) !A {
-    return if (dim(x, 0) > region_rows) sumAs(sc, m, x, m.act) else tpDecodeSum(sc, m, x);
+    return if (dim(x, 0) > region_rows) sumAs(sc, m, x, m.act, false) else tpDecodeSum(sc, m, x);
 }
 
 /// `tpSum` of decode rows, however many requests they are: a part wider than `m.act` crosses in f32.
 pub fn tpDecodeSum(sc: *Scope, m: *const Dsv41Model, x: A) !A {
-    return sumAs(sc, m, x, if (mlx.mlx_array_dtype(x) == m.act) m.act else .float32);
+    return sumAs(sc, m, x, decodeSumType(m, x), false);
 }
 
-fn sumAs(sc: *Scope, m: *const Dsv41Model, x: A, dt: mlx.mlx_dtype) !A {
-    const part = try sc.astype(x, dt);
-    return sc.astype(try sc.keep(try clusterHooks().allSum(part)), m.act);
+/// `tpDecodeSum` that starts now: the link has it behind every exchange submitted before, and the GPU waits for it at its first reader (`halfHop`).
+pub fn tpDecodeSumNow(sc: *Scope, m: *const Dsv41Model, x: A) !A {
+    return sumAs(sc, m, x, decodeSumType(m, x), true);
+}
+
+fn decodeSumType(m: *const Dsv41Model, x: A) mlx.mlx_dtype {
+    return if (mlx.mlx_array_dtype(x) == m.act) m.act else .float32;
+}
+
+fn sumAs(sc: *Scope, m: *const Dsv41Model, x: A, dt: mlx.mlx_dtype, now: bool) !A {
+    const sum = try sc.keep(try clusterHooks().allSum(try sc.astype(x, dt)));
+    return sc.astype(if (now) try halfHop(sc, sum) else sum, m.act);
 }
 
 fn padRows(sc: *Scope, x: A, rows: usize) !A {
@@ -7790,7 +7802,10 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
             tkeep.layerEnd(&.{ pj.q, pa.h, pj.qt }, next_wide);
             return next;
         }
+        // The GPU waits for this sum before the prompt's next launch. A riding round's next attention needs only the round's own, so it fills the wait.
+        if (m.rider) |rider| rider.lead(li, next_wide and sp.scatter());
         const mo = try seqScatter(&sc, m, r, try seqExpertGroups(&sc, m, sp, ly, routed_in.in), sp.scatter());
+        if (m.rider) |rider| try rider.follow(li);
         try finishWhole(&sc, m, sp, li, next_wide, r, routed_in.pf, try hcExpand(&sc, routed_in.pf.x1, mo, &routed_in.pf.sp));
         if (in.src.by_rank) |*b| {
             tkeep.layerEnd(&.{ b[0].q, b[1].q, pa.h, b[0].qt, b[1].qt }, next_wide);
@@ -7819,7 +7834,11 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
         const hg = try gsc.slice(pf.h, 0, lo, hi);
         const sf: Split = .{ .pre = try gsc.slice(pf.sp.pre, 0, lo, hi), .post = try gsc.slice(pf.sp.post, 0, lo, hi), .comb = try gsc.slice(pf.sp.comb, 0, lo, hi) };
         const x1g = try gsc.slice(pf.x1, 0, lo, hi);
-        const xg = try hcExpand(&gsc, x1g, try moe(&gsc, m, ly, hg, try sp.imgOf(&gsc, lo, hi)), &sf);
+        // As in a shared pass. A round joins the first of several groups, whose sums the others would delay.
+        if (m.rider) |rider| rider.lead(li, next_wide and k0 == 0 and k1 == n_spans);
+        const mo = try moe(&gsc, m, ly, hg, try sp.imgOf(&gsc, lo, hi));
+        if (m.rider) |rider| try rider.follow(li);
+        const xg = try hcExpand(&gsc, x1g, mo, &sf);
         for (k0..k1) |k| {
             const a, const b = sp.bounds(k);
             hold(&sp.xs[k], try gsc.slice(xg, 0, a - lo, b - lo));
