@@ -578,8 +578,11 @@ test "hy41_tp gpu lossless: the round's plan from 12 bits gives the BF16 numbers
         // Gate and up: without the cursor, and with the gate's sums where the up sums cross, the words are wrong.
         const whole = split_kernel;
         defer split_kernel = whole;
-        for ([_][2][]const u8{ .{ "while (at < end && ", "while (at > end && " }, .{ "if (sg == 1) for (int e = 0; e < 16; ++e) side", "if (sg == 0) for (int e = 0; e < 16; ++e) side" } }) |fault| {
-            split_kernel = try host.faulty(&whole, fault[0], fault[1]);
+        // A name of its own: two texts under one name could be taken for the same kernel.
+        var crossed = whole;
+        crossed.name = "hy41tp_expert12_split_crossed";
+        for ([_]l.Kernel{ try host.faulty(&whole, "while (at < end && ", "while (at > end && "), try host.faulty(&crossed, "if (sg == 1) for", "if (sg == 0) for") }) |fault| {
+            split_kernel = fault;
             const off = try tk.words(&g, try product(&g, x_array, &gu, ids_array, by, outer, true, clamp_at));
             try t.expect(!std.mem.eql(u16, off, got_act));
         }
