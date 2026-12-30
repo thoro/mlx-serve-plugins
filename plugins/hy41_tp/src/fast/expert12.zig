@@ -771,8 +771,8 @@ test "hy41_tp gpu lossless: a prompt's tiles in the stream's frame from 12 bits 
     const rmap = try g.fromSlice(u32, from_row, &.{m});
     // 120 slots an expert take the loader's lanes; the other form is asked for by name below.
     try t.expect(lanesAt(m, bank_size) and !lanesAt(16 * 640, 512) and lanesAt(16 * 768, 512));
-    const got_act = try tk.words(&g, try prompt(&g, x_array, &gu, sorted_ids, rmap, outer, clamp_at));
-    const got = try tk.words(&g, try prompt(&g, act_array, &dn, sorted_ids, null, inner, clamp_at));
+    const got_act = try tk.words(&g, try prompt(&g, .stream, x_array, &gu, sorted_ids, rmap, outer, clamp_at));
+    const got = try tk.words(&g, try prompt(&g, .stream, act_array, &dn, sorted_ids, null, inner, clamp_at));
 
     const want_act = try host.alloc(f64, got_act.len);
     const want = try host.alloc(f64, got.len);
