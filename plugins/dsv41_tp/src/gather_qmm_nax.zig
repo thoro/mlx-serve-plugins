@@ -101,13 +101,15 @@ test "dsv41_tp one buffer: each of its plans gives MLX's own words on this chip,
     one_buffer.set(true);
     try one_buffer.takeTurns();
     const s = mlx.gpuStream();
-    for (0..3) |turn| for ([_]c_int{ 1280, 2048, 2049, 2600, 3072, 6143 }) |tokens| for ([_]bool{ false, true }) |paired| {
-        if (tokens == 1280 and !paired) try one_buffer.nextPrompt();
-        if (turn == 1 and tokens < 3072) continue;
+    for (0..3) |turn| for ([_]c_int{ 256, 512, 1024, 1279, 1280, 2048, 2049, 2600, 3072, 6143 }) |tokens| for ([_]bool{ false, true }) |paired| {
+        if (tokens == 256 and !paired) try one_buffer.nextPrompt();
+        // The shared rows are the third turn's, below the other plans' rows; the second differs from the first only at 128 rows a tile.
+        if ((tokens < 1280) != (turn == 2) or (turn == 1 and tokens < 3072)) continue;
         const k: c_int = if (paired) 5120 else 1152;
         const p = promptPlan(6 * tokens, 384, k, if (paired) 1152 else 5120, paired, true);
         try std.testing.expectEqual(@as(@TypeOf(p.sched), if (turn == 2) .team else .seg), p.sched);
         try std.testing.expectEqual(tokens <= 2048 and turn != 2, p.look);
+        if (turn == 2) try std.testing.expectEqual(@as(c_int, 32), p.bm);
         if (tokens >= 3072) try std.testing.expectEqual(@as(c_int, if (turn == 1) 128 else 96), p.bm);
         var key: CanaryKey = .{ .plan = p, .bits = 4, .group = 32, .align_n = true, .align_k = @rem(k, p.bk) == 0, .mx = true };
         errdefer std.debug.print("one buffer: {d} rows, paired {}, {any}\n", .{ tokens, paired, p });
@@ -745,7 +747,7 @@ pub fn sortedGateUpFused(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_ar
     pk.act = act;
     if (!armed(key, s) or !armedMapped(key, false, s) or !armedMapped(pk, true, s)) return null;
     const out = try launchMapped(x, row_map, w, sc, bi, idx, .{ .w = w, .sc = sc, .bi = bi, .sigtab = sigtab, .row_wt = row_wt, .limit = limit, .up_off = n, .act = act }, pre_tiles, bits, group, mx, p, s);
-    if (!std.meta.eql(p, plan(pairs, ws[0], xs[2], n, true))) one_buffer.note(pairs, p.bm, p.sched == .team);
+    if (!std.meta.eql(p, plan(pairs, ws[0], xs[2], n, true))) one_buffer.note(pairs, .{ .bm = p.bm, .look = p.look, .team = p.sched == .team });
     if (!paired_engaged_logged) {
         paired_engaged_logged = true;
         log.info("[gather-nax] paired SwiGLU engaged (fused bank, {s} activation): M={d} E={d} N={d} K={d}\n", .{ @tagName(act), mlx.getShape(idx)[0], ws[0], n, xs[2] });
