@@ -4,7 +4,6 @@
 const std = @import("std");
 const kit = @import("mlx_serve");
 const l = @import("launch.zig");
-const expert_words = @import("expert_words.zig");
 const mv = kit.blocks.moe.gather_qmv;
 const mm = kit.blocks.moe.gather_qmm_nax;
 const mlx = kit.mlx;
@@ -246,43 +245,6 @@ pub fn sorted(g: *Graph, only: bool, x: Array, w: l.Packed, ids: Array, row: ?Ar
     };
     if (!ok) return null;
     return try launch(g, x, w, ids, row, table, limit, key);
-}
-
-/// Whether the matrix unit reads the packed codes of a prompt's experts, in calls of up to `codes_rows` rows. Else threads unpack them first. The two
-/// round differently.
-pub var codes = false;
-pub const codes_rows = 2560;
-const codes_slots = 64;
-
-var codes_kernel: l.Kernel = .{
-    .name = "hy41tp_expert_codes",
-    .inputs = &.{ "x", "w", "scales", "biases", "tiles", "tile_count", "sigtab", "rmap", "words", "low" },
-    .outputs = &.{"y"},
-    .header = @import("experts.zig").nax_header ++ expert_words.header,
-    .body = @embedFile("kernels/expert_codes.metal"),
-};
-
-/// The parts of the sorted slots `ids` from both products, BF16 `[S, 1, k]`: `x` `[R, 1, k]` by `pair`, an expert's gate and up rows, and that by
-/// `back`. Banks in blocks of 64 inputs. `both`: their scales and biases in one word each, same numbers.
-pub fn coded(g: *Graph, x: Array, pair: l.Packed, back: l.Packed, both: ?expert_words.Pair, ids: Array, row: Array, table: Array, limit: c_int) !Array {
-    comptime std.debug.assert(tile_inputs == 64);
-    const e, const width, _ = kit.mlx_ops.shape(pair.w)[0..3].*;
-    const k = kit.mlx_ops.shape(x)[2];
-    const n = @divExact(width, 2);
-    const m = kit.mlx_ops.shape(ids)[0];
-    const t = try mm.scanTiles(ids, m, e, codes_slots, g.s);
-    defer t.deinit();
-    const tall = codes_slots / 16;
-    // Two arrays that the text does not read without WORDS.
-    const none: expert_words.Words = .{ .words = ids, .low = t.count, .apart = 0 };
-    const one = if (both) |b| [_]expert_words.Words{ b.gate_up, b.down } else [_]expert_words.Words{ none, none };
-    var act = x;
-    for ([_]l.Packed{ pair, back }, [_][2]c_int{ .{ k, n }, .{ n, k } }, [_]c_int{ 32, 64 }, one, 0..) |p, by, wide, w, i| {
-        const at: l.Grid = .{ .grid = .{ @divExact(by[1], wide) * 32, t.max_tiles, tall }, .group = 32, .deep = tall };
-        const ints = [_]l.Int{ .{ "K", by[0] }, .{ "N", by[1] }, .{ "GATED", @intFromBool(i == 0) }, .{ "LIMIT", limit }, .{ "TALL", tall }, .{ "DEEP", 1 }, .{ "WORDS", @intFromBool(both != null) }, .{ "APART", @intFromBool(w.apart > 0) } };
-        act = (try l.launch(g, &codes_kernel, &.{ act, p.w, p.scales, p.biases, t.tiles, t.count, table, row, w.words, w.low }, at, &ints, 1, .{.{ &.{ m, 1, by[1] }, .bfloat16 }}))[0];
-    }
-    return act;
 }
 
 // As the kit's mmConfig for affine 4-bit prompt calls. A paired bank has the up half behind the gate.
