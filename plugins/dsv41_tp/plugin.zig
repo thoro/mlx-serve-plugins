@@ -3220,7 +3220,7 @@ test "dsv41_tp lone row, head: the token's score and column without the head's w
 }
 
 test "dsv41_tp head: a load scores from the pack's own rows, and with DSV41TP_HEAD_8BIT from the 8-bit codes of the same rows" {
-    try pair_test.headOfPack(Driven, fixture.v41EngramDsparkFiles);
+    try pair_test.headOfPack(Driven, fixture.v41ReleaseHeadFiles);
 }
 
 test "dsv41_tp head: the pack's own weights in f32 at every width lie nearer to sums in f64 than MLX's product" {
