@@ -1,7 +1,9 @@
-//! What one user's draft round hands the GPU before the host has read the round before. `DSV41TP_GAP`, 1 unless set, 0 for none; both Macs must
+//! What a draft round of 1 to 4 users hands the GPU before the host has read the round before. `DSV41TP_GAP`, 1 unless set, 0 for none; both Macs must
 //! have the same. Both ranks choose by what both hold alike, so their link calls stay in one order.
 //!   off:    trunk | wait | drafter | wait | trunk
 //!   freed:  trunk, drafter | wait | trunk        the GPU counts the drafts that stay
+//! Several users only where all of them are greedy. Drafts drawn from the drafter's own chances (drawn.zig) need the host first: it decides which of
+//! them stay, and the next ones' seed follows from where the request then stands.
 //! Layer 0 of the next round behind the drafter lost 76 us a round on code on two M5 Ultra (28 December 2026), so the round waits for its drafts.
 
 const std = @import("std");
@@ -14,11 +16,19 @@ pub const Parts = packed struct(u8) {
     /// The drafter's five rows run on the joined projections and output that several requests' drafts take. The drafts may be others, and
     /// with them a round's rows. A pack without those formats keeps the drafter's own launches.
     joined: bool = false,
-    _: u6 = 0,
+    /// `freed` for the drafts that 2 to `most_users` greedy requests share. A draft may be another one, as all verified rows go into the drafter's
+    /// windows in one product, not the kept ones.
+    several: bool = false,
+    /// For tests: that product, with the drafts from the host's count.
+    whole: bool = false,
+    _: u4 = 0,
 };
 
 /// What runs with the setting on.
-pub const shipped: Parts = .{ .freed = true, .joined = true };
+pub const shipped: Parts = .{ .freed = true, .joined = true, .several = true };
+
+/// The most requests whose drafts go out behind their shared trunk.
+pub const most_users = 4;
 
 /// What the ranks compare for a setting that is neither 0 nor 1.
 pub const unknown = narrow.unknown;
@@ -67,6 +77,8 @@ pub const Early = struct {
 
 pub const Counts = struct {
     drafts: Early = .{},
+    /// Of several requests, each counted by itself.
+    group: Early = .{},
     /// A lone request's drafter layers on the joined launches.
     joined: u32 = 0,
 };
@@ -85,6 +97,10 @@ fn less(a: anytype, b: @TypeOf(a)) @TypeOf(a) {
 pub fn end(slot: ?u32) void {
     const c = if (slot == null) all else less(all, told);
     told = all;
+    const g = &c.group;
+    if (g.could + g.taken + g.thrown > 0) {
+        log.info("[gap] {s} {d}, several users: drafts could {d} begun {d} taken {d} thrown {d} wrong {d}\n", .{ if (slot == null) "load" else "slot", slot orelse 0, g.could, g.begun, g.taken, g.thrown, g.wrong });
+    }
     if (c.drafts.begun + c.joined == 0) return;
     const d = &c.drafts;
     const line = "[gap] {s} {d}: drafts could {d} begun {d} taken {d} thrown {d} wrong {d}, joined {d}\n";

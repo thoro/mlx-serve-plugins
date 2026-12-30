@@ -130,7 +130,7 @@ const Model = struct {
 
     pub fn drop(m: *Model, slot: u32) void {
         if (m.first.slot == slot) m.first.clear();
-        if (m.ahead.sent and m.ahead.lanes[0].slot == slot) m.ahead.clear();
+        m.ahead.leave(slot);
         if (m.together.holds(slot)) m.together.clear();
         const e = m.slots.fetchRemove(slot) orelse return;
         if (e.value.verify != null) m.discard();
@@ -160,6 +160,9 @@ const Ahead = struct {
     /// `free`'s drafts wait for their round.
     sent: bool = false,
 
+    /// The place of a lane whose drafts no round can take.
+    const gone = std.math.maxInt(usize);
+
     fn place(a: *const Ahead, slot: u32, pos: usize, first: u32, width: usize) ?usize {
         if (width != a.width) return null;
         for (a.lanes[0..a.n], 0..) |l, i| if (l.slot == slot and l.pos == pos and l.first == first) return i;
@@ -170,18 +173,37 @@ const Ahead = struct {
         dsv41.hold(&a.picked, .{ .ctx = null });
         a.proposals.clear();
         a.free.clear();
-        if (a.sent) gap.counts().drafts.thrown += 1;
+        if (a.sent) a.count().thrown += @intCast(a.n);
         a.sent = false;
         a.n = 0;
     }
 
-    /// The round took the drafts, and has read them.
-    fn took(a: *Ahead) !void {
+    fn count(a: *const Ahead) *gap.Early {
+        return if (a.n == 1) &gap.counts().drafts else &gap.counts().group;
+    }
+
+    /// `slot`'s request ended. The others' drafts wait on.
+    pub fn leave(a: *Ahead, slot: u32) void {
         if (!a.sent) return;
-        const c = &gap.counts().drafts;
-        c.taken += 1;
+        var left = false;
+        for (a.lanes[0..a.n]) |*l| {
+            if (l.slot == slot) l.pos = gone;
+            left = left or l.pos != gone;
+        }
+        if (!left) a.clear();
+    }
+
+    /// The round took the drafts of the lanes that have a block in `blocks`, and has read them.
+    fn took(a: *Ahead, blocks: []const ?*round.Block) !void {
+        if (!a.sent) return;
+        const c = a.count();
         a.sent = false;
-        c.wrong += @intFromBool(!try a.free.is(a.lanes[0].first, a.lanes[0].pos));
+        for (a.lanes[0..a.n], blocks, 0..) |*l, block, k| if (block != null) {
+            c.taken += 1;
+            c.wrong += @intFromBool(!try a.free.is(k, l.first, l.pos));
+        } else {
+            c.thrown += 1;
+        };
     }
 };
 
@@ -956,7 +978,7 @@ fn openRounds(m: *Model, fs: []const abi.Forward, rounds: []Round, results: []A,
     round_gaps.mark(.placed);
     if (early > 0) {
         try dspark.read(m.ahead.picked, ready[0..m.ahead.n], width);
-        try m.ahead.took();
+        try m.ahead.took(ready[0..m.ahead.n]);
     }
     round_gaps.mark(.picks);
     m.ahead.clear();
@@ -1373,7 +1395,7 @@ fn stepRounds(m: *Model, fs: []const abi.Forward, outs: []abi.ForwardOut) !void 
     defer for (ids) |id| {
         _ = mlx.mlx_array_free(id);
     };
-    const sent = try draftFreed(m, rounds, ids[0]);
+    const sent = try draftFreed(m, fs, rounds, ids);
     try dsv41.evalAll(ids);
     round_gaps.mark(.trunk);
     var accepted: [round.max_slots]u32 = undefined;
@@ -1384,7 +1406,8 @@ fn stepRounds(m: *Model, fs: []const abi.Forward, outs: []abi.ForwardOut) !void 
         @memcpy(words[rows..][0..n], (mlx.mlx_array_data_int32(id) orelse return error.NoData)[0..n]);
         rows += n;
     }
-    // The first row whose draw the GPU left to the host. The GPU's count ended there at the latest.
+    // The first row whose draw the GPU left to the host. A lone request's count on the GPU ended there at the latest; several requests that draw have
+    // begun nothing (`draftFreed`).
     const open = for (words[0..rows], 0..) |w, i| {
         if (w < 0) break i;
     } else rows;
@@ -1407,7 +1430,7 @@ fn stepRounds(m: *Model, fs: []const abi.Forward, outs: []abi.ForwardOut) !void 
     if (@import("builtin").is_test and fs.len == 1) Driven.last_block = rounds[0].block;
     try closeRounds(m, rounds, accepted[0..fs.len], outs);
     round_gaps.mark(.settled);
-    if (sent and open > accepted[0]) takeFreed(m, &fs[0], &rounds[0], &outs[0]) else {
+    if (!sent or open <= accepted[0] or !takeFreed(m, fs, rounds, outs)) {
         m.ahead.clear();
         try draftAhead(m, fs, rounds, outs);
     }
@@ -1436,35 +1459,55 @@ fn stepRounds(m: *Model, fs: []const abi.Forward, outs: []abi.ForwardOut) !void 
     }
 }
 
-/// The drafts of a lone request's next round go out behind its trunk, whose picks are `best`: both ranks work the accept count out on
-/// the GPU, and no host reads anything in between. Whether they went.
-fn draftFreed(m: *Model, rounds: []const Round, best: A) !bool {
-    const r = &rounds[0];
-    // A round that read none of its drafts: a plain step comes next, as in `draftAhead`.
-    if (rounds.len != 1 or !r.drafted or r.block.n == 0 or !dspark.canFree(m.mdl, r.st, r.st.verify.?.n0)) return false;
-    gap.counts().drafts.could += 1;
-    if (!gap.on().freed) return false;
+/// The drafts of the next round go out behind the trunk, whose picks are `best`, a request each: both ranks work the accept counts out on the
+/// GPU, and no host reads anything in between. Several requests only where all are greedy (gap.zig). Whether they went.
+fn draftFreed(m: *Model, fs: []const abi.Forward, rounds: []const Round, best: []const A) !bool {
+    const n = rounds.len;
+    if (n > gap.most_users) return false;
+    if (n > 1) for (fs) |*f| if (f.draft_temperature != 0) return false;
+    // Behind a round that read none a plain step may come next, as in `draftAhead`.
+    var drafts = false;
+    var states: [gap.most_users]*dsv41.State = undefined;
+    var of: [gap.most_users]dspark.Verified = undefined;
+    for (rounds, states[0..n], of[0..n]) |*r, *st, *v| {
+        if (!dspark.canFree(m.mdl, r.st, r.st.verify.?.n0)) return false;
+        drafts = drafts or ((n > 1 or r.drafted) and r.block.n > 0);
+        st.* = r.st;
+        v.* = .{ .drafts = r.ids[1..][0..r.block.n], .n0 = r.st.verify.?.n0 };
+    }
+    if (!drafts) return false;
+    const c = if (n == 1) &gap.counts().drafts else &gap.counts().group;
+    c.could += @intCast(n);
+    const parts = gap.on();
+    if (@import("builtin").is_test and parts.whole) try dspark.commitWhole(m.mdl, gpa, states[0..n]);
+    if (!(if (n == 1) parts.freed else parts.several)) return false;
     const a = &m.ahead;
     var sc = dsv41.Scope.init(gpa, m.s);
     defer sc.deinit();
-    const free = try dspark.freeAfter(&sc, best, r.ids[1..][0..r.block.n], r.st.verify.?.n0);
-    const width = draftWidth(m, 1);
-    a.picked = try dspark.submitFree(m.mdl, gpa, r.st, free, width);
+    const free = try dspark.freeAfter(&sc, best, of[0..n]);
+    const width = draftWidth(m, n);
+    a.picked = try dspark.submitFree(m.mdl, gpa, states[0..n], free, width);
     dsv41.hold(&a.free.id, free.id);
     dsv41.hold(&a.free.pos, free.pos);
     a.width = width;
-    a.lanes[0] = .{ .slot = r.slot, .pos = 0, .first = 0 };
+    for (rounds, a.lanes[0..n]) |*r, *l| l.* = .{ .slot = r.slot, .pos = Ahead.gone, .first = 0 };
+    a.n = n;
     a.sent = true;
-    gap.counts().drafts.begun += 1;
+    c.begun += @intCast(n);
     return true;
 }
 
-/// The GPU's token and place are the round's. Where that token ends the request, its drafts go.
-fn takeFreed(m: *Model, f: *const abi.Forward, r: *const Round, out: *const abi.ForwardOut) void {
-    const next = out.round.next_token;
-    if (std.mem.indexOfScalar(u32, f.stop_ids.slice(), next) != null) return m.ahead.clear();
-    m.ahead.lanes[0] = .{ .slot = r.slot, .pos = r.st.n, .first = next };
-    m.ahead.n = 1;
+/// The GPU's tokens and places are the round's. The drafts of a request that its token ends go. Whether any stay.
+fn takeFreed(m: *Model, fs: []const abi.Forward, rounds: []const Round, outs: []const abi.ForwardOut) bool {
+    var any = false;
+    for (m.ahead.lanes[0..fs.len], fs, rounds, outs) |*l, *f, *r, *out| {
+        const next = out.round.next_token;
+        if (std.mem.indexOfScalar(u32, f.stop_ids.slice(), next) != null) continue;
+        l.pos = r.st.n;
+        l.first = next;
+        any = true;
+    }
+    return any;
 }
 
 /// Submits the drafts the next round needs if every request goes on. One whose next token ends it is left out, and so is a
@@ -2039,6 +2082,18 @@ test "dsv41_tp rows, gaps: both ranks of a pair with Engram tables run the same 
 
 test "dsv41_tp rows, gaps: both ranks of a pair on the release kernels run the same rounds and link calls" {
     try gap_test.ranks(Driven, fixture.v41ReleaseDsparkFiles, true);
+}
+
+test "dsv41_tp rows, gaps: drafts of 2 to 4 users begun before the host reads, on the words and states of drafts that wait for it" {
+    try gap_test.companies(Driven, fixture.v41DsparkFiles);
+}
+
+test "dsv41_tp rows, gaps: those of 2 to 4 users on the release kernels" {
+    try gap_test.companies(Driven, fixture.v41ReleaseDsparkFiles);
+}
+
+test "dsv41_tp rows, gaps: both ranks of a pair run the same rounds and link calls for 2 to 4 users" {
+    try gap_test.companyRanks(Driven, fixture.v41ReleaseDsparkFiles);
 }
 
 test "dsv41_tp: of two heads the lesser one's way holds for both ranks, whichever it is, and a load that failed on one is refused on both" {

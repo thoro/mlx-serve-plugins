@@ -1207,6 +1207,7 @@ pub fn cpuFixture(comptime P: type, comptime fixture: enum { basic, mixed, chat 
     try greedyGroups(P, &pair, mask);
     try groupEdges(P, &models[0], mask);
     try @import("gap_test.zig").cpuRounds(P, &pair);
+    try @import("gap_test.zig").cpuCompany(P, &pair);
     try aheadRounds(P, &pair, mask);
     try startRounds(P, &pair, mask);
     try drawnSteps(P, &pair);

@@ -774,7 +774,7 @@ fn indexRows(sc: *Scope, m: *const Model, l: *const dsv41.Lin, x: A) !A {
 /// request's.
 pub fn projectBlock(sc: *Scope, m: *Model, li: usize, at: []const usize, q: Queries, rows: []dsv41.FusedRows, grouped: bool) !dsv41.FusedRows {
     const ly = &m.layers[li];
-    const pos = try positions(sc, at, null);
+    const pos = try positions(sc, at);
     const fwd = dsv41.ropeFor(m, li).fwd;
     const heads = try dsv41.ropeQatOn(sc, m, m.batch.rope.?, q.q, fwd, pos, 1, null, null);
     const kv = try dsv41.kvRowOn(sc, m, m.batch.kv_row.?, ly, fwd, q.kv, pos);
@@ -819,14 +819,14 @@ fn queryRow(sc: *Scope, rw: dsv41.FusedRows, qblock: ?A, k: usize) !A {
 const max_projection_runs = (verify_rows + dkern.max_rows - 1) / dkern.max_rows;
 
 /// The fused projections of a solo verify or a small draft group, in near-equal launches of at most `dkern.max_rows` rows.
-/// `base`: what `at` counts from, where the host does not know it.
-pub fn fusedProjections(sc: *Scope, m: *Model, ly: *const dsv41.Layer, at: []const usize, base: ?A, x: A, pre: A, sa: *Split, out: []dsv41.FusedRows) !?[]const dsv41.FusedRows {
+/// `given`: the rows' places on the GPU, where the host does not know them; of `at` only the length then counts.
+pub fn fusedProjections(sc: *Scope, m: *Model, ly: *const dsv41.Layer, at: []const usize, given: ?A, x: A, pre: A, sa: *Split, out: []dsv41.FusedRows) !?[]const dsv41.FusedRows {
     var sas: [max_projection_runs]Split = undefined;
     var ins: [max_projection_runs]dkern.in_proj.Out = undefined;
     var i: usize = 0;
     while (cut(at.len, dkern.max_rows, i)) |r| : (i += 1) {
         const lo, const hi = r;
-        const pos = try positions(sc, at[lo..hi], base);
+        const pos = try places(sc, at, lo, hi, given);
         const xr = if (at.len <= dkern.max_rows) x else try sc.slice(x, 0, lo, hi);
         const pr = if (at.len <= dkern.max_rows) pre else try sc.slice(pre, 0, lo, hi);
         const a = try dkern.in_proj.run(sc, &m.dec.in_proj, m, ly, xr, pr, true) orelse return null;
@@ -957,7 +957,7 @@ fn soloOut(sc: *Scope, m: *const Model, b: *const Step, li: usize, q: A, fresh: 
     // From four rows the consecutive kernel rounds the merged heads to BF16 before the
     // matrix unit projection. Its positions start at b.at[0].
     if (reads.len >= 4) {
-        if (try dkern.wo_a.apply(sc, m, ly, m.dec.wo_a, ly.rope(m).inv, try positions(sc, b.at, null), p.acc, p.m, p.l)) |oa| {
+        if (try dkern.wo_a.apply(sc, m, ly, m.dec.wo_a, ly.rope(m).inv, try positions(sc, b.at), p.acc, p.m, p.l)) |oa| {
             if (try rowsOut(sc, m, ly, oa, 1)) |out| return out;
             if (reads.len == wob.rows) if (m.batch.solo_wo_b) |k| {
                 if (try k.apply(sc, &ly.wo_b, oa)) |out| return out;
@@ -1048,12 +1048,16 @@ fn attnOutRows(sc: *Scope, m: *const Model, li: usize, runs: []const A, slots: u
     return ao[0];
 }
 
-/// `at`, or `at` behind the int32 scalar `base`.
-fn positions(sc: *Scope, at: []const usize, base: ?A) !A {
+fn positions(sc: *Scope, at: []const usize) !A {
     var offsets: [max_rows]i32 = undefined;
     for (at, offsets[0..at.len]) |n, *o| o.* = ci(n);
-    const own = try sc.ints(offsets[0..at.len], &.{ci(at.len)});
-    return if (base) |b| sc.add(own, b) else own;
+    return sc.ints(offsets[0..at.len], &.{ci(at.len)});
+}
+
+/// The places of rows `lo` to `hi` of `at`: the host's, or those of `given`, int32 `[at.len]`.
+fn places(sc: *Scope, at: []const usize, lo: usize, hi: usize, given: ?A) !A {
+    const all = given orelse return positions(sc, at[lo..hi]);
+    return if (hi - lo == at.len) all else sc.slice(all, 0, lo, hi);
 }
 
 fn splitEnd(parts: []const dkern.attn.Partials, lo: usize, limit: usize) usize {
@@ -1101,7 +1105,7 @@ pub fn mergeHeads(sc: *Scope, m: *const Model, li: usize, at: []const usize, par
         if (m.batch.split_merge) |kernel| if (pairRows(parts[lo..@min(parts.len, lo + 2)])) |count| {
             const a = parts[lo];
             const b = parts[lo + 1];
-            const meta = try positions(sc, at[pos..][0..count], null);
+            const meta = try positions(sc, at[pos..][0..count]);
             runs[n] = try dsv41.attnMergeBlocks(sc, m, kernel, &m.layers[li], .{ a.acc, a.m, a.l }, .{ b.acc, b.m, b.l }, a.splits, meta, dsv41.ropeFor(m, li).inv);
             lo += 2;
             pos += count;
@@ -1110,7 +1114,7 @@ pub fn mergeHeads(sc: *Scope, m: *const Model, li: usize, at: []const usize, par
         const hi = splitEnd(parts, lo, dsv41.region_rows);
         const joined = try joinParts(sc, parts[lo..hi]);
         const count = dim(joined[0], 0);
-        runs[n] = try dsv41.attnMergeOn(sc, m, m.batch.merge.?, &m.layers[li], joined, parts[lo].splits, try positions(sc, at[pos..][0..count], null), dsv41.ropeFor(m, li).inv);
+        runs[n] = try dsv41.attnMergeOn(sc, m, m.batch.merge.?, &m.layers[li], joined, parts[lo].splits, try positions(sc, at[pos..][0..count]), dsv41.ropeFor(m, li).inv);
         lo = hi;
         pos += count;
     }
@@ -1119,10 +1123,10 @@ pub fn mergeHeads(sc: *Scope, m: *const Model, li: usize, at: []const usize, par
 }
 
 /// Charge the FP32 merge, inverse RoPE and wo_a once. The caller ends attn_out after wo_b.
-pub fn fusedOutput(sc: *Scope, m: *const Model, ly: *const dsv41.Layer, at: []const usize, base: ?A, parts: []const dkern.attn.Partials) !?A {
+pub fn fusedOutput(sc: *Scope, m: *const Model, ly: *const dsv41.Layer, at: []const usize, given: ?A, parts: []const dkern.attn.Partials) !?A {
     const kw = m.batch.wo_a orelse return null;
     if (!isMxfp8(&ly.wo_a)) return null;
-    const oa = try joinedWoA(sc, m, ly, kw, at, base, parts) orelse return null;
+    const oa = try joinedWoA(sc, m, ly, kw, at, given, parts) orelse return null;
     return try rowWords(sc, m, &ly.wo_b, oa);
 }
 
@@ -1141,7 +1145,7 @@ fn rowsOut(sc: *Scope, m: *const Model, ly: *const dsv41.Layer, oa: A, slots: us
 }
 
 /// Merge adjacent rows with the same split count. Each has its own inverse RoPE position.
-pub fn joinedWoA(sc: *Scope, m: *const Model, ly: *const dsv41.Layer, kw: dkern.wo_a.Kernel, at: []const usize, base: ?A, parts: []const dkern.attn.Partials) !?A {
+pub fn joinedWoA(sc: *Scope, m: *const Model, ly: *const dsv41.Layer, kw: dkern.wo_a.Kernel, at: []const usize, given: ?A, parts: []const dkern.attn.Partials) !?A {
     var oas: [max_rows]A = undefined;
     var n: usize = 0;
     var lo: usize = 0;
@@ -1163,7 +1167,7 @@ pub fn joinedWoA(sc: *Scope, m: *const Model, ly: *const dsv41.Layer, kw: dkern.
             if (count > dkern.wo_a.grid_rows) for (&piece) |*x| {
                 x.* = try sc.slice(x.*, 0, off, end);
             };
-            const offsets = try positions(sc, at[pos + off .. pos + end], base);
+            const offsets = try places(sc, at, pos + off, pos + end, given);
             oas[n] = try dkern.wo_a.apply(sc, m, ly, kw, ly.rope(m).inv, offsets, piece[0], piece[1], piece[2]) orelse return null;
             off = end;
         }
@@ -1572,14 +1576,21 @@ test "dsv41_tp batch: a group's rows keep their own request's positions" {
     defer sc.deinit();
     var at: [max_rows]usize = undefined;
     for (&at, 0..) |*p, i| p.* = (i % verify_rows) + (i / verify_rows) * 317;
-    const pos = try positions(&sc, &at, null);
+    const pos = try positions(&sc, &at);
     try dsv41.evalAll(&.{pos});
     const got = mlx.mlx_array_data_int32(pos).?;
     for (at, 0..) |p, i| try t.expectEqual(ci(p), got[i]);
-    // Behind a place the host does not know.
-    const behind = try positions(&sc, &at, try sc.i(1000));
-    try dsv41.evalAll(&.{behind});
-    for (at, 0..) |p, i| try t.expectEqual(ci(1000 + p), mlx.mlx_array_data_int32(behind).?[i]);
+    // Those of some rows, from the host and off the GPU, whose places the host then does not look at.
+    const given = try sc.add(pos, try sc.i(1000));
+    for ([_][2]usize{ .{ 0, at.len }, .{ 0, 7 }, .{ 5, 9 }, .{ at.len - 1, at.len } }) |r| {
+        const host = try places(&sc, &at, r[0], r[1], null);
+        const gpu = try places(&sc, &at, r[0], r[1], given);
+        try dsv41.evalAll(&.{ host, gpu });
+        for (at[r[0]..r[1]], 0..) |p, i| {
+            try t.expectEqual(ci(p), mlx.mlx_array_data_int32(host).?[i]);
+            try t.expectEqual(ci(1000 + p), mlx.mlx_array_data_int32(gpu).?[i]);
+        }
+    }
 }
 
 test "dsv41_tp picks together: a run stops at six rows, at the first key and where candidate blocks begin" {
