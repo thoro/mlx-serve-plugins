@@ -81,6 +81,12 @@ const in_blocks = [_][2][]const u8{
     .{ "dec_wide_dot<16>(xp + k0, wp + k0, K,", "dec_wide_dot<16>(xp + k0, wp + k0 * 32, K," },
 };
 
+/// `SOURCE` whose groups' columns lie side by side in a row and leave as half: the bf16 words, in what the next launch reads.
+const JOINED_SOURCE = swapped(SOURCE, &.{.{
+    "y[(size_t(g) * R + r0 + r) * N + n0 + (i / 8) % 2 * 16 + fn + i % 4] = T(acc[i]);",
+    "y[(size_t(r0 + r) * x_shape[0] + g) * N + n0 + (i / 8) % 2 * 16 + fn + i % 4] = half(float(bfloat(acc[i])));",
+}});
+
 fn ci(v: usize) c_int {
     return @intCast(v);
 }
@@ -105,6 +111,7 @@ fn keptSplit(k: usize, rows: usize) usize {
 
 pub const Kernel = struct {
     codes: mlx.mlx_fast_metal_kernel,
+    codes_joined: mlx.mlx_fast_metal_kernel,
     dense: mlx.mlx_fast_metal_kernel,
     dense_roped: mlx.mlx_fast_metal_kernel,
     blocks: mlx.mlx_fast_metal_kernel,
@@ -113,6 +120,8 @@ pub const Kernel = struct {
     pub fn build() !Kernel {
         const codes = try dsv41.buildKernel("dsv41tp_dec_wide_proj", &.{ "x", "w", "scales" }, &.{"y"}, SOURCE, HEADER);
         errdefer _ = mlx.mlx_fast_metal_kernel_free(codes);
+        const joined = try dsv41.buildKernel("dsv41tp_dec_wide_joined", &.{ "x", "w", "scales" }, &.{"y"}, JOINED_SOURCE, HEADER);
+        errdefer _ = mlx.mlx_fast_metal_kernel_free(joined);
         const dense = try dsv41.buildKernel("dsv41tp_dec_wide_dense", &.{ "x", "w" }, &.{"y"}, DENSE_SOURCE, DENSE_HEADER);
         errdefer _ = mlx.mlx_fast_metal_kernel_free(dense);
         const dense_roped = try dsv41.buildKernel("dsv41tp_dec_wide_roped", &.{ "x", "w", "periods", "off" }, &.{"y"}, ROPED_SOURCE, DENSE_HEADER);
@@ -120,11 +129,11 @@ pub const Kernel = struct {
         const blocks = try dsv41.buildKernel("dsv41tp_dec_wide_blocks", &.{ "x", "w" }, &.{"y"}, comptime swapped(DENSE_SOURCE, &in_blocks), BLOCKS_HEADER);
         errdefer _ = mlx.mlx_fast_metal_kernel_free(blocks);
         const blocks_roped = try dsv41.buildKernel("dsv41tp_dec_wide_blocks_roped", &.{ "x", "w", "periods", "off" }, &.{"y"}, comptime swapped(ROPED_SOURCE, &in_blocks), BLOCKS_HEADER);
-        return .{ .codes = codes, .dense = dense, .dense_roped = dense_roped, .blocks = blocks, .blocks_roped = blocks_roped };
+        return .{ .codes = codes, .codes_joined = joined, .dense = dense, .dense_roped = dense_roped, .blocks = blocks, .blocks_roped = blocks_roped };
     }
 
     pub fn deinit(self: Kernel) void {
-        for ([_]mlx.mlx_fast_metal_kernel{ self.codes, self.dense, self.dense_roped, self.blocks, self.blocks_roped }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        for ([_]mlx.mlx_fast_metal_kernel{ self.codes, self.codes_joined, self.dense, self.dense_roped, self.blocks, self.blocks_roped }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
     }
 
     /// The router's f32 logits of the bf16 rows `x` over the bf16 weight `w`, or null where the launch does not serve them.
@@ -186,26 +195,52 @@ pub const Kernel = struct {
     /// `l` over `x` `[rows, k]` or `[groups, rows, k]` in bf16, or null where the launch does not serve them.
     pub fn apply(self: Kernel, sc: *dsv41.Scope, l: *const dsv41.Lin, x: A) !?A {
         const s = mlx.getShape(x);
+        if (mlx.mlx_array_dtype(x) != .bfloat16) return null;
+        const p = codesShape(l, s) orelse return null;
+        const h = try sc.astype(try sc.reshape(x, &.{ ci(p.groups), ci(p.rows), ci(p.k) }), .float16);
+        return try launch(self.codes, sc, &.{ h, l.w, l.s }, s.len, .bfloat16, p);
+    }
+
+    /// The numbers `both` reads a row and group of `a`, or null where it does not serve `rows` rows of `a` and then `b`.
+    pub fn bothServes(a: *const dsv41.Lin, b: *const dsv41.Lin, rows: usize) ?usize {
+        const w = mlx.getShape(a.w);
+        if (w.len != 3) return null;
+        const k = 4 * w[2];
+        const p = codesShape(a, &.{ w[0], ci(rows), k }) orelse return null;
+        _ = codesShape(b, &.{ ci(rows), ci(p.groups * p.n) }) orelse return null;
+        return p.k;
+    }
+
+    /// `b` over `a` over the half rows `x` `[groups, rows, k]` (`bothServes`): `apply` twice, without the copies between the two.
+    pub fn both(self: Kernel, sc: *dsv41.Scope, a: *const dsv41.Lin, b: *const dsv41.Lin, x: A) !A {
+        const p = codesShape(a, mlx.getShape(x)) orelse return error.WideDeclined;
+        const n = p.groups * p.n;
+        const q = codesShape(b, &.{ ci(p.rows), ci(n) }) orelse return error.WideDeclined;
+        const y = try launch(self.codes_joined, sc, &.{ x, a.w, a.s }, 2, .float16, p);
+        return launch(self.codes, sc, &.{ try sc.reshape(y, &.{ 1, ci(p.rows), ci(n) }), b.w, b.s }, 2, .bfloat16, q);
+    }
+
+    /// What `l` over rows of shape `s` takes, or null where the launch does not serve it.
+    fn codesShape(l: *const dsv41.Lin, s: []const c_int) ?Shape {
         const w = mlx.getShape(l.w);
         if (l.s.ctx == null or l.b.ctx != null or l.qp.mode != .mxfp8 or l.qp.bits != 8 or l.qp.group_size != 32) return null;
-        if (mlx.mlx_array_dtype(x) != .bfloat16 or s.len != w.len or (s.len != 2 and s.len != 3)) return null;
+        if (s.len != w.len or (s.len != 2 and s.len != 3)) return null;
         const rows: usize = @intCast(s[s.len - 2]);
         const k: usize = @intCast(s[s.len - 1]);
         const n: usize = @intCast(w[w.len - 2]);
         const groups: usize = if (s.len == 3) @intCast(s[0]) else 1;
         if (rows < least or rows > most or k % 128 != 0 or n % 32 != 0 or w[w.len - 1] != ci(k / 4)) return null;
         if (s.len == 3 and w[0] != s[0]) return null;
-        const h = try sc.astype(try sc.reshape(x, &.{ ci(groups), ci(rows), ci(k) }), .float16);
-        return try launch(self.codes, sc, &.{ h, l.w, l.s }, s.len, .bfloat16, .{ .groups = groups, .rows = rows, .k = k, .n = n, .split = splitOf(k, rows) });
+        return .{ .groups = groups, .rows = rows, .k = k, .n = n, .split = splitOf(k, rows) };
     }
 
     const Shape = struct { groups: usize, rows: usize, k: usize, n: usize, split: usize, head: usize = 0, last: usize = 0 };
 
-    /// `axes`: 3 with the groups in front, else 2.
+    /// `axes`: 3 with the groups in front, 2 with their columns side by side.
     fn launch(kern: mlx.mlx_fast_metal_kernel, sc: *dsv41.Scope, ins: []const A, axes: usize, out: mlx.mlx_dtype, p: Shape) !A {
         const cfg = mlx.mlx_fast_metal_kernel_config_new();
         defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-        const shape = if (axes == 3) [_]c_int{ ci(p.groups), ci(p.rows), ci(p.n) } else [_]c_int{ ci(p.rows), ci(p.n), 0 };
+        const shape = if (axes == 3) [_]c_int{ ci(p.groups), ci(p.rows), ci(p.n) } else [_]c_int{ ci(p.rows), ci(p.groups * p.n), 0 };
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &shape, axes, out));
         const threads = 32 * p.split;
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(p.groups * (p.n / 32) * ((p.rows + 31) / 32) * threads), 1, 1));
@@ -223,8 +258,8 @@ pub const Kernel = struct {
     }
 };
 
-/// Synthetic MXFP8 weights without NaN codes, evaluated.
-fn weights(sc: *dsv41.Scope, groups: usize, n: usize, k: usize) !dsv41.Lin {
+/// For tests: synthetic MXFP8 weights without NaN codes, evaluated.
+pub fn weights(sc: *dsv41.Scope, groups: usize, n: usize, k: usize) !dsv41.Lin {
     const w = [_]c_int{ ci(groups), ci(n), ci(k / 4) };
     const s = [_]c_int{ ci(groups), ci(n), ci(k / 32) };
     const from: usize = @intFromBool(groups == 1);
@@ -261,7 +296,7 @@ const Case = struct { groups: usize = 1, n: usize, k: usize };
 test "wide proj: declines what it does not serve" {
     var sc = dsv41.Scope.init(testing.allocator, mlx.mlx_default_cpu_stream_new());
     defer sc.deinit();
-    const none: Kernel = .{ .codes = undefined, .dense = undefined, .dense_roped = undefined, .blocks = undefined, .blocks_roped = undefined };
+    const none: Kernel = .{ .codes = undefined, .codes_joined = undefined, .dense = undefined, .dense_roped = undefined, .blocks = undefined, .blocks_roped = undefined };
     const w = try sc.ones(&.{ 32, 32 }, .uint32);
     const l: dsv41.Lin = .{ .w = w, .s = w, .qp = .{ .bits = 8, .group_size = 32, .mode = .mxfp8 } };
     for ([_][]const c_int{ &.{ 32, 128 }, &.{ most + 1, 128 }, &.{ 64, 64 }, &.{ 2, 64, 128 } }) |shape| try testing.expectEqual(null, try none.apply(&sc, &l, try sc.ones(shape, .bfloat16)));

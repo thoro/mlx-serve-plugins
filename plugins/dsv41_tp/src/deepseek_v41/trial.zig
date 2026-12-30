@@ -16,6 +16,8 @@ const group_index = @import("group_index.zig");
 pub const Form = enum(u4) {
     /// `DSV41TP_INDEX_SHARED`, on in the release.
     index_shared = 0,
+    /// A wide round's attention outputs are merged by one launch that writes what `wo_a` reads (batch.zig, `wholeOutput`).
+    one_merge = 2,
     /// A wide round's query heads are roped inside their product (`wide_proj.Kernel.roped`).
     rope_in = 4,
     /// A round's compressor reads its matrix once for every row (`wide_proj.Kernel.compressor`): rounds otherwise.

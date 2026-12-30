@@ -76,6 +76,51 @@ fn buildSplitMerge() !mlx.mlx_fast_metal_kernel {
     return dsv41.buildKernel("dsv41tp_split_merge", &.{ "left_acc", "left_m", "left_l", "right_acc", "right_m", "right_l", "sink", "meta", "periods" }, &.{"out"}, source, dsv41.UNROPE_HEADER);
 }
 
+/// The blocks `wholeOutput` merges at once: a group's.
+const whole_blocks = round.max_slots / dkern.attn.USERS;
+
+/// `merge_rows` over `n` blocks of one split count, written as the half `[groups, rows, k]` that `wo_a`'s launch reads. The blocks' rows come from
+/// their shapes, so uneven drafts make no new kernel.
+fn wholeMerge(comptime n: usize) [:0]const u8 {
+    comptime {
+        var pick: []const u8 = "const int H = p0_m_shape[1];\nint at = i;\nconst device float* pacc = p0_acc;\nconst device float* pm = p0_m;\nconst device float* pl = p0_l;\n";
+        for (1..n) |b| pick = pick ++ std.fmt.comptimePrint("if (at >= p{d}_m_shape[0]) {{\nat -= p{d}_m_shape[0];\npacc = p{d}_acc;\npm = p{d}_m;\npl = p{d}_l;\n", .{ b - 1, b - 1, b, b, b });
+        for (1..n) |_| pick = pick ++ "}\n";
+        const picked = dsv41.patched(merge_rows,
+            \\const int H = pm_shape[1];
+            \\const size_t base = (size_t(i) * H + h) * S;
+        , pick ++ "const size_t base = (size_t(at) * H + h) * S;");
+        const placed = dsv41.patched(picked, "out[(size_t(i) * H + h) * D + d] = ",
+            \\const int HG = H / GR;
+            \\out[((size_t(h / HG) * meta_shape[0] + i) * HG + h % HG) * D + d] = half(float(
+        );
+        return dsv41.patched(placed, "meta[i], periods);", "meta[i], periods)));");
+    }
+}
+
+fn buildWholeMerge() ![whole_blocks]?mlx.mlx_fast_metal_kernel {
+    var out: [whole_blocks]?mlx.mlx_fast_metal_kernel = @splat(null);
+    errdefer freeAll(&out);
+    inline for (&out, 1..) |*o, n| {
+        const ins = comptime blk: {
+            var names: []const [*:0]const u8 = &.{};
+            for (0..n) |b| for ([_][]const u8{ "acc", "m", "l" }) |x| {
+                names = names ++ [_][*:0]const u8{std.fmt.comptimePrint("p{d}_{s}", .{ b, x })};
+            };
+            break :blk names ++ [_][*:0]const u8{ "sink", "meta", "periods" };
+        };
+        o.* = try dsv41.buildKernel(std.fmt.comptimePrint("dsv41tp_whole_merge{d}", .{n}), ins, &.{"out"}, comptime wholeMerge(n), dsv41.UNROPE_HEADER);
+    }
+    return out;
+}
+
+fn freeAll(ks: []?mlx.mlx_fast_metal_kernel) void {
+    for (ks) |*k| if (k.*) |x| {
+        _ = mlx.mlx_fast_metal_kernel_free(x);
+        k.* = null;
+    };
+}
+
 /// What a step over several requests launches that one request's step does not.
 pub const Kernels = struct {
     /// One hc expand for the FFN mixes of 17 rows to a round's limit.
@@ -108,6 +153,8 @@ pub const Kernels = struct {
     kv_row: ?mlx.mlx_fast_metal_kernel = null,
     merge: ?mlx.mlx_fast_metal_kernel = null,
     split_merge: ?mlx.mlx_fast_metal_kernel = null,
+    /// By the number of blocks, less one.
+    whole_merge: [whole_blocks]?mlx.mlx_fast_metal_kernel = @splat(null),
     users: ?mlx.mlx_fast_metal_kernel = null,
     users_logged: [2]bool = @splat(false),
     picks_logged: bool = false,
@@ -126,6 +173,7 @@ pub const Kernels = struct {
         k.kv_row = try dsv41.buildKernel("dsv41tp_kv_rows", &.{ "x", "w", "periods", "off", "eps" }, &.{"out"}, kv, dsv41.FP8_HEADER);
         k.merge = try dsv41.buildKernel("dsv41tp_attn_merge_rows", &dsv41.ATTN_MERGE_INS, &.{"out"}, merge_rows, dsv41.UNROPE_HEADER);
         k.split_merge = try buildSplitMerge();
+        k.whole_merge = try buildWholeMerge();
         k.draft_act = try @import("draft_act.zig").Activation.init(gpa, m);
         k.markov = try dspark.checkedMarkov(gpa, m);
         if (k.markov != null and @import("drawn.zig").on()) k.draw_fused = FusedDraw.probe(gpa, m);
@@ -189,6 +237,7 @@ pub const Kernels = struct {
         if (k.kv_row) |x| _ = mlx.mlx_fast_metal_kernel_free(x);
         if (k.merge) |x| _ = mlx.mlx_fast_metal_kernel_free(x);
         if (k.split_merge) |x| _ = mlx.mlx_fast_metal_kernel_free(x);
+        freeAll(&k.whole_merge);
         if (k.users) |x| _ = mlx.mlx_fast_metal_kernel_free(x);
         if (k.wo_a) |x| x.deinit();
         if (k.twin) |*t| t.deinit();
@@ -1043,7 +1092,7 @@ fn joinedOut(sc: *Scope, m: *Model, b: *const Step, li: usize, rows: []const dsv
     // and sums wo_a in head order. A BF16 merge can change the next index picks.
     if (solo) return if (ready) |parts| try trunkOutput(sc, m, ly, b.at, parts) else null;
     var runs: [max_rows]A = undefined;
-    if (ready) |parts| return try attnOutRows(sc, m, li, try mergeHeads(sc, m, li, b.at, parts, &runs), b.slots);
+    if (ready) |parts| return try wholeOutput(sc, m, li, b.at, parts) orelse try attnOutRows(sc, m, li, try mergeHeads(sc, m, li, b.at, parts, &runs), b.slots);
     // Even when a split kernel declines, only the scores and inverse RoPE are per request.
     const heads = runs[0..b.states.len];
     for (heads, b.states, b.at, rows, reads, 0..) |*o, st, n, rw, rd, k|
@@ -1098,11 +1147,16 @@ fn joinParts(sc: *Scope, parts: []const dkern.attn.Partials) ![3]A {
 /// The paired kernel takes device pointers. MLX binds arrays with fewer than
 /// eight elements as constant pointers, so keep the original merge in that case.
 fn pairRows(parts: []const dkern.attn.Partials) ?usize {
-    if (parts.len != 2 or parts[0].splits != parts[1].splits) return null;
+    return if (parts.len == 2) alikeRows(parts) else null;
+}
+
+/// The rows of `parts` where one text can read them all: one split count, one shape behind the rows, f32.
+fn alikeRows(parts: []const dkern.attn.Partials) ?usize {
     const shape = mlx.getShape(parts[0].acc);
     if (shape.len != 4 or shape[1] < 8 or shape[2] != parts[0].splits) return null;
     var n: usize = 0;
     for (parts) |p| {
+        if (p.splits != parts[0].splits) return null;
         const dims = mlx.getShape(p.acc);
         if (dims.len != 4 or dims[0] <= 0 or !std.mem.eql(c_int, dims[1..], shape[1..])) return null;
         if (mlx.mlx_array_dtype(p.acc) != .float32) return null;
@@ -1139,6 +1193,43 @@ pub fn mergeHeads(sc: *Scope, m: *const Model, li: usize, at: []const usize, par
     }
     std.debug.assert(pos == at.len);
     return runs[0..n];
+}
+
+/// `attnOutRows` of `mergeHeads`, the same words without the copies between the merge, `wo_a` and `wo_b`; null where today's launches run.
+fn wholeOutput(sc: *Scope, m: *const Model, li: usize, at: []const usize, parts: []const dkern.attn.Partials) !?A {
+    const k = m.batch.wide_proj orelse return null;
+    if (parts.len == 0 or parts.len > whole_blocks or m.batch.whole_merge[parts.len - 1] == null) return null;
+    if (alikeRows(parts) != at.len) return null;
+    const ly = &m.layers[li];
+    const width = dkern.wide_proj.Kernel.bothServes(&ly.wo_a, &ly.wo_b, at.len) orelse return null;
+    const heads = dim(parts[0].acc, 1);
+    const groups = dim(ly.wo_a.w, 0);
+    if (heads % groups != 0 or heads / groups * dim(parts[0].acc, 3) != width or !trial.take(.one_merge)) return null;
+    return try k.both(sc, &ly.wo_a, &ly.wo_b, try wholeHeads(sc, m, li, at, parts, groups));
+}
+
+/// The merged heads of `parts`, inverse-roped, as half `[groups, rows, k]`.
+fn wholeHeads(sc: *Scope, m: *const Model, li: usize, at: []const usize, parts: []const dkern.attn.Partials, groups: usize) !A {
+    const heads = dim(parts[0].acc, 1);
+    const d = dim(parts[0].acc, 3);
+    const cfg = mlx.mlx_fast_metal_kernel_config_new();
+    defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(groups), ci(at.len), ci(heads / groups * d) }, 3, .float16));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(d), ci(heads), ci(at.len)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, ci(d), 1, 1));
+    for ([_]struct { [*:0]const u8, c_int }{ .{ "D", ci(d) }, .{ "S", parts[0].splits }, .{ "RD", @intCast(m.cfg.dsv4_rope_head_dim) }, .{ "GR", ci(groups) } }) |a|
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, a[0], a[1]));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "OT", m.act));
+    var ins: [3 * whole_blocks + 3]A = undefined;
+    for (parts, 0..) |p, i| ins[3 * i ..][0..3].* = .{ p.acc, p.m, p.l };
+    ins[3 * parts.len ..][0..3].* = .{ m.layers[li].sink, try positions(sc, at, null), dsv41.ropeFor(m, li).inv };
+    const iv = mlx.mlx_vector_array_new_data(&ins, 3 * parts.len + 3);
+    defer _ = mlx.mlx_vector_array_free(iv);
+    var ov = mlx.mlx_vector_array_new();
+    defer _ = mlx.mlx_vector_array_free(ov);
+    try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, m.batch.whole_merge[parts.len - 1].?, iv, cfg, sc.s));
+    var o = mlx.mlx_array_new();
+    return sc.res(mlx.mlx_vector_array_get(&o, ov, 0), &o);
 }
 
 /// Charge the FP32 merge, inverse RoPE and wo_a once. The caller ends attn_out after wo_b.
@@ -2461,6 +2552,80 @@ fn checkFewSplits(picks: usize) !void {
             std.debug.print("{d} picks, a step of {d} rows: off by {d} of {d}\n", .{ picks, total, off, top });
             return err;
         };
+    }
+}
+
+test "dsv41_tp batch: one merge for a whole group keeps the words of today's merges and of the outputs behind them" {
+    const t = std.testing;
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !kit.mlx_device.naxAvailable()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    const was = group_index.sharedOn();
+    defer {
+        trial.off();
+        group_index.setShared(was);
+    }
+    var held = Scope.init(t.allocator, s);
+    defer held.deinit();
+    const Draw = struct {
+        fn normal(sc: *Scope, seed: u64, shape: []const c_int) !A {
+            var key = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(key);
+            try mlx.check(mlx.mlx_random_key(&key, seed));
+            var x = mlx.mlx_array_new();
+            return sc.res(mlx.mlx_random_normal(&x, shape.ptr, shape.len, .float32, 0, 1, key, sc.s), &x);
+        }
+    };
+    const H = 32;
+    const D = 512;
+    const groups = 4;
+    var ly: [1]dsv41.Layer = undefined;
+    ly[0].sink = try held.ones(&.{ 1, H, 1 }, .float32);
+    ly[0].wo_a = try dkern.wide_proj.weights(&held, groups, 64, H / groups * D);
+    ly[0].wo_b = try dkern.wide_proj.weights(&held, 1, 64, groups * 64);
+    var m: Model = undefined;
+    m.n_layers = 1;
+    m.layers = &ly;
+    m.act = .bfloat16;
+    m.cfg.dsv4_compress_ratios[0] = 0;
+    m.cfg.dsv4_rope_head_dim = 64;
+    m.rope_plain.inv = try held.astype(try held.arange(1, 33), .float32);
+    m.batch = .{
+        .merge = try dsv41.buildKernel("dsv41tp_attn_merge_rows", &dsv41.ATTN_MERGE_INS, &.{"out"}, merge_rows, dsv41.UNROPE_HEADER),
+        .split_merge = try buildSplitMerge(),
+        .whole_merge = try buildWholeMerge(),
+        .wide_proj = try dkern.wide_proj.Kernel.build(),
+    };
+    defer m.batch.deinit();
+    // One to four blocks, even and uneven, both sides of the steps in the products' parts.
+    for ([_][]const usize{ &.{33}, &.{ 8, 25 }, &.{ 31, 9, 24 }, &.{ 32, 32, 32, 32 }, &.{ 24, 40, 8, 25 }, &.{ 60, 1, 70, 61 } }, 0..) |blocks, i| {
+        var sc = Scope.init(t.allocator, s);
+        defer sc.deinit();
+        const splits: c_int = if (i % 2 == 0) 5 else 2;
+        var parts: [whole_blocks]dkern.attn.Partials = undefined;
+        var rows: usize = 0;
+        for (blocks, parts[0..blocks.len], 0..) |n, *p, b| {
+            const seed = 10 * i + 100 * b;
+            p.* = .{ .acc = try Draw.normal(&sc, seed, &.{ ci(n), H, splits, D }), .m = try Draw.normal(&sc, seed + 1, &.{ ci(n), H, splits }), .l = try Draw.normal(&sc, seed + 2, &.{ ci(n), H, splits }), .splits = splits };
+            rows += n;
+        }
+        const ps = parts[0..blocks.len];
+        var at: [max_rows]usize = undefined;
+        for (at[0..rows], 0..) |*p, r| p.* = 1000 + 1327 * r % 170_000;
+        var runs: [max_rows]A = undefined;
+        const heads = try sc.concat(try mergeHeads(&sc, &m, 0, at[0..rows], ps, &runs), 0);
+        const want = try sc.astype(try sc.transpose(try sc.reshape(heads, &.{ ci(rows), groups, -1 }), &.{ 1, 0, 2 }), .float16);
+        try t.expect(try sameBytes(want, try wholeHeads(&sc, &m, 0, at[0..rows], ps, groups), &sc));
+
+        trial.set(&.{});
+        try t.expectEqual(null, try wholeOutput(&sc, &m, 0, at[0..rows], ps));
+        trial.set(&.{.one_merge});
+        const out = try dsv41.attnOutRoped(&sc, &m, &ly[0], heads);
+        try t.expect(try sameBytes(out, try wholeOutput(&sc, &m, 0, at[0..rows], ps) orelse return error.WholeDeclined, &sc));
+        at[rows - 1] += 1;
+        try t.expect(!try sameBytes(out, try wholeOutput(&sc, &m, 0, at[0..rows], ps) orelse return error.WholeDeclined, &sc));
+        ps[blocks.len - 1].splits += 1;
+        try t.expectEqual(null, try wholeOutput(&sc, &m, 0, at[0..rows], ps));
     }
 }
 
