@@ -96,13 +96,13 @@ for (int g = 0; g < KG; ++g) {
         const ushort4 word = *(const device ushort4*)(words + to);
 #pragma clang loop unroll(full)
         for (int j = 0; j < 4; ++j) {
-          bfloat s1, b1;
+          bfloat scale, bias;
           if (APART && word[j] == 0) {
-            s1 = scales[to + j];
-            b1 = biases[to + j];
-          } else hy41tp_pair(word[j], ushort(low[0] << 7), s1, b1);
-          sc[j] = float(s1);
-          bi[j] = float(b1);
+            scale = scales[to + j];
+            bias = biases[to + j];
+          } else hy41tp_pair(word[j], ushort(low[0] << 7), scale, bias);
+          sc[j] = float(scale);
+          bi[j] = float(bias);
         }
       } else {
         sc = float4(*(const device vec<bfloat, 4>*)(scales + to));
