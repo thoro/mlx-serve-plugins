@@ -9,7 +9,7 @@ const device = kit.mlx_device;
 const dsv41 = @import("deepseek_v41/deepseek_v41.zig");
 const group_index = @import("deepseek_v41/group_index.zig");
 const idx_score = @import("deepseek_v41/decode/idx_score.zig");
-const trial = @import("deepseek_v41/trial.zig");
+const round_forms = @import("deepseek_v41/round_forms.zig");
 const Rig = @import("batch_test.zig").Rig;
 const draft_test = @import("draft_test.zig");
 const testing = std.testing;
@@ -216,47 +216,38 @@ pub fn words(comptime P: type, comptime pack: anytype) !void {
     try testing.expectEqual(0, bad);
 }
 
-/// Rounds of 40 rows and more with the trial's forms that keep the words, each alone and all together, against none of them: every logit and state is the
-/// same, and the counts say that the launches ran. A form that rounds has to run, no more.
+/// A different merge, rope or weight layout must preserve every logit and the state the next round reads.
 pub fn forms(comptime P: type, comptime pack: anytype) !void {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
-    const was = group_index.sharedOn();
-    defer {
-        trial.off();
-        group_index.setShared(was);
-    }
-    // Before the load, which makes `Lin.blocks` only where a client may switch.
-    trial.set(&.{});
+    defer round_forms.use(round_forms.all);
+    round_forms.set(&.{.heads_blocks});
     var rig: Rig(P) = undefined;
     try rig.open(pack, 0, true);
     defer rig.close();
-    const exact = [_]trial.Form{ .one_merge, .rope_in, .heads_blocks };
-    const sets = [_][]const trial.Form{ exact[0..1], exact[1..2], exact[2..3], &exact };
-    var ran: [exact.len]usize = @splat(0);
+    try testing.expect(rig.m.mdl.batch.wide_proj != null);
+    try testing.expect(for (rig.m.mdl.layers) |ly| {
+        if (ly.wq_b.blocks.ctx != null) break true;
+    } else false);
+    const exact = [_]round_forms.Form{ .one_merge, .rope_in, .heads_blocks };
+    const sets = [_][]const round_forms.Form{ exact[0..1], exact[1..2], exact[2..3], &exact };
     var bad: usize = 0;
     // Two, three and four blocks of users, one user without a key, one with more keys than the others.
     for ([_]Case{ .{ .n = 16, .rows = 6 }, .{ .n = 24, .rows = 5, .odd = 1 }, .{ .n = 32, .rows = 6 }, .{ .n = 9, .rows = 8, .odd = 140 } }) |c| {
-        trial.set(&.{});
+        round_forms.set(&.{});
         const want = try follow(P, &rig, true, c);
-        for (exact) |f| try testing.expectEqual(0, trial.ran(f).new);
         for (sets) |these| {
-            trial.set(these);
+            round_forms.set(these);
             const got = try follow(P, &rig, true, c);
-            for (exact, &ran) |f, *r| r.* += trial.ran(f).new;
             const n = want.differs(&got, false);
             if (n == 0) continue;
             bad += 1;
-            std.debug.print("trial forms {any}, {any}: {d} differences\n", .{ these, c, n });
+            std.debug.print("round forms {any}, {any}: {d} differences\n", .{ these, c, n });
             _ = want.differs(&got, true);
         }
     }
-    std.debug.print("trial forms: launches of {any}: {any}\n", .{ exact, ran });
-    for (ran) |r| try testing.expect(r > 0);
     try testing.expectEqual(0, bad);
-    trial.set(&.{.compress_once});
+    round_forms.set(&.{.compress_once});
     _ = try follow(P, &rig, true, .{ .n = 16, .rows = 6 });
-    const c = trial.ran(.compress_once);
-    try testing.expect(c.new > 0 and c.new == c.of);
 }
 
 /// A kernel with a mistake shows, so the launches by kind are looked at.

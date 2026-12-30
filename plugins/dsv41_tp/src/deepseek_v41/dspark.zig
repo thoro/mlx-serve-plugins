@@ -18,8 +18,7 @@ const head4 = @import("decode/head4.zig");
 const early_work = @import("start.zig");
 const gap = @import("gap.zig");
 const round = @import("round.zig");
-const round_gaps = @import("round_gaps.zig");
-const trial = @import("trial.zig");
+const round_forms = @import("round_forms.zig");
 const batch = @import("batch.zig");
 const Partials = @import("decode/attn.zig").Partials;
 
@@ -174,7 +173,7 @@ fn canCommit(m: *const Model, states: []const *State) bool {
 }
 
 pub fn commitBeforeRead(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const A) !void {
-    if (!canCommit(m, states) or !trial.take(.step0)) return;
+    if (!canCommit(m, states) or !round_forms.on(.step0)) return;
     // The per-slot views were made after submission. Give them their own event
     // so the host's read need not wait for the windows too.
     try dsv41.asyncEvalAll(ids);
@@ -191,7 +190,6 @@ pub fn commitGroup(m: *Model, gpa: std.mem.Allocator, states: []const *State, ac
 }
 
 fn writeGroup(m: *Model, gpa: std.mem.Allocator, states: []const *State, accepted: ?[]const u32) !void {
-    const start = if (round_gaps.counting()) round_gaps.now() else 0;
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
     var parts: [round.max_slots]Part = undefined;
@@ -203,7 +201,6 @@ fn writeGroup(m: *Model, gpa: std.mem.Allocator, states: []const *State, accepte
     }
     try commitParts(&sc, m, parts[0..states.len]);
     for (states) |st| dsv41.hold(&st.verify.?.main, none);
-    if (start != 0) round_gaps.load.windows_ns = round_gaps.now() - start;
 }
 
 /// Writes the rows plain steps left (`State.late`) into the windows, all requests' in one product as a prompt's are:
@@ -789,13 +786,8 @@ test "dsv41_tp step0: no rejected row enters a short or wrapped window after set
     const cap = window + dsv41.RING_SLACK;
     var m: Model = undefined;
     m.batch = .{};
-    const shared = @import("group_index.zig");
-    const was = shared.sharedOn();
-    defer {
-        trial.off();
-        shared.setShared(was);
-    }
-    trial.set(&.{.step0});
+    defer round_forms.use(round_forms.all);
+    round_forms.set(&.{.step0});
     for ([_]usize{ 1, cap - 1, 2 * cap + 5 }) |n0| {
         for (1..batch.verify_rows + 1) |rows| for (1..rows + 1) |keep| {
             var sc = Scope.init(t.allocator, s);
@@ -817,18 +809,12 @@ test "dsv41_tp step0: no rejected row enters a short or wrapped window after set
             for (mlx.mlx_array_data_int32(view).?[0 .. st.n - lo], lo..) |v, i| try t.expectEqual(ci(i), v);
         };
     }
-    try t.expectEqual(trial.Ran{}, trial.ran(.step0));
 }
 
 test "dsv41_tp step0: all group widths, bit off commits the prefix, bit on commits before the read" {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
     const t = std.testing;
-    const shared = @import("group_index.zig");
-    const was = shared.sharedOn();
-    defer {
-        trial.off();
-        shared.setShared(was);
-    }
+    defer round_forms.use(round_forms.all);
     const s = mlx.gpuStream();
     var sc = Scope.init(t.allocator, s);
     defer sc.deinit();
@@ -861,7 +847,7 @@ test "dsv41_tp step0: all group widths, bit off commits the prefix, bit on commi
     const picks = try sc.arange(0, batch.max_rows);
     try dsv41.asyncEvalAll(&.{picks});
     for ([_]bool{ false, true }) |on| {
-        trial.set(if (on) &.{.step0} else &.{});
+        round_forms.set(if (on) &.{.step0} else &.{});
         for (2..batch.max_rows + 1) |width| {
             var inner = Scope.init(t.allocator, s);
             defer inner.deinit();
@@ -913,8 +899,6 @@ test "dsv41_tp step0: all group widths, bit off commits the prefix, bit on commi
                 lo += v.rows;
             }
         }
-        try t.expectEqual(batch.max_rows - 1, trial.ran(.step0).of);
-        try t.expectEqual(if (on) batch.max_rows - 1 else 0, trial.ran(.step0).new);
     }
 }
 

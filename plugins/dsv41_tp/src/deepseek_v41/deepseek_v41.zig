@@ -49,7 +49,7 @@ const tkeep = @import("prompt/transient_keep.zig");
 const qtail = @import("prompt/q_tail.zig");
 const hcf = @import("prompt/hc_fuse.zig");
 const hc_mix_g = @import("prompt/hc_mix_g.zig");
-const trial = @import("trial.zig");
+const round_forms = @import("round_forms.zig");
 const csplit = @import("prompt/comp_split.zig");
 const dense_tiles = @import("prompt/dense_tiles.zig");
 const wbands = @import("prompt/woa_bands.zig");
@@ -315,7 +315,7 @@ pub const Lin = struct {
     /// The weight dequantized at load and held by the model (`keepDense`): `dense` hands it back in its dtype, so a
     /// prompt chunk does not dequantize it again. None: `dense` dequantizes at each call.
     kept: A = none,
-    /// `kept` in another order (`wide_proj.blocksOf`); none outside a trial.
+    /// A second layout for the wide query product (`wide_proj.blocksOf`).
     blocks: A = none,
 
     pub fn apply(self: *const Lin, sc: *Scope, x: A) !A {
@@ -1085,7 +1085,7 @@ fn fuseExperts(m: *Dsv41Model, w: *Weights, e: Experts) !Experts {
     const u: Lin = .{ .w = e.up.w, .s = e.up.s, .b = e.up.b, .qp = e.up.qp };
     const f = (try fuseRows(m, w, g, u, 1)) orelse return e;
     const gu = bankOf(f);
-    return .{ .gate = .{ .w = none }, .up = .{ .w = none }, .down = e.down, .gu = gu, .views = .{ try oneExpert(m, gu), try oneExpert(m, e.down) }, .nib = dkern.moe_nax.packScales(m, gu.s, e.down.s) };
+    return .{ .gate = .{ .w = none }, .up = .{ .w = none }, .down = e.down, .gu = gu, .views = .{ try oneExpert(m, gu), try oneExpert(m, e.down) } };
 }
 
 fn oneExpert(m: *Dsv41Model, b: Bank) !Bank {
@@ -1839,6 +1839,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     try warmTwin(m);
     try warmLone(m);
     try warmRows(m);
+    keepRoundCopies(m);
     m.batch = try batch.Kernels.init(gpa, m);
     holdFirstTable(m);
     log.info("deepseek_v41: {d} layers, engram {d} layers, tensor rank {d} of {d}\n", .{ n_layers, m.engrams.len, opts.tp.rank, opts.tp.size });
@@ -2107,34 +2108,73 @@ fn keepDense(m: *Dsv41Model) !void {
             l.kept = try m.own(d);
             try mlx.check(mlx.mlx_array_eval(d));
             bytes += arrayBytes(d);
-            // Not in `denseKeepBytes`: a trial's load has the room.
-            if (l == &ly.wq_b and trial.listens() and dkern.int8_head.available()) {
-                var sc = Scope.init(m.gpa, m.s);
-                defer sc.deinit();
-                var b = mlx.mlx_array_new();
-                try mlx.check(mlx.mlx_array_set(&b, try dkern.wide_proj.blocksOf(&sc, d)));
-                l.blocks = try m.own(b);
-                try mlx.check(mlx.mlx_array_eval(b));
-                bytes += arrayBytes(b);
-            }
         }
         try wireLoaded(m);
     }
     log.info("deepseek_v41: {d} encoder layers' dense weights kept, and the query projections of {d} more, {d} MiB\n", .{ enc, last - enc, bytes >> 20 });
 }
 
+/// Make optional copies last so neither can crowd out a required weight or the plain step's head.
+fn keepRoundCopies(m: *Dsv41Model) void {
+    @import("bill.zig").fitLocal(&m.cfg, m.dspark != null);
+    inline for (.{ round_forms.Form.nib, round_forms.Form.heads_blocks }) |form| {
+        if (round_forms.on(form)) keepCopy(m, form) catch |err| {
+            round_forms.use(round_forms.current() & ~round_forms.bit(form));
+            log.warn("[dsv41_tp] {t} left out on this Mac because its copy failed ({t})\n", .{ form, err });
+        };
+    }
+}
+
+fn keepCopy(m: *Dsv41Model, comptime form: round_forms.Form) !void {
+    const banks = [_][]Layer{ m.layers, if (form == .nib and m.dspark != null) m.dspark.?.stages else &.{} };
+    const start = m.owned.items.len;
+    // A concurrent allocation can take the room since the bill. Release just this copy, including partial layers.
+    errdefer {
+        for (banks) |layers| for (layers) |*ly| {
+            if (form == .nib) ly.experts.nib = null else ly.wq_b.blocks = none;
+        };
+        for (m.owned.items[start..]) |x| _ = mlx.mlx_array_free(x);
+        m.owned.shrinkRetainingCapacity(start);
+    }
+    if (form == .nib) {
+        if (!device.naxAvailable()) return;
+        for (banks) |layers| for (layers) |*ly| {
+            const e = &ly.experts;
+            const gu = e.gu orelse continue;
+            if (gu.qp.mode != .mxfp4 or e.down.qp.mode != .mxfp4 or gu.qp.group_size != 32 or e.down.qp.group_size != 32) continue;
+            e.nib = try dkern.moe_nax.packScales(m, gu.s, e.down.s);
+            if (e.nib != null) try wireLoaded(m);
+        };
+        return;
+    }
+    if (!dkern.int8_head.available()) return;
+    for (m.layers) |*ly| {
+        const l = &ly.wq_b;
+        if (l.kept.ctx == null or dim(l.kept, 0) % 32 != 0 or dim(l.kept, 1) % 32 != 0) continue;
+        var sc = Scope.init(m.gpa, m.s);
+        defer sc.deinit();
+        const b = try dkern.wide_proj.blocksOf(&sc, l.kept);
+        try mlx.check(mlx.mlx_array_eval(b));
+        l.blocks = try m.own(sc.out(b));
+        try wireLoaded(m);
+    }
+}
+
 /// What `keepDense` holds of a pack at `c`'s widths, every weight of it quantized: 16 bits a weight of the encoder
 /// layers' `q_kv`, `wq_b`, `wo_a`, `wo_b` and shared expert, and of the other layers' `q_kv` and `wq_b`. A tensor rank
 /// holds its slice of all but `q_kv`.
-pub fn denseKeepBytes(c: *const Config) u64 {
-    const enc: u64 = cedSplit(c) orelse return 0;
+pub fn denseKeepBytes(c: *const Config) struct { base: u64 = 0, heads_blocks: u64 = 0 } {
+    const enc: u64 = cedSplit(c) orelse return .{};
     const d: u64 = c.hidden_size;
     const heads: u64 = @as(u64, c.num_attention_heads) * c.head_dim;
     const q_kv = (@as(u64, c.dsv4_q_lora_rank) + c.head_dim) * d;
     const wq_b = heads * c.dsv4_q_lora_rank;
     const wo = heads * c.dsv4_o_lora_rank + d * c.dsv4_o_groups * c.dsv4_o_lora_rank;
     const shared_expert = 3 * @as(u64, c.moe_intermediate_size) * d;
-    return (c.num_hidden_layers * (q_kv + wq_b) + enc * (wo + shared_expert)) * 2;
+    return .{
+        .base = (c.num_hidden_layers * (q_kv + wq_b) + enc * (wo + shared_expert)) * 2,
+        .heads_blocks = c.num_hidden_layers * wq_b * 2,
+    };
 }
 
 /// Wires what has loaded so far: the residency policy takes the new buffers into the set (the scheduler applies
@@ -2231,7 +2271,7 @@ pub fn residentDiskBytes(gpa: std.mem.Allocator, dir: []const u8, cfg: *const Co
     const upper = upperBytes(cfg.vocab_size, cfg.hidden_size);
     if (ramFits((upper + 1) / 2)) total +|= upper;
     // The whole model's copies: the host bills a tensor rank its share of the whole.
-    total +|= denseKeepBytes(cfg);
+    total +|= denseKeepBytes(cfg).base;
     return total;
 }
 
@@ -5210,7 +5250,7 @@ pub fn moe(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, img: A) !A 
 /// `moePartial` of a prompt's piece, on a step's launches where it has few rows (few_rows.zig) and they serve the layer.
 pub fn promptExperts(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, idx: A, wts: A) !A {
     const rows = dim(x, 0);
-    if (few_rows.serves(rows)) if (try moeFused(sc, m, ly, x, idx, wts)) |y| {
+    if (few_rows.serves(rows)) if (try moeFusedBehind(sc, m, ly, x, idx, wts, none, false)) |y| {
         few_rows.note(rows);
         return y;
     };
@@ -5855,7 +5895,7 @@ fn tpFfn(sc: *Scope, m: *Dsv41Model, li: usize, x: A, ao: A, sa: *const Split, p
     pre.* = p[1];
     // A lone row's split runs beside `up`: `down` is encoded behind both.
     const first = if (sc.lone and !hc_splits.last) p[3] else none;
-    const part = try moeFusedBehind(sc, m, ly, p[4], p[5], p[6], first) orelse try moePartial(sc, m, ly, p[4], p[5], p[6]);
+    const part = try moeFusedBehind(sc, m, ly, p[4], p[5], p[6], first, false) orelse try moePartial(sc, m, ly, p[4], p[5], p[6]);
     const sum = try tpSum(sc, m, part);
     const sp: Split = .{ .pre = p[1], .post = p[2], .comb = p[3] };
     return hcExpand(sc, p[0], sum, &sp);
@@ -5864,15 +5904,15 @@ fn tpFfn(sc: *Scope, m: *Dsv41Model, li: usize, x: A, ao: A, sa: *const Split, p
 /// The routed and shared rows this rank holds on the fused mxfp4 launches or, from the deal's `from` rows, their twin (the
 /// same words a row), as `[R, dim]`; null where they decline or R passes `tp_moe_cap`.
 pub fn moeFused(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, h: A, idx: A, wts: A) !?A {
-    return moeFusedBehind(sc, m, ly, h, idx, wts, none);
+    return moeFusedBehind(sc, m, ly, h, idx, wts, none, true);
 }
 
 /// `moeFused`; its down launch is encoded behind what makes `first`, if set.
-fn moeFusedBehind(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, h: A, idx: A, wts: A, first: A) !?A {
+fn moeFusedBehind(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, h: A, idx: A, wts: A, first: A, comptime grouped: bool) !?A {
     const kf = m.dec.moe_fp4;
     const R = dim(h, 0);
     if (m.batch.moe_nax) |nax| if (dkern.moe_nax.serves(R)) {
-        if (try dkern.moe_nax.fused(sc, m, kf, nax, ly, h, idx, wts, &m.tp_units[R - 1])) |y| return y;
+        if (try dkern.moe_nax.fused(sc, m, kf, nax, ly, h, idx, wts, &m.tp_units[R - 1], grouped)) |y| return y;
     };
     if (R == 0 or R > tp_moe_cap) return null;
     return dkern.moe_fp4.fused(sc, m, kf, ly, h, idx, wts, &m.tp_units[R - 1], first);

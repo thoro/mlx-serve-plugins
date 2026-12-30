@@ -4,8 +4,6 @@
 const std = @import("std");
 const kit = @import("mlx_serve");
 const mlx = kit.mlx;
-const trial = @import("trial.zig");
-const group_index = @import("group_index.zig");
 
 /// The ends of a round's parts, in the order they pass. A round without one gives it no time.
 pub const Mark = enum {
@@ -56,8 +54,6 @@ pub const Load = struct {
     offered: usize = 0,
     kept: usize = 0,
     refused: usize = 0,
-    /// Time to submit the draft windows, already inside trunk or settled.
-    windows_ns: i64 = 0,
     old: usize = 0,
     why: std.EnumArray(Old, usize) = .initFill(0),
 
@@ -109,10 +105,6 @@ fn pool() usize {
     return n;
 }
 
-/// The counters when the round began: the line gives what this round added. `shared`: layers with the chats dealt out, and the thousands of scores of
-/// the Mac with more of them, of all.
-var was: struct { shared: u32 = 0, most: u64 = 0, all: u64 = 0 } = .{};
-
 pub fn begin() void {
     if (!on()) return;
     entered = now();
@@ -120,7 +112,6 @@ pub fn begin() void {
     at = @splat(0);
     for (&tables_read) |*t| t.store(0, .monotonic);
     second_cold.store(-1, .monotonic);
-    was = .{ .shared = group_index.shared_ran, .most = group_index.shared_most, .all = group_index.shared_all };
     load = .{};
 }
 
@@ -168,17 +159,11 @@ pub fn end(rank: u32) void {
     const read = between(at[@backingInt(Mark.reading)], done[0]);
     const host = between(left, entered);
     const why = load.why;
-    var tail_buf: [128]u8 = undefined;
-    var tail: std.Io.Writer = .fixed(&tail_buf);
-    tail.print(" mask=0x{x} block={d} shared={d}:{d}/{d}", .{
-        trial.mask(), trial.block(), group_index.shared_ran -% was.shared, group_index.shared_most - was.most, group_index.shared_all - was.all,
-    }) catch {};
-    tail.print(" windows={d:.3}", .{@as(f64, @floatFromInt(load.windows_ns)) / std.time.ns_per_ms}) catch {};
     kit.log.info("[round-gaps] rank={d} slots={d} rows={d} copied={d} early={d} reused={d} late={d} pool_mb={d}>{d} host={d:.2}{s} read={d:.2} read2={d:.2} cold2={d}" ++
         " tokens={d} drawn_offered={d} drawn_kept={d} drawn_refused={d} old_slots={d} drawn_missed={d}" ++
-        " old_why=mask:{d}/filter:{d}/greedy:{d}/copy:{d}/cap:{d}/missed:{d}{s}\n", .{
+        " old_why=mask:{d}/filter:{d}/greedy:{d}/copy:{d}/cap:{d}/missed:{d}\n", .{
         rank,        load.slots,   load.rows, load.copied,  load.early, load.reused,      load.late,      pool_left >> 20,  pool_entered >> 20, host,           w.buffered(),  read,             between(done[0], done[1]), second_cold.load(.monotonic),
-        load.tokens, load.offered, load.kept, load.refused, load.old,   why.get(.missed), why.get(.mask), why.get(.filter), why.get(.greedy),   why.get(.copy), why.get(.cap), why.get(.missed), tail.buffered(),
+        load.tokens, load.offered, load.kept, load.refused, load.old,   why.get(.missed), why.get(.mask), why.get(.filter), why.get(.greedy),   why.get(.copy), why.get(.cap), why.get(.missed),
     });
     pool_left = pool();
     left = now();

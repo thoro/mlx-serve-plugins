@@ -7,7 +7,6 @@
 const std = @import("std");
 const log = @import("mlx_serve").log;
 const narrow = @import("narrow.zig");
-const trial = @import("trial.zig");
 
 pub const Parts = packed struct(u8) {
     /// The next drafts go out behind the trunk, from the accept count on the GPU (`dspark.freeAfter`). Same words.
@@ -37,9 +36,7 @@ pub fn read() u8 {
     told = .{};
     const is_on = narrow.parse(if (v) |p| std.mem.span(p) else null) catch return unknown;
     if (is_on) parts = shipped;
-    // A trial has its own word, so that a rank without one does not pair up.
-    const word = trial.read() orelse return @intFromBool(is_on);
-    return if (word == trial.unreadable) unknown else 2 * word + @intFromBool(is_on);
+    return @intFromBool(is_on);
 }
 
 pub fn on() Parts {

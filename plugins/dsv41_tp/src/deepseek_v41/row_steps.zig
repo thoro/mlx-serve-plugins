@@ -11,11 +11,11 @@ const std = @import("std");
 const kit = @import("mlx_serve");
 const rounds = kit.spec.rounds;
 const narrow = @import("narrow.zig");
-const trial = @import("trial.zig");
+const round_forms = @import("round_forms.zig");
 
 /// Rows a step holds.
 pub const tile = 16;
-/// The fewest requests whose rounds are priced and cut together without the trial.
+/// The fewest requests whose rounds are priced even with low_steps off.
 pub const least = 17;
 /// What the ranks compare for a setting that is neither 0 nor 1.
 pub const unknown = narrow.unknown;
@@ -35,13 +35,8 @@ pub fn set(to: bool) void {
     setting = to;
 }
 
-pub fn lowGroup(slots: usize) bool {
-    return setting and slots >= 13 and slots < least;
-}
-
 pub fn serves(slots: usize) bool {
-    // Widths, the clock and the next price exchange all use the same round's mask.
-    return (setting and slots >= least) or (lowGroup(slots) and trial.on(.low_steps));
+    return setting and (slots >= least or (slots >= 13 and round_forms.on(.low_steps)));
 }
 
 const parts = 4;
@@ -237,11 +232,34 @@ pub const Machine = struct {
     }
 };
 
-test "dsv41_tp row steps: 17 requests and more, and only while it is on" {
+test "dsv41_tp row steps: low_steps extends the enabled rule from 17 requests down to 13" {
     defer set(false);
+    defer round_forms.use(round_forms.all);
     for ([_]bool{ false, true }) |on| {
         set(on);
+        round_forms.use(round_forms.all);
+        for (0..33) |n| try testing.expectEqual(on and n >= 13, serves(n));
+        round_forms.use(0);
         for (0..33) |n| try testing.expectEqual(on and n >= 17, serves(n));
+    }
+}
+
+test "dsv41_tp row steps: the first rounds at 13 to 16 seed the price before a width can change" {
+    set(true);
+    defer set(false);
+    for (13..least) |n| {
+        try testing.expect(serves(n));
+        var p: Price = .{};
+        for (0..Price.first) |i| {
+            p.ran(n, 49, @intCast((100 - i) * std.time.ns_per_ms));
+            var wire: [8]u8 = @splat(0);
+            p.tell(wire[0..4]);
+            p.tell(wire[4..]);
+            p.told(&wire);
+            try testing.expectEqual(i + 1, p.seen);
+            try testing.expectEqual(@as(f64, @floatFromInt(100 - i)), p.at[0]);
+            try testing.expect(!p.knows(n, 49, 48));
+        }
     }
 }
 

@@ -14,6 +14,7 @@ const inside = @import("deepseek_v41/inside.zig");
 const inside_test = @import("inside_test.zig");
 const Apart = @import("batch_test.zig").Apart;
 const row_steps = @import("deepseek_v41/row_steps.zig");
+const round_forms = @import("deepseek_v41/round_forms.zig");
 const gaps = @import("deepseek_v41/round_gaps.zig");
 const drawn = @import("deepseek_v41/drawn.zig");
 const testing = std.testing;
@@ -1361,8 +1362,7 @@ const many_slots = blk: {
     break :blk s;
 };
 
-/// Rounds of 16 and 28 requests, all copies, with the choice of a round's end by the steps of its price on and off, and with prices that know
-/// nothing: both ranks verify the same rows, 28 end on a step only where the choice is on and the price known, and 16 never change.
+/// Both ranks must change width together, only when they know the price and the rule serves this many requests.
 fn stepRows(comptime P: type, pair: *Pair(P), mask: A) !void {
     const Program = struct {
         n: u32,
@@ -1387,26 +1387,33 @@ fn stepRows(comptime P: type, pair: *Pair(P), mask: A) !void {
                 p.rows[rank] += o.round.rows;
             }
             // The round's time waits for the next exchange. A round that made its drafts itself took longer and does not count.
-            try testing.expectEqual(p.on and p.copies and p.n >= 17, price.last != null);
+            const least: u32 = if (round_forms.on(.low_steps)) 13 else 17;
+            try testing.expectEqual(p.on and p.copies and p.n >= least, price.last != null);
             if (price.last) |l| try testing.expect(l.slots == p.n and l.rows == p.rows[rank] and price.word > 0);
         }
     };
     defer row_steps.set(false);
-    // Per request 6 copies: 196 rows of 28, and 112 of 16. With one stage draft each but the first 55, and the step at 64 takes nine more that the rule had cut.
-    // 16 and fewer keep the rule's own, also off a step.
+    defer round_forms.use(round_forms.all);
+    // At 13 to 16 the extra stage drafts fit the same step. Copies at 16 already end there.
     for ([_]struct { u32, bool, bool, bool, u32 }{
         .{ 28, true, true, true, 192 },  .{ 28, true, false, true, 196 }, .{ 28, true, true, false, 196 },
         .{ 16, true, true, true, 112 },  .{ 16, true, false, true, 112 }, .{ 17, true, true, true, 112 },
         .{ 17, true, false, true, 119 }, .{ 28, false, true, true, 64 },  .{ 28, false, false, true, 55 },
         .{ 16, false, true, true, 31 },  .{ 16, false, false, true, 31 }, .{ 15, false, true, true, 29 },
+        .{ 13, false, true, true, 25 },  .{ 13, false, true, false, 25 }, .{ 12, false, true, true, 23 },
     }) |c| {
-        const n, const copies, const on, const known, const rows = c;
+        const n, const copies, const on, const known, const old = c;
         row_steps.set(on);
-        var p: Program = .{ .n = n, .mask = .{ .ctx = mask.ctx }, .copies = copies, .on = on, .price = if (known) row_steps.stairs(110, 0.03, 8) else .{} };
-        errdefer std.debug.print("{d} requests, copies {}, on {}, known {}: {any} rows\n", .{ n, copies, on, known, p.rows });
-        try pair.settle(&p);
-        for (p.rounds[0][0..n], p.rounds[1][0..n]) |a, b| try testing.expectEqualDeep(a, b);
-        try testing.expectEqual([2]u32{ rows, rows }, p.rows);
+        for ([_]bool{ true, false }) |low| {
+            if (!low and (n < 13 or n >= 17)) continue;
+            round_forms.use(if (low) round_forms.all else round_forms.all & ~round_forms.bit(.low_steps));
+            const rows = if (low and n >= 13 and n < 17 and on and known and !copies) 32 else old;
+            var p: Program = .{ .n = n, .mask = .{ .ctx = mask.ctx }, .copies = copies, .on = on, .price = if (known) row_steps.stairs(110, 0.03, 8) else .{} };
+            errdefer std.debug.print("{d} requests, copies {}, on {}, known {}, low {}: {any} rows\n", .{ n, copies, on, known, low, p.rows });
+            try pair.settle(&p);
+            for (p.rounds[0][0..n], p.rounds[1][0..n]) |a, b| try testing.expectEqualDeep(a, b);
+            try testing.expectEqual([2]u32{ rows, rows }, p.rows);
+        }
     }
 }
 

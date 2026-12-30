@@ -30,7 +30,7 @@ const dspark = @import("dspark.zig");
 const dkern = @import("decode/decode.zig");
 const narrow = @import("narrow.zig");
 const group_index = @import("group_index.zig");
-const trial = @import("trial.zig");
+const round_forms = @import("round_forms.zig");
 const early_work = @import("start.zig");
 const late_rows = @import("late_rows.zig");
 const wob = @import("decode/wo_b.zig");
@@ -751,7 +751,7 @@ fn headRows(sc: *Scope, m: *const Model, b: *const Step) !A {
 }
 
 fn useMixWait(k: *const Kernels, slots: usize, n: usize) bool {
-    return slots > 1 and k.pair_mix and useWideHc(k, n) and trial.take(.mix_wait);
+    return slots > 1 and k.pair_mix and useWideHc(k, n) and round_forms.on(.mix_wait);
 }
 
 fn canPrepare(m: *const Model, next: usize) bool {
@@ -859,8 +859,7 @@ fn qRows(sc: *Scope, m: *const Model, b: *const Step, li: usize, x: A, sa: *Spli
     sa.* = .{ .pre = a[0], .post = a[1], .comb = a[2] };
     // Layer 0 starts before its positions are made.
     if (li > 0 and b.at.len >= dkern.wide_proj.least_query) {
-        const roped = if (trial.on(.rope_in)) try dsv41.roundRowsRoped(sc, m, li, a[3], try positions(sc, b.at, null)) else null;
-        trial.count(.rope_in, 1, roped != null);
+        const roped = if (round_forms.on(.rope_in)) try dsv41.roundRowsRoped(sc, m, li, a[3], try positions(sc, b.at, null)) else null;
         if (roped) |p| return .{ .h = a[3], .q = p.q, .kv = p.kv, .qr = p.qr, .roped = true };
     }
     var q: [3]A = undefined;
@@ -893,8 +892,7 @@ pub fn projectBlock(sc: *Scope, m: *Model, li: usize, at: []const usize, q: Quer
             comp = try indexRows(sc, m, &cw.wkv, q.h);
         } else {
             if (m.batch.wide_proj) |k| if (dim(q.h, 0) >= dkern.wide_proj.least_query) {
-                if (trial.on(.compress_once)) comp = try k.compressor(sc, cw.wkv.w, q.h);
-                trial.count(.compress_once, 1, comp != null);
+                if (round_forms.on(.compress_once)) comp = try k.compressor(sc, cw.wkv.w, q.h);
             };
             if (comp == null) {
                 const h = try sc.astype(q.h, .float32);
@@ -1246,6 +1244,7 @@ pub fn mergeHeads(sc: *Scope, m: *const Model, li: usize, at: []const usize, par
 
 /// `attnOutRows` of `mergeHeads`, the same words without the copies between the merge, `wo_a` and `wo_b`; null where today's launches run.
 fn wholeOutput(sc: *Scope, m: *const Model, li: usize, at: []const usize, parts: []const dkern.attn.Partials) !?A {
+    if (at.len < dkern.wide_proj.least or !round_forms.on(.one_merge)) return null;
     const k = m.batch.wide_proj orelse return null;
     if (parts.len == 0 or parts.len > whole_blocks or m.batch.whole_merge[parts.len - 1] == null) return null;
     if (alikeRows(parts) != at.len) return null;
@@ -1253,7 +1252,7 @@ fn wholeOutput(sc: *Scope, m: *const Model, li: usize, at: []const usize, parts:
     const width = dkern.wide_proj.Kernel.bothServes(&ly.wo_a, &ly.wo_b, at.len) orelse return null;
     const heads = dim(parts[0].acc, 1);
     const groups = dim(ly.wo_a.w, 0);
-    if (heads % groups != 0 or heads / groups * dim(parts[0].acc, 3) != width or !trial.take(.one_merge)) return null;
+    if (heads % groups != 0 or heads / groups * dim(parts[0].acc, 3) != width) return null;
     return try k.both(sc, &ly.wo_a, &ly.wo_b, try wholeHeads(sc, m, li, at, parts, groups));
 }
 
@@ -1368,11 +1367,7 @@ test "dsv41_tp batch: one hc expand serves the FFN mixes of 17 rows to a round's
 
 test "dsv41_tp mix_wait: only eligible groups, skip Engram and the end, bit off keeps the old order" {
     const t = std.testing;
-    const shared = group_index.sharedOn();
-    defer {
-        trial.off();
-        group_index.setShared(shared);
-    }
+    defer round_forms.use(round_forms.all);
     var m: Model = undefined;
     m.n_layers = 40;
     var e: [2]dsv41.EngramLayer = undefined;
@@ -1381,7 +1376,7 @@ test "dsv41_tp mix_wait: only eligible groups, skip Engram and the end, bit off 
     m.engrams = &e;
     for (1..41) |next| try t.expectEqual(next != 1 and next != 14 and next < 40, canPrepare(&m, next));
     for ([_]bool{ false, true }) |on| {
-        trial.set(if (on) &.{.mix_wait} else &.{});
+        round_forms.set(if (on) &.{.mix_wait} else &.{});
         try t.expect(!useMixWait(&.{ .wide_hc = true }, 28, 96));
         for ([_]bool{ false, true }) |wide| {
             const k: Kernels = .{ .wide_hc = wide, .pair_mix = true };
@@ -1390,8 +1385,6 @@ test "dsv41_tp mix_wait: only eligible groups, skip Engram and the end, bit off 
                 try t.expectEqual(on and wide and n > dsv41.region_rows and n <= max_rows, useMixWait(&k, 2, n));
             }
         }
-        try t.expectEqual(max_rows - dsv41.region_rows, trial.ran(.mix_wait).of);
-        try t.expectEqual(if (on) max_rows - dsv41.region_rows else 0, trial.ran(.mix_wait).new);
     }
 }
 
@@ -1460,7 +1453,7 @@ pub fn draftExperts(sc: *Scope, m: *const Model, ly: *const dsv41.Layer, h: A) !
     const nax = m.batch.moe_nax orelse return null;
     if (!dkern.moe_nax.servesDraft(N)) return null;
     const r = try wideRoutes(sc, m, ly, h, if (m.batch.votes.best > 0) m.batch.votes.rule(N) else null, true);
-    return dkern.moe_nax.fused(sc, m, m.dec.moe_fp4, nax, ly, h, r.idx, r.wts, &m.tp_units[N - 1]);
+    return dkern.moe_nax.fused(sc, m, m.dec.moe_fp4, nax, ly, h, r.idx, r.wts, &m.tp_units[N - 1], true);
 }
 
 pub fn ffnIn(sc: *Scope, m: *const Model, li: usize, x: A, ao: A, sa: *const Split, slots: usize) ![7]A {
@@ -2690,11 +2683,7 @@ test "dsv41_tp batch: one merge for a whole group keeps the words of today's mer
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !kit.mlx_device.naxAvailable()) return error.SkipZigTest;
     const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
-    const was = group_index.sharedOn();
-    defer {
-        trial.off();
-        group_index.setShared(was);
-    }
+    defer round_forms.use(round_forms.all);
     var held = Scope.init(t.allocator, s);
     defer held.deinit();
     const Draw = struct {
@@ -2747,9 +2736,9 @@ test "dsv41_tp batch: one merge for a whole group keeps the words of today's mer
         const want = try sc.astype(try sc.transpose(try sc.reshape(heads, &.{ ci(rows), groups, -1 }), &.{ 1, 0, 2 }), .float16);
         try t.expect(try sameBytes(want, try wholeHeads(&sc, &m, 0, at[0..rows], ps, groups), &sc));
 
-        trial.set(&.{});
+        round_forms.set(&.{});
         try t.expectEqual(null, try wholeOutput(&sc, &m, 0, at[0..rows], ps));
-        trial.set(&.{.one_merge});
+        round_forms.set(&.{.one_merge});
         const out = try dsv41.attnOutRoped(&sc, &m, &ly[0], heads);
         try t.expect(try sameBytes(out, try wholeOutput(&sc, &m, 0, at[0..rows], ps) orelse return error.WholeDeclined, &sc));
         at[rows - 1] += 1;
@@ -2785,11 +2774,7 @@ test "dsv41_tp batch: query heads roped in their product, from either copy of th
     m.cfg.dsv4_rope_head_dim = 64;
     var l: dsv41.Lin = .{ .w = none, .kept = try Draw.normal(&held, 1, &.{ 1024, 1280 }) };
     l.blocks = try dkern.wide_proj.blocksOf(&held, l.kept);
-    const was = group_index.sharedOn();
-    defer {
-        trial.off();
-        group_index.setShared(was);
-    }
+    defer round_forms.use(round_forms.all);
     const periods = try held.astype(try held.arange(1, 33), .float32);
     const most = @min(max_rows, dkern.wide_proj.most);
     const all = try Draw.normal(&held, 2, &.{ ci(most), 1280 });
@@ -2801,13 +2786,13 @@ test "dsv41_tp batch: query heads roped in their product, from either copy of th
         const x = try sc.slice(all, 0, 0, rows);
         const pos = try positions(&sc, at[0..rows], null);
         const heads = [_]c_int{ ci(rows), 2, 512 };
-        trial.set(&.{});
+        round_forms.set(&.{});
         const y = try k.kept(&sc, &l, x) orelse return error.KeptDeclined;
-        trial.set(&.{.heads_blocks});
+        round_forms.set(&.{.heads_blocks});
         try t.expect(try sameBytes(y, try k.kept(&sc, &l, x) orelse return error.KeptDeclined, &sc));
         const want = try dsv41.ropeQatOn(&sc, &m, rope, try sc.reshape(y, &heads), periods, pos, 1, null, null);
         for ([_]A{ pos, pos, try sc.add(pos, try sc.i(1)) }, [_]bool{ true, true, false }, 0..) |p, same, i| {
-            trial.set(if (i == 0) &.{} else &.{.heads_blocks});
+            round_forms.set(if (i == 0) &.{} else &.{.heads_blocks});
             const got = try k.roped(&sc, &l, x, .{ .pos = p, .periods = periods, .head = 512, .last = 64 }) orelse return error.RopedDeclined;
             try t.expectEqual(same, try sameBytes(want, try sc.reshape(got, &heads), &sc));
         }

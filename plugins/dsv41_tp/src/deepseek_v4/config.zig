@@ -80,6 +80,7 @@ pub const Config = struct {
     dsv41_engram_compressed_vocab: u32 = 0,
     dsv41_dspark_experts: u32 = 0,
     dsv41_dspark_top_k: u32 = 0,
+    dsv41_round_forms: ?@import("../deepseek_v41/round_forms.zig").Plan = null,
 
     has_vision: bool = false,
     vision_hidden_size: u32 = 768,

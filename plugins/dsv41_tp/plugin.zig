@@ -30,7 +30,7 @@ const prompt_forms = @import("src/deepseek_v41/prompt/forms.zig");
 const whole_tail = @import("src/deepseek_v41/prompt/whole_tail.zig");
 const tables = @import("src/deepseek_v41/tables.zig");
 const gap = @import("src/deepseek_v41/gap.zig");
-const trial = @import("src/deepseek_v41/trial.zig");
+const round_forms = @import("src/deepseek_v41/round_forms.zig");
 const inside = @import("src/deepseek_v41/inside.zig");
 const late_rows = @import("src/deepseek_v41/late_rows.zig");
 const drawn = @import("src/deepseek_v41/drawn.zig");
@@ -355,6 +355,8 @@ fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
     dist = d.*;
     const s: mlx.mlx_stream = .{ .ctx = ctx.stream.ctx };
     expert_vote.Setting.logUnusable();
+    const forms = config.of(ctx.parsed).dsv41_round_forms orelse round_forms.Plan.read();
+    round_forms.use(forms.requested);
     const refused = agreeToLoad(readiness(ctx, s, d.rank), drafting(ctx), out) catch |e| blk: {
         std.log.err("dsv41_tp: the ranks' load check failed: {t}", .{e});
         out.* = Verdict.named(.failed, @errorName(e));
@@ -362,6 +364,7 @@ fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
     };
     if (refused) |r| std.log.warn("dsv41_tp: rank {d} refused the load: {s}", .{ r, out.why.slice() });
     if (!out.isOk()) return null;
+    bill_mod.admit(forms.allowed, ctx.settings_json.slice());
     const m = loadModel(ctx, s, d.rank) catch |e| {
         std.log.err("dsv41_tp: load failed: {t}", .{e});
         out.* = switch (@as(anyerror, e)) {
@@ -570,7 +573,9 @@ fn drafting(ctx: *const abi.LoadCtx) bool {
 fn kernelWords() [2]i32 {
     const d = device.device();
     const gpu = (d.gen & 0xff) << 24 | @as(u32, d.dies) << 16 | (d.gpu_cores & 0xffff);
-    return .{ @bitCast(gpu), @as(i32, @intFromBool(int8_head.available())) << 1 | @intFromBool(device.tf32Matmul()) };
+    // The control message must stay eight words long. Only the low byte holds kernel flags.
+    const flags = @as(i32, @intFromBool(int8_head.available())) << 1 | @intFromBool(device.tf32Matmul());
+    return .{ @bitCast(gpu), @as(i32, round_forms.current()) << 8 | flags };
 }
 
 /// Both ranks gather each other's readiness before either reads a weight, and refuse together by the first rank's name
@@ -623,6 +628,10 @@ fn agreeToLoad(mine: Readiness, drafts: bool, out: *Verdict) !?usize {
         }
         if (peer[3] != row[3]) {
             out.* = Verdict.refuse(.unsupported, "dsv41_tp: DSV41TP_EXPERT_VOTE must match on both Macs");
+            return null;
+        }
+        if (peer[5] >> 8 != round_forms.current() or round_forms.current() == round_forms.unknown) {
+            out.* = Verdict.refuse(.unsupported, "dsv41_tp: DSV41TP_ROUND_FORMS must be the same mask on both Macs, with only bits 1 through 9 set or zero");
             return null;
         }
         const theirs: [4]u8 = @bitCast(peer[6]);
@@ -691,7 +700,6 @@ fn unload(mp: *anyopaque) callconv(.c) void {
     m.ahead.clear();
     m.letGo();
     m.split.follow(false);
-    trial.tell();
     gap.end(null);
     engram.Prefetch.quiet();
     var it = m.slots.valueIterator();
@@ -721,7 +729,6 @@ fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv
         std.log.warn("dsv41_tp: {d} steps of one row came as forwards, and this server has not asked for plain_rounds yet: if it does not know it, no plain step begins early", .{early_work.Unasked.enough});
     const slots: []const u32 = if (f.slots.len > 0) f.slots.slice() else &.{0};
     const positions: []const u32 = if (f.positions.len > 0) f.positions.slice() else &.{0};
-    if (f.mode != .batched_rows and positions[0] == 0) _ = trial.prompt(ids);
     // Another request's too, so another user's prompt costs a plain step the layers begun for it. Kept, they would stand in front of the prompt's launches
     // while they wait for the link, a wait that has an end (`fence_inside`). Nobody has shown that they cannot reach it.
     m.letGo();
@@ -1241,8 +1248,6 @@ fn draftStepGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.Forward
     if (m.n_open != 0) return Verdict.refuse(.failed, "dsv41_tp: a verify is still open");
     const served = groupServed(m, fs[0..n]);
     if (!served.isOk()) return served;
-    // In front of everything a form may change.
-    trial.round(n);
     m.split.follow(tables.serves(n));
     defer m.split.follow(false);
     if (plainOnly(fs[0..n])) {
@@ -1386,6 +1391,8 @@ fn pickedAll(picks: A, out: []u32) !void {
 
 /// Evaluate all winner IDs together, then settle each slot to its own prefix in host order.
 fn stepRounds(m: *Model, fs: []const abi.Forward, outs: []abi.ForwardOut) !void {
+    const was_small = round_forms.enter(fs.len);
+    defer round_forms.leave(was_small);
     const rounds = m.open[0..fs.len];
     var picks: [round.max_slots]A = undefined;
     const ids = picks[0..fs.len];
@@ -1403,7 +1410,7 @@ fn stepRounds(m: *Model, fs: []const abi.Forward, outs: []abi.ForwardOut) !void 
     const gpu = work.verify.gpu;
     const sent = fs.len == 1 and (gpu or !rounds[0].drawing) and
         try draftFreed(m, &rounds[0], ids[0], &fs[0]);
-    if (rounds.len > 1 and m.mdl.batch.kv_row != null) {
+    if (rounds.len > 1 and round_forms.on(.step0) and m.mdl.batch.kv_row != null) {
         var states: [round.max_slots]*dsv41.State = undefined;
         for (rounds, states[0..rounds.len]) |*r, *st| st.* = r.st;
         try dspark.commitBeforeRead(m.mdl, gpa, states[0..rounds.len], ids);
@@ -1571,6 +1578,8 @@ fn draftVerifyGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.Forwa
     m.discard();
     const served = groupServed(m, fs[0..n]);
     if (!served.isOk()) return served;
+    const was_small = round_forms.enter(n);
+    defer round_forms.leave(was_small);
     const rounds = m.open[0..n];
     var logits: [round.max_slots]A = undefined;
     var work: drawn.Work = .{};
@@ -1709,8 +1718,10 @@ fn keepNone(_: *const abi.Parsed, _: abi.Str) callconv(.c) bool {
 }
 
 fn residentBytes(p: *const abi.Parsed, model_dir: abi.Str, settings_json: abi.Str, shards: u64, out: *u64) callconv(.c) Verdict {
-    _ = settings_json;
-    out.* = dsv41.residentDiskBytes(gpa, model_dir.slice(), config.of(p), shards, config.drafts(p)) catch |e| return Verdict.named(.failed, @errorName(e));
+    const drafts = config.drafts(p) and config.draftsAllowed(settings_json.slice());
+    const c = config.of(p);
+    const base = dsv41.residentDiskBytes(gpa, model_dir.slice(), c, shards, drafts) catch |e| return Verdict.named(.failed, @errorName(e));
+    out.* = bill_mod.withCopies(@constCast(c), drafts, settings_json.slice(), base);
     return .ok;
 }
 
@@ -2030,6 +2041,24 @@ test "dsv41_tp: one rank's refusal refuses the load on both, by name, before a w
     try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
     try testing.expectEqual(Verdict.Code.unsupported, out.code);
     try testing.expect(std.mem.indexOf(u8, out.why.slice(), "DSV41TP_EXPERT_VOTE") != null);
+    defer round_forms.use(round_forms.all);
+    inline for (std.enums.values(round_forms.Form)) |f| {
+        out = .ok;
+        dist.all_gather = fakeGatherAt(check_words - 6, -(@as(i32, round_forms.bit(f)) << 8));
+        try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
+        try testing.expectEqual(Verdict.Code.unsupported, out.code);
+        try testing.expect(std.mem.indexOf(u8, out.why.slice(), "DSV41TP_ROUND_FORMS") != null);
+    }
+    dist.all_gather = fakeGather(0);
+    round_forms.use(round_forms.unknown);
+    out = .ok;
+    try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
+    try testing.expectEqual(Verdict.Code.unsupported, out.code);
+    try testing.expect(std.mem.indexOf(u8, out.why.slice(), "DSV41TP_ROUND_FORMS") != null);
+    round_forms.use(0);
+    out = .ok;
+    try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
+    try testing.expect(out.isOk());
     // Here it is this rank that refuses; its row is the first of the two.
     out = .ok;
     dist.all_gather = fakeGather(0);
@@ -2417,7 +2446,7 @@ test "dsv41_tp group index: many users' index work by kind leaves the words and 
     try group_test.words(Driven, fixture.v41ReleasePickFiles);
 }
 
-test "dsv41_tp trial: whole rounds with the forms that keep the words leave the logits and states of rounds without them" {
+test "dsv41_tp round forms: whole rounds with the forms that keep the words leave the logits and states of rounds without them" {
     try group_test.forms(Driven, fixture.v41ReleasePickFiles);
 }
 
@@ -2639,7 +2668,7 @@ test {
     _ = @import("src/deepseek_v41/expert_vote.zig");
     _ = @import("src/deepseek_v41/round_gaps.zig");
     _ = row_steps;
-    _ = trial;
+    _ = round_forms;
     _ = early_work;
     _ = narrow;
     _ = gap;

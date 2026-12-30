@@ -1,0 +1,110 @@
+//! Both ranks compare the requested forms before either may give up a local copy of weights.
+
+const std = @import("std");
+
+pub const Form = enum(u4) {
+    nib = 1,
+    one_merge = 2,
+    mix_wait = 3,
+    rope_in = 4,
+    compress_once = 5,
+    keep4 = 6,
+    heads_blocks = 7,
+    low_steps = 8,
+    step0 = 9,
+};
+
+pub fn bit(form: Form) u16 {
+    return @as(u16, 1) << @backingInt(form);
+}
+
+pub const all: u16 = blk: {
+    var mask: u16 = 0;
+    for (std.enums.values(Form)) |f| mask |= bit(f);
+    break :blk mask;
+};
+pub const unknown = std.math.maxInt(u16);
+
+fn parse(value: ?[]const u8) u16 {
+    const mask = std.fmt.parseInt(u16, value orelse return all, 0) catch return unknown;
+    return if (mask & ~all == 0) mask else unknown;
+}
+
+/// The host can bill a pack before loading it. Only the original request crosses the link.
+pub const Plan = struct {
+    requested: u16,
+    allowed: u16,
+
+    pub fn read() Plan {
+        const mask = parse(if (std.c.getenv("DSV41TP_ROUND_FORMS")) |v| std.mem.span(v) else null);
+        return .{ .requested = mask, .allowed = mask };
+    }
+};
+
+var active: u16 = all;
+threadlocal var small_group = false;
+
+pub fn use(mask: u16) void {
+    active = mask;
+}
+
+pub fn current() u16 {
+    // The rank check must also see an invalid request, before any group runs.
+    return if (small_group) 0 else active;
+}
+
+/// Long copied drafts can put even four users above a wide kernel's row threshold.
+/// Two ranks can run on separate threads in the same process.
+pub fn enter(slots: usize) bool {
+    const saved = small_group;
+    small_group = slots <= 4;
+    return saved;
+}
+
+pub fn leave(saved: bool) void {
+    small_group = saved;
+}
+
+pub inline fn on(form: Form) bool {
+    return current() & bit(form) != 0;
+}
+
+pub fn set(these: []const Form) void {
+    active = 0;
+    for (these) |f| active |= bit(f);
+}
+
+test "dsv41_tp round forms: one to four users keep the previous launches, even between wide groups" {
+    const t = std.testing;
+    defer use(all);
+    for ([_]u16{ 0, bit(.mix_wait), all & ~bit(.heads_blocks), all }) |mask| {
+        use(mask);
+        for ([_]usize{ 32, 1, 2, 3, 4, 5 }) |slots| {
+            const saved = enter(slots);
+            defer leave(saved);
+            try t.expectEqual(if (slots <= 4) 0 else mask, current());
+        }
+        try t.expectEqual(mask, current());
+    }
+}
+
+test "dsv41_tp round forms: unset, zero, a single bit, and invalid settings" {
+    const t = std.testing;
+    defer use(all);
+    try t.expectEqual(1022, parse(null));
+    try t.expectEqual(all, parse("0x3fe"));
+    for ([_][]const u8{ "", "-1", "1", "3", "1024", "0x8000", "65536", "no" }) |bad| {
+        use(parse(bad));
+        try t.expectEqual(unknown, current());
+    }
+    const forms = std.enums.values(Form);
+    for (forms, 1..) |f, i| {
+        use(parse(null));
+        try t.expect(on(f));
+        use(parse("0"));
+        try t.expect(!on(f));
+        var buf: [8]u8 = undefined;
+        use(parse(try std.fmt.bufPrint(&buf, "{d}", .{@as(u16, 1) << @intCast(i)})));
+        for (forms) |other| try t.expectEqual(f == other, on(other));
+    }
+}

@@ -7,7 +7,7 @@ const mlx = @import("mlx_serve").mlx;
 const kernelSource = @import("../../kernel_text.zig").source;
 const dsv41 = @import("../deepseek_v41.zig");
 const nax = @import("moe_nax.zig");
-const trial = @import("../trial.zig");
+const round_forms = @import("../round_forms.zig");
 const testing = std.testing;
 
 const A = mlx.mlx_array;
@@ -105,7 +105,7 @@ pub fn blocksOf(sc: *dsv41.Scope, w: A) !A {
 
 /// `splitOf` of a kept bf16 weight: four parts of a long K stay faster up to 128 rows.
 fn keptSplit(k: usize, rows: usize) usize {
-    if (k >= 4096 and rows > 96 and rows <= 128 and trial.take(.keep4)) return 4;
+    if (k >= 4096 and rows > 96 and rows <= 128 and round_forms.on(.keep4)) return 4;
     return splitOf(k, rows);
 }
 
@@ -165,7 +165,7 @@ pub const Kernel = struct {
 
     /// Whether this launch reads the copy in blocks.
     fn inBlocks(l: *const dsv41.Lin) bool {
-        return l.blocks.ctx != null and trial.take(.heads_blocks);
+        return l.blocks.ctx != null and round_forms.on(.heads_blocks);
     }
 
     /// What `denseRows` serves.
@@ -332,20 +332,14 @@ test "wide proj: the bf16 loop decodes nothing and reads no scale" {
     };
 }
 
-test "wide proj: only the trial's form keeps four parts, of a long K from 97 to 128 rows" {
-    const group_index = @import("../group_index.zig");
-    const was = group_index.sharedOn();
-    defer {
-        trial.off();
-        group_index.setShared(was);
-    }
+test "wide proj: only keep4 keeps four parts, of a long K from 97 to 128 rows" {
+    defer round_forms.use(round_forms.all);
     for ([_]bool{ false, true }) |new| {
-        trial.set(if (new) &.{.keep4} else &.{});
+        round_forms.set(if (new) &.{.keep4} else &.{});
         for (least_query..most + 1) |rows| {
             try testing.expectEqual(1, keptSplit(1280, rows));
             try testing.expectEqual(if (new and rows > 96 and rows <= 128) 4 else splitOf(5120, rows), keptSplit(5120, rows));
         }
-        try testing.expectEqual(trial.Ran{ .of = 32, .new = if (new) 32 else 0 }, trial.ran(.keep4));
     }
 }
 
@@ -376,15 +370,10 @@ test "wide proj: a kept bf16 weight matches MLX's product over its codes to roun
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !@import("mlx_serve").mlx_device.naxAvailable()) return error.SkipZigTest;
     const k = try Kernel.build();
     defer k.deinit();
-    const group_index = @import("../group_index.zig");
-    const was = group_index.sharedOn();
-    defer {
-        trial.off();
-        group_index.setShared(was);
-    }
-    // The latent and window projection, also in the trial's parts, and the query heads.
+    defer round_forms.use(round_forms.all);
+    // The latent and window projection, also in four parts, and the query heads.
     for ([_]Case{ .{ .n = 1792, .k = 5120 }, .{ .n = 1792, .k = 5120 }, .{ .n = 512, .k = 1280 } }, 0..) |p, i| {
-        trial.set(if (i == 1) &.{.keep4} else &.{});
+        round_forms.set(if (i == 1) &.{.keep4} else &.{});
         var held = dsv41.Scope.init(testing.allocator, mlx.gpuStream());
         defer held.deinit();
         var l = try weights(&held, 1, p.n, p.k);

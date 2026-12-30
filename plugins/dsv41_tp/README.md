@@ -198,6 +198,31 @@ The vote acts only in rounds of 33 rows and more. One user never has that many, 
 
 Prompts of 256K and 512K tokens were last measured for [`pair-20261227`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261227).
 
+## Changes after 0.6.20
+
+Nine changes shorten rounds of five or more writers. Prompts and rounds of one to four writers keep the launches of 0.6.20.
+Each row below compares one change with its previous operation at the same width. A change in rounding can change the reply.
+
+Set `DSV41TP_ROUND_FORMS` on both Macs before loading. Unset enables all nine, as does `1022` (`0x3fe`). Use `0` for the
+launches of 0.6.20. The last column gives the mask for turning off just that row. To disable several, clear their bits.
+Both Macs must request the same number. Invalid values and bits outside 1 through 9 refuse the load. `DSV41TP_INDEX_SHARED`
+remains independent.
+
+| Bit | Form | What changes | Result | Mask with this bit off |
+|---|---|---|---|---|
+| 1 | `nib` | Read two routed expert scales per byte and restore each scale exactly. | Same words | 1020 |
+| 2 | `one_merge` | Merge matching attention blocks directly into the layout the output projection reads. | Same words | 1018 |
+| 3 | `mix_wait` | Mix the streams while the Macs exchange sums and prepare the next attention input one operation earlier. | Same words | 1014 |
+| 4 | `rope_in` | Rotate query heads for their positions in the operation that computes them. | Same words | 1006 |
+| 5 | `compress_once` | Project the whole group through the compressor together instead of reading its weights for each row. | Different rounding | 990 |
+| 6 | `keep4` | Sum four parts of the long query and window projection at 97 to 128 rows. | Different rounding | 958 |
+| 7 | `heads_blocks` | Read a second copy of the query weights arranged in contiguous tiles. | Same words | 894 |
+| 8 | `low_steps` | Use measured round times to choose draft lengths for 13 to 16 writers too. | Different lengths can change rounding and words | 766 |
+| 9 | `step0` | Fill draft windows before the host reads the picks. Only the accepted prefix becomes visible. | Draft projections can round differently | 510 |
+
+Each Mac budgets the extra weights separately. If memory is tight it leaves out `heads_blocks` first, then `nib`,
+and logs each omission. The original weights remain available. Layers whose scales cannot be restored exactly use the original bytes.
+
 ## Changes after 0.6.19
 
 **In 0.6.20, one user writing at a temperature gets more tokens per second.** The drafter now samples possible next words.
@@ -618,8 +643,8 @@ not in this version, each form switched every 10 rounds. Without them a round of
 numbers, which one attention launch over eight chats of 13,000 tokens does, so nearly every such launch was submitted by itself. A round of several users
 raises the limit to 512 and puts it back. The words are the same. Both Macs need the same value, and any other refuses the load.
 
-`DSV41TP_ROW_STEPS` is `1` unless set; `0` gives rounds of 17 users and more the draft widths of 0.6.16 again. Both Macs need the same value, and any other
-refuses the load.
+`DSV41TP_ROW_STEPS` defaults to `1`. It applies from 13 writers, or from 17 with bit 8 of `DSV41TP_ROUND_FORMS` clear.
+Set it to `0` to restore the draft widths of 0.6.16 at every group size. Both Macs need the same value. Other values refuse the load.
 
 Two M5 Ultra with 80 GPU cores each, 29 December, 28 users, temperature 1.0, drafts on, in one load of a trial build, not in this version, switched every
 10 rounds:
@@ -629,7 +654,8 @@ Two M5 Ultra with 80 GPU cores each, 29 December, 28 users, temperature 1.0, dra
 | 12,000 to 80,000 tokens | +3.74 % (+0.16 to +7.75) | 8.5 ms shorter | 637 |
 | Short | +3.89 % (+2.96 to +4.73) | 7.7 ms shorter | 924 |
 
-A load starts without a price and keeps the widths of 0.6.16 until it has one: after 18, 110 and 124 such rounds in three loads.
+Both Macs start with the widths of 0.6.16 and learn from rank zero's times. The fastest of the first eight timed rounds sets the initial cost.
+Widths stay unchanged until the measured costs distinguish the choices reliably. In the three loads above this took 18, 110 and 124 rounds.
 
 `DSV41TP_DRAWN` defaults to `1`. Set it to `0` on both Macs to restore greedy proposals. A mismatch or any other value refuses the load.
 The stages sample drafts for a single request or a group at positive temperature without a filter. In a group the request must share
@@ -780,7 +806,7 @@ Against 0.5.1 without any setting, each of these can change the tokens of a repl
 
 `DSV41TP_EXPERT_VOTE`, `DSV41TP_START`, `DSV41TP_SAMPLED`, `DSV41TP_ROWS`, `DSV41TP_GAP`,
 `DSV41TP_TOGETHER`, `DSV41TP_INDEX`, `DSV41TP_INDEX_LONG`, `DSV41TP_INDEX_SHARED`, `DSV41TP_TABLES`, `DSV41TP_ROWS_ONCE`, `DSV41TP_ROW_STEPS`, `DSV41TP_DRAWN`,
-`DSV41TP_PROMPT_END_KERNELS`, `DSV41TP_HELD_ROWS`, `DSV41TP_PROMPT_SEG`, `DSV41TP_PROMPT_FORMS` and `DSV41TP_WHOLE_TAIL` are the only variables left. The
+`DSV41TP_PROMPT_END_KERNELS`, `DSV41TP_HELD_ROWS`, `DSV41TP_PROMPT_SEG`, `DSV41TP_PROMPT_FORMS`, `DSV41TP_WHOLE_TAIL` and `DSV41TP_ROUND_FORMS` are the only variables left. The
 others have no effect.
 
 ## How it is split
