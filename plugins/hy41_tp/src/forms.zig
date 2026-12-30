@@ -179,6 +179,8 @@ pub const Count = struct {
     draw_checks: u64 = 0,
     /// Layers of requests whose places came from the host.
     host_places: u64 = 0,
+    /// Drafts of which this rank read half (`drafter.Share`).
+    halved: u64 = 0,
 
     pub fn since(n: Count, was: Count) Count {
         var out: Count = undefined;

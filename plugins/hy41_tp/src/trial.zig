@@ -15,6 +15,8 @@ const streams = @import("fast/fast.zig").hc;
 const route_sort = kit.blocks.moe.verify_kernels;
 const attn = @import("fast/attn.zig");
 const halves = &@import("trunk.zig").halves;
+const drafter = @import("drafter.zig");
+const products = @import("fast/launch.zig");
 const log = kit.log;
 const clock = kit.util.io_util;
 const io = std.Io.Threaded.global_single_threaded;
@@ -27,8 +29,8 @@ pub const most_masks = 512;
 /// `route_scan`: the way to a prompt's experts, the kit's wide scan and the two products of the rows beside the router; and
 /// the stream mix in the text that wide rounds have.
 /// `short_halves`: prompt passes of 896 rows and more run in halves, not only those of 960. Only with `read_once`.
-pub const Lever = enum(u4) { host_places = 0, read_once = 1, prompt_blocks = 2, index_share = 3, short_halves = 4, read_wide = 5, few_rows = 6, route_scan = 7, expert_codes = 8, absorb_four = 9, expert_words = 10, engram_rows = 11 };
-const every: u32 = 0b1111111 | 1 << 7 | 1 << 8 | 1 << 9 | 1 << 10 | 1 << 11 | 1 << 15;
+pub const Lever = enum(u4) { host_places = 0, read_once = 1, prompt_blocks = 2, index_share = 3, short_halves = 4, read_wide = 5, few_rows = 6, route_scan = 7, expert_codes = 8, absorb_four = 9, expert_words = 10, engram_rows = 11, wide_products = 13, draft_halves = 14 };
+const every: u32 = 0b1111111 | 1 << 7 | 1 << 8 | 1 << 9 | 1 << 10 | 1 << 11 | 1 << 13 | 1 << 14 | 1 << 15;
 const halved_from = 896;
 
 const State = struct {
@@ -52,6 +54,7 @@ const State = struct {
     read_rows: usize = 0,
     reads: usize = 0,
     places: u64 = 0,
+    halved: u64 = 0,
 };
 /// This load's. Requests come from one thread.
 var st: State = .{};
@@ -71,6 +74,8 @@ pub fn load(once: *bool, share: *bool, wide: *bool) void {
     route_sort.scan_wide = false;
     experts.products_first = false;
     streams.prompt_pairs = false;
+    drafter.halves_from = null;
+    products.mlx_from = products.lane_rows + 1;
     experts.words.load();
     const made = &experts.words.made;
     if (made.groups > 0) log.info("hy41_tp: {d} groups of the experts have scale and bias in one word, {d} have not\n", .{ made.groups - made.apart, made.apart });
@@ -84,7 +89,7 @@ pub fn load(once: *bool, share: *bool, wide: *bool) void {
         .read_wide = if (once.* and wide.*) wide else null,
     };
     const no = " (not allowed)";
-    if (both) log.info("[trial] host_places=0 read_once=1{s} prompt_blocks=2 index_share=3{s} short_halves=4 read_wide=5{s} few_rows=6 route_scan=7 expert_codes=8 expert_words=10 engram_rows=11 absorb_four=9 dummy=15\n", .{ if (once.*) "" else no, if (share.*) "" else no, if (st.read_wide != null) "" else no });
+    if (both) log.info("[trial] host_places=0 read_once=1{s} prompt_blocks=2 index_share=3{s} short_halves=4 read_wide=5{s} few_rows=6 route_scan=7 expert_codes=8 expert_words=10 engram_rows=11 absorb_four=9 wide_products=13 draft_halves=14 dummy=15\n", .{ if (once.*) "" else no, if (share.*) "" else no, if (st.read_wide != null) "" else no });
 }
 
 fn apply() void {
@@ -103,6 +108,8 @@ fn apply() void {
     streams.prompt_pairs = route_sort.scan_wide;
     engram.many_rows = st.now & 1 << 11 != 0;
     experts.words.on = st.now & 1 << 10 != 0;
+    drafter.halves_from = if (st.now & 1 << 14 != 0) drafter.many else null;
+    products.mlx_from = if (st.now & 1 << 13 != 0) products.mlx_wide else products.lane_rows + 1;
 }
 
 /// A pass begins that is no round: `at` its first position, `rows` all it reads. Whether it was a control prompt.
@@ -142,6 +149,7 @@ pub fn round(fs: []const kit.abi.plugin.Forward) void {
     if (!st.says) return;
     st.began = clock.nowUsMonotonic(io.io());
     st.places = forms.count.host_places;
+    st.halved = forms.count.halved;
     st.open = true;
 }
 
@@ -168,9 +176,9 @@ pub fn ended(rank: u32, lanes: anytype, outs: []const kit.abi.plugin.ForwardOut)
             kept += out.round.accepted;
         }
     }
-    log.info("[hy-round] rank={d} seq={d} mask=0x{x} block={d} begin={d} us={d} slots={d} rows={d} tokens={d} asked={d} offered={d} kept={d} copy={d} ahead={d} reads={d} read_rows={d} places={d}\n", .{
-        rank,     st.seq,       st.now,                              (st.rounds -| 1) / st.a_block, st.began, end - st.began, lanes.len, rows, tokens, asked, offered, kept, copies, ahead,
-        st.reads, st.read_rows, forms.count.host_places - st.places,
+    log.info("[hy-round] rank={d} seq={d} mask=0x{x} block={d} begin={d} us={d} slots={d} rows={d} tokens={d} asked={d} offered={d} kept={d} copy={d} ahead={d} reads={d} read_rows={d} places={d} halved={d}\n", .{
+        rank,     st.seq,       st.now,                              (st.rounds -| 1) / st.a_block,  st.began, end - st.began, lanes.len, rows, tokens, asked, offered, kept, copies, ahead,
+        st.reads, st.read_rows, forms.count.host_places - st.places, forms.count.halved - st.halved,
     });
     st.reads = 0;
     st.read_rows = 0;
@@ -198,7 +206,7 @@ test "hy41_tp trial: a mask holds for its rounds of several requests, then the n
     const ids = [_]u32{ 1, magic[0], magic[1], 2, 0, 2, 1 << 15, 7, 1 };
     try t.expect(pass(&ids, 0, ids.len));
     try t.expect(!once and !experts.prompt_blocks and forms.own() == forms.every & ~forms.mask(&.{.host_places}));
-    for ([_]struct { usize, u32 }{ .{ 3, 0 }, .{ 5, 0 }, .{ 5, 9 }, .{ 7, 1 << 14 }, .{ 2, 7 } }) |c| {
+    for ([_]struct { usize, u32 }{ .{ 3, 0 }, .{ 5, 0 }, .{ 5, 9 }, .{ 7, 1 << 16 }, .{ 2, 7 } }) |c| {
         var bad = ids;
         bad[c[0]] = c[1];
         try t.expect(!pass(&bad, 0, bad.len));
@@ -354,5 +362,33 @@ test "hy41_tp trial: bit 9 accepts the absorb schedule on both ranks and rejects
         var bad = ids;
         bad[7] = 1 << 16;
         try t.expect(!pass(&bad, 0, bad.len));
+    }
+}
+
+test "hy41_tp trial: two bits alone set whose products are MLX's from 65 rows on and which rounds are drafted in halves" {
+    const t = std.testing;
+    const was = forms.own();
+    const blocks = experts.prompt_blocks;
+    const few = single.few_rows;
+    const from = halves.once_from;
+    const words = experts.words.on;
+    defer {
+        forms.set(was);
+        experts.prompt_blocks = blocks;
+        single.few_rows = few;
+        halves.once_from = from;
+        experts.words.on = words;
+        st = .{};
+        apply();
+        forms.set(was);
+    }
+    const lanes = products.Packed.inLanes;
+    for ([_]u16{ 0, 1 << 13, 1 << 14, 1 << 15 }) |mask| {
+        st = .{ .now = mask };
+        apply();
+        for ([_]usize{ 5, 129, 192 }) |rows| try t.expect(!lanes(rows));
+        for ([_]usize{ 6, 64 }) |rows| try t.expect(lanes(rows));
+        for ([_]usize{ 65, 100, 128 }) |rows| try t.expectEqual(mask != 1 << 13, lanes(rows));
+        try t.expectEqual(@as(?usize, if (mask == 1 << 14) drafter.many else null), drafter.halves_from);
     }
 }

@@ -1476,6 +1476,53 @@ fn placing(b: *Bench, host: bool) !void {
     }
 }
 
+/// What a job sets `drafter.halves_from` to behind `open`: at a model's first forward the plugin takes back all that a trial has set.
+var halve_from: ?usize = null;
+
+/// Rounds of few, of many and of an odd number: each request's drafts are those that the drafter makes for it alone.
+fn halving(b: *Bench) !void {
+    var r: Run = undefined;
+    try open(&r, b, everyone.len, 40);
+    defer r.end();
+    drafter.halves_from = halve_from;
+    try r.trust();
+    for ([_]usize{ 5, 12, 13, 17, 29, 32 }) |n| {
+        // The small groups are the last requests, so that no text ends.
+        const who = if (n < 17) everyone[everyone.len - n ..] else everyone[0..n];
+        const was = forms.count.halved;
+        try testing.expect(try r.play(.{ .who = who }));
+        try testing.expectEqual(halve_from != null and n >= drafter.many, forms.count.halved > was);
+        for (who) |u| {
+            const x = r.m.rounds.?.trails.get(r.slots[u]).?.begun.?;
+            const each: usize = @intCast(ops.shape(x.made.ids)[1]);
+            try ops.eval(x.made.ids);
+            try ops.eval(x.made.sure);
+            const ids = (mlx.mlx_array_data_int32(x.made.ids) orelse return error.NoData)[x.row * each ..][0..each];
+            const sure = (mlx.mlx_array_data_float32(x.made.sure) orelse return error.NoData)[x.row * each ..][0..each];
+            b.seen.update(std.mem.sliceAsBytes(ids));
+            b.seen.update(std.mem.sliceAsBytes(sure));
+            for (ids, r.texts[u].guesses[r.at[u]][0..each]) |id, want| try testing.expectEqual(want, @as(u32, @intCast(id)));
+        }
+    }
+}
+
+test "hy41_tp draft halves: from twelve requests on each rank reads half of the blocks, and all drafts are those of a block alone" {
+    defer drafter.halves_from = null;
+    defer halve_from = null;
+    for ([_]bool{ true, false }) |on| {
+        var p: Pair = .{ .job = &halving };
+        try p.open(.{ .drafts = true }, null);
+        defer p.close();
+        halve_from = if (on) drafter.many else null;
+        const was = forms.count.halved;
+        try p.both();
+        const n = forms.count.halved - was;
+        // Five rounds on each rank.
+        try testing.expect(if (on) n >= 10 and n % 2 == 0 else n == 0);
+        try testing.expectEqual(p.ranks[0].seen.final(), p.ranks[1].seen.final());
+    }
+}
+
 test "hy41_tp places: a group drafts the same from the host's places and from the GPU's" {
     const was = forms.own();
     defer forms.set(was);
@@ -3000,6 +3047,7 @@ const StepLaw = struct {
         const early = users <= gap.most_users;
         var r: Run = undefined;
         try open(&r, b, users, 1);
+        drafter.halves_from = halve_from;
         for (0..users) |u| r.leave(u);
         for (0..users) |u| try begin(&r, u);
         defer for (0..users) |u| {
@@ -3162,16 +3210,30 @@ test "hy41_tp drawn: every word a sampled group commits has the plain step's cha
     try pair.both();
 }
 
-test "hy41_tp drawn: every word of a larger group whose drafts were begun at the end of the round before has the plain step's chances, and the ranks agree" {
+/// With `from` each rank drafts for half of a group of so many and more, else for all.
+fn aheadLaw(from: ?usize) !void {
     defer forms.set(forms.every);
+    defer drafter.halves_from = null;
+    defer halve_from = null;
     const mask = forms.every | forms.drawn;
     var pair: Pair = .{ .job = &StepLaw.ahead };
     forms.set(mask);
     try pair.open(.{ .drafts = true }, null);
     defer pair.close();
     forms.set(mask);
+    halve_from = from;
+    const was = forms.count.halved;
     try pair.both();
+    try testing.expectEqual(from != null, forms.count.halved > was);
     try testing.expectEqual(pair.ranks[0].seen.final(), pair.ranks[1].seen.final());
+}
+
+test "hy41_tp drawn: every word of a larger group whose drafts were begun at the end of the round before has the plain step's chances, and the ranks agree" {
+    try aheadLaw(null);
+}
+
+test "hy41_tp drawn: so has every word where each rank drafts for half of the group" {
+    try aheadLaw(5);
 }
 
 test "hy41_tp drawn: every word of one, two and four requests through step_group, including begun drafts" {
