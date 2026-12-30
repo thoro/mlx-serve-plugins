@@ -622,8 +622,8 @@ A load starts without a price and keeps the widths of 0.6.16 until it has one: a
 The stages sample drafts for a single request or a group at positive temperature without a filter. In a group the request must share
 the first request's suppress mask. Copies, greedy and filtered requests and other masks keep their previous rule. The server still settles split verifies.
 With `DSV41TP_GAP` on and a full window, one request using top-p, top-k or min-p can start its next greedy drafts before
-the host reads the result. If the host has to draw the next word, both Macs discard those drafts. A sampled request can also
-start greedy drafts behind a copy. A missing proposal uses the greedy picks for this round and prepares sampled drafts for the next.
+the host reads the result. If the host has to draw the next word, both Macs discard those drafts. Nothing starts
+early behind a copy. A missing proposal uses the greedy picks for this round and prepares sampled drafts for the next.
 
 The greedy chain sets the widths. A second chain uses its own previous token and samples at the request's temperature.
 Each Mac keeps scores within ln(50) of its own best and removes stop ids. The two halves together define the proposal distribution `q`.
