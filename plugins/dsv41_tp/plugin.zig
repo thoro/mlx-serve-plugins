@@ -2110,7 +2110,7 @@ test "dsv41_tp read trial: unset leaves release settings, cache and control-look
     _ = trial.begin("1");
     dist = .{ .rank = 0, .world_size = 2, .all_sum = &noCollective, .all_gather = fakeGather(0) };
     try trial.begins(&ctrl, 0, checkTrial);
-    try testing.expect(last_rows.on() and round_forms.on(.pool_pages));
+    try testing.expect(last_rows.on() and trial.enabled(.table_back, false));
     // Reload with no variable. Even the literal control takes no extra collective.
     try testing.expectEqual(0, trial.begin(null));
     dist.all_gather = &noCollective;
@@ -2146,7 +2146,7 @@ test "dsv41_tp read trial: compare before switching, including a restored prompt
     try trial.begins(&read, 0, checkTrial);
     try testing.expect(trial.keeps(500) and !trial.keeps(501) and trial.salt() == 0);
     try testing.expect(last_rows.on() and trial.enabled(.short_span, false));
-    try testing.expect(round_forms.on(.pool_pages) and dspark.fusedStage(1, 5) and moe_fp4.nibRows(5) and moe_fp4.downOnceRows(3));
+    try testing.expect(trial.enabled(.table_back, false) and dspark.fusedStage(1, 5) and moe_fp4.nibRows(5) and moe_fp4.downOnceRows(3));
     try testing.expectEqual(0, trial.observed.took);
     trial.note(.last_rows);
     trial.note(.few_nib);
@@ -2158,7 +2158,7 @@ test "dsv41_tp read trial: compare before switching, including a restored prompt
     try testing.expectEqual(9, trial.mask());
     try testing.expectEqual(0, trial.observed.took);
     try testing.expect(!last_rows.on() and !trial.enabled(.short_span, true));
-    try testing.expect(dspark.fusedStage(1, 5) and !round_forms.on(.pool_pages) and !moe_fp4.nibRows(5) and !moe_fp4.downOnceRows(3));
+    try testing.expect(dspark.fusedStage(1, 5) and !trial.enabled(.table_back, true) and !moe_fp4.nibRows(5) and !moe_fp4.downOnceRows(3));
     {
         // The forms of wide rounds are off for up to four writers, the levers of narrow calls are not.
         const small = round_forms.enter(4);
@@ -2190,7 +2190,7 @@ test "dsv41_tp read trial: only grouped standalone rounds advance blocks, malfor
         try trial.begins(&.{ 100, 101 }, 12, checkTrial);
         try testing.expectEqual(i / 2, trial.block());
         try testing.expectEqual(which, trial.mask());
-        try testing.expectEqual(which == 17, round_forms.on(.pool_pages));
+        try testing.expectEqual(which == 17, trial.enabled(.table_back, false));
         try testing.expectEqual(which == 33, moe_fp4.nibRows(5));
     }
 }
@@ -3130,6 +3130,7 @@ test {
     _ = @import("src/deepseek_v41/engram.zig");
     _ = @import("src/deepseek_v41/engram_wide.zig");
     _ = @import("src/deepseek_v41/engram_parts.zig");
+    _ = @import("src/deepseek_v41/table_back.zig");
     _ = inside;
     _ = inside_test;
     _ = @import("src/deepseek_v41/prompt/seq_split.zig");

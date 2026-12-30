@@ -11,7 +11,8 @@ pub const Form = enum(u4) {
     short_span = 2,
     /// The drafter's experts of up to four writers through `moe_fp4.fused`, and one writer's `wo_a` from its codes in blocks (`wo_a.Few`).
     lone_round = 3,
-    pool_pages = 4,
+    /// Lost parts of the first Engram table read back into the page cache (table_back.zig).
+    table_back = 4,
     /// The routed scales of a call of 2 to 32 rows from their 4-bit copy.
     few_nib = 5,
     /// Each routed expert's down read once at 2 to 4 rows.
