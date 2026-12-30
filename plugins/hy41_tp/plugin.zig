@@ -14,6 +14,7 @@ const launch = @import("src/fast/launch.zig");
 const start = @import("src/start.zig");
 const forms = @import("src/forms.zig");
 const read_once = @import("src/read_once.zig");
+const trial = @import("src/trial.zig");
 const waits = @import("src/fast/waits.zig");
 const fast = @import("src/fast/fast.zig");
 const decode_rows = fast.experts.decode_rows;
@@ -288,6 +289,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
 fn agree(m: *Model) !void {
     m.asked = true;
     errdefer m.asked = false;
+    defer trial.load(&m.base.weights.read_once);
     if (!m.base.tp.active()) return;
     var g: kit.mlx_ops.Graph = .init(gpa, m.base.s);
     defer g.deinit();
@@ -330,6 +332,7 @@ fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv
     if (m.rounds) |*r| if (r.side.make == null and counts.len == 0) r.sent(f);
     var rows: usize = if (counts.len > 0) 0 else f.rows * @max(f.slots.len, 1);
     for (counts) |n| rows += n;
+    if (counts.len == 0) _ = trial.pass(if (f.mode != .batched_rows) f.tokens.slice() else &.{}, if (f.positions.len > 0) f.positions.slice()[0] else 1, rows);
     // Not for a prompt: a command buffer keeps the memory of all its launches until it is over.
     m.split.follow(counts.len > 0 or rows <= decode_rows);
     const v = run.tableForward(trunk.Trunk, &m.base, f, out);
@@ -362,6 +365,7 @@ test {
     _ = config;
     _ = trunk;
     _ = read_once;
+    _ = trial;
     _ = bill;
     _ = rounds;
     _ = @import("src/budget.zig");

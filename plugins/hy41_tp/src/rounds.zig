@@ -13,6 +13,7 @@ const forms = @import("forms.zig");
 const fast = @import("fast/fast.zig");
 const gap = @import("gap.zig");
 const start = @import("start.zig");
+const trial = @import("trial.zig");
 const weights = @import("weights.zig");
 
 const abi = kit.abi.plugin;
@@ -1040,6 +1041,7 @@ pub const Rounds = struct {
         defer g.deinit();
         var all: [max_users]Lane = undefined;
         const lanes = all[0..fs.len];
+        defer trial.ended(r.t.tp.rank, lanes, outs);
         const began = r.trace.begin(fs.len);
         var asked: Asked = .{};
         r.plan(fs, lanes, fs.len == 1 or !r.resting(fs), &asked);
@@ -1330,6 +1332,7 @@ pub fn Hooks(comptime of: fn (*anyopaque) ?*Rounds) type {
                 if (!r.t.tp.active()) return split;
                 const ok = r.served(fs[0..n]);
                 if (!ok.isOk()) return ok;
+                trial.round(fs[0..n]);
                 r.sample(fs[0..n], outs[0..n]) catch |e| return r.lost(fs[0..n], e);
                 return .ok;
             };
@@ -1342,6 +1345,7 @@ pub fn Hooks(comptime of: fn (*anyopaque) ?*Rounds) type {
             const r = of(m) orelse return none;
             const ok = r.served(fs);
             if (!ok.isOk()) return ok;
+            trial.round(fs);
             r.step(fs, outs) catch |e| return r.lost(fs, e);
             return .ok;
         }
