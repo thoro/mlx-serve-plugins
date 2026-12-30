@@ -289,10 +289,10 @@ fn agree(m: *Model) !void {
     defer g.deinit();
     var local = forms.own();
     if (!m.draw_ready) local &= ~forms.mask(&.{.draw_fused});
-    const all = try weights.exchanged(&g, m.base.tp, try g.fromSlice(i32, &.{local}, &.{1}));
+    const all = try weights.exchanged(&g, m.base.tp, try g.fromSlice(i32, &.{@as(i32, @bitCast(local))}, &.{1}));
     try kit.mlx_ops.eval(all);
     var common = forms.every | forms.drawn | forms.listens;
-    for ((mlx.mlx_array_data_int32(all) orelse return error.NoData)[0..mlx.mlx_array_size(all)]) |w| common &= @intCast(w);
+    for ((mlx.mlx_array_data_int32(all) orelse return error.NoData)[0..mlx.mlx_array_size(all)]) |w| common &= @bitCast(w);
     forms.agree(common);
     trial.load();
 }
