@@ -2098,6 +2098,8 @@ test "dsv41_tp picks together: a pair deals out one, two and three chats, and a 
     try dealsOut(&.{8}, .{20000}, false);
     try dealsOut(&.{ 2, 1 }, .{ 9000, 40000 }, false);
     try dealsOut(&.{ 8, 2, 5 }, .{ 40000, 3000, 20000 }, false);
+    // More rows of one chat than any round has: twelve runs, on both ranks.
+    try dealsOut(&.{ 70, 3 }, .{ 20000, 9000 }, false);
     // 32 chats of 12 rows, some without a key or with fewer than are picked, some long. Then each rank's part takes turns, too.
     var from: [32]usize = undefined;
     for (&from, 0..) |*p, u| p.* = if (u < 4) 200 * u else 1300 * u;
@@ -2112,8 +2114,8 @@ test "dsv41_tp picks together: a pair deals out only what spares each rank enoug
     defer d.end();
     const s = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
-    // A chat's eight rows are runs of six and two. One long chat leaves the second rank a quarter: 200,000 scores and the short chat's.
-    for ([_]struct { [2]usize, u32 }{ .{ .{ 100000, 3000 }, 0 }, .{ .{ 100000, 100000 }, 8 } }) |c| {
+    // A chat's eight rows are runs of six and two. One long chat gives a rank 780,000 scores and leaves the other 260,000 and the short chat's.
+    for ([_]struct { [2]usize, u32 }{ .{ .{ 130000, 3000 }, 0 }, .{ .{ 130000, 130000 }, 8 } }) |c| {
         var r: RigOf(&.{ 8, 8 }) = undefined;
         // Blocks made in the second layer: no run has some before, so both layers score every key.
         try r.open(s, .{ .source = 1 }, 1, c[0]);
