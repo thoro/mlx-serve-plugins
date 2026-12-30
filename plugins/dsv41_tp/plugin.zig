@@ -1816,6 +1816,7 @@ fn run(m: *Model, slot: u32, ids: []const u32, pos: usize, want: abi.Logits, who
                 const host = if (pics.keys.len == 0) companyFor(m, st, company, end - at) else null;
                 if (host) |c| {
                     try last.inCompany(c, at != 0, m.ahead.picked);
+                    if (ride_rounds.ran[0] != before) ride_rounds.noteChunk(end - at);
                 } else try last.extend(chunk);
                 joined = last.logits;
             } else try dsv41.extendPrompt(mdl, gpa, st, ids[at..end], prefix + 1 - end, chunk);

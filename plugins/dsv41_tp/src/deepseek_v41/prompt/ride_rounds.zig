@@ -24,6 +24,9 @@ pub const Company = if (@hasDecl(abi, "Company")) abi.Company else extern struct
 /// Changed by tests alone.
 pub var least_writers: usize = 8;
 pub var least_rows: usize = 256;
+/// The fewest rows with a trial's bit `ride_short`: the experts that a short prompt and the round both read are then read once. Fewer rows run a
+/// step's launches, where no round can join.
+const shortest = 17;
 
 /// What the ranks compare for a setting that is neither 0 nor 1.
 pub const unknown = narrow.unknown;
@@ -156,7 +159,13 @@ test "dsv41_tp ride half: extending B is a separate opt-in and never admits a ro
 
 /// Whether a prompt's last chunk of `rows` rows asks for a round of `writers` requests.
 pub fn asks(writers: usize, rows: usize) bool {
-    return writers >= least_writers and rows >= least_rows and on();
+    const least = if (trial.enabled(.ride_short, false)) @min(shortest, least_rows) else least_rows;
+    return writers >= least_writers and rows >= least and on();
+}
+
+/// A round rode in a prompt's chunk of `rows` rows.
+pub fn noteChunk(rows: usize) void {
+    if (rows < least_rows) trial.note(.ride_short);
 }
 
 /// A round of `rows` rows that a prompt's chunk took through `rode` of `layers` layers.
@@ -270,6 +279,34 @@ test "dsv41_tp ride rounds: on unless set to zero, for many writers and a prompt
     try t.expect(asks(28, 3000));
     try t.expectEqual(unknown, configure("2"));
     try t.expect(!asks(28, 3000));
+}
+
+test "dsv41_tp ride short: a chunk of 17 rows and more asks for a round only where a trial's mask says so" {
+    const t = std.testing;
+    const agree = struct {
+        fn same(_: trial.Words) anyerror!void {}
+    }.same;
+    defer _ = trial.begin(null);
+    defer set(true);
+    set(true);
+    _ = trial.begin("1");
+    try t.expect(!asks(28, least_rows - 1));
+    const on_mask = trial.bit(.index_shared) | trial.bit(.ride_short);
+    try trial.begins(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 2, on_mask, trial.bit(.index_shared) }, 0, agree);
+    for (0..4) |i| {
+        trial.round(28);
+        const short = i % 2 == 0;
+        for (0..2 * least_rows) |rows| try t.expectEqual(rows >= @as(usize, if (short) 17 else 256), asks(28, rows));
+        try t.expect(!asks(least_writers - 1, 200));
+        // Only a short chunk's round is this form's.
+        noteChunk(least_rows);
+        try t.expectEqual(0, trial.observed.took);
+        noteChunk(least_rows - 1);
+        try t.expectEqual(if (short) trial.bit(.ride_short) else 0, trial.observed.took);
+    }
+    set(false);
+    trial.round(28);
+    try t.expect(!asks(28, 200));
 }
 
 test "dsv41_tp ride rounds: a prompt's chunk runs once, inside the round or behind it, and never again after a failure" {
