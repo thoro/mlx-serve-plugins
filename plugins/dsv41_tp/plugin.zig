@@ -2434,6 +2434,10 @@ test "dsv41_tp drawn solo GPU: same replies as host settlement across two live r
     try law_test.replies(Driven, true);
 }
 
+test "dsv41_tp ride merge: 16 writers times 3 on the Engram trunk with all forms, then five ordinary writers" {
+    try pair_test.rideMerge(Driven, fixture.v41EngramDsparkFiles);
+}
+
 test "dsv41_tp ride rounds: a round inside a prompt's last chunk leaves every request where its own pass does" {
     try pair_test.rideRounds(Driven, fixture.v41EngramDsparkFiles, "fixtures/ride_rounds_engram.bin");
 }

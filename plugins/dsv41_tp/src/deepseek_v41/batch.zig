@@ -668,7 +668,7 @@ fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u
     var b: Step = .{ .slots = slots, .states = states, .at = at[0..N], .sp = &sp, .targets = targets };
     defer b.deinit();
     // A round inside a prompt's chunk hands its layers over in two parts, each with its own launches.
-    b.mix_wait = chunk == null and useMixWait(&m.batch, slots, N);
+    b.mix_wait = useMixWait(&m.batch, slots, N, chunk != null);
     if (begun) |g| {
         dsv41.hold(&sp.xs[0], g.x);
         dsv41.hold(&sp.pres[0], g.pre);
@@ -758,8 +758,8 @@ fn headRows(sc: *Scope, m: *const Model, b: *const Step) !A {
     return dsv41.headOf(sc, m, try dsv41.hcCollapse(sc, b.sp.xs[0], b.sp.pres[0]));
 }
 
-fn useMixWait(k: *const Kernels, slots: usize, n: usize) bool {
-    return slots > 1 and k.pair_mix and useWideHc(k, n) and round_forms.on(.mix_wait);
+fn useMixWait(k: *const Kernels, slots: usize, n: usize, riding: bool) bool {
+    return !riding and slots > 1 and k.pair_mix and useWideHc(k, n) and round_forms.on(.mix_wait);
 }
 
 fn canPrepare(m: *const Model, next: usize) bool {
@@ -1432,6 +1432,19 @@ test "dsv41_tp batch: one hc expand serves the FFN mixes of 17 rows to a round's
     }
 }
 
+test "dsv41_tp ride merge: only the ordinary round can carry the next mix, even if a chunk leaves layers behind" {
+    const saved = round_forms.current();
+    defer round_forms.use(saved);
+    round_forms.use(round_forms.all);
+    const k: Kernels = .{ .wide_hc = true, .pair_mix = true };
+    for ([_]usize{ 16, 5 }, [_]usize{ 48, 20 }) |writers, rows| {
+        const small = round_forms.enter(writers);
+        defer round_forms.leave(small);
+        try std.testing.expect(!useMixWait(&k, writers, rows, true));
+        try std.testing.expect(useMixWait(&k, writers, rows, false));
+    }
+}
+
 test "dsv41_tp mix_wait: only eligible groups, skip Engram and the end, bit off keeps the old order" {
     const t = std.testing;
     defer round_forms.use(round_forms.all);
@@ -1444,12 +1457,12 @@ test "dsv41_tp mix_wait: only eligible groups, skip Engram and the end, bit off 
     for (1..41) |next| try t.expectEqual(next != 1 and next != 14 and next < 40, canPrepare(&m, next));
     for ([_]bool{ false, true }) |on| {
         round_forms.set(if (on) &.{.mix_wait} else &.{});
-        try t.expect(!useMixWait(&.{ .wide_hc = true }, 28, 96));
+        try t.expect(!useMixWait(&.{ .wide_hc = true }, 28, 96, false));
         for ([_]bool{ false, true }) |wide| {
             const k: Kernels = .{ .wide_hc = wide, .pair_mix = true };
             for (1..max_rows + 2) |n| {
-                try t.expect(!useMixWait(&k, 1, n));
-                try t.expectEqual(on and wide and n > dsv41.region_rows and n <= max_rows, useMixWait(&k, 2, n));
+                try t.expect(!useMixWait(&k, 1, n, false));
+                try t.expectEqual(on and wide and n > dsv41.region_rows and n <= max_rows, useMixWait(&k, 2, n, false));
             }
         }
     }
