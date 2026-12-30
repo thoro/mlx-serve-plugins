@@ -7,6 +7,7 @@ const log = @import("mlx_serve").log;
 const kernelSource = @import("../../kernel_text.zig").source;
 const dsv41 = @import("../deepseek_v41.zig");
 const fp4 = @import("moe_fp4.zig");
+const trial = @import("../trial.zig");
 
 const A = mlx.mlx_array;
 
@@ -25,17 +26,153 @@ const UP_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_moe_nax_up.meta
 const DOWN_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_moe_nax_down.metal");
 const UP_INS = fp4.UP_INS ++ [_][*:0]const u8{"plan"};
 
+/// `HEADER` for routed scales of four bits (`packScales`): byte s / 2 of a weight row holds its scales s and s + 1, the even one low, and the
+/// kernel puts back the high nibble 7. Order and count of the loads stay, an expert reads 3 % fewer bytes. The shared expert keeps its bytes.
+const NIB_HEADER = dsv41.patched(dsv41.patched(HEADER,
+    \\const device uint8_t* sp = sc + (row + fy) * (K / 32) + fx;
+,
+    \\constexpr uint SBITS = SHARED ? 8u : 4u;
+    \\  constexpr uint SR = uint(K) / 256 * SBITS + uint(K) % 256 * SBITS / 256;  // scale bytes a weight row
+    \\  const device uint8_t* sp = sc + (row + fy) * SR + (SHARED ? fx : fx >> 1);
+),
+    \\es[g][r] = sp[JR[r] * (K / 32) + 4 * (k0 + g)];
+,
+    \\if constexpr (SHARED) es[g][r] = sp[JR[r] * SR + 4 * (k0 + g)];
+    \\        else es[g][r] = uchar(0x70 | ((sp[JR[r] * SR + 2 * (k0 + g)] >> (4 * (fx & 1))) & 15));
+);
+
 pub const Kernels = struct {
     up: mlx.mlx_fast_metal_kernel,
     down: mlx.mlx_fast_metal_kernel,
+    /// Both launches on `NIB_HEADER`; null in a load that made no packed scales.
+    nib_up: ?mlx.mlx_fast_metal_kernel = null,
+    nib_down: ?mlx.mlx_fast_metal_kernel = null,
 
     pub fn deinit(self: Kernels) void {
         inline for (.{ self.up, self.down }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        inline for (.{ self.nib_up, self.nib_down }) |k| if (k) |x| {
+            _ = mlx.mlx_fast_metal_kernel_free(x);
+        };
     }
 };
 
 pub fn build() !Kernels {
-    return buildOn("", HEADER);
+    var k = try buildOn("", HEADER);
+    errdefer k.deinit();
+    nib_setting = nibAsked();
+    if (nibWanted()) {
+        const n = try buildOn("_nib", NIB_HEADER);
+        k.nib_up = n.up;
+        k.nib_down = n.down;
+        log.info("[dsv41-moe-nax] DSV41TP_NIB={d}: the routed scales of {d} layers also in four bits, {d} MB more; {d} layers have a scale outside 112..127 and keep their bytes\n", .{ @intFromBool(nib_setting), nib_made[0], nib_made[2] >> 20, nib_made[1] });
+    }
+    nib_made = @splat(0);
+    return k;
+}
+
+/// `DSV41TP_NIB`, 0 unless set: 1 reads the routed experts' scales from a second copy of four bits a scale, 106 MB a layer and 4.2 GB a Mac
+/// beside the bytes the prompts go on reading. The words are the same, so the two Macs need not agree.
+var nib_setting = false;
+
+fn nibAsked() bool {
+    const v = std.c.getenv("DSV41TP_NIB") orelse return false;
+    return std.mem.eql(u8, std.mem.span(v), "1");
+}
+
+/// Whether this load makes the copy: for the variable, or for a trial that may switch to it.
+fn nibWanted() bool {
+    return nibAsked() or trial.listens();
+}
+
+pub fn setNib(to: bool) void {
+    nib_setting = to;
+}
+
+pub fn nibOn() bool {
+    return nib_setting;
+}
+
+/// `s` `[experts, rows, k / 32]` in e8m0 bytes as `[experts, rows, k / 64]`, two scales a byte, in uint16 words of one byte's worth. Null
+/// where `0x70 | nibble` does not give every byte back: a scale outside 112..127.
+fn nibbles(sc: *dsv41.Scope, s: A) !?A {
+    const w = try sc.view(s, .uint16);
+    const low = try sc.astype(try sc.u(15), .uint16);
+    const four = try sc.astype(try sc.u(4), .uint16);
+    var hi = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_right_shift(&hi, w, four, sc.s));
+    _ = try sc.keep(hi);
+    var x = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_bitwise_and(&x, w, low, sc.s));
+    _ = try sc.keep(x);
+    var y = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_bitwise_and(&y, hi, try sc.astype(try sc.u(0xF0), .uint16), sc.s));
+    // The two nibbles do not overlap, so the sum is their OR.
+    const two = try sc.add(x, try sc.keep(y));
+    // What the kernel reads back: the even scale in the low byte, the odd one in the high byte.
+    var odd = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_right_shift(&odd, two, four, sc.s));
+    _ = try sc.keep(odd);
+    var up = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_multiply(&up, odd, try sc.astype(try sc.u(256), .uint16), sc.s));
+    _ = try sc.keep(up);
+    const back = try sc.add(try sc.add(x, up), try sc.astype(try sc.u(0x7070), .uint16));
+    var eq = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_array_equal(&eq, back, w, false, sc.s));
+    _ = try sc.keep(eq);
+    try mlx.check(mlx.mlx_array_eval(eq));
+    var same = false;
+    try mlx.check(mlx.mlx_array_item_bool(&same, eq));
+    return if (same) two else null;
+}
+
+fn packable(s: A) bool {
+    if (s.ctx == null or mlx.mlx_array_dtype(s) != .uint8) return false;
+    const sh = mlx.getShape(s);
+    return sh.len == 3 and @rem(sh[2], 2) == 0;
+}
+
+/// Since the last `build`: layers with packed scales, layers a scale kept from it, and the copies' bytes.
+var nib_made: [3]usize = @splat(0);
+
+/// One-expert views of the packed scales of a layer's gate/up and down banks, as `fused` binds them; the model owns them and the copies they
+/// look into. Null: this load makes none, or the pack has a scale four bits cannot hold: that layer then keeps its bytes. A lever may not
+/// stop a load, so a failure here only leaves the layer as it is.
+pub fn packScales(m: *dsv41.Dsv41Model, up: A, down: A) ?[2]A {
+    if (!nibWanted() or !packable(up) or !packable(down)) return null;
+    return pack(m, up, down) catch |e| {
+        log.warn("[dsv41-moe-nax] DSV41TP_NIB: a layer's scales were not packed ({t}) and keep their bytes\n", .{e});
+        return null;
+    };
+}
+
+fn pack(m: *dsv41.Dsv41Model, up: A, down: A) !?[2]A {
+    var sc = dsv41.Scope.init(m.gpa, m.s);
+    defer sc.deinit();
+    const a = try nibbles(&sc, up);
+    const b = if (a != null) try nibbles(&sc, down) else null;
+    nib_made[if (b != null) 0 else 1] += 1;
+    const two = [2]A{ a orelse return null, b orelse return null };
+    var out: [2]A = undefined;
+    for (two, &out) |t, *o| {
+        var all = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_astype(&all, t, .uint8, m.s));
+        _ = try m.own(all);
+        try mlx.check(mlx.mlx_array_eval(all));
+        nib_made[2] += mlx.mlx_array_size(all);
+        const sh = mlx.getShape(all);
+        var one = mlx.mlx_array_new();
+        try mlx.check(mlx.mlx_slice(&one, all, &[_]c_int{ 0, 0, 0 }, 3, &[_]c_int{ 1, sh[1], sh[2] }, 3, &[_]c_int{ 1, 1, 1 }, 3, m.s));
+        o.* = try m.own(one);
+    }
+    return out;
+}
+
+/// The packed scales `fused` reads now: where the form is on and the load has its kernels and the layer's copy.
+fn nibOf(nax: Kernels, e: *const dsv41.Experts) ?[2]A {
+    if (nax.nib_up == null or nax.nib_down == null) return null;
+    const s = e.nib orelse return null;
+    trial.count(.nib, 1, nib_setting);
+    return if (nib_setting) s else null;
 }
 
 fn buildOn(comptime suffix: []const u8, comptime header: [:0]const u8) !Kernels {
@@ -86,13 +223,20 @@ var logged = false;
 /// `moe_fp4.fused` on the matrix units. Null where the layer is not in the served formats.
 pub fn fused(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: fp4.Kernels, nax: Kernels, ly: *const dsv41.Layer, h: A, idx: A, wts: A, unit: *const dsv41.Split) !?A {
     if (!mlx.streamIsGpu(sc.s)) return null;
-    const g = fp4.upArgs(m, ly, h, idx, wts, draft_rows) orelse return null;
-    const d = fp4.downArgs(ly, g.rows, g.n, g.topk, unit.pre, unit, draft_rows) orelse return null;
+    var g = fp4.upArgs(m, ly, h, idx, wts, draft_rows) orelse return null;
+    var d = fp4.downArgs(ly, g.rows, g.n, g.topk, unit.pre, unit, draft_rows) orelse return null;
     const bank = ly.experts.down.w;
     if (g.experts == 0 or g.experts > plan_experts or mlx.getShape(bank)[0] != ci(g.experts)) return null;
     if (g.k % 128 != 0 or g.n % 128 != 0 or d.n % 32 != 0) return null;
+    var on = nax;
+    if (nibOf(nax, &ly.experts)) |s| {
+        on.up = nax.nib_up.?;
+        on.down = nax.nib_down.?;
+        g.s = s[0];
+        d.s = s[1];
+    }
     const plan = try fp4.runTwinPlan(sc, kern, idx, g, span);
-    const parts = try runDown(sc, nax, g, d, try runUp(sc, kern, nax, g, h, idx, wts, plan), idx, plan);
+    const parts = try runDown(sc, on, g, d, try runUp(sc, kern, on, g, h, idx, wts, plan), idx, plan);
     const y = try fp4.runTwinSum(sc, kern, g.rows, g.topk, d.n, d.hc, parts, unit.pre, unit.post, unit.comb);
     if (!logged) {
         logged = true;
@@ -369,6 +513,104 @@ test "moe nax: inputs read as bf16 give the words of inputs taken out by mask, a
             const e = try compare(&sc, want, got, rows * (topk + 1), if (part == .up) n else k);
             try std.testing.expect(e.control > 0.5);
             try std.testing.expectEqual(1, e.equal);
+        }
+    }
+}
+
+test "moe nax: scales of four bits are the bytes' low nibbles, two a byte, and a byte outside 112 to 127 is refused" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var sc = dsv41.Scope.init(std.testing.allocator, s);
+    defer sc.deinit();
+    var bytes: [2 * 3 * 8]u8 = undefined;
+    for (&bytes, 0..) |*b, i| b.* = @intCast(112 + (7 * i + i / 5) % 16);
+    const two = try sc.astype((try nibbles(&sc, try sc.keep(mlx.mlx_array_new_data(&bytes, &[_]c_int{ 2, 3, 8 }, 3, .uint8)))).?, .uint8);
+    try dsv41.evalAll(&.{two});
+    try std.testing.expectEqualSlices(c_int, &.{ 2, 3, 4 }, mlx.getShape(two));
+    for ((mlx.mlx_array_data_uint8(two) orelse return error.NoData)[0 .. bytes.len / 2], 0..) |b, i| {
+        try std.testing.expectEqual(bytes[2 * i], 0x70 | (b & 15));
+        try std.testing.expectEqual(bytes[2 * i + 1], 0x70 | (b >> 4));
+    }
+    for ([_]u8{ 111, 128, 0, 255 }) |bad| for ([_]usize{ 0, 17, 47 }) |at| {
+        var wrong = bytes;
+        wrong[at] = bad;
+        try std.testing.expectEqual(null, try nibbles(&sc, try sc.keep(mlx.mlx_array_new_data(&wrong, &[_]c_int{ 2, 3, 8 }, 3, .uint8))));
+    };
+}
+
+test "moe nax: packed scales are read only with the form on, in a load that has their kernels and the layer's copy" {
+    defer {
+        trial.off();
+        setNib(false);
+    }
+    const none: A = .{ .ctx = null };
+    const some: mlx.mlx_fast_metal_kernel = .{ .ctx = @ptrFromInt(64) };
+    const today: Kernels = .{ .up = some, .down = some };
+    const both: Kernels = .{ .up = some, .down = some, .nib_up = some, .nib_down = some };
+    const plain: dsv41.Experts = .{ .gate = .{ .w = none }, .up = .{ .w = none }, .down = .{ .w = none } };
+    var copied = plain;
+    copied.nib = .{ none, none };
+    trial.set(&.{});
+    try std.testing.expect(!nibOn() and nibOf(both, &copied) == null);
+    trial.set(&.{.nib});
+    try std.testing.expect(nibOn() and nibOf(both, &copied) != null);
+    try std.testing.expect(nibOf(today, &copied) == null and nibOf(both, &plain) == null);
+    // Only launches that had the choice are counted.
+    try std.testing.expectEqual(trial.Ran{ .of = 1, .new = 1 }, trial.ran(.nib));
+    try std.testing.expect(!packable(none));
+}
+
+test "moe nax: scales of four bits give the words of the bytes at every width, and bytes read as nibbles do not" {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !@import("mlx_serve").mlx_device.naxAvailable()) return error.SkipZigTest;
+    const k = 256;
+    const n = 128;
+    const few = 16;
+    var kept = dsv41.Scope.init(std.testing.allocator, mlx.gpuStream());
+    defer kept.deinit();
+    var kern = try fp4.build(10);
+    defer kern.deinit();
+    const nax = try build();
+    defer nax.deinit();
+    const nib = try buildOn("_nib", NIB_HEADER);
+    defer nib.deinit();
+    const mask = try kept.u(0xBFBFBFBF);
+    var g: fp4.Up = .{ .rows = max_rows, .k = k, .n = n, .topk = topk, .experts = few, .w = try bits(&kept, &.{ few, 2 * n, k / 8 }, 1), .s = try scaleBytes(&kept, &.{ few, 2 * n, k / 32 }, 2), .sw = try kept.keep(try maskBits(&kept, &.{ 2 * n, k / 4 }, 3, mask)), .ss = try scaleBytes(&kept, &.{ 2 * n, k / 32 }, 4) };
+    const d: fp4.Down = .{ .k = n, .n = k, .hc = 1, .nc = fp4.downCols(n, k, 1).?, .w = try bits(&kept, &.{ few, k, n / 8 }, 6), .s = try scaleBytes(&kept, &.{ few, k, n / 32 }, 7), .sw = try kept.keep(try maskBits(&kept, &.{ k, n / 4 }, 8, mask)), .ss = try scaleBytes(&kept, &.{ k, n / 32 }, 9) };
+    var routes: [max_rows][topk]u32 = undefined;
+    for (&routes, 0..) |*r, i| for (r, 0..) |*id, j| {
+        id.* = @intCast((3 * i + j) % few);
+    };
+    var ws: [max_rows * topk]f32 = undefined;
+    for (&ws, 0..) |*v, i| v.* = 0.05 + 0.01 * @as(f32, @floatFromInt(i % 29));
+    var key = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(key);
+    try mlx.check(mlx.mlx_random_key(&key, 5));
+    var x = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_random_normal(&x, &[_]c_int{ max_rows, k }, 2, .bfloat16, 0, 0.5, key, kept.s));
+    const all = try kept.keep(x);
+    const idx = try kept.keep(mlx.mlx_array_new_data(&routes, &[_]c_int{ max_rows, topk }, 2, .uint32));
+    const wts = try kept.keep(mlx.mlx_array_new_data(&ws, &[_]c_int{ max_rows, topk }, 2, .float32));
+    var g4 = g;
+    g4.s = try kept.astype((try nibbles(&kept, g.s)).?, .uint8);
+    var d4 = d;
+    d4.s = try kept.astype((try nibbles(&kept, d.s)).?, .uint8);
+    for (33..max_rows + 1) |rows| {
+        var sc = dsv41.Scope.init(std.testing.allocator, mlx.gpuStream());
+        defer sc.deinit();
+        g.rows = rows;
+        g4.rows = rows;
+        const ids = try sc.slice(idx, 0, 0, rows);
+        const in: Inputs = .{ .x = try sc.slice(all, 0, 0, rows), .act = undefined, .idx = ids, .wts = try sc.slice(wts, 0, 0, rows) };
+        for ([_]Part{ .up, .whole }) |part| {
+            const want = try (try runNax(&sc, kern, nax, g, d, in, ids, part)).joined(&sc);
+            const got = try (try runNax(&sc, kern, nib, g4, d4, in, ids, part)).joined(&sc);
+            const e = try compare(&sc, want, got, rows * (topk + 1), if (part == .up) n else k);
+            try std.testing.expect(e.control > 0.5);
+            try std.testing.expectEqual(1, e.equal);
+            if (rows % 64 != 33) continue;
+            // The planted fault: the new kernels on the bytes take scales from other places.
+            const off = try compare(&sc, want, try (try runNax(&sc, kern, nib, g, d, in, ids, part)).joined(&sc), rows * (topk + 1), if (part == .up) n else k);
+            try std.testing.expect(off.equal < 1);
         }
     }
 }

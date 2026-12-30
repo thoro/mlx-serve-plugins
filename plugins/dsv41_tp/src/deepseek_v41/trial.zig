@@ -12,6 +12,7 @@ const log = kit.log;
 const mlx = kit.mlx;
 const group_index = @import("group_index.zig");
 const row_steps = @import("row_steps.zig");
+const moe_nax = @import("decode/moe_nax.zig");
 
 /// One line a lever of the team's list, with the number of its bit, and one in `apply`.
 pub const Form = enum(u4) {
@@ -32,6 +33,8 @@ pub const Form = enum(u4) {
     mix_wait = 3,
     /// Submit the group's draft windows before reading the trunk's picks.
     step0 = 9,
+    /// `DSV41TP_NIB`: the routed experts' scales in four bits.
+    nib = 1,
     /// Nothing changes, so what a client shows for it is the noise.
     dummy = 15,
 };
@@ -39,6 +42,7 @@ pub const Form = enum(u4) {
 /// The forms' own settings follow the mask.
 fn apply() void {
     group_index.setShared(on(.index_shared));
+    moe_nax.setNib(on(.nib));
 }
 
 const forms = std.enums.values(Form);
@@ -247,6 +251,13 @@ test "dsv41_tp trial: each form turns its own setting on and off again" {
     for (0..4) |i| {
         round(28);
         try t.expectEqual(i % 2 == 0, group_index.sharedOn());
+    }
+    defer moe_nax.setNib(false);
+    try t.expect(prompt(&.{ 1, magic[0], magic[1], 1, 0, 2, bit(.nib), 0 }));
+    for (0..4) |i| {
+        round(28);
+        try t.expectEqual(i % 2 == 0, moe_nax.nibOn());
+        try t.expect(!group_index.sharedOn());
     }
 }
 

@@ -425,7 +425,8 @@ pub const Bank = struct {
 /// in their place (they address experts from the buffer pointer): MLX bills
 /// a command buffer for each bound array's size, and a whole bank forced a
 /// commit at every kernel.
-pub const Experts = struct { gate: Bank, up: Bank, down: Bank, gu: ?Bank = null, views: ?[2]Bank = null };
+/// `nib`: `dkern.moe_nax.packScales` of `gu` and `down`, where the load made them.
+pub const Experts = struct { gate: Bank, up: Bank, down: Bank, gu: ?Bank = null, views: ?[2]Bank = null, nib: ?[2]A = null };
 pub const Layer = struct {
     attn_norm: A,
     ffn_norm: A,
@@ -1084,7 +1085,7 @@ fn fuseExperts(m: *Dsv41Model, w: *Weights, e: Experts) !Experts {
     const u: Lin = .{ .w = e.up.w, .s = e.up.s, .b = e.up.b, .qp = e.up.qp };
     const f = (try fuseRows(m, w, g, u, 1)) orelse return e;
     const gu = bankOf(f);
-    return .{ .gate = .{ .w = none }, .up = .{ .w = none }, .down = e.down, .gu = gu, .views = .{ try oneExpert(m, gu), try oneExpert(m, e.down) } };
+    return .{ .gate = .{ .w = none }, .up = .{ .w = none }, .down = e.down, .gu = gu, .views = .{ try oneExpert(m, gu), try oneExpert(m, e.down) }, .nib = dkern.moe_nax.packScales(m, gu.s, e.down.s) };
 }
 
 fn oneExpert(m: *Dsv41Model, b: Bank) !Bank {
