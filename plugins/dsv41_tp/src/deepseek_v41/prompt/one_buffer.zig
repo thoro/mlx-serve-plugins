@@ -3,8 +3,8 @@
 //! depth order and the roundings are the same, so the words are. Up to 2,048 rows the packed weights of the next 128 inputs are read before the matrix
 //! calls of these; from 3,072 on that brought less than the plain schedule. There a kernel bench took 1 to 3.6 % off a layer's experts with 96 rows a
 //! tile in place of 128, with even and with skewed picks; below 3,072 rows with skewed picks alone. Until a load has shown it, only a trial's bit asks.
-//! From 256 to 1,279 rows, 4 to 19 an expert, another bit asks for tiles of 32 rows by 128 outputs that stage their rows once (`team`): in the bench 6 to
-//! 15 % less for a layer's experts at 256 to 1,024 rows. With 64 rows a tile the same lost 5 % at 2,048 rows with skewed picks.
+//! From 256 to 1,536 rows, 4 to 24 an expert, another bit asks for tiles of 32 rows by 128 outputs that stage their rows once (`team`): in the bench 6 to
+//! 17 % less for a layer's experts to 1,280 rows, 2 to 13 at 1,536, and 2 % more at 2,048. There 64 rows a tile lost too, with skewed picks.
 //! `DSV41TP_PROMPT_SEG`, 1 unless set, 0 for the double-buffered schedule; both Macs must have the same.
 
 const std = @import("std");
@@ -24,15 +24,16 @@ const table = [_]struct { first: c_int, last: c_int, tile: Tile }{
 
 const team = struct {
     const first = 256;
-    const last = table[0].first - 1;
+    const last = 1536;
     const tile = Tile{ .bm = 32, .look = false, .team = true };
 };
 
 /// Null where the double-buffered schedule stays.
 pub fn of(rows: c_int) ?Tile {
+    if (rows >= team.first and rows <= team.last and trial.enabled(.team_rows, false)) return team.tile;
     for (table) |l| if (rows >= l.first and rows <= l.last)
         return if (l.tile.bm == 128 and trial.enabled(.tiles_96, false)) .{ .bm = 96, .look = l.tile.look } else l.tile;
-    return if (rows >= team.first and rows <= team.last and trial.enabled(.team_rows, false)) team.tile else null;
+    return null;
 }
 
 /// What the ranks compare for a setting that is neither 0 nor 1.
@@ -83,7 +84,7 @@ pub fn nextPrompt() !void {
     try trial.begins(&.{ 11, 12 }, 0, agree);
 }
 
-test "dsv41_tp one buffer: 96 rows a tile only from 3,072 rows on, shared rows only from 256 to 1,279, and only for the prompts whose mask asks" {
+test "dsv41_tp one buffer: 96 rows a tile only from 3,072 rows on, shared rows only from 256 to 1,536, and only for the prompts whose mask asks" {
     const t = std.testing;
     defer endTurns();
     endTurns();
@@ -92,7 +93,7 @@ test "dsv41_tp one buffer: 96 rows a tile only from 3,072 rows on, shared rows o
     try takeTurns();
     for (0..6) |i| {
         try nextPrompt();
-        for ([_]c_int{ 1280, 2048, 2049, 3071, 3072, 6143 }) |rows| {
+        for ([_]c_int{ 1537, 2048, 2049, 3071, 3072, 6143 }) |rows| {
             const wide = rows >= 3072;
             const tile = of(rows).?;
             try t.expectEqual(Tile{ .bm = if (!wide) 64 else if (i % 3 == 0) 96 else 128, .look = rows <= 2048 }, tile);
@@ -100,8 +101,9 @@ test "dsv41_tp one buffer: 96 rows a tile only from 3,072 rows on, shared rows o
             note(6 * rows, tile);
             try t.expectEqual(if (wide and i % 3 == 0) trial.bit(.tiles_96) else 0, trial.observed.took);
         }
-        for ([_]c_int{ 256, 1279 }) |rows| {
-            try t.expectEqual(if (i % 3 == 2) team.tile else null, of(rows));
+        for ([_]c_int{ 256, 1279, 1280, 1536 }) |rows| {
+            const other: ?Tile = if (rows < 1280) null else .{ .bm = 64, .look = true };
+            try t.expectEqual(if (i % 3 == 2) team.tile else other, of(rows));
             trial.observed.took = 0;
             if (of(rows)) |tile| note(6 * rows, tile);
             try t.expectEqual(if (i % 3 == 2) trial.bit(.team_rows) else 0, trial.observed.took);
