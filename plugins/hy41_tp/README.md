@@ -7,6 +7,7 @@ two Macs (`--dist tensor`). Text only. The release's own drafter, DFly2.1, is on
 
 | This plugin | Server |
 |---|---|
+| `hy41_tp` 0.3.18, in [`pair-20261230c`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261230c) | [`mac-20261230c`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261230c), commit `4112908f5` |
 | `hy41_tp` 0.3.17, in [`pair-20261230b`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261230b) | [`mac-20261230b`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261230b), commit `81c96acad` |
 | `hy41_tp` 0.3.16, in [`pair-20261230a`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261230a) | [`mac-20261230a`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261230a), commit `133d472c1` |
 | `hy41_tp` 0.3.15, in [`pair-20261229c`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261229c) | [`mac-20261229d`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261229d), commit `966e768d2` |
@@ -137,7 +138,7 @@ Seconds to the first token, one user, 0.3.0 → 0.3.3:
 
 Prompts of 256K and 512K tokens were last measured for [`pair-20261227`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261227).
 
-## What is new since 0.3.17
+## Changes from 0.3.17 to 0.3.18
 
 Groups of five or more requests use the following changes by default. Prompts and groups of one to four keep the launches of 0.3.17.
 The [switches for larger groups](#rounds-of-five-or-more-requests) work independently.

@@ -42,7 +42,7 @@ rank's Engram tables are missing or cut for the other rank.
 
 ## Install
 
-The library of [`pair-20261230b`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261230b) belongs to the server [`mac-20261230b`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261230b). Use it only there. To build it
+The library of [`pair-20261230c`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261230c) belongs to the server [`mac-20261230c`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261230c). Use it only there. To build it
 yourself take the kit of the server commit in `MLX_SERVE_REF`. Under the same interface version other servers can number the
 plugin's abilities in another order: they load the library without an error and misread it.
 
@@ -199,7 +199,7 @@ The vote acts only in rounds of 33 rows and more. One user never has that many, 
 
 Prompts of 256K and 512K tokens were last measured for [`pair-20261227`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261227).
 
-## Changes after 0.6.20
+## Changes from 0.6.20 to 0.6.21
 
 Nine changes shorten rounds of five or more writers. Prompts and rounds of one to four writers keep the launches of 0.6.20.
 Each row below compares one change with its previous operation at the same width. A change in rounding can change the reply.
