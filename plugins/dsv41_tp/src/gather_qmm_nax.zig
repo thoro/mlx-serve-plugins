@@ -17,8 +17,10 @@ fn headerFor(comptime tail: [:0]const u8) [*:0]const u8 {
     return NAX_HEADER ++ tail;
 }
 
-/// `look`: seg reads the packed weights of the next depth step before the matrix calls of this one.
-pub const Plan = struct { sched: enum { seg, db }, bm: c_int, bk: c_int, gx: c_int, pad: c_int, look: bool = false };
+/// `look`: seg reads the packed weights of the next depth step before the matrix calls of this one. `team`: `team_cols` outputs a tile, whose rows are
+/// staged once in threadgroup memory; seg and db load them for every 32 outputs.
+pub const Plan = struct { sched: enum { seg, db, team }, bm: c_int, bk: c_int, gx: c_int, pad: c_int, look: bool = false };
+const team_cols = 128;
 pub const memfed_plan = Plan{ .sched = .seg, .bm = 128, .bk = 128, .gx = 32, .pad = 0 };
 /// The paired epilogue's arithmetic on the two rounded products: `chain` rounds at each of MLX's bf16 SwiGLU ops and
 /// at the weight; `f32` runs the clamp, SwiGLU and weight in f32 and rounds once.
@@ -65,6 +67,7 @@ pub fn promptPlan(rows: c_int, experts: c_int, k: c_int, n: c_int, paired: bool,
     if (if (paired) k != 5120 or n != 1152 else k != 1152 or n != 5120) return base;
     // All six experts of a token are in one call.
     const tile = one_buffer.of(@divExact(rows, 6)) orelse return base;
+    if (tile.team) return .{ .sched = .team, .bm = tile.bm, .bk = 64, .gx = base.gx, .pad = 0 };
     return .{ .sched = .seg, .bm = tile.bm, .bk = 128, .gx = base.gx, .pad = 0, .look = tile.look };
 }
 
@@ -98,14 +101,14 @@ test "dsv41_tp one buffer: each of its plans gives MLX's own words on this chip,
     one_buffer.set(true);
     try one_buffer.takeTurns();
     const s = mlx.gpuStream();
-    for (0..2) |turn| for ([_]c_int{ 1280, 2048, 2049, 2600, 3072, 6143 }) |tokens| for ([_]bool{ false, true }) |paired| {
+    for (0..3) |turn| for ([_]c_int{ 1280, 2048, 2049, 2600, 3072, 6143 }) |tokens| for ([_]bool{ false, true }) |paired| {
         if (tokens == 1280 and !paired) try one_buffer.nextPrompt();
         if (turn == 1 and tokens < 3072) continue;
         const k: c_int = if (paired) 5120 else 1152;
         const p = promptPlan(6 * tokens, 384, k, if (paired) 1152 else 5120, paired, true);
-        try std.testing.expectEqual(.seg, p.sched);
-        try std.testing.expectEqual(tokens <= 2048, p.look);
-        if (tokens >= 3072) try std.testing.expectEqual(@as(c_int, if (turn == 0) 96 else 128), p.bm);
+        try std.testing.expectEqual(@as(@TypeOf(p.sched), if (turn == 2) .team else .seg), p.sched);
+        try std.testing.expectEqual(tokens <= 2048 and turn != 2, p.look);
+        if (tokens >= 3072) try std.testing.expectEqual(@as(c_int, if (turn == 1) 128 else 96), p.bm);
         var key: CanaryKey = .{ .plan = p, .bits = 4, .group = 32, .align_n = true, .align_k = @rem(k, p.bk) == 0, .mx = true };
         errdefer std.debug.print("one buffer: {d} rows, paired {}, {any}\n", .{ tokens, paired, p });
         try std.testing.expect(try canary(key, s));
@@ -275,12 +278,14 @@ fn mmConfig(key: MmKey) !mlx.mlx_fast_metal_kernel_config {
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     errdefer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
     const shape = [_]c_int{ key.rows, 1, key.n };
-    const cols = @divTrunc((if (key.paired) key.n * 2 else key.n) + 63, 64);
+    const tile_cols: c_int = if (key.plan.sched == .team) team_cols else 64;
+    const cols = @divTrunc((if (key.paired) key.n * 2 else key.n) + tile_cols - 1, tile_cols);
+    const side = @divExact(tile_cols, 32);
     const grid_x = if (key.plan.gx > 0) key.plan.gx else cols;
     const grid_y = if (key.plan.gx > 0) @divTrunc(key.max_tiles + key.plan.gx - 1, key.plan.gx) * cols else key.max_tiles;
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &shape, 3, .bfloat16));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, grid_x * 32, grid_y * 2, @divTrunc(key.plan.bm, 32)));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, 2, @divTrunc(key.plan.bm, 32)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, grid_x * 32, grid_y * side, @divTrunc(key.plan.bm, 32)));
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, 32, side, @divTrunc(key.plan.bm, 32)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", .bfloat16));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "GS", @intCast(key.group)));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "BITS", @intCast(key.bits)));
@@ -288,6 +293,7 @@ fn mmConfig(key: MmKey) !mlx.mlx_fast_metal_kernel_config {
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "SCHED", switch (key.plan.sched) {
         .seg => 0,
         .db => 1,
+        .team => 2,
     }));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "ALIGN_N", @rem((if (key.paired) key.n * 2 else key.n), 64) == 0));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "ALIGN_K", @rem(key.k, key.plan.bk) == 0));
@@ -739,7 +745,7 @@ pub fn sortedGateUpFused(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_ar
     pk.act = act;
     if (!armed(key, s) or !armedMapped(key, false, s) or !armedMapped(pk, true, s)) return null;
     const out = try launchMapped(x, row_map, w, sc, bi, idx, .{ .w = w, .sc = sc, .bi = bi, .sigtab = sigtab, .row_wt = row_wt, .limit = limit, .up_off = n, .act = act }, pre_tiles, bits, group, mx, p, s);
-    if (!std.meta.eql(p, plan(pairs, ws[0], xs[2], n, true))) one_buffer.note(pairs, p.bm);
+    if (!std.meta.eql(p, plan(pairs, ws[0], xs[2], n, true))) one_buffer.note(pairs, p.bm, p.sched == .team);
     if (!paired_engaged_logged) {
         paired_engaged_logged = true;
         log.info("[gather-nax] paired SwiGLU engaged (fused bank, {s} activation): M={d} E={d} N={d} K={d}\n", .{ @tagName(act), mlx.getShape(idx)[0], ws[0], n, xs[2] });

@@ -2156,7 +2156,7 @@ fn keepWeight(m: *Dsv41Model, l: *Lin) !u64 {
 /// The drafter's `q_kv` and `wq_b` for `rowsRoped`, which a stage runs beside its own products without them.
 fn keepStages(m: *Dsv41Model) !void {
     const d = if (m.dspark) |*d| d else return;
-    if (m.act != .bfloat16 or !dkern.int8_head.available() or !(trial.listens() or round_forms.on(.draft_layers))) return;
+    if (m.act != .bfloat16 or !dkern.int8_head.available() or !round_forms.on(.draft_layers)) return;
     var bytes: u64 = 0;
     for (d.stages) |*ly| {
         const f = if (ly.q_kv) |*l| l else continue;

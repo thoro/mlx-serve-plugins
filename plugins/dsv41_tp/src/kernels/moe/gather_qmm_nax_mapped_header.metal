@@ -394,4 +394,51 @@ METAL_FUNC void gather_mapped_db(
     }
   }
 }
+
+// gather_team with the rows through a map. EPI > 0: the fused gate/up pair, 64 gate rows and the 64 up rows beside them a tile.
+template <typename T, typename Q, int BM, int EPI, bool F32ACT>
+METAL_FUNC void gather_mapped_team(
+    const device T* x,
+    const device uint32_t* rmap,
+    const device uint8_t* w,
+    const device uint8_t* up_w,
+    thread Q& q,
+    thread Q& up_q,
+    const uint4 desc,
+    const int y_col,
+    device T* y,
+    const int N,
+    const int K,
+    threadgroup T* Ws,
+    const uint sgid,
+    const uint lane,
+    const device T* sigtab,
+    const int up_off,
+    const device float* row_wt) {
+  using G = TeamGeo<BM>;
+  constexpr bool kPair = EPI > 0;
+  const int ld = kPair ? N / 2 : N;
+  const int col = kPair ? y_col / 2 : y_col;
+  const size_t K_w = K * Q::kBits / 8;
+  const size_t w_row = size_t(desc.y) * (ld + (kPair ? up_off : 0)) + col;
+  q.advance(w_row * (K / Q::kGroup));
+  up_q.advance((w_row + up_off) * (K / Q::kGroup));
+  const uint at = sgid * 32 + lane;
+  TileLoader<Q, G, kPair> loader(w + w_row * K_w, up_w + (w_row + up_off) * K_w, K, q, up_q, at < uint(G::kLT) ? at : 0);
+  const int m0 = kSM * int(sgid / (kTeamN / kSN));
+  const int held = min(int(kSM), int(desc.z) - m0);
+  NAXTile<float, kTM, kTN> Dtile;
+  Dtile.clear();
+  const device uint32_t* from = rmap + desc.x;
+  team_steps<T, Q, G, kPair>(
+      Dtile, x, [&](const int r) { return from[r]; }, loader, int(desc.z), held, K, Ws, sgid, lane);
+  if (held <= 0) return;
+  const int row = int(desc.x) + m0;
+  const int side = int(sgid % (kTeamN / kSN));
+  if constexpr (kPair) {
+    store_act<T, EPI, F32ACT>(Dtile, y + size_t(row) * ld + col + kSN / 2 * side, ld, held, sigtab, row_wt + row);
+  } else {
+    store_held(Dtile, y + size_t(row) * ld + col + kSN * side, ld, held);
+  }
+}
 } // namespace omlx_gqmm
