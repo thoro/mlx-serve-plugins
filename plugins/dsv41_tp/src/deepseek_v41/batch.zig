@@ -814,8 +814,10 @@ fn qRows(sc: *Scope, m: *const Model, b: *const Step, li: usize, x: A, sa: *Spli
     try dsv41.runRegion(sc, m, li, .attn_in, &.{ x, b.sp.pres[0] }, &a);
     sa.* = .{ .pre = a[0], .post = a[1], .comb = a[2] };
     // Layer 0 starts before its positions are made.
-    if (li > 0 and b.at.len >= dkern.wide_proj.least_query and trial.take(.rope_in)) {
-        if (try dsv41.roundRowsRoped(sc, m, li, a[3], try positions(sc, b.at, null))) |p| return .{ .h = a[3], .q = p.q, .kv = p.kv, .qr = p.qr, .roped = true };
+    if (li > 0 and b.at.len >= dkern.wide_proj.least_query) {
+        const roped = if (trial.on(.rope_in)) try dsv41.roundRowsRoped(sc, m, li, a[3], try positions(sc, b.at, null)) else null;
+        trial.count(.rope_in, 1, roped != null);
+        if (roped) |p| return .{ .h = a[3], .q = p.q, .kv = p.kv, .qr = p.qr, .roped = true };
     }
     var q: [3]A = undefined;
     try dsv41.runRegion(sc, m, li, .q_rows, &.{a[3]}, &q);
@@ -846,11 +848,14 @@ pub fn projectBlock(sc: *Scope, m: *Model, li: usize, at: []const usize, q: Quer
         if (ly.ratio == 1) {
             comp = try indexRows(sc, m, &cw.wkv, q.h);
         } else {
-            if (m.batch.wide_proj) |k| if (dim(q.h, 0) >= dkern.wide_proj.least_query and trial.take(.compress_once)) {
-                comp = try k.compressor(sc, cw.wkv.w, q.h);
+            if (m.batch.wide_proj) |k| if (dim(q.h, 0) >= dkern.wide_proj.least_query) {
+                if (trial.on(.compress_once)) comp = try k.compressor(sc, cw.wkv.w, q.h);
+                trial.count(.compress_once, 1, comp != null);
             };
-            const h = try sc.astype(q.h, .float32);
-            if (comp == null) comp = if (dsv41.denseF32xServes(&cw.wkv, h)) try dsv41.denseF32xRows(sc, m, &cw.wkv, h) else try eachRow(sc, &cw.wkv, h);
+            if (comp == null) {
+                const h = try sc.astype(q.h, .float32);
+                comp = if (dsv41.denseF32xServes(&cw.wkv, h)) try dsv41.denseF32xRows(sc, m, &cw.wkv, h) else try eachRow(sc, &cw.wkv, h);
+            }
         }
     }
     var iw: ?A = null;
