@@ -3200,23 +3200,29 @@ test "hy41_tp drawn: every word a sampled group commits has the plain step's cha
     try pair.both();
 }
 
-test "hy41_tp drawn: every word of a larger group whose drafts were begun at the end of the round before has the plain step's chances, and the ranks agree" {
+/// With `from` each rank drafts for half of a group of so many and more, else for all.
+fn aheadLaw(from: ?usize) !void {
     defer forms.set(forms.every);
     defer drafter.halves_from = null;
     const mask = forms.every | forms.drawn;
-    // Each rank drafts for all, then each for half of them.
-    for ([_]?usize{ null, 5 }) |from| {
-        var pair: Pair = .{ .job = &StepLaw.ahead };
-        forms.set(mask);
-        try pair.open(.{ .drafts = true }, null);
-        defer pair.close();
-        forms.set(mask);
-        drafter.halves_from = from;
-        const was = forms.count.halved;
-        try pair.both();
-        try testing.expectEqual(from != null, forms.count.halved > was);
-        try testing.expectEqual(pair.ranks[0].seen.final(), pair.ranks[1].seen.final());
-    }
+    var pair: Pair = .{ .job = &StepLaw.ahead };
+    forms.set(mask);
+    try pair.open(.{ .drafts = true }, null);
+    defer pair.close();
+    forms.set(mask);
+    drafter.halves_from = from;
+    const was = forms.count.halved;
+    try pair.both();
+    try testing.expectEqual(from != null, forms.count.halved > was);
+    try testing.expectEqual(pair.ranks[0].seen.final(), pair.ranks[1].seen.final());
+}
+
+test "hy41_tp drawn: every word of a larger group whose drafts were begun at the end of the round before has the plain step's chances, and the ranks agree" {
+    try aheadLaw(null);
+}
+
+test "hy41_tp drawn: so has every word where each rank drafts for half of the group" {
+    try aheadLaw(5);
 }
 
 test "hy41_tp drawn: every word of one, two and four requests through step_group, including begun drafts" {

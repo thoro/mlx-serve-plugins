@@ -106,6 +106,43 @@ test "hy41_tp gpu products: a few rows are as near to the true ones as by the ki
     try t.expect(others * 500 < all);
 }
 
+test "hy41_tp gpu products: from 65 rows on they are MLX's where a trial asks for it, as near to the true ones as the kit's" {
+    try tk.needNax();
+    defer l.mlx_from = l.lane_rows + 1;
+    var h = tk.Host.init(13);
+    defer h.deinit();
+    const most = 128;
+    for ([_][2]usize{ .{ 1536, 3072 }, .{ 3072, 2304 }, .{ 192, 8192 } }) |s| {
+        const n, const k = s;
+        var g = l.Graph.init(t.allocator, tk.stream());
+        defer g.deinit();
+        const m = try h.matrix(n, k, 8, 0.05);
+        const p = try m.arrays(&g, &.{@intCast(n)});
+        const x = try h.normal(most * k, 1);
+        const want = try h.alloc(f64, most * n);
+        const row = try h.alloc(f64, k);
+        for (0..most) |r| {
+            for (row, x[r * k ..][0..k]) |*o, v| o.* = v;
+            for (want[r * n ..][0..n], 0..) |*o, i| o.* = m.dot(i, row);
+        }
+        for ([_]usize{ 64, 65, 97, 128 }) |rows| {
+            const in = try tk.bf16Array(&g, x[0 .. rows * k], &.{ @intCast(rows), @intCast(k) });
+            const kits = try tk.words(&g, try g.adopt((try lane.qmm(in, p.w, p.scales, p.biases, 8, l.Packed.group, g.s)).?));
+            const plain = try tk.words(&g, try g.qmm(in, p.w, p.scales, p.biases, l.Packed.group, 8));
+            var differ: usize = 0;
+            for (kits, plain) |a, b| differ += @intFromBool(a != b);
+            try t.expect(differ > 0);
+            for ([_]bool{ false, true }) |on| {
+                l.mlx_from = if (on) l.mlx_wide else l.lane_rows + 1;
+                try t.expectEqualSlices(u16, if (on and rows >= l.mlx_wide) plain else kits, try tk.words(&g, try p.times(&g, in, 8)));
+            }
+            const far = [_]f64{ tk.distance(plain, want[0 .. rows * n]), tk.distance(kits, want[0 .. rows * n]) };
+            errdefer std.debug.print("{d} x {d}, {d} rows: MLX's {e}, the kit's {e} from the true ones\n", .{ n, k, rows, far[0], far[1] });
+            try t.expect(far[0] < 3 * far[1]);
+        }
+    }
+}
+
 test "hy41_tp launches: a few dozen large threadgroups are filled up to the cores, others stay as they are" {
     const Case = struct { rows: c_int, each: c_int, cores: c_int = 80, grid: c_int };
     for ([_]Case{

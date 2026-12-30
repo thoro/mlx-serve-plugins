@@ -12,6 +12,7 @@ const single = @import("fast/expert_blocks.zig");
 const experts = @import("fast/fast.zig").experts;
 const halves = &@import("trunk.zig").halves;
 const drafter = @import("drafter.zig");
+const products = @import("fast/launch.zig");
 const log = kit.log;
 const clock = kit.util.io_util;
 const io = std.Io.Threaded.global_single_threaded;
@@ -22,8 +23,8 @@ pub const magic = [2]u32{ 90817, 7321 };
 const head = 6;
 pub const most_masks = 512;
 /// `short_halves`: prompt passes of 896 rows and more run in halves, not only those of 960. Only with `read_once`.
-pub const Lever = enum(u4) { host_places = 0, read_once = 1, prompt_blocks = 2, index_share = 3, short_halves = 4, read_wide = 5, few_rows = 6, expert_words = 10, draft_halves = 14 };
-const every: u32 = 0b1111111 | 1 << 10 | 1 << 14 | 1 << 15;
+pub const Lever = enum(u4) { host_places = 0, read_once = 1, prompt_blocks = 2, index_share = 3, short_halves = 4, read_wide = 5, few_rows = 6, expert_words = 10, wide_products = 13, draft_halves = 14 };
+const every: u32 = 0b1111111 | 1 << 10 | 1 << 13 | 1 << 14 | 1 << 15;
 const halved_from = 896;
 
 const State = struct {
@@ -62,6 +63,7 @@ fn says() bool {
 pub fn load(once: *bool, share: *bool, wide: *bool) void {
     single.few_rows = null;
     drafter.halves_from = null;
+    products.mlx_from = products.lane_rows + 1;
     experts.words.load();
     const made = &experts.words.made;
     if (made.groups > 0) log.info("hy41_tp: {d} groups of the experts have scale and bias in one word, {d} have not\n", .{ made.groups - made.apart, made.apart });
@@ -75,7 +77,7 @@ pub fn load(once: *bool, share: *bool, wide: *bool) void {
         .read_wide = if (once.* and wide.*) wide else null,
     };
     const no = " (not allowed)";
-    if (both) log.info("[trial] host_places=0 read_once=1{s} prompt_blocks=2 index_share=3{s} short_halves=4 read_wide=5{s} few_rows=6 expert_words=10 draft_halves=14 dummy=15\n", .{ if (once.*) "" else no, if (share.*) "" else no, if (st.read_wide != null) "" else no });
+    if (both) log.info("[trial] host_places=0 read_once=1{s} prompt_blocks=2 index_share=3{s} short_halves=4 read_wide=5{s} few_rows=6 expert_words=10 wide_products=13 draft_halves=14 dummy=15\n", .{ if (once.*) "" else no, if (share.*) "" else no, if (st.read_wide != null) "" else no });
 }
 
 fn apply() void {
@@ -89,6 +91,7 @@ fn apply() void {
     single.few_rows = st.now & 64 != 0;
     experts.words.on = st.now & 1 << 10 != 0;
     drafter.halves_from = if (st.now & 1 << 14 != 0) drafter.many else null;
+    products.mlx_from = if (st.now & 1 << 13 != 0) products.mlx_wide else products.lane_rows + 1;
 }
 
 /// A pass begins that is no round: `at` its first position, `rows` all it reads. Whether it was a control prompt.
@@ -252,5 +255,33 @@ test "hy41_tp trial: bit 6 alone switches the few-row banks and leaves the promp
         round(&many);
         try t.expectEqual(i % 2 == 1, single.few_rows.?);
         try t.expect(experts.prompt_blocks);
+    }
+}
+
+test "hy41_tp trial: two bits alone set whose products are MLX's from 65 rows on and which rounds are drafted in halves" {
+    const t = std.testing;
+    const was = forms.own();
+    const blocks = experts.prompt_blocks;
+    const few = single.few_rows;
+    const from = halves.once_from;
+    const words = experts.words.on;
+    defer {
+        forms.set(was);
+        experts.prompt_blocks = blocks;
+        single.few_rows = few;
+        halves.once_from = from;
+        experts.words.on = words;
+        st = .{};
+        apply();
+        forms.set(was);
+    }
+    const lanes = products.Packed.inLanes;
+    for ([_]u16{ 0, 1 << 13, 1 << 14, 1 << 15 }) |mask| {
+        st = .{ .now = mask };
+        apply();
+        for ([_]usize{ 5, 129, 192 }) |rows| try t.expect(!lanes(rows));
+        for ([_]usize{ 6, 64 }) |rows| try t.expect(lanes(rows));
+        for ([_]usize{ 65, 100, 128 }) |rows| try t.expectEqual(mask != 1 << 13, lanes(rows));
+        try t.expectEqual(@as(?usize, if (mask == 1 << 14) drafter.many else null), drafter.halves_from);
     }
 }
