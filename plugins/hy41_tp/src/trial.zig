@@ -13,6 +13,7 @@ const experts = @import("fast/fast.zig").experts;
 const engram = @import("fast/fast.zig").engram;
 const ride = @import("ride.zig");
 const read_once = @import("read_once.zig");
+const pieces = @import("pieces.zig");
 const small = @import("fast/fast.zig").small_wide;
 const keys = @import("fast/fast.zig").keys;
 const streams = @import("fast/fast.zig").hc;
@@ -37,8 +38,9 @@ pub const most_masks = 512;
 /// `ride_rounds`: a writers' round reads its experts in a prompt pass's launches, where the host offers one (`ride.zig`).
 /// `stream_place`: a prompt's streams are written over the old ones (`streams.in_place`), with or without `route_scan`'s text.
 /// `behind_send`: the second half's shared product and its part of the sum go out behind the first half's sum (`read_once.behind_send`).
+/// `pieces`: a prompt pass too narrow for halves sends its sums in pieces of its rows, `half_pieces`: so does the first of two halves (`pieces.zig`).
 /// `key_rows`: attention's queries multiply BF16 rows of `kv_b` in place of its codes (`fast/keys.zig`).
-pub const Lever = enum(u4) { key_rows = 0, expert_team = 4, ride_rounds = 5, behind_send = 6, route_scan = 7, expert_stream = 8, absorb_four = 9, stream_place = 10, engram_rows = 11, small_wide = 12, wide_products = 13, draft_halves = 14 };
+pub const Lever = enum(u4) { key_rows = 0, pieces = 1, half_pieces = 2, expert_team = 4, ride_rounds = 5, behind_send = 6, route_scan = 7, expert_stream = 8, absorb_four = 9, stream_place = 10, engram_rows = 11, small_wide = 12, wide_products = 13, draft_halves = 14 };
 const every: u32 = blk: {
     var bits: u32 = 1 << 15; // Dummy.
     for (std.enums.values(Lever)) |lever| bits |= @as(u32, 1) << @backingInt(lever);
@@ -70,8 +72,8 @@ const State = struct {
     idle: u32 = 0,
     /// `small.ran` when the round began.
     small: usize = 0,
-    /// Launches of a prompt when the last control prompt came: streams in place, experts with rows staged once, experts in one buffer, sums sent before the other half's product, queries by BF16 rows (rounds' too).
-    prompts: [5]usize = @splat(0),
+    /// Launches of a prompt when the last control prompt came: streams in place, experts with rows staged once, experts in one buffer, sums sent before the other half's product, queries by BF16 rows (rounds' too), passes and first halves in pieces.
+    prompts: [7]usize = @splat(0),
     /// A round came inside a pass that hosts it: the mask it would have set waits for the pass's end.
     held: bool = false,
 };
@@ -103,6 +105,8 @@ pub fn load(both: bool) void {
     small.ran = 0;
     if (small.held > 0) log.info("hy41_tp: {d} small matrices are held in BF16 blocks too\n", .{small.held});
     small.held = 0;
+    pieces.least = null;
+    pieces.half_least = null;
     keys.on = false;
     keys.ran = 0;
     if (keys.held > 0) log.info("hy41_tp: the key rows of {d} layers are held in BF16 too\n", .{keys.held});
@@ -117,11 +121,13 @@ pub fn load(both: bool) void {
     made.* = .{};
     st = .{ .listens = both, .says = says() };
     const no = " (not allowed)";
-    if (both) log.info("[trial] key_rows=0 expert_team=4 ride_rounds=5{s} behind_send=6 route_scan=7 expert_stream=8 stream_place=10 engram_rows=11 absorb_four=9 small_wide=12 wide_products=13 draft_halves=14 dummy=15\n", .{if (ride.available) "" else no});
+    if (both) log.info("[trial] key_rows=0 pieces=1 half_pieces=2 expert_team=4 ride_rounds=5{s} behind_send=6 route_scan=7 expert_stream=8 stream_place=10 engram_rows=11 absorb_four=9 small_wide=12 wide_products=13 draft_halves=14 dummy=15\n", .{if (ride.available) "" else no});
 }
 
 fn apply() void {
     keys.on = st.now & 1 << 0 != 0;
+    pieces.least = if (st.now & 1 << 1 != 0) pieces.trial_least else null;
+    pieces.half_least = if (st.now & 1 << 2 != 0) pieces.trial_least else null;
     ride.on = st.now & 32 != 0;
     attn.absorb_four = st.now & (1 << @backingInt(Lever.absorb_four)) != 0;
     single.streams = st.now & 1 << 8 != 0;
@@ -154,8 +160,10 @@ pub fn pass(ids: []const u32, at: u32, rows: usize) bool {
         return false;
     }
     st.controls += 1;
-    const ran = [5]usize{ streams.placed, single.team_calls, single.streamed_calls, read_once.sent_first, keys.ran };
-    log.info("[trial] before control {d}: placed={d} teams={d} streamed={d} sent_first={d} keyed={d}\n", .{ st.controls, ran[0] -% st.prompts[0], ran[1] -% st.prompts[1], ran[2] -% st.prompts[2], ran[3] -% st.prompts[3], ran[4] -% st.prompts[4] });
+    const ran = [7]usize{ streams.placed, single.team_calls, single.streamed_calls, read_once.sent_first, keys.ran, pieces.passes, pieces.halves };
+    var since: [7]usize = undefined;
+    for (&since, ran, st.prompts) |*o, x, was| o.* = x -% was;
+    log.info("[trial] before control {d}: placed={d} teams={d} streamed={d} sent_first={d} keyed={d} pieces={d} half_pieces={d}\n", .{ st.controls, since[0], since[1], since[2], since[3], since[4], since[5], since[6] });
     st.prompts = ran;
     for (st.masks[0..n], ids[head..][0..n]) |*to, v| to.* = @intCast(v);
     st.len = n;
@@ -278,19 +286,17 @@ test "hy41_tp trial: a mask holds for its rounds of several requests, then the n
         st = .{};
         apply();
     }
-    try t.expectEqual(@as(u32, 0xfff1), every);
+    try t.expectEqual(@as(u32, 0xfff7), every);
     const F = kit.abi.plugin.Forward;
     const many: [2]F = @splat(std.mem.zeroes(F));
     st = .{ .listens = true };
     const ids = [_]u32{ 1, magic[0], magic[1], 2, 0, 2, 1 << 15, 1 << 10, 1 };
     try t.expect(pass(&ids, 0, ids.len));
     try t.expect(!streams.in_place);
-    for ([_]u4{ 1, 2, 3 }) |bit| {
-        var retired = ids;
-        retired[7] |= @as(u32, 1) << bit;
-        try t.expect(!pass(&retired, 0, retired.len));
-        try t.expectEqual(@as(u16, 1 << 15), st.now);
-    }
+    var retired = ids;
+    retired[7] |= 1 << 3;
+    try t.expect(!pass(&retired, 0, retired.len));
+    try t.expectEqual(@as(u16, 1 << 15), st.now);
     for ([_]struct { usize, u32 }{ .{ 3, 0 }, .{ 5, 0 }, .{ 5, 9 }, .{ 7, 1 << 16 }, .{ 2, 7 } }) |c| {
         var bad = ids;
         bad[c[0]] = c[1];
@@ -355,7 +361,7 @@ test "hy41_tp trial: bit 11 alone switches the Engram launch of several rows" {
     }
 }
 
-test "hy41_tp trial: bits 0, 4, 6, 7, 8 and 10 each switch their own part of a prompt" {
+test "hy41_tp trial: bits 0, 1, 2, 4, 6, 7, 8 and 10 each switch their own part of a prompt" {
     const t = std.testing;
     defer {
         route_sort.scan_wide = false;
@@ -366,22 +372,26 @@ test "hy41_tp trial: bits 0, 4, 6, 7, 8 and 10 each switch their own part of a p
         single.teams = false;
         read_once.behind_send = false;
         keys.on = false;
+        pieces.least = null;
+        pieces.half_least = null;
         st = .{};
     }
-    const ids = [_]u32{ 1, magic[0], magic[1], 1, 0, 7, 0, 1 << 7, 1 << 8, 1 << 10, 1 << 4, 1 << 6, 1, 1 };
+    const ids = [_]u32{ 1, magic[0], magic[1], 1, 0, 9, 0, 1 << 7, 1 << 8, 1 << 10, 1 << 4, 1 << 6, 1 << 0, 1 << 1, 1 << 2, 1 };
     const many: [2]kit.abi.plugin.Forward = @splat(std.mem.zeroes(kit.abi.plugin.Forward));
     st = .{ .listens = true };
     try t.expect(pass(&ids, 0, ids.len));
-    for (0..14) |i| {
+    for (0..18) |i| {
         round(&many);
-        try t.expectEqual(i % 7 == 1, route_sort.scan_wide);
-        try t.expectEqual(i % 7 == 1, experts.products_first);
-        try t.expectEqual(i % 7 == 1, streams.prompt_pairs);
-        try t.expectEqual(i % 7 == 2, single.streams);
-        try t.expectEqual(i % 7 == 3, streams.in_place);
-        try t.expectEqual(i % 7 == 4, single.teams);
-        try t.expectEqual(i % 7 == 5, read_once.behind_send);
-        try t.expectEqual(i % 7 == 6, keys.on);
+        try t.expectEqual(i % 9 == 1, route_sort.scan_wide);
+        try t.expectEqual(i % 9 == 1, experts.products_first);
+        try t.expectEqual(i % 9 == 1, streams.prompt_pairs);
+        try t.expectEqual(i % 9 == 2, single.streams);
+        try t.expectEqual(i % 9 == 3, streams.in_place);
+        try t.expectEqual(i % 9 == 4, single.teams);
+        try t.expectEqual(i % 9 == 5, read_once.behind_send);
+        try t.expectEqual(i % 9 == 6, keys.on);
+        try t.expectEqual(i % 9 == 7, pieces.least != null);
+        try t.expectEqual(i % 9 == 8, pieces.half_least != null);
     }
 }
 
