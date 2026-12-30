@@ -175,11 +175,17 @@ builds with a switch for each part, not in this version. µs a round or step sav
 - **A request with a temperature** takes one user's plain steps with one wait too, and the next step's first layers behind it (`HY41TP_SAMPLED=0`). Such a step
   took 8.61 ms, worked out from whole replies of a trial build. The replies for a seed stay the same.
 
-Set `HY41TP_DRAWN=1` on both Macs to draw DFly drafts for groups of at least two with unfiltered sampling and a shared mask.
+Set `HY41TP_DRAWN=1` on both Macs to draw DFly drafts for one or more requests with unfiltered sampling and a shared mask.
 It defaults off. Greedy confidence still sets the widths. Each half proposes from corrected scores within ln(50) of its own best,
 excluding stops. The plugin checks against the masked target at the request temperature, replaces a refusal from the positive
-difference and draws the bonus from the target. Copies keep their point mass. Filtered groups use the server's split check.
-The sampled path uses the current round's seeds and bypasses both early starts below. Seeded text can change when switching it on.
+difference and draws the bonus from the target. Copies keep their point mass. Filtered requests use the server's split check.
+
+With one to four sampled requests all drafting, layer 0 can read the drawn words while the host prices their widths.
+The next block can start behind the target's picks. It uses the preceding round's seed and the absolute position
+selected by the GPU's kept count, even when that start is disabled and the host supplies the count instead.
+Changing the batch, first token, temperature or stops discards the block and its proposal coins. The new call
+draws fresh proposals. Acceptance, replacements and bonus words always use the settling round's seed.
+Switching from best-word drafts to drawn drafts can change seeded text.
 
 Which requests take what by default:
 

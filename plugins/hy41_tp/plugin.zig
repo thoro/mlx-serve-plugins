@@ -347,5 +347,6 @@ test {
     _ = @import("src/pair_test.zig");
     _ = @import("src/drafter_test.zig");
     _ = @import("src/rounds_test.zig");
+    _ = @import("src/drawn.zig");
     _ = @import("src/fast/fast.zig");
 }

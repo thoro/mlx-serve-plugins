@@ -2179,7 +2179,7 @@ const Stacked = struct {
             // Each form left out by itself: the words stay, and what ran is found to lack it.
             for (std.enums.values(forms.Form)) |f| {
                 errdefer std.debug.print("without {s}\n", .{@tagName(f)});
-                forms.set(forms.every & ~(@as(forms.Mask, 1) << @intFromEnum(f)));
+                forms.set(forms.every & ~(@as(forms.Mask, 1) << @backingInt(f)));
                 if (forms.rounding & ~forms.own() == 0) try testing.expectEqualDeep(if (f == .start) want else begun, try run(&b, mask, x, gpu, &truth, false));
                 if (did(f, x, gpu, .{ .forms = .{}, .gap = .{}, .left = 0 }, .{ .forms = .{ .layers = 2 }, .gap = .{}, .left = 0 }) != null)
                     try testing.expectError(error.DidNotRun, run(&b, mask, x, gpu, &truth, true));
@@ -2252,8 +2252,8 @@ fn drawnPair(b: *Bench) !void {
         if (turn == 0) {
             forms.set(forms.every);
             try testing.expect(hooks.step_group.?(m, &fs, &outs, n).code == .unsupported);
-            forms.set(forms.every | forms.drawn);
             try testing.expect(hooks.step_group.?(m, &fs, &outs, 1).code == .unsupported);
+            forms.set(forms.every | forms.drawn);
             fs[2].top_p = 0.9;
             try testing.expect(hooks.step_group.?(m, &fs, &outs, n).code == .unsupported);
             fs[2].top_p = 1;
@@ -2301,7 +2301,6 @@ test "hy41_tp drawn: step_group shared mask, stops, cap, copy, reorder, release 
 }
 
 const Law = struct {
-    const n = 1024;
     const vocab = 32;
     const cols = vocab / 2;
     const temp = 0.8;
@@ -2350,7 +2349,8 @@ const Law = struct {
     // Batch independent rounds through the real proposal and target exchanges.
     // The second row is reached only if the first word was kept. Half the
     // blocks stop there with a bonus, the others offer a conditional draft.
-    fn law(b: *Bench, masked: bool) !void {
+    fn law(b: *Bench, masked: bool, comptime solo: bool) !void {
+        const n = if (solo) 1 else 1024;
         const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
         const tp = m.base.tp;
         const lo = tp.rank * cols;
@@ -2362,9 +2362,12 @@ const Law = struct {
         var first: Row = @splat(0);
         var second: [vocab]Row = @splat(@splat(0));
         var bonus: [vocab]Row = @splat(@splat(0));
-        for (0..196) |batch| {
+        for (0..200704 / n) |batch| {
             var g = b.g.scope();
             defer g.deinit();
+            const kept: u32 = @intCast(batch % 8);
+            const base: u32 = @intCast(31 + batch * 9);
+            const position = if (solo) base + 1 + kept else 31;
             var fs: [n]abi.Forward = undefined;
             var requests: [n]*const abi.Forward = undefined;
             var lanes: [n]Lane = undefined;
@@ -2374,17 +2377,27 @@ const Law = struct {
                     .mode = .verify,
                     .tokens = .{},
                     .rows = 1,
-                    .positions = .of(&.{31}),
+                    .positions = .of(&.{position}),
                     .draft_temperature = temp,
                     .draft_seed = batch * n + i,
                     .stop_ids = .of(&.{ 2, 24 }),
                     .suppress_mask = .{ .ctx = blocked.ctx },
                 };
                 requests[i] = f;
-                l.* = .{ .n = if (i % 4 < 2) 1 else 2 };
+                l.* = .{ .n = if ((batch * n + i) % 4 < 2) 1 else 2 };
                 asked[i] = l;
             }
             var chain = try drawing.Chain.init(&g, &requests, tp.rank, cols);
+            if (solo) {
+                // Actually run with one row per exchange and a different
+                // seed at settlement. The previous prefix selects its coins.
+                const origin = fs[0];
+                fs[0].positions = .of(&.{base});
+                fs[0].draft_seed = 1_000_000 + batch;
+                const count = try g.fromSlice(i32, &.{@intCast(kept)}, &.{1});
+                try chain.ahead(&g, &[_]struct { n: A, most: u32 }{.{ .n = count, .most = @as(u32, 7) }});
+                fs[0] = origin;
+            }
             const greedy = try g.zeros(&.{ n, 3 }, .float32);
             for (0..2) |k| {
                 var scores: [n * cols]f32 = undefined;
@@ -2393,7 +2406,7 @@ const Law = struct {
                     break :blk mlx.mlx_array_data_int32(chain.previous) orelse return error.NoData;
                 };
                 for (0..n) |i| for (0..cols) |j| {
-                    scores[i * cols + j] = proposal(lo + j, if (prev) |x| @intCast(x[i]) else i % 2);
+                    scores[i * cols + j] = proposal(lo + j, if (prev) |x| @intCast(x[i]) else (batch * n + i) % 2);
                 };
                 try chain.propose(&g, tp, try g.fromSlice(f32, &scores, &.{ n, cols }));
                 _ = try chain.exchange(&g, tp, greedy);
@@ -2442,13 +2455,17 @@ const Law = struct {
         }
         const pooled = sum / @sqrt(used);
         extra /= @sqrt(used);
-        if (tp.rank == 0) std.debug.print("drawn mask={} first={d:.3} conditional={d:.3} worst={d:.3} bonus={d:.3}\n", .{ masked, z, pooled, worst, extra });
+        if (tp.rank == 0) std.debug.print("drawn solo={} mask={} first={d:.3} conditional={d:.3} worst={d:.3} bonus={d:.3}\n", .{ solo, masked, z, pooled, worst, extra });
         try testing.expect(@abs(z) < 5 and @abs(pooled) < 5 and worst < 6 and @abs(extra) < 5);
     }
 
     fn run(b: *Bench) !void {
-        try law(b, false);
-        try law(b, true);
+        try law(b, false, false);
+        try law(b, true, false);
+    }
+
+    fn one(b: *Bench) !void {
+        try law(b, true, true);
     }
 };
 
@@ -2458,4 +2475,153 @@ test "hy41_tp drawn: law over 200704 rounds each with and without suppression" {
     defer pair.close();
     try pair.both();
     try testing.expectEqual(pair.ranks[0].seen.final(), pair.ranks[1].seen.final());
+}
+
+test "hy41_tp drawn: solo law over 200704 rounds on two ranks" {
+    var pair: Pair = .{ .job = &Law.one };
+    try pair.open(.{}, null);
+    defer pair.close();
+    try pair.both();
+    try testing.expectEqual(pair.ranks[0].seen.final(), pair.ranks[1].seen.final());
+}
+
+const DrawnReplay = struct {
+    const gaps = with_start | with_behind;
+    var active: forms.Mask = 0;
+
+    fn run(b: *Bench) !void {
+        var r: Run = undefined;
+        try open(&r, b, 4, 1);
+        defer r.end();
+        try r.trust();
+        forms.set((forms.every & ~gaps) | forms.drawn | active);
+        const engine = &r.m.rounds.?;
+        engine.d.sure_bias = try b.g.scalar(50, .float32);
+        var tokens: [4]u32 = undefined;
+        // Give every lane enough history for the indexed drafter to start.
+        for (&tokens, 0..) |*x, u| {
+            x.* = r.texts[u].ids[r.at[u]];
+            if (r.at[u] >= 40) continue;
+            const pad: [40]u32 = @splat(17);
+            x.* = try r.say(u, pad[0 .. 40 - r.at[u]]);
+            r.at[u] = 40;
+        }
+        // Reorder at the same width, grow, shrink, and resume solo. Within
+        // each group the cap changes, including in the middle of a prefix.
+        var stops: [words]u32 = undefined;
+        for (&stops, 0..) |*id, i| id.* = @intCast(i);
+        const groups = [_][]const usize{ &.{2}, &.{ 0, 2 }, &.{ 2, 0 }, &.{ 0, 1, 2 }, &.{ 3, 2, 1, 0 }, &.{2} };
+        for (groups, 0..) |who, group| {
+            const initial = engine.counts.all;
+            for (0..9) |turn| {
+                var fs: [4]abi.Forward = undefined;
+                var outs: [4]abi.ForwardOut = @splat(.{});
+                var handles: [4]abi.Handle = undefined;
+                var pos: [4]u32 = undefined;
+                const n: u32 = @intCast(who.len);
+                const before = engine.counts.all;
+                for (who, 0..) |u, i| {
+                    pos[i] = @intCast(r.at[u]);
+                    handles[i] = r.caches[u].slot.handle();
+                    fs[i] = .{
+                        .mode = .verify,
+                        .settles_round = true,
+                        .rows = 1,
+                        .cache_ops = Host.real,
+                        .slots = .of(r.slots[u..][0..1]),
+                        .caches = .of(handles[i..][0..1]),
+                        .tokens = .of(tokens[u..][0..1]),
+                        .positions = .of(pos[i..][0..1]),
+                        .draft_seed = 1000 + group * 64 + turn * 4 + u,
+                        .draft_temperature = if (u == 1) 0.75 else 1,
+                        .accept_cap = if (turn == 7) 0 else if (turn == 2) 1 else 7,
+                        .stop_ids = if (turn == 8) .of(&stops) else if (turn == 4) .of(&.{13}) else .{},
+                        .suppress_mask = .{ .ctx = r.mask.ctx },
+                    };
+                }
+                if (turn == 0 and group == 0) {
+                    const f = &fs[0];
+                    f.top_k = 3;
+                    try testing.expect(hooks.step_group.?(r.m, &fs, &outs, 1).code == .unsupported);
+                    f.top_k = 0;
+                    f.min_p = 0.2;
+                    try testing.expect(hooks.step_group.?(r.m, &fs, &outs, 1).code == .unsupported);
+                    f.min_p = 0;
+                    f.draft_temperature = 0;
+                    try testing.expect(hooks.step_group.?(r.m, &fs, &outs, 1).code == .unsupported);
+                    f.draft_temperature = 1;
+                }
+                // A begun block at the right position, but behind the
+                // wrong token. Burn it, even if the old word was valid.
+                if (turn == 3) tokens[who[0]] = (tokens[who[0]] + 1) % words;
+                if (turn == 6) fs[0].draft_ids = .of(&.{ 11, 12 });
+                try testing.expect(hooks.step_group.?(r.m, &fs, &outs, n).isOk());
+                const after = engine.counts.all;
+                const started = (turn < 6 or turn == 8) and forms.on(.start);
+                try testing.expectEqual(before.taken + @as(u64, @intFromBool(started)), after.taken);
+                if (turn == 3 or turn == 4 or turn == 5) try testing.expectEqual(before.read, after.read);
+                for (who, fs[0..n], outs[0..n]) |u, *f, *out| {
+                    const a = &out.round;
+                    try testing.expect(a.n == 1 + a.accepted and a.n <= a.rows and a.rows <= f.accept_cap + 1);
+                    try testing.expectEqual(tokens[u], a.tokens[0]);
+                    try testing.expectEqual(r.at[u] + a.n, a.position);
+                    if (turn == 2) try testing.expectEqual(2, a.rows);
+                    if (turn == 8) {
+                        // Empty q is cut before verify. The target's own stop
+                        // survives as the next token, with nothing behind it.
+                        try testing.expectEqual(1, a.rows);
+                        try testing.expectEqual(0, r.ahead(u));
+                        try testing.expect(engine.trails.get(r.slots[u]).?.proposal == null);
+                    }
+                    for (a.tokens[1..a.n]) |word| try testing.expect(word != banned);
+                    try testing.expect(a.next_token != banned);
+                    b.seen.update(std.mem.sliceAsBytes(a.tokens[0..a.n]));
+                    b.seen.update(std.mem.asBytes(&a.next_token));
+                    b.seen.update(std.mem.asBytes(&a.rows));
+                    tokens[u] = a.next_token;
+                    r.at[u] = @intCast(a.position);
+                    try r.caches[u].kv.truncate(r.at[u], b.g.s);
+                }
+            }
+            const x = engine.counts.all;
+            if (forms.on(.behind)) {
+                try testing.expect(x.drafted > initial.drafted and x.read > initial.read and x.thrown > initial.thrown);
+            } else try testing.expectEqual(0, x.drafted);
+        }
+    }
+
+    fn digest(bits: forms.Mask) !u64 {
+        active = bits;
+        var pair: Pair = .{ .job = &run };
+        try pair.open(.{ .drafts = true }, null);
+        defer pair.close();
+        try pair.both();
+        const h = pair.ranks[0].seen.final();
+        try testing.expectEqual(h, pair.ranks[1].seen.final());
+        return h;
+    }
+};
+
+test "hy41_tp drawn: replay solo and two to four users, both ranks and each early start" {
+    defer forms.set(forms.every);
+    const want = try DrawnReplay.digest(0);
+    for ([_]forms.Mask{ with_start, with_behind, DrawnReplay.gaps }) |bits|
+        try testing.expectEqual(want, try DrawnReplay.digest(bits));
+}
+
+test "hy41_tp drawn: peer must also start, on either rank" {
+    defer forms.set(forms.every);
+    const all_on = forms.every | forms.drawn;
+    for ([_]forms.Mask{ forms.drawn, with_start, with_behind, DrawnReplay.gaps }) |missing| {
+        const pair = [_]forms.Mask{ all_on, all_on & ~missing };
+        for (pair, 0..) |own, rank| {
+            forms.set(own);
+            forms.agree(pair[1 - rank]);
+            try testing.expectEqual(missing != forms.drawn, forms.draws());
+            for (1..5) |n| {
+                try testing.expectEqual(missing & with_start == 0, gap.on(.start, n));
+                try testing.expectEqual(missing & with_behind == 0, gap.on(.behind, n));
+            }
+        }
+    }
 }

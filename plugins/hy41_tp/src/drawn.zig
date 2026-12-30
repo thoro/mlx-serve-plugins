@@ -1,4 +1,4 @@
-//! Drawn DFly blocks. All arrays live in this round's graph. Only small
+//! Drawn DFly blocks. Only the proposed ids and q survive a round. Small
 //! summaries cross the link, in rank order, including for an empty half.
 //! Based on dsv41_tp's drawn.zig and sampled.zig, using the kit's Graph.
 const std = @import("std");
@@ -18,7 +18,7 @@ pub fn serves(fs: []const abi.Forward) bool {
         if (!std.math.isFinite(f.draft_temperature) or f.draft_temperature < 0) return false;
         if (f.draft_temperature > 0 and (f.top_k != 0 or f.top_p != 1 or f.min_p != 0)) return false;
     }
-    return fs.len >= 2;
+    return fs.len > 0;
 }
 
 fn ci(i: usize) c_int {
@@ -30,13 +30,50 @@ fn col(g: *Graph, x: A, i: c_int) !A {
 }
 
 // The server supplies a seed per request and round. No slot or group index.
-const Purpose = enum { proposal, half, keep, residual, side };
+const Purpose = enum { proposal, half, keep, residual, side, next_proposal, next_half };
 
 fn unit(f: *const abi.Forward, k: usize, purpose: Purpose) f32 {
-    const tag = [3]u64{ f.positions.slice()[0], k, @backingInt(purpose) };
-    const bits = std.hash.Wyhash.hash(f.draft_seed, std.mem.asBytes(&tag));
+    return coin(f.draft_seed, f.positions.slice()[0], k, purpose);
+}
+
+fn coin(seed: u64, at: u64, k: usize, purpose: Purpose) f32 {
+    const tag = [3]u64{ at, k, @backingInt(purpose) };
+    const bits = std.hash.Wyhash.hash(seed, std.mem.asBytes(&tag));
     return @as(f32, @floatFromInt(bits >> 41)) * 0x1p-23;
 }
+
+const depth_limit = 7;
+const Coins = [2 * depth_limit]f32;
+
+/// The first proposal follows the committed token at 'at'. Even when this
+/// seed also paid for a fresh block, these two purposes are disjoint.
+fn nextCoins(seed: u64, at: u64) Coins {
+    var out: Coins = undefined;
+    for (0..depth_limit) |k| {
+        out[2 * k] = coin(seed, at + 1 + k, k, .next_proposal);
+        out[2 * k + 1] = coin(seed, at + 1 + k, k, .next_half);
+    }
+    return out;
+}
+
+/// One reference per batch. Never save the caller's Forward pointers.
+pub const Saved = struct {
+    words: A,
+    q: [depth_limit]A = undefined,
+    depth: usize,
+
+    pub fn deinit(s: *const Saved) void {
+        _ = mlx.mlx_array_free(s.words);
+        for (s.q[0..s.depth]) |x| _ = mlx.mlx_array_free(x);
+    }
+
+    /// The forward releases its trails before verify reads q.
+    pub fn restore(s: *const Saved, g: *Graph, fs: []const *const abi.Forward) !Chain {
+        var c: Chain = .{ .fs = fs, .depth = s.depth, .words = try g.keep(s.words) };
+        for (s.q[0..s.depth], 0..) |x, i| c.q[i] = try g.keep(x);
+        return c;
+    }
+};
 
 fn running(g: *Graph, a: A) !A {
     return g.call(mlx.mlx_cumsum_axis, .{ a, 1, false, true, mlx.mlx_optional_dtype.none() });
@@ -115,9 +152,39 @@ pub const Chain = struct {
     previous: A = .{},
     packet: A = .{},
     depth: usize = 0,
-    ids: [7]A = undefined,
-    q: [7]A = undefined,
+    ids: [depth_limit]A = undefined,
+    q: [depth_limit]A = undefined,
     words: A = .{},
+    reserved: ?A = null,
+
+    pub fn save(c: *const Chain, g: *Graph) Saved {
+        var s: Saved = .{ .words = g.escape(c.words), .depth = c.depth };
+        for (c.q[0..c.depth], 0..) |x, i| s.q[i] = g.escape(x);
+        return s;
+    }
+
+    /// GPU selects one row per request, indexed by its own kept prefix.
+    pub fn ahead(c: *Chain, g: *Graph, kept: anytype) !void {
+        var rows: std.ArrayList(Coins) = .empty;
+        defer rows.deinit(g.a);
+        const indices = try g.a.alloc(A, c.fs.len);
+        defer g.a.free(indices);
+        for (c.fs, kept, indices) |f, x, *index| {
+            index.* = try g.add(x.n, try g.fromSlice(i32, &.{ci(rows.items.len)}, &.{1}));
+            const base = @as(u64, f.positions.slice()[0]) + 1;
+            for (0..x.most + 1) |n| try rows.append(g.a, nextCoins(f.draft_seed, base + n));
+        }
+        const table = try g.fromSlice(f32, @ptrCast(rows.items), &.{ ci(rows.items.len), 2 * depth_limit });
+        c.reserved = try g.take(table, try g.concat(indices, 0), 0);
+    }
+
+    /// Same addresses when the host already knows where the block stands.
+    pub fn delayed(c: *Chain, g: *Graph, seeds: []const u64) !void {
+        const rows = try g.a.alloc(Coins, seeds.len);
+        defer g.a.free(rows);
+        for (rows, seeds, c.fs) |*row, seed, f| row.* = nextCoins(seed, f.positions.slice()[0]);
+        c.reserved = try g.fromSlice(f32, @ptrCast(rows), &.{ ci(rows.len), 2 * depth_limit });
+    }
 
     pub fn init(g: *Graph, fs: []const *const abi.Forward, rank: u32, cols: c_int) !Chain {
         var c: Chain = .{ .fs = fs };
@@ -145,6 +212,7 @@ pub const Chain = struct {
     }
 
     fn coins(c: *const Chain, g: *Graph, purpose: Purpose) !A {
+        if (c.reserved) |x| return col(g, x, ci(2 * c.depth + @as(usize, @intFromBool(purpose == .half))));
         const values = try g.a.alloc(f32, c.fs.len);
         defer g.a.free(values);
         for (c.fs, values) |f, *v| v.* = unit(f, c.depth, purpose);
@@ -318,4 +386,61 @@ test "hy41_tp drawn: a refusal with nothing left over keeps its draft, a row wit
     const ids = try settle(&g, both, try g.fromSlice(i32, &.{ 5, 5, -1, 5 }, &.{ 4, 1 }), try g.fromSlice(f32, &.{ 0.5, 0.5, 0.5, 0.5 }, &.{ 4, 1 }));
     try ops.eval(ids);
     try std.testing.expectEqualSlices(f32, &.{ 5, 9, -1, -1 }, (mlx.mlx_array_data_float32(ids) orelse return error.NoData)[0..4]);
+}
+
+test "hy41_tp drawn: GPU prefix selects the exact delayed coins, distinct also on a redraw" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var seen = std.AutoHashMap(u32, void).init(std.testing.allocator);
+    defer seen.deinit();
+    const record = struct {
+        fn add(map: *@TypeOf(seen), x: f32) !void {
+            // Fixed sample small enough to check even the 23-bit values.
+            if ((try map.getOrPut(@bitCast(x))).found_existing) return error.RepeatedCoin;
+        }
+    }.add;
+    for (0..8) |n| {
+        var g: Graph = .init(std.testing.allocator, s);
+        defer g.deinit();
+        const pos = [_]u32{ 97, 5101 };
+        const counts = [_]u32{ @intCast(n), @intCast(7 - n) };
+        const seeds = [_]u64{ 31 + 4 * n, 32 + 4 * n };
+        var fs: [2]abi.Forward = undefined;
+        var kept: [2]struct { n: A, most: u32 } = undefined;
+        for (&fs, &kept, 0..) |*f, *k, i| {
+            f.* = .{ .mode = .verify, .tokens = .{}, .rows = 1, .draft_seed = seeds[i], .positions = .of(pos[i..][0..1]) };
+            k.* = .{ .n = try g.fromSlice(i32, &.{ci(counts[i])}, &.{1}), .most = 7 };
+        }
+        var c: Chain = .{ .fs = &.{ &fs[0], &fs[1] } };
+        try c.ahead(&g, &kept);
+        const here = [_]u32{ pos[0] + 1 + counts[0], pos[1] + 1 + counts[1] };
+        for (&fs, 0..) |*f, i| {
+            f.positions = .of(here[i..][0..1]);
+            f.draft_seed += 2;
+        }
+        var late: Chain = .{ .fs = c.fs };
+        try late.delayed(&g, &seeds);
+        var redraw: Chain = .{ .fs = c.fs };
+        for (0..depth_limit) |k| {
+            c.depth = k;
+            late.depth = k;
+            redraw.depth = k;
+            for ([_]Purpose{ .proposal, .half }, [_]Purpose{ .next_proposal, .next_half }) |p, next| {
+                const xs = [_]A{ try g.contiguous(try c.coins(&g, p)), try g.contiguous(try late.coins(&g, p)), try redraw.coins(&g, p) };
+                try ops.evalMany(&xs);
+                for (&fs, 0..) |*f, i| {
+                    const x = mlx.mlx_array_data_float32(xs[0]).?[i];
+                    try std.testing.expectEqual(coin(seeds[i], here[i] + 1 + k, k, next), x);
+                    try std.testing.expectEqual(x, mlx.mlx_array_data_float32(xs[1]).?[i]);
+                    try record(&seen, x);
+                    const y = mlx.mlx_array_data_float32(xs[2]).?[i];
+                    try std.testing.expectEqual(unit(f, k, p), y);
+                    try record(&seen, y);
+                }
+            }
+        }
+        for (&fs) |*f| for (0..depth_limit + 1) |k| {
+            for ([_]Purpose{ .keep, .residual, .side }) |p| try record(&seen, unit(f, k, p));
+        };
+    }
 }
