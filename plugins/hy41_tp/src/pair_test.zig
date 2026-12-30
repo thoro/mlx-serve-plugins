@@ -9,6 +9,7 @@ const table = plugin.table;
 const bill = @import("bill.zig");
 const config = @import("../config.zig");
 const trunk = @import("trunk.zig");
+const ride = @import("ride.zig");
 const fast = @import("fast/fast.zig");
 const five_test = @import("fast/five_test.zig");
 
@@ -370,6 +371,235 @@ test "hy41_tp read once: both halves reach the experts together and keep the pro
         try testing.expectEqualSlices(c_int, &.{ 48, 42, 48, 42 }, p.widths[before + 4 * i ..][0..4]);
     }
     try testing.expectEqualSlices(c_int, &.{ 1, 1 }, p.widths[p.sums - 2 .. p.sums]);
+}
+
+/// Ends the process after so many seconds: a test that stands still must not hold a place of the shared Linux queue.
+extern "c" fn alarm(seconds: c_uint) c_uint;
+
+/// `readPart` without the guard on the host's cache calls, which holds for one forward at a time. `company`: the host's offer of a round.
+fn readBeside(b: *Bench, g: *ops.Graph, cache: *kit.bases.trunk.Cache, at: c_int, n: c_int, company: ?*const ride.Company) !A {
+    const ids = try g.sliceAxis(b.ref.get("ids").?, 0, at, at + n);
+    cache.slot = .{ .kv = &cache.kv, .ssm = cache.entries };
+    var out: abi.ForwardOut = .{};
+    const f: abi.Forward = .{
+        .mode = if (n == 1) .decode else .prefill,
+        .rows = @intCast(n),
+        .tokens = .{},
+        .ids = .{ .ctx = ids.ctx },
+        .slots = .of(&.{0}),
+        .positions = .of(&.{@intCast(at)}),
+        .caches = .of(&.{cache.slot.handle()}),
+        .cache_ops = reference.Host.real,
+    };
+    const v = if (company) |c| table.forward_company.?(b.t.model, &f, c, &out) else table.forward(b.t.model, &f, &out);
+    if (!v.isOk()) return error.ForwardFailed;
+    const logits = try g.adopt(.{ .ctx = out.logits.ctx });
+    try ops.eval(logits);
+    return logits;
+}
+
+/// A prompt pass in two halves beside nine writers, twice: with their round behind the pass, and with the host's offer of that round
+/// to the pass. Pass, round, what the drafter keeps of both and what each of them reads next must be the same to the last bit both times.
+const Hosted = struct {
+    const writers = 9;
+    const Cache = kit.bases.trunk.Cache;
+    /// The shortest writer's chat before the round, in tokens; each next one's has three more. A row behind more than 32 tokens of the
+    /// tiny pack picks groups (`indexer.picks`), and the drafter keeps them for the writer's next block.
+    var shortest: usize = 4;
+
+    /// How many picks of a target layer the writers' trails hold.
+    fn picked(m: *plugin.Model) usize {
+        const r = if (m.rounds) |*x| x else return 0;
+        var n: usize = 0;
+        for (1..writers + 1) |slot| {
+            const t = r.trails.get(@intCast(slot)) orelse continue;
+            for (t.picks) |p| n += @intFromBool(p != null);
+        }
+        return n;
+    }
+
+    /// `rows` rows for each of `who` behind what its cache holds, with the drafter's own side, as a server's round has it.
+    fn round(b: *Bench, g: *ops.Graph, caches: []Cache, who: []const usize, rows: u32) !A {
+        var ids: [writers]A = undefined;
+        var slots: [writers]u32 = undefined;
+        var positions: [writers]u32 = undefined;
+        var handles: [writers]abi.Handle = undefined;
+        for (who, 0..) |u, i| {
+            const c = &caches[u];
+            const at: c_int = @intCast(c.pos);
+            ids[i] = try g.sliceAxis(b.ref.get("ids").?, 0, at, at + @as(c_int, @intCast(rows)));
+            c.slot = .{ .kv = &c.kv, .ssm = c.entries };
+            slots[i] = @intCast(u);
+            positions[i] = @intCast(c.pos);
+            handles[i] = c.slot.handle();
+            c.pos += rows;
+        }
+        const all = try g.concat(ids[0..who.len], 0);
+        var out: abi.ForwardOut = .{};
+        if (!table.forward(b.t.model, &.{
+            .mode = .batched_rows,
+            .logits = .all_rows,
+            .rows = rows,
+            .tokens = .{},
+            .ids = .{ .ctx = all.ctx },
+            .slots = .of(slots[0..who.len]),
+            .positions = .of(positions[0..who.len]),
+            .caches = .of(handles[0..who.len]),
+            .cache_ops = reference.Host.real,
+        }, &out).isOk()) return error.ForwardFailed;
+        const logits = try g.adopt(.{ .ctx = out.logits.ctx });
+        try ops.eval(logits);
+        return logits;
+    }
+
+    const Inside = struct {
+        b: *Bench,
+        g: *ops.Graph,
+        caches: []Cache,
+        who: [writers]usize,
+        logits: ?A = null,
+
+        fn run(ctx: ?*anyopaque) callconv(.c) abi.Verdict {
+            const in: *Inside = @ptrCast(@alignCast(ctx.?));
+            in.logits = round(in.b, in.g, in.caches, &in.who, 2) catch |e| return .named(.failed, @errorName(e));
+            return .ok;
+        }
+    };
+
+    /// Not the testing allocator: on the second rank's own stack its trace of the caller runs off the stack's end.
+    const lists = std.heap.c_allocator;
+
+    /// What the drafter keeps of each slot's last forward, as numbers.
+    fn kept(g: *ops.Graph, m: *plugin.Model, to: *std.ArrayList(f32)) !void {
+        const r = if (m.rounds) |*x| x else return;
+        for (0..writers + 1) |slot| {
+            const t = r.trails.get(@intCast(slot)) orelse return error.NoTrail;
+            try to.appendSlice(lists, &.{ @floatFromInt(t.at), @floatFromInt(t.rows), @floatFromInt(t.back) });
+            for (t.picks) |p| try numbers(g, p orelse continue, to);
+            try numbers(g, t.hidden, to);
+        }
+    }
+
+    fn numbers(g: *ops.Graph, x: A, to: *std.ArrayList(f32)) !void {
+        const f = try g.astype(x, .float32);
+        try ops.eval(f);
+        try to.appendSlice(lists, mlx.mlx_array_data_float32(f).?[0..mlx.mlx_array_size(f)]);
+    }
+
+    fn job(b: *Bench) !void {
+        var g = b.g.scope();
+        defer g.deinit();
+        _ = try b.numbers();
+        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
+        var who: [writers]usize = undefined;
+        for (&who, 1..) |*u, i| u.* = i;
+        var said: [2][4]A = undefined;
+        var drafter: [2]std.ArrayList(f32) = .{ .empty, .empty };
+        defer for (&drafter) |*d| d.deinit(lists);
+        for (&said, &drafter, 0..) |*o, *d, world| {
+            // The prompt's, then the writers'.
+            var caches: [writers + 1]Cache = undefined;
+            for (&caches) |*c| c.* = try reference.newCache();
+            defer for (&caches) |*c| c.deinit();
+            for (caches[1..], 0..) |*c, u| try ops.eval(try b.prompt(&g, c, @intCast(shortest + 3 * u)));
+            var in: Inside = .{ .b = b, .g = &g, .caches = &caches, .who = who };
+            const offer: ride.Company = .{ .decoding = writers, .ctx = &in, .round = &Inside.run };
+            o[0] = try readBeside(b, &g, &caches[0], 0, 90, if (world == 1) &offer else null);
+            // An offer that the pass did not take: the host's round comes behind it.
+            o[1] = in.logits orelse try round(b, &g, &caches, &who, 2);
+            try kept(&g, m, d);
+            // Long chats: every writer's trail has picks of its own, in both worlds.
+            if (shortest > 32) try testing.expect(picked(m) >= writers);
+            o[2] = try readBeside(b, &g, &caches[0], 90, 1, null);
+            o[3] = try round(b, &g, &caches, &who, 1);
+        }
+        for (said[0], said[1]) |want, got| {
+            const size = mlx.mlx_array_size(want);
+            try testing.expectEqual(size, mlx.mlx_array_size(got));
+            try testing.expectEqualSlices(f32, mlx.mlx_array_data_float32(want).?[0..size], mlx.mlx_array_data_float32(got).?[0..size]);
+        }
+        try testing.expectEqualSlices(f32, drafter[0].items, drafter[1].items);
+    }
+};
+
+test "hy41_tp ride: a round of the writers inside a prompt's pass says what it says behind it, and so does the pass" {
+    if (!ride.available) return error.SkipZigTest;
+    _ = alarm(200);
+    defer _ = alarm(0);
+    var p: Pair = .{};
+    try p.open(.{ .bits = 4, .drafts = true }, null);
+    defer p.close();
+    const own = trunk.halves;
+    defer trunk.halves = own;
+    trunk.halves = .{ .from = 64, .tile = 4 };
+    const least = ride.least_writers;
+    defer {
+        ride.on = false;
+        ride.agreed = false;
+        ride.least_writers = least;
+        ride.ran = .{ 0, 0 };
+    }
+    for (&p.ranks) |*b| {
+        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
+        m.base.weights.read_once = true;
+    }
+    p.job = &Hosted.job;
+    // The lever off: an offer changes no call.
+    ride.ran = .{ 0, 0 };
+    try p.both();
+    try testing.expectEqual(0, ride.ran[0]);
+    const sums = p.sums;
+    // On, but too few writers.
+    ride.on = true;
+    ride.least_writers = Hosted.writers + 1;
+    try p.both();
+    try testing.expectEqual(0, ride.ran[0]);
+    // Enough writers, but a rank that does not listen to the trial.
+    ride.least_writers = 2;
+    try p.both();
+    try testing.expectEqual(0, ride.ran[0]);
+    // On: each rank's round shares every layer's experts but the last one's, and the ranks meet as often as before.
+    ride.agreed = true;
+    try p.both();
+    try testing.expectEqual(2, ride.ran[0]);
+    try testing.expectEqual(2 * (fixture.layers - 1), ride.ran[1]);
+    try testing.expectEqual(sums, p.sums);
+}
+
+test "hy41_tp ride: writers whose chats are long enough to pick groups keep their own picks through a round inside a pass, and the pass its own" {
+    if (!ride.available) return error.SkipZigTest;
+    _ = alarm(200);
+    defer _ = alarm(0);
+    var p: Pair = .{};
+    try p.open(.{ .bits = 4, .drafts = true }, null);
+    defer p.close();
+    const own = trunk.halves;
+    defer trunk.halves = own;
+    trunk.halves = .{ .from = 64, .tile = 4 };
+    const least = ride.least_writers;
+    defer {
+        ride.on = false;
+        ride.agreed = false;
+        ride.least_writers = least;
+        ride.ran = .{ 0, 0 };
+        Hosted.shortest = 4;
+    }
+    for (&p.ranks) |*b| {
+        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
+        m.base.weights.read_once = true;
+    }
+    Hosted.shortest = 40;
+    p.job = &Hosted.job;
+    // A model's first forward takes back all that a trial has set: once with the lever off.
+    ride.ran = .{ 0, 0 };
+    try p.both();
+    try testing.expectEqual(0, ride.ran[0]);
+    ride.on = true;
+    ride.agreed = true;
+    ride.least_writers = 2;
+    try p.both();
+    try testing.expectEqual(2, ride.ran[0]);
+    try testing.expectEqual(2 * (fixture.layers - 1), ride.ran[1]);
 }
 
 test "hy41_tp: while one half's sum is on the link the GPU has the other half's work, and a narrow pass stays whole" {

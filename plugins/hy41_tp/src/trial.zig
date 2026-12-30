@@ -11,6 +11,7 @@ const forms = @import("forms.zig");
 const single = @import("fast/expert_blocks.zig");
 const experts = @import("fast/fast.zig").experts;
 const engram = @import("fast/fast.zig").engram;
+const ride = @import("ride.zig");
 const halves = &@import("trunk.zig").halves;
 const log = kit.log;
 const clock = kit.util.io_util;
@@ -22,7 +23,8 @@ pub const magic = [2]u32{ 90817, 7321 };
 const head = 6;
 pub const most_masks = 512;
 /// `short_halves`: prompt passes of 896 rows and more run in halves, not only those of 960. Only with `read_once`.
-pub const Lever = enum(u4) { host_places = 0, read_once = 1, prompt_blocks = 2, index_share = 3, short_halves = 4, read_wide = 5, few_rows = 6, expert_words = 10, engram_rows = 11 };
+/// `ride_rounds`: a writers' round reads its experts in a prompt pass's launches, where the host offers one (`ride.zig`).
+pub const Lever = enum(u4) { host_places = 0, read_once = 1, prompt_blocks = 2, index_share = 3, short_halves = 4, ride_rounds = 5, few_rows = 6, expert_words = 10, engram_rows = 11 };
 const every: u32 = 0b1111111 | 1 << 10 | 1 << 11 | 1 << 15;
 const halved_from = 896;
 
@@ -31,7 +33,6 @@ const State = struct {
     says: bool = false,
     read_once: ?*bool = null,
     index_share: ?*bool = null,
-    read_wide: ?*bool = null,
     masks: [most_masks]u16 = undefined,
     /// 0: no control prompt yet.
     len: usize = 0,
@@ -47,6 +48,12 @@ const State = struct {
     read_rows: usize = 0,
     reads: usize = 0,
     places: u64 = 0,
+    /// `ride.shared`, `ride.joined` and `ride.idle` when the round began.
+    shared: u32 = 0,
+    joined: u32 = 0,
+    idle: u32 = 0,
+    /// A round came inside a pass that hosts it: the mask it would have set waits for the pass's end.
+    held: bool = false,
 };
 /// This load's. Requests come from one thread.
 var st: State = .{};
@@ -57,24 +64,27 @@ fn says() bool {
     return false;
 }
 
-/// Behind the ranks' first exchange. `once`: the pack's `read_once`, which both ranks must have allowed.
-pub fn load(once: *bool, share: *bool, wide: *bool) void {
+/// Behind the ranks' first exchange. `once`: the pack's `read_once`, which both ranks must have allowed. `both`: every rank has
+/// `MLXTP_TRIAL=1`; one that listened alone would turn its forms, and with them the order of the sums, without its peer.
+pub fn load(once: *bool, share: *bool, wide: *bool, both: bool) void {
     single.few_rows = null;
+    ride.on = false;
+    ride.ran = .{ 0, 0 };
     engram.many_rows = false;
     experts.words.load();
     const made = &experts.words.made;
     if (made.groups > 0) log.info("hy41_tp: {d} groups of the experts have scale and bias in one word, {d} have not\n", .{ made.groups - made.apart, made.apart });
     made.* = .{};
-    const both = if (std.c.getenv("MLXTP_TRIAL")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+    // The lever that read passes above 2,560 rows once is gone: a trial load reads them as the release does.
+    if (both) wide.* = false;
     st = .{
         .listens = both,
         .says = says(),
         .read_once = if (once.*) once else null,
         .index_share = if (share.*) share else null,
-        .read_wide = if (once.* and wide.*) wide else null,
     };
     const no = " (not allowed)";
-    if (both) log.info("[trial] host_places=0 read_once=1{s} prompt_blocks=2 index_share=3{s} short_halves=4 read_wide=5{s} few_rows=6 expert_words=10 engram_rows=11 dummy=15\n", .{ if (once.*) "" else no, if (share.*) "" else no, if (st.read_wide != null) "" else no });
+    if (both) log.info("[trial] host_places=0 read_once=1{s} prompt_blocks=2 index_share=3{s} short_halves=4 ride_rounds=5{s} few_rows=6 expert_words=10 engram_rows=11 dummy=15\n", .{ if (once.*) "" else no, if (share.*) "" else no, if (ride.available and once.*) "" else no });
 }
 
 fn apply() void {
@@ -82,7 +92,7 @@ fn apply() void {
     forms.set(if (st.now & 1 != 0) forms.own() | bit else forms.own() & ~bit);
     if (st.read_once) |x| x.* = st.now & 2 != 0;
     if (st.index_share) |x| x.* = st.now & 8 != 0;
-    if (st.read_wide) |x| x.* = st.now & 32 != 0;
+    ride.on = st.now & 32 != 0;
     halves.once_from = if (st.now & 16 != 0) halved_from else 960;
     experts.prompt_blocks = st.now & 4 != 0;
     single.few_rows = st.now & 64 != 0;
@@ -116,17 +126,37 @@ pub fn pass(ids: []const u32, at: u32, rows: usize) bool {
     return true;
 }
 
+/// `MLXTP_TRIAL=1`: this load listens to control prompts.
+pub fn wanted() bool {
+    return if (std.c.getenv("MLXTP_TRIAL")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+}
+
+/// The last pass that hosted rounds is over: the mask of the last of those rounds holds from here.
+pub fn passOver() void {
+    if (!st.held) return;
+    st.held = false;
+    if (st.len == 0 or st.rounds == 0) return;
+    st.now = st.masks[(st.rounds - 1) / st.a_block % st.len];
+    apply();
+}
+
 /// A round of these requests begins.
 pub fn round(fs: []const kit.abi.plugin.Forward) void {
     if (fs.len < 2) return;
     if (st.len > 0) {
-        st.now = st.masks[st.rounds / st.a_block % st.len];
-        apply();
+        // A pass that hosts this round keeps its mask to its end (`passOver`).
+        if (ride.holding == 0) {
+            st.now = st.masks[st.rounds / st.a_block % st.len];
+            apply();
+        } else st.held = true;
         st.rounds += 1;
     }
     if (!st.says) return;
     st.began = clock.nowUsMonotonic(io.io());
     st.places = forms.count.host_places;
+    st.shared = ride.shared;
+    st.joined = ride.joined;
+    st.idle = ride.idle;
     st.open = true;
 }
 
@@ -153,9 +183,9 @@ pub fn ended(rank: u32, lanes: anytype, outs: []const kit.abi.plugin.ForwardOut)
             kept += out.round.accepted;
         }
     }
-    log.info("[hy-round] rank={d} seq={d} mask=0x{x} block={d} begin={d} us={d} slots={d} rows={d} tokens={d} asked={d} offered={d} kept={d} copy={d} ahead={d} reads={d} read_rows={d} places={d}\n", .{
-        rank,     st.seq,       st.now,                              (st.rounds -| 1) / st.a_block, st.began, end - st.began, lanes.len, rows, tokens, asked, offered, kept, copies, ahead,
-        st.reads, st.read_rows, forms.count.host_places - st.places,
+    log.info("[hy-round] rank={d} seq={d} mask=0x{x} block={d} begin={d} us={d} slots={d} rows={d} tokens={d} asked={d} offered={d} kept={d} copy={d} ahead={d} reads={d} read_rows={d} places={d} rode={d} joined={d} idle={d}\n", .{
+        rank,     st.seq,       st.now,                              (st.rounds -| 1) / st.a_block, st.began,                 end - st.began,       lanes.len, rows, tokens, asked, offered, kept, copies, ahead,
+        st.reads, st.read_rows, forms.count.host_places - st.places, ride.shared -% st.shared,      ride.joined -% st.joined, ride.idle -% st.idle,
     });
     st.reads = 0;
     st.read_rows = 0;
@@ -197,7 +227,7 @@ test "hy41_tp trial: a mask holds for its rounds of several requests, then the n
     }
 }
 
-test "hy41_tp trial: switch only the extension of read once on both ranks" {
+test "hy41_tp trial: bit 5 alone switches the riding round and leaves the prompt's other levers alone" {
     const t = std.testing;
     const was = forms.own();
     const blocks = experts.prompt_blocks;
@@ -208,24 +238,37 @@ test "hy41_tp trial: switch only the extension of read once on both ranks" {
         experts.prompt_blocks = blocks;
         single.few_rows = few;
         halves.once_from = from;
+        ride.on = false;
         st = .{};
     }
     const ids = [_]u32{ 1, magic[0], magic[1], 1, 0, 2, 14, 46, 1 };
     const many: [2]kit.abi.plugin.Forward = @splat(std.mem.zeroes(kit.abi.plugin.Forward));
-    for ([_]bool{ true, false }) |agreed| {
-        var once = true;
-        var share = true;
-        var wide = agreed;
-        load(&once, &share, &wide);
-        st.listens = true;
-        try t.expect(pass(&ids, 0, ids.len));
-        try t.expect(!wide);
-        for (0..4) |i| {
-            round(&many);
-            try t.expect(once and share and experts.prompt_blocks);
-            try t.expectEqual(agreed and i % 2 == 1, wide);
-        }
+    var once = true;
+    var share = true;
+    ride.on = true;
+    var wide = true;
+    load(&once, &share, &wide, false);
+    try t.expect(!ride.on and wide and !st.listens);
+    load(&once, &share, &wide, true);
+    try t.expect(!ride.on and !wide and st.listens);
+    st.listens = true;
+    try t.expect(pass(&ids, 0, ids.len));
+    try t.expect(!ride.on);
+    for (0..4) |i| {
+        round(&many);
+        try t.expect(once and share and experts.prompt_blocks);
+        try t.expectEqual(i % 2 == 1, ride.on);
     }
+    // A pass that hosts rounds keeps its mask; the last round's holds from its end.
+    defer ride.holding = 0;
+    ride.holding = 1;
+    round(&many);
+    try t.expect(ride.on);
+    ride.holding = 0;
+    passOver();
+    try t.expect(!ride.on);
+    passOver();
+    try t.expect(!ride.on);
 }
 
 test "hy41_tp trial: bit 6 alone switches the few-row banks and leaves the prompt selector alone" {
