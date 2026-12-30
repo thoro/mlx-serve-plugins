@@ -692,6 +692,11 @@ callback. Build both plugins with the same server kit. The Macs must agree on ho
 Hosted rounds report `hosted=1` and the usual counts under `round-gaps`. Their prompt and writer work overlaps, so the line
 omits the timings of individual phases and table reads.
 
+`DSV41TP_LAST_ROWS` defaults to `0`. Set `1` on both Macs to run a short text suffix with the last eligible prompt chunk.
+The saved prefix still ends before the suffix. The decoder replays the extra rows too. A hosted round can still join the
+extended chunk under the usual rules. Its writers keep separate states. Ineligible prompts use the separate suffix step.
+The larger launches can change rounding and words. Invalid settings or disagreement refuse the load.
+
 `DSV41TP_PROMPT_END_KERNELS` is `1` unless set; `0` turns off what a prompt's pieces of 17 to 192 rows do: their experts run on the launches of many users'
 steps, which read each expert once for all its rows. These pieces are a longer prompt's last 128 rows in layers 20 to 39 and a short prompt in all layers.
 The sums run in another order and round less often, so words can change. Both Macs need the same value, and any other refuses the load.
@@ -733,8 +738,13 @@ last bit. The pair's two tables further down were measured with the schedule alo
 line only where it was surely faster at two neighbouring sizes. In a test on a small pack the cut and the exchange changed no bit of the logits or the kept
 state at 1,024, 2,048 and 4,096 rows, and on the pair every first token was the same (144 of 144). Where the rows do not end on a block of 256, the halves
 hold other rows than the whole pass and round otherwise (seen at 2,497 rows). Sharing the rows of a pass that ran whole before rounds otherwise, too. A test
-holds both against the whole pass, to within what the same rows in two passes differ by: five random texts, the shared form at seven sizes from 460 to
-3,501 rows, the cut at five from 2,497 to 4,189.
+compares both with a whole pass on five random texts per size, using two ordinary passes to measure rounding. It covers shared
+passes from 460 to 3,501 rows and cuts from 2,305 to 4,189, including the short final spans below.
+
+`DSV41TP_SHORT_SPAN` defaults to `0`. Set `1` on both Macs to keep the selected form for BF16 passes of 2,305 to 6,416 rows
+that end 1 to 16 rows past a multiple of 256. With prompt forms on, the Macs share rows up to 3,839 and use overlapping
+halves from 3,840. The last attention span keeps its real size. The exchange keeps its usual padding. These forms can change
+rounding and words. With prompt forms off this has no effect. Invalid values or disagreement refuse the load.
 
 `DSV41TP_WHOLE_TAIL` is `1` unless set; `0` gives a prompt's last 512 to 1,706 rows behind a multiple of 8,192 a pass of their own, as up to 0.6.17. That
 cut came from a server whose prompts ran in chunks of 8,192 rows: MLX multiplies so few rows by the router's weights in another order of additions, and
@@ -814,7 +824,8 @@ Against 0.5.1 without any setting, each of these can change the tokens of a repl
 
 `DSV41TP_EXPERT_VOTE`, `DSV41TP_START`, `DSV41TP_SAMPLED`, `DSV41TP_ROWS`, `DSV41TP_GAP`,
 `DSV41TP_TOGETHER`, `DSV41TP_INDEX`, `DSV41TP_INDEX_LONG`, `DSV41TP_INDEX_SHARED`, `DSV41TP_TABLES`, `DSV41TP_ROWS_ONCE`, `DSV41TP_ROW_STEPS`, `DSV41TP_DRAWN`,
-`DSV41TP_RIDE_ROUNDS`, `DSV41TP_PROMPT_END_KERNELS`, `DSV41TP_HELD_ROWS`, `DSV41TP_PROMPT_SEG`, `DSV41TP_PROMPT_FORMS`, `DSV41TP_WHOLE_TAIL` and `DSV41TP_ROUND_FORMS` are the only variables left.
+`DSV41TP_RIDE_ROUNDS`, `DSV41TP_LAST_ROWS`, `DSV41TP_SHORT_SPAN`, `DSV41TP_PROMPT_END_KERNELS`, `DSV41TP_HELD_ROWS`,
+`DSV41TP_PROMPT_SEG`, `DSV41TP_PROMPT_FORMS`, `DSV41TP_WHOLE_TAIL` and `DSV41TP_ROUND_FORMS` are the only variables left.
 The others have no effect.
 
 ## How it is split

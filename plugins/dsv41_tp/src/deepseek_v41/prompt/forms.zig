@@ -8,12 +8,12 @@ const log = @import("mlx_serve").log;
 const narrow = @import("../narrow.zig");
 
 pub const Form = struct {
-    /// Two halves that overlap on the link. Acts from 2,048 to 6,416 rows, not with 1 to 16 rows past a multiple of 256; a longer pass has its own
+    /// Two halves that overlap on the link. Acts from 2,048 to 6,416 rows, normally excluding the first 16 past a multiple of 256; a longer pass has its own
     /// halves. A half has other rows than the pass, so off a multiple of 256 it rounds unlike a whole one.
     cut: bool = false,
     /// The Macs share the pass's rows, also where it would run whole on both. Each takes its own through the router and the query projection with
     /// the kernels their number gives, so the pass rounds unlike a whole one. Its own query heads and its rows of the shared expert run under the
-    /// exchange that brings the other's. Acts in an uncut pass of more than 256 rows, not with 1 to 16 rows past a multiple of 256.
+    /// exchange that brings the other's. Acts in an uncut pass of more than 256 rows, normally excluding the first 16 past a multiple of 256.
     share: bool = false,
     /// The experts' sum crosses in pieces, and the next layer starts on the first. Acts from 1,024 to 8,192 rows in an uncut pass.
     pipe: bool = false,
@@ -53,6 +53,34 @@ pub const unknown = narrow.unknown;
 pub var swapped: enum { none, heads, act } = .none;
 
 var setting = false;
+
+// Keep the selected form on a final 1..16-row span. The load compares this switch separately.
+pub var short_span = false;
+
+pub fn readShortSpan() u8 {
+    const v = std.c.getenv("DSV41TP_SHORT_SPAN");
+    return parseShortSpan(if (v) |p| std.mem.span(p) else null);
+}
+
+fn parseShortSpan(v: ?[]const u8) u8 {
+    short_span = false;
+    short_span = narrow.parse(v orelse return 0) catch return unknown;
+    return @intFromBool(short_span);
+}
+
+test "dsv41_tp prompt forms: short span defaults off and rejects invalid settings" {
+    defer short_span = false;
+    try std.testing.expectEqual(1, parseShortSpan("1"));
+    try std.testing.expect(short_span);
+    try std.testing.expectEqual(0, parseShortSpan(null));
+    try std.testing.expect(!short_span);
+    try std.testing.expectEqual(0, parseShortSpan("0"));
+    for ([_][]const u8{ "", "no", "2" }) |bad| {
+        try std.testing.expectEqual(unknown, parseShortSpan(bad));
+        try std.testing.expect(!short_span);
+    }
+}
+
 var forced: ?Form = null;
 var logged = false;
 

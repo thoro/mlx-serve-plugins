@@ -43,8 +43,9 @@ fn retain(sc: *dsv41.Scope, x: A) !A {
     return sc.res(mlx.mlx_array_set(&out, x), &out);
 }
 
-fn rows(src: ?dsv41.Rows, use: dsv41.Rows.Use) !?dsv41.Rows {
-    const r = src orelse return null;
+fn rows(src: ?dsv41.Rows, end: ?usize, use: dsv41.Rows.Use) !?dsv41.Rows {
+    var r = src orelse return null;
+    if (end) |n| r.used = n;
     return if (once) try r.hold(use) else try r.apart(use);
 }
 
@@ -62,11 +63,12 @@ fn pending(sc: *dsv41.Scope, x: A, compact: bool, gathered: *std.ArrayList(A)) !
 fn clone(a: std.mem.Allocator, stream: mlx.mlx_stream, st: *const dsv41.State, compact: bool, use: dsv41.Rows.Use) !dsv41.State {
     if (st.n == 0 or st.decoder_stale or st.verify != null or st.late.items.len != 0) return error.UncommittedPrefix;
     if (st.hist.items.len != 0 and st.hist.items.len != st.n) return error.PrefixHistoryMismatch;
+    const n = kept(st);
     const layers = try a.alloc(dsv41.LState, st.layers.len);
     errdefer a.free(layers);
     const ds = try a.alloc(dsv41.Ring, st.ds.len);
     errdefer a.free(ds);
-    const hist = try a.dupe(u32, st.hist.items);
+    const hist = try a.dupe(u32, st.hist.items[0..@min(st.hist.items.len, n)]);
     errdefer a.free(hist);
     var sc = dsv41.Scope.init(a, stream);
     defer sc.deinit();
@@ -75,11 +77,14 @@ fn clone(a: std.mem.Allocator, stream: mlx.mlx_stream, st: *const dsv41.State, c
     for (layers, st.layers) |*dst, *src| dst.* = .{ .win = src.win };
     // The scope frees the rest.
     errdefer for (layers) |*l| l.dropRows();
-    for (layers, st.layers) |*dst, *src| {
-        dst.comp = try rows(src.comp, use);
-        dst.idx_k = try rows(src.idx_k, use);
-        dst.pend_kv = try pending(&sc, src.pend_kv, compact, &gathered);
-        dst.pend_gate = try pending(&sc, src.pend_gate, compact, &gathered);
+    for (layers, st.layers, 0..) |*dst, *src, li| {
+        const pool = if (st.cut) |c| c.pools[li] else null;
+        const closed = if (pool) |p| p.closed else null;
+        dst.comp = try rows(src.comp, closed, use);
+        dst.idx_k = try rows(src.idx_k, closed, use);
+        dst.pend_kv = try pending(&sc, if (pool) |p| p.kv else src.pend_kv, compact, &gathered);
+        dst.pend_gate = try pending(&sc, if (pool) |p| p.gate else src.pend_gate, compact, &gathered);
+        // The rows behind a cut stand in the window's slack.
         dst.win.buf = try retain(&sc, src.win.buf);
     }
     for (ds, st.ds) |*dst, src| {
@@ -91,7 +96,12 @@ fn clone(a: std.mem.Allocator, stream: mlx.mlx_stream, st: *const dsv41.State, c
     if (gathered.items.len != 0) try dsv41.asyncEvalAll(gathered.items);
     sc.items.clearRetainingCapacity();
     // Per-chunk scorer hints, speculative work and asynchronous Engram reads are transient.
-    return .{ .gpa = a, .n = st.n, .layers = layers, .ds = ds, .hist = .fromOwnedSlice(hist), .calib = st.calib, .draw_calib = st.draw_calib, .copies = st.copies, .ablation = armed, .pictures = st.pictures };
+    return .{ .gpa = a, .n = n, .layers = layers, .ds = ds, .hist = .fromOwnedSlice(hist), .calib = st.calib, .draw_calib = st.draw_calib, .copies = st.copies, .ablation = armed, .pictures = st.pictures };
+}
+
+/// The rows of the state that `clone` makes.
+fn kept(st: *const dsv41.State) usize {
+    return if (st.cut) |c| c.at else st.n;
 }
 
 const Snapshot = struct {
@@ -100,7 +110,7 @@ const Snapshot = struct {
     st: dsv41.State,
 
     fn create(owner: *anyopaque, stream: mlx.mlx_stream, st: *const dsv41.State, ids: []const u32, compact: bool) !*Snapshot {
-        if (st.n != ids.len) return error.PrefixBoundaryMismatch;
+        if (kept(st) != ids.len) return error.PrefixBoundaryMismatch;
         const sn = try gpa.create(Snapshot);
         errdefer gpa.destroy(sn);
         const owned = try gpa.dupe(u32, ids);

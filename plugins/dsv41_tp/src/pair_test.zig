@@ -3,6 +3,7 @@
 const std = @import("std");
 const builtin = @import("builtin");
 const dspark = @import("deepseek_v41/dspark.zig");
+const last_rows = @import("deepseek_v41/prompt/last_rows.zig");
 const ride_rounds = @import("deepseek_v41/prompt/ride_rounds.zig");
 const kit = @import("mlx_serve");
 const abi = kit.abi.plugin;
@@ -2724,6 +2725,7 @@ fn rideRoundsAs(comptime P: type, comptime pack: anytype, comptime truth: []cons
         ride_rounds.least_rows = was[1];
     }
     defer ride_rounds.set(true);
+    defer last_rows.set(false);
     const Program = struct {
         const Self = @This();
         const writers = 4;
@@ -2731,6 +2733,7 @@ fn rideRoundsAs(comptime P: type, comptime pack: anytype, comptime truth: []cons
         len: usize,
         /// Which ids the writers have.
         text: usize,
+        rides: bool,
         /// The form of this run: each settles by itself.
         form: Form = .apart,
         how: Arithmetic,
@@ -2772,6 +2775,7 @@ fn rideRoundsAs(comptime P: type, comptime pack: anytype, comptime truth: []cons
             const h = P.table.cache.aux.?;
             var ids: [160]u32 = undefined;
             for (&ids, 0..) |*id, i| id.* = @intCast((i * 37 + 11) % 96);
+            last_rows.set(p.rides);
             const f: usize = @backingInt(p.form);
             p.how.form(f);
             ride_rounds.set(p.form == .inside);
@@ -2807,11 +2811,12 @@ fn rideRoundsAs(comptime P: type, comptime pack: anytype, comptime truth: []cons
     var alike: usize = 0;
     var rounds: usize = 0;
     var most: f64 = 0;
-    for ([_]usize{ 21, 25, 58, 97, 130 }, 0..) |len, text| {
-        var p: Program = .{ .len = len, .text = text, .how = how, .arena = .init(testing.allocator) };
+    // One span and several, the last rows in the chunk and behind it. A chunk of `region_rows` and fewer takes no round.
+    for ([_]bool{ false, true }) |rides| for ([_]usize{ 21, 25, 58, 97, 130 }, 0..) |len, text| {
+        var p: Program = .{ .len = len, .text = text, .rides = rides, .how = how, .arena = .init(testing.allocator) };
         defer p.arena.deinit();
         defer for (&p.logits) |*row| for (row) |*x| dsv41.hold(x, .{ .ctx = null });
-        errdefer std.debug.print("ride rounds: {d} ids\n", .{len});
+        errdefer std.debug.print("ride rounds: {d} ids, rides {}\n", .{ len, rides });
         defer if (comptime builtin.os.tag == .linux) answers.forget();
         for (std.enums.values(Program.Form), 0..) |form, f| {
             p.form = form;
@@ -2826,15 +2831,18 @@ fn rideRoundsAs(comptime P: type, comptime pack: anytype, comptime truth: []cons
         const parts = try alikeParts(p.arena.allocator(), &.{ p.parts[0][0].items, p.parts[0][1].items });
         const near = try furthestRide(parts[0], parts[1]);
         most = @max(most, near);
-        std.debug.print("RIDE ROUNDS {d} ids: the two forms at most {d:.7} apart\n", .{ len, near });
+        std.debug.print("RIDE ROUNDS {d} ids, rides {}: the two forms at most {d:.7} apart\n", .{ len, rides, near });
         if (how == .exact) {
-            try t.add(p.parts[0][0].items);
+            // The last rows leave the same behind the chunk and in it.
+            if (!rides) try t.add(p.parts[0][0].items);
             continue;
         }
         try partsAt(parts[0], parts[1], window);
+        if (rides and t.seen.items.len == t.known.len) t.seen.shrinkRetainingCapacity(8);
         try t.measure(&.{ p.parts[0][0].items, p.parts[0][1].items });
-    }
+    };
     if (how == .exact) {
+        // As in `lastRowsAs`.
         try testing.expect(most < 0.005 and alike == rounds);
         return t.settle();
     }
@@ -2842,6 +2850,151 @@ fn rideRoundsAs(comptime P: type, comptime pack: anytype, comptime truth: []cons
     try t.verdict(&.{ "apart", "inside" });
     // A near tie of two tokens may go either way: drawn rounding leaves half of the release pack's rounds the same, a broken one hardly any.
     try testing.expect(4 * alike >= rounds);
+}
+
+/// A prompt read with each form of its last rows, on both ranks.
+fn LastRows(comptime P: type) type {
+    return struct {
+        const Form = enum { own_pass, riding, short_replay };
+        const forms = std.enums.values(Form).len;
+        len: usize,
+        behind: usize,
+        /// The rows of a kept start the prompt goes on from.
+        from: usize,
+        /// The form of this run: each settles by itself.
+        form: Form = .own_pass,
+        how: Arithmetic,
+        arena: std.heap.ArenaAllocator,
+        logits: [2][forms]A = @splat(@splat(.{ .ctx = null })),
+        /// What the state kept and then the state left hold, and the logits.
+        parts: [2][forms]std.ArrayList(Part) = @splat(@splat(.empty)),
+        rode: [forms]u32 = undefined,
+
+        fn run(p: *@This(), rank: usize, m: *P.Model) !void {
+            const h = P.table.cache.aux.?;
+            var ids: [160]u32 = undefined;
+            for (&ids, 0..) |*id, i| id.* = @intCast((i * 37 + 11) % 96);
+            const at = p.len - p.behind;
+            var start: abi.Handle = null;
+            defer h.free(m, start);
+            last_rows.set(false);
+            // The kept start is every form's.
+            p.how.form(7);
+            if (p.from > 0) {
+                try testing.expect(h.begin_prompt_at.?(m, 1, .of(ids[0 .. p.from + 1]), .{}, 0, p.from).isOk());
+                _ = mlx.mlx_array_free(try P.forward(m, 1, ids[0 .. p.from + 1], 0, .last_row, null));
+                try testing.expect(h.snapshot(m, 1, &start).isOk() and start != null);
+                P.table.release_slot.?(m, 1);
+            }
+            const f: usize = @backingInt(p.form);
+            p.how.form(f);
+            last_rows.set(p.form != .own_pass);
+            last_rows.short_replay = p.form == .short_replay;
+            defer last_rows.short_replay = false;
+            const slot: u32 = @intCast(10 + f);
+            defer P.table.release_slot.?(m, slot);
+            if (p.from > 0) try testing.expect(h.restore_at(m, slot, start, p.from).isOk());
+            try testing.expect(h.begin_prompt_at.?(m, slot, .of(ids[0..p.len]), .{}, p.from, at).isOk());
+            const out = &p.logits[rank][f];
+            dsv41.hold(out, .{ .ctx = null });
+            out.* = try P.forward(m, slot, ids[p.from..p.len], p.from, .last_row, null);
+            try mlx.check(mlx.mlx_array_eval(out.*));
+            p.rode[f] = last_rows.ran[1];
+            var kept: abi.Handle = null;
+            defer h.free(m, kept);
+            try testing.expect(h.snapshot(m, slot, &kept).isOk() and kept != null);
+            try testing.expect(h.restore_at(m, slot + 10, kept, at).isOk());
+            defer P.table.release_slot.?(m, slot + 10);
+            const to = &p.parts[rank][f];
+            to.clearRetainingCapacity();
+            try stateParts(p.arena.allocator(), to, "kept", m.mdl, m.slots.get(slot + 10).?);
+            const live = m.slots.get(slot).?;
+            try testing.expectEqual(p.len, live.n);
+            try dspark.catchUp(m.mdl, std.heap.c_allocator, &.{live});
+            try stateParts(p.arena.allocator(), to, "left", m.mdl, live);
+            var sc = dsv41.Scope.init(testing.allocator, m.s);
+            defer sc.deinit();
+            try addRidePart(p.arena.allocator(), to, &sc, "logits", out.*);
+        }
+    };
+}
+
+/// Length, last rows, rows of a kept start. One span, several, with and without a replay, both parities of the open groups, and few rows as a step
+/// runs them.
+const last_rows_cases = [_][3]usize{ .{ 12, 4, 0 }, .{ 25, 4, 0 }, .{ 58, 4, 0 }, .{ 97, 1, 0 }, .{ 97, 4, 0 }, .{ 130, 5, 0 }, .{ 60, 4, 31 }, .{ 129, 4, 32 } };
+
+/// A prompt whose last rows ride in the pass before them, against the same prompt with a pass of its own for them, fresh and behind a kept state: the
+/// state kept and the state left. `Truth` judges, and a replay without the riding rows, which leaves the decoder's oldest window rows out, must fail it.
+pub fn lastRows(comptime P: type, comptime pack: anytype, comptime truth: []const u8) !void {
+    if (comptime !@hasField(abi.AuxHooks, "begin_prompt_at")) return error.SkipZigTest;
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    try lastRowsAs(P, pack, truth, .metal);
+}
+
+/// The same in exact arithmetic, where both forms must leave the same numbers: what `lastRows` finds between them is rounding. `slow`: only to write
+/// the states.
+pub fn lastRowsExact(comptime P: type, comptime pack: anytype, comptime truth: []const u8, slow: bool) !void {
+    if (comptime !answered or !@hasField(abi.AuxHooks, "begin_prompt_at")) return error.SkipZigTest;
+    if (slow and std.c.getenv("TRUTH") == null) return error.SkipZigTest;
+    try lastRowsAs(P, pack, truth, .exact);
+}
+
+/// `lastRows` itself without a chip, its rounding drawn from `seed`.
+pub fn lastRowsRounded(comptime P: type, comptime pack: anytype, comptime truth: []const u8, seed: u64) !void {
+    if (comptime !answered or !@hasField(abi.AuxHooks, "begin_prompt_at")) return error.SkipZigTest;
+    try lastRowsAs(P, pack, truth, .{ .rounded = seed });
+}
+
+fn lastRowsAs(comptime P: type, comptime pack: anytype, comptime truth: []const u8, how: Arithmetic) !void {
+    how.begin();
+    defer Arithmetic.end();
+    var pair: Pair(P) = undefined;
+    try pair.open(pack, true);
+    defer pair.close();
+    // The load's own launches do not count.
+    how.begin();
+    const window = pair.ranks[0].mdl.cfg.sliding_window;
+    for (pair.ranks) |m| m.mdl.ced_min_skip = window;
+    defer last_rows.set(false);
+    defer last_rows.short_replay = false;
+    const Program = LastRows(P);
+    var t: Truth = try .open(pack, truth);
+    defer t.close();
+    var least: f64 = 1;
+    var most: f64 = 0;
+    for (last_rows_cases) |c| {
+        var p: Program = .{ .len = c[0], .behind = c[1], .from = c[2], .how = how, .arena = .init(testing.allocator) };
+        defer p.arena.deinit();
+        defer for (&p.logits) |*row| for (row) |*x| dsv41.hold(x, .{ .ctx = null });
+        errdefer std.debug.print("last rows: {any}\n", .{c});
+        defer if (comptime builtin.os.tag == .linux) answers.forget();
+        for (std.enums.values(Program.Form), 0..) |form, f| {
+            p.form = form;
+            try pair.settle(&p);
+            try testing.expect(try same(p.logits[0][f], p.logits[1][f]));
+            for (p.parts[0][f].items, p.parts[1][f].items) |x, y| try testing.expectEqualSlices(f32, x.x, y.x);
+        }
+        try testing.expectEqualSlices(u32, &.{ 0, @intCast(c[1]), @intCast(c[1]) }, &p.rode);
+        const near = try furthestRide(p.parts[0][0].items, p.parts[0][1].items);
+        const fault = try furthestRide(p.parts[0][0].items, p.parts[0][2].items);
+        most = @max(most, near);
+        // Without a replay the fault changes nothing.
+        if (c[0] - c[1] - c[2] >= 2 * window) least = @min(least, fault);
+        std.debug.print("LAST ROWS {any}: riding at most {d:.7} from the own pass, a short replay {d:.4}\n", .{ c, near, fault });
+        if (how == .exact) {
+            try t.add(p.parts[0][0].items);
+            continue;
+        }
+        try partsAt(p.parts[0][0].items, p.parts[0][1].items, window);
+        try t.measure(&.{ p.parts[0][0].items, p.parts[0][1].items, p.parts[0][2].items });
+    }
+    if (how == .exact) {
+        // A number on the edge between two of a window's 8-bit codes may still take either: a few of 4,096.
+        try testing.expect(most < 0.005 and least > 0.1);
+        return t.settle();
+    }
+    try t.verdict(&.{ "own pass", "riding", "short replay" });
+    try testing.expect(t.most(2) > Truth.limit);
 }
 
 pub fn prefixes(comptime P: type, comptime pack: anytype) !void {
@@ -3587,6 +3740,8 @@ pub fn sharedRows(comptime P: type, comptime pack: anytype) !void {
     const table = @import("deepseek_v41/prompt/forms.zig");
     defer table.force(null);
     defer table.swapped = .none;
+    const saved_short = table.short_span;
+    defer table.short_span = saved_short;
     var pair: Pair(P) = undefined;
     try pair.open(pack, false);
     defer pair.close();
@@ -3615,7 +3770,8 @@ pub fn sharedRows(comptime P: type, comptime pack: anytype) !void {
     // The furthest a tie may move the middle part. Seen: 0.035 on the text of twins. The planted faults: 0.73 and 1.32.
     const tie = 0.1;
     var bad = false;
-    for ([_]usize{ 460, 1024, 1100, 1996, 2497, 2996, 3501, 3857, 4189 }) |n| {
+    for ([_]usize{ 460, 1024, 1100, 1996, 2305, 2497, 2832, 2996, 3501, 3841, 3857, 4112, 4189 }) |n| {
+        table.short_span = n % dsv41.SPAN != 0 and n % dsv41.SPAN <= dsv41.region_rows;
         var d: [forms.len][texts][2]f64 = undefined;
         for (0..texts) |t| {
             var ids: [4189]u32 = undefined;

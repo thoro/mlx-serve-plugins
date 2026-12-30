@@ -24,6 +24,7 @@ const early_work = @import("src/deepseek_v41/start.zig");
 const narrow = @import("src/deepseek_v41/narrow.zig");
 const group_index = @import("src/deepseek_v41/group_index.zig");
 const few_rows = @import("src/deepseek_v41/prompt/few_rows.zig");
+const last_rows = @import("src/deepseek_v41/prompt/last_rows.zig");
 const ride_rounds = @import("src/deepseek_v41/prompt/ride_rounds.zig");
 const held_rows = @import("src/deepseek_v41/prompt/held_rows.zig");
 const one_buffer = @import("src/deepseek_v41/prompt/one_buffer.zig");
@@ -555,15 +556,18 @@ const Beside = packed struct(u8) {
     };
 };
 
-/// The index setting occupied a byte on its own. Both fields keep a code for an invalid value.
+/// The index setting occupied a byte on its own. All fields keep a code for an invalid value.
 const IndexAndRide = packed struct(u8) {
     index: u2,
     ride: u2,
-    _: u4 = 0,
+    last: u2,
+    short_span: u2,
 
     const names = .{
         .{ "index", "DSV41TP_INDEX" },
         .{ "ride", "DSV41TP_RIDE_ROUNDS" },
+        .{ "last", "DSV41TP_LAST_ROWS" },
+        .{ "short_span", "DSV41TP_SHORT_SPAN" },
     };
 };
 
@@ -607,7 +611,12 @@ fn agreeToLoad(mine: Readiness, drafts: bool, out: *Verdict) !?usize {
     const few = narrow.read();
     const ahead = gap.read();
     const grouped = early_work.readTogether();
-    const by_kind: IndexAndRide = .{ .index = @truncate(group_index.read()), .ride = @truncate(ride_rounds.read()) };
+    const by_kind: IndexAndRide = .{
+        .index = @truncate(group_index.read()),
+        .ride = @truncate(ride_rounds.read()),
+        .last = @truncate(last_rows.read()),
+        .short_span = @truncate(prompt_forms.readShortSpan()),
+    };
     const switches = [4]u8{ early, few, ahead, grouped };
     const third: More = .{ .rows_once = @truncate(prefix_cache.read()), .whole_tail = @truncate(whole_tail.read()), .drawn = @truncate(drawn.read()), .index_shared = @truncate(group_index.readShared()) };
     const later: Later = .{
@@ -768,7 +777,8 @@ fn forwardOne(mp: *anyopaque, f: *const abi.Forward, company: ?*const ride_round
         const held = m.at(slots[0], positions[0]);
         const hist: []const u32 = if (fresh) &.{} else held.?.hist.items;
         const body = if (held) |st| st.prefix.body(positions[0], ids) else ids.len - 1;
-        break :blk checkRanksAgree(ids, pics.keys, f.logits, dsv41.firstWhole(m.mdl, hist, positions[0], ids[0 .. body + 1])) catch |e| {
+        const chunked = body + riders(m, f.logits, positions[0], ids, body);
+        break :blk checkRanksAgree(ids, pics.keys, f.logits, dsv41.firstWhole(m.mdl, hist, positions[0], ids[0..chunked])) catch |e| {
             std.log.err("dsv41_tp: the ranks do not hold the same prompt: {t}", .{e});
             return Verdict.named(.failed, @errorName(e));
         };
@@ -1682,18 +1692,38 @@ fn runArmed(m: *Model, f: *const abi.Forward, slot: u32, ids: []const u32, pos: 
     return run(m, slot, ids, pos, f.logits, whole, progress, pics, company);
 }
 
+/// How many of a prompt step's rows behind the `prefix` that runs in chunks ride in the last one (last_rows.zig): all or none.
+fn riders(m: *const Model, want: abi.Logits, pos: usize, ids: []const u32, prefix: usize) usize {
+    if (!last_rows.on() or want == .all_rows) return 0;
+    // An image token without its picture is text in a step of its own.
+    if (m.mdl.imageRows(ids[prefix..]) > 0) return 0;
+    return if (dsv41.lastRide(m.mdl, pos, prefix, ids.len)) ids.len - prefix else 0;
+}
+
 /// The host can re-enter for other slots, so only hold the prompt state, never a pointer into the slots map.
 const LastChunk = struct {
     mdl: *dsv41.Dsv41Model,
     st: *dsv41.State,
     ids: []const u32,
+    cut: ?usize,
+    logits: ?A = null,
 
     fn go(ctx: *anyopaque) anyerror!void {
         const c: *LastChunk = @ptrCast(@alignCast(ctx));
-        try dsv41.extendPrompt(c.mdl, gpa, c.st, c.ids, 1, .{});
+        try c.extend(.{});
+    }
+
+    fn extend(c: *LastChunk, pics: images.Rows) !void {
+        if (c.cut) |at| {
+            try c.st.cutAt(c.mdl, at);
+            c.logits = try dsv41.extendLast(c.mdl, gpa, c.st, c.ids, pics);
+        } else try dsv41.extendPrompt(c.mdl, gpa, c.st, c.ids, 1, pics);
     }
 
     fn inCompany(c: *LastChunk, company: *const ride_rounds.Company, behind: bool, draft_picks: A) !void {
+        errdefer if (c.logits) |x| {
+            _ = mlx.mlx_array_free(x);
+        };
         if (behind or draft_picks.ctx != null) {
             // A short continuation may have skipped the prompt gather. Finish the drafts' exchanges
             // and any earlier chunks before handing over the link, keeping the picks for the round.
@@ -1719,8 +1749,8 @@ fn companyFor(m: *const Model, st: *const dsv41.State, company: ?*const ride_rou
     return c;
 }
 
-/// One slot's rows at `pos`. A fresh prompt runs as the server's own pair runs it: every id but the last in chunks, the last
-/// as a step of its own, with the ids before it from where the host saves the prompt (`prefix.Capture.at`). `whole`: as
+/// One slot's rows at `pos`. A fresh prompt normally runs to the capture point in chunks, then the remaining ids
+/// as a step of their own. When those ids ride, take the snapshot inside the extended final chunk. `whole`: as
 /// `dsv41.armPrompt`'s. `pics`: the rows of the ids' picture positions.
 fn run(m: *Model, slot: u32, ids: []const u32, pos: usize, want: abi.Logits, whole: bool, progress: ?*u64, pics: images.Rows, company: ?*const ride_rounds.Company) !A {
     const mdl = m.mdl;
@@ -1732,16 +1762,26 @@ fn run(m: *Model, slot: u32, ids: []const u32, pos: usize, want: abi.Logits, who
     defer sc.deinit();
     var at: usize = 0;
     var left = pics;
+    var joined: ?A = null;
     if ((pos == 0 or pending.len != 0) and want != .all_rows) {
         const prefix = st.prefix.body(pos, ids);
-        try dsv41.armPrompt(mdl, st, if (pending.len != 0) pending[0 .. pos + prefix + 1] else ids, whole);
-        while (at < prefix) {
-            const end = dsv41.chunkEnd(mdl, pos + at, pos + prefix) - pos;
+        const rode = riders(m, want, pos, ids, prefix);
+        const chunked = prefix + rode;
+        defer if (rode > 0) st.dropCut();
+        errdefer if (joined) |x| {
+            _ = mlx.mlx_array_free(x);
+        };
+        try dsv41.armPrompt(mdl, st, if (pending.len != 0) pending[0..@min(pending.len, pos + chunked + 1)] else ids, pos + chunked, whole);
+        while (at < chunked) {
+            const end = dsv41.chunkEnd(mdl, pos + at, pos + chunked) - pos;
             const chunk, left = try left.split(&sc, if (left.keys.len > 0) mdl.imageRows(ids[at..end]) else 0);
-            const host = if (end == prefix and pics.keys.len == 0) companyFor(m, st, company, end - at) else null;
-            if (host) |c| {
-                var last: LastChunk = .{ .mdl = mdl, .st = st, .ids = ids[at..end] };
-                try last.inCompany(c, at != 0, m.ahead.picked);
+            if (end == chunked) {
+                var last: LastChunk = .{ .mdl = mdl, .st = st, .ids = ids[at..end], .cut = if (rode > 0) pos + prefix else null };
+                const host = if (pics.keys.len == 0) companyFor(m, st, company, end - at) else null;
+                if (host) |c| {
+                    try last.inCompany(c, at != 0, m.ahead.picked);
+                } else try last.extend(chunk);
+                joined = last.logits;
             } else try dsv41.extendPrompt(mdl, gpa, st, ids[at..end], prefix + 1 - end, chunk);
             at = end;
             if (progress) |p| @atomicStore(u64, p, at, .monotonic);
@@ -1749,8 +1789,9 @@ fn run(m: *Model, slot: u32, ids: []const u32, pos: usize, want: abi.Logits, who
         // A body of one token runs as a plain step does. What is saved of the prompt has its windows written.
         try dspark.catchUp(mdl, gpa, &.{st});
         try st.prefix.finish(m, m.s, st);
+        if (rode > 0) last_rows.note(rode);
     } else if (pending.len != 0) st.prefix.deinit();
-    const logits = try (if (want == .all_rows) dsv41.extendAll(mdl, gpa, st, ids, left) else dsv41.extendLast(mdl, gpa, st, ids[at..], left));
+    const logits = joined orelse try (if (want == .all_rows) dsv41.extendAll(mdl, gpa, st, ids, left) else dsv41.extendLast(mdl, gpa, st, ids[at..], left));
     if (progress) |p| @atomicStore(u64, p, ids.len, .monotonic);
     return handOut(m, logits, want);
 }
@@ -2015,6 +2056,8 @@ test "dsv41_tp: one rank's refusal refuses the load on both, by name, before a w
     defer early_work.set(false);
     defer narrow.set(false);
     defer group_index.set(false);
+    defer last_rows.set(false);
+    defer prompt_forms.short_span = false;
     defer ride_rounds.set(true);
     defer few_rows.set(false);
     defer held_rows.set(false);
@@ -2072,6 +2115,16 @@ test "dsv41_tp: one rank's refusal refuses the load on both, by name, before a w
     try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
     try testing.expectEqual(Verdict.Code.unsupported, out.code);
     try testing.expect(std.mem.indexOf(u8, out.why.slice(), "DSV41TP_RIDE_ROUNDS") != null);
+    out = .ok;
+    dist.all_gather = fakeGatherAt(check_words - 3, 1 << 12);
+    try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
+    try testing.expectEqual(Verdict.Code.unsupported, out.code);
+    try testing.expect(std.mem.indexOf(u8, out.why.slice(), "DSV41TP_LAST_ROWS") != null);
+    out = .ok;
+    dist.all_gather = fakeGatherAt(check_words - 3, 1 << 14);
+    try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
+    try testing.expectEqual(Verdict.Code.unsupported, out.code);
+    try testing.expect(std.mem.indexOf(u8, out.why.slice(), "DSV41TP_SHORT_SPAN") != null);
     inline for ([_][]const u8{ "DSV41TP_ROWS_ONCE", "DSV41TP_WHOLE_TAIL", "DSV41TP_DRAWN", "DSV41TP_INDEX_SHARED" }, 0..) |x, i| {
         out = .ok;
         dist.all_gather = fakeGatherAt(check_words - 3, 1 << (16 + 2 * i));
@@ -2283,6 +2336,8 @@ test "dsv41_tp: two Macs that would pick different kernels refuse the load by na
     defer early_work.set(false);
     defer narrow.set(false);
     defer group_index.set(false);
+    defer last_rows.set(false);
+    defer prompt_forms.short_span = false;
     defer ride_rounds.set(true);
     defer few_rows.set(false);
     defer held_rows.set(false);
@@ -2438,6 +2493,26 @@ test "dsv41_tp ride merge: 16 writers times 3 on the Engram trunk with all forms
     try pair_test.rideMerge(Driven, fixture.v41EngramDsparkFiles);
 }
 
+test "dsv41_tp last rows: a pair's prompts with them in the pass before leave the states and logits of a pass of their own" {
+    try pair_test.lastRows(Driven, fixture.v41EngramDsparkFiles, "fixtures/last_rows_engram.bin");
+}
+
+test "dsv41_tp last rows: the same on the release kernels" {
+    try pair_test.lastRows(Driven, fixture.v41ReleaseDsparkFiles, "fixtures/last_rows_release.bin");
+}
+
+test "dsv41_tp last rows: in exact arithmetic they leave what a pass of their own leaves" {
+    try pair_test.lastRowsExact(Driven, fixture.v41EngramDsparkFiles, "fixtures/last_rows_engram.bin", false);
+}
+
+test "dsv41_tp last rows: the same in exact arithmetic on the release's pack" {
+    try pair_test.lastRowsExact(Driven, fixture.v41ReleaseDsparkFiles, "fixtures/last_rows_release.bin", true);
+}
+
+test "dsv41_tp last rows: the measure lets rounding pass and stops a replay that is too short" {
+    try pair_test.lastRowsRounded(Driven, fixture.v41EngramDsparkFiles, "fixtures/last_rows_engram.bin", 1);
+}
+
 test "dsv41_tp ride rounds: a round inside a prompt's last chunk leaves every request where its own pass does" {
     try pair_test.rideRounds(Driven, fixture.v41EngramDsparkFiles, "fixtures/ride_rounds_engram.bin");
 }
@@ -2498,7 +2573,7 @@ test "dsv41_tp start: layer 0 can run ahead behind a prompt of any length" {
     for ([_]usize{ 5, 40 }) |n| {
         // As a restored prompt's tail, which reads no table here.
         st.n = 1;
-        try dsv41.armPrompt(&mdl, &st, ids[0..n], false);
+        try dsv41.armPrompt(&mdl, &st, ids[0..n], n - 1, false);
         try testing.expectEqual(n > dsv41.region_rows, st.armed != null);
         st.n += n;
         try testing.expect(dsv41.canBegin(&mdl, &st));
@@ -2808,6 +2883,7 @@ test {
     _ = few_rows;
     _ = held_rows;
     _ = one_buffer;
+    _ = last_rows;
     _ = prompt_forms;
     _ = whole_tail;
     _ = @import("src/gather_qmm_nax.zig");
@@ -3415,4 +3491,71 @@ test "prompt exchange: NAX release pair logits and state" {
 
 test "prompt exchange: logits and state of a short pass the Macs share, in five random texts, and two planted faults" {
     try pair_test.sharedRows(Driven, fixture.v41ReleaseFiles);
+}
+
+test "dsv41_tp last rows: the state cut out behind them is the one kept before them, and both go on alike" {
+    const h = table.cache.aux.?;
+    var p: abi.Parsed = .{};
+    try parsedFixture(&p);
+    defer config.freeParsed(&p);
+    var mdl: dsv41.Dsv41Model = undefined;
+    var m = bareModel(&mdl, config.of(&p));
+    defer _ = mlx.mlx_stream_free(m.s);
+    var stages: [2]dsv41.Layer = undefined;
+    mdl.dspark = .{ .stages = &stages, .targets = &.{}, .block = 3, .heads = undefined };
+    defer m.slots.deinit(gpa);
+    defer prefix_cache.set(true);
+    var tokens: [320]u32 = undefined;
+    for (&tokens, 0..) |*v, i| v.* = @intCast((i * 13 + 5) % 97);
+    const slack = dsv41.RING_SLACK;
+    for ([_]bool{ true, false }) |once| for ([_]usize{ 1, 61, 62, 287 }) |at| for ([_]usize{ 1, 4, slack, slack + 1 }) |behind| {
+        prefix_cache.set(once);
+        const text = tokens[0 .. at + behind];
+        var kept: [2]abi.Handle = @splat(null);
+        defer for (kept) |k| h.free(&m, k);
+        var ends: [2]u64 = undefined;
+        for (&kept, &ends, 0..) |*k, *end, rides| {
+            const slot: u32 = @intCast(1 + rides);
+            try testing.expect(h.begin_prompt_at.?(&m, slot, .of(text), .{}, 0, at).isOk());
+            const st = m.at(slot, 0).?;
+            if (rides == 1) try st.cutAt(&mdl, at);
+            for (text, 0..) |id, i| {
+                if (rides == 0 and i == at) try st.prefix.finish(&m, m.s, st);
+                if (st.cut) |*c| for (0..mdl.n_layers) |li| {
+                    const comp = st.layers[li].comp orelse continue;
+                    var sc = dsv41.Scope.init(gpa, m.s);
+                    defer sc.deinit();
+                    // What `draft_test.step` pools.
+                    const value = try sc.f(@floatFromInt(@as(usize, id) * 64 + li));
+                    try c.mark(&sc, li, m.cfg.dsv4_compress_ratios[li], try sc.broadcast(value, &.{ 1, @intCast(2 * comp.width) }), i);
+                };
+                try prefixTestStep(&m, st, id);
+            }
+            if (rides == 1) try st.prefix.finish(&m, m.s, st);
+            st.dropCut();
+            try testing.expect(h.snapshot(&m, slot, k).isOk() and k.* != null);
+            var info: abi.AuxSnapshotInfo = .{};
+            try testing.expect(h.describe(&m, k.*, &info).isOk());
+            try testing.expectEqualSlices(u32, text[0..at], info.ids.slice());
+            end.* = try draft_test.digest(&mdl, st);
+        }
+        try testing.expectEqual(ends[0], ends[1]);
+        // The requests above still hold the rows, then nobody else does.
+        for ([_]bool{ true, false }) |shared| {
+            if (!shared) for ([_]u32{ 1, 2 }) |slot| releaseSlot(&m, slot);
+            var found: [2][2]u64 = undefined;
+            for (kept, &found, 5..) |k, *f, slot| {
+                try testing.expect(h.restore_at(&m, @intCast(slot), k, at).isOk());
+                const st = m.at(@intCast(slot), at).?;
+                f[0] = try draft_test.digest(&mdl, st);
+                for (0..9) |i| try prefixTestStep(&m, st, @intCast(70 + i));
+                f[1] = try draft_test.digest(&mdl, st);
+                releaseSlot(&m, @intCast(slot));
+            }
+            // One row more than the rings' slack writes over the window's first.
+            const whole = behind <= slack or at + behind <= m.cfg.sliding_window + slack;
+            try testing.expectEqual(whole, found[0][0] == found[1][0]);
+            try testing.expect(!whole or found[0][1] == found[1][1]);
+        }
+    };
 }
