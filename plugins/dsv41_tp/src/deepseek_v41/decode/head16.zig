@@ -91,13 +91,13 @@ pub const Kernels = struct {
 pub const Own = struct {
     /// `[n, k]`, in the pack's type.
     w: A,
-    /// Null: MLX's product serves, whose BF16 sums leave as BF16.
+    /// Null: MLX's product serves, whose sums end in BF16.
     kern: ?*const Kernels = null,
 
-    /// The scores `[rows, n]` of the normed rows `x`.
+    /// The scores `[rows, n]` of the normed rows `x`, f32 also behind MLX's product: the ranks send each other parts of one type, whichever has served.
     pub fn scores(o: *const Own, sc: *Scope, x: A) !A {
         if (o.kern) |k| if (try k.scores(sc, o.w, x)) |y| return y;
-        return sc.matmul(x, try sc.t2(o.w));
+        return sc.astype(try sc.matmul(x, try sc.t2(o.w)), .float32);
     }
 };
 
@@ -110,6 +110,24 @@ test "dsv41_tp head: the setting is 0 or 1" {
         try testing.expectEqual(0, read());
         try testing.expect(!rounded());
     }
+}
+
+test "dsv41_tp head: the scores are f32 whatever serves, so that the ranks' parts have one type" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var sc = Scope.init(testing.allocator, s);
+    defer sc.deinit();
+    const one = struct {
+        fn like(c: *Scope, rows: c_int) !A {
+            return c.astype(try c.ones(&.{ rows, 256 }, .float32), .bfloat16);
+        }
+    };
+    // 33 columns are not for the kernels.
+    const own: Own = .{ .w = try one.like(&sc, 33) };
+    const y = try own.scores(&sc, try one.like(&sc, 2));
+    try testing.expect(ends.is(y, .float32, &.{ 2, 33 }));
+    try dsv41.evalAll(&.{y});
+    for (mlx.mlx_array_data_float32(y).?[0..66]) |v| try testing.expectEqual(256, v);
 }
 
 /// `[rows, k]` numbers of `spread` in BF16.
