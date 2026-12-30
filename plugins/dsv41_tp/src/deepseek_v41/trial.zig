@@ -13,6 +13,7 @@ pub const Form = enum(u4) {
     draft_out = 5,
     ride_half = 6,
     early_inputs = 7,
+    full_window = 14,
     dummy = 15,
 };
 
