@@ -4,6 +4,7 @@
 const std = @import("std");
 const kit = @import("mlx_serve");
 const l = @import("launch.zig");
+const single = @import("expert_blocks.zig");
 const after = @import("../rows.zig").after;
 const forms = @import("../forms.zig");
 
@@ -385,6 +386,55 @@ pub fn makeRow(g: *Graph, w: *const Weights) !usize {
     return 1;
 }
 
+// Local choice only: the loader preserves every word and neither path adds a link call.
+pub var prompt_blocks = true;
+
+pub fn loadPromptBlocks() void {
+    prompt_blocks = enabled(if (std.c.getenv("HY41TP_PROMPT_BLOCKS")) |v| std.mem.span(v) else null);
+}
+
+fn enabled(value: ?[]const u8) bool {
+    return !std.mem.eql(u8, value orelse return true, "0");
+}
+
+fn promptBanks(w: *const Weights) ?Blocks {
+    if (w.bits != 4 or !prompt_blocks) return null;
+    return w.blocks;
+}
+
+test "hy41_tp prompt blocks: choose a sorted bank at each call, falling back without blocks" {
+    const t = std.testing;
+    const was = prompt_blocks;
+    defer prompt_blocks = was;
+    var w: Weights = undefined;
+    w.bits = 4;
+    w.blocks = null;
+    prompt_blocks = enabled(null);
+    try t.expect(prompt_blocks and promptBanks(&w) == null);
+    w.blocks = .{ .gate_up = undefined, .down = undefined };
+    try t.expect(promptBanks(&w) != null);
+    prompt_blocks = enabled("0");
+    try t.expect(promptBanks(&w) == null);
+    prompt_blocks = enabled("1");
+    try t.expect(promptBanks(&w) != null);
+    w.bits = 8;
+    try t.expect(promptBanks(&w) == null);
+}
+
+fn sortedBlocks(g: *Graph, b: Blocks, d: Shape, input: Array, by: Array, row: Array, table: Array, limit: c_int) !?Array {
+    var tmp = g.scope();
+    defer tmp.deinit();
+    const shape = [_]c_int{ d.experts, 2 * d.n, -1 };
+    const pair: l.Packed = .{
+        .w = try tmp.reshape(b.gate_up.w, &shape),
+        .scales = try tmp.reshape(b.gate_up.scales, &shape),
+        .biases = try tmp.reshape(b.gate_up.biases, &shape),
+    };
+    const act = (try single.sorted(&tmp, input, pair, by, row, table, limit)) orelse return null;
+    const parts = (try single.sorted(&tmp, act, b.down, by, null, table, 0)) orelse return null;
+    return try g.keep(parts);
+}
+
 /// A prompt's, expert by expert. Null where one of the kit's kernels does not hold what it checks on its first use.
 fn sorted(g: *Graph, w: *const Weights, d: Shape, x: Array, ids: Array) !?Parts {
     const moe = kit.blocks.moe;
@@ -393,10 +443,14 @@ fn sorted(g: *Graph, w: *const Weights, d: Shape, x: Array, ids: Array) !?Parts 
     const place = try g.adopt(sort.inverse);
     const by = try g.adopt(sort.sorted);
     const row = try g.adopt(sort.lhs);
+    const table = try kit.blocks.hc.hc_prefill.sigmoidTable(g.s);
+    const input = try g.reshape(x, &.{ d.r, 1, d.k });
+    if (promptBanks(w)) |b| {
+        if (try sortedBlocks(g, b, d, input, by, row, table, @intFromFloat(w.limit))) |parts| return .{ .parts = parts, .place = place };
+    }
     var bank: [3]Array = undefined;
     for ([_]Array{ w.gate_up.w, w.gate_up.scales, w.gate_up.biases }, &bank) |a, *o| o.* = try g.reshape(a, &.{ d.experts, 2 * d.n, -1 });
-    const table = try kit.blocks.hc.hc_prefill.sigmoidTable(g.s);
-    const act = (try moe.gather_qmm_nax.sortedGateUpFused(try g.reshape(x, &.{ d.r, 1, d.k }), row, bank[0], bank[1], bank[2], by, table, @intFromFloat(w.limit), bits, l.Packed.group, false, true, g.s)) orelse return null;
+    const act = (try moe.gather_qmm_nax.sortedGateUpFused(input, row, bank[0], bank[1], bank[2], by, table, @intFromFloat(w.limit), bits, l.Packed.group, false, true, g.s)) orelse return null;
     const parts = (try moe.gather_qmm_nax.sortedGatherPrompt(try g.adopt(act), w.down.w, w.down.scales, w.down.biases, by, bits, l.Packed.group, false, true, g.s)) orelse return null;
     return .{ .parts = try g.adopt(parts), .place = place };
 }
