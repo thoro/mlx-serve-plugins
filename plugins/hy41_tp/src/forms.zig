@@ -41,7 +41,7 @@ pub const Form = enum(u5) {
     few_splits = 19,
     /// Rounds of several users: `attn_out` and `kv_row` with a shorter dependent path, the same words (`fast/attn.zig`).
     short_path = 20,
-    /// Trial: the router of 33 to 192 rows from its BF16 numbers on the matrix units (`fast.router_wide`). Another rounding.
+    /// Trial: the router of 33 to 384 rows from its BF16 numbers on the matrix units (`fast.router_wide`). Another rounding.
     wide_router = 22,
     /// Rounds of 5 to 32 users with a temperature: the next drafts are drawn at a round's end, not when the server calls again (`Rounds.drawAhead`).
     drafter_behind = 26,

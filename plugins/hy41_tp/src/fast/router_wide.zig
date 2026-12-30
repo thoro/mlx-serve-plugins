@@ -8,7 +8,7 @@ const forms = @import("../forms.zig");
 
 /// Up to 32 rows keep the words that each has alone (`affinities`).
 pub const least = 33;
-pub const most = experts.decode_rows;
+pub const most = 2 * experts.decode_rows;
 /// Parts of K, a simdgroup each: `SPLIT` in the text.
 const split = 4;
 

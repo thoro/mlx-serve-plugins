@@ -42,7 +42,7 @@ test "hy41_tp gpu router_wide: every width gives the float64 sums to F32's round
     const w = try host.normal(bank * hidden, 0.02);
     const x = try host.normal(wide.most * hidden, 1);
     // Whole tiles, half ones (up to 16 rows) and single rows behind them.
-    for ([_]usize{ 33, 48, 49, 64, 97, 126, 128, 144, 161, 192 }) |rows| {
+    for ([_]usize{ 33, 48, 49, 64, 97, 126, 128, 144, 161, 192, 257, 384 }) |rows| {
         errdefer std.debug.print("{d} rows\n", .{rows});
         var g = l.Graph.init(t.allocator, tk.stream());
         defer g.deinit();
@@ -76,12 +76,12 @@ test "hy41_tp gpu router_wide: without the lever a pass has today's picks and we
     var host = tk.Host.init(22);
     defer host.deinit();
     const w = try host.normal(bank * hidden, 0.02);
-    const x = try host.normal(193 * hidden, 1);
+    const x = try host.normal(385 * hidden, 1);
     const bias = try host.normal(bank, 0.05);
     var cfg: @import("../../config.zig").Config = undefined;
     cfg.num_experts_per_tok = experts.topk;
     cfg.routed_scaling_factor = 3.998;
-    for ([_]usize{ 32, 33, 128, 192, 193 }) |rows| {
+    for ([_]usize{ 32, 33, 128, 192, 384, 385 }) |rows| {
         errdefer std.debug.print("{d} rows\n", .{rows});
         var g = l.Graph.init(t.allocator, tk.stream());
         defer g.deinit();
@@ -113,13 +113,13 @@ test "hy41_tp gpu router_wide: without the lever a pass has today's picks and we
     }
 }
 
-test "hy41_tp router_wide: it is asked for by its lever alone, from 33 to 192 rows, and declines other numbers" {
+test "hy41_tp router_wide: it is asked for by its lever alone, from 33 to 384 rows, and declines other numbers" {
     const was = forms.own();
     defer forms.set(was);
     forms.set(forms.every);
-    for ([_]usize{ 1, 33, 128, 192 }) |rows| try t.expect(!wide.takes(rows));
+    for ([_]usize{ 1, 33, 128, 384 }) |rows| try t.expect(!wide.takes(rows));
     forms.set(forms.every | forms.mask(&.{.wide_router}));
-    for ([_]struct { usize, bool }{ .{ 0, false }, .{ 1, false }, .{ 32, false }, .{ 33, true }, .{ 192, true }, .{ 193, false }, .{ 2048, false } }) |c| try t.expectEqual(c[1], wide.takes(c[0]));
+    for ([_]struct { usize, bool }{ .{ 0, false }, .{ 1, false }, .{ 32, false }, .{ 33, true }, .{ 384, true }, .{ 385, false }, .{ 2048, false } }) |c| try t.expectEqual(c[1], wide.takes(c[0]));
     var g = l.Graph.init(t.allocator, tk.stream());
     defer g.deinit();
     const router = try g.zeros(&.{ bank, hidden }, .bfloat16);
