@@ -258,7 +258,7 @@ pub fn submit(m: *Model, gpa: std.mem.Allocator, states: []const *State, first: 
     return picked;
 }
 
-/// The next token and its position of each request of a round, int32 `[N]`, still on the GPU.
+/// A lone request's next token (int32 `[1]`) and its position (int32 scalar), still on the GPU.
 pub const Free = struct {
     id: A = none,
     pos: A = none,
@@ -267,102 +267,52 @@ pub const Free = struct {
         for ([_]*A{ &f.id, &f.pos }) |x| dsv41.hold(x, none);
     }
 
-    /// Whether both are what the host has for request `k`. They are computed by the time the drafts are.
-    pub fn is(f: *const Free, k: usize, id: u32, pos: usize) !bool {
+    /// Whether both are what the host has. They are computed by the time the drafts are.
+    pub fn is(f: *const Free, id: u32, pos: usize) !bool {
         try dsv41.evalAll(&.{ f.id, f.pos });
-        const i = (mlx.mlx_array_data_int32(f.id) orelse return error.NoData)[k];
-        const p = (mlx.mlx_array_data_int32(f.pos) orelse return error.NoData)[k];
+        const i = (mlx.mlx_array_data_int32(f.id) orelse return error.NoData)[0];
+        const p = (mlx.mlx_array_data_int32(f.pos) orelse return error.NoData)[0];
         return i == @as(i32, @bitCast(id)) and p == ci(pos);
     }
 };
 
-/// Whether a request that commits at least one token after `n` can draft from a `Free`: its window is full whatever
+/// Whether a lone request that commits at least one token after `n` can draft from a `Free`: its window is full whatever
 /// the round keeps, so only the position moves.
 pub fn canFree(m: *const Model, st: *const State, n: usize) bool {
     return st.ds.len == 0 or n + 1 >= m.cfg.sliding_window;
 }
 
-/// The verify of one request whose picks are on the GPU: its drafts, and the position of its first row.
-pub const Verified = struct { drafts: []const u32, n0: usize };
-
-/// The free tokens behind the verifies `of`, whose picks are `best` (int32, a row each): the pick after the last kept draft, by `round.kept`'s
-/// rule. A sampled row whose draw did not settle picks -1: the count ends there, and the host draws another token.
-pub fn freeAfter(sc: *Scope, best: []const A, of: []const Verified) !Free {
-    const N = of.len;
-    var most: usize = 1;
-    for (of) |v| most = @max(most, 1 + v.drafts.len);
-    var want: [round.max_slots * (round.max_drafts + 1)]i32 = undefined;
-    var row: [want.len]i32 = undefined;
-    var after: [round.max_slots]i32 = undefined;
-    @memset(want[0 .. N * most], -2); // no pick: the last row never agrees, nor what fills up a shorter verify
-    var lo: usize = 0;
-    for (of, 0..) |v, k| {
-        for (v.drafts, want[k * most ..][0..v.drafts.len]) |d, *w| w.* = ci(d);
-        for (row[k * most ..][0..most], 0..) |*r, j| r.* = ci(lo + @min(j, v.drafts.len));
-        after[k] = ci(v.n0 + 1);
-        lo += 1 + v.drafts.len;
-    }
-    const shape = [_]c_int{ ci(N), ci(most) };
-    const picks = if (N == 1) try sc.reshape(best[0], &shape) else try sc.take(try sc.concat(best, 0), try sc.ints(row[0 .. N * most], &shape), 0);
-    const same = try sc.op2(mlx.mlx_equal, picks, try sc.ints(want[0 .. N * most], &shape));
+/// The free token behind a verify of `drafts` at `n0`, whose picks are `best` (int32, a row each): the pick after the
+/// last kept draft, by `round.kept`'s rule. A sampled row whose draw did not settle picks -1: the count ends there, and the host draws another token.
+pub fn freeAfter(sc: *Scope, best: A, drafts: []const u32, n0: usize) !Free {
+    var want: [round.max_drafts + 1]i32 = undefined;
+    for (drafts, want[0..drafts.len]) |d, *w| w.* = ci(d);
+    want[drafts.len] = -2; // no pick: the last row never agrees
+    const rows = drafts.len + 1;
+    const flat = try sc.reshape(best, &.{ci(rows)});
+    const same = try sc.op2(mlx.mlx_equal, flat, try sc.ints(want[0..rows], &.{ci(rows)}));
     const kept = try sc.astype(try argmax(sc, try sc.sub(try sc.i(1), try sc.astype(same, .int32))), .int32);
-    return .{
-        .id = try sc.reshape(try sc.takeAlong(picks, try sc.expand(kept, 1), 1), &.{ci(N)}),
-        .pos = try sc.add(kept, try sc.ints(after[0..N], &.{ci(N)})),
-    };
+    return .{ .id = try sc.take(flat, try sc.reshape(kept, &.{1}), 0), .pos = try sc.add(kept, try sc.i(ci(n0 + 1))) };
 }
 
-/// `submit` for requests whose next tokens are still on the GPU. The rows of their open verifies all go into the windows first: those past the
-/// kept ones lie in the ring's slack.
-pub fn submitFree(m: *Model, gpa: std.mem.Allocator, states: []const *State, free: Free, B: usize) !A {
-    try commitWhole(m, gpa, states);
-    const none_yet: [round.max_slots]u32 = @splat(0);
-    const picked = try propose(m, gpa, states, none_yet[0..states.len], B, free, null);
+/// `submit` for a lone request whose next token is still on the GPU. The rows of `st`'s open verify all go into the
+/// windows first: those past the kept ones lie in the ring's slack.
+pub fn submitFree(m: *Model, gpa: std.mem.Allocator, st: *State, free: Free, B: usize) !A {
+    const v = &st.verify.?;
+    if (v.main.ctx != null) {
+        var sc = Scope.init(gpa, m.s);
+        defer sc.deinit();
+        if (v.rows == 1) try commitMain(&sc, m, st, v.main, v.n0) else try commitPrefix(&sc, m, st, v.main, v.n0);
+        try st.evalDrafter();
+        dsv41.hold(&v.main, none);
+    }
+    const picked = try propose(m, gpa, &.{st}, &.{0}, B, free, null);
     errdefer _ = mlx.mlx_array_free(picked);
     try dsv41.asyncEvalAll(&.{picked});
     return picked;
 }
 
-/// The rows of the states' open verifies, all of them, into the windows.
-pub fn commitWhole(m: *Model, gpa: std.mem.Allocator, states: []const *State) !void {
-    var sc = Scope.init(gpa, m.s);
-    defer sc.deinit();
-    var parts: [round.max_slots]Part = undefined;
-    var n: usize = 0;
-    for (states) |st| {
-        const v = &st.verify.?;
-        if (v.main.ctx == null) continue;
-        if (states.len > 1 and m.batch.kv_row != null) {
-            parts[n] = .{ .st = st, .main = v.main, .n = v.rows, .p0 = v.n0 };
-            n += 1;
-            continue;
-        }
-        if (v.rows == 1) try commitMain(&sc, m, st, v.main, v.n0) else try commitPrefix(&sc, m, st, v.main, v.n0);
-        try st.evalDrafter();
-    }
-    if (n > 0) try commitParts(&sc, m, parts[0..n]);
-    for (states) |st| dsv41.hold(&st.verify.?.main, none);
-}
-
-/// Where the GPU knows the requests' ends and the host does not: the ends, int32 `[N]`, and the place of each draft row, `[N * B]`.
-const Ends = struct {
-    at: A,
-    rows: A,
-
-    fn of(sc: *Scope, at: A, B: usize) !Ends {
-        var step: [round.max_drafts]i32 = undefined;
-        for (step[0..B], 0..) |*s, j| s.* = ci(j);
-        const rows = try sc.add(try sc.expand(at, 1), try sc.ints(step[0..B], &.{ 1, ci(B) }));
-        return .{ .at = at, .rows = try sc.reshape(rows, &.{ci(dim(at, 0) * B)}) };
-    }
-
-    /// Request `k`'s end, a scalar.
-    fn one(e: *const Ends, sc: *Scope, k: usize) !A {
-        return sc.take(e.at, try sc.i(ci(k)), 0);
-    }
-};
-
-/// `first` and the states' ends are read off the host's, or off `free`.
+/// `first` and the states' ends are read off the host's, or for a lone request off `free`.
 fn propose(m: *Model, gpa: std.mem.Allocator, states: []const *State, first: []const u32, B: usize, free: ?Free, plan: ?*const drawn.Plan) !A {
     const d = &m.dspark.?;
     const c = &m.cfg;
@@ -376,17 +326,12 @@ fn propose(m: *Model, gpa: std.mem.Allocator, states: []const *State, first: []c
         ids[i * B] = @intCast(t1);
     }
     const known = try sc.ints(ids[0 .. N * B], &.{ci(N * B)});
-    const all = if (free) |f| blk: {
-        if (B == 1) break :blk f.id;
-        const noise = try sc.slice(try sc.reshape(known, &.{ ci(N), ci(B) }), 1, 1, B);
-        break :blk try sc.reshape(try sc.concat(&.{ try sc.expand(f.id, 1), noise }, 1), &.{ci(N * B)});
-    } else known;
-    const ends_: ?Ends = if (free) |f| try .of(&sc, f.pos, B) else null;
+    const all = if (free) |f| (if (B == 1) f.id else try sc.concat(&.{ f.id, try sc.slice(known, 0, 1, B) }, 0)) else known;
     const emb = try m.embed.rows(&sc, all, m.act);
     var x = try sc.broadcast(try sc.expand(emb, 1), &.{ ci(N * B), ci(c.dsv4_hc_mult), ci(c.hidden_size) });
     var pre = try dsv41.onehotPre(&sc, m, N * B);
     for (d.stages, 0..) |*ly, si| {
-        x = try stage(&sc, m, ly, states, si, x, &pre, if (ends_) |*e| e else null);
+        x = try stage(&sc, m, ly, states, si, x, &pre, if (free) |f| f.pos else null);
         try dsv41.asyncEvalAll(&.{ x, pre });
     }
     return sc.out(try pickIds(&sc, m, try dsv41.hcCollapse(&sc, x, pre), if (free) |f| f.id else try sc.ints(@ptrCast(first), &.{ci(N)}), plan));
@@ -406,7 +351,7 @@ pub fn read(picked: A, blocks: []const ?*round.Block, B: usize) !void {
     }
 }
 
-fn stage(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si: usize, x: A, pre: *A, end: ?*const Ends) !A {
+fn stage(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si: usize, x: A, pre: *A, end: ?A) !A {
     var sa: dsv41.Split = undefined;
     const ao = try attention(sc, m, ly, states, si, x, pre.*, &sa, end);
     const y = try dsv41.tpSum(sc, m, ao);
@@ -423,9 +368,9 @@ fn stage(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si: us
 }
 
 /// Draft positions are contiguous within each slot. A launch can cross a slot boundary,
-/// but every query attends to its own committed window and its entire proposal block. `end`: the states', where the
-/// host does not know them yet.
-fn attention(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si: usize, x: A, pre: A, sa: *dsv41.Split, end: ?*const Ends) !A {
+/// but every query attends to its own committed window and its entire proposal block. `end`: a lone state's, where the
+/// host does not know it yet.
+fn attention(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si: usize, x: A, pre: A, sa: *dsv41.Split, end: ?A) !A {
     const n = dim(x, 0);
     const B = @divExact(n, states.len);
     const few = (states.len > 1 or gap.on().joined) and n <= dsv41.region_rows;
@@ -433,10 +378,9 @@ fn attention(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si
     var at: [dsv41.region_rows]usize = undefined;
     var fused: [dsv41.region_rows]dsv41.FusedRows = undefined;
     if (few) for (states, 0..) |st, i| {
-        for (at[i * B ..][0..B], 0..) |*pos, j| pos.* = st.n + j;
+        for (at[i * B ..][0..B], 0..) |*pos, j| pos.* = if (end == null) st.n + j else j;
     };
-    const given: ?A = if (end) |e| e.rows else null;
-    const runs = if (few) try batch.fusedProjections(sc, m, ly, at[0..n], given, x, pre, sa, &fused) else null;
+    const runs = if (few) try batch.fusedProjections(sc, m, ly, at[0..n], end, x, pre, sa, &fused) else null;
     const rows: dsv41.Proj = if (runs) |parts| blk: {
         var q: [dsv41.region_rows]A = undefined;
         var kv: [dsv41.region_rows]A = undefined;
@@ -458,10 +402,10 @@ fn attention(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si
         for (states, 0..) |st, i| {
             for (positions[i * B ..][0..B], 0..) |*p, j| p.* = ci(st.n + j);
         }
-        const pos = given orelse try sc.ints(positions[0..n], &.{ci(n)});
+        const pos = try sc.ints(positions[0..n], &.{ci(n)});
         const q = try dsv41.ropeQatOn(sc, m, m.batch.rope.?, rows.q, m.rope_plain.fwd, pos, 1.0, null, null);
         const kv = try dsv41.kvRowOn(sc, m, m.batch.kv_row.?, ly, m.rope_plain.fwd, rows.kv, pos);
-        const normalized = try groupHeads(sc, m, ly, states, si, q, kv, B, end);
+        const normalized = try groupHeads(sc, m, ly, states, si, q, kv, B);
         const joined = try dsv41.ropeQatOn(sc, m, m.batch.rope.?, normalized, m.rope_plain.inv, pos, 1.0, null, null);
         return dsv41.attnOutRoped(sc, m, ly, joined);
     }
@@ -472,9 +416,9 @@ fn attention(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si
             .kv = try sc.slice(rows.kv, 0, i * B, (i + 1) * B),
             .qr = none,
         };
-        const pj = if (runs != null) mine else try dsv41.ropeProj(sc, m, ly, m.rope_plain.fwd, mine, if (end) |e| try e.one(sc, i) else try sc.i(ci(st.n)));
+        const pj = if (runs != null) mine else try dsv41.ropeProj(sc, m, ly, m.rope_plain.fwd, mine, end orelse try sc.i(ci(st.n)));
         const window: usize = m.cfg.sliding_window;
-        const seen = if (end) |e| try st.ds[si].readBefore(sc, try e.one(sc, i), window) else try st.ds[si].read(sc, st.n - @min(st.n, window), st.n);
+        const seen = if (end) |e| try st.ds[si].readBefore(sc, e, window) else try st.ds[si].read(sc, st.n - @min(st.n, window), st.n);
         block.* = try blockScores(sc, m, ly, seen, pj);
     }
     if (few) {
@@ -486,16 +430,16 @@ fn attention(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si
             .l = block.sum,
             .splits = 1,
         };
-        if (try batch.fusedOutput(sc, m, ly, at[0..n], given, parts[0..states.len])) |ao| {
+        if (try batch.fusedOutput(sc, m, ly, at[0..n], end, parts[0..states.len])) |ao| {
             if (states.len == 1 and runs != null) gap.counts().joined += 1;
             return ao;
         }
     }
     var heads: [round.max_slots]A = undefined;
-    for (states, blocks[0..states.len], heads[0..states.len], 0..) |st, block, *h, i| {
+    for (states, blocks[0..states.len], heads[0..states.len]) |st, block, *h| {
         const total = try sc.add(block.sum, try sc.op1(mlx.mlx_exp, try sc.sub(ly.sink, block.top)));
         const normalized = try sc.astype(try sc.div(block.acc, total), m.act);
-        h.* = try dsv41.ropeTail(sc, m, normalized, m.rope_plain.inv, if (end) |e| try e.one(sc, i) else try sc.i(ci(st.n)), 1.0);
+        h.* = try dsv41.ropeTail(sc, m, normalized, m.rope_plain.inv, end orelse try sc.i(ci(st.n)), 1.0);
     }
     const joined = try sc.concat(heads[0..states.len], 0);
     return dsv41.attnOutRoped(sc, m, ly, joined);
@@ -503,28 +447,24 @@ fn attention(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si
 
 /// The stage's attention for a group, its slots grouped by committed window length. One matrix
 /// per slot, with B queries sharing its window and its entire proposal block.
-fn groupHeads(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si: usize, q: A, kv: A, B: usize, end: ?*const Ends) !A {
+fn groupHeads(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si: usize, q: A, kv: A, B: usize) !A {
     const H = dim(q, 1);
     const D = dim(q, 2);
     var heads: [round.max_slots]A = undefined;
     var count: usize = 0;
     var lo: usize = 0;
     while (lo < states.len) {
-        // Where the host does not know the ends, every window is full (`canFree`).
-        const window = if (end != null) m.cfg.sliding_window else @min(states[lo].n, m.cfg.sliding_window);
+        const window = @min(states[lo].n, m.cfg.sliding_window);
         var hi = lo;
         // Two contiguous views suffice even across the end of a ring. Combine
         // all views in a single concatenation instead of gathering each ring.
         var pieces: [3 * round.max_slots]A = undefined;
         var k: usize = 0;
-        while (hi < states.len and (end != null or @min(states[hi].n, m.cfg.sliding_window) == window)) : (hi += 1) {
+        while (hi < states.len and @min(states[hi].n, m.cfg.sliding_window) == window) : (hi += 1) {
             const st = states[hi];
             const ring = &st.ds[si];
             std.debug.assert(window <= ring.cap);
-            if (end) |e| {
-                pieces[k] = try ring.readBefore(sc, try e.one(sc, hi), window);
-                k += 1;
-            } else if (window != 0) {
+            if (window != 0) {
                 const start = (st.n - window) % ring.cap;
                 const len = @min(window, ring.cap - start);
                 pieces[k] = try sc.slice(ring.buf, 0, start, start + len);
@@ -763,9 +703,9 @@ test "dsv41_tp rows, gaps: the GPU's count, token and place are the host's for 1
         };
         const kept = round.kept(best[0..rows], drafts[0 .. rows - 1]);
         try t.expectEqual(stop, kept);
-        const free = try freeAfter(&sc, &.{try sc.ints(best[0..rows], &.{ci(rows)})}, &.{.{ .drafts = drafts[0 .. rows - 1], .n0 = n0 }});
-        try t.expect(try free.is(0, @bitCast(best[kept]), n0 + 1 + kept));
-        try t.expect(!try free.is(0, @bitCast(best[kept]), n0 + kept) and !try free.is(0, 55, n0 + 1 + kept));
+        const free = try freeAfter(&sc, try sc.ints(best[0..rows], &.{ci(rows)}), drafts[0 .. rows - 1], n0);
+        try t.expect(try free.is(@bitCast(best[kept]), n0 + 1 + kept));
+        try t.expect(!try free.is(@bitCast(best[kept]), n0 + kept) and !try free.is(55, n0 + 1 + kept));
         const end = n0 + 1 + kept;
         if (end < window) continue;
         // Each slot holds the position written there last: the round's own rows too, all of them.
@@ -776,36 +716,6 @@ test "dsv41_tp rows, gaps: the GPU's count, token and place are the host's for 1
         try dsv41.evalAll(&.{got});
         for ((mlx.mlx_array_data_int32(got) orelse return error.NoData)[0..window], end - window..) |g, p| try t.expectEqual(ci(p), g);
     };
-}
-
-test "dsv41_tp rows, gaps: several requests' counts, tokens and places are the host's, whatever rows each verified" {
-    const t = std.testing;
-    const s = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(s);
-    var rng: std.Random.DefaultPrng = .init(24);
-    const r = rng.random();
-    for (0..400) |k| {
-        var sc = Scope.init(t.allocator, s);
-        defer sc.deinit();
-        const N = 2 + k % 3;
-        var best: [4][6]i32 = undefined;
-        var drafts: [4][5]u32 = undefined;
-        var picks: [4]A = undefined;
-        var of: [4]Verified = undefined;
-        for (0..N) |i| {
-            const rows = 1 + r.uintLessThan(usize, 6);
-            // Of three words, so that many drafts stay, and any word can stand in the last row. -1: the host draws.
-            for (best[i][0..rows]) |*b| b.* = if (r.uintLessThan(u8, 12) == 0) -1 else r.uintLessThan(u8, 3);
-            for (drafts[i][0 .. rows - 1], best[i][0 .. rows - 1]) |*d, b| d.* = if (r.uintLessThan(u8, 4) == 0 or b < 0) r.uintLessThan(u8, 3) else @intCast(b);
-            picks[i] = try sc.ints(best[i][0..rows], &.{ci(rows)});
-            of[i] = .{ .drafts = drafts[i][0 .. rows - 1], .n0 = 100 * i + r.uintLessThan(usize, 90) };
-        }
-        const free = try freeAfter(&sc, picks[0..N], of[0..N]);
-        for (of[0..N], best[0..N], 0..) |v, *b, i| {
-            const kept = round.kept(b[0 .. 1 + v.drafts.len], v.drafts);
-            try t.expect(try free.is(i, @bitCast(b[kept]), v.n0 + 1 + kept));
-        }
-    }
 }
 
 test "dsv41_tp solo greedy: rank-local winners agree with the full masked vocabulary, including ties and padding" {
@@ -901,7 +811,7 @@ test "dsv41_tp grouped DSpark: wide scores match independent windows across wrap
         const data = try sc.op1(mlx.mlx_cos, try sc.astype(try sc.arange(0, N * B * H * D), .float32));
         const q = try sc.reshape(data, &.{ ci(N * B), H, D });
         const kv = try sc.reshape(try sc.slice(data, 0, 0, N * B * D), &.{ ci(N * B), D });
-        const got = try groupHeads(&sc, &m, &ly, &ptrs, 0, q, kv, B, null);
+        const got = try groupHeads(&sc, &m, &ly, &ptrs, 0, q, kv, B);
         var refs: [N]A = undefined;
         for (&states, &refs, 0..) |*st, *ref, i| {
             const block = try blockScores(&sc, &m, &ly, try st.ds[0].read(&sc, st.n - @min(st.n, m.cfg.sliding_window), st.n), .{
