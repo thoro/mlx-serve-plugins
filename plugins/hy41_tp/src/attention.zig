@@ -9,7 +9,6 @@ const declined = @import("declined.zig");
 const weights = @import("weights.zig");
 const indexer = @import("indexer.zig");
 const facts = @import("rows.zig");
-const pieces = @import("pieces.zig");
 const config = @import("../config.zig");
 const Config = config.Config;
 
@@ -185,7 +184,7 @@ pub fn put(cfg: *const Config, m: *const Attention, c: *const Ctx, cache: kit.ab
 
 /// This rank's part of the attention over the rows `x` `[rows, hidden]`, before the ranks' sum. They are the newest of what `held` holds.
 /// `picked` takes the rows' `indexer.picks`.
-pub fn attention(cfg: *const Config, m: *const Attention, g: *Graph, rows: *const facts.Rows, held: *const Held, x: A, picked: *?A, share_index: bool, cut: *const pieces.Cut) ![pieces.most]A {
+pub fn attention(cfg: *const Config, m: *const Attention, g: *Graph, rows: *const facts.Rows, held: *const Held, x: A, picked: *?A, share_index: bool) !A {
     const angles = if (m.index != null) rows.indexed else rows.window;
     const keys = held.kept[0..rows.users];
     const beside = held.kept[rows.users..];
@@ -235,12 +234,9 @@ pub fn attention(cfg: *const Config, m: *const Attention, g: *Graph, rows: *cons
     };
     const values = try g.concat(out, 0);
     // The cached rows are tied before this product: behind it the CPU would read their node and not the kernel's array.
-    if (rows.tokens.len == 1 and m.out.bits == 8) if (try m.out.codes().ringing(g, try facts.after(g, values, beside))) |y| return cut.parts(g, y);
+    if (rows.tokens.len == 1 and m.out.bits == 8) if (try m.out.codes().ringing(g, try facts.after(g, values, beside))) |y| return y;
     // A cached row that no layer of this forward reads would wait, with all it is made of, until one does.
-    var own = try cut.times(g, &m.out, values);
-    const last = &own[cut.n - 1];
-    last.* = try facts.after(g, last.*, beside);
-    return own;
+    return facts.after(g, try m.out.times(g, values), beside);
 }
 
 /// One user's rows as a cache takes them.

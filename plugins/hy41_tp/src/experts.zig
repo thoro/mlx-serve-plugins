@@ -5,7 +5,6 @@ const kit = @import("mlx_serve");
 const fast = @import("fast/fast.zig");
 const declined = @import("declined.zig");
 const forms = @import("forms.zig");
-const pieces = @import("pieces.zig");
 const Rows = @import("rows.zig").Rows;
 const weights = @import("weights.zig");
 const Config = @import("../config.zig").Config;
@@ -101,21 +100,13 @@ pub const Experts = struct {
 pub var watch: ?*const fn (A) anyerror!void = null;
 
 pub fn experts(g: *Graph, cfg: *const Config, m: *const Experts, x: A, batch: *const Rows) !A {
-    return (try expertsIn(g, cfg, m, x, batch, &.{}))[0];
-}
-
-/// `experts` in `cut`'s pieces, its last product too where the fast path makes it. A rank that declines that path cuts the finished rows: the
-/// ranks' sums must stay the same ones.
-pub fn expertsIn(g: *Graph, cfg: *const Config, m: *const Experts, x: A, batch: *const Rows, cut: *const pieces.Cut) ![pieces.most]A {
     const apart = batch.users == batch.tokens.len;
     const to = try route(g, cfg, m, x, batch.large);
     if (watch) |f| try f(to.ids);
     const w = m.codes(cfg.swiglu_limit);
-    if (cut.n > 1) {
-        if (try fast.experts.beforeClose(g, &w, x, to, apart)) |sum| return cut.times(g, &m.close, sum);
-    } else if (try fast.experts.half(g, &w, x, to, apart)) |y| return cut.parts(g, y);
+    if (try fast.experts.half(g, &w, x, to, apart)) |y| return y;
     declined.note(.experts, fast.experts.refusal(g.s, &w, x, to.ids, to.weights));
-    if (!m.blocks_only) return cut.parts(g, try picked(g, cfg, m, x, to));
+    if (!m.blocks_only) return picked(g, cfg, m, x, to);
 
     // MLX gathers accept only ordinary rows. Finish this layer here, before another inverse can be queued.
     var tmp = g.scope();
@@ -125,7 +116,7 @@ pub fn expertsIn(g: *Graph, cfg: *const Config, m: *const Experts, x: A, batch: 
     native.down = try rowsOf(&tmp, m.down);
     const y = try picked(&tmp, cfg, &native, x, to);
     try kit.mlx_ops.eval(y);
-    return cut.parts(g, try g.keep(y));
+    return g.keep(y);
 }
 
 fn rowsOf(g: *Graph, b: Matrix) !Matrix {

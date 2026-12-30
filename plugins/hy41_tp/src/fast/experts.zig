@@ -558,17 +558,12 @@ pub fn behindShared(g: *Graph, latent: Array, shared: Array) !Array {
 /// This rank's part of the block's output before its norm, BF16 `[R, hidden]`; the ranks' parts add up to it. `h` BF16 `[R, hidden]`, `to`
 /// names no expert twice in a row. `apart`: each row is another request's. Null where `refusal` names a reason.
 pub fn half(g: *Graph, w: *const Weights, h: Array, to: Route, apart: bool) !?Array {
-    const sum = (try beforeClose(g, w, h, to, apart)) orelse return null;
-    if (try w.close.ringing(g, sum)) |y| return y;
-    return try w.close.times(g, sum, 8);
-}
-
-/// What the last product of `half` reads: the experts' latent sum, the shared expert's inner numbers beside it.
-pub fn beforeClose(g: *Graph, w: *const Weights, h: Array, to: Route, apart: bool) !?Array {
     if (refusal(g.s, w, h, to.ids, to.weights) != null) return null;
     // The latent rows, the shared expert's inner numbers, the picks.
     var in: [3]Array = .{ try w.latent.times(g, h, 8), try w.shared.times(g, h, 8), to.ids };
     if (kit.mlx_ops.shape(h)[0] > planned) try @import("../rows.zig").together(g, &in, &.{});
     const picks: Route = .{ .ids = in[2], .weights = to.weights, .twice = to.twice };
-    return joined(g, w, try behindShared(g, in[0], in[1]), in[1], picks, apart);
+    const sum = (try joined(g, w, try behindShared(g, in[0], in[1]), in[1], picks, apart)) orelse return null;
+    if (try w.close.ringing(g, sum)) |y| return y;
+    return try w.close.times(g, sum, 8);
 }

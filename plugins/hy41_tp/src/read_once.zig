@@ -7,7 +7,6 @@ const A = kit.mlx.mlx_array;
 const Graph = ops.Graph;
 const bank = @import("fast/experts.zig");
 const ff = @import("experts.zig");
-const pieces = @import("pieces.zig");
 const Config = @import("../config.zig").Config;
 
 /// The most rows of a pass whose halves read the experts in one launch. Above, that launch lost 15.5 ms a prompt with one copy of the experts
@@ -45,15 +44,9 @@ pub var behind_send = false;
 /// Calls that did.
 pub var sent_first: usize = 0;
 
-fn together(g: *Graph, w: *const bank.Weights, parts: [2]Front) !?[2]A {
-    var out = (try beforeClose(g, w, parts)) orelse return null;
-    for (&out) |*o| o.* = try w.close.times(g, o.*, 8);
-    return out;
-}
-
 /// The rows returned to the close products stay in their original order. Sorting
 /// and the inverse use the same numbering because all arrays are the parts in turn.
-fn beforeClose(g: *Graph, w: *const bank.Weights, parts: [2]Front) !?[2]A {
+fn together(g: *Graph, w: *const bank.Weights, parts: [2]Front) !?[2]A {
     var low: [2]A = undefined;
     var shared: [2]A = undefined;
     var ids: [2]A = undefined;
@@ -65,39 +58,37 @@ fn beforeClose(g: *Graph, w: *const bank.Weights, parts: [2]Front) !?[2]A {
         weights[i] = p.route.weights;
     }
     const to: bank.Route = .{ .ids = try g.concat(&ids, 0), .weights = try g.concat(&weights, 0) };
-    if (behind_send) if (try bank.joinedEach(2, g, w, try g.concat(&low, 0), shared, to)) |out| {
+    var out: [2]A = undefined;
+    if (behind_send) if (try bank.joinedEach(2, g, w, try g.concat(&low, 0), shared, to)) |middles| {
+        for (middles, &out) |x, *o| o.* = try w.close.times(g, x, 8);
         sent_first +%= 1;
         return out;
     };
     const middle = (try bank.joined(g, w, try g.concat(&low, 0), try g.concat(&shared, 0), to, false)) orelse return null;
-    var out: [2]A = undefined;
     var at: c_int = 0;
     for (parts, &out) |p, *o| {
         const rows = ops.shape(p.low)[0];
-        o.* = try g.sliceAxis(middle, 0, at, at + rows);
+        o.* = try w.close.times(g, try g.sliceAxis(middle, 0, at, at + rows), 8);
         at += rows;
     }
     return out;
 }
 
-/// Both halves' parts, the first one's in its pieces.
-pub const Both = struct { first: [pieces.most]A, second: A };
-
 /// Null asks the caller to keep the separate expert paths. No collective here:
 /// a rank that declines a kernel still meets the peer at exactly the same sums.
-pub fn products(g: *Graph, cfg: *const Config, m: *const ff.Experts, x: A, y: A, cut: *const pieces.Cut) !?Both {
+pub fn products(g: *Graph, cfg: *const Config, m: *const ff.Experts, x: A, y: A) !?[2]A {
     if (!takesHalves(g, cfg, m, x, y)) return null;
     const w = m.codes(cfg.swiglu_limit);
     const a = (try Front.from(g, cfg, m, &w, x)) orelse return null;
     // Hand A over before a reader of B's sum can make the GPU wait for it.
     try ops.asyncMany(&.{ a.low, a.shared, a.route.ids, a.route.weights });
     const b = (try Front.from(g, cfg, m, &w, y)) orelse return null;
-    const sums = (try beforeClose(g, &w, .{ a, b })) orelse return null;
+    const pair = (try together(g, &w, .{ a, b })) orelse return null;
     if (ff.watch) |watch| {
         try watch(a.route.ids);
         try watch(b.route.ids);
     }
-    return .{ .first = try cut.times(g, &m.close, sums[0]), .second = try m.close.times(g, sums[1]) };
+    return pair;
 }
 
 fn takesHalves(g: *const Graph, cfg: *const Config, m: *const ff.Experts, x: A, y: A) bool {
