@@ -2399,6 +2399,10 @@ test "dsv41_tp group index: many users' index work by kind leaves the words and 
     try group_test.words(Driven, fixture.v41ReleasePickFiles);
 }
 
+test "dsv41_tp trial: whole rounds with the forms that keep the words leave the logits and states of rounds without them" {
+    try group_test.forms(Driven, fixture.v41ReleasePickFiles);
+}
+
 test "dsv41_tp group index: the same in many users' plain steps and the layers begun early" {
     try together_test.byKind(Driven, fixture.v41ReleasePickFiles);
 }
