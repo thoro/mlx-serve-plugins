@@ -251,6 +251,53 @@ test "hy41_tp: a pair's prompt pass in two halves says what two passes say" {
     }
 }
 
+test "hy41_tp index share: gather both odd parts and preserve prompt and next six logits" {
+    var p: Pair = .{};
+    try p.open(.{ .bits = 4, .drafts = true }, null);
+    defer p.close();
+    const own = trunk.halves;
+    defer trunk.halves = own;
+    trunk.halves = .{ .from = 64, .tile = 4, .index_from = 24 };
+    for (&p.ranks) |*b| {
+        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
+        m.base.weights.index_share = true;
+    }
+    // The full pass begins at 23. Even its second part must stay local below the threshold.
+    p.job = &Halved(23, 66, 33).job;
+    try p.both();
+    const base = p.gathers - 1; // First forward also asks the other rank.
+    trunk.halves.index_from = 23;
+    try p.both();
+    // Two fully read indexed layers, two gathers each. The tail reads one row.
+    try testing.expectEqual(base + 4, p.gathers);
+    for (&p.ranks) |*b| {
+        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
+        m.base.weights.read_once = true;
+    }
+    p.job = &Halved(20, 64, 32).job;
+    trunk.halves.index_from = 20;
+    try p.both();
+    try testing.expectEqual(base + 4, p.gathers);
+}
+
+test "hy41_tp index share: the two prompt options need separate agreements" {
+    var p: Pair = .{};
+    try p.open(.{ .bits = 4 }, null);
+    defer p.close();
+    for (&p.ranks, 0..) |*b, i| {
+        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
+        m.base.weights.read_once = true;
+        m.base.weights.index_share = i == 1;
+    }
+    p.job = &Halved(0, 90, 48).alone;
+    try p.both();
+    for (&p.ranks) |*b| {
+        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
+        try testing.expect(m.base.weights.read_once);
+        try testing.expect(!m.base.weights.index_share);
+    }
+}
+
 test "hy41_tp read once: a single vote leaves both ranks with staggered sums" {
     var p: Pair = .{};
     try p.open(.{ .bits = 4 }, null);

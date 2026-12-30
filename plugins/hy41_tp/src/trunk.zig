@@ -1,6 +1,6 @@
 //! Hy4.1-flash's text forward. A rank of a pair holds half the heads, inner widths, table rows and vocabulary (`config.cutOf`). The ranks meet
 //! in one exchange of Engram rows, two sums a layer, each needing the one before it, and a gather of the logits. Between those both have the
-//! same streams, so they choose the same tokens and experts.
+//! same streams, so they choose the same tokens and experts. The optional prompt index split also exchanges the picked groups.
 
 const std = @import("std");
 const kit = @import("mlx_serve");
@@ -60,6 +60,7 @@ pub const Trunk = struct {
         head: weights.Matrix,
         /// Both ranks must agree before the prompt changes the order of its sums.
         read_once: bool = false,
+        index_share: bool = false,
         /// What a forward and the drafter tell each other, if there is one.
         side: ?*drafter.Side = null,
     };
@@ -229,10 +230,10 @@ test "hy41_tp: one to eight rows hand over their first layer and every fourth be
     }
 }
 
-/// From how many rows on a pair reads one user's prompt pass in two halves, the second one layer part behind the first, and the experts' tile
+/// From how many rows on a pair reads one user's prompt pass in two halves, the index trial's minimum kept tokens, and the experts' tile
 /// a cut keeps whole. The words are those of two passes. A narrower pass loses more by reading its experts twice than it waits for the link:
 /// on two M5 Ultra halves cost 10 ms at 1,200 rows and saved 23 at 2,000 and 63 at 3,500; between the first two the line crosses at 1,450.
-pub var halves: struct { from: c_int = 1536, tile: c_int = 64 } = .{};
+pub var halves: struct { from: c_int = 1536, tile: c_int = 64, index_from: u32 = 32768 } = .{};
 
 /// Where a prompt pass is cut in two, or null: at the end of a token group and of a tile, counted from the group its rows begin in.
 fn cutOf(r: *const run.Run, c: *const Ctx, uneven: bool) ?c_int {
@@ -519,7 +520,9 @@ const Flow = struct {
             a = .{ .x = try facts.lastOf(lg, a.x), .h = try facts.lastOf(lg, a.h), .gates = try facts.lastOf(lg, a.gates) };
         }
         var picked: ?A = null;
-        const read = try f.sum(lg, try attn.attention(cfg, &l.attention, lg, &f.rows, &in.held, a.x, &picked), a.h, switch (l.mlp) {
+        // Use the start of the entire pass for both halves. A tail reads only the last token.
+        const share = f.w.index_share and f.link == .hops and !tail and f.r.positions[0] >= halves.index_from;
+        const read = try f.sum(lg, try attn.attention(cfg, &l.attention, lg, &f.rows, &in.held, a.x, &picked, share), a.h, switch (l.mlp) {
             .dense => null,
             .experts => |*e| e.next(lg, a.x, &f.rows),
         });

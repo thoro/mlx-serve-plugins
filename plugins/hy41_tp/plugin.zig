@@ -241,6 +241,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
     const r: weights.Reader = .{ .g = &m.weights, .src = &pack, .cfg = c, .tp = m.base.tp, .blocks = copies.blocks == .on };
     m.base.weights = try trunk.load(a, &r, config.silent(ctx.parsed));
     m.base.weights.read_once = read_once.requested(if (std.c.getenv("HY41TP_READ_ONCE")) |v| std.mem.span(v) else null);
+    m.base.weights.index_share = read_once.requested(if (std.c.getenv("HY41TP_INDEX_SHARE")) |v| std.mem.span(v) else null);
     if (config.drafter(ctx.parsed)) |f| try m.draftWith(try .read(a, &r, f));
     const nowMs = kit.util.io_util.nowMsMonotonic;
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -293,18 +294,23 @@ fn agree(m: *Model) !void {
     defer g.deinit();
     // The prompt schedule changes collective order. Negotiate it in the same word,
     // independently of the round options. An older peer leaves the bit clear.
-    const bit: forms.Mask = 1 << 30;
-    comptime std.debug.assert((forms.every | forms.drawn) & bit == 0);
-    var local = forms.own() & ~bit;
-    if (m.base.weights.read_once) local |= bit;
+    const once: forms.Mask = 1 << 30;
+    const share: forms.Mask = 1 << 29;
+    const prompts = once | share;
+    comptime std.debug.assert((forms.every | forms.drawn) & prompts == 0);
+    var local = forms.own() & ~prompts;
+    if (m.base.weights.read_once) local |= once;
+    if (m.base.weights.index_share) local |= share;
     if (!m.draw_ready) local &= ~forms.mask(&.{.draw_fused});
     const all = try weights.exchanged(&g, m.base.tp, try g.fromSlice(i32, &.{@as(i32, @bitCast(local))}, &.{1}));
     try kit.mlx_ops.eval(all);
-    var common = forms.every | forms.drawn | bit;
+    var common = forms.every | forms.drawn | prompts;
     for ((mlx.mlx_array_data_int32(all) orelse return error.NoData)[0..mlx.mlx_array_size(all)]) |w| common &= @bitCast(w);
-    forms.agree(common & ~bit);
-    m.base.weights.read_once = common & bit != 0;
+    forms.agree(common & ~prompts);
+    m.base.weights.read_once = common & once != 0;
+    m.base.weights.index_share = common & share != 0;
     if (m.base.weights.read_once) kit.log.info("hy41_tp: HY41TP_READ_ONCE on both ranks\n", .{});
+    if (m.base.weights.index_share) kit.log.info("hy41_tp: HY41TP_INDEX_SHARE on both ranks\n", .{});
 }
 
 fn unload(mp: *anyopaque) callconv(.c) void {
