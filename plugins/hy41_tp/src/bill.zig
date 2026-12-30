@@ -7,6 +7,7 @@ const config = @import("../config.zig");
 const Config = config.Config;
 const max_rows = @import("fast/attn.zig").max_rows;
 const block_rows = @import("fast/experts.zig").block_rows;
+const trial = @import("trial.zig");
 const Upper = @import("fast/head4.zig").Upper;
 const small_wide = @import("fast/small_wide.zig");
 /// The rows of a prompt's rest that the host joins to its last pass, and one.
@@ -98,14 +99,14 @@ pub fn rankBytes(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, p: *const 
 
 /// Bytes of a pack's tensors as a load holds them: `all`, and the `experts`' two banks among them. `four`: both are at 4 bits in every layer.
 /// `head`: what the head's second copy would take beside them; 0 where nothing reads one. `head_bf16`: its scales and biases are BF16, as the
-/// kernels of the copy read them.
-pub const Held = struct { all: u64 = 0, experts: u64 = 0, four: ?bool = null, affine: bool = true, head: u64 = 0, head_bf16: bool = true };
+/// kernels of the copy read them. `expanded` is separate, for the full width BF16 rows of the 8-bit head.
+pub const Held = struct { all: u64 = 0, experts: u64 = 0, four: ?bool = null, affine: bool = true, head: u64 = 0, head_bf16: bool = true, expanded: u64 = 0 };
 
-/// Which second copies a load makes. The bill and the load both ask here. The answer hangs on the pack and the machine, not on what else runs, so
-/// they agree.
+/// The local plan also sets admission's upper bound. A peer can veto the expanded head at load.
 pub const Copies = struct {
     blocks: Blocks,
     head: HeadCopy,
+    bf16: enum { unused, off, no_matrix_unit, no_room, peer, on } = .unused,
 
     pub fn here(p: *const abi.Parsed, h: *const Held) Copies {
         return of(config.of(p), h, matrix_unit orelse kit.mlx_device.naxAvailable(), kit.system.deviceWorkingSet());
@@ -116,11 +117,13 @@ pub const Copies = struct {
         const one = @import("fast/experts.zig").oneExperts();
         var x: Copies = .{ .blocks = if (!unit) .no_matrix_unit else if (one) onlyFor(c, h, ceiling) else blocksFor(c, h, ceiling), .head = .on };
         if (h.head == 0) x.head = .unused else if (!h.head_bf16) x.head = .scales_not_bf16 else if (!unit) x.head = .no_matrix_unit else if (h.all + x.bytes(h) + beside(c) > ceiling) x.head = .no_room;
+        // Never displace the experts or the single-row head for a trial.
+        if (h.expanded != 0) x.bf16 = if (!trial.wanted()) .off else if (!unit) .no_matrix_unit else if (h.all + x.bytes(h) + h.expanded + beside(c) > ceiling) .no_room else .on;
         return x;
     }
 
     pub fn bytes(x: Copies, h: *const Held) u64 {
-        return (if (x.blocks == .on) h.experts else 0) + if (x.head == .on) h.head else 0;
+        return (if (x.blocks == .on) h.experts else 0) + (if (x.head == .on) h.head else 0) + (if (x.bf16 == .on) h.expanded else 0);
     }
 };
 
@@ -202,10 +205,10 @@ fn headerBytes(a: std.mem.Allocator, json: []const u8, p: *const abi.Parsed, ran
         sum.all += if (config.wide(name) and std.mem.eql(u8, t.dtype, "BF16")) @as(u64, if (router) 3 else 2) * part else part;
         if (unit and t.shape.len == 2 and t.shape[1] * 4 == hidden and std.mem.eql(u8, t.dtype, "U32"))
             sum.all += small_wide.billed(name, part, hidden);
-        // A lone row of a pair's rounds reads the copy (`rounds.Rounds.picked`).
-        if (rank != null and std.mem.eql(u8, name, "lm_head.weight") and config.drafter(p) != null) {
-            const k = config.of(p).hidden_size;
-            if (std.mem.eql(u8, t.dtype, "U32") and t.shape[1] * 4 == k) sum.head = Upper.bytes(part / k, k);
+        if (std.mem.eql(u8, name, "lm_head.weight") and t.shape.len == 2 and std.mem.eql(u8, t.dtype, "U32") and hidden > 0 and t.shape[1] * 4 == hidden) {
+            const n = part / hidden;
+            if (rank != null and config.drafter(p) != null) sum.head = Upper.bytes(n, hidden);
+            if (n >= 32 and n % 32 == 0 and hidden % 128 == 0) sum.expanded = 2 * part;
         }
         if (std.mem.eql(u8, name, "lm_head.scales") or std.mem.eql(u8, name, "lm_head.biases")) sum.head_bf16 = sum.head_bf16 and std.mem.eql(u8, t.dtype, "BF16");
         if (std.mem.indexOf(u8, name, ".mlp.experts.") == null) continue;
@@ -372,6 +375,7 @@ test "hy41_tp one row: the head's second copy is billed to a rank whose rounds r
         var h: Held = .{};
         try headerBytes(arena.allocator(), json, &p, x[0], &h);
         try testing.expectEqual(x[2], h.head);
+        try testing.expectEqual(if (x[1] == 768) 2 * h.all else 0, h.expanded);
         try testing.expectEqual(1024 * x[1] / @as(u64, if (x[0] == null) 1 else 2), h.all);
     }
     // The release's rank: the experts' copy goes first, and where only that one fits the head goes without.
@@ -405,6 +409,39 @@ test "hy41_tp one row: the head's second copy is billed to a rank whose rounds r
     try testing.expectEqual(Copies{ .blocks = .only, .head = .on }, both);
     try testing.expectEqual(h.head, both.bytes(&h));
     try testing.expectEqual(.no_matrix_unit, Copies.of(c, &h, false, need).blocks);
+}
+
+test "hy41_tp BF16 head: both copies fit to the byte, and only the original is charged for a plain pack" {
+    const mem: kit.sdk.fixture.MemDir = .{ .files = &.{} };
+    var p: abi.Parsed = .{};
+    try testing.expect(config.parse(&mem.packDir(), .of(fixture.wide_json), .{}, null, true, &p).isOk());
+    defer config.freeParsed(&p);
+    const c = config.of(&p);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const json =
+        \\{"lm_head.weight":{"dtype":"BF16","shape":[120832,3072],"data_offsets":[0,742391808]}}
+    ;
+    var h: Held = .{};
+    try headerBytes(arena.allocator(), json, &p, 1, &h);
+    try testing.expectEqual(@as(u64, 371195904), h.all);
+    try testing.expectEqual(0, h.expanded);
+    h = .{ .all = 80_086_314_760, .experts = 41_787_850_752, .four = true, .head = Upper.bytes(60416, 3072), .expanded = h.all };
+    const reader = @import("fast/experts.zig");
+    reader.test_one = false;
+    defer reader.test_one = null;
+    const need = h.all + h.experts + h.head + h.expanded + beside(c);
+    trial.test_wanted = false;
+    defer trial.test_wanted = null;
+    try testing.expectEqual(.off, Copies.of(c, &h, true, need).bf16);
+    trial.test_wanted = true;
+    try testing.expectEqual(.no_matrix_unit, Copies.of(c, &h, false, need).bf16);
+    const almost = Copies.of(c, &h, true, need - 1);
+    try testing.expectEqual(.no_room, almost.bf16);
+    try testing.expectEqual(h.experts + h.head, almost.bytes(&h));
+    const exact = Copies.of(c, &h, true, need);
+    try testing.expectEqual(.on, exact.bf16);
+    try testing.expectEqual(h.experts + h.head + h.expanded, exact.bytes(&h));
 }
 
 test "hy41_tp: a long context narrows a pass, but no chunk that the launch names" {
