@@ -110,6 +110,12 @@ The pass must be split in two and begin with at least 32,768 tokens in the cache
 for the first half of the rows and the second rank for the rest. They exchange the selected group IDs before reading attention.
 Both ranks keep every cache row. The last layer reads a single query as usual. Writing rounds and unsplit passes stay local.
 
+### Less memory: the experts held once
+
+A load keeps the 4-bit experts twice where both fit beside two contexts of 1M tokens: as rows and as 64-input blocks. Every reader takes the blocks too.
+`HY41TP_ONE_EXPERTS=1` on both Macs keeps only those and frees 41.8 GB on each. Words stay the same. If only one Mac has it, the load ends with
+`HY41TP_ONE_EXPERTS_Mismatch`. It is off by default.
+
 ## Speed, 1 to 32 users
 
 These tables were measured with 0.3.3. The speeds of this version are in the notes of [`pair-20261229`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261229).
