@@ -123,6 +123,17 @@ pub const Model = struct {
                 };
             },
         };
+        var seen12: fast.expert12.Forms = .{};
+        for (w.layers) |*x| switch (x.mlp) {
+            .dense => {},
+            .experts => |*e| if (e.lossless) |*banks| {
+                made += fast.expert12.make(&g, banks, w.cfg.swiglu_limit, &seen12) catch |err| {
+                    fast.expert12.usable = false;
+                    kit.log.err("hy41_tp: the experts' kernels for 12 bits could not be made ({t}): MLX unpacks the experts for every pass, right and many times slower\n", .{err});
+                    break;
+                };
+            },
+        };
         if (forms.on(.route)) for (w.layers) |*x| switch (x.mlp) {
             .dense => {},
             .experts => |*e| if (e.narrow) |narrow| {

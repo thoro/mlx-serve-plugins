@@ -121,10 +121,18 @@ pub fn experts(g: *Graph, cfg: *const Config, m: *const Experts, x: A, batch: *c
     var made: ?fast.experts.Made = if (fast.experts.beside_router.takes(shape(x)[0])) .{ try m.latent.times(g, x), try m.shared.times(g, x) } else null;
     const to = try routeWith(g, cfg, m, x, batch.large, if (made) |*two| two else &.{});
     if (watch) |f| try f(to.ids);
+    if (m.lossless) |*banks| {
+        // The latent rows and the shared expert's product, by the plain path until those matrices have kernels for BF16.
+        const beside = if (made) |two| two[1] else try m.shared.times(g, x);
+        const low = if (made) |two| two[0] else try m.latent.times(g, x);
+        made = .{ low, beside };
+        if (try fast.expert12.joined(g, banks, try fast.experts.behindShared(g, low, beside), beside, to, apart, cfg.swiglu_limit)) |sum| return m.close.times(g, sum);
+        declined.note(.experts, fast.expert12.refusal(g.s, banks, low, to.ids, to.weights));
+        return unpacked(g, cfg, m, banks, x, to, made);
+    }
     const w = m.codes(cfg.swiglu_limit);
     if (try fast.experts.halfWith(g, &w, x, to, apart, made)) |y| return y;
     declined.note(.experts, fast.experts.refusal(g.s, &w, x, to.ids, to.weights));
-    if (m.lossless) |*banks| return unpacked(g, cfg, m, banks, x, to, made);
     if (!m.blocks_only) return picked(g, cfg, m, x, to, made);
 
     // MLX gathers accept only ordinary rows. Finish this layer here, before another inverse can be queued.
