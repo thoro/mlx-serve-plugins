@@ -1,6 +1,7 @@
 //! Both ranks compare the requested forms before either may give up a local copy of weights.
 
 const std = @import("std");
+const trial = @import("trial.zig");
 
 pub const Form = enum(u4) {
     nib = 1,
@@ -12,22 +13,27 @@ pub const Form = enum(u4) {
     heads_blocks = 7,
     low_steps = 8,
     step0 = 9,
+    pack_latent = 10,
+    pool_pages = 11,
+    draft_out = 12,
 };
 
 pub fn bit(form: Form) u16 {
     return @as(u16, 1) << @backingInt(form);
 }
 
-pub const all: u16 = blk: {
+const valid: u16 = blk: {
     var mask: u16 = 0;
     for (std.enums.values(Form)) |f| mask |= bit(f);
     break :blk mask;
 };
+/// Released forms. Test-only switches require an explicit request.
+pub const all: u16 = valid & ~(bit(.pack_latent) | bit(.pool_pages) | bit(.draft_out));
 pub const unknown = std.math.maxInt(u16);
 
 fn parse(value: ?[]const u8) u16 {
     const mask = std.fmt.parseInt(u16, value orelse return all, 0) catch return unknown;
-    return if (mask & ~all == 0) mask else unknown;
+    return if (mask & ~valid == 0) mask else unknown;
 }
 
 /// The host can bill a pack before loading it. Only the original request crosses the link.
@@ -66,7 +72,14 @@ pub fn leave(saved: bool) void {
 }
 
 pub inline fn on(form: Form) bool {
-    return current() & bit(form) != 0;
+    if (small_group) return false;
+    const requested = active & bit(form) != 0;
+    return switch (form) {
+        .pack_latent => trial.enabled(.pack_latent, requested),
+        .pool_pages => trial.enabled(.pool_pages, requested),
+        .draft_out => trial.enabled(.draft_out, requested),
+        else => requested,
+    };
 }
 
 pub fn set(these: []const Form) void {
@@ -77,7 +90,7 @@ pub fn set(these: []const Form) void {
 test "dsv41_tp round forms: one to four users keep the previous launches, even between wide groups" {
     const t = std.testing;
     defer use(all);
-    for ([_]u16{ 0, bit(.mix_wait), all & ~bit(.heads_blocks), all }) |mask| {
+    for ([_]u16{ 0, bit(.mix_wait), all & ~bit(.heads_blocks), all, valid }) |mask| {
         use(mask);
         for ([_]usize{ 32, 1, 2, 3, 4, 5 }) |slots| {
             const saved = enter(slots);
@@ -88,19 +101,31 @@ test "dsv41_tp round forms: one to four users keep the previous launches, even b
     }
 }
 
+test "dsv41_tp copies: packed latent is opt-in" {
+    try std.testing.expectEqual(0x3fe, parse(null));
+    try std.testing.expectEqual(0x400, parse("1024"));
+    try std.testing.expectEqual(0x7fe, parse("0x7fe"));
+}
+
+test "dsv41_tp copies: the draft output and cache bits are independent" {
+    try std.testing.expectEqual(2048, parse("2048"));
+    try std.testing.expectEqual(4096, parse("4096"));
+    try std.testing.expectEqual(8190, parse("0x1ffe"));
+}
+
 test "dsv41_tp round forms: unset, zero, a single bit, and invalid settings" {
     const t = std.testing;
     defer use(all);
     try t.expectEqual(1022, parse(null));
     try t.expectEqual(all, parse("0x3fe"));
-    for ([_][]const u8{ "", "-1", "1", "3", "1024", "0x8000", "65536", "no" }) |bad| {
+    for ([_][]const u8{ "", "-1", "1", "3", "8192", "0x8000", "65536", "no" }) |bad| {
         use(parse(bad));
         try t.expectEqual(unknown, current());
     }
     const forms = std.enums.values(Form);
     for (forms, 1..) |f, i| {
         use(parse(null));
-        try t.expect(on(f));
+        try t.expectEqual(i <= 9, on(f));
         use(parse("0"));
         try t.expect(!on(f));
         var buf: [8]u8 = undefined;

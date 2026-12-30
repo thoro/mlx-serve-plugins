@@ -8,6 +8,7 @@
 //! copied_from: mlx-serve src/plugins/deepseek_v41/deepseek_v41.zig at 60ae12c3 (`draftBatchedUnder`, adapted).
 
 const std = @import("std");
+const trial = @import("trial.zig");
 const drawn = @import("drawn.zig");
 const kit = @import("mlx_serve");
 const mlx = kit.mlx;
@@ -424,7 +425,13 @@ fn attention(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si
         const pos = try sc.ints(positions[0..n], &.{ci(n)});
         const q = try dsv41.ropeQatOn(sc, m, m.batch.rope.?, rows.q, m.rope_plain.fwd, pos, 1.0, null, null);
         const kv = try dsv41.kvRowOn(sc, m, m.batch.kv_row.?, ly, m.rope_plain.fwd, rows.kv, pos);
-        const normalized = try groupHeads(sc, m, ly, states, si, q, kv, B);
+        if (draftGroups(m, ly, states, q)) |groups| {
+            const raw = try groupHeads(sc, m, ly, states, si, q, kv, B, .float32);
+            const heads = try groupedRope(sc, m, raw, pos, groups);
+            trial.note(.draft_out);
+            return m.batch.wide_proj.?.both(sc, &ly.wo_a, &ly.wo_b, heads);
+        }
+        const normalized = try groupHeads(sc, m, ly, states, si, q, kv, B, m.act);
         const joined = try dsv41.ropeQatOn(sc, m, m.batch.rope.?, normalized, m.rope_plain.inv, pos, 1.0, null, null);
         return dsv41.attnOutRoped(sc, m, ly, joined);
     }
@@ -464,9 +471,24 @@ fn attention(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si
     return dsv41.attnOutRoped(sc, m, ly, joined);
 }
 
+/// A single length keeps the F32 result in one piece. Other lengths use the usual BF16 join.
+fn draftGroups(m: *const Model, ly: *const Layer, states: []const *State, q: A) ?usize {
+    if (!round_forms.on(.draft_out) or m.batch.draft_rope == null or m.batch.wide_proj == null or m.act != .bfloat16) return null;
+    for (states) |st| if (st.n < m.cfg.sliding_window) return null;
+    const width = @import("decode/wide_proj.zig").Kernel.bothServes(&ly.wo_a, &ly.wo_b, dim(q, 0)) orelse return null;
+    const groups = dim(ly.wo_a.w, 0);
+    if (width != 4096 or dim(q, 1) * dim(q, 2) != groups * width) return null;
+    return groups;
+}
+
+pub fn groupedRope(sc: *Scope, m: *Model, raw: A, pos: A, groups: usize) !A {
+    const y = try dsv41.ropeQatOn(sc, m, m.batch.draft_rope.?, raw, m.rope_plain.inv, pos, 1.0, null, .float16);
+    return sc.reshape(y, &.{ ci(groups), ci(dim(raw, 0)), 4096 });
+}
+
 /// The stage's attention for a group, its slots grouped by committed window length. One matrix
 /// per slot, with B queries sharing its window and its entire proposal block.
-fn groupHeads(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si: usize, q: A, kv: A, B: usize) !A {
+fn groupHeads(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si: usize, q: A, kv: A, B: usize, out: mlx.mlx_dtype) !A {
     const H = dim(q, 1);
     const D = dim(q, 2);
     var heads: [round.max_slots]A = undefined;
@@ -507,7 +529,7 @@ fn groupHeads(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, s
         const p = try sc.op1(mlx.mlx_exp, try sc.sub(logits, top));
         const total = try sc.add(try sc.sum(p, -1, true), try sc.op1(mlx.mlx_exp, try sc.sub(ly.sink, top)));
         const acc = try sc.matmul(try sc.reshape(p, &.{ ci(N), ci(B * H), ci(K) }), keys);
-        heads[count] = try sc.astype(try sc.div(try sc.reshape(acc, &.{ ci(N * B), ci(H), ci(D) }), total), m.act);
+        heads[count] = try sc.astype(try sc.div(try sc.reshape(acc, &.{ ci(N * B), ci(H), ci(D) }), total), out);
         count += 1;
         lo = hi;
     }
@@ -964,7 +986,10 @@ test "dsv41_tp grouped DSpark: wide scores match independent windows across wrap
         const data = try sc.op1(mlx.mlx_cos, try sc.astype(try sc.arange(0, N * B * H * D), .float32));
         const q = try sc.reshape(data, &.{ ci(N * B), H, D });
         const kv = try sc.reshape(try sc.slice(data, 0, 0, N * B * D), &.{ ci(N * B), D });
-        const got = try groupHeads(&sc, &m, &ly, &ptrs, 0, q, kv, B);
+        m.act = .bfloat16;
+        const got = try groupHeads(&sc, &m, &ly, &ptrs, 0, q, kv, B, .float32);
+        try t.expectEqual(.float32, mlx.mlx_array_dtype(got));
+        m.act = .float32;
         var refs: [N]A = undefined;
         for (&states, &refs, 0..) |*st, *ref, i| {
             const block = try blockScores(&sc, &m, &ly, try st.ds[0].read(&sc, st.n - @min(st.n, m.cfg.sliding_window), st.n), .{

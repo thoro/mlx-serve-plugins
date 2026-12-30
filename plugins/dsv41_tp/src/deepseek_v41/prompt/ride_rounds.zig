@@ -3,6 +3,7 @@
 //! Both ranks must agree before the host can call back into the plugin.
 
 const std = @import("std");
+const trial = @import("../trial.zig");
 const kit = @import("mlx_serve");
 const abi = kit.abi.plugin;
 const log = kit.log;
@@ -51,6 +52,57 @@ pub fn set(to: bool) void {
 
 pub fn on() bool {
     return setting;
+}
+
+/// Opt in on both ranks to extending a short cut's second expert call for the round.
+var half = false;
+pub var half_layers: std.atomic.Value(u32) = .init(0);
+
+pub fn readHalf() u8 {
+    const v = std.c.getenv("DSV41TP_RIDE_HALF");
+    return configureHalf(if (v) |p| std.mem.span(p) else null);
+}
+
+fn configureHalf(v: ?[]const u8) u8 {
+    setHalf(false);
+    const value = v orelse return 0;
+    half = narrow.parse(value) catch return unknown;
+    return @intFromBool(half);
+}
+
+pub fn setHalf(to: bool) void {
+    half = to;
+    half_layers.store(0, .monotonic);
+}
+
+/// Only a short cut supplies a parent. Limit the joint call to the original
+/// chunk's workspace and the model's bound for a single expert group.
+pub fn halfWidth(parent: usize, rows: usize, writers: usize, limit: usize) usize {
+    if (!trial.enabled(.ride_half, half) or writers > @min(parent, limit) -| rows) return rows;
+    return rows + writers;
+}
+
+pub fn noteHalf(rows: usize, writers: usize) void {
+    trial.note(.ride_half);
+    if (half_layers.fetchAdd(1, .monotonic) == 0)
+        log.info("[dsv41-ride-half] second half of {d} rows shares its expert launch with {d} writer rows\n", .{ rows, writers });
+}
+
+test "dsv41_tp ride half: extending B is a separate opt-in and never admits a round" {
+    defer setHalf(false);
+    defer set(true);
+    set(false);
+    try std.testing.expectEqual(1, configureHalf("1"));
+    try std.testing.expect(half and !asks(28, 4200));
+    try std.testing.expectEqual(2280, halfWidth(4200, 2152, 128, 8192));
+    try std.testing.expectEqual(2152, halfWidth(4200, 2152, 128, 2279));
+    try std.testing.expectEqual(2152, halfWidth(2279, 2152, 128, 8192));
+    try std.testing.expectEqual(0, configureHalf(null));
+    try std.testing.expect(!half);
+    try std.testing.expectEqual(2152, halfWidth(4200, 2152, 128, 8192));
+    try std.testing.expectEqual(0, configureHalf("0"));
+    try std.testing.expectEqual(unknown, configureHalf("2"));
+    try std.testing.expect(!half);
 }
 
 /// Whether a prompt's last chunk of `rows` rows asks for a round of `writers` requests.

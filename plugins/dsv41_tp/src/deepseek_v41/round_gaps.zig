@@ -2,6 +2,7 @@
 //! `MLX_SERVE_DIAG`. Clock reads only, on the thread that builds the round; nothing here waits for the GPU.
 
 const std = @import("std");
+const trial = @import("trial.zig");
 const kit = @import("mlx_serve");
 const mlx = kit.mlx;
 
@@ -171,6 +172,11 @@ fn writeRound(w: *std.Io.Writer, rank: u32, hosted: bool) !void {
         for (parts(entered, &at), 0..) |ms, k| try w.print(" {t}={d:.2}", .{ @as(Mark, @fromBackingInt(@intCast(k))), ms });
         const done = [2]i64{ tables_read[0].load(.monotonic), tables_read[1].load(.monotonic) };
         try w.print(" read={d:.2} read2={d:.2} cold2={d}", .{ between(at[@backingInt(Mark.reading)], done[0]), between(done[0], done[1]), second_cold.load(.monotonic) });
+    }
+    if (trial.listens()) {
+        try w.print(" mask=0x{x} block={d} read_rows={d} pass={d:.2} took=0x{x}", .{
+            trial.mask(), trial.block(), if (hosted) trial.observed.rows else 0, between(entered, at[@backingInt(Mark.drafted)]), trial.observed.took,
+        });
     }
     const why = load.why;
     try w.print(" tokens={d} drawn_offered={d} drawn_kept={d} drawn_refused={d} old_slots={d} drawn_missed={d}" ++

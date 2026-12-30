@@ -6,6 +6,7 @@
 //! `DSV41TP_LAST_ROWS`, 0 unless set, 1 to use it; both Macs must have the same.
 
 const std = @import("std");
+const trial = @import("../trial.zig");
 const kit = @import("mlx_serve");
 const log = kit.log;
 const mlx = kit.mlx;
@@ -43,10 +44,12 @@ pub fn set(to: bool) void {
 }
 
 pub fn on() bool {
-    return setting;
+    return trial.enabled(.last_rows, setting);
 }
 
 pub fn note(rows: usize) void {
+    trial.note(.last_rows);
+    if (trial.listens()) trial.observed.rode = rows;
     if (ran[0] == 0) log.info("[dsv41-last-rows] a prompt's last {d} rows ride in the pass before them\n", .{rows});
     ran[0] +|= 1;
     ran[1] +|= @intCast(rows);

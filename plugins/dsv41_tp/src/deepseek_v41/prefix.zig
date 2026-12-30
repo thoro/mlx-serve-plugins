@@ -8,6 +8,7 @@ const mlx = kit.mlx;
 const dsv41 = @import("deepseek_v41.zig");
 const dspark = @import("dspark.zig");
 const images = @import("images.zig");
+const trial = @import("trial.zig");
 const narrow = @import("narrow.zig");
 
 const A = mlx.mlx_array;
@@ -108,6 +109,7 @@ const Snapshot = struct {
     owner: *anyopaque,
     ids: []u32,
     st: dsv41.State,
+    salt: u64,
 
     fn create(owner: *anyopaque, stream: mlx.mlx_stream, st: *const dsv41.State, ids: []const u32, compact: bool) !*Snapshot {
         if (kept(st) != ids.len) return error.PrefixBoundaryMismatch;
@@ -115,7 +117,7 @@ const Snapshot = struct {
         errdefer gpa.destroy(sn);
         const owned = try gpa.dupe(u32, ids);
         errdefer gpa.free(owned);
-        sn.* = .{ .owner = owner, .ids = owned, .st = try clone(gpa, stream, st, compact, .kept) };
+        sn.* = .{ .owner = owner, .ids = owned, .st = try clone(gpa, stream, st, compact, .kept), .salt = trial.salt() };
         return sn;
     }
 
@@ -252,7 +254,7 @@ pub fn Hooks(comptime Model: type) type {
                 defer pics.deinit(gpa);
                 chain.add(pics.keys);
             }
-            out.* = chain.mix(identity(ids.slice()));
+            out.* = chain.mix(identity(ids.slice()) ^ trial.salt());
             return .ok;
         }
 
@@ -260,8 +262,9 @@ pub fn Hooks(comptime Model: type) type {
             out.* = null;
             const m: *Model = @ptrCast(@alignCast(mp));
             const st = m.slots.get(slot) orelse return .ok;
-            out.* = st.prefix.ready;
+            const ready = st.prefix.ready orelse return .ok;
             st.prefix.ready = null;
+            if (trial.keeps(ready.ids.len)) out.* = ready else ready.destroy();
             return .ok;
         }
 
@@ -273,7 +276,7 @@ pub fn Hooks(comptime Model: type) type {
         fn describe(mp: *anyopaque, handle: abi.Handle, out: *abi.AuxSnapshotInfo) callconv(.c) Verdict {
             if (out.size < @sizeOf(abi.AuxSnapshotInfo)) return .refuse(.unsupported, "dsv41_tp: short snapshot info");
             const sn = get(mp, handle) orelse return .refuse(.failed, "dsv41_tp: missing or foreign snapshot");
-            out.* = .{ .n = sn.st.n, .ids = .of(sn.ids), .prefix_key = sn.st.pictures.mix(identity(sn.ids)) };
+            out.* = .{ .n = sn.st.n, .ids = .of(sn.ids), .prefix_key = sn.st.pictures.mix(identity(sn.ids) ^ sn.salt) };
             return .ok;
         }
 
@@ -306,7 +309,9 @@ pub fn Hooks(comptime Model: type) type {
             const m: *Model = @ptrCast(@alignCast(mp));
             const sn = get(mp, handle) orelse return .refuse(.failed, "dsv41_tp: missing or foreign snapshot");
             if (len < sn.st.n) return .refuse(.unsupported, "dsv41_tp: a tensor prefix cannot be cut");
-            out.* = Snapshot.create(mp, m.s, &sn.st, sn.ids, false) catch |e| return .named(.failed, @errorName(e));
+            const cut = Snapshot.create(mp, m.s, &sn.st, sn.ids, false) catch |e| return .named(.failed, @errorName(e));
+            cut.salt = sn.salt;
+            out.* = cut;
             return .ok;
         }
 

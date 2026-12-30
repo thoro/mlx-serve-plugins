@@ -206,7 +206,7 @@ Each row below compares one change with its previous operation at the same width
 
 Set `DSV41TP_ROUND_FORMS` on both Macs before loading. Unset enables all nine, as does `1022` (`0x3fe`). Use `0` for the
 launches of 0.6.20. The last column gives the mask for turning off just that row. To disable several, clear their bits.
-Both Macs must request the same number. Invalid values and bits outside 1 through 9 refuse the load. `DSV41TP_INDEX_SHARED`
+Both Macs must request the same number. Invalid values and bits outside 1 through 12 refuse the load. `DSV41TP_INDEX_SHARED`
 remains independent.
 
 | Bit | Form | What changes | Result | Mask with this bit off |
@@ -220,6 +220,9 @@ remains independent.
 | 7 | `heads_blocks` | Read a second copy of the query weights arranged in contiguous tiles. | Same words | 894 |
 | 8 | `low_steps` | Use measured round times to choose draft lengths for 13 to 16 writers too. | Different lengths can change rounding and words | 766 |
 | 9 | `step0` | Fill draft windows before the host reads the picks. Only the accepted prefix becomes visible. | Draft projections can round differently | 510 |
+| 10 | `pack_latent` | Experimental, off by default. Set `2046` (`0x7fe`) to add it to the nine above. The wide BF16 projection stores all query rows followed by all window rows. | Same words expected | 1022 |
+| 11 | `pool_pages` | Experimental, off by default. Set `3070` (`0xbfe`) to pad a pool buffer seen moving at fixed capacity with at least 20 users. Costs a copy on conversion. Compare fresh loads. | Same words expected | 1022 |
+| 12 | `draft_out` | Experimental, off by default. Set `5118` (`0x13fe`) to group the wide draft heads inside inverse RoPE and join the two projections' layouts. | Same words expected | 1022 |
 
 Each Mac budgets the extra weights separately. If memory is tight it leaves out `heads_blocks` first, then `nib`,
 and logs each omission. The original weights remain available. Layers whose scales cannot be restored exactly use the original bytes.
@@ -697,6 +700,11 @@ The saved prefix still ends before the suffix. The decoder replays the extra row
 extended chunk under the usual rules. Its writers keep separate states. Ineligible prompts use the separate suffix step.
 The larger launches can change rounding and words. Invalid settings or disagreement refuse the load.
 
+`DSV41TP_RIDE_HALF` defaults to `0`. Set it to `1` on both Macs to let a round already riding a short split prompt
+join the second half's expert call. The extra rows must fit the original chunk and the expert group limit.
+Each side still sums its own rows. The first use logs `[dsv41-ride-half]`. Rounding can change the words.
+Both Macs must agree on `0` or `1` at load.
+
 `DSV41TP_PROMPT_END_KERNELS` is `1` unless set; `0` turns off what a prompt's pieces of 17 to 192 rows do: their experts run on the launches of many users'
 steps, which read each expert once for all its rows. These pieces are a longer prompt's last 128 rows in layers 20 to 39 and a short prompt in all layers.
 The sums run in another order and round less often, so words can change. Both Macs need the same value, and any other refuses the load.
@@ -824,9 +832,30 @@ Against 0.5.1 without any setting, each of these can change the tokens of a repl
 
 `DSV41TP_EXPERT_VOTE`, `DSV41TP_START`, `DSV41TP_SAMPLED`, `DSV41TP_ROWS`, `DSV41TP_GAP`,
 `DSV41TP_TOGETHER`, `DSV41TP_INDEX`, `DSV41TP_INDEX_LONG`, `DSV41TP_INDEX_SHARED`, `DSV41TP_TABLES`, `DSV41TP_ROWS_ONCE`, `DSV41TP_ROW_STEPS`, `DSV41TP_DRAWN`,
-`DSV41TP_RIDE_ROUNDS`, `DSV41TP_LAST_ROWS`, `DSV41TP_SHORT_SPAN`, `DSV41TP_PROMPT_END_KERNELS`, `DSV41TP_HELD_ROWS`,
-`DSV41TP_PROMPT_SEG`, `DSV41TP_PROMPT_FORMS`, `DSV41TP_WHOLE_TAIL` and `DSV41TP_ROUND_FORMS` are the only variables left.
-The others have no effect.
+`DSV41TP_RIDE_ROUNDS`, `DSV41TP_RIDE_HALF`, `DSV41TP_LAST_ROWS`, `DSV41TP_SHORT_SPAN`, `DSV41TP_PROMPT_END_KERNELS`, `DSV41TP_HELD_ROWS`,
+`DSV41TP_PROMPT_SEG`, `DSV41TP_PROMPT_FORMS`, `DSV41TP_WHOLE_TAIL` and `DSV41TP_ROUND_FORMS` are the release settings.
+This measurement branch also accepts `MLXTP_TRIAL` as described below.
+
+### Read trial on two Macs
+
+Only on this branch, set `MLXTP_TRIAL=1` on both Macs before loading to let requests
+change the settings. Keep it unset on servers that accept untrusted requests.
+Add `round-gaps` to `MLX_SERVE_DIAG` for the writer timings.
+
+Send a fresh prompt beginning with `[id, 90817, 7321, rounds, fifth, n, mask_0, ..., mask_(n-1)]`.
+The first ID and any trailing IDs are ordinary tokens. Supply 1 to 512 masks, each with
+bit 0 set. Bits 0 to 6 select `index_shared`, `last_rows`, `short_span`, `pack_latent`,
+`pool_pages`, `draft_out` and `ride_half` in order. Bit 15 is a dummy. Others are invalid.
+These masks leave the nine release round forms alone. Both ranks check the mask before
+choosing the prompt's cuts. The prompt log gives new and retained rows, requested mask
+and the bits used (`took`). Only actual conversions count for `pool_pages`. A buffer
+padded earlier may still have spare capacity after the bit is cleared.
+
+With zero rounds, `fifth` limits the length of a prefix handed to the cache. Each following
+multi-token prompt, including a suffix behind a restored prefix, takes the next mask in
+a cycle starting at mask 0. With positive rounds, `fifth` salts the prefix keys. Every
+block of that many standalone multi-request draft rounds takes one mask. Reads use
+the preceding round's mask, initially mask 0. A round hosted by a prompt shares its mask.
 
 ## How it is split
 

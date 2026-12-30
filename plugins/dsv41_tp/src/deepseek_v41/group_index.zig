@@ -6,6 +6,7 @@
 //! grows with the users' texts, the gather does not. The pools and the keys stay whole on both.
 
 const std = @import("std");
+const trial = @import("trial.zig");
 const kit = @import("mlx_serve");
 const mlx = kit.mlx;
 const dsv41 = @import("deepseek_v41.zig");
@@ -180,6 +181,7 @@ fn deal(runs: []Run, g: topk.Geom) bool {
         work[to] += runs[i].work(g);
     }
     if (@min(work[0], work[1]) < least_spared) return false;
+    trial.note(.index_shared);
     shared_ran +%= 1;
     shared_all +%= (work[0] + work[1]) / 1000;
     shared_most +%= @max(work[0], work[1]) / 1000;
@@ -276,8 +278,8 @@ const Layer = struct {
         var n: usize = 0;
         for (l.users, made) |u, p| {
             const ls = l.cache(u);
-            if (p.idx_k.ctx != null) try ls.idx_k.?.append(p.idx_k, l.sc.s);
-            if (p.comp.ctx != null) try ls.comp.?.append(p.comp, l.sc.s);
+            if (p.idx_k.ctx != null) try appendPooled(l.sc, &ls.idx_k.?, p.idx_k, l.b.slots, &ls.idx_storage);
+            if (p.comp.ctx != null) try appendPooled(l.sc, &ls.comp.?, p.comp, l.b.slots, &ls.comp_storage);
             for ([_]*const dsv41.Rows{ &ls.comp.?, &ls.idx_k.? }) |r| if (r.place()) |x| {
                 at[n] = x;
                 n += 1;
@@ -318,7 +320,7 @@ const Layer = struct {
             n += 1;
         }
         const kept = runs[0..n];
-        if (shared_setting and l.m.tp.size == ranks and deal(kept, l.g)) {
+        if (trial.enabled(.index_shared, shared_setting) and l.m.tp.size == ranks and deal(kept, l.g)) {
             // This rank's own to the front, in their order.
             const own = try l.sc.a.alloc(Run, n);
             defer l.sc.a.free(own);
@@ -473,6 +475,31 @@ pub fn reads(sc: *Scope, m: *Model, b: *batch.Step, li: usize, all: *const dsv41
     return true;
 }
 
+/// A recycled buffer can be a page larger than the rounded request. MLX allows
+/// one page beyond logical bytes for donation. Only pad a buffer seen moving
+/// at fixed capacity, without waiting or keeping a reference across the append.
+fn appendPooled(sc: *Scope, r: *dsv41.Rows, x: A, slots: usize, last: *dsv41.LState.Storage) !void {
+    if (slots < 20 or !@import("round_forms.zig").on(.pool_pages) or r.dtype != .bfloat16 or
+        (r.width != 128 and r.width != 512) or dim(x, 0) == 0) return r.append(x, sc.s);
+    const buf = r.array();
+    if (buf.ctx == null) return r.append(x, sc.s);
+    const cap = dim(buf, 0);
+    const per_page = @divExact(16384, r.width * 2);
+    const pad = std.mem.alignForward(usize, cap, per_page) - cap;
+    if (pad == 0 or !mlx.arrayIsAvailable(buf)) return r.append(x, sc.s);
+    const address = @intFromPtr(mlx.mlx_array_data_uint8(buf) orelse return r.append(x, sc.s));
+    const moved = last.cap == cap and last.address != address;
+    last.* = .{ .address = address, .cap = cap };
+    try r.append(x, sc.s);
+    if (!moved) return;
+    const at = r.place() orelse return;
+    if (dim(at.*, 0) != cap) return;
+    // Keep every old word for all holders and their views. Only unused capacity grows.
+    const spare = try sc.zeros(&.{ @intCast(pad), @intCast(r.width) }, .bfloat16);
+    dsv41.hold(at, try sc.concat(&.{ at.*, spare }, 0));
+    trial.note(.pool_pages);
+}
+
 fn usersOf(b: *const batch.Step, buf: []User) []const User {
     var n: usize = 0;
     var k: usize = 0;
@@ -489,5 +516,59 @@ test "dsv41_tp group index: 8 users and more, and none with the setting off" {
     for ([_]bool{ false, true }) |x| {
         set(x);
         for (1..batch.max_states + 1) |n| try std.testing.expectEqual(x and n >= 8, serves(n));
+    }
+}
+
+test "dsv41_tp copies: group pool pages keep a snapshot, rewind and a second writer exact" {
+    const forms = @import("round_forms.zig");
+    const saved = forms.current();
+    defer forms.use(saved);
+    const t = std.testing;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var sc = Scope.init(t.allocator, s);
+    defer sc.deinit();
+    for ([_]usize{ 128, 512 }) |width| {
+        const seed = try sc.ones(&.{ 67, @intCast(width) }, .bfloat16);
+        const zero = try sc.zeros(&.{ 1, @intCast(width) }, .bfloat16);
+        var r: dsv41.Rows = .{ .width = width, .dtype = .bfloat16 };
+        defer r.deinit();
+        forms.use(0);
+        var storage: dsv41.LState.Storage = .{};
+        try appendPooled(&sc, &r, seed, 28, &storage);
+        try t.expectEqual(67, dim(r.array(), 0));
+        var kept = try r.hold(.kept);
+        defer kept.deinit();
+        forms.set(&.{.pool_pages});
+        try appendPooled(&sc, &r, zero, 1, &storage);
+        try t.expectEqual(83, dim(r.array(), 0));
+        // A non-page capacity alone must not trigger a copy of the chat. A live
+        // old view here prevents donation, so the next round has evidence of a move.
+        const old = try sc.keep(try r.view(r.used, sc.s));
+        try dsv41.evalAll(&.{old});
+        try appendPooled(&sc, &r, zero, 28, &storage);
+        try t.expectEqual(83, dim(r.array(), 0));
+        try dsv41.evalAll(&.{r.array()});
+        try t.expect(mlx.mlx_array_data_uint8(old).? != mlx.mlx_array_data_uint8(r.array()).?);
+        try appendPooled(&sc, &r, zero, 28, &storage);
+        const cap = dim(r.array(), 0);
+        try t.expectEqual(0, cap * width * 2 % 16384);
+        try t.expect(cap >= 83 and (cap - 83) * width * 2 < 16384);
+        try t.expectEqual(70, r.used);
+        r.used = 68;
+        try appendPooled(&sc, &r, try sc.slice(seed, 0, 0, 1), 28, &storage);
+        try t.expectEqual(cap, dim(r.array(), 0));
+        var fork = try kept.hold(.live);
+        defer fork.deinit();
+        var branch: dsv41.LState.Storage = .{};
+        try appendPooled(&sc, &fork, zero, 28, &branch);
+        for ([_]*const dsv41.Rows{ &kept, &fork, &r }, [_]usize{ 67, 68, 69 }) |rows, n| {
+            try t.expectEqual(n, rows.used);
+            const v = try sc.keep(try rows.view(n, sc.s));
+            const bits = try sc.view(v, .uint16);
+            try dsv41.evalAll(&.{bits});
+            const p = mlx.mlx_array_data_uint16(bits) orelse return error.NoData;
+            for (p[0 .. n * width], 0..) |w, j| try t.expectEqual(@as(u16, if (j / width == 67) 0 else 0x3f80), w);
+        }
     }
 }

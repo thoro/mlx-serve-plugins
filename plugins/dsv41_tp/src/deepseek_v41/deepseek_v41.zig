@@ -6,6 +6,7 @@
 //! A chunk runs one layer at a time over all of its spans, so each layer's experts are read once per chunk.
 //! copied_from: mlx-serve src/plugins/deepseek_v41/deepseek_v41.zig at 60ae12c3 (trimmed).
 const std = @import("std");
+const trial = @import("trial.zig");
 const builtin = @import("builtin");
 const kernelSource = @import("../kernel_text.zig").source;
 const mlx = @import("mlx_serve").mlx;
@@ -2493,9 +2494,13 @@ pub const Ring = struct {
 };
 
 pub const LState = struct {
+    pub const Storage = struct { address: usize = 0, cap: usize = 0 };
     win: Ring,
     comp: ?Rows = null,
     idx_k: ?Rows = null,
+    /// Only pool_pages uses these observations. No array handles or retained storage.
+    comp_storage: Storage = .{},
+    idx_storage: Storage = .{},
     /// Ratio > 1 compressors: the open group's kv and gate rows, f32.
     pend_kv: A = none,
     pend_gate: A = none,
@@ -4232,12 +4237,20 @@ pub fn qkvRows(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !Proj {
     return .{ .q = try queryHeads(sc, m, ly, latent.qr), .kv = latent.kv, .qr = latent.qr };
 }
 
+/// Both wide query paths use the same latent layout and the same RMS operation.
+fn roundLatent(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, k: dkern.wide_proj.Kernel, x: A) !?QkvLatent {
+    const f = if (ly.q_kv) |*l| l else return null;
+    if (try k.latent(sc, f, x, m.cfg.head_dim)) |v| {
+        return .{ .kv = v.kv, .qr = try sc.rms(v.qa, ly.q_norm, m.cfg.rms_norm_eps) };
+    }
+    return try latentOf(sc, m, ly, try k.kept(sc, f, x) orelse return null);
+}
+
 /// `qkvRows` of a grouped round: a wide one's products run on the bf16 weights the load keeps (`keepDense`), which round
 /// otherwise. Prompts and lone requests never come here.
 fn roundRows(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !Proj {
     const k = m.batch.wide_proj orelse return qkvRows(sc, m, ly, x);
-    const f = if (ly.q_kv) |*l| l else return qkvRows(sc, m, ly, x);
-    const latent = try latentOf(sc, m, ly, try k.kept(sc, f, x) orelse return qkvRows(sc, m, ly, x));
+    const latent = try roundLatent(sc, m, ly, k, x) orelse return qkvRows(sc, m, ly, x);
     const q = if (try k.kept(sc, &ly.wq_b, latent.qr)) |y| try sc.reshape(y, &.{ ci(dim(y, 0)), -1, ci(m.cfg.head_dim) }) else try queryHeads(sc, m, ly, latent.qr);
     return .{ .q = q, .kv = latent.kv, .qr = latent.qr };
 }
@@ -4246,7 +4259,7 @@ fn roundRows(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !Proj {
 pub fn roundRowsRoped(sc: *Scope, m: *const Dsv41Model, li: usize, x: A, pos: A) !?Proj {
     const ly = &m.layers[li];
     const k = m.batch.wide_proj orelse return null;
-    const latent = try latentOf(sc, m, ly, try k.kept(sc, if (ly.q_kv) |*l| l else return null, x) orelse return null);
+    const latent = try roundLatent(sc, m, ly, k, x) orelse return null;
     const y = try k.roped(sc, &ly.wq_b, latent.qr, .{ .pos = pos, .periods = ropeFor(m, li).fwd, .head = m.cfg.head_dim, .last = @intCast(m.cfg.dsv4_rope_head_dim) }) orelse return null;
     return .{ .q = try sc.reshape(y, &.{ ci(dim(y, 0)), -1, ci(m.cfg.head_dim) }), .kv = latent.kv, .qr = latent.qr };
 }
@@ -5322,6 +5335,15 @@ test "dsv41_tp ride rounds: an absent rider needs no array shape" {
 }
 
 test "dsv41_tp ride rounds: an expert launch of both gives the prompt and the round each its own rows, once a layer" {
+    try checkRiderExperts(false);
+}
+
+test "dsv41_tp ride half: wide B sorts the writer rows too, including across both tile boundaries" {
+    if (builtin.os.tag != .linux) return error.SkipZigTest;
+    try checkRiderExperts(true);
+}
+
+fn checkRiderExperts(comptime wide: bool) !void {
     const t = std.testing;
     const s = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
@@ -5373,13 +5395,79 @@ test "dsv41_tp ride rounds: an expert launch of both gives the prompt and the ro
             r.backs += 1;
         }
     };
-    // Several groups, and a launch past `region_rows`, need Metal.
-    const Form = enum { group, short_joins, tail, cut };
+    defer ride_rounds.setHalf(false);
+    if (wide) {
+        // Same prompt widths as the release, small f32 banks. Answer the
+        // sort, activation and unsort kernels in f64 on Linux.
+        const answers = @import("../cpu_metal.zig");
+        defer answers.forget();
+        const old_jitter = answers.jitter;
+        defer answers.jitter = old_jitter;
+        answers.jitter = null;
+        answers.strangers = 0;
+        m.moe_rows = MOE_ROWS;
+        m.tp = .{ .rank = 0, .size = 2 };
+        m.moe_act_kernel = try buildKernel("dsv41tp_moe_act", &MOE_ACT_INS, &.{"out"}, MOE_ACT_SOURCE, "");
+        defer _ = mlx.mlx_fast_metal_kernel_free(m.moe_act_kernel);
+        m.moe_combine_kernel = try buildKernel("dsv41tp_moe_combine", &MOE_COMBINE_INS, &.{"out"}, MOE_COMBINE_SOURCE, "");
+        defer _ = mlx.mlx_fast_metal_kernel_free(m.moe_combine_kernel);
+        const count = 3456;
+        var routes: [count * 2]i32 = undefined;
+        for (&routes, 0..) |*e, i| e.* = @intCast((i / 2 + i % 2 * 3) % 4);
+        const all: SeqMoeIn = .{ .h = try drawn(&sc, &rng, &.{ count, 8 }), .idx = try sc.ints(&routes, &.{ count, 2 }), .wts = try drawn(&sc, &rng, &.{ count, 2 }) };
+        var geometry: Dsv41Model = undefined;
+        geometry.cfg = rankConfig(&.{ .hidden_size = 5120, .num_experts = 384, .num_experts_per_tok = 6, .moe_intermediate_size = 2304, .num_attention_heads = 64, .dsv4_o_groups = 8 }, 2);
+        geometry.ced_split = 20;
+        forms.set(true);
+        defer forms.set(false);
+        for ([_]usize{ 3000, 3841, 6145, 6407, 6417 }) |n| try t.expectEqual(null, shortCut(&geometry, n, SPAN));
+        for ([_]usize{ 3840, 4096, 4200, 6000, 6143, 6245 }, [_]usize{ 96, 112, 128, 128, 128, 128 }) |parent, writers| {
+            const rows = parent - (shortCut(&geometry, parent, SPAN) orelse return error.ExpectedShortCut);
+            var sp: Spans = undefined;
+            sp.L = rows;
+            sp.parent_rows = parent;
+            sp.expert_tail = 0;
+            sp.span = SPAN;
+            const mine = try all.slice(&sc, 0, rows);
+            var round: Round = .{ .in = try all.slice(&sc, count - writers, count) };
+            defer hold(&round.got, none);
+            var rider: ride_rounds.Rider = .{ .ctx = &round, .rows = writers, .front = &Round.front, .back = &Round.back };
+            m.rider = &rider;
+            defer m.rider = null;
+            const ly = &layers[0];
+            const prompt = try moePartial(&sc, &m, ly, mine.h, mine.idx, mine.wts);
+            const writer = try moePartial(&sc, &m, ly, round.in.h, round.in.idx, round.in.wts);
+            for ([_]bool{ false, true }) |join| {
+                ride_rounds.setHalf(join);
+                rider.next = 0;
+                round.backs = 0;
+                var heads: std.ArrayList(A) = .empty;
+                defer heads.deinit(sc.a);
+                const out = try halfExpertPart(&sc, &m, &sp, ly, mine, &heads, true);
+                try t.expectEqual(1, heads.items.len);
+                try t.expectEqual(2 * (rows + if (join) writers else 0), dim(heads.items[0], 0));
+                try t.expectEqual(1, rider.next);
+                try t.expectEqual(1, round.backs);
+                try t.expect(try nearlySame(&sc, out, prompt));
+                try t.expect(try nearlySame(&sc, round.got, writer));
+                // A slice starting one row too early must fail the word check.
+                const shifted = try sc.concat(&.{ try sc.slice(out, 0, rows - 1, rows), try sc.slice(round.got, 0, 0, writers - 1) }, 0);
+                try t.expect(!try nearlySame(&sc, shifted, writer));
+            }
+        }
+        try t.expectEqual(0, answers.strangers);
+        return;
+    }
+
+    const Form = enum { group, short_joins, tail, cut, cut_tight, cut_join };
     for (std.enums.values(Form)) |form| {
+        const cut = form == .cut or form == .cut_tight or form == .cut_join;
+        ride_rounds.setHalf(form != .cut);
+        m.moe_rows = if (cut) (if (form == .cut_tight) 7 else 8) else 4;
         const L: usize = switch (form) {
             .group => 3,
             .short_joins => 7,
-            .tail, .cut => 5,
+            .tail, .cut, .cut_tight, .cut_join => 5,
         };
         var routes: [13 * 2]i32 = undefined;
         for (&routes, 0..) |*e, i| e.* = @intCast((i / 2 + (i % 2) * (1 + i % 3)) % 4);
@@ -5393,9 +5481,9 @@ test "dsv41_tp ride rounds: an expert launch of both gives the prompt and the ro
         var sp: Spans = undefined;
         sp.L = L;
         sp.span = 2;
-        sp.expert_tail = if (form == .cut) 0 else L;
-        sp.parent_rows = if (form == .cut) 2 * L else null;
-        const half = form == .tail or form == .cut;
+        sp.expert_tail = if (cut) 0 else L;
+        sp.parent_rows = if (cut) 2 * L else null;
+        const half = form == .tail or cut;
         if (form == .group) {
             var ready = mine;
             ready.act = try sharedAct(&sc, &m, &layers[0], mine.h);
@@ -5418,6 +5506,9 @@ test "dsv41_tp ride rounds: an expert launch of both gives the prompt and the ro
             _ = try halfExpertPart(&sc, &m, &sp, &layers[0], mine, null, false);
             try t.expectEqual(0, rider.next);
         }
+        // Separate launches also return the right words. Check that B actually took
+        // the rider once per layer, and that A and a completed rider never did.
+        try t.expectEqual(@as(u32, if (form == .cut_join) layers.len else 0), ride_rounds.half_layers.load(.monotonic));
     }
 }
 
@@ -6308,7 +6399,7 @@ const least_half = 1024;
 /// Leave other forms, other spans and the stock wide halves alone.
 fn keepWholeForSpan(m: *const Dsv41Model, rows: usize, span: usize) bool {
     if (rows % span == 0 or rows % span > region_rows) return false;
-    if (!forms.short_span or span != SPAN or rows <= 9 * SPAN or rows > 6416) return true;
+    if (!trial.enabled(.short_span, forms.short_span) or span != SPAN or rows <= 9 * SPAN or rows > 6416) return true;
     const plan = forms.of(rows);
     return !(plan.scatter and (plan.share or plan.cut) and m.ced_split != null and m.act == .bfloat16);
 }
@@ -6905,6 +6996,8 @@ pub fn runLayers(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const 
     const wide = n_spans > 1 and sp.span > region_rows;
     const seq = if (wide and sp.floor == null) sequenceRows(m, sp.L, sp.span) else null;
     if (wide and sp.floor == null) forms.note(sp.L);
+    // Only a real split with a decode-width final span used the exception.
+    if (seq != null and lo < hi and sp.L % sp.span != 0 and sp.L % sp.span <= region_rows) trial.note(.short_span);
     // The kept projection outputs: a kept set no wide layer of this pass took is let go at its end.
     defer tkeep.drop();
     var first_layer = lo;
@@ -7858,17 +7951,21 @@ fn seqExpertGroups(sc: *Scope, m: *const Dsv41Model, sp: *const Spans, ly: *cons
     return joinRows(sc, parts);
 }
 
-/// `heads`: see `moePrefillHeads`. `rides`: a round's rows may join, in the rows the launch is padded by or in the tail's.
+/// `heads`: see `moePrefillHeads`. Only B may take the round, in its padding,
+/// in a retained tail, or by extending a short cut's expert call when opted in.
 fn halfExpertPart(sc: *Scope, m: *const Dsv41Model, sp: *const Spans, ly: *const Layer, in: SeqMoeIn, heads: ?*std.ArrayList(A), rides: bool) !A {
     const rows = sp.L - sp.expert_tail;
-    // A short cut keeps its own tile height, so padding cannot take the round.
     const width = if (sp.parent_rows != null) rows else halfExpertWidth(m, rows, sp.span);
     if (rides) if (m.rider) |r| if (sp.expert_tail == 0) {
-        const fits = width >= rows + r.rows;
+        // The extra rows change only the local sort and products. Slice them
+        // off again before B's original scatter. Both sums keep their order.
+        const joint = if (sp.parent_rows) |parent| ride_rounds.halfWidth(parent, rows, r.rows, m.moe_rows) else width;
+        const fits = joint >= rows + r.rows;
         const none_of_it: SeqMoeIn = try in.slice(sc, 0, 0);
         const j = try Joined.of(sc, m, ly, if (fits) in else none_of_it);
         if (j.rider != null and fits) {
-            const all = try moePartialHeads(sc, m, ly, try padRows(sc, j.in.h, width), try padRows(sc, j.in.idx, width), try padRows(sc, j.in.wts, width), heads);
+            const all = try moePartialHeads(sc, m, ly, try padRows(sc, j.in.h, joint), try padRows(sc, j.in.idx, joint), try padRows(sc, j.in.wts, joint), heads);
+            if (sp.parent_rows != null) ride_rounds.noteHalf(j.own, r.rows);
             return j.part(sc, all, false);
         }
         // No room: the round's rows run on a step's launches, as they do alone.
@@ -8563,6 +8660,7 @@ fn coldLead(m: *const Dsv41Model, st: *const State, ids: []const u32) usize {
 /// decoder's replay, which the rest of the chunk makes at its own end when `want == .last`.
 fn extendCold(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const u32, want: Want, pics: images.Rows) !A {
     const lead = coldLead(m, st, ids);
+    if (trial.listens()) trial.observed.lead += lead;
     const p1 = st.n + ids.len;
     if (lead == 0) return extendChunk(m, gpa, st, ids, want, nextRows(m, st, p1), pics, null);
     var sc = Scope.init(gpa, m.s);
