@@ -200,7 +200,7 @@ const trunk_ms = line(
 /// 97 rows. From 192 rows on: the differences of the table above.
 const group_ms = line(
     &.{ 1, 2, 4, 8, 16, 32, 44, 64, 96, 97, 128, 192, 256, 320, 384 },
-    &.{ 13.1, 14.5, 16, 26, 34.2, 46, 55.5, 62, 73.5, 75.2, 78.5, 93, 113, 122, 139 },
+    &.{ 13.1, 14.5, 16, 26, 34.2, 46, 54.5, 60.8, 72.2, 73.9, 77.2, 91.7, 111.7, 120.7, 137.7 },
 );
 
 /// `ms[k]` at `at[k]` rows, and straight lines between.
@@ -1372,8 +1372,8 @@ test "hy41_tp trial: a rule keeps its own rests, and right prices rest where dra
     forms.set(forms.every | bit(.round_prices));
     try testing.expectEqual(null, try untilRest(&pays));
     try testing.expect(try untilRest(&wrong) != null);
-    // As dear as the server's own rounds: 28 requests with 78 rows 75 ms, without drafts 43; 16 with 51 rows 62.
-    try testing.expectApproxEqAbs(75, trunkMs(78) + drafterMs(28), 1);
-    try testing.expectApproxEqAbs(62, trunkMs(51) + drafterMs(16), 1);
+    // As dear as the server's own rounds: 28 requests with 78 rows 74 ms, without drafts 43; 16 with 51 rows 61.
+    try testing.expectApproxEqAbs(74, trunkMs(78) + drafterMs(28), 1);
+    try testing.expectApproxEqAbs(61, trunkMs(51) + drafterMs(16), 1);
     try testing.expectApproxEqAbs(37, trunkMs(17) + drafterMs(4), 2);
 }
