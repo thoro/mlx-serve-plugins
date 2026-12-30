@@ -157,7 +157,7 @@ test "dsv41_tp round forms: unset, zero, a single bit, and invalid settings" {
     defer use(all);
     try t.expectEqual(1022, parse(null));
     try t.expectEqual(all, parse("0x3fe"));
-    for ([_][]const u8{ "", "-1", "1", "3", "16384", "0x8000", "65536", "no" }) |bad| {
+    for ([_][]const u8{ "", "-1", "1", "3", "16385", "0x8001", "65535", "65536", "no" }) |bad| {
         use(parse(bad));
         try t.expectEqual(unknown, current());
     }
