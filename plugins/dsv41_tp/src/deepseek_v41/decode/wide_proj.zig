@@ -50,9 +50,16 @@ const DENSE_SOURCE = swapped(SOURCE, &.{
     .{ "acc[i] += c[i] * s[(i / 8) % 2 * 4 + i % 4];", "acc[i] += c[i];" },
 });
 
+/// `DENSE_SOURCE` whose adding part keeps its own sums: eight parts then take 28 KB of group memory, not all 32. The same additions.
+const SLIM_SOURCE = swapped(DENSE_SOURCE, &.{
+    .{ "side[SPLIT > 1 ? SPLIT * 1024 : 1]", "side[SPLIT > 1 ? (SPLIT - 1) * 1024 : 1]" },
+    .{ "for (uint i = 0; i < 32; ++i) side[part * 1024 + lane * 32 + i] = acc[i];", "for (uint i = 0; i < 32; ++i) if (part != 0) side[(part - 1) * 1024 + lane * 32 + i] = acc[i];" },
+    .{ "side[p * 1024 + lane * 32 + i]", "side[(p - 1) * 1024 + lane * 32 + i]" },
+});
+
 /// `DENSE_SOURCE` that also ropes the last RD numbers of every HD, as rope_tail.metal does behind it: a pair lies in one lane, in i and i + 1.
 /// The fuses are written out as the compiler sets them there, so the words are the same.
-const ROPED_SOURCE = swapped(DENSE_SOURCE, &.{.{
+const roped_end = [_][2][]const u8{.{
     "#pragma unroll\nfor (uint i = 0; i < 32; ++i) {\n  const uint r = fm",
     \\if (n0 % HD >= HD - RD) {
     \\#pragma unroll
@@ -70,7 +77,10 @@ const ROPED_SOURCE = swapped(DENSE_SOURCE, &.{.{
     \\#pragma unroll
     \\for (uint i = 0; i < 32; ++i) {
     \\  const uint r = fm
-}});
+}};
+const ROPED_SOURCE = swapped(DENSE_SOURCE, &roped_end);
+/// The same over the FP8 codes: half the bytes, a block's scale on its sums.
+const CODES_ROPED_SOURCE = swapped(SOURCE, &roped_end);
 
 /// The same over a weight whose blocks of 32 x 32 each lie in one piece (`blocksOf`): the operations and the words are the same.
 const BLOCKS_HEADER = swapped(DENSE_HEADER, &.{
@@ -122,6 +132,12 @@ pub fn blocksOf(sc: *dsv41.Scope, w: A) !A {
     return sc.reshape(cut, &.{ s[0], s[1] });
 }
 
+/// Whether a round's products of a long K take the trial's launches. The router and the compressor, with few groups, wait for one simdgroup's
+/// chain of matrix calls and fall into eight parts. The query and window projection, whose groups fill the GPU, reads its weight in blocks.
+fn longForm(k: usize, rows: usize) bool {
+    return k >= 4096 and k % 1024 == 0 and rows <= 128 and round_forms.on(.eight_parts);
+}
+
 /// `splitOf` of a kept bf16 weight: four parts of a long K stay faster up to 128 rows.
 fn keptSplit(k: usize, rows: usize) usize {
     if (k >= 4096 and rows > 96 and rows <= 128 and round_forms.on(.keep4)) return 4;
@@ -133,9 +149,11 @@ pub const Kernel = struct {
     codes_joined: mlx.mlx_fast_metal_kernel,
     dense: mlx.mlx_fast_metal_kernel,
     dense_latent: ?mlx.mlx_fast_metal_kernel = null,
+    dense_slim: ?mlx.mlx_fast_metal_kernel = null,
     dense_roped: mlx.mlx_fast_metal_kernel,
     blocks: mlx.mlx_fast_metal_kernel,
     blocks_roped: mlx.mlx_fast_metal_kernel,
+    codes_roped: ?mlx.mlx_fast_metal_kernel = null,
 
     pub fn build() !Kernel {
         const codes = try dsv41.buildKernel("dsv41tp_dec_wide_proj", &.{ "x", "w", "scales" }, &.{"y"}, SOURCE, HEADER);
@@ -151,22 +169,45 @@ pub const Kernel = struct {
         const blocks_roped = try dsv41.buildKernel("dsv41tp_dec_wide_blocks_roped", &.{ "x", "w", "periods", "off" }, &.{"y"}, comptime swapped(ROPED_SOURCE, &in_blocks), BLOCKS_HEADER);
         errdefer _ = mlx.mlx_fast_metal_kernel_free(blocks_roped);
         const packed_k = if (trial.listens() or round_forms.on(.pack_latent)) try dsv41.buildKernel("dsv41tp_dec_wide_latent", &.{ "x", "w" }, &.{"y"}, LATENT_SOURCE, DENSE_HEADER) else null;
-        return .{ .codes = codes, .codes_joined = joined, .dense = dense, .dense_latent = packed_k, .dense_roped = dense_roped, .blocks = blocks, .blocks_roped = blocks_roped };
+        errdefer if (packed_k) |k| {
+            _ = mlx.mlx_fast_metal_kernel_free(k);
+        };
+        const slim = if (trial.listens() or round_forms.on(.eight_parts)) try dsv41.buildKernel("dsv41tp_dec_wide_slim", &.{ "x", "w" }, &.{"y"}, SLIM_SOURCE, DENSE_HEADER) else null;
+        errdefer if (slim) |k| {
+            _ = mlx.mlx_fast_metal_kernel_free(k);
+        };
+        const codes_roped = if (trial.listens() or round_forms.on(.heads_codes)) try dsv41.buildKernel("dsv41tp_dec_wide_codes_roped", &.{ "x", "w", "scales", "periods", "off" }, &.{"y"}, CODES_ROPED_SOURCE, HEADER) else null;
+        return .{ .codes = codes, .codes_joined = joined, .dense = dense, .dense_latent = packed_k, .dense_slim = slim, .dense_roped = dense_roped, .blocks = blocks, .blocks_roped = blocks_roped, .codes_roped = codes_roped };
     }
 
     pub fn deinit(self: Kernel) void {
-        if (self.dense_latent) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        for ([_]?mlx.mlx_fast_metal_kernel{ self.dense_latent, self.dense_slim, self.codes_roped }) |o| if (o) |k| {
+            _ = mlx.mlx_fast_metal_kernel_free(k);
+        };
         for ([_]mlx.mlx_fast_metal_kernel{ self.codes, self.codes_joined, self.dense, self.dense_roped, self.blocks, self.blocks_roped }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+    }
+
+    /// The kernel of a bf16 weight with K in `split` parts.
+    fn bf16(self: Kernel, split: usize) mlx.mlx_fast_metal_kernel {
+        return if (split == 8) self.dense_slim orelse self.dense else self.dense;
+    }
+
+    /// The parts of K of the router and the compressor.
+    fn longSplit(x: A) usize {
+        const s = mlx.getShape(x);
+        return if (s.len == 2 and longForm(@intCast(s[1]), @intCast(s[0]))) 8 else 4;
     }
 
     /// The router's f32 logits of the bf16 rows `x` over the bf16 weight `w`, or null where the launch does not serve them.
     pub fn router(self: Kernel, sc: *dsv41.Scope, w: A, x: A) !?A {
-        return denseRows(self.dense, sc, w, x, least_router, 4, .float32);
+        const split = longSplit(x);
+        return denseRows(self.bf16(split), sc, w, x, least_router, split, .float32);
     }
 
     /// The compressor's f32 rows, as `router`'s; null below the fewest rows it was timed at.
     pub fn compressor(self: Kernel, sc: *dsv41.Scope, w: A, x: A) !?A {
-        return denseRows(self.dense, sc, w, x, least_query, 4, .float32);
+        const split = longSplit(x);
+        return denseRows(self.bf16(split), sc, w, x, least_query, split, .float32);
     }
 
     /// `l` over the bf16 rows `x` by the copy of its weight a load keeps, or null without one or where the launch does not serve them.
@@ -174,17 +215,18 @@ pub const Kernel = struct {
         if (l.kept.ctx == null) return null;
         const s = mlx.getShape(x);
         if (s.len != 2) return null;
-        const split = keptSplit(@intCast(s[1]), @intCast(s[0]));
-        const new = shapeOf(l.kept, x, least_query, split) != null and inBlocks(l);
-        return denseRows(if (new) self.blocks else self.dense, sc, if (new) l.blocks else l.kept, x, least_query, split, .bfloat16);
+        const p = shapeOf(l.kept, x, least_query, keptSplit(@intCast(s[1]), @intCast(s[0]))) orelse return null;
+        const new = inBlocks(l, p.k, p.rows);
+        if (new and longForm(p.k, p.rows)) trial.note(.eight_parts);
+        return denseRows(if (new) self.blocks else self.dense, sc, if (new) l.blocks else l.kept, x, least_query, p.split, .bfloat16);
     }
 
     /// Two contiguous views of the same words as the two column slices of `kept`.
     pub fn latent(self: Kernel, sc: *dsv41.Scope, l: *const dsv41.Lin, x: A, head: usize) !?Latents {
         const kern = self.dense_latent orelse return null;
-        if (!round_forms.on(.pack_latent) or head != 512 or l.kept.ctx == null or inBlocks(l)) return null;
+        if (!round_forms.on(.pack_latent) or head != 512 or l.kept.ctx == null) return null;
         const s = mlx.getShape(x);
-        if (s.len != 2 or s[1] != 5120 or !std.mem.eql(c_int, mlx.getShape(l.kept), &.{ 1792, 5120 })) return null;
+        if (s.len != 2 or s[1] != 5120 or inBlocks(l, 5120, @intCast(s[0])) or !std.mem.eql(c_int, mlx.getShape(l.kept), &.{ 1792, 5120 })) return null;
         const split = keptSplit(5120, @intCast(s[0]));
         const y = try denseRows(kern, sc, l.kept, x, least_query, split, .bfloat16) orelse return null;
         trial.note(.pack_latent);
@@ -194,13 +236,14 @@ pub const Kernel = struct {
     /// `x` `[rows, k]` by `w` `[n, k]`, both bf16, K in `split` parts.
     fn denseRows(kern: mlx.mlx_fast_metal_kernel, sc: *dsv41.Scope, w: A, x: A, from: usize, split: usize, out: mlx.mlx_dtype) !?A {
         const p = shapeOf(w, x, from, split) orelse return null;
+        if (split == 8) trial.note(.eight_parts);
         const h = try sc.reshape(x, &.{ 1, ci(p.rows), ci(p.k) });
         return try launch(kern, sc, &.{ h, w }, 2, out, p);
     }
 
-    /// Whether this launch reads the copy in blocks.
-    fn inBlocks(l: *const dsv41.Lin) bool {
-        return l.blocks.ctx != null and round_forms.on(.heads_blocks);
+    /// Whether a launch of `rows` rows reads the copy in blocks: each of the two weights that may have one has a form of its own.
+    fn inBlocks(l: *const dsv41.Lin, k: usize, rows: usize) bool {
+        return l.blocks.ctx != null and if (k >= 4096) longForm(k, rows) else round_forms.on(.heads_blocks);
     }
 
     /// What `denseRows` serves.
@@ -222,8 +265,13 @@ pub const Kernel = struct {
         if (splitOf(p.k, p.rows) != 1 or r.last == 0 or r.last > r.head or r.last % 32 != 0 or r.head % 32 != 0 or p.n % r.head != 0) return null;
         p.head = r.head;
         p.last = r.last;
+        if (self.codes_roped) |kern| if (round_forms.on(.heads_codes)) if (codesShape(l, mlx.getShape(x))) |c| if (c.split == 1) {
+            trial.note(.full_window);
+            const half = try sc.astype(try sc.reshape(x, &.{ 1, ci(p.rows), ci(p.k) }), .float16);
+            return try launch(kern, sc, &.{ half, l.w, l.s, r.periods, r.pos }, 2, .bfloat16, p);
+        };
         const h = try sc.reshape(x, &.{ 1, ci(p.rows), ci(p.k) });
-        const new = inBlocks(l);
+        const new = inBlocks(l, p.k, p.rows);
         return try launch(if (new) self.blocks_roped else self.dense_roped, sc, &.{ h, if (new) l.blocks else l.kept, r.periods, r.pos }, 2, .bfloat16, p);
     }
 
@@ -307,7 +355,7 @@ pub fn weights(sc: *dsv41.Scope, groups: usize, n: usize, k: usize) !dsv41.Lin {
     return l;
 }
 
-fn inputs(sc: *dsv41.Scope, groups: usize, rows: usize, k: usize) !A {
+pub fn inputs(sc: *dsv41.Scope, groups: usize, rows: usize, k: usize) !A {
     var key = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(key);
     try mlx.check(mlx.mlx_random_key(&key, 5));
@@ -433,6 +481,38 @@ test "wide proj: the bf16 loop decodes nothing and reads no scale" {
     };
 }
 
+test "wide proj: eight parts keep seven sums of a group, 28 KB, and the part that adds reads each of them" {
+    try testing.expectEqual(1, std.mem.count(u8, SLIM_SOURCE, "side[SPLIT > 1 ? (SPLIT - 1) * 1024 : 1]"));
+    try testing.expectEqual(1, std.mem.count(u8, SLIM_SOURCE, "if (part != 0) side[(part - 1) * 1024 + lane * 32 + i] = acc[i];"));
+    try testing.expectEqual(1, std.mem.count(u8, SLIM_SOURCE, "for (uint p = 1; p < uint(SPLIT); ++p) acc[i] += side[(p - 1) * 1024 + lane * 32 + i];"));
+    try testing.expectEqual(3, std.mem.count(u8, SLIM_SOURCE, "side["));
+}
+
+test "wide proj: eight parts of the router and the query weight in blocks only where asked, of a long K up to 128 rows" {
+    defer round_forms.use(round_forms.all);
+    var sc = dsv41.Scope.init(testing.allocator, mlx.mlx_default_cpu_stream_new());
+    defer sc.deinit();
+    for ([_]bool{ false, true }) |new| {
+        round_forms.use(round_forms.all | if (new) round_forms.bit(.eight_parts) else 0);
+        for (least_query..most + 1) |rows| {
+            try testing.expectEqual(1, keptSplit(1280, rows));
+            try testing.expectEqual(@as(usize, if (rows <= 128) 4 else 2), keptSplit(5120, rows));
+            // The query heads' copy has a form of its own, on here.
+            const w = try sc.f(0);
+            const both: dsv41.Lin = .{ .w = w, .kept = w, .blocks = w };
+            const one: dsv41.Lin = .{ .w = w, .kept = w };
+            try testing.expectEqual(new and rows <= 128, Kernel.inBlocks(&both, 5120, rows));
+            try testing.expect(Kernel.inBlocks(&both, 1280, rows) and !Kernel.inBlocks(&one, 5120, rows) and !Kernel.inBlocks(&one, 1280, rows));
+            try testing.expectEqual(@as(usize, if (rows > 96) 2 else 4), splitOf(4096, rows));
+        }
+        for ([_]c_int{ 96, 128, 129 }) |rows| {
+            const x = try sc.ones(&.{ rows, 5120 }, .bfloat16);
+            try testing.expectEqual(@as(usize, if (new and rows <= 128) 8 else 4), Kernel.longSplit(x));
+            try testing.expectEqual(4, Kernel.longSplit(try sc.ones(&.{ rows, 4608 }, .bfloat16)));
+        }
+    }
+}
+
 test "wide proj: only keep4 keeps four parts, of a long K from 97 to 128 rows" {
     defer round_forms.use(round_forms.all);
     for ([_]bool{ false, true }) |new| {
@@ -469,23 +549,35 @@ fn check(gpa: std.mem.Allocator, k: Kernel, p: Case) !void {
 
 test "wide proj: a kept bf16 weight matches MLX's product over its codes to rounding, at every width" {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !@import("mlx_serve").mlx_device.naxAvailable()) return error.SkipZigTest;
+    defer round_forms.use(round_forms.all);
+    round_forms.set(&.{.eight_parts});
     const k = try Kernel.build();
     defer k.deinit();
-    defer round_forms.use(round_forms.all);
-    // The latent and window projection, also in four parts, and the query heads.
-    for ([_]Case{ .{ .n = 1792, .k = 5120 }, .{ .n = 1792, .k = 5120 }, .{ .n = 512, .k = 1280 } }, 0..) |p, i| {
-        round_forms.set(if (i == 1) &.{.keep4} else &.{});
+    try testing.expect(k.dense_slim != null);
+    // The latent and window projection, also in four parts and from its copy in blocks, and the query heads.
+    for ([_]Case{ .{ .n = 1792, .k = 5120 }, .{ .n = 1792, .k = 5120 }, .{ .n = 1792, .k = 5120 }, .{ .n = 512, .k = 1280 } }, 0..) |p, i| {
+        const forms: []const round_forms.Form = if (i == 1) &.{.keep4} else if (i == 2) &.{ .keep4, .eight_parts } else &.{};
         var held = dsv41.Scope.init(testing.allocator, mlx.gpuStream());
         defer held.deinit();
         var l = try weights(&held, 1, p.n, p.k);
         l.kept = try l.dense(&held, .bfloat16);
         try dsv41.evalAll(&.{l.kept});
+        if (i == 2) {
+            l.blocks = try blocksOf(&held, l.kept);
+            try dsv41.evalAll(&.{l.blocks});
+        }
         for (least_query..most + 1) |rows| {
             var sc = dsv41.Scope.init(testing.allocator, mlx.gpuStream());
             defer sc.deinit();
             const x = try inputs(&sc, 1, rows, p.k);
             const want = try product(&sc, &l, x);
+            round_forms.set(forms);
             const got = try k.kept(&sc, &l, x) orelse return error.KeptDeclined;
+            if (i == 2) {
+                // The copy moves no word of the launch over the ordinary weight.
+                round_forms.set(&.{.keep4});
+                try checkWords(&sc, try k.kept(&sc, &l, x) orelse return error.KeptDeclined, got);
+            }
             try testing.expectEqualSlices(c_int, mlx.getShape(want), mlx.getShape(got));
             const e = try nax.compare(&sc, want, got, rows, p.n);
             try testing.expect(e.control > 0.5);
@@ -496,12 +588,16 @@ test "wide proj: a kept bf16 weight matches MLX's product over its codes to roun
 
 test "wide proj: the router's logits and the compressor's rows match an f32 product to rounding, at every width" {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !@import("mlx_serve").mlx_device.naxAvailable()) return error.SkipZigTest;
+    defer round_forms.use(round_forms.all);
+    round_forms.set(&.{.eight_parts});
     const k = try Kernel.build();
     defer k.deinit();
+    try testing.expect(k.dense_slim != null);
     var held = dsv41.Scope.init(testing.allocator, mlx.gpuStream());
     defer held.deinit();
     const w = try inputs(&held, 1, 384, 5120);
-    for (least_query..most + 1) |rows| {
+    for ([_]bool{ false, true }) |eight| for (least_query..if (eight) 128 + 1 else most + 1) |rows| {
+        round_forms.set(if (eight) &.{.eight_parts} else &.{});
         var sc = dsv41.Scope.init(testing.allocator, mlx.gpuStream());
         defer sc.deinit();
         const x = try sc.op1(mlx.mlx_negative, try inputs(&sc, 1, rows, 5120));
@@ -514,5 +610,5 @@ test "wide proj: the router's logits and the compressor's rows match an f32 prod
             try testing.expect(e.control > 0.5);
             try testing.expect(e.worst < 0.001);
         }
-    }
+    };
 }

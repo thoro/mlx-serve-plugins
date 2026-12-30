@@ -25,23 +25,6 @@ METAL_FUNC void load_a_map(
   }
 }
 
-#ifdef DSV41_EARLY_INPUTS
-// map_rows clamps the unused rows. A live group with <= 16 rows needs
-// exactly fragment 0, the other live groups need both in order.
-template <typename T, typename WT, int BKP, short R>
-METAL_FUNC void apply_a_map(
-    thread NAXTile<float, kTM, kTN>& Dtile,
-    thread NAXTile<T, R, kTK>& A,
-    const threadgroup WT* ws) {
-  mma_half<T, WT, BKP>(Dtile.frag_at(0, 0), Dtile.frag_at(0, 1),
-                       A.frag_at(0, 0), A.frag_at(0, 1), ws);
-  if constexpr (R == 2) {
-    mma_half<T, WT, BKP>(Dtile.frag_at(1, 0), Dtile.frag_at(1, 1),
-                         A.frag_at(1, 0), A.frag_at(1, 1), ws);
-  }
-}
-#endif
-
 template <typename T, typename WT, int BKP, bool FULL>
 METAL_FUNC void sub_step_map(
     thread NAXTile<float, kTM, kTN>& Dtile,
@@ -219,13 +202,6 @@ METAL_FUNC void gather_mapped_seg(
     if (LOOK && K_it > 0 && loads && row_live) loader.fetch(0);
     for (int k = 0; k < K_it; k++) {
       if (!LOOK && loads && row_live) loader.fetch(k);
-#ifdef DSV41_EARLY_INPUTS
-      static_assert(kPair && ALIGN_K && ALIGN_N && G::kBK == 128 &&
-                    kSK == 32 && kTM == 2 && kTN == 2 && kTK == 2, "paired prompt tile");
-      constexpr short R = kAlignedM.value ? kTM : 1;
-      NAXTile<T, R, kTK> first;
-      if (sg_active) load_a_map<T, R>(first, xn, a_off, 0);
-#endif
       threadgroup_barrier(mem_flags::mem_threadgroup);
       if (loads) {
         if (row_live) {
@@ -239,20 +215,6 @@ METAL_FUNC void gather_mapped_seg(
       // Keep the next packed words and scales private across the four
       // 32-deep products. The next iteration's first barrier protects Ws.
       if (LOOK && k + 1 < K_it && loads && row_live) loader.fetch(k + 1);
-#ifdef DSV41_EARLY_INPUTS
-      if (sg_active) {
-        // Request the next 32 inputs before consuming the current ones.
-        // Both slots die here. Never read beyond the last depth block.
-        NAXTile<T, R, kTK> second;
-        load_a_map<T, R>(second, xn + 32, a_off, 0);
-        apply_a_map<T, WT, BKP, R>(Dtile, first, ws);
-        load_a_map<T, R>(first, xn + 64, a_off, 0);
-        apply_a_map<T, WT, BKP, R>(Dtile, second, ws + 32);
-        load_a_map<T, R>(second, xn + 96, a_off, 0);
-        apply_a_map<T, WT, BKP, R>(Dtile, first, ws + 64);
-        apply_a_map<T, WT, BKP, R>(Dtile, second, ws + 96);
-      }
-#else
       STEEL_PRAGMA_NO_UNROLL
       for (int kk1 = 0; kk1 < G::kBK; kk1 += kSK) {
         if (sg_active) {
@@ -260,7 +222,6 @@ METAL_FUNC void gather_mapped_seg(
               Dtile, xn + kk1, a_off, ws + kk1, sgp_sm);
         }
       }
-#endif
       xn += G::kBK;
     }
 

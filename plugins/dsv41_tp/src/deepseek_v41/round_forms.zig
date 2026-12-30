@@ -17,6 +17,8 @@ pub const Form = enum(u4) {
     pool_pages = 11,
     draft_out = 12,
     draft_layers = 13,
+    eight_parts = 14,
+    heads_codes = 15,
 };
 
 pub fn bit(form: Form) u16 {
@@ -29,7 +31,7 @@ const valid: u16 = blk: {
     break :blk mask;
 };
 /// Released forms. Test-only switches require an explicit request.
-pub const all: u16 = valid & ~(bit(.pack_latent) | bit(.pool_pages) | bit(.draft_out) | bit(.draft_layers));
+pub const all: u16 = valid & ~(bit(.pack_latent) | bit(.pool_pages) | bit(.draft_out) | bit(.draft_layers) | bit(.eight_parts) | bit(.heads_codes));
 pub const unknown = std.math.maxInt(u16);
 
 fn parse(value: ?[]const u8) u16 {
@@ -49,7 +51,9 @@ pub const Plan = struct {
 };
 
 var active: u16 = all;
-threadlocal var small_group = false;
+/// Whose round this thread runs: none, up to four users, more.
+const Who = enum { none, small, wide };
+threadlocal var who: Who = .none;
 
 pub fn use(mask: u16) void {
     active = mask;
@@ -57,36 +61,73 @@ pub fn use(mask: u16) void {
 
 pub fn current() u16 {
     // The rank check must also see an invalid request, before any group runs.
-    return if (small_group) 0 else active;
+    return if (who == .small) 0 else active;
 }
 
 /// Long copied drafts can put even four users above a wide kernel's row threshold.
 /// Two ranks can run on separate threads in the same process.
-pub fn enter(slots: usize) bool {
-    const saved = small_group;
-    small_group = slots <= 4;
+pub fn enter(slots: usize) Who {
+    const saved = who;
+    who = if (slots <= 4) .small else .wide;
     return saved;
 }
 
-pub fn leave(saved: bool) void {
-    small_group = saved;
+pub fn leave(saved: Who) void {
+    who = saved;
 }
 
 pub inline fn on(form: Form) bool {
-    if (small_group) return false;
+    if (who == .small) return false;
     const requested = active & bit(form) != 0;
     return switch (form) {
         .pack_latent => trial.enabled(.pack_latent, requested),
         .pool_pages => trial.enabled(.pool_pages, requested),
         .draft_out => trial.enabled(.draft_out, requested),
         .draft_layers => trial.enabled(.draft_layers, requested),
+        // Two bits of a prompt's pass. In a group's round, and only there, they stand for these.
+        .eight_parts => if (who == .wide) trial.enabled(.eight_parts, requested) else requested,
+        .heads_codes => if (who == .wide) trial.enabled(.full_window, requested) else requested,
         else => requested,
     };
+}
+
+/// A bit of a prompt's pass that stands for a form of a wide group's round, and only there. Such a form has no setting.
+pub fn onTrial(lever: trial.Form) bool {
+    return who == .wide and trial.enabled(lever, false);
 }
 
 pub fn set(these: []const Form) void {
     active = 0;
     for (these) |f| active |= bit(f);
+}
+
+test "dsv41_tp round forms: eight parts and heads on codes run only where asked, by the setting or by their trial bits" {
+    const t = std.testing;
+    defer use(all);
+    defer _ = trial.begin(null);
+    const Rank = struct {
+        fn agree(_: trial.Words) !void {}
+    };
+    try t.expect(!on(.eight_parts) and !on(.heads_codes));
+    set(&.{ .eight_parts, .heads_codes });
+    try t.expect(on(.eight_parts) and on(.heads_codes));
+    use(all);
+    _ = trial.begin("1");
+    try t.expect(!on(.eight_parts) and !on(.heads_codes));
+    const masks = [_]u32{ 1, 1 | 1 << 2, 1 | 1 << 7, 1 | 1 << 14, 1 | 1 << 7 | 1 << 14 };
+    try trial.begins(&(.{ 1, 90817, 7321, 1, 0, masks.len } ++ masks), 0, Rank.agree);
+    for (masks) |m| {
+        trial.round(100);
+        for ([_]usize{ 28, 4 }) |slots| {
+            const saved = enter(slots);
+            defer leave(saved);
+            try t.expectEqual(slots > 4 and m & 1 << 7 != 0, on(.eight_parts));
+            try t.expectEqual(slots > 4 and m & 1 << 2 != 0, onTrial(.short_span));
+            try t.expectEqual(slots > 4 and m & 1 << 14 != 0, on(.heads_codes));
+        }
+        // A prompt's piece outside a round keeps its launches: there the two bits mean something else.
+        try t.expect(!on(.eight_parts) and !on(.heads_codes) and !onTrial(.short_span));
+    }
 }
 
 test "dsv41_tp round forms: one to four users keep the previous launches, even between wide groups" {
@@ -122,7 +163,7 @@ test "dsv41_tp round forms: unset, zero, a single bit, and invalid settings" {
     defer use(all);
     try t.expectEqual(1022, parse(null));
     try t.expectEqual(all, parse("0x3fe"));
-    for ([_][]const u8{ "", "-1", "1", "3", "16384", "0x8000", "65536", "no" }) |bad| {
+    for ([_][]const u8{ "", "-1", "1", "3", "16385", "0x8001", "65535", "65536", "no" }) |bad| {
         use(parse(bad));
         try t.expectEqual(unknown, current());
     }

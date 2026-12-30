@@ -7,6 +7,9 @@ const mlx = @import("mlx_serve").mlx;
 const dsv41 = @import("deepseek_v41.zig");
 const qmv = @import("decode/qmv_twin.zig");
 const nax = @import("decode/moe_nax.zig");
+const round_forms = @import("round_forms.zig");
+const trial = @import("trial.zig");
+const Own = @import("decode/wide_proj.zig").Kernel;
 const testing = std.testing;
 
 const A = mlx.mlx_array;
@@ -14,9 +17,13 @@ const A = mlx.mlx_array;
 /// The fewest rows that take MLX's 64-row tile.
 const least = 33;
 
-/// `l` over `x`, or null where the twin keeps the call.
-pub fn project(sc: *dsv41.Scope, l: *const dsv41.Lin, x: A) !?A {
+/// `l` over `x`, or null where the twin keeps the call. On trial: `own`, the launch of a round's other FP8 products.
+pub fn project(sc: *dsv41.Scope, own: ?Own, l: *const dsv41.Lin, x: A) !?A {
     if (l.s.ctx == null or mlx.getShape(x)[0] < least) return null;
+    if (own) |k| if (round_forms.onTrial(.short_span)) if (try k.apply(sc, l, x)) |y| {
+        trial.note(.short_span);
+        return y;
+    };
     return try l.apply(sc, x);
 }
 
@@ -44,14 +51,16 @@ test "engram wide: the twin keeps plain weights and up to 32 rows" {
     var sc = dsv41.Scope.init(testing.allocator, mlx.mlx_default_cpu_stream_new());
     defer sc.deinit();
     const x = try sc.ones(&.{ 32, 64 }, .bfloat16);
-    try testing.expectEqual(null, try project(&sc, &.{ .w = x, .s = x }, x));
+    try testing.expectEqual(null, try project(&sc, null, &.{ .w = x, .s = x }, x));
     const wide = try sc.ones(&.{ 80, 64 }, .bfloat16);
-    try testing.expectEqual(null, try project(&sc, &.{ .w = x }, wide));
+    try testing.expectEqual(null, try project(&sc, null, &.{ .w = x }, wide));
 }
 
 test "engram wide: matches the twin to rounding" {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
     try check(testing.allocator, 1280, 1024);
+    // The release's length of a row, whose sum the round's own launch takes in two or four parts.
+    if (@import("mlx_serve").mlx_device.naxAvailable()) try check(testing.allocator, 1280, 6144);
 }
 
 fn check(gpa: std.mem.Allocator, n: c_int, k: c_int) !void {
@@ -59,12 +68,21 @@ fn check(gpa: std.mem.Allocator, n: c_int, k: c_int) !void {
     defer sc.deinit();
     var twin = try qmv.Twin.build();
     defer twin.deinit();
+    const own: ?Own = if (@import("mlx_serve").mlx_device.naxAvailable()) try Own.build() else null;
+    defer if (own) |o| o.deinit();
     const l = try weights(&sc, n, k);
     const x = try inputs(&sc, 128, k);
     for ([_]usize{ 33, 48, 64, 80, 96, 128 }) |rows| {
         const h = try sc.slice(x, 0, 0, rows);
         const want = try sc.keep(try twin.linear(sc.s, h, l.w, l.s) orelse return error.TwinDeclined);
-        const got = try project(&sc, &l, h) orelse return error.WideDeclined;
+        const got = try project(&sc, own, &l, h) orelse return error.WideDeclined;
+        if (own) |o| {
+            const mine = try o.apply(&sc, &l, h) orelse return error.OwnDeclined;
+            try testing.expectEqualSlices(c_int, mlx.getShape(want), mlx.getShape(mine));
+            try testing.expectEqual(mlx.mlx_array_dtype(want), mlx.mlx_array_dtype(mine));
+            const f = try nax.compare(&sc, want, mine, rows, @intCast(n));
+            try testing.expect(f.control > 0.5 and f.worst < 0.01);
+        }
         try testing.expectEqual(mlx.mlx_array_dtype(want), mlx.mlx_array_dtype(got));
         const e = try nax.compare(&sc, want, got, rows, @intCast(n));
         std.debug.print("[engram-wide] check rows={d} worst_row_rms={d:.7} equal={d:.5} control={d:.3}\n", .{ rows, e.worst, e.equal, e.control });

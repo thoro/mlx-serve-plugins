@@ -2556,6 +2556,8 @@ pub fn rideMerge(comptime P: type, comptime pack: anytype) !void {
         /// The riding round keeps the streams' mix beside the link's sum (`ride_rounds.mixes`).
         mix: bool = false,
         mixed: u32 = 0,
+        /// Every round of this program has the wide stream kernels and, alone, the mix beside its sums: what the load gives the release's shape.
+        wide: bool = false,
         rounds: [2][2][slots.len]abi.Round = @splat(@splat(@splat(.{}))),
         arena: std.heap.ArenaAllocator = .init(testing.allocator),
         capture: bool = false,
@@ -2608,6 +2610,16 @@ pub fn rideMerge(comptime P: type, comptime pack: anytype) !void {
             ride_rounds.set(p.ride);
             ride_rounds.mix_setting = p.mix;
             defer ride_rounds.mix_setting = false;
+            const kernels = &m.mdl.batch;
+            const was = .{ kernels.wide_hc, kernels.pair_mix };
+            defer {
+                kernels.wide_hc = was[0];
+                kernels.pair_mix = was[1];
+            }
+            if (p.wide) {
+                kernels.wide_hc = true;
+                kernels.pair_mix = true;
+            }
             for (slots, 0..) |slot, i| try testing.expect(h.restore_at(m, slot, p.seeds.snapshots[rank][i % 4], starts[i % 4]).isOk());
             try testing.expect(h.begin_prompt_at.?(m, prompt, .of(ids[0..21]), .{}, 0, 17).isOk());
             var host: Host = .{ .m = m, .rounds = &p.rounds[rank] };
@@ -2657,9 +2669,19 @@ pub fn rideMerge(comptime P: type, comptime pack: anytype) !void {
             try testing.expectEqual(@intFromBool(p.ride), ride_rounds.ran[0]);
         }
     };
-    var ps = [_]Program{ .{ .seeds = &seeds, .ride = false }, .{ .seeds = &seeds, .ride = true }, .{ .seeds = &seeds, .ride = true, .mix = true } };
-    defer for (&ps) |*p| p.arena.deinit();
-    for (&ps) |*p| {
+    // The last three ask this pack for the wide stream kernels, so that the mix really runs inside the ride. In exact arithmetic only: no chip has
+    // those kernels at this shape.
+    var all = [_]Program{
+        .{ .seeds = &seeds, .ride = false },
+        .{ .seeds = &seeds, .ride = true },
+        .{ .seeds = &seeds, .ride = true, .mix = true },
+        .{ .seeds = &seeds, .ride = false, .wide = true },
+        .{ .seeds = &seeds, .ride = true, .wide = true },
+        .{ .seeds = &seeds, .ride = true, .mix = true, .wide = true },
+    };
+    defer for (&all) |*p| p.arena.deinit();
+    const ps: []Program = if (how == .exact) all[0..] else all[0..3];
+    for (ps) |*p| {
         Group.leave();
         try pair.settle(p);
         // Only the settled pass needs to copy the windows back to the host.
@@ -2673,17 +2695,26 @@ pub fn rideMerge(comptime P: type, comptime pack: anytype) !void {
         try testing.expectEqualDeep(p.rounds[0], p.rounds[1]);
         for (p.parts[0], p.parts[1]) |left, right| for (left, right) |x, y| try testing.expectEqualSlices(f32, x.x, y.x);
     }
-    for (ps[1..]) |*q| for (ps[0].rounds[0], q.rounds[0], widths) |apart, hosted, n| {
-        var alike: usize = 0;
-        for (apart[0..n], hosted[0..n]) |a, b| alike += @intFromBool(std.meta.eql(a, b));
-        std.debug.print("RIDE MERGE {d} of {d} rounds identical, {d} layers of the riding round with the mix beside the sum\n", .{ alike, n, q.mixed });
-        try testing.expect(if (how == .exact) alike == n else 4 * alike >= n);
-    };
+    // Each hosted program against the one with the same kernels whose rounds run apart.
+    for ([_][2]usize{ .{ 0, 1 }, .{ 0, 2 }, .{ 3, 4 }, .{ 3, 5 } }) |two| {
+        if (two[1] >= ps.len) continue;
+        const q = &ps[two[1]];
+        for (ps[two[0]].rounds[0], q.rounds[0], widths) |apart, hosted, n| {
+            var alike: usize = 0;
+            for (apart[0..n], hosted[0..n]) |a, b| alike += @intFromBool(std.meta.eql(a, b));
+            std.debug.print("RIDE MERGE {d} of {d} rounds identical, {d} layers of the riding round with the mix beside the sum, wide kernels asked for: {}\n", .{ alike, n, q.mixed, q.wide });
+            try testing.expect(if (how == .exact) alike == n else 4 * alike >= n);
+        }
+    }
     // The third form runs where a round of this width has the mix on its own: the release's shape on a pair's chip. Elsewhere it is the second form
     // again and shows only that the setting alone changes nothing.
     const serves = batch.mixServes(pair.ranks[0].mdl, slots.len, 3 * slots.len);
     if (!serves) std.debug.print("RIDE MERGE: no mix beside the sum on this shape, the third form is the second\n", .{});
     try testing.expectEqual(serves, ps[2].mixed > 0);
+    if (ps.len == all.len) {
+        try testing.expectEqual(0, ps[4].mixed);
+        try testing.expect(ps[5].mixed > 0);
+    }
     var truth = try Truth.open(pack, "fixtures/ride_rounds_engram.bin");
     defer truth.close();
     var most: f64 = 0;
@@ -2693,6 +2724,9 @@ pub fn rideMerge(comptime P: type, comptime pack: anytype) !void {
         try truth.measure(&.{ apart, hosted, mixed });
         if (how == .exact) most = @max(most, try furthestRide(apart, hosted), try furthestRide(apart, mixed));
     }
+    if (ps.len == all.len) for (ps[3].parts[0], ps[4].parts[0], ps[5].parts[0]) |apart, hosted, mixed| {
+        most = @max(most, try furthestRide(apart, hosted), try furthestRide(apart, mixed));
+    };
     if (comptime builtin.os.tag == .linux) try testing.expectEqual(0, answers.strangers);
     if (how == .metal) return truth.verdict(&.{ "apart", "hosted", "hosted, mix inside" });
     std.debug.print("RIDE MERGE at most {d:.7} apart, {d} writers excluded from reference\n", .{ most, truth.left_out });
