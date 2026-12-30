@@ -5,6 +5,7 @@ const std = @import("std");
 const kit = @import("mlx_serve");
 const l = @import("launch.zig");
 const single = @import("expert_blocks.zig");
+pub const words = @import("expert_words.zig");
 const after = @import("../rows.zig").after;
 const forms = @import("../forms.zig");
 
@@ -62,6 +63,8 @@ pub const Weights = struct {
     blocks: ?Blocks = null,
     /// The primary banks themselves are blocked. No second buffers.
     blocks_only: bool = false,
+    /// Scale and bias in one word for the banks in blocks, for `expert_kernel`.
+    pairs: ?words.Pair = null,
 };
 
 /// `gate_up` and `down` at 4 bits as `inBlocks` lays them out, in the same shapes. The matrix unit takes a tile of 32 rows, 64 inputs a step: in
@@ -307,13 +310,25 @@ pub fn itemsOf(d: Shape, outputs: c_int) c_int {
     return @min(slots, d.experts + @divTrunc(slots, span)) * @divExact(outputs, 32);
 }
 
-const Product = struct { x: Array, w: l.Packed, inputs: c_int, outputs: c_int, gated: bool, blocked: bool };
+const Product = struct { x: Array, w: l.Packed, inputs: c_int, outputs: c_int, gated: bool, blocked: bool, pair: ?words.Words = null };
+
+var words_kernel: l.Kernel = .{
+    .name = "hy41tp_expert_word",
+    .inputs = &(expert_inputs ++ [_][*:0]const u8{ "words", "low" }),
+    .outputs = &.{"out"},
+    .body = words.reading(expert_definition.body),
+    .header = nax_header ++ words.header,
+};
 
 fn product(g: *Graph, kernel: *l.Kernel, w: *const Weights, d: Shape, p: Product, ids: Array, lim: Array, by: Array) !Array {
     // The trial form has a simdgroup an item.
     const parts = if (kernel == &expert_kernel) partsOf(p.inputs) else 1;
     const args = [_]Array{ p.x, p.w.w, p.w.scales, p.w.biases, ids, lim, by };
     const tb = if (w.blocks_only) single.groups(p.inputs) else @as(c_int, @intFromBool(p.blocked));
+    if (p.pair) |of| if (tb == 1) return (try l.launch(g, &words_kernel, &(args ++ [_]Array{ of.words, of.low }), .{ .grid = .{ itemsOf(d, p.outputs) * parts * 32, 1, 1 }, .group = parts * 32 }, &.{
+        .{ "BITS", w.bits }, .{ "K", p.inputs },                       .{ "N", p.outputs }, .{ "TOPK", topk }, .{ "GATED", @intFromBool(p.gated) }, .{ "PARTS", parts },
+        .{ "BLOCKED", tb },  .{ "APART", @intFromBool(of.apart > 0) },
+    }, 1, .{.{ &.{ d.r * topk, p.outputs }, .bfloat16 }}))[0];
     const out = try l.launch(g, if (tb > 1) &wide_kernel else kernel, &args, .{ .grid = .{ itemsOf(d, p.outputs) * parts * 32, 1, 1 }, .group = parts * 32 }, &.{
         .{ "BITS", w.bits }, .{ "K", p.inputs }, .{ "N", p.outputs }, .{ "TOPK", topk }, .{ "GATED", @intFromBool(p.gated) }, .{ "PARTS", parts },
         .{ "BLOCKED", tb },
@@ -335,8 +350,9 @@ pub fn passes(g: *Graph, kernel: *l.Kernel, w: *const Weights, x: Array, ids: Ar
     if (w.blocks_only and kernel != &expert_kernel) return error.WeightLayout;
     const blocks = w.blocks_only or (kernel == &expert_kernel and w.blocks != null);
     const bank: Blocks = if (blocks and w.blocks != null) w.blocks.? else .{ .gate_up = w.gate_up, .down = w.down };
-    const act = try product(g, kernel, w, d, .{ .x = x, .w = bank.gate_up, .inputs = d.k, .outputs = d.n, .gated = true, .blocked = blocks }, ids, lim, by);
-    return product(g, kernel, w, d, .{ .x = act, .w = bank.down, .inputs = d.n, .outputs = d.k, .gated = false, .blocked = blocks }, ids, lim, by);
+    const pairs = if (blocks and kernel == &expert_kernel and words.on) w.pairs else null;
+    const act = try product(g, kernel, w, d, .{ .x = x, .w = bank.gate_up, .inputs = d.k, .outputs = d.n, .gated = true, .blocked = blocks, .pair = if (pairs) |p| p.gate_up else null }, ids, lim, by);
+    return product(g, kernel, w, d, .{ .x = act, .w = bank.down, .inputs = d.n, .outputs = d.k, .gated = false, .blocked = blocks, .pair = if (pairs) |p| p.down else null }, ids, lim, by);
 }
 
 /// What `passes` gives, by the kit's vector kernels: at most 8 rows. `twice` as in `Route`. Null where they do not serve a call.

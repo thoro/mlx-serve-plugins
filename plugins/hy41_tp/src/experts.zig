@@ -53,6 +53,8 @@ pub const Experts = struct {
     /// `gate_up` and `down` once more, where the load has room for them.
     blocks: ?fast.experts.Blocks,
     blocks_only: bool = false,
+    /// Those blocks' scales and biases, both in one word.
+    pairs: ?fast.experts.words.Pair = null,
 
     pub fn read(r: *const Reader, i: usize) !Experts {
         const at = "model.layers.{d}.mlp.";
@@ -63,6 +65,7 @@ pub const Experts = struct {
         const down = try r.expertBank(at ++ "experts.down_proj", i, &.{ n, k });
         if (r.blocks_only) try mlx.check(mlx.mlx_clear_cache());
         const router, const narrow = try r.both(at ++ "gate.weight", .{i});
+        const blocks: ?fast.experts.Blocks = if (r.blocks) .{ .gate_up = try r.blocked(gate_up), .down = try r.blocked(down) } else null;
         return .{
             .router = router,
             .narrow = narrow,
@@ -73,8 +76,15 @@ pub const Experts = struct {
             .shared = try r.joined(at ++ "shared_experts.gate_proj", at ++ "shared_experts.up_proj", .{i}, 0),
             .close = try r.joined(at ++ "routed_expert_up_proj", at ++ "shared_experts.down_proj", .{i}, 1),
             .blocks_only = r.blocks_only,
-            .blocks = if (r.blocks) .{ .gate_up = try r.blocked(gate_up), .down = try r.blocked(down) } else null,
+            .blocks = blocks,
+            .pairs = if (blocks) |b| try pairsOf(r, b) else if (r.blocks_only) try pairsOf(r, .{ .gate_up = gate_up.codes(), .down = down.codes() }) else null,
         };
+    }
+
+    fn pairsOf(r: *const Reader, b: fast.experts.Blocks) !?fast.experts.words.Pair {
+        if (!fast.experts.words.wanted()) return null;
+        const gate_up = try fast.experts.words.of(r.g, b.gate_up.scales, b.gate_up.biases) orelse return null;
+        return .{ .gate_up = gate_up, .down = try fast.experts.words.of(r.g, b.down.scales, b.down.biases) orelse return null };
     }
 
     /// The router's numbers that `rows` rows read.
@@ -83,7 +93,7 @@ pub const Experts = struct {
     }
 
     pub fn codes(m: *const Experts, limit: f32) fast.experts.Weights {
-        return .{ .latent = m.latent.codes(), .shared = m.shared.codes(), .close = m.close.codes(), .gate_up = m.gate_up.codes(), .down = m.down.codes(), .bits = m.gate_up.bits, .limit = limit, .blocks = m.blocks, .blocks_only = m.blocks_only };
+        return .{ .latent = m.latent.codes(), .shared = m.shared.codes(), .close = m.close.codes(), .gate_up = m.gate_up.codes(), .down = m.down.codes(), .bits = m.gate_up.bits, .limit = limit, .blocks = m.blocks, .blocks_only = m.blocks_only, .pairs = m.pairs };
     }
 
     /// What it multiplies `rows` rows by before the experts are known.
