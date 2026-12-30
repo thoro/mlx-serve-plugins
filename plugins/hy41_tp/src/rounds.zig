@@ -39,9 +39,9 @@ const Trail = struct {
     rows: u32,
     /// `[rows, hidden]`, behind the target's final norm.
     hidden: A,
-    /// Of each target layer all the forward's, `[any, best]`; the trail's own rows begin at `from`.
+    /// Of each target layer all the forward's, `[any, best]`; the trail's own begin `back` rows before their end. A prompt has more of them than of `hidden`.
     picks: []?A,
-    from: c_int,
+    back: c_int,
     /// Drafts behind one of the rows, begun while the host settles the round before. They are good as long as the rows are: until the slot's
     /// next forward or its end, whatever other slots do. The ranks see the same calls, so both use them or neither does.
     begun: ?Begun = null,
@@ -477,8 +477,7 @@ pub const Rounds = struct {
             const hidden = try newest(&g, r.side.hidden, behind, n);
             const picks = try r.a.alloc(?A, r.side.picks.len);
             for (picks, r.side.picks) |*k, p| k.* = if (p) |x| g.escape(x) else null;
-            const from = shape(r.side.hidden)[0] - @as(c_int, @intCast(behind + n));
-            r.trails.putAssumeCapacity(slots[u], .{ .at = f.positions.slice()[u] + own - n, .rows = n, .hidden = g.escape(hidden), .picks = picks, .from = from });
+            r.trails.putAssumeCapacity(slots[u], .{ .at = f.positions.slice()[u] + own - n, .rows = n, .hidden = g.escape(hidden), .picks = picks, .back = @intCast(behind + n) });
             behind += own;
         }
     }
@@ -655,10 +654,10 @@ pub const Rounds = struct {
         var n: usize = 0;
         for (lanes, 0..) |l, k| {
             const t = r.trails.getPtr(l.slot).?;
-            const row: usize = @intCast(t.from + t.row(l.at).?);
             for (t.picks, spans[k * layers ..][0..layers]) |pick, *span| if (pick) |x| {
                 const best: usize = @intCast(shape(x)[1]);
                 const all = mlx.mlx_array_data_int32(x) orelse return error.NoData;
+                const row: usize = @intCast(shape(x)[0] - t.back + t.row(l.at).?);
                 const some = drafter.tokensRead(ids[n..], all[row * best ..][0..best], l.at);
                 span.* = .{ .from = @intCast(n), .to = @intCast(n + some) };
                 n += some;
@@ -698,7 +697,7 @@ pub const Rounds = struct {
                 const cached: A = .{ .ctx = view.k.ctx };
                 const sh = shape(cached);
                 const rows = try vg.reshape(cached, &.{ sh[2], sh[3] });
-                const trail = t.from;
+                const trail = if (p) |x| shape(x)[0] - t.back else 0;
                 if (kept) |x| {
                     const mine = if (p) |y| try vg.take(try vg.sliceAxis(y, 0, trail, trail + @as(c_int, @intCast(t.rows))), place.?, 0) else null;
                     const long = try drafter.longest(&vg, rows, mine, l.at, x[k].n, x[k].most) orelse return false;

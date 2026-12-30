@@ -360,6 +360,10 @@ test "hy41_tp: while one half's sum is on the link the GPU has the other half's 
     const own = trunk.halves;
     defer trunk.halves = own;
     trunk.halves = .{ .from = 64, .tile = 4 };
+    for (&p.ranks) |*b| {
+        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
+        m.base.weights.read_once = false;
+    }
     try p.both();
     // The first half has nothing to sum in the last layer.
     const a, const b = .{ 48, 42 };
