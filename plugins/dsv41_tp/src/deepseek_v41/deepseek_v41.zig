@@ -2969,7 +2969,7 @@ fn hcMixGWith(sc: *Scope, m: *const Dsv41Model, x: A, hc: *const Hc, eps: A, nor
 }
 
 /// The split of a wide layer's mixes: made in the simdgroup sums' launch where that serves, else after `hcMixWide`.
-fn hcMixSplitWide(sc: *Scope, m: *const Dsv41Model, x: A, hc: *const Hc, eps: A) !Split {
+pub fn hcMixSplitWide(sc: *Scope, m: *const Dsv41Model, x: A, hc: *const Hc, eps: A) !Split {
     if (hcMixByG(m, x, hc)) return (try hcMixGWith(sc, m, x, hc, eps, null, true)).sp.?;
     return hcSplitWide(sc, m, try hcMixWide(sc, m, x, hc, eps), eps);
 }

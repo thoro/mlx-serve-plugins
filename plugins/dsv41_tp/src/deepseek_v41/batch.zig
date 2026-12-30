@@ -30,6 +30,7 @@ const dspark = @import("dspark.zig");
 const dkern = @import("decode/decode.zig");
 const narrow = @import("narrow.zig");
 const group_index = @import("group_index.zig");
+const trial = @import("trial.zig");
 const early_work = @import("start.zig");
 const late_rows = @import("late_rows.zig");
 const wob = @import("decode/wo_b.zig");
@@ -79,6 +80,8 @@ fn buildSplitMerge() !mlx.mlx_fast_metal_kernel {
 pub const Kernels = struct {
     /// One hc expand for the FFN mixes of 17 rows to a round's limit.
     wide_hc: bool = false,
+    /// Both ranks can use the fused norm for the next layer.
+    pair_mix: bool = false,
     /// The experts' matrix-unit launches at `dkern.moe_nax.serves` rows; null: the twin launches in parts of `dsv41.tp_moe_cap`.
     moe_nax: ?dkern.moe_nax.Kernels = null,
     /// The most rows a greedy group verifies in one round, and the most requests a round groups (`group_width` tells the
@@ -337,6 +340,9 @@ pub const Step = struct {
     /// The rows' main rows at each of the drafter's target layers.
     targets: usize = 0,
     main: [8]A = @splat(none),
+    /// Only a whole pass can hand the norm to its next layer.
+    mix_wait: bool = false,
+    attn_h: A = none,
     topks: [max_rows]A = @splat(none),
     cands: [max_rows]A = @splat(none),
     /// The candidate blocks of a run of rows picked together, at its first row; `cands` holds each row's own.
@@ -345,6 +351,7 @@ pub const Step = struct {
     lists: [max_rows]A = @splat(none),
 
     fn deinit(b: *Step) void {
+        dsv41.hold(&b.attn_h, none);
         for (b.topks[0..b.states.len], b.cands[0..b.states.len], b.run_cands[0..b.states.len], b.lists[0..b.states.len]) |*t, *c, *r, *l| {
             dsv41.hold(l, none);
             dsv41.hold(t, none);
@@ -609,6 +616,7 @@ fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u
     sp.late = late;
     var b: Step = .{ .slots = slots, .states = states, .at = at[0..N], .sp = &sp, .targets = targets };
     defer b.deinit();
+    b.mix_wait = useMixWait(&m.batch, slots, N);
     if (begun) |g| {
         dsv41.hold(&sp.xs[0], g.x);
         dsv41.hold(&sp.pres[0], g.pre);
@@ -694,6 +702,26 @@ fn headRows(sc: *Scope, m: *const Model, b: *const Step) !A {
     return dsv41.headOf(sc, m, try dsv41.hcCollapse(sc, b.sp.xs[0], b.sp.pres[0]));
 }
 
+fn useMixWait(k: *const Kernels, slots: usize, n: usize) bool {
+    return slots > 1 and k.pair_mix and useWideHc(k, n) and trial.take(.mix_wait);
+}
+
+fn canPrepare(m: *const Model, next: usize) bool {
+    if (next >= m.n_layers) return false;
+    // Engram changes the stream before its norm.
+    for (m.engrams) |*e| if (e.layer == next) return false;
+    return true;
+}
+
+fn sumAndMix(sc: *Scope, m: *const Model, local: A, x: A, hc: *const dsv41.Hc, out: *Split) !A {
+    // Only the first sibling crosses to the CPU. The second can start the mix
+    // behind its flag without reading the sum or waiting for it.
+    const pair = try sc.beside(local, x);
+    const sum = try dsv41.tpDecodeSum(sc, m, pair[0]);
+    out.* = try dsv41.hcMixSplitWide(sc, m, pair[1], hc, try dsv41.hcEps(sc, m));
+    return sum;
+}
+
 /// Layer `li` over every request's row: `dsv41.block` with its two sums joined.
 /// `overlap`: the wait for the next layer's Engram packet runs behind this layer's experts.
 fn layer(sc: *Scope, m: *Model, b: *Step, li: usize, overlap: bool) !void {
@@ -705,8 +733,13 @@ fn layer(sc: *Scope, m: *Model, b: *Step, li: usize, overlap: bool) !void {
     };
     var sa: Split = undefined;
     const ao = try fusedAttention(sc, m, b, li, x, &sa) orelse try rowAttention(sc, m, b, li, x, &sa);
-    const attended = try ablation.attn(sc, m, li, try dsv41.tpDecodeSum(sc, m, ao));
-    const p = try ffnIn(sc, m, li, x, attended, &sa, b.slots);
+    const sum = if (b.attn_h.ctx != null)
+        try sumAndMix(sc, m, ao, x, &ly.hc_attn, &sa)
+    else
+        try dsv41.tpDecodeSum(sc, m, ao);
+    const attended = try ablation.attn(sc, m, li, sum);
+    const prepare = b.mix_wait and canPrepare(m, li + 1);
+    const p = try ffnInputs(sc, m, li, x, attended, &sa, b.slots, prepare);
     const experts = (if (m.batch.moe_nax != null and sp.L > dsv41.tp_moe_cap) try expertRows(sc, m, ly, p[4..7], dkern.moe_nax.max_rows) else null) orelse
         try expertRows(sc, m, ly, p[4..7], dsv41.tp_moe_cap) orelse
         (if (sp.L > dkern.moe_fp4.max_rows) try expertRows(sc, m, ly, p[4..7], dkern.moe_fp4.max_rows) else null) orelse
@@ -717,9 +750,19 @@ fn layer(sc: *Scope, m: *Model, b: *Step, li: usize, overlap: bool) !void {
         round_gaps.mark(.experts);
         try sp.sendEngram(li);
     }
-    const mixed = try dsv41.tpDecodeSum(sc, m, experts);
-    dsv41.hold(&sp.xs[0], try dsv41.hcExpand(sc, p[0], mixed, &.{ .pre = p[1], .post = p[2], .comb = p[3] }));
-    dsv41.hold(&sp.pres[0], p[1]);
+    if (prepare) {
+        var sf: Split = undefined;
+        const mixed = try sumAndMix(sc, m, experts, p[0], &ly.hc_ffn, &sf);
+        const next = try dsv41.hcExpandNormLaunch(sc, m, p[0], mixed, &sf, sf.pre, m.layers[li + 1].attn_norm, try dsv41.hcEps(sc, m));
+        dsv41.hold(&sp.xs[0], next.x1);
+        dsv41.hold(&sp.pres[0], sf.pre);
+        dsv41.hold(&b.attn_h, next.h);
+    } else {
+        const mixed = try dsv41.tpDecodeSum(sc, m, experts);
+        dsv41.hold(&sp.xs[0], try dsv41.hcExpand(sc, p[0], mixed, &.{ .pre = p[1], .post = p[2], .comb = p[3] }));
+        dsv41.hold(&sp.pres[0], p[1]);
+        dsv41.hold(&b.attn_h, none);
+    }
 }
 
 /// This rank's experts over every row's normed input, routes and weights `h`, at most `most` rows a launch; null where the
@@ -762,7 +805,9 @@ const Queries = struct { h: A, q: A, kv: A, qr: A };
 fn qRows(sc: *Scope, m: *const Model, b: *const Step, li: usize, x: A, sa: *Split) !?Queries {
     if (b.slots == 1) return null;
     var a: [4]A = undefined;
-    try dsv41.runRegion(sc, m, li, .attn_in, &.{ x, b.sp.pres[0] }, &a);
+    if (b.attn_h.ctx != null) {
+        a = .{ none, none, none, b.attn_h };
+    } else try dsv41.runRegion(sc, m, li, .attn_in, &.{ x, b.sp.pres[0] }, &a);
     sa.* = .{ .pre = a[0], .post = a[1], .comb = a[2] };
     var q: [3]A = undefined;
     try dsv41.runRegion(sc, m, li, .q_rows, &.{a[3]}, &q);
@@ -1213,6 +1258,80 @@ test "dsv41_tp batch: one hc expand serves the FFN mixes of 17 rows to a round's
     }
 }
 
+test "dsv41_tp mix_wait: only eligible groups, skip Engram and the end, bit off keeps the old order" {
+    const t = std.testing;
+    const shared = group_index.sharedOn();
+    defer {
+        trial.off();
+        group_index.setShared(shared);
+    }
+    var m: Model = undefined;
+    m.n_layers = 40;
+    var e: [2]dsv41.EngramLayer = undefined;
+    e[0].layer = 1;
+    e[1].layer = 14;
+    m.engrams = &e;
+    for (1..41) |next| try t.expectEqual(next != 1 and next != 14 and next < 40, canPrepare(&m, next));
+    for ([_]bool{ false, true }) |on| {
+        trial.set(if (on) &.{.mix_wait} else &.{});
+        try t.expect(!useMixWait(&.{ .wide_hc = true }, 28, 96));
+        for ([_]bool{ false, true }) |wide| {
+            const k: Kernels = .{ .wide_hc = wide, .pair_mix = true };
+            for (1..max_rows + 2) |n| {
+                try t.expect(!useMixWait(&k, 1, n));
+                try t.expectEqual(on and wide and n > dsv41.region_rows and n <= max_rows, useMixWait(&k, 2, n));
+            }
+        }
+        try t.expectEqual(max_rows - dsv41.region_rows, trial.ran(.mix_wait).of);
+        try t.expectEqual(if (on) max_rows - dsv41.region_rows else 0, trial.ran(.mix_wait).new);
+    }
+}
+
+pub fn checkMixWait(b: anytype) !void {
+    const same = @import("../lone_test.zig").expectSame;
+    const m = &b.m;
+    const d = 5120;
+    m.cfg.hidden_size = d;
+    try std.testing.expect(dsv41.hcFused() and m.hc_tg == 1024);
+    var pool = b.scope();
+    defer pool.deinit();
+    const stream = try b.bf(&pool, &.{ max_rows, 4, d });
+    const expert = try b.bf(&pool, &.{ max_rows, d });
+    const attn = try b.bf(&pool, &.{ max_rows, d });
+    const wa = try b.bf(&pool, &.{d});
+    const wf = try b.bf(&pool, &.{d});
+    var mixes: [2]dsv41.Hc = undefined;
+    for (&mixes) |*hc| hc.* = .{
+        .fn_w = try b.f32s(&pool, &.{ 24, 4 * d }),
+        .scale = try b.f32s(&pool, &.{24}),
+        .base = try b.f32s(&pool, &.{24}),
+    };
+    for (dsv41.region_rows + 1..max_rows + 1) |n| {
+        var sc = b.scope();
+        defer sc.deinit();
+        const x = try sc.slice(stream, 0, 0, n);
+        const ex = try sc.slice(expert, 0, 0, n);
+        const ao = try sc.slice(attn, 0, 0, n);
+        const eps = try dsv41.hcEps(&sc, m);
+        const sf = try dsv41.hcMixSplitWide(&sc, m, x, &mixes[0], eps);
+        const y = try dsv41.tpDecodeSum(&sc, m, ex);
+        const xs = try dsv41.hcExpand(&sc, x, y, &sf);
+        const pa = try dsv41.hcPreNormWide(&sc, m, xs, sf.pre, &mixes[1], wa);
+        const a = try dsv41.tpDecodeSum(&sc, m, ao);
+        const ff = try dsv41.hcExpandNormLaunch(&sc, m, xs, a, &pa.sp, pa.sp.pre, wf, eps);
+        var after_x: Split = undefined;
+        const got_y = try sumAndMix(&sc, m, ex, x, &mixes[0], &after_x);
+        const got = try dsv41.hcExpandNormLaunch(&sc, m, x, got_y, &after_x, after_x.pre, wa, eps);
+        try dsv41.asyncEvalAll(&.{ got.x1, after_x.pre });
+        var after_a: Split = undefined;
+        const got_a = try sumAndMix(&sc, m, ao, got.x1, &mixes[1], &after_a);
+        const got_ff = try dsv41.hcExpandNormLaunch(&sc, m, got.x1, got_a, &after_a, after_a.pre, wf, eps);
+        try same(&.{ y, sf.pre, sf.post, sf.comb, xs, pa.h, a, pa.sp.pre, pa.sp.post, pa.sp.comb, ff.x1, ff.h }, &.{
+            got_y, after_x.pre, after_x.post, after_x.comb, got.x1, got.h, got_a, after_a.pre, after_a.post, after_a.comb, got_ff.x1, got_ff.h,
+        });
+    }
+}
+
 /// Keep the lone step's fused launch. From two rows use the compiled region, whose gate sums each row on its own.
 /// A wide group's routes over the normed rows `h`, voted on where it has a rule.
 fn wideRoutes(sc: *Scope, m: *const Model, ly: *const dsv41.Layer, h: A, rule: ?expert_vote.Rule, draft: bool) !dsv41.Routes {
@@ -1237,6 +1356,10 @@ pub fn draftExperts(sc: *Scope, m: *const Model, ly: *const dsv41.Layer, h: A) !
 }
 
 pub fn ffnIn(sc: *Scope, m: *const Model, li: usize, x: A, ao: A, sa: *const Split, slots: usize) ![7]A {
+    return ffnInputs(sc, m, li, x, ao, sa, slots, false);
+}
+
+fn ffnInputs(sc: *Scope, m: *const Model, li: usize, x: A, ao: A, sa: *const Split, slots: usize, defer_mix: bool) ![7]A {
     const N = dim(x, 0);
     var out: [7]A = undefined;
     if (N == 1) {
@@ -1248,7 +1371,10 @@ pub fn ffnIn(sc: *Scope, m: *const Model, li: usize, x: A, ao: A, sa: *const Spl
         // A wide stage otherwise rebuilds each expanded row for every mix.
         // On the aligned Flash shape the wide mix visits each lane in the same order.
         const ly = &m.layers[li];
-        const pf = if (useWideHc(&m.batch, N))
+        const pf: dsv41.Staged = if (defer_mix) blk: {
+            const f = try dsv41.hcExpandNormLaunch(sc, m, x, ao, sa, sa.pre, ly.ffn_norm, try dsv41.hcEps(sc, m));
+            break :blk .{ .x1 = f.x1, .sp = .{ .pre = none, .post = none, .comb = none }, .h = f.h };
+        } else if (useWideHc(&m.batch, N))
             try dsv41.hcExpandNormFused(sc, m, x, ao, sa, sa.pre, &ly.hc_ffn, ly.ffn_norm)
         else
             try dsv41.hcStage(sc, m, x, .{ .y = ao, .sp = sa }, sa.pre, &ly.hc_ffn, ly.ffn_norm);

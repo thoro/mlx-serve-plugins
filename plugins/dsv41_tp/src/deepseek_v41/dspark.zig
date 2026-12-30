@@ -18,6 +18,8 @@ const head4 = @import("decode/head4.zig");
 const early_work = @import("start.zig");
 const gap = @import("gap.zig");
 const round = @import("round.zig");
+const round_gaps = @import("round_gaps.zig");
+const trial = @import("trial.zig");
 const batch = @import("batch.zig");
 const Partials = @import("decode/attn.zig").Partials;
 
@@ -165,23 +167,43 @@ fn commitRows(sc: *Scope, m: *Model, st: *State, main: A, p0: usize, comptime on
     }
 }
 
+fn canCommit(m: *const Model, states: []const *State) bool {
+    if (m.batch.kv_row == null or states.len < 2) return false;
+    for (states) |st| if (st.verify.?.main.ctx == null) return false;
+    return true;
+}
+
+pub fn commitBeforeRead(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const A) !void {
+    if (!canCommit(m, states) or !trial.take(.step0)) return;
+    // The per-slot views were made after submission. Give them their own event
+    // so the host's read need not wait for the windows too.
+    try dsv41.asyncEvalAll(ids);
+    // Rejected rows fit in the slack. Only settle changes the visible end.
+    try writeGroup(m, gpa, states, null);
+}
+
 /// Commit draft windows for a group without advancing the trunk. The kept
 /// rows are consecutive within each slot but have different starting positions.
 /// A null main tells settle the slot has no remaining window work.
 pub fn commitGroup(m: *Model, gpa: std.mem.Allocator, states: []const *State, accepted: []const u32) !void {
-    if (m.batch.kv_row == null or states.len < 2) return;
-    for (states) |st| if (st.verify.?.main.ctx == null) return;
+    if (!canCommit(m, states)) return;
+    try writeGroup(m, gpa, states, accepted);
+}
+
+fn writeGroup(m: *Model, gpa: std.mem.Allocator, states: []const *State, accepted: ?[]const u32) !void {
+    const start = if (round_gaps.counting()) round_gaps.now() else 0;
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
     var parts: [round.max_slots]Part = undefined;
-    for (states, accepted, parts[0..states.len]) |st, keep, *part| {
+    for (states, parts[0..states.len], 0..) |st, *part, i| {
         const v = &st.verify.?;
-        const n = keep + 1;
+        const n = if (accepted) |a| a[i] + 1 else v.rows;
         std.debug.assert(n <= v.rows);
         part.* = .{ .st = st, .main = if (n == v.rows) v.main else try sc.slice(v.main, 0, 0, n), .n = n, .p0 = v.n0 };
     }
     try commitParts(&sc, m, parts[0..states.len]);
     for (states) |st| dsv41.hold(&st.verify.?.main, none);
+    if (start != 0) round_gaps.load.windows_ns = round_gaps.now() - start;
 }
 
 /// Writes the rows plain steps left (`State.late`) into the windows, all requests' in one product as a prompt's are:
@@ -756,6 +778,143 @@ test "dsv41_tp solo greedy: rank-local winners agree with the full masked vocabu
             try dsv41.evalAll(&.{ ids, want });
             try t.expectEqualSlices(i32, mlx.mlx_array_data_int32(want).?[0..4], mlx.mlx_array_data_int32(ids).?[0..4]);
         }
+    }
+}
+
+test "dsv41_tp step0: no rejected row enters a short or wrapped window after settle" {
+    const t = std.testing;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const window = 128;
+    const cap = window + dsv41.RING_SLACK;
+    var m: Model = undefined;
+    m.batch = .{};
+    const shared = @import("group_index.zig");
+    const was = shared.sharedOn();
+    defer {
+        trial.off();
+        shared.setShared(was);
+    }
+    trial.set(&.{.step0});
+    for ([_]usize{ 1, cap - 1, 2 * cap + 5 }) |n0| {
+        for (1..batch.verify_rows + 1) |rows| for (1..rows + 1) |keep| {
+            var sc = Scope.init(t.allocator, s);
+            defer sc.deinit();
+            var st: State = .{ .gpa = t.allocator, .layers = &.{}, .n = n0 + rows };
+            defer st.deinit();
+            st.verify = .{ .n0 = n0, .rows = rows, .pend = &.{} };
+            try commitBeforeRead(&m, t.allocator, &.{&st}, &.{});
+            var ring: dsv41.Ring = .{ .buf = sc.out(try sc.zeros(&.{ cap, 1 }, .int32)), .cap = cap, .width = 1 };
+            defer _ = mlx.mlx_array_free(ring.buf);
+            const x = try sc.reshape(try sc.arange(0, n0 + rows), &.{ -1, 1 });
+            try ring.write(try sc.slice(x, 0, 0, n0), 0, s);
+            try ring.write(try sc.slice(x, 0, n0, n0 + rows), n0, s);
+            try st.settle(&m, keep);
+            try t.expectEqual(n0 + keep, st.n);
+            const lo = st.n -| window;
+            const view = try ring.read(&sc, lo, st.n);
+            try dsv41.evalAll(&.{view});
+            for (mlx.mlx_array_data_int32(view).?[0 .. st.n - lo], lo..) |v, i| try t.expectEqual(ci(i), v);
+        };
+    }
+    try t.expectEqual(trial.Ran{}, trial.ran(.step0));
+}
+
+test "dsv41_tp step0: all group widths, bit off commits the prefix, bit on commits before the read" {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
+    const t = std.testing;
+    const shared = @import("group_index.zig");
+    const was = shared.sharedOn();
+    defer {
+        trial.off();
+        shared.setShared(was);
+    }
+    const s = mlx.gpuStream();
+    var sc = Scope.init(t.allocator, s);
+    defer sc.deinit();
+    const d = 32;
+    var eye: [d][d]f32 = @splat(@splat(0));
+    for (&eye, 0..) |*row, i| row[i] = 1;
+    const linear: dsv41.Lin = .{ .w = try sc.keep(mlx.mlx_array_new_data(&eye, &[_]c_int{ d, d }, 2, .float32)) };
+    const norm = try sc.ones(&.{d}, .float32);
+    var layers: [1]Layer = undefined;
+    layers[0].wkv = linear;
+    layers[0].kv_norm = norm;
+    var m: Model = undefined;
+    m.s = s;
+    m.act = .float32;
+    m.n_layers = 0;
+    m.cfg = .{ .sliding_window = batch.verify_rows, .head_dim = d, .dsv4_rope_head_dim = 0, .rms_norm_eps = 1e-6 };
+    m.rope_plain.fwd = norm;
+    m.dspark = .{ .stages = &layers, .targets = &.{}, .block = 1, .heads = undefined };
+    m.dspark.?.heads.main_proj = linear;
+    m.dspark.?.heads.main_norm = norm;
+    const source = comptime dsv41.patched(dsv41.KV_ROW_SOURCE, "float(l + off)", "float(off[l])");
+    m.batch = .{ .kv_row = try dsv41.buildKernel("dsv41tp_kv_rows", &.{ "x", "w", "periods", "off", "eps" }, &.{"out"}, source, dsv41.FP8_HEADER) };
+    defer _ = mlx.mlx_fast_metal_kernel_free(m.batch.kv_row.?);
+    // Identity projections and unit RMS make each signed row its own exact FP8 reference at either product width.
+    var signs: [batch.max_rows][d]f32 = undefined;
+    for (&signs, 0..) |*row, i| for (row, 0..) |*x, j| {
+        x.* = if ((i + 1) & (@as(usize, 1) << @intCast(j)) != 0) -1 else 1;
+    };
+    const main = try sc.keep(mlx.mlx_array_new_data(&signs, &[_]c_int{ batch.max_rows, d }, 2, .float32));
+    const picks = try sc.arange(0, batch.max_rows);
+    try dsv41.asyncEvalAll(&.{picks});
+    for ([_]bool{ false, true }) |on| {
+        trial.set(if (on) &.{.step0} else &.{});
+        for (2..batch.max_rows + 1) |width| {
+            var inner = Scope.init(t.allocator, s);
+            defer inner.deinit();
+            const n = @min(width, round.max_slots);
+            var slots: [round.max_slots]State = undefined;
+            var ptrs: [round.max_slots]*State = undefined;
+            var ids: [round.max_slots]A = undefined;
+            var keeps: [round.max_slots]u32 = undefined;
+            var made: usize = 0;
+            defer for (slots[0..made]) |*st| st.deinit();
+            var lo: usize = 0;
+            for (slots[0..n], 0..) |*st, i| {
+                st.* = try dsv41.initState(&m, t.allocator);
+                made += 1;
+                ptrs[i] = st;
+                const rows = @min(batch.verify_rows, width - lo - (n - i - 1));
+                const at = st.ds[0].cap - 1 + i;
+                st.verify = .{ .n0 = at, .rows = rows, .main = inner.out(try inner.slice(main, 0, lo, lo + rows)), .pend = &.{} };
+                ids[i] = try inner.slice(picks, 0, lo, lo + rows);
+                keeps[i] = @intCast(i % rows);
+                lo += rows;
+            }
+            if (width == 2) {
+                try commitBeforeRead(&m, t.allocator, ptrs[0..1], ids[0..1]);
+                const saved = slots[1].verify.?.main;
+                slots[1].verify.?.main = none;
+                defer slots[1].verify.?.main = saved;
+                try commitBeforeRead(&m, t.allocator, ptrs[0..n], ids[0..n]);
+                try t.expect(slots[0].verify.?.main.ctx != null);
+            }
+            try commitBeforeRead(&m, t.allocator, ptrs[0..n], ids[0..n]);
+            try dsv41.evalAll(ids[0..n]);
+            for (slots[0..n]) |*st| try t.expectEqual(on, st.verify.?.main.ctx == null);
+            try commitGroup(&m, t.allocator, ptrs[0..n], keeps[0..n]);
+            lo = 0;
+            for (slots[0..n], 0..) |*st, i| {
+                const v = st.verify.?;
+                try t.expect(v.main.ctx == null);
+                try t.expectEqual(ci(lo), mlx.mlx_array_data_int32(ids[i]).?[0]);
+                try st.settle(&m, keeps[i] + 1);
+                const buf = st.ds[0].buf;
+                try dsv41.evalAll(&.{buf});
+                const data = mlx.mlx_array_data_float32(buf).?;
+                for (0..v.rows) |k| {
+                    const start = (v.n0 + k) % st.ds[0].cap * d;
+                    const want: [d]f32 = if (on or k <= keeps[i]) signs[lo + k] else @splat(0);
+                    try t.expectEqualSlices(f32, &want, data[start..][0..d]);
+                }
+                lo += v.rows;
+            }
+        }
+        try t.expectEqual(batch.max_rows - 1, trial.ran(.step0).of);
+        try t.expectEqual(if (on) batch.max_rows - 1 else 0, trial.ran(.step0).new);
     }
 }
 

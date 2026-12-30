@@ -16,6 +16,10 @@ const group_index = @import("group_index.zig");
 pub const Form = enum(u4) {
     /// `DSV41TP_INDEX_SHARED`, on in the release.
     index_shared = 0,
+    /// Prepare the next attention norm with the expand, and mix beside each sum.
+    mix_wait = 3,
+    /// Submit the group's draft windows before reading the trunk's picks.
+    step0 = 9,
     /// Nothing changes, so what a client shows for it is the noise.
     dummy = 15,
 };
