@@ -273,7 +273,7 @@ test "hy41_tp gpu streams: a prompt's streams written over the old ones have the
 
 test "hy41_tp streams: written in place, the gates stand for the launch, as the streams are an older launch's array" {
     defer hc.in_place = false;
-    var g = l.Graph.init(t.allocator, kit.mlx.cpuStream());
+    var g = l.Graph.init(t.allocator, tk.stream());
     defer g.deinit();
     var e: hc.Entered = .{ .x = try g.zeros(&.{1}, .float32), .h = try g.zeros(&.{2}, .float32), .gates = try g.zeros(&.{3}, .float32) };
     for ([_][2]bool{ .{ false, false }, .{ false, true }, .{ true, false }, .{ true, true } }) |c| {
