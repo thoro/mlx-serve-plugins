@@ -100,7 +100,7 @@ pub const Trunk = struct {
         const all: Input = .{ .flat = flat, .row = row, .found = found, .dt = dt };
         const last_row = r.logits == .last_row and !r.want_hidden and r.slots == 1;
         var x: streams.Streams = undefined;
-        if (cutOf(&r, &c, counts.len > 0)) |cut| {
+        if (cutOf(&r, &c, w.read_once, counts.len > 0)) |cut| {
             const second = [_]u32{c.positions[0] + @as(u32, @intCast(cut))};
             var ctx_a = c;
             var ctx_b = c;
@@ -233,11 +233,21 @@ test "hy41_tp: one to eight rows hand over their first layer and every fourth be
 /// From how many rows on a pair reads one user's prompt pass in two halves, the index trial's minimum kept tokens, and the experts' tile
 /// a cut keeps whole. The words are those of two passes. A narrower pass loses more by reading its experts twice than it waits for the link:
 /// on two M5 Ultra halves cost 10 ms at 1,200 rows and saved 23 at 2,000 and 63 at 3,500; between the first two the line crosses at 1,450.
-pub var halves: struct { from: c_int = 1536, tile: c_int = 64, index_from: u32 = 32768 } = .{};
+/// Halves that read the experts together (`once_from`) save 9 ms at 1,000 and at 1,200 rows and nothing at 900.
+pub var halves: struct { from: c_int = 1536, once_from: c_int = 960, tile: c_int = 64, index_from: u32 = 32768 } = .{};
+
+fn cutFrom(once: bool) c_int {
+    return if (once) @min(halves.from, halves.once_from) else halves.from;
+}
+
+test "hy41_tp read once: passes are cut from 960 rows on, without it from 1,536" {
+    try std.testing.expectEqual(@as(c_int, 960), cutFrom(true));
+    try std.testing.expectEqual(@as(c_int, 1536), cutFrom(false));
+}
 
 /// Where a prompt pass is cut in two, or null: at the end of a token group and of a tile, counted from the group its rows begin in.
-fn cutOf(r: *const run.Run, c: *const Ctx, uneven: bool) ?c_int {
-    if (!c.tp.active() or r.slots != 1 or uneven or !submits or r.rows < halves.from) return null;
+fn cutOf(r: *const run.Run, c: *const Ctx, once: bool, uneven: bool) ?c_int {
+    if (!c.tp.active() or r.slots != 1 or uneven or !submits or r.rows < cutFrom(once)) return null;
     if (r.logits == .all_rows or r.want_hidden or r.capture_layers.len > 0) return null;
     const tile = halves.tile;
     const before: c_int = @intCast(c.positions[0] % config.pool);

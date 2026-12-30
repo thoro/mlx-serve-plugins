@@ -241,7 +241,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
     const r: weights.Reader = .{ .g = &m.weights, .src = &pack, .cfg = c, .tp = m.base.tp, .blocks = copies.blocks == .on };
     m.base.weights = try trunk.load(a, &r, config.silent(ctx.parsed));
     m.base.weights.read_once = read_once.wanted(if (std.c.getenv("HY41TP_READ_ONCE")) |v| std.mem.span(v) else null);
-    m.base.weights.index_share = read_once.requested(if (std.c.getenv("HY41TP_INDEX_SHARE")) |v| std.mem.span(v) else null);
+    m.base.weights.index_share = read_once.wanted(if (std.c.getenv("HY41TP_INDEX_SHARE")) |v| std.mem.span(v) else null);
     if (config.drafter(ctx.parsed)) |f| try m.draftWith(try .read(a, &r, f));
     const nowMs = kit.util.io_util.nowMsMonotonic;
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -310,7 +310,7 @@ fn agree(m: *Model) !void {
     m.base.weights.read_once = common & once != 0;
     m.base.weights.index_share = common & share != 0;
     if (!m.base.weights.read_once) kit.log.info("hy41_tp: HY41TP_READ_ONCE is off on a rank, so on both\n", .{});
-    if (m.base.weights.index_share) kit.log.info("hy41_tp: HY41TP_INDEX_SHARE on both ranks\n", .{});
+    if (!m.base.weights.index_share) kit.log.info("hy41_tp: HY41TP_INDEX_SHARE is off on a rank, so on both\n", .{});
 }
 
 fn unload(mp: *anyopaque) callconv(.c) void {
