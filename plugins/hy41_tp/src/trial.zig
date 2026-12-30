@@ -27,7 +27,7 @@ pub const magic = [2]u32{ 90817, 7321 };
 const head = 6;
 pub const most_masks = 512;
 /// `route_scan`: the way to a prompt's experts, the kit's wide scan and the two products of the rows beside the router; and
-/// the stream mix in the text that wide rounds have.
+/// the stream mix in the text that wide rounds have. A round of 9 to 384 rows has those two products beside the router, too.
 /// `short_halves`: prompt passes of 896 rows and more run in halves, not only those of 960. Only with `read_once`.
 pub const Lever = enum(u4) { host_places = 0, read_once = 1, prompt_blocks = 2, index_share = 3, short_halves = 4, read_wide = 5, few_rows = 6, route_scan = 7, expert_codes = 8, absorb_four = 9, expert_words = 10, engram_rows = 11, wide_products = 13, draft_halves = 14 };
 const every: u32 = 0b1111111 | 1 << 7 | 1 << 8 | 1 << 9 | 1 << 10 | 1 << 11 | 1 << 13 | 1 << 14 | 1 << 15;
@@ -73,6 +73,8 @@ pub fn load(once: *bool, share: *bool, wide: *bool) void {
     engram.many_rows = false;
     route_sort.scan_wide = false;
     experts.products_first = false;
+    experts.beside_router.on = false;
+    experts.beside_router.layers = 0;
     streams.prompt_pairs = false;
     drafter.halves_from = null;
     products.mlx_from = products.lane_rows + 1;
@@ -105,6 +107,7 @@ fn apply() void {
     single.codes = st.now & 1 << 8 != 0;
     route_sort.scan_wide = st.now & 1 << 7 != 0;
     experts.products_first = route_sort.scan_wide;
+    experts.beside_router.on = route_sort.scan_wide;
     streams.prompt_pairs = route_sort.scan_wide;
     engram.many_rows = st.now & 1 << 11 != 0;
     experts.words.on = st.now & 1 << 10 != 0;
@@ -390,5 +393,31 @@ test "hy41_tp trial: two bits alone set whose products are MLX's from 65 rows on
         for ([_]usize{ 6, 64 }) |rows| try t.expect(lanes(rows));
         for ([_]usize{ 65, 100, 128 }) |rows| try t.expectEqual(mask != 1 << 13, lanes(rows));
         try t.expectEqual(@as(?usize, if (mask == 1 << 14) drafter.many else null), drafter.halves_from);
+    }
+}
+
+test "hy41_tp trial: bit 7 also puts a round's two small products beside the router, for 9 to 384 rows" {
+    const t = std.testing;
+    const was = forms.own();
+    const blocks = experts.prompt_blocks;
+    const few = single.few_rows;
+    const from = halves.once_from;
+    const words = experts.words.on;
+    defer {
+        forms.set(was);
+        experts.prompt_blocks = blocks;
+        single.few_rows = few;
+        halves.once_from = from;
+        experts.words.on = words;
+        st = .{};
+        apply();
+        forms.set(was);
+    }
+    const lever = experts.beside_router;
+    for ([_]u16{ 0, 1 << 7, 1 << 15, 1 << 7 | 1 << 13 }) |mask| {
+        st = .{ .now = mask };
+        apply();
+        for ([_]c_int{ 1, 8, 385, 2048 }) |rows| try t.expect(!lever.takes(rows));
+        for ([_]c_int{ 9, 112, 384 }) |rows| try t.expectEqual(mask & 1 << 7 != 0, lever.takes(rows));
     }
 }

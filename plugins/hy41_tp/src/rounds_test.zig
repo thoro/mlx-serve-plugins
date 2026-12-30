@@ -459,6 +459,8 @@ fn crowd(b: *Bench) !void {
     var r: Run = undefined;
     try open(&r, b, everyone.len, 50);
     defer r.end();
+    // Behind `open`: a model's first forward takes back all that a trial has set.
+    beside_router.on = products_beside;
     try r.trust();
     // At 17 requests the last eight guesses alone would open another tile. Even a confidence of one can miss.
     for ([_]usize{ 17, 24, 32 }) |n| {
@@ -1454,6 +1456,22 @@ test "hy41_tp: two ranks run the same draft rounds of 17, 24 and 32 requests tha
     try p.open(.{ .drafts = true }, null);
     defer p.close();
     try p.both();
+}
+
+const beside_router = @import("fast/experts.zig").beside_router;
+/// For `crowd`.
+var products_beside = false;
+
+test "hy41_tp beside: so do they with the two small products of each round beside the router" {
+    defer products_beside = false;
+    defer beside_router.on = false;
+    products_beside = true;
+    var p: Pair = .{ .job = &crowd };
+    try p.open(.{ .drafts = true }, null);
+    defer p.close();
+    try p.both();
+    // Eleven rounds of nine rows and more on each rank.
+    try testing.expect(beside_router.layers >= 2 * 11);
 }
 
 /// Rounds of 5, 17 and 32 requests, texts with picks among them. What is begun behind each must be what the drafter guesses for one alone.
