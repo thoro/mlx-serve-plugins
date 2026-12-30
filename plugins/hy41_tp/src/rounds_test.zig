@@ -1459,7 +1459,7 @@ test "hy41_tp: two ranks run the same draft rounds of 17, 24 and 32 requests tha
 }
 
 const beside_router = @import("fast/experts.zig").beside_router;
-/// For `crowd`.
+/// For `crowd` and `Gapped.job`.
 var products_beside = false;
 
 test "hy41_tp beside: so do they with the two small products of each round beside the router" {
@@ -1837,6 +1837,7 @@ const Gapped = struct {
         var r: Run = undefined;
         try open(&r, b, 4, 160);
         defer r.end();
+        beside_router.on = products_beside;
         try r.trust();
         const rank = r.m.base.tp.rank;
         // The drafter's own guesses.
@@ -1981,6 +1982,15 @@ test "hy41_tp gap: two ranks say the same, whatever comes between rounds: behind
 
 test "hy41_tp gap: two ranks say the same, whatever comes between rounds: both" {
     try gappedAs(&Gapped.job, with_start | with_behind, true, mixed_both);
+}
+
+test "hy41_tp beside: rounds that go on with 8 rows and fewer behind their first layer say the same on two ranks" {
+    defer products_beside = false;
+    defer beside_router.on = false;
+    products_beside = true;
+    const was = beside_router.layers;
+    try gappedAs(&Gapped.job, with_start | with_behind, true, mixed_both);
+    try testing.expect(beside_router.layers != was);
 }
 
 test "hy41_tp gap: each number of rows and of drafts kept from each place in a token group, two ranks: start" {
