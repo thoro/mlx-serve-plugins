@@ -32,8 +32,8 @@ pub const most_masks = 512;
 /// the stream mix in the text that wide rounds have. A round of 9 to 384 rows has those two products beside the router, too.
 /// `rows_first`: a prompt's pass sends the tables' rows and its first launch off before the rest of its first layer is built.
 /// `ride_rounds`: a writers' round reads its experts in a prompt pass's launches, where the host offers one (`ride.zig`).
-pub const Lever = enum(u4) { host_places = 0, read_once = 1, prompt_blocks = 2, index_share = 3, rows_first = 4, ride_rounds = 5, few_rows = 6, route_scan = 7, expert_codes = 8, absorb_four = 9, expert_words = 10, engram_rows = 11, expert_twice = 12, wide_products = 13, draft_halves = 14 };
-const every: u32 = 0b1111111 | 1 << 7 | 1 << 8 | 1 << 9 | 1 << 10 | 1 << 11 | 1 << 12 | 1 << 13 | 1 << 14 | 1 << 15;
+pub const Lever = enum(u4) { host_places = 0, read_once = 1, prompt_blocks = 2, index_share = 3, rows_first = 4, ride_rounds = 5, few_rows = 6, route_scan = 7, expert_codes = 8, absorb_four = 9, expert_words = 10, engram_rows = 11, wide_products = 13, draft_halves = 14 };
+const every: u32 = 0b1111111 | 1 << 7 | 1 << 8 | 1 << 9 | 1 << 10 | 1 << 11 | 1 << 13 | 1 << 14 | 1 << 15;
 
 const State = struct {
     listens: bool = false,
@@ -89,7 +89,6 @@ pub fn load(once: *bool, share: *bool, wide: *bool, both: bool) void {
     streams.prompt_pairs = false;
     drafter.halves_from = null;
     products.mlx_from = products.lane_rows + 1;
-    experts.twice_from = null;
     experts.words.load();
     const made = &experts.words.made;
     if (made.groups > 0) log.info("hy41_tp: {d} groups of the experts have scale and bias in one word, {d} have not\n", .{ made.groups - made.apart, made.apart });
@@ -103,7 +102,7 @@ pub fn load(once: *bool, share: *bool, wide: *bool, both: bool) void {
         .index_share = if (share.*) share else null,
     };
     const no = " (not allowed)";
-    if (both) log.info("[trial] host_places=0 read_once=1{s} prompt_blocks=2 index_share=3{s} rows_first=4 ride_rounds=5{s} few_rows=6 route_scan=7 expert_codes=8 expert_words=10 engram_rows=11 absorb_four=9 wide_products=13 draft_halves=14 expert_twice=12 dummy=15\n", .{ if (once.*) "" else no, if (share.*) "" else no, if (ride.available and once.*) "" else no });
+    if (both) log.info("[trial] host_places=0 read_once=1{s} prompt_blocks=2 index_share=3{s} rows_first=4 ride_rounds=5{s} few_rows=6 route_scan=7 expert_codes=8 expert_words=10 engram_rows=11 absorb_four=9 wide_products=13 draft_halves=14 dummy=15\n", .{ if (once.*) "" else no, if (share.*) "" else no, if (ride.available and once.*) "" else no });
 }
 
 fn apply() void {
@@ -123,7 +122,6 @@ fn apply() void {
     streams.prompt_pairs = route_sort.scan_wide;
     engram.many_rows = st.now & 1 << 11 != 0;
     experts.words.on = st.now & 1 << 10 != 0;
-    experts.twice_from = if (st.now & 1 << 12 != 0) experts.twice_rows else null;
     drafter.halves_from = if (st.now & 1 << 14 != 0) drafter.many else null;
     products.mlx_from = if (st.now & 1 << 13 != 0) products.mlx_wide else products.lane_rows + 1;
 }
@@ -451,7 +449,7 @@ test "hy41_tp trial: bit 9 accepts the absorb schedule on both ranks and rejects
     }
 }
 
-test "hy41_tp trial: three bits alone set whose products are MLX's from 65 rows on, which rounds are drafted in halves, and which passes take 16 slots" {
+test "hy41_tp trial: two bits alone set whose products are MLX's from 65 rows on, and which rounds are drafted in halves" {
     const t = std.testing;
     const was = forms.own();
     const blocks = experts.prompt_blocks;
@@ -469,7 +467,7 @@ test "hy41_tp trial: three bits alone set whose products are MLX's from 65 rows 
         forms.set(was);
     }
     const lanes = products.Packed.inLanes;
-    for ([_]u16{ 0, 1 << 12, 1 << 13, 1 << 14, 1 << 15 }) |mask| {
+    for ([_]u16{ 0, 1 << 13, 1 << 14, 1 << 15 }) |mask| {
         st = .{ .now = mask };
         apply();
         for ([_]usize{ 576, 1024, 1536, 3072, 4096, 18432 }) |outputs| {
@@ -478,7 +476,6 @@ test "hy41_tp trial: three bits alone set whose products are MLX's from 65 rows 
             for ([_]usize{ 65, 100, 128 }) |rows| try t.expectEqual(mask != 1 << 13 or outputs < 3072, lanes(rows, outputs));
         }
         try t.expectEqual(@as(?usize, if (mask == 1 << 14) drafter.many else null), drafter.halves_from);
-        for ([_]c_int{ 32, 33, 384 }) |rows| try t.expectEqual(@as(c_int, if (mask == 1 << 12 and rows > 32) experts.twice_span else experts.span), experts.spanOf(rows));
     }
 }
 

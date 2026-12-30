@@ -91,10 +91,10 @@ pub fn of(g: *Graph, scales: Array, biases: Array) !?Words {
 /// A product's text that reads the words, for banks in blocks. `APART`: some groups have the word 0.
 pub fn reading(comptime text: []const u8) [:0]const u8 {
     const loop = l.edited(text,
-        \\      for (int e = 0; e < 8; ++e) {
-        \\        const size_t at = BLOCKED ? w0[t] * KG + k * 32 + fn + e + 3 * (e & 4) : (w0[t] + fn + e + 3 * (e & 4)) * KG + k;
-        \\        C[t][e] = fma(float(s[at]), prod[e], fma(float(b[at]), xs, C[t][e]));
-        \\      }
+        \\    for (int e = 0; e < 8; ++e) {
+        \\      const size_t at = BLOCKED ? w0[t] * KG + k * 32 + fn + e + 3 * (e & 4) : (w0[t] + fn + e + 3 * (e & 4)) * KG + k;
+        \\      C[t][e] = fma(float(s[at]), prod[e], fma(float(b[at]), xs, C[t][e]));
+        \\    }
     ,
         \\    for (int h = 0; h < 2; ++h) {
         \\      const size_t at = w0[t] * KG + k * 32 + fn + 16 * h;

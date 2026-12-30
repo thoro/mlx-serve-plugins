@@ -30,14 +30,14 @@ fn picks(host: *tk.Host, rows: usize, among: u32) ![]u32 {
     return ids;
 }
 
-/// Every slot once, in passes of up to `spanOf` of one expert.
+/// Every slot once, in passes of up to `span` of one expert.
 fn expectPlan(plan: []const u32, ids: []const u32) !void {
     const slots = ids.len;
     var seen: [round_rows * topk]bool = @splat(false);
     try t.expect(plan[0] >= 1 and plan[0] <= slots);
     try t.expectEqual(0, plan[1]);
     for (plan[1..][0..plan[0]], plan[2..][0..plan[0]]) |a, b| {
-        try t.expect(b > a and b - a <= experts.spanOf(@intCast(slots / topk)));
+        try t.expect(b > a and b - a <= experts.span);
         for (plan[2 + slots + a ..][0 .. b - a]) |s| {
             try t.expect(!seen[s]);
             seen[s] = true;
@@ -50,12 +50,6 @@ fn expectPlan(plan: []const u32, ids: []const u32) !void {
 test "hy41_tp experts: the grid holds the most items that the picks can make" {
     try t.expectEqual([3]c_int{ 4, 2, 1 }, .{ experts.partsOf(k), experts.partsOf(n), experts.partsOf(64) });
     for ([_][3]c_int{ .{ 1, 768, 16 * 24 }, .{ 16, 1536, 256 * 48 }, .{ 128, 768, (512 + 256) * 24 } }) |c| {
-        try t.expectEqual(c[2], experts.itemsOf(.{ .r = c[0], .k = k, .n = n, .experts = 512 }, c[1]));
-    }
-    defer experts.twice_from = null;
-    experts.twice_from = 33;
-    for ([_][3]c_int{ .{ 32, 768, 512 * 24 }, .{ 33, 768, 528 * 24 }, .{ 40, 768, (512 + 40) * 24 }, .{ 128, 1536, (512 + 128) * 48 } }) |c| {
-        try t.expectEqual(@as(c_int, if (c[0] < 33) experts.span else experts.twice_span), experts.spanOf(c[0]));
         try t.expectEqual(c[2], experts.itemsOf(.{ .r = c[0], .k = k, .n = n, .experts = 512 }, c[1]));
     }
 }
@@ -790,84 +784,6 @@ test "hy41_tp gpu experts: scale and bias in one word give the words of the two,
             try t.expectEqualSlices(u16, want, try some(&g, &w, h, ids, wts, 0, rows, false));
             try t.expectEqual(!odd, std.mem.eql(u16, want, try some(&g, &alone, h, ids, wts, 0, rows, false)));
             try t.expect(!std.mem.eql(u16, want, try some(&g, &none, h, ids, wts, 0, rows, false)));
-        }
-    }
-}
-
-/// 33 rows' picks among which expert `e` has `counts[e]` slots: each row takes the 16 with the most left.
-fn counted(host: *tk.Host, counts: [bank]u32) ![]u32 {
-    var left = counts;
-    const ids = try host.alloc(u32, 33 * topk);
-    for (0..33) |r| {
-        var order: [bank]u32 = undefined;
-        for (&order, 0..) |*o, e| o.* = @intCast(e);
-        std.mem.sort(u32, &order, @as(*const [bank]u32, &left), struct {
-            fn more(of: *const [bank]u32, a: u32, b: u32) bool {
-                return of[a] > of[b];
-            }
-        }.more);
-        for (order[0..topk], ids[r * topk ..][0..topk]) |e, *id| {
-            left[e] -= 1;
-            id.* = e;
-        }
-    }
-    return ids;
-}
-
-test "hy41_tp gpu experts: passes of up to 16 slots are fewer and give the words of those of up to 8" {
-    try tk.needNax();
-    defer experts.twice_from = null;
-    defer experts.words.on = false;
-    const counts: [bank]u32 = [_]u32{ 1, 7, 8, 9, 15, 16, 17, 24, 3, 10, 11, 11 } ++ @as([12]u32, @splat(33));
-    for ([_]u4{ 4, 5, 6, 8 }) |bits| {
-        var b = try Block.init(bits);
-        defer b.host.deinit();
-        if (bits == 4) for ([_]*tk.Matrix{ &b.gate_up, &b.down }) |m| {
-            _ = quantised(&b.host, m, true);
-        };
-        const x = try b.host.normal(round_rows * k, 1);
-        for ([_]enum { rows, blocks, words }{ .rows, .blocks, .words }) |form| {
-            if (form != .rows and bits != 4) continue;
-            var g = l.Graph.init(t.allocator, tk.stream());
-            defer g.deinit();
-            var w = try b.weights(&g);
-            if (form != .rows) {
-                w.blocks_only = true;
-                w.gate_up = try experts.onlyBlocks(&g, w.gate_up);
-                w.down = try experts.onlyBlocks(&g, w.down);
-            }
-            if (form == .words) w.pairs = .{
-                .gate_up = (try experts.words.of(&g, w.gate_up.scales, w.gate_up.biases)).?,
-                .down = (try experts.words.of(&g, w.down.scales, w.down.biases)).?,
-            };
-            experts.words.on = form == .words;
-            for ([_]usize{ 33, 112, 129, round_rows }) |rows| {
-                errdefer std.debug.print("{d} bits, {d} rows, {s}\n", .{ bits, rows, @tagName(form) });
-                const r: c_int = @intCast(rows);
-                const low = try tk.bf16Array(&g, x[0 .. rows * k], &.{ r, k });
-                const own = if (rows == 33) try counted(&b.host, counts) else try picks(&b.host, rows, bank);
-                const ids = try g.fromSlice(u32, own, &.{ r, topk });
-                var all: [2][]const u16 = undefined;
-                var passes: [2]u32 = undefined;
-                for (&all, &passes, [_]?c_int{ null, experts.twice_rows }) |*o, *p, from| {
-                    experts.twice_from = from;
-                    const plan = try g.contiguous(try experts.plan(&g, ids, r, bank));
-                    try kit.mlx_ops.eval(plan);
-                    const said = kit.mlx.mlx_array_data_uint32(plan).?[0 .. 2 + 2 * own.len];
-                    try expectPlan(said, own);
-                    p.* = said[0];
-                    o.* = try tk.words(&g, try experts.passes(&g, &experts.expert_kernel, &w, low, ids, plan));
-                }
-                if (rows == 33) {
-                    var want: [2]u32 = @splat(0);
-                    for (counts) |c| for (&want, [_]u32{ experts.span, experts.twice_span }) |*o, most| {
-                        o.* += std.math.divCeil(u32, c, most) catch unreachable;
-                    };
-                    try t.expectEqual(want, passes);
-                }
-                try t.expect(passes[1] < passes[0]);
-                try t.expectEqualSlices(u16, all[0], all[1]);
-            }
         }
     }
 }
