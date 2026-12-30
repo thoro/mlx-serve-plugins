@@ -470,6 +470,44 @@ test "hy41_tp pieces: a pair's prompt pass whose sums cross in pieces says to th
     try testing.expectEqualSlices(c_int, &.{ 1, 1 }, p.widths[p.sums - 2 .. p.sums]);
 }
 
+test "hy41_tp pieces: the first of two joint halves sends its sums in two pieces, with the index still shared, and keeps the prompt and six following rows bit for bit" {
+    var p: Pair = .{};
+    try p.open(.{ .bits = 4, .drafts = true }, null);
+    defer p.close();
+    const own = .{ trunk.halves, pieces.tile };
+    defer {
+        trunk.halves, pieces.tile = own;
+        pieces.half_least = null;
+    }
+    trunk.halves = .{ .from = 64, .tile = 4, .index_from = 20 };
+    pieces.tile = 4;
+    for (&p.ranks) |*b| {
+        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
+        m.base.weights.read_once = true;
+        m.base.weights.index_share = true;
+    }
+    // The first forward alone asks for the other rank's forms, one gather more.
+    p.job = &Halved(20, 64, 32).job;
+    try p.both();
+    const sums, const gathers = .{ p.sums, p.gathers - 1 };
+    pieces.half_least = 16;
+    const cut, const whole = .{ pieces.halves, pieces.passes };
+    inline for (.{ .{ 20, 64, 32 }, .{ 23, 66, 33 } }) |x| {
+        p.job = &Halved(x[0], x[1], x[2]).job;
+        try p.both();
+        // One sum more for each of the first half's, which has none in the last layer.
+        try testing.expectEqual(sums + 2 * (fixture.layers - 1), p.sums);
+        try testing.expectEqual(gathers, p.gathers);
+    }
+    try testing.expectEqual(cut + 2 * 2, pieces.halves);
+    try testing.expectEqual(whole, pieces.passes);
+    p.job = &Halved(0, 90, 0).alone;
+    try p.both();
+    const before = 2 * fixture.layers;
+    for (0..fixture.layers - 1) |i| try testing.expectEqualSlices(c_int, &.{ 24, 24, 42, 24, 24, 42 }, p.widths[before + 6 * i ..][0..6]);
+    try testing.expectEqualSlices(c_int, &.{ 1, 1 }, p.widths[p.sums - 2 .. p.sums]);
+}
+
 /// Ends the process after so many seconds: a test that stands still must not hold a place of the shared Linux queue.
 extern "c" fn alarm(seconds: c_uint) c_uint;
 

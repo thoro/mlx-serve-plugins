@@ -20,6 +20,12 @@ pub const trial_least = 192;
 /// Passes cut so.
 pub var passes: usize = 0;
 
+/// The same for the first of two halves that read their experts together (`Halves.layer`), in two pieces at most. Its sums cross while the GPU has
+/// too little of the second half's work: 137 us a layer were left at 1,810 rows (calculated from recorded launches).
+pub var half_least: ?c_int = null;
+/// First halves cut so.
+pub var halves: usize = 0;
+
 /// Where a pass's rows are cut.
 pub const Cut = struct {
     n: usize = 1,
@@ -27,8 +33,15 @@ pub const Cut = struct {
     at: [most + 1]c_int = @splat(0),
 
     pub fn of(rows: c_int) Cut {
-        const each = least orelse return .{};
-        const n = @min(most, @divFloor(rows, each));
+        return by(rows, least orelse return .{}, most);
+    }
+
+    pub fn ofHalf(rows: c_int) Cut {
+        return by(rows, half_least orelse return .{}, 2);
+    }
+
+    fn by(rows: c_int, each: c_int, limit: c_int) Cut {
+        const n = @min(limit, @divFloor(rows, each));
         if (n < 2) return .{};
         var c: Cut = .{ .n = @intCast(n) };
         for (c.at[1..c.n], 1..) |*x, k| x.* = @divFloor(@divFloor(rows * @as(c_int, @intCast(k)), n) + tile / 2, tile) * tile;
@@ -72,4 +85,10 @@ test "hy41_tp pieces: a pass is cut at whole tiles into pieces of nearly the sam
         }
     }
     try t.expectEqualSlices(c_int, &.{ 0, 256, 500 }, Cut.of(500).at[0..3]);
+    try t.expectEqual(1, Cut.ofHalf(960).n);
+    defer half_least = null;
+    half_least = trial_least;
+    try t.expectEqual(1, Cut.ofHalf(383).n);
+    try t.expectEqualSlices(c_int, &.{ 0, 512, 960 }, Cut.ofHalf(960).at[0..3]);
+    try t.expectEqual(2, Cut.ofHalf(1280).n);
 }

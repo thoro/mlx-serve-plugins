@@ -141,6 +141,8 @@ pub const Trunk = struct {
                 if (found.ctx != null) try kit.mlx_ops.eval(found);
                 try both.host(state, company);
             };
+            // Not where a round has taken layers with it: those stand in one piece.
+            if (once and both.next == 0) try a.split(.ofHalf(cut));
             // One half's sum crosses the link while the GPU has a part of the other half's work.
             for (both.next..w.layers.len) |i| {
                 if (once) {
@@ -410,8 +412,9 @@ const Flow = struct {
     made_early: [engram.most_early]A = @splat(.{}),
     silent: A,
     dt: kit.mlx_ops.Dtype,
-    /// What becomes of the GPU's time while a sum is on the link: it waits, it reads what it needs next, or it has other rows' work.
-    link: enum { waits, reads, hops },
+    /// What becomes of the GPU's time while a sum is on the link: it waits, it reads what it needs next, or it has other rows' work, the other
+    /// half's or only the next piece's.
+    link: enum { waits, reads, hops, pieces },
     x: streams.Streams,
     /// The pieces the rows' sums cross in; `x` is the first one's, `more` the others'.
     cut: pieces.Cut = .{},
@@ -571,7 +574,11 @@ const Flow = struct {
         for (f.more[0 .. cut.n - 1], h[1..cut.n]) |*x, own| x.* = try streams.settled(f.g, own, f.dt);
         try f.pass(0, try streams.settled(f.g, h[0], f.dt));
         f.cut = cut;
-        f.link = .hops;
+        if (f.link == .hops) {
+            pieces.halves += 1;
+            return;
+        }
+        f.link = .pieces;
         pieces.passes += 1;
     }
 
@@ -680,7 +687,7 @@ const Flow = struct {
         }
         var picked: ?A = null;
         // Use the start of the entire pass for both halves. A tail reads only the last token.
-        const share = f.w.index_share and f.link == .hops and f.cut.n == 1 and !tail and f.r.positions[0] >= halves.index_from;
+        const share = f.w.index_share and f.link == .hops and !tail and f.r.positions[0] >= halves.index_from;
         const own = try attn.attention(cfg, &l.attention, lg, &f.rows, &in.held, x.*, &picked, share, &f.cut);
         const next: ?[3]A = switch (l.mlp) {
             .dense => null,
@@ -748,17 +755,14 @@ const Flow = struct {
         var g = a.g.scope();
         defer g.deinit();
         const cfg = a.w.cfg;
-        const eps = streams.epsOf(cfg);
-        const first = try streams.enter(&g, a.x, &layer.mlp_site, eps);
-        const second = try streams.enter(&g, b.x, &layer.mlp_site, eps);
-        const own = try read_trial.products(&g, cfg, experts, first.x, second.x) orelse [2]A{
-            try ff.experts(&g, cfg, experts, first.x, &a.rows),
-            try ff.experts(&g, cfg, experts, second.x, &b.rows),
+        const first = try a.enter(&g, &a.states(), &layer.mlp_site);
+        const second = (try b.enter(&g, &b.states(), &layer.mlp_site))[0];
+        const own: read_trial.Both = try read_trial.products(&g, cfg, experts, first[0].x, second.x, &a.cut) orelse .{
+            .first = try ff.expertsIn(&g, cfg, experts, first[0].x, &a.rows, &a.cut),
+            .second = try ff.experts(&g, cfg, experts, second.x, &b.rows),
         };
-        for ([_]*Flow{ a, b }, [_]fast.hc.Entered{ first, second }, own) |flow, m, part| {
-            const y = try flow.sum(&g, part, m.h, null);
-            try flow.pass(0, .{ .h = m.h, .gates = m.gates, .y = y, .norm = layer.mlp_out, .own = m.own });
-        }
+        for (own.first[0..a.cut.n], first[0..a.cut.n], 0..) |part, m, k| try a.fedBy(&g, i, k, m, part);
+        try b.fedBy(&g, i, 0, second, own.second);
     }
 
     /// `feedTogether` with the rows of a round `c`, which stand behind their own attention of layer `i` in `lg`: one expert read for all
@@ -835,7 +839,7 @@ const Flow = struct {
     fn sum(f: *const Flow, g: *Graph, part: A, own: A, next: ?[3]A) !A {
         if (!f.c.tp.active()) return part;
         const full = try f.c.tp.allSum(g, part);
-        if (f.link == .hops) return facts.hop(g, full);
+        if (f.link == .hops or f.link == .pieces) return facts.hop(g, full);
         if (f.waits()) {
             fast.waits.used.sums += 1;
             return full;
