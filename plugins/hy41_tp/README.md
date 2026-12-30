@@ -155,6 +155,9 @@ Two M5 Ultra with 256 GB each, 30 December, temperature 1.0 with thinking, no fi
   last draft from the model. **The words for a seed change** against 0.3.16.
 - For one to four such users the first layer starts before the drafts are read and the drafter behind the trunk, as for greedy requests.
 
+The drafter now draws and checks drafts in fewer Metal launches, which can change the words for a seed.
+Set `HY41TP_DRAW_FUSED=0` on either Mac to use the previous draw on both.
+
 ## 0.3.16
 
 The same code as 0.3.15, built for the server [`mac-20261230a`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261230a). Use it only with that server.
