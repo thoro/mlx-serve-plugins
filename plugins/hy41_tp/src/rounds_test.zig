@@ -2581,7 +2581,7 @@ const Shrunk = struct {
     const rows = [_]usize{ 5, 2, 0, 3 };
     const reads = [_]u32{ 3, 1, 2, 0, 0 };
     const total = 3 + 1 + 2 + reads.len;
-    const Lane = struct { draw_row: ?usize = null, n: u32, ids: [8]u32 = @splat(0) };
+    const Lane = struct { draw_row: ?usize = null, n: u32, ids: [8]u32 = @splat(0), sure: [8]f32 = @splat(0) };
     const turns = 40;
 
     var metal = false;
