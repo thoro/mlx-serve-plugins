@@ -56,6 +56,14 @@ pub fn worth(rows: u64, rows_coded: u64, tiles: u64, tiles_coded: u64) bool {
     return 5 * @as(u128, rows_coded) * tiles_coded >= 3 * @as(u128, rows) * tiles;
 }
 
+/// A chunk's choice of scorer. `counted`: a chunk ended where this one starts and left its counts, `worth_it` what
+/// `worth` says of them. `uncounted` (trial bit 8): a chunk without counts, a later request's first, whose chat's keys
+/// the bf16 scorer would score, takes the int8 scorer all the same. Both scorers make the same words.
+pub const Choice = struct { use8: bool, uncounted: bool };
+pub fn takes(counted: bool, worth_it: bool, uncounted: bool) Choice {
+    return if (counted) .{ .use8 = worth_it, .uncounted = false } else .{ .use8 = uncounted, .uncounted = uncounted };
+}
+
 // ── The scorer's row order, as kernels/idx_nax_wide_i8.metal makes it ──────────────────────────────────────
 
 /// Eight simdgroups of two rows each. Neighboring groups read the same key tiles.
@@ -66,6 +74,15 @@ pub fn pairGrid(rows: usize, key_threads: usize) struct { gx: usize, gy: usize }
 // ── tests ──
 
 const testing = std.testing;
+
+test "dsv41_tp idx int8: with trial bit 8 only a chunk without counts takes the int8 scorer uncounted" {
+    const t = std.testing;
+    // A chunk that follows a chunk goes by its counts, with and without the bit.
+    for ([_]bool{ false, true }) |bit8| for ([_]bool{ false, true }) |w| try t.expectEqual(Choice{ .use8 = w, .uncounted = false }, takes(true, w, bit8));
+    // A request's first chunk has none: bf16 as before, int8 with the bit.
+    try t.expectEqual(Choice{ .use8 = false, .uncounted = false }, takes(false, false, false));
+    try t.expectEqual(Choice{ .use8 = true, .uncounted = true }, takes(false, false, true));
+}
 
 test "dsv41_tp idx int8: a chunk takes the int8 scorer only where three fifths of the last chunk's cells were coded" {
     try testing.expect(worth(100, 100, 10, 6));
