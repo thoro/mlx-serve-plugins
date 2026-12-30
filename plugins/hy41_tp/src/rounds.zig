@@ -1154,8 +1154,8 @@ pub fn Hooks(comptime of: fn (*anyopaque) ?*Rounds) type {
                 const ok = r.served(fs[0..n]);
                 if (!ok.isOk()) return ok;
                 // In front of everything a lever may change.
-                trial.round(fs);
-                r.turn(fs);
+                trial.round(fs[0..n]);
+                r.turn(fs[0..n]);
                 r.sample(fs[0..n], outs[0..n]) catch |e| return r.lost(fs[0..n], e);
                 return .ok;
             };
