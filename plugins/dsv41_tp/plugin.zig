@@ -2699,6 +2699,14 @@ test "dsv41_tp ride rounds: the same on the release kernels" {
     try pair_test.rideRounds(Driven, fixture.v41ReleaseDsparkFiles, "fixtures/ride_rounds_release.bin");
 }
 
+test "dsv41_tp ride ahead: a round's next attention in the wait for a shared prompt's sum changes no bit and one place on the link" {
+    try pair_test.rideAhead(Driven, fixture.v41EngramDsparkFiles, false);
+}
+
+test "dsv41_tp ride ahead: the same on the release kernels" {
+    try pair_test.rideAhead(Driven, fixture.v41ReleaseDsparkFiles, true);
+}
+
 test "dsv41_tp ride rounds: the measure lets rounding pass" {
     try pair_test.rideRoundsRounded(Driven, fixture.v41EngramDsparkFiles, "fixtures/ride_rounds_engram.bin", 1);
 }

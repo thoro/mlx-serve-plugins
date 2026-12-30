@@ -48,6 +48,7 @@ fn configure(v: ?[]const u8) u8 {
 pub fn set(to: bool) void {
     setting = to;
     ran = .{ 0, 0 };
+    went_ahead = 0;
 }
 
 pub fn on() bool {
@@ -73,6 +74,21 @@ fn configureHalf(v: ?[]const u8) u8 {
 pub fn setHalf(to: bool) void {
     half = to;
     half_layers.store(0, .monotonic);
+}
+
+/// Whether a riding round's next attention goes to the GPU behind the prompt's sum, in whose wait it runs, and not behind the prompt's own attention.
+/// The launches are the same. Until a load has shown it, only a trial's bit asks. Changed by tests alone.
+pub var ahead_setting = false;
+/// The layers of riding rounds whose attention went ahead.
+pub var went_ahead: u32 = 0;
+
+pub fn goesAhead() bool {
+    return trial.enabled(.ride_ahead, ahead_setting);
+}
+
+pub fn noteAhead() void {
+    went_ahead +|= 1;
+    trial.note(.ride_ahead);
 }
 
 /// Only a short cut supplies a parent. Limit the joint call to the original
@@ -128,7 +144,61 @@ pub const Rider = struct {
     front: *const fn (ctx: *anyopaque, li: usize) anyerror![3]A,
     /// This rank's expert part of the round's rows: the layer's end. `now`: it goes to the GPU at once, else with the next layer's front.
     back: *const fn (ctx: *anyopaque, li: usize, part: A, now: bool) anyerror!void,
+    /// Hands layer `li`, the next one, to the GPU up to its attention's sum; its `front` then has the rest. Null: `front` builds all of it.
+    ahead: ?*const fn (ctx: *anyopaque, li: usize) anyerror!void = null,
+    /// `ahead` follows this layer's `back`, which sends the round's sum alone: the link has it in front of the prompt's.
+    leads: bool = false,
+
+    /// Before the experts of the prompt's layer `li`. `open`: the prompt's sum starts at once, and its next layer asks for the round again.
+    pub fn lead(r: *Rider, li: usize, open: bool) void {
+        r.leads = open and r.ahead != null and r.next == li;
+    }
+
+    /// Behind the start of the prompt's sum at layer `li`.
+    pub fn follow(r: *Rider, li: usize) !void {
+        if (!r.leads) return;
+        r.leads = false;
+        std.debug.assert(r.next == li + 1);
+        try r.ahead.?(r.ctx, li + 1);
+    }
 };
+
+test "dsv41_tp ride ahead: the next attention follows once behind a sum that starts at once, and only at the layer the round waits at" {
+    const t = std.testing;
+    const Round = struct {
+        went: [4]u8 = @splat(0),
+
+        fn front(_: *anyopaque, _: usize) anyerror![3]A {
+            return error.Unasked;
+        }
+        fn back(_: *anyopaque, _: usize, _: A, _: bool) anyerror!void {
+            return error.Unasked;
+        }
+        fn ahead(ctx: *anyopaque, li: usize) anyerror!void {
+            const r: *@This() = @ptrCast(@alignCast(ctx));
+            r.went[li] += 1;
+        }
+    };
+    var round: Round = .{};
+    var rider: Rider = .{ .ctx = &round, .rows = 3, .front = &Round.front, .back = &Round.back };
+    // Without the form, behind a sum that waits, and at another layer than the round's nothing goes ahead.
+    for ([_]struct { bool, usize, bool }{ .{ false, 0, true }, .{ true, 0, false }, .{ true, 1, true } }) |c| {
+        rider.ahead = if (c[0]) &Round.ahead else null;
+        rider.next = 0;
+        rider.lead(c[1], c[2]);
+        try t.expect(!rider.leads);
+        rider.next += 1;
+        try rider.follow(c[1]);
+    }
+    try t.expectEqual([4]u8{ 0, 0, 0, 0 }, round.went);
+    rider.next = 0;
+    for (0..3) |li| {
+        rider.lead(li, li < 2);
+        rider.next += 1;
+        for (0..2) |_| try rider.follow(li);
+    }
+    try t.expectEqual([4]u8{ 0, 1, 1, 0 }, round.went);
+}
 
 /// A prompt's last chunk, which the next round's trunk runs inside itself, or whoever holds it afterwards.
 pub const Chunk = struct {

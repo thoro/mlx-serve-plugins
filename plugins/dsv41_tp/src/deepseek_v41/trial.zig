@@ -13,6 +13,7 @@ pub const Form = enum(u4) {
     draft_out = 5,
     ride_half = 6,
     draft_layers = 10,
+    ride_ahead = 13,
     dummy = 15,
 };
 

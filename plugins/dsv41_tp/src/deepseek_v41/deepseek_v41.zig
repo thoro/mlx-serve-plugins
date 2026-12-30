@@ -5583,6 +5583,12 @@ pub fn tpDecodeSum(sc: *Scope, m: *const Dsv41Model, x: A) !A {
     return sumAs(sc, m, x, if (mlx.mlx_array_dtype(x) == m.act) m.act else .float32);
 }
 
+/// `tpDecodeSum` that starts now: the link has it behind every exchange submitted before, and the GPU waits for it at its first reader (`halfHop`).
+pub fn tpDecodeSumNow(sc: *Scope, m: *const Dsv41Model, x: A) !A {
+    const part = try sc.astype(x, if (mlx.mlx_array_dtype(x) == m.act) m.act else .float32);
+    return sc.astype(try halfHop(sc, try sc.keep(try clusterHooks().allSum(part))), m.act);
+}
+
 fn sumAs(sc: *Scope, m: *const Dsv41Model, x: A, dt: mlx.mlx_dtype) !A {
     const part = try sc.astype(x, dt);
     return sc.astype(try sc.keep(try clusterHooks().allSum(part)), m.act);
@@ -7565,7 +7571,10 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
             tkeep.layerEnd(&.{ pj.q, pa.h, pj.qt }, next_wide);
             return next;
         }
+        // The GPU waits for this sum before the prompt's next launch. A riding round's next attention needs only the round's own, so it fills the wait.
+        if (m.rider) |rider| rider.lead(li, next_wide and sp.scatter());
         const mo = try seqScatter(&sc, m, r, try seqExpertGroups(&sc, m, sp, ly, routed_in.in), sp.scatter());
+        if (m.rider) |rider| try rider.follow(li);
         try finishWhole(&sc, m, sp, li, next_wide, r, routed_in.pf, try hcExpand(&sc, routed_in.pf.x1, mo, &routed_in.pf.sp));
         if (in.src.by_rank) |*b| {
             tkeep.layerEnd(&.{ b[0].q, b[1].q, pa.h, b[0].qt, b[1].qt }, next_wide);
