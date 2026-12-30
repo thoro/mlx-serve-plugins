@@ -19,6 +19,8 @@ pub const Matrix = struct {
     s: A = .{},
     b: A = .{},
     bits: c_int = 0,
+    /// Its numbers for wide rounds too, where `Reader.numbered` made them.
+    wide: ?A = null,
 
     /// `x @ W^T`, for `x` `[rows, in]`.
     pub fn times(m: Matrix, g: *Graph, x: A) !A {
@@ -68,7 +70,12 @@ pub const Matrix = struct {
 
     /// As the kernels take it. They decline floats.
     pub fn codes(m: Matrix) fast.Packed {
-        return .{ .w = m.w, .scales = m.s, .biases = m.b };
+        return .{ .w = m.w, .scales = m.s, .biases = m.b, .wide = m.wide };
+    }
+
+    /// What a pass of `n` rows reads of it.
+    pub fn read(m: Matrix, n: usize) A {
+        return if (fast.small_wide.takes(n)) m.wide orelse m.w else m.w;
     }
 
     fn turned(m: Matrix, g: *Graph) !A {
@@ -198,6 +205,17 @@ pub const Reader = struct {
 
     pub fn matrix(r: *const Reader, comptime stem: []const u8, args: anytype) !Matrix {
         return r.matrices(stem, stem ++ ".weight", args);
+    }
+
+    /// `m`, and the numbers that wide rounds multiply by in a buffer of their own, where the load is a trial's.
+    pub fn numbered(r: *const Reader, m: Matrix) !Matrix {
+        if (m.bits != 8 or !fast.small_wide.wanted() or !fast.ready(r.g.s)) return m;
+        var g = r.g.scope();
+        defer g.deinit();
+        var out = m;
+        out.wide = try r.own(try fast.small_wide.blocks(&g, m.codes()) orelse return m);
+        fast.small_wide.held += 1;
+        return out;
     }
 
     /// Two matrices as one: the second's rows behind the first's on axis 0, or its columns beside them on axis 1.

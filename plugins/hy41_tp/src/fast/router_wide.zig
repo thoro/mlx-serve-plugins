@@ -12,12 +12,16 @@ pub const most = 2 * experts.decode_rows;
 /// Parts of K, a simdgroup each: `SPLIT` in the text.
 const split = 4;
 
+/// `small_wide` makes its text of them.
+pub const kernel_body = @embedFile("kernels/router_wide.metal");
+pub const kernel_header = @embedFile("kernels/router_wide_header.metal");
+
 pub var kernel: l.Kernel = .{
     .name = "hy41tp_router_wide",
     .inputs = &.{ "x", "w" },
     .outputs = &.{"y"},
-    .body = @embedFile("kernels/router_wide.metal"),
-    .header = @embedFile("kernels/router_wide_header.metal"),
+    .body = kernel_body,
+    .header = kernel_header,
 };
 
 /// Whether a pass of `rows` asks for it.

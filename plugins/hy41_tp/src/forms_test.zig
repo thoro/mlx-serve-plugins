@@ -233,13 +233,27 @@ test "hy41_tp forms: a few rows hand over the first layer and every fourth where
 
 /// Rounds of 20 users, more than a call of the attention takes, behind prompts of `behind` tokens and more: the words with `mask` are those with `base`.
 fn expectCrowd(b: *Bench, base: forms.Mask, mask: forms.Mask, behind: c_int) !void {
-    return expectCrowdWith(b, base, mask, behind, false);
+    return expectCrowdWith(b, base, mask, behind, .masks);
 }
 
-/// `beside`: the second of them also has its latent and shared products beside the router, in each layer with experts.
-fn expectCrowdWith(b: *Bench, base: forms.Mask, mask: forms.Mask, behind: c_int, beside: bool) !void {
+/// The distance of `x` from `y` over `y`'s size.
+fn apart(g: *ops.Graph, x: A, y: A) !f32 {
+    const d = try g.call(mlx.mlx_sum, .{ try g.square(try g.sub(x, y)), false });
+    const ratio = try g.sqrt(try g.div(d, try g.call(mlx.mlx_sum, .{ try g.square(y), false })));
+    try ops.eval(ratio);
+    var v: f32 = undefined;
+    try mlx.check(mlx.mlx_array_item_float32(&v, ratio));
+    return v;
+}
+
+/// What the second of the rounds has beside its mask. `beside`: its latent and shared products beside the router, in each layer with experts.
+/// `small`: its small products from the kept blocks, which round otherwise.
+fn expectCrowdWith(b: *Bench, base: forms.Mask, mask: forms.Mask, behind: c_int, kind: enum { masks, beside, small }) !void {
     const lever = fast.experts.beside_router;
+    const kept = fast.small_wide;
     defer lever.on = false;
+    defer kept.on = false;
+    const layers = @as(*plugin.Model, @ptrCast(@alignCast(b.t.model))).base.weights.layers.len;
     defer forms.set(forms.every);
     var caches: [2][20]driver.Cache = undefined;
     for (&caches) |*cs| for (cs) |*c| {
@@ -262,13 +276,23 @@ fn expectCrowdWith(b: *Bench, base: forms.Mask, mask: forms.Mask, behind: c_int,
         var g = b.g.scope();
         defer g.deinit();
         var said: [2]A = undefined;
-        for (&said, &caches, [_]forms.Mask{ base, mask }, [_]bool{ false, beside }) |*x, *cs, m, on| {
+        for (&said, &caches, [_]forms.Mask{ base, mask }, [_]bool{ false, true }) |*x, *cs, m, second| {
             forms.set(m);
-            lever.on = on;
+            lever.on = second and kind == .beside;
+            kept.on = second and kind == .small;
             const was = lever.layers;
+            const made = kept.ran;
             x.* = try b.together(&g, cs, &who, round[0], round[1]);
-            try testing.expectEqual(on, lever.layers > was);
+            try testing.expectEqual(lever.on, lever.layers > was);
+            // The rows are 20, 77 and 100. The first layer is dense: it has q_a and kv_a alone.
+            try testing.expectEqual(if (kept.on and round[0] > 1) 4 * layers - 2 else 0, kept.ran - made);
             try ops.eval(x.*);
+        }
+        if (kind == .small) {
+            const far = try apart(&g, said[1], said[0]);
+            errdefer std.debug.print("\nerror: the logits are {e} apart\n", .{far});
+            try testing.expect(far < 0.05);
+            continue;
         }
         errdefer std.debug.print("\nerror: FORMS: mask 0x{x}, rounds of {d} rows\n", .{ mask, round[0] });
         if (!try sameWords(&g, said[0], said[1])) return error.OtherLogits;
@@ -286,7 +310,7 @@ test "hy41_tp beside: a round of 20 users has the same words with its two small 
     var b: Bench = undefined;
     try b.open(.{ .bits = 4, .released = true }, null, null);
     defer b.close();
-    for ([_]forms.Mask{ 0, forms.every }) |mask| try expectCrowdWith(&b, mask, mask, 9, true);
+    for ([_]forms.Mask{ 0, forms.every }) |mask| try expectCrowdWith(&b, mask, mask, 9, .beside);
 }
 
 test "hy41_tp gpu beside: a round of 20 users on the GPU too, with the release's widths and 512 experts" {
@@ -294,7 +318,17 @@ test "hy41_tp gpu beside: a round of 20 users on the GPU too, with the release's
     var b: Bench = undefined;
     try b.openOn(@import("fast/testkit.zig").stream(), .{ .bits = 4, .released = true, .wide = true, .many = true }, null, null);
     defer b.close();
-    for ([_]forms.Mask{ 0, forms.every }) |mask| try expectCrowdWith(&b, mask, mask, 9, true);
+    for ([_]forms.Mask{ 0, forms.every }) |mask| try expectCrowdWith(&b, mask, mask, 9, .beside);
+}
+
+test "hy41_tp gpu small_wide: rounds of 77 and 100 rows read each layer's own kept blocks, one of 20 rows none, and the logits stay near" {
+    try @import("fast/testkit.zig").needNax();
+    fast.small_wide.asked = true;
+    defer fast.small_wide.asked = false;
+    var b: Bench = undefined;
+    try b.openOn(@import("fast/testkit.zig").stream(), .{ .bits = 4, .released = true, .wide = true, .many = true }, null, null);
+    defer b.close();
+    for ([_]forms.Mask{ 0, forms.every }) |mask| try expectCrowdWith(&b, mask, mask, 9, .small);
 }
 
 test "hy41_tp gpu forms: a round of 20 users on the GPU too, with the release's widths, below and past 2,048 tokens" {

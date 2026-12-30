@@ -71,10 +71,10 @@ pub const Experts = struct {
             .router = router,
             .narrow = narrow,
             .bias = try r.get(at ++ "gate.e_score_correction_bias", .{i}),
-            .latent = try r.matrix(at ++ "routed_expert_down_proj", .{i}),
+            .latent = try r.numbered(try r.matrix(at ++ "routed_expert_down_proj", .{i})),
             .gate_up = gate_up,
             .down = down,
-            .shared = try r.joined(at ++ "shared_experts.gate_proj", at ++ "shared_experts.up_proj", .{i}, 0),
+            .shared = try r.numbered(try r.joined(at ++ "shared_experts.gate_proj", at ++ "shared_experts.up_proj", .{i}, 0)),
             .close = try r.joined(at ++ "routed_expert_up_proj", at ++ "shared_experts.down_proj", .{i}, 1),
             .blocks_only = r.blocks_only,
             .blocks = blocks,
@@ -101,8 +101,8 @@ pub const Experts = struct {
     pub fn next(m: *const Experts, g: *const Graph, x: A, batch: *const Rows) [3]A {
         const rows = batch.tokens.len;
         if (fast.router_wide.takes(rows, batch.large)) if (m.narrow) |w| if (fast.router_wide.serves(g, w, x))
-            return .{ w, m.latent.w, m.shared.w };
-        return .{ m.routerOf(rows), m.latent.w, m.shared.w };
+            return .{ w, m.latent.read(rows), m.shared.read(rows) };
+        return .{ m.routerOf(rows), m.latent.read(rows), m.shared.read(rows) };
     }
 };
 

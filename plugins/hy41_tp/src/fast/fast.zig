@@ -12,8 +12,10 @@ pub const head4 = @import("head4.zig");
 pub const indexer = @import("indexer.zig");
 pub const router_wide = @import("router_wide.zig");
 pub const small = @import("small.zig");
+pub const small_wide = @import("small_wide.zig");
 pub const waits = @import("waits.zig");
 pub const Packed = @import("launch.zig").Packed;
+pub const ready = @import("launch.zig").ready;
 
 test {
     _ = ahead;
@@ -40,5 +42,7 @@ test {
     _ = @import("router_wide_test.zig");
     _ = small;
     _ = @import("small_test.zig");
+    _ = small_wide;
+    _ = @import("small_wide_test.zig");
     _ = waits;
 }
