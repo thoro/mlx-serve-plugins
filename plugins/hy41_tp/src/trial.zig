@@ -472,10 +472,10 @@ test "hy41_tp trial: three bits alone set whose products are MLX's from 65 rows 
     for ([_]u16{ 0, 1 << 12, 1 << 13, 1 << 14, 1 << 15 }) |mask| {
         st = .{ .now = mask };
         apply();
-        for ([_]usize{ 576, 4096, 8192, 18432 }) |outputs| {
+        for ([_]usize{ 576, 1024, 1536, 3072, 4096, 18432 }) |outputs| {
             for ([_]usize{ 5, 129, 192 }) |rows| try t.expect(!lanes(rows, outputs));
             for ([_]usize{ 6, 64 }) |rows| try t.expect(lanes(rows, outputs));
-            for ([_]usize{ 65, 100, 128 }) |rows| try t.expectEqual(mask != 1 << 13 or outputs <= 4096, lanes(rows, outputs));
+            for ([_]usize{ 65, 100, 128 }) |rows| try t.expectEqual(mask != 1 << 13 or outputs < 3072, lanes(rows, outputs));
         }
         try t.expectEqual(@as(?usize, if (mask == 1 << 14) drafter.many else null), drafter.halves_from);
         for ([_]c_int{ 32, 33, 384 }) |rows| try t.expectEqual(@as(c_int, if (mask == 1 << 12 and rows > 32) experts.twice_span else experts.span), experts.spanOf(rows));

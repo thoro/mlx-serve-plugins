@@ -131,7 +131,7 @@ pub const Packed = struct {
 
     /// Whether the kit's kernel is asked for an 8-bit product of so many rows and outputs.
     pub fn inLanes(rows: usize, outputs: usize) bool {
-        return rows > few and (rows < mlx_from or (rows <= lane_rows and outputs <= mlx_cuts));
+        return rows > few and (rows < mlx_from or (rows <= lane_rows and outputs < mlx_outputs));
     }
 
     /// `x` BF16 `[R, k]`, 2 to 8 rows, times the matrix at 8 bits: each row has the words MLX gives it alone. Null where it does not serve the call:
@@ -181,14 +181,14 @@ pub var many_kernel: Kernel = .{
     .body = @embedFile("kernels/many_row.metal"),
 };
 
-/// 8-bit products of so many rows and more than `mlx_cuts` outputs are MLX's, in tiles of 64 rows; past `lane_rows` all are in any case. Another
+/// 8-bit products of so many rows and of `mlx_outputs` and more are MLX's, in tiles of 64 rows; past `lane_rows` all are in any case. Another
 /// rounding, the one those have: MLX makes BF16 weights of the codes first. A trial sets it (`trial.zig`).
 pub var mlx_from: usize = lane_rows + 1;
 /// The most rows that the kit's kernel takes.
 pub const lane_rows = 128;
-/// Up to so many outputs MLX cuts the inputs of a product of 65 to 128 rows in parts and adds them up in a second launch (`qmm_splitk_nax`): slower
-/// than the kit's kernel on a cold bench. With more it does not, and was quicker there.
-pub const mlx_cuts = 4096;
+/// The fewest outputs of a product that MLX makes quicker inside a step: the heads' and the expert side's last. The latent query and the key/value
+/// row beside it take longer there, though each is quicker alone.
+pub const mlx_outputs = 3072;
 /// What a trial sets: from here on MLX has a second tile, and the kit's kernel its third.
 pub const mlx_wide = 65;
 
