@@ -18,9 +18,10 @@ const blocks = (vocab + 255) / 256;
 const math = "#pragma METAL fp contract(off)\n";
 const header = math ++ @embedFile("kernels/markov_header.metal");
 const select = math ++ @embedFile("kernels/draw_select.metal");
-// Cold five-draw chains on M5 Ultra: tiled beat the graph through four
-// requests, lost at 16 and 28. Count all greedy lanes, including mixed groups.
-const shared_from = 5;
+// Cold five-draw chains on M5 Ultra: one product for all rows beats the tiled
+// form from two requests on, and loses for one. Count all greedy lanes,
+// including mixed groups.
+const shared_from = 2;
 
 fn ci(x: usize) c_int {
     return @intCast(x);
@@ -190,7 +191,7 @@ pub const Kernels = struct {
         };
         var prev = first;
         var history = coins; // no prefix at depth zero
-        const tile: usize = if (n + m <= 2) 2 else 4;
+        const tile = 2; // the one request's greedy and drawn row
         for (0..width) |j| {
             const cfg = try sc.ints(&.{ ci(n), ci(m), ci(width), ci(j), ci(c.part.lo), @intFromBool(c.mask.ctx != null) }, &.{6});
             const score_outputs = [2]Output{

@@ -633,8 +633,8 @@ For one continuing request the GPUs exchange a replacement even when they end up
 and rounds that cannot start early, including cuts at a limit or a stop word. It asks for replacements only on a refusal.
 For one request, both paths use the same probabilities from the model. Groups keep their previous calculation.
 At load each Mac runs the fused chain and checks both acceptance and replacement without using the link. If either check fails
-on either Mac, both use the previous graph. With up to four requests in a draft pass the scoring kernel multiplies the Markov head
-directly. From five requests on, one MLX product per position serves all greedy and sampled histories. The count includes
+on either Mac, both use the previous graph. With one request in a draft pass the scoring kernel multiplies the Markov head
+directly. From two requests on, one MLX product per position serves all greedy and sampled histories. The count includes
 greedy requests in that pass. The confidence calculation uses only greedy histories. Group performance awaits measurement on the pair.
 The output still follows `p`. The fused kernels add weights in a different order, so rounding can change a seeded reply even in a small group.
 During verification of sampled proposals the whole group skips `DSV41TP_EXPERT_VOTE`, so later drafts cannot change earlier probabilities.
