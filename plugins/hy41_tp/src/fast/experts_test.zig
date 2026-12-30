@@ -603,17 +603,21 @@ test "hy41_tp gpu experts: one or two layouts give the same words through vector
     }
 }
 
-test "hy41_tp gpu experts: a prompt's rows through one weight tile a group, or codes unpacked in pairs, keep the words of the kit's launch" {
+test "hy41_tp gpu experts: a prompt's rows through one weight tile a group, staged once, or codes unpacked in pairs, keep the words of the kit's launch" {
     try tk.needNax();
     const single = @import("expert_blocks.zig");
     var b = try Block.init(4);
     defer b.host.deinit();
-    defer single.streams = false;
+    defer {
+        single.streams = false;
+        single.teams = false;
+    }
     const most = 200;
     const x = try b.host.normal(most * k, 1);
-    // One tile a group takes 28 to 128 rows an expert of the bank, 42 to 192 rows; the kit's launch the others, with the codes in pairs. With 17 of its
-    // 24 experts picked, some have no tile and some more than one.
-    for ([_]u32{ bank, 17 }) |among| for ([_]usize{ 20, 40, 42, 57, 72, 100, 143, 150, 192, most }) |rows| {
+    // One tile a group takes 28 to 128 rows an expert of the bank, 42 to 192 rows; rows staged once 12 to 20 for gate and up, 18 to 30 rows, and 12 to 30
+    // for down, 18 to 45 rows, there in front of the other; the kit's launch what is left, with the codes in pairs. With 17 of its 24 experts picked,
+    // some have no tile and some more than one.
+    for ([_]u32{ bank, 17 }) |among| for ([_]usize{ 16, 18, 20, 30, 31, 41, 42, 45, 46, 57, 72, 100, 143, 150, 192, most }) |rows| {
         errdefer std.debug.print("{d} rows, {d} experts\n", .{ rows, among });
         const by = try sortedOnHost(b.host.arena.allocator(), try picks(&b.host, rows, among), bank);
         var g = l.Graph.init(t.allocator, tk.stream());
@@ -626,16 +630,20 @@ test "hy41_tp gpu experts: a prompt's rows through one weight tile a group, or c
         const in = try tk.bf16Array(&g, x[0 .. rows * k], &.{ @intCast(rows), 1, k });
         const shape = [_]c_int{ bank, 2 * n, -1 };
         const pair: l.Packed = .{ .w = try g.reshape(banks.gate_up.w, &shape), .scales = try g.reshape(banks.gate_up.scales, &shape), .biases = try g.reshape(banks.gate_up.biases, &shape) };
-        var words: [2][2][]const u16 = undefined;
+        var words: [4][2][]const u16 = undefined;
         for (&words, 0..) |*out, i| {
-            single.streams = i == 1;
-            const before = single.streamed_calls;
+            single.streams = i & 1 != 0;
+            single.teams = i & 2 != 0;
+            const before = .{ single.streamed_calls, single.team_calls };
             const act = (try single.sorted(&g, false, in, pair, ids, row, table, limit)) orelse return error.Declined;
             out[0] = try tk.words(&g, act);
             out[1] = try tk.words(&g, (try single.sorted(&g, false, act, banks.down, ids, null, table, 0)) orelse return error.Declined);
-            try t.expectEqual(before + if (rows >= 42 and rows <= 192) 2 * i else 0, single.streamed_calls);
+            const teams = [2]bool{ single.teams and rows >= 18 and rows <= 30, single.teams and rows >= 18 and rows <= 45 };
+            const one = single.streams and rows >= 42 and rows <= 192;
+            try t.expectEqual(before[0] + @intFromBool(one and !teams[0]) + @intFromBool(one and !teams[1]), single.streamed_calls);
+            try t.expectEqual(before[1] + @intFromBool(teams[0]) + @intFromBool(teams[1]), single.team_calls);
         }
-        for (words[0], words[1]) |today, one| try t.expectEqualSlices(u16, today, one);
+        for (words[1..]) |own| for (words[0], own) |today, one| try t.expectEqualSlices(u16, today, one);
     };
 }
 

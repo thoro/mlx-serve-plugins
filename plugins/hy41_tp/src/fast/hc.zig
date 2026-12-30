@@ -42,6 +42,8 @@ pub const Streams = struct {
     /// `y` is the ranks' sum as the link gives it, and its one reader waits for it itself (`waits.zig`). One row, or a few where `forms.Form.inside` says so.
     waits: bool = false,
     large: bool = false,
+    /// `h` is a buffer that `enter` made and that no launch but the next `enter` reads. That one may write the new streams over it (`in_place`).
+    own: bool = false,
 };
 
 /// One hyper-connection's weights, F32.
@@ -63,6 +65,8 @@ pub const Entered = struct {
     /// The streams, for `Streams` with the sublayer's output.
     h: Array,
     gates: Array,
+    /// For `Streams.own`.
+    own: bool = false,
 };
 
 pub const Refusal = enum { no_gpu, width, formats };
@@ -142,16 +146,13 @@ var mix_pairs_kernel = [2]l.Kernel{ mixPairs("hy41tp_hc_mix_pairs16", "unroll(fu
 /// Whether calls of more rows than a round has, a prompt's, take them too.
 pub var prompt_pairs = false;
 const round_most = 384;
-/// From how many rows on a prompt's call has the close in the mix's launch (`kernels/hc_once.metal`), above a round's most. Same words. Null: never.
-pub var once_from: ?c_int = null;
-var once_kernel: l.Kernel = .{ .name = "hy41tp_hc_once", .inputs = &row_inputs, .outputs = &row_outputs, .body = once_text, .header = mix_header };
-const once_text = l.edited(
-    pairsText("unroll_count(4)"),
-    "parts[size_t(tile * NT + slice) * 72 + tid] = t;",
-    "atomic_store_explicit((device atomic_float*)parts + size_t(tile * NT + slice) * 72 + tid, t, memory_order_relaxed);",
-) ++ @embedFile("kernels/hc_once.metal");
-/// The eights of rows such a call can have.
-const most_eights = 2048;
+/// Whether such a call writes the new streams over the old where `Streams.own` lets it: those lines are in the cache, a new buffer's are not. Same words.
+/// MLX is not told of that write. The order holds without it: the close reads this launch's `parts`, and the next launch on these streams the close's gates.
+pub var in_place = false;
+/// Launches that did.
+pub var placed: usize = 0;
+var place_kernel: l.Kernel = .{ .name = "hy41tp_hc_place", .inputs = &(inputs ++ .{"fn"}), .outputs = &.{"parts"}, .body = place_text, .header = mix_header };
+const place_text = l.edited(pairsText("unroll_count(4)"), "*(device float2*)(stream + r * K", "*(device float2*)(stream_in + r * K");
 const mix_header = "#include <metal_simdgroup_matrix>\n";
 fn mixPairs(comptime name: [:0]const u8, comptime unroll: []const u8) l.Kernel {
     return .{ .name = name, .inputs = &(inputs ++ .{"fn"}), .outputs = &.{ "stream", "parts" }, .body = pairsText(unroll), .header = mix_header };
@@ -209,20 +210,17 @@ pub fn enterBy(g: *Graph, x: Streams, site: *const Site, eps: Eps, by: Form) !En
         .eight => |slices| {
             const eights = @divTrunc(r + 7, 8);
             const ints = [_]l.Int{ .{ "D", d }, .{ "MIX", mix }, .{ "NT", slices } };
-            if (once_from) |from| if (r >= @max(from, round_most + 1) and eights <= most_eights and slices == 4 and d == 3072 and mix == 2 * mult) {
-                const counter = try g.fromSlice(u32, (&@as([most_eights]u32, @splat(0)))[0..@intCast(eights)], &.{eights});
-                const out = try l.launch(g, &once_kernel, &.{ x.y, x.norm, x.gates, x.h, e, site.mixes, site.scale, site.base, site.norm, counter }, .{ .grid = .{ slices * 256, eights, 1 }, .group = 256 }, &ints, 4, .{
-                    rows, gates, .{ sh, .float32 }, .{ &.{ eights * slices, 72 }, .float32 },
-                });
-                return .{ .x = out[0], .gates = out[1], .h = out[2] };
-            };
+            const parts: l.Out = .{ &.{ eights * slices, 72 }, .float32 };
+            const at: l.Grid = .{ .grid = .{ slices * 256, l.filled(eights, slices, l.gpuCores()), 1 }, .group = 256 };
+            const args = [_]Array{ x.y, x.norm, x.gates, x.h, e, site.mixes };
             // Measured with Hy4.1's streams, in 16 slices and in 4.
             const unrolled = (x.large or (prompt_pairs and r > round_most)) and (slices == 16 or slices == 4) and d == 3072 and mix == 2 * mult and forms.on(.mix_unroll);
-            const mixed = try l.launch(g, if (unrolled) &mix_pairs_kernel[@intFromBool(slices == 4)] else &mix_kernel, &.{ x.y, x.norm, x.gates, x.h, e, site.mixes }, .{ .grid = .{ slices * 256, l.filled(eights, slices, l.gpuCores()), 1 }, .group = 256 }, &ints, 2, .{
-                .{ sh, .float32 }, .{ &.{ eights * slices, 72 }, .float32 },
-            });
+            const mixed: [2]Array = if (in_place and x.own and r > round_most and slices == 4 and d == 3072 and mix == 2 * mult) placed: {
+                placed += 1;
+                break :placed .{ x.h, (try l.launch(g, &place_kernel, &args, at, &ints, 1, .{parts}))[0] };
+            } else try l.launch(g, if (unrolled) &mix_pairs_kernel[@intFromBool(slices == 4)] else &mix_kernel, &args, at, &ints, 2, .{ .{ sh, .float32 }, parts });
             const out = try l.launch(g, &close_kernel, &.{ mixed[1], mixed[0], e, site.scale, site.base, site.norm }, .{ .grid = .{ l.filled(r, 1, l.gpuCores()) * 256, 1, 1 }, .group = 256 }, &ints, 2, .{ rows, gates });
-            return .{ .x = out[0], .gates = out[1], .h = mixed[0] };
+            return .{ .x = out[0], .gates = out[1], .h = mixed[0], .own = true };
         },
     }
 }

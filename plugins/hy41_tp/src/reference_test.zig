@@ -687,6 +687,53 @@ test "hy41_tp gpu forward: a load without room for the experts' blocks says the 
     }
 }
 
+test "hy41_tp gpu forward: a prompt whose streams are written over the old ones has every word of one with new streams, also behind captured layers" {
+    try @import("fast/testkit.zig").needNax();
+    defer hc.in_place = false;
+    var b: Bench = undefined;
+    try b.openOn(mlx.gpuStream(), .{ .bits = 4, .released = true, .wide = true }, null, null);
+    defer b.close();
+    const layers = config.of(&b.t.parsed).num_hidden_layers;
+    const all = [_]u32{ 0, 1, 2 };
+    var most: usize = 0;
+    for ([_][]const u32{ &.{}, &all }) |which| {
+        var g = b.g.scope();
+        defer g.deinit();
+        var tokens: [905]i32 = undefined;
+        for (&tokens, 0..) |*o, i| o.* = @intCast((i * i + 7 * i) % 251);
+        const ids = try g.fromSlice(i32, &tokens, &.{ 1, tokens.len });
+        var caches: [2]driver.Cache = undefined;
+        for (&caches) |*c| c.* = try newCache();
+        defer for (&caches) |*c| c.deinit();
+        var said: [2][1 + all.len + 2 * fixture.layers]A = undefined;
+        const n = 1 + which.len + 2 * layers;
+        for (&caches, &said, 0..) |*cache, *got, k| {
+            hc.in_place = k == 1;
+            const before = hc.placed;
+            var streams: [all.len]A = @splat(.{});
+            got[0] = try g.adopt(try b.t.forward(cache, ids, .{ .hidden = false, .capture_layers = which, .captured = streams[0..which.len] }));
+            for (streams[0..which.len], got[1..][0..which.len]) |x, *o| o.* = try g.adopt(x);
+            for (cache.kv.entries[0..layers], 0..) |*e, i| got[1 + which.len + 2 * i ..][0..2].* = .{ try g.sliceAxis(e.keys, 2, 0, @min(ops.shape(e.keys)[2], tokens.len)), try g.sliceAxis(e.values, 2, 0, @min(ops.shape(e.values)[2], tokens.len)) };
+            try ops.asyncMany(got[0..n]);
+            const placed = hc.placed - before;
+            errdefer std.debug.print("{d} layers captured, {d} launches wrote in place\n", .{ which.len, placed });
+            if (k == 0) try testing.expectEqual(@as(usize, 0), placed) else if (which.len == 0) {
+                // Not the first launch, nor one behind a table, nor the last row's alone.
+                try testing.expect(placed >= layers and placed < 2 * layers);
+                most = placed;
+            } else try testing.expect(placed > 0 and placed < most);
+        }
+        for (said[0][0..n], said[1][0..n], 0..) |x, y, i| {
+            const same = try g.call(mlx.mlx_array_equal, .{ x, y, false });
+            try ops.eval(same);
+            var yes: bool = undefined;
+            try mlx.check(mlx.mlx_array_item_bool(&yes, same));
+            errdefer std.debug.print("array {d} of {d}, {d} layers captured\n", .{ i, n, which.len });
+            try testing.expect(yes);
+        }
+    }
+}
+
 /// The most memory that a pass over `ids` takes beside what is there before it.
 fn taken(b: *Bench, cache: *driver.Cache, ids: A) !u64 {
     var before: usize = undefined;
