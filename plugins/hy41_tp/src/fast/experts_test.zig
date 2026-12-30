@@ -695,7 +695,7 @@ test "hy41_tp gpu experts: passes of up to 16 slots are fewer and give the words
     try tk.needNax();
     defer experts.twice_from = null;
     defer experts.words.on = false;
-    const counts = [bank]u32{ 1, 7, 8, 9, 15, 16, 17, 24, 3, 10, 11, 11 } ++ @as([12]u32, @splat(33));
+    const counts: [bank]u32 = [_]u32{ 1, 7, 8, 9, 15, 16, 17, 24, 3, 10, 11, 11 } ++ @as([12]u32, @splat(33));
     for ([_]u4{ 4, 5, 6, 8 }) |bits| {
         var b = try Block.init(bits);
         defer b.host.deinit();
