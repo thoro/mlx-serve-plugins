@@ -101,10 +101,10 @@ test "dsv41_tp one buffer: each of its plans gives MLX's own words on this chip,
     one_buffer.set(true);
     try one_buffer.takeTurns();
     const s = mlx.gpuStream();
-    for (0..3) |turn| for ([_]c_int{ 256, 512, 1024, 1279, 1280, 2048, 2049, 2600, 3072, 6143 }) |tokens| for ([_]bool{ false, true }) |paired| {
+    for (0..3) |turn| for ([_]c_int{ 256, 512, 1024, 1280, 1536, 2048, 2049, 2600, 3072, 6143 }) |tokens| for ([_]bool{ false, true }) |paired| {
         if (tokens == 256 and !paired) try one_buffer.nextPrompt();
-        // The shared rows are the third turn's, below the other plans' rows; the second differs from the first only at 128 rows a tile.
-        if ((tokens < 1280) != (turn == 2) or (turn == 1 and tokens < 3072)) continue;
+        // The shared rows are the third turn's, to 1,536 rows; the second differs from the first only at 128 rows a tile.
+        if (if (turn == 2) tokens > 1536 else tokens < 1280 or (turn == 1 and tokens < 3072)) continue;
         const k: c_int = if (paired) 5120 else 1152;
         const p = promptPlan(6 * tokens, 384, k, if (paired) 1152 else 5120, paired, true);
         try std.testing.expectEqual(@as(@TypeOf(p.sched), if (turn == 2) .team else .seg), p.sched);
