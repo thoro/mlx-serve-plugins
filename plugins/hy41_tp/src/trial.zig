@@ -68,7 +68,7 @@ pub fn load() void {
 }
 
 fn apply() void {
-    forms.set(st.base & ~lever_bits | (@as(forms.Mask, st.now) << forms.first_lever) & lever_bits);
+    forms.set((st.base & ~lever_bits) | ((@as(forms.Mask, st.now) << forms.first_lever) & lever_bits));
 }
 
 /// A fresh prompt comes. Whether it was a control prompt.
