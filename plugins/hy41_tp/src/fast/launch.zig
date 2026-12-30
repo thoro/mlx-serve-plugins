@@ -380,5 +380,6 @@ test "hy41_tp: no kernel of the kit for 8 bits lies between the rows that a load
 
 test {
     _ = dense;
+    _ = @import("plain.zig");
     _ = @import("plain_test.zig");
 }
