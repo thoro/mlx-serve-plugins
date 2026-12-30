@@ -30,6 +30,7 @@ const dspark = @import("dspark.zig");
 const dkern = @import("decode/decode.zig");
 const narrow = @import("narrow.zig");
 const group_index = @import("group_index.zig");
+const trial = @import("trial.zig");
 const early_work = @import("start.zig");
 const late_rows = @import("late_rows.zig");
 const wob = @import("decode/wo_b.zig");
@@ -120,9 +121,8 @@ pub const Kernels = struct {
     pub fn init(gpa: std.mem.Allocator, m: *const Model) !Kernels {
         var k: Kernels = .{ .wo_a = try dkern.wo_a.buildRows() };
         errdefer k.deinit();
-        const rope = comptime dsv41.patched(dsv41.ROPE_TAIL_SOURCE, "float(row + off)", "float(off[row])");
         const kv = comptime dsv41.patched(dsv41.KV_ROW_SOURCE, "float(l + off)", "float(off[l])");
-        k.rope = try dsv41.buildKernel("dsv41tp_rope_rows", &.{ "x", "periods", "off", "scal" }, &.{"out"}, rope, dsv41.FP8_HEADER);
+        k.rope = try buildRope();
         k.kv_row = try dsv41.buildKernel("dsv41tp_kv_rows", &.{ "x", "w", "periods", "off", "eps" }, &.{"out"}, kv, dsv41.FP8_HEADER);
         k.merge = try dsv41.buildKernel("dsv41tp_attn_merge_rows", &dsv41.ATTN_MERGE_INS, &.{"out"}, merge_rows, dsv41.UNROPE_HEADER);
         k.split_merge = try buildSplitMerge();
@@ -757,13 +757,17 @@ pub fn engramRows(sc: *Scope, m: *const Model, e: *const dsv41.EngramLayer, x: A
 }
 
 /// The attention input and query projection of a batch, two compiled regions. The query latent also feeds the indexer.
-const Queries = struct { h: A, q: A, kv: A, qr: A };
+const Queries = struct { h: A, q: A, kv: A, qr: A, roped: bool = false };
 
 fn qRows(sc: *Scope, m: *const Model, b: *const Step, li: usize, x: A, sa: *Split) !?Queries {
     if (b.slots == 1) return null;
     var a: [4]A = undefined;
     try dsv41.runRegion(sc, m, li, .attn_in, &.{ x, b.sp.pres[0] }, &a);
     sa.* = .{ .pre = a[0], .post = a[1], .comb = a[2] };
+    // Layer 0 starts before its positions are made.
+    if (li > 0 and b.at.len >= dkern.wide_proj.least_query and trial.take(.rope_in)) {
+        if (try dsv41.roundRowsRoped(sc, m, li, a[3], try positions(sc, b.at, null))) |p| return .{ .h = a[3], .q = p.q, .kv = p.kv, .qr = p.qr, .roped = true };
+    }
     var q: [3]A = undefined;
     try dsv41.runRegion(sc, m, li, .q_rows, &.{a[3]}, &q);
     // Submit the first local projections while the CPU prepares the slots' positions.
@@ -786,7 +790,7 @@ pub fn projectBlock(sc: *Scope, m: *Model, li: usize, at: []const usize, q: Quer
     const ly = &m.layers[li];
     const pos = try positions(sc, at, null);
     const fwd = dsv41.ropeFor(m, li).fwd;
-    const heads = try dsv41.ropeQatOn(sc, m, m.batch.rope.?, q.q, fwd, pos, 1, null, null);
+    const heads = if (q.roped) q.q else try dsv41.ropeQatOn(sc, m, m.batch.rope.?, q.q, fwd, pos, 1, null, null);
     const kv = try dsv41.kvRowOn(sc, m, m.batch.kv_row.?, ly, fwd, q.kv, pos);
     var comp: ?A = null;
     if (ly.comp) |*cw| {
@@ -1056,6 +1060,12 @@ fn attnOutRows(sc: *Scope, m: *const Model, li: usize, runs: []const A, slots: u
     var ao: [1]A = undefined;
     try dsv41.runRegion(sc, m, li, .attn_out, &.{heads}, &ao);
     return ao[0];
+}
+
+/// The rope launch with a position a row.
+fn buildRope() !mlx.mlx_fast_metal_kernel {
+    const rope = comptime dsv41.patched(dsv41.ROPE_TAIL_SOURCE, "float(row + off)", "float(off[row])");
+    return dsv41.buildKernel("dsv41tp_rope_rows", &.{ "x", "periods", "off", "scal" }, &.{"out"}, rope, dsv41.FP8_HEADER);
 }
 
 /// `at`, or `at` behind the int32 scalar `base`.
@@ -2448,6 +2458,51 @@ fn checkFewSplits(picks: usize) !void {
             std.debug.print("{d} picks, a step of {d} rows: off by {d} of {d}\n", .{ picks, total, off, top });
             return err;
         };
+    }
+}
+
+test "dsv41_tp batch: query heads roped in their product keep the words of the product and the rope launch" {
+    const t = std.testing;
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !kit.mlx_device.naxAvailable()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    const k = try dkern.wide_proj.Kernel.build();
+    defer k.deinit();
+    const rope = try buildRope();
+    defer _ = mlx.mlx_fast_metal_kernel_free(rope);
+    var held = Scope.init(t.allocator, s);
+    defer held.deinit();
+    const Draw = struct {
+        fn normal(sc: *Scope, seed: u64, shape: []const c_int) !A {
+            var key = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(key);
+            try mlx.check(mlx.mlx_random_key(&key, seed));
+            var x = mlx.mlx_array_new();
+            const y = try sc.res(mlx.mlx_random_normal(&x, shape.ptr, shape.len, .bfloat16, 0, 0.1, key, sc.s), &x);
+            try dsv41.evalAll(&.{y});
+            return y;
+        }
+    };
+    var m: Model = undefined;
+    m.cfg.dsv4_rope_head_dim = 64;
+    const l: dsv41.Lin = .{ .w = none, .kept = try Draw.normal(&held, 1, &.{ 1024, 1280 }) };
+    const periods = try held.astype(try held.arange(1, 33), .float32);
+    const most = @min(max_rows, dkern.wide_proj.most);
+    const all = try Draw.normal(&held, 2, &.{ ci(most), 1280 });
+    var at: [most]usize = undefined;
+    for (&at, 0..) |*p, i| p.* = 1000 + 1327 * i % 170_000;
+    for (dkern.wide_proj.least_query..most + 1) |rows| {
+        var sc = Scope.init(t.allocator, s);
+        defer sc.deinit();
+        const x = try sc.slice(all, 0, 0, rows);
+        const pos = try positions(&sc, at[0..rows], null);
+        const heads = [_]c_int{ ci(rows), 2, 512 };
+        const y = try k.kept(&sc, &l, x) orelse return error.KeptDeclined;
+        const want = try dsv41.ropeQatOn(&sc, &m, rope, try sc.reshape(y, &heads), periods, pos, 1, null, null);
+        for ([_]A{ pos, try sc.add(pos, try sc.i(1)) }, [_]bool{ true, false }) |p, same| {
+            const got = try k.roped(&sc, &l, x, .{ .pos = p, .periods = periods, .head = 512, .last = 64 }) orelse return error.RopedDeclined;
+            try t.expectEqual(same, try sameBytes(want, try sc.reshape(got, &heads), &sc));
+        }
     }
 }
 

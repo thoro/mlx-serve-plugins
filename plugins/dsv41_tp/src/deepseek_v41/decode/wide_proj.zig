@@ -48,6 +48,28 @@ const DENSE_SOURCE = swapped(SOURCE, &.{
     .{ "acc[i] += c[i] * s[(i / 8) % 2 * 4 + i % 4];", "acc[i] += c[i];" },
 });
 
+/// `DENSE_SOURCE` that also ropes the last RD numbers of every HD, as rope_tail.metal does behind it: a pair lies in one lane, in i and i + 1.
+/// The fuses are written out as the compiler sets them there, so the words are the same.
+const ROPED_SOURCE = swapped(DENSE_SOURCE, &.{.{
+    "#pragma unroll\nfor (uint i = 0; i < 32; ++i) {\n  const uint r = fm",
+    \\if (n0 % HD >= HD - RD) {
+    \\#pragma unroll
+    \\  for (uint i = 0; i < 32; i += 2) {
+    \\    const uint r = fm + 8 * (i / 16 * 2 + (i % 8) / 4);
+    \\    if (r < live) {
+    \\      const float x1 = float(T(acc[i])), x2 = float(T(acc[i + 1]));
+    \\      const float theta = float(off[r0 + r]) * (1.0f / periods[(n0 % HD - (HD - RD) + (i / 8) % 2 * 16 + fn + i % 4) / 2]);
+    \\      const float cs = metal::fast::cos(theta), sn = metal::fast::sin(theta);
+    \\      acc[i] = fma(x1, cs, -(x2 * sn));
+    \\      acc[i + 1] = fma(x1, sn, x2 * cs);
+    \\    }
+    \\  }
+    \\}
+    \\#pragma unroll
+    \\for (uint i = 0; i < 32; ++i) {
+    \\  const uint r = fm
+}});
+
 fn ci(v: usize) c_int {
     return @intCast(v);
 }
@@ -60,15 +82,18 @@ fn splitOf(k: usize, rows: usize) usize {
 pub const Kernel = struct {
     codes: mlx.mlx_fast_metal_kernel,
     dense: mlx.mlx_fast_metal_kernel,
+    dense_roped: mlx.mlx_fast_metal_kernel,
 
     pub fn build() !Kernel {
         const codes = try dsv41.buildKernel("dsv41tp_dec_wide_proj", &.{ "x", "w", "scales" }, &.{"y"}, SOURCE, HEADER);
         errdefer _ = mlx.mlx_fast_metal_kernel_free(codes);
-        return .{ .codes = codes, .dense = try dsv41.buildKernel("dsv41tp_dec_wide_dense", &.{ "x", "w" }, &.{"y"}, DENSE_SOURCE, DENSE_HEADER) };
+        const dense = try dsv41.buildKernel("dsv41tp_dec_wide_dense", &.{ "x", "w" }, &.{"y"}, DENSE_SOURCE, DENSE_HEADER);
+        errdefer _ = mlx.mlx_fast_metal_kernel_free(dense);
+        return .{ .codes = codes, .dense = dense, .dense_roped = try dsv41.buildKernel("dsv41tp_dec_wide_roped", &.{ "x", "w", "periods", "off" }, &.{"y"}, ROPED_SOURCE, DENSE_HEADER) };
     }
 
     pub fn deinit(self: Kernel) void {
-        for ([_]mlx.mlx_fast_metal_kernel{ self.codes, self.dense }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        for ([_]mlx.mlx_fast_metal_kernel{ self.codes, self.dense, self.dense_roped }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
     }
 
     /// The router's f32 logits of the bf16 rows `x` over the bf16 weight `w`, or null where the launch does not serve them.
@@ -86,13 +111,32 @@ pub const Kernel = struct {
 
     /// `x` `[rows, k]` by `w` `[n, k]`, both bf16, K in `split` parts.
     fn product(self: Kernel, sc: *dsv41.Scope, w: A, x: A, from: usize, split: usize, out: mlx.mlx_dtype) !?A {
+        const p = shapeOf(w, x, from, split) orelse return null;
+        const h = try sc.reshape(x, &.{ 1, ci(p.rows), ci(p.k) });
+        return try launch(self.dense, sc, &.{ h, w }, 2, out, p);
+    }
+
+    /// What `product` serves.
+    fn shapeOf(w: A, x: A, from: usize, split: usize) ?Shape {
         const s = mlx.getShape(x);
         const t = mlx.getShape(w);
         if (mlx.mlx_array_dtype(x) != .bfloat16 or mlx.mlx_array_dtype(w) != .bfloat16 or s.len != 2 or t.len != 2 or s[1] != t[1]) return null;
         const p: Shape = .{ .groups = 1, .rows = @intCast(s[0]), .k = @intCast(s[1]), .n = @intCast(t[0]), .split = split };
-        if (p.rows < from or p.rows > most or p.k % (128 * split) != 0 or p.n % 32 != 0) return null;
+        return if (p.rows < from or p.rows > most or p.k % (128 * split) != 0 or p.n % 32 != 0) null else p;
+    }
+
+    /// Positions `[rows]`, periods of `last / 2` pairs: the last `last` numbers of every `head` are roped.
+    pub const Rope = struct { pos: A, periods: A, head: usize, last: usize };
+
+    /// `kept` and the rope behind it in one launch, the same words; null where `kept` declines or the weight falls into parts.
+    pub fn roped(self: Kernel, sc: *dsv41.Scope, l: *const dsv41.Lin, x: A, r: Rope) !?A {
+        if (l.kept.ctx == null) return null;
+        var p = shapeOf(l.kept, x, least_query, 1) orelse return null;
+        if (splitOf(p.k, p.rows) != 1 or r.last == 0 or r.last > r.head or r.last % 32 != 0 or r.head % 32 != 0 or p.n % r.head != 0) return null;
+        p.head = r.head;
+        p.last = r.last;
         const h = try sc.reshape(x, &.{ 1, ci(p.rows), ci(p.k) });
-        return try launch(self.dense, sc, &.{ h, w }, 2, out, p);
+        return try launch(self.dense_roped, sc, &.{ h, l.kept, r.periods, r.pos }, 2, .bfloat16, p);
     }
 
     /// `l` over `x` `[rows, k]` or `[groups, rows, k]` in bf16, or null where the launch does not serve them.
@@ -111,7 +155,7 @@ pub const Kernel = struct {
         return try launch(self.codes, sc, &.{ h, l.w, l.s }, s.len, .bfloat16, .{ .groups = groups, .rows = rows, .k = k, .n = n, .split = splitOf(k, rows) });
     }
 
-    const Shape = struct { groups: usize, rows: usize, k: usize, n: usize, split: usize };
+    const Shape = struct { groups: usize, rows: usize, k: usize, n: usize, split: usize, head: usize = 0, last: usize = 0 };
 
     /// `axes`: 3 with the groups in front, else 2.
     fn launch(kern: mlx.mlx_fast_metal_kernel, sc: *dsv41.Scope, ins: []const A, axes: usize, out: mlx.mlx_dtype, p: Shape) !A {
@@ -123,6 +167,7 @@ pub const Kernel = struct {
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(p.groups * (p.n / 32) * ((p.rows + 31) / 32) * threads), 1, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, ci(threads), 1, 1));
         for ([_]struct { [*:0]const u8, usize }{ .{ "K", p.k }, .{ "N", p.n }, .{ "SPLIT", p.split } }) |t| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, t[0], ci(t[1])));
+        if (p.head > 0) for ([_]struct { [*:0]const u8, usize }{ .{ "HD", p.head }, .{ "RD", p.last } }) |t| try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, t[0], ci(t[1])));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_dtype(cfg, "T", out));
         const iv = mlx.mlx_vector_array_new_data(ins.ptr, ins.len);
         defer _ = mlx.mlx_vector_array_free(iv);
@@ -172,7 +217,7 @@ const Case = struct { groups: usize = 1, n: usize, k: usize };
 test "wide proj: declines what it does not serve" {
     var sc = dsv41.Scope.init(testing.allocator, mlx.mlx_default_cpu_stream_new());
     defer sc.deinit();
-    const none: Kernel = .{ .codes = undefined, .dense = undefined };
+    const none: Kernel = .{ .codes = undefined, .dense = undefined, .dense_roped = undefined };
     const w = try sc.ones(&.{ 32, 32 }, .uint32);
     const l: dsv41.Lin = .{ .w = w, .s = w, .qp = .{ .bits = 8, .group_size = 32, .mode = .mxfp8 } };
     for ([_][]const c_int{ &.{ 32, 128 }, &.{ most + 1, 128 }, &.{ 64, 64 }, &.{ 2, 64, 128 } }) |shape| try testing.expectEqual(null, try none.apply(&sc, &l, try sc.ones(shape, .bfloat16)));
@@ -185,6 +230,13 @@ test "wide proj: declines what it does not serve" {
     var copied = l;
     copied.kept = try sc.ones(&.{ 32, 128 }, .bfloat16);
     try testing.expectEqual(null, try none.kept(&sc, &copied, try sc.ones(&.{ least_query - 1, 128 }, .bfloat16)));
+    // Without a copy, too few rows, a head that is no whole tile, or a weight in parts.
+    const turn: Kernel.Rope = .{ .pos = w, .periods = w, .head = 32, .last = 32 };
+    try testing.expectEqual(null, try none.roped(&sc, &l, try sc.ones(&.{ 64, 128 }, .bfloat16), turn));
+    try testing.expectEqual(null, try none.roped(&sc, &copied, try sc.ones(&.{ least_query - 1, 128 }, .bfloat16), turn));
+    for ([_][2]usize{ .{ 48, 32 }, .{ 32, 16 }, .{ 32, 0 }, .{ 32, 64 }, .{ 64, 32 } }) |c| try testing.expectEqual(null, try none.roped(&sc, &copied, try sc.ones(&.{ 64, 128 }, .bfloat16), .{ .pos = w, .periods = w, .head = c[0], .last = c[1] }));
+    copied.kept = try sc.ones(&.{ 32, 4096 }, .bfloat16);
+    try testing.expectEqual(null, try none.roped(&sc, &copied, try sc.ones(&.{ 64, 4096 }, .bfloat16), turn));
     const gate = try sc.ones(&.{ 384, 512 }, .bfloat16);
     for ([_][]const c_int{ &.{ least_router - 1, 512 }, &.{ most + 1, 512 }, &.{ 256, 1024 } }) |shape| try testing.expectEqual(null, try none.router(&sc, gate, try sc.ones(shape, .bfloat16)));
     try testing.expectEqual(null, try none.router(&sc, gate, try sc.ones(&.{ 256, 512 }, .float32)));

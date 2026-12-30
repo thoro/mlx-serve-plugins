@@ -4165,6 +4165,15 @@ fn roundRows(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !Proj {
     return .{ .q = q, .kv = latent.kv, .qr = latent.qr };
 }
 
+/// `roundRows` with the heads roped at `pos` inside their product; null where those launches do not serve the round.
+pub fn roundRowsRoped(sc: *Scope, m: *const Dsv41Model, li: usize, x: A, pos: A) !?Proj {
+    const ly = &m.layers[li];
+    const k = m.batch.wide_proj orelse return null;
+    const latent = try latentOf(sc, m, ly, try k.kept(sc, if (ly.q_kv) |*l| l else return null, x) orelse return null);
+    const y = try k.roped(sc, &ly.wq_b, latent.qr, .{ .pos = pos, .periods = ropeFor(m, li).fwd, .head = m.cfg.head_dim, .last = @intCast(m.cfg.dsv4_rope_head_dim) }) orelse return null;
+    return .{ .q = try sc.reshape(y, &.{ ci(dim(y, 0)), -1, ci(m.cfg.head_dim) }), .kv = latent.kv, .qr = latent.qr };
+}
+
 fn queryHeads(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, qr: A) !A {
     const l = &ly.wq_b;
     const y = if (try l.denseFor(sc, qr)) |w| try queryGemm(sc, qr, w) else try l.quantized(sc, qr);
