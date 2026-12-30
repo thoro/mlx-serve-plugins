@@ -26,7 +26,7 @@ pub const most_masks = 512;
 /// `route_scan`: the way to a prompt's experts, the kit's wide scan and the two products of the rows beside the router.
 /// `short_halves`: prompt passes of 896 rows and more run in halves, not only those of 960. Only with `read_once`.
 pub const Lever = enum(u4) { host_places = 0, read_once = 1, prompt_blocks = 2, index_share = 3, short_halves = 4, read_wide = 5, few_rows = 6, route_scan = 7, expert_codes = 8, absorb_four = 9, expert_words = 10, engram_rows = 11 };
-const every: u32 = 0b111111111 | 1 << 9 | 1 << 10 | 1 << 11 | 1 << 15;
+const every: u32 = 0b1111111 | 1 << 7 | 1 << 8 | 1 << 9 | 1 << 10 | 1 << 11 | 1 << 15;
 const halved_from = 896;
 
 const State = struct {
@@ -293,9 +293,6 @@ test "hy41_tp trial: bit 11 alone switches the Engram launch of several rows" {
 
 test "hy41_tp trial: bits 7 and 8 each switch their own part of a prompt's experts" {
     const t = std.testing;
-test "hy41_tp trial: bit 9 accepts the absorb schedule on both ranks and rejects an unknown bit" {
-    const previous = attn.absorb_four;
-    defer attn.absorb_four = previous;
     const was = forms.own();
     const blocks = experts.prompt_blocks;
     const few = single.few_rows;
@@ -320,7 +317,26 @@ test "hy41_tp trial: bit 9 accepts the absorb schedule on both ranks and rejects
         try t.expectEqual(i % 3 == 1, experts.products_first);
         try t.expectEqual(i % 3 == 2, single.codes);
         try t.expect(experts.prompt_blocks and single.few_rows == false);
+    }
+}
+
+test "hy41_tp trial: bit 9 accepts the absorb schedule on both ranks and rejects an unknown bit" {
+    const t = std.testing;
+    const previous = attn.absorb_four;
+    defer attn.absorb_four = previous;
+    const was = forms.own();
+    const blocks = experts.prompt_blocks;
+    const few = single.few_rows;
+    const from = halves.once_from;
+    defer {
+        forms.set(was);
+        experts.prompt_blocks = blocks;
+        single.few_rows = few;
+        halves.once_from = from;
+        st = .{};
+    }
     const ids = [_]u32{ 1, magic[0], magic[1], 1, 0, 2, 46, 46 | (1 << 9), 1 };
+    const many: [2]kit.abi.plugin.Forward = @splat(std.mem.zeroes(kit.abi.plugin.Forward));
     for (0..2) |_| {
         st = .{ .listens = true };
         try t.expect(pass(&ids, 0, ids.len));
