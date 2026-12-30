@@ -45,7 +45,12 @@ pub const Matrix = struct {
 
     /// `x @ W[i]^T` for each of the matrices `i` `[rows, picks]`; `x` is `[rows, picks or 1, 1, in]`.
     pub fn picked(m: Matrix, g: *Graph, x: A, i: A) !A {
-        if (m.bits == 0) return g.call(mlx.mlx_gather_mm, .{ x, try m.turned(g), A{}, i, false });
+        if (m.bits == 0) {
+            const w = try m.turned(g);
+            if (mlx.streamIsGpu(g.s)) return g.call(mlx.mlx_gather_mm, .{ x, w, A{}, i, false });
+            // MLX's CPU has this product in F32 only.
+            return g.astype(try g.call(mlx.mlx_gather_mm, .{ try g.astype(x, .float32), try g.astype(w, .float32), A{}, i, false }), kit.mlx_ops.dtype(x));
+        }
         return g.call(mlx.mlx_gather_qmm, .{ x, m.w, m.s, m.b, A{}, i, true, some(config.group), some(m.bits), "affine", A{}, false });
     }
 
@@ -92,6 +97,8 @@ pub const Reader = struct {
     /// Whether the experts are held a second time in blocks (`bill.zig` says when).
     blocks: bool = false,
     blocks_only: bool = false,
+    /// Whether the experts are BF16 numbers in 12 bits.
+    lossless: bool = false,
 
     /// This rank's part of the pack's tensor `name`, held by `g` and still unread. The map lets go of it.
     fn take(r: *const Reader, g: *Graph, name: []const u8) !A {
@@ -158,6 +165,23 @@ pub const Reader = struct {
         const rows = try (try local.matrices(stem, stem, .{layer})).as(&tmp, lead);
         const b = try r.blocked(rows);
         return .{ .w = b.w, .s = b.scales, .b = b.biases, .bits = 4 };
+    }
+
+    /// An expert bank `[experts, rows, inputs]` of a pack without loss, in blocks in buffers of its own.
+    pub fn lossless12(r: *const Reader, comptime stem: []const u8, layer: usize, size: [3]c_int) !fast.packed12.Bank {
+        var g = r.g.scope();
+        defer g.deinit();
+        var local = r.*;
+        local.g = &g;
+        var stored: fast.packed12.Stored = undefined;
+        inline for (comptime std.meta.fieldNames(fast.packed12.Stored)) |name| @field(stored, name) = try local.get(stem ++ "." ++ name, .{layer});
+        if (!std.mem.eql(c_int, shape(stored.sign_mant), &size)) {
+            kit.log.err("hy41_tp: " ++ stem ++ " is {any} in the pack, not {any}\n", .{ layer, shape(stored.sign_mant), size });
+            return error.WeightLayout;
+        }
+        var b = try fast.packed12.inBlocks(&g, &stored);
+        for ([_]*A{ &b.sign_mant, &b.exps, &b.offsets, &b.cols, &b.escapes }) |x| x.* = try r.own(x.*);
+        return b;
     }
 
     /// `m` in blocks, in buffers of its own.

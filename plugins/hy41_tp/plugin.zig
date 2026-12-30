@@ -245,11 +245,13 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
     if (m.base.tp.active()) {
         var g = m.weights.scope();
         defer g.deinit();
-        const one: i32 = @intFromBool(fast.experts.oneExperts());
+        const one = @as(i32, @intFromBool(fast.experts.oneExperts())) | @as(i32, @backingInt(config.kind(ctx.parsed))) << 1;
         const all = try weights.exchanged(&g, m.base.tp, try g.fromSlice(i32, &.{one}, &.{1}));
         try kit.mlx_ops.eval(all);
         const flags = mlx.mlx_array_data_int32(all) orelse return error.NoData;
-        if (mlx.mlx_array_size(all) != 2 or flags[0] != one or flags[1] != one) return error.HY41TP_ONE_EXPERTS_Mismatch;
+        if (mlx.mlx_array_size(all) != 2) return error.HY41TP_ONE_EXPERTS_Mismatch;
+        for (flags[0..2]) |f| if (f >> 1 != one >> 1) return error.HY41_PACK_KIND_Mismatch;
+        if (flags[0] != one or flags[1] != one) return error.HY41TP_ONE_EXPERTS_Mismatch;
     }
     fast.experts.loadPromptBlocks();
     forms.load();
@@ -258,7 +260,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
     const a = m.arena.allocator();
     const held = try bill.held(std.Io.Threaded.global_single_threaded.io(), gpa, ctx.model_dir.slice(), ctx.parsed, if (m.base.tp.active()) m.base.tp.rank else null);
     var copies: bill.Copies = .here(ctx.parsed, &held);
-    const r: weights.Reader = .{ .g = &m.weights, .src = &pack, .cfg = c, .tp = m.base.tp, .blocks = copies.blocks == .on, .blocks_only = copies.blocks == .only };
+    const r: weights.Reader = .{ .g = &m.weights, .src = &pack, .cfg = c, .tp = m.base.tp, .blocks = copies.blocks == .on, .blocks_only = copies.blocks == .only, .lossless = held.lossless };
     m.base.weights = try trunk.load(a, &r, config.silent(ctx.parsed));
     m.base.weights.read_once = read_once.wanted(if (std.c.getenv("HY41TP_READ_ONCE")) |v| std.mem.span(v) else null);
     m.base.weights.index_share = read_once.wanted(if (std.c.getenv("HY41TP_INDEX_SHARE")) |v| std.mem.span(v) else null);
@@ -275,7 +277,8 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
         ms = nowMs(io) - ms;
         if (x.t.upper == null) copies.head = .no_bound;
     };
-    bill.copied.store(copies.bytes(&held), .monotonic);
+    const ceiling = kit.system.deviceWorkingSet();
+    bill.copied.store(copies.given(c, &held, ceiling), .monotonic);
     launch.warms = !bill.leftOut("warm");
     // The wholes that halves were cut from stay in MLX's pool otherwise, at sizes no forward asks for.
     try mlx.check(mlx.mlx_clear_cache());
@@ -298,7 +301,11 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
     if (m.base.tp.active()) {
         kit.log.info("hy41_tp: one row's launches that ring and wait for the link themselves: {s}\n", .{if (waits.counts() != null) "on" else "off, this server's MLX has none"});
     }
-    if (fast.experts.oneExperts()) {
+    kit.log.info("hy41_tp: pack {t}\n", .{config.kind(ctx.parsed)});
+    if (held.lossless) {
+        kit.log.info("hy41_tp: experts once, at 12 bits without loss, {d} MB; the other matrices as the release has them\n", .{held.experts >> 20});
+        kit.log.info("hy41_tp: the bill: {d} MB of weights and {d} MB for two chats of 1M tokens, a pass and kept prompts, of {d} MB that the GPU may hold\n", .{ held.all >> 20, bill.beside(c) >> 20, ceiling >> 20 });
+    } else if (fast.experts.oneExperts()) {
         kit.log.info("hy41_tp: experts once, as {s} ({t}), {d} MB\n", .{ if (r.blocks_only) "blocks" else "rows", copies.blocks, held.experts >> 20 });
     } else kit.log.info("hy41_tp: HY41TP_ONE_EXPERTS=0, experts a second time in blocks: {t}, {d} MB\n", .{ copies.blocks, if (copies.blocks == .on) held.experts >> 20 else 0 });
     if (copies.head == .on) {

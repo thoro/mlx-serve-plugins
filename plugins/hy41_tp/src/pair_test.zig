@@ -940,6 +940,75 @@ test "hy41_tp: packs cut for the two ranks give what the whole pack does, and a 
     }
 }
 
+test "hy41_tp lossless: two ranks of a pack cut for them say what the BF16 numbers say, and each is billed what it holds" {
+    const machine = kit.system.memoryOverrides();
+    const was = machine.*;
+    defer machine.* = was;
+    machine.device_working_set = 1 << 40;
+    var said: [2]u64 = undefined;
+    for (&said, [_]bool{ false, true }) |*words, lossless| {
+        const format: fixture.Format = .{ .released = true, .rounded = true, .drafts = true, .lossless = lossless };
+        var p: Pair = .{ .job = &sayWords };
+        try p.open(format, .{ 0, 1 });
+        defer p.close();
+        try p.both();
+        words.* = p.ranks[0].seen.final();
+        try testing.expectEqual(words.*, p.ranks[1].seen.final());
+        for (&p.ranks, 0..) |*b, rank| {
+            var path: [std.fs.max_path_bytes]u8 = undefined;
+            const dir = path[0..try b.tmp.dir.realPath(testing.io, &path)];
+            const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
+            const c = config.of(&b.t.parsed);
+            const made = c.engram_layer_ids.len * (8 * (2 * c.hashHeads() + 3) + 4) + 3 * 4 * c.qk_rope_head_dim / 2;
+            try testing.expectEqual(try heldBytes(&m.weights), made + try bill.rankBytes(testing.io, testing.allocator, dir, &b.t.parsed, @intCast(rank)));
+            const h = try bill.held(testing.io, testing.allocator, dir, &b.t.parsed, @intCast(rank));
+            try testing.expectEqual(lossless, h.lossless);
+            // The rank opened last says what a pass gets back.
+            if (rank == 1) try testing.expectEqual(if (lossless) h.experts / 8 * 5 else 0, bill.copied.load(.monotonic));
+        }
+    }
+    try testing.expectEqual(said[0], said[1]);
+}
+
+/// A prompt and a few rows behind it, every logit into `seen`.
+fn sayWords(b: *Bench) !void {
+    var caches = [_]driver.Cache{try reference.newCache()};
+    defer caches[0].deinit();
+    for ([_]u32{ 60, 1, 2, 1, 5 }) |n| {
+        var g = b.g.scope();
+        defer g.deinit();
+        const y = try b.together(&g, &caches, &.{0}, n, &.{});
+        try ops.eval(y);
+        b.seen.update(std.mem.sliceAsBytes(mlx.mlx_array_data_float32(y).?[0..mlx.mlx_array_size(y)]));
+    }
+}
+
+test "hy41_tp lossless: a pair refuses a pack that is whole, a rank the other's, and two kinds of packs, each by name" {
+    const format: fixture.Format = .{ .released = true, .rounded = true, .lossless = true };
+    var p: Pair = .{};
+    try testing.expectError(error.WeightLayout, p.open(format, .{ 1, 0 }));
+    var b: Bench = undefined;
+    try testing.expectEqual(error.LoadFailed, named(&b, format, &.{ .world_size = 2, .all_sum = &Later(false).exchange, .all_gather = &Later(true).exchange }));
+    try testing.expectEqualStrings("LosslessPackNotCutForTwoRanks", reference.refused.slice());
+    // The other rank's word: experts once, of an affine pack.
+    const Other = struct {
+        fn gather(_: ?*anyopaque, x: abi.Array, out: *abi.Array) callconv(.c) abi.Verdict {
+            const mine: A = .{ .ctx = x.ctx };
+            ops.eval(mine) catch return .named(.failed, "eval");
+            out.ctx = mlx.mlx_array_new_data(&[_]i32{ mlx.mlx_array_data_int32(mine).?[0], 1 }, &.{2}, 1, .int32).ctx;
+            return .ok;
+        }
+    };
+    try testing.expectEqual(error.LoadFailed, named(&b, format, &.{ .world_size = 2, .all_sum = &Later(false).exchange, .all_gather = &Other.gather }));
+    try testing.expectEqualStrings("HY41_PACK_KIND_Mismatch", reference.refused.slice());
+}
+
+fn named(b: *Bench, format: fixture.Format, dist: *const abi.DistOps) anyerror {
+    b.open(format, dist, null) catch |err| return err;
+    b.close();
+    return error.Accepted;
+}
+
 test "hy41_tp: a rank is billed what its load holds, every number once, from the whole pack and from its own" {
     var p: Pair = .{};
     const machine = kit.system.memoryOverrides();

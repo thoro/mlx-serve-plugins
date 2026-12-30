@@ -84,6 +84,9 @@ pub const Host = struct {
 /// At the reference's rows, the streams after each layer `[layers, rows, streams, hidden]` and the logits `[rows, vocabulary]`.
 pub const Numbers = struct { streams: A, logits: A };
 
+/// Why the last load that gave `error.LoadFailed` failed.
+pub var refused: abi.Str = .{};
+
 /// A model over the tiny pack, whole or as one rank, and the reference's numbers.
 pub const Bench = struct {
     tmp: testing.TmpDir,
@@ -128,7 +131,7 @@ pub const Bench = struct {
         b.t.model = table.load(&.{ .model_dir = .of(dir), .dir = &mem.packDir(), .parsed = &b.t.parsed, .stream = .{ .ctx = b.g.s.ctx }, .dist = dist }, &why) orelse {
             if (std.mem.eql(u8, why.why.slice(), "WeightLayout")) return error.WeightLayout;
             if (std.mem.eql(u8, why.why.slice(), "HY41TP_ONE_EXPERTS_Mismatch")) return error.HY41TP_ONE_EXPERTS_Mismatch;
-            std.debug.print("the load failed: {s}\n", .{why.why.slice()});
+            refused = why.why;
             return error.LoadFailed;
         };
     }
@@ -504,6 +507,56 @@ test "hy41_tp: packed matrices give the numbers their codes stand for, with 4, 5
         defer cache.deinit();
         try b.expectNear(&cache, 0, &.{ 90, 1, 7 });
     }
+}
+
+test "hy41_tp lossless: experts in 12 bits say what the release's BF16 numbers say, word for word, for few rows and for many" {
+    var benches: [2]Bench = undefined;
+    var opened: usize = 0;
+    defer for (benches[0..opened]) |*b| b.close();
+    for (&benches, [_]bool{ false, true }) |*b, lossless| {
+        try b.open(.{ .released = true, .rounded = true, .lossless = lossless }, null, null);
+        opened += 1;
+        try testing.expectEqual(if (lossless) config.Kind.lossless else .affine, config.kind(&b.t.parsed));
+        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
+        for (m.base.weights.layers) |*layer| if (layer.mlp == .experts) {
+            const e = &layer.mlp.experts;
+            try testing.expectEqual(lossless, e.lossless != null);
+            // The window leaves some of a bank's numbers out: the list is read.
+            if (e.lossless) |x| for ([_]A{ x.gate_up.escapes, x.down.escapes }) |list| try testing.expect(mlx.mlx_array_size(list) > 20);
+        };
+    }
+    var caches: [2][2]driver.Cache = undefined;
+    for (&caches) |*cs| for (cs) |*c| {
+        c.* = try newCache();
+    };
+    defer for (&caches) |*cs| for (cs) |*c| c.deinit();
+    // Three picks of eight experts: up to two rows read the picked ones alone.
+    for ([_]struct { []const usize, u32 }{ .{ &.{0}, 60 }, .{ &.{1}, 1 }, .{ &.{0}, 1 }, .{ &.{ 0, 1 }, 1 }, .{ &.{1}, 2 }, .{ &.{ 1, 0 }, 8 }, .{ &.{0}, 1 } }) |call| {
+        errdefer std.debug.print("{d} rows of {d} users\n", .{ call[1], call[0].len });
+        var g = benches[0].g.scope();
+        defer g.deinit();
+        const want = try benches[0].together(&g, &caches[0], call[0], call[1], &.{});
+        const got = try benches[1].together(&g, &caches[1], call[0], call[1], &.{});
+        const same = try g.call(mlx.mlx_array_equal, .{ want, got, false });
+        try ops.eval(same);
+        var yes: bool = undefined;
+        try mlx.check(mlx.mlx_array_item_bool(&yes, same));
+        try testing.expect(yes);
+    }
+}
+
+test "hy41_tp lossless: at the release's widths a pack without loss loads and builds every kind of pass" {
+    var b: Bench = undefined;
+    try b.open(.{ .released = true, .rounded = true, .lossless = true, .wide = true, .many = true }, null, null);
+    defer b.close();
+    var caches: [3]driver.Cache = undefined;
+    for (&caches) |*c| c.* = try newCache();
+    defer for (&caches) |*c| c.deinit();
+    // Below 32 rows nothing is computed.
+    for ([_]u32{ 31, 1, 8 }) |n| for (&caches) |*c| try b.unread(c, n);
+    var g = b.g.scope();
+    defer g.deinit();
+    for ([_]u32{ 1, 8 }, [_][]const u32{ &.{}, &.{ 3, 8, 1 } }) |n, counts| _ = try b.together(&g, &caches, &.{ 2, 0, 1 }, n, counts);
 }
 
 test "hy41_tp: a pack in the release's types caches in BF16, and its streams and logits are F32" {
