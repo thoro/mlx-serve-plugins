@@ -30,6 +30,7 @@ const prompt_forms = @import("src/deepseek_v41/prompt/forms.zig");
 const whole_tail = @import("src/deepseek_v41/prompt/whole_tail.zig");
 const tables = @import("src/deepseek_v41/tables.zig");
 const gap = @import("src/deepseek_v41/gap.zig");
+const trial = @import("src/deepseek_v41/trial.zig");
 const inside = @import("src/deepseek_v41/inside.zig");
 const late_rows = @import("src/deepseek_v41/late_rows.zig");
 const drawn = @import("src/deepseek_v41/drawn.zig");
@@ -687,6 +688,7 @@ fn unload(mp: *anyopaque) callconv(.c) void {
     m.ahead.clear();
     m.letGo();
     m.split.follow(false);
+    trial.tell();
     gap.end(null);
     engram.Prefetch.quiet();
     var it = m.slots.valueIterator();
@@ -716,6 +718,7 @@ fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv
         std.log.warn("dsv41_tp: {d} steps of one row came as forwards, and this server has not asked for plain_rounds yet: if it does not know it, no plain step begins early", .{early_work.Unasked.enough});
     const slots: []const u32 = if (f.slots.len > 0) f.slots.slice() else &.{0};
     const positions: []const u32 = if (f.positions.len > 0) f.positions.slice() else &.{0};
+    if (f.mode != .batched_rows and positions[0] == 0) _ = trial.prompt(ids);
     // Another request's too, so another user's prompt costs a plain step the layers begun for it. Kept, they would stand in front of the prompt's launches
     // while they wait for the link, a wait that has an end (`fence_inside`). Nobody has shown that they cannot reach it.
     m.letGo();
@@ -1235,6 +1238,8 @@ fn draftStepGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.Forward
     if (m.n_open != 0) return Verdict.refuse(.failed, "dsv41_tp: a verify is still open");
     const served = groupServed(m, fs[0..n]);
     if (!served.isOk()) return served;
+    // In front of everything a form may change.
+    trial.round(n);
     m.split.follow(tables.serves(n));
     defer m.split.follow(false);
     if (plainOnly(fs[0..n])) {
@@ -2611,6 +2616,7 @@ test {
     _ = @import("src/deepseek_v41/expert_vote.zig");
     _ = @import("src/deepseek_v41/round_gaps.zig");
     _ = row_steps;
+    _ = trial;
     _ = early_work;
     _ = narrow;
     _ = gap;

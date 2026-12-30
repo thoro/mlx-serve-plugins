@@ -91,6 +91,10 @@ pub fn setShared(to: bool) void {
     shared_setting = to;
 }
 
+pub fn sharedOn() bool {
+    return shared_setting;
+}
+
 pub fn serves(slots: usize) bool {
     return setting and slots >= least;
 }
