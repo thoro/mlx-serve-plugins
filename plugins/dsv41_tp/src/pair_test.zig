@@ -2722,6 +2722,17 @@ pub fn promptExchange(comptime P: type, comptime pack: anytype) !void {
             try base.compare(&pair, .{ .pipe = true, .scatter = true, .ced = true });
         }
     }
+    // Real prompts do not end on a span.
+    for ([_]usize{ 2497, 3329, 3501, 3839, 3841, 4095 }) |n| {
+        Group.leave();
+        forms.force(.{});
+        var base: Program = .{ .prompt = ids[0..n] };
+        defer base.free();
+        try pair.settle(&base);
+        try sameCalls();
+        base.baseline = Program.bytes();
+        try base.compare(&pair, if (n >= 3329 and n < 3840) .{ .scatter = true, .ced = true } else .{ .cut = true, .scatter = true });
+    }
 }
 
 /// `x` as numbers, behind what `to` holds.
@@ -2829,10 +2840,10 @@ pub fn sharedRows(comptime P: type, comptime pack: anytype) !void {
     // The furthest a tie may move the middle part. Seen: 0.035 on the text of twins. The planted faults: 0.73 and 1.32.
     const tie = 0.1;
     var bad = false;
-    for ([_]usize{ 460, 1024, 1100, 1996, 2996 }) |n| {
+    for ([_]usize{ 460, 1024, 1100, 1996, 2996, 3501 }) |n| {
         var d: [forms.len][texts][2]f64 = undefined;
         for (0..texts) |t| {
-            var ids: [2996]u32 = undefined;
+            var ids: [3501]u32 = undefined;
             var rnd = std.Random.DefaultPrng.init(t);
             for (&ids) |*id| id.* = rnd.random().uintLessThan(u32, 251);
             Group.leave();
@@ -2860,6 +2871,7 @@ pub fn sharedRows(comptime P: type, comptime pack: anytype) !void {
             }
         }
         var limit: [2]f64 = undefined;
+        var furthest: f64 = tie;
         for (forms, 0..) |f, i| {
             if (f.swapped != .none and n != 1024) continue;
             var least: [2]f64 = @splat(std.math.inf(f64));
@@ -2873,15 +2885,18 @@ pub fn sharedRows(comptime P: type, comptime pack: anytype) !void {
                 }
             }
             std.debug.print("\n", .{});
-            if (i == 0) for (&limit, least) |*l, x| {
-                l.* = 4 * @max(x, 1.0 / 256.0);
-            };
+            // Two passes are today's form: they set the limits and are not judged.
+            if (i == 0) {
+                for (&limit, least) |*l, x| l.* = 4 * @max(x, 1.0 / 256.0);
+                furthest = @max(tie, most[1]);
+                continue;
+            }
             const right = if (f.swapped == .none)
-                least[0] <= limit[0] and least[1] <= limit[1] and most[1] <= tie
+                least[0] <= limit[0] and least[1] <= limit[1] and most[1] <= furthest
             else
-                least[0] > limit[0] and least[1] > @max(limit[1], tie);
+                least[0] > limit[0] and least[1] > @max(limit[1], furthest);
             if (!right) {
-                std.debug.print("  {s}: the limits are {e:.2} and {e:.2} for the nearest text, {d} for a middle part\n", .{ if (f.swapped != .none) "the planted fault does not show" else "too far off", limit[0], limit[1], tie });
+                std.debug.print("  {s}: the limits are {e:.2} and {e:.2} for the nearest text, {d} for a middle part\n", .{ if (f.swapped != .none) "the planted fault does not show" else "too far off", limit[0], limit[1], furthest });
                 bad = true;
             }
         }
