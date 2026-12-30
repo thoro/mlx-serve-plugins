@@ -11,6 +11,7 @@ const kit = @import("mlx_serve");
 const log = kit.log;
 const mlx = kit.mlx;
 const group_index = @import("group_index.zig");
+const row_steps = @import("row_steps.zig");
 
 /// One line a lever of the team's list, with the number of its bit, and one in `apply`.
 pub const Form = enum(u4) {
@@ -26,6 +27,7 @@ pub const Form = enum(u4) {
     keep4 = 6,
     /// The query heads' weight in contiguous blocks of 32 x 32 (`wide_proj.blocksOf`), a second copy that only a trial's load makes.
     heads_blocks = 7,
+    low_steps = 8,
     /// Nothing changes, so what a client shows for it is the noise.
     dummy = 15,
 };
@@ -161,6 +163,8 @@ pub fn round(n: usize) void {
     if (st.len == 0 or n < 2) return;
     st.now = st.masks[st.rounds / st.a_block % st.len];
     apply();
+    // Count once per eligible group, even though several sites ask about its width.
+    if (row_steps.lowGroup(n)) _ = take(.low_steps);
     st.rounds += 1;
 }
 
@@ -196,13 +200,35 @@ test "dsv41_tp trial: only a whole control prompt switches, and only where the v
     try t.expect(!prompt(&good));
     try t.expect(begin("1").? != unreadable);
     // No rounds, no masks, more masks than ids, a mask with a bit nobody has, another word.
-    for ([_]struct { usize, u32 }{ .{ 3, 0 }, .{ 5, 0 }, .{ 5, 5 }, .{ 7, 1 << 8 }, .{ 7, 1 << 16 }, .{ 2, 7 } }) |c| {
+    for ([_]struct { usize, u32 }{ .{ 3, 0 }, .{ 5, 0 }, .{ 5, 5 }, .{ 7, 1 << 14 }, .{ 7, 1 << 16 }, .{ 2, 7 } }) |c| {
         var bad = good;
         bad[c[0]] = c[1];
         try t.expect(!prompt(&bad));
     }
     try t.expect(!prompt(good[0..head]) and !on(.dummy) and salt() == 0);
     try t.expect(prompt(&good) and on(.dummy) and salt() == 9);
+}
+
+test "dsv41_tp trial: low steps extend only the enabled rule at 13 through 16 requests" {
+    const t = std.testing;
+    const shared = group_index.sharedOn();
+    defer {
+        off();
+        group_index.setShared(shared);
+        row_steps.set(false);
+    }
+    _ = begin("1");
+    try t.expect(prompt(&.{ 1, magic[0], magic[1], 1, 0, 2, 1 << 8, 0 }));
+    for ([_]bool{ false, true }) |enabled| {
+        row_steps.set(enabled);
+        for (1..33) |n| {
+            round(n);
+            try t.expectEqual(enabled and n >= 13, row_steps.serves(n));
+            round(n);
+            try t.expectEqual(enabled and n >= 17, row_steps.serves(n));
+        }
+    }
+    try t.expectEqual(Ran{ .of = 8, .new = 4 }, ran(.low_steps));
 }
 
 test "dsv41_tp trial: each form turns its own setting on and off again" {
