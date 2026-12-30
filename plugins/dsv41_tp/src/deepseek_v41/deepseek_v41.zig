@@ -8695,6 +8695,21 @@ test "prompt exchange: router crossover, cuts, ragged spans and both Engram grid
     }
 }
 
+test "prompt exchange: a cut pass's halves take the pass's form, not the one a pass of their rows has" {
+    const t = std.testing;
+    defer forms.set(false);
+    forms.set(true);
+    for ([_]usize{ 4096, 6144 }) |rows| {
+        var held: [128]A = @splat(none);
+        var whole: [4]A = @splat(none);
+        const sp = spansOf(&held, rows / SPAN, SPAN, rows, 0);
+        for (halfViews(&sp, rows / 2, 0, &whole)) |v| {
+            try t.expect(forms.of(v.sp.L).share);
+            try t.expect(!v.sp.ownRows() and v.sp.scatter());
+        }
+    }
+}
+
 test "prompt exchange: CPU pair compares every word and catches five bad exchanges" {
     const pair = @import("../pair_test.zig");
     const t = std.testing;
