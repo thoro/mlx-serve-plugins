@@ -998,7 +998,7 @@ pub const Prefetch = struct {
             .span = span,
             .nc = nc,
             .first_read = prompt and specs[0].at == 0,
-            .from_held = prompt and held_rows.on(),
+            .from_held = prompt,
         };
         _ = running.fetchAdd(1, .monotonic);
         errdefer _ = running.fetchSub(1, .release);
@@ -1638,7 +1638,7 @@ test "dsv41_tp held rows: a kept chat's next prompt gets the same rows out of th
     try writeRows(testing.io, td.dir, null, Rounds.table_rows);
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = buf[0..try td.dir.realPath(testing.io, &buf)];
-    defer held_rows.set(false);
+    defer held_rows.ran.store(0, .monotonic);
     const nc = Rounds.nc;
     const ids = try a.alloc(u32, 900 * nc);
     defer a.free(ids);
@@ -1667,10 +1667,10 @@ test "dsv41_tp held rows: a kept chat's next prompt gets the same rows out of th
             t.pastCache(false);
             t.cfd = -1;
         };
-        for ([_]bool{ false, true }) |on| for ([_]usize{ 0, 58_000 }) |at| for ([_]usize{ 17, 30, 900 }) |len| {
+        for ([_]usize{ 0, 58_000 }) |at| for ([_]usize{ 17, 30, 900 }) |len| {
             // Neither reads what the other left in the LRU.
             edec.forget();
-            held_rows.set(on);
+            held_rows.ran.store(0, .monotonic);
             const want = ids[0 .. len * nc];
             var readers: [2]*Prefetch = undefined;
             var made: usize = 0;
@@ -1691,8 +1691,8 @@ test "dsv41_tp held rows: a kept chat's next prompt gets the same rows out of th
                 try expectRows(if (len < 900) want else want[r * half * nc ..][0 .. half * nc], got);
             }
             // 17 tokens leave a rank fewer rows than a sample of the page cache is worth. A prompt from position 0 has its own way.
-            errdefer std.debug.print("held rows: {t}, on {}, at {d}, {d} tokens, {d} reads\n", .{ state, on, at, len, held_rows.ran.load(.monotonic) });
-            const takes = on and state == .held and at > 0 and len > 17;
+            errdefer std.debug.print("held rows: {t}, at {d}, {d} tokens, {d} reads\n", .{ state, at, len, held_rows.ran.load(.monotonic) });
+            const takes = state == .held and at > 0 and len > 17;
             try testing.expectEqual(@as(u32, if (takes) 2 else 0), held_rows.ran.load(.monotonic));
         };
     }

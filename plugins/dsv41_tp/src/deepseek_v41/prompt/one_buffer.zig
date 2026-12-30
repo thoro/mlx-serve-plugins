@@ -3,11 +3,8 @@
 //! depth order and the roundings are the same, so the words are. Up to 2,048 rows the packed weights of the next 128 inputs are read before the matrix
 //! calls of these; from 3,072 on that brought less than the plain schedule. There a kernel bench took 1 to 3.6 % off a layer's experts with 96 rows a
 //! tile in place of 128, with even and with skewed picks; below 3,072 rows with skewed picks alone. Until a load has shown it, only a trial's bit asks.
-//! `DSV41TP_PROMPT_SEG`, 1 unless set, 0 for the double-buffered schedule; both Macs must have the same.
-
 const std = @import("std");
 const log = @import("mlx_serve").log;
-const narrow = @import("../narrow.zig");
 const trial = @import("../trial.zig");
 
 /// The rows of a tile, and whether the next weights are read ahead.
@@ -27,29 +24,7 @@ pub fn of(rows: c_int) ?Tile {
     return null;
 }
 
-/// What the ranks compare for a setting that is neither 0 nor 1.
-pub const unknown = narrow.unknown;
-
-var setting = false;
 var logged = false;
-
-/// Reads the variable; the load calls it before the ranks compare.
-pub fn read() u8 {
-    const v = std.c.getenv("DSV41TP_PROMPT_SEG");
-    set(false);
-    setting = narrow.parse(if (v) |p| std.mem.span(p) else null) catch return unknown;
-    return @intFromBool(setting);
-}
-
-/// For tests.
-pub fn set(to: bool) void {
-    setting = to;
-    logged = false;
-}
-
-pub fn on() bool {
-    return setting;
-}
 
 /// `bm`: the rows of the launch's tiles.
 pub fn note(pairs: c_int, bm: c_int) void {
@@ -63,7 +38,7 @@ fn agree(_: trial.Words) anyerror!void {}
 /// For tests: a trial's prompts take turns between tiles of 96 rows and today's, until `endTurns`.
 pub fn takeTurns() !void {
     _ = trial.begin("1");
-    const masks = [_]u32{ trial.bit(.index_shared) | trial.bit(.tiles_96), trial.bit(.index_shared) };
+    const masks = [_]u32{ trial.bit(.base) | trial.bit(.tiles_96), trial.bit(.base) };
     try trial.begins(&([_]u32{ 1, trial.magic[0], trial.magic[1], 0, 0, masks.len } ++ masks), 0, agree);
 }
 

@@ -383,7 +383,7 @@ pub fn replies(comptime P: type, comptime solo: bool) !void {
     }
     defer for (&models) |*m| m.slots.deinit(gpa);
     drawn.set(true);
-    defer drawn.set(false);
+    defer drawn.set(true);
 
     var blocked: [V]bool = @splat(false);
     for (parts, [_]bool{ false, true }) |limits, masked| {
@@ -393,7 +393,7 @@ pub fn replies(comptime P: type, comptime solo: bool) !void {
         counts.* = .{};
         var logits: [V][V]f32 = undefined;
         if (solo) {
-            defer gap.set(.{});
+            defer gap.set(gap.shipped);
             var control: []abi.Round = &.{};
             defer gpa.free(control);
             for ([_]bool{ false, true }) |gpu| {

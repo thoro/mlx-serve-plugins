@@ -5,21 +5,8 @@ const std = @import("std");
 const log = @import("mlx_serve").log;
 
 pub const Form = enum(u4) {
-    index_shared = 0,
-    last_rows = 1,
-    short_span = 2,
-    pack_latent = 3,
-    pool_pages = 4,
-    draft_out = 5,
-    ride_half = 6,
-    eight_parts = 7,
-    prompt_nax = 8,
-    ride_wide = 9,
-    draft_layers = 10,
-    ride_short = 11,
-    code_pairs = 12,
+    base = 0, // Required marker in every trial mask.
     tiles_96 = 13,
-    full_window = 14,
     dummy = 15,
 };
 
@@ -53,7 +40,7 @@ const Schedule = struct {
         if (ids.len < head or !std.mem.eql(u32, ids[1..3], &magic)) return false;
         const n = ids[5];
         const good = n > 0 and n <= most_masks and ids.len >= head + n and for (ids[head..][0..n]) |v| {
-            if (v & ~@as(u32, valid) != 0 or v & bit(.index_shared) == 0) break false;
+            if (v & ~@as(u32, valid) != 0 or v & bit(.base) == 0) break false;
         } else true;
         if (!good) {
             log.warn("[trial] invalid control, every mask must set bit 0 and use only 0x{x}\n", .{valid});

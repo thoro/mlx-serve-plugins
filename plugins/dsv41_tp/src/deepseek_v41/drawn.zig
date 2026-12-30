@@ -7,7 +7,6 @@ const model = @import("deepseek_v41.zig");
 const round = @import("round.zig");
 const sampled = @import("sampled.zig");
 const Fused = @import("draw_fused.zig").Kernels;
-const narrow = @import("narrow.zig");
 
 const A = mlx.mlx_array;
 const none: A = .{ .ctx = null };
@@ -24,22 +23,17 @@ fn column(sc: *Scope, data: []const f32) !A {
     return sc.keep(mlx.mlx_array_new_data(data.ptr, &.{ ci(data.len), 1 }, 2, .float32));
 }
 
-var setting = false;
-
-/// Compared by both ranks at load, before any draft packets can differ.
-pub fn read() u8 {
-    const v = std.c.getenv("DSV41TP_DRAWN");
-    setting = false;
-    setting = narrow.parse(if (v) |p| std.mem.span(p) else null) catch return narrow.unknown;
-    return @intFromBool(setting);
-}
+/// Tests compare sampled proposals with the greedy reference on the same pack.
+const Reference = if (@import("builtin").is_test) struct {
+    var greedy = false;
+} else void;
 
 pub fn set(to: bool) void {
-    setting = to;
+    Reference.greedy = !to;
 }
 
 pub fn on() bool {
-    return setting;
+    return !@import("builtin").is_test or !Reference.greedy;
 }
 
 const Purpose = enum { proposal, shard, keep, residual, residual_shard, bonus };

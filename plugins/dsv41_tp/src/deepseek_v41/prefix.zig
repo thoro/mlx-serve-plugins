@@ -9,28 +9,10 @@ const dsv41 = @import("deepseek_v41.zig");
 const dspark = @import("dspark.zig");
 const images = @import("images.zig");
 const trial = @import("trial.zig");
-const narrow = @import("narrow.zig");
 
 const A = mlx.mlx_array;
 const Verdict = abi.Verdict;
 const gpa = std.heap.c_allocator;
-
-/// `DSV41TP_ROWS_ONCE`, 1 unless set, the same on both Macs: a chat's kept states and the request that goes on from one hold
-/// its append-only rows together. At 0 each state has them for itself, a whole copy at the next write.
-var once = true;
-/// What the ranks compare for a setting that is neither 0 nor 1.
-pub const unknown = narrow.unknown;
-
-pub fn read() u8 {
-    const v = std.c.getenv("DSV41TP_ROWS_ONCE");
-    once = narrow.parse(if (v) |p| std.mem.span(p) else null) catch return unknown;
-    return @intFromBool(once);
-}
-
-/// For tests.
-pub fn set(to: bool) void {
-    once = to;
-}
 
 fn identity(ids: []const u32) u64 {
     return std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(ids));
@@ -47,7 +29,7 @@ fn retain(sc: *dsv41.Scope, x: A) !A {
 fn rows(src: ?dsv41.Rows, end: ?usize, use: dsv41.Rows.Use) !?dsv41.Rows {
     var r = src orelse return null;
     if (end) |n| r.used = n;
-    return if (once) try r.hold(use) else try r.apart(use);
+    return try r.hold(use);
 }
 
 /// A pending row can be a view into a whole prompt projection. A gather gives it its

@@ -100,7 +100,7 @@ fn follow(comptime P: type, rig: *Rig(P), on: bool, c: Case) !Run {
     var out: Run = .{};
     rig.m.ahead.clear();
     group_index.set(on);
-    defer group_index.set(false);
+    defer group_index.set(true);
     var users: [32]usize = undefined;
     for (users[0..c.n], 0..) |*u, i| u.* = i;
     for (0..c.n) |u| try prefill(rig, c, u);
@@ -188,7 +188,7 @@ pub fn words(comptime P: type, comptime pack: anytype) !void {
         .{ .n = 16, .rows = 6, .least = 118, .spread = 36 },
         .{ .n = 9, .rows = 6, .least = 130, .spread = 24 },
     };
-    defer group_index.setLong(false);
+    defer group_index.setLong(true);
     var layers: u32 = 0;
     for (rig.m.mdl.layers[0..rig.m.mdl.n_layers]) |*ly| layers += @intFromBool(ly.idx != null);
     // Every case, whatever the one before gave.
@@ -220,15 +220,17 @@ pub fn words(comptime P: type, comptime pack: anytype) !void {
 pub fn forms(comptime P: type, comptime pack: anytype) !void {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     defer round_forms.use(round_forms.all);
-    round_forms.set(&.{ .heads_blocks, .pack_latent, .draft_out });
+    round_forms.set(&.{.heads_blocks});
     var rig: Rig(P) = undefined;
     try rig.open(pack, 0, true);
     defer rig.close();
     try testing.expect(rig.m.mdl.batch.wide_proj != null);
+    // Compare the two BF16 layouts bit for bit. batch.zig checks the codes product against BF16.
+    rig.m.mdl.batch.wide_proj.?.reference_kept = true;
     try testing.expect(for (rig.m.mdl.layers) |ly| {
         if (ly.wq_b.blocks.ctx != null) break true;
     } else false);
-    const exact = [_]round_forms.Form{ .one_merge, .rope_in, .heads_blocks, .pack_latent, .pool_pages, .draft_out };
+    const exact = [_]round_forms.Form{ .one_merge, .rope_in, .heads_blocks };
     const sets = [_][]const round_forms.Form{ exact[0..1], exact[1..2], exact[2..3], &exact };
     var bad: usize = 0;
     // Two, three and four blocks of users, one user without a key, one with more keys than the others.

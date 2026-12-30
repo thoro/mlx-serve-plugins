@@ -1,11 +1,9 @@
 //! How a prompt's pass runs, by its rows: whether it is cut in two halves where it would run whole, and how its sums cross between the Macs. One
 //! table for all of it, from runs of the pair that read the same texts in every form (`table`). On the release fixture no form but `share` changed a
 //! bit of the logits or the kept state at 1,024, 2,048 and 4,096 rows (M5 Ultra, 29 December).
-//! `DSV41TP_PROMPT_FORMS`, 1 unless set, 0 for the plain form at every size; both Macs must have the same.
 
 const std = @import("std");
 const log = @import("mlx_serve").log;
-const narrow = @import("../narrow.zig");
 
 pub const Form = struct {
     /// Two halves that overlap on the link. Acts from 2,048 to 6,416 rows, normally excluding the first 16 past a multiple of 256; a longer pass has its own
@@ -46,57 +44,11 @@ const table = [_]Line{
     .{ .from = 6417, .form = .{} },
 };
 
-/// What the ranks compare for a setting that is neither 0 nor 1.
-pub const unknown = narrow.unknown;
-
 /// For a test: the two Macs' rows of what ran under an exchange change places.
 pub var swapped: enum { none, heads, act } = .none;
 
-var setting = false;
-
-// Keep the selected form on a final 1..16-row span. The load compares this switch separately.
-pub var short_span = false;
-
-pub fn readShortSpan() u8 {
-    const v = std.c.getenv("DSV41TP_SHORT_SPAN");
-    return parseShortSpan(if (v) |p| std.mem.span(p) else null);
-}
-
-fn parseShortSpan(v: ?[]const u8) u8 {
-    short_span = false;
-    short_span = narrow.parse(v orelse return 0) catch return unknown;
-    return @intFromBool(short_span);
-}
-
-test "dsv41_tp prompt forms: short span defaults off and rejects invalid settings" {
-    defer short_span = false;
-    try std.testing.expectEqual(1, parseShortSpan("1"));
-    try std.testing.expect(short_span);
-    try std.testing.expectEqual(0, parseShortSpan(null));
-    try std.testing.expect(!short_span);
-    try std.testing.expectEqual(0, parseShortSpan("0"));
-    for ([_][]const u8{ "", "no", "2" }) |bad| {
-        try std.testing.expectEqual(unknown, parseShortSpan(bad));
-        try std.testing.expect(!short_span);
-    }
-}
-
 var forced: ?Form = null;
 var logged = false;
-
-/// Reads the variable; the load calls it before the ranks compare.
-pub fn read() u8 {
-    const v = std.c.getenv("DSV41TP_PROMPT_FORMS");
-    set(false);
-    setting = narrow.parse(if (v) |p| std.mem.span(p) else null) catch return unknown;
-    return @intFromBool(setting);
-}
-
-/// For tests.
-pub fn set(to: bool) void {
-    setting = to;
-    logged = false;
-}
 
 /// For tests: every pass takes this form, null for the table's.
 pub fn force(form: ?Form) void {
@@ -105,12 +57,11 @@ pub fn force(form: ?Form) void {
 
 /// The form of a pass of `rows` rows. Its halves ask with the pass's rows, not with their own.
 pub fn of(rows: usize) Form {
-    return forced orelse pick(setting, &table, rows);
+    return forced orelse pick(&table, rows);
 }
 
-fn pick(on: bool, lines: []const Line, rows: usize) Form {
+fn pick(lines: []const Line, rows: usize) Form {
     var form: Form = .{};
-    if (!on) return form;
     for (lines) |l| if (rows >= l.from) {
         form = l.form;
     };
@@ -124,24 +75,17 @@ pub fn note(rows: usize) void {
     logged = true;
 }
 
-test "dsv41_tp prompt forms: a line holds up to the next one, and off is the plain form everywhere" {
+test "dsv41_tp prompt forms: a line holds up to the next one, with plain rows before the first" {
     const t = std.testing;
-    defer set(false);
     const lines = [_]Line{ .{ .from = 1024, .form = .{ .pipe = true } }, .{ .from = 2048, .form = .{ .cut = true, .scatter = true } }, .{ .from = 6417, .form = .{} } };
     for ([_]usize{ 1, 1023, 1024, 2047, 2048, 6416, 6417, 32768 }, [_]Form{ .{}, .{}, lines[0].form, lines[0].form, lines[1].form, lines[1].form, .{}, .{} }) |rows, want| {
-        try t.expectEqual(want, pick(true, &lines, rows));
-        try t.expectEqual(Form{}, pick(false, &lines, rows));
+        try t.expectEqual(want, pick(&lines, rows));
     }
-    for ([_]bool{ false, true }) |on| {
-        set(on);
-        for ([_]usize{ 1, 1500, 3000, 6200, 8000, 32768 }) |rows| try t.expectEqual(pick(on, &table, rows), of(rows));
-    }
+    for ([_]usize{ 1, 1500, 3000, 6200, 8000, 32768 }) |rows| try t.expectEqual(pick(&table, rows), of(rows));
 }
 
 test "dsv41_tp prompt forms: each size the pair was timed at has the form that was surely fastest there" {
     const t = std.testing;
-    defer set(false);
-    set(true);
     const cut: Form = .{ .cut = true, .scatter = true };
     // New tokens. The last four are a step of their own; behind a kept chat the pass has the chat's last four rows for them.
     for ([_]struct { Form, []const usize }{

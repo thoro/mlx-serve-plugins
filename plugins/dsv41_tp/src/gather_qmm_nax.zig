@@ -8,7 +8,6 @@ const log = @import("mlx_serve").log;
 const device = @import("mlx_serve").mlx_device;
 const fp4 = @import("mlx_serve").blocks.moe.moe_fp4;
 const one_buffer = @import("deepseek_v41/prompt/one_buffer.zig");
-const trial = @import("deepseek_v41/trial.zig");
 
 /// The gathers' shared header, after the one fp4 scale decode its `Fp4Q` reads.
 pub const NAX_HEADER = fp4.SCALE ++ kernelSource("plugins/kernels/moe/gather_qmm_nax_header.metal");
@@ -30,11 +29,10 @@ var scan_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var mm_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var mapped_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var paired_kernel: ?mlx.mlx_fast_metal_kernel = null;
-/// What the canaries said: with one code at a time, and with two (`inPairs`).
-const Verdicts = [2]std.AutoHashMapUnmanaged(CanaryKey, bool);
-var canaries: Verdicts = @splat(.{});
-var mapped_canaries: Verdicts = @splat(.{});
-var paired_canaries: Verdicts = @splat(.{});
+const Verdicts = std.AutoHashMapUnmanaged(CanaryKey, bool);
+var canaries: Verdicts = .{};
+var mapped_canaries: Verdicts = .{};
+var paired_canaries: Verdicts = .{};
 var fringe_logged = false;
 var engaged_logged = false;
 var mapped_engaged_logged = false;
@@ -61,41 +59,35 @@ pub fn plan(rows: c_int, experts: c_int, k: c_int, n: c_int, paired: bool) Plan 
 /// prompt is cut and which calls count as alike still follows `plan`.
 pub fn promptPlan(rows: c_int, experts: c_int, k: c_int, n: c_int, paired: bool, mxfp4: bool) Plan {
     const base = plan(rows, experts, k, n, paired);
-    if (!one_buffer.on() or !mxfp4 or experts != 384 or @rem(rows, 6) != 0) return base;
+    if (!mxfp4 or experts != 384 or @rem(rows, 6) != 0) return base;
     if (if (paired) k != 5120 or n != 1152 else k != 1152 or n != 5120) return base;
     // All six experts of a token are in one call.
     const tile = one_buffer.of(@divExact(rows, 6)) orelse return base;
     return .{ .sched = .seg, .bm = tile.bm, .bk = 128, .gx = base.gx, .pad = 0, .look = tile.look };
 }
 
-test "dsv41_tp one buffer: only the pack's experts at 1,280 to 6,143 rows take it, and only while it is on" {
+test "dsv41_tp one buffer: only the pack's experts at 1,280 to 6,143 rows take it" {
     const t = std.testing;
-    defer one_buffer.set(false);
-    for ([_]bool{ false, true }) |on| {
-        one_buffer.set(on);
-        for ([_]c_int{ 192, 1024, 1279, 1280, 1536, 1792, 2048, 2049, 2303, 2304, 3071, 3072, 4096, 6143, 6144, 16384 }) |tokens| for ([_]bool{ false, true }) |paired| {
-            const rows = 6 * tokens;
-            const k: c_int = if (paired) 5120 else 1152;
-            const n: c_int = if (paired) 1152 else 5120;
-            const base = plan(rows, 384, k, n, paired);
-            const p = promptPlan(rows, 384, k, n, paired, true);
-            if (on and tokens >= 1280 and tokens < 6144) {
-                try t.expect(base.sched == .db);
-                try t.expectEqual(Plan{ .sched = .seg, .bm = if (tokens < 3072) 64 else 128, .bk = 128, .gx = if (tokens < 2304) 0 else 32, .pad = 0, .look = tokens <= 2048 }, p);
-            } else try t.expectEqual(base, p);
-            try t.expectEqual(plan(rows + 1, 384, k, n, paired), promptPlan(rows + 1, 384, k, n, paired, true));
-            try t.expectEqual(base, promptPlan(rows, 384, k, n, paired, false));
-            try t.expectEqual(plan(rows, 384, k, n + 64, paired), promptPlan(rows, 384, k, n + 64, paired, true));
-            try t.expectEqual(plan(rows, 192, k, n, paired), promptPlan(rows, 192, k, n, paired, true));
-        };
-    }
+    for ([_]c_int{ 192, 1024, 1279, 1280, 1536, 1792, 2048, 2049, 2303, 2304, 3071, 3072, 4096, 6143, 6144, 16384 }) |tokens| for ([_]bool{ false, true }) |paired| {
+        const rows = 6 * tokens;
+        const k: c_int = if (paired) 5120 else 1152;
+        const n: c_int = if (paired) 1152 else 5120;
+        const base = plan(rows, 384, k, n, paired);
+        const p = promptPlan(rows, 384, k, n, paired, true);
+        if (tokens >= 1280 and tokens < 6144) {
+            try t.expect(base.sched == .db);
+            try t.expectEqual(Plan{ .sched = .seg, .bm = if (tokens < 3072) 64 else 128, .bk = 128, .gx = if (tokens < 2304) 0 else 32, .pad = 0, .look = tokens <= 2048 }, p);
+        } else try t.expectEqual(base, p);
+        try t.expectEqual(plan(rows + 1, 384, k, n, paired), promptPlan(rows + 1, 384, k, n, paired, true));
+        try t.expectEqual(base, promptPlan(rows, 384, k, n, paired, false));
+        try t.expectEqual(plan(rows, 384, k, n + 64, paired), promptPlan(rows, 384, k, n + 64, paired, true));
+        try t.expectEqual(plan(rows, 192, k, n, paired), promptPlan(rows, 192, k, n, paired, true));
+    };
 }
 
 test "dsv41_tp one buffer: each of its plans gives MLX's own words on this chip, by itself, through a row map and in pairs" {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
-    defer one_buffer.set(false);
     defer one_buffer.endTurns();
-    one_buffer.set(true);
     try one_buffer.takeTurns();
     const s = mlx.gpuStream();
     for (0..2) |turn| for ([_]c_int{ 1280, 2048, 2049, 2600, 3072, 6143 }) |tokens| for ([_]bool{ false, true }) |paired| {
@@ -118,34 +110,16 @@ test "dsv41_tp one buffer: each of its plans gives MLX's own words on this chip,
     };
 }
 
-test "dsv41_tp code pairs: two FP4 codes at a time give MLX's own words at every width of a prompt's calls, and only a trial's bit asks for them" {
+test "dsv41_tp code pairs: two FP4 codes at a time give MLX's own words at every width of a prompt's calls" {
     const t = std.testing;
-    const agree = struct {
-        fn same(_: trial.Words) anyerror!void {}
-    }.same;
-    defer _ = trial.begin(null);
-    defer one_buffer.set(false);
-    _ = trial.begin(null);
-    try t.expect(!inPairs());
-    _ = trial.begin("1");
-    try t.expect(!inPairs());
-    const masks = [_]u32{ trial.bit(.index_shared), trial.bit(.index_shared) | trial.bit(.code_pairs) };
-    try trial.begins(&([_]u32{ 1, trial.magic[0], trial.magic[1], 0, 0, masks.len } ++ masks), 0, agree);
-    try trial.begins(&.{ 11, 12 }, 0, agree);
-    try t.expect(!inPairs());
-    try trial.begins(&.{ 11, 12 }, 0, agree);
-    try t.expect(inPairs());
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
-    one_buffer.set(true);
     const s = mlx.gpuStream();
     for ([_]c_int{ 193, 512, 1024, 1280, 2600, 3072, 6144, 8192 }) |tokens| for ([_]bool{ false, true }) |paired| {
         const k: c_int = if (paired) 5120 else 1152;
         const p = promptPlan(6 * tokens, 384, k, if (paired) 1152 else 5120, paired, true);
         var key: CanaryKey = .{ .plan = p, .bits = 4, .group = 32, .align_n = true, .align_k = @rem(k, p.bk) == 0, .mx = true };
         errdefer std.debug.print("code pairs: {d} rows, paired {}, {any}\n", .{ tokens, paired, p });
-        trial.observed.took = 0;
         try t.expect(try canary(key, s));
-        try t.expectEqual(trial.bit(.code_pairs), trial.observed.took);
         if (!paired) continue;
         try t.expect(try canaryMapped(key, false, s));
         for ([_]Act{ .chain, .f32 }) |act| {
@@ -265,11 +239,6 @@ pub fn scanTiles(idx: mlx.mlx_array, m: c_int, e: c_int, bm: c_int, s: mlx.mlx_s
     return .{ .tiles = tiles, .count = try outputAt(outs, 1), .max_tiles = max_tiles, .bm = bm };
 }
 
-/// Whether the gathers unpack two FP4 codes at a time, to the same words. Until a load has shown it, only a trial's bit asks.
-fn inPairs() bool {
-    return trial.enabled(.code_pairs, false);
-}
-
 /// Caller frees the config.
 fn mmConfig(key: MmKey) !mlx.mlx_fast_metal_kernel_config {
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
@@ -296,8 +265,7 @@ fn mmConfig(key: MmKey) !mlx.mlx_fast_metal_kernel_config {
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "GX", key.plan.gx));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "PAD", key.plan.pad));
     try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "LOOK", key.plan.look));
-    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "PAIRS", key.mx and inPairs()));
-    if (key.mx and inPairs()) trial.note(.code_pairs);
+    try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "PAIRS", key.mx));
     if (key.mapped) {
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "EPI", if (key.paired) 1 + @as(c_int, @intCast(key.limit)) else 0));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_bool(cfg, "F32ACT", key.act == .f32));
@@ -499,7 +467,7 @@ fn modeName(mx: bool, group: u32) [*:0]const u8 {
 }
 
 fn armed(key: CanaryKey, s: mlx.mlx_stream) bool {
-    const cache = &canaries[@intFromBool(inPairs())];
+    const cache = &canaries;
     if (cache.get(key)) |ok| return ok;
     // The canary runs inside a prefill forward: an error an earlier op latched belongs to
     // that forward and must reach its check, so drop only a latch the canary raised.
@@ -690,7 +658,7 @@ fn f32SwiGLU(gate: mlx.mlx_array, up: mlx.mlx_array, row_wt: mlx.mlx_array, s: m
 }
 
 fn armedMapped(key: CanaryKey, paired: bool, s: mlx.mlx_stream) bool {
-    const cache = &(if (paired) &paired_canaries else &mapped_canaries)[@intFromBool(inPairs())];
+    const cache = if (paired) &paired_canaries else &mapped_canaries;
     if (cache.get(key)) |ok| return ok;
     const had_error = mlx.errorPending();
     const ok = canaryMapped(key, paired, s) catch blk: {

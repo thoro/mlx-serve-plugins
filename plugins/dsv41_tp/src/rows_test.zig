@@ -50,7 +50,7 @@ pub fn router(comptime P: type, comptime pack: anytype) !void {
     var b: lone.Bench(P) = undefined;
     try b.open(pack);
     defer b.close();
-    defer narrow.set(false);
+    defer narrow.set(true);
     const right = b.m.dec.ffn_pre_rows;
     const S = dsv41.FFN_PRE_ROWS_SOURCE;
     const faults = .{
@@ -211,13 +211,13 @@ fn queries(sc: *Scope, m: *const dsv41.Dsv41Model, l: *const dsv41.Layer, x: [4]
     return .{ w.q, w.q_idx orelse w.q, w.kv_row, w.sa.pre, w.sa.post, w.sa.comb };
 }
 
-/// wq_b of 2 to 6 rows with the setting on, which deals the first of them to twice the threadgroups, on a layer without and one with an indexer, against its rows alone. The rows stand at places of
+/// wq_b of 2 to 6 rows with the narrow projection, which deals the first of them to twice the threadgroups, on a layer without and one with an indexer, against its rows alone. The rows stand at places of
 /// their own, as several users' do. A weight with a turned sign and rows at other places must show.
 pub fn query(comptime P: type, comptime pack: anytype) !void {
     var b: lone.Bench(P) = undefined;
     try b.open(pack);
     defer b.close();
-    defer narrow.set(false);
+    defer narrow.set(true);
     const m = &b.m;
     m.cfg.num_attention_heads = 32;
     for (narrow.least..narrow.most + 1) |n| for (m.layers[0..2]) |*from| {
@@ -322,7 +322,7 @@ pub fn output(comptime P: type, comptime pack: anytype) !void {
     var b: lone.Bench(P) = undefined;
     try b.open(pack);
     defer b.close();
-    defer narrow.set(false);
+    defer narrow.set(true);
     const k = dkern.wo_b_rows;
     const faults = .{ .{ "float(xr[i])", "float(xr[i ^ 8])" }, .{ "(size_t)m * K + k;", "(size_t)(m > 0 ? m - 1 : m) * K + k;" } };
     var wrong: [faults.len]mlx.mlx_fast_metal_kernel = undefined;
@@ -363,7 +363,7 @@ pub fn users(comptime P: type, comptime pack: anytype) !void {
     var b: lone.Bench(P) = undefined;
     try b.open(pack);
     defer b.close();
-    defer narrow.set(false);
+    defer narrow.set(true);
     const m = b.rig.m.mdl;
     const hc: c_int = @intCast(m.cfg.dsv4_hc_mult);
     for (m.layers[0..m.n_layers]) |*ly| for (narrow.least..narrow.most + 1) |n| {
@@ -493,7 +493,7 @@ pub fn verifies(comptime P: type, comptime pack: anytype) !void {
     var rig: Rig(P) = undefined;
     try rig.open(pack, 0, true);
     defer rig.close();
-    defer narrow.set(false);
+    defer narrow.set(true);
     const faulty: Faulty = try .build();
     defer faulty.deinit();
     narrow.set(true);
@@ -559,15 +559,15 @@ fn Verify(comptime P: type) type {
     };
 }
 
-/// Plain steps of 2 to 9 users with the setting on: a request's rows are the same whatever requests are beside it, a fault in a launch shows where the
-/// forms serve and nowhere else, and there every step is what it is with the setting off. Then requests that end, join and step alone between two
+/// Plain steps of 2 to 9 users on the narrow kernels: a request's rows are the same whatever requests are beside it, a fault in a launch shows where the
+/// forms serve and nowhere else, and there every step is compared with the generic reference. Then requests that end, join and step alone between two
 /// steps, on new slots and on ones used before.
 pub fn steps(comptime P: type, comptime pack: anytype) !void {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     var rig: Rig(P) = undefined;
     try rig.open(pack, 1, false);
     defer rig.close();
-    defer narrow.set(false);
+    defer narrow.set(true);
     const faulty: Faulty = try .build();
     defer faulty.deinit();
     try rig.runAlone();
@@ -596,14 +596,14 @@ pub fn steps(comptime P: type, comptime pack: anytype) !void {
     rig.apart.print("rows");
 }
 
-/// Draft rounds of 2 to 4 users with the setting on, of 2 to 16 rows in all and of unlike rows a request: what a request gets is the same whatever
+/// Draft rounds of 2 to 4 users on the narrow kernels, of 2 to 16 rows in all and of unlike rows a request: what a request gets is the same whatever
 /// requests are beside it and whatever drafts come after, its state follows the drafts the host keeps, and both are what they are with it off.
 pub fn rounds(comptime P: type, comptime pack: anytype) !void {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     var rig: Rig(P) = undefined;
     try rig.open(pack, 0, true);
     defer rig.close();
-    defer narrow.set(false);
+    defer narrow.set(true);
     narrow.set(true);
     try rig.runAlone();
     for (2..5) |n| {

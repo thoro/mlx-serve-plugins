@@ -741,10 +741,10 @@ fn checkMoeTwin(m: *dsv41.Dsv41Model) !void {
     }
 }
 
-/// A prompt's piece of few rows has the words of the same rows in a step while the setting is on, and any other piece the words of the prompt's
+/// A prompt's piece of few rows has the words of the same rows in a step on supported shapes, and any other piece the words of the prompt's
 /// launches. The two differ by rounding only.
 fn checkPromptEnd(m: *dsv41.Dsv41Model) !void {
-    defer few_rows.set(false);
+    defer few_rows.set(true);
     const cap = few_rows.most + 8;
     const ly = &m.layers[0];
     const k = 2;
@@ -769,7 +769,7 @@ fn checkPromptEnd(m: *dsv41.Dsv41Model) !void {
             few_rows.set(on);
             const got = try dsv41.promptExperts(&sc, m, ly, h, ids, wts);
             try dsv41.evalAll(&.{ step, prompt, got });
-            try expectRows("prompt end", got, n, 0, if (on and n > 16 and n <= few_rows.most) step else prompt);
+            try expectRows("prompt end", got, n, 0, if (on and n > 16 and n <= few_rows.alone_most) step else prompt);
         }
         const diff = try @import("deepseek_v41/decode/moe_nax.zig").compare(&sc, step, prompt, n, @intCast(m.cfg.hidden_size));
         try testing.expect(diff.control > 0.5);
@@ -777,17 +777,11 @@ fn checkPromptEnd(m: *dsv41.Dsv41Model) !void {
     }
 }
 
-/// Check the requested and actual launch on both sides of each trial boundary.
-/// For eligible widths the ordinary round is the reference for the trial.
+/// Check both width boundaries against the round launch and the prompt gathers.
 fn checkPromptNax(m: *dsv41.Dsv41Model) !void {
-    const trial = @import("deepseek_v41/trial.zig");
     const nax = @import("deepseek_v41/decode/moe_nax.zig");
-    const pair = struct {
-        fn agree(_: trial.Words) !void {}
-    };
-    defer _ = trial.begin(null);
-    defer few_rows.set(false);
-    const cap = few_rows.trial_most + 1;
+    defer few_rows.set(true);
+    const cap = few_rows.alone_most + 1;
     const ly = &m.layers[0];
     const k = 2;
     var sc = dsv41.Scope.init(gpa, m.s);
@@ -801,7 +795,6 @@ fn checkPromptNax(m: *dsv41.Dsv41Model) !void {
     }
     const idx = try sc.keep(mlx.mlx_array_new_data(&routes, &[_]c_int{ cap, k }, 2, .uint32));
     const weights = try randomArray(&sc, rnd.random(), &.{ cap, k }, .float32);
-    _ = trial.begin("1");
     for ([_]usize{ 192, 193, 224, 256, 320, 383, 384, cap }) |n| {
         var s = dsv41.Scope.init(gpa, m.s);
         defer s.deinit();
@@ -809,30 +802,23 @@ fn checkPromptNax(m: *dsv41.Dsv41Model) !void {
         const ids = try s.slice(idx, 0, 0, n);
         const wts = try s.slice(weights, 0, 0, n);
         const prompt = try dsv41.moePartial(&s, m, ly, h, ids, wts);
-        const step = if (n <= few_rows.trial_most)
+        const step = if (n <= few_rows.alone_most)
             try dsv41.moeFused(&s, m, ly, h, ids, wts) orelse return error.StepExpertsDeclined
         else
             prompt;
-        for ([_]bool{ true, false }) |release| {
-            few_rows.set(release);
-            try trial.begins(&.{ 1, 90817, 7321, 0, 0, 2, 1, 257 }, 0, pair.agree);
-            for ([_]bool{ false, true }) |on| {
-                try trial.begins(&.{ 11, 12 }, 30000, pair.agree);
-                const got = try dsv41.promptExperts(&s, m, ly, h, ids, wts);
-                try dsv41.evalAll(&.{ step, prompt, got });
-                const extra = release and on and n > 192 and n <= few_rows.trial_most;
-                try testing.expectEqual(if (extra) trial.bit(.prompt_nax) else 0, trial.observed.took);
-                try expectRows("prompt nax", got, n, 0, if ((release and n == 192) or extra) step else prompt);
-            }
-        }
-        if (n <= few_rows.trial_most) {
+        few_rows.set(true);
+        const got = try dsv41.promptExperts(&s, m, ly, h, ids, wts);
+        try dsv41.evalAll(&.{ step, prompt, got });
+        try testing.expectEqual(@as(u32, @intFromBool(n <= few_rows.alone_most)), few_rows.ran);
+        try expectRows("prompt nax", got, n, 0, if (n <= few_rows.alone_most) step else prompt);
+        if (n <= few_rows.alone_most) {
             const diff = try nax.compare(&s, step, prompt, n, @intCast(m.cfg.hidden_size));
             try testing.expect(diff.control > 0.5 and diff.worst < 0.01);
         }
     }
 }
 
-/// `checkPromptEnd`, then a whole prompt of 40 rows with the setting off and on: every layer's experts take the launches it names.
+/// `checkPromptEnd`, then a whole prompt of 40 rows on the reference gathers and on the step launches: every layer's experts take the launches it names.
 pub fn promptEnd(comptime P: type, comptime pack: anytype) !void {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     var rig: Rig(P) = undefined;
@@ -840,8 +826,7 @@ pub fn promptEnd(comptime P: type, comptime pack: anytype) !void {
     defer rig.close();
     try checkPromptEnd(rig.m.mdl);
     try checkPromptNax(rig.m.mdl);
-    try dsv41.checkWideRide(rig.m.mdl);
-    defer few_rows.set(false);
+    defer few_rows.set(true);
     const wide = std.mem.indexOfScalar(usize, &lens, 40).?;
     var out: [2][]const f32 = undefined;
     for (&out, [_]bool{ false, true }) |*o, on| {

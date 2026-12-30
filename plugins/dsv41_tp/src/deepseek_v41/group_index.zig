@@ -1,17 +1,13 @@
 //! The index work of many users' step, a kind of launch at a time: all pool steps, all key appends, all scores, then all picks. The same launches one
-//! user after the other leave the GPU waiting at each user's chain of four. Same words. `DSV41TP_INDEX`, 1 unless set, 0 for none; both Macs must
-//! have the same. Plain steps and rounds with drafts of `least` users and more, and the layers of their next step begun early.
-//! `DSV41TP_INDEX_LONG`, the same way, for the layers in which a user has more keys than one threadgroup picks from.
-//! `DSV41TP_INDEX_SHARED`, 1 unless set, 0 for none: each Mac scores and picks for its own part of the users, and one gather a layer gives both the picks. The work
+//! user after the other leave the GPU waiting at each user's chain of four. Same words. Plain steps and rounds with drafts of `least` users and more, and the layers of their next step begun early.
+//! Each Mac can score and pick for its own users. One gather per layer gives both the picks. The work
 //! grows with the users' texts, the gather does not. The pools and the keys stay whole on both.
 
 const std = @import("std");
-const trial = @import("trial.zig");
 const kit = @import("mlx_serve");
 const mlx = kit.mlx;
 const dsv41 = @import("deepseek_v41.zig");
 const batch = @import("batch.zig");
-const narrow = @import("narrow.zig");
 const dkern = @import("decode/decode.zig");
 
 const A = mlx.mlx_array;
@@ -31,18 +27,19 @@ const most_rows: usize = batch.max_rows;
 pub var most_scores: usize = most_scores_default;
 pub const most_scores_default = 64 << 20;
 
-/// What the ranks compare for a setting that is neither 0 nor 1.
-pub const unknown = narrow.unknown;
+/// Compare the grouped index with the per-user reference and the replicated scores.
+const Reference = if (@import("builtin").is_test) struct {
+    var per_user = false;
+    var long_per_user = false;
+    var replicated = false;
+} else void;
 
-var setting = false;
 /// For tests: the layers whose index work went this way.
 pub var ran: u32 = 0;
 
-var long_setting = false;
 /// The layers with a long user that went this way.
 pub var long_ran: u32 = 0;
 
-var shared_setting = false;
 /// Scores of a layer, rows times keys, that the Mac with more of them must be spared before the users are dealt out: 60 us at the 87 ps a score that a
 /// probe of 8,000 keys gave, against 35 to 50 for a gather.
 pub var least_spared: usize = least_spared_default;
@@ -52,48 +49,22 @@ pub var shared_ran: u32 = 0;
 pub var shared_all: u64 = 0;
 pub var shared_most: u64 = 0;
 
-/// Reads the variable; the load calls it before the ranks compare.
-pub fn read() u8 {
-    const v = std.c.getenv("DSV41TP_INDEX");
-    set(false);
-    setting = narrow.parse(if (v) |p| std.mem.span(p) else null) catch return unknown;
-    return @intFromBool(setting);
-}
-
-/// For tests.
 pub fn set(to: bool) void {
-    setting = to;
+    Reference.per_user = !to;
     ran = 0;
 }
 
-/// `DSV41TP_INDEX_LONG`, behind `read`. One long user otherwise sends the layer back to user by user for all.
-pub fn readLong() u8 {
-    const v = std.c.getenv("DSV41TP_INDEX_LONG");
-    setLong(false);
-    long_setting = narrow.parse(if (v) |p| std.mem.span(p) else null) catch return unknown;
-    return @intFromBool(long_setting);
-}
-
-/// For tests.
 pub fn setLong(to: bool) void {
-    long_setting = to;
+    Reference.long_per_user = !to;
     long_ran = 0;
 }
 
-/// `DSV41TP_INDEX_SHARED`, behind `read`.
-pub fn readShared() u8 {
-    const v = std.c.getenv("DSV41TP_INDEX_SHARED");
-    setShared(false);
-    shared_setting = narrow.parse(if (v) |p| std.mem.span(p) else "1") catch return unknown;
-    return @intFromBool(shared_setting);
-}
-
 pub fn setShared(to: bool) void {
-    shared_setting = to;
+    Reference.replicated = !to;
 }
 
 pub fn serves(slots: usize) bool {
-    return setting and slots >= least;
+    return slots >= least and (!@import("builtin").is_test or !Reference.per_user);
 }
 
 fn dim(x: A, axis: usize) usize {
@@ -181,7 +152,6 @@ fn deal(runs: []Run, g: topk.Geom) bool {
         work[to] += runs[i].work(g);
     }
     if (@min(work[0], work[1]) < least_spared) return false;
-    trial.note(.index_shared);
     shared_ran +%= 1;
     shared_all +%= (work[0] + work[1]) / 1000;
     shared_most +%= @max(work[0], work[1]) / 1000;
@@ -221,7 +191,7 @@ const Layer = struct {
     }
 
     /// The runs of every row of this layer, or null where the index kernels do not take one of them: decided before any state moves, by
-    /// what both ranks hold alike. A run past one threadgroup's keys or with candidate blocks goes with the others by a setting of its own.
+    /// what both ranks hold alike. A run past one threadgroup's keys or with candidate blocks also runs with the other users.
     fn indexRuns(l: *const Layer, buf: []Run) !?[]Run {
         const q = l.all.iq orelse return null;
         const w = l.all.iw orelse return null;
@@ -243,7 +213,7 @@ const Layer = struct {
             }
         }
         if (long) {
-            if (!long_setting) return null;
+            if (@import("builtin").is_test and Reference.long_per_user) return null;
             if (long_ran == 0) kit.log.info("[dsv41-index] {d} users' index work goes by kind with a long chat among them\n", .{l.users.len});
             long_ran +|= 1;
         }
@@ -278,8 +248,8 @@ const Layer = struct {
         var n: usize = 0;
         for (l.users, made) |u, p| {
             const ls = l.cache(u);
-            if (p.idx_k.ctx != null) try appendPooled(l.sc, &ls.idx_k.?, p.idx_k, l.b.slots, &ls.idx_storage);
-            if (p.comp.ctx != null) try appendPooled(l.sc, &ls.comp.?, p.comp, l.b.slots, &ls.comp_storage);
+            if (p.idx_k.ctx != null) try ls.idx_k.?.append(p.idx_k, l.sc.s);
+            if (p.comp.ctx != null) try ls.comp.?.append(p.comp, l.sc.s);
             for ([_]*const dsv41.Rows{ &ls.comp.?, &ls.idx_k.? }) |r| if (r.place()) |x| {
                 at[n] = x;
                 n += 1;
@@ -320,7 +290,7 @@ const Layer = struct {
             n += 1;
         }
         const kept = runs[0..n];
-        if (trial.enabled(.index_shared, shared_setting) and l.m.tp.size == ranks and deal(kept, l.g)) {
+        if ((!@import("builtin").is_test or !Reference.replicated) and l.m.tp.size == ranks and deal(kept, l.g)) {
             // This rank's own to the front, in their order.
             const own = try l.sc.a.alloc(Run, n);
             defer l.sc.a.free(own);
@@ -475,31 +445,6 @@ pub fn reads(sc: *Scope, m: *Model, b: *batch.Step, li: usize, all: *const dsv41
     return true;
 }
 
-/// A recycled buffer can be a page larger than the rounded request. MLX allows
-/// one page beyond logical bytes for donation. Only pad a buffer seen moving
-/// at fixed capacity, without waiting or keeping a reference across the append.
-fn appendPooled(sc: *Scope, r: *dsv41.Rows, x: A, slots: usize, last: *dsv41.LState.Storage) !void {
-    if (slots < 20 or !@import("round_forms.zig").on(.pool_pages) or r.dtype != .bfloat16 or
-        (r.width != 128 and r.width != 512) or dim(x, 0) == 0) return r.append(x, sc.s);
-    const buf = r.array();
-    if (buf.ctx == null) return r.append(x, sc.s);
-    const cap = dim(buf, 0);
-    const per_page = @divExact(16384, r.width * 2);
-    const pad = std.mem.alignForward(usize, cap, per_page) - cap;
-    if (pad == 0 or !mlx.arrayIsAvailable(buf)) return r.append(x, sc.s);
-    const address = @intFromPtr(mlx.mlx_array_data_uint8(buf) orelse return r.append(x, sc.s));
-    const moved = last.cap == cap and last.address != address;
-    last.* = .{ .address = address, .cap = cap };
-    try r.append(x, sc.s);
-    if (!moved) return;
-    const at = r.place() orelse return;
-    if (dim(at.*, 0) != cap) return;
-    // Keep every old word for all holders and their views. Only unused capacity grows.
-    const spare = try sc.zeros(&.{ @intCast(pad), @intCast(r.width) }, .bfloat16);
-    dsv41.hold(at, try sc.concat(&.{ at.*, spare }, 0));
-    trial.note(.pool_pages);
-}
-
 fn usersOf(b: *const batch.Step, buf: []User) []const User {
     var n: usize = 0;
     var k: usize = 0;
@@ -511,64 +456,10 @@ fn usersOf(b: *const batch.Step, buf: []User) []const User {
     return buf[0..n];
 }
 
-test "dsv41_tp group index: 8 users and more, and none with the setting off" {
-    defer set(false);
+test "dsv41_tp group index: 8 users and more, and the per-user reference" {
+    defer set(true);
     for ([_]bool{ false, true }) |x| {
         set(x);
         for (1..batch.max_states + 1) |n| try std.testing.expectEqual(x and n >= 8, serves(n));
-    }
-}
-
-test "dsv41_tp copies: group pool pages keep a snapshot, rewind and a second writer exact" {
-    const forms = @import("round_forms.zig");
-    const saved = forms.current();
-    defer forms.use(saved);
-    const t = std.testing;
-    const s = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(s);
-    var sc = Scope.init(t.allocator, s);
-    defer sc.deinit();
-    for ([_]usize{ 128, 512 }) |width| {
-        const seed = try sc.ones(&.{ 67, @intCast(width) }, .bfloat16);
-        const zero = try sc.zeros(&.{ 1, @intCast(width) }, .bfloat16);
-        var r: dsv41.Rows = .{ .width = width, .dtype = .bfloat16 };
-        defer r.deinit();
-        forms.use(0);
-        var storage: dsv41.LState.Storage = .{};
-        try appendPooled(&sc, &r, seed, 28, &storage);
-        try t.expectEqual(67, dim(r.array(), 0));
-        var kept = try r.hold(.kept);
-        defer kept.deinit();
-        forms.set(&.{.pool_pages});
-        try appendPooled(&sc, &r, zero, 1, &storage);
-        try t.expectEqual(83, dim(r.array(), 0));
-        // A non-page capacity alone must not trigger a copy of the chat. A live
-        // old view here prevents donation, so the next round has evidence of a move.
-        const old = try sc.keep(try r.view(r.used, sc.s));
-        try dsv41.evalAll(&.{old});
-        try appendPooled(&sc, &r, zero, 28, &storage);
-        try t.expectEqual(83, dim(r.array(), 0));
-        try dsv41.evalAll(&.{r.array()});
-        try t.expect(mlx.mlx_array_data_uint8(old).? != mlx.mlx_array_data_uint8(r.array()).?);
-        try appendPooled(&sc, &r, zero, 28, &storage);
-        const cap = dim(r.array(), 0);
-        try t.expectEqual(0, cap * width * 2 % 16384);
-        try t.expect(cap >= 83 and (cap - 83) * width * 2 < 16384);
-        try t.expectEqual(70, r.used);
-        r.used = 68;
-        try appendPooled(&sc, &r, try sc.slice(seed, 0, 0, 1), 28, &storage);
-        try t.expectEqual(cap, dim(r.array(), 0));
-        var fork = try kept.hold(.live);
-        defer fork.deinit();
-        var branch: dsv41.LState.Storage = .{};
-        try appendPooled(&sc, &fork, zero, 28, &branch);
-        for ([_]*const dsv41.Rows{ &kept, &fork, &r }, [_]usize{ 67, 68, 69 }) |rows, n| {
-            try t.expectEqual(n, rows.used);
-            const v = try sc.keep(try rows.view(n, sc.s));
-            const bits = try sc.view(v, .uint16);
-            try dsv41.evalAll(&.{bits});
-            const p = mlx.mlx_array_data_uint16(bits) orelse return error.NoData;
-            for (p[0 .. n * width], 0..) |w, j| try t.expectEqual(@as(u16, if (j / width == 67) 0 else 0x3f80), w);
-        }
     }
 }
