@@ -671,8 +671,8 @@ fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u
     sp.late = late;
     var b: Step = .{ .slots = slots, .states = states, .at = at[0..N], .sp = &sp, .targets = targets };
     defer b.deinit();
-    // A round inside a prompt's chunk hands its layers over in two parts, each with its own launches.
-    b.mix_wait = useMixWait(&m.batch, slots, N, chunk != null);
+    // A round inside a prompt's chunk hands its layers over in two parts, each with its own launches: the mix beside the sum only where asked.
+    b.mix_wait = useMixWait(&m.batch, slots, N, chunk != null and !ride_rounds.mixes());
     if (begun) |g| {
         dsv41.hold(&sp.xs[0], g.x);
         dsv41.hold(&sp.pres[0], g.pre);
@@ -703,9 +703,14 @@ fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u
         var ride: Ride = .{ .m = m, .gpa = gpa, .b = &b, .few = few, .ev = &ev, .behind = &behind };
         defer ride.close();
         var rider: ride_rounds.Rider = .{ .ctx = &ride, .rows = N, .front = &Ride.front, .back = &Ride.back };
+        // A round of few rows hands its layers over further apart.
+        if (!few and ride_rounds.goesAhead()) rider.ahead = &Ride.ahead;
+        ride.rider = &rider;
         m.rider = &rider;
         defer m.rider = null;
         try c.go();
+        // An attention that went ahead for a layer the chunk then did not share: built again below, its rows would be appended twice.
+        if (ride.sc != null) return error.Dsv41RideAheadLeft;
         from = rider.next;
         ride_rounds.note(N, from, m.n_layers);
     }
@@ -771,6 +776,11 @@ pub fn mixesBeside(k: *const Kernels, n: usize) bool {
     return k.pair_mix and useWideHc(k, n);
 }
 
+/// Whether a round of `slots` requests and `n` rows on its own has the mix beside the sum: what `ride_rounds.mixes` can give a riding one.
+pub fn mixServes(m: *const Model, slots: usize, n: usize) bool {
+    return useMixWait(&m.batch, slots, n, false);
+}
+
 fn canPrepare(m: *const Model, next: usize) bool {
     if (next >= m.n_layers) return false;
     // Engram changes the stream before its norm.
@@ -779,13 +789,21 @@ fn canPrepare(m: *const Model, next: usize) bool {
 }
 
 /// `local` summed over the ranks, and `x`'s mix by `hc` in `out`, made while the link works.
-pub fn sumAndMix(sc: *Scope, m: *const Model, local: A, x: A, hc: *const dsv41.Hc, out: *Split) !A {
+/// `now`: as `linkSum`.
+pub fn sumAndMix(sc: *Scope, m: *const Model, local: A, x: A, hc: *const dsv41.Hc, out: *Split, now: bool) !A {
     // Only the first sibling crosses to the CPU. The second can start the mix
     // behind its flag without reading the sum or waiting for it.
     const pair = try sc.beside(local, x);
-    const sum = try dsv41.tpDecodeSum(sc, m, pair[0]);
+    const sum = try linkSum(sc, m, pair[0], now);
     out.* = try dsv41.hcMixSplitWide(sc, m, pair[1], hc, try dsv41.hcEps(sc, m));
+    // The sum's reader comes with a later launch, which must not take the mix along behind its wait.
+    if (now) try dsv41.asyncEvalAll(&.{ out.pre, out.post, out.comb });
     return sum;
+}
+
+/// A round's rows summed over the ranks. `now`: the sum starts with what it reads, before anything submitted later; else with the launch that reads it.
+fn linkSum(sc: *Scope, m: *const Model, x: A, now: bool) !A {
+    return if (now) dsv41.tpDecodeSumNow(sc, m, x) else dsv41.tpDecodeSum(sc, m, x);
 }
 
 /// The layers from `behind` up to `end`, all built, go to the GPU.
@@ -812,6 +830,9 @@ const Ride = struct {
     /// The layer between its two parts.
     sc: ?Scope = null,
     ffn: [7]A = undefined,
+    rider: *const ride_rounds.Rider = undefined,
+    /// Both parts of a layer take the same form: `layer`'s `prepare`.
+    prepare: bool = false,
 
     fn close(r: *Ride) void {
         if (r.sc) |*sc| sc.deinit();
@@ -820,19 +841,35 @@ const Ride = struct {
 
     fn front(ctx: *anyopaque, li: usize) anyerror![3]A {
         const r: *Ride = @ptrCast(@alignCast(ctx));
+        // What `ahead` built waits here.
+        if (r.sc == null) try r.start(li, false);
+        return r.ffn[4..7].*;
+    }
+
+    fn ahead(ctx: *anyopaque, li: usize) anyerror!void {
+        const r: *Ride = @ptrCast(@alignCast(ctx));
+        try r.start(li, true);
+        ride_rounds.noteAhead();
+    }
+
+    /// `now`: the attention's sum starts at once, and the experts' input behind it stays for later launches.
+    fn start(r: *Ride, li: usize, now: bool) !void {
         std.debug.assert(r.sc == null);
         if (r.behind.* < li and !r.few) try handOver(r.gpa, r.b, r.ev, r.behind, li);
         try r.b.sp.sendEngram(li);
         r.sc = Scope.init(r.gpa, r.m.s);
-        r.ffn = try toExperts(&r.sc.?, r.m, r.b, li, false);
-        return r.ffn[4..7].*;
+        r.prepare = r.b.mix_wait and canPrepare(r.m, li + 1);
+        if (r.prepare) ride_rounds.noteMix();
+        r.ffn = try toExperts(&r.sc.?, r.m, r.b, li, r.prepare, now);
     }
 
     fn back(ctx: *anyopaque, li: usize, part: A, now: bool) anyerror!void {
         const r: *Ride = @ptrCast(@alignCast(ctx));
         defer r.close();
-        try behindExperts(&r.sc.?, r.m, r.b, li, r.ffn[0..4], part, false);
-        if (now and dsv41.handsOver(r.m, r.few, li)) try handOver(r.gpa, r.b, r.ev, r.behind, li + 1);
+        // Where the next layer goes ahead, the round's sum starts here and `ahead` hands over what reads it: the prompt's sum then waits for neither.
+        const leads = r.rider.leads;
+        try behindExperts(&r.sc.?, r.m, r.b, li, r.ffn[0..4], part, r.prepare, leads);
+        if (now and !leads and dsv41.handsOver(r.m, r.few, li)) try handOver(r.gpa, r.b, r.ev, r.behind, li + 1);
     }
 };
 
@@ -842,7 +879,7 @@ fn layer(sc: *Scope, m: *Model, b: *Step, li: usize, overlap: bool) !void {
     const ly = &m.layers[li];
     const sp = b.sp;
     const prepare = b.mix_wait and canPrepare(m, li + 1);
-    const p = try toExperts(sc, m, b, li, prepare);
+    const p = try toExperts(sc, m, b, li, prepare, false);
     const experts = (if (m.batch.moe_nax != null and sp.L > dsv41.tp_moe_cap) try expertRows(sc, m, ly, p[4..7], dkern.moe_nax.max_rows) else null) orelse
         try expertRows(sc, m, ly, p[4..7], dsv41.tp_moe_cap) orelse
         (if (sp.L > dkern.moe_fp4.max_rows) try expertRows(sc, m, ly, p[4..7], dkern.moe_fp4.max_rows) else null) orelse
@@ -853,12 +890,12 @@ fn layer(sc: *Scope, m: *Model, b: *Step, li: usize, overlap: bool) !void {
         round_gaps.mark(.experts);
         try sp.sendEngram(li);
     }
-    try behindExperts(sc, m, b, li, p[0..4], experts, prepare);
+    try behindExperts(sc, m, b, li, p[0..4], experts, prepare, false);
 }
 
 /// Layer `li` up to its experts, as `ffnIn` leaves it: the FFN's stream and mix, then the experts' input, routes and weights.
-/// `prepare`: the mix waits behind the experts' sum, for `behindExperts` with the same.
-fn toExperts(sc: *Scope, m: *Model, b: *Step, li: usize, prepare: bool) ![7]A {
+/// `prepare`: the mix waits behind the experts' sum, for `behindExperts` with the same. `now`: the attention's sum starts at once (`linkSum`).
+fn toExperts(sc: *Scope, m: *Model, b: *Step, li: usize, prepare: bool, now: bool) ![7]A {
     const x = try engramIn(sc, m, b.sp, li);
     if (b.targets > 0) if (m.dspark.?.target(li)) |t| {
         dsv41.hold(&b.main[t], try dspark.mainRow(sc, m, x));
@@ -866,24 +903,25 @@ fn toExperts(sc: *Scope, m: *Model, b: *Step, li: usize, prepare: bool) ![7]A {
     var sa: Split = undefined;
     const ao = try fusedAttention(sc, m, b, li, x, &sa) orelse try rowAttention(sc, m, b, li, x, &sa);
     const sum = if (b.attn_h.ctx != null)
-        try sumAndMix(sc, m, ao, x, &m.layers[li].hc_attn, &sa)
+        try sumAndMix(sc, m, ao, x, &m.layers[li].hc_attn, &sa, now)
     else
-        try dsv41.tpDecodeSum(sc, m, ao);
+        try linkSum(sc, m, ao, now);
     return ffnInputs(sc, m, li, x, try ablation.attn(sc, m, li, sum), &sa, b.slots, prepare);
 }
 
 /// The layer's end: the ranks' parts summed and folded into the stream, `ffn` as `toExperts` left its first four.
-fn behindExperts(sc: *Scope, m: *const Model, b: *Step, li: usize, ffn: *const [4]A, experts: A, prepare: bool) !void {
+/// `now`: the sum starts at once.
+fn behindExperts(sc: *Scope, m: *const Model, b: *Step, li: usize, ffn: *const [4]A, experts: A, prepare: bool, now: bool) !void {
     const sp = b.sp;
     if (prepare) {
         var sf: Split = undefined;
-        const mixed = try sumAndMix(sc, m, experts, ffn[0], &m.layers[li].hc_ffn, &sf);
+        const mixed = try sumAndMix(sc, m, experts, ffn[0], &m.layers[li].hc_ffn, &sf, now);
         const next = try dsv41.hcExpandNormLaunch(sc, m, ffn[0], mixed, &sf, sf.pre, m.layers[li + 1].attn_norm, try dsv41.hcEps(sc, m));
         dsv41.hold(&sp.xs[0], next.x1);
         dsv41.hold(&sp.pres[0], sf.pre);
         dsv41.hold(&b.attn_h, next.h);
     } else {
-        const mixed = try dsv41.tpDecodeSum(sc, m, experts);
+        const mixed = try linkSum(sc, m, experts, now);
         dsv41.hold(&sp.xs[0], try dsv41.hcExpand(sc, ffn[0], mixed, &.{ .pre = ffn[1], .post = ffn[2], .comb = ffn[3] }));
         dsv41.hold(&sp.pres[0], ffn[1]);
         dsv41.hold(&b.attn_h, none);
@@ -1525,11 +1563,11 @@ pub fn checkMixWait(b: anytype) !void {
         const a = try dsv41.tpDecodeSum(&sc, m, ao);
         const ff = try dsv41.hcExpandNormLaunch(&sc, m, xs, a, &pa.sp, pa.sp.pre, wf, eps);
         var after_x: Split = undefined;
-        const got_y = try sumAndMix(&sc, m, ex, x, &mixes[0], &after_x);
+        const got_y = try sumAndMix(&sc, m, ex, x, &mixes[0], &after_x, false);
         const got = try dsv41.hcExpandNormLaunch(&sc, m, x, got_y, &after_x, after_x.pre, wa, eps);
         try dsv41.asyncEvalAll(&.{ got.x1, after_x.pre });
         var after_a: Split = undefined;
-        const got_a = try sumAndMix(&sc, m, ao, got.x1, &mixes[1], &after_a);
+        const got_a = try sumAndMix(&sc, m, ao, got.x1, &mixes[1], &after_a, false);
         const got_ff = try dsv41.hcExpandNormLaunch(&sc, m, got.x1, got_a, &after_a, after_a.pre, wf, eps);
         try same(&.{ y, sf.pre, sf.post, sf.comb, xs, pa.h, a, pa.sp.pre, pa.sp.post, pa.sp.comb, ff.x1, ff.h }, &.{
             got_y, after_x.pre, after_x.post, after_x.comb, got.x1, got.h, got_a, after_a.pre, after_a.post, after_a.comb, got_ff.x1, got_ff.h,

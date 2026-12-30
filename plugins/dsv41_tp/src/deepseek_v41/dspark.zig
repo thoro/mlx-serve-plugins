@@ -385,11 +385,11 @@ fn layerStages(sc: *Scope, m: *Model, states: []const *State, emb: A, copies: A)
         const roped = try dsv41.rowsRoped(sc, m, ly, m.rope_plain.fwd, h, pos);
         const ao = try wideHeads(sc, m, ly, states, si, roped orelse try dsv41.qkvRows(sc, m, ly, h), roped != null, pos);
         var sa: dsv41.Split = undefined;
-        const y = try batch.sumAndMix(sc, m, try sc.astype(ao, m.act), x, &ly.hc_attn, &sa);
+        const y = try batch.sumAndMix(sc, m, try sc.astype(ao, m.act), x, &ly.hc_attn, &sa, false);
         const mid = try dsv41.hcExpandNormLaunch(sc, m, x, y, &sa, sa.pre, ly.ffn_norm, eps);
         const experts = try stageExperts(sc, m, ly, states.len, mid.h);
         var sf: dsv41.Split = undefined;
-        const mixed = try batch.sumAndMix(sc, m, try sc.astype(experts, m.act), mid.x1, &ly.hc_ffn, &sf);
+        const mixed = try batch.sumAndMix(sc, m, try sc.astype(experts, m.act), mid.x1, &ly.hc_ffn, &sf, false);
         if (si + 1 == stages.len) {
             x = try dsv41.hcExpand(sc, mid.x1, mixed, &sf);
             try dsv41.asyncEvalAll(&.{ x, sf.pre });

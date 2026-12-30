@@ -1816,6 +1816,7 @@ fn run(m: *Model, slot: u32, ids: []const u32, pos: usize, want: abi.Logits, who
                 const host = if (pics.keys.len == 0) companyFor(m, st, company, end - at) else null;
                 if (host) |c| {
                     try last.inCompany(c, at != 0, m.ahead.picked);
+                    if (ride_rounds.ran[0] != before) ride_rounds.noteChunk(end - at);
                 } else try last.extend(chunk);
                 joined = last.logits;
             } else try dsv41.extendPrompt(mdl, gpa, st, ids[at..end], prefix + 1 - end, chunk);
@@ -2699,6 +2700,14 @@ test "dsv41_tp ride rounds: the same on the release kernels" {
     try pair_test.rideRounds(Driven, fixture.v41ReleaseDsparkFiles, "fixtures/ride_rounds_release.bin");
 }
 
+test "dsv41_tp ride ahead: a round's next attention in the wait for a shared prompt's sum changes no bit and one place on the link" {
+    try pair_test.rideAhead(Driven, fixture.v41EngramDsparkFiles, false);
+}
+
+test "dsv41_tp ride ahead: the same on the release kernels" {
+    try pair_test.rideAhead(Driven, fixture.v41ReleaseDsparkFiles, true);
+}
+
 test "dsv41_tp ride rounds: the measure lets rounding pass" {
     try pair_test.rideRoundsRounded(Driven, fixture.v41EngramDsparkFiles, "fixtures/ride_rounds_engram.bin", 1);
 }
@@ -2733,6 +2742,48 @@ test "dsv41_tp drafts: a wide group's stages in the trunk's launches leave the s
 
 test "dsv41_tp drafts: the same with the release's kept queries and keys" {
     try draft_test.layered(Driven, fixture.v41ReleaseDsparkFiles, true);
+}
+
+test "dsv41_tp pairs: draft output keeps the same words with and without draft layers across blocks" {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !int8_head.available()) return error.SkipZigTest;
+    const saved = round_forms.current();
+    defer round_forms.use(saved);
+    round_forms.set(&.{ .draft_layers, .draft_out });
+    var rig: batch_test.Rig(Driven) = undefined;
+    try rig.open(fixture.v41ReleaseDsparkFiles, 0, true);
+    defer rig.close();
+    const m = rig.m.mdl;
+    const n = 14;
+    var states: [n]*dsv41.State = undefined;
+    defer for (0..n) |i| rig.release(@intCast(i + 1));
+    var ids: [n * 3]u32 = undefined;
+    for (&ids, 0..) |*id, i| id.* = @intCast((37 * i + 5) % 96);
+    for (&states, 0..) |*st, i| {
+        const slot: u32 = @intCast(i + 1);
+        _ = try rig.call(.prefill, &.{slot}, &.{0}, ids[0 .. 8 + i]);
+        st.* = rig.m.slots.get(slot).?;
+    }
+    try dspark.catchUp(m, gpa, &states);
+    var sc = dsv41.Scope.init(gpa, m.s);
+    defer sc.deinit();
+    const tokens: []const u32 = &ids;
+    const emb = try m.embed.rows(&sc, try sc.ints(@ptrCast(tokens), &.{ids.len}), m.act);
+    _ = trial.begin("1");
+    defer _ = trial.begin(null);
+    const agree = struct {
+        fn both(_: trial.Words) !void {}
+    }.both;
+    try trial.begins(&.{ 1, 90817, 7321, 10, 0, 5, 1025, 1057, 1, 33, 1025 }, 0, agree);
+    var out: [5]A = undefined;
+    for (&out, [_]u16{ 1024, 1056, 0, 32, 1024 }) |*x, want| {
+        for (0..10) |_| trial.round(n);
+        // As in draft_test.layered, force the stage path on the smaller fixture.
+        x.* = try dspark.stream(&sc, m, &states, emb, null, round_forms.on(.draft_layers));
+        try testing.expectEqual(want, trial.observed.took);
+    }
+    try testing.expect(try pair_test.same(out[0], out[1]));
+    try testing.expect(try pair_test.same(out[2], out[3]));
+    try testing.expect(try pair_test.same(out[0], out[4]));
 }
 
 test "dsv41_tp drafts: a rewind leaves the state the kept rows alone leave" {

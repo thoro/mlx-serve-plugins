@@ -24,6 +24,9 @@ pub const Company = if (@hasDecl(abi, "Company")) abi.Company else extern struct
 /// Changed by tests alone.
 pub var least_writers: usize = 8;
 pub var least_rows: usize = 256;
+/// The fewest rows with a trial's bit `ride_short`: the experts that a short prompt and the round both read are then read once. Fewer rows run a
+/// step's launches, where no round can join.
+const shortest = 17;
 
 /// What the ranks compare for a setting that is neither 0 nor 1.
 pub const unknown = narrow.unknown;
@@ -48,6 +51,8 @@ fn configure(v: ?[]const u8) u8 {
 pub fn set(to: bool) void {
     setting = to;
     ran = .{ 0, 0 };
+    went_ahead = 0;
+    mixed = 0;
 }
 
 pub fn on() bool {
@@ -73,6 +78,53 @@ fn configureHalf(v: ?[]const u8) u8 {
 pub fn setHalf(to: bool) void {
     half = to;
     half_layers.store(0, .monotonic);
+}
+
+/// Whether a riding round's next attention goes to the GPU behind the prompt's sum, in whose wait it runs, and not behind the prompt's own attention.
+/// The launches are the same. Until a load has shown it, only a trial's bit asks. Changed by tests alone.
+pub var ahead_setting = false;
+/// The layers of riding rounds whose attention went ahead.
+pub var went_ahead: u32 = 0;
+
+pub fn goesAhead() bool {
+    return trial.enabled(.ride_ahead, ahead_setting);
+}
+
+pub fn noteAhead() void {
+    went_ahead +|= 1;
+    trial.note(.ride_ahead);
+}
+
+/// Whether a riding round keeps the streams' mix beside the link's sum, as a round alone has it (round_forms `mix_wait`): 2.1 ms a round there.
+/// Until a load has shown it inside a prompt's pass, only a trial's bit asks. Changed by tests alone.
+pub var mix_setting = false;
+/// The layers of riding rounds that took that form.
+pub var mixed: u32 = 0;
+
+pub fn mixes() bool {
+    return trial.enabled(.ride_mix, mix_setting);
+}
+
+pub fn noteMix() void {
+    mixed +|= 1;
+    trial.note(.ride_mix);
+}
+
+test "dsv41_tp ride mix: a riding round keeps the mix beside the sum only where a trial's mask asks" {
+    const t = std.testing;
+    const agree = struct {
+        fn same(_: trial.Words) anyerror!void {}
+    }.same;
+    defer _ = trial.begin(null);
+    _ = trial.begin(null);
+    try t.expect(!mixes());
+    _ = trial.begin("1");
+    try t.expect(!mixes());
+    try trial.begins(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 2, trial.bit(.index_shared) | trial.bit(.ride_mix), trial.bit(.index_shared) }, 0, agree);
+    for (0..4) |i| {
+        trial.round(28);
+        try t.expectEqual(i % 2 == 0, mixes());
+    }
 }
 
 /// Only a short cut supplies a parent. Limit the joint call to the original
@@ -149,7 +201,13 @@ test "dsv41_tp ride wide: only a shortage of padding within both bounds, indepen
 
 /// Whether a prompt's last chunk of `rows` rows asks for a round of `writers` requests.
 pub fn asks(writers: usize, rows: usize) bool {
-    return writers >= least_writers and rows >= least_rows and on();
+    const least = if (trial.enabled(.ride_short, false)) @min(shortest, least_rows) else least_rows;
+    return writers >= least_writers and rows >= least and on();
+}
+
+/// A round rode in a prompt's chunk of `rows` rows.
+pub fn noteChunk(rows: usize) void {
+    if (rows < least_rows) trial.note(.ride_short);
 }
 
 /// A round of `rows` rows that a prompt's chunk took through `rode` of `layers` layers.
@@ -170,7 +228,61 @@ pub const Rider = struct {
     front: *const fn (ctx: *anyopaque, li: usize) anyerror![3]A,
     /// This rank's expert part of the round's rows: the layer's end. `now`: it goes to the GPU at once, else with the next layer's front.
     back: *const fn (ctx: *anyopaque, li: usize, part: A, now: bool) anyerror!void,
+    /// Hands layer `li`, the next one, to the GPU up to its attention's sum; its `front` then has the rest. Null: `front` builds all of it.
+    ahead: ?*const fn (ctx: *anyopaque, li: usize) anyerror!void = null,
+    /// `ahead` follows this layer's `back`, which sends the round's sum alone: the link has it in front of the prompt's.
+    leads: bool = false,
+
+    /// Before the experts of the prompt's layer `li`. `open`: the prompt's sum starts at once, and its next layer asks for the round again.
+    pub fn lead(r: *Rider, li: usize, open: bool) void {
+        r.leads = open and r.ahead != null and r.next == li;
+    }
+
+    /// Behind the start of the prompt's sum at layer `li`.
+    pub fn follow(r: *Rider, li: usize) !void {
+        if (!r.leads) return;
+        r.leads = false;
+        std.debug.assert(r.next == li + 1);
+        try r.ahead.?(r.ctx, li + 1);
+    }
 };
+
+test "dsv41_tp ride ahead: the next attention follows once behind a sum that starts at once, and only at the layer the round waits at" {
+    const t = std.testing;
+    const Round = struct {
+        went: [4]u8 = @splat(0),
+
+        fn front(_: *anyopaque, _: usize) anyerror![3]A {
+            return error.Unasked;
+        }
+        fn back(_: *anyopaque, _: usize, _: A, _: bool) anyerror!void {
+            return error.Unasked;
+        }
+        fn ahead(ctx: *anyopaque, li: usize) anyerror!void {
+            const r: *@This() = @ptrCast(@alignCast(ctx));
+            r.went[li] += 1;
+        }
+    };
+    var round: Round = .{};
+    var rider: Rider = .{ .ctx = &round, .rows = 3, .front = &Round.front, .back = &Round.back };
+    // Without the form, behind a sum that waits, and at another layer than the round's nothing goes ahead.
+    for ([_]struct { bool, usize, bool }{ .{ false, 0, true }, .{ true, 0, false }, .{ true, 1, true } }) |c| {
+        rider.ahead = if (c[0]) &Round.ahead else null;
+        rider.next = 0;
+        rider.lead(c[1], c[2]);
+        try t.expect(!rider.leads);
+        rider.next += 1;
+        try rider.follow(c[1]);
+    }
+    try t.expectEqual([4]u8{ 0, 0, 0, 0 }, round.went);
+    rider.next = 0;
+    for (0..3) |li| {
+        rider.lead(li, li < 2);
+        rider.next += 1;
+        for (0..2) |_| try rider.follow(li);
+    }
+    try t.expectEqual([4]u8{ 0, 1, 1, 0 }, round.went);
+}
 
 /// A prompt's last chunk, which the next round's trunk runs inside itself, or whoever holds it afterwards.
 pub const Chunk = struct {
@@ -209,6 +321,34 @@ test "dsv41_tp ride rounds: on unless set to zero, for many writers and a prompt
     try t.expect(asks(28, 3000));
     try t.expectEqual(unknown, configure("2"));
     try t.expect(!asks(28, 3000));
+}
+
+test "dsv41_tp ride short: a chunk of 17 rows and more asks for a round only where a trial's mask says so" {
+    const t = std.testing;
+    const agree = struct {
+        fn same(_: trial.Words) anyerror!void {}
+    }.same;
+    defer _ = trial.begin(null);
+    defer set(true);
+    set(true);
+    _ = trial.begin("1");
+    try t.expect(!asks(28, least_rows - 1));
+    const on_mask = trial.bit(.index_shared) | trial.bit(.ride_short);
+    try trial.begins(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 2, on_mask, trial.bit(.index_shared) }, 0, agree);
+    for (0..4) |i| {
+        trial.round(28);
+        const short = i % 2 == 0;
+        for (0..2 * least_rows) |rows| try t.expectEqual(rows >= @as(usize, if (short) 17 else 256), asks(28, rows));
+        try t.expect(!asks(least_writers - 1, 200));
+        // Only a short chunk's round is this form's.
+        noteChunk(least_rows);
+        try t.expectEqual(0, trial.observed.took);
+        noteChunk(least_rows - 1);
+        try t.expectEqual(if (short) trial.bit(.ride_short) else 0, trial.observed.took);
+    }
+    set(false);
+    trial.round(28);
+    try t.expect(!asks(28, 200));
 }
 
 test "dsv41_tp ride rounds: a prompt's chunk runs once, inside the round or behind it, and never again after a failure" {
