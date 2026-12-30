@@ -28,10 +28,10 @@ pub const magic = [2]u32{ 90817, 7321 };
 const head = 6;
 pub const most_masks = 512;
 /// `route_scan`: the way to a prompt's experts, the kit's wide scan and the two products of the rows beside the router; and
-/// the stream mix in the text that wide rounds have.
+/// the stream mix in the text that wide rounds have. A round of 9 to 384 rows has those two products beside the router, too.
 /// `rows_first`: a prompt's pass sends the tables' rows and its first launch off before the rest of its first layer is built.
-pub const Lever = enum(u4) { host_places = 0, read_once = 1, prompt_blocks = 2, index_share = 3, rows_first = 4, read_wide = 5, few_rows = 6, route_scan = 7, expert_codes = 8, absorb_four = 9, expert_words = 10, engram_rows = 11, wide_products = 13, draft_halves = 14 };
-const every: u32 = 0b1111111 | 1 << 7 | 1 << 8 | 1 << 9 | 1 << 10 | 1 << 11 | 1 << 13 | 1 << 14 | 1 << 15;
+pub const Lever = enum(u4) { host_places = 0, read_once = 1, prompt_blocks = 2, index_share = 3, rows_first = 4, read_wide = 5, few_rows = 6, route_scan = 7, expert_codes = 8, absorb_four = 9, expert_words = 10, engram_rows = 11, expert_twice = 12, wide_products = 13, draft_halves = 14 };
+const every: u32 = 0b1111111 | 1 << 7 | 1 << 8 | 1 << 9 | 1 << 10 | 1 << 11 | 1 << 12 | 1 << 13 | 1 << 14 | 1 << 15;
 
 const State = struct {
     listens: bool = false,
@@ -74,9 +74,12 @@ pub fn load(once: *bool, share: *bool, wide: *bool) void {
     engram.many_rows = false;
     route_sort.scan_wide = false;
     experts.products_first = false;
+    experts.beside_router.on = false;
+    experts.beside_router.layers = 0;
     streams.prompt_pairs = false;
     drafter.halves_from = null;
     products.mlx_from = products.lane_rows + 1;
+    experts.twice_from = null;
     experts.words.load();
     const made = &experts.words.made;
     if (made.groups > 0) log.info("hy41_tp: {d} groups of the experts have scale and bias in one word, {d} have not\n", .{ made.groups - made.apart, made.apart });
@@ -90,7 +93,7 @@ pub fn load(once: *bool, share: *bool, wide: *bool) void {
         .read_wide = if (once.* and wide.*) wide else null,
     };
     const no = " (not allowed)";
-    if (both) log.info("[trial] host_places=0 read_once=1{s} prompt_blocks=2 index_share=3{s} rows_first=4 read_wide=5{s} few_rows=6 route_scan=7 expert_codes=8 expert_words=10 engram_rows=11 absorb_four=9 wide_products=13 draft_halves=14 dummy=15\n", .{ if (once.*) "" else no, if (share.*) "" else no, if (st.read_wide != null) "" else no });
+    if (both) log.info("[trial] host_places=0 read_once=1{s} prompt_blocks=2 index_share=3{s} rows_first=4 read_wide=5{s} few_rows=6 route_scan=7 expert_codes=8 expert_words=10 engram_rows=11 absorb_four=9 wide_products=13 draft_halves=14 expert_twice=12 dummy=15\n", .{ if (once.*) "" else no, if (share.*) "" else no, if (st.read_wide != null) "" else no });
 }
 
 fn apply() void {
@@ -106,9 +109,11 @@ fn apply() void {
     single.codes = st.now & 1 << 8 != 0;
     route_sort.scan_wide = st.now & 1 << 7 != 0;
     experts.products_first = route_sort.scan_wide;
+    experts.beside_router.on = route_sort.scan_wide;
     streams.prompt_pairs = route_sort.scan_wide;
     engram.many_rows = st.now & 1 << 11 != 0;
     experts.words.on = st.now & 1 << 10 != 0;
+    experts.twice_from = if (st.now & 1 << 12 != 0) experts.twice_rows else null;
     drafter.halves_from = if (st.now & 1 << 14 != 0) drafter.many else null;
     products.mlx_from = if (st.now & 1 << 13 != 0) products.mlx_wide else products.lane_rows + 1;
 }
@@ -158,6 +163,7 @@ pub fn round(fs: []const kit.abi.plugin.Forward) void {
 pub fn ended(rank: u32, lanes: anytype, outs: []const kit.abi.plugin.ForwardOut) void {
     if (!st.open) return;
     st.open = false;
+    tally(lanes, outs).tell(rank, st.seq);
     const end = clock.nowUsMonotonic(io.io());
     var rows: usize = 0;
     var tokens: usize = 0;
@@ -184,6 +190,42 @@ pub fn ended(rank: u32, lanes: anytype, outs: []const kit.abi.plugin.ForwardOut)
     st.reads = 0;
     st.read_rows = 0;
     st.seq += 1;
+}
+
+/// How many requests of a round read 0 to 7 of the drafter's guesses, and how many of each kept all they read. A request that reads all the drafter
+/// made for it and keeps them could have kept more: the count says what deeper blocks for such requests are worth.
+const Tally = struct {
+    read: [8]u32 = @splat(0),
+    whole: [8]u32 = @splat(0),
+
+    fn tell(t: Tally, rank: u32, seq: u32) void {
+        const r, const w = .{ t.read, t.whole };
+        log.info("[hy-lanes] rank={d} seq={d} read={d},{d},{d},{d},{d},{d},{d},{d} whole={d},{d},{d},{d},{d},{d},{d},{d}\n", .{ rank, seq, r[0], r[1], r[2], r[3], r[4], r[5], r[6], r[7], w[0], w[1], w[2], w[3], w[4], w[5], w[6], w[7] });
+    }
+};
+
+fn tally(lanes: anytype, outs: []const kit.abi.plugin.ForwardOut) Tally {
+    var t: Tally = .{};
+    for (lanes, outs) |*l, *out| {
+        if (l.draw_row == null) continue;
+        const n = @min(l.n, 7);
+        t.read[n] += 1;
+        t.whole[n] += @intFromBool(out.round.accepted == l.n);
+    }
+    return t;
+}
+
+test "hy41_tp trial: the lanes' line counts the requests by the drafts they read, and those that kept all" {
+    const t = std.testing;
+    const Lane = struct { draw_row: ?usize, n: usize };
+    const Out = kit.abi.plugin.ForwardOut;
+    var outs: [5]Out = @splat(.{});
+    // A copy has no row of the drafter's; two read four and one of them keeps all; one reads none; one reads three and keeps two.
+    const lanes = [_]Lane{ .{ .draw_row = null, .n = 6 }, .{ .draw_row = 0, .n = 4 }, .{ .draw_row = 1, .n = 4 }, .{ .draw_row = 2, .n = 0 }, .{ .draw_row = 3, .n = 3 } };
+    for (&outs, [_]u32{ 6, 4, 1, 0, 2 }) |*o, kept| o.round.accepted = @intCast(kept);
+    const got = tally(&lanes, &outs);
+    try t.expectEqualSlices(u32, &.{ 1, 0, 0, 1, 2, 0, 0, 0 }, &got.read);
+    try t.expectEqualSlices(u32, &.{ 1, 0, 0, 0, 1, 0, 0, 0 }, &got.whole);
 }
 
 test "hy41_tp trial: a mask holds for its rounds of several requests, then the next one" {
@@ -366,7 +408,7 @@ test "hy41_tp trial: bit 9 accepts the absorb schedule on both ranks and rejects
     }
 }
 
-test "hy41_tp trial: two bits alone set whose products are MLX's from 65 rows on and which rounds are drafted in halves" {
+test "hy41_tp trial: three bits alone set whose products are MLX's from 65 rows on, which rounds are drafted in halves, and which passes take 16 slots" {
     const t = std.testing;
     const was = forms.own();
     const blocks = experts.prompt_blocks;
@@ -384,13 +426,40 @@ test "hy41_tp trial: two bits alone set whose products are MLX's from 65 rows on
         forms.set(was);
     }
     const lanes = products.Packed.inLanes;
-    for ([_]u16{ 0, 1 << 13, 1 << 14, 1 << 15 }) |mask| {
+    for ([_]u16{ 0, 1 << 12, 1 << 13, 1 << 14, 1 << 15 }) |mask| {
         st = .{ .now = mask };
         apply();
         for ([_]usize{ 5, 129, 192 }) |rows| try t.expect(!lanes(rows));
         for ([_]usize{ 6, 64 }) |rows| try t.expect(lanes(rows));
         for ([_]usize{ 65, 100, 128 }) |rows| try t.expectEqual(mask != 1 << 13, lanes(rows));
         try t.expectEqual(@as(?usize, if (mask == 1 << 14) drafter.many else null), drafter.halves_from);
+        for ([_]c_int{ 32, 33, 384 }) |rows| try t.expectEqual(@as(c_int, if (mask == 1 << 12 and rows > 32) experts.twice_span else experts.span), experts.spanOf(rows));
+    }
+}
+
+test "hy41_tp trial: bit 7 also puts a round's two small products beside the router, for 9 to 384 rows" {
+    const t = std.testing;
+    const was = forms.own();
+    const blocks = experts.prompt_blocks;
+    const few = single.few_rows;
+    const from = halves.once_from;
+    const words = experts.words.on;
+    defer {
+        forms.set(was);
+        experts.prompt_blocks = blocks;
+        single.few_rows = few;
+        halves.once_from = from;
+        experts.words.on = words;
+        st = .{};
+        apply();
+        forms.set(was);
+    }
+    const lever = experts.beside_router;
+    for ([_]u16{ 0, 1 << 7, 1 << 15, 1 << 7 | 1 << 13 }) |mask| {
+        st = .{ .now = mask };
+        apply();
+        for ([_]c_int{ 1, 8, 385, 2048 }) |rows| try t.expect(!lever.takes(rows));
+        for ([_]c_int{ 9, 112, 384 }) |rows| try t.expectEqual(mask & 1 << 7 != 0, lever.takes(rows));
     }
 }
 

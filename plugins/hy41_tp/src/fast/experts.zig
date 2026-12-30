@@ -38,6 +38,13 @@ const vector_requests = 8;
 pub const topk = 16;
 /// The matrix unit's tile: slots of an expert a pass takes. Few slots share an expert in decode, and the unit works for a whole tile.
 pub const span = 8;
+/// From so many rows on a pass takes up to `twice_span` slots of an expert, `twice_call` a call of the matrix unit, over one reading of its
+/// weights. Set by a trial alone.
+pub var twice_from: ?c_int = null;
+pub const twice_span = 16;
+const twice_call = 8;
+/// Of 112 rows of 28 requests some 50 experts of a layer have more than 8 slots, of 32 rows hardly one.
+pub const twice_rows = 33;
 /// Groups of 64 inputs that a simdgroup multiplies one after the other. With more of them the few passes of one row wait for their loads.
 const depth = 6;
 const max_experts = 1024;
@@ -281,9 +288,19 @@ var plan_kernel: l.Kernel = .{
     .body = @embedFile("kernels/expert_plan.metal"),
 };
 
+/// The most slots of an expert that a pass of a call of `rows` rows takes.
+pub fn spanOf(rows: c_int) c_int {
+    return if (rows >= twice_from orelse return span) twice_span else span;
+}
+
+/// How many of them the matrix unit takes in a call.
+fn callOf(rows: c_int) c_int {
+    return if (spanOf(rows) == span) span else twice_call;
+}
+
 pub fn plan(g: *Graph, ids: Array, rows: c_int, experts: c_int) !Array {
     const out = try l.launch(g, &plan_kernel, &.{ids}, .{ .grid = .{ plan_threads, 1, 1 }, .group = plan_threads }, &.{
-        .{ "E", experts }, .{ "TOPK", topk }, .{ "SPAN", span }, .{ "TPG", plan_threads }, .{ "ROWS", planRows(rows) },
+        .{ "E", experts }, .{ "TOPK", topk }, .{ "SPAN", spanOf(rows) }, .{ "TPG", plan_threads }, .{ "ROWS", planRows(rows) },
     }, 1, .{.{ &.{2 + 2 * rows * topk}, .uint32 }});
     return out[0];
 }
@@ -307,7 +324,7 @@ pub fn partsOf(inputs: c_int) c_int {
 /// The most items `d`'s picks can make, a pass and 32 outputs each: the plan is not read before the launch.
 pub fn itemsOf(d: Shape, outputs: c_int) c_int {
     const slots = d.r * topk;
-    return @min(slots, d.experts + @divTrunc(slots, span)) * @divExact(outputs, 32);
+    return @min(slots, d.experts + @divTrunc(slots, spanOf(d.r))) * @divExact(outputs, 32);
 }
 
 const Product = struct { x: Array, w: l.Packed, inputs: c_int, outputs: c_int, gated: bool, blocked: bool, pair: ?words.Words = null };
@@ -326,12 +343,12 @@ fn product(g: *Graph, kernel: *l.Kernel, w: *const Weights, d: Shape, p: Product
     const args = [_]Array{ p.x, p.w.w, p.w.scales, p.w.biases, ids, lim, by };
     const tb = if (w.blocks_only) single.groups(p.inputs) else @as(c_int, @intFromBool(p.blocked));
     if (p.pair) |of| if (tb == 1) return (try l.launch(g, &words_kernel, &(args ++ [_]Array{ of.words, of.low }), .{ .grid = .{ itemsOf(d, p.outputs) * parts * 32, 1, 1 }, .group = parts * 32 }, &.{
-        .{ "BITS", w.bits }, .{ "K", p.inputs },                       .{ "N", p.outputs }, .{ "TOPK", topk }, .{ "GATED", @intFromBool(p.gated) }, .{ "PARTS", parts },
-        .{ "BLOCKED", tb },  .{ "APART", @intFromBool(of.apart > 0) },
+        .{ "BITS", w.bits }, .{ "K", p.inputs },                       .{ "N", p.outputs },      .{ "TOPK", topk },        .{ "GATED", @intFromBool(p.gated) }, .{ "PARTS", parts },
+        .{ "BLOCKED", tb },  .{ "APART", @intFromBool(of.apart > 0) }, .{ "SPAN", spanOf(d.r) }, .{ "HIGH", callOf(d.r) },
     }, 1, .{.{ &.{ d.r * topk, p.outputs }, .bfloat16 }}))[0];
     const out = try l.launch(g, if (tb > 1) &wide_kernel else kernel, &args, .{ .grid = .{ itemsOf(d, p.outputs) * parts * 32, 1, 1 }, .group = parts * 32 }, &.{
-        .{ "BITS", w.bits }, .{ "K", p.inputs }, .{ "N", p.outputs }, .{ "TOPK", topk }, .{ "GATED", @intFromBool(p.gated) }, .{ "PARTS", parts },
-        .{ "BLOCKED", tb },
+        .{ "BITS", w.bits }, .{ "K", p.inputs },       .{ "N", p.outputs },      .{ "TOPK", topk }, .{ "GATED", @intFromBool(p.gated) }, .{ "PARTS", parts },
+        .{ "BLOCKED", tb },  .{ "SPAN", spanOf(d.r) }, .{ "HIGH", callOf(d.r) },
     }, 1, .{.{ &.{ d.r * topk, p.outputs }, .bfloat16 }});
     return out[0];
 }
@@ -573,12 +590,38 @@ pub fn behindShared(g: *Graph, latent: Array, shared: Array) !Array {
 /// the picks and the shared one beside the experts' second product. Same words.
 pub var products_first = false;
 
+/// `half`'s two products of `h` made by its caller: the latent rows, the shared expert's inner numbers.
+pub const Made = [2]Array;
+
+/// Whether a round has those two made beside the router's product. Else MLX encodes the latent one beside the plan and the shared one behind
+/// gate and up, and the down launch waits for its end. Same words. A few rows have their router in one launch with the pick, and past `planned`
+/// there is `products_first`.
+pub const beside_router = struct {
+    pub var on = false;
+    /// Expert layers since the load.
+    pub var layers: usize = 0;
+
+    pub fn takes(rows: c_int) bool {
+        return on and rows > forms.most_rows and rows <= planned;
+    }
+
+    pub fn note() void {
+        if (layers == 0) kit.log.info("hy41_tp: a round's latent and shared products run beside the router\n", .{});
+        layers += 1;
+    }
+};
+
 /// This rank's part of the block's output before its norm, BF16 `[R, hidden]`; the ranks' parts add up to it. `h` BF16 `[R, hidden]`, `to`
 /// names no expert twice in a row. `apart`: each row is another request's. Null where `refusal` names a reason.
 pub fn half(g: *Graph, w: *const Weights, h: Array, to: Route, apart: bool) !?Array {
+    return halfWith(g, w, h, to, apart, null);
+}
+
+/// `half` with its first two products already made.
+pub fn halfWith(g: *Graph, w: *const Weights, h: Array, to: Route, apart: bool, made: ?Made) !?Array {
     if (refusal(g.s, w, h, to.ids, to.weights) != null) return null;
     // The latent rows, the shared expert's inner numbers, the picks.
-    var in = [_]Array{ try w.latent.times(g, h, 8), try w.shared.times(g, h, 8), to.ids };
+    var in: [3]Array = if (made) |two| .{ two[0], two[1], to.ids } else .{ try w.latent.times(g, h, 8), try w.shared.times(g, h, 8), to.ids };
     if (products_first and kit.mlx_ops.shape(h)[0] > planned) try @import("../rows.zig").together(g, &in, &.{});
     const picks: Route = .{ .ids = in[2], .weights = to.weights, .twice = to.twice };
     const sum = (try joined(g, w, try behindShared(g, in[0], in[1]), in[1], picks, apart)) orelse return null;

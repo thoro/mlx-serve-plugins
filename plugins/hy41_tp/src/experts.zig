@@ -5,7 +5,8 @@ const kit = @import("mlx_serve");
 const fast = @import("fast/fast.zig");
 const declined = @import("declined.zig");
 const forms = @import("forms.zig");
-const Rows = @import("rows.zig").Rows;
+const order = @import("rows.zig");
+const Rows = order.Rows;
 const weights = @import("weights.zig");
 const Config = @import("../config.zig").Config;
 
@@ -110,12 +111,13 @@ pub var watch: ?*const fn (A) anyerror!void = null;
 
 pub fn experts(g: *Graph, cfg: *const Config, m: *const Experts, x: A, batch: *const Rows) !A {
     const apart = batch.users == batch.tokens.len;
-    const to = try route(g, cfg, m, x, batch.large);
+    var made: ?fast.experts.Made = if (fast.experts.beside_router.takes(shape(x)[0])) .{ try m.latent.times(g, x), try m.shared.times(g, x) } else null;
+    const to = try routeWith(g, cfg, m, x, batch.large, if (made) |*two| two else &.{});
     if (watch) |f| try f(to.ids);
     const w = m.codes(cfg.swiglu_limit);
-    if (try fast.experts.half(g, &w, x, to, apart)) |y| return y;
+    if (try fast.experts.halfWith(g, &w, x, to, apart, made)) |y| return y;
     declined.note(.experts, fast.experts.refusal(g.s, &w, x, to.ids, to.weights));
-    if (!m.blocks_only) return picked(g, cfg, m, x, to);
+    if (!m.blocks_only) return picked(g, cfg, m, x, to, made);
 
     // MLX gathers accept only ordinary rows. Finish this layer here, before another inverse can be queued.
     var tmp = g.scope();
@@ -123,7 +125,7 @@ pub fn experts(g: *Graph, cfg: *const Config, m: *const Experts, x: A, batch: *c
     var native = m.*;
     native.gate_up = try rowsOf(&tmp, m.gate_up);
     native.down = try rowsOf(&tmp, m.down);
-    const y = try picked(&tmp, cfg, &native, x, to);
+    const y = try picked(&tmp, cfg, &native, x, to, made);
     try kit.mlx_ops.eval(y);
     return g.keep(y);
 }
@@ -133,10 +135,10 @@ fn rowsOf(g: *Graph, b: Matrix) !Matrix {
     return .{ .w = p.w, .s = p.scales, .b = p.biases, .bits = 4 };
 }
 
-fn picked(g: *Graph, cfg: *const Config, m: *const Experts, x: A, to: fast.experts.Route) !A {
+fn picked(g: *Graph, cfg: *const Config, m: *const Experts, x: A, to: fast.experts.Route, made: ?fast.experts.Made) !A {
     const rows = shape(x)[0];
-    const beside = try m.shared.times(g, x);
-    const low = try fast.experts.behindShared(g, try m.latent.times(g, x), beside);
+    const beside = if (made) |two| two[1] else try m.shared.times(g, x);
+    const low = try fast.experts.behindShared(g, if (made) |two| two[0] else try m.latent.times(g, x), beside);
     const sh = shape(m.gate_up.w);
     const inner = sh[2];
     const both = try (try m.gate_up.as(g, &.{ sh[0], 2 * inner })).picked(g, try g.reshape(low, &.{ rows, 1, 1, -1 }), to.ids);
@@ -163,6 +165,11 @@ fn many(g: *Graph, m: *const Experts, x: A, rows: usize, large: bool) !?A {
 
 /// Each row's experts and their weights in F32, `[rows, picks]`. The bias takes part in the choice only.
 pub fn route(g: *Graph, cfg: *const Config, m: *const Experts, x: A, large: bool) !fast.experts.Route {
+    return routeWith(g, cfg, m, x, large, &.{});
+}
+
+/// `route`, and `beside`, other products of `x`, are launched beside the router's product where that is a launch of its own.
+fn routeWith(g: *Graph, cfg: *const Config, m: *const Experts, x: A, large: bool, beside: []A) !fast.experts.Route {
     const k: c_int = @intCast(cfg.num_experts_per_tok);
     const rows: usize = @intCast(shape(x)[0]);
     if (k == fast.experts.topk and forms.takes(.route, rows)) if (m.narrow) |narrow| if (try fast.experts.routeRows(g, narrow, x, m.bias, cfg.routed_scaling_factor)) |to| {
@@ -170,7 +177,15 @@ pub fn route(g: *Graph, cfg: *const Config, m: *const Experts, x: A, large: bool
         return to;
     };
     if (k == fast.experts.topk) if (try fast.experts.routeRow(g, m.routerOf(rows), x, m.bias, cfg.routed_scaling_factor)) |to| return to;
-    const logits = try many(g, m, x, rows, large) orelse try affinities(g, m.router, try g.astype(x, .float32));
+    var logits = try many(g, m, x, rows, large) orelse try affinities(g, m.router, try g.astype(x, .float32));
+    if (beside.len == 2) {
+        // MLX walks a graph from its end: the last of them is launched first.
+        var stage = [_]A{ beside[0], beside[1], logits };
+        try order.together(g, &stage, &.{});
+        beside[0..2].* = stage[0..2].*;
+        logits = stage[2];
+        fast.experts.beside_router.note();
+    }
     if (k == fast.experts.topk) {
         if (try fast.experts.route(g, logits, m.bias, cfg.routed_scaling_factor)) |to| return to;
         declined.note(.route, fast.experts.routeRefusal(g.s, logits, m.bias));
