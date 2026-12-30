@@ -8,6 +8,7 @@ const log = @import("mlx_serve").log;
 const device = @import("mlx_serve").mlx_device;
 const fp4 = @import("mlx_serve").blocks.moe.moe_fp4;
 const one_buffer = @import("deepseek_v41/prompt/one_buffer.zig");
+const trial = @import("deepseek_v41/trial.zig");
 
 /// The gathers' shared header, after the one fp4 scale decode its `Fp4Q` reads.
 pub const NAX_HEADER = fp4.SCALE ++ kernelSource("plugins/kernels/moe/gather_qmm_nax_header.metal");
@@ -17,7 +18,7 @@ fn headerFor(comptime tail: [:0]const u8) [*:0]const u8 {
 }
 
 /// `look`: seg reads the packed weights of the next depth step before the matrix calls of this one.
-pub const Plan = struct { sched: enum { seg, db }, bm: c_int, bk: c_int, gx: c_int, pad: c_int, look: bool = false };
+pub const Plan = struct { sched: enum { seg, db }, bm: c_int, bk: c_int, gx: c_int, pad: c_int, look: bool = false, early_inputs: bool = false };
 pub const memfed_plan = Plan{ .sched = .seg, .bm = 128, .bk = 128, .gx = 32, .pad = 0 };
 /// The paired epilogue's arithmetic on the two rounded products: `chain` rounds at each of MLX's bf16 SwiGLU ops and
 /// at the weight; `f32` runs the clamp, SwiGLU and weight in f32 and rounds once.
@@ -29,6 +30,7 @@ var scan_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var mm_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var mapped_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var paired_kernel: ?mlx.mlx_fast_metal_kernel = null;
+var early_paired_kernel: ?mlx.mlx_fast_metal_kernel = null;
 var canaries: std.AutoHashMapUnmanaged(CanaryKey, bool) = .{};
 var mapped_canaries: std.AutoHashMapUnmanaged(CanaryKey, bool) = .{};
 var paired_canaries: std.AutoHashMapUnmanaged(CanaryKey, bool) = .{};
@@ -62,7 +64,42 @@ pub fn promptPlan(rows: c_int, experts: c_int, k: c_int, n: c_int, paired: bool,
     if (if (paired) k != 5120 or n != 1152 else k != 1152 or n != 5120) return base;
     // All six experts of a token are in one call.
     const tile = one_buffer.of(@divExact(rows, 6)) orelse return base;
-    return .{ .sched = .seg, .bm = tile.bm, .bk = 128, .gx = base.gx, .pad = 0, .look = tile.look };
+    return .{ .sched = .seg, .bm = tile.bm, .bk = 128, .gx = base.gx, .pad = 0, .look = tile.look, .early_inputs = paired and trial.enabled(.early_inputs, false) };
+}
+
+test "dsv41_tp one buffer: bit 7 only advances paired prompt inputs, preserves the tile and records no launch on selection" {
+    const t = std.testing;
+    const rank = struct {
+        fn agree(_: trial.Words) !void {}
+    };
+    _ = trial.begin("1");
+    defer _ = trial.begin(null);
+    defer one_buffer.set(false);
+    one_buffer.set(true);
+    try t.expect(!promptPlan(6 * 2048, 384, 5120, 1152, true, true).early_inputs);
+    try trial.begins(&.{ 1, 90817, 7321, 0, 0, 3, 129, 32769, 1 }, 0, rank.agree);
+    for ([_]bool{ true, false, false, true }) |on| {
+        try trial.begins(&.{ 111, 222 }, 10, rank.agree);
+        for ([_]c_int{ 1279, 1280, 2048, 2049, 2304, 3071, 3072, 6143, 6144, 16128 }) |tokens| {
+            const m = 6 * tokens;
+            const p = promptPlan(m, 384, 5120, 1152, true, true);
+            try t.expectEqual(on and tokens >= 1280 and tokens <= 6143, p.early_inputs);
+            if (p.early_inputs) {
+                try t.expectEqual(.seg, p.sched);
+                try t.expectEqual(128, p.bk);
+                try t.expectEqual(tokens <= 2048, p.look);
+                try t.expectEqual(if (tokens < 3072) @as(c_int, 64) else 128, p.bm);
+            }
+            try t.expect(!promptPlan(m, 384, 1152, 5120, false, true).early_inputs);
+            try t.expect(!promptPlan(m, 384, 5120, 1152, true, false).early_inputs);
+            try t.expect(!promptPlan(m + 1, 384, 5120, 1152, true, true).early_inputs);
+            try t.expect(!promptPlan(m, 192, 5120, 1152, true, true).early_inputs);
+            try t.expect(!promptPlan(m, 384, 5120, 1088, true, true).early_inputs);
+        }
+        try t.expectEqual(0, trial.observed.took);
+    }
+    one_buffer.set(false);
+    try t.expect(!promptPlan(6 * 2048, 384, 5120, 1152, true, true).early_inputs);
 }
 
 test "dsv41_tp one buffer: only the pack's experts at 1,280 to 6,143 rows take it, and only while it is on" {
@@ -85,6 +122,21 @@ test "dsv41_tp one buffer: only the pack's experts at 1,280 to 6,143 rows take i
             try t.expectEqual(plan(rows, 384, k, n + 64, paired), promptPlan(rows, 384, k, n + 64, paired, true));
             try t.expectEqual(plan(rows, 192, k, n, paired), promptPlan(rows, 192, k, n, paired, true));
         };
+    }
+}
+
+test "dsv41_tp one buffer: early inputs give the original paired words for full and short tiles" {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    defer one_buffer.set(false);
+    one_buffer.set(true);
+    const s = mlx.gpuStream();
+    for ([_]c_int{ 2048, 2049, 3000, 3072 }) |tokens| {
+        var p = promptPlan(6 * tokens, 384, 5120, 1152, true, true);
+        p.early_inputs = true;
+        for ([_]Act{ .chain, .f32 }) |act| {
+            const key = CanaryKey{ .plan = p, .bits = 4, .group = 32, .align_n = true, .align_k = true, .mx = true, .act = act };
+            try std.testing.expect(try canaryMapped(key, true, s));
+        }
     }
 }
 
@@ -160,8 +212,9 @@ fn kernel(scan: bool) !mlx.mlx_fast_metal_kernel {
     return value;
 }
 
-fn mapKernel(paired: bool) !mlx.mlx_fast_metal_kernel {
-    const slot = if (paired) &paired_kernel else &mapped_kernel;
+fn mapKernel(paired: bool, early: bool) !mlx.mlx_fast_metal_kernel {
+    std.debug.assert(!early or paired);
+    const slot = if (early) &early_paired_kernel else if (paired) &paired_kernel else &mapped_kernel;
     if (slot.*) |v| return v;
     const names = [_][*:0]const u8{ "x", "w", "scales", "biases", "up_w", "up_scales", "up_biases", "tiles", "tile_count", "params", "sigtab", "rmap", "row_wt" };
     const outs = [_][*:0]const u8{"y"};
@@ -169,8 +222,10 @@ fn mapKernel(paired: bool) !mlx.mlx_fast_metal_kernel {
     defer _ = mlx.mlx_vector_string_free(ins_vec);
     const outs_vec = mlx.mlx_vector_string_new_data(&outs, outs.len);
     defer _ = mlx.mlx_vector_string_free(outs_vec);
-    const header = headerFor(kernelSource("plugins/kernels/moe/gather_qmm_nax_mapped_header.metal"));
-    const value = mlx.mlx_fast_metal_kernel_new(if (paired) "dsv41tp_gqmm_affine_pair" else "dsv41tp_gqmm_affine_map", ins_vec, outs_vec, kernelSource("plugins/kernels/moe/gather_qmm_nax_mapped.metal"), header, true, false);
+    const tail = kernelSource("plugins/kernels/moe/gather_qmm_nax_mapped_header.metal");
+    const header = if (early) headerFor("#define DSV41_EARLY_INPUTS 1\n" ++ tail) else headerFor(tail);
+    const name: [*:0]const u8 = if (early) "dsv41tp_gqmm_affine_pair_early" else if (paired) "dsv41tp_gqmm_affine_pair" else "dsv41tp_gqmm_affine_map";
+    const value = mlx.mlx_fast_metal_kernel_new(name, ins_vec, outs_vec, kernelSource("plugins/kernels/moe/gather_qmm_nax_mapped.metal"), header, true, false);
     if (value.ctx == null) return error.MetalKernelCompileFailed;
     slot.* = value;
     return value;
@@ -294,7 +349,7 @@ fn launchMapped(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_array, sc: 
     const inputs = [_]mlx.mlx_array{ x, w, sc, biasArg(bi), pw, ps, biasArg(pb), t.tiles, t.count, params, sigtab, row_map, row_wt };
     const cfg = try mmConfig(.{ .rows = m, .n = n, .k = k, .max_tiles = t.max_tiles, .plan = p, .bits = bits, .group = group, .mx = mx, .mapped = true, .paired = pair != null, .limit = if (pair) |v| v.limit else 0, .act = if (pair) |v| v.act else .chain });
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-    return applyOne(try mapKernel(pair != null), &inputs, cfg, s);
+    return applyOne(try mapKernel(pair != null, p.early_inputs), &inputs, cfg, s);
 }
 
 fn applyOne(k: mlx.mlx_fast_metal_kernel, inputs: []const mlx.mlx_array, cfg: mlx.mlx_fast_metal_kernel_config, s: mlx.mlx_stream) !mlx.mlx_array {
@@ -578,8 +633,23 @@ fn canaryMapped(key: CanaryKey, paired: bool, s: mlx.mlx_stream) !bool {
     const up_ref = try launch(x_rep, uw, us, ub, ids, key.bits, key.group, key.mx, key.plan, s);
     defer _ = mlx.mlx_array_free(up_ref);
     const sigtab = try @import("mlx_serve").blocks.hc.hc_prefill.sigmoidTable(s);
-    const got = try launchMapped(x, map, w, sc, bi, ids, .{ .w = uw, .sc = us, .bi = ub, .sigtab = sigtab, .row_wt = row_wt, .act = key.act }, null, key.bits, key.group, key.mx, key.plan, s);
+    const pair = Pair{ .w = uw, .sc = us, .bi = ub, .sigtab = sigtab, .row_wt = row_wt, .act = key.act };
+    const got = try launchMapped(x, map, w, sc, bi, ids, pair, null, key.bits, key.group, key.mx, key.plan, s);
     defer _ = mlx.mlx_array_free(got);
+    if (key.plan.early_inputs) {
+        // Check the two schedules directly, including the sign of a rounded zero.
+        var base = key.plan;
+        base.early_inputs = false;
+        const stock = try launchMapped(x, map, w, sc, bi, ids, pair, null, key.bits, key.group, key.mx, base, s);
+        defer _ = mlx.mlx_array_free(stock);
+        var a = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(a);
+        var b = mlx.mlx_array_new();
+        defer _ = mlx.mlx_array_free(b);
+        try mlx.check(mlx.mlx_view(&a, got, .uint16, s));
+        try mlx.check(mlx.mlx_view(&b, stock, .uint16, s));
+        if (!try arraysEqual(a, b, s)) return false;
+    }
     if (key.act == .f32) {
         const want = try f32SwiGLU(gate_ref, up_ref, row_wt, s);
         defer _ = mlx.mlx_array_free(want);
@@ -681,11 +751,13 @@ pub fn sortedGateUpFused(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_ar
     const n = @divExact(ws[1], 2);
     const pairs = mlx.getShape(idx)[0];
     const p = promptPlan(pairs, ws[0], xs[2], n, true, mx and group == 32 and bits == 4);
-    const key: CanaryKey = .{ .plan = p, .bits = bits, .group = group, .align_n = @rem(n, 64) == 0, .align_k = @rem(xs[2], p.bk) == 0, .mx = mx };
+    var key: CanaryKey = .{ .plan = p, .bits = bits, .group = group, .align_n = @rem(n, 64) == 0, .align_k = @rem(xs[2], p.bk) == 0, .mx = mx };
     var pk = key;
     pk.act = act;
+    key.plan.early_inputs = false; // Only the paired launch uses the new header.
     if (!armed(key, s) or !armedMapped(key, false, s) or !armedMapped(pk, true, s)) return null;
     const out = try launchMapped(x, row_map, w, sc, bi, idx, .{ .w = w, .sc = sc, .bi = bi, .sigtab = sigtab, .row_wt = row_wt, .limit = limit, .up_off = n, .act = act }, pre_tiles, bits, group, mx, p, s);
+    if (p.early_inputs) trial.note(.early_inputs);
     if (!std.meta.eql(p, plan(pairs, ws[0], xs[2], n, true))) one_buffer.note(pairs);
     if (!paired_engaged_logged) {
         paired_engaged_logged = true;
