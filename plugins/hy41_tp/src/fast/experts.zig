@@ -590,12 +590,38 @@ pub fn behindShared(g: *Graph, latent: Array, shared: Array) !Array {
 /// the picks and the shared one beside the experts' second product. Same words.
 pub var products_first = false;
 
+/// `half`'s two products of `h` made by its caller: the latent rows, the shared expert's inner numbers.
+pub const Made = [2]Array;
+
+/// Whether a round has those two made beside the router's product. Else MLX encodes the latent one beside the plan and the shared one behind
+/// gate and up, and the down launch waits for its end. Same words. A few rows have their router in one launch with the pick, and past `planned`
+/// there is `products_first`.
+pub const beside_router = struct {
+    pub var on = false;
+    /// Expert layers since the load.
+    pub var layers: usize = 0;
+
+    pub fn takes(rows: c_int) bool {
+        return on and rows > forms.most_rows and rows <= planned;
+    }
+
+    pub fn note() void {
+        if (layers == 0) kit.log.info("hy41_tp: a round's latent and shared products run beside the router\n", .{});
+        layers += 1;
+    }
+};
+
 /// This rank's part of the block's output before its norm, BF16 `[R, hidden]`; the ranks' parts add up to it. `h` BF16 `[R, hidden]`, `to`
 /// names no expert twice in a row. `apart`: each row is another request's. Null where `refusal` names a reason.
 pub fn half(g: *Graph, w: *const Weights, h: Array, to: Route, apart: bool) !?Array {
+    return halfWith(g, w, h, to, apart, null);
+}
+
+/// `half` with its first two products already made.
+pub fn halfWith(g: *Graph, w: *const Weights, h: Array, to: Route, apart: bool, made: ?Made) !?Array {
     if (refusal(g.s, w, h, to.ids, to.weights) != null) return null;
     // The latent rows, the shared expert's inner numbers, the picks.
-    var in = [_]Array{ try w.latent.times(g, h, 8), try w.shared.times(g, h, 8), to.ids };
+    var in: [3]Array = if (made) |two| .{ two[0], two[1], to.ids } else .{ try w.latent.times(g, h, 8), try w.shared.times(g, h, 8), to.ids };
     if (products_first and kit.mlx_ops.shape(h)[0] > planned) try @import("../rows.zig").together(g, &in, &.{});
     const picks: Route = .{ .ids = in[2], .weights = to.weights, .twice = to.twice };
     const sum = (try joined(g, w, try behindShared(g, in[0], in[1]), in[1], picks, apart)) orelse return null;

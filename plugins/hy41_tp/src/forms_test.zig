@@ -233,6 +233,13 @@ test "hy41_tp forms: a few rows hand over the first layer and every fourth where
 
 /// Rounds of 20 users, more than a call of the attention takes, behind prompts of `behind` tokens and more: the words with `mask` are those with `base`.
 fn expectCrowd(b: *Bench, base: forms.Mask, mask: forms.Mask, behind: c_int) !void {
+    return expectCrowdWith(b, base, mask, behind, false);
+}
+
+/// `beside`: the second of them also has its latent and shared products beside the router, in each layer with experts.
+fn expectCrowdWith(b: *Bench, base: forms.Mask, mask: forms.Mask, behind: c_int, beside: bool) !void {
+    const lever = fast.experts.beside_router;
+    defer lever.on = false;
     defer forms.set(forms.every);
     var caches: [2][20]driver.Cache = undefined;
     for (&caches) |*cs| for (cs) |*c| {
@@ -255,9 +262,12 @@ fn expectCrowd(b: *Bench, base: forms.Mask, mask: forms.Mask, behind: c_int) !vo
         var g = b.g.scope();
         defer g.deinit();
         var said: [2]A = undefined;
-        for (&said, &caches, [_]forms.Mask{ base, mask }) |*x, *cs, m| {
+        for (&said, &caches, [_]forms.Mask{ base, mask }, [_]bool{ false, beside }) |*x, *cs, m, on| {
             forms.set(m);
+            lever.on = on;
+            const was = lever.layers;
             x.* = try b.together(&g, cs, &who, round[0], round[1]);
+            try testing.expectEqual(on, lever.layers > was);
             try ops.eval(x.*);
         }
         errdefer std.debug.print("\nerror: FORMS: mask 0x{x}, rounds of {d} rows\n", .{ mask, round[0] });
@@ -270,6 +280,21 @@ test "hy41_tp forms: a round of 20 users, whose attention is two calls, has the 
     try b.open(.{ .bits = 4, .released = true }, null, null);
     defer b.close();
     try expectCrowd(&b, 0, only(&.{.two_parts}), 9);
+}
+
+test "hy41_tp beside: a round of 20 users has the same words with its two small products beside the router" {
+    var b: Bench = undefined;
+    try b.open(.{ .bits = 4, .released = true }, null, null);
+    defer b.close();
+    for ([_]forms.Mask{ 0, forms.every }) |mask| try expectCrowdWith(&b, mask, mask, 9, true);
+}
+
+test "hy41_tp gpu beside: a round of 20 users on the GPU too, with the release's widths and 512 experts" {
+    try @import("fast/testkit.zig").needNax();
+    var b: Bench = undefined;
+    try b.openOn(@import("fast/testkit.zig").stream(), .{ .bits = 4, .released = true, .wide = true, .many = true }, null, null);
+    defer b.close();
+    for ([_]forms.Mask{ 0, forms.every }) |mask| try expectCrowdWith(&b, mask, mask, 9, true);
 }
 
 test "hy41_tp gpu forms: a round of 20 users on the GPU too, with the release's widths, below and past 2,048 tokens" {
