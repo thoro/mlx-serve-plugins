@@ -81,8 +81,10 @@ pub fn joined(g: *Graph, b: *const Banks, x: Array, beside: Array, to: experts.R
             const place = try g.adopt(sort.inverse);
             const by = try g.adopt(sort.sorted);
             const row = try g.adopt(sort.lhs);
-            const act = try sorted(g, try g.reshape(x, &.{ d.r, 1, d.k }), &b.gate_up, by, row, d.n, limit);
-            const parts = try sorted(g, act, &b.down, by, null, d.k, limit);
+            // `prompt`, once this file has one: the stream's frame from 400 rows on, the sorted tiles below it. Same arguments.
+            const take = if (comptime @hasDecl(@This(), "prompt")) @field(@This(), "prompt") else sorted;
+            const act = try take(g, try g.reshape(x, &.{ d.r, 1, d.k }), &b.gate_up, by, row, d.n, limit);
+            const parts = try take(g, act, &b.down, by, null, d.k, limit);
             launched.sorted += 1;
             return try experts.sumOf(g, parts, place, to, beside, d.r, d.k, d.n);
         },
@@ -93,7 +95,7 @@ pub fn joined(g: *Graph, b: *const Banks, x: Array, beside: Array, to: experts.R
             return try experts.sumOf(g, parts, null, to, beside, d.r, d.k, d.n);
         },
         .plan => {
-            const parts = try passes(g, x, &b.gate_up, &b.down, to.ids, try experts.plan(g, to.ids, d.r, d.experts), d.n, limit);
+            const parts = try passes(g, x, &b.gate_up, &b.down, to.ids, try plan(g, to.ids, d.experts), d.n, limit);
             launched.plan += 1;
             return try experts.sumOf(g, parts, null, to, beside, d.r, d.k, d.n);
         },
@@ -131,7 +133,7 @@ pub fn make(g: *Graph, b: *const Banks, limit: f32, forms: *Forms) !usize {
         made += 2;
     }
     if (experts.planFits(1, d.experts)) {
-        try kit.mlx_ops.eval(try passes(&tmp, x, &b.gate_up, &b.down, ids, try experts.plan(&tmp, ids, 1, d.experts), d.n, limit));
+        try kit.mlx_ops.eval(try passes(&tmp, x, &b.gate_up, &b.down, ids, try plan(&tmp, ids, d.experts), d.n, limit));
         made += 2;
     }
     const act = try sorted(&tmp, try tmp.reshape(x, &.{ 1, 1, d.k }), &b.gate_up, each, try tmp.zeros(&.{topk}, .uint32), d.n, limit);
@@ -152,6 +154,15 @@ var tile_kernel: l.Kernel = .{
     .inputs = &.{ "x", "sign_mant", "exps", "offsets", "cols", "escapes", "ids", "lim", "plan" },
     .outputs = &.{"out"},
     .body = tile_text,
+    .header = kit.blocks.qmm.lane_qmm.HEADER,
+};
+
+/// Gate and up of a round: `tile_kernel`'s pass with the gate tile and the up tile on a SIMD group each.
+var split_kernel: l.Kernel = .{
+    .name = "hy41tp_expert12_split",
+    .inputs = &.{ "x", "sign_mant", "exps", "offsets", "cols", "escapes", "ids", "lim", "plan" },
+    .outputs = &.{"out"},
+    .body = @embedFile("kernels/expert12_split.metal"),
     .header = kit.blocks.qmm.lane_qmm.HEADER,
 };
 
@@ -210,17 +221,38 @@ pub fn fewDown(g: *Graph, x: Array, b: *const Bank, ids: Array, n: c_int) !?Arra
     return try few(g, x, b, ids, at, k, n, false, 0, &.{ m, n });
 }
 
-/// One product by the plan `by` (`experts.plan` of `ids` U32 `[r, 16]`): `x` is `[r, k]` where `gated`, else a row for each slot.
+/// Slots of an expert in a pass of a round's plan: one SIMD group's rows. With 12 bits a second pass over an expert costs its bytes again:
+/// M5 Ultra, 30 Dec, cold, 512 experts of 1,536 by 768, `experts.span`'s passes of 8 took gate and up from 1,522 to 1,757 us at 116 rows and
+/// from 1,863 to 2,312 at 192, down from 592 to 614 and from 683 to 787. Longer passes, on a tile shared by SIMD groups or with a second call
+/// of the unit on it, were slower than these.
+const pass_slots = 16;
+
+/// Threadgroups of a round's launch of `r` rows; each takes every so-many-th item of the plan. Same Mac and night, us a launch, same words:
+/// gate and up at 8 / 32 / 116 / 192 rows with 1,280 groups 326 / 794 / 1,449 / 1,722, with 2,560 352 / 756 / 1,287 / 1,495, with 5,120
+/// 356 / 714 / 1,204 / 1,409; down at 116 rows with 1,280 / 2,560 / 5,120 groups 900 / 592 / 626.
+fn groupsOf(r: c_int, gated: bool) c_int {
+    return if (!gated) 2560 else if (r <= 8) 1280 else if (r < 32) 2560 else 5120;
+}
+
+/// The plan `product` reads: the picks `ids` U32 `[r, 16]` of `bank` experts in passes of `pass_slots`.
+pub fn plan(g: *Graph, ids: Array, bank: c_int) !Array {
+    return experts.planOf(g, ids, shape(ids)[0], bank, pass_slots);
+}
+
+/// One product by the plan `by` (`plan` of `ids` U32 `[r, 16]`; one with shorter passes gives the same words, later): `x` is `[r, k]` where
+/// `gated`, else a row for each slot. Gate and up run split, a SIMD group a tile: at 116 rows 1,287 us against 1,523 with both tiles in one
+/// SIMD group and as many threadgroups.
 pub fn product(g: *Graph, x: Array, b: *const Bank, ids: Array, by: Array, n: c_int, gated: bool, limit: f32) !Array {
-    const r = shape(ids)[0];
-    const k = shape(x)[1];
-    const tiles: c_int = if (gated) 2 else 1;
-    const bank = @divExact(shape(b.offsets)[0] - 1, tiles * n);
+    return byPlan(g, if (gated) &split_kernel else &tile_kernel, if (gated) 2 else 1, x, b, ids, by, n, gated, limit);
+}
+
+/// `kernel` over a round's plan in threadgroups of `simd` SIMD groups.
+fn byPlan(g: *Graph, kernel: *l.Kernel, simd: c_int, x: Array, b: *const Bank, ids: Array, by: Array, n: c_int, gated: bool, limit: f32) !Array {
     const lim = try g.fromSlice(f32, &.{limit}, &.{1});
-    return (try l.launch(g, &tile_kernel, &.{ x, b.sign_mant, b.exps, b.offsets, b.cols, b.escapes, ids, lim, by }, .{
-        .grid = .{ experts.itemsOf(.{ .r = r, .k = k, .n = n, .experts = bank }, n) * 32, 1, 1 },
-        .group = 32,
-    }, &.{ .{ "K", k }, .{ "N", n }, .{ "TOPK", topk }, .{ "GATED", @intFromBool(gated) }, .{ "BASE", b.base }, .{ "SGS", 1 } }, 1, .{.{ &.{ r * topk, n }, .bfloat16 }}))[0];
+    return (try l.launch(g, kernel, &.{ x, b.sign_mant, b.exps, b.offsets, b.cols, b.escapes, ids, lim, by }, .{
+        .grid = .{ groupsOf(shape(ids)[0], gated) * simd * 32, 1, 1 },
+        .group = simd * 32,
+    }, &.{ .{ "K", shape(x)[1] }, .{ "N", n }, .{ "TOPK", topk }, .{ "GATED", @intFromBool(gated) }, .{ "BASE", b.base }, .{ "SGS", 1 } }, 1, .{.{ &.{ shape(ids)[0] * topk, n }, .bfloat16 }}))[0];
 }
 
 /// One product over a prompt's slots sorted by expert, as `expert_blocks.sorted` takes them: `ids` U32 `[m]` ascending; `x` BF16 `[.., k]`, of
@@ -239,7 +271,7 @@ pub fn sorted(g: *Graph, x: Array, b: *const Bank, ids: Array, row: ?Array, n: c
     }, &.{ .{ "K", k }, .{ "N", n }, .{ "TOPK", topk }, .{ "GATED", @intFromBool(row != null) }, .{ "BASE", b.base }, .{ "SGS", sorted_rows / 16 } }, 1, .{.{ &.{ m, 1, n }, .bfloat16 }}))[0];
 }
 
-/// Both products over the latent rows `x` BF16 `[r, k]`: each slot's part, `[r * 16, k]`, as `experts.passes` gives it.
+/// Both products over the latent rows `x` BF16 `[r, k]` by the plan `by` (`plan`): each slot's part, `[r * 16, k]`, as `experts.passes` gives it.
 pub fn passes(g: *Graph, x: Array, gate_up: *const Bank, down: *const Bank, ids: Array, by: Array, n: c_int, limit: f32) !Array {
     return product(g, try product(g, x, gate_up, ids, by, n, true, limit), down, ids, by, shape(x)[1], false, limit);
 }
@@ -506,12 +538,17 @@ test "hy41_tp gpu lossless: the round's plan from 12 bits gives the BF16 numbers
         const gu = try gate_up.bank(&g);
         const dn = try down.bank(&g);
         const ids_array = try g.fromSlice(u32, ids, &.{ r, topk });
-        const by = try experts.plan(&g, ids_array, r, bank_size);
+        const by = try plan(&g, ids_array, bank_size);
         const x_array = try tk.bf16Array(&g, x, &.{ r, inner });
         const act_array = try tk.bf16Array(&g, act, &.{ r * topk, outer });
         const got_act = try tk.words(&g, try product(&g, x_array, &gu, ids_array, by, outer, true, clamp_at));
         const got = try tk.words(&g, try product(&g, act_array, &dn, ids_array, by, inner, false, clamp_at));
         const both = try tk.words(&g, try passes(&g, x_array, &gu, &dn, ids_array, by, outer, clamp_at));
+        // Gate and up split over two SIMD groups are the words of both tiles in one, and no word hangs on how long the plan's passes are.
+        try t.expectEqualSlices(u16, got_act, try tk.words(&g, try byPlan(&g, &tile_kernel, 1, x_array, &gu, ids_array, by, outer, true, clamp_at)));
+        const short = try experts.plan(&g, ids_array, r, bank_size);
+        try t.expectEqualSlices(u16, got_act, try tk.words(&g, try product(&g, x_array, &gu, ids_array, short, outer, true, clamp_at)));
+        try t.expectEqualSlices(u16, got, try tk.words(&g, try product(&g, act_array, &dn, ids_array, short, inner, false, clamp_at)));
 
         const want_act = try host.alloc(f64, got_act.len);
         const want = try host.alloc(f64, got.len);
@@ -538,6 +575,14 @@ test "hy41_tp gpu lossless: the round's plan from 12 bits gives the BF16 numbers
         tile_kernel = try host.faulty(&own, "while (at[t] < end[t] && ", "while (at[t] > end[t] && ");
         const bad = try tk.words(&g, try product(&g, act_array, &dn, ids_array, by, inner, false, clamp_at));
         try t.expect(misses(bad, want) * 100 > bad.len);
+        // Gate and up: without the cursor, and with the gate's sums where the up sums cross, the words are wrong.
+        const whole = split_kernel;
+        defer split_kernel = whole;
+        for ([_][2][]const u8{ .{ "while (at < end && ", "while (at > end && " }, .{ "if (sg == 1) for (int e = 0; e < 16; ++e) side", "if (sg == 0) for (int e = 0; e < 16; ++e) side" } }) |fault| {
+            split_kernel = try host.faulty(&whole, fault[0], fault[1]);
+            const off = try tk.words(&g, try product(&g, x_array, &gu, ids_array, by, outer, true, clamp_at));
+            try t.expect(!std.mem.eql(u16, off, got_act));
+        }
     }
 }
 

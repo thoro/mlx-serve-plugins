@@ -126,7 +126,11 @@ pub fn experts(g: *Graph, cfg: *const Config, m: *const Experts, x: A, batch: *c
         const beside = if (made) |two| two[1] else try m.shared.times(g, x);
         const low = if (made) |two| two[0] else try m.latent.times(g, x);
         made = .{ low, beside };
-        if (try fast.expert12.joined(g, banks, try fast.experts.behindShared(g, low, beside), beside, to, apart, cfg.swiglu_limit)) |sum| return m.close.times(g, sum);
+        if (try fast.expert12.joined(g, banks, try fast.experts.behindShared(g, low, beside), beside, to, apart, cfg.swiglu_limit)) |sum| {
+            // One row's product rings for the link itself where the kit has such a product for this matrix: for BF16 it declines until it has one.
+            if (try m.close.codes().ringing(g, sum)) |y| return y;
+            return m.close.times(g, sum);
+        }
         declined.note(.experts, fast.expert12.refusal(g.s, banks, low, to.ids, to.weights));
         return unpacked(g, cfg, m, banks, x, to, made);
     }

@@ -90,7 +90,8 @@ pub const Model = struct {
         fast.attn.short_rows_ready = true;
         for (w.layers) |*x| {
             const a = &x.attention;
-            if (a.kv_b.bits != 8) continue;
+            // A BF16 matrix once `fast.attn` says that its `makeRow` takes one: today's would launch with scales that such a matrix has not.
+            if (a.kv_b.bits != 8 and !(a.kv_b.bits == 0 and @hasDecl(fast.attn, "makes_bf16"))) continue;
             const n = fast.attn.makeRow(&g, a.kv_b.codes(), a.sinks) catch |err| no: {
                 fast.attn.short_rows_ready = false;
                 break :no left("the attention's output", err);
@@ -101,7 +102,7 @@ pub const Model = struct {
         fast.five.query_wide_ready = true;
         for (w.layers) |*x| {
             const a = &x.attention;
-            if (a.q_b.bits != 8) continue;
+            if (a.q_b.bits != 8 and !(a.q_b.bits == 0 and @hasDecl(fast.five, "makes_bf16"))) continue;
             const n = fast.five.makeRow(&g, a.q_norm, a.q_b.codes()) catch |err| no: {
                 fast.five.query_wide_ready = false;
                 break :no left("the query", err);
