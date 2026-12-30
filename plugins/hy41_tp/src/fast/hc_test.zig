@@ -213,6 +213,32 @@ test "hy41_tp gpu streams: the unrolled mix gives the same words" {
     }
 }
 
+test "hy41_tp gpu streams: the unrolled mix gives a prompt the same words" {
+    try tk.needNax();
+    defer hc.prompt_pairs = false;
+    const most = 905;
+    var c = try Case.init(most, 8);
+    defer c.host.deinit();
+    var g = l.Graph.init(t.allocator, tk.stream());
+    defer g.deinit();
+    const x = try c.streams(&g);
+    const site = try c.site(&g);
+    for ([_]usize{ 384, 385, 500, most }) |n| {
+        errdefer std.debug.print("{d} rows\n", .{n});
+        var few = g.scope();
+        defer few.deinit();
+        const rows = try rowsOf(&few, x, most - n, most);
+        hc.prompt_pairs = false;
+        const want = (try hc.enter(&few, rows, &site, eps)) orelse return error.Declined;
+        const words = try tk.words(&few, want.x);
+        const sums = [2][]const f32{ try floats(&few, want.gates), try floats(&few, want.h) };
+        hc.prompt_pairs = true;
+        const got = (try hc.enter(&few, rows, &site, eps)) orelse return error.Declined;
+        try t.expectEqualSlices(u16, words, try tk.words(&few, got.x));
+        for (sums, [_]l.Array{ got.gates, got.h }) |a, b| try t.expectEqualSlices(f32, a, try floats(&few, b));
+    }
+}
+
 test "hy41_tp gpu streams: a row has the same words alone and among 16, over many launches" {
     try tk.needNax();
     var c = try Case.init(16, 8);

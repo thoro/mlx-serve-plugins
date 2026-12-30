@@ -11,6 +11,7 @@ const forms = @import("forms.zig");
 const single = @import("fast/expert_blocks.zig");
 const experts = @import("fast/fast.zig").experts;
 const engram = @import("fast/fast.zig").engram;
+const streams = @import("fast/fast.zig").hc;
 const route_sort = kit.blocks.moe.verify_kernels;
 const halves = &@import("trunk.zig").halves;
 const log = kit.log;
@@ -22,7 +23,8 @@ pub const magic = [2]u32{ 90817, 7321 };
 /// Ids in front of the masks.
 const head = 6;
 pub const most_masks = 512;
-/// `route_scan`: the way to a prompt's experts, the kit's wide scan and the two products of the rows beside the router.
+/// `route_scan`: the way to a prompt's experts, the kit's wide scan and the two products of the rows beside the router; and
+/// the stream mix in the text that wide rounds have.
 /// `short_halves`: prompt passes of 896 rows and more run in halves, not only those of 960. Only with `read_once`.
 pub const Lever = enum(u4) { host_places = 0, read_once = 1, prompt_blocks = 2, index_share = 3, short_halves = 4, read_wide = 5, few_rows = 6, route_scan = 7, expert_codes = 8, expert_words = 10, engram_rows = 11 };
 const every: u32 = 0b111111111 | 1 << 10 | 1 << 11 | 1 << 15;
@@ -66,6 +68,7 @@ pub fn load(once: *bool, share: *bool, wide: *bool) void {
     engram.many_rows = false;
     route_sort.scan_wide = false;
     experts.products_first = false;
+    streams.prompt_pairs = false;
     experts.words.load();
     const made = &experts.words.made;
     if (made.groups > 0) log.info("hy41_tp: {d} groups of the experts have scale and bias in one word, {d} have not\n", .{ made.groups - made.apart, made.apart });
@@ -94,6 +97,7 @@ fn apply() void {
     single.codes = st.now & 1 << 8 != 0;
     route_sort.scan_wide = st.now & 1 << 7 != 0;
     experts.products_first = route_sort.scan_wide;
+    streams.prompt_pairs = route_sort.scan_wide;
     engram.many_rows = st.now & 1 << 11 != 0;
     experts.words.on = st.now & 1 << 10 != 0;
 }
@@ -301,6 +305,7 @@ test "hy41_tp trial: bits 7 and 8 each switch their own part of a prompt's exper
         halves.once_from = from;
         route_sort.scan_wide = false;
         experts.products_first = false;
+        streams.prompt_pairs = false;
         single.codes = false;
         st = .{};
     }
@@ -312,6 +317,7 @@ test "hy41_tp trial: bits 7 and 8 each switch their own part of a prompt's exper
         round(&many);
         try t.expectEqual(i % 3 == 1, route_sort.scan_wide);
         try t.expectEqual(i % 3 == 1, experts.products_first);
+        try t.expectEqual(i % 3 == 1, streams.prompt_pairs);
         try t.expectEqual(i % 3 == 2, single.codes);
         try t.expect(experts.prompt_blocks and single.few_rows == false);
     }
