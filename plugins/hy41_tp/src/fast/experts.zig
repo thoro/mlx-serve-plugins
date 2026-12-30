@@ -403,6 +403,7 @@ fn downRowTakes(g: *Graph, w: *const Weights, d: Shape) bool {
 }
 
 fn downRow(g: *Graph, w: *const Weights, d: Shape, act: Array, ids: Array) !Array {
+    if (w.blocks_only) if (try single.fewDown(g, act, w.down, ids)) |parts| return parts;
     const kernel = if (w.blocks_only) &blocked_row_kernel else &down_row_kernel;
     const ints = [_]l.Int{ .{ "GS", l.Packed.group }, .{ "BITS", w.bits }, .{ "ACT2", 0 }, .{ "INNER", d.n }, .{ "OUTER", d.k }, .{ "TB", single.groups(d.n) } };
     return (try l.launch(g, kernel, &.{ act, w.down.w, w.down.scales, w.down.biases, ids }, .{ .grid = .{ 32, d.k, topk }, .group = 32, .tall = if (w.blocks_only) single.height else 8 }, if (w.blocks_only) &ints else ints[0..5], 1, .{.{ &.{ topk, d.k }, .bfloat16 }}))[0];

@@ -119,6 +119,8 @@ If the two Macs differ, the load ends with `HY41TP_ONE_EXPERTS_Mismatch`.
 
 Two M5 Ultra with 256 GB each, up to 32 short chats, one load each: the peak went from 131.9 to 89.7 GB. A round took 0.23 ms longer of 15.2 for two users who
 write prose (95 % range 0.08 to 0.40) and 0.39 ms longer of 18.1 for four (0.16 to 0.61). One user, new code for two and four, and eight users showed no clear difference.
+That was with the readers of the last version. The new ones for one to eight rows read the blocks in runs of 16 output rows: for four users 0.43 ms less a step, worked out from
+times of the kernels alone.
 
 ## Speed, 1 to 32 users
 
