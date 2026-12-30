@@ -20,6 +20,8 @@ pub const Form = enum(u4) {
     rope_in = 4,
     /// A round's compressor reads its matrix once for every row (`wide_proj.Kernel.compressor`): rounds otherwise.
     compress_once = 5,
+    /// The latent and window product keeps four parts of K up to 128 rows (`wide_proj.keptSplit`).
+    keep4 = 6,
     /// Nothing changes, so what a client shows for it is the noise.
     dummy = 15,
 };
