@@ -1476,15 +1476,23 @@ fn placing(b: *Bench, host: bool) !void {
     }
 }
 
+/// What a job sets `drafter.halves_from` to behind `open`: at a model's first forward the plugin takes back all that a trial has set.
+var halve_from: ?usize = null;
+
 /// Rounds of few, of many and of an odd number: each request's drafts are those that the drafter makes for it alone.
 fn halving(b: *Bench) !void {
     var r: Run = undefined;
     try open(&r, b, everyone.len, 40);
     defer r.end();
+    drafter.halves_from = halve_from;
     try r.trust();
-    for ([_]usize{ 5, 12, 13, 17, 29, 32, 32 }) |n| {
-        try testing.expect(try r.play(.{ .who = everyone[0..n] }));
-        for (everyone[0..n]) |u| {
+    for ([_]usize{ 5, 12, 13, 17, 29, 32 }) |n| {
+        // The small groups are the last requests, so that no text ends.
+        const who = if (n < 17) everyone[everyone.len - n ..] else everyone[0..n];
+        const was = forms.count.halved;
+        try testing.expect(try r.play(.{ .who = who }));
+        try testing.expectEqual(halve_from != null and n >= drafter.many, forms.count.halved > was);
+        for (who) |u| {
             const x = r.m.rounds.?.trails.get(r.slots[u]).?.begun.?;
             const each: usize = @intCast(ops.shape(x.made.ids)[1]);
             try ops.eval(x.made.ids);
@@ -1500,16 +1508,17 @@ fn halving(b: *Bench) !void {
 
 test "hy41_tp draft halves: from twelve requests on each rank reads half of the blocks, and all drafts are those of a block alone" {
     defer drafter.halves_from = null;
+    defer halve_from = null;
     for ([_]bool{ true, false }) |on| {
         var p: Pair = .{ .job = &halving };
         try p.open(.{ .drafts = true }, null);
         defer p.close();
-        drafter.halves_from = if (on) drafter.many else null;
+        halve_from = if (on) drafter.many else null;
         const was = forms.count.halved;
         try p.both();
         const n = forms.count.halved - was;
-        // Six rounds on each rank.
-        try testing.expect(if (on) n >= 12 and n % 2 == 0 else n == 0);
+        // Five rounds on each rank.
+        try testing.expect(if (on) n >= 10 and n % 2 == 0 else n == 0);
         try testing.expectEqual(p.ranks[0].seen.final(), p.ranks[1].seen.final());
     }
 }
@@ -3038,6 +3047,7 @@ const StepLaw = struct {
         const early = users <= gap.most_users;
         var r: Run = undefined;
         try open(&r, b, users, 1);
+        drafter.halves_from = halve_from;
         for (0..users) |u| r.leave(u);
         for (0..users) |u| try begin(&r, u);
         defer for (0..users) |u| {
@@ -3204,13 +3214,14 @@ test "hy41_tp drawn: every word a sampled group commits has the plain step's cha
 fn aheadLaw(from: ?usize) !void {
     defer forms.set(forms.every);
     defer drafter.halves_from = null;
+    defer halve_from = null;
     const mask = forms.every | forms.drawn;
     var pair: Pair = .{ .job = &StepLaw.ahead };
     forms.set(mask);
     try pair.open(.{ .drafts = true }, null);
     defer pair.close();
     forms.set(mask);
-    drafter.halves_from = from;
+    halve_from = from;
     const was = forms.count.halved;
     try pair.both();
     try testing.expectEqual(from != null, forms.count.halved > was);
