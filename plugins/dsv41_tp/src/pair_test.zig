@@ -3922,6 +3922,7 @@ pub fn sharedRows(comptime P: type, comptime pack: anytype) !void {
     // The furthest a tie may move the middle part. Seen: 0.035 on the text of twins. The planted faults: 0.73 and 1.32.
     const tie = 0.1;
     var bad = false;
+    var limit: [2]f64 = @splat(4.0 / 256.0);
     for ([_]usize{ 460, 1024, 1100, 1996, 2305, 2497, 2832, 2996, 3501, 3841, 3857, 4112, 4189 }) |n| {
         table.short_span = n % dsv41.SPAN != 0 and n % dsv41.SPAN <= dsv41.region_rows;
         var d: [forms.len][texts][2]f64 = undefined;
@@ -3952,7 +3953,6 @@ pub fn sharedRows(comptime P: type, comptime pack: anytype) !void {
                 if (i > 0) try SharedCalls.current().expectActive(whole, n, f.form.cut);
             }
         }
-        var limit: [2]f64 = undefined;
         var furthest: f64 = tie;
         for (forms, 0..) |f, i| {
             if (f.skips(n)) continue;
@@ -3967,9 +3967,12 @@ pub fn sharedRows(comptime P: type, comptime pack: anytype) !void {
                 }
             }
             std.debug.print("\n", .{});
-            // Two passes are today's form: they set the limits and are not judged.
+            // Two passes are today's form: they set the limits and are not judged. With the whole pass's
+            // very words they measure no rounding, and the limits of the row count before stay.
             if (i == 0) {
-                for (&limit, least) |*l, x| l.* = 4 * @max(x, 1.0 / 256.0);
+                if (most[0] > 0) for (&limit, least) |*l, x| {
+                    l.* = 4 * @max(x, 1.0 / 256.0);
+                };
                 furthest = @max(tie, most[1]);
                 continue;
             }
