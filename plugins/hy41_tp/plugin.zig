@@ -13,6 +13,7 @@ const weights = @import("src/weights.zig");
 const launch = @import("src/fast/launch.zig");
 const start = @import("src/start.zig");
 const forms = @import("src/forms.zig");
+const read_once = @import("src/read_once.zig");
 const waits = @import("src/fast/waits.zig");
 const fast = @import("src/fast/fast.zig");
 const decode_rows = fast.experts.decode_rows;
@@ -239,6 +240,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
     var copies: bill.Copies = .here(ctx.parsed, &held);
     const r: weights.Reader = .{ .g = &m.weights, .src = &pack, .cfg = c, .tp = m.base.tp, .blocks = copies.blocks == .on };
     m.base.weights = try trunk.load(a, &r, config.silent(ctx.parsed));
+    m.base.weights.read_once = read_once.requested(if (std.c.getenv("HY41TP_READ_ONCE")) |v| std.mem.span(v) else null);
     if (config.drafter(ctx.parsed)) |f| try m.draftWith(try .read(a, &r, f));
     const nowMs = kit.util.io_util.nowMsMonotonic;
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -285,16 +287,24 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
 /// Asks the other rank, before the first pass, which forms it has on. Not in the load: a worker whose load failed would not answer.
 fn agree(m: *Model) !void {
     m.asked = true;
+    errdefer m.asked = false;
     if (!m.base.tp.active()) return;
     var g: kit.mlx_ops.Graph = .init(gpa, m.base.s);
     defer g.deinit();
-    var local = forms.own();
+    // The prompt schedule changes collective order. Negotiate it in the same word,
+    // independently of the round options. An older peer leaves the bit clear.
+    const bit: forms.Mask = 1 << 30;
+    comptime std.debug.assert((forms.every | forms.drawn) & bit == 0);
+    var local = forms.own() & ~bit;
+    if (m.base.weights.read_once) local |= bit;
     if (!m.draw_ready) local &= ~forms.mask(&.{.draw_fused});
     const all = try weights.exchanged(&g, m.base.tp, try g.fromSlice(i32, &.{@as(i32, @bitCast(local))}, &.{1}));
     try kit.mlx_ops.eval(all);
-    var common = forms.every | forms.drawn;
+    var common = forms.every | forms.drawn | bit;
     for ((mlx.mlx_array_data_int32(all) orelse return error.NoData)[0..mlx.mlx_array_size(all)]) |w| common &= @bitCast(w);
-    forms.agree(common);
+    forms.agree(common & ~bit);
+    m.base.weights.read_once = common & bit != 0;
+    if (m.base.weights.read_once) kit.log.info("hy41_tp: HY41TP_READ_ONCE on both ranks\n", .{});
 }
 
 fn unload(mp: *anyopaque) callconv(.c) void {
@@ -351,6 +361,7 @@ test "hy41_tp: the host takes this plugin's manifest" {
 test {
     _ = config;
     _ = trunk;
+    _ = read_once;
     _ = bill;
     _ = rounds;
     _ = @import("src/budget.zig");

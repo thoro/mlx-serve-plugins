@@ -96,6 +96,16 @@ curl http://127.0.0.1:11234/v1/chat/completions -H 'Content-Type: application/js
 
 Both logs say `hy41_tp: kernels on; drafter on`. `--no-mtp` on the first Mac turns the drafter off.
 
+### Trial for prompt passes
+
+Set `HY41TP_READ_ONCE=1` on both ranks before loading to try a single sorted expert call across the two halves of one prompt pass.
+The ranks negotiate the switch before the first forward. Any other value or an unset variable on either rank keeps the usual schedule.
+Look for `HY41TP_READ_ONCE on both ranks` in the log.
+
+The trial applies to passes already split in two, from 1,536 through 2,560 rows. Both halves keep their attention, router and final expert
+projection. With the 4-bit sorted kernels they share the routed gate/up, down and weighted sum. A declined kernel falls back to the separate
+expert calls with the same order of link sums on both ranks. Pass boundaries and decode rounds stay as configured.
+
 ## Speed, 1 to 32 users
 
 These tables were measured with 0.3.3. The speeds of this version are in the notes of [`pair-20261229`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261229).
