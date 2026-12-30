@@ -12,6 +12,7 @@ const streams = @import("streams.zig");
 const attn = @import("attention.zig");
 const indexer = @import("indexer.zig");
 const ff = @import("experts.zig");
+const read_trial = @import("read_once.zig");
 const engram = @import("engram.zig");
 const drafter = @import("drafter.zig");
 const config = @import("../config.zig");
@@ -57,6 +58,8 @@ pub const Trunk = struct {
         tables: []const engram.Table,
         head_site: streams.Site,
         head: weights.Matrix,
+        /// Both ranks must agree before the prompt changes the order of its sums.
+        read_once: bool = false,
         /// What a forward and the drafter tell each other, if there is one.
         side: ?*drafter.Side = null,
     };
@@ -116,11 +119,21 @@ pub const Trunk = struct {
             var b: Flow = try .init(g, w, &r, &ctx_b, rows_b, none, try all.part(g, cut, n), .hops);
             defer b.deinit();
             var sent: Sent = .{};
+            const once = w.read_once and n <= read_trial.max_rows;
             // One half's sum crosses the link while the GPU has a part of the other half's work.
             for (0..w.layers.len) |i| {
                 const last = i + 1 == w.layers.len;
                 // Of the last layer the second half reads only what the first one caches.
                 if (last) try a.cachesOnly(i) else try a.attention(i, false);
+                if (once) {
+                    // Finish each layer here. B needs A's cached rows before its attention.
+                    try b.attention(i, last and last_row);
+                    if (!last) {
+                        try a.feedTogether(&b, i);
+                        try sent.wait(g, i, b.x.y);
+                    }
+                    continue;
+                }
                 if (i > 0) {
                     try b.feedForward(i - 1);
                     try sent.wait(g, i - 1, b.x.y);
@@ -545,6 +558,33 @@ const Flow = struct {
         var lg = f.g.scope();
         defer lg.deinit();
         try f.feedForwardIn(&lg, i);
+    }
+
+    /// Two attention sums followed by two feed-forward sums. Keep this order even
+    /// when a local fast path declines. cutOf excluded captures and mixed requests.
+    fn feedTogether(a: *Flow, b: *Flow, i: usize) !void {
+        const layer = &a.w.layers[i];
+        const experts = switch (layer.mlp) {
+            .dense => {
+                try a.feedForward(i);
+                return b.feedForward(i);
+            },
+            .experts => |*e| e,
+        };
+        var g = a.g.scope();
+        defer g.deinit();
+        const cfg = a.w.cfg;
+        const eps = streams.epsOf(cfg);
+        const first = try streams.enter(&g, a.x, &layer.mlp_site, eps);
+        const second = try streams.enter(&g, b.x, &layer.mlp_site, eps);
+        const own = try read_trial.products(&g, cfg, experts, first.x, second.x) orelse [2]A{
+            try ff.experts(&g, cfg, experts, first.x, &a.rows),
+            try ff.experts(&g, cfg, experts, second.x, &b.rows),
+        };
+        for ([_]*Flow{ a, b }, [_]fast.hc.Entered{ first, second }, own) |flow, m, part| {
+            const y = try flow.sum(&g, part, m.h, null);
+            try flow.pass(.{ .h = m.h, .gates = m.gates, .y = y, .norm = layer.mlp_out });
+        }
     }
 
     /// Layer `i` as far as its caches. The rows go no further.

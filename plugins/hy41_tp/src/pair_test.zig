@@ -251,6 +251,52 @@ test "hy41_tp: a pair's prompt pass in two halves says what two passes say" {
     }
 }
 
+test "hy41_tp read once: a single vote leaves both ranks with staggered sums" {
+    var p: Pair = .{};
+    try p.open(.{ .bits = 4 }, null);
+    defer p.close();
+    const own = trunk.halves;
+    defer trunk.halves = own;
+    trunk.halves = .{ .from = 64, .tile = 4 };
+    for (&p.ranks, 0..) |*b, i| {
+        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
+        m.base.weights.read_once = i == 0;
+    }
+    p.job = &Halved(0, 90, 48).alone;
+    try p.both();
+    for (&p.ranks) |*b| {
+        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
+        try testing.expect(!m.base.weights.read_once);
+    }
+    try testing.expectEqualSlices(c_int, &.{ 48, 48, 42 }, p.widths[2 * fixture.layers ..][0..3]);
+}
+
+test "hy41_tp read once: both halves reach the experts together and keep the prompt and six following rows bit for bit" {
+    var p: Pair = .{};
+    try p.open(.{ .bits = 4, .drafts = true }, null);
+    defer p.close();
+    const own = trunk.halves;
+    defer trunk.halves = own;
+    trunk.halves = .{ .from = 64, .tile = 4 };
+    for (&p.ranks) |*b| {
+        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
+        m.base.weights.read_once = true;
+    }
+    // The tiny pack uses the portable products. The sums must follow the same order even on refusal.
+    p.job = &Halved(0, 90, 48).job;
+    try p.both();
+    p.job = &Halved(23, 66, 33).job;
+    try p.both();
+    p.job = &Halved(0, 90, 48).alone;
+    try p.both();
+    const before = 2 * fixture.layers;
+    try testing.expectEqual(before + 4 * (fixture.layers - 1) + 2, p.sums);
+    for (0..fixture.layers - 1) |i| {
+        try testing.expectEqualSlices(c_int, &.{ 48, 42, 48, 42 }, p.widths[before + 4 * i ..][0..4]);
+    }
+    try testing.expectEqualSlices(c_int, &.{ 1, 1 }, p.widths[p.sums - 2 .. p.sums]);
+}
+
 test "hy41_tp: while one half's sum is on the link the GPU has the other half's work, and a narrow pass stays whole" {
     var p: Pair = .{};
     try p.open(.{ .bits = 4 }, null);
