@@ -95,7 +95,7 @@ pub fn joined(g: *Graph, b: *const Banks, x: Array, beside: Array, to: experts.R
             return try experts.sumOf(g, parts, null, to, beside, d.r, d.k, d.n);
         },
         .plan => {
-            const parts = try passes(g, x, &b.gate_up, &b.down, to.ids, try experts.plan(g, to.ids, d.r, d.experts), d.n, limit);
+            const parts = try passes(g, x, &b.gate_up, &b.down, to.ids, try plan(g, to.ids, d.experts), d.n, limit);
             launched.plan += 1;
             return try experts.sumOf(g, parts, null, to, beside, d.r, d.k, d.n);
         },
@@ -133,7 +133,7 @@ pub fn make(g: *Graph, b: *const Banks, limit: f32, forms: *Forms) !usize {
         made += 2;
     }
     if (experts.planFits(1, d.experts)) {
-        try kit.mlx_ops.eval(try passes(&tmp, x, &b.gate_up, &b.down, ids, try experts.plan(&tmp, ids, 1, d.experts), d.n, limit));
+        try kit.mlx_ops.eval(try passes(&tmp, x, &b.gate_up, &b.down, ids, try plan(&tmp, ids, d.experts), d.n, limit));
         made += 2;
     }
     const act = try sorted(&tmp, try tmp.reshape(x, &.{ 1, 1, d.k }), &b.gate_up, each, try tmp.zeros(&.{topk}, .uint32), d.n, limit);
