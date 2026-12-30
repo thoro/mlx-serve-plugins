@@ -1,12 +1,14 @@
 //! A prompt's experts at 1,280 to 6,143 rows a call, 20 to 95 an expert: they run on the one-buffer schedule that the wider calls have, whose
 //! matrix-unit calls read the weights, and in the down pass the rows too, from memory. The double-buffered one copies both into registers first. The
 //! depth order and the roundings are the same, so the words are. Up to 2,048 rows the packed weights of the next 128 inputs are read before the matrix
-//! calls of these; from 3,072 on that brought less than the plain schedule, and between the two sizes nothing was timed.
+//! calls of these; from 3,072 on that brought less than the plain schedule. There a kernel bench took 1 to 3.6 % off a layer's experts with 96 rows a
+//! tile in place of 128, with even and with skewed picks; below 3,072 rows with skewed picks alone. Until a load has shown it, only a trial's bit asks.
 //! `DSV41TP_PROMPT_SEG`, 1 unless set, 0 for the double-buffered schedule; both Macs must have the same.
 
 const std = @import("std");
 const log = @import("mlx_serve").log;
 const narrow = @import("../narrow.zig");
+const trial = @import("../trial.zig");
 
 /// The rows of a tile, and whether the next weights are read ahead.
 pub const Tile = struct { bm: c_int, look: bool };
@@ -20,7 +22,8 @@ const table = [_]struct { first: c_int, last: c_int, tile: Tile }{
 
 /// Null where the double-buffered schedule stays.
 pub fn of(rows: c_int) ?Tile {
-    for (table) |l| if (rows >= l.first and rows <= l.last) return l.tile;
+    for (table) |l| if (rows >= l.first and rows <= l.last)
+        return if (l.tile.bm == 128 and trial.enabled(.tiles_96, false)) .{ .bm = 96, .look = l.tile.look } else l.tile;
     return null;
 }
 
@@ -48,7 +51,46 @@ pub fn on() bool {
     return setting;
 }
 
-pub fn note(pairs: c_int) void {
+/// `bm`: the rows of the launch's tiles.
+pub fn note(pairs: c_int, bm: c_int) void {
+    if (bm == 96) trial.note(.tiles_96);
     if (!logged) log.info("[dsv41-one-buffer] a prompt's experts on the one-buffer schedule: {d} pairs of row and expert\n", .{pairs});
     logged = true;
+}
+
+fn agree(_: trial.Words) anyerror!void {}
+
+/// For tests: a trial's prompts take turns between tiles of 96 rows and today's, until `endTurns`.
+pub fn takeTurns() !void {
+    _ = trial.begin("1");
+    const masks = [_]u32{ trial.bit(.index_shared) | trial.bit(.tiles_96), trial.bit(.index_shared) };
+    try trial.begins(&([_]u32{ 1, trial.magic[0], trial.magic[1], 0, 0, masks.len } ++ masks), 0, agree);
+}
+
+pub fn endTurns() void {
+    _ = trial.begin(null);
+}
+
+/// For tests: the next prompt of `takeTurns`.
+pub fn nextPrompt() !void {
+    try trial.begins(&.{ 11, 12 }, 0, agree);
+}
+
+test "dsv41_tp one buffer: 96 rows a tile only from 3,072 rows on and only for the prompts whose mask asks" {
+    const t = std.testing;
+    defer endTurns();
+    endTurns();
+    try t.expectEqual(Tile{ .bm = 128, .look = false }, of(3072).?);
+    try takeTurns();
+    for (0..4) |i| {
+        try nextPrompt();
+        for ([_]c_int{ 1280, 2048, 2049, 3071, 3072, 6143 }) |rows| {
+            const wide = rows >= 3072;
+            try t.expectEqual(Tile{ .bm = if (!wide) 64 else if (i % 2 == 0) 96 else 128, .look = rows <= 2048 }, of(rows).?);
+            note(6 * rows, of(rows).?.bm);
+            try t.expectEqual(if (wide and i % 2 == 0) trial.bit(.tiles_96) else 0, trial.observed.took);
+        }
+        try t.expectEqual(null, of(1279));
+        try t.expectEqual(null, of(6144));
+    }
 }

@@ -81,18 +81,17 @@ pub fn setHalf(to: bool) void {
 }
 
 /// Whether a riding round's next attention goes to the GPU behind the prompt's sum, in whose wait it runs, and not behind the prompt's own attention.
-/// The launches are the same. Until a load has shown it, only a trial's bit asks. Changed by tests alone.
+/// The launches are the same. A load showed no gain (-1.2 ms a pass, -8.2 to +5.5), so nothing asks for it. Changed by tests alone.
 pub var ahead_setting = false;
 /// The layers of riding rounds whose attention went ahead.
 pub var went_ahead: u32 = 0;
 
 pub fn goesAhead() bool {
-    return trial.enabled(.ride_ahead, ahead_setting);
+    return ahead_setting;
 }
 
 pub fn noteAhead() void {
     went_ahead +|= 1;
-    trial.note(.ride_ahead);
 }
 
 /// Whether a riding round keeps the streams' mix beside the link's sum, as a round alone has it (round_forms `mix_wait`): 2.1 ms a round there.
