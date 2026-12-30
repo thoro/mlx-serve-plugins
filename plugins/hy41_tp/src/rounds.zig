@@ -70,6 +70,8 @@ const Trail = struct {
 };
 
 const Proposal = struct {
+    /// Of `Rounds.batch`.
+    group: bool = false,
     round: u64,
     users: usize,
     row: usize,
@@ -95,7 +97,7 @@ const Begun = struct {
     first: u32,
     row: usize,
     made: drafter.Drafts,
-    /// Begun behind the trunk (`gap.behind`), and not yet read by a round.
+    /// Begun behind the trunk (`gap.behind`) or for a group at a round's end (`Rounds.drawAhead`), and not yet read by a round.
     behind: bool = false,
     /// Row zero owns the whole batch. A partial batch is redrawn.
     saved: ?drawing.Saved = null,
@@ -119,6 +121,8 @@ const Lane = struct {
     draw_row: ?usize = null,
     /// Its request has a temperature.
     warm: bool = false,
+    /// Its drafts were begun at the end of the round before (`Rounds.drawAhead`).
+    ahead: bool = false,
 
     fn block(l: *const Lane) []const u32 {
         return l.ids[0 .. 1 + l.n];
@@ -252,6 +256,8 @@ pub const Rounds = struct {
     n_open: usize = 0,
     /// The plain step submitted behind the last one (`start.zig`).
     begun: ?start.Begun = null,
+    /// What `drawAhead` began for a larger group at the end of round `round`. It hangs on no request: one may leave.
+    batch: ?struct { round: u64, saved: drawing.Saved } = null,
     /// Whether both ranks begin them, once they have asked each other.
     alike: ?bool = null,
     unasked: start.Unasked = .{},
@@ -264,6 +270,7 @@ pub const Rounds = struct {
 
     pub fn deinit(r: *Rounds) void {
         r.drop();
+        r.burn();
         r.side.clear();
         var it = r.trails.valueIterator();
         while (it.next()) |t| r.end(t);
@@ -280,6 +287,12 @@ pub const Rounds = struct {
             x.value.tally.end(slot);
             r.counts.request(slot);
         }
+        if (r.records.count() == 0) r.burn();
+    }
+
+    fn burn(r: *Rounds) void {
+        if (r.batch) |*b| b.saved.deinit();
+        r.batch = null;
     }
 
     fn forget(r: *Rounds, slot: u32) void {
@@ -837,7 +850,7 @@ pub const Rounds = struct {
         var batch: u64 = 0;
         for (asked.fs[0..asked.n], asked.lanes[0..asked.n], 0..) |f, l, row| {
             const p = r.trails.getPtr(l.slot).?.proposal orelse return false;
-            if (!p.matches(f, l, asked.n, row) or (row > 0 and p.round != batch)) return false;
+            if (p.group or !p.matches(f, l, asked.n, row) or (row > 0 and p.round != batch)) return false;
             seeds[row] = p.seed;
             batch = p.round;
         }
@@ -859,6 +872,79 @@ pub const Rounds = struct {
         return c;
     }
 
+    /// The drafts that `drawAhead` began, for those `asked` whom they fit: each row has coins of its own, so it serves its request whoever has left or
+    /// copies now. Who came since goes this round without drafts. Null where they fit less than half: then all are drawn anew. Only the host's own
+    /// facts decide, and nobody has read the words by then.
+    fn held(r: *Rounds, g: *Graph, asked: *Asked, rows: *[max_users]usize) !?drawing.Chain {
+        const b = r.batch orelse return null;
+        defer r.burn();
+        if (!forms.on(.drafter_behind)) return null;
+        var fits: [max_users]?Proposal = @splat(null);
+        var n: usize = 0;
+        for (asked.fs[0..asked.n], asked.lanes[0..asked.n], fits[0..asked.n]) |f, l, *fit| {
+            const t = r.trails.getPtr(l.slot).?;
+            const p = t.proposal orelse continue;
+            if (!p.group or p.round != b.round or t.begun == null or !p.matches(f, l, p.users, p.row)) continue;
+            fit.* = p;
+            n += 1;
+        }
+        if (n == 0 or 2 * n < asked.n) return null;
+        const all = asked.n;
+        asked.n = 0;
+        var users: usize = 0;
+        for (asked.fs[0..all], asked.lanes[0..all], fits[0..all]) |f, l, fit| {
+            const p = fit orelse {
+                l.from = .nobody;
+                l.n = 0;
+                continue;
+            };
+            l.ahead = true;
+            users = p.users;
+            rows[asked.n] = p.row;
+            asked.fs[asked.n] = f;
+            asked.lanes[asked.n] = l;
+            asked.n += 1;
+        }
+        var c = try b.saved.restore(g, asked.fs[0..asked.n]);
+        c.rows = rows[0..asked.n];
+        c.batch = users;
+        return c;
+    }
+
+    /// Draws the next round's drafts of a larger group behind this one's words, as `draftAhead` begins greedy ones: the GPU has them while the server
+    /// hands the words out. The coins are those of a small group's begun drafts.
+    fn drawAhead(r: *Rounds, g: *Graph, fs: []const abi.Forward, lanes: []const Lane, outs: []const abi.ForwardOut) !void {
+        if (!forms.on(.drafter_behind) or r.resting(fs)) return;
+        for (fs) |*f| if (f.draft_temperature == 0) return;
+        var next: [max_users]Lane = undefined;
+        const asked = goingOn(fs, lanes, outs, &next);
+        if (asked.n == 0) return;
+        const some = asked.fs[0..asked.n];
+        var at: [max_users]u32 = undefined;
+        for (asked.lanes[0..asked.n], at[0..asked.n]) |l, *place| place.* = l.at;
+        var c = try drawing.Chain.init(g, some, r.t.tp.rank, shape(r.t.head.w)[0]);
+        try c.follow(g, at[0..asked.n]);
+        _ = try r.draft(g, some, asked.lanes[0..asked.n], null, &c);
+        r.counts.all.drafted += asked.n;
+        for (some, asked.lanes[0..asked.n], 0..) |f, l, row| {
+            const t = r.trails.getPtr(l.slot).?;
+            t.begun.?.behind = true;
+            t.proposal = .{
+                .group = true,
+                .round = r.counts.all.rounds,
+                .users = asked.n,
+                .row = row,
+                .at = l.at,
+                .first = l.ids[0],
+                .seed = f.draft_seed,
+                .temperature = f.draft_temperature,
+                .stops = Proposal.stopKey(f),
+            };
+        }
+        r.burn();
+        r.batch = .{ .round = r.counts.all.rounds, .saved = c.save(g) };
+    }
+
     /// The greedy chain alone prices the width. Layer zero already reads
     /// the drawn words. Even with the start disabled keep its shape fixed:
     /// running it narrower can round the same row differently.
@@ -872,7 +958,9 @@ pub const Rounds = struct {
         r.plan(fs, lanes, fs.len == 1 or !r.resting(fs), &asked);
         r.counts.all.rounds += 1;
         const small = fs.len <= gap.most_users and asked.n == fs.len;
-        const draws = try r.proposals(&g, &asked, small);
+        var rows: [max_users]usize = undefined;
+        const before = if (fs.len > gap.most_users) try r.held(&g, &asked, &rows) else null;
+        const draws = before orelse try r.proposals(&g, &asked, small);
         const early = gap.on(.start, fs.len) and small;
         var wide: [gap.most_users]Lane = undefined;
         if (!early) {
@@ -899,6 +987,7 @@ pub const Rounds = struct {
             if (!behind) r.counts.all.left += 1;
         }
         try r.commit(lanes, outs, picks);
+        if (fs.len > gap.most_users) return r.drawAhead(&g, fs, lanes, outs);
         if (!reserve) return;
         const rests = fs.len > 1 and r.resting(fs);
         if (behind) r.placed(fs, lanes, outs, rests);
@@ -1010,21 +1099,26 @@ pub const Rounds = struct {
     /// behind a refused token it has to find a passage anew. Behind a round that followed plain steps more of them are likely, and they would
     /// wait for the drafts.
     fn draftAhead(r: *Rounds, g: *Graph, fs: []const abi.Forward, lanes: []const Lane, outs: []const abi.ForwardOut) !void {
-        var next: [max_users]Lane = undefined;
-        var n: usize = 0;
-        var asked: [max_users]*Lane = undefined;
-        var askers: [max_users]*const abi.Forward = undefined;
         if (lanes.len == 1 and r.records.getPtr(lanes[0].slot).?.gap) return;
+        var next: [max_users]Lane = undefined;
+        const asked = goingOn(fs, lanes, outs, &next);
+        if (asked.n > 0) _ = try r.draft(g, asked.fs[0..asked.n], asked.lanes[0..asked.n], null, null);
+    }
+
+    /// Those of them, each in a lane of `next` that stands behind this round.
+    fn goingOn(fs: []const abi.Forward, lanes: []const Lane, outs: []const abi.ForwardOut, next: *[max_users]Lane) Asked {
+        var asked: Asked = .{};
         for (fs, lanes, outs) |*f, *l, *out| {
             if (l.from == .host and out.round.accepted == l.n) continue;
             if (std.mem.indexOfScalar(u32, f.stop_ids.slice(), out.round.next_token) != null) continue;
-            next[n] = .{ .slot = l.slot, .at = @intCast(out.round.position) };
-            next[n].ids[0] = out.round.next_token;
-            asked[n] = &next[n];
-            askers[n] = f;
-            n += 1;
+            const own = &next[asked.n];
+            own.* = .{ .slot = l.slot, .at = @intCast(out.round.position) };
+            own.ids[0] = out.round.next_token;
+            asked.lanes[asked.n] = own;
+            asked.fs[asked.n] = f;
+            asked.n += 1;
         }
-        if (n > 0) _ = try r.draft(g, askers[0..n], asked[0..n], null, null);
+        return asked;
     }
 
     /// The first half of rounds the host accepts itself: the blocks' ids and logits. A draft is the drafter's likeliest token, so the host
@@ -1076,6 +1170,7 @@ pub const Rounds = struct {
     fn lost(r: *Rounds, fs: []const abi.Forward, e: anyerror) Verdict {
         r.n_open = 0;
         r.drop();
+        r.burn();
         for (fs) |*f| {
             r.forget(f.slots.slice()[0]);
             r.records.getPtr(f.slots.slice()[0]).?.broken = true;

@@ -43,6 +43,8 @@ pub const Form = enum(u5) {
     short_path = 20,
     /// Trial: the router of 33 to 192 rows from its BF16 numbers on the matrix units (`fast.router_wide`). Another rounding.
     wide_router = 22,
+    /// Rounds of 5 to 32 users with a temperature: the next drafts are drawn at a round's end, not when the server calls again (`Rounds.drawAhead`).
+    drafter_behind = 26,
 
     pub fn variable(f: Form) [:0]const u8 {
         return switch (f) {
@@ -64,6 +66,7 @@ pub const Form = enum(u5) {
             .few_splits => "HY41TP_FEW_SPLITS",
             .short_path => "HY41TP_SHORT_PATH",
             .wide_router => "HY41TP_WIDE_ROUTER",
+            .drafter_behind => "HY41TP_DRAFTER_BEHIND",
         };
     }
 };

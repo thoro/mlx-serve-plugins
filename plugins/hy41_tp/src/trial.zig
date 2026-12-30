@@ -117,18 +117,20 @@ pub fn ended(rank: u32, lanes: anytype, outs: []const kit.abi.plugin.ForwardOut)
     var offered: usize = 0;
     var kept: usize = 0;
     var copies: usize = 0;
+    var ahead: usize = 0;
     for (lanes, outs) |*l, *out| {
         rows += out.round.rows;
         tokens += out.round.n;
         copies += @intFromBool(l.from == .host);
+        ahead += @intFromBool(l.ahead);
         if (l.draw_row != null) {
             asked += 1;
             offered += l.n;
             kept += out.round.accepted;
         }
     }
-    log.info("[hy-round] rank={d} seq={d} mask=0x{x} block={d} begin={d} us={d} slots={d} rows={d} tokens={d} asked={d} offered={d} kept={d} copy={d}\n", .{
-        rank, st.seq, st.now, (st.rounds -| 1) / st.a_block, st.began, end - st.began, lanes.len, rows, tokens, asked, offered, kept, copies,
+    log.info("[hy-round] rank={d} seq={d} mask=0x{x} block={d} begin={d} us={d} slots={d} rows={d} tokens={d} asked={d} offered={d} kept={d} copy={d} ahead={d}\n", .{
+        rank, st.seq, st.now, (st.rounds -| 1) / st.a_block, st.began, end - st.began, lanes.len, rows, tokens, asked, offered, kept, copies, ahead,
     });
     st.seq += 1;
 }

@@ -2663,7 +2663,7 @@ test "hy41_tp drawn: peer must also start, on either rank" {
 
 /// Whole sampled rounds through `step_group`: each word they commit against what a plain step says behind the same text.
 const StepLaw = struct {
-    const most = 5;
+    const most = 6;
     const classes = 4;
     const Sum = struct { seen: f64 = 0, want: f64 = 0, spread: f64 = 0 };
 
@@ -2680,6 +2680,11 @@ const StepLaw = struct {
 
     fn job(b: *Bench) !void {
         try play(b, &.{ 0, 0.12, 0.2, 0.35, 0.7 }, 230);
+    }
+
+    /// All with a temperature, so that `Rounds.drawAhead` begins their drafts, and at times one of them is not in the round.
+    fn ahead(b: *Bench) !void {
+        try play(b, &.{ 0.7, 0.12, 0.2, 0.35, 1, 0.5 }, 200);
     }
 
     var width: usize = 1;
@@ -2724,7 +2729,8 @@ const StepLaw = struct {
             var pos: [most]u32 = undefined;
             var who: [most]usize = undefined;
             // Keep the order long enough to reuse a batch. Then one request leaves for three rounds.
-            const n = if (early and users > 1 and turn >= 12 and turn < 15) users - 1 else users;
+            const fewer = if (early) users > 1 and turn >= 12 and turn < 15 else users > 5 and turn % 16 >= 12;
+            const n = if (fewer) users - 1 else users;
             const cap: u32 = if (turn == 7) 0 else if (turn % 11 == 5) 2 else depth;
             for (who[0..n], fs[0..n], 0..) |*w, *f, i| {
                 const u = (i + if (early) turn / 16 else turn) % users;
@@ -2836,6 +2842,8 @@ const StepLaw = struct {
         errdefer std.debug.print("worst z {d:.2}; read {any}, kept {any}, copied {any}\n", .{ worst, read, kept, copied });
         // Every kind of request took part.
         if (early) try testing.expect(used >= turns / 4);
+        // Whoever comes, leaves, copies or has no drafts, and in whatever order: the others read theirs.
+        if (!early) try testing.expect(if (forms.on(.drafter_behind)) used >= turns * 9 / 10 else used == 0);
         const first: usize = if (early) 0 else 2;
         for (read[first..users], kept[first..users]) |a, b2| try testing.expect(a > 0 and b2 > 0);
         try testing.expect(copied[0] > 0);
@@ -2851,6 +2859,18 @@ test "hy41_tp drawn: every word a sampled group commits has the plain step's cha
     defer pair.close();
     forms.set(forms.every | forms.drawn);
     try pair.both();
+}
+
+test "hy41_tp drawn: every word of a larger group whose drafts were begun at the end of the round before has the plain step's chances, and the ranks agree" {
+    defer forms.set(forms.every);
+    const mask = forms.every | forms.drawn | @as(forms.Mask, 1) << @backingInt(forms.Form.drafter_behind);
+    var pair: Pair = .{ .job = &StepLaw.ahead };
+    forms.set(mask);
+    try pair.open(.{ .drafts = true }, null);
+    defer pair.close();
+    forms.set(mask);
+    try pair.both();
+    try testing.expectEqual(pair.ranks[0].seen.final(), pair.ranks[1].seen.final());
 }
 
 test "hy41_tp drawn: every word of one, two and four requests through step_group, including begun drafts" {
