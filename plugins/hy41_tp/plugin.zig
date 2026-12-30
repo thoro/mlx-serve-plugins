@@ -90,7 +90,8 @@ pub const Model = struct {
         fast.attn.short_rows_ready = true;
         for (w.layers) |*x| {
             const a = &x.attention;
-            if (a.kv_b.bits != 8) continue;
+            // A BF16 matrix once `fast.attn` says that its `makeRow` takes one: today's would launch with scales that such a matrix has not.
+            if (a.kv_b.bits != 8 and !(a.kv_b.bits == 0 and @hasDecl(fast.attn, "makes_bf16"))) continue;
             const n = fast.attn.makeRow(&g, a.kv_b.codes(), a.sinks) catch |err| no: {
                 fast.attn.short_rows_ready = false;
                 break :no left("the attention's output", err);
@@ -101,7 +102,7 @@ pub const Model = struct {
         fast.five.query_wide_ready = true;
         for (w.layers) |*x| {
             const a = &x.attention;
-            if (a.q_b.bits != 8) continue;
+            if (a.q_b.bits != 8 and !(a.q_b.bits == 0 and @hasDecl(fast.five, "makes_bf16"))) continue;
             const n = fast.five.makeRow(&g, a.q_norm, a.q_b.codes()) catch |err| no: {
                 fast.five.query_wide_ready = false;
                 break :no left("the query", err);
@@ -119,6 +120,17 @@ pub const Model = struct {
                 made += fast.experts.makeRow(&g, &bank) catch |err| {
                     fast.experts.down_row_ready = false;
                     _ = left("the experts' second product", err);
+                    break;
+                };
+            },
+        };
+        var seen12: fast.expert12.Forms = .{};
+        for (w.layers) |*x| switch (x.mlp) {
+            .dense => {},
+            .experts => |*e| if (e.lossless) |*banks| {
+                made += fast.expert12.make(&g, banks, w.cfg.swiglu_limit, &seen12) catch |err| {
+                    fast.expert12.usable = false;
+                    kit.log.err("hy41_tp: the experts' kernels for 12 bits could not be made ({t}): MLX unpacks the experts for every pass, right and many times slower\n", .{err});
                     break;
                 };
             },

@@ -34,13 +34,13 @@ pub var planned: c_int = round_plan_rows;
 /// than among more.
 pub const vector_rows = 4;
 /// The same where no two rows are one request's, which share few experts: as many as the kernels take in a call.
-const vector_requests = 8;
+pub const vector_requests = 8;
 pub const topk = 16;
 /// The matrix unit's tile: slots of an expert a pass takes. Few slots share an expert in decode, and the unit works for a whole tile.
 pub const span = 8;
 /// Groups of 64 inputs that a simdgroup multiplies one after the other. With more of them the few passes of one row wait for their loads.
 const depth = 6;
-const max_experts = 1024;
+pub const max_experts = 1024;
 const plan_threads = 256;
 
 /// A layer's weights as a rank holds them: `n` of the experts' and of the shared expert's inner numbers, `k` latent ones, `hidden` of the stream.
@@ -117,7 +117,7 @@ fn planRows(rows: c_int) c_int {
 }
 
 /// Whether the plan fits the threadgroup's 32 KB: a bit a row and a place for each expert, and up to `decode_rows` rows the picks.
-fn planFits(rows: c_int, bank: c_int) bool {
+pub fn planFits(rows: c_int, bank: c_int) bool {
     const made = planRows(rows);
     const kept = if (made <= decode_rows) made * topk else 0;
     return rows <= made and 4 * (kept + bank * (1 + @divExact(made, 32)) + 2 * plan_threads / 32) <= 32 * 1024;
@@ -548,9 +548,14 @@ fn sorted(g: *Graph, w: *const Weights, d: Shape, x: Array, ids: Array) !?Parts 
     return .{ .parts = try g.adopt(parts), .place = place };
 }
 
+/// Whether a call of `rows` rows over `bank` experts is past the plan: its picks are sorted by expert then, as a prompt's.
+pub fn pastPlan(rows: c_int, bank: c_int) bool {
+    return rows > decode_rows and (rows > planned or !planFits(rows, bank));
+}
+
 fn partsOfRows(g: *Graph, w: *const Weights, d: Shape, x: Array, to: Route, apart: bool) !?Parts {
     const ids = to.ids;
-    if (d.r > decode_rows and (d.r > planned or !planFits(d.r, d.experts))) return sorted(g, w, d, x, ids);
+    if (pastPlan(d.r, d.experts)) return sorted(g, w, d, x, ids);
     const near = !apart and d.r == vector_rows + 1 and forms.takes(.near, @intCast(d.r));
     if (near) forms.ran(.nears, @intCast(d.r));
     if (near or d.r <= @as(c_int, if (apart) vector_requests else vector_rows)) if (try vectors(g, w, x, ids, to.twice)) |parts| return .{ .parts = parts };
@@ -562,9 +567,15 @@ fn partsOfRows(g: *Graph, w: *const Weights, d: Shape, x: Array, to: Route, apar
 pub fn joined(g: *Graph, w: *const Weights, x: Array, beside: Array, to: Route, apart: bool) !?Array {
     const d = shapeOf(w, x).?;
     const p = (try partsOfRows(g, w, d, x, to, apart)) orelse return null;
-    const out = try l.launch(g, &sum_kernel, &.{ p.parts, to.weights, beside, p.place orelse to.ids }, .{ .grid = .{ @divExact(d.k + d.n, 4), d.r, 1 }, .group = 32 }, &.{
-        .{ "N", d.k }, .{ "NS", d.n }, .{ "TOPK", topk }, .{ "SORTED", @intFromBool(p.place != null) },
-    }, 1, .{.{ &.{ d.r, d.k + d.n }, .bfloat16 }});
+    return try sumOf(g, p.parts, p.place, to, beside, d.r, d.k, d.n);
+}
+
+/// `joined`'s last launch: each row's routed sum of the slots' `parts` (`k` wide; by slot, or by expert where `place` says) and the shared
+/// expert's `n` inner numbers from `beside`. `expert12.zig` ends with it too.
+pub fn sumOf(g: *Graph, parts: Array, place: ?Array, to: Route, beside: Array, r: c_int, k: c_int, n: c_int) !Array {
+    const out = try l.launch(g, &sum_kernel, &.{ parts, to.weights, beside, place orelse to.ids }, .{ .grid = .{ @divExact(k + n, 4), r, 1 }, .group = 32 }, &.{
+        .{ "N", k }, .{ "NS", n }, .{ "TOPK", topk }, .{ "SORTED", @intFromBool(place != null) },
+    }, 1, .{.{ &.{ r, k + n }, .bfloat16 }});
     return out[0];
 }
 

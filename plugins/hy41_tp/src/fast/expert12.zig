@@ -1,32 +1,145 @@
 //! The experts' products from a pack without loss, 12 bits a number: 1 to 8 rows by vectors, more by the round's plan, a prompt's by its sorted tiles.
-//! Nothing calls them yet: `experts.half` takes them once the loader hands over `Bank`s (`packed12.zig`).
+//! `joined` is what the model calls; where it declines, `experts.unpacked` has MLX make the BF16 numbers: the same words but for rounding, many times slower.
 
 const std = @import("std");
 const kit = @import("mlx_serve");
 const l = @import("launch.zig");
 const experts = @import("experts.zig");
+const packed12 = @import("packed12.zig");
 const mm = kit.blocks.moe.gather_qmm_nax;
 const Array = l.Array;
 const Graph = l.Graph;
 const shape = kit.mlx_ops.shape;
 const topk = experts.topk;
 
-/// A bank `[experts, rows, k]` as the kernels read it. A number is its BF16 sign and mantissa in a byte and a code of 4 bits, the exponent
-/// less `base`; code 15 marks an outlier, which keeps its true sign and mantissa in the byte and stands whole in the list.
-pub const Bank = struct {
-    /// U8 `[experts, rows / 32, k / 64, 2048]`: blocks of 32 rows by 64 inputs, row after row.
-    sign_mant: Array,
-    /// U8 `[experts, rows / 32, k / 64, 1024]`: two codes a byte, the first in the low half.
-    exps: Array,
-    /// U32 `[experts * rows + 1]`: where the outliers of each ROW of the matrix begin in the list; the last entry is their count.
-    offsets: Array,
-    /// U32 `[count + 1]`: an outlier's input, ascending within its row.
-    cols: Array,
-    /// BF16 `[count + 1]`: its number.
-    escapes: Array,
-    /// At most 239, so that a code of 15 is still a finite exponent.
-    base: c_int,
+/// A bank `[experts, rows, k]` in blocks of 32 rows by 64 inputs, its outliers listed by rows of the matrix.
+pub const Bank = packed12.Bank;
+pub const Banks = packed12.Banks;
+
+/// Calls since the load by the launch they took: a test and the log show that each width ran its own.
+pub var launched: struct { few: usize = 0, plan: usize = 0, sorted: usize = 0 } = .{};
+/// False once Metal refused one of the texts at the load: every call then goes to `experts.unpacked`.
+pub var usable = true;
+
+const Dims = struct { r: c_int, k: c_int, n: c_int, experts: c_int };
+
+fn dims(b: *const Banks, x: Array) ?Dims {
+    const up = shape(b.gate_up.sign_mant);
+    const down = shape(b.down.sign_mant);
+    if (up.len != 4 or down.len != 4 or shape(x).len != 2) return null;
+    const d: Dims = .{ .r = shape(x)[0], .k = up[2] * 64, .n = down[2] * 64, .experts = up[0] };
+    return if (up[1] * 32 == 2 * d.n and down[1] * 32 == d.k and down[0] == d.experts and up[3] == 2048 and down[3] == 2048) d else null;
+}
+
+fn holds(b: *const Bank, experts_rows: c_int) bool {
+    const sh = shape(b.sign_mant);
+    const n = shape(b.cols)[0];
+    return kit.mlx_ops.dtype(b.sign_mant) == .uint8 and l.is(b.exps, .uint8, &.{ sh[0], sh[1], sh[2], 1024 }) and l.is(b.offsets, .uint32, &.{experts_rows + 1}) and
+        l.is(b.cols, .uint32, &.{n}) and l.is(b.escapes, .bfloat16, &.{n}) and b.base >= 0 and b.base <= 239;
+}
+
+/// The launch a call takes.
+pub const Way = enum { few, plan, sorted };
+
+/// By the rows alone, as `experts.partsOfRows` chooses for 4 bits: a few rows as vectors (of one request up to 4, of several up to 8), a prompt past
+/// the plan by its sorted picks. Vectors need inputs in whole waves of 256 and a whole limit; without them the plan takes the few rows too.
+fn wayOf(d: Dims, apart: bool, limit: f32) Way {
+    if (experts.pastPlan(d.r, d.experts)) return .sorted;
+    const most: c_int = if (apart) experts.vector_requests else experts.vector_rows;
+    const whole = limit >= 1 and limit == @floor(limit);
+    return if (d.r <= most and whole and fewGrid(d.k, d.n, d.r * topk) != null and fewGrid(d.n, d.k, d.r * topk) != null) .few else .plan;
+}
+
+/// Why a call is left to `experts.unpacked`, in `experts.refusal`'s words. `x` BF16 `[R, k]` latent rows, `ids` U32 and `weights` F32 `[R, 16]`.
+pub fn refusal(s: kit.mlx_ops.Stream, b: *const Banks, x: Array, ids: Array, weights: Array) ?experts.Refusal {
+    const d = dims(b, x) orelse return .formats;
+    if (d.r < 1 or d.r > experts.max_rows) return .rows;
+    const fits = d.experts > topk and d.experts <= experts.max_experts and l.is(x, .bfloat16, &.{ d.r, d.k }) and l.is(ids, .uint32, &.{ d.r, topk }) and
+        l.is(weights, .float32, &.{ d.r, topk }) and holds(&b.gate_up, d.experts * 2 * d.n) and holds(&b.down, d.experts * d.k);
+    if (!fits or !usable) return .formats;
+    if (!experts.pastPlan(d.r, d.experts) and !experts.planFits(d.r, d.experts)) return .formats;
+    return if (l.ready(s)) null else .no_matrix_unit;
+}
+
+/// What `close` multiplies, BF16 `[R, k + n]`, as `experts.joined` gives it for 4 bits: the routed sum of each row's 16 experts over the latent
+/// rows `x`, and the shared expert's inner numbers from its product `beside`. Null where `refusal` names a reason, or the kit's sort declines.
+pub fn joined(g: *Graph, b: *const Banks, x: Array, beside: Array, to: experts.Route, apart: bool, limit: f32) !?Array {
+    if (refusal(g.s, b, x, to.ids, to.weights) != null) return null;
+    const d = dims(b, x).?;
+    const slots = d.r * topk;
+    const way = wayOf(d, apart, limit);
+    // Once for each kind of launch: the log shows which widths ran on the kernels.
+    const first = switch (way) {
+        .few => launched.few,
+        .plan => launched.plan,
+        .sorted => launched.sorted,
+    } == 0;
+    if (first) kit.log.info("hy41_tp: experts at 12 bits: first launch {t}, {d} rows\n", .{ way, d.r });
+    switch (way) {
+        .sorted => {
+            const sort = (try kit.blocks.moe.verify_kernels.moePrefillRoutePack(g.s, try g.reshape(to.ids, &.{slots}), topk, d.experts)) orelse return null;
+            const place = try g.adopt(sort.inverse);
+            const by = try g.adopt(sort.sorted);
+            const row = try g.adopt(sort.lhs);
+            // `prompt`, once this file has one: the stream's frame from 400 rows on, the sorted tiles below it. Same arguments.
+            const take = if (comptime @hasDecl(@This(), "prompt")) @field(@This(), "prompt") else sorted;
+            const act = try take(g, try g.reshape(x, &.{ d.r, 1, d.k }), &b.gate_up, by, row, d.n, limit);
+            const parts = try take(g, act, &b.down, by, null, d.k, limit);
+            launched.sorted += 1;
+            return try experts.sumOf(g, parts, place, to, beside, d.r, d.k, d.n);
+        },
+        .few => {
+            const act = (try fewGateUp(g, x, &b.gate_up, to.ids, d.n, @intFromFloat(limit))).?;
+            const parts = (try fewDown(g, try g.reshape(act, &.{ slots, d.n }), &b.down, try g.reshape(to.ids, &.{slots}), d.k)).?;
+            launched.few += 1;
+            return try experts.sumOf(g, parts, null, to, beside, d.r, d.k, d.n);
+        },
+        .plan => {
+            const parts = try passes(g, x, &b.gate_up, &b.down, to.ids, try experts.plan(g, to.ids, d.r, d.experts), d.n, limit);
+            launched.plan += 1;
+            return try experts.sumOf(g, parts, null, to, beside, d.r, d.k, d.n);
+        },
+    }
+}
+
+/// The forms of banks whose texts the load has made: a text holds a bank's widths and its `base` as constants.
+pub const Forms = struct {
+    seen: [16][4]c_int = undefined,
+    n: usize = 0,
+
+    fn isNew(f: *Forms, form: [4]c_int) bool {
+        for (f.seen[0..f.n]) |s| if (std.mem.eql(c_int, &s, &form)) return false;
+        if (f.n < f.seen.len) {
+            f.seen[f.n] = form;
+            f.n += 1;
+        }
+        return true;
+    }
 };
+
+/// Has Metal compile the three launches of `b`'s form, each with one row of zeros, so that no reply waits for it. How many texts it made.
+pub fn make(g: *Graph, b: *const Banks, limit: f32, forms: *Forms) !usize {
+    const d = dims(b, try g.zeros(&.{ 1, shape(b.gate_up.sign_mant)[2] * 64 }, .bfloat16)) orelse return 0;
+    if (!forms.isNew(.{ d.k, d.n, b.gate_up.base, b.down.base })) return 0;
+    var tmp = g.scope();
+    defer tmp.deinit();
+    const x = try tmp.zeros(&.{ 1, d.k }, .bfloat16);
+    const each = try tmp.arange(0, @floatFromInt(topk), 1, .uint32);
+    const ids = try tmp.reshape(each, &.{ 1, topk });
+    var made: usize = 0;
+    if (wayOf(d, false, limit) == .few) {
+        const act = (try fewGateUp(&tmp, x, &b.gate_up, ids, d.n, @intFromFloat(limit))).?;
+        try kit.mlx_ops.eval((try fewDown(&tmp, try tmp.reshape(act, &.{ topk, d.n }), &b.down, each, d.k)).?);
+        made += 2;
+    }
+    if (experts.planFits(1, d.experts)) {
+        try kit.mlx_ops.eval(try passes(&tmp, x, &b.gate_up, &b.down, ids, try experts.plan(&tmp, ids, 1, d.experts), d.n, limit));
+        made += 2;
+    }
+    const act = try sorted(&tmp, try tmp.reshape(x, &.{ 1, 1, d.k }), &b.gate_up, each, try tmp.zeros(&.{topk}, .uint32), d.n, limit);
+    try kit.mlx_ops.eval(try sorted(&tmp, act, &b.down, each, null, d.k, limit));
+    return made + 2;
+}
 
 var few_kernel: l.Kernel = .{
     .name = "hy41tp_expert12_few",
@@ -285,6 +398,62 @@ fn picks(host: *tk.Host, rows: usize) ![]u32 {
         @memcpy(ids[r * topk ..][0..topk], order[0..topk]);
     }
     return ids;
+}
+
+fn blank(g: *Graph, count: c_int, rows: c_int, inputs: c_int) !Bank {
+    const blocks = [_]c_int{ count, @divExact(rows, 32), @divExact(inputs, 64) };
+    return .{
+        .sign_mant = try g.zeros(&(blocks ++ [_]c_int{2048}), .uint8),
+        .exps = try g.zeros(&(blocks ++ [_]c_int{1024}), .uint8),
+        .offsets = try g.zeros(&.{count * rows + 1}, .uint32),
+        .cols = try g.zeros(&.{1}, .uint32),
+        .escapes = try g.zeros(&.{1}, .bfloat16),
+        .base = Made.base,
+    };
+}
+
+test "hy41_tp lossless: every width has a launch of its own, and where there is no GPU that alone is missing" {
+    var g = Graph.init(t.allocator, tk.stream());
+    defer g.deinit();
+    defer usable = true;
+    // The release on a pair and on one machine, and 512 narrow experts whose inputs are no whole wave of 256. Nothing is computed.
+    for ([_][3]c_int{ .{ 512, 1536, 768 }, .{ 17, 1536, 1536 }, .{ 512, 128, 128 } }) |size| {
+        const count, const wide, const inner_n = size;
+        const b: Banks = .{ .gate_up = try blank(&g, count, 2 * inner_n, wide), .down = try blank(&g, count, wide, inner_n) };
+        const vectors = @rem(wide, 256) == 0 and @rem(inner_n, 256) == 0;
+        const missing: ?experts.Refusal = if (l.ready(g.s)) null else .no_matrix_unit;
+        for ([_]struct { c_int, bool, Way }{
+            .{ 1, true, .few },     .{ 4, false, .few },    .{ 5, false, .plan },     .{ 8, true, .few },       .{ 8, false, .plan },      .{ 9, true, .plan },
+            .{ 192, false, .plan }, .{ 384, false, .plan }, .{ 385, false, .sorted }, .{ 900, false, .sorted }, .{ 2048, false, .sorted }, .{ 4096, false, .sorted },
+        }) |call| {
+            const r, const apart, const way = call;
+            const x = try g.zeros(&.{ r, wide }, .bfloat16);
+            const ids = try g.zeros(&.{ r, topk }, .uint32);
+            const by = try g.zeros(&.{ r, topk }, .float32);
+            errdefer std.debug.print("{d} experts of {d} by {d}, {d} rows\n", .{ count, wide, inner_n, r });
+            try t.expectEqual(missing, refusal(g.s, &b, x, ids, by));
+            try t.expectEqual(if (way == .few and !vectors) Way.plan else way, wayOf(dims(&b, x).?, apart, 10));
+            // A limit that is no whole number leaves the vectors out.
+            if (way == .few) try t.expectEqual(Way.plan, wayOf(dims(&b, x).?, apart, 9.5));
+            // Rows of another width, floats, picks of another type: not ours.
+            try t.expectEqual(experts.Refusal.formats, refusal(g.s, &b, try g.zeros(&.{ r, wide + 64 }, .bfloat16), ids, by).?);
+            try t.expectEqual(experts.Refusal.formats, refusal(g.s, &b, try g.zeros(&.{ r, wide }, .float32), ids, by).?);
+            try t.expectEqual(experts.Refusal.formats, refusal(g.s, &b, x, try g.zeros(&.{ r, topk }, .int32), by).?);
+        }
+        const most = experts.max_rows + 1;
+        try t.expectEqual(experts.Refusal.rows, refusal(g.s, &b, try g.zeros(&.{ most, wide }, .bfloat16), try g.zeros(&.{ most, topk }, .uint32), try g.zeros(&.{ most, topk }, .float32)).?);
+        // A load whose texts Metal refused leaves every call to MLX.
+        usable = false;
+        try t.expectEqual(experts.Refusal.formats, refusal(g.s, &b, try g.zeros(&.{ 1, wide }, .bfloat16), try g.zeros(&.{ 1, topk }, .uint32), try g.zeros(&.{ 1, topk }, .float32)).?);
+        usable = true;
+        // Banks that do not belong together, and a base whose code 15 would be no finite exponent.
+        var other = b;
+        other.down = try blank(&g, count, wide, inner_n + 64);
+        try t.expect(dims(&other, try g.zeros(&.{ 1, wide }, .bfloat16)) == null);
+        other = b;
+        other.gate_up.base = 240;
+        try t.expectEqual(experts.Refusal.formats, refusal(g.s, &other, try g.zeros(&.{ 1, wide }, .bfloat16), try g.zeros(&.{ 1, topk }, .uint32), try g.zeros(&.{ 1, topk }, .float32)).?);
+    }
 }
 
 test "hy41_tp lossless: a made-up bank lists every number that has no code, row by row" {
