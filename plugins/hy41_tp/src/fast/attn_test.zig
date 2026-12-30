@@ -924,3 +924,31 @@ test "hy41_tp gpu attention: a cache row alone, by 256 threads, has the words of
         }
     }
 }
+
+test "hy41_tp gpu attention: absorb in fours keeps the exact query and rotary words on full and partial tiles" {
+    try tk.needNax();
+    const previous = attn.absorb_four;
+    defer attn.absorb_four = previous;
+    for ([_][2]c_int{ .{ 1, 16 }, .{ 3, 32 }, .{ 16, 16 }, .{ 17, 32 }, .{ 56, 32 }, .{ 905, 16 }, .{ 905, 32 } }) |shape| {
+        const r, const h = shape;
+        var x = try Inputs.window(@intCast(h), 1, @intCast(r), 512);
+        defer x.deinit();
+        var g = l.Graph.init(t.allocator, tk.stream());
+        defer g.deinit();
+        var kv: [1]l.Array = undefined;
+        const c = try x.call(&g, &kv);
+        attn.absorb_four = false;
+        const want = try tk.words(&g, try attn.absorb(&g, &c, r, h));
+        attn.absorb_four = true;
+        try t.expectEqualSlices(u16, want, try tk.words(&g, try attn.absorb(&g, &c, r, h)));
+
+        // A wrong shift distinguishes a live trial from a comparison of the baseline with itself.
+        if (r <= 3) {
+            const saved = attn.absorb_four_kernel;
+            defer attn.absorb_four_kernel = saved;
+            attn.absorb_four_kernel = try x.host.faulty(&saved, "shift[row] = acc;", "shift[row] = acc + 2.0f;");
+            const other = try tk.words(&g, try attn.absorb(&g, &c, r, h));
+            try t.expectEqual(r == 1, std.mem.eql(u16, want, other));
+        }
+    }
+}

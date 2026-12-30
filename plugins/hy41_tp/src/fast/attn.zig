@@ -126,6 +126,23 @@ var absorb_kernel: l.Kernel = .{
     .header = nax_header,
 };
 
+/// Trial bit 9 changes only the staging of a multi-row query.
+pub var absorb_four = false;
+
+pub var absorb_four_kernel: l.Kernel = .{
+    .name = "hy41tp_absorb_four",
+    .inputs = &.{ "q", "w", "s", "b", "rot" },
+    .outputs = &.{"out"},
+    .body = blk: {
+        @setEvalBranchQuota(200_000);
+        const base = @embedFile("kernels/absorb.metal");
+        const start = std.mem.indexOf(u8, base, "threadgroup bfloat piece").?;
+        const end = std.mem.indexOf(u8, base, "constexpr auto desc").?;
+        break :blk base[0..start] ++ @embedFile("kernels/absorb_four.metal") ++ "\n" ++ base[end..];
+    },
+    .header = nax_header,
+};
+
 pub var absorb_vec_kernel: l.Kernel = .{
     .name = "hy41tp_absorb_vec",
     .inputs = &.{ "q", "w", "s", "b", "rot" },
@@ -181,7 +198,7 @@ pub fn absorbed(g: *Graph, q: Array, angles: Array, kv_b: l.Packed, sinks: Array
 }
 
 /// The queries in the KV rows' space, BF16 `[R, H, 576]`.
-fn absorb(g: *Graph, c: *const Call, r: c_int, h: c_int) !Array {
+pub fn absorb(g: *Graph, c: *const Call, r: c_int, h: c_int) !Array {
     const args = [_]Array{ c.q, c.kv_b.w, c.kv_b.scales, c.kv_b.biases, c.angles };
     const shape = [_]c_int{ r, h, row_width };
     if (vectorParts(c, r, h)) |parts| {
@@ -189,7 +206,8 @@ fn absorb(g: *Graph, c: *const Call, r: c_int, h: c_int) !Array {
         return y[0];
     }
     const at: l.Grid = .{ .grid = .{ latent / 64 * 64, h, @divTrunc(r + 15, 16) }, .group = 64 };
-    const out = try l.launch(g, &absorb_kernel, &args, at, &.{}, 1, .{.{ &shape, .bfloat16 }});
+    const kernel = if (absorb_four and r > 1) &absorb_four_kernel else &absorb_kernel;
+    const out = try l.launch(g, kernel, &args, at, &.{}, 1, .{.{ &shape, .bfloat16 }});
     return out[0];
 }
 
