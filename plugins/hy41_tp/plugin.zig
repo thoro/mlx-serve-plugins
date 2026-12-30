@@ -15,7 +15,6 @@ const start = @import("src/start.zig");
 const forms = @import("src/forms.zig");
 const read_once = @import("src/read_once.zig");
 const trial = @import("src/trial.zig");
-const ride = @import("src/ride.zig");
 const waits = @import("src/fast/waits.zig");
 const fast = @import("src/fast/fast.zig");
 const decode_rows = fast.experts.decode_rows;
@@ -30,7 +29,7 @@ pub const plugin = kit.sdk.Plugin{
     .claims = &config.model_types,
 };
 
-pub const table = hosting(.{
+pub const table: abi.ModelTable = .{
     .name = .of(plugin.name),
     .claims = &config.claims,
     .parse = &config.parse,
@@ -45,15 +44,7 @@ pub const table = hosting(.{
     .cache = &.{ .layout = &config.layout },
     .weights = &.{ .keep_key = &keepNone },
     .dist = &.{ .plan = &noPlan, .serve = &noStage, .supports_tensor = &supportsTensor, .supports_pipeline = &noPipeline, .rank_bytes = rank_hook },
-});
-
-/// With the hook for a round of the writers inside a prompt's pass, where the kit has one.
-fn hosting(base: abi.ModelTable) abi.ModelTable {
-    if (comptime !ride.available) return base;
-    var t = base;
-    t.forward_company = &forwardCompany;
-    return t;
-}
+};
 
 const passes: abi.PassHooks = blk: {
     var h: abi.PassHooks = .{ .widest = &bill.widestPass, .chunk = &bill.passRows };
@@ -315,22 +306,22 @@ pub fn loadWord(one: bool) i32 {
 fn agree(m: *Model) !void {
     m.asked = true;
     errdefer m.asked = false;
-    ride.agreed = trial.wanted();
+    var both = trial.wanted();
     // With what the ranks agreed on by then.
-    defer trial.load(ride.agreed);
+    defer trial.load(both);
     if (!m.base.tp.active()) return;
     var g: kit.mlx_ops.Graph = .init(gpa, m.base.s);
     defer g.deinit();
     const ready = 1;
     const listens = 2;
-    const local: i32 = (if (m.draw_ready) @as(i32, ready) else 0) | (if (ride.agreed) @as(i32, listens) else 0);
+    const local: i32 = (if (m.draw_ready) @as(i32, ready) else 0) | (if (both) @as(i32, listens) else 0);
     const all = try weights.exchanged(&g, m.base.tp, try g.fromSlice(i32, &.{local}, &.{1}));
     try kit.mlx_ops.eval(all);
     var common = local;
     for ((mlx.mlx_array_data_int32(all) orelse return error.NoData)[0..mlx.mlx_array_size(all)]) |w| common &= w;
     forms.agreed = true;
     forms.draw_ready = common & ready != 0;
-    ride.agreed = common & listens != 0;
+    both = common & listens != 0;
 }
 
 fn unload(mp: *anyopaque) callconv(.c) void {
@@ -357,29 +348,12 @@ fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv
     var rows: usize = if (counts.len > 0) 0 else f.rows * @max(f.slots.len, 1);
     for (counts) |n| rows += n;
     if (counts.len == 0) _ = trial.pass(if (f.mode != .batched_rows) f.tokens.slice() else &.{}, if (f.positions.len > 0) f.positions.slice()[0] else 1, rows);
-    // Not for a prompt: a command buffer keeps the memory of all its launches until it is over. A round inside a pass shares its launches.
-    const inside = if (m.base.weights.riding) |state| state.hosting != null else false;
-    if (!inside) m.split.follow(counts.len > 0 or rows <= decode_rows);
+    // Not for a prompt: a command buffer keeps the memory of all its launches until it is over.
+    m.split.follow(counts.len > 0 or rows <= decode_rows);
     const v = run.tableForward(trunk.Trunk, &m.base, f, out);
     // What only begins a step leaves nothing to draft from.
     if (m.rounds) |*r| if (r.side.make == null) r.remember(f, v.isOk()) catch |e| return .named(.failed, @errorName(e));
     return v;
-}
-
-/// A prompt's forward beside `company.decoding` writers, whose next round may run inside it (`src/ride.zig`).
-fn forwardCompany(mp: *anyopaque, f: *const abi.Forward, company: *const ride.Company, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
-    const m: *Model = @ptrCast(@alignCast(mp));
-    if (m.base.weights.riding != null or f.mode != .prefill or f.media.ctx != null) return forward(mp, f, out);
-    var state: ride.State = .{ .offered = company };
-    m.base.weights.riding = &state;
-    defer {
-        m.base.weights.riding = null;
-        if (state.took) {
-            ride.holding -= 1;
-            if (ride.holding == 0) trial.passOver();
-        }
-    }
-    return forward(mp, f, out);
 }
 
 pub fn conformanceFixture(a: std.mem.Allocator) !kit.sdk.fixture.Fixture {
@@ -406,7 +380,6 @@ test {
     _ = config;
     _ = trunk;
     _ = read_once;
-    _ = ride;
     _ = trial;
     _ = bill;
     _ = rounds;

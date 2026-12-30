@@ -24,7 +24,6 @@ test {
     _ = engram;
     _ = @import("engram_test.zig");
     _ = experts;
-    _ = @import("expert_words.zig");
     _ = @import("experts_test.zig");
     _ = five;
     _ = @import("five_test.zig");

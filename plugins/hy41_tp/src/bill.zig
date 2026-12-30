@@ -186,6 +186,8 @@ const Tensor = struct { dtype: []const u8, shape: []const u64, data_offsets: [2]
 fn headerBytes(a: std.mem.Allocator, json: []const u8, p: *const abi.Parsed, rank: ?u32, sum: *Held) !void {
     const doc = try std.json.parseFromSliceLeaky(std.json.ArrayHashMap(std.json.Value), a, json, .{});
     const meta = doc.map.get("__metadata__") orelse std.json.Value{ .object = .empty };
+    const unit = matrix_unit orelse kit.mlx_device.naxAvailable();
+    const hidden = config.of(p).hidden_size;
     const cut: TensorCut = try .parse(a, text(meta, TensorCut.part_key), text(meta, TensorCut.cut_key));
     var it = doc.map.iterator();
     while (it.next()) |kv| {
@@ -198,7 +200,8 @@ fn headerBytes(a: std.mem.Allocator, json: []const u8, p: *const abi.Parsed, ran
         // BF16 in the pack, F32 in the forward; the router in both (`experts.Experts.narrow`).
         const router = std.mem.endsWith(u8, name, ".mlp.gate.weight");
         sum.all += if (config.wide(name) and std.mem.eql(u8, t.dtype, "BF16")) @as(u64, if (router) 3 else 2) * part else part;
-        if (std.mem.eql(u8, t.dtype, "U32")) sum.all += small_wide.billed(name, part);
+        if (unit and t.shape.len == 2 and t.shape[1] * 4 == hidden and std.mem.eql(u8, t.dtype, "U32"))
+            sum.all += small_wide.billed(name, part, hidden);
         // A lone row of a pair's rounds reads the copy (`rounds.Rounds.picked`).
         if (rank != null and std.mem.eql(u8, name, "lm_head.weight") and config.drafter(p) != null) {
             const k = config.of(p).hidden_size;
@@ -325,26 +328,32 @@ test "hy41_tp: the bill counts a router in F32 and in BF16, another tensor that 
     }
 }
 
-test "hy41_tp small_wide: the bill counts the BF16 numbers of the target's small matrices where a trial's load keeps them" {
+test "hy41_tp small_wide: the bill counts the BF16 numbers of the target's small matrices including the shared gate and up" {
     const mem: kit.sdk.fixture.MemDir = .{ .files = &.{} };
     var p: abi.Parsed = .{};
     try testing.expect(config.parse(&mem.packDir(), .of(fixture.wide_json), .{}, null, true, &p).isOk());
     defer config.freeParsed(&p);
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    small_wide.asked = true;
-    defer small_wide.asked = false;
-    // The tensor, and its bytes in the bill for each byte of codes that the rank holds.
-    for ([_]struct { []const u8, u64 }{ .{ "model.layers.1.self_attn.q_a_proj.weight", 3 }, .{ "model.layers.1.self_attn.kv_a_proj_with_mqa.weight", 3 }, .{ "model.layers.1.mlp.routed_expert_down_proj.weight", 3 }, .{ "model.layers.1.self_attn.q_b_proj.weight", 1 }, .{ "model.dfly_layers.0.self_attn.q_a_proj.weight", 1 } }) |x| {
+    const was = matrix_unit;
+    defer matrix_unit = was;
+    // The rank's share of the 393216 codes, and whether it also holds their BF16 values.
+    for ([_]struct { []const u8, u64, bool }{
+        .{ "model.layers.1.self_attn.q_a_proj.weight", 393216, true },
+        .{ "model.layers.1.self_attn.kv_a_proj_with_mqa.weight", 393216, true },
+        .{ "model.layers.1.mlp.routed_expert_down_proj.weight", 393216, true },
+        .{ "model.layers.1.mlp.shared_experts.gate_proj.weight", 196608, true },
+        .{ "model.layers.1.mlp.shared_experts.up_proj.weight", 196608, true },
+        .{ "model.layers.1.self_attn.q_b_proj.weight", 196608, false },
+        .{ "model.dfly_layers.0.self_attn.q_a_proj.weight", 393216, false },
+    }) |x| {
         const json = try std.fmt.allocPrint(arena.allocator(), "{{\"{s}\":{{\"dtype\":\"U32\",\"shape\":[128,768],\"data_offsets\":[0,393216]}}}}", .{x[0]});
-        var h: Held = .{};
-        try headerBytes(arena.allocator(), json, &p, 1, &h);
-        small_wide.asked = false;
-        var was: Held = .{};
-        try headerBytes(arena.allocator(), json, &p, 1, &was);
-        small_wide.asked = true;
-        try testing.expect(was.all > 0);
-        try testing.expectEqual(x[1] * was.all, h.all);
+        for ([_]bool{ false, true }) |unit| {
+            matrix_unit = unit;
+            var h: Held = .{};
+            try headerBytes(arena.allocator(), json, &p, 1, &h);
+            try testing.expectEqual(if (unit and x[2]) 3 * x[1] else x[1], h.all);
+        }
     }
 }
 

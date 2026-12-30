@@ -102,9 +102,16 @@ test "hy41_tp gpu products: a few rows are as near to the true ones as by the ki
     try t.expect(others * 500 < all);
 }
 
-test "hy41_tp gpu products: from 28 rows on those of 3,072 outputs and more are MLX's where a trial asks for it, as near to the true ones as the kit's" {
+test "hy41_tp products: MLX takes wide outputs from 28 rows and all products beyond the lane limit" {
+    for ([_]usize{ 576, 1024, 1536, 3071, 3072, 4096, 18432 }) |outputs| {
+        for ([_]usize{ 5, 129, 192 }) |rows| try t.expect(!l.Packed.inLanes(rows, outputs));
+        for ([_]usize{ 6, 27 }) |rows| try t.expect(l.Packed.inLanes(rows, outputs));
+        for ([_]usize{ 28, 64, 128 }) |rows| try t.expectEqual(outputs < 3072, l.Packed.inLanes(rows, outputs));
+    }
+}
+
+test "hy41_tp gpu products: from 28 rows on those of 3,072 outputs and more are MLX's, as near to the true ones as the kit's" {
     try tk.needNax();
-    defer l.mlx_from = l.lane_rows + 1;
     var h = tk.Host.init(13);
     defer h.deinit();
     const most = 128;
@@ -128,10 +135,7 @@ test "hy41_tp gpu products: from 28 rows on those of 3,072 outputs and more are 
             var differ: usize = 0;
             for (kits, plain) |a, b| differ += @intFromBool(a != b);
             try t.expect(differ > 0);
-            for ([_]bool{ false, true }) |on| {
-                l.mlx_from = if (on) l.mlx_wide else l.lane_rows + 1;
-                try t.expectEqualSlices(u16, if (on and rows >= l.mlx_wide and n >= l.mlx_outputs) plain else kits, try tk.words(&g, try p.times(&g, in, 8)));
-            }
+            try t.expectEqualSlices(u16, if (rows >= l.mlx_wide and n >= l.mlx_outputs) plain else kits, try tk.words(&g, try p.times(&g, in, 8)));
             const far = [_]f64{ tk.distance(plain, want[0 .. rows * n]), tk.distance(kits, want[0 .. rows * n]) };
             errdefer std.debug.print("{d} x {d}, {d} rows: MLX's {e}, the kit's {e} from the true ones\n", .{ n, k, rows, far[0], far[1] });
             try t.expect(far[0] < 3 * far[1]);

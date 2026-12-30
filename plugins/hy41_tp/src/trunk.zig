@@ -13,7 +13,6 @@ const attn = @import("attention.zig");
 const indexer = @import("indexer.zig");
 const ff = @import("experts.zig");
 const read_trial = @import("read_once.zig");
-const ride = @import("ride.zig");
 const engram = @import("engram.zig");
 const drafter = @import("drafter.zig");
 const config = @import("../config.zig");
@@ -61,8 +60,6 @@ pub const Trunk = struct {
         head: weights.Matrix,
         /// What a forward and the drafter tell each other, if there is one.
         side: ?*drafter.Side = null,
-        /// Where the host offered this forward a round of the writers, and for the forwards inside it (`ride.zig`).
-        riding: ?*ride.State = null,
     };
 
     pub fn forward(w: *const Weights, shared: *const block.Shared, g: *Graph, ids: A, r: run.Run) !run.Out {
@@ -100,10 +97,8 @@ pub const Trunk = struct {
         const all: Input = .{ .flat = flat, .row = row, .found = found, .dt = dt };
         const last_row = r.logits == .last_row and !r.want_hidden and r.slots == 1;
         var x: streams.Streams = undefined;
-        const once = read_trial.takes(n, ride.agreed) and (!@import("builtin").is_test or n <= halves.through);
-        const narrow = n < halves.from;
-        const rides = if (w.riding) |state| narrow and once and state.wants(true) else false;
-        if (cutOf(&r, &c, counts.len > 0, rides)) |cut| {
+        const once = read_trial.takes(n, @import("trial.zig").listening()) and (!@import("builtin").is_test or n <= halves.through);
+        if (cutOf(&r, &c, counts.len > 0)) |cut| {
             const second = [_]u32{c.positions[0] + @as(u32, @intCast(cut))};
             var ctx_a = c;
             var ctx_b = c;
@@ -123,24 +118,19 @@ pub const Trunk = struct {
             var b: Flow = try .init(g, w, &r, &ctx_b, rows_b, none, try all.part(g, cut, n), .hops);
             defer b.deinit();
             var sent: Sent = .{};
-            var both: Halves = .{ .a = &a, .b = &b, .sent = &sent, .last_row = last_row };
-            // The layers a round of the writers takes with it; the rest follow here.
-            if (once) if (w.riding) |state| if (state.take(narrow)) |company| {
-                if (narrow) ride.noteShort(n);
-                // Nothing of this pass is on its way over the link when the host begins the round.
-                for (open) |o| if (o.ctx != null) try kit.mlx_ops.eval(o);
-                if (found.ctx != null) try kit.mlx_ops.eval(found);
-                try both.host(state, company);
-            };
             // One half's sum crosses the link while the GPU has a part of the other half's work.
-            for (both.next..w.layers.len) |i| {
-                if (once) {
-                    try both.layer(i, null);
-                    continue;
-                }
+            for (0..w.layers.len) |i| {
                 const last = i + 1 == w.layers.len;
                 // Of the last layer the second half reads only what the first one caches.
                 if (last) try a.cachesOnly(i) else try a.attention(i, false);
+                if (once) {
+                    try b.attention(i, last and last_row);
+                    if (!last) {
+                        try a.feedTogether(&b, i);
+                        try sent.wait(g, i, b.x.y);
+                    }
+                    continue;
+                }
                 if (i > 0) {
                     try b.feedForward(i - 1);
                     try sent.wait(g, i - 1, b.x.y);
@@ -171,8 +161,7 @@ pub const Trunk = struct {
                     defer lg.deinit();
                     // Nothing after the last caches reads the other rows.
                     try f.attentionIn(&lg, i, i + 1 == w.layers.len and last_row and std.mem.indexOfScalar(u32, r.capture_layers, @intCast(i)) == null);
-                    // A round inside a prompt's pass reads its experts with the pass's halves.
-                    if (!((counts.len > 0 or r.slots > 1) and f.rows.tokens.len > 8 and try Halves.take(&f, &lg, i))) try f.feedForwardIn(&lg, i);
+                    try f.feedForwardIn(&lg, i);
                 }
                 if (i == 0) if (w.side) |side| if (side.choose) |choose| {
                     try f.land();
@@ -242,87 +231,14 @@ test "hy41_tp read once: production cut and shared index threshold" {
 }
 
 /// Where a prompt pass is cut in two, or null: at the end of a token group and of a tile, counted from the group its rows begin in.
-/// `rides`: a round will ride in it, a narrow one too (`ride.short`).
-fn cutOf(r: *const run.Run, c: *const Ctx, uneven: bool, rides: bool) ?c_int {
-    const from = if (rides) @min(ride.short_rows, halves.from) else halves.from;
-    if (!c.tp.active() or r.slots != 1 or uneven or !submits or r.rows < from) return null;
+fn cutOf(r: *const run.Run, c: *const Ctx, uneven: bool) ?c_int {
+    if (!c.tp.active() or r.slots != 1 or uneven or !submits or r.rows < halves.from) return null;
     if (r.logits == .all_rows or r.want_hidden or r.capture_layers.len > 0) return null;
     const tile = halves.tile;
     const before: c_int = @intCast(c.positions[0] % config.pool);
     const cut = @divFloor(@divFloor(r.rows, 2) + tile - 1, tile) * tile - before;
     return if (cut > 0 and cut < r.rows) cut else null;
 }
-
-/// The two halves of a prompt pass that read their experts together, and the round of the writers that may read its own in the same launches.
-const Halves = struct {
-    a: *Flow,
-    b: *Flow,
-    sent: *Sent,
-    last_row: bool,
-    /// The layer both stand before.
-    next: usize = 0,
-    /// The layers a round shared, and its rows.
-    rode: usize = 0,
-    rows: usize = 0,
-
-    /// Layer `i` of both halves; B needs A's cached rows before its attention. `round`: rows behind their own attention of this layer.
-    fn layer(h: *Halves, i: usize, round: ?Rider) !void {
-        const last = i + 1 == h.a.w.layers.len;
-        // Of the last layer the second half reads only what the first one caches.
-        if (last) try h.a.cachesOnly(i) else try h.a.attention(i, false);
-        try h.b.attention(i, last and h.last_row);
-        if (!last) {
-            if (round) |c| try h.a.feedWith(h.b, c.f, c.lg, i) else try h.a.feedTogether(h.b, i);
-            try h.sent.wait(h.a.g, i, h.b.x.y);
-        }
-        h.next = i + 1;
-    }
-
-    /// One round of the writers, in whose forward `take` runs this pass's layers.
-    fn host(h: *Halves, state: *ride.State, company: *const ride.Company) !void {
-        const a = h.a.g.a;
-        // The drafter takes the round's picks behind the round's forward. The pass's come behind them, as behind a pass alone.
-        const own = try a.alloc(?A, if (h.a.w.side) |side| side.picks.len else 0);
-        defer a.free(own);
-        @memset(own, null);
-        errdefer for (own) |p| {
-            if (p) |x| _ = mlx.mlx_array_free(x);
-        };
-        h.a.picks = own;
-        h.b.picks = own;
-        state.hosting = h;
-        const v = company.round(company.ctx);
-        state.hosting = null;
-        h.a.picks = null;
-        h.b.picks = null;
-        if (!v.isOk()) return error.Hy41CompanyLost;
-        if (h.a.w.side) |side| for (side.picks, own) |*to, p| if (p) |x| {
-            if (to.*) |old| _ = mlx.mlx_array_free(old);
-            to.* = x;
-        };
-        ride.note(h.rows, h.rode);
-    }
-
-    /// For a round's rows behind their attention of layer `i`: whether that layer's experts took them, beside a hosting pass's halves.
-    /// Not the last layer, of which the pass reads one row.
-    fn take(f: *Flow, lg: *Graph, i: usize) !bool {
-        const state = f.w.riding orelse return false;
-        const h: *Halves = @ptrCast(@alignCast(state.hosting orelse return false));
-        if (i < h.next or i + 1 >= f.w.layers.len) return false;
-        // The round's sum of this layer's attention goes to the link here on both ranks, whichever of them joins the experts: a joint
-        // launch would pull it in front of the halves' sums, apart launches would leave it behind them.
-        try f.land();
-        if (submits) try kit.mlx_ops.asyncMany(&.{f.x.y});
-        while (h.next < i) try h.layer(h.next, null);
-        try h.layer(i, .{ .f = f, .lg = lg });
-        h.rode += 1;
-        h.rows = f.rows.tokens.len;
-        ride.shared +%= 1;
-        return true;
-    }
-};
-
-const Rider = struct { f: *Flow, lg: *Graph };
 
 /// The rows of a pass before its first layer, `[rows, ..]`, but `found` `[tables, rows, ..]`.
 const Input = struct {
@@ -384,8 +300,6 @@ const Flow = struct {
     made: ?*start.Begun = null,
     /// The next layer hands over what is built once it has the launch that reads the last sum; `late`, whose rows are written then.
     due: ?struct { late: ?*const start.Begun = null } = null,
-    /// Where the picks for the drafter go in place of its side's: a pass that hosts a round keeps its own until the round has left its.
-    picks: ?[]?A = null,
 
     fn init(g: *Graph, w: *const Trunk.Weights, r: *const run.Run, c: *Ctx, rows: facts.Rows, open: []A, in: Input, link: @FieldType(Flow, "link")) !Flow {
         const cfg = w.cfg;
@@ -540,7 +454,7 @@ const Flow = struct {
         var h = f.x;
         for (f.w.tables, 0..) |*t, k| if (t.at == i) {
             const row = try f.tableRow(lg, t, k);
-            h = try streams.settled(lg, try engram.settledWith(lg, t, h, row, &f.made_early, f.silent, eps), f.dt);
+            h = try streams.settled(lg, try engram.settledWith(lg, t, h, row, &f.made_early, f.silent, eps, f.c.mode == .prefill), f.dt);
             for (&f.made_early) |*y| if (y.ctx != null) {
                 products_early += 1;
                 f.g.drop(y.*);
@@ -608,7 +522,7 @@ const Flow = struct {
             .experts => |*e| e.next(lg, a.x, &f.rows),
         });
         if (f.w.side) |side| if (picked) |p| if (std.mem.indexOfScalar(u32, side.layers, f.c.layer)) |k| {
-            const to = f.picks orelse side.picks;
+            const to = side.picks;
             if (to[k]) |old| _ = mlx.mlx_array_free(old);
             to[k] = lg.escape(p);
         };
@@ -626,13 +540,6 @@ const Flow = struct {
             .dense => |*d| try ff.dense(lg, d, m.x),
             .experts => |*e| try ff.experts(lg, cfg, e, m.x, &f.rows),
         };
-        try f.fedBy(lg, i, m, own);
-    }
-
-    /// The feed-forward part's `own` becomes layer `i`'s end.
-    fn fedBy(f: *Flow, lg: *Graph, i: usize, m: fast.hc.Entered, own: A) !void {
-        const cfg = f.w.cfg;
-        const l = &f.w.layers[i];
         const y = try f.sum(lg, own, m.h, if (i + 1 == f.w.layers.len) null else f.w.layers[i + 1].attention.next(f.rows.tokens.len));
         try f.pass(.{ .h = m.h, .gates = m.gates, .y = y, .norm = l.mlp_out, .waits = f.waits() });
         if (std.mem.indexOfScalar(u32, f.r.capture_layers, @intCast(i)) != null) {
@@ -677,45 +584,6 @@ const Flow = struct {
             const y = try flow.sum(&g, part, m.h, null);
             try flow.pass(.{ .h = m.h, .gates = m.gates, .y = y, .norm = layer.mlp_out });
         }
-    }
-
-    /// `feedTogether` with the rows of a round `c`, which stand behind their own attention of layer `i` in `lg`: one expert read for all
-    /// three. The halves' two sums, then the round's, also where a fast path declines.
-    fn feedWith(a: *Flow, b: *Flow, c: *Flow, lg: *Graph, i: usize) !void {
-        const layer = &a.w.layers[i];
-        const experts = switch (layer.mlp) {
-            .dense => {
-                try a.feedForward(i);
-                try b.feedForward(i);
-                return c.feedForwardIn(lg, i);
-            },
-            .experts => |*e| e,
-        };
-        var g = a.g.scope();
-        defer g.deinit();
-        const cfg = a.w.cfg;
-        const eps = streams.epsOf(cfg);
-        const first = try streams.enter(&g, a.x, &layer.mlp_site, eps);
-        const second = try streams.enter(&g, b.x, &layer.mlp_site, eps);
-        c.x.large = c.rows.large;
-        const third = try streams.enter(lg, c.x, &layer.mlp_site, eps);
-        const own: [3]A = if (try read_trial.productsWith(&g, cfg, experts, first.x, second.x, third.x, c.rows.large)) |all| .{
-            all.a,
-            all.b,
-            if (all.c) |part| joined: {
-                ride.joined +%= 1;
-                break :joined part;
-            } else try ff.experts(lg, cfg, experts, third.x, &c.rows),
-        } else .{
-            try ff.experts(&g, cfg, experts, first.x, &a.rows),
-            try ff.experts(&g, cfg, experts, second.x, &b.rows),
-            try ff.experts(lg, cfg, experts, third.x, &c.rows),
-        };
-        for ([_]*Flow{ a, b }, [_]fast.hc.Entered{ first, second }, own[0..2]) |flow, m, part| {
-            const y = try flow.sum(&g, part, m.h, null);
-            try flow.pass(.{ .h = m.h, .gates = m.gates, .y = y, .norm = layer.mlp_out });
-        }
-        try c.fedBy(lg, i, third, own[2]);
     }
 
     /// Layer `i` as far as its caches. The rows go no further.

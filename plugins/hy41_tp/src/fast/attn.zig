@@ -117,16 +117,13 @@ pub fn userEnd(rows: []const Row, at: usize) usize {
     return end;
 }
 
-var absorb_kernel: l.Kernel = .{
+pub var absorb_kernel: l.Kernel = .{
     .name = "hy41tp_absorb",
     .inputs = &.{ "q", "w", "s", "b", "rot" },
     .outputs = &.{"out"},
     .body = @embedFile("kernels/absorb.metal"),
     .header = nax_header,
 };
-
-/// Trial bit 9 changes only the staging of a multi-row query.
-pub var absorb_four = false;
 
 pub var absorb_four_kernel: l.Kernel = .{
     .name = "hy41tp_absorb_four",
@@ -205,7 +202,7 @@ pub fn absorb(g: *Graph, c: *const Call, r: c_int, h: c_int) !Array {
         return y[0];
     }
     const at: l.Grid = .{ .grid = .{ latent / 64 * 64, h, @divTrunc(r + 15, 16) }, .group = 64 };
-    const kernel = if (absorb_four and r > 1) &absorb_four_kernel else &absorb_kernel;
+    const kernel = if (r > 1) &absorb_four_kernel else &absorb_kernel;
     const out = try l.launch(g, kernel, &args, at, &.{}, 1, .{.{ &shape, .bfloat16 }});
     return out[0];
 }

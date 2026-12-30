@@ -193,30 +193,27 @@ comptime {
     std.debug.assert(tile_inputs == 64); // one group a row of a block: HY_TB is 1
 }
 
-fn Readers(comptime halves: bool) type {
-    return struct {
-        const prefix = "#define HY_TB 1\n" ++ if (halves) halves_header else header;
-        const suffix = if (halves) "_halves" else "";
-        var pair_kernel: l.Kernel = .{
-            .name = "hy41tp_blocks_sorted_pair" ++ suffix,
-            .inputs = &.{ "x", "w", "scales", "biases", "up_w", "up_scales", "up_biases", "tiles", "tile_count", "params", "sigtab", "rmap", "gsc", "usc", "row_wt" },
-            .outputs = &.{"y"},
-            .header = prefix ++ source("kernels/moe/gather_qmm_nax_mapped_header.metal"),
-            .body = "typedef bfloat T;\n" ++ source("kernels/moe/gather_qmm_nax_mapped.metal"),
-        };
-        var sorted_kernel: l.Kernel = .{
-            .name = "hy41tp_blocks_sorted_down" ++ suffix,
-            .inputs = &.{ "x", "w", "scales", "biases", "tiles", "tile_count", "params" },
-            .outputs = &.{"y"},
-            .header = prefix,
-            .body = "typedef bfloat T;\n" ++ source("kernels/moe/gather_qmm_nax.metal"),
-        };
+const Readers = struct {
+    const prefix = "#define HY_TB 1\n" ++ halves_header;
+    var pair_kernel: l.Kernel = .{
+        .name = "hy41tp_blocks_sorted_pair_halves",
+        .inputs = &.{ "x", "w", "scales", "biases", "up_w", "up_scales", "up_biases", "tiles", "tile_count", "params", "sigtab", "rmap", "gsc", "usc", "row_wt" },
+        .outputs = &.{"y"},
+        .header = prefix ++ source("kernels/moe/gather_qmm_nax_mapped_header.metal"),
+        .body = "typedef bfloat T;\n" ++ source("kernels/moe/gather_qmm_nax_mapped.metal"),
     };
-}
+    var sorted_kernel: l.Kernel = .{
+        .name = "hy41tp_blocks_sorted_down_halves",
+        .inputs = &.{ "x", "w", "scales", "biases", "tiles", "tile_count", "params" },
+        .outputs = &.{"y"},
+        .header = prefix,
+        .body = "typedef bfloat T;\n" ++ source("kernels/moe/gather_qmm_nax.metal"),
+    };
+};
 
 // The kit's guards are private. Exercise them through its public reader, comparing a small generated
 // bank against the new reader once per specialization. No part of a model or its graph is cached.
-const Check = struct { plan: mm.Plan, paired: bool, halves: bool, tb: c_int, align_k: bool, align_n: bool, limit: c_int };
+const Check = struct { plan: mm.Plan, paired: bool, tb: c_int, align_k: bool, align_n: bool, limit: c_int };
 var checked: std.AutoHashMapUnmanaged(Check, bool) = .empty;
 
 fn canary(parent: *Graph, key: Check, per: c_int, k: c_int, table: Array) !bool {
@@ -264,9 +261,9 @@ pub fn sorted(g: *Graph, only: bool, x: Array, w: l.Packed, ids: Array, row: ?Ar
     const n = if (paired) @divExact(width, 2) else width;
     const k = kit.mlx_ops.shape(x)[2];
     const m = kit.mlx_ops.shape(ids)[0];
-    if (streams and streamsAt(m, e, k, n)) return try streamed(g, x, w, ids, row, table, limit);
+    if (streamsAt(m, e, k, n)) return try streamed(g, x, w, ids, row, table, limit);
     const p = mm.plan(m, e, k, n, paired);
-    const key: Check = .{ .plan = p, .paired = paired, .halves = streams, .tb = if (only) groups(k) else 1, .align_k = @rem(k, p.bk) == 0, .align_n = @rem(n, 64) == 0, .limit = limit };
+    const key: Check = .{ .plan = p, .paired = paired, .tb = if (only) groups(k) else 1, .align_k = @rem(k, p.bk) == 0, .align_n = @rem(n, 64) == 0, .limit = limit };
     const ok = checked.get(key) orelse blk: {
         const pending = mlx.errorPending();
         const pass = canary(g, key, @divTrunc(m, e), k, table) catch fail: {
@@ -274,18 +271,14 @@ pub fn sorted(g: *Graph, only: bool, x: Array, w: l.Packed, ids: Array, row: ?Ar
             break :fail false;
         };
         try checked.put(std.heap.c_allocator, key, pass);
-        if (!pass) kit.log.warn("hy41_tp: sorted blocks declined, paired={} halves={} bm={d} bk={d}\n", .{ paired, streams, p.bm, p.bk });
+        if (!pass) kit.log.warn("hy41_tp: sorted blocks declined, paired={} bm={d} bk={d}\n", .{ paired, p.bm, p.bk });
         break :blk pass;
     };
     if (!ok) return null;
     return try launch(g, x, w, ids, row, table, limit, key);
 }
 
-/// Whether a prompt's sorted experts run with one unpacked weight tile a group, which the matrix unit reads itself while the threads fetch the next
-/// packed one. The kit's plan holds two there and loads both sides of a product as fragments. Where that plan stays, it unpacks two codes at a time,
-/// too. Same words. Set by a trial alone.
-pub var streams = false;
-/// Launches that did.
+/// Launches with one unpacked weight tile a group. Other widths unpack in pairs on the kit's plan.
 pub var streamed_calls: usize = 0;
 
 /// Whether `m` slots over `e` experts run so. With fewer rows an expert the smaller steps of the kit's plan win; wider calls have not been timed.
@@ -358,10 +351,10 @@ fn launch(g: *Graph, x: Array, w: l.Packed, ids: Array, row: ?Array, table: Arra
         const params = try g.fromSlice(i32, &.{ width, k, n }, &.{3});
         const args = [_]Array{ x, w.w, w.scales, w.biases, w.w, w.scales, w.biases, t.tiles, t.count, params, table, map, table, table, mm.wtArg(.{}) };
         const both = ints ++ [_]l.Int{ .{ "EPI", limit + 1 }, .{ "ESC", 0 }, .{ "WEIGHTED", 0 } };
-        return (try l.launch(g, if (key.halves) &Readers(true).pair_kernel else &Readers(false).pair_kernel, &args, at, &both, 1, out))[0];
+        return (try l.launch(g, &Readers.pair_kernel, &args, at, &both, 1, out))[0];
     }
     const params = try g.fromSlice(i32, &.{ width, k }, &.{2});
-    return (try l.launch(g, if (key.halves) &Readers(true).sorted_kernel else &Readers(false).sorted_kernel, &.{ x, w.w, w.scales, w.biases, t.tiles, t.count, params }, at, &ints, 1, out))[0];
+    return (try l.launch(g, &Readers.sorted_kernel, &.{ x, w.w, w.scales, w.biases, t.tiles, t.count, params }, at, &ints, 1, out))[0];
 }
 
 test "hy41_tp few rows: whole rank tiles cover every slot and leave other input strides alone" {

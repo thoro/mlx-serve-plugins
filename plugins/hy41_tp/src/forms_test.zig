@@ -236,13 +236,10 @@ fn apart(g: *ops.Graph, x: A, y: A) !f32 {
     return v;
 }
 
-/// Compare against serial attention or an unchanged round. `beside`: its latent and shared products beside the router, in each layer with experts.
-/// `small`: its small products from the kept blocks, which round otherwise.
-fn expectCrowdWith(b: *Bench, behind: c_int, kind: enum { serial, beside, small }) !void {
-    const lever = fast.experts.beside_router;
+/// Compare against serial attention or the packed products of the same small matrices.
+fn expectCrowdWith(b: *Bench, behind: c_int, kind: enum { serial, small }) !void {
     const kept = fast.small_wide;
-    defer lever.on = false;
-    defer kept.on = false;
+    defer kept.refuse = false;
     const layers = @as(*plugin.Model, @ptrCast(@alignCast(b.t.model))).base.weights.layers.len;
     defer fast.attn.refuse_batch = false;
     var caches: [2][20]driver.Cache = undefined;
@@ -267,14 +264,11 @@ fn expectCrowdWith(b: *Bench, behind: c_int, kind: enum { serial, beside, small 
         var said: [2]A = undefined;
         for (&said, &caches, [_]bool{ false, true }) |*x, *cs, second| {
             fast.attn.refuse_batch = !second and kind == .serial;
-            lever.on = second and kind == .beside;
-            kept.on = second and kind == .small;
-            const was = lever.layers;
+            kept.refuse = !second and kind == .small;
             const made = kept.ran;
             x.* = try b.together(&g, cs, &who, round[0], round[1]);
-            try testing.expectEqual(lever.on, lever.layers > was);
             // The rows are 20, 77 and 100. The first layer is dense: it has q_a and kv_a alone.
-            try testing.expectEqual(if (kept.on and round[0] > 1) 4 * layers - 2 else 0, kept.ran - made);
+            try testing.expectEqual(if (!kept.refuse and kind == .small and round[0] > 1) 4 * layers - 2 else 0, kept.ran - made);
             try ops.eval(x.*);
         }
         if (kind == .small) {
@@ -295,25 +289,8 @@ test "hy41_tp forms: a round of 20 users, whose attention is two calls, has the 
     try expectCrowdWith(&b, 9, .serial);
 }
 
-test "hy41_tp beside: a round of 20 users has the same words with its two small products beside the router" {
-    var b: Bench = undefined;
-    try b.open(.{ .bits = 4, .released = true }, null, null);
-    defer b.close();
-    try expectCrowdWith(&b, 9, .beside);
-}
-
-test "hy41_tp gpu beside: a round of 20 users on the GPU too, with the release's widths and 512 experts" {
-    try @import("fast/testkit.zig").needNax();
-    var b: Bench = undefined;
-    try b.openOn(@import("fast/testkit.zig").stream(), .{ .bits = 4, .released = true, .wide = true, .many = true }, null, null);
-    defer b.close();
-    try expectCrowdWith(&b, 9, .beside);
-}
-
 test "hy41_tp gpu small_wide: rounds of 77 and 100 rows read each layer's own kept blocks, one of 20 rows none, and the logits stay near" {
     try @import("fast/testkit.zig").needNax();
-    fast.small_wide.asked = true;
-    defer fast.small_wide.asked = false;
     var b: Bench = undefined;
     try b.openOn(@import("fast/testkit.zig").stream(), .{ .bits = 4, .released = true, .wide = true, .many = true }, null, null);
     defer b.close();

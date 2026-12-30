@@ -212,7 +212,6 @@ test "hy41_tp gpu streams: the unrolled mix gives the same words" {
 
 test "hy41_tp gpu streams: the unrolled mix gives a prompt the same words" {
     try tk.needNax();
-    defer hc.prompt_pairs = false;
     const most = 905;
     var c = try Case.init(most, 8);
     defer c.host.deinit();
@@ -225,14 +224,19 @@ test "hy41_tp gpu streams: the unrolled mix gives a prompt the same words" {
         var few = g.scope();
         defer few.deinit();
         const rows = try rowsOf(&few, x, most - n, most);
-        hc.prompt_pairs = false;
-        const want = (try hc.enter(&few, rows, &site, eps)) orelse return error.Declined;
-        const words = try tk.words(&few, want.x);
-        const sums = [2][]const f32{ try floats(&few, want.gates), try floats(&few, want.h) };
-        hc.prompt_pairs = true;
         const got = (try hc.enter(&few, rows, &site, eps)) orelse return error.Declined;
-        try t.expectEqualSlices(u16, words, try tk.words(&few, got.x));
-        for (sums, [_]l.Array{ got.gates, got.h }) |a, b| try t.expectEqualSlices(f32, a, try floats(&few, b));
+        const words = try tk.words(&few, got.x);
+        const gates = try floats(&few, got.gates);
+        const state = try floats(&few, got.h);
+        // A shorter call with the prompt's four slices uses the ordinary mix.
+        var at: usize = 0;
+        while (at < n) : (at += 384) {
+            const end = @min(n, at + 384);
+            const want = try hc.enterBy(&few, try rowsOf(&few, rows, at, end), &site, eps, .{ .eight = 4 });
+            try t.expectEqualSlices(u16, try tk.words(&few, want.x), words[at * width .. end * width]);
+            try t.expectEqualSlices(f32, try floats(&few, want.gates), gates[at * 8 .. end * 8]);
+            try t.expectEqualSlices(f32, try floats(&few, want.h), state[at * 4 * width .. end * 4 * width]);
+        }
     }
 }
 

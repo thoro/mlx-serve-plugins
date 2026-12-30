@@ -201,6 +201,7 @@ const Run = struct {
             const x = try own.records.getOrPutValue(own.a, slot, .{});
             x.value_ptr.* = .{ .gain = .{ .read = 4e6, .kept = 3e6, .rounds = 1e6 } };
             x.value_ptr.other.gain = x.value_ptr.gain;
+            x.value_ptr.few.gain = x.value_ptr.gain;
         }
     }
 
@@ -459,8 +460,6 @@ fn crowd(b: *Bench) !void {
     var r: Run = undefined;
     try open(&r, b, everyone.len, 50);
     defer r.end();
-    // Behind `open`: a model's first forward takes back all that a trial has set.
-    beside_router.on = products_beside;
     try r.trust();
     // At 17 requests the last eight guesses alone would open another tile. Even a confidence of one can miss.
     for ([_]usize{ 17, 24, 32 }) |n| {
@@ -1401,22 +1400,6 @@ test "hy41_tp: two ranks run the same draft rounds of 17, 24 and 32 requests tha
     try p.both();
 }
 
-const beside_router = @import("fast/experts.zig").beside_router;
-/// For `crowd` and `Gapped.job`.
-var products_beside = false;
-
-test "hy41_tp beside: so do they with the two small products of each round beside the router" {
-    defer products_beside = false;
-    defer beside_router.on = false;
-    products_beside = true;
-    var p: Pair = .{ .job = &crowd };
-    try p.open(.{ .drafts = true }, null);
-    defer p.close();
-    try p.both();
-    // Eleven rounds of nine rows and more on each rank.
-    try testing.expect(beside_router.layers >= 2 * 11);
-}
-
 /// Rounds of 5, 17 and 32 requests, texts with picks among them. What is begun behind each must be what the drafter guesses for one alone.
 fn placing(b: *Bench) !void {
     var r: Run = undefined;
@@ -1437,22 +1420,18 @@ fn placing(b: *Bench) !void {
     }
 }
 
-/// What a job sets `drafter.halves_from` to behind `open`: at a model's first forward the plugin takes back all that a trial has set.
-var halve_from: ?usize = null;
-
 /// Rounds of few, of many and of an odd number: each request's drafts are those that the drafter makes for it alone.
 fn halving(b: *Bench) !void {
     var r: Run = undefined;
     try open(&r, b, everyone.len, 40);
     defer r.end();
-    drafter.halves_from = halve_from;
     try r.trust();
     for ([_]usize{ 5, 12, 13, 17, 29, 32 }) |n| {
         // The small groups are the last requests, so that no text ends.
         const who = if (n < 17) everyone[everyone.len - n ..] else everyone[0..n];
         const was = forms.count.halved;
         try testing.expect(try r.play(.{ .who = who }));
-        try testing.expectEqual(halve_from != null and n >= drafter.many, forms.count.halved > was);
+        try testing.expectEqual(n >= drafter.many, forms.count.halved > was);
         for (who) |u| {
             const x = r.m.rounds.?.trails.get(r.slots[u]).?.begun.?;
             const each: usize = @intCast(ops.shape(x.made.ids)[1]);
@@ -1468,20 +1447,15 @@ fn halving(b: *Bench) !void {
 }
 
 test "hy41_tp draft halves: from twelve requests on each rank reads half of the blocks, and all drafts are those of a block alone" {
-    defer drafter.halves_from = null;
-    defer halve_from = null;
-    for ([_]bool{ true, false }) |on| {
-        var p: Pair = .{ .job = &halving };
-        try p.open(.{ .drafts = true }, null);
-        defer p.close();
-        halve_from = if (on) drafter.many else null;
-        const was = forms.count.halved;
-        try p.both();
-        const n = forms.count.halved - was;
-        // Five rounds on each rank.
-        try testing.expect(if (on) n >= 10 and n % 2 == 0 else n == 0);
-        try testing.expectEqual(p.ranks[0].seen.final(), p.ranks[1].seen.final());
-    }
+    var p: Pair = .{ .job = &halving };
+    try p.open(.{ .drafts = true }, null);
+    defer p.close();
+    const was = forms.count.halved;
+    try p.both();
+    const n = forms.count.halved - was;
+    // Five rounds on each rank.
+    try testing.expect(n >= 10 and n % 2 == 0);
+    try testing.expectEqual(p.ranks[0].seen.final(), p.ranks[1].seen.final());
 }
 
 test "hy41_tp places: a group using host positions matches the drafter for each request alone" {
@@ -1762,7 +1736,6 @@ const Gapped = struct {
         var r: Run = undefined;
         try open(&r, b, 4, 160);
         defer r.end();
-        beside_router.on = products_beside;
         try r.trust();
         const rank = r.m.base.tp.rank;
         // The drafter's own guesses.
@@ -1893,15 +1866,6 @@ test "hy41_tp gap: one machine says the same, whatever comes between rounds: bot
 
 test "hy41_tp gap: two ranks say the same, whatever comes between rounds: both" {
     try gappedAs(&Gapped.job, true, mixed_both);
-}
-
-test "hy41_tp beside: rounds that go on with 8 rows and fewer behind their first layer say the same on two ranks" {
-    defer products_beside = false;
-    defer beside_router.on = false;
-    products_beside = true;
-    const was = beside_router.layers;
-    try gappedAs(&Gapped.job, true, mixed_both);
-    try testing.expect(beside_router.layers != was);
 }
 
 test "hy41_tp gap: each number of rows and of drafts kept from each place in a token group, two ranks: both" {
@@ -2907,7 +2871,7 @@ test "hy41_tp drawn: replay solo and two to four users on both ranks against ser
 
 /// Whole sampled rounds through `step_group`: each word they commit against what a plain step says behind the same text.
 const StepLaw = struct {
-    const most = 6;
+    const most = 14;
     const classes = 4;
     const Sum = struct { seen: f64 = 0, want: f64 = 0, spread: f64 = 0 };
 
@@ -2918,8 +2882,8 @@ const StepLaw = struct {
     fn begin(r: *Run, u: usize) !void {
         try r.enter(u);
         try r.prompt(u);
-        try r.enter(8 + u);
-        _ = try r.say(8 + u, r.texts[u].ids[0..prompts[u]]);
+        try r.enter(most + u);
+        _ = try r.say(most + u, r.texts[u].ids[0..prompts[u]]);
     }
 
     fn job(b: *Bench) !void {
@@ -2929,6 +2893,10 @@ const StepLaw = struct {
     /// All with a temperature, so that `Rounds.drawAhead` begins their drafts, and at times one of them is not in the round.
     fn ahead(b: *Bench) !void {
         try play(b, &.{ 0.7, 0.12, 0.2, 0.35, 1, 0.5 }, 200);
+    }
+
+    fn halves(b: *Bench) !void {
+        try play(b, &.{ 0.7, 0.12, 0.2, 0.35, 1, 0.5, 0.7, 0.12, 0.2, 0.35, 1, 0.5, 0.7, 0.2 }, 200);
     }
 
     var width: usize = 1;
@@ -2943,12 +2911,11 @@ const StepLaw = struct {
         const early = users <= gap.most_users;
         var r: Run = undefined;
         try open(&r, b, users, 1);
-        drafter.halves_from = halve_from;
         for (0..users) |u| r.leave(u);
         for (0..users) |u| try begin(&r, u);
         defer for (0..users) |u| {
             r.leave(u);
-            r.leave(8 + u);
+            r.leave(most + u);
         };
         r.m.rounds.?.d.sure_bias = try b.g.scalar(50, .float32);
         // By request, by the word's place in its round (first, second, later) and by the class of the word.
@@ -2964,7 +2931,7 @@ const StepLaw = struct {
         for (0..turns) |turn| {
             for (0..users) |u| if (r.at[u] > 170) {
                 r.leave(u);
-                r.leave(8 + u);
+                r.leave(most + u);
                 try begin(&r, u);
             };
             try r.trust();
@@ -3021,11 +2988,11 @@ const StepLaw = struct {
                     const word = if (k + 1 < a.n) a.tokens[k + 1] else a.next_token;
                     var g = b.g.scope();
                     defer g.deinit();
-                    const row = try g.contiguous(try g.astype(try g.reshape(try r.row(&g, 8 + u, a.tokens[k..][0..1]), &.{-1}), .float32));
+                    const row = try g.contiguous(try g.astype(try g.reshape(try r.row(&g, most + u, a.tokens[k..][0..1]), &.{-1}), .float32));
                     if (early) {
                         // The trunk must have read the drawn prefix, even when layer zero started early.
                         const hidden = engine.trails.get(r.slots[u]).?.hidden;
-                        const plain = engine.trails.get(r.slots[8 + u]).?.hidden;
+                        const plain = engine.trails.get(r.slots[most + u]).?.hidden;
                         try reference.expectRow(&g, try g.sliceAxis(hidden, 0, @intCast(k), @intCast(k + 1)), plain, "drawn", u, @intCast(k));
                     }
                     try ops.eval(row);
@@ -3105,28 +3072,23 @@ test "hy41_tp drawn: every word a sampled group commits has the plain step's cha
     try pair.both();
 }
 
-/// With `from` each rank drafts for half of a group of so many and more, else for all.
-fn aheadLaw(from: ?usize) !void {
-    defer drafter.halves_from = null;
-    defer halve_from = null;
-
-    var pair: Pair = .{ .job = &StepLaw.ahead };
+fn aheadLaw(halves: bool) !void {
+    var pair: Pair = .{ .job = if (halves) &StepLaw.halves else &StepLaw.ahead };
     try pair.open(.{ .drafts = true }, null);
     defer pair.close();
     forms.agreed = true;
-    halve_from = from;
     const was = forms.count.halved;
     try pair.both();
-    try testing.expectEqual(from != null, forms.count.halved > was);
+    try testing.expectEqual(halves, forms.count.halved > was);
     try testing.expectEqual(pair.ranks[0].seen.final(), pair.ranks[1].seen.final());
 }
 
 test "hy41_tp drawn: every word of a larger group whose drafts were begun at the end of the round before has the plain step's chances, and the ranks agree" {
-    try aheadLaw(null);
+    try aheadLaw(false);
 }
 
 test "hy41_tp drawn: so has every word where each rank drafts for half of the group" {
-    try aheadLaw(5);
+    try aheadLaw(true);
 }
 
 test "hy41_tp drawn: every word of one, two and four requests through step_group, including begun drafts" {

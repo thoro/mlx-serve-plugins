@@ -207,9 +207,10 @@ pub const Reader = struct {
         return r.matrices(stem, stem ++ ".weight", args);
     }
 
-    /// `m`, and the numbers that wide rounds multiply by in a buffer of their own, where the load is a trial's.
+    /// `m`, and the numbers that wide rounds multiply by in a buffer of their own.
     pub fn numbered(r: *const Reader, m: Matrix) !Matrix {
-        if (m.bits != 8 or !fast.small_wide.wanted() or !fast.ready(r.g.s)) return m;
+        const unit = @import("bill.zig").matrix_unit orelse fast.ready(r.g.s);
+        if (m.bits != 8 or !unit) return m;
         var g = r.g.scope();
         defer g.deinit();
         var out = m;

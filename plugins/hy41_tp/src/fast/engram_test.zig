@@ -102,10 +102,10 @@ pub const Gate = struct {
 
     /// `quiet`: 1 at the rows whose token is silent.
     fn streamsOf(c: *const Gate, g: *l.Graph, one: bool, quiet: []const i32) ![]const u32 {
-        ours.at_once = one;
+        ours.at_once = one or quiet.len > 1;
         defer ours.at_once = true;
         const silent = try g.equal(try g.fromSlice(i32, quiet, &.{@intCast(quiet.len)}), try g.fromSlice(i32, &.{1}, &.{1}));
-        const out = try g.contiguous(try engram.settledWith(g, &c.table, c.x, c.products[0], &c.products, silent, .{ .norm = 1e-5, .hc = 1e-6, .magnitude = 1.7 }));
+        const out = try g.contiguous(try engram.settledWith(g, &c.table, c.x, c.products[0], &c.products, silent, .{ .norm = 1e-5, .hc = 1e-6, .magnitude = 1.7 }, one));
         try kit.mlx_ops.eval(out);
         return @ptrCast((kit.mlx.mlx_array_data_float32(out) orelse return error.NoData)[0 .. quiet.len * hc.mult * width]);
     }
@@ -151,8 +151,6 @@ test "hy41_tp gpu one row: an Engram table's part in the streams by one launch h
 
 test "hy41_tp gpu engram: a table's part in the streams of several rows by one launch has the words of the launches it takes the place of" {
     try tk.needNax();
-    const was = ours.many_rows;
-    defer ours.many_rows = was;
     var h = tk.Host.init(79);
     defer h.deinit();
     // MLX sums up to 31 rows and more of them by two kernels; 905 are half a prompt pass.
@@ -164,11 +162,9 @@ test "hy41_tp gpu engram: a table's part in the streams of several rows by one l
         try c.initRows(&h, &g, count, ([_]f32{ 2, 0.01, 200 })[round % 3], ([_]f32{ 1, 0.05, 0, 10 })[round % 4]);
         const quiet = try h.alloc(i32, count);
         for (quiet, 0..) |*q, i| q.* = @intFromBool(i % 5 == 1);
-        // Off, the one launch says no.
-        ours.many_rows = false;
-        const today = try c.streamsOf(&g, true, quiet);
         ours.gate_kernel.handle = null;
-        ours.many_rows = true;
+        const today = try c.streamsOf(&g, false, quiet);
+        try t.expect(ours.gate_kernel.handle == null);
         try t.expectEqualSlices(u32, today, try c.streamsOf(&g, true, quiet));
         try t.expect(ours.gate_kernel.handle != null);
         // Of two rows the second is silent: its value and key do not show.
@@ -330,10 +326,6 @@ test "hy41_tp one row: calls that an Engram launch does not take are declined by
     x.y = try g.astype(x.y, .float32);
     try t.expectEqual(.streams, ours.gateRefusal(g.s, x, v, &c.products, silent));
     const two: hc.Streams = .{ .h = try g.zeros(&.{ 2, hc.mult, width }, .float32), .gates = try g.zeros(&.{ 2, 2 * hc.mult }, .float32), .y = try g.zeros(&.{ 2, width }, .bfloat16), .norm = c.x.norm };
-    try t.expectEqual(.rows, ours.gateRefusal(g.s, two, v, &c.products, silent));
-    const was = ours.many_rows;
-    defer ours.many_rows = was;
-    ours.many_rows = true;
     var pairs: [engram.most_early]l.Array = undefined;
     for (&pairs) |*p| p.* = try g.zeros(&.{ 2, width }, .bfloat16);
     try t.expectEqual(why, ours.gateRefusal(g.s, two, v, &pairs, try g.zeros(&.{2}, .bool_)));
@@ -342,7 +334,6 @@ test "hy41_tp one row: calls that an Engram launch does not take are declined by
     var late = two;
     late.waits = true;
     try t.expectEqual(.rows, ours.gateRefusal(g.s, late, v, &pairs, try g.zeros(&.{2}, .bool_)));
-    ours.many_rows = was;
     const wide: hc.Streams = .{ .h = try g.zeros(&.{ 1, hc.mult, 6144 }, .float32), .gates = c.x.gates, .y = try g.zeros(&.{ 1, 6144 }, .bfloat16), .norm = try g.zeros(&.{6144}, .float32) };
     try t.expectEqual(.width, ours.gateRefusal(g.s, wide, v, &c.products, silent));
     // As a pack holds the scales whose every vector is F32.

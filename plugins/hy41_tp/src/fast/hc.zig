@@ -137,8 +137,6 @@ var mix_kernel: l.Kernel = .{ .name = "hy41tp_hc_mix", .inputs = &(inputs ++ .{"
 /// The same words in less time: the squares' loop, one float a turn, is unrolled, and a slice, which lies within one stream, takes its gate once
 /// and its columns two at a time. 20 us less a launch in 16 slices, 28 to 31 in 4.
 var mix_pairs_kernel = [2]l.Kernel{ mixPairs("hy41tp_hc_mix_pairs16", "unroll(full)"), mixPairs("hy41tp_hc_mix_pairs4", "unroll_count(4)") };
-/// Whether calls of more rows than a round has, a prompt's, take them too.
-pub var prompt_pairs = false;
 const round_most = 384;
 /// From how many rows on a prompt's call has the close in the mix's launch (`kernels/hc_once.metal`), above a round's most. Same words. Null: never.
 pub var once_from: ?c_int = null;
@@ -215,7 +213,7 @@ pub fn enterBy(g: *Graph, x: Streams, site: *const Site, eps: Eps, by: Form) !En
                 return .{ .x = out[0], .gates = out[1], .h = out[2] };
             };
             // Measured with Hy4.1's streams, in 16 slices and in 4.
-            const unrolled = (x.large or (prompt_pairs and r > round_most)) and (slices == 16 or slices == 4) and d == 3072 and mix == 2 * mult;
+            const unrolled = (x.large or r > round_most) and (slices == 16 or slices == 4) and d == 3072 and mix == 2 * mult;
             const mixed = try l.launch(g, if (unrolled) &mix_pairs_kernel[@intFromBool(slices == 4)] else &mix_kernel, &.{ x.y, x.norm, x.gates, x.h, e, site.mixes }, .{ .grid = .{ slices * 256, l.filled(eights, slices, l.gpuCores()), 1 }, .group = 256 }, &ints, 2, .{
                 .{ sh, .float32 }, .{ &.{ eights * slices, 72 }, .float32 },
             });

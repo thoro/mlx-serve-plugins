@@ -8,18 +8,8 @@
 const std = @import("std");
 const kit = @import("mlx_serve");
 const forms = @import("forms.zig");
-const single = @import("fast/expert_blocks.zig");
-const experts = @import("fast/fast.zig").experts;
-const engram = @import("fast/fast.zig").engram;
-const ride = @import("ride.zig");
 const small = @import("fast/fast.zig").small_wide;
 const streams = @import("fast/fast.zig").hc;
-const route_sort = kit.blocks.moe.verify_kernels;
-const attn = @import("fast/attn.zig");
-const trunk = @import("trunk.zig");
-const halves = &trunk.halves;
-const drafter = @import("drafter.zig");
-const products = @import("fast/launch.zig");
 const log = kit.log;
 const clock = kit.util.io_util;
 const io = std.Io.Threaded.global_single_threaded;
@@ -29,11 +19,7 @@ pub const magic = [2]u32{ 90817, 7321 };
 /// Ids in front of the masks.
 const head = 6;
 pub const most_masks = 512;
-/// `route_scan`: the way to a prompt's experts, the kit's wide scan and the two products of the rows beside the router; and
-/// the stream mix in the text that wide rounds have. A round of 9 to 384 rows has those two products beside the router, too.
-/// `ride_short`: a writers' round rides in a pass of 129 to 959 rows, which is cut in two for it; `ride_rounds` has the wider ones.
-/// `ride_rounds`: a writers' round reads its experts in a prompt pass's launches, where the host offers one (`ride.zig`).
-pub const Lever = enum(u4) { ride_short = 4, ride_rounds = 5, route_scan = 7, expert_stream = 8, absorb_four = 9, stream_once = 10, engram_rows = 11, small_wide = 12, wide_products = 13, draft_halves = 14 };
+pub const Lever = enum(u4) { stream_once = 10 };
 const every: u32 = blk: {
     var bits: u32 = 1 << 15; // Dummy.
     for (std.enums.values(Lever)) |lever| bits |= @as(u32, 1) << @backingInt(lever);
@@ -59,14 +45,8 @@ const State = struct {
     reads: usize = 0,
     places: u64 = 0,
     halved: u64 = 0,
-    /// `ride.shared`, `ride.joined` and `ride.idle` when the round began.
-    shared: u32 = 0,
-    joined: u32 = 0,
-    idle: u32 = 0,
     /// `small.ran` when the round began.
     small: usize = 0,
-    /// A round came inside a pass that hosts it: the mask it would have set waits for the pass's end.
-    held: bool = false,
 };
 /// This load's. Requests come from one thread.
 var st: State = .{};
@@ -79,48 +59,20 @@ fn says() bool {
 
 /// Both ranks must listen or a control prompt could change collective order on only one.
 pub fn load(both: bool) void {
-    ride.short = false;
-    ride.shorts = 0;
-    attn.absorb_four = false;
-    single.streams = false;
-    ride.on = false;
-    ride.ran = .{ 0, 0 };
-    engram.many_rows = false;
-    route_sort.scan_wide = false;
-    experts.products_first = false;
-    experts.beside_router.on = false;
-    experts.beside_router.layers = 0;
-    small.on = false;
     small.ran = 0;
     if (small.held > 0) log.info("hy41_tp: {d} small matrices are held in BF16 blocks too\n", .{small.held});
     small.held = 0;
-    streams.prompt_pairs = false;
     streams.once_from = null;
-    drafter.halves_from = null;
-    products.mlx_from = products.lane_rows + 1;
-    experts.words.on = false;
-    const made = &experts.words.made;
-    if (made.groups > 0) log.info("hy41_tp: {d} groups of the experts have scale and bias in one word, {d} have not\n", .{ made.groups - made.apart, made.apart });
-    made.* = .{};
     st = .{ .listens = both, .says = says() };
-    const no = " (not allowed)";
-    if (both) log.info("[trial] ride_short=4{s} ride_rounds=5{s} route_scan=7 expert_stream=8 stream_once=10 engram_rows=11 absorb_four=9 small_wide=12 wide_products=13 draft_halves=14 dummy=15\n", .{ if (ride.available) "" else no, if (ride.available) "" else no });
+    if (both) log.info("[trial] stream_once=10 dummy=15\n", .{});
+}
+
+pub fn listening() bool {
+    return st.listens;
 }
 
 fn apply() void {
-    ride.on = st.now & 32 != 0;
-    ride.short = st.now & 16 != 0;
-    attn.absorb_four = st.now & (1 << @backingInt(Lever.absorb_four)) != 0;
-    single.streams = st.now & 1 << 8 != 0;
-    route_sort.scan_wide = st.now & 1 << 7 != 0;
-    experts.products_first = route_sort.scan_wide;
-    experts.beside_router.on = route_sort.scan_wide;
-    streams.prompt_pairs = route_sort.scan_wide;
-    engram.many_rows = st.now & 1 << 11 != 0;
-    streams.once_from = if (st.now & 1 << 10 != 0) 0 else null;
-    small.on = st.now & 1 << 12 != 0;
-    drafter.halves_from = if (st.now & 1 << 14 != 0) drafter.many else null;
-    products.mlx_from = if (st.now & 1 << 13 != 0) products.mlx_wide else products.lane_rows + 1;
+    streams.once_from = if (st.now & (1 << @backingInt(Lever.stream_once)) != 0) 0 else null;
 }
 
 /// A pass begins that is no round: `at` its first position, `rows` all it reads. Whether it was a control prompt.
@@ -154,33 +106,18 @@ pub fn wanted() bool {
     return if (std.c.getenv("MLXTP_TRIAL")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
 }
 
-/// The last pass that hosted rounds is over: the mask of the last of those rounds holds from here.
-pub fn passOver() void {
-    if (!st.held) return;
-    st.held = false;
-    if (st.len == 0 or st.rounds == 0) return;
-    st.now = st.masks[(st.rounds - 1) / st.a_block % st.len];
-    apply();
-}
-
 /// A round of these requests begins.
 pub fn round(fs: []const kit.abi.plugin.Forward) void {
     if (fs.len < 2) return;
     if (st.len > 0) {
-        // A pass that hosts this round keeps its mask to its end (`passOver`).
-        if (ride.holding == 0) {
-            st.now = st.masks[st.rounds / st.a_block % st.len];
-            apply();
-        } else st.held = true;
+        st.now = st.masks[st.rounds / st.a_block % st.len];
+        apply();
         st.rounds += 1;
     }
     if (!st.says) return;
     st.began = clock.nowUsMonotonic(io.io());
     st.places = forms.count.host_places;
     st.halved = forms.count.halved;
-    st.shared = ride.shared;
-    st.joined = ride.joined;
-    st.idle = ride.idle;
     st.small = small.ran;
     st.open = true;
 }
@@ -209,9 +146,9 @@ pub fn ended(rank: u32, lanes: anytype, outs: []const kit.abi.plugin.ForwardOut)
             kept += out.round.accepted;
         }
     }
-    log.info("[hy-round] rank={d} seq={d} mask=0x{x} block={d} begin={d} us={d} slots={d} rows={d} tokens={d} asked={d} offered={d} kept={d} copy={d} ahead={d} reads={d} read_rows={d} places={d} rode={d} joined={d} idle={d} halved={d} small={d}\n", .{
-        rank,     st.seq,       st.now,                              (st.rounds -| 1) / st.a_block, st.began,                 end - st.began,       lanes.len,                      rows,                 tokens, asked, offered, kept, copies, ahead,
-        st.reads, st.read_rows, forms.count.host_places - st.places, ride.shared -% st.shared,      ride.joined -% st.joined, ride.idle -% st.idle, forms.count.halved - st.halved, small.ran - st.small,
+    log.info("[hy-round] rank={d} seq={d} mask=0x{x} block={d} begin={d} us={d} slots={d} rows={d} tokens={d} asked={d} offered={d} kept={d} copy={d} ahead={d} reads={d} read_rows={d} places={d} halved={d} small={d}\n", .{
+        rank,     st.seq,       st.now,                              (st.rounds -| 1) / st.a_block,  st.began,             end - st.began, lanes.len, rows, tokens, asked, offered, kept, copies, ahead,
+        st.reads, st.read_rows, forms.count.host_places - st.places, forms.count.halved - st.halved, small.ran - st.small,
     });
     st.reads = 0;
     st.read_rows = 0;
@@ -260,14 +197,14 @@ test "hy41_tp trial: a mask holds for its rounds of several requests, then the n
         st = .{};
         apply();
     }
-    try t.expectEqual(@as(u32, 0xffb0), every);
+    try t.expectEqual(@as(u32, 0x8400), every);
     const F = kit.abi.plugin.Forward;
     const many: [2]F = @splat(std.mem.zeroes(F));
     st = .{ .listens = true };
     const ids = [_]u32{ 1, magic[0], magic[1], 2, 0, 2, 1 << 15, 1 << 10, 1 };
     try t.expect(pass(&ids, 0, ids.len));
     try t.expect(streams.once_from == null);
-    for ([_]u4{ 0, 1, 2, 3, 6 }) |bit| {
+    for ([_]u4{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14 }) |bit| {
         var retired = ids;
         retired[7] |= @as(u32, 1) << bit;
         try t.expect(!pass(&retired, 0, retired.len));
@@ -283,159 +220,5 @@ test "hy41_tp trial: a mask holds for its rounds of several requests, then the n
         round(&many);
         const on = k / 2 % 2 == 1;
         try t.expectEqual(on, streams.once_from != null);
-        try t.expect(!ride.on and !ride.short and !single.streams);
-    }
-}
-
-test "hy41_tp trial: bit 5 alone switches the riding round and leaves the prompt's other levers alone" {
-    const t = std.testing;
-    defer {
-        ride.on = false;
-        st = .{};
-    }
-    const ids = [_]u32{ 1, magic[0], magic[1], 1, 0, 2, 0, 1 << 5, 1 };
-    const many: [2]kit.abi.plugin.Forward = @splat(std.mem.zeroes(kit.abi.plugin.Forward));
-    ride.on = true;
-    load(false);
-    try t.expect(!ride.on and !st.listens);
-    load(true);
-    try t.expect(!ride.on and st.listens);
-    try t.expect(pass(&ids, 0, ids.len));
-    try t.expect(!ride.on);
-    for (0..4) |i| {
-        round(&many);
-        try t.expect(!ride.short and !experts.words.on);
-        try t.expectEqual(i % 2 == 1, ride.on);
-    }
-    // A pass that hosts rounds keeps its mask; the last round's holds from its end.
-    defer ride.holding = 0;
-    ride.holding = 1;
-    round(&many);
-    try t.expect(ride.on);
-    ride.holding = 0;
-    passOver();
-    try t.expect(!ride.on);
-    passOver();
-    try t.expect(!ride.on);
-}
-
-test "hy41_tp trial: bit 11 alone switches the Engram launch of several rows" {
-    const t = std.testing;
-    const rows = engram.many_rows;
-    defer {
-        engram.many_rows = rows;
-        st = .{};
-    }
-    const ids = [_]u32{ 1, magic[0], magic[1], 1, 0, 2, 0, 1 << 11, 1 };
-    const many: [2]kit.abi.plugin.Forward = @splat(std.mem.zeroes(kit.abi.plugin.Forward));
-    st = .{ .listens = true };
-    try t.expect(pass(&ids, 0, ids.len));
-    try t.expect(!engram.many_rows);
-    for (0..4) |i| {
-        round(&many);
-        try t.expectEqual(i % 2 == 1, engram.many_rows);
-    }
-}
-
-test "hy41_tp trial: bits 7, 8 and 10 each switch their own part of a prompt" {
-    const t = std.testing;
-    defer {
-        route_sort.scan_wide = false;
-        experts.products_first = false;
-        streams.prompt_pairs = false;
-        streams.once_from = null;
-        single.streams = false;
-        st = .{};
-    }
-    const ids = [_]u32{ 1, magic[0], magic[1], 1, 0, 4, 0, 1 << 7, 1 << 8, 1 << 10, 1 };
-    const many: [2]kit.abi.plugin.Forward = @splat(std.mem.zeroes(kit.abi.plugin.Forward));
-    st = .{ .listens = true };
-    try t.expect(pass(&ids, 0, ids.len));
-    for (0..8) |i| {
-        round(&many);
-        try t.expectEqual(i % 4 == 1, route_sort.scan_wide);
-        try t.expectEqual(i % 4 == 1, experts.products_first);
-        try t.expectEqual(i % 4 == 1, streams.prompt_pairs);
-        try t.expectEqual(i % 4 == 2, single.streams);
-        try t.expectEqual(i % 4 == 3, streams.once_from != null);
-    }
-}
-
-test "hy41_tp trial: bit 9 accepts the absorb schedule on both ranks and rejects an unknown bit" {
-    const t = std.testing;
-    const previous = attn.absorb_four;
-    defer attn.absorb_four = previous;
-    defer st = .{};
-    const ids = [_]u32{ 1, magic[0], magic[1], 1, 0, 2, 0, 1 << 9, 1 };
-    const many: [2]kit.abi.plugin.Forward = @splat(std.mem.zeroes(kit.abi.plugin.Forward));
-    for (0..2) |_| {
-        st = .{ .listens = true };
-        try t.expect(pass(&ids, 0, ids.len));
-        for (0..4) |i| {
-            round(&many);
-            try t.expectEqual(i % 2 == 1, attn.absorb_four);
-        }
-        var bad = ids;
-        bad[7] = 1 << 16;
-        try t.expect(!pass(&bad, 0, bad.len));
-    }
-}
-
-test "hy41_tp trial: three bits alone set whose products are MLX's from 28 rows on, which rounds are drafted in halves, and which read the small matrices in blocks" {
-    const t = std.testing;
-    const words = experts.words.on;
-    defer {
-        st = .{};
-        apply();
-        experts.words.on = words;
-    }
-    const lanes = products.Packed.inLanes;
-    for ([_]u16{ 0, 1 << 12, 1 << 13, 1 << 14, 1 << 15 }) |mask| {
-        st = .{ .now = mask };
-        apply();
-        for ([_]usize{ 576, 1024, 1536, 3072, 4096, 18432 }) |outputs| {
-            for ([_]usize{ 5, 129, 192 }) |rows| try t.expect(!lanes(rows, outputs));
-            for ([_]usize{ 6, 27 }) |rows| try t.expect(lanes(rows, outputs));
-            for ([_]usize{ 28, 64, 128 }) |rows| try t.expectEqual(mask != 1 << 13 or outputs < 3072, lanes(rows, outputs));
-        }
-        try t.expectEqual(@as(?usize, if (mask == 1 << 14) drafter.many else null), drafter.halves_from);
-        try t.expectEqual(mask == 1 << 12, small.takes(100));
-    }
-}
-
-test "hy41_tp trial: bit 7 also puts a round's two small products beside the router, for 9 to 384 rows" {
-    const t = std.testing;
-    const words = experts.words.on;
-    defer {
-        st = .{};
-        apply();
-        experts.words.on = words;
-    }
-    const lever = experts.beside_router;
-    for ([_]u16{ 0, 1 << 7, 1 << 15, 1 << 7 | 1 << 13 }) |mask| {
-        st = .{ .now = mask };
-        apply();
-        for ([_]c_int{ 1, 8, 385, 2048 }) |rows| try t.expect(!lever.takes(rows));
-        for ([_]c_int{ 9, 112, 384 }) |rows| try t.expectEqual(mask & 1 << 7 != 0, lever.takes(rows));
-    }
-}
-
-test "hy41_tp trial: bit 4 alone lets a round ride in a narrow pass" {
-    const t = std.testing;
-    const words = experts.words.on;
-    const short = ride.short;
-    defer {
-        st = .{};
-        apply();
-        experts.words.on = words;
-        ride.short = short;
-    }
-    const from = halves.from;
-    for ([_]u16{ 0, 1 << 4, 1 << 5, 1 << 5 | 1 << 4, 1 << 15 }) |mask| {
-        st = .{ .now = mask };
-        apply();
-        try t.expectEqual(mask & 1 << 4 != 0, ride.short);
-        try t.expectEqual(mask & 1 << 5 != 0, ride.on);
-        try t.expectEqual(from, halves.from);
     }
 }

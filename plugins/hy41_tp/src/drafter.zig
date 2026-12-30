@@ -241,8 +241,6 @@ pub fn draftWith(d: *const Drafter, t: *const Target, g: *Graph, from: []const S
     return pick(d, t, g, try s.whole(g, t.tp, own, depth), first, s.users, draws);
 }
 
-/// From so many blocks on `Share` serves. Set by a trial alone (`trial.zig`), to `many`.
-pub var halves_from: ?usize = null;
 /// With fewer blocks a half has so few rows that it costs nearly as much as the whole.
 pub const many = 12;
 
@@ -254,7 +252,7 @@ pub const Share = struct {
     users: usize,
 
     pub fn of(tp: weights.Tp, users: usize) ?Share {
-        if (!tp.active() or users < halves_from orelse return null) return null;
+        if (!tp.active() or users < many) return null;
         const n = (users + 1) / 2;
         const from = if (tp.rank == 0) 0 else users - n;
         return .{ .from = from, .to = from + n, .users = users };
