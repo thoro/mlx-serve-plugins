@@ -2,7 +2,7 @@
 //! user after the other leave the GPU waiting at each user's chain of four. Same words. `DSV41TP_INDEX`, 1 unless set, 0 for none; both Macs must
 //! have the same. Plain steps and rounds with drafts of `least` users and more, and the layers of their next step begun early.
 //! `DSV41TP_INDEX_LONG`, the same way, for the layers in which a user has more keys than one threadgroup picks from.
-//! `DSV41TP_INDEX_SHARED`, 0 unless set until the pair has shown a gain: each Mac scores and picks for its own part of the users, and one gather a layer gives both the picks. The work
+//! `DSV41TP_INDEX_SHARED`, 1 unless set, 0 for none: each Mac scores and picks for its own part of the users, and one gather a layer gives both the picks. The work
 //! grows with the users' texts, the gather does not. The pools and the keys stay whole on both.
 
 const std = @import("std");
@@ -83,7 +83,7 @@ pub fn setLong(to: bool) void {
 pub fn readShared() u8 {
     const v = std.c.getenv("DSV41TP_INDEX_SHARED");
     setShared(false);
-    shared_setting = narrow.parse(if (v) |p| std.mem.span(p) else "0") catch return unknown;
+    shared_setting = narrow.parse(if (v) |p| std.mem.span(p) else "1") catch return unknown;
     return @intFromBool(shared_setting);
 }
 
