@@ -206,6 +206,19 @@ For the server commit in [`MLX_SERVE_REF`](MLX_SERVE_REF). Use it only with that
   37 of 450 with 2,500, 40 of 507 with 3,000, measured in one load of a trial build. The two Macs share the rows of such a pass, which ran whole on both. Words
   can change: the router and the query projection round otherwise for fewer rows. The first token was the same in 228 of 234 readings, and in the other
   six two words were nearly level. `DSV41TP_PROMPT_FORMS=0` turns it off, with the forms of 0.6.18.
+- **The second Engram table no longer pushes the first one out of the system's file cache.** With 32 requests 70 to 76 % of the first table were left there
+  after 12 minutes, because the rows of the second went through the same cache. They are now always read past it. The rule that reads a prompt of 4,096 new
+  tokens and more in two parts counted the rows of both tables that were not in memory. It now asks for the first table alone, and reads in two parts from
+  3,072 missing rows on. Time to the first token behind a kept chat of 33,200 tokens, 30 December, a trial build, 6 texts a size with each rule:
+
+  | New tokens | 78 % of the first table in memory, before | Now | All of it in memory |
+  |---|---|---|---|
+  | 4,500 | 695 ms | 677 ms (-17.7 ± 6.6) | no change |
+  | 5,600 | 833 ms | 789 ms (-43.4 ± 16.4) | no change |
+  | 6,200 | 913 ms | 859 ms (-53.7 ± 13.2) | no change |
+  | 8,000 | 1,054 ms | 1,055 ms (+0.7 ± 8.9) | no change |
+
+  Whether the first table now stays in memory through a long run with many agents is not measured. No setting turns this off.
 - **Many users with long chats: 1.5 ms less a round** (1.0 to 1.9) of 121, with 28 users whose chats held 30,000 to 160,000 tokens, in the same words. The
   chats are dealt out by their length, and each Mac searches the index for its own part. `DSV41TP_INDEX_SHARED=0` turns it off.
 
@@ -222,14 +235,10 @@ For the server commit in [`MLX_SERVE_REF`](MLX_SERVE_REF). Use it only with that
   - Passes of 1,280 to 6,143 rows run their experts on the schedule of the longer ones: 13 ms less with 2,000 new tokens, 15 with 3,000. Up to 2,048
     rows they also read their next weights ahead, which is not in these numbers. `DSV41TP_PROMPT_SEG=0` turns both off.
 - **Prompts of 2,500 to 6,400 new tokens run in the form that was fastest at their size**: 24 ms less of 509 with 3,000 new tokens, 64 of 657 with 4,200, 76 of
-  724 with 5,000, 112 of 877 with 6,200, in one load of a trial build with the changes above. `DSV41TP_PROMPT_FORMS=0` turns it off.
+  724 with 5,000, 112 of 877 with 6,200, in one load of a trial build with the changes above. Words can change. `DSV41TP_PROMPT_FORMS=0` turns it off.
 - **Two users and more who write at a temperature: 7.0 % more tokens a second** (3.5 to 10.7), measured with 28 in a trial build. Their drafts are drawn
   from the drafter's own probabilities in place of its best word. Replies follow the model's own probabilities as before, but the same seed can give
   other words. `DSV41TP_DRAWN=0` brings the old drafts back.
-- **The first Engram table stays in the system's file cache while many chats run.** The rows of the second table are now always read past that cache. Read
-  through it by rounds, and by prompts once an eighth of the first table was gone, they took the first one's place: 70 to 76 % of it were left after 12 minutes with 32 requests. A
-  prompt of 4,096 new tokens and more was then cut in two. It now runs in one pass while the drive has to bring fewer than 3,072 of its rows of the first
-  table. The speed of this is not measured yet.
 
 All settings must be the same on both Macs. The numbers are under [A setting](#a-setting).
 
@@ -642,8 +651,10 @@ last bit. The pair's two tables further down were measured with the schedule alo
 `DSV41TP_PROMPT_FORMS` is `1` unless set; `0` runs every prompt pass in its plain form. The forms are lines of one table, by the rows of the pass, in
 `src/deepseek_v41/prompt/forms.zig`: whether the pass is cut in two halves, whether the Macs share its rows, and how its sums cross between the Macs. A form has a
 line only where it was surely faster at two neighbouring sizes. In a test on a small pack the cut and the exchange changed no bit of the logits or the kept
-state at 1,024, 2,048 and 4,096 rows, and on the pair every first token was the same (144 of 144). Sharing the rows of a pass that ran whole before rounds
-otherwise. A test holds it against the whole pass in five random texts at five sizes, to within what the same rows in two passes differ by.
+state at 1,024, 2,048 and 4,096 rows, and on the pair every first token was the same (144 of 144). Where the rows do not end on a block of 256, the halves
+hold other rows than the whole pass and round otherwise (seen at 2,497 rows). Sharing the rows of a pass that ran whole before rounds otherwise, too. A test
+holds both against the whole pass, to within what the same rows in two passes differ by: five random texts, the shared form at seven sizes from 460 to
+3,501 rows, the cut at five from 2,497 to 4,189.
 
 `DSV41TP_WHOLE_TAIL` is `1` unless set; `0` gives a prompt's last 512 to 1,706 rows behind a multiple of 8,192 a pass of their own, as up to 0.6.17. That
 cut came from a server whose prompts ran in chunks of 8,192 rows: MLX multiplies so few rows by the router's weights in another order of additions, and
