@@ -9,6 +9,8 @@ pub const Form = enum(u4) {
     base = 0, // Required marker in every trial mask.
     /// Each span's attention sum of a pass that runs whole on both Macs goes on the link as soon as the span is built (`dsv41.sendsSpanSums`).
     span_sums = 1,
+    expert_owner = 4,
+    long_span = 5,
     dummy = 15,
 };
 
