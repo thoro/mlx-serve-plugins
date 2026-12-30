@@ -2997,8 +2997,11 @@ test "dsv41_tp batch: query heads from the pack's codes, roped in their product,
     defer held.deinit();
     var l = try dkern.wide_proj.weights(&held, 1, 1024, 1280);
     l.kept = try l.dense(&held, .bfloat16);
+    // Every scale twice as large, beside the same kept weight: only a launch over the codes sees it.
+    var twice = l;
+    twice.s = try held.astype(try held.add(l.s, try held.i(1)), .uint8);
     const periods = try held.astype(try held.arange(1, 33), .float32);
-    try dsv41.evalAll(&.{ l.kept, periods });
+    try dsv41.evalAll(&.{ l.kept, twice.s, periods });
     var at: [dkern.wide_proj.most]usize = undefined;
     for (&at, 0..) |*p, i| p.* = 1000 + 1327 * i % 170_000;
     for (dkern.wide_proj.least_query..dkern.wide_proj.most + 1) |rows| {
@@ -3009,15 +3012,19 @@ test "dsv41_tp batch: query heads from the pack's codes, roped in their product,
         const turn: dkern.wide_proj.Kernel.Rope = .{ .pos = pos, .periods = periods, .head = 512, .last = 64 };
         round_forms.set(&.{});
         const want = try k.roped(&sc, &l, x, turn) orelse return error.RopedDeclined;
+        try t.expect(try sameBytes(want, try k.roped(&sc, &twice, x, turn) orelse return error.RopedDeclined, &sc));
         round_forms.set(&.{.heads_codes});
         const got = try k.roped(&sc, &l, x, turn) orelse return error.RopedDeclined;
+        const doubled = try k.roped(&sc, &twice, x, turn) orelse return error.RopedDeclined;
         var moved = turn;
         moved.pos = try sc.add(pos, try sc.i(1));
         const other = try k.roped(&sc, &l, x, moved) orelse return error.RopedDeclined;
         const near = try dkern.moe_nax.compare(&sc, want, got, rows, 1024);
+        errdefer std.debug.print("{d} rows: {any}\n", .{ rows, near });
+        // A block's scale is a power of two on its sums, so the words may all be the bf16 weight's.
         try t.expect(near.control > 0.5 and near.worst < 0.01);
-        // Other sums than the bf16 weight's, so the codes ran, and the places turn the heads.
-        try t.expect(near.equal < 1);
+        try t.expect((try dkern.moe_nax.compare(&sc, want, doubled, rows, 1024)).worst > 0.9);
+        // The places turn the heads.
         try t.expect((try dkern.moe_nax.compare(&sc, want, other, rows, 1024)).worst > 0.02);
     }
 }

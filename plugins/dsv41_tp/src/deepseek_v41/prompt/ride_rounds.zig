@@ -95,35 +95,17 @@ pub fn noteAhead() void {
 }
 
 /// Whether a riding round keeps the streams' mix beside the link's sum, as a round alone has it (round_forms `mix_wait`): 2.1 ms a round there.
-/// Until a load has shown it inside a prompt's pass, only a trial's bit asks. Changed by tests alone.
+/// Inside a prompt's pass a load showed no gain (+2.1 ms a pass, -4.5 to +9.5), so nothing asks for it. Changed by tests alone.
 pub var mix_setting = false;
 /// The layers of riding rounds that took that form.
 pub var mixed: u32 = 0;
 
 pub fn mixes() bool {
-    return trial.enabled(.ride_mix, mix_setting);
+    return mix_setting;
 }
 
 pub fn noteMix() void {
     mixed +|= 1;
-    trial.note(.ride_mix);
-}
-
-test "dsv41_tp ride mix: a riding round keeps the mix beside the sum only where a trial's mask asks" {
-    const t = std.testing;
-    const agree = struct {
-        fn same(_: trial.Words) anyerror!void {}
-    }.same;
-    defer _ = trial.begin(null);
-    _ = trial.begin(null);
-    try t.expect(!mixes());
-    _ = trial.begin("1");
-    try t.expect(!mixes());
-    try trial.begins(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 2, trial.bit(.index_shared) | trial.bit(.ride_mix), trial.bit(.index_shared) }, 0, agree);
-    for (0..4) |i| {
-        trial.round(28);
-        try t.expectEqual(i % 2 == 0, mixes());
-    }
 }
 
 /// Only a short cut supplies a parent. Limit the joint call to the original
