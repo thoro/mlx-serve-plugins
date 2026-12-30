@@ -763,7 +763,12 @@ fn headRows(sc: *Scope, m: *const Model, b: *const Step) !A {
 }
 
 fn useMixWait(k: *const Kernels, slots: usize, n: usize, riding: bool) bool {
-    return !riding and slots > 1 and k.pair_mix and useWideHc(k, n) and round_forms.on(.mix_wait);
+    return !riding and slots > 1 and mixesBeside(k, n) and round_forms.on(.mix_wait);
+}
+
+/// Whether a group's `n` rows can take their mixes beside the link's sums.
+pub fn mixesBeside(k: *const Kernels, n: usize) bool {
+    return k.pair_mix and useWideHc(k, n);
 }
 
 fn canPrepare(m: *const Model, next: usize) bool {
@@ -773,7 +778,8 @@ fn canPrepare(m: *const Model, next: usize) bool {
     return true;
 }
 
-fn sumAndMix(sc: *Scope, m: *const Model, local: A, x: A, hc: *const dsv41.Hc, out: *Split) !A {
+/// `local` summed over the ranks, and `x`'s mix by `hc` in `out`, made while the link works.
+pub fn sumAndMix(sc: *Scope, m: *const Model, local: A, x: A, hc: *const dsv41.Hc, out: *Split) !A {
     // Only the first sibling crosses to the CPU. The second can start the mix
     // behind its flag without reading the sum or waiting for it.
     const pair = try sc.beside(local, x);

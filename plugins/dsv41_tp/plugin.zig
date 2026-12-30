@@ -2727,6 +2727,14 @@ test "dsv41_tp group: a request's mixed-width rounds keep their bytes in any com
     try batch_test.groups(Driven, fixture.v41ReleaseDsparkFiles);
 }
 
+test "dsv41_tp drafts: a wide group's stages in the trunk's launches leave the stream of their own" {
+    try draft_test.layered(Driven, fixture.v41DsparkFiles, false);
+}
+
+test "dsv41_tp drafts: the same with the release's kept queries and keys" {
+    try draft_test.layered(Driven, fixture.v41ReleaseDsparkFiles, true);
+}
+
 test "dsv41_tp drafts: a rewind leaves the state the kept rows alone leave" {
     var p: abi.Parsed = .{};
     try parsedFixture(&p);
