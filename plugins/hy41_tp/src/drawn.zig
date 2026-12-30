@@ -311,7 +311,7 @@ pub const Chain = struct {
 
     pub fn canFuse(c: *const Chain, g: *const Graph, logits: A) bool {
         const sh = shape(logits);
-        return forms.on(.draw_fused) and mlx.streamIsGpu(g.s) and
+        return forms.draw_ready and mlx.streamIsGpu(g.s) and
             sh.len == 3 and sh[0] == c.fs.len and ops.dtype(logits) == .float32 and fits(c.fs, sh[2], sh[1]);
     }
 
@@ -460,7 +460,7 @@ pub fn verify(g: *Graph, tp: weights.Tp, c: *const Chain, fs: []const abi.Forwar
     const p = try whole(g, both, own.mass, safe, tp.rank);
     const draft = try g.fromSlice(i32, ids, &.{ rows, 1 });
     const mapping = try g.fromSlice(i32, map, &.{rows});
-    var picks = if (c.fused and forms.on(.draw_fused) and cols == shape(c.q[0])[1]) blk: {
+    var picks = if (c.fused and forms.draw_ready and cols == shape(c.q[0])[1]) blk: {
         const own_check = try fast.check(g, tp.rank, p.mass, c.q[0..c.depth], mapping, draft, args);
         const all = try weights.exchanged(g, tp, own_check.packet);
         forms.count.draw_checks += 1;

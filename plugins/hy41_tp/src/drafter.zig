@@ -408,9 +408,9 @@ fn pick(d: *const Drafter, t: *const Target, g: *Graph, h: A, first: A, blocks: 
     defer g.a.free(odds);
     var before = first;
     const chain: fast.small.Chain = .{ .embed = t.embed, .norm = c.token_norm, .token = c.token.codes(), .row = from_row, .down = c.down.codes(), .scale = try g.astype(c.scale, .bfloat16), .out = c.out.codes(), .logits = logits, .eps = eps };
-    // One block alone: `forms.Form.chain`.
+    // A lone block can use the chained draft picks.
     const fused = draws != null and t.tp.active() and draws.?.canFuse(g, logits);
-    const short = (draws == null or fused) and blocks == 1 and forms.on(.chain) and t.tp.active() and fast.small.chains(g, &chain);
+    const short = (draws == null or fused) and blocks == 1 and t.tp.active() and fast.small.chains(g, &chain);
     const joined = draws == null and short;
     if (blocks == 1) forms.count.drafts += @intCast(each);
     if (joined) forms.count.chained += @intCast(each);

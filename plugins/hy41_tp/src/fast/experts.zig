@@ -468,10 +468,6 @@ pub fn makeRow(g: *Graph, w: *const Weights) !usize {
 // Local choice only: the loader preserves every word and neither path adds a link call.
 pub var prompt_blocks = true;
 
-pub fn loadPromptBlocks() void {
-    prompt_blocks = enabled(if (std.c.getenv("HY41TP_PROMPT_BLOCKS")) |v| std.mem.span(v) else null);
-}
-
 fn enabled(value: ?[]const u8) bool {
     return !std.mem.eql(u8, value orelse return true, "0");
 }
@@ -546,7 +542,7 @@ fn sorted(g: *Graph, w: *const Weights, d: Shape, x: Array, ids: Array) !?Parts 
 fn partsOfRows(g: *Graph, w: *const Weights, d: Shape, x: Array, to: Route, apart: bool) !?Parts {
     const ids = to.ids;
     if (d.r > decode_rows and (d.r > planned or !planFits(d.r, d.experts))) return sorted(g, w, d, x, ids);
-    const near = !apart and d.r == vector_rows + 1 and forms.takes(.near, @intCast(d.r));
+    const near = !apart and d.r == vector_rows + 1 and forms.few(@intCast(d.r));
     if (near) forms.ran(.nears, @intCast(d.r));
     if (near or d.r <= @as(c_int, if (apart) vector_requests else vector_rows)) if (try vectors(g, w, x, ids, to.twice)) |parts| return .{ .parts = parts };
     return .{ .parts = try passes(g, &expert_kernel, w, x, ids, try plan(g, ids, d.r, d.experts)) };

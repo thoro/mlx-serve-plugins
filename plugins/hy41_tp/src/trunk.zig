@@ -60,10 +60,10 @@ pub const Trunk = struct {
         head_site: streams.Site,
         head: weights.Matrix,
         /// Both ranks must agree before the prompt changes the order of its sums.
-        read_once: bool = false,
+        read_once: bool = true,
         /// Both ranks can keep this order beyond the original 2,560 rows.
         read_wide: bool = true,
-        index_share: bool = false,
+        index_share: bool = true,
         /// What a forward and the drafter tell each other, if there is one.
         side: ?*drafter.Side = null,
         /// Where the host offered this forward a round of the writers, and for the forwards inside it (`ride.zig`).
@@ -231,18 +231,13 @@ pub const Trunk = struct {
 /// Whether the GPU gets what is built once `before` layers of this forward and one more are. The result takes what is left. Handing over
 /// every layer of a row alone made its step 0.2 ms longer on two M5 Ultra, and of a few rows a round 0.07 ms.
 fn handsOver(rows: usize, before: usize) bool {
-    return (rows != 1 and !forms.takes(.fourth, rows)) or before % 4 == 0;
+    return rows > forms.most_rows or before % 4 == 0;
 }
 
 test "hy41_tp: one to eight rows hand over their first layer and every fourth behind it, more rows each layer" {
-    defer forms.set(forms.every);
     for (0..42) |i| {
-        for ([_]forms.Mask{ 0, forms.every }) |mask| {
-            forms.set(mask);
-            try std.testing.expectEqual(i % 4 == 0, handsOver(1, i));
-            for ([_]usize{ 2, 8 }) |rows| try std.testing.expectEqual(mask == 0 or i % 4 == 0, handsOver(rows, i));
-            for ([_]usize{ 9, 200 }) |rows| try std.testing.expect(handsOver(rows, i));
-        }
+        for ([_]usize{ 1, 2, 8 }) |rows| try std.testing.expectEqual(i % 4 == 0, handsOver(rows, i));
+        for ([_]usize{ 9, 200 }) |rows| try std.testing.expect(handsOver(rows, i));
     }
 }
 
@@ -761,7 +756,7 @@ const Flow = struct {
 
     /// Whether the launch that reads the next sum waits for it itself: then nothing may stand between the two.
     fn waits(f: *const Flow) bool {
-        return f.c.tp.active() and (f.rows.tokens.len == 1 or forms.takes(.inside, f.rows.tokens.len)) and f.link == .waits and f.dt == .bfloat16 and fast.waits.on();
+        return f.c.tp.active() and (f.rows.tokens.len == 1 or forms.few(f.rows.tokens.len)) and f.link == .waits and f.dt == .bfloat16 and fast.waits.on();
     }
 
     /// Makes `x.y` an array of the GPU's, if it is a sum that its reader was to wait for: MLX waits for it.

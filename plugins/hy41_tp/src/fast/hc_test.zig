@@ -2,7 +2,6 @@
 
 const std = @import("std");
 const kit = @import("mlx_serve");
-const forms = @import("../forms.zig");
 const hc = @import("hc.zig");
 const l = @import("launch.zig");
 const tk = @import("testkit.zig");
@@ -185,8 +184,6 @@ test "hy41_tp gpu streams: a row has the same words at every count up to 16, and
 
 test "hy41_tp gpu streams: the unrolled mix gives the same words" {
     try tk.needNax();
-    const was = forms.own();
-    defer forms.set(was);
     var c = try Case.init(256, 8);
     defer c.host.deinit();
     var g = l.Graph.init(t.allocator, tk.stream());
@@ -201,7 +198,7 @@ test "hy41_tp gpu streams: the unrolled mix gives the same words" {
         var words: [2][]const u16 = undefined;
         var sums: [2][2][]const f32 = undefined;
         for (0..2) |k| {
-            forms.set(if (k == 1) was | forms.mask(&.{.mix_unroll}) else was & ~forms.mask(&.{.mix_unroll}));
+            rows.large = k == 1;
             const got = (try hc.enter(&few, rows, &site, eps)) orelse return error.Declined;
             words[k] = try tk.words(&few, got.x);
             sums[k][0] = try floats(&few, got.gates);

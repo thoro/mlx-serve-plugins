@@ -9,11 +9,6 @@ const bank = @import("fast/experts.zig");
 const ff = @import("experts.zig");
 const Config = @import("../config.zig").Config;
 
-/// `HY41TP_READ_ONCE` and `HY41TP_INDEX_SHARE`: on, but for `0`.
-pub fn wanted(value: ?[]const u8) bool {
-    return !std.mem.eql(u8, value orelse return true, "0");
-}
-
 // A peer with only the first version of read-once stops here.
 const original_rows = 2560;
 
@@ -26,8 +21,8 @@ pub fn takes(enabled: bool, wide: bool, rows: c_int) bool {
 
 test "hy41_tp read once: keep the schedule through changes of sorted tile and a merged tail" {
     for ([_]c_int{ 2048, 2560, 2561, 3071, 3072, 3713, 3839, 3840, 4096, 6144, 7680, 8192, 8703, 8704 }) |rows| {
-        try std.testing.expect(takes(wanted(null), true, rows));
-        try std.testing.expect(!takes(wanted("0"), true, rows));
+        try std.testing.expect(takes(true, true, rows));
+        try std.testing.expect(!takes(false, true, rows));
     }
     try std.testing.expect(takes(true, false, 2560));
     try std.testing.expect(!takes(true, false, 2561));
@@ -134,10 +129,6 @@ pub fn productsWith(g: *Graph, cfg: *const Config, m: *const ff.Experts, x: A, y
     const pair = (try together(2, g, &w, .{ a, b })) orelse return null;
     if (ff.watch) |watch| for ([_]Front{ a, b }) |f| try watch(f.route.ids);
     return .{ .a = pair[0], .b = pair[1], .c = null };
-}
-
-test "hy41_tp read once: on but for a zero" {
-    try std.testing.expect(wanted(null) and wanted("1") and !wanted("0"));
 }
 
 test "hy41_tp gpu read once: combined sorted products keep every BF16 word of both closes" {

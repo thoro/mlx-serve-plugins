@@ -97,7 +97,7 @@ pub fn load(once: *bool, share: *bool, wide: *bool, both: bool) void {
     streams.prompt_pairs = false;
     drafter.halves_from = null;
     products.mlx_from = products.lane_rows + 1;
-    experts.words.load();
+    experts.words.on = false;
     const made = &experts.words.made;
     if (made.groups > 0) log.info("hy41_tp: {d} groups of the experts have scale and bias in one word, {d} have not\n", .{ made.groups - made.apart, made.apart });
     made.* = .{};
@@ -114,8 +114,7 @@ pub fn load(once: *bool, share: *bool, wide: *bool, both: bool) void {
 }
 
 fn apply() void {
-    const bit = forms.mask(&.{.host_places});
-    forms.set(if (st.now & 1 != 0) forms.own() | bit else forms.own() & ~bit);
+    forms.host_places = st.now & 1 != 0;
     if (st.read_once) |x| x.* = st.now & 2 != 0;
     if (st.index_share) |x| x.* = st.now & 8 != 0;
     ride.on = st.now & 32 != 0;
@@ -268,12 +267,12 @@ test "hy41_tp trial: the lanes' line counts the requests by the drafts they read
 
 test "hy41_tp trial: a mask holds for its rounds of several requests, then the next one" {
     const t = std.testing;
-    const was = forms.own();
+    const was = forms.host_places;
     const blocks = experts.prompt_blocks;
     const few = single.few_rows;
     const from = halves.once_from;
     defer {
-        forms.set(was);
+        forms.host_places = was;
         experts.prompt_blocks = blocks;
         single.few_rows = few;
         halves.once_from = from;
@@ -281,12 +280,12 @@ test "hy41_tp trial: a mask holds for its rounds of several requests, then the n
     }
     const F = kit.abi.plugin.Forward;
     const many: [2]F = @splat(std.mem.zeroes(F));
-    forms.set(forms.every);
+    forms.host_places = true;
     var once = true;
     st = .{ .listens = true, .read_once = &once };
     const ids = [_]u32{ 1, magic[0], magic[1], 2, 0, 2, 1 << 15, 7, 1 };
     try t.expect(pass(&ids, 0, ids.len));
-    try t.expect(!once and !experts.prompt_blocks and forms.own() == forms.every & ~forms.mask(&.{.host_places}));
+    try t.expect(!once and !experts.prompt_blocks and !forms.host_places);
     for ([_]struct { usize, u32 }{ .{ 3, 0 }, .{ 5, 0 }, .{ 5, 9 }, .{ 7, 1 << 16 }, .{ 2, 7 } }) |c| {
         var bad = ids;
         bad[c[0]] = c[1];
@@ -297,18 +296,18 @@ test "hy41_tp trial: a mask holds for its rounds of several requests, then the n
         round(&many);
         const on = k / 2 % 2 == 1;
         try t.expectEqual(on, once and experts.prompt_blocks);
-        try t.expectEqual(if (on) forms.every else forms.every & ~forms.mask(&.{.host_places}), forms.own());
+        try t.expectEqual(on, forms.host_places);
     }
 }
 
 test "hy41_tp trial: bit 5 alone switches the riding round and leaves the prompt's other levers alone" {
     const t = std.testing;
-    const was = forms.own();
+    const was = forms.host_places;
     const blocks = experts.prompt_blocks;
     const few = single.few_rows;
     const from = halves.once_from;
     defer {
-        forms.set(was);
+        forms.host_places = was;
         experts.prompt_blocks = blocks;
         single.few_rows = few;
         halves.once_from = from;
@@ -347,12 +346,12 @@ test "hy41_tp trial: bit 5 alone switches the riding round and leaves the prompt
 
 test "hy41_tp trial: bit 6 alone switches the few-row banks and leaves the prompt selector alone" {
     const t = std.testing;
-    const was = forms.own();
+    const was = forms.host_places;
     const blocks = experts.prompt_blocks;
     const few = single.few_rows;
     const from = halves.once_from;
     defer {
-        forms.set(was);
+        forms.host_places = was;
         experts.prompt_blocks = blocks;
         single.few_rows = few;
         halves.once_from = from;
@@ -372,13 +371,13 @@ test "hy41_tp trial: bit 6 alone switches the few-row banks and leaves the promp
 
 test "hy41_tp trial: bit 11 alone switches the Engram launch of several rows" {
     const t = std.testing;
-    const was = forms.own();
+    const was = forms.host_places;
     const blocks = experts.prompt_blocks;
     const few = single.few_rows;
     const from = halves.once_from;
     const rows = engram.many_rows;
     defer {
-        forms.set(was);
+        forms.host_places = was;
         experts.prompt_blocks = blocks;
         single.few_rows = few;
         halves.once_from = from;
@@ -399,12 +398,12 @@ test "hy41_tp trial: bit 11 alone switches the Engram launch of several rows" {
 
 test "hy41_tp trial: bits 7 and 8 each switch their own part of a prompt's experts" {
     const t = std.testing;
-    const was = forms.own();
+    const was = forms.host_places;
     const blocks = experts.prompt_blocks;
     const few = single.few_rows;
     const from = halves.once_from;
     defer {
-        forms.set(was);
+        forms.host_places = was;
         experts.prompt_blocks = blocks;
         single.few_rows = few;
         halves.once_from = from;
@@ -432,12 +431,12 @@ test "hy41_tp trial: bit 9 accepts the absorb schedule on both ranks and rejects
     const t = std.testing;
     const previous = attn.absorb_four;
     defer attn.absorb_four = previous;
-    const was = forms.own();
+    const was = forms.host_places;
     const blocks = experts.prompt_blocks;
     const few = single.few_rows;
     const from = halves.once_from;
     defer {
-        forms.set(was);
+        forms.host_places = was;
         experts.prompt_blocks = blocks;
         single.few_rows = few;
         halves.once_from = from;
@@ -461,7 +460,7 @@ test "hy41_tp trial: bit 9 accepts the absorb schedule on both ranks and rejects
 
 test "hy41_tp trial: three bits alone set whose products are MLX's from 28 rows on, which rounds are drafted in halves, and which read the small matrices in blocks" {
     const t = std.testing;
-    const was = forms.own();
+    const was = forms.host_places;
     const blocks = experts.prompt_blocks;
     const few = single.few_rows;
     const from = halves.once_from;
@@ -469,12 +468,12 @@ test "hy41_tp trial: three bits alone set whose products are MLX's from 28 rows 
     defer {
         st = .{};
         apply();
-        forms.set(was);
+        forms.host_places = was;
         experts.prompt_blocks = blocks;
         single.few_rows = few;
         halves.once_from = from;
         experts.words.on = words;
-        forms.set(was);
+        forms.host_places = was;
     }
     const lanes = products.Packed.inLanes;
     for ([_]u16{ 0, 1 << 12, 1 << 13, 1 << 14, 1 << 15 }) |mask| {
@@ -492,7 +491,7 @@ test "hy41_tp trial: three bits alone set whose products are MLX's from 28 rows 
 
 test "hy41_tp trial: bit 7 also puts a round's two small products beside the router, for 9 to 384 rows" {
     const t = std.testing;
-    const was = forms.own();
+    const was = forms.host_places;
     const blocks = experts.prompt_blocks;
     const few = single.few_rows;
     const from = halves.once_from;
@@ -500,12 +499,12 @@ test "hy41_tp trial: bit 7 also puts a round's two small products beside the rou
     defer {
         st = .{};
         apply();
-        forms.set(was);
+        forms.host_places = was;
         experts.prompt_blocks = blocks;
         single.few_rows = few;
         halves.once_from = from;
         experts.words.on = words;
-        forms.set(was);
+        forms.host_places = was;
     }
     const lever = experts.beside_router;
     for ([_]u16{ 0, 1 << 7, 1 << 15, 1 << 7 | 1 << 13 }) |mask| {
@@ -518,7 +517,7 @@ test "hy41_tp trial: bit 7 also puts a round's two small products beside the rou
 
 test "hy41_tp trial: bit 4 alone lets a round ride in a narrow pass" {
     const t = std.testing;
-    const was = forms.own();
+    const was = forms.host_places;
     const blocks = experts.prompt_blocks;
     const few = single.few_rows;
     const words = experts.words.on;
@@ -529,7 +528,7 @@ test "hy41_tp trial: bit 4 alone lets a round ride in a narrow pass" {
         experts.prompt_blocks = blocks;
         single.few_rows = few;
         experts.words.on = words;
-        forms.set(was);
+        forms.host_places = was;
         ride.short = short;
     }
     const from = halves.once_from;

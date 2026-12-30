@@ -156,7 +156,7 @@ pub const Pair = struct {
         try testing.expectEqual(p.ranks[0].seen.final(), p.ranks[1].seen.final());
         try testing.expectEqual(2 * fixture.layers * p.forwards, p.sums);
         // The Engram rows and the logits.
-        // The first forward asks once for the other rank's forms.
+        // The first forward asks once for the other rank's capabilities.
         try testing.expectEqual(2 * p.forwards + asks, p.gathers);
     }
 };
@@ -287,62 +287,6 @@ test "hy41_tp index share: gather both odd parts and preserve prompt and next si
     try testing.expectEqual(base + 4, p.gathers);
 }
 
-test "hy41_tp index share: the two prompt options need separate agreements" {
-    var p: Pair = .{};
-    try p.open(.{ .bits = 4 }, null);
-    defer p.close();
-    for (&p.ranks, 0..) |*b, i| {
-        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
-        m.base.weights.read_once = true;
-        m.base.weights.index_share = i == 1;
-    }
-    p.job = &Halved(0, 90, 48).alone;
-    try p.both();
-    for (&p.ranks) |*b| {
-        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
-        try testing.expect(m.base.weights.read_once);
-        try testing.expect(!m.base.weights.index_share);
-    }
-}
-
-test "hy41_tp read once: a single vote leaves both ranks with staggered sums" {
-    var p: Pair = .{};
-    try p.open(.{ .bits = 4 }, null);
-    defer p.close();
-    const own = trunk.halves;
-    defer trunk.halves = own;
-    trunk.halves = .{ .from = 64, .tile = 4 };
-    for (&p.ranks, 0..) |*b, i| {
-        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
-        m.base.weights.read_once = i == 0;
-    }
-    p.job = &Halved(0, 90, 48).alone;
-    try p.both();
-    for (&p.ranks) |*b| {
-        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
-        try testing.expect(!m.base.weights.read_once);
-        try testing.expect(!m.base.weights.read_wide);
-    }
-    try testing.expectEqualSlices(c_int, &.{ 48, 48, 42 }, p.widths[2 * fixture.layers ..][0..3]);
-}
-
-test "hy41_tp read once: an older peer keeps the original limit on both ranks" {
-    var p: Pair = .{};
-    try p.open(.{ .bits = 4 }, null);
-    defer p.close();
-    for (&p.ranks, 0..) |*b, i| {
-        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
-        m.base.weights.read_once = true;
-        m.base.weights.read_wide = i == 0;
-    }
-    p.job = &Halved(0, 90, 0).alone;
-    try p.both();
-    for (&p.ranks) |*b| {
-        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
-        try testing.expect(m.base.weights.read_once and !m.base.weights.read_wide);
-    }
-}
-
 test "hy41_tp read once: both halves reach the experts together and keep the prompt and six following rows bit for bit" {
     var p: Pair = .{};
     try p.open(.{ .bits = 4, .drafts = true }, null);
@@ -407,7 +351,7 @@ test "hy41_tp rows first: a prompt whose table rows leave before its first layer
     defer trunk.halves = own;
     defer trunk.rows_first = false;
     p.job = &Led.job;
-    // The first forward alone asks for the other rank's forms, one gather more.
+    // The first forward alone asks for the other rank's capabilities, one gather more.
     trunk.rows_first = false;
     try p.both();
     Led.forget();
@@ -1093,24 +1037,48 @@ test "hy41_tp: a launch that another is put behind is computed with it" {
     try testing.expect(!mlx.arrayIsAvailable(first));
 }
 
-test "hy41_tp one experts: disagreeing switches refuse the load by name" {
+test "hy41_tp forms: both draw kernels must be ready before drawing on Metal" {
+    const caps = @import("forms.zig");
+    defer caps.draw_ready = false;
+    for ([_]bool{ false, true }) |a| for ([_]bool{ false, true }) |b| {
+        var p: Pair = .{ .job = &Halved(0, 9, 0).alone };
+        try p.open(.{}, null);
+        defer p.close();
+        try testing.expect(!caps.agreed);
+        for (&p.ranks, [_]bool{ a, b }) |*bench, ready| {
+            const m: *plugin.Model = @ptrCast(@alignCast(bench.t.model));
+            m.draw_ready = ready;
+        }
+        try p.both();
+        try testing.expect(caps.agreed);
+        try testing.expectEqual(a and b, caps.draw_ready);
+    };
+}
+
+test "hy41_tp one experts: both ranks reject another build or layout by name before loading" {
     const Different = struct {
+        var words: [2]i32 = undefined;
         fn gather(_: ?*anyopaque, _: abi.Array, out: *abi.Array) callconv(.c) abi.Verdict {
-            out.ctx = mlx.mlx_array_new_data(&[_]i32{ 0, 1 }, &.{2}, 1, .int32).ctx;
+            out.ctx = mlx.mlx_array_new_data(&words, &.{2}, 1, .int32).ctx;
             return .ok;
         }
     };
-    for ([_]bool{ false, true }) |one| {
+    for ([_]bool{ false, true }) |one| for (0..2) |rank| {
         fast.experts.test_one = one;
         defer fast.experts.test_one = null;
-        var b: Bench = undefined;
-        b.open(.{}, &.{ .world_size = 2, .all_sum = &Later(false).exchange, .all_gather = &Different.gather }, null) catch |err| {
-            try testing.expectEqual(error.HY41TP_ONE_EXPERTS_Mismatch, err);
-            continue;
-        };
-        b.close();
-        return error.AcceptedDifferentLayouts;
-    }
+        const local = plugin.loadWord(one);
+        Different.words[rank] = local;
+        for ([_]i32{ plugin.loadWord(!one), local ^ 2, @intFromBool(one) }, 0..) |peer, i| {
+            Different.words[1 - rank] = peer;
+            var b: Bench = undefined;
+            b.open(.{}, &.{ .rank = @intCast(rank), .world_size = 2, .all_sum = &Later(false).exchange, .all_gather = &Different.gather }, null) catch |err| {
+                try testing.expectEqual(if (i == 0) error.HY41TP_ONE_EXPERTS_Mismatch else error.HY41TP_PluginBuild_Mismatch, err);
+                continue;
+            };
+            b.close();
+            return error.AcceptedDifferentBuildOrLayout;
+        }
+    };
 }
 
 test "hy41_tp one experts: without a setting a whole or cut rank holds and bills only blocks" {

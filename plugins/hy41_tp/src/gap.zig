@@ -1,5 +1,5 @@
 //! What a draft round does while the GPU still has the drafter's or the trunk's work, so that the GPU never waits for the host to read. Both ranks
-//! have the same forms (`forms.zig`) and choose by what both hold alike, so their link calls stay in one order.
+//! load the same plugin and choose by what both hold alike, so their link calls stay in one order.
 //!   neither:  trunk .. H | wait | drafter | wait | E S0 S1 .. H
 //!   start:    trunk .. H | wait | drafter E S0 | S1 .. H          the round's rows are chosen while the GPU has layer 0
 //!   behind:   trunk .. H drafter | wait | E S0 S1 .. H            the GPU counts the drafts that stay
@@ -7,16 +7,20 @@
 
 const std = @import("std");
 const kit = @import("mlx_serve");
-const forms = @import("forms.zig");
 
 /// The most requests whose rounds do this.
 pub const most_users = 4;
 
 /// For tests: a fault to be found.
-pub var fault: enum { none, count, never } = .none;
+pub var fault: enum { none, count, never, no_drafts } = .none;
 
-pub fn on(form: forms.Form, users: usize) bool {
-    return users <= most_users and forms.on(form) and fault != .never;
+pub fn on(users: usize) bool {
+    return users <= most_users and (!@import("builtin").is_test or fault != .never);
+}
+
+// Tests compare the same layer-0 rounding against drafts computed synchronously.
+pub fn drafts(users: usize) bool {
+    return on(users) and (!@import("builtin").is_test or fault != .no_drafts);
 }
 
 pub const Count = struct {

@@ -124,10 +124,16 @@ pub const Packed = struct {
     pub fn times(p: Packed, g: *Graph, x: Array, bits: c_int) !Array {
         if (bits == 8 and warms) try p.warm(x, g.s);
         const rows: usize = @intCast(ops.shape(x)[0]);
-        if (bits == 8 and forms.takes(.many, rows)) if (try p.many(g, x)) |y| {
+        if (bits == 8 and forms.few(rows)) if (try p.many(g, x)) |y| {
             forms.ran(.many, rows);
             return y;
         };
+        return p.fallback(g, x, bits);
+    }
+
+    /// The product for other widths and shapes declined by `many`.
+    pub fn fallback(p: Packed, g: *Graph, x: Array, bits: c_int) !Array {
+        const rows: usize = @intCast(ops.shape(x)[0]);
         if (p.wide) |w| if (bits == 8) if (try small_wide.product(g, w, x)) |y| return y;
         if (bits != 8 or inLanes(rows, @intCast(ops.shape(p.w)[0]))) if (try kit.blocks.qmm.lane_qmm.qmm(x, p.w, p.scales, p.biases, @intCast(bits), group, g.s)) |y| return g.adopt(y);
         return g.qmm(x, p.w, p.scales, p.biases, group, bits);
@@ -169,7 +175,6 @@ pub const Packed = struct {
             const y = (try kit.blocks.qmm.lane_qmm.qmm(try g.zeros(&.{ rows, k }, .bfloat16), p.w, p.scales, p.biases, 8, group, g.s)) orelse return;
             try ops.eval(try g.adopt(y));
         }
-        if (!forms.on(.many)) return;
         for (2..forms.most_rows + 1) |rows| {
             var g = Graph.init(std.heap.c_allocator, s);
             defer g.deinit();

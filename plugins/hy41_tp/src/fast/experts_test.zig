@@ -191,16 +191,6 @@ fn inCalls(g: *l.Graph, w: *const experts.Weights, h: []const f32, ids: []const 
 }
 
 fn check(b: *Block, rows: usize, among: u32, look: []const usize) !void {
-    defer few_forms.set(few_forms.every);
-    // More rows than the forms are for run once: a second bank of weights costs memory.
-    for (@as([]const few_forms.Mask, if (rows <= few_forms.most_rows) &.{ 0, few_forms.every } else &.{0})) |mask| {
-        few_forms.set(mask);
-        errdefer std.debug.print("with the forms 0x{x}\n", .{mask});
-        try checkOnce(b, rows, among, look);
-    }
-}
-
-fn checkOnce(b: *Block, rows: usize, among: u32, look: []const usize) !void {
     var g = l.Graph.init(t.allocator, tk.stream());
     defer g.deinit();
     const w = try b.weights(&g);
@@ -286,23 +276,20 @@ test "hy41_tp gpu experts: 5 to 8 rows take other kernels where each is another 
     const ids = try picks(&b.host, 9, bank);
     const wts = try b.host.alloc(f32, 9 * topk);
     @memset(wts, 0.25);
-    defer few_forms.set(few_forms.every);
-    few_forms.set(0);
-    for ([_]usize{ 4, 5, 8, 9 }, [_]bool{ true, false, false, true }) |rows, same| {
+    for ([_]usize{ 4, 5, 8, 9 }, [_]bool{ true, true, false, true }) |rows, same| {
         const together = try some(&g, &w, h, ids, wts, 0, rows, false);
         try t.expectEqual(same, std.mem.eql(u16, together, try some(&g, &w, h, ids, wts, 0, rows, true)));
     }
-    // `forms.Form.near`: 5 rows of one request take them too, and each has the words it has among 4; 6 do not.
+    // 5 rows of one request take them too, and each has the words it has among 4; 6 do not.
     const among4 = try some(&g, &w, h, ids, wts, 0, 4, false);
-    for ([_]bool{ false, true }) |near| {
-        few_forms.set(if (near) few_forms.mask(&.{.near}) else 0);
+    {
         const was = few_forms.count;
         const five = try some(&g, &w, h, ids, wts, 0, 5, false);
-        try t.expectEqual(near, std.mem.eql(u16, five, try some(&g, &w, h, ids, wts, 0, 5, true)));
-        try t.expectEqual(near, std.mem.eql(u16, among4, five[0..among4.len]));
+        try t.expect(std.mem.eql(u16, five, try some(&g, &w, h, ids, wts, 0, 5, true)));
+        try t.expect(std.mem.eql(u16, among4, five[0..among4.len]));
         try t.expect(!std.mem.eql(u16, try some(&g, &w, h, ids, wts, 0, 6, false), try some(&g, &w, h, ids, wts, 0, 6, true)));
         const got = few_forms.count.since(was);
-        try t.expectEqual(@as(u64, @intFromBool(near)), got.nears);
+        try t.expectEqual(1, got.nears);
     }
 }
 
@@ -586,7 +573,7 @@ test "hy41_tp gpu experts: one or two layouts give the same words through vector
                 const again = try some(&g, &w, h, ids, wts, 0, rows, apart);
                 try t.expectEqualSlices(u16, again, try some(&g, &only, h, ids, wts, 0, rows, apart));
             }
-            // 5 rows of one request go to the vector units too (`forms.Form.near`).
+            // 5 rows of one request go to the vector units too.
             const reads = rows > @as(usize, if (apart) 8 else experts.vector_rows + 1);
             try t.expectEqual(reads, std.mem.eql(u16, want, try some(&g, &hollow, h, ids, wts, 0, rows, apart)));
             if (rows == 193 or rows == most) {

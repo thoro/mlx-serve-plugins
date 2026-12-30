@@ -127,6 +127,7 @@ pub const Bench = struct {
         var why: abi.Verdict = .{};
         b.t.model = table.load(&.{ .model_dir = .of(dir), .dir = &mem.packDir(), .parsed = &b.t.parsed, .stream = .{ .ctx = b.g.s.ctx }, .dist = dist }, &why) orelse {
             if (std.mem.eql(u8, why.why.slice(), "WeightLayout")) return error.WeightLayout;
+            if (std.mem.eql(u8, why.why.slice(), "HY41TP_PluginBuild_Mismatch")) return error.HY41TP_PluginBuild_Mismatch;
             if (std.mem.eql(u8, why.why.slice(), "HY41TP_ONE_EXPERTS_Mismatch")) return error.HY41TP_ONE_EXPERTS_Mismatch;
             std.debug.print("the load failed: {s}\n", .{why.why.slice()});
             return error.LoadFailed;
