@@ -6,8 +6,7 @@ const fast = @import("fast/fast.zig");
 const declined = @import("declined.zig");
 const forms = @import("forms.zig");
 const pieces = @import("pieces.zig");
-const order = @import("rows.zig");
-const Rows = order.Rows;
+const Rows = @import("rows.zig").Rows;
 const weights = @import("weights.zig");
 const Config = @import("../config.zig").Config;
 
@@ -55,8 +54,6 @@ pub const Experts = struct {
     /// `gate_up` and `down` once more, where the load has room for them.
     blocks: ?fast.experts.Blocks,
     blocks_only: bool = false,
-    /// Those blocks' scales and biases, both in one word.
-    pairs: ?fast.experts.words.Pair = null,
 
     pub fn read(r: *const Reader, i: usize) !Experts {
         const at = "model.layers.{d}.mlp.";
@@ -79,14 +76,7 @@ pub const Experts = struct {
             .close = try r.joined(at ++ "routed_expert_up_proj", at ++ "shared_experts.down_proj", .{i}, 1),
             .blocks_only = r.blocks_only,
             .blocks = blocks,
-            .pairs = if (blocks) |b| try pairsOf(r, b) else if (r.blocks_only) try pairsOf(r, .{ .gate_up = gate_up.codes(), .down = down.codes() }) else null,
         };
-    }
-
-    fn pairsOf(r: *const Reader, b: fast.experts.Blocks) !?fast.experts.words.Pair {
-        if (!fast.experts.words.wanted()) return null;
-        const gate_up = try fast.experts.words.of(r.g, b.gate_up.scales, b.gate_up.biases) orelse return null;
-        return .{ .gate_up = gate_up, .down = try fast.experts.words.of(r.g, b.down.scales, b.down.biases) orelse return null };
     }
 
     /// The router's numbers that `rows` rows read.
@@ -95,7 +85,7 @@ pub const Experts = struct {
     }
 
     pub fn codes(m: *const Experts, limit: f32) fast.experts.Weights {
-        return .{ .latent = m.latent.codes(), .shared = m.shared.codes(), .close = m.close.codes(), .gate_up = m.gate_up.codes(), .down = m.down.codes(), .bits = m.gate_up.bits, .limit = limit, .blocks = m.blocks, .blocks_only = m.blocks_only, .pairs = m.pairs };
+        return .{ .latent = m.latent.codes(), .shared = m.shared.codes(), .close = m.close.codes(), .gate_up = m.gate_up.codes(), .down = m.down.codes(), .bits = m.gate_up.bits, .limit = limit, .blocks = m.blocks, .blocks_only = m.blocks_only };
     }
 
     /// What it multiplies `rows` rows by before the experts are known.
@@ -118,15 +108,14 @@ pub fn experts(g: *Graph, cfg: *const Config, m: *const Experts, x: A, batch: *c
 /// ranks' sums must stay the same ones.
 pub fn expertsIn(g: *Graph, cfg: *const Config, m: *const Experts, x: A, batch: *const Rows, cut: *const pieces.Cut) ![pieces.most]A {
     const apart = batch.users == batch.tokens.len;
-    var made: ?fast.experts.Made = if (fast.experts.beside_router.takes(shape(x)[0])) .{ try m.latent.times(g, x), try m.shared.times(g, x) } else null;
-    const to = try routeWith(g, cfg, m, x, batch.large, if (made) |*two| two else &.{});
+    const to = try route(g, cfg, m, x, batch.large);
     if (watch) |f| try f(to.ids);
     const w = m.codes(cfg.swiglu_limit);
     if (cut.n > 1) {
-        if (try fast.experts.beforeClose(g, &w, x, to, apart, made)) |sum| return cut.times(g, &m.close, sum);
-    } else if (try fast.experts.halfWith(g, &w, x, to, apart, made)) |y| return cut.parts(g, y);
+        if (try fast.experts.beforeClose(g, &w, x, to, apart)) |sum| return cut.times(g, &m.close, sum);
+    } else if (try fast.experts.half(g, &w, x, to, apart)) |y| return cut.parts(g, y);
     declined.note(.experts, fast.experts.refusal(g.s, &w, x, to.ids, to.weights));
-    if (!m.blocks_only) return cut.parts(g, try picked(g, cfg, m, x, to, made));
+    if (!m.blocks_only) return cut.parts(g, try picked(g, cfg, m, x, to));
 
     // MLX gathers accept only ordinary rows. Finish this layer here, before another inverse can be queued.
     var tmp = g.scope();
@@ -134,7 +123,7 @@ pub fn expertsIn(g: *Graph, cfg: *const Config, m: *const Experts, x: A, batch: 
     var native = m.*;
     native.gate_up = try rowsOf(&tmp, m.gate_up);
     native.down = try rowsOf(&tmp, m.down);
-    const y = try picked(&tmp, cfg, &native, x, to, made);
+    const y = try picked(&tmp, cfg, &native, x, to);
     try kit.mlx_ops.eval(y);
     return cut.parts(g, try g.keep(y));
 }
@@ -144,10 +133,10 @@ fn rowsOf(g: *Graph, b: Matrix) !Matrix {
     return .{ .w = p.w, .s = p.scales, .b = p.biases, .bits = 4 };
 }
 
-fn picked(g: *Graph, cfg: *const Config, m: *const Experts, x: A, to: fast.experts.Route, made: ?fast.experts.Made) !A {
+fn picked(g: *Graph, cfg: *const Config, m: *const Experts, x: A, to: fast.experts.Route) !A {
     const rows = shape(x)[0];
-    const beside = if (made) |two| two[1] else try m.shared.times(g, x);
-    const low = try fast.experts.behindShared(g, if (made) |two| two[0] else try m.latent.times(g, x), beside);
+    const beside = try m.shared.times(g, x);
+    const low = try fast.experts.behindShared(g, try m.latent.times(g, x), beside);
     const sh = shape(m.gate_up.w);
     const inner = sh[2];
     const both = try (try m.gate_up.as(g, &.{ sh[0], 2 * inner })).picked(g, try g.reshape(low, &.{ rows, 1, 1, -1 }), to.ids);
@@ -174,11 +163,6 @@ fn many(g: *Graph, m: *const Experts, x: A, rows: usize, large: bool) !?A {
 
 /// Each row's experts and their weights in F32, `[rows, picks]`. The bias takes part in the choice only.
 pub fn route(g: *Graph, cfg: *const Config, m: *const Experts, x: A, large: bool) !fast.experts.Route {
-    return routeWith(g, cfg, m, x, large, &.{});
-}
-
-/// `route`, and `beside`, other products of `x`, are launched beside the router's product where that is a launch of its own.
-fn routeWith(g: *Graph, cfg: *const Config, m: *const Experts, x: A, large: bool, beside: []A) !fast.experts.Route {
     const k: c_int = @intCast(cfg.num_experts_per_tok);
     const rows: usize = @intCast(shape(x)[0]);
     if (k == fast.experts.topk and forms.few(rows)) if (m.narrow) |narrow| if (try fast.experts.routeRows(g, narrow, x, m.bias, cfg.routed_scaling_factor)) |to| {
@@ -186,15 +170,7 @@ fn routeWith(g: *Graph, cfg: *const Config, m: *const Experts, x: A, large: bool
         return to;
     };
     if (k == fast.experts.topk) if (try fast.experts.routeRow(g, m.routerOf(rows), x, m.bias, cfg.routed_scaling_factor)) |to| return to;
-    var logits = try many(g, m, x, rows, large) orelse try affinities(g, m.router, try g.astype(x, .float32));
-    if (beside.len == 2) {
-        // MLX walks a graph from its end: the last of them is launched first.
-        var stage = [_]A{ beside[0], beside[1], logits };
-        try order.together(g, &stage, &.{});
-        beside[0..2].* = stage[0..2].*;
-        logits = stage[2];
-        fast.experts.beside_router.note();
-    }
+    const logits = try many(g, m, x, rows, large) orelse try affinities(g, m.router, try g.astype(x, .float32));
     if (k == fast.experts.topk) {
         if (try fast.experts.route(g, logits, m.bias, cfg.routed_scaling_factor)) |to| return to;
         declined.note(.route, fast.experts.routeRefusal(g.s, logits, m.bias));

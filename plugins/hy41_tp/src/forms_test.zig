@@ -236,13 +236,10 @@ fn apart(g: *ops.Graph, x: A, y: A) !f32 {
     return v;
 }
 
-/// Compare against serial attention or an unchanged round. `beside`: its latent and shared products beside the router, in each layer with experts.
-/// `small`: its small products from the kept blocks, `keys`: its queries by the kept key rows, which round otherwise.
-fn expectCrowdWith(b: *Bench, behind: c_int, kind: enum { serial, beside, small, keys }) !void {
-    const lever = fast.experts.beside_router;
+/// Compare against serial attention, `small`: the packed products of the same small matrices, `keys`: attention's queries by the codes of `kv_b`.
+fn expectCrowdWith(b: *Bench, behind: c_int, kind: enum { serial, small, keys }) !void {
     const kept = fast.small_wide;
-    defer lever.on = false;
-    defer kept.on = false;
+    defer kept.refuse = false;
     const by = fast.keys;
     defer by.on = false;
     const layers = @as(*plugin.Model, @ptrCast(@alignCast(b.t.model))).base.weights.layers.len;
@@ -269,16 +266,13 @@ fn expectCrowdWith(b: *Bench, behind: c_int, kind: enum { serial, beside, small,
         var said: [2]A = undefined;
         for (&said, &caches, [_]bool{ false, true }) |*x, *cs, second| {
             fast.attn.refuse_batch = !second and kind == .serial;
-            lever.on = second and kind == .beside;
-            kept.on = second and kind == .small;
+            kept.refuse = !second and kind == .small;
             by.on = second and kind == .keys;
-            const was = lever.layers;
             const made = kept.ran;
             const keyed = by.ran;
             x.* = try b.together(&g, cs, &who, round[0], round[1]);
-            try testing.expectEqual(lever.on, lever.layers > was);
             // The rows are 20, 77 and 100. The first layer is dense: it has q_a and kv_a alone.
-            try testing.expectEqual(if (kept.on and round[0] > 1) 4 * layers - 2 else 0, kept.ran - made);
+            try testing.expectEqual(if (!kept.refuse and kind == .small and round[0] > 1) 4 * layers - 2 else 0, kept.ran - made);
             // Twenty users are two calls of the attention.
             try testing.expectEqual(if (by.on) 2 * layers else 0, by.ran - keyed);
             try ops.eval(x.*);
@@ -301,25 +295,8 @@ test "hy41_tp forms: a round of 20 users, whose attention is two calls, has the 
     try expectCrowdWith(&b, 9, .serial);
 }
 
-test "hy41_tp beside: a round of 20 users has the same words with its two small products beside the router" {
-    var b: Bench = undefined;
-    try b.open(.{ .bits = 4, .released = true }, null, null);
-    defer b.close();
-    try expectCrowdWith(&b, 9, .beside);
-}
-
-test "hy41_tp gpu beside: a round of 20 users on the GPU too, with the release's widths and 512 experts" {
-    try @import("fast/testkit.zig").needNax();
-    var b: Bench = undefined;
-    try b.openOn(@import("fast/testkit.zig").stream(), .{ .bits = 4, .released = true, .wide = true, .many = true }, null, null);
-    defer b.close();
-    try expectCrowdWith(&b, 9, .beside);
-}
-
 test "hy41_tp gpu small_wide: rounds of 77 and 100 rows read each layer's own kept blocks, one of 20 rows none, and the logits stay near" {
     try @import("fast/testkit.zig").needNax();
-    fast.small_wide.asked = true;
-    defer fast.small_wide.asked = false;
     var b: Bench = undefined;
     try b.openOn(@import("fast/testkit.zig").stream(), .{ .bits = 4, .released = true, .wide = true, .many = true }, null, null);
     defer b.close();
@@ -328,8 +305,8 @@ test "hy41_tp gpu small_wide: rounds of 77 and 100 rows read each layer's own ke
 
 test "hy41_tp gpu key rows: rounds of 20, 77 and 100 rows read each layer's own kept rows, and the logits stay near" {
     try @import("fast/testkit.zig").needNax();
-    fast.small_wide.asked = true;
-    defer fast.small_wide.asked = false;
+    fast.keys.asked = true;
+    defer fast.keys.asked = false;
     var b: Bench = undefined;
     try b.openOn(@import("fast/testkit.zig").stream(), .{ .bits = 4, .released = true, .wide = true, .many = true }, null, null);
     defer b.close();

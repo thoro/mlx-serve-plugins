@@ -1,7 +1,7 @@
 //! The products of a wide round with its small matrices (q_a, kv_a, the experts' latent rows, the shared expert's gate and up) on the matrix units, from
 //! BF16 numbers kept beside the codes: MLX makes those of the codes at each call, and cuts the inputs of so few outputs over several launches with
 //! a sum behind them. Here a threadgroup holds the parts. `router_wide`'s text, the weights in blocks of 32 outputs by 32 inputs, so that a call of
-//! the unit reads 2 KiB in a row. For the trial's lever `small_wide`; another rounding than `lane_qmm`'s, that of MLX's product.
+//! the unit reads 2 KiB in a row. Another rounding than `lane_qmm`'s, that of MLX's product.
 
 const std = @import("std");
 const kit = @import("mlx_serve");
@@ -18,32 +18,33 @@ pub const most = l.lane_rows;
 const split = 4;
 const side = 32;
 
-/// Whether the rounds ask for it. Set by a trial alone.
-pub var on = false;
 /// The products made, and the matrices held.
 pub var ran: usize = 0;
 pub var held: usize = 0;
 
-/// For tests: a load makes them without the environment's word.
-pub var asked = false;
-
-/// Whether a load makes the BF16 numbers: 1.2 GB a Mac.
-pub fn wanted() bool {
-    return asked or if (std.c.getenv("MLXTP_TRIAL")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+fn fits(n: u64, k: u64) bool {
+    return n > 0 and k > 0 and n % side == 0 and k % (128 * split) == 0;
 }
 
 /// The bytes of the BF16 numbers that a load keeps beside the `codes` bytes of the pack's 8-bit tensor `name`.
-pub fn billed(name: []const u8, codes: u64) u64 {
-    if (!wanted() or !std.mem.startsWith(u8, name, "model.layers.")) return 0;
+pub fn billed(name: []const u8, codes: u64, k: u64) u64 {
+    if (!std.mem.startsWith(u8, name, "model.layers.")) return 0;
     for ([_][]const u8{ ".q_a_proj.weight", ".kv_a_proj_with_mqa.weight", ".routed_expert_down_proj.weight", ".shared_experts.gate_proj.weight", ".shared_experts.up_proj.weight" }) |end| {
-        if (std.mem.endsWith(u8, name, end)) return 2 * codes;
+        if (!std.mem.endsWith(u8, name, end)) continue;
+        // The shared gate and up are joined before the loader checks the number of outputs.
+        const joined = std.mem.startsWith(u8, end, ".shared_experts.");
+        if (k == 0 or codes % k != 0 or !fits(codes / k * @as(u64, if (joined) 2 else 1), k)) return 0;
+        return 2 * codes;
     }
     return 0;
 }
 
 pub fn takes(rows: usize) bool {
-    return on and rows >= least and rows <= most;
+    return rows >= least and rows <= most;
 }
+
+/// Tests compare a round with the same weights in their original packed layout.
+pub var refuse = false;
 
 pub var kernel: l.Kernel = .{
     .name = "hy41tp_small_wide",
@@ -74,7 +75,7 @@ pub fn blocks(g: *l.Graph, p: l.Packed) !?Array {
     if (sh.len != 2) return null;
     const n = sh[0];
     const k = 4 * sh[1];
-    if (@rem(n, side) != 0 or @rem(k, 128 * split) != 0 or !p.has(&.{n}, k, 8)) return null;
+    if (!fits(@intCast(n), @intCast(k)) or !p.has(&.{n}, k, 8)) return null;
     const cut = try g.transpose(try g.reshape(try numbers(g, p), &.{ @divExact(n, side), side, @divExact(k, side), side }), &.{ 0, 2, 1, 3 });
     return try g.contiguous(try g.reshape(cut, &.{ n, k }));
 }
@@ -83,6 +84,7 @@ pub fn blocks(g: *l.Graph, p: l.Packed) !?Array {
 pub fn product(g: *l.Graph, w: Array, x: Array) !?Array {
     const n, const k = shape(w)[0..2].*;
     const r = shape(x)[0];
+    if (@import("builtin").is_test and refuse) return null;
     if (!takes(@intCast(r)) or !l.is(x, .bfloat16, &.{ r, k }) or !l.is(w, .bfloat16, &.{ n, k }) or !l.ready(g.s)) return null;
     const threads = 32 * split;
     const groups = @divExact(n, side) * @divTrunc(r + 31, 32);

@@ -22,9 +22,17 @@ pub var on = false;
 pub var ran: usize = 0;
 pub var held: usize = 0;
 
+/// For tests: a load keeps them without the environment's word.
+pub var asked = false;
+
+/// Whether a load keeps them.
+pub fn wanted() bool {
+    return asked or @import("../trial.zig").wanted();
+}
+
 /// The bytes that a load keeps beside the `codes` bytes of the pack's 8-bit tensor `name`.
 pub fn billed(name: []const u8, codes: u64) u64 {
-    if (!small_wide.wanted() or !std.mem.endsWith(u8, name, ".self_attn.kv_b_proj.weight")) return 0;
+    if (!wanted() or !std.mem.endsWith(u8, name, ".self_attn.kv_b_proj.weight")) return 0;
     return 2 * codes / per_head * key;
 }
 

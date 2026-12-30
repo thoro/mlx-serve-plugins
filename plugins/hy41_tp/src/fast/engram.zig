@@ -17,8 +17,6 @@ pub const most_tables = 4;
 
 /// For tests: off, one row takes the launches that serve every other call. Same words.
 pub var at_once = true;
-/// Whether several rows take the one launch of `added` too. Same words.
-pub var many_rows = false;
 
 /// `streams`: `hc.zig` does not serve what waits in them.
 pub const Refusal = enum { no_gpu, tables, streams, rows, width, formats };
@@ -132,7 +130,7 @@ pub fn gateRefusal(s: kit.mlx_ops.Stream, x: hc.Streams, v: *const Vectors, prod
     const d = shape(x.h)[2];
     const r = shape(x.h)[0];
     // The text that waits for `y` is one row's.
-    if (r != 1 and (!many_rows or x.waits)) return .rows;
+    if (r != 1 and x.waits) return .rows;
     // MLX norms a row of up to 4096 numbers in one threadgroup, four numbers a thread.
     if (d > 4096) return .width;
     for ([_]Array{ v.key_norm, v.query_norm, v.scale }) |y| if (!l.is(y, .bfloat16, &.{ hc.mult, d })) return .formats;

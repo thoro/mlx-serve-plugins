@@ -118,7 +118,7 @@ pub const Packed = struct {
         return is(p.scales, .bfloat16, shape) and is(p.biases, .bfloat16, shape);
     }
 
-    /// `x` BF16 `[R, k]` times the matrix, up to 128 rows by the kit's kernel, more by MLX. That is also the quickest for a `few` rows, whose
+    /// `x` BF16 `[R, k]` times the matrix, by the kit's kernel within `inLanes` and otherwise by MLX. That is also the quickest for a `few` rows, whose
     /// words may then round otherwise than among more. Past 128 rows most words are others in their last places than among fewer, since MLX
     /// rounds every weight to BF16 there. Two calls of the kit's kernel would keep them; by its time for 128 rows they take twice MLX's.
     pub fn times(p: Packed, g: *Graph, x: Array, bits: c_int) !Array {
@@ -141,7 +141,7 @@ pub const Packed = struct {
 
     /// Whether the kit's kernel is asked for an 8-bit product of so many rows and outputs.
     pub fn inLanes(rows: usize, outputs: usize) bool {
-        return rows > few and (rows < mlx_from or (rows <= lane_rows and outputs < mlx_outputs));
+        return rows > few and (rows < mlx_wide or (rows <= lane_rows and outputs < mlx_outputs));
     }
 
     /// `x` BF16 `[R, k]`, 2 to 8 rows, times the matrix at 8 bits: each row has the words MLX gives it alone. Null where it does not serve the call:
@@ -190,15 +190,12 @@ pub var many_kernel: Kernel = .{
     .body = @embedFile("kernels/many_row.metal"),
 };
 
-/// 8-bit products of so many rows and of `mlx_outputs` and more are MLX's, in tiles of 64 rows; past `lane_rows` all are in any case. Another
-/// rounding, the one those have: MLX makes BF16 weights of the codes first. A trial sets it (`trial.zig`).
-pub var mlx_from: usize = lane_rows + 1;
 /// The most rows that the kit's kernel takes.
 pub const lane_rows = 128;
 /// The fewest outputs of a product that MLX makes quicker inside a step: the heads' and the expert side's last. The latent query and the key/value
 /// row beside it take longer there, though each is quicker alone.
 pub const mlx_outputs = 3072;
-/// What a trial sets: the fewest rows at which a step's products of `mlx_outputs` and more were timed, and quicker by MLX at each width above.
+/// The fewest rows at which a step's products of `mlx_outputs` and more were timed, and quicker by MLX at each width above.
 pub const mlx_wide = 28;
 
 /// A load turns it on: tests and timings compile what they use.

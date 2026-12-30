@@ -44,7 +44,7 @@ pub const Cut = struct {
         const n = @min(limit, @divFloor(rows, each));
         if (n < 2) return .{};
         var c: Cut = .{ .n = @intCast(n) };
-        for (c.at[1..c.n], 1..) |*x, k| x.* = @divFloor(@divFloor(rows * @as(c_int, @intCast(k)), n) + tile / 2, tile) * tile;
+        for (c.at[1..c.n], 1..) |*x, k| x.* = @divFloor(@divFloor(rows * @as(c_int, @intCast(k)), n) + @divExact(tile, 2), tile) * tile;
         c.at[c.n] = rows;
         return c;
     }

@@ -149,8 +149,6 @@ var mix_kernel: l.Kernel = .{ .name = "hy41tp_hc_mix", .inputs = &(inputs ++ .{"
 /// The same words in less time: the squares' loop, one float a turn, is unrolled, and a slice, which lies within one stream, takes its gate once
 /// and its columns two at a time. 20 us less a launch in 16 slices, 28 to 31 in 4.
 var mix_pairs_kernel = [2]l.Kernel{ mixPairs("hy41tp_hc_mix_pairs16", "unroll(full)"), mixPairs("hy41tp_hc_mix_pairs4", "unroll_count(4)") };
-/// Whether calls of more rows than a round has, a prompt's, take them too.
-pub var prompt_pairs = false;
 const round_most = 384;
 /// Whether such a call writes the new streams over the old where `Streams.own` lets it: those lines are in the cache, a new buffer's are not. Same words.
 /// MLX is not told of that write. The order holds without it: the close reads this launch's `parts`, and the next launch on these streams the close's gates.
@@ -221,7 +219,7 @@ pub fn enterBy(g: *Graph, x: Streams, site: *const Site, eps: Eps, by: Form) !En
             const args = [_]Array{ x.y, x.norm, x.gates, x.h, e, site.mixes };
             const prompt = @max(x.pass, r) > round_most;
             // Measured with Hy4.1's streams, in 16 slices and in 4.
-            const unrolled = (x.large or (prompt_pairs and prompt)) and (slices == 16 or slices == 4) and d == 3072 and mix == 2 * mult;
+            const unrolled = (x.large or prompt) and (slices == 16 or slices == 4) and d == 3072 and mix == 2 * mult;
             const mixed: [2]Array = if (in_place and x.own and prompt and slices == 4 and d == 3072 and mix == 2 * mult) placed: {
                 placed += 1;
                 break :placed .{ x.h, (try l.launch(g, &place_kernel, &args, at, &ints, 1, .{parts}))[0] };

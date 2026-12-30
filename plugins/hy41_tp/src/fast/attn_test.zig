@@ -999,8 +999,6 @@ test "hy41_tp gpu key rows: absorb from them is as near to float64 as from the c
 
 test "hy41_tp gpu attention: absorb in fours keeps the exact query and rotary words on full and partial tiles" {
     try tk.needNax();
-    const previous = attn.absorb_four;
-    defer attn.absorb_four = previous;
     for ([_][2]c_int{ .{ 1, 16 }, .{ 3, 32 }, .{ 16, 16 }, .{ 17, 32 }, .{ 56, 32 }, .{ 905, 16 }, .{ 905, 32 } }) |shape| {
         const r, const h = shape;
         var x = try Inputs.window(@intCast(h), 1, @intCast(r), 512);
@@ -1009,12 +1007,15 @@ test "hy41_tp gpu attention: absorb in fours keeps the exact query and rotary wo
         defer g.deinit();
         var kv: [1]l.Array = undefined;
         const c = try x.call(&g, &kv);
-        attn.absorb_four = false;
-        const want = try tk.words(&g, try attn.absorb(&g, &c, r, h));
-        attn.absorb_four = true;
+        // The one-row kernel also accepts complete and partial tiles.
+        const ref = try l.launch(&g, &attn.absorb_kernel, &.{ c.q, c.kv_b.w, c.kv_b.scales, c.kv_b.biases, c.angles }, .{
+            .grid = .{ attn.latent, h, @divTrunc(r + 15, 16) },
+            .group = 64,
+        }, &.{}, 1, .{.{ &.{ r, h, attn.row_width }, .bfloat16 }});
+        const want = try tk.words(&g, ref[0]);
         try t.expectEqualSlices(u16, want, try tk.words(&g, try attn.absorb(&g, &c, r, h)));
 
-        // A wrong shift distinguishes a live trial from a comparison of the baseline with itself.
+        // A wrong shift should affect only multi-row queries.
         if (r <= 3) {
             const saved = attn.absorb_four_kernel;
             defer attn.absorb_four_kernel = saved;
