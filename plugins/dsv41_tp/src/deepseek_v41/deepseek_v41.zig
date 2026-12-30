@@ -5338,9 +5338,106 @@ test "dsv41_tp ride rounds: an expert launch of both gives the prompt and the ro
     try checkRiderExperts(false);
 }
 
-test "dsv41_tp ride half: wide B sorts the writer rows too, including across both tile boundaries" {
+test "dsv41_tp ride half: wide B sorts the writer rows too, across both tile boundaries and a two-rank exchange" {
     if (builtin.os.tag != .linux) return error.SkipZigTest;
     try checkRiderExperts(true);
+}
+
+const RiderProbe = struct {
+    in: SeqMoeIn,
+    got: A = none,
+    backs: usize = 0,
+
+    fn front(ctx: *anyopaque, _: usize) anyerror![3]A {
+        const r: *@This() = @ptrCast(@alignCast(ctx));
+        return .{ r.in.h, r.in.idx, r.in.wts };
+    }
+    fn back(ctx: *anyopaque, _: usize, y: A, _: bool) anyerror!void {
+        const r: *@This() = @ptrCast(@alignCast(ctx));
+        hold(&r.got, y);
+        r.backs += 1;
+    }
+};
+
+/// Release-format fixture on Metal. A full B plus 32 writers of four rows
+/// crosses 4096. Compare both slices to the launches with the bit off.
+pub fn checkWideRide(m: *Dsv41Model) !void {
+    const t = std.testing;
+    const total = 4096 + 32 * 4;
+    const d = m.cfg.hidden_size;
+    const ly = &m.layers[0];
+    var sc = Scope.init(t.allocator, m.s);
+    defer sc.deinit();
+    const data = try t.allocator.alloc(f32, total * d);
+    defer t.allocator.free(data);
+    var prng: std.Random.DefaultPrng = .init(4109);
+    for (data) |*x| x.* = prng.random().float(f32) - 0.5;
+    const h = try sc.astype(try sc.keep(mlx.mlx_array_new_data(data.ptr, &.{ total, ci(d) }, 2, .float32)), m.act);
+    const routes = try routePrompt(&sc, m, ly, try gateLogits(&sc, m, ly, h), none);
+    const all: SeqMoeIn = .{ .h = h, .idx = routes.idx, .wts = routes.wts };
+    try checkRideParts(m, all, .metal);
+}
+
+/// On the CPU exercise both halves of the exchange after slicing. On Metal
+/// compare the local parts in the release formats before they cross.
+fn checkRideParts(m: *Dsv41Model, all: SeqMoeIn, mode: enum { metal, converging, settled }) !void {
+    const t = std.testing;
+    const rows = 4096;
+    const writers = 32 * 4;
+    const total = rows + writers;
+    const ly = &m.layers[0];
+    var sc = Scope.init(t.allocator, m.s);
+    defer sc.deinit();
+    const mine = try all.slice(&sc, 0, rows);
+    var sp: Spans = undefined;
+    sp.L = rows;
+    sp.half = .b;
+    sp.chunk_rows = 2 * rows;
+    sp.parent_rows = null;
+    sp.expert_tail = 0;
+    sp.span = SPAN;
+    var probe: RiderProbe = .{ .in = try all.slice(&sc, rows, total) };
+    defer hold(&probe.got, none);
+    var rider: ride_rounds.Rider = .{ .ctx = &probe, .rows = writers, .front = &RiderProbe.front, .back = &RiderProbe.back };
+    try t.expect(m.rider == null);
+    defer m.rider = null;
+    const pair = struct {
+        fn agree(_: trial.Words) !void {}
+    };
+    _ = trial.begin("1");
+    defer _ = trial.begin(null);
+    try trial.begins(&.{ 1, 90817, 7321, 0, 0, 2, 1, 513 }, 0, pair.agree);
+    var prompt: [2]A = undefined;
+    var writer: [2]A = undefined;
+    for (0..2) |i| {
+        try trial.begins(&.{ 11, 12 }, 100000, pair.agree);
+        m.rider = &rider;
+        rider.next = 0;
+        prompt[i] = try halfExpertPart(&sc, m, &sp, ly, mine, null, true);
+        try t.expectEqual(i + 1, probe.backs);
+        try t.expectEqual(1, rider.next);
+        try t.expectEqual(if (i == 1) trial.bit(.ride_wide) else 0, trial.observed.took);
+        try t.expectEqual(rows, dim(prompt[i], 0));
+        try t.expectEqual(writers, dim(probe.got, 0));
+        writer[i] = try sc.slice(probe.got, 0, 0, writers);
+        if (mode != .metal) {
+            const r = seq_split.Rows.init(rows, SPAN, m.tp.rank);
+            writer[i] = try tpDecodeSum(&sc, m, writer[i]);
+            prompt[i] = try seqGatherOne(&sc, r, rows, try halfMoeSum(&sc, m, r, prompt[i], true));
+        }
+    }
+    if (mode == .converging) return;
+    if (mode == .settled) {
+        try t.expect(try nearlySame(&sc, prompt[0], prompt[1]));
+        try t.expect(try nearlySame(&sc, writer[0], writer[1]));
+        const shifted = try sc.concat(&.{ try sc.slice(prompt[1], 0, rows - 1, rows), try sc.slice(writer[1], 0, 0, writers - 1) }, 0);
+        try t.expect(!try nearlySame(&sc, shifted, writer[0]));
+        return;
+    }
+    for ([_][2]A{ prompt, writer }, [_]usize{ rows, writers }) |out, n| {
+        const diff = try dkern.moe_nax.compare(&sc, out[0], out[1], n, m.cfg.hidden_size);
+        try t.expect(diff.worst < 0.01 and diff.control > 0.5);
+    }
 }
 
 fn checkRiderExperts(comptime wide: bool) !void {
@@ -5380,21 +5477,7 @@ fn checkRiderExperts(comptime wide: bool) !void {
     m.moe_rows = 4;
     m.batch = .{};
     m.dec.moe_fp4 = std.mem.zeroes(dkern.moe_fp4.Kernels);
-    const Round = struct {
-        in: SeqMoeIn,
-        got: A = none,
-        backs: usize = 0,
-
-        fn front(ctx: *anyopaque, _: usize) anyerror![3]A {
-            const r: *@This() = @ptrCast(@alignCast(ctx));
-            return .{ r.in.h, r.in.idx, r.in.wts };
-        }
-        fn back(ctx: *anyopaque, _: usize, y: A, _: bool) anyerror!void {
-            const r: *@This() = @ptrCast(@alignCast(ctx));
-            hold(&r.got, y);
-            r.backs += 1;
-        }
-    };
+    const Round = RiderProbe;
     defer ride_rounds.setHalf(false);
     if (wide) {
         // Same prompt widths as the release, small f32 banks. Answer the
@@ -5411,7 +5494,7 @@ fn checkRiderExperts(comptime wide: bool) !void {
         defer _ = mlx.mlx_fast_metal_kernel_free(m.moe_act_kernel);
         m.moe_combine_kernel = try buildKernel("dsv41tp_moe_combine", &MOE_COMBINE_INS, &.{"out"}, MOE_COMBINE_SOURCE, "");
         defer _ = mlx.mlx_fast_metal_kernel_free(m.moe_combine_kernel);
-        const count = 3456;
+        const count = 4096 + 128;
         var routes: [count * 2]i32 = undefined;
         for (&routes, 0..) |*e, i| e.* = @intCast((i / 2 + i % 2 * 3) % 4);
         const all: SeqMoeIn = .{ .h = try drawn(&sc, &rng, &.{ count, 8 }), .idx = try sc.ints(&routes, &.{ count, 2 }), .wts = try drawn(&sc, &rng, &.{ count, 2 }) };
@@ -5421,11 +5504,17 @@ fn checkRiderExperts(comptime wide: bool) !void {
         forms.set(true);
         defer forms.set(false);
         for ([_]usize{ 3000, 3841, 6145, 6407, 6417 }) |n| try t.expectEqual(null, shortCut(&geometry, n, SPAN));
-        for ([_]usize{ 3840, 4096, 4200, 6000, 6143, 6245 }, [_]usize{ 96, 112, 128, 128, 128, 128 }) |parent, writers| {
-            const rows = parent - (shortCut(&geometry, parent, SPAN) orelse return error.ExpectedShortCut);
+        for ([_]usize{ 3840, 4096, 4200, 6000, 6143, 6245, 7000, 8128, 8192 }, [_]usize{ 96, 112, 128, 128, 128, 128, 112, 128, 128 }) |parent, writers| {
+            const short = shortCut(&geometry, parent, SPAN);
+            try t.expectEqual(parent < 6417, short != null);
+            const rows = parent - (short orelse stockHalfCut(&geometry, parent, SPAN) orelse return error.ExpectedCut);
+            const width = if (short != null) rows else halfExpertWidth(&geometry, rows, SPAN);
+            if (short == null) try t.expectEqual(4096, width);
             var sp: Spans = undefined;
             sp.L = rows;
-            sp.parent_rows = parent;
+            sp.half = .b;
+            sp.chunk_rows = parent;
+            sp.parent_rows = if (short != null) parent else null;
             sp.expert_tail = 0;
             sp.span = SPAN;
             const mine = try all.slice(&sc, 0, rows);
@@ -5437,15 +5526,25 @@ fn checkRiderExperts(comptime wide: bool) !void {
             const ly = &layers[0];
             const prompt = try moePartial(&sc, &m, ly, mine.h, mine.idx, mine.wts);
             const writer = try moePartial(&sc, &m, ly, round.in.h, round.in.idx, round.in.wts);
+            defer _ = trial.begin(null);
             for ([_]bool{ false, true }) |join| {
                 ride_rounds.setHalf(join);
+                if (short == null) {
+                    const pair = struct {
+                        fn agree(_: trial.Words) !void {}
+                    };
+                    _ = trial.begin("1");
+                    try trial.begins(&.{ 1, 90817, 7321, 0, 0, 1, if (join) 513 else 1 }, 0, pair.agree);
+                }
                 rider.next = 0;
                 round.backs = 0;
                 var heads: std.ArrayList(A) = .empty;
                 defer heads.deinit(sc.a);
                 const out = try halfExpertPart(&sc, &m, &sp, ly, mine, &heads, true);
                 try t.expectEqual(1, heads.items.len);
-                try t.expectEqual(2 * (rows + if (join) writers else 0), dim(heads.items[0], 0));
+                const grew = join and rows + writers > width;
+                try t.expectEqual(2 * (if (grew) rows + writers else width), dim(heads.items[0], 0));
+                try t.expectEqual(if (grew and short == null) trial.bit(.ride_wide) else 0, trial.observed.took);
                 try t.expectEqual(1, rider.next);
                 try t.expectEqual(1, round.backs);
                 try t.expect(try nearlySame(&sc, out, prompt));
@@ -5455,6 +5554,22 @@ fn checkRiderExperts(comptime wide: bool) !void {
                 try t.expect(!try nearlySame(&sc, shifted, writer));
             }
         }
+        // Same inputs on both ranks, different banks. Exercise the peer sum,
+        // row ownership, gather and the rider's reduction with each mask.
+        const Pair = struct {
+            model: *Dsv41Model,
+            inputs: SeqMoeIn,
+
+            pub fn run(p: @This(), rank: u32, settled: bool) !void {
+                const banks = p.model.layers;
+                defer p.model.layers = banks;
+                p.model.layers = banks[rank..][0..1];
+                p.model.tp.rank = rank;
+                try checkRideParts(p.model, p.inputs, if (settled) .settled else .converging);
+            }
+        };
+        m.n_layers = 1;
+        try @import("../pair_test.zig").cpuExchange(s, Pair{ .model = &m, .inputs = all });
         try t.expectEqual(0, answers.strangers);
         return;
     }
@@ -7954,20 +8069,25 @@ fn seqExpertGroups(sc: *Scope, m: *const Dsv41Model, sp: *const Spans, ly: *cons
 }
 
 /// `heads`: see `moePrefillHeads`. Only B may take the round, in its padding,
-/// in a retained tail, or by extending a short cut's expert call when opted in.
+/// in a retained tail, or by extending its expert call when opted in.
 fn halfExpertPart(sc: *Scope, m: *const Dsv41Model, sp: *const Spans, ly: *const Layer, in: SeqMoeIn, heads: ?*std.ArrayList(A), rides: bool) !A {
     const rows = sp.L - sp.expert_tail;
     const width = if (sp.parent_rows != null) rows else halfExpertWidth(m, rows, sp.span);
     if (rides) if (m.rider) |r| if (sp.expert_tail == 0) {
         // The extra rows change only the local sort and products. Slice them
         // off again before B's original scatter. Both sums keep their order.
-        const joint = if (sp.parent_rows) |parent| ride_rounds.halfWidth(parent, rows, r.rows, m.moe_rows) else width;
+        const joint = if (sp.parent_rows) |parent|
+            ride_rounds.halfWidth(parent, rows, r.rows, m.moe_rows)
+        else if (sp.half == .b)
+            ride_rounds.wideWidth(sp.chunk_rows, width, rows, r.rows, m.moe_rows)
+        else
+            width;
         const fits = joint >= rows + r.rows;
         const none_of_it: SeqMoeIn = try in.slice(sc, 0, 0);
         const j = try Joined.of(sc, m, ly, if (fits) in else none_of_it);
         if (j.rider != null and fits) {
             const all = try moePartialHeads(sc, m, ly, try padRows(sc, j.in.h, joint), try padRows(sc, j.in.idx, joint), try padRows(sc, j.in.wts, joint), heads);
-            if (sp.parent_rows != null) ride_rounds.noteHalf(j.own, r.rows);
+            if (sp.parent_rows != null) ride_rounds.noteHalf(j.own, r.rows) else if (joint > width) trial.note(.ride_wide);
             return j.part(sc, all, false);
         }
         // No room: the round's rows run on a step's launches, as they do alone.

@@ -840,6 +840,7 @@ pub fn promptEnd(comptime P: type, comptime pack: anytype) !void {
     defer rig.close();
     try checkPromptEnd(rig.m.mdl);
     try checkPromptNax(rig.m.mdl);
+    try dsv41.checkWideRide(rig.m.mdl);
     defer few_rows.set(false);
     const wide = std.mem.indexOfScalar(usize, &lens, 40).?;
     var out: [2][]const f32 = undefined;

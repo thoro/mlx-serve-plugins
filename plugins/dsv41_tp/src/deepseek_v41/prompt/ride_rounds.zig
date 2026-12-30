@@ -82,6 +82,14 @@ pub fn halfWidth(parent: usize, rows: usize, writers: usize, limit: usize) usize
     return rows + writers;
 }
 
+/// A wide cut already admits writers that fit in its padding. Only extend B
+/// when those rows would otherwise run apart. Never shrink a padded launch.
+pub fn wideWidth(chunk: ?usize, width: usize, rows: usize, writers: usize, limit: usize) usize {
+    const parent = chunk orelse return width;
+    if (writers <= width - rows or writers > @min(parent, limit) -| rows) return width;
+    return if (trial.enabled(.ride_wide, false)) rows + writers else width;
+}
+
 pub fn noteHalf(rows: usize, writers: usize) void {
     trial.note(.ride_half);
     if (half_layers.fetchAdd(1, .monotonic) == 0)
@@ -103,6 +111,40 @@ test "dsv41_tp ride half: extending B is a separate opt-in and never admits a ro
     try std.testing.expectEqual(0, configureHalf("0"));
     try std.testing.expectEqual(unknown, configureHalf("2"));
     try std.testing.expect(!half);
+}
+
+test "dsv41_tp ride wide: only a shortage of padding within both bounds, independent of short cuts" {
+    const t = std.testing;
+    const pair = struct {
+        fn agree(_: trial.Words) !void {}
+        fn refuse(_: trial.Words) !void {
+            return error.RanksDiffer;
+        }
+    };
+    defer _ = trial.begin(null);
+    try t.expectEqual(512, trial.bit(.ride_wide));
+    _ = trial.begin("1");
+    const control = [_]u32{ 1, 90817, 7321, 0, 0, 4, 513, 65, 577, 32769 };
+    try t.expectError(error.RanksDiffer, trial.begins(&control, 0, pair.refuse));
+    try t.expectEqual(4096, wideWidth(8192, 4096, 4096, 112, 8192));
+    try trial.begins(&control, 0, pair.agree);
+    for ([_]bool{ true, false, true, false }, [_]bool{ false, true, true, false }) |wide_on, short_on| {
+        try trial.begins(&.{ 11, 12 }, 30000, pair.agree);
+        const want: usize = if (wide_on) 4208 else 4096;
+        try t.expectEqual(want, wideWidth(8192, 4096, 4096, 112, 8192));
+        try t.expectEqual(want, wideWidth(4208, 4096, 4096, 112, 4208));
+        try t.expectEqual(4096, wideWidth(4207, 4096, 4096, 112, 8192));
+        try t.expectEqual(4096, wideWidth(8192, 4096, 4096, 112, 4207));
+        try t.expectEqual(4096, wideWidth(null, 4096, 4096, 112, 8192));
+        try t.expectEqual(4096, wideWidth(7000, 4096, 3672, 112, 8192));
+        try t.expectEqual(4096, wideWidth(8080, 4096, 3984, 112, 8192));
+        try t.expectEqual(8192, wideWidth(16384, 8192, 8192, 112, 8192));
+        try t.expectEqual(16384, wideWidth(32768, 16384, 16384, 112, 8192));
+        try t.expectEqual(@as(usize, if (short_on) 2264 else 2152), halfWidth(4200, 2152, 112, 8192));
+        try t.expectEqual(0, trial.observed.took);
+    }
+    _ = trial.begin(null);
+    try t.expectEqual(4096, wideWidth(8192, 4096, 4096, 112, 8192));
 }
 
 /// Whether a prompt's last chunk of `rows` rows asks for a round of `writers` requests.
