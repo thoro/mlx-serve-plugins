@@ -1,63 +1,77 @@
-//! The first Engram table's codes stay in the page cache only while nothing else needs the memory (`Table.holdCodes`). Under 32 agents macOS drops a
-//! part of them, and from then on every round and prompt that finds more than 3 of 64 rows gone reads all its rows from the file, one call a row. Nothing
-//! brings the lost part back: a row read again brings its own page alone. With this setting the thread that read the table at load stays, looks when a
-//! reader found rows gone, and reads the lost pages again where the table has room beside all memory in use. The same bytes from either place, so the
-//! ranks need not have the same setting.
-//! It stands still while a reader is at work, and ends where the memory in use leaves no room for the table any more.
-//! `DSV41TP_TABLE_BACK`, 0 unless set, 1 to turn it on; in a trial bit 4.
-
+//! When a reader finds too many missing pages in the first Engram table, the thread that loaded it
+//! reads back the missing pages. Readers take priority. Each rank checks its own available memory.
 const std = @import("std");
-const log = @import("mlx_serve").log;
-const trial = @import("trial.zig");
+const mlx = @import("mlx_serve").mlx;
 
-/// Written at load, before the table's thread starts.
-var setting = false;
-/// What the inference thread last said to the readers' threads (`arm`).
-var armed: std.atomic.Value(bool) = .init(false);
+/// Leave space for the first table in the page cache. The server may have raised the pool to 16 GiB
+/// for a tensor group. Respect an explicit host setting and never raise a smaller limit.
+pub const Pool = struct {
+    previous: ?usize = null,
+    const cap = 8 << 30;
+
+    pub fn limit() Pool {
+        if (comptime !@import("builtin").os.tag.isDarwin()) return .{};
+        return lower(std.c.getenv("MLX_SERVE_CACHE_LIMIT") != null, mlx.mlx_set_cache_limit);
+    }
+
+    fn lower(explicit: bool, comptime setLimit: anytype) Pool {
+        if (explicit) return .{};
+        var before: usize = 0;
+        if (setLimit(&before, cap) != 0) return .{};
+        if (before > cap) return .{ .previous = before };
+        if (before < cap) {
+            var ignored: usize = 0;
+            _ = setLimit(&ignored, before);
+        }
+        return .{};
+    }
+
+    pub fn restore(self: Pool) void {
+        self.finish(mlx.mlx_set_cache_limit);
+    }
+
+    fn finish(self: Pool, comptime setLimit: anytype) void {
+        const previous = self.previous orelse return;
+        var current: usize = 0;
+        if (setLimit(&current, previous) != 0 or current == cap) return;
+        // A later owner changed the limit while this model was loaded.
+        var ignored: usize = 0;
+        _ = setLimit(&ignored, current);
+    }
+};
+
+test "dsv41_tp table back: the tensor pool is capped at eight GiB for the load unless the host chose its size" {
+    const t = std.testing;
+    const Fake = struct {
+        var current: usize = 0;
+        var calls: usize = 0;
+        fn swap(old: *usize, next: usize) c_int {
+            calls += 1;
+            old.* = current;
+            current = next;
+            return 0;
+        }
+    };
+    for ([_]usize{ 0, 4 << 30, 8 << 30, 16 << 30 }) |bytes| for ([_]bool{ true, false }) |explicit| {
+        Fake.current = bytes;
+        Fake.calls = 0;
+        const pool = Pool.lower(explicit, Fake.swap);
+        try t.expectEqual(if (explicit) bytes else @min(bytes, 8 << 30), Fake.current);
+        pool.finish(Fake.swap);
+        try t.expectEqual(bytes, Fake.current);
+        if (explicit) try t.expectEqual(0, Fake.calls);
+    };
+    Fake.current = 16 << 30;
+    const pool = Pool.lower(false, Fake.swap);
+    Fake.current = 4 << 30;
+    pool.finish(Fake.swap);
+    try t.expectEqual(4 << 30, Fake.current);
+}
+
 /// Readers of table rows at work.
 var readers: std.atomic.Value(u32) = .init(0);
-/// Pages came back since the inference thread last asked.
-var came: std.atomic.Value(bool) = .init(false);
 /// Readers that found more rows gone than the mapping is worth, since the thread last looked.
 var gone: std.atomic.Value(u32) = .init(0);
-
-/// Anything but 0 and 1 is off and said so: the table is then held as before.
-pub fn parse(text: ?[]const u8) !bool {
-    const t = text orelse return false;
-    return 1 == std.fmt.parseInt(u1, t, 10) catch return error.Dsv41TpTableBack;
-}
-
-/// Reads the variable; the load calls it before the table's thread starts.
-pub fn read() void {
-    const v = std.c.getenv("DSV41TP_TABLE_BACK");
-    set(parse(if (v) |p| std.mem.span(p) else null) catch blk: {
-        log.warn("[dsv41-engram] DSV41TP_TABLE_BACK is neither 0 nor 1: the first table is not read back\n", .{});
-        break :blk false;
-    });
-}
-
-pub fn set(to: bool) void {
-    setting = to;
-    armed.store(to, .release);
-    gone.store(0, .monotonic);
-    came.store(false, .monotonic);
-}
-
-/// Whether the table's thread stays after the load.
-pub fn stays() bool {
-    return setting or trial.listens();
-}
-
-/// On the inference thread, as a round's or a prompt's readers start: the trial's mask is that thread's own.
-pub fn arm() void {
-    const now = trial.enabled(.table_back, setting);
-    armed.store(now, .release);
-    if (now and came.swap(false, .monotonic)) trial.note(.table_back);
-}
-
-pub fn on() bool {
-    return armed.load(.acquire);
-}
 
 pub fn enter() void {
     _ = readers.fetchAdd(1, .acquire);
@@ -69,11 +83,6 @@ pub fn leave() void {
 
 pub fn reading() bool {
     return readers.load(.acquire) != 0;
-}
-
-/// Pages were read again: the next round or prompt says so in `took`.
-pub fn back() void {
-    came.store(true, .monotonic);
 }
 
 /// A reader found rows gone. On the reader's thread, so no more than a count.
@@ -100,11 +109,7 @@ pub fn pause(last: i64, since: i64) i64 {
     return if (since > 4 * last) least_ms else @min(2 * last, most_ms);
 }
 
-test "dsv41_tp table back: off unless set to 1, a wrong value refused; room beside the memory in use; rarer looks while the rows go again" {
-    try std.testing.expect(!try parse(null));
-    try std.testing.expect(!try parse("0"));
-    try std.testing.expect(try parse("1"));
-    for ([_][]const u8{ "", "2", "yes" }) |bad| try std.testing.expectError(error.Dsv41TpTableBack, parse(bad));
+test "dsv41_tp table back: leave room beside the memory in use and back off while pages keep disappearing" {
     const gb = 1_000_000_000;
     try std.testing.expect(fits(49 * gb, 220 * gb, 275 * gb));
     try std.testing.expect(!fits(49 * gb, 223 * gb, 275 * gb));
@@ -119,31 +124,9 @@ test "dsv41_tp table back: off unless set to 1, a wrong value refused; room besi
     try std.testing.expectEqual(least_ms, pause(p, 4 * p + 1));
 }
 
-test "dsv41_tp table back: in a trial only the rounds with bit 4 ask, and the round behind the pages' return says so" {
+test "dsv41_tp table back: reports coalesce and the last reader releases the worker" {
     const t = std.testing;
-    defer set(false);
-    defer _ = trial.begin(null);
-    set(false);
-    _ = trial.begin(null);
-    arm();
-    try t.expect(!stays() and !on());
-    _ = trial.begin("1");
-    arm();
-    // Before the first control the setting holds.
-    try t.expect(stays() and !on());
-    const base = trial.bit(.index_shared);
-    const agreed = struct {
-        fn all(_: trial.Words) anyerror!void {}
-    }.all;
-    try trial.begins(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 2, base | trial.bit(.table_back), base }, 0, agreed);
-    for (0..6) |i| {
-        trial.round(28);
-        if (i >= 3) back();
-        arm();
-        try t.expectEqual(i % 2 == 0, on());
-        // Rounds 3 and 5 have the bit off: what came back there is told by the next round that has it.
-        try t.expectEqual(if (i == 4) trial.bit(.table_back) else 0, trial.observed.took);
-    }
+    note();
     note();
     try t.expect(asked() and !asked());
     enter();

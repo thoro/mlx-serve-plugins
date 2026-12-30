@@ -1,7 +1,6 @@
 //! What a round of many requests takes by its rows and requests, learned from the rounds this server runs, MLX-free. The matrix unit works in
 //! tiles of 16 rows: on two M5 Ultra with 28 requests a row inside a tile cost nothing that could be measured, the first one past it 8.5 ms.
-//! `round.toStep` weighs drafts against that staircase. `DSV41TP_ROW_STEPS`, 1 unless set, 0 for the widths of the rule before; both Macs must have
-//! the same.
+//! `round.toStep` weighs drafts against that staircase.
 //!
 //! Both ranks must hold the same price to the bit, and their clocks differ. Each rank's time of a round crosses in three bytes that the first
 //! table's exchange of the next round leaves free (`tell`, `told`), and both learn rank 0's. The price belongs to the loaded model: another load
@@ -10,33 +9,14 @@
 const std = @import("std");
 const kit = @import("mlx_serve");
 const rounds = kit.spec.rounds;
-const narrow = @import("narrow.zig");
 const round_forms = @import("round_forms.zig");
 
 /// Rows a step holds.
 pub const tile = 16;
 /// The fewest requests whose rounds are priced even with low_steps off.
 pub const least = 17;
-/// What the ranks compare for a setting that is neither 0 nor 1.
-pub const unknown = narrow.unknown;
-
-var setting = false;
-
-/// Reads the variable; the load calls it before the ranks compare.
-pub fn read() u8 {
-    const v = std.c.getenv("DSV41TP_ROW_STEPS");
-    set(false);
-    set(narrow.parse(if (v) |p| std.mem.span(p) else null) catch return unknown);
-    return @intFromBool(setting);
-}
-
-/// For tests.
-pub fn set(to: bool) void {
-    setting = to;
-}
-
 pub fn serves(slots: usize) bool {
-    return setting and (slots >= least or (slots >= 13 and round_forms.on(.low_steps)));
+    return slots >= least or (slots >= 13 and round_forms.on(.low_steps));
 }
 
 const parts = 4;
@@ -233,20 +213,14 @@ pub const Machine = struct {
 };
 
 test "dsv41_tp row steps: low_steps extends the enabled rule from 17 requests down to 13" {
-    defer set(false);
     defer round_forms.use(round_forms.all);
-    for ([_]bool{ false, true }) |on| {
-        set(on);
-        round_forms.use(round_forms.all);
-        for (0..33) |n| try testing.expectEqual(on and n >= 13, serves(n));
-        round_forms.use(0);
-        for (0..33) |n| try testing.expectEqual(on and n >= 17, serves(n));
-    }
+    round_forms.use(round_forms.all);
+    for (0..33) |n| try testing.expectEqual(n >= 13, serves(n));
+    round_forms.use(0);
+    for (0..33) |n| try testing.expectEqual(n >= 17, serves(n));
 }
 
 test "dsv41_tp row steps: the first rounds at 13 to 16 seed the price before a width can change" {
-    set(true);
-    defer set(false);
     for (13..least) |n| {
         try testing.expect(serves(n));
         var p: Price = .{};

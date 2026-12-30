@@ -8,7 +8,6 @@
 //! copied_from: mlx-serve src/plugins/deepseek_v41/deepseek_v41.zig at 60ae12c3 (`draftBatchedUnder`, adapted).
 
 const std = @import("std");
-const trial = @import("trial.zig");
 const drawn = @import("drawn.zig");
 const kit = @import("mlx_serve");
 const mlx = kit.mlx;
@@ -349,59 +348,13 @@ fn propose(m: *Model, gpa: std.mem.Allocator, states: []const *State, first: []c
     const known = try sc.ints(ids[0 .. N * B], &.{ci(N * B)});
     const all = if (free) |f| (if (B == 1) f.id else try sc.concat(&.{ f.id, try sc.slice(known, 0, 1, B) }, 0)) else known;
     const emb = try m.embed.rows(&sc, all, m.act);
-    const h = try stream(&sc, m, states, emb, if (free) |f| f.pos else null, asLayers(m, states, N * B));
-    return sc.out(try pickIds(&sc, m, h, if (free) |f| f.id else try sc.ints(@ptrCast(first), &.{ci(N)}), plan));
-}
-
-/// The collapsed stream the stages leave of the draft rows' embeddings. `layered`: by `layerStages`.
-pub fn stream(sc: *Scope, m: *Model, states: []const *State, emb: A, end: ?A, layered: bool) !A {
-    const n = dim(emb, 0);
-    var x = try sc.broadcast(try sc.expand(emb, 1), &.{ ci(n), ci(m.cfg.dsv4_hc_mult), ci(m.cfg.hidden_size) });
-    if (layered) return layerStages(sc, m, states, emb, x);
-    var pre = try dsv41.onehotPre(sc, m, n);
-    for (m.dspark.?.stages, 0..) |*ly, si| {
-        x = try stage(sc, m, ly, states, si, x, &pre, end);
+    var x = try sc.broadcast(try sc.expand(emb, 1), &.{ ci(N * B), ci(c.dsv4_hc_mult), ci(c.hidden_size) });
+    var pre = try dsv41.onehotPre(&sc, m, N * B);
+    for (d.stages, 0..) |*ly, si| {
+        x = try stage(&sc, m, ly, states, si, x, &pre, if (free) |f| f.pos else null);
         try dsv41.asyncEvalAll(&.{ x, pre });
     }
-    return dsv41.hcCollapse(sc, x, pre);
-}
-
-/// Whether a group's `n` draft rows run as the trunk's wide layers do (`layerStages`). Both ranks hold the same kernels.
-fn asLayers(m: *const Model, states: []const *State, n: usize) bool {
-    return states.len > 1 and batch.mixesBeside(&m.batch, n) and m.batch.rope != null and m.batch.kv_row != null and
-        round_forms.on(.draft_layers);
-}
-
-/// The stages over a wide group's draft rows, their collapsed stream returned. A stream's mix starts while the link sums
-/// the part before it, and one launch adds the sum and norms what comes next. `copies`: the stream, `emb` in every lane.
-fn layerStages(sc: *Scope, m: *Model, states: []const *State, emb: A, copies: A) !A {
-    const stages = m.dspark.?.stages;
-    const eps = try dsv41.hcEps(sc, m);
-    const pos = try blockPositions(sc, states, @divExact(dim(emb, 0), states.len));
-    var whole = mlx.mlx_array_new();
-    var x = try sc.res(mlx.mlx_contiguous(&whole, copies, false, sc.s), &whole);
-    // Every copy of the stream starts as the embedding.
-    var h = try sc.rms(emb, stages[0].attn_norm, m.cfg.rms_norm_eps);
-    for (stages, 0..) |*ly, si| {
-        const roped = try dsv41.rowsRoped(sc, m, ly, m.rope_plain.fwd, h, pos);
-        const ao = try wideHeads(sc, m, ly, states, si, roped orelse try dsv41.qkvRows(sc, m, ly, h), roped != null, pos);
-        var sa: dsv41.Split = undefined;
-        const y = try batch.sumAndMix(sc, m, try sc.astype(ao, m.act), x, &ly.hc_attn, &sa, false);
-        const mid = try dsv41.hcExpandNormLaunch(sc, m, x, y, &sa, sa.pre, ly.ffn_norm, eps);
-        const experts = try stageExperts(sc, m, ly, states.len, mid.h);
-        var sf: dsv41.Split = undefined;
-        const mixed = try batch.sumAndMix(sc, m, try sc.astype(experts, m.act), mid.x1, &ly.hc_ffn, &sf, false);
-        if (si + 1 == stages.len) {
-            x = try dsv41.hcExpand(sc, mid.x1, mixed, &sf);
-            try dsv41.asyncEvalAll(&.{ x, sf.pre });
-            return dsv41.hcCollapse(sc, x, sf.pre);
-        }
-        const next = try dsv41.hcExpandNormLaunch(sc, m, mid.x1, mixed, &sf, sf.pre, stages[si + 1].attn_norm, eps);
-        x = next.x1;
-        h = next.h;
-        try dsv41.asyncEvalAll(&.{ x, h });
-    }
-    unreachable;
+    return sc.out(try pickIds(&sc, m, try dsv41.hcCollapse(&sc, x, pre), if (free) |f| f.id else try sc.ints(@ptrCast(first), &.{ci(N)}), plan));
 }
 
 /// Waits for a group's words. `blocks` has an entry for each of its slots, null where the block is no longer wanted.
@@ -424,7 +377,8 @@ fn stage(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si: us
     const y = try dsv41.tpSum(sc, m, ao);
     const pf = try dsv41.hcExpandPreNorm(sc, m, x, y, &sa, sa.pre, &ly.hc_ffn, ly.ffn_norm);
     pre.* = pf.sp.pre;
-    const mixed = try dsv41.tpSum(sc, m, try stageExperts(sc, m, ly, states.len, pf.h));
+    const experts = try stageExperts(sc, m, ly, states.len, pf.h);
+    const mixed = try dsv41.tpSum(sc, m, experts);
     return dsv41.hcExpand(sc, pf.x1, mixed, &pf.sp);
 }
 
@@ -435,9 +389,9 @@ fn stageExperts(sc: *Scope, m: *Model, ly: *const Layer, slots: usize, h: A) !A 
     return stageRouted(sc, m, ly, slots, h, routes.idx, routes.wts);
 }
 
-/// Whether a trial sends the experts of a stage's `rows` rows of `slots` requests through the trunk's narrow launches. The same on every rank.
+/// Whether the experts of a stage's `rows` rows of `slots` requests use the trunk's narrow launches. The same on every rank.
 pub fn fusedStage(slots: usize, rows: usize) bool {
-    return slots >= 1 and slots <= 4 and rows >= 1 and rows <= moe_fp4.few_rows and trial.enabled(.lone_round, false);
+    return slots >= 1 and slots <= 4 and rows >= 1 and rows <= moe_fp4.few_rows;
 }
 
 var stage_logged = false;
@@ -446,23 +400,18 @@ var stage_logged = false;
 pub fn stageRouted(sc: *Scope, m: *Model, ly: *const Layer, slots: usize, h: A, idx: A, wts: A) !A {
     const rows = dim(h, 0);
     if (fusedStage(slots, rows)) if (try moe_fp4.fused(sc, m, m.dec.moe_fp4, ly, h, idx, wts, &m.tp_units[rows - 1], none)) |y| {
-        trial.note(.lone_round);
         if (!stage_logged) log.info("[dsv41-lone] a stage's experts of {d} rows on the trunk's launches\n", .{rows});
         stage_logged = true;
         return y;
     };
+    return stagePartial(sc, m, ly, slots, h, idx, wts);
+}
+
+/// The separate products for other widths and for layers without the narrow format.
+pub fn stagePartial(sc: *Scope, m: *Model, ly: *const Layer, slots: usize, h: A, idx: A, wts: A) !A {
     const act = if (slots == 1) m.batch.draft_act else null;
     const fused = if (act) |*a| try a.partial(sc, ly, h, idx, wts) else null;
     return fused orelse try dsv41.moePartial(sc, m, ly, h, idx, wts);
-}
-
-/// The position of every row of the slots' draft blocks.
-fn blockPositions(sc: *Scope, states: []const *State, B: usize) !A {
-    var positions: [round.max_slots * round.max_drafts]i32 = undefined;
-    for (states, 0..) |st, i| {
-        for (positions[i * B ..][0..B], 0..) |*p, j| p.* = ci(st.n + j);
-    }
-    return sc.ints(positions[0 .. states.len * B], &.{ci(states.len * B)});
 }
 
 /// Draft positions are contiguous within each slot. A launch can cross a slot boundary,
@@ -495,7 +444,18 @@ fn attention(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si
         separate.q_kv = null;
         break :blk try dsv41.qkvRows(sc, m, if (wide) ly else &separate, pa.h);
     };
-    if (wide) return wideHeads(sc, m, ly, states, si, rows, false, try blockPositions(sc, states, B));
+    if (wide) {
+        var positions: [round.max_slots * round.max_drafts]i32 = undefined;
+        for (states, 0..) |st, i| {
+            for (positions[i * B ..][0..B], 0..) |*p, j| p.* = ci(st.n + j);
+        }
+        const pos = try sc.ints(positions[0..n], &.{ci(n)});
+        const q = try dsv41.ropeQatOn(sc, m, m.batch.rope.?, rows.q, m.rope_plain.fwd, pos, 1.0, null, null);
+        const kv = try dsv41.kvRowOn(sc, m, m.batch.kv_row.?, ly, m.rope_plain.fwd, rows.kv, pos);
+        const normalized = try groupHeads(sc, m, ly, states, si, q, kv, B);
+        const joined = try dsv41.ropeQatOn(sc, m, m.batch.rope.?, normalized, m.rope_plain.inv, pos, 1.0, null, null);
+        return dsv41.attnOutRoped(sc, m, ly, joined);
+    }
     var blocks: [round.max_slots]Scores = undefined;
     for (states, blocks[0..states.len], 0..) |st, *block, i| {
         const mine: dsv41.Proj = if (states.len == 1) rows else .{
@@ -532,43 +492,9 @@ fn attention(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si
     return dsv41.attnOutRoped(sc, m, ly, joined);
 }
 
-/// This rank's part of a wide group's attention from its rows' queries and keys. `roped`: the queries are at `pos` already.
-fn wideHeads(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si: usize, rows: dsv41.Proj, roped: bool, pos: A) !A {
-    const B = @divExact(dim(rows.q, 0), states.len);
-    const q = if (roped) rows.q else try dsv41.ropeQatOn(sc, m, m.batch.rope.?, rows.q, m.rope_plain.fwd, pos, 1.0, null, null);
-    const kv = try dsv41.kvRowOn(sc, m, m.batch.kv_row.?, ly, m.rope_plain.fwd, rows.kv, pos);
-    if (draftGroups(m, ly, states, q)) |groups| {
-        const raw = try groupHeads(sc, m, ly, states, si, q, kv, B, .float32);
-        const heads = try groupedRope(sc, m, raw, pos, groups);
-        grouped_out +|= 1;
-        return m.batch.wide_proj.?.both(sc, &ly.wo_a, &ly.wo_b, heads);
-    }
-    const normalized = try groupHeads(sc, m, ly, states, si, q, kv, B, m.act);
-    const joined = try dsv41.ropeQatOn(sc, m, m.batch.rope.?, normalized, m.rope_plain.inv, pos, 1.0, null, null);
-    return dsv41.attnOutRoped(sc, m, ly, joined);
-}
-
-/// Wide groups' stages whose output product took the queries' groups in one piece. For tests.
-pub var grouped_out: u32 = 0;
-
-/// A single length keeps the F32 result in one piece. Other lengths use the usual BF16 join.
-fn draftGroups(m: *const Model, ly: *const Layer, states: []const *State, q: A) ?usize {
-    if (!round_forms.on(.draft_out) or m.batch.draft_rope == null or m.batch.wide_proj == null or m.act != .bfloat16) return null;
-    for (states) |st| if (st.n < m.cfg.sliding_window) return null;
-    const width = @import("decode/wide_proj.zig").Kernel.bothServes(&ly.wo_a, &ly.wo_b, dim(q, 0)) orelse return null;
-    const groups = dim(ly.wo_a.w, 0);
-    if (width != 4096 or dim(q, 1) * dim(q, 2) != groups * width) return null;
-    return groups;
-}
-
-pub fn groupedRope(sc: *Scope, m: *Model, raw: A, pos: A, groups: usize) !A {
-    const y = try dsv41.ropeQatOn(sc, m, m.batch.draft_rope.?, raw, m.rope_plain.inv, pos, 1.0, null, .float16);
-    return sc.reshape(y, &.{ ci(groups), ci(dim(raw, 0)), 4096 });
-}
-
 /// The stage's attention for a group, its slots grouped by committed window length. One matrix
 /// per slot, with B queries sharing its window and its entire proposal block.
-fn groupHeads(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si: usize, q: A, kv: A, B: usize, out: mlx.mlx_dtype) !A {
+fn groupHeads(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si: usize, q: A, kv: A, B: usize) !A {
     const H = dim(q, 1);
     const D = dim(q, 2);
     var heads: [round.max_slots]A = undefined;
@@ -609,7 +535,7 @@ fn groupHeads(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, s
         const p = try sc.op1(mlx.mlx_exp, try sc.sub(logits, top));
         const total = try sc.add(try sc.sum(p, -1, true), try sc.op1(mlx.mlx_exp, try sc.sub(ly.sink, top)));
         const acc = try sc.matmul(try sc.reshape(p, &.{ ci(N), ci(B * H), ci(K) }), keys);
-        heads[count] = try sc.astype(try sc.div(try sc.reshape(acc, &.{ ci(N * B), ci(H), ci(D) }), total), out);
+        heads[count] = try sc.astype(try sc.div(try sc.reshape(acc, &.{ ci(N * B), ci(H), ci(D) }), total), m.act);
         count += 1;
         lo = hi;
     }
@@ -1066,10 +992,7 @@ test "dsv41_tp grouped DSpark: wide scores match independent windows across wrap
         const data = try sc.op1(mlx.mlx_cos, try sc.astype(try sc.arange(0, N * B * H * D), .float32));
         const q = try sc.reshape(data, &.{ ci(N * B), H, D });
         const kv = try sc.reshape(try sc.slice(data, 0, 0, N * B * D), &.{ ci(N * B), D });
-        m.act = .bfloat16;
-        const got = try groupHeads(&sc, &m, &ly, &ptrs, 0, q, kv, B, .float32);
-        try t.expectEqual(.float32, mlx.mlx_array_dtype(got));
-        m.act = .float32;
+        const got = try groupHeads(&sc, &m, &ly, &ptrs, 0, q, kv, B);
         var refs: [N]A = undefined;
         for (&states, &refs, 0..) |*st, *ref, i| {
             const block = try blockScores(&sc, &m, &ly, try st.ds[0].read(&sc, st.n - @min(st.n, m.cfg.sliding_window), st.n), .{
@@ -1116,4 +1039,10 @@ test "dsv41_tp plain steps: the windows get a request's own last rows, in order 
         try t.expectEqualSlices(c_int, &.{ ci(n), 1 }, mlx.getShape(part.main));
         for (mlx.mlx_array_data_float32(part.main).?[0..n], k - n..) |v, step| try t.expectEqual(@as(f32, @floatFromInt(3 * step + step % 3)), v);
     }
+}
+
+test "dsv41_tp stages: narrow experts serve one to four writers up to 32 rows" {
+    const t = std.testing;
+    for (1..5) |writers| try t.expect(fusedStage(writers, 5 * writers));
+    try t.expect(fusedStage(4, 32) and !fusedStage(5, 25) and !fusedStage(4, 33) and !fusedStage(1, 0) and !fusedStage(0, 5));
 }

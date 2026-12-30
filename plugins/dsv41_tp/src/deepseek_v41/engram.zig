@@ -337,9 +337,16 @@ pub const Table = struct {
     pub fn holdCodes(self: *Table) void {
         if (comptime builtin.os.tag == .windows) return;
         if (self.holder != null) return;
-        self.holder = std.Thread.spawn(.{}, readCodesThrough, .{self}) catch null;
+        _ = table_back.asked();
+        self.holder = std.Thread.spawn(.{}, holdAndWatch, .{self}) catch null;
     }
 
+    fn holdAndWatch(self: *Table) void {
+        self.readCodesThrough();
+        if (self.held.load(.acquire)) self.watchCodes();
+    }
+
+    /// The initial pass releases its buffer before the watcher starts.
     fn readCodesThrough(self: *Table) void {
         const buf = std.heap.page_allocator.alloc(u8, 8 << 20) catch return;
         defer std.heap.page_allocator.free(buf);
@@ -356,7 +363,6 @@ pub const Table = struct {
         }
         self.held.store(true, .release);
         log.info("[dsv41-engram] first table in the page cache: {d} MB in {d} ms\n", .{ (hi - lo) * self.w_stride / 1_000_000, crt.monotonicMs() - start });
-        if (table_back.stays()) self.watchCodes();
     }
 
     /// Stays until `close`: when a reader found rows gone, what the page cache lost of the codes is read again (table_back.zig).
@@ -374,7 +380,6 @@ pub const Table = struct {
             const back = self.bringBack(total) orelse continue;
             // What readers found while the pages came back is settled with them.
             _ = table_back.asked();
-            if (back.read > 0) table_back.back();
             log.info("[dsv41-engram] first table: {d} MB gone from the page cache, {d} MB read again{s} in {d} ms; {d} of {d} MB of RAM in use without files\n", .{
                 back.gone / 1_000_000, back.read / 1_000_000, if (back.short) ", then no room" else "", crt.monotonicMs() - now, system.getNonFileMemBytes() / 1_000_000, total / 1_000_000,
             });
@@ -805,7 +810,7 @@ pub const Table = struct {
         const map = self.heldMapping() orelse return null;
         for (&sample, 0..) |*id, i| id.* = ids[if (pos) |p| p[i * n / sample.len] else i * n / sample.len];
         if ((self.cached(&sample) orelse 0) + 3 >= sample.len) return map;
-        if (table_back.on()) table_back.note();
+        table_back.note();
         return null;
     }
 
@@ -1081,9 +1086,8 @@ pub const Prefetch = struct {
             .span = span,
             .nc = nc,
             .first_read = prompt and specs[0].at == 0,
-            .from_held = prompt and held_rows.on(),
+            .from_held = prompt,
         };
-        table_back.arm();
         _ = running.fetchAdd(1, .monotonic);
         errdefer _ = running.fetchSub(1, .release);
         if (comptime builtin.os.tag.isDarwin()) if (!prompt) if (dispatch_semaphore_create(0)) |sem| {
@@ -1658,9 +1662,7 @@ test "dsv41_tp engram rounds: every round's rows are the table's own, through th
             if (from == .mapped) {
                 t.mapFirstCodes();
                 try testing.expect(t.heldMapping() == null);
-                t.holdCodes();
-                if (t.holder) |th| th.join();
-                t.holder = null;
+                t.readCodesThrough();
             }
             try testing.expect((t.heldMapping() != null) == (from == .mapped));
         }
@@ -1724,7 +1726,7 @@ test "dsv41_tp held rows: a kept chat's next prompt gets the same rows out of th
     try writeRows(testing.io, td.dir, null, Rounds.table_rows);
     var buf: [std.fs.max_path_bytes]u8 = undefined;
     const path = buf[0..try td.dir.realPath(testing.io, &buf)];
-    defer held_rows.set(false);
+    defer held_rows.ran.store(0, .monotonic);
     const nc = Rounds.nc;
     const ids = try a.alloc(u32, 900 * nc);
     defer a.free(ids);
@@ -1740,9 +1742,7 @@ test "dsv41_tp held rows: a kept chat's next prompt gets the same rows out of th
             .held => {
                 try t.keepScales();
                 t.mapFirstCodes();
-                t.holdCodes();
-                if (t.holder) |th| th.join();
-                t.holder = null;
+                t.readCodesThrough();
             },
             .tight => {
                 t.cfd = t.fd;
@@ -1753,10 +1753,10 @@ test "dsv41_tp held rows: a kept chat's next prompt gets the same rows out of th
             t.pastCache(false);
             t.cfd = -1;
         };
-        for ([_]bool{ false, true }) |on| for ([_]usize{ 0, 58_000 }) |at| for ([_]usize{ 17, 30, 900 }) |len| {
+        for ([_]usize{ 0, 58_000 }) |at| for ([_]usize{ 17, 30, 900 }) |len| {
             // Neither reads what the other left in the LRU.
             edec.forget();
-            held_rows.set(on);
+            held_rows.ran.store(0, .monotonic);
             const want = ids[0 .. len * nc];
             var readers: [2]*Prefetch = undefined;
             var made: usize = 0;
@@ -1777,8 +1777,8 @@ test "dsv41_tp held rows: a kept chat's next prompt gets the same rows out of th
                 try expectRows(if (len < 900) want else want[r * half * nc ..][0 .. half * nc], got);
             }
             // 17 tokens leave a rank fewer rows than a sample of the page cache is worth. A prompt from position 0 has its own way.
-            errdefer std.debug.print("held rows: {t}, on {}, at {d}, {d} tokens, {d} reads\n", .{ state, on, at, len, held_rows.ran.load(.monotonic) });
-            const takes = on and state == .held and at > 0 and len > 17;
+            errdefer std.debug.print("held rows: {t}, at {d}, {d} tokens, {d} reads\n", .{ state, at, len, held_rows.ran.load(.monotonic) });
+            const takes = state == .held and at > 0 and len > 17;
             try testing.expectEqual(@as(u32, if (takes) 2 else 0), held_rows.ran.load(.monotonic));
         };
     }
@@ -1870,9 +1870,7 @@ fn dropPages(fd: c_int, share: usize) bool {
 /// Reads `t`'s codes into the page cache as a load does, then takes pages out until `share` in 100 are left. False: they cannot be taken out here.
 pub fn shareOf(t: *Table, share: usize) !bool {
     t.held.store(false, .release);
-    t.holdCodes();
-    if (t.holder) |th| th.join();
-    t.holder = null;
+    t.readCodesThrough();
     try testing.expect(t.held.load(.acquire));
     if (!dropPages(t.fd, share)) return false;
     var ids: [shared_rows / 64]u32 = undefined;
@@ -1904,8 +1902,6 @@ test "dsv41_tp table back: only the lost pages of the rank's own codes are read 
         try testing.expectEqual(Table.Back{}, t.bringBack(room).?);
     }
     if (!table_back.fits(own, system.getNonFileMemBytes(), system.getTotalMemBytes())) return error.SkipZigTest;
-    table_back.set(true);
-    defer table_back.set(false);
     try t.keepScales();
     t.mapFirstCodes();
     t.held.store(false, .release);
@@ -1963,9 +1959,7 @@ const HoldTest = struct {
 
     /// The first table read into the page cache to its end.
     fn hold(h: *HoldTest) void {
-        h.tables[0].holdCodes();
-        if (h.tables[0].holder) |t| t.join();
-        h.tables[0].holder = null;
+        h.tables[0].readCodesThrough();
     }
 
     const Reader = enum { prompt, round };

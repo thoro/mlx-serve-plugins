@@ -1,11 +1,11 @@
-//! Work submitted before the host has read what a step picked: `DSV41TP_START`, 1 unless set, 0 for none; both Macs must have the same.
+//! Work submitted before the host has read what a step picked.
 //! A lone greedy request's plain step is then a round without drafts: one wait, and the first layers of the next step behind the head.
 //! It answers as without them.
 //!
 //! The order of the link calls, alike on both ranks. `E`: a table's rows (gather), `S`: a layer's two sums, `H`: the head (gather).
-//!   off:  E1 S0 S1 .. H | wait, wait | E1 S0 ..
-//!   on:   EN SN .. H S0' E1' S1' .. | wait | SN ..   (': the next step's first N layers; E1' is a late row, late_rows.zig)
-//!   on, sampled:   EN SN .. R I S0' E1' S1' .. | wait | SN ..   (R: the whole row, I: rank 0's token)
+//!   without the hook:  E1 S0 S1 .. H | wait, wait | E1 S0 ..
+//!   greedy:   EN SN .. H S0' E1' S1' .. | wait | SN ..   (': the next step's first N layers; E1' is a late row, late_rows.zig)
+//!   sampled:   EN SN .. R I S0' E1' S1' .. | wait | SN ..   (R: the whole row, I: rank 0's token)
 //! Early work is asked for by what both ranks hold alike (the plan, the gathered picks), and it is submitted whether or not
 //! the next call takes it, so an end, a cancellation or a second request leaves no collective half met.
 
@@ -20,11 +20,8 @@ pub var eager_link = false;
 /// For tests: the host waits for the begun layers before it looks at the pick, as MLX may make it.
 pub var host_waits = false;
 
-/// What the ranks compare for a setting that is neither 0 nor 1.
-pub const unknown: u8 = 255;
-
 /// Whether the server this library is built for asks the drafter for plain steps (`plain_rounds`). Without that they come as
-/// forwards, which begin nothing, whatever is set.
+/// forwards, which begin nothing.
 pub const hooked = @hasField(kit.abi.plugin.NativeDrafter, "plain_rounds");
 
 /// Whether that server also hands its sampler to a step (`Forward.sampler`).
@@ -43,69 +40,30 @@ pub fn samplerOf(f: *const kit.abi.plugin.Forward) ?*const Sampler {
     return if (comptime samples) f.samplerOf() else null;
 }
 
-var setting = false;
-var draws = false;
-var joint = false;
-
-/// Anything but 0 and 1 is refused at load: `error.Dsv41TpStart`.
-pub fn parse(text: ?[]const u8, with_hook: bool) !bool {
-    const v = if (text) |t| std.fmt.parseInt(u1, t, 10) catch return error.Dsv41TpStart else 1;
-    return v == 1 and with_hook;
-}
-
-/// Reads the variable; the load calls it before the ranks compare.
-pub fn read() !bool {
-    const v = std.c.getenv("DSV41TP_START");
-    unasked = .{};
-    setting = try parse(if (v) |p| std.mem.span(p) else null, hooked);
-    const d = std.c.getenv("DSV41TP_SAMPLED");
-    draws = parseSampled(if (d) |p| std.mem.span(p) else null, samples);
-    return setting;
-}
-
-/// Reads `DSV41TP_TOGETHER`, 1 unless set, 0 for none; both Macs must have the same. With it the plain steps of several requests are one round:
-/// the picks in the step, one wait, and the first layers of the next step behind the head. What the ranks compare, behind `read`.
-pub fn readTogether() u8 {
-    const v = std.c.getenv("DSV41TP_TOGETHER");
-    joint = false;
-    const text = if (v) |p| std.mem.span(p) else "1";
-    joint = 1 == std.fmt.parseInt(u1, text, 10) catch return unknown;
-    return @intFromBool(joint);
-}
-
-/// Whether several requests' plain steps are one round. Never without `on`, or on a server that does not send them so.
-pub fn together() bool {
-    return groups and setting and joint;
-}
-
-/// For tests.
-pub fn setTogether(to: bool) void {
-    joint = to;
-}
-
-/// What the load says where no plain step begins early; null where they do. An unknown value has refused the load by then.
-pub fn note(is_on: bool, with_hook: bool) ?[]const u8 {
-    if (!with_hook) return "this library is built for a server without plain_rounds: no plain step begins early, whatever server loads it";
-    return if (is_on) null else "DSV41TP_START is 0: no plain step begins early";
-}
-
-fn parseSampled(text: ?[]const u8, with_sampler: bool) bool {
-    return with_sampler and if (text) |t| std.mem.eql(u8, t, "1") else true;
-}
-
-/// Whether sampled requests take the same plain steps: with the setting on, unless `DSV41TP_SAMPLED=0`. Rank 0's alone counts, for the other
-/// rank runs what it is sent.
-pub fn sampled() bool {
-    return draws and setting;
-}
-
-/// For tests.
-pub fn setSampled(to: bool) void {
-    draws = to;
-}
+// Only the fixture can model a host that lacks the plain-step callbacks.
+const testing_host = if (@import("builtin").is_test) struct {
+    var plain = true;
+    var grouped = true;
+} else void;
 
 pub fn on() bool {
-    return setting;
+    return hooked and (!@import("builtin").is_test or testing_host.plain);
+}
+
+pub fn together() bool {
+    return groups and on() and (!@import("builtin").is_test or testing_host.grouped);
+}
+
+pub fn note(with_hook: bool) ?[]const u8 {
+    return if (with_hook) null else "this library is built for a server without plain_rounds: no plain step begins early, whatever server loads it";
+}
+
+pub fn set(to: bool) void {
+    testing_host.plain = to;
+}
+
+pub fn setTogether(to: bool) void {
+    testing_host.grouped = to;
 }
 
 /// Whether the server that loaded this library asks for plain steps. Only what it does tells: one older than `plain_rounds` reads past the field,
@@ -148,29 +106,16 @@ pub const Tally = struct {
     again: u32 = 0,
     crossed: inside.Count = .{},
 
-    /// The request's lines at its end, with the setting on.
+    /// The request's lines at its end.
     pub fn end(t: *const Tally, slot: u32) void {
         const s = t.step;
         const g = t.group;
-        if (setting and g.ran > 0) kit.log.info("[start] slot={d} beside others: steps={d} begun={d} taken={d} thrown={d} again={d}\n", .{ slot, g.ran, g.begun, g.taken, g.begun - g.taken, t.again });
-        if (!setting or s.ran == 0) return;
+        if (g.ran > 0) kit.log.info("[start] slot={d} beside others: steps={d} begun={d} taken={d} thrown={d} again={d}\n", .{ slot, g.ran, g.begun, g.taken, g.begun - g.taken, t.again });
+        if (s.ran == 0) return;
         kit.log.debug("[start] slot={d} steps={d} begun={d} taken={d} thrown={d} layers={d} again={d}\n", .{ slot, s.ran, s.begun, s.taken, s.begun - s.taken, t.layers, t.again });
         t.crossed.end(s.ran);
     }
 };
-
-/// For tests.
-pub fn set(to: bool) void {
-    setting = to;
-}
-
-test "dsv41_tp start: on unless set to 0, anything but 0 and 1 refused" {
-    const t = std.testing;
-    try t.expect(try parse(null, true));
-    try t.expect(try parse("1", true));
-    try t.expect(!try parse("0", true));
-    for ([_][]const u8{ "", "2", "15", "-1", "on", "300" }) |x| for ([_]bool{ true, false }) |h| try t.expectError(error.Dsv41TpStart, parse(x, h));
-}
 
 test "dsv41_tp start: a server that never asks for plain steps is told once, one that asked and the other rank never" {
     const t = std.testing;
@@ -213,19 +158,6 @@ test "dsv41_tp start: only a step of one request and one row counts, not a promp
 
 test "dsv41_tp start: the load says why no plain step begins early, and nothing where they do" {
     const t = std.testing;
-    try t.expectEqual(null, note(true, true));
-    try t.expect(std.mem.indexOf(u8, note(false, true).?, "DSV41TP_START is 0") != null);
-    for ([_]bool{ true, false }) |x| try t.expect(std.mem.indexOf(u8, note(x, false).?, "built for a server without") != null);
-}
-
-test "dsv41_tp start: sampled steps are on unless set to anything but 1, and never on a server that hands no sampler" {
-    const t = std.testing;
-    for ([_]?[]const u8{ null, "1" }) |x| try t.expect(parseSampled(x, true));
-    for ([_][]const u8{ "0", "", "2", "on" }) |x| try t.expect(!parseSampled(x, true));
-    for ([_]?[]const u8{ null, "0", "1" }) |x| try t.expect(!parseSampled(x, false));
-}
-
-test "dsv41_tp start: on a server without the hook no plain step begins early, whatever is set" {
-    const t = std.testing;
-    for ([_]?[]const u8{ null, "1", "0" }) |x| try t.expect(!try parse(x, false));
+    try t.expectEqual(null, note(true));
+    try t.expect(std.mem.indexOf(u8, note(false).?, "built for a server without") != null);
 }

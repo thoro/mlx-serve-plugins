@@ -10,7 +10,6 @@ const batch = @import("deepseek_v41/batch.zig");
 const narrow = @import("deepseek_v41/narrow.zig");
 const inside = @import("deepseek_v41/inside.zig");
 const dspark = @import("deepseek_v41/dspark.zig");
-const trial = @import("deepseek_v41/trial.zig");
 const dkern = @import("deepseek_v41/decode/decode.zig");
 const lone = @import("lone_test.zig");
 const batch_test = @import("batch_test.zig");
@@ -52,7 +51,7 @@ pub fn router(comptime P: type, comptime pack: anytype) !void {
     var b: lone.Bench(P) = undefined;
     try b.open(pack);
     defer b.close();
-    defer narrow.set(false);
+    defer narrow.set(true);
     const right = b.m.dec.ffn_pre_rows;
     const S = dsv41.FFN_PRE_ROWS_SOURCE;
     const faults = .{
@@ -141,6 +140,7 @@ fn expertLayer(b: anytype, sc: *Scope, n: c_int) !dsv41.Layer {
     ly.experts.gu = .{ .w = gu.w, .s = gu.s, .qp = gu.qp };
     ly.experts.down = .{ .w = down.w, .s = down.s, .qp = down.qp };
     ly.experts.views = null;
+    ly.experts.nib = null; // These banks have their own scales.
     ly.shared_gu = try b.fp8(sc, &.{2 * lone.wide}, d);
     ly.shared[2] = try b.fp8(sc, &.{d}, lone.wide);
     return ly;
@@ -165,22 +165,12 @@ fn halved(sc: *Scope, s: A) !A {
     return sc.keep(mlx.mlx_array_new_data(to.ptr, &[_]c_int{ sh[0], sh[1], @divExact(sh[2], 2) }, 3, .uint8));
 }
 
-/// A trial whose mask is `bits` beside bit 0, for every round from here on.
-fn turn(bits: u16) !void {
-    const agree = struct {
-        fn both(_: trial.Words) !void {}
-    }.both;
-    try trial.begins(&.{ 1, trial.magic[0], trial.magic[1], 1001, 0, 1, trial.bit(.index_shared) | bits }, 0, agree);
-}
-
-/// A trial's launches of a call under 33 rows, the routed scales from their 4-bit copy, each expert's down read once, and both, against today's: the same raw
-/// words, and `took` shows which ran. Planted: scales from the other half of their byte, in gate/up and in down, and a row that adds up its neighbour's sums.
-pub fn fewLevers(comptime P: type, comptime pack: anytype) !void {
+/// Compare with the separate gate/up and down products on the original byte scales at every boundary.
+/// Swapping either product's scale nibbles must change a word exactly where packed scales are used.
+pub fn packedExperts(comptime P: type, comptime pack: anytype) !void {
     var b: lone.Bench(P) = undefined;
     try b.open(pack);
     defer b.close();
-    defer _ = trial.begin(null);
-    _ = trial.begin("1");
     const m = &b.m;
     const n_experts = 24;
     const k = 6;
@@ -191,28 +181,18 @@ pub fn fewLevers(comptime P: type, comptime pack: anytype) !void {
     ly.experts.nib = .{ try halved(&banks, ly.experts.gu.?.s), try halved(&banks, ly.experts.down.s) };
     var kern = m.dec.moe_fp4;
     kern.lim = try banks.keep(mlx.mlx_array_new_data(&[_]f32{0.01}, &[_]c_int{1}, 1, .float32));
-    const few = try fp4.Few.build();
-    defer few.deinit();
-    kern.few = few;
     const wrong_half = try fp4.Few.buildNib("_nib_fault", comptime dsv41.patched(fp4.NIB_HEADER, "(4u * (i & 1u))", "(4u * (~i & 1u))"));
     defer for (wrong_half) |w| {
         _ = mlx.mlx_fast_metal_kernel_free(w);
     };
-    const wrong_row = try dsv41.buildKernel("dsv41tp_dec_moe_fp4_once_down_fault", &fp4.DOWN_INS, &.{"out"}, comptime dsv41.patched(fp4.ONCE_DOWN_SOURCE, "(r * NC + cc)", "((r + 1) % uint(R) * NC + cc)"), fp4.TWIN_HEADER ++ fp4.ONCE_DOWN_HEADER);
-    defer _ = mlx.mlx_fast_metal_kernel_free(wrong_row);
-    const nib = trial.bit(.few_nib);
-    const once = trial.bit(.down_once);
-    const Fault = struct { bits: u16, kern: fp4.Kernels, to: usize };
-    var faults: [4]Fault = .{ .{ .bits = nib, .kern = kern, .to = 32 }, .{ .bits = nib, .kern = kern, .to = 32 }, .{ .bits = once, .kern = kern, .to = 4 }, undefined };
+    var faults: [2]fp4.Kernels = @splat(kern);
     for (fp4.Few.nib_names, 0..) |name, i| {
         const up = std.mem.endsWith(u8, name, "up");
-        faults[if (up) 0 else 1].kern.few.?.nib[i] = wrong_half[i];
+        faults[if (up) 0 else 1].few.nib[i] = wrong_half[i];
     }
-    faults[2].kern.few.?.once_down = wrong_row;
-    faults[3] = .{ .bits = nib | once, .kern = faults[1].kern, .to = 32 };
     for ([_]usize{ 2, 3, 4, 5, 6, 7, 8, 16, 32, most }) |n| for (std.enums.values(Picks)) |kind| {
         if (kind == .apart and n * k > n_experts) continue;
-        errdefer std.debug.print("rows: narrow levers at {d} rows, picks {t}\n", .{ n, kind });
+        errdefer std.debug.print("rows: packed experts at {d} rows, picks {t}\n", .{ n, kind });
         var sc = b.scope();
         defer sc.deinit();
         var order: [n_experts]u32 = undefined;
@@ -223,21 +203,13 @@ pub fn fewLevers(comptime P: type, comptime pack: anytype) !void {
         const idx = try sc.keep(mlx.mlx_array_new_data(&picks, &[_]c_int{ ci(n), k }, 2, .uint32));
         const wts = try b.f32s(&sc, &.{ ci(n), k });
         const unit = try unitOf(&sc, n);
-        try turn(0);
-        const want = [_]A{try fp4.fused(&sc, m, kern, &ly, x, idx, wts, &unit, .{ .ctx = null }) orelse return error.Declined};
-        try testing.expectEqual(0, trial.observed.took);
-        // The faults first, as in `experts`.
+        const g = fp4.upArgs(m, &ly, x, idx, wts, fp4.twin_rows) orelse return error.Declined;
+        const want = [_]A{try plainExperts(&sc, kern, &ly, g, x, idx, wts, &unit)};
         for (faults) |f| {
-            try turn(f.bits);
-            const other = try lone.differs(&want, &.{try fp4.fused(&sc, m, f.kern, &ly, x, idx, wts, &unit, .{ .ctx = null }) orelse return error.Declined});
-            try testing.expectEqual(n <= f.to, other != null);
+            const other = try lone.differs(&want, &.{try fp4.fused(&sc, m, f, &ly, x, idx, wts, &unit, .{ .ctx = null }) orelse return error.Declined});
+            try testing.expectEqual(n <= 32, other != null);
         }
-        for ([_]u16{ nib, once, nib | once }) |bits| {
-            try turn(bits);
-            try lone.expectSame(&want, &.{try fp4.fused(&sc, m, kern, &ly, x, idx, wts, &unit, .{ .ctx = null }) orelse return error.Declined});
-            const serves = (if (n <= 32) nib else 0) | (if (n <= 4) once else 0);
-            try testing.expectEqual(bits & serves, trial.observed.took);
-        }
+        try lone.expectSame(&want, &.{try fp4.fused(&sc, m, kern, &ly, x, idx, wts, &unit, .{ .ctx = null }) orelse return error.Declined});
     };
 }
 
@@ -264,17 +236,16 @@ fn farthest(sc: *Scope, width: usize, want: A, got: A) !f64 {
     return worst;
 }
 
-/// One user's `wo_a` of 2 to 8 rows from its codes in blocks, with a position a row and with the first row's alone, against today's launch: other rounding and no
-/// more, and `took` shows it. Planted: a product that reads the neighbour group's heads, and heads roped back by the position of the row before.
+/// One user's `wo_a` of 2 to 8 rows from its codes in blocks, with a position a row and with the first row's alone, against the ordinary projection
+/// without the extra layout. Planted: a product that reads the neighbour group's heads, and heads roped back by the position of the row before.
 pub fn fewOutput(comptime P: type, comptime pack: anytype) !void {
     var b: lone.Bench(P) = undefined;
     try b.open(pack);
     defer b.close();
-    defer _ = trial.begin(null);
-    _ = trial.begin("1");
     const wo_a = dkern.wo_a;
     const m = &b.m;
     const each = m.batch.wo_a orelse return error.NoRowsKernel;
+    const saved = m.dec.wo_a_few;
     const right = try wo_a.Few.build();
     defer right.deinit();
     var wrong: [2]wo_a.Few = @splat(right);
@@ -282,7 +253,7 @@ pub fn fewOutput(comptime P: type, comptime pack: anytype) !void {
     defer _ = mlx.mlx_fast_metal_kernel_free(wrong[0].product);
     wrong[1].heads = try dsv41.buildKernel("dsv41tp_dec_wo_a_heads_fault", wo_a.INS[0..6], &.{"out"}, comptime dsv41.patched(wo_a.HEADS_SOURCE, "float(EACH ? meta[m] : meta[0] + m)", "float((EACH ? meta[m] : meta[0] + m) - 1)"), "");
     defer _ = mlx.mlx_fast_metal_kernel_free(wrong[1].heads);
-    defer m.dec.wo_a_few = null;
+    defer m.dec.wo_a_few = saved;
     var worst: f64 = 0;
     var least: f64 = 1e9;
     for ([_]usize{ 1, 2, 3, 4, 5, 6, 7, 8, 9 }) |n| for ([_]wo_a.Kernel{ m.dec.wo_a, each }) |kern| {
@@ -294,38 +265,31 @@ pub fn fewOutput(comptime P: type, comptime pack: anytype) !void {
         defer sc.deinit();
         var ly = m.layers[0];
         ly.wo_a = try b.fp8(&sc, &.{ 4, 1024 }, 4096);
-        ly.wo_a.blocks = try wo_a.codeBlocks(&sc, ly.wo_a.w);
         ly.sink = try b.f32s(&sc, &.{ 1, 32, 1 });
         const p = [_]A{ try b.f32s(&sc, &.{ ci(n), 32, 8, 512 }), try b.f32s(&sc, &.{ ci(n), 32, 8 }), try sc.ones(&.{ ci(n), 32, 8 }, .float32) };
         const inv = dsv41.ropeFor(m, 0).inv;
         var at: [9]i32 = undefined;
         for (&at, 0..) |*x, i| x.* = @intCast(4711 + i);
         const meta = try sc.ints(at[0..n], &.{ci(n)});
-        m.dec.wo_a_few = right;
-        try turn(0);
         const want = try wo_a.apply(&sc, m, &ly, if (past) each else kern, inv, meta, p[0], p[1], p[2]) orelse return error.Declined;
-        try testing.expectEqual(0, trial.observed.took);
-        try turn(trial.bit(.lone_round));
+        ly.wo_a.blocks = try wo_a.codeBlocks(&sc, ly.wo_a.w);
         if (wo_a.servesFew(n)) for (wrong) |w| {
             m.dec.wo_a_few = w;
             least = @min(least, try farthest(&sc, 4096, want, try wo_a.apply(&sc, m, &ly, kern, inv, meta, p[0], p[1], p[2]) orelse return error.Declined));
         };
         m.dec.wo_a_few = right;
         worst = @max(worst, try farthest(&sc, 4096, want, try wo_a.apply(&sc, m, &ly, kern, inv, meta, p[0], p[1], p[2]) orelse return error.Declined));
-        try testing.expectEqual(if (wo_a.servesFew(n)) trial.bit(.lone_round) else 0, trial.observed.took);
     };
     std.debug.print("rows: wo_a from codes in blocks is {e:.2} of a row's length from today's, the faults {e:.2}\n", .{ worst, least });
     try testing.expect(worst < 0.01 and least > 0.05);
 }
 
-/// The experts of a drafter's stage, three picks a row, for one to four writers and at 32 rows: the trunk's launches where a trial asks, near the separate
+/// The experts of a drafter's stage, three picks a row, for one to four writers and at 32 rows: the trunk's narrow launches, near the separate
 /// products they stand for. Planted: down rows that read the activation of the pick beside.
 pub fn stageExperts(comptime P: type, comptime pack: anytype) !void {
     var b: lone.Bench(P) = undefined;
     try b.open(pack);
     defer b.close();
-    defer _ = trial.begin(null);
-    _ = trial.begin("1");
     const m = &b.m;
     const n_experts = 24;
     const k = 3;
@@ -351,17 +315,13 @@ pub fn stageExperts(comptime P: type, comptime pack: anytype) !void {
         const idx = try sc.keep(mlx.mlx_array_new_data(&picks, &[_]c_int{ ci(n), k }, 2, .uint32));
         const wts = try b.f32s(&sc, &.{ ci(n), k });
         m.tp_units[n - 1] = try unitOf(&sc, n);
-        try turn(0);
-        const want = try dspark.stageRouted(&sc, m, &ly, slots, h, idx, wts);
-        try testing.expectEqual(0, trial.observed.took);
-        try turn(trial.bit(.lone_round));
+        const want = try dspark.stagePartial(&sc, m, &ly, slots, h, idx, wts);
         if (n >= fp4.twin_from) {
             m.dec.moe_fp4.twin_down = wrong;
             least = @min(least, try farthest(&sc, d, want, try dspark.stageRouted(&sc, m, &ly, slots, h, idx, wts)));
             m.dec.moe_fp4 = right;
         }
         worst = @max(worst, try farthest(&sc, d, want, try dspark.stageRouted(&sc, m, &ly, slots, h, idx, wts)));
-        try testing.expectEqual(trial.bit(.lone_round), trial.observed.took);
     }
     std.debug.print("rows: a stage's experts on the trunk's launches are {e:.2} of a row's length from the separate products, the fault {e:.2}\n", .{ worst, least });
     try testing.expect(worst < 0.02 and least > 0.2);
@@ -445,13 +405,13 @@ fn queries(sc: *Scope, m: *const dsv41.Dsv41Model, l: *const dsv41.Layer, x: [4]
     return .{ w.q, w.q_idx orelse w.q, w.kv_row, w.sa.pre, w.sa.post, w.sa.comb };
 }
 
-/// wq_b of 2 to 6 rows with the setting on, which deals the first of them to twice the threadgroups, on a layer without and one with an indexer, against its rows alone. The rows stand at places of
+/// wq_b of 2 to 6 rows with the narrow projection, which deals the first of them to twice the threadgroups, on a layer without and one with an indexer, against its rows alone. The rows stand at places of
 /// their own, as several users' do. A weight with a turned sign and rows at other places must show.
 pub fn query(comptime P: type, comptime pack: anytype) !void {
     var b: lone.Bench(P) = undefined;
     try b.open(pack);
     defer b.close();
-    defer narrow.set(false);
+    defer narrow.set(true);
     const m = &b.m;
     m.cfg.num_attention_heads = 32;
     for (narrow.least..narrow.most + 1) |n| for (m.layers[0..2]) |*from| {
@@ -556,7 +516,7 @@ pub fn output(comptime P: type, comptime pack: anytype) !void {
     var b: lone.Bench(P) = undefined;
     try b.open(pack);
     defer b.close();
-    defer narrow.set(false);
+    defer narrow.set(true);
     const k = dkern.wo_b_rows;
     const faults = .{ .{ "float(xr[i])", "float(xr[i ^ 8])" }, .{ "(size_t)m * K + k;", "(size_t)(m > 0 ? m - 1 : m) * K + k;" } };
     var wrong: [faults.len]mlx.mlx_fast_metal_kernel = undefined;
@@ -597,7 +557,7 @@ pub fn users(comptime P: type, comptime pack: anytype) !void {
     var b: lone.Bench(P) = undefined;
     try b.open(pack);
     defer b.close();
-    defer narrow.set(false);
+    defer narrow.set(true);
     const m = b.rig.m.mdl;
     const hc: c_int = @intCast(m.cfg.dsv4_hc_mult);
     for (m.layers[0..m.n_layers]) |*ly| for (narrow.least..narrow.most + 1) |n| {
@@ -655,6 +615,8 @@ pub const Faulty = struct {
     down: mlx.mlx_fast_metal_kernel,
     /// No fault: the row by row gate/up in the place of the experts read once. It takes the same launch.
     plain: mlx.mlx_fast_metal_kernel,
+    once_nib: mlx.mlx_fast_metal_kernel,
+    down_nib: mlx.mlx_fast_metal_kernel,
 
     pub fn build() !Faulty {
         return .{
@@ -663,12 +625,19 @@ pub const Faulty = struct {
             .output = try dsv41.buildKernel("dsv41tp_dec_wo_b_rows_model_fault", &dkern.wo_b_rows.INS, &.{"y"}, comptime dsv41.patched(dkern.wo_b_rows.SOURCE, "float(xr[i])", "float(xr[i ^ 8])"), kit.blocks.qmm.mxfp8_qmv.HEADER),
             .once = try dsv41.buildKernel("dsv41tp_dec_moe_fp4_once_up_model_fault", &fp4.UP_INS, &.{"out"}, comptime dsv41.patched(fp4.ONCE_UP_SOURCE, once_fault[0], once_fault[1]), fp4.TWIN_HEADER),
             .down = try dsv41.buildKernel("dsv41tp_dec_moe_fp4_down_model_fault", &fp4.TWIN_DOWN_INS, &.{"parts"}, comptime dsv41.patched(fp4.TWIN_DOWN_SOURCE, small_fault[0], small_fault[1]), fp4.TWIN_HEADER),
+            .once_nib = try dsv41.buildKernel("dsv41tp_dec_moe_fp4_once_up_model_fault_nib", &fp4.UP_INS, &.{"out"}, comptime dsv41.patched(fp4.ONCE_UP_SOURCE, once_fault[0], once_fault[1]), fp4.NIB_HEADER),
+            .down_nib = try dsv41.buildKernel("dsv41tp_dec_moe_fp4_down_model_fault_nib", &fp4.TWIN_DOWN_INS, &.{"parts"}, comptime dsv41.patched(fp4.TWIN_DOWN_SOURCE, small_fault[0], small_fault[1]), fp4.NIB_HEADER),
             .plain = try dsv41.buildKernel("dsv41tp_dec_moe_fp4_up_model", &fp4.UP_INS, &.{"out"}, fp4.UP_SOURCE, fp4.TWIN_HEADER),
         };
     }
 
     pub fn deinit(f: Faulty) void {
-        for ([_]mlx.mlx_fast_metal_kernel{ f.projections, f.router, f.output, f.once, f.down, f.plain }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        for ([_]mlx.mlx_fast_metal_kernel{ f.projections, f.router, f.output, f.once, f.down, f.plain, f.once_nib, f.down_nib }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+    }
+
+    fn nibIndex(comptime slot: []const u8) usize {
+        for (fp4.Few.nib_names, 0..) |name, i| if (std.mem.eql(u8, name, slot)) return i;
+        unreachable;
     }
 
     pub fn plant(f: Faulty, dec: *dsv41.Dec, which: Which) void {
@@ -679,8 +648,14 @@ pub const Faulty = struct {
                 dec.ffn_pre_rows = f.router;
             },
             .output => dec.wo_b_rows = f.output,
-            .once => dec.moe_fp4.once_up = f.once,
-            .down => dec.moe_fp4.twin_down = f.down,
+            .once => {
+                dec.moe_fp4.once_up = f.once;
+                dec.moe_fp4.few.nib[comptime nibIndex("once_up")] = f.once_nib;
+            },
+            .down => {
+                dec.moe_fp4.twin_down = f.down;
+                dec.moe_fp4.few.nib[comptime nibIndex("twin_down")] = f.down_nib;
+            },
         }
     }
 
@@ -703,6 +678,7 @@ pub const Faulty = struct {
         const right = mdl.dec;
         defer mdl.dec = right;
         mdl.dec.moe_fp4.once_up = f.plain;
+        mdl.dec.moe_fp4.few.nib[comptime nibIndex("once_up")] = right.moe_fp4.few.nib[comptime nibIndex("up")];
         try testing.expectEqual(want, try context.run());
         for (std.enums.values(Which)) |which| {
             errdefer std.debug.print("rows: a fault in the {t} of {d} rows of {d}\n", .{ which, rows, slots });
@@ -727,7 +703,7 @@ pub fn verifies(comptime P: type, comptime pack: anytype) !void {
     var rig: Rig(P) = undefined;
     try rig.open(pack, 0, true);
     defer rig.close();
-    defer narrow.set(false);
+    defer narrow.set(true);
     const faulty: Faulty = try .build();
     defer faulty.deinit();
     narrow.set(true);
@@ -793,15 +769,15 @@ fn Verify(comptime P: type) type {
     };
 }
 
-/// Plain steps of 2 to 9 users with the setting on: a request's rows are the same whatever requests are beside it, a fault in a launch shows where the
-/// forms serve and nowhere else, and there every step is what it is with the setting off. Then requests that end, join and step alone between two
+/// Plain steps of 2 to 9 users on the narrow kernels: a request's rows are the same whatever requests are beside it, a fault in a launch shows where the
+/// forms serve and nowhere else, and there every step is compared with the generic reference. Then requests that end, join and step alone between two
 /// steps, on new slots and on ones used before.
 pub fn steps(comptime P: type, comptime pack: anytype) !void {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     var rig: Rig(P) = undefined;
     try rig.open(pack, 1, false);
     defer rig.close();
-    defer narrow.set(false);
+    defer narrow.set(true);
     const faulty: Faulty = try .build();
     defer faulty.deinit();
     try rig.runAlone();
@@ -830,14 +806,14 @@ pub fn steps(comptime P: type, comptime pack: anytype) !void {
     rig.apart.print("rows");
 }
 
-/// Draft rounds of 2 to 4 users with the setting on, of 2 to 16 rows in all and of unlike rows a request: what a request gets is the same whatever
+/// Draft rounds of 2 to 4 users on the narrow kernels, of 2 to 16 rows in all and of unlike rows a request: what a request gets is the same whatever
 /// requests are beside it and whatever drafts come after, its state follows the drafts the host keeps, and both are what they are with it off.
 pub fn rounds(comptime P: type, comptime pack: anytype) !void {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     var rig: Rig(P) = undefined;
     try rig.open(pack, 0, true);
     defer rig.close();
-    defer narrow.set(false);
+    defer narrow.set(true);
     narrow.set(true);
     try rig.runAlone();
     for (2..5) |n| {

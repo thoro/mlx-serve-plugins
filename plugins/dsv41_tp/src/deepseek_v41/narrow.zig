@@ -1,5 +1,4 @@
-//! The launches of few rows: 2 to 6 of one user's draft round, and the plain step of 2 to 4 users. `DSV41TP_ROWS`, 1 unless set, 0 for none; both Macs
-//! must have the same. Each form serves the row counts it was faster at. Draft rounds of several users keep the launches they had: they have more rows,
+//! The launches of few rows: 2 to 6 of one user's draft round, and the plain step of 2 to 4 users. Each form serves the row counts it was faster at. Draft rounds of several users keep the launches they had: they have more rows,
 //! and from 7 on the forms lose.
 
 const std = @import("std");
@@ -18,38 +17,17 @@ const query_most = 3;
 /// step's. 2 and 4 users were faster by 8 %. At 8 the projections, two launches there, lost 0.4 ms a step and the other two showed no sure gain.
 const users_most = 4;
 
-/// What the ranks compare for a setting that is neither 0 nor 1.
-pub const unknown: u8 = 255;
+/// Row tests also run the generic products used at other widths.
+const Reference = if (@import("builtin").is_test) struct {
+    pub var generic = false;
+} else void;
 
-var setting = false;
-
-/// Anything but 0 and 1 is refused at load. gap.zig's setting too.
-pub fn parse(text: ?[]const u8) !bool {
-    const t = text orelse return true;
-    return 1 == std.fmt.parseInt(u1, t, 10) catch return error.Dsv41TpRows;
-}
-
-/// Reads the variable; the load calls it before the ranks compare, and before the texts are made.
-pub fn read() u8 {
-    const v = std.c.getenv("DSV41TP_ROWS");
-    setting = parse(if (v) |p| std.mem.span(p) else null) catch {
-        setting = false;
-        return unknown;
-    };
-    return @intFromBool(setting);
-}
-
-pub fn on() bool {
-    return setting;
-}
-
-/// For tests.
 pub fn set(to: bool) void {
-    setting = to;
+    Reference.generic = !to;
 }
 
 fn serves(top: usize, rows: usize) bool {
-    return setting and rows >= least and rows <= top;
+    return (!@import("builtin").is_test or !Reference.generic) and rows >= least and rows <= top;
 }
 
 /// Several users' step with a row each: a plain one.
@@ -69,17 +47,9 @@ pub fn output(rows: usize, slots: usize) bool {
     return if (slots == 1) serves(output_most, rows) else users(rows, slots);
 }
 
-test "dsv41_tp rows: on unless set to 0, anything but 0 and 1 refused" {
+test "dsv41_tp rows: each form serves its own counts, and the generic reference takes every width" {
     const t = std.testing;
-    try t.expect(try parse(null));
-    try t.expect(try parse("1"));
-    try t.expect(!try parse("0"));
-    for ([_][]const u8{ "", "2", "-1", "on", "300" }) |x| try t.expectError(error.Dsv41TpRows, parse(x));
-}
-
-test "dsv41_tp rows: each form serves its own counts, and none with the setting off" {
-    const t = std.testing;
-    defer set(false);
+    defer set(true);
     for ([_]bool{ false, true }) |x| {
         set(x);
         for (0..most + 3) |n| {

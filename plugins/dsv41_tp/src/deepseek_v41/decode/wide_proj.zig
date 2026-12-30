@@ -3,7 +3,6 @@
 //! serves the router and the query projections.
 
 const std = @import("std");
-const trial = @import("../trial.zig");
 const mlx = @import("mlx_serve").mlx;
 const kernelSource = @import("../../kernel_text.zig").source;
 const dsv41 = @import("../deepseek_v41.zig");
@@ -97,24 +96,6 @@ const in_blocks = [_][2][]const u8{
 pub const CODES_BLOCKS_HEADER = swapped(HEADER, &block_strides);
 pub const CODES_BLOCKS_SOURCE = swapped(SOURCE, &(in_blocks ++ [_][2][]const u8{.{ "y[(size_t(g) * R + r0 + r) * N + n0", "y[(size_t(r0 + r) * x_shape[0] + g) * N + n0" }}));
 
-/// One group, 1280 query columns then 512 window columns. No 32-column tile crosses
-/// the boundary. Keep the dot and split reduction intact and change only store offsets.
-const LATENT_SOURCE = swapped(DENSE_SOURCE, &.{.{
-    "(size_t(g) * R + r0 + r) * N + n0",
-    "(n0 < 1280u ? (r0 + r) * 1280u + n0 : R * 1280u + (r0 + r) * 512u + n0 - 1280u)",
-}});
-
-const Latents = struct { qa: A, kv: A };
-
-fn latentViews(sc: *dsv41.Scope, y: A) !Latents {
-    const rows: usize = @intCast(mlx.getShape(y)[0]);
-    const flat = try sc.reshape(y, &.{ci(rows * 1792)});
-    return .{
-        .qa = try sc.reshape(try sc.slice(flat, 0, 0, rows * 1280), &.{ ci(rows), 1280 }),
-        .kv = try sc.reshape(try sc.slice(flat, 0, rows * 1280, rows * 1792), &.{ ci(rows), 512 }),
-    };
-}
-
 /// `SOURCE` whose groups' columns lie side by side in a row and leave as half: the bf16 words, in what the next launch reads.
 const JOINED_SOURCE = swapped(SOURCE, &.{.{
     "y[(size_t(g) * R + r0 + r) * N + n0 + (i / 8) % 2 * 16 + fn + i % 4] = T(acc[i]);",
@@ -137,10 +118,10 @@ pub fn blocksOf(sc: *dsv41.Scope, w: A) !A {
     return sc.reshape(cut, &.{ s[0], s[1] });
 }
 
-/// Whether a round's products of a long K take the trial's launches. The router and the compressor, with few groups, wait for one simdgroup's
+/// Wide rounds specialize products with a long K. The router and the compressor, with few groups, wait for one simdgroup's
 /// chain of matrix calls and fall into eight parts. The query and window projection, whose groups fill the GPU, reads its weight in blocks.
 fn longForm(k: usize, rows: usize) bool {
-    return k >= 4096 and k % 1024 == 0 and rows <= 128 and round_forms.on(.eight_parts);
+    return k >= 4096 and k % 1024 == 0 and rows <= 128 and round_forms.wide();
 }
 
 /// `splitOf` of a kept bf16 weight: four parts of a long K stay faster up to 128 rows.
@@ -153,12 +134,13 @@ pub const Kernel = struct {
     codes: mlx.mlx_fast_metal_kernel,
     codes_joined: mlx.mlx_fast_metal_kernel,
     dense: mlx.mlx_fast_metal_kernel,
-    dense_latent: ?mlx.mlx_fast_metal_kernel = null,
-    dense_slim: ?mlx.mlx_fast_metal_kernel = null,
+    dense_slim: mlx.mlx_fast_metal_kernel,
     dense_roped: mlx.mlx_fast_metal_kernel,
     blocks: mlx.mlx_fast_metal_kernel,
     blocks_roped: mlx.mlx_fast_metal_kernel,
-    codes_roped: ?mlx.mlx_fast_metal_kernel = null,
+    codes_roped: mlx.mlx_fast_metal_kernel,
+    // The exact layout test compares the kept weight's two layouts with the same product.
+    reference_kept: if (@import("builtin").is_test) bool else void = if (@import("builtin").is_test) false else {},
 
     pub fn build() !Kernel {
         const codes = try dsv41.buildKernel("dsv41tp_dec_wide_proj", &.{ "x", "w", "scales" }, &.{"y"}, SOURCE, HEADER);
@@ -173,28 +155,19 @@ pub const Kernel = struct {
         errdefer _ = mlx.mlx_fast_metal_kernel_free(blocks);
         const blocks_roped = try dsv41.buildKernel("dsv41tp_dec_wide_blocks_roped", &.{ "x", "w", "periods", "off" }, &.{"y"}, comptime swapped(ROPED_SOURCE, &in_blocks), BLOCKS_HEADER);
         errdefer _ = mlx.mlx_fast_metal_kernel_free(blocks_roped);
-        const packed_k = if (round_forms.on(.pack_latent)) try dsv41.buildKernel("dsv41tp_dec_wide_latent", &.{ "x", "w" }, &.{"y"}, LATENT_SOURCE, DENSE_HEADER) else null;
-        errdefer if (packed_k) |k| {
-            _ = mlx.mlx_fast_metal_kernel_free(k);
-        };
-        const slim = if (trial.listens() or round_forms.on(.eight_parts)) try dsv41.buildKernel("dsv41tp_dec_wide_slim", &.{ "x", "w" }, &.{"y"}, SLIM_SOURCE, DENSE_HEADER) else null;
-        errdefer if (slim) |k| {
-            _ = mlx.mlx_fast_metal_kernel_free(k);
-        };
-        const codes_roped = if (trial.listens() or round_forms.on(.heads_codes)) try dsv41.buildKernel("dsv41tp_dec_wide_codes_roped", &.{ "x", "w", "scales", "periods", "off" }, &.{"y"}, CODES_ROPED_SOURCE, HEADER) else null;
-        return .{ .codes = codes, .codes_joined = joined, .dense = dense, .dense_latent = packed_k, .dense_slim = slim, .dense_roped = dense_roped, .blocks = blocks, .blocks_roped = blocks_roped, .codes_roped = codes_roped };
+        const slim = try dsv41.buildKernel("dsv41tp_dec_wide_slim", &.{ "x", "w" }, &.{"y"}, SLIM_SOURCE, DENSE_HEADER);
+        errdefer _ = mlx.mlx_fast_metal_kernel_free(slim);
+        const codes_roped = try dsv41.buildKernel("dsv41tp_dec_wide_codes_roped", &.{ "x", "w", "scales", "periods", "off" }, &.{"y"}, CODES_ROPED_SOURCE, HEADER);
+        return .{ .codes = codes, .codes_joined = joined, .dense = dense, .dense_slim = slim, .dense_roped = dense_roped, .blocks = blocks, .blocks_roped = blocks_roped, .codes_roped = codes_roped };
     }
 
     pub fn deinit(self: Kernel) void {
-        for ([_]?mlx.mlx_fast_metal_kernel{ self.dense_latent, self.dense_slim, self.codes_roped }) |o| if (o) |k| {
-            _ = mlx.mlx_fast_metal_kernel_free(k);
-        };
-        for ([_]mlx.mlx_fast_metal_kernel{ self.codes, self.codes_joined, self.dense, self.dense_roped, self.blocks, self.blocks_roped }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        for ([_]mlx.mlx_fast_metal_kernel{ self.codes, self.codes_joined, self.dense, self.dense_roped, self.blocks, self.blocks_roped, self.dense_slim, self.codes_roped }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
     }
 
     /// The kernel of a bf16 weight with K in `split` parts.
     fn bf16(self: Kernel, split: usize) mlx.mlx_fast_metal_kernel {
-        return if (split == 8) self.dense_slim orelse self.dense else self.dense;
+        return if (split == 8) self.dense_slim else self.dense;
     }
 
     /// The parts of K of the router and the compressor.
@@ -222,25 +195,11 @@ pub const Kernel = struct {
         if (s.len != 2) return null;
         const p = shapeOf(l.kept, x, least_query, keptSplit(@intCast(s[1]), @intCast(s[0]))) orelse return null;
         const new = inBlocks(l, p.k, p.rows);
-        if (new and longForm(p.k, p.rows)) trial.note(.eight_parts);
         return denseRows(if (new) self.blocks else self.dense, sc, if (new) l.blocks else l.kept, x, least_query, p.split, .bfloat16);
     }
 
-    /// Two contiguous views of the same words as the two column slices of `kept`.
-    pub fn latent(self: Kernel, sc: *dsv41.Scope, l: *const dsv41.Lin, x: A, head: usize) !?Latents {
-        const kern = self.dense_latent orelse return null;
-        if (!round_forms.on(.pack_latent) or head != 512 or l.kept.ctx == null) return null;
-        const s = mlx.getShape(x);
-        if (s.len != 2 or s[1] != 5120 or inBlocks(l, 5120, @intCast(s[0])) or !std.mem.eql(c_int, mlx.getShape(l.kept), &.{ 1792, 5120 })) return null;
-        const split = keptSplit(5120, @intCast(s[0]));
-        const y = try denseRows(kern, sc, l.kept, x, least_query, split, .bfloat16) orelse return null;
-        return try latentViews(sc, y);
-    }
-
-    /// `x` `[rows, k]` by `w` `[n, k]`, both bf16, K in `split` parts.
     fn denseRows(kern: mlx.mlx_fast_metal_kernel, sc: *dsv41.Scope, w: A, x: A, from: usize, split: usize, out: mlx.mlx_dtype) !?A {
         const p = shapeOf(w, x, from, split) orelse return null;
-        if (split == 8) trial.note(.eight_parts);
         const h = try sc.reshape(x, &.{ 1, ci(p.rows), ci(p.k) });
         return try launch(kern, sc, &.{ h, w }, 2, out, p);
     }
@@ -269,10 +228,9 @@ pub const Kernel = struct {
         if (splitOf(p.k, p.rows) != 1 or r.last == 0 or r.last > r.head or r.last % 32 != 0 or r.head % 32 != 0 or p.n % r.head != 0) return null;
         p.head = r.head;
         p.last = r.last;
-        if (self.codes_roped) |kern| if (round_forms.on(.heads_codes)) if (codesShape(l, mlx.getShape(x))) |c| if (c.split == 1) {
-            trial.note(.full_window);
+        if (round_forms.wide() and (!@import("builtin").is_test or !self.reference_kept)) if (codesShape(l, mlx.getShape(x))) |c| if (c.split == 1) {
             const half = try sc.astype(try sc.reshape(x, &.{ 1, ci(p.rows), ci(p.k) }), .float16);
-            return try launch(kern, sc, &.{ half, l.w, l.s, r.periods, r.pos }, 2, .bfloat16, p);
+            return try launch(self.codes_roped, sc, &.{ half, l.w, l.s, r.periods, r.pos }, 2, .bfloat16, p);
         };
         const h = try sc.reshape(x, &.{ 1, ci(p.rows), ci(p.k) });
         const new = inBlocks(l, p.k, p.rows);
@@ -391,65 +349,10 @@ fn checkWords(sc: *dsv41.Scope, a: A, b: A) !void {
     try testing.expect(same);
 }
 
-test "dsv41_tp copies: separate query and window spans preserve every bf16 word including the partial tile" {
-    const stream = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(stream);
-    var sc = dsv41.Scope.init(testing.allocator, stream);
-    defer sc.deinit();
-    const rows = 41;
-    const words = try testing.allocator.alloc(u16, rows * 1792);
-    defer testing.allocator.free(words);
-    const spans = try testing.allocator.alloc(u16, words.len);
-    defer testing.allocator.free(spans);
-    for (words, 0..) |*w, i| w.* = @truncate(i);
-    for (0..rows) |r| {
-        @memcpy(spans[r * 1280 ..][0..1280], words[r * 1792 ..][0..1280]);
-        @memcpy(spans[rows * 1280 + r * 512 ..][0..512], words[r * 1792 + 1280 ..][0..512]);
-    }
-    const shape = [_]c_int{ rows, 1792 };
-    const old = try sc.keep(mlx.mlx_array_new_data(words.ptr, &shape, 2, .bfloat16));
-    const y = try sc.keep(mlx.mlx_array_new_data(spans.ptr, &shape, 2, .bfloat16));
-    const views = try latentViews(&sc, y);
-    try checkWords(&sc, try sc.slice(old, 1, 0, 1280), views.qa);
-    try checkWords(&sc, try sc.slice(old, 1, 1280, 1792), views.kv);
-    try testing.expectEqualSlices(usize, &.{ 1280, 1 }, mlx.mlx_array_strides(views.qa)[0..2]);
-    try testing.expectEqualSlices(usize, &.{ 512, 1 }, mlx.mlx_array_strides(views.kv)[0..2]);
-}
-
-test "dsv41_tp copies: packed and regular kept products match word for word with either split" {
-    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !@import("mlx_serve").mlx_device.naxAvailable()) return error.SkipZigTest;
-    const saved = round_forms.current();
-    defer round_forms.use(saved);
-    round_forms.set(&.{.pack_latent});
-    const k = try Kernel.build();
-    defer k.deinit();
-    const stream = mlx.gpuStream();
-    defer _ = mlx.mlx_stream_free(stream);
-    var held = dsv41.Scope.init(testing.allocator, stream);
-    defer held.deinit();
-    var l = try weights(&held, 1, 1792, 5120);
-    l.kept = try l.dense(&held, .bfloat16);
-    try dsv41.evalAll(&.{l.kept});
-    for (least_query..most + 1) |rows| {
-        var sc = dsv41.Scope.init(testing.allocator, stream);
-        defer sc.deinit();
-        const x = try inputs(&sc, 1, rows, 5120);
-        round_forms.use(round_forms.all);
-        try testing.expectEqual(null, try k.latent(&sc, &l, x, 512));
-        for ([_]u16{ 0, round_forms.bit(.keep4) }) |keep| {
-            round_forms.use(keep | round_forms.bit(.pack_latent));
-            const old = try k.kept(&sc, &l, x) orelse return error.KeptDeclined;
-            const views = try k.latent(&sc, &l, x, 512) orelse return error.PackedDeclined;
-            try checkWords(&sc, try sc.slice(old, 1, 0, 1280), views.qa);
-            try checkWords(&sc, try sc.slice(old, 1, 1280, 1792), views.kv);
-        }
-    }
-}
-
 test "wide proj: declines what it does not serve" {
     var sc = dsv41.Scope.init(testing.allocator, mlx.mlx_default_cpu_stream_new());
     defer sc.deinit();
-    const none: Kernel = .{ .codes = undefined, .codes_joined = undefined, .dense = undefined, .dense_roped = undefined, .blocks = undefined, .blocks_roped = undefined };
+    const none: Kernel = .{ .codes = undefined, .codes_joined = undefined, .dense = undefined, .dense_roped = undefined, .blocks = undefined, .blocks_roped = undefined, .dense_slim = undefined, .codes_roped = undefined };
     const w = try sc.ones(&.{ 32, 32 }, .uint32);
     const l: dsv41.Lin = .{ .w = w, .s = w, .qp = .{ .bits = 8, .group_size = 32, .mode = .mxfp8 } };
     for ([_][]const c_int{ &.{ 32, 128 }, &.{ most + 1, 128 }, &.{ 64, 64 }, &.{ 2, 64, 128 } }) |shape| try testing.expectEqual(null, try none.apply(&sc, &l, try sc.ones(shape, .bfloat16)));
@@ -492,12 +395,13 @@ test "wide proj: eight parts keep seven sums of a group, 28 KB, and the part tha
     try testing.expectEqual(3, std.mem.count(u8, SLIM_SOURCE, "side["));
 }
 
-test "wide proj: eight parts of the router and the query weight in blocks only where asked, of a long K up to 128 rows" {
+test "wide proj: eight parts of the router and the query weight in blocks only in wide rounds, of a long K up to 128 rows" {
     defer round_forms.use(round_forms.all);
     var sc = dsv41.Scope.init(testing.allocator, mlx.mlx_default_cpu_stream_new());
     defer sc.deinit();
     for ([_]bool{ false, true }) |new| {
-        round_forms.use(round_forms.all | if (new) round_forms.bit(.eight_parts) else 0);
+        const saved = if (new) round_forms.enter(28) else null;
+        defer if (saved) |prev| round_forms.leave(prev);
         for (least_query..most + 1) |rows| {
             try testing.expectEqual(1, keptSplit(1280, rows));
             try testing.expectEqual(@as(usize, if (rows <= 128) 4 else 2), keptSplit(5120, rows));
@@ -554,13 +458,11 @@ fn check(gpa: std.mem.Allocator, k: Kernel, p: Case) !void {
 test "wide proj: a kept bf16 weight matches MLX's product over its codes to rounding, at every width" {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !@import("mlx_serve").mlx_device.naxAvailable()) return error.SkipZigTest;
     defer round_forms.use(round_forms.all);
-    round_forms.set(&.{.eight_parts});
     const k = try Kernel.build();
     defer k.deinit();
-    try testing.expect(k.dense_slim != null);
     // The latent and window projection, also in four parts and from its copy in blocks, and the query heads.
     for ([_]Case{ .{ .n = 1792, .k = 5120 }, .{ .n = 1792, .k = 5120 }, .{ .n = 1792, .k = 5120 }, .{ .n = 512, .k = 1280 } }, 0..) |p, i| {
-        const forms: []const round_forms.Form = if (i == 1) &.{.keep4} else if (i == 2) &.{ .keep4, .eight_parts } else &.{};
+        const forms: []const round_forms.Form = if (i == 1 or i == 2) &.{.keep4} else &.{};
         var held = dsv41.Scope.init(testing.allocator, mlx.gpuStream());
         defer held.deinit();
         var l = try weights(&held, 1, p.n, p.k);
@@ -576,10 +478,13 @@ test "wide proj: a kept bf16 weight matches MLX's product over its codes to roun
             const x = try inputs(&sc, 1, rows, p.k);
             const want = try product(&sc, &l, x);
             round_forms.set(forms);
-            const got = try k.kept(&sc, &l, x) orelse return error.KeptDeclined;
+            const got = blk: {
+                const saved = if (i == 2) round_forms.enter(28) else null;
+                defer if (saved) |prev| round_forms.leave(prev);
+                break :blk try k.kept(&sc, &l, x) orelse return error.KeptDeclined;
+            };
             if (i == 2) {
                 // The copy moves no word of the launch over the ordinary weight.
-                round_forms.set(&.{.keep4});
                 try checkWords(&sc, try k.kept(&sc, &l, x) orelse return error.KeptDeclined, got);
             }
             try testing.expectEqualSlices(c_int, mlx.getShape(want), mlx.getShape(got));
@@ -593,15 +498,14 @@ test "wide proj: a kept bf16 weight matches MLX's product over its codes to roun
 test "wide proj: the router's logits and the compressor's rows match an f32 product to rounding, at every width" {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !@import("mlx_serve").mlx_device.naxAvailable()) return error.SkipZigTest;
     defer round_forms.use(round_forms.all);
-    round_forms.set(&.{.eight_parts});
     const k = try Kernel.build();
     defer k.deinit();
-    try testing.expect(k.dense_slim != null);
     var held = dsv41.Scope.init(testing.allocator, mlx.gpuStream());
     defer held.deinit();
     const w = try inputs(&held, 1, 384, 5120);
     for ([_]bool{ false, true }) |eight| for (least_query..if (eight) 128 + 1 else most + 1) |rows| {
-        round_forms.set(if (eight) &.{.eight_parts} else &.{});
+        const saved = if (eight) round_forms.enter(28) else null;
+        defer if (saved) |prev| round_forms.leave(prev);
         var sc = dsv41.Scope.init(testing.allocator, mlx.gpuStream());
         defer sc.deinit();
         const x = try sc.op1(mlx.mlx_negative, try inputs(&sc, 1, rows, 5120));

@@ -144,16 +144,16 @@ STEEL_CONST short kTK = kSK / 16;
 // weight tile, each kVPT consecutive values of one weight row: every
 // thread when they split the tile evenly, else the largest power of two
 // below the thread count (96-row tiles: 128 of 192).
-template <int BM, int BK, int BN = kBN>
+template <int BM, int BK>
 struct Geo {
   STEEL_CONST int kBM = BM;
   STEEL_CONST int kBK = BK;
   STEEL_CONST int kWM = BM / kSM;
-  STEEL_CONST int kThreads = kWM * (BN / kSN) * 32;
+  STEEL_CONST int kThreads = kWM * kWN * 32;
   STEEL_CONST int kLT = (kThreads & (kThreads - 1)) == 0
       ? kThreads
       : (kThreads > 256 ? 256 : (kThreads > 128 ? 128 : 64));
-  STEEL_CONST int kVPT = BN * BK / kLT;
+  STEEL_CONST int kVPT = kBN * BK / kLT;
   STEEL_CONST int kTPR = BK / kVPT;
   static_assert(BM % kSM == 0 && BK % kSK == 0, "tile geometry");
   static_assert(kTPR >= 1 && kTPR * kVPT == BK, "loader split");
@@ -380,14 +380,14 @@ struct TileLoader {
   }
 };
 
-// One 32-deep sub-step of 16 full rows with the unit reading its operands itself: the activations from their buffer or
-// threadgroup memory (A, rows K apart) and the weight tile from threadgroup memory (rows BKP apart). It runs the K steps two 16-deep fragment
+// One 32-deep sub-step of 16 full rows with the unit reading its operands itself: the activations from device memory
+// (rows K apart) and the weight tile from threadgroup memory (rows BKP apart). It runs the K steps two 16-deep fragment
 // calls run, in their order, so the words are the same; no fragment is loaded. The seg gather's sub-steps take it.
-template <typename A, typename WT, int BKP>
+template <typename T, typename WT, int BKP>
 METAL_FUNC void mma_mem(
     thread metal::vec<float, 8>& c0,
     thread metal::vec<float, 8>& c1,
-    const A* a,
+    const device T* a,
     const int K,
     const threadgroup WT* b) {
   using ext_t = metal::dextents<int, 2>;
@@ -396,7 +396,7 @@ METAL_FUNC void mma_mem(
       16, 32, 32, false, true, true,
       mpp::tensor_ops::matmul2d_descriptor::mode::multiply_accumulate);
   mpp::tensor_ops::matmul2d<desc, metal::execution_simdgroup> op;
-  tensor<A, ext_t, metal::tensor_inline> a_t((A*)a, ext_t(32, 16), str_t{1, K});
+  tensor<device T, ext_t, metal::tensor_inline> a_t((device T*)a, ext_t(32, 16), str_t{1, K});
   tensor<threadgroup WT, ext_t, metal::tensor_inline> b_t((threadgroup WT*)b, ext_t(32, 32), str_t{1, BKP});
   auto a0 = a_t.template slice<32, 16>(0, 0);
   auto b0 = b_t.template slice<32, 32>(0, 0);
@@ -449,7 +449,7 @@ METAL_FUNC void sub_step(
     static_assert(kTN == 2 && kTK == 2, "one 16 x 32 x 32 call a row fragment");
     STEEL_PRAGMA_UNROLL
     for (short mm = 0; mm < kTM; mm++) {
-      mma_mem<device T, WT, BKP>(Dtile.frag_at(mm, 0), Dtile.frag_at(mm, 1), xn + mm * 16 * K, K, ws);
+      mma_mem<T, WT, BKP>(Dtile.frag_at(mm, 0), Dtile.frag_at(mm, 1), xn + mm * 16 * K, K, ws);
     }
   } else {
     Btile.template load<WT, BKP, 1>(ws);
@@ -457,7 +457,7 @@ METAL_FUNC void sub_step(
     for (short mm = 0; mm < kTM; mm++) {
       if (mm * 16 < sgp_sm) {
         if (sgp_sm - mm * 16 >= 16) {
-          mma_mem<device T, WT, BKP>(Dtile.frag_at(mm, 0), Dtile.frag_at(mm, 1), xn + mm * 16 * K, K, ws);
+          mma_mem<T, WT, BKP>(Dtile.frag_at(mm, 0), Dtile.frag_at(mm, 1), xn + mm * 16 * K, K, ws);
           continue;
         }
         NAXTile<T, 1, kTK> Arow;
@@ -469,106 +469,6 @@ METAL_FUNC void sub_step(
       }
     }
   }
-}
-
-// team: a tile of BM rows by kTeamN outputs, 64 inputs a step. Its rows are staged once, behind the weights, for the SIMD groups beside one another;
-// seg and db load them for every 32 outputs. The same 32-deep calls in the same order, so the same words.
-STEEL_CONST int kTeamN = 128;
-template <int BM>
-using TeamGeo = Geo<BM, 64, kTeamN>;
-
-template <typename T, typename Q, typename G, bool PAIR, typename RowOf>
-METAL_FUNC void team_steps(
-    thread NAXTile<float, kTM, kTN>& Dtile,
-    const device T* x,
-    RowOf row_of,
-    thread TileLoader<Q, G, PAIR>& loader,
-    const int rows,
-    const int held,
-    const int K,
-    threadgroup T* Ws,
-    const uint sgid,
-    const uint lane) {
-  constexpr int BKP = G::kBK + 16 / sizeof(T);
-  constexpr int kSide = kTeamN / kSN;
-  constexpr int kIn = 16;  // inputs of one row that a thread stages
-  static_assert(G::kThreads * kIn == G::kBM * G::kBK, "every thread stages 16 inputs");
-  const uint at = sgid * 32 + lane;
-  const bool loads = at < uint(G::kLT);
-  const int row = int(at) / (G::kBK / kIn);
-  const int col = int(at) % (G::kBK / kIn) * kIn;
-  const bool live = row < rows;
-  const device T* xp = x + size_t(row_of(min(row, rows - 1))) * K + col;
-  threadgroup T* Xs = Ws + kTeamN * BKP;
-  threadgroup T* xt = Xs + row * BKP + col;
-  vec<T, 4> xv[kIn / 4];
-  auto fetch = [&](const int step) {
-    if (loads) loader.fetch(step);
-    if (live) {
-      STEEL_PRAGMA_UNROLL
-      for (short i = 0; i < kIn / 4; i++) xv[i] = *(const device vec<T, 4>*)(xp + step * G::kBK + i * 4);
-    }
-  };
-  const threadgroup T* a = Xs + kSM * int(sgid / kSide) * BKP;
-  const threadgroup T* b = Ws + kSN * int(sgid % kSide) * BKP;
-  const int steps = K / G::kBK;
-  dispatch_bool(held > 16, [&](auto two) {
-    fetch(0);
-    for (int k = 0; k < steps; k++) {
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      if (loads) loader.store(Ws);
-      if (live) {
-        STEEL_PRAGMA_UNROLL
-        for (short i = 0; i < kIn / 4; i++) *(threadgroup vec<T, 4>*)(xt + i * 4) = xv[i];
-      }
-      threadgroup_barrier(mem_flags::mem_threadgroup);
-      if (k + 1 < steps) fetch(k + 1);
-      if (held <= 0) continue;
-      STEEL_PRAGMA_UNROLL
-      for (short d = 0; d < G::kBK; d += kSK) {
-        mma_mem<threadgroup T, T, BKP>(Dtile.frag_at(0, 0), Dtile.frag_at(0, 1), a + d, BKP, b + d);
-        if constexpr (decltype(two)::value) {
-          mma_mem<threadgroup T, T, BKP>(Dtile.frag_at(1, 0), Dtile.frag_at(1, 1), a + 16 * BKP + d, BKP, b + d);
-        }
-      }
-    }
-  });
-}
-
-template <typename T>
-METAL_FUNC void store_held(thread NAXTile<float, kTM, kTN>& Dtile, device T* to, const int ld, const int held) {
-  if (held == kSM) {
-    Dtile.store(to, ld);
-  } else {
-    Dtile.store_safe(to, ld, short2(kSN, short(held)));
-  }
-}
-
-template <typename T, typename Q, int BM>
-METAL_FUNC void gather_team(
-    const device T* x,
-    const device uint8_t* w,
-    thread Q& q,
-    const uint4 desc,
-    const int y_col,
-    device T* y,
-    const int N,
-    const int K,
-    threadgroup T* Ws,
-    const uint sgid,
-    const uint lane) {
-  using G = TeamGeo<BM>;
-  const size_t w_row = size_t(desc.y) * N + y_col;
-  q.advance(w_row * (K / Q::kGroup));
-  const uint at = sgid * 32 + lane;
-  TileLoader<Q, G> loader(w + w_row * (K * Q::kBits / 8), K, q, at < uint(G::kLT) ? at : 0);
-  const int m0 = kSM * int(sgid / (kTeamN / kSN));
-  const int held = min(int(kSM), int(desc.z) - m0);
-  NAXTile<float, kTM, kTN> Dtile;
-  Dtile.clear();
-  team_steps<T, Q, G, false>(
-      Dtile, x + size_t(desc.x) * K, [](const int r) { return uint(r); }, loader, int(desc.z), held, K, Ws, sgid, lane);
-  if (held > 0) store_held(Dtile, y + size_t(desc.x + m0) * N + y_col + kSN * int(sgid % (kTeamN / kSN)), N, held);
 }
 
 // seg: mlx's segmented sorted gather kernel (affine_gather_qmm_rhs_seg_nax /
@@ -816,7 +716,7 @@ METAL_FUNC void gather_db(
 // (columns, tiles) as mlx lays it out. GX > 0: tile t on grid x t % GX and
 // (t / GX, column) on y, so all threadgroups of a row tile share one x
 // coordinate and a tile's columns run GX threadgroups apart.
-template <int GX, int BN = kBN>
+template <int GX>
 METAL_FUNC bool tile_of(
     const device uint32_t* tiles,
     const uint tile_count,
@@ -827,7 +727,7 @@ METAL_FUNC bool tile_of(
   uint t;
   uint c;
   if constexpr (GX > 0) {
-    const uint n_cols = uint((N + BN - 1) / BN);
+    const uint n_cols = uint((N + kBN - 1) / kBN);
     t = (tid.y / n_cols) * GX + tid.x;
     c = tid.y % n_cols;
   } else {
@@ -838,7 +738,7 @@ METAL_FUNC bool tile_of(
     return false;
   }
   desc = *((const device uint4*)tiles + t);
-  y_col = int(c) * BN;
+  y_col = int(c) * kBN;
   return true;
 }
 

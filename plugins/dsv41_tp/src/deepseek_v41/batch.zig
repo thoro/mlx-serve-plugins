@@ -12,7 +12,6 @@
 //! round apart from the plain steps'.
 
 const std = @import("std");
-const trial = @import("trial.zig");
 const kit = @import("mlx_serve");
 const mlx = kit.mlx;
 const log = kit.log;
@@ -143,7 +142,6 @@ pub const Kernels = struct {
     engram_wide: bool = false,
     /// A wide round's output projections; with it the index layers' products take every row at once.
     wide_proj: ?dkern.wide_proj.Kernel = null,
-    draft_rope: ?mlx.mlx_fast_metal_kernel = null,
     int8_head: ?dkern.int8_head.Kernel = null,
     draft_act: ?@import("draft_act.zig").Activation = null,
     markov: ?@import("markov.zig").Kernels = null,
@@ -188,7 +186,6 @@ pub const Kernels = struct {
         const nax = kit.mlx_device.naxAvailable();
         k.engram_wide = nax;
         if (dkern.int8_head.available()) k.wide_proj = try dkern.wide_proj.Kernel.build();
-        if (k.wide_proj != null and m.dspark != null and round_forms.on(.draft_out)) k.draft_rope = try buildDraftRope();
         if (m.head_part.int8 != null) k.int8_head = try dkern.int8_head.Kernel.build();
         if (nax) {
             k.moe_nax = try dkern.moe_nax.build();
@@ -240,7 +237,6 @@ pub const Kernels = struct {
         k.draws.drop();
         if (k.vote) |x| _ = mlx.mlx_fast_metal_kernel_free(x);
         if (k.rope) |x| _ = mlx.mlx_fast_metal_kernel_free(x);
-        if (k.draft_rope) |x| _ = mlx.mlx_fast_metal_kernel_free(x);
         if (k.kv_row) |x| _ = mlx.mlx_fast_metal_kernel_free(x);
         if (k.merge) |x| _ = mlx.mlx_fast_metal_kernel_free(x);
         if (k.split_merge) |x| _ = mlx.mlx_fast_metal_kernel_free(x);
@@ -671,8 +667,8 @@ fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u
     sp.late = late;
     var b: Step = .{ .slots = slots, .states = states, .at = at[0..N], .sp = &sp, .targets = targets };
     defer b.deinit();
-    // A round inside a prompt's chunk hands its layers over in two parts, each with its own launches: the mix beside the sum only where asked.
-    b.mix_wait = useMixWait(&m.batch, slots, N, chunk != null and !ride_rounds.mixes());
+    // A round inside a prompt's chunk hands its layers over in two parts, each with its own launches.
+    b.mix_wait = useMixWait(&m.batch, slots, N, chunk != null);
     if (begun) |g| {
         dsv41.hold(&sp.xs[0], g.x);
         dsv41.hold(&sp.pres[0], g.pre);
@@ -703,14 +699,9 @@ fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u
         var ride: Ride = .{ .m = m, .gpa = gpa, .b = &b, .few = few, .ev = &ev, .behind = &behind };
         defer ride.close();
         var rider: ride_rounds.Rider = .{ .ctx = &ride, .rows = N, .front = &Ride.front, .back = &Ride.back };
-        // A round of few rows hands its layers over further apart.
-        if (!few and ride_rounds.goesAhead()) rider.ahead = &Ride.ahead;
-        ride.rider = &rider;
         m.rider = &rider;
         defer m.rider = null;
         try c.go();
-        // An attention that went ahead for a layer the chunk then did not share: built again below, its rows would be appended twice.
-        if (ride.sc != null) return error.Dsv41RideAheadLeft;
         from = rider.next;
         ride_rounds.note(N, from, m.n_layers);
     }
@@ -768,17 +759,7 @@ fn headRows(sc: *Scope, m: *const Model, b: *const Step) !A {
 }
 
 fn useMixWait(k: *const Kernels, slots: usize, n: usize, riding: bool) bool {
-    return !riding and slots > 1 and mixesBeside(k, n) and round_forms.on(.mix_wait);
-}
-
-/// Whether a group's `n` rows can take their mixes beside the link's sums.
-pub fn mixesBeside(k: *const Kernels, n: usize) bool {
-    return k.pair_mix and useWideHc(k, n);
-}
-
-/// Whether a round of `slots` requests and `n` rows on its own has the mix beside the sum: what `ride_rounds.mixes` can give a riding one.
-pub fn mixServes(m: *const Model, slots: usize, n: usize) bool {
-    return useMixWait(&m.batch, slots, n, false);
+    return !riding and slots > 1 and k.pair_mix and useWideHc(k, n) and round_forms.on(.mix_wait);
 }
 
 fn canPrepare(m: *const Model, next: usize) bool {
@@ -788,22 +769,13 @@ fn canPrepare(m: *const Model, next: usize) bool {
     return true;
 }
 
-/// `local` summed over the ranks, and `x`'s mix by `hc` in `out`, made while the link works.
-/// `now`: as `linkSum`.
-pub fn sumAndMix(sc: *Scope, m: *const Model, local: A, x: A, hc: *const dsv41.Hc, out: *Split, now: bool) !A {
+fn sumAndMix(sc: *Scope, m: *const Model, local: A, x: A, hc: *const dsv41.Hc, out: *Split) !A {
     // Only the first sibling crosses to the CPU. The second can start the mix
     // behind its flag without reading the sum or waiting for it.
     const pair = try sc.beside(local, x);
-    const sum = try linkSum(sc, m, pair[0], now);
+    const sum = try dsv41.tpDecodeSum(sc, m, pair[0]);
     out.* = try dsv41.hcMixSplitWide(sc, m, pair[1], hc, try dsv41.hcEps(sc, m));
-    // The sum's reader comes with a later launch, which must not take the mix along behind its wait.
-    if (now) try dsv41.asyncEvalAll(&.{ out.pre, out.post, out.comb });
     return sum;
-}
-
-/// A round's rows summed over the ranks. `now`: the sum starts with what it reads, before anything submitted later; else with the launch that reads it.
-fn linkSum(sc: *Scope, m: *const Model, x: A, now: bool) !A {
-    return if (now) dsv41.tpDecodeSumNow(sc, m, x) else dsv41.tpDecodeSum(sc, m, x);
 }
 
 /// The layers from `behind` up to `end`, all built, go to the GPU.
@@ -830,9 +802,6 @@ const Ride = struct {
     /// The layer between its two parts.
     sc: ?Scope = null,
     ffn: [7]A = undefined,
-    rider: *const ride_rounds.Rider = undefined,
-    /// Both parts of a layer take the same form: `layer`'s `prepare`.
-    prepare: bool = false,
 
     fn close(r: *Ride) void {
         if (r.sc) |*sc| sc.deinit();
@@ -841,35 +810,19 @@ const Ride = struct {
 
     fn front(ctx: *anyopaque, li: usize) anyerror![3]A {
         const r: *Ride = @ptrCast(@alignCast(ctx));
-        // What `ahead` built waits here.
-        if (r.sc == null) try r.start(li, false);
-        return r.ffn[4..7].*;
-    }
-
-    fn ahead(ctx: *anyopaque, li: usize) anyerror!void {
-        const r: *Ride = @ptrCast(@alignCast(ctx));
-        try r.start(li, true);
-        ride_rounds.noteAhead();
-    }
-
-    /// `now`: the attention's sum starts at once, and the experts' input behind it stays for later launches.
-    fn start(r: *Ride, li: usize, now: bool) !void {
         std.debug.assert(r.sc == null);
         if (r.behind.* < li and !r.few) try handOver(r.gpa, r.b, r.ev, r.behind, li);
         try r.b.sp.sendEngram(li);
         r.sc = Scope.init(r.gpa, r.m.s);
-        r.prepare = r.b.mix_wait and canPrepare(r.m, li + 1);
-        if (r.prepare) ride_rounds.noteMix();
-        r.ffn = try toExperts(&r.sc.?, r.m, r.b, li, r.prepare, now);
+        r.ffn = try toExperts(&r.sc.?, r.m, r.b, li, false);
+        return r.ffn[4..7].*;
     }
 
     fn back(ctx: *anyopaque, li: usize, part: A, now: bool) anyerror!void {
         const r: *Ride = @ptrCast(@alignCast(ctx));
         defer r.close();
-        // Where the next layer goes ahead, the round's sum starts here and `ahead` hands over what reads it: the prompt's sum then waits for neither.
-        const leads = r.rider.leads;
-        try behindExperts(&r.sc.?, r.m, r.b, li, r.ffn[0..4], part, r.prepare, leads);
-        if (now and !leads and dsv41.handsOver(r.m, r.few, li)) try handOver(r.gpa, r.b, r.ev, r.behind, li + 1);
+        try behindExperts(&r.sc.?, r.m, r.b, li, r.ffn[0..4], part, false);
+        if (now and dsv41.handsOver(r.m, r.few, li)) try handOver(r.gpa, r.b, r.ev, r.behind, li + 1);
     }
 };
 
@@ -879,7 +832,7 @@ fn layer(sc: *Scope, m: *Model, b: *Step, li: usize, overlap: bool) !void {
     const ly = &m.layers[li];
     const sp = b.sp;
     const prepare = b.mix_wait and canPrepare(m, li + 1);
-    const p = try toExperts(sc, m, b, li, prepare, false);
+    const p = try toExperts(sc, m, b, li, prepare);
     const experts = (if (m.batch.moe_nax != null and sp.L > dsv41.tp_moe_cap) try expertRows(sc, m, ly, p[4..7], dkern.moe_nax.max_rows) else null) orelse
         try expertRows(sc, m, ly, p[4..7], dsv41.tp_moe_cap) orelse
         (if (sp.L > dkern.moe_fp4.max_rows) try expertRows(sc, m, ly, p[4..7], dkern.moe_fp4.max_rows) else null) orelse
@@ -890,12 +843,12 @@ fn layer(sc: *Scope, m: *Model, b: *Step, li: usize, overlap: bool) !void {
         round_gaps.mark(.experts);
         try sp.sendEngram(li);
     }
-    try behindExperts(sc, m, b, li, p[0..4], experts, prepare, false);
+    try behindExperts(sc, m, b, li, p[0..4], experts, prepare);
 }
 
 /// Layer `li` up to its experts, as `ffnIn` leaves it: the FFN's stream and mix, then the experts' input, routes and weights.
-/// `prepare`: the mix waits behind the experts' sum, for `behindExperts` with the same. `now`: the attention's sum starts at once (`linkSum`).
-fn toExperts(sc: *Scope, m: *Model, b: *Step, li: usize, prepare: bool, now: bool) ![7]A {
+/// `prepare`: the mix waits behind the experts' sum, for `behindExperts` with the same.
+fn toExperts(sc: *Scope, m: *Model, b: *Step, li: usize, prepare: bool) ![7]A {
     const x = try engramIn(sc, m, b.sp, li);
     if (b.targets > 0) if (m.dspark.?.target(li)) |t| {
         dsv41.hold(&b.main[t], try dspark.mainRow(sc, m, x));
@@ -903,25 +856,24 @@ fn toExperts(sc: *Scope, m: *Model, b: *Step, li: usize, prepare: bool, now: boo
     var sa: Split = undefined;
     const ao = try fusedAttention(sc, m, b, li, x, &sa) orelse try rowAttention(sc, m, b, li, x, &sa);
     const sum = if (b.attn_h.ctx != null)
-        try sumAndMix(sc, m, ao, x, &m.layers[li].hc_attn, &sa, now)
+        try sumAndMix(sc, m, ao, x, &m.layers[li].hc_attn, &sa)
     else
-        try linkSum(sc, m, ao, now);
+        try dsv41.tpDecodeSum(sc, m, ao);
     return ffnInputs(sc, m, li, x, try ablation.attn(sc, m, li, sum), &sa, b.slots, prepare);
 }
 
 /// The layer's end: the ranks' parts summed and folded into the stream, `ffn` as `toExperts` left its first four.
-/// `now`: the sum starts at once.
-fn behindExperts(sc: *Scope, m: *const Model, b: *Step, li: usize, ffn: *const [4]A, experts: A, prepare: bool, now: bool) !void {
+fn behindExperts(sc: *Scope, m: *const Model, b: *Step, li: usize, ffn: *const [4]A, experts: A, prepare: bool) !void {
     const sp = b.sp;
     if (prepare) {
         var sf: Split = undefined;
-        const mixed = try sumAndMix(sc, m, experts, ffn[0], &m.layers[li].hc_ffn, &sf, now);
+        const mixed = try sumAndMix(sc, m, experts, ffn[0], &m.layers[li].hc_ffn, &sf);
         const next = try dsv41.hcExpandNormLaunch(sc, m, ffn[0], mixed, &sf, sf.pre, m.layers[li + 1].attn_norm, try dsv41.hcEps(sc, m));
         dsv41.hold(&sp.xs[0], next.x1);
         dsv41.hold(&sp.pres[0], sf.pre);
         dsv41.hold(&b.attn_h, next.h);
     } else {
-        const mixed = try linkSum(sc, m, experts, now);
+        const mixed = try dsv41.tpDecodeSum(sc, m, experts);
         dsv41.hold(&sp.xs[0], try dsv41.hcExpand(sc, ffn[0], mixed, &.{ .pre = ffn[1], .post = ffn[2], .comb = ffn[3] }));
         dsv41.hold(&sp.pres[0], ffn[1]);
         dsv41.hold(&b.attn_h, none);
@@ -958,7 +910,7 @@ fn engramIn(sc: *Scope, m: *const Model, sp: *const dsv41.Spans, li: usize) !A {
 /// half of the outputs, as for a row alone: decided by the step's rows, which both ranks share. `stream`: the rows' hidden state.
 pub fn engramRows(sc: *Scope, m: *const Model, e: *const dsv41.EngramLayer, x: A, stream: A) !A {
     if (dim(x, 0) <= engram_parts.max_rows) if (e.half) |*h| return engram_parts.join(sc, m, try rowWords(sc, m, h, x), stream);
-    const wide = if (m.batch.engram_wide) try engram_wide.project(sc, m.batch.wide_proj, &e.wkv, x) else null;
+    const wide = if (m.batch.engram_wide) try engram_wide.project(sc, &e.wkv, x) else null;
     return wide orelse rowWords(sc, m, &e.wkv, x);
 }
 
@@ -1282,20 +1234,6 @@ fn buildRope() !mlx.mlx_fast_metal_kernel {
     return dsv41.buildKernel("dsv41tp_rope_rows", &.{ "x", "periods", "off", "scal" }, &.{"out"}, rope, dsv41.FP8_HEADER);
 }
 
-/// DSpark's F32 quotient rounds to BF16 before rotation and again before conversion
-/// to half. Store groups of 4096 side by side in memory in wo_a's [group, row, K] order.
-fn buildDraftRope() !mlx.mlx_fast_metal_kernel {
-    const src = comptime blk: {
-        const patch = dsv41.patched;
-        var s = patch(dsv41.ROPE_TAIL_SOURCE, "float(row + off)", "float(off[row])");
-        s = patch(s, "float(x[i])", "float(bfloat(x[i]))");
-        s = patch(s, "float(x[b]), x2 = float(x[b + 1])", "float(bfloat(x[b])), x2 = float(bfloat(x[b + 1]))");
-        s = patch(s, "r = float(T(", "r = float(bfloat(");
-        break :blk patch(s, "out[i] = OT(T(r));", "out[(size_t(i % ROW / 4096) * x_shape[0] + row) * 4096 + i % 4096] = OT(float(bfloat(r)));");
-    };
-    return dsv41.buildKernel("dsv41tp_draft_rope_out", &.{ "x", "periods", "off", "scal" }, &.{"out"}, src, dsv41.FP8_HEADER);
-}
-
 /// `at`, or `at` behind the int32 scalar `base`.
 fn positions(sc: *Scope, at: []const usize, base: ?A) !A {
     var offsets: [max_rows]i32 = undefined;
@@ -1563,11 +1501,11 @@ pub fn checkMixWait(b: anytype) !void {
         const a = try dsv41.tpDecodeSum(&sc, m, ao);
         const ff = try dsv41.hcExpandNormLaunch(&sc, m, xs, a, &pa.sp, pa.sp.pre, wf, eps);
         var after_x: Split = undefined;
-        const got_y = try sumAndMix(&sc, m, ex, x, &mixes[0], &after_x, false);
+        const got_y = try sumAndMix(&sc, m, ex, x, &mixes[0], &after_x);
         const got = try dsv41.hcExpandNormLaunch(&sc, m, x, got_y, &after_x, after_x.pre, wa, eps);
         try dsv41.asyncEvalAll(&.{ got.x1, after_x.pre });
         var after_a: Split = undefined;
-        const got_a = try sumAndMix(&sc, m, ao, got.x1, &mixes[1], &after_a, false);
+        const got_a = try sumAndMix(&sc, m, ao, got.x1, &mixes[1], &after_a);
         const got_ff = try dsv41.hcExpandNormLaunch(&sc, m, got.x1, got_a, &after_a, after_a.pre, wf, eps);
         try same(&.{ y, sf.pre, sf.post, sf.comb, xs, pa.h, a, pa.sp.pre, pa.sp.post, pa.sp.comb, ff.x1, ff.h }, &.{
             got_y, after_x.pre, after_x.post, after_x.comb, got.x1, got.h, got_a, after_a.pre, after_a.post, after_a.comb, got_ff.x1, got_ff.h,
@@ -1721,6 +1659,9 @@ test "dsv41_tp batch: a group's rows share one attn_in and one q_rows call, a si
 }
 
 test "dsv41_tp batch: the compiled attn_out fallback projects all heads in one call across split boundaries" {
+    // The probe supplies a compiled region and row IDs, without projection weights.
+    narrow.set(false);
+    defer narrow.set(true);
     const t = std.testing;
     const s = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
@@ -2293,8 +2234,8 @@ fn anyLengths(s: mlx.mlx_stream, kernels: ?struct { scorer: dkern.idx_score.Kern
         // Longer than the agents' chats: the source cuts its rows, too.
         .{ 9000, 140000, 510, 7000, 270000, 16000 },
     };
-    defer group_index.setLong(false);
-    defer group_index.setShared(false);
+    defer group_index.setLong(true);
+    defer group_index.setShared(true);
     defer group_index.least_spared = group_index.least_spared_default;
     defer group_index.most_scores = group_index.most_scores_default;
     const hooks = dsv41.clusterHooks().*;
@@ -2351,7 +2292,7 @@ fn anyLengths(s: mlx.mlx_stream, kernels: ?struct { scorer: dkern.idx_score.Kern
             {
                 // On a pair each rank scores its own users, and both have all picks.
                 group_index.setShared(true);
-                defer group_index.setShared(false);
+                defer group_index.setShared(true);
                 group_index.least_spared = 1;
                 group_index.shared_ran = 0;
                 group_index.shared_all = 0;
@@ -2820,48 +2761,6 @@ fn checkFewSplits(picks: usize) !void {
     }
 }
 
-test "dsv41_tp copies: draft inverse rope and both products keep every word" {
-    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !kit.mlx_device.naxAvailable()) return error.SkipZigTest;
-    const t = std.testing;
-    const s = mlx.gpuStream();
-    defer _ = mlx.mlx_stream_free(s);
-    var held = Scope.init(t.allocator, s);
-    defer held.deinit();
-    var m: Model = undefined;
-    m.act = .bfloat16;
-    m.cfg.dsv4_rope_head_dim = 64;
-    m.rope_plain.inv = try held.astype(try held.arange(1, 33), .float32);
-    m.batch = .{};
-    defer m.batch.deinit();
-    m.batch.rope = try buildRope();
-    m.batch.draft_rope = try buildDraftRope();
-    m.batch.wide_proj = try dkern.wide_proj.Kernel.build();
-    var ly: dsv41.Layer = undefined;
-    ly.wo_a = try dkern.wide_proj.weights(&held, 4, 1024, 4096);
-    ly.wo_b = try dkern.wide_proj.weights(&held, 1, 5120, 4096);
-    for (dkern.wide_proj.least..dkern.wide_proj.most + 1) |rows| {
-        var sc = Scope.init(t.allocator, s);
-        defer sc.deinit();
-        const key = try sc.keep(blk: {
-            var seed = mlx.mlx_array_new();
-            try mlx.check(mlx.mlx_random_key(&seed, 5));
-            break :blk seed;
-        });
-        var x = mlx.mlx_array_new();
-        const raw = try sc.res(mlx.mlx_random_normal(&x, &.{ ci(rows), 32, 512 }, 3, .float32, 0, 1, key, s), &x);
-        var p: [dkern.wide_proj.most]i32 = undefined;
-        for (p[0..rows], 0..) |*pos, i| pos.* = @intCast((i / 6 * 31337) % 170000 + i % 6);
-        const pos = try sc.ints(p[0..rows], &.{ci(rows)});
-        const old = try dsv41.ropeQatOn(&sc, &m, m.batch.rope.?, try sc.astype(raw, .bfloat16), m.rope_plain.inv, pos, 1, null, null);
-        const transposed = try sc.transpose(try sc.reshape(old, &.{ ci(rows), 4, 4096 }), &.{ 1, 0, 2 });
-        const got = try dspark.groupedRope(&sc, &m, raw, pos, 4);
-        try t.expect(try sameBytes(try sc.astype(transposed, .float16), got, &sc));
-        const want = try dsv41.attnOutRoped(&sc, &m, &ly, old);
-        const y = try m.batch.wide_proj.?.both(&sc, &ly.wo_a, &ly.wo_b, got);
-        try t.expect(try sameBytes(want, y, &sc));
-    }
-}
-
 test "dsv41_tp batch: one merge for a whole group keeps the words of today's merges and of the outputs behind them" {
     const t = std.testing;
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !kit.mlx_device.naxAvailable()) return error.SkipZigTest;
@@ -2989,10 +2888,8 @@ test "dsv41_tp batch: query heads from the pack's codes, roped in their product,
     const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     defer round_forms.use(round_forms.all);
-    round_forms.set(&.{.heads_codes});
     const k = try dkern.wide_proj.Kernel.build();
     defer k.deinit();
-    try t.expect(k.codes_roped != null);
     var held = Scope.init(t.allocator, s);
     defer held.deinit();
     var l = try dkern.wide_proj.weights(&held, 1, 1024, 1280);
@@ -3013,7 +2910,8 @@ test "dsv41_tp batch: query heads from the pack's codes, roped in their product,
         round_forms.set(&.{});
         const want = try k.roped(&sc, &l, x, turn) orelse return error.RopedDeclined;
         try t.expect(try sameBytes(want, try k.roped(&sc, &twice, x, turn) orelse return error.RopedDeclined, &sc));
-        round_forms.set(&.{.heads_codes});
+        const saved = round_forms.enter(28);
+        defer round_forms.leave(saved);
         const got = try k.roped(&sc, &l, x, turn) orelse return error.RopedDeclined;
         const doubled = try k.roped(&sc, &twice, x, turn) orelse return error.RopedDeclined;
         var moved = turn;

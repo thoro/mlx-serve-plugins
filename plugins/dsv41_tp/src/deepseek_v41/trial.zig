@@ -6,25 +6,7 @@ const std = @import("std");
 const log = @import("mlx_serve").log;
 
 pub const Form = enum(u4) {
-    index_shared = 0,
-    last_rows = 1,
-    short_span = 2,
-    /// The drafter's experts of up to four writers through `moe_fp4.fused`, and one writer's `wo_a` from its codes in blocks (`wo_a.Few`).
-    lone_round = 3,
-    /// Lost parts of the first Engram table read back into the page cache (table_back.zig).
-    table_back = 4,
-    /// The routed scales of a call of 2 to 32 rows from their 4-bit copy.
-    few_nib = 5,
-    /// Each routed expert's down read once at 2 to 4 rows.
-    down_once = 6,
-    eight_parts = 7,
-    prompt_nax = 8,
-    ride_wide = 9,
-    team_rows = 10,
-    ride_short = 11,
-    code_pairs = 12,
-    tiles_96 = 13,
-    full_window = 14,
+    base = 0, // Required marker in every trial mask.
     dummy = 15,
 };
 
@@ -62,7 +44,7 @@ const Schedule = struct {
         if (ids.len < head or !std.mem.eql(u32, ids[1..3], &magic)) return false;
         const n = ids[5];
         const good = n > 0 and n <= most_masks and ids.len >= head + n and for (ids[head..][0..n]) |v| {
-            if (v & ~@as(u32, valid) != 0 or v & bit(.index_shared) == 0) break false;
+            if (v & ~@as(u32, valid) != 0 or v & bit(.base) == 0) break false;
         } else true;
         if (!good) {
             log.warn("[trial] invalid control, every mask must set bit 0 and use only 0x{x}\n", .{valid});
@@ -88,11 +70,6 @@ var st: Schedule = .{};
 
 pub fn read() u2 {
     return begin(if (std.c.getenv("MLXTP_TRIAL")) |v| std.mem.span(v) else null);
-}
-
-/// Whether the environment asks for a trial, for the bill, which is made before `read`.
-pub fn asked() bool {
-    return if (std.c.getenv("MLXTP_TRIAL")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
 }
 
 pub fn begin(value: ?[]const u8) u2 {
@@ -175,7 +152,7 @@ pub const Observation = struct {
 pub var observed: Observation = .{};
 
 pub fn note(comptime form: Form) void {
-    if (form == .dummy) @compileError("dummy has no launch");
+    if (form == .base or form == .dummy) @compileError("the marker and dummy have no launch");
     if (listening) observed.took |= st.now & bit(form);
 }
 
@@ -189,8 +166,8 @@ test "dsv41_tp trial: only a control over 1,000 lets a lone writer's rounds turn
     const t = std.testing;
     defer _ = begin(null);
     _ = begin("1");
-    const a = bit(.index_shared) | bit(.dummy);
-    const b = bit(.index_shared);
+    const a = bit(.base) | bit(.dummy);
+    const b = bit(.base);
     try begins(&.{ 1, magic[0], magic[1], 10, 7, 2, a, b }, 0, agreed);
     for (0..25) |_| round(1);
     try t.expectEqual(0, block());
@@ -210,73 +187,4 @@ test "dsv41_tp trial: only a control over 1,000 lets a lone writer's rounds turn
     for (0..5) |_| round(1);
     try t.expectEqual(0, st.rounds);
     try t.expectEqual(1000, st.rounds_per_block);
-}
-
-/// One lever's bit: nothing without a trial or a control, and then only where the mask has it.
-fn turnsAlone(comptime form: Form, comptime asks: fn () bool) !void {
-    const t = std.testing;
-    defer _ = begin(null);
-    _ = begin(null);
-    try t.expect(!asks());
-    _ = begin("1");
-    try t.expect(!asks());
-    const base = bit(.index_shared);
-    try begins(&.{ 1, magic[0], magic[1], 1001, 0, 3, base | bit(form), base, valid & ~bit(form) }, 0, agreed);
-    for (0..6) |i| {
-        round(1);
-        try t.expectEqual(i % 3 == 0, asks());
-        try t.expectEqual(0, observed.took);
-        note(form);
-        try t.expectEqual(if (i % 3 == 0) bit(form) else 0, observed.took);
-    }
-}
-
-test "dsv41_tp trial lone round: off by default, only bit 3, stages of up to four writers and 32 rows, wo_a from 2 to 8 rows" {
-    const asks = @import("dspark.zig").fusedStage;
-    const out = @import("decode/wo_a.zig").servesFew;
-    try turnsAlone(.lone_round, struct {
-        fn one() bool {
-            return asks(1, 5);
-        }
-    }.one);
-    try turnsAlone(.lone_round, struct {
-        fn four() bool {
-            return out(4);
-        }
-    }.four);
-    const t = std.testing;
-    defer _ = begin(null);
-    _ = begin("1");
-    try begins(&.{ 1, magic[0], magic[1], 1001, 0, 1, bit(.index_shared) | bit(.lone_round) }, 0, agreed);
-    for (1..5) |writers| try t.expect(asks(writers, 5 * writers));
-    try t.expect(asks(4, 32) and !asks(5, 25) and !asks(4, 33) and !asks(1, 0) and !asks(0, 5));
-    for (0..12) |rows| try t.expectEqual(rows >= 2 and rows <= 8, out(rows));
-}
-
-test "dsv41_tp trial few nib: off by default, only bit 5, only from 2 to 32 rows" {
-    const asks = @import("decode/moe_fp4.zig").nibRows;
-    try turnsAlone(.few_nib, struct {
-        fn five() bool {
-            return asks(5);
-        }
-    }.five);
-    const t = std.testing;
-    defer _ = begin(null);
-    _ = begin("1");
-    try begins(&.{ 1, magic[0], magic[1], 1001, 0, 1, bit(.index_shared) | bit(.few_nib) }, 0, agreed);
-    for (0..40) |rows| try t.expectEqual(rows >= 2 and rows <= 32, asks(rows));
-}
-
-test "dsv41_tp trial down once: off by default, only bit 6, only from 2 to 4 rows" {
-    const asks = @import("decode/moe_fp4.zig").downOnceRows;
-    try turnsAlone(.down_once, struct {
-        fn three() bool {
-            return asks(3);
-        }
-    }.three);
-    const t = std.testing;
-    defer _ = begin(null);
-    _ = begin("1");
-    try begins(&.{ 1, magic[0], magic[1], 1001, 0, 1, bit(.index_shared) | bit(.down_once) }, 0, agreed);
-    for (0..40) |rows| try t.expectEqual(rows >= 2 and rows <= 4, asks(rows));
 }

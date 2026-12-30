@@ -157,7 +157,7 @@ fn Steps(comptime P: type) type {
 
         pub fn run(o: *@This(), r: usize, m: *P.Model) !void {
             P.early.set(true);
-            defer P.early.set(false);
+            defer P.early.set(true);
             pair_test.widerLaunches(o.wider);
             defer pair_test.widerLaunches(false);
             m.mdl.ahead = o.layers[r];

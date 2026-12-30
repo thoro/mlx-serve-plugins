@@ -1,12 +1,10 @@
-//! What one user's draft round hands the GPU before the host has read the round before. `DSV41TP_GAP`, 1 unless set, 0 for none; both Macs must
-//! have the same. Both ranks choose by what both hold alike, so their link calls stay in one order.
+//! What one user's draft round hands the GPU before the host has read the round before. Both ranks choose by what both hold alike, so their link calls stay in one order.
 //!   off:    trunk | wait | drafter | wait | trunk
 //!   freed:  trunk, drafter | wait | trunk        the GPU counts the drafts that stay
 //! Layer 0 of the next round behind the drafter lost 76 us a round on code on two M5 Ultra (28 December 2026), so the round waits for its drafts.
 
 const std = @import("std");
 const log = @import("mlx_serve").log;
-const narrow = @import("narrow.zig");
 
 pub const Parts = packed struct(u8) {
     /// The next drafts go out behind the trunk, from the accept count on the GPU (`dspark.freeAfter`). Same words.
@@ -17,37 +15,28 @@ pub const Parts = packed struct(u8) {
     _: u6 = 0,
 };
 
-/// What runs with the setting on.
 pub const shipped: Parts = .{ .freed = true, .joined = true };
+const Reference = if (@import("builtin").is_test) struct {
+    var parts: Parts = shipped;
+} else void;
 
-/// What the ranks compare for a setting that is neither 0 nor 1.
-pub const unknown = narrow.unknown;
-
-var parts: Parts = .{};
 /// This load's. Rounds come from one thread.
 var all: Counts = .{};
 var told: Counts = .{};
 
-/// Reads the variable; the load calls it before the ranks compare.
-pub fn read() u8 {
-    const v = std.c.getenv("DSV41TP_GAP");
-    parts = .{};
+pub fn reset() void {
     all = .{};
     told = .{};
-    const is_on = narrow.parse(if (v) |p| std.mem.span(p) else null) catch return unknown;
-    if (is_on) parts = shipped;
-    return @intFromBool(is_on);
 }
 
 pub fn on() Parts {
-    return parts;
+    return if (@import("builtin").is_test) Reference.parts else shipped;
 }
 
-/// For tests: these from here on, the counts from 0.
+/// The reference model can finish the trunk before it starts a draft.
 pub fn set(to: Parts) void {
-    parts = to;
-    all = .{};
-    told = .{};
+    Reference.parts = to;
+    reset();
 }
 
 /// Work submitted early. All that was begun is taken or thrown.
@@ -94,7 +83,7 @@ pub fn end(slot: ?u32) void {
 
 test "dsv41_tp gaps: a count lost, taken twice or not the host's shows, and a request's line holds its own" {
     const t = std.testing;
-    defer set(.{});
+    defer set(shipped);
     const good: Early = .{ .could = 6, .begun = 5, .taken = 4, .thrown = 1 };
     try t.expect(good.whole());
     inline for (.{ "begun", "taken", "thrown", "wrong" }) |f| {

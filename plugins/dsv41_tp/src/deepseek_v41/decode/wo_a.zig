@@ -13,7 +13,6 @@ const kernelSource = @import("../../kernel_text.zig").source;
 const mxfp8_qmv = @import("mlx_serve").blocks.qmm.mxfp8_qmv;
 const dsv41 = @import("../deepseek_v41.zig");
 const decode = @import("decode.zig");
-const trial = @import("../trial.zig");
 const wide_proj = @import("wide_proj.zig");
 const twinLaunch = @import("moe_fp4.zig").twinLaunch;
 
@@ -109,7 +108,7 @@ const few_most = 8;
 /// The parts of K, a simdgroup each.
 const few_split = 8;
 
-/// A trial's launches for one user's few rows: the merged heads in a launch of their own, then `wo_a`'s codes on the matrix units, read from a copy in blocks of
+/// Launches for one user's few rows: the merged heads in a launch of their own, then `wo_a`'s codes on the matrix units, read from a copy in blocks of
 /// 32 x 32 (`codeBlocks`). The heads are rounded to bf16 at every row count, where `SOURCE` does it from `nax_rows` on, and the sums run in another order.
 pub const Few = struct {
     heads: mlx.mlx_fast_metal_kernel,
@@ -126,9 +125,9 @@ pub const Few = struct {
     }
 };
 
-/// Whether a trial sends `rows` rows of one user to `Few`. The same on every rank.
+/// The row counts served by the projection from codes in blocks.
 pub fn servesFew(rows: usize) bool {
-    return rows >= few_least and rows <= few_most and trial.enabled(.lone_round, false);
+    return rows >= few_least and rows <= few_most;
 }
 
 /// The mxfp8 codes `w` `[groups, n, K / 4]` with each 32 x 32 of them in one piece.
@@ -163,7 +162,6 @@ fn runFew(sc: *Scope, m: *const dsv41.Dsv41Model, l: *const dsv41.Lin, each: boo
     const y = try twinLaunch(sc, few.product, &.{ x, l.blocks, l.s }, &.{ ci(rows), ci(groups * n) }, .bfloat16, .{ groups * (n / 32) * 32 * few_split, 1 }, 32 * few_split, &.{
         .{ "K", k }, .{ "N", n }, .{ "SPLIT", few_split },
     }, true);
-    trial.note(.lone_round);
     if (!few_logged) @import("mlx_serve").log.info("[dsv41-lone] wo_a of {d} rows from its codes in blocks\n", .{rows});
     few_logged = true;
     return y;
@@ -374,4 +372,8 @@ test "wo_a: up to eight independent rows use the lone row's vector plan" {
         try t.expectEqual(p.tiles * p.tg[0], p.grid[0]);
     }
     try t.expect(plan(grid_rows + 1, 16, 8, 512, 2, 256, 64, .independent, lone) == null);
+}
+
+test "dsv41_tp wo_a: codes in blocks serve 2 to 8 rows" {
+    for (0..12) |rows| try std.testing.expectEqual(rows >= 2 and rows <= 8, servesFew(rows));
 }

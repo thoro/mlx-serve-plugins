@@ -3,7 +3,6 @@
 //! chunk, and the state to keep is cut out behind it (`Cut`): the windows have a ring's slack behind their rows, the pooled rows and keys only grow,
 //! and the open groups are held as the chunk passes them. Each row sees the rows it sees in a pass of its own. Which launches it takes, and so how
 //! its sums round, follows from the chunk's rows.
-//! `DSV41TP_LAST_ROWS`, 0 unless set, 1 to use it; both Macs must have the same.
 
 const std = @import("std");
 const trial = @import("../trial.zig");
@@ -11,44 +10,30 @@ const kit = @import("mlx_serve");
 const log = kit.log;
 const mlx = kit.mlx;
 const dsv41 = @import("../deepseek_v41.zig");
-const narrow = @import("../narrow.zig");
 
 const A = mlx.mlx_array;
 const none: A = .{ .ctx = null };
 
-/// What the ranks compare for a setting that is neither 0 nor 1.
-pub const unknown = narrow.unknown;
+const Reference = if (@import("builtin").is_test) struct {
+    var own_pass = false;
+} else void;
 
-var setting = false;
 /// For tests: the prompts that went this way, and the rows that rode.
 pub var ran: [2]u32 = .{ 0, 0 };
 /// For tests: a fault, the decoder's replay without the rows on top.
 pub var short_replay = false;
 
-/// Reads the variable; the load calls it before the ranks compare.
-pub fn read() u8 {
-    const v = std.c.getenv("DSV41TP_LAST_ROWS");
-    return configure(if (v) |p| std.mem.span(p) else null);
-}
-
-fn configure(v: ?[]const u8) u8 {
-    set(false);
-    setting = narrow.parse(v orelse return 0) catch return unknown;
-    return @intFromBool(setting);
-}
-
 /// For tests.
 pub fn set(to: bool) void {
-    setting = to;
+    Reference.own_pass = !to;
     ran = .{ 0, 0 };
 }
 
 pub fn on() bool {
-    return trial.enabled(.last_rows, setting);
+    return !@import("builtin").is_test or !Reference.own_pass;
 }
 
 pub fn note(rows: usize) void {
-    trial.note(.last_rows);
     if (trial.listens()) trial.observed.rode = rows;
     if (ran[0] == 0) log.info("[dsv41-last-rows] a prompt's last {d} rows ride in the pass before them\n", .{rows});
     ran[0] +|= 1;
@@ -116,18 +101,4 @@ test "dsv41_tp last rows: a pool's open row is held whichever launch passes it, 
             try t.expectEqualSlices(f32, &@as([3]f32, @splat(@floatFromInt(at - 1 - first + plus))), mlx.mlx_array_data_float32(own).?[0..3]);
         }
     };
-}
-
-test "dsv41_tp last rows: off unless set" {
-    defer set(false);
-    try std.testing.expectEqual(0, configure(null));
-    try std.testing.expect(!on());
-    try std.testing.expectEqual(1, configure("1"));
-    try std.testing.expect(on());
-    try std.testing.expectEqual(0, configure("0"));
-    try std.testing.expect(!on());
-    for ([_][]const u8{ "2", "no", "" }) |bad| {
-        try std.testing.expectEqual(unknown, configure(bad));
-        try std.testing.expect(!on());
-    }
 }
