@@ -40,6 +40,10 @@ pub const max_rows = dsv41.region_rows;
 pub const twin_rows = 64;
 pub const twin_from = 5;
 const twin_threads = 256;
+/// The most rows whose `down` runs in groups of `small_threads`: 5 and 6 rows took 42 us a round less on two M5 Ultra. Prompts and wide rounds in pieces
+/// keep `twin_threads`.
+const small_rows = 8;
+const small_threads = 64;
 
 pub const TWIN_HEADER = HEADER ++ kernelSource("plugins/deepseek_v41/kernels/dec_moe_fp4_twin_header.metal");
 /// By bradleypeters (CommunityServe/plugins#142): `UP_SOURCE` with each routed expert read once, and no plan before it.
@@ -48,7 +52,7 @@ const TWIN_PLAN_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_moe_fp4_
 const TWIN_UP_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_moe_fp4_twin_up.metal");
 const PACK_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_moe_fp4_twin_pack.metal");
 const PACKED_UP_SOURCE = dsv41.patched(TWIN_UP_SOURCE, "row, x, sl, wt", "row, interleaved, sl, wt");
-const TWIN_DOWN_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_moe_fp4_twin_down.metal");
+pub const TWIN_DOWN_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_moe_fp4_twin_down.metal");
 const TWIN_SUM_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_moe_fp4_twin_sum.metal");
 
 pub const UP_INS = [_][*:0]const u8{ "x", "w", "scales", "sw", "sscales", "inds", "wts", "lim" };
@@ -305,7 +309,7 @@ fn moeTwin(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: Kernels, ly: *con
     const act = if (servesOnce(g.rows)) try runOnce(sc, kern, g, h, idx, wts) else try runTwinUp(sc, kern, g, h, idx, wts, plan);
     const down = downPass(g.rows);
     const down_plan = if (down.span == 3) try runTwinPlan(sc, kern, idx, g, down.span) else plan;
-    const parts = try runTwinDown(sc, kern, d, g, act, idx, down_plan, down);
+    const parts = try runTwinDown(sc, kern, d, g, act, idx, down_plan, down, g.rows <= small_rows);
     const y = try runTwinSum(sc, kern, g.rows, g.topk, d.n, d.hc, parts, unit.pre, unit.post, unit.comb);
     const logged = &twin_logged[@intFromBool(g.rows > max_rows)];
     if (!logged.*) {
@@ -322,11 +326,11 @@ pub fn downPass(rows: usize) Pass {
 }
 
 /// The GPU walks any excess work in strides of the grid, so no host read of the plan is needed.
-fn twinGroups(g: Up, per: usize, pass: Pass) usize {
+fn twinGroups(g: Up, per: usize, pass: Pass, threads: usize) usize {
     const slots = g.rows * g.topk;
     const entries = @min(slots, g.experts + slots / pass.span);
     const shared = (g.rows + pass.shared - 1) / pass.shared;
-    const sgs = twin_threads / 32;
+    const sgs = threads / 32;
     return @max(1, @min(8192, ((entries + shared) * per + sgs - 1) / sgs));
 }
 
@@ -363,7 +367,7 @@ pub fn runTwinPlan(sc: *dsv41.Scope, kern: Kernels, idx: A, g: Up, span: usize) 
 pub fn runTwinUp(sc: *dsv41.Scope, kern: Kernels, g: Up, x: A, idx: A, wts: A, plan: A) !A {
     const shape = [_]c_int{ ci(g.rows), ci(g.topk + 1), ci(g.n) };
     const cs: usize = if (g.n % 2 == 0) 2 else 1;
-    const groups = twinGroups(g, g.n / cs, .{ .span = 4, .shared = 4 });
+    const groups = twinGroups(g, g.n / cs, .{ .span = 4, .shared = 4 }, twin_threads);
     var inputs = [_]A{ x, g.w, g.s, g.sw, g.ss, idx, wts, kern.lim, plan, undefined };
     const pack = g.rows >= packed_from;
     if (pack) inputs[9] = try twinLaunch(sc, kern.pack, &.{x}, &.{ ci(g.rows), ci(g.k) }, .float32, .{ g.rows * g.k / 4, 1 }, twin_threads, &.{}, false);
@@ -372,12 +376,14 @@ pub fn runTwinUp(sc: *dsv41.Scope, kern: Kernels, g: Up, x: A, idx: A, wts: A, p
     }, true);
 }
 
-pub fn runTwinDown(sc: *dsv41.Scope, kern: Kernels, d: Down, g: Up, act: A, idx: A, plan: A, pass: Pass) !A {
+/// `small`: in groups of `small_threads`, in the same words.
+pub fn runTwinDown(sc: *dsv41.Scope, kern: Kernels, d: Down, g: Up, act: A, idx: A, plan: A, pass: Pass, small: bool) !A {
     const shape = [_]c_int{ ci(g.rows * (g.topk + 1)), ci(d.n) };
     const dc: usize = if (d.n % (2 * d.nc) == 0) 2 else 1;
     const blocks = d.n / (d.nc * dc);
-    const groups = twinGroups(g, blocks, pass);
-    return twinLaunch(sc, kern.twin_down, &.{ act, d.w, d.s, d.sw, d.ss, idx, plan }, &shape, .float32, .{ groups * twin_threads, 1 }, twin_threads, &.{
+    const threads: usize = if (small) small_threads else twin_threads;
+    const groups = twinGroups(g, blocks, pass, threads);
+    return twinLaunch(sc, kern.twin_down, &.{ act, d.w, d.s, d.sw, d.ss, idx, plan }, &shape, .float32, .{ groups * threads, 1 }, threads, &.{
         .{ "K", d.k }, .{ "N", d.n }, .{ "TOPK", g.topk },                         .{ "NC", d.nc },
         .{ "DC", dc }, .{ "RG", 3 },  .{ "SWIDE", @intFromBool(blocks % 2 == 0) }, .{ "SRG", pass.shared },
     }, true);
@@ -398,10 +404,14 @@ test "dsv41_tp moe twin: down uses its own plan from sixteen rows and limits the
     g.topk = 6;
     g.experts = 256;
     // 384 routed entries and 8 shared passes, eight simdgroups per threadgroup.
-    try t.expectEqual(49, twinGroups(g, 1, downPass(g.rows)));
-    try t.expectEqual(8192, twinGroups(g, 1024, downPass(g.rows)));
+    try t.expectEqual(49, twinGroups(g, 1, downPass(g.rows), twin_threads));
+    try t.expectEqual(8192, twinGroups(g, 1024, downPass(g.rows), twin_threads));
     g.experts = 4;
-    try t.expectEqual(18, twinGroups(g, 1, downPass(g.rows)));
+    try t.expectEqual(18, twinGroups(g, 1, downPass(g.rows), twin_threads));
+    // Six rows: 36 entries and two shared passes on 320 column blocks, whatever the groups' size.
+    g.rows = 6;
+    g.experts = 384;
+    for ([_]usize{ small_threads, twin_threads }) |threads| try t.expectEqual((36 + 2) * 320, twinGroups(g, 320, downPass(g.rows), threads) * (threads / 32));
 }
 
 test "dsv41_tp moe twin: every lane of the pack reads its original eight channels" {

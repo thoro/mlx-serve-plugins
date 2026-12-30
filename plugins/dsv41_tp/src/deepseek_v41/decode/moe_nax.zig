@@ -149,7 +149,7 @@ fn runTwin(sc: *dsv41.Scope, kern: fp4.Kernels, g: fp4.Up, d: fp4.Down, in: Inpu
         if (part != .down) y = try fp4.runTwinUp(sc, kern, h, try sc.slice(in.x, 0, lo, hi), ids, try sc.slice(in.wts, 0, lo, hi), try fp4.runTwinPlan(sc, kern, ids, h, 4));
         if (part != .up) {
             const pass = fp4.downPass(h.rows);
-            y = try fp4.runTwinDown(sc, kern, d, h, y, ids, try fp4.runTwinPlan(sc, kern, ids, h, pass.span), pass);
+            y = try fp4.runTwinDown(sc, kern, d, h, y, ids, try fp4.runTwinPlan(sc, kern, ids, h, pass.span), pass, false);
         }
         out.add(y);
         lo = hi;
