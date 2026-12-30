@@ -33,7 +33,7 @@ pub const Pair = struct {
     sums: usize = 0,
     gathers: usize = 0,
     /// The rows of each sum, in the order the ranks meet in.
-    widths: [6 * fixture.layers]c_int = undefined,
+    widths: [8 * fixture.layers]c_int = undefined,
     /// The parts the ids are read in; without any, 16 users read them, and two go on from a kept prompt.
     parts: ?[]const c_int = null,
     forwards: usize = 0,
