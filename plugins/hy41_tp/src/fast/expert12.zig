@@ -1,10 +1,11 @@
-//! The experts' products from a pack without loss, 12 bits a number: 1 to 8 rows by vectors, more by the round's plan.
+//! The experts' products from a pack without loss, 12 bits a number: 1 to 8 rows by vectors, more by the round's plan, a prompt's by its sorted tiles.
 //! Nothing calls them yet: `experts.half` takes them once the loader hands over `Bank`s (`packed12.zig`).
 
 const std = @import("std");
 const kit = @import("mlx_serve");
 const l = @import("launch.zig");
 const experts = @import("experts.zig");
+const mm = kit.blocks.moe.gather_qmm_nax;
 const Array = l.Array;
 const Graph = l.Graph;
 const shape = kit.mlx_ops.shape;
@@ -34,13 +35,41 @@ var few_kernel: l.Kernel = .{
     .body = @embedFile("kernels/expert12_few.metal"),
 };
 
+const tile_text = @embedFile("kernels/expert12_tile.metal");
 var tile_kernel: l.Kernel = .{
     .name = "hy41tp_expert12_tile",
     .inputs = &.{ "x", "sign_mant", "exps", "offsets", "cols", "escapes", "ids", "lim", "plan" },
     .outputs = &.{"out"},
-    .body = @embedFile("kernels/expert12_tile.metal"),
+    .body = tile_text,
     .header = kit.blocks.qmm.lane_qmm.HEADER,
 };
+
+const plan_pass =
+    \\  const uint s0 = plan[1 + v], all = plan[2 + v] - s0;
+    \\  const device uint* slots = plan + 2 + S + s0;
+    \\  const uint eid = ids[slots[0]];
+    \\  const auto slot_of = [&](uint j) { return slots[j]; };
+    \\  const auto row_of = [&](uint slot) { return GATED ? slot / TOPK : slot; };
+;
+/// A tile of `gather_qmm_nax.scanTiles`: its first sorted slot, its expert, its slots. The slots lie in a row, and `rmap` names a slot's row of `x`.
+const sorted_pass =
+    \\  const uint4 tile = ((const device uint4*)tiles)[v];
+    \\  const uint all = tile.z, eid = tile.y;
+    \\  const auto slot_of = [&](uint j) { return tile.x + j; };
+    \\  const auto row_of = [&](uint slot) { return GATED ? rmap[slot] : slot; };
+;
+/// The same text over a prompt's sorted tiles.
+var sorted_kernel: l.Kernel = .{
+    .name = "hy41tp_expert12_sorted",
+    .inputs = &.{ "x", "sign_mant", "exps", "offsets", "cols", "escapes", "tiles", "tile_count", "lim", "rmap" },
+    .outputs = &.{"out"},
+    .body = l.edited(l.edited(tile_text, "const uint S = ids_shape[0] * TOPK, passes = plan[0];  // PASSES", "const uint passes = tile_count[0];  // PASSES"), plan_pass, sorted_pass),
+    .header = kit.blocks.qmm.lane_qmm.HEADER,
+};
+/// Slots of an expert that share an unpacked tile in a prompt's pass: four SIMD groups a threadgroup.
+const sorted_rows = 64;
+/// Threadgroups of a prompt's launch, each takes every 320th item: four a core of an M5 Ultra. Not timed yet.
+const sorted_groups = 320;
 
 /// 1 to 8 rows of 16 slots, a SIMD group an output: `expert_blocks.fewGrid`'s grid for gate and up.
 fn fewGrid(k: c_int, n: c_int, slots: c_int) ?l.Grid {
@@ -80,7 +109,23 @@ pub fn product(g: *Graph, x: Array, b: *const Bank, ids: Array, by: Array, n: c_
     return (try l.launch(g, &tile_kernel, &.{ x, b.sign_mant, b.exps, b.offsets, b.cols, b.escapes, ids, lim, by }, .{
         .grid = .{ experts.itemsOf(.{ .r = r, .k = k, .n = n, .experts = bank }, n) * 32, 1, 1 },
         .group = 32,
-    }, &.{ .{ "K", k }, .{ "N", n }, .{ "TOPK", topk }, .{ "GATED", @intFromBool(gated) }, .{ "BASE", b.base } }, 1, .{.{ &.{ r * topk, n }, .bfloat16 }}))[0];
+    }, &.{ .{ "K", k }, .{ "N", n }, .{ "TOPK", topk }, .{ "GATED", @intFromBool(gated) }, .{ "BASE", b.base }, .{ "SGS", 1 } }, 1, .{.{ &.{ r * topk, n }, .bfloat16 }}))[0];
+}
+
+/// One product over a prompt's slots sorted by expert, as `expert_blocks.sorted` takes them: `ids` U32 `[m]` ascending; `x` BF16 `[.., k]`, of
+/// which `row` U32 `[m]` names each slot's row (gate and up), or a row a sorted slot (down, `row` null). `[m, 1, n]` in the sorted order.
+pub fn sorted(g: *Graph, x: Array, b: *const Bank, ids: Array, row: ?Array, n: c_int, limit: f32) !Array {
+    const m = shape(ids)[0];
+    const sh = shape(x);
+    const k = sh[sh.len - 1];
+    const tiles: c_int = if (row != null) 2 else 1;
+    const made = try mm.scanTiles(ids, m, @divExact(shape(b.offsets)[0] - 1, tiles * n), sorted_rows, g.s);
+    defer made.deinit();
+    const lim = try g.fromSlice(f32, &.{limit}, &.{1});
+    return (try l.launch(g, &sorted_kernel, &.{ x, b.sign_mant, b.exps, b.offsets, b.cols, b.escapes, made.tiles, made.count, lim, row orelse ids }, .{
+        .grid = .{ sorted_groups * sorted_rows * 2, 1, 1 },
+        .group = sorted_rows * 2,
+    }, &.{ .{ "K", k }, .{ "N", n }, .{ "TOPK", topk }, .{ "GATED", @intFromBool(row != null) }, .{ "BASE", b.base }, .{ "SGS", sorted_rows / 16 } }, 1, .{.{ &.{ m, 1, n }, .bfloat16 }}))[0];
 }
 
 /// Both products over the latent rows `x` BF16 `[r, k]`: each slot's part, `[r * 16, k]`, as `experts.passes` gives it.
@@ -327,4 +372,55 @@ test "hy41_tp gpu lossless: the round's plan from 12 bits gives the BF16 numbers
         const bad = try tk.words(&g, try product(&g, act_array, &dn, ids_array, by, inner, false, clamp_at));
         try t.expect(misses(bad, want) * 100 > bad.len);
     }
+}
+
+test "hy41_tp gpu lossless: a prompt's sorted tiles from 12 bits give the BF16 numbers' products, outliers and all" {
+    try tk.needNax();
+    var host = tk.Host.init(14);
+    defer host.deinit();
+    const gate_up = try Made.init(&host, bank_size, 2 * outer, inner);
+    const down = try Made.init(&host, bank_size, inner, outer);
+    // 80 slots an expert: a tile of 64 and one of 16, which three of the four SIMD groups sit out.
+    const rows = 100;
+    var g = Graph.init(t.allocator, tk.stream());
+    defer g.deinit();
+    const ids = try picks(&host, rows);
+    const by_expert = try host.alloc(u32, ids.len);
+    const from_row = try host.alloc(u32, ids.len);
+    var count: usize = 0;
+    for (0..bank_size) |e| for (ids, 0..) |id, slot| if (id == e) {
+        by_expert[count] = id;
+        from_row[count] = @intCast(slot / topk);
+        count += 1;
+    };
+    const x = try host.normal(rows * inner, 1);
+    const act = try host.normal(ids.len * outer, 1);
+    const gu = try gate_up.bank(&g);
+    const dn = try down.bank(&g);
+    const m: c_int = @intCast(ids.len);
+    const sorted_ids = try g.fromSlice(u32, by_expert, &.{m});
+    const act_array = try tk.bf16Array(&g, act, &.{ m, 1, outer });
+    const got_act = try tk.words(&g, try sorted(&g, try tk.bf16Array(&g, x, &.{ rows, 1, inner }), &gu, sorted_ids, try g.fromSlice(u32, from_row, &.{m}), outer, clamp_at));
+    const got = try tk.words(&g, try sorted(&g, act_array, &dn, sorted_ids, null, inner, clamp_at));
+
+    const want_act = try host.alloc(f64, got_act.len);
+    const want = try host.alloc(f64, got.len);
+    const wide = try host.alloc(f64, inner);
+    for (by_expert, from_row, 0..) |e, row, slot| {
+        for (wide, x[row * inner ..][0..inner]) |*o, v| o.* = v;
+        for (want_act[slot * outer ..][0..outer], 0..) |*o, i|
+            o.* = silu(@min(gate_up.dot(e * 2 * outer + i, wide), clamp_at)) * std.math.clamp(gate_up.dot(e * 2 * outer + outer + i, wide), -clamp_at, clamp_at);
+        for (wide[0..outer], act[slot * outer ..][0..outer]) |*o, v| o.* = v;
+        for (want[slot * inner ..][0..inner], 0..) |*o, i| o.* = down.dot(e * inner + i, wide[0..outer]);
+    }
+    try t.expect(tk.distance(got_act, want_act) < 0.002);
+    try t.expect(tk.distance(got, want) < 0.002);
+    try t.expect(misses(got, want) * 100 < got.len);
+
+    // Without the cursor's write a row with outliers is wrong.
+    const own = sorted_kernel;
+    defer sorted_kernel = own;
+    sorted_kernel = try host.faulty(&own, "if (col / 4 / PART == int(sg)) to[col]", "if (col / 4 / PART > 64) to[col]");
+    const bad = try tk.words(&g, try sorted(&g, act_array, &dn, sorted_ids, null, inner, clamp_at));
+    try t.expect(misses(bad, want) * 100 > bad.len);
 }
