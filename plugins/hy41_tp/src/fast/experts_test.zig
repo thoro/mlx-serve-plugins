@@ -521,10 +521,13 @@ test "hy41_tp experts: in blocks every word of a bank lies once, where the kerne
     }
 }
 
-test "hy41_tp gpu experts: blocks give the words of the rows at 1, 2, 5 to 36, 40, 64, 128 rows and up to a round's most, and one row more does not read them" {
+test "hy41_tp gpu experts: prompt blocks and rows give the same words on both sides of the plan boundary" {
     try tk.needNax();
     var b = try Block.init(4);
     defer b.host.deinit();
+    const old = experts.prompt_blocks;
+    defer experts.prompt_blocks = old;
+    experts.prompt_blocks = true;
     const most = round_rows + 1;
     const h = try b.host.normal(most * hidden, 1);
     const ids = try picks(&b.host, most, bank);
@@ -545,8 +548,18 @@ test "hy41_tp gpu experts: blocks give the words of the rows at 1, 2, 5 to 36, 4
             const want = try some(&g, &w, h, ids, wts, 0, rows, apart);
             try t.expectEqualSlices(u16, want, try some(&g, &both, h, ids, wts, 0, rows, apart));
             // 5 rows of one request go to the vector units too (`forms.Form.near`).
-            const reads = rows > @as(usize, if (apart) 8 else experts.vector_rows + 1) and rows <= round_rows;
+            const reads = rows > @as(usize, if (apart) 8 else experts.vector_rows + 1);
             try t.expectEqual(reads, std.mem.eql(u16, want, try some(&g, &hollow, h, ids, wts, 0, rows, apart)));
+            if (rows == 193 or rows == most) {
+                defer experts.planned = experts.round_plan_rows;
+                defer experts.prompt_blocks = true;
+                experts.planned = experts.decode_rows;
+                const native = try some(&g, &w, h, ids, wts, 0, rows, apart);
+                try t.expectEqualSlices(u16, native, try some(&g, &hollow, h, ids, wts, 0, rows, apart));
+                experts.prompt_blocks = false;
+                try t.expectEqualSlices(u16, native, try some(&g, &both, h, ids, wts, 0, rows, apart));
+                try t.expect(!std.mem.eql(u16, native, try some(&g, &hollow, h, ids, wts, 0, rows, apart)));
+            }
         }
     }
 }
