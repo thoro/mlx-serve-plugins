@@ -275,7 +275,7 @@ fn agree(m: *Model) !void {
     defer g.deinit();
     const all = try weights.exchanged(&g, m.base.tp, try g.fromSlice(i32, &.{forms.own()}, &.{1}));
     try kit.mlx_ops.eval(all);
-    var common = forms.every;
+    var common = forms.every | forms.drawn;
     for ((mlx.mlx_array_data_int32(all) orelse return error.NoData)[0..mlx.mlx_array_size(all)]) |w| common &= @intCast(w);
     forms.agree(common);
 }
@@ -346,5 +346,6 @@ test {
     _ = @import("src/pair_test.zig");
     _ = @import("src/drafter_test.zig");
     _ = @import("src/rounds_test.zig");
+    _ = @import("src/drawn.zig");
     _ = @import("src/fast/fast.zig");
 }

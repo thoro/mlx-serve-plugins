@@ -49,11 +49,18 @@ pub fn mask(comptime forms: []const Form) Mask {
     return out;
 }
 
+/// `HY41TP_DRAWN`: drafts of requests with a temperature are drawn. Not in `every`: it changes who settles a round, no pass.
+pub const drawn: Mask = 1 << 13;
 pub const every: Mask = mask(std.enums.values(Form));
 /// Those that change a number's last places. The others keep every word.
 pub const rounding: Mask = mask(&.{ .many, .near });
 
 var active: Mask = every;
+var agreed = false;
+
+pub fn draws() bool {
+    return agreed and active & drawn != 0;
+}
 
 pub fn on(f: Form) bool {
     return active >> @intFromEnum(f) & 1 != 0;
@@ -62,6 +69,7 @@ pub fn on(f: Form) bool {
 /// For tests: these alone. The next load sets them anew.
 pub fn set(to: Mask) void {
     active = to;
+    agreed = true;
 }
 
 /// `text` is a variable's value: unset or `1` is on, anything else off.
@@ -75,13 +83,16 @@ pub fn wanted() Mask {
     for (std.enums.values(Form)) |f| {
         if (parse(if (std.c.getenv(f.variable())) |v| std.mem.span(v) else null)) out |= @as(Mask, 1) << @intFromEnum(f);
     }
+    if (parse(if (std.c.getenv("HY41TP_DRAWN")) |v| std.mem.span(v) else null)) out |= drawn;
     return out;
 }
 
 /// A load begins with this rank's own.
 pub fn load() void {
+    agreed = false;
     active = wanted();
     for (std.enums.values(Form)) |f| if (!on(f)) kit.log.info("hy41_tp: {s} switches it off\n", .{f.variable()});
+    if (active & drawn == 0) kit.log.info("hy41_tp: HY41TP_DRAWN switches it off\n", .{});
 }
 
 pub fn own() Mask {
@@ -93,7 +104,9 @@ pub fn agree(others: Mask) void {
     for (std.enums.values(Form)) |f| {
         if (on(f) and others >> @intFromEnum(f) & 1 == 0) kit.log.warn("hy41_tp: {s} switches it off on the other Mac, so on both\n", .{f.variable()});
     }
+    if (active & drawn != 0 and others & drawn == 0) kit.log.warn("hy41_tp: HY41TP_DRAWN switches it off on the other Mac, so on both\n", .{});
     active &= others;
+    agreed = true;
 }
 
 pub const most_rows = 8;
@@ -173,6 +186,8 @@ test "hy41_tp forms: each has a variable of its own and is on unless that is set
     for (std.enums.values(Form), 0..) |f, i| for (std.enums.values(Form)[0..i]) |other| try t.expect(!std.mem.eql(u8, f.variable(), other.variable()));
     for ([_]?[]const u8{ null, "1" }) |x| try t.expect(parse(x));
     for ([_][]const u8{ "0", "", "2", "on" }) |x| try t.expect(!parse(x));
+    // Nothing set: every pass, and drawn drafts.
+    try t.expectEqual(every | drawn, wanted());
 }
 
 test "hy41_tp forms: two ranks run what both have on" {

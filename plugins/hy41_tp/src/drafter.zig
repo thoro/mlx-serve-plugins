@@ -17,6 +17,7 @@ const facts = @import("rows.zig");
 const ff = @import("experts.zig");
 const trunk = @import("trunk.zig");
 const config = @import("../config.zig");
+const drawn = @import("drawn.zig");
 const forms = @import("forms.zig");
 const Config = config.Config;
 
@@ -217,7 +218,11 @@ pub const Drafts = struct { ids: A, sure: A };
 /// `depth` drafts behind each of the target's next tokens `first`, i32 `[blocks]`.
 pub fn draft(d: *const Drafter, t: *const Target, g: *Graph, from: []const Source, first: A, depth: usize) !Drafts {
     std.debug.assert(from.len > 0 and depth > 0 and depth < d.facts.block);
-    return pick(d, t, g, try block(d, t, g, from, first, depth), first, from.len);
+    return draftWith(d, t, g, from, first, depth, null);
+}
+
+pub fn draftWith(d: *const Drafter, t: *const Target, g: *Graph, from: []const Source, first: A, depth: usize, draws: ?*drawn.Chain) !Drafts {
+    return pick(d, t, g, try block(d, t, g, from, first, depth), first, from.len, draws);
 }
 
 /// The blocks' rows `[blocks * each, hidden]` behind the drafter's last norm. A row reads its block up to itself, so rows past the last draft
@@ -343,7 +348,7 @@ fn attend(cfg: *const Config, m: *const attn.Attention, g: *Graph, from: []const
 }
 
 /// The likeliest token of each block row `h`, corrected by the one picked before it.
-fn pick(d: *const Drafter, t: *const Target, g: *Graph, h: A, first: A, blocks: usize) !Drafts {
+fn pick(d: *const Drafter, t: *const Target, g: *Graph, h: A, first: A, blocks: usize, draws: ?*drawn.Chain) !Drafts {
     const c = &d.correction;
     const eps = t.cfg.rms_norm_eps;
     const users: c_int = @intCast(blocks);
@@ -358,7 +363,7 @@ fn pick(d: *const Drafter, t: *const Target, g: *Graph, h: A, first: A, blocks: 
     var before = first;
     const chain: fast.small.Chain = .{ .embed = t.embed, .norm = c.token_norm, .token = c.token.codes(), .row = from_row, .down = c.down.codes(), .scale = try g.astype(c.scale, .bfloat16), .out = c.out.codes(), .logits = logits, .eps = eps };
     // One block alone: `forms.Form.chain`.
-    const joined = blocks == 1 and forms.on(.chain) and t.tp.active() and fast.small.chains(g, &chain);
+    const joined = draws == null and blocks == 1 and forms.on(.chain) and t.tp.active() and fast.small.chains(g, &chain);
     if (blocks == 1) forms.count.drafts += @intCast(each);
     if (joined) forms.count.chained += @intCast(each);
     for (ids, odds, 0..) |*id, *o, i| {
@@ -374,16 +379,29 @@ fn pick(d: *const Drafter, t: *const Target, g: *Graph, h: A, first: A, blocks: 
             o.* = try g.sliceAxis(try g.sliceAxis(both, 0, 0, 1), 1, 2, 3);
             continue;
         }
-        const token = try normed(g, try g.take(t.embed, before, 0), c.token_norm, eps);
-        const both = try g.add(try slot(g, from_row, k), try c.token.times(g, token));
-        const low = try g.mul(try c.down.times(g, try ff.gated(g, both)), try g.astype(try g.sliceAxis(c.scale, 0, k, k + 1), dtype(h)));
+        const row = try slot(g, from_row, k);
+        const scale = try g.astype(try g.sliceAxis(c.scale, 0, k, k + 1), dtype(h));
+        const low = try correction(c, t, g, row, scale, before);
         const says = try g.sigmoid(try g.astype(try g.add(try slot(g, sure, k), try g.matmul(low, d.sure[1])), .float32));
-        const picked = try best(g, t.tp, try g.add(try slot(g, logits, k), try c.out.times(g, low)), says);
+        const base = try slot(g, logits, k);
+        const greedy = try g.add(base, try c.out.times(g, low));
+        if (draws) |x| {
+            // The first correction is common. Later corrections use the preceding draw.
+            const scores = if (i == 0) greedy else try g.add(base, try c.out.times(g, try correction(c, t, g, row, scale, x.previous)));
+            try x.propose(g, t.tp, scores);
+        }
+        const picked = try bestWith(g, t.tp, greedy, says, draws);
         before = picked.ids;
         id.* = try g.reshape(before, &.{ users, 1 });
         o.* = picked.beside.?;
     }
     return .{ .ids = try g.concat(ids, 1), .sure = try g.concat(odds, 1) };
+}
+
+fn correction(c: *const Correction, t: *const Target, g: *Graph, row: A, scale: A, before: A) !A {
+    const token = try normed(g, try g.take(t.embed, before, 0), c.token_norm, t.cfg.rms_norm_eps);
+    const both = try g.add(row, try c.token.times(g, token));
+    return g.mul(try c.down.times(g, try ff.gated(g, both)), scale);
 }
 
 /// `[blocks * each, n]` as `[blocks, each, n]`.
@@ -398,7 +416,13 @@ fn slot(g: *Graph, x: A, k: c_int) !A {
 
 /// The likeliest token i32 `[rows]` of the whole vocabulary, from this rank's part of the logits. `beside`, F32 `[rows, 1]`, comes back as
 /// rank 0 has it: two GPUs need not agree on its last bit, and the ranks must decide alike.
-pub fn best(g: *Graph, tp: weights.Tp, logits: A, beside: ?A) !struct { ids: A, beside: ?A } {
+const Best = struct { ids: A, beside: ?A };
+
+pub fn best(g: *Graph, tp: weights.Tp, logits: A, beside: ?A) !Best {
+    return bestWith(g, tp, logits, beside, null);
+}
+
+fn bestWith(g: *Graph, tp: weights.Tp, logits: A, beside: ?A, draws: ?*drawn.Chain) !Best {
     const own = try g.astype(try g.argmax(logits, 1, true), .int32);
     if (!tp.active()) return .{ .ids = try g.reshape(own, &.{-1}), .beside = beside };
     const rows = shape(logits)[0];
@@ -406,7 +430,8 @@ pub fn best(g: *Graph, tp: weights.Tp, logits: A, beside: ?A) !struct { ids: A, 
     // An F32 holds a token's id exactly.
     const mine = [_]A{ try g.astype(try g.takeAlong(logits, own, 1), .float32), try g.addScalar(try g.astype(own, .float32), from), beside orelse .{} };
     const n: c_int = if (beside == null) 2 else 3;
-    const both = try weights.gathered(g, tp, try g.concat(mine[0..@intCast(n)], 1), 1);
+    const packet = try g.concat(mine[0..@intCast(n)], 1);
+    const both = if (draws) |x| try x.exchange(g, tp, packet) else try weights.gathered(g, tp, packet, 1);
     const second = try g.less(try g.sliceAxis(both, 1, 0, 1), try g.sliceAxis(both, 1, n, n + 1));
     const ids = try g.where(second, try g.sliceAxis(both, 1, n + 1, n + 2), try g.sliceAxis(both, 1, 1, 2));
     return .{ .ids = try g.astype(try g.reshape(ids, &.{rows}), .int32), .beside = if (beside == null) null else try g.sliceAxis(both, 1, 2, 3) };
