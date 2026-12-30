@@ -215,6 +215,19 @@ Combining the GPU operations added 5.7% on code (+2.6 to +8.9%) and 5.5% on pros
 At the same row count, sampling added 0 to 0.2 ms per round with the operations combined and 0.8 to 1.0 ms with them separate.
 Drafts paused 3% of the time on code and 36% on prose. We estimate a **4 to 5% gain for a whole prose reply**.
 
+**Two users and more also draw their drafts in fewer operations**, with one product over the draft head for everybody's rows. A round takes 0.8 to 1.5 ms less:
+
+| Users | Round before, ms | Now | Change, ms (95% range) |
+|---:|---:|---:|---:|
+| 2 | 33.1 | 32.3 | −0.78 (−0.88 to −0.68) |
+| 4 | 46.1 | 45.2 | −0.93 (−1.17 to −0.69) |
+| 8 | 62.4 | 61.3 | −1.11 (−1.61 to −0.68) |
+| 16 | 86.5 | 85.0 | −1.47 (−2.24 to −0.76) |
+| 28 | 112.3 | 111.3 | −1.07 (−2.83 to +0.83), not certain |
+
+Rounds with the same number of rows, half new code and half prose, temperature 1.0, thinking on, two Macs, 30 December, one load that switched
+between both ways every 20 rounds. Switching between two equal ways moved a round by −0.4 to +0.6 ms.
+
 **One user's rounds with drafts write 0.93 % more tokens a second on new code (± 0.21) and 0.59 % on prose (± 0.32)**, greedy, in the same words in 56 of 56
 replies. The experts are read once at 3, 4 and 6 rows, their second product runs in groups of 64 threads at 5 to 8 rows, and the attention's last product takes
 the server's own one-row text at 2 to 5 rows. Two M5 Ultra with 80 GPU cores each, 30 December, one load of a trial build on 0.6.13, 95 % ranges. Reading the
@@ -631,11 +644,12 @@ The model's masked distribution `p` gives forbidden words zero chance of accepta
 The first refusal draws a replacement from the positive part of `p - q`. If every proposal stays, the bonus comes from `p`.
 For one continuing request the GPUs exchange a replacement even when they end up using the bonus. The host handles groups
 and rounds that cannot start early, including cuts at a limit or a stop word. It asks for replacements only on a refusal.
-For one request, both paths use the same probabilities from the model. Groups keep their previous calculation.
+For one request, both paths use the same probabilities from the model.
 At load each Mac runs the fused chain and checks both acceptance and replacement without using the link. If either check fails
-on either Mac, both use the previous graph. Otherwise the fused kernels serve one to four requests drawing drafts, even in a
-larger group. More than four use the previous graph. **Groups with two to four drawing requests have yet to be measured on the pair.**
-The output still follows `p`. The fused kernels add weights in a different order, so rounding can change a seeded reply even in a small group.
+on either Mac, both use the previous graph. With one request in a draft pass the scoring kernel multiplies the Markov head
+directly. From two requests on, one MLX product per position serves all greedy and sampled histories. The count includes
+greedy requests in that pass. The confidence calculation uses only greedy histories.
+The output still follows `p`. The fused kernels add weights in a different order, so rounding can change a seeded reply in a group of any size.
 During verification of sampled proposals the whole group skips `DSV41TP_EXPERT_VOTE`, so later drafts cannot change earlier probabilities.
 
 On two M5 Ultra Macs with 28 writers, temperature 1 and thinking on, the trial gained **7.0% tokens per second**

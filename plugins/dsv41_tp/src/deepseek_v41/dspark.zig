@@ -524,19 +524,26 @@ const Markov = @import("markov.zig").Kernels;
 fn pickWith(sc: *Scope, m: *const Model, h: A, first: A, gather: *const fn (A) anyerror!A, kernels: ?*const Markov, plan: ?*const drawn.Plan) !A {
     const hd = &m.dspark.?.heads;
     const part = &m.head_part;
-    const N = dim(first, 0);
-    const B = @divExact(dim(h, 0), N);
-    const shape = [_]c_int{ ci(N), ci(B), -1 };
     const normed = try sc.rms(h, hd.norm, m.cfg.rms_norm_eps);
     const wide = if (m.batch.int8_head) |k| (if (part.int8) |*w| try k.scores(sc, w, normed) else null) else null;
     const scores2d = try sc.astype(wide orelse try part.lin.apply(sc, normed), .float32);
+    return pickScores(sc, m, scores2d, h, first, gather, kernels, plan);
+}
+
+/// Run either Markov chain on the same trunk scores, including in the bit test.
+pub fn pickScores(sc: *Scope, m: *const Model, scores2d: A, h: A, first: A, gather: *const fn (A) anyerror!A, kernels: ?*const Markov, plan: ?*const drawn.Plan) !A {
+    const hd = &m.dspark.?.heads;
+    const part = &m.head_part;
+    const N = dim(first, 0);
+    const B = @divExact(dim(h, 0), N);
+    const shape = [_]c_int{ ci(N), ci(B), -1 };
     // A group can consume one ahead lane or compact to just one late lane.
     if (plan == null and N == 1 and B == 5) {
         if (kernels) |mk| return mk.chain(sc, m, scores2d, h, first, gather);
     }
     var chain: ?drawn.Chain = if (plan) |p| try .init(sc, p, part) else null;
     if (chain) |*c| {
-        if (m.batch.fusedDraw(c.s.n)) |f| return f.chain(sc, m, c, scores2d, h, first, N, B, gather);
+        if (m.batch.fusedDraw(N)) |f| return f.chain(sc, m, c, scores2d, h, first, N, B, gather);
     }
     const logits = try sc.reshape(scores2d, &shape);
     const hidden = try sc.reshape(try sc.astype(h, .float32), &shape);

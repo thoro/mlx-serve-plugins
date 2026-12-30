@@ -44,8 +44,12 @@ if (greedy) {
         if (!lane) {
             triple[3 * row] = v;
             triple[3 * row + 1] = float(ix + uint(cfg[4]));
+#ifdef DSV41_DRAW_SHARED
+            triple[3 * row + 2] = conf[row];
+#endif
         }
     }
+#ifndef DSV41_DRAW_SHARED
     // Same 1024-element stripes, vector accumulators and SIMD tree as markov_best.
     const uint h = (row * uint(cfg[2]) + k) * 5120, e = uint(prev[row]) * 256;
     float4 acc = 0.0f;
@@ -61,6 +65,7 @@ if (greedy) {
         sum = metal::simd_sum(lane < 8 ? partial[lane] : 0.0f);
         if (!lane) triple[3 * row + 2] = sum + 0.0f;
     }
+#endif
 } else {
     const float cut = metal::simd_max(v) - 3.912023005428146f;
     const float allowed = metal::simd_max(a);

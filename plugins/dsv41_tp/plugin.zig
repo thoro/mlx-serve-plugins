@@ -457,7 +457,7 @@ fn shareAs(m: *Model, mine: Floors, out: *Verdict) !void {
         if (m.mdl.batch.draw_fused) |*f| f.deinit();
         m.mdl.batch.draw_fused = null;
     }
-    if (drawn.on()) kit.log.info("dsv41_tp: kernels that draw drafts for up to four requests: {s}\n", .{if (agreed.fused) "on" else "off, MLX's graph on both Macs"});
+    if (drawn.on()) kit.log.info("dsv41_tp: kernels that draw drafts in few launches: {s}\n", .{if (agreed.fused) "on" else "off, MLX's graph on both Macs"});
     part.shares = agreed.to == .shared;
     if (agreed.to.both() == .neither) dsv41.dropUpper(m.mdl);
     // The load made the texts of what this rank can by itself.
@@ -1034,7 +1034,7 @@ fn openRounds(m: *Model, fs: []const abi.Forward, rounds: []Round, results: []A,
         break;
     };
     if (work.verify.count != 0) {
-        work.verify.fused = m.mdl.batch.fusedDraw(work.verify.count);
+        work.verify.fused = m.mdl.batch.fusedDraw(fs.len);
         m.mdl.batch.proposals = &work.verify;
     }
     defer m.mdl.batch.proposals = null;

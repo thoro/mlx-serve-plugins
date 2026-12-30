@@ -170,10 +170,9 @@ pub const Kernels = struct {
         return k;
     }
 
-    /// Count drawing requests, including those in a mixed group. The ordinary graph wins at 16.
+    /// The join covers all N greedy lanes and up to N sampled lanes in 64 threads.
     pub fn fusedDraw(k: *const Kernels, n: usize) ?*const FusedDraw {
-        const max_draws = 4;
-        if (n == 0 or n > max_draws) return null;
+        if (n == 0 or n > round.max_slots or n > 32) return null;
         return if (k.draw_fused) |*f| f else null;
     }
 
@@ -2527,9 +2526,9 @@ fn checkPairedMerge(rows: [4]usize, sa: usize, sb: usize, seed: u64) !void {
     }
 }
 
-test "dsv41_tp drawn: fused proposals and replacements count drawing requests only" {
+test "dsv41_tp drawn: fused proposals and replacements cover the full group" {
     var k: Kernels = .{};
     try std.testing.expect(k.fusedDraw(1) == null);
     k.draw_fused = @as(FusedDraw, undefined);
-    for (0..round.max_slots + 1) |n| try std.testing.expectEqual(n >= 1 and n <= 4, k.fusedDraw(n) != null);
+    for (0..round.max_slots + 2) |n| try std.testing.expectEqual(n >= 1 and n <= round.max_slots, k.fusedDraw(n) != null);
 }
