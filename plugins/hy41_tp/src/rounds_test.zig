@@ -197,7 +197,11 @@ const Run = struct {
     /// Every request has so much good in its past that no group rests.
     fn trust(r: *Run) !void {
         const own = &r.m.rounds.?;
-        for (r.slots[0..r.users]) |slot| try own.records.put(own.a, slot, .{ .gain = .{ .read = 4e6, .kept = 3e6, .rounds = 1e6 } });
+        for (r.slots[0..r.users]) |slot| {
+            const x = try own.records.getOrPutValue(own.a, slot, .{});
+            x.value_ptr.* = .{ .gain = .{ .read = 4e6, .kept = 3e6, .rounds = 1e6 } };
+            x.value_ptr.other.gain = x.value_ptr.gain;
+        }
     }
 
     /// One call of the host, checked and committed; false where the plugin refused it.
@@ -455,13 +459,14 @@ fn crowd(b: *Bench) !void {
     try open(&r, b, everyone.len, 50);
     defer r.end();
     try r.trust();
-    // The more there are, the fewer drafts each has; sure ones fill the round.
+    // At 17 requests the last eight guesses alone would open another tile. Even a confidence of one can miss.
     for ([_]usize{ 17, 24, 32 }) |n| {
         const who = everyone[0..n];
         for ([_]bool{ true, false }) |split| try testing.expect(try r.play(.{ .who = who, .split = split }));
         for (who) |u| try testing.expectEqual(@min(depth, 128 / n), r.ahead(u));
         try testing.expect(try r.play(.{ .who = who, .told = &.{1} }));
-        try testing.expectEqual(n + n * @min(depth, 128 / n), r.rows);
+        const want = if (n == 17 and forms.on(.step_prices)) 128 else n + n * @min(depth, 128 / n);
+        try testing.expectEqual(want, r.rows);
     }
     // Copies are longer than the drafter's blocks: with them a round reads as many rows as it may.
     try testing.expect(try r.play(.{ .who = &everyone, .told = &.{1}, .copied = 15, .copying = 12 }));
@@ -1400,6 +1405,49 @@ test "hy41_tp: of two ranks set unlike neither begins plain steps early, nor dra
     try p.both();
 }
 
+fn stepPrices(b: *Bench) !void {
+    var r: Run = undefined;
+    try open(&r, b, 9, 48);
+    defer r.end();
+    try r.trust();
+    const warm = &r.m.rounds.?.stays[1];
+    const prior = warm.of(0.85);
+    const nine = everyone[0..9];
+    const eight = nine[0..8];
+    for ([_]Call{
+        .{ .who = nine },
+        .{ .who = eight, .told = &.{0.85}, .reads = 6 },
+        .{ .who = nine, .told = &.{0.85}, .split = true, .reads = if (forms.on(.step_prices)) 2 else 7 },
+        .{ .who = nine, .copied = 4 },
+        .{ .who = eight },
+    }) |call| {
+        try testing.expect(try r.play(call));
+        if (call.split) try testing.expectEqual(forms.on(.step_prices), warm.of(0.85) > prior);
+        const rounds_of = &r.m.rounds.?;
+        for (call.who) |u| {
+            const rec = rounds_of.records.get(r.slots[u]).?;
+            try testing.expectEqual(call.who.len == 9 and forms.on(.step_prices), rec.rule == .steps);
+            b.seen.update(std.mem.asBytes(&rec.gain.read));
+        }
+        b.seen.update(std.mem.asBytes(&r.rows));
+        b.seen.update(std.mem.asBytes(&rounds_of.stays));
+    }
+}
+
+test "hy41_tp step prices: both ranks cross between eight and nine requests with the form on and off" {
+    const was = forms.own();
+    defer forms.set(was);
+    for ([_]forms.Mask{ forms.every, forms.every & ~forms.mask(&.{.step_prices}) }) |mask| {
+        var pair: Pair = .{ .job = &stepPrices };
+        try pair.open(.{ .drafts = true }, null);
+        defer pair.close();
+        forms.set(mask);
+        try pair.both();
+        try testing.expectEqual(mask == forms.every, forms.on(.step_prices));
+        try testing.expectEqual(pair.ranks[0].seen.final(), pair.ranks[1].seen.final());
+    }
+}
+
 test "hy41_tp: two ranks run the same draft rounds of 17, 24 and 32 requests that come and go" {
     var p: Pair = .{ .job = &crowd };
     try p.open(.{ .drafts = true }, null);
@@ -2029,7 +2077,7 @@ const Stacked = struct {
             .draw_fused => null, // This stack leaves all sampling to the host.
             // The host draws the tokens of a sampled round, so nothing can stand behind them.
             .behind => if (x.drawn) null else b.gap.drafted == a.gap.drafted + x.users,
-            .mix_unroll, .two_parts, .few_splits, .short_path, .wide_router, .drafter_behind => null,
+            .mix_unroll, .two_parts, .few_splits, .short_path, .wide_router, .drafter_behind, .step_prices => null,
         };
     }
 

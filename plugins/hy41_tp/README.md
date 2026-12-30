@@ -150,6 +150,7 @@ The [switches for larger groups](#rounds-of-five-or-more-requests) work independ
 | `short_path` | More threads share the work of writing the KV rows and combining attention sums. | Same words |
 | `wide_router` | The matrix units read the router weights in BF16 and accumulate in F32. | Rounding can change |
 | `drafter_behind` | When every request samples, the drafter draws the next drafts while the server hands out this round's tokens. | The words for a seed can change. Each draw keeps the model's probabilities. |
+| `step_prices` | From 9 requests on, draft counts and rests use the cost of each tile and the length of the chats. Draft chances follow how often guesses stay. `HY41TP_STEP_PRICES=0` on either Mac restores the old rule on both. | The words for a seed can change. Measured gains in tokens per second of round time (95% intervals) for prose and new code respectively were +14.8% (11.6 to 18.6) and +2.2% (−0.8 to 5.8) at 16 requests, +7.4% (1.9 to 12.2) and +3.2% (0.7 to 5.6) at 28. With 32 agents the change was +0.2% (−2.6 to 3.3). |
 
 ## Changes from 0.3.16 to 0.3.17
 

@@ -27,6 +27,8 @@ pub const Form = enum(u5) {
     behind = 12,
     /// Small batches of sampled drafts. Bit 13 is the drawn-round protocol.
     draw_fused = 14,
+    /// Tile boundaries affect the cost of the next draft in larger rounds.
+    step_prices = 15,
     /// The streams' mix with its first loop unrolled and its columns in pairs (`fast/hc.zig`).
     mix_unroll = 21,
     /// From 17 users on a layer's attention is two calls: each stage of both side by side (`fast.attn.attendTogether`).
@@ -52,6 +54,7 @@ pub const Form = enum(u5) {
             .start => "HY41TP_ROUND_START",
             .behind => "HY41TP_DRAFT_BEHIND",
             .draw_fused => "HY41TP_DRAW_FUSED",
+            .step_prices => "HY41TP_STEP_PRICES",
             .mix_unroll => "HY41TP_MIX_UNROLL",
             .two_parts => "HY41TP_TWO_PARTS",
             .few_splits => "HY41TP_FEW_SPLITS",
@@ -233,6 +236,12 @@ test "hy41_tp forms: two ranks run what both have on" {
     set(every & ~mask(&.{.behind}));
     agree(every);
     try std.testing.expect(on(.start) and !on(.behind));
+    const off = every & ~mask(&.{.step_prices});
+    for ([_]Mask{ every, off }) |local| for ([_]Mask{ every, off }) |peer| {
+        set(local);
+        agree(peer);
+        try std.testing.expectEqual(local == every and peer == every, on(.step_prices));
+    };
 }
 
 test "hy41_tp forms: only larger passes use the six group forms and both ranks must agree" {
