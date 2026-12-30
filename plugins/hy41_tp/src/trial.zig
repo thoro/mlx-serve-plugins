@@ -11,6 +11,7 @@ const forms = @import("forms.zig");
 const single = @import("fast/expert_blocks.zig");
 const read_once = @import("read_once.zig");
 const pieces = @import("pieces.zig");
+const indexer = @import("indexer.zig");
 const small = @import("fast/fast.zig").small_wide;
 const keys = @import("fast/fast.zig").keys;
 const streams = @import("fast/fast.zig").hc;
@@ -31,7 +32,8 @@ pub const most_masks = 512;
 /// `few_prices`: rounds of two to eight requests draft by prices of their own (`rounds.few_ms`).
 /// `behind_send`: the second half's shared product and its part of the sum go out behind the first half's sum (`read_once.behind_send`).
 /// `stream_place`: a prompt's streams are written over the old ones (`streams.in_place`).
-pub const Lever = enum(u4) { key_rows = 0, pieces = 1, half_pieces = 2, bf16_head = 3, expert_team = 4, few_prices = 5, behind_send = 6, round_pieces = 7, stream_place = 10 };
+/// `index_rounds`: each rank picks the groups for half of the rows of a round of long chats (`indexer.sharesRound`).
+pub const Lever = enum(u4) { key_rows = 0, pieces = 1, half_pieces = 2, bf16_head = 3, expert_team = 4, few_prices = 5, behind_send = 6, round_pieces = 7, index_rounds = 9, stream_place = 10 };
 const every: u32 = blk: {
     var bits: u32 = 1 << 15; // Dummy.
     for (std.enums.values(Lever)) |lever| bits |= @as(u32, 1) << @backingInt(lever);
@@ -59,8 +61,8 @@ const State = struct {
     halved: u64 = 0,
     /// `small.ran` when the round began.
     small: usize = 0,
-    /// Launches of a prompt when the last control prompt came: streams in place, experts with rows staged once, experts in one buffer, sums sent before the other half's product, queries by BF16 rows (rounds' too), passes, first halves and rounds in pieces.
-    prompts: [8]usize = @splat(0),
+    /// Launches of a prompt when the last control prompt came: streams in place, experts with rows staged once, experts in one buffer, sums sent before the other half's product, queries by BF16 rows (rounds' too), passes, first halves and rounds in pieces, index layers of rounds shared by the ranks.
+    prompts: [9]usize = @splat(0),
     heads: forms.Heads = .{},
 };
 /// This load's. Requests come from one thread.
@@ -82,13 +84,14 @@ pub fn load(both: bool) void {
     pieces.least = null;
     pieces.half_least = null;
     pieces.round_least = null;
+    indexer.round_least = null;
     keys.on = false;
     keys.ran = 0;
     if (keys.held > 0) log.info("hy41_tp: the key rows of {d} layers are held in BF16 too\n", .{keys.held});
     keys.held = 0;
     streams.in_place = false;
     st = .{ .listens = both, .says = says() };
-    if (both) log.info("[trial] key_rows=0 pieces=1 half_pieces=2 bf16_head=3 expert_team=4 few_prices=5 behind_send=6 round_pieces=7 stream_place=10 dummy=15\n", .{});
+    if (both) log.info("[trial] key_rows=0 pieces=1 half_pieces=2 bf16_head=3 expert_team=4 few_prices=5 behind_send=6 round_pieces=7 index_rounds=9 stream_place=10 dummy=15\n", .{});
 }
 
 pub fn listening() bool {
@@ -112,6 +115,7 @@ fn apply() void {
     pieces.least = if (has(.pieces)) pieces.trial_least else null;
     pieces.half_least = if (has(.half_pieces)) pieces.trial_least else null;
     pieces.round_least = if (has(.round_pieces)) pieces.trial_round_least else null;
+    indexer.round_least = if (has(.index_rounds)) indexer.trial_round_least else null;
     single.teams = has(.expert_team);
     read_once.behind_send = has(.behind_send);
     streams.in_place = has(.stream_place);
@@ -133,10 +137,10 @@ pub fn pass(ids: []const u32, at: u32, rows: usize) bool {
         return false;
     }
     st.controls += 1;
-    const ran = [8]usize{ streams.placed, single.team_calls, single.streamed_calls, read_once.sent_first, keys.ran, pieces.passes, pieces.halves, pieces.rounds };
-    var since: [8]usize = undefined;
+    const ran = [9]usize{ streams.placed, single.team_calls, single.streamed_calls, read_once.sent_first, keys.ran, pieces.passes, pieces.halves, pieces.rounds, indexer.round_shares };
+    var since: [9]usize = undefined;
     for (&since, ran, st.prompts) |*o, x, was| o.* = x -% was;
-    log.info("[trial] before control {d}: placed={d} teams={d} streamed={d} sent_first={d} keyed={d} pieces={d} half_pieces={d} round_pieces={d}\n", .{ st.controls, since[0], since[1], since[2], since[3], since[4], since[5], since[6], since[7] });
+    log.info("[trial] before control {d}: placed={d} teams={d} streamed={d} sent_first={d} keyed={d} pieces={d} half_pieces={d} round_pieces={d} index_rounds={d}\n", .{ st.controls, since[0], since[1], since[2], since[3], since[4], since[5], since[6], since[7], since[8] });
     st.prompts = ran;
     for (st.masks[0..n], ids[head..][0..n]) |*to, v| to.* = @intCast(v);
     st.len = n;
@@ -248,14 +252,14 @@ test "hy41_tp trial: a mask holds for its rounds of several requests, then the n
         st = .{};
         apply();
     }
-    try t.expectEqual(@as(u32, 0x84ff), every);
+    try t.expectEqual(@as(u32, 0x86ff), every);
     const F = kit.abi.plugin.Forward;
     const many: [2]F = @splat(std.mem.zeroes(F));
     st = .{ .listens = true };
     const ids = [_]u32{ 1, magic[0], magic[1], 2, 0, 2, 1 << 15, 1 << 10, 1 };
     try t.expect(pass(&ids, 0, ids.len));
     try t.expect(!streams.in_place);
-    for ([_]u4{ 8, 9, 11, 12, 13, 14 }) |bit| {
+    for ([_]u4{ 8, 11, 12, 13, 14 }) |bit| {
         var retired = ids;
         retired[7] |= @as(u32, 1) << bit;
         try t.expect(!pass(&retired, 0, retired.len));
@@ -294,21 +298,22 @@ test "hy41_tp trial: the small group prices, the streams in place and the dummy 
     try t.expect(!bf16Head() and !fewPrices() and !streams.in_place);
 }
 
-test "hy41_tp trial: bits 0, 1, 2, 4, 6, 7 and 10 each switch their own part" {
+test "hy41_tp trial: bits 0, 1, 2, 4, 6, 7, 9 and 10 each switch their own part" {
     const t = std.testing;
     defer load(false);
-    const ids = [_]u32{ 1, magic[0], magic[1], 1, 0, 8, 0, 1 << 10, 1 << 4, 1 << 6, 1 << 0, 1 << 1, 1 << 2, 1 << 7, 1 };
+    const ids = [_]u32{ 1, magic[0], magic[1], 1, 0, 9, 0, 1 << 10, 1 << 4, 1 << 6, 1 << 0, 1 << 1, 1 << 2, 1 << 7, 1 << 9, 1 };
     const many: [2]kit.abi.plugin.Forward = @splat(std.mem.zeroes(kit.abi.plugin.Forward));
     load(true);
     try t.expect(pass(&ids, 0, ids.len));
-    for (0..16) |i| {
+    for (0..18) |i| {
         round(&many);
-        try t.expectEqual(i % 8 == 1, streams.in_place);
-        try t.expectEqual(i % 8 == 2, single.teams);
-        try t.expectEqual(i % 8 == 3, read_once.behind_send);
-        try t.expectEqual(i % 8 == 4, keys.on);
-        try t.expectEqual(i % 8 == 5, pieces.least != null);
-        try t.expectEqual(i % 8 == 6, pieces.half_least != null);
-        try t.expectEqual(i % 8 == 7, pieces.round_least != null);
+        try t.expectEqual(i % 9 == 1, streams.in_place);
+        try t.expectEqual(i % 9 == 2, single.teams);
+        try t.expectEqual(i % 9 == 3, read_once.behind_send);
+        try t.expectEqual(i % 9 == 4, keys.on);
+        try t.expectEqual(i % 9 == 5, pieces.least != null);
+        try t.expectEqual(i % 9 == 6, pieces.half_least != null);
+        try t.expectEqual(i % 9 == 7, pieces.round_least != null);
+        try t.expectEqual(i % 9 == 8, indexer.round_least != null);
     }
 }

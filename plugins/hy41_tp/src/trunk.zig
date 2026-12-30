@@ -599,7 +599,7 @@ const Flow = struct {
         }
         var picked: ?A = null;
         // Use the start of the entire pass for both halves. A tail reads only the last token.
-        const share = f.link == .hops and !tail and f.r.positions[0] >= halves.index_from;
+        const share = !tail and if (f.link == .hops) f.r.positions[0] >= halves.index_from else f.c.tp.active() and indexer.sharesRound(&f.rows);
         const own = try attn.attention(cfg, &l.attention, lg, &f.rows, &in.held, x.*, &picked, share, &f.cut);
         const next: ?[3]A = switch (l.mlp) {
             .dense => null,
