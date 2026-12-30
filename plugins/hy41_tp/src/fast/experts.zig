@@ -340,7 +340,20 @@ pub fn passes(g: *Graph, kernel: *l.Kernel, w: *const Weights, x: Array, ids: Ar
 }
 
 /// What `passes` gives, by the kit's vector kernels: at most 8 rows. `twice` as in `Route`. Null where they do not serve a call.
-pub fn vectors(g: *Graph, w: *const Weights, x: Array, ids: Array, twice: ?Array) !?Array {
+pub fn vectors(g: *Graph, loaded: *const Weights, x: Array, ids: Array, twice: ?Array) !?Array {
+    // A two-copy load can compare the ordinary rows and the same blocks used by a one-copy load.
+    var view: Weights = undefined;
+    const w = bank: {
+        if (single.few_rows == true and loaded.bits == 4) if (loaded.blocks) |b| {
+            view = loaded.*;
+            view.gate_up = b.gate_up;
+            view.down = b.down;
+            view.blocks = null;
+            view.blocks_only = true;
+            break :bank &view;
+        };
+        break :bank loaded;
+    };
     if (!whole(w.limit)) return null;
     const d = shapeOf(w, x).?;
     const moe = kit.blocks.moe;
