@@ -32,6 +32,15 @@ pub fn wanted() bool {
     return asked or if (std.c.getenv("MLXTP_TRIAL")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
 }
 
+/// The bytes of the BF16 numbers that a load keeps beside the `codes` bytes of the pack's 8-bit tensor `name`.
+pub fn billed(name: []const u8, codes: u64) u64 {
+    if (!wanted() or !std.mem.startsWith(u8, name, "model.layers.")) return 0;
+    for ([_][]const u8{ ".q_a_proj.weight", ".kv_a_proj_with_mqa.weight", ".routed_expert_down_proj.weight", ".shared_experts.gate_proj.weight", ".shared_experts.up_proj.weight" }) |end| {
+        if (std.mem.endsWith(u8, name, end)) return 2 * codes;
+    }
+    return 0;
+}
+
 pub fn takes(rows: usize) bool {
     return on and rows >= least and rows <= most;
 }
