@@ -292,6 +292,32 @@ test "dsv41_tp row steps: a draft's chance is that it and all before it match, f
     for (copy.chance[0..3], [_]f32{ 0.9, 0.81, 0.729 }) |c, want| try testing.expectApproxEqAbs(want, c, 1e-6);
 }
 
+test "dsv41_tp row steps: low groups choose the same prefixes before any drawn ids are read" {
+    const price = row_steps.stairs(110, 0.35, 5.3);
+    const calib: rounds.Calibration = .{ .head = true };
+    const copies: rounds.CopyStats = .{};
+    var b: Block = .{ .n = 5 };
+    b.sure[0..5].* = .{ 0.95, 0.9, 0.05, 0.05, 0.05 };
+    for (13..17) |n| {
+        var offers: [16]Offer = undefined;
+        var widths: [16]u32 = undefined;
+        for (0..2) |pass| {
+            for (offers[0..n], 0..) |*o, i| {
+                @memset(&b.ids, @intCast(pass * n + i));
+                o.* = .from(&b, &calib, &copies);
+            }
+            try testing.expectEqual(null, toStep(offers[0..n], 49, 128, &.{}));
+            try testing.expectEqual(.down, toStep(offers[0..n], 49, 128, &price).?);
+            var rows = n;
+            for (offers[0..n], widths[0..n]) |o, *w| {
+                if (pass == 0) w.* = o.keep else try testing.expectEqual(w.*, o.keep);
+                rows += o.keep;
+            }
+            try testing.expectEqual(48, rows);
+        }
+    }
+}
+
 test "dsv41_tp row steps: a round keeps its widths until the price is known, and each request its row" {
     var offers: [28]Offer = @splat(.{ .n = 5 });
     for (&offers) |*o| o.chance[0..5].* = .{ 0.9, 0.7, 0.2, 0.1, 0.05 };

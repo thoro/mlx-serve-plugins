@@ -11,10 +11,11 @@ const std = @import("std");
 const kit = @import("mlx_serve");
 const rounds = kit.spec.rounds;
 const narrow = @import("narrow.zig");
+const trial = @import("trial.zig");
 
 /// Rows a step holds.
 pub const tile = 16;
-/// The fewest requests whose rounds are priced and cut together. Below, nothing here runs.
+/// The fewest requests whose rounds are priced and cut together without the trial.
 pub const least = 17;
 /// What the ranks compare for a setting that is neither 0 nor 1.
 pub const unknown = narrow.unknown;
@@ -34,8 +35,13 @@ pub fn set(to: bool) void {
     setting = to;
 }
 
+pub fn lowGroup(slots: usize) bool {
+    return setting and slots >= 13 and slots < least;
+}
+
 pub fn serves(slots: usize) bool {
-    return setting and slots >= least;
+    // Widths, the clock and the next price exchange all use the same round's mask.
+    return (setting and slots >= least) or (lowGroup(slots) and trial.on(.low_steps));
 }
 
 const parts = 4;
