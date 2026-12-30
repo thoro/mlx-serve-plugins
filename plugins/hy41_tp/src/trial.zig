@@ -25,13 +25,12 @@ const head = 6;
 pub const most_masks = 512;
 /// `key_rows`: attention's queries multiply BF16 rows of `kv_b` in place of its codes (`fast/keys.zig`).
 /// `pieces`: a prompt pass too narrow for halves sends its sums in pieces of its rows, `half_pieces`: so does the first of two halves (`pieces.zig`).
-/// `round_pieces`: a round of 80 rows and more sends each sum in two pieces (`pieces.round_least`).
 /// `bf16_head`: rounds, drafts and copies multiply the vocabulary head by the pack's BF16 numbers (`fast/plain.zig`).
 /// `expert_team`: a prompt's experts in tiles that stage their rows once, at the widths of `single.teamsAt`.
 /// `few_prices`: rounds of two to eight requests draft by prices of their own (`rounds.few_ms`).
 /// `behind_send`: the second half's shared product and its part of the sum go out behind the first half's sum (`read_once.behind_send`).
 /// `stream_place`: a prompt's streams are written over the old ones (`streams.in_place`).
-pub const Lever = enum(u4) { key_rows = 0, pieces = 1, half_pieces = 2, bf16_head = 3, expert_team = 4, few_prices = 5, behind_send = 6, round_pieces = 7, stream_place = 10 };
+pub const Lever = enum(u4) { key_rows = 0, pieces = 1, half_pieces = 2, bf16_head = 3, expert_team = 4, few_prices = 5, behind_send = 6, stream_place = 10 };
 const every: u32 = blk: {
     var bits: u32 = 1 << 15; // Dummy.
     for (std.enums.values(Lever)) |lever| bits |= @as(u32, 1) << @backingInt(lever);
@@ -59,8 +58,8 @@ const State = struct {
     halved: u64 = 0,
     /// `small.ran` when the round began.
     small: usize = 0,
-    /// Launches of a prompt when the last control prompt came: streams in place, experts with rows staged once, experts in one buffer, sums sent before the other half's product, queries by BF16 rows (rounds' too), passes, first halves and rounds in pieces.
-    prompts: [8]usize = @splat(0),
+    /// Launches of a prompt when the last control prompt came: streams in place, experts with rows staged once, experts in one buffer, sums sent before the other half's product, queries by BF16 rows (rounds' too), passes and first halves in pieces.
+    prompts: [7]usize = @splat(0),
     heads: forms.Heads = .{},
 };
 /// This load's. Requests come from one thread.
@@ -81,14 +80,13 @@ pub fn load(both: bool) void {
     small.held = 0;
     pieces.least = null;
     pieces.half_least = null;
-    pieces.round_least = null;
     keys.on = false;
     keys.ran = 0;
     if (keys.held > 0) log.info("hy41_tp: the key rows of {d} layers are held in BF16 too\n", .{keys.held});
     keys.held = 0;
     streams.in_place = false;
     st = .{ .listens = both, .says = says() };
-    if (both) log.info("[trial] key_rows=0 pieces=1 half_pieces=2 bf16_head=3 expert_team=4 few_prices=5 behind_send=6 round_pieces=7 stream_place=10 dummy=15\n", .{});
+    if (both) log.info("[trial] key_rows=0 pieces=1 half_pieces=2 bf16_head=3 expert_team=4 few_prices=5 behind_send=6 stream_place=10 dummy=15\n", .{});
 }
 
 pub fn listening() bool {
@@ -111,7 +109,6 @@ fn apply() void {
     keys.on = has(.key_rows);
     pieces.least = if (has(.pieces)) pieces.trial_least else null;
     pieces.half_least = if (has(.half_pieces)) pieces.trial_least else null;
-    pieces.round_least = if (has(.round_pieces)) pieces.trial_round_least else null;
     single.teams = has(.expert_team);
     read_once.behind_send = has(.behind_send);
     streams.in_place = has(.stream_place);
@@ -133,10 +130,10 @@ pub fn pass(ids: []const u32, at: u32, rows: usize) bool {
         return false;
     }
     st.controls += 1;
-    const ran = [8]usize{ streams.placed, single.team_calls, single.streamed_calls, read_once.sent_first, keys.ran, pieces.passes, pieces.halves, pieces.rounds };
-    var since: [8]usize = undefined;
+    const ran = [7]usize{ streams.placed, single.team_calls, single.streamed_calls, read_once.sent_first, keys.ran, pieces.passes, pieces.halves };
+    var since: [7]usize = undefined;
     for (&since, ran, st.prompts) |*o, x, was| o.* = x -% was;
-    log.info("[trial] before control {d}: placed={d} teams={d} streamed={d} sent_first={d} keyed={d} pieces={d} half_pieces={d} round_pieces={d}\n", .{ st.controls, since[0], since[1], since[2], since[3], since[4], since[5], since[6], since[7] });
+    log.info("[trial] before control {d}: placed={d} teams={d} streamed={d} sent_first={d} keyed={d} pieces={d} half_pieces={d}\n", .{ st.controls, since[0], since[1], since[2], since[3], since[4], since[5], since[6] });
     st.prompts = ran;
     for (st.masks[0..n], ids[head..][0..n]) |*to, v| to.* = @intCast(v);
     st.len = n;
@@ -248,14 +245,14 @@ test "hy41_tp trial: a mask holds for its rounds of several requests, then the n
         st = .{};
         apply();
     }
-    try t.expectEqual(@as(u32, 0x84ff), every);
+    try t.expectEqual(@as(u32, 0x847f), every);
     const F = kit.abi.plugin.Forward;
     const many: [2]F = @splat(std.mem.zeroes(F));
     st = .{ .listens = true };
     const ids = [_]u32{ 1, magic[0], magic[1], 2, 0, 2, 1 << 15, 1 << 10, 1 };
     try t.expect(pass(&ids, 0, ids.len));
     try t.expect(!streams.in_place);
-    for ([_]u4{ 8, 9, 11, 12, 13, 14 }) |bit| {
+    for ([_]u4{ 7, 8, 9, 11, 12, 13, 14 }) |bit| {
         var retired = ids;
         retired[7] |= @as(u32, 1) << bit;
         try t.expect(!pass(&retired, 0, retired.len));
@@ -294,21 +291,20 @@ test "hy41_tp trial: the small group prices, the streams in place and the dummy 
     try t.expect(!bf16Head() and !fewPrices() and !streams.in_place);
 }
 
-test "hy41_tp trial: bits 0, 1, 2, 4, 6, 7 and 10 each switch their own part" {
+test "hy41_tp trial: bits 0, 1, 2, 4, 6 and 10 each switch their own part of a prompt" {
     const t = std.testing;
     defer load(false);
-    const ids = [_]u32{ 1, magic[0], magic[1], 1, 0, 8, 0, 1 << 10, 1 << 4, 1 << 6, 1 << 0, 1 << 1, 1 << 2, 1 << 7, 1 };
+    const ids = [_]u32{ 1, magic[0], magic[1], 1, 0, 7, 0, 1 << 10, 1 << 4, 1 << 6, 1 << 0, 1 << 1, 1 << 2, 1 };
     const many: [2]kit.abi.plugin.Forward = @splat(std.mem.zeroes(kit.abi.plugin.Forward));
     load(true);
     try t.expect(pass(&ids, 0, ids.len));
-    for (0..16) |i| {
+    for (0..14) |i| {
         round(&many);
-        try t.expectEqual(i % 8 == 1, streams.in_place);
-        try t.expectEqual(i % 8 == 2, single.teams);
-        try t.expectEqual(i % 8 == 3, read_once.behind_send);
-        try t.expectEqual(i % 8 == 4, keys.on);
-        try t.expectEqual(i % 8 == 5, pieces.least != null);
-        try t.expectEqual(i % 8 == 6, pieces.half_least != null);
-        try t.expectEqual(i % 8 == 7, pieces.round_least != null);
+        try t.expectEqual(i % 7 == 1, streams.in_place);
+        try t.expectEqual(i % 7 == 2, single.teams);
+        try t.expectEqual(i % 7 == 3, read_once.behind_send);
+        try t.expectEqual(i % 7 == 4, keys.on);
+        try t.expectEqual(i % 7 == 5, pieces.least != null);
+        try t.expectEqual(i % 7 == 6, pieces.half_least != null);
     }
 }
