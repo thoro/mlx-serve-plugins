@@ -19,6 +19,7 @@ const prefix_cache = @import("src/deepseek_v41/prefix.zig");
 const dspark = @import("src/deepseek_v41/dspark.zig");
 const round = @import("src/deepseek_v41/round.zig");
 const trial = @import("src/deepseek_v41/trial.zig");
+const moe_fp4 = @import("src/deepseek_v41/decode/moe_fp4.zig");
 const round_gaps = @import("src/deepseek_v41/round_gaps.zig");
 const row_steps = @import("src/deepseek_v41/row_steps.zig");
 const early_work = @import("src/deepseek_v41/start.zig");
@@ -2109,7 +2110,7 @@ test "dsv41_tp read trial: unset leaves release settings, cache and control-look
     _ = trial.begin("1");
     dist = .{ .rank = 0, .world_size = 2, .all_sum = &noCollective, .all_gather = fakeGather(0) };
     try trial.begins(&ctrl, 0, checkTrial);
-    try testing.expect(last_rows.on() and round_forms.on(.draft_out));
+    try testing.expect(last_rows.on() and round_forms.on(.pool_pages));
     // Reload with no variable. Even the literal control takes no extra collective.
     try testing.expectEqual(0, trial.begin(null));
     dist.all_gather = &noCollective;
@@ -2145,11 +2146,10 @@ test "dsv41_tp read trial: compare before switching, including a restored prompt
     try trial.begins(&read, 0, checkTrial);
     try testing.expect(trial.keeps(500) and !trial.keeps(501) and trial.salt() == 0);
     try testing.expect(last_rows.on() and trial.enabled(.short_span, false));
-    try testing.expect(round_forms.on(.pack_latent) and round_forms.on(.pool_pages) and round_forms.on(.draft_out));
-    try testing.expectEqual(352, ride_rounds.halfWidth(512, 256, 96, 512));
+    try testing.expect(round_forms.on(.pool_pages) and dspark.fusedStage(1, 5) and moe_fp4.nibRows(5) and moe_fp4.downOnceRows(3));
     try testing.expectEqual(0, trial.observed.took);
     trial.note(.last_rows);
-    trial.note(.draft_out);
+    trial.note(.few_nib);
     try testing.expectEqual(0x22, trial.observed.took);
     try trial.begins(&.{5}, 3, checkTrial);
     trial.round(32);
@@ -2158,12 +2158,12 @@ test "dsv41_tp read trial: compare before switching, including a restored prompt
     try testing.expectEqual(9, trial.mask());
     try testing.expectEqual(0, trial.observed.took);
     try testing.expect(!last_rows.on() and !trial.enabled(.short_span, true));
-    try testing.expect(round_forms.on(.pack_latent) and !round_forms.on(.pool_pages) and !round_forms.on(.draft_out));
-    try testing.expectEqual(256, ride_rounds.halfWidth(512, 256, 96, 512));
+    try testing.expect(dspark.fusedStage(1, 5) and !round_forms.on(.pool_pages) and !moe_fp4.nibRows(5) and !moe_fp4.downOnceRows(3));
     {
+        // The forms of wide rounds are off for up to four writers, the levers of narrow calls are not.
         const small = round_forms.enter(4);
         defer round_forms.leave(small);
-        try testing.expect(!round_forms.on(.pack_latent));
+        try testing.expect(!round_forms.on(.nib) and dspark.fusedStage(4, 20));
     }
     dist.all_gather = fakeGatherAt(5, -1);
     try testing.expectError(error.Dsv41TpRanksDisagree, trial.begins(&read, 500, checkTrial));
@@ -2191,7 +2191,7 @@ test "dsv41_tp read trial: only grouped standalone rounds advance blocks, malfor
         try testing.expectEqual(i / 2, trial.block());
         try testing.expectEqual(which, trial.mask());
         try testing.expectEqual(which == 17, round_forms.on(.pool_pages));
-        try testing.expectEqual(which == 33, round_forms.on(.draft_out));
+        try testing.expectEqual(which == 33, moe_fp4.nibRows(5));
     }
 }
 
@@ -2407,6 +2407,18 @@ test "dsv41_tp prompt tail: its router and output product, in a pass of its own 
 
 test "dsv41_tp rows: experts read once at 3, 4 and 6 rows and down in small groups at 5 to 8 give the words of the other launches" {
     try rows_test.experts(Driven, fixture.v41ReleaseFiles);
+}
+
+test "dsv41_tp rows: narrow experts with scales of four bits and with down read once give the words of today's launches" {
+    try rows_test.fewLevers(Driven, fixture.v41ReleaseFiles);
+}
+
+test "dsv41_tp rows: a lone drafter's stages on the trunk's narrow launches stay near the separate products" {
+    try rows_test.stageExperts(Driven, fixture.v41ReleaseFiles);
+}
+
+test "dsv41_tp rows: one user's first output product from codes in blocks stays near today's at 2 to 8 rows" {
+    try rows_test.fewOutput(Driven, fixture.v41ReleaseFiles);
 }
 
 test "dsv41_tp rows: several users' projections on the words of each row's lone step" {
@@ -2773,13 +2785,16 @@ test "dsv41_tp pairs: draft output keeps the same words with and without draft l
     const agree = struct {
         fn both(_: trial.Words) !void {}
     }.both;
-    try trial.begins(&.{ 1, 90817, 7321, 10, 0, 5, 1025, 1057, 1, 33, 1025 }, 0, agree);
+    try trial.begins(&.{ 1, 90817, 7321, 10, 0, 5, 1025, 1025, 1, 1, 1025 }, 0, agree);
     var out: [5]A = undefined;
-    for (&out, [_]u16{ 1024, 1056, 0, 32, 1024 }) |*x, want| {
+    for (&out, [_]u16{ 1024, 1024, 0, 0, 1024 }, [_]bool{ false, true, false, true, false }) |*x, want, grouped| {
         for (0..10) |_| trial.round(n);
+        round_forms.set(if (grouped) &.{ .draft_layers, .draft_out } else &.{.draft_layers});
+        const before = dspark.grouped_out;
         // As in draft_test.layered, force the stage path on the smaller fixture.
         x.* = try dspark.stream(&sc, m, &states, emb, null, round_forms.on(.draft_layers));
         try testing.expectEqual(want, trial.observed.took);
+        try testing.expectEqual(grouped, dspark.grouped_out != before);
     }
     try testing.expect(try pair_test.same(out[0], out[1]));
     try testing.expect(try pair_test.same(out[2], out[3]));

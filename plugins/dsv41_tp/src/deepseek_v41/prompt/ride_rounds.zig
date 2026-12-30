@@ -129,7 +129,7 @@ test "dsv41_tp ride mix: a riding round keeps the mix beside the sum only where 
 /// Only a short cut supplies a parent. Limit the joint call to the original
 /// chunk's workspace and the model's bound for a single expert group.
 pub fn halfWidth(parent: usize, rows: usize, writers: usize, limit: usize) usize {
-    if (!trial.enabled(.ride_half, half) or writers > @min(parent, limit) -| rows) return rows;
+    if (!half or writers > @min(parent, limit) -| rows) return rows;
     return rows + writers;
 }
 
@@ -142,7 +142,6 @@ pub fn wideWidth(chunk: ?usize, width: usize, rows: usize, writers: usize, limit
 }
 
 pub fn noteHalf(rows: usize, writers: usize) void {
-    trial.note(.ride_half);
     if (half_layers.fetchAdd(1, .monotonic) == 0)
         log.info("[dsv41-ride-half] second half of {d} rows shares its expert launch with {d} writer rows\n", .{ rows, writers });
 }
@@ -175,12 +174,15 @@ test "dsv41_tp ride wide: only a shortage of padding within both bounds, indepen
     defer _ = trial.begin(null);
     try t.expectEqual(512, trial.bit(.ride_wide));
     _ = trial.begin("1");
-    const control = [_]u32{ 1, 90817, 7321, 0, 0, 4, 513, 65, 577, 32769 };
+    const control = [_]u32{ 1, 90817, 7321, 0, 0, 4, 513, 1, 513, 32769 };
     try t.expectError(error.RanksDiffer, trial.begins(&control, 0, pair.refuse));
     try t.expectEqual(4096, wideWidth(8192, 4096, 4096, 112, 8192));
     try trial.begins(&control, 0, pair.agree);
+    const was = half;
+    defer half = was;
     for ([_]bool{ true, false, true, false }, [_]bool{ false, true, true, false }) |wide_on, short_on| {
         try trial.begins(&.{ 11, 12 }, 30000, pair.agree);
+        half = short_on;
         const want: usize = if (wide_on) 4208 else 4096;
         try t.expectEqual(want, wideWidth(8192, 4096, 4096, 112, 8192));
         try t.expectEqual(want, wideWidth(4208, 4096, 4096, 112, 4208));
