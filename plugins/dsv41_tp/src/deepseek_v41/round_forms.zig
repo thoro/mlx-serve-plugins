@@ -17,6 +17,8 @@ pub const Form = enum(u4) {
     pool_pages = 11,
     draft_out = 12,
     draft_layers = 13,
+    eight_parts = 14,
+    heads_codes = 15,
 };
 
 pub fn bit(form: Form) u16 {
@@ -29,7 +31,7 @@ const valid: u16 = blk: {
     break :blk mask;
 };
 /// Released forms. Test-only switches require an explicit request.
-pub const all: u16 = valid & ~(bit(.pack_latent) | bit(.pool_pages) | bit(.draft_out) | bit(.draft_layers));
+pub const all: u16 = valid & ~(bit(.pack_latent) | bit(.pool_pages) | bit(.draft_out) | bit(.draft_layers) | bit(.eight_parts) | bit(.heads_codes));
 pub const unknown = std.math.maxInt(u16);
 
 fn parse(value: ?[]const u8) u16 {
@@ -80,6 +82,9 @@ pub inline fn on(form: Form) bool {
         .pool_pages => trial.enabled(.pool_pages, requested),
         .draft_out => trial.enabled(.draft_out, requested),
         .draft_layers => trial.enabled(.draft_layers, requested),
+        // Two bits that are not on trial with rounds of a group. There they stand for these.
+        .eight_parts => trial.enabled(.early_inputs, requested),
+        .heads_codes => trial.enabled(.full_window, requested),
         else => requested,
     };
 }
@@ -87,6 +92,32 @@ pub inline fn on(form: Form) bool {
 pub fn set(these: []const Form) void {
     active = 0;
     for (these) |f| active |= bit(f);
+}
+
+test "dsv41_tp round forms: eight parts and heads on codes run only where asked, by the setting or by their trial bits" {
+    const t = std.testing;
+    defer use(all);
+    defer _ = trial.begin(null);
+    const Rank = struct {
+        fn agree(_: trial.Words) !void {}
+    };
+    try t.expect(!on(.eight_parts) and !on(.heads_codes));
+    set(&.{ .eight_parts, .heads_codes });
+    try t.expect(on(.eight_parts) and on(.heads_codes));
+    use(all);
+    _ = trial.begin("1");
+    try t.expect(!on(.eight_parts) and !on(.heads_codes));
+    const masks = [_]u32{ 1, 1 | 1 << 7, 1 | 1 << 14, 1 | 1 << 7 | 1 << 14 };
+    try trial.begins(&(.{ 1, 90817, 7321, 1, 0, masks.len } ++ masks), 0, Rank.agree);
+    for (masks) |m| {
+        trial.round(100);
+        for ([_]usize{ 28, 4 }) |slots| {
+            const saved = enter(slots);
+            defer leave(saved);
+            try t.expectEqual(slots > 4 and m & 1 << 7 != 0, on(.eight_parts));
+            try t.expectEqual(slots > 4 and m & 1 << 14 != 0, on(.heads_codes));
+        }
+    }
 }
 
 test "dsv41_tp round forms: one to four users keep the previous launches, even between wide groups" {

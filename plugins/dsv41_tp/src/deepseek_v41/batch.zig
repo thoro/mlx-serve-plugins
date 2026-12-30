@@ -2945,6 +2945,45 @@ test "dsv41_tp batch: query heads roped in their product, from either copy of th
     }
 }
 
+test "dsv41_tp batch: query heads from the pack's codes, roped in their product, match the kept bf16 weight's to rounding at every width" {
+    const t = std.testing;
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !kit.mlx_device.naxAvailable()) return error.SkipZigTest;
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    defer round_forms.use(round_forms.all);
+    round_forms.set(&.{.heads_codes});
+    const k = try dkern.wide_proj.Kernel.build();
+    defer k.deinit();
+    try t.expect(k.codes_roped != null);
+    var held = Scope.init(t.allocator, s);
+    defer held.deinit();
+    var l = try dkern.wide_proj.weights(&held, 1, 1024, 1280);
+    l.kept = try l.dense(&held, .bfloat16);
+    const periods = try held.astype(try held.arange(1, 33), .float32);
+    try dsv41.evalAll(&.{ l.kept, periods });
+    var at: [dkern.wide_proj.most]usize = undefined;
+    for (&at, 0..) |*p, i| p.* = 1000 + 1327 * i % 170_000;
+    for (dkern.wide_proj.least_query..dkern.wide_proj.most + 1) |rows| {
+        var sc = Scope.init(t.allocator, s);
+        defer sc.deinit();
+        const x = try dkern.wide_proj.inputs(&sc, 1, rows, 1280);
+        const pos = try positions(&sc, at[0..rows], null);
+        const turn: dkern.wide_proj.Kernel.Rope = .{ .pos = pos, .periods = periods, .head = 512, .last = 64 };
+        round_forms.set(&.{});
+        const want = try k.roped(&sc, &l, x, turn) orelse return error.RopedDeclined;
+        round_forms.set(&.{.heads_codes});
+        const got = try k.roped(&sc, &l, x, turn) orelse return error.RopedDeclined;
+        var moved = turn;
+        moved.pos = try sc.add(pos, try sc.i(1));
+        const other = try k.roped(&sc, &l, x, moved) orelse return error.RopedDeclined;
+        const near = try dkern.moe_nax.compare(&sc, want, got, rows, 1024);
+        try t.expect(near.control > 0.5 and near.worst < 0.01);
+        // Other sums than the bf16 weight's, so the codes ran, and the places turn the heads.
+        try t.expect(near.equal < 1);
+        try t.expect((try dkern.moe_nax.compare(&sc, want, other, rows, 1024)).worst > 0.02);
+    }
+}
+
 test "dsv41_tp paired attention merge: Metal matches concatenation bitwise across unequal blocks and position resets" {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
     try checkPairedMerge(.{ 3, 8, 29, 24 }, 4, 8, 41);

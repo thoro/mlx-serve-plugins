@@ -52,7 +52,7 @@ const DENSE_SOURCE = swapped(SOURCE, &.{
 
 /// `DENSE_SOURCE` that also ropes the last RD numbers of every HD, as rope_tail.metal does behind it: a pair lies in one lane, in i and i + 1.
 /// The fuses are written out as the compiler sets them there, so the words are the same.
-const ROPED_SOURCE = swapped(DENSE_SOURCE, &.{.{
+const roped_end = [_][2][]const u8{.{
     "#pragma unroll\nfor (uint i = 0; i < 32; ++i) {\n  const uint r = fm",
     \\if (n0 % HD >= HD - RD) {
     \\#pragma unroll
@@ -70,7 +70,10 @@ const ROPED_SOURCE = swapped(DENSE_SOURCE, &.{.{
     \\#pragma unroll
     \\for (uint i = 0; i < 32; ++i) {
     \\  const uint r = fm
-}});
+}};
+const ROPED_SOURCE = swapped(DENSE_SOURCE, &roped_end);
+/// The same over the FP8 codes: half the bytes, a block's scale on its sums.
+const CODES_ROPED_SOURCE = swapped(SOURCE, &roped_end);
 
 /// The same over a weight whose blocks of 32 x 32 each lie in one piece (`blocksOf`): the operations and the words are the same.
 const BLOCKS_HEADER = swapped(DENSE_HEADER, &.{
@@ -122,8 +125,15 @@ pub fn blocksOf(sc: *dsv41.Scope, w: A) !A {
     return sc.reshape(cut, &.{ s[0], s[1] });
 }
 
+/// Whether a bf16 weight's long K falls into eight parts. The launches with few groups wait for one simdgroup's chain of
+/// matrix calls, not for the weights or the arithmetic.
+fn inEight(k: usize, rows: usize) bool {
+    return k >= 4096 and k % 1024 == 0 and rows <= 128 and round_forms.on(.eight_parts);
+}
+
 /// `splitOf` of a kept bf16 weight: four parts of a long K stay faster up to 128 rows.
 fn keptSplit(k: usize, rows: usize) usize {
+    if (inEight(k, rows)) return 8;
     if (k >= 4096 and rows > 96 and rows <= 128 and round_forms.on(.keep4)) return 4;
     return splitOf(k, rows);
 }
@@ -136,6 +146,7 @@ pub const Kernel = struct {
     dense_roped: mlx.mlx_fast_metal_kernel,
     blocks: mlx.mlx_fast_metal_kernel,
     blocks_roped: mlx.mlx_fast_metal_kernel,
+    codes_roped: ?mlx.mlx_fast_metal_kernel = null,
 
     pub fn build() !Kernel {
         const codes = try dsv41.buildKernel("dsv41tp_dec_wide_proj", &.{ "x", "w", "scales" }, &.{"y"}, SOURCE, HEADER);
@@ -151,22 +162,34 @@ pub const Kernel = struct {
         const blocks_roped = try dsv41.buildKernel("dsv41tp_dec_wide_blocks_roped", &.{ "x", "w", "periods", "off" }, &.{"y"}, comptime swapped(ROPED_SOURCE, &in_blocks), BLOCKS_HEADER);
         errdefer _ = mlx.mlx_fast_metal_kernel_free(blocks_roped);
         const packed_k = if (trial.listens() or round_forms.on(.pack_latent)) try dsv41.buildKernel("dsv41tp_dec_wide_latent", &.{ "x", "w" }, &.{"y"}, LATENT_SOURCE, DENSE_HEADER) else null;
-        return .{ .codes = codes, .codes_joined = joined, .dense = dense, .dense_latent = packed_k, .dense_roped = dense_roped, .blocks = blocks, .blocks_roped = blocks_roped };
+        errdefer if (packed_k) |k| {
+            _ = mlx.mlx_fast_metal_kernel_free(k);
+        };
+        const codes_roped = if (trial.listens() or round_forms.on(.heads_codes)) try dsv41.buildKernel("dsv41tp_dec_wide_codes_roped", &.{ "x", "w", "scales", "periods", "off" }, &.{"y"}, CODES_ROPED_SOURCE, HEADER) else null;
+        return .{ .codes = codes, .codes_joined = joined, .dense = dense, .dense_latent = packed_k, .dense_roped = dense_roped, .blocks = blocks, .blocks_roped = blocks_roped, .codes_roped = codes_roped };
     }
 
     pub fn deinit(self: Kernel) void {
-        if (self.dense_latent) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        for ([_]?mlx.mlx_fast_metal_kernel{ self.dense_latent, self.codes_roped }) |o| if (o) |k| {
+            _ = mlx.mlx_fast_metal_kernel_free(k);
+        };
         for ([_]mlx.mlx_fast_metal_kernel{ self.codes, self.codes_joined, self.dense, self.dense_roped, self.blocks, self.blocks_roped }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+    }
+
+    /// The parts of K of the router and the compressor.
+    fn longSplit(x: A) usize {
+        const s = mlx.getShape(x);
+        return if (s.len == 2 and inEight(@intCast(s[1]), @intCast(s[0]))) 8 else 4;
     }
 
     /// The router's f32 logits of the bf16 rows `x` over the bf16 weight `w`, or null where the launch does not serve them.
     pub fn router(self: Kernel, sc: *dsv41.Scope, w: A, x: A) !?A {
-        return denseRows(self.dense, sc, w, x, least_router, 4, .float32);
+        return denseRows(self.dense, sc, w, x, least_router, longSplit(x), .float32);
     }
 
     /// The compressor's f32 rows, as `router`'s; null below the fewest rows it was timed at.
     pub fn compressor(self: Kernel, sc: *dsv41.Scope, w: A, x: A) !?A {
-        return denseRows(self.dense, sc, w, x, least_query, 4, .float32);
+        return denseRows(self.dense, sc, w, x, least_query, longSplit(x), .float32);
     }
 
     /// `l` over the bf16 rows `x` by the copy of its weight a load keeps, or null without one or where the launch does not serve them.
@@ -194,6 +217,7 @@ pub const Kernel = struct {
     /// `x` `[rows, k]` by `w` `[n, k]`, both bf16, K in `split` parts.
     fn denseRows(kern: mlx.mlx_fast_metal_kernel, sc: *dsv41.Scope, w: A, x: A, from: usize, split: usize, out: mlx.mlx_dtype) !?A {
         const p = shapeOf(w, x, from, split) orelse return null;
+        if (split == 8) trial.note(.early_inputs);
         const h = try sc.reshape(x, &.{ 1, ci(p.rows), ci(p.k) });
         return try launch(kern, sc, &.{ h, w }, 2, out, p);
     }
@@ -222,6 +246,11 @@ pub const Kernel = struct {
         if (splitOf(p.k, p.rows) != 1 or r.last == 0 or r.last > r.head or r.last % 32 != 0 or r.head % 32 != 0 or p.n % r.head != 0) return null;
         p.head = r.head;
         p.last = r.last;
+        if (self.codes_roped) |kern| if (round_forms.on(.heads_codes)) if (codesShape(l, mlx.getShape(x))) |c| if (c.split == 1) {
+            trial.note(.full_window);
+            const half = try sc.astype(try sc.reshape(x, &.{ 1, ci(p.rows), ci(p.k) }), .float16);
+            return try launch(kern, sc, &.{ half, l.w, l.s, r.periods, r.pos }, 2, .bfloat16, p);
+        };
         const h = try sc.reshape(x, &.{ 1, ci(p.rows), ci(p.k) });
         const new = inBlocks(l);
         return try launch(if (new) self.blocks_roped else self.dense_roped, sc, &.{ h, if (new) l.blocks else l.kept, r.periods, r.pos }, 2, .bfloat16, p);
@@ -307,7 +336,7 @@ pub fn weights(sc: *dsv41.Scope, groups: usize, n: usize, k: usize) !dsv41.Lin {
     return l;
 }
 
-fn inputs(sc: *dsv41.Scope, groups: usize, rows: usize, k: usize) !A {
+pub fn inputs(sc: *dsv41.Scope, groups: usize, rows: usize, k: usize) !A {
     var key = mlx.mlx_array_new();
     defer _ = mlx.mlx_array_free(key);
     try mlx.check(mlx.mlx_random_key(&key, 5));
@@ -433,6 +462,26 @@ test "wide proj: the bf16 loop decodes nothing and reads no scale" {
     };
 }
 
+test "wide proj: eight parts only where asked, of a long K up to 128 rows, never of the query heads or the codes" {
+    defer round_forms.use(round_forms.all);
+    var sc = dsv41.Scope.init(testing.allocator, mlx.mlx_default_cpu_stream_new());
+    defer sc.deinit();
+    for ([_]bool{ false, true }) |new| {
+        round_forms.use(round_forms.all | if (new) round_forms.bit(.eight_parts) else 0);
+        for (least_query..most + 1) |rows| {
+            const eight = new and rows <= 128;
+            try testing.expectEqual(1, keptSplit(1280, rows));
+            try testing.expectEqual(if (eight) 8 else if (rows <= 128) 4 else 2, keptSplit(5120, rows));
+            try testing.expectEqual(if (rows > 96) 2 else 4, splitOf(4096, rows));
+        }
+        for ([_]c_int{ 96, 128, 129 }) |rows| {
+            const x = try sc.ones(&.{ rows, 5120 }, .bfloat16);
+            try testing.expectEqual(@as(usize, if (new and rows <= 128) 8 else 4), Kernel.longSplit(x));
+            try testing.expectEqual(4, Kernel.longSplit(try sc.ones(&.{ rows, 4608 }, .bfloat16)));
+        }
+    }
+}
+
 test "wide proj: only keep4 keeps four parts, of a long K from 97 to 128 rows" {
     defer round_forms.use(round_forms.all);
     for ([_]bool{ false, true }) |new| {
@@ -472,9 +521,9 @@ test "wide proj: a kept bf16 weight matches MLX's product over its codes to roun
     const k = try Kernel.build();
     defer k.deinit();
     defer round_forms.use(round_forms.all);
-    // The latent and window projection, also in four parts, and the query heads.
-    for ([_]Case{ .{ .n = 1792, .k = 5120 }, .{ .n = 1792, .k = 5120 }, .{ .n = 512, .k = 1280 } }, 0..) |p, i| {
-        round_forms.set(if (i == 1) &.{.keep4} else &.{});
+    // The latent and window projection, also in four and in eight parts, and the query heads.
+    for ([_]Case{ .{ .n = 1792, .k = 5120 }, .{ .n = 1792, .k = 5120 }, .{ .n = 1792, .k = 5120 }, .{ .n = 512, .k = 1280 } }, 0..) |p, i| {
+        round_forms.set(if (i == 1) &.{.keep4} else if (i == 2) &.{.eight_parts} else &.{});
         var held = dsv41.Scope.init(testing.allocator, mlx.gpuStream());
         defer held.deinit();
         var l = try weights(&held, 1, p.n, p.k);
@@ -501,7 +550,9 @@ test "wide proj: the router's logits and the compressor's rows match an f32 prod
     var held = dsv41.Scope.init(testing.allocator, mlx.gpuStream());
     defer held.deinit();
     const w = try inputs(&held, 1, 384, 5120);
-    for (least_query..most + 1) |rows| {
+    defer round_forms.use(round_forms.all);
+    for ([_]bool{ false, true }) |eight| for (least_query..if (eight) 128 + 1 else most + 1) |rows| {
+        round_forms.set(if (eight) &.{.eight_parts} else &.{});
         var sc = dsv41.Scope.init(testing.allocator, mlx.gpuStream());
         defer sc.deinit();
         const x = try sc.op1(mlx.mlx_negative, try inputs(&sc, 1, rows, 5120));
@@ -514,5 +565,5 @@ test "wide proj: the router's logits and the compressor's rows match an f32 prod
             try testing.expect(e.control > 0.5);
             try testing.expect(e.worst < 0.001);
         }
-    }
+    };
 }
