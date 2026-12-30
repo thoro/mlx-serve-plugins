@@ -275,9 +275,10 @@ fn agree(m: *Model) !void {
     defer g.deinit();
     const all = try weights.exchanged(&g, m.base.tp, try g.fromSlice(i32, &.{forms.own()}, &.{1}));
     try kit.mlx_ops.eval(all);
-    var common = forms.every;
+    var common = forms.every | forms.drawn;
     for ((mlx.mlx_array_data_int32(all) orelse return error.NoData)[0..mlx.mlx_array_size(all)]) |w| common &= @intCast(w);
     forms.agree(common);
+    if (common & forms.drawn != 0) kit.log.info("hy41_tp: HY41TP_DRAWN enabled on both ranks\n", .{});
 }
 
 fn unload(mp: *anyopaque) callconv(.c) void {

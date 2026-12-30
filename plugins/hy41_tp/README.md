@@ -175,7 +175,13 @@ builds with a switch for each part, not in this version. µs a round or step sav
 - **A request with a temperature** takes one user's plain steps with one wait too, and the next step's first layers behind it (`HY41TP_SAMPLED=0`). Such a step
   took 8.61 ms, worked out from whole replies of a trial build. The replies for a seed stay the same.
 
-Which requests take what:
+Set `HY41TP_DRAWN=1` on both Macs to draw DFly drafts for groups of at least two with unfiltered sampling and a shared mask.
+It defaults off. Greedy confidence still sets the widths. Each half proposes from corrected scores within ln(50) of its own best,
+excluding stops. The plugin checks against the masked target at the request temperature, replaces a refusal from the positive
+difference and draws the bonus from the target. Copies keep their point mass. Filtered groups use the server's split check.
+The sampled path uses the current round's seeds and bypasses both early starts below. Seeded text can change when switching it on.
+
+Which requests take what by default:
 
 | | 1 user, greedy | 1 user, temperature | 2 to 4 users | 8 and more |
 |---|---|---|---|---|

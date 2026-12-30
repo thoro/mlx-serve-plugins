@@ -2203,3 +2203,259 @@ test "hy41_tp forms stack: gpu, at the release's widths all forms run in one rou
     if (fast.waits.counts() == null) return error.MlxWithoutThePatch;
     for (0..2) |rank| try Stacked.same(true, @intCast(rank));
 }
+
+const drawing = @import("drawn.zig");
+
+fn drawnPair(b: *Bench) !void {
+    var r: Run = undefined;
+    try open(&r, b, 5, 1);
+    defer r.end();
+    try r.trust();
+    const m = r.m;
+    const d = &m.rounds.?.d;
+    d.sure_bias = try b.g.scalar(50, .float32);
+    // Only 17 can come from p. It is also a stop, so q can never offer it.
+    var mask: [words]bool = @splat(true);
+    mask[17] = false;
+    const only = try b.g.fromSlice(bool, &mask, &.{words});
+    const groups = [_][]const usize{ &.{ 0, 1, 2, 3 }, &.{ 2, 0, 3 }, &.{ 4, 3, 0, 2 } };
+    for (groups, 0..) |who, turn| {
+        if (turn == 1) {
+            r.leave(1);
+            try r.enter(1);
+        }
+        var fs: [4]abi.Forward = undefined;
+        var outs: [4]abi.ForwardOut = @splat(.{});
+        var handles: [4]abi.Handle = undefined;
+        var pos: [4]u32 = undefined;
+        const n: u32 = @intCast(who.len);
+        for (who, 0..) |u, i| {
+            handles[i] = r.caches[u].slot.handle();
+            pos[i] = @intCast(r.at[u]);
+            fs[i] = .{
+                .mode = .verify,
+                .rows = 1,
+                .settles_round = true,
+                .cache_ops = Host.real,
+                .slots = .of(r.slots[u..][0..1]),
+                .caches = .of(handles[i..][0..1]),
+                .tokens = .of(r.texts[u].ids[r.at[u]..][0..1]),
+                .positions = .of(pos[i..][0..1]),
+                .accept_cap = if (i == 0) 1 else if (i == 1) 0 else 7,
+                .draft_temperature = if (turn == 2 and u == 0) 0 else if (u == 2) 0.6 else 1,
+                .draft_seed = u,
+                .suppress_mask = .{ .ctx = if (turn == 0) only.ctx else r.mask.ctx },
+                .stop_ids = .of(&.{17}),
+            };
+        }
+        fs[n - 1].draft_ids = .of(&.{ 17, 40 });
+        if (turn == 0) {
+            forms.set(forms.every);
+            try testing.expect(hooks.step_group.?(m, &fs, &outs, n).code == .unsupported);
+            forms.set(forms.every | forms.drawn);
+            try testing.expect(hooks.step_group.?(m, &fs, &outs, 1).code == .unsupported);
+            fs[2].top_p = 0.9;
+            try testing.expect(hooks.step_group.?(m, &fs, &outs, n).code == .unsupported);
+            fs[2].top_p = 1;
+            fs[2].suppress_mask.ctx = null;
+            try testing.expect(hooks.step_group.?(m, &fs, &outs, n).code == .unsupported);
+            fs[2].suppress_mask.ctx = only.ctx;
+        }
+        try testing.expect(hooks.step_group.?(m, &fs, &outs, n).isOk());
+        for (who, fs[0..n], outs[0..n], 0..) |u, *f, *out, i| {
+            const a = &out.round;
+            try testing.expect(a.rows <= 1 + f.accept_cap and a.accepted < a.rows);
+            try testing.expectEqual(a.n, 1 + a.accepted);
+            if (i == n - 1) try testing.expectEqual(1, a.rows);
+            if (turn == 0) {
+                try testing.expectEqual(17, a.next_token);
+                try testing.expectEqual(0, a.accepted);
+                if (i == 0 or i == 2) try testing.expectEqual(1 + f.accept_cap, a.rows);
+            }
+            for (a.tokens[1..a.n]) |id| try testing.expect(id != 17 and id != banned);
+            try testing.expect(a.next_token != banned);
+            b.seen.update(std.mem.sliceAsBytes(a.tokens[0..a.n]));
+            b.seen.update(std.mem.asBytes(&a.next_token));
+            b.seen.update(std.mem.asBytes(&a.rows));
+            r.at[u] += a.n;
+            try testing.expectEqual(r.at[u], a.position);
+            r.texts[u].ids[r.at[u]] = a.next_token;
+            try r.caches[u].kv.truncate(r.at[u], b.g.s);
+        }
+    }
+}
+
+test "hy41_tp drawn: step_group shared mask, stops, cap, copy, reorder, release and arrival" {
+    defer forms.set(forms.every);
+    var first: ?u64 = null;
+    for (0..2) |_| {
+        var pair: Pair = .{ .job = &drawnPair };
+        try pair.open(.{ .drafts = true }, null);
+        defer pair.close();
+        try pair.both();
+        const hash = pair.ranks[0].seen.final();
+        try testing.expectEqual(hash, pair.ranks[1].seen.final());
+        if (first) |h| try testing.expectEqual(h, hash);
+        first = hash;
+    }
+}
+
+const Law = struct {
+    const n = 1024;
+    const vocab = 32;
+    const cols = vocab / 2;
+    const temp = 0.8;
+    const Row = [vocab]u32;
+    const Lane = struct {
+        draw_row: ?usize = null,
+        n: u32,
+        ids: [3]u32 = .{ 0, 0, 0 },
+    };
+
+    fn score(i: usize, prev: usize) f32 {
+        const j = (i + 7 * prev) % vocab;
+        return if (j == 4) 1.8 else if (j == 20) 1.2 else @as(f32, @floatFromInt(j % 4)) / 5;
+    }
+
+    fn proposal(i: usize, prev: usize) f32 {
+        const j = (i + 5 * prev) % vocab;
+        return if (j == 3) 2.4 else if (j == 21) 2 else if (j % 4 == 0) -3 else 0;
+    }
+
+    fn excess(count: Row, prev: usize, mask: [vocab]bool) !f64 {
+        var weights: [vocab]f64 = undefined;
+        var total: f64 = 0;
+        var sum: f64 = 0;
+        for (&weights, 0..) |*w, i| {
+            w.* = if (mask[i]) 0 else @exp(@as(f64, score(i, prev)) / temp);
+            total += w.*;
+            sum += @floatFromInt(count[i]);
+        }
+        var chi: f64 = 0;
+        var df: f64 = -1;
+        for (weights, count) |w, c| {
+            if (w == 0) {
+                if (c != 0) return error.MaskedWord;
+                continue;
+            }
+            const expected = w * sum / total;
+            try testing.expect(expected >= 5);
+            const diff = @as(f64, @floatFromInt(c)) - expected;
+            chi += diff * diff / expected;
+            df += 1;
+        }
+        return (chi - df) / @sqrt(2 * df);
+    }
+
+    // Batch independent rounds through the real proposal and target exchanges.
+    // The second row is reached only if the first word was kept. Half the
+    // blocks stop there with a bonus, the others offer a conditional draft.
+    fn law(b: *Bench, masked: bool) !void {
+        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
+        const tp = m.base.tp;
+        const lo = tp.rank * cols;
+        var mask: [vocab]bool = @splat(false);
+        if (masked) for ([_]usize{ 3, 4, 17, 26 }) |i| {
+            mask[i] = true;
+        };
+        const blocked = if (masked) try b.g.fromSlice(bool, &mask, &.{vocab}) else A{};
+        var first: Row = @splat(0);
+        var second: [vocab]Row = @splat(@splat(0));
+        var bonus: [vocab]Row = @splat(@splat(0));
+        for (0..196) |batch| {
+            var g = b.g.scope();
+            defer g.deinit();
+            var fs: [n]abi.Forward = undefined;
+            var requests: [n]*const abi.Forward = undefined;
+            var lanes: [n]Lane = undefined;
+            var asked: [n]*Lane = undefined;
+            for (&fs, &lanes, 0..) |*f, *l, i| {
+                f.* = .{
+                    .mode = .verify,
+                    .tokens = .{},
+                    .rows = 1,
+                    .positions = .of(&.{31}),
+                    .draft_temperature = temp,
+                    .draft_seed = batch * n + i,
+                    .stop_ids = .of(&.{ 2, 24 }),
+                    .suppress_mask = .{ .ctx = blocked.ctx },
+                };
+                requests[i] = f;
+                l.* = .{ .n = if (i % 4 < 2) 1 else 2 };
+                asked[i] = l;
+            }
+            var chain = try drawing.Chain.init(&g, &requests, tp.rank, cols);
+            const greedy = try g.zeros(&.{ n, 3 }, .float32);
+            for (0..2) |k| {
+                var scores: [n * cols]f32 = undefined;
+                const prev = if (k == 0) null else blk: {
+                    try ops.eval(chain.previous);
+                    break :blk mlx.mlx_array_data_int32(chain.previous) orelse return error.NoData;
+                };
+                for (0..n) |i| for (0..cols) |j| {
+                    scores[i * cols + j] = proposal(lo + j, if (prev) |x| @intCast(x[i]) else i % 2);
+                };
+                try chain.propose(&g, tp, try g.fromSlice(f32, &scores, &.{ n, cols }));
+                _ = try chain.exchange(&g, tp, greedy);
+            }
+            try chain.submit(&g);
+            try chain.replace(&asked);
+            var targets: [3 * n * cols]f32 = undefined;
+            var rows: usize = 0;
+            for (&lanes) |*l| {
+                for (l.ids[1..][0..l.n]) |id| try testing.expect(id != 2 and id != 24);
+                for (l.ids[0 .. l.n + 1]) |prev| {
+                    for (0..cols) |j| targets[rows * cols + j] = score(lo + j, prev);
+                    rows += 1;
+                }
+            }
+            const logits = try g.fromSlice(f32, targets[0 .. rows * cols], &.{ @intCast(rows), cols });
+            const picks = try drawing.verify(&g, tp, &chain, &fs, &lanes, logits);
+            try ops.eval(picks);
+            const ids = (mlx.mlx_array_data_int32(picks) orelse return error.NoData)[0..rows];
+            b.seen.update(std.mem.sliceAsBytes(ids));
+            var at: usize = 0;
+            for (&lanes) |*l| {
+                const x: u32 = @intCast(ids[at]);
+                first[x] += 1;
+                if (x == l.ids[1]) {
+                    const y: u32 = @intCast(ids[at + 1]);
+                    if (mask[y]) return error.MaskedWord;
+                    if (l.n == 1) bonus[x][y] += 1 else second[x][y] += 1;
+                }
+                at += 1 + l.n;
+            }
+        }
+        const z = try excess(first, 0, mask);
+        var worst: f64 = 0;
+        var sum: f64 = 0;
+        var extra: f64 = 0;
+        var used: f64 = 0;
+        for (second, 0..) |row, i| {
+            if (std.mem.max(u32, &row) == 0) continue;
+            const v = try excess(row, i, mask);
+            const z_bonus = try excess(bonus[i], i, mask);
+            extra += z_bonus;
+            worst = @max(worst, @abs(v), @abs(z_bonus));
+            sum += v;
+            used += 1;
+        }
+        const pooled = sum / @sqrt(used);
+        extra /= @sqrt(used);
+        if (tp.rank == 0) std.debug.print("drawn mask={} first={d:.3} conditional={d:.3} worst={d:.3} bonus={d:.3}\n", .{ masked, z, pooled, worst, extra });
+        try testing.expect(@abs(z) < 5 and @abs(pooled) < 5 and worst < 6 and @abs(extra) < 5);
+    }
+
+    fn run(b: *Bench) !void {
+        try law(b, false);
+        try law(b, true);
+    }
+};
+
+test "hy41_tp drawn: law over 200704 rounds each with and without suppression" {
+    var pair: Pair = .{ .job = &Law.run };
+    try pair.open(.{}, null);
+    defer pair.close();
+    try pair.both();
+    try testing.expectEqual(pair.ranks[0].seen.final(), pair.ranks[1].seen.final());
+}

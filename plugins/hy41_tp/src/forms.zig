@@ -49,11 +49,18 @@ pub fn mask(comptime forms: []const Form) Mask {
     return out;
 }
 
+// Separate from the default-on passes. Its bit rides the same first-forward exchange.
+pub const drawn: Mask = 1 << 13;
 pub const every: Mask = mask(std.enums.values(Form));
 /// Those that change a number's last places. The others keep every word.
 pub const rounding: Mask = mask(&.{ .many, .near });
 
 var active: Mask = every;
+var agreed = false;
+
+pub fn draws() bool {
+    return agreed and active & drawn != 0;
+}
 
 pub fn on(f: Form) bool {
     return active >> @intFromEnum(f) & 1 != 0;
@@ -62,6 +69,7 @@ pub fn on(f: Form) bool {
 /// For tests: these alone. The next load sets them anew.
 pub fn set(to: Mask) void {
     active = to;
+    agreed = true;
 }
 
 /// `text` is a variable's value: unset or `1` is on, anything else off.
@@ -75,11 +83,15 @@ pub fn wanted() Mask {
     for (std.enums.values(Form)) |f| {
         if (parse(if (std.c.getenv(f.variable())) |v| std.mem.span(v) else null)) out |= @as(Mask, 1) << @intFromEnum(f);
     }
+    if (std.c.getenv("HY41TP_DRAWN")) |v| if (parse(std.mem.span(v))) {
+        out |= drawn;
+    };
     return out;
 }
 
 /// A load begins with this rank's own.
 pub fn load() void {
+    agreed = false;
     active = wanted();
     for (std.enums.values(Form)) |f| if (!on(f)) kit.log.info("hy41_tp: {s} switches it off\n", .{f.variable()});
 }
@@ -93,7 +105,9 @@ pub fn agree(others: Mask) void {
     for (std.enums.values(Form)) |f| {
         if (on(f) and others >> @intFromEnum(f) & 1 == 0) kit.log.warn("hy41_tp: {s} switches it off on the other Mac, so on both\n", .{f.variable()});
     }
+    if (active & drawn != 0 and others & drawn == 0) kit.log.warn("hy41_tp: HY41TP_DRAWN off on peer, disabling on both\n", .{});
     active &= others;
+    agreed = true;
 }
 
 pub const most_rows = 8;

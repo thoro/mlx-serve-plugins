@@ -6,6 +6,8 @@ const std = @import("std");
 const kit = @import("mlx_serve");
 const budget = @import("budget.zig");
 const drafter = @import("drafter.zig");
+const drawing = @import("drawn.zig");
+const forms = @import("forms.zig");
 const fast = @import("fast/fast.zig");
 const gap = @import("gap.zig");
 const start = @import("start.zig");
@@ -85,6 +87,7 @@ const Lane = struct {
     /// Whose guesses they are. The drafter is `sure` of each of its own.
     from: enum { nobody, drafter, host } = .nobody,
     sure: [budget.max_drafts]f32 = undefined,
+    draw_row: ?usize = null,
 
     fn block(l: *const Lane) []const u32 {
         return l.ids[0 .. 1 + l.n];
@@ -487,7 +490,7 @@ pub const Rounds = struct {
             new.fs[new.n] = f;
             new.n += 1;
         };
-        if (new.n > 0) _ = try r.draft(g, new.fs[0..new.n], new.lanes[0..new.n], null);
+        if (new.n > 0) _ = try r.draft(g, new.fs[0..new.n], new.lanes[0..new.n], null, null);
     }
 
     /// Fills the lanes `asked` with the drafts begun for them, those it has to begin now included. Waits for them: whether they are ready is each
@@ -514,7 +517,7 @@ pub const Rounds = struct {
 
     /// Begins `draftsEach` drafts behind each of `lanes` on the GPU, for their trails to hold. With `kept` a lane stands behind its block's first token,
     /// and the GPU goes on from there; false if it cannot, and nothing has begun.
-    fn draft(r: *Rounds, g: *Graph, fs: []const *const abi.Forward, lanes: []const *Lane, kept: ?[]const Kept) !bool {
+    fn draft(r: *Rounds, g: *Graph, fs: []const *const abi.Forward, lanes: []const *Lane, kept: ?[]const Kept, draws: ?*drawing.Chain) !bool {
         const layers = r.d.layers.len;
         const from = try g.a.alloc(drafter.Source, lanes.len);
         defer g.a.free(from);
@@ -560,7 +563,8 @@ pub const Rounds = struct {
             for (ids, xs) |*id, x| id.* = x.next;
             break :next try g.concat(ids, 0);
         } else try g.fromSlice(i32, first, &.{@intCast(lanes.len)});
-        const out = try drafter.draft(&r.d, &r.t, g, from, next, draftsEach(lanes.len, r.d.facts.block - 1));
+        const out = try drafter.draftWith(&r.d, &r.t, g, from, next, draftsEach(lanes.len, r.d.facts.block - 1), draws);
+        if (draws) |x| try x.submit(g);
         // Read by the host as they lie.
         const made: drafter.Drafts = .{ .ids = try g.contiguous(out.ids), .sure = try g.contiguous(out.sure) };
         try ops.asyncMany(&.{ made.ids, made.sure });
@@ -606,7 +610,7 @@ pub const Rounds = struct {
             asked.fs[u] = f;
             from += 1 + n;
         }
-        const done = try r.draft(g, asked.fs[0..asked.n], asked.lanes[0..asked.n], kept[0..lanes.len]);
+        const done = try r.draft(g, asked.fs[0..asked.n], asked.lanes[0..asked.n], kept[0..lanes.len], null);
         if (done) r.counts.all.drafted += lanes.len;
         return done;
     }
@@ -749,6 +753,28 @@ pub const Rounds = struct {
         return 2;
     }
 
+    /// Sampled groups use this round's seeds. No proposal survives its forward.
+    fn sample(r: *Rounds, fs: []const abi.Forward, outs: []abi.ForwardOut) !void {
+        var g: Graph = .init(r.a, r.s);
+        defer g.deinit();
+        var all: [max_users]Lane = undefined;
+        const lanes = all[0..fs.len];
+        var asked: Asked = .{};
+        r.plan(fs, lanes, !r.resting(fs), &asked);
+        r.counts.all.rounds += 1;
+        var draws: drawing.Chain = .{};
+        if (asked.n > 0) {
+            const requests = asked.fs[0..asked.n];
+            draws = try .init(&g, requests, r.t.tp.rank, shape(r.t.head.w)[0]);
+            _ = try r.draft(&g, requests, asked.lanes[0..asked.n], null, &draws);
+        }
+        try r.settle(&g, fs, lanes, &asked);
+        try draws.replace(asked.lanes[0..asked.n]);
+        const hidden = try r.read(&g, fs, lanes, false, null);
+        const picks = try drawing.verify(&g, r.t.tp, &draws, fs, lanes, try r.t.head.logits(&g, hidden));
+        try r.commit(lanes, outs, picks);
+    }
+
     /// Whole rounds of greedy requests. The ranks exchange their best tokens, not their logits.
     fn step(r: *Rounds, fs: []const abi.Forward, outs: []abi.ForwardOut) !void {
         if (fs.len == 1 and fs[0].accept_cap == 0 and fs[0].draft_ids.len == 0) {
@@ -772,18 +798,23 @@ pub const Rounds = struct {
             behind = try r.draftBehind(&g, fs, lanes, picks);
             if (!behind) r.counts.all.left += 1;
         }
+        try r.commit(lanes, outs, picks);
+        if (behind) return r.placed(fs, lanes, outs, group and r.resting(fs));
+        if (!bare and (!group or !r.resting(fs))) try r.draftAhead(&g, fs, lanes, outs);
+    }
+
+    fn commit(r: *Rounds, lanes: []const Lane, outs: []abi.ForwardOut, picks: A) !void {
         try ops.eval(picks);
         const ids = (mlx.mlx_array_data_int32(picks) orelse return error.NoData)[0..mlx.mlx_array_size(picks)];
         var from: usize = 0;
         for (outs, lanes) |*out, *l| {
+            if (std.mem.indexOfScalar(i32, ids[from..][0 .. 1 + l.n], -1) != null) return error.EmptyDistribution;
             out.round = accept(l.block(), ids[from..][0 .. 1 + l.n]);
             out.round.position = l.at + out.round.n;
             r.records.getPtr(l.slot).?.learn(l, out.round.accepted);
             from += 1 + l.n;
         }
-        if (group) r.weigh(lanes);
-        if (behind) return r.placed(fs, lanes, outs, group and r.resting(fs));
-        if (!bare and (!group or !r.resting(fs))) try r.draftAhead(&g, fs, lanes, outs);
+        if (lanes.len > 1) r.weigh(lanes);
     }
 
     /// Whether one of a group's requests still rests: then all do, so that they try again together.
@@ -843,7 +874,7 @@ pub const Rounds = struct {
             askers[n] = f;
             n += 1;
         }
-        if (n > 0) _ = try r.draft(g, askers[0..n], asked[0..n], null);
+        if (n > 0) _ = try r.draft(g, askers[0..n], asked[0..n], null, null);
     }
 
     /// The first half of rounds the host accepts itself: the blocks' ids and logits. A draft is the drafter's likeliest token, so the host
@@ -962,8 +993,16 @@ pub fn Hooks(comptime of: fn (*anyopaque) ?*Rounds) type {
         fn stepGroup(m: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.ForwardOut, n: u32) callconv(.c) Verdict {
             // Of one request alone the host plans the drafts for `step`, not for this call.
             if (n == 1) return .refuse(.unsupported, "hy41_tp: one request is no group");
-            // The host accepts a sampled request's drafts itself.
-            for (fs[0..n]) |*f| if (f.draft_temperature > 0) return .refuse(.unsupported, "hy41_tp: a sampled round is split");
+            for (fs[0..n]) |*f| if (f.draft_temperature > 0) {
+                const split = Verdict.refuse(.unsupported, "hy41_tp: a sampled round is split");
+                if (!forms.draws() or !drawing.serves(fs[0..n])) return split;
+                const r = of(m) orelse return none;
+                if (!r.t.tp.active()) return split;
+                const ok = r.served(fs[0..n]);
+                if (!ok.isOk()) return ok;
+                r.sample(fs[0..n], outs[0..n]) catch |e| return r.lost(fs[0..n], e);
+                return .ok;
+            };
             return greedy(m, fs[0..n], outs[0..n]);
         }
 
