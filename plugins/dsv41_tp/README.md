@@ -631,12 +631,12 @@ The model's masked distribution `p` gives forbidden words zero chance of accepta
 The first refusal draws a replacement from the positive part of `p - q`. If every proposal stays, the bonus comes from `p`.
 For one continuing request the GPUs exchange a replacement even when they end up using the bonus. The host handles groups
 and rounds that cannot start early, including cuts at a limit or a stop word. It asks for replacements only on a refusal.
-For one request, both paths use the same probabilities from the model. Groups keep their previous calculation.
+For one request, both paths use the same probabilities from the model.
 At load each Mac runs the fused chain and checks both acceptance and replacement without using the link. If either check fails
 on either Mac, both use the previous graph. With one request in a draft pass the scoring kernel multiplies the Markov head
 directly. From two requests on, one MLX product per position serves all greedy and sampled histories. The count includes
 greedy requests in that pass. The confidence calculation uses only greedy histories. Group performance awaits measurement on the pair.
-The output still follows `p`. The fused kernels add weights in a different order, so rounding can change a seeded reply even in a small group.
+The output still follows `p`. The fused kernels add weights in a different order, so rounding can change a seeded reply in a group of any size.
 During verification of sampled proposals the whole group skips `DSV41TP_EXPERT_VOTE`, so later drafts cannot change earlier probabilities.
 
 On two M5 Ultra Macs with 28 writers, temperature 1 and thinking on, the trial gained **7.0% tokens per second**
