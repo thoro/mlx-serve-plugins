@@ -2722,17 +2722,6 @@ pub fn promptExchange(comptime P: type, comptime pack: anytype) !void {
             try base.compare(&pair, .{ .pipe = true, .scatter = true, .ced = true });
         }
     }
-    // Real prompts do not end on a span.
-    for ([_]usize{ 2497, 3329, 3501, 3839, 3841, 4095 }) |n| {
-        Group.leave();
-        forms.force(.{});
-        var base: Program = .{ .prompt = ids[0..n] };
-        defer base.free();
-        try pair.settle(&base);
-        try sameCalls();
-        base.baseline = Program.bytes();
-        try base.compare(&pair, if (n >= 3329 and n < 3840) .{ .scatter = true, .ced = true } else .{ .cut = true, .scatter = true });
-    }
 }
 
 /// `x` as numbers, behind what `to` holds.
@@ -2828,11 +2817,22 @@ pub fn sharedRows(comptime P: type, comptime pack: anytype) !void {
     defer pair.close();
     for (pair.ranks) |m| m.mdl.span = dsv41.SPAN;
     const Program = SharedPass(P);
-    const Form = struct { name: []const u8, form: table.Form = .{}, swapped: @TypeOf(table.swapped) = .none };
+    const Form = struct {
+        name: []const u8,
+        form: table.Form = .{},
+        swapped: @TypeOf(table.swapped) = .none,
+
+        /// Each form at the rows that `table` gives it, and `shared` below them, too.
+        fn skips(f: @This(), n: usize) bool {
+            return f.swapped != .none and n != 1024 or f.form.cut and n < 3840 or f.form.share and n >= 3840;
+        }
+    };
     const shared: table.Form = .{ .share = true, .scatter = true, .ced = true };
     const forms = [_]Form{
         .{ .name = "two passes" },
         .{ .name = "shared", .form = shared },
+        // Its halves have other rows than the whole pass, so off a span's end they round otherwise.
+        .{ .name = "cut", .form = .{ .cut = true, .scatter = true } },
         .{ .name = "PLANTED heads", .form = shared, .swapped = .heads },
         .{ .name = "PLANTED shared expert", .form = shared, .swapped = .act },
     };
@@ -2840,10 +2840,10 @@ pub fn sharedRows(comptime P: type, comptime pack: anytype) !void {
     // The furthest a tie may move the middle part. Seen: 0.035 on the text of twins. The planted faults: 0.73 and 1.32.
     const tie = 0.1;
     var bad = false;
-    for ([_]usize{ 460, 1024, 1100, 1996, 2996, 3501 }) |n| {
+    for ([_]usize{ 460, 1024, 1100, 1996, 2996, 3501, 3841, 4189 }) |n| {
         var d: [forms.len][texts][2]f64 = undefined;
         for (0..texts) |t| {
-            var ids: [3501]u32 = undefined;
+            var ids: [4189]u32 = undefined;
             var rnd = std.Random.DefaultPrng.init(t);
             for (&ids) |*id| id.* = rnd.random().uintLessThan(u32, 251);
             Group.leave();
@@ -2854,7 +2854,7 @@ pub fn sharedRows(comptime P: type, comptime pack: anytype) !void {
             const whole = Group.calls[0].items.len;
             for (forms, 0..) |f, i| {
                 // Of 1,024 rows both Macs have as many, so each one's rows fit in the other's place.
-                if (f.swapped != .none and n != 1024) continue;
+                if (f.skips(n)) continue;
                 Group.leave();
                 table.force(f.form);
                 table.swapped = f.swapped;
@@ -2873,7 +2873,7 @@ pub fn sharedRows(comptime P: type, comptime pack: anytype) !void {
         var limit: [2]f64 = undefined;
         var furthest: f64 = tie;
         for (forms, 0..) |f, i| {
-            if (f.swapped != .none and n != 1024) continue;
+            if (f.skips(n)) continue;
             var least: [2]f64 = @splat(std.math.inf(f64));
             var most: [2]f64 = @splat(0);
             std.debug.print("SHARED {d} rows, {s}, from the whole pass, logits / middle part a text:", .{ n, f.name });
