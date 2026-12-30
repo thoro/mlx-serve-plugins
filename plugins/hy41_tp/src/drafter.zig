@@ -363,7 +363,9 @@ fn pick(d: *const Drafter, t: *const Target, g: *Graph, h: A, first: A, blocks: 
     var before = first;
     const chain: fast.small.Chain = .{ .embed = t.embed, .norm = c.token_norm, .token = c.token.codes(), .row = from_row, .down = c.down.codes(), .scale = try g.astype(c.scale, .bfloat16), .out = c.out.codes(), .logits = logits, .eps = eps };
     // One block alone: `forms.Form.chain`.
-    const joined = draws == null and blocks == 1 and forms.on(.chain) and t.tp.active() and fast.small.chains(g, &chain);
+    const fused = draws != null and t.tp.active() and draws.?.canFuse(g, logits);
+    const short = (draws == null or fused) and blocks == 1 and forms.on(.chain) and t.tp.active() and fast.small.chains(g, &chain);
+    const joined = draws == null and short;
     if (blocks == 1) forms.count.drafts += @intCast(each);
     if (joined) forms.count.chained += @intCast(each);
     for (ids, odds, 0..) |*id, *o, i| {
@@ -381,10 +383,25 @@ fn pick(d: *const Drafter, t: *const Target, g: *Graph, h: A, first: A, blocks: 
         }
         const row = try slot(g, from_row, k);
         const scale = try g.astype(try g.sliceAxis(c.scale, 0, k, k + 1), dtype(h));
-        const low = try correction(c, t, g, row, scale, before);
+        const low = if (short) try fast.small.chainLow(g, &chain, before, k) else try correction(c, t, g, row, scale, before);
         const says = try g.sigmoid(try g.astype(try g.add(try slot(g, sure, k), try g.matmul(low, d.sure[1])), .float32));
+        const more = try c.out.times(g, low);
+        if (fused) {
+            const x = draws.?;
+            // Only the preceding token differs. The first projection feeds
+            // both choices. Later equal histories share the score in Metal.
+            const extra = if (i == 0) more else try c.out.times(g, if (short)
+                try fast.small.chainLow(g, &chain, x.previous, k)
+            else
+                try correction(c, t, g, row, scale, x.previous));
+            const picked = try x.fusedPick(g, t.tp, logits, more, extra, before, says);
+            before = picked.ids;
+            id.* = try g.reshape(before, &.{ users, 1 });
+            o.* = picked.sure;
+            continue;
+        }
         const base = try slot(g, logits, k);
-        const greedy = try g.add(base, try c.out.times(g, low));
+        const greedy = try g.add(base, more);
         if (draws) |x| {
             // The first correction is common. Later corrections use the preceding draw.
             const scores = if (i == 0) greedy else try g.add(base, try c.out.times(g, try correction(c, t, g, row, scale, x.previous)));

@@ -25,6 +25,8 @@ pub const Form = enum(u4) {
     start = 11,
     /// The next round's drafts go to the GPU behind the trunk's picks, before the host reads those (`gap.zig`).
     behind = 12,
+    /// Small batches of sampled drafts. Bit 13 is the drawn-round protocol.
+    draw_fused = 14,
 
     pub fn variable(f: Form) [:0]const u8 {
         return switch (f) {
@@ -37,6 +39,7 @@ pub const Form = enum(u4) {
             .again => "HY41TP_ROWS_TWICE",
             .start => "HY41TP_ROUND_START",
             .behind => "HY41TP_DRAFT_BEHIND",
+            .draw_fused => "HY41TP_DRAW_FUSED",
         };
     }
 };
@@ -45,15 +48,15 @@ pub const Mask = u16;
 
 pub fn mask(comptime forms: []const Form) Mask {
     comptime var out: Mask = 0;
-    inline for (forms) |f| out |= 1 << @intFromEnum(f);
+    inline for (forms) |f| out |= 1 << @backingInt(f);
     return out;
 }
 
 /// `HY41TP_DRAWN`: drafts of requests with a temperature are drawn. Not in `every`: it changes who settles a round, no pass.
 pub const drawn: Mask = 1 << 13;
 pub const every: Mask = mask(std.enums.values(Form));
-/// Those that change a number's last places. The others keep every word.
-pub const rounding: Mask = mask(&.{ .many, .near });
+/// Forms that can change rounding, including the draw's reduction tree.
+pub const rounding: Mask = mask(&.{ .many, .near, .draw_fused });
 
 var active: Mask = every;
 var agreed = false;
@@ -63,7 +66,7 @@ pub fn draws() bool {
 }
 
 pub fn on(f: Form) bool {
-    return active >> @intFromEnum(f) & 1 != 0;
+    return active >> @backingInt(f) & 1 != 0;
 }
 
 /// For tests: these alone. The next load sets them anew.
@@ -81,7 +84,7 @@ fn parse(text: ?[]const u8) bool {
 pub fn wanted() Mask {
     var out: Mask = 0;
     for (std.enums.values(Form)) |f| {
-        if (parse(if (std.c.getenv(f.variable())) |v| std.mem.span(v) else null)) out |= @as(Mask, 1) << @intFromEnum(f);
+        if (parse(if (std.c.getenv(f.variable())) |v| std.mem.span(v) else null)) out |= @as(Mask, 1) << @backingInt(f);
     }
     if (parse(if (std.c.getenv("HY41TP_DRAWN")) |v| std.mem.span(v) else null)) out |= drawn;
     return out;
@@ -102,7 +105,7 @@ pub fn own() Mask {
 /// It goes on with what the other ranks have on too.
 pub fn agree(others: Mask) void {
     for (std.enums.values(Form)) |f| {
-        if (on(f) and others >> @intFromEnum(f) & 1 == 0) kit.log.warn("hy41_tp: {s} switches it off on the other Mac, so on both\n", .{f.variable()});
+        if (on(f) and others >> @backingInt(f) & 1 == 0) kit.log.warn("hy41_tp: {s} switches it off on the other Mac, so on both\n", .{f.variable()});
     }
     if (active & drawn != 0 and others & drawn == 0) kit.log.warn("hy41_tp: HY41TP_DRAWN switches it off on the other Mac, so on both\n", .{});
     active &= others;
@@ -141,6 +144,9 @@ pub const Count = struct {
     /// Drafts of blocks alone, and those picked by `chain`.
     drafts: u64 = 0,
     chained: u64 = 0,
+    /// Fused proposal depths and settlement calls.
+    draw_picks: u64 = 0,
+    draw_checks: u64 = 0,
 
     pub fn since(n: Count, was: Count) Count {
         var out: Count = undefined;
@@ -192,6 +198,13 @@ test "hy41_tp forms: each has a variable of its own and is on unless that is set
 
 test "hy41_tp forms: two ranks run what both have on" {
     defer set(every);
+    set(every);
+    agree(every & ~mask(&.{.draw_fused}));
+    try std.testing.expect(!on(.draw_fused));
+    set(every & ~mask(&.{.draw_fused}));
+    agree(every);
+    try std.testing.expect(!on(.draw_fused));
+    set(every);
     agree(every & ~mask(&.{.start}));
     try std.testing.expect(!on(.start) and on(.behind));
     set(every & ~mask(&.{.behind}));

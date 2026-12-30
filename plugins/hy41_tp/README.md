@@ -194,6 +194,8 @@ builds with a switch for each part, not in this version. µs a round or step sav
 - **A request with a temperature** takes one user's plain steps with one wait too, and the next step's first layers behind it (`HY41TP_SAMPLED=0`). Such a step
   took 8.61 ms, worked out from whole replies of a trial build. The replies for a seed stay the same.
 
+On Metal, one to four requests drawing drafts use a shorter chain of kernels by default. The count excludes copies, idle requests and greedy requests. The greedy chain still sets the widths. The draw and the check share the same proposal weights. A different summation order can change the words for a seed. Set `HY41TP_DRAW_FUSED=0` on either rank to keep the previous drawn chain on both. Both ranks also use that chain if the load probe fails or the head or block size differs. The measurements above predate this change.
+
 Which requests take what by default:
 
 | | 1 user, greedy | 1 user, temperature | 2 to 4 users | 8 and more |

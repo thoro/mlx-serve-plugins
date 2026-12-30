@@ -65,6 +65,7 @@ pub const Model = struct {
     split: kit.host.BufferSplit = .{},
     /// Whether the ranks know each other's `forms`.
     asked: bool = false,
+    draw_ready: bool = false,
 
     /// Has Metal compile the kernels that one row's step launches with its lengths as constants: here, and in no reply. Where it cannot, such steps keep
     /// the launches that more rows take.
@@ -257,6 +258,16 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
     if (!start.hooked and m.rounds != null) kit.log.warn("[hy41_tp] built for a server without plain_rounds: no plain step begins early, whatever server loads it\n", .{});
     if (start.hooked and m.rounds != null) if (start.note(start.read())) |x| kit.log.warn("[hy41_tp] {s}\n", .{x});
     m.makeTexts();
+    if (m.base.tp.active() and forms.on(.draw_fused) and forms.own() & forms.drawn != 0) {
+        if (m.rounds) |*x| {
+            var g = m.weights.scope();
+            defer g.deinit();
+            m.draw_ready = @import("src/drawn.zig").warm(&g, kit.mlx_ops.shape(x.t.head.w)[0], x.d.facts.block) catch |err| no: {
+                kit.log.warn("hy41_tp: fused draw unavailable ({t}), using the MLX graph\n", .{err});
+                break :no false;
+            };
+        }
+    }
     if (m.base.tp.active()) {
         kit.log.info("hy41_tp: one row's launches that ring and wait for the link themselves: {s}\n", .{if (waits.counts() != null) "on" else "off, this server's MLX has none"});
     }
@@ -273,7 +284,9 @@ fn agree(m: *Model) !void {
     if (!m.base.tp.active()) return;
     var g: kit.mlx_ops.Graph = .init(gpa, m.base.s);
     defer g.deinit();
-    const all = try weights.exchanged(&g, m.base.tp, try g.fromSlice(i32, &.{forms.own()}, &.{1}));
+    var local = forms.own();
+    if (!m.draw_ready) local &= ~forms.mask(&.{.draw_fused});
+    const all = try weights.exchanged(&g, m.base.tp, try g.fromSlice(i32, &.{local}, &.{1}));
     try kit.mlx_ops.eval(all);
     var common = forms.every | forms.drawn;
     for ((mlx.mlx_array_data_int32(all) orelse return error.NoData)[0..mlx.mlx_array_size(all)]) |w| common &= @intCast(w);

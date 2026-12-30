@@ -4,6 +4,8 @@
 const std = @import("std");
 const kit = @import("mlx_serve");
 const weights = @import("weights.zig");
+const forms = @import("forms.zig");
+const fast = @import("fast/draw.zig");
 const abi = kit.abi.plugin;
 const mlx = kit.mlx;
 const ops = kit.mlx_ops;
@@ -43,6 +45,53 @@ fn coin(seed: u64, at: u64, k: usize, purpose: Purpose) f32 {
 }
 
 const depth_limit = 7;
+const half_vocab = 60416;
+/// Tune against paired timings of the whole chain. Count the requests
+/// actually drawing drafts, excluding copies, idle and greedy lanes.
+pub const max_fused_draws = 4;
+
+/// Compile and exercise both packets at load, without calling the link.
+/// A blocked maximum leaves just the last word. A disjoint target forces
+/// its replacement by word zero. Both simulated halves have weight 1/2.
+pub fn warm(g: *Graph, cols: c_int, block: u32) !bool {
+    if (!mlx.streamIsGpu(g.s) or cols != half_vocab or block != depth_limit + 1) return false;
+    const logits = try g.a.alloc(f32, half_vocab);
+    defer g.a.free(logits);
+    @memset(logits, -8);
+    logits[1] = 1;
+    logits[half_vocab - 1] = 0;
+    const blocked = try g.a.alloc(bool, half_vocab);
+    defer g.a.free(blocked);
+    @memset(blocked, false);
+    blocked[1] = true;
+    const base = try g.fromSlice(f32, logits, &.{ 1, 1, half_vocab });
+    const stops = try g.fromSlice(bool, blocked, &.{ 1, half_vocab });
+    const extra = try g.zeros(&.{ 1, half_vocab }, .bfloat16);
+    const id = try g.fromSlice(i32, &.{0}, &.{1});
+    const temp = try g.fromSlice(f32, &.{1}, &.{ 1, 1 });
+    const coins = try g.zeros(&.{ 1, 2 * depth_limit }, .float32);
+    const own = try fast.propose(g, base, extra, extra, id, id, temp, stops, temp, coins, 0, 0);
+    const pick = try fast.join(g, try g.concat(&.{ own.packet, own.packet }, 0), own, temp, coins);
+    @memset(logits, 0);
+    logits[0] = 0.5;
+    const target = try g.fromSlice(f32, logits, &.{ 1, half_vocab });
+    const params = try g.fromSlice(f32, &.{ 1, 0.5, 0.5, 0.5 }, &.{ 1, 4 });
+    const rest = try fast.check(g, 0, target, &.{pick.q}, id, pick.words, params);
+    const result = try fast.settle(g, try g.concat(&.{ rest.packet, rest.packet }, 0), pick.words, params, rest.cfg);
+    try ops.evalMany(&.{ pick.ids, pick.words, pick.q, result });
+    return (mlx.mlx_array_data_int32(pick.ids) orelse return error.NoData)[0] == 1 and
+        (mlx.mlx_array_data_int32(pick.words) orelse return error.NoData)[0] == half_vocab - 1 and
+        (mlx.mlx_array_data_float32(pick.q) orelse return error.NoData)[half_vocab - 1] == 0.5 and
+        (mlx.mlx_array_data_float32(result) orelse return error.NoData)[0] == 0;
+}
+
+fn fits(fs: []const *const abi.Forward, cols: c_int, depth: c_int) bool {
+    if (cols != half_vocab or depth != depth_limit) return false;
+    var drawing: usize = 0;
+    for (fs) |f| drawing += @intFromBool(f.draft_temperature > 0);
+    return drawing > 0 and drawing <= max_fused_draws;
+}
+
 const Coins = [2 * depth_limit]f32;
 
 /// The first proposal follows the committed token at 'at'. Even when this
@@ -61,6 +110,7 @@ pub const Saved = struct {
     words: A,
     q: [depth_limit]A = undefined,
     depth: usize,
+    fused: bool,
 
     pub fn deinit(s: *const Saved) void {
         _ = mlx.mlx_array_free(s.words);
@@ -69,7 +119,7 @@ pub const Saved = struct {
 
     /// The forward releases its trails before verify reads q.
     pub fn restore(s: *const Saved, g: *Graph, fs: []const *const abi.Forward) !Chain {
-        var c: Chain = .{ .fs = fs, .depth = s.depth, .words = try g.keep(s.words) };
+        var c: Chain = .{ .fs = fs, .depth = s.depth, .fused = s.fused, .words = try g.keep(s.words) };
         for (s.q[0..s.depth], 0..) |x, i| c.q[i] = try g.keep(x);
         return c;
     }
@@ -152,13 +202,14 @@ pub const Chain = struct {
     previous: A = .{},
     packet: A = .{},
     depth: usize = 0,
+    fused: bool = false,
     ids: [depth_limit]A = undefined,
     q: [depth_limit]A = undefined,
     words: A = .{},
     reserved: ?A = null,
 
     pub fn save(c: *const Chain, g: *Graph) Saved {
-        var s: Saved = .{ .words = g.escape(c.words), .depth = c.depth };
+        var s: Saved = .{ .words = g.escape(c.words), .depth = c.depth, .fused = c.fused };
         for (c.q[0..c.depth], 0..) |x, i| s.q[i] = g.escape(x);
         return s;
     }
@@ -217,6 +268,36 @@ pub const Chain = struct {
         defer g.a.free(values);
         for (c.fs, values) |f, *v| v.* = unit(f, c.depth, purpose);
         return g.fromSlice(f32, values, &.{ ci(values.len), 1 });
+    }
+
+    pub fn canFuse(c: *const Chain, g: *const Graph, logits: A) bool {
+        const sh = shape(logits);
+        return forms.on(.draw_fused) and mlx.streamIsGpu(g.s) and
+            sh.len == 3 and sh[0] == c.fs.len and ops.dtype(logits) == .float32 and fits(c.fs, sh[2], sh[1]);
+    }
+
+    /// Keep a single contiguous coin table, just as ahead and delayed do.
+    /// Taking a column per launch would copy a strided view for each kernel.
+    pub fn fusedPick(c: *Chain, g: *Graph, tp: weights.Tp, logits: A, greedy: A, drawn: A, before: A, says: A) !fast.Pick {
+        if (c.reserved == null) {
+            const rows = try g.a.alloc(Coins, c.fs.len);
+            defer g.a.free(rows);
+            for (rows, c.fs) |*row, f| for (0..depth_limit) |k| {
+                row[2 * k] = unit(f, k, .proposal);
+                row[2 * k + 1] = unit(f, k, .half);
+            };
+            c.reserved = try g.fromSlice(f32, @ptrCast(rows), &.{ ci(rows.len), 2 * depth_limit });
+        }
+        const k = c.depth;
+        const own = try fast.propose(g, logits, greedy, drawn, before, if (k == 0) before else c.previous, says, c.stops, c.temp, c.reserved.?, ci(k), tp.rank);
+        const picked = try fast.join(g, try weights.exchanged(g, tp, own.packet), own, c.temp, c.reserved.?);
+        c.ids[k] = picked.words;
+        c.previous = picked.previous;
+        c.q[k] = picked.q;
+        c.depth += 1;
+        c.fused = true;
+        forms.count.draw_picks += 1;
+        return picked;
     }
 
     pub fn propose(c: *Chain, g: *Graph, tp: weights.Tp, scores: A) !void {
@@ -337,10 +418,18 @@ pub fn verify(g: *Graph, tp: weights.Tp, c: *const Chain, fs: []const abi.Forwar
     const summary = if (!mixed) peak else try g.concat(&.{ peak, try g.addScalar(try g.astype(try g.argmax(own.scores, 1, true), .float32), @floatFromInt(lo)) }, 1);
     const both = try weights.gathered(g, tp, summary, 1);
     const p = try whole(g, both, own.mass, safe, tp.rank);
-    const q = if (c.depth == 0) null else try g.take(try g.padAxis(try g.concat(c.q[0..c.depth], 0), 0, 0, 1), try g.fromSlice(i32, map, &.{rows}), 0);
     const draft = try g.fromSlice(i32, ids, &.{ rows, 1 });
-    const packet = try check(g, tp.rank, p.mass, q, draft, try col(g, args, 1), try col(g, args, 2));
-    var picks = try settle(g, try weights.gathered(g, tp, packet, 1), draft, try col(g, args, 3));
+    const mapping = try g.fromSlice(i32, map, &.{rows});
+    var picks = if (c.fused and forms.on(.draw_fused) and cols == shape(c.q[0])[1]) blk: {
+        const own_check = try fast.check(g, tp.rank, p.mass, c.q[0..c.depth], mapping, draft, args);
+        const all = try weights.exchanged(g, tp, own_check.packet);
+        forms.count.draw_checks += 1;
+        break :blk try fast.settle(g, all, draft, args, own_check.cfg);
+    } else blk: {
+        const q = if (c.depth == 0) null else try g.take(try g.padAxis(try g.concat(c.q[0..c.depth], 0), 0, 0, 1), mapping, 0);
+        const packet = try check(g, tp.rank, p.mass, q, draft, try col(g, args, 1), try col(g, args, 2));
+        break :blk try settle(g, try weights.gathered(g, tp, packet, 1), draft, try col(g, args, 3));
+    };
     if (mixed) {
         const right = try g.less(try col(g, both, 0), try col(g, both, 3));
         const best = try g.where(right, try col(g, both, 5), try col(g, both, 2));
@@ -443,4 +532,27 @@ test "hy41_tp drawn: GPU prefix selects the exact delayed coins, distinct also o
             for ([_]Purpose{ .keep, .residual, .side }) |p| try record(&seen, unit(f, k, p));
         };
     }
+}
+
+test "hy41_tp drawn: fused threshold counts drawing requests and checks the head and block" {
+    const f: abi.Forward = .{ .mode = .verify, .tokens = .{}, .rows = 1, .draft_temperature = 1 };
+    var zero = f;
+    zero.draft_temperature = 0;
+    var fs: [max_fused_draws + 2]*const abi.Forward = @splat(&f);
+    fs[0] = &zero;
+    try std.testing.expect(!fits(fs[0..1], half_vocab, depth_limit));
+    for (1..max_fused_draws + 1) |n| try std.testing.expect(fits(fs[0 .. n + 1], half_vocab, depth_limit));
+    try std.testing.expect(!fits(&fs, half_vocab, depth_limit));
+    try std.testing.expect(!fits(fs[0..2], 128, depth_limit));
+    try std.testing.expect(!fits(fs[0..2], half_vocab, 6));
+}
+
+test "hy41_tp drawn: fused load probe exercises the full half or declines without Metal" {
+    const s = @import("fast/testkit.zig").stream();
+    defer _ = mlx.mlx_stream_free(s);
+    var g: Graph = .init(std.testing.allocator, s);
+    defer g.deinit();
+    try std.testing.expect(!try warm(&g, 128, 8));
+    try std.testing.expect(!try warm(&g, half_vocab, 7));
+    try std.testing.expectEqual(mlx.streamIsGpu(s), try warm(&g, half_vocab, 8));
 }

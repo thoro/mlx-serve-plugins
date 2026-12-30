@@ -2026,6 +2026,7 @@ const Stacked = struct {
             .inside => if (gpu) by.waited > 0 else b.left > a.left,
             .again => if (gpu) by.twice > 0 else null,
             .start => b.gap.taken == a.gap.taken + 1,
+            .draw_fused => null, // This stack leaves all sampling to the host.
             // The host draws the tokens of a sampled round, so nothing can stand behind them.
             .behind => if (x.drawn) null else b.gap.drafted == a.gap.drafted + x.users,
         };
@@ -2349,7 +2350,11 @@ const Law = struct {
     // Batch independent rounds through the real proposal and target exchanges.
     // The second row is reached only if the first word was kept. Half the
     // blocks stop there with a bonus, the others offer a conditional draft.
-    fn law(b: *Bench, masked: bool, comptime solo: bool) !void {
+    fn law(b: *Bench, masked: bool, comptime solo: bool, comptime fused: bool) !void {
+        const stream = if (fused) mlx.gpuStream() else b.g.s;
+        defer if (fused) {
+            _ = mlx.mlx_stream_free(stream);
+        };
         const n = if (solo) 1 else 1024;
         const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
         const tp = m.base.tp;
@@ -2363,7 +2368,7 @@ const Law = struct {
         var second: [vocab]Row = @splat(@splat(0));
         var bonus: [vocab]Row = @splat(@splat(0));
         for (0..200704 / n) |batch| {
-            var g = b.g.scope();
+            var g = ops.Graph.init(b.g.a, stream);
             defer g.deinit();
             const kept: u32 = @intCast(batch % 8);
             const base: u32 = @intCast(31 + batch * 9);
@@ -2408,8 +2413,18 @@ const Law = struct {
                 for (0..n) |i| for (0..cols) |j| {
                     scores[i * cols + j] = proposal(lo + j, if (prev) |x| @intCast(x[i]) else (batch * n + i) % 2);
                 };
-                try chain.propose(&g, tp, try g.fromSlice(f32, &scores, &.{ n, cols }));
-                _ = try chain.exchange(&g, tp, greedy);
+                const local = try g.fromSlice(f32, &scores, &.{ n, cols });
+                if (fused) {
+                    // Batch independent experiments and use a small vocabulary
+                    // to cover 200k rounds. Bypass only the production size gate.
+                    const logits = try g.reshape(try g.concat(&.{ local, local }, 1), &.{ n, 2, cols });
+                    const zero = try g.zeros(&.{ n, cols }, .bfloat16);
+                    const before = try g.zeros(&.{n}, .int32);
+                    _ = try chain.fusedPick(&g, tp, logits, zero, zero, before, try g.zeros(&.{ n, 1 }, .float32));
+                } else {
+                    try chain.propose(&g, tp, local);
+                    _ = try chain.exchange(&g, tp, greedy);
+                }
             }
             try chain.submit(&g);
             try chain.replace(&asked);
@@ -2460,12 +2475,16 @@ const Law = struct {
     }
 
     fn run(b: *Bench) !void {
-        try law(b, false, false);
-        try law(b, true, false);
+        try law(b, false, false, false);
+        try law(b, true, false, false);
+    }
+
+    fn metal(b: *Bench) !void {
+        try law(b, true, false, true);
     }
 
     fn one(b: *Bench) !void {
-        try law(b, true, true);
+        try law(b, true, true, false);
     }
 };
 
@@ -2482,6 +2501,21 @@ test "hy41_tp drawn: solo law over 200704 rounds on two ranks" {
     try pair.open(.{}, null);
     defer pair.close();
     try pair.both();
+    try testing.expectEqual(pair.ranks[0].seen.final(), pair.ranks[1].seen.final());
+}
+
+test "hy41_tp drawn: fused Metal law over 200704 rounds on two ranks" {
+    if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
+    defer forms.set(forms.every);
+    var pair: Pair = .{ .job = &Law.metal };
+    try pair.open(.{}, null);
+    defer pair.close();
+    forms.set(forms.every | forms.drawn);
+    const was = forms.count;
+    try pair.both();
+    const ran = forms.count.since(was);
+    try testing.expectEqual(2 * 196 * 2, ran.draw_picks);
+    try testing.expectEqual(2 * 196, ran.draw_checks);
     try testing.expectEqual(pair.ranks[0].seen.final(), pair.ranks[1].seen.final());
 }
 
