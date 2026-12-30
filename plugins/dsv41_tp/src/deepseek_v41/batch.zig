@@ -671,8 +671,8 @@ fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u
     sp.late = late;
     var b: Step = .{ .slots = slots, .states = states, .at = at[0..N], .sp = &sp, .targets = targets };
     defer b.deinit();
-    // A round inside a prompt's chunk hands its layers over in two parts, each with its own launches.
-    b.mix_wait = useMixWait(&m.batch, slots, N, chunk != null);
+    // A round inside a prompt's chunk hands its layers over in two parts, each with its own launches: the mix beside the sum only where asked.
+    b.mix_wait = useMixWait(&m.batch, slots, N, chunk != null and !ride_rounds.mixes());
     if (begun) |g| {
         dsv41.hold(&sp.xs[0], g.x);
         dsv41.hold(&sp.pres[0], g.pre);
@@ -766,6 +766,11 @@ fn useMixWait(k: *const Kernels, slots: usize, n: usize, riding: bool) bool {
     return !riding and slots > 1 and k.pair_mix and useWideHc(k, n) and round_forms.on(.mix_wait);
 }
 
+/// Whether a round of `slots` requests and `n` rows on its own has the mix beside the sum: what `ride_rounds.mixes` can give a riding one.
+pub fn mixServes(m: *const Model, slots: usize, n: usize) bool {
+    return useMixWait(&m.batch, slots, n, false);
+}
+
 fn canPrepare(m: *const Model, next: usize) bool {
     if (next >= m.n_layers) return false;
     // Engram changes the stream before its norm.
@@ -806,6 +811,8 @@ const Ride = struct {
     /// The layer between its two parts.
     sc: ?Scope = null,
     ffn: [7]A = undefined,
+    /// Both parts of a layer take the same form: `layer`'s `prepare`.
+    prepare: bool = false,
 
     fn close(r: *Ride) void {
         if (r.sc) |*sc| sc.deinit();
@@ -818,14 +825,16 @@ const Ride = struct {
         if (r.behind.* < li and !r.few) try handOver(r.gpa, r.b, r.ev, r.behind, li);
         try r.b.sp.sendEngram(li);
         r.sc = Scope.init(r.gpa, r.m.s);
-        r.ffn = try toExperts(&r.sc.?, r.m, r.b, li, false);
+        r.prepare = r.b.mix_wait and canPrepare(r.m, li + 1);
+        if (r.prepare) ride_rounds.noteMix();
+        r.ffn = try toExperts(&r.sc.?, r.m, r.b, li, r.prepare);
         return r.ffn[4..7].*;
     }
 
     fn back(ctx: *anyopaque, li: usize, part: A, now: bool) anyerror!void {
         const r: *Ride = @ptrCast(@alignCast(ctx));
         defer r.close();
-        try behindExperts(&r.sc.?, r.m, r.b, li, r.ffn[0..4], part, false);
+        try behindExperts(&r.sc.?, r.m, r.b, li, r.ffn[0..4], part, r.prepare);
         if (now and dsv41.handsOver(r.m, r.few, li)) try handOver(r.gpa, r.b, r.ev, r.behind, li + 1);
     }
 };
