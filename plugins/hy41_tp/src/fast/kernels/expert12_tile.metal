@@ -4,8 +4,9 @@
 // exponent less BASE), a row of a block of 32 rows by 64 inputs. A code 15 marks an outlier: the row's list holds its column and its
 // number, and a cursor a row writes them over the tile, so a row without outliers compares two registers a step. The unit then multiplies
 // the pack's very numbers: its words are those of the same launch over plain BF16 rows.
-// A threadgroup is SGS SIMD groups that share the tile: each unpacks a part of every row and multiplies 16 rows of the pass. A round's
-// plan has passes of 8 slots and SGS 1; a prompt's sorted tiles have up to 16 SGS slots (expert12.zig swaps the two marked places).
+// A threadgroup is SGS SIMD groups that share the tile: each unpacks a part of every row and multiplies 16 rows of the pass. A pass has up
+// to 16 SGS slots: a round's plan with SGS 1 (its gate and up run in expert12_split.metal), a prompt's sorted tiles with SGS 4
+// (expert12.zig swaps the two marked places).
 constexpr int GS = 64, KG = K / GS, BLOCKS = N / 32, TILES = GATED ? 2 : 1, PART = GS / 4 / SGS;
 const ushort lane = thread_index_in_simdgroup, sg = simdgroup_index_in_threadgroup;
 const short qid = lane >> 2;

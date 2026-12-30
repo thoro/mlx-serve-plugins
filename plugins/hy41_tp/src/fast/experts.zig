@@ -282,8 +282,13 @@ var plan_kernel: l.Kernel = .{
 };
 
 pub fn plan(g: *Graph, ids: Array, rows: c_int, experts: c_int) !Array {
+    return planOf(g, ids, rows, experts, span);
+}
+
+/// `plan` with passes of up to `slots` slots of an expert, for a kernel that reads `plan` as its text names the passes.
+pub fn planOf(g: *Graph, ids: Array, rows: c_int, experts: c_int, slots: c_int) !Array {
     const out = try l.launch(g, &plan_kernel, &.{ids}, .{ .grid = .{ plan_threads, 1, 1 }, .group = plan_threads }, &.{
-        .{ "E", experts }, .{ "TOPK", topk }, .{ "SPAN", span }, .{ "TPG", plan_threads }, .{ "ROWS", planRows(rows) },
+        .{ "E", experts }, .{ "TOPK", topk }, .{ "SPAN", slots }, .{ "TPG", plan_threads }, .{ "ROWS", planRows(rows) },
     }, 1, .{.{ &.{2 + 2 * rows * topk}, .uint32 }});
     return out[0];
 }
