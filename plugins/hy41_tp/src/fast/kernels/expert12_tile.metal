@@ -60,9 +60,10 @@ for (uint item = threadgroup_position_in_grid.x; item < passes * BLOCKS; item +=
       for (int c = int(sg) * PART; c < (int(sg) + 1) * PART; ++c) {
         const uint s = *(const device uint*)(sign_mant + brow * 64 + 4 * c);
         const uint cd = uint(*(const device ushort*)(exps + brow * 32 + 2 * c));
-        const uint4 sb = uint4(as_type<uchar4>(s));
-        const uint4 ex = uint4(cd, cd >> 4, cd >> 8, cd >> 12) & 15u;
-        *(threadgroup vec<bfloat, 4>*)(to + 4 * c) = vec<bfloat, 4>(as_type<float4>((sb & 0x80u) << 24 | ((ex << 23) + (uint(BASE) << 23)) | (sb & 0x7fu) << 16));
+        // The patterns in 16 bits: through F32 patterns the same tile took 8 to 14 % longer for gate and up (M5 Ultra, 30 Dec).
+        const ushort4 sb = ushort4(as_type<uchar4>(s));
+        const ushort4 ex = ushort4(ushort(cd & 15u), ushort((cd >> 4) & 15u), ushort((cd >> 8) & 15u), ushort((cd >> 12) & 15u));
+        *(threadgroup vec<bfloat, 4>*)(to + 4 * c) = as_type<vec<bfloat, 4>>(ushort4((sb & ushort(0x80)) << ushort(8) | (ex + ushort(BASE)) << ushort(7) | (sb & ushort(0x7f))));
       }
       // Every SIMD group walks the row's list; the one that unpacked the column writes.
       while (at[t] < end[t] && cols[at[t]] < uint(k + 1) * GS) {
