@@ -162,7 +162,7 @@ pub fn append(cfg: *const Config, m: *const Attention, c: *const Ctx, rows: *con
 fn query(cfg: *const Config, m: *const Attention, g: *Graph, rows: *const facts.Rows, x: A) !?A {
     if (m.index != null and (rows.tokens.len != 1 or indexer.picking(cfg, rows))) return null;
     const low = try m.q_a.times(g, x);
-    if (shape(x)[0] == 1 and m.q_b.bits == 8) if (try fast.attn.normedProduct(g, low, m.q_norm, m.q_b.codes(), cfg.rms_norm_eps)) |q| return q;
+    if (shape(x)[0] == 1 and (m.q_b.bits == 8 or m.q_b.bits == 0)) if (try fast.attn.normedProduct(g, low, m.q_norm, m.q_b.codes(), cfg.rms_norm_eps)) |q| return q;
     return try m.q_b.times(g, try normed(cfg, m, g, low, x));
 }
 
@@ -230,7 +230,7 @@ pub fn attention(cfg: *const Config, m: *const Attention, g: *Graph, rows: *cons
     };
     const values = try g.concat(out, 0);
     // The cached rows are tied before this product: behind it the CPU would read their node and not the kernel's array.
-    if (rows.tokens.len == 1 and m.out.bits == 8) if (try m.out.codes().ringing(g, try facts.after(g, values, beside))) |y| return y;
+    if (rows.tokens.len == 1 and (m.out.bits == 8 or m.out.bits == 0)) if (try m.out.codes().ringing(g, try facts.after(g, values, beside))) |y| return y;
     // A cached row that no layer of this forward reads would wait, with all it is made of, until one does.
     return facts.after(g, try m.out.times(g, values), beside);
 }

@@ -25,7 +25,8 @@ pub const Matrix = struct {
 
     /// `x @ W^T`, for `x` `[rows, in]`.
     pub fn times(m: Matrix, g: *Graph, x: A) !A {
-        return if (m.bits == 0) m.each(g, x) else m.codes().times(g, x, m.bits);
+        if (m.bits == 0 and shape(m.w).len != 2) return m.each(g, x);
+        return m.codes().times(g, x, m.bits);
     }
 
     /// `x @ W^T` in F32, for `x` `[rows, in]`: the head's logits.
@@ -76,7 +77,7 @@ pub const Matrix = struct {
         return out;
     }
 
-    /// As the kernels take it. They decline floats.
+    /// As the kernels take it. BF16 weights have neither scales nor biases.
     pub fn codes(m: Matrix) fast.Packed {
         return .{ .w = m.w, .scales = m.s, .biases = m.b, .wide = m.wide };
     }
