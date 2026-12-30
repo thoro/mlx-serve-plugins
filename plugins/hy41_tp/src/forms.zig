@@ -4,7 +4,7 @@
 const std = @import("std");
 const kit = @import("mlx_serve");
 
-pub const Form = enum(u4) {
+pub const Form = enum(u5) {
     /// Passes of 2 to 8 rows, a draft round of one request or a step of as many: the router, the pick and the weights of all rows in one launch, from
     /// the router's BF16 numbers (`fast.experts.routeRows`).
     route = 2,
@@ -44,7 +44,12 @@ pub const Form = enum(u4) {
     }
 };
 
-pub const Mask = u16;
+pub const Mask = u32;
+
+/// From this bit on: the levers of the team's trial, which a client switches between the rounds (`trial.zig`). The ranks exchange an i32.
+pub const first_lever = 15;
+/// Both ranks listen to such a client.
+pub const listens: Mask = 1 << 30;
 
 pub fn mask(comptime forms: []const Form) Mask {
     comptime var out: Mask = 0;
@@ -87,6 +92,9 @@ pub fn wanted() Mask {
         if (parse(if (std.c.getenv(f.variable())) |v| std.mem.span(v) else null)) out |= @as(Mask, 1) << @backingInt(f);
     }
     if (parse(if (std.c.getenv("HY41TP_DRAWN")) |v| std.mem.span(v) else null)) out |= drawn;
+    if (std.c.getenv("MLXTP_TRIAL")) |v| if (std.mem.eql(u8, std.mem.span(v), "1")) {
+        out |= listens;
+    };
     return out;
 }
 

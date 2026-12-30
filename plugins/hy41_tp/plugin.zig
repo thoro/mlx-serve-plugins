@@ -13,6 +13,7 @@ const weights = @import("src/weights.zig");
 const launch = @import("src/fast/launch.zig");
 const start = @import("src/start.zig");
 const forms = @import("src/forms.zig");
+const trial = @import("src/trial.zig");
 const waits = @import("src/fast/waits.zig");
 const fast = @import("src/fast/fast.zig");
 const decode_rows = fast.experts.decode_rows;
@@ -290,9 +291,10 @@ fn agree(m: *Model) !void {
     if (!m.draw_ready) local &= ~forms.mask(&.{.draw_fused});
     const all = try weights.exchanged(&g, m.base.tp, try g.fromSlice(i32, &.{local}, &.{1}));
     try kit.mlx_ops.eval(all);
-    var common = forms.every | forms.drawn;
+    var common = forms.every | forms.drawn | forms.listens;
     for ((mlx.mlx_array_data_int32(all) orelse return error.NoData)[0..mlx.mlx_array_size(all)]) |w| common &= @intCast(w);
     forms.agree(common);
+    trial.load();
 }
 
 fn unload(mp: *anyopaque) callconv(.c) void {
@@ -311,6 +313,7 @@ fn unload(mp: *anyopaque) callconv(.c) void {
 fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
     const m: *Model = @ptrCast(@alignCast(mp));
     if (!m.asked) agree(m) catch |e| return .named(.failed, @errorName(e));
+    if (f.mode != .batched_rows and f.positions.len > 0 and f.positions.slice()[0] == 0) _ = trial.prompt(f.tokens.slice());
     // Whatever comes in place of the step that was begun needs its caches at rest.
     if (m.rounds) |*r| if (r.side.make == null and r.side.take == null) r.let(f.slots.slice());
     // A round's call has room for its longest block in each request.
@@ -351,6 +354,7 @@ test {
     _ = trunk;
     _ = bill;
     _ = rounds;
+    _ = trial;
     _ = @import("src/budget.zig");
     _ = @import("src/engram.zig");
     _ = @import("src/start.zig");
