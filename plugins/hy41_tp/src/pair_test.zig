@@ -372,6 +372,67 @@ test "hy41_tp read once: both halves reach the experts together and keep the pro
     try testing.expectEqualSlices(c_int, &.{ 1, 1 }, p.widths[p.sums - 2 .. p.sums]);
 }
 
+/// What a pass of 66 rows behind 23 kept ones and the six steps behind it say on each rank: kept with the tables' rows in their old place,
+/// held to with the rows sent off first.
+const Led = struct {
+    var kept: [2][7][]f32 = undefined;
+
+    fn job(b: *Bench) !void {
+        const rank = @intFromBool(b == &Pair.current.ranks[1]);
+        var g = b.g.scope();
+        defer g.deinit();
+        var cache = try reference.newCache();
+        defer cache.deinit();
+        // The driver's forward tells the host's cache calls.
+        _ = try b.numbers();
+        _ = try readPart(b, &g, &cache, 0, 23);
+        for (&kept[rank], 0..) |*to, k| {
+            const x = try readPart(b, &g, &cache, if (k == 0) 23 else 88 + @as(c_int, @intCast(k)), if (k == 0) 66 else 1);
+            const said = mlx.mlx_array_data_float32(x).?[0..mlx.mlx_array_size(x)];
+            if (trunk.rows_first) try testing.expectEqualSlices(f32, to.*, said) else to.* = try reference.gpa.dupe(f32, said);
+        }
+    }
+
+    fn forget() void {
+        for (kept) |rank| for (rank) |x| reference.gpa.free(x);
+    }
+};
+
+test "hy41_tp rows first: a prompt whose table rows leave before its first layer is built says the same to the last bit, whole and in halves" {
+    var p: Pair = .{};
+    try p.open(.{ .bits = 4, .drafts = true }, null);
+    defer p.close();
+    const own = trunk.halves;
+    defer trunk.halves = own;
+    defer trunk.rows_first = false;
+    p.job = &Led.job;
+    // The first forward alone asks for the other rank's forms, one gather more.
+    trunk.rows_first = false;
+    try p.both();
+    Led.forget();
+    for ([_]c_int{ 1536, 64 }) |from| for ([_]bool{ false, true }) |once| {
+        trunk.halves = .{ .from = from, .once_from = from, .tile = 4 };
+        for (&p.ranks) |*b| {
+            const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
+            m.base.weights.read_once = once;
+        }
+        trunk.rows_first = false;
+        const led = trunk.passes_led;
+        try p.both();
+        defer Led.forget();
+        try testing.expectEqual(led, trunk.passes_led);
+        const sums, const gathers, const widths = .{ p.sums, p.gathers, p.widths };
+        trunk.rows_first = true;
+        try p.both();
+        // The driver's forward, the kept start and the pass, on both ranks, and none of the steps.
+        try testing.expectEqual(led + 2 * 3, trunk.passes_led);
+        try testing.expectEqual(sums, p.sums);
+        try testing.expectEqual(gathers, p.gathers);
+        const seen = @min(sums, widths.len);
+        try testing.expectEqualSlices(c_int, widths[0..seen], p.widths[0..seen]);
+    };
+}
+
 test "hy41_tp: while one half's sum is on the link the GPU has the other half's work, and a narrow pass stays whole" {
     var p: Pair = .{};
     try p.open(.{ .bits = 4 }, null);

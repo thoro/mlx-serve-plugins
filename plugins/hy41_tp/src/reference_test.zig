@@ -34,7 +34,7 @@ const near = 1e-3;
 const ids_len: c_int = 98;
 
 /// Not the testing allocator: it walks the stack at each call, and the stack `pair_test.zig` gives the second rank has no end it can find.
-const gpa = std.heap.c_allocator;
+pub const gpa = std.heap.c_allocator;
 
 /// More than two calls of the kernels that read the caches.
 const users = 38;

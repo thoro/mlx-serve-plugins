@@ -14,7 +14,8 @@ const engram = @import("fast/fast.zig").engram;
 const streams = @import("fast/fast.zig").hc;
 const route_sort = kit.blocks.moe.verify_kernels;
 const attn = @import("fast/attn.zig");
-const halves = &@import("trunk.zig").halves;
+const trunk = @import("trunk.zig");
+const halves = &trunk.halves;
 const drafter = @import("drafter.zig");
 const products = @import("fast/launch.zig");
 const log = kit.log;
@@ -28,10 +29,9 @@ const head = 6;
 pub const most_masks = 512;
 /// `route_scan`: the way to a prompt's experts, the kit's wide scan and the two products of the rows beside the router; and
 /// the stream mix in the text that wide rounds have.
-/// `short_halves`: prompt passes of 896 rows and more run in halves, not only those of 960. Only with `read_once`.
-pub const Lever = enum(u4) { host_places = 0, read_once = 1, prompt_blocks = 2, index_share = 3, short_halves = 4, read_wide = 5, few_rows = 6, route_scan = 7, expert_codes = 8, absorb_four = 9, expert_words = 10, engram_rows = 11, wide_products = 13, draft_halves = 14 };
+/// `rows_first`: a prompt's pass sends the tables' rows and its first launch off before the rest of its first layer is built.
+pub const Lever = enum(u4) { host_places = 0, read_once = 1, prompt_blocks = 2, index_share = 3, rows_first = 4, read_wide = 5, few_rows = 6, route_scan = 7, expert_codes = 8, absorb_four = 9, expert_words = 10, engram_rows = 11, wide_products = 13, draft_halves = 14 };
 const every: u32 = 0b1111111 | 1 << 7 | 1 << 8 | 1 << 9 | 1 << 10 | 1 << 11 | 1 << 13 | 1 << 14 | 1 << 15;
-const halved_from = 896;
 
 const State = struct {
     listens: bool = false,
@@ -67,6 +67,7 @@ fn says() bool {
 
 /// Behind the ranks' first exchange. `once`: the pack's `read_once`, which both ranks must have allowed.
 pub fn load(once: *bool, share: *bool, wide: *bool) void {
+    trunk.rows_first = false;
     attn.absorb_four = false;
     single.few_rows = null;
     single.codes = false;
@@ -89,7 +90,7 @@ pub fn load(once: *bool, share: *bool, wide: *bool) void {
         .read_wide = if (once.* and wide.*) wide else null,
     };
     const no = " (not allowed)";
-    if (both) log.info("[trial] host_places=0 read_once=1{s} prompt_blocks=2 index_share=3{s} short_halves=4 read_wide=5{s} few_rows=6 route_scan=7 expert_codes=8 expert_words=10 engram_rows=11 absorb_four=9 wide_products=13 draft_halves=14 dummy=15\n", .{ if (once.*) "" else no, if (share.*) "" else no, if (st.read_wide != null) "" else no });
+    if (both) log.info("[trial] host_places=0 read_once=1{s} prompt_blocks=2 index_share=3{s} rows_first=4 read_wide=5{s} few_rows=6 route_scan=7 expert_codes=8 expert_words=10 engram_rows=11 absorb_four=9 wide_products=13 draft_halves=14 dummy=15\n", .{ if (once.*) "" else no, if (share.*) "" else no, if (st.read_wide != null) "" else no });
 }
 
 fn apply() void {
@@ -98,7 +99,7 @@ fn apply() void {
     if (st.read_once) |x| x.* = st.now & 2 != 0;
     if (st.index_share) |x| x.* = st.now & 8 != 0;
     if (st.read_wide) |x| x.* = st.now & 32 != 0;
-    halves.once_from = if (st.now & 16 != 0) halved_from else 960;
+    trunk.rows_first = st.now & 16 != 0;
     experts.prompt_blocks = st.now & 4 != 0;
     attn.absorb_four = st.now & (1 << @backingInt(Lever.absorb_four)) != 0;
     single.few_rows = st.now & 64 != 0;
@@ -390,5 +391,30 @@ test "hy41_tp trial: two bits alone set whose products are MLX's from 65 rows on
         for ([_]usize{ 6, 64 }) |rows| try t.expect(lanes(rows));
         for ([_]usize{ 65, 100, 128 }) |rows| try t.expectEqual(mask != 1 << 13, lanes(rows));
         try t.expectEqual(@as(?usize, if (mask == 1 << 14) drafter.many else null), drafter.halves_from);
+    }
+}
+
+test "hy41_tp trial: bit 4 alone sends a prompt's table rows off before its first layer is built" {
+    const t = std.testing;
+    const was = forms.own();
+    const blocks = experts.prompt_blocks;
+    const few = single.few_rows;
+    const words = experts.words.on;
+    const first = trunk.rows_first;
+    defer {
+        experts.prompt_blocks = blocks;
+        single.few_rows = few;
+        experts.words.on = words;
+        st = .{};
+        apply();
+        forms.set(was);
+        trunk.rows_first = first;
+    }
+    const from = halves.once_from;
+    for ([_]u16{ 0, 1 << 4, 47, 47 | 1 << 4, 1 << 15 }) |mask| {
+        st = .{ .now = mask };
+        apply();
+        try t.expectEqual(mask & 1 << 4 != 0, trunk.rows_first);
+        try t.expectEqual(from, halves.once_from);
     }
 }

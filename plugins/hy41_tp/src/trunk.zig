@@ -94,7 +94,9 @@ pub const Trunk = struct {
         row = try g.reshape(row, &.{ n, 1, @intCast(cfg.hidden_size) });
         const open = if (begun) |b| try g.a.dupe(A, b.open) else try indexer.openRows(cfg, &c, &rows);
         defer g.a.free(open);
-        const early = submits and c.tp.active() and w.tables.len > 0 and make != null;
+        const lead = rows_first and submits and c.tp.active() and w.tables.len > 0 and make == null and begun == null and r.slots == 1 and counts.len == 0 and rows.tokens.len > 8;
+        if (lead) passes_led += 1;
+        const early = lead or (submits and c.tp.active() and w.tables.len > 0 and make != null);
         if (submits and !early and begun == null) try facts.handOver(g, open, .{});
         const found: A = if (begun) |b| b.found else if (w.tables.len > 0) try engram.lookup(g, cfg, &c, w.tables, every, taken, if (make) |b| b.past else null, if (early) open else null) else .{};
         // Nothing before the first table reads its vectors, and the ranks must exchange them ahead of the first sum. Handed over, they are ahead.
@@ -121,6 +123,7 @@ pub const Trunk = struct {
             defer a.deinit();
             var b: Flow = try .init(g, w, &r, &ctx_b, rows_b, none, try all.part(g, cut, n), .hops);
             defer b.deinit();
+            if (lead) a.due = .{};
             var sent: Sent = .{};
             const once = read_trial.takes(w.read_once, w.read_wide, n);
             // One half's sum crosses the link while the GPU has a part of the other half's work.
@@ -153,6 +156,7 @@ pub const Trunk = struct {
                 try f.begin(b);
                 return .{};
             }
+            if (lead) f.due = .{};
             const first = if (begun) |b| b.layers else 0;
             if (begun) |b| try f.goOn(b);
             var late = begun;
@@ -231,6 +235,12 @@ test "hy41_tp: one to eight rows hand over their first layer and every fourth be
         }
     }
 }
+
+/// Whether a prompt's pass sends the tables' rows off before its first layer is built, and that layer's first launch before the rest of it.
+/// The ranks' exchange then runs while the host builds, and no launch in front of the first table waits for it. Set by a trial alone.
+pub var rows_first = false;
+/// Passes that did.
+pub var passes_led: usize = 0;
 
 /// From how many rows on a pair reads one user's prompt pass in two halves, the index trial's minimum kept tokens, and the experts' tile
 /// a cut keeps whole. The words are those of two passes. A narrower pass loses more by reading its experts twice than it waits for the link:
