@@ -318,7 +318,7 @@ pub const Lin = struct {
     /// The weight dequantized at load and held by the model (`keepDense`): `dense` hands it back in its dtype, so a
     /// prompt chunk does not dequantize it again. None: `dense` dequantizes at each call.
     kept: A = none,
-    /// A second layout for the wide query product (`wide_proj.blocksOf`).
+    /// A second layout for the wide query product (`wide_proj.blocksOf`), and of a trial's `wo_a` codes (`wo_a.codeBlocks`).
     blocks: A = none,
 
     pub fn apply(self: *const Lin, sc: *Scope, x: A) !A {
@@ -676,6 +676,8 @@ pub const Dec = struct {
     wo_a_tiles: dkern.wo_a.Kernel,
     /// For a row alone (`dkern.wo_a.FIRST_SOURCE`).
     wo_a_first: dkern.wo_a.Kernel,
+    /// A trial's, for one user's few rows.
+    wo_a_few: ?dkern.wo_a.Few = null,
     made: Made = .{},
     moe_fp4: dkern.moe_fp4.Kernels,
     /// `FFN_PRE_SOURCE`.
@@ -708,6 +710,7 @@ pub const Dec = struct {
             .wo_a = try dkern.wo_a.build(),
             .wo_a_tiles = try dkern.wo_a.buildTiles(),
             .wo_a_first = try dkern.wo_a.buildFirst(),
+            .wo_a_few = if (trial.listens() and dkern.int8_head.available()) try dkern.wo_a.Few.build() else null,
             .moe_fp4 = try dkern.moe_fp4.build(cfg.dsv4_swiglu_limit),
             .ffn_pre = try buildKernel("dsv41tp_dec_ffn_pre", &FFN_PRE_INS, &FFN_PRE_OUTS, FFN_PRE_SOURCE, ""),
             .ends = try .build(),
@@ -730,6 +733,7 @@ pub const Dec = struct {
         d.wo_a.deinit();
         d.wo_a_tiles.deinit();
         d.wo_a_first.deinit();
+        if (d.wo_a_few) |f| f.deinit();
         d.ends.deinit();
         d.head4.deinit();
         for ([_]mlx.mlx_fast_metal_kernel{ d.wq_b, d.ring, d.attn, d.attn_fresh, d.attn_live, d.ffn_pre, d.ffn_pre_lone, d.ffn_pre_wait, d.wo_b_ring, d.ffn_pre_rows, d.wo_b_rows, d.route_one_barrier }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
@@ -2178,6 +2182,36 @@ fn keepRoundCopies(m: *Dsv41Model) void {
             log.warn("[dsv41_tp] {t} left out on this Mac because its copy failed ({t})\n", .{ form, err });
         };
     }
+    if (trial.listens()) keepOutBlocks(m) catch |err| log.warn("[dsv41_tp] lone_round: no codes in blocks on this Mac because the copy failed ({t})\n", .{err});
+}
+
+/// The codes of the trunk's `wo_a` in blocks (`dkern.wo_a.Few`), for a trial. The drafter's stages keep their launches.
+fn keepOutBlocks(m: *Dsv41Model) !void {
+    if (!dkern.int8_head.available()) return;
+    const start = m.owned.items.len;
+    errdefer {
+        for (m.layers) |*ly| ly.wo_a.blocks = none;
+        dropFrom(m, start);
+    }
+    var bytes: u64 = 0;
+    for (m.layers) |*ly| {
+        const l = &ly.wo_a;
+        if (!dkern.wo_a.inBlocks(l)) continue;
+        var sc = Scope.init(m.gpa, m.s);
+        defer sc.deinit();
+        const b = try dkern.wo_a.codeBlocks(&sc, l.w);
+        try mlx.check(mlx.mlx_array_eval(b));
+        l.blocks = try m.own(sc.out(b));
+        bytes += arrayBytes(l.blocks);
+        try wireLoaded(m);
+    }
+    log.info("[dsv41_tp] lone_round: the output product's codes also in blocks, {d} MiB\n", .{bytes >> 20});
+}
+
+/// Frees what the model owns from `start` on.
+fn dropFrom(m: *Dsv41Model, start: usize) void {
+    for (m.owned.items[start..]) |x| _ = mlx.mlx_array_free(x);
+    m.owned.shrinkRetainingCapacity(start);
 }
 
 fn keepCopy(m: *Dsv41Model, comptime form: round_forms.Form) !void {
@@ -2188,8 +2222,7 @@ fn keepCopy(m: *Dsv41Model, comptime form: round_forms.Form) !void {
         for (banks) |layers| for (layers) |*ly| {
             if (form == .nib) ly.experts.nib = null else if (blocksIn(ly, form)) |l| l.blocks = none;
         };
-        for (m.owned.items[start..]) |x| _ = mlx.mlx_array_free(x);
-        m.owned.shrinkRetainingCapacity(start);
+        dropFrom(m, start);
     }
     if (form == .nib) {
         if (!device.naxAvailable()) return;
