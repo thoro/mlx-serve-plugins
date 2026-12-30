@@ -4,6 +4,7 @@
 pub const ahead = @import("ahead.zig");
 pub const attn = @import("attn.zig");
 pub const engram = @import("engram.zig");
+pub const expert12 = @import("expert12.zig");
 pub const experts = @import("experts.zig");
 pub const five = @import("five.zig");
 pub const hc = @import("hc.zig");
@@ -24,6 +25,7 @@ test {
     _ = @import("attn_test.zig");
     _ = engram;
     _ = @import("engram_test.zig");
+    _ = expert12;
     _ = experts;
     _ = @import("expert_words.zig");
     _ = @import("experts_test.zig");
