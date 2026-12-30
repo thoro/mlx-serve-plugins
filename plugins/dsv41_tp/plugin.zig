@@ -2180,7 +2180,7 @@ test "dsv41_tp read trial: only grouped standalone rounds advance blocks, malfor
     _ = trial.begin("1");
     dist = .{ .rank = 0, .world_size = 2, .all_sum = &noCollective, .all_gather = fakeGather(0) };
     try trial.begins(&.{ 1, 90817, 7321, 2, 73, 2, 17, 33 }, 0, checkTrial);
-    for ([_]u32{ 0, 2, 0x81, 0x10001 }) |bad| try trial.begins(&.{ 1, 90817, 7321, 1, 222, 2, 1, bad }, 0, checkTrial);
+    for ([_]u32{ 0, 2, 0x20001, 0x10001 }) |bad| try trial.begins(&.{ 1, 90817, 7321, 1, 222, 2, 1, bad }, 0, checkTrial);
     for ([_]u32{ 0, 2, 513 }) |n| try trial.begins(&.{ 1, 90817, 7321, 1, 222, n, 1 }, 0, checkTrial);
     try trial.begins(&.{ 1, 90817, 7321, 1, 222, 1, 1 }, 1, checkTrial);
     try testing.expectEqual(73, trial.salt());

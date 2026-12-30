@@ -12,7 +12,11 @@ constexpr int HS = 32;
 constexpr int NP = 4;
 const int l = int(threadgroup_position_in_grid.y);
 const int dt = int(threadgroup_position_in_grid.x);
+#ifdef DSV41_FULL_WINDOW
+constexpr int W = 128, K = 512;
+#else
 const int wp = meta[0], W = meta[1], Wk = meta[2], K = meta[3];
+#endif
 #ifdef DSV41_FRAG4
 constexpr int H = 32, D = 512;
 #else
@@ -35,6 +39,42 @@ auto cT = op.template get_destination_cooperative_tensor<decltype(p0), metal::re
 #pragma clang loop unroll(full)
 for (uint16_t i = 0; i < cT.get_capacity(); ++i) cT[i] = 0.0f;
 const int col = dt * DT + n0 + c0;
+#ifdef DSV41_FULL_WINDOW
+// Same cooperative coordinates as below, written out to keep the indices
+// of the right operand constant. Adjacent groups of four are eight keys apart.
+#define DSV41_KEY(base, valid, lo, hi) do {                       \
+  const device T* row = (base);                                  \
+  const vec<T, 4> a = (valid) ? *(const device vec<T, 4>*)row     \
+                              : vec<T, 4>(T(0));                 \
+  const vec<T, 4> b = (valid) ? *(const device vec<T, 4>*)(row+16) \
+                              : vec<T, 4>(T(0));                 \
+  kb[lo] = a[0]; kb[lo+1] = a[1]; kb[lo+2] = a[2]; kb[lo+3] = a[3]; \
+  kb[hi] = b[0]; kb[hi+1] = b[1]; kb[hi+2] = b[2]; kb[hi+3] = b[3]; \
+} while (false)
+// wp = W - 1, Wk = L + W - 1, so l + c is always a live window row.
+#pragma clang loop unroll(disable)
+for (int ks = 0; ks < W / 32; ++ks) {
+  const device T* row0 = kw + size_t(l + ks * 32 + r8) * D + col;
+  DSV41_KEY(row0,          true,  0,  8);
+  DSV41_KEY(row0 +  8 * D, true,  4, 12);
+  DSV41_KEY(row0 + 16 * D, true, 16, 24);
+  DSV41_KEY(row0 + 24 * D, true, 20, 28);
+  auto pa = P.template slice<32, HS>(ks * 32, h0);
+  op.run(pa, kb, cT);
+}
+#pragma clang loop unroll(disable)
+for (int ks = 0; ks < K / 32; ++ks) {
+  const device int* ids = picks + size_t(l) * K + ks * 32 + r8;
+  const int r0 = ids[0], r1 = ids[8], r2 = ids[16], r3 = ids[24];
+  DSV41_KEY(comp + size_t(max(r0, 0)) * D + col, r0 >= 0,  0,  8);
+  DSV41_KEY(comp + size_t(max(r1, 0)) * D + col, r1 >= 0,  4, 12);
+  DSV41_KEY(comp + size_t(max(r2, 0)) * D + col, r2 >= 0, 16, 24);
+  DSV41_KEY(comp + size_t(max(r3, 0)) * D + col, r3 >= 0, 20, 28);
+  auto pa = P.template slice<32, HS>(W + ks * 32, h0);
+  op.run(pa, kb, cT);
+}
+#undef DSV41_KEY
+#else
 for (int ks = 0; ks < NK / 32; ++ks) {
 #pragma clang loop unroll(full)
   for (int kq = 0; kq < 4; ++kq) {
@@ -60,6 +100,7 @@ for (int ks = 0; ks < NK / 32; ++ks) {
   auto pa = P.template slice<32, HS>(ks * 32, h0);
   op.run(pa, kb, cT);
 }
+#endif
 if (GROUPED) {
   const int L = meta[7];
 #ifdef DSV41_FRAG4

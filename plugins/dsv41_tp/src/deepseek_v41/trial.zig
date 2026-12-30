@@ -12,10 +12,13 @@ pub const Form = enum(u4) {
     pool_pages = 4,
     draft_out = 5,
     ride_half = 6,
+    early_inputs = 7,
+    prompt_nax = 8,
     draft_layers = 10,
     ride_short = 11,
     ride_mix = 12,
     ride_ahead = 13,
+    full_window = 14,
     dummy = 15,
 };
 
