@@ -3238,7 +3238,8 @@ fn soloDraws(comptime P: type, pair: *Pair(P), mask: A) !void {
         try testing.expectEqualDeep(control.ids[i].sure, got.ids[i].sure);
         const sampled = width > 0 and (i < 5 or i >= 10);
         try testing.expectEqual(if (sampled) width else 0, l.offered);
-        try testing.expectEqual(@intFromBool(i == 4 or (i >= 6 and i <= 10)), l.early);
+        // Rounds 6 and 7 are copies: nothing starts behind them.
+        try testing.expectEqual(@intFromBool(i == 4 or (i >= 8 and i <= 10)), l.early);
         try testing.expectEqual(l.early == 1, got.free[i]);
         if (sampled) {
             try testing.expectEqual(r.accepted, l.kept);
