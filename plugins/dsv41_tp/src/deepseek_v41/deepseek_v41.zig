@@ -8716,6 +8716,23 @@ test "prompt exchange: a cut pass's halves take the pass's form, not the one a p
     }
 }
 
+test "prompt exchange: a cut pass's halves write into the pass's own slots, each span once" {
+    const t = std.testing;
+    for ([_]usize{ 2048, 2497, 4189, 6144 }) |rows| for ([_]u32{ 0, 1 }) |rank| {
+        var held: [128]A = @splat(none);
+        var whole: [4]A = @splat(none);
+        const sp = spansOf(&held, (rows + SPAN - 1) / SPAN, SPAN, rows, 0);
+        const cut = rows / (2 * SPAN) * SPAN;
+        const a, const b = halfViews(&sp, cut, rank, &whole);
+        inline for (.{ "xs", "pres", "topks", "cands" }) |name| {
+            const all = @field(sp, name);
+            try t.expectEqual(all.ptr, @field(a.sp, name).ptr);
+            try t.expectEqual(all.ptr + cut / SPAN, @field(b.sp, name).ptr);
+            try t.expectEqual(all.len, @field(a.sp, name).len + @field(b.sp, name).len);
+        }
+    };
+}
+
 test "prompt exchange: CPU pair compares every word and catches five bad exchanges" {
     const pair = @import("../pair_test.zig");
     const t = std.testing;

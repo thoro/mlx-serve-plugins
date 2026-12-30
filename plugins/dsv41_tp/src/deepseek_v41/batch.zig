@@ -2036,6 +2036,130 @@ test "dsv41_tp group index: requests of any lengths get the picks and blocks the
     try anyLengths(s, .{ .scorer = scorer, .topk = topk });
 }
 
+/// A pair deals out these chats at both layers: both ranks have the picks and blocks of the step's own loop, and see parts that cross.
+/// `alone`: rank 1 has no run of its own, its part only fills up.
+fn dealsOut(comptime counts: []const usize, from: [counts.len]usize, alone: bool) !void {
+    const t = std.testing;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    for (0..4) |i| {
+        const ratio = 1 + i % 2;
+        errdefer std.debug.print("requests at {any}, ratio {d}, blocks made in layer {d}\n", .{ from, ratio, i / 2 });
+        var r: RigOf(counts) = undefined;
+        try r.open(s, .{ .source = @intCast(i / 2) }, ratio, from);
+        defer r.close();
+        r.m.dec.topk.tg = 1024;
+        r.m.dec.topk.absent = try r.sc.ints(&.{0}, &.{1});
+        group_index.shared_ran = 0;
+        try t.expectEqual(true, try r.byKind(.none, true));
+        // Two layers, two ranks, two turns.
+        try t.expectEqual(8, group_index.shared_ran);
+        try mlx.check(mlx.mlx_array_eval(TwoRanks.sent[1]));
+        const words = mlx.mlx_array_data_int32(TwoRanks.sent[1]).?[0..mlx.mlx_array_size(TwoRanks.sent[1])];
+        try t.expectEqual(alone, std.mem.allEqual(i32, words, 0));
+        TwoRanks.crossed = true;
+        defer TwoRanks.crossed = false;
+        try t.expectEqual(false, try r.byKind(.none, true));
+    }
+}
+
+/// The settings and the link under which a test deals chats out, on a machine without Metal.
+const Dealing = struct {
+    hooks: @TypeOf(dsv41.clusterHooks().*),
+
+    fn begin(least_spared: usize) Dealing {
+        const d: Dealing = .{ .hooks = dsv41.clusterHooks().* };
+        dsv41.clusterHooks().tp_gather = TwoRanks.gather;
+        dkern.stand_in = &FakeLaunch.make;
+        group_index.setLong(true);
+        group_index.setShared(true);
+        group_index.least_spared = least_spared;
+        return d;
+    }
+
+    fn end(d: *const Dealing) void {
+        dsv41.clusterHooks().* = d.hooks;
+        dkern.stand_in = null;
+        group_index.setLong(false);
+        group_index.setShared(false);
+        group_index.least_spared = group_index.least_spared_default;
+        group_index.most_scores = group_index.most_scores_default;
+        TwoRanks.close();
+    }
+};
+
+test "dsv41_tp picks together: a pair deals out one, two and three chats, and a step's most rows" {
+    const d = Dealing.begin(0);
+    defer d.end();
+    // One run: the second rank has none.
+    try dealsOut(&.{6}, .{20000}, true);
+    try dealsOut(&.{1}, .{40000}, true);
+    // One chat of two runs, one for each rank.
+    try dealsOut(&.{8}, .{20000}, false);
+    try dealsOut(&.{ 2, 1 }, .{ 9000, 40000 }, false);
+    try dealsOut(&.{ 8, 2, 5 }, .{ 40000, 3000, 20000 }, false);
+    // More rows of one chat than any round has: twelve runs, on both ranks.
+    try dealsOut(&.{ 70, 3 }, .{ 20000, 9000 }, false);
+    // 32 chats of 12 rows, some without a key or with fewer than are picked, some long. Then each rank's part takes turns, too.
+    var from: [32]usize = undefined;
+    for (&from, 0..) |*p, u| p.* = if (u < 4) 200 * u else 1300 * u;
+    for ([_]usize{ group_index.most_scores_default, 1 << 20 }) |most| {
+        group_index.most_scores = most;
+        try dealsOut(&@as([32]usize, @splat(12)), from, false);
+    }
+}
+
+test "dsv41_tp picks together: a pair deals out only what spares each rank enough" {
+    const d = Dealing.begin(group_index.least_spared_default);
+    defer d.end();
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    // A chat's eight rows are runs of six and two. One long chat gives a rank 780,000 scores and leaves the other 260,000 and the short chat's.
+    for ([_]struct { [2]usize, u32 }{ .{ .{ 130000, 3000 }, 0 }, .{ .{ 130000, 130000 }, 8 } }) |c| {
+        var r: RigOf(&.{ 8, 8 }) = undefined;
+        // Blocks made in the second layer: no run has some before, so both layers score every key.
+        try r.open(s, .{ .source = 1 }, 1, c[0]);
+        defer r.close();
+        r.m.dec.topk.tg = 1024;
+        r.m.dec.topk.absent = try r.sc.ints(&.{0}, &.{1});
+        group_index.shared_ran = 0;
+        try std.testing.expectEqual(true, try r.byKind(.none, true));
+        // Two layers, two ranks, two turns.
+        try std.testing.expectEqual(c[1], group_index.shared_ran);
+    }
+}
+
+test "dsv41_tp picks together: a rank without a run of its own sends behind the layer's queries, too" {
+    const d = Dealing.begin(0);
+    defer d.end();
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    const Rig = RigOf(&.{6});
+    var r: Rig = undefined;
+    try r.open(s, .{}, 1, .{20000});
+    defer r.close();
+    r.m.dec.topk.tg = 1024;
+    r.m.dec.topk.absent = try r.sc.ints(&.{0}, &.{1});
+    var states: [Rig.all]*State = undefined;
+    var b = r.step(&states);
+    defer b.deinit();
+    r.m.tp = .{ .rank = 1, .size = 2 };
+    TwoRanks.begin(1, false);
+    const iq = try r.sc.add(r.iq, try r.sc.f(0));
+    const there = struct {
+        fn f(x: A) !bool {
+            var y = false;
+            try mlx.check(mlx._mlx_array_is_available(&y, x));
+            return y;
+        }
+    }.f;
+    try std.testing.expect(try group_index.picksOf(&r.sc, &r.m, &b, 0, &.{ .q = none, .kv = none, .comp = null, .iw = r.iw, .iq = iq }));
+    try std.testing.expect(!try there(iq));
+    // The sums before this layer stand behind its queries. A gather that does not wait for them could cross first, on this rank alone.
+    try mlx.check(mlx.mlx_array_eval(TwoRanks.sent[1]));
+    try std.testing.expect(try there(iq));
+}
+
 test "dsv41_tp picks together: rows that pick every key they see get their own reach" {
     const s = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
