@@ -43,47 +43,96 @@ const Front = struct {
         return .{ .low = try w.latent.times(g, x, 8), .shared = try w.shared.times(g, x, 8), .route = route };
     }
 
-    fn from(g: *Graph, cfg: *const Config, m: *const ff.Experts, w: *const bank.Weights, x: A) !?Front {
-        const to = try ff.route(g, cfg, m, x, false);
+    /// `large`: as the rows' own call would route them (`Rows.large`).
+    fn from(g: *Graph, cfg: *const Config, m: *const ff.Experts, w: *const bank.Weights, x: A, large: bool) !?Front {
+        const to = try ff.route(g, cfg, m, x, large);
         if (bank.refusal(g.s, w, x, to.ids, to.weights) != null) return null;
         return try project(g, w, x, to);
     }
 };
 
-/// The rows returned to the two close products stay in their original order. Sorting
-/// and the inverse use the same numbering because all four arrays are A then B.
-fn together(g: *Graph, w: *const bank.Weights, a: Front, b: Front) !?[2]A {
-    const low = try g.concat(&.{ a.low, b.low }, 0);
-    const shared = try g.concat(&.{ a.shared, b.shared }, 0);
-    const to: bank.Route = .{
-        .ids = try g.concat(&.{ a.route.ids, b.route.ids }, 0),
-        .weights = try g.concat(&.{ a.route.weights, b.route.weights }, 0),
-    };
-    const middle = (try bank.joined(g, w, low, shared, to, false)) orelse return null;
-    const cut = ops.shape(a.low)[0];
-    return .{
-        try w.close.times(g, try g.sliceAxis(middle, 0, 0, cut), 8),
-        try w.close.times(g, try g.sliceAxis(middle, 0, cut, ops.shape(low)[0]), 8),
-    };
+/// The rows returned to the close products stay in their original order. Sorting
+/// and the inverse use the same numbering because all arrays are the parts in turn.
+fn together(comptime n: usize, g: *Graph, w: *const bank.Weights, parts: [n]Front) !?[n]A {
+    var low: [n]A = undefined;
+    var shared: [n]A = undefined;
+    var ids: [n]A = undefined;
+    var weights: [n]A = undefined;
+    for (parts, 0..) |p, i| {
+        low[i] = p.low;
+        shared[i] = p.shared;
+        // A few rows' router gives its picks in another type than a pass's.
+        ids[i] = if (ops.dtype(p.route.ids) == ops.dtype(parts[0].route.ids)) p.route.ids else try g.astype(p.route.ids, ops.dtype(parts[0].route.ids));
+        weights[i] = if (ops.dtype(p.route.weights) == ops.dtype(parts[0].route.weights)) p.route.weights else try g.astype(p.route.weights, ops.dtype(parts[0].route.weights));
+    }
+    const to: bank.Route = .{ .ids = try g.concat(&ids, 0), .weights = try g.concat(&weights, 0) };
+    const middle = (try bank.joined(g, w, try g.concat(&low, 0), try g.concat(&shared, 0), to, false)) orelse return null;
+    var out: [n]A = undefined;
+    var at: c_int = 0;
+    for (parts, &out) |p, *o| {
+        const rows = ops.shape(p.low)[0];
+        o.* = try w.close.times(g, try g.sliceAxis(middle, 0, at, at + rows), 8);
+        at += rows;
+    }
+    return out;
 }
 
 /// Null asks the caller to keep the separate expert paths. No collective here:
 /// a rank that declines a kernel still meets the peer at exactly the same sums.
 pub fn products(g: *Graph, cfg: *const Config, m: *const ff.Experts, x: A, y: A) !?[2]A {
-    if (ops.shape(x)[0] <= bank.planned or ops.shape(y)[0] <= bank.planned or
-        cfg.num_experts_per_tok != bank.topk or m.gate_up.bits != 4 or
-        !@import("fast/launch.zig").ready(g.s)) return null;
+    if (!takesHalves(g, cfg, m, x, y)) return null;
     const w = m.codes(cfg.swiglu_limit);
-    const a = (try Front.from(g, cfg, m, &w, x)) orelse return null;
+    const a = (try Front.from(g, cfg, m, &w, x, false)) orelse return null;
     // Hand A over before a reader of B's sum can make the GPU wait for it.
     try ops.asyncMany(&.{ a.low, a.shared, a.route.ids, a.route.weights });
-    const b = (try Front.from(g, cfg, m, &w, y)) orelse return null;
-    const pair = (try together(g, &w, a, b)) orelse return null;
+    const b = (try Front.from(g, cfg, m, &w, y, false)) orelse return null;
+    const pair = (try together(2, g, &w, .{ a, b })) orelse return null;
     if (ff.watch) |watch| {
         try watch(a.route.ids);
         try watch(b.route.ids);
     }
     return pair;
+}
+
+fn takesHalves(g: *const Graph, cfg: *const Config, m: *const ff.Experts, x: A, y: A) bool {
+    return ops.shape(x)[0] > bank.planned and ops.shape(y)[0] > bank.planned and
+        cfg.num_experts_per_tok == bank.topk and m.gate_up.bits == 4 and
+        @import("fast/launch.zig").ready(g.s);
+}
+
+/// The halves' parts, and the round's where it was read with them.
+pub const With = struct { a: A, b: A, c: ?A };
+
+/// Whether a round's `c` rows go into the launch of halves of `a` and `b` rows: up to the rows one launch read before it took wider
+/// passes, above which it lost with one copy of the experts. Row counts alone, so both ranks say the same.
+pub fn rides(a: c_int, b: c_int, c: c_int) bool {
+    return a + b + c <= original_rows;
+}
+
+test "hy41_tp read once: a round's rows join the halves' launch up to 2,560 rows in all" {
+    try std.testing.expect(rides(1024, 1024, 128));
+    try std.testing.expect(rides(1216, 1216, 128));
+    try std.testing.expect(!rides(1216, 1217, 128));
+    try std.testing.expect(!rides(1280, 1279, 9));
+    try std.testing.expect(rides(1280, 1271, 9));
+}
+
+/// `products` with the rows `z` of a round that rides in the pass (`ride.zig`), routed as `large` says. Where the round's rows are
+/// declined or too many (`rides`) the halves still read together and `c` is null: its own call then. Null keeps all three apart. The
+/// same sums each time.
+pub fn productsWith(g: *Graph, cfg: *const Config, m: *const ff.Experts, x: A, y: A, z: A, large: bool) !?With {
+    if (!takesHalves(g, cfg, m, x, y)) return null;
+    const w = m.codes(cfg.swiglu_limit);
+    const a = (try Front.from(g, cfg, m, &w, x, false)) orelse return null;
+    try ops.asyncMany(&.{ a.low, a.shared, a.route.ids, a.route.weights });
+    const b = (try Front.from(g, cfg, m, &w, y, false)) orelse return null;
+    if (rides(ops.shape(x)[0], ops.shape(y)[0], ops.shape(z)[0])) if (try Front.from(g, cfg, m, &w, z, large)) |c| if (try together(3, g, &w, .{ a, b, c })) |all| {
+        if (ff.watch) |watch| for ([_]Front{ a, b, c }) |f| try watch(f.route.ids);
+        return .{ .a = all[0], .b = all[1], .c = all[2] };
+    };
+    const pair = (try together(2, g, &w, .{ a, b })) orelse return null;
+    if (ff.watch) |watch| for ([_]Front{ a, b }) |f| try watch(f.route.ids);
+    return .{ .a = pair[0], .b = pair[1], .c = null };
 }
 
 test "hy41_tp read once: on but for a zero" {
@@ -130,7 +179,62 @@ test "hy41_tp gpu read once: combined sorted products keep every BF16 word of bo
             f.* = try Front.project(&g, &w, x, to);
         }
         const source = if (sizes[0] + sizes[1] > original_rows) &blocked else &w;
-        const got = (try together(&g, source, front[0], front[1])) orelse return error.Declined;
+        const got = (try together(2, &g, source, front)) orelse return error.Declined;
         for (want, got) |old, new| try std.testing.expectEqualSlices(u16, try tk.words(&g, old), try tk.words(&g, new));
+    }
+}
+
+test "hy41_tp gpu read once: a round's rows that ride have the sorted kernel's words whoever shares the launch, near the plan's, and both halves keep theirs" {
+    const tk = @import("fast/testkit.zig");
+    const timing = @import("fast/timing.zig");
+    try tk.needNax();
+    var root = Graph.init(std.testing.allocator, kit.mlx.gpuStream());
+    defer root.deinit();
+    const w = try timing.expertsOf(&root, 4);
+    const previous = bank.prompt_blocks;
+    defer bank.prompt_blocks = previous;
+    bank.prompt_blocks = true;
+    var blocked = w;
+    blocked.blocks = .{ .gate_up = try bank.inBlocks(&root, w.gate_up), .down = try bank.inBlocks(&root, w.down) };
+    blocked.gate_up = try tk.blank(&root, &.{ 512, 2, 768 }, 1536, 4);
+    blocked.down = try tk.blank(&root, &.{ 512, 1536 }, 768, 4);
+    var prng = std.Random.DefaultPrng.init(43);
+    // The least halves a pass is cut into, odd cuts, and the most beside writers; riders of 9 rows, of one tile, of odd widths and of a
+    // round's most. The last join is wider than the first read-once took, so it must read the blocks.
+    for ([_][3]c_int{ .{ 480, 480, 9 }, .{ 1024, 1024, 16 }, .{ 1021, 1027, 97 }, .{ 768, 768, 128 }, .{ 1151, 1150, 192 }, .{ 1280, 1279, 128 } }) |sizes| {
+        var g = root.scope();
+        defer g.deinit();
+        var front: [3]Front = undefined;
+        var alone: [3]A = undefined;
+        for (sizes, &front, &alone) |n, *f, *ref| {
+            const ids = try g.a.alloc([bank.topk]u32, @intCast(n));
+            defer g.a.free(ids);
+            _ = timing.picks(prng.random(), ids, @intCast(n));
+            const to: bank.Route = .{
+                .ids = try g.fromSlice(u32, @as([*]const u32, @ptrCast(ids.ptr))[0 .. ids.len * bank.topk], &.{ n, bank.topk }),
+                .weights = try timing.normal(&g, &.{ n, bank.topk }, .float32, 0.2),
+            };
+            const x = try timing.normal(&g, &.{ n, 3072 }, .bfloat16, 0.03);
+            ref.* = (try bank.half(&g, &w, x, to, false)) orelse return error.Declined;
+            try ops.eval(ref.*);
+            f.* = try Front.project(&g, &w, x, to);
+        }
+        const source = if (sizes[0] + sizes[1] + sizes[2] > original_rows) &blocked else &w;
+        const got = (try together(3, &g, source, front)) orelse return error.Declined;
+        for (alone[0..2], got[0..2]) |old, new| try std.testing.expectEqualSlices(u16, try tk.words(&g, old), try tk.words(&g, new));
+        // Whichever rows share its launch, and from either copy of the weights.
+        const other = (try together(2, &g, &w, .{ front[2], front[0] })) orelse return error.Declined;
+        try std.testing.expectEqualSlices(u16, try tk.words(&g, other[0]), try tk.words(&g, got[2]));
+        // A round alone reads its rows through a plan, which adds in another order: last bits of a word, never another row's numbers.
+        const flat = [_]c_int{-1};
+        const plan = try g.astype(alone[2], .float32);
+        const far = try g.max(try g.reshape(try g.abs(try g.sub(try g.astype(got[2], .float32), plan)), &flat), 0, false);
+        const most = try g.max(try g.reshape(try g.abs(plan), &flat), 0, false);
+        try ops.eval(far);
+        try ops.eval(most);
+        var d: [2]f32 = undefined;
+        try kit.mlx.check(kit.mlx.mlx_array_item_float32(&d[0], far));
+        try kit.mlx.check(kit.mlx.mlx_array_item_float32(&d[1], most));
+        try std.testing.expect(d[1] > 0 and d[0] < 0.05 * d[1]);
     }
 }
