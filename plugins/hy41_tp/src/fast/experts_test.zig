@@ -607,6 +607,41 @@ test "hy41_tp gpu experts: one or two layouts give the same words through vector
     }
 }
 
+test "hy41_tp gpu experts: a prompt's rows through one weight tile a group keep the words of the kit's two" {
+    try tk.needNax();
+    const single = @import("expert_blocks.zig");
+    var b = try Block.init(4);
+    defer b.host.deinit();
+    defer single.streams = false;
+    const most = 143;
+    const x = try b.host.normal(most * k, 1);
+    // Rows for 28 to 95 an expert of the bank; with 17 of its 24 picked, some have no tile and some more than one.
+    for ([_]u32{ bank, 17 }) |among| for ([_]usize{ 42, 57, 72, 100, 131, most }) |rows| {
+        errdefer std.debug.print("{d} rows, {d} experts\n", .{ rows, among });
+        const by = try sortedOnHost(b.host.arena.allocator(), try picks(&b.host, rows, among), bank);
+        var g = l.Graph.init(t.allocator, tk.stream());
+        defer g.deinit();
+        const banks = (try withBlocks(&g, try b.weights(&g))).blocks.?;
+        const m: c_int = @intCast(rows * topk);
+        const ids = try g.fromSlice(u32, by[1], &.{m});
+        const row = try g.fromSlice(u32, by[2], &.{m});
+        const table = try kit.blocks.hc.hc_prefill.sigmoidTable(g.s);
+        const in = try tk.bf16Array(&g, x[0 .. rows * k], &.{ @intCast(rows), 1, k });
+        const shape = [_]c_int{ bank, 2 * n, -1 };
+        const pair: l.Packed = .{ .w = try g.reshape(banks.gate_up.w, &shape), .scales = try g.reshape(banks.gate_up.scales, &shape), .biases = try g.reshape(banks.gate_up.biases, &shape) };
+        var words: [2][2][]const u16 = undefined;
+        for (&words, 0..) |*out, i| {
+            single.streams = i == 1;
+            const before = single.streamed_calls;
+            const act = (try single.sorted(&g, false, in, pair, ids, row, table, limit)) orelse return error.Declined;
+            out[0] = try tk.words(&g, act);
+            out[1] = try tk.words(&g, (try single.sorted(&g, false, act, banks.down, ids, null, table, 0)) orelse return error.Declined);
+            try t.expectEqual(before + 2 * i, single.streamed_calls);
+        }
+        for (words[0], words[1]) |today, one| try t.expectEqualSlices(u16, today, one);
+    };
+}
+
 /// The stable sort of `ids` by expert: where each slot went, the experts in order, the row of each place.
 fn sortedOnHost(a: std.mem.Allocator, ids: []const u32, experts_n: usize) ![3][]u32 {
     var out: [3][]u32 = undefined;
