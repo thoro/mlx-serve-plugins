@@ -15,6 +15,7 @@ pub const Form = enum(u4) {
     early_inputs = 7,
     prompt_nax = 8,
     draft_layers = 10,
+    full_window = 14,
     dummy = 15,
 };
 

@@ -1386,9 +1386,28 @@ pub const GatherAttn = struct {
     qk_t: mlx.mlx_fast_metal_kernel,
     /// A 32-head rank's scores and heads on the fragment kernels.
     frag: Frag,
+    /// Built on the first eligible trial span. The ordinary handles stay live when masks alternate.
+    full_window: ?FullWindow = null,
     /// The layer's spans' scores and probabilities kept for its pieces to commit stage by stage (null outside such a
     /// layer).
     stages: ?*AttnStages = null,
+    const FullWindow = struct {
+        sm: mlx.mlx_fast_metal_kernel,
+        pv: mlx.mlx_fast_metal_kernel,
+
+        fn serves(w: usize, k: usize, wp: usize, wk: usize, rows: usize) bool {
+            return w == 128 and k == 512 and wp == 127 and wk == rows + 127 and trial.enabled(.full_window, false);
+        }
+
+        fn init() !FullWindow {
+            const define = "#define DSV41_FULL_WINDOW 1\n";
+            const sm = try buildKernel("dsv41tp_attn_sm_full", &.{ "s", "picks", "sink", "meta", "scal" }, &.{"p"}, define ++ ATTN_SM_SOURCE, "");
+            errdefer _ = mlx.mlx_fast_metal_kernel_free(sm);
+            const pv = try buildKernel("dsv41tp_attn_pv_frag4_full", &.{ "p", "kw", "comp", "picks", "meta", "periods" }, &.{"o"}, define ++ acore.pv_frag4_source, MPP_HEADER);
+            return .{ .sm = sm, .pv = pv };
+        }
+    };
+
     pub const Frag = struct {
         qk: mlx.mlx_fast_metal_kernel,
         pv: mlx.mlx_fast_metal_kernel,
@@ -1423,6 +1442,10 @@ pub const GatherAttn = struct {
     }
 
     fn deinit(self: *GatherAttn) void {
+        if (self.full_window) |fw| {
+            _ = mlx.mlx_fast_metal_kernel_free(fw.sm);
+            _ = mlx.mlx_fast_metal_kernel_free(fw.pv);
+        }
         self.frag.deinit();
         _ = mlx.mlx_fast_metal_kernel_free(self.qk);
         _ = mlx.mlx_fast_metal_kernel_free(self.sm);
@@ -3651,6 +3674,8 @@ fn attnGather(sc: *Scope, m: *Dsv41Model, sink: A, q: A, qt: A, keys_w: A, wp: u
     // half of the tile's keys (qk) or columns (pv).
     const stock = [_]Tmpl{ .{ .name = "HS", .v = 16 }, .{ .name = "NP", .v = @intCast(64 / H) } };
     const frag: ?GatherAttn.Frag = if (acore.fragServes(H, D, NK, og, m.cfg.dsv4_rope_head_dim)) g.frag else null;
+    const full = frag != null and GatherAttn.FullWindow.serves(W, K, wp, dim(keys_w, 0), L);
+    if (full and g.full_window == null) g.full_window = try GatherAttn.FullWindow.init();
     const scal = try sc.keep(mlx.mlx_array_new_data(&[_]f32{scale}, &[_]c_int{1}, 1, .float32));
     const bf16 = [_]KType{.{ "T", .bfloat16 }};
     const stock_ln = acore.launchTgs(NK / 64, L);
@@ -3663,7 +3688,7 @@ fn attnGather(sc: *Scope, m: *Dsv41Model, sink: A, q: A, qt: A, keys_w: A, wp: u
     else
         try runKernelAt(sc, g.qk_t, &.{ q, keys_w, comp, picks, meta, qt }, &s_out, stock_ln, &stock, &bf16, &s);
     var p: [1]A = undefined;
-    try runKernelAt(sc, g.sm, &.{ s[0], picks, sink, meta, scal }, &.{.{ .shape = &.{ ci(L), ci(H), ci(NK) }, .dt = .float16 }}, .{ .grid = .{ ci(H * 32), ci(L), 1 }, .tg = .{ 128, 1, 1 } }, &.{.{ .name = "NJ", .v = ci((NK + 31) / 32) }}, &.{.{ "PT", .float16 }}, &p);
+    try runKernelAt(sc, if (full) g.full_window.?.sm else g.sm, &.{ s[0], picks, sink, meta, scal }, &.{.{ .shape = &.{ ci(L), ci(H), ci(NK) }, .dt = .float16 }}, .{ .grid = .{ ci(H * 32), ci(L), 1 }, .tg = .{ 128, 1, 1 } }, &.{.{ .name = "NJ", .v = ci((NK + 31) / 32) }}, &.{.{ "PT", .float16 }}, &p);
     if (g.stages) |stages| stages.keep(s[0], p[0]);
     const periods = if (grouped) |gr| gr.periods else scal;
     const shape: []const c_int = if (grouped != null) &.{ ci(og), ci(L), ci(H / og * D) } else &.{ ci(L), ci(H), ci(D) };
@@ -3673,10 +3698,93 @@ fn attnGather(sc: *Scope, m: *Dsv41Model, sink: A, q: A, qt: A, keys_w: A, wp: u
     const o_out = [_]KOut{.{ .shape = shape, .dt = m.act }};
     var o: [1]A = undefined;
     if (frag) |k|
-        try runKernelAt(sc, k.pv, &pv_ins, &o_out, acore.launchTgs(D / acore.frag_tile, L), &store, &pv_types, &o)
+        try runKernelAt(sc, if (full) g.full_window.?.pv else k.pv, &pv_ins, &o_out, acore.launchTgs(D / acore.frag_tile, L), &store, &pv_types, &o)
     else
         try runKernelAt(sc, g.pv, &pv_ins, &o_out, acore.launchTgs(D / 64, L), &(stock ++ store), &pv_types, &o);
+    if (full) trial.note(.full_window);
     return o[0];
+}
+
+fn windowTrial(mask: u32) !void {
+    const rank = struct {
+        fn agree(_: trial.Words) !void {}
+    };
+    try trial.begins(&.{ 1, 90817, 7321, 0, 0, 1, mask }, 0, rank.agree);
+}
+
+test "dsv41_tp full window: bit 14 requires all prior rows and exactly 512 picks on a fragment rank" {
+    const t = std.testing;
+    const serves = GatherAttn.FullWindow.serves;
+    _ = trial.begin("1");
+    defer _ = trial.begin(null);
+    try t.expect(!serves(128, 512, 127, 383, 256));
+    for ([_]u32{ 16385, 1, 32769, 16385 }) |mask| {
+        try windowTrial(mask);
+        for ([_]usize{ 1, 17, 104, 184, 208, 256 }) |n| {
+            try t.expectEqual(mask == 16385, serves(128, 512, 127, n + 127, n));
+            try t.expect(!serves(128, 512, 5, n + 5, n));
+            try t.expect(!serves(128, 512, 127, n + 126, n));
+            try t.expect(!serves(128, 0, 127, n + 127, n));
+            try t.expect(!serves(256, 384, 127, n + 127, n));
+        }
+        try t.expectEqual(0, trial.observed.took);
+    }
+}
+
+test "dsv41_tp full window: probabilities and grouped heads are bit exact including missing picks, short span and startup" {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    const t = std.testing;
+    const same = @import("../pair_test.zig").same;
+    const noise = struct {
+        fn of(c: *Scope, shape: []const c_int, dt: mlx.mlx_dtype, seed: u64) !A {
+            var key = mlx.mlx_array_new();
+            defer _ = mlx.mlx_array_free(key);
+            try mlx.check(mlx.mlx_random_key(&key, seed));
+            var o = mlx.mlx_array_new();
+            return c.res(mlx.mlx_random_normal(&o, shape.ptr, shape.len, dt, 0, 1, key, c.s), &o);
+        }
+    };
+    _ = trial.begin("1");
+    defer _ = trial.begin(null);
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var m: Dsv41Model = undefined;
+    m.act = .bfloat16;
+    m.cfg = .{ .sliding_window = 128, .dsv4_o_groups = 4, .dsv4_rope_head_dim = 64 };
+    m.attn_gather = try GatherAttn.init();
+    defer m.attn_gather.deinit();
+    for ([_]usize{ 127, 5, 127 }, [_]usize{ 256, 17, 104 }) |wp, n| {
+        var sc = Scope.init(t.allocator, s);
+        defer sc.deinit();
+        var stages = try AttnStages.init(t.allocator, 3);
+        defer stages.deinit(t.allocator);
+        m.attn_gather.stages = &stages;
+        defer m.attn_gather.stages = null;
+        const q = try noise.of(&sc, &.{ ci(n), 32, 512 }, .bfloat16, 11);
+        const qt = try noise.of(&sc, &.{ ci(n), 32, 64 }, .bfloat16, 12);
+        const kw = try noise.of(&sc, &.{ ci(wp + n), 512 }, .bfloat16, 13);
+        const comp = try noise.of(&sc, &.{ 613, 512 }, .bfloat16, 14);
+        const sink = try noise.of(&sc, &.{ 1, 32, 1 }, .float32, 15);
+        const periods = try sc.astype(try sc.add(try sc.arange(0, 32), try sc.f(1)), .float32);
+        const ids = try t.allocator.alloc(i32, n * 512);
+        defer t.allocator.free(ids);
+        for (ids, 0..) |*x, i| x.* = if (i % 23 == 0 or i % 512 == 511) -1 else @intCast((i * 41) % 613);
+        var heads: [3]A = undefined;
+        for (&heads, [_]u32{ 1, 16385, 16385 }, 0..) |*y, mask, i| {
+            stages.k = i;
+            try windowTrial(mask);
+            if (i == 2) for (ids) |*x| {
+                if (x.* < 0) x.* = 0;
+            };
+            const picks = try sc.ints(ids, &.{ ci(n), 512 });
+            y.* = (try attnGather(&sc, &m, sink, q, qt, kw, wp, comp, picks, 1.0 / @sqrt(512.0), .{ .periods = periods, .p0 = 33000 })).?;
+            try t.expectEqual(wp == 127 and mask == 16385, trial.observed.took == trial.bit(.full_window));
+        }
+        try t.expect(try same(stages.p[0], stages.p[1]));
+        try t.expect(try same(heads[0], heads[1]));
+        try t.expect(!try same(stages.p[0], stages.p[2]));
+        try t.expect(!try same(heads[0], heads[2]));
+    }
 }
 
 pub const KOut = struct { shape: []const c_int, dt: mlx.mlx_dtype };
