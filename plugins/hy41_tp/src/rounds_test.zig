@@ -14,6 +14,7 @@ const launch = @import("fast/launch.zig");
 const five_test = @import("fast/five_test.zig");
 const trunk = @import("trunk.zig");
 const Pair = @import("pair_test.zig").Pair;
+const pieces = @import("pieces.zig");
 
 const abi = kit.abi.plugin;
 const mlx = kit.mlx;
@@ -1472,6 +1473,24 @@ test "hy41_tp beside: so do they with the two small products of each round besid
     try p.both();
     // Eleven rounds of nine rows and more on each rank.
     try testing.expect(beside_router.layers >= 2 * 11);
+}
+
+test "hy41_tp pieces: so do they with each round's sums in two pieces, also where the rows that go on are chosen behind layer 0" {
+    const own = pieces.tile;
+    defer pieces.tile = own;
+    defer pieces.round_least = null;
+    pieces.tile = 4;
+    pieces.round_least = 4;
+    const was = pieces.rounds;
+    var p: Pair = .{ .job = &crowd };
+    try p.open(.{ .drafts = true }, null);
+    defer p.close();
+    try p.both();
+    // Eleven rounds of nine rows and more on each rank.
+    const crowded = pieces.rounds;
+    try testing.expect(crowded >= was + 2 * 11);
+    try gappedAs(&Gapped.job, with_start | with_behind, true, mixed_both);
+    try testing.expect(pieces.rounds > crowded);
 }
 
 /// Rounds of 5, 17 and 32 requests, texts with picks among them. What is begun behind each must be what the drafter guesses for one alone.

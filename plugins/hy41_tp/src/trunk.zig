@@ -167,7 +167,10 @@ pub const Trunk = struct {
                 return .{};
             }
             if (lead) f.due = .{};
-            if (last_row and counts.len == 0 and submits and c.tp.active() and begun == null and r.capture_layers.len == 0) try f.split(.of(n));
+            const splits = submits and c.tp.active() and begun == null and r.capture_layers.len == 0 and (if (w.riding) |state| state.hosting == null else true);
+            const of_prompt = last_row and counts.len == 0;
+            // A round's pieces are of the rows that go on behind layer 0.
+            const chooses = if (w.side) |side| side.choose != null else false;
             const first = if (begun) |b| b.layers else 0;
             if (begun) |b| try f.goOn(b);
             var late = begun;
@@ -177,6 +180,10 @@ pub const Trunk = struct {
             defer if (fewer) |*some| some.deinit(g);
             var wide = rows.tokens.len;
             for (first..w.layers.len) |i| {
+                if (splits and i == @intFromBool(chooses)) {
+                    try f.split(if (of_prompt) .of(n) else if (prompt) .{} else .ofRound(@intCast(wide)));
+                    if (f.cut.n > 1) (if (of_prompt) &pieces.passes else &pieces.rounds).* += 1;
+                }
                 {
                     var lg = g.scope();
                     defer lg.deinit();
@@ -196,7 +203,7 @@ pub const Trunk = struct {
                 };
                 if (f.cut.n > 1) {
                     // Its sums are on their way.
-                    try sent.wait(g, i, f.more[f.cut.n - 2].y);
+                    if (prompt) try sent.wait(g, i, f.more[f.cut.n - 2].y);
                     continue;
                 }
                 if (!submits or !handsOver(wide, i - first)) continue;
@@ -222,6 +229,7 @@ pub const Trunk = struct {
                 try kit.mlx_ops.asyncMany(&.{f.x.y});
                 if (prompt) try sent.wait(g, i, f.x.y);
             }
+            try f.join();
             if (late) |b| {
                 try f.land();
                 try f.write(b, .last);
@@ -416,6 +424,8 @@ const Flow = struct {
     /// The pieces the rows' sums cross in; `x` is the first one's, `more` the others'.
     cut: pieces.Cut = .{},
     more: [pieces.most - 1]streams.Streams = undefined,
+    /// Beside a last piece's sum the GPU reads what it needs next: a round, whose `link` was `.reads`.
+    warms: bool = false,
     /// Takes what each layer's cache takes.
     made: ?*start.Begun = null,
     /// The next layer hands over what is built once it has the launch that reads the last sum; `late`, whose rows are written then.
@@ -564,15 +574,30 @@ const Flow = struct {
         return engram.rowOf(lg, t, try lg.reshape(try lg.sliceAxis(f.found, 0, n, n + 1), shape(f.found)[1..]), f.dt);
     }
 
-    /// From here to the last layer's attention, which goes on with one row, the sums cross in `cut`'s pieces.
+    /// From here the sums cross in `cut`'s pieces: to the last layer's attention where one row goes on from there, else to `join`.
     fn split(f: *Flow, cut: pieces.Cut) !void {
         if (cut.n == 1) return;
-        const h = try cut.parts(f.g, f.x.h);
-        for (f.more[0 .. cut.n - 1], h[1..cut.n]) |*x, own| x.* = try streams.settled(f.g, own, f.dt);
-        try f.pass(0, try streams.settled(f.g, h[0], f.dt));
+        try f.land();
+        const h, const gates, const y = .{ try cut.parts(f.g, f.x.h), try cut.parts(f.g, f.x.gates), try cut.parts(f.g, f.x.y) };
+        for (f.more[0 .. cut.n - 1], 1..) |*x, k| x.* = .{ .h = h[k], .gates = gates[k], .y = y[k], .norm = f.x.norm };
+        try f.pass(0, .{ .h = h[0], .gates = gates[0], .y = y[0], .norm = f.x.norm });
         f.cut = cut;
+        f.warms = f.link == .reads;
         f.link = .hops;
-        pieces.passes += 1;
+    }
+
+    fn join(f: *Flow) !void {
+        if (f.cut.n == 1) return;
+        var h: [pieces.most]A, var gates: [pieces.most]A, var y: [pieces.most]A = .{ undefined, undefined, undefined };
+        for (f.states()[0..f.cut.n], 0..) |x, k| h[k], gates[k], y[k] = .{ x.h, x.gates, x.y };
+        try f.pass(0, .{ .h = try f.cut.whole(f.g, &h), .gates = try f.cut.whole(f.g, &gates), .y = try f.cut.whole(f.g, &y), .norm = f.x.norm });
+        f.uncut();
+    }
+
+    /// Only `x` goes on.
+    fn uncut(f: *Flow) void {
+        for (f.more[0 .. f.cut.n - 1]) |x| for ([_]A{ x.h, x.gates, x.y }) |old| f.g.drop(old);
+        f.cut = .{};
     }
 
     fn states(f: *const Flow) [pieces.most]streams.Streams {
@@ -594,7 +619,7 @@ const Flow = struct {
             // Before a reader of the next piece's sum can make the GPU wait for it.
             if (n > 1) try kit.mlx_ops.asyncMany(&.{e.x});
         }
-        if (n > 1) of[0].x = try lg.concat(rows[0..n], 0);
+        of[0].x = try f.cut.whole(lg, &rows);
         return of;
     }
 
@@ -675,8 +700,7 @@ const Flow = struct {
             f.rows = try f.rows.last(f.g);
             const end = of[f.cut.n - 1];
             of[0] = .{ .x = try facts.lastOf(lg, x.*), .h = try facts.lastOf(lg, end.h), .gates = try facts.lastOf(lg, end.gates) };
-            for (f.more[0 .. f.cut.n - 1]) |o| for ([_]A{ o.h, o.gates, o.y }) |old| f.g.drop(old);
-            f.cut = .{};
+            f.uncut();
         }
         var picked: ?A = null;
         // Use the start of the entire pass for both halves. A tail reads only the last token.
@@ -687,7 +711,7 @@ const Flow = struct {
             .experts => |*e| e.next(lg, x.*, &f.rows),
         };
         for (own[0..f.cut.n], of[0..f.cut.n], 0..) |part, *a, k| {
-            const y = try f.sum(lg, part, a.made(), next);
+            const y = try f.sum(lg, part, a.made(), if (k + 1 == f.cut.n) next else null);
             try f.pass(k, .{ .h = a.h, .gates = a.gates, .y = y, .norm = l.attn_out, .waits = f.waits(), .own = a.own });
         }
         if (f.w.side) |side| if (picked) |p| if (std.mem.indexOfScalar(u32, side.layers, f.c.layer)) |k| {
@@ -714,7 +738,7 @@ const Flow = struct {
     fn fedBy(f: *Flow, lg: *Graph, i: usize, k: usize, m: fast.hc.Entered, own: A) !void {
         const cfg = f.w.cfg;
         const l = &f.w.layers[i];
-        const y = try f.sum(lg, own, m.made(), if (i + 1 == f.w.layers.len) null else f.w.layers[i + 1].attention.next(f.rows.tokens.len));
+        const y = try f.sum(lg, own, m.made(), if (i + 1 == f.w.layers.len or k + 1 < f.cut.n) null else f.w.layers[i + 1].attention.next(f.rows.tokens.len));
         const captured = std.mem.indexOfScalar(u32, f.r.capture_layers, @intCast(i)) != null;
         try f.pass(k, .{ .h = m.h, .gates = m.gates, .y = y, .norm = l.mlp_out, .waits = f.waits(), .own = m.own and !captured });
         if (captured) {
@@ -835,7 +859,11 @@ const Flow = struct {
     fn sum(f: *const Flow, g: *Graph, part: A, own: A, next: ?[3]A) !A {
         if (!f.c.tp.active()) return part;
         const full = try f.c.tp.allSum(g, part);
-        if (f.link == .hops) return facts.hop(g, full);
+        if (f.link == .hops) {
+            const y = try facts.hop(g, full);
+            if (f.warms) if (next) |n| if (try fast.ahead.read(g, &n, part)) |words| try kit.mlx_ops.asyncMany(&.{words});
+            return y;
+        }
         if (f.waits()) {
             fast.waits.used.sums += 1;
             return full;

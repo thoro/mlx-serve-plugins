@@ -20,6 +20,14 @@ pub const trial_least = 192;
 /// Passes cut so.
 pub var passes: usize = 0;
 
+/// Rows a piece of a writers' round has at least, or null: no round is cut. Its 84 sums stand 78 us each at about 116 rows, with what is read ahead in
+/// that time (recorded). Set by a trial, on both ranks.
+pub var round_least: ?c_int = null;
+/// What a trial sets: rounds of 80 rows and more go in two.
+pub const trial_round_least = 40;
+/// Rounds cut so.
+pub var rounds: usize = 0;
+
 /// Where a pass's rows are cut.
 pub const Cut = struct {
     n: usize = 1,
@@ -27,11 +35,19 @@ pub const Cut = struct {
     at: [most + 1]c_int = @splat(0),
 
     pub fn of(rows: c_int) Cut {
-        const each = least orelse return .{};
-        const n = @min(most, @divFloor(rows, each));
+        return by(rows, least orelse return .{}, most, tile);
+    }
+
+    /// A round's sums are short: two pieces, cut at half a tile.
+    pub fn ofRound(rows: c_int) Cut {
+        return by(rows, round_least orelse return .{}, 2, @divExact(tile, 2));
+    }
+
+    fn by(rows: c_int, each: c_int, limit: c_int, to: c_int) Cut {
+        const n = @min(limit, @divFloor(rows, each));
         if (n < 2) return .{};
         var c: Cut = .{ .n = @intCast(n) };
-        for (c.at[1..c.n], 1..) |*x, k| x.* = @divFloor(@divFloor(rows * @as(c_int, @intCast(k)), n) + tile / 2, tile) * tile;
+        for (c.at[1..c.n], 1..) |*x, k| x.* = @divFloor(@divFloor(rows * @as(c_int, @intCast(k)), n) + @divFloor(to, 2), to) * to;
         c.at[c.n] = rows;
         return c;
     }
@@ -39,6 +55,11 @@ pub const Cut = struct {
     /// Piece `k` of `x` `[rows, ..]`.
     pub fn part(c: *const Cut, g: *Graph, x: A, k: usize) !A {
         return if (c.n == 1) x else g.sliceAxis(x, 0, c.at[k], c.at[k + 1]);
+    }
+
+    /// All rows again.
+    pub fn whole(c: *const Cut, g: *Graph, xs: *const [most]A) !A {
+        return if (c.n == 1) xs[0] else g.concat(xs[0..c.n], 0);
     }
 
     pub fn parts(c: *const Cut, g: *Graph, x: A) ![most]A {
@@ -72,4 +93,10 @@ test "hy41_tp pieces: a pass is cut at whole tiles into pieces of nearly the sam
         }
     }
     try t.expectEqualSlices(c_int, &.{ 0, 256, 500 }, Cut.of(500).at[0..3]);
+    defer round_least = null;
+    try t.expectEqual(1, Cut.ofRound(128).n);
+    round_least = trial_round_least;
+    try t.expectEqual(1, Cut.ofRound(79).n);
+    try t.expectEqualSlices(c_int, &.{ 0, 32, 80 }, Cut.ofRound(80).at[0..3]);
+    try t.expectEqualSlices(c_int, &.{ 0, 64, 116 }, Cut.ofRound(116).at[0..3]);
 }
