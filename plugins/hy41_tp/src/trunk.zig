@@ -1,6 +1,6 @@
 //! Hy4.1-flash's text forward. A rank of a pair holds half the heads, inner widths, table rows and vocabulary (`config.cutOf`). The ranks meet
 //! in one exchange of Engram rows, two sums a layer, each needing the one before it, and a gather of the logits. Between those both have the
-//! same streams, so they choose the same tokens and experts.
+//! same streams, so they choose the same tokens and experts. The optional prompt index split also exchanges the picked groups.
 
 const std = @import("std");
 const kit = @import("mlx_serve");
@@ -12,6 +12,7 @@ const streams = @import("streams.zig");
 const attn = @import("attention.zig");
 const indexer = @import("indexer.zig");
 const ff = @import("experts.zig");
+const read_trial = @import("read_once.zig");
 const engram = @import("engram.zig");
 const drafter = @import("drafter.zig");
 const config = @import("../config.zig");
@@ -57,6 +58,9 @@ pub const Trunk = struct {
         tables: []const engram.Table,
         head_site: streams.Site,
         head: weights.Matrix,
+        /// Both ranks must agree before the prompt changes the order of its sums.
+        read_once: bool = false,
+        index_share: bool = false,
         /// What a forward and the drafter tell each other, if there is one.
         side: ?*drafter.Side = null,
     };
@@ -96,7 +100,7 @@ pub const Trunk = struct {
         const all: Input = .{ .flat = flat, .row = row, .found = found, .dt = dt };
         const last_row = r.logits == .last_row and !r.want_hidden and r.slots == 1;
         var x: streams.Streams = undefined;
-        if (cutOf(&r, &c, counts.len > 0)) |cut| {
+        if (cutOf(&r, &c, w.read_once, counts.len > 0)) |cut| {
             const second = [_]u32{c.positions[0] + @as(u32, @intCast(cut))};
             var ctx_a = c;
             var ctx_b = c;
@@ -116,11 +120,21 @@ pub const Trunk = struct {
             var b: Flow = try .init(g, w, &r, &ctx_b, rows_b, none, try all.part(g, cut, n), .hops);
             defer b.deinit();
             var sent: Sent = .{};
+            const once = w.read_once and n <= read_trial.max_rows;
             // One half's sum crosses the link while the GPU has a part of the other half's work.
             for (0..w.layers.len) |i| {
                 const last = i + 1 == w.layers.len;
                 // Of the last layer the second half reads only what the first one caches.
                 if (last) try a.cachesOnly(i) else try a.attention(i, false);
+                if (once) {
+                    // Finish each layer here. B needs A's cached rows before its attention.
+                    try b.attention(i, last and last_row);
+                    if (!last) {
+                        try a.feedTogether(&b, i);
+                        try sent.wait(g, i, b.x.y);
+                    }
+                    continue;
+                }
                 if (i > 0) {
                     try b.feedForward(i - 1);
                     try sent.wait(g, i - 1, b.x.y);
@@ -216,14 +230,24 @@ test "hy41_tp: one to eight rows hand over their first layer and every fourth be
     }
 }
 
-/// From how many rows on a pair reads one user's prompt pass in two halves, the second one layer part behind the first, and the experts' tile
+/// From how many rows on a pair reads one user's prompt pass in two halves, the index trial's minimum kept tokens, and the experts' tile
 /// a cut keeps whole. The words are those of two passes. A narrower pass loses more by reading its experts twice than it waits for the link:
 /// on two M5 Ultra halves cost 10 ms at 1,200 rows and saved 23 at 2,000 and 63 at 3,500; between the first two the line crosses at 1,450.
-pub var halves: struct { from: c_int = 1536, tile: c_int = 64 } = .{};
+/// Halves that read the experts together (`once_from`) save 9 ms at 1,000 and at 1,200 rows and nothing at 900.
+pub var halves: struct { from: c_int = 1536, once_from: c_int = 960, tile: c_int = 64, index_from: u32 = 32768 } = .{};
+
+fn cutFrom(once: bool) c_int {
+    return if (once) @min(halves.from, halves.once_from) else halves.from;
+}
+
+test "hy41_tp read once: passes are cut from 960 rows on, without it from 1,536" {
+    try std.testing.expectEqual(@as(c_int, 960), cutFrom(true));
+    try std.testing.expectEqual(@as(c_int, 1536), cutFrom(false));
+}
 
 /// Where a prompt pass is cut in two, or null: at the end of a token group and of a tile, counted from the group its rows begin in.
-fn cutOf(r: *const run.Run, c: *const Ctx, uneven: bool) ?c_int {
-    if (!c.tp.active() or r.slots != 1 or uneven or !submits or r.rows < halves.from) return null;
+fn cutOf(r: *const run.Run, c: *const Ctx, once: bool, uneven: bool) ?c_int {
+    if (!c.tp.active() or r.slots != 1 or uneven or !submits or r.rows < cutFrom(once)) return null;
     if (r.logits == .all_rows or r.want_hidden or r.capture_layers.len > 0) return null;
     const tile = halves.tile;
     const before: c_int = @intCast(c.positions[0] % config.pool);
@@ -506,7 +530,9 @@ const Flow = struct {
             a = .{ .x = try facts.lastOf(lg, a.x), .h = try facts.lastOf(lg, a.h), .gates = try facts.lastOf(lg, a.gates) };
         }
         var picked: ?A = null;
-        const read = try f.sum(lg, try attn.attention(cfg, &l.attention, lg, &f.rows, &in.held, a.x, &picked), a.h, switch (l.mlp) {
+        // Use the start of the entire pass for both halves. A tail reads only the last token.
+        const share = f.w.index_share and f.link == .hops and !tail and f.r.positions[0] >= halves.index_from;
+        const read = try f.sum(lg, try attn.attention(cfg, &l.attention, lg, &f.rows, &in.held, a.x, &picked, share), a.h, switch (l.mlp) {
             .dense => null,
             .experts => |*e| e.next(lg, a.x, &f.rows),
         });
@@ -545,6 +571,33 @@ const Flow = struct {
         var lg = f.g.scope();
         defer lg.deinit();
         try f.feedForwardIn(&lg, i);
+    }
+
+    /// Two attention sums followed by two feed-forward sums. Keep this order even
+    /// when a local fast path declines. cutOf excluded captures and mixed requests.
+    fn feedTogether(a: *Flow, b: *Flow, i: usize) !void {
+        const layer = &a.w.layers[i];
+        const experts = switch (layer.mlp) {
+            .dense => {
+                try a.feedForward(i);
+                return b.feedForward(i);
+            },
+            .experts => |*e| e,
+        };
+        var g = a.g.scope();
+        defer g.deinit();
+        const cfg = a.w.cfg;
+        const eps = streams.epsOf(cfg);
+        const first = try streams.enter(&g, a.x, &layer.mlp_site, eps);
+        const second = try streams.enter(&g, b.x, &layer.mlp_site, eps);
+        const own = try read_trial.products(&g, cfg, experts, first.x, second.x) orelse [2]A{
+            try ff.experts(&g, cfg, experts, first.x, &a.rows),
+            try ff.experts(&g, cfg, experts, second.x, &b.rows),
+        };
+        for ([_]*Flow{ a, b }, [_]fast.hc.Entered{ first, second }, own) |flow, m, part| {
+            const y = try flow.sum(&g, part, m.h, null);
+            try flow.pass(.{ .h = m.h, .gates = m.gates, .y = y, .norm = layer.mlp_out });
+        }
     }
 
     /// Layer `i` as far as its caches. The rows go no further.

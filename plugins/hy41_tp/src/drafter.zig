@@ -196,6 +196,18 @@ pub fn history(g: *Graph, cached: A, picks: ?A, past: u32) !A {
     return g.take(cached, try g.concat(&.{ picked, try g.arange(@floatFromInt(own * pool), @floatFromInt(past), 1, .int32) }, 0), 0);
 }
 
+/// The tokens that `history` reads of a layer with `picks`, for `out`, which has room for `pool` more than all groups of `picks`. How many.
+pub fn tokensRead(out: []i32, picks: []const i32, past: u32) usize {
+    const own = (past - 1) / pool;
+    const groups = picks[0..@min(picks.len, own)];
+    for (groups, 0..) |p, i| for (out[i * pool ..][0..pool], 0..) |*o, k| {
+        o.* = p * pool + @as(i32, @intCast(k));
+    };
+    const rest = past - own * pool;
+    for (out[groups.len * pool ..][0..rest], own * pool..) |*o, at| o.* = @intCast(at);
+    return groups.len * pool + rest;
+}
+
 /// `history` behind `past` tokens and `kept` more, i32 `[1]` on the GPU, of which there are `most` at most: as many rows as there can be, those that are
 /// read in front, and by how much that is too long. Null where the number of picks read hangs on `kept`.
 pub fn longest(g: *Graph, cached: A, picks: ?A, past: u32, kept: A, most: u32) !?struct { rows: A, less: A } {

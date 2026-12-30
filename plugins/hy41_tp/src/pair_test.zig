@@ -41,10 +41,14 @@ pub const Pair = struct {
     second: anyerror!void = {},
     done: bool = false,
 
+    loading: bool = false,
+
     var current: *Pair = undefined;
 
     /// Both from the whole pack, or each from a pack with the part of rank `parts[rank]`.
     pub fn open(p: *Pair, format: fixture.Format, parts: ?[2]u32) !void {
+        p.loading = true;
+        defer p.loading = false;
         for (&p.ranks, 0..) |*b, rank| {
             errdefer if (rank == 1) p.ranks[0].close();
             try b.open(format, &.{ .ctx = p, .rank = @intCast(rank), .world_size = 2, .all_sum = &sum, .all_gather = &gather }, if (parts) |r| .{ .rank = r[rank], .size = 2 } else null);
@@ -65,6 +69,8 @@ pub const Pair = struct {
 
     fn meet(ctx: ?*anyopaque, x: abi.Array, out: *abi.Array, gathers: bool) abi.Verdict {
         const p: *Pair = @ptrCast(@alignCast(ctx.?));
+        // These two loads run in sequence, before the fibers exchange the forward's arrays.
+        if (p.loading and gathers) return Later(true).exchange(ctx, x, out);
         const y = p.join(.{ .ctx = x.ctx }, gathers) catch |e| return .named(.failed, @errorName(e));
         out.* = .{ .ctx = y.ctx };
         return .ok;
@@ -249,6 +255,99 @@ test "hy41_tp: a pair's prompt pass in two halves says what two passes say" {
         const wholes = 1 + 2 * @as(usize, @intFromBool(x[0] > 0)) + 2 + 2 * 6;
         try testing.expectEqual(2 * fixture.layers * wholes + 4 * fixture.layers - 2, p.sums);
     }
+}
+
+test "hy41_tp index share: gather both odd parts and preserve prompt and next six logits" {
+    var p: Pair = .{};
+    try p.open(.{ .bits = 4, .drafts = true }, null);
+    defer p.close();
+    const own = trunk.halves;
+    defer trunk.halves = own;
+    trunk.halves = .{ .from = 64, .tile = 4, .index_from = 24 };
+    for (&p.ranks) |*b| {
+        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
+        m.base.weights.index_share = true;
+    }
+    // The full pass begins at 23. Even its second part must stay local below the threshold.
+    p.job = &Halved(23, 66, 33).job;
+    try p.both();
+    const base = p.gathers - 1; // First forward also asks the other rank.
+    trunk.halves.index_from = 23;
+    try p.both();
+    // Two fully read indexed layers, two gathers each. The tail reads one row.
+    try testing.expectEqual(base + 4, p.gathers);
+    for (&p.ranks) |*b| {
+        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
+        m.base.weights.read_once = true;
+    }
+    p.job = &Halved(20, 64, 32).job;
+    trunk.halves.index_from = 20;
+    try p.both();
+    try testing.expectEqual(base + 4, p.gathers);
+}
+
+test "hy41_tp index share: the two prompt options need separate agreements" {
+    var p: Pair = .{};
+    try p.open(.{ .bits = 4 }, null);
+    defer p.close();
+    for (&p.ranks, 0..) |*b, i| {
+        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
+        m.base.weights.read_once = true;
+        m.base.weights.index_share = i == 1;
+    }
+    p.job = &Halved(0, 90, 48).alone;
+    try p.both();
+    for (&p.ranks) |*b| {
+        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
+        try testing.expect(m.base.weights.read_once);
+        try testing.expect(!m.base.weights.index_share);
+    }
+}
+
+test "hy41_tp read once: a single vote leaves both ranks with staggered sums" {
+    var p: Pair = .{};
+    try p.open(.{ .bits = 4 }, null);
+    defer p.close();
+    const own = trunk.halves;
+    defer trunk.halves = own;
+    trunk.halves = .{ .from = 64, .tile = 4 };
+    for (&p.ranks, 0..) |*b, i| {
+        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
+        m.base.weights.read_once = i == 0;
+    }
+    p.job = &Halved(0, 90, 48).alone;
+    try p.both();
+    for (&p.ranks) |*b| {
+        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
+        try testing.expect(!m.base.weights.read_once);
+    }
+    try testing.expectEqualSlices(c_int, &.{ 48, 48, 42 }, p.widths[2 * fixture.layers ..][0..3]);
+}
+
+test "hy41_tp read once: both halves reach the experts together and keep the prompt and six following rows bit for bit" {
+    var p: Pair = .{};
+    try p.open(.{ .bits = 4, .drafts = true }, null);
+    defer p.close();
+    const own = trunk.halves;
+    defer trunk.halves = own;
+    trunk.halves = .{ .from = 64, .tile = 4 };
+    for (&p.ranks) |*b| {
+        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
+        m.base.weights.read_once = true;
+    }
+    // The tiny pack uses the portable products. The sums must follow the same order even on refusal.
+    p.job = &Halved(0, 90, 48).job;
+    try p.both();
+    p.job = &Halved(23, 66, 33).job;
+    try p.both();
+    p.job = &Halved(0, 90, 48).alone;
+    try p.both();
+    const before = 2 * fixture.layers;
+    try testing.expectEqual(before + 4 * (fixture.layers - 1) + 2, p.sums);
+    for (0..fixture.layers - 1) |i| {
+        try testing.expectEqualSlices(c_int, &.{ 48, 42, 48, 42 }, p.widths[before + 4 * i ..][0..4]);
+    }
+    try testing.expectEqualSlices(c_int, &.{ 1, 1 }, p.widths[p.sums - 2 .. p.sums]);
 }
 
 test "hy41_tp: while one half's sum is on the link the GPU has the other half's work, and a narrow pass stays whole" {
@@ -579,4 +678,92 @@ test "hy41_tp: a launch that another is put behind is computed with it" {
     const first = try g.square(try g.ones(&.{ 2, 8 }, .float32));
     try ops.eval(try fast.experts.behindShared(&g, try g.square(try g.ones(&.{ 2, 8 }, .float32)), first));
     try testing.expect(!mlx.arrayIsAvailable(first));
+}
+
+test "hy41_tp one experts: disagreeing switches refuse the load by name" {
+    const Different = struct {
+        fn gather(_: ?*anyopaque, _: abi.Array, out: *abi.Array) callconv(.c) abi.Verdict {
+            out.ctx = mlx.mlx_array_new_data(&[_]i32{ 0, 1 }, &.{2}, 1, .int32).ctx;
+            return .ok;
+        }
+    };
+    for ([_]bool{ false, true }) |one| {
+        fast.experts.test_one = one;
+        defer fast.experts.test_one = null;
+        var b: Bench = undefined;
+        b.open(.{}, &.{ .world_size = 2, .all_sum = &Later(false).exchange, .all_gather = &Different.gather }, null) catch |err| {
+            try testing.expectEqual(error.HY41TP_ONE_EXPERTS_Mismatch, err);
+            continue;
+        };
+        b.close();
+        return error.AcceptedDifferentLayouts;
+    }
+}
+
+test "hy41_tp one experts: a whole or cut rank holds and bills only blocks" {
+    const machine = kit.system.memoryOverrides();
+    const was = machine.*;
+    defer machine.* = was;
+    machine.device_working_set = 1 << 40;
+    bill.matrix_unit = true;
+    defer bill.matrix_unit = null;
+    fast.experts.test_one = true;
+    defer fast.experts.test_one = null;
+    for ([_]?[2]u32{ null, .{ 0, 1 } }) |parts| {
+        var p: Pair = .{};
+        try p.open(.{ .bits = 4, .released = true }, parts);
+        defer p.close();
+        for (&p.ranks, 0..) |*b, rank| {
+            const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
+            const parsed = &b.t.parsed;
+            var path: [std.fs.max_path_bytes]u8 = undefined;
+            const dir = path[0..try b.tmp.dir.realPath(testing.io, &path)];
+            const h = try bill.held(testing.io, testing.allocator, dir, parsed, @intCast(rank));
+            try testing.expectEqual(0, bill.copied.load(.monotonic));
+            try testing.expectEqual(h.all, try bill.rankBytes(testing.io, testing.allocator, dir, parsed, @intCast(rank)));
+            const c = config.of(parsed);
+            const made = c.engram_layer_ids.len * (8 * (2 * c.hashHeads() + 3) + 4) + 3 * 4 * c.qk_rope_head_dim / 2;
+            try testing.expectEqual(h.all + made, try heldBytes(&m.weights));
+            for (m.base.weights.layers) |*layer| if (layer.mlp == .experts) {
+                try testing.expect(layer.mlp.experts.blocks_only);
+                try testing.expect(layer.mlp.experts.blocks == null);
+            };
+        }
+    }
+}
+
+test "hy41_tp one experts: CPU refusal reads the original words from only blocks" {
+    const machine = kit.system.memoryOverrides();
+    const was = machine.*;
+    defer machine.* = was;
+    machine.device_working_set = 1 << 40;
+    bill.matrix_unit = true;
+    defer bill.matrix_unit = null;
+    defer fast.experts.test_one = null;
+    const stream = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(stream);
+    var g = ops.Graph.init(testing.allocator, stream);
+    defer g.deinit();
+    var want: A = undefined;
+    for ([_]bool{ false, true }) |one| {
+        fast.experts.test_one = one;
+        var b: Bench = undefined;
+        try b.open(.{ .bits = 4, .released = true }, null, null);
+        defer b.close();
+        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
+        try testing.expectEqual(one, m.base.weights.layers[1].mlp.experts.blocks_only);
+        var caches = [_]driver.Cache{try reference.newCache()};
+        defer caches[0].deinit();
+        const y = try b.together(&g, &caches, &.{0}, 7, &.{});
+        try ops.eval(y);
+        if (!one) {
+            want = y;
+        } else {
+            const same = try g.call(mlx.mlx_array_equal, .{ want, y, false });
+            try ops.eval(same);
+            var yes: bool = undefined;
+            try mlx.check(mlx.mlx_array_item_bool(&yes, same));
+            try testing.expect(yes);
+        }
+    }
 }

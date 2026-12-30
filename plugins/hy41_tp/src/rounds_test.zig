@@ -313,7 +313,8 @@ const Run = struct {
         for (&history, own.d.facts.targets, trail.picks) |*h, layer, p| {
             const kv = r.caches[u].kv.entries[layer].key_view;
             const sh = ops.shape(kv);
-            const picks = if (p) |x| try g.sliceAxis(x, 0, ops.shape(x)[0] - 1, ops.shape(x)[0]) else null;
+            const last = trail.from + @as(c_int, @intCast(trail.rows));
+            const picks = if (p) |x| try g.sliceAxis(x, 0, last - 1, last) else null;
             h.* = try drafter.history(&g, try g.reshape(kv, &.{ sh[2], sh[3] }), picks, @intCast(at));
         }
         const rows = ops.shape(trail.hidden)[0];
@@ -1455,6 +1456,38 @@ test "hy41_tp: two ranks run the same draft rounds of 17, 24 and 32 requests tha
     try p.both();
 }
 
+/// Rounds of 5, 17 and 32 requests, texts with picks among them. What is begun behind each must be what the drafter guesses for one alone.
+fn placing(b: *Bench, host: bool) !void {
+    var r: Run = undefined;
+    try open(&r, b, everyone.len, 40);
+    defer r.end();
+    try r.trust();
+    for ([_]usize{ 5, 5, 17, 32, 32 }) |n| {
+        const was = forms.count.host_places;
+        try testing.expect(try r.play(.{ .who = everyone[0..n] }));
+        try testing.expectEqual(host, forms.count.host_places > was);
+        for (everyone[0..n]) |u| {
+            const x = r.m.rounds.?.trails.get(r.slots[u]).?.begun.?;
+            const each: usize = @intCast(ops.shape(x.made.ids)[1]);
+            try ops.eval(x.made.ids);
+            const ids = (mlx.mlx_array_data_int32(x.made.ids) orelse return error.NoData)[x.row * each ..][0..each];
+            for (ids, r.texts[u].guesses[r.at[u]][0..each]) |id, want| try testing.expectEqual(want, @as(u32, @intCast(id)));
+        }
+    }
+}
+
+test "hy41_tp places: a group drafts the same from the host's places and from the GPU's" {
+    const was = forms.own();
+    defer forms.set(was);
+    for ([_]bool{ true, false }) |host| {
+        var b: Bench = undefined;
+        try b.open(.{ .drafts = true }, null, null);
+        defer b.close();
+        forms.set(if (host) forms.every else forms.every & ~forms.mask(&.{.host_places}));
+        try placing(&b, host);
+    }
+}
+
 test "hy41_tp: a group whose drafts are always wrong goes on without the drafter, tries again and stays with drafts that are right" {
     var b: Bench = undefined;
     try b.open(.{ .drafts = true }, null, null);
@@ -2077,7 +2110,7 @@ const Stacked = struct {
             .draw_fused => null, // This stack leaves all sampling to the host.
             // The host draws the tokens of a sampled round, so nothing can stand behind them.
             .behind => if (x.drawn) null else b.gap.drafted == a.gap.drafted + x.users,
-            .mix_unroll, .two_parts, .few_splits, .short_path, .wide_router, .drafter_behind, .step_prices => null,
+            .mix_unroll, .two_parts, .few_splits, .short_path, .wide_router, .drafter_behind, .step_prices, .host_places => null,
         };
     }
 

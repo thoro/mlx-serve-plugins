@@ -181,7 +181,7 @@ pub fn put(cfg: *const Config, m: *const Attention, c: *const Ctx, cache: kit.ab
 
 /// This rank's part of the attention over the rows `x` `[rows, hidden]`, before the ranks' sum. They are the newest of what `held` holds.
 /// `picked` takes the rows' `indexer.picks`.
-pub fn attention(cfg: *const Config, m: *const Attention, g: *Graph, rows: *const facts.Rows, held: *const Held, x: A, picked: *?A) !A {
+pub fn attention(cfg: *const Config, m: *const Attention, g: *Graph, rows: *const facts.Rows, held: *const Held, x: A, picked: *?A, share_index: bool) !A {
     const angles = if (m.index != null) rows.indexed else rows.window;
     const keys = held.kept[0..rows.users];
     const beside = held.kept[rows.users..];
@@ -189,7 +189,7 @@ pub fn attention(cfg: *const Config, m: *const Attention, g: *Graph, rows: *cons
     const ready = held.q orelse try query(cfg, m, g, rows, x);
     const q_low = held.low orelse if (ready == null) try normed(cfg, m, g, try m.q_a.times(g, x), x) else x;
     // Without picks nothing reads the query here.
-    const picks = if (m.index) |*i| try indexer.picks(cfg, i, g, rows, beside, x, q_low, held.low != null) else null;
+    const picks = if (m.index) |*i| try indexer.picks(cfg, i, g, rows, beside, x, q_low, held.low != null, if (share_index) held.c.tp else null) else null;
     picked.* = picks;
     const reads = try g.a.alloc(fast.attn.Row, rows.tokens.len);
     defer g.a.free(reads);

@@ -41,6 +41,9 @@ pub const Form = enum(u5) {
     wide_router = 22,
     /// Rounds of 5 to 32 users with a temperature: the next drafts are drawn at a round's end (`Rounds.drawAhead`).
     drafter_behind = 26,
+    /// Which rows of a long text a block of drafts reads: the host works that out for all requests and layers together, where it can read the picks
+    /// already. It took the GPU six small launches a request and layer. The same rows (`Rounds.places`).
+    host_places = 23,
 
     pub fn variable(f: Form) [:0]const u8 {
         return switch (f) {
@@ -61,6 +64,7 @@ pub const Form = enum(u5) {
             .short_path => "HY41TP_SHORT_PATH",
             .wide_router => "HY41TP_WIDE_ROUTER",
             .drafter_behind => "HY41TP_DRAFTER_BEHIND",
+            .host_places => "HY41TP_HOST_PLACES",
         };
     }
 };
@@ -173,6 +177,8 @@ pub const Count = struct {
     /// Fused proposal depths and settlement calls.
     draw_picks: u64 = 0,
     draw_checks: u64 = 0,
+    /// Layers of requests whose places came from the host.
+    host_places: u64 = 0,
 
     pub fn since(n: Count, was: Count) Count {
         var out: Count = undefined;

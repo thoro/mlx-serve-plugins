@@ -127,6 +127,7 @@ pub const Bench = struct {
         var why: abi.Verdict = .{};
         b.t.model = table.load(&.{ .model_dir = .of(dir), .dir = &mem.packDir(), .parsed = &b.t.parsed, .stream = .{ .ctx = b.g.s.ctx }, .dist = dist }, &why) orelse {
             if (std.mem.eql(u8, why.why.slice(), "WeightLayout")) return error.WeightLayout;
+            if (std.mem.eql(u8, why.why.slice(), "HY41TP_ONE_EXPERTS_Mismatch")) return error.HY41TP_ONE_EXPERTS_Mismatch;
             std.debug.print("the load failed: {s}\n", .{why.why.slice()});
             return error.LoadFailed;
         };
@@ -645,17 +646,23 @@ test "hy41_tp gpu forward: a load without room for the experts' blocks says the 
     const machine = kit.system.memoryOverrides();
     const was = machine.*;
     defer machine.* = was;
-    var benches: [2]Bench = undefined;
+    const readers = @import("fast/experts.zig");
+    defer readers.test_one = null;
+    var benches: [3]Bench = undefined;
     var opened: usize = 0;
     defer for (benches[0..opened]) |*b| b.close();
-    for (&benches, [_]u64{ 1 << 40, 1 << 30 }, [_]bool{ true, false }) |*b, bytes, on| {
+    for (&benches, [_]u64{ 1 << 40, 1 << 30, 1 << 40 }, [_]bool{ true, false, false }) |*b, bytes, on| {
+        readers.test_one = opened == 2;
         machine.device_working_set = bytes;
         try b.openOn(mlx.gpuStream(), .{ .bits = 4, .released = true, .wide = true }, null, null);
         opened += 1;
         const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
-        for (m.base.weights.layers) |*layer| if (layer.mlp == .experts) try testing.expectEqual(on, layer.mlp.experts.blocks != null);
+        for (m.base.weights.layers) |*layer| if (layer.mlp == .experts) {
+            try testing.expectEqual(on, layer.mlp.experts.blocks != null);
+            try testing.expectEqual(opened == 3, layer.mlp.experts.blocks_only);
+        };
     }
-    var caches: [2][3]driver.Cache = undefined;
+    var caches: [3][3]driver.Cache = undefined;
     for (&caches) |*cs| for (cs) |*c| {
         c.* = try newCache();
     };
@@ -664,13 +671,15 @@ test "hy41_tp gpu forward: a load without room for the experts' blocks says the 
         var g = benches[0].g.scope();
         defer g.deinit();
         const with = try benches[0].together(&g, &caches[0], call[0], call[1], &.{});
-        const without = try benches[1].together(&g, &caches[1], call[0], call[1], &.{});
-        const same = try g.call(mlx.mlx_array_equal, .{ with, without, false });
-        try ops.eval(same);
-        var yes: bool = undefined;
-        try mlx.check(mlx.mlx_array_item_bool(&yes, same));
-        errdefer std.debug.print("{d} rows of {d} users\n", .{ call[1], call[0].len });
-        try testing.expect(yes);
+        for (benches[1..], caches[1..]) |*b, *cs| {
+            const without = try b.together(&g, cs, call[0], call[1], &.{});
+            const same = try g.call(mlx.mlx_array_equal, .{ with, without, false });
+            try ops.eval(same);
+            var yes: bool = undefined;
+            try mlx.check(mlx.mlx_array_item_bool(&yes, same));
+            errdefer std.debug.print("{d} rows of {d} users\n", .{ call[1], call[0].len });
+            try testing.expect(yes);
+        }
     }
 }
 

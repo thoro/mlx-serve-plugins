@@ -127,13 +127,22 @@ fn pooled(g: *Graph, w: *const fast.indexer.Weights, x: A, open: A, angles: A, e
 /// The groups each row reads beside its own, i32 `[rows, best]`, ascending, -1 behind them where it has fewer; null while no row has more than
 /// it may read. `caches` hold the users' index rows, `q_low` the attention's normed query latents. `behind`: of one
 /// user, whose cache is read behind the two products, so that its append runs beside them (`attention.Long`).
-pub fn picks(cfg: *const Config, m: *const Indexer, g: *Graph, rows: *const Rows, caches: []const A, x: A, q_low: A, behind: bool) !?A {
+/// For one part of a long prompt `split` gives the pair that will pick its rows and exchange the IDs.
+pub fn picks(cfg: *const Config, m: *const Indexer, g: *Graph, rows: *const Rows, caches: []const A, x: A, q_low: A, behind: bool, split: ?weights.Tp) !?A {
     const best = cfg.index_topk / pool - 1;
     if (!picking(cfg, rows)) return null;
     const q = try m.query.times(g, q_low);
     const share = try m.heads.times(g, x);
     const tied = [1]A{if (behind) try facts.after(g, caches[0], &.{ q, share }) else .{}};
     const index = if (behind) &tied else caches;
+    if (split) |tp| {
+        std.debug.assert(tp.world_size == 2 and rows.users == 1 and rows.tokens.len >= 2);
+        const part = try owned(g, q, share, index[0], rows.tokens, rows.indexed, best, tp.rank);
+        // This exchange is required on both ranks, even when the local kernel declined.
+        // The attention sum depends on the returned IDs. No separate wait on the host.
+        const all = try weights.exchanged(g, tp, part);
+        return try unpad(g, try facts.landed(g, all, part, part), rows.tokens.len);
+    }
     const tokens = try rows.seated(g);
     defer g.a.free(tokens);
     const out = try g.a.alloc(A, rows.parts());
@@ -158,6 +167,34 @@ pub fn picks(cfg: *const Config, m: *const Indexer, g: *Graph, rows: *const Rows
         o.* = try g.concat(each, 0);
     }
     return try g.concat(out, 0);
+}
+
+/// One contiguous part of a single prompt. Keep the projections at their original
+/// widths and every query's absolute position, including on the second rank.
+fn owned(g: *Graph, q: A, share: A, keys: A, tokens: []const Token, angles: A, best: usize, rank: usize) !A {
+    const n = tokens.len;
+    const cut = (n + 1) / 2;
+    const from = if (rank == 0) 0 else cut;
+    const to = if (rank == 0) cut else n;
+    const some = tokens[from..to];
+    const query = try g.sliceAxis(q, 0, @intCast(from), @intCast(to));
+    const heads = try g.sliceAxis(share, 0, @intCast(from), @intCast(to));
+    const turn = try g.sliceAxis(angles, 0, @intCast(from), @intCast(to));
+    const ids = result: {
+        if (best == fast.indexer.best and fast.indexer.needed(some, best)) {
+            if (try fast.indexer.picks(g, query, heads, &.{keys}, some, turn)) |y| break :result y;
+            declined.note(.picks, fast.indexer.picksRefusal(g.s, query, heads, &.{keys}, some, turn));
+        }
+        break :result try chosen(g, query, heads, keys, some, turn, best);
+    };
+    // Both messages need the same size. Only an odd width needs one trailing row.
+    if (some.len == cut) return ids;
+    return g.concat(&.{ ids, try g.sliceAxis(ids, 0, 0, 1) }, 0);
+}
+
+fn unpad(g: *Graph, both: A, n: usize) !A {
+    if (n % 2 == 0) return both;
+    return g.sliceAxis(both, 0, 0, @intCast(n));
 }
 
 /// Whether `picks` makes any for `rows`.
@@ -201,4 +238,60 @@ fn chosen(g: *Graph, q: A, share: A, held: A, tokens: []const Token, angles: A, 
     const last = try g.fromSlice(i32, &.{groups}, &.{1});
     const sorted = try g.call(mlx.mlx_sort_axis, .{ try g.where(try g.less(try g.takeAlong(cost, top, 1), never), top, last), 1 });
     return g.where(try g.less(sorted, last), sorted, try g.fromSlice(i32, &.{-1}, &.{1}));
+}
+
+test "hy41_tp index share: every portable pick including tied scores and short rows" {
+    const tk = @import("fast/testkit.zig");
+    const t = std.testing;
+    var g = Graph.init(t.allocator, tk.stream());
+    defer g.deinit();
+    var host = tk.Host.init(109);
+    defer host.deinit();
+    const n = 33;
+    const best = 7;
+    var tokens: [n]Token = undefined;
+    for (&tokens, 0..) |*v, i| v.* = .{ .user = 0, .at = @intCast(12 + i) };
+    const q = try tk.bf16Array(&g, try host.normal(n * 16 * 128, 1), &.{ n, 2048 });
+    const keys = try tk.bf16Array(&g, try host.normal(48 * 128, 1), &.{ 1, 1, 48, 128 });
+    const angles = try g.fromSlice(f32, try host.angles(n), &.{ n, 64 });
+    for ([_]f32{ 0, 1 }) |scale| {
+        const heads = try tk.bf16Array(&g, try host.normal(n * 16, scale), &.{ n, 16 });
+        const want = try chosen(&g, q, heads, keys, &tokens, angles, best);
+        try expectOwned(&g, q, heads, keys, &tokens, angles, best, want);
+    }
+}
+
+test "hy41_tp gpu index share: every wide pick with both ranks and uneven tiles" {
+    const tk = @import("fast/testkit.zig");
+    const timing = @import("fast/timing.zig");
+    try tk.needNax();
+    var root = Graph.init(std.testing.allocator, mlx.gpuStream());
+    defer root.deinit();
+    var host = tk.Host.init(109);
+    defer host.deinit();
+    for ([_][2]u32{ .{ 32768, 768 }, .{ 45000, 1024 }, .{ 45003, 1021 }, .{ 46024, 1027 }, .{ 100000, 960 } }) |case| {
+        var g = root.scope();
+        defer g.deinit();
+        const pos = case[0];
+        const n: c_int = @intCast(case[1]);
+        const tokens = try host.alloc(Token, case[1]);
+        for (tokens, 0..) |*v, i| v.* = .{ .user = 0, .at = pos + @as(u32, @intCast(i)) };
+        const q = try timing.normal(&g, &.{ n, 2048 }, .bfloat16, 1);
+        const keys = try timing.normal(&g, &.{ 1, 1, @intCast(pos + case[1]), 128 }, .bfloat16, 1);
+        const angles = try g.fromSlice(f32, try host.angles(case[1]), &.{ n, 64 });
+        const heads = try timing.normal(&g, &.{ n, 16 }, .bfloat16, 1);
+        const want = (try fast.indexer.picks(&g, q, heads, &.{keys}, tokens, angles)) orelse return error.Declined;
+        try expectOwned(&g, q, heads, keys, tokens, angles, fast.indexer.best, want);
+    }
+}
+
+fn expectOwned(g: *Graph, q: A, heads: A, keys: A, tokens: []const Token, angles: A, best: usize, want: A) !void {
+    const a = try owned(g, q, heads, keys, tokens, angles, best, 0);
+    const b = try owned(g, q, heads, keys, tokens, angles, best, 1);
+    try std.testing.expectEqualSlices(c_int, shape(a), shape(b));
+    const got = try unpad(g, try g.concat(&.{ a, b }, 0), tokens.len);
+    try kit.mlx_ops.evalMany(&.{ want, got });
+    const count = tokens.len * best;
+    try std.testing.expectEqualSlices(c_int, shape(want), shape(got));
+    try std.testing.expectEqualSlices(i32, mlx.mlx_array_data_int32(want).?[0..count], mlx.mlx_array_data_int32(got).?[0..count]);
 }
