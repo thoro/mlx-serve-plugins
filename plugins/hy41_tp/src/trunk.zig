@@ -1,6 +1,6 @@
 //! Hy4.1-flash's text forward. A rank of a pair holds half the heads, inner widths, table rows and vocabulary (`config.cutOf`). The ranks meet
 //! in one exchange of Engram rows, two sums a layer, each needing the one before it, and a gather of the logits. Between those both have the
-//! same streams, so they choose the same tokens and experts. The optional prompt index split also exchanges the picked groups.
+//! same streams, so they choose the same tokens and experts. A long prompt index split also exchanges the picked groups.
 
 const std = @import("std");
 const kit = @import("mlx_serve");
@@ -59,11 +59,6 @@ pub const Trunk = struct {
         tables: []const engram.Table,
         head_site: streams.Site,
         head: weights.Matrix,
-        /// Both ranks must agree before the prompt changes the order of its sums.
-        read_once: bool = false,
-        /// Both ranks can keep this order beyond the original 2,560 rows.
-        read_wide: bool = true,
-        index_share: bool = false,
         /// What a forward and the drafter tell each other, if there is one.
         side: ?*drafter.Side = null,
         /// Where the host offered this forward a round of the writers, and for the forwards inside it (`ride.zig`).
@@ -97,9 +92,7 @@ pub const Trunk = struct {
         row = try g.reshape(row, &.{ n, 1, @intCast(cfg.hidden_size) });
         const open = if (begun) |b| try g.a.dupe(A, b.open) else try indexer.openRows(cfg, &c, &rows);
         defer g.a.free(open);
-        const lead = rows_first and submits and c.tp.active() and w.tables.len > 0 and make == null and begun == null and r.slots == 1 and counts.len == 0 and rows.tokens.len > 8;
-        if (lead) passes_led += 1;
-        const early = lead or (submits and c.tp.active() and w.tables.len > 0 and make != null);
+        const early = submits and c.tp.active() and w.tables.len > 0 and make != null;
         if (submits and !early and begun == null) try facts.handOver(g, open, .{});
         const found: A = if (begun) |b| b.found else if (w.tables.len > 0) try engram.lookup(g, cfg, &c, w.tables, every, taken, if (make) |b| b.past else null, if (early) open else null) else .{};
         // Nothing before the first table reads its vectors, and the ranks must exchange them ahead of the first sum. Handed over, they are ahead.
@@ -107,10 +100,10 @@ pub const Trunk = struct {
         const all: Input = .{ .flat = flat, .row = row, .found = found, .dt = dt };
         const last_row = r.logits == .last_row and !r.want_hidden and r.slots == 1;
         var x: streams.Streams = undefined;
-        const once = read_trial.takes(w.read_once, w.read_wide, n);
-        const narrow = n < cutFrom(true);
+        const once = read_trial.takes(n, ride.agreed) and (!@import("builtin").is_test or n <= halves.through);
+        const narrow = n < halves.from;
         const rides = if (w.riding) |state| narrow and once and state.wants(true) else false;
-        if (cutOf(&r, &c, w.read_once, counts.len > 0, rides)) |cut| {
+        if (cutOf(&r, &c, counts.len > 0, rides)) |cut| {
             const second = [_]u32{c.positions[0] + @as(u32, @intCast(cut))};
             var ctx_a = c;
             var ctx_b = c;
@@ -129,7 +122,6 @@ pub const Trunk = struct {
             defer a.deinit();
             var b: Flow = try .init(g, w, &r, &ctx_b, rows_b, none, try all.part(g, cut, n), .hops);
             defer b.deinit();
-            if (lead) a.due = .{};
             var sent: Sent = .{};
             var both: Halves = .{ .a = &a, .b = &b, .sent = &sent, .last_row = last_row };
             // The layers a round of the writers takes with it; the rest follow here.
@@ -165,7 +157,6 @@ pub const Trunk = struct {
                 try f.begin(b);
                 return .{};
             }
-            if (lead) f.due = .{};
             const first = if (begun) |b| b.layers else 0;
             if (begun) |b| try f.goOn(b);
             var late = begun;
@@ -231,46 +222,29 @@ pub const Trunk = struct {
 /// Whether the GPU gets what is built once `before` layers of this forward and one more are. The result takes what is left. Handing over
 /// every layer of a row alone made its step 0.2 ms longer on two M5 Ultra, and of a few rows a round 0.07 ms.
 fn handsOver(rows: usize, before: usize) bool {
-    return (rows != 1 and !forms.takes(.fourth, rows)) or before % 4 == 0;
+    return rows > forms.most_rows or before % 4 == 0;
 }
 
 test "hy41_tp: one to eight rows hand over their first layer and every fourth behind it, more rows each layer" {
-    defer forms.set(forms.every);
     for (0..42) |i| {
-        for ([_]forms.Mask{ 0, forms.every }) |mask| {
-            forms.set(mask);
-            try std.testing.expectEqual(i % 4 == 0, handsOver(1, i));
-            for ([_]usize{ 2, 8 }) |rows| try std.testing.expectEqual(mask == 0 or i % 4 == 0, handsOver(rows, i));
-            for ([_]usize{ 9, 200 }) |rows| try std.testing.expect(handsOver(rows, i));
-        }
+        for ([_]usize{ 1, 2, 8 }) |rows| try std.testing.expectEqual(i % 4 == 0, handsOver(rows, i));
+        for ([_]usize{ 9, 200 }) |rows| try std.testing.expect(handsOver(rows, i));
     }
 }
 
-/// Whether a prompt's pass sends the tables' rows off before its first layer is built, and that layer's first launch before the rest of it.
-/// The ranks' exchange then runs while the host builds, and no launch in front of the first table waits for it. Set by a trial alone.
-pub var rows_first = false;
-/// Passes that did.
-pub var passes_led: usize = 0;
+/// Cut from 960 rows and share the index behind 32,768 kept tokens. Tests scale
+/// these widths and the maximum joint launch down to the fixture's size.
+pub var halves: struct { from: c_int = 960, through: c_int = fast.experts.max_rows, tile: c_int = 64, index_from: u32 = 32768 } = .{};
 
-/// From how many rows on a pair reads one user's prompt pass in two halves, the index trial's minimum kept tokens, and the experts' tile
-/// a cut keeps whole. The words are those of two passes. A narrower pass loses more by reading its experts twice than it waits for the link:
-/// on two M5 Ultra halves cost 10 ms at 1,200 rows and saved 23 at 2,000 and 63 at 3,500; between the first two the line crosses at 1,450.
-/// Halves that read the experts together (`once_from`) save 9 ms at 1,000 and at 1,200 rows and nothing at 900.
-pub var halves: struct { from: c_int = 1536, once_from: c_int = 960, tile: c_int = 64, index_from: u32 = 32768 } = .{};
-
-fn cutFrom(once: bool) c_int {
-    return if (once) @min(halves.from, halves.once_from) else halves.from;
-}
-
-test "hy41_tp read once: passes are cut from 960 rows on, without it from 1,536" {
-    try std.testing.expectEqual(@as(c_int, 960), cutFrom(true));
-    try std.testing.expectEqual(@as(c_int, 1536), cutFrom(false));
+test "hy41_tp read once: production cut and shared index threshold" {
+    try std.testing.expectEqual(960, halves.from);
+    try std.testing.expectEqual(32768, halves.index_from);
 }
 
 /// Where a prompt pass is cut in two, or null: at the end of a token group and of a tile, counted from the group its rows begin in.
 /// `rides`: a round will ride in it, a narrow one too (`ride.short`).
-fn cutOf(r: *const run.Run, c: *const Ctx, once: bool, uneven: bool, rides: bool) ?c_int {
-    const from = if (rides) @min(ride.short_rows, cutFrom(once)) else cutFrom(once);
+fn cutOf(r: *const run.Run, c: *const Ctx, uneven: bool, rides: bool) ?c_int {
+    const from = if (rides) @min(ride.short_rows, halves.from) else halves.from;
     if (!c.tp.active() or r.slots != 1 or uneven or !submits or r.rows < from) return null;
     if (r.logits == .all_rows or r.want_hidden or r.capture_layers.len > 0) return null;
     const tile = halves.tile;
@@ -628,7 +602,7 @@ const Flow = struct {
         }
         var picked: ?A = null;
         // Use the start of the entire pass for both halves. A tail reads only the last token.
-        const share = f.w.index_share and f.link == .hops and !tail and f.r.positions[0] >= halves.index_from;
+        const share = f.link == .hops and !tail and f.r.positions[0] >= halves.index_from;
         const read = try f.sum(lg, try attn.attention(cfg, &l.attention, lg, &f.rows, &in.held, a.x, &picked, share), a.made(), switch (l.mlp) {
             .dense => null,
             .experts => |*e| e.next(lg, a.x, &f.rows),
@@ -762,7 +736,7 @@ const Flow = struct {
 
     /// Whether the launch that reads the next sum waits for it itself: then nothing may stand between the two.
     fn waits(f: *const Flow) bool {
-        return f.c.tp.active() and (f.rows.tokens.len == 1 or forms.takes(.inside, f.rows.tokens.len)) and f.link == .waits and f.dt == .bfloat16 and fast.waits.on();
+        return f.c.tp.active() and (f.rows.tokens.len == 1 or forms.few(f.rows.tokens.len)) and f.link == .waits and f.dt == .bfloat16 and fast.waits.on();
     }
 
     /// Makes `x.y` an array of the GPU's, if it is a sum that its reader was to wait for: MLX waits for it.

@@ -39,7 +39,7 @@ pub const Streams = struct {
     /// The sublayer's output before its own norm, BF16 `[R, D]`, and that norm's weight F32 `[D]`.
     y: Array,
     norm: Array,
-    /// `y` is the ranks' sum as the link gives it, and its one reader waits for it itself (`waits.zig`). One row, or a few where `forms.Form.inside` says so.
+    /// `y` is the ranks' sum as the link gives it, and its one reader waits for it itself (`waits.zig`). One row, or a few.
     waits: bool = false,
     large: bool = false,
     /// `h` is a buffer that `enter` made and that no launch but the next `enter` reads. That one may write the new streams over it (`in_place`).
@@ -103,7 +103,7 @@ const inputs = [_][*:0]const u8{ "y", "y_norm", "gates_in", "stream_in", "eps" }
 const row_inputs = inputs ++ [_][*:0]const u8{ "fn", "scale", "base", "x_norm", "counter" };
 const row_outputs = [_][*:0]const u8{ "x", "gates", "stream", "parts" };
 pub var row_kernel: l.Kernel = .{ .name = "hy41tp_hc_row", .inputs = &row_inputs, .outputs = &row_outputs, .body = @embedFile("kernels/hc_row.metal") };
-/// For one row, or a few (`forms.Form.again`). It reads `stream_in` after it has written `stream`. MLX gives each output of such a launch a buffer of its own (`CustomKernel::eval_gpu`).
+/// For one row, or a few. It reads `stream_in` after it has written `stream`. MLX gives each output of such a launch a buffer of its own (`CustomKernel::eval_gpu`).
 pub var row_one_kernel: l.Kernel = .{ .name = "hy41tp_hc_row_one", .inputs = &row_inputs, .outputs = &row_outputs, .body = @embedFile("kernels/hc_row_one.metal") };
 const five_outputs = row_outputs ++ [_][*:0]const u8{"coeff"};
 /// The same, whose last threadgroup also gives `coeff`.
@@ -120,10 +120,8 @@ pub const rows_prologue = waits.replaced(waits.prologue, "mlxserve_wait_get(y, 4
 fn ofRows(comptime text: []const u8) [:0]const u8 {
     return waits.replaced(text, waits.prologue, rows_prologue, 1);
 }
-/// `row_kernel` and `row_one_kernel` that wait for `y`, for a few rows.
-pub var rows_wait_kernel: l.Kernel = .{ .name = "hy41tp_hc_rows_wait", .inputs = &row_inputs, .outputs = &row_outputs, .body = rows_wait_text, .header = waits.header };
+/// `row_one_kernel` that waits for `y`, for a few rows.
 pub var rows_again_wait_kernel: l.Kernel = .{ .name = "hy41tp_hc_rows_again_wait", .inputs = &row_inputs, .outputs = &row_outputs, .body = rows_again_wait_text, .header = waits.header };
-pub const rows_wait_text = ofRows(waits.waiting(@embedFile("kernels/hc_row.metal"), "const uint lane = thread_index_in_simdgroup", &.{.{ "y[row * D + d]", "landed[d]", 2 }}));
 pub const rows_again_wait_text = ofRows(row_wait_text);
 
 /// `row_five_kernel` that waits for `y`, and behind its NT threadgroups those of q_a's and kv_a's products of the five rows (`five.metal`). Metal
@@ -220,7 +218,7 @@ pub fn enterBy(g: *Graph, x: Streams, site: *const Site, eps: Eps, by: Form) !En
             const at: l.Grid = .{ .grid = .{ slices * 256, l.filled(eights, slices, l.gpuCores()), 1 }, .group = 256 };
             const args = [_]Array{ x.y, x.norm, x.gates, x.h, e, site.mixes };
             // Measured with Hy4.1's streams, in 16 slices and in 4.
-            const unrolled = (x.large or (prompt_pairs and r > round_most)) and (slices == 16 or slices == 4) and d == 3072 and mix == 2 * mult and forms.on(.mix_unroll);
+            const unrolled = (x.large or (prompt_pairs and r > round_most)) and (slices == 16 or slices == 4) and d == 3072 and mix == 2 * mult;
             const mixed: [2]Array = if (in_place and x.own and r > round_most and slices == 4 and d == 3072 and mix == 2 * mult) placed: {
                 placed += 1;
                 break :placed .{ x.h, (try l.launch(g, &place_kernel, &args, at, &ints, 1, .{parts}))[0] };
@@ -242,7 +240,7 @@ fn rowLaunch(comptime five: bool, g: *Graph, x: Streams, site: *const Site, e: A
     const at: l.Grid = .{ .grid = .{ cut.slices * cut.threads, l.filled(r, cut.slices, l.gpuCores()), 1 }, .group = cut.threads };
     const few: usize = @intCast(r);
     std.debug.assert(!x.waits or (!five and r <= forms.most_rows));
-    const again = forms.takes(.again, few);
+    const again = forms.few(few);
     if (x.waits) forms.ran(.waited, few);
     if (again) forms.ran(.twice, few);
     const kernel = if (five)
@@ -251,7 +249,8 @@ fn rowLaunch(comptime five: bool, g: *Graph, x: Streams, site: *const Site, e: A
         (if (x.waits) &row_wait_kernel else &row_one_kernel)
     else if (again)
         (if (x.waits) &rows_again_wait_kernel else &row_one_kernel)
-    else if (x.waits) &rows_wait_kernel else &row_kernel;
+    else
+        &row_kernel;
     const outs = [_]l.Out{ .{ &.{ r, d }, .bfloat16 }, .{ &.{ r, 2 * mult }, .float32 }, .{ sh, .float32 }, .{ &.{ r * cut.slices, mix + 1 }, .float32 } };
     return l.launch(g, kernel, &.{ x.y, x.norm, x.gates, x.h, e, site.mixes, site.scale, site.base, site.norm, counter }, at, &.{
         .{ "D", d }, .{ "MIX", mix }, .{ "NT", cut.slices }, .{ "TPG", cut.threads },

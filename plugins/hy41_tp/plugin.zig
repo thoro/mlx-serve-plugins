@@ -74,7 +74,7 @@ pub const Model = struct {
     arena: std.heap.ArenaAllocator,
     rounds: ?rounds.Rounds = null,
     split: kit.host.BufferSplit = .{},
-    /// Whether the ranks know each other's `forms`.
+    /// Whether both ranks reported their draw readiness and trial participation.
     asked: bool = false,
     draw_ready: bool = false,
 
@@ -123,16 +123,16 @@ pub const Model = struct {
                 };
             },
         };
-        if (forms.on(.route)) for (w.layers) |*x| switch (x.mlp) {
+        for (w.layers) |*x| switch (x.mlp) {
             .dense => {},
             .experts => |*e| if (e.narrow) |narrow| {
                 made += fast.experts.makeRoute(&g, narrow, e.bias) catch |err| left("the router of a few rows", err);
                 break;
             },
         };
-        if (forms.on(.chain)) if (m.rounds) |*r| {
+        if (m.rounds) |*r| {
             made += r.makeChain(&g) catch |err| left("the drafter's picks", err);
-        };
+        }
         if (m.rounds) |*r| made += r.makePick(&g) catch |err| no: {
             kit.log.info("hy41_tp: the pick's kernels could not be made ({t}): the first greedy reply compiles them\n", .{err});
             break :no 0;
@@ -158,7 +158,6 @@ pub const Model = struct {
             .model = m,
             .forward = &forward,
             .side = .{ .layers = d.facts.targets, .picks = picks },
-            .sampled = start.sampled(),
             .trace = .init(),
         };
         for (w.layers) |*l| switch (l.mlp) {
@@ -245,14 +244,16 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
     if (m.base.tp.active()) {
         var g = m.weights.scope();
         defer g.deinit();
-        const one: i32 = @intFromBool(fast.experts.oneExperts());
+        const one = loadWord(fast.experts.oneExperts());
         const all = try weights.exchanged(&g, m.base.tp, try g.fromSlice(i32, &.{one}, &.{1}));
         try kit.mlx_ops.eval(all);
         const flags = mlx.mlx_array_data_int32(all) orelse return error.NoData;
-        if (mlx.mlx_array_size(all) != 2 or flags[0] != one or flags[1] != one) return error.HY41TP_ONE_EXPERTS_Mismatch;
+        if (mlx.mlx_array_size(all) != 2) return error.HY41TP_PluginBuild_Mismatch;
+        for (flags[0..2]) |word| if (word >> 1 != one >> 1) return error.HY41TP_PluginBuild_Mismatch;
+        if (flags[0] != one or flags[1] != one) return error.HY41TP_ONE_EXPERTS_Mismatch;
     }
-    fast.experts.loadPromptBlocks();
-    forms.load();
+    forms.agreed = false;
+    forms.draw_ready = false;
     var pack = try kit.weights.load.loadWeightsOpt(std.Io.Threaded.global_single_threaded.io(), gpa, ctx.model_dir.slice(), .{ .shard_experts = true, .nocache = true });
     defer pack.deinit();
     const a = m.arena.allocator();
@@ -260,8 +261,6 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
     var copies: bill.Copies = .here(ctx.parsed, &held);
     const r: weights.Reader = .{ .g = &m.weights, .src = &pack, .cfg = c, .tp = m.base.tp, .blocks = copies.blocks == .on, .blocks_only = copies.blocks == .only };
     m.base.weights = try trunk.load(a, &r, config.silent(ctx.parsed));
-    m.base.weights.read_once = read_once.wanted(if (std.c.getenv("HY41TP_READ_ONCE")) |v| std.mem.span(v) else null);
-    m.base.weights.index_share = read_once.wanted(if (std.c.getenv("HY41TP_INDEX_SHARE")) |v| std.mem.span(v) else null);
     if (config.drafter(ctx.parsed)) |f| try m.draftWith(try .read(a, &r, f));
     const nowMs = kit.util.io_util.nowMsMonotonic;
     const io = std.Io.Threaded.global_single_threaded.io();
@@ -276,14 +275,13 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
         if (x.t.upper == null) copies.head = .no_bound;
     };
     bill.copied.store(copies.bytes(&held), .monotonic);
-    launch.warms = !bill.leftOut("warm");
+    launch.warms = true;
     // The wholes that halves were cut from stay in MLX's pool otherwise, at sizes no forward asks for.
     try mlx.check(mlx.mlx_clear_cache());
     kit.log.info("hy41_tp: kernels {s}; drafter {s}\n", .{ if (launch.ready(s)) "on" else "off, no GPU with a matrix unit", config.draftState(ctx.parsed) });
     if (!start.hooked and m.rounds != null) kit.log.warn("[hy41_tp] built for a server without plain_rounds: no plain step begins early, whatever server loads it\n", .{});
-    if (start.hooked and m.rounds != null) if (start.note(start.read())) |x| kit.log.warn("[hy41_tp] {s}\n", .{x});
     m.makeTexts();
-    if (m.base.tp.active() and forms.on(.draw_fused) and forms.own() & forms.drawn != 0) {
+    if (m.base.tp.active()) {
         if (m.rounds) |*x| {
             var g = m.weights.scope();
             defer g.deinit();
@@ -307,45 +305,32 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
     return m;
 }
 
-/// Asks the other rank, before the first pass, which forms it has on. Not in the load: a worker whose load failed would not answer.
+/// Keep the old one-word collective. Its 0/1 layout votes can never match a tagged build.
+pub fn loadWord(one: bool) i32 {
+    const tag: u32 = (@import("hy41_build").identity << 1) | 0x80000000;
+    return @bitCast(tag | @as(u32, @intFromBool(one)));
+}
+
+/// Only ask about the draw kernels after both loads succeeded.
 fn agree(m: *Model) !void {
     m.asked = true;
     errdefer m.asked = false;
     ride.agreed = trial.wanted();
     // With what the ranks agreed on by then.
-    defer trial.load(&m.base.weights.read_once, &m.base.weights.index_share, &m.base.weights.read_wide, ride.agreed);
+    defer trial.load(ride.agreed);
     if (!m.base.tp.active()) return;
     var g: kit.mlx_ops.Graph = .init(gpa, m.base.s);
     defer g.deinit();
-    // The prompt schedule changes collective order. Negotiate it in the same word,
-    // independently of the round options. An older peer leaves the bit clear.
-    const once: forms.Mask = 1 << 30;
-    const share: forms.Mask = 1 << 29;
-    // A peer may know bit 30 but still stagger the sums past 2,560 rows.
-    const wide: forms.Mask = 1 << 28;
-    // A round rides only where both ranks take the trial's masks: one that did alone would wait for a round its peer never begins.
-    const listens: forms.Mask = 1 << 27;
-    const prompts = once | share | wide | listens;
-    comptime std.debug.assert((forms.every | forms.drawn) & prompts == 0);
-    var local = forms.own() & ~prompts;
-    if (m.base.weights.read_once) {
-        local |= once;
-        if (m.base.weights.read_wide) local |= wide;
-    }
-    if (m.base.weights.index_share) local |= share;
-    if (trial.wanted()) local |= listens;
-    if (!m.draw_ready) local &= ~forms.mask(&.{.draw_fused});
-    const all = try weights.exchanged(&g, m.base.tp, try g.fromSlice(i32, &.{@as(i32, @bitCast(local))}, &.{1}));
+    const ready = 1;
+    const listens = 2;
+    const local: i32 = (if (m.draw_ready) @as(i32, ready) else 0) | (if (ride.agreed) @as(i32, listens) else 0);
+    const all = try weights.exchanged(&g, m.base.tp, try g.fromSlice(i32, &.{local}, &.{1}));
     try kit.mlx_ops.eval(all);
-    var common = forms.every | forms.drawn | prompts;
-    for ((mlx.mlx_array_data_int32(all) orelse return error.NoData)[0..mlx.mlx_array_size(all)]) |w| common &= @bitCast(w);
-    forms.agree(common & ~prompts);
-    m.base.weights.read_once = common & once != 0;
-    m.base.weights.read_wide = common & wide != 0;
-    m.base.weights.index_share = common & share != 0;
+    var common = local;
+    for ((mlx.mlx_array_data_int32(all) orelse return error.NoData)[0..mlx.mlx_array_size(all)]) |w| common &= w;
+    forms.agreed = true;
+    forms.draw_ready = common & ready != 0;
     ride.agreed = common & listens != 0;
-    if (!m.base.weights.read_once) kit.log.info("hy41_tp: HY41TP_READ_ONCE is off on a rank, so on both\n", .{});
-    if (!m.base.weights.index_share) kit.log.info("hy41_tp: HY41TP_INDEX_SHARE is off on a rank, so on both\n", .{});
 }
 
 fn unload(mp: *anyopaque) callconv(.c) void {

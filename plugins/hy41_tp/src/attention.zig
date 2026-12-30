@@ -9,7 +9,6 @@ const declined = @import("declined.zig");
 const weights = @import("weights.zig");
 const indexer = @import("indexer.zig");
 const facts = @import("rows.zig");
-const forms = @import("forms.zig");
 const config = @import("../config.zig");
 const Config = config.Config;
 
@@ -204,7 +203,7 @@ pub fn attention(cfg: *const Config, m: *const Attention, g: *Graph, rows: *cons
     const gate = try m.gate.times(g, x);
     const out = try g.a.alloc(A, rows.parts());
     defer g.a.free(out);
-    const together = rows.large and out.len > 1 and forms.on(.two_parts);
+    const together = rows.large and out.len > 1;
     const calls: []fast.attn.Call = if (together) try g.a.alloc(fast.attn.Call, out.len) else &.{};
     defer g.a.free(calls);
     for (out, 0..) |*o, i| {

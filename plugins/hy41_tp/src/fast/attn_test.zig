@@ -241,7 +241,6 @@ test "hy41_tp attention: fewer splits are the best of those timed, hold every ke
 
 test "hy41_tp gpu attention: fewer splits stay as near to float64, and have today's words where only the simdgroups are fewer" {
     try tk.needNax();
-    defer forms.set(forms.every);
     // Heads, users, rows of each, keys (0: picks), rows beside the call, splits, whether the words are today's.
     const Shape = struct { h: usize, users: usize, per: usize, count: usize, beside: usize, splits: c_int, same: bool };
     for ([_]Shape{
@@ -264,9 +263,9 @@ test "hy41_tp gpu attention: fewer splits stay as near to float64, and have toda
         var kv: [attn.max_users]l.Array = undefined;
         var c = try x.call(&g, kv[0..s.users]);
         c.round = if (s.beside > 0) x.rows.len + s.beside else 0;
-        forms.set(forms.every & ~forms.mask(&.{.few_splits}));
-        const today = try wordsOf(&g, &c);
-        forms.set(forms.every);
+        var plain = c;
+        plain.large = false;
+        const today = try wordsOf(&g, &plain);
         const Seen = struct {
             var splits: c_int = 0;
             fn read(gg: *l.Graph, cc: *const attn.Call, q: l.Array, r: c_int, h: c_int) anyerror![3]l.Array {
@@ -284,7 +283,6 @@ test "hy41_tp gpu attention: fewer splits stay as near to float64, and have toda
 
 test "hy41_tp gpu attention: attn_out on lanes has the words of attn_out, and serves several users' calls of 1, 2, 4 and 16 splits" {
     try tk.needNax();
-    defer forms.set(forms.every);
     const k = &attn.out_lanes_kernel;
     // Heads, users, rows of each, keys (0: picks), whether the lanes serve it.
     const Shape = struct { h: usize, users: usize, per: usize, count: usize, serves: bool = true };
@@ -307,23 +305,30 @@ test "hy41_tp gpu attention: attn_out on lanes has the words of attn_out, and se
         defer g.deinit();
         var kv: [attn.max_users]l.Array = undefined;
         const c = try x.call(&g, kv[0..s.users]);
-        forms.set(0);
-        const today = try wordsOf(&g, &c);
-        forms.set(forms.mask(&.{.short_path}));
-        try t.expectEqualSlices(u16, today, try wordsOf(&g, &c));
+        var plain = c;
+        plain.large = false;
+        const today = try wordsOf(&g, &plain);
+        // Feed identical partials to the long and short output kernels.
+        const Plain = struct {
+            fn read(gg: *l.Graph, cc: *const attn.Call, q: l.Array, r: c_int, h: c_int) anyerror![3]l.Array {
+                var base = cc.*;
+                base.large = false;
+                return attn.partials(gg, &base, q, r, h);
+            }
+        };
+        try t.expectEqualSlices(u16, today, try readBy(&g, &c, &Plain.read));
         // The faults: the sink has no share; two values of each four change places in the sums of 64.
         const own = k.*;
         defer k.* = own;
         k.* = try x.host.faulty(&own, "float total = metal::precise::exp(sink[h] - M);", "float total = 0.0f;");
-        try t.expectEqual(!s.serves, std.mem.eql(u16, today, try wordsOf(&g, &c)));
+        try t.expectEqual(!s.serves, std.mem.eql(u16, today, try readBy(&g, &c, &Plain.read)));
         k.* = try x.host.faulty(&own, "acc += float(v[3]);", "acc += float(v[2]);");
-        try t.expectEqual(!s.serves, std.mem.eql(u16, today, try wordsOf(&g, &c)));
+        try t.expectEqual(!s.serves, std.mem.eql(u16, today, try readBy(&g, &c, &Plain.read)));
     }
 }
 
 test "hy41_tp gpu attention: the KV's rows by 256 threads each have the words of 32, and serve 17 to 384 rows" {
     try tk.needNax();
-    defer forms.set(forms.every);
     var host = tk.Host.init(78);
     defer host.deinit();
     const k = &attn.row_wide_kernel;
@@ -341,9 +346,7 @@ test "hy41_tp gpu attention: the KV's rows by 256 threads each have the words of
             }
         };
         const args = .{ x, norm, angles };
-        forms.set(forms.every & ~forms.mask(&.{.short_path}));
-        const today = try Kept.words(&g, args, 16);
-        forms.set(forms.every);
+        const today = try Kept.words(&g, args, 1);
         try t.expectEqualSlices(u16, today, try Kept.words(&g, args, 16));
         const serves = rows > 16 and rows <= 384;
         for ([_][2][]const u8{ .{ "scale[1] * (v[1] * norm)", "scale[1] * v[1]" }, .{ "sn = rr[ROT / 2 + lane]", "sn = rr[lane]" } }) |f| {

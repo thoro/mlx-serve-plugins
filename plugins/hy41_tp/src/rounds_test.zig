@@ -468,7 +468,7 @@ fn crowd(b: *Bench) !void {
         for ([_]bool{ true, false }) |split| try testing.expect(try r.play(.{ .who = who, .split = split }));
         for (who) |u| try testing.expectEqual(@min(depth, 128 / n), r.ahead(u));
         try testing.expect(try r.play(.{ .who = who, .told = &.{1} }));
-        const want = if (n == 17 and forms.on(.step_prices)) 128 else n + n * @min(depth, 128 / n);
+        const want = if (n == 17) 128 else n + n * @min(depth, 128 / n);
         try testing.expectEqual(want, r.rows);
     }
     // Copies are longer than the drafter's blocks: with them a round reads as many rows as it may.
@@ -728,8 +728,6 @@ const Dice = struct {
 const Drawn = struct {
     const n = 40;
     var sampled: bool = true;
-    /// Rank 1 is not set to begin plain steps.
-    var parted: bool = false;
     var tallies: [2]start.Tally = undefined;
 
     /// One request token by token as the server's serial path runs it, then again by the plugin's steps: the same words and caches.
@@ -750,7 +748,6 @@ const Drawn = struct {
             var dice: Dice = .{ .mask = r.mask, .s = b.g.s, .rank = if (k == 0) 0 else rank };
             var id = r.texts[0].ids[prompts[0]];
             for (&want) |*w| {
-                if (parted) start.set(rank == 0);
                 if (k == 1) {
                     id = try nextOf(&r, 0, id, if (sampled) &dice else null);
                     try testing.expectEqual(w.*, id);
@@ -849,22 +846,6 @@ fn steps(b: *Bench) !void {
     Left.caches[rank] = try Left.hash(&r);
 }
 
-/// The host's rank is set to begin plain steps, the other is not. The host then asks for plain steps, whose drafts nobody would read.
-fn unlike(b: *Bench) !void {
-    var r: Run = undefined;
-    try open(&r, b, 2, 40);
-    defer r.end();
-    const rank = r.m.base.tp.rank;
-    for (0..6) |_| {
-        start.set(rank == 0);
-        if (rank == 0) try testing.expect(hooks.plain_rounds.?(r.m));
-        try testing.expect(try r.play(.{ .who = &.{0}, .cap = 0 }));
-        try testing.expectEqual(0, r.ahead(0));
-    }
-    try testing.expectEqual(false, r.m.rounds.?.alike.?);
-    try testing.expectEqual(0, r.m.rounds.?.records.get(r.slots[0]).?.tally.steps);
-}
-
 /// A long text whose plain steps let the windows' ring caches drop rows.
 const Wraps = struct {
     const n_steps = 24;
@@ -959,12 +940,12 @@ test "hy41_tp: two ranks run the same draft rounds" {
 
 test "hy41_tp: plain steps begun behind the one before say the same, whatever comes in place of the next" {
     if (!start.hooked) return error.SkipZigTest;
-    defer start.set(null);
+    defer unsetLayers();
     defer trunk.submits = true;
     var caches: [2]u64 = undefined;
     // First with nothing handed over before the host asks, then with every fourth layer.
     for ([_]bool{ false, false, true }, 0..) |early, i| {
-        start.set(early);
+        setLayers(if (early) start.most_layers else 0);
         trunk.submits = i > 0;
         var p: Pair = .{ .job = &steps };
         try p.open(.{ .drafts = true }, null);
@@ -972,7 +953,7 @@ test "hy41_tp: plain steps begun behind the one before say the same, whatever co
         try p.both();
         if (!early) {
             if (i == 0) caches = Left.caches else try testing.expectEqualDeep(caches, Left.caches);
-            for (Left.tallies) |x| for (x) |t| try testing.expectEqualDeep(start.Tally{}, t);
+            for (Left.tallies) |x| for (x, [_]u32{ 48, 53, 55, 57, 60, 66, 5 }) |t, n| try testing.expectEqualDeep(start.Tally{ .steps = n }, t);
             continue;
         }
         try testing.expectEqualDeep(caches, Left.caches);
@@ -993,12 +974,10 @@ test "hy41_tp: plain steps begun behind the one before say the same, whatever co
 
 /// How many layers a test's plain steps begin; null: none early.
 fn setLayers(n: ?u32) void {
-    start.set(n != null);
-    start.layers = n orelse start.most_layers;
+    start.layers = n orelse 0;
 }
 
 fn unsetLayers() void {
-    start.set(null);
     start.layers = start.most_layers;
 }
 
@@ -1228,18 +1207,9 @@ test "hy41_tp sampled: two ranks go on from rank 0's draw and say what the seria
     }
 }
 
-test "hy41_tp sampled: ranks set unlike run the steps without beginning any, and one machine alone begins them" {
+test "hy41_tp sampled: one machine alone begins the next step" {
     if (!start.samples) return error.SkipZigTest;
     defer unsetLayers();
-    defer Drawn.parted = false;
-    setLayers(2);
-    Drawn.parted = true;
-    var p: Pair = .{ .job = &Drawn.job };
-    try p.open(.{ .drafts = true }, null);
-    defer p.close();
-    try p.both();
-    for (Drawn.tallies) |t| try testing.expectEqualDeep(start.Tally{ .steps = Drawn.n }, t);
-    Drawn.parted = false;
     setLayers(2);
     var b: Bench = undefined;
     try b.open(.{ .drafts = true }, null, null);
@@ -1248,21 +1218,13 @@ test "hy41_tp sampled: ranks set unlike run the steps without beginning any, and
     try testing.expectEqual(Drawn.n - 1, Drawn.tallies[0].taken);
 }
 
-test "hy41_tp sampled: the server gets sampled steps served where the load was set so, beside the early start" {
+test "hy41_tp sampled: the host can request plain sampled steps with a drafter" {
     if (!start.samples) return error.SkipZigTest;
-    defer unsetLayers();
-    defer start.setSampled(null);
-    for ([_]bool{ false, true }) |set| {
-        start.setSampled(set);
+    for ([_]bool{ false, true }) |drafts| {
         var b: Bench = undefined;
-        try b.open(.{ .drafts = true }, null, null);
+        try b.open(.{ .drafts = drafts }, null, null);
         defer b.close();
-        // Only what the load saw counts.
-        start.setSampled(!set);
-        for ([_]bool{ false, true }) |early| {
-            start.set(early);
-            try testing.expectEqual(set and early, hooks.plain_sampled.?(b.t.model));
-        }
+        try testing.expectEqual(drafts, hooks.plain_sampled.?(b.t.model));
     }
 }
 
@@ -1373,13 +1335,9 @@ fn asLoaded(b: *Bench) !void {
     const want: start.Tally = if (start.hooked) .{ .steps = 6, .begun = 6, .taken = 5, .layers = start.most_layers, .crossed = .{ .from = got.crossed.from, .owed = 2 * fixture.layers } } else .{};
     try testing.expectEqualDeep(want, got);
     // Without the hook the ranks do not even ask each other.
-    try testing.expectEqual(if (start.hooked) true else null, r.m.rounds.?.alike);
 }
 
 test "hy41_tp: plain steps begin early by themselves on a server with the hook, and never on one without" {
-    // A setting of the machine that runs the tests does not count.
-    start.set(start.parse(null, start.hooked));
-    defer start.set(null);
     var p: Pair = .{ .job = &asLoaded };
     try p.open(.{ .drafts = true }, null);
     defer p.close();
@@ -1390,22 +1348,11 @@ test "hy41_tp: plain steps begin early by themselves on a server with the hook, 
 
 test "hy41_tp: plain steps of one machine alone begin early too" {
     if (!start.hooked) return error.SkipZigTest;
-    defer start.set(null);
-    start.set(true);
     var b: Bench = undefined;
     try b.open(.{ .drafts = true }, null, null);
     defer b.close();
     try steps(&b);
     try testing.expectEqual(47, Left.tallies[0][0].taken);
-}
-
-test "hy41_tp: of two ranks set unlike neither begins plain steps early, nor drafts behind them" {
-    if (!start.hooked) return error.SkipZigTest;
-    defer start.set(null);
-    var p: Pair = .{ .job = &unlike };
-    try p.open(.{ .drafts = true }, null);
-    defer p.close();
-    try p.both();
 }
 
 fn stepPrices(b: *Bench) !void {
@@ -1420,16 +1367,16 @@ fn stepPrices(b: *Bench) !void {
     for ([_]Call{
         .{ .who = nine },
         .{ .who = eight, .told = &.{0.85}, .reads = 6 },
-        .{ .who = nine, .told = &.{0.85}, .split = true, .reads = if (forms.on(.step_prices)) 2 else 7 },
+        .{ .who = nine, .told = &.{0.85}, .split = true, .reads = 2 },
         .{ .who = nine, .copied = 4 },
         .{ .who = eight },
     }) |call| {
         try testing.expect(try r.play(call));
-        if (call.split) try testing.expectEqual(forms.on(.step_prices), warm.of(0.85) > prior);
+        if (call.split) try testing.expect(warm.of(0.85) > prior);
         const rounds_of = &r.m.rounds.?;
         for (call.who) |u| {
             const rec = rounds_of.records.get(r.slots[u]).?;
-            try testing.expectEqual(call.who.len == 9 and forms.on(.step_prices), rec.rule == .steps);
+            try testing.expectEqual(call.who.len == 9, rec.rule == .steps);
             b.seen.update(std.mem.asBytes(&rec.gain.read));
         }
         b.seen.update(std.mem.asBytes(&r.rows));
@@ -1437,16 +1384,12 @@ fn stepPrices(b: *Bench) !void {
     }
 }
 
-test "hy41_tp step prices: both ranks cross between eight and nine requests with the form on and off" {
-    const was = forms.own();
-    defer forms.set(was);
-    for ([_]forms.Mask{ forms.every, forms.every & ~forms.mask(&.{.step_prices}) }) |mask| {
+test "hy41_tp step prices: both ranks cross between eight and nine requests" {
+    {
         var pair: Pair = .{ .job = &stepPrices };
         try pair.open(.{ .drafts = true }, null);
         defer pair.close();
-        forms.set(mask);
         try pair.both();
-        try testing.expectEqual(mask == forms.every, forms.on(.step_prices));
         try testing.expectEqual(pair.ranks[0].seen.final(), pair.ranks[1].seen.final());
     }
 }
@@ -1475,7 +1418,7 @@ test "hy41_tp beside: so do they with the two small products of each round besid
 }
 
 /// Rounds of 5, 17 and 32 requests, texts with picks among them. What is begun behind each must be what the drafter guesses for one alone.
-fn placing(b: *Bench, host: bool) !void {
+fn placing(b: *Bench) !void {
     var r: Run = undefined;
     try open(&r, b, everyone.len, 40);
     defer r.end();
@@ -1483,7 +1426,7 @@ fn placing(b: *Bench, host: bool) !void {
     for ([_]usize{ 5, 5, 17, 32, 32 }) |n| {
         const was = forms.count.host_places;
         try testing.expect(try r.play(.{ .who = everyone[0..n] }));
-        try testing.expectEqual(host, forms.count.host_places > was);
+        try testing.expect(forms.count.host_places > was);
         for (everyone[0..n]) |u| {
             const x = r.m.rounds.?.trails.get(r.slots[u]).?.begun.?;
             const each: usize = @intCast(ops.shape(x.made.ids)[1]);
@@ -1541,16 +1484,11 @@ test "hy41_tp draft halves: from twelve requests on each rank reads half of the 
     }
 }
 
-test "hy41_tp places: a group drafts the same from the host's places and from the GPU's" {
-    const was = forms.own();
-    defer forms.set(was);
-    for ([_]bool{ true, false }) |host| {
-        var b: Bench = undefined;
-        try b.open(.{ .drafts = true }, null, null);
-        defer b.close();
-        forms.set(if (host) forms.every else forms.every & ~forms.mask(&.{.host_places}));
-        try placing(&b, host);
-    }
+test "hy41_tp places: a group using host positions matches the drafter for each request alone" {
+    var b: Bench = undefined;
+    try b.open(.{ .drafts = true }, null, null);
+    defer b.close();
+    try placing(&b);
 }
 
 test "hy41_tp: a group whose drafts are always wrong goes on without the drafter, tries again and stays with drafts that are right" {
@@ -1636,8 +1574,6 @@ const Joined = struct {
 
 test "hy41_tp: another request's prompt between two plain steps lets the begun layers go on both ranks, and the words stay" {
     if (!start.hooked) return error.SkipZigTest;
-    defer start.set(null);
-    start.set(true);
     for ([_]bool{ false, true }) |x| {
         Joined.joins = x;
         var p: Pair = .{ .job = &Joined.job };
@@ -1677,8 +1613,6 @@ fn noLead(b: *Bench) !void {
 
 test "hy41_tp: a plain step keeps its token where the next one cannot begin: one machine goes on" {
     if (!start.hooked) return error.SkipZigTest;
-    defer start.set(null);
-    start.set(true);
     var b: Bench = undefined;
     try b.open(.{ .drafts = true }, null, null);
     defer b.close();
@@ -1687,8 +1621,6 @@ test "hy41_tp: a plain step keeps its token where the next one cannot begin: one
 
 test "hy41_tp: where the next plain step cannot begin two ranks refuse the request alike" {
     if (!start.hooked) return error.SkipZigTest;
-    defer start.set(null);
-    start.set(true);
     var p: Pair = .{ .job = &noLead };
     try p.open(.{ .drafts = true }, null);
     defer p.close();
@@ -1743,8 +1675,6 @@ const BreaksOff = struct {
 
 test "hy41_tp: one machine whose next plain step breaks off inside its layers leaves nothing of it to another request" {
     if (!start.hooked) return error.SkipZigTest;
-    defer start.set(null);
-    start.set(true);
     var b: Bench = undefined;
     try b.open(.{ .drafts = true }, null, null);
     defer b.close();
@@ -1776,8 +1706,6 @@ test "hy41_tp: one machine whose next plain step breaks off inside its layers le
 
 test "hy41_tp: the server's own steps of one row count as not asked for, prompts and rounds do not, and its question ends the count" {
     if (!start.hooked) return error.SkipZigTest;
-    defer start.set(null);
-    start.set(true);
     var b: Bench = undefined;
     try b.open(.{ .drafts = true }, null, null);
     defer b.close();
@@ -1796,12 +1724,7 @@ test "hy41_tp: the server's own steps of one row count as not asked for, prompts
     try r.enter(0);
     try r.prompt(0);
     try testing.expectEqual(2, own.steps);
-    // Switched off, nothing is missed.
-    start.set(false);
-    try r.stepPlain(1);
-    try testing.expectEqual(2, own.steps);
-    try testing.expect(!hooks.plain_rounds.?(r.m));
-    start.set(true);
+    try testing.expect(hooks.plain_rounds.?(r.m));
     try testing.expect(own.asked and hooks.plain_rounds.?(r.m));
     try r.stepPlain(1);
     try testing.expectEqual(2, own.steps);
@@ -1810,6 +1733,8 @@ test "hy41_tp: the server's own steps of one row count as not asked for, prompts
 /// Rounds of one to four requests with `gap.zig`'s forms, and all that can come between them.
 const Gapped = struct {
     var caches: [2]u64 = undefined;
+    var serial = false;
+    var synchronous_drafts = false;
     var counted: [2]gap.Count = undefined;
 
     /// A round of users who all read the drafter's guesses. Those begun behind it must be the drafter's own at the host's place.
@@ -1817,9 +1742,9 @@ const Gapped = struct {
         const all_counts = &r.m.rounds.?.counts.all;
         const was = all_counts.*;
         if (!try r.play(c)) return error.Refused;
-        const starts: u64 = @intFromBool(forms.on(.start));
+        const starts: u64 = @intFromBool(!serial);
         if (all_counts.begun != was.begun + starts or all_counts.taken != was.taken + starts) return error.NotBegun;
-        if (forms.on(.behind) and !c.split and all_counts.drafted + all_counts.left == was.drafted + was.left) return error.NotDrafted;
+        if (!serial and !synchronous_drafts and !c.split and all_counts.drafted + all_counts.left == was.drafted + was.left) return error.NotDrafted;
         if (!c.split) for (c.who) |u| try drafts(r, u);
     }
 
@@ -1917,71 +1842,57 @@ fn grid(b: *Bench) !void {
     Gapped.counted[r.m.base.tp.rank] = r.m.rounds.?.counts.all;
 }
 
-fn gapped(job: *const fn (*Bench) anyerror!void, mask: u16, pair: bool) !gap.Count {
-    defer forms.set(forms.every);
+fn gapped(job: *const fn (*Bench) anyerror!void, pair: bool) !gap.Count {
     if (!pair) {
         var b: Bench = undefined;
         try b.open(.{ .drafts = true }, null, null);
         defer b.close();
-        forms.set(mask);
         try job(&b);
         return Gapped.counted[0];
     }
     var p: Pair = .{ .job = job };
     try p.open(.{ .drafts = true }, null);
     defer p.close();
-    forms.set(mask);
     try p.both();
     try testing.expectEqualDeep(Gapped.counted[0], Gapped.counted[1]);
     return Gapped.counted[0];
 }
 
-const with_start = forms.mask(&.{.start});
-const with_behind = forms.mask(&.{.behind});
-
-/// `job` with both bits off, then with `mask`: `want`, but for `ahead`, which is a clock's. Drafts begun behind the trunk are the same ones, so the same
-/// rounds leave the same caches.
-fn gappedAs(job: *const fn (*Bench) anyerror!void, mask: u16, pair: bool, want: gap.Count) !void {
-    const off = try gapped(job, 0, pair);
-    try testing.expectEqualDeep(gap.Count{ .rounds = want.rounds }, off);
+/// Check the exact submission counts against serial execution. For equal layer-0
+/// shapes the caches also agree bit for bit with drafts made after the pick.
+fn gappedAs(job: *const fn (*Bench) anyerror!void, pair: bool, want: gap.Count) !void {
+    defer gap.fault = .none;
+    defer Gapped.serial = false;
+    Gapped.serial = true;
+    gap.fault = .never;
+    try testing.expectEqualDeep(gap.Count{ .rounds = want.rounds }, try gapped(job, pair));
+    Gapped.serial = false;
+    gap.fault = .no_drafts;
+    defer Gapped.synchronous_drafts = false;
+    Gapped.synchronous_drafts = true;
+    var plain = try gapped(job, pair);
+    try testing.expect(plain.ahead <= plain.begun);
+    plain.ahead = 0;
+    try testing.expectEqualDeep(gap.Count{ .rounds = want.rounds, .begun = want.begun, .taken = want.taken, .cut = want.cut, .rows = want.rows }, plain);
     const caches = Gapped.caches;
-    var got = try gapped(job, mask, pair);
+    Gapped.synchronous_drafts = false;
+    gap.fault = .none;
+    var got = try gapped(job, pair);
     try testing.expect(got.ahead <= got.begun);
     got.ahead = 0;
-    errdefer std.debug.print("\nerror: GAP: counted {any}\n", .{got});
     try testing.expectEqualDeep(want, got);
-    if (mask == with_behind) for (0..if (pair) 2 else 1) |rank| try testing.expectEqual(caches[rank], Gapped.caches[rank]);
+    for (0..if (pair) 2 else 1) |rank| try testing.expectEqual(caches[rank], Gapped.caches[rank]);
 }
 
-const mixed_start: gap.Count = .{ .rounds = 97, .begun = 94, .taken = 94, .cut = 29, .rows = 218 };
-const mixed_behind: gap.Count = .{ .rounds = 97, .drafted = 98, .read = 89, .thrown = 5, .left = 14 };
 const mixed_both: gap.Count = .{ .rounds = 97, .begun = 94, .taken = 94, .cut = 29, .rows = 218, .drafted = 98, .read = 89, .thrown = 5, .left = 14 };
-const grid_start: gap.Count = .{ .rounds = 121, .begun = 121, .taken = 121, .cut = 28, .rows = 112 };
-const grid_behind: gap.Count = .{ .rounds = 121, .drafted = 117, .read = 113, .thrown = 0, .left = 4 };
 const grid_both: gap.Count = .{ .rounds = 121, .begun = 121, .taken = 121, .cut = 28, .rows = 112, .drafted = 117, .read = 113, .thrown = 0, .left = 4 };
 
-test "hy41_tp gap: one machine says the same, whatever comes between rounds: start" {
-    try gappedAs(&Gapped.job, with_start, false, mixed_start);
-}
-
-test "hy41_tp gap: one machine says the same, whatever comes between rounds: behind" {
-    try gappedAs(&Gapped.job, with_behind, false, mixed_behind);
-}
-
 test "hy41_tp gap: one machine says the same, whatever comes between rounds: both" {
-    try gappedAs(&Gapped.job, with_start | with_behind, false, mixed_both);
-}
-
-test "hy41_tp gap: two ranks say the same, whatever comes between rounds: start" {
-    try gappedAs(&Gapped.job, with_start, true, mixed_start);
-}
-
-test "hy41_tp gap: two ranks say the same, whatever comes between rounds: behind" {
-    try gappedAs(&Gapped.job, with_behind, true, mixed_behind);
+    try gappedAs(&Gapped.job, false, mixed_both);
 }
 
 test "hy41_tp gap: two ranks say the same, whatever comes between rounds: both" {
-    try gappedAs(&Gapped.job, with_start | with_behind, true, mixed_both);
+    try gappedAs(&Gapped.job, true, mixed_both);
 }
 
 test "hy41_tp beside: rounds that go on with 8 rows and fewer behind their first layer say the same on two ranks" {
@@ -1989,55 +1900,45 @@ test "hy41_tp beside: rounds that go on with 8 rows and fewer behind their first
     defer beside_router.on = false;
     products_beside = true;
     const was = beside_router.layers;
-    try gappedAs(&Gapped.job, with_start | with_behind, true, mixed_both);
+    try gappedAs(&Gapped.job, true, mixed_both);
     try testing.expect(beside_router.layers != was);
 }
 
-test "hy41_tp gap: each number of rows and of drafts kept from each place in a token group, two ranks: start" {
-    try gappedAs(&grid, with_start, true, grid_start);
-}
-
-test "hy41_tp gap: each number of rows and of drafts kept from each place in a token group, two ranks: behind" {
-    try gappedAs(&grid, with_behind, true, grid_behind);
-}
-
 test "hy41_tp gap: each number of rows and of drafts kept from each place in a token group, two ranks: both" {
-    try gappedAs(&grid, with_start | with_behind, true, grid_both);
+    try gappedAs(&grid, true, grid_both);
 }
 
 fn othersSame(job: *const fn (*Bench) anyerror!void) !void {
-    defer forms.set(forms.every);
     var p: Pair = .{ .job = job };
     try p.open(.{ .drafts = true }, null);
     defer p.close();
-    forms.set(with_start | with_behind);
     try p.both();
 }
 
-test "hy41_tp gap: all other rounds of two ranks say the same with both on: mixed" {
+test "hy41_tp gap: all other rounds of two ranks say the same with early drafts and trunk: mixed" {
     try othersSame(&rounds);
 }
 
-test "hy41_tp gap: all other rounds of two ranks say the same with both on: kept drafts" {
+test "hy41_tp gap: all other rounds of two ranks say the same with early drafts and trunk: kept drafts" {
     try othersSame(&keeps);
 }
 
-test "hy41_tp gap: all other rounds of two ranks say the same with both on: rests" {
+test "hy41_tp gap: all other rounds of two ranks say the same with early drafts and trunk: rests" {
     try othersSame(&rests);
 }
 
-test "hy41_tp gap: all other rounds of two ranks say the same with both on: broken off" {
+test "hy41_tp gap: all other rounds of two ranks say the same with early drafts and trunk: broken off" {
     try othersSame(&broken);
 }
 
 test "hy41_tp gap: a draft too many counted on the GPU is found, and so are layers never begun" {
-    defer forms.set(forms.every);
     defer gap.fault = .none;
     gap.fault = .count;
-    try testing.expectError(error.OtherDrafts, gapped(&Gapped.job, with_behind, false));
+    try testing.expectError(error.OtherDrafts, gapped(&Gapped.job, false));
     gap.fault = .never;
-    try testing.expectError(error.NotBegun, gapped(&Gapped.job, with_start, false));
-    try testing.expectError(error.NotDrafted, gapped(&Gapped.job, with_behind, false));
+    try testing.expectError(error.NotBegun, gapped(&Gapped.job, false));
+    gap.fault = .no_drafts;
+    try testing.expectError(error.NotDrafted, gapped(&Gapped.job, false));
 }
 
 /// Rounds of 8 rows at the release's widths, behind a text long enough that the indexed layers pick groups: what each says and the drafts behind it.
@@ -2100,13 +2001,13 @@ const Wide = struct {
     }
 };
 
-test "hy41_tp gap: gpu, at the release's widths rounds of 8 rows say the same words, draft the same and leave the same caches with each bit" {
+test "hy41_tp gap: gpu, at the release's widths rounds of 8 rows say the same words, draft the same and leave the same caches against serial drafting" {
     try @import("fast/testkit.zig").needNax();
-    defer forms.set(forms.every);
     var b: Bench = undefined;
     try b.openOn(mlx.gpuStream(), .{ .bits = 4, .released = true, .wide = true, .drafts = true }, null, null);
     defer b.close();
-    forms.set(0);
+    defer gap.fault = .none;
+    gap.fault = .never;
     const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
     var first = try reference.newCache();
     defer first.deinit();
@@ -2123,14 +2024,13 @@ test "hy41_tp gap: gpu, at the release's widths rounds of 8 rows say the same wo
     // Rounds that keep drafts are what this is for.
     try testing.expect(most >= 5);
     try testing.expectEqual(gap.Count{}, want.count);
-    for ([_]forms.Mask{ with_start, with_behind, with_start | with_behind }) |bits| {
-        errdefer std.debug.print("mask {x}\n", .{bits});
-        forms.set(bits);
+    {
+        gap.fault = .none;
         var got: Wide = .{};
         try got.run(&b, m, mask, &truth, &.{});
-        const starts: u64 = if (forms.on(.start)) Wide.n else 0;
+        const starts: u64 = Wide.n;
         // The first round of a request finds no drafts begun for it, and those behind it are begun as always or behind the trunk.
-        const drafts: u64 = if (forms.on(.behind)) Wide.n else 0;
+        const drafts: u64 = Wide.n;
         try testing.expectEqual(gap.Count{ .begun = starts, .taken = starts, .drafted = drafts }, got.count);
         for (want.out, got.out, want.drafts, got.drafts) |x, y, dx, dy| {
             try testing.expectEqualSlices(u32, x.tokens[0..x.n], y.tokens[0..y.n]);
@@ -2141,7 +2041,7 @@ test "hy41_tp gap: gpu, at the release's widths rounds of 8 rows say the same wo
     }
 }
 
-/// The same draft rounds of 2 to 8 rows with the forms of `forms.zig` off that keep every word, then with all on: what each says, the drafts behind it, the caches, and in every round what ran.
+/// The same draft rounds of 2 to 8 rows against serial drafting: what each says, the drafts behind it, the caches, and in every round what ran.
 /// One rank of a pair, over a link that runs when MLX evaluates it.
 const Stacked = struct {
     const n = 6;
@@ -2170,7 +2070,8 @@ const Stacked = struct {
     }
 
     /// Whether form `f` ran in the round between `a` and `b`. Null: it cannot in such a round.
-    fn did(f: forms.Form, x: Shape, gpu: bool, a: Ran, b: Ran) ?bool {
+    const Launch = enum { route, fourth, many, near, chain, inside, again, start, behind };
+    fn did(f: Launch, x: Shape, gpu: bool, a: Ran, b: Ran) ?bool {
         const by = b.forms.since(a.forms);
         return switch (f) {
             .route => if (gpu) by.routed == by.layers - 1 else null,
@@ -2182,10 +2083,8 @@ const Stacked = struct {
             .inside => if (gpu) by.waited > 0 else b.left > a.left,
             .again => if (gpu) by.twice > 0 else null,
             .start => b.gap.taken == a.gap.taken + 1,
-            .draw_fused => null, // This stack leaves all sampling to the host.
             // The host draws the tokens of a sampled round, so nothing can stand behind them.
             .behind => if (x.drawn) null else b.gap.drafted == a.gap.drafted + x.users,
-            .mix_unroll, .two_parts, .few_splits, .short_path, .wide_router, .drafter_behind, .step_prices, .host_places => null,
         };
     }
 
@@ -2272,9 +2171,9 @@ const Stacked = struct {
                 @memcpy(said.drafts[i][u][0..each], (mlx.mlx_array_data_int32(y.made.ids) orelse return error.NoData)[y.row * each ..][0..each]);
             }
             // The first round of a request finds no drafts to begin with.
-            if (ran and i > 0) for (std.enums.values(forms.Form)) |f| {
+            if (ran and i > 0) for (std.enums.values(Launch)) |f| {
                 if (did(f, x, gpu, before, counted(m)) orelse true) continue;
-                if (forms.on(f)) std.debug.print("\nerror: STACK: round {d}: {s} did not run: {any} {any}\n", .{ i, @tagName(f), forms.count.since(before.forms), own.counts.all });
+                std.debug.print("\nerror: STACK: round {d}: {s} did not run: {any} {any}\n", .{ i, @tagName(f), forms.count.since(before.forms), own.counts.all });
                 return error.DidNotRun;
             };
             if (!x.drawn) for (0..x.users) |u| {
@@ -2297,7 +2196,6 @@ const Stacked = struct {
     fn same(gpu: bool, rank: u32) !void {
         const Later = @import("pair_test.zig").Later;
         defer fast.waits.forced = null;
-        defer forms.set(forms.every);
         if (!gpu) fast.waits.forced = true;
         const link: kit.abi.plugin.DistOps = .{ .rank = rank, .world_size = 2, .all_sum = &Later(false).exchange, .all_gather = &Later(true).exchange };
         const pack: fixture.Format = .{ .bits = 4, .released = true, .wide = gpu, .many = gpu, .drafts = true };
@@ -2312,7 +2210,8 @@ const Stacked = struct {
         const mask = try b.g.fromSlice(bool, &off, &.{words});
         for (shapes) |x| {
             errdefer std.debug.print("rank {d}, {any}\n", .{ rank, x });
-            forms.set(forms.rounding);
+            defer gap.fault = .none;
+            gap.fault = .never;
             // Rounds that keep nothing say what comes, a word each: near enough to what longer rounds say.
             var truth: [most_users][8 * n]u32 = @splat(@splat(banned));
             const alone = try run(&b, mask, x, gpu, null, false);
@@ -2326,35 +2225,27 @@ const Stacked = struct {
             };
             try testing.expect(kept > 0);
             // With `start` layer 0 has the rows too that the round then leaves out. The Mac's CPU rounds a product by how many rows it has, so there
-            // the caches of the other forms are held against those of `start` alone. The GPU gives a row the same words beside any others.
+            // compare caches against synchronous drafting with the same layer-0 shape. The GPU gives a row the same words beside any others.
             var begun = want;
             if (!gpu) {
-                forms.set(forms.rounding | with_start);
+                gap.fault = .no_drafts;
                 begun.caches = (try run(&b, mask, x, gpu, &truth, false)).caches;
             }
-            forms.set(forms.every);
+            gap.fault = .none;
             try testing.expectEqualDeep(begun, try run(&b, mask, x, gpu, &truth, true));
-            // Each form left out by itself: the words stay, and what ran is found to lack it.
-            for (std.enums.values(forms.Form)) |f| {
-                errdefer std.debug.print("without {s}\n", .{@tagName(f)});
-                forms.set(forms.every & ~(@as(forms.Mask, 1) << @backingInt(f)));
-                if (forms.rounding & ~forms.own() == 0) try testing.expectEqualDeep(if (f == .start) want else begun, try run(&b, mask, x, gpu, &truth, false));
-                if (did(f, x, gpu, .{ .forms = .{}, .gap = .{}, .left = 0 }, .{ .forms = .{ .layers = 2 }, .gap = .{}, .left = 0 }) != null)
-                    try testing.expectError(error.DidNotRun, run(&b, mask, x, gpu, &truth, true));
-            }
         }
     }
 };
 
-test "hy41_tp forms stack: all forms run in one round of a pair's rank, of 1 to 4 requests, greedy and drawn by the host, and say what none of them says: rank 0" {
+test "hy41_tp forms stack: a pair runs each launch for 1 to 4 requests and matches serial drafting, greedy and drawn by the host: rank 0" {
     try Stacked.same(false, 0);
 }
 
-test "hy41_tp forms stack: all forms run in one round of a pair's rank, of 1 to 4 requests, greedy and drawn by the host, and say what none of them says: rank 1" {
+test "hy41_tp forms stack: a pair runs each launch for 1 to 4 requests and matches serial drafting, greedy and drawn by the host: rank 1" {
     try Stacked.same(false, 1);
 }
 
-test "hy41_tp forms stack: gpu, at the release's widths all forms run in one round and say what none of them says, on either rank" {
+test "hy41_tp forms stack: gpu, at the release's widths all launches together agree with serial drafting, on either rank" {
     if (!launch.rings) return error.SkipZigTest;
     try @import("fast/testkit.zig").needNax();
     try @import("fast/ring_test.zig").needFastFences();
@@ -2408,10 +2299,10 @@ fn drawnPair(b: *Bench) !void {
         }
         fs[n - 1].draft_ids = .of(&.{ 17, 40 });
         if (turn == 0) {
-            forms.set(forms.every);
+            forms.agreed = false;
             try testing.expect(hooks.step_group.?(m, &fs, &outs, n).code == .unsupported);
             try testing.expect(hooks.step_group.?(m, &fs, &outs, 1).code == .unsupported);
-            forms.set(forms.every | forms.drawn);
+            forms.agreed = true;
             fs[2].top_p = 0.9;
             try testing.expect(hooks.step_group.?(m, &fs, &outs, n).code == .unsupported);
             fs[2].top_p = 1;
@@ -2444,7 +2335,6 @@ fn drawnPair(b: *Bench) !void {
 }
 
 test "hy41_tp drawn: step_group shared mask, stops, cap, copy, reorder, release and arrival" {
-    defer forms.set(forms.every);
     var first: ?u64 = null;
     for (0..2) |_| {
         var pair: Pair = .{ .job = &drawnPair };
@@ -2467,7 +2357,7 @@ fn drawnLifetime(b: *Bench) !void {
     var mask: [words]bool = @splat(true);
     mask[17] = false;
     const only = try b.g.fromSlice(bool, &mask, &.{words});
-    const enabled = forms.on(.drafter_behind);
+
     for ([_]usize{ 0, 3 }) |first| {
         var fs: [8]abi.Forward = undefined;
         var outs: [8]abi.ForwardOut = @splat(.{});
@@ -2501,16 +2391,16 @@ fn drawnLifetime(b: *Bench) !void {
             r.texts[u].ids[r.at[u]] = a.next_token;
             try r.caches[u].kv.truncate(r.at[u], b.g.s);
             const trail = engine.trails.getPtr(r.slots[u]).?;
-            try testing.expectEqual(enabled and u >= 3, trail.proposal != null);
-            try testing.expectEqual(enabled and u >= 3, trail.begun != null);
+            try testing.expectEqual(u >= 3, trail.proposal != null);
+            try testing.expectEqual(u >= 3, trail.begun != null);
         }
-        try testing.expectEqual(enabled, engine.batch != null);
+        try testing.expect(engine.batch != null);
         if (first == 0) {
             // A stop, a zero budget and a final step. Cancel another after its drafts were submitted.
             for (0..4) |u| r.leave(u);
             const slot = r.slots[3];
             try testing.expect(!engine.trails.contains(slot) and !engine.records.contains(slot));
-            if (enabled) try testing.expectEqual(4, engine.batch.?.left);
+            try testing.expectEqual(4, engine.batch.?.left);
             // Even the same slot, position and first token must not recover a cancelled request's drafts.
             const at = r.at[3];
             r.next_slot = slot - 1;
@@ -2518,27 +2408,26 @@ fn drawnLifetime(b: *Bench) !void {
             r.at[3] = at;
             _ = try r.say(3, r.texts[3].ids[0..at]);
             try testing.expect(engine.trails.getPtr(slot).?.proposal == null);
-            if (enabled) try testing.expect(mlx.arrayIsAvailable(engine.batch.?.saved.words));
+            try testing.expect(mlx.arrayIsAvailable(engine.batch.?.saved.words));
         } else {
-            try testing.expectEqual(@as(u64, if (enabled) 4 else 0), engine.counts.all.read);
-            if (enabled) try testing.expectEqual(1, outs[3].round.rows);
+            try testing.expectEqual(@as(u64, 4), engine.counts.all.read);
+            try testing.expectEqual(1, outs[3].round.rows);
             // The host can discover the limit only after the round. An unrelated request still has a record.
-            const held = if (enabled) try b.g.keep(engine.batch.?.saved.words) else null;
+            const held = try b.g.keep(engine.batch.?.saved.words);
             for (3..8) |u| r.leave(u);
             try testing.expect(engine.batch == null and engine.records.contains(r.slots[8]));
-            if (held) |x| try testing.expect(mlx.arrayIsAvailable(x));
+            try testing.expect(mlx.arrayIsAvailable(held));
             r.leave(8);
         }
     }
 }
 
 test "hy41_tp drawn: stop, limit, cancellation, prompt and reuse of a slot between rounds on both ranks" {
-    defer forms.set(forms.every);
-    for ([_]forms.Mask{ forms.every & ~forms.mask(&.{.drafter_behind}), forms.every }) |mask| {
+    {
         var pair: Pair = .{ .job = &drawnLifetime };
         try pair.open(.{ .drafts = true }, null);
         defer pair.close();
-        forms.set(mask | forms.drawn);
+        forms.agreed = true;
         try pair.both();
     }
 }
@@ -2748,11 +2637,11 @@ test "hy41_tp drawn: solo law over 200704 rounds on two ranks" {
 
 test "hy41_tp drawn: fused Metal law over 200704 rounds on two ranks" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
-    defer forms.set(forms.every);
     var pair: Pair = .{ .job = &Law.metal };
     try pair.open(.{}, null);
     defer pair.close();
-    forms.set(forms.every | forms.drawn);
+    forms.draw_ready = true;
+    defer forms.draw_ready = false;
     const was = forms.count;
     try pair.both();
     const ran = forms.count.since(was);
@@ -2877,7 +2766,8 @@ const Shrunk = struct {
         var pair: Pair = .{ .job = &job };
         try pair.open(.{}, null);
         defer pair.close();
-        forms.set(forms.every | forms.drawn);
+        forms.draw_ready = on_metal;
+        defer forms.draw_ready = false;
         const was = forms.count;
         try pair.both();
         try testing.expectEqual(@as(u64, if (on_metal) 2 * 3 * turns else 0), forms.count.since(was).draw_checks);
@@ -2886,26 +2776,21 @@ const Shrunk = struct {
 };
 
 test "hy41_tp drawn: those left of a batch get the words of a batch of them alone, and a planted fault shows" {
-    defer forms.set(forms.every);
     try Shrunk.both(false);
 }
 
 test "hy41_tp drawn: gpu, those left of a batch get the words of a batch of them alone, and a planted fault shows" {
     if (!mlx.metalKernelsAvailable() or mlx.noGpuBackend() or mlx.virtualGpu()) return error.SkipZigTest;
-    defer forms.set(forms.every);
     try Shrunk.both(true);
 }
 
 const DrawnReplay = struct {
-    const gaps = with_start | with_behind;
-    var active: forms.Mask = 0;
-
     fn run(b: *Bench) !void {
         var r: Run = undefined;
         try open(&r, b, 4, 1);
         defer r.end();
         try r.trust();
-        forms.set((forms.every & ~gaps) | forms.drawn | active);
+        forms.agreed = true;
         const engine = &r.m.rounds.?;
         engine.d.sure_bias = try b.g.scalar(50, .float32);
         var tokens: [4]u32 = undefined;
@@ -2968,7 +2853,7 @@ const DrawnReplay = struct {
                 if (turn == 6) fs[0].draft_ids = .of(&.{ 11, 12 });
                 try testing.expect(hooks.step_group.?(r.m, &fs, &outs, n).isOk());
                 const after = engine.counts.all;
-                const started = (turn < 6 or turn == 8) and forms.on(.start);
+                const started = (turn < 6 or turn == 8) and gap.fault != .never;
                 try testing.expectEqual(before.taken + @as(u64, @intFromBool(started)), after.taken);
                 if (turn == 3 or turn == 4 or turn == 5) try testing.expectEqual(before.read, after.read);
                 for (who, fs[0..n], outs[0..n]) |u, *f, *out| {
@@ -2995,14 +2880,13 @@ const DrawnReplay = struct {
                 }
             }
             const x = engine.counts.all;
-            if (forms.on(.behind)) {
+            if (gap.fault != .never) {
                 try testing.expect(x.drafted > initial.drafted and x.read > initial.read and x.thrown > initial.thrown);
             } else try testing.expectEqual(0, x.drafted);
         }
     }
 
-    fn digest(bits: forms.Mask) !u64 {
-        active = bits;
+    fn digest() !u64 {
         var pair: Pair = .{ .job = &run };
         try pair.open(.{ .drafts = true }, null);
         defer pair.close();
@@ -3013,28 +2897,12 @@ const DrawnReplay = struct {
     }
 };
 
-test "hy41_tp drawn: replay solo and two to four users, both ranks and each early start" {
-    defer forms.set(forms.every);
-    const want = try DrawnReplay.digest(0);
-    for ([_]forms.Mask{ with_start, with_behind, DrawnReplay.gaps }) |bits|
-        try testing.expectEqual(want, try DrawnReplay.digest(bits));
-}
-
-test "hy41_tp drawn: peer must also start, on either rank" {
-    defer forms.set(forms.every);
-    const all_on = forms.every | forms.drawn;
-    for ([_]forms.Mask{ forms.drawn, with_start, with_behind, DrawnReplay.gaps }) |missing| {
-        const pair = [_]forms.Mask{ all_on, all_on & ~missing };
-        for (pair, 0..) |own, rank| {
-            forms.set(own);
-            forms.agree(pair[1 - rank]);
-            try testing.expectEqual(missing != forms.drawn, forms.draws());
-            for (1..5) |n| {
-                try testing.expectEqual(missing & with_start == 0, gap.on(.start, n));
-                try testing.expectEqual(missing & with_behind == 0, gap.on(.behind, n));
-            }
-        }
-    }
+test "hy41_tp drawn: replay solo and two to four users on both ranks against serial rounds" {
+    defer gap.fault = .none;
+    gap.fault = .never;
+    const want = try DrawnReplay.digest();
+    gap.fault = .none;
+    try testing.expectEqual(want, try DrawnReplay.digest());
 }
 
 /// Whole sampled rounds through `step_group`: each word they commit against what a plain step says behind the same text.
@@ -3220,7 +3088,7 @@ const StepLaw = struct {
         // Every kind of request took part.
         if (early) try testing.expect(used >= turns / 4);
         // Whoever comes, leaves, copies or has no drafts, and in whatever order: the others read theirs.
-        if (!early) try testing.expect(if (forms.on(.drafter_behind) and std.mem.indexOfScalar(f32, temps, 0) == null) used >= turns * 9 / 10 else used == 0);
+        if (!early) try testing.expect(if (std.mem.indexOfScalar(f32, temps, 0) == null) used >= turns * 9 / 10 else used == 0);
         const first: usize = if (early) 0 else 2;
         for (read[first..users], kept[first..users]) |a, b2| try testing.expect(a > 0 and b2 > 0);
         try testing.expect(copied[0] > 0);
@@ -3229,26 +3097,23 @@ const StepLaw = struct {
 };
 
 test "hy41_tp drawn: every word a sampled group commits has the plain step's chances, through step_group" {
-    defer forms.set(forms.every);
     var pair: Pair = .{ .job = &StepLaw.job };
-    forms.set(forms.every | forms.drawn);
+    forms.agreed = true;
     try pair.open(.{ .drafts = true }, null);
     defer pair.close();
-    forms.set(forms.every | forms.drawn);
+    forms.agreed = true;
     try pair.both();
 }
 
 /// With `from` each rank drafts for half of a group of so many and more, else for all.
 fn aheadLaw(from: ?usize) !void {
-    defer forms.set(forms.every);
     defer drafter.halves_from = null;
     defer halve_from = null;
-    const mask = forms.every | forms.drawn;
+
     var pair: Pair = .{ .job = &StepLaw.ahead };
-    forms.set(mask);
     try pair.open(.{ .drafts = true }, null);
     defer pair.close();
-    forms.set(mask);
+    forms.agreed = true;
     halve_from = from;
     const was = forms.count.halved;
     try pair.both();
@@ -3265,13 +3130,12 @@ test "hy41_tp drawn: so has every word where each rank drafts for half of the gr
 }
 
 test "hy41_tp drawn: every word of one, two and four requests through step_group, including begun drafts" {
-    defer forms.set(forms.every);
     for ([_]usize{ 1, 2, 4 }) |n| {
         StepLaw.width = n;
         var pair: Pair = .{ .job = &StepLaw.small };
         try pair.open(.{ .drafts = true }, null);
         defer pair.close();
-        forms.set(forms.every | forms.drawn);
+        forms.agreed = true;
         try pair.both();
         try testing.expectEqual(pair.ranks[0].seen.final(), pair.ranks[1].seen.final());
     }

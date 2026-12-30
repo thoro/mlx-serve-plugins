@@ -172,7 +172,7 @@ pub fn route(g: *Graph, cfg: *const Config, m: *const Experts, x: A, large: bool
 fn routeWith(g: *Graph, cfg: *const Config, m: *const Experts, x: A, large: bool, beside: []A) !fast.experts.Route {
     const k: c_int = @intCast(cfg.num_experts_per_tok);
     const rows: usize = @intCast(shape(x)[0]);
-    if (k == fast.experts.topk and forms.takes(.route, rows)) if (m.narrow) |narrow| if (try fast.experts.routeRows(g, narrow, x, m.bias, cfg.routed_scaling_factor)) |to| {
+    if (k == fast.experts.topk and forms.few(rows)) if (m.narrow) |narrow| if (try fast.experts.routeRows(g, narrow, x, m.bias, cfg.routed_scaling_factor)) |to| {
         forms.ran(.routed, rows);
         return to;
     };

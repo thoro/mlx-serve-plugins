@@ -4,7 +4,6 @@ const std = @import("std");
 const kit = @import("mlx_serve");
 const l = @import("launch.zig");
 const tk = @import("testkit.zig");
-const forms = @import("../forms.zig");
 
 const t = std.testing;
 const lane = kit.blocks.qmm.lane_qmm;
@@ -68,9 +67,6 @@ test "hy41_tp gpu products: the kit's row kernel takes each at 1 to 128 rows of 
 
 test "hy41_tp gpu products: a few rows are as near to the true ones as by the kit's kernel, and the others are the kit's" {
     try tk.needNax();
-    // Without `forms.Form.many`, whose kernel has a test of its own beside it.
-    defer forms.set(forms.every);
-    forms.set(0);
     var h = tk.Host.init(9);
     defer h.deinit();
     var g = l.Graph.init(t.allocator, tk.stream());
@@ -90,7 +86,7 @@ test "hy41_tp gpu products: a few rows are as near to the true ones as by the ki
         }
         for (1..7) |rows| {
             const in = try tk.bf16Array(&g, x[0 .. rows * k], &.{ @intCast(rows), @intCast(k) });
-            const got = try tk.words(&g, try p.times(&g, in, 8));
+            const got = try tk.words(&g, try p.fallback(&g, in, 8));
             const kits = try tk.words(&g, try g.adopt((try lane.qmm(in, p.w, p.scales, p.biases, 8, l.Packed.group, g.s)).?));
             var differ: usize = 0;
             for (got, kits) |a, b| differ += @intFromBool(a != b);

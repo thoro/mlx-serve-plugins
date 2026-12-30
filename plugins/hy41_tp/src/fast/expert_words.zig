@@ -24,11 +24,7 @@ pub const Pair = struct { gate_up: Words, down: Words };
 
 /// Whether a load makes them. They cost 2 bytes a group beside the scales and biases, which the other readers still need: 2.2 GB a Mac.
 pub fn wanted() bool {
-    return is(std.c.getenv("HY41TP_EXPERT_WORDS")) or is(std.c.getenv("MLXTP_TRIAL"));
-}
-
-fn is(value: ?[*:0]const u8) bool {
-    return if (value) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+    return @import("../trial.zig").wanted();
 }
 
 /// Whether the products read them. Same numbers, so a rank decides alone.
@@ -36,10 +32,6 @@ pub var on = false;
 
 /// What this load made.
 pub var made: struct { groups: u64 = 0, apart: u64 = 0 } = .{};
-
-pub fn load() void {
-    on = is(std.c.getenv("HY41TP_EXPERT_WORDS"));
-}
 
 pub const header =
     \\constant float hy41tp_shares[16] = {

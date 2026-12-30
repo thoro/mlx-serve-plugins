@@ -156,7 +156,7 @@ pub const Pair = struct {
         try testing.expectEqual(p.ranks[0].seen.final(), p.ranks[1].seen.final());
         try testing.expectEqual(2 * fixture.layers * p.forwards, p.sums);
         // The Engram rows and the logits.
-        // The first forward asks once for the other rank's forms.
+        // The first forward asks once for the other rank's capabilities.
         try testing.expectEqual(2 * p.forwards + asks, p.gathers);
     }
 };
@@ -265,10 +265,6 @@ test "hy41_tp index share: gather both odd parts and preserve prompt and next si
     const own = trunk.halves;
     defer trunk.halves = own;
     trunk.halves = .{ .from = 64, .tile = 4, .index_from = 24 };
-    for (&p.ranks) |*b| {
-        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
-        m.base.weights.index_share = true;
-    }
     // The full pass begins at 23. Even its second part must stay local below the threshold.
     p.job = &Halved(23, 66, 33).job;
     try p.both();
@@ -277,70 +273,10 @@ test "hy41_tp index share: gather both odd parts and preserve prompt and next si
     try p.both();
     // Two fully read indexed layers, two gathers each. The tail reads one row.
     try testing.expectEqual(base + 4, p.gathers);
-    for (&p.ranks) |*b| {
-        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
-        m.base.weights.read_once = true;
-    }
     p.job = &Halved(20, 64, 32).job;
     trunk.halves.index_from = 20;
     try p.both();
     try testing.expectEqual(base + 4, p.gathers);
-}
-
-test "hy41_tp index share: the two prompt options need separate agreements" {
-    var p: Pair = .{};
-    try p.open(.{ .bits = 4 }, null);
-    defer p.close();
-    for (&p.ranks, 0..) |*b, i| {
-        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
-        m.base.weights.read_once = true;
-        m.base.weights.index_share = i == 1;
-    }
-    p.job = &Halved(0, 90, 48).alone;
-    try p.both();
-    for (&p.ranks) |*b| {
-        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
-        try testing.expect(m.base.weights.read_once);
-        try testing.expect(!m.base.weights.index_share);
-    }
-}
-
-test "hy41_tp read once: a single vote leaves both ranks with staggered sums" {
-    var p: Pair = .{};
-    try p.open(.{ .bits = 4 }, null);
-    defer p.close();
-    const own = trunk.halves;
-    defer trunk.halves = own;
-    trunk.halves = .{ .from = 64, .tile = 4 };
-    for (&p.ranks, 0..) |*b, i| {
-        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
-        m.base.weights.read_once = i == 0;
-    }
-    p.job = &Halved(0, 90, 48).alone;
-    try p.both();
-    for (&p.ranks) |*b| {
-        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
-        try testing.expect(!m.base.weights.read_once);
-        try testing.expect(!m.base.weights.read_wide);
-    }
-    try testing.expectEqualSlices(c_int, &.{ 48, 48, 42 }, p.widths[2 * fixture.layers ..][0..3]);
-}
-
-test "hy41_tp read once: an older peer keeps the original limit on both ranks" {
-    var p: Pair = .{};
-    try p.open(.{ .bits = 4 }, null);
-    defer p.close();
-    for (&p.ranks, 0..) |*b, i| {
-        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
-        m.base.weights.read_once = true;
-        m.base.weights.read_wide = i == 0;
-    }
-    p.job = &Halved(0, 90, 0).alone;
-    try p.both();
-    for (&p.ranks) |*b| {
-        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
-        try testing.expect(m.base.weights.read_once and !m.base.weights.read_wide);
-    }
 }
 
 test "hy41_tp read once: both halves reach the experts together and keep the prompt and six following rows bit for bit" {
@@ -350,10 +286,6 @@ test "hy41_tp read once: both halves reach the experts together and keep the pro
     const own = trunk.halves;
     defer trunk.halves = own;
     trunk.halves = .{ .from = 64, .tile = 4 };
-    for (&p.ranks) |*b| {
-        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
-        m.base.weights.read_once = true;
-    }
     // The tiny pack uses the portable products. The sums must follow the same order even on refusal.
     p.job = &Halved(0, 90, 48).job;
     try p.both();
@@ -361,77 +293,12 @@ test "hy41_tp read once: both halves reach the experts together and keep the pro
     try p.both();
     p.job = &Halved(0, 90, 48).alone;
     try p.both();
-    for (&p.ranks) |*b| {
-        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
-        try testing.expect(m.base.weights.read_once and m.base.weights.read_wide);
-    }
     const before = 2 * fixture.layers;
     try testing.expectEqual(before + 4 * (fixture.layers - 1) + 2, p.sums);
     for (0..fixture.layers - 1) |i| {
         try testing.expectEqualSlices(c_int, &.{ 48, 42, 48, 42 }, p.widths[before + 4 * i ..][0..4]);
     }
     try testing.expectEqualSlices(c_int, &.{ 1, 1 }, p.widths[p.sums - 2 .. p.sums]);
-}
-
-/// What a pass of 66 rows behind 23 kept ones and the six steps behind it say on each rank: kept with the tables' rows in their old place,
-/// held to with the rows sent off first.
-const Led = struct {
-    var kept: [2][7][]f32 = undefined;
-
-    fn job(b: *Bench) !void {
-        const rank = @intFromBool(b == &Pair.current.ranks[1]);
-        var g = b.g.scope();
-        defer g.deinit();
-        var cache = try reference.newCache();
-        defer cache.deinit();
-        // The driver's forward tells the host's cache calls.
-        _ = try b.numbers();
-        _ = try readPart(b, &g, &cache, 0, 23);
-        for (&kept[rank], 0..) |*to, k| {
-            const x = try readPart(b, &g, &cache, if (k == 0) 23 else 88 + @as(c_int, @intCast(k)), if (k == 0) 66 else 1);
-            const said = mlx.mlx_array_data_float32(x).?[0..mlx.mlx_array_size(x)];
-            if (trunk.rows_first) try testing.expectEqualSlices(f32, to.*, said) else to.* = try reference.gpa.dupe(f32, said);
-        }
-    }
-
-    fn forget() void {
-        for (kept) |rank| for (rank) |x| reference.gpa.free(x);
-    }
-};
-
-test "hy41_tp rows first: a prompt whose table rows leave before its first layer is built says the same to the last bit, whole and in halves" {
-    var p: Pair = .{};
-    try p.open(.{ .bits = 4, .drafts = true }, null);
-    defer p.close();
-    const own = trunk.halves;
-    defer trunk.halves = own;
-    defer trunk.rows_first = false;
-    p.job = &Led.job;
-    // The first forward alone asks for the other rank's forms, one gather more.
-    trunk.rows_first = false;
-    try p.both();
-    Led.forget();
-    for ([_]c_int{ 1536, 64 }) |from| for ([_]bool{ false, true }) |once| {
-        trunk.halves = .{ .from = from, .once_from = from, .tile = 4 };
-        for (&p.ranks) |*b| {
-            const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
-            m.base.weights.read_once = once;
-        }
-        trunk.rows_first = false;
-        const led = trunk.passes_led;
-        try p.both();
-        defer Led.forget();
-        try testing.expectEqual(led, trunk.passes_led);
-        const sums, const gathers, const widths = .{ p.sums, p.gathers, p.widths };
-        trunk.rows_first = true;
-        try p.both();
-        // The driver's forward, the kept start and the pass, on both ranks, and none of the steps.
-        try testing.expectEqual(led + 2 * 3, trunk.passes_led);
-        try testing.expectEqual(sums, p.sums);
-        try testing.expectEqual(gathers, p.gathers);
-        const seen = @min(sums, widths.len);
-        try testing.expectEqualSlices(c_int, widths[0..seen], p.widths[0..seen]);
-    };
 }
 
 /// Ends the process after so many seconds: a test that stands still must not hold a place of the shared Linux queue.
@@ -631,10 +498,6 @@ test "hy41_tp ride: a round of the writers inside a prompt's pass says what it s
         ride.least_writers = least;
         ride.ran = .{ 0, 0 };
     }
-    for (&p.ranks) |*b| {
-        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
-        m.base.weights.read_once = true;
-    }
     p.job = &Hosted.job;
     // The lever off: an offer changes no call.
     ride.ran = .{ 0, 0 };
@@ -656,15 +519,6 @@ test "hy41_tp ride: a round of the writers inside a prompt's pass says what it s
     try testing.expectEqual(2, ride.ran[0]);
     try testing.expectEqual(2 * (fixture.layers - 1), ride.ran[1]);
     try testing.expectEqual(sums, p.sums);
-    // The same where the pass sends its tables' rows and its first launch off before the rest of its first layer.
-    defer trunk.rows_first = false;
-    trunk.rows_first = true;
-    const led = trunk.passes_led;
-    try p.both();
-    try testing.expect(trunk.passes_led > led);
-    try testing.expectEqual(4, ride.ran[0]);
-    try testing.expectEqual(4 * (fixture.layers - 1), ride.ran[1]);
-    try testing.expectEqual(sums, p.sums);
 }
 
 test "hy41_tp ride: a pass too narrow for halves is cut in two for the round that rides in it, and only then" {
@@ -676,7 +530,7 @@ test "hy41_tp ride: a pass too narrow for halves is cut in two for the round tha
     defer p.close();
     const own = trunk.halves;
     defer trunk.halves = own;
-    trunk.halves = .{ .from = 200, .once_from = 200, .tile = 4 };
+    trunk.halves = .{ .from = 200, .tile = 4 };
     const least = ride.least_writers;
     const rows = ride.short_rows;
     defer {
@@ -688,10 +542,6 @@ test "hy41_tp ride: a pass too narrow for halves is cut in two for the round tha
         ride.ran = .{ 0, 0 };
         ride.shorts = 0;
         Hosted.same_cut = true;
-    }
-    for (&p.ranks) |*b| {
-        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
-        m.base.weights.read_once = true;
     }
     p.job = &Hosted.job;
     // The model's first forward takes back all that a trial has set.
@@ -739,10 +589,6 @@ test "hy41_tp ride: writers whose chats are long enough to pick groups keep thei
         ride.ran = .{ 0, 0 };
         Hosted.shortest = 4;
     }
-    for (&p.ranks) |*b| {
-        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
-        m.base.weights.read_once = true;
-    }
     Hosted.shortest = 40;
     p.job = &Hosted.job;
     // A model's first forward takes back all that a trial has set: once with the lever off.
@@ -766,11 +612,8 @@ test "hy41_tp: while one half's sum is on the link the GPU has the other half's 
     try testing.expectEqual(2 * 2 * fixture.layers, p.sums);
     const own = trunk.halves;
     defer trunk.halves = own;
-    trunk.halves = .{ .from = 64, .tile = 4 };
-    for (&p.ranks) |*b| {
-        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
-        m.base.weights.read_once = false;
-    }
+    // Scale down a pass past the joint launch limit.
+    trunk.halves = .{ .from = 64, .through = 89, .tile = 4 };
     try p.both();
     // The first half has nothing to sum in the last layer.
     const a, const b = .{ 48, 42 };
@@ -1093,24 +936,48 @@ test "hy41_tp: a launch that another is put behind is computed with it" {
     try testing.expect(!mlx.arrayIsAvailable(first));
 }
 
-test "hy41_tp one experts: disagreeing switches refuse the load by name" {
+test "hy41_tp forms: both draw kernels must be ready before drawing on Metal" {
+    const caps = @import("forms.zig");
+    defer caps.draw_ready = false;
+    for ([_]bool{ false, true }) |a| for ([_]bool{ false, true }) |b| {
+        var p: Pair = .{ .job = &Halved(0, 9, 0).alone };
+        try p.open(.{}, null);
+        defer p.close();
+        try testing.expect(!caps.agreed);
+        for (&p.ranks, [_]bool{ a, b }) |*bench, ready| {
+            const m: *plugin.Model = @ptrCast(@alignCast(bench.t.model));
+            m.draw_ready = ready;
+        }
+        try p.both();
+        try testing.expect(caps.agreed);
+        try testing.expectEqual(a and b, caps.draw_ready);
+    };
+}
+
+test "hy41_tp one experts: both ranks reject another build or layout by name before loading" {
     const Different = struct {
+        var words: [2]i32 = undefined;
         fn gather(_: ?*anyopaque, _: abi.Array, out: *abi.Array) callconv(.c) abi.Verdict {
-            out.ctx = mlx.mlx_array_new_data(&[_]i32{ 0, 1 }, &.{2}, 1, .int32).ctx;
+            out.ctx = mlx.mlx_array_new_data(&words, &.{2}, 1, .int32).ctx;
             return .ok;
         }
     };
-    for ([_]bool{ false, true }) |one| {
+    for ([_]bool{ false, true }) |one| for (0..2) |rank| {
         fast.experts.test_one = one;
         defer fast.experts.test_one = null;
-        var b: Bench = undefined;
-        b.open(.{}, &.{ .world_size = 2, .all_sum = &Later(false).exchange, .all_gather = &Different.gather }, null) catch |err| {
-            try testing.expectEqual(error.HY41TP_ONE_EXPERTS_Mismatch, err);
-            continue;
-        };
-        b.close();
-        return error.AcceptedDifferentLayouts;
-    }
+        const local = plugin.loadWord(one);
+        Different.words[rank] = local;
+        for ([_]i32{ plugin.loadWord(!one), local ^ 2, @intFromBool(one) }, 0..) |peer, i| {
+            Different.words[1 - rank] = peer;
+            var b: Bench = undefined;
+            b.open(.{}, &.{ .rank = @intCast(rank), .world_size = 2, .all_sum = &Later(false).exchange, .all_gather = &Different.gather }, null) catch |err| {
+                try testing.expectEqual(if (i == 0) error.HY41TP_ONE_EXPERTS_Mismatch else error.HY41TP_PluginBuild_Mismatch, err);
+                continue;
+            };
+            b.close();
+            return error.AcceptedDifferentBuildOrLayout;
+        }
+    };
 }
 
 test "hy41_tp one experts: without a setting a whole or cut rank holds and bills only blocks" {
