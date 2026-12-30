@@ -1418,7 +1418,7 @@ test "hy41_tp beside: so do they with the two small products of each round besid
 }
 
 /// Rounds of 5, 17 and 32 requests, texts with picks among them. What is begun behind each must be what the drafter guesses for one alone.
-fn placing(b: *Bench, host: bool) !void {
+fn placing(b: *Bench) !void {
     var r: Run = undefined;
     try open(&r, b, everyone.len, 40);
     defer r.end();
@@ -1426,7 +1426,7 @@ fn placing(b: *Bench, host: bool) !void {
     for ([_]usize{ 5, 5, 17, 32, 32 }) |n| {
         const was = forms.count.host_places;
         try testing.expect(try r.play(.{ .who = everyone[0..n] }));
-        try testing.expectEqual(host, forms.count.host_places > was);
+        try testing.expect(forms.count.host_places > was);
         for (everyone[0..n]) |u| {
             const x = r.m.rounds.?.trails.get(r.slots[u]).?.begun.?;
             const each: usize = @intCast(ops.shape(x.made.ids)[1]);
@@ -1484,16 +1484,11 @@ test "hy41_tp draft halves: from twelve requests on each rank reads half of the 
     }
 }
 
-test "hy41_tp places: a group drafts the same from the host's places and from the GPU's" {
-    const was = forms.host_places;
-    defer forms.host_places = was;
-    for ([_]bool{ true, false }) |host| {
-        var b: Bench = undefined;
-        try b.open(.{ .drafts = true }, null, null);
-        defer b.close();
-        forms.host_places = host;
-        try placing(&b, host);
-    }
+test "hy41_tp places: a group using host positions matches the drafter for each request alone" {
+    var b: Bench = undefined;
+    try b.open(.{ .drafts = true }, null, null);
+    defer b.close();
+    try placing(&b);
 }
 
 test "hy41_tp: a group whose drafts are always wrong goes on without the drafter, tries again and stays with drafts that are right" {

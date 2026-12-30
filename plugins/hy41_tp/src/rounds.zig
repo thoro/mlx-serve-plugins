@@ -615,7 +615,6 @@ pub const Rounds = struct {
     /// did, or where the GPU still works on the picks: then it works out the places, too. That is each rank's own clock, but both find the same rows,
     /// and the link has no part in it.
     fn places(r: *Rounds, g: *Graph, lanes: []const *Lane, spans: []Span) !?A {
-        if (!forms.host_places) return null;
         const layers = r.d.layers.len;
         var room: usize = 0;
         for (lanes) |l| for (r.trails.getPtr(l.slot).?.picks) |pick| if (pick) |x| {

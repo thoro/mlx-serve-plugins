@@ -88,11 +88,7 @@ fn downFold(slots: c_int) c_int {
     return if (slots >= 4 * 16) 4 else 1;
 }
 
-// Null leaves the load's normal policy in force until the first control prompt.
-pub var few_rows: ?bool = null;
-
 fn fewGrid(gated: bool, k: c_int, n: c_int, slots: c_int) ?l.Grid {
-    if (few_rows == false) return null;
     if (tile_inputs != 64 or slots < 16 or slots > 128 or @rem(slots, 16) != 0) return null;
     if (gated) {
         if (k != 1536 or n != 768) return null;

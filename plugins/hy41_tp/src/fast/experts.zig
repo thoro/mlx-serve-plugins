@@ -356,20 +356,7 @@ pub fn passes(g: *Graph, kernel: *l.Kernel, w: *const Weights, x: Array, ids: Ar
 }
 
 /// What `passes` gives, by the kit's vector kernels: at most 8 rows. `twice` as in `Route`. Null where they do not serve a call.
-pub fn vectors(g: *Graph, loaded: *const Weights, x: Array, ids: Array, twice: ?Array) !?Array {
-    // A two-copy load can compare the ordinary rows and the same blocks used by a one-copy load.
-    var view: Weights = undefined;
-    const w = bank: {
-        if (single.few_rows == true and loaded.bits == 4) if (loaded.blocks) |b| {
-            view = loaded.*;
-            view.gate_up = b.gate_up;
-            view.down = b.down;
-            view.blocks = null;
-            view.blocks_only = true;
-            break :bank &view;
-        };
-        break :bank loaded;
-    };
+pub fn vectors(g: *Graph, w: *const Weights, x: Array, ids: Array, twice: ?Array) !?Array {
     if (!whole(w.limit)) return null;
     const d = shapeOf(w, x).?;
     const moe = kit.blocks.moe;
@@ -465,9 +452,6 @@ pub fn makeRow(g: *Graph, w: *const Weights) !usize {
     return 1;
 }
 
-// Local choice only: the loader preserves every word and neither path adds a link call.
-pub var prompt_blocks = true;
-
 fn enabled(value: ?[]const u8) bool {
     return !std.mem.eql(u8, value orelse return true, "0");
 }
@@ -475,32 +459,24 @@ fn enabled(value: ?[]const u8) bool {
 fn promptBanks(w: *const Weights) ?Blocks {
     // A single-layout load has no native bank to select.
     if (w.blocks_only) return .{ .gate_up = w.gate_up, .down = w.down };
-    if (w.bits != 4 or !prompt_blocks) return null;
+    if (w.bits != 4) return null;
     return w.blocks;
 }
 
 test "hy41_tp prompt blocks: choose a sorted bank at each call, falling back without blocks" {
     const t = std.testing;
-    const was = prompt_blocks;
-    defer prompt_blocks = was;
     var w: Weights = undefined;
     w.bits = 4;
     w.blocks = null;
     w.blocks_only = false;
-    prompt_blocks = enabled(null);
-    try t.expect(prompt_blocks and promptBanks(&w) == null);
-    w.blocks = .{ .gate_up = undefined, .down = undefined };
-    try t.expect(promptBanks(&w) != null);
-    prompt_blocks = enabled("0");
     try t.expect(promptBanks(&w) == null);
-    prompt_blocks = enabled("1");
+    w.blocks = .{ .gate_up = undefined, .down = undefined };
     try t.expect(promptBanks(&w) != null);
     w.bits = 8;
     try t.expect(promptBanks(&w) == null);
     w.bits = 4;
     w.blocks = null;
     w.blocks_only = true;
-    prompt_blocks = false;
     try t.expect(promptBanks(&w) != null);
 }
 

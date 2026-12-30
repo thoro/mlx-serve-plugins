@@ -538,9 +538,6 @@ test "hy41_tp gpu experts: one or two layouts give the same words through vector
     try tk.needNax();
     var b = try Block.init(4);
     defer b.host.deinit();
-    const old = experts.prompt_blocks;
-    defer experts.prompt_blocks = old;
-    experts.prompt_blocks = true;
     const most = round_rows + 1;
     const h = try b.host.normal(most * hidden, 1);
     const ids = try picks(&b.host, most, bank);
@@ -578,13 +575,14 @@ test "hy41_tp gpu experts: one or two layouts give the same words through vector
             try t.expectEqual(reads, std.mem.eql(u16, want, try some(&g, &hollow, h, ids, wts, 0, rows, apart)));
             if (rows == 193 or rows == most) {
                 defer experts.planned = experts.round_plan_rows;
-                defer experts.prompt_blocks = true;
                 experts.planned = experts.decode_rows;
                 const native = try some(&g, &w, h, ids, wts, 0, rows, apart);
                 try t.expectEqualSlices(u16, native, try some(&g, &hollow, h, ids, wts, 0, rows, apart));
-                experts.prompt_blocks = false;
                 try t.expectEqualSlices(u16, native, try some(&g, &both, h, ids, wts, 0, rows, apart));
-                try t.expect(!std.mem.eql(u16, native, try some(&g, &hollow, h, ids, wts, 0, rows, apart)));
+                // Recreate a load with no second layout. Only the hollow native bank remains.
+                var blank = hollow;
+                blank.blocks = null;
+                try t.expect(!std.mem.eql(u16, native, try some(&g, &blank, h, ids, wts, 0, rows, apart)));
             }
         }
     }

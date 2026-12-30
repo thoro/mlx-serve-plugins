@@ -9,24 +9,22 @@ const bank = @import("fast/experts.zig");
 const ff = @import("experts.zig");
 const Config = @import("../config.zig").Config;
 
-// A peer with only the first version of read-once stops here.
+// A trial retains the original limit on the combined launch, as does a riding round.
 const original_rows = 2560;
 
-/// Only for a pass already cut in two. The ranks must agree on the order of sums
-/// even if just one has the blocked weights or accepts a kernel.
-pub fn takes(enabled: bool, wide: bool, rows: c_int) bool {
-    const limit: c_int = if (wide) bank.max_rows else original_rows;
-    return enabled and rows <= limit;
+/// The ranks follow the same order of sums even where a kernel declines.
+pub fn takes(rows: c_int, trial: bool) bool {
+    return rows <= (if (trial) @as(c_int, original_rows) else bank.max_rows);
 }
 
 test "hy41_tp read once: keep the schedule through changes of sorted tile and a merged tail" {
     for ([_]c_int{ 2048, 2560, 2561, 3071, 3072, 3713, 3839, 3840, 4096, 6144, 7680, 8192, 8703, 8704 }) |rows| {
-        try std.testing.expect(takes(true, true, rows));
-        try std.testing.expect(!takes(false, true, rows));
+        try std.testing.expect(takes(rows, false));
+        try std.testing.expect(takes(rows, true) == (rows <= original_rows));
     }
-    try std.testing.expect(takes(true, false, 2560));
-    try std.testing.expect(!takes(true, false, 2561));
-    try std.testing.expect(!takes(true, true, bank.max_rows + 1));
+    try std.testing.expect(takes(2560, true));
+    try std.testing.expect(!takes(2561, true));
+    try std.testing.expect(!takes(bank.max_rows + 1, false));
 }
 
 const Front = struct {
@@ -138,9 +136,6 @@ test "hy41_tp gpu read once: combined sorted products keep every BF16 word of bo
     var root = Graph.init(std.testing.allocator, kit.mlx.gpuStream());
     defer root.deinit();
     const w = try timing.expertsOf(&root, 4);
-    const previous = bank.prompt_blocks;
-    defer bank.prompt_blocks = previous;
-    bank.prompt_blocks = true;
     // The wider joins must read the blocks. A silent fallback would multiply by zeros.
     var blocked = w;
     blocked.blocks = .{ .gate_up = try bank.inBlocks(&root, w.gate_up), .down = try bank.inBlocks(&root, w.down) };
@@ -183,9 +178,6 @@ test "hy41_tp gpu read once: a round's rows that ride have the sorted kernel's w
     var root = Graph.init(std.testing.allocator, kit.mlx.gpuStream());
     defer root.deinit();
     const w = try timing.expertsOf(&root, 4);
-    const previous = bank.prompt_blocks;
-    defer bank.prompt_blocks = previous;
-    bank.prompt_blocks = true;
     var blocked = w;
     blocked.blocks = .{ .gate_up = try bank.inBlocks(&root, w.gate_up), .down = try bank.inBlocks(&root, w.down) };
     blocked.gate_up = try tk.blank(&root, &.{ 512, 2, 768 }, 1536, 4);

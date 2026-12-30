@@ -252,8 +252,6 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
         for (flags[0..2]) |word| if (word >> 1 != one >> 1) return error.HY41TP_PluginBuild_Mismatch;
         if (flags[0] != one or flags[1] != one) return error.HY41TP_ONE_EXPERTS_Mismatch;
     }
-    fast.experts.prompt_blocks = true;
-    forms.host_places = true;
     forms.agreed = false;
     forms.draw_ready = false;
     var pack = try kit.weights.load.loadWeightsOpt(std.Io.Threaded.global_single_threaded.io(), gpa, ctx.model_dir.slice(), .{ .shard_experts = true, .nocache = true });
@@ -319,7 +317,7 @@ fn agree(m: *Model) !void {
     errdefer m.asked = false;
     ride.agreed = trial.wanted();
     // With what the ranks agreed on by then.
-    defer trial.load(&m.base.weights.read_once, &m.base.weights.index_share, &m.base.weights.read_wide, ride.agreed);
+    defer trial.load(ride.agreed);
     if (!m.base.tp.active()) return;
     var g: kit.mlx_ops.Graph = .init(gpa, m.base.s);
     defer g.deinit();

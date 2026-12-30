@@ -4,7 +4,6 @@ const kit = @import("mlx_serve");
 
 pub var agreed = false;
 pub var draw_ready = false;
-pub var host_places = true;
 
 pub inline fn large(users: usize) bool {
     return users > @import("gap.zig").most_users;

@@ -265,10 +265,6 @@ test "hy41_tp index share: gather both odd parts and preserve prompt and next si
     const own = trunk.halves;
     defer trunk.halves = own;
     trunk.halves = .{ .from = 64, .tile = 4, .index_from = 24 };
-    for (&p.ranks) |*b| {
-        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
-        m.base.weights.index_share = true;
-    }
     // The full pass begins at 23. Even its second part must stay local below the threshold.
     p.job = &Halved(23, 66, 33).job;
     try p.both();
@@ -277,10 +273,6 @@ test "hy41_tp index share: gather both odd parts and preserve prompt and next si
     try p.both();
     // Two fully read indexed layers, two gathers each. The tail reads one row.
     try testing.expectEqual(base + 4, p.gathers);
-    for (&p.ranks) |*b| {
-        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
-        m.base.weights.read_once = true;
-    }
     p.job = &Halved(20, 64, 32).job;
     trunk.halves.index_from = 20;
     try p.both();
@@ -294,10 +286,6 @@ test "hy41_tp read once: both halves reach the experts together and keep the pro
     const own = trunk.halves;
     defer trunk.halves = own;
     trunk.halves = .{ .from = 64, .tile = 4 };
-    for (&p.ranks) |*b| {
-        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
-        m.base.weights.read_once = true;
-    }
     // The tiny pack uses the portable products. The sums must follow the same order even on refusal.
     p.job = &Halved(0, 90, 48).job;
     try p.both();
@@ -305,77 +293,12 @@ test "hy41_tp read once: both halves reach the experts together and keep the pro
     try p.both();
     p.job = &Halved(0, 90, 48).alone;
     try p.both();
-    for (&p.ranks) |*b| {
-        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
-        try testing.expect(m.base.weights.read_once and m.base.weights.read_wide);
-    }
     const before = 2 * fixture.layers;
     try testing.expectEqual(before + 4 * (fixture.layers - 1) + 2, p.sums);
     for (0..fixture.layers - 1) |i| {
         try testing.expectEqualSlices(c_int, &.{ 48, 42, 48, 42 }, p.widths[before + 4 * i ..][0..4]);
     }
     try testing.expectEqualSlices(c_int, &.{ 1, 1 }, p.widths[p.sums - 2 .. p.sums]);
-}
-
-/// What a pass of 66 rows behind 23 kept ones and the six steps behind it say on each rank: kept with the tables' rows in their old place,
-/// held to with the rows sent off first.
-const Led = struct {
-    var kept: [2][7][]f32 = undefined;
-
-    fn job(b: *Bench) !void {
-        const rank = @intFromBool(b == &Pair.current.ranks[1]);
-        var g = b.g.scope();
-        defer g.deinit();
-        var cache = try reference.newCache();
-        defer cache.deinit();
-        // The driver's forward tells the host's cache calls.
-        _ = try b.numbers();
-        _ = try readPart(b, &g, &cache, 0, 23);
-        for (&kept[rank], 0..) |*to, k| {
-            const x = try readPart(b, &g, &cache, if (k == 0) 23 else 88 + @as(c_int, @intCast(k)), if (k == 0) 66 else 1);
-            const said = mlx.mlx_array_data_float32(x).?[0..mlx.mlx_array_size(x)];
-            if (trunk.rows_first) try testing.expectEqualSlices(f32, to.*, said) else to.* = try reference.gpa.dupe(f32, said);
-        }
-    }
-
-    fn forget() void {
-        for (kept) |rank| for (rank) |x| reference.gpa.free(x);
-    }
-};
-
-test "hy41_tp rows first: a prompt whose table rows leave before its first layer is built says the same to the last bit, whole and in halves" {
-    var p: Pair = .{};
-    try p.open(.{ .bits = 4, .drafts = true }, null);
-    defer p.close();
-    const own = trunk.halves;
-    defer trunk.halves = own;
-    defer trunk.rows_first = false;
-    p.job = &Led.job;
-    // The first forward alone asks for the other rank's capabilities, one gather more.
-    trunk.rows_first = false;
-    try p.both();
-    Led.forget();
-    for ([_]c_int{ 1536, 64 }) |from| for ([_]bool{ false, true }) |once| {
-        trunk.halves = .{ .from = from, .once_from = from, .tile = 4 };
-        for (&p.ranks) |*b| {
-            const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
-            m.base.weights.read_once = once;
-        }
-        trunk.rows_first = false;
-        const led = trunk.passes_led;
-        try p.both();
-        defer Led.forget();
-        try testing.expectEqual(led, trunk.passes_led);
-        const sums, const gathers, const widths = .{ p.sums, p.gathers, p.widths };
-        trunk.rows_first = true;
-        try p.both();
-        // The driver's forward, the kept start and the pass, on both ranks, and none of the steps.
-        try testing.expectEqual(led + 2 * 3, trunk.passes_led);
-        try testing.expectEqual(sums, p.sums);
-        try testing.expectEqual(gathers, p.gathers);
-        const seen = @min(sums, widths.len);
-        try testing.expectEqualSlices(c_int, widths[0..seen], p.widths[0..seen]);
-    };
 }
 
 /// Ends the process after so many seconds: a test that stands still must not hold a place of the shared Linux queue.
@@ -575,10 +498,6 @@ test "hy41_tp ride: a round of the writers inside a prompt's pass says what it s
         ride.least_writers = least;
         ride.ran = .{ 0, 0 };
     }
-    for (&p.ranks) |*b| {
-        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
-        m.base.weights.read_once = true;
-    }
     p.job = &Hosted.job;
     // The lever off: an offer changes no call.
     ride.ran = .{ 0, 0 };
@@ -600,15 +519,6 @@ test "hy41_tp ride: a round of the writers inside a prompt's pass says what it s
     try testing.expectEqual(2, ride.ran[0]);
     try testing.expectEqual(2 * (fixture.layers - 1), ride.ran[1]);
     try testing.expectEqual(sums, p.sums);
-    // The same where the pass sends its tables' rows and its first launch off before the rest of its first layer.
-    defer trunk.rows_first = false;
-    trunk.rows_first = true;
-    const led = trunk.passes_led;
-    try p.both();
-    try testing.expect(trunk.passes_led > led);
-    try testing.expectEqual(4, ride.ran[0]);
-    try testing.expectEqual(4 * (fixture.layers - 1), ride.ran[1]);
-    try testing.expectEqual(sums, p.sums);
 }
 
 test "hy41_tp ride: a pass too narrow for halves is cut in two for the round that rides in it, and only then" {
@@ -620,7 +530,7 @@ test "hy41_tp ride: a pass too narrow for halves is cut in two for the round tha
     defer p.close();
     const own = trunk.halves;
     defer trunk.halves = own;
-    trunk.halves = .{ .from = 200, .once_from = 200, .tile = 4 };
+    trunk.halves = .{ .from = 200, .tile = 4 };
     const least = ride.least_writers;
     const rows = ride.short_rows;
     defer {
@@ -632,10 +542,6 @@ test "hy41_tp ride: a pass too narrow for halves is cut in two for the round tha
         ride.ran = .{ 0, 0 };
         ride.shorts = 0;
         Hosted.same_cut = true;
-    }
-    for (&p.ranks) |*b| {
-        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
-        m.base.weights.read_once = true;
     }
     p.job = &Hosted.job;
     // The model's first forward takes back all that a trial has set.
@@ -683,10 +589,6 @@ test "hy41_tp ride: writers whose chats are long enough to pick groups keep thei
         ride.ran = .{ 0, 0 };
         Hosted.shortest = 4;
     }
-    for (&p.ranks) |*b| {
-        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
-        m.base.weights.read_once = true;
-    }
     Hosted.shortest = 40;
     p.job = &Hosted.job;
     // A model's first forward takes back all that a trial has set: once with the lever off.
@@ -710,11 +612,8 @@ test "hy41_tp: while one half's sum is on the link the GPU has the other half's 
     try testing.expectEqual(2 * 2 * fixture.layers, p.sums);
     const own = trunk.halves;
     defer trunk.halves = own;
-    trunk.halves = .{ .from = 64, .tile = 4 };
-    for (&p.ranks) |*b| {
-        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
-        m.base.weights.read_once = false;
-    }
+    // Scale down a pass past the joint launch limit.
+    trunk.halves = .{ .from = 64, .through = 89, .tile = 4 };
     try p.both();
     // The first half has nothing to sum in the last layer.
     const a, const b = .{ 48, 42 };
