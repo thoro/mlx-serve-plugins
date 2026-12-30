@@ -189,8 +189,8 @@ pub const lane_rows = 128;
 /// The fewest outputs of a product that MLX makes quicker inside a step: the heads' and the expert side's last. The latent query and the key/value
 /// row beside it take longer there, though each is quicker alone.
 pub const mlx_outputs = 3072;
-/// What a trial sets: from here on MLX has a second tile, and the kit's kernel its third.
-pub const mlx_wide = 65;
+/// What a trial sets: the fewest rows at which a step's products of `mlx_outputs` and more were timed, and quicker by MLX at each width above.
+pub const mlx_wide = 28;
 
 /// A load turns it on: tests and timings compile what they use.
 pub var warms = false;

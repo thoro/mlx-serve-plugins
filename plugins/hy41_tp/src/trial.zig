@@ -451,7 +451,7 @@ test "hy41_tp trial: bit 9 accepts the absorb schedule on both ranks and rejects
     }
 }
 
-test "hy41_tp trial: three bits alone set whose products are MLX's from 65 rows on, which rounds are drafted in halves, and which passes take 16 slots" {
+test "hy41_tp trial: three bits alone set whose products are MLX's from 28 rows on, which rounds are drafted in halves, and which passes take 16 slots" {
     const t = std.testing;
     const was = forms.own();
     const blocks = experts.prompt_blocks;
@@ -474,8 +474,8 @@ test "hy41_tp trial: three bits alone set whose products are MLX's from 65 rows 
         apply();
         for ([_]usize{ 576, 1024, 1536, 3072, 4096, 18432 }) |outputs| {
             for ([_]usize{ 5, 129, 192 }) |rows| try t.expect(!lanes(rows, outputs));
-            for ([_]usize{ 6, 64 }) |rows| try t.expect(lanes(rows, outputs));
-            for ([_]usize{ 65, 100, 128 }) |rows| try t.expectEqual(mask != 1 << 13 or outputs < 3072, lanes(rows, outputs));
+            for ([_]usize{ 6, 27 }) |rows| try t.expect(lanes(rows, outputs));
+            for ([_]usize{ 28, 64, 128 }) |rows| try t.expectEqual(mask != 1 << 13 or outputs < 3072, lanes(rows, outputs));
         }
         try t.expectEqual(@as(?usize, if (mask == 1 << 14) drafter.many else null), drafter.halves_from);
         for ([_]c_int{ 32, 33, 384 }) |rows| try t.expectEqual(@as(c_int, if (mask == 1 << 12 and rows > 32) experts.twice_span else experts.span), experts.spanOf(rows));
