@@ -324,7 +324,7 @@ pub fn output(comptime P: type, comptime pack: anytype) !void {
     defer b.close();
     defer narrow.set(false);
     const k = dkern.wo_b_rows;
-    const faults = .{ .{ "xs[i / 4][i % 4]", "xs[1 - i / 4][i % 4]" }, .{ "(size_t)m * K + k);", "(size_t)(m > 0 ? m - 1 : m) * K + k);" } };
+    const faults = .{ .{ "float(xr[i])", "float(xr[i ^ 8])" }, .{ "(size_t)m * K + k;", "(size_t)(m > 0 ? m - 1 : m) * K + k;" } };
     var wrong: [faults.len]mlx.mlx_fast_metal_kernel = undefined;
     inline for (faults, &wrong) |f, *w| w.* = try dsv41.buildKernel("dsv41tp_dec_wo_b_rows_fault", &k.INS, &.{"y"}, comptime dsv41.patched(k.SOURCE, f[0], f[1]), kit.blocks.qmm.mxfp8_qmv.HEADER);
     defer for (wrong) |w| {
@@ -426,7 +426,7 @@ pub const Faulty = struct {
         return .{
             .projections = try dsv41.buildKernel("dsv41tp_dec_wq_b_model_fault", &dkern.wq_b.INS, &dkern.wq_b.OUTS, comptime dsv41.patched(dkern.wq_b.SOURCE, "zr = z + l * MIX;", "zr = z;"), dkern.wq_b.HEADER),
             .router = try dsv41.buildKernel("dsv41tp_dec_ffn_pre_model_fault", &dsv41.FFN_PRE_INS, &dsv41.FFN_PRE_OUTS, comptime dsv41.patched(dsv41.FFN_PRE_SOURCE, "cp[j] = cpre[l * HC + j]", "cp[j] = cpre[j]"), ""),
-            .output = try dsv41.buildKernel("dsv41tp_dec_wo_b_rows_model_fault", &dkern.wo_b_rows.INS, &.{"y"}, comptime dsv41.patched(dkern.wo_b_rows.SOURCE, "xs[i / 4][i % 4]", "xs[1 - i / 4][i % 4]"), kit.blocks.qmm.mxfp8_qmv.HEADER),
+            .output = try dsv41.buildKernel("dsv41tp_dec_wo_b_rows_model_fault", &dkern.wo_b_rows.INS, &.{"y"}, comptime dsv41.patched(dkern.wo_b_rows.SOURCE, "float(xr[i])", "float(xr[i ^ 8])"), kit.blocks.qmm.mxfp8_qmv.HEADER),
             .once = try dsv41.buildKernel("dsv41tp_dec_moe_fp4_once_up_model_fault", &fp4.UP_INS, &.{"out"}, comptime dsv41.patched(fp4.ONCE_UP_SOURCE, once_fault[0], once_fault[1]), fp4.TWIN_HEADER),
             .down = try dsv41.buildKernel("dsv41tp_dec_moe_fp4_down_model_fault", &fp4.TWIN_DOWN_INS, &.{"parts"}, comptime dsv41.patched(fp4.TWIN_DOWN_SOURCE, small_fault[0], small_fault[1]), fp4.TWIN_HEADER),
             .plain = try dsv41.buildKernel("dsv41tp_dec_moe_fp4_up_model", &fp4.UP_INS, &.{"out"}, fp4.UP_SOURCE, fp4.TWIN_HEADER),
