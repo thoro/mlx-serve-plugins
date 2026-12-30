@@ -33,6 +33,12 @@ pub const Form = enum(u5) {
     round_prices = 16,
     /// Trial: a group's drafts count as often as such have stayed (`chances.zig`), not as the drafter says.
     true_chances = 17,
+    /// From 17 users on a layer's attention is two calls: each stage of both side by side (`fast.attn.attendTogether`).
+    two_parts = 18,
+    /// Rounds of several users from 28 rows on: a row's keys in fewer splits, read by four simdgroups (`fast.attn.fewer`). Another rounding.
+    few_splits = 19,
+    /// Rounds of several users: `attn_out` and `kv_row` with a shorter dependent path, the same words (`fast/attn.zig`).
+    short_path = 20,
 
     pub fn variable(f: Form) [:0]const u8 {
         return switch (f) {
@@ -49,6 +55,9 @@ pub const Form = enum(u5) {
             .never_rest => "HY41TP_NEVER_REST",
             .round_prices => "HY41TP_ROUND_PRICES",
             .true_chances => "HY41TP_TRUE_CHANCES",
+            .two_parts => "HY41TP_TWO_PARTS",
+            .few_splits => "HY41TP_FEW_SPLITS",
+            .short_path => "HY41TP_SHORT_PATH",
         };
     }
 };
@@ -113,6 +122,7 @@ pub fn wanted() Mask {
 /// A load begins with this rank's own.
 pub fn load() void {
     agreed = false;
+    tellings = 0;
     active = wanted();
     for (std.enums.values(Form)) |f| if (!on(f) and @backingInt(f) < first_lever) kit.log.info("hy41_tp: {s} switches it off\n", .{f.variable()});
     if (active & drawn == 0) kit.log.info("hy41_tp: HY41TP_DRAWN switches it off\n", .{});
@@ -147,6 +157,14 @@ pub fn few(rows: usize) bool {
 pub fn takes(f: Form, rows: usize) bool {
     return few(rows) and on(f);
 }
+
+/// Says once a load whether what lever `f` asks for runs: a trial must show that.
+pub fn told(comptime f: Form, serves: bool) void {
+    if (tellings >> @backingInt(f) & 1 != 0) return;
+    tellings |= @as(Mask, 1) << @backingInt(f);
+    kit.log.info("[trial] {t} {s}\n", .{ f, if (serves) "serves" else "DECLINES" });
+}
+var tellings: Mask = 0;
 
 /// What passes of 2 to 8 rows launched. Totals of the process, whose GPU calls come from one thread; a test with two ranks looks at each alone.
 pub const Count = struct {

@@ -247,14 +247,28 @@ pub fn hop(g: *Graph, x: A) !A {
 /// Made at the first use of a thread, for as long as it runs.
 threadlocal var relay: ?mlx.mlx_stream = null;
 
-/// The last of `xs`, computed once `first` are. MLX runs this on the stream of the first of `xs`.
+/// Each of `xs`, computed once all of them and `first` are.
+pub fn together(g: *Graph, xs: []A, first: []const A) !void {
+    const out = try ties(xs, first);
+    defer _ = mlx.mlx_vector_array_free(out);
+    for (xs, 0..) |*x, i| x.* = try g.call(mlx.mlx_vector_array_get, .{ out, i });
+}
+
+/// The last of `xs`, computed once `first` are.
 fn tied(g: *Graph, xs: []const A, first: []const A) !A {
+    const out = try ties(xs, first);
+    defer _ = mlx.mlx_vector_array_free(out);
+    return g.call(mlx.mlx_vector_array_get, .{ out, xs.len - 1 });
+}
+
+/// MLX runs this on the stream of the first of `xs`. The caller frees it.
+fn ties(xs: []const A, first: []const A) !mlx.mlx_vector_array {
     const all = mlx.mlx_vector_array_new_data(xs.ptr, xs.len);
     defer _ = mlx.mlx_vector_array_free(all);
     const deps = mlx.mlx_vector_array_new_data(first.ptr, first.len);
     defer _ = mlx.mlx_vector_array_free(deps);
     var out = mlx.mlx_vector_array_new();
-    defer _ = mlx.mlx_vector_array_free(out);
+    errdefer _ = mlx.mlx_vector_array_free(out);
     try mlx.check(mlx.mlx_depends(&out, all, deps));
-    return g.call(mlx.mlx_vector_array_get, .{ out, xs.len - 1 });
+    return out;
 }

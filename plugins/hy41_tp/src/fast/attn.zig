@@ -5,7 +5,8 @@
 const std = @import("std");
 const kit = @import("mlx_serve");
 const l = @import("launch.zig");
-const after = @import("../rows.zig").after;
+const order = @import("../rows.zig");
+const forms = @import("../forms.zig");
 
 const Array = l.Array;
 const Graph = l.Graph;
@@ -61,6 +62,8 @@ pub const Call = struct {
     alone: bool = false,
     /// `absorbed` of `q`, where something else waits for it too.
     absorbed: ?Array = null,
+    /// The rows of all calls that `attendTogether` reads side by side with this one, its own among them.
+    round: usize = 0,
 };
 
 pub const Refusal = enum { no_gpu, no_matrix_unit, rows, users, heads, formats, reads };
@@ -217,9 +220,22 @@ var attn_kernel: l.Kernel = .{
     .header = nax_header,
 };
 
+pub const Cut = struct { chunk: c_int, splits: c_int, simdgroups: c_int };
+
+/// `today` for a round of several users, whose `round` rows, `wide` threadgroups each and split, are read side by side: the fewest splits that leave two
+/// threadgroups a core of the 80, at most eight tiles each, and only the simdgroups that score. Fewer sums to write and to join.
+/// The best of those timed at 28, 56 and 98 rows, window and indexed; fewer rows were not, and keep `today`.
+pub fn fewer(round: usize, wide: usize, today: Cut) Cut {
+    if (round < 28) return today;
+    const tiles: usize = @intCast(today.splits);
+    var splits: usize = 4;
+    while (splits > 1 and round * wide * splits / 2 >= 160 and splits / 2 * 8 >= tiles) splits /= 2;
+    return .{ .chunk = today.chunk, .splits = @intCast(@min(splits, tiles)), .simdgroups = 4 };
+}
+
 /// How a launch cuts the longest list of keys: the keys of a tile, the threadgroups that share a row's tiles, and their simdgroups. Up to a
 /// draft's 8 rows take short tiles, which fill the GPU; the cut depends on nothing else, so a row's words are the same at every such count.
-pub fn cut(rows: usize, most: usize) struct { chunk: c_int, splits: c_int, simdgroups: c_int } {
+pub fn cut(rows: usize, most: usize) Cut {
     const chunk: usize = if (rows <= 8) 64 else 128;
     if (rows > decode_rows) return .{ .chunk = @intCast(chunk), .splits = 1, .simdgroups = 4 };
     return .{ .chunk = @intCast(chunk), .splits = @intCast((most + chunk - 1) / chunk), .simdgroups = 16 };
@@ -237,10 +253,11 @@ pub fn partials(g: *Graph, c: *const Call, q: Array, r: c_int, h: c_int) anyerro
     var most: usize = 0;
     for (c.rows) |x| most = @max(most, x.count);
     const groups: c_int = if (c.picks) |p| kit.mlx_ops.shape(p)[1] else 0;
-    const s = cut(c.rows.len, most + @as(usize, @intCast(groups)) * group);
+    const wide = @divExact(h, 16);
+    var s = cut(c.rows.len, most + @as(usize, @intCast(groups)) * group);
+    if (c.kv.len > 1 and r <= decode_rows and forms.on(.few_splits)) s = fewer(@max(c.round, c.rows.len), @intCast(wide), s);
     const meta = try facts(g, c.rows);
     const args = inputs(c, q, c.picks orelse meta, meta);
-    const wide = @divExact(h, 16);
     const at: l.Grid = .{ .grid = .{ wide * 32 * s.simdgroups, l.filled(r, wide * s.splits, l.gpuCores()), s.splits }, .group = 32 * s.simdgroups };
     const parts = [_]c_int{ r, h, s.splits, latent };
     return l.launch(g, &attn_kernel, &args, at, &.{ .{ "CHUNK", s.chunk }, .{ "GROUPS", groups }, .{ "GROUP", group }, .{ "PSG", s.simdgroups } }, 3, .{
@@ -324,6 +341,14 @@ var out_kernel: l.Kernel = .{
     .header = nax_header,
 };
 
+pub var out_lanes_kernel: l.Kernel = .{
+    .name = "hy41tp_attn_out_lanes",
+    .inputs = &out_inputs,
+    .outputs = &.{"out"},
+    .body = @embedFile("kernels/attn_out_lanes.metal"),
+    .header = nax_header,
+};
+
 /// o_proj's input, BF16 `[R, H * 256]`: every head's values times its gate. Null where `refusal` names a reason.
 pub fn attend(g: *Graph, c: *const Call) !?Array {
     return attendBy(g, c, if (c.own != null) &blocks else &partials);
@@ -332,7 +357,7 @@ pub fn attend(g: *Graph, c: *const Call) !?Array {
 /// The gate's product, encoded behind `read`, which does not wait for it: MLX walks the graph from its end, so of the two that this ties, the
 /// first is encoded last.
 pub fn gateBehind(g: *Graph, gate: Array, read: Array) !Array {
-    return after(g, gate, &.{read});
+    return order.after(g, gate, &.{read});
 }
 
 /// `attend` with the reads made by `read`, which must serve the call.
@@ -340,7 +365,41 @@ pub fn attendBy(g: *Graph, c: *const Call, read: *const Read) !?Array {
     if (refusal(g.s, c) != null) return null;
     const r: c_int = @intCast(c.rows.len);
     const h = kit.mlx_ops.shape(c.sinks)[0];
-    const p = try read(g, c, c.absorbed orelse try absorb(g, c, r, h), r, h);
+    return try join(g, c, try read(g, c, c.absorbed orelse try absorb(g, c, r, h), r, h), r, h);
+}
+
+/// `attend` of calls beside each other, whose heads are the same: every stage of all of them behind one barrier. MLX walks a layer of so many users
+/// depth first and encoded one call behind the other. The caches' appends go before the first read, or they would stand between two.
+/// False, and nothing in `outs`, where `refusal` names a reason for one of them.
+pub fn attendTogether(g: *Graph, calls: []Call, outs: []Array) !bool {
+    var caches: usize = 0;
+    var rows: usize = 0;
+    for (calls) |*c| {
+        if (refusal(g.s, c) != null) return false;
+        caches += c.kv.len;
+        rows += c.rows.len;
+    }
+    const h = kit.mlx_ops.shape(calls[0].sinks)[0];
+    const kv = try g.a.alloc(Array, caches);
+    defer g.a.free(kv);
+    const parts = try g.a.alloc([3]Array, calls.len);
+    defer g.a.free(parts);
+    var at: usize = 0;
+    for (calls, outs) |*c, *q| {
+        c.round = rows;
+        q.* = c.absorbed orelse try absorb(g, c, @intCast(c.rows.len), h);
+        @memcpy(kv[at..][0..c.kv.len], c.kv);
+        at += c.kv.len;
+    }
+    try order.together(g, outs, kv);
+    for (calls, outs, parts) |*c, q, *p| p.* = try (if (c.own != null) &blocks else &partials)(g, c, q, @intCast(c.rows.len), h);
+    try order.together(g, @as([*]Array, @ptrCast(parts.ptr))[0 .. 3 * parts.len], &.{});
+    for (calls, outs, parts) |*c, *o, p| o.* = try join(g, c, p, @intCast(c.rows.len), h);
+    return true;
+}
+
+/// The last stage: `p` is what the reads gave.
+fn join(g: *Graph, c: *const Call, p: [3]Array, r: c_int, h: c_int) !Array {
     const args = [_]Array{ p[0], p[1], p[2], c.sinks, c.kv_b.w, c.kv_b.scales, c.kv_b.biases, if (c.alone) try gateBehind(g, c.gate, p[0]) else c.gate };
     if (vectorParts(c, r, h) != null) {
         return try outRow(g, &args, h, kit.mlx_ops.shape(p[1])[2]);
@@ -348,6 +407,12 @@ pub fn attendBy(g: *Graph, c: *const Call, read: *const Read) !?Array {
     // Every threadgroup of a head joins all of its splits for itself, so one takes the head's 256 outputs and shares that work among 8 simdgroups.
     const nsg = 8;
     const at: l.Grid = .{ .grid = .{ value, h, @divTrunc(r + 15, 16) }, .group = 32 * nsg };
+    const splits = kit.mlx_ops.shape(p[1])[2];
+    // One user's rounds and wider ones were not timed. A text for each number of splits that long chats have, or `fewer` gives: no more to compile.
+    if (c.kv.len > 1 and r > 8 and r <= decode_rows and (splits == 1 or splits == 2 or splits == 4 or splits == 16) and forms.on(.short_path)) {
+        const out = try l.launch(g, &out_lanes_kernel, &args, at, &.{ .{ "NSG", nsg }, .{ "MAX_SPLITS", max_splits }, .{ "SPLITS", splits } }, 1, .{.{ &.{ r, h * value }, .bfloat16 }});
+        return out[0];
+    }
     const out = try l.launch(g, &out_kernel, &args, at, &.{ .{ "NSG", nsg }, .{ "MAX_SPLITS", max_splits } }, 1, .{.{ &.{ r, h * value }, .bfloat16 }});
     return out[0];
 }
@@ -396,6 +461,13 @@ pub var row_one_kernel: l.Kernel = .{
     .body = @embedFile("kernels/kv_row_one.metal"),
 };
 
+pub var row_wide_kernel: l.Kernel = .{
+    .name = "hy41tp_kv_row_wide",
+    .inputs = &row_inputs,
+    .outputs = &.{"out"},
+    .body = @embedFile("kernels/kv_row_wide.metal"),
+};
+
 pub fn kvRowsRefusal(s: kit.mlx_ops.Stream, x: Array, norm: Array, angles: Array) ?Refusal {
     const sh = kit.mlx_ops.shape(x);
     if (sh.len != 2 or !l.is(x, .bfloat16, &.{ sh[0], row_width }) or !l.is(norm, .float32, &.{latent}) or !l.is(angles, .float32, &.{ sh[0], rotary })) return .formats;
@@ -408,7 +480,9 @@ pub fn kvRows(g: *Graph, x: Array, norm: Array, angles: Array, eps: f32) !?Array
     if (kvRowsRefusal(g.s, x, norm, angles) != null) return null;
     const sh = kit.mlx_ops.shape(x);
     const alone = sh[0] == 1;
-    const at: l.Grid = if (alone) .{ .grid = .{ 256, 1, 1 }, .group = 256 } else .{ .grid = .{ sh[0] * 32, 1, 1 }, .group = 32 };
-    const out = try l.launch(g, if (alone) &row_one_kernel else &row_kernel, &.{ x, norm, angles, try g.fromSlice(f32, &.{eps}, &.{1}) }, at, &.{}, 1, .{.{ sh, .bfloat16 }});
+    // From 17 rows on, more than one user's round has. Timed at 28 and 98.
+    const wide = sh[0] > 16 and sh[0] <= 384 and forms.on(.short_path);
+    const at: l.Grid = if (alone or wide) .{ .grid = .{ sh[0] * 256, 1, 1 }, .group = 256 } else .{ .grid = .{ sh[0] * 32, 1, 1 }, .group = 32 };
+    const out = try l.launch(g, if (alone) &row_one_kernel else if (wide) &row_wide_kernel else &row_kernel, &.{ x, norm, angles, try g.fromSlice(f32, &.{eps}, &.{1}) }, at, &.{}, 1, .{.{ sh, .bfloat16 }});
     return out[0];
 }

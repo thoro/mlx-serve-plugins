@@ -2029,6 +2029,7 @@ const Stacked = struct {
             .draw_fused => null, // This stack leaves all sampling to the host.
             // The host draws the tokens of a sampled round, so nothing can stand behind them.
             .behind => if (x.drawn) null else b.gap.drafted == a.gap.drafted + x.users,
+            else => null, // The trial forms are off in the release stack.
         };
     }
 
