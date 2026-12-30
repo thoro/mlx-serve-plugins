@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const attn = @import("attn.zig");
+const key_rows = @import("keys.zig");
 const l = @import("launch.zig");
 const tk = @import("testkit.zig");
 const trials = @import("trials.zig");
@@ -241,7 +242,6 @@ test "hy41_tp attention: fewer splits are the best of those timed, hold every ke
 
 test "hy41_tp gpu attention: fewer splits stay as near to float64, and have today's words where only the simdgroups are fewer" {
     try tk.needNax();
-    defer forms.set(forms.every);
     // Heads, users, rows of each, keys (0: picks), rows beside the call, splits, whether the words are today's.
     const Shape = struct { h: usize, users: usize, per: usize, count: usize, beside: usize, splits: c_int, same: bool };
     for ([_]Shape{
@@ -264,9 +264,9 @@ test "hy41_tp gpu attention: fewer splits stay as near to float64, and have toda
         var kv: [attn.max_users]l.Array = undefined;
         var c = try x.call(&g, kv[0..s.users]);
         c.round = if (s.beside > 0) x.rows.len + s.beside else 0;
-        forms.set(forms.every & ~forms.mask(&.{.few_splits}));
-        const today = try wordsOf(&g, &c);
-        forms.set(forms.every);
+        var plain = c;
+        plain.large = false;
+        const today = try wordsOf(&g, &plain);
         const Seen = struct {
             var splits: c_int = 0;
             fn read(gg: *l.Graph, cc: *const attn.Call, q: l.Array, r: c_int, h: c_int) anyerror![3]l.Array {
@@ -284,7 +284,6 @@ test "hy41_tp gpu attention: fewer splits stay as near to float64, and have toda
 
 test "hy41_tp gpu attention: attn_out on lanes has the words of attn_out, and serves several users' calls of 1, 2, 4 and 16 splits" {
     try tk.needNax();
-    defer forms.set(forms.every);
     const k = &attn.out_lanes_kernel;
     // Heads, users, rows of each, keys (0: picks), whether the lanes serve it.
     const Shape = struct { h: usize, users: usize, per: usize, count: usize, serves: bool = true };
@@ -307,23 +306,30 @@ test "hy41_tp gpu attention: attn_out on lanes has the words of attn_out, and se
         defer g.deinit();
         var kv: [attn.max_users]l.Array = undefined;
         const c = try x.call(&g, kv[0..s.users]);
-        forms.set(0);
-        const today = try wordsOf(&g, &c);
-        forms.set(forms.mask(&.{.short_path}));
-        try t.expectEqualSlices(u16, today, try wordsOf(&g, &c));
+        var plain = c;
+        plain.large = false;
+        const today = try wordsOf(&g, &plain);
+        // Feed identical partials to the long and short output kernels.
+        const Plain = struct {
+            fn read(gg: *l.Graph, cc: *const attn.Call, q: l.Array, r: c_int, h: c_int) anyerror![3]l.Array {
+                var base = cc.*;
+                base.large = false;
+                return attn.partials(gg, &base, q, r, h);
+            }
+        };
+        try t.expectEqualSlices(u16, today, try readBy(&g, &c, &Plain.read));
         // The faults: the sink has no share; two values of each four change places in the sums of 64.
         const own = k.*;
         defer k.* = own;
         k.* = try x.host.faulty(&own, "float total = metal::precise::exp(sink[h] - M);", "float total = 0.0f;");
-        try t.expectEqual(!s.serves, std.mem.eql(u16, today, try wordsOf(&g, &c)));
+        try t.expectEqual(!s.serves, std.mem.eql(u16, today, try readBy(&g, &c, &Plain.read)));
         k.* = try x.host.faulty(&own, "acc += float(v[3]);", "acc += float(v[2]);");
-        try t.expectEqual(!s.serves, std.mem.eql(u16, today, try wordsOf(&g, &c)));
+        try t.expectEqual(!s.serves, std.mem.eql(u16, today, try readBy(&g, &c, &Plain.read)));
     }
 }
 
 test "hy41_tp gpu attention: the KV's rows by 256 threads each have the words of 32, and serve 17 to 384 rows" {
     try tk.needNax();
-    defer forms.set(forms.every);
     var host = tk.Host.init(78);
     defer host.deinit();
     const k = &attn.row_wide_kernel;
@@ -341,9 +347,7 @@ test "hy41_tp gpu attention: the KV's rows by 256 threads each have the words of
             }
         };
         const args = .{ x, norm, angles };
-        forms.set(forms.every & ~forms.mask(&.{.short_path}));
-        const today = try Kept.words(&g, args, 16);
-        forms.set(forms.every);
+        const today = try Kept.words(&g, args, 1);
         try t.expectEqualSlices(u16, today, try Kept.words(&g, args, 16));
         const serves = rows > 16 and rows <= 384;
         for ([_][2][]const u8{ .{ "scale[1] * (v[1] * norm)", "scale[1] * v[1]" }, .{ "sn = rr[ROT / 2 + lane]", "sn = rr[lane]" } }) |f| {
@@ -925,10 +929,76 @@ test "hy41_tp gpu attention: a cache row alone, by 256 threads, has the words of
     }
 }
 
+test "hy41_tp key rows: kept are each head's 192 rows in front, as code, scale and bias give them" {
+    var h = tk.Host.init(12);
+    defer h.deinit();
+    var g = l.Graph.init(t.allocator, tk.stream());
+    defer g.deinit();
+    const heads = 3;
+    const m = try h.matrix(heads * per_head, attn.latent, 8, 0.05);
+    const got = try tk.words(&g, (try key_rows.rowsOf(&g, try m.arrays(&g, &.{heads * per_head}))).?);
+    try t.expectEqual(heads * attn.key * attn.latent, got.len);
+    for (0..heads) |head| for (0..attn.key) |i| for (0..attn.latent) |j| {
+        const row = head * per_head + i;
+        const group = (row * attn.latent + j) / 64;
+        const product = m.scales[group] * @as(f32, @floatFromInt(m.codes[row * attn.latent + j]));
+        try t.expectEqual(tk.toBf16(product + m.biases[group]), got[(head * attn.key + i) * attn.latent + j]);
+    };
+    for ([_]struct { c_int, c_int, u4 }{ .{ 449, 512, 8 }, .{ 448, 1024, 8 }, .{ 448, 512, 4 } }) |c|
+        try t.expectEqual(null, try key_rows.rowsOf(&g, try tk.blank(&g, &.{c[0]}, c[1], c[2])));
+}
+
+test "hy41_tp gpu key rows: absorb from them is as near to float64 as from the codes, with the same rotary words, a row the same in any company, and planted faults show" {
+    try tk.needNax();
+    defer key_rows.on = false;
+    for ([_][2]c_int{ .{ 2, 16 }, .{ 5, 32 }, .{ 16, 16 }, .{ 17, 32 }, .{ 116, 32 }, .{ 500, 16 }, .{ 905, 32 } }) |shape| {
+        const r, const h = shape;
+        var x = try Inputs.window(@intCast(h), 1, @intCast(r), 512);
+        defer x.deinit();
+        var g = l.Graph.init(t.allocator, tk.stream());
+        defer g.deinit();
+        var kv: [1]l.Array = undefined;
+        var c = try x.call(&g, &kv);
+        c.keys = (try key_rows.rowsOf(&g, c.kv_b)).?;
+        var said: [2][]const u16 = undefined;
+        for (&said, [_]bool{ false, true }) |*s, on| {
+            key_rows.on = on;
+            const was = key_rows.ran;
+            s.* = try tk.words(&g, try attn.absorb(&g, &c, r, h));
+            try t.expectEqual(was + @intFromBool(on), key_rows.ran);
+        }
+        // Rows and heads at both ends and in the middle.
+        var far: [2]f64 = @splat(0);
+        const rows, const heads = .{ @as(usize, @intCast(r)), @as(usize, @intCast(h)) };
+        for ([_]usize{ 0, rows / 2, rows - 1 }) |row| for ([_]usize{ 0, heads / 2, heads - 1 }) |head| {
+            const want = x.absorbed(row, head);
+            const at = (row * heads + head) * attn.row_width;
+            for (&far, said) |*f, s| f.* = @max(f.*, tk.distance(s[at..][0..attn.latent], want[0..attn.latent]));
+            try t.expectEqualSlices(u16, said[0][at + attn.latent ..][0..attn.rotary], said[1][at + attn.latent ..][0..attn.rotary]);
+        };
+        errdefer std.debug.print("{d} rows, {d} heads: {e} from the codes, {e} from the rows\n", .{ r, h, far[0], far[1] });
+        try t.expect(far[1] < 1.5 * far[0] and far[1] < 5e-3);
+        // The first two rows alone.
+        if (r > 2) {
+            var two = c;
+            two.q = try g.sliceAxis(c.q, 0, 0, 2);
+            two.angles = try g.sliceAxis(c.angles, 0, 0, 2);
+            const few = try tk.words(&g, try attn.absorb(&g, &two, 2, h));
+            try t.expectEqualSlices(u16, said[1][0..few.len], few);
+        }
+        for ([_][2][]const u8{ .{ "storage[i] = m < R", "storage[i] = m + 1 < R" }, .{ "C[e] += P[e];", "C[e] += k == 128 ? 0.0f : P[e];" } }) |fault| {
+            const good = key_rows.kernel;
+            defer key_rows.kernel = good;
+            key_rows.kernel = try x.host.faulty(&good, fault[0], fault[1]);
+            const bad = try tk.words(&g, try attn.absorb(&g, &c, r, h));
+            const at = ((rows - 1) * heads + heads - 1) * attn.row_width;
+            try t.expect(tk.distance(bad[at..][0..attn.latent], x.absorbed(rows - 1, heads - 1)[0..attn.latent]) > 0.1);
+        }
+    }
+}
+
 test "hy41_tp gpu attention: absorb in fours keeps the exact query and rotary words on full and partial tiles" {
     try tk.needNax();
-    const previous = attn.absorb_four;
-    defer attn.absorb_four = previous;
     for ([_][2]c_int{ .{ 1, 16 }, .{ 3, 32 }, .{ 16, 16 }, .{ 17, 32 }, .{ 56, 32 }, .{ 905, 16 }, .{ 905, 32 } }) |shape| {
         const r, const h = shape;
         var x = try Inputs.window(@intCast(h), 1, @intCast(r), 512);
@@ -937,12 +1007,15 @@ test "hy41_tp gpu attention: absorb in fours keeps the exact query and rotary wo
         defer g.deinit();
         var kv: [1]l.Array = undefined;
         const c = try x.call(&g, &kv);
-        attn.absorb_four = false;
-        const want = try tk.words(&g, try attn.absorb(&g, &c, r, h));
-        attn.absorb_four = true;
+        // The one-row kernel also accepts complete and partial tiles.
+        const ref = try l.launch(&g, &attn.absorb_kernel, &.{ c.q, c.kv_b.w, c.kv_b.scales, c.kv_b.biases, c.angles }, .{
+            .grid = .{ attn.latent, h, @divTrunc(r + 15, 16) },
+            .group = 64,
+        }, &.{}, 1, .{.{ &.{ r, h, attn.row_width }, .bfloat16 }});
+        const want = try tk.words(&g, ref[0]);
         try t.expectEqualSlices(u16, want, try tk.words(&g, try attn.absorb(&g, &c, r, h)));
 
-        // A wrong shift distinguishes a live trial from a comparison of the baseline with itself.
+        // A wrong shift should affect only multi-row queries.
         if (r <= 3) {
             const saved = attn.absorb_four_kernel;
             defer attn.absorb_four_kernel = saved;

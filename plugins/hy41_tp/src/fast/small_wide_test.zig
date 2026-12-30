@@ -29,27 +29,22 @@ test "hy41_tp small_wide: a block holds the numbers of 32 rows and 32 columns, e
         try t.expectEqual(null, try small.blocks(&g, try tk.blank(&g, &.{c[0]}, c[1], c[2])));
 }
 
-test "hy41_tp small_wide: a pass reads the blocks of 65 to 128 rows, and only where the trial asks for it" {
-    defer small.on = false;
+test "hy41_tp small_wide: a pass reads the blocks of 65 to 128 rows only" {
     var g = l.Graph.init(t.allocator, tk.stream());
     defer g.deinit();
     const m: Matrix = .{ .w = try g.zeros(&.{1}, .uint32), .bits = 8, .wide = try g.zeros(&.{2}, .bfloat16) };
     const plain: Matrix = .{ .w = m.w, .bits = 8 };
-    for ([_]bool{ false, true }) |on| {
-        small.on = on;
-        for ([_]usize{ 1, 28, 64, 65, 96, 128, 129, 2048 }) |rows| {
-            const wide = on and rows > 64 and rows < 129;
-            try t.expectEqual(wide, small.takes(rows));
-            try t.expectEqual((if (wide) m.wide.? else m.w).ctx, m.read(rows).ctx);
-            try t.expectEqual(m.w.ctx, plain.read(rows).ctx);
-        }
+    for ([_]usize{ 1, 28, 64, 65, 96, 128, 129, 2048 }) |rows| {
+        const wide = rows > 64 and rows < 129;
+        try t.expectEqual(wide, small.takes(rows));
+        try t.expectEqual((if (wide) m.wide.? else m.w).ctx, m.read(rows).ctx);
+        try t.expectEqual(m.w.ctx, plain.read(rows).ctx);
     }
     try t.expectEqual(m.wide.?.ctx, m.codes().wide.?.ctx);
 }
 
 test "hy41_tp gpu small_wide: 65 to 128 rows are as near to float64 as by the kit's kernel, other calls keep its words, and planted faults show" {
     try tk.needNax();
-    defer small.on = false;
     var h = tk.Host.init(144);
     defer h.deinit();
     const most = 129;
@@ -73,11 +68,7 @@ test "hy41_tp gpu small_wide: 65 to 128 rows are as near to float64 as by the ki
             p.wide = null;
             const kits = try tk.words(&g, try p.times(&g, in, 8));
             p.wide = wide;
-            small.on = false;
             var ran = small.ran;
-            try t.expectEqualSlices(u16, kits, try tk.words(&g, try p.times(&g, in, 8)));
-            try t.expectEqual(ran, small.ran);
-            small.on = true;
             const got = try tk.words(&g, try p.times(&g, in, 8));
             if (!small.takes(rows)) {
                 try t.expectEqual(ran, small.ran);

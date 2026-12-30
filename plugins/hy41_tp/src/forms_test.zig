@@ -1,5 +1,6 @@
-//! Each form of `forms.zig` in whole passes of the tiny model: the words of a pass without it, and what it says it launched.
+//! Full passes against serial submission, including the cached words and exact launch counts.
 
+const trunk = @import("trunk.zig");
 const std = @import("std");
 const kit = @import("mlx_serve");
 const fixture = @import("fixture.zig");
@@ -84,7 +85,7 @@ fn rowsOf(c: Call) u64 {
 }
 
 /// What a call should launch.
-fn expected(c: Call, mask: forms.Mask, gpu: bool, pair: bool, p: Pack) forms.Count {
+fn expected(c: Call, submitted: bool, gpu: bool, pair: bool, p: Pack) forms.Count {
     const n = rowsOf(c);
     if (!forms.few(n)) return .{};
     // The last layer of a prompt goes on with one row.
@@ -94,28 +95,21 @@ fn expected(c: Call, mask: forms.Mask, gpu: bool, pair: bool, p: Pack) forms.Cou
         .passes = 1,
         .rows = n,
         .layers = layers - cut,
-        .routed = if (gpu and p.routed and has(mask, .route) != 0) layers - 1 - cut else 0,
-        .nears = if (gpu and n == 5 and c.who.len != 5 and has(mask, .near) != 0) layers - 1 - cut else 0,
-        .handed = if (has(mask, .fourth) != 0) p.fourth else layers,
-        .waited = if (gpu and pair) left(c, mask, p) else 0,
+        .routed = if (gpu and p.routed) layers - 1 - cut else 0,
+        .nears = if (gpu and n == 5 and c.who.len != 5) layers - 1 - cut else 0,
+        .handed = if (submitted) p.fourth else 0,
+        .waited = if (gpu and pair and submitted) left(c, p) else 0,
         // Two a layer and the head's, but for what has one row.
-        .twice = if (gpu and has(mask, .again) != 0) 2 * layers + 1 - 2 * cut else 0,
+        .twice = if (gpu) 2 * layers + 1 - 2 * cut else 0,
     };
 }
 
 /// The sums of all of a pair's rows that their reader waits for: not those before a table, nor the last layer's where it was handed over.
-fn left(c: Call, mask: forms.Mask, p: Pack) u64 {
-    if (!forms.few(rowsOf(c)) or has(mask, .inside) == 0) return 0;
+fn left(c: Call, p: Pack) u64 {
+    if (!forms.few(rowsOf(c))) return 0;
     if (c.prompt) return 2 * p.layers - p.landed - 2;
-    return 2 * p.layers - p.landed - @intFromBool(has(mask, .fourth) == 0);
+    return 2 * p.layers - p.landed;
 }
-
-/// Whether `mask` has the form, as 0 or 1.
-fn has(mask: forms.Mask, f: forms.Form) u1 {
-    return @intCast(mask >> @backingInt(f) & 1);
-}
-
-const only = forms.mask;
 
 fn sameWords(g: *ops.Graph, x: A, y: A) !bool {
     const same = try g.call(mlx.mlx_array_equal, .{ x, y, false });
@@ -133,18 +127,20 @@ fn packOf(b: *Bench) Pack {
     return p;
 }
 
-/// `base` is the mask they are compared with. `b` may be a pair's rank.
-fn expectForms(b: *Bench, base: forms.Mask, masks: []const forms.Mask, gpu: bool, behind: u32) !void {
+/// Compare with the graph submitted all at once and sums landed by MLX.
+fn expectForms(b: *Bench, gpu: bool, behind: u32) !void {
+    const forced = fast.waits.forced;
+    defer fast.waits.forced = forced;
+    defer trunk.submits = true;
     const pair = @as(*plugin.Model, @ptrCast(@alignCast(b.t.model))).base.tp.active();
     const layers = @as(*plugin.Model, @ptrCast(@alignCast(b.t.model))).base.weights.layers.len;
     const pack = packOf(b);
-    defer forms.set(forms.every);
     // The host's caches are known from the first forward of the kit's own driver.
     var first = try reference.newCache();
     defer first.deinit();
     try ops.eval(try b.g.adopt(try b.t.forward(&first, try b.g.zeros(&.{ 1, 1 }, .int32), .{ .hidden = false })));
     var caches: [2][users]driver.Cache = undefined;
-    for (masks) |mask| {
+    {
         for (&caches) |*cs| for (cs) |*c| {
             c.* = try reference.newCache();
         };
@@ -152,11 +148,12 @@ fn expectForms(b: *Bench, base: forms.Mask, masks: []const forms.Mask, gpu: bool
         for (@as([]const Call, if (!gpu and layers == wide_pack.layers) &quick_calls else &calls), 0..) |call, i| {
             var g = b.g.scope();
             defer g.deinit();
-            errdefer std.debug.print("\nerror: FORMS: mask 0x{x}, call {d}, {d} rows, {d} tokens more\n", .{ mask, i, rowsOf(call), behind });
+            errdefer std.debug.print("\nerror: FORMS: call {d}, {d} rows, {d} tokens more\n", .{ i, rowsOf(call), behind });
             var said: [2]A = undefined;
             var stayed: [2]u64 = undefined;
-            for (&said, &stayed, &caches, [_]forms.Mask{ base, mask }) |*x, *own, *cs, m| {
-                forms.set(m);
+            for (&said, &stayed, &caches, [_]bool{ false, true }) |*x, *own, *cs, submitted| {
+                trunk.submits = submitted;
+                fast.waits.forced = if (submitted) forced else false;
                 const was = forms.count;
                 const sums = fast.waits.used;
                 if (call.prompt) {
@@ -167,17 +164,17 @@ fn expectForms(b: *Bench, base: forms.Mask, masks: []const forms.Mask, gpu: bool
                 own.* = (fast.waits.used.sums - sums.sums) - (fast.waits.used.handed - sums.handed);
                 var got = forms.count.since(was);
                 // How many products a layer has depends on the pack; that there are some, and only where asked, does not.
-                const many = gpu and has(m, .many) != 0 and forms.few(rowsOf(call));
+                const many = gpu and forms.few(rowsOf(call));
                 try testing.expectEqual(many, got.many > 0);
                 got.many = 0;
-                const want = expected(call, m, gpu, pair, pack);
+                const want = expected(call, submitted, gpu, pair, pack);
                 errdefer std.debug.print("\nerror: FORMS: launched {any}\nerror: FORMS: expected {any}\n", .{ got, want });
                 try testing.expectEqual(want, got);
             }
-            // The trunk's own count, also without a GPU. One row's sums stay in both, but for the last of a prompt's few rows where every layer goes over.
             if (pair and forms.few(rowsOf(call))) {
-                const last: u64 = @intFromBool(call.prompt);
-                try testing.expectEqual(stayed[0] + left(call, mask, pack) + last * has(mask, .fourth), stayed[1] + left(call, base, pack) + last * has(base, .fourth));
+                try testing.expectEqual(0, stayed[0]);
+                // A prompt's last layer also leaves its two single-row sums to their readers.
+                try testing.expectEqual(left(call, pack) + 2 * @as(u64, @intFromBool(call.prompt)), stayed[1]);
             }
             for (call.who) |u| for (caches[0][u].kv.entries[0..layers], caches[1][u].kv.entries[0..layers], 0..) |x, y, layer| {
                 errdefer std.debug.print("\nerror: FORMS: caches of user {d}, layer {d}\n", .{ u, layer });
@@ -191,11 +188,11 @@ fn expectForms(b: *Bench, base: forms.Mask, masks: []const forms.Mask, gpu: bool
     }
 }
 
-test "hy41_tp forms: in whole passes each form gives the words of a pass without it and counts its launches" {
+test "hy41_tp forms: whole passes agree with serial submission and count their launches" {
     var b: Bench = undefined;
     try b.open(.{}, null, null);
     defer b.close();
-    try expectForms(&b, 0, &.{ only(&.{.fourth}), only(&.{ .route, .fourth }) }, false, 0);
+    try expectForms(&b, false, 0);
 }
 
 fn linked(rank: u32) kit.abi.plugin.DistOps {
@@ -211,29 +208,22 @@ test "hy41_tp forms: on a pair a few rows' sums are left to their readers where 
         const link = linked(@intCast(rank));
         try b.open(.{ .bits = 4, .released = true }, &link, null);
         defer b.close();
-        try expectForms(&b, 0, &.{ only(&.{.inside}), only(&.{ .inside, .fourth }) }, false, 0);
+        try expectForms(&b, false, 0);
     }
 }
 
 test "hy41_tp forms: a few rows hand over the first layer and every fourth where asked" {
-    defer forms.set(forms.every);
     var b: Bench = undefined;
     try b.open(.{}, null, null);
     defer b.close();
     var cache = try reference.newCache();
     defer cache.deinit();
-    for ([_]struct { c_int, forms.Mask, bool }{ .{ 5, only(&.{.fourth}), false }, .{ 5, 0, true }, .{ 9, only(&.{.fourth}), true } }) |x| {
-        forms.set(x[1]);
+    for ([_]struct { c_int, bool }{ .{ 5, false }, .{ 9, true } }) |x| {
         const logits = try b.g.adopt(try b.t.forward(&cache, try b.g.zeros(&.{ 1, x[0] }, .int32), .{ .hidden = false }));
         try mlx.check(mlx.mlx_synchronize(b.g.s));
-        for (cache.kv.entries, 0..) |e, i| try testing.expectEqual(x[2] or i < small.layers - 1, mlx.arrayIsAvailable(e.keys));
+        for (cache.kv.entries, 0..) |e, i| try testing.expectEqual(x[1] or i < small.layers - 1, mlx.arrayIsAvailable(e.keys));
         try ops.eval(logits);
     }
-}
-
-/// Rounds of 20 users, more than a call of the attention takes, behind prompts of `behind` tokens and more: the words with `mask` are those with `base`.
-fn expectCrowd(b: *Bench, base: forms.Mask, mask: forms.Mask, behind: c_int) !void {
-    return expectCrowdWith(b, base, mask, behind, .masks);
 }
 
 /// The distance of `x` from `y` over `y`'s size.
@@ -246,15 +236,14 @@ fn apart(g: *ops.Graph, x: A, y: A) !f32 {
     return v;
 }
 
-/// What the second of the rounds has beside its mask. `beside`: its latent and shared products beside the router, in each layer with experts.
-/// `small`: its small products from the kept blocks, which round otherwise.
-fn expectCrowdWith(b: *Bench, base: forms.Mask, mask: forms.Mask, behind: c_int, kind: enum { masks, beside, small }) !void {
-    const lever = fast.experts.beside_router;
+/// Compare against serial attention, `small`: the packed products of the same small matrices, `keys`: attention's queries by the codes of `kv_b`.
+fn expectCrowdWith(b: *Bench, behind: c_int, kind: enum { serial, small, keys }) !void {
     const kept = fast.small_wide;
-    defer lever.on = false;
-    defer kept.on = false;
+    defer kept.refuse = false;
+    const by = fast.keys;
+    defer by.on = false;
     const layers = @as(*plugin.Model, @ptrCast(@alignCast(b.t.model))).base.weights.layers.len;
-    defer forms.set(forms.every);
+    defer fast.attn.refuse_batch = false;
     var caches: [2][20]driver.Cache = undefined;
     for (&caches) |*cs| for (cs) |*c| {
         c.* = try reference.newCache();
@@ -266,7 +255,6 @@ fn expectCrowdWith(b: *Bench, base: forms.Mask, mask: forms.Mask, behind: c_int,
         u.* = i;
         n.* = @intCast(1 + i % 7);
     }
-    forms.set(base);
     for (&caches) |*cs| for (cs, 0..) |*c, i| {
         var g = b.g.scope();
         defer g.deinit();
@@ -276,25 +264,26 @@ fn expectCrowdWith(b: *Bench, base: forms.Mask, mask: forms.Mask, behind: c_int,
         var g = b.g.scope();
         defer g.deinit();
         var said: [2]A = undefined;
-        for (&said, &caches, [_]forms.Mask{ base, mask }, [_]bool{ false, true }) |*x, *cs, m, second| {
-            forms.set(m);
-            lever.on = second and kind == .beside;
-            kept.on = second and kind == .small;
-            const was = lever.layers;
+        for (&said, &caches, [_]bool{ false, true }) |*x, *cs, second| {
+            fast.attn.refuse_batch = !second and kind == .serial;
+            kept.refuse = !second and kind == .small;
+            by.on = second and kind == .keys;
             const made = kept.ran;
+            const keyed = by.ran;
             x.* = try b.together(&g, cs, &who, round[0], round[1]);
-            try testing.expectEqual(lever.on, lever.layers > was);
             // The rows are 20, 77 and 100. The first layer is dense: it has q_a and kv_a alone.
-            try testing.expectEqual(if (kept.on and round[0] > 1) 4 * layers - 2 else 0, kept.ran - made);
+            try testing.expectEqual(if (!kept.refuse and kind == .small and round[0] > 1) 4 * layers - 2 else 0, kept.ran - made);
+            // Twenty users are two calls of the attention.
+            try testing.expectEqual(if (by.on) 2 * layers else 0, by.ran - keyed);
             try ops.eval(x.*);
         }
-        if (kind == .small) {
+        if (kind == .small or kind == .keys) {
             const far = try apart(&g, said[1], said[0]);
             errdefer std.debug.print("\nerror: the logits are {e} apart\n", .{far});
             try testing.expect(far < 0.05);
             continue;
         }
-        errdefer std.debug.print("\nerror: FORMS: mask 0x{x}, rounds of {d} rows\n", .{ mask, round[0] });
+        errdefer std.debug.print("\nerror: FORMS: rounds of {d} rows\n", .{round[0]});
         if (!try sameWords(&g, said[0], said[1])) return error.OtherLogits;
     }
 }
@@ -303,32 +292,25 @@ test "hy41_tp forms: a round of 20 users, whose attention is two calls, has the 
     var b: Bench = undefined;
     try b.open(.{ .bits = 4, .released = true }, null, null);
     defer b.close();
-    try expectCrowd(&b, 0, only(&.{.two_parts}), 9);
-}
-
-test "hy41_tp beside: a round of 20 users has the same words with its two small products beside the router" {
-    var b: Bench = undefined;
-    try b.open(.{ .bits = 4, .released = true }, null, null);
-    defer b.close();
-    for ([_]forms.Mask{ 0, forms.every }) |mask| try expectCrowdWith(&b, mask, mask, 9, .beside);
-}
-
-test "hy41_tp gpu beside: a round of 20 users on the GPU too, with the release's widths and 512 experts" {
-    try @import("fast/testkit.zig").needNax();
-    var b: Bench = undefined;
-    try b.openOn(@import("fast/testkit.zig").stream(), .{ .bits = 4, .released = true, .wide = true, .many = true }, null, null);
-    defer b.close();
-    for ([_]forms.Mask{ 0, forms.every }) |mask| try expectCrowdWith(&b, mask, mask, 9, .beside);
+    try expectCrowdWith(&b, 9, .serial);
 }
 
 test "hy41_tp gpu small_wide: rounds of 77 and 100 rows read each layer's own kept blocks, one of 20 rows none, and the logits stay near" {
     try @import("fast/testkit.zig").needNax();
-    fast.small_wide.asked = true;
-    defer fast.small_wide.asked = false;
     var b: Bench = undefined;
     try b.openOn(@import("fast/testkit.zig").stream(), .{ .bits = 4, .released = true, .wide = true, .many = true }, null, null);
     defer b.close();
-    for ([_]forms.Mask{ 0, forms.every }) |mask| try expectCrowdWith(&b, mask, mask, 9, .small);
+    try expectCrowdWith(&b, 9, .small);
+}
+
+test "hy41_tp gpu key rows: rounds of 20, 77 and 100 rows read each layer's own kept rows, and the logits stay near" {
+    try @import("fast/testkit.zig").needNax();
+    fast.keys.asked = true;
+    defer fast.keys.asked = false;
+    var b: Bench = undefined;
+    try b.openOn(@import("fast/testkit.zig").stream(), .{ .bits = 4, .released = true, .wide = true, .many = true }, null, null);
+    defer b.close();
+    try expectCrowdWith(&b, 9, .keys);
 }
 
 test "hy41_tp gpu forms: a round of 20 users on the GPU too, with the release's widths, below and past 2,048 tokens" {
@@ -336,10 +318,7 @@ test "hy41_tp gpu forms: a round of 20 users on the GPU too, with the release's 
     var b: Bench = undefined;
     try b.openOn(@import("fast/testkit.zig").stream(), .{ .bits = 4, .released = true, .wide = true }, null, null);
     defer b.close();
-    for ([_]c_int{ 9, 2100 }) |behind| try expectCrowd(&b, 0, only(&.{ .two_parts, .short_path }), behind);
-    // Up to 128 keys are one split, and fewer simdgroups change no word. Past 2,048 tokens the splits are fewer: another rounding.
-    try expectCrowd(&b, 0, only(&.{ .two_parts, .few_splits }), 9);
-    try testing.expectError(error.OtherLogits, expectCrowd(&b, 0, only(&.{ .two_parts, .few_splits }), 2100));
+    for ([_]c_int{ 9, 2100 }) |behind| try expectCrowdWith(&b, behind, .serial);
 }
 
 test "hy41_tp gpu forms: on the GPU too, with the release's widths: a router of another number of experts is left to the launches apart" {
@@ -347,15 +326,15 @@ test "hy41_tp gpu forms: on the GPU too, with the release's widths: a router of 
     var b: Bench = undefined;
     try b.openOn(@import("fast/testkit.zig").stream(), .{ .bits = 4, .released = true, .wide = true }, null, null);
     defer b.close();
-    try expectForms(&b, 0, &.{only(&.{.route})}, true, 0);
+    try expectForms(&b, true, 0);
 }
 
-test "hy41_tp gpu forms: with the release's 512 experts router, pick and weights of all rows are one launch in every sparse layer, alone and with all" {
+test "hy41_tp gpu forms: with the release's 512 experts router, pick and weights of all rows are one launch in every sparse layer" {
     try @import("fast/testkit.zig").needNax();
     var b: Bench = undefined;
     try b.openOn(@import("fast/testkit.zig").stream(), .{ .bits = 4, .released = true, .wide = true, .many = true }, null, null);
     defer b.close();
-    try expectForms(&b, 0, &.{ only(&.{.route}), only(&.{ .route, .fourth, .again }) }, true, 0);
+    try expectForms(&b, true, 0);
 }
 
 test "hy41_tp forms: the pack of 512 experts, without a GPU" {
@@ -363,7 +342,7 @@ test "hy41_tp forms: the pack of 512 experts, without a GPU" {
     try b.open(.{ .bits = 4, .released = true, .wide = true, .many = true }, null, null);
     defer b.close();
     try testing.expect(packOf(&b).routed);
-    try expectForms(&b, 0, &.{only(&.{ .route, .fourth })}, false, 0);
+    try expectForms(&b, false, 0);
 }
 
 test "hy41_tp gpu forms: on the GPU too, with the release's widths: all together, below and past 2,048 tokens" {
@@ -371,15 +350,7 @@ test "hy41_tp gpu forms: on the GPU too, with the release's widths: all together
     var b: Bench = undefined;
     try b.openOn(@import("fast/testkit.zig").stream(), .{ .bits = 4, .released = true, .wide = true }, null, null);
     defer b.close();
-    for ([_]u32{ 0, 2100 }) |behind| try expectForms(&b, forms.rounding, &.{forms.rounding | only(&.{ .route, .fourth, .again })}, true, behind);
-}
-
-test "hy41_tp gpu forms: on the GPU too, with the release's widths: the streams made twice, alone and with all" {
-    try @import("fast/testkit.zig").needNax();
-    var b: Bench = undefined;
-    try b.openOn(@import("fast/testkit.zig").stream(), .{ .bits = 4, .released = true, .wide = true }, null, null);
-    defer b.close();
-    try expectForms(&b, 0, &.{ only(&.{.again}), only(&.{ .again, .route, .fourth }) }, true, 0);
+    for ([_]u32{ 0, 2100 }) |behind| try expectForms(&b, true, behind);
 }
 
 test "hy41_tp gpu forms: over a link the streams' launches of a few rows wait for each sum themselves and the words are the same, on either rank" {
@@ -387,13 +358,12 @@ test "hy41_tp gpu forms: over a link the streams' launches of a few rows wait fo
     try @import("fast/testkit.zig").needNax();
     try @import("fast/ring_test.zig").needFastFences();
     if (fast.waits.counts() == null) return error.MlxWithoutThePatch;
-    const own = only(&.{.inside});
     for (0..2) |rank| {
         var b: Bench = undefined;
         const link = linked(@intCast(rank));
         try b.openOn(@import("fast/testkit.zig").stream(), .{ .bits = 4, .released = true, .wide = true }, &link, null);
         defer b.close();
-        try expectForms(&b, 0, &.{ own, own | only(&.{.again}), own | only(&.{ .again, .route, .fourth }) }, true, 0);
+        try expectForms(&b, true, 0);
     }
 }
 
@@ -401,7 +371,7 @@ test "hy41_tp forms: at the release's widths, without a GPU: the counts of every
     var b: Bench = undefined;
     try b.open(.{ .bits = 4, .released = true, .wide = true }, null, null);
     defer b.close();
-    try expectForms(&b, 0, &.{only(&.{.fourth})}, false, 0);
+    try expectForms(&b, false, 0);
 }
 
 test "hy41_tp forms: at the release's widths, without a GPU: the sums a pair's rank leaves to their readers" {
@@ -411,5 +381,5 @@ test "hy41_tp forms: at the release's widths, without a GPU: the sums a pair's r
     const link = linked(1);
     try b.open(.{ .bits = 4, .released = true, .wide = true }, &link, null);
     defer b.close();
-    try expectForms(&b, 0, &.{ only(&.{.inside}), only(&.{ .inside, .fourth }) }, false, 0);
+    try expectForms(&b, false, 0);
 }

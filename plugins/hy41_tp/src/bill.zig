@@ -9,6 +9,7 @@ const max_rows = @import("fast/attn.zig").max_rows;
 const block_rows = @import("fast/experts.zig").block_rows;
 const Upper = @import("fast/head4.zig").Upper;
 const small_wide = @import("fast/small_wide.zig");
+const keys = @import("fast/keys.zig");
 /// The rows of a prompt's rest that the host joins to its last pass, and one.
 const rest = kit.bases.run.TAIL_MERGE_MAX;
 const TensorCut = kit.weights.shard.TensorCut;
@@ -64,7 +65,7 @@ fn withMargin(bytes: u64) u64 {
 }
 
 pub fn widestPass(p: *const abi.Parsed, room: u64, context: u64, explicit: u32, ladder: u32) callconv(.c) u32 {
-    return widest(config.of(p), withCopy(room, if (leftOut("width")) 0 else copied.load(.monotonic)), context, explicit, ladder, kit.mlx_device.naxAvailable());
+    return widest(config.of(p), withCopy(room, copied.load(.monotonic)), context, explicit, ladder, kit.mlx_device.naxAvailable());
 }
 
 /// The bytes of the second copies that a load holds, nearly all the experts'. The host gives a pass a quarter of what the weights leave free, so they
@@ -108,13 +109,13 @@ pub const Copies = struct {
     head: HeadCopy,
 
     pub fn here(p: *const abi.Parsed, h: *const Held) Copies {
-        return of(config.of(p), h, matrix_unit orelse kit.mlx_device.naxAvailable(), leftOut("blocks"), kit.system.deviceWorkingSet());
+        return of(config.of(p), h, matrix_unit orelse kit.mlx_device.naxAvailable(), kit.system.deviceWorkingSet());
     }
 
     /// `ceiling`: the bytes the GPU may hold. The experts' copy goes first: it saves more.
-    fn of(c: *const Config, h: *const Held, unit: bool, no_blocks: bool, ceiling: u64) Copies {
+    fn of(c: *const Config, h: *const Held, unit: bool, ceiling: u64) Copies {
         const one = @import("fast/experts.zig").oneExperts();
-        var x: Copies = .{ .blocks = if (no_blocks) .left_out else if (!unit) .no_matrix_unit else if (one) onlyFor(c, h, ceiling) else blocksFor(c, h, ceiling), .head = .on };
+        var x: Copies = .{ .blocks = if (!unit) .no_matrix_unit else if (one) onlyFor(c, h, ceiling) else blocksFor(c, h, ceiling), .head = .on };
         if (h.head == 0) x.head = .unused else if (!h.head_bf16) x.head = .scales_not_bf16 else if (!unit) x.head = .no_matrix_unit else if (h.all + x.bytes(h) + beside(c) > ceiling) x.head = .no_room;
         return x;
     }
@@ -129,14 +130,7 @@ pub const Copies = struct {
 pub const HeadCopy = enum { on, unused, scales_not_bf16, no_matrix_unit, no_room, no_bound };
 
 /// Whether a load holds the experts a second time in blocks (`fast/experts.zig`), or why not.
-pub const Blocks = enum { on, only, left_out, not_4_bits, no_matrix_unit, no_room };
-
-/// `HY41TP_LEAVE_OUT=blocks,warm,width` measures a build without the copy, without what `launch.warms` turns on, without `copied`'s share.
-pub fn leftOut(part: []const u8) bool {
-    var parts = std.mem.splitScalar(u8, std.mem.span(std.c.getenv("HY41TP_LEAVE_OUT") orelse return false), ',');
-    while (parts.next()) |x| if (std.mem.eql(u8, x, part)) return true;
-    return false;
-}
+pub const Blocks = enum { on, only, not_4_bits, no_matrix_unit, no_room };
 
 /// Stands in for the GPU's matrix unit: a test's.
 pub var matrix_unit: ?bool = null;
@@ -193,6 +187,8 @@ const Tensor = struct { dtype: []const u8, shape: []const u64, data_offsets: [2]
 fn headerBytes(a: std.mem.Allocator, json: []const u8, p: *const abi.Parsed, rank: ?u32, sum: *Held) !void {
     const doc = try std.json.parseFromSliceLeaky(std.json.ArrayHashMap(std.json.Value), a, json, .{});
     const meta = doc.map.get("__metadata__") orelse std.json.Value{ .object = .empty };
+    const unit = matrix_unit orelse kit.mlx_device.naxAvailable();
+    const hidden = config.of(p).hidden_size;
     const cut: TensorCut = try .parse(a, text(meta, TensorCut.part_key), text(meta, TensorCut.cut_key));
     var it = doc.map.iterator();
     while (it.next()) |kv| {
@@ -205,7 +201,9 @@ fn headerBytes(a: std.mem.Allocator, json: []const u8, p: *const abi.Parsed, ran
         // BF16 in the pack, F32 in the forward; the router in both (`experts.Experts.narrow`).
         const router = std.mem.endsWith(u8, name, ".mlp.gate.weight");
         sum.all += if (config.wide(name) and std.mem.eql(u8, t.dtype, "BF16")) @as(u64, if (router) 3 else 2) * part else part;
-        if (std.mem.eql(u8, t.dtype, "U32")) sum.all += small_wide.billed(name, part);
+        if (unit and t.shape.len == 2 and t.shape[1] * 4 == hidden and std.mem.eql(u8, t.dtype, "U32"))
+            sum.all += small_wide.billed(name, part, hidden);
+        if (unit and std.mem.eql(u8, t.dtype, "U32")) sum.all += keys.billed(name, part);
         // A lone row of a pair's rounds reads the copy (`rounds.Rounds.picked`).
         if (rank != null and std.mem.eql(u8, name, "lm_head.weight") and config.drafter(p) != null) {
             const k = config.of(p).hidden_size;
@@ -332,26 +330,58 @@ test "hy41_tp: the bill counts a router in F32 and in BF16, another tensor that 
     }
 }
 
-test "hy41_tp small_wide: the bill counts the BF16 numbers of the target's small matrices where a trial's load keeps them" {
+test "hy41_tp small_wide: the bill counts the BF16 numbers of the target's small matrices including the shared gate and up" {
     const mem: kit.sdk.fixture.MemDir = .{ .files = &.{} };
     var p: abi.Parsed = .{};
     try testing.expect(config.parse(&mem.packDir(), .of(fixture.wide_json), .{}, null, true, &p).isOk());
     defer config.freeParsed(&p);
     var arena: std.heap.ArenaAllocator = .init(testing.allocator);
     defer arena.deinit();
-    small_wide.asked = true;
-    defer small_wide.asked = false;
-    // The tensor, and its bytes in the bill for each byte of codes that the rank holds.
-    for ([_]struct { []const u8, u64 }{ .{ "model.layers.1.self_attn.q_a_proj.weight", 3 }, .{ "model.layers.1.self_attn.kv_a_proj_with_mqa.weight", 3 }, .{ "model.layers.1.mlp.routed_expert_down_proj.weight", 3 }, .{ "model.layers.1.self_attn.q_b_proj.weight", 1 }, .{ "model.dfly_layers.0.self_attn.q_a_proj.weight", 1 } }) |x| {
+    const was = matrix_unit;
+    defer matrix_unit = was;
+    // The rank's share of the 393216 codes, and whether it also holds their BF16 values.
+    for ([_]struct { []const u8, u64, bool }{
+        .{ "model.layers.1.self_attn.q_a_proj.weight", 393216, true },
+        .{ "model.layers.1.self_attn.kv_a_proj_with_mqa.weight", 393216, true },
+        .{ "model.layers.1.mlp.routed_expert_down_proj.weight", 393216, true },
+        .{ "model.layers.1.mlp.shared_experts.gate_proj.weight", 196608, true },
+        .{ "model.layers.1.mlp.shared_experts.up_proj.weight", 196608, true },
+        .{ "model.layers.1.self_attn.q_b_proj.weight", 196608, false },
+        .{ "model.dfly_layers.0.self_attn.q_a_proj.weight", 393216, false },
+    }) |x| {
         const json = try std.fmt.allocPrint(arena.allocator(), "{{\"{s}\":{{\"dtype\":\"U32\",\"shape\":[128,768],\"data_offsets\":[0,393216]}}}}", .{x[0]});
-        var h: Held = .{};
-        try headerBytes(arena.allocator(), json, &p, 1, &h);
-        small_wide.asked = false;
-        var was: Held = .{};
-        try headerBytes(arena.allocator(), json, &p, 1, &was);
-        small_wide.asked = true;
-        try testing.expect(was.all > 0);
-        try testing.expectEqual(x[1] * was.all, h.all);
+        for ([_]bool{ false, true }) |unit| {
+            matrix_unit = unit;
+            var h: Held = .{};
+            try headerBytes(arena.allocator(), json, &p, 1, &h);
+            try testing.expectEqual(if (unit and x[2]) 3 * x[1] else x[1], h.all);
+        }
+    }
+}
+
+test "hy41_tp key rows: the bill counts those of the target's and of the drafter's layers where a trial's load keeps them" {
+    const mem: kit.sdk.fixture.MemDir = .{ .files = &.{} };
+    var p: abi.Parsed = .{};
+    try testing.expect(config.parse(&mem.packDir(), .of(fixture.wide_json), .{}, null, true, &p).isOk());
+    defer config.freeParsed(&p);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    const was = matrix_unit;
+    defer matrix_unit = was;
+    defer keys.asked = false;
+    // Eight heads: 192 of each one's 448 rows, two bytes a number.
+    for ([_][]const u8{ "model.layers.1.self_attn.kv_b_proj.weight", "model.dfly_layers.0.self_attn.kv_b_proj.weight" }) |name| {
+        const json = try std.fmt.allocPrint(arena.allocator(), "{{\"{s}\":{{\"dtype\":\"U32\",\"shape\":[3584,128],\"data_offsets\":[0,{d}]}}}}", .{ name, 8 * 448 * 512 });
+        var bytes: [3]u64 = undefined;
+        for (&bytes, [_][2]bool{ .{ true, false }, .{ false, true }, .{ true, true } }) |*b, on| {
+            matrix_unit, keys.asked = on;
+            var h: Held = .{};
+            try headerBytes(arena.allocator(), json, &p, 1, &h);
+            b.* = h.all;
+        }
+        try testing.expect(bytes[0] > 0);
+        try testing.expectEqual(bytes[0], bytes[1]);
+        try testing.expectEqual((448 + 2 * 192) * bytes[0], 448 * bytes[2]);
     }
 }
 
@@ -378,33 +408,31 @@ test "hy41_tp one row: the head's second copy is billed to a rank whose rounds r
     const reader = @import("fast/experts.zig");
     reader.test_one = false;
     defer reader.test_one = null;
-    for ([_]struct { u64, bool, bool, Blocks, HeadCopy, u64 }{
-        .{ need + h.head, true, false, .on, .on, h.experts + h.head },
-        .{ need + h.head - 1, true, false, .on, .no_room, h.experts },
-        .{ need - 1, true, false, .no_room, .on, h.head },
-        .{ need - h.experts, true, false, .no_room, .no_room, 0 },
-        .{ need + h.head, true, true, .left_out, .on, h.head },
-        .{ need + h.head, false, false, .no_matrix_unit, .no_matrix_unit, 0 },
+    for ([_]struct { u64, bool, Blocks, HeadCopy, u64 }{
+        .{ need + h.head, true, .on, .on, h.experts + h.head },
+        .{ need + h.head - 1, true, .on, .no_room, h.experts },
+        .{ need - 1, true, .no_room, .on, h.head },
+        .{ need - h.experts, true, .no_room, .no_room, 0 },
+        .{ need + h.head, false, .no_matrix_unit, .no_matrix_unit, 0 },
     }) |x| {
-        const got: Copies = .of(c, &h, x[1], x[2], x[0]);
-        try testing.expectEqual(Copies{ .blocks = x[3], .head = x[4] }, got);
-        try testing.expectEqual(x[5], got.bytes(&h));
+        const got: Copies = .of(c, &h, x[1], x[0]);
+        try testing.expectEqual(Copies{ .blocks = x[2], .head = x[3] }, got);
+        try testing.expectEqual(x[4], got.bytes(&h));
     }
-    try testing.expectEqual(.unused, Copies.of(c, &.{ .all = h.all }, true, false, need).head);
+    try testing.expectEqual(.unused, Copies.of(c, &.{ .all = h.all }, true, need).head);
     var other = h;
     other.head_bf16 = false;
-    try testing.expectEqual(.scales_not_bf16, Copies.of(c, &other, true, false, need + h.head).head);
+    try testing.expectEqual(.scales_not_bf16, Copies.of(c, &other, true, need + h.head).head);
 
     reader.test_one = null;
     const one = need - h.experts;
-    const exact = Copies.of(c, &h, true, false, one);
+    const exact = Copies.of(c, &h, true, one);
     try testing.expectEqual(Copies{ .blocks = .only, .head = .no_room }, exact);
     try testing.expectEqual(one, withCopy(one, exact.bytes(&h)));
-    const both = Copies.of(c, &h, true, false, one + h.head);
+    const both = Copies.of(c, &h, true, one + h.head);
     try testing.expectEqual(Copies{ .blocks = .only, .head = .on }, both);
     try testing.expectEqual(h.head, both.bytes(&h));
-    try testing.expectEqual(.left_out, Copies.of(c, &h, true, true, need).blocks);
-    try testing.expectEqual(.no_matrix_unit, Copies.of(c, &h, false, false, need).blocks);
+    try testing.expectEqual(.no_matrix_unit, Copies.of(c, &h, false, need).blocks);
 }
 
 test "hy41_tp: a long context narrows a pass, but no chunk that the launch names" {

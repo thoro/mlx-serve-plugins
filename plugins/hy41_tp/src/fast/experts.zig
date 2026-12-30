@@ -5,7 +5,6 @@ const std = @import("std");
 const kit = @import("mlx_serve");
 const l = @import("launch.zig");
 const single = @import("expert_blocks.zig");
-pub const words = @import("expert_words.zig");
 const after = @import("../rows.zig").after;
 const forms = @import("../forms.zig");
 
@@ -63,8 +62,6 @@ pub const Weights = struct {
     blocks: ?Blocks = null,
     /// The primary banks themselves are blocked. No second buffers.
     blocks_only: bool = false,
-    /// Scale and bias in one word for the banks in blocks, for `expert_kernel`.
-    pairs: ?words.Pair = null,
 };
 
 /// `gate_up` and `down` at 4 bits as `inBlocks` lays them out, in the same shapes. The matrix unit takes a tile of 32 rows, 64 inputs a step: in
@@ -310,25 +307,13 @@ pub fn itemsOf(d: Shape, outputs: c_int) c_int {
     return @min(slots, d.experts + @divTrunc(slots, span)) * @divExact(outputs, 32);
 }
 
-const Product = struct { x: Array, w: l.Packed, inputs: c_int, outputs: c_int, gated: bool, blocked: bool, pair: ?words.Words = null };
-
-var words_kernel: l.Kernel = .{
-    .name = "hy41tp_expert_word",
-    .inputs = &(expert_inputs ++ [_][*:0]const u8{ "words", "low" }),
-    .outputs = &.{"out"},
-    .body = words.reading(expert_definition.body),
-    .header = nax_header ++ words.header,
-};
+const Product = struct { x: Array, w: l.Packed, inputs: c_int, outputs: c_int, gated: bool, blocked: bool };
 
 fn product(g: *Graph, kernel: *l.Kernel, w: *const Weights, d: Shape, p: Product, ids: Array, lim: Array, by: Array) !Array {
     // The trial form has a simdgroup an item.
     const parts = if (kernel == &expert_kernel) partsOf(p.inputs) else 1;
     const args = [_]Array{ p.x, p.w.w, p.w.scales, p.w.biases, ids, lim, by };
     const tb = if (w.blocks_only) single.groups(p.inputs) else @as(c_int, @intFromBool(p.blocked));
-    if (p.pair) |of| if (tb == 1) return (try l.launch(g, &words_kernel, &(args ++ [_]Array{ of.words, of.low }), .{ .grid = .{ itemsOf(d, p.outputs) * parts * 32, 1, 1 }, .group = parts * 32 }, &.{
-        .{ "BITS", w.bits }, .{ "K", p.inputs },                       .{ "N", p.outputs }, .{ "TOPK", topk }, .{ "GATED", @intFromBool(p.gated) }, .{ "PARTS", parts },
-        .{ "BLOCKED", tb },  .{ "APART", @intFromBool(of.apart > 0) },
-    }, 1, .{.{ &.{ d.r * topk, p.outputs }, .bfloat16 }}))[0];
     const out = try l.launch(g, if (tb > 1) &wide_kernel else kernel, &args, .{ .grid = .{ itemsOf(d, p.outputs) * parts * 32, 1, 1 }, .group = parts * 32 }, &.{
         .{ "BITS", w.bits }, .{ "K", p.inputs }, .{ "N", p.outputs }, .{ "TOPK", topk }, .{ "GATED", @intFromBool(p.gated) }, .{ "PARTS", parts },
         .{ "BLOCKED", tb },
@@ -350,26 +335,12 @@ pub fn passes(g: *Graph, kernel: *l.Kernel, w: *const Weights, x: Array, ids: Ar
     if (w.blocks_only and kernel != &expert_kernel) return error.WeightLayout;
     const blocks = w.blocks_only or (kernel == &expert_kernel and w.blocks != null);
     const bank: Blocks = if (blocks and w.blocks != null) w.blocks.? else .{ .gate_up = w.gate_up, .down = w.down };
-    const pairs = if (blocks and kernel == &expert_kernel and words.on) w.pairs else null;
-    const act = try product(g, kernel, w, d, .{ .x = x, .w = bank.gate_up, .inputs = d.k, .outputs = d.n, .gated = true, .blocked = blocks, .pair = if (pairs) |p| p.gate_up else null }, ids, lim, by);
-    return product(g, kernel, w, d, .{ .x = act, .w = bank.down, .inputs = d.n, .outputs = d.k, .gated = false, .blocked = blocks, .pair = if (pairs) |p| p.down else null }, ids, lim, by);
+    const act = try product(g, kernel, w, d, .{ .x = x, .w = bank.gate_up, .inputs = d.k, .outputs = d.n, .gated = true, .blocked = blocks }, ids, lim, by);
+    return product(g, kernel, w, d, .{ .x = act, .w = bank.down, .inputs = d.n, .outputs = d.k, .gated = false, .blocked = blocks }, ids, lim, by);
 }
 
 /// What `passes` gives, by the kit's vector kernels: at most 8 rows. `twice` as in `Route`. Null where they do not serve a call.
-pub fn vectors(g: *Graph, loaded: *const Weights, x: Array, ids: Array, twice: ?Array) !?Array {
-    // A two-copy load can compare the ordinary rows and the same blocks used by a one-copy load.
-    var view: Weights = undefined;
-    const w = bank: {
-        if (single.few_rows == true and loaded.bits == 4) if (loaded.blocks) |b| {
-            view = loaded.*;
-            view.gate_up = b.gate_up;
-            view.down = b.down;
-            view.blocks = null;
-            view.blocks_only = true;
-            break :bank &view;
-        };
-        break :bank loaded;
-    };
+pub fn vectors(g: *Graph, w: *const Weights, x: Array, ids: Array, twice: ?Array) !?Array {
     if (!whole(w.limit)) return null;
     const d = shapeOf(w, x).?;
     const moe = kit.blocks.moe;
@@ -465,13 +436,6 @@ pub fn makeRow(g: *Graph, w: *const Weights) !usize {
     return 1;
 }
 
-// Local choice only: the loader preserves every word and neither path adds a link call.
-pub var prompt_blocks = true;
-
-pub fn loadPromptBlocks() void {
-    prompt_blocks = enabled(if (std.c.getenv("HY41TP_PROMPT_BLOCKS")) |v| std.mem.span(v) else null);
-}
-
 fn enabled(value: ?[]const u8) bool {
     return !std.mem.eql(u8, value orelse return true, "0");
 }
@@ -479,32 +443,24 @@ fn enabled(value: ?[]const u8) bool {
 fn promptBanks(w: *const Weights) ?Blocks {
     // A single-layout load has no native bank to select.
     if (w.blocks_only) return .{ .gate_up = w.gate_up, .down = w.down };
-    if (w.bits != 4 or !prompt_blocks) return null;
+    if (w.bits != 4) return null;
     return w.blocks;
 }
 
 test "hy41_tp prompt blocks: choose a sorted bank at each call, falling back without blocks" {
     const t = std.testing;
-    const was = prompt_blocks;
-    defer prompt_blocks = was;
     var w: Weights = undefined;
     w.bits = 4;
     w.blocks = null;
     w.blocks_only = false;
-    prompt_blocks = enabled(null);
-    try t.expect(prompt_blocks and promptBanks(&w) == null);
-    w.blocks = .{ .gate_up = undefined, .down = undefined };
-    try t.expect(promptBanks(&w) != null);
-    prompt_blocks = enabled("0");
     try t.expect(promptBanks(&w) == null);
-    prompt_blocks = enabled("1");
+    w.blocks = .{ .gate_up = undefined, .down = undefined };
     try t.expect(promptBanks(&w) != null);
     w.bits = 8;
     try t.expect(promptBanks(&w) == null);
     w.bits = 4;
     w.blocks = null;
     w.blocks_only = true;
-    prompt_blocks = false;
     try t.expect(promptBanks(&w) != null);
 }
 
@@ -526,7 +482,14 @@ fn sortedBlocks(g: *Graph, b: Blocks, only: bool, d: Shape, input: Array, by: Ar
 fn sorted(g: *Graph, w: *const Weights, d: Shape, x: Array, ids: Array) !?Parts {
     const moe = kit.blocks.moe;
     const bits: u32 = @intCast(w.bits);
-    const sort = (try moe.verify_kernels.moePrefillRoutePack(g.s, try g.reshape(ids, &.{d.r * topk}), topk, d.experts)) orelse return null;
+    // Only the prompt sort uses the kit's wide scan. Restore its setting on refusal as well.
+    const sort = blk: {
+        const route_pack = moe.verify_kernels;
+        const was = route_pack.scan_wide;
+        defer route_pack.scan_wide = was;
+        route_pack.scan_wide = d.r > planned;
+        break :blk (try route_pack.moePrefillRoutePack(g.s, try g.reshape(ids, &.{d.r * topk}), topk, d.experts)) orelse return null;
+    };
     const place = try g.adopt(sort.inverse);
     const by = try g.adopt(sort.sorted);
     const row = try g.adopt(sort.lhs);
@@ -546,7 +509,7 @@ fn sorted(g: *Graph, w: *const Weights, d: Shape, x: Array, ids: Array) !?Parts 
 fn partsOfRows(g: *Graph, w: *const Weights, d: Shape, x: Array, to: Route, apart: bool) !?Parts {
     const ids = to.ids;
     if (d.r > decode_rows and (d.r > planned or !planFits(d.r, d.experts))) return sorted(g, w, d, x, ids);
-    const near = !apart and d.r == vector_rows + 1 and forms.takes(.near, @intCast(d.r));
+    const near = !apart and d.r == vector_rows + 1 and forms.few(@intCast(d.r));
     if (near) forms.ran(.nears, @intCast(d.r));
     if (near or d.r <= @as(c_int, if (apart) vector_requests else vector_rows)) if (try vectors(g, w, x, ids, to.twice)) |parts| return .{ .parts = parts };
     return .{ .parts = try passes(g, &expert_kernel, w, x, ids, try plan(g, ids, d.r, d.experts)) };
@@ -592,50 +555,20 @@ pub fn behindShared(g: *Graph, latent: Array, shared: Array) !Array {
     return if (kit.mlx_ops.shape(latent)[0] == 1) after(g, latent, &.{shared}) else latent;
 }
 
-/// Whether `half` has a prompt's two products of `h` made beside the router's last launch. Else MLX encodes the latent one behind the sort of
-/// the picks and the shared one beside the experts' second product. Same words.
-pub var products_first = false;
-
-/// `half`'s two products of `h` made by its caller: the latent rows, the shared expert's inner numbers.
-pub const Made = [2]Array;
-
-/// Whether a round has those two made beside the router's product. Else MLX encodes the latent one beside the plan and the shared one behind
-/// gate and up, and the down launch waits for its end. Same words. A few rows have their router in one launch with the pick, and past `planned`
-/// there is `products_first`.
-pub const beside_router = struct {
-    pub var on = false;
-    /// Expert layers since the load.
-    pub var layers: usize = 0;
-
-    pub fn takes(rows: c_int) bool {
-        return on and rows > forms.most_rows and rows <= planned;
-    }
-
-    pub fn note() void {
-        if (layers == 0) kit.log.info("hy41_tp: a round's latent and shared products run beside the router\n", .{});
-        layers += 1;
-    }
-};
-
 /// This rank's part of the block's output before its norm, BF16 `[R, hidden]`; the ranks' parts add up to it. `h` BF16 `[R, hidden]`, `to`
 /// names no expert twice in a row. `apart`: each row is another request's. Null where `refusal` names a reason.
 pub fn half(g: *Graph, w: *const Weights, h: Array, to: Route, apart: bool) !?Array {
-    return halfWith(g, w, h, to, apart, null);
-}
-
-/// `half` with its first two products already made.
-pub fn halfWith(g: *Graph, w: *const Weights, h: Array, to: Route, apart: bool, made: ?Made) !?Array {
-    const sum = (try beforeClose(g, w, h, to, apart, made)) orelse return null;
+    const sum = (try beforeClose(g, w, h, to, apart)) orelse return null;
     if (try w.close.ringing(g, sum)) |y| return y;
     return try w.close.times(g, sum, 8);
 }
 
-/// What the last product of `halfWith` reads: the experts' latent sum, the shared expert's inner numbers beside it.
-pub fn beforeClose(g: *Graph, w: *const Weights, h: Array, to: Route, apart: bool, made: ?Made) !?Array {
+/// What the last product of `half` reads: the experts' latent sum, the shared expert's inner numbers beside it.
+pub fn beforeClose(g: *Graph, w: *const Weights, h: Array, to: Route, apart: bool) !?Array {
     if (refusal(g.s, w, h, to.ids, to.weights) != null) return null;
     // The latent rows, the shared expert's inner numbers, the picks.
-    var in: [3]Array = if (made) |two| .{ two[0], two[1], to.ids } else .{ try w.latent.times(g, h, 8), try w.shared.times(g, h, 8), to.ids };
-    if (products_first and kit.mlx_ops.shape(h)[0] > planned) try @import("../rows.zig").together(g, &in, &.{});
+    var in: [3]Array = .{ try w.latent.times(g, h, 8), try w.shared.times(g, h, 8), to.ids };
+    if (kit.mlx_ops.shape(h)[0] > planned) try @import("../rows.zig").together(g, &in, &.{});
     const picks: Route = .{ .ids = in[2], .weights = to.weights, .twice = to.twice };
     return joined(g, w, try behindShared(g, in[0], in[1]), in[1], picks, apart);
 }

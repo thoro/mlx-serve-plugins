@@ -4,7 +4,6 @@
 const l = @import("launch.zig");
 const kit = @import("mlx_serve");
 const experts = @import("experts.zig");
-const forms = @import("../forms.zig");
 
 /// Up to 32 rows keep the words that each has alone (`affinities`).
 pub const least = 33;
@@ -26,7 +25,7 @@ pub var kernel: l.Kernel = .{
 
 /// Whether a pass of `rows` asks for it.
 pub fn takes(rows: usize, large: bool) bool {
-    return large and rows >= least and rows <= most and forms.on(.wide_router);
+    return large and rows >= least and rows <= most;
 }
 
 /// Prefetch the BF16 matrix only when the product can use it.

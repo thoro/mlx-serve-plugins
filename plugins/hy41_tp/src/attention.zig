@@ -9,7 +9,6 @@ const declined = @import("declined.zig");
 const weights = @import("weights.zig");
 const indexer = @import("indexer.zig");
 const facts = @import("rows.zig");
-const forms = @import("forms.zig");
 const pieces = @import("pieces.zig");
 const config = @import("../config.zig");
 const Config = config.Config;
@@ -32,6 +31,8 @@ pub const Attention = struct {
     kv_norm: A,
     /// Of each of this rank's heads the rows from a latent to its key, then those to its value.
     kv_b: Matrix,
+    /// `fast.keys.rowsOf` it, where the load made them.
+    keys: ?A = null,
     gate: Matrix,
     /// A head's score of a key that every row has and whose value is zero.
     sinks: A,
@@ -40,13 +41,15 @@ pub const Attention = struct {
 
     pub fn read(r: *const Reader, i: usize) !Attention {
         const at = "model.layers.{d}.self_attn.";
+        const kv_b = try r.matrix(at ++ "kv_b_proj", .{i});
         return .{
             .q_a = try r.numbered(try r.matrix(at ++ "q_a_proj", .{i})),
             .q_norm = try r.get(at ++ "q_a_layernorm.weight", .{i}),
             .q_b = try r.matrix(at ++ "q_b_proj", .{i}),
             .kv_a = try r.numbered(try r.matrix(at ++ "kv_a_proj_with_mqa", .{i})),
             .kv_norm = try r.get(at ++ "kv_a_layernorm.weight", .{i}),
-            .kv_b = try r.matrix(at ++ "kv_b_proj", .{i}),
+            .kv_b = kv_b,
+            .keys = try r.keyed(kv_b),
             .gate = try r.matrix(at ++ "linear_gate", .{i}),
             .sinks = try r.get(at ++ "learnable_sink_param", .{i}),
             .out = try r.matrix(at ++ "o_proj", .{i}),
@@ -205,7 +208,7 @@ pub fn attention(cfg: *const Config, m: *const Attention, g: *Graph, rows: *cons
     const gate = try m.gate.times(g, x);
     const out = try g.a.alloc(A, rows.parts());
     defer g.a.free(out);
-    const together = rows.large and out.len > 1 and forms.on(.two_parts);
+    const together = rows.large and out.len > 1;
     const calls: []fast.attn.Call = if (together) try g.a.alloc(fast.attn.Call, out.len) else &.{};
     defer g.a.free(calls);
     for (out, 0..) |*o, i| {
@@ -215,6 +218,7 @@ pub fn attention(cfg: *const Config, m: *const Attention, g: *Graph, rows: *cons
             .q = try p.of(g, q),
             .angles = try p.of(g, angles),
             .kv_b = m.kv_b.codes(),
+            .keys = m.keys,
             .kv = keys[p.first..p.last],
             .rows = reads[p.from..p.to],
             .picks = if (picks) |all| try p.of(g, all) else null,

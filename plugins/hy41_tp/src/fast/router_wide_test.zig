@@ -71,8 +71,6 @@ test "hy41_tp gpu router_wide: every width gives the float64 sums to F32's round
 
 test "hy41_tp gpu router_wide: without the lever a pass has today's picks and weights word for word, with it the same experts" {
     try tk.needNax();
-    const was = forms.own();
-    defer forms.set(was);
     var host = tk.Host.init(22);
     defer host.deinit();
     const w = try host.normal(bank * hidden, 0.02);
@@ -94,9 +92,8 @@ test "hy41_tp gpu router_wide: without the lever a pass has today's picks and we
         const plain = (try experts.route(&g, try ff.affinities(&g, m.router, try g.astype(row, .float32)), m.bias, 3.998)) orelse return error.Declined;
         const served = rows >= wide.least and rows <= wide.most;
         for ([_]bool{ false, true }) |on| {
-            forms.set(if (on) forms.every else forms.every & ~forms.mask(&.{.wide_router}));
-            try t.expectEqual(on and served, wide.takes(rows, true));
-            const to = try ff.route(&g, &cfg, &m, row, true);
+            try t.expectEqual(on and served, wide.takes(rows, on));
+            const to = try ff.route(&g, &cfg, &m, row, on);
             const ids = try numbers(u32, to.ids);
             if (!(on and served)) {
                 try t.expectEqualSlices(u32, try numbers(u32, plain.ids), ids);
@@ -113,12 +110,8 @@ test "hy41_tp gpu router_wide: without the lever a pass has today's picks and we
     }
 }
 
-test "hy41_tp router_wide: it is asked for by its lever alone, from 33 to 384 rows, and declines other numbers" {
-    const was = forms.own();
-    defer forms.set(was);
-    forms.set(forms.every & ~forms.mask(&.{.wide_router}));
-    for ([_]usize{ 1, 33, 128, 384 }) |rows| try t.expect(!wide.takes(rows, true));
-    forms.set(forms.every);
+test "hy41_tp router_wide: only larger groups use it, from 33 to 384 rows, and declines other numbers" {
+    for ([_]usize{ 1, 33, 128, 384 }) |rows| try t.expect(!wide.takes(rows, false));
     for (1..5) |users| try t.expect(!wide.takes(128, forms.large(users)));
     for ([_]struct { usize, bool }{ .{ 0, false }, .{ 1, false }, .{ 32, false }, .{ 33, true }, .{ 384, true }, .{ 385, false }, .{ 2048, false } }) |c| try t.expectEqual(c[1], wide.takes(c[0], true));
     var g = l.Graph.init(t.allocator, tk.stream());

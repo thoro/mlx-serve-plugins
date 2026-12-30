@@ -65,6 +65,7 @@ pub const Drafter = struct {
         for (layers, 0..) |*l, i| {
             const at = "model.dfly_layers.{d}.";
             const own = at ++ "self_attn.";
+            const kv_b = try r.matrix(own ++ "kv_b_proj", .{i});
             l.* = .{
                 .attn_norm = try r.get(at ++ "input_layernorm.weight", .{i}),
                 .attention = .{
@@ -73,7 +74,8 @@ pub const Drafter = struct {
                     .q_b = try r.matrix(own ++ "q_b_proj", .{i}),
                     .kv_a = try r.matrix(own ++ "kv_a_proj_with_mqa", .{i}),
                     .kv_norm = try r.get(own ++ "kv_a_layernorm.weight", .{i}),
-                    .kv_b = try r.matrix(own ++ "kv_b_proj", .{i}),
+                    .kv_b = kv_b,
+                    .keys = try r.keyed(kv_b),
                     .gate = try r.matrix(own ++ "linear_gate", .{i}),
                     .sinks = try r.get(own ++ "learnable_sink_param", .{i}),
                     .out = try r.matrix(own ++ "o_proj", .{i}),
@@ -241,8 +243,6 @@ pub fn draftWith(d: *const Drafter, t: *const Target, g: *Graph, from: []const S
     return pick(d, t, g, try s.whole(g, t.tp, own, depth), first, s.users, draws);
 }
 
-/// From so many blocks on `Share` serves. Set by a trial alone (`trial.zig`), to `many`.
-pub var halves_from: ?usize = null;
 /// With fewer blocks a half has so few rows that it costs nearly as much as the whole.
 pub const many = 12;
 
@@ -254,7 +254,7 @@ pub const Share = struct {
     users: usize,
 
     pub fn of(tp: weights.Tp, users: usize) ?Share {
-        if (!tp.active() or users < halves_from orelse return null) return null;
+        if (!tp.active() or users < many) return null;
         const n = (users + 1) / 2;
         const from = if (tp.rank == 0) 0 else users - n;
         return .{ .from = from, .to = from + n, .users = users };
@@ -337,6 +337,7 @@ fn attention(cfg: *const Config, m: *const attn.Attention, g: *Graph, from: []co
             .q = try p.of(g, q),
             .angles = try p.of(g, angles),
             .kv_b = m.kv_b.codes(),
+            .keys = m.keys,
             .kv = &.{},
             .large = forms.large(from.len),
             .rows = &.{},
@@ -408,9 +409,9 @@ fn pick(d: *const Drafter, t: *const Target, g: *Graph, h: A, first: A, blocks: 
     defer g.a.free(odds);
     var before = first;
     const chain: fast.small.Chain = .{ .embed = t.embed, .norm = c.token_norm, .token = c.token.codes(), .row = from_row, .down = c.down.codes(), .scale = try g.astype(c.scale, .bfloat16), .out = c.out.codes(), .logits = logits, .eps = eps };
-    // One block alone: `forms.Form.chain`.
+    // A lone block can use the chained draft picks.
     const fused = draws != null and t.tp.active() and draws.?.canFuse(g, logits);
-    const short = (draws == null or fused) and blocks == 1 and forms.on(.chain) and t.tp.active() and fast.small.chains(g, &chain);
+    const short = (draws == null or fused) and blocks == 1 and t.tp.active() and fast.small.chains(g, &chain);
     const joined = draws == null and short;
     if (blocks == 1) forms.count.drafts += @intCast(each);
     if (joined) forms.count.chained += @intCast(each);

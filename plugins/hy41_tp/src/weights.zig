@@ -207,15 +207,30 @@ pub const Reader = struct {
         return r.matrices(stem, stem ++ ".weight", args);
     }
 
-    /// `m`, and the numbers that wide rounds multiply by in a buffer of their own, where the load is a trial's.
+    /// Whether the load keeps what only the matrix units read, as the bill counts it.
+    fn unit(r: *const Reader) bool {
+        return @import("bill.zig").matrix_unit orelse fast.ready(r.g.s);
+    }
+
+    /// `m`, and the numbers that wide rounds multiply by in a buffer of their own.
     pub fn numbered(r: *const Reader, m: Matrix) !Matrix {
-        if (m.bits != 8 or !fast.small_wide.wanted() or !fast.ready(r.g.s)) return m;
+        if (m.bits != 8 or !r.unit()) return m;
         var g = r.g.scope();
         defer g.deinit();
         var out = m;
         out.wide = try r.own(try fast.small_wide.blocks(&g, m.codes()) orelse return m);
         fast.small_wide.held += 1;
         return out;
+    }
+
+    /// `fast.keys.rowsOf` the `kv_b` `m` in a buffer of their own, where the load is a trial's.
+    pub fn keyed(r: *const Reader, m: Matrix) !?A {
+        if (m.bits != 8 or !fast.keys.wanted() or !r.unit()) return null;
+        var g = r.g.scope();
+        defer g.deinit();
+        const rows = try r.own(try fast.keys.rowsOf(&g, m.codes()) orelse return null);
+        fast.keys.held += 1;
+        return rows;
     }
 
     /// Two matrices as one: the second's rows behind the first's on axis 0, or its columns beside them on axis 1.
