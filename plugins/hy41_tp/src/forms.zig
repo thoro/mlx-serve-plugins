@@ -33,7 +33,7 @@ pub const Form = enum(u5) {
     round_prices = 16,
     /// Trial: a group's drafts count as often as such have stayed (`chances.zig`), not as the drafter says.
     true_chances = 17,
-    /// The first loop of the streams' mix in turns of 32 (`fast/hc.zig`).
+    /// The streams' mix with its first loop unrolled and its columns in pairs (`fast/hc.zig`).
     mix_unroll = 21,
 
     pub fn variable(f: Form) [:0]const u8 {
