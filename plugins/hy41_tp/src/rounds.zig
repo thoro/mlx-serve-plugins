@@ -6,6 +6,7 @@ const std = @import("std");
 const kit = @import("mlx_serve");
 const budget = @import("budget.zig");
 const chances = @import("chances.zig");
+const config = @import("../config.zig");
 const drafter = @import("drafter.zig");
 const drawing = @import("drawn.zig");
 const forms = @import("forms.zig");
@@ -38,8 +39,9 @@ const Trail = struct {
     rows: u32,
     /// `[rows, hidden]`, behind the target's final norm.
     hidden: A,
-    /// Of each target layer `[rows, best]`.
+    /// Of each target layer all the forward's, `[any, best]`; the trail's own rows begin at `from`.
     picks: []?A,
+    from: c_int,
     /// Drafts behind one of the rows, begun while the host settles the round before. They are good as long as the rows are: until the slot's
     /// next forward or its end, whatever other slots do. The ranks see the same calls, so both use them or neither does.
     begun: ?Begun = null,
@@ -474,12 +476,9 @@ pub const Rounds = struct {
             const n = @min(own, abi.max_round_tokens, @as(u32, @intCast(shape(r.side.hidden)[0])));
             const hidden = try newest(&g, r.side.hidden, behind, n);
             const picks = try r.a.alloc(?A, r.side.picks.len);
-            errdefer r.a.free(picks);
-            for (picks, r.side.picks) |*k, p| k.* = if (p) |x| try newest(&g, x, behind, n) else null;
-            for (picks) |*k| if (k.*) |x| {
-                k.* = g.escape(x);
-            };
-            r.trails.putAssumeCapacity(slots[u], .{ .at = f.positions.slice()[u] + own - n, .rows = n, .hidden = g.escape(hidden), .picks = picks });
+            for (picks, r.side.picks) |*k, p| k.* = if (p) |x| g.escape(x) else null;
+            const from = shape(r.side.hidden)[0] - @as(c_int, @intCast(behind + n));
+            r.trails.putAssumeCapacity(slots[u], .{ .at = f.positions.slice()[u] + own - n, .rows = n, .hidden = g.escape(hidden), .picks = picks, .from = from });
             behind += own;
         }
     }
@@ -634,6 +633,41 @@ pub const Rounds = struct {
     /// What the GPU knows of a lane's next one: the tokens kept beside its first, i32 `[1]`, of `most` drafts, and the token behind them.
     const Kept = struct { n: A, most: u32, next: A };
 
+    /// Of one request's layer in the table of `places`.
+    const Span = struct { from: c_int, to: c_int };
+
+    /// The rows that drafts behind `lanes` read of every layer that picked some, i32 in one table, and where each layer's are. Null where no layer
+    /// did, or where the GPU still works on the picks: then it works out the places, too. That is each rank's own clock, but both find the same rows,
+    /// and the link has no part in it.
+    fn places(r: *Rounds, g: *Graph, lanes: []const *Lane, spans: []Span) !?A {
+        if (!forms.on(.host_places)) return null;
+        const layers = r.d.layers.len;
+        var room: usize = 0;
+        for (lanes) |l| for (r.trails.getPtr(l.slot).?.picks) |pick| if (pick) |x| {
+            if (!mlx.arrayIsAvailable(x)) return null;
+            const st = mlx.mlx_array_strides(x);
+            if (st[1] != 1 or st[0] != @as(usize, @intCast(shape(x)[1]))) return null;
+            room += @as(usize, @intCast(shape(x)[1] + 1)) * config.pool;
+        };
+        if (room == 0) return null;
+        const ids = try g.a.alloc(i32, room);
+        defer g.a.free(ids);
+        var n: usize = 0;
+        for (lanes, 0..) |l, k| {
+            const t = r.trails.getPtr(l.slot).?;
+            const row: usize = @intCast(t.from + t.row(l.at).?);
+            for (t.picks, spans[k * layers ..][0..layers]) |pick, *span| if (pick) |x| {
+                const best: usize = @intCast(shape(x)[1]);
+                const all = mlx.mlx_array_data_int32(x) orelse return error.NoData;
+                const some = drafter.tokensRead(ids[n..], all[row * best ..][0..best], l.at);
+                span.* = .{ .from = @intCast(n), .to = @intCast(n + some) };
+                n += some;
+                forms.count.host_places += 1;
+            };
+        }
+        return try g.fromSlice(i32, ids[0..n], &.{@intCast(n)});
+    }
+
     /// Begins `draftsEach` drafts behind each of `lanes` on the GPU, for their trails to hold. With `kept` a lane stands behind its block's first token,
     /// and the GPU goes on from there; false if it cannot, and nothing has begun.
     fn draft(r: *Rounds, g: *Graph, fs: []const *const abi.Forward, lanes: []const *Lane, kept: ?[]const Kept, draws: ?*drawing.Chain) !bool {
@@ -646,12 +680,15 @@ pub const Rounds = struct {
         defer g.a.free(first);
         const less = try g.a.alloc(A, lanes.len * layers);
         defer g.a.free(less);
+        const spans = try g.a.alloc(Span, lanes.len * layers);
+        defer g.a.free(spans);
+        const table = if (kept == null) try r.places(g, lanes, spans) else null;
         for (lanes, fs, from, first, 0..) |l, f, *source, *id, k| {
             const t = r.trails.getPtr(l.slot).?;
             const row = t.row(l.at).?;
             const own = histories[k * layers ..][0..layers];
             const place = if (kept) |x| try g.add(x[k].n, try g.fromSlice(i32, &.{row}, &.{1})) else null;
-            for (own, r.d.facts.targets, t.picks, less[k * layers ..][0..layers]) |*h, layer, p, *short| {
+            for (own, r.d.facts.targets, t.picks, less[k * layers ..][0..layers], 0..) |*h, layer, p, *short, i| {
                 var vg = g.scope();
                 defer vg.deinit();
                 var view: abi.KvView = .{};
@@ -661,11 +698,16 @@ pub const Rounds = struct {
                 const cached: A = .{ .ctx = view.k.ctx };
                 const sh = shape(cached);
                 const rows = try vg.reshape(cached, &.{ sh[2], sh[3] });
+                const trail = t.from;
                 if (kept) |x| {
-                    const long = try drafter.longest(&vg, rows, if (p) |y| try vg.take(y, place.?, 0) else null, l.at, x[k].n, x[k].most) orelse return false;
+                    const mine = if (p) |y| try vg.take(try vg.sliceAxis(y, 0, trail, trail + @as(c_int, @intCast(t.rows))), place.?, 0) else null;
+                    const long = try drafter.longest(&vg, rows, mine, l.at, x[k].n, x[k].most) orelse return false;
                     h.* = try g.keep(long.rows);
                     short.* = try g.keep(long.less);
-                } else h.* = try g.keep(try drafter.history(&vg, rows, if (p) |x| try vg.sliceAxis(x, 0, row, row + 1) else null, l.at));
+                } else if (table != null and p != null) {
+                    const span = spans[k * layers + i];
+                    h.* = try g.keep(try vg.take(rows, try vg.sliceAxis(table.?, 0, span.from, span.to), 0));
+                } else h.* = try g.keep(try drafter.history(&vg, rows, if (p) |x| try vg.sliceAxis(x, 0, trail + row, trail + row + 1) else null, l.at));
             }
             source.* = .{ .past = l.at, .hidden = if (place) |x| try g.take(t.hidden, x, 0) else try g.sliceAxis(t.hidden, 0, row, row + 1), .history = own };
             if (kept) |x| {
