@@ -263,7 +263,7 @@ test "hy41_tp gpu streams: a prompt's streams written over the old ones have the
             defer one.deinit();
             const was = hc.placed;
             const got = try chain(&one, rows, &site);
-            for (want, got) |*a, *b| try t.expect(a.same(b));
+            for (&want, &got) |*a, *b| try t.expect(a.same(b));
             // The first one's streams are the caller's.
             try t.expectEqual(was + @as(usize, if (n > 384) 3 else 0), hc.placed);
         }
