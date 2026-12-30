@@ -55,6 +55,23 @@ Copy `packs/rank0` to the first Mac and `packs/rank1` to the second, under **the
 `mlx-serve-hy41_tp.json`, which `finish.py` writes. A pack made before 0.3.2 lacks it: put one with `{}` in it beside `config.json` on both Macs.
 Do not edit `config.json`: the server pairs only Macs whose copies are the same.
 
+### Packs without loss
+
+**No Mac has run them yet, and the experts have no kernel for them: replies are slow.** Every weight is bit for bit the release's: the experts' BF16 numbers in 12 bits,
+all other matrices and the drafter in BF16.
+
+```sh
+python3 tools/cut.py Hy4.1-flash lossless --experts lossless --jobs 2 --keep-gb 200 --no-engram
+python3 tools/finish.py Hy4.1-flash lossless/rank0 --engram packs/rank0
+python3 tools/finish.py Hy4.1-flash lossless/rank1 --engram packs/rank1
+```
+
+- The Engram tables are the same files in both kinds: `--no-engram` leaves them out, `--engram` links them from the 4-bit pack on the same disk (hard links, 32 GB a rank).
+  Without the two options the pack brings its own.
+- A rank is 155 GB, 122 GB of it new beside the 4-bit pack, and holds 154 GB of weights in memory. Calculated: with two conversations of 1,048,576 tokens, a pass and
+  20 GB of kept prompts it needs 243 of the 258 GB that the GPU may hold. The load prints this bill.
+- `config.json` names the kind (`hy41_pack.kind`). Both Macs need the same one; a kind the plugin does not know is refused by its name.
+
 ## Install and start
 
 On both Macs, with the server of `mac-20261229`:
@@ -508,7 +525,7 @@ the first token to the last:
   the prompt is kept already and that token is read alone, which rounds differently.
   In a test 1 of 3 prompts got the same reply again, 3 of 3 before this change.
 - With drafts, two loads of the same build can also choose other words. Without drafts one test reply had the same words in both loads.
-- The packs are rounded (table below), so replies are not those of the original weights word for word.
+- The packs are rounded (table below), but for [those without loss](#packs-without-loss), so replies are not those of the original weights word for word.
 
 ## Licence
 
@@ -546,6 +563,7 @@ logits of their rows, 242 KB a row from each rank: the server picks the token th
 |---|---|
 | Matrices of attention, the dense layer, the shared expert, the latent projections, Engram's key and value projections, the head | MLX affine, 8 bits, groups of 64 |
 | Experts | MLX affine, 4, 5, 6 or 8 bits, groups of 64 |
+| Experts of a pack without loss | five tensors for a bank: `.sign_mant` (U8: sign, 7 bits of mantissa), `.exps` (two codes of 4 bits a byte: exponent less `.base`, 15 = outlier), `.places` (U32) and `.escapes` (BF16): the outliers in rising order, 1 to 50 in 10,000 numbers, and an end mark |
 | The drafter's matrices (`model.dfly_layers`) | the same, but `kv_b_proj` with 8 bits |
 | Engram tables (`...multi_head_embedding.embedding`) | `.weight`: one FP8 (E4M3) byte a number. `.scales`: one BF16 number a row. The model rounds its table this way itself, so nothing is lost |
 
@@ -633,6 +651,7 @@ With `MLX_SERVE_DIAG=round-gaps`, both ranks log a `[hy-round]` line per sampled
 | `src/gap.zig` | the two forms between draft rounds, with their counts |
 | `src/rows.zig` | whose token each row of a forward is, its place, its rotary angles |
 | `src/weights.zig` | reads the pack, cut to one rank |
+| `src/fast/packed12.zig` | the experts of a pack without loss: BF16 numbers in 12 bits |
 | `src/streams.zig` | the four residual streams |
 | `src/attention.zig`, `src/indexer.zig` | latent attention, and which token groups an indexed layer reads |
 | `src/experts.zig` | router, experts, shared expert, dense layer |

@@ -10,6 +10,7 @@ pub const hc = @import("hc.zig");
 pub const head = @import("head.zig");
 pub const head4 = @import("head4.zig");
 pub const indexer = @import("indexer.zig");
+pub const packed12 = @import("packed12.zig");
 pub const router_wide = @import("router_wide.zig");
 pub const small = @import("small.zig");
 pub const small_wide = @import("small_wide.zig");
@@ -38,6 +39,7 @@ test {
     _ = @import("launch_test.zig");
     if (@import("launch.zig").rings) _ = @import("ring_test.zig");
     if (@import("launch.zig").rings) _ = @import("waits_test.zig");
+    _ = packed12;
     _ = router_wide;
     _ = @import("router_wide_test.zig");
     _ = small;

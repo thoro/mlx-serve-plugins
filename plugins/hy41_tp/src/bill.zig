@@ -9,6 +9,7 @@ const max_rows = @import("fast/attn.zig").max_rows;
 const block_rows = @import("fast/experts.zig").block_rows;
 const Upper = @import("fast/head4.zig").Upper;
 const small_wide = @import("fast/small_wide.zig");
+const packed12 = @import("fast/packed12.zig");
 /// The rows of a prompt's rest that the host joins to its last pass, and one.
 const rest = kit.bases.run.TAIL_MERGE_MAX;
 const TensorCut = kit.weights.shard.TensorCut;
@@ -98,8 +99,8 @@ pub fn rankBytes(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, p: *const 
 
 /// Bytes of a pack's tensors as a load holds them: `all`, and the `experts`' two banks among them. `four`: both are at 4 bits in every layer.
 /// `head`: what the head's second copy would take beside them; 0 where nothing reads one. `head_bf16`: its scales and biases are BF16, as the
-/// kernels of the copy read them.
-pub const Held = struct { all: u64 = 0, experts: u64 = 0, four: ?bool = null, affine: bool = true, head: u64 = 0, head_bf16: bool = true };
+/// kernels of the copy read them. `lossless`: the experts are BF16 numbers in 12 bits, there once and in blocks.
+pub const Held = struct { all: u64 = 0, experts: u64 = 0, four: ?bool = null, affine: bool = true, head: u64 = 0, head_bf16: bool = true, lossless: bool = false };
 
 /// Which second copies a load makes. The bill and the load both ask here. The answer hangs on the pack and the machine, not on what else runs, so
 /// they agree.
@@ -114,9 +115,16 @@ pub const Copies = struct {
     /// `ceiling`: the bytes the GPU may hold. The experts' copy goes first: it saves more.
     fn of(c: *const Config, h: *const Held, unit: bool, no_blocks: bool, ceiling: u64) Copies {
         const one = @import("fast/experts.zig").oneExperts();
-        var x: Copies = .{ .blocks = if (no_blocks) .left_out else if (!unit) .no_matrix_unit else if (one) onlyFor(c, h, ceiling) else blocksFor(c, h, ceiling), .head = .on };
+        var x: Copies = .{ .blocks = if (h.lossless) .lossless else if (no_blocks) .left_out else if (!unit) .no_matrix_unit else if (one) onlyFor(c, h, ceiling) else blocksFor(c, h, ceiling), .head = .on };
         if (h.head == 0) x.head = .unused else if (!h.head_bf16) x.head = .scales_not_bf16 else if (!unit) x.head = .no_matrix_unit else if (h.all + x.bytes(h) + beside(c) > ceiling) x.head = .no_room;
         return x;
+    }
+
+    /// What a pass gets back of the share it loses to the weights (`copied`): that of the copies, and of what a pack without loss holds more in its
+    /// experts than one at 4 bits, 12 bits a number for 4.5. Only where `beside` has room for it.
+    pub fn given(x: Copies, c: *const Config, h: *const Held, ceiling: u64) u64 {
+        const more = if (h.lossless and h.all + beside(c) <= ceiling) h.experts / 8 * 5 else 0;
+        return x.bytes(h) + more;
     }
 
     pub fn bytes(x: Copies, h: *const Held) u64 {
@@ -128,8 +136,8 @@ pub const Copies = struct {
 /// format. `scales_not_bf16`: a tool wrote the head's scales or biases in another type. `no_bound`: the load finds a column that has none.
 pub const HeadCopy = enum { on, unused, scales_not_bf16, no_matrix_unit, no_room, no_bound };
 
-/// Whether a load holds the experts a second time in blocks (`fast/experts.zig`), or why not.
-pub const Blocks = enum { on, only, left_out, not_4_bits, no_matrix_unit, no_room };
+/// Whether a load holds the experts a second time in blocks (`fast/experts.zig`), or why not. `lossless`: once, at 12 bits.
+pub const Blocks = enum { on, only, left_out, not_4_bits, no_matrix_unit, no_room, lossless };
 
 /// `HY41TP_LEAVE_OUT=blocks,warm,width` measures a build without the copy, without what `launch.warms` turns on, without `copied`'s share.
 pub fn leftOut(part: []const u8) bool {
@@ -160,7 +168,8 @@ fn onlyFor(c: *const Config, h: *const Held, ceiling: u64) Blocks {
     return if (h.all + beside(c) <= ceiling) .only else .no_room;
 }
 
-fn beside(c: *const Config) u64 {
+/// What has to fit beside the weights: the chats, a pass and the kept prompts.
+pub fn beside(c: *const Config) u64 {
     const rows = 4096 + rest;
     return long_users * cached(c, longest, c.sliding_window + rows) + withMargin(passBytes(c, longest, rows, true)) + kept_prompts;
 }
@@ -170,7 +179,7 @@ fn beside(c: *const Config) u64 {
 pub fn held(io: std.Io, gpa: std.mem.Allocator, dir: []const u8, p: *const abi.Parsed, rank: ?u32) !Held {
     var d = try std.Io.Dir.cwd().openDir(io, dir, .{ .iterate = true });
     defer d.close(io);
-    var sum: Held = .{};
+    var sum: Held = .{ .lossless = config.kind(p) == .lossless };
     var files = d.iterate();
     while (try files.next(io)) |entry| {
         if (!std.mem.endsWith(u8, entry.name, ".safetensors")) continue;
@@ -201,7 +210,9 @@ fn headerBytes(a: std.mem.Allocator, json: []const u8, p: *const abi.Parsed, ran
         const t = try std.json.parseFromValueLeaky(Tensor, a, kv.value_ptr.*, .{ .ignore_unknown_fields = true });
         const bytes = try std.math.sub(u64, t.data_offsets[1], t.data_offsets[0]);
         const own = if (rank == null or cut.names.contains(name)) null else try config.partOf(config.of(p), name, t.shape, rank.?);
-        const part = if (own) |x| @divExact(bytes, x.len) * (x.to - x.from) else bytes;
+        const expert = std.mem.indexOf(u8, name, ".mlp.experts.") != null;
+        const stored = if (own) |x| @divExact(bytes, x.len) * (x.to - x.from) else bytes;
+        const part = if (sum.lossless and expert) packed12.heldBytes(name, stored, t.shape[t.shape.len - 1]) else stored;
         // BF16 in the pack, F32 in the forward; the router in both (`experts.Experts.narrow`).
         const router = std.mem.endsWith(u8, name, ".mlp.gate.weight");
         sum.all += if (config.wide(name) and std.mem.eql(u8, t.dtype, "BF16")) @as(u64, if (router) 3 else 2) * part else part;
@@ -212,8 +223,9 @@ fn headerBytes(a: std.mem.Allocator, json: []const u8, p: *const abi.Parsed, ran
             if (std.mem.eql(u8, t.dtype, "U32") and t.shape[1] * 4 == k) sum.head = Upper.bytes(part / k, k);
         }
         if (std.mem.eql(u8, name, "lm_head.scales") or std.mem.eql(u8, name, "lm_head.biases")) sum.head_bf16 = sum.head_bf16 and std.mem.eql(u8, t.dtype, "BF16");
-        if (std.mem.indexOf(u8, name, ".mlp.experts.") == null) continue;
+        if (!expert) continue;
         sum.experts += part;
+        if (sum.lossless) continue;
         const side = std.mem.endsWith(u8, name, ".scales") or std.mem.endsWith(u8, name, ".biases");
         sum.affine = sum.affine and std.mem.eql(u8, t.dtype, if (side) "BF16" else "U32");
         if (side) continue;
@@ -264,6 +276,27 @@ test "hy41_tp: the experts are held twice only where two contexts of 1M tokens s
     try testing.expectEqual(.not_4_bits, blocksFor(c, &.{ .all = h.all, .experts = h.experts }, need));
     // This pack has two of the release's twelve indexed layers, whose caches grow. The machine lets the GPU hold 240 GiB.
     try testing.expect(need + long_users * 5 * cached(c, longest, 0) < 240 << 30);
+}
+
+test "hy41_tp lossless: two contexts of 1M tokens fit beside the release's rank, and its passes stay as wide as beside 4 bits" {
+    const mem: kit.sdk.fixture.MemDir = .{ .files = &.{} };
+    var p: abi.Parsed = .{};
+    try testing.expect(config.parse(&mem.packDir(), .of(fixture.wide_json), .{}, null, true, &p).isOk());
+    defer config.freeParsed(&p);
+    const c = config.of(&p);
+    // From the headers of the release's 132 files and the outliers of two banks, rounded up.
+    const h: Held = .{ .all = 154_400_000_000, .experts = 111_900_000_000, .lossless = true };
+    const ceiling: u64 = 240 << 30;
+    const copies: Copies = .of(c, &h, true, false, ceiling);
+    try testing.expectEqual(Copies{ .blocks = .lossless, .head = .unused }, copies);
+    try testing.expectEqual(0, copies.bytes(&h));
+    // This pack has two of the release's twelve indexed layers.
+    try testing.expect(h.all + beside(c) + long_users * 5 * cached(c, longest, 0) < ceiling);
+    const room = (ceiling - h.all) / 4;
+    try testing.expectEqual(2048, widest(c, room, longest, 0, 8192, true));
+    try testing.expectEqual(4096, widest(c, withCopy(room, copies.given(c, &h, ceiling)), longest, 0, 8192, true));
+    // Without room for the chats a pass gets nothing back.
+    try testing.expectEqual(0, copies.given(c, &h, h.all + beside(c) - 1));
 }
 
 test "hy41_tp: the experts are held twice only where both banks of every layer are at 4 bits" {

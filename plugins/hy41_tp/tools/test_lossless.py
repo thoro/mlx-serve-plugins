@@ -90,6 +90,10 @@ def code(t, u):
     v = real(t, u)
     if t.bits == 12: v[1] = v[1].copy(); v[1][1, 1, 1] ^= 1
     return v
+def beside(t, u):
+    v = real(t, u); at = np.flatnonzero(t.codes[u] == cut.OUTLIER) if t.bits == 12 else []
+    if len(at): v[0] = v[0].copy(); v[0].reshape(-1)[at[0]] ^= 128
+    return v
 def scanned(change):
     def f(t, file): scan(t, file); change(t)
     return f
@@ -97,7 +101,7 @@ def place(t): p, v = t.lists[1]; p = p.copy(); p[0] += 1; t.lists[1] = (p, v)
 def escape(t): p, v = t.lists[0]; v = v.copy(); v[0] ^= 1; t.lists[0] = (p, v)
 def fewer(t): p, v = t.lists[1]; t.lists[1] = (p[1:], v[1:]); t.outliers = cut.Each(t.outliers.rank0, len(p) - 1)
 def base(t): t.base += 1
-for what, s, c in (('a wrong mantissa', number, None), ('a wrong exponent', code, None), ('a wrong place', real, place), ('a wrong number in the list', real, escape), ('an outlier missing in the list', real, fewer), ('another base', real, base)):
+for what, s, c in (('a wrong mantissa', number, None), ('a wrong exponent', code, None), ('a wrong sign beside an outlier', beside, None), ('a wrong place', real, place), ('a wrong number in the list', real, escape), ('an outlier missing in the list', real, fewer), ('another base', real, base)):
     cut.stored = s; cut.Tensor.scan = scanned(c) if c else scan; o = f'{d}/bad'; shutil.rmtree(o, ignore_errors=True); [os.makedirs(f'{o}/rank{r}') for r in (0, 1)]
     try: cut.cut_shard(f'{d}/src', o, names[1], cut.LOSSLESS)
     except AssertionError as e: print(f'{what} stops the shard: {e}'); assert not os.path.exists(f'{o}/rank0/{names[1]}')

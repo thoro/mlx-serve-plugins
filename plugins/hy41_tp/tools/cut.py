@@ -90,7 +90,7 @@ class Tensor:
 
     def scan(self, file):
         """Bits 12: finds the base, the 15 exponents that most numbers have, and each rank's outliers: their places in its part in rising order, and their numbers."""
-        h = sum(np.bincount(u.ravel(), minlength=65536) for _, u in self.chunks(file)).reshape(2, 256, 128).sum((0, 2)); c = np.concatenate([[0], np.cumsum(h)]); self.base = int((c[OUTLIER:] - c[:-OUTLIER]).argmax())
+        h = sum(np.bincount(u.ravel(), minlength=65536) for _, u in self.chunks(file)).reshape(2, 256, 128).sum((0, 2)); c = np.concatenate([[0], np.cumsum(h)]); self.base = int((c[OUTLIER:] - c[:-OUTLIER])[:240].argmax())  # code 15 is a finite exponent too: the kernels rely on it
         e = (np.arange(65536) >> 7 & 255) - self.base; self.codes = np.where((e < 0) | (e >= OUTLIER), OUTLIER, e).astype('u1'); found = ([], [])
         for first, u in self.chunks(file):
             for r in (0, 1): x = self.part(u, first, r).reshape(-1); at = np.flatnonzero(self.codes[x] == OUTLIER); found[r].append((at + first * (x.size // len(u)), x[at])); size = x.size // len(u) * self.shape[0]
@@ -256,7 +256,8 @@ def check(src, ts, paths, sums, parts):
         """BF16 numbers of the experts `first`.. of a rank's part, from nothing but the file. Every place with the outliers' code has to be in the list, and no other."""
         s, e = (rows(r, t, f'{t.name}.{k}', first, count) for k in ('sign_mant', 'exps')); base, places, escapes = lists; s = s.astype('<u2'); c = np.stack([e & 15, e >> 4], -1).reshape(s.shape); x = (s & 128) << 8 | (c + base).astype('<u2') << 7 | s & 127
         n = x.size // max(1, count); a, b = np.searchsorted(places, [first * n, (first + count) * n]); assert np.array_equal(places[a:b] - first * n, np.flatnonzero(c == OUTLIER)), f'{t.name}: the list of outliers has other places than the codes'
-        x.reshape(-1)[places[a:b] - first * n] = escapes[a:b]; return x
+        v = x.reshape(-1); at = places[a:b] - first * n; assert np.array_equal(v[at] & 0x807f, escapes[a:b] & 0x807f), f'{t.name}: an outlier has another sign or mantissa beside its code than in the list'
+        v[at] = escapes[a:b]; return x
     def lists(r, t):
         b, p, v = (rows(r, None, f'{t.name}.{k}', 0, 1 if k == 'base' else t.outliers[r]) for k in ('base', 'places', 'escapes')); assert p[-1] == int(np.prod(t.part_shape(t.shape, r), dtype=np.int64)) and v[-1] == 0, f'{t.name}: no end mark'; return int(b[0]), p.astype('i8'), v
     worst, outliers = {}, []

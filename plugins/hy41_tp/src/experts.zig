@@ -56,15 +56,21 @@ pub const Experts = struct {
     blocks_only: bool = false,
     /// Those blocks' scales and biases, both in one word.
     pairs: ?fast.experts.words.Pair = null,
+    /// Both banks of a pack without loss. `gate_up` and `down` are empty then.
+    lossless: ?fast.packed12.Banks = null,
 
     pub fn read(r: *const Reader, i: usize) !Experts {
         const at = "model.layers.{d}.mlp.";
         const n: c_int = @intCast(r.cfg.n_routed_experts);
         const k: c_int = @intCast(r.cfg.routed_expert_hidden_size);
         const inner: c_int = @intCast(r.cfg.moe_intermediate_size / r.tp.world_size);
-        const gate_up = try r.expertBank(at ++ "experts.gate_up_proj", i, &.{ n, 2, inner });
-        const down = try r.expertBank(at ++ "experts.down_proj", i, &.{ n, k });
-        if (r.blocks_only) try mlx.check(mlx.mlx_clear_cache());
+        const lossless: ?fast.packed12.Banks = if (r.lossless) .{
+            .gate_up = try r.lossless12(at ++ "experts.gate_up_proj", i, .{ n, 2 * inner, k }),
+            .down = try r.lossless12(at ++ "experts.down_proj", i, .{ n, k, inner }),
+        } else null;
+        const gate_up: Matrix = if (r.lossless) .{ .w = .{} } else try r.expertBank(at ++ "experts.gate_up_proj", i, &.{ n, 2, inner });
+        const down: Matrix = if (r.lossless) .{ .w = .{} } else try r.expertBank(at ++ "experts.down_proj", i, &.{ n, k });
+        if (r.blocks_only or r.lossless) try mlx.check(mlx.mlx_clear_cache());
         const router, const narrow = try r.both(at ++ "gate.weight", .{i});
         const blocks: ?fast.experts.Blocks = if (r.blocks) .{ .gate_up = try r.blocked(gate_up), .down = try r.blocked(down) } else null;
         return .{
@@ -78,6 +84,7 @@ pub const Experts = struct {
             .close = try r.joined(at ++ "routed_expert_up_proj", at ++ "shared_experts.down_proj", .{i}, 1),
             .blocks_only = r.blocks_only,
             .blocks = blocks,
+            .lossless = lossless,
             .pairs = if (blocks) |b| try pairsOf(r, b) else if (r.blocks_only) try pairsOf(r, .{ .gate_up = gate_up.codes(), .down = down.codes() }) else null,
         };
     }
@@ -117,6 +124,7 @@ pub fn experts(g: *Graph, cfg: *const Config, m: *const Experts, x: A, batch: *c
     const w = m.codes(cfg.swiglu_limit);
     if (try fast.experts.halfWith(g, &w, x, to, apart, made)) |y| return y;
     declined.note(.experts, fast.experts.refusal(g.s, &w, x, to.ids, to.weights));
+    if (m.lossless) |*banks| return unpacked(g, cfg, m, banks, x, to, made);
     if (!m.blocks_only) return picked(g, cfg, m, x, to, made);
 
     // MLX gathers accept only ordinary rows. Finish this layer here, before another inverse can be queued.
@@ -127,6 +135,26 @@ pub fn experts(g: *Graph, cfg: *const Config, m: *const Experts, x: A, batch: *c
     native.down = try rowsOf(&tmp, m.down);
     const y = try picked(&tmp, cfg, &native, x, to, made);
     try kit.mlx_ops.eval(y);
+    return g.keep(y);
+}
+
+/// `picked` with the BF16 numbers of a pack without loss: those of the picked experts while they are fewer than all. Where all are made, 3.6 GB in the
+/// release's layer, this layer ends before the next begins.
+fn unpacked(g: *Graph, cfg: *const Config, m: *const Experts, banks: *const fast.packed12.Banks, x: A, to: fast.experts.Route, made: ?fast.experts.Made) !A {
+    var tmp = g.scope();
+    defer tmp.deinit();
+    const slots = shape(to.ids);
+    const few = slots[0] * slots[1] < banks.gate_up.experts();
+    const picks = if (few) try tmp.astype(try tmp.reshape(to.ids, &.{-1}), .uint32) else null;
+    const gate_up = try banks.gate_up.numbers(&tmp, picks);
+    const sh = shape(gate_up);
+    var plain = m.*;
+    plain.gate_up = .{ .w = try tmp.reshape(gate_up, &.{ sh[0], 2, @divExact(sh[1], 2), sh[2] }) };
+    plain.down = .{ .w = try banks.down.numbers(&tmp, picks) };
+    var own = to;
+    if (few) own.ids = try tmp.reshape(try tmp.arange(0, @floatFromInt(slots[0] * slots[1]), 1, .uint32), slots);
+    const y = try picked(&tmp, cfg, &plain, x, own, made);
+    if (!few) try kit.mlx_ops.eval(y);
     return g.keep(y);
 }
 
