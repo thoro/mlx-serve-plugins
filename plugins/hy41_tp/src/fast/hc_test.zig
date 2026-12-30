@@ -239,9 +239,9 @@ test "hy41_tp gpu streams: the unrolled mix gives a prompt the same words" {
     }
 }
 
-test "hy41_tp gpu streams: a prompt's rows closed in the mix's launch have the words of two launches" {
+test "hy41_tp gpu streams: a prompt's streams written over the old ones have the words of new ones, and only those that a launch made" {
     try tk.needNax();
-    defer hc.once_from = null;
+    defer hc.in_place = false;
     const most = 1201;
     var c = try Case.init(most, 8);
     defer c.host.deinit();
@@ -254,16 +254,20 @@ test "hy41_tp gpu streams: a prompt's rows closed in the mix's launch have the w
         var few = g.scope();
         defer few.deinit();
         const rows = try rowsOf(&few, x, most - n, most);
-        hc.once_from = null;
-        const want = try Made.of(&few, (try hc.enter(&few, rows, &site, eps)) orelse return error.Declined);
-        hc.once_from = 0;
-        // The last of a tile's threadgroups is another one each time.
-        for (0..8) |_| {
+        const before = try floats(&few, rows.h);
+        hc.in_place = false;
+        const want = try chain(&few, rows, &site);
+        hc.in_place = true;
+        for (0..4) |_| {
             var one = few.scope();
             defer one.deinit();
-            const got = try Made.of(&one, (try hc.enter(&one, rows, &site, eps)) orelse return error.Declined);
-            try t.expect(want.same(&got));
+            const was = hc.placed;
+            const got = try chain(&one, rows, &site);
+            for (want, got) |*a, *b| try t.expect(a.same(b));
+            // The first one's streams are the caller's.
+            try t.expectEqual(was + @as(usize, if (n > 384) 3 else 0), hc.placed);
         }
+        try t.expectEqualSlices(f32, before, try floats(&few, rows.h));
     }
 }
 
@@ -282,6 +286,22 @@ test "hy41_tp gpu streams: a row has the same words alone and among 16, over man
         const again = try tk.words(&g, ((try hc.enter(&g, x, &site, eps)) orelse return error.Declined).x);
         try t.expectEqualSlices(u16, first, again);
     }
+}
+
+/// Four launches of a prompt, each with the streams, the gates and, as its sublayer's output, the input of the one before: the words of the third and the
+/// last, all handed over at once.
+fn chain(g: *l.Graph, x: hc.Streams, site: *const hc.Site) ![2]Made {
+    var now = x;
+    var third: hc.Entered = undefined;
+    for (0..4) |i| {
+        const e = (try hc.enter(g, now, site, eps)) orelse return error.Declined;
+        now = .{ .h = e.h, .gates = e.gates, .y = e.x, .norm = x.norm, .own = e.own };
+        if (i == 2) third = e;
+    }
+    const last: hc.Entered = .{ .x = now.y, .gates = now.gates, .h = now.h };
+    try kit.mlx_ops.asyncMany(&.{last.x});
+    // The last launch may have written over the third's streams.
+    return .{ .{ .x = try tk.words(g, third.x), .gates = @ptrCast(try floats(g, third.gates)), .h = &.{} }, try .of(g, last) };
 }
 
 /// The words of all that `enter` made of one row: the input, the gates, the streams.

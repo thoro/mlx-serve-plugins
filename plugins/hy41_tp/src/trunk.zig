@@ -638,7 +638,7 @@ const Flow = struct {
             if (to[k]) |old| _ = mlx.mlx_array_free(old);
             to[k] = lg.escape(p);
         };
-        try f.pass(.{ .h = a.h, .gates = a.gates, .y = read, .norm = l.attn_out, .waits = f.waits() });
+        try f.pass(.{ .h = a.h, .gates = a.gates, .y = read, .norm = l.attn_out, .waits = f.waits(), .own = a.own });
     }
 
     fn feedForwardIn(f: *Flow, lg: *Graph, i: usize) !void {
@@ -660,8 +660,9 @@ const Flow = struct {
         const cfg = f.w.cfg;
         const l = &f.w.layers[i];
         const y = try f.sum(lg, own, m.h, if (i + 1 == f.w.layers.len) null else f.w.layers[i + 1].attention.next(f.rows.tokens.len));
-        try f.pass(.{ .h = m.h, .gates = m.gates, .y = y, .norm = l.mlp_out, .waits = f.waits() });
-        if (std.mem.indexOfScalar(u32, f.r.capture_layers, @intCast(i)) != null) {
+        const captured = std.mem.indexOfScalar(u32, f.r.capture_layers, @intCast(i)) != null;
+        try f.pass(.{ .h = m.h, .gates = m.gates, .y = y, .norm = l.mlp_out, .waits = f.waits(), .own = m.own and !captured });
+        if (captured) {
             try f.r.capture(f.g, @intCast(i), try lg.reshape(try streams.settle(lg, f.x, streams.epsOf(cfg)), &.{ f.r.slots, f.r.rows, @intCast(cfg.hc_mult), @intCast(cfg.hidden_size) }));
         }
     }
@@ -701,7 +702,7 @@ const Flow = struct {
         };
         for ([_]*Flow{ a, b }, [_]fast.hc.Entered{ first, second }, own) |flow, m, part| {
             const y = try flow.sum(&g, part, m.h, null);
-            try flow.pass(.{ .h = m.h, .gates = m.gates, .y = y, .norm = layer.mlp_out });
+            try flow.pass(.{ .h = m.h, .gates = m.gates, .y = y, .norm = layer.mlp_out, .own = m.own });
         }
     }
 
@@ -739,7 +740,7 @@ const Flow = struct {
         };
         for ([_]*Flow{ a, b }, [_]fast.hc.Entered{ first, second }, own[0..2]) |flow, m, part| {
             const y = try flow.sum(&g, part, m.h, null);
-            try flow.pass(.{ .h = m.h, .gates = m.gates, .y = y, .norm = layer.mlp_out });
+            try flow.pass(.{ .h = m.h, .gates = m.gates, .y = y, .norm = layer.mlp_out, .own = m.own });
         }
         try c.fedBy(lg, i, third, own[2]);
     }
@@ -755,7 +756,7 @@ const Flow = struct {
     /// `x` becomes the rows' state, and nothing holds the state before.
     fn pass(f: *Flow, x: streams.Streams) !void {
         const old = f.x;
-        f.x = .{ .h = try f.g.keep(x.h), .gates = try f.g.keep(x.gates), .y = try f.g.keep(x.y), .norm = x.norm, .waits = x.waits };
+        f.x = .{ .h = try f.g.keep(x.h), .gates = try f.g.keep(x.gates), .y = try f.g.keep(x.y), .norm = x.norm, .waits = x.waits, .own = x.own };
         for ([_]A{ old.h, old.gates, old.y }) |o| f.g.drop(o);
     }
 
