@@ -674,12 +674,37 @@ fn checkWoA(m: *const dsv41.Dsv41Model) !void {
         y.* = try wo_a.apply(&sc, m, &m.layers[0], m.dec.wo_a, inv, meta, p.acc, p.m, p.l) orelse return error.LoneWoADeclined;
         try dsv41.evalAll(lone[i .. i + 1]);
     }
+    // The words of each row's own launch, but where the codes in blocks serve (2 to 8 rows): that form rounds the heads first and sums in another order.
     // Include odd runs past three, where the vector loop takes a final unpaired row.
-    for (2..17) |n| {
-        const got = try batch.joinedWoA(&sc, m, &m.layers[0], m.batch.wo_a.?, at[0..n], null, parts[0..n]) orelse return error.BatchWoADeclined;
+    var plain = m.layers[0];
+    try testing.expect(m.dec.wo_a_few != null and plain.wo_a.blocks.ctx != null);
+    plain.wo_a.blocks = .{ .ctx = null };
+    for ([_]*const dsv41.Layer{ &plain, &m.layers[0] }) |ly| for (2..17) |n| {
+        const got = try batch.joinedWoA(&sc, m, ly, m.batch.wo_a.?, at[0..n], null, parts[0..n]) orelse return error.BatchWoADeclined;
         try dsv41.evalAll(&.{got});
-        for (lone[0..n], 0..) |y, i| try expectRow("wo_a", got, n, i, y);
-    }
+        if (ly == &plain or !wo_a.servesFew(n)) {
+            for (lone[0..n], 0..) |y, i| try expectRow("wo_a", got, n, i, y);
+            continue;
+        }
+        const diff = try @import("deepseek_v41/decode/moe_nax.zig").compare(&sc, try sc.concat(lone[0..n], 0), got, n, @intCast(mlx.getShape(got)[1]));
+        errdefer std.debug.print("wo_a of {d} rows from codes in blocks beside each row's own launch: {any}\n", .{ n, diff });
+        try testing.expect(diff.equal < 1 and diff.worst < 0.01 and diff.control > 0.5);
+        // There, too, a row's words do not depend on the rows beside it.
+        var bit: usize = 1;
+        while (bit < n) : (bit *= 2) for ([_]usize{ 0, bit }) |side| {
+            var places = at;
+            var mixed = parts;
+            for (places[0..n], mixed[0..n], at[8..][0..n], parts[8..][0..n], 0..) |*o, *p, pos, other, i| if (i & bit != side) {
+                o.*, p.* = .{ pos, other };
+            };
+            const beside = try batch.joinedWoA(&sc, m, ly, m.batch.wo_a.?, places[0..n], null, mixed[0..n]) orelse return error.BatchWoADeclined;
+            for (0..n) |i| if (i & bit == side) {
+                const row = try sc.slice(beside, 0, i, i + 1);
+                try dsv41.evalAll(&.{row});
+                try expectRow("wo_a in blocks", got, n, i, row);
+            };
+        };
+    };
 
     // The compiled fallback separates the merge from wo_a. Include a single request
     // with a different split count between two longer runs.

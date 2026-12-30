@@ -225,10 +225,23 @@ pub fn Pair(comptime P: type) type {
             self.arena.deinit();
         }
 
-        /// The head's copy in 4 bits, also where a full Mac left it out.
+        /// The head's copy in 4 bits, also where a full Mac left it out or a test let go of it. Beside the pack's own weights a load keeps no more of the
+        /// 8-bit codes than their scales and biases, so the codes are made again as the load made them.
         pub fn copyHead(m: *P.Model) !void {
             const part = &m.mdl.head_part;
-            if (part.upper == null) part.upper = try dkern.head4.Upper.of(m.mdl, &part.lin, if (part.own) |o| o.w else null) orelse return error.Declined;
+            if (part.upper != null) return;
+            var sc = dsv41.Scope.init(testing.allocator, m.mdl.s);
+            defer sc.deinit();
+            const own: ?A = if (part.own) |o| o.w else null;
+            var lin = part.lin;
+            if (lin.w.ctx == null) {
+                var made = mlx.mlx_vector_array_new();
+                defer _ = mlx.mlx_vector_array_free(made);
+                try mlx.check(mlx.mlx_quantize(&made, own orelse return error.Declined, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(8), "affine", .{ .ctx = null }, sc.s));
+                var o = mlx.mlx_array_new();
+                lin.w = try sc.res(mlx.mlx_vector_array_get(&o, made, 0), &o);
+            }
+            part.upper = try dkern.head4.Upper.of(m.mdl, &lin, own) orelse return error.Declined;
         }
 
         /// The ranks' word behind their loads, that their heads share their floors.
