@@ -27,12 +27,6 @@ pub const Form = enum(u5) {
     behind = 12,
     /// Small batches of sampled drafts. Bit 13 is the drawn-round protocol.
     draw_fused = 14,
-    /// Trial: a group never goes without the drafter.
-    never_rest = 15,
-    /// Trial: a group's rounds are priced as today's kernels run them (`rounds.group_ms`).
-    round_prices = 16,
-    /// Trial: a group's drafts count as often as such have stayed (`chances.zig`), not as the drafter says.
-    true_chances = 17,
     /// The streams' mix with its first loop unrolled and its columns in pairs (`fast/hc.zig`).
     mix_unroll = 21,
     /// From 17 users on a layer's attention is two calls: each stage of both side by side (`fast.attn.attendTogether`).
@@ -41,12 +35,10 @@ pub const Form = enum(u5) {
     few_splits = 19,
     /// Rounds of several users: `attn_out` and `kv_row` with a shorter dependent path, the same words (`fast/attn.zig`).
     short_path = 20,
-    /// Trial: the router of 33 to 384 rows from its BF16 numbers on the matrix units (`fast.router_wide`). Another rounding.
+    /// The router of 33 to 384 rows from its BF16 numbers on the matrix units (`fast.router_wide`). Another rounding.
     wide_router = 22,
-    /// Rounds of 5 to 32 users with a temperature: the next drafts are drawn at a round's end, not when the server calls again (`Rounds.drawAhead`).
+    /// Rounds of 5 to 32 users with a temperature: the next drafts are drawn at a round's end (`Rounds.drawAhead`).
     drafter_behind = 26,
-    /// Trial: gather probability summaries in a separate diagnostic block.
-    prefix_score = 29,
 
     pub fn variable(f: Form) [:0]const u8 {
         return switch (f) {
@@ -60,26 +52,17 @@ pub const Form = enum(u5) {
             .start => "HY41TP_ROUND_START",
             .behind => "HY41TP_DRAFT_BEHIND",
             .draw_fused => "HY41TP_DRAW_FUSED",
-            .never_rest => "HY41TP_NEVER_REST",
-            .round_prices => "HY41TP_ROUND_PRICES",
-            .true_chances => "HY41TP_TRUE_CHANCES",
             .mix_unroll => "HY41TP_MIX_UNROLL",
             .two_parts => "HY41TP_TWO_PARTS",
             .few_splits => "HY41TP_FEW_SPLITS",
             .short_path => "HY41TP_SHORT_PATH",
             .wide_router => "HY41TP_WIDE_ROUTER",
             .drafter_behind => "HY41TP_DRAFTER_BEHIND",
-            .prefix_score => "HY41TP_PREFIX_SCORE",
         };
     }
 };
 
 pub const Mask = u32;
-
-/// From this bit on: the levers of the team's trial, which a client switches between the rounds (`trial.zig`). The ranks exchange an i32.
-pub const first_lever = 15;
-/// Both ranks listen to such a client.
-pub const listens: Mask = 1 << 30;
 
 pub fn mask(comptime forms: []const Form) Mask {
     comptime var out: Mask = 0;
@@ -89,16 +72,20 @@ pub fn mask(comptime forms: []const Form) Mask {
 
 /// `HY41TP_DRAWN`: drafts of requests with a temperature are drawn. Not in `every`: it changes who settles a round, no pass.
 pub const drawn: Mask = 1 << 13;
-/// All but the levers of the trial.
-pub const every: Mask = mask(std.enums.values(Form)) & (1 << first_lever) - 1;
+pub const every: Mask = mask(std.enums.values(Form));
 /// Forms that can change rounding, including the draw's reduction tree.
-pub const rounding: Mask = mask(&.{ .many, .near, .draw_fused });
+pub const rounding: Mask = mask(&.{ .many, .near, .draw_fused, .few_splits, .wide_router });
 
 var active: Mask = every;
 var agreed = false;
 
 pub fn draws() bool {
     return agreed and active & drawn != 0;
+}
+
+/// A prompt can have as many rows as a whole round. Keep the small launches by checking requests before rows.
+pub inline fn large(users: usize) bool {
+    return users > @import("gap.zig").most_users;
 }
 
 pub fn on(f: Form) bool {
@@ -120,29 +107,18 @@ fn parse(text: ?[]const u8) bool {
 pub fn wanted() Mask {
     var out: Mask = 0;
     for (std.enums.values(Form)) |f| {
-        const v = if (std.c.getenv(f.variable())) |v| std.mem.span(v) else null;
-        // A lever of the trial is off unless it is asked for.
-        if (parse(v) and (v != null or @backingInt(f) < first_lever)) out |= @as(Mask, 1) << @backingInt(f);
+        if (parse(if (std.c.getenv(f.variable())) |v| std.mem.span(v) else null)) out |= @as(Mask, 1) << @backingInt(f);
     }
     if (parse(if (std.c.getenv("HY41TP_DRAWN")) |v| std.mem.span(v) else null)) out |= drawn;
-    if (std.c.getenv("MLXTP_TRIAL")) |v| if (std.mem.eql(u8, std.mem.span(v), "1")) {
-        out |= listens;
-    };
     return out;
 }
 
 /// A load begins with this rank's own.
 pub fn load() void {
     agreed = false;
-    tellings = 0;
     active = wanted();
-    for (std.enums.values(Form)) |f| if (!on(f) and @backingInt(f) < first_lever) kit.log.info("hy41_tp: {s} switches it off\n", .{f.variable()});
+    for (std.enums.values(Form)) |f| if (!on(f)) kit.log.info("hy41_tp: {s} switches it off\n", .{f.variable()});
     if (active & drawn == 0) kit.log.info("hy41_tp: HY41TP_DRAWN switches it off\n", .{});
-}
-
-/// The levers that change the rule of a group's drafts, as a number: each keeps its own record of what drafts bring.
-pub fn rule() u3 {
-    return @truncate(active >> first_lever);
 }
 
 pub fn own() Mask {
@@ -169,14 +145,6 @@ pub fn few(rows: usize) bool {
 pub fn takes(f: Form, rows: usize) bool {
     return few(rows) and on(f);
 }
-
-/// Says once a load whether what lever `f` asks for runs: a trial must show that.
-pub fn told(comptime f: Form, serves: bool) void {
-    if (tellings >> @backingInt(f) & 1 != 0) return;
-    tellings |= @as(Mask, 1) << @backingInt(f);
-    kit.log.info("[trial] {t} {s}\n", .{ f, if (serves) "serves" else "DECLINES" });
-}
-var tellings: Mask = 0;
 
 /// What passes of 2 to 8 rows launched. Totals of the process, whose GPU calls come from one thread; a test with two ranks looks at each alone.
 pub const Count = struct {
@@ -265,4 +233,24 @@ test "hy41_tp forms: two ranks run what both have on" {
     set(every & ~mask(&.{.behind}));
     agree(every);
     try std.testing.expect(on(.start) and !on(.behind));
+}
+
+test "hy41_tp forms: only larger passes use the six group forms and both ranks must agree" {
+    const t = std.testing;
+    const was = own();
+    defer set(was);
+    const group = mask(&.{ .mix_unroll, .two_parts, .few_splits, .short_path, .wide_router, .drafter_behind });
+    try t.expectEqual(mask(&.{ .few_splits, .wide_router }), group & rounding);
+    for (1..6) |users| try t.expectEqual(users > 4, large(users));
+    for (std.enums.values(Form)) |f| {
+        const bit = @as(Mask, 1) << @backingInt(f);
+        if (group & bit == 0) continue;
+        set(every);
+        try t.expect(on(f));
+        agree(every & ~bit);
+        try t.expect(!on(f));
+        set(every & ~bit);
+        agree(every);
+        try t.expect(!on(f));
+    }
 }

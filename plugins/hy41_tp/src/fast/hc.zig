@@ -41,6 +41,7 @@ pub const Streams = struct {
     norm: Array,
     /// `y` is the ranks' sum as the link gives it, and its one reader waits for it itself (`waits.zig`). One row, or a few where `forms.Form.inside` says so.
     waits: bool = false,
+    large: bool = false,
 };
 
 /// One hyper-connection's weights, F32.
@@ -193,7 +194,7 @@ pub fn enterBy(g: *Graph, x: Streams, site: *const Site, eps: Eps, by: Form) !En
             const eights = @divTrunc(r + 7, 8);
             const ints = [_]l.Int{ .{ "D", d }, .{ "MIX", mix }, .{ "NT", slices } };
             // Measured with Hy4.1's streams, in 16 slices and in 4.
-            const unrolled = forms.on(.mix_unroll) and (slices == 16 or slices == 4) and d == 3072 and mix == 2 * mult;
+            const unrolled = x.large and (slices == 16 or slices == 4) and d == 3072 and mix == 2 * mult and forms.on(.mix_unroll);
             const mixed = try l.launch(g, if (unrolled) &mix_pairs_kernel[@intFromBool(slices == 4)] else &mix_kernel, &.{ x.y, x.norm, x.gates, x.h, e, site.mixes }, .{ .grid = .{ slices * 256, l.filled(eights, slices, l.gpuCores()), 1 }, .group = 256 }, &ints, 2, .{
                 .{ sh, .float32 }, .{ &.{ eights * slices, 72 }, .float32 },
             });

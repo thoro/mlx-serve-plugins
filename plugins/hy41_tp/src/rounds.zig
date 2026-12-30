@@ -5,11 +5,9 @@
 const std = @import("std");
 const kit = @import("mlx_serve");
 const budget = @import("budget.zig");
-const chances = @import("chances.zig");
 const drafter = @import("drafter.zig");
 const drawing = @import("drawn.zig");
 const forms = @import("forms.zig");
-const trial = @import("trial.zig");
 const fast = @import("fast/fast.zig");
 const gap = @import("gap.zig");
 const start = @import("start.zig");
@@ -119,9 +117,6 @@ const Lane = struct {
     from: enum { nobody, drafter, host } = .nobody,
     sure: [budget.max_drafts]f32 = undefined,
     draw_row: ?usize = null,
-    /// Its request has a temperature.
-    warm: bool = false,
-    /// Its drafts were begun at the end of the round before (`Rounds.drawAhead`).
     ahead: bool = false,
 
     fn block(l: *const Lane) []const u32 {
@@ -144,16 +139,6 @@ const Record = struct {
     /// A round broke off with some of its caches moved on: no other may follow.
     broken: bool = false,
     tally: start.Tally = .{},
-    /// Trial: `gain`, `rest` and `wait` under each rule of `forms.rule`, and the one they stand for now.
-    ruled: u3 = 0,
-    others: [8]struct { gain: Gain = .{}, rest: u32 = 0, wait: u32 = rest_rounds } = @splat(.{}),
-
-    fn turn(r: *Record, to: u3) void {
-        if (to == r.ruled) return;
-        r.others[r.ruled] = .{ .gain = r.gain, .rest = r.rest, .wait = r.wait };
-        const x = r.others[to];
-        r.gain, r.rest, r.wait, r.ruled = .{ x.gain, x.rest, x.wait, to };
-    }
 
     fn offer(r: *const Record, l: *const Lane) budget.Offer {
         var each: [budget.max_drafts]f32 = undefined;
@@ -195,21 +180,9 @@ const most_rest = 4 * rest_rounds;
 /// A group round's ms by its rows, without the drafter's, on two M5 Ultra; only the ratios matter. Other kernels need other numbers:
 /// `zig build timing -- steps` prints a guess, a server's own rounds are better. One request's rounds go by what the host has timed. The last
 /// three are computed from kernels timed alone, and no server has shown them yet.
-const trunk_ms = line(
-    &.{ 1, 2, 4, 8, 16, 32, 64, 128, 192, 256, 320, 384 },
-    &.{ 13.1, 15.3, 18.6, 26.8, 34.1, 47.3, 70, 96, 110.9, 131.2, 140.5, 157.6 },
-);
-
-/// The same as 0.3.17 runs them, from a server's rounds of 4, 16 and 28 requests (21,000 rounds, 30 December); one more layout of tiles begins at
-/// 97 rows. From 192 rows on: the differences of the table above.
-const group_ms = line(
-    &.{ 1, 2, 4, 8, 16, 32, 44, 64, 96, 97, 128, 192, 256, 320, 384 },
-    &.{ 13.1, 14.5, 16, 26, 34.2, 46, 54.5, 60.8, 72.2, 73.9, 77.2, 91.7, 111.7, 120.7, 137.7 },
-);
-
-/// `ms[k]` at `at[k]` rows, and straight lines between.
-fn line(comptime at: []const f32, comptime ms: []const f32) [max_rows + 1]f32 {
-    @setEvalBranchQuota(10_000);
+const trunk_ms: [max_rows + 1]f32 = blk: {
+    const at = [_]f32{ 1, 2, 4, 8, 16, 32, 64, 128, 192, 256, 320, 384 };
+    const ms = [_]f32{ 13.1, 15.3, 18.6, 26.8, 34.1, 47.3, 70, 96, 110.9, 131.2, 140.5, 157.6 };
     var out: [max_rows + 1]f32 = undefined;
     out[0] = 0;
     var k: usize = 0;
@@ -217,20 +190,16 @@ fn line(comptime at: []const f32, comptime ms: []const f32) [max_rows + 1]f32 {
         if (r > at[k + 1]) k += 1;
         o.* = ms[k] + (ms[k + 1] - ms[k]) * (r - at[k]) / (at[k + 1] - at[k]);
     }
-    return out;
-}
+    break :blk out;
+};
 
 fn trunkMs(rows: f32) f32 {
-    const ms = if (forms.on(.round_prices)) &group_ms else &trunk_ms;
-    return ms[@min(max_rows, @as(usize, @intFromFloat(@round(rows))))];
+    return trunk_ms[@min(max_rows, @as(usize, @intFromFloat(@round(rows))))];
 }
 
 /// What the drafter adds, by the requests it drafts for. The blocks of more are shorter, and its pass is no longer.
 fn drafterMs(requests: usize) f32 {
-    if (requests == 0) return 0;
-    // It runs in the shadow of the trunk's end but for this.
-    if (forms.on(.round_prices)) return 0.28 * @as(f32, @floatFromInt(requests - 1));
-    return 4 + 0.4 * @as(f32, @floatFromInt(@min(requests, draft_rows / 7) - 1));
+    return if (requests == 0) 0 else 4 + 0.4 * @as(f32, @floatFromInt(@min(requests, draft_rows / 7) - 1));
 }
 
 /// The drafts of each of `requests` blocks of up to `most`: the drafter reads all blocks in one pass.
@@ -257,7 +226,7 @@ pub const Rounds = struct {
     /// The plain step submitted behind the last one (`start.zig`).
     begun: ?start.Begun = null,
     /// What `drawAhead` began for a larger group at the end of round `round`. It hangs on no request: one may leave.
-    batch: ?struct { round: u64, saved: drawing.Saved } = null,
+    batch: ?struct { round: u64, left: usize, saved: drawing.Saved } = null,
     /// Whether both ranks begin them, once they have asked each other.
     alike: ?bool = null,
     unasked: start.Unasked = .{},
@@ -265,15 +234,14 @@ pub const Rounds = struct {
     /// other rank runs what it is sent.
     sampled: bool = false,
     counts: gap.Counts = .{},
-    /// By `Lane.warm`: how often drafts stay.
-    stays: [2]chances.Counts = @splat(.{}),
+    trace: gap.Trace = .{},
 
     pub fn deinit(r: *Rounds) void {
         r.drop();
-        r.burn();
         r.side.clear();
         var it = r.trails.valueIterator();
         while (it.next()) |t| r.end(t);
+        r.burn();
         r.counts.load();
         r.trails.deinit(r.a);
         r.records.deinit(r.a);
@@ -287,7 +255,6 @@ pub const Rounds = struct {
             x.value.tally.end(slot);
             r.counts.request(slot);
         }
-        if (r.records.count() == 0) r.burn();
     }
 
     fn burn(r: *Rounds) void {
@@ -300,6 +267,15 @@ pub const Rounds = struct {
     }
 
     fn end(r: *Rounds, t: *const Trail) void {
+        if (r.batch) |*b| if (t.proposal) |p| if (p.group and p.round == b.round) {
+            b.left -= 1;
+            if (b.left == 0) {
+                // With no next reader, finish both ranks' already submitted work before dropping its last owner.
+                const made = t.begun.?.made;
+                ops.evalMany(&.{ b.saved.words, made.ids, made.sure }) catch {};
+                r.burn();
+            }
+        };
         if (t.begun) |x| r.counts.all.thrown += @intFromBool(x.behind);
         t.deinit(r.a);
     }
@@ -420,6 +396,8 @@ pub const Rounds = struct {
 
     /// A forward `f` of the server's own comes, not a round's. The log says once if plain steps come this way and none was asked for.
     pub fn sent(r: *Rounds, f: *const abi.Forward) void {
+        // A prompt can intervene before the next round. The words depend on the last exchange of both ranks.
+        if (f.mode == .prefill) if (r.batch) |b| ops.eval(b.saved.words) catch {};
         if (start.on() and r.unasked.step(f, if (r.t.tp.active()) r.t.tp.rank else 0))
             kit.log.warn("[hy41_tp] {d} steps of one row came as forwards, and this server has not asked for plain_rounds yet: if it does not know it, no plain step begins early\n", .{start.Unasked.enough});
     }
@@ -519,7 +497,7 @@ pub const Rounds = struct {
         for (fs, lanes) |*f, *l| {
             const copy = f.draft_ids.slice();
             const most = @min(f.accept_cap, budget.max_drafts);
-            l.* = .{ .slot = f.slots.slice()[0], .at = f.positions.slice()[0], .warm = f.draft_temperature > 0 };
+            l.* = .{ .slot = f.slots.slice()[0], .at = f.positions.slice()[0] };
             l.ids[0] = f.tokens.slice()[0];
             if (copy.len > 0) {
                 l.from = .host;
@@ -546,15 +524,10 @@ pub const Rounds = struct {
                 break;
             };
             o.* = r.records.getPtr(l.slot).?.offer(l);
-            if (lanes.len > 1 and l.from == .drafter and forms.on(.true_chances)) {
-                var each: [budget.max_drafts]f32 = undefined;
-                for (each[0..l.n], l.sure[0..l.n]) |*p, s| p.* = r.stays[@intFromBool(l.warm)].of(s);
-                o.* = .init(each[0..l.n]);
-            }
         }
         // Two ranks may never choose by their own clocks: they would read unlike rows. `round_ms` is rank 0's on both.
         if (lanes.len > 1) {
-            var ms = if (forms.on(.round_prices)) group_ms else trunk_ms;
+            var ms = trunk_ms;
             for (ms[1..]) |*x| x.* += drafterMs(asked.n);
             budget.share(offers[0..lanes.len], ms[0 .. r.most + 1]);
         } else {
@@ -917,7 +890,18 @@ pub const Rounds = struct {
         if (!forms.on(.drafter_behind) or r.resting(fs)) return;
         for (fs) |*f| if (f.draft_temperature == 0) return;
         var next: [max_users]Lane = undefined;
-        const asked = goingOn(fs, lanes, outs, &next);
+        var asked: Asked = .{};
+        for (fs, lanes, outs) |*f, *l, *out| {
+            if (f.accept_cap == 0 or f.endsHere()) continue;
+            if (l.from == .host and out.round.accepted == l.n) continue;
+            if (std.mem.indexOfScalar(u32, f.stop_ids.slice(), out.round.next_token) != null) continue;
+            const own = &next[asked.n];
+            own.* = .{ .slot = l.slot, .at = @intCast(out.round.position) };
+            own.ids[0] = out.round.next_token;
+            asked.lanes[asked.n] = own;
+            asked.fs[asked.n] = f;
+            asked.n += 1;
+        }
         if (asked.n == 0) return;
         const some = asked.fs[0..asked.n];
         var at: [max_users]u32 = undefined;
@@ -942,7 +926,7 @@ pub const Rounds = struct {
             };
         }
         r.burn();
-        r.batch = .{ .round = r.counts.all.rounds, .saved = c.save(g) };
+        r.batch = .{ .round = r.counts.all.rounds, .left = asked.n, .saved = c.save(g) };
     }
 
     /// The greedy chain alone prices the width. Layer zero already reads
@@ -953,7 +937,7 @@ pub const Rounds = struct {
         defer g.deinit();
         var all: [max_users]Lane = undefined;
         const lanes = all[0..fs.len];
-        defer trial.ended(r.t.tp.rank, lanes, outs);
+        const began = r.trace.begin(fs.len);
         var asked: Asked = .{};
         r.plan(fs, lanes, fs.len == 1 or !r.resting(fs), &asked);
         r.counts.all.rounds += 1;
@@ -987,24 +971,7 @@ pub const Rounds = struct {
             if (!behind) r.counts.all.left += 1;
         }
         try r.commit(lanes, outs, picks);
-        if (r.t.tp.rank == 0 and fs.len > 1 and forms.on(.prefix_score)) {
-            var score_tokens: usize = 0;
-            var score_rows: usize = 0;
-            var score_kept: usize = 0;
-            var score_offered: usize = 0;
-            var counts: [2 * max_users]u8 = undefined;
-            var w: std.Io.Writer = .fixed(&counts);
-            for (lanes, outs) |*l, *out| {
-                try w.print("{x:0>2}", .{out.round.accepted});
-                score_tokens += out.round.n;
-                score_rows += out.round.rows;
-                if (l.draw_row != null) {
-                    score_offered += l.n;
-                    score_kept += out.round.accepted;
-                }
-            }
-            kit.log.info("[hy-total] slots={d} rows={d} tokens={d} offered={d} kept={d} accepted={s}\n", .{ fs.len, score_rows, score_tokens, score_offered, score_kept, w.buffered() });
-        }
+        defer if (began) |at| r.trace.ended(at, r.t.tp.rank, lanes, outs);
         if (fs.len > gap.most_users) return r.drawAhead(&g, fs, lanes, outs);
         if (!reserve) return;
         const rests = fs.len > 1 and r.resting(fs);
@@ -1063,15 +1030,10 @@ pub const Rounds = struct {
             if (std.mem.indexOfScalar(i32, ids[from..][0 .. 1 + l.n], -1) != null) return error.EmptyDistribution;
             out.round = accept(l.block(), ids[from..][0 .. 1 + l.n]);
             out.round.position = l.at + out.round.n;
-            r.learned(r.records.getPtr(l.slot).?, l, out.round.accepted);
+            r.records.getPtr(l.slot).?.learn(l, out.round.accepted);
             from += 1 + l.n;
         }
         if (lanes.len > 1) r.weigh(lanes);
-    }
-
-    fn learned(r: *Rounds, own: *Record, l: *const Lane, accepted: u32) void {
-        own.learn(l, accepted);
-        if (l.from == .drafter) r.stays[@intFromBool(l.warm)].learn(l.sure[0..l.n], accepted);
     }
 
     /// Whether one of a group's requests still rests: then all do, so that they try again together.
@@ -1091,7 +1053,7 @@ pub const Rounds = struct {
             rested = rested or x.rest > 0;
             x.rest -|= 1;
         }
-        if (rested or forms.on(.never_rest)) return;
+        if (rested) return;
         var drafting: usize = 0;
         var rows: f32 = 0;
         var tokens: f32 = 0;
@@ -1117,26 +1079,21 @@ pub const Rounds = struct {
     /// behind a refused token it has to find a passage anew. Behind a round that followed plain steps more of them are likely, and they would
     /// wait for the drafts.
     fn draftAhead(r: *Rounds, g: *Graph, fs: []const abi.Forward, lanes: []const Lane, outs: []const abi.ForwardOut) !void {
-        if (lanes.len == 1 and r.records.getPtr(lanes[0].slot).?.gap) return;
         var next: [max_users]Lane = undefined;
-        const asked = goingOn(fs, lanes, outs, &next);
-        if (asked.n > 0) _ = try r.draft(g, asked.fs[0..asked.n], asked.lanes[0..asked.n], null, null);
-    }
-
-    /// Those of them, each in a lane of `next` that stands behind this round.
-    fn goingOn(fs: []const abi.Forward, lanes: []const Lane, outs: []const abi.ForwardOut, next: *[max_users]Lane) Asked {
-        var asked: Asked = .{};
+        var n: usize = 0;
+        var asked: [max_users]*Lane = undefined;
+        var askers: [max_users]*const abi.Forward = undefined;
+        if (lanes.len == 1 and r.records.getPtr(lanes[0].slot).?.gap) return;
         for (fs, lanes, outs) |*f, *l, *out| {
             if (l.from == .host and out.round.accepted == l.n) continue;
             if (std.mem.indexOfScalar(u32, f.stop_ids.slice(), out.round.next_token) != null) continue;
-            const own = &next[asked.n];
-            own.* = .{ .slot = l.slot, .at = @intCast(out.round.position) };
-            own.ids[0] = out.round.next_token;
-            asked.lanes[asked.n] = own;
-            asked.fs[asked.n] = f;
-            asked.n += 1;
+            next[n] = .{ .slot = l.slot, .at = @intCast(out.round.position) };
+            next[n].ids[0] = out.round.next_token;
+            asked[n] = &next[n];
+            askers[n] = f;
+            n += 1;
         }
-        return asked;
+        if (n > 0) _ = try r.draft(g, askers[0..n], asked[0..n], null, null);
     }
 
     /// The first half of rounds the host accepts itself: the blocks' ids and logits. A draft is the drafter's likeliest token, so the host
@@ -1157,11 +1114,6 @@ pub const Rounds = struct {
             from += @intCast(n);
         }
         r.n_open = fs.len;
-    }
-
-    /// Trial: what is kept of these requests under the rule of this round.
-    fn turn(r: *Rounds, fs: []const abi.Forward) void {
-        for (fs) |*f| r.records.getPtr(f.slots.slice()[0]).?.turn(forms.rule());
     }
 
     /// Whether these rounds can run, before a rank starts a collective: both see the same, so both refuse alike.
@@ -1266,9 +1218,6 @@ pub fn Hooks(comptime of: fn (*anyopaque) ?*Rounds) type {
                 if (!r.t.tp.active()) return split;
                 const ok = r.served(fs[0..n]);
                 if (!ok.isOk()) return ok;
-                // In front of everything a lever may change.
-                trial.round(fs[0..n]);
-                r.turn(fs[0..n]);
                 r.sample(fs[0..n], outs[0..n]) catch |e| return r.lost(fs[0..n], e);
                 return .ok;
             };
@@ -1281,8 +1230,6 @@ pub fn Hooks(comptime of: fn (*anyopaque) ?*Rounds) type {
             const r = of(m) orelse return none;
             const ok = r.served(fs);
             if (!ok.isOk()) return ok;
-            trial.round(fs);
-            r.turn(fs);
             r.step(fs, outs) catch |e| return r.lost(fs, e);
             return .ok;
         }
@@ -1296,7 +1243,6 @@ pub fn Hooks(comptime of: fn (*anyopaque) ?*Rounds) type {
             const ok = r.served(fs[0..n]);
             if (!ok.isOk()) return ok;
             r.n_open = 0;
-            r.turn(fs[0..n]);
             r.begin(fs[0..n], outs[0..n]) catch |e| return r.lost(fs[0..n], e);
             return .ok;
         }
@@ -1313,7 +1259,7 @@ pub fn Hooks(comptime of: fn (*anyopaque) ?*Rounds) type {
             for (r.open[0..n], accepted[0..n], outs[0..n]) |*l, k, *out| {
                 out.round.position = l.at + 1 + k;
                 out.round.accepted = k;
-                if (r.records.getPtr(l.slot)) |own| r.learned(own, l, k);
+                if (r.records.getPtr(l.slot)) |own| own.learn(l, k);
             }
             if (n > 1) r.weigh(r.open[0..n]);
             r.n_open = 0;
@@ -1452,41 +1398,4 @@ test "hy41_tp: what the host copies for others does not send the drafter to rest
         const rests = t.untilRest((&@as([max_users][2]u32, @splat(e)))[0..users]);
         try testing.expectEqual(e[1] == 0, rests != null);
     };
-}
-
-test "hy41_tp trial: a rule keeps its own rests, and right prices rest where drafts lose, not where they pay" {
-    const testing = std.testing;
-    defer forms.set(forms.every);
-    // 28 requests that read 50 drafts and keep 28 or 29: 75 ms for 56 tokens against 43 for 28.
-    const pays: [28][2]u32 = @splat(.{ 2, 1 });
-    const wrong: [28][2]u32 = @splat(.{ 3, 0 });
-    const bit = struct {
-        fn bit(f: forms.Form) forms.Mask {
-            return @as(forms.Mask, 1) << @backingInt(f);
-        }
-    }.bit;
-    forms.set(forms.every);
-    try testing.expect(try untilRest(&(@as([14][2]u32, pays[0..14].*) ++ @as([14][2]u32, @splat(.{ 2, 0 })))) != null);
-    var t: Trial = try .init(28);
-    defer t.deinit();
-    _ = t.untilRest(&wrong).?;
-    const rest = t.first().rest;
-    const both = struct {
-        fn both(x: *Trial, mask: forms.Mask) void {
-            forms.set(mask);
-            for (x.lanes[0..x.users]) |*l| x.r.records.getPtr(l.slot).?.turn(forms.rule());
-        }
-    }.both;
-    both(&t, forms.every | bit(.never_rest));
-    try testing.expectEqual(0, t.first().rest);
-    try testing.expectEqual(null, t.untilRest(&wrong));
-    both(&t, forms.every);
-    try testing.expectEqual(rest, t.first().rest);
-    forms.set(forms.every | bit(.round_prices));
-    try testing.expectEqual(null, try untilRest(&pays));
-    try testing.expect(try untilRest(&wrong) != null);
-    // As dear as the server's own rounds: 28 requests with 78 rows 74 ms, without drafts 43; 16 with 51 rows 61.
-    try testing.expectApproxEqAbs(74, trunkMs(78) + drafterMs(28), 1);
-    try testing.expectApproxEqAbs(61, trunkMs(51) + drafterMs(16), 1);
-    try testing.expectApproxEqAbs(37, trunkMs(17) + drafterMs(4), 2);
 }

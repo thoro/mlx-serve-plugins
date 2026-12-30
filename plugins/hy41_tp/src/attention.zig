@@ -118,7 +118,7 @@ pub const Long = struct {
         if (!ties or m.index == null or rows.tokens.len != 1 or !indexer.picking(cfg, rows)) return null;
         tied += 1;
         const raw = .{ try m.q_a.times(g, x), try m.kv_a.times(g, x) };
-        return .{ .raw = raw, .low = try normed(cfg, m, g, raw[0], x), .own = try rowsOf(g, raw[1], m.kv_norm, rows.indexed, cfg.rms_norm_eps) };
+        return .{ .raw = raw, .low = try normed(cfg, m, g, raw[0], x), .own = try rowsOf(g, raw[1], m.kv_norm, rows.indexed, cfg.rms_norm_eps, rows.large) };
     }
 };
 /// For tests: whether layers take `Long`, and how many did.
@@ -136,7 +136,7 @@ pub fn absorbed(m: *const Attention, g: *Graph, rows: *const facts.Rows, q: A, r
 pub fn append(cfg: *const Config, m: *const Attention, c: *const Ctx, rows: *const facts.Rows, beside: *const Beside, x: A, early: ?*const Early, q: ?A, long: ?*const Long) !Held {
     const g = c.g;
     const angles = if (m.index != null) rows.indexed else rows.window;
-    var own = if (long) |s| s.own else if (early) |e| try fast.five.steps.cacheRow(g, &e.call, &e.first) else try rowsOf(g, try m.kv_a.times(g, x), m.kv_norm, angles, cfg.rms_norm_eps);
+    var own = if (long) |s| s.own else if (early) |e| try fast.five.steps.cacheRow(g, &e.call, &e.first) else try rowsOf(g, try m.kv_a.times(g, x), m.kv_norm, angles, cfg.rms_norm_eps, rows.large);
     // The query's product before the append, which then runs beside `absorb`: a barrier less. MLX encodes a launch as late as its readers allow,
     // and gave kv_a, or of the five rows' products q_a's, a level of its own.
     if (q) |first| own = try facts.after(g, own, &.{first});
@@ -202,12 +202,15 @@ pub fn attention(cfg: *const Config, m: *const Attention, g: *Graph, rows: *cons
     }
     const q = ready orelse try m.q_b.times(g, q_low);
     const gate = try m.gate.times(g, x);
-    const calls = try g.a.alloc(fast.attn.Call, rows.parts());
+    const out = try g.a.alloc(A, rows.parts());
+    defer g.a.free(out);
+    const together = rows.large and out.len > 1 and forms.on(.two_parts);
+    const calls: []fast.attn.Call = if (together) try g.a.alloc(fast.attn.Call, out.len) else &.{};
     defer g.a.free(calls);
-    for (calls, 0..) |*c, i| {
+    for (out, 0..) |*o, i| {
         const p = rows.part(i);
         for (reads[p.from..p.to]) |*r| r.user -= @intCast(p.first);
-        c.* = .{
+        const call: fast.attn.Call = .{
             .q = try p.of(g, q),
             .angles = try p.of(g, angles),
             .kv_b = m.kv_b.codes(),
@@ -217,14 +220,12 @@ pub fn attention(cfg: *const Config, m: *const Attention, g: *Graph, rows: *cons
             .sinks = m.sinks,
             .gate = try p.of(g, gate),
             .alone = rows.tokens.len == 1,
+            .large = rows.large,
             .absorbed = held.absorbed,
         };
+        if (together) calls[i] = call else o.* = try attend(cfg, g, &call, m.kv_b.bits);
     }
-    const out = try g.a.alloc(A, calls.len);
-    defer g.a.free(out);
-    const beside_each = calls.len > 1 and forms.on(.two_parts) and try fast.attn.attendTogether(g, calls, out);
-    if (calls.len > 1 and forms.on(.two_parts)) forms.told(.two_parts, beside_each);
-    if (!beside_each) for (calls, out) |*c, *o| {
+    if (together and !try fast.attn.attendTogether(g, calls, out)) for (calls, out) |*c, *o| {
         o.* = try attend(cfg, g, c, m.kv_b.bits);
     };
     const values = try g.concat(out, 0);
@@ -240,8 +241,8 @@ fn lone(g: *Graph, x: A) !A {
 }
 
 /// The rows the cache keeps, from kv_a's product `x`: the latent normed, the rotary part turned.
-pub fn rowsOf(g: *Graph, x: A, norm: A, angles: A, eps: f32) !A {
-    if (try fast.attn.kvRows(g, x, norm, angles, eps)) |y| return y;
+pub fn rowsOf(g: *Graph, x: A, norm: A, angles: A, eps: f32, large: bool) !A {
+    if (try fast.attn.kvRows(g, x, norm, angles, eps, large)) |y| return y;
     declined.note(.kv_rows, fast.attn.kvRowsRefusal(g.s, x, norm, angles));
     const rank = shape(norm)[0];
     const latent = try g.astype(try g.rmsNorm(try g.sliceAxis(x, 1, 0, rank), norm, eps), dtype(x));

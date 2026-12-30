@@ -196,7 +196,8 @@ test "hy41_tp gpu streams: the unrolled mix gives the same words" {
     for ([_]usize{ 17, 23, 28, 45, 64, 96, 97, 121, 128, 129, 144, 187, 256 }) |n| {
         var few = g.scope();
         defer few.deinit();
-        const rows = try rowsOf(&few, x, 256 - n, 256);
+        var rows = try rowsOf(&few, x, 256 - n, 256);
+        rows.large = true;
         var words: [2][]const u16 = undefined;
         var sums: [2][2][]const f32 = undefined;
         for (0..2) |k| {

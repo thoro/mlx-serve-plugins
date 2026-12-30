@@ -2029,7 +2029,7 @@ const Stacked = struct {
             .draw_fused => null, // This stack leaves all sampling to the host.
             // The host draws the tokens of a sampled round, so nothing can stand behind them.
             .behind => if (x.drawn) null else b.gap.drafted == a.gap.drafted + x.users,
-            else => null, // The trial forms are off in the release stack.
+            .mix_unroll, .two_parts, .few_splits, .short_path, .wide_router, .drafter_behind => null,
         };
     }
 
@@ -2209,14 +2209,6 @@ test "hy41_tp forms stack: gpu, at the release's widths all forms run in one rou
 const drawing = @import("drawn.zig");
 
 fn drawnPair(b: *Bench) !void {
-    try drawnPairWith(b, 0);
-}
-
-fn scoredPair(b: *Bench) !void {
-    try drawnPairWith(b, forms.mask(&.{.prefix_score}));
-}
-
-fn drawnPairWith(b: *Bench, extra: forms.Mask) !void {
     var r: Run = undefined;
     try open(&r, b, 5, 1);
     defer r.end();
@@ -2263,7 +2255,7 @@ fn drawnPairWith(b: *Bench, extra: forms.Mask) !void {
             forms.set(forms.every);
             try testing.expect(hooks.step_group.?(m, &fs, &outs, n).code == .unsupported);
             try testing.expect(hooks.step_group.?(m, &fs, &outs, 1).code == .unsupported);
-            forms.set(forms.every | forms.drawn | extra);
+            forms.set(forms.every | forms.drawn);
             fs[2].top_p = 0.9;
             try testing.expect(hooks.step_group.?(m, &fs, &outs, n).code == .unsupported);
             fs[2].top_p = 1;
@@ -2298,8 +2290,8 @@ fn drawnPairWith(b: *Bench, extra: forms.Mask) !void {
 test "hy41_tp drawn: step_group shared mask, stops, cap, copy, reorder, release and arrival" {
     defer forms.set(forms.every);
     var first: ?u64 = null;
-    for ([_]*const fn (*Bench) anyerror!void{ &drawnPair, &drawnPair, &scoredPair }) |job| {
-        var pair: Pair = .{ .job = job };
+    for (0..2) |_| {
+        var pair: Pair = .{ .job = &drawnPair };
         try pair.open(.{ .drafts = true }, null);
         defer pair.close();
         try pair.both();
@@ -2310,46 +2302,88 @@ test "hy41_tp drawn: step_group shared mask, stops, cap, copy, reorder, release 
     }
 }
 
-fn scoreWidths(b: *Bench) !void {
-    const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
-    const tp = m.base.tp;
-    const Lane = struct {
-        draw_row: ?usize = null,
-        ids: [8]u32 = .{ 0, 1, 2, 0, 3, 1, 0, 2 },
-        sure: [7]f32 = @splat(0.75),
-        n: u32 = 0,
-    };
-    var fs: [32]abi.Forward = @splat(.{ .mode = .verify, .tokens = .{}, .rows = 1, .positions = .of(&.{31}), .draft_temperature = 1 });
-    for (1..33) |n| {
-        var g = b.g.scope();
-        defer g.deinit();
-        var lanes: [32]Lane = @splat(.{});
-        lanes[n - 1] = .{ .draw_row = 0, .n = @intCast(1 + (n - 1) % depth) };
-        const q = try g.fromSlice(f32, if (tp.rank == 0) &.{ 0.125, 0.375 } else &.{ 0.25, 0.25 }, &.{ 1, 2 });
-        const chain: drawing.Chain = .{ .fs = &.{&fs[n - 1]}, .depth = depth, .q = @splat(q) };
-        const rows = n + lanes[n - 1].n;
-        const logits = try g.zeros(&.{ @intCast(rows), 2 }, .float32);
-        const picks = try drawing.verify(&g, tp, &chain, fs[0..n], lanes[0..n], logits);
-        try ops.eval(picks);
-        const ids = (mlx.mlx_array_data_int32(picks) orelse return error.NoData)[0..rows];
-        b.seen.update(std.mem.sliceAsBytes(ids));
+fn drawnLifetime(b: *Bench) !void {
+    var r: Run = undefined;
+    try open(&r, b, 9, 1);
+    try r.trust();
+    const engine = &r.m.rounds.?;
+    engine.d.sure_bias = try b.g.scalar(50, .float32);
+    var mask: [words]bool = @splat(true);
+    mask[17] = false;
+    const only = try b.g.fromSlice(bool, &mask, &.{words});
+    const enabled = forms.on(.drafter_behind);
+    for ([_]usize{ 0, 3 }) |first| {
+        var fs: [8]abi.Forward = undefined;
+        var outs: [8]abi.ForwardOut = @splat(.{});
+        var handles: [8]abi.Handle = undefined;
+        var pos: [8]u32 = undefined;
+        for (first..8) |u| {
+            handles[u] = r.caches[u].slot.handle();
+            pos[u] = @intCast(r.at[u]);
+            fs[u] = .{
+                .mode = .verify,
+                .rows = 1,
+                .settles_round = true,
+                .cache_ops = Host.real,
+                .slots = .of(r.slots[u..][0..1]),
+                .caches = .of(handles[u..][0..1]),
+                .tokens = .of(r.texts[u].ids[r.at[u]..][0..1]),
+                .positions = .of(pos[u..][0..1]),
+                .accept_cap = if (u == 1) 0 else 3,
+                .last = u == 2,
+                .draft_temperature = 1,
+                .draft_seed = u + first,
+                .suppress_mask = .{ .ctx = only.ctx },
+                .stop_ids = if (u == 0) .of(&.{17}) else .{},
+            };
+        }
+        try testing.expect(hooks.step_group.?(r.m, fs[first..].ptr, outs[first..].ptr, @intCast(8 - first)).isOk());
+        for (first..8) |u| {
+            const a = &outs[u].round;
+            try testing.expectEqual(17, a.next_token);
+            r.at[u] += a.n;
+            r.texts[u].ids[r.at[u]] = a.next_token;
+            try r.caches[u].kv.truncate(r.at[u], b.g.s);
+            const trail = engine.trails.getPtr(r.slots[u]).?;
+            try testing.expectEqual(enabled and u >= 3, trail.proposal != null);
+            try testing.expectEqual(enabled and u >= 3, trail.begun != null);
+        }
+        try testing.expectEqual(enabled, engine.batch != null);
+        if (first == 0) {
+            // A stop, a zero budget and a final step. Cancel another after its drafts were submitted.
+            for (0..4) |u| r.leave(u);
+            const slot = r.slots[3];
+            try testing.expect(!engine.trails.contains(slot) and !engine.records.contains(slot));
+            if (enabled) try testing.expectEqual(4, engine.batch.?.left);
+            // Even the same slot, position and first token must not recover a cancelled request's drafts.
+            const at = r.at[3];
+            r.next_slot = slot - 1;
+            try r.enter(3);
+            r.at[3] = at;
+            _ = try r.say(3, r.texts[3].ids[0..at]);
+            try testing.expect(engine.trails.getPtr(slot).?.proposal == null);
+            if (enabled) try testing.expect(mlx.arrayIsAvailable(engine.batch.?.saved.words));
+        } else {
+            try testing.expectEqual(@as(u64, if (enabled) 4 else 0), engine.counts.all.read);
+            if (enabled) try testing.expectEqual(1, outs[3].round.rows);
+            // The host can discover the limit only after the round. An unrelated request still has a record.
+            const held = if (enabled) try b.g.keep(engine.batch.?.saved.words) else null;
+            for (3..8) |u| r.leave(u);
+            try testing.expect(engine.batch == null and engine.records.contains(r.slots[8]));
+            if (held) |x| try testing.expect(mlx.arrayIsAvailable(x));
+            r.leave(8);
+        }
     }
 }
 
-test "hy41_tp drawn: prefix scores add two gathers per group and change no picks at any width" {
+test "hy41_tp drawn: stop, limit, cancellation, prompt and reuse of a slot between rounds on both ranks" {
     defer forms.set(forms.every);
-    var baseline: ?u64 = null;
-    for ([_]bool{ false, true }) |score| {
-        var pair: Pair = .{ .job = &scoreWidths };
+    for ([_]forms.Mask{ forms.every & ~forms.mask(&.{.drafter_behind}), forms.every }) |mask| {
+        var pair: Pair = .{ .job = &drawnLifetime };
         try pair.open(.{ .drafts = true }, null);
         defer pair.close();
-        forms.set(forms.every | forms.drawn | if (score) forms.mask(&.{.prefix_score}) else 0);
+        forms.set(mask | forms.drawn);
         try pair.both();
-        try testing.expectEqual(@as(usize, 64) + (if (score) @as(usize, 62) else 0), pair.gathers);
-        const hash = pair.ranks[0].seen.final();
-        try testing.expectEqual(hash, pair.ranks[1].seen.final());
-        if (baseline) |ref| try testing.expectEqual(ref, hash);
-        baseline = hash;
     }
 }
 
@@ -2362,7 +2396,6 @@ const Law = struct {
         draw_row: ?usize = null,
         n: u32,
         ids: [3]u32 = .{ 0, 0, 0 },
-        sure: [2]f32 = @splat(0),
     };
 
     fn score(i: usize, prev: usize) f32 {
@@ -2581,7 +2614,7 @@ const Shrunk = struct {
     const rows = [_]usize{ 5, 2, 0, 3 };
     const reads = [_]u32{ 3, 1, 2, 0, 0 };
     const total = 3 + 1 + 2 + reads.len;
-    const Lane = struct { draw_row: ?usize = null, n: u32, ids: [8]u32 = @splat(0), sure: [8]f32 = @splat(0) };
+    const Lane = struct { draw_row: ?usize = null, n: u32, ids: [8]u32 = @splat(0) };
     const turns = 40;
 
     var metal = false;
@@ -3030,7 +3063,7 @@ const StepLaw = struct {
         // Every kind of request took part.
         if (early) try testing.expect(used >= turns / 4);
         // Whoever comes, leaves, copies or has no drafts, and in whatever order: the others read theirs.
-        if (!early) try testing.expect(if (forms.on(.drafter_behind)) used >= turns * 9 / 10 else used == 0);
+        if (!early) try testing.expect(if (forms.on(.drafter_behind) and std.mem.indexOfScalar(f32, temps, 0) == null) used >= turns * 9 / 10 else used == 0);
         const first: usize = if (early) 0 else 2;
         for (read[first..users], kept[first..users]) |a, b2| try testing.expect(a > 0 and b2 > 0);
         try testing.expect(copied[0] > 0);
@@ -3050,7 +3083,7 @@ test "hy41_tp drawn: every word a sampled group commits has the plain step's cha
 
 test "hy41_tp drawn: every word of a larger group whose drafts were begun at the end of the round before has the plain step's chances, and the ranks agree" {
     defer forms.set(forms.every);
-    const mask = forms.every | forms.drawn | @as(forms.Mask, 1) << @backingInt(forms.Form.drafter_behind);
+    const mask = forms.every | forms.drawn;
     var pair: Pair = .{ .job = &StepLaw.ahead };
     forms.set(mask);
     try pair.open(.{ .drafts = true }, null);

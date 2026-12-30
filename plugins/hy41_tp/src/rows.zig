@@ -4,6 +4,7 @@
 const std = @import("std");
 const kit = @import("mlx_serve");
 const fast = @import("fast/fast.zig");
+const forms = @import("forms.zig");
 const config = @import("../config.zig");
 const Config = config.Config;
 
@@ -18,6 +19,8 @@ pub const Token = fast.indexer.Token;
 pub const Rows = struct {
     tokens: []const Token,
     users: usize,
+    /// A prompt and a small round can both be as wide as a large group.
+    large: bool = false,
     /// Where each user's rows start, and the end of the last one's.
     starts: []const u32,
     /// F32 `[rows, rotary]`, the cosines, then the sines: at each row's token on an indexed layer, at its group's first token there, and at
@@ -50,7 +53,7 @@ pub const Rows = struct {
         const both = try g.concat(&.{ try g.cos(angles), try g.sin(angles) }, 2);
         var sets: [3]A = undefined;
         for (&sets, 0..) |*s, i| s.* = try g.reshape(try g.sliceAxis(both, 0, @intCast(i), @intCast(i + 1)), &.{ @intCast(n), -1 });
-        return .{ .tokens = tokens, .users = users, .starts = starts, .indexed = sets[0], .group = sets[1], .window = sets[2] };
+        return .{ .tokens = tokens, .users = users, .large = c.mode == .batched_rows and forms.large(users), .starts = starts, .indexed = sets[0], .group = sets[1], .window = sets[2] };
     }
 
     pub fn deinit(r: *const Rows, g: *Graph) void {
@@ -114,6 +117,7 @@ pub const Rows = struct {
         return .{
             .tokens = tokens,
             .users = r.users,
+            .large = r.large,
             .starts = starts,
             .indexed = try r.leadingOf(g, r.indexed, 0, counts),
             .group = try r.leadingOf(g, r.group, 0, counts),

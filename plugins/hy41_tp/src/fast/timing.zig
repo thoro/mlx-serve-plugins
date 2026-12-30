@@ -683,7 +683,7 @@ const Router = struct {
         var x = try g.add(r.x, try g.astype(first, dt));
         for (r.each[0..layers]) |*m| {
             const y = switch (r.part) {
-                .whole => (try ff.route(g, &r.cfg, m, x)).weights,
+                .whole => (try ff.route(g, &r.cfg, m, x, true)).weights,
                 .matrices => try g.matmul(x, try g.transpose(m.router, &.{ 1, 0 })),
                 .vectors => try g.reshape(try g.matmul(m.router, try g.reshape(x, &.{ -1, hidden, 1 })), &.{ -1, 512 }),
             };

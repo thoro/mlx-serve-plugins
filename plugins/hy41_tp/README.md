@@ -137,6 +137,20 @@ Seconds to the first token, one user, 0.3.0 → 0.3.3:
 
 Prompts of 256K and 512K tokens were last measured for [`pair-20261227`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261227).
 
+## What is new since 0.3.17
+
+Groups of five or more requests use the following changes by default. Prompts and groups of one to four keep the launches of 0.3.17.
+The [switches for larger groups](#rounds-of-five-or-more-requests) work independently.
+
+| Form | What changes | Effect on words |
+|---|---|---|
+| `mix_unroll` | The stream mix reads pairs of columns and unrolls its inner loop. | Same words |
+| `two_parts` | From 17 requests on, the GPU runs each stage of the attention calls side by side. | Same words on its own |
+| `few_splits` | From 28 rows on, fewer groups of threads share each attention sum. | Rounding can change |
+| `short_path` | More threads share the work of writing the KV rows and combining attention sums. | Same words |
+| `wide_router` | The matrix units read the router weights in BF16 and accumulate in F32. | Rounding can change |
+| `drafter_behind` | When every request samples, the drafter draws the next drafts while the server hands out this round's tokens. | The words for a seed can change. Each draw keeps the model's probabilities. |
+
 ## Changes from 0.3.16 to 0.3.17
 
 **Requests with a temperature are drafted from the drafter's own chances, no longer with its best word.** `HY41TP_DRAWN=0` on one Mac turns it off on both.
@@ -550,6 +564,22 @@ with the sum:
 - `begun`, `taken`, `thrown`: rounds whose layer 0 was handed over early, and what became of it. `ahead`: how many of them before the drafts were ready.
 - `cut`, `rows`: rounds that went on with fewer rows after layer 0, and how many rows that dropped.
 - `drafted`, `read`, `unread`, `left`: drafter passes begun behind the trunk, those used, those let go, and rounds that had to draft the old way.
+
+### Rounds of five or more requests
+
+Both Macs read these variables at load. Unset or `1` enables a form. Set it to `0` on either Mac to turn it off on both.
+
+| Off with | When it runs |
+|---|---|
+| `HY41TP_MIX_UNROLL=0` | Stream mix from 17 rows on, with 3,072 columns and 4 or 16 slices |
+| `HY41TP_TWO_PARTS=0` | More than 16 requests when all parts can use the attention kernels |
+| `HY41TP_FEW_SPLITS=0` | At least 28 rows read together, for attention calls with several requests and up to 128 rows each |
+| `HY41TP_SHORT_PATH=0` | KV rows at 17 to 384 rows, and attention output at 9 to 128 rows with several requests and 1, 2, 4 or 16 splits |
+| `HY41TP_WIDE_ROUTER=0` | 33 to 384 rows with BF16 router weights and inputs |
+| `HY41TP_DRAFTER_BEHIND=0` | 5 to 32 requests with a temperature, with `HY41TP_DRAWN` active and the drafter working |
+
+The server can read a prompt between rounds. Each request keeps only its own drafts until it moves on or releases its slot.
+With `MLX_SERVE_DIAG=round-gaps`, both ranks log a `[hy-round]` line per sampled group. Its `ahead` count gives the number of requests using drafts drawn at the previous round's end.
 
 ## Files
 

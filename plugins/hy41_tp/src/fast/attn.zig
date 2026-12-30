@@ -64,6 +64,8 @@ pub const Call = struct {
     absorbed: ?Array = null,
     /// The rows of all calls that `attendTogether` reads side by side with this one, its own among them.
     round: usize = 0,
+    /// A small part can belong to a larger round.
+    large: bool = false,
 };
 
 pub const Refusal = enum { no_gpu, no_matrix_unit, rows, users, heads, formats, reads };
@@ -255,7 +257,7 @@ pub fn partials(g: *Graph, c: *const Call, q: Array, r: c_int, h: c_int) anyerro
     const groups: c_int = if (c.picks) |p| kit.mlx_ops.shape(p)[1] else 0;
     const wide = @divExact(h, 16);
     var s = cut(c.rows.len, most + @as(usize, @intCast(groups)) * group);
-    if (c.kv.len > 1 and r <= decode_rows and forms.on(.few_splits)) s = fewer(@max(c.round, c.rows.len), @intCast(wide), s);
+    if (c.large and c.kv.len > 1 and r <= decode_rows and forms.on(.few_splits)) s = fewer(@max(c.round, c.rows.len), @intCast(wide), s);
     const meta = try facts(g, c.rows);
     const args = inputs(c, q, c.picks orelse meta, meta);
     const at: l.Grid = .{ .grid = .{ wide * 32 * s.simdgroups, l.filled(r, wide * s.splits, l.gpuCores()), s.splits }, .group = 32 * s.simdgroups };
@@ -407,11 +409,13 @@ fn join(g: *Graph, c: *const Call, p: [3]Array, r: c_int, h: c_int) !Array {
     // Every threadgroup of a head joins all of its splits for itself, so one takes the head's 256 outputs and shares that work among 8 simdgroups.
     const nsg = 8;
     const at: l.Grid = .{ .grid = .{ value, h, @divTrunc(r + 15, 16) }, .group = 32 * nsg };
-    const splits = kit.mlx_ops.shape(p[1])[2];
-    // One user's rounds and wider ones were not timed. A text for each number of splits that long chats have, or `fewer` gives: no more to compile.
-    if (c.kv.len > 1 and r > 8 and r <= decode_rows and (splits == 1 or splits == 2 or splits == 4 or splits == 16) and forms.on(.short_path)) {
-        const out = try l.launch(g, &out_lanes_kernel, &args, at, &.{ .{ "NSG", nsg }, .{ "MAX_SPLITS", max_splits }, .{ "SPLITS", splits } }, 1, .{.{ &.{ r, h * value }, .bfloat16 }});
-        return out[0];
+    if (c.large and c.kv.len > 1 and r > 8 and r <= decode_rows and forms.on(.short_path)) {
+        const splits = kit.mlx_ops.shape(p[1])[2];
+        // Limit the compiled texts to the splits of long chats and those chosen by fewer.
+        if (splits == 1 or splits == 2 or splits == 4 or splits == 16) {
+            const out = try l.launch(g, &out_lanes_kernel, &args, at, &.{ .{ "NSG", nsg }, .{ "MAX_SPLITS", max_splits }, .{ "SPLITS", splits } }, 1, .{.{ &.{ r, h * value }, .bfloat16 }});
+            return out[0];
+        }
     }
     const out = try l.launch(g, &out_kernel, &args, at, &.{ .{ "NSG", nsg }, .{ "MAX_SPLITS", max_splits } }, 1, .{.{ &.{ r, h * value }, .bfloat16 }});
     return out[0];
@@ -476,12 +480,12 @@ pub fn kvRowsRefusal(s: kit.mlx_ops.Stream, x: Array, norm: Array, angles: Array
 
 /// The rows the KV keeps, BF16 `[R, 576]`, from kv_a's product `x` of that shape: the latent part normed by `norm` (F32 `[512]`), the rotary
 /// part turned by `angles` (`Call.angles`). Null where `kvRowsRefusal` names a reason.
-pub fn kvRows(g: *Graph, x: Array, norm: Array, angles: Array, eps: f32) !?Array {
+pub fn kvRows(g: *Graph, x: Array, norm: Array, angles: Array, eps: f32, large: bool) !?Array {
     if (kvRowsRefusal(g.s, x, norm, angles) != null) return null;
     const sh = kit.mlx_ops.shape(x);
     const alone = sh[0] == 1;
     // From 17 rows on, more than one user's round has. Timed at 28 and 98.
-    const wide = sh[0] > 16 and sh[0] <= 384 and forms.on(.short_path);
+    const wide = large and sh[0] > 16 and sh[0] <= 384 and forms.on(.short_path);
     const at: l.Grid = if (alone or wide) .{ .grid = .{ sh[0] * 256, 1, 1 }, .group = 256 } else .{ .grid = .{ sh[0] * 32, 1, 1 }, .group = 32 };
     const out = try l.launch(g, if (alone) &row_one_kernel else if (wide) &row_wide_kernel else &row_kernel, &.{ x, norm, angles, try g.fromSlice(f32, &.{eps}, &.{1}) }, at, &.{}, 1, .{.{ sh, .bfloat16 }});
     return out[0];

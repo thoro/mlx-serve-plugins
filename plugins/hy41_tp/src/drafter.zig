@@ -279,7 +279,7 @@ pub fn block(d: *const Drafter, t: *const Target, g: *Graph, from: []const Sourc
 /// The target's attention, over the rows it cached and the block's own up to each.
 fn attention(cfg: *const Config, m: *const attn.Attention, g: *Graph, from: []const Source, layer: usize, x: A, angles: A) !A {
     const each = @divExact(@as(usize, @intCast(shape(x)[0])), from.len);
-    const own = try attn.rowsOf(g, try m.kv_a.times(g, x), m.kv_norm, angles, cfg.rms_norm_eps);
+    const own = try attn.rowsOf(g, try m.kv_a.times(g, x), m.kv_norm, angles, cfg.rms_norm_eps, forms.large(from.len));
     const q = try m.q_b.times(g, try normed(g, try m.q_a.times(g, x), m.q_norm, cfg.rms_norm_eps));
     const gate = try m.gate.times(g, x);
     const most = fast.attn.max_users;
@@ -293,6 +293,7 @@ fn attention(cfg: *const Config, m: *const attn.Attention, g: *Graph, from: []co
             .angles = try p.of(g, angles),
             .kv_b = m.kv_b.codes(),
             .kv = &.{},
+            .large = forms.large(from.len),
             .rows = &.{},
             .own = try p.of(g, own),
             .sinks = m.sinks,
