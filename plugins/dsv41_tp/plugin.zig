@@ -1033,7 +1033,7 @@ fn openRounds(m: *Model, fs: []const abi.Forward, rounds: []Round, results: []A,
         break;
     };
     if (work.verify.count != 0) {
-        work.verify.fused = m.mdl.batch.fusedDraw(work.verify.count);
+        work.verify.fused = m.mdl.batch.fusedDraw(fs.len);
         m.mdl.batch.proposals = &work.verify;
     }
     defer m.mdl.batch.proposals = null;
