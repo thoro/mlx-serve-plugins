@@ -20,6 +20,7 @@ const gap = @import("gap.zig");
 const round = @import("round.zig");
 const round_forms = @import("round_forms.zig");
 const batch = @import("batch.zig");
+const moe_fp4 = @import("decode/moe_fp4.zig");
 const Partials = @import("decode/attn.zig").Partials;
 
 const A = mlx.mlx_array;
@@ -376,14 +377,41 @@ fn stage(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si: us
     const y = try dsv41.tpSum(sc, m, ao);
     const pf = try dsv41.hcExpandPreNorm(sc, m, x, y, &sa, sa.pre, &ly.hc_ffn, ly.ffn_norm);
     pre.* = pf.sp.pre;
-    const experts = (if (states.len > 1) try batch.draftExperts(sc, m, ly, pf.h) else null) orelse blk: {
-        const routes = try dsv41.route(sc, m, ly, pf.h);
-        const act = if (states.len == 1) m.batch.draft_act else null;
-        const fused = if (act) |*a| try a.partial(sc, ly, pf.h, routes.idx, routes.wts) else null;
-        break :blk fused orelse try dsv41.moePartial(sc, m, ly, pf.h, routes.idx, routes.wts);
-    };
+    const experts = try stageExperts(sc, m, ly, states.len, pf.h);
     const mixed = try dsv41.tpSum(sc, m, experts);
     return dsv41.hcExpand(sc, pf.x1, mixed, &pf.sp);
+}
+
+/// This rank's part of the stage's experts over the rows `h` of `slots` requests.
+fn stageExperts(sc: *Scope, m: *Model, ly: *const Layer, slots: usize, h: A) !A {
+    if (slots > 1) if (try batch.draftExperts(sc, m, ly, h)) |y| return y;
+    const routes = try dsv41.route(sc, m, ly, h);
+    return stageRouted(sc, m, ly, slots, h, routes.idx, routes.wts);
+}
+
+/// Whether the experts of a stage's `rows` rows of `slots` requests use the trunk's narrow launches. The same on every rank.
+pub fn fusedStage(slots: usize, rows: usize) bool {
+    return slots >= 1 and slots <= 4 and rows >= 1 and rows <= moe_fp4.few_rows;
+}
+
+var stage_logged = false;
+
+/// `stageExperts` behind its routes. The trunk's launches round each rank's part to the activation's type, so a draft can differ in its last place.
+pub fn stageRouted(sc: *Scope, m: *Model, ly: *const Layer, slots: usize, h: A, idx: A, wts: A) !A {
+    const rows = dim(h, 0);
+    if (fusedStage(slots, rows)) if (try moe_fp4.fused(sc, m, m.dec.moe_fp4, ly, h, idx, wts, &m.tp_units[rows - 1], none)) |y| {
+        if (!stage_logged) log.info("[dsv41-lone] a stage's experts of {d} rows on the trunk's launches\n", .{rows});
+        stage_logged = true;
+        return y;
+    };
+    return stagePartial(sc, m, ly, slots, h, idx, wts);
+}
+
+/// The separate products for other widths and for layers without the narrow format.
+pub fn stagePartial(sc: *Scope, m: *Model, ly: *const Layer, slots: usize, h: A, idx: A, wts: A) !A {
+    const act = if (slots == 1) m.batch.draft_act else null;
+    const fused = if (act) |*a| try a.partial(sc, ly, h, idx, wts) else null;
+    return fused orelse try dsv41.moePartial(sc, m, ly, h, idx, wts);
 }
 
 /// Draft positions are contiguous within each slot. A launch can cross a slot boundary,
@@ -1011,4 +1039,10 @@ test "dsv41_tp plain steps: the windows get a request's own last rows, in order 
         try t.expectEqualSlices(c_int, &.{ ci(n), 1 }, mlx.getShape(part.main));
         for (mlx.mlx_array_data_float32(part.main).?[0..n], k - n..) |v, step| try t.expectEqual(@as(f32, @floatFromInt(3 * step + step % 3)), v);
     }
+}
+
+test "dsv41_tp stages: narrow experts serve one to four writers up to 32 rows" {
+    const t = std.testing;
+    for (1..5) |writers| try t.expect(fusedStage(writers, 5 * writers));
+    try t.expect(fusedStage(4, 32) and !fusedStage(5, 25) and !fusedStage(4, 33) and !fusedStage(1, 0) and !fusedStage(0, 5));
 }

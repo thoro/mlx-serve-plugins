@@ -14,6 +14,7 @@ pub const Form = enum(u4) {
     low_steps = 8,
     step0 = 9,
     query_blocks = 10,
+    output_blocks = 11, // Admission at load. Narrow calls check the resulting weight directly.
 };
 
 pub fn bit(form: Form) u16 {
@@ -26,7 +27,7 @@ const valid: u16 = blk: {
     break :blk mask;
 };
 pub const all: u16 = valid;
-pub const copies = bit(.heads_blocks) | bit(.nib) | bit(.query_blocks);
+pub const copies = bit(.heads_blocks) | bit(.nib) | bit(.query_blocks) | bit(.output_blocks);
 var active: u16 = all;
 /// Whose round this thread runs: none, up to four users, more.
 const Who = enum { none, small, wide };
@@ -102,6 +103,6 @@ test "dsv41_tp round forms: one to four users keep the previous launches, even b
 test "dsv41_tp round forms: all released forms are admitted by default" {
     defer use(all);
     use(all);
-    try std.testing.expectEqual(0x7fe, all);
+    try std.testing.expectEqual(0xffe, all);
     for (std.enums.values(Form)) |f| try std.testing.expect(on(f));
 }

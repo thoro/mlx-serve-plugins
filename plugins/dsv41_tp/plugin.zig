@@ -19,6 +19,7 @@ const prefix_cache = @import("src/deepseek_v41/prefix.zig");
 const dspark = @import("src/deepseek_v41/dspark.zig");
 const round = @import("src/deepseek_v41/round.zig");
 const trial = @import("src/deepseek_v41/trial.zig");
+const table_back = @import("src/deepseek_v41/table_back.zig");
 const round_gaps = @import("src/deepseek_v41/round_gaps.zig");
 const row_steps = @import("src/deepseek_v41/row_steps.zig");
 const early_work = @import("src/deepseek_v41/start.zig");
@@ -97,6 +98,7 @@ const Model = struct {
     dir: [:0]const u8 = "",
     /// MLX's limits of a command buffer, moved for a group's rounds (tables.zig).
     split: kit.host.BufferSplit = .{},
+    pool: table_back.Pool = .{},
 
     /// A replacement verify or a release abandons the whole outstanding group. No row was committed.
     fn discard(m: *Model) void {
@@ -626,7 +628,9 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream, rank: u32) !*Model {
     const dir = ctx.model_dir.slice();
     const m = try gpa.create(Model);
     errdefer gpa.destroy(m);
-    m.* = .{ .cfg = config.of(ctx.parsed).*, .s = s, .weights = try dsv41.loadPack(io, gpa, dir, drafting(ctx)), .mdl = undefined };
+    const pool = table_back.Pool.limit();
+    errdefer pool.restore();
+    m.* = .{ .pool = pool, .cfg = config.of(ctx.parsed).*, .s = s, .weights = try dsv41.loadPack(io, gpa, dir, drafting(ctx)), .mdl = undefined };
     errdefer m.weights.deinit();
     m.dir = try gpa.dupeSentinel(u8, dir, 0);
     errdefer gpa.free(m.dir);
@@ -658,6 +662,7 @@ fn unload(mp: *anyopaque) callconv(.c) void {
     m.weights.deinit();
     dsv41.clusterHooks().* = .{};
     gpa.free(m.dir);
+    m.pool.restore();
     gpa.destroy(m);
 }
 
@@ -1995,11 +2000,11 @@ test "dsv41_tp: the host's weight load accepts a pack this plugin keeps nothing 
 test "dsv41_tp read trial: unset leaves release settings, cache and control-looking prompts alone" {
     defer _ = trial.begin(null);
     defer round_forms.use(round_forms.all);
-    const ctrl = [_]u32{ 1, 90817, 7321, 0, 0, 1, 0xa001 };
+    const ctrl = [_]u32{ 1, 90817, 7321, 0, 0, 1, 0x8001 };
     _ = trial.begin("1");
     dist = .{ .rank = 0, .world_size = 2, .all_sum = &noCollective, .all_gather = fakeGather(0) };
     try trial.begins(&ctrl, 0, checkTrial);
-    try testing.expect(trial.enabled(.tiles_96, false));
+    try testing.expect(trial.enabled(.dummy, false));
     // Reload with no variable. Even the literal control takes no extra collective.
     try testing.expectEqual(0, trial.begin(null));
     dist.all_gather = &noCollective;
@@ -2007,7 +2012,7 @@ test "dsv41_tp read trial: unset leaves release settings, cache and control-look
     try trial.begins(&ctrl, 0, checkTrial);
     trial.round(32);
     try testing.expect(!trial.listens() and trial.mask() == 0 and trial.keeps(6400) and trial.salt() == 0);
-    try testing.expect(!trial.enabled(.tiles_96, false));
+    try testing.expect(!trial.enabled(.dummy, false));
     for (std.enums.values(round_forms.Form)) |form| try testing.expectEqual(round_forms.bit(form) & round_forms.all != 0, round_forms.on(form));
 }
 
@@ -2018,7 +2023,7 @@ test "dsv41_tp read trial: compare before switching, including a restored prompt
     try testing.expect(!trial.listens());
     _ = trial.begin("1");
     dist = .{ .rank = 0, .world_size = 2, .all_sum = &noCollective, .all_gather = fakeGatherAt(7, 1) };
-    const ctrl = [_]u32{ 1, 90817, 7321, 0, 500, 3, 0xa001, 1, 1, 111 };
+    const ctrl = [_]u32{ 1, 90817, 7321, 0, 500, 3, 0x8001, 1, 1, 111 };
     try testing.expectError(error.Dsv41TpRanksDisagree, trial.begins(&ctrl, 0, checkTrial));
     try testing.expectEqual(0, trial.mask());
     dist.all_gather = fakeGather(0);
@@ -2026,20 +2031,19 @@ test "dsv41_tp read trial: compare before switching, including a restored prompt
     const read = [_]u32{ 3, 4, 5 };
     try trial.begins(&read, 0, checkTrial);
     try testing.expect(trial.keeps(500) and !trial.keeps(501) and trial.salt() == 0);
-    try testing.expect(trial.enabled(.tiles_96, false));
+    try testing.expect(trial.enabled(.dummy, false));
     try testing.expectEqual(0, trial.observed.took);
-    trial.note(.tiles_96);
-    try testing.expectEqual(0x2000, trial.observed.took);
     try trial.begins(&.{5}, 3, checkTrial);
     trial.round(32);
-    try testing.expectEqual(0xa001, trial.mask());
+    try testing.expectEqual(0x8001, trial.mask());
     try trial.begins(&read, 500, checkTrial);
     try testing.expectEqual(1, trial.mask());
     try testing.expectEqual(0, trial.observed.took);
-    try testing.expect(!trial.enabled(.tiles_96, true));
+    try testing.expect(!trial.enabled(.dummy, true));
     {
         const small = round_forms.enter(4);
         defer round_forms.leave(small);
+        try testing.expect(!round_forms.on(.nib));
         try testing.expect(!round_forms.wide());
     }
     {
@@ -2054,25 +2058,26 @@ test "dsv41_tp read trial: compare before switching, including a restored prompt
     try trial.begins(&read, 500, checkTrial);
     try testing.expectEqual(2, trial.block());
     try trial.begins(&read, 0, checkTrial);
-    try testing.expectEqual(0xa001, trial.mask());
+    try testing.expectEqual(0x8001, trial.mask());
 }
 
 test "dsv41_tp read trial: only grouped standalone rounds advance blocks, malformed controls keep the schedule" {
     defer _ = trial.begin(null);
     _ = trial.begin("1");
     dist = .{ .rank = 0, .world_size = 2, .all_sum = &noCollective, .all_gather = fakeGather(0) };
-    try trial.begins(&.{ 1, 90817, 7321, 2, 73, 2, 1, 8193 }, 0, checkTrial);
-    for ([_]u32{ 0, 2, 3, 5, 9, 17, 33, 65, 129, 257, 513, 1025, 2049, 4097, 16385, 0x20001, 0x10001 }) |bad| try trial.begins(&.{ 1, 90817, 7321, 1, 222, 2, 1, bad }, 0, checkTrial);
+    try trial.begins(&.{ 1, 90817, 7321, 2, 73, 2, 1, 0x8001 }, 0, checkTrial);
+    for ([_]u32{ 0, 2, 3, 5, 9, 17, 33, 65, 129, 257, 513, 1025, 2049, 4097, 8193, 16385, 0x8000, 0x20001, 0x10001 }) |bad| try trial.begins(&.{ 1, 90817, 7321, 1, 222, 2, 1, bad }, 0, checkTrial);
     for ([_]u32{ 0, 2, 513 }) |n| try trial.begins(&.{ 1, 90817, 7321, 1, 222, n, 1 }, 0, checkTrial);
     try trial.begins(&.{ 1, 90817, 7321, 1, 222, 1, 1 }, 1, checkTrial);
     try testing.expectEqual(73, trial.salt());
-    for ([_]u16{ 1, 1, 8193, 8193, 1 }, 0..) |which, i| {
+    for ([_]u16{ 1, 1, 0x8001, 0x8001, 1 }, 0..) |which, i| {
         trial.round(32);
         trial.round(1);
         try trial.begins(&.{ 100, 101 }, 12, checkTrial);
         try testing.expectEqual(i / 2, trial.block());
         try testing.expectEqual(which, trial.mask());
-        try testing.expectEqual(which == 8193, trial.enabled(.tiles_96, false));
+        try testing.expectEqual(which == 0x8001, trial.enabled(.dummy, false));
+        try testing.expectEqual(0, trial.observed.took);
     }
 }
 
@@ -2177,6 +2182,18 @@ test "dsv41_tp prompt tail: its router and output product, in a pass of its own 
 
 test "dsv41_tp rows: experts read once at 3, 4 and 6 rows and down in small groups at 5 to 8 give the words of the other launches" {
     try rows_test.experts(Driven, fixture.v41ReleaseFiles);
+}
+
+test "dsv41_tp rows: narrow experts with packed scales match the separate byte-scale products" {
+    try rows_test.packedExperts(Driven, fixture.v41ReleaseFiles);
+}
+
+test "dsv41_tp rows: a lone drafter's stages on the trunk's narrow launches stay near the separate products" {
+    try rows_test.stageExperts(Driven, fixture.v41ReleaseFiles);
+}
+
+test "dsv41_tp rows: one user's first output product from codes in blocks stays near today's at 2 to 8 rows" {
+    try rows_test.fewOutput(Driven, fixture.v41ReleaseFiles);
 }
 
 test "dsv41_tp rows: several users' projections on the words of each row's lone step" {
@@ -2794,6 +2811,7 @@ test {
     _ = @import("src/deepseek_v41/engram.zig");
     _ = @import("src/deepseek_v41/engram_wide.zig");
     _ = @import("src/deepseek_v41/engram_parts.zig");
+    _ = table_back;
     _ = inside;
     _ = inside_test;
     _ = @import("src/deepseek_v41/prompt/seq_split.zig");

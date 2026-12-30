@@ -21,6 +21,7 @@ const copies = forms.copies;
 const Copies = struct {
     heads_blocks: u64,
     query_blocks: u64,
+    output_blocks: u64,
     nib: u64,
 
     fn of(c: *const cfg_mod.Config, drafts: bool, comptime whole: bool) Copies {
@@ -31,6 +32,8 @@ const Copies = struct {
         return .{
             .nib = 3 *| (trunk +| stages) *| c.hidden_size *| c.moe_intermediate_size / 64,
             .heads_blocks = dense.heads_blocks,
+            // Each rank keeps only its own wo_a codes, one byte per weight.
+            .output_blocks = @as(u64, c.num_hidden_layers) *| c.num_attention_heads *| c.head_dim *| c.dsv4_o_lora_rank,
             // Both tensor ranks keep every query and window row.
             .query_blocks = dense.query_blocks *| (if (whole) ranks else 1),
         };
@@ -41,6 +44,7 @@ const Copies = struct {
         if (!int8_head.available()) {
             costs.heads_blocks = 0;
             costs.query_blocks = 0;
+            costs.output_blocks = 0;
         }
         if (!kit.mlx_device.naxAvailable()) costs.nib = 0;
         return costs;
@@ -49,12 +53,13 @@ const Copies = struct {
     fn bytes(self: Copies, mask: u16) u64 {
         const heads = if (mask & forms.bit(.heads_blocks) != 0) self.heads_blocks else 0;
         const query = if (mask & forms.bit(.query_blocks) != 0) self.query_blocks else 0;
-        return heads +| query +| if (mask & forms.bit(.nib) != 0) self.nib else 0;
+        const out = if (mask & forms.bit(.output_blocks) != 0) self.output_blocks else 0;
+        return heads +| query +| out +| if (mask & forms.bit(.nib) != 0) self.nib else 0;
     }
 
     fn fit(self: Copies, mask: u16, base: u64, available: u64, comptime whole: bool) u16 {
         var allowed = mask;
-        for ([_]forms.Form{ .query_blocks, .heads_blocks, .nib }) |f| {
+        for ([_]forms.Form{ .output_blocks, .query_blocks, .heads_blocks, .nib }) |f| {
             if (self.bytes(allowed & forms.bit(f)) == 0) continue;
             const total = base +| self.bytes(allowed);
             // Mirror the host's tensorShare and loadRequirementBytes. The worker checks its actual resident bytes.
@@ -89,7 +94,7 @@ pub fn withCopies(c: *cfg_mod.Config, drafts: bool, settings: []const u8, base: 
 }
 
 fn restrict(allowed: u16) void {
-    inline for (.{ forms.Form.query_blocks, forms.Form.heads_blocks, forms.Form.nib }) |f| {
+    inline for (.{ forms.Form.output_blocks, forms.Form.query_blocks, forms.Form.heads_blocks, forms.Form.nib }) |f| {
         if (forms.on(f) and allowed & forms.bit(f) == 0)
             kit.log.warn("[dsv41_tp] {t} left out on this Mac to fit the load in memory\n", .{f});
     }
@@ -189,7 +194,8 @@ test "dsv41_tp bill: copies only for the enabled forms, the drafter's experts on
     try t.expectEqual(40 * 384 * 3 * 5120 * 1152 / 64, Copies.of(&half, false, false).nib);
     try t.expectEqual((40 * 384 + 3 * 128) * 3 * 5120 * 1152 / 64, local.bytes(forms.bit(.nib)));
     try t.expectEqual(700 << 20, local.bytes(forms.bit(.query_blocks)));
-    try t.expectEqual(local.heads_blocks + local.nib + local.query_blocks, local.bytes(forms.all));
+    try t.expectEqual(640 << 20, local.bytes(forms.bit(.output_blocks)));
+    try t.expectEqual(local.heads_blocks + local.nib + local.query_blocks + local.output_blocks, local.bytes(forms.all));
     try t.expectEqual(2 * local.bytes(forms.all), Copies.of(whole, true, true).bytes(forms.all));
     var cfg = whole.*;
     cfg.dsv41_admitted_copies = copies;
@@ -197,14 +203,17 @@ test "dsv41_tp bill: copies only for the enabled forms, the drafter's experts on
     try t.expectEqual(0, cfg.dsv41_admitted_copies.?);
 }
 
-test "dsv41_tp bill: local and pair limits drop query blocks, then heads before nib without changing any other form" {
+test "dsv41_tp bill: local and pair limits drop output, query and heads blocks before nib without changing any other form" {
     const t = std.testing;
-    const costs: Copies = .{ .query_blocks = 1 << 30, .heads_blocks = 2 << 30, .nib = 4 << 30 };
+    const costs: Copies = .{ .output_blocks = 1 << 30, .query_blocks = 1 << 30, .heads_blocks = 2 << 30, .nib = 4 << 30 };
     const base = 100 << 30;
-    const prior = forms.all & ~forms.bit(.query_blocks);
+    const wide = forms.all & ~forms.bit(.output_blocks);
+    const prior = wide & ~forms.bit(.query_blocks);
     const nib_only = prior & ~forms.bit(.heads_blocks);
     const neither = forms.all & ~copies;
-    try t.expectEqual(forms.all, costs.fit(forms.all, base, 114 << 30, false));
+    try t.expectEqual(forms.all, costs.fit(forms.all, base, 115 << 30, false));
+    try t.expectEqual(wide, costs.fit(forms.all, base, (115 << 30) - 1, false));
+    try t.expectEqual(wide, costs.fit(forms.all, base, 114 << 30, false));
     try t.expectEqual(prior, costs.fit(forms.all, base, (114 << 30) - 1, false));
     try t.expectEqual(prior, costs.fit(forms.all, base, 113 << 30, false));
     try t.expectEqual(nib_only, costs.fit(forms.all, base, (113 << 30) - 1, false));
@@ -213,6 +222,7 @@ test "dsv41_tp bill: local and pair limits drop query blocks, then heads before 
     try t.expectEqual(0, costs.fit(0, base, 0, false));
     try t.expectEqual(forms.bit(.heads_blocks), costs.fit(forms.bit(.heads_blocks), base, 109 << 30, false));
     try t.expectEqual(forms.all, costs.fit(forms.all, base, 72 << 30, true));
+    try t.expectEqual(wide, costs.fit(forms.all, base, (72 << 30) - (1 << 29), true));
     try t.expectEqual(prior, costs.fit(forms.all, base, 71 << 30, true));
     try t.expectEqual(nib_only, costs.fit(forms.all, base, 70 << 30, true));
     try t.expectEqual(neither, costs.fit(forms.all, base, 69 << 30, true));

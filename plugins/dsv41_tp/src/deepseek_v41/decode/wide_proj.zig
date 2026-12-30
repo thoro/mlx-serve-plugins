@@ -82,14 +82,19 @@ const ROPED_SOURCE = swapped(DENSE_SOURCE, &roped_end);
 const CODES_ROPED_SOURCE = swapped(SOURCE, &roped_end);
 
 /// The same over a weight whose blocks of 32 x 32 each lie in one piece (`blocksOf`): the operations and the words are the same.
-const BLOCKS_HEADER = swapped(DENSE_HEADER, &.{
+const BLOCKS_HEADER = swapped(DENSE_HEADER, &block_strides);
+const block_strides = [_][2][]const u8{
     .{ "  // The last live row", "  const metal::array<int, 2> blocks{1, 32};\n  // The last live row" },
     .{ ", ext(32, 32), strides)", ", ext(32, 32), blocks)" },
-});
+};
 const in_blocks = [_][2][]const u8{
     .{ "dec_wide_dot<32>(xp + k0, wp + k0, K,", "dec_wide_dot<32>(xp + k0, wp + k0 * 32, K," },
     .{ "dec_wide_dot<16>(xp + k0, wp + k0, K,", "dec_wide_dot<16>(xp + k0, wp + k0 * 32, K," },
 };
+
+/// `SOURCE` over codes in blocks, the groups' columns side by side in a row: `wo_a` of one user's few rows (wo_a.zig).
+pub const CODES_BLOCKS_HEADER = swapped(HEADER, &block_strides);
+pub const CODES_BLOCKS_SOURCE = swapped(SOURCE, &(in_blocks ++ [_][2][]const u8{.{ "y[(size_t(g) * R + r0 + r) * N + n0", "y[(size_t(r0 + r) * x_shape[0] + g) * N + n0" }}));
 
 /// `SOURCE` whose groups' columns lie side by side in a row and leave as half: the bf16 words, in what the next launch reads.
 const JOINED_SOURCE = swapped(SOURCE, &.{.{

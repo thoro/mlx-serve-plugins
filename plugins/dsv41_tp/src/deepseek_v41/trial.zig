@@ -1,12 +1,12 @@
 //! Measurement build only. A fresh request beginning [id, 90817, 7321, rounds,
 //! salt or longest, n, n masks] installs a schedule on both ranks. A hosted
 //! round is part of the read and cannot change its settings.
+//! Rounds over 1,000 (1010: blocks of 10) count a lone writer's rounds too.
 const std = @import("std");
 const log = @import("mlx_serve").log;
 
 pub const Form = enum(u4) {
     base = 0, // Required marker in every trial mask.
-    tiles_96 = 13,
     dummy = 15,
 };
 
@@ -23,11 +23,15 @@ const valid = blk: {
 pub const magic = [2]u32{ 90817, 7321 };
 const head = 6;
 const most_masks = 512;
+/// Added to a control's rounds a block: a lone writer's rounds count as well.
+const with_lone = 1000;
 
 const Schedule = struct {
     masks: [most_masks]u16 = undefined,
     len: usize = 0,
     rounds_per_block: u32 = 1,
+    /// Whether one writer's rounds turn the blocks too.
+    lone: bool = false,
     fifth: u32 = 0,
     rounds: u32 = 0,
     prompts: u32 = 0,
@@ -48,7 +52,8 @@ const Schedule = struct {
         }
         s.* = .{
             .len = n,
-            .rounds_per_block = ids[3],
+            .rounds_per_block = if (ids[3] > with_lone) ids[3] - with_lone else ids[3],
+            .lone = ids[3] > with_lone,
             .fifth = ids[4],
             .controls = s.controls +% 1,
             .key = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(ids[3..][0 .. n + 3])),
@@ -130,7 +135,7 @@ pub fn begins(ids: []const u32, pos: u32, comptime compare: fn (Words) anyerror!
 pub fn round(n: usize) void {
     if (!listening) return;
     observed = .{};
-    if (st.len == 0 or st.rounds_per_block == 0 or n < 2) return;
+    if (st.len == 0 or st.rounds_per_block == 0 or n < @as(usize, if (st.lone) 1 else 2)) return;
     st.now = st.masks[st.rounds / st.rounds_per_block % st.len];
     st.rounds +%= 1;
 }
@@ -147,10 +152,39 @@ pub const Observation = struct {
 pub var observed: Observation = .{};
 
 pub fn note(comptime form: Form) void {
-    if (form == .dummy) @compileError("dummy has no launch");
+    if (form == .base or form == .dummy) @compileError("the marker and dummy have no launch");
     if (listening) observed.took |= st.now & bit(form);
 }
 
 pub fn finish() void {
     if (listening) observed = .{};
+}
+
+fn agreed(_: Words) anyerror!void {}
+
+test "dsv41_tp trial: only a control over 1,000 lets a lone writer's rounds turn the blocks" {
+    const t = std.testing;
+    defer _ = begin(null);
+    _ = begin("1");
+    const a = bit(.base) | bit(.dummy);
+    const b = bit(.base);
+    try begins(&.{ 1, magic[0], magic[1], 10, 7, 2, a, b }, 0, agreed);
+    for (0..25) |_| round(1);
+    try t.expectEqual(0, block());
+    try t.expectEqual(a, mask());
+    // The same rounds under 1010: ten a block, as a group's.
+    for ([_]usize{ 1, 28 }) |writers| {
+        try begins(&.{ 1, magic[0], magic[1], 1010, 7, 2, a, b }, 0, agreed);
+        try t.expectEqual(7, salt());
+        for (0..40) |i| {
+            round(writers);
+            try t.expectEqual(i / 10, block());
+            try t.expectEqual(if (i / 10 % 2 == 0) a else b, mask());
+        }
+    }
+    // 1,000 itself is a block's length.
+    try begins(&.{ 1, magic[0], magic[1], 1000, 7, 2, a, b }, 0, agreed);
+    for (0..5) |_| round(1);
+    try t.expectEqual(0, st.rounds);
+    try t.expectEqual(1000, st.rounds_per_block);
 }

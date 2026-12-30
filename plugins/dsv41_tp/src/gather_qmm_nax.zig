@@ -68,7 +68,7 @@ pub fn promptPlan(rows: c_int, experts: c_int, k: c_int, n: c_int, paired: bool,
 
 test "dsv41_tp one buffer: only the pack's experts at 1,280 to 6,143 rows take it" {
     const t = std.testing;
-    for ([_]c_int{ 192, 1024, 1279, 1280, 1536, 1792, 2048, 2049, 2303, 2304, 3071, 3072, 4096, 6143, 6144, 16384 }) |tokens| for ([_]bool{ false, true }) |paired| {
+    for ([_]c_int{ 192, 255, 256, 512, 1024, 1279, 1280, 1536, 1792, 2048, 2049, 2303, 2304, 3071, 3072, 4096, 6143, 6144, 16384 }) |tokens| for ([_]bool{ false, true }) |paired| {
         const rows = 6 * tokens;
         const k: c_int = if (paired) 5120 else 1152;
         const n: c_int = if (paired) 1152 else 5120;
@@ -76,7 +76,7 @@ test "dsv41_tp one buffer: only the pack's experts at 1,280 to 6,143 rows take i
         const p = promptPlan(rows, 384, k, n, paired, true);
         if (tokens >= 1280 and tokens < 6144) {
             try t.expect(base.sched == .db);
-            try t.expectEqual(Plan{ .sched = .seg, .bm = if (tokens < 3072) 64 else 128, .bk = 128, .gx = if (tokens < 2304) 0 else 32, .pad = 0, .look = tokens <= 2048 }, p);
+            try t.expectEqual(Plan{ .sched = .seg, .bm = if (tokens < 3072) 64 else 96, .bk = 128, .gx = if (tokens < 2304) 0 else 32, .pad = 0, .look = tokens <= 2048 }, p);
         } else try t.expectEqual(base, p);
         try t.expectEqual(plan(rows + 1, 384, k, n, paired), promptPlan(rows + 1, 384, k, n, paired, true));
         try t.expectEqual(base, promptPlan(rows, 384, k, n, paired, false));
@@ -87,17 +87,13 @@ test "dsv41_tp one buffer: only the pack's experts at 1,280 to 6,143 rows take i
 
 test "dsv41_tp one buffer: each of its plans gives MLX's own words on this chip, by itself, through a row map and in pairs" {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
-    defer one_buffer.endTurns();
-    try one_buffer.takeTurns();
     const s = mlx.gpuStream();
-    for (0..2) |turn| for ([_]c_int{ 1280, 2048, 2049, 2600, 3072, 6143 }) |tokens| for ([_]bool{ false, true }) |paired| {
-        if (tokens == 1280 and !paired) try one_buffer.nextPrompt();
-        if (turn == 1 and tokens < 3072) continue;
+    for ([_]c_int{ 1280, 1536, 2048, 2049, 2600, 3071, 3072, 6143 }) |tokens| for ([_]bool{ false, true }) |paired| {
         const k: c_int = if (paired) 5120 else 1152;
         const p = promptPlan(6 * tokens, 384, k, if (paired) 1152 else 5120, paired, true);
         try std.testing.expectEqual(.seg, p.sched);
         try std.testing.expectEqual(tokens <= 2048, p.look);
-        if (tokens >= 3072) try std.testing.expectEqual(@as(c_int, if (turn == 0) 96 else 128), p.bm);
+        try std.testing.expectEqual(@as(c_int, if (tokens < 3072) 64 else 96), p.bm);
         var key: CanaryKey = .{ .plan = p, .bits = 4, .group = 32, .align_n = true, .align_k = @rem(k, p.bk) == 0, .mx = true };
         errdefer std.debug.print("one buffer: {d} rows, paired {}, {any}\n", .{ tokens, paired, p });
         try std.testing.expect(try canary(key, s));
@@ -707,7 +703,7 @@ pub fn sortedGateUpFused(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_ar
     pk.act = act;
     if (!armed(key, s) or !armedMapped(key, false, s) or !armedMapped(pk, true, s)) return null;
     const out = try launchMapped(x, row_map, w, sc, bi, idx, .{ .w = w, .sc = sc, .bi = bi, .sigtab = sigtab, .row_wt = row_wt, .limit = limit, .up_off = n, .act = act }, pre_tiles, bits, group, mx, p, s);
-    if (!std.meta.eql(p, plan(pairs, ws[0], xs[2], n, true))) one_buffer.note(pairs, p.bm);
+    if (!std.meta.eql(p, plan(pairs, ws[0], xs[2], n, true))) one_buffer.note(pairs);
     if (!paired_engaged_logged) {
         paired_engaged_logged = true;
         log.info("[gather-nax] paired SwiGLU engaged (fused bank, {s} activation): M={d} E={d} N={d} K={d}\n", .{ @tagName(act), mlx.getShape(idx)[0], ws[0], n, xs[2] });

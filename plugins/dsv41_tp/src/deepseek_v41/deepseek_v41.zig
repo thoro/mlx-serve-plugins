@@ -318,7 +318,7 @@ pub const Lin = struct {
     /// The weight dequantized at load and held by the model (`keepDense`): `dense` hands it back in its dtype, so a
     /// prompt chunk does not dequantize it again. None: `dense` dequantizes at each call.
     kept: A = none,
-    /// A second layout for the wide query product (`wide_proj.blocksOf`).
+    /// A second layout for the wide query product (`wide_proj.blocksOf`), and of `wo_a` codes (`wo_a.codeBlocks`).
     blocks: A = none,
 
     pub fn apply(self: *const Lin, sc: *Scope, x: A) !A {
@@ -676,6 +676,8 @@ pub const Dec = struct {
     wo_a_tiles: dkern.wo_a.Kernel,
     /// For a row alone (`dkern.wo_a.FIRST_SOURCE`).
     wo_a_first: dkern.wo_a.Kernel,
+    /// The output projection for a few rows.
+    wo_a_few: ?dkern.wo_a.Few = null,
     made: Made = .{},
     moe_fp4: dkern.moe_fp4.Kernels,
     /// `FFN_PRE_SOURCE`.
@@ -708,6 +710,7 @@ pub const Dec = struct {
             .wo_a = try dkern.wo_a.build(),
             .wo_a_tiles = try dkern.wo_a.buildTiles(),
             .wo_a_first = try dkern.wo_a.buildFirst(),
+            .wo_a_few = if (round_forms.on(.output_blocks) and dkern.int8_head.available()) try dkern.wo_a.Few.build() else null,
             .moe_fp4 = try dkern.moe_fp4.build(cfg.dsv4_swiglu_limit),
             .ffn_pre = try buildKernel("dsv41tp_dec_ffn_pre", &FFN_PRE_INS, &FFN_PRE_OUTS, FFN_PRE_SOURCE, ""),
             .ends = try .build(),
@@ -730,6 +733,7 @@ pub const Dec = struct {
         d.wo_a.deinit();
         d.wo_a_tiles.deinit();
         d.wo_a_first.deinit();
+        if (d.wo_a_few) |f| f.deinit();
         d.ends.deinit();
         d.head4.deinit();
         for ([_]mlx.mlx_fast_metal_kernel{ d.wq_b, d.ring, d.attn, d.attn_fresh, d.attn_live, d.ffn_pre, d.ffn_pre_lone, d.ffn_pre_wait, d.wo_b_ring, d.ffn_pre_rows, d.wo_b_rows, d.route_one_barrier }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
@@ -2128,12 +2132,18 @@ fn keepDense(m: *Dsv41Model) !void {
 /// Make optional copies last so none can crowd out a required weight or the plain step's head.
 fn keepRoundCopies(m: *Dsv41Model) void {
     @import("bill.zig").fitLocal(&m.cfg, m.dspark != null);
-    inline for (.{ round_forms.Form.nib, round_forms.Form.heads_blocks, round_forms.Form.query_blocks }) |form| {
+    inline for (.{ round_forms.Form.nib, round_forms.Form.heads_blocks, round_forms.Form.query_blocks, round_forms.Form.output_blocks }) |form| {
         if (round_forms.on(form)) keepCopy(m, form) catch |err| {
             round_forms.use(round_forms.current() & ~round_forms.bit(form));
             log.warn("[dsv41_tp] {t} left out on this Mac because its copy failed ({t})\n", .{ form, err });
         };
     }
+}
+
+/// Frees what the model owns from `start` on.
+fn dropFrom(m: *Dsv41Model, start: usize) void {
+    for (m.owned.items[start..]) |x| _ = mlx.mlx_array_free(x);
+    m.owned.shrinkRetainingCapacity(start);
 }
 
 fn keepCopy(m: *Dsv41Model, comptime form: round_forms.Form) !void {
@@ -2144,8 +2154,7 @@ fn keepCopy(m: *Dsv41Model, comptime form: round_forms.Form) !void {
         for (banks) |layers| for (layers) |*ly| {
             if (form == .nib) ly.experts.nib = null else if (blocksIn(ly, form)) |l| l.blocks = none;
         };
-        for (m.owned.items[start..]) |x| _ = mlx.mlx_array_free(x);
-        m.owned.shrinkRetainingCapacity(start);
+        dropFrom(m, start);
     }
     if (form == .nib) {
         if (!device.naxAvailable()) return;
@@ -2162,20 +2171,24 @@ fn keepCopy(m: *Dsv41Model, comptime form: round_forms.Form) !void {
     var bytes: u64 = 0;
     for (m.layers) |*ly| {
         const l = blocksIn(ly, form) orelse continue;
-        if (l.kept.ctx == null or dim(l.kept, 0) % 32 != 0 or dim(l.kept, 1) % 32 != 0) continue;
+        if (form == .output_blocks) {
+            if (!dkern.wo_a.inBlocks(l)) continue;
+        } else if (l.kept.ctx == null or dim(l.kept, 0) % 32 != 0 or dim(l.kept, 1) % 32 != 0) continue;
         var sc = Scope.init(m.gpa, m.s);
         defer sc.deinit();
-        const b = try dkern.wide_proj.blocksOf(&sc, l.kept);
+        const b = if (form == .output_blocks) try dkern.wo_a.codeBlocks(&sc, l.w) else try dkern.wide_proj.blocksOf(&sc, l.kept);
         try mlx.check(mlx.mlx_array_eval(b));
         l.blocks = try m.own(sc.out(b));
         bytes += arrayBytes(l.blocks);
         try wireLoaded(m);
     }
+    if (form == .output_blocks) log.info("[dsv41_tp] output codes also in blocks, {d} MiB\n", .{bytes >> 20});
     if (form == .query_blocks) log.info("[dsv41_tp] eight_parts: the query and window projections also in blocks, {d} MiB\n", .{bytes >> 20});
 }
 
 /// The weight of a layer that `form` reads in blocks.
 fn blocksIn(ly: *Layer, form: round_forms.Form) ?*Lin {
+    if (form == .output_blocks) return &ly.wo_a;
     if (form == .heads_blocks) return &ly.wq_b;
     return if (ly.q_kv) |*l| l else null;
 }
