@@ -24,9 +24,12 @@ pub var on = false;
 pub var ran: usize = 0;
 pub var held: usize = 0;
 
+/// For tests: a load makes them without the environment's word.
+pub var asked = false;
+
 /// Whether a load makes the BF16 numbers: 1.2 GB a Mac.
 pub fn wanted() bool {
-    return if (std.c.getenv("MLXTP_TRIAL")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
+    return asked or if (std.c.getenv("MLXTP_TRIAL")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
 }
 
 pub fn takes(rows: usize) bool {
