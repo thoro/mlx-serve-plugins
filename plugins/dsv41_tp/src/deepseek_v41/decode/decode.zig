@@ -18,6 +18,7 @@ pub const wide_proj = @import("wide_proj.zig");
 pub const int8_head = @import("int8_head.zig");
 pub const ends = @import("ends.zig");
 pub const head4 = @import("head4.zig");
+pub const head16 = @import("head16.zig");
 pub const wo_b_ring = @import("wo_b_ring.zig");
 pub const wo_b_rows = @import("wo_b_rows.zig");
 pub const ring = @import("ring.zig");

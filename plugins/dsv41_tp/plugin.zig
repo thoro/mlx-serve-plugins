@@ -13,6 +13,7 @@ const dsv41 = @import("src/deepseek_v41/deepseek_v41.zig");
 const engram = @import("src/deepseek_v41/engram.zig");
 const expert_vote = @import("src/deepseek_v41/expert_vote.zig");
 const int8_head = @import("src/deepseek_v41/decode/int8_head.zig");
+const head16 = @import("src/deepseek_v41/decode/head16.zig");
 const head4 = @import("src/deepseek_v41/decode/head4.zig");
 const batch = @import("src/deepseek_v41/batch.zig");
 const prefix_cache = @import("src/deepseek_v41/prefix.zig");
@@ -608,7 +609,7 @@ fn kernelWords() [2]i32 {
     const d = device.device();
     const gpu = (d.gen & 0xff) << 24 | @as(u32, d.dies) << 16 | (d.gpu_cores & 0xffff);
     // The control message must stay eight words long. Only the low byte holds kernel flags.
-    const flags = @as(i32, @intFromBool(int8_head.available())) << 1 | @intFromBool(device.tf32Matmul());
+    const flags = @as(i32, @as(u2, @truncate(head16.read()))) << 2 | @as(i32, @intFromBool(int8_head.available())) << 1 | @intFromBool(device.tf32Matmul());
     return .{ @bitCast(gpu), @as(i32, round_forms.current()) << 8 | flags };
 }
 
@@ -670,6 +671,11 @@ fn agreeToLoad(mine: Readiness, drafts: bool, out: *Verdict) !?usize {
         }
         if (peer[3] != row[3]) {
             out.* = Verdict.refuse(.unsupported, "dsv41_tp: DSV41TP_EXPERT_VOTE must match on both Macs");
+            return null;
+        }
+        const rounded: u2 = @truncate(@as(u32, @bitCast(peer[5])) >> 2);
+        if (rounded != @as(u2, @truncate(@as(u32, @bitCast(row[5])) >> 2)) or rounded > 1) {
+            out.* = Verdict.refuse(.unsupported, "dsv41_tp: " ++ head16.env ++ " must be 0 or 1, the same on both Macs");
             return null;
         }
         if (peer[5] >> 8 != round_forms.current() or round_forms.current() == round_forms.unknown) {
@@ -2363,6 +2369,14 @@ test "dsv41_tp: one rank's refusal refuses the load on both, by name, before a w
     try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
     try testing.expectEqual(Verdict.Code.unsupported, out.code);
     try testing.expect(std.mem.indexOf(u8, out.why.slice(), "DSV41TP_EXPERT_VOTE") != null);
+    // The other rank takes its tokens from the rounded head, or says something that no load takes.
+    inline for (.{ 1 << 2, 3 << 2 }) |theirs| {
+        out = .ok;
+        dist.all_gather = fakeGatherAt(check_words - 6, theirs);
+        try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
+        try testing.expectEqual(Verdict.Code.unsupported, out.code);
+        try testing.expect(std.mem.indexOf(u8, out.why.slice(), "DSV41TP_HEAD_8BIT must be 0 or 1, the same on both Macs") != null);
+    }
     defer round_forms.use(round_forms.all);
     inline for (std.enums.values(round_forms.Form)) |f| {
         round_forms.use(round_forms.all | round_forms.bit(f));
@@ -3112,6 +3126,7 @@ test {
     _ = @import("src/deepseek_v41/decode/moe_nax.zig");
     _ = @import("src/deepseek_v41/decode/wide_proj.zig");
     _ = @import("src/deepseek_v41/decode/int8_head.zig");
+    _ = @import("src/deepseek_v41/decode/head16.zig");
     _ = @import("src/deepseek_v41/expert_vote.zig");
     _ = trial;
     _ = @import("src/deepseek_v41/round_gaps.zig");
@@ -3200,7 +3215,17 @@ test "dsv41_tp lone row: wo_b on the kit's kernel stays within its rounding" {
 }
 
 test "dsv41_tp lone row, head: the token's score and column without the head's whole product are those with it, also of equal, blocked, hidden and infinite ones" {
-    try head4_test.short(Driven, fixture.v41ReleaseFiles);
+    try head4_test.short(Driven, fixture.v41ReleaseFiles, false);
+    try head4_test.short(Driven, fixture.v41ReleaseFiles, true);
+}
+
+test "dsv41_tp head: a load scores from the pack's own rows, and with DSV41TP_HEAD_8BIT from the 8-bit codes of the same rows" {
+    try pair_test.headOfPack(Driven, fixture.v41EngramDsparkFiles);
+}
+
+test "dsv41_tp head: the pack's own weights in f32 at every width lie nearer to sums in f64 than MLX's product" {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu()) return error.SkipZigTest;
+    try head16.exact(testing.allocator);
 }
 
 test "dsv41_tp lone row, head: a text of the pick that the load cannot compile leaves the next slower way, with the same token" {
@@ -3208,15 +3233,18 @@ test "dsv41_tp lone row, head: a text of the pick that the load cannot compile l
 }
 
 test "dsv41_tp lone row, head: planted faults in its launches show" {
-    try head4_test.shortFaults(Driven, fixture.v41ReleaseFiles);
+    try head4_test.shortFaults(Driven, fixture.v41ReleaseFiles, false);
+    try head4_test.shortFaults(Driven, fixture.v41ReleaseFiles, true);
 }
 
 test "dsv41_tp lone row, head: a pair whose halves share their floors gives the whole head's token whenever the other's floor comes, and scores fewer columns" {
-    if (comptime inside.known) try head4_test.shared(Driven, fixture.v41ReleaseFiles);
+    if (comptime inside.known) try head4_test.shared(Driven, fixture.v41ReleaseFiles, false);
+    if (comptime inside.known) try head4_test.shared(Driven, fixture.v41ReleaseFiles, true);
 }
 
 test "dsv41_tp lone row, head: a floor of the last step, one too high, one of a rank without a leader and another column's bound show" {
-    if (comptime inside.known) try head4_test.sharedFaults(Driven, fixture.v41ReleaseFiles);
+    if (comptime inside.known) try head4_test.sharedFaults(Driven, fixture.v41ReleaseFiles, false);
+    if (comptime inside.known) try head4_test.sharedFaults(Driven, fixture.v41ReleaseFiles, true);
 }
 
 test "dsv41_tp lone row, head: a pair's steps share their floors once each, also with layers thrown away and when run again, and rounds and other users do not" {
@@ -3224,7 +3252,8 @@ test "dsv41_tp lone row, head: a pair's steps share their floors once each, also
 }
 
 test "dsv41_tp lone row, head: every column of a rank's half lies within the bound, and two faults break it" {
-    try head4_test.shortBound(Driven, fixture.v41ReleaseFiles);
+    try head4_test.shortBound(Driven, fixture.v41ReleaseFiles, false);
+    try head4_test.shortBound(Driven, fixture.v41ReleaseFiles, true);
 }
 
 test "dsv41_tp lone row, inside: wo_b in groups of 32 outputs gives the words of the kit's groups of four" {

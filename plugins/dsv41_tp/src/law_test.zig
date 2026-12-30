@@ -300,7 +300,8 @@ fn Program(comptime P: type) type {
             }
             var sc = Scope.init(gpa, Live.stream);
             defer sc.deinit();
-            const w = &m.mdl.head_part.lin.w;
+            const part = &m.mdl.head_part;
+            const w = if (part.own) |*o| &o.w else &part.lin.w;
             const saved = w.*;
             defer w.* = saved;
             if (r == @intFromBool(p.blocked != null)) w.* = try sc.broadcast(try sc.f(std.math.nan(f32)), mlx.getShape(saved));

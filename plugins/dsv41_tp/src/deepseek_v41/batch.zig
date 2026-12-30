@@ -752,8 +752,10 @@ fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u
     return sc.out(result);
 }
 
-/// A wide greedy group's winners by the int8 head, or null where it does not serve them.
+/// A wide greedy group's winners by the int8 head, for a load that takes the trunk's scores from the rounded head: no bound says that the columns it
+/// scores again hold the best. Null where it does not serve them.
 fn int8Winners(sc: *Scope, m: *Model, b: *const Step, mask: A) !?A {
+    if (m.head_part.own != null) return null;
     const k = m.batch.int8_head orelse return null;
     const w = if (m.head_part.int8) |*w| w else return null;
     if (b.slots < 2 or b.slots > m.batch.group_slots or b.states.len < dkern.int8_head.least) return null;
