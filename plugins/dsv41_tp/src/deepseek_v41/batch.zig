@@ -920,7 +920,7 @@ fn engramIn(sc: *Scope, m: *const Model, sp: *const dsv41.Spans, li: usize) !A {
 /// half of the outputs, as for a row alone: decided by the step's rows, which both ranks share. `stream`: the rows' hidden state.
 pub fn engramRows(sc: *Scope, m: *const Model, e: *const dsv41.EngramLayer, x: A, stream: A) !A {
     if (dim(x, 0) <= engram_parts.max_rows) if (e.half) |*h| return engram_parts.join(sc, m, try rowWords(sc, m, h, x), stream);
-    const wide = if (m.batch.engram_wide) try engram_wide.project(sc, &e.wkv, x) else null;
+    const wide = if (m.batch.engram_wide) try engram_wide.project(sc, m.batch.wide_proj, &e.wkv, x) else null;
     return wide orelse rowWords(sc, m, &e.wkv, x);
 }
 

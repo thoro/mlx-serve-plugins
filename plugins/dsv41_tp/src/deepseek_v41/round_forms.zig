@@ -91,6 +91,11 @@ pub inline fn on(form: Form) bool {
     };
 }
 
+/// A bit of a prompt's pass that stands for a form of a wide group's round, and only there. Such a form has no setting.
+pub fn onTrial(lever: trial.Form) bool {
+    return who == .wide and trial.enabled(lever, false);
+}
+
 pub fn set(these: []const Form) void {
     active = 0;
     for (these) |f| active |= bit(f);
@@ -109,7 +114,7 @@ test "dsv41_tp round forms: eight parts and heads on codes run only where asked,
     use(all);
     _ = trial.begin("1");
     try t.expect(!on(.eight_parts) and !on(.heads_codes));
-    const masks = [_]u32{ 1, 1 | 1 << 7, 1 | 1 << 14, 1 | 1 << 7 | 1 << 14 };
+    const masks = [_]u32{ 1, 1 | 1 << 2, 1 | 1 << 7, 1 | 1 << 14, 1 | 1 << 7 | 1 << 14 };
     try trial.begins(&(.{ 1, 90817, 7321, 1, 0, masks.len } ++ masks), 0, Rank.agree);
     for (masks) |m| {
         trial.round(100);
@@ -117,10 +122,11 @@ test "dsv41_tp round forms: eight parts and heads on codes run only where asked,
             const saved = enter(slots);
             defer leave(saved);
             try t.expectEqual(slots > 4 and m & 1 << 7 != 0, on(.eight_parts));
+            try t.expectEqual(slots > 4 and m & 1 << 2 != 0, onTrial(.short_span));
             try t.expectEqual(slots > 4 and m & 1 << 14 != 0, on(.heads_codes));
         }
         // A prompt's piece outside a round keeps its launches: there the two bits mean something else.
-        try t.expect(!on(.eight_parts) and !on(.heads_codes));
+        try t.expect(!on(.eight_parts) and !on(.heads_codes) and !onTrial(.short_span));
     }
 }
 
