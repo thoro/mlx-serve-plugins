@@ -133,14 +133,28 @@ const five_part = waits.replaced(
     @embedFile("kernels/five_part.metal"),
     1,
 );
-var mix_kernel: l.Kernel = .{ .name = "hy41tp_hc_mix", .inputs = &(inputs ++ .{"fn"}), .outputs = &.{ "stream", "parts" }, .body = @embedFile("kernels/hc_mix.metal"), .header = "#include <metal_simdgroup_matrix>\n" };
+var mix_kernel: l.Kernel = .{ .name = "hy41tp_hc_mix", .inputs = &(inputs ++ .{"fn"}), .outputs = &.{ "stream", "parts" }, .body = @embedFile("kernels/hc_mix.metal"), .header = mix_header };
 /// The same words in less time: the squares' loop, one float a turn, is unrolled, and a slice, which lies within one stream, takes its gate once
 /// and its columns two at a time. 20 us less a launch in 16 slices, 28 to 31 in 4.
 var mix_pairs_kernel = [2]l.Kernel{ mixPairs("hy41tp_hc_mix_pairs16", "unroll(full)"), mixPairs("hy41tp_hc_mix_pairs4", "unroll_count(4)") };
 /// Whether calls of more rows than a round has, a prompt's, take them too.
 pub var prompt_pairs = false;
 const round_most = 384;
+/// From how many rows on a prompt's call has the close in the mix's launch (`kernels/hc_once.metal`), above a round's most. Same words. Null: never.
+pub var once_from: ?c_int = null;
+var once_kernel: l.Kernel = .{ .name = "hy41tp_hc_once", .inputs = &row_inputs, .outputs = &row_outputs, .body = once_text, .header = mix_header };
+const once_text = l.edited(
+    pairsText("unroll_count(4)"),
+    "parts[size_t(tile * NT + slice) * 72 + tid] = t;",
+    "atomic_store_explicit((device atomic_float*)parts + size_t(tile * NT + slice) * 72 + tid, t, memory_order_relaxed);",
+) ++ @embedFile("kernels/hc_once.metal");
+/// The eights of rows such a call can have.
+const most_eights = 2048;
+const mix_header = "#include <metal_simdgroup_matrix>\n";
 fn mixPairs(comptime name: [:0]const u8, comptime unroll: []const u8) l.Kernel {
+    return .{ .name = name, .inputs = &(inputs ++ .{"fn"}), .outputs = &.{ "stream", "parts" }, .body = pairsText(unroll), .header = mix_header };
+}
+fn pairsText(comptime unroll: []const u8) [:0]const u8 {
     const squares = l.edited(@embedFile("kernels/hc_mix.metal"), "  if (r0 + sg < rows) for (int d = lane;", "  if (r0 + sg < rows)\n#pragma clang loop unroll_count(32)\n  for (int d = lane;");
     const gate = l.edited(squares, "for (int k0 = first; k0 < first + KS; k0 += 8) {",
         \\static_assert(NT % HC == 0, "a slice within one stream");
@@ -148,7 +162,7 @@ fn mixPairs(comptime name: [:0]const u8, comptime unroll: []const u8) l.Kernel {
         \\const float gate = gates_in[r * 8 + HC + jh];
         \\
     ++ "#pragma clang loop " ++ unroll ++ "\nfor (int k0 = first; k0 < first + KS; k0 += 8) {");
-    const text = l.edited(gate,
+    return l.edited(gate,
         \\  if (live) for (int j = 0; j < 2; ++j) {
         \\    const int k = k0 + mc + j, d = k % D;
         \\    v[j] = fma(gates_in[r * 8 + HC + k / D], y_norm[d] * (float(y[r * D + d]) * yinv[mr]), stream_in[r * K + k]);
@@ -162,7 +176,6 @@ fn mixPairs(comptime name: [:0]const u8, comptime unroll: []const u8) l.Kernel {
         \\    *(device float2*)(stream + r * K + k0 + mc) = v;
         \\  }
     );
-    return .{ .name = name, .inputs = &(inputs ++ .{"fn"}), .outputs = &.{ "stream", "parts" }, .body = text, .header = "#include <metal_simdgroup_matrix>\n" };
 }
 var close_kernel: l.Kernel = .{ .name = "hy41tp_hc_close", .inputs = &.{ "parts", "stream", "eps", "scale", "base", "x_norm" }, .outputs = &.{ "x", "gates" }, .body = @embedFile("kernels/hc_close.metal") };
 var stream_kernel: l.Kernel = .{ .name = "hy41tp_hc_stream", .inputs = &inputs, .outputs = &.{"stream"}, .body = @embedFile("kernels/hc_stream.metal") };
@@ -194,6 +207,13 @@ pub fn enterBy(g: *Graph, x: Streams, site: *const Site, eps: Eps, by: Form) !En
         .eight => |slices| {
             const eights = @divTrunc(r + 7, 8);
             const ints = [_]l.Int{ .{ "D", d }, .{ "MIX", mix }, .{ "NT", slices } };
+            if (once_from) |from| if (r >= @max(from, round_most + 1) and eights <= most_eights and slices == 4 and d == 3072 and mix == 2 * mult) {
+                const counter = try g.fromSlice(u32, (&@as([most_eights]u32, @splat(0)))[0..@intCast(eights)], &.{eights});
+                const out = try l.launch(g, &once_kernel, &.{ x.y, x.norm, x.gates, x.h, e, site.mixes, site.scale, site.base, site.norm, counter }, .{ .grid = .{ slices * 256, eights, 1 }, .group = 256 }, &ints, 4, .{
+                    rows, gates, .{ sh, .float32 }, .{ &.{ eights * slices, 72 }, .float32 },
+                });
+                return .{ .x = out[0], .gates = out[1], .h = out[2] };
+            };
             // Measured with Hy4.1's streams, in 16 slices and in 4.
             const unrolled = (x.large or (prompt_pairs and r > round_most)) and (slices == 16 or slices == 4) and d == 3072 and mix == 2 * mult;
             const mixed = try l.launch(g, if (unrolled) &mix_pairs_kernel[@intFromBool(slices == 4)] else &mix_kernel, &.{ x.y, x.norm, x.gates, x.h, e, site.mixes }, .{ .grid = .{ slices * 256, l.filled(eights, slices, l.gpuCores()), 1 }, .group = 256 }, &ints, 2, .{

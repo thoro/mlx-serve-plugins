@@ -236,6 +236,34 @@ test "hy41_tp gpu streams: the unrolled mix gives a prompt the same words" {
     }
 }
 
+test "hy41_tp gpu streams: a prompt's rows closed in the mix's launch have the words of two launches" {
+    try tk.needNax();
+    defer hc.once_from = null;
+    const most = 1201;
+    var c = try Case.init(most, 8);
+    defer c.host.deinit();
+    var g = l.Graph.init(t.allocator, tk.stream());
+    defer g.deinit();
+    const x = try c.streams(&g);
+    const site = try c.site(&g);
+    for ([_]usize{ 384, 385, 905, most }) |n| {
+        errdefer std.debug.print("{d} rows\n", .{n});
+        var few = g.scope();
+        defer few.deinit();
+        const rows = try rowsOf(&few, x, most - n, most);
+        hc.once_from = null;
+        const want = try Made.of(&few, (try hc.enter(&few, rows, &site, eps)) orelse return error.Declined);
+        hc.once_from = 0;
+        // The last of a tile's threadgroups is another one each time.
+        for (0..8) |_| {
+            var one = few.scope();
+            defer one.deinit();
+            const got = try Made.of(&one, (try hc.enter(&one, rows, &site, eps)) orelse return error.Declined);
+            try t.expect(want.same(&got));
+        }
+    }
+}
+
 test "hy41_tp gpu streams: a row has the same words alone and among 16, over many launches" {
     try tk.needNax();
     var c = try Case.init(16, 8);
