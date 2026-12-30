@@ -844,8 +844,7 @@ Add `round-gaps` to `MLX_SERVE_DIAG` for the writer timings.
 
 Send a fresh prompt beginning with `[id, 90817, 7321, rounds, fifth, n, mask_0, ..., mask_(n-1)]`.
 The first ID and any trailing IDs are ordinary tokens. Supply 1 to 512 masks, each with
-bit 0 set. Bits 0 to 6 select `index_shared`, `last_rows`, `short_span`, `pack_latent`,
-`pool_pages`, `draft_out` and `ride_half` in order. Bit 15 is a dummy. Others are invalid.
+bit 0 set. `Form` in `src/deepseek_v41/trial.zig` names the bits. Bit 15 is a dummy.
 These masks leave the nine release round forms alone. Both ranks check the mask before
 choosing the prompt's cuts. The prompt log gives new and retained rows, requested mask
 and the bits used (`took`). Only actual conversions count for `pool_pages`. A buffer
@@ -854,7 +853,8 @@ padded earlier may still have spare capacity after the bit is cleared.
 With zero rounds, `fifth` limits the length of a prefix handed to the cache. Each following
 multi-token prompt, including a suffix behind a restored prefix, takes the next mask in
 a cycle starting at mask 0. With positive rounds, `fifth` salts the prefix keys. Every
-block of that many standalone multi-request draft rounds takes one mask. Reads use
+block of that many standalone multi-request draft rounds takes one mask. Over 1,000
+(1010: blocks of 10) the rounds of one writer count, too. Reads use
 the preceding round's mask, initially mask 0. A round hosted by a prompt shares its mask.
 
 ## How it is split

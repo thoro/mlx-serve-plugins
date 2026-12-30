@@ -7,6 +7,7 @@ const abi = @import("mlx_serve").abi.plugin;
 const cfg_mod = @import("config.zig");
 const dsv41_mod = @import("deepseek_v41.zig");
 const forms = @import("round_forms.zig");
+const trial = @import("trial.zig");
 const kit = @import("mlx_serve");
 const system = kit.system;
 const int8_head = @import("decode/int8_head.zig");
@@ -59,6 +60,16 @@ const Copies = struct {
     }
 };
 
+/// The codes of the trunk's `wo_a` in blocks, a byte a weight.
+fn outBlocks(c: *const cfg_mod.Config) u64 {
+    return @as(u64, c.num_hidden_layers) * c.num_attention_heads * c.head_dim * c.dsv4_o_lora_rank;
+}
+
+/// What a trial's load holds beside the forms' copies. It is not left out for want of memory: a trial without it would compare nothing.
+fn trialBytes(c: *const cfg_mod.Config) u64 {
+    return if (trial.asked() and int8_head.available()) outBlocks(c) else 0;
+}
+
 fn availableBytes(active: u64) u64 {
     const proc = system.getProcAvailableMemBytes();
     const ram = active +| if (proc != 0) proc else system.getLoadAvailableMemBytes();
@@ -73,7 +84,8 @@ fn accelerators(settings: []const u8) bool {
     return parsed.value.accel;
 }
 
-pub fn withCopies(c: *cfg_mod.Config, drafts: bool, settings: []const u8, base: u64) u64 {
+pub fn withCopies(c: *cfg_mod.Config, drafts: bool, settings: []const u8, weights: u64) u64 {
+    const base = weights +| trialBytes(c);
     var plan = c.dsv41_round_forms orelse forms.Plan.read();
     const costs = Copies.supported(c, drafts);
     plan.allowed = if (accelerators(settings)) costs.fit(plan.requested, base, availableBytes(0), true) else plan.requested & ~copies;
@@ -100,7 +112,7 @@ pub fn fitLocal(c: *const cfg_mod.Config, drafts: bool) void {
     if (costs.bytes(forms.current()) == 0) return;
     var active: usize = 0;
     if (kit.mlx.mlx_get_active_memory(&active) != 0) return restrict(~copies);
-    restrict(costs.fit(forms.current(), active, availableBytes(active), false));
+    restrict(costs.fit(forms.current(), active +| trialBytes(c), availableBytes(active), false));
 }
 
 /// A prompt pass's working set (`dsv41_mod.prefillBytes`) on one rank of the pack `whole` describes. A step may hold a
@@ -180,6 +192,10 @@ test "dsv41_tp bill: copies only for the enabled forms, the drafter's experts on
     try t.expectEqual(40 * 384 * 3 * 5120 * 1152 / 64, Copies.of(&half, false).nib);
     try t.expectEqual((40 * 384 + 3 * 128) * 3 * 5120 * 1152 / 64, local.bytes(forms.bit(.nib)));
     try t.expectEqual(local.heads_blocks + local.nib, local.bytes(forms.all));
+    // A trial's codes in blocks: 640 MiB a rank, and nothing in any other load.
+    try t.expectEqual(640 << 20, outBlocks(&half));
+    try t.expectEqual(2 * outBlocks(&half), outBlocks(whole));
+    try t.expectEqual(0, trialBytes(&half));
     try t.expectEqual(2 * local.bytes(forms.all), Copies.of(whole, true).bytes(forms.all));
     var cfg = whole.*;
     cfg.dsv41_round_forms = .{ .requested = forms.all, .allowed = forms.all };
