@@ -601,6 +601,70 @@ test "hy41_tp gpu experts: one or two layouts give the same words through vector
     }
 }
 
+/// `m`'s scales as MLX's `quantize` makes them: the bias over -7 to -15. With `odd`, one group of 97 keeps its own and one of 89 is all zeros.
+fn quantised(host: *tk.Host, m: *tk.Matrix, odd: bool) u32 {
+    var apart: u32 = 0;
+    for (m.scales, m.biases, 0..) |*s, *b, i| {
+        if (odd and i % 97 == 3) {
+            s.* = tk.bf16(b.* / -31.0);
+            apart += 1;
+        } else if (odd and i % 89 == 5) {
+            s.* = tk.bf16(-1e-7);
+            b.* = 0;
+            apart += 1;
+        } else {
+            if (host.prng.random().boolean()) b.* = -b.*;
+            s.* = tk.bf16(b.* / -@as(f32, @floatFromInt(host.prng.random().intRangeAtMost(u32, 7, 15))));
+        }
+    }
+    return apart;
+}
+
+test "hy41_tp gpu experts: scale and bias in one word give the words of the two, also where some groups have none" {
+    try tk.needNax();
+    defer experts.words.on = false;
+    const rows_of = [_]usize{ 9, 17, 40, 96, 128, 129, 192, round_rows };
+    for ([_]bool{ false, true }) |odd| {
+        var b = try Block.init(4);
+        defer b.host.deinit();
+        const apart = [2]u32{ quantised(&b.host, &b.gate_up, odd), quantised(&b.host, &b.down, odd) };
+        const h = try b.host.normal(round_rows * hidden, 1);
+        const ids = try picks(&b.host, round_rows, bank);
+        const wts = try b.host.alloc(f32, round_rows * topk);
+        for (wts) |*v| v.* = 0.1 + 0.3 * b.host.prng.random().float(f32);
+        var g = l.Graph.init(t.allocator, tk.stream());
+        defer g.deinit();
+        var w = try b.weights(&g);
+        w.blocks_only = true;
+        w.gate_up = try experts.onlyBlocks(&g, w.gate_up);
+        w.down = try experts.onlyBlocks(&g, w.down);
+        w.pairs = .{
+            .gate_up = (try experts.words.of(&g, w.gate_up.scales, w.gate_up.biases)).?,
+            .down = (try experts.words.of(&g, w.down.scales, w.down.biases)).?,
+        };
+        try t.expectEqual(apart, [2]u32{ w.pairs.?.gate_up.apart, w.pairs.?.down.apart });
+        // Without the two numbers only the words can give the sums, without the words none can.
+        var alone = w;
+        var none = w;
+        for ([_]*l.Packed{ &alone.gate_up, &alone.down }) |p| {
+            const sh = kit.mlx_ops.shape(p.scales);
+            p.scales = try g.zeros(sh, .bfloat16);
+            p.biases = try g.zeros(sh, .bfloat16);
+        }
+        none.pairs.?.gate_up.words = try g.zeros(kit.mlx_ops.shape(w.pairs.?.gate_up.words), .uint16);
+        none.pairs.?.gate_up.apart = 0;
+        for (rows_of) |rows| {
+            errdefer std.debug.print("{d} rows, odd {}\n", .{ rows, odd });
+            experts.words.on = false;
+            const want = try some(&g, &w, h, ids, wts, 0, rows, false);
+            experts.words.on = true;
+            try t.expectEqualSlices(u16, want, try some(&g, &w, h, ids, wts, 0, rows, false));
+            try t.expectEqual(!odd, std.mem.eql(u16, want, try some(&g, &alone, h, ids, wts, 0, rows, false)));
+            try t.expect(!std.mem.eql(u16, want, try some(&g, &none, h, ids, wts, 0, rows, false)));
+        }
+    }
+}
+
 test "hy41_tp experts: a router with fewer experts than picks is declined" {
     var g = l.Graph.init(t.allocator, tk.stream());
     defer g.deinit();

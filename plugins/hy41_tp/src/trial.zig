@@ -21,8 +21,8 @@ pub const magic = [2]u32{ 90817, 7321 };
 const head = 6;
 pub const most_masks = 512;
 /// `short_halves`: prompt passes of 896 rows and more run in halves, not only those of 960. Only with `read_once`.
-pub const Lever = enum(u4) { host_places = 0, read_once = 1, prompt_blocks = 2, index_share = 3, short_halves = 4, read_wide = 5, few_rows = 6 };
-const every: u32 = 0b1111111 | 1 << 15;
+pub const Lever = enum(u4) { host_places = 0, read_once = 1, prompt_blocks = 2, index_share = 3, short_halves = 4, read_wide = 5, few_rows = 6, expert_words = 10 };
+const every: u32 = 0b1111111 | 1 << 10 | 1 << 15;
 const halved_from = 896;
 
 const State = struct {
@@ -59,6 +59,10 @@ fn says() bool {
 /// Behind the ranks' first exchange. `once`: the pack's `read_once`, which both ranks must have allowed.
 pub fn load(once: *bool, share: *bool, wide: *bool) void {
     single.few_rows = null;
+    experts.words.load();
+    const made = &experts.words.made;
+    if (made.groups > 0) log.info("hy41_tp: {d} groups of the experts have scale and bias in one word, {d} have not\n", .{ made.groups - made.apart, made.apart });
+    made.* = .{};
     const both = if (std.c.getenv("MLXTP_TRIAL")) |v| std.mem.eql(u8, std.mem.span(v), "1") else false;
     st = .{
         .listens = both,
@@ -68,7 +72,7 @@ pub fn load(once: *bool, share: *bool, wide: *bool) void {
         .read_wide = if (once.* and wide.*) wide else null,
     };
     const no = " (not allowed)";
-    if (both) log.info("[trial] host_places=0 read_once=1{s} prompt_blocks=2 index_share=3{s} short_halves=4 read_wide=5{s} few_rows=6 dummy=15\n", .{ if (once.*) "" else no, if (share.*) "" else no, if (st.read_wide != null) "" else no });
+    if (both) log.info("[trial] host_places=0 read_once=1{s} prompt_blocks=2 index_share=3{s} short_halves=4 read_wide=5{s} few_rows=6 expert_words=10 dummy=15\n", .{ if (once.*) "" else no, if (share.*) "" else no, if (st.read_wide != null) "" else no });
 }
 
 fn apply() void {
@@ -80,6 +84,7 @@ fn apply() void {
     halves.once_from = if (st.now & 16 != 0) halved_from else 960;
     experts.prompt_blocks = st.now & 4 != 0;
     single.few_rows = st.now & 64 != 0;
+    experts.words.on = st.now & 1 << 10 != 0;
 }
 
 /// A pass begins that is no round: `at` its first position, `rows` all it reads. Whether it was a control prompt.
