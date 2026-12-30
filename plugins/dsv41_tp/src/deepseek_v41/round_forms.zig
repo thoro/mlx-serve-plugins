@@ -80,9 +80,7 @@ pub inline fn on(form: Form) bool {
     if (who == .small) return false;
     const requested = active & bit(form) != 0;
     return switch (form) {
-        .pack_latent => trial.enabled(.pack_latent, requested),
         .pool_pages => trial.enabled(.pool_pages, requested),
-        .draft_out => trial.enabled(.draft_out, requested),
         // Two bits of a prompt's pass. In a group's round, and only there, they stand for these.
         .eight_parts => if (who == .wide) trial.enabled(.eight_parts, requested) else requested,
         .heads_codes => if (who == .wide) trial.enabled(.full_window, requested) else requested,

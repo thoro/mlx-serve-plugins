@@ -83,14 +83,19 @@ const ROPED_SOURCE = swapped(DENSE_SOURCE, &roped_end);
 const CODES_ROPED_SOURCE = swapped(SOURCE, &roped_end);
 
 /// The same over a weight whose blocks of 32 x 32 each lie in one piece (`blocksOf`): the operations and the words are the same.
-const BLOCKS_HEADER = swapped(DENSE_HEADER, &.{
+const BLOCKS_HEADER = swapped(DENSE_HEADER, &block_strides);
+const block_strides = [_][2][]const u8{
     .{ "  // The last live row", "  const metal::array<int, 2> blocks{1, 32};\n  // The last live row" },
     .{ ", ext(32, 32), strides)", ", ext(32, 32), blocks)" },
-});
+};
 const in_blocks = [_][2][]const u8{
     .{ "dec_wide_dot<32>(xp + k0, wp + k0, K,", "dec_wide_dot<32>(xp + k0, wp + k0 * 32, K," },
     .{ "dec_wide_dot<16>(xp + k0, wp + k0, K,", "dec_wide_dot<16>(xp + k0, wp + k0 * 32, K," },
 };
+
+/// `SOURCE` over codes in blocks, the groups' columns side by side in a row: `wo_a` of one user's few rows (wo_a.zig).
+pub const CODES_BLOCKS_HEADER = swapped(HEADER, &block_strides);
+pub const CODES_BLOCKS_SOURCE = swapped(SOURCE, &(in_blocks ++ [_][2][]const u8{.{ "y[(size_t(g) * R + r0 + r) * N + n0", "y[(size_t(r0 + r) * x_shape[0] + g) * N + n0" }}));
 
 /// One group, 1280 query columns then 512 window columns. No 32-column tile crosses
 /// the boundary. Keep the dot and split reduction intact and change only store offsets.
@@ -168,7 +173,7 @@ pub const Kernel = struct {
         errdefer _ = mlx.mlx_fast_metal_kernel_free(blocks);
         const blocks_roped = try dsv41.buildKernel("dsv41tp_dec_wide_blocks_roped", &.{ "x", "w", "periods", "off" }, &.{"y"}, comptime swapped(ROPED_SOURCE, &in_blocks), BLOCKS_HEADER);
         errdefer _ = mlx.mlx_fast_metal_kernel_free(blocks_roped);
-        const packed_k = if (trial.listens() or round_forms.on(.pack_latent)) try dsv41.buildKernel("dsv41tp_dec_wide_latent", &.{ "x", "w" }, &.{"y"}, LATENT_SOURCE, DENSE_HEADER) else null;
+        const packed_k = if (round_forms.on(.pack_latent)) try dsv41.buildKernel("dsv41tp_dec_wide_latent", &.{ "x", "w" }, &.{"y"}, LATENT_SOURCE, DENSE_HEADER) else null;
         errdefer if (packed_k) |k| {
             _ = mlx.mlx_fast_metal_kernel_free(k);
         };
@@ -229,7 +234,6 @@ pub const Kernel = struct {
         if (s.len != 2 or s[1] != 5120 or inBlocks(l, 5120, @intCast(s[0])) or !std.mem.eql(c_int, mlx.getShape(l.kept), &.{ 1792, 5120 })) return null;
         const split = keptSplit(5120, @intCast(s[0]));
         const y = try denseRows(kern, sc, l.kept, x, least_query, split, .bfloat16) orelse return null;
-        trial.note(.pack_latent);
         return try latentViews(sc, y);
     }
 

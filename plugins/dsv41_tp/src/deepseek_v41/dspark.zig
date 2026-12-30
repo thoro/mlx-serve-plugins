@@ -21,6 +21,7 @@ const gap = @import("gap.zig");
 const round = @import("round.zig");
 const round_forms = @import("round_forms.zig");
 const batch = @import("batch.zig");
+const moe_fp4 = @import("decode/moe_fp4.zig");
 const Partials = @import("decode/attn.zig").Partials;
 
 const A = mlx.mlx_array;
@@ -431,9 +432,28 @@ fn stage(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si: us
 fn stageExperts(sc: *Scope, m: *Model, ly: *const Layer, slots: usize, h: A) !A {
     if (slots > 1) if (try batch.draftExperts(sc, m, ly, h)) |y| return y;
     const routes = try dsv41.route(sc, m, ly, h);
+    return stageRouted(sc, m, ly, slots, h, routes.idx, routes.wts);
+}
+
+/// Whether a trial sends the experts of a stage's `rows` rows of `slots` requests through the trunk's narrow launches. The same on every rank.
+pub fn fusedStage(slots: usize, rows: usize) bool {
+    return slots >= 1 and slots <= 4 and rows >= 1 and rows <= moe_fp4.few_rows and trial.enabled(.lone_round, false);
+}
+
+var stage_logged = false;
+
+/// `stageExperts` behind its routes. The trunk's launches round each rank's part to the activation's type, so a draft can differ in its last place.
+pub fn stageRouted(sc: *Scope, m: *Model, ly: *const Layer, slots: usize, h: A, idx: A, wts: A) !A {
+    const rows = dim(h, 0);
+    if (fusedStage(slots, rows)) if (try moe_fp4.fused(sc, m, m.dec.moe_fp4, ly, h, idx, wts, &m.tp_units[rows - 1], none)) |y| {
+        trial.note(.lone_round);
+        if (!stage_logged) log.info("[dsv41-lone] a stage's experts of {d} rows on the trunk's launches\n", .{rows});
+        stage_logged = true;
+        return y;
+    };
     const act = if (slots == 1) m.batch.draft_act else null;
-    const fused = if (act) |*a| try a.partial(sc, ly, h, routes.idx, routes.wts) else null;
-    return fused orelse try dsv41.moePartial(sc, m, ly, h, routes.idx, routes.wts);
+    const fused = if (act) |*a| try a.partial(sc, ly, h, idx, wts) else null;
+    return fused orelse try dsv41.moePartial(sc, m, ly, h, idx, wts);
 }
 
 /// The position of every row of the slots' draft blocks.
@@ -520,13 +540,16 @@ fn wideHeads(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si
     if (draftGroups(m, ly, states, q)) |groups| {
         const raw = try groupHeads(sc, m, ly, states, si, q, kv, B, .float32);
         const heads = try groupedRope(sc, m, raw, pos, groups);
-        trial.note(.draft_out);
+        grouped_out +|= 1;
         return m.batch.wide_proj.?.both(sc, &ly.wo_a, &ly.wo_b, heads);
     }
     const normalized = try groupHeads(sc, m, ly, states, si, q, kv, B, m.act);
     const joined = try dsv41.ropeQatOn(sc, m, m.batch.rope.?, normalized, m.rope_plain.inv, pos, 1.0, null, null);
     return dsv41.attnOutRoped(sc, m, ly, joined);
 }
+
+/// Wide groups' stages whose output product took the queries' groups in one piece. For tests.
+pub var grouped_out: u32 = 0;
 
 /// A single length keeps the F32 result in one piece. Other lengths use the usual BF16 join.
 fn draftGroups(m: *const Model, ly: *const Layer, states: []const *State, q: A) ?usize {

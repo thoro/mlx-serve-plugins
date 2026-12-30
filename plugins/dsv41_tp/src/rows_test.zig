@@ -9,6 +9,8 @@ const dsv41 = @import("deepseek_v41/deepseek_v41.zig");
 const batch = @import("deepseek_v41/batch.zig");
 const narrow = @import("deepseek_v41/narrow.zig");
 const inside = @import("deepseek_v41/inside.zig");
+const dspark = @import("deepseek_v41/dspark.zig");
+const trial = @import("deepseek_v41/trial.zig");
 const dkern = @import("deepseek_v41/decode/decode.zig");
 const lone = @import("lone_test.zig");
 const batch_test = @import("batch_test.zig");
@@ -116,6 +118,252 @@ pub fn router(comptime P: type, comptime pack: anytype) !void {
 /// takes more slots than a pass has.
 const Picks = enum { apart, mixed, alike, one };
 
+/// The rows' picks, `k` a row: no expert twice, some in common, all in common, or one expert for every pick.
+fn deal(rnd: std.Random, kind: Picks, order: []u32, k: usize, picks: []u32) void {
+    const last: u32 = @intCast(order.len - 1);
+    rnd.shuffle(u32, order);
+    for (0..picks.len / k) |r| {
+        switch (kind) {
+            .apart => {},
+            .mixed => rnd.shuffle(u32, order),
+            .alike => rnd.shuffle(u32, order[0..k]),
+            .one => @memset(order[0..k], last),
+        }
+        @memcpy(picks[r * k ..][0..k], order[if (kind == .apart) r * k else 0..][0..k]);
+    }
+}
+
+/// Layer 0 with `n` routed experts and a shared one of the release's widths.
+fn expertLayer(b: anytype, sc: *Scope, n: c_int) !dsv41.Layer {
+    var ly = b.m.layers[0];
+    const gu = try b.fp4(sc, &.{ n, 2 * lone.wide }, d);
+    const down = try b.fp4(sc, &.{ n, d }, lone.wide);
+    ly.experts.gu = .{ .w = gu.w, .s = gu.s, .qp = gu.qp };
+    ly.experts.down = .{ .w = down.w, .s = down.s, .qp = down.qp };
+    ly.experts.views = null;
+    ly.shared_gu = try b.fp8(sc, &.{2 * lone.wide}, d);
+    ly.shared[2] = try b.fp8(sc, &.{d}, lone.wide);
+    return ly;
+}
+
+fn unitOf(sc: *Scope, n: usize) !dsv41.Split {
+    return .{ .pre = try sc.zeros(&.{ ci(n), 1, d }, .bfloat16), .post = try sc.ones(&.{ ci(n), 1 }, .float32), .comb = try sc.zeros(&.{ ci(n), 1, 1 }, .float32) };
+}
+
+/// `s` with two scales a byte, the even one low, packed on the CPU: no part of `moe_nax.packScales`.
+fn halved(sc: *Scope, s: A) !A {
+    try dsv41.evalAll(&.{s});
+    const n = mlx.mlx_array_size(s);
+    const from = (mlx.mlx_array_data_uint8(s) orelse return error.NoData)[0..n];
+    const to = try gpa.alloc(u8, n / 2);
+    defer gpa.free(to);
+    for (to, 0..) |*o, i| {
+        std.debug.assert(from[2 * i] >> 4 == 7 and from[2 * i + 1] >> 4 == 7);
+        o.* = from[2 * i] & 15 | from[2 * i + 1] << 4;
+    }
+    const sh = mlx.getShape(s);
+    return sc.keep(mlx.mlx_array_new_data(to.ptr, &[_]c_int{ sh[0], sh[1], @divExact(sh[2], 2) }, 3, .uint8));
+}
+
+/// A trial whose mask is `bits` beside bit 0, for every round from here on.
+fn turn(bits: u16) !void {
+    const agree = struct {
+        fn both(_: trial.Words) !void {}
+    }.both;
+    try trial.begins(&.{ 1, trial.magic[0], trial.magic[1], 1001, 0, 1, trial.bit(.index_shared) | bits }, 0, agree);
+}
+
+/// A trial's launches of a call under 33 rows, the routed scales from their 4-bit copy, each expert's down read once, and both, against today's: the same raw
+/// words, and `took` shows which ran. Planted: scales from the other half of their byte, in gate/up and in down, and a row that adds up its neighbour's sums.
+pub fn fewLevers(comptime P: type, comptime pack: anytype) !void {
+    var b: lone.Bench(P) = undefined;
+    try b.open(pack);
+    defer b.close();
+    defer _ = trial.begin(null);
+    _ = trial.begin("1");
+    const m = &b.m;
+    const n_experts = 24;
+    const k = 6;
+    const most = 33;
+    var banks = b.scope();
+    defer banks.deinit();
+    var ly = try expertLayer(&b, &banks, n_experts);
+    ly.experts.nib = .{ try halved(&banks, ly.experts.gu.?.s), try halved(&banks, ly.experts.down.s) };
+    var kern = m.dec.moe_fp4;
+    kern.lim = try banks.keep(mlx.mlx_array_new_data(&[_]f32{0.01}, &[_]c_int{1}, 1, .float32));
+    const few = try fp4.Few.build();
+    defer few.deinit();
+    kern.few = few;
+    const wrong_half = try fp4.Few.buildNib("_nib_fault", comptime dsv41.patched(fp4.NIB_HEADER, "(4u * (i & 1u))", "(4u * (~i & 1u))"));
+    defer for (wrong_half) |w| {
+        _ = mlx.mlx_fast_metal_kernel_free(w);
+    };
+    const wrong_row = try dsv41.buildKernel("dsv41tp_dec_moe_fp4_once_down_fault", &fp4.DOWN_INS, &.{"out"}, comptime dsv41.patched(fp4.ONCE_DOWN_SOURCE, "(r * NC + cc)", "((r + 1) % uint(R) * NC + cc)"), fp4.TWIN_HEADER ++ fp4.ONCE_DOWN_HEADER);
+    defer _ = mlx.mlx_fast_metal_kernel_free(wrong_row);
+    const nib = trial.bit(.few_nib);
+    const once = trial.bit(.down_once);
+    const Fault = struct { bits: u16, kern: fp4.Kernels, to: usize };
+    var faults: [4]Fault = .{ .{ .bits = nib, .kern = kern, .to = 32 }, .{ .bits = nib, .kern = kern, .to = 32 }, .{ .bits = once, .kern = kern, .to = 4 }, undefined };
+    for (fp4.Few.nib_names, 0..) |name, i| {
+        const up = std.mem.endsWith(u8, name, "up");
+        faults[if (up) 0 else 1].kern.few.?.nib[i] = wrong_half[i];
+    }
+    faults[2].kern.few.?.once_down = wrong_row;
+    faults[3] = .{ .bits = nib | once, .kern = faults[1].kern, .to = 32 };
+    for ([_]usize{ 2, 3, 4, 5, 6, 7, 8, 16, 32, most }) |n| for (std.enums.values(Picks)) |kind| {
+        if (kind == .apart and n * k > n_experts) continue;
+        errdefer std.debug.print("rows: narrow levers at {d} rows, picks {t}\n", .{ n, kind });
+        var sc = b.scope();
+        defer sc.deinit();
+        var order: [n_experts]u32 = undefined;
+        for (&order, 0..) |*o, e| o.* = @intCast(e);
+        var picks: [most * k]u32 = undefined;
+        deal(b.rnd.random(), kind, &order, k, picks[0 .. n * k]);
+        const x = try b.bf(&sc, &.{ ci(n), d });
+        const idx = try sc.keep(mlx.mlx_array_new_data(&picks, &[_]c_int{ ci(n), k }, 2, .uint32));
+        const wts = try b.f32s(&sc, &.{ ci(n), k });
+        const unit = try unitOf(&sc, n);
+        try turn(0);
+        const want = [_]A{try fp4.fused(&sc, m, kern, &ly, x, idx, wts, &unit, .{ .ctx = null }) orelse return error.Declined};
+        try testing.expectEqual(0, trial.observed.took);
+        // The faults first, as in `experts`.
+        for (faults) |f| {
+            try turn(f.bits);
+            const other = try lone.differs(&want, &.{try fp4.fused(&sc, m, f.kern, &ly, x, idx, wts, &unit, .{ .ctx = null }) orelse return error.Declined});
+            try testing.expectEqual(n <= f.to, other != null);
+        }
+        for ([_]u16{ nib, once, nib | once }) |bits| {
+            try turn(bits);
+            try lone.expectSame(&want, &.{try fp4.fused(&sc, m, kern, &ly, x, idx, wts, &unit, .{ .ctx = null }) orelse return error.Declined});
+            const serves = (if (n <= 32) nib else 0) | (if (n <= 4) once else 0);
+            try testing.expectEqual(bits & serves, trial.observed.took);
+        }
+    };
+}
+
+/// The largest distance of a row of `width` numbers of `got` from `want`'s, as a share of the row's length.
+fn farthest(sc: *Scope, width: usize, want: A, got: A) !f64 {
+    const two = [2]A{ try sc.astype(want, .float32), try sc.astype(got, .float32) };
+    try dsv41.evalAll(&two);
+    try testing.expectEqualSlices(c_int, mlx.getShape(two[0]), mlx.getShape(two[1]));
+    const n = mlx.mlx_array_size(two[0]);
+    const w = (mlx.mlx_array_data_float32(two[0]) orelse return error.NoData)[0..n];
+    const g = (mlx.mlx_array_data_float32(two[1]) orelse return error.NoData)[0..n];
+    var worst: f64 = 0;
+    var at: usize = 0;
+    while (at < n) : (at += width) {
+        var off: f64 = 0;
+        var all: f64 = 0;
+        for (w[at..][0..width], g[at..][0..width]) |p, q| {
+            off += (@as(f64, p) - q) * (@as(f64, p) - q);
+            all += @as(f64, p) * p;
+        }
+        try testing.expect(all > 0);
+        worst = @max(worst, @sqrt(off / all));
+    }
+    return worst;
+}
+
+/// One user's `wo_a` of 2 to 8 rows from its codes in blocks, with a position a row and with the first row's alone, against today's launch: other rounding and no
+/// more, and `took` shows it. Planted: a product that reads the neighbour group's heads, and heads roped back by the position of the row before.
+pub fn fewOutput(comptime P: type, comptime pack: anytype) !void {
+    var b: lone.Bench(P) = undefined;
+    try b.open(pack);
+    defer b.close();
+    defer _ = trial.begin(null);
+    _ = trial.begin("1");
+    const wo_a = dkern.wo_a;
+    const m = &b.m;
+    const each = m.batch.wo_a orelse return error.NoRowsKernel;
+    const right = try wo_a.Few.build();
+    defer right.deinit();
+    var wrong: [2]wo_a.Few = @splat(right);
+    wrong[0].product = try dsv41.buildKernel("dsv41tp_dec_wo_a_blocks_fault", &.{ "x", "w", "scales" }, &.{"y"}, comptime dsv41.patched(dkern.wide_proj.CODES_BLOCKS_SOURCE, "x + (size_t(g) * R + r0) * K", "x + (size_t((g + 1) % 4) * R + r0) * K"), dkern.wide_proj.CODES_BLOCKS_HEADER);
+    defer _ = mlx.mlx_fast_metal_kernel_free(wrong[0].product);
+    wrong[1].heads = try dsv41.buildKernel("dsv41tp_dec_wo_a_heads_fault", wo_a.INS[0..6], &.{"out"}, comptime dsv41.patched(wo_a.HEADS_SOURCE, "float(EACH ? meta[m] : meta[0] + m)", "float((EACH ? meta[m] : meta[0] + m) - 1)"), "");
+    defer _ = mlx.mlx_fast_metal_kernel_free(wrong[1].heads);
+    defer m.dec.wo_a_few = null;
+    var worst: f64 = 0;
+    var least: f64 = 1e9;
+    for ([_]usize{ 1, 2, 3, 4, 5, 6, 7, 8, 9 }) |n| for ([_]wo_a.Kernel{ m.dec.wo_a, each }) |kern| {
+        errdefer std.debug.print("rows: wo_a of {d} rows, positions {t}\n", .{ n, kern.positions });
+        var sc = b.scope();
+        defer sc.deinit();
+        var ly = m.layers[0];
+        ly.wo_a = try b.fp8(&sc, &.{ 4, 1024 }, 4096);
+        ly.wo_a.blocks = try wo_a.codeBlocks(&sc, ly.wo_a.w);
+        ly.sink = try b.f32s(&sc, &.{ 1, 32, 1 });
+        const p = [_]A{ try b.f32s(&sc, &.{ ci(n), 32, 8, 512 }), try b.f32s(&sc, &.{ ci(n), 32, 8 }), try sc.ones(&.{ ci(n), 32, 8 }, .float32) };
+        const inv = dsv41.ropeFor(m, 0).inv;
+        var at: [9]i32 = undefined;
+        for (&at, 0..) |*x, i| x.* = @intCast(4711 + i);
+        const meta = try sc.ints(at[0..n], &.{ci(n)});
+        m.dec.wo_a_few = right;
+        try turn(0);
+        const want = try wo_a.apply(&sc, m, &ly, kern, inv, meta, p[0], p[1], p[2]) orelse return error.Declined;
+        try testing.expectEqual(0, trial.observed.took);
+        try turn(trial.bit(.lone_round));
+        if (wo_a.servesFew(n)) for (wrong) |w| {
+            m.dec.wo_a_few = w;
+            least = @min(least, try farthest(&sc, 4096, want, try wo_a.apply(&sc, m, &ly, kern, inv, meta, p[0], p[1], p[2]) orelse return error.Declined));
+        };
+        m.dec.wo_a_few = right;
+        worst = @max(worst, try farthest(&sc, 4096, want, try wo_a.apply(&sc, m, &ly, kern, inv, meta, p[0], p[1], p[2]) orelse return error.Declined));
+        try testing.expectEqual(if (wo_a.servesFew(n)) trial.bit(.lone_round) else 0, trial.observed.took);
+    };
+    std.debug.print("rows: wo_a from codes in blocks is {e:.2} of a row's length from today's, the faults {e:.2}\n", .{ worst, least });
+    try testing.expect(worst < 0.01 and least > 0.05);
+}
+
+/// The experts of a drafter's stage, three picks a row, for one to four writers and at 32 rows: the trunk's launches where a trial asks, near the separate
+/// products they stand for. Planted: down rows that read the activation of the pick beside.
+pub fn stageExperts(comptime P: type, comptime pack: anytype) !void {
+    var b: lone.Bench(P) = undefined;
+    try b.open(pack);
+    defer b.close();
+    defer _ = trial.begin(null);
+    _ = trial.begin("1");
+    const m = &b.m;
+    const n_experts = 24;
+    const k = 3;
+    var banks = b.scope();
+    defer banks.deinit();
+    const ly = try expertLayer(&b, &banks, n_experts);
+    const right = m.dec.moe_fp4;
+    const wrong = try dsv41.buildKernel("dsv41tp_dec_moe_fp4_stage_fault", &fp4.TWIN_DOWN_INS, &.{"parts"}, comptime dsv41.patched(fp4.TWIN_DOWN_SOURCE, "xr[i] = sl / TOPK * (TOPK + 1) + sl % TOPK;", "xr[i] = sl / TOPK * (TOPK + 1) + (sl + 1) % TOPK;"), fp4.TWIN_HEADER);
+    defer _ = mlx.mlx_fast_metal_kernel_free(wrong);
+    defer m.dec.moe_fp4 = right;
+    var worst: f64 = 0;
+    var least: f64 = 1e9;
+    for ([_][2]usize{ .{ 1, 5 }, .{ 2, 10 }, .{ 3, 15 }, .{ 4, 20 }, .{ 4, 32 }, .{ 1, 3 }, .{ 1, 8 } }) |c| {
+        const slots, const n = c;
+        errdefer std.debug.print("rows: a stage of {d} rows of {d} writers\n", .{ n, slots });
+        var sc = b.scope();
+        defer sc.deinit();
+        var order: [n_experts]u32 = undefined;
+        for (&order, 0..) |*o, e| o.* = @intCast(e);
+        var picks: [32 * k]u32 = undefined;
+        deal(b.rnd.random(), .mixed, &order, k, picks[0 .. n * k]);
+        const h = try b.bf(&sc, &.{ ci(n), d });
+        const idx = try sc.keep(mlx.mlx_array_new_data(&picks, &[_]c_int{ ci(n), k }, 2, .uint32));
+        const wts = try b.f32s(&sc, &.{ ci(n), k });
+        m.tp_units[n - 1] = try unitOf(&sc, n);
+        try turn(0);
+        const want = try dspark.stageRouted(&sc, m, &ly, slots, h, idx, wts);
+        try testing.expectEqual(0, trial.observed.took);
+        try turn(trial.bit(.lone_round));
+        if (n >= fp4.twin_from) {
+            m.dec.moe_fp4.twin_down = wrong;
+            least = @min(least, try farthest(&sc, d, want, try dspark.stageRouted(&sc, m, &ly, slots, h, idx, wts)));
+            m.dec.moe_fp4 = right;
+        }
+        worst = @max(worst, try farthest(&sc, d, want, try dspark.stageRouted(&sc, m, &ly, slots, h, idx, wts)));
+        try testing.expectEqual(trial.bit(.lone_round), trial.observed.took);
+    }
+    std.debug.print("rows: a stage's experts on the trunk's launches are {e:.2} of a row's length from the separate products, the fault {e:.2}\n", .{ worst, least });
+    try testing.expect(worst < 0.02 and least > 0.2);
+}
+
 /// A rank's experts with every launch written out: the row by row gate/up and `down` up to four rows, the twin launches from five on, all in groups of
 /// 256 threads.
 fn plainExperts(sc: *Scope, kern: fp4.Kernels, ly: *const dsv41.Layer, g: fp4.Up, x: A, idx: A, wts: A, unit: *const dsv41.Split) !A {
@@ -144,14 +392,7 @@ pub fn experts(comptime P: type, comptime pack: anytype) !void {
     const most = 9;
     var banks = b.scope();
     defer banks.deinit();
-    var ly = m.layers[0];
-    const gu = try b.fp4(&banks, &.{ n_experts, 2 * lone.wide }, d);
-    const down = try b.fp4(&banks, &.{ n_experts, d }, lone.wide);
-    ly.experts.gu = .{ .w = gu.w, .s = gu.s, .qp = gu.qp };
-    ly.experts.down = .{ .w = down.w, .s = down.s, .qp = down.qp };
-    ly.experts.views = null;
-    ly.shared_gu = try b.fp8(&banks, &.{2 * lone.wide}, d);
-    ly.shared[2] = try b.fp8(&banks, &.{d}, lone.wide);
+    const ly = try expertLayer(&b, &banks, n_experts);
     var kern = m.dec.moe_fp4;
     kern.lim = try banks.keep(mlx.mlx_array_new_data(&[_]f32{0.01}, &[_]c_int{1}, 1, .float32));
     const faults = .{
@@ -176,22 +417,12 @@ pub fn experts(comptime P: type, comptime pack: anytype) !void {
         defer sc.deinit();
         var order: [n_experts]u32 = undefined;
         for (&order, 0..) |*o, e| o.* = @intCast(e);
-        const rnd = b.rnd.random();
-        rnd.shuffle(u32, &order);
         var picks: [most * k]u32 = undefined;
-        for (0..n) |r| {
-            switch (kind) {
-                .apart => {},
-                .mixed => rnd.shuffle(u32, &order),
-                .alike => rnd.shuffle(u32, order[0..k]),
-                .one => order[0..k].* = @splat(n_experts - 1),
-            }
-            picks[r * k ..][0..k].* = order[if (kind == .apart) r * k else 0..][0..k].*;
-        }
+        deal(b.rnd.random(), kind, &order, k, picks[0 .. n * k]);
         const x = try b.bf(&sc, &.{ ci(n), d });
         const idx = try sc.keep(mlx.mlx_array_new_data(&picks, &[_]c_int{ ci(n), k }, 2, .uint32));
         const wts = try b.f32s(&sc, &.{ ci(n), k });
-        const unit: dsv41.Split = .{ .pre = try sc.zeros(&.{ ci(n), 1, d }, .bfloat16), .post = try sc.ones(&.{ ci(n), 1 }, .float32), .comb = try sc.zeros(&.{ ci(n), 1, 1 }, .float32) };
+        const unit = try unitOf(&sc, n);
         const g = fp4.upArgs(m, &ly, x, idx, wts, fp4.max_rows) orelse return error.Declined;
         const want = [_]A{ try fp4.runUp(&sc, kern, g.rows, g.k, g.n, g.topk, x, g.w, g.s, g.sw, g.ss, idx, wts), try plainExperts(&sc, kern, &ly, g, x, idx, wts, &unit) };
         // The faults first: a launch that left something out would find the right words of `want` in a buffer used again.
