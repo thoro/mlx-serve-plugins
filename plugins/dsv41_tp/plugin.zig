@@ -3115,6 +3115,7 @@ test {
     _ = @import("src/deepseek_v41/engram.zig");
     _ = @import("src/deepseek_v41/engram_wide.zig");
     _ = @import("src/deepseek_v41/engram_parts.zig");
+    _ = @import("src/deepseek_v41/table_back.zig");
     _ = inside;
     _ = inside_test;
     _ = @import("src/deepseek_v41/prompt/seq_split.zig");

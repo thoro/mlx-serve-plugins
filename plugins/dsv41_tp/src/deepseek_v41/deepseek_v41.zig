@@ -2381,6 +2381,7 @@ fn holdFirstTable(m: *Dsv41Model) void {
     if (m.engrams.len < 2) return;
     const t = &m.engrams[0].table;
     const lo, const hi = t.range();
+    @import("table_back.zig").read();
     if (engram.scaleCopyFits((hi - lo) * t.w_stride, system.getAvailableMemBytes(), system.getTotalMemBytes())) t.holdCodes();
 }
 
