@@ -987,7 +987,6 @@ pub const Rounds = struct {
             if (!behind) r.counts.all.left += 1;
         }
         try r.commit(lanes, outs, picks);
-        if (fs.len > gap.most_users) return r.drawAhead(&g, fs, lanes, outs);
         if (r.t.tp.rank == 0 and fs.len > 1 and forms.on(.prefix_score)) {
             var score_tokens: usize = 0;
             var score_rows: usize = 0;
@@ -1006,6 +1005,7 @@ pub const Rounds = struct {
             }
             kit.log.info("[hy-total] slots={d} rows={d} tokens={d} offered={d} kept={d} accepted={s}\n", .{ fs.len, score_rows, score_tokens, score_offered, score_kept, w.buffered() });
         }
+        if (fs.len > gap.most_users) return r.drawAhead(&g, fs, lanes, outs);
         if (!reserve) return;
         const rests = fs.len > 1 and r.resting(fs);
         if (behind) r.placed(fs, lanes, outs, rests);
