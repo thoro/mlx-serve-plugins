@@ -19,7 +19,7 @@ pub const magic = [2]u32{ 90817, 7321 };
 /// Ids in front of the masks.
 const head = 6;
 pub const most_masks = 512;
-pub const Lever = enum(u4) { stream_once = 10 };
+pub const Lever = enum(u4) { few_prices = 5, stream_once = 10 };
 const every: u32 = blk: {
     var bits: u32 = 1 << 15; // Dummy.
     for (std.enums.values(Lever)) |lever| bits |= @as(u32, 1) << @backingInt(lever);
@@ -64,11 +64,15 @@ pub fn load(both: bool) void {
     small.held = 0;
     streams.once_from = null;
     st = .{ .listens = both, .says = says() };
-    if (both) log.info("[trial] stream_once=10 dummy=15\n", .{});
+    if (both) log.info("[trial] few_prices=5 stream_once=10 dummy=15\n", .{});
 }
 
 pub fn listening() bool {
     return st.listens;
+}
+
+pub fn fewPrices() bool {
+    return st.now & (1 << @backingInt(Lever.few_prices)) != 0;
 }
 
 fn apply() void {
@@ -197,14 +201,14 @@ test "hy41_tp trial: a mask holds for its rounds of several requests, then the n
         st = .{};
         apply();
     }
-    try t.expectEqual(@as(u32, 0x8400), every);
+    try t.expectEqual(@as(u32, 0x8420), every);
     const F = kit.abi.plugin.Forward;
     const many: [2]F = @splat(std.mem.zeroes(F));
     st = .{ .listens = true };
     const ids = [_]u32{ 1, magic[0], magic[1], 2, 0, 2, 1 << 15, 1 << 10, 1 };
     try t.expect(pass(&ids, 0, ids.len));
     try t.expect(streams.once_from == null);
-    for ([_]u4{ 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 11, 12, 13, 14 }) |bit| {
+    for ([_]u4{ 0, 1, 2, 3, 4, 6, 7, 8, 9, 11, 12, 13, 14 }) |bit| {
         var retired = ids;
         retired[7] |= @as(u32, 1) << bit;
         try t.expect(!pass(&retired, 0, retired.len));
@@ -221,4 +225,23 @@ test "hy41_tp trial: a mask holds for its rounds of several requests, then the n
         const on = k / 2 % 2 == 1;
         try t.expectEqual(on, streams.once_from != null);
     }
+}
+
+test "hy41_tp trial: the small group prices, stream close and dummy are independent and reset on load" {
+    const t = std.testing;
+    defer load(false);
+    const ids = [_]u32{ 1, magic[0], magic[1], 1, 0, 4, 32, 1024, 1056, 32768 };
+    const many: [2]kit.abi.plugin.Forward = @splat(std.mem.zeroes(kit.abi.plugin.Forward));
+    load(false);
+    try t.expect(!pass(&ids, 0, ids.len));
+    load(true);
+    try t.expect(pass(&ids, 0, ids.len));
+    for (0..9) |i| {
+        round(&many);
+        round(many[0..1]);
+        try t.expectEqual(i % 2 == 0, fewPrices());
+        try t.expectEqual(i % 4 == 1 or i % 4 == 2, streams.once_from != null);
+    }
+    load(false);
+    try t.expect(!fewPrices() and streams.once_from == null);
 }
