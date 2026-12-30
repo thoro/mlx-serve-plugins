@@ -3,12 +3,21 @@
 //! brings the lost part back: a row read again brings its own page alone. With this setting the thread that read the table at load stays, looks when a
 //! reader found rows gone, and reads the lost pages again where the table has room beside all memory in use. The same bytes from either place, so the
 //! ranks need not have the same setting.
-//! `DSV41TP_TABLE_BACK`, 0 unless set, 1 to turn it on.
+//! It stands still while a reader is at work, and ends where the memory in use leaves no room for the table any more.
+//! `DSV41TP_TABLE_BACK`, 0 unless set, 1 to turn it on; in a trial bit 4.
 
 const std = @import("std");
 const log = @import("mlx_serve").log;
+const trial = @import("trial.zig");
 
-var setting: std.atomic.Value(bool) = .init(false);
+/// Written at load, before the table's thread starts.
+var setting = false;
+/// What the inference thread last said to the readers' threads (`arm`).
+var armed: std.atomic.Value(bool) = .init(false);
+/// Readers of table rows at work.
+var readers: std.atomic.Value(u32) = .init(0);
+/// Pages came back since the inference thread last asked.
+var came: std.atomic.Value(bool) = .init(false);
 /// Readers that found more rows gone than the mapping is worth, since the thread last looked.
 var gone: std.atomic.Value(u32) = .init(0);
 
@@ -28,12 +37,43 @@ pub fn read() void {
 }
 
 pub fn set(to: bool) void {
-    setting.store(to, .release);
+    setting = to;
+    armed.store(to, .release);
     gone.store(0, .monotonic);
+    came.store(false, .monotonic);
+}
+
+/// Whether the table's thread stays after the load.
+pub fn stays() bool {
+    return setting or trial.listens();
+}
+
+/// On the inference thread, as a round's or a prompt's readers start: the trial's mask is that thread's own.
+pub fn arm() void {
+    const now = trial.enabled(.table_back, setting);
+    armed.store(now, .release);
+    if (now and came.swap(false, .monotonic)) trial.note(.table_back);
 }
 
 pub fn on() bool {
-    return setting.load(.acquire);
+    return armed.load(.acquire);
+}
+
+pub fn enter() void {
+    _ = readers.fetchAdd(1, .acquire);
+}
+
+pub fn leave() void {
+    _ = readers.fetchSub(1, .release);
+}
+
+pub fn reading() bool {
+    return readers.load(.acquire) != 0;
+}
+
+/// Pages were read again: the next round or prompt says so in `took`.
+pub fn back() void {
+    came.store(true, .monotonic);
 }
 
 /// A reader found rows gone. On the reader's thread, so no more than a count.
@@ -77,4 +117,39 @@ test "dsv41_tp table back: off unless set to 1, a wrong value refused; room besi
         try std.testing.expectEqual(want, p);
     }
     try std.testing.expectEqual(least_ms, pause(p, 4 * p + 1));
+}
+
+test "dsv41_tp table back: in a trial only the rounds with bit 4 ask, and the round behind the pages' return says so" {
+    const t = std.testing;
+    defer set(false);
+    defer _ = trial.begin(null);
+    set(false);
+    _ = trial.begin(null);
+    arm();
+    try t.expect(!stays() and !on());
+    _ = trial.begin("1");
+    arm();
+    // Before the first control the setting holds.
+    try t.expect(stays() and !on());
+    const base = trial.bit(.index_shared);
+    const agreed = struct {
+        fn all(_: trial.Words) anyerror!void {}
+    }.all;
+    try trial.begins(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 2, base | trial.bit(.table_back), base }, 0, agreed);
+    for (0..6) |i| {
+        trial.round(28);
+        if (i >= 3) back();
+        arm();
+        try t.expectEqual(i % 2 == 0, on());
+        // Rounds 3 and 5 have the bit off: what came back there is told by the next round that has it.
+        try t.expectEqual(if (i == 4) trial.bit(.table_back) else 0, trial.observed.took);
+    }
+    note();
+    try t.expect(asked() and !asked());
+    enter();
+    enter();
+    leave();
+    try t.expect(reading());
+    leave();
+    try t.expect(!reading());
 }

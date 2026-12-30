@@ -356,12 +356,11 @@ pub const Table = struct {
         }
         self.held.store(true, .release);
         log.info("[dsv41-engram] first table in the page cache: {d} MB in {d} ms\n", .{ (hi - lo) * self.w_stride / 1_000_000, crt.monotonicMs() - start });
-        if (table_back.on()) self.watchCodes();
+        if (table_back.stays()) self.watchCodes();
     }
 
     /// Stays until `close`: when a reader found rows gone, what the page cache lost of the codes is read again (table_back.zig).
     fn watchCodes(self: *const Table) void {
-        const lo, const hi = self.range();
         var pause = table_back.least_ms;
         var looked: ?i64 = null;
         while (!self.hold_stop.load(.acquire)) {
@@ -371,24 +370,25 @@ pub const Table = struct {
             if (!table_back.asked()) continue;
             if (looked) |at| pause = table_back.pause(pause, now - at);
             looked = now;
-            const used = system.getNonFileMemBytes();
             const total = system.getTotalMemBytes();
-            const room = table_back.fits((hi - lo) * self.w_stride, used, total);
-            const back = self.bringBack(room) orelse continue;
+            const back = self.bringBack(total) orelse continue;
             // What readers found while the pages came back is settled with them.
             _ = table_back.asked();
+            if (back.read > 0) table_back.back();
             log.info("[dsv41-engram] first table: {d} MB gone from the page cache, {d} MB read again{s} in {d} ms; {d} of {d} MB of RAM in use without files\n", .{
-                back.gone / 1_000_000, back.read / 1_000_000, if (room) "" else " (no room)", crt.monotonicMs() - now, used / 1_000_000, total / 1_000_000,
+                back.gone / 1_000_000, back.read / 1_000_000, if (back.short) ", then no room" else "", crt.monotonicMs() - now, system.getNonFileMemBytes() / 1_000_000, total / 1_000_000,
             });
         }
     }
 
-    const Back = struct { gone: u64 = 0, read: u64 = 0 };
-    const back_block = 8 << 20;
+    const Back = struct { gone: u64 = 0, read: u64 = 0, short: bool = false };
+    /// The most one call reads: a round that starts meanwhile waits for no more than that beside its own reads.
+    const back_block = 2 << 20;
 
-    /// Asks the kernel block by block which pages of this rank's codes the page cache holds and, with `room`, reads the others, runs of them with up
-    /// to three held pages between in one call. Null when the kernel cannot be asked, a read fails or `close` waits.
-    fn bringBack(self: *const Table, room: bool) ?Back {
+    /// Asks the kernel block by block which pages of this rank's codes the page cache holds and reads the others, runs of them with up to three held
+    /// pages between in one call, never beside a reader. Before each call the table must have room in `total` bytes of RAM beside the memory in use
+    /// (`table_back.fits`); from the first time it has none the rest is only counted. Null when the kernel cannot be asked, a read fails or `close` waits.
+    fn bringBack(self: *const Table, total: u64) ?Back {
         if (comptime builtin.os.tag == .windows) return null;
         const page = std.heap.pageSize();
         const lo, const hi = self.range();
@@ -422,7 +422,12 @@ pub const Table = struct {
                     back.gone += page;
                 };
                 p = last + 1;
-                if (!room) continue;
+                back.short = back.short or !table_back.fits(len, system.getNonFileMemBytes(), total);
+                if (back.short) continue;
+                while (table_back.reading()) {
+                    if (self.hold_stop.load(.acquire)) return null;
+                    crt.sleepMs(1);
+                }
                 const want = @min((last + 1) * page, n) - first * page;
                 if (crt.pread(self.fd, buf.ptr, want, @intCast(from + at + first * page)) != want) return null;
                 back.read += want;
@@ -1077,6 +1082,7 @@ pub const Prefetch = struct {
             .first_read = prompt and specs[0].at == 0,
             .from_held = prompt and held_rows.on(),
         };
+        table_back.arm();
         _ = running.fetchAdd(1, .monotonic);
         errdefer _ = running.fetchSub(1, .release);
         if (comptime builtin.os.tag.isDarwin()) if (!prompt) if (dispatch_semaphore_create(0)) |sem| {
@@ -1225,6 +1231,8 @@ pub const Prefetch = struct {
         // A later table's rows, a round's as well as a prompt's, would push the first table out of the page cache a page of 16 KB a row. The layers
         // before theirs hide the drive. Asked of the load, not of what the cache still holds: read through it once a part is gone, they push out the rest.
         const past = t != self.tables[0] and self.tables[0].held.load(.acquire);
+        table_back.enter();
+        defer table_back.leave();
         if (g.prompt_rank == null) return t.readDecode(self.gpa, ids, past);
         var sample: [32]u32 = undefined;
         const n = @min(ids.len, sample.len);
@@ -1878,20 +1886,21 @@ test "dsv41_tp table back: only the lost pages of the rank's own codes are read 
     defer t.close();
     const lo, const hi = t.range();
     const own = (hi - lo) * t.w_stride;
+    const room = std.math.maxInt(u64);
     if (!try shareOf(&t, 100)) return error.SkipZigTest;
-    try testing.expectEqual(Table.Back{}, t.bringBack(true).?);
+    try testing.expectEqual(Table.Back{}, t.bringBack(room).?);
     for ([_]usize{ 93, 40 }) |share| {
         if (!try shareOf(&t, share)) return error.SkipZigTest;
-        const seen = t.bringBack(false).?;
+        const seen = t.bringBack(0).?;
         // The other rank's half of the file lost as much: it does not count.
         errdefer std.debug.print("table back: {d} in 100 kept, {d} of {d} bytes gone\n", .{ share, seen.gone, own });
         const kept = 100 - 100 * seen.gone / own;
         try testing.expect(kept + 6 >= share and kept <= share + 6);
-        try testing.expectEqual(@as(u64, 0), seen.read);
-        const back = t.bringBack(true).?;
-        try testing.expectEqual(seen.gone, back.gone);
+        try testing.expect(seen.read == 0 and seen.short);
+        const back = t.bringBack(room).?;
+        try testing.expect(back.gone == seen.gone and !back.short);
         try testing.expect(back.read + std.heap.pageSize() > back.gone and back.read <= own + std.heap.pageSize());
-        try testing.expectEqual(Table.Back{}, t.bringBack(true).?);
+        try testing.expectEqual(Table.Back{}, t.bringBack(room).?);
     }
     if (!table_back.fits(own, system.getNonFileMemBytes(), system.getTotalMemBytes())) return error.SkipZigTest;
     table_back.set(true);
@@ -1904,7 +1913,7 @@ test "dsv41_tp table back: only the lost pages of the rank's own codes are read 
         fn whole(table: *Table, ms: i64) bool {
             const until = crt.monotonicMs() + ms;
             while (crt.monotonicMs() < until) : (crt.sleepMs(20))
-                if (table.held.load(.acquire) and (table.bringBack(false) orelse Table.Back{ .gone = 1 }).gone == 0) return true;
+                if (table.held.load(.acquire) and (table.bringBack(0) orelse Table.Back{ .gone = 1 }).gone == 0) return true;
             return false;
         }
     };
@@ -1915,7 +1924,13 @@ test "dsv41_tp table back: only the lost pages of the rank's own codes are read 
     if (!dropPages(t.fd, 50)) return error.SkipZigTest;
     // Nobody has asked for rows yet.
     try testing.expect(!Wait.whole(&t, 300));
-    try testing.expect(t.quickMapping(&ids, null) == null);
+    // A reader at work holds the thread up, however long it takes.
+    table_back.enter();
+    {
+        defer table_back.leave();
+        try testing.expect(t.quickMapping(&ids, null) == null);
+        try testing.expect(!Wait.whole(&t, 300));
+    }
     try testing.expect(Wait.whole(&t, 20_000));
     try testing.expect(t.quickMapping(&ids, null) != null);
 }

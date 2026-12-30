@@ -497,7 +497,6 @@ fn appendPooled(sc: *Scope, r: *dsv41.Rows, x: A, slots: usize, last: *dsv41.LSt
     // Keep every old word for all holders and their views. Only unused capacity grows.
     const spare = try sc.zeros(&.{ @intCast(pad), @intCast(r.width) }, .bfloat16);
     dsv41.hold(at, try sc.concat(&.{ at.*, spare }, 0));
-    trial.note(.pool_pages);
 }
 
 fn usersOf(b: *const batch.Step, buf: []User) []const User {
