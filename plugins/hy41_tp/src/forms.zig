@@ -27,6 +27,12 @@ pub const Form = enum(u5) {
     behind = 12,
     /// Small batches of sampled drafts. Bit 13 is the drawn-round protocol.
     draw_fused = 14,
+    /// Trial: a group never goes without the drafter.
+    never_rest = 15,
+    /// Trial: a group's rounds are priced as today's kernels run them (`rounds.group_ms`).
+    round_prices = 16,
+    /// Trial: a group's drafts count as often as such have stayed (`chances.zig`), not as the drafter says.
+    true_chances = 17,
 
     pub fn variable(f: Form) [:0]const u8 {
         return switch (f) {
@@ -40,6 +46,9 @@ pub const Form = enum(u5) {
             .start => "HY41TP_ROUND_START",
             .behind => "HY41TP_DRAFT_BEHIND",
             .draw_fused => "HY41TP_DRAW_FUSED",
+            .never_rest => "HY41TP_NEVER_REST",
+            .round_prices => "HY41TP_ROUND_PRICES",
+            .true_chances => "HY41TP_TRUE_CHANCES",
         };
     }
 };
@@ -59,7 +68,8 @@ pub fn mask(comptime forms: []const Form) Mask {
 
 /// `HY41TP_DRAWN`: drafts of requests with a temperature are drawn. Not in `every`: it changes who settles a round, no pass.
 pub const drawn: Mask = 1 << 13;
-pub const every: Mask = mask(std.enums.values(Form));
+/// All but the levers of the trial.
+pub const every: Mask = mask(std.enums.values(Form)) & (1 << first_lever) - 1;
 /// Forms that can change rounding, including the draw's reduction tree.
 pub const rounding: Mask = mask(&.{ .many, .near, .draw_fused });
 
@@ -89,7 +99,9 @@ fn parse(text: ?[]const u8) bool {
 pub fn wanted() Mask {
     var out: Mask = 0;
     for (std.enums.values(Form)) |f| {
-        if (parse(if (std.c.getenv(f.variable())) |v| std.mem.span(v) else null)) out |= @as(Mask, 1) << @backingInt(f);
+        const v = if (std.c.getenv(f.variable())) |v| std.mem.span(v) else null;
+        // A lever of the trial is off unless it is asked for.
+        if (parse(v) and (v != null or @backingInt(f) < first_lever)) out |= @as(Mask, 1) << @backingInt(f);
     }
     if (parse(if (std.c.getenv("HY41TP_DRAWN")) |v| std.mem.span(v) else null)) out |= drawn;
     if (std.c.getenv("MLXTP_TRIAL")) |v| if (std.mem.eql(u8, std.mem.span(v), "1")) {
@@ -102,8 +114,13 @@ pub fn wanted() Mask {
 pub fn load() void {
     agreed = false;
     active = wanted();
-    for (std.enums.values(Form)) |f| if (!on(f)) kit.log.info("hy41_tp: {s} switches it off\n", .{f.variable()});
+    for (std.enums.values(Form)) |f| if (!on(f) and @backingInt(f) < first_lever) kit.log.info("hy41_tp: {s} switches it off\n", .{f.variable()});
     if (active & drawn == 0) kit.log.info("hy41_tp: HY41TP_DRAWN switches it off\n", .{});
+}
+
+/// The levers that change the rule of a group's drafts, as a number: each keeps its own record of what drafts bring.
+pub fn rule() u3 {
+    return @truncate(active >> first_lever);
 }
 
 pub fn own() Mask {

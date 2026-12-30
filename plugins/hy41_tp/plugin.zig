@@ -356,6 +356,7 @@ test {
     _ = rounds;
     _ = trial;
     _ = @import("src/budget.zig");
+    _ = @import("src/chances.zig");
     _ = @import("src/engram.zig");
     _ = @import("src/start.zig");
     _ = forms;
