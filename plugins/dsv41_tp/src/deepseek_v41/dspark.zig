@@ -394,7 +394,6 @@ fn layerStages(sc: *Scope, m: *Model, states: []const *State, emb: A, copies: A)
         if (si + 1 == stages.len) {
             x = try dsv41.hcExpand(sc, mid.x1, mixed, &sf);
             try dsv41.asyncEvalAll(&.{ x, sf.pre });
-            trial.note(.draft_layers);
             return dsv41.hcCollapse(sc, x, sf.pre);
         }
         const next = try dsv41.hcExpandNormLaunch(sc, m, mid.x1, mixed, &sf, sf.pre, stages[si + 1].attn_norm, eps);
