@@ -1888,7 +1888,8 @@ pub fn warmLone(m: *Dsv41Model) !void {
     log.info("[dsv41] one row's attention: its texts made in {d} ms, splits asked for first: {s}, those without a key left out: {s}\n", .{ crt.monotonicMs() - start, onOff(m.dec.made.first), onOff(m.dec.made.live) });
 }
 
-/// Compiles the launches of narrow.zig over zeros, for each count of rows they serve. One that cannot be made fails the load.
+/// Compiles the launches of narrow.zig and the experts' over zeros, for each count of rows that narrow.zig serves. One that cannot be made fails the
+/// load.
 pub fn warmRows(m: *Dsv41Model) !void {
     if (!narrow.on() or !mlx.streamIsGpu(m.s)) return;
     const start = crt.monotonicMs();
@@ -1936,6 +1937,11 @@ fn makeRows(m: *Dsv41Model, ly: *const Layer, rows: usize, all: bool) !usize {
         try evalAll(&.{y});
         n += 1;
     };
+    const picks = try sc.zeros(&.{ R, ci(ly.top_k) }, .uint32);
+    if (try moeFused(&sc, m, ly, try sc.zeros(&.{ R, D }, m.act), picks, try sc.zeros(&.{ R, ci(ly.top_k) }, .float32))) |y| {
+        try evalAll(&.{y});
+        n += 1;
+    }
     return n;
 }
 

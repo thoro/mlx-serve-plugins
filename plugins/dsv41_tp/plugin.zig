@@ -2005,6 +2005,10 @@ test "dsv41_tp prompt tail: its router and output product, in a pass of its own 
     try rows_test.tails(Driven, fixture.v41ReleaseFiles);
 }
 
+test "dsv41_tp rows: experts read once at 3, 4 and 6 rows give the words of the other launches, whatever rows pick the same ones" {
+    try rows_test.experts(Driven, fixture.v41ReleaseFiles);
+}
+
 test "dsv41_tp rows: several users' projections on the words of each row's lone step" {
     try rows_test.users(Driven, fixture.v41ReleaseFiles);
 }

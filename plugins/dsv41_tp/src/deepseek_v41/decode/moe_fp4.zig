@@ -1,6 +1,7 @@
 //! A tensor rank's MoE over a round's rows: MXFP4 routed experts and an MXFP8 shared one. Up to four rows take a gate/up
 //! and a down launch that go row by row. More rows take the twin launches, which go expert by expert and read each routed
-//! expert once, with the first two's products, sums and rounding.
+//! expert once, with the first two's products, sums and rounding. At 3, 4 and 6 rows the gate/up is a launch of its own that
+//! reads each expert once and needs no plan (`runOnce`), in the same words.
 //! copied_from: mlx-serve src/plugins/deepseek_v41/decode/moe_fp4.zig at 60ae12c3 (trimmed).
 
 const std = @import("std");
@@ -40,7 +41,9 @@ pub const twin_rows = 64;
 pub const twin_from = 5;
 const twin_threads = 256;
 
-const TWIN_HEADER = HEADER ++ kernelSource("plugins/deepseek_v41/kernels/dec_moe_fp4_twin_header.metal");
+pub const TWIN_HEADER = HEADER ++ kernelSource("plugins/deepseek_v41/kernels/dec_moe_fp4_twin_header.metal");
+/// By bradleypeters (CommunityServe/plugins#142): `UP_SOURCE` with each routed expert read once, and no plan before it.
+pub const ONCE_UP_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_moe_fp4_once_up.metal");
 const TWIN_PLAN_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_moe_fp4_twin_plan.metal");
 const TWIN_UP_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_moe_fp4_twin_up.metal");
 const PACK_SOURCE = kernelSource("plugins/deepseek_v41/kernels/dec_moe_fp4_twin_pack.metal");
@@ -71,16 +74,18 @@ pub const Kernels = struct {
     down_twins: mlx.mlx_fast_metal_kernel,
     /// `DOWN_RING_SOURCE`.
     down_ring: mlx.mlx_fast_metal_kernel,
+    /// `ONCE_UP_SOURCE`.
+    once_up: mlx.mlx_fast_metal_kernel,
     lim: A,
 
     pub fn deinit(self: Kernels) void {
-        inline for (.{ self.up, self.down, self.twin_plan, self.twin_up, self.twin_down, self.twin_sum, self.pack, self.packed_up, self.down_twins, self.down_ring }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        inline for (.{ self.up, self.down, self.twin_plan, self.twin_up, self.twin_down, self.twin_sum, self.pack, self.packed_up, self.down_twins, self.down_ring, self.once_up }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
         _ = mlx.mlx_array_free(self.lim);
     }
 };
 
 pub fn build(limit: f32) !Kernels {
-    var ks: [10]mlx.mlx_fast_metal_kernel = undefined;
+    var ks: [11]mlx.mlx_fast_metal_kernel = undefined;
     var made: usize = 0;
     errdefer for (ks[0..made]) |k| {
         _ = mlx.mlx_fast_metal_kernel_free(k);
@@ -95,6 +100,7 @@ pub fn build(limit: f32) !Kernels {
         .{ "dsv41tp_dec_moe_fp4_pack", &[_][*:0]const u8{"x"}, "out", PACK_SOURCE, "" },
         .{ "dsv41tp_dec_moe_fp4_packed_up", &(TWIN_UP_INS ++ [_][*:0]const u8{"interleaved"}), "out", PACKED_UP_SOURCE, TWIN_HEADER },
         .{ "dsv41tp_dec_moe_fp4_down_twins", &DOWN_INS, "out", DOWN_TWINS_SOURCE, HEADER },
+        .{ "dsv41tp_dec_moe_fp4_once_up", &UP_INS, "out", ONCE_UP_SOURCE, TWIN_HEADER },
     };
     inline for (specs) |sp| {
         ks[made] = try dsv41.buildKernel(sp[0], sp[1], &.{sp[2]}, sp[3], sp[4]);
@@ -102,7 +108,7 @@ pub fn build(limit: f32) !Kernels {
     }
     ks[made] = try inside.build("dsv41tp_dec_moe_fp4_down_ring", &DOWN_INS, &.{"out"}, DOWN_RING_SOURCE, HEADER, .{ .rings = &.{"out"} });
     made += 1;
-    return .{ .up = ks[0], .down = ks[1], .twin_plan = ks[2], .twin_up = ks[3], .twin_down = ks[4], .twin_sum = ks[5], .pack = ks[6], .packed_up = ks[7], .down_twins = ks[8], .down_ring = ks[9], .lim = mlx.mlx_array_new_data(&[_]f32{limit}, &[_]c_int{1}, 1, .float32) };
+    return .{ .up = ks[0], .down = ks[1], .twin_plan = ks[2], .twin_up = ks[3], .twin_down = ks[4], .twin_sum = ks[5], .pack = ks[6], .packed_up = ks[7], .down_twins = ks[8], .once_up = ks[9], .down_ring = ks[10], .lim = mlx.mlx_array_new_data(&[_]f32{limit}, &[_]c_int{1}, 1, .float32) };
 }
 
 /// Rows from which the routed gate/up reads its inputs packed by lane.
@@ -122,6 +128,7 @@ fn dims(a: A, axis: usize) usize {
 /// stream) or the shape is not.
 pub fn moeUp(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: Kernels, ly: *const dsv41.Layer, h2: A, idx: A, wts: A) !?A {
     const g = upArgs(m, ly, h2, idx, wts, max_rows) orelse return null;
+    if (servesOnce(g.rows)) return try runOnce(sc, kern, g, h2, idx, wts);
     return try runUp(sc, kern, g.rows, g.k, g.n, g.topk, h2, g.w, g.s, g.sw, g.ss, idx, wts);
 }
 
@@ -170,6 +177,18 @@ pub fn runUp(sc: *dsv41.Scope, kern: Kernels, rows: usize, k: usize, n: usize, t
     try mlx.check(mlx.mlx_fast_metal_kernel_apply(&ov, kern.up, iv, cfg, sc.s));
     var o = mlx.mlx_array_new();
     return sc.res(mlx.mlx_vector_array_get(&o, ov, 0), &o);
+}
+
+/// The rows at which `runOnce` was faster on two M5 Ultra (30 December 2026). 1 and 5 rows showed nothing, 2 lost there, 8 on one Mac.
+pub fn servesOnce(rows: usize) bool {
+    return rows == 3 or rows == 4 or rows == 6;
+}
+
+/// `runUp` with each routed expert read once, in the same words. An expert has a slot a row at most, or takes further passes.
+pub fn runOnce(sc: *dsv41.Scope, kern: Kernels, g: Up, x: A, idx: A, wts: A) !A {
+    return twinLaunch(sc, kern.once_up, &.{ x, g.w, g.s, g.sw, g.ss, idx, wts, kern.lim }, &.{ ci(g.rows), ci(g.topk + 1), ci(g.n) }, .bfloat16, .{ 32 * g.n * (g.topk * g.rows + 1), 1 }, up_threads, &.{
+        .{ "R", g.rows }, .{ "K", g.k }, .{ "N", g.n }, .{ "TOPK", g.topk }, .{ "RG", @min(g.rows, 4) },
+    }, true);
 }
 
 /// Output columns a down threadgroup takes: the fewest whose lanes split a row's K / 32 units evenly (32 / NC lanes a
@@ -283,7 +302,7 @@ fn moeTwin(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: Kernels, ly: *con
     const bank = ly.experts.down.w;
     if (g.experts == 0 or g.experts > 1024 or bank.ctx == null or dims(bank, 0) != g.experts) return null;
     const plan = try runTwinPlan(sc, kern, idx, g, 4);
-    const act = try runTwinUp(sc, kern, g, h, idx, wts, plan);
+    const act = if (servesOnce(g.rows)) try runOnce(sc, kern, g, h, idx, wts) else try runTwinUp(sc, kern, g, h, idx, wts, plan);
     const down = downPass(g.rows);
     const down_plan = if (down.span == 3) try runTwinPlan(sc, kern, idx, g, down.span) else plan;
     const parts = try runTwinDown(sc, kern, d, g, act, idx, down_plan, down);

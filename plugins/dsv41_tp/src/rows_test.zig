@@ -14,6 +14,7 @@ const lone = @import("lone_test.zig");
 const batch_test = @import("batch_test.zig");
 const Rig = batch_test.Rig;
 const digest = @import("draft_test.zig").digest;
+const fp4 = dkern.moe_fp4;
 const testing = std.testing;
 
 const A = mlx.mlx_array;
@@ -108,6 +109,93 @@ pub fn router(comptime P: type, comptime pack: anytype) !void {
         }
     };
     std.debug.print("rows: the router's faults seen in {any} of {d} launches\n", .{ seen, launches });
+    for (seen) |s| try testing.expect(s > 0);
+}
+
+/// Which experts the rows pick: a row's own six all apart, as they come, the same six in another order, or one expert in every slot of every row, which
+/// takes more slots than a pass has.
+const Picks = enum { apart, mixed, alike, one };
+
+/// A rank's experts with every launch written out: the row by row gate/up and `down` up to four rows, the twin launches from five on.
+fn plainExperts(sc: *Scope, kern: fp4.Kernels, ly: *const dsv41.Layer, g: fp4.Up, x: A, idx: A, wts: A, unit: *const dsv41.Split) !A {
+    const y = if (g.rows < fp4.twin_from)
+        try fp4.moeDown(sc, kern, ly, try fp4.runUp(sc, kern, g.rows, g.k, g.n, g.topk, x, g.w, g.s, g.sw, g.ss, idx, wts), idx, unit.pre, unit) orelse return error.Declined
+    else twin: {
+        const dn = fp4.downArgs(ly, g.rows, g.n, g.topk, unit.pre, unit, fp4.twin_rows) orelse return error.Declined;
+        const plan = try fp4.runTwinPlan(sc, kern, idx, g, 4);
+        const parts = try fp4.runTwinDown(sc, kern, dn, g, try fp4.runTwinUp(sc, kern, g, x, idx, wts, plan), idx, plan, fp4.downPass(g.rows));
+        break :twin try fp4.runTwinSum(sc, kern, g.rows, g.topk, dn.n, dn.hc, parts, unit.pre, unit.post, unit.comb);
+    };
+    return sc.reshape(y, &.{ ci(g.rows), d });
+}
+
+/// Gate/up with each expert read once (`moe_fp4.runOnce`), and a rank's whole experts with it, against the other launches (`plainExperts`) for 2 to 9
+/// rows at the release's widths, one rank's half. The clamp is low enough to bite. Planted: a second pass that starts over, the weight of the slot
+/// before, a last slot left out, the column beside; the last one shows in the whole experts at 3, 4 and 6 rows and at no other count.
+pub fn experts(comptime P: type, comptime pack: anytype) !void {
+    var b: lone.Bench(P) = undefined;
+    try b.open(pack);
+    defer b.close();
+    const m = &b.m;
+    const n_experts = 24;
+    const k = 6;
+    const most = 9;
+    var banks = b.scope();
+    defer banks.deinit();
+    var ly = m.layers[0];
+    const gu = try b.fp4(&banks, &.{ n_experts, 2 * lone.wide }, d);
+    const down = try b.fp4(&banks, &.{ n_experts, d }, lone.wide);
+    ly.experts.gu = .{ .w = gu.w, .s = gu.s, .qp = gu.qp };
+    ly.experts.down = .{ .w = down.w, .s = down.s, .qp = down.qp };
+    ly.experts.views = null;
+    ly.shared_gu = try b.fp8(&banks, &.{2 * lone.wide}, d);
+    ly.shared[2] = try b.fp8(&banks, &.{d}, lone.wide);
+    var kern = m.dec.moe_fp4;
+    kern.lim = try banks.keep(mlx.mlx_array_new_data(&[_]f32{0.01}, &[_]c_int{1}, 1, .float32));
+    const faults = .{
+        .{ "for (uint s = u; s < S;) {", "for (uint s = u, z = 0; z < 2; ++z, s = u) {" },
+        .{ "wt[m] = wts[s];", "wt[m] = wts[s > 0 ? s - 1 : 0];" },
+        .{ "for (; s < S && m < uint(RG)", "for (; s < S - 1 && m < uint(RG)" },
+        once_fault,
+    };
+    var wrong: [faults.len]fp4.Kernels = @splat(kern);
+    inline for (faults, &wrong) |f, *w| w.once_up = try dsv41.buildKernel("dsv41tp_dec_moe_fp4_once_up_fault", &fp4.UP_INS, &.{"out"}, comptime dsv41.patched(fp4.ONCE_UP_SOURCE, f[0], f[1]), fp4.TWIN_HEADER);
+    defer for (wrong) |w| {
+        _ = mlx.mlx_fast_metal_kernel_free(w.once_up);
+    };
+    var seen: [faults.len]usize = @splat(0);
+    for (2..most + 1) |n| for (std.enums.values(Picks)) |kind| {
+        if (kind == .apart and n * k > n_experts) continue;
+        errdefer std.debug.print("rows: experts of {d} rows, picks {t}\n", .{ n, kind });
+        var sc = b.scope();
+        defer sc.deinit();
+        var order: [n_experts]u32 = undefined;
+        for (&order, 0..) |*o, e| o.* = @intCast(e);
+        const rnd = b.rnd.random();
+        rnd.shuffle(u32, &order);
+        var picks: [most * k]u32 = undefined;
+        for (0..n) |r| {
+            switch (kind) {
+                .apart => {},
+                .mixed => rnd.shuffle(u32, &order),
+                .alike => rnd.shuffle(u32, order[0..k]),
+                .one => order[0..k].* = @splat(n_experts - 1),
+            }
+            picks[r * k ..][0..k].* = order[if (kind == .apart) r * k else 0..][0..k].*;
+        }
+        const x = try b.bf(&sc, &.{ ci(n), d });
+        const idx = try sc.keep(mlx.mlx_array_new_data(&picks, &[_]c_int{ ci(n), k }, 2, .uint32));
+        const wts = try b.f32s(&sc, &.{ ci(n), k });
+        const unit: dsv41.Split = .{ .pre = try sc.zeros(&.{ ci(n), 1, d }, .bfloat16), .post = try sc.ones(&.{ ci(n), 1 }, .float32), .comb = try sc.zeros(&.{ ci(n), 1, 1 }, .float32) };
+        const g = fp4.upArgs(m, &ly, x, idx, wts, fp4.max_rows) orelse return error.Declined;
+        const want = [_]A{ try fp4.runUp(&sc, kern, g.rows, g.k, g.n, g.topk, x, g.w, g.s, g.sw, g.ss, idx, wts), try plainExperts(&sc, kern, &ly, g, x, idx, wts, &unit) };
+        // The faults first: a launch that left something out would find the right words of `want` in a buffer used again.
+        for (wrong, &seen) |w, *f| f.* += @intFromBool(try lone.differs(want[0..1], &.{try fp4.runOnce(&sc, w, g, x, idx, wts)}) != null);
+        const other = try lone.differs(want[1..], &.{try fp4.fused(&sc, m, wrong[faults.len - 1], &ly, x, idx, wts, &unit, .{ .ctx = null }) orelse return error.Declined});
+        try testing.expectEqual(n == 3 or n == 4 or n == 6, other != null);
+        try lone.expectSame(&want, &.{ try fp4.runOnce(&sc, kern, g, x, idx, wts), try fp4.fused(&sc, m, kern, &ly, x, idx, wts, &unit, .{ .ctx = null }) orelse return error.Declined });
+    };
+    std.debug.print("rows: faults in the experts read once seen in {any} launches\n", .{seen});
     for (seen) |s| try testing.expect(s > 0);
 }
 
@@ -309,24 +397,32 @@ fn projections(sc: *Scope, m: *dsv41.Dsv41Model, ly: *const dsv41.Layer, at: []c
     return out;
 }
 
-/// The kernels of the launches, each with a fault: rows behind the first that read its mix, in the projections and in the router, and halves of an
-/// input block traded.
+/// A planted fault of the experts read once: the column beside.
+const once_fault = .{ "(2 * N) + n0;", "(2 * N) + (n0 ^ 1);" };
+
+/// The kernels of the launches, each with a fault: rows behind the first that read its mix, in the projections and in the router, halves of an
+/// input block traded, and `once_fault`.
 pub const Faulty = struct {
-    pub const Which = enum { projections, router, output };
+    pub const Which = enum { projections, router, output, once };
     projections: mlx.mlx_fast_metal_kernel,
     router: mlx.mlx_fast_metal_kernel,
     output: mlx.mlx_fast_metal_kernel,
+    once: mlx.mlx_fast_metal_kernel,
+    /// No fault: the row by row gate/up in the place of the experts read once. It takes the same launch.
+    plain: mlx.mlx_fast_metal_kernel,
 
     pub fn build() !Faulty {
         return .{
             .projections = try dsv41.buildKernel("dsv41tp_dec_wq_b_model_fault", &dkern.wq_b.INS, &dkern.wq_b.OUTS, comptime dsv41.patched(dkern.wq_b.SOURCE, "zr = z + l * MIX;", "zr = z;"), dkern.wq_b.HEADER),
             .router = try dsv41.buildKernel("dsv41tp_dec_ffn_pre_model_fault", &dsv41.FFN_PRE_INS, &dsv41.FFN_PRE_OUTS, comptime dsv41.patched(dsv41.FFN_PRE_SOURCE, "cp[j] = cpre[l * HC + j]", "cp[j] = cpre[j]"), ""),
             .output = try dsv41.buildKernel("dsv41tp_dec_wo_b_rows_model_fault", &dkern.wo_b_rows.INS, &.{"y"}, comptime dsv41.patched(dkern.wo_b_rows.SOURCE, "xs[i / 4][i % 4]", "xs[1 - i / 4][i % 4]"), kit.blocks.qmm.mxfp8_qmv.HEADER),
+            .once = try dsv41.buildKernel("dsv41tp_dec_moe_fp4_once_up_model_fault", &fp4.UP_INS, &.{"out"}, comptime dsv41.patched(fp4.ONCE_UP_SOURCE, once_fault[0], once_fault[1]), fp4.TWIN_HEADER),
+            .plain = try dsv41.buildKernel("dsv41tp_dec_moe_fp4_up_model", &fp4.UP_INS, &.{"out"}, fp4.UP_SOURCE, fp4.TWIN_HEADER),
         };
     }
 
     pub fn deinit(f: Faulty) void {
-        for ([_]mlx.mlx_fast_metal_kernel{ f.projections, f.router, f.output }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
+        for ([_]mlx.mlx_fast_metal_kernel{ f.projections, f.router, f.output, f.once, f.plain }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
     }
 
     pub fn plant(f: Faulty, dec: *dsv41.Dec, which: Which) void {
@@ -337,20 +433,34 @@ pub const Faulty = struct {
                 dec.ffn_pre_rows = f.router;
             },
             .output => dec.wo_b_rows = f.output,
+            .once => dec.moe_fp4.once_up = f.once,
         }
     }
 
-    /// `run` with each fault in place shows it exactly where its launch serves `rows` rows of `slots` requests: so the launch ran there, and
-    /// nowhere else. The fixture's widths take the text of all shapes, a lone row too, so no lone step may run inside `run`.
+    /// Whether the launch serves `rows` rows of `slots` requests.
+    pub fn serves(which: Which, rows: usize, slots: usize) bool {
+        return switch (which) {
+            // One user's rounds had the fused projections before, at every count.
+            .projections => slots == 1 or narrow.users(rows, slots),
+            .router => narrow.router(rows, slots),
+            .output => narrow.output(rows, slots),
+            .once => rows == 3 or rows == 4 or rows == 6,
+        };
+    }
+
+    /// `run` with the row by row gate/up gives the same words, and with each fault in place shows it exactly where its launch serves `rows` rows of
+    /// `slots` requests: so the launch ran there, and nowhere else. The fixture's widths take the text of all shapes, a lone row too, so no lone step may
+    /// run inside `run`.
     fn check(f: Faulty, mdl: *dsv41.Dsv41Model, rows: usize, slots: usize, want: u64, context: anytype) !void {
         const right = mdl.dec;
         defer mdl.dec = right;
-        // One user's rounds had the fused projections before, at every count.
-        for (std.enums.values(Which), [_]bool{ slots == 1 or narrow.users(rows, slots), narrow.router(rows, slots), narrow.output(rows, slots) }) |which, runs| {
+        mdl.dec.moe_fp4.once_up = f.plain;
+        try testing.expectEqual(want, try context.run());
+        for (std.enums.values(Which)) |which| {
             errdefer std.debug.print("rows: a fault in the {t} of {d} rows of {d}\n", .{ which, rows, slots });
             mdl.dec = right;
             f.plant(&mdl.dec, which);
-            try testing.expectEqual(runs, want != try context.run());
+            try testing.expectEqual(serves(which, rows, slots), want != try context.run());
         }
     }
 };

@@ -78,6 +78,10 @@ pub fn Bench(comptime P: type) type {
             return .{ .w = w, .s = s, .qp = .{ .bits = if (four) 4 else 8, .group_size = 32, .mode = if (four) .mxfp4 else .mxfp8 } };
         }
 
+        pub fn fp4(b: *Self, sc: *Scope, lead: []const c_int, k: c_int) !dsv41.Lin {
+            return b.quantized(sc, lead, k, true);
+        }
+
         pub fn fp8(b: *Self, sc: *Scope, lead: []const c_int, k: c_int) !dsv41.Lin {
             return b.quantized(sc, lead, k, false);
         }

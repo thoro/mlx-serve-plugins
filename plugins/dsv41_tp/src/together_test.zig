@@ -442,7 +442,7 @@ pub fn forms(comptime P: type, comptime pack: anytype) !void {
             try bad.run(0, m);
             const at = Steps(P).struck;
             try testing.expectEqualSlices(u64, want.left[0][0..at], bad.left[0][0..at]);
-            try testing.expectEqual(narrow.users(n, n), want.left[0][at] != bad.left[0][at]);
+            try testing.expectEqual(Faulty.serves(which, n, n), want.left[0][at] != bad.left[0][at]);
             try testing.expectEqual(6, bad.tally[0].group.taken);
         };
     }
