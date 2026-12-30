@@ -155,7 +155,7 @@ fn mixPairs(comptime name: [:0]const u8, comptime unroll: []const u8) l.Kernel {
     ,
         \\  if (live) {
         \\    const int d = k0 + mc - jh * D;
-        \\    const float2 yy(float(y[r * D + d]), float(y[r * D + d + 1])), nn(y_norm[d], y_norm[d + 1]);
+        \\    const float2 yy = float2(float(y[r * D + d]), float(y[r * D + d + 1])), nn = float2(y_norm[d], y_norm[d + 1]);
         \\    v = fma(float2(gate), nn * (yy * yinv[mr]), *(const device float2*)(stream_in + r * K + k0 + mc));
         \\    *(device float2*)(stream + r * K + k0 + mc) = v;
         \\  }
