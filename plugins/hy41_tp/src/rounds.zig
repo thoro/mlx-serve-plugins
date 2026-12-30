@@ -672,18 +672,24 @@ pub const Rounds = struct {
     /// and the GPU goes on from there; false if it cannot, and nothing has begun.
     fn draft(r: *Rounds, g: *Graph, fs: []const *const abi.Forward, lanes: []const *Lane, kept: ?[]const Kept, draws: ?*drawing.Chain) !bool {
         const layers = r.d.layers.len;
-        const from = try g.a.alloc(drafter.Source, lanes.len);
+        // With `kept` a lane's own picks can say that nothing begins, which the other rank would not know of lanes that it leaves out.
+        const share = if (kept == null) drafter.Share.of(r.t.tp, lanes.len) else null;
+        forms.count.halved += @intFromBool(share != null);
+        const own_lanes = if (share) |s| lanes[s.from..s.to] else lanes;
+        const own_fs = if (share) |s| fs[s.from..s.to] else fs;
+        const from = try g.a.alloc(drafter.Source, own_lanes.len);
         defer g.a.free(from);
-        const histories = try g.a.alloc(A, lanes.len * layers);
+        const histories = try g.a.alloc(A, own_lanes.len * layers);
         defer g.a.free(histories);
         const first = try g.a.alloc(i32, lanes.len);
         defer g.a.free(first);
-        const less = try g.a.alloc(A, lanes.len * layers);
+        for (first, lanes) |*id, l| id.* = @intCast(l.ids[0]);
+        const less = try g.a.alloc(A, own_lanes.len * layers);
         defer g.a.free(less);
-        const spans = try g.a.alloc(Span, lanes.len * layers);
+        const spans = try g.a.alloc(Span, own_lanes.len * layers);
         defer g.a.free(spans);
-        const table = if (kept == null) try r.places(g, lanes, spans) else null;
-        for (lanes, fs, from, first, 0..) |l, f, *source, *id, k| {
+        const table = if (kept == null) try r.places(g, own_lanes, spans) else null;
+        for (own_lanes, own_fs, from, 0..) |l, f, *source, k| {
             const t = r.trails.getPtr(l.slot).?;
             const row = t.row(l.at).?;
             const own = histories[k * layers ..][0..layers];
@@ -714,7 +720,6 @@ pub const Rounds = struct {
                 source.kept = x[k].n;
                 source.less = less[k * layers ..][0..layers];
             }
-            id.* = @intCast(l.ids[0]);
         }
         // Before all else: MLX copies a cache whole when the next forward appends to it while a draft still holds it.
         try ops.asyncMany(histories);
@@ -724,7 +729,7 @@ pub const Rounds = struct {
             for (ids, xs) |*id, x| id.* = x.next;
             break :next try g.concat(ids, 0);
         } else try g.fromSlice(i32, first, &.{@intCast(lanes.len)});
-        const out = try drafter.draftWith(&r.d, &r.t, g, from, next, draftsEach(lanes.len, r.d.facts.block - 1), draws);
+        const out = try drafter.draftWith(&r.d, &r.t, g, from, next, draftsEach(lanes.len, r.d.facts.block - 1), share, draws);
         if (draws) |x| try x.submit(g);
         // Read by the host as they lie.
         const made: drafter.Drafts = .{ .ids = try g.contiguous(out.ids), .sure = try g.contiguous(out.sure) };

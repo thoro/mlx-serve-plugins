@@ -1476,6 +1476,44 @@ fn placing(b: *Bench, host: bool) !void {
     }
 }
 
+/// Rounds of few, of many and of an odd number: each request's drafts are those that the drafter makes for it alone.
+fn halving(b: *Bench) !void {
+    var r: Run = undefined;
+    try open(&r, b, everyone.len, 40);
+    defer r.end();
+    try r.trust();
+    for ([_]usize{ 5, 12, 13, 17, 29, 32, 32 }) |n| {
+        try testing.expect(try r.play(.{ .who = everyone[0..n] }));
+        for (everyone[0..n]) |u| {
+            const x = r.m.rounds.?.trails.get(r.slots[u]).?.begun.?;
+            const each: usize = @intCast(ops.shape(x.made.ids)[1]);
+            try ops.eval(x.made.ids);
+            try ops.eval(x.made.sure);
+            const ids = (mlx.mlx_array_data_int32(x.made.ids) orelse return error.NoData)[x.row * each ..][0..each];
+            const sure = (mlx.mlx_array_data_float32(x.made.sure) orelse return error.NoData)[x.row * each ..][0..each];
+            b.seen.update(std.mem.sliceAsBytes(ids));
+            b.seen.update(std.mem.sliceAsBytes(sure));
+            for (ids, r.texts[u].guesses[r.at[u]][0..each]) |id, want| try testing.expectEqual(want, @as(u32, @intCast(id)));
+        }
+    }
+}
+
+test "hy41_tp draft halves: from twelve requests on each rank reads half of the blocks, and all drafts are those of a block alone" {
+    defer drafter.halves_from = null;
+    for ([_]bool{ true, false }) |on| {
+        var p: Pair = .{ .job = &halving };
+        try p.open(.{ .drafts = true }, null);
+        defer p.close();
+        drafter.halves_from = if (on) drafter.many else null;
+        const was = forms.count.halved;
+        try p.both();
+        const n = forms.count.halved - was;
+        // Six rounds on each rank.
+        try testing.expect(if (on) n >= 12 and n % 2 == 0 else n == 0);
+        try testing.expectEqual(p.ranks[0].seen.final(), p.ranks[1].seen.final());
+    }
+}
+
 test "hy41_tp places: a group drafts the same from the host's places and from the GPU's" {
     const was = forms.own();
     defer forms.set(was);
@@ -3164,14 +3202,21 @@ test "hy41_tp drawn: every word a sampled group commits has the plain step's cha
 
 test "hy41_tp drawn: every word of a larger group whose drafts were begun at the end of the round before has the plain step's chances, and the ranks agree" {
     defer forms.set(forms.every);
+    defer drafter.halves_from = null;
     const mask = forms.every | forms.drawn;
-    var pair: Pair = .{ .job = &StepLaw.ahead };
-    forms.set(mask);
-    try pair.open(.{ .drafts = true }, null);
-    defer pair.close();
-    forms.set(mask);
-    try pair.both();
-    try testing.expectEqual(pair.ranks[0].seen.final(), pair.ranks[1].seen.final());
+    // Each rank drafts for all, then each for half of them.
+    for ([_]?usize{ null, 5 }) |from| {
+        var pair: Pair = .{ .job = &StepLaw.ahead };
+        forms.set(mask);
+        try pair.open(.{ .drafts = true }, null);
+        defer pair.close();
+        forms.set(mask);
+        drafter.halves_from = from;
+        const was = forms.count.halved;
+        try pair.both();
+        try testing.expectEqual(from != null, forms.count.halved > was);
+        try testing.expectEqual(pair.ranks[0].seen.final(), pair.ranks[1].seen.final());
+    }
 }
 
 test "hy41_tp drawn: every word of one, two and four requests through step_group, including begun drafts" {
