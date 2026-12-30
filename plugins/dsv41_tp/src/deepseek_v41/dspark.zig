@@ -287,7 +287,7 @@ pub fn canFree(m: *const Model, st: *const State, n: usize) bool {
 pub fn freeAfter(sc: *Scope, best: A, drafts: []const u32, n0: usize) !Free {
     var want: [round.max_drafts + 1]i32 = undefined;
     for (drafts, want[0..drafts.len]) |d, *w| w.* = ci(d);
-    want[drafts.len] = -2; // no pick: the last row never agrees
+    want[drafts.len] = -3; // neither a pick nor a host draw (-1) or failed row (-2)
     const rows = drafts.len + 1;
     const flat = try sc.reshape(best, &.{ci(rows)});
     const same = try sc.op2(mlx.mlx_equal, flat, try sc.ints(want[0..rows], &.{ci(rows)}));
@@ -297,7 +297,7 @@ pub fn freeAfter(sc: *Scope, best: A, drafts: []const u32, n0: usize) !Free {
 
 /// `submit` for a lone request whose next token is still on the GPU. The rows of `st`'s open verify all go into the
 /// windows first: those past the kept ones lie in the ring's slack.
-pub fn submitFree(m: *Model, gpa: std.mem.Allocator, st: *State, free: Free, B: usize) !A {
+pub fn submitFree(m: *Model, gpa: std.mem.Allocator, st: *State, free: Free, B: usize, plan: ?*const drawn.Plan) !A {
     const v = &st.verify.?;
     if (v.main.ctx != null) {
         var sc = Scope.init(gpa, m.s);
@@ -306,7 +306,7 @@ pub fn submitFree(m: *Model, gpa: std.mem.Allocator, st: *State, free: Free, B: 
         try st.evalDrafter();
         dsv41.hold(&v.main, none);
     }
-    const picked = try propose(m, gpa, &.{st}, &.{0}, B, free, null);
+    const picked = try propose(m, gpa, &.{st}, &.{0}, B, free, plan);
     errdefer _ = mlx.mlx_array_free(picked);
     try dsv41.asyncEvalAll(&.{picked});
     return picked;
@@ -534,9 +534,12 @@ fn pickWith(sc: *Scope, m: *const Model, h: A, first: A, gather: *const fn (A) a
     if (plan == null and N == 1 and B == 5) {
         if (kernels) |mk| return mk.chain(sc, m, scores2d, h, first, gather);
     }
+    var chain: ?drawn.Chain = if (plan) |p| try .init(sc, p, part) else null;
+    if (chain) |*c| {
+        if (m.batch.fusedDraw(c.s.n)) |f| return f.chain(sc, m, c, scores2d, h, first, N, B, gather);
+    }
     const logits = try sc.reshape(scores2d, &shape);
     const hidden = try sc.reshape(try sc.astype(h, .float32), &shape);
-    var chain: ?drawn.Chain = if (plan) |p| try .init(sc, p, part) else null;
     var cur = first;
     var out: [round.max_drafts]A = undefined;
     for (out[0..B], 0..) |*o, k| {
@@ -568,7 +571,7 @@ fn pickWith(sc: *Scope, m: *const Model, h: A, first: A, gather: *const fn (A) a
 
 /// Compile all five positions during loading. Duplicate this rank's local
 /// result so the probe can never take part in a production collective.
-fn localGather(x: A) !A {
+pub fn localGather(x: A) !A {
     const s = mlx.gpuStream();
     defer _ = mlx.mlx_stream_free(s);
     var sc = Scope.init(std.heap.c_allocator, s);

@@ -43,7 +43,7 @@ const fixture = @import("src/deepseek_v4/fixture.zig");
 pub const config = @import("config.zig");
 
 /// Shown at install and in Settings.
-pub const version = "0.6.19";
+pub const version = "0.6.20";
 
 pub const plugin = kit.sdk.Plugin{
     .name = "dsv41_tp",
@@ -155,6 +155,8 @@ const Ahead = struct {
     width: usize = 0,
     picked: A = .{ .ctx = null },
     proposals: drawn.Store = .{},
+    /// A group can also have only one continuing lane.
+    solo: bool = false,
     /// The token and place the GPU drafted from, where it went ahead of the host.
     free: dspark.Free = .{},
     /// `free`'s drafts wait for their round.
@@ -172,6 +174,7 @@ const Ahead = struct {
         a.free.clear();
         if (a.sent) gap.counts().drafts.thrown += 1;
         a.sent = false;
+        a.solo = false;
         a.n = 0;
     }
 
@@ -366,7 +369,7 @@ fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
         };
         // The other rank asks behind its own load, and would wait for an answer.
         var unread: Verdict = .ok;
-        _ = agreeOnFloors(.lost, &unread) catch {};
+        _ = agreeOnFloors(.lost, false, &unread) catch {};
         return null;
     };
     shareFloors(m, out) catch |e| {
@@ -420,9 +423,11 @@ const Floors = enum(i32) {
 
 /// Both ranks' `Floors`, and a refusal where a load failed. A floor is a gather more in a step, so both ranks have to share or neither: the lesser of the
 /// two words holds for both, and where they differ in what they allow, the log of each says which rank it was and why. `rank`: that one.
-fn agreeOnFloors(mine: Floors, out: *Verdict) !struct { to: Floors, rank: ?usize = null } {
+fn agreeOnFloors(mine: Floors, can_fuse: bool, out: *Verdict) !struct { to: Floors, rank: ?usize = null, fused: bool = false } {
     var row: [check_words]i32 = @splat(0);
     row[0] = check_magic;
+    // Both ranks must have run and checked the fused chain and settlement.
+    row[check_words - 2] = @intFromBool(can_fuse);
     row[check_words - 1] = @backingInt(mine);
     var all: [2 * check_words]i32 = undefined;
     try gatherWords(&row, &all);
@@ -433,10 +438,11 @@ fn agreeOnFloors(mine: Floors, out: *Verdict) !struct { to: Floors, rank: ?usize
         out.* = Verdict.refuse(.failed, "dsv41_tp: the load failed on one of the Macs (its log says why)");
         return .{ .to = .lost };
     }
+    const fused = all[check_words - 2] == 1 and all[2 * check_words - 2] == 1;
     const less: usize = @intFromBool(@backingInt(said[1]) < @backingInt(said[0]));
-    if (said[0].both() == said[1].both()) return .{ .to = said[less] };
+    if (said[0].both() == said[1].both()) return .{ .to = said[less], .fused = fused };
     std.log.warn("dsv41_tp: one user's token: rank {d} {s}", .{ less, said[less].why() });
-    return .{ .to = said[less], .rank = less };
+    return .{ .to = said[less], .fused = fused, .rank = less };
 }
 
 /// Behind the load: the ranks use of the head's short way (`dspark.shortHead`) what both can.
@@ -446,7 +452,12 @@ fn shareFloors(m: *Model, out: *Verdict) !void {
 
 fn shareAs(m: *Model, mine: Floors, out: *Verdict) !void {
     const part = &m.mdl.head_part;
-    const agreed = try agreeOnFloors(mine, out);
+    const agreed = try agreeOnFloors(mine, m.mdl.batch.draw_fused != null, out);
+    if (!agreed.fused) {
+        if (m.mdl.batch.draw_fused) |*f| f.deinit();
+        m.mdl.batch.draw_fused = null;
+    }
+    if (drawn.on()) kit.log.info("dsv41_tp: kernels that draw drafts for up to four requests: {s}\n", .{if (agreed.fused) "on" else "off, MLX's graph on both Macs"});
     part.shares = agreed.to == .shared;
     if (agreed.to.both() == .neither) dsv41.dropUpper(m.mdl);
     // The load made the texts of what this rank can by itself.
@@ -912,7 +923,7 @@ fn draftWidth(m: *const Model, slots: usize) usize {
 /// The host can mix copies, stage drafts and plain tokens in one verify. Compact just the stage
 /// inputs, then put every block back in host order for the single trunk pass. Returns how many requests the stages drafted for in here.
 fn openRounds(m: *Model, fs: []const abi.Forward, rounds: []Round, results: []A, greedy_mask: ?A, work: *drawn.Work) !usize {
-    const draw = greedy_mask != null and drawn.serves(fs.len);
+    const draw = greedy_mask != null and drawn.on();
     var plan: drawn.Plan = .{ .store = &work.late };
     var sources: [round.max_slots]?drawn.Source = @splat(null);
     if (draw) std.mem.swap(drawn.Store, &m.ahead.proposals, &work.early);
@@ -939,6 +950,8 @@ fn openRounds(m: *Model, fs: []const abi.Forward, rounds: []Round, results: []A,
             const request = if (draw and f.suppress_mask.ctx == greedy_mask.?.ctx) drawn.Request.init(st, lawOf(f), f.stop_ids.slice()) else null;
             if (m.ahead.place(slot, st.n, r.ids[0], width)) |i| {
                 if (request) |req| source.* = work.early.find(i, req);
+                work.verify.gpu = fs.len == 1 and source.* != null and m.ahead.solo and st.late.items.len == 0 and
+                    m.first.begun.late == null and m.together.begun.late == null and gap.on().freed and dspark.canFree(m.mdl, st, st.n);
                 ready[i] = &r.block;
                 early += 1;
                 continue;
@@ -971,6 +984,7 @@ fn openRounds(m: *Model, fs: []const abi.Forward, rounds: []Round, results: []A,
         r.drawing = src != null;
         if (r.drafted) {
             const n = round.allowed(r.block.ids[0..r.block.n], f.accept_cap, f.stop_ids.slice());
+            if (n != width) work.verify.gpu = false;
             all_of.* = n;
             r.block.n = round.worth(&r.block, n, r.calibration(), f.round_ms.slice());
         } else all_of.* = r.block.n;
@@ -1000,7 +1014,7 @@ fn openRounds(m: *Model, fs: []const abi.Forward, rounds: []Round, results: []A,
         at += block.ids.len;
     }
     if (greedy_mask != null and round_gaps.on()) {
-        round_gaps.load = .{ .slots = fs.len, .rows = at, .early = early, .late = count };
+        round_gaps.load = .{ .slots = fs.len, .rows = at, .reused = early, .late = count };
         for (rounds, fs) |*r, *f| {
             if (r.drawing) {
                 round_gaps.load.offered += r.block.n;
@@ -1019,7 +1033,10 @@ fn openRounds(m: *Model, fs: []const abi.Forward, rounds: []Round, results: []A,
         mask = try work.masks(&sc, fs, blocks[0..fs.len], m.mdl.vocab);
         break;
     };
-    if (work.verify.count != 0) m.mdl.batch.proposals = &work.verify;
+    if (work.verify.count != 0) {
+        work.verify.fused = m.mdl.batch.fusedDraw(work.verify.count);
+        m.mdl.batch.proposals = &work.verify;
+    }
     defer m.mdl.batch.proposals = null;
     try batch.verify(m.mdl, gpa, blocks[0..fs.len], results, mask);
     return count;
@@ -1069,7 +1086,7 @@ fn roundLost(m: *Model, rounds: []const Round, e: anyerror) Verdict {
     m.ahead.clear();
     m.letGo();
     for (rounds) |*r| m.fail(r.slot);
-    std.log.err("dsv41_tp: the draft round failed: {t}", .{e});
+    kit.log.err("dsv41_tp: the draft round failed: {t}\n", .{e});
     return Verdict.named(.failed, @errorName(e));
 }
 
@@ -1213,7 +1230,7 @@ fn draftStepGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.Forward
         const eligible = for (fs[0..n]) |*f| {
             if (drawBlocker(f, mask) == null) break true;
         } else false;
-        if (!eligible or !drawn.serves(n)) return Verdict.refuse(.unsupported, "dsv41_tp: greedy slots must share a suppress mask");
+        if (!eligible or !drawn.on()) return Verdict.refuse(.unsupported, "dsv41_tp: greedy slots must share a suppress mask");
     }
     if (m.n_open != 0) return Verdict.refuse(.failed, "dsv41_tp: a verify is still open");
     const served = groupServed(m, fs[0..n]);
@@ -1373,7 +1390,11 @@ fn stepRounds(m: *Model, fs: []const abi.Forward, outs: []abi.ForwardOut) !void 
     defer for (ids) |id| {
         _ = mlx.mlx_array_free(id);
     };
-    const sent = try draftFreed(m, rounds, ids[0]);
+    // Only a drawn block awaiting host settlement lacks its final picks.
+    // A filter can still leave a row open. Discard that start below.
+    const gpu = work.verify.gpu;
+    const sent = fs.len == 1 and (gpu or !rounds[0].drawing) and
+        try draftFreed(m, &rounds[0], ids[0], &fs[0]);
     try dsv41.evalAll(ids);
     round_gaps.mark(.trunk);
     var accepted: [round.max_slots]u32 = undefined;
@@ -1389,7 +1410,7 @@ fn stepRounds(m: *Model, fs: []const abi.Forward, outs: []abi.ForwardOut) !void 
         if (w < 0) break i;
     } else rows;
     if (m.mdl.batch.draws.sampled) try m.mdl.batch.draws.settle(gpa, m.mdl, words[0..rows]);
-    const refused = if (work.verify.count != 0) blk: {
+    const refused = if (!gpu and work.verify.count != 0) blk: {
         var sc = dsv41.Scope.init(gpa, m.s);
         defer sc.deinit();
         break :blk try work.verify.settle(&sc, &m.mdl.head_part, words[0..rows], dsv41.clusterHooks().tp_gather orelse return error.DsvTpNotJoined);
@@ -1427,7 +1448,8 @@ fn stepRounds(m: *Model, fs: []const abi.Forward, outs: []abi.ForwardOut) !void 
         if (late == 0) m.mdl.batch.price.ran(fs.len, rows, ns);
     }
     if (round_gaps.counting()) {
-        round_gaps.load.refused = refused;
+        round_gaps.load.early = @intFromBool(sent);
+        round_gaps.load.refused = if (gpu) @intFromBool(accepted[0] < rounds[0].block.n) else refused;
         for (rounds, accepted[0..fs.len]) |*r, n| {
             round_gaps.load.tokens += 1 + n;
             if (r.drawing) round_gaps.load.kept += n;
@@ -1438,18 +1460,28 @@ fn stepRounds(m: *Model, fs: []const abi.Forward, outs: []abi.ForwardOut) !void 
 
 /// The drafts of a lone request's next round go out behind its trunk, whose picks are `best`: both ranks work the accept count out on
 /// the GPU, and no host reads anything in between. Whether they went.
-fn draftFreed(m: *Model, rounds: []const Round, best: A) !bool {
-    const r = &rounds[0];
-    // A round that read none of its drafts: a plain step comes next, as in `draftAhead`.
-    if (rounds.len != 1 or !r.drafted or r.block.n == 0 or !dspark.canFree(m.mdl, r.st, r.st.verify.?.n0)) return false;
+fn draftFreed(m: *Model, r: *const Round, best: A, f: *const abi.Forward) !bool {
+    // A round that read none of its drafts: a plain step comes next, as in `draftAhead`. Behind a copy the host mostly copies again.
+    if (!r.drafted or r.block.n == 0 or !dspark.canFree(m.mdl, r.st, r.st.verify.?.n0)) return false;
     gap.counts().drafts.could += 1;
     if (!gap.on().freed) return false;
     const a = &m.ahead;
     var sc = dsv41.Scope.init(gpa, m.s);
     defer sc.deinit();
-    const free = try dspark.freeAfter(&sc, best, r.ids[1..][0..r.block.n], r.st.verify.?.n0);
+    const n0 = r.st.verify.?.n0;
+    var free = try dspark.freeAfter(&sc, best, r.ids[1..][0..r.block.n], n0);
+    // Preserve MLX's negative indexing on discarded starts (-1 takes the
+    // last embedding), including for Metal kernels that index by unsigned id.
+    if (m.mdl.batch.draws.sampled) free.id = try sc.op2(mlx.mlx_remainder, free.id, try sc.i(@intCast(m.mdl.vocab)));
     const width = draftWidth(m, 1);
-    a.picked = try dspark.submitFree(m.mdl, gpa, r.st, free, width);
+    var plan: drawn.Plan = .{ .store = &a.proposals };
+    // Recover q immediately after a miss, even though this block was greedy.
+    if (drawn.on()) if (drawn.Request.init(r.st, lawOf(f), f.stop_ids.slice())) |req| {
+        plan.add(0, req);
+        plan.store.keys[0].start = n0 + 1;
+        try plan.fromFree(&sc, free.pos, 1 + r.block.n, width);
+    };
+    a.picked = try dspark.submitFree(m.mdl, gpa, r.st, free, width, plan.active());
     dsv41.hold(&a.free.id, free.id);
     dsv41.hold(&a.free.pos, free.pos);
     a.width = width;
@@ -1463,6 +1495,8 @@ fn draftFreed(m: *Model, rounds: []const Round, best: A) !bool {
 fn takeFreed(m: *Model, f: *const abi.Forward, r: *const Round, out: *const abi.ForwardOut) void {
     const next = out.round.next_token;
     if (std.mem.indexOfScalar(u32, f.stop_ids.slice(), next) != null) return m.ahead.clear();
+    if (m.ahead.proposals.n != 0) m.ahead.proposals.keys[0].start = r.st.n;
+    m.ahead.solo = true;
     m.ahead.lanes[0] = .{ .slot = r.slot, .pos = r.st.n, .first = next };
     m.ahead.n = 1;
 }
@@ -1474,6 +1508,7 @@ fn draftAhead(m: *Model, fs: []const abi.Forward, rounds: []const Round, outs: [
     if (rounds.len == 1 and (!rounds[0].drafted or rounds[0].block.n == 0)) return;
     const a = &m.ahead;
     var plan: drawn.Plan = .{ .store = &a.proposals };
+    a.solo = rounds.len == 1;
     var states: [round.max_slots]*dsv41.State = undefined;
     var first: [round.max_slots]u32 = undefined;
     for (fs, rounds, outs) |*f, *r, *out| {
@@ -1481,7 +1516,7 @@ fn draftAhead(m: *Model, fs: []const abi.Forward, rounds: []const Round, outs: [
         if (std.mem.indexOfScalar(u32, f.stop_ids.slice(), next) != null) continue;
         // A copy in this round may return to the stage head in the next.
         // Its greedy lane already runs here, so prepare both together.
-        if (drawn.serves(fs.len) and f.accept_cap > 0 and f.suppress_mask.ctx == fs[0].suppress_mask.ctx) {
+        if (drawn.on() and f.accept_cap > 0 and f.suppress_mask.ctx == fs[0].suppress_mask.ctx) {
             if (drawn.Request.init(r.st, lawOf(f), f.stop_ids.slice())) |req| plan.add(a.n, req);
         }
         states[a.n] = r.st;
@@ -1494,7 +1529,7 @@ fn draftAhead(m: *Model, fs: []const abi.Forward, rounds: []const Round, outs: [
     a.picked = try dspark.submit(m.mdl, gpa, states[0..a.n], first[0..a.n], a.width, plan.active());
 }
 
-/// Solo sampling uses the same split round. The drafts are point masses, so the host needs no draft_probs.
+/// Where the server samples, one request uses the same split round. The drafts are point masses, so the host needs no draft_probs.
 fn draftVerify(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) Verdict {
     return draftVerifyGroup(mp, @ptrCast(f), @ptrCast(out), 1);
 }
@@ -1896,7 +1931,7 @@ test "dsv41_tp: one rank's refusal refuses the load on both, by name, before a w
     try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
     try testing.expect(out.isOk());
     // Without the variable the load turns drawn drafts on.
-    if (std.c.getenv("DSV41TP_DRAWN") == null) try testing.expect(drawn.serves(2));
+    if (std.c.getenv("DSV41TP_DRAWN") == null) try testing.expect(drawn.on());
     // This rank is ready, the other's tables are cut for another rank.
     dist.all_gather = fakeGather(@backingInt(Readiness.wrong_part));
     try testing.expectEqual(1, try agreeToLoad(.ok, false, &out));
@@ -2041,6 +2076,16 @@ test "dsv41_tp rows, gaps: both ranks of a pair on the release kernels run the s
     try gap_test.ranks(Driven, fixture.v41ReleaseDsparkFiles, true);
 }
 
+test "dsv41_tp drawn: both ranks must support the fused kernels" {
+    dist = .{ .rank = 0, .world_size = 2, .all_sum = &noCollective, .all_gather = fakeGather(0) };
+    var out: Verdict = .ok;
+    try testing.expect((try agreeOnFloors(.shared, true, &out)).fused);
+    dist.all_gather = fakeGatherAt(1, -1);
+    try testing.expect(!(try agreeOnFloors(.shared, true, &out)).fused);
+    dist.all_gather = fakeGatherAt(1, 1);
+    try testing.expect(!(try agreeOnFloors(.shared, false, &out)).fused);
+}
+
 test "dsv41_tp: of two heads the lesser one's way holds for both ranks, whichever it is, and a load that failed on one is refused on both" {
     dist = .{ .rank = 0, .world_size = 2, .all_sum = &noCollective, .all_gather = undefined };
     const Said = struct { mine: Floors, gather: *const fn (?*anyopaque, abi.Array, *abi.Array) callconv(.c) Verdict, to: Floors = .lost, rank: ?usize = null };
@@ -2064,7 +2109,7 @@ test "dsv41_tp: of two heads the lesser one's way holds for both ranks, whicheve
     }) |x| {
         dist.all_gather = x.gather;
         var out: Verdict = .ok;
-        const got = try agreeOnFloors(x.mine, &out);
+        const got = try agreeOnFloors(x.mine, false, &out);
         try testing.expectEqual(x.to, got.to);
         try testing.expectEqual(x.rank, got.rank);
         try testing.expectEqual(x.to != .lost, out.isOk());
@@ -2072,7 +2117,7 @@ test "dsv41_tp: of two heads the lesser one's way holds for both ranks, whicheve
     }
     dist.all_gather = fakeGather(9);
     var out: Verdict = .ok;
-    try testing.expectError(error.Dsv41TpLoadCheck, agreeOnFloors(.shared, &out));
+    try testing.expectError(error.Dsv41TpLoadCheck, agreeOnFloors(.shared, false, &out));
 }
 
 test "dsv41_tp lone row, head: a pair where one rank has no copy of the head, or cannot share it, serves with what both can" {
@@ -2225,12 +2270,20 @@ test "dsv41_tp drawn pair: mixed rounds, changing membership and reuse" {
     try pair_test.cpuFixture(Driven, .mixed);
 }
 
+test "dsv41_tp drawn solo: settle before drafting ahead, resume after a filter and honor caps and stops" {
+    try pair_test.cpuFixture(Driven, .solo);
+}
+
 test "dsv41_tp drawn chat: registered step_group offers drafts under the shared suppress mask" {
     try pair_test.cpuFixture(Driven, .chat);
 }
 
 test "dsv41_tp drawn replies: 1,500 rounds through step_group keep the model's own probabilities, the same words on both ranks" {
-    try law_test.replies(Driven);
+    try law_test.replies(Driven, false);
+}
+
+test "dsv41_tp drawn solo GPU: same replies as host settlement across two live ranks" {
+    try law_test.replies(Driven, true);
 }
 
 test "dsv41_tp group: CPU ranks agree on mixed drafts and rewind each slot to its own prefix" {
@@ -2564,6 +2617,7 @@ test {
     _ = late_rows;
     _ = @import("src/deepseek_v41/host_watch.zig");
     _ = sampled;
+    _ = @import("src/deepseek_v41/draw_fused.zig");
     _ = @import("src/deepseek_v41/drawn_test.zig");
     _ = @import("src/deepseek_v41/vision.zig");
     _ = @import("src/deepseek_v41/engram.zig");

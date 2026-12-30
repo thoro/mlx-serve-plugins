@@ -200,6 +200,21 @@ Prompts of 256K and 512K tokens were last measured for [`pair-20261227`](https:/
 
 ## Changes after 0.6.19
 
+**In 0.6.20, one user writing at a temperature gets more tokens per second.** The drafter now samples possible next words.
+The GPUs decide which drafts to keep and can start the next round's drafts while the host is still waiting for the answer.
+
+The 30 December trial covered 35,599 rounds with drafts on two Macs, with one user, temperature 1.0 and thinking on.
+The pair loaded the model once and switched methods in blocks of 20 rounds. Speeds are tokens per second, with 95% ranges for the gains.
+
+| Task | Greedy drafts | Sampled drafts, separate operations | Sampled drafts, fused operations | Gain over greedy drafts |
+|---|---:|---:|---:|---:|
+| New code | 161.4 | 164.0 | 173.2 | +7.4% (+3.9 to +11.3%) |
+| Prose | 103.8 | 105.0 | 110.8 | +6.7% (+3.8 to +9.7%) |
+
+Combining the GPU operations added 5.7% on code (+2.6 to +8.9%) and 5.5% on prose (+2.8 to +8.4%) over running them separately.
+At the same row count, sampling added 0 to 0.2 ms per round with the operations combined and 0.8 to 1.0 ms with them separate.
+Drafts paused 3% of the time on code and 36% on prose. We estimate a **4 to 5% gain for a whole prose reply**.
+
 **One user's rounds with drafts write 0.93 % more tokens a second on new code (± 0.21) and 0.59 % on prose (± 0.32)**, greedy, in the same words in 56 of 56
 replies. The experts are read once at 3, 4 and 6 rows, their second product runs in groups of 64 threads at 5 to 8 rows, and the attention's last product takes
 the server's own one-row text at 2 to 5 rows. Two M5 Ultra with 80 GPU cores each, 30 December, one load of a trial build on 0.6.13, 95 % ranges. Reading the
@@ -604,20 +619,30 @@ Two M5 Ultra with 80 GPU cores each, 29 December, 28 users, temperature 1.0, dra
 A load starts without a price and keeps the widths of 0.6.16 until it has one: after 18, 110 and 124 such rounds in three loads.
 
 `DSV41TP_DRAWN` defaults to `1`. Set it to `0` on both Macs to restore greedy proposals. A mismatch or any other value refuses the load.
-In groups of two or more, the stages sample drafts for requests with positive temperature, no filter and the group's suppress mask.
-Copies, greedy and filtered requests, other masks and single requests keep their previous rule. The server still settles split verifies.
+The stages sample drafts for a single request or a group at positive temperature without a filter. In a group the request must share
+the first request's suppress mask. Copies, greedy and filtered requests and other masks keep their previous rule. The server still settles split verifies.
+With `DSV41TP_GAP` on and a full window, one request using top-p, top-k or min-p can start its next greedy drafts before
+the host reads the result. If the host has to draw the next word, both Macs discard those drafts. Nothing starts
+early behind a copy. A missing proposal uses the greedy picks for this round and prepares sampled drafts for the next.
 
 The greedy chain sets the widths. A second chain uses its own previous token and samples at the request's temperature.
 Each Mac keeps scores within ln(50) of its own best and removes stop ids. The two halves together define the proposal distribution `q`.
 The model's masked distribution `p` gives forbidden words zero chance of acceptance. A proposal stays with probability `min(1, p/q)`.
-On the first refusal, one extra gather across the group draws replacements from the positive part of `p - q`. If every proposal stays,
-the bonus comes from `p`. The output follows `p`, though the same seed can produce different tokens after a switch.
+The first refusal draws a replacement from the positive part of `p - q`. If every proposal stays, the bonus comes from `p`.
+For one continuing request the GPUs exchange a replacement even when they end up using the bonus. The host handles groups
+and rounds that cannot start early, including cuts at a limit or a stop word. It asks for replacements only on a refusal.
+For one request, both paths use the same probabilities from the model. Groups keep their previous calculation.
+At load each Mac runs the fused chain and checks both acceptance and replacement without using the link. If either check fails
+on either Mac, both use the previous graph. Otherwise the fused kernels serve one to four requests drawing drafts, even in a
+larger group. More than four use the previous graph. **Groups with two to four drawing requests have yet to be measured on the pair.**
+The output still follows `p`. The fused kernels add weights in a different order, so rounding can change a seeded reply even in a small group.
 During verification of sampled proposals the whole group skips `DSV41TP_EXPERT_VOTE`, so later drafts cannot change earlier probabilities.
 
 On two M5 Ultra Macs with 28 writers, temperature 1 and thinking on, the trial gained **7.0% tokens per second**
 (95% range +3.5% to +10.7%, 201 blocks of ten rounds in one load, 29 December). New code gained 8.7% and prose 3.4%
 (−0.2% to +7.7% for prose). With `MLX_SERVE_DIAG=round-gaps`, compare total tokens per total time and check
-`drawn_offered`, `drawn_kept`, `drawn_refused`, `drawn_missed` and `old_why` for fallback counts.
+`drawn_offered`, `drawn_kept`, `drawn_refused`, `drawn_missed` and `old_why` for fallback counts. `reused` counts slots that used drafts
+prepared earlier. `early=1` means the GPUs started the next drafts before the host read this round.
 
 `DSV41TP_PROMPT_END_KERNELS` is `1` unless set; `0` turns off what a prompt's pieces of 17 to 192 rows do: their experts run on the launches of many users'
 steps, which read each expert once for all its rows. These pieces are a longer prompt's last 128 rows in layers 20 to 39 and a short prompt in all layers.
@@ -767,8 +792,8 @@ zig build fixture -- <new folder>    # a tiny marked pack, to try a real pair wi
 
 `gpu-test` also runs on a machine without a GPU, on MLX's CPU backend. The tests of the Metal kernels and of a whole
 pair need an M5 or later and skip elsewhere. Add `-Dtest-filter='dsv41_tp drawn'` to run the two-rank sampling tests,
-including the masked server entry and the distribution of the first token and the second given the first. The longest of them plays 1,500
-rounds of sampled replies and counts their words; it takes about 25 seconds in a debug build.
+including the masked server entry and the distribution of the first token and the second given the first. One test counts words in 1,500
+group rounds. Another plays 1,536 rounds twice, with and without the server's mask, and checks that host and GPU settlement agree on every word.
 
 ## Layout
 
@@ -778,7 +803,7 @@ rounds of sampled replies and counts their words; it takes about 25 seconds in a
 | `src/deepseek_v41/deepseek_v41.zig` | The model |
 | `src/deepseek_v41/batch.zig`, `src/deepseek_v41/decode/` | Steps and rounds over several requests, and their kernels |
 | `src/deepseek_v41/prompt/` | How a prompt is cut into chunks, and the kernels of a chunk |
-| `src/deepseek_v41/dspark.zig`, `round.zig`, `sampled.zig`, `drawn.zig` | The drafter, what a round verifies and keeps, sampled draws |
+| `src/deepseek_v41/dspark.zig`, `round.zig`, `sampled.zig`, `drawn.zig`, `draw_fused.zig` | The drafter, what a round verifies and keeps, sampled draws |
 | `src/deepseek_v41/engram.zig`, `engram_parts.zig`, `src/engram_table.zig` | The Engram tables, the exchange of their rows, and the projection in halves |
 | `src/deepseek_v41/start.zig`, `late_rows.zig` | What starts before the host has read a token, and the table rows of a token still being picked |
 | `src/deepseek_v41/prefix.zig`, `media.zig`, `ablation.zig`, `expert_vote.zig` | Prompt cache, images, ablation, the setting |

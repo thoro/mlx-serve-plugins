@@ -142,7 +142,7 @@ fn step(s: mlx.mlx_stream, trials: *[n]Trial, k: usize, mask: A, blocked: *const
             try t.expectEqual(0, prob[i]);
             forbidden += 1;
         }
-        const kept = offered and d.accept(tr.key, k, prob[i], proposed[3 * i + 1]);
+        const kept = offered and d.accept(tr.key, k, prob[i] / proposed[3 * i + 1]);
         const out: u32 = if (!offered) @intCast(plain[i]) else if (kept) id else @intCast(try d.replacement(a[2 * i ..][0..2].*, b[2 * i ..][0..2].*, tr.key.unit(k, .residual_shard)));
         if (k == 0) {
             tr.first = out;

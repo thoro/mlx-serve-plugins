@@ -8,6 +8,7 @@ const mlx = kit.mlx;
 const dsv41 = @import("deepseek_v41/deepseek_v41.zig");
 const sampled = @import("deepseek_v41/sampled.zig");
 const drawn = @import("deepseek_v41/drawn.zig");
+const gap = @import("deepseek_v41/gap.zig");
 const Scope = dsv41.Scope;
 const testing = std.testing;
 const A = mlx.mlx_array;
@@ -77,8 +78,9 @@ const Live = struct {
 };
 
 /// How a request draws. `kind` 5 is greedy.
-fn lawOf(kind: usize) sampled.Law {
+fn lawOf(kind: usize, solo: bool) sampled.Law {
     return switch (kind) {
+        1 => .{ .temperature = if (solo) 3 else 1 },
         3 => .{ .temperature = 0.6 },
         4 => .{ .temperature = 1.6 },
         5 => .{},
@@ -109,6 +111,24 @@ fn Program(comptime P: type) type {
         failed: [2]?anyerror = @splat(null),
         drafts: [2]u64 = @splat(0),
         kept: [2]u64 = @splat(0),
+        solo: bool = false,
+        starts: [2][6]usize = @splat(@splat(0)),
+
+        fn play(p: *Self) !void {
+            Live.turn = @splat(.init(0));
+            Live.holder.store(0, .release);
+            Live.dead.store(false, .release);
+            var threads: [2]std.Thread = undefined;
+            for (&threads, 0..) |*t, r| t.* = try std.Thread.spawn(.{ .stack_size = 64 << 20 }, Self.thread, .{ p, r });
+            for (threads) |t| t.join();
+            for (p.failed, 0..) |e, r| if (e) |x| if (x != error.OtherRankDied) {
+                std.debug.print("rank {d} failed with {t}\n", .{ r, x });
+                return x;
+            };
+            for (p.failed) |e| if (e) |x| return x;
+            try testing.expectEqualDeep(p.trace[0].items, p.trace[1].items);
+            try testing.expectEqualDeep(p.starts[0], p.starts[1]);
+        }
 
         fn thread(p: *Self, r: usize) void {
             Live.rank = r;
@@ -176,7 +196,7 @@ fn Program(comptime P: type) type {
                 try open(m, q);
             }
             const ms = [_]f32{ 10, 13.5, 16, 18, 20, 22 };
-            for (0..p.rounds) |_| {
+            for (0..p.rounds) |turn| {
                 // Requests end and others come, also into the same slot and at the same place.
                 for (&reqs) |*q| if (rand.uintLessThan(u32, 40) == 0) {
                     P.table.release_slot.?(m, q.slot);
@@ -188,7 +208,13 @@ fn Program(comptime P: type) type {
                 var order: [writers]usize = undefined;
                 for (&order, 0..) |*o, i| o.* = i;
                 rand.shuffle(usize, &order);
-                const n: usize = switch (rand.uintLessThan(u32, 8)) {
+                const n: usize = if (p.solo) blk: {
+                    // Long runs on one slot, interrupted by another joining
+                    // and leaving, at several temperatures and both row rules.
+                    order[0] = turn / 48 % 5;
+                    order[1] = 7;
+                    break :blk if (turn % 48 == 0) 2 else 1;
+                } else switch (rand.uintLessThan(u32, 8)) {
                     0 => 2,
                     1 => 5,
                     2 => 17,
@@ -200,7 +226,7 @@ fn Program(comptime P: type) type {
                 for (fs[0..n], order[0..n], copies[0..n]) |*f, i, *copy| {
                     const q = &reqs[i];
                     for (copy) |*c| c.* = rand.uintLessThan(u32, V);
-                    const l = lawOf(q.kind);
+                    const l = lawOf(q.kind, p.solo);
                     f.* = .{
                         .mode = .verify,
                         .rows = 1,
@@ -208,14 +234,14 @@ fn Program(comptime P: type) type {
                         .slots = .of((&q.slot)[0..1]),
                         .positions = .of((&q.pos)[0..1]),
                         .tokens = .of((&q.token)[0..1]),
-                        .accept_cap = if (rand.uintLessThan(u32, 4) == 0) rand.uintLessThan(u32, 5) else 5,
+                        .accept_cap = if (p.solo and turn % 13 != 2) 12 else if (rand.uintLessThan(u32, 4) == 0) rand.uintLessThan(u32, 5) else 5,
                         .draft_ids = if (q.kind == 7 and rand.boolean()) .of(copy) else .{},
                         .draft_temperature = l.temperature,
                         .draft_seed = if (l.temperature > 0) q.rng.random().int(u64) else 0,
                         .top_p = l.top_p,
                         .stop_ids = if (q.kind == 4) .of(&.{ 4, 11 }) else .{},
                         .suppress_mask = .{ .ctx = mask.ctx },
-                        .round_ms = if (q.kind % 2 == 0) .of(&ms) else .{},
+                        .round_ms = if (q.kind % 2 == 0 and (!p.solo or turn % 4 == 0)) .of(&ms) else .{},
                     };
                     if (f.accept_cap < f.draft_ids.len) f.draft_ids = .{};
                 }
@@ -226,6 +252,11 @@ fn Program(comptime P: type) type {
                 }
                 for (outs[0..n], order[0..n], 0..) |*o, i, j| {
                     const q = &reqs[i];
+                    if (p.solo and m.ahead.sent) {
+                        try testing.expect(n == 1 and (!m.open[j].drawing or turn % 48 > 1));
+                        if (!try m.ahead.free.is(o.round.next_token, @intCast(o.round.position))) return error.WrongGpuStart;
+                        p.starts[r][o.round.accepted] += 1;
+                    }
                     try p.trace[r].append(gpa, o.round);
                     if (m.open[j].drawing) {
                         p.drafts[r] += o.round.rows - 1;
@@ -233,7 +264,7 @@ fn Program(comptime P: type) type {
                     }
                     for (0..o.round.n) |k| {
                         const word = if (k + 1 < o.round.n) o.round.tokens[k + 1] else o.round.next_token;
-                        if (r == 0) {
+                        if (r == 0 and (!p.solo or n == 1)) {
                             p.counts.one[q.kind][q.token][word] += 1;
                             if (q.prev) |b| p.counts.two[q.kind][b][q.token][word] += 1;
                         }
@@ -245,11 +276,50 @@ fn Program(comptime P: type) type {
             }
             for (&reqs) |*q| P.table.release_slot.?(m, q.slot);
             m.ahead.clear();
+            if (p.solo) for (1..3) |n| try p.badTarget(r, mask, n);
+        }
+
+        // Poison only one shard, after the next block has been prepared.
+        // The second call must fail on both ranks, even if a third has begun.
+        fn badTarget(p: *Self, r: usize, mask: A, n: usize) !void {
+            const m = &p.models[r];
+            const step = P.table.spec.?.native_drafter.?.step_group.?;
+            var fs: [2]abi.Forward = undefined;
+            var outs: [2]abi.ForwardOut = @splat(.{});
+            var qs: [2]Req = undefined;
+            for (fs[0..n], qs[0..n], 0..) |*f, *q, i| {
+                q.* = .{ .slot = @intCast(i + 1), .kind = 0, .pos = 1, .token = 2, .prev = null, .rng = .init(0) };
+                try open(m, q);
+                f.* = .{ .mode = .verify, .rows = 1, .settles_round = true, .slots = .of((&q.slot)[0..1]), .positions = .of((&q.pos)[0..1]), .tokens = .of((&q.token)[0..1]), .accept_cap = 5, .draft_temperature = 1, .suppress_mask = .{ .ctx = mask.ctx } };
+            }
+            try testing.expect(step(m, &fs, &outs, @intCast(n)).isOk());
+            try testing.expectEqual(n, m.ahead.proposals.n);
+            for (qs[0..n], outs[0..n]) |*q, o| {
+                q.pos = @intCast(o.round.position);
+                q.token = o.round.next_token;
+            }
+            var sc = Scope.init(gpa, Live.stream);
+            defer sc.deinit();
+            const w = &m.mdl.head_part.lin.w;
+            const saved = w.*;
+            defer w.* = saved;
+            if (r == @intFromBool(p.blocked != null)) w.* = try sc.broadcast(try sc.f(std.math.nan(f32)), mlx.getShape(saved));
+            const before = gap.counts().drafts;
+            const v = step(m, &fs, &outs, @intCast(n));
+            try testing.expectEqual(.failed, v.code);
+            try testing.expectEqualStrings("EmptyResidual", v.why.slice());
+            if (n == 1 and gap.on().freed) {
+                const after = gap.counts().drafts;
+                try testing.expect(after.begun > before.begun and after.thrown > before.thrown);
+            }
+            try testing.expect(!m.ahead.sent and m.ahead.n == 0 and m.ahead.proposals.n == 0 and m.slots.count() == 0);
+            try testing.expect(m.ahead.free.id.ctx == null and m.ahead.free.pos.ctx == null and m.ahead.picked.ctx == null);
+            try testing.expect(m.mdl.batch.draws.rows.ctx == null);
         }
     };
 }
 
-pub fn replies(comptime P: type) !void {
+pub fn replies(comptime P: type, comptime solo: bool) !void {
     var rng: std.Random.DefaultPrng = .init(99);
     const rand = rng.random();
     var embed: [V][H]f32 = undefined;
@@ -320,31 +390,42 @@ pub fn replies(comptime P: type) !void {
         defer gpa.destroy(counts);
         counts.* = .{};
         var logits: [V][V]f32 = undefined;
-        for (limits) |part| {
-            Live.turn = @splat(.init(0));
-            Live.holder.store(0, .release);
-            Live.dead.store(false, .release);
+        if (solo) {
+            defer gap.set(.{});
+            var control: []abi.Round = &.{};
+            defer gpa.free(control);
+            for ([_]bool{ false, true }) |gpu| {
+                gap.set(.{ .freed = gpu });
+                // The two runs share a seed. Count each word only once.
+                counts.* = .{};
+                var p: Program(P) = .{ .models = &models, .blocked = if (masked) &blocked else null, .rows = 384, .rounds = if (gpu) 3072 else 768, .seed = 456 + @as(u64, @intFromBool(masked)), .counts = counts, .logits = &logits, .solo = true };
+                defer for (&p.trace) |*t| t.deinit(gpa);
+                try p.play();
+                if (!gpu) {
+                    try testing.expectEqual(0, gap.counts().drafts.begun);
+                    control = try p.trace[0].toOwnedSlice(gpa);
+                } else {
+                    try testing.expectEqualDeep(control, p.trace[0].items[0..control.len]);
+                    try testing.expectEqual(0, gap.counts().drafts.wrong);
+                    std.debug.print("drawn GPU masked={} rounds={d} starts by accepted={any}\n", .{ masked, p.rounds, p.starts[0] });
+                    for (p.starts[0]) |n| try testing.expect(n > 0);
+                }
+            }
+        } else for (limits) |part| {
             var p: Program(P) = .{ .models = &models, .blocked = if (masked) &blocked else null, .rows = part.rows, .rounds = part.rounds, .seed = 31 + part.rows + @intFromBool(masked), .counts = counts, .logits = &logits };
             defer for (&p.trace) |*t| t.deinit(gpa);
-            var threads: [2]std.Thread = undefined;
-            for (&threads, 0..) |*t, r| t.* = try std.Thread.spawn(.{ .stack_size = 64 << 20 }, Program(P).thread, .{ &p, r });
-            for (threads) |t| t.join();
-            // The rank that failed first says why; the other one only that it waited in vain.
-            for (p.failed) |e| if (e) |x| if (x != error.OtherRankDied) return x;
-            for (p.failed) |e| if (e) |x| return x;
-            try testing.expectEqual(p.trace[0].items.len, p.trace[1].items.len);
-            for (p.trace[0].items, p.trace[1].items) |a, b| {
-                try testing.expectEqualSlices(u32, a.tokens[0..a.n], b.tokens[0..b.n]);
-                try testing.expectEqual(a.next_token, b.next_token);
-            }
+            try p.play();
             // Drafts were drawn, some held and some did not.
             try testing.expect(p.kept[0] > part.rounds and p.drafts[0] > p.kept[0] + part.rounds);
         }
         // How far each kind of request is off, in standard deviations, given one word before and given two.
         var off: [kinds][2]f64 = @splat(@splat(0));
         var worst: f64 = 0;
+        var words: usize = 0;
+        var excess: f64 = 0;
+        var variance: f64 = 0;
         for (&off, 0..) |*sums, kind| {
-            const l = lawOf(kind);
+            const l = lawOf(kind, solo);
             for (0..V) |a| {
                 var q: [V]f64 = @splat(0);
                 if (l.temperature == 0) {
@@ -356,10 +437,32 @@ pub fn replies(comptime P: type) !void {
                 } else sampled.lawOver(&logits[a], &blocked, l, &q);
                 sums[0] += try sampled.excess(&counts.one[kind][a], &q);
                 for (0..V) |b| sums[1] += try sampled.excess(&counts.two[kind][b][a], &q);
+                if (solo) {
+                    // Pool sparse rows. A biased keep coin favors or disfavors
+                    // words the Markov head boosts. Under p the mean is known.
+                    var boost: [V]f64 = @splat(0);
+                    var mean: f64 = 0;
+                    for (&boost, q, 0..) |*x, prob, i| {
+                        for (embed[a], markov[i]) |u, v| x.* += u * v;
+                        mean += prob * x.*;
+                    }
+                    var n: usize = 0;
+                    for (counts.one[kind][a], boost) |count, x| {
+                        n += count;
+                        excess += @as(f64, @floatFromInt(count)) * (x - mean);
+                    }
+                    words += n;
+                    for (q, boost) |prob, x| variance += @as(f64, @floatFromInt(n)) * prob * (x - mean) * (x - mean);
+                }
             }
             sums[0] /= @sqrt(@as(f64, V));
             sums[1] /= V;
             worst = @max(worst, sums[0], sums[1]);
+        }
+        if (solo) {
+            const z = excess / @sqrt(variance);
+            std.debug.print("solo law masked={} words={d} worst={d:.2} Markov z={d:.2}\n", .{ masked, words, worst, z });
+            try testing.expect(words > 3000 and @abs(z) < 5);
         }
         if (worst >= 5) {
             for (off, 0..) |x, kind| std.debug.print("masked {}, kind {d}: {d:.1} deviations given the word before, {d:.1} given two\n", .{ masked, kind, x[0], x[1] });
