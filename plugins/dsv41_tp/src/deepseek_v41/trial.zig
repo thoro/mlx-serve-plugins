@@ -18,7 +18,7 @@ pub const Form = enum(u4) {
     draft_layers = 10,
     ride_short = 11,
     ride_mix = 12,
-    ride_ahead = 13,
+    tiles_96 = 13,
     full_window = 14,
     dummy = 15,
 };
