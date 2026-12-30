@@ -52,14 +52,16 @@ pub const Experts = struct {
     close: Matrix,
     /// `gate_up` and `down` once more, where the load has room for them.
     blocks: ?fast.experts.Blocks,
+    blocks_only: bool = false,
 
     pub fn read(r: *const Reader, i: usize) !Experts {
         const at = "model.layers.{d}.mlp.";
         const n: c_int = @intCast(r.cfg.n_routed_experts);
         const k: c_int = @intCast(r.cfg.routed_expert_hidden_size);
         const inner: c_int = @intCast(r.cfg.moe_intermediate_size / r.tp.world_size);
-        const gate_up = try (try r.matrices(at ++ "experts.gate_up_proj", at ++ "experts.gate_up_proj", .{i})).as(r.g, &.{ n, 2, inner });
-        const down = try (try r.matrices(at ++ "experts.down_proj", at ++ "experts.down_proj", .{i})).as(r.g, &.{ n, k });
+        const gate_up = try r.expertBank(at ++ "experts.gate_up_proj", i, &.{ n, 2, inner });
+        const down = try r.expertBank(at ++ "experts.down_proj", i, &.{ n, k });
+        if (r.blocks_only) try mlx.check(mlx.mlx_clear_cache());
         const router, const narrow = try r.both(at ++ "gate.weight", .{i});
         return .{
             .router = router,
@@ -70,6 +72,7 @@ pub const Experts = struct {
             .down = down,
             .shared = try r.joined(at ++ "shared_experts.gate_proj", at ++ "shared_experts.up_proj", .{i}, 0),
             .close = try r.joined(at ++ "routed_expert_up_proj", at ++ "shared_experts.down_proj", .{i}, 1),
+            .blocks_only = r.blocks_only,
             .blocks = if (r.blocks) .{ .gate_up = try r.blocked(gate_up), .down = try r.blocked(down) } else null,
         };
     }
@@ -80,7 +83,7 @@ pub const Experts = struct {
     }
 
     pub fn codes(m: *const Experts, limit: f32) fast.experts.Weights {
-        return .{ .latent = m.latent.codes(), .shared = m.shared.codes(), .close = m.close.codes(), .gate_up = m.gate_up.codes(), .down = m.down.codes(), .bits = m.gate_up.bits, .limit = limit, .blocks = m.blocks };
+        return .{ .latent = m.latent.codes(), .shared = m.shared.codes(), .close = m.close.codes(), .gate_up = m.gate_up.codes(), .down = m.down.codes(), .bits = m.gate_up.bits, .limit = limit, .blocks = m.blocks, .blocks_only = m.blocks_only };
     }
 
     /// What it multiplies `rows` rows by before the experts are known.
@@ -102,6 +105,25 @@ pub fn experts(g: *Graph, cfg: *const Config, m: *const Experts, x: A, batch: *c
     const w = m.codes(cfg.swiglu_limit);
     if (try fast.experts.half(g, &w, x, to, apart)) |y| return y;
     declined.note(.experts, fast.experts.refusal(g.s, &w, x, to.ids, to.weights));
+    if (!m.blocks_only) return picked(g, cfg, m, x, to);
+
+    // MLX gathers accept only ordinary rows. Finish this layer here, before another inverse can be queued.
+    var tmp = g.scope();
+    defer tmp.deinit();
+    var native = m.*;
+    native.gate_up = try rowsOf(&tmp, m.gate_up);
+    native.down = try rowsOf(&tmp, m.down);
+    const y = try picked(&tmp, cfg, &native, x, to);
+    try kit.mlx_ops.eval(y);
+    return g.keep(y);
+}
+
+fn rowsOf(g: *Graph, b: Matrix) !Matrix {
+    const p = try fast.experts.inRows(g, b.codes());
+    return .{ .w = p.w, .s = p.scales, .b = p.biases, .bits = 4 };
+}
+
+fn picked(g: *Graph, cfg: *const Config, m: *const Experts, x: A, to: fast.experts.Route) !A {
     const rows = shape(x)[0];
     const beside = try m.shared.times(g, x);
     const low = try fast.experts.behindShared(g, try m.latent.times(g, x), beside);

@@ -482,7 +482,7 @@ fn withBlocks(g: *l.Graph, w: experts.Weights) !experts.Weights {
 test "hy41_tp experts: in blocks every word of a bank lies once, where the kernel looks for it" {
     var g = l.Graph.init(t.allocator, tk.stream());
     defer g.deinit();
-    inline for (.{ .{ &[_]c_int{ 3, 2, 64 }, 192 }, .{ &[_]c_int{ 3, 128 }, 64 } }) |c| {
+    inline for (.{ .{ &[_]c_int{ 3, 2, 64 }, 192 }, .{ &[_]c_int{ 3, 128 }, 64 }, .{ &[_]c_int{ 3, 128 }, 512 } }) |c| {
         const lead, const inputs = c;
         const rows = 384;
         const groups = inputs / 64;
@@ -491,12 +491,14 @@ test "hy41_tp experts: in blocks every word of a bank lies once, where the kerne
         // Whole numbers that BF16 does not hold all of, so the words count.
         var numbers: [rows * groups]u16 = undefined;
         for (&numbers, 0..) |*v, i| v.* = @intCast(i + 1);
+        var biases: [numbers.len]u16 = undefined;
+        for (&biases, 0..) |*v, i| v.* = @intCast(i + 100);
         const wide = lead.* ++ .{inputs / 8};
         const narrow = lead.* ++ .{groups};
         const p: l.Packed = .{
             .w = try g.fromSlice(u32, &codes, &wide),
             .scales = try g.adopt(kit.mlx.mlx_array_new_data(&numbers, &narrow, narrow.len, .bfloat16)),
-            .biases = try g.adopt(kit.mlx.mlx_array_new_data(&numbers, &narrow, narrow.len, .bfloat16)),
+            .biases = try g.adopt(kit.mlx.mlx_array_new_data(&biases, &narrow, narrow.len, .bfloat16)),
         };
         const b = try experts.inBlocks(&g, p);
         try t.expect(b.has(lead, inputs, 4));
@@ -511,8 +513,30 @@ test "hy41_tp experts: in blocks every word of a bank lies once, where the kerne
             const from = (w0 * (inputs / 2) + step * 1024) / 4 + r * 8;
             for (got[from..][0..8], 0..) |v, i| try t.expectEqual((w0 + r) * (inputs / 8) + step * 8 + i, v);
             const at = w0 * groups + step * 32 + r;
-            for ([_]u16{ s[at], z[at] }) |v| try t.expectEqual((w0 + r) * groups + step + 1, v);
+            const i = (w0 + r) * groups + step;
+            try t.expectEqual(numbers[i], s[at]);
+            try t.expectEqual(biases[i], z[at]);
         };
+        const only = try experts.onlyBlocks(&g, p);
+        const tile = @import("expert_blocks.zig").tile_inputs;
+        const each = if (inputs % tile == 0) tile / 64 else 1;
+        const codes_once = try g.contiguous(only.w);
+        try kit.mlx_ops.eval(codes_once);
+        const actual = kit.mlx.mlx_array_data_uint32(codes_once).?[0..codes.len];
+        const scales = try tk.words(&g, only.scales);
+        const offsets = try tk.words(&g, only.biases);
+        for (0..rows) |row| for (0..groups) |step| {
+            const at = ((row / 32 * (groups / each) + step / each) * 32 + row % 32) * each + step % each;
+            const source = row * groups + step;
+            try t.expectEqualSlices(u32, codes[source * 8 ..][0..8], actual[at * 8 ..][0..8]);
+            try t.expectEqual(numbers[source], scales[at]);
+            try t.expectEqual(biases[source], offsets[at]);
+        };
+        const rows_again = try experts.inRows(&g, only);
+        try kit.mlx_ops.eval(rows_again.w);
+        try t.expectEqualSlices(u32, &codes, kit.mlx.mlx_array_data_uint32(rows_again.w).?[0..codes.len]);
+        try t.expectEqualSlices(u16, &numbers, try tk.words(&g, rows_again.scales));
+        try t.expectEqualSlices(u16, &biases, try tk.words(&g, rows_again.biases));
         var seen: [codes.len]bool = @splat(false);
         for (got) |v| {
             try t.expect(!seen[v]);
@@ -521,7 +545,7 @@ test "hy41_tp experts: in blocks every word of a bank lies once, where the kerne
     }
 }
 
-test "hy41_tp gpu experts: prompt blocks and rows give the same words on both sides of the plan boundary" {
+test "hy41_tp gpu experts: one or two layouts give the same words through vectors, plans and sorted gathers" {
     try tk.needNax();
     var b = try Block.init(4);
     defer b.host.deinit();
@@ -534,11 +558,15 @@ test "hy41_tp gpu experts: prompt blocks and rows give the same words on both si
     const wts = try b.host.alloc(f32, most * topk);
     for (wts) |*v| v.* = 0.1 + 0.3 * b.host.prng.random().float(f32);
     for (1..most + 1) |rows| {
-        if (std.mem.indexOfScalar(usize, &.{ 1, 2, 40, 64, 128, 192, 193, 256, 320, round_rows, most }, rows) == null and (rows < 5 or rows > 36)) continue;
+        if (std.mem.indexOfScalar(usize, &.{ 1, 2, 3, 4, 40, 64, 128, 192, 193, 256, 320, round_rows, most }, rows) == null and (rows < 5 or rows > 36)) continue;
         var g = l.Graph.init(t.allocator, tk.stream());
         defer g.deinit();
         const w = try b.weights(&g);
         const both = try withBlocks(&g, w);
+        var only = w;
+        only.blocks_only = true;
+        only.gate_up = try experts.onlyBlocks(&g, w.gate_up);
+        only.down = try experts.onlyBlocks(&g, w.down);
         // One copy with nothing in it shows which of the two a call reads.
         var hollow = both;
         hollow.gate_up = try tk.blank(&g, &.{ bank, 2, n }, k, 4);
@@ -547,6 +575,15 @@ test "hy41_tp gpu experts: prompt blocks and rows give the same words on both si
             errdefer std.debug.print("{d} rows, apart {}\n", .{ rows, apart });
             const want = try some(&g, &w, h, ids, wts, 0, rows, apart);
             try t.expectEqualSlices(u16, want, try some(&g, &both, h, ids, wts, 0, rows, apart));
+            try t.expectEqualSlices(u16, want, try some(&g, &only, h, ids, wts, 0, rows, apart));
+            if (rows == 1 or rows == 193) {
+                defer experts.planned = experts.round_plan_rows;
+                defer experts.down_row_ready = true;
+                experts.planned = experts.decode_rows;
+                experts.down_row_ready = false;
+                const again = try some(&g, &w, h, ids, wts, 0, rows, apart);
+                try t.expectEqualSlices(u16, again, try some(&g, &only, h, ids, wts, 0, rows, apart));
+            }
             // 5 rows of one request go to the vector units too (`forms.Form.near`).
             const reads = rows > @as(usize, if (apart) 8 else experts.vector_rows + 1);
             try t.expectEqual(reads, std.mem.eql(u16, want, try some(&g, &hollow, h, ids, wts, 0, rows, apart)));

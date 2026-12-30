@@ -12,6 +12,13 @@ const Array = l.Array;
 const Graph = l.Graph;
 const nax_header = kit.blocks.qmm.lane_qmm.HEADER;
 
+pub var test_one: ?bool = null;
+
+pub fn oneExperts() bool {
+    if (@import("builtin").is_test) if (test_one) |one| return one;
+    return std.mem.eql(u8, std.mem.span(std.c.getenv("HY41TP_ONE_EXPERTS") orelse return false), "1");
+}
+
 pub const max_rows = @import("attn.zig").max_rows;
 /// Up to so many rows a plan keeps the picks in the threadgroup's memory, and every number of bits has kernels.
 pub const decode_rows = 192;
@@ -52,6 +59,8 @@ pub const Weights = struct {
     limit: f32,
     /// The two banks once more, for `expert_kernel`.
     blocks: ?Blocks = null,
+    /// The primary banks themselves are blocked. No second buffers.
+    blocks_only: bool = false,
 };
 
 /// `gate_up` and `down` at 4 bits as `inBlocks` lays them out, in the same shapes. The matrix unit takes a tile of 32 rows, 64 inputs a step: in
@@ -64,14 +73,38 @@ pub const block_rows = 32;
 /// `p` `[.., n, k]` at 4 bits, the rows of all its matrices taken together in blocks of 32 rows and 64 inputs: the codes row after row, 32 bytes
 /// each; of the scales and the biases, the 32 of a block. Every word is there once, so it is the same matrix in another order. `n` is a multiple of 32.
 pub fn inBlocks(g: *Graph, p: l.Packed) !l.Packed {
-    return .{ .w = try blocked(g, p.w, 8), .scales = try blocked(g, p.scales, 1), .biases = try blocked(g, p.biases, 1) };
+    return layout(g, p, 1);
 }
 
-/// `each`: the numbers of `x` for a row's 64 inputs.
+pub fn onlyBlocks(g: *Graph, p: l.Packed) !l.Packed {
+    return layout(g, p, blockGroups(p));
+}
+
+fn layout(g: *Graph, p: l.Packed, tb: c_int) !l.Packed {
+    return .{ .w = try blocked(g, p.w, 8 * tb), .scales = try blocked(g, p.scales, tb), .biases = try blocked(g, p.biases, tb) };
+}
+
+fn blockGroups(p: l.Packed) c_int {
+    const sh = kit.mlx_ops.shape(p.scales);
+    return single.groups(sh[sh.len - 1] * 64);
+}
+
+/// `each`: the numbers of `x` for one row of a block.
 fn blocked(g: *Graph, x: Array, each: c_int) !Array {
     const sh = kit.mlx_ops.shape(x);
     const seen = try g.reshape(x, &.{ -1, block_rows, @divExact(sh[sh.len - 1], each), each });
     return g.reshape(try g.transpose(seen, &.{ 0, 2, 1, 3 }), sh);
+}
+
+pub fn inRows(g: *Graph, p: l.Packed) !l.Packed {
+    const tb = blockGroups(p);
+    return .{ .w = try unblocked(g, p.w, 8 * tb), .scales = try unblocked(g, p.scales, tb), .biases = try unblocked(g, p.biases, tb) };
+}
+
+fn unblocked(g: *Graph, x: Array, each: c_int) !Array {
+    const sh = kit.mlx_ops.shape(x);
+    const seen = try g.reshape(x, &.{ -1, @divExact(sh[sh.len - 1], each), block_rows, each });
+    return g.contiguous(try g.reshape(try g.transpose(seen, &.{ 0, 2, 1, 3 }), sh));
 }
 
 /// The rows a plan's text is made for.
@@ -122,6 +155,7 @@ pub fn refusal(s: kit.mlx_ops.Stream, w: *const Weights, h: Array, ids: Array, w
         w.latent.has(&.{d.k}, hidden, 8) and w.shared.has(&.{2 * d.n}, hidden, 8) and w.close.has(&.{hidden}, d.k + d.n, 8);
     if (!fits) return .formats;
     if (d.r <= decode_rows and !planFits(d.r, d.experts)) return .formats;
+    if (w.blocks_only and (w.bits != 4 or w.blocks != null)) return .formats;
     if (w.blocks) |b| if (w.bits != 4 or !b.gate_up.has(&.{ d.experts, 2, d.n }, d.k, 4) or !b.down.has(&.{ d.experts, d.k }, d.n, 4)) return .formats;
     return if (l.ready(s)) null else .no_matrix_unit;
 }
@@ -251,7 +285,9 @@ pub fn plan(g: *Graph, ids: Array, rows: c_int, experts: c_int) !Array {
 }
 
 pub const expert_inputs = [_][*:0]const u8{ "x", "w", "s", "b", "ids", "lim", "plan" };
-pub var expert_kernel: l.Kernel = .{
+pub var expert_kernel = expert_definition;
+var wide_kernel = single.wideKernel(expert_definition);
+const expert_definition: l.Kernel = .{
     .name = "hy41tp_expert",
     .inputs = &expert_inputs,
     .outputs = &.{"out"},
@@ -276,9 +312,10 @@ fn product(g: *Graph, kernel: *l.Kernel, w: *const Weights, d: Shape, p: Product
     // The trial form has a simdgroup an item.
     const parts = if (kernel == &expert_kernel) partsOf(p.inputs) else 1;
     const args = [_]Array{ p.x, p.w.w, p.w.scales, p.w.biases, ids, lim, by };
-    const out = try l.launch(g, kernel, &args, .{ .grid = .{ itemsOf(d, p.outputs) * parts * 32, 1, 1 }, .group = parts * 32 }, &.{
-        .{ "BITS", w.bits },                     .{ "K", p.inputs }, .{ "N", p.outputs }, .{ "TOPK", topk }, .{ "GATED", @intFromBool(p.gated) }, .{ "PARTS", parts },
-        .{ "BLOCKED", @intFromBool(p.blocked) },
+    const tb = if (w.blocks_only) single.groups(p.inputs) else @as(c_int, @intFromBool(p.blocked));
+    const out = try l.launch(g, if (tb > 1) &wide_kernel else kernel, &args, .{ .grid = .{ itemsOf(d, p.outputs) * parts * 32, 1, 1 }, .group = parts * 32 }, &.{
+        .{ "BITS", w.bits }, .{ "K", p.inputs }, .{ "N", p.outputs }, .{ "TOPK", topk }, .{ "GATED", @intFromBool(p.gated) }, .{ "PARTS", parts },
+        .{ "BLOCKED", tb },
     }, 1, .{.{ &.{ d.r * topk, p.outputs }, .bfloat16 }});
     return out[0];
 }
@@ -294,8 +331,9 @@ var sum_kernel: l.Kernel = .{
 pub fn passes(g: *Graph, kernel: *l.Kernel, w: *const Weights, x: Array, ids: Array, by: Array) !Array {
     const d = shapeOf(w, x).?;
     const lim = try g.fromSlice(f32, &.{w.limit}, &.{1});
-    const blocks = kernel == &expert_kernel and w.blocks != null;
-    const bank: Blocks = if (blocks) w.blocks.? else .{ .gate_up = w.gate_up, .down = w.down };
+    if (w.blocks_only and kernel != &expert_kernel) return error.WeightLayout;
+    const blocks = w.blocks_only or (kernel == &expert_kernel and w.blocks != null);
+    const bank: Blocks = if (blocks and w.blocks != null) w.blocks.? else .{ .gate_up = w.gate_up, .down = w.down };
     const act = try product(g, kernel, w, d, .{ .x = x, .w = bank.gate_up, .inputs = d.k, .outputs = d.n, .gated = true, .blocked = blocks }, ids, lim, by);
     return product(g, kernel, w, d, .{ .x = act, .w = bank.down, .inputs = d.n, .outputs = d.k, .gated = false, .blocked = blocks }, ids, lim, by);
 }
@@ -314,6 +352,14 @@ pub fn vectors(g: *Graph, w: *const Weights, x: Array, ids: Array, twice: ?Array
         for (&banks, 0..) |*b, from| b[i] = try g.sliceAxis(all, 0, @intCast(from), 2 * d.experts - 1 + @as(c_int, @intCast(from)));
     }
     const gate, const up = banks;
+    if (w.blocks_only) {
+        if (!moe.gather_qmv.gatherQmvGateUpEnabled() or !moe.gather_qmv_rows.moeRowsFusedEnabled()) return null;
+        if (d.r > vector_requests or !l.ready(g.s)) return null;
+        const act = try single.gateUp(g, x, gate, up, twice orelse try g.add(ids, ids), d.n, @intFromFloat(w.limit));
+        const slots = try g.reshape(ids, &.{d.r * topk});
+        if (d.r == 1 and down_row_ready and downRowTakes(g, w, d)) return try downRow(g, w, d, act, slots);
+        return try single.down(g, act, w.down, slots);
+    }
     const act = (try moe.gather_qmv_rows.gatherQmvGateUpRowsScaled(g.s, x, gate[0], gate[1], gate[2], up[0], up[1], up[2], twice orelse try g.add(ids, ids), bits, group, .affine, .{ .clamp = @intFromFloat(w.limit) })) orelse return null;
     if (d.r == 1 and down_row_ready and downRowTakes(g, w, d)) return try downRow(g, w, d, try g.adopt(act), try g.reshape(ids, &.{topk}));
     const parts = (try moe.gather_qmv.gatherQmv(g.s, try g.adopt(act), w.down.w, w.down.scales, w.down.biases, try g.reshape(ids, &.{d.r * topk}), bits, group, .affine, true)) orelse return null;
@@ -322,7 +368,9 @@ pub fn vectors(g: *Graph, w: *const Weights, x: Array, ids: Array, twice: ?Array
 
 /// One row's second product: the kit's text for a bank with a row for each expert, with the lengths as constants, and each lane's words asked for
 /// before the first is used. Same words. It is edited while this compiles, so a change of the kit's comes along or stops the build.
-pub var down_row_kernel: l.Kernel = .{
+pub var down_row_kernel = row_definition;
+var blocked_row_kernel = single.rowKernel(row_definition);
+const row_definition: l.Kernel = .{
     .name = "hy41tp_down_row",
     .inputs = &.{ "x", "w_q", "scales", "biases", "inds" },
     .outputs = &.{"y"},
@@ -354,9 +402,9 @@ fn downRowTakes(g: *Graph, w: *const Weights, d: Shape) bool {
 }
 
 fn downRow(g: *Graph, w: *const Weights, d: Shape, act: Array, ids: Array) !Array {
-    return (try l.launch(g, &down_row_kernel, &.{ act, w.down.w, w.down.scales, w.down.biases, ids }, .{ .grid = .{ 32, d.k, topk }, .group = 32, .tall = 8 }, &.{
-        .{ "GS", l.Packed.group }, .{ "BITS", w.bits }, .{ "ACT2", 0 }, .{ "INNER", d.n }, .{ "OUTER", d.k },
-    }, 1, .{.{ &.{ topk, d.k }, .bfloat16 }}))[0];
+    const kernel = if (w.blocks_only) &blocked_row_kernel else &down_row_kernel;
+    const ints = [_]l.Int{ .{ "GS", l.Packed.group }, .{ "BITS", w.bits }, .{ "ACT2", 0 }, .{ "INNER", d.n }, .{ "OUTER", d.k }, .{ "TB", single.groups(d.n) } };
+    return (try l.launch(g, kernel, &.{ act, w.down.w, w.down.scales, w.down.biases, ids }, .{ .grid = .{ 32, d.k, topk }, .group = 32, .tall = if (w.blocks_only) single.height else 8 }, if (w.blocks_only) &ints else ints[0..5], 1, .{.{ &.{ topk, d.k }, .bfloat16 }}))[0];
 }
 
 /// The forms of the banks a load has seen: what the text of one row's second product takes from a bank.
@@ -398,6 +446,8 @@ fn enabled(value: ?[]const u8) bool {
 }
 
 fn promptBanks(w: *const Weights) ?Blocks {
+    // A single-layout load has no native bank to select.
+    if (w.blocks_only) return .{ .gate_up = w.gate_up, .down = w.down };
     if (w.bits != 4 or !prompt_blocks) return null;
     return w.blocks;
 }
@@ -409,6 +459,7 @@ test "hy41_tp prompt blocks: choose a sorted bank at each call, falling back wit
     var w: Weights = undefined;
     w.bits = 4;
     w.blocks = null;
+    w.blocks_only = false;
     prompt_blocks = enabled(null);
     try t.expect(prompt_blocks and promptBanks(&w) == null);
     w.blocks = .{ .gate_up = undefined, .down = undefined };
@@ -419,9 +470,14 @@ test "hy41_tp prompt blocks: choose a sorted bank at each call, falling back wit
     try t.expect(promptBanks(&w) != null);
     w.bits = 8;
     try t.expect(promptBanks(&w) == null);
+    w.bits = 4;
+    w.blocks = null;
+    w.blocks_only = true;
+    prompt_blocks = false;
+    try t.expect(promptBanks(&w) != null);
 }
 
-fn sortedBlocks(g: *Graph, b: Blocks, d: Shape, input: Array, by: Array, row: Array, table: Array, limit: c_int) !?Array {
+fn sortedBlocks(g: *Graph, b: Blocks, only: bool, d: Shape, input: Array, by: Array, row: Array, table: Array, limit: c_int) !?Array {
     var tmp = g.scope();
     defer tmp.deinit();
     const shape = [_]c_int{ d.experts, 2 * d.n, -1 };
@@ -430,8 +486,8 @@ fn sortedBlocks(g: *Graph, b: Blocks, d: Shape, input: Array, by: Array, row: Ar
         .scales = try tmp.reshape(b.gate_up.scales, &shape),
         .biases = try tmp.reshape(b.gate_up.biases, &shape),
     };
-    const act = (try single.sorted(&tmp, input, pair, by, row, table, limit)) orelse return null;
-    const parts = (try single.sorted(&tmp, act, b.down, by, null, table, 0)) orelse return null;
+    const act = (try single.sorted(&tmp, only, input, pair, by, row, table, limit)) orelse return null;
+    const parts = (try single.sorted(&tmp, only, act, b.down, by, null, table, 0)) orelse return null;
     return try g.keep(parts);
 }
 
@@ -446,7 +502,8 @@ fn sorted(g: *Graph, w: *const Weights, d: Shape, x: Array, ids: Array) !?Parts 
     const table = try kit.blocks.hc.hc_prefill.sigmoidTable(g.s);
     const input = try g.reshape(x, &.{ d.r, 1, d.k });
     if (promptBanks(w)) |b| {
-        if (try sortedBlocks(g, b, d, input, by, row, table, @intFromFloat(w.limit))) |parts| return .{ .parts = parts, .place = place };
+        if (try sortedBlocks(g, b, w.blocks_only, d, input, by, row, table, @intFromFloat(w.limit))) |parts| return .{ .parts = parts, .place = place };
+        if (w.blocks_only) return null;
     }
     var bank: [3]Array = undefined;
     for ([_]Array{ w.gate_up.w, w.gate_up.scales, w.gate_up.biases }, &bank) |a, *o| o.* = try g.reshape(a, &.{ d.experts, 2 * d.n, -1 });
