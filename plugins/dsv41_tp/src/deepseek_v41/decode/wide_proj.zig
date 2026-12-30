@@ -217,7 +217,7 @@ pub const Kernel = struct {
         if (s.len != 2) return null;
         const p = shapeOf(l.kept, x, least_query, keptSplit(@intCast(s[1]), @intCast(s[0]))) orelse return null;
         const new = inBlocks(l, p.k, p.rows);
-        if (new and longForm(p.k, p.rows)) trial.note(.early_inputs);
+        if (new and longForm(p.k, p.rows)) trial.note(.eight_parts);
         return denseRows(if (new) self.blocks else self.dense, sc, if (new) l.blocks else l.kept, x, least_query, p.split, .bfloat16);
     }
 
@@ -236,7 +236,7 @@ pub const Kernel = struct {
     /// `x` `[rows, k]` by `w` `[n, k]`, both bf16, K in `split` parts.
     fn denseRows(kern: mlx.mlx_fast_metal_kernel, sc: *dsv41.Scope, w: A, x: A, from: usize, split: usize, out: mlx.mlx_dtype) !?A {
         const p = shapeOf(w, x, from, split) orelse return null;
-        if (split == 8) trial.note(.early_inputs);
+        if (split == 8) trial.note(.eight_parts);
         const h = try sc.reshape(x, &.{ 1, ci(p.rows), ci(p.k) });
         return try launch(kern, sc, &.{ h, w }, 2, out, p);
     }

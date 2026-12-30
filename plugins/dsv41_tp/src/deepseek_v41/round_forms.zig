@@ -85,7 +85,7 @@ pub inline fn on(form: Form) bool {
         .draft_out => trial.enabled(.draft_out, requested),
         .draft_layers => trial.enabled(.draft_layers, requested),
         // Two bits of a prompt's pass. In a group's round, and only there, they stand for these.
-        .eight_parts => if (who == .wide) trial.enabled(.early_inputs, requested) else requested,
+        .eight_parts => if (who == .wide) trial.enabled(.eight_parts, requested) else requested,
         .heads_codes => if (who == .wide) trial.enabled(.full_window, requested) else requested,
         else => requested,
     };
