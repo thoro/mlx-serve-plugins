@@ -466,13 +466,13 @@ test "hy41_tp trial: three bits alone set whose products are MLX's from 28 rows 
     const from = halves.once_from;
     const words = experts.words.on;
     defer {
+        st = .{};
+        apply();
         forms.set(was);
         experts.prompt_blocks = blocks;
         single.few_rows = few;
         halves.once_from = from;
         experts.words.on = words;
-        st = .{};
-        apply();
         forms.set(was);
     }
     const lanes = products.Packed.inLanes;
@@ -497,13 +497,13 @@ test "hy41_tp trial: bit 7 also puts a round's two small products beside the rou
     const from = halves.once_from;
     const words = experts.words.on;
     defer {
+        st = .{};
+        apply();
         forms.set(was);
         experts.prompt_blocks = blocks;
         single.few_rows = few;
         halves.once_from = from;
         experts.words.on = words;
-        st = .{};
-        apply();
         forms.set(was);
     }
     const lever = experts.beside_router;
@@ -523,11 +523,11 @@ test "hy41_tp trial: bit 4 alone sends a prompt's table rows off before its firs
     const words = experts.words.on;
     const first = trunk.rows_first;
     defer {
+        st = .{};
+        apply();
         experts.prompt_blocks = blocks;
         single.few_rows = few;
         experts.words.on = words;
-        st = .{};
-        apply();
         forms.set(was);
         trunk.rows_first = first;
     }
