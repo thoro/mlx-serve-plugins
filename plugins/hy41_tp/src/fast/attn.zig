@@ -6,6 +6,7 @@ const std = @import("std");
 const kit = @import("mlx_serve");
 const l = @import("launch.zig");
 const order = @import("../rows.zig");
+const keys = @import("keys.zig");
 
 const Array = l.Array;
 const Graph = l.Graph;
@@ -41,6 +42,8 @@ pub const Call = struct {
     /// The rows' rotary angles F32 `[R, 64]`: 32 cosines, then 32 sines.
     angles: Array,
     kv_b: l.Packed,
+    /// `keys.rowsOf` it, where a load made them. Those of one row's own form (`alone`) stay with the codes.
+    keys: ?Array = null,
     /// The users' KV rows, BF16 `[.., rows, 576]`.
     kv: []const Array,
     rows: []const Row,
@@ -205,6 +208,7 @@ pub fn absorb(g: *Graph, c: *const Call, r: c_int, h: c_int) !Array {
         return y[0];
     }
     const at: l.Grid = .{ .grid = .{ latent / 64 * 64, h, @divTrunc(r + 15, 16) }, .group = 64 };
+    if (c.keys) |w| if (try keys.absorb(g, w, c.q, c.angles, h, at)) |y| return y;
     const kernel = if (absorb_four and r > 1) &absorb_four_kernel else &absorb_kernel;
     const out = try l.launch(g, kernel, &args, at, &.{}, 1, .{.{ &shape, .bfloat16 }});
     return out[0];

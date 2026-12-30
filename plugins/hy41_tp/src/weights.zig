@@ -218,6 +218,16 @@ pub const Reader = struct {
         return out;
     }
 
+    /// `fast.keys.rowsOf` the `kv_b` `m` in a buffer of their own, where the load is a trial's.
+    pub fn keyed(r: *const Reader, m: Matrix) !?A {
+        if (m.bits != 8 or !fast.small_wide.wanted() or !fast.ready(r.g.s)) return null;
+        var g = r.g.scope();
+        defer g.deinit();
+        const rows = try r.own(try fast.keys.rowsOf(&g, m.codes()) orelse return null);
+        fast.keys.held += 1;
+        return rows;
+    }
+
     /// Two matrices as one: the second's rows behind the first's on axis 0, or its columns beside them on axis 1.
     pub fn joined(r: *const Reader, comptime first: []const u8, comptime second: []const u8, args: anytype, axis: c_int) !Matrix {
         var g = r.g.scope();

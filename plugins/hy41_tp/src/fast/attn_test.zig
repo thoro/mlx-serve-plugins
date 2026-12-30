@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const attn = @import("attn.zig");
+const key_rows = @import("keys.zig");
 const l = @import("launch.zig");
 const tk = @import("testkit.zig");
 const trials = @import("trials.zig");
@@ -924,6 +925,74 @@ test "hy41_tp gpu attention: a cache row alone, by 256 threads, has the words of
                 defer attn.row_one_kernel = held;
                 try t.expect(!std.mem.eql(u16, beside, try tk.words(&g, (try attn.kvRows(&g, row, norm, turn, 1e-5, false)) orelse return error.Declined)));
             }
+        }
+    }
+}
+
+test "hy41_tp key rows: kept are each head's 192 rows in front, as code, scale and bias give them" {
+    var h = tk.Host.init(12);
+    defer h.deinit();
+    var g = l.Graph.init(t.allocator, tk.stream());
+    defer g.deinit();
+    const heads = 3;
+    const m = try h.matrix(heads * per_head, attn.latent, 8, 0.05);
+    const got = try tk.words(&g, (try key_rows.rowsOf(&g, try m.arrays(&g, &.{heads * per_head}))).?);
+    try t.expectEqual(heads * attn.key * attn.latent, got.len);
+    for (0..heads) |head| for (0..attn.key) |i| for (0..attn.latent) |j| {
+        const row = head * per_head + i;
+        const group = (row * attn.latent + j) / 64;
+        const product = m.scales[group] * @as(f32, @floatFromInt(m.codes[row * attn.latent + j]));
+        try t.expectEqual(tk.toBf16(product + m.biases[group]), got[(head * attn.key + i) * attn.latent + j]);
+    };
+    for ([_]struct { c_int, c_int, u4 }{ .{ 449, 512, 8 }, .{ 448, 1024, 8 }, .{ 448, 512, 4 } }) |c|
+        try t.expectEqual(null, try key_rows.rowsOf(&g, try tk.blank(&g, &.{c[0]}, c[1], c[2])));
+}
+
+test "hy41_tp gpu key rows: absorb from them is as near to float64 as from the codes, with the same rotary words, a row the same in any company, and planted faults show" {
+    try tk.needNax();
+    defer key_rows.on = false;
+    for ([_][2]c_int{ .{ 2, 16 }, .{ 5, 32 }, .{ 16, 16 }, .{ 17, 32 }, .{ 116, 32 }, .{ 500, 16 }, .{ 905, 32 } }) |shape| {
+        const r, const h = shape;
+        var x = try Inputs.window(@intCast(h), 1, @intCast(r), 512);
+        defer x.deinit();
+        var g = l.Graph.init(t.allocator, tk.stream());
+        defer g.deinit();
+        var kv: [1]l.Array = undefined;
+        var c = try x.call(&g, &kv);
+        c.keys = (try key_rows.rowsOf(&g, c.kv_b)).?;
+        var said: [2][]const u16 = undefined;
+        for (&said, [_]bool{ false, true }) |*s, on| {
+            key_rows.on = on;
+            const was = key_rows.ran;
+            s.* = try tk.words(&g, try attn.absorb(&g, &c, r, h));
+            try t.expectEqual(was + @intFromBool(on), key_rows.ran);
+        }
+        // Rows and heads at both ends and in the middle.
+        var far: [2]f64 = @splat(0);
+        const rows, const heads = .{ @as(usize, @intCast(r)), @as(usize, @intCast(h)) };
+        for ([_]usize{ 0, rows / 2, rows - 1 }) |row| for ([_]usize{ 0, heads / 2, heads - 1 }) |head| {
+            const want = x.absorbed(row, head);
+            const at = (row * heads + head) * attn.row_width;
+            for (&far, said) |*f, s| f.* = @max(f.*, tk.distance(s[at..][0..attn.latent], want[0..attn.latent]));
+            try t.expectEqualSlices(u16, said[0][at + attn.latent ..][0..attn.rotary], said[1][at + attn.latent ..][0..attn.rotary]);
+        };
+        errdefer std.debug.print("{d} rows, {d} heads: {e} from the codes, {e} from the rows\n", .{ r, h, far[0], far[1] });
+        try t.expect(far[1] < 1.5 * far[0] and far[1] < 5e-3);
+        // The first two rows alone.
+        if (r > 2) {
+            var two = c;
+            two.q = try g.sliceAxis(c.q, 0, 0, 2);
+            two.angles = try g.sliceAxis(c.angles, 0, 0, 2);
+            const few = try tk.words(&g, try attn.absorb(&g, &two, 2, h));
+            try t.expectEqualSlices(u16, said[1][0..few.len], few);
+        }
+        for ([_][2][]const u8{ .{ "storage[i] = m < R", "storage[i] = m + 1 < R" }, .{ "C[e] += P[e];", "C[e] += k == 128 ? 0.0f : P[e];" } }) |fault| {
+            const good = key_rows.kernel;
+            defer key_rows.kernel = good;
+            key_rows.kernel = try x.host.faulty(&good, fault[0], fault[1]);
+            const bad = try tk.words(&g, try attn.absorb(&g, &c, r, h));
+            const at = ((rows - 1) * heads + heads - 1) * attn.row_width;
+            try t.expect(tk.distance(bad[at..][0..attn.latent], x.absorbed(rows - 1, heads - 1)[0..attn.latent]) > 0.1);
         }
     }
 }

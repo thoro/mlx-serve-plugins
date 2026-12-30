@@ -59,6 +59,15 @@ pub var kernel: l.Kernel = .{
     .header = l.edited(l.edited(router.kernel_header, "b((device bfloat*)w, ext(32, 32), strides);", "b((device bfloat*)w, ext(32, 32), blocks);"), "  // The last live row", "  const metal::array<int, 2> blocks{1, 32};\n  // The last live row"),
 };
 
+/// The numbers of the 8-bit matrix `p` `[n, k]` in BF16.
+pub fn numbers(g: *l.Graph, p: l.Packed) !Array {
+    const n, const words = shape(p.w)[0..2].*;
+    const codes = try g.astype(try g.reshape(try g.call(mlx.mlx_view, .{ p.w, .uint8 }), &.{ n, @divExact(words, 16), 64 }), .float32);
+    const scales = try g.expandDims(try g.astype(p.scales, .float32), 2);
+    const biases = try g.expandDims(try g.astype(p.biases, .float32), 2);
+    return g.reshape(try g.astype(try g.add(try g.mul(codes, scales), biases), .bfloat16), &.{ n, 4 * words });
+}
+
 /// The numbers of the 8-bit matrix `p` `[n, k]` in BF16 and in blocks: `[n, k]` again, n / 32 rows of k / 32 blocks. Null where no kernel takes them.
 pub fn blocks(g: *l.Graph, p: l.Packed) !?Array {
     const sh = shape(p.w);
@@ -66,11 +75,7 @@ pub fn blocks(g: *l.Graph, p: l.Packed) !?Array {
     const n = sh[0];
     const k = 4 * sh[1];
     if (@rem(n, side) != 0 or @rem(k, 128 * split) != 0 or !p.has(&.{n}, k, 8)) return null;
-    const codes = try g.astype(try g.reshape(try g.call(mlx.mlx_view, .{ p.w, .uint8 }), &.{ n, @divExact(k, 64), 64 }), .float32);
-    const scales = try g.expandDims(try g.astype(p.scales, .float32), 2);
-    const biases = try g.expandDims(try g.astype(p.biases, .float32), 2);
-    const w = try g.astype(try g.add(try g.mul(codes, scales), biases), .bfloat16);
-    const cut = try g.transpose(try g.reshape(w, &.{ @divExact(n, side), side, @divExact(k, side), side }), &.{ 0, 2, 1, 3 });
+    const cut = try g.transpose(try g.reshape(try numbers(g, p), &.{ @divExact(n, side), side, @divExact(k, side), side }), &.{ 0, 2, 1, 3 });
     return try g.contiguous(try g.reshape(cut, &.{ n, k }));
 }
 

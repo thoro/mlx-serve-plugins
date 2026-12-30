@@ -65,6 +65,7 @@ pub const Drafter = struct {
         for (layers, 0..) |*l, i| {
             const at = "model.dfly_layers.{d}.";
             const own = at ++ "self_attn.";
+            const kv_b = try r.matrix(own ++ "kv_b_proj", .{i});
             l.* = .{
                 .attn_norm = try r.get(at ++ "input_layernorm.weight", .{i}),
                 .attention = .{
@@ -73,7 +74,8 @@ pub const Drafter = struct {
                     .q_b = try r.matrix(own ++ "q_b_proj", .{i}),
                     .kv_a = try r.matrix(own ++ "kv_a_proj_with_mqa", .{i}),
                     .kv_norm = try r.get(own ++ "kv_a_layernorm.weight", .{i}),
-                    .kv_b = try r.matrix(own ++ "kv_b_proj", .{i}),
+                    .kv_b = kv_b,
+                    .keys = try r.keyed(kv_b),
                     .gate = try r.matrix(own ++ "linear_gate", .{i}),
                     .sinks = try r.get(own ++ "learnable_sink_param", .{i}),
                     .out = try r.matrix(own ++ "o_proj", .{i}),
@@ -337,6 +339,7 @@ fn attention(cfg: *const Config, m: *const attn.Attention, g: *Graph, from: []co
             .q = try p.of(g, q),
             .angles = try p.of(g, angles),
             .kv_b = m.kv_b.codes(),
+            .keys = m.keys,
             .kv = &.{},
             .large = forms.large(from.len),
             .rows = &.{},
