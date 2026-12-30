@@ -8,6 +8,7 @@ const Config = config.Config;
 const max_rows = @import("fast/attn.zig").max_rows;
 const block_rows = @import("fast/experts.zig").block_rows;
 const Upper = @import("fast/head4.zig").Upper;
+const small_wide = @import("fast/small_wide.zig");
 /// The rows of a prompt's rest that the host joins to its last pass, and one.
 const rest = kit.bases.run.TAIL_MERGE_MAX;
 const TensorCut = kit.weights.shard.TensorCut;
@@ -204,6 +205,7 @@ fn headerBytes(a: std.mem.Allocator, json: []const u8, p: *const abi.Parsed, ran
         // BF16 in the pack, F32 in the forward; the router in both (`experts.Experts.narrow`).
         const router = std.mem.endsWith(u8, name, ".mlp.gate.weight");
         sum.all += if (config.wide(name) and std.mem.eql(u8, t.dtype, "BF16")) @as(u64, if (router) 3 else 2) * part else part;
+        if (std.mem.eql(u8, t.dtype, "U32")) sum.all += small_wide.billed(name, part);
         // A lone row of a pair's rounds reads the copy (`rounds.Rounds.picked`).
         if (rank != null and std.mem.eql(u8, name, "lm_head.weight") and config.drafter(p) != null) {
             const k = config.of(p).hidden_size;
@@ -327,6 +329,29 @@ test "hy41_tp: the bill counts a router in F32 and in BF16, another tensor that 
         var h: Held = .{};
         try headerBytes(arena.allocator(), json, &p, 1, &h);
         try testing.expectEqual(17 * 64 * x[1], h.all);
+    }
+}
+
+test "hy41_tp small_wide: the bill counts the BF16 numbers of the target's small matrices where a trial's load keeps them" {
+    const mem: kit.sdk.fixture.MemDir = .{ .files = &.{} };
+    var p: abi.Parsed = .{};
+    try testing.expect(config.parse(&mem.packDir(), .of(fixture.wide_json), .{}, null, true, &p).isOk());
+    defer config.freeParsed(&p);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    small_wide.asked = true;
+    defer small_wide.asked = false;
+    // The tensor, and its bytes in the bill for each byte of codes that the rank holds.
+    for ([_]struct { []const u8, u64 }{ .{ "model.layers.1.self_attn.q_a_proj.weight", 3 }, .{ "model.layers.1.self_attn.kv_a_proj_with_mqa.weight", 3 }, .{ "model.layers.1.mlp.routed_expert_down_proj.weight", 3 }, .{ "model.layers.1.self_attn.q_b_proj.weight", 1 }, .{ "model.dfly_layers.0.self_attn.q_a_proj.weight", 1 } }) |x| {
+        const json = try std.fmt.allocPrint(arena.allocator(), "{{\"{s}\":{{\"dtype\":\"U32\",\"shape\":[128,768],\"data_offsets\":[0,393216]}}}}", .{x[0]});
+        var h: Held = .{};
+        try headerBytes(arena.allocator(), json, &p, 1, &h);
+        small_wide.asked = false;
+        var was: Held = .{};
+        try headerBytes(arena.allocator(), json, &p, 1, &was);
+        small_wide.asked = true;
+        try testing.expect(was.all > 0);
+        try testing.expectEqual(x[1] * was.all, h.all);
     }
 }
 

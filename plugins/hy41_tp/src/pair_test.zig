@@ -709,6 +709,8 @@ test "hy41_tp ride: a pass too narrow for halves is cut in two for the round tha
         try testing.expectEqual(0, ride.ran[0]);
         try testing.expectEqual(sums, p.sums);
     }
+    // Its own lever alone.
+    ride.on = false;
     ride.short_rows = 90;
     Hosted.same_cut = false;
     try p.both();

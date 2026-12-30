@@ -161,21 +161,58 @@ pub const header = edits(mm.NAX_HEADER, &.{
     .{ 2, "q.params((kb * G::kBK + col + g * kGV) / Q::kGroup)", "q.params(((kb * G::kBK + col + g * kGV) / (64 * HY_TB)) * (32 * HY_TB) + ((kb * G::kBK + col + g * kGV) / 64) % HY_TB)" },
 });
 
-fn Readers(comptime tb: c_int) type {
+// The kit unpacks a 4-bit weight at a time: shift, mask, to a float, scale and bias. Here two codes of a packed word are the two halves of a half2 as
+// they lie: a code in the lowest bits of a half's mantissa is code * 2^-24, four bits higher code * 2^-20. The product with the scale stays exact, so
+// scale * code + bias is rounded once, as the kit's, to the same word.
+const halves_header = edits(header, &.{.{
+    1,
+    \\    STEEL_PRAGMA_UNROLL
+    \\    for (short i = 0; i < kWords; i++) {
+    \\      if (col + i * kPer < k_valid) {
+    \\        vec<WT, kPer> v;
+    \\        STEEL_PRAGMA_UNROLL
+    \\        for (short j = 0; j < kPer; j++) {
+    \\          v[j] = Q::dq(p[i / kWPG], (raw[i] >> (kBits * j)) & kMask);
+    \\        }
+    \\        *(threadgroup vec<WT, kPer>*)(dst + i * kPer) = v;
+    \\      }
+    \\    }
+    ,
+    \\    static_assert(kBits == 4, "codes of 4 bits");
+    \\    STEEL_PRAGMA_UNROLL
+    \\    for (short i = 0; i < kWords; i++) {
+    \\      if (col + i * kPer >= k_valid) continue;
+    \\      const uint low = raw[i], high = raw[i] >> 8;
+    \\      const half2 a = as_type<half2>(low & 0x000f000fu), b = as_type<half2>(low & 0x00f000f0u);
+    \\      const half2 c = as_type<half2>(high & 0x000f000fu), d = as_type<half2>(high & 0x00f000f0u);
+    \\      const float s0 = p[i / kWPG].s * 0x1p24f, s1 = p[i / kWPG].s * 0x1p20f, o = p[i / kWPG].b;
+    \\      vec<WT, 8> v;
+    \\      v[0] = WT(s0 * float(a.x) + o); v[1] = WT(s1 * float(b.x) + o); v[2] = WT(s0 * float(c.x) + o); v[3] = WT(s1 * float(d.x) + o);
+    \\      v[4] = WT(s0 * float(a.y) + o); v[5] = WT(s1 * float(b.y) + o); v[6] = WT(s0 * float(c.y) + o); v[7] = WT(s1 * float(d.y) + o);
+    \\      *(threadgroup vec<WT, 8>*)(dst + i * 8) = v;
+    \\    }
+}});
+
+comptime {
+    std.debug.assert(tile_inputs == 64); // one group a row of a block: HY_TB is 1
+}
+
+fn Readers(comptime halves: bool) type {
     return struct {
-        const prefix = std.fmt.comptimePrint("#define HY_TB {d}\n", .{tb});
+        const prefix = "#define HY_TB 1\n" ++ if (halves) halves_header else header;
+        const suffix = if (halves) "_halves" else "";
         var pair_kernel: l.Kernel = .{
-            .name = "hy41tp_blocks_sorted_pair" ++ std.fmt.comptimePrint("{d}", .{tb}),
+            .name = "hy41tp_blocks_sorted_pair" ++ suffix,
             .inputs = &.{ "x", "w", "scales", "biases", "up_w", "up_scales", "up_biases", "tiles", "tile_count", "params", "sigtab", "rmap", "gsc", "usc", "row_wt" },
             .outputs = &.{"y"},
-            .header = prefix ++ header ++ source("kernels/moe/gather_qmm_nax_mapped_header.metal"),
+            .header = prefix ++ source("kernels/moe/gather_qmm_nax_mapped_header.metal"),
             .body = "typedef bfloat T;\n" ++ source("kernels/moe/gather_qmm_nax_mapped.metal"),
         };
         var sorted_kernel: l.Kernel = .{
-            .name = "hy41tp_blocks_sorted_down" ++ std.fmt.comptimePrint("{d}", .{tb}),
+            .name = "hy41tp_blocks_sorted_down" ++ suffix,
             .inputs = &.{ "x", "w", "scales", "biases", "tiles", "tile_count", "params" },
             .outputs = &.{"y"},
-            .header = prefix ++ header,
+            .header = prefix,
             .body = "typedef bfloat T;\n" ++ source("kernels/moe/gather_qmm_nax.metal"),
         };
     };
@@ -183,7 +220,7 @@ fn Readers(comptime tb: c_int) type {
 
 // The kit's guards are private. Exercise them through its public reader, comparing a small generated
 // bank against the new reader once per specialization. No part of a model or its graph is cached.
-const Check = struct { plan: mm.Plan, paired: bool, tb: c_int, align_k: bool, align_n: bool, limit: c_int };
+const Check = struct { plan: mm.Plan, paired: bool, halves: bool, tb: c_int, align_k: bool, align_n: bool, limit: c_int };
 var checked: std.AutoHashMapUnmanaged(Check, bool) = .empty;
 
 fn canary(parent: *Graph, key: Check, per: c_int, k: c_int, table: Array) !bool {
@@ -233,7 +270,7 @@ pub fn sorted(g: *Graph, only: bool, x: Array, w: l.Packed, ids: Array, row: ?Ar
     const m = kit.mlx_ops.shape(ids)[0];
     if (streams and streamsAt(m, e, k, n)) return try streamed(g, x, w, ids, row, table, limit);
     const p = mm.plan(m, e, k, n, paired);
-    const key: Check = .{ .plan = p, .paired = paired, .tb = if (only) groups(k) else 1, .align_k = @rem(k, p.bk) == 0, .align_n = @rem(n, 64) == 0, .limit = limit };
+    const key: Check = .{ .plan = p, .paired = paired, .halves = streams, .tb = if (only) groups(k) else 1, .align_k = @rem(k, p.bk) == 0, .align_n = @rem(n, 64) == 0, .limit = limit };
     const ok = checked.get(key) orelse blk: {
         const pending = mlx.errorPending();
         const pass = canary(g, key, @divTrunc(m, e), k, table) catch fail: {
@@ -241,7 +278,7 @@ pub fn sorted(g: *Graph, only: bool, x: Array, w: l.Packed, ids: Array, row: ?Ar
             break :fail false;
         };
         try checked.put(std.heap.c_allocator, key, pass);
-        if (!pass) kit.log.warn("hy41_tp: sorted blocks declined, paired={} bm={d} bk={d}\n", .{ paired, p.bm, p.bk });
+        if (!pass) kit.log.warn("hy41_tp: sorted blocks declined, paired={} halves={} bm={d} bk={d}\n", .{ paired, streams, p.bm, p.bk });
         break :blk pass;
     };
     if (!ok) return null;
@@ -249,7 +286,8 @@ pub fn sorted(g: *Graph, only: bool, x: Array, w: l.Packed, ids: Array, row: ?Ar
 }
 
 /// Whether a prompt's sorted experts run with one unpacked weight tile a group, which the matrix unit reads itself while the threads fetch the next
-/// packed one. The kit's plan holds two there and loads both sides of a product as fragments. Same words. Set by a trial alone.
+/// packed one. The kit's plan holds two there and loads both sides of a product as fragments. Where that plan stays, it unpacks two codes at a time,
+/// too. Same words. Set by a trial alone.
 pub var streams = false;
 /// Launches that did.
 pub var streamed_calls: usize = 0;
@@ -278,7 +316,7 @@ var stream_kernel: l.Kernel = .{
     .name = "hy41tp_expert_stream",
     .inputs = &.{ "x", "w", "scales", "biases", "tiles", "tile_count", "sigtab", "rmap" },
     .outputs = &.{"y"},
-    .header = "#define HY_TB 1\n" ++ header ++ source("kernels/moe/gather_qmm_nax_mapped_header.metal") ++ @embedFile("kernels/expert_feed.metal"),
+    .header = "#define HY_TB 1\n" ++ halves_header ++ source("kernels/moe/gather_qmm_nax_mapped_header.metal") ++ @embedFile("kernels/expert_feed.metal"),
     .body = @embedFile("kernels/expert_stream.metal"),
 };
 
@@ -324,10 +362,10 @@ fn launch(g: *Graph, x: Array, w: l.Packed, ids: Array, row: ?Array, table: Arra
         const params = try g.fromSlice(i32, &.{ width, k, n }, &.{3});
         const args = [_]Array{ x, w.w, w.scales, w.biases, w.w, w.scales, w.biases, t.tiles, t.count, params, table, map, table, table, mm.wtArg(.{}) };
         const both = ints ++ [_]l.Int{ .{ "EPI", limit + 1 }, .{ "ESC", 0 }, .{ "WEIGHTED", 0 } };
-        return (try l.launch(g, if (key.tb == 1) &Readers(1).pair_kernel else &Readers(tile_inputs / 64).pair_kernel, &args, at, &both, 1, out))[0];
+        return (try l.launch(g, if (key.halves) &Readers(true).pair_kernel else &Readers(false).pair_kernel, &args, at, &both, 1, out))[0];
     }
     const params = try g.fromSlice(i32, &.{ width, k }, &.{2});
-    return (try l.launch(g, if (key.tb == 1) &Readers(1).sorted_kernel else &Readers(tile_inputs / 64).sorted_kernel, &.{ x, w.w, w.scales, w.biases, t.tiles, t.count, params }, at, &ints, 1, out))[0];
+    return (try l.launch(g, if (key.halves) &Readers(true).sorted_kernel else &Readers(false).sorted_kernel, &.{ x, w.w, w.scales, w.biases, t.tiles, t.count, params }, at, &ints, 1, out))[0];
 }
 
 test "hy41_tp few rows: whole rank tiles cover every slot and leave other input strides alone" {

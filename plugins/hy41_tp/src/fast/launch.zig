@@ -6,6 +6,7 @@ const mlx = kit.mlx;
 const ops = kit.mlx_ops;
 const tk = @import("testkit.zig");
 const forms = @import("../forms.zig");
+const small_wide = @import("small_wide.zig");
 
 pub const Array = ops.Array;
 pub const Graph = ops.Graph;
@@ -103,6 +104,8 @@ pub const Packed = struct {
     w: Array,
     scales: Array,
     biases: Array,
+    /// The same numbers for wide rounds (`small_wide.blocks`), where a load made them.
+    wide: ?Array = null,
 
     /// Whether it is `[lead.., k]` at `bits`.
     pub fn has(p: Packed, lead: []const c_int, k: c_int, bits: c_int) bool {
@@ -125,6 +128,7 @@ pub const Packed = struct {
             forms.ran(.many, rows);
             return y;
         };
+        if (p.wide) |w| if (bits == 8) if (try small_wide.product(g, w, x)) |y| return y;
         if (bits != 8 or inLanes(rows, @intCast(ops.shape(p.w)[0]))) if (try kit.blocks.qmm.lane_qmm.qmm(x, p.w, p.scales, p.biases, @intCast(bits), group, g.s)) |y| return g.adopt(y);
         return g.qmm(x, p.w, p.scales, p.biases, group, bits);
     }

@@ -601,16 +601,17 @@ test "hy41_tp gpu experts: one or two layouts give the same words through vector
     }
 }
 
-test "hy41_tp gpu experts: a prompt's rows through one weight tile a group keep the words of the kit's two" {
+test "hy41_tp gpu experts: a prompt's rows through one weight tile a group, or codes unpacked in pairs, keep the words of the kit's launch" {
     try tk.needNax();
     const single = @import("expert_blocks.zig");
     var b = try Block.init(4);
     defer b.host.deinit();
     defer single.streams = false;
-    const most = 192;
+    const most = 200;
     const x = try b.host.normal(most * k, 1);
-    // Rows for 28 to 128 an expert of the bank; with 17 of its 24 picked, some have no tile and some more than one.
-    for ([_]u32{ bank, 17 }) |among| for ([_]usize{ 42, 57, 72, 100, 143, 150, most }) |rows| {
+    // One tile a group takes 28 to 128 rows an expert of the bank, 42 to 192 rows; the kit's launch the others, with the codes in pairs. With 17 of its
+    // 24 experts picked, some have no tile and some more than one.
+    for ([_]u32{ bank, 17 }) |among| for ([_]usize{ 20, 40, 42, 57, 72, 100, 143, 150, 192, most }) |rows| {
         errdefer std.debug.print("{d} rows, {d} experts\n", .{ rows, among });
         const by = try sortedOnHost(b.host.arena.allocator(), try picks(&b.host, rows, among), bank);
         var g = l.Graph.init(t.allocator, tk.stream());
@@ -630,7 +631,7 @@ test "hy41_tp gpu experts: a prompt's rows through one weight tile a group keep 
             const act = (try single.sorted(&g, false, in, pair, ids, row, table, limit)) orelse return error.Declined;
             out[0] = try tk.words(&g, act);
             out[1] = try tk.words(&g, (try single.sorted(&g, false, act, banks.down, ids, null, table, 0)) orelse return error.Declined);
-            try t.expectEqual(before + 2 * i, single.streamed_calls);
+            try t.expectEqual(before + if (rows >= 42 and rows <= 192) 2 * i else 0, single.streamed_calls);
         }
         for (words[0], words[1]) |today, one| try t.expectEqualSlices(u16, today, one);
     };

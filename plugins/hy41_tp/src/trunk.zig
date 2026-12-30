@@ -107,7 +107,9 @@ pub const Trunk = struct {
         const all: Input = .{ .flat = flat, .row = row, .found = found, .dt = dt };
         const last_row = r.logits == .last_row and !r.want_hidden and r.slots == 1;
         var x: streams.Streams = undefined;
-        const rides = if (w.riding) |state| ride.short and read_trial.takes(w.read_once, w.read_wide, n) and state.wants() else false;
+        const once = read_trial.takes(w.read_once, w.read_wide, n);
+        const narrow = n < cutFrom(true);
+        const rides = if (w.riding) |state| narrow and once and state.wants(true) else false;
         if (cutOf(&r, &c, w.read_once, counts.len > 0, rides)) |cut| {
             const second = [_]u32{c.positions[0] + @as(u32, @intCast(cut))};
             var ctx_a = c;
@@ -129,11 +131,10 @@ pub const Trunk = struct {
             defer b.deinit();
             if (lead) a.due = .{};
             var sent: Sent = .{};
-            const once = read_trial.takes(w.read_once, w.read_wide, n);
             var both: Halves = .{ .a = &a, .b = &b, .sent = &sent, .last_row = last_row };
             // The layers a round of the writers takes with it; the rest follow here.
-            if (once) if (w.riding) |state| if (state.take()) |company| {
-                if (n < cutFrom(true)) ride.noteShort(n);
+            if (once) if (w.riding) |state| if (state.take(narrow)) |company| {
+                if (narrow) ride.noteShort(n);
                 // Nothing of this pass is on its way over the link when the host begins the round.
                 for (open) |o| if (o.ctx != null) try kit.mlx_ops.eval(o);
                 if (found.ctx != null) try kit.mlx_ops.eval(found);
@@ -658,7 +659,7 @@ const Flow = struct {
     fn fedBy(f: *Flow, lg: *Graph, i: usize, m: fast.hc.Entered, own: A) !void {
         const cfg = f.w.cfg;
         const l = &f.w.layers[i];
-        const y = try f.sum(lg, own, m.h, if (i + 1 == f.w.layers.len) null else f.w.layers[i + 1].attention.next());
+        const y = try f.sum(lg, own, m.h, if (i + 1 == f.w.layers.len) null else f.w.layers[i + 1].attention.next(f.rows.tokens.len));
         try f.pass(.{ .h = m.h, .gates = m.gates, .y = y, .norm = l.mlp_out, .waits = f.waits() });
         if (std.mem.indexOfScalar(u32, f.r.capture_layers, @intCast(i)) != null) {
             try f.r.capture(f.g, @intCast(i), try lg.reshape(try streams.settle(lg, f.x, streams.epsOf(cfg)), &.{ f.r.slots, f.r.rows, @intCast(cfg.hc_mult), @intCast(cfg.hidden_size) }));
