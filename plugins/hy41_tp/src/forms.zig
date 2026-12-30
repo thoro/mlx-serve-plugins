@@ -49,7 +49,7 @@ pub fn mask(comptime forms: []const Form) Mask {
     return out;
 }
 
-// Separate from the default-on passes. Its bit rides the same first-forward exchange.
+/// `HY41TP_DRAWN`: drafts of requests with a temperature are drawn. Not in `every`: it changes who settles a round, no pass.
 pub const drawn: Mask = 1 << 13;
 pub const every: Mask = mask(std.enums.values(Form));
 /// Those that change a number's last places. The others keep every word.
@@ -83,9 +83,7 @@ pub fn wanted() Mask {
     for (std.enums.values(Form)) |f| {
         if (parse(if (std.c.getenv(f.variable())) |v| std.mem.span(v) else null)) out |= @as(Mask, 1) << @intFromEnum(f);
     }
-    if (std.c.getenv("HY41TP_DRAWN")) |v| if (parse(std.mem.span(v))) {
-        out |= drawn;
-    };
+    if (parse(if (std.c.getenv("HY41TP_DRAWN")) |v| std.mem.span(v) else null)) out |= drawn;
     return out;
 }
 
@@ -94,6 +92,7 @@ pub fn load() void {
     agreed = false;
     active = wanted();
     for (std.enums.values(Form)) |f| if (!on(f)) kit.log.info("hy41_tp: {s} switches it off\n", .{f.variable()});
+    if (active & drawn == 0) kit.log.info("hy41_tp: HY41TP_DRAWN switches it off\n", .{});
 }
 
 pub fn own() Mask {
@@ -105,7 +104,7 @@ pub fn agree(others: Mask) void {
     for (std.enums.values(Form)) |f| {
         if (on(f) and others >> @intFromEnum(f) & 1 == 0) kit.log.warn("hy41_tp: {s} switches it off on the other Mac, so on both\n", .{f.variable()});
     }
-    if (active & drawn != 0 and others & drawn == 0) kit.log.warn("hy41_tp: HY41TP_DRAWN off on peer, disabling on both\n", .{});
+    if (active & drawn != 0 and others & drawn == 0) kit.log.warn("hy41_tp: HY41TP_DRAWN switches it off on the other Mac, so on both\n", .{});
     active &= others;
     agreed = true;
 }
@@ -187,6 +186,8 @@ test "hy41_tp forms: each has a variable of its own and is on unless that is set
     for (std.enums.values(Form), 0..) |f, i| for (std.enums.values(Form)[0..i]) |other| try t.expect(!std.mem.eql(u8, f.variable(), other.variable()));
     for ([_]?[]const u8{ null, "1" }) |x| try t.expect(parse(x));
     for ([_][]const u8{ "0", "", "2", "on" }) |x| try t.expect(!parse(x));
+    // Nothing set: every pass, and drawn drafts.
+    try t.expectEqual(every | drawn, wanted());
 }
 
 test "hy41_tp forms: two ranks run what both have on" {

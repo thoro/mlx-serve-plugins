@@ -2625,3 +2625,161 @@ test "hy41_tp drawn: peer must also start, on either rank" {
         }
     }
 }
+
+/// Whole sampled rounds through `step_group`: each word they commit against what a plain step says behind the same text.
+const StepLaw = struct {
+    const users = 5;
+    const temps = [users]f32{ 0, 0.12, 0.2, 0.35, 0.7 };
+    const classes = 4;
+    const Sum = struct { seen: f64 = 0, want: f64 = 0, spread: f64 = 0 };
+
+    fn class(id: usize) usize {
+        return if (id == spoken[0]) 0 else if (id == spoken[1]) 1 else if (id < words / 2) 2 else 3;
+    }
+
+    fn begin(r: *Run, u: usize) !void {
+        try r.enter(u);
+        try r.prompt(u);
+        try r.enter(8 + u);
+        _ = try r.say(8 + u, r.texts[u].ids[0..prompts[u]]);
+    }
+
+    fn job(b: *Bench) !void {
+        var r: Run = undefined;
+        try open(&r, b, users, 1);
+        for (0..users) |u| r.leave(u);
+        for (0..users) |u| try begin(&r, u);
+        defer for (0..users) |u| {
+            r.leave(u);
+            r.leave(8 + u);
+        };
+        r.m.rounds.?.d.sure_bias = try b.g.scalar(50, .float32);
+        // By request, by the word's place in its round (first, second, later) and by the class of the word.
+        var sums: [users][3][classes]Sum = @splat(@splat(@splat(.{})));
+        var read: [users]usize = @splat(0);
+        var kept: [users]usize = @splat(0);
+        var copied: [2]usize = @splat(0);
+        var unlikely: usize = 0;
+        // How unlikely the words were, against what the law expects of that.
+        var nll: [users]Sum = @splat(.{});
+        for (0..rounds_n) |turn| {
+            for (0..users) |u| if (r.at[u] > 170) {
+                r.leave(u);
+                r.leave(8 + u);
+                try begin(&r, u);
+            };
+            try r.trust();
+            var fs: [users]abi.Forward = undefined;
+            var outs: [users]abi.ForwardOut = @splat(.{});
+            var handles: [users]abi.Handle = undefined;
+            var pos: [users]u32 = undefined;
+            var who: [users]usize = undefined;
+            for (&who, &fs, 0..) |*w, *f, i| {
+                const u = (i + turn) % users;
+                w.* = u;
+                handles[i] = r.caches[u].slot.handle();
+                pos[i] = @intCast(r.at[u]);
+                f.* = .{
+                    .mode = .verify,
+                    .rows = 1,
+                    .settles_round = true,
+                    .cache_ops = Host.real,
+                    .slots = .of(r.slots[u..][0..1]),
+                    .caches = .of(handles[i..][0..1]),
+                    .tokens = .of(r.texts[u].ids[r.at[u]..][0..1]),
+                    .positions = .of(pos[i..][0..1]),
+                    .accept_cap = if (u == 1 and turn % 4 == 0) 0 else 3,
+                    .draft_temperature = temps[u],
+                    .draft_seed = std.hash.Wyhash.hash(turn, std.mem.asBytes(&u)),
+                    .suppress_mask = .{ .ctx = r.mask.ctx },
+                    .stop_ids = if (u == 2) .of(&.{spoken[1]}) else .of(&.{}),
+                };
+                if (u == 3 and turn % 3 == 0) f.draft_ids = .of(&.{ spoken[0], spoken[1], spoken[0] });
+            }
+            try testing.expect(hooks.step_group.?(r.m, &fs, &outs, users).isOk());
+            for (who, &fs, &outs) |u, *f, *out| {
+                const a = &out.round;
+                if (f.draft_ids.len > 0) {
+                    copied[0] += a.rows - 1;
+                    copied[1] += a.accepted;
+                } else {
+                    read[u] += a.rows - 1;
+                    kept[u] += a.accepted;
+                }
+                for (0..a.n) |k| {
+                    const word = if (k + 1 < a.n) a.tokens[k + 1] else a.next_token;
+                    var g = b.g.scope();
+                    defer g.deinit();
+                    const row = try g.contiguous(try g.astype(try g.reshape(try r.row(&g, 8 + u, a.tokens[k..][0..1]), &.{-1}), .float32));
+                    try ops.eval(row);
+                    const logits = (mlx.mlx_array_data_float32(row) orelse return error.NoData)[0..words];
+                    var top: f32 = -std.math.inf(f32);
+                    for (logits, 0..) |x, id| if (id != banned) {
+                        top = @max(top, x);
+                    };
+                    if (word == banned) return error.MaskedWord;
+                    if (temps[u] == 0) {
+                        unlikely += @intFromBool(logits[word] < top - 1e-3);
+                        continue;
+                    }
+                    var p: [classes]f64 = @splat(0);
+                    var total: f64 = 0;
+                    for (logits, 0..) |x, id| if (id != banned) {
+                        const w = @exp((@as(f64, x) - top) / temps[u]);
+                        p[class(id)] += w;
+                        total += w;
+                    };
+                    var mean: f64 = 0;
+                    var square: f64 = 0;
+                    for (logits, 0..) |x, id| if (id != banned) {
+                        const w = @exp((@as(f64, x) - top) / temps[u]) / total;
+                        const v = -@log(@max(w, 1e-300));
+                        mean += w * v;
+                        square += w * v * v;
+                        if (id == word) nll[u].seen += v;
+                    };
+                    nll[u].want += mean;
+                    nll[u].spread += square - mean * mean;
+                    for (&sums[u][@min(k, 2)], p, 0..) |*s, w, c| {
+                        const q = w / total;
+                        s.want += q;
+                        s.spread += q * (1 - q);
+                        s.seen += @floatFromInt(@intFromBool(class(word) == c));
+                    }
+                }
+                r.at[u] += a.n;
+                r.texts[u].ids[r.at[u]] = a.next_token;
+                try r.caches[u].kv.truncate(r.at[u], b.g.s);
+            }
+        }
+        var worst: f64 = 0;
+        for (1..users) |u| {
+            for (0..3) |k| {
+                var z: [classes]f64 = undefined;
+                for (&z, &sums[u][k]) |*o, *s| {
+                    o.* = (s.seen - s.want) / @sqrt(@max(s.spread, 1e-9));
+                    if (s.spread > 5) worst = @max(worst, @abs(o.*));
+                }
+            }
+            const z = (nll[u].seen - nll[u].want) / @sqrt(nll[u].spread);
+            worst = @max(worst, @abs(z));
+        }
+        try testing.expectEqual(0, unlikely);
+        errdefer std.debug.print("worst z {d:.2}; read {any}, kept {any}, copied {any}\n", .{ worst, read, kept, copied });
+        // Every kind of request took part.
+        for (read[2..], kept[2..]) |a, b2| try testing.expect(a > 0 and b2 > 0);
+        try testing.expect(copied[0] > 0);
+        try testing.expect(worst < 5);
+    }
+    const rounds_n = 230;
+};
+
+test "hy41_tp drawn: every word a sampled group commits has the plain step's chances, through step_group" {
+    defer forms.set(forms.every);
+    var pair: Pair = .{ .job = &StepLaw.job };
+    forms.set(forms.every | forms.drawn);
+    try pair.open(.{ .drafts = true }, null);
+    defer pair.close();
+    forms.set(forms.every | forms.drawn);
+    try pair.both();
+}
