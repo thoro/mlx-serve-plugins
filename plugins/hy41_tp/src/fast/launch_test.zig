@@ -106,13 +106,13 @@ test "hy41_tp gpu products: a few rows are as near to the true ones as by the ki
     try t.expect(others * 500 < all);
 }
 
-test "hy41_tp gpu products: from 65 rows on they are MLX's where a trial asks for it, as near to the true ones as the kit's" {
+test "hy41_tp gpu products: from 65 rows on those of 3,072 outputs and more are MLX's where a trial asks for it, as near to the true ones as the kit's" {
     try tk.needNax();
     defer l.mlx_from = l.lane_rows + 1;
     var h = tk.Host.init(13);
     defer h.deinit();
     const most = 128;
-    for ([_][2]usize{ .{ 1536, 3072 }, .{ 3072, 2304 }, .{ 192, 8192 } }) |s| {
+    for ([_][2]usize{ .{ 1024, 3072 }, .{ 3072, 2304 }, .{ 192, 8192 } }) |s| {
         const n, const k = s;
         var g = l.Graph.init(t.allocator, tk.stream());
         defer g.deinit();
@@ -134,7 +134,7 @@ test "hy41_tp gpu products: from 65 rows on they are MLX's where a trial asks fo
             try t.expect(differ > 0);
             for ([_]bool{ false, true }) |on| {
                 l.mlx_from = if (on) l.mlx_wide else l.lane_rows + 1;
-                try t.expectEqualSlices(u16, if (on and rows >= l.mlx_wide) plain else kits, try tk.words(&g, try p.times(&g, in, 8)));
+                try t.expectEqualSlices(u16, if (on and rows >= l.mlx_wide and n >= l.mlx_outputs) plain else kits, try tk.words(&g, try p.times(&g, in, 8)));
             }
             const far = [_]f64{ tk.distance(plain, want[0 .. rows * n]), tk.distance(kits, want[0 .. rows * n]) };
             errdefer std.debug.print("{d} x {d}, {d} rows: MLX's {e}, the kit's {e} from the true ones\n", .{ n, k, rows, far[0], far[1] });
