@@ -67,6 +67,12 @@ pub const Entered = struct {
     gates: Array,
     /// For `Streams.own`.
     own: bool = false,
+
+    /// An array that `enter`'s own launch made, for who asks which stream and launch that was (`rows.landed`). Written in place `h` is the array of
+    /// a layer before, handed over long ago: MLX knows no stream of it any more and would take the link's.
+    pub fn made(e: *const Entered) Array {
+        return if (in_place and e.own) e.gates else e.h;
+    }
 };
 
 pub const Refusal = enum { no_gpu, width, formats };

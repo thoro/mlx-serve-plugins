@@ -629,7 +629,7 @@ const Flow = struct {
         var picked: ?A = null;
         // Use the start of the entire pass for both halves. A tail reads only the last token.
         const share = f.w.index_share and f.link == .hops and !tail and f.r.positions[0] >= halves.index_from;
-        const read = try f.sum(lg, try attn.attention(cfg, &l.attention, lg, &f.rows, &in.held, a.x, &picked, share), a.h, switch (l.mlp) {
+        const read = try f.sum(lg, try attn.attention(cfg, &l.attention, lg, &f.rows, &in.held, a.x, &picked, share), a.made(), switch (l.mlp) {
             .dense => null,
             .experts => |*e| e.next(lg, a.x, &f.rows),
         });
@@ -659,7 +659,7 @@ const Flow = struct {
     fn fedBy(f: *Flow, lg: *Graph, i: usize, m: fast.hc.Entered, own: A) !void {
         const cfg = f.w.cfg;
         const l = &f.w.layers[i];
-        const y = try f.sum(lg, own, m.h, if (i + 1 == f.w.layers.len) null else f.w.layers[i + 1].attention.next(f.rows.tokens.len));
+        const y = try f.sum(lg, own, m.made(), if (i + 1 == f.w.layers.len) null else f.w.layers[i + 1].attention.next(f.rows.tokens.len));
         const captured = std.mem.indexOfScalar(u32, f.r.capture_layers, @intCast(i)) != null;
         try f.pass(.{ .h = m.h, .gates = m.gates, .y = y, .norm = l.mlp_out, .waits = f.waits(), .own = m.own and !captured });
         if (captured) {
