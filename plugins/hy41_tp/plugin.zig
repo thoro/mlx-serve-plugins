@@ -262,10 +262,12 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
         if (m.rounds) |*x| {
             var g = m.weights.scope();
             defer g.deinit();
+            const before = nowMs(io);
             m.draw_ready = @import("src/drawn.zig").warm(&g, kit.mlx_ops.shape(x.t.head.w)[0], x.d.facts.block) catch |err| no: {
                 kit.log.warn("hy41_tp: fused draw unavailable ({t}), using the MLX graph\n", .{err});
                 break :no false;
             };
+            if (m.draw_ready) kit.log.info("hy41_tp: fused draw kernels made in {d} ms\n", .{nowMs(io) - before});
         }
     }
     if (m.base.tp.active()) {

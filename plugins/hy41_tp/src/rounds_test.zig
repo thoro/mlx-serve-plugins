@@ -2662,8 +2662,7 @@ test "hy41_tp drawn: peer must also start, on either rank" {
 
 /// Whole sampled rounds through `step_group`: each word they commit against what a plain step says behind the same text.
 const StepLaw = struct {
-    const users = 5;
-    const temps = [users]f32{ 0, 0.12, 0.2, 0.35, 0.7 };
+    const most = 5;
     const classes = 4;
     const Sum = struct { seen: f64 = 0, want: f64 = 0, spread: f64 = 0 };
 
@@ -2679,6 +2678,19 @@ const StepLaw = struct {
     }
 
     fn job(b: *Bench) !void {
+        try play(b, &.{ 0, 0.12, 0.2, 0.35, 0.7 }, 230);
+    }
+
+    var width: usize = 1;
+
+    fn small(b: *Bench) !void {
+        const temps = [_]f32{ 0.7, 0.2, 0.35, 1 };
+        try play(b, temps[0..width], 20);
+    }
+
+    fn play(b: *Bench, temps: []const f32, turns: usize) !void {
+        const users = temps.len;
+        const early = users <= gap.most_users;
         var r: Run = undefined;
         try open(&r, b, users, 1);
         for (0..users) |u| r.leave(u);
@@ -2689,27 +2701,32 @@ const StepLaw = struct {
         };
         r.m.rounds.?.d.sure_bias = try b.g.scalar(50, .float32);
         // By request, by the word's place in its round (first, second, later) and by the class of the word.
-        var sums: [users][3][classes]Sum = @splat(@splat(@splat(.{})));
-        var read: [users]usize = @splat(0);
-        var kept: [users]usize = @splat(0);
+        var sums: [most][3][classes]Sum = @splat(@splat(@splat(.{})));
+        var read: [most]usize = @splat(0);
+        var kept: [most]usize = @splat(0);
         var copied: [2]usize = @splat(0);
         var unlikely: usize = 0;
         // How unlikely the words were, against what the law expects of that.
-        var nll: [users]Sum = @splat(.{});
-        for (0..rounds_n) |turn| {
+        var nll: [most][2]Sum = @splat(@splat(.{}));
+        var used: usize = 0;
+        const engine = &r.m.rounds.?;
+        for (0..turns) |turn| {
             for (0..users) |u| if (r.at[u] > 170) {
                 r.leave(u);
                 r.leave(8 + u);
                 try begin(&r, u);
             };
             try r.trust();
-            var fs: [users]abi.Forward = undefined;
-            var outs: [users]abi.ForwardOut = @splat(.{});
-            var handles: [users]abi.Handle = undefined;
-            var pos: [users]u32 = undefined;
-            var who: [users]usize = undefined;
-            for (&who, &fs, 0..) |*w, *f, i| {
-                const u = (i + turn) % users;
+            var fs: [most]abi.Forward = undefined;
+            var outs: [most]abi.ForwardOut = @splat(.{});
+            var handles: [most]abi.Handle = undefined;
+            var pos: [most]u32 = undefined;
+            var who: [most]usize = undefined;
+            // Keep the order long enough to reuse a batch. Then one request leaves for three rounds.
+            const n = if (early and users > 1 and turn >= 12 and turn < 15) users - 1 else users;
+            const cap: u32 = if (turn == 7) 0 else if (turn % 11 == 5) 2 else depth;
+            for (who[0..n], fs[0..n], 0..) |*w, *f, i| {
+                const u = (i + if (early) turn / 16 else turn) % users;
                 w.* = u;
                 handles[i] = r.caches[u].slot.handle();
                 pos[i] = @intCast(r.at[u]);
@@ -2722,17 +2739,25 @@ const StepLaw = struct {
                     .caches = .of(handles[i..][0..1]),
                     .tokens = .of(r.texts[u].ids[r.at[u]..][0..1]),
                     .positions = .of(pos[i..][0..1]),
-                    .accept_cap = if (u == 1 and turn % 4 == 0) 0 else 3,
+                    .accept_cap = if (early) cap else if (u == 1 and turn % 4 == 0) 0 else 3,
                     .draft_temperature = temps[u],
                     .draft_seed = std.hash.Wyhash.hash(turn, std.mem.asBytes(&u)),
                     .suppress_mask = .{ .ctx = r.mask.ctx },
-                    .stop_ids = if (u == 2) .of(&.{spoken[1]}) else .of(&.{}),
+                    .stop_ids = if (u == 2 or users == 1) .of(&.{spoken[1]}) else .of(&.{}),
                 };
-                if (u == 3 and turn % 3 == 0) f.draft_ids = .of(&.{ spoken[0], spoken[1], spoken[0] });
+                const copy = if (early) i + 1 == n and turn % 13 == 3 else u == 3 and turn % 3 == 0;
+                if (copy) f.draft_ids = .of(&.{ spoken[0], spoken[1], spoken[0] });
             }
-            try testing.expect(hooks.step_group.?(r.m, &fs, &outs, users).isOk());
-            for (who, &fs, &outs) |u, *f, *out| {
+            const was = engine.counts.all.read;
+            try testing.expect(hooks.step_group.?(r.m, &fs, &outs, @intCast(n)).isOk());
+            const reused = engine.counts.all.read > was;
+            used += @intFromBool(reused);
+            for (who[0..n], fs[0..n], outs[0..n]) |u, *f, *out| {
                 const a = &out.round;
+                try testing.expect(a.n == a.accepted + 1 and a.n <= a.rows and a.rows <= f.accept_cap + 1);
+                b.seen.update(std.mem.sliceAsBytes(a.tokens[0..a.n]));
+                b.seen.update(std.mem.asBytes(&a.next_token));
+                b.seen.update(std.mem.asBytes(&a.rows));
                 if (f.draft_ids.len > 0) {
                     copied[0] += a.rows - 1;
                     copied[1] += a.accepted;
@@ -2745,6 +2770,12 @@ const StepLaw = struct {
                     var g = b.g.scope();
                     defer g.deinit();
                     const row = try g.contiguous(try g.astype(try g.reshape(try r.row(&g, 8 + u, a.tokens[k..][0..1]), &.{-1}), .float32));
+                    if (early) {
+                        // The trunk must have read the drawn prefix, even when layer zero started early.
+                        const hidden = engine.trails.get(r.slots[u]).?.hidden;
+                        const plain = engine.trails.get(r.slots[8 + u]).?.hidden;
+                        try reference.expectRow(&g, try g.sliceAxis(hidden, 0, @intCast(k), @intCast(k + 1)), plain, "drawn", u, @intCast(k));
+                    }
                     try ops.eval(row);
                     const logits = (mlx.mlx_array_data_float32(row) orelse return error.NoData)[0..words];
                     var top: f32 = -std.math.inf(f32);
@@ -2763,6 +2794,7 @@ const StepLaw = struct {
                         p[class(id)] += w;
                         total += w;
                     };
+                    const loss = &nll[u][@intFromBool(reused)];
                     var mean: f64 = 0;
                     var square: f64 = 0;
                     for (logits, 0..) |x, id| if (id != banned) {
@@ -2770,10 +2802,10 @@ const StepLaw = struct {
                         const v = -@log(@max(w, 1e-300));
                         mean += w * v;
                         square += w * v * v;
-                        if (id == word) nll[u].seen += v;
+                        if (id == word) loss.seen += v;
                     };
-                    nll[u].want += mean;
-                    nll[u].spread += square - mean * mean;
+                    loss.want += mean;
+                    loss.spread += square - mean * mean;
                     for (&sums[u][@min(k, 2)], p, 0..) |*s, w, c| {
                         const q = w / total;
                         s.want += q;
@@ -2787,7 +2819,7 @@ const StepLaw = struct {
             }
         }
         var worst: f64 = 0;
-        for (1..users) |u| {
+        for (0..users) |u| {
             for (0..3) |k| {
                 var z: [classes]f64 = undefined;
                 for (&z, &sums[u][k]) |*o, *s| {
@@ -2795,17 +2827,19 @@ const StepLaw = struct {
                     if (s.spread > 5) worst = @max(worst, @abs(o.*));
                 }
             }
-            const z = (nll[u].seen - nll[u].want) / @sqrt(nll[u].spread);
-            worst = @max(worst, @abs(z));
+            for (nll[u]) |loss| if (loss.spread > 5) {
+                worst = @max(worst, @abs((loss.seen - loss.want) / @sqrt(loss.spread)));
+            };
         }
         try testing.expectEqual(0, unlikely);
         errdefer std.debug.print("worst z {d:.2}; read {any}, kept {any}, copied {any}\n", .{ worst, read, kept, copied });
         // Every kind of request took part.
-        for (read[2..], kept[2..]) |a, b2| try testing.expect(a > 0 and b2 > 0);
+        if (early) try testing.expect(used >= turns / 4);
+        const first: usize = if (early) 0 else 2;
+        for (read[first..users], kept[first..users]) |a, b2| try testing.expect(a > 0 and b2 > 0);
         try testing.expect(copied[0] > 0);
         try testing.expect(worst < 5);
     }
-    const rounds_n = 230;
 };
 
 test "hy41_tp drawn: every word a sampled group commits has the plain step's chances, through step_group" {
@@ -2816,4 +2850,17 @@ test "hy41_tp drawn: every word a sampled group commits has the plain step's cha
     defer pair.close();
     forms.set(forms.every | forms.drawn);
     try pair.both();
+}
+
+test "hy41_tp drawn: every word of one, two and four requests through step_group, including begun drafts" {
+    defer forms.set(forms.every);
+    for ([_]usize{ 1, 2, 4 }) |n| {
+        StepLaw.width = n;
+        var pair: Pair = .{ .job = &StepLaw.small };
+        try pair.open(.{ .drafts = true }, null);
+        defer pair.close();
+        forms.set(forms.every | forms.drawn);
+        try pair.both();
+        try testing.expectEqual(pair.ranks[0].seen.final(), pair.ranks[1].seen.final());
+    }
 }

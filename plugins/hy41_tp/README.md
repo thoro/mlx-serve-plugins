@@ -155,6 +155,9 @@ Two M5 Ultra with 256 GB each, 30 December, temperature 1.0 with thinking, no fi
   last draft from the model. **The words for a seed change** against 0.3.16.
 - For one to four such users the first layer starts before the drafts are read and the drafter behind the trunk, as for greedy requests.
 
+The drafter now draws and checks drafts in fewer Metal launches, which can change the words for a seed.
+Set `HY41TP_DRAW_FUSED=0` on either Mac to use the previous draw on both.
+
 ## 0.3.16
 
 The same code as 0.3.15, built for the server [`mac-20261230a`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261230a). Use it only with that server.
@@ -193,8 +196,6 @@ builds with a switch for each part, not in this version. µs a round or step sav
   matrix unit's. One user's plain steps and passes of more than 8 rows keep their numbers.
 - **A request with a temperature** takes one user's plain steps with one wait too, and the next step's first layers behind it (`HY41TP_SAMPLED=0`). Such a step
   took 8.61 ms, worked out from whole replies of a trial build. The replies for a seed stay the same.
-
-On Metal, one to four requests drawing drafts use a shorter chain of kernels by default. The count excludes copies, idle requests and greedy requests. The greedy chain still sets the widths. The draw and the check share the same proposal weights. A different summation order can change the words for a seed. Set `HY41TP_DRAW_FUSED=0` on either rank to keep the previous drawn chain on both. Both ranks also use that chain if the load probe fails or the head or block size differs. The measurements above predate this change.
 
 Which requests take what by default:
 

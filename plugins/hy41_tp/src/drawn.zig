@@ -46,50 +46,74 @@ fn coin(seed: u64, at: u64, k: usize, purpose: Purpose) f32 {
 
 const depth_limit = 7;
 const half_vocab = 60416;
-/// Tune against paired timings of the whole chain. Count the requests
-/// actually drawing drafts, excluding copies, idle and greedy lanes.
-pub const max_fused_draws = 4;
+/// The widest winning batch of seven drafts. Greedy requests in the
+/// drafter's batch cost a lane too. Shorter blocks use its row budget.
+pub const max_fused_draws = 18;
+const draft_rows = @import("fast/attn.zig").decode_rows;
 
-/// Compile and exercise both packets at load, without calling the link.
-/// A blocked maximum leaves just the last word. A disjoint target forces
-/// its replacement by word zero. Both simulated halves have weight 1/2.
+/// MLX passes fewer than eight elements in constant memory. The pick's
+/// best pair changes at four requests, ids and temperatures at eight.
+/// For settlement the two packets and four parameters change at two
+/// rows, the mapping and draft at eight. Only scores sees the stop mask.
 pub fn warm(g: *Graph, cols: c_int, block: u32) !bool {
     if (!mlx.streamIsGpu(g.s) or cols != half_vocab or block != depth_limit + 1) return false;
+    for ([_]c_int{ 1, 4, 8 }) |n| {
+        if (!try probe(g, n, true)) return false;
+        if (n != 4 and !try probe(g, n, false)) return false;
+    }
+    return true;
+}
+
+/// One row per request. Word one is either blocked or below the cut.
+/// Only the last word survives. A disjoint target forces its replacement
+/// by word zero. Both simulated halves have weight 1/2.
+fn probe(parent: *Graph, n: c_int, stop: bool) !bool {
+    var g = parent.scope();
+    defer g.deinit();
     const logits = try g.a.alloc(f32, half_vocab);
     defer g.a.free(logits);
     @memset(logits, -8);
-    logits[1] = 1;
+    if (stop) logits[1] = 1;
     logits[half_vocab - 1] = 0;
-    const blocked = try g.a.alloc(bool, half_vocab);
-    defer g.a.free(blocked);
-    @memset(blocked, false);
-    blocked[1] = true;
-    const base = try g.fromSlice(f32, logits, &.{ 1, 1, half_vocab });
-    const stops = try g.fromSlice(bool, blocked, &.{ 1, half_vocab });
-    const extra = try g.zeros(&.{ 1, half_vocab }, .bfloat16);
-    const id = try g.fromSlice(i32, &.{0}, &.{1});
-    const temp = try g.fromSlice(f32, &.{1}, &.{ 1, 1 });
-    const coins = try g.zeros(&.{ 1, 2 * depth_limit }, .float32);
-    const own = try fast.propose(g, base, extra, extra, id, id, temp, stops, temp, coins, 0, 0);
-    const pick = try fast.join(g, try g.concat(&.{ own.packet, own.packet }, 0), own, temp, coins);
+    const base = try g.broadcast(try g.fromSlice(f32, logits, &.{half_vocab}), &.{ n, 1, half_vocab });
+    const stops = if (stop) mask: {
+        const blocked = try g.a.alloc(bool, half_vocab);
+        defer g.a.free(blocked);
+        @memset(blocked, false);
+        blocked[1] = true;
+        break :mask try g.broadcast(try g.fromSlice(bool, blocked, &.{half_vocab}), &.{ n, half_vocab });
+    } else null;
+    const extra = try g.zeros(&.{ n, half_vocab }, .bfloat16);
+    const id = try g.arange(0, @floatFromInt(n), 1, .int32);
+    const temp = try g.ones(&.{ n, 1 }, .float32);
+    const coins = try g.zeros(&.{ n, 2 * depth_limit }, .float32);
+    const own = try fast.propose(&g, base, extra, extra, id, id, temp, stops, temp, coins, 0, 0);
+    const pick = try fast.join(&g, try g.concat(&.{ own.packet, own.packet }, 0), own, temp, coins);
     @memset(logits, 0);
     logits[0] = 0.5;
-    const target = try g.fromSlice(f32, logits, &.{ 1, half_vocab });
-    const params = try g.fromSlice(f32, &.{ 1, 0.5, 0.5, 0.5 }, &.{ 1, 4 });
-    const rest = try fast.check(g, 0, target, &.{pick.q}, id, pick.words, params);
-    const result = try fast.settle(g, try g.concat(&.{ rest.packet, rest.packet }, 0), pick.words, params, rest.cfg);
+    const target = try g.broadcast(try g.fromSlice(f32, logits, &.{half_vocab}), &.{ n, half_vocab });
+    const params = try g.broadcast(try g.fromSlice(f32, &.{ 1, 0.5, 0.5, 0.5 }, &.{4}), &.{ n, 4 });
+    const rest = try fast.check(&g, 0, target, &.{pick.q}, id, pick.words, params);
+    const result = try fast.settle(&g, try g.concat(&.{ rest.packet, rest.packet }, 0), pick.words, params, rest.cfg);
     try ops.evalMany(&.{ pick.ids, pick.words, pick.q, result });
-    return (mlx.mlx_array_data_int32(pick.ids) orelse return error.NoData)[0] == 1 and
-        (mlx.mlx_array_data_int32(pick.words) orelse return error.NoData)[0] == half_vocab - 1 and
-        (mlx.mlx_array_data_float32(pick.q) orelse return error.NoData)[half_vocab - 1] == 0.5 and
-        (mlx.mlx_array_data_float32(result) orelse return error.NoData)[0] == 0;
+    const ids = mlx.mlx_array_data_int32(pick.ids) orelse return error.NoData;
+    const words = mlx.mlx_array_data_int32(pick.words) orelse return error.NoData;
+    const q = mlx.mlx_array_data_float32(pick.q) orelse return error.NoData;
+    const out = mlx.mlx_array_data_float32(result) orelse return error.NoData;
+    const best: i32 = if (stop) 1 else half_vocab - 1;
+    for (0..@intCast(n)) |i| {
+        if (ids[i] != best or words[i] != half_vocab - 1 or
+            q[(i + 1) * half_vocab - 1] != 0.5 or out[i] != 0) return false;
+    }
+    return true;
 }
 
 fn fits(fs: []const *const abi.Forward, cols: c_int, depth: c_int) bool {
-    if (cols != half_vocab or depth != depth_limit) return false;
-    var drawing: usize = 0;
-    for (fs) |f| drawing += @intFromBool(f.draft_temperature > 0);
-    return drawing > 0 and drawing <= max_fused_draws;
+    if (cols != half_vocab or depth < 1 or depth > depth_limit) return false;
+    const limit: usize = if (depth == depth_limit) max_fused_draws else draft_rows / @as(usize, @intCast(depth));
+    if (fs.len > limit) return false;
+    for (fs) |f| if (f.draft_temperature > 0) return true;
+    return false;
 }
 
 const Coins = [2 * depth_limit]f32;
@@ -534,17 +558,23 @@ test "hy41_tp drawn: GPU prefix selects the exact delayed coins, distinct also o
     }
 }
 
-test "hy41_tp drawn: fused threshold counts drawing requests and checks the head and block" {
+test "hy41_tp drawn: fused threshold counts the whole drafting batch and allows shorter blocks" {
     const f: abi.Forward = .{ .mode = .verify, .tokens = .{}, .rows = 1, .draft_temperature = 1 };
     var zero = f;
     zero.draft_temperature = 0;
-    var fs: [max_fused_draws + 2]*const abi.Forward = @splat(&f);
-    fs[0] = &zero;
-    try std.testing.expect(!fits(fs[0..1], half_vocab, depth_limit));
-    for (1..max_fused_draws + 1) |n| try std.testing.expect(fits(fs[0 .. n + 1], half_vocab, depth_limit));
-    try std.testing.expect(!fits(&fs, half_vocab, depth_limit));
+    var fs: [32]*const abi.Forward = @splat(&zero);
+    try std.testing.expect(!fits(fs[0..2], half_vocab, depth_limit));
+    fs[0] = &f;
+    for (1..max_fused_draws + 1) |n| try std.testing.expect(fits(fs[0..n], half_vocab, depth_limit));
+    try std.testing.expect(!fits(fs[0 .. max_fused_draws + 1], half_vocab, depth_limit));
     try std.testing.expect(!fits(fs[0..2], 128, depth_limit));
-    try std.testing.expect(!fits(fs[0..2], half_vocab, 6));
+    try std.testing.expect(!fits(fs[0..2], half_vocab, 0));
+    try std.testing.expect(!fits(fs[0..2], half_vocab, depth_limit + 1));
+    @memset(&fs, &f);
+    try std.testing.expect(fits(fs[0..19], half_vocab, 6));
+    try std.testing.expect(fits(fs[0..28], half_vocab, 4));
+    try std.testing.expect(!fits(fs[0..28], half_vocab, 5));
+    try std.testing.expect(fits(&fs, half_vocab, 4));
 }
 
 test "hy41_tp drawn: fused load probe exercises the full half or declines without Metal" {
