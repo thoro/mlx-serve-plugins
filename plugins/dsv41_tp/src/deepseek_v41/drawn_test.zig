@@ -65,7 +65,8 @@ const Trial = struct {
     kept: bool = false,
 };
 
-fn step(s: mlx.mlx_stream, trials: *[n]Trial, k: usize, mask: A, blocked: *const [V]bool) !usize {
+/// `ends`: the request's stop words, which the drafter's law leaves out and the model's own keeps.
+fn step(s: mlx.mlx_stream, trials: *[n]Trial, k: usize, mask: A, blocked: *const [V]bool, ends: *const [V]bool) !usize {
     var sc = model.Scope.init(std.heap.c_allocator, s);
     defer sc.deinit();
     var q: [n][V]f32 = undefined;
@@ -92,7 +93,8 @@ fn step(s: mlx.mlx_stream, trials: *[n]Trial, k: usize, mask: A, blocked: *const
     var meta: [2]A = undefined;
     var packets: [2]A = undefined;
     for (parts, 0..) |part, r| {
-        const h = try d.local(&sc, &part, try sc.slice(qs, 1, part.lo, part.hi), none, temp, try floats(&sc, &local_u, 1));
+        const stops = try sc.keep(mlx.mlx_array_new_data(ends[part.lo..].ptr, &.{ 1, H }, 2, .bool_));
+        const h = try d.local(&sc, &part, try sc.slice(qs, 1, part.lo, part.hi), stops, temp, try floats(&sc, &local_u, 1));
         mass[r] = h.mass;
         sent[r] = h.sent;
         halves[r] = try .init(&sc, &part, try sc.slice(ps, 1, part.lo, part.hi), mask, &draws);
@@ -135,6 +137,7 @@ fn step(s: mlx.mlx_stream, trials: *[n]Trial, k: usize, mask: A, blocked: *const
         const id = verify.ids[i];
         if (k == 0) tr.width = width(i, greedy(&q[i]));
         const offered = tr.width > k and (k == 0 or tr.kept);
+        if (offered) try t.expect(!ends[id]);
         if (offered and blocked[id]) {
             try t.expectEqual(0, prob[i]);
             forbidden += 1;
@@ -150,14 +153,23 @@ fn step(s: mlx.mlx_stream, trials: *[n]Trial, k: usize, mask: A, blocked: *const
 }
 
 test "dsv41_tp drawn law: two CPU ranks, first word and second given first" {
-    try checkLaw(false);
+    try checkLaw(false, &.{});
 }
 
 test "dsv41_tp drawn law: suppress peaks of p and q on both ranks, including the bonus" {
-    try checkLaw(true);
+    try checkLaw(true, &.{});
 }
 
-fn checkLaw(masked: bool) !void {
+// No draft is ever a stop word, so a reply ends by a refusal or a bonus alone. That must be as likely as without drafts, or replies grow longer.
+test "dsv41_tp drawn law: a reply ends as often as without drafts, its stop words at the peaks of p and q" {
+    // p's two peaks and one of q's behind the first row, one on each rank.
+    try checkLaw(false, &.{ 9, 49, 3 });
+    try checkLaw(true, &.{ 9, 50 });
+}
+
+fn checkLaw(masked: bool, stops: []const usize) !void {
+    var ends: [V]bool = @splat(false);
+    for (stops) |id| ends[id] = true;
     const s = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
     var sc = model.Scope.init(t.allocator, s);
@@ -165,7 +177,7 @@ fn checkLaw(masked: bool) !void {
     // p's two peaks and q's two peaks for each of the two first rows.
     var blocked: [V]bool = @splat(false);
     if (masked) {
-        for ([_]usize{ 9, 49, 3, 33, 60, 26 }) |id| blocked[id] = true;
+        for ([_]usize{ 9, 49, 3, 33, 60, 26 }) |id| blocked[id] = !ends[id];
     }
     const mask = if (masked) try sc.keep(mlx.mlx_array_new_data(&blocked, &.{V}, 1, .bool_)) else none;
     const reachable: f64 = @floatFromInt(std.mem.countScalar(bool, &blocked, false));
@@ -178,8 +190,8 @@ fn checkLaw(masked: bool) !void {
     for (0..batches) |b| {
         var trials: [n]Trial = undefined;
         for (&trials, 0..) |*tr, i| tr.* = .{ .key = .{ .seed = 0x5ca17, .start = 1 + b * n + i } };
-        forbidden += try step(s, &trials, 0, mask, &blocked);
-        forbidden += try step(s, &trials, 1, mask, &blocked);
+        forbidden += try step(s, &trials, 0, mask, &blocked, &ends);
+        forbidden += try step(s, &trials, 1, mask, &blocked, &ends);
         for (trials) |tr| {
             first[tr.first] += 1;
             second[tr.first][tr.second] += 1;
@@ -200,6 +212,30 @@ fn checkLaw(masked: bool) !void {
         worst = @max(worst, zi);
     }
     const pooled = sum / @sqrt(reachable);
+    if (stops.len > 0) {
+        // The chance to end at either word, against the count: half a point off shows.
+        const all: f64 = n * batches;
+        var law: [V]f64 = undefined;
+        sampled.lawOver(&target(0), &blocked, .{ .temperature = 1 }, &p);
+        var want: [2]f64 = @splat(0);
+        var got: [2]f64 = @splat(0);
+        for (0..V) |i| {
+            sampled.lawOver(&target(i), &blocked, .{ .temperature = 1 }, &law);
+            if (ends[i]) {
+                want[0] += p[i];
+                got[0] += @as(f64, @floatFromInt(first[i])) / all;
+            }
+            for (0..V) |j| if (ends[j]) {
+                if (!blocked[i]) want[1] += p[i] * law[j];
+                got[1] += @as(f64, @floatFromInt(second[i][j])) / all;
+            };
+        }
+        for (want, got, 0..) |x, y, k| {
+            const off = (y - x) / @sqrt(x * (1 - x) / all);
+            std.debug.print("drawn law: word {d} ends the reply with chance {d:.5}, counted {d:.5}, {d:.2} deviations\n", .{ k + 1, x, y, off });
+            try t.expect(x > 0.02 and @abs(off) < 5);
+        }
+    }
     std.debug.print("drawn masked={any} n={d} widths={any} kept={d} suppressed_offers={d} z(first)={d:.3} z(second|first)={d:.3} max={d:.3}\n", .{ masked, n * batches, widths, kept, forbidden, z, pooled, worst });
     try t.expect(z < 5 and pooled < 5 and worst < 6);
     if (masked) try t.expect(forbidden > 10000);
