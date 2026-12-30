@@ -8,7 +8,8 @@ const log = @import("mlx_serve").log;
 const narrow = @import("../narrow.zig");
 
 pub const Form = struct {
-    /// Two halves that overlap on the link. Acts from 2,048 to 6,416 rows; a longer pass has its own halves.
+    /// Two halves that overlap on the link. Acts from 2,048 to 6,416 rows, not with 1 to 16 rows past a multiple of 256; a longer pass has its own
+    /// halves. A half has other rows than the pass, so off a multiple of 256 it rounds unlike a whole one.
     cut: bool = false,
     /// The Macs share the pass's rows, also where it would run whole on both. Each takes its own through the router and the query projection with
     /// the kernels their number gives, so the pass rounds unlike a whole one. Its own query heads and its rows of the shared expert run under the

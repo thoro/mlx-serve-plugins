@@ -2822,9 +2822,9 @@ pub fn sharedRows(comptime P: type, comptime pack: anytype) !void {
         form: table.Form = .{},
         swapped: @TypeOf(table.swapped) = .none,
 
-        /// Each form at the rows that `table` gives it, and `shared` below them, too.
+        /// `shared` up to the rows where `table` cuts, the cut from the first rows on that it acts at.
         fn skips(f: @This(), n: usize) bool {
-            return f.swapped != .none and n != 1024 or f.form.cut and n < 3840 or f.form.share and n >= 3840;
+            return f.swapped != .none and n != 1024 or f.form.cut and n < 2048 or f.form.share and n >= 3840;
         }
     };
     const shared: table.Form = .{ .share = true, .scatter = true, .ced = true };
@@ -2840,7 +2840,7 @@ pub fn sharedRows(comptime P: type, comptime pack: anytype) !void {
     // The furthest a tie may move the middle part. Seen: 0.035 on the text of twins. The planted faults: 0.73 and 1.32.
     const tie = 0.1;
     var bad = false;
-    for ([_]usize{ 460, 1024, 1100, 1996, 2996, 3501, 3841, 4189 }) |n| {
+    for ([_]usize{ 460, 1024, 1100, 1996, 2497, 2996, 3501, 3857, 4189 }) |n| {
         var d: [forms.len][texts][2]f64 = undefined;
         for (0..texts) |t| {
             var ids: [4189]u32 = undefined;
