@@ -2125,19 +2125,23 @@ fn hostedRounds(comptime P: type, pair: *Pair(P), mask: A) !void {
             var host: Host = .{ .m = m, .p = p, .rank = rank };
             const company: ride_rounds.Company = .{ .ctx = &host, .decoding = writers.len, .round = &Host.round };
             dsv41.hold(&p.logits[rank], .{ .ctx = null });
-            var request: abi.Forward = .{ .mode = .prefill, .rows = ids.len, .tokens = .of(&ids) };
-            if (comptime @hasField(abi.Forward, "company")) {
-                request.company = &company;
-                if (p.form == .legacy) request.size = @offsetOf(abi.Forward, "company");
-            }
-            const offer = if (comptime @hasDecl(abi.Forward, "companyOf")) ride_rounds.offered(&request) else if (p.form == .legacy) null else &company;
-            p.logits[rank] = try P.hosting(m, slot, &ids, 0, offer);
+            P.dist.* = Group.ops(@intCast(rank));
+            const request: abi.Forward = .{ .mode = .prefill, .prefill = true, .rows = ids.len, .tokens = .of(&ids), .slots = .of(&.{slot}), .positions = .of(&.{0}) };
+            var out: abi.ForwardOut = .{};
+            const offered = ride_rounds.available and p.form != .legacy;
+            const v = blk: {
+                if (comptime ride_rounds.available) if (offered) break :blk P.table.forwardCompanyOf().?(m, &request, &company, &out);
+                break :blk P.table.forward(m, &request, &out);
+            };
+            try testing.expect(v.isOk());
+            p.logits[rank] = .{ .ctx = out.logits.ctx };
             try mlx.check(mlx.mlx_array_eval(p.logits[rank]));
-            try testing.expectEqual(@intFromBool(p.form == .inside or p.form == .nobody), host.calls);
-            try testing.expectEqual(@intFromBool(p.form == .inside), ride_rounds.ran[0]);
+            const rode = offered and p.form == .inside;
+            try testing.expectEqual(@intFromBool(rode or (offered and p.form == .nobody)), host.calls);
+            try testing.expectEqual(@intFromBool(rode), ride_rounds.ran[0]);
             try testing.expect(m.mdl.chunk == null and m.mdl.rider == null);
-            if (p.form != .inside) try host.write();
-            try testing.expectEqual(p.form == .inside, price.last == null);
+            if (!rode) try host.write();
+            try testing.expectEqual(rode, price.last == null);
             p.states[rank][0] = try digest(m.mdl, m.slots.get(slot).?);
             var saved: abi.Handle = null;
             defer h.free(m, saved);

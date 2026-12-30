@@ -150,23 +150,33 @@ fn parts(start: i64, ends: *const [marks]i64) [marks]f64 {
 /// `host`: from the end of the round before to this one, the server's own work (and on rank 1 the wait for its message).
 /// `read`: the first table's rows, from the start of the reading; `read2`: the second's behind them, `cold2` in a hundred
 /// not in the page cache. They run beside the parts.
-pub fn end(rank: u32) void {
+pub fn end(rank: u32, hosted: bool) void {
     std.debug.assert(counting());
-    var buf: [512]u8 = undefined;
+    var buf: [1536]u8 = undefined;
     var w: std.Io.Writer = .fixed(&buf);
-    for (parts(entered, &at), 0..) |ms, k| w.print(" {t}={d:.2}", .{ @as(Mark, @fromBackingInt(@intCast(k))), ms }) catch {};
-    const done = [2]i64{ tables_read[0].load(.monotonic), tables_read[1].load(.monotonic) };
-    const read = between(at[@backingInt(Mark.reading)], done[0]);
-    const host = between(left, entered);
-    const why = load.why;
-    kit.log.info("[round-gaps] rank={d} slots={d} rows={d} copied={d} early={d} reused={d} late={d} pool_mb={d}>{d} host={d:.2}{s} read={d:.2} read2={d:.2} cold2={d}" ++
-        " tokens={d} drawn_offered={d} drawn_kept={d} drawn_refused={d} old_slots={d} drawn_missed={d}" ++
-        " old_why=mask:{d}/filter:{d}/greedy:{d}/copy:{d}/cap:{d}/missed:{d}\n", .{
-        rank,        load.slots,   load.rows, load.copied,  load.early, load.reused,      load.late,      pool_left >> 20,  pool_entered >> 20, host,           w.buffered(),  read,             between(done[0], done[1]), second_cold.load(.monotonic),
-        load.tokens, load.offered, load.kept, load.refused, load.old,   why.get(.missed), why.get(.mask), why.get(.filter), why.get(.greedy),   why.get(.copy), why.get(.cap), why.get(.missed),
-    });
+    writeRound(&w, rank, hosted) catch return;
+    kit.log.info("[round-gaps] {s}\n", .{w.buffered()});
     pool_left = pool();
     left = now();
+}
+
+fn writeRound(w: *std.Io.Writer, rank: u32, hosted: bool) !void {
+    try w.print("rank={d} slots={d} rows={d} copied={d} early={d} reused={d} late={d} pool_mb={d}>{d} host={d:.2}", .{
+        rank, load.slots, load.rows, load.copied, load.early, load.reused, load.late, pool_left >> 20, pool_entered >> 20, between(left, entered),
+    });
+    if (hosted) {
+        // A prompt can reverse the order of the writer marks and share the reader timestamps.
+        try w.writeAll(" hosted=1");
+    } else {
+        for (parts(entered, &at), 0..) |ms, k| try w.print(" {t}={d:.2}", .{ @as(Mark, @fromBackingInt(@intCast(k))), ms });
+        const done = [2]i64{ tables_read[0].load(.monotonic), tables_read[1].load(.monotonic) };
+        try w.print(" read={d:.2} read2={d:.2} cold2={d}", .{ between(at[@backingInt(Mark.reading)], done[0]), between(done[0], done[1]), second_cold.load(.monotonic) });
+    }
+    const why = load.why;
+    try w.print(" tokens={d} drawn_offered={d} drawn_kept={d} drawn_refused={d} old_slots={d} drawn_missed={d}" ++
+        " old_why=mask:{d}/filter:{d}/greedy:{d}/copy:{d}/cap:{d}/missed:{d}", .{
+        load.tokens, load.offered, load.kept, load.refused, load.old, why.get(.missed), why.get(.mask), why.get(.filter), why.get(.greedy), why.get(.copy), why.get(.cap), why.get(.missed),
+    });
 }
 
 test "round gaps: a part that did not pass takes no time, and the parts add up to the round" {
@@ -186,4 +196,20 @@ test "round gaps: a part that did not pass takes no time, and the parts add up t
 test "round gaps: only its own token turns the line on" {
     try std.testing.expect(listed("step-trace,round-gaps"));
     for ([_][]const u8{ "", "round-gaps=0", "round", "step-trace" }) |s| try std.testing.expect(!listed(s));
+}
+
+test "round gaps: a hosted round reports its counts without phase or reader times" {
+    const saved = load;
+    defer load = saved;
+    load = .{ .slots = 28, .rows = 91, .tokens = 69, .offered = 63, .kept = 41, .reused = 27 };
+    var buf: [1024]u8 = undefined;
+    var w = std.Io.Writer.fixed(&buf);
+    try writeRound(&w, 0, true);
+    for ([_][]const u8{ "hosted=1", "slots=28", "rows=91", "tokens=69", "drawn_offered=63", "drawn_kept=41", "reused=27" }) |field|
+        try std.testing.expect(std.mem.indexOf(u8, w.buffered(), field) != null);
+    const phases = [_][]const u8{ " first=", " experts=", " packet=", " read=", " read2=", " cold2=" };
+    for (phases) |field| try std.testing.expect(std.mem.indexOf(u8, w.buffered(), field) == null);
+    w = .fixed(&buf);
+    try writeRound(&w, 0, false);
+    for (phases) |field| try std.testing.expect(std.mem.indexOf(u8, w.buffered(), field) != null);
 }

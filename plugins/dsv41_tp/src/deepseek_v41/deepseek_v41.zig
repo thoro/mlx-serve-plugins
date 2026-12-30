@@ -5199,14 +5199,14 @@ pub fn moe(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, img: A) !A 
 /// What an expert launch of a prompt's last chunk reads: its rows, and behind them those of the round that rides (ride_rounds.zig).
 const Joined = struct {
     in: SeqMoeIn,
-    own: usize,
+    own: usize = 0,
     rider: ?*ride_rounds.Rider = null,
 
     /// The round joins the first launch that asks at the layer it waits at.
     fn of(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, in: SeqMoeIn) !Joined {
+        const r = m.rider orelse return .{ .in = in };
+        if (r.next == m.n_layers or &m.layers[r.next] != ly) return .{ .in = in };
         const own = dim(in.h, 0);
-        const r = m.rider orelse return .{ .in = in, .own = own };
-        if (r.next == m.n_layers or &m.layers[r.next] != ly) return .{ .in = in, .own = own };
         const more = try r.front(r.ctx, r.next);
         std.debug.assert(dim(more[0], 0) == r.rows);
         var all: [3]A = undefined;
@@ -5230,6 +5230,15 @@ const Joined = struct {
         return sc.slice(y, 0, 0, j.own);
     }
 };
+
+test "dsv41_tp ride rounds: an absent rider needs no array shape" {
+    var m: Dsv41Model = undefined;
+    m.rider = null;
+    var sc: Scope = undefined;
+    var ly: Layer = undefined;
+    const j = try Joined.of(&sc, &m, &ly, .{ .h = none, .idx = none, .wts = none });
+    try std.testing.expect(j.rider == null and j.own == 0);
+}
 
 test "dsv41_tp ride rounds: an expert launch of both gives the prompt and the round each its own rows, once a layer" {
     const t = std.testing;
@@ -7750,7 +7759,7 @@ fn seqExpertGroups(sc: *Scope, m: *const Dsv41Model, sp: *const Spans, ly: *cons
         var gsc = Scope.init(sc.a, sc.s);
         defer gsc.deinit();
         const group_in = try in.slice(&gsc, lo, hi);
-        const j: Joined = if (g + 1 == parts.len) try .of(&gsc, m, ly, group_in) else .{ .in = group_in, .own = hi - lo };
+        const j: Joined = if (g + 1 == parts.len) try .of(&gsc, m, ly, group_in) else .{ .in = group_in };
         part.* = try sc.keep(gsc.out(try j.part(&gsc, try moePartial(&gsc, m, ly, j.in.h, j.in.idx, j.in.wts), true)));
     }
     return joinRows(sc, parts);
@@ -7785,7 +7794,7 @@ fn halfExpertPart(sc: *Scope, m: *const Dsv41Model, sp: *const Spans, ly: *const
 
 /// The expert launch of a half's last rows, which are a call of their own.
 fn tailPart(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, tail: SeqMoeIn, heads: ?*std.ArrayList(A), rides: bool) !A {
-    const j: Joined = if (rides) try .of(sc, m, ly, tail) else .{ .in = tail, .own = dim(tail.h, 0) };
+    const j: Joined = if (rides) try .of(sc, m, ly, tail) else .{ .in = tail };
     return j.part(sc, try moePartialHeads(sc, m, ly, j.in.h, j.in.idx, j.in.wts, heads), false);
 }
 

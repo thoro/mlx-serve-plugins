@@ -52,7 +52,7 @@ pub const plugin = kit.sdk.Plugin{
     .claims = &config.model_types,
 };
 
-pub const table = abi.ModelTable{
+pub const table = register(abi.ModelTable{
     .name = abi.Str.of(plugin.name),
     .claims = &config.claims,
     .parse = &config.parse,
@@ -68,7 +68,14 @@ pub const table = abi.ModelTable{
     .media = &media.Hooks(Model).table,
     .spec = if (config.host_drafts) &.{ .native_drafter = &drafter_table } else null,
     .dist = &.{ .plan = &distPlan, .serve = &distServe, .supports_tensor = &supportsTensor, .supports_pipeline = &noPipeline },
-};
+});
+
+fn register(base: abi.ModelTable) abi.ModelTable {
+    if (comptime !ride_rounds.available) return base;
+    var t = base;
+    t.forward_company = &forwardCompany;
+    return t;
+}
 
 const Verdict = abi.Verdict;
 const A = mlx.mlx_array;
@@ -611,7 +618,10 @@ fn agreeToLoad(mine: Readiness, drafts: bool, out: *Verdict) !?usize {
             return null;
         }
         if (peer[1] != row[1]) {
-            out.* = Verdict.refuse(.unsupported, "dsv41_tp: the two Macs run different builds of this plugin");
+            out.* = Verdict.named(.unsupported, if (peer[1] ^ row[1] == 1)
+                "dsv41_tp: only one Mac has ModelTable.forward_company support, build both plugins with the same server kit"
+            else
+                "dsv41_tp: the two Macs run different builds of this plugin");
             return null;
         }
         const theirs_more: [4]u8 = @bitCast(peer[2]);
@@ -714,6 +724,14 @@ fn unload(mp: *anyopaque) callconv(.c) void {
 /// One forward, the same on both ranks: the host hands each rank the same mode, slots, ids, positions and logits mode. One
 /// slot's rows run alone (a prompt comes whole, `Caps.whole_prompt_prefill`), several slots' next tokens as one step.
 fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) Verdict {
+    return forwardOne(mp, f, null, out);
+}
+
+fn forwardCompany(mp: *anyopaque, f: *const abi.Forward, company: *const ride_rounds.Company, out: *abi.ForwardOut) callconv(.c) Verdict {
+    return forwardOne(mp, f, if (f.mode == .prefill and f.media.ctx == null) company else null, out);
+}
+
+fn forwardOne(mp: *anyopaque, f: *const abi.Forward, company: ?*const ride_rounds.Company, out: *abi.ForwardOut) Verdict {
     const m: *Model = @ptrCast(@alignCast(mp));
     const ids = f.tokens.slice();
     const served = unserved(f, if (f.media.ctx != null) m.mdl.imageRows(ids) else 0, m.cfg.hidden_size);
@@ -743,7 +761,7 @@ fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv
         };
     } else false;
     const progress = if (f.size >= @offsetOf(abi.Forward, "progress") + @sizeOf(?*u64)) f.progress else null;
-    const logits = (if (f.mode == .batched_rows) runBatch(m, slots, ids, f.logits) else runArmed(m, f, slots[0], ids, positions[0], whole, progress, pics)) catch |e| {
+    const logits = (if (f.mode == .batched_rows) runBatch(m, slots, ids, f.logits) else runArmed(m, f, slots[0], ids, positions[0], whole, progress, pics, company)) catch |e| {
         // Some layers hold the step's rows and some do not: a retry at the same position must not find these states.
         for (slots) |slot| m.fail(slot);
         std.log.err("dsv41_tp: the forward failed: {t}", .{e});
@@ -1465,7 +1483,7 @@ fn stepRounds(m: *Model, fs: []const abi.Forward, outs: []abi.ForwardOut) !void 
             round_gaps.load.tokens += 1 + n;
             if (r.drawing) round_gaps.load.kept += n;
         }
-        round_gaps.end(m.mdl.tp.rank);
+        round_gaps.end(m.mdl.tp.rank, m.mdl.chunk != null);
     }
 }
 
@@ -1610,8 +1628,14 @@ fn closeRounds(m: *Model, rounds: []const Round, accepted: []const u32, outs: []
     }
 }
 
-/// The settings every cut of a prompt and of a batch follows from, checked at load: equal builds cut alike.
-const plan_word: u32 = @truncate(std.hash.Wyhash.hash(0, version ++ std.fmt.comptimePrint(" chunk={d} step={d} group={d}", .{ dsv41.prompt_chunk, batch.max_states, round.max_slots })));
+// The callback changes the order of collectives even with identical environment settings.
+const plan_word = planFor(ride_rounds.available);
+
+fn planFor(comptime company: bool) u32 {
+    const shape = version ++ std.fmt.comptimePrint(" chunk={d} step={d} group={d} forward_company", .{ dsv41.prompt_chunk, batch.max_states, round.max_slots });
+    const word: u32 = @truncate(std.hash.Wyhash.hash(0, shape));
+    return (word & ~@as(u32, 1)) | @as(u32, @intFromBool(company));
+}
 
 /// A prompt's first forward, before anything is built: both ranks' rows, logits mode and ids gathered and compared. The
 /// host hands both ranks the same forward and nothing else tells a rank what the other runs, so a difference fails the
@@ -1630,10 +1654,10 @@ fn checkRanksAgree(ids: []const u32, pics: []const u64, want: abi.Logits, whole:
 }
 
 /// `run` under `f`'s ablation, which the slot's state takes first.
-fn runArmed(m: *Model, f: *const abi.Forward, slot: u32, ids: []const u32, pos: usize, whole: bool, progress: ?*u64, pics: images.Rows) !A {
+fn runArmed(m: *Model, f: *const abi.Forward, slot: u32, ids: []const u32, pos: usize, whole: bool, progress: ?*u64, pics: images.Rows, company: ?*const ride_rounds.Company) !A {
     const st = m.at(slot, pos) orelse if (pos == 0) try m.start(slot) else return error.Dsv41TpPosition;
     try ablation.arm(m.mdl, st, f, 0);
-    return run(m, slot, ids, pos, f.logits, whole, progress, pics, ride_rounds.offered(f));
+    return run(m, slot, ids, pos, f.logits, whole, progress, pics, company);
 }
 
 /// The host can re-enter for other slots, so only hold the prompt state, never a pointer into the slots map.
@@ -1985,6 +2009,15 @@ test "dsv41_tp: one rank's refusal refuses the load on both, by name, before a w
     try testing.expect(out.isOk());
     // Without the variable the load turns drawn drafts on.
     if (std.c.getenv("DSV41TP_DRAWN") == null) try testing.expect(drawn.on());
+    // Identical settings cannot make a callback safe with a kit that never registers it.
+    try testing.expectEqual(1, planFor(false) ^ planFor(true));
+    try testing.expectEqual(planFor(ride_rounds.available), plan_word);
+    if (comptime ride_rounds.available) try testing.expect(table.forwardCompanyOf() == &forwardCompany);
+    dist.all_gather = fakeGatherAt(check_words - 2, if (ride_rounds.available) -1 else 1);
+    try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
+    try testing.expectEqual(Verdict.Code.unsupported, out.code);
+    try testing.expect(std.mem.indexOf(u8, out.why.slice(), "forward_company") != null);
+    out = .ok;
     // This rank is ready, the other's tables are cut for another rank.
     dist.all_gather = fakeGather(@backingInt(Readiness.wrong_part));
     try testing.expectEqual(1, try agreeToLoad(.ok, false, &out));

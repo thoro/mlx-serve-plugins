@@ -10,7 +10,9 @@ const mlx = kit.mlx;
 const A = mlx.mlx_array;
 const narrow = @import("../narrow.zig");
 
-/// The host's side, or its shape for a host that has none.
+pub const available = @hasField(abi.ModelTable, "forward_company");
+
+/// Tests of the trunk can still run against a kit without the hook.
 pub const Company = if (@hasDecl(abi, "Company")) abi.Company else extern struct {
     ctx: ?*anyopaque = null,
     decoding: u32 = 0,
@@ -39,12 +41,6 @@ fn configure(v: ?[]const u8) u8 {
     set(false);
     setting = narrow.parse(v) catch return unknown;
     return @intFromBool(setting);
-}
-
-/// A host compiled before Forward.company may pass only its original prefix.
-pub fn offered(f: *const abi.Forward) ?*const Company {
-    if (comptime !@hasDecl(abi.Forward, "companyOf")) return null;
-    return if (f.mode == .prefill and f.media.ctx == null) f.companyOf() else null;
 }
 
 /// For tests.
