@@ -573,7 +573,8 @@ fn pickWith(sc: *Scope, m: *const Model, h: A, first: A, gather: *const fn (A) a
     const part = &m.head_part;
     const normed = try sc.rms(h, hd.norm, m.cfg.rms_norm_eps);
     const wide = if (m.batch.int8_head) |k| (if (part.int8) |*w| try k.scores(sc, w, normed) else null) else null;
-    const scores2d = try sc.astype(wide orelse try part.lin.apply(sc, normed), .float32);
+    // The codes are gone where the int8 head serves every width. The load checks its own launches before it has that head.
+    const scores2d = try sc.astype(wide orelse if (part.lin.w.ctx != null) try part.lin.apply(sc, normed) else try part.own.?.scores(sc, normed), .float32);
     return pickScores(sc, m, scores2d, h, first, gather, kernels, plan);
 }
 
@@ -709,7 +710,7 @@ pub fn shortHead(sc: *Scope, m: *const Model, st: *State, xn: A, mask: A) !?A {
     const part = &m.head_part;
     const upper = part.upper orelse return null;
     const share: ?head4.Share = if (part.shares) dsv41.clusterHooks().tp_gather orelse return error.DsvTpNotJoined else null;
-    const got = try head4.pick(sc, &m.dec.head4, part, upper, xn, mask, share) orelse return null;
+    const got = try head4.pick(sc, dsv41.shortKernels(m, part), part, upper, xn, mask, share) orelse return null;
     try st.scored.add(st.gpa, got.full, share != null);
     return try joinOne(sc, m, got.best);
 }

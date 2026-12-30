@@ -361,7 +361,12 @@ pub const Lin = struct {
 /// One tensor rank's rows `[lo, hi)` of the LM head (`vocabRange`). Its logits cross to the other ranks `rows` wide,
 /// the last rank's zero-padded, so every rank's part has one shape.
 pub const HeadPart = struct {
+    /// What the trunk reads without `own`, and then the drafter's narrow rounds. With `own` and `int8`, or without a drafter, only the scales and biases
+    /// stay, for `upper`.
     lin: Lin,
+    /// The pack's dense weights, which every score of the trunk comes from (head16.zig). Null: the pack stores the head quantized, or the load asked for the
+    /// rounded one.
+    own: ?dkern.head16.Own = null,
     lo: usize,
     hi: usize,
     rows: usize,
@@ -385,7 +390,7 @@ pub fn vocabRange(vocab: usize, rank: usize, size: usize) struct { lo: usize, hi
 
 /// This rank's logits `[L, part.rows]` over the normed rows `xn`, in the head's output dtype, zero past `hi`.
 pub fn vocabPart(sc: *Scope, part: *const HeadPart, xn: A) !A {
-    return vocabPad(sc, part, try part.lin.apply(sc, xn));
+    return vocabPad(sc, part, if (part.own) |*o| try o.scores(sc, xn) else try part.lin.apply(sc, xn));
 }
 
 /// This rank's head outputs `y` `[L, hi - lo]` as `vocabPart` hands them out, `[L, part.rows]`.
@@ -695,6 +700,9 @@ pub const Dec = struct {
     /// `dkern.wo_b_rows.SOURCE`.
     wo_b_rows: mlx.mlx_fast_metal_kernel,
     head4: dkern.head4.Kernels,
+    /// For a head with `HeadPart.own`.
+    head4_own: dkern.head4.Kernels,
+    head16: dkern.head16.Kernels,
     /// `ROUTE_ONE_BARRIER_SOURCE`.
     route_one_barrier: mlx.mlx_fast_metal_kernel,
 
@@ -720,7 +728,9 @@ pub const Dec = struct {
             .wo_b_ring = if (comptime inside.known) try dkern.wo_b_ring.build() else .{ .ctx = null },
             .ffn_pre_rows = try buildKernel("dsv41tp_dec_ffn_pre_rows", &FFN_PRE_INS, &FFN_PRE_OUTS, FFN_PRE_ROWS_SOURCE, ""),
             .wo_b_rows = try dkern.wo_b_rows.build(),
-            .head4 = try .init(),
+            .head4 = try .init(false),
+            .head4_own = try .init(true),
+            .head16 = try .init(),
             .route_one_barrier = try buildKernel("dsv41tp_route_one_barrier", &.{ "logits", "bias", "scal" }, &.{ "idx", "wts" }, ROUTE_ONE_BARRIER_SOURCE, ""),
         };
     }
@@ -736,6 +746,8 @@ pub const Dec = struct {
         if (d.wo_a_few) |f| f.deinit();
         d.ends.deinit();
         d.head4.deinit();
+        d.head4_own.deinit();
+        d.head16.deinit();
         for ([_]mlx.mlx_fast_metal_kernel{ d.wq_b, d.ring, d.attn, d.attn_fresh, d.attn_live, d.ffn_pre, d.ffn_pre_lone, d.ffn_pre_wait, d.wo_b_ring, d.ffn_pre_rows, d.wo_b_rows, d.route_one_barrier }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
     }
 };
@@ -754,8 +766,9 @@ pub fn cedSplit(c: *const Config) ?usize {
     return split;
 }
 
-/// Each rank owns its vocabulary shard. A dense head is held in 8 bit, and in int8 for the wide rounds.
-fn headPart(m: *Dsv41Model, w: *Weights, l: Lin, t: Shard) !HeadPart {
+/// Each rank owns its vocabulary shard. A dense head stays as it is for the trunk's scores. Rounded copies stand beside it: 8 bit and int8 for the drafter's
+/// (`drafts`), and the upper halves of the 8-bit codes for a first look. With `head16.rounded` the copies give the trunk's scores, too.
+fn headPart(m: *Dsv41Model, w: *Weights, l: Lin, t: Shard, drafts: bool) !HeadPart {
     const r = vocabRange(m.vocab, t.rank, t.size);
     if (r.lo >= r.hi) return error.Dsv41VocabSplit;
     var p = l;
@@ -764,14 +777,37 @@ fn headPart(m: *Dsv41Model, w: *Weights, l: Lin, t: Shard) !HeadPart {
         release(m, w, @field(l, f));
     };
     var int8: ?dkern.int8_head.Weights = null;
-    if (p.s.ctx == null) {
+    var own: ?dkern.head16.Own = null;
+    const dense = p.s.ctx == null;
+    if (dense) {
+        if (!dkern.head16.rounded()) {
+            var kept = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_array_set(&kept, p.w));
+            const gpu = mlx.metalKernelsAvailable() and !mlx.virtualGpu() and mlx.streamIsGpu(m.s);
+            own = .{ .w = try m.own(kept), .kern = if (gpu) &m.dec.head16 else null };
+        }
         // Before the dense weights go: the int8 head keeps them.
-        int8 = try dkern.int8_head.load(m, p.w);
+        if (own == null or drafts) int8 = try dkern.int8_head.load(m, p.w);
         p = try quantizeLin(m, w, p, 8, 64);
     }
-    var part: HeadPart = .{ .lin = p, .lo = r.lo, .hi = r.hi, .rows = r.rows, .size = t.size, .int8 = int8 };
+    var part: HeadPart = .{ .lin = p, .own = own, .lo = r.lo, .hi = r.hi, .rows = r.rows, .size = t.size, .int8 = int8 };
     try addUpper(m, &part);
+    // The int8 head serves the drafter at every width, and without a drafter nothing reads the codes. `upper` goes on with their scales and biases.
+    if (own != null and (!drafts or int8 != null)) {
+        release(m, w, part.lin.w);
+        part.lin.w = none;
+        if (part.int8) |*x| x.from = 1;
+    }
+    if (own != null)
+        log.info("[dsv41_tp] vocabulary head: every token from the pack's own weights\n", .{})
+    else if (dense)
+        log.info("[dsv41_tp] " ++ dkern.head16.env ++ "=1 LOSSY: every token from a vocabulary head rounded to 8 bits\n", .{});
     return part;
+}
+
+/// The kernels that pick a lone row's token from `part` with its second copy.
+pub fn shortKernels(m: *const Dsv41Model, part: *const HeadPart) *const dkern.head4.Kernels {
+    return if (part.own != null) &m.dec.head4_own else &m.dec.head4;
 }
 
 /// Lets go of the head's second copy: every token comes from the whole head.
@@ -804,7 +840,7 @@ fn addUpper(m: *Dsv41Model, part: *HeadPart) !void {
         // The file's reading does not count.
         try evalAll(&.{ p.w, p.s, p.b });
         const start = crt.monotonicMs();
-        part.upper = try dkern.head4.Upper.of(m, p) orelse break :blk "a head that it does not serve";
+        part.upper = try dkern.head4.Upper.of(m, p, if (part.own) |o| o.w else null) orelse break :blk "a head that it does not serve";
         log.info("[dsv41] the head a second time in 4 bits: {d} MB, made in {d} ms\n", .{ bytes / 1_000_000, crt.monotonicMs() - start });
         return;
     };
@@ -1812,7 +1848,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     try dkern.topk.probe(gpa, &m.dec.topk, mlx.gpuStream());
 
     m.embed = try getLin(w, cfg.hidden_size, "embed", .{});
-    m.head_part = try headPart(m, w, try getLin(w, cfg.hidden_size, "head", .{}), opts.tp);
+    m.head_part = try headPart(m, w, try getLin(w, cfg.hidden_size, "head", .{}), opts.tp, opts.drafts);
     m.norm = try ownCast(m, try getW(w, "norm.weight", .{}), m.act);
     m.rope_plain = try buildRope(m, cfg.rope_theta, 0, 1, 0, 0);
     m.rope_yarn = try buildRope(m, cfg.dsv4_compress_rope_theta, if (cfg.rope_yarn) cfg.yarn_orig_max_pos else 0, cfg.yarn_factor, cfg.yarn_beta_fast, cfg.yarn_beta_slow);
@@ -1852,6 +1888,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     // The gemv twin's launches for the indexer's linears and each Engram layer's plain wkv compiled now, not in a
     // request's first step.
     try warmTwin(m);
+    try warmHead(m);
     try warmLone(m);
     try warmRows(m);
     keepRoundCopies(m);
@@ -1868,6 +1905,24 @@ fn warmTwin(m: *Dsv41Model) !void {
         if (iw.wk) |*wk| if (wk.s.ctx == null) try gtwin.warm(m.s, wk.w);
     };
     for (m.engrams) |*e| if (e.wkv.s.ctx == null) try gtwin.warm(m.s, e.wkv.w);
+}
+
+/// Compiles the head's launches over zeros, one count of rows a text. Where one cannot be made MLX's product serves them all.
+fn warmHead(m: *Dsv41Model) !void {
+    const own = if (m.head_part.own) |*o| o else return;
+    if (own.kern == null) return;
+    const start = crt.monotonicMs();
+    for (dkern.head16.widths) |rows| {
+        var sc = Scope.init(m.gpa, m.s);
+        defer sc.deinit();
+        const y = try own.scores(&sc, try sc.zeros(&.{ ci(rows), @intCast(dim(own.w, 1)) }, .bfloat16));
+        evalAll(&.{y}) catch {
+            own.kern = null;
+            log.warn("[dsv41_tp] vocabulary head: its launch for {d} rows cannot be made here, MLX's product serves every token\n", .{rows});
+            return;
+        };
+    }
+    log.info("[dsv41_tp] vocabulary head: its launches made in {d} ms\n", .{crt.monotonicMs() - start});
 }
 
 /// Which of a lone row's own texts the load made, for every count of splits a step can have (`warmLone`). A step runs no other of them, so none is
@@ -2018,7 +2073,7 @@ fn shortMade(m: *Dsv41Model, shares: bool) !bool {
         defer sc.deinit();
         sc.lone = true;
         const x = try sc.zeros(&.{ 1, mlx.getShape(upper.w)[1] * 8 }, .bfloat16);
-        const got = try dkern.head4.pick(&sc, &m.dec.head4, part, upper, x, try blankMask(&sc, m, masked), if (shares) &twice else null) orelse return true;
+        const got = try dkern.head4.pick(&sc, shortKernels(m, part), part, upper, x, try blankMask(&sc, m, masked), if (shares) &twice else null) orelse return true;
         evalAll(&.{ got.best, got.full }) catch return false;
     }
     return true;
@@ -2028,7 +2083,7 @@ fn bestMade(m: *Dsv41Model) !bool {
     for ([_]bool{ true, false }) |masked| {
         var sc = Scope.init(m.gpa, m.s);
         defer sc.deinit();
-        const logits = try sc.zeros(&.{ 1, ci(m.head_part.rows) }, .bfloat16);
+        const logits = try sc.zeros(&.{ 1, ci(m.head_part.rows) }, if (m.head_part.own != null) .float32 else .bfloat16);
         const y = try dkern.ends.best(&sc, m.dec.ends.best, &m.head_part, logits, try blankMask(&sc, m, masked)) orelse return true;
         evalAll(&.{y}) catch return false;
     }
@@ -2304,19 +2359,41 @@ pub fn residentDiskBytes(gpa: std.mem.Allocator, dir: []const u8, cfg: *const Co
     if (ramFits((scales + 1) / 2)) total +|= scales;
     const upper = upperBytes(cfg.vocab_size, cfg.hidden_size);
     if (ramFits((upper + 1) / 2)) total +|= upper;
+    total +|= headCopies(cfg.vocab_size, cfg.hidden_size, drafts, dkern.int8_head.available(), dkern.head16.read() == 1);
     // The whole model's copies: the host bills a tensor rank its share of the whole.
     total +|= denseKeepBytes(cfg).base;
     return total;
 }
 
+/// What a load holds of the head beside the pack's dense weights and `upperBytes`: a scale and a bias for 64 weights, and the 8-bit codes or the int8 ones
+/// with a column's scale, or both (`headPart`). A pack that stores the head quantized has none of them.
+fn headCopies(rows: u64, width: u64, drafts: bool, int8: bool, rounded: bool) u64 {
+    const codes = rounded or (drafts and !int8);
+    return rows *| (width / 16 + (if (codes) width else 0) + if (int8 and (rounded or drafts)) width + 4 else 0);
+}
+
+test "dsv41_tp head: the rounded copies beside the pack's weights, GB a pair" {
+    const t = std.testing;
+    // With a drafter: before, by its setting, and now.
+    try t.expectEqual(129280 * (320 + 5120 + 5124), headCopies(129280, 5120, true, true, true));
+    try t.expectEqual(129280 * (320 + 5124), headCopies(129280, 5120, true, true, false));
+    try t.expectEqual(129280 * (320 + 5120), headCopies(129280, 5120, true, false, false));
+    try t.expectEqual(129280 * 320, headCopies(129280, 5120, false, true, false));
+}
+
 test "dsv41_tp lone row, head: a load is billed for the head's second copy where it makes one" {
     var c: Config = .{ .hidden_size = 5120, .vocab_size = 64 };
     const gpa = std.testing.allocator;
-    const without = try residentDiskBytes(gpa, ".", &c, 1 << 40, true);
+    const copies = struct {
+        fn of(cfg: *const Config) u64 {
+            return headCopies(cfg.vocab_size, cfg.hidden_size, true, dkern.int8_head.available(), dkern.head16.read() == 1);
+        }
+    }.of;
+    const without = try residentDiskBytes(gpa, ".", &c, 1 << 40, true) - copies(&c);
     c.vocab_size = 129280;
     const copy = upperBytes(c.vocab_size, c.hidden_size);
     try std.testing.expectEqual(if (mlx.metalKernelsAvailable() and !mlx.virtualGpu() and device.naxAvailable()) @as(u64, 2 * 64640 * 2564) else 0, copy);
-    try std.testing.expectEqual(without + if (ramFits((copy + 1) / 2)) copy else 0, try residentDiskBytes(gpa, ".", &c, 1 << 40, true));
+    try std.testing.expectEqual(without + copies(&c) + if (ramFits((copy + 1) / 2)) copy else 0, try residentDiskBytes(gpa, ".", &c, 1 << 40, true));
 }
 
 /// Whether a load makes a copy of `bytes` beside its weights, the Engram tables' scales or the head's upper halves: where that leaves an eighth of

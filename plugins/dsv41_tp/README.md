@@ -26,7 +26,7 @@ rank's Engram tables are missing or cut for the other rank.
 - Two Macs with an M5 or later, joined over Thunderbolt 5. Both need the same chip and number of GPU cores, because
   each runs parts of the model whole and the two results must be equal to the last bit.
 - macOS 27 or later on both, or an older one on both. From macOS 27 on, wide rounds also run the attention output
-  projections and an int8 copy of the vocabulary head on the matrix units.
+  projections and the drafter's int8 copy of the vocabulary head on the matrix units.
 - The same version of this plugin on both Macs, and the pack on each, whole or cut for its rank by
   `mlx-serve dist-cut`.
 - An mlx-serve whose plugin ABI has the features below. Some of them are still in open pull requests. The plugin
@@ -103,12 +103,13 @@ A chat's saved states and the request that goes on from the last one hold their 
 Macs. A state adds only its windows and open groups. A request that leaves the chat in the middle while the chat goes on gets
 a copy of the rows. `DSV41TP_ROWS_ONCE=0`, on both Macs, gives each state its own copy again.
 
-A vocabulary head that the pack stores dense is always converted to 8 bit at load, and no setting keeps it dense. On
-macOS 27 and later, greedy rounds of 33 rows and more read an int8 copy instead. It takes about 1 GB more on each Mac:
-its own codes, and the pack's weights, which score the picks again.
+Every token comes from the vocabulary head as the pack stores it, with sums in 32 bits. The drafter reads an int8 copy, 331 MB on each Mac: it only
+proposes, and what it proposes is judged by the pack's head. `DSV41TP_HEAD_8BIT=1`, on both Macs, takes the tokens from a copy rounded to 8 bits instead.
+That is lossy and off by default. A load with two different values is refused, and a load with `1` says so in its log.
 
-One user's plain steps without sampling read a third form, the upper four bits of the 8-bit codes: 166 MB on each Mac, counted with the weights. The load
-makes it where an eighth of the memory stays available beside it, and says in the log how long that took. Without it every token comes from the whole head.
+One user's plain steps without sampling look at the head in 4 bits first: 166 MB on each Mac, counted with the weights. Every column that could still be
+the best is then scored from the pack's head, so the token is the one the whole head gives. The load makes this copy where an eighth of the memory stays
+available beside it, and says in the log how long that took. Without it every token comes from the whole head.
 Where the server's MLX lets a kernel look at the link itself, the two Macs also tell each other what their best column reaches. What only one Mac can do,
 neither does: if one has no room for the copy, the other lets go of its own, and if one has no such server, neither tells. The pair loads, and one line in
 both logs names the rank and the reason.

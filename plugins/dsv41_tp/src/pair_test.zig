@@ -228,7 +228,7 @@ pub fn Pair(comptime P: type) type {
         /// The head's copy in 4 bits, also where a full Mac left it out.
         pub fn copyHead(m: *P.Model) !void {
             const part = &m.mdl.head_part;
-            if (part.upper == null) part.upper = try dkern.head4.Upper.of(m.mdl, &part.lin) orelse return error.Declined;
+            if (part.upper == null) part.upper = try dkern.head4.Upper.of(m.mdl, &part.lin, if (part.own) |o| o.w else null) orelse return error.Declined;
         }
 
         /// The ranks' word behind their loads, that their heads share their floors.
@@ -2490,6 +2490,60 @@ fn partsAt(want: []const Part, got: []const Part, window: usize) !void {
     }
 }
 
+/// Two loads of a pack with a dense head: by default a rank keeps its rows as they are and scores from them, and with the setting it scores from the 8-bit
+/// codes of the same rows.
+pub fn headOfPack(comptime P: type, comptime pack: anytype) !void {
+    const how: Arithmetic = if (builtin.os.tag == .linux) .exact else .metal;
+    if (how == .metal and (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable())) return error.SkipZigTest;
+    how.begin();
+    defer Arithmetic.end();
+    defer if (comptime builtin.os.tag == .linux) answers.forget();
+    defer dkern.head16.set(false);
+    dkern.head16.set(false);
+    var own: Pair(P) = undefined;
+    try own.open(pack, true);
+    defer own.close();
+    dkern.head16.set(true);
+    var eight: Pair(P) = undefined;
+    try eight.open(pack, true);
+    defer eight.close();
+    for (own.ranks, eight.ranks) |a, b| {
+        const part, const rounded = .{ &a.mdl.head_part, &b.mdl.head_part };
+        try testing.expect(part.own != null and rounded.own == null);
+        var sc = dsv41.Scope.init(testing.allocator, a.mdl.s);
+        defer sc.deinit();
+        const w = part.own.?.w;
+        // The codes that a load makes of these rows are the ones that the other load reads.
+        var made = mlx.mlx_vector_array_new();
+        defer _ = mlx.mlx_vector_array_free(made);
+        try mlx.check(mlx.mlx_quantize(&made, w, mlx.mlx_optional_int.some(64), mlx.mlx_optional_int.some(8), "affine", .{ .ctx = null }, sc.s));
+        for ([_]A{ rounded.lin.w, rounded.lin.s, rounded.lin.b }, 0..) |x, i| {
+            var o = mlx.mlx_array_new();
+            try testing.expect(try same(x, try sc.res(mlx.mlx_vector_array_get(&o, made, i), &o)));
+        }
+        // Slices of whole rows only, whose numbers lie one behind the other.
+        try testing.expectEqual(part.rows, part.hi - part.lo);
+        const x = try sc.astype(try sc.slice(w, 0, 0, 3), .bfloat16);
+        const y = try sc.astype(try sc.matmul(x, try sc.t2(w)), .float32);
+        const ours = try sc.astype(try dsv41.vocabPart(&sc, part, x), .float32);
+        try testing.expect(try close(y, ours, 0.01));
+        try testing.expect(try same(try dsv41.vocabPart(&sc, rounded, x), try rounded.lin.apply(&sc, x)));
+    }
+}
+
+/// Whether no number of `b` is further from `a` than `part` of `a`'s largest.
+fn close(a: A, b: A, part: f32) !bool {
+    try dsv41.evalAll(&.{ a, b });
+    const n = mlx.mlx_array_size(a);
+    var most: f32 = 0;
+    var off: f32 = 0;
+    for ((mlx.mlx_array_data_float32(a) orelse return error.NoData)[0..n], (mlx.mlx_array_data_float32(b) orelse return error.NoData)[0..n]) |p, q| {
+        most = @max(most, @abs(p));
+        off = @max(off, @abs(p - q));
+    }
+    return off <= part * most;
+}
+
 /// Four histories from the first Engram ride, restored four times to exercise grouped launches without doing sixteen prefills.
 pub fn rideMerge(comptime P: type, comptime pack: anytype) !void {
     if (comptime !@hasField(abi.AuxHooks, "begin_prompt_at")) return error.SkipZigTest;
@@ -2797,6 +2851,9 @@ fn Riding(comptime P: type, comptime writers: usize) type {
 fn rideRoundsAs(comptime P: type, comptime pack: anytype, comptime truth: []const u8, how: Arithmetic) !void {
     how.begin();
     defer Arithmetic.end();
+    // The files hold what the 8-bit head gave, and the setting still gives it.
+    dkern.head16.set(true);
+    defer dkern.head16.set(false);
     var pair: Pair(P) = undefined;
     try pair.open(pack, true);
     defer pair.close();
@@ -2955,6 +3012,9 @@ pub fn lastRowsRounded(comptime P: type, comptime pack: anytype, comptime truth:
 fn lastRowsAs(comptime P: type, comptime pack: anytype, comptime truth: []const u8, how: Arithmetic) !void {
     how.begin();
     defer Arithmetic.end();
+    // The files hold what the 8-bit head gave, and the setting still gives it.
+    dkern.head16.set(true);
+    defer dkern.head16.set(false);
     var pair: Pair(P) = undefined;
     try pair.open(pack, true);
     defer pair.close();
