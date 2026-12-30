@@ -471,8 +471,8 @@ test "wide proj: eight parts only where asked, of a long K up to 128 rows, never
         for (least_query..most + 1) |rows| {
             const eight = new and rows <= 128;
             try testing.expectEqual(1, keptSplit(1280, rows));
-            try testing.expectEqual(if (eight) 8 else if (rows <= 128) 4 else 2, keptSplit(5120, rows));
-            try testing.expectEqual(if (rows > 96) 2 else 4, splitOf(4096, rows));
+            try testing.expectEqual(@as(usize, if (eight) 8 else if (rows <= 128) 4 else 2), keptSplit(5120, rows));
+            try testing.expectEqual(@as(usize, if (rows > 96) 2 else 4), splitOf(4096, rows));
         }
         for ([_]c_int{ 96, 128, 129 }) |rows| {
             const x = try sc.ones(&.{ rows, 5120 }, .bfloat16);
