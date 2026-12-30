@@ -75,15 +75,6 @@ pub fn pairGrid(rows: usize, key_threads: usize) struct { gx: usize, gy: usize }
 
 const testing = std.testing;
 
-test "dsv41_tp idx int8: with trial bit 8 only a chunk without counts takes the int8 scorer uncounted" {
-    const t = std.testing;
-    // A chunk that follows a chunk goes by its counts, with and without the bit.
-    for ([_]bool{ false, true }) |bit8| for ([_]bool{ false, true }) |w| try t.expectEqual(Choice{ .use8 = w, .uncounted = false }, takes(true, w, bit8));
-    // A request's first chunk has none: bf16 as before, int8 with the bit.
-    try t.expectEqual(Choice{ .use8 = false, .uncounted = false }, takes(false, false, false));
-    try t.expectEqual(Choice{ .use8 = true, .uncounted = true }, takes(false, false, true));
-}
-
 test "dsv41_tp idx int8: a chunk takes the int8 scorer only where three fifths of the last chunk's cells were coded" {
     try testing.expect(worth(100, 100, 10, 6));
     try testing.expect(!worth(100, 99, 10, 6));

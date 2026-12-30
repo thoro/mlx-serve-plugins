@@ -8765,6 +8765,24 @@ test "dsv41_tp prompt tail: a pass that holds its tail keeps it, one longer than
     try t.expect(kept > 1000);
 }
 
+test "dsv41_tp idx int8: with trial bit 8 only a chunk without counts takes the int8 scorer uncounted" {
+    const t = std.testing;
+    const agreed = struct {
+        fn f(_: trial.Words) anyerror!void {}
+    }.f;
+    defer _ = trial.begin(null);
+    _ = trial.begin("1");
+    for ([_]bool{ false, true }) |on| {
+        try trial.begins(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, trial.bit(.base) | if (on) trial.bit(.kept_int8) else 0 }, 0, agreed);
+        const bit8 = trial.enabled(.kept_int8, false);
+        try t.expectEqual(on, bit8);
+        // A chunk that follows a chunk goes by its counts, with and without the bit.
+        for ([_]bool{ false, true }) |w| try t.expectEqual(idx8.Choice{ .use8 = w, .uncounted = false }, idx8.takes(true, w, bit8));
+        // A request's first chunk has none: bf16 as before, int8 with the bit.
+        try t.expectEqual(idx8.Choice{ .use8 = on, .uncounted = on }, idx8.takes(false, false, bit8));
+    }
+}
+
 test "dsv41_tp prompt cut: with trial bit 7 a cold first chunk runs whole where its lead and its rest run on its tiles" {
     const t = std.testing;
     var m: Dsv41Model = undefined;
