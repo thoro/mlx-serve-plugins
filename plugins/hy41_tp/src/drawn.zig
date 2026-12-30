@@ -224,7 +224,10 @@ fn check(g: *Graph, rank: u32, p: A, q: ?A, draft: A, keep: A, residual: A) !A {
 fn settle(g: *Graph, both: A, draft: A, side: A) !A {
     const replacement = try select(g, try col(g, both, 0), try col(g, both, 3), try col(g, both, 1), try col(g, both, 4), side);
     const kept = try g.maximum(try col(g, both, 2), try col(g, both, 5));
-    return g.where(try g.greater(kept, try g.scalar(0, .float32)), try g.astype(draft, .float32), replacement);
+    // p = q but for rounding: a refusal with nothing left over keeps its draft. Without a draft that is -1, an error. A NaN stays one too.
+    const nothing = try g.equal(try g.add(try col(g, both, 0), try col(g, both, 3)), try g.scalar(0, .float32));
+    const keeps = try g.maximum(kept, try g.astype(nothing, .float32));
+    return g.where(try g.greater(keeps, try g.scalar(0, .float32)), try g.astype(draft, .float32), replacement);
 }
 
 /// Each q row is addressed by its original block and depth, even when
@@ -297,4 +300,22 @@ test "hy41_tp drawn: full and uneven half heads and empty mass" {
         try ops.eval(ids);
         try std.testing.expectEqualSlices(f32, &.{ @floatFromInt(2 * cols - 1), @floatFromInt(cols + 257), -1 }, (mlx.mlx_array_data_float32(ids) orelse return error.NoData)[0..3]);
     }
+}
+
+test "hy41_tp drawn: a refusal with nothing left over keeps its draft, a row without one and a NaN fail" {
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var g: Graph = .init(std.testing.allocator, s);
+    defer g.deinit();
+    const nan = std.math.nan(f32);
+    // Each half's mass, word and kept: nothing left, some left, nothing and no draft, no number.
+    const both = try g.fromSlice(f32, &.{
+        0,   7, 0, 0, 9, 0,
+        0,   7, 0, 1, 9, 0,
+        0,   7, 0, 0, 9, 0,
+        nan, 7, 0, 0, 9, 0,
+    }, &.{ 4, 6 });
+    const ids = try settle(&g, both, try g.fromSlice(i32, &.{ 5, 5, -1, 5 }, &.{ 4, 1 }), try g.fromSlice(f32, &.{ 0.5, 0.5, 0.5, 0.5 }, &.{ 4, 1 }));
+    try ops.eval(ids);
+    try std.testing.expectEqualSlices(f32, &.{ 5, 9, -1, -1 }, (mlx.mlx_array_data_float32(ids) orelse return error.NoData)[0..4]);
 }
