@@ -9,6 +9,7 @@ const declined = @import("declined.zig");
 const weights = @import("weights.zig");
 const indexer = @import("indexer.zig");
 const facts = @import("rows.zig");
+const forms = @import("forms.zig");
 const config = @import("../config.zig");
 const Config = config.Config;
 
@@ -201,12 +202,12 @@ pub fn attention(cfg: *const Config, m: *const Attention, g: *Graph, rows: *cons
     }
     const q = ready orelse try m.q_b.times(g, q_low);
     const gate = try m.gate.times(g, x);
-    const out = try g.a.alloc(A, rows.parts());
-    defer g.a.free(out);
-    for (out, 0..) |*o, i| {
+    const calls = try g.a.alloc(fast.attn.Call, rows.parts());
+    defer g.a.free(calls);
+    for (calls, 0..) |*c, i| {
         const p = rows.part(i);
         for (reads[p.from..p.to]) |*r| r.user -= @intCast(p.first);
-        o.* = try attend(cfg, g, &.{
+        c.* = .{
             .q = try p.of(g, q),
             .angles = try p.of(g, angles),
             .kv_b = m.kv_b.codes(),
@@ -217,8 +218,15 @@ pub fn attention(cfg: *const Config, m: *const Attention, g: *Graph, rows: *cons
             .gate = try p.of(g, gate),
             .alone = rows.tokens.len == 1,
             .absorbed = held.absorbed,
-        }, m.kv_b.bits);
+        };
     }
+    const out = try g.a.alloc(A, calls.len);
+    defer g.a.free(out);
+    const beside_each = calls.len > 1 and forms.on(.two_parts) and try fast.attn.attendTogether(g, calls, out);
+    if (calls.len > 1 and forms.on(.two_parts)) forms.told(.two_parts, beside_each);
+    if (!beside_each) for (calls, out) |*c, *o| {
+        o.* = try attend(cfg, g, c, m.kv_b.bits);
+    };
     const values = try g.concat(out, 0);
     // The cached rows are tied before this product: behind it the CPU would read their node and not the kernel's array.
     if (rows.tokens.len == 1 and m.out.bits == 8) if (try m.out.codes().ringing(g, try facts.after(g, values, beside))) |y| return y;

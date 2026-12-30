@@ -112,7 +112,7 @@ fn left(c: Call, mask: forms.Mask, p: Pack) u64 {
 
 /// Whether `mask` has the form, as 0 or 1.
 fn has(mask: forms.Mask, f: forms.Form) u1 {
-    return @intCast(mask >> @intFromEnum(f) & 1);
+    return @intCast(mask >> @backingInt(f) & 1);
 }
 
 const only = forms.mask;
@@ -229,6 +229,58 @@ test "hy41_tp forms: a few rows hand over the first layer and every fourth where
         for (cache.kv.entries, 0..) |e, i| try testing.expectEqual(x[2] or i < small.layers - 1, mlx.arrayIsAvailable(e.keys));
         try ops.eval(logits);
     }
+}
+
+/// Rounds of 20 users, more than a call of the attention takes, behind prompts of `behind` tokens and more: the words with `mask` are those with `base`.
+fn expectCrowd(b: *Bench, base: forms.Mask, mask: forms.Mask, behind: c_int) !void {
+    defer forms.set(forms.every);
+    var caches: [2][20]driver.Cache = undefined;
+    for (&caches) |*cs| for (cs) |*c| {
+        c.* = try reference.newCache();
+    };
+    defer for (&caches) |*cs| for (cs) |*c| c.deinit();
+    var who: [20]usize = undefined;
+    var counts: [20]u32 = undefined;
+    for (&who, &counts, 0..) |*u, *n, i| {
+        u.* = i;
+        n.* = @intCast(1 + i % 7);
+    }
+    forms.set(base);
+    for (&caches) |*cs| for (cs, 0..) |*c, i| {
+        var g = b.g.scope();
+        defer g.deinit();
+        try ops.eval(try b.prompt(&g, c, behind + @as(c_int, @intCast(i % 5))));
+    };
+    for ([_]struct { u32, []const u32 }{ .{ 1, &.{} }, .{ 7, &counts }, .{ 5, &.{} } }) |round| {
+        var g = b.g.scope();
+        defer g.deinit();
+        var said: [2]A = undefined;
+        for (&said, &caches, [_]forms.Mask{ base, mask }) |*x, *cs, m| {
+            forms.set(m);
+            x.* = try b.together(&g, cs, &who, round[0], round[1]);
+            try ops.eval(x.*);
+        }
+        errdefer std.debug.print("\nerror: FORMS: mask 0x{x}, rounds of {d} rows\n", .{ mask, round[0] });
+        if (!try sameWords(&g, said[0], said[1])) return error.OtherLogits;
+    }
+}
+
+test "hy41_tp forms: a round of 20 users, whose attention is two calls, has the words of the calls one behind the other" {
+    var b: Bench = undefined;
+    try b.open(.{ .bits = 4, .released = true }, null, null);
+    defer b.close();
+    try expectCrowd(&b, 0, only(&.{.two_parts}), 9);
+}
+
+test "hy41_tp gpu forms: a round of 20 users on the GPU too, with the release's widths, below and past 2,048 tokens" {
+    try @import("fast/testkit.zig").needNax();
+    var b: Bench = undefined;
+    try b.openOn(@import("fast/testkit.zig").stream(), .{ .bits = 4, .released = true, .wide = true }, null, null);
+    defer b.close();
+    for ([_]c_int{ 9, 2100 }) |behind| try expectCrowd(&b, 0, only(&.{ .two_parts, .short_path }), behind);
+    // Up to 128 keys are one split, and fewer simdgroups change no word. Past 2,048 tokens the splits are fewer: another rounding.
+    try expectCrowd(&b, 0, only(&.{ .two_parts, .few_splits }), 9);
+    try testing.expectError(error.OtherLogits, expectCrowd(&b, 0, only(&.{ .two_parts, .few_splits }), 2100));
 }
 
 test "hy41_tp gpu forms: on the GPU too, with the release's widths: a router of another number of experts is left to the launches apart" {
