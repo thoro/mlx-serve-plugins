@@ -158,6 +158,15 @@ Two M5 Ultra with 256 GB each, 30 December, temperature 1.0 with thinking, no fi
 The drafter now draws and checks drafts in fewer Metal launches, which can change the words for a seed.
 Set `HY41TP_DRAW_FUSED=0` on either Mac to use the previous draw on both.
 
+| Users | 1, new code | 1, prose | 4 | 16 | 28 |
+|---|---|---|---|---|---|
+| A round, ms | 19.9 | 20.3 | 34.8 | 60.5 | 65.4 |
+| Fewer launches, ms | -1.17 | -1.28 | -1.38 | -1.91 | -1.02 |
+| A switch that changed nothing, ms | 0.00 | +0.04 | 0.00 | -0.10 | -0.15 |
+
+Measured on two M5 Ultra on 30 December: 19,572 rounds in one load, temperature 1.0 with thinking, compared between rounds of equal rows. The tokens a second
+of this run moved by +0.7 to +2.9 %, less than its noise.
+
 ## 0.3.16
 
 The same code as 0.3.15, built for the server [`mac-20261230a`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261230a). Use it only with that server.
