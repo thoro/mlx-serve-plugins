@@ -7,7 +7,7 @@ two Macs (`--dist tensor`). Text only. The release's own drafter, DFly2.1, is on
 
 | This plugin | Server |
 |---|---|
-| `hy41_tp` 0.3.16, in [`pair-20261230a`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261230a) | [`mac-20261230a`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261230a), commit `f4d5aa132` |
+| `hy41_tp` 0.3.16, in [`pair-20261230a`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261230a) | [`mac-20261230a`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261230a), commit `133d472c1` |
 | `hy41_tp` 0.3.15, in [`pair-20261229c`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261229c) | [`mac-20261229d`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261229d), commit `966e768d2` |
 | `hy41_tp` 0.3.14, in [`pair-20261229b`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261229b) | [`mac-20261229c`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261229c), commit `6aa5dea30` |
 | `hy41_tp` 0.3.13, in [`pair-20261229`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261229) | [`mac-20261229`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261229), commit `e85f8b774` |
