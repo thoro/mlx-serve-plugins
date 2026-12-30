@@ -1851,6 +1851,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     try warmLone(m);
     try warmRows(m);
     keepRoundCopies(m);
+    try keepStages(m);
     m.batch = try batch.Kernels.init(gpa, m);
     holdFirstTable(m);
     log.info("deepseek_v41: {d} layers, engram {d} layers, tensor rank {d} of {d}\n", .{ n_layers, m.engrams.len, opts.tp.rank, opts.tp.size });
@@ -2113,16 +2114,35 @@ fn keepDense(m: *Dsv41Model) !void {
         for (lins[0..if (li < enc) lins.len else 2]) |slot| {
             const l = slot orelse continue;
             // A layer another Mac holds has no weights; a dense weight has nothing to dequantize.
-            if (l.s.ctx == null) continue;
-            var d = mlx.mlx_array_new();
-            try mlx.check(mlx.mlx_dequantize(&d, l.w, l.s, l.b, mlx.mlx_optional_int.some(@intCast(l.qp.group_size)), mlx.mlx_optional_int.some(@intCast(l.qp.bits)), l.qp.mode.cstr(), none, .{ .value = m.act, .has_value = true }, m.s));
-            l.kept = try m.own(d);
-            try mlx.check(mlx.mlx_array_eval(d));
-            bytes += arrayBytes(d);
+            if (l.s.ctx != null) bytes += try keepWeight(m, l);
         }
         try wireLoaded(m);
     }
     log.info("deepseek_v41: {d} encoder layers' dense weights kept, and the query projections of {d} more, {d} MiB\n", .{ enc, last - enc, bytes >> 20 });
+}
+
+/// `l`'s weight dequantized into `l.kept`, and its bytes.
+fn keepWeight(m: *Dsv41Model, l: *Lin) !u64 {
+    var d = mlx.mlx_array_new();
+    try mlx.check(mlx.mlx_dequantize(&d, l.w, l.s, l.b, mlx.mlx_optional_int.some(@intCast(l.qp.group_size)), mlx.mlx_optional_int.some(@intCast(l.qp.bits)), l.qp.mode.cstr(), none, .{ .value = m.act, .has_value = true }, m.s));
+    l.kept = try m.own(d);
+    try mlx.check(mlx.mlx_array_eval(d));
+    return arrayBytes(d);
+}
+
+/// The drafter's `q_kv` and `wq_b` for `rowsRoped`, which a stage runs beside its own products without them.
+fn keepStages(m: *Dsv41Model) !void {
+    const d = if (m.dspark) |*d| d else return;
+    if (m.act != .bfloat16 or !dkern.int8_head.available() or !(trial.listens() or round_forms.on(.draft_layers))) return;
+    var bytes: u64 = 0;
+    for (d.stages) |*ly| {
+        const f = if (ly.q_kv) |*l| l else continue;
+        if (f.s.ctx == null or ly.wq_b.s.ctx == null) continue;
+        bytes += try keepWeight(m, f);
+        bytes += try keepWeight(m, &ly.wq_b);
+        try wireLoaded(m);
+    }
+    log.info("[dsv41_tp] draft_layers: dense queries and keys of {d} stages kept, {d} MiB\n", .{ d.stages.len, bytes >> 20 });
 }
 
 /// Make optional copies last so neither can crowd out a required weight or the plain step's head.
@@ -4257,10 +4277,14 @@ fn roundRows(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !Proj {
 
 /// `roundRows` with the heads roped at `pos` inside their product; null where those launches do not serve the round.
 pub fn roundRowsRoped(sc: *Scope, m: *const Dsv41Model, li: usize, x: A, pos: A) !?Proj {
-    const ly = &m.layers[li];
+    return rowsRoped(sc, m, &m.layers[li], ropeFor(m, li).fwd, x, pos);
+}
+
+/// `roundRowsRoped` of any layer whose products keep their bf16 weights, a drafter's stage too.
+pub fn rowsRoped(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, periods: A, x: A, pos: A) !?Proj {
     const k = m.batch.wide_proj orelse return null;
     const latent = try roundLatent(sc, m, ly, k, x) orelse return null;
-    const y = try k.roped(sc, &ly.wq_b, latent.qr, .{ .pos = pos, .periods = ropeFor(m, li).fwd, .head = m.cfg.head_dim, .last = @intCast(m.cfg.dsv4_rope_head_dim) }) orelse return null;
+    const y = try k.roped(sc, &ly.wq_b, latent.qr, .{ .pos = pos, .periods = periods, .head = m.cfg.head_dim, .last = @intCast(m.cfg.dsv4_rope_head_dim) }) orelse return null;
     return .{ .q = try sc.reshape(y, &.{ ci(dim(y, 0)), -1, ci(m.cfg.head_dim) }), .kv = latent.kv, .qr = latent.qr };
 }
 

@@ -348,13 +348,60 @@ fn propose(m: *Model, gpa: std.mem.Allocator, states: []const *State, first: []c
     const known = try sc.ints(ids[0 .. N * B], &.{ci(N * B)});
     const all = if (free) |f| (if (B == 1) f.id else try sc.concat(&.{ f.id, try sc.slice(known, 0, 1, B) }, 0)) else known;
     const emb = try m.embed.rows(&sc, all, m.act);
-    var x = try sc.broadcast(try sc.expand(emb, 1), &.{ ci(N * B), ci(c.dsv4_hc_mult), ci(c.hidden_size) });
-    var pre = try dsv41.onehotPre(&sc, m, N * B);
-    for (d.stages, 0..) |*ly, si| {
-        x = try stage(&sc, m, ly, states, si, x, &pre, if (free) |f| f.pos else null);
+    const h = try stream(&sc, m, states, emb, if (free) |f| f.pos else null, asLayers(m, states, N * B));
+    return sc.out(try pickIds(&sc, m, h, if (free) |f| f.id else try sc.ints(@ptrCast(first), &.{ci(N)}), plan));
+}
+
+/// The collapsed stream the stages leave of the draft rows' embeddings. `layered`: by `layerStages`.
+pub fn stream(sc: *Scope, m: *Model, states: []const *State, emb: A, end: ?A, layered: bool) !A {
+    const n = dim(emb, 0);
+    var x = try sc.broadcast(try sc.expand(emb, 1), &.{ ci(n), ci(m.cfg.dsv4_hc_mult), ci(m.cfg.hidden_size) });
+    if (layered) return layerStages(sc, m, states, emb, x);
+    var pre = try dsv41.onehotPre(sc, m, n);
+    for (m.dspark.?.stages, 0..) |*ly, si| {
+        x = try stage(sc, m, ly, states, si, x, &pre, end);
         try dsv41.asyncEvalAll(&.{ x, pre });
     }
-    return sc.out(try pickIds(&sc, m, try dsv41.hcCollapse(&sc, x, pre), if (free) |f| f.id else try sc.ints(@ptrCast(first), &.{ci(N)}), plan));
+    return dsv41.hcCollapse(sc, x, pre);
+}
+
+/// Whether a group's `n` draft rows run as the trunk's wide layers do (`layerStages`). Both ranks hold the same kernels.
+fn asLayers(m: *const Model, states: []const *State, n: usize) bool {
+    return states.len > 1 and batch.mixesBeside(&m.batch, n) and m.batch.rope != null and m.batch.kv_row != null and
+        round_forms.on(.draft_layers);
+}
+
+/// The stages over a wide group's draft rows, their collapsed stream returned. A stream's mix starts while the link sums
+/// the part before it, and one launch adds the sum and norms what comes next. `copies`: the stream, `emb` in every lane.
+fn layerStages(sc: *Scope, m: *Model, states: []const *State, emb: A, copies: A) !A {
+    const stages = m.dspark.?.stages;
+    const eps = try dsv41.hcEps(sc, m);
+    const pos = try blockPositions(sc, states, @divExact(dim(emb, 0), states.len));
+    var whole = mlx.mlx_array_new();
+    var x = try sc.res(mlx.mlx_contiguous(&whole, copies, false, sc.s), &whole);
+    // Every copy of the stream starts as the embedding.
+    var h = try sc.rms(emb, stages[0].attn_norm, m.cfg.rms_norm_eps);
+    for (stages, 0..) |*ly, si| {
+        const roped = try dsv41.rowsRoped(sc, m, ly, m.rope_plain.fwd, h, pos);
+        const ao = try wideHeads(sc, m, ly, states, si, roped orelse try dsv41.qkvRows(sc, m, ly, h), roped != null, pos);
+        var sa: dsv41.Split = undefined;
+        const y = try batch.sumAndMix(sc, m, try sc.astype(ao, m.act), x, &ly.hc_attn, &sa);
+        const mid = try dsv41.hcExpandNormLaunch(sc, m, x, y, &sa, sa.pre, ly.ffn_norm, eps);
+        const experts = try stageExperts(sc, m, ly, states.len, mid.h);
+        var sf: dsv41.Split = undefined;
+        const mixed = try batch.sumAndMix(sc, m, try sc.astype(experts, m.act), mid.x1, &ly.hc_ffn, &sf);
+        if (si + 1 == stages.len) {
+            x = try dsv41.hcExpand(sc, mid.x1, mixed, &sf);
+            try dsv41.asyncEvalAll(&.{ x, sf.pre });
+            trial.note(.draft_layers);
+            return dsv41.hcCollapse(sc, x, sf.pre);
+        }
+        const next = try dsv41.hcExpandNormLaunch(sc, m, mid.x1, mixed, &sf, sf.pre, stages[si + 1].attn_norm, eps);
+        x = next.x1;
+        h = next.h;
+        try dsv41.asyncEvalAll(&.{ x, h });
+    }
+    unreachable;
 }
 
 /// Waits for a group's words. `blocks` has an entry for each of its slots, null where the block is no longer wanted.
@@ -377,14 +424,26 @@ fn stage(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si: us
     const y = try dsv41.tpSum(sc, m, ao);
     const pf = try dsv41.hcExpandPreNorm(sc, m, x, y, &sa, sa.pre, &ly.hc_ffn, ly.ffn_norm);
     pre.* = pf.sp.pre;
-    const experts = (if (states.len > 1) try batch.draftExperts(sc, m, ly, pf.h) else null) orelse blk: {
-        const routes = try dsv41.route(sc, m, ly, pf.h);
-        const act = if (states.len == 1) m.batch.draft_act else null;
-        const fused = if (act) |*a| try a.partial(sc, ly, pf.h, routes.idx, routes.wts) else null;
-        break :blk fused orelse try dsv41.moePartial(sc, m, ly, pf.h, routes.idx, routes.wts);
-    };
-    const mixed = try dsv41.tpSum(sc, m, experts);
+    const mixed = try dsv41.tpSum(sc, m, try stageExperts(sc, m, ly, states.len, pf.h));
     return dsv41.hcExpand(sc, pf.x1, mixed, &pf.sp);
+}
+
+/// This rank's part of the stage's experts over the rows `h` of `slots` requests.
+fn stageExperts(sc: *Scope, m: *Model, ly: *const Layer, slots: usize, h: A) !A {
+    if (slots > 1) if (try batch.draftExperts(sc, m, ly, h)) |y| return y;
+    const routes = try dsv41.route(sc, m, ly, h);
+    const act = if (slots == 1) m.batch.draft_act else null;
+    const fused = if (act) |*a| try a.partial(sc, ly, h, routes.idx, routes.wts) else null;
+    return fused orelse try dsv41.moePartial(sc, m, ly, h, routes.idx, routes.wts);
+}
+
+/// The position of every row of the slots' draft blocks.
+fn blockPositions(sc: *Scope, states: []const *State, B: usize) !A {
+    var positions: [round.max_slots * round.max_drafts]i32 = undefined;
+    for (states, 0..) |st, i| {
+        for (positions[i * B ..][0..B], 0..) |*p, j| p.* = ci(st.n + j);
+    }
+    return sc.ints(positions[0 .. states.len * B], &.{ci(states.len * B)});
 }
 
 /// Draft positions are contiguous within each slot. A launch can cross a slot boundary,
@@ -417,24 +476,7 @@ fn attention(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si
         separate.q_kv = null;
         break :blk try dsv41.qkvRows(sc, m, if (wide) ly else &separate, pa.h);
     };
-    if (wide) {
-        var positions: [round.max_slots * round.max_drafts]i32 = undefined;
-        for (states, 0..) |st, i| {
-            for (positions[i * B ..][0..B], 0..) |*p, j| p.* = ci(st.n + j);
-        }
-        const pos = try sc.ints(positions[0..n], &.{ci(n)});
-        const q = try dsv41.ropeQatOn(sc, m, m.batch.rope.?, rows.q, m.rope_plain.fwd, pos, 1.0, null, null);
-        const kv = try dsv41.kvRowOn(sc, m, m.batch.kv_row.?, ly, m.rope_plain.fwd, rows.kv, pos);
-        if (draftGroups(m, ly, states, q)) |groups| {
-            const raw = try groupHeads(sc, m, ly, states, si, q, kv, B, .float32);
-            const heads = try groupedRope(sc, m, raw, pos, groups);
-            trial.note(.draft_out);
-            return m.batch.wide_proj.?.both(sc, &ly.wo_a, &ly.wo_b, heads);
-        }
-        const normalized = try groupHeads(sc, m, ly, states, si, q, kv, B, m.act);
-        const joined = try dsv41.ropeQatOn(sc, m, m.batch.rope.?, normalized, m.rope_plain.inv, pos, 1.0, null, null);
-        return dsv41.attnOutRoped(sc, m, ly, joined);
-    }
+    if (wide) return wideHeads(sc, m, ly, states, si, rows, false, try blockPositions(sc, states, B));
     var blocks: [round.max_slots]Scores = undefined;
     for (states, blocks[0..states.len], 0..) |st, *block, i| {
         const mine: dsv41.Proj = if (states.len == 1) rows else .{
@@ -468,6 +510,22 @@ fn attention(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si
         h.* = try dsv41.ropeTail(sc, m, normalized, m.rope_plain.inv, end orelse try sc.i(ci(st.n)), 1.0);
     }
     const joined = try sc.concat(heads[0..states.len], 0);
+    return dsv41.attnOutRoped(sc, m, ly, joined);
+}
+
+/// This rank's part of a wide group's attention from its rows' queries and keys. `roped`: the queries are at `pos` already.
+fn wideHeads(sc: *Scope, m: *Model, ly: *const Layer, states: []const *State, si: usize, rows: dsv41.Proj, roped: bool, pos: A) !A {
+    const B = @divExact(dim(rows.q, 0), states.len);
+    const q = if (roped) rows.q else try dsv41.ropeQatOn(sc, m, m.batch.rope.?, rows.q, m.rope_plain.fwd, pos, 1.0, null, null);
+    const kv = try dsv41.kvRowOn(sc, m, m.batch.kv_row.?, ly, m.rope_plain.fwd, rows.kv, pos);
+    if (draftGroups(m, ly, states, q)) |groups| {
+        const raw = try groupHeads(sc, m, ly, states, si, q, kv, B, .float32);
+        const heads = try groupedRope(sc, m, raw, pos, groups);
+        trial.note(.draft_out);
+        return m.batch.wide_proj.?.both(sc, &ly.wo_a, &ly.wo_b, heads);
+    }
+    const normalized = try groupHeads(sc, m, ly, states, si, q, kv, B, m.act);
+    const joined = try dsv41.ropeQatOn(sc, m, m.batch.rope.?, normalized, m.rope_plain.inv, pos, 1.0, null, null);
     return dsv41.attnOutRoped(sc, m, ly, joined);
 }
 

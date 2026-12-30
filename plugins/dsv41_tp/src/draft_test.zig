@@ -10,6 +10,7 @@ const device = kit.mlx_device;
 const dsv41 = @import("deepseek_v41/deepseek_v41.zig");
 const dspark = @import("deepseek_v41/dspark.zig");
 const Block = @import("deepseek_v41/round.zig").Block;
+const round_forms = @import("deepseek_v41/round_forms.zig");
 const batch_test = @import("batch_test.zig");
 const Rig = batch_test.Rig;
 const Row = batch_test.Row;
@@ -565,4 +566,45 @@ pub fn pauses(comptime P: type, comptime pack: anytype) !void {
         try testing.expectEqual(mdl.dspark.?.block, b.n);
         try testing.expectEqualSlices(u32, a.ids[0..a.n], b.ids[0..b.n]);
     }
+}
+
+/// A wide group's stages in the trunk's launches leave the stream their own launches leave, and so the same drafts; two
+/// requests' tokens exchanged do not.
+pub fn layered(comptime P: type, comptime pack: anytype, release: bool) !void {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    defer round_forms.use(round_forms.all);
+    round_forms.set(&.{.draft_layers});
+    var rig: Rig(P) = undefined;
+    try rig.open(pack, 0, true);
+    defer rig.close();
+    const mdl = rig.m.mdl;
+    const stages = mdl.dspark.?.stages;
+    for (stages) |*ly| try testing.expectEqual(release, ly.q_kv != null and ly.q_kv.?.kept.ctx != null and ly.wq_b.kept.ctx != null);
+    const N = 9;
+    const B = mdl.dspark.?.block;
+    var states: [N]*dsv41.State = undefined;
+    for (&states, 0..) |*st, i| {
+        _ = try rig.prompt(@intCast(1 + i), i);
+        st.* = rig.m.slots.get(@intCast(1 + i)).?;
+    }
+    defer for (0..N) |i| rig.release(@intCast(1 + i));
+    try dspark.catchUp(mdl, gpa, &states);
+    var sc = dsv41.Scope.init(gpa, mdl.s);
+    defer sc.deinit();
+    var ids: [2][N * @import("deepseek_v41/round.zig").max_drafts]i32 = @splat(@splat(@intCast(mdl.cfg.dsv4_dspark_noise_token_id)));
+    for (0..N) |i| for (&ids, [_]usize{ i, if (i < 2) 1 - i else i }) |*row, k| {
+        row[i * B] = @intCast((k * 37 + 5) % 96);
+    };
+    var out: [3]A = undefined;
+    for (&out, [_]usize{ 0, 0, 1 }, [_]bool{ false, true, true }) |*x, which, on| {
+        const emb = try mdl.embed.rows(&sc, try sc.ints(ids[which][0 .. N * B], &.{@intCast(N * B)}), mdl.act);
+        x.* = try dspark.stream(&sc, mdl, &states, emb, null, on);
+    }
+    try dsv41.evalAll(&out);
+    const compare = @import("deepseek_v41/decode/moe_nax.zig").compare;
+    const d = mdl.cfg.hidden_size;
+    const same = try compare(&sc, out[0], out[1], N * B, d);
+    const other = try compare(&sc, out[0], out[2], N * B, d);
+    std.debug.print("drafter's stages as layers, release {}: worst {d:.4}, exchanged {d:.4}\n", .{ release, same.worst, other.worst });
+    try testing.expect(same.worst < 0.125 and other.worst > 2 * same.worst and other.worst > 0.125);
 }

@@ -16,6 +16,7 @@ pub const Form = enum(u4) {
     pack_latent = 10,
     pool_pages = 11,
     draft_out = 12,
+    draft_layers = 13,
 };
 
 pub fn bit(form: Form) u16 {
@@ -28,7 +29,7 @@ const valid: u16 = blk: {
     break :blk mask;
 };
 /// Released forms. Test-only switches require an explicit request.
-pub const all: u16 = valid & ~(bit(.pack_latent) | bit(.pool_pages) | bit(.draft_out));
+pub const all: u16 = valid & ~(bit(.pack_latent) | bit(.pool_pages) | bit(.draft_out) | bit(.draft_layers));
 pub const unknown = std.math.maxInt(u16);
 
 fn parse(value: ?[]const u8) u16 {
@@ -78,6 +79,7 @@ pub inline fn on(form: Form) bool {
         .pack_latent => trial.enabled(.pack_latent, requested),
         .pool_pages => trial.enabled(.pool_pages, requested),
         .draft_out => trial.enabled(.draft_out, requested),
+        .draft_layers => trial.enabled(.draft_layers, requested),
         else => requested,
     };
 }
@@ -111,6 +113,8 @@ test "dsv41_tp copies: the draft output and cache bits are independent" {
     try std.testing.expectEqual(2048, parse("2048"));
     try std.testing.expectEqual(4096, parse("4096"));
     try std.testing.expectEqual(8190, parse("0x1ffe"));
+    try std.testing.expectEqual(8192, parse("8192"));
+    try std.testing.expectEqual(0, all & bit(.draft_layers));
 }
 
 test "dsv41_tp round forms: unset, zero, a single bit, and invalid settings" {
@@ -118,7 +122,7 @@ test "dsv41_tp round forms: unset, zero, a single bit, and invalid settings" {
     defer use(all);
     try t.expectEqual(1022, parse(null));
     try t.expectEqual(all, parse("0x3fe"));
-    for ([_][]const u8{ "", "-1", "1", "3", "8192", "0x8000", "65536", "no" }) |bad| {
+    for ([_][]const u8{ "", "-1", "1", "3", "16384", "0x8000", "65536", "no" }) |bad| {
         use(parse(bad));
         try t.expectEqual(unknown, current());
     }
