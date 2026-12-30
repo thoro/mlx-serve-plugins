@@ -257,14 +257,14 @@ pub var streamed_calls: usize = 0;
 /// Whether `m` slots over `e` experts run so. With fewer rows an expert the smaller steps of the kit's plan win; wider calls have not been timed.
 fn streamsAt(m: c_int, e: c_int, k: c_int, n: c_int) bool {
     const rows = @divTrunc(m, e);
-    return tile_inputs == 64 and @rem(k, 128) == 0 and @rem(n, 64) == 0 and rows >= 28 and rows < 96;
+    return tile_inputs == 64 and @rem(k, 128) == 0 and @rem(n, 64) == 0 and rows >= 28 and rows <= 128;
 }
 /// Rows of a tile.
 const stream_rows = 96;
 
-test "hy41_tp prompt tiles: one weight tile a group for 28 to 95 rows an expert, and only for inputs in whole steps" {
+test "hy41_tp prompt tiles: one weight tile a group for 28 to 128 rows an expert, and only for inputs in whole steps" {
     const t = std.testing;
-    for ([_]struct { c_int, bool }{ .{ 385, false }, .{ 895, false }, .{ 896, true }, .{ 2048, true }, .{ 3071, true }, .{ 3072, false } }) |c| {
+    for ([_]struct { c_int, bool }{ .{ 385, false }, .{ 895, false }, .{ 896, true }, .{ 2048, true }, .{ 4096, true }, .{ 4128, false } }) |c| {
         try t.expectEqual(c[1], streamsAt(16 * c[0], 512, 1536, 768));
         try t.expectEqual(c[1], streamsAt(16 * c[0], 512, 768, 1536));
     }
