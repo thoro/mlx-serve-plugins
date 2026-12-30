@@ -40,10 +40,10 @@ pub const Attention = struct {
     pub fn read(r: *const Reader, i: usize) !Attention {
         const at = "model.layers.{d}.self_attn.";
         return .{
-            .q_a = try r.matrix(at ++ "q_a_proj", .{i}),
+            .q_a = try r.numbered(try r.matrix(at ++ "q_a_proj", .{i})),
             .q_norm = try r.get(at ++ "q_a_layernorm.weight", .{i}),
             .q_b = try r.matrix(at ++ "q_b_proj", .{i}),
-            .kv_a = try r.matrix(at ++ "kv_a_proj_with_mqa", .{i}),
+            .kv_a = try r.numbered(try r.matrix(at ++ "kv_a_proj_with_mqa", .{i})),
             .kv_norm = try r.get(at ++ "kv_a_layernorm.weight", .{i}),
             .kv_b = try r.matrix(at ++ "kv_b_proj", .{i}),
             .gate = try r.matrix(at ++ "linear_gate", .{i}),
@@ -53,9 +53,9 @@ pub const Attention = struct {
         };
     }
 
-    /// What a layer multiplies by first.
-    pub fn next(m: *const Attention) [3]A {
-        return .{ m.q_a.w, m.kv_a.w, m.gate.w };
+    /// What a layer multiplies `rows` rows by first.
+    pub fn next(m: *const Attention, rows: usize) [3]A {
+        return .{ m.q_a.read(rows), m.kv_a.read(rows), m.gate.w };
     }
 };
 
