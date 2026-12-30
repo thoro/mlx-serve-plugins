@@ -37,6 +37,7 @@ rank's Engram tables are missing or cut for the other rank.
 | `Caps.tensor_batched`, `ModelTable.passes`, and prompt cache hooks that run on both ranks | Required |
 | `Caps.tensor_media` | Text only |
 | `Caps.tensor_drafts` | One token a step, no drafts |
+| `ModelTable.forward_company` | Writers and prompts run separately |
 | `Ablation.rows`, `Ablation.reads` and `Ablation.sites`, all three | No ablation |
 
 ## Install
@@ -684,6 +685,13 @@ On two M5 Ultra Macs with 28 writers, temperature 1 and thinking on, the trial g
 `drawn_offered`, `drawn_kept`, `drawn_refused`, `drawn_missed` and `old_why` for fallback counts. `reused` counts slots that used drafts
 prepared earlier. `early=1` means the GPUs started the next drafts before the host read this round.
 
+`DSV41TP_RIDE_ROUNDS` defaults to `1`. When the server offers a round through `ModelTable.forward_company`, the last chunk of a text prompt
+can share expert launches with the writers. This takes at least 8 writers and 256 rows in that chunk. Each keeps its own attention,
+index and sums between the Macs. Rounding can change the words. Set `0` to run the two separately, as on a server without this
+callback. Build both plugins with the same server kit. The Macs must agree on hook support and on `0` or `1` for the model to load.
+Hosted rounds report `hosted=1` and the usual counts under `round-gaps`. Their prompt and writer work overlaps, so the line
+omits the timings of individual phases and table reads.
+
 `DSV41TP_PROMPT_END_KERNELS` is `1` unless set; `0` turns off what a prompt's pieces of 17 to 192 rows do: their experts run on the launches of many users'
 steps, which read each expert once for all its rows. These pieces are a longer prompt's last 128 rows in layers 20 to 39 and a short prompt in all layers.
 The sums run in another order and round less often, so words can change. Both Macs need the same value, and any other refuses the load.
@@ -806,8 +814,8 @@ Against 0.5.1 without any setting, each of these can change the tokens of a repl
 
 `DSV41TP_EXPERT_VOTE`, `DSV41TP_START`, `DSV41TP_SAMPLED`, `DSV41TP_ROWS`, `DSV41TP_GAP`,
 `DSV41TP_TOGETHER`, `DSV41TP_INDEX`, `DSV41TP_INDEX_LONG`, `DSV41TP_INDEX_SHARED`, `DSV41TP_TABLES`, `DSV41TP_ROWS_ONCE`, `DSV41TP_ROW_STEPS`, `DSV41TP_DRAWN`,
-`DSV41TP_PROMPT_END_KERNELS`, `DSV41TP_HELD_ROWS`, `DSV41TP_PROMPT_SEG`, `DSV41TP_PROMPT_FORMS`, `DSV41TP_WHOLE_TAIL` and `DSV41TP_ROUND_FORMS` are the only variables left. The
-others have no effect.
+`DSV41TP_RIDE_ROUNDS`, `DSV41TP_PROMPT_END_KERNELS`, `DSV41TP_HELD_ROWS`, `DSV41TP_PROMPT_SEG`, `DSV41TP_PROMPT_FORMS`, `DSV41TP_WHOLE_TAIL` and `DSV41TP_ROUND_FORMS` are the only variables left.
+The others have no effect.
 
 ## How it is split
 
