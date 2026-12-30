@@ -2171,8 +2171,9 @@ fn keepStages(m: *Dsv41Model) !void {
 /// Make optional copies last so neither can crowd out a required weight or the plain step's head.
 fn keepRoundCopies(m: *Dsv41Model) void {
     @import("bill.zig").fitLocal(&m.cfg, m.dspark != null);
-    inline for (.{ round_forms.Form.nib, round_forms.Form.heads_blocks }) |form| {
-        if (round_forms.on(form)) keepCopy(m, form) catch |err| {
+    // The last one serves a trial's rounds only, so no bill holds it: 700 MiB on each Mac.
+    inline for (.{ round_forms.Form.nib, round_forms.Form.heads_blocks, round_forms.Form.eight_parts }) |form| {
+        if (round_forms.on(form) or (form == .eight_parts and trial.listens())) keepCopy(m, form) catch |err| {
             round_forms.use(round_forms.current() & ~round_forms.bit(form));
             log.warn("[dsv41_tp] {t} left out on this Mac because its copy failed ({t})\n", .{ form, err });
         };
@@ -2185,7 +2186,7 @@ fn keepCopy(m: *Dsv41Model, comptime form: round_forms.Form) !void {
     // A concurrent allocation can take the room since the bill. Release just this copy, including partial layers.
     errdefer {
         for (banks) |layers| for (layers) |*ly| {
-            if (form == .nib) ly.experts.nib = null else ly.wq_b.blocks = none;
+            if (form == .nib) ly.experts.nib = null else if (blocksIn(ly, form)) |l| l.blocks = none;
         };
         for (m.owned.items[start..]) |x| _ = mlx.mlx_array_free(x);
         m.owned.shrinkRetainingCapacity(start);
@@ -2202,16 +2203,25 @@ fn keepCopy(m: *Dsv41Model, comptime form: round_forms.Form) !void {
         return;
     }
     if (!dkern.int8_head.available()) return;
+    var bytes: u64 = 0;
     for (m.layers) |*ly| {
-        const l = &ly.wq_b;
+        const l = blocksIn(ly, form) orelse continue;
         if (l.kept.ctx == null or dim(l.kept, 0) % 32 != 0 or dim(l.kept, 1) % 32 != 0) continue;
         var sc = Scope.init(m.gpa, m.s);
         defer sc.deinit();
         const b = try dkern.wide_proj.blocksOf(&sc, l.kept);
         try mlx.check(mlx.mlx_array_eval(b));
         l.blocks = try m.own(sc.out(b));
+        bytes += arrayBytes(l.blocks);
         try wireLoaded(m);
     }
+    if (form == .eight_parts) log.info("[dsv41_tp] eight_parts: the query and window projections also in blocks, {d} MiB\n", .{bytes >> 20});
+}
+
+/// The weight of a layer that `form` reads in blocks.
+fn blocksIn(ly: *Layer, form: round_forms.Form) ?*Lin {
+    if (form == .heads_blocks) return &ly.wq_b;
+    return if (ly.q_kv) |*l| l else null;
 }
 
 /// What `keepDense` holds of a pack at `c`'s widths, every weight of it quantized: 16 bits a weight of the encoder
