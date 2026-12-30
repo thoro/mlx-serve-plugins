@@ -3729,6 +3729,40 @@ fn SharedPass(comptime P: type) type {
     };
 }
 
+pub const SharedCalls = struct {
+    sums: usize,
+    gathers: usize,
+
+    fn current() SharedCalls {
+        const ops = Group.calls[0].items;
+        const sums = std.mem.countScalar(u8, ops, 'S');
+        return .{ .sums = sums, .gathers = ops.len - sums };
+    }
+
+    pub fn expectActive(actual: SharedCalls, plain: SharedCalls, n: usize, cut: bool) !void {
+        errdefer std.debug.print("shared pass {d}, cut {}: plain {any}, forced {any}\n", .{ n, cut, plain, actual });
+        const tail = n % dsv41.SPAN;
+        if (tail == 0 or tail > dsv41.region_rows) {
+            try testing.expect(actual.sums + actual.gathers > plain.sums + plain.gathers);
+            return;
+        }
+
+        // v41ReleaseFiles has three encoder layers. Here the plain pass sums each
+        // span and one MoE per layer. Scatter replaces all of them with gathers,
+        // sometimes fewer in total. The decoder and head are common to both.
+        const spans = n / dsv41.SPAN + 1;
+        try testing.expectEqual(plain.sums, actual.sums + 3 * (spans + 1));
+        // A shared piece covers two spans. A cut at floor(spans/2) has pieces
+        // of up to four spans in each half, rounded up separately.
+        const a = spans / 2;
+        const pieces = if (cut) (a + 3) / 4 + (spans - a + 3) / 4 else (spans + 1) / 2;
+        const parts: usize = if (cut) 2 else 1;
+        // Per part: QKV, MoE input, routes and expert output in every layer,
+        // plus one source, index and CED gather. Replay offsets the plain index gather.
+        try testing.expectEqual(plain.gathers + 3 * (pieces + 4 * parts) + 3 * parts, actual.gathers);
+    }
+};
+
 /// A short pass whose rows the two Macs share, against the same pass whole on both: the logits and all that a later step reads.
 /// The owner's products run in other kernels, so the parts are compared by their distance. A random model has near ties, and one that falls the
 /// other way moves the logits of its text by up to a half and the middle part by a few hundredths, also between two forms of today.
@@ -3782,7 +3816,7 @@ pub fn sharedRows(comptime P: type, comptime pack: anytype) !void {
             var base: Program = .init(ids[0..n], 0);
             defer base.arena.deinit();
             try pair.settle(&base);
-            const whole = Group.calls[0].items.len;
+            const whole = SharedCalls.current();
             for (forms, 0..) |f, i| {
                 // Of 1,024 rows both Macs have as many, so each one's rows fit in the other's place.
                 if (f.skips(n)) continue;
@@ -3797,8 +3831,7 @@ pub fn sharedRows(comptime P: type, comptime pack: anytype) !void {
                 try sameCalls();
                 for (p.parts[0].items, p.parts[1].items) |a, b| try testing.expectEqualSlices(f32, a, b);
                 d[i][t] = (try p.off(&base))[0..2].*;
-                // The Macs trade more in a shared pass.
-                if (i > 0) try testing.expect(Group.calls[0].items.len > whole);
+                if (i > 0) try SharedCalls.current().expectActive(whole, n, f.form.cut);
             }
         }
         var limit: [2]f64 = undefined;

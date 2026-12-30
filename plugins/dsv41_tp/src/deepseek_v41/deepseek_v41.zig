@@ -9064,6 +9064,74 @@ test "dsv41_tp solo verify: one window write preserves each query's causal prefi
     }
 }
 
+test "prompt exchange: release fixture short spans choose the expected exchanges on both ranks" {
+    const t = std.testing;
+    const kit = @import("mlx_serve");
+    const config = @import("config.zig");
+    const json = @import("../deepseek_v4/fixture.zig").v41_release_config;
+    const mem: kit.sdk.fixture.MemDir = .{ .files = &.{.{ .name = "config.json", .bytes = json }} };
+    var parsed: kit.abi.plugin.Parsed = .{};
+    try t.expect(config.parse(&mem.packDir(), .of(json), .{}, false, &parsed).isOk());
+    defer config.freeParsed(&parsed);
+    var m: Dsv41Model = undefined;
+    m.cfg = rankConfig(config.of(&parsed), 2);
+    m.ced_split = cedSplit(&m.cfg);
+    m.span = SPAN;
+    m.act = load_act;
+    const layers = m.ced_split.?;
+    try t.expectEqual(3, layers);
+    try t.expectEqual(.bfloat16, m.act);
+
+    const Calls = @import("../pair_test.zig").SharedCalls;
+    const sharing: forms.Form = .{ .share = true, .scatter = true, .ced = true };
+    const cut: forms.Form = .{ .cut = true, .scatter = true };
+    const saved = forms.short_span;
+    defer forms.short_span = saved;
+    defer forms.force(null);
+    forms.set(true);
+    defer forms.set(false);
+    for ([_]u32{ 0, 1 }) |rank| {
+        m.tp = .{ .rank = rank, .size = 2 };
+        for ([_]usize{ 2305, 2832, 3841, 4112 }, [_]usize{ 1280, 1536, 2048, 2048 }) |n, at| {
+            const spans = (n + SPAN - 1) / SPAN;
+            const plain: Calls = .{ .sums = layers * (spans + 1), .gathers = 1 };
+            for ([_]?forms.Form{ null, .{}, sharing, cut }) |force| {
+                if (force) |v| if (v.share and n >= 3840) continue;
+                forms.force(force);
+                const plan = force orelse if (n < 3840) sharing else cut;
+                try t.expectEqual(plan, forms.of(n));
+                for ([_]bool{ false, true }) |on| {
+                    forms.short_span = on;
+                    const rows = sequenceRows(&m, n, m.span);
+                    const split = promptHalfCut(&m, n, m.span);
+                    const active = on and (plan.share or plan.cut);
+                    try t.expectEqual(active, rows != null);
+                    try t.expectEqual(if (active and plan.cut) @as(?usize, at) else null, split);
+                    if (!active) continue;
+
+                    // Count the release fixture's encoder exchanges without building its matrices.
+                    // Each piece replaces the per-span sums. Each pass also gathers QKV,
+                    // MoE input, routes and expert output in every layer, sources and picks
+                    // in layer 1, and the compressor rows at the end. Replay crosses once.
+                    var held: [4 * 17]A = @splat(none);
+                    var whole: [4]A = @splat(none);
+                    const sp = spansOf(&held, spans, m.span, n, 0);
+                    var gathers: usize = 1;
+                    const parts = if (split) |a| halfViews(&sp, a, rank, &whole) else [2]Half{ .{ .sp = sp, .rows = rows.? }, undefined };
+                    for (parts[0..if (split == null) @as(usize, 1) else 2]) |h| {
+                        const run = if (h.sp.underGather()) 1 else promptSumRun(h.sp.L, m.span, h.sp.half != null);
+                        const pieces = seq_split.Pieces.init(h.sp.L, m.span, h.rows.width, run);
+                        try t.expect(h.sp.scatter());
+                        gathers += layers * (4 + pieces.count()) + 3;
+                    }
+                    const actual: Calls = .{ .sums = 0, .gathers = gathers };
+                    try actual.expectActive(plain, n, plan.cut);
+                }
+            }
+        }
+    }
+}
+
 test "prompt exchange: short span keeps the table's row owners at the last 1 to 16 rows" {
     const t = std.testing;
     defer forms.set(false);
