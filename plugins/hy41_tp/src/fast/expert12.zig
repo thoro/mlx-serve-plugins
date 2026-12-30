@@ -262,14 +262,17 @@ pub fn fewDown(g: *Graph, x: Array, b: *const Bank, ids: Array, n: c_int) !?Arra
 /// Slots of an expert in a pass of a round's plan: one SIMD group's rows. With 12 bits a second pass over an expert costs its bytes again:
 /// M5 Ultra, 30 Dec, cold, 512 experts of 1,536 by 768, `experts.span`'s passes of 8 took gate and up from 1,522 to 1,757 us at 116 rows and
 /// from 1,863 to 2,312 at 192, down from 592 to 614 and from 683 to 787. Longer passes, on a tile shared by SIMD groups or with a second call
-/// of the unit on it, were slower than these.
+/// of the unit on it, were slower than these at every width to 384 rows, where passes of 16 read 668 tiles for 458 experts.
 const pass_slots = 16;
 
-/// Threadgroups of a round's launch of `r` rows; each takes every so-many-th item of the plan. Same Mac and night, us a launch, same words:
-/// gate and up at 8 / 32 / 116 / 192 rows with 1,280 groups 326 / 794 / 1,449 / 1,722, with 2,560 352 / 756 / 1,287 / 1,495, with 5,120
-/// 356 / 714 / 1,204 / 1,409; down at 116 rows with 1,280 / 2,560 / 5,120 groups 900 / 592 / 626.
+/// Threadgroups of a round's launch of `r` rows; each takes every so-many-th item of the plan. M5 Ultra, 30 Dec 23:26, cold, these texts, us a
+/// launch of gate and up with 1,280 / 2,560 / 3,840 / 5,120 / 7,680 groups: 8 rows 306 / 321 / 328 / 329 / 332, 16 rows 527 / 505 / 513 / 515 /
+/// 516, 32 rows 776 / 744 / 696 / 703 / 707, 64 rows 1,126 / 1,009 / 979 / 953 / 977, 116 rows 1,431 / 1,268 / 1,216 / 1,188 / 1,166, 384 rows
+/// from 2,560 on 1,865 / 1,793 / 1,732 / 1,672; 12, 24, 192 and 256 rows agree. Down at 116 rows with 1,920 / 2,560 / 3,840: 647 / 602 / 648.
+/// A width between two measured ones takes the nearer one's count.
 fn groupsOf(r: c_int, gated: bool) c_int {
-    return if (!gated) 2560 else if (r <= 8) 1280 else if (r < 32) 2560 else 5120;
+    if (!gated) return 2560;
+    return if (r <= 8) 1280 else if (r <= 20) 2560 else if (r <= 48) 3840 else if (r <= 90) 5120 else 7680;
 }
 
 /// The plan `product` reads: the picks `ids` U32 `[r, 16]` of `bank` experts in passes of `pass_slots`.
