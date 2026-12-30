@@ -5,6 +5,7 @@
 const std = @import("std");
 const kit = @import("mlx_serve");
 const budget = @import("budget.zig");
+const chances = @import("chances.zig");
 const drafter = @import("drafter.zig");
 const drawing = @import("drawn.zig");
 const forms = @import("forms.zig");
@@ -68,6 +69,8 @@ const Trail = struct {
 };
 
 const Proposal = struct {
+    /// Of `Rounds.batch`.
+    group: bool = false,
     round: u64,
     users: usize,
     row: usize,
@@ -93,7 +96,7 @@ const Begun = struct {
     first: u32,
     row: usize,
     made: drafter.Drafts,
-    /// Begun behind the trunk (`gap.behind`), and not yet read by a round.
+    /// Begun behind the trunk (`gap.behind`) or for a group at a round's end (`Rounds.drawAhead`), and not yet read by a round.
     behind: bool = false,
     /// Row zero owns the whole batch. A partial batch is redrawn.
     saved: ?drawing.Saved = null,
@@ -115,6 +118,8 @@ const Lane = struct {
     from: enum { nobody, drafter, host } = .nobody,
     sure: [budget.max_drafts]f32 = undefined,
     draw_row: ?usize = null,
+    warm: bool = false,
+    ahead: bool = false,
 
     fn block(l: *const Lane) []const u32 {
         return l.ids[0 .. 1 + l.n];
@@ -136,6 +141,17 @@ const Record = struct {
     /// A round broke off with some of its caches moved on: no other may follow.
     broken: bool = false,
     tally: start.Tally = .{},
+    rule: Prices = .classic,
+    other: struct { gain: Gain = .{}, rest: u32 = 0, wait: u32 = rest_rounds } = .{},
+
+    /// A request can cross the boundary in either direction. Only its draft history depends on the price table.
+    fn turn(r: *Record, to: Prices) void {
+        if (to == r.rule) return;
+        std.mem.swap(Gain, &r.gain, &r.other.gain);
+        std.mem.swap(u32, &r.rest, &r.other.rest);
+        std.mem.swap(u32, &r.wait, &r.other.wait);
+        r.rule = to;
+    }
 
     fn offer(r: *const Record, l: *const Lane) budget.Offer {
         var each: [budget.max_drafts]f32 = undefined;
@@ -177,9 +193,19 @@ const most_rest = 4 * rest_rounds;
 /// A group round's ms by its rows, without the drafter's, on two M5 Ultra; only the ratios matter. Other kernels need other numbers:
 /// `zig build timing -- steps` prints a guess, a server's own rounds are better. One request's rounds go by what the host has timed. The last
 /// three are computed from kernels timed alone, and no server has shown them yet.
-const trunk_ms: [max_rows + 1]f32 = blk: {
-    const at = [_]f32{ 1, 2, 4, 8, 16, 32, 64, 128, 192, 256, 320, 384 };
-    const ms = [_]f32{ 13.1, 15.3, 18.6, 26.8, 34.1, 47.3, 70, 96, 110.9, 131.2, 140.5, 157.6 };
+const trunk_ms = line(
+    &.{ 1, 2, 4, 8, 16, 32, 64, 128, 192, 256, 320, 384 },
+    &.{ 13.1, 15.3, 18.6, 26.8, 34.1, 47.3, 70, 96, 110.9, 131.2, 140.5, 157.6 },
+);
+
+/// At tile boundaries the next row costs more than its neighbours. These prices exclude the drafter and chat history.
+const step_ms = line(
+    &.{ 1, 2, 4, 8, 16, 32, 33, 48, 64, 65, 80, 81, 96, 97, 128, 129, 144, 145, 160, 176, 192, 256, 320, 384 },
+    &.{ 13.1, 14.5, 16, 26, 31, 42.5, 45, 48, 52.5, 56, 60.5, 62.5, 68, 69.5, 74, 77.5, 80, 82, 83, 86, 89, 109, 118, 135 },
+);
+
+fn line(comptime at: []const f32, comptime ms: []const f32) [max_rows + 1]f32 {
+    @setEvalBranchQuota(10_000);
     var out: [max_rows + 1]f32 = undefined;
     out[0] = 0;
     var k: usize = 0;
@@ -187,17 +213,46 @@ const trunk_ms: [max_rows + 1]f32 = blk: {
         if (r > at[k + 1]) k += 1;
         o.* = ms[k] + (ms[k + 1] - ms[k]) * (r - at[k]) / (at[k + 1] - at[k]);
     }
-    break :blk out;
+    return out;
+}
+
+fn prices(users: usize) Prices {
+    return if (users > 8 and forms.on(.step_prices)) .steps else .classic;
+}
+
+const Prices = enum {
+    classic,
+    steps,
+
+    fn table(p: Prices) *const [max_rows + 1]f32 {
+        return if (p == .steps) &step_ms else &trunk_ms;
+    }
+
+    fn trunkMs(p: Prices, rows: f32) f32 {
+        return p.table()[@min(max_rows, @as(usize, @intFromFloat(@round(rows))))];
+    }
+
+    fn drafterMs(p: Prices, requests: usize) f32 {
+        if (requests == 0) return 0;
+        if (p == .steps) return 3;
+        return 4 + 0.4 * @as(f32, @floatFromInt(@min(requests, draft_rows / 7) - 1));
+    }
+
+    /// The same history is read at every candidate width, even without drafts.
+    fn chatsMs(p: Prices, lanes: []const Lane) f32 {
+        if (p == .classic) return 0;
+        var tokens: f32 = 0;
+        for (lanes) |*l| tokens += @floatFromInt(l.at);
+        return 12.5e-6 * tokens;
+    }
+
+    fn share(p: Prices, lanes: []const Lane, offers: []budget.Offer, drafting: usize, most: usize) void {
+        var ms = p.table().*;
+        const all = p.drafterMs(drafting) + p.chatsMs(lanes);
+        for (ms[1..]) |*x| x.* += all;
+        budget.share(offers, ms[0 .. most + 1]);
+    }
 };
-
-fn trunkMs(rows: f32) f32 {
-    return trunk_ms[@min(max_rows, @as(usize, @intFromFloat(@round(rows))))];
-}
-
-/// What the drafter adds, by the requests it drafts for. The blocks of more are shorter, and its pass is no longer.
-fn drafterMs(requests: usize) f32 {
-    return if (requests == 0) 0 else 4 + 0.4 * @as(f32, @floatFromInt(@min(requests, draft_rows / 7) - 1));
-}
 
 /// The drafts of each of `requests` blocks of up to `most`: the drafter reads all blocks in one pass.
 fn draftsEach(requests: usize, most: u32) u32 {
@@ -222,6 +277,8 @@ pub const Rounds = struct {
     n_open: usize = 0,
     /// The plain step submitted behind the last one (`start.zig`).
     begun: ?start.Begun = null,
+    /// What `drawAhead` began for a larger group at the end of round `round`. It hangs on no request: one may leave.
+    batch: ?struct { round: u64, left: usize, saved: drawing.Saved } = null,
     /// Whether both ranks begin them, once they have asked each other.
     alike: ?bool = null,
     unasked: start.Unasked = .{},
@@ -229,12 +286,16 @@ pub const Rounds = struct {
     /// other rank runs what it is sent.
     sampled: bool = false,
     counts: gap.Counts = .{},
+    trace: gap.Trace = .{},
+    /// Sampled drafts and greedy drafts with the same confidence can have different acceptance rates.
+    stays: [2]chances.Counts = @splat(.{}),
 
     pub fn deinit(r: *Rounds) void {
         r.drop();
         r.side.clear();
         var it = r.trails.valueIterator();
         while (it.next()) |t| r.end(t);
+        r.burn();
         r.counts.load();
         r.trails.deinit(r.a);
         r.records.deinit(r.a);
@@ -250,11 +311,25 @@ pub const Rounds = struct {
         }
     }
 
+    fn burn(r: *Rounds) void {
+        if (r.batch) |*b| b.saved.deinit();
+        r.batch = null;
+    }
+
     fn forget(r: *Rounds, slot: u32) void {
         if (r.trails.fetchRemove(slot)) |t| r.end(&t.value);
     }
 
     fn end(r: *Rounds, t: *const Trail) void {
+        if (r.batch) |*b| if (t.proposal) |p| if (p.group and p.round == b.round) {
+            b.left -= 1;
+            if (b.left == 0) {
+                // With no next reader, finish both ranks' already submitted work before dropping its last owner.
+                const made = t.begun.?.made;
+                ops.evalMany(&.{ b.saved.words, made.ids, made.sure }) catch {};
+                r.burn();
+            }
+        };
         if (t.begun) |x| r.counts.all.thrown += @intFromBool(x.behind);
         t.deinit(r.a);
     }
@@ -375,6 +450,8 @@ pub const Rounds = struct {
 
     /// A forward `f` of the server's own comes, not a round's. The log says once if plain steps come this way and none was asked for.
     pub fn sent(r: *Rounds, f: *const abi.Forward) void {
+        // A prompt can intervene before the next round. The words depend on the last exchange of both ranks.
+        if (f.mode == .prefill) if (r.batch) |b| ops.eval(b.saved.words) catch {};
         if (start.on() and r.unasked.step(f, if (r.t.tp.active()) r.t.tp.rank else 0))
             kit.log.warn("[hy41_tp] {d} steps of one row came as forwards, and this server has not asked for plain_rounds yet: if it does not know it, no plain step begins early\n", .{start.Unasked.enough});
     }
@@ -474,7 +551,7 @@ pub const Rounds = struct {
         for (fs, lanes) |*f, *l| {
             const copy = f.draft_ids.slice();
             const most = @min(f.accept_cap, budget.max_drafts);
-            l.* = .{ .slot = f.slots.slice()[0], .at = f.positions.slice()[0] };
+            l.* = .{ .slot = f.slots.slice()[0], .at = f.positions.slice()[0], .warm = f.draft_temperature > 0 };
             l.ids[0] = f.tokens.slice()[0];
             if (copy.len > 0) {
                 l.from = .host;
@@ -493,6 +570,11 @@ pub const Rounds = struct {
     /// Fills in the drafter's guesses, and leaves of all as many as the round reads.
     fn settle(r: *Rounds, fs: []const abi.Forward, lanes: []Lane, asked: *const Asked) !void {
         if (asked.n > 0) try r.guess(asked);
+        r.allocate(fs, lanes, asked.n);
+    }
+
+    fn allocate(r: *Rounds, fs: []const abi.Forward, lanes: []Lane, drafting: usize) void {
+        const rule = prices(lanes.len);
         var offers: [max_users]budget.Offer = undefined;
         for (fs, lanes, offers[0..lanes.len]) |*f, *l, *o| {
             // The target says a stop itself, so none is read, nor what follows it.
@@ -500,13 +582,15 @@ pub const Rounds = struct {
                 l.n = @intCast(k);
                 break;
             };
-            o.* = r.records.getPtr(l.slot).?.offer(l);
+            if (rule == .steps and l.from == .drafter) {
+                var each: [budget.max_drafts]f32 = undefined;
+                for (each[0..l.n], l.sure[0..l.n]) |*p, s| p.* = r.stays[@intFromBool(l.warm)].of(s);
+                o.* = .init(each[0..l.n]);
+            } else o.* = r.records.getPtr(l.slot).?.offer(l);
         }
         // Two ranks may never choose by their own clocks: they would read unlike rows. `round_ms` is rank 0's on both.
         if (lanes.len > 1) {
-            var ms = trunk_ms;
-            for (ms[1..]) |*x| x.* += drafterMs(asked.n);
-            budget.share(offers[0..lanes.len], ms[0 .. r.most + 1]);
+            rule.share(lanes, offers[0..lanes.len], drafting, r.most);
         } else {
             // The host has weighed its copy, and times rounds whole before it knows what a row costs.
             const timed = fs[0].round_ms.slice();
@@ -800,7 +884,7 @@ pub const Rounds = struct {
         var batch: u64 = 0;
         for (asked.fs[0..asked.n], asked.lanes[0..asked.n], 0..) |f, l, row| {
             const p = r.trails.getPtr(l.slot).?.proposal orelse return false;
-            if (!p.matches(f, l, asked.n, row) or (row > 0 and p.round != batch)) return false;
+            if (p.group or !p.matches(f, l, asked.n, row) or (row > 0 and p.round != batch)) return false;
             seeds[row] = p.seed;
             batch = p.round;
         }
@@ -822,6 +906,90 @@ pub const Rounds = struct {
         return c;
     }
 
+    /// The drafts that `drawAhead` began, for those `asked` whom they fit: each row has coins of its own, so it serves its request whoever has left or
+    /// copies now. Who came since goes this round without drafts. Null where they fit less than half: then all are drawn anew. Only the host's own
+    /// facts decide, and nobody has read the words by then.
+    fn held(r: *Rounds, g: *Graph, asked: *Asked, rows: *[max_users]usize) !?drawing.Chain {
+        const b = r.batch orelse return null;
+        defer r.burn();
+        if (!forms.on(.drafter_behind)) return null;
+        var fits: [max_users]?Proposal = @splat(null);
+        var n: usize = 0;
+        for (asked.fs[0..asked.n], asked.lanes[0..asked.n], fits[0..asked.n]) |f, l, *fit| {
+            const t = r.trails.getPtr(l.slot).?;
+            const p = t.proposal orelse continue;
+            if (!p.group or p.round != b.round or t.begun == null or !p.matches(f, l, p.users, p.row)) continue;
+            fit.* = p;
+            n += 1;
+        }
+        if (n == 0 or 2 * n < asked.n) return null;
+        const all = asked.n;
+        asked.n = 0;
+        var users: usize = 0;
+        for (asked.fs[0..all], asked.lanes[0..all], fits[0..all]) |f, l, fit| {
+            const p = fit orelse {
+                l.from = .nobody;
+                l.n = 0;
+                continue;
+            };
+            l.ahead = true;
+            users = p.users;
+            rows[asked.n] = p.row;
+            asked.fs[asked.n] = f;
+            asked.lanes[asked.n] = l;
+            asked.n += 1;
+        }
+        var c = try b.saved.restore(g, asked.fs[0..asked.n]);
+        c.rows = rows[0..asked.n];
+        c.batch = users;
+        return c;
+    }
+
+    /// Draws the next round's drafts of a larger group behind this one's words, as `draftAhead` begins greedy ones: the GPU has them while the server
+    /// hands the words out. The coins are those of a small group's begun drafts.
+    fn drawAhead(r: *Rounds, g: *Graph, fs: []const abi.Forward, lanes: []const Lane, outs: []const abi.ForwardOut) !void {
+        if (!forms.on(.drafter_behind) or r.resting(fs)) return;
+        for (fs) |*f| if (f.draft_temperature == 0) return;
+        var next: [max_users]Lane = undefined;
+        var asked: Asked = .{};
+        for (fs, lanes, outs) |*f, *l, *out| {
+            if (f.accept_cap == 0 or f.endsHere()) continue;
+            if (l.from == .host and out.round.accepted == l.n) continue;
+            if (std.mem.indexOfScalar(u32, f.stop_ids.slice(), out.round.next_token) != null) continue;
+            const own = &next[asked.n];
+            own.* = .{ .slot = l.slot, .at = @intCast(out.round.position) };
+            own.ids[0] = out.round.next_token;
+            asked.lanes[asked.n] = own;
+            asked.fs[asked.n] = f;
+            asked.n += 1;
+        }
+        if (asked.n == 0) return;
+        const some = asked.fs[0..asked.n];
+        var at: [max_users]u32 = undefined;
+        for (asked.lanes[0..asked.n], at[0..asked.n]) |l, *place| place.* = l.at;
+        var c = try drawing.Chain.init(g, some, r.t.tp.rank, shape(r.t.head.w)[0]);
+        try c.follow(g, at[0..asked.n]);
+        _ = try r.draft(g, some, asked.lanes[0..asked.n], null, &c);
+        r.counts.all.drafted += asked.n;
+        for (some, asked.lanes[0..asked.n], 0..) |f, l, row| {
+            const t = r.trails.getPtr(l.slot).?;
+            t.begun.?.behind = true;
+            t.proposal = .{
+                .group = true,
+                .round = r.counts.all.rounds,
+                .users = asked.n,
+                .row = row,
+                .at = l.at,
+                .first = l.ids[0],
+                .seed = f.draft_seed,
+                .temperature = f.draft_temperature,
+                .stops = Proposal.stopKey(f),
+            };
+        }
+        r.burn();
+        r.batch = .{ .round = r.counts.all.rounds, .left = asked.n, .saved = c.save(g) };
+    }
+
     /// The greedy chain alone prices the width. Layer zero already reads
     /// the drawn words. Even with the start disabled keep its shape fixed:
     /// running it narrower can round the same row differently.
@@ -830,11 +998,14 @@ pub const Rounds = struct {
         defer g.deinit();
         var all: [max_users]Lane = undefined;
         const lanes = all[0..fs.len];
+        const began = r.trace.begin(fs.len);
         var asked: Asked = .{};
         r.plan(fs, lanes, fs.len == 1 or !r.resting(fs), &asked);
         r.counts.all.rounds += 1;
         const small = fs.len <= gap.most_users and asked.n == fs.len;
-        const draws = try r.proposals(&g, &asked, small);
+        var rows: [max_users]usize = undefined;
+        const before = if (fs.len > gap.most_users) try r.held(&g, &asked, &rows) else null;
+        const draws = before orelse try r.proposals(&g, &asked, small);
         const early = gap.on(.start, fs.len) and small;
         var wide: [gap.most_users]Lane = undefined;
         if (!early) {
@@ -861,6 +1032,8 @@ pub const Rounds = struct {
             if (!behind) r.counts.all.left += 1;
         }
         try r.commit(lanes, outs, picks);
+        defer if (began) |at| r.trace.ended(at, r.t.tp.rank, lanes, outs);
+        if (fs.len > gap.most_users) return r.drawAhead(&g, fs, lanes, outs);
         if (!reserve) return;
         const rests = fs.len > 1 and r.resting(fs);
         if (behind) r.placed(fs, lanes, outs, rests);
@@ -918,10 +1091,15 @@ pub const Rounds = struct {
             if (std.mem.indexOfScalar(i32, ids[from..][0 .. 1 + l.n], -1) != null) return error.EmptyDistribution;
             out.round = accept(l.block(), ids[from..][0 .. 1 + l.n]);
             out.round.position = l.at + out.round.n;
-            r.records.getPtr(l.slot).?.learn(l, out.round.accepted);
+            r.observe(r.records.getPtr(l.slot).?, l, out.round.accepted);
             from += 1 + l.n;
         }
         if (lanes.len > 1) r.weigh(lanes);
+    }
+
+    fn observe(r: *Rounds, own: *Record, l: *const Lane, accepted: u32) void {
+        own.learn(l, accepted);
+        if (l.from == .drafter and own.rule == .steps) r.stays[@intFromBool(l.warm)].learn(l.sure[0..l.n], accepted);
     }
 
     /// Whether one of a group's requests still rests: then all do, so that they try again together.
@@ -952,7 +1130,9 @@ pub const Rounds = struct {
             drafting += 1;
         };
         const plain: f32 = @floatFromInt(drafting);
-        if (drafting == 0 or tokens / (trunkMs(rows) + drafterMs(drafting)) >= 0.99 * plain / trunkMs(plain)) return;
+        const rule = prices(lanes.len);
+        const long = rule.chatsMs(lanes);
+        if (drafting == 0 or tokens / (rule.trunkMs(rows) + rule.drafterMs(drafting) + long) >= 0.99 * plain / (rule.trunkMs(plain) + long)) return;
         for (lanes) |*l| {
             const x = r.records.getPtr(l.slot).?;
             // Drafts that paid for some 16 rounds first: the text has changed.
@@ -1012,6 +1192,7 @@ pub const Rounds = struct {
             }
         }.no;
         if (fs.len == 0 or fs.len > max_users) return .refuse(.unsupported, "hy41_tp: a draft round takes 1 to 32 requests");
+        const rule = prices(fs.len);
         for (fs, 0..) |*f, i| {
             if (!f.settles_round) return no("the host does not cut rejected drafts off its caches");
             if (f.cache_ops == null or f.rows != 1 or f.tokens.len != 1 or f.slots.len != 1 or f.positions.len != 1 or f.caches.len != 1) return no("a draft round starts from one token of one request");
@@ -1020,6 +1201,7 @@ pub const Rounds = struct {
             for (fs[0..i]) |*o| if (o.slots.slice()[0] == f.slots.slice()[0]) return no("a request twice in one draft round");
             const own = r.records.getOrPutValue(r.a, f.slots.slice()[0], .{}) catch return no("out of memory");
             if (own.value_ptr.broken) return no("a draft round of this request broke off");
+            own.value_ptr.turn(rule);
         }
         return .ok;
     }
@@ -1028,6 +1210,7 @@ pub const Rounds = struct {
     fn lost(r: *Rounds, fs: []const abi.Forward, e: anyerror) Verdict {
         r.n_open = 0;
         r.drop();
+        r.burn();
         for (fs) |*f| {
             r.forget(f.slots.slice()[0]);
             r.records.getPtr(f.slots.slice()[0]).?.broken = true;
@@ -1146,7 +1329,7 @@ pub fn Hooks(comptime of: fn (*anyopaque) ?*Rounds) type {
             for (r.open[0..n], accepted[0..n], outs[0..n]) |*l, k, *out| {
                 out.round.position = l.at + 1 + k;
                 out.round.accepted = k;
-                if (r.records.getPtr(l.slot)) |own| own.learn(l, k);
+                if (r.records.getPtr(l.slot)) |own| r.observe(own, l, k);
             }
             if (n > 1) r.weigh(r.open[0..n]);
             r.n_open = 0;
@@ -1170,7 +1353,7 @@ test "hy41_tp: a draft counts as its confidences say, a copied token as often as
 
 test "hy41_tp: a round of 32 requests reads more than 128 rows for drafts that likely stay, not for doubtful ones" {
     var ms = trunk_ms;
-    for (ms[1..]) |*x| x.* += drafterMs(max_users);
+    for (ms[1..]) |*x| x.* += Prices.classic.drafterMs(max_users);
     for ([_]struct { f32, usize, usize }{ .{ 0.6, 64, 128 }, .{ 0.8, 160, 256 }, .{ 0.9, 192, 256 } }) |c| {
         var offers: [max_users]budget.Offer = @splat(.init(&@as([7]f32, @splat(c[0]))));
         budget.share(&offers, &ms);
@@ -1192,6 +1375,8 @@ const Trial = struct {
         var t: Trial = .{ .r = undefined, .lanes = undefined, .users = users };
         t.r.a = std.testing.allocator;
         t.r.records = .empty;
+        t.r.stays = @splat(.{});
+        t.r.most = max_rows;
         errdefer t.deinit();
         for (t.lanes[0..users], 0..) |*l, k| {
             l.* = .{ .slot = @intCast(k), .at = 0 };
@@ -1208,7 +1393,13 @@ const Trial = struct {
         return t.r.records.getPtr(0).?;
     }
 
+    fn turn(t: *Trial, users: usize) void {
+        t.users = users;
+        for (t.lanes[0..users]) |*l| t.r.records.getPtr(l.slot).?.turn(prices(users));
+    }
+
     fn round(t: *Trial, each: []const [2]u32) void {
+        t.turn(each.len);
         const drafts = t.first().rest == 0;
         for (each, t.lanes[0..t.users], 0..) |e, *l, k| {
             l.from = if (k + t.copying >= t.users) .host else if (drafts) .drafter else .nobody;
@@ -1238,7 +1429,138 @@ fn untilRest(each: []const [2]u32) !?u32 {
     return t.untilRest(each);
 }
 
+test "hy41_tp step prices: exact takes on random offers with either form, counting requests even when some copy" {
+    const was = forms.own();
+    defer forms.set(was);
+    var t: Trial = try .init(max_users);
+    defer t.deinit();
+    var prng: std.Random.DefaultPrng = .init(41);
+    const random = prng.random();
+    const fs: [max_users]abi.Forward = @splat(.{ .mode = .verify, .tokens = .{}, .rows = 1 });
+    var different: usize = 0;
+    for (2..max_users + 1) |users| for (0..256) |case| {
+        const lanes = t.lanes[0..users];
+        var old: [max_users]budget.Offer = undefined;
+        var stepped: [max_users]budget.Offer = undefined;
+        var drafting: usize = 0;
+        var history: f32 = 0;
+        for (lanes, 0..) |*l, k| {
+            l.ids = @splat(1);
+            l.at = random.int(u16);
+            history += @floatFromInt(l.at);
+            l.n = random.uintLessThan(u32, 8);
+            l.warm = case % 2 == 0;
+            l.from = if (k == users - 1 or random.uintLessThan(u32, 5) == 0) .host else .drafter;
+            for (l.sure[0..l.n]) |*s| s.* = random.float(f32);
+            old[k] = t.r.records.getPtr(l.slot).?.offer(l);
+            if (l.from == .drafter) {
+                drafting += 1;
+                var each: [7]f32 = undefined;
+                for (each[0..l.n], l.sure[0..l.n]) |*x, s| x.* = t.r.stays[@intFromBool(l.warm)].of(s);
+                stepped[k] = .init(each[0..l.n]);
+            } else stepped[k] = old[k];
+        }
+        t.r.most = if (case % 3 == 0) 128 else max_rows;
+        var ms = trunk_ms;
+        const extra: f32 = if (drafting == 0) 0 else 4 + 0.4 * @as(f32, @floatFromInt(@min(drafting, draft_rows / 7) - 1));
+        for (ms[1..]) |*x| x.* += extra;
+        budget.share(old[0..users], ms[0 .. t.r.most + 1]);
+        ms = step_ms;
+        const fixed: f32 = if (drafting == 0) 0 else 3;
+        for (ms[1..]) |*x| x.* += fixed + 12.5e-6 * history;
+        budget.share(stepped[0..users], ms[0 .. t.r.most + 1]);
+        for ([_]bool{ false, true }) |on| {
+            forms.set(if (on) forms.every else forms.every & ~forms.mask(&.{.step_prices}));
+            var actual = t.lanes;
+            t.r.allocate(fs[0..users], actual[0..users], drafting);
+            for (actual[0..users], 0..) |*l, k| {
+                const want = if (on and users >= 9) stepped[k].take else old[k].take;
+                try std.testing.expectEqual(want, l.n);
+                if (on and users == 9 and l.n != old[k].take) different += 1;
+            }
+        }
+    };
+    try std.testing.expect(different > 0);
+}
+
+test "hy41_tp step prices: 28 requests keeping one of three drafts keep drafting by default" {
+    const each: [28][2]u32 = @splat(.{ 3, 1 });
+    try std.testing.expectEqual(null, try untilRest(&each));
+}
+
+test "hy41_tp step prices: rest counts all requests for the table and both widths pay for the chats" {
+    const each: [28][2]u32 = @splat(.{ 4, 1 });
+    try std.testing.expect(try untilRest(each[0..8]) != null);
+    var nine: Trial = try .init(9);
+    defer nine.deinit();
+    nine.copying = 1;
+    try std.testing.expectEqual(null, nine.untilRest(each[0..9]));
+    try std.testing.expect(try untilRest(&each) != null);
+    var long: Trial = try .init(each.len);
+    defer long.deinit();
+    for (long.lanes[0..long.users]) |*l| l.at = 48_000;
+    try std.testing.expectEqual(null, long.untilRest(&each));
+}
+
+test "hy41_tp: prices in steps fill a round of 28 up to a tile edge, and longer chats read more drafts" {
+    const rows = struct {
+        fn rows(at: u32, chance: f32) usize {
+            var offers: [28]budget.Offer = undefined;
+            for (&offers, 0..) |*o, k| {
+                var each: [7]f32 = undefined;
+                for (&each, 0..) |*c, n| c.* = std.math.pow(f32, chance, @floatFromInt(n + 1)) - 0.001 * @as(f32, @floatFromInt(k));
+                o.* = .init(&each);
+            }
+            const lanes: [28]Lane = @splat(.{ .slot = 0, .at = at });
+            prices(lanes.len).share(&lanes, &offers, lanes.len, max_rows);
+            var n: usize = offers.len;
+            for (offers) |o| n += o.take;
+            return n;
+        }
+    }.rows;
+    for ([_]struct { f32, usize, usize }{ .{ 0.5, 56, 56 }, .{ 0.6, 56, 64 }, .{ 0.7, 64, 64 }, .{ 0.85, 128, 128 } }) |case| {
+        try std.testing.expectEqual(case[1], rows(500, case[0]));
+        try std.testing.expectEqual(case[2], rows(48_000, case[0]));
+    }
+}
+
+test "hy41_tp step prices: 28 requests rest by each table and keep separate histories across 8 and 9" {
+    const testing = std.testing;
+    const was = forms.own();
+    defer forms.set(was);
+    const pays: [28][2]u32 = @splat(.{ 2, 1 });
+    const wrong: [28][2]u32 = @splat(.{ 3, 0 });
+    forms.set(forms.every & ~forms.mask(&.{.step_prices}));
+    try testing.expect(try untilRest(&(pays[0..14].* ++ @as([14][2]u32, @splat(.{ 2, 0 })))) != null);
+    var t: Trial = try .init(28);
+    defer t.deinit();
+    try testing.expect(t.untilRest(&wrong) != null);
+    const rest = t.first().rest;
+    forms.set(forms.every);
+    try testing.expectEqual(null, try untilRest(&pays));
+    try testing.expect(try untilRest(&wrong) != null);
+    t.turn(28);
+    try testing.expectEqual(0, t.first().rest);
+    try testing.expectEqual(rest_rounds, t.first().wait);
+    t.round(&pays);
+    const gain = t.first().gain;
+    t.turn(8);
+    try testing.expectEqual(Gain{}, t.first().gain);
+    try testing.expectEqual(rest, t.first().rest);
+    try testing.expectEqual(2 * rest_rounds, t.first().wait);
+    t.round(wrong[0..8]);
+    t.turn(9);
+    try testing.expectEqual(gain, t.first().gain);
+    try testing.expectEqual(0, t.first().rest);
+    try testing.expect(t.untilRest(&wrong) != null);
+    t.turn(8);
+    try testing.expectEqual(rest - 1, t.first().rest);
+}
+
 test "hy41_tp: a group rests from the drafter when all its drafts together do not pay, whatever one of them does" {
+    const was = forms.own();
+    defer forms.set(was);
+    forms.set(forms.every & ~forms.mask(&.{.step_prices}));
     const testing = std.testing;
     const good: [2]u32 = .{ 5, 4 };
     const none: [2]u32 = .{ 0, 0 };

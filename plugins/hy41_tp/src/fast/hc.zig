@@ -41,6 +41,7 @@ pub const Streams = struct {
     norm: Array,
     /// `y` is the ranks' sum as the link gives it, and its one reader waits for it itself (`waits.zig`). One row, or a few where `forms.Form.inside` says so.
     waits: bool = false,
+    large: bool = false,
 };
 
 /// One hyper-connection's weights, F32.
@@ -135,6 +136,33 @@ const five_part = waits.replaced(
     1,
 );
 var mix_kernel: l.Kernel = .{ .name = "hy41tp_hc_mix", .inputs = &(inputs ++ .{"fn"}), .outputs = &.{ "stream", "parts" }, .body = @embedFile("kernels/hc_mix.metal"), .header = "#include <metal_simdgroup_matrix>\n" };
+/// The same words in less time: the squares' loop, one float a turn, is unrolled, and a slice, which lies within one stream, takes its gate once
+/// and its columns two at a time. 20 us less a launch in 16 slices, 28 to 31 in 4.
+var mix_pairs_kernel = [2]l.Kernel{ mixPairs("hy41tp_hc_mix_pairs16", "unroll(full)"), mixPairs("hy41tp_hc_mix_pairs4", "unroll_count(4)") };
+fn mixPairs(comptime name: [:0]const u8, comptime unroll: []const u8) l.Kernel {
+    const squares = l.edited(@embedFile("kernels/hc_mix.metal"), "  if (r0 + sg < rows) for (int d = lane;", "  if (r0 + sg < rows)\n#pragma clang loop unroll_count(32)\n  for (int d = lane;");
+    const gate = l.edited(squares, "for (int k0 = first; k0 < first + KS; k0 += 8) {",
+        \\static_assert(NT % HC == 0, "a slice within one stream");
+        \\const int jh = slice / (NT / HC);
+        \\const float gate = gates_in[r * 8 + HC + jh];
+        \\
+    ++ "#pragma clang loop " ++ unroll ++ "\nfor (int k0 = first; k0 < first + KS; k0 += 8) {");
+    const text = l.edited(gate,
+        \\  if (live) for (int j = 0; j < 2; ++j) {
+        \\    const int k = k0 + mc + j, d = k % D;
+        \\    v[j] = fma(gates_in[r * 8 + HC + k / D], y_norm[d] * (float(y[r * D + d]) * yinv[mr]), stream_in[r * K + k]);
+        \\    stream[r * K + k] = v[j];
+        \\  }
+    ,
+        \\  if (live) {
+        \\    const int d = k0 + mc - jh * D;
+        \\    const float2 yy = float2(float(y[r * D + d]), float(y[r * D + d + 1])), nn = float2(y_norm[d], y_norm[d + 1]);
+        \\    v = fma(float2(gate), nn * (yy * yinv[mr]), *(const device float2*)(stream_in + r * K + k0 + mc));
+        \\    *(device float2*)(stream + r * K + k0 + mc) = v;
+        \\  }
+    );
+    return .{ .name = name, .inputs = &(inputs ++ .{"fn"}), .outputs = &.{ "stream", "parts" }, .body = text, .header = "#include <metal_simdgroup_matrix>\n" };
+}
 var close_kernel: l.Kernel = .{ .name = "hy41tp_hc_close", .inputs = &.{ "parts", "stream", "eps", "scale", "base", "x_norm" }, .outputs = &.{ "x", "gates" }, .body = @embedFile("kernels/hc_close.metal") };
 var stream_kernel: l.Kernel = .{ .name = "hy41tp_hc_stream", .inputs = &inputs, .outputs = &.{"stream"}, .body = @embedFile("kernels/hc_stream.metal") };
 
@@ -165,7 +193,9 @@ pub fn enterBy(g: *Graph, x: Streams, site: *const Site, eps: Eps, by: Form) !En
         .eight => |slices| {
             const eights = @divTrunc(r + 7, 8);
             const ints = [_]l.Int{ .{ "D", d }, .{ "MIX", mix }, .{ "NT", slices } };
-            const mixed = try l.launch(g, &mix_kernel, &.{ x.y, x.norm, x.gates, x.h, e, site.mixes }, .{ .grid = .{ slices * 256, l.filled(eights, slices, l.gpuCores()), 1 }, .group = 256 }, &ints, 2, .{
+            // Measured with Hy4.1's streams, in 16 slices and in 4.
+            const unrolled = x.large and (slices == 16 or slices == 4) and d == 3072 and mix == 2 * mult and forms.on(.mix_unroll);
+            const mixed = try l.launch(g, if (unrolled) &mix_pairs_kernel[@intFromBool(slices == 4)] else &mix_kernel, &.{ x.y, x.norm, x.gates, x.h, e, site.mixes }, .{ .grid = .{ slices * 256, l.filled(eights, slices, l.gpuCores()), 1 }, .group = 256 }, &ints, 2, .{
                 .{ sh, .float32 }, .{ &.{ eights * slices, 72 }, .float32 },
             });
             const out = try l.launch(g, &close_kernel, &.{ mixed[1], mixed[0], e, site.scale, site.base, site.norm }, .{ .grid = .{ l.filled(r, 1, l.gpuCores()) * 256, 1, 1 }, .group = 256 }, &ints, 2, .{ rows, gates });

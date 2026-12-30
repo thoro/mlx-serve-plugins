@@ -4,7 +4,7 @@
 const std = @import("std");
 const kit = @import("mlx_serve");
 
-pub const Form = enum(u4) {
+pub const Form = enum(u5) {
     /// Passes of 2 to 8 rows, a draft round of one request or a step of as many: the router, the pick and the weights of all rows in one launch, from
     /// the router's BF16 numbers (`fast.experts.routeRows`).
     route = 2,
@@ -27,6 +27,20 @@ pub const Form = enum(u4) {
     behind = 12,
     /// Small batches of sampled drafts. Bit 13 is the drawn-round protocol.
     draw_fused = 14,
+    /// Tile boundaries affect the cost of the next draft in larger rounds.
+    step_prices = 15,
+    /// The streams' mix with its first loop unrolled and its columns in pairs (`fast/hc.zig`).
+    mix_unroll = 21,
+    /// From 17 users on a layer's attention is two calls: each stage of both side by side (`fast.attn.attendTogether`).
+    two_parts = 18,
+    /// Rounds of several users from 28 rows on: a row's keys in fewer splits, read by four simdgroups (`fast.attn.fewer`). Another rounding.
+    few_splits = 19,
+    /// Rounds of several users: `attn_out` and `kv_row` with a shorter dependent path, the same words (`fast/attn.zig`).
+    short_path = 20,
+    /// The router of 33 to 384 rows from its BF16 numbers on the matrix units (`fast.router_wide`). Another rounding.
+    wide_router = 22,
+    /// Rounds of 5 to 32 users with a temperature: the next drafts are drawn at a round's end (`Rounds.drawAhead`).
+    drafter_behind = 26,
 
     pub fn variable(f: Form) [:0]const u8 {
         return switch (f) {
@@ -40,11 +54,18 @@ pub const Form = enum(u4) {
             .start => "HY41TP_ROUND_START",
             .behind => "HY41TP_DRAFT_BEHIND",
             .draw_fused => "HY41TP_DRAW_FUSED",
+            .step_prices => "HY41TP_STEP_PRICES",
+            .mix_unroll => "HY41TP_MIX_UNROLL",
+            .two_parts => "HY41TP_TWO_PARTS",
+            .few_splits => "HY41TP_FEW_SPLITS",
+            .short_path => "HY41TP_SHORT_PATH",
+            .wide_router => "HY41TP_WIDE_ROUTER",
+            .drafter_behind => "HY41TP_DRAFTER_BEHIND",
         };
     }
 };
 
-pub const Mask = u16;
+pub const Mask = u32;
 
 pub fn mask(comptime forms: []const Form) Mask {
     comptime var out: Mask = 0;
@@ -56,13 +77,18 @@ pub fn mask(comptime forms: []const Form) Mask {
 pub const drawn: Mask = 1 << 13;
 pub const every: Mask = mask(std.enums.values(Form));
 /// Forms that can change rounding, including the draw's reduction tree.
-pub const rounding: Mask = mask(&.{ .many, .near, .draw_fused });
+pub const rounding: Mask = mask(&.{ .many, .near, .draw_fused, .few_splits, .wide_router });
 
 var active: Mask = every;
 var agreed = false;
 
 pub fn draws() bool {
     return agreed and active & drawn != 0;
+}
+
+/// A prompt can have as many rows as a whole round. Keep the small launches by checking requests before rows.
+pub inline fn large(users: usize) bool {
+    return users > @import("gap.zig").most_users;
 }
 
 pub fn on(f: Form) bool {
@@ -210,4 +236,30 @@ test "hy41_tp forms: two ranks run what both have on" {
     set(every & ~mask(&.{.behind}));
     agree(every);
     try std.testing.expect(on(.start) and !on(.behind));
+    const off = every & ~mask(&.{.step_prices});
+    for ([_]Mask{ every, off }) |local| for ([_]Mask{ every, off }) |peer| {
+        set(local);
+        agree(peer);
+        try std.testing.expectEqual(local == every and peer == every, on(.step_prices));
+    };
+}
+
+test "hy41_tp forms: only larger passes use the six group forms and both ranks must agree" {
+    const t = std.testing;
+    const was = own();
+    defer set(was);
+    const group = mask(&.{ .mix_unroll, .two_parts, .few_splits, .short_path, .wide_router, .drafter_behind });
+    try t.expectEqual(mask(&.{ .few_splits, .wide_router }), group & rounding);
+    for (1..6) |users| try t.expectEqual(users > 4, large(users));
+    for (std.enums.values(Form)) |f| {
+        const bit = @as(Mask, 1) << @backingInt(f);
+        if (group & bit == 0) continue;
+        set(every);
+        try t.expect(on(f));
+        agree(every & ~bit);
+        try t.expect(!on(f));
+        set(every & ~bit);
+        agree(every);
+        try t.expect(!on(f));
+    }
 }

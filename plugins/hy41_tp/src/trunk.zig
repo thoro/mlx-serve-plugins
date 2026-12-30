@@ -452,6 +452,7 @@ const Flow = struct {
                 y.* = .{};
             };
         };
+        h.large = f.rows.large;
         var early = try attn.begin(cfg, &l.attention, lg, &f.rows, h, &l.attn_site, eps);
         var a = if (early) |*e| e.first.a else try streams.enter(lg, h, &l.attn_site, eps);
         if (f.due) |due| {
@@ -507,7 +508,7 @@ const Flow = struct {
         var picked: ?A = null;
         const read = try f.sum(lg, try attn.attention(cfg, &l.attention, lg, &f.rows, &in.held, a.x, &picked), a.h, switch (l.mlp) {
             .dense => null,
-            .experts => |*e| e.next(f.rows.tokens.len),
+            .experts => |*e| e.next(lg, a.x, &f.rows),
         });
         if (f.w.side) |side| if (picked) |p| if (std.mem.indexOfScalar(u32, side.layers, f.c.layer)) |k| {
             if (side.picks[k]) |old| _ = mlx.mlx_array_free(old);
@@ -520,11 +521,12 @@ const Flow = struct {
         const cfg = f.w.cfg;
         const l = &f.w.layers[i];
         const eps = streams.epsOf(cfg);
+        f.x.large = f.rows.large;
         var m = try streams.enter(lg, f.x, &l.mlp_site, eps);
         m.x = try f.withProduct(lg, i, 1, m.x);
         const own = switch (l.mlp) {
             .dense => |*d| try ff.dense(lg, d, m.x),
-            .experts => |*e| try ff.experts(lg, cfg, e, m.x, f.rows.users == f.rows.tokens.len),
+            .experts => |*e| try ff.experts(lg, cfg, e, m.x, &f.rows),
         };
         const y = try f.sum(lg, own, m.h, if (i + 1 == f.w.layers.len) null else f.w.layers[i + 1].attention.next());
         try f.pass(.{ .h = m.h, .gates = m.gates, .y = y, .norm = l.mlp_out, .waits = f.waits() });

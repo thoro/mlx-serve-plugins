@@ -5,6 +5,7 @@
 //!   behind:   trunk .. H drafter | wait | E S0 S1 .. H            the GPU counts the drafts that stay
 //! With `start` the rows the round then does not choose go no further than layer 0. A round of fewer rows is rounded there as that of all.
 
+const std = @import("std");
 const kit = @import("mlx_serve");
 const forms = @import("forms.zig");
 
@@ -58,5 +59,50 @@ pub const Counts = struct {
 
     pub fn load(c: *const Counts) void {
         if (c.all.begun + c.all.drafted > 0) c.all.tell("load", 0);
+    }
+};
+
+pub const Trace = struct {
+    enabled: bool = false,
+    seq: u64 = 0,
+
+    pub fn init() Trace {
+        var it = std.mem.tokenizeAny(u8, if (std.c.getenv("MLX_SERVE_DIAG")) |v| std.mem.span(v) else return .{}, ", ");
+        while (it.next()) |x| if (std.mem.eql(u8, x, "round-gaps")) return .{ .enabled = true };
+        return .{};
+    }
+
+    fn now() i64 {
+        return kit.util.io_util.nowUsMonotonic(std.Io.Threaded.global_single_threaded.io());
+    }
+
+    pub fn begin(t: *const Trace, users: usize) ?i64 {
+        return if (t.enabled and users > 1) now() else null;
+    }
+
+    pub fn ended(t: *Trace, began: i64, rank: u32, lanes: anytype, outs: []const kit.abi.plugin.ForwardOut) void {
+        const end = now();
+        var rows: usize = 0;
+        var tokens: usize = 0;
+        var asked: usize = 0;
+        var offered: usize = 0;
+        var kept: usize = 0;
+        var copies: usize = 0;
+        var ahead: usize = 0;
+        for (lanes, outs) |*l, *out| {
+            rows += out.round.rows;
+            tokens += out.round.n;
+            copies += @intFromBool(l.from == .host);
+            ahead += @intFromBool(l.ahead);
+            if (l.draw_row != null) {
+                asked += 1;
+                offered += l.n;
+                kept += out.round.accepted;
+            }
+        }
+        kit.log.info("[hy-round] rank={d} seq={d} begin={d} us={d} slots={d} rows={d} tokens={d} asked={d} offered={d} kept={d} copy={d} ahead={d}\n", .{
+            rank, t.seq, began, end - began, lanes.len, rows, tokens, asked, offered, kept, copies, ahead,
+        });
+        t.seq += 1;
     }
 };

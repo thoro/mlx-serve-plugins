@@ -148,6 +148,7 @@ pub const Model = struct {
             .forward = &forward,
             .side = .{ .layers = d.facts.targets, .picks = picks },
             .sampled = start.sampled(),
+            .trace = .init(),
         };
         for (w.layers) |*l| switch (l.mlp) {
             .experts => |*e| if (e.gate_up.bits != 0 and !fast.experts.anyRows(e.gate_up.bits, w.cfg.swiglu_limit)) {
@@ -288,10 +289,10 @@ fn agree(m: *Model) !void {
     defer g.deinit();
     var local = forms.own();
     if (!m.draw_ready) local &= ~forms.mask(&.{.draw_fused});
-    const all = try weights.exchanged(&g, m.base.tp, try g.fromSlice(i32, &.{local}, &.{1}));
+    const all = try weights.exchanged(&g, m.base.tp, try g.fromSlice(i32, &.{@as(i32, @bitCast(local))}, &.{1}));
     try kit.mlx_ops.eval(all);
     var common = forms.every | forms.drawn;
-    for ((mlx.mlx_array_data_int32(all) orelse return error.NoData)[0..mlx.mlx_array_size(all)]) |w| common &= @intCast(w);
+    for ((mlx.mlx_array_data_int32(all) orelse return error.NoData)[0..mlx.mlx_array_size(all)]) |w| common &= @bitCast(w);
     forms.agree(common);
 }
 
@@ -352,6 +353,7 @@ test {
     _ = bill;
     _ = rounds;
     _ = @import("src/budget.zig");
+    _ = @import("src/chances.zig");
     _ = @import("src/engram.zig");
     _ = @import("src/start.zig");
     _ = forms;
