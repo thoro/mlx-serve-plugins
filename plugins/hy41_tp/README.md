@@ -57,7 +57,7 @@ Do not edit `config.json`: the server pairs only Macs whose copies are the same.
 
 ### Packs without loss
 
-**No Mac has run them yet, and the experts have no kernel for them: replies are slow.** Every weight but the Engram tables is bit for bit the release's: the experts' BF16 numbers in 12 bits,
+**No pair of Macs has run them yet.** Their kernels ran in tests on one M5 Ultra; a layer's experts took 1.7 to 2.6 times as long as at 4 bits. Every weight but the Engram tables is bit for bit the release's: the experts' BF16 numbers in 12 bits,
 all other matrices and the drafter in BF16. The Engram tables are FP8 rows with a scale, as in every pack: the release's own code rounds each row
 it looks up this way before it uses it, so the model computes with the same numbers.
 

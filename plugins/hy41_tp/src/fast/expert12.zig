@@ -17,7 +17,7 @@ pub const Bank = packed12.Bank;
 pub const Banks = packed12.Banks;
 
 /// Calls since the load by the launch they took: a test and the log show that each width ran its own.
-pub var launched: struct { few: usize = 0, plan: usize = 0, sorted: usize = 0 } = .{};
+pub var launched: struct { few: usize = 0, plan: usize = 0, stream: usize = 0, sorted: usize = 0 } = .{};
 /// False once Metal refused one of the texts at the load: every call then goes to `experts.unpacked`.
 pub var usable = true;
 
@@ -39,15 +39,19 @@ fn holds(b: *const Bank, experts_rows: c_int) bool {
 }
 
 /// The launch a call takes.
-pub const Way = enum { few, plan, sorted };
+pub const Way = enum { few, plan, stream, sorted };
 
 /// By the rows alone, as `experts.partsOfRows` chooses for 4 bits: a few rows as vectors (of one request up to 4, of several up to 8), a prompt past
-/// the plan by its sorted picks. Vectors need inputs in whole waves of 256 and a whole limit; without them the plan takes the few rows too.
+/// the plan by its sorted picks, in the stream's frame where `streams` takes both products. Vectors need inputs in whole waves of 256 and a whole limit; without them the plan takes the few rows too.
 fn wayOf(d: Dims, apart: bool, limit: f32) Way {
-    if (experts.pastPlan(d.r, d.experts)) return .sorted;
+    if (experts.pastPlan(d.r, d.experts)) return if (inStream(d, d.r * topk, limit)) .stream else .sorted;
     const most: c_int = if (apart) experts.vector_requests else experts.vector_rows;
     const whole = limit >= 1 and limit == @floor(limit);
     return if (d.r <= most and whole and fewGrid(d.k, d.n, d.r * topk) != null and fewGrid(d.n, d.k, d.r * topk) != null) .few else .plan;
+}
+
+fn inStream(d: Dims, slots: c_int, limit: f32) bool {
+    return streams(slots, d.experts, d.k, d.n, limit) and streams(slots, d.experts, d.n, d.k, limit);
 }
 
 /// Why a call is left to `experts.unpacked`, in `experts.refusal`'s words. `x` BF16 `[R, k]` latent rows, `ids` U32 and `weights` F32 `[R, 16]`.
@@ -72,20 +76,19 @@ pub fn joined(g: *Graph, b: *const Banks, x: Array, beside: Array, to: experts.R
     const first = switch (way) {
         .few => launched.few,
         .plan => launched.plan,
+        .stream => launched.stream,
         .sorted => launched.sorted,
     } == 0;
     if (first) kit.log.info("hy41_tp: experts at 12 bits: first launch {t}, {d} rows\n", .{ way, d.r });
     switch (way) {
-        .sorted => {
+        .stream, .sorted => {
             const sort = (try kit.blocks.moe.verify_kernels.moePrefillRoutePack(g.s, try g.reshape(to.ids, &.{slots}), topk, d.experts)) orelse return null;
             const place = try g.adopt(sort.inverse);
             const by = try g.adopt(sort.sorted);
             const row = try g.adopt(sort.lhs);
-            // `prompt`, once this file has one: the stream's frame from 400 rows on, the sorted tiles below it. Same arguments.
-            const take = if (comptime @hasDecl(@This(), "prompt")) @field(@This(), "prompt") else sorted;
-            const act = try take(g, try g.reshape(x, &.{ d.r, 1, d.k }), &b.gate_up, by, row, d.n, limit);
-            const parts = try take(g, act, &b.down, by, null, d.k, limit);
-            launched.sorted += 1;
+            const act = try prompt(g, way, try g.reshape(x, &.{ d.r, 1, d.k }), &b.gate_up, by, row, d.n, limit);
+            const parts = try prompt(g, way, act, &b.down, by, null, d.k, limit);
+            if (way == .stream) launched.stream += 1 else launched.sorted += 1;
             return try experts.sumOf(g, parts, place, to, beside, d.r, d.k, d.n);
         },
         .few => {
@@ -117,7 +120,8 @@ pub const Forms = struct {
     }
 };
 
-/// Has Metal compile the three launches of `b`'s form, each with one row of zeros, so that no reply waits for it. How many texts it made.
+/// Has Metal compile the launches of `b`'s form, each with one row of zeros and the stream in both forms of its loader, so that no reply
+/// waits for it. How many texts it made.
 pub fn make(g: *Graph, b: *const Banks, limit: f32, forms: *Forms) !usize {
     const d = dims(b, try g.zeros(&.{ 1, shape(b.gate_up.sign_mant)[2] * 64 }, .bfloat16)) orelse return 0;
     if (!forms.isNew(.{ d.k, d.n, b.gate_up.base, b.down.base })) return 0;
@@ -136,7 +140,14 @@ pub fn make(g: *Graph, b: *const Banks, limit: f32, forms: *Forms) !usize {
         try kit.mlx_ops.eval(try passes(&tmp, x, &b.gate_up, &b.down, ids, try plan(&tmp, ids, d.experts), d.n, limit));
         made += 2;
     }
-    const act = try sorted(&tmp, try tmp.reshape(x, &.{ 1, 1, d.k }), &b.gate_up, each, try tmp.zeros(&.{topk}, .uint32), d.n, limit);
+    const latent = try tmp.reshape(x, &.{ 1, 1, d.k });
+    const row = try tmp.zeros(&.{topk}, .uint32);
+    if (inStream(d, 12 * d.experts, limit)) for ([_]bool{ false, true }) |lanes| {
+        const act = try streamedBy(&tmp, latent, &b.gate_up, each, row, d.n, limit, lanes);
+        try kit.mlx_ops.eval(try streamedBy(&tmp, act, &b.down, each, null, d.k, limit, lanes));
+        made += 2;
+    };
+    const act = try sorted(&tmp, latent, &b.gate_up, each, row, d.n, limit);
     try kit.mlx_ops.eval(try sorted(&tmp, act, &b.down, each, null, d.k, limit));
     return made + 2;
 }
@@ -192,6 +203,33 @@ var sorted_kernel: l.Kernel = .{
 const sorted_rows = 64;
 /// Threadgroups of a prompt's launch, each takes every 320th item: four a core of an M5 Ultra. Not timed yet.
 const sorted_groups = 320;
+
+const stream = @import("expert_blocks.zig");
+/// The lines of `expert_stream.metal` that make its loader of 4-bit codes, and this pack's loader in their place.
+const stream_codes =
+    \\Q gate{scales, biases}, up{scales, biases};
+    \\gate.advance(row0 * (K / 64));
+    \\const size_t row1 = GATED ? row0 + N : row0;
+    \\up.advance(row1 * (K / 64));
+    \\const device uchar* codes = (const device uchar*)w;
+    \\TileLoader<Q, G, GATED> loader(codes + row0 * (K / 2), codes + row1 * (K / 2), K, gate, up, loads ? thread_at : 0);
+;
+const stream_pack =
+    \\const size_t row1 = GATED ? row0 + N : row0;
+    \\Loader12<G, GATED, BASE, LANES> loader(sign_mant, exps, offsets, cols, escapes, row0, row1, K, loads ? thread_at : 0);
+;
+const stream_header = "#define HY_TB 1\n" ++ stream.header ++ kit.mlx_kernels.source("kernels/moe/gather_qmm_nax_mapped_header.metal") ++ @embedFile("kernels/expert_feed.metal") ++
+    @embedFile("kernels/expert12_loader.metal");
+/// `expert_stream.metal`'s frame over this pack: a tile of 96 slots by 64 outputs a group and one unpacked weight tile of 128 inputs in
+/// threadgroup memory, which the matrix unit reads itself while the loader threads fetch the next step's bytes. Both launches of a layer against
+/// `sorted_kernel`, cold on an M5 Ultra (30 Dec): 4,074 us for 6,850 at 2,048 rows, 3,118 for 4,668 at 1,024, 2,558 for 3,565 at 512.
+var stream_kernel: l.Kernel = .{
+    .name = "hy41tp_expert12_stream",
+    .inputs = &.{ "x", "sign_mant", "exps", "offsets", "cols", "escapes", "tiles", "tile_count", "sigtab", "rmap" },
+    .outputs = &.{"y"},
+    .header = stream_header,
+    .body = l.edited(@embedFile("kernels/expert_stream.metal"), stream_codes, stream_pack),
+};
 
 /// 1 to 8 rows of 16 slots, a SIMD group an output: `expert_blocks.fewGrid`'s grid for gate and up.
 fn fewGrid(k: c_int, n: c_int, slots: c_int) ?l.Grid {
@@ -269,6 +307,56 @@ pub fn sorted(g: *Graph, x: Array, b: *const Bank, ids: Array, row: ?Array, n: c
         .grid = .{ sorted_groups * sorted_rows * 2, 1, 1 },
         .group = sorted_rows * 2,
     }, &.{ .{ "K", k }, .{ "N", n }, .{ "TOPK", topk }, .{ "GATED", @intFromBool(row != null) }, .{ "BASE", b.base }, .{ "SGS", sorted_rows / 16 } }, 1, .{.{ &.{ m, 1, n }, .bfloat16 }}))[0];
+}
+
+/// Slots of a tile of `streamed`, as the 4-bit stream's.
+const stream_rows = 96;
+
+/// Whether a prompt's `m` sorted slots over `e` experts go by `streamed`: 12 to 128 slots an expert, which are 385 to 4,096 rows over 512
+/// experts, inputs in whole steps of 128, outputs in whole tiles of 64, and a whole `limit`, which that frame's activation holds as a
+/// constant. The 4-bit stream begins at 28 slots because the kit's small steps win below; this pack has only `sorted` there, and both
+/// launches of a layer took 28 to 29 % less than `sorted`'s at 400, 512, 640 and 768 rows as well (M5 Ultra, cold, 30 Dec). Past 2,048
+/// rows it has not been timed.
+pub fn streams(m: c_int, e: c_int, k: c_int, n: c_int, limit: f32) bool {
+    const each = @divTrunc(m, e);
+    return each >= 12 and each <= 128 and @rem(k, 128) == 0 and @rem(n, 64) == 0 and limit >= 1 and limit == @floor(limit);
+}
+
+/// `sorted` in `expert_stream.metal`'s frame, where `streams` says so: the same arguments, the same `[m, 1, n]`. The words are those of
+/// that frame over the same rows as plain BF16. The down product has `sorted`'s words; gate and up take the frame's activation, the SiLU
+/// table of the 4-bit launches at these widths, where `sorted` has its own.
+pub fn streamed(g: *Graph, x: Array, b: *const Bank, ids: Array, row: ?Array, n: c_int, limit: f32) !Array {
+    const width = if (row != null) 2 * n else n;
+    return streamedBy(g, x, b, ids, row, n, limit, lanesAt(shape(ids)[0], @divExact(shape(b.offsets)[0] - 1, width)));
+}
+
+/// Which of the loader's two forms unpacks: two numbers a 32-bit lane from 24 slots an expert (768 rows over 512 experts), where it is the
+/// quicker one; below it the form of the sorted tiles. The same words.
+fn lanesAt(m: c_int, e: c_int) bool {
+    return @divTrunc(m, e) >= 24;
+}
+
+/// `streamed` with the loader's form named: each form is a text of its own, so a warm-up launches both.
+pub fn streamedBy(g: *Graph, x: Array, b: *const Bank, ids: Array, row: ?Array, n: c_int, limit: f32, lanes: bool) !Array {
+    const m = shape(ids)[0];
+    const sh = shape(x);
+    const k = sh[sh.len - 1];
+    const width = if (row != null) 2 * n else n;
+    const made = try mm.scanTiles(ids, m, @divExact(shape(b.offsets)[0] - 1, width), stream_rows, g.s);
+    defer made.deinit();
+    const table = try kit.blocks.mlp.fused_activations.swigluSigTable(g.s, .bfloat16, std.heap.c_allocator);
+    // The kit's grid of 32 tiles a line: a group of threads for each tile and each 64 of the outputs.
+    const deep = @divExact(stream_rows, 32);
+    const at: l.Grid = .{ .grid = .{ 32 * 32, @divTrunc(made.max_tiles + 31, 32) * @divExact(width, 64) * 2, deep }, .group = 32, .tall = 2, .deep = deep };
+    // The down pass has its rows sorted already and does not read `rmap`.
+    const ints = [_]l.Int{ .{ "K", k }, .{ "N", n }, .{ "GATED", @intFromBool(row != null) }, .{ "LIMIT", @intFromFloat(limit) }, .{ "BM", stream_rows }, .{ "GX", 32 }, .{ "BASE", b.base }, .{ "LANES", @intFromBool(lanes) } };
+    const args = [_]Array{ x, b.sign_mant, b.exps, b.offsets, b.cols, b.escapes, made.tiles, made.count, table, row orelse ids };
+    return (try l.launch(g, &stream_kernel, &args, at, &ints, 1, .{.{ &.{ m, 1, n }, .bfloat16 }}))[0];
+}
+
+/// One product of a prompt by the launch that `wayOf` chose.
+fn prompt(g: *Graph, way: Way, x: Array, b: *const Bank, ids: Array, row: ?Array, n: c_int, limit: f32) !Array {
+    return if (way == .stream) streamed(g, x, b, ids, row, n, limit) else sorted(g, x, b, ids, row, n, limit);
 }
 
 /// Both products over the latent rows `x` BF16 `[r, k]` by the plan `by` (`plan`): each slot's part, `[r * 16, k]`, as `experts.passes` gives it.
@@ -423,18 +511,22 @@ test "hy41_tp lossless: every width has a launch of its own, and where there is 
         const vectors = @rem(wide, 256) == 0 and @rem(inner_n, 256) == 0;
         const missing: ?experts.Refusal = if (l.ready(g.s)) null else .no_matrix_unit;
         for ([_]struct { c_int, bool, Way }{
-            .{ 1, true, .few },     .{ 4, false, .few },    .{ 5, false, .plan },     .{ 8, true, .few },       .{ 8, false, .plan },      .{ 9, true, .plan },
-            .{ 192, false, .plan }, .{ 384, false, .plan }, .{ 385, false, .sorted }, .{ 900, false, .sorted }, .{ 2048, false, .sorted }, .{ 4096, false, .sorted },
+            .{ 1, true, .few },        .{ 4, false, .few },    .{ 5, false, .plan },     .{ 8, true, .few },       .{ 8, false, .plan },      .{ 9, true, .plan },
+            .{ 192, false, .plan },    .{ 384, false, .plan }, .{ 385, false, .stream }, .{ 900, false, .stream }, .{ 2048, false, .stream }, .{ 4096, false, .stream },
+            .{ 4200, false, .sorted },
         }) |call| {
-            const r, const apart, const way = call;
+            const r, const apart, const asked = call;
+            // Over 17 experts a prompt gives each more slots than the stream takes.
+            const way: Way = if (asked == .stream and count == 17) .sorted else asked;
             const x = try g.zeros(&.{ r, wide }, .bfloat16);
             const ids = try g.zeros(&.{ r, topk }, .uint32);
             const by = try g.zeros(&.{ r, topk }, .float32);
             errdefer std.debug.print("{d} experts of {d} by {d}, {d} rows\n", .{ count, wide, inner_n, r });
             try t.expectEqual(missing, refusal(g.s, &b, x, ids, by));
             try t.expectEqual(if (way == .few and !vectors) Way.plan else way, wayOf(dims(&b, x).?, apart, 10));
-            // A limit that is no whole number leaves the vectors out.
+            // A limit that is no whole number leaves the vectors and the stream out.
             if (way == .few) try t.expectEqual(Way.plan, wayOf(dims(&b, x).?, apart, 9.5));
+            if (way == .stream) try t.expectEqual(Way.sorted, wayOf(dims(&b, x).?, apart, 9.5));
             // Rows of another width, floats, picks of another type: not ours.
             try t.expectEqual(experts.Refusal.formats, refusal(g.s, &b, try g.zeros(&.{ r, wide + 64 }, .bfloat16), ids, by).?);
             try t.expectEqual(experts.Refusal.formats, refusal(g.s, &b, try g.zeros(&.{ r, wide }, .float32), ids, by).?);
@@ -638,4 +730,81 @@ test "hy41_tp gpu lossless: a prompt's sorted tiles from 12 bits give the BF16 n
     sorted_kernel = try host.faulty(&own, "if (col / 4 / PART == int(sg)) to[col]", "if (col / 4 / PART > 64) to[col]");
     const bad = try tk.words(&g, try sorted(&g, act_array, &dn, sorted_ids, null, inner, clamp_at));
     try t.expect(misses(bad, want) * 100 > bad.len);
+}
+
+test "hy41_tp lossless: a prompt of 385 to 4,096 rows takes the stream's frame, with a whole limit" {
+    for ([_]struct { c_int, bool }{ .{ 383, false }, .{ 385, true }, .{ 895, true }, .{ 2048, true }, .{ 4096, true }, .{ 4128, false } }) |c| {
+        try t.expectEqual(c[1], streams(16 * c[0], 512, 1536, 768, 10));
+        try t.expectEqual(c[1], streams(16 * c[0], 512, 768, 1536, 10));
+    }
+    try t.expect(!streams(16 * 2048, 512, 1536, 768, 9.5) and !streams(16 * 2048, 512, 1536, 768, 0) and !streams(16 * 2048, 512, 1600, 768, 10) and !streams(16 * 2048, 512, 1536, 760, 10));
+}
+
+test "hy41_tp gpu lossless: a prompt's tiles in the stream's frame from 12 bits give the BF16 numbers' products, outliers and all" {
+    try tk.needNax();
+    var host = tk.Host.init(15);
+    defer host.deinit();
+    const gate_up = try Made.init(&host, bank_size, 2 * outer, inner);
+    const down = try Made.init(&host, bank_size, inner, outer);
+    // About 120 slots an expert: a tile of 96 and a short one, whose last rows no thread multiplies.
+    const rows = 150;
+    try t.expect(streams(rows * topk, bank_size, inner, outer, clamp_at) and streams(rows * topk, bank_size, outer, inner, clamp_at));
+    var g = Graph.init(t.allocator, tk.stream());
+    defer g.deinit();
+    const ids = try picks(&host, rows);
+    const by_expert = try host.alloc(u32, ids.len);
+    const from_row = try host.alloc(u32, ids.len);
+    var count: usize = 0;
+    for (0..bank_size) |e| for (ids, 0..) |id, slot| if (id == e) {
+        by_expert[count] = id;
+        from_row[count] = @intCast(slot / topk);
+        count += 1;
+    };
+    const x = try host.normal(rows * inner, 1);
+    const act = try host.normal(ids.len * outer, 1);
+    const gu = try gate_up.bank(&g);
+    const dn = try down.bank(&g);
+    const m: c_int = @intCast(ids.len);
+    const sorted_ids = try g.fromSlice(u32, by_expert, &.{m});
+    const act_array = try tk.bf16Array(&g, act, &.{ m, 1, outer });
+    const x_array = try tk.bf16Array(&g, x, &.{ rows, 1, inner });
+    const rmap = try g.fromSlice(u32, from_row, &.{m});
+    // 120 slots an expert take the loader's lanes; the other form is asked for by name below.
+    try t.expect(lanesAt(m, bank_size) and !lanesAt(16 * 640, 512) and lanesAt(16 * 768, 512));
+    const got_act = try tk.words(&g, try prompt(&g, x_array, &gu, sorted_ids, rmap, outer, clamp_at));
+    const got = try tk.words(&g, try prompt(&g, act_array, &dn, sorted_ids, null, inner, clamp_at));
+
+    const want_act = try host.alloc(f64, got_act.len);
+    const want = try host.alloc(f64, got.len);
+    const wide = try host.alloc(f64, inner);
+    for (by_expert, from_row, 0..) |e, row, slot| {
+        for (wide, x[row * inner ..][0..inner]) |*o, v| o.* = v;
+        for (want_act[slot * outer ..][0..outer], 0..) |*o, i|
+            o.* = silu(@min(gate_up.dot(e * 2 * outer + i, wide), clamp_at)) * std.math.clamp(gate_up.dot(e * 2 * outer + outer + i, wide), -clamp_at, clamp_at);
+        for (wide[0..outer], act[slot * outer ..][0..outer]) |*o, v| o.* = v;
+        for (want[slot * inner ..][0..inner], 0..) |*o, i| o.* = down.dot(e * inner + i, wide[0..outer]);
+    }
+    // Gate and up round to BF16 before the table's activation. The down product is the sum itself.
+    try t.expect(tk.distance(got_act, want_act) < 0.01);
+    try t.expect(tk.distance(got, want) < 0.002);
+    try t.expect(misses(got, want) * 100 < got.len);
+    // The down product has the words of the sorted tiles, each one: the same sums in the same order.
+    try t.expectEqualSlices(u16, try tk.words(&g, try sorted(&g, act_array, &dn, sorted_ids, null, inner, clamp_at)), got);
+    // The loader's other form gives the same words in both products.
+    try t.expectEqualSlices(u16, got_act, try tk.words(&g, try streamedBy(&g, x_array, &gu, sorted_ids, rmap, outer, clamp_at, false)));
+    try t.expectEqualSlices(u16, got, try tk.words(&g, try streamedBy(&g, act_array, &dn, sorted_ids, null, inner, clamp_at, false)));
+
+    // Without the list's write a row with outliers is wrong.
+    const own = stream_kernel;
+    defer stream_kernel = own;
+    stream_kernel.handle = null;
+    stream_kernel.name = "hy41tp_expert12_stream_fault";
+    const write = "if (j >= 0) dst[j] = escapes[at];";
+    try t.expectEqual(1, std.mem.count(u8, own.header, write));
+    const cut = std.mem.indexOf(u8, own.header, write).?;
+    stream_kernel.header = try std.fmt.allocPrintSentinel(host.arena.allocator(), "{s}if (j >= 4096) dst[j] = escapes[at];{s}", .{ own.header[0..cut], own.header[cut + write.len ..] }, 0);
+    for ([_]bool{ true, false }) |lanes| {
+        const bad = try tk.words(&g, try streamedBy(&g, act_array, &dn, sorted_ids, null, inner, clamp_at, lanes));
+        try t.expect(misses(bad, want) * 100 > bad.len);
+    }
 }

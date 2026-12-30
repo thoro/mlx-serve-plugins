@@ -616,6 +616,7 @@ test "hy41_tp gpu lossless: the model with the 12-bit experts' kernels says what
             return switch (way) {
                 .few => x.few,
                 .plan => x.plan,
+                .stream => x.stream,
                 .sorted => x.sorted,
             };
         }
