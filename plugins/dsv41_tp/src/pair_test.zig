@@ -2758,6 +2758,8 @@ fn Riding(comptime P: type, comptime writers: usize) type {
                     .tokens = .of(tokens[i..][0..1]),
                     .positions = .of(starts[i..][0..1]),
                     .accept_cap = 2,
+                    // Two copies force three rows a writer, enough for the forms of a wide round.
+                    .draft_ids = if (writers > 4) .of(&[2]u32{ 7, 7 }) else .{},
                     .settles_round = true,
                 };
                 const v = P.drafter.step_group.?(h.m, &fs, &outs, writers);
@@ -2908,15 +2910,24 @@ pub fn rideAhead(comptime P: type, comptime pack: anytype, release: bool) !void 
     defer ride_rounds.set(true);
     defer last_rows.set(false);
     defer ride_rounds.mix_setting = false;
-    // Enough rows for the wide mix, which `ride_rounds.mixes` puts beside the round's sums on the release's shape.
-    const Program = Riding(P, 8);
+    const saved = round_forms.current();
+    defer round_forms.use(saved);
+    round_forms.use(round_forms.all);
+    // Enough rows for the wide mix beside the round's sums. The load gives it to the release's shape alone, so the test asks for it here.
+    const writers = 8;
+    const Program = Riding(P, writers);
     for ([_]bool{ false, true }) |mix| for ([_]usize{ 300, 700, 300, 700 }, [_]bool{ true, false, false, true }, [_]bool{ true, true, false, false }, 0..) |len, rides, shared, text| {
         ride_rounds.mix_setting = mix;
+        for (pair.ranks) |m| {
+            m.mdl.batch.wide_hc = mix;
+            m.mdl.batch.pair_mix = mix;
+        }
         table.force(if (shared) .{ .share = true, .scatter = true, .ced = true } else .{});
         var p: Program = .{ .len = len, .text = text, .rides = rides, .how = how, .arena = .init(testing.allocator) };
         defer p.deinit();
-        // The rows each rank sends of its experts' part: the other's strip, or all of them.
-        const width = if (shared) @import("deepseek_v41/prompt/seq_split.zig").Rows.init(len, dsv41.SPAN, 0).width else len;
+        // The rows each rank sends of its experts' part: the other's strip, or all of them. The last four are in the chunk only where they ride.
+        const chunk = if (rides) len else len - 4;
+        const width = if (shared) @import("deepseek_v41/prompt/seq_split.zig").Rows.init(chunk, dsv41.SPAN, 0).width else chunk;
         const kind: u8 = if (shared) 'G' else 'S';
         errdefer std.debug.print("ride ahead: {d} ids, rides {}, shared {}, mix {}\n", .{ len, rides, shared, mix });
         for ([_]Program.Form{ .inside, .ahead }) |form| {
@@ -2931,12 +2942,15 @@ pub fn rideAhead(comptime P: type, comptime pack: anytype, release: bool) !void 
             var behind: u32 = 0;
             const calls = Group.calls[0].items;
             const sent = Group.parts[0].items;
-            for (calls[1..], sent[1..], calls[0 .. calls.len - 1], sent[0 .. sent.len - 1]) |c, x, before, y| {
-                const part = before == kind and mlx.getShape(y).len == 2 and mlx.getShape(y)[0] == width;
-                behind += @intFromBool(part and c == 'S' and mlx.getShape(x)[0] == rows);
+            for (calls, sent, 1..) |c, x, next| {
+                if (c != kind or mlx.getShape(x).len != 2 or mlx.getShape(x)[0] != width) continue;
+                // In front of the layer before an Engram layer the round's packet of that table crosses first.
+                const at = next + @intFromBool(next < calls.len and calls[next] == 'G' and mlx.getShape(sent[next])[0] != width);
+                behind += @intFromBool(at < calls.len and calls[at] == 'S' and mlx.getShape(sent[at])[0] == rows);
             }
             std.debug.print("RIDE AHEAD {d} ids, shared {}, {s}: a round of {d} rows, {d} layers went ahead, {d} sums of the round right behind the experts' of the prompt, the mix inside in {d}\n", .{ len, shared, @tagName(form), rows, ride_rounds.went_ahead, behind, ride_rounds.mixed });
-            try testing.expectEqual(mix and batch.mixServes(pair.ranks[0].mdl, 8, @intCast(rows)), ride_rounds.mixed > 0);
+            try testing.expectEqual(3 * writers, rows);
+            try testing.expectEqual(mix, ride_rounds.mixed > 0);
             if (form == .inside) {
                 try testing.expectEqual(0, ride_rounds.went_ahead);
                 try testing.expectEqual(0, behind);

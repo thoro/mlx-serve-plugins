@@ -709,6 +709,8 @@ fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u
         m.rider = &rider;
         defer m.rider = null;
         try c.go();
+        // An attention that went ahead for a layer the chunk then did not share: built again below, its rows would be appended twice.
+        if (ride.sc != null) return error.Dsv41RideAheadLeft;
         from = rider.next;
         ride_rounds.note(N, from, m.n_layers);
     }
