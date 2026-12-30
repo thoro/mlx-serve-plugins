@@ -2723,10 +2723,9 @@ pub fn rideRoundsRounded(comptime P: type, comptime pack: anytype, comptime trut
 
 /// A prompt and a round of `writers` in each `Form`: the passes apart, the round inside the prompt's last chunk, and there with its next attention
 /// in the wait for the prompt's sum (`ride_rounds.goesAhead`).
-fn Riding(comptime P: type) type {
+fn Riding(comptime P: type, comptime writers: usize) type {
     return struct {
         const Self = @This();
-        const writers = 4;
         const Form = enum { apart, inside, ahead };
         const forms = std.enums.values(Form).len;
         len: usize,
@@ -2766,9 +2765,9 @@ fn Riding(comptime P: type) type {
                 return v;
             }
         };
-        const slots = [writers]u32{ 91, 4, 17, 60 };
-        const starts = [writers]u32{ 5, 11, 8, 30 };
-        const tokens = [writers]u32{ 3, 41, 9, 2 };
+        const slots: [writers]u32 = @as([8]u32, .{ 91, 4, 17, 60, 33, 72, 12, 45 })[0..writers].*;
+        const starts: [writers]u32 = @as([8]u32, .{ 5, 11, 8, 30, 14, 7, 21, 9 })[0..writers].*;
+        const tokens: [writers]u32 = @as([8]u32, .{ 3, 41, 9, 2, 17, 28, 5, 63 })[0..writers].*;
 
         fn deinit(p: *Self) void {
             for (&p.logits) |*row| for (row) |*x| dsv41.hold(x, .{ .ctx = null });
@@ -2832,7 +2831,8 @@ fn rideRoundsAs(comptime P: type, comptime pack: anytype, comptime truth: []cons
     }
     defer ride_rounds.set(true);
     defer last_rows.set(false);
-    const Program = Riding(P);
+    const writers = 4;
+    const Program = Riding(P, writers);
     var t: Truth = try .open(pack, truth);
     defer t.close();
     var alike: usize = 0;
@@ -2853,7 +2853,7 @@ fn rideRoundsAs(comptime P: type, comptime pack: anytype, comptime truth: []cons
         }
         try testing.expectEqualSlices(u32, &.{ 0, 1 }, p.ran[0..2]);
         for (p.rounds[0][0], p.rounds[0][1]) |a, b| alike += @intFromBool(std.meta.eql(a, b));
-        rounds += Program.writers;
+        rounds += writers;
         const parts = try alikeParts(p.arena.allocator(), &.{ p.parts[0][0].items, p.parts[0][1].items });
         const near = try furthestRide(parts[0], parts[1]);
         most = @max(most, near);
@@ -2878,8 +2878,8 @@ fn rideRoundsAs(comptime P: type, comptime pack: anytype, comptime truth: []cons
     try testing.expect(4 * alike >= rounds);
 }
 
-/// A round in a pass whose rows the Macs share, its next attention behind the prompt's own (`inside`) or in the wait for the prompt's sum (`ahead`):
-/// the same launches, so every bit is the same. Only its attention's sum moves, right behind the prompt's scatter on both ranks.
+/// A round in a wide pass, shared or whole on both ranks, its next attention behind the prompt's own (`inside`) or in the wait for the prompt's sum
+/// (`ahead`): the same launches, so every bit is the same. Only its attention's sum moves, right behind that of the prompt's experts on both ranks.
 pub fn rideAhead(comptime P: type, comptime pack: anytype, release: bool) !void {
     if (comptime !@hasField(abi.AuxHooks, "begin_prompt_at")) return error.SkipZigTest;
     const how: Arithmetic = if (builtin.os.tag == .linux) .exact else .metal;
@@ -2897,7 +2897,6 @@ pub fn rideAhead(comptime P: type, comptime pack: anytype, release: bool) !void 
         m.mdl.ced_min_skip = m.mdl.cfg.sliding_window;
         m.mdl.span = dsv41.SPAN;
     }
-    table.force(.{ .share = true, .scatter = true, .ced = true });
     defer table.force(null);
     const was = .{ ride_rounds.least_writers, ride_rounds.least_rows };
     ride_rounds.least_writers = 3;
@@ -2908,13 +2907,18 @@ pub fn rideAhead(comptime P: type, comptime pack: anytype, release: bool) !void 
     }
     defer ride_rounds.set(true);
     defer last_rows.set(false);
-    const Program = Riding(P);
-    for ([_]usize{ 300, 700 }, [_]bool{ true, false }, 0..) |len, rides, text| {
+    defer ride_rounds.mix_setting = false;
+    // Enough rows for the wide mix, which `ride_rounds.mixes` puts beside the round's sums on the release's shape.
+    const Program = Riding(P, 8);
+    for ([_]bool{ false, true }) |mix| for ([_]usize{ 300, 700, 300, 700 }, [_]bool{ true, false, false, true }, [_]bool{ true, true, false, false }, 0..) |len, rides, shared, text| {
+        ride_rounds.mix_setting = mix;
+        table.force(if (shared) .{ .share = true, .scatter = true, .ced = true } else .{});
         var p: Program = .{ .len = len, .text = text, .rides = rides, .how = how, .arena = .init(testing.allocator) };
         defer p.deinit();
-        // The rows of a strip, which each rank sends of its experts' part for the other.
-        const width = @import("deepseek_v41/prompt/seq_split.zig").Rows.init(len, dsv41.SPAN, 0).width;
-        errdefer std.debug.print("ride ahead: {d} ids, rides {}\n", .{ len, rides });
+        // The rows each rank sends of its experts' part: the other's strip, or all of them.
+        const width = if (shared) @import("deepseek_v41/prompt/seq_split.zig").Rows.init(len, dsv41.SPAN, 0).width else len;
+        const kind: u8 = if (shared) 'G' else 'S';
+        errdefer std.debug.print("ride ahead: {d} ids, rides {}, shared {}, mix {}\n", .{ len, rides, shared, mix });
         for ([_]Program.Form{ .inside, .ahead }) |form| {
             const f = @backingInt(form);
             Group.leave();
@@ -2922,15 +2926,17 @@ pub fn rideAhead(comptime P: type, comptime pack: anytype, release: bool) !void 
             try pair.settle(&p);
             try sameCalls();
             try testing.expectEqual(1, p.ran[f]);
-            // The round's rows are fewer than any strip of the prompt's.
+            var rows: c_int = 0;
+            for (p.rounds[0][f]) |r| rows += @intCast(r.rows);
             var behind: u32 = 0;
             const calls = Group.calls[0].items;
             const sent = Group.parts[0].items;
             for (calls[1..], sent[1..], calls[0 .. calls.len - 1], sent[0 .. sent.len - 1]) |c, x, before, y| {
-                const strip = before == 'G' and mlx.getShape(y).len == 2 and mlx.getShape(y)[0] == width;
-                behind += @intFromBool(strip and c == 'S' and mlx.getShape(x)[0] < 256);
+                const part = before == kind and mlx.getShape(y).len == 2 and mlx.getShape(y)[0] == width;
+                behind += @intFromBool(part and c == 'S' and mlx.getShape(x)[0] == rows);
             }
-            std.debug.print("RIDE AHEAD {d} ids, {s}: {d} layers went ahead, {d} sums right behind a strip\n", .{ len, @tagName(form), ride_rounds.went_ahead, behind });
+            std.debug.print("RIDE AHEAD {d} ids, shared {}, {s}: a round of {d} rows, {d} layers went ahead, {d} sums of the round right behind the experts' of the prompt, the mix inside in {d}\n", .{ len, shared, @tagName(form), rows, ride_rounds.went_ahead, behind, ride_rounds.mixed });
+            try testing.expectEqual(mix and batch.mixServes(pair.ranks[0].mdl, 8, @intCast(rows)), ride_rounds.mixed > 0);
             if (form == .inside) {
                 try testing.expectEqual(0, ride_rounds.went_ahead);
                 try testing.expectEqual(0, behind);
@@ -2947,7 +2953,7 @@ pub fn rideAhead(comptime P: type, comptime pack: anytype, release: bool) !void 
             try testing.expectEqualDeep(p.rounds[rank][one], p.rounds[rank][two]);
             for (p.parts[rank][one].items, p.parts[rank][two].items) |a, b| try testing.expectEqualSlices(f32, a.x, b.x);
         }
-    }
+    };
 }
 
 /// A prompt read with each form of its last rows, on both ranks.
