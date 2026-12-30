@@ -56,6 +56,8 @@ pub const Load = struct {
     offered: usize = 0,
     kept: usize = 0,
     refused: usize = 0,
+    /// Time to submit the draft windows, already inside trunk or settled.
+    windows_ns: i64 = 0,
     old: usize = 0,
     why: std.EnumArray(Old, usize) = .initFill(0),
 
@@ -171,6 +173,7 @@ pub fn end(rank: u32) void {
     tail.print(" mask=0x{x} block={d} shared={d}:{d}/{d}", .{
         trial.mask(), trial.block(), group_index.shared_ran -% was.shared, group_index.shared_most - was.most, group_index.shared_all - was.all,
     }) catch {};
+    tail.print(" windows={d:.3}", .{@as(f64, @floatFromInt(load.windows_ns)) / std.time.ns_per_ms}) catch {};
     kit.log.info("[round-gaps] rank={d} slots={d} rows={d} copied={d} early={d} reused={d} late={d} pool_mb={d}>{d} host={d:.2}{s} read={d:.2} read2={d:.2} cold2={d}" ++
         " tokens={d} drawn_offered={d} drawn_kept={d} drawn_refused={d} old_slots={d} drawn_missed={d}" ++
         " old_why=mask:{d}/filter:{d}/greedy:{d}/copy:{d}/cap:{d}/missed:{d}{s}\n", .{

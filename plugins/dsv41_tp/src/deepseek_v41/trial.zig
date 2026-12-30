@@ -28,6 +28,10 @@ pub const Form = enum(u4) {
     /// The query heads' weight in contiguous blocks of 32 x 32 (`wide_proj.blocksOf`), a second copy that only a trial's load makes.
     heads_blocks = 7,
     low_steps = 8,
+    /// Prepare the next attention norm with the expand, and mix beside each sum.
+    mix_wait = 3,
+    /// Submit the group's draft windows before reading the trunk's picks.
+    step0 = 9,
     /// Nothing changes, so what a client shows for it is the noise.
     dummy = 15,
 };

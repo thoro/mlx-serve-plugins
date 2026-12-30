@@ -370,7 +370,7 @@ fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
         };
         // The other rank asks behind its own load, and would wait for an answer.
         var unread: Verdict = .ok;
-        _ = agreeOnFloors(.lost, false, &unread) catch {};
+        _ = agreeOnFloors(.lost, false, false, &unread) catch {};
         return null;
     };
     shareFloors(m, out) catch |e| {
@@ -424,9 +424,10 @@ const Floors = enum(i32) {
 
 /// Both ranks' `Floors`, and a refusal where a load failed. A floor is a gather more in a step, so both ranks have to share or neither: the lesser of the
 /// two words holds for both, and where they differ in what they allow, the log of each says which rank it was and why. `rank`: that one.
-fn agreeOnFloors(mine: Floors, can_fuse: bool, out: *Verdict) !struct { to: Floors, rank: ?usize = null, fused: bool = false } {
+fn agreeOnFloors(mine: Floors, can_fuse: bool, can_mix: bool, out: *Verdict) !struct { to: Floors, rank: ?usize = null, fused: bool = false, mix: bool = false } {
     var row: [check_words]i32 = @splat(0);
     row[0] = check_magic;
+    row[check_words - 3] = @intFromBool(can_mix);
     // Both ranks must have run and checked the fused chain and settlement.
     row[check_words - 2] = @intFromBool(can_fuse);
     row[check_words - 1] = @backingInt(mine);
@@ -440,10 +441,11 @@ fn agreeOnFloors(mine: Floors, can_fuse: bool, out: *Verdict) !struct { to: Floo
         return .{ .to = .lost };
     }
     const fused = all[check_words - 2] == 1 and all[2 * check_words - 2] == 1;
+    const mix = all[check_words - 3] == 1 and all[2 * check_words - 3] == 1;
     const less: usize = @intFromBool(@backingInt(said[1]) < @backingInt(said[0]));
-    if (said[0].both() == said[1].both()) return .{ .to = said[less], .fused = fused };
+    if (said[0].both() == said[1].both()) return .{ .to = said[less], .fused = fused, .mix = mix };
     std.log.warn("dsv41_tp: one user's token: rank {d} {s}", .{ less, said[less].why() });
-    return .{ .to = said[less], .fused = fused, .rank = less };
+    return .{ .to = said[less], .fused = fused, .mix = mix, .rank = less };
 }
 
 /// Behind the load: the ranks use of the head's short way (`dspark.shortHead`) what both can.
@@ -453,7 +455,8 @@ fn shareFloors(m: *Model, out: *Verdict) !void {
 
 fn shareAs(m: *Model, mine: Floors, out: *Verdict) !void {
     const part = &m.mdl.head_part;
-    const agreed = try agreeOnFloors(mine, m.mdl.batch.draw_fused != null, out);
+    const agreed = try agreeOnFloors(mine, m.mdl.batch.draw_fused != null, m.mdl.batch.wide_hc, out);
+    m.mdl.batch.pair_mix = agreed.mix;
     if (!agreed.fused) {
         if (m.mdl.batch.draw_fused) |*f| f.deinit();
         m.mdl.batch.draw_fused = null;
@@ -1400,6 +1403,11 @@ fn stepRounds(m: *Model, fs: []const abi.Forward, outs: []abi.ForwardOut) !void 
     const gpu = work.verify.gpu;
     const sent = fs.len == 1 and (gpu or !rounds[0].drawing) and
         try draftFreed(m, &rounds[0], ids[0], &fs[0]);
+    if (rounds.len > 1 and m.mdl.batch.kv_row != null) {
+        var states: [round.max_slots]*dsv41.State = undefined;
+        for (rounds, states[0..rounds.len]) |*r, *st| st.* = r.st;
+        try dspark.commitBeforeRead(m.mdl, gpa, states[0..rounds.len], ids);
+    }
     try dsv41.evalAll(ids);
     round_gaps.mark(.trunk);
     var accepted: [round.max_slots]u32 = undefined;
@@ -2084,11 +2092,21 @@ test "dsv41_tp rows, gaps: both ranks of a pair on the release kernels run the s
 test "dsv41_tp drawn: both ranks must support the fused kernels" {
     dist = .{ .rank = 0, .world_size = 2, .all_sum = &noCollective, .all_gather = fakeGather(0) };
     var out: Verdict = .ok;
-    try testing.expect((try agreeOnFloors(.shared, true, &out)).fused);
+    try testing.expect((try agreeOnFloors(.shared, true, false, &out)).fused);
     dist.all_gather = fakeGatherAt(1, -1);
-    try testing.expect(!(try agreeOnFloors(.shared, true, &out)).fused);
+    try testing.expect(!(try agreeOnFloors(.shared, true, false, &out)).fused);
     dist.all_gather = fakeGatherAt(1, 1);
-    try testing.expect(!(try agreeOnFloors(.shared, false, &out)).fused);
+    try testing.expect(!(try agreeOnFloors(.shared, false, false, &out)).fused);
+}
+
+test "dsv41_tp mix_wait: both ranks must support the fused norm" {
+    dist = .{ .rank = 0, .world_size = 2, .all_sum = &noCollective, .all_gather = fakeGather(0) };
+    var out: Verdict = .ok;
+    try testing.expect((try agreeOnFloors(.shared, false, true, &out)).mix);
+    dist.all_gather = fakeGatherAt(2, -1);
+    try testing.expect(!(try agreeOnFloors(.shared, true, true, &out)).mix);
+    dist.all_gather = fakeGatherAt(2, 1);
+    try testing.expect(!(try agreeOnFloors(.shared, true, false, &out)).mix);
 }
 
 test "dsv41_tp: of two heads the lesser one's way holds for both ranks, whichever it is, and a load that failed on one is refused on both" {
@@ -2114,7 +2132,7 @@ test "dsv41_tp: of two heads the lesser one's way holds for both ranks, whicheve
     }) |x| {
         dist.all_gather = x.gather;
         var out: Verdict = .ok;
-        const got = try agreeOnFloors(x.mine, false, &out);
+        const got = try agreeOnFloors(x.mine, false, false, &out);
         try testing.expectEqual(x.to, got.to);
         try testing.expectEqual(x.rank, got.rank);
         try testing.expectEqual(x.to != .lost, out.isOk());
@@ -2122,7 +2140,7 @@ test "dsv41_tp: of two heads the lesser one's way holds for both ranks, whicheve
     }
     dist.all_gather = fakeGather(9);
     var out: Verdict = .ok;
-    try testing.expectError(error.Dsv41TpLoadCheck, agreeOnFloors(.shared, false, &out));
+    try testing.expectError(error.Dsv41TpLoadCheck, agreeOnFloors(.shared, false, false, &out));
 }
 
 test "dsv41_tp lone row, head: a pair where one rank has no copy of the head, or cannot share it, serves with what both can" {
@@ -2612,6 +2630,7 @@ test "dsv41_tp: a first chunk runs whole where both ranks would" {
 test {
     _ = config;
     _ = batch;
+    _ = dspark;
     _ = ablation;
     _ = @import("src/deepseek_v41/decode/qmv_twin.zig");
     _ = @import("src/deepseek_v41/decode/moe_nax.zig");
@@ -2679,6 +2698,13 @@ test "dsv41_tp lone row: a row goes into the window ring by one launch with the 
 
 test "dsv41_tp lone row: the router gives the words of the router that more rows take, equal keys and keys that are no number too" {
     try lone_test.router(Driven, fixture.v41ReleaseFiles);
+}
+
+test "dsv41_tp mix_wait: both sums, streams, norms and splits have the same words at every wide group width" {
+    var b: lone_test.Bench(Driven) = undefined;
+    try b.open(fixture.v41ReleaseFiles);
+    defer b.close();
+    try batch.checkMixWait(&b);
 }
 
 test "dsv41_tp lone row: the first launch without its mixes and the mixes beside give the words of the launch that more rows take" {
