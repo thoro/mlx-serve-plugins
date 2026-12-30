@@ -24,8 +24,8 @@ const head = 6;
 pub const most_masks = 512;
 /// `route_scan`: the way to a prompt's experts, the kit's wide scan and the two products of the rows beside the router.
 /// `short_halves`: prompt passes of 896 rows and more run in halves, not only those of 960. Only with `read_once`.
-pub const Lever = enum(u4) { host_places = 0, read_once = 1, prompt_blocks = 2, index_share = 3, short_halves = 4, read_wide = 5, few_rows = 6, route_scan = 7, expert_words = 10, engram_rows = 11 };
-const every: u32 = 0b11111111 | 1 << 10 | 1 << 11 | 1 << 15;
+pub const Lever = enum(u4) { host_places = 0, read_once = 1, prompt_blocks = 2, index_share = 3, short_halves = 4, read_wide = 5, few_rows = 6, route_scan = 7, expert_codes = 8, expert_words = 10, engram_rows = 11 };
+const every: u32 = 0b111111111 | 1 << 10 | 1 << 11 | 1 << 15;
 const halved_from = 896;
 
 const State = struct {
@@ -62,6 +62,7 @@ fn says() bool {
 /// Behind the ranks' first exchange. `once`: the pack's `read_once`, which both ranks must have allowed.
 pub fn load(once: *bool, share: *bool, wide: *bool) void {
     single.few_rows = null;
+    single.codes = false;
     engram.many_rows = false;
     route_sort.scan_wide = false;
     experts.products_first = false;
@@ -78,7 +79,7 @@ pub fn load(once: *bool, share: *bool, wide: *bool) void {
         .read_wide = if (once.* and wide.*) wide else null,
     };
     const no = " (not allowed)";
-    if (both) log.info("[trial] host_places=0 read_once=1{s} prompt_blocks=2 index_share=3{s} short_halves=4 read_wide=5{s} few_rows=6 route_scan=7 expert_words=10 engram_rows=11 dummy=15\n", .{ if (once.*) "" else no, if (share.*) "" else no, if (st.read_wide != null) "" else no });
+    if (both) log.info("[trial] host_places=0 read_once=1{s} prompt_blocks=2 index_share=3{s} short_halves=4 read_wide=5{s} few_rows=6 route_scan=7 expert_codes=8 expert_words=10 engram_rows=11 dummy=15\n", .{ if (once.*) "" else no, if (share.*) "" else no, if (st.read_wide != null) "" else no });
 }
 
 fn apply() void {
@@ -90,6 +91,7 @@ fn apply() void {
     halves.once_from = if (st.now & 16 != 0) halved_from else 960;
     experts.prompt_blocks = st.now & 4 != 0;
     single.few_rows = st.now & 64 != 0;
+    single.codes = st.now & 1 << 8 != 0;
     route_sort.scan_wide = st.now & 1 << 7 != 0;
     experts.products_first = route_sort.scan_wide;
     engram.many_rows = st.now & 1 << 11 != 0;
@@ -286,7 +288,7 @@ test "hy41_tp trial: bit 11 alone switches the Engram launch of several rows" {
     }
 }
 
-test "hy41_tp trial: bit 7 alone switches the scan and the order on the way to a prompt's experts" {
+test "hy41_tp trial: bits 7 and 8 each switch their own part of a prompt's experts" {
     const t = std.testing;
     const was = forms.own();
     const blocks = experts.prompt_blocks;
@@ -299,16 +301,18 @@ test "hy41_tp trial: bit 7 alone switches the scan and the order on the way to a
         halves.once_from = from;
         route_sort.scan_wide = false;
         experts.products_first = false;
+        single.codes = false;
         st = .{};
     }
-    const ids = [_]u32{ 1, magic[0], magic[1], 1, 0, 2, 47, 47 | 1 << 7, 1 };
+    const ids = [_]u32{ 1, magic[0], magic[1], 1, 0, 3, 47, 47 | 1 << 7, 47 | 1 << 8, 1 };
     const many: [2]kit.abi.plugin.Forward = @splat(std.mem.zeroes(kit.abi.plugin.Forward));
     st = .{ .listens = true };
     try t.expect(pass(&ids, 0, ids.len));
     for (0..6) |i| {
         round(&many);
-        try t.expectEqual(i % 2 == 1, route_sort.scan_wide);
-        try t.expectEqual(i % 2 == 1, experts.products_first);
+        try t.expectEqual(i % 3 == 1, route_sort.scan_wide);
+        try t.expectEqual(i % 3 == 1, experts.products_first);
+        try t.expectEqual(i % 3 == 2, single.codes);
         try t.expect(experts.prompt_blocks and single.few_rows == false);
     }
 }

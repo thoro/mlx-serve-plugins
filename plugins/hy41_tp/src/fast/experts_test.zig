@@ -667,6 +667,58 @@ test "hy41_tp gpu experts: a prompt's rows keep their words with the products ma
     }
 }
 
+test "hy41_tp gpu experts: a prompt's rows from the packed codes, each with its own words in any call, up to the limit of rows" {
+    try tk.needNax();
+    const single = @import("expert_blocks.zig");
+    var b = try Block.init(4);
+    defer b.host.deinit();
+    defer single.codes = false;
+    const most = single.codes_rows + 1;
+    const h = try b.host.normal(most * hidden, 1);
+    const ids = try picks(&b.host, most, bank);
+    const wts = try b.host.alloc(f32, most * topk);
+    for (wts) |*v| v.* = 0.1 + 0.3 * b.host.prng.random().float(f32);
+    for ([_]usize{ round_rows + 1, 500, 1100, most - 1, most }) |rows| {
+        errdefer std.debug.print("{d} rows\n", .{rows});
+        var g = l.Graph.init(t.allocator, tk.stream());
+        defer g.deinit();
+        const w = try b.weights(&g);
+        const both = try withBlocks(&g, w);
+        single.codes = false;
+        const today = try some(&g, &both, h, ids, wts, 0, rows, false);
+        single.codes = true;
+        const got = try some(&g, &both, h, ids, wts, 0, rows, false);
+        // Without a bank in blocks there is nothing it could read; past the limit it leaves the call alone.
+        try t.expectEqualSlices(u16, today, try some(&g, &w, h, ids, wts, 0, rows, false));
+        if (rows > single.codes_rows) {
+            try t.expectEqualSlices(u16, today, got);
+            continue;
+        }
+        try t.expect(!std.mem.eql(u16, today, got));
+        for ([_]usize{ 0, 1, rows / 2, rows - 1 }) |i| {
+            var want: [hidden]f64 = undefined;
+            b.want(h[i * hidden ..][0..hidden], ids[i * topk ..][0..topk], wts[i * topk ..][0..topk], &want);
+            const d = tk.distance(got[i * hidden ..][0..hidden], &want);
+            const was = tk.distance(today[i * hidden ..][0..hidden], &want);
+            if (d > 0.012 or d > 1.3 * was) std.debug.print("row {d} of {d}: distance {d:.5}, today {d:.5}\n", .{ i, rows, d, was });
+            try t.expect(d <= 0.012 and d <= 1.3 * was);
+        }
+        // Another call puts a slot into another tile and place.
+        const from = rows / 5;
+        if (rows - from <= experts.planned) continue;
+        const x = try b.host.normal(rows * k, 1);
+        var parts: [2][]const u16 = undefined;
+        for (&parts, [_]usize{ 0, from }) |*o, at| {
+            const r: c_int = @intCast(rows - at);
+            const picked = try g.fromSlice(u32, ids[at * topk .. rows * topk], &.{ r, topk });
+            const by = try g.fromSlice(f32, wts[at * topk .. rows * topk], &.{ r, topk });
+            const in = try tk.bf16Array(&g, x[at * k ..], &.{ r, k });
+            o.* = try tk.words(&g, (try experts.joined(&g, &both, in, try g.zeros(&.{ r, 2 * n }, .bfloat16), .{ .ids = picked, .weights = by }, false)) orelse return error.Declined);
+        }
+        try t.expectEqualSlices(u16, parts[0][from * (k + n) ..], parts[1]);
+    }
+}
+
 /// `m`'s scales as MLX's `quantize` makes them: the bias over -7 to -15. With `odd`, one group of 97 keeps its own and one of 89 is all zeros.
 fn quantised(host: *tk.Host, m: *tk.Matrix, odd: bool) u32 {
     var apart: u32 = 0;
@@ -689,14 +741,19 @@ fn quantised(host: *tk.Host, m: *tk.Matrix, odd: bool) u32 {
 test "hy41_tp gpu experts: scale and bias in one word give the words of the two, also where some groups have none" {
     try tk.needNax();
     defer experts.words.on = false;
-    const rows_of = [_]usize{ 9, 17, 40, 96, 128, 129, 192, round_rows };
+    // The sorted rows of a prompt read them with the packed codes only.
+    const single = @import("expert_blocks.zig");
+    defer single.codes = false;
+    single.codes = true;
+    const rows_of = [_]usize{ 9, 17, 40, 96, 128, 129, 192, round_rows, round_rows + 1, 500 };
+    const most = rows_of[rows_of.len - 1];
     for ([_]bool{ false, true }) |odd| {
         var b = try Block.init(4);
         defer b.host.deinit();
         const apart = [2]u32{ quantised(&b.host, &b.gate_up, odd), quantised(&b.host, &b.down, odd) };
-        const h = try b.host.normal(round_rows * hidden, 1);
-        const ids = try picks(&b.host, round_rows, bank);
-        const wts = try b.host.alloc(f32, round_rows * topk);
+        const h = try b.host.normal(most * hidden, 1);
+        const ids = try picks(&b.host, most, bank);
+        const wts = try b.host.alloc(f32, most * topk);
         for (wts) |*v| v.* = 0.1 + 0.3 * b.host.prng.random().float(f32);
         var g = l.Graph.init(t.allocator, tk.stream());
         defer g.deinit();

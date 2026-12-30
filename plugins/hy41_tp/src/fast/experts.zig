@@ -11,7 +11,7 @@ const forms = @import("../forms.zig");
 
 const Array = l.Array;
 const Graph = l.Graph;
-const nax_header = kit.blocks.qmm.lane_qmm.HEADER;
+pub const nax_header = kit.blocks.qmm.lane_qmm.HEADER;
 
 pub var test_one: ?bool = null;
 
@@ -508,7 +508,7 @@ test "hy41_tp prompt blocks: choose a sorted bank at each call, falling back wit
     try t.expect(promptBanks(&w) != null);
 }
 
-fn sortedBlocks(g: *Graph, b: Blocks, only: bool, d: Shape, input: Array, by: Array, row: Array, table: Array, limit: c_int) !?Array {
+fn sortedBlocks(g: *Graph, b: Blocks, pairs: ?words.Pair, only: bool, d: Shape, input: Array, by: Array, row: Array, table: Array, limit: c_int) !?Array {
     var tmp = g.scope();
     defer tmp.deinit();
     const shape = [_]c_int{ d.experts, 2 * d.n, -1 };
@@ -517,6 +517,7 @@ fn sortedBlocks(g: *Graph, b: Blocks, only: bool, d: Shape, input: Array, by: Ar
         .scales = try tmp.reshape(b.gate_up.scales, &shape),
         .biases = try tmp.reshape(b.gate_up.biases, &shape),
     };
+    if (single.codes and d.r <= single.codes_rows and @rem(d.k, 64) == 0 and @rem(d.n, 64) == 0) return try g.keep(try single.coded(&tmp, input, pair, b.down, pairs, by, row, table, limit));
     const act = (try single.sorted(&tmp, only, input, pair, by, row, table, limit)) orelse return null;
     const parts = (try single.sorted(&tmp, only, act, b.down, by, null, table, 0)) orelse return null;
     return try g.keep(parts);
@@ -533,7 +534,7 @@ fn sorted(g: *Graph, w: *const Weights, d: Shape, x: Array, ids: Array) !?Parts 
     const table = try kit.blocks.hc.hc_prefill.sigmoidTable(g.s);
     const input = try g.reshape(x, &.{ d.r, 1, d.k });
     if (promptBanks(w)) |b| {
-        if (try sortedBlocks(g, b, w.blocks_only, d, input, by, row, table, @intFromFloat(w.limit))) |parts| return .{ .parts = parts, .place = place };
+        if (try sortedBlocks(g, b, if (words.on) w.pairs else null, w.blocks_only, d, input, by, row, table, @intFromFloat(w.limit))) |parts| return .{ .parts = parts, .place = place };
         if (w.blocks_only) return null;
     }
     var bank: [3]Array = undefined;
