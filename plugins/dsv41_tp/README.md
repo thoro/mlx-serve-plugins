@@ -202,9 +202,8 @@ Prompts of 256K and 512K tokens were last measured for [`pair-20261227`](https:/
 
 **One user's rounds with drafts write 0.93 % more tokens a second on new code (± 0.21) and 0.59 % on prose (± 0.32)**, greedy, in the same words in 56 of 56
 replies. The experts are read once at 3, 4 and 6 rows, their second product runs in groups of 64 threads at 5 to 8 rows, and the attention's last product takes
-the server's own one-row text at 2 to 5 rows. **With 2 to 4 users whose requests are all greedy** the next drafts start behind the trunk, as one user's already
-did: 287 µs less a round with two users (± 81), 238 with four (± 153). With a temperature they wait for the host as before. Two M5 Ultra with 80 GPU cores each,
-30 December, one load of a trial build on 0.6.13, 95 % ranges. Reading the experts once is an idea and a kernel by bradleypeters, see `NOTICE`.
+the server's own one-row text at 2 to 5 rows. Two M5 Ultra with 80 GPU cores each, 30 December, one load of a trial build on 0.6.13, 95 % ranges. Reading the
+experts once is an idea and a kernel by bradleypeters, see `NOTICE`.
 
 ## Changes from 0.6.18 to 0.6.19
 
@@ -547,12 +546,11 @@ tokens the GPU picked. Else they are thrown away, and after several in a row the
 the step. A request with a temperature needs the server's sampler, which sees the whole row; without it it draws in a round of its own. Each request ends
 with a `[start] .. beside others` line in both logs at `info`: steps, begun, taken, thrown away.
 
-`DSV41TP_GAP` is `1` unless set; `0` turns two things off that draft rounds do. Both Macs need the same value, and any other refuses the load.
+`DSV41TP_GAP` is `1` unless set; `0` turns two things off that one user's draft rounds do. Both Macs need the same value, and any other refuses the load.
 
-- The next drafts go out behind the trunk, before the host has read the round: the GPU counts the drafts that stay. This serves one user, in the same
-  words, and 2 to 4 users whose requests are all greedy. With several users it can draft other tokens, and then a round has other rows and can round
-  otherwise. While a request has fewer than 128 tokens, the round it is in starts its drafts as before.
-- One user's drafter runs on the launches that several users' drafts take. It can draft other tokens too.
+- The next drafts go out behind the trunk, before the host has read the round: the GPU counts the drafts that stay. The words are the same. A request of
+  fewer than 128 tokens starts them as before.
+- The drafter runs on the launches that several users' drafts take. It can draft other tokens, and then a round has other rows and can round otherwise.
 
 Two M5 Ultra with 80 GPU cores each, 28 December, one user, greedy, µs a round (95 % range), in a trial build on 0.6.11, not in this version:
 
@@ -561,10 +559,9 @@ Two M5 Ultra with 80 GPU cores each, 28 December, one user, greedy, µs a round 
 | The drafts behind the trunk | -194 (-218 to -170) | -189 (-251 to -128) |
 | The joined launches | -155 (-176 to -134) | -134 (-217 to -52) |
 
-One user's requests with a temperature and thinking take the same path. Where the server draws itself (`top_k` together with `top_p`, penalties, a grammar)
-nothing starts early. With several users nothing does either as soon as one of them has a temperature. Each request ends with a `[gap]` line in both logs at
-level `debug`, and the load with one at `info`: how many drafts could start early, did, were taken and thrown away, and the drafter's layers on the joined
-launches. A second line counts those of several users' rounds.
+Requests with a temperature and thinking take the same path. Where the server draws itself (`top_k` together with `top_p`, penalties, a grammar) nothing
+starts early, and with several users neither part acts. Each request ends with a `[gap]` line in both logs at level `debug`, and the load with one at
+`info`: how many drafts could start early, did, were taken and thrown away, and the drafter's layers on the joined launches.
 
 `DSV41TP_INDEX` is `1` unless set; `0` gives 8 users and more the index work user by user again, in the same words. Both Macs need the same value, and any
 other refuses the load.
@@ -788,7 +785,7 @@ rounds of sampled replies and counts their words; it takes about 25 seconds in a
 | `src/pair_test.zig`, `batch_test.zig`, `draft_test.zig` | Both ranks in one process: logits, repeats, draft rounds |
 | `src/lone_test.zig` | The kernels of a row alone against those that more rows take |
 | `src/ahead_test.zig` | Steps whose first layers were begun ahead against steps that begin layer 0 alone |
-| `src/together_test.zig`, `gap_test.zig` | Several users' plain steps, and drafts begun early, against those that begin nothing |
+| `src/together_test.zig`, `gap_test.zig` | Several users' plain steps, and one user's drafts begun early, against those that begin nothing |
 | `src/rows_test.zig` | The launches of few rows against those of a row alone |
 
 Most of `src/` started as a copy of mlx-serve's own DeepSeek-V4.1. A copied file names its source and commit in a
