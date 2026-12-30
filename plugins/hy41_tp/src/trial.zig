@@ -32,7 +32,7 @@ pub const most_masks = 512;
 /// the stream mix in the text that wide rounds have. A round of 9 to 384 rows has those two products beside the router, too.
 /// `rows_first`: a prompt's pass sends the tables' rows and its first launch off before the rest of its first layer is built.
 /// `ride_rounds`: a writers' round reads its experts in a prompt pass's launches, where the host offers one (`ride.zig`).
-pub const Lever = enum(u4) { host_places = 0, read_once = 1, prompt_blocks = 2, index_share = 3, rows_first = 4, ride_rounds = 5, few_rows = 6, route_scan = 7, expert_codes = 8, absorb_four = 9, expert_words = 10, engram_rows = 11, expert_twice = 12, wide_products = 13, draft_halves = 14 };
+pub const Lever = enum(u4) { host_places = 0, read_once = 1, prompt_blocks = 2, index_share = 3, rows_first = 4, ride_rounds = 5, few_rows = 6, route_scan = 7, expert_stream = 8, absorb_four = 9, expert_words = 10, engram_rows = 11, expert_twice = 12, wide_products = 13, draft_halves = 14 };
 const every: u32 = 0b1111111 | 1 << 7 | 1 << 8 | 1 << 9 | 1 << 10 | 1 << 11 | 1 << 12 | 1 << 13 | 1 << 14 | 1 << 15;
 
 const State = struct {
@@ -78,7 +78,7 @@ pub fn load(once: *bool, share: *bool, wide: *bool, both: bool) void {
     trunk.rows_first = false;
     attn.absorb_four = false;
     single.few_rows = null;
-    single.codes = false;
+    single.streams = false;
     ride.on = false;
     ride.ran = .{ 0, 0 };
     engram.many_rows = false;
@@ -103,7 +103,7 @@ pub fn load(once: *bool, share: *bool, wide: *bool, both: bool) void {
         .index_share = if (share.*) share else null,
     };
     const no = " (not allowed)";
-    if (both) log.info("[trial] host_places=0 read_once=1{s} prompt_blocks=2 index_share=3{s} rows_first=4 ride_rounds=5{s} few_rows=6 route_scan=7 expert_codes=8 expert_words=10 engram_rows=11 absorb_four=9 wide_products=13 draft_halves=14 expert_twice=12 dummy=15\n", .{ if (once.*) "" else no, if (share.*) "" else no, if (ride.available and once.*) "" else no });
+    if (both) log.info("[trial] host_places=0 read_once=1{s} prompt_blocks=2 index_share=3{s} rows_first=4 ride_rounds=5{s} few_rows=6 route_scan=7 expert_stream=8 expert_words=10 engram_rows=11 absorb_four=9 wide_products=13 draft_halves=14 expert_twice=12 dummy=15\n", .{ if (once.*) "" else no, if (share.*) "" else no, if (ride.available and once.*) "" else no });
 }
 
 fn apply() void {
@@ -116,7 +116,7 @@ fn apply() void {
     experts.prompt_blocks = st.now & 4 != 0;
     attn.absorb_four = st.now & (1 << @backingInt(Lever.absorb_four)) != 0;
     single.few_rows = st.now & 64 != 0;
-    single.codes = st.now & 1 << 8 != 0;
+    single.streams = st.now & 1 << 8 != 0;
     route_sort.scan_wide = st.now & 1 << 7 != 0;
     experts.products_first = route_sort.scan_wide;
     experts.beside_router.on = route_sort.scan_wide;
@@ -403,7 +403,7 @@ test "hy41_tp trial: bits 7 and 8 each switch their own part of a prompt's exper
         route_sort.scan_wide = false;
         experts.products_first = false;
         streams.prompt_pairs = false;
-        single.codes = false;
+        single.streams = false;
         st = .{};
     }
     const ids = [_]u32{ 1, magic[0], magic[1], 1, 0, 3, 47, 47 | 1 << 7, 47 | 1 << 8, 1 };
@@ -415,7 +415,7 @@ test "hy41_tp trial: bits 7 and 8 each switch their own part of a prompt's exper
         try t.expectEqual(i % 3 == 1, route_sort.scan_wide);
         try t.expectEqual(i % 3 == 1, experts.products_first);
         try t.expectEqual(i % 3 == 1, streams.prompt_pairs);
-        try t.expectEqual(i % 3 == 2, single.codes);
+        try t.expectEqual(i % 3 == 2, single.streams);
         try t.expect(experts.prompt_blocks and single.few_rows == false);
     }
 }
