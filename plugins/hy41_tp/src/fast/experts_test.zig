@@ -601,6 +601,72 @@ test "hy41_tp gpu experts: one or two layouts give the same words through vector
     }
 }
 
+/// The stable sort of `ids` by expert: where each slot went, the experts in order, the row of each place.
+fn sortedOnHost(a: std.mem.Allocator, ids: []const u32, experts_n: usize) ![3][]u32 {
+    var out: [3][]u32 = undefined;
+    for (&out) |*o| o.* = try a.alloc(u32, ids.len);
+    var at: u32 = 0;
+    for (0..experts_n) |e| for (ids, 0..) |id, i| if (id == e) {
+        out[0][i] = at;
+        out[1][at] = id;
+        out[2][at] = @intCast(i / topk);
+        at += 1;
+    };
+    return out;
+}
+
+test "hy41_tp gpu experts: a prompt's picks are sorted the same by both scans of the kit, from one block of slots to 544" {
+    if (!kit.mlx.metalKernelsAvailable() or kit.mlx.noGpuBackend() or kit.mlx.virtualGpu()) return error.SkipZigTest;
+    const route = kit.blocks.moe.verify_kernels;
+    defer route.scan_wide = false;
+    var prng = std.Random.DefaultPrng.init(0x5CA7);
+    const rng = prng.random();
+    try t.expect(route.scanWideServes(512) and route.scanWideServes(384) and !route.scanWideServes(500) and !route.scanWideServes(1024));
+    for ([_]usize{ 128, 384, 512 }) |experts_n| for ([_]usize{ 33, 385, 500, 512, 513, 905, 1810, 2048, 4096, 8704 }) |rows| {
+        if (experts_n != 512 and rows > 2048) continue;
+        var g = l.Graph.init(t.allocator, tk.stream());
+        defer g.deinit();
+        const ids = try t.allocator.alloc(u32, rows * topk);
+        defer t.allocator.free(ids);
+        // Half of the slots on a few experts, the last one among them, as real routes are uneven.
+        for (ids) |*id| id.* = @intCast(if (rng.boolean()) experts_n - 1 - rng.uintLessThan(usize, 5) else rng.uintLessThan(usize, experts_n));
+        const want = try sortedOnHost(t.allocator, ids, experts_n);
+        defer for (want) |x| t.allocator.free(x);
+        const input = try g.fromSlice(u32, ids, &.{@intCast(ids.len)});
+        for ([_]bool{ false, true }) |wide| {
+            errdefer std.debug.print("{d} experts, {d} rows, wide {}\n", .{ experts_n, rows, wide });
+            route.scan_wide = wide;
+            var got = (try route.moePrefillRoutePack(g.s, input, topk, @intCast(experts_n))) orelse return error.Declined;
+            defer got.deinit();
+            for ([_]l.Array{ got.inverse, got.sorted, got.lhs }, want) |x, y| {
+                try kit.mlx_ops.eval(x);
+                try t.expectEqualSlices(u32, y, kit.mlx.mlx_array_data_uint32(x).?[0..y.len]);
+            }
+        }
+    };
+}
+
+test "hy41_tp gpu experts: a prompt's rows keep their words with the products made beside the router" {
+    try tk.needNax();
+    var b = try Block.init(4);
+    defer b.host.deinit();
+    defer experts.products_first = false;
+    const most = 700;
+    const h = try b.host.normal(most * hidden, 1);
+    const ids = try picks(&b.host, most, bank);
+    const wts = try b.host.alloc(f32, most * topk);
+    for (wts) |*v| v.* = 0.1 + 0.3 * b.host.prng.random().float(f32);
+    for ([_]usize{ round_rows, round_rows + 1, 500, most }) |rows| {
+        var g = l.Graph.init(t.allocator, tk.stream());
+        defer g.deinit();
+        const w = try b.weights(&g);
+        experts.products_first = false;
+        const want = try some(&g, &w, h, ids, wts, 0, rows, false);
+        experts.products_first = true;
+        try t.expectEqualSlices(u16, want, try some(&g, &w, h, ids, wts, 0, rows, false));
+    }
+}
+
 /// `m`'s scales as MLX's `quantize` makes them: the bias over -7 to -15. With `odd`, one group of 97 keeps its own and one of 89 is all zeros.
 fn quantised(host: *tk.Host, m: *tk.Matrix, odd: bool) u32 {
     var apart: u32 = 0;

@@ -568,12 +568,19 @@ pub fn behindShared(g: *Graph, latent: Array, shared: Array) !Array {
     return if (kit.mlx_ops.shape(latent)[0] == 1) after(g, latent, &.{shared}) else latent;
 }
 
+/// Whether `half` has a prompt's two products of `h` made beside the router's last launch. Else MLX encodes the latent one behind the sort of
+/// the picks and the shared one beside the experts' second product. Same words.
+pub var products_first = false;
+
 /// This rank's part of the block's output before its norm, BF16 `[R, hidden]`; the ranks' parts add up to it. `h` BF16 `[R, hidden]`, `to`
 /// names no expert twice in a row. `apart`: each row is another request's. Null where `refusal` names a reason.
 pub fn half(g: *Graph, w: *const Weights, h: Array, to: Route, apart: bool) !?Array {
     if (refusal(g.s, w, h, to.ids, to.weights) != null) return null;
-    const beside = try w.shared.times(g, h, 8);
-    const sum = (try joined(g, w, try behindShared(g, try w.latent.times(g, h, 8), beside), beside, to, apart)) orelse return null;
+    // The latent rows, the shared expert's inner numbers, the picks.
+    var in = [_]Array{ try w.latent.times(g, h, 8), try w.shared.times(g, h, 8), to.ids };
+    if (products_first and kit.mlx_ops.shape(h)[0] > planned) try @import("../rows.zig").together(g, &in, &.{});
+    const picks: Route = .{ .ids = in[2], .weights = to.weights, .twice = to.twice };
+    const sum = (try joined(g, w, try behindShared(g, in[0], in[1]), in[1], picks, apart)) orelse return null;
     if (try w.close.ringing(g, sum)) |y| return y;
     return try w.close.times(g, sum, 8);
 }
