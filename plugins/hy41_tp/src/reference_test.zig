@@ -524,6 +524,10 @@ test "hy41_tp: a pack in the release's types caches in BF16, and its streams and
 }
 
 test "hy41_tp: at the release's widths the kernels of attention, index, experts, streams and Engram tables miss only the GPU" {
+    // The way back from blocks computes at once; from ordinary rows it stays a graph.
+    const readers = @import("fast/experts.zig");
+    readers.test_one = false;
+    defer readers.test_one = null;
     var b: Bench = undefined;
     try b.open(.{ .bits = 4, .released = true, .wide = true }, null, null);
     defer b.close();
