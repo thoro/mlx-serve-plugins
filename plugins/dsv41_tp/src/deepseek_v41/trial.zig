@@ -9,6 +9,8 @@ pub const Form = enum(u4) {
     base = 0, // Required marker in every trial mask.
     /// Each span's attention sum of a pass that runs whole on both Macs goes on the link as soon as the span is built (`dsv41.sendsSpanSums`).
     span_sums = 1,
+    /// A prompt's first chunk whose Engram rows the page cache lacks runs whole all the same (`dsv41.firstWhole`): prices the lead.
+    no_lead = 7,
     dummy = 15,
 };
 
