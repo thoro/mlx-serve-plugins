@@ -9,8 +9,14 @@ const bank = @import("fast/experts.zig");
 const ff = @import("experts.zig");
 const Config = @import("../config.zig").Config;
 
+/// An option that is off until it is asked for.
 pub fn requested(value: ?[]const u8) bool {
     return std.mem.eql(u8, value orelse return false, "1");
+}
+
+/// `HY41TP_READ_ONCE`: on, but for `0`.
+pub fn wanted(value: ?[]const u8) bool {
+    return !std.mem.eql(u8, value orelse return true, "0");
 }
 
 pub const max_rows = 2560;
@@ -67,7 +73,8 @@ pub fn products(g: *Graph, cfg: *const Config, m: *const ff.Experts, x: A, y: A)
     return pair;
 }
 
-test "hy41_tp read once: opt in only with a literal one" {
+test "hy41_tp read once: on but for a zero, the shared index off but for a one" {
+    try std.testing.expect(wanted(null) and wanted("1") and !wanted("0"));
     try std.testing.expect(!requested(null));
     for ([_][]const u8{ "", "0", "01", "yes", "1 " }) |v| try std.testing.expect(!requested(v));
     try std.testing.expect(requested("1"));
