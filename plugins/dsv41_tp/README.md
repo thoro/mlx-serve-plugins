@@ -125,8 +125,13 @@ Set them in the environment of **both** processes, with the same value. A load w
 | Setting | Default | What it does |
 |---|---|---|
 | `DSV41TP_EXPERT_VOTE` | off | Trades quality for speed when many requests run together, see below |
-| `DSV41TP_RIDE_ROUNDS` | `1` | The last piece of a prompt carries a round of the writers. Beside steady long prompts they write 4.5 % more tokens (1.4 to 7.6), and the prompt's first word comes 73 ms later. `0` turns it off |
+| `DSV41TP_RIDE_ROUNDS` | `1` | While someone else's long text prompt is being read, your reply can advance after each pass (about 3 seconds per full pass on our pair). Older servers can advance it only during the last pass. Set `0` on both Macs to disable this. |
 | `DSV41TP_HEAD_8BIT` | off | `1` takes the tokens from a copy of the vocabulary head rounded to 8 bits. Lossy; the log says so |
+
+With `--prefill-decode-share 0 --boundary-admit` on the server, a short question can also start
+between passes of a long text prompt. This needs a matching server and plugin on both Macs.
+The server admits up to four requests with at most 1,024 uncached tokens each. It stops starting
+requests once they have used a tenth of the preceding pass. A request already running can finish.
 
 **The vote is lossy.** Rounds of 33 rows and more read fewer experts, and a reply then depends on the requests it shares
 a round with. A row is one token of one request, a draft included.

@@ -10,6 +10,8 @@ const decode = @import("decode.zig");
 const nax = @import("moe_nax.zig");
 const round_forms = @import("../round_forms.zig");
 const testing = std.testing;
+const trial = @import("../trial.zig");
+const trunk = @import("../trunk.zig");
 
 const A = mlx.mlx_array;
 
@@ -140,6 +142,7 @@ pub const Kernel = struct {
     blocks: mlx.mlx_fast_metal_kernel,
     blocks_roped: mlx.mlx_fast_metal_kernel,
     codes_roped: mlx.mlx_fast_metal_kernel,
+    four: bool = false,
     // The exact layout test compares the kept weight's two layouts with the same product.
     reference_kept: if (@import("builtin").is_test) bool else void = if (@import("builtin").is_test) false else {},
 
@@ -166,6 +169,29 @@ pub const Kernel = struct {
         for ([_]mlx.mlx_fast_metal_kernel{ self.codes, self.codes_joined, self.dense, self.dense_roped, self.blocks, self.blocks_roped, self.dense_slim, self.codes_roped }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
     }
 
+    /// Standalone wide trunk only. Four sums instead of two can change BF16 rounding.
+    pub fn startParts(self: *Kernel, rows: usize, hosted: bool) ?*Kernel {
+        if (!trial.enabled(.wide_parts, false) or hosted or !round_forms.wide() or rows < 97 or rows > 193) return null;
+        self.four = true;
+        return self;
+    }
+
+    pub fn endParts(self: *Kernel) void {
+        self.four = false;
+    }
+
+    fn queryFour(self: Kernel, p: Shape, copied: bool) bool {
+        return self.four and copied and p.k == 5120 and p.n == 1792 and p.rows >= 129 and p.rows <= 160;
+    }
+
+    fn outputFour(self: Kernel, p: Shape) bool {
+        if (!self.four or p.k != 4096 or p.rows < 97 or p.rows > 193) return false;
+        if (p.groups == 4 and p.n == 1024) return p.rows >= 129;
+        // The 128-row B product loses 10 us at four parts. Keep two
+        // through that interval and again beyond the measured 160-row win.
+        return p.groups == 1 and p.n == 5120 and (p.rows <= 112 or (p.rows >= 129 and p.rows <= 160));
+    }
+
     /// The kernel of a bf16 weight with K in `split` parts.
     fn bf16(self: Kernel, split: usize) mlx.mlx_fast_metal_kernel {
         return if (split == 8) self.dense_slim else self.dense;
@@ -179,6 +205,11 @@ pub const Kernel = struct {
 
     /// The router's f32 logits of the bf16 rows `x` over the bf16 weight `w`, or null where the launch does not serve them.
     pub fn router(self: Kernel, sc: *dsv41.Scope, w: A, x: A) !?A {
+        const s = mlx.getShape(x);
+        if (s.len == 2 and s[1] == 5120 and trunk.routerInEight(@intCast(s[0])) and std.mem.eql(c_int, mlx.getShape(w), &.{ 384, 5120 })) {
+            // Rows that `longForm` leaves to four parts; the compressor stays there.
+            return denseRows(self.dense_slim, sc, w, x, 56, 8, .float32);
+        }
         const split = longSplit(x);
         return denseRows(self.bf16(split), sc, w, x, least_router, split, .float32);
     }
@@ -195,6 +226,11 @@ pub const Kernel = struct {
         const s = mlx.getShape(x);
         if (s.len != 2) return null;
         const p = shapeOf(l.kept, x, least_query, keptSplit(@intCast(s[1]), @intCast(s[0]))) orelse return null;
+        if (self.queryFour(p, l.blocks.ctx != null)) {
+            const y = try denseRows(self.blocks, sc, l.blocks, x, least_query, 4, .bfloat16) orelse return null;
+            trial.note(.wide_parts);
+            return y;
+        }
         const new = inBlocks(l, p.k, p.rows);
         return denseRows(if (new) self.blocks else self.dense, sc, if (new) l.blocks else l.kept, x, least_query, p.split, .bfloat16);
     }
@@ -242,9 +278,13 @@ pub const Kernel = struct {
     pub fn apply(self: Kernel, sc: *dsv41.Scope, l: *const dsv41.Lin, x: A) !?A {
         const s = mlx.getShape(x);
         if (mlx.mlx_array_dtype(x) != .bfloat16) return null;
-        const p = codesShape(l, s) orelse return null;
+        var p = codesShape(l, s) orelse return null;
+        const four = self.outputFour(p);
+        if (four) p.split = 4;
         const h = try sc.astype(try sc.reshape(x, &.{ ci(p.groups), ci(p.rows), ci(p.k) }), .float16);
-        return try launch(self.codes, sc, &.{ h, l.w, l.s }, s.len, .bfloat16, p);
+        const y = try launch(self.codes, sc, &.{ h, l.w, l.s }, s.len, .bfloat16, p);
+        if (four) trial.note(.wide_parts);
+        return y;
     }
 
     /// The numbers `both` reads a row and group of `a`, or null where it does not serve `rows` rows of `a` and then `b`.
@@ -259,15 +299,40 @@ pub const Kernel = struct {
 
     /// `b` over `a` over the half rows `x` `[groups, rows, k]` (`bothServes`): `apply` twice, without the copies between the two.
     pub fn both(self: Kernel, sc: *dsv41.Scope, a: *const dsv41.Lin, b: *const dsv41.Lin, x: A) !A {
-        const p = codesShape(a, mlx.getShape(x)) orelse return error.WideDeclined;
+        var p = codesShape(a, mlx.getShape(x)) orelse return error.WideDeclined;
         const n = p.groups * p.n;
-        const q = codesShape(b, &.{ ci(p.rows), ci(n) }) orelse return error.WideDeclined;
+        var q = codesShape(b, &.{ ci(p.rows), ci(n) }) orelse return error.WideDeclined;
+        const first = self.outputFour(p);
+        const second = self.outputFour(q);
+        if (first) p.split = 4;
+        if (second) q.split = 4;
         const y = try launch(self.codes_joined, sc, &.{ x, a.w, a.s }, 2, .float16, p);
-        return launch(self.codes, sc, &.{ try sc.reshape(y, &.{ 1, ci(p.rows), ci(n) }), b.w, b.s }, 2, .bfloat16, q);
+        const out = try launch(self.codes, sc, &.{ try sc.reshape(y, &.{ 1, ci(p.rows), ci(n) }), b.w, b.s }, 2, .bfloat16, q);
+        if (first or second) trial.note(.wide_parts);
+        return out;
+    }
+
+    /// One tile of a grouped step. A blocked kernel writes all groups side by side,
+    /// the ordinary kernel writes one ungrouped product. Keep apply's width limit intact.
+    pub fn few(sc: *dsv41.Scope, kernel: mlx.mlx_fast_metal_kernel, l: *const dsv41.Lin, x: A, split: usize, blocked: bool) !?A {
+        if (mlx.mlx_array_dtype(x) != .bfloat16 or (split != 2 and split != 8)) return null;
+        const s = mlx.getShape(x);
+        if (s.len != (if (blocked) @as(usize, 3) else 2)) return null;
+        var p = codesFrom(l, s, 5) orelse return null;
+        if (p.rows >= least or p.k % (128 * split) != 0) return null;
+        const w = if (blocked) l.blocks else l.w;
+        if (w.ctx == null or !std.mem.eql(c_int, mlx.getShape(w), mlx.getShape(l.w))) return null;
+        p.split = split;
+        const h = try sc.astype(try sc.reshape(x, &.{ ci(p.groups), ci(p.rows), ci(p.k) }), .float16);
+        return try launch(kernel, sc, &.{ h, w, l.s }, 2, .bfloat16, p);
     }
 
     /// What `l` over rows of shape `s` takes, or null where the launch does not serve it.
     fn codesShape(l: *const dsv41.Lin, s: []const c_int) ?Shape {
+        return codesFrom(l, s, least);
+    }
+
+    fn codesFrom(l: *const dsv41.Lin, s: []const c_int, from: usize) ?Shape {
         const w = mlx.getShape(l.w);
         if (l.s.ctx == null or l.b.ctx != null or l.qp.mode != .mxfp8 or l.qp.bits != 8 or l.qp.group_size != 32) return null;
         if (s.len != w.len or (s.len != 2 and s.len != 3)) return null;
@@ -275,7 +340,7 @@ pub const Kernel = struct {
         const k: usize = @intCast(s[s.len - 1]);
         const n: usize = @intCast(w[w.len - 2]);
         const groups: usize = if (s.len == 3) @intCast(s[0]) else 1;
-        if (rows < least or rows > most or k % 128 != 0 or n % 32 != 0 or w[w.len - 1] != ci(k / 4)) return null;
+        if (rows < from or rows > most or k % 128 != 0 or n % 32 != 0 or w[w.len - 1] != ci(k / 4)) return null;
         if (s.len == 3 and w[0] != s[0]) return null;
         return .{ .groups = groups, .rows = rows, .k = k, .n = n, .split = splitOf(k, rows) };
     }
@@ -521,4 +586,192 @@ test "wide proj: the router's logits and the compressor's rows match an f32 prod
             try testing.expect(e.worst < 0.001);
         }
     };
+}
+
+test "wide proj: a round's router in eight parts, logits to rounding and six ordered picks" {
+    const previous = round_forms.enter(28);
+    defer round_forms.leave(previous);
+    const metal = mlx.metalKernelsAvailable() and !mlx.virtualGpu() and @import("mlx_serve").mlx_device.naxAvailable();
+    const s = if (metal) mlx.gpuStream() else mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var m: dsv41.Dsv41Model = undefined;
+    m.batch = .{ .wide_proj = if (metal) try Kernel.build() else std.mem.zeroes(Kernel) };
+    defer if (metal) m.batch.wide_proj.?.deinit();
+    if (metal) {
+        m.gate_kernel = try dsv41.buildKernel("dsv41tp_gate", &.{ "x", "w" }, &.{"logits"}, dsv41.GATE_SOURCE, "");
+        m.route_kernel = try dsv41.buildKernel("dsv41tp_route", &.{ "logits", "bias", "scal" }, &.{ "idx", "wts" }, dsv41.ROUTE_SOURCE, "");
+    }
+    defer if (metal) {
+        _ = mlx.mlx_fast_metal_kernel_free(m.gate_kernel);
+        _ = mlx.mlx_fast_metal_kernel_free(m.route_kernel);
+    };
+    m.cfg.router_scaling_factor = 1.5;
+    m.cfg.moe_route_norm = true;
+    const old = decode.stand_in;
+    defer decode.stand_in = old;
+    decode.stand_in = if (metal) null else &struct {
+        fn stand(ins: []const A, _: []const u8, shape: []const c_int, dt: mlx.mlx_dtype, stream: mlx.mlx_stream) !A {
+            try testing.expectEqual(.float32, dt);
+            try testing.expectEqualSlices(c_int, &.{ 1, shape[0], 5120 }, mlx.getShape(ins[0]));
+            try testing.expectEqualSlices(c_int, &.{ 384, 5120 }, mlx.getShape(ins[1]));
+            try testing.expectEqual(384, shape[1]);
+            var sc = dsv41.Scope.init(testing.allocator, stream);
+            defer sc.deinit();
+            return sc.out(try sc.zeros(shape, dt));
+        }
+    }.stand;
+    var held = dsv41.Scope.init(testing.allocator, s);
+    defer held.deinit();
+    var ly: dsv41.Layer = undefined;
+    ly.top_k = 6;
+    ly.gate_w = if (metal) try held.astype(try held.mul(try inputs(&held, 1, 384, 5120), try held.f(0.03125)), .bfloat16) else try held.zeros(&.{ 384, 5120 }, .bfloat16);
+    ly.gate_bias = try held.zeros(&.{ 1, 384 }, .float32);
+    for ([_]usize{ 55, 56, 64, 80, 81, 82, 88, 95, 96, 128, 129, 193, 384, 385 }) |r| {
+        var sc = dsv41.Scope.init(testing.allocator, s);
+        defer sc.deinit();
+        const x = if (metal) try sc.op1(mlx.mlx_negative, try inputs(&sc, 1, r, 5120)) else try sc.zeros(&.{ ci(r), 5120 }, .bfloat16);
+        const k = m.batch.wide_proj.?;
+        const ref = if (metal) try dsv41.gateRows(&sc, &m, &ly, x) else A{ .ctx = null };
+        const saved = trunk.enter(28, r, false);
+        defer trunk.leave(saved);
+        const ran = r >= 56 and r <= 95;
+        try testing.expectEqual(null, try k.router(&sc, ly.gate_w, try sc.astype(x, .float32)));
+        const got = try k.router(&sc, ly.gate_w, x);
+        try testing.expectEqual(ran or (r >= least_router and r <= most), got != null);
+        if (!metal or !ran) continue;
+        const want = try sc.matmul(try sc.astype(x, .float32), try sc.t2(try sc.astype(ly.gate_w, .float32)));
+        const err = try nax.compare(&sc, want, got.?, r, 384);
+        try testing.expect(err.worst < 0.0001 and err.control > 0.5);
+        const before = try dsv41.routeFrom(&sc, &m, &ly, ref);
+        const after = try dsv41.routeFrom(&sc, &m, &ly, got.?);
+        try checkWords(&sc, before.idx, after.idx);
+        try testing.expect((try nax.compare(&sc, before.wts, after.wts, r, 6)).worst < 0.0001);
+    }
+}
+
+fn agreeParts(_: trial.Words) !void {}
+
+fn installParts() !void {
+    _ = trial.begin("1");
+    try trial.begins(&.{ 1, trial.magic[0], trial.magic[1], 1010, 0, 1, trial.bit(.base) | trial.bit(.wide_parts) }, 0, agreeParts);
+}
+
+test "wide proj: trial four-part widths only in a standalone wide trunk with the right copy" {
+    defer _ = trial.begin(null);
+    const previous = round_forms.enter(32);
+    defer round_forms.leave(previous);
+    var k = std.mem.zeroes(Kernel);
+    _ = trial.begin("1");
+    try testing.expect(k.startParts(144, false) == null);
+    try installParts();
+    for ([_]usize{ 1, 2, 4, 8, 28, 32 }) |writers| {
+        const old = round_forms.enter(writers);
+        defer round_forms.leave(old);
+        trial.round(writers);
+        for (1..most + 1) |r| {
+            try testing.expect(k.startParts(r, true) == null);
+            try testing.expect(!k.four);
+            const entered = k.startParts(r, false);
+            defer if (entered) |v| v.endParts();
+            const wide = writers > 4;
+            const q: Kernel.Shape = .{ .groups = 1, .n = 1792, .k = 5120, .rows = r, .split = 2 };
+            try testing.expect(!k.queryFour(q, false));
+            try testing.expectEqual(wide and r >= 129 and r <= 160, k.queryFour(q, true));
+            try testing.expectEqual(wide and r >= 129 and r <= 193, k.outputFour(.{ .groups = 4, .n = 1024, .k = 4096, .rows = r, .split = 2 }));
+            try testing.expectEqual(wide and ((r >= 97 and r <= 112) or (r >= 129 and r <= 160)), k.outputFour(.{ .groups = 1, .n = 5120, .k = 4096, .rows = r, .split = 2 }));
+            try testing.expect(!k.queryFour(.{ .groups = 1, .n = 16384, .k = 1280, .rows = r, .split = 1 }, true));
+            try testing.expectEqual(0, trial.observed.took);
+        }
+    }
+}
+
+test "wide proj: trial Q/KV and both outputs at the four-part boundaries against release and F32 with displaced rows" {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !@import("mlx_serve").mlx_device.naxAvailable()) return error.SkipZigTest;
+    defer _ = trial.begin(null);
+    try installParts();
+    const previous = round_forms.enter(32);
+    defer round_forms.leave(previous);
+    const s = mlx.gpuStream();
+    defer _ = mlx.mlx_stream_free(s);
+    var k = try Kernel.build();
+    defer k.deinit();
+    for ([_]Case{ .{ .n = 1792, .k = 5120 }, .{ .groups = 4, .n = 1024, .k = 4096 }, .{ .n = 5120, .k = 4096 } }) |p| {
+        var pool = dsv41.Scope.init(testing.allocator, s);
+        defer pool.deinit();
+        var l = try weights(&pool, p.groups, p.n, p.k);
+        const query = p.k == 5120;
+        if (query) {
+            l.kept = try l.dense(&pool, .bfloat16);
+            l.blocks = try blocksOf(&pool, l.kept);
+        }
+        const dense = try l.dense(&pool, .float32);
+        const wt = if (p.groups > 1) try pool.transpose(dense, &.{ 0, 2, 1 }) else try pool.t2(dense);
+        for ([_]usize{ 96, 97, 112, 113, 116, 128, 129, 160, 161, 192, 193, 194 }) |r| {
+            var sc = dsv41.Scope.init(testing.allocator, s);
+            defer sc.deinit();
+            trial.round(32);
+            const x = try inputs(&sc, p.groups, r, p.k);
+            const ref = try sc.matmul(try sc.astype(x, .float32), wt);
+            const plain = (if (query) try k.kept(&sc, &l, x) else try k.apply(&sc, &l, x)) orelse return error.WideDeclined;
+            try testing.expectEqual(0, trial.observed.took);
+            const active = k.startParts(r, false);
+            defer if (active) |v| v.endParts();
+            const got = (if (query) try k.kept(&sc, &l, x) else try k.apply(&sc, &l, x)) orelse return error.WideDeclined;
+            const ran = if (query) r >= 129 and r <= 160 else if (p.groups == 4) r >= 129 and r <= 193 else (r >= 97 and r <= 112) or (r >= 129 and r <= 160);
+            try testing.expectEqual(if (ran) trial.bit(.wide_parts) else 0, trial.observed.took);
+            if (!ran) try checkWords(&sc, plain, got);
+            for ([_]A{ ref, plain }) |want| {
+                try testing.expectEqualSlices(c_int, mlx.getShape(want), mlx.getShape(got));
+                const e = try nax.compare(&sc, want, got, p.groups * r, p.n);
+                try testing.expect(e.control > 0.5 and e.worst < 0.01);
+            }
+        }
+    }
+}
+
+test "wide proj: trial joined heads count only actual launches and match both products" {
+    defer _ = trial.begin(null);
+    try installParts();
+    const previous = round_forms.enter(32);
+    defer round_forms.leave(previous);
+    const metal = mlx.metalKernelsAvailable() and !mlx.virtualGpu() and @import("mlx_serve").mlx_device.naxAvailable();
+    const s = if (metal) mlx.gpuStream() else mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var k = if (metal) try Kernel.build() else std.mem.zeroes(Kernel);
+    defer if (metal) k.deinit();
+    const old = decode.stand_in;
+    defer decode.stand_in = old;
+    // On CPU take the real dispatch and validate its grid inputs and both output shapes.
+    decode.stand_in = if (metal) null else &struct {
+        fn stand(ins: []const A, text: []const u8, shape: []const c_int, dt: mlx.mlx_dtype, stream: mlx.mlx_stream) !A {
+            try testing.expectEqualStrings("wide product", text);
+            try testing.expectEqual(3, ins.len);
+            const joined = dt == .float16;
+            try testing.expectEqualSlices(c_int, &.{ if (joined) 4 else 1, shape[0], 4096 }, mlx.getShape(ins[0]));
+            try testing.expectEqualSlices(c_int, &.{ shape[0], if (joined) 4096 else 5120 }, shape);
+            var sc = dsv41.Scope.init(testing.allocator, stream);
+            defer sc.deinit();
+            return sc.out(try sc.zeros(shape, dt));
+        }
+    }.stand;
+    var bank = dsv41.Scope.init(testing.allocator, s);
+    defer bank.deinit();
+    const a = try weights(&bank, 4, 1024, 4096);
+    const b = try weights(&bank, 1, 5120, 4096);
+    for ([_]usize{ 96, 97, 112, 113, 128, 129, 160, 161, 192, 193, 194 }) |r| {
+        var sc = dsv41.Scope.init(testing.allocator, s);
+        defer sc.deinit();
+        trial.round(32);
+        const active = k.startParts(r, false);
+        defer if (active) |v| v.endParts();
+        const x = if (metal) try inputs(&sc, 4, r, 4096) else try sc.zeros(&.{ 4, ci(r), 4096 }, .bfloat16);
+        const y = try k.both(&sc, &a, &b, try sc.astype(x, .float16));
+        const ran = (r >= 97 and r <= 112) or (r >= 129 and r <= 193);
+        try testing.expectEqual(if (ran) trial.bit(.wide_parts) else 0, trial.observed.took);
+        if (metal) {
+            const oa = try k.apply(&sc, &a, x) orelse return error.WideDeclined;
+            const ob = try k.apply(&sc, &b, try dsv41.regroupRows(&sc, &.{oa}, false)) orelse return error.WideDeclined;
+            try checkWords(&sc, ob, y);
+        }
+    }
 }

@@ -7,6 +7,8 @@ const log = @import("mlx_serve").log;
 
 pub const Form = enum(u4) {
     base = 0, // Required marker in every trial mask.
+    table_rows = 2, // Check a held table's pages before copying each prompt row.
+    wide_parts = 7, // Four parts of K for selected wide trunk products.
     dummy = 15,
 };
 
@@ -32,6 +34,8 @@ const Schedule = struct {
     rounds_per_block: u32 = 1,
     /// Whether one writer's rounds turn the blocks too.
     lone: bool = false,
+    /// This schedule measures plain and split groups too, including its baseline blocks.
+    groups: bool = false,
     fifth: u32 = 0,
     rounds: u32 = 0,
     prompts: u32 = 0,
@@ -59,7 +63,10 @@ const Schedule = struct {
             .key = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(ids[3..][0 .. n + 3])),
             .now = @intCast(ids[head]),
         };
-        for (s.masks[0..n], ids[head..][0..n]) |*to, v| to.* = @intCast(v);
+        for (s.masks[0..n], ids[head..][0..n]) |*to, v| {
+            to.* = @intCast(v);
+            if (to.* & bit(.wide_parts) != 0) s.groups = true;
+        }
         return true;
     }
 };
@@ -104,7 +111,7 @@ pub fn salt() u64 {
 }
 
 pub fn keeps(n: usize) bool {
-    return st.rounds_per_block != 0 or n <= st.fifth;
+    return st.rounds_per_block != 0 or st.fifth >= 100_000 or n <= st.fifth;
 }
 
 pub const Words = [8]i32;
@@ -140,6 +147,18 @@ pub fn round(n: usize) void {
     st.rounds +%= 1;
 }
 
+/// Calls outside stepRounds have no round-gaps line. Count one group per
+/// host call, even if the batch runs in pieces or retries its table read.
+pub fn otherGroup(slots: usize, hosted: bool) bool {
+    if (!st.groups or hosted or @import("trunk.zig").hosted() or slots < 2) return false;
+    round(slots);
+    return true;
+}
+
+pub fn reportGroup(rank: u32, kind: []const u8, slots: usize) void {
+    log.info("[trial] group: rank={d} kind={s} slots={d} mask=0x{x} block={d} took=0x{x}\n", .{ rank, kind, slots, mask(), block(), observed.took });
+}
+
 /// Actual launches only. A hosted round contributes to the same prompt.
 pub const Observation = struct {
     rows: usize = 0,
@@ -155,6 +174,27 @@ pub fn note(comptime form: Form) void {
     if (form == .base or form == .dummy) @compileError("the marker and dummy have no launch");
     if (listening) observed.took |= st.now & bit(form);
 }
+
+/// A guest can sample its own mask and counters. Resume the outer prompt with its original
+/// mask and cache salt, counting ordinary guest prompts for the next turn of the schedule.
+pub const Saved = struct {
+    const back = @import("table_back.zig");
+    schedule: Schedule,
+    obs: Observation,
+    reads: [2]back.Reads,
+
+    pub fn take() Saved {
+        return .{ .schedule = st, .obs = observed, .reads = .{ back.taken(0), back.taken(1) } };
+    }
+
+    pub fn restore(s: *const Saved) void {
+        const prompts = if (st.controls == s.schedule.controls) st.prompts else s.schedule.prompts;
+        st = s.schedule;
+        st.prompts = prompts;
+        observed = s.obs;
+        for (s.reads, 0..) |r, i| back.count(i, r.ns, r.held, r.filed);
+    }
+};
 
 pub fn finish() void {
     if (listening) observed = .{};
@@ -187,4 +227,79 @@ test "dsv41_tp trial: only a control over 1,000 lets a lone writer's rounds turn
     for (0..5) |_| round(1);
     try t.expectEqual(0, st.rounds);
     try t.expectEqual(1000, st.rounds_per_block);
+}
+
+test "dsv41_tp trial: 100,000 or more keeps chats longer than any length token" {
+    const t = std.testing;
+    defer _ = begin(null);
+    _ = begin("1");
+    for ([_]u32{ 0, 60, 99_999, 100_000, 129_279 }) |limit| {
+        try begins(&.{ 1, magic[0], magic[1], 0, limit, 1, 1 }, 0, agreed);
+        try t.expect(keeps(limit));
+        try t.expectEqual(limit >= 100_000, keeps(limit + 1));
+        try t.expectEqual(limit >= 100_000, keeps(250_000));
+        try t.expectEqual(0, salt());
+    }
+    // With rounds per block, even a small fifth word is a salt.
+    try begins(&.{ 1, magic[0], magic[1], 10, 60, 1, 1 }, 0, agreed);
+    try t.expect(keeps(250_000));
+    try t.expectEqual(60, salt());
+}
+
+test "dsv41_tp trial: table rows needs bit 2 and a launch" {
+    const t = std.testing;
+    defer _ = begin(null);
+    _ = begin("1");
+    try t.expect(!enabled(.table_rows, false));
+    try begins(&.{ 1, magic[0], magic[1], 0, 0, 2, 5, 1 }, 0, agreed);
+    const ids = [_]u32{ 21, 22 };
+    for ([_]u16{ 5, 1 }) |want| {
+        try begins(&ids, 0, agreed);
+        try t.expectEqual(want, mask());
+        try t.expectEqual(want == 5, enabled(.table_rows, false));
+        try t.expectEqual(0, observed.took);
+        note(.table_rows);
+        try t.expectEqual(want & 4, observed.took);
+    }
+}
+
+test "dsv41_tp trial: plain and split groups count the baseline too, only under a grouped schedule" {
+    const t = std.testing;
+    defer _ = begin(null);
+    _ = begin("1");
+    try t.expect(!otherGroup(8, false));
+    try begins(&.{ 1, magic[0], magic[1], 1, 0, 2, 1, 0x8001 }, 0, agreed);
+    try t.expect(!otherGroup(8, false));
+    inline for (.{Form.wide_parts}) |form| {
+        try begins(&.{ 1, magic[0], magic[1], 1010, 0, 2, 1, 1 | bit(form) }, 0, agreed);
+        for (0..21) |i| {
+            try t.expect(!otherGroup(1, false));
+            try t.expect(!otherGroup(8, true));
+            try t.expect(otherGroup(if (i % 2 == 0) 8 else 16, false));
+            try t.expectEqual(i / 10, block());
+            try t.expectEqual(0, observed.took);
+            note(form);
+            try t.expectEqual(if (i / 10 == 1) bit(form) else 0, observed.took);
+        }
+    }
+}
+
+test "dsv41_tp admission between passes: the outer prompt resumes its mask and table reads" {
+    const t = std.testing;
+    defer _ = begin(null);
+    _ = begin("1");
+    try begins(&.{ 1, magic[0], magic[1], 0, 2048, 2, 1, 5 }, 0, agreed);
+    try begins(&.{ 1, 2, 3 }, 0, agreed);
+    _ = Saved.back.taken(0);
+    Saved.back.count(0, 14, 2, 5);
+    const outer = Saved.take();
+    try begins(&.{ 7, 8 }, 0, agreed);
+    try t.expectEqual(5, mask());
+    finish();
+    outer.restore();
+    try t.expectEqual(3, observed.rows);
+    try t.expectEqual(1, mask());
+    try t.expectEqual(14, Saved.back.taken(0).ns);
+    try begins(&.{ 5, 6 }, 0, agreed);
+    try t.expectEqual(1, mask());
 }

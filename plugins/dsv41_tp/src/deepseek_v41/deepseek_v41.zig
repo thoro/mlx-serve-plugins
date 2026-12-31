@@ -7,6 +7,7 @@
 //! copied_from: mlx-serve src/plugins/deepseek_v41/deepseek_v41.zig at 60ae12c3 (trimmed).
 const std = @import("std");
 const trial = @import("trial.zig");
+const pass_trace = @import("pass_trace.zig");
 const builtin = @import("builtin");
 const kernelSource = @import("../kernel_text.zig").source;
 const mlx = @import("mlx_serve").mlx;
@@ -2696,6 +2697,8 @@ pub const Verify = struct {
 const Late = struct { main: A, row: usize };
 
 pub const State = struct {
+    /// Borrowed for the prompt forward only, on the inference thread.
+    pass_marks: ?*pass_trace.Head = null,
     gpa: std.mem.Allocator,
     n: usize = 0,
     layers: []LState,
@@ -3023,20 +3026,26 @@ fn hcMixByG(m: *const Dsv41Model, x: A, hc: *const Hc) bool {
 /// `hcPreNormWide`'s mix kernel: `x`'s mix logits `[L, mix]` f32, which `hcNorm` turns into the split.
 pub fn hcMixWide(sc: *Scope, m: *const Dsv41Model, x: A, hc: *const Hc, eps: A) !A {
     if (hcMixByG(m, x, hc)) return (try hcMixGWith(sc, m, x, hc, eps, null, false)).z;
+    return hcMixTiles(sc, m, x, hc, eps, hc_mix_rows, hcMixCols(dim(hc.fn_w, 0)));
+}
+
+/// One grid over the stream rows and the mix outputs. Changing the grid
+/// leaves each thread's inputs and both levels of the sum in the same order.
+pub fn hcMixTiles(sc: *Scope, m: *const Dsv41Model, x: A, hc: *const Hc, eps: A, rows: usize, cols: usize) !A {
     const L = dim(x, 0);
     const mix = dim(hc.fn_w, 0);
     const tg = m.hc_tg;
-    const cols = hcMixCols(mix);
+    std.debug.assert(mix % cols == 0 and rows * cols <= 32);
     var zv = mlx.mlx_vector_array_new();
     defer _ = mlx.mlx_vector_array_free(zv);
     {
         const cfg = mlx.mlx_fast_metal_kernel_config_new();
         defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &[_]c_int{ ci(L), ci(mix) }, 2, .float32));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(mix / cols * tg), ci((L + hc_mix_rows - 1) / hc_mix_rows), 1));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(mix / cols * tg), ci((L + rows - 1) / rows), 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_thread_group(cfg, ci(tg), 1, 1));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "TG", ci(tg)));
-        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "R", hc_mix_rows));
+        try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "R", ci(rows)));
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_template_arg_int(cfg, "M", ci(cols)));
         const iv = mlx.mlx_vector_array_new_data(&[_]A{ x, hc.fn_w, hc.scale, hc.base, eps }, 5);
         defer _ = mlx.mlx_vector_array_free(iv);
@@ -3149,7 +3158,10 @@ fn hcMixGWith(sc: *Scope, m: *const Dsv41Model, x: A, hc: *const Hc, eps: A, nor
 
 /// The split of a wide layer's mixes: made in the simdgroup sums' launch where that serves, else after `hcMixWide`.
 pub fn hcMixSplitWide(sc: *Scope, m: *const Dsv41Model, x: A, hc: *const Hc, eps: A) !Split {
-    if (hcMixByG(m, x, hc)) return (try hcMixGWith(sc, m, x, hc, eps, null, true)).sp.?;
+    // A mix with the attention norm and a prompt's own crossover stay as they are.
+    const mid = @import("trunk.zig").mixesBySimdgroup(@intCast(dim(x, 0))) and m.hc_tg == 1024 and dim(x, 1) == 4 and
+        dim(x, 2) == 5120 and dim(hc.fn_w, 0) == 24 and mlx.mlx_array_dtype(x) == .bfloat16;
+    if (mid or hcMixByG(m, x, hc)) return (try hcMixGWith(sc, m, x, hc, eps, null, true)).sp.?;
     return hcSplitWide(sc, m, try hcMixWide(sc, m, x, hc, eps), eps);
 }
 
@@ -6865,6 +6877,7 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const 
         try st.hist.append(st.gpa, m.compressedId(ids[0], false));
     }
     const eng_ids = if (late != null) try gpa.alloc(u32, 0) else try engramIds(m, gpa, st, ids, pics.keys.len > 0);
+    if (eng_ids.len > 0) if (st.pass_marks) |times| pass_trace.mark(&times.data, .hashes);
     defer gpa.free(eng_ids);
     const prefetch: ?*engram.Prefetch = if (eng_on and late == null) try engramPrefetch(m, gpa, st, eng_tables, ids, eng_ids, next, eng_owned) else null;
     defer if (prefetch) |pf| {
@@ -6911,7 +6924,7 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const 
         }
     }
 
-    var flight: EngramFlight = .{ .layers = m.engrams };
+    var flight: EngramFlight = .{ .layers = m.engrams, .pass_marks = st.pass_marks };
     defer flight.deinit();
     sp.flight = &flight;
     sp.prefetch = prefetch;
@@ -7018,6 +7031,7 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const 
         try ev.append(gpa, to.*);
     };
     try asyncEvalAll(ev.items);
+    if (st.pass_marks) |times| pass_trace.mark(&times.data, .handed);
     return sc.out(logits);
 }
 
@@ -7074,11 +7088,13 @@ pub fn runLayers(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const 
                 const vec = mlx.mlx_vector_array_new_data(ev.items.ptr, ev.items.len);
                 defer _ = mlx.mlx_vector_array_free(vec);
                 try mlx.check(mlx.mlx_async_eval(vec));
+                if (st.pass_marks) |h| h.layer(li);
                 continue;
             }
             // A decode step's graph takes the host about as long as the GPU
             // takes to run it: hand the layers over as they are built (`handsOver`).
             if (decode) try asyncEvalAll(ev.items) else try evalAll(ev.items);
+            if (st.pass_marks) |h| h.layer(li);
         }
     }
 }
@@ -7263,6 +7279,7 @@ fn runHalfLayers(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const 
         // CED's pooling, the next pass up to its first commit) while the GPU runs it, and MLX orders every reader of
         // its arrays behind it.
         try asyncEvalAll(ev.items);
+        if (st.pass_marks) |h| h.layer(li);
     }
 }
 
@@ -8089,6 +8106,7 @@ fn wideOut(sc: *Scope, m: *Dsv41Model, ly: *const Layer, ob: A, dense_wo_a: ?A, 
 
 /// Only the inference thread touches MLX. Submit in layer order, irrespective of either reader's readiness.
 pub const EngramFlight = struct {
+    pass_marks: ?*pass_trace.Head = null,
     layers: []const EngramLayer,
     all: [engram.MAX_LAYERS]A = @splat(none),
     sent: [engram.MAX_LAYERS]bool = @splat(false),
@@ -8101,7 +8119,9 @@ pub const EngramFlight = struct {
 
     fn send(f: *EngramFlight, pf: *engram.Prefetch, at: usize, ek: usize) !void {
         const gather = clusterHooks().tp_gather orelse return error.DsvTpNotJoined;
+        if (ek == 0) if (f.pass_marks) |h| h.point(&h.before);
         const bytes = try pf.packet(at, ek);
+        if (ek == 0) if (f.pass_marks) |h| h.point(&h.after);
         round_gaps.mark(.packet);
         if (ek == 0) if (f.price) |p| p.tell(bytes);
         const mine = mlx.mlx_array_new_data(bytes.ptr, &.{ci(bytes.len)}, 1, .uint8);
@@ -8216,7 +8236,9 @@ pub const Spans = struct {
     fn takeEngram(sp: *const Spans, pf: *engram.Prefetch, layer: usize, k: usize) !engram.Table.Raw {
         const at, const slot = if (sp.grid) |g| .{ g.at, g.slot + (k - g.first) } else .{ sp.p0, k };
         if (!try pf.received(at, layer)) try sp.flight.?.receive(pf, at, layer);
-        return pf.take(at, layer, slot);
+        const rows = try pf.take(at, layer, slot);
+        if (layer == 0) if (sp.flight) |flight| if (flight.pass_marks) |times| pass_trace.mark(&times.data, .table);
+        return rows;
     }
 
     fn bounds(sp: *const Spans, k: usize) [2]usize {
@@ -8636,12 +8658,15 @@ fn sampleRows(m: *const Dsv41Model, hist: []const u32, ids: []const u32) ?[2]usi
 
 /// The rows of a prompt's chunk: past 16384 rows it runs as two wide halves.
 pub const prompt_chunk: usize = 32768;
+/// Short passes for the two-rank test pack.
+pub var test_chunk: usize = 0;
 
 /// Where the prompt chunk at `pos` ends, for a prompt whose first `prefix` ids run in chunks (its last id is a step of
 /// its own). A tail under `ride_rows` joins the last chunk, the first chunk takes a tail of up to half its width, and a
 /// tail too short for the router's regular GEMM runs alone where its chunk would be longer than `prompt_chunk`, or with
 /// `whole_tail` off anywhere. Both ranks cut by this rule alone, and the read-ahead asks it for the next chunk.
 pub fn chunkEnd(m: *const Dsv41Model, pos: usize, prefix: usize) usize {
+    if (builtin.is_test and test_chunk != 0) return @min(pos + test_chunk, prefix);
     const full = @min(pos + prompt_chunk, prefix);
     const merged = if (prefix - full < seq_split.ride_rows) prefix else full;
     const wide = wide_tail.end(pos, prefix, prompt_chunk, merged, wide_tail.Mode.first.bound(pos, prompt_chunk, 2 * seq_split.wide_half_rows));
