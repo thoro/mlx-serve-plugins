@@ -103,7 +103,8 @@ pub fn experts(g: *Graph, cfg: *const Config, m: *const Experts, x: A, batch: *c
     const apart = batch.users == batch.tokens.len;
     const to = try route(g, cfg, m, x, batch.large);
     if (watch) |f| try f(to.ids);
-    const w = m.codes(cfg.swiglu_limit);
+    var w = m.codes(cfg.swiglu_limit);
+    w.submit_gate = batch.own_rows;
     if (try fast.experts.half(g, &w, x, to, apart)) |y| return y;
     declined.note(.experts, fast.experts.refusal(g.s, &w, x, to.ids, to.weights));
     if (!m.blocks_only) return picked(g, cfg, m, x, to);

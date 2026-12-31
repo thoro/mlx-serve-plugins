@@ -236,6 +236,8 @@ pub fn attention(cfg: *const Config, m: *const Attention, g: *Graph, rows: *cons
         o.* = try attend(cfg, g, c, m.kv_b.bits);
     };
     const values = try g.concat(out, 0);
+    // Leave the output projection behind the other half's input exchange.
+    if (rows.own_rows) try kit.mlx_ops.asyncMany(&.{values});
     if (watch) |f| try f(values);
     // The cached rows are tied before this product: behind it the CPU would read their node and not the kernel's array.
     if (rows.tokens.len == 1 and m.out.bits == 8) if (try m.out.codes().ringing(g, try facts.after(g, values, beside))) |y| return y;
