@@ -30,6 +30,7 @@ const expert_vote = @import("expert_vote.zig");
 const dspark = @import("dspark.zig");
 const dkern = @import("decode/decode.zig");
 const narrow = @import("narrow.zig");
+const few_forms = @import("few.zig");
 const group_index = @import("group_index.zig");
 const round_forms = @import("round_forms.zig");
 const early_work = @import("start.zig");
@@ -391,6 +392,7 @@ pub const Step = struct {
     main: [8]A = @splat(none),
     /// Only a whole pass can hand the norm to its next layer.
     mix_wait: bool = false,
+    mix_cols: usize = 0,
     attn_h: A = none,
     topks: [max_rows]A = @splat(none),
     cands: [max_rows]A = @splat(none),
@@ -626,6 +628,10 @@ pub fn verify(m: *Model, gpa: std.mem.Allocator, blocks: []const Block, results:
 
 fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u32, slots: usize, greedy_mask: ?A, plain: ?*const Plain) !A {
     const N = states.len;
+    // The drafter and prompts share the projection handles. Select a layout
+    // only during the eager trunk launches and restore it even on error.
+    const parts = if (m.batch.wide_proj) |*k| k.startParts(N, m.chunk != null) else null;
+    defer if (parts) |k| k.endParts();
     m.ablation = try .rows(gpa, states);
     defer m.ablation.close(gpa);
     var at: [max_rows]usize = undefined;
@@ -668,7 +674,8 @@ fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u
     var b: Step = .{ .slots = slots, .states = states, .at = at[0..N], .sp = &sp, .targets = targets };
     defer b.deinit();
     // A round inside a prompt's chunk hands its layers over in two parts, each with its own launches.
-    b.mix_wait = useMixWait(&m.batch, slots, N, chunk != null);
+    b.mix_cols = few_forms.mixCols(slots, N, m.batch.wide_hc and m.batch.pair_mix, m.chunk != null);
+    b.mix_wait = b.mix_cols != 0 or useMixWait(&m.batch, slots, N, chunk != null);
     if (begun) |g| {
         dsv41.hold(&sp.xs[0], g.x);
         dsv41.hold(&sp.pres[0], g.pre);
@@ -771,12 +778,12 @@ fn canPrepare(m: *const Model, next: usize) bool {
     return true;
 }
 
-fn sumAndMix(sc: *Scope, m: *const Model, local: A, x: A, hc: *const dsv41.Hc, out: *Split) !A {
+fn sumAndMix(sc: *Scope, m: *const Model, local: A, x: A, hc: *const dsv41.Hc, cols: usize, out: *Split) !A {
     // Only the first sibling crosses to the CPU. The second can start the mix
     // behind its flag without reading the sum or waiting for it.
     const pair = try sc.beside(local, x);
     const sum = try dsv41.tpDecodeSum(sc, m, pair[0]);
-    out.* = try dsv41.hcMixSplitWide(sc, m, pair[1], hc, try dsv41.hcEps(sc, m));
+    out.* = try few_forms.mix(sc, m, pair[1], hc, try dsv41.hcEps(sc, m), cols);
     return sum;
 }
 
@@ -858,7 +865,7 @@ fn toExperts(sc: *Scope, m: *Model, b: *Step, li: usize, prepare: bool) ![7]A {
     var sa: Split = undefined;
     const ao = try fusedAttention(sc, m, b, li, x, &sa) orelse try rowAttention(sc, m, b, li, x, &sa);
     const sum = if (b.attn_h.ctx != null)
-        try sumAndMix(sc, m, ao, x, &m.layers[li].hc_attn, &sa)
+        try sumAndMix(sc, m, ao, x, &m.layers[li].hc_attn, b.mix_cols, &sa)
     else
         try dsv41.tpDecodeSum(sc, m, ao);
     return ffnInputs(sc, m, li, x, try ablation.attn(sc, m, li, sum), &sa, b.slots, prepare);
@@ -869,7 +876,7 @@ fn behindExperts(sc: *Scope, m: *const Model, b: *Step, li: usize, ffn: *const [
     const sp = b.sp;
     if (prepare) {
         var sf: Split = undefined;
-        const mixed = try sumAndMix(sc, m, experts, ffn[0], &m.layers[li].hc_ffn, &sf);
+        const mixed = try sumAndMix(sc, m, experts, ffn[0], &m.layers[li].hc_ffn, b.mix_cols, &sf);
         const next = try dsv41.hcExpandNormLaunch(sc, m, ffn[0], mixed, &sf, sf.pre, m.layers[li + 1].attn_norm, try dsv41.hcEps(sc, m));
         dsv41.hold(&sp.xs[0], next.x1);
         dsv41.hold(&sp.pres[0], sf.pre);
@@ -934,7 +941,9 @@ fn qRows(sc: *Scope, m: *const Model, b: *const Step, li: usize, x: A, sa: *Spli
         if (roped) |p| return .{ .h = a[3], .q = p.q, .kv = p.kv, .qr = p.qr, .roped = true };
     }
     var q: [3]A = undefined;
-    try dsv41.runRegion(sc, m, li, .q_rows, &.{a[3]}, &q);
+    if (try few_forms.queries(sc, m, li, a[3], b.slots)) |p| {
+        q = .{ p.q, p.kv, p.qr };
+    } else try dsv41.runRegion(sc, m, li, .q_rows, &.{a[3]}, &q);
     // Submit the first local projections while the CPU prepares the slots' positions.
     if (li == 0 and mlx.streamIsGpu(sc.s)) {
         try dsv41.asyncEvalAll(&q);
@@ -1243,6 +1252,7 @@ fn attnOutRows(sc: *Scope, m: *const Model, li: usize, runs: []const A, slots: u
         const grouped = try sc.transpose(try sc.reshape(heads, &.{ ci(rows), ci(dim(ly.wo_a.w, 0)), -1 }), &.{ 1, 0, 2 });
         if (try rowsOut(sc, m, ly, try dsv41.attnOutA(sc, m, ly, grouped, null, false), slots)) |ao| return ao;
     }
+    if (try few_forms.output(sc, m, li, heads, slots, rows)) |y| return y;
     var ao: [1]A = undefined;
     try dsv41.runRegion(sc, m, li, .attn_out, &.{heads}, &ao);
     return ao[0];
@@ -1521,11 +1531,11 @@ pub fn checkMixWait(b: anytype) !void {
         const a = try dsv41.tpDecodeSum(&sc, m, ao);
         const ff = try dsv41.hcExpandNormLaunch(&sc, m, xs, a, &pa.sp, pa.sp.pre, wf, eps);
         var after_x: Split = undefined;
-        const got_y = try sumAndMix(&sc, m, ex, x, &mixes[0], &after_x);
+        const got_y = try sumAndMix(&sc, m, ex, x, &mixes[0], 0, &after_x);
         const got = try dsv41.hcExpandNormLaunch(&sc, m, x, got_y, &after_x, after_x.pre, wa, eps);
         try dsv41.asyncEvalAll(&.{ got.x1, after_x.pre });
         var after_a: Split = undefined;
-        const got_a = try sumAndMix(&sc, m, ao, got.x1, &mixes[1], &after_a);
+        const got_a = try sumAndMix(&sc, m, ao, got.x1, &mixes[1], 0, &after_a);
         const got_ff = try dsv41.hcExpandNormLaunch(&sc, m, got.x1, got_a, &after_a, after_a.pre, wf, eps);
         try same(&.{ y, sf.pre, sf.post, sf.comb, xs, pa.h, a, pa.sp.pre, pa.sp.post, pa.sp.comb, ff.x1, ff.h }, &.{
             got_y, after_x.pre, after_x.post, after_x.comb, got.x1, got.h, got_a, after_a.pre, after_a.post, after_a.comb, got_ff.x1, got_ff.h,
@@ -1568,7 +1578,8 @@ fn ffnInputs(sc: *Scope, m: *const Model, li: usize, x: A, ao: A, sa: *const Spl
         return out;
     }
     if (narrow.router(N, slots) and mlx.streamIsGpu(sc.s) and try dsv41.ffnPreOne(sc, m, &m.layers[li], x, ao, sa, &out)) return out;
-    if (N > dsv41.region_rows and mlx.streamIsGpu(sc.s)) {
+    // A deferred split must also bypass the compiled FFN region at 16 rows or fewer.
+    if ((defer_mix or N > dsv41.region_rows) and mlx.streamIsGpu(sc.s)) {
         // A wide stage otherwise rebuilds each expanded row for every mix.
         // On the aligned Flash shape the wide mix visits each lane in the same order.
         const ly = &m.layers[li];
