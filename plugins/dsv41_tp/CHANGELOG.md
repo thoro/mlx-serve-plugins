@@ -4,6 +4,12 @@ Newest first. "This version" and "now" mean the version in the chapter's heading
 with 80 GPU cores and 256 GB each. Many of the settings named here are gone: the [README](README.md) has those the plugin still reads.
 Which release holds which version: [the table of releases](../../README.md#which-release-fits-which).
 
+## Changes after 0.7.0
+
+**A short question no longer stops the others.** A prompt of 17 to 255 tokens now carries a round of the writers through its pass, as longer prompts have done since 0.6.21, when 8 requests or more are
+writing. The writers get 3 to 5 % more tokens a second in chats of 16 and 32 users (calculated). The question itself is read 11 to 55 ms later (measured with a trial build of 31 December).
+`DSV41TP_RIDE_ROUNDS=0` on both Macs still switches all such rounds off.
+
 ## Changes from 0.6.21 to 0.7.0
 
 **Every token now comes from the pack's own numbers.** Up to 0.6.21 the load rounded the vocabulary head to 8 bits and chose every token with that copy. It was the only weight that

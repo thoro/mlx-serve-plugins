@@ -18,10 +18,10 @@ pub const Company = if (@hasDecl(abi, "Company")) abi.Company else extern struct
     round: *const fn (ctx: ?*anyopaque) callconv(.c) abi.Verdict,
 };
 
-/// A shorter chunk runs alone: a round inside it would delay a short question's first word.
+/// Shorter chunks use step launches, where no round can join.
 /// Only tests lower these thresholds.
 pub var least_writers: usize = 8;
-pub var least_rows: usize = 256;
+pub var least_rows: usize = 17;
 
 /// What the ranks compare for a setting that is neither 0 nor 1.
 const unknown: u8 = 255;
@@ -120,13 +120,13 @@ test "dsv41_tp ride rounds: on unless set to zero, for many writers and a prompt
     }
 }
 
-test "dsv41_tp ride rounds: at least eight writers and a chunk of at least 256 rows" {
+test "dsv41_tp ride rounds: at least eight writers and a chunk of at least 17 rows" {
     defer set(true);
     for ([_]bool{ true, false }) |allow| {
         set(allow);
         for ([_]usize{ 0, 7, 8, 28 }) |writers| {
             for ([_]usize{ 0, 1, 16, 17, 18, 192, 255, 256, 3000 }) |rows| {
-                try std.testing.expectEqual(allow and writers >= 8 and rows >= 256, asks(writers, rows));
+                try std.testing.expectEqual(allow and writers >= 8 and rows >= 17, asks(writers, rows));
             }
         }
     }
