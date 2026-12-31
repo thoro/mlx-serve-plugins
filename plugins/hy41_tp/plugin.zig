@@ -68,6 +68,8 @@ pub const Model = struct {
     /// Whether both ranks reported their draw readiness and trial participation.
     asked: bool = false,
     draw_ready: bool = false,
+    /// The bytes that this rank has room for to add latent rows, until the first forward: 0 where it has none, or not the pack for it.
+    latent: u64 = 0,
 
     /// Which way the experts are read, for either pack, as the calls themselves choose it; for a pack without loss also what the 4-bit one has
     /// and it has not. Behind `makeTexts`, which finds out whether Metal takes the texts.
@@ -87,7 +89,7 @@ pub const Model = struct {
             if (once > 0) "in one launch" else "each for itself",
             if (once > 0) once else @as(c_int, fast.experts.max_rows),
         });
-        if (e.lossless != null) kit.log.info("hy41_tp: not on this pack: vectors for 5 rows of one request, latent rows on the link for a prompt of 385 to 959 (1.1 GB more a Mac); trial bits 3, 4 and 7 change nothing\n", .{});
+        if (e.lossless != null) kit.log.info("hy41_tp: not on this pack: vectors for 5 rows of one request, latent rows on the link for a prompt of 385 to 959 (1.1 GB more a Mac); trial bits 3, 4 and 8 change nothing\n", .{});
     }
 
     /// Has Metal compile the kernels that one row's step launches with its lengths as constants: here, and in no reply. Where it cannot, such steps keep
@@ -314,6 +316,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
     };
     const ceiling = kit.system.deviceWorkingSet();
     bill.copied.store(copies.given(c, &held, ceiling), .monotonic);
+    if (copies.latent == .on) m.latent = held.latent;
     launch.warms = true;
     // The wholes that halves were cut from stay in MLX's pool otherwise, at sizes no forward asks for.
     try mlx.check(mlx.mlx_clear_cache());
@@ -348,6 +351,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
     if (copies.head == .on) {
         kit.log.info("hy41_tp: the head a second time in 4 bits: on, {d} MB, made in {d} ms\n", .{ held.head / 1_000_000, ms });
     } else kit.log.info("hy41_tp: the head a second time in 4 bits: {t}, every token comes from the whole head\n", .{copies.head});
+    if (copies.latent != .unused and !held.lossless) kit.log.info("hy41_tp: the shared expert whole, for a prompt's sums of latent rows: {t}, {d} MB\n", .{ copies.latent, m.latent / 1_000_000 });
     if (m.base.weights.head.bits == 0 and kit.mlx_ops.dtype(m.base.weights.head.w) == .bfloat16) {
         kit.log.info("hy41_tp: BF16 vocabulary head from pack, +0 MB\n", .{});
     } else kit.log.info("hy41_tp: BF16 vocabulary head beside codes (trial bit 3): {t}, +{d} MB\n", .{ copies.bf16, if (copies.bf16 == .on) held.expanded / 1_000_000 else 0 });
@@ -366,8 +370,8 @@ pub fn loadWord(one: bool, kind: config.Kind) i32 {
     return @as(i32, @bitCast(tag)) | (if (one) one_flag else 0) | (if (kind == .lossless) kind_flag else 0);
 }
 
-/// Only ask about the draw kernels after both loads succeeded.
-fn agree(m: *Model) !void {
+/// Only ask about the draw kernels after both loads succeeded. Makes what both ranks have room for from the halves they hold.
+pub fn agree(m: *Model) !void {
     m.asked = true;
     errdefer m.asked = false;
     var both = trial.wanted();
@@ -378,7 +382,8 @@ fn agree(m: *Model) !void {
     defer g.deinit();
     const ready = 1;
     const listens = 2;
-    const local: i32 = (if (m.draw_ready) @as(i32, ready) else 0) | (if (both) @as(i32, listens) else 0);
+    const latent = 4;
+    const local: i32 = (if (m.draw_ready) @as(i32, ready) else 0) | (if (both) @as(i32, listens) else 0) | (if (m.latent > 0) @as(i32, latent) else 0);
     const all = try weights.exchanged(&g, m.base.tp, try g.fromSlice(i32, &.{local}, &.{1}));
     try kit.mlx_ops.eval(all);
     var common = local;
@@ -386,9 +391,14 @@ fn agree(m: *Model) !void {
     forms.agreed = true;
     forms.draw_ready = common & ready != 0;
     both = common & listens != 0;
-    if (!both) return;
-    try trunk.holdWholes(m.arena.allocator(), &m.weights, m.base.tp, &m.base.weights);
-    try mlx.check(mlx.mlx_clear_cache());
+    if (common & latent != 0) {
+        try trunk.holdWholes(m.arena.allocator(), &m.weights, m.base.tp, &m.base.weights);
+        try mlx.check(mlx.mlx_clear_cache());
+    } else if (m.latent > 0) {
+        kit.log.info("hy41_tp: no sums of latent rows, the other Mac has no room for them\n", .{});
+        _ = bill.copied.fetchSub(m.latent, .monotonic);
+        m.latent = 0;
+    }
 }
 
 fn unload(mp: *anyopaque) callconv(.c) void {

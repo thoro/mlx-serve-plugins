@@ -2,11 +2,11 @@
 //! rank then needs the shared expert whole. The half it lacks today, and that expert's own last product, run while the sum is on the link; behind
 //! the sum stands the routed experts' last product alone. In rounds that product takes longer than the bytes it saves (one M5 Ultra, us a layer: +44
 //! at 116 rows, -26 at 400, -56 at 512, -121 at 905). A pass in two halves has the other half's work there already.
-//! Another rounding. For the trial's lever `latent_sum`, whose load holds the matrices for it: 0.6 GB a Mac.
+//! Another rounding. The pair of 31 December, ms to the first token behind 33,000 kept: -3.7 at 500 new, -6.7 at 900. The matrices for it take
+//! 0.6 GB a Mac (`bill.Copies.latent`).
 
 const std = @import("std");
 const kit = @import("mlx_serve");
-const trial = @import("trial.zig");
 const weights = @import("weights.zig");
 
 const A = kit.mlx.mlx_array;
@@ -14,7 +14,6 @@ const Graph = kit.mlx_ops.Graph;
 const Matrix = weights.Matrix;
 const shape = kit.mlx_ops.shape;
 
-pub var on = false;
 /// The sums made so.
 pub var ran: usize = 0;
 /// The fewest rows: more than any round has. Only a test moves it.
@@ -58,9 +57,8 @@ pub const Whole = struct {
     }
 };
 
-/// The bytes that a trial's load keeps beside the `part` bytes it has of the pack's tensor `name`.
+/// The bytes that a rank keeps for it beside the `part` bytes it has of the pack's tensor `name`.
 pub fn billed(name: []const u8, part: u64) u64 {
-    if (!trial.wanted()) return 0;
     if (std.mem.indexOf(u8, name, ".mlp.routed_expert_up_proj.") != null) return part;
     if (std.mem.indexOf(u8, name, ".mlp.shared_experts.") == null) return 0;
     return if (std.mem.indexOf(u8, name, ".down_proj.") != null) 2 * part else part;
