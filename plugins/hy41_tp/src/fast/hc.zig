@@ -39,6 +39,12 @@ pub fn formFor(r: c_int, d: c_int, mix: c_int) Form {
     return .of(r);
 }
 
+/// Let a small target round use the eight-gate mix of a larger group.
+/// Form.of chooses sixteen slices throughout this interval.
+pub fn smallPairs(users: usize, rows: usize) bool {
+    return users >= 2 and users <= 4 and rows >= 17 and rows <= 40 and @import("../trial.zig").has(.stairs_hc8);
+}
+
 /// The rows' streams and what the last sublayer adds to them: `h[i] + gates[4 + i] * rms_norm(y, norm)`.
 pub const Streams = struct {
     /// F32 `[R, 4, D]`.

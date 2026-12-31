@@ -497,6 +497,10 @@ const Flow = struct {
         return engram.rowOf(lg, t, try lg.reshape(try lg.sliceAxis(f.found, 0, n, n + 1), shape(f.found)[1..]), f.dt);
     }
 
+    fn pairMix(f: *const Flow) bool {
+        return f.rows.large or (f.c.mode == .batched_rows and fast.hc.smallPairs(f.rows.users, f.rows.tokens.len));
+    }
+
     /// The streams in front of layer `i`'s attention, with its Engram table's row where it has one.
     fn attentionState(f: *Flow, lg: *Graph, i: usize) !streams.Streams {
         const eps = streams.epsOf(f.w.cfg);
@@ -512,7 +516,7 @@ const Flow = struct {
                 y.* = .{};
             };
         };
-        h.large = f.rows.large;
+        h.large = f.pairMix();
         return h;
     }
 
@@ -596,7 +600,7 @@ const Flow = struct {
         const cfg = f.w.cfg;
         const l = &f.w.layers[i];
         const eps = streams.epsOf(cfg);
-        f.x.large = f.rows.large;
+        f.x.large = f.pairMix();
         var m = try streams.enter(lg, f.x, &l.mlp_site, eps);
         m.x = try f.withProduct(lg, i, 1, m.x);
         const next = if (i + 1 == f.w.layers.len) null else f.w.layers[i + 1].attention.next(f.rows.tokens.len);

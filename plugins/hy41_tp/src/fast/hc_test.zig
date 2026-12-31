@@ -427,3 +427,42 @@ test "hy41_tp gpu stairs: four head mixes stay near float64 across both transiti
         }
     }
 }
+
+test "hy41_tp stairs: small groups use pairs only for 17 through 40 rows on bit nine" {
+    const trial = @import("../trial.zig");
+    trial.load(true);
+    defer trial.load(false);
+    for ([_]u32{ 0, 128, 512, 0x83ff, 0 }) |mask| {
+        try t.expect(trial.pass(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, mask }, 0, 7));
+        for (1..385) |r| for (1..33) |u| {
+            const on = (mask & 512) != 0 and u >= 2 and u <= 4 and r >= 17 and r <= 40;
+            try t.expectEqual(on, hc.smallPairs(u, r));
+            if (on) try t.expectEqualDeep(hc.Form{ .eight = 16 }, hc.formFor(@intCast(r), width, 8));
+        };
+    }
+}
+
+test "hy41_tp gpu stairs: small groups on bit nine keep every word of the eight-gate mix" {
+    try tk.needNax();
+    const trial = @import("../trial.zig");
+    trial.load(true);
+    defer trial.load(false);
+    for ([_]usize{ 16, 17, 20, 24, 27, 32, 40, 41 }) |rows| {
+        var c = try Case.init(rows, 8);
+        defer c.host.deinit();
+        var g = l.Graph.init(t.allocator, tk.stream());
+        defer g.deinit();
+        var x = try c.streams(&g);
+        const site = try c.site(&g);
+        const original = (try hc.enter(&g, x, &site, eps)) orelse return error.Declined;
+        try t.expect(trial.pass(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, 512 }, 0, 7));
+        x.large = hc.smallPairs(4, rows);
+        const got = (try hc.enter(&g, x, &site, eps)) orelse return error.Declined;
+        try check(&c, &g, got);
+        try t.expectEqualSlices(u16, try tk.words(&g, original.x), try tk.words(&g, got.x));
+        for ([_][2]l.Array{ .{ original.gates, got.gates }, .{ original.h, got.h } }) |both| {
+            try t.expectEqualSlices(u8, std.mem.sliceAsBytes(try floats(&g, both[0])), std.mem.sliceAsBytes(try floats(&g, both[1])));
+        }
+        try t.expect(trial.pass(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, 0 }, 0, 7));
+    }
+}
