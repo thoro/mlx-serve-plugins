@@ -547,6 +547,58 @@ test "hy41_tp round order: users together say the same to the last bit with the 
     }
 }
 
+/// One request alone: passes that pick groups, an odd one among them, rows as a draft round has them, and steps. Every logit into `seen`.
+fn oneRequest(b: *Bench) !void {
+    b.seen = .init(0);
+    var caches = [_]driver.Cache{try reference.newCache()};
+    defer caches[0].deinit();
+    for ([_]u32{ 40, 33, 20, 5, 1, 2, 9, 1 }) |n| {
+        var g = b.g.scope();
+        defer g.deinit();
+        const y = try b.together(&g, &caches, &.{0}, n, &.{});
+        try ops.eval(y);
+        b.seen.update(std.mem.sliceAsBytes(mlx.mlx_array_data_float32(y).?[0..mlx.mlx_array_size(y)]));
+    }
+}
+
+test "hy41_tp prompt order: a request alone says the same to the last bit with the rounds' order and with its picks shared by the ranks" {
+    const attention = @import("attention.zig");
+    const indexer = @import("indexer.zig");
+    const trial = @import("trial.zig");
+    defer {
+        trial.test_mask = 0;
+        indexer.round_least = indexer.least_scores;
+    }
+    indexer.round_least = 1;
+    var p: Pair = .{ .job = &oneRequest };
+    try p.open(.{}, null);
+    defer p.close();
+    var want: ?u64 = null;
+    var gathers: usize = 0;
+    for ([_]u16{ 0, 0, 1, 2, 3 }, 0..) |mask, i| {
+        errdefer std.debug.print("mask {d}, the first is a warm-up\n", .{mask});
+        trial.test_mask = mask;
+        attention.filled = 0;
+        attention.gated = 0;
+        indexer.prompt_shares = 0;
+        try p.both();
+        for (&p.ranks) |*b| {
+            want = want orelse b.seen.final();
+            try testing.expectEqual(want, b.seen.final());
+        }
+        if (i == 0) continue;
+        const order = mask & 1 != 0;
+        const picks = mask & 2 != 0;
+        // Six of the eight forwards have more rows than one.
+        try testing.expectEqual(@as(usize, if (order) 2 * 6 * fixture.layers else 0), attention.gated);
+        try testing.expectEqual(picks, indexer.prompt_shares > 0);
+        try testing.expectEqual(if (order) indexer.prompt_shares else 0, attention.filled);
+        // `both` counts each run from none.
+        if (i == 1) gathers = p.gathers;
+        try testing.expectEqual(gathers + indexer.prompt_shares / 2, p.gathers);
+    }
+}
+
 test "hy41_tp: packs cut for the two ranks give what the whole pack does, and a rank refuses the other's" {
     const format: fixture.Format = .{ .bits = 4 };
     var whole: Bench = undefined;
