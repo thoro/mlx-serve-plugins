@@ -521,9 +521,11 @@ test "hy41_tp round order: users together say the same to the last bit with the 
         attention.round_order = true;
         attention.behind_picks = true;
         attention.gate_beside = true;
+        attention.gate_rows = attention.gate_least;
         indexer.round_least = indexer.least_scores;
     }
     indexer.round_least = 1;
+    attention.gate_rows = 2;
     var p: Pair = .{ .job = &struct {
         fn job(b: *Bench) !void {
             b.seen = .init(0);
@@ -539,6 +541,7 @@ test "hy41_tp round order: users together say the same to the last bit with the 
         // The load ends in the first forward and starts the counts at none, too.
         attention.ordered = 0;
         attention.filled = 0;
+        attention.gated = 0;
         try p.both();
         for (&p.ranks) |*b| {
             want = want orelse b.seen.final();
@@ -547,6 +550,7 @@ test "hy41_tp round order: users together say the same to the last bit with the 
         // Six of the groups are of several users.
         try testing.expectEqual(@as(usize, if (arm[0]) 2 * 6 * fixture.layers else 0), attention.ordered);
         try testing.expectEqual(arm[1], attention.filled > 0);
+        try testing.expectEqual(arm[2], attention.gated > 0);
     }
 }
 
@@ -571,8 +575,10 @@ test "hy41_tp prompt order: a request alone says the same to the last bit with t
     defer {
         trial.test_mask = 0;
         indexer.round_least = indexer.least_scores;
+        attention.gate_rows = attention.gate_least;
     }
     indexer.round_least = 1;
+    attention.gate_rows = 2;
     var p: Pair = .{ .job = &oneRequest };
     try p.open(.{}, null);
     defer p.close();

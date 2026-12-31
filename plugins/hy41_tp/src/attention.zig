@@ -138,13 +138,20 @@ pub var ordered: usize = 0;
 /// Where the ranks share the picks, the gate and the queries by keys go in front of the wait for the other rank's.
 pub var behind_picks = true;
 pub var filled: usize = 0;
-/// The gate's product goes beside the reads of the caches; nothing reads it before they end.
+/// The gate's product goes beside the reads of the caches; nothing reads it before they end. From `gate_rows` rows on: with 3 to 15 rows a round
+/// this cost 0.1 to 0.7 ms, 29 rows were level, 54 rows won about 0.4 ms and 116 rows 1.7 (M5 Ultra pair).
 pub var gate_beside = true;
+pub const gate_least = 32;
+pub var gate_rows: usize = gate_least;
 pub var gated: usize = 0;
 
 /// Whether these rows take the last two orders.
 fn ordering(rows: *const facts.Rows) bool {
     return rows.users > 1 or (rows.tokens.len > 1 and trial.promptOrder());
+}
+
+fn gatesBeside(rows: *const facts.Rows) bool {
+    return gate_beside and ordering(rows) and rows.tokens.len >= gate_rows;
 }
 
 /// What a layer makes of the rows of several requests before their caches are written, launches that wait for the same side by side.
@@ -292,7 +299,7 @@ pub fn attention(cfg: *const Config, m: *const Attention, g: *Graph, rows: *cons
     defer g.a.free(out);
     const calls = try g.a.alloc(fast.attn.Call, out.len);
     defer g.a.free(calls);
-    const beside_reads = gate_beside and ordering(rows);
+    const beside_reads = gatesBeside(rows);
     if (beside_reads) gated += 1;
     for (calls, 0..) |*call, i| {
         const p = rows.part(i);
