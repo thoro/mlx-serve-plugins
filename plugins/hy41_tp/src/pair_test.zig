@@ -1094,9 +1094,9 @@ test "hy41_tp latent sum: a prompt's pass adds the experts' latent rows and give
     const latent_sum = @import("latent_sum.zig");
     const least = latent_sum.least;
     defer latent_sum.least = least;
-    for ([_]fixture.Format{ .{}, .{ .bits = 4 }, .{ .released = true, .rounded = true, .drafts = true, .lossless = true } }) |format| {
+    for ([_]fixture.Format{ .{}, .{ .bits = 4 } }) |format| {
         var p: Pair = .{};
-        try p.open(format, if (format.lossless) .{ 0, 1 } else null);
+        try p.open(format, null);
         defer p.close();
         // The first forward makes the matrices from both ranks' halves. The small pack has no bill for them.
         for (&p.ranks) |*b| @as(*plugin.Model, @ptrCast(@alignCast(b.t.model))).latent = 1;
@@ -1108,12 +1108,6 @@ test "hy41_tp latent sum: a prompt's pass adds the experts' latent rows and give
         try testing.expectEqual(0, latent_sum.ran);
         latent_sum.least = 9;
         try p.both();
-        if (format.lossless) {
-            // Such layers keep the finished rows' sum, even with the room for the other.
-            try testing.expectEqual(0, latent_sum.ran);
-            try testing.expectEqual(0, Answers.off(&want));
-            continue;
-        }
         // All layers but the dense one and the last, which reads the prompt's last row alone. A step keeps the finished rows' sum.
         const layers = fixture.layers - 2;
         try testing.expectEqual(2 * layers, latent_sum.ran);
@@ -1137,17 +1131,21 @@ test "hy41_tp latent sum: a prompt's pass adds the experts' latent rows and give
     }
 }
 
-test "hy41_tp latent sum: one rank without room keeps both from it, and the other gives its bytes back" {
+test "hy41_tp latent sum: one rank without room, or one that cannot make its matrices, keeps both from it, and the bytes are given back" {
     const latent_sum = @import("latent_sum.zig");
     const least = latent_sum.least;
-    defer latent_sum.least = least;
+    defer {
+        latent_sum.least = least;
+        latent_sum.broken = null;
+    }
     latent_sum.least = 9;
-    for (0..2) |roomy| {
+    for ([_][2]u64{ .{ 5, 0 }, .{ 0, 5 }, .{ 5, 5 }, .{ 5, 5 } }, [_]?u32{ null, null, 0, 1 }) |room, broken| {
+        latent_sum.broken = broken;
         var p: Pair = .{};
         try p.open(.{}, null);
         defer p.close();
-        for (&p.ranks, 0..) |*b, rank| @as(*plugin.Model, @ptrCast(@alignCast(b.t.model))).latent = if (rank == roomy) 5 else 0;
-        bill.copied.store(7, .monotonic);
+        for (&p.ranks, 0..) |*b, rank| @as(*plugin.Model, @ptrCast(@alignCast(b.t.model))).latent = room[rank];
+        bill.copied.store(2 + room[0] + room[1], .monotonic);
         try p.expectNear(&.{ 90, 1, 7 });
         try testing.expectEqual(2, bill.copied.load(.monotonic));
         try testing.expectEqual(0, latent_sum.ran);

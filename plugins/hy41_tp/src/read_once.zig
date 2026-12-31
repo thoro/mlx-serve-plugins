@@ -14,28 +14,40 @@ const Config = @import("../config.zig").Config;
 /// The most rows of a pass whose halves read the experts in one launch. Above, that launch lost 15.5 ms a prompt with one copy of the experts
 /// (30 December, both Macs), where each half's own had been slower in a bench on one.
 const most_rows = 2560;
-/// The same for a pack without loss, whose experts are 2.7 times the bytes: the longest pass there is, which `expert12.streams` takes too. At 4,000
+/// The longest pass there is, which `expert12.streams` takes too: the most for a pack without loss, whose experts are 2.7 times the bytes. At 4,000
 /// rows it saved 2.0 ms of 8.8 a layer on one Mac, without the link (30 December).
-const most_lossless = bank.max_rows - 1;
+const longest = bank.max_rows - 1;
+/// A trial's: with 4 bits the longest pass does so too. Since that loss the joint launch keeps its one weight tile a group past 4,127 rows, and each
+/// half has a sum launch of its own.
+pub var wide = false;
+/// Calls over more than `most_rows`.
+pub var wide_ran: usize = 0;
 
-/// The ranks follow the same order of sums even where a kernel declines: this hangs on the kind of the pack alone, which they share.
+/// The ranks follow the same order of sums even where a kernel declines: this hangs on the kind of the pack and the trial's mask, which they share.
 pub fn takes(rows: c_int, lossless: bool) bool {
-    return rows <= @as(c_int, if (lossless) most_lossless else most_rows);
+    return rows <= widest(lossless);
+}
+
+fn widest(lossless: bool) c_int {
+    return if (lossless or wide) longest else most_rows;
 }
 
 /// The most rows of such a pass over the experts of `m`, 0 where they have no joint launch: each half then reads them itself.
 pub fn most(cfg: *const Config, m: *const ff.Experts) c_int {
     const has = if (m.lossless != null) expert12.usable else m.gate_up.bits == 4;
-    if (!has or cfg.num_experts_per_tok != bank.topk) return 0;
-    return if (m.lossless != null) most_lossless else most_rows;
+    return if (has and cfg.num_experts_per_tok == bank.topk) widest(m.lossless != null) else 0;
 }
 
-test "hy41_tp read once: a pass of up to 2,560 rows, whatever the sorted tile, and without loss up to the stream's last" {
+test "hy41_tp read once: a pass of up to 2,560 rows, whatever the sorted tile, and in a trial or without loss up to the stream's last" {
     const t = std.testing;
+    defer wide = false;
     for ([_]c_int{ 960, 2048, 2560, 2561, 3071, 3072, 3840, 4096, 4127, 4128, 4200, 4528, 4607, 8703, 8704 }) |rows| {
+        wide = false;
         try t.expectEqual(rows <= 2560, takes(rows, false));
         // The release's widths: the joint call takes both products by the stream, as each half's own would.
         try t.expectEqual(takes(rows, true), expert12.streams(rows * bank.topk, 512, 1536, 768, 10) and expert12.streams(rows * bank.topk, 512, 768, 1536, 10));
+        wide = true;
+        for ([_]bool{ false, true }) |lossless| try t.expectEqual(rows <= 8703, takes(rows, lossless));
     }
 }
 
@@ -154,6 +166,7 @@ pub fn products(g: *Graph, cfg: *const Config, m: *const ff.Experts, x: A, y: A)
     try ops.asyncMany(&.{ a.low, a.shared, a.route.ids, a.route.weights });
     const b = (try Front.from(g, cfg, m, &w, y)) orelse return null;
     const pair = (try together(g, &w, .{ a, b })) orelse return null;
+    if (ops.shape(x)[0] + ops.shape(y)[0] > most_rows) wide_ran +%= 1;
     if (ff.watch) |watch| {
         try watch(a.route.ids);
         try watch(b.route.ids);

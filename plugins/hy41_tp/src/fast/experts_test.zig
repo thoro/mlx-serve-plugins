@@ -613,18 +613,16 @@ test "hy41_tp gpu experts: one or two layouts give the same words through vector
     }
 }
 
-test "hy41_tp gpu experts: a prompt's rows through one weight tile a group, staged once, or codes unpacked in pairs, keep the words of the kit's launch" {
+test "hy41_tp gpu experts: a prompt's rows through one weight tile a group, or codes unpacked in pairs, keep the words of the kit's launch" {
     try tk.needNax();
     const single = @import("expert_blocks.zig");
     var b = try Block.init(4);
     defer b.host.deinit();
-    defer single.teams = false;
     const most = 200;
     const x = try b.host.normal(most * k, 1);
-    // One tile a group takes 28 to 128 rows an expert of the bank, 42 to 192 rows; rows staged once 12 to 20 for gate and up, 18 to 30 rows, and 12 to 30
-    // for down, 18 to 45 rows, there in front of the other; the kit's launch what is left, with the codes in pairs. With 17 of its 24 experts picked,
-    // some have no tile and some more than one.
-    for ([_]u32{ bank, 17 }) |among| for ([_]usize{ 16, 18, 20, 30, 31, 41, 42, 45, 46, 57, 72, 100, 143, 150, 192, most }) |rows| {
+    // One tile a group takes 28 to 128 rows an expert of the bank, 42 to 192 rows; the kit's launch what is left, with the codes in pairs. With 17 of
+    // its 24 experts picked, some have no tile and some more than one.
+    for ([_]u32{ bank, 17 }) |among| for ([_]usize{ 16, 30, 41, 42, 57, 72, 100, 143, 150, 192, most }) |rows| {
         errdefer std.debug.print("{d} rows, {d} experts\n", .{ rows, among });
         const by = try sortedOnHost(b.host.arena.allocator(), try picks(&b.host, rows, among), bank);
         var g = l.Graph.init(t.allocator, tk.stream());
@@ -643,18 +641,12 @@ test "hy41_tp gpu experts: a prompt's rows through one weight tile a group, stag
         const down = native.down;
         const want = try g.adopt((try mm.sortedGateUpFused(in, row, try g.reshape(gate.w, &shape), try g.reshape(gate.scales, &shape), try g.reshape(gate.biases, &shape), ids, table, limit, 4, 64, false, true, g.s)) orelse return error.Declined);
         const ref = try g.adopt((try mm.sortedGatherPrompt(want, down.w, down.scales, down.biases, ids, 4, 64, false, true, g.s)) orelse return error.Declined);
-        for ([_]bool{ false, true }) |on| {
-            single.teams = on;
-            const before = .{ single.streamed_calls, single.team_calls };
-            const act = (try single.sorted(&g, false, in, pair, ids, row, table, limit)) orelse return error.Declined;
-            const got = (try single.sorted(&g, false, act, banks.down, ids, null, table, 0)) orelse return error.Declined;
-            try t.expectEqualSlices(u16, try tk.words(&g, want), try tk.words(&g, act));
-            try t.expectEqualSlices(u16, try tk.words(&g, ref), try tk.words(&g, got));
-            const teams = [2]bool{ on and rows >= 18 and rows <= 30, on and rows >= 18 and rows <= 45 };
-            const one = rows >= 42 and rows <= 192;
-            try t.expectEqual(before[0] + @intFromBool(one and !teams[0]) + @intFromBool(one and !teams[1]), single.streamed_calls);
-            try t.expectEqual(before[1] + @intFromBool(teams[0]) + @intFromBool(teams[1]), single.team_calls);
-        }
+        const before = single.streamed_calls;
+        const act = (try single.sorted(&g, false, in, pair, ids, row, table, limit)) orelse return error.Declined;
+        const got = (try single.sorted(&g, false, act, banks.down, ids, null, table, 0)) orelse return error.Declined;
+        try t.expectEqualSlices(u16, try tk.words(&g, want), try tk.words(&g, act));
+        try t.expectEqualSlices(u16, try tk.words(&g, ref), try tk.words(&g, got));
+        try t.expectEqual(before + @as(usize, if (rows >= 42 and rows <= 192) 2 else 0), single.streamed_calls);
     };
 }
 

@@ -59,7 +59,7 @@ pub const Trunk = struct {
         turns: A,
         embed: A,
         layers: []const Layer,
-        /// For each layer, where the pair holds them (`holdWholes`).
+        /// For each layer, where the pair holds them (`latent_sum.hold`).
         wholes: []const ?latent_sum.Whole = &.{},
         tables: []const engram.Table,
         head_site: streams.Site,
@@ -786,16 +786,6 @@ const Head = struct {
         return weights.gathered(c.g, c.tp, try c.g.reshape(own, &.{ sh[0], sh[1], -1 }), 2);
     }
 };
-
-/// Every expert layer's matrices for `latent_sum`, made from both ranks' halves. `a` and `g` hold them. A layer without loss adds its finished rows.
-pub fn holdWholes(a: std.mem.Allocator, g: *Graph, tp: weights.Tp, w: *Trunk.Weights) !void {
-    const wholes = try a.alloc(?latent_sum.Whole, w.layers.len);
-    for (wholes, w.layers) |*to, *l| to.* = switch (l.mlp) {
-        .dense => null,
-        .experts => |*e| if (e.lossless != null) null else try .of(g, tp, e.shared, e.close, @intCast(w.cfg.routed_expert_hidden_size)),
-    };
-    w.wholes = wholes;
-}
 
 /// The target's weights; the slices are `a`'s.
 pub fn load(a: std.mem.Allocator, r: *const weights.Reader, silent: [3]u32) !Trunk.Weights {

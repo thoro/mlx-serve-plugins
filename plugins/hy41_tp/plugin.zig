@@ -13,6 +13,7 @@ const weights = @import("src/weights.zig");
 const launch = @import("src/fast/launch.zig");
 const start = @import("src/start.zig");
 const forms = @import("src/forms.zig");
+const latent_sum = @import("src/latent_sum.zig");
 const read_once = @import("src/read_once.zig");
 const trial = @import("src/trial.zig");
 const waits = @import("src/fast/waits.zig");
@@ -89,7 +90,7 @@ pub const Model = struct {
             if (once > 0) "in one launch" else "each for itself",
             if (once > 0) once else @as(c_int, fast.experts.max_rows),
         });
-        if (e.lossless != null) kit.log.info("hy41_tp: not on this pack: vectors for 5 rows of one request, latent rows on the link for a prompt of 385 to 959 (1.1 GB more a Mac); trial bits 3, 4 and 8 change nothing\n", .{});
+        if (e.lossless != null) kit.log.info("hy41_tp: not on this pack: vectors for 5 rows of one request, latent rows on the link for a prompt of 385 to 959 (1.1 GB more a Mac); trial bits 3, 8 and 11 change nothing\n", .{});
     }
 
     /// Has Metal compile the kernels that one row's step launches with its lengths as constants: here, and in no reply. Where it cannot, such steps keep
@@ -372,30 +373,29 @@ pub fn loadWord(one: bool, kind: config.Kind) i32 {
 
 /// Only ask about the draw kernels after both loads succeeded. Makes what both ranks have room for from the halves they hold.
 pub fn agree(m: *Model) !void {
-    m.asked = true;
-    errdefer m.asked = false;
     var both = trial.wanted();
     // With what the ranks agreed on by then.
     defer trial.load(both);
-    if (!m.base.tp.active()) return;
-    var g: kit.mlx_ops.Graph = .init(gpa, m.base.s);
-    defer g.deinit();
+    if (!m.base.tp.active()) {
+        m.asked = true;
+        return;
+    }
     const ready = 1;
     const listens = 2;
     const latent = 4;
     const local: i32 = (if (m.draw_ready) @as(i32, ready) else 0) | (if (both) @as(i32, listens) else 0) | (if (m.latent > 0) @as(i32, latent) else 0);
-    const all = try weights.exchanged(&g, m.base.tp, try g.fromSlice(i32, &.{local}, &.{1}));
-    try kit.mlx_ops.eval(all);
-    var common = local;
-    for ((mlx.mlx_array_data_int32(all) orelse return error.NoData)[0..mlx.mlx_array_size(all)]) |w| common &= w;
+    const common = try weights.common(&m.weights, m.base.tp, local);
+    // The other rank has its answer, too: a second question would find nobody.
+    m.asked = true;
     forms.agreed = true;
     forms.draw_ready = common & ready != 0;
     both = common & listens != 0;
     if (common & latent != 0) {
-        try trunk.holdWholes(m.arena.allocator(), &m.weights, m.base.tp, &m.base.weights);
+        if (try latent_sum.hold(m.arena.allocator(), &m.weights, m.base.tp, &m.base.weights)) |wholes| m.base.weights.wholes = wholes;
         try mlx.check(mlx.mlx_clear_cache());
-    } else if (m.latent > 0) {
-        kit.log.info("hy41_tp: no sums of latent rows, the other Mac has no room for them\n", .{});
+    }
+    if (m.latent > 0 and m.base.weights.wholes.len == 0) {
+        kit.log.info("hy41_tp: no sums of latent rows, one of the Macs has no room for them\n", .{});
         _ = bill.copied.fetchSub(m.latent, .monotonic);
         m.latent = 0;
     }
