@@ -7,7 +7,7 @@
   "models": [
     "DeepSeek-V4.1 MLX packs the server's deepseek_v41 serves (resident experts), with an empty mlx-serve-dsv41_tp.json beside config.json on both Macs"
   ],
-  "requires_mlx_serve": "the server release mac-20261230c of thoro/mlx-serve, commit 4112908f5 (MLX_SERVE_REF); no other server is tested",
+  "requires_mlx_serve": "the server release mac-20261231a of thoro/mlx-serve, commit 0b40625b0 (MLX_SERVE_REF); no other server is tested",
   "fixture": "kit",
   "test_step": "test",
   "license": "MIT"
