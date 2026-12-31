@@ -598,16 +598,17 @@ const Flow = struct {
         const begun = if (early) |*e| e else null;
         const q = try attn.firstQuery(cfg, &l.attention, lg, &f.rows, a.x, begun);
         const long = try attn.Long.of(cfg, &l.attention, lg, &f.rows, a.x);
+        var abreast = try attn.Abreast.of(cfg, &l.attention, lg, &f.rows, a.x);
         var absorbed: ?A = null;
         if (l.attention.index) |*index| {
-            var raw = try index.key.times(lg, a.x);
+            var raw = if (abreast) |*s| s.raw else try index.key.times(lg, a.x);
             if (long) |*s| raw = try facts.after(lg, raw, &s.raw);
             if (q) |x| absorbed = try attn.absorbed(&l.attention, lg, &f.rows, x, raw);
-            var row = try indexer.indexRows(cfg, index, f.c, &f.rows, f.open[i * f.rows.users ..][0..f.rows.users], raw, absorbed);
+            var row = try indexer.indexRows(cfg, index, f.c, &f.rows, f.open[i * f.rows.users ..][0..f.rows.users], raw, absorbed, if (abreast) |*s| s.besideRows() else &.{});
             if (long) |*s| row = try facts.after(lg, row, &.{ s.low, s.own });
             f.beside.index[i] = try f.g.keep(row);
         }
-        var held = try attn.append(cfg, &l.attention, f.c, &f.rows, &f.beside, a.x, begun, q, if (long) |*s| s else null);
+        var held = try attn.append(cfg, &l.attention, f.c, &f.rows, &f.beside, a.x, begun, q, if (long) |*s| s else null, if (abreast) |*s| s else null);
         held.absorbed = absorbed;
         if (f.made) |b| for (&b.row[i], held.row) |*o, x| {
             o.* = lg.escape(x);

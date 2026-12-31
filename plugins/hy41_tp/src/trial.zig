@@ -13,6 +13,7 @@ const own_rows = @import("own_rows.zig");
 const latent_sum = @import("latent_sum.zig");
 const read_once = @import("read_once.zig");
 const indexer = @import("indexer.zig");
+const attention = @import("attention.zig");
 const small = @import("fast/fast.zig").small_wide;
 const keys = @import("fast/fast.zig").keys;
 const streams = @import("fast/fast.zig").hc;
@@ -25,12 +26,15 @@ pub const magic = [2]u32{ 90817, 7321 };
 /// Ids in front of the masks.
 const head = 6;
 pub const most_masks = 512;
+/// `round_order`: a round's layers launch side by side what waits for the same (`attention.Abreast`).
+/// `behind_picks`: where the ranks share a round's picks, the gate and the queries by keys go in front of the wait for the other rank's.
+/// `gate_beside`: a round's gate product goes beside the reads of the caches; nothing reads it before they end.
 /// `bf16_head`: rounds, drafts and copies multiply the vocabulary head by the pack's BF16 numbers (`fast/plain.zig`).
 /// `few_prices`: rounds of two to eight requests draft by prices of their own (`rounds.few_ms`).
 /// `own_rows`: the two ranks share a long prompt's stream updates by row.
 /// `read_wide`: both halves of a pass of more than 2,560 rows read the experts in one launch (`read_once.wide`); then `own_rows` has none.
 /// `pass_4096`, `pass_2048`: a prompt that begins is read in passes of no more rows, where the load took wider ones.
-pub const Lever = enum(u4) { bf16_head = 3, few_prices = 5, own_rows = 8, read_wide = 11, pass_4096 = 12, pass_2048 = 13 };
+pub const Lever = enum(u4) { round_order = 0, behind_picks = 1, bf16_head = 3, gate_beside = 4, few_prices = 5, own_rows = 8, read_wide = 11, pass_4096 = 12, pass_2048 = 13 };
 const every: u32 = blk: {
     var bits: u32 = 1 << 15; // Dummy.
     for (std.enums.values(Lever)) |lever| bits |= @as(u32, 1) << @backingInt(lever);
@@ -58,8 +62,8 @@ const State = struct {
     halved: u64 = 0,
     /// `small.ran` when the round began.
     small: usize = 0,
-    /// Launches of a prompt when the last control prompt came: streams in place, experts in one buffer, sums sent before the other half's product, passes over 2,560 rows with one read of the experts a layer, queries by BF16 rows (rounds' too), index layers of rounds shared by the ranks, inputs gathered from the stream owners, sums of latent rows.
-    prompts: [8]usize = @splat(0),
+    /// Launches of a prompt when the last control prompt came: streams in place, experts in one buffer, sums sent before the other half's product, passes over 2,560 rows with one read of the experts a layer, queries by BF16 rows (rounds' too), index layers of rounds shared by the ranks, inputs gathered from the stream owners, sums of latent rows; then the layers of rounds with `round_order`, `behind_picks` and `gate_beside`.
+    prompts: [11]usize = @splat(0),
     /// Prompt passes since the last control prompt, and the most rows of one.
     passes: usize = 0,
     longest: usize = 0,
@@ -83,8 +87,14 @@ pub fn load(both: bool) void {
     own_rows.on = false;
     own_rows.ran = 0;
     latent_sum.ran = 0;
+    attention.round_order = false;
+    attention.behind_picks = false;
+    attention.gate_beside = false;
+    attention.ordered = 0;
+    attention.filled = 0;
+    attention.gated = 0;
     st = .{ .listens = both, .says = says() };
-    if (both) log.info("[trial] bf16_head=3 few_prices=5 own_rows=8 read_wide=11 pass_4096=12 pass_2048=13 dummy=15\n", .{});
+    if (both) log.info("[trial] round_order=0 behind_picks=1 bf16_head=3 gate_beside=4 few_prices=5 own_rows=8 read_wide=11 pass_4096=12 pass_2048=13 dummy=15\n", .{});
 }
 
 pub fn listening() bool {
@@ -111,6 +121,9 @@ fn has(lever: Lever) bool {
 fn apply() void {
     read_once.wide = has(.read_wide);
     own_rows.on = has(.own_rows);
+    attention.round_order = has(.round_order);
+    attention.behind_picks = has(.behind_picks);
+    attention.gate_beside = has(.gate_beside);
 }
 
 /// A pass begins that is no round: `at` its first position, `rows` all it reads. Whether it was a control prompt.
@@ -131,10 +144,10 @@ pub fn pass(ids: []const u32, at: u32, rows: usize) bool {
         return false;
     }
     st.controls += 1;
-    const ran = [8]usize{ streams.placed, single.streamed_calls, read_once.sent_first, read_once.wide_ran, keys.ran, indexer.round_shares, own_rows.ran, latent_sum.ran };
-    var since: [8]usize = undefined;
+    const ran = [11]usize{ streams.placed, single.streamed_calls, read_once.sent_first, read_once.wide_ran, keys.ran, indexer.round_shares, own_rows.ran, latent_sum.ran, attention.ordered, attention.filled, attention.gated };
+    var since: [11]usize = undefined;
     for (&since, ran, st.prompts) |*o, x, was| o.* = x -% was;
-    log.info("[trial] before control {d}: placed={d} streamed={d} sent_first={d} read_wide={d} keyed={d} index_rounds={d} own_rows={d} latent_sum={d} passes={d} longest={d}\n", .{ st.controls, since[0], since[1], since[2], since[3], since[4], since[5], since[6], since[7], st.passes, st.longest });
+    log.info("[trial] before control {d}: placed={d} streamed={d} sent_first={d} read_wide={d} keyed={d} index_rounds={d} own_rows={d} latent_sum={d} round_order={d} behind_picks={d} gate_beside={d} passes={d} longest={d}\n", .{ st.controls, since[0], since[1], since[2], since[3], since[4], since[5], since[6], since[7], since[8], since[9], since[10], st.passes, st.longest });
     st.prompts = ran;
     st.passes = 0;
     st.longest = 0;
@@ -248,14 +261,14 @@ test "hy41_tp trial: a mask holds for its rounds of several requests, then the n
         st = .{};
         apply();
     }
-    try t.expectEqual(@as(u32, 0xb928), every);
+    try t.expectEqual(@as(u32, 0xb93b), every);
     const F = kit.abi.plugin.Forward;
     const many: [2]F = @splat(std.mem.zeroes(F));
     st = .{ .listens = true };
     const ids = [_]u32{ 1, magic[0], magic[1], 2, 0, 2, 1 << 15, 1 << 11, 1 };
     try t.expect(pass(&ids, 0, ids.len));
     try t.expect(!read_once.wide);
-    for ([_]u4{ 0, 1, 2, 4, 6, 7, 9, 10, 14 }) |bit| {
+    for ([_]u4{ 2, 6, 7, 9, 10, 14 }) |bit| {
         var retired = ids;
         retired[7] |= @as(u32, 1) << bit;
         try t.expect(!pass(&retired, 0, retired.len));
@@ -323,4 +336,19 @@ test "hy41_tp trial: bits 8 and 11 each switch their own part, and a load takes 
     }
     load(false);
     try t.expect(!own_rows.on and !read_once.wide);
+}
+
+test "hy41_tp trial: the three bits of a round's order each switch their own part, and a load takes them back" {
+    const t = std.testing;
+    defer load(false);
+    const ids = [_]u32{ 1, magic[0], magic[1], 1, 0, 4, 0, 1 << 0, 1 << 1, 1 << 4, 1 };
+    const many: [2]kit.abi.plugin.Forward = @splat(std.mem.zeroes(kit.abi.plugin.Forward));
+    load(true);
+    try t.expect(pass(&ids, 0, ids.len));
+    for (0..8) |i| {
+        round(&many);
+        try t.expectEqual([3]bool{ i % 4 == 1, i % 4 == 2, i % 4 == 3 }, .{ attention.round_order, attention.behind_picks, attention.gate_beside });
+    }
+    load(false);
+    try t.expect(!attention.round_order and !attention.behind_picks and !attention.gate_beside);
 }

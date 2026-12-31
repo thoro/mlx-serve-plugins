@@ -62,6 +62,8 @@ pub const Call = struct {
     /// call, and the gate's product beside the reads (`gateBehind`). The matrix unit works out 16 rows however many there are. The two round
     /// otherwise, so a row beside others keeps the matrix unit's words.
     alone: bool = false,
+    /// Whether the gate's product goes beside the reads for more rows too.
+    gate_beside: bool = false,
     /// `absorbed` of `q`, where something else waits for it too.
     absorbed: ?Array = null,
     /// The rows of all calls that `attendTogether` reads side by side with this one, its own among them.
@@ -203,6 +205,12 @@ pub fn absorbed(g: *Graph, q: Array, angles: Array, kv_b: l.Packed, sinks: Array
     const c: Call = .{ .q = q, .angles = angles, .kv_b = kv_b, .kv = &.{}, .rows = &.{}, .sinks = sinks, .gate = q, .alone = true };
     if (vectorParts(&c, 1, h) == null or !l.is(q, .bfloat16, &.{ 1, h * value }) or !l.is(angles, .float32, &.{ 1, rotary }) or !kv_b.supports(h * (key + value), latent) or !l.ready(g.s)) return null;
     return try absorb(g, &c, 1, h);
+}
+
+/// `absorb` of a call whose picks are not there yet, for its `absorbed`. Null where `refusal` names a reason.
+pub fn absorbedRows(g: *Graph, c: *const Call) !?Array {
+    if (refusal(g.s, c) != null) return null;
+    return try absorb(g, c, @intCast(c.rows.len), kit.mlx_ops.shape(c.sinks)[0]);
 }
 
 /// The queries in the KV rows' space, BF16 `[R, H, 576]`.
@@ -443,7 +451,7 @@ pub fn attendTogether(g: *Graph, calls: []Call, outs: []Array) !bool {
 
 /// The last stage: `p` is what the reads gave.
 fn join(g: *Graph, c: *const Call, p: [3]Array, r: c_int, h: c_int) !Array {
-    const args = [_]Array{ p[0], p[1], p[2], c.sinks, c.kv_b.w, c.kv_b.scales, c.kv_b.biases, if (c.alone) try gateBehind(g, c.gate, p[0]) else c.gate };
+    const args = [_]Array{ p[0], p[1], p[2], c.sinks, c.kv_b.w, c.kv_b.scales, c.kv_b.biases, if (c.alone or c.gate_beside) try gateBehind(g, c.gate, p[0]) else c.gate };
     if (vectorParts(c, r, h) != null) {
         return try outRow(g, &args, h, kit.mlx_ops.shape(p[1])[2]);
     }
