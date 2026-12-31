@@ -302,7 +302,8 @@ test "hy41_tp lossless: two contexts of 1M tokens fit beside the release's rank,
     try testing.expectEqual(2048, widest(c, room, longest, 0, 8192, true));
     try testing.expectEqual(4096, widest(c, withCopy(room, copies.given(c, &h, ceiling)), longest, 0, 8192, true));
     // Without room for the chats a pass gets nothing back.
-    try testing.expectEqual(0, copies.given(c, &h, h.all + beside(c) - 1));
+    const short = h.all + beside(c) - 1;
+    try testing.expectEqual(0, Copies.of(c, &h, true, short).given(c, &h, short));
 }
 
 test "hy41_tp: the experts are held twice only where both banks of every layer are at 4 bits" {
