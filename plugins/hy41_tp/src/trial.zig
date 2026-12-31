@@ -26,54 +26,8 @@ pub const magic = [2]u32{ 90817, 7321 };
 const head = 6;
 pub const most_masks = 512;
 /// `bf16_head`: rounds, drafts and copies multiply the vocabulary head by the pack's BF16 numbers (`fast/plain.zig`).
-/// `few_prices`: rounds of two to eight requests draft by prices of their own (`rounds.few_ms`).
-/// `few_out`: select one, two or four outputs per SIMD group for 8-bit projections of 2 to 8 rows.
-/// `prompt_order`: one request's rows, a prompt pass's or a draft round's, take the orders that rounds of several have: the gate beside the reads and, with shared picks,
-/// the work in front of the wait for them. `prompt_picks`: the ranks share the picks of a prompt pass that is not cut in halves, as they do those of a halved one.
-/// At 9 to 16 rows, nine_q8 splits the inner sum further, nine_route makes the picks together,
-/// nine_stream recomputes the streams. Up to 64, nine_join shares sums within lanes and nine_read
-/// uses four SIMD groups. nine_experts tries vectors up to 9, 10 or 12 rows by users.
-/// nine_skip omits only read-ahead for 9 to 16 rows. nine_fewer gives two to four
-/// users with 17 to 64 rows the large rounds' attention read and join, and long indexed
-/// reads of 9 to 128 rows of up to four users eight or four splits.
-pub const Lever = enum(u4) {
-    prompt_order = 0,
-    prompt_picks = 1,
-    prompt_tables = 2,
-    prompt_attention = 3,
-    nine_q8 = 4,
-    few_prices = 5,
-    bf16_head = 6,
-    nine_route = 7,
-    nine_stream = 8,
-    few_out = 9,
-    nine_join = 10,
-    nine_read = 11,
-    nine_experts = 12,
-    nine_skip = 13,
-    nine_fewer = 14,
-};
+pub const Lever = enum(u4) { bf16_head = 6 };
 
-/// Only accepted launches. Trial masks can change while a model is loaded.
-pub const Nine = struct {
-    q8: usize = 0,
-    route: usize = 0,
-    stream: usize = 0,
-    join: usize = 0,
-    read: usize = 0,
-    experts: usize = 0,
-    skip: usize = 0,
-    fewer: usize = 0,
-};
-pub var nine: Nine = .{};
-pub const nine_max = 16;
-
-pub inline fn between(rows: usize, comptime lever: Lever) bool {
-    return rows > 8 and rows <= nine_max and has(lever);
-}
-
-/// Actual early table exchanges and first attention handoffs since the last control.
-pub var handoffs: [2]usize = @splat(0);
 const every: u32 = blk: {
     var bits: u32 = 1 << 15; // Dummy.
     for (std.enums.values(Lever)) |lever| bits |= @as(u32, 1) << @backingInt(lever);
@@ -111,9 +65,6 @@ const State = struct {
 /// This load's. Requests come from one thread.
 var st: State = .{};
 
-/// Changed Packed.many launches since load, excluding compilation.
-pub var few_launches: struct { one: usize = 0, four: usize = 0 } = .{};
-
 fn says() bool {
     var it = std.mem.tokenizeAny(u8, if (std.c.getenv("MLX_SERVE_DIAG")) |v| std.mem.span(v) else return false, ", ");
     while (it.next()) |x| if (std.mem.eql(u8, x, "round-gaps")) return true;
@@ -122,9 +73,6 @@ fn says() bool {
 
 /// Both ranks must listen or a control prompt could change collective order on only one.
 pub fn load(both: bool) void {
-    handoffs = @splat(0);
-    few_launches = .{};
-    nine = .{};
     small.ran = 0;
     if (small.held > 0) log.info("hy41_tp: {d} small matrices are held in BF16 blocks too\n", .{small.held});
     small.held = 0;
@@ -134,39 +82,19 @@ pub fn load(both: bool) void {
     attention.gated = 0;
     indexer.prompt_shares = 0;
     st = .{ .listens = both, .says = says() };
-    if (both) log.info("[trial] prompt_order=0 prompt_picks=1 prompt_tables=2 prompt_attention=3 nine_q8=4 few_prices=5 bf16_head=6 nine_route=7 nine_stream=8 few_out=9 nine_join=10 nine_read=11 nine_experts=12 nine_skip=13 nine_fewer=14 dummy=15\n", .{});
+    if (both) log.info("[trial] bf16_head=6 dummy=15\n", .{});
 }
 
 pub fn listening() bool {
     return st.listens;
 }
 
-pub fn promptOrder() bool {
-    return has(.prompt_order);
-}
-
-pub fn promptPicks() bool {
-    return has(.prompt_picks);
-}
-
 pub fn bf16Head() bool {
     return has(.bf16_head);
 }
 
-pub fn fewPrices() bool {
-    return has(.few_prices);
-}
-
-pub fn fewOut() bool {
-    return has(.few_out);
-}
-
-/// Only tests: bits on beside the mask.
-pub var test_mask: u16 = 0;
-
 pub fn has(lever: Lever) bool {
-    const now = if (@import("builtin").is_test) st.now | test_mask else st.now;
-    return now & @as(u16, 1) << @backingInt(lever) != 0;
+    return st.now & @as(u16, 1) << @backingInt(lever) != 0;
 }
 
 /// A pass begins that is no round: `at` its first position, `rows` all it reads. Whether it was a control prompt.
@@ -190,12 +118,7 @@ pub fn pass(ids: []const u32, at: u32, rows: usize) bool {
     const ran = [10]usize{ streams.placed, single.streamed_calls, read_once.sent_first, keys.ran, indexer.round_shares, latent_sum.ran, attention.ordered, attention.filled, attention.gated, indexer.prompt_shares };
     var since: [10]usize = undefined;
     for (&since, ran, st.prompts) |*o, x, was| o.* = x -% was;
-    if (!std.meta.eql(nine, Nine{}))
-        log.info("[trial] nine since load: q8={d} route={d} stream={d} join={d} read={d} experts={d} skip={d} fewer={d}\n", .{ nine.q8, nine.route, nine.stream, nine.join, nine.read, nine.experts, nine.skip, nine.fewer });
-    if (few_launches.one != 0 or few_launches.four != 0)
-        log.info("[trial] few_out since load: one={d} four={d}\n", .{ few_launches.one, few_launches.four });
-    log.info("[trial] before control {d}: placed={d} streamed={d} sent_first={d} keyed={d} index_rounds={d} latent_sum={d} round_order={d} behind_picks={d} gate_beside={d} prompt_picks={d} passes={d} longest={d} prompt_tables={d} prompt_attention={d}\n", .{ st.controls, since[0], since[1], since[2], since[3], since[4], since[5], since[6], since[7], since[8], since[9], st.passes, st.longest, handoffs[0], handoffs[1] });
-    handoffs = @splat(0);
+    log.info("[trial] before control {d}: placed={d} streamed={d} sent_first={d} keyed={d} index_rounds={d} latent_sum={d} round_order={d} behind_picks={d} gate_beside={d} index_prompts={d} passes={d} longest={d}\n", .{ st.controls, since[0], since[1], since[2], since[3], since[4], since[5], since[6], since[7], since[8], since[9], st.passes, st.longest });
     st.prompts = ran;
     st.passes = 0;
     st.longest = 0;
@@ -313,16 +236,17 @@ test "hy41_tp trial: the lanes' line counts the requests by the drafts they read
 test "hy41_tp trial: a mask holds for its rounds of several requests, then the next one" {
     const t = std.testing;
     defer st = .{};
-    try t.expectEqual(@as(u32, 0xffff), every);
+    try t.expectEqual(@as(u32, 0x8040), every);
     const F = kit.abi.plugin.Forward;
     const many: [2]F = @splat(std.mem.zeroes(F));
     st = .{ .listens = true };
-    const ids = [_]u32{ 1, magic[0], magic[1], 2, 0, 2, 1 << 15, 1 << 5, 1 };
+    const ids = [_]u32{ 1, magic[0], magic[1], 2, 0, 2, 1 << 15, 1 << 6, 1 };
     try t.expect(pass(&ids, 0, ids.len));
-    try t.expect(!fewPrices());
-    for ([_]u5{ 16, 17, 31 }) |bit| {
+    try t.expect(!bf16Head());
+    for (0..32) |bit| {
+        if (bit == 6 or bit == 15) continue;
         var retired = ids;
-        retired[7] |= @as(u32, 1) << bit;
+        retired[7] |= @as(u32, 1) << @intCast(bit);
         try t.expect(!pass(&retired, 0, retired.len));
         try t.expectEqual(@as(u16, 1 << 15), st.now);
     }
@@ -335,14 +259,16 @@ test "hy41_tp trial: a mask holds for its rounds of several requests, then the n
         round(many[0..1]);
         round(&many);
         const on = k / 2 % 2 == 1;
-        try t.expectEqual(on, fewPrices());
+        try t.expectEqual(on, bf16Head());
     }
 }
 
-test "hy41_tp trial: small group prices, BF16 head, few outputs and dummy are independent and reset on load" {
+test "hy41_tp trial: BF16 head and dummy are independent and reset on load" {
     const t = std.testing;
     defer load(false);
-    const ids = [_]u32{ 1, magic[0], magic[1], 1, 0, 8, 32, 0, 32 | 64, 32768 | 64, 32 | 512, 512, 32 | 64 | 512, 32768 | 64 | 512 };
+    const head_bit = 1 << 6;
+    const dummy = 1 << 15;
+    const ids = [_]u32{ 1, magic[0], magic[1], 1, 0, 4, head_bit, 0, head_bit | dummy, dummy };
     const many: [2]kit.abi.plugin.Forward = @splat(std.mem.zeroes(kit.abi.plugin.Forward));
     load(false);
     try t.expect(!pass(&ids, 0, ids.len));
@@ -351,12 +277,12 @@ test "hy41_tp trial: small group prices, BF16 head, few outputs and dummy are in
     for (0..9) |i| {
         round(&many);
         round(many[0..1]);
-        try t.expectEqual(i % 2 == 0, fewPrices());
-        try t.expectEqual(i % 4 >= 2, bf16Head());
-        try t.expectEqual(i % 8 >= 4, fewOut());
+        try t.expectEqual(i % 2 == 0, bf16Head());
+        try t.expectEqual(i % 4 >= 2, st.now & dummy != 0);
     }
     load(false);
-    try t.expect(!bf16Head() and !fewPrices() and !fewOut());
+    try t.expect(!bf16Head());
+    try t.expectEqual(0, st.now);
 }
 
 test "hy41_tp trial: the line at a control prompt counts the passes since the last one, and the rows of the longest" {
@@ -371,19 +297,4 @@ test "hy41_tp trial: the line at a control prompt counts the passes since the la
         _ = pass(&.{}, 6201, 1);
         try t.expectEqual([2]usize{ 2, 4200 }, .{ st.passes, st.longest });
     }
-}
-
-test "hy41_tp nine: control prompt accepts each new lever in isolation and clears counters on load" {
-    const t = std.testing;
-    load(true);
-    defer load(false);
-    for ([_]Lever{ .nine_q8, .nine_route, .nine_stream, .nine_join, .nine_read, .nine_experts, .nine_skip, .nine_fewer }, [_]u5{ 4, 7, 8, 10, 11, 12, 13, 14 }) |lever, bit| {
-        try t.expect(pass(&.{ 1, magic[0], magic[1], 1, 0, 1, @as(u32, 1) << bit }, 0, 7));
-        for (std.enums.values(Lever)) |other| try t.expectEqual(other == lever, has(other));
-        inline for (.{ 8, 9, 12, 16, 17 }) |r| try t.expectEqual(r > 8 and r <= 16 and lever == .nine_q8, between(r, .nine_q8));
-    }
-    nine = .{ .q8 = 8, .route = 1, .read = 2, .stream = 4, .join = 3, .experts = 5, .skip = 6, .fewer = 7 };
-    load(false);
-    try t.expectEqual(Nine{}, nine);
-    for (std.enums.values(Lever)) |other| try t.expect(!has(other));
 }

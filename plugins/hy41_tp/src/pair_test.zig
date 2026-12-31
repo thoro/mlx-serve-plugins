@@ -568,25 +568,18 @@ fn oneRequest(b: *Bench) !void {
     }
 }
 
-test "hy41_tp prompt order: a request alone says the same to the last bit with the rounds' order and with its picks shared by the ranks" {
+test "hy41_tp prompt picks: both ranks keep every logit when they share one request's index search" {
     const attention = @import("attention.zig");
     const indexer = @import("indexer.zig");
-    const trial = @import("trial.zig");
-    defer {
-        trial.test_mask = 0;
-        indexer.round_least = indexer.least_scores;
-        attention.gate_rows = attention.gate_least;
-    }
-    indexer.round_least = 1;
-    attention.gate_rows = 2;
+    defer indexer.round_least = indexer.least_scores;
     var p: Pair = .{ .job = &oneRequest };
     try p.open(.{}, null);
     defer p.close();
     var want: ?u64 = null;
     var gathers: usize = 0;
-    for ([_]u16{ 0, 0, 1, 2, 3 }, 0..) |mask, i| {
-        errdefer std.debug.print("mask {d}, the first is a warm-up\n", .{mask});
-        trial.test_mask = mask;
+    // Warm up, then have both ranks search all rows and finally half each.
+    for ([_]bool{ false, false, true }, 0..) |share, i| {
+        indexer.round_least = if (share) 1 else std.math.maxInt(usize);
         attention.filled = 0;
         attention.gated = 0;
         indexer.prompt_shares = 0;
@@ -596,14 +589,11 @@ test "hy41_tp prompt order: a request alone says the same to the last bit with t
             try testing.expectEqual(want, b.seen.final());
         }
         if (i == 0) continue;
-        const order = mask & 1 != 0;
-        const picks = mask & 2 != 0;
-        // Six of the eight forwards have more rows than one.
-        try testing.expectEqual(@as(usize, if (order) 2 * 6 * fixture.layers else 0), attention.gated);
-        try testing.expectEqual(picks, indexer.prompt_shares > 0);
-        try testing.expectEqual(if (order) indexer.prompt_shares else 0, attention.filled);
-        // `both` counts each run from none.
-        if (i == 1) gathers = p.gathers;
+        try testing.expectEqual(share, indexer.prompt_shares > 0);
+        try testing.expectEqual(0, attention.filled);
+        try testing.expectEqual(0, attention.gated);
+        // Each exchange is counted by both ranks.
+        if (!share) gathers = p.gathers;
         try testing.expectEqual(gathers + indexer.prompt_shares / 2, p.gathers);
     }
 }
@@ -1187,8 +1177,7 @@ test "hy41_tp latent sum: one rank without room, or one that cannot make its mat
     }
 }
 
-test "hy41_tp pass head: each handoff keeps every logit and the link order behind an open group" {
-    const trial = @import("trial.zig");
+test "hy41_tp pass head: tracing whole and halved prompts keeps every logit and the link order" {
     var p: Pair = .{};
     try p.open(.{ .bits = 4, .drafts = true }, null);
     defer p.close();
@@ -1197,27 +1186,19 @@ test "hy41_tp pass head: each handoff keeps every logit and the link order behin
     const leader: *plugin.Model = @ptrCast(@alignCast(p.ranks[0].t.model));
     const saved = trunk.halves;
     defer trunk.halves = saved;
-    defer trial.load(false);
     for ([_]bool{ false, true }) |cut| {
         trunk.halves = if (cut) .{ .from = 128, .tile = 4 } else saved;
         leader.trace_prompts = false;
-        trial.load(false);
         try p.both();
         const want = Answers.said;
         const order = p.operations;
         const count = p.gathers + p.sums;
         try testing.expect(count <= order.len);
-        for ([_]u32{ 0, 4, 8, 12, 32768 }) |mask| {
-            leader.trace_prompts = mask != 32768;
-            trial.load(true);
-            const ids = [_]u32{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, mask };
-            try testing.expect(trial.pass(&ids, 0, ids.len));
-            try p.both();
-            try testing.expect(leader.base.weights.pass_head == null);
-            try testing.expectEqualSlices(u8, std.mem.asBytes(&want), std.mem.asBytes(&Answers.said));
-            try testing.expectEqual(count, p.gathers + p.sums);
-            try testing.expectEqualSlices(bool, order[0..count], p.operations[0..count]);
-            try testing.expectEqual([2]usize{ if (mask & 4 != 0) 2 else 0, if (!cut and mask & 8 != 0) 2 else 0 }, trial.handoffs);
-        }
+        leader.trace_prompts = true;
+        try p.both();
+        try testing.expect(leader.base.weights.pass_head == null);
+        try testing.expectEqualSlices(u8, std.mem.asBytes(&want), std.mem.asBytes(&Answers.said));
+        try testing.expectEqual(count, p.gathers + p.sums);
+        try testing.expectEqualSlices(bool, order[0..count], p.operations[0..count]);
     }
 }

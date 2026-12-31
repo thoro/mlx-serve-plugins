@@ -3,7 +3,6 @@
 
 const std = @import("std");
 const kit = @import("mlx_serve");
-const trial = @import("../trial.zig");
 const l = @import("launch.zig");
 const single = @import("expert_blocks.zig");
 const after = @import("../rows.zig").after;
@@ -173,13 +172,7 @@ fn misfit(w: *const Weights, d: Shape, hidden: c_int) ?Refusal {
 }
 
 /// The router's picks, u32 and F32 `[R, 16]`. `twice`: the ids doubled, where the router made them too.
-pub const Route = struct {
-    ids: Array,
-    weights: Array,
-    twice: ?Array = null,
-    /// Users sharing these picks when the call came from the trunk.
-    users: usize = 0,
-};
+pub const Route = struct { ids: Array, weights: Array, twice: ?Array = null };
 
 pub fn routeRefusal(s: kit.mlx_ops.Stream, logits: Array, bias: Array) ?Refusal {
     const sh = kit.mlx_ops.shape(logits);
@@ -261,26 +254,26 @@ fn routes(g: *Graph, router: Array, x: Array, bias: Array, rows: c_int) bool {
     return l.is(router, .bfloat16, sh) and l.is(x, .bfloat16, &.{ rows, sh[1] }) and l.is(bias, .float32, sh[0..1]) and kit.mlx.metalKernelsAvailable() and kit.mlx.streamIsGpu(g.s);
 }
 
-/// Rows of the ordinary multi-row launch.
-pub const route_rows = 8;
+/// All routers support this many rows. One launch also warms the wider calls.
+pub const route_rows = forms.most_rows;
 
 /// The threadgroups of each row count themselves in here, so each launch needs its own. Under 8 numbers MLX would hand them over by value.
 fn routeCounter(g: *Graph, rows: c_int) !Array {
-    if (rows > route_rows) return g.fromSlice(u32, &@as([trial.nine_max]u32, @splat(0)), &.{trial.nine_max});
+    if (rows > route_rows) return g.fromSlice(u32, &@as([forms.tile_rows]u32, @splat(0)), &.{forms.tile_rows});
     return g.fromSlice(u32, &@as([route_rows]u32, @splat(0)), &.{route_rows});
 }
 
-/// `routeRow` for 2 to 8 rows (through 16 under nine_route) `x` BF16 `[R, D]`, all in one launch. Each row has the words it has alone. Null where it does not serve the call.
+/// `routeRow` for 2 to 8 rows (through 16 at D = 3072) `x` BF16 `[R, D]`, all in one launch. Each row has the words it has alone. Null where it does not serve the call.
 pub fn routeRows(g: *Graph, router: Array, x: Array, bias: Array, scale: f32) !?Route {
     const r = kit.mlx_ops.shape(x)[0];
-    if (r < 2 or (r > route_rows and !trial.between(@intCast(r), .nine_route)) or !routes(g, router, x, bias, r)) return null;
+    if (r < 2 or (r > route_rows and !forms.extended(@intCast(r), .route)) or !routes(g, router, x, bias, r)) return null;
     if (r > route_rows and kit.mlx_ops.shape(router)[1] != 3072) return null;
     const sh = kit.mlx_ops.shape(router);
     const picks: [2]c_int = .{ r, topk };
     const out = try l.launch(g, &rows_route_kernel, &.{ x, router, bias, try routeCounter(g, r), try g.fromSlice(f32, &.{scale}, &.{1}) }, .{ .grid = .{ sh[0] * 16, r, 1 }, .group = 128 }, &.{ .{ "E", sh[0] }, .{ "D", sh[1] } }, 4, .{
         .{ &picks, .uint32 }, .{ &picks, .float32 }, .{ &picks, .uint32 }, .{ &.{ r, sh[0] }, .float32 },
     });
-    if (r > route_rows) trial.nine.route += 1;
+    if (r > route_rows) forms.launched(.route);
     return .{ .ids = out[0], .weights = out[1], .twice = out[2] };
 }
 
@@ -366,10 +359,6 @@ pub fn passes(g: *Graph, kernel: *l.Kernel, w: *const Weights, x: Array, ids: Ar
 
 /// What `passes` gives, by the kit's vector kernels: at most 8 rows. `twice` as in `Route`. Null where they do not serve a call.
 pub fn vectors(g: *Graph, w: *const Weights, x: Array, ids: Array, twice: ?Array) !?Array {
-    return vectorParts(g, w, x, ids, twice, false);
-}
-
-fn vectorParts(g: *Graph, w: *const Weights, x: Array, ids: Array, twice: ?Array, extra: bool) !?Array {
     if (!whole(w.limit)) return null;
     const d = shapeOf(w, x).?;
     const moe = kit.blocks.moe;
@@ -384,7 +373,7 @@ fn vectorParts(g: *Graph, w: *const Weights, x: Array, ids: Array, twice: ?Array
     const gate, const up = banks;
     if (w.blocks_only) {
         if (!moe.gather_qmv.gatherQmvGateUpEnabled() or !moe.gather_qmv_rows.moeRowsFusedEnabled()) return null;
-        if ((!extra and d.r > vector_requests) or !l.ready(g.s)) return null;
+        if (d.r > vector_requests or !l.ready(g.s)) return null;
         const act = try single.gateUp(g, x, gate, up, twice orelse try g.add(ids, ids), d.n, @intFromFloat(w.limit));
         const slots = try g.reshape(ids, &.{d.r * topk});
         if (d.r == 1 and down_row_ready and downRowTakes(g, w, d)) return try downRow(g, w, d, act, slots);
@@ -563,19 +552,6 @@ pub fn wayAt(w: *const Weights, rows: c_int, apart: bool) ?Way {
     return if (misfit(w, d, latent[1] * 4) == null) wayOf(w, d, apart) else null;
 }
 
-/// More writers share fewer picks. The vector gate rounds before the clamp, unlike
-/// the plan, so changing this cutoff may change words even for the same picks.
-fn moreVectors(w: *const Weights, d: Shape, users: usize) bool {
-    if (d.r <= 8 or d.r > single.extra_rows or !trial.has(.nine_experts)) return false;
-    const last: c_int = switch (users) {
-        1 => 9,
-        2 => 10,
-        4 => single.extra_rows,
-        else => return false,
-    };
-    return d.r <= last and w.blocks_only and w.bits == 4 and d.k == 1536 and d.n == 768 and down_row_ready;
-}
-
 fn partsOfRows(g: *Graph, w: *const Weights, d: Shape, x: Array, to: Route, apart: bool) !?Parts {
     const ids = to.ids;
     switch (wayOf(w, d, apart)) {
@@ -584,12 +560,7 @@ fn partsOfRows(g: *Graph, w: *const Weights, d: Shape, x: Array, to: Route, apar
             if (!apart and d.r == vector_rows + 1) forms.ran(.nears, @intCast(d.r));
             if (try vectors(g, w, x, ids, to.twice)) |parts| return .{ .parts = parts };
         },
-        .plan => if (moreVectors(w, d, to.users)) {
-            if (try vectorParts(g, w, x, ids, to.twice, true)) |parts| {
-                trial.nine.experts += 1;
-                return .{ .parts = parts };
-            }
-        },
+        .plan => {},
     }
     return .{ .parts = try passes(g, &expert_kernel, w, x, ids, try plan(g, ids, d.r, d.experts)) };
 }
@@ -666,7 +637,7 @@ pub fn front(g: *Graph, low: Array, beside: Array, to: Route) !Front {
 fn entered(g: *Graph, low: Array, beside: Array, to: Route) !Front {
     var in: [3]Array = .{ low, beside, to.ids };
     if (kit.mlx_ops.shape(low)[0] > planned) try @import("../rows.zig").together(g, &in, &.{});
-    return .{ .low = in[0], .beside = in[1], .to = .{ .ids = in[2], .weights = to.weights, .twice = to.twice, .users = to.users } };
+    return .{ .low = in[0], .beside = in[1], .to = .{ .ids = in[2], .weights = to.weights, .twice = to.twice } };
 }
 
 /// For ranks that add the latent rows (`latent_sum.zig`): this rank's part of those, and its own and the other rank's inner numbers of the shared

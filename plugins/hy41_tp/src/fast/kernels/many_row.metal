@@ -1,7 +1,7 @@
 // many_row: ROWS rows bf16 [ROWS, K] times an 8-bit matrix [N, K] in groups of 64, all rows on one read of the codes. Each row gets the words of MLX's
-// kernel for one row (affine_qmv_fast, K a multiple of 256): the same sums in the same order, 8 numbers a lane, F32. A SIMD group makes OUT outputs.
+// kernel for one row (affine_qmv_fast, K a multiple of 256): the same sums in the same order, 8 numbers a lane, F32. A SIMD group makes 2 outputs.
 #pragma METAL fp contract(off)
-constexpr int NSG = 2;
+constexpr int OUT = 2, NSG = 2;
 const int K = x_shape[1], N = w_shape[0];
 const int lane = int(thread_index_in_simdgroup);
 const int first = (int(threadgroup_position_in_grid.x) * NSG + int(simdgroup_index_in_threadgroup)) * OUT;

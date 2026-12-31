@@ -26,18 +26,8 @@ fn groups(next: *const [3]l.Array) [3]c_int {
 
 /// A sum of each group's words, read once `producer` is computed. Null without a GPU, or for matrices of less than a group.
 pub fn read(g: *l.Graph, next: *const [3]l.Array, producer: l.Array) !?l.Array {
-    return readFor(g, next, producer, 0);
-}
-
-/// Same link, sum order and landing dependency. Suppress only a prefetch that would have launched.
-pub fn readFor(g: *l.Graph, next: *const [3]l.Array, producer: l.Array, rows: usize) !?l.Array {
-    const trial = @import("../trial.zig");
     const ends = groups(next);
     if (!kit.mlx.streamIsGpu(g.s) or ends[2] == 0) return null;
-    if (trial.between(rows, .nine_skip)) {
-        trial.nine.skip += 1;
-        return null;
-    }
     const args = [_]l.Array{ next[0], next[1], next[2], producer };
     return (try l.launch(g, &kernel, &args, .{ .grid = .{ ends[2] * 256, 1, 1 }, .group = 256 }, &.{ .{ "A", ends[0] }, .{ "B", ends[1] } }, 1, .{.{ ends[2..], .uint32 }}))[0];
 }

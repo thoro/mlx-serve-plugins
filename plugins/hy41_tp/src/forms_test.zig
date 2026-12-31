@@ -654,13 +654,11 @@ test "hy41_tp forms: at the release's widths, without a GPU: the sums a pair's r
     try expectForms(&b, false, 0);
 }
 
-test "hy41_tp gpu nine: route, stream and read-ahead bits separately keep all logits on a link" {
+test "hy41_tp gpu nine: routing and stream sums each keep every logit on a link" {
     const tk = @import("fast/testkit.zig");
-    const trial = @import("trial.zig");
     try tk.needNax();
-    const saved = trial.test_mask;
-    defer trial.test_mask = saved;
-    trial.test_mask = 0;
+    const saved = forms.probe;
+    defer forms.probe = saved;
     const forced = fast.waits.forced;
     defer fast.waits.forced = forced;
     fast.waits.forced = false;
@@ -678,22 +676,20 @@ test "hy41_tp gpu nine: route, stream and read-ahead bits separately keep all lo
             defer g.deinit();
             var counts: [4]u32 = undefined;
             for (counts[0..writers], 0..) |*c, i| c.* = @intCast(rows / writers + @as(usize, @intFromBool(i < rows % writers)));
-            var plain: A = undefined;
-            for ([_]u16{ 0, 1 << 7, 1 << 8, 1 << 13 }) |mask| {
+            // Keep the same 8-bit sums on both sides of each exact comparison.
+            var together: A = undefined;
+            for ([_]forms.Probe{ .{}, .{ .old = .route }, .{ .old = .streams } }) |arm| {
                 var caches: [4]driver.Cache = undefined;
                 for (&caches) |*c| c.* = try reference.newCache();
                 defer for (&caches) |*c| c.deinit();
-                trial.test_mask = mask;
-                trial.nine = .{};
+                forms.probe = arm;
                 const out = try b.together(&g, &caches, who[0..writers], counts[0], if (writers == 1) &.{} else counts[0..writers]);
                 try ops.eval(out);
-                if (mask == 0) plain = out else try testing.expect(try sameWords(&g, plain, out));
+                if (arm.old == null) together = out else try testing.expect(try sameWords(&g, together, out));
                 const active = rows > 8 and rows <= 16;
-                try testing.expectEqual(trial.Nine{
-                    .route = if (active and mask == 1 << 7) 2 else 0,
-                    .stream = if (active and mask == 1 << 8) 7 else 0,
-                    .skip = if (active and mask == 1 << 13) 4 else 0,
-                }, trial.nine);
+                try testing.expectEqual(active, forms.probe.product > 0);
+                try testing.expectEqual(@as(usize, if (active and arm.old != .route) 2 else 0), forms.probe.route);
+                try testing.expectEqual(@as(usize, if (active and arm.old != .streams) 7 else 0), forms.probe.streams);
             }
         }
     }

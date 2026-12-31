@@ -4,7 +4,6 @@
 
 const std = @import("std");
 const kit = @import("mlx_serve");
-const trial = @import("../trial.zig");
 const forms = @import("../forms.zig");
 const l = @import("launch.zig");
 const waits = @import("waits.zig");
@@ -248,7 +247,7 @@ fn rowLaunch(comptime five: bool, g: *Graph, x: Streams, site: *const Site, e: A
     const few: usize = @intCast(r);
     std.debug.assert(!x.waits or (!five and r <= forms.most_rows));
     // The same sums as row_kernel. At 9..16 the sum has already landed.
-    const extra = !five and d == 3072 and trial.between(few, .nine_stream);
+    const extra = !five and d == 3072 and forms.extended(few, .streams);
     const again = forms.few(few) or extra;
     if (x.waits) forms.ran(.waited, few);
     if (again) forms.ran(.twice, few);
@@ -264,7 +263,7 @@ fn rowLaunch(comptime five: bool, g: *Graph, x: Streams, site: *const Site, e: A
     const result = try l.launch(g, kernel, &.{ x.y, x.norm, x.gates, x.h, e, site.mixes, site.scale, site.base, site.norm, counter }, at, &.{
         .{ "D", d }, .{ "MIX", mix }, .{ "NT", cut.slices }, .{ "TPG", cut.threads },
     }, if (five) 5 else 4, if (five) outs ++ [_]l.Out{.{ &.{8}, .float32 }} else outs);
-    if (extra) trial.nine.stream += 1;
+    if (extra) forms.launched(.streams);
     return result;
 }
 
