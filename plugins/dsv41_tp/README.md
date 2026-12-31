@@ -74,6 +74,10 @@ Second Mac (rank 1), once the first one is listening:
 ./mlx-serve worker --coordinator IP:7100 --device rdma_en3 --model-dir ~/models
 ```
 
+To use a PEFT or mlx-lm adapter, add `--lora ~/adapters/wo_a` to both commands. Each Mac needs the same adapter
+and `adapter_config.json`. Both fold their own rows of the trunk’s BF16 `layers.N.attn.wo_a` weights at load.
+Use `--lora ~/adapters/wo_a:0.5` on both to override the configured scale. Rank is at most 256.
+
 The worker ends when the first Mac is not listening; start it again then. Load the model and ask:
 
 ```sh

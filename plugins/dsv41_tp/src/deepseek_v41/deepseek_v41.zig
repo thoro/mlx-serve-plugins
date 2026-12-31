@@ -1196,6 +1196,28 @@ fn loadExperts(m: *Dsv41Model, w: *Weights, comptime pfx: []const u8, li: usize,
     return error.MissingWeight;
 }
 
+/// Read the resident matrix after any load-time fold. Only an exact conversion
+/// may replace it with codes for the output blocks.
+pub fn loadWoA(m: *Dsv41Model, w: *Weights, comptime pfx: []const u8, li: usize) !Lin {
+    const c = &m.cfg;
+    const heads = c.num_attention_heads;
+    const hd = c.head_dim;
+    const og = c.dsv4_o_groups;
+    const ol = c.dsv4_o_lora_rank;
+    var wo_a = try getLin(w, heads * hd / og, pfx ++ ".{d}.attn.wo_a", .{li});
+    if (wo_a.s.ctx == null) if (try exactMxfp8(m.s, wo_a.w)) |pair| {
+        // A decode step reads every wo_a: half the bytes, the same values.
+        wo_a = .{ .w = try m.own(pair[0]), .s = try m.own(pair[1]), .qp = .{ .bits = 8, .group_size = 32, .mode = .mxfp8 } };
+        var buf: NameBuf = undefined;
+        w.remove(try std.fmt.bufPrint(&buf, pfx ++ ".{d}.attn.wo_a.weight", .{li}));
+    };
+    inline for (.{ "w", "s", "b" }) |field| {
+        const x = @field(wo_a, field);
+        if (x.ctx != null) @field(wo_a, field) = try ownReshape(m, x, &.{ ci(og), ci(ol), @intCast(dim(x, -1)) });
+    }
+    return wo_a;
+}
+
 pub fn loadLayer(m: *Dsv41Model, w: *Weights, comptime pfx: []const u8, li: usize) !Layer {
     const c = &m.cfg;
     const d = c.hidden_size;
@@ -1209,17 +1231,7 @@ pub fn loadLayer(m: *Dsv41Model, w: *Weights, comptime pfx: []const u8, li: usiz
     const ratio: u8 = if (stage) 0 else c.dsv4_compress_ratios[li];
     const is_kv = !stage and m.isKvSource(li);
     const is_ix = !stage and m.isIndexSource(li);
-    var wo_a = try getLin(w, heads * hd / og, pfx ++ ".{d}.attn.wo_a", .{li});
-    if (wo_a.s.ctx == null) if (try exactMxfp8(m.s, wo_a.w)) |pair| {
-        // A decode step reads every wo_a: half the bytes, the same values.
-        wo_a = .{ .w = try m.own(pair[0]), .s = try m.own(pair[1]), .qp = .{ .bits = 8, .group_size = 32, .mode = .mxfp8 } };
-        var buf: NameBuf = undefined;
-        w.remove(try std.fmt.bufPrint(&buf, pfx ++ ".{d}.attn.wo_a.weight", .{li}));
-    };
-    inline for (.{ "w", "s", "b" }) |field| {
-        const x = @field(wo_a, field);
-        if (x.ctx != null) @field(wo_a, field) = try ownReshape(m, x, &.{ ci(og), ci(ol), @intCast(dim(x, -1)) });
-    }
+    const wo_a = try loadWoA(m, w, pfx, li);
     const sink = blk: {
         const raw = try getW(w, pfx ++ ".{d}.attn.attn_sink", .{li});
         var r = mlx.mlx_array_new();
