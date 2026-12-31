@@ -990,8 +990,9 @@ fn ownRows(format: fixture.Format, parts: ?[2]u32) !void {
     }
     // A real first forward negotiates the trial. Warm it before switching.
     try testing.expectEqual(3000, owners.least);
-    trunk.halves = .{ .from = 64, .through = 63, .tile = 4, .index_from = 20 };
-    p.job = &Halved(23, 66, 33).job;
+    // At 13–14 and 27–28 rows the small pack keeps the same MLX split-K mix and seven-vector Engram product.
+    trunk.halves = .{ .from = 54, .through = 53, .tile = 4, .index_from = 20 };
+    p.job = &Halved(21, 54, 27).job;
     try p.both();
     trial.load(true);
     try testing.expect(!owners.on);
@@ -1001,17 +1002,17 @@ fn ownRows(format: fixture.Format, parts: ?[2]u32) !void {
     // Still too few rows, then a joint expert pass. Neither may split ownership.
     try p.both();
     const sums, const gathers = .{ p.sums, p.gathers };
-    owners.least = 64;
-    trunk.halves.through = 66;
+    owners.least = 54;
+    trunk.halves.through = 54;
     try p.both();
     try testing.expectEqual(0, owners.ran);
 
     // Every pre-tail site sends a partial instead of summing. The two
     // cache entries need inputs too. Two gathers restore the tail's state.
-    trunk.halves.through = 63;
+    trunk.halves.through = 53;
     const sends = 4 * (fixture.layers - 1);
     const inputs = sends + 2;
-    inline for (.{ .{ 20, 64, 32 }, .{ 23, 66, 33 } }) |sizes| {
+    inline for (.{ .{ 20, 56, 28 }, .{ 21, 54, 27 } }) |sizes| {
         p.job = &Halved(sizes[0], sizes[1], sizes[2]).job;
         const before = owners.ran;
         try p.both();
@@ -1025,4 +1026,86 @@ fn ownRows(format: fixture.Format, parts: ?[2]u32) !void {
     try testing.expectEqual(before, owners.ran);
     try testing.expectEqual(sums, p.sums);
     try testing.expectEqual(gathers, p.gathers);
+}
+
+/// Each rank's logits behind a prompt of 90 rows and one of its steps.
+const Answers = struct {
+    var said: [2][2][256]f32 = undefined;
+
+    fn job(b: *Bench) !void {
+        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
+        var g = b.g.scope();
+        defer g.deinit();
+        var cache = try reference.newCache();
+        defer cache.deinit();
+        for (&said[m.base.tp.rank], [_]c_int{ 90, 1 }) |*to, n| {
+            const logits = try g.astype(try b.prompt(&g, &cache, n), .float32);
+            try ops.eval(logits);
+            @memcpy(to, mlx.mlx_array_data_float32(logits).?[0..mlx.mlx_array_size(logits)]);
+        }
+    }
+
+    /// The largest difference between the two ranks' numbers and `want`, as a part of the largest number.
+    fn off(want: *const [2][2][256]f32) f32 {
+        var most: f32 = 0;
+        var far: f32 = 0;
+        for (want, &said) |*w, *s| for (w, s) |*a, *b| for (a, b) |x, y| {
+            most = @max(most, @abs(x));
+            far = @max(far, @abs(x - y));
+        };
+        return far / most;
+    }
+};
+
+test "hy41_tp latent sum: bit 7 adds the experts' latent rows and gives the reference's streams and logits, from floats and from codes" {
+    const trial = @import("trial.zig");
+    const latent_sum = @import("latent_sum.zig");
+    const least = latent_sum.least;
+    trial.test_wanted = true;
+    latent_sum.least = 9;
+    defer {
+        latent_sum.least = least;
+        trial.test_wanted = null;
+        trial.load(false);
+    }
+    const on = [_]u32{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, 1 << 7 };
+    for ([_]fixture.Format{ .{}, .{ .bits = 4 }, .{ .released = true, .rounded = true, .drafts = true, .lossless = true } }) |format| {
+        var p: Pair = .{};
+        try p.open(format, if (format.lossless) .{ 0, 1 } else null);
+        defer p.close();
+        // The first forward makes the matrices from both ranks' halves.
+        p.job = &Answers.job;
+        try p.both();
+        const want = Answers.said;
+        const sums = p.sums;
+        try testing.expectEqual(0, latent_sum.ran);
+        try testing.expect(trial.pass(&on, 0, on.len));
+        try p.both();
+        if (format.lossless) {
+            // Such a pack keeps the finished rows' sum, bit on or off.
+            try testing.expectEqual(0, latent_sum.ran);
+            try testing.expectEqual(0, Answers.off(&want));
+            continue;
+        }
+        // All layers but the dense one and the last, which reads the prompt's last row alone. A step keeps the finished rows' sum.
+        const layers = fixture.layers - 2;
+        try testing.expectEqual(2 * layers, latent_sum.ran);
+        try testing.expectEqual(sums, p.sums);
+        const far = Answers.off(&want);
+        if (far > 1e-4) std.debug.print("with {any}: {e} off\n", .{ format.bits, far });
+        try testing.expect(far <= 1e-4);
+        if (format.bits == null) {
+            p.job = null;
+            try p.expectNear(&.{ 37, 53, 1, 1, 1, 1, 1, 1, 1, 1 });
+            try testing.expectEqual(2 * layers + 2 * 2 * (fixture.layers - 1), latent_sum.ran);
+            p.job = &Answers.job;
+        }
+        // Another layer's shared expert shows.
+        for (&p.ranks) |*b| {
+            const wholes = @constCast(@as(*plugin.Model, @ptrCast(@alignCast(b.t.model))).base.weights.wholes);
+            wholes[1].?.other = wholes[2].?.other;
+        }
+        try p.both();
+        try testing.expect(Answers.off(&want) > 1e-2);
+    }
 }

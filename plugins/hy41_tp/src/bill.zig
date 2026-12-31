@@ -12,6 +12,7 @@ const Upper = @import("fast/head4.zig").Upper;
 const small_wide = @import("fast/small_wide.zig");
 const keys = @import("fast/keys.zig");
 const packed12 = @import("fast/packed12.zig");
+const latent_sum = @import("latent_sum.zig");
 /// The rows of a prompt's rest that the host joins to its last pass, and one.
 const rest = kit.bases.run.TAIL_MERGE_MAX;
 const TensorCut = kit.weights.shard.TensorCut;
@@ -219,6 +220,7 @@ fn headerBytes(a: std.mem.Allocator, json: []const u8, p: *const abi.Parsed, ran
         if (unit and t.shape.len == 2 and t.shape[1] * 4 == hidden and std.mem.eql(u8, t.dtype, "U32"))
             sum.all += small_wide.billed(name, part, hidden);
         if (unit and std.mem.eql(u8, t.dtype, "U32")) sum.all += keys.billed(name, part);
+        if (rank != null and !sum.lossless) sum.all += latent_sum.billed(name, part);
         // A lone row of a pair's rounds reads the copy (`rounds.Rounds.picked`).
         if (std.mem.eql(u8, name, "lm_head.weight") and t.shape.len == 2 and std.mem.eql(u8, t.dtype, "U32") and hidden > 0 and t.shape[1] * 4 == hidden) {
             const n = part / hidden;
@@ -420,6 +422,42 @@ test "hy41_tp key rows: the bill counts those of the target's and of the drafter
         try testing.expect(bytes[0] > 0);
         try testing.expectEqual(bytes[0], bytes[1]);
         try testing.expectEqual((448 + 2 * 192) * bytes[0], 448 * bytes[2]);
+    }
+}
+
+test "hy41_tp latent sum: the bill counts the other rank's part of the shared expert and both closes where a trial's load keeps them" {
+    const mem: kit.sdk.fixture.MemDir = .{ .files = &.{} };
+    var p: abi.Parsed = .{};
+    try testing.expect(config.parse(&mem.packDir(), .of(fixture.wide_json), .{}, null, true, &p).isOk());
+    defer config.freeParsed(&p);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    defer trial.test_wanted = null;
+    const half = 1536 * 3072 / 2;
+    // This rank's bytes of a tensor, and what the trial's load holds of it beside them.
+    for ([_]struct { []const u8, []const u8, u64, u64 }{
+        .{ "shared_experts.gate_proj.weight", "[1536,768]", half, half },
+        .{ "shared_experts.up_proj.weight", "[1536,768]", half, half },
+        .{ "shared_experts.up_proj.scales", "[1536,48]", half / 32, half / 32 },
+        .{ "shared_experts.down_proj.weight", "[3072,384]", half, 2 * half },
+        .{ "routed_expert_up_proj.weight", "[3072,384]", 2 * half, 2 * half },
+        .{ "routed_expert_down_proj.weight", "[1536,768]", 2 * half, 0 },
+    }) |x| {
+        const codes = std.mem.endsWith(u8, x[0], ".weight");
+        const json = try std.fmt.allocPrint(arena.allocator(), "{{\"model.layers.1.mlp.{s}\":{{\"dtype\":\"{s}\",\"shape\":{s},\"data_offsets\":[0,{d}]}}}}", .{
+            x[0], if (codes) "U32" else "BF16", x[1], @as(u64, if (codes) 2 * half else half / 16),
+        });
+        var all: [3]u64 = undefined;
+        for (&all, [_]bool{ false, true, true }, [_]bool{ false, false, true }) |*n, wanted, lossless| {
+            trial.test_wanted = wanted;
+            var h: Held = .{ .lossless = lossless };
+            const was = matrix_unit;
+            defer matrix_unit = was;
+            matrix_unit = false;
+            try headerBytes(arena.allocator(), json, &p, 1, &h);
+            n.* = h.all;
+        }
+        try testing.expectEqual([3]u64{ x[2], x[2] + x[3], x[2] }, all);
     }
 }
 

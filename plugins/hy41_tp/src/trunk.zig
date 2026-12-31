@@ -13,6 +13,7 @@ const attn = @import("attention.zig");
 const indexer = @import("indexer.zig");
 const ff = @import("experts.zig");
 const own_rows = @import("own_rows.zig");
+const latent_sum = @import("latent_sum.zig");
 const read_trial = @import("read_once.zig");
 const engram = @import("engram.zig");
 const drafter = @import("drafter.zig");
@@ -58,6 +59,8 @@ pub const Trunk = struct {
         turns: A,
         embed: A,
         layers: []const Layer,
+        /// For each layer, where a trial's load holds them (`holdWholes`).
+        wholes: []const ?latent_sum.Whole = &.{},
         tables: []const engram.Table,
         head_site: streams.Site,
         head: weights.Matrix,
@@ -652,18 +655,14 @@ const Flow = struct {
         f.x.large = f.rows.large;
         var m = if (f.owner != null) try f.takeInput(lg) else try streams.enter(lg, f.x, &l.mlp_site, eps);
         m.x = try f.withProduct(lg, i, 1, m.x);
-        const own = switch (l.mlp) {
-            .dense => |*d| try ff.dense(lg, d, m.x),
-            .experts => |*e| try ff.experts(lg, cfg, e, m.x, &f.rows),
+        const next = if (i + 1 == f.w.layers.len) null else f.w.layers[i + 1].attention.next(f.rows.tokens.len);
+        const y = switch (l.mlp) {
+            .dense => |*d| try f.sum(lg, try ff.dense(lg, d, m.x), m.made(), next),
+            .experts => |*e| if (f.wholeOf(i)) |whole| both: {
+                const own = try ff.latent(lg, cfg, e, whole, m.x, &f.rows);
+                break :both try f.latentSum(lg, whole, own.part, own.inner, m.made(), next);
+            } else try f.sum(lg, try ff.experts(lg, cfg, e, m.x, &f.rows), m.made(), next),
         };
-        try f.fedBy(lg, i, m, own);
-    }
-
-    /// The feed-forward part's `own` becomes layer `i`'s end.
-    fn fedBy(f: *Flow, lg: *Graph, i: usize, m: fast.hc.Entered, own: A) !void {
-        const cfg = f.w.cfg;
-        const l = &f.w.layers[i];
-        const y = try f.sum(lg, own, m.made(), if (i + 1 == f.w.layers.len) null else f.w.layers[i + 1].attention.next(f.rows.tokens.len));
         const captured = std.mem.indexOfScalar(u32, f.r.capture_layers, @intCast(i)) != null;
         try f.pass(.{ .h = m.h, .gates = m.gates, .y = y, .norm = l.mlp_out, .waits = f.waits(), .own = m.own and !captured });
         if (f.owner) |*o| o.next = .{ .attention = i + 1 };
@@ -754,8 +753,27 @@ const Flow = struct {
             fast.waits.used.sums += 1;
             return full;
         }
-        const read = if (f.link == .reads) if (next) |n| try fast.ahead.read(g, &n, part) else null else null;
-        return facts.landed(g, full, own, read orelse own);
+        return facts.landed(g, full, own, try f.readAhead(g, part, next) orelse own);
+    }
+
+    /// Reads `next` while the sum of `part` is on the link, if this pass does that.
+    fn readAhead(f: *const Flow, g: *Graph, part: A, next: ?[3]A) !?A {
+        return if (f.link == .reads) if (next) |n| fast.ahead.read(g, &n, part) else null else null;
+    }
+
+    /// What expert layer `i` has for a pass whose ranks add the latent rows. Null: they add the finished ones.
+    fn wholeOf(f: *const Flow, i: usize) ?*const latent_sum.Whole {
+        if (f.w.wholes.len == 0 or !latent_sum.on or f.rows.tokens.len < latent_sum.least or f.link == .hops or f.owner != null) return null;
+        return if (f.w.wholes[i]) |*whole| whole else null;
+    }
+
+    /// The finished rows from the ranks' sum of the latent `part`. The shared expert's own come from its `inner` numbers while that sum is on the link.
+    fn latentSum(f: *const Flow, g: *Graph, whole: *const latent_sum.Whole, part: A, inner: A, own: A, next: ?[3]A) !A {
+        const beside = try whole.down.times(g, inner);
+        const full = try f.c.tp.allSum(g, part);
+        const first = if (try f.readAhead(g, part, next)) |read| try facts.after(g, beside, &.{read}) else beside;
+        latent_sum.ran += 1;
+        return g.add(try whole.up.times(g, try facts.landed(g, full, own, first)), beside);
     }
 };
 
@@ -768,6 +786,16 @@ const Head = struct {
         return weights.gathered(c.g, c.tp, try c.g.reshape(own, &.{ sh[0], sh[1], -1 }), 2);
     }
 };
+
+/// Every expert layer's matrices for `latent_sum`, made from both ranks' halves. `a` and `g` hold them. A layer without loss adds its finished rows.
+pub fn holdWholes(a: std.mem.Allocator, g: *Graph, tp: weights.Tp, w: *Trunk.Weights) !void {
+    const wholes = try a.alloc(?latent_sum.Whole, w.layers.len);
+    for (wholes, w.layers) |*to, *l| to.* = switch (l.mlp) {
+        .dense => null,
+        .experts => |*e| if (e.lossless != null) null else try .of(g, tp, e.shared, e.close, @intCast(w.cfg.routed_expert_hidden_size)),
+    };
+    w.wholes = wholes;
+}
 
 /// The target's weights; the slices are `a`'s.
 pub fn load(a: std.mem.Allocator, r: *const weights.Reader, silent: [3]u32) !Trunk.Weights {

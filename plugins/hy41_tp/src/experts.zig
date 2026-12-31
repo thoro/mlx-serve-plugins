@@ -6,6 +6,7 @@ const kit = @import("mlx_serve");
 const fast = @import("fast/fast.zig");
 const declined = @import("declined.zig");
 const forms = @import("forms.zig");
+const latent_sum = @import("latent_sum.zig");
 const Rows = @import("rows.zig").Rows;
 const weights = @import("weights.zig");
 const Config = @import("../config.zig").Config;
@@ -133,10 +134,15 @@ pub const Experts = struct {
 /// For tests: is shown each call's picks.
 pub var watch: ?*const fn (A) anyerror!void = null;
 
-pub fn experts(g: *Graph, cfg: *const Config, m: *const Experts, x: A, batch: *const Rows) !A {
-    const apart = batch.users == batch.tokens.len;
+fn picksOf(g: *Graph, cfg: *const Config, m: *const Experts, x: A, batch: *const Rows) !fast.experts.Route {
     const to = try route(g, cfg, m, x, batch.large);
     if (watch) |f| try f(to.ids);
+    return to;
+}
+
+pub fn experts(g: *Graph, cfg: *const Config, m: *const Experts, x: A, batch: *const Rows) !A {
+    const apart = batch.users == batch.tokens.len;
+    const to = try picksOf(g, cfg, m, x, batch);
     if (m.lossless) |*banks| {
         const in = try fast.experts.front(g, try m.latent.times(g, x), try m.shared.times(g, x), to);
         if (try fast.expert12.joined(g, banks, in.low, in.beside, in.to, .{ .apart = apart, .limit = cfg.swiglu_limit, .submit_gate = batch.own_rows })) |sum|
@@ -148,15 +154,29 @@ pub fn experts(g: *Graph, cfg: *const Config, m: *const Experts, x: A, batch: *c
     w.submit_gate = batch.own_rows;
     if (try fast.experts.half(g, &w, x, to, apart)) |y| return y;
     declined.note(.experts, fast.experts.refusal(g.s, &w, x, to.ids, to.weights));
-    if (!m.blocks_only) return picked(g, cfg, m, x, to);
+    const beside = try m.shared.times(g, x);
+    const low = try fast.experts.behindShared(g, try m.latent.times(g, x), beside);
+    return m.close.times(g, try g.concat(&.{ try routed(g, cfg, m, low, to), try gated(g, beside) }, 1));
+}
 
+/// `experts` up to the ranks' sum, where they add the latent rows: this rank's `part` of those, and the inner numbers of the whole shared expert,
+/// the other rank's half made once `part` is. A rank whose kernels decline hands in the same two.
+pub fn latent(g: *Graph, cfg: *const Config, m: *const Experts, whole: *const latent_sum.Whole, x: A, batch: *const Rows) !struct { part: A, inner: A } {
+    const to = try picksOf(g, cfg, m, x, batch);
+    const w = m.codes(cfg.swiglu_limit);
+    if (try fast.experts.latentHalf(g, &w, whole.other.codes(), x, to, batch.users == batch.tokens.len)) |y| return .{ .part = y[0], .inner = try whole.inner(g, y[1], y[2]) };
+    declined.note(.experts, fast.experts.refusal(g.s, &w, x, to.ids, to.weights));
+    const part = try routed(g, cfg, m, try m.latent.times(g, x), to);
+    return .{ .part = part, .inner = try whole.inner(g, try gated(g, try m.shared.times(g, x)), try gated(g, try whole.other.times(g, x))) };
+}
+
+/// The picked experts' sum over the latent rows `low`, by MLX's gathers.
+fn routed(g: *Graph, cfg: *const Config, m: *const Experts, low: A, to: fast.experts.Route) !A {
+    if (!m.blocks_only) return picked(g, m.gate_up, m.down, cfg.swiglu_limit, low, to);
     // MLX gathers accept only ordinary rows. Finish this layer here, before another inverse can be queued.
     var tmp = g.scope();
     defer tmp.deinit();
-    var native = m.*;
-    native.gate_up = try rowsOf(&tmp, m.gate_up);
-    native.down = try rowsOf(&tmp, m.down);
-    const y = try picked(&tmp, cfg, &native, x, to);
+    const y = try picked(&tmp, try rowsOf(&tmp, m.gate_up), try rowsOf(&tmp, m.down), cfg.swiglu_limit, low, to);
     try kit.mlx_ops.eval(y);
     return g.keep(y);
 }
@@ -173,9 +193,9 @@ pub fn unpackedSum(g: *Graph, banks: *const fast.packed12.Banks, in: *const fast
     const sh = shape(gate_up);
     const up: Matrix = .{ .w = try tmp.reshape(gate_up, &.{ sh[0], 2, @divExact(sh[1], 2), sh[2] }) };
     const down: Matrix = .{ .w = try banks.down.numbers(&tmp, picks) };
-    var own = in.*;
-    if (few) own.to.ids = try tmp.reshape(try tmp.arange(0, @floatFromInt(slots[0] * slots[1]), 1, .uint32), slots);
-    const y = try pickedSum(&tmp, up, down, &own, limit, dtype(in.low));
+    var to = in.to;
+    if (few) to.ids = try tmp.reshape(try tmp.arange(0, @floatFromInt(slots[0] * slots[1]), 1, .uint32), slots);
+    const y = try tmp.concat(&.{ try picked(&tmp, up, down, limit, in.low, to), try gated(&tmp, in.beside) }, 1);
     if (!few) try kit.mlx_ops.eval(y);
     return g.keep(y);
 }
@@ -185,25 +205,16 @@ fn rowsOf(g: *Graph, b: Matrix) !Matrix {
     return .{ .w = p.w, .s = p.scales, .b = p.biases, .bits = 4 };
 }
 
-/// By MLX's gathers.
-fn picked(g: *Graph, cfg: *const Config, m: *const Experts, x: A, to: fast.experts.Route) !A {
-    const beside = try m.shared.times(g, x);
-    const low = try fast.experts.behindShared(g, try m.latent.times(g, x), beside);
-    return m.close.times(g, try pickedSum(g, m.gate_up, m.down, &.{ .low = low, .beside = beside, .to = to }, cfg.swiglu_limit, dtype(x)));
-}
-
-fn pickedSum(g: *Graph, gate_up: Matrix, down: Matrix, in: *const fast.experts.Front, limit: f32, dt: kit.mlx_ops.Dtype) !A {
-    const to = in.to;
-    const rows = shape(in.low)[0];
+fn picked(g: *Graph, gate_up: Matrix, down: Matrix, limit: f32, low: A, to: fast.experts.Route) !A {
+    const rows = shape(low)[0];
     const sh = shape(gate_up.w);
     const inner = sh[2];
-    const both = try (try gate_up.as(g, &.{ sh[0], 2 * inner })).picked(g, try g.reshape(in.low, &.{ rows, 1, 1, -1 }), to.ids);
+    const both = try (try gate_up.as(g, &.{ sh[0], 2 * inner })).picked(g, try g.reshape(low, &.{ rows, 1, 1, -1 }), to.ids);
     const most = try g.scalarLike(both, limit);
     const gate = try g.silu(try g.minimum(try g.sliceAxis(both, 3, 0, inner), most));
     const up = try g.call(mlx.mlx_clip, .{ try g.sliceAxis(both, 3, inner, 2 * inner), try g.neg(most), most });
     const each = try down.picked(g, try g.mul(gate, up), to.ids);
-    const routed = try g.sum(try g.mul(try g.reshape(each, &.{ rows, shape(to.ids)[1], -1 }), try g.expandDims(to.weights, 2)), 1, false);
-    return g.concat(&.{ try g.astype(routed, dt), try gated(g, in.beside) }, 1);
+    return g.astype(try g.sum(try g.mul(try g.reshape(each, &.{ rows, shape(to.ids)[1], -1 }), try g.expandDims(to.weights, 2)), 1, false), dtype(low));
 }
 
 /// F32 `x @ router.T`. A few rows go as a batch of vectors: one launch in which each keeps the kernel, and so the words, that it has alone.

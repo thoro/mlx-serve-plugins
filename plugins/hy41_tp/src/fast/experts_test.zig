@@ -728,6 +728,35 @@ test "hy41_tp gpu experts: a prompt's rows keep their words with the products ma
     }
 }
 
+test "hy41_tp gpu latent sum: the latent rows and the inner numbers apart have the words they have in one launch" {
+    try tk.needNax();
+    var b = try Block.init(4);
+    defer b.host.deinit();
+    const most = 700;
+    const h = try b.host.normal(most * hidden, 1);
+    const ids = try picks(&b.host, most, bank);
+    const wts = try b.host.alloc(f32, most * topk);
+    for (wts) |*v| v.* = 0.1 + 0.3 * b.host.prng.random().float(f32);
+    // Plans, and the sorted gathers past them.
+    for ([_]usize{ least, 116, round_rows, round_rows + 1, most }) |rows| {
+        errdefer std.debug.print("{d} rows\n", .{rows});
+        var g = l.Graph.init(t.allocator, tk.stream());
+        defer g.deinit();
+        const w = try b.weights(&g);
+        const r: c_int = @intCast(rows);
+        const x = try tk.bf16Array(&g, h[0 .. rows * hidden], &.{ r, hidden });
+        const to: experts.Route = .{
+            .ids = try g.fromSlice(u32, ids[0 .. rows * topk], &.{ r, topk }),
+            .weights = try g.fromSlice(f32, wts[0 .. rows * topk], &.{ r, topk }),
+        };
+        const both = (try experts.joined(&g, &w, try w.latent.times(&g, x, 8), try w.shared.times(&g, x, 8), to, false)) orelse return error.Declined;
+        const got = (try experts.latentHalf(&g, &w, w.shared, x, to, false)) orelse return error.Declined;
+        const inner = try tk.words(&g, try g.sliceAxis(both, 1, k, k + n));
+        try t.expectEqualSlices(u16, try tk.words(&g, try g.sliceAxis(both, 1, 0, k)), try tk.words(&g, got[0]));
+        for (got[1..]) |x_inner| try t.expectEqualSlices(u16, inner, try tk.words(&g, x_inner));
+    }
+}
+
 test "hy41_tp experts: a router with fewer experts than picks is declined" {
     var g = l.Graph.init(t.allocator, tk.stream());
     defer g.deinit();

@@ -114,18 +114,18 @@ pub fn joined(g: *Graph, b: *const Banks, x: Array, beside: Array, to: experts.R
             if (call.submit_gate) try kit.mlx_ops.asyncMany(&.{act});
             const parts = try prompt(g, way, act, &b.down, by, null, d.k, limit);
             if (way == .stream) launched.stream += 1 else launched.sorted += 1;
-            return try experts.summed(g, parts, true, to.weights, beside, place, d.k, d.n);
+            return try experts.summed(g, .{ d.k, d.n }, .{ .parts = parts, .place = place }, to.weights, beside, place);
         },
         .few => {
             const act = (try fewGateUp(g, x, &b.gate_up, to.ids, d.n, @intFromFloat(limit))).?;
             const parts = (try fewDown(g, try g.reshape(act, &.{ slots, d.n }), &b.down, try g.reshape(to.ids, &.{slots}), d.k)).?;
             launched.few += 1;
-            return try experts.summed(g, parts, false, to.weights, beside, to.ids, d.k, d.n);
+            return try experts.summed(g, .{ d.k, d.n }, .{ .parts = parts }, to.weights, beside, to.ids);
         },
         .plan => {
             const parts = try passes(g, x, &b.gate_up, &b.down, to.ids, try plan(g, to.ids, d.experts), d.n, limit);
             launched.plan += 1;
-            return try experts.summed(g, parts, false, to.weights, beside, to.ids, d.k, d.n);
+            return try experts.summed(g, .{ d.k, d.n }, .{ .parts = parts }, to.weights, beside, to.ids);
         },
     }
 }
