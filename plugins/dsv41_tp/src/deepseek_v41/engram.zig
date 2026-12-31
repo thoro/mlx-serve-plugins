@@ -1476,7 +1476,8 @@ extern "c" fn dispatch_release(object: ?*anyopaque) void;
 extern "c" fn dispatch_apply_f(iterations: usize, queue: ?*anyopaque, context: ?*anyopaque, work: *const fn (?*anyopaque, usize) callconv(.c) void) void;
 
 const PAR_ROWS_PER_THREAD = 16;
-const PAR_THREADS = 32;
+// One Mac's drive hands out the most blocks a second at 24 threads: 217,000 and 226,000 on the two Macs, 203,000 and 187,000 at 32.
+const PAR_THREADS = 24;
 
 fn fileSize(fd: c_int) u64 {
     return @intCast(@max(crt.seekEnd(fd), 0));
