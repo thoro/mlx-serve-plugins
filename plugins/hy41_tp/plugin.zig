@@ -339,6 +339,9 @@ fn agree(m: *Model) !void {
     forms.agreed = true;
     forms.draw_ready = common & ready != 0;
     both = common & listens != 0;
+    if (!both) return;
+    try trunk.holdWholes(m.arena.allocator(), &m.weights, m.base.tp, &m.base.weights);
+    try mlx.check(mlx.mlx_clear_cache());
 }
 
 fn unload(mp: *anyopaque) callconv(.c) void {

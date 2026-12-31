@@ -166,9 +166,7 @@ pub const Reader = struct {
 
     /// `x` read now, into a buffer of its own: a half does not hold the whole, and no forward waits for a file.
     pub fn own(r: *const Reader, x: A) !A {
-        const y = try r.g.adopt(try kit.mlx_array.materializedOwnedCopy(r.g.s, x));
-        try kit.mlx_ops.eval(y);
-        return y;
+        return owned(r.g, x);
     }
 
     /// The arrays `xs`, of one shape and type, one behind the other on a new first axis in a buffer of their own. `xs` then show their parts of it.
@@ -297,6 +295,13 @@ pub const Reader = struct {
         return .{ .w = w, .s = try r.own(try g.concat(&.{ a.s, b.s }, axis)), .b = try r.own(try g.concat(&.{ a.b, b.b }, axis)), .bits = a.bits };
     }
 };
+
+/// `x` made now, in a buffer of its own that `g` holds.
+pub fn owned(g: *Graph, x: A) !A {
+    const y = try g.adopt(try kit.mlx_array.materializedOwnedCopy(g.s, x));
+    try kit.mlx_ops.eval(y);
+    return y;
+}
 
 /// Every rank's `x`, one behind the other on `axis`.
 pub fn gathered(g: *Graph, tp: Tp, x: A, axis: usize) !A {
