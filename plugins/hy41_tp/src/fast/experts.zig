@@ -14,6 +14,8 @@ const Graph = l.Graph;
 const nax_header = kit.blocks.qmm.lane_qmm.HEADER;
 
 pub var test_one: ?bool = null;
+/// Tests of the two ranks count a short pass only after both gathers succeeded.
+pub var short_calls: [2]usize = .{ 0, 0 };
 
 /// Whether a load holds the experts only as blocks. `HY41TP_ONE_EXPERTS=0` holds them as rows too, where there is room.
 pub fn oneExperts() bool {
@@ -24,7 +26,8 @@ pub fn oneExperts() bool {
 pub const max_rows = @import("attn.zig").max_rows;
 /// Up to so many rows a plan keeps the picks in the threadgroup's memory, and every number of bits has kernels.
 pub const decode_rows = 192;
-/// Calls of up to so many rows go through a plan, a prompt's too: `decode_rows`, or up to 384. More go through the kit's sorted gathers, whose
+/// A round's plan handles up to 384 rows. Short single-user prompts can already sort at 129.
+/// Longer prompts go through the kit's sorted gathers, whose
 /// tiles share a read among more slots of an expert than a pass here takes. The timing group `crowd` says from where on they are quicker.
 pub const round_plan_rows = 384;
 /// What `half` goes by. Only a timing or a test moves it.
@@ -63,7 +66,8 @@ pub const Weights = struct {
     blocks: ?Blocks = null,
     /// The primary banks themselves are blocked. No second buffers.
     blocks_only: bool = false,
-    reading: ?*@import("../read_bits.zig").Prompt = null,
+    /// Only set for a single user's whole prompt pass.
+    prompt_rank: ?u32 = null,
 };
 
 /// `gate_up` and `down` at 4 bits as `inBlocks` lays them out, in the same shapes. The matrix unit takes a tile of 32 rows, 64 inputs a step: in
@@ -563,7 +567,10 @@ pub fn wayAt(w: *const Weights, rows: c_int, apart: bool) ?Way {
     const latent = sh(w.latent.w);
     if (bank.len != 4 or latent.len != 2) return null;
     const d: Shape = .{ .r = rows, .k = @divTrunc(bank[3] * 32, w.bits), .n = bank[2], .experts = bank[0] };
-    return if (misfit(w, d, latent[1] * 4) == null) wayOf(w, d, apart) else null;
+    if (misfit(w, d, latent[1] * 4) != null) return null;
+    const way = wayOf(w, d, apart);
+    // The single-request column describes a whole prompt.
+    return if (way == .plan and short.serves(w, d, apart)) .sorted else way;
 }
 
 fn partsOfRows(g: *Graph, w: *const Weights, d: Shape, x: Array, to: Route, apart: bool) !?Parts {
@@ -577,13 +584,13 @@ fn partsOfRows(g: *Graph, w: *const Weights, d: Shape, x: Array, to: Route, apar
                 return .{ .parts = parts };
             }
         },
-        .plan => if (short.serves(w, d, apart)) {
+        .plan => if (w.prompt_rank != null and short.serves(w, d, apart)) {
             if (try sortWithScan(g, ids, d.r, d.experts, true)) |maps| {
                 const place, const by, const row = maps;
                 const lim = try g.fromSlice(f32, &.{w.limit}, &.{1});
                 const act = try short.product(g, x, w.gate_up, by, row, d.n, lim);
                 const parts = try short.product(g, act, w.down, by, null, d.k, lim);
-                w.reading.?.sort_short += 1;
+                if (@import("builtin").is_test) short_calls[w.prompt_rank.?] += 1;
                 return .{ .parts = parts, .place = place };
             }
         },

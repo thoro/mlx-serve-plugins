@@ -16,12 +16,39 @@ const shape = kit.mlx_ops.shape;
 
 pub const Token = fast.indexer.Token;
 
+/// Only a single user's prompt. Both halves remember the full pass length.
+pub const Prompt = struct {
+    rows: usize,
+    rank: u32,
+
+    pub fn of(mode: kit.abi.plugin.Mode, users: usize, counts: []const u32, rows: usize, rank: u32) ?Prompt {
+        if (mode != .prefill or users != 1 or counts.len != 0) return null;
+        return .{ .rows = rows, .rank = rank };
+    }
+
+    pub fn wholeRank(p: Prompt, rows: usize) ?u32 {
+        return if (p.rows == rows) p.rank else null;
+    }
+};
+
+test "hy41_tp reading: only an unsplit single prompt can sort, never rounds or riding rows" {
+    const t = std.testing;
+    const pass = Prompt.of(.prefill, 1, &.{}, 384, 1).?;
+    try t.expectEqual(1, pass.wholeRank(384).?);
+    try t.expectEqual(null, pass.wholeRank(192));
+    try t.expectEqual(null, pass.wholeRank(1));
+    try t.expectEqual(null, Prompt.of(.prefill, 1, &.{192}, 192, 0));
+    try t.expectEqual(null, Prompt.of(.prefill, 2, &.{}, 192, 0));
+    for ([_]kit.abi.plugin.Mode{ .batched_rows, .verify, .decode }) |mode|
+        try t.expectEqual(null, Prompt.of(mode, 1, &.{}, 192, 0));
+}
+
 pub const Rows = struct {
     tokens: []const Token,
     users: usize,
     /// A prompt and a small round can both be as wide as a large group.
     large: bool = false,
-    reading: ?*@import("read_bits.zig").Prompt = null,
+    prompt: ?Prompt = null,
     /// Where each user's rows start, and the end of the last one's.
     starts: []const u32,
     /// F32 `[rows, rotary]`, the cosines, then the sines: at each row's token on an indexed layer, at its group's first token there, and at

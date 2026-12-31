@@ -16,7 +16,6 @@ const forms = @import("src/forms.zig");
 const latent_sum = @import("src/latent_sum.zig");
 const read_once = @import("src/read_once.zig");
 const trial = @import("src/trial.zig");
-const reading = @import("src/read_bits.zig");
 const pass_trace = @import("src/pass_trace.zig");
 const waits = @import("src/fast/waits.zig");
 const fast = @import("src/fast/fast.zig");
@@ -71,7 +70,6 @@ pub const Model = struct {
     /// Whether both ranks reported their draw readiness and trial participation.
     asked: bool = false,
     trace_prompts: bool = false,
-    reads: reading.Reads = .empty,
     draw_ready: bool = false,
     /// The bytes that this rank has room for to add latent rows, until the first forward: 0 where it has none, or not the pack for it.
     latent: u64 = 0,
@@ -210,8 +208,6 @@ fn roundsOf(mp: *anyopaque) ?*rounds.Rounds {
 
 fn releaseSlot(mp: *anyopaque, slot: u32) callconv(.c) void {
     if (roundsOf(mp)) |r| r.release(slot);
-    const m: *Model = @ptrCast(@alignCast(mp));
-    _ = m.reads.remove(slot);
     forms.tell(slot);
 }
 
@@ -416,7 +412,6 @@ fn unload(mp: *anyopaque) callconv(.c) void {
     if (m.rounds) |*r| r.deinit();
     // The kit's products keep each matrix's scales alive, and a copy of them.
     kit.blocks.qmm.lane_qmm.release(@intFromPtr(m));
-    m.reads.deinit(gpa);
     m.weights.deinit();
     m.arena.deinit();
     m.base.shared.deinit();
@@ -435,10 +430,7 @@ fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv
     if (m.rounds) |*r| if (r.side.make == null and counts.len == 0) r.sent(f);
     var rows: usize = if (counts.len > 0) 0 else f.rows * @max(f.slots.len, 1);
     for (counts) |n| rows += n;
-    const control = counts.len == 0 and trial.pass(if (f.mode != .batched_rows) f.tokens.slice() else &.{}, if (f.positions.len > 0) f.positions.slice()[0] else 1, rows);
-    const read = if (control) null else reading.begin(&m.reads, gpa, f, counts) catch |e| return .named(.failed, @errorName(e));
-    m.base.weights.reading = read;
-    defer m.base.weights.reading = null;
+    if (counts.len == 0) _ = trial.pass(if (f.mode != .batched_rows) f.tokens.slice() else &.{}, if (f.positions.len > 0) f.positions.slice()[0] else 1, rows);
     // Not for a prompt: a command buffer keeps the memory of all its launches until it is over.
     m.split.follow(counts.len > 0 or rows <= decode_rows);
     if (probe) |h| m.base.weights.pass_head = h;
@@ -446,7 +438,6 @@ fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv
         m.base.weights.pass_head = null;
     };
     const v = run.tableForward(trunk.Trunk, &m.base, f, out);
-    if (v.isOk() and f.rows > 1) if (read) |p| p.tell(m.base.tp.rank, reading.slotOf(f));
     // What only begins a step leaves nothing to draft from.
     if (m.rounds) |*r| if (r.side.make == null) r.remember(f, v.isOk()) catch |e| return .named(.failed, @errorName(e));
     if (v.isOk()) if (probe) |h| h.finish(f.rows, if (f.positions.len > 0) f.positions.slice()[0] else 0);

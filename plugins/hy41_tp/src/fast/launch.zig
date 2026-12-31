@@ -8,7 +8,6 @@ const dense = @import("projections.zig");
 const tk = @import("testkit.zig");
 const forms = @import("../forms.zig");
 const small_wide = @import("small_wide.zig");
-const trial = @import("../trial.zig");
 
 pub const Array = ops.Array;
 pub const Graph = ops.Graph;
@@ -525,14 +524,12 @@ test "hy41_tp gpu nine: Q8 products for 1, 2 and 4 writers against the ordinary 
     }
 }
 
-test "hy41_tp gpu products: MLX and trial blocks against the old calls and float64, including prefetch layout" {
+test "hy41_tp gpu products: MLX and kept blocks against the kit and float64, including prefetch layout" {
     try tk.needNax();
     const t = std.testing;
     const saved = forms.probe;
     defer forms.probe = saved;
     const Matrix = @import("../weights.zig").Matrix;
-    trial.load(true);
-    defer trial.load(false);
     for (release_shapes ++ [_][2]usize{.{ 3072, 1536 }}) |shape| {
         const n, const k = shape;
         const out: c_int = @intCast(n);
@@ -561,32 +558,28 @@ test "hy41_tp gpu products: MLX and trial blocks against the old calls and float
             var scope = g.scope();
             defer scope.deinit();
             const x = try tk.bf16Array(&scope, input[0 .. r * k], &.{ @intCast(r), cols });
-            forms.probe = .{ .old = .native };
-            try t.expect(trial.pass(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, 0 }, 0, 7));
-            const today = try tk.words(&scope, try w.times(&scope, x, 8));
-            try t.expectEqual(@as(usize, @intFromBool(r > 128 or (!kept and r >= 28))), forms.probe.native);
             forms.probe = .{};
-            try t.expect(trial.pass(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, 2 }, 0, 7));
             const blocks = kept and r >= 41 and r <= 128;
             try t.expectEqual((if (blocks) w.wide.? else w.w).ctx, matrix.read(r).ctx);
             const before = small_wide.ran;
             const got = try tk.words(&scope, try w.times(&scope, x, 8));
             try t.expectEqual(@as(usize, @intFromBool(blocks)), small_wide.ran - before);
             try t.expectEqual(@as(usize, @intFromBool(!kept or r > 128)), forms.probe.native);
-            if (!kept) {
-                try t.expectEqualSlices(u16, try tk.words(&scope, try scope.qmm(x, w.w, w.scales, w.biases, 64, 8)), got);
-            } else if (!blocks or r >= 65) try t.expectEqualSlices(u16, today, got);
+            // Only compare two launches when the kit's lane product differs from the chosen form.
+            const reference = if (blocks or (!kept and r < 28))
+                try tk.words(&scope, try scope.adopt((try kit.blocks.qmm.lane_qmm.qmm(x, w.w, w.scales, w.biases, 8, 64, scope.s)) orelse return error.Declined))
+            else
+                null;
             const base = try host.alloc(u16, r * stride);
             const sample = try host.alloc(u16, r * stride);
             for (0..r) |i| for (0..stride) |j| {
                 const col = j * (n - 1) / (stride - 1);
-                base[i * stride + j] = today[i * n + col];
+                if (reference) |v| base[i * stride + j] = v[i * n + col];
                 sample[i * stride + j] = got[i * n + col];
             };
-            const old = tk.distance(base, truth[0..base.len]);
             const err = tk.distance(sample, truth[0..sample.len]);
-            errdefer std.debug.print("distance {e} against {e}\n", .{ err, old });
-            try t.expect(err < 3 * old);
+            try t.expect(err < 0.006);
+            if (reference != null) try t.expect(err < 3 * tk.distance(base, truth[0..base.len]));
         }
     }
 }

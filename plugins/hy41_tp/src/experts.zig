@@ -162,7 +162,7 @@ pub fn experts(g: *Graph, cfg: *const Config, m: *const Experts, x: A, batch: *c
         return m.close.times(g, try unpackedSum(g, banks, &in, cfg.swiglu_limit));
     }
     var w = m.codes(cfg.swiglu_limit);
-    if (batch.users == 1) w.reading = batch.reading;
+    if (batch.prompt) |p| w.prompt_rank = p.wholeRank(batch.tokens.len);
     if (try fast.experts.half(g, &w, x, to, vectorBatch(&w, batch.users, batch.tokens.len))) |y| return y;
     declined.note(.experts, fast.experts.refusal(g.s, &w, x, to.ids, to.weights));
     const beside = try m.shared.times(g, x);
@@ -301,7 +301,7 @@ test "hy41_tp lossless: the load's log names the launch that every number of row
     try t.expectEqual(8704, most);
     var buf: [256]u8 = undefined;
     for ([_]struct { *const Experts, []const u8, []const u8 }{
-        .{ &coded, "1 to 5 few, 6 to 384 plan, 385 to 895 sorted, 896 to 8703 stream, 8704 to 8704 sorted", "1 to 8 few, 9 to 192 plan" },
+        .{ &coded, "1 to 5 few, 6 to 128 plan, 129 to 895 sorted, 896 to 8703 stream, 8704 to 8704 sorted", "1 to 8 few, 9 to 192 plan" },
         .{ &rows, "1 to 5 few, 6 to 384 plan, 385 to 8704 sorted", "1 to 8 few, 9 to 192 plan" },
         .{ &five, "1 to 5 few, 6 to 192 plan, 193 to 8704 mlx", "1 to 8 few, 9 to 192 plan" },
         .{ &lossless, "1 to 4 few, 5 to 384 plan, 385 to 8703 stream, 8704 to 8704 sorted", "1 to 8 few, 9 to 192 plan" },
@@ -310,7 +310,7 @@ test "hy41_tp lossless: the load's log names the launch that every number of row
         try t.expectEqualStrings(x[2], try x[0].ways(10, true, true, fast.experts.decode_rows, &buf));
         try t.expectEqualStrings("1 to 8704 mlx", try x[0].ways(10, false, false, most, &buf));
         // Vectors need a limit that is a whole number.
-        try t.expect(std.mem.startsWith(u8, try x[0].ways(9.5, true, false, 192, &buf), "1 to 192 plan"));
+        try t.expectEqualStrings(if (x[0] == &coded) "1 to 128 plan, 129 to 192 sorted" else "1 to 192 plan", try x[0].ways(9.5, true, false, 192, &buf));
     }
     var cfg: Config = undefined;
     cfg.num_experts_per_tok = fast.experts.topk;

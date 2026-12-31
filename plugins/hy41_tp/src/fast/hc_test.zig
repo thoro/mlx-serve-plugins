@@ -428,8 +428,17 @@ test "hy41_tp gpu streams: small groups keep every word of the eight-gate mix in
     }
 }
 
+test "hy41_tp reading: short prompt pairs use the existing sixteen and four slices" {
+    for (1..2049) |r| {
+        try t.expectEqual(r >= 128 and r <= 384, hc.promptPairs(r));
+        if (hc.promptPairs(r)) try t.expectEqualDeep(hc.Form{ .eight = if (r == 128) 16 else 4 }, hc.Form.of(@intCast(r)));
+    }
+}
+
 test "hy41_tp gpu reading: only eight gates at 128 to 384 use short pairs, on the same slices" {
     try tk.needNax();
+    const saved = forms.probe;
+    defer forms.probe = saved;
     for ([_]usize{ 4, 8 }) |mix| {
         var c = try Case.init(385, mix);
         defer c.host.deinit();
@@ -441,12 +450,18 @@ test "hy41_tp gpu reading: only eight gates at 128 to 384 use short pairs, on th
             var few = g.scope();
             defer few.deinit();
             var rows = try rowsOf(&few, x, 0, n);
-            rows.own = false;
-            const want = (try hc.enter(&few, rows, &site, eps)).?;
-            var p: @import("../read_bits.zig").Prompt = .{ .mask = 1 << 12 };
-            rows.reading = &p;
+            rows.large = hc.promptPairs(n);
+            forms.probe = .{};
             const got = (try hc.enter(&few, rows, &site, eps)).?;
-            try t.expectEqual(@as(usize, @intFromBool(mix == 8 and n >= 128 and n <= 384)), p.hc8_short);
+            const paired = mix == 8 and n >= 128 and n <= 384;
+            try t.expectEqual(@as(usize, @intFromBool(paired)), forms.probe.pairs);
+            c.rows = n;
+            try check(&c, &few, got);
+            if (!paired) continue;
+            // A small group at the same width uses the ordinary mix.
+            rows.large = false;
+            const want = (try hc.enter(&few, rows, &site, eps)).?;
+            try t.expectEqual(1, forms.probe.pairs);
             try t.expectEqualSlices(u16, try tk.words(&few, want.x), try tk.words(&few, got.x));
             try t.expectEqualSlices(f32, try floats(&few, want.gates), try floats(&few, got.gates));
             try t.expectEqualSlices(f32, try floats(&few, want.h), try floats(&few, got.h));

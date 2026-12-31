@@ -1207,63 +1207,72 @@ test "hy41_tp pass head: tracing whole and halved prompts keeps every logit and 
 }
 
 fn readingPair(gpu: bool) !void {
-    const trial = @import("trial.zig");
-    trial.test_wanted = true;
-    defer trial.test_wanted = null;
-    defer trial.load(false);
     const machine = kit.system.memoryOverrides();
     const was = machine.*;
     defer machine.* = was;
     machine.device_working_set = 1 << 40;
     bill.matrix_unit = true;
     defer bill.matrix_unit = null;
-    var p: Pair = .{ .gpu = gpu, .job = &struct {
-        fn run(b: *Bench) !void {
-            try Answers.read(b, 0, 192);
+    defer fast.experts.test_one = null;
+    var want: @TypeOf(Answers.said) = undefined;
+    var order: [128]bool = undefined;
+    var sums: usize = undefined;
+    var gathers: usize = undefined;
+    const forms = @import("forms.zig");
+    const saved = forms.probe;
+    defer forms.probe = saved;
+    // The ordinary row layout uses the plan on Metal and MLX's direct gathers on CPU.
+    for ([_]bool{ false, true }) |one| {
+        fast.experts.test_one = one;
+        var p: Pair = .{ .gpu = gpu, .job = &struct {
+            fn run(b: *Bench) !void {
+                try Answers.read(b, 0, 192);
+            }
+        }.run };
+        try p.open(.{ .bits = 4, .released = true, .wide = gpu, .many = gpu }, .{ 0, 1 });
+        defer p.close();
+        try p.agree();
+        var bytes: [2]u64 = undefined;
+        for (&p.ranks, &bytes) |*b, *held| {
+            const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
+            held.* = try heldBytes(&m.weights);
+            for (m.base.weights.layers) |*layer| if (layer.mlp == .experts) {
+                try testing.expectEqual(one, layer.mlp.experts.blocks_only);
+                if (one) try testing.expect(layer.mlp.experts.blocks == null);
+            };
         }
-    }.run };
-    try p.open(.{ .bits = 4, .released = true, .wide = gpu, .many = gpu }, .{ 0, 1 });
-    defer p.close();
-    try p.agree();
-    var bytes: [2]u64 = undefined;
-    for (&p.ranks, &bytes) |*b, *held| {
-        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
-        held.* = try heldBytes(&m.weights);
-        for (m.base.weights.layers) |*layer| if (layer.mlp == .experts) {
-            try testing.expect(layer.mlp.experts.blocks_only and layer.mlp.experts.blocks == null);
-        };
-    }
-    try testing.expect(trial.pass(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, 0 }, 0, 7));
-    try p.both();
-    const want = Answers.said;
-    const sums = p.sums;
-    const gathers = p.gathers;
-    const order = p.operations;
-    try testing.expect(sums > 0 and gathers > 0);
-    try testing.expect(trial.pass(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, 1024 }, 0, 7));
-    try p.both();
-    try testing.expectEqual(sums, p.sums);
-    try testing.expectEqual(gathers, p.gathers);
-    try testing.expectEqualSlices(bool, order[0 .. sums + gathers], p.operations[0 .. sums + gathers]);
-    try testing.expectEqual(@as(f32, 0), Answers.off(&want));
-    for (&p.ranks, bytes) |*b, held| {
-        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
-        const read = m.reads.get(0) orelse return error.MissedPrompt;
-        try testing.expectEqual(1024, read.mask);
+        fast.experts.short_calls = .{ 0, 0 };
+        forms.probe = .{};
+        try p.both();
+        // Five eight-gate mixes of the three-layer pack on each rank.
+        try testing.expectEqual(@as(usize, if (gpu) 10 else 0), forms.probe.pairs);
         // The last layer reads a single row after attention. One full sparse layer remains.
-        try testing.expectEqual(@as(usize, @intFromBool(gpu)), read.sort_short);
-        try testing.expectEqual(held, try heldBytes(&m.weights));
-        try testing.expectEqual(null, m.base.weights.reading);
-        table.release_slot.?(b.t.model, 0);
-        try testing.expectEqual(0, m.reads.count());
+        const count: usize = @intFromBool(gpu and one);
+        try testing.expectEqual([2]usize{ count, count }, fast.experts.short_calls);
+        for (&p.ranks, bytes) |*b, held| {
+            const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
+            try testing.expectEqual(held, try heldBytes(&m.weights));
+        }
+        if (!one) {
+            want = Answers.said;
+            sums = p.sums;
+            gathers = p.gathers;
+            order = p.operations;
+            try testing.expect(sums > 0 and gathers > 0 and sums + gathers <= order.len);
+        } else {
+            try testing.expectEqual(sums, p.sums);
+            try testing.expectEqual(gathers, p.gathers);
+            try testing.expectEqualSlices(bool, order[0 .. sums + gathers], p.operations[0 .. sums + gathers]);
+            try testing.expectEqual(@as(f32, 0), Answers.off(&want));
+        }
     }
 }
 
-test "hy41_tp reading: sort_short on both CPU ranks keeps link order and held bytes on refusal" {
+test "hy41_tp reading: a short prompt on both CPU ranks keeps link order, logits and held bytes on refusal" {
     try readingPair(false);
 }
 
-test "hy41_tp gpu reading: sort_short on both ranks runs once each and keeps link order, logits and held bytes" {
+test "hy41_tp gpu reading: a short prompt sorts once on each rank and keeps link order, logits and held bytes" {
     try @import("fast/testkit.zig").needNax();
     try readingPair(true);
 }

@@ -123,7 +123,7 @@ pub const Long = struct {
         if (!ties or m.index == null or rows.tokens.len != 1 or !indexer.picking(cfg, rows)) return null;
         tied += 1;
         const raw = .{ try m.q_a.times(g, x), try m.kv_a.times(g, x) };
-        return .{ .raw = raw, .low = try normed(cfg, m, g, raw[0], x), .own = try rowsFor(g, raw[1], m.kv_norm, rows.indexed, cfg.rms_norm_eps, rows.large, rows.reading) };
+        return .{ .raw = raw, .low = try normed(cfg, m, g, raw[0], x), .own = try rowsOf(g, raw[1], m.kv_norm, rows.indexed, cfg.rms_norm_eps, rows.large) };
     }
 };
 /// For tests: whether layers take `Long`, and how many did.
@@ -178,7 +178,7 @@ pub const Abreast = struct {
         first[n..][0..2].* = .{ try m.kv_a.times(g, x), try m.q_a.times(g, x) };
         try facts.together(g, first[0 .. n + 2], &.{});
         const angles = if (m.index != null) rows.indexed else rows.window;
-        var second = [2]A{ try normed(cfg, m, g, first[n + 1], x), try rowsFor(g, first[n], m.kv_norm, angles, cfg.rms_norm_eps, rows.large, rows.reading) };
+        var second = [2]A{ try normed(cfg, m, g, first[n + 1], x), try rowsOf(g, first[n], m.kv_norm, angles, cfg.rms_norm_eps, rows.large) };
         try facts.together(g, &second, &.{});
         var out: Abreast = .{ .low = second[0], .own = second[1] };
         out.late[0] = try m.q_b.times(g, out.low);
@@ -209,7 +209,7 @@ pub fn absorbed(m: *const Attention, g: *Graph, rows: *const facts.Rows, q: A, r
 pub fn append(cfg: *const Config, m: *const Attention, c: *const Ctx, rows: *const facts.Rows, beside: *const Beside, x: A, early: ?*const Early, q: ?A, long: ?*const Long, abreast: ?*const Abreast) !Held {
     const g = c.g;
     const angles = if (m.index != null) rows.indexed else rows.window;
-    var own = if (long) |s| s.own else if (abreast) |s| s.own else if (early) |e| try fast.five.steps.cacheRow(g, &e.call, &e.first) else try rowsFor(g, try m.kv_a.times(g, x), m.kv_norm, angles, cfg.rms_norm_eps, rows.large, rows.reading);
+    var own = if (long) |s| s.own else if (abreast) |s| s.own else if (early) |e| try fast.five.steps.cacheRow(g, &e.call, &e.first) else try rowsOf(g, try m.kv_a.times(g, x), m.kv_norm, angles, cfg.rms_norm_eps, rows.large);
     // The query's product before the append, which then runs beside `absorb`: a barrier less. MLX encodes a launch as late as its readers allow,
     // and gave kv_a, or of the five rows' products q_a's, a level of its own.
     if (q) |first| own = try facts.after(g, own, &.{first});
@@ -350,11 +350,7 @@ fn lone(g: *Graph, x: A) !A {
 
 /// The rows the cache keeps, from kv_a's product `x`: the latent normed, the rotary part turned.
 pub fn rowsOf(g: *Graph, x: A, norm: A, angles: A, eps: f32, large: bool) !A {
-    return rowsFor(g, x, norm, angles, eps, large, null);
-}
-
-fn rowsFor(g: *Graph, x: A, norm: A, angles: A, eps: f32, large: bool, reading: ?*@import("read_bits.zig").Prompt) !A {
-    if (try fast.attn.kvReading(g, x, norm, angles, eps, large, reading)) |y| return y;
+    if (try fast.attn.kvRows(g, x, norm, angles, eps, large)) |y| return y;
     declined.note(.kv_rows, fast.attn.kvRowsRefusal(g.s, x, norm, angles));
     const rank = shape(norm)[0];
     const latent = try g.astype(try g.rmsNorm(try g.sliceAxis(x, 1, 0, rank), norm, eps), dtype(x));

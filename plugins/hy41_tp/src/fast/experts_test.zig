@@ -1166,7 +1166,7 @@ test "hy41_tp gpu experts: mixed checks use the same vector words as separate ro
     }
 }
 
-test "hy41_tp gpu reading: sort_short keeps the release widths' four and two partial sums in order" {
+test "hy41_tp gpu reading: a short prompt keeps the release widths' four and two partial sums in order" {
     try tk.needNax();
     var b = try Block.init(4);
     defer b.host.deinit();
@@ -1192,12 +1192,13 @@ test "hy41_tp gpu reading: sort_short keeps the release widths' four and two par
     for ([_]usize{ 129, 192, 256, 384 }) |rows| {
         var few = g.scope();
         defer few.deinit();
-        var read: @import("../read_bits.zig").Prompt = .{ .mask = 1024, .rows = @intCast(rows) };
-        w.reading = null;
+        experts.short_calls = .{ 0, 0 };
+        w.prompt_rank = null;
         const want = try some(&few, &w, h, ids, wts, 0, rows, false);
-        w.reading = &read;
+        try t.expectEqual([2]usize{ 0, 0 }, experts.short_calls);
+        w.prompt_rank = 0;
         const got = try some(&few, &w, h, ids, wts, 0, rows, false);
-        try t.expectEqual(1, read.sort_short);
+        try t.expectEqual([2]usize{ 1, 0 }, experts.short_calls);
         try t.expectEqualSlices(u16, want, got);
     }
 }

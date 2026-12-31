@@ -44,10 +44,10 @@ pub fn takes(rows: usize) bool {
 }
 
 /// The prefetch and the product read the same layout. Only the measured
-/// matrices can start earlier, and only in a trial load.
+/// matrices start at 41 rows. The others still need 65.
 pub fn reads(rows: usize, w: Array) bool {
     if (takes(rows)) return true;
-    if (rows < 41 or rows >= least or !@import("../trial.zig").has(.stairs_blocks)) return false;
+    if (rows < 41 or rows >= least) return false;
     const sh = shape(w);
     return sh.len == 2 and sh[1] == 3072 and (sh[0] == 576 or sh[0] == 1024 or sh[0] == 1536);
 }

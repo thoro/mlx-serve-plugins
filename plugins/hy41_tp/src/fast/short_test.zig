@@ -8,7 +8,6 @@ const tk = @import("testkit.zig");
 const l = @import("launch.zig");
 const experts = @import("experts.zig");
 const short = @import("short.zig");
-const Prompt = @import("../read_bits.zig").Prompt;
 const top = experts.topk;
 const bank = 512;
 const k = 128;
@@ -176,11 +175,9 @@ test "hy41_tp reading: CPU slot order and inverse on a rank of the many pack aga
     for ([_]usize{ 192, 256, 384 }) |rows| try compare("host", rows, plan, sorted, want);
 }
 
-test "hy41_tp reading: sort_short only replaces a one-copy prompt plan with a wide scan" {
-    var read: Prompt = .{ .mask = 1024 };
-    var w: experts.Weights = .{ .latent = undefined, .shared = undefined, .close = undefined, .gate_up = undefined, .down = undefined, .blocks_only = true, .bits = 4, .limit = 10, .reading = &read };
+test "hy41_tp reading: a short sort only replaces a one-copy prompt plan with a wide scan" {
+    var w: experts.Weights = .{ .latent = undefined, .shared = undefined, .close = undefined, .gate_up = undefined, .down = undefined, .blocks_only = true, .bits = 4, .limit = 10 };
     for ([_]c_int{ 128, 129, 192, 193, 256, 384, 385 }) |r| {
-        read.rows = @intCast(r);
         const shape = .{ .r = r, .experts = bank, .k = 1536, .n = 768 };
         try t.expectEqual(r >= 129 and r <= 384, short.serves(&w, shape, false));
         try t.expect(!short.serves(&w, shape, true));
@@ -194,7 +191,7 @@ test "hy41_tp reading: sort_short only replaces a one-copy prompt plan with a wi
     }
 }
 
-test "hy41_tp gpu reading: sort_short counts both sorted products and their inverse and matches the plan against F32" {
+test "hy41_tp gpu reading: a short sort counts both sorted products and their inverse and matches the plan against F32" {
     try tk.needNax();
     var host = tk.Host.init(741);
     defer host.deinit();
@@ -223,17 +220,25 @@ test "hy41_tp gpu reading: sort_short counts both sorted products and their inve
         const x = try tk.bf16Array(&few, p.x[0 .. rows * k], &.{ r, k });
         const beside = try few.zeros(&.{ r, 2 * n }, .bfloat16);
         const to: experts.Route = .{ .ids = try few.fromSlice(u32, p.ids[0 .. rows * top], &.{ r, top }), .weights = try few.fromSlice(f32, p.weights[0 .. rows * top], &.{ r, top }) };
-        var read: Prompt = .{ .mask = 1024, .rows = @intCast(rows) };
-        var out: [2][]f32 = undefined;
-        for (&out, 0..) |*result, i| {
-            w.reading = if (i == 0) null else &read;
-            const y = (try experts.joined(&few, &w, x, beside, to, false)) orelse return error.Declined;
-            const words = try tk.words(&few, try few.sliceAxis(y, 1, 0, k));
-            result.* = try host.alloc(f32, rows * k);
-            for (result.*, words) |*v, u| v.* = tk.fromBf16(u);
-            try t.expect(!route.scan_wide);
+        const active = rows >= 129 and rows <= 384;
+        experts.short_calls = .{ 0, 0 };
+        w.prompt_rank = 0;
+        const y = (try experts.joined(&few, &w, x, beside, to, false)) orelse return error.Declined;
+        const got = try host.alloc(f32, rows * k);
+        for (got, try tk.words(&few, try few.sliceAxis(y, 1, 0, k))) |*v, u| v.* = tk.fromBf16(u);
+        try t.expect(!route.scan_wide);
+        try t.expectEqual([2]usize{ @intFromBool(active), 0 }, experts.short_calls);
+        if (!active) {
+            // At 128 the plan still serves. At 385 the long prompt sort serves.
+            try t.expect(errorOf(got, want[0..got.len]) < 0.012);
+            continue;
         }
-        try t.expectEqual(@as(usize, @intFromBool(rows >= 129 and rows <= 384)), read.sort_short);
-        if (rows <= 384) try compare("metal", rows, out[0], out[1], want) else try t.expectEqualSlices(f32, out[0], out[1]);
+        // A round with the same picks still uses the plan.
+        w.prompt_rank = null;
+        const ref = (try experts.joined(&few, &w, x, beside, to, false)) orelse return error.Declined;
+        const plan = try host.alloc(f32, rows * k);
+        for (plan, try tk.words(&few, try few.sliceAxis(ref, 1, 0, k))) |*v, u| v.* = tk.fromBf16(u);
+        try t.expectEqual([2]usize{ 1, 0 }, experts.short_calls);
+        try compare("metal", rows, plan, got, want);
     }
 }

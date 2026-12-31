@@ -1023,10 +1023,9 @@ pub const Rounds = struct {
 
     /// The last round already submitted the drafts. These cache reads need only the new call's
     /// slots and positions. The drafter's depth, stops and prices can only shorten each block.
-    fn prepare(r: *Rounds, g: *Graph, fs: []const abi.Forward, lanes: []const Lane, depth: usize) !void {
+    fn prepare(r: *Rounds, g: *Graph, fs: []const abi.Forward, lanes: []const Lane, depth: usize, starts: []u32) !void {
         var caches: [max_users]abi.Handle = undefined;
         var at: [max_users]u32 = undefined;
-        var starts: [max_users + 1]u32 = undefined;
         starts[0] = 0;
         var widest: u32 = 0;
         for (fs, lanes, 0..) |*f, *l, u| {
@@ -1048,7 +1047,7 @@ pub const Rounds = struct {
             .tp = r.t.tp,
         };
         if (open_ahead) {
-            const xs = try indexer.openRows(r.t.cfg, &c, starts[0 .. fs.len + 1]);
+            const xs = try indexer.openRows(r.t.cfg, &c, starts);
             r.side.open_rows = xs;
             try @import("rows.zig").handOver(g, xs, .{});
             for (xs) |x| r.prepared.open_made += @intFromBool(x.ctx != null);
@@ -1063,9 +1062,11 @@ pub const Rounds = struct {
     }
 
     /// Release surplus rows before the first append. A contiguous slice can still share its cache.
-    fn trim(g: anytype, xs: []A, lanes: []const Lane) usize {
+    fn trim(g: anytype, xs: []A, lanes: []const Lane, starts: []const u32) usize {
         var dropped: usize = 0;
         for (lanes, 0..) |*l, u| {
+            // A longer settled block could finish a group whose open rows we never prepared.
+            std.debug.assert(1 + l.n <= starts[u + 1] - starts[u]);
             if (indexer.finishes(l.at, 1 + l.n)) continue;
             var i = u;
             while (i < xs.len) : (i += lanes.len) {
@@ -1106,8 +1107,9 @@ pub const Rounds = struct {
                 r.side.open_rows = null;
                 r.side.histories = null;
             }
+            var starts: [max_users + 1]u32 = undefined;
             if (before != null and @import("trunk.zig").submits and (open_ahead or histories_ahead))
-                try r.prepare(&cache, fs, lanes, draws.depth);
+                try r.prepare(&cache, fs, lanes, draws.depth, starts[0 .. fs.len + 1]);
             var wide: [gap.most_users]Lane = undefined;
             if (!early) {
                 if (small) @memcpy(wide[0..fs.len], lanes);
@@ -1115,7 +1117,7 @@ pub const Rounds = struct {
                 try draws.replace(asked.lanes[0..asked.n]);
             }
             if (!small) {
-                const dropped = if (r.side.open_rows) |xs| trim(&cache, xs, lanes) else 0;
+                const dropped = if (r.side.open_rows) |xs| trim(&cache, xs, lanes, starts[0 .. fs.len + 1]) else 0;
                 const x = try r.read(&g, fs, lanes, false, null);
                 r.prepared.open_used = r.prepared.open_made - dropped;
                 r.prepared.history_used = r.prepared.history_made;
@@ -1461,7 +1463,7 @@ test "hy41_tp prepared: every planned and settled width keeps exactly the requir
             for (1..planned + 1) |actual| {
                 var xs = [_]A{if (made) .{ .ctx = &graph } else .{}};
                 const lane: Lane = .{ .slot = 0, .at = at, .n = @intCast(actual - 1) };
-                const dropped = Rounds.trim(&graph, &xs, &.{lane});
+                const dropped = Rounds.trim(&graph, &xs, &.{lane}, &.{ 0, @intCast(planned) });
                 const want = p != 0 and p + actual >= config.pool;
                 try std.testing.expectEqual(want, xs[0].ctx != null);
                 try std.testing.expectEqual(@as(usize, @intFromBool(made and !want)), dropped);

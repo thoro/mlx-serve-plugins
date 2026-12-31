@@ -13,6 +13,8 @@ For 2 to 4 users, we estimate that a round of up to 8 rows takes 2 to 3 % less t
 With 8 users at 17 to 27 rows, it is about 3 to 5 %. We calculated these estimates by adding the time saved by each change measured separately
 in the same run on two M5 Ultra Macs (31 December, types-083442-a-1).
 
+At 41 to 64 rows, reading small matrices in BF16 blocks saved 0.27 to 0.31 ms per round of 44 to 48 ms in types-172025-a-1 and 0.53 to 0.55 ms in types-083442-a-1.
+
 ### Rounds of 9 to 16 rows
 
 | Change | 2 users, ms a round | 4 users, ms a round | Words |
@@ -27,7 +29,7 @@ We measured the effect of each change separately within the same load. Parenthes
 ### Reading prompts
 
 A load now chooses passes of up to 8,192 rows where the memory allows it, twice as many as 0.4.0. One user who sends 6,000 new tokens or more gets the first
-token about 4 % earlier (31 December, [table of 0.4.0](#prompt-passes-of-at-most-4096-rows)). Up to 4,200 new tokens nothing changes. Beside users who are being
+token about 4 % earlier (31 December, [table of 0.4.0](#prompt-passes-of-at-most-4096-rows)). The larger limit leaves passes of up to 4,200 new tokens unchanged. Beside users who are being
 answered passes stay at 2,048 rows. `--prefill-chunk 4096` brings the old width back.
 
 | Change | 500 new tokens, ms | 900 new tokens, ms | Words |
@@ -36,6 +38,10 @@ answered passes stay at 2,048 rows. `--prefill-chunk 4096` brings the old width 
 
 The Macs share the search from 9 rows and 300,000 scores on. Each row makes one score for every four tokens before it.
 Passes in two halves already shared the search.
+
+With 33,200 tokens already cached, we measured each change separately on two M5 Ultra Macs at 191, 255 and 383 new tokens (31 December, types-172025-a-1).
+- Sorting one user's expert requests at 129 to 384 rows with one copy of the 4-bit weights saved 1.3, 3.8 and 8.2 ms per prompt, respectively.
+- Mixing the eight gates in pairs at 128 to 384 rows saved 2.1, 2.2 and 2.6 ms per prompt, respectively.
 
 ## Changes from 0.3.18 to 0.4.0
 
