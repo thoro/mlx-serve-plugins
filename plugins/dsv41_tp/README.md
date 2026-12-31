@@ -18,6 +18,7 @@ What changed in each version, with its measurements, is in [CHANGELOG.md](CHANGE
 
 Every weight that chooses a token is read as the pack stores it: the experts (4 bits, MXFP4), the trunk (FP8) and the vocabulary
 head (BF16). The drafter alone reads a rounded copy of the head. It only proposes tokens, and the whole model judges them.
+Two settings give up exactness for speed, the expert vote and the 8-bit head. Both are off by default.
 
 ## What it needs
 
@@ -26,7 +27,7 @@ head (BF16). The drafter alone reads a rounded copy of the head. It only propose
   two M5 Ultra with 256 GB each.
 - **macOS** 26.2 or later for RDMA, and 27 or later on both or an older one on both. From macOS 27 on, wide rounds also run
   the attention output projections and the drafter's int8 copy of the vocabulary head on the matrix units.
-- **Memory:** after loading, each Mac holds 159 GB. Contexts and the prompt cache come on top.
+- **Memory:** after loading, each Mac holds 160 GB. Contexts and the prompt cache come on top.
 - **Disk:** the pack [DeepSeek-V4.1-Flash-1214-MLX-Serve-Lossless](https://huggingface.co/ddalcu/DeepSeek-V4.1-Flash-1214-MLX-Serve-Lossless)
   has 512 GB of files. Each Mac needs it whole, or cut for its rank by `mlx-serve dist-cut`.
 - **The server** this version was built for: see [which release fits which](../../README.md#which-release-fits-which).
@@ -85,6 +86,8 @@ curl http://127.0.0.1:11234/v1/chat/completions -H 'Content-Type: application/js
 model's settings on both Macs. `--prefill-chunk` has no effect: the plugin cuts a prompt itself, in chunks of 32,768 tokens.
 
 ## Speed
+
+<<TABLES>>
 
 Version 0.6.21 on the server `mac-20261230c`, from its [release page](https://github.com/thoro/mlx-serve/releases/tag/mac-20261230c):
 two M5 Ultra with 80 GPU cores and 256 GB each, 30 December 2026, without the expert vote, one load. Two loads of one version
