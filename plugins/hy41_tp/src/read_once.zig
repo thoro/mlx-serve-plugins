@@ -14,20 +14,29 @@ const Config = @import("../config.zig").Config;
 /// The most rows of a pass whose halves read the experts in one launch. Above, that launch lost 15.5 ms a prompt with one copy of the experts
 /// (30 December, both Macs), where each half's own had been slower in a bench on one.
 const most_rows = 2560;
+/// The same for a pack without loss, whose experts are 2.7 times the bytes: as far as `expert12.streams` takes the joint call. At 4,000 rows it saved
+/// 2.0 ms of 8.8 a layer on one Mac, without the link (30 December).
+const most_lossless = 4127;
 
-/// The ranks follow the same order of sums even where a kernel declines.
-pub fn takes(rows: c_int) bool {
-    return rows <= most_rows;
+/// The ranks follow the same order of sums even where a kernel declines: this hangs on the kind of the pack alone, which they share.
+pub fn takes(rows: c_int, lossless: bool) bool {
+    return rows <= @as(c_int, if (lossless) most_lossless else most_rows);
 }
 
 /// The most rows of such a pass over the experts of `m`, 0 where they have no joint launch: each half then reads them itself.
 pub fn most(cfg: *const Config, m: *const ff.Experts) c_int {
     const has = if (m.lossless != null) expert12.usable else m.gate_up.bits == 4;
-    return if (has and cfg.num_experts_per_tok == bank.topk) most_rows else 0;
+    if (!has or cfg.num_experts_per_tok != bank.topk) return 0;
+    return if (m.lossless != null) most_lossless else most_rows;
 }
 
-test "hy41_tp read once: a pass of up to 2,560 rows, whatever the sorted tile" {
-    for ([_]c_int{ 960, 2048, 2560, 2561, 3071, 3072, 3840, 4096, 8704 }) |rows| try std.testing.expectEqual(rows <= 2560, takes(rows));
+test "hy41_tp read once: a pass of up to 2,560 rows, whatever the sorted tile, and without loss up to the stream's last" {
+    const t = std.testing;
+    for ([_]c_int{ 960, 2048, 2560, 2561, 3071, 3072, 3840, 4096, 4127, 4128, 8704 }) |rows| {
+        try t.expectEqual(rows <= 2560, takes(rows, false));
+        // The release's widths: the joint call takes both products by the stream, as each half's own would.
+        try t.expectEqual(takes(rows, true), expert12.streams(rows * bank.topk, 512, 1536, 768, 10) and expert12.streams(rows * bank.topk, 512, 768, 1536, 10));
+    }
 }
 
 /// Passes of a pack without loss whose halves read a layer's experts together. `expert12.launched` counts the launches of every call.

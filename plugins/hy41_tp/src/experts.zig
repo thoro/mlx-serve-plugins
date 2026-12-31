@@ -292,7 +292,7 @@ test "hy41_tp lossless: the load's log names the launch that every number of row
     }
     var cfg: Config = undefined;
     cfg.num_experts_per_tok = fast.experts.topk;
-    for ([_]*const Experts{ &coded, &rows, &five, &lossless }, [_]c_int{ 2560, 2560, 0, 2560 }) |m, joint| try t.expectEqual(joint, read_once.most(&cfg, m));
+    for ([_]*const Experts{ &coded, &rows, &five, &lossless }, [_]c_int{ 2560, 2560, 0, 4127 }) |m, joint| try t.expectEqual(joint, read_once.most(&cfg, m));
     // Texts that Metal refused.
     fast.expert12.usable = false;
     defer fast.expert12.usable = true;

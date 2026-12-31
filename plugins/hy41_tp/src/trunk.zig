@@ -53,6 +53,8 @@ pub const Trunk = struct {
         cfg: *const Config,
         /// Tokens the tables add nothing at.
         silent: [3]u32,
+        /// The experts are in 12 bits, on both ranks (`config.Kind.lossless`).
+        lossless: bool,
         turns: A,
         embed: A,
         layers: []const Layer,
@@ -98,7 +100,7 @@ pub const Trunk = struct {
         const all: Input = .{ .flat = flat, .row = row, .found = found, .dt = dt };
         const last_row = r.logits == .last_row and !r.want_hidden and r.slots == 1;
         var x: streams.Streams = undefined;
-        const once = read_trial.takes(n) and (!@import("builtin").is_test or n <= halves.through);
+        const once = read_trial.takes(n, w.lossless) and (!@import("builtin").is_test or n <= halves.through);
         if (cutOf(&r, &c, counts.len > 0)) |cut| {
             const second = [_]u32{c.positions[0] + @as(u32, @intCast(cut))};
             var ctx_a = c;
@@ -756,6 +758,7 @@ pub fn load(a: std.mem.Allocator, r: *const weights.Reader, silent: [3]u32) !Tru
     return .{
         .cfg = cfg,
         .silent = silent,
+        .lossless = r.lossless,
         .turns = try facts.turns(r.g, cfg),
         .embed = try r.get("model.embed_tokens.weight", .{}),
         .layers = layers,
