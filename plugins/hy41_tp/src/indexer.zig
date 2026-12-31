@@ -11,7 +11,6 @@ const declined = @import("declined.zig");
 const weights = @import("weights.zig");
 const facts = @import("rows.zig");
 const config = @import("../config.zig");
-const trial = @import("trial.zig");
 const Config = config.Config;
 
 const mlx = kit.mlx;
@@ -143,10 +142,10 @@ pub var round_least: usize = least_scores;
 pub var round_shares: usize = 0;
 pub var prompt_shares: usize = 0;
 
-/// Whether the ranks share the picks of `rows`, a round of several requests or, as a trial, an uncut prompt pass. Both find the same: it hangs on the
-/// tokens' places alone, and on the mask that both ranks have.
+/// Whether the ranks share the picks of `rows`. Both ranks decide from the
+/// tokens' places and the number of users. A pass of up to eight rows for one request stays local.
 pub fn sharesRound(rows: *const Rows) bool {
-    if (rows.users < 2 and !(rows.tokens.len > 8 and trial.promptPicks())) return false;
+    if (rows.users < 2 and rows.tokens.len <= 8) return false;
     var scores: usize = 0;
     for (rows.tokens) |t| scores += t.at / pool;
     return scores >= round_least;
@@ -306,6 +305,20 @@ fn chosen(g: *Graph, q: A, share: A, held: A, tokens: []const Token, angles: A, 
     const last = try g.fromSlice(i32, &.{groups}, &.{1});
     const sorted = try g.call(mlx.mlx_sort_axis, .{ try g.where(try g.less(try g.takeAlong(cost, top, 1), never), top, last), 1 });
     return g.where(try g.less(sorted, last), sorted, try g.fromSlice(i32, &.{-1}, &.{1}));
+}
+
+test "hy41_tp prompt picks: one request needs nine rows and 300,000 scores" {
+    var tokens: [9]Token = undefined;
+    var rows: Rows = .{ .users = 1, .tokens = &tokens, .starts = &.{ 0, 9 }, .indexed = .{}, .group = .{}, .window = .{} };
+    // Nine rows starting at 133,330 give 299,998 scores. One token later they give 300,000.
+    for (&tokens, 0..) |*token, i| token.* = .{ .user = 0, .at = @intCast(133_330 + i) };
+    try std.testing.expect(!sharesRound(&rows));
+    for (&tokens) |*token| token.at += 1;
+    try std.testing.expect(sharesRound(&rows));
+    rows.tokens = tokens[0..8];
+    rows.starts = &.{ 0, 8 };
+    for (&tokens) |*token| token.at += 100_000;
+    try std.testing.expect(!sharesRound(&rows));
 }
 
 test "hy41_tp index share: every portable pick including tied scores and short rows" {

@@ -4,6 +4,31 @@ Newest first. "This version" and "now" mean the version in the chapter's heading
 with 256 GB each. Many of the settings named here are gone: the [README](README.md) has those the plugin still reads.
 Which release holds which version: [the table of releases](../../README.md#which-release-fits-which).
 
+## Changes after 0.4.0
+
+Rounds of 9 to 16 rows are faster. A row is one token, including a draft that the model checks. Rounds of 2 to 8 rows and rounds of 17 rows or more
+run as before. The two Macs also share more of the work when they read a prompt behind a long chat.
+
+### Rounds of 9 to 16 rows
+
+| Change | 2 users, ms a round | 4 users, ms a round | Words |
+|---|---|---|---|
+| Several 8-bit products now split each sum into more parts and work on all the rows together | -1.94 (-2.09 to -1.81) | -1.62 (-1.75 to -1.46) | Adding the parts in another order in F32 can change the last bit when rounded to BF16 |
+| One launch picks the experts and their weights for all the rows | -0.63 (-0.78 to -0.53) | -0.56 (-0.67 to -0.41) | same words |
+| Each layer computes the streams a second time instead of reading them back from memory | -1.13 (-1.29 to -0.97) | -1.36 (-1.51 to -1.18) | same words |
+
+Two M5 Ultra, 31 December, load types-064152-a-1, writing new code. The estimates use 262 rounds with two users and 389 with four.
+We measured the effect of each change separately within the same load. Parentheses give the 95 % ranges. A minus sign means time saved.
+
+### Reading prompts
+
+| Change | 500 new tokens, ms | 900 new tokens, ms | Words |
+|---|---|---|---|
+| Each Mac searches the index for half the rows when the prompt runs in one piece | -3.7 behind 100,000 kept tokens, 0.0 behind 33,000 | -5.1 behind 100,000 kept tokens, -1.3 behind 33,000 | same words |
+
+The Macs share the search from 9 rows and 300,000 scores on. Each row makes one score for every four tokens before it.
+Passes in two halves already shared the search.
+
 ## Changes from 0.3.18 to 0.4.0
 
 Faster rounds for many users, faster reading of prompts, and [a second kind of pack, without loss](#a-pack-without-loss). The forms that 0.3.18 could switch

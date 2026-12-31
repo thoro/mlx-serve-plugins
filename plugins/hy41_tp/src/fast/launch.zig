@@ -7,7 +7,6 @@ const ops = kit.mlx_ops;
 const dense = @import("projections.zig");
 const tk = @import("testkit.zig");
 const forms = @import("../forms.zig");
-const trial = @import("../trial.zig");
 const small_wide = @import("small_wide.zig");
 
 pub const Array = ops.Array;
@@ -165,8 +164,8 @@ pub const Packed = struct {
         return is(p.scales, .bfloat16, shape) and is(p.biases, .bfloat16, shape);
     }
 
-    /// `x` BF16 `[R, k]` times the matrix, by the kit's kernel within `inLanes` and otherwise by MLX. That is also the quickest for a `few` rows, whose
-    /// words may then round otherwise than among more. Past 128 rows most words are others in their last places than among fewer, since MLX
+    /// `x` BF16 `[R, k]` times the matrix, by a row kernel at 2 to 8 rows and in one tile at 9 to 16 where supported. The
+    /// other shapes use the kit's kernel or MLX. Past 128 rows most words are others in their last places than among fewer, since MLX
     /// rounds every weight to BF16 there. Two calls of the kit's kernel would keep them; by its time for 128 rows they take twice MLX's.
     pub fn times(p: Packed, g: *Graph, x: Array, bits: c_int) !Array {
         if (bits == 0) {
@@ -179,8 +178,8 @@ pub const Packed = struct {
             forms.ran(.many, rows);
             return y;
         };
-        if (bits == 8 and trial.between(rows, .nine_q8)) if (try p.tiled(g, x)) |y| {
-            trial.nine.q8 += 1;
+        if (bits == 8 and forms.extended(rows, .product)) if (try p.tiled(g, x)) |y| {
+            forms.launched(.product);
             return y;
         };
         return p.fallback(g, x, bits);
@@ -190,7 +189,7 @@ pub const Packed = struct {
     /// More slices of K regroup the F32 additions and can change the last BF16 bit.
     fn tiled(p: Packed, g: *Graph, x: Array) !?Array {
         const r, const k = ops.shape(x)[0..2].*;
-        if (r <= 8 or r > trial.nine_max or ops.shape(p.w).len != 2) return null;
+        if (r <= forms.most_rows or r > forms.tile_rows or ops.shape(p.w).len != 2) return null;
         const n = ops.shape(p.w)[0];
         const tile = tileOf(n, k) orelse return null;
         if (!p.has(&.{n}, k, 8) or !is(x, .bfloat16, &.{ r, k }) or !ready(g.s)) return null;
@@ -200,7 +199,7 @@ pub const Packed = struct {
         return (try launch(g, &tile_kernel, &.{ x, p.w, p.scales, p.biases }, at, &ints, 1, .{.{ &.{ r, n }, .bfloat16 }}))[0];
     }
 
-    /// The product for other widths and shapes declined by `many`.
+    /// The product for widths and shapes declined by both kernels.
     pub fn fallback(p: Packed, g: *Graph, x: Array, bits: c_int) !Array {
         const rows: usize = @intCast(ops.shape(x)[0]);
         if (p.wide) |w| if (bits == 8) if (try small_wide.product(g, w, x)) |y| return y;
@@ -216,27 +215,11 @@ pub const Packed = struct {
     /// `x` BF16 `[R, k]`, 2 to 8 rows, times the matrix at 8 bits: each row has the words MLX gives it alone. Null where it does not serve the call:
     /// MLX has other kernels for a row whose length is no multiple of 256.
     pub fn many(p: Packed, g: *Graph, x: Array) !?Array {
-        return p.manyRows(g, x, .run);
-    }
-
-    fn manyRows(p: Packed, g: *Graph, x: Array, mode: enum { run, warm }) !?Array {
         const r, const k = ops.shape(x)[0..2].*;
         const n = ops.shape(p.w)[0];
         if (!forms.few(@intCast(r)) or ops.shape(p.w).len != 2 or @rem(k, 256) != 0 or @rem(n, 4) != 0 or !p.has(&.{n}, k, 8) or !is(x, .bfloat16, &.{ r, k }) or !ready(g.s)) return null;
-        const outputs = manyOutputs(r, n, k);
-        // Compilation can precede agreement on the control prompts. Warm both settings without counting either.
-        if (mode == .warm and outputs != 2 and trial.wanted()) try ops.eval(try p.byOutputs(g, x, r, n, outputs));
-        const count = if (mode == .run and trial.fewOut()) outputs else 2;
-        const y = try p.byOutputs(g, x, r, n, count);
-        if (count == 1) trial.few_launches.one += 1;
-        if (count == 4) trial.few_launches.four += 1;
-        return y;
-    }
-
-    fn byOutputs(p: Packed, g: *Graph, x: Array, r: c_int, n: c_int, count: c_int) !Array {
-        const at = Grid{ .grid = .{ 32 * @divExact(n, count), 1, 1 }, .group = 64 };
-        const ints = [_]Int{ .{ "ROWS", r }, .{ "OUT", count } };
-        return (try launch(g, &many_kernel, &.{ x, p.w, p.scales, p.biases }, at, &ints, 1, .{.{ &.{ r, n }, .bfloat16 }}))[0];
+        const out = try launch(g, &many_kernel, &.{ x, p.w, p.scales, p.biases }, .{ .grid = .{ 16 * n, 1, 1 }, .group = 64 }, &.{.{ "ROWS", r }}, 1, .{.{ &.{ r, n }, .bfloat16 }});
+        return out[0];
     }
 
     /// `times` of one row at 8 bits, the same words, by a kernel that rings for the CPU itself where the row crosses to it, in place of a launch of
@@ -261,16 +244,16 @@ pub const Packed = struct {
             const y = (try kit.blocks.qmm.lane_qmm.qmm(try g.zeros(&.{ rows, k }, .bfloat16), p.w, p.scales, p.biases, 8, group, g.s)) orelse return;
             try ops.eval(try g.adopt(y));
         }
-        // All widths of this trial have one text per (columns, slices).
-        if (trial.wanted() and tileOf(n, k) != null) {
+        // All row counts share one text per (columns, slices).
+        if (tileOf(n, k) != null) {
             var g = Graph.init(std.heap.c_allocator, s);
             defer g.deinit();
-            if (try p.tiled(&g, try g.zeros(&.{ trial.nine_max, k }, .bfloat16))) |y| try ops.eval(y);
+            if (try p.tiled(&g, try g.zeros(&.{ forms.tile_rows, k }, .bfloat16))) |y| try ops.eval(y);
         }
         for (2..forms.most_rows + 1) |rows| {
             var g = Graph.init(std.heap.c_allocator, s);
             defer g.deinit();
-            try ops.eval(try p.manyRows(&g, try g.zeros(&.{ @intCast(rows), k }, .bfloat16), .warm) orelse return);
+            try ops.eval(try p.many(&g, try g.zeros(&.{ @intCast(rows), k }, .bfloat16)) orelse return);
         }
     }
 };
@@ -298,18 +281,6 @@ var tile_kernel: Kernel = .{
     .header = kit.blocks.qmm.lane_qmm.HEADER,
     .body = @embedFile("kernels/nine_q8.metal"),
 };
-
-/// Outputs per SIMD group under trial bit 9. On M5 Ultra (31 Dec), one saved 0.5 to 1.4 us on the two small
-/// attention products. The latent and shared products stop gaining after five rows. Four saved 1.3 to 2.7 us on the window gate.
-fn manyOutputs(r: c_int, n: c_int, k: c_int) c_int {
-    if (k != 3072 or r < 2 or r > forms.most_rows) return 2;
-    return switch (n) {
-        576, 1024 => 1,
-        1536 => if (r <= 5) 1 else 2,
-        8192 => if (r <= 4) 4 else 2,
-        else => 2,
-    };
-}
 
 pub var many_kernel: Kernel = .{
     .name = "hy41tp_many_row",
@@ -357,72 +328,6 @@ test "hy41_tp gpu launch: a matrix's first call runs the kit's kernels for every
 
 /// A few rows' products in the release: outputs and inputs.
 const release_shapes = [_][2]usize{ .{ 8192, 3072 }, .{ 3072, 8192 }, .{ 8192, 1024 }, .{ 4096, 3072 }, .{ 3072, 4096 }, .{ 4096, 1024 }, .{ 1024, 3072 }, .{ 576, 3072 }, .{ 1536, 3072 }, .{ 3072, 2304 } };
-
-test "hy41_tp few_out: measured shapes and row boundaries use whole groups" {
-    const t = std.testing;
-    for ([_]struct { c_int, c_int, [7]c_int }{
-        .{ 576, 3072, @splat(1) },
-        .{ 1024, 3072, @splat(1) },
-        .{ 1536, 3072, .{ 1, 1, 1, 1, 2, 2, 2 } },
-        .{ 8192, 3072, .{ 4, 4, 4, 2, 2, 2, 2 } },
-        .{ 4096, 3072, @splat(2) },
-        .{ 8192, 1024, @splat(2) },
-        .{ 3072, 8192, @splat(2) },
-        .{ 1536, 1536, @splat(2) },
-    }) |case| {
-        const n, const k, const counts = case;
-        for (counts, 2..) |want, rows| {
-            const count = manyOutputs(@intCast(rows), n, k);
-            try t.expectEqual(want, count);
-            try t.expectEqual(0, @rem(n, 2 * count));
-        }
-        try t.expectEqual(2, manyOutputs(1, n, k));
-        try t.expectEqual(2, manyOutputs(9, n, k));
-    }
-}
-
-test "hy41_tp gpu few_out: bit 9 keeps every word at 2 to 8 rows and counts only changed products" {
-    try tk.needNax();
-    const t = std.testing;
-    trial.load(true);
-    defer trial.load(false);
-    const previous = warms;
-    warms = false;
-    defer warms = previous;
-    const wanted = trial.test_wanted;
-    trial.test_wanted = true;
-    defer trial.test_wanted = wanted;
-    const k = 3072;
-    for ([_]usize{ 576, 1024, 1536, 8192, 4096 }) |n| {
-        var h = tk.Host.init(912);
-        defer h.deinit();
-        const m = try h.matrix(n, k, 8, 0.02);
-        const x = try h.normal(8 * k, 1);
-        var g = Graph.init(t.allocator, tk.stream());
-        defer g.deinit();
-        const w = try m.arrays(&g, &.{@intCast(n)});
-        const all = try tk.bf16Array(&g, x, &.{ 8, k });
-        for (2..9) |rows| {
-            const r: c_int = @intCast(rows);
-            const some = try g.contiguous(try g.sliceAxis(all, 0, 0, r));
-            const before = trial.few_launches;
-            try t.expect(trial.pass(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, 0 }, 0, 7));
-            const plain = try tk.words(&g, try w.times(&g, some, 8));
-            try t.expectEqual(before, trial.few_launches);
-            try t.expect(trial.pass(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, 1 << 9 }, 0, 7));
-            const warm_words = try tk.words(&g, try w.manyRows(&g, some, .warm) orelse return error.Declined);
-            try t.expectEqualSlices(u16, plain, warm_words);
-            try t.expectEqual(before, trial.few_launches);
-            try t.expectEqualSlices(u16, plain, try tk.words(&g, try w.times(&g, some, 8)));
-            const one = n == 576 or n == 1024 or (n == 1536 and rows <= 5);
-            const four = n == 8192 and rows <= 4;
-            try t.expectEqual(before.one + @as(usize, @intFromBool(one)), trial.few_launches.one);
-            try t.expectEqual(before.four + @as(usize, @intFromBool(four)), trial.few_launches.four);
-        }
-    }
-    try t.expectEqual(18, trial.few_launches.one);
-    try t.expectEqual(3, trial.few_launches.four);
-}
 
 test "hy41_tp gpu launch: 2 to 8 rows by one kernel have the words each has alone, and are as near to float64 as the matrix unit's" {
     try tk.needNax();
@@ -549,8 +454,8 @@ test "hy41_tp nine: the Q8 shapes use whole groups and fit the threadgroup" {
 test "hy41_tp gpu nine: Q8 products for 1, 2 and 4 writers against the ordinary product and float64" {
     try tk.needNax();
     const t = std.testing;
-    const saved = trial.test_mask;
-    defer trial.test_mask = saved;
+    const saved = forms.probe;
+    defer forms.probe = saved;
     for (release_shapes ++ [_][2]usize{.{ 3072, 1536 }}) |shape| {
         const n, const k = shape;
         if (tileOf(@intCast(n), @intCast(k)) == null) continue;
@@ -571,14 +476,13 @@ test "hy41_tp gpu nine: Q8 products for 1, 2 and 4 writers against the ordinary 
                     @memcpy(data[i * k ..][0..k], input[(u * 17 + i) * k ..][0..k]);
                 }
                 const x = try tk.bf16Array(&scope, data, &.{ @intCast(rows), @intCast(k) });
-                trial.nine = .{};
-                trial.test_mask = 0;
+                forms.probe = .{ .old = .product };
                 const plain = try tk.words(&scope, try w.times(&scope, x, 8));
-                try t.expectEqual(trial.Nine{}, trial.nine);
-                trial.test_mask = 1 << 4;
+                try t.expectEqual(0, forms.probe.product);
+                forms.probe = .{};
                 const got = try tk.words(&scope, try w.times(&scope, x, 8));
                 const active = rows > 8 and rows <= 16;
-                try t.expectEqual(trial.Nine{ .q8 = @intFromBool(active) }, trial.nine);
+                try t.expectEqual(@as(usize, @intFromBool(active)), forms.probe.product);
                 if (!active) {
                     try t.expectEqualSlices(u16, plain, got);
                     continue;
