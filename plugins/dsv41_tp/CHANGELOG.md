@@ -4,7 +4,7 @@ Newest first. "This version" and "now" mean the version in the chapter's heading
 with 80 GPU cores and 256 GB each. Many of the settings named here are gone: the [README](README.md) has those the plugin still reads.
 Which release holds which version: [the table of releases](../../README.md#which-release-fits-which).
 
-## Changes after 0.7.0
+## Changes from 0.7.0 to 0.7.1
 
 **Two to eight writers get their next tokens sooner.** Rounds of 11 to 26 rows take 6 to 9 % less time, those of 5 to 10 rows about 4 % less
 (measured with a trial build of 31 December, both forms in one load). The attention projections use the launches that fit each row count, and the streams

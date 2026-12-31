@@ -4,7 +4,7 @@ Newest first. "This version" and "now" mean the version in the chapter's heading
 with 256 GB each. Many of the settings named here are gone: the [README](README.md) has those the plugin still reads.
 Which release holds which version: [the table of releases](../../README.md#which-release-fits-which).
 
-## Changes after 0.4.0
+## Changes from 0.4.0 to 0.4.1
 
 Rounds are faster for small groups, and so is reading long prompts. A row is one token, including a draft that the model checks.
 
