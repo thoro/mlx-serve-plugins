@@ -184,7 +184,7 @@ test "hy41_tp BF16 head: the codes and expanded rows give the same F32 products 
         try t.expect(trial.pass(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, 0 }, 0, 7));
         const want = try floats(&g, try m.logits(&g, x));
         const off = forms.heads;
-        try t.expect(trial.pass(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, 8 }, 0, 7));
+        try t.expect(trial.pass(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, 1 << 6 }, 0, 7));
         try t.expectEqualSlices(f32, want, try floats(&g, try m.logits(&g, x)));
         const use = r > 1 and l.ready(g.s);
         served += @intFromBool(use);
@@ -211,7 +211,7 @@ test "hy41_tp gpu BF16 head: a missing launch fails even if the fallback gives t
     trial.load(true);
     defer trial.load(false);
     const many: [2]kit.abi.plugin.Forward = @splat(std.mem.zeroes(kit.abi.plugin.Forward));
-    try t.expect(trial.pass(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 2, 0, 8 }, 0, 8));
+    try t.expect(trial.pass(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 2, 0, 1 << 6 }, 0, 8));
     const before = forms.heads;
     for (0..4) |_| {
         trial.round(&many);
