@@ -875,8 +875,9 @@ test "hy41_tp own rows: bit 8 exchanges both owners' inputs and preserves the pr
     }
     // A real first forward negotiates the trial. Warm it before switching.
     try testing.expectEqual(3000, owners.least);
-    trunk.halves = .{ .from = 64, .through = 63, .tile = 4, .index_from = 20 };
-    p.job = &Halved(23, 66, 33).job;
+    // At 13–14 and 27–28 rows the small pack keeps the same MLX split-K mix and seven-vector Engram product.
+    trunk.halves = .{ .from = 54, .through = 53, .tile = 4, .index_from = 20 };
+    p.job = &Halved(21, 54, 27).job;
     try p.both();
     trial.load(true);
     try testing.expect(!owners.on);
@@ -886,17 +887,17 @@ test "hy41_tp own rows: bit 8 exchanges both owners' inputs and preserves the pr
     // Still too few rows, then a joint expert pass. Neither may split ownership.
     try p.both();
     const sums, const gathers = .{ p.sums, p.gathers };
-    owners.least = 64;
-    trunk.halves.through = 66;
+    owners.least = 54;
+    trunk.halves.through = 54;
     try p.both();
     try testing.expectEqual(0, owners.ran);
 
     // Every pre-tail site sends a partial instead of summing. The two
     // cache entries need inputs too. Two gathers restore the tail's state.
-    trunk.halves.through = 63;
+    trunk.halves.through = 53;
     const sends = 4 * (fixture.layers - 1);
     const inputs = sends + 2;
-    inline for (.{ .{ 20, 64, 32 }, .{ 23, 66, 33 } }) |sizes| {
+    inline for (.{ .{ 20, 56, 28 }, .{ 21, 54, 27 } }) |sizes| {
         p.job = &Halved(sizes[0], sizes[1], sizes[2]).job;
         const before = owners.ran;
         try p.both();
