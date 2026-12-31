@@ -53,7 +53,6 @@ What one use of the head costs, in µs, on one Mac and measured alone:
 | **Short last block:** a pass whose last block of 256 has 1 to 16 rows is shared between the Macs like its neighbors. Before, both Macs computed all of it | passes of 2,305 to 32,768 rows | rounds otherwise, see below |
 | **Codes in pairs:** the experts unpack their 4-bit codes two at a time | prompt passes of 385 rows and more | same words |
 | **Tiles of 96 rows** for the experts | expert launches of 3,072 to 6,143 rows | same words |
-| **Riding round:** a short prompt carries a round of the writers too | prompts of 17 to 255 rows beside 8 writers and more; from 256 rows on since 0.6.21 | rounds otherwise |
 
 Time to the first token, one user behind 33,200 kept tokens: what each change took off it, in ms (least to most of 4 pairs):
 
@@ -86,9 +85,6 @@ lengths. The gains were measured one at a time; nobody has measured their sum.
 | 32,000, no short last block | 3,228 ms | +1 (-15 to +59) | -6 (-12 to +58) |
 
 One load, 31 December, one user behind 33,200 kept tokens.
-
-**Riding round:** a prompt's pass of 17 to 255 rows beside the writers took 12.8 ms less (7.0 to 19.0), with 54 such passes. The switch that changed nothing read -6.2 ms (-11.8 to -0.5) among
-them, so half of the gain can be chance.
 
 ### The first lookup table comes back into memory
 
