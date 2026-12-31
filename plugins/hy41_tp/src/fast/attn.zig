@@ -213,8 +213,8 @@ pub fn absorb(g: *Graph, c: *const Call, r: c_int, h: c_int) !Array {
         const y = try absorb_vec_bf.run(g, &absorb_vec_kernel, &args, .{ .grid = .{ parts * 256, h, 1 }, .group = 256 }, &.{ .{ "PC", parts }, .{ "ROWS", 1 } }, 1, .{.{ &shape, .bfloat16 }});
         return y[0];
     }
+    if (c.keys) |w| if (try keys.absorb(g, w, c.q, c.angles, h)) |y| return y;
     const at: l.Grid = .{ .grid = .{ latent / 64 * 64, h, @divTrunc(r + 15, 16) }, .group = 64 };
-    if (c.keys) |w| if (try keys.absorb(g, w, c.q, c.angles, h, at)) |y| return y;
     // BF16 rows need no staging of a query in two pieces, so they have one text for every width.
     const kernel = if (c.kv_b.scales.ctx != null and r > 1) &absorb_four_kernel else &absorb_kernel;
     const out = try absorb_bf.run(g, kernel, &args, at, &.{}, 1, .{.{ &shape, .bfloat16 }});

@@ -279,7 +279,7 @@ test "hy41_tp lossless: the load's log names the launch that every number of row
     try t.expectEqual(8704, most);
     var buf: [256]u8 = undefined;
     for ([_]struct { *const Experts, []const u8, []const u8 }{
-        .{ &coded, "1 to 5 few, 6 to 384 plan, 385 to 895 sorted, 896 to 4127 stream, 4128 to 8704 sorted", "1 to 8 few, 9 to 192 plan" },
+        .{ &coded, "1 to 5 few, 6 to 384 plan, 385 to 895 sorted, 896 to 8703 stream, 8704 to 8704 sorted", "1 to 8 few, 9 to 192 plan" },
         .{ &rows, "1 to 5 few, 6 to 384 plan, 385 to 8704 sorted", "1 to 8 few, 9 to 192 plan" },
         .{ &five, "1 to 5 few, 6 to 192 plan, 193 to 8704 mlx", "1 to 8 few, 9 to 192 plan" },
         .{ &lossless, "1 to 4 few, 5 to 384 plan, 385 to 8703 stream, 8704 to 8704 sorted", "1 to 8 few, 9 to 192 plan" },

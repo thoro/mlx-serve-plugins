@@ -288,10 +288,13 @@ pub fn sorted(g: *Graph, only: bool, x: Array, w: l.Packed, ids: Array, row: ?Ar
 /// Launches with one unpacked weight tile a group. Other widths unpack in pairs on the kit's plan.
 pub var streamed_calls: usize = 0;
 
-/// Whether `m` slots over `e` experts run so. With fewer rows an expert the smaller steps of the kit's plan win; wider calls have not been timed.
+/// The release's 512-expert banks can stream the widest chunk plus a tail strictly shorter
+/// than TAIL_MERGE_MAX. Keep the original timing range for other banks.
 fn streamsAt(m: c_int, e: c_int, k: c_int, n: c_int) bool {
+    const experts = @import("experts.zig");
     const rows = @divTrunc(m, e);
-    return tile_inputs == 64 and @rem(k, 128) == 0 and @rem(n, 64) == 0 and rows >= 28 and rows <= 128;
+    const wide = e == 512 and m <= (experts.max_rows - 1) * experts.topk;
+    return tile_inputs == 64 and @rem(k, 128) == 0 and @rem(n, 64) == 0 and rows >= 28 and (rows <= 128 or wide);
 }
 /// Whether both products of a layer do, `k` latent numbers by `n` inner ones.
 pub fn streams(m: c_int, e: c_int, k: c_int, n: c_int) bool {
@@ -300,16 +303,76 @@ pub fn streams(m: c_int, e: c_int, k: c_int, n: c_int) bool {
 /// Rows of a tile.
 const stream_rows = 96;
 
-test "hy41_tp prompt tiles: one weight tile a group for 28 to 128 rows an expert, and only for inputs in whole steps" {
+test "hy41_tp prompt tiles: one weight tile a group from 28 slots an expert through the last merged tail" {
     const t = std.testing;
-    for ([_]struct { c_int, bool }{ .{ 385, false }, .{ 895, false }, .{ 896, true }, .{ 2048, true }, .{ 4096, true }, .{ 4128, false } }) |c| {
-        try t.expectEqual(c[1], streamsAt(16 * c[0], 512, 1536, 768));
-        try t.expectEqual(c[1], streamsAt(16 * c[0], 512, 768, 1536));
+    for ([_]struct { c_int, bool }{
+        .{ 385, false }, .{ 895, false }, .{ 896, true },   .{ 2048, true }, .{ 4096, true },
+        .{ 4127, true }, .{ 4128, true }, .{ 4200, true },  .{ 4528, true }, .{ 4607, true },
+        .{ 8192, true }, .{ 8703, true }, .{ 8704, false },
+    }) |c| {
+        const m = 16 * c[0];
+        try t.expectEqual(c[1], streamsAt(m, 512, 1536, 768));
+        try t.expectEqual(c[1], streamsAt(m, 512, 768, 1536));
+        if (c[0] >= 4127) {
+            try t.expect(!teamsAt(m, 512, 1536, 768, true));
+            try t.expect(!teamsAt(m, 512, 768, 1536, false));
+        }
     }
-    try t.expect(!streamsAt(16 * 2048, 512, 1600, 768) and !streamsAt(16 * 2048, 512, 1536, 760));
+    try t.expect(streamsAt(128 * 256, 256, 1536, 768));
+    try t.expect(!streamsAt(129 * 256, 256, 1536, 768));
+    try t.expect(!streamsAt(16 * 4200, 512, 1600, 768) and !streamsAt(16 * 4200, 512, 1536, 760));
     // The grid the kit's plan has: 32 tiles a line, or the outputs in a line.
     try t.expectEqual(l.Grid{ .grid = .{ 32 * 32, 2 * 24 * 32, 2 }, .group = 32, .tall = 2, .deep = 2 }, tileGrid(1000, 1536, 32, 64, 64));
     try t.expectEqual(l.Grid{ .grid = .{ 24 * 32, 2 * 1000, 3 }, .group = 32, .tall = 2, .deep = 3 }, tileGrid(1000, 1536, 0, 96, 64));
+}
+
+test "hy41_tp gpu prompt tiles: 4200 rows stream both products with the words of the sorted blocks" {
+    const t = std.testing;
+    const tk = @import("testkit.zig");
+    const timing = @import("timing.zig");
+    const route = kit.blocks.moe.verify_kernels;
+    const topk = @import("experts.zig").topk;
+    try tk.needNax();
+    var g = Graph.init(t.allocator, mlx.gpuStream());
+    defer g.deinit();
+    const rows = 4200;
+    const slots = rows * topk;
+    var prng = std.Random.DefaultPrng.init(42);
+    const picks = try g.a.alloc([topk]u32, rows);
+    defer g.a.free(picks);
+    _ = timing.picks(prng.random(), picks, rows);
+    const ids = try g.fromSlice(u32, @as([*]const u32, @ptrCast(picks.ptr))[0..slots], &.{slots});
+    const was_wide = route.scan_wide;
+    defer route.scan_wide = was_wide;
+    route.scan_wide = true;
+    var by = (try route.moePrefillRoutePack(g.s, ids, topk, 512)) orelse return error.Declined;
+    defer by.deinit();
+    const table = try kit.blocks.hc.hc_prefill.sigmoidTable(g.s);
+    var x = try timing.normal(&g, &.{ rows, 1, 1536 }, .bfloat16, 0.4);
+    const was_teams = teams;
+    defer teams = was_teams;
+    teams = true;
+    for ([_]bool{ true, false }) |paired| {
+        const k: c_int = if (paired) 1536 else 768;
+        const n: c_int = if (paired) 768 else 1536;
+        const limit: c_int = if (paired) 10 else 0;
+        const row = if (paired) by.lhs else null;
+        // Both readers see the same random blocks. Call the old sorted kernel directly.
+        const w = try timing.matrix(&g, &.{ 512, 1536 }, k, 4);
+        const want = try launch(&g, x, w, by.sorted, row, table, limit, .{
+            .plan = mm.plan(slots, 512, k, n, paired),
+            .paired = paired,
+            .tb = 1,
+            .align_k = true,
+            .align_n = true,
+            .limit = limit,
+        });
+        const before = .{ streamed_calls, team_calls };
+        x = (try sorted(&g, true, x, w, by.sorted, row, table, limit)) orelse return error.Declined;
+        try t.expectEqualSlices(u16, try tk.words(&g, want), try tk.words(&g, x));
+        try t.expectEqual(before[0] + 1, streamed_calls);
+        try t.expectEqual(before[1], team_calls);
+    }
 }
 
 /// Whether a prompt's sorted experts with few rows each run in tiles of 32 rows by 128 outputs that stage their rows once, codes in pairs. The kit's

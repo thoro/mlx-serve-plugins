@@ -957,7 +957,7 @@ test "hy41_tp key rows: kept are each head's 192 rows in front, as code, scale a
 test "hy41_tp gpu key rows: absorb from them is as near to float64 as from the codes, with the same rotary words, a row the same in any company, and planted faults show" {
     try tk.needNax();
     defer key_rows.on = false;
-    for ([_][2]c_int{ .{ 2, 16 }, .{ 5, 32 }, .{ 16, 16 }, .{ 17, 32 }, .{ 116, 32 }, .{ 500, 16 }, .{ 905, 32 } }) |shape| {
+    for ([_][2]c_int{ .{ 2, 16 }, .{ 5, 32 }, .{ 16, 16 }, .{ 17, 32 }, .{ 96, 32 }, .{ 97, 16 }, .{ 116, 32 }, .{ 500, 16 }, .{ 905, 32 } }) |shape| {
         const r, const h = shape;
         var x = try Inputs.window(@intCast(h), 1, @intCast(r), 512);
         defer x.deinit();
@@ -992,7 +992,7 @@ test "hy41_tp gpu key rows: absorb from them is as near to float64 as from the c
             const few = try tk.words(&g, try attn.absorb(&g, &two, 2, h));
             try t.expectEqualSlices(u16, said[1][0..few.len], few);
         }
-        for ([_][2][]const u8{ .{ "[i] = m < R ? ((const", "[i] = m + 1 < R ? ((const" }, .{ "op.run(hk, bk, P);\n  for (int e = 0; e < 16; ++e) C[e] += P[e];", "op.run(hk, bk, P);\n  for (int e = 0; e < 16; ++e) C[e] += k == 128 ? 0.0f : P[e];" } }) |fault| {
+        for ([_][2][]const u8{ .{ "piece[i] = m < R", "piece[i] = m + 1 < R" }, .{ "C[e] += P[e];", "C[e] += k == 128 ? 0.0f : P[e];" } }) |fault| {
             const good = key_rows.kernel;
             defer key_rows.kernel = good;
             key_rows.kernel = try x.host.faulty(&good, fault[0], fault[1]);

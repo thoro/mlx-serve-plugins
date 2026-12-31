@@ -1,7 +1,9 @@
 //! `absorb` from BF16 numbers. The pack's 8-bit codes need the query in two BF16 pieces, scaled for each 64 columns, and so two products of the
 //! matrix unit where these take one. Kept are the rows of `kv_b` that make a head's keys, 192 of its 448: 226 MB a Mac for the target's 42
 //! layers, 15 to 31 for the drafter's. Cold on one M5 Ultra, 32 heads, against the codes: 38.0 -> 21.1 us at 116 rows, 114 -> 58 at 500, 192 -> 90 at 905,
-//! 413 -> 183 at 2,048. Another rounding: the unit's products of rounded weights, as far from float64 (1.73e-3 for 1.66e-3).
+//! 413 -> 183 at 2,048, in tiles of 16 rows. Those read the weights as fast as the caches give them, so tiles of 32 rows, which read half: another
+//! 14 to 21 % less (20.9 -> 17.7, 58 -> 46, 92 -> 73, 187 -> 151), the same words. They need groups of four simdgroups: with two they are 14 to 37 %
+//! slower than 16 rows. Against the codes another rounding: the unit's products of rounded weights, as far from float64 (1.73e-3 for 1.66e-3).
 //! For the trial's lever `key_rows`.
 
 const std = @import("std");
@@ -45,19 +47,23 @@ pub fn rowsOf(g: *l.Graph, kv_b: l.Packed) !?Array {
     return try g.contiguous(try g.reshape(try g.sliceAxis(all, 1, 0, key), &.{ heads * key, latent }));
 }
 
-/// `absorb`'s text for BF16 weights, over a head's 192 rows in place of its 448.
 pub var kernel: l.Kernel = .{
     .name = "hy41tp_absorb_keys",
     .inputs = &.{ "q", "w", "rot" },
     .outputs = &.{"out"},
-    .body = l.bf16 ++ l.edited(@embedFile("kernels/absorb.metal"), "PER_HEAD = 448", "PER_HEAD = 192"),
+    .body = @embedFile("kernels/absorb_keys.metal"),
     .header = kit.blocks.qmm.lane_qmm.HEADER,
 };
 
-/// `attn.absorb`'s launch `at` for the queries `q` `[R, H * 256]` with the rows `w`. Null where it does not serve the call.
-pub fn absorb(g: *l.Graph, w: Array, q: Array, angles: Array, h: c_int, at: l.Grid) !?Array {
+/// `attn.absorb` of the queries `q` `[R, H * 256]` with the rows `w`. Null where it does not serve the call.
+pub fn absorb(g: *l.Graph, w: Array, q: Array, angles: Array, h: c_int) !?Array {
     if (!on or !l.is(w, .bfloat16, &.{ h * key, latent })) return null;
-    const out = try l.launch(g, &kernel, &.{ q, w, angles }, at, &.{}, 1, .{.{ &.{ shape(q)[0], h, latent + 64 }, .bfloat16 }});
+    const r = shape(q)[0];
+    // Tiles of 32 rows were timed from 116 on. Fewer rows would leave much of one empty.
+    const rows: c_int = if (r > 96) 32 else 16;
+    const nsg = @divExact(rows, 8);
+    const at: l.Grid = .{ .grid = .{ latent, h, @divTrunc(r + rows - 1, rows) }, .group = 32 * nsg };
+    const out = try l.launch(g, &kernel, &.{ q, w, angles }, at, &.{ .{ "ROWS", rows }, .{ "NSG", nsg } }, 1, .{.{ &.{ r, h, latent + 64 }, .bfloat16 }});
     ran += 1;
     return out[0];
 }
