@@ -11,6 +11,8 @@ pub const Form = enum(u4) {
     span_sums = 1,
     expert_owner = 4,
     long_span = 5,
+    /// A prompt's first chunk whose Engram rows the page cache lacks runs whole all the same (`dsv41.firstWhole`): prices the lead.
+    no_lead = 7,
     dummy = 15,
 };
 

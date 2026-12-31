@@ -8589,8 +8589,13 @@ pub fn firstWhole(m: *const Dsv41Model, hist: []const u32, pos: usize, ids: []co
     const rows = chunkEnd(m, pos, pos + ids.len) - pos;
     const lead = leadRows(rows, false);
     if (lead == 0 or !wholeServes(m, rows, lead)) return false;
-    const held, const asked = sampleRows(m, hist, ids[0..rows]) orelse return false;
-    return chunk_plan.warm(held, asked, rows);
+    const warm = if (sampleRows(m, hist, ids[0..rows])) |held| chunk_plan.warm(held[0], held[1], rows) else false;
+    // Trial bit 7: a chunk that would send a lead runs whole although this rank's rows are cold.
+    if (!warm and trial.enabled(.no_lead, false)) {
+        trial.note(.no_lead);
+        return true;
+    }
+    return warm;
 }
 
 /// Whether a chunk of `rows` rows runs whole on the tiles its lead and its rest run on, so the cut moves no word. A chunk
@@ -8777,6 +8782,34 @@ test "dsv41_tp prompt tail: a pass that holds its tail keeps it, one longer than
         }
     }
     try t.expect(kept > 1000);
+}
+
+test "dsv41_tp prompt cut: with trial bit 7 a cold first chunk runs whole where its lead and its rest run on its tiles" {
+    const t = std.testing;
+    var m: Dsv41Model = undefined;
+    m.cfg = .{ .hidden_size = 5120, .moe_intermediate_size = 768, .num_experts = 256, .num_experts_per_tok = 8 };
+    m.span = SPAN;
+    m.moe_rows = MOE_ROWS;
+    m.ced_split = 1;
+    m.tp = .{ .rank = 0, .size = 2 };
+    // No hash: the page cache cannot be asked, so every chunk counts as cold.
+    m.hash = null;
+    const ids: [32768]u32 = @splat(3);
+    const agreed = struct {
+        fn f(_: trial.Words) anyerror!void {}
+    }.f;
+    defer _ = trial.begin(null);
+    _ = trial.begin("1");
+    for ([_]bool{ false, true }) |on| {
+        const mask = trial.bit(.base) | if (on) trial.bit(.no_lead) else 0;
+        // 9,153 rows: the rest past an 8,192-row expert call has tiles of its own, so the cut would move words.
+        for ([_]usize{ 4000, 4739, 8192, 9153, 16384, 32768 }) |rows| {
+            try trial.begins(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, mask }, 0, agreed);
+            const whole = on and rows >= LEAD_MIN and rows != 9153;
+            try t.expectEqual(whole, firstWhole(&m, &.{}, 0, ids[0..rows]));
+            try t.expectEqual(if (whole) trial.bit(.no_lead) else 0, trial.observed.took);
+        }
+    }
 }
 
 test "dsv41_tp prompt cut: a chunk runs whole only at the position both ranks agreed on, and on one set of tiles" {
