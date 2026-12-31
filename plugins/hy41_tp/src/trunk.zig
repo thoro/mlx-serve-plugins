@@ -15,6 +15,8 @@ const ff = @import("experts.zig");
 const latent_sum = @import("latent_sum.zig");
 const read_trial = @import("read_once.zig");
 const engram = @import("engram.zig");
+const trace = @import("pass_trace.zig");
+const trial = @import("trial.zig");
 const drafter = @import("drafter.zig");
 const config = @import("../config.zig");
 const Config = config.Config;
@@ -65,6 +67,7 @@ pub const Trunk = struct {
         head: weights.Matrix,
         /// What a forward and the drafter tell each other, if there is one.
         side: ?*drafter.Side = null,
+        pass_head: ?*trace.Head = null,
     };
 
     pub fn forward(w: *const Weights, shared: *const block.Shared, g: *Graph, ids: A, r: run.Run) !run.Out {
@@ -96,9 +99,22 @@ pub const Trunk = struct {
         const histories = if (w.side) |side| side.histories else null;
         const open = prepared orelse if (begun) |b| try g.a.dupe(A, b.open) else try indexer.openRows(cfg, &c, rows.starts);
         defer if (prepared == null) g.a.free(open);
-        const early = submits and c.tp.active() and w.tables.len > 0 and make != null;
+        const marks = if (w.pass_head) |h| &h.data else null;
+        const watch: ?trace.Watch = if (marks) |times| .{
+            .marks = times,
+            .hashes = if (times[0] == 0 and begun == null and n > 1) g.a.alloc(A, w.tables.len) catch &.{} else &.{},
+        } else null;
+        defer if (watch) |v| g.a.free(v.hashes);
+        // Both ranks begin exchanging table bytes while the host builds the first layer.
+        // Leave the exchange first on the link, exactly as for an already begun step.
+        const first_pass = submits and prompt and c.tp.active() and r.mode == .prefill and r.slots == 1 and make == null and begun == null and prepared == null;
+        const early = submits and c.tp.active() and w.tables.len > 0 and (make != null or (first_pass and trial.has(.prompt_tables)));
         if (submits and !early and begun == null and prepared == null) try facts.handOver(g, open, .{});
-        const found: A = if (begun) |b| b.found else if (w.tables.len > 0) try engram.lookup(g, cfg, &c, w.tables, every, taken, if (make) |b| b.past else null, if (early) open else null, histories) else .{};
+        if (w.pass_head) |h| h.point(&h.before);
+        const found: A = if (begun) |b| b.found else if (w.tables.len > 0) try engram.lookup(g, cfg, &c, w.tables, every, taken, if (make) |b| b.past else null, if (early) open else null, histories, if (watch) |v| v.hashes else &.{}) else .{};
+        if (w.pass_head) |h| h.point(&h.after);
+        if (early and first_pass) trial.handoffs[0] += 1;
+        if (watch) |v| v.poll(found);
         // Nothing before the first table reads its vectors, and the ranks must exchange them ahead of the first sum. Handed over, they are ahead.
         if (c.tp.active() and w.tables.len > 0 and !early and begun == null) row = try facts.after(g, row, &.{found});
         const all: Input = .{ .flat = flat, .row = row, .found = found, .dt = dt };
@@ -128,18 +144,21 @@ pub const Trunk = struct {
             // One half's sum crosses the link while the GPU has a part of the other half's work.
             for (0..w.layers.len) |i| {
                 const last = i + 1 == w.layers.len;
+                defer if (watch) |v| v.poll(found);
                 // Of the last layer the second half reads only what the first one caches.
                 if (last) try a.cachesOnly(i) else try a.attention(i, false);
                 if (once) {
                     try b.attention(i, last and last_row);
                     if (!last) {
                         try a.feedTogether(&b, i);
+                        if (w.pass_head) |h| h.layer(i);
                         try sent.wait(g, i, b.x.y);
                     }
                     continue;
                 }
                 if (i > 0) {
                     try b.feedForward(i - 1);
+                    if (w.pass_head) |h| h.layer(i - 1);
                     try sent.wait(g, i - 1, b.x.y);
                 }
                 if (!last) try a.feedForward(i);
@@ -168,6 +187,13 @@ pub const Trunk = struct {
                     defer lg.deinit();
                     // Nothing after the last caches reads the other rows.
                     try f.attentionIn(&lg, i, i + 1 == w.layers.len and last_row and std.mem.indexOfScalar(u32, r.capture_layers, @intCast(i)) == null);
+                    // Halved prompts already hand each sum over in hop(). In a whole prompt
+                    // let attention run while the host builds the first dense feed-forward.
+                    if (i == 0 and first_pass and trial.has(.prompt_attention) and !f.x.waits) {
+                        try kit.mlx_ops.asyncMany(&.{f.x.y});
+                        trial.handoffs[1] += 1;
+                        if (watch) |v| v.poll(found);
+                    }
                     try f.feedForwardIn(&lg, i);
                 }
                 if (i == 0) if (w.side) |side| if (side.choose) |choose| {
@@ -200,7 +226,9 @@ pub const Trunk = struct {
                     continue;
                 };
                 try kit.mlx_ops.asyncMany(&.{f.x.y});
+                if (w.pass_head) |h| h.layer(i);
                 if (prompt) try sent.wait(g, i, f.x.y);
+                if (watch) |v| v.poll(found);
             }
             if (late) |b| {
                 try f.land();

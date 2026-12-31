@@ -30,7 +30,9 @@ pub const most_masks = 512;
 /// `few_out`: select one, two or four outputs per SIMD group for 8-bit projections of 2 to 8 rows.
 /// `prompt_order`: one request's rows, a prompt pass's or a draft round's, take the orders that rounds of several have: the gate beside the reads and, with shared picks,
 /// the work in front of the wait for them. `prompt_picks`: the ranks share the picks of a prompt pass that is not cut in halves, as they do those of a halved one.
-pub const Lever = enum(u4) { prompt_order = 0, prompt_picks = 1, few_prices = 5, bf16_head = 6, few_out = 9 };
+pub const Lever = enum(u4) { prompt_order = 0, prompt_picks = 1, prompt_tables = 2, prompt_attention = 3, few_prices = 5, bf16_head = 6, few_out = 9 };
+/// Actual early table exchanges and first attention handoffs since the last control.
+pub var handoffs: [2]usize = @splat(0);
 const every: u32 = blk: {
     var bits: u32 = 1 << 15; // Dummy.
     for (std.enums.values(Lever)) |lever| bits |= @as(u32, 1) << @backingInt(lever);
@@ -79,6 +81,7 @@ fn says() bool {
 
 /// Both ranks must listen or a control prompt could change collective order on only one.
 pub fn load(both: bool) void {
+    handoffs = @splat(0);
     few_launches = .{};
     small.ran = 0;
     if (small.held > 0) log.info("hy41_tp: {d} small matrices are held in BF16 blocks too\n", .{small.held});
@@ -89,7 +92,7 @@ pub fn load(both: bool) void {
     attention.gated = 0;
     indexer.prompt_shares = 0;
     st = .{ .listens = both, .says = says() };
-    if (both) log.info("[trial] prompt_order=0 prompt_picks=1 few_prices=5 bf16_head=6 few_out=9 dummy=15\n", .{});
+    if (both) log.info("[trial] prompt_order=0 prompt_picks=1 prompt_tables=2 prompt_attention=3 few_prices=5 bf16_head=6 few_out=9 dummy=15\n", .{});
 }
 
 pub fn listening() bool {
@@ -119,7 +122,7 @@ pub fn fewOut() bool {
 /// Only tests: bits on beside the mask.
 pub var test_mask: u16 = 0;
 
-fn has(lever: Lever) bool {
+pub fn has(lever: Lever) bool {
     const now = if (@import("builtin").is_test) st.now | test_mask else st.now;
     return now & @as(u16, 1) << @backingInt(lever) != 0;
 }
@@ -147,7 +150,8 @@ pub fn pass(ids: []const u32, at: u32, rows: usize) bool {
     for (&since, ran, st.prompts) |*o, x, was| o.* = x -% was;
     if (few_launches.one != 0 or few_launches.four != 0)
         log.info("[trial] few_out since load: one={d} four={d}\n", .{ few_launches.one, few_launches.four });
-    log.info("[trial] before control {d}: placed={d} streamed={d} sent_first={d} keyed={d} index_rounds={d} latent_sum={d} round_order={d} behind_picks={d} gate_beside={d} prompt_picks={d} passes={d} longest={d}\n", .{ st.controls, since[0], since[1], since[2], since[3], since[4], since[5], since[6], since[7], since[8], since[9], st.passes, st.longest });
+    log.info("[trial] before control {d}: placed={d} streamed={d} sent_first={d} keyed={d} index_rounds={d} latent_sum={d} round_order={d} behind_picks={d} gate_beside={d} prompt_picks={d} passes={d} longest={d} prompt_tables={d} prompt_attention={d}\n", .{ st.controls, since[0], since[1], since[2], since[3], since[4], since[5], since[6], since[7], since[8], since[9], st.passes, st.longest, handoffs[0], handoffs[1] });
+    handoffs = @splat(0);
     st.prompts = ran;
     st.passes = 0;
     st.longest = 0;
@@ -265,14 +269,14 @@ test "hy41_tp trial: the lanes' line counts the requests by the drafts they read
 test "hy41_tp trial: a mask holds for its rounds of several requests, then the next one" {
     const t = std.testing;
     defer st = .{};
-    try t.expectEqual(@as(u32, 0x8263), every);
+    try t.expectEqual(@as(u32, 0x826f), every);
     const F = kit.abi.plugin.Forward;
     const many: [2]F = @splat(std.mem.zeroes(F));
     st = .{ .listens = true };
     const ids = [_]u32{ 1, magic[0], magic[1], 2, 0, 2, 1 << 15, 1 << 5, 1 };
     try t.expect(pass(&ids, 0, ids.len));
     try t.expect(!fewPrices());
-    for ([_]u4{ 2, 3, 4, 7, 8, 10, 11, 12, 13, 14 }) |bit| {
+    for ([_]u4{ 4, 7, 8, 10, 11, 12, 13, 14 }) |bit| {
         var retired = ids;
         retired[7] |= @as(u32, 1) << bit;
         try t.expect(!pass(&retired, 0, retired.len));

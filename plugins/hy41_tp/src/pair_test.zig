@@ -33,6 +33,7 @@ pub const Pair = struct {
     gathers: usize = 0,
     /// The rows of each sum, in the order the ranks meet in.
     widths: [6 * fixture.layers]c_int = undefined,
+    operations: [128]bool = undefined,
     /// The parts the ids are read in; without any, 16 users read them, and two go on from a kept prompt.
     parts: ?[]const c_int = null,
     forwards: usize = 0,
@@ -79,6 +80,8 @@ pub const Pair = struct {
     fn join(p: *Pair, x: A, gathers: bool) !A {
         try ops.eval(x);
         if (p.at == 0) {
+            const op = p.sums + p.gathers;
+            if (op < p.operations.len) p.operations[op] = gathers;
             if (!gathers and p.sums < p.widths.len) p.widths[p.sums] = ops.shape(x)[0];
             (if (gathers) &p.gathers else &p.sums).* += 1;
             p.part = .{ .x = x, .gathers = gathers };
@@ -1082,12 +1085,21 @@ const Answers = struct {
     var said: [2][2][256]f32 = undefined;
 
     fn job(b: *Bench) !void {
+        return read(b, 0, 90);
+    }
+
+    fn passHead(b: *Bench) !void {
+        return read(b, 23, 201);
+    }
+
+    fn read(b: *Bench, before: c_int, rows: c_int) !void {
         const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
         var g = b.g.scope();
         defer g.deinit();
         var cache = try reference.newCache();
         defer cache.deinit();
-        for (&said[m.base.tp.rank], [_]c_int{ 90, 1 }) |*to, n| {
+        if (before != 0) _ = try b.prompt(&g, &cache, before);
+        for (&said[m.base.tp.rank], [_]c_int{ rows, 1 }) |*to, n| {
             const logits = try g.astype(try b.prompt(&g, &cache, n), .float32);
             try ops.eval(logits);
             @memcpy(to, mlx.mlx_array_data_float32(logits).?[0..mlx.mlx_array_size(logits)]);
@@ -1166,5 +1178,40 @@ test "hy41_tp latent sum: one rank without room, or one that cannot make its mat
         try testing.expectEqual(2, bill.copied.load(.monotonic));
         try testing.expectEqual(0, latent_sum.ran);
         for (&p.ranks) |*b| try testing.expectEqual(0, @as(*plugin.Model, @ptrCast(@alignCast(b.t.model))).base.weights.wholes.len);
+    }
+}
+
+test "hy41_tp pass head: each handoff keeps every logit and the link order behind an open group" {
+    const trial = @import("trial.zig");
+    var p: Pair = .{};
+    try p.open(.{ .bits = 4, .drafts = true }, null);
+    defer p.close();
+    try p.agree();
+    p.job = &Answers.passHead;
+    const leader: *plugin.Model = @ptrCast(@alignCast(p.ranks[0].t.model));
+    const saved = trunk.halves;
+    defer trunk.halves = saved;
+    defer trial.load(false);
+    for ([_]bool{ false, true }) |cut| {
+        trunk.halves = if (cut) .{ .from = 128, .tile = 4 } else saved;
+        leader.trace_prompts = false;
+        trial.load(false);
+        try p.both();
+        const want = Answers.said;
+        const order = p.operations;
+        const count = p.gathers + p.sums;
+        try testing.expect(count <= order.len);
+        for ([_]u32{ 0, 4, 8, 12, 32768 }) |mask| {
+            leader.trace_prompts = mask != 32768;
+            trial.load(true);
+            const ids = [_]u32{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, mask };
+            try testing.expect(trial.pass(&ids, 0, ids.len));
+            try p.both();
+            try testing.expect(leader.base.weights.pass_head == null);
+            try testing.expectEqualSlices(u8, std.mem.asBytes(&want), std.mem.asBytes(&Answers.said));
+            try testing.expectEqual(count, p.gathers + p.sums);
+            try testing.expectEqualSlices(bool, order[0..count], p.operations[0..count]);
+            try testing.expectEqual([2]usize{ if (mask & 4 != 0) 2 else 0, if (!cut and mask & 8 != 0) 2 else 0 }, trial.handoffs);
+        }
     }
 }
