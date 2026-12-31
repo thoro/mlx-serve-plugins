@@ -1,6 +1,7 @@
 //! A layer's feed-forward part: the dense SwiGLU, or 16 of 512 experts that work in a narrower latent space beside one shared expert that
 //! does not. Each returns this rank's part; the ranks' sum goes through the layer's output norm.
 
+const std = @import("std");
 const kit = @import("mlx_serve");
 const fast = @import("fast/fast.zig");
 const declined = @import("declined.zig");
@@ -54,15 +55,21 @@ pub const Experts = struct {
     /// `gate_up` and `down` once more, where the load has room for them.
     blocks: ?fast.experts.Blocks,
     blocks_only: bool = false,
+    /// Both banks of a pack without loss. `gate_up` and `down` are empty then.
+    lossless: ?fast.packed12.Banks = null,
 
     pub fn read(r: *const Reader, i: usize) !Experts {
         const at = "model.layers.{d}.mlp.";
         const n: c_int = @intCast(r.cfg.n_routed_experts);
         const k: c_int = @intCast(r.cfg.routed_expert_hidden_size);
         const inner: c_int = @intCast(r.cfg.moe_intermediate_size / r.tp.world_size);
-        const gate_up = try r.expertBank(at ++ "experts.gate_up_proj", i, &.{ n, 2, inner });
-        const down = try r.expertBank(at ++ "experts.down_proj", i, &.{ n, k });
-        if (r.blocks_only) try mlx.check(mlx.mlx_clear_cache());
+        const lossless: ?fast.packed12.Banks = if (r.lossless) .{
+            .gate_up = try r.lossless12(at ++ "experts.gate_up_proj", i, .{ n, 2 * inner, k }),
+            .down = try r.lossless12(at ++ "experts.down_proj", i, .{ n, k, inner }),
+        } else null;
+        const gate_up: Matrix = if (r.lossless) .{ .w = .{} } else try r.expertBank(at ++ "experts.gate_up_proj", i, &.{ n, 2, inner });
+        const down: Matrix = if (r.lossless) .{ .w = .{} } else try r.expertBank(at ++ "experts.down_proj", i, &.{ n, k });
+        if (r.blocks_only or r.lossless) try mlx.check(mlx.mlx_clear_cache());
         const router, const narrow = try r.both(at ++ "gate.weight", .{i});
         const blocks: ?fast.experts.Blocks = if (r.blocks) .{ .gate_up = try r.blocked(gate_up), .down = try r.blocked(down) } else null;
         return .{
@@ -76,6 +83,7 @@ pub const Experts = struct {
             .close = try r.joined(at ++ "routed_expert_up_proj", at ++ "shared_experts.down_proj", .{i}, 1),
             .blocks_only = r.blocks_only,
             .blocks = blocks,
+            .lossless = lossless,
         };
     }
 
@@ -97,6 +105,32 @@ pub const Experts = struct {
     }
 };
 
+/// The launches that `m`'s experts take by the rows of a call, for the load's log: `1 to 5 few, 6 to 384 plan`, up to `most` rows. The names are
+/// `fast.experts.Way`'s; `mlx` where MLX multiplies in place of our kernels. `apart`: each row is another request's.
+pub fn ways(m: *const Experts, limit: f32, ready: bool, apart: bool, most: c_int, buf: []u8) ![]const u8 {
+    const w = m.codes(limit);
+    var text: std.ArrayList(u8) = .initBuffer(buf);
+    var from: c_int = 1;
+    var way = m.wayAt(&w, ready, from, apart);
+    while (from <= most) {
+        var next_from = from + 1;
+        var after = way;
+        while (next_from <= most) : (next_from += 1) {
+            after = m.wayAt(&w, ready, next_from, apart);
+            if (after != way) break;
+        }
+        try text.printBounded("{s}{d} to {d} {s}", .{ if (from == 1) "" else ", ", from, next_from - 1, if (way) |x| @tagName(x) else "mlx" });
+        from = next_from;
+        way = after;
+    }
+    return text.items;
+}
+
+fn wayAt(m: *const Experts, w: *const fast.experts.Weights, ready: bool, rows: c_int, apart: bool) ?fast.experts.Way {
+    if (!ready) return null;
+    return if (m.lossless) |*b| fast.expert12.wayAt(b, rows, apart, w.limit) else fast.experts.wayAt(w, rows, apart);
+}
+
 /// For tests: is shown each call's picks.
 pub var watch: ?*const fn (A) anyerror!void = null;
 
@@ -110,12 +144,21 @@ pub fn expertsIn(g: *Graph, cfg: *const Config, m: *const Experts, x: A, batch: 
     const apart = batch.users == batch.tokens.len;
     const to = try route(g, cfg, m, x, batch.large);
     if (watch) |f| try f(to.ids);
+    if (m.lossless) |*banks| {
+        const in = try fast.experts.front(g, try m.latent.times(g, x), try m.shared.times(g, x), to);
+        if (try fast.expert12.joined(g, banks, in.low, in.beside, in.to, apart, cfg.swiglu_limit)) |sum| {
+            if (cut.n == 1) if (try m.close.codes().ringing(g, sum)) |y| return cut.parts(g, y);
+            return cut.times(g, &m.close, sum);
+        }
+        declined.note(.experts, fast.expert12.refusal(g.s, banks, in.low, in.to.ids, in.to.weights));
+        return cut.parts(g, try unpacked(g, cfg, m, banks, x, &in));
+    }
     const w = m.codes(cfg.swiglu_limit);
     if (cut.n > 1) {
         if (try fast.experts.beforeClose(g, &w, x, to, apart)) |sum| return cut.times(g, &m.close, sum);
     } else if (try fast.experts.half(g, &w, x, to, apart)) |y| return cut.parts(g, y);
     declined.note(.experts, fast.experts.refusal(g.s, &w, x, to.ids, to.weights));
-    if (!m.blocks_only) return cut.parts(g, try picked(g, cfg, m, x, to));
+    if (!m.blocks_only) return cut.parts(g, try picked(g, cfg, m, x, to, null));
 
     // MLX gathers accept only ordinary rows. Finish this layer here, before another inverse can be queued.
     var tmp = g.scope();
@@ -123,9 +166,29 @@ pub fn expertsIn(g: *Graph, cfg: *const Config, m: *const Experts, x: A, batch: 
     var native = m.*;
     native.gate_up = try rowsOf(&tmp, m.gate_up);
     native.down = try rowsOf(&tmp, m.down);
-    const y = try picked(&tmp, cfg, &native, x, to);
+    const y = try picked(&tmp, cfg, &native, x, to, null);
     try kit.mlx_ops.eval(y);
     return cut.parts(g, try g.keep(y));
+}
+
+/// `picked` with the BF16 numbers of a pack without loss: those of the picked experts while they are fewer than all. Where all are made, 3.6 GB in the
+/// release's layer, this layer ends before the next begins.
+fn unpacked(g: *Graph, cfg: *const Config, m: *const Experts, banks: *const fast.packed12.Banks, x: A, in: *const fast.experts.Front) !A {
+    var tmp = g.scope();
+    defer tmp.deinit();
+    const slots = shape(in.to.ids);
+    const few = slots[0] * slots[1] < banks.gate_up.experts();
+    const picks = if (few) try tmp.astype(try tmp.reshape(in.to.ids, &.{-1}), .uint32) else null;
+    const gate_up = try banks.gate_up.numbers(&tmp, picks);
+    const sh = shape(gate_up);
+    var plain = m.*;
+    plain.gate_up = .{ .w = try tmp.reshape(gate_up, &.{ sh[0], 2, @divExact(sh[1], 2), sh[2] }) };
+    plain.down = .{ .w = try banks.down.numbers(&tmp, picks) };
+    var own = in.to;
+    if (few) own.ids = try tmp.reshape(try tmp.arange(0, @floatFromInt(slots[0] * slots[1]), 1, .uint32), slots);
+    const y = try picked(&tmp, cfg, &plain, x, own, in);
+    if (!few) try kit.mlx_ops.eval(y);
+    return g.keep(y);
 }
 
 fn rowsOf(g: *Graph, b: Matrix) !Matrix {
@@ -133,10 +196,11 @@ fn rowsOf(g: *Graph, b: Matrix) !Matrix {
     return .{ .w = p.w, .s = p.scales, .b = p.biases, .bits = 4 };
 }
 
-fn picked(g: *Graph, cfg: *const Config, m: *const Experts, x: A, to: fast.experts.Route) !A {
+/// By MLX's gathers. `made`: the products of `x` that are there already.
+fn picked(g: *Graph, cfg: *const Config, m: *const Experts, x: A, to: fast.experts.Route, made: ?*const fast.experts.Front) !A {
     const rows = shape(x)[0];
-    const beside = try m.shared.times(g, x);
-    const low = try fast.experts.behindShared(g, try m.latent.times(g, x), beside);
+    const beside = if (made) |in| in.beside else try m.shared.times(g, x);
+    const low = if (made) |in| in.low else try fast.experts.behindShared(g, try m.latent.times(g, x), beside);
     const sh = shape(m.gate_up.w);
     const inner = sh[2];
     const both = try (try m.gate_up.as(g, &.{ sh[0], 2 * inner })).picked(g, try g.reshape(low, &.{ rows, 1, 1, -1 }), to.ids);
@@ -180,4 +244,64 @@ pub fn route(g: *Graph, cfg: *const Config, m: *const Experts, x: A, large: bool
     const own = try g.takeAlong(scores, ids, 1);
     const share = try g.div(own, try g.addScalar(try g.sum(own, 1, true), 1e-20));
     return .{ .ids = ids, .weights = try g.mulScalar(share, cfg.routed_scaling_factor) };
+}
+
+test "hy41_tp lossless: the load's log names the launch that every number of rows takes, for both packs" {
+    const t = std.testing;
+    const tk = @import("fast/testkit.zig");
+    const read_once = @import("read_once.zig");
+    var g = Graph.init(t.allocator, tk.stream());
+    defer g.deinit();
+    // The release on a pair. Nothing is computed.
+    const n, const k, const inner, const hidden = [_]c_int{ 512, 1536, 768, 3072 };
+    const of = struct {
+        fn of(p: @import("fast/launch.zig").Packed, bits: c_int) Matrix {
+            return .{ .w = p.w, .s = p.scales, .b = p.biases, .bits = bits };
+        }
+    }.of;
+    const coded: Experts = .{
+        .router = .{},
+        .narrow = null,
+        .bias = .{},
+        .latent = of(try tk.blank(&g, &.{k}, hidden, 8), 8),
+        .gate_up = of(try tk.blank(&g, &.{ n, 2, inner }, k, 4), 4),
+        .down = of(try tk.blank(&g, &.{ n, k }, inner, 4), 4),
+        .shared = of(try tk.blank(&g, &.{2 * inner}, hidden, 8), 8),
+        .close = of(try tk.blank(&g, &.{hidden}, k + inner, 8), 8),
+        .blocks = null,
+        .blocks_only = true,
+    };
+    var rows = coded;
+    rows.blocks_only = false;
+    var five = rows;
+    five.gate_up = of(try tk.blank(&g, &.{ n, 2, inner }, k, 5), 5);
+    five.down = of(try tk.blank(&g, &.{ n, k }, inner, 5), 5);
+    var lossless = coded;
+    lossless.gate_up = .{ .w = .{} };
+    lossless.down = .{ .w = .{} };
+    lossless.blocks_only = false;
+    lossless.lossless = .{ .gate_up = try fast.expert12.blank(&g, n, 2 * inner, k), .down = try fast.expert12.blank(&g, n, k, inner) };
+    const most = fast.experts.max_rows;
+    try t.expectEqual(8704, most);
+    var buf: [256]u8 = undefined;
+    for ([_]struct { *const Experts, []const u8, []const u8 }{
+        .{ &coded, "1 to 5 few, 6 to 384 plan, 385 to 895 sorted, 896 to 4127 stream, 4128 to 8704 sorted", "1 to 8 few, 9 to 192 plan" },
+        .{ &rows, "1 to 5 few, 6 to 384 plan, 385 to 8704 sorted", "1 to 8 few, 9 to 192 plan" },
+        .{ &five, "1 to 5 few, 6 to 192 plan, 193 to 8704 mlx", "1 to 8 few, 9 to 192 plan" },
+        .{ &lossless, "1 to 4 few, 5 to 384 plan, 385 to 4127 stream, 4128 to 8704 sorted", "1 to 8 few, 9 to 192 plan" },
+    }) |x| {
+        try t.expectEqualStrings(x[1], try x[0].ways(10, true, false, most, &buf));
+        try t.expectEqualStrings(x[2], try x[0].ways(10, true, true, fast.experts.decode_rows, &buf));
+        try t.expectEqualStrings("1 to 8704 mlx", try x[0].ways(10, false, false, most, &buf));
+        // Vectors need a limit that is a whole number.
+        try t.expect(std.mem.startsWith(u8, try x[0].ways(9.5, true, false, 192, &buf), "1 to 192 plan"));
+    }
+    // Texts that Metal refused.
+    fast.expert12.usable = false;
+    defer fast.expert12.usable = true;
+    try t.expectEqualStrings("1 to 8704 mlx", try lossless.ways(10, true, false, most, &buf));
+    var cfg: Config = undefined;
+    cfg.num_experts_per_tok = fast.experts.topk;
+    try t.expectEqual(2560, read_once.most(&cfg, &coded));
+    try t.expectEqual(0, read_once.most(&cfg, &lossless));
 }

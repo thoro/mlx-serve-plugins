@@ -19,6 +19,11 @@ pub fn takes(rows: c_int) bool {
     return rows <= most_rows;
 }
 
+/// The most rows of such a pass over the experts of `m`, 0 where their pack has no joint launch: each half then reads them itself.
+pub fn most(cfg: *const Config, m: *const ff.Experts) c_int {
+    return if (cfg.num_experts_per_tok == bank.topk and m.gate_up.bits == 4) most_rows else 0;
+}
+
 test "hy41_tp read once: a pass of up to 2,560 rows, whatever the sorted tile" {
     for ([_]c_int{ 960, 2048, 2560, 2561, 3071, 3072, 3840, 4096, 8704 }) |rows| try std.testing.expectEqual(rows <= 2560, takes(rows));
 }
@@ -102,7 +107,7 @@ pub fn products(g: *Graph, cfg: *const Config, m: *const ff.Experts, x: A, y: A,
 
 fn takesHalves(g: *const Graph, cfg: *const Config, m: *const ff.Experts, x: A, y: A) bool {
     return ops.shape(x)[0] > bank.planned and ops.shape(y)[0] > bank.planned and
-        cfg.num_experts_per_tok == bank.topk and m.gate_up.bits == 4 and
+        most(cfg, m) > 0 and
         @import("fast/launch.zig").ready(g.s);
 }
 

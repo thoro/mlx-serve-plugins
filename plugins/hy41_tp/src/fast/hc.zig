@@ -135,6 +135,13 @@ pub var five_wait_kernel: l.Kernel = .{
     .body = five_wait_text,
     .header = waits.header,
 };
+var five_wait_plain_kernel: l.Kernel = .{
+    .name = "hy41tp_hc_five_wait_bf16",
+    .inputs = &(row_inputs ++ [_][*:0]const u8{ "q_w", "kv_w" }),
+    .outputs = &(five_outputs ++ [_][*:0]const u8{ "q_rows", "kv_rows" }),
+    .body = l.bf16 ++ five_wait_text,
+    .header = waits.header,
+};
 pub const five_wait_text = joined: {
     const at = "const uint lane = thread_index_in_simdgroup";
     break :joined l.edited(row_wait_text, at, "if (g >= NT) {\n" ++ five_part ++ "return;\n}\n" ++ at) ++ @embedFile("kernels/hc_row_five.metal");
@@ -274,7 +281,10 @@ pub fn enterWithProducts(g: *Graph, x: Streams, site: *const Site, eps: Eps, q: 
     const cut: Cut = .{};
     const n = [2]c_int{ kit.mlx_ops.shape(q.w)[0], kit.mlx_ops.shape(kv.w)[0] };
     const counter = try g.fromSlice(u32, &@as([most_rows]u32, @splat(0)), &.{most_rows});
-    const out = try l.launch(g, &five_wait_kernel, &.{ x.y, x.norm, x.gates, x.h, try epsArray(g, eps), site.mixes, site.scale, site.base, site.norm, counter, q.w, q.scales, q.biases, kv.w, kv.scales, kv.biases }, .{
+    const plain = q.scales.ctx == null;
+    const common = [_]Array{ x.y, x.norm, x.gates, x.h, try epsArray(g, eps), site.mixes, site.scale, site.base, site.norm, counter };
+    const args: []const Array = if (plain) &(common ++ [_]Array{ q.w, kv.w }) else &(common ++ [_]Array{ q.w, q.scales, q.biases, kv.w, kv.scales, kv.biases });
+    const out = try l.launch(g, if (plain) &five_wait_plain_kernel else &five_wait_kernel, args, .{
         .grid = .{ (cut.slices + @divExact(n[0] + n[1], product_outputs)) * cut.threads, 1, 1 },
         .group = cut.threads,
     }, &.{

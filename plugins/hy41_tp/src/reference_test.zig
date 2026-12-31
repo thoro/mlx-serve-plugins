@@ -84,6 +84,9 @@ pub const Host = struct {
 /// At the reference's rows, the streams after each layer `[layers, rows, streams, hidden]` and the logits `[rows, vocabulary]`.
 pub const Numbers = struct { streams: A, logits: A };
 
+/// Why the last load that gave `error.LoadFailed` failed.
+pub var refused: abi.Str = .{};
+
 /// A model over the tiny pack, whole or as one rank, and the reference's numbers.
 pub const Bench = struct {
     tmp: testing.TmpDir,
@@ -129,7 +132,7 @@ pub const Bench = struct {
             if (std.mem.eql(u8, why.why.slice(), "WeightLayout")) return error.WeightLayout;
             if (std.mem.eql(u8, why.why.slice(), "HY41TP_PluginBuild_Mismatch")) return error.HY41TP_PluginBuild_Mismatch;
             if (std.mem.eql(u8, why.why.slice(), "HY41TP_ONE_EXPERTS_Mismatch")) return error.HY41TP_ONE_EXPERTS_Mismatch;
-            std.debug.print("the load failed: {s}\n", .{why.why.slice()});
+            refused = why.why;
             return error.LoadFailed;
         };
     }
@@ -504,6 +507,156 @@ test "hy41_tp: packed matrices give the numbers their codes stand for, with 4, 5
         var cache = try newCache();
         defer cache.deinit();
         try b.expectNear(&cache, 0, &.{ 90, 1, 7 });
+    }
+}
+
+test "hy41_tp lossless: experts in 12 bits say what the release's BF16 numbers say, word for word, for few rows and for many" {
+    var benches: [2]Bench = undefined;
+    var opened: usize = 0;
+    defer for (benches[0..opened]) |*b| b.close();
+    for (&benches, [_]bool{ false, true }) |*b, lossless| {
+        try b.open(.{ .released = true, .rounded = true, .lossless = lossless }, null, null);
+        opened += 1;
+        try testing.expectEqual(if (lossless) config.Kind.lossless else .affine, config.kind(&b.t.parsed));
+        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
+        for (m.base.weights.layers) |*layer| if (layer.mlp == .experts) {
+            const e = &layer.mlp.experts;
+            try testing.expectEqual(lossless, e.lossless != null);
+            // The window leaves some of a bank's numbers out: the list is read.
+            if (e.lossless) |x| for ([_]A{ x.gate_up.escapes, x.down.escapes }) |list| try testing.expect(mlx.mlx_array_size(list) > 20);
+        };
+    }
+    var caches: [2][2]driver.Cache = undefined;
+    for (&caches) |*cs| for (cs) |*c| {
+        c.* = try newCache();
+    };
+    defer for (&caches) |*cs| for (cs) |*c| c.deinit();
+    // Three picks of eight experts: up to two rows read the picked ones alone.
+    for ([_]struct { []const usize, u32 }{ .{ &.{0}, 60 }, .{ &.{1}, 1 }, .{ &.{0}, 1 }, .{ &.{ 0, 1 }, 1 }, .{ &.{1}, 2 }, .{ &.{ 1, 0 }, 8 }, .{ &.{0}, 1 } }) |call| {
+        errdefer std.debug.print("{d} rows of {d} users\n", .{ call[1], call[0].len });
+        var g = benches[0].g.scope();
+        defer g.deinit();
+        const want = try benches[0].together(&g, &caches[0], call[0], call[1], &.{});
+        const got = try benches[1].together(&g, &caches[1], call[0], call[1], &.{});
+        const same = try g.call(mlx.mlx_array_equal, .{ want, got, false });
+        try ops.eval(same);
+        var yes: bool = undefined;
+        try mlx.check(mlx.mlx_array_item_bool(&yes, same));
+        try testing.expect(yes);
+    }
+}
+
+test "hy41_tp lossless: at the release's widths a pack without loss loads and builds every kind of pass" {
+    var b: Bench = undefined;
+    try b.open(.{ .released = true, .rounded = true, .lossless = true, .wide = true, .many = true }, null, null);
+    defer b.close();
+    var caches: [3]driver.Cache = undefined;
+    for (&caches) |*c| c.* = try newCache();
+    defer for (&caches) |*c| c.deinit();
+    // Below 32 rows nothing is computed.
+    for ([_]u32{ 31, 1, 8 }) |n| for (&caches) |*c| try b.unread(c, n);
+    var g = b.g.scope();
+    defer g.deinit();
+    for ([_]u32{ 1, 8 }, [_][]const u32{ &.{}, &.{ 3, 8, 1 } }) |n, counts| _ = try b.together(&g, &caches, &.{ 2, 0, 1 }, n, counts);
+}
+
+test "hy41_tp lossless: a load begins with the experts' kernels usable and none launched, whatever the load before it found" {
+    const ll = @import("fast/expert12.zig");
+    defer ll.load();
+    ll.usable = false;
+    ll.launched = .{ .few = 1, .plan = 2, .stream = 3, .sorted = 4 };
+    var b: Bench = undefined;
+    try b.open(.{ .released = true, .rounded = true, .lossless = true }, null, null);
+    defer b.close();
+    try testing.expect(ll.usable);
+    try testing.expectEqual(@TypeOf(ll.launched){}, ll.launched);
+}
+
+test "hy41_tp lossless: with 512 experts the experts of a pack without loss miss only the GPU, in a prompt, single rows, a draft's rows and several users" {
+    var b: Bench = undefined;
+    try b.open(.{ .released = true, .rounded = true, .lossless = true, .wide = true, .many = true }, null, null);
+    defer b.close();
+    forgetDeclined();
+    trunk.submits = false;
+    defer trunk.submits = true;
+    const before = @import("fast/expert12.zig").launched;
+    var caches: [3]driver.Cache = undefined;
+    for (&caches) |*c| c.* = try newCache();
+    defer for (&caches) |*c| c.deinit();
+    // Below 32 rows nothing is computed.
+    for ([_]u32{ 31, 1, 8 }) |n| for (&caches) |*c| try b.unread(c, n);
+    var g = b.g.scope();
+    defer g.deinit();
+    for ([_]u32{ 1, 8 }, [_][]const u32{ &.{}, &.{ 3, 8, 1 } }) |n, counts| _ = try b.together(&g, &caches, &.{ 2, 0, 1 }, n, counts);
+    try testing.expect(declined.seen(.experts).why.eql(.initOne(.no_matrix_unit)));
+    try testing.expect(!declined.seen(.experts).kit);
+    try testing.expectEqual(before, @import("fast/expert12.zig").launched);
+}
+
+test "hy41_tp gpu lossless: the model with the 12-bit experts' kernels says what it says with MLX's BF16 numbers, and every width takes its own launch" {
+    try @import("fast/testkit.zig").needNax();
+    const ll = @import("fast/expert12.zig");
+    var b: Bench = undefined;
+    try b.openOn(mlx.gpuStream(), .{ .released = true, .rounded = true, .lossless = true, .wide = true }, null, null);
+    defer b.close();
+    defer ll.usable = true;
+    try testing.expect(ll.usable);
+    var with: [18]driver.Cache = undefined;
+    var without: [18]driver.Cache = undefined;
+    for ([_]*[18]driver.Cache{ &with, &without }) |cs| for (cs) |*c| {
+        c.* = try newCache();
+    };
+    defer for ([_]*[18]driver.Cache{ &with, &without }) |cs| for (cs) |*c| c.deinit();
+    const every = [_]usize{ 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 17, 0, 1, 2 };
+    // The launch that at least one layer of the call must take: by its rows, and whether each row is another request's.
+    const calls = [_]struct { who: []const usize, rows: u32, counts: []const u32 = &.{}, way: ll.Way }{
+        .{ .who = &.{0}, .rows = 2100, .way = .sorted },
+        .{ .who = &.{1}, .rows = 900, .way = .sorted },
+        .{ .who = &.{2}, .rows = 31, .way = .plan },
+        .{ .who = &.{0}, .rows = 1, .way = .few },
+        .{ .who = &.{0}, .rows = 4, .way = .few },
+        .{ .who = &.{0}, .rows = 8, .way = .plan },
+        .{ .who = &.{ 2, 0, 1 }, .rows = 1, .way = .few },
+        .{ .who = &.{ 1, 0, 2 }, .rows = 8, .way = .plan },
+        .{ .who = &.{ 2, 0, 1 }, .rows = 8, .counts = &.{ 3, 8, 1 }, .way = .plan },
+        .{ .who = &every, .rows = 1, .way = .plan },
+        .{ .who = &every, .rows = 16, .counts = &(@as([12]u32, @splat(16)) ++ [_]u32{ 1, 2, 3, 4, 5, 1 }), .way = .plan },
+        .{ .who = &every, .rows = 16, .counts = &@as([18]u32, @splat(16)), .way = .plan },
+        .{ .who = &.{1}, .rows = 1, .way = .few },
+    };
+    const countOf = struct {
+        fn of(x: @TypeOf(ll.launched), way: ll.Way) usize {
+            return switch (way) {
+                .few => x.few,
+                .plan => x.plan,
+                .stream => x.stream,
+                .sorted => x.sorted,
+            };
+        }
+    }.of;
+    for (calls, 0..) |call, i| {
+        var g = b.g.scope();
+        defer g.deinit();
+        forgetDeclined();
+        const before = ll.launched;
+        const got = try b.together(&g, &with, call.who, call.rows, call.counts);
+        try ops.eval(got);
+        const ran = ll.launched;
+        errdefer std.debug.print("call {d}: {d} rows of {d} users; launches few {d}, plan {d}, sorted {d}\n", .{ i, call.rows, call.who.len, ran.few - before.few, ran.plan - before.plan, ran.sorted - before.sorted });
+        if (declined.seen(.experts).kit or !declined.seen(.experts).why.eql(.empty)) return error.KernelDeclined;
+        try testing.expect(countOf(ran, call.way) > countOf(before, call.way));
+        // The same pack with the kernels off: MLX makes the picked experts' BF16 numbers and multiplies them.
+        ll.usable = false;
+        const want = try b.together(&g, &without, call.who, call.rows, call.counts);
+        try ops.eval(want);
+        ll.usable = true;
+        try testing.expectEqual(ran, ll.launched);
+        const far = try g.sqrt(try g.div(try g.sum(try g.reshape(try g.square(try g.sub(got, want)), &.{-1}), 0, false), try g.sum(try g.reshape(try g.square(want), &.{-1}), 0, false)));
+        try ops.eval(far);
+        var d: f32 = undefined;
+        try mlx.check(mlx.mlx_array_item_float32(&d, far));
+        std.debug.print("lossless call {d}: {d} rows of {d} users, {t}: {e} from MLX's BF16 numbers\n", .{ i, call.rows, call.who.len, call.way, d });
+        try testing.expect(d < 0.3);
     }
 }
 

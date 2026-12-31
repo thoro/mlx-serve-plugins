@@ -293,6 +293,10 @@ fn streamsAt(m: c_int, e: c_int, k: c_int, n: c_int) bool {
     const rows = @divTrunc(m, e);
     return tile_inputs == 64 and @rem(k, 128) == 0 and @rem(n, 64) == 0 and rows >= 28 and rows <= 128;
 }
+/// Whether both products of a layer do, `k` latent numbers by `n` inner ones.
+pub fn streams(m: c_int, e: c_int, k: c_int, n: c_int) bool {
+    return streamsAt(m, e, k, n) and streamsAt(m, e, n, k);
+}
 /// Rows of a tile.
 const stream_rows = 96;
 

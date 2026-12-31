@@ -937,6 +937,20 @@ test "hy41_tp: two ranks run the same draft rounds" {
     try p.both();
 }
 
+test "hy41_tp lossless: two ranks draft with a pack cut for them without loss, the drafter's matrices in BF16" {
+    var p: Pair = .{ .job = &rounds };
+    try p.open(.{ .released = true, .rounded = true, .drafts = true, .lossless = true }, .{ 0, 1 });
+    defer p.close();
+    // This fixture gives just 40 and 205 nonzero corrections. Separate their draft scores:
+    // on the Mac CPU, rounding a BF16 block alone or in a batch could reverse their order.
+    // Only the drafter on the second rank changes. The target and all exact checks stay the same.
+    const b = &p.ranks[1];
+    const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
+    const out = &m.rounds.?.d.correction.out;
+    out.w = try b.g.mulScalar(out.w, 1.0625);
+    try p.both();
+}
+
 test "hy41_tp: plain steps begun behind the one before say the same, whatever comes in place of the next" {
     if (!start.hooked) return error.SkipZigTest;
     defer unsetLayers();

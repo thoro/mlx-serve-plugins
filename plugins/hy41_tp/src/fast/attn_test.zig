@@ -4,6 +4,7 @@ const std = @import("std");
 const attn = @import("attn.zig");
 const key_rows = @import("keys.zig");
 const l = @import("launch.zig");
+const small_wide = @import("small_wide.zig");
 const tk = @import("testkit.zig");
 const trials = @import("trials.zig");
 const forms = @import("../forms.zig");
@@ -282,9 +283,8 @@ test "hy41_tp gpu attention: fewer splits stay as near to float64, and have toda
     }
 }
 
-test "hy41_tp gpu attention: attn_out on lanes has the words of attn_out, and serves several users' calls of 1, 2, 4 and 16 splits" {
+test "hy41_tp gpu attention: attn_out on lanes has the words of attn_out, from codes and from BF16 rows, and serves several users' calls of 1, 2, 4 and 16 splits" {
     try tk.needNax();
-    const k = &attn.out_lanes_kernel;
     // Heads, users, rows of each, keys (0: picks), whether the lanes serve it.
     const Shape = struct { h: usize, users: usize, per: usize, count: usize, serves: bool = true };
     for ([_]Shape{
@@ -305,10 +305,7 @@ test "hy41_tp gpu attention: attn_out on lanes has the words of attn_out, and se
         var g = l.Graph.init(t.allocator, tk.stream());
         defer g.deinit();
         var kv: [attn.max_users]l.Array = undefined;
-        const c = try x.call(&g, kv[0..s.users]);
-        var plain = c;
-        plain.large = false;
-        const today = try wordsOf(&g, &plain);
+        const coded = try x.call(&g, kv[0..s.users]);
         // Feed identical partials to the long and short output kernels.
         const Plain = struct {
             fn read(gg: *l.Graph, cc: *const attn.Call, q: l.Array, r: c_int, h: c_int) anyerror![3]l.Array {
@@ -317,14 +314,23 @@ test "hy41_tp gpu attention: attn_out on lanes has the words of attn_out, and se
                 return attn.partials(gg, &base, q, r, h);
             }
         };
-        try t.expectEqualSlices(u16, today, try readBy(&g, &c, &Plain.read));
-        // The faults: the sink has no share; two values of each four change places in the sums of 64.
-        const own = k.*;
-        defer k.* = own;
-        k.* = try x.host.faulty(&own, "float total = metal::precise::exp(sink[h] - M);", "float total = 0.0f;");
-        try t.expectEqual(!s.serves, std.mem.eql(u16, today, try readBy(&g, &c, &Plain.read)));
-        k.* = try x.host.faulty(&own, "acc += float(v[3]);", "acc += float(v[2]);");
-        try t.expectEqual(!s.serves, std.mem.eql(u16, today, try readBy(&g, &c, &Plain.read)));
+        for ([_]bool{ false, true }) |bf16| {
+            errdefer std.debug.print("BF16 rows: {}\n", .{bf16});
+            var c = coded;
+            if (bf16) c.kv_b = .{ .w = try g.contiguous(try small_wide.numbers(&g, coded.kv_b)), .scales = .{}, .biases = .{} };
+            const k = if (bf16) &attn.out_lanes_bf.kernel else &attn.out_lanes_kernel;
+            var plain = c;
+            plain.large = false;
+            const today = try wordsOf(&g, &plain);
+            try t.expectEqualSlices(u16, today, try readBy(&g, &c, &Plain.read));
+            // The faults: the sink has no share; two values of each four change places in the sums of 64, or only the last 64 count.
+            const own = k.*;
+            defer k.* = own;
+            k.* = try x.host.faulty(&own, "float total = metal::precise::exp(sink[h] - M);", "float total = 0.0f;");
+            try t.expectEqual(!s.serves, std.mem.eql(u16, today, try readBy(&g, &c, &Plain.read)));
+            k.* = if (bf16) try x.host.faulty(&own, "C[e] += P[e];", "C[e] = P[e];") else try x.host.faulty(&own, "acc += float(v[3]);", "acc += float(v[2]);");
+            try t.expectEqual(!s.serves, std.mem.eql(u16, today, try readBy(&g, &c, &Plain.read)));
+        }
     }
 }
 
@@ -986,7 +992,7 @@ test "hy41_tp gpu key rows: absorb from them is as near to float64 as from the c
             const few = try tk.words(&g, try attn.absorb(&g, &two, 2, h));
             try t.expectEqualSlices(u16, said[1][0..few.len], few);
         }
-        for ([_][2][]const u8{ .{ "storage[i] = m < R", "storage[i] = m + 1 < R" }, .{ "C[e] += P[e];", "C[e] += k == 128 ? 0.0f : P[e];" } }) |fault| {
+        for ([_][2][]const u8{ .{ "[i] = m < R ? ((const", "[i] = m + 1 < R ? ((const" }, .{ "op.run(hk, bk, P);\n  for (int e = 0; e < 16; ++e) C[e] += P[e];", "op.run(hk, bk, P);\n  for (int e = 0; e < 16; ++e) C[e] += k == 128 ? 0.0f : P[e];" } }) |fault| {
             const good = key_rows.kernel;
             defer key_rows.kernel = good;
             key_rows.kernel = try x.host.faulty(&good, fault[0], fault[1]);

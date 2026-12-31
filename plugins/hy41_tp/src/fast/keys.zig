@@ -45,27 +45,12 @@ pub fn rowsOf(g: *l.Graph, kv_b: l.Packed) !?Array {
     return try g.contiguous(try g.reshape(try g.sliceAxis(all, 1, 0, key), &.{ heads * key, latent }));
 }
 
+/// `absorb`'s text for BF16 weights, over a head's 192 rows in place of its 448.
 pub var kernel: l.Kernel = .{
     .name = "hy41tp_absorb_keys",
     .inputs = &.{ "q", "w", "rot" },
     .outputs = &.{"out"},
-    .body = blk: {
-        @setEvalBranchQuota(1_000_000);
-        const codes = @embedFile("kernels/absorb.metal");
-        const start = std.mem.indexOf(u8, codes, "threadgroup bfloat piece").?;
-        const end = std.mem.indexOf(u8, codes, "constexpr auto desc").?;
-        const staged = codes[0..start] ++ @embedFile("kernels/absorb_keys.metal") ++ "\n" ++ codes[end..];
-        const one = l.edited(l.edited(staged, "PER_HEAD = 448", "PER_HEAD = 192"),
-            \\  auto lk = lo_t.slice(k, 0);
-            \\  op.run(lk, bk, P);
-            \\  for (int e = 0; e < 16; ++e) C[e] += P[e];
-            \\
-        , "");
-        break :blk l.edited(l.edited(l.edited(one,
-            \\tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> lo_t(piece + 16 * KEY, dextents<int32_t, 2>(KEY, 16));
-            \\
-        , ""), "tensor<device uint8_t, dextents<int32_t, 2>, tensor_inline> codes((device uint8_t*)w", "tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> codes((device bfloat*)w"), "bfloat(C[e] + shift[m])", "bfloat(C[e])");
-    },
+    .body = l.bf16 ++ l.edited(@embedFile("kernels/absorb.metal"), "PER_HEAD = 448", "PER_HEAD = 192"),
     .header = kit.blocks.qmm.lane_qmm.HEADER,
 };
 
