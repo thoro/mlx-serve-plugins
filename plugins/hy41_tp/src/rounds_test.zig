@@ -2532,9 +2532,10 @@ test "hy41_tp prepared: both ranks keep the words and caches through refusals an
         var pair: Pair = .{ .job = &PreparedPair.job };
         try pair.open(.{ .drafts = true }, null);
         defer pair.close();
-        const ordered = attention.ordered;
+        // The load ends in the first forward and starts the count at none, too.
+        attention.ordered = 0;
         try pair.both();
-        try testing.expectEqual(mask & 1 != 0, attention.ordered > ordered);
+        try testing.expectEqual(mask & 1 != 0, attention.ordered > 0);
         try testing.expectEqualDeep(PreparedPair.counters[0], PreparedPair.counters[1]);
         const hash = pair.ranks[0].seen.final();
         try testing.expectEqual(hash, pair.ranks[1].seen.final());

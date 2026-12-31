@@ -543,15 +543,17 @@ test "hy41_tp round order: users together say the same to the last bit with the 
     for ([_][3]bool{ .{ false, false, false }, .{ true, false, false }, .{ false, true, false }, .{ true, true, true } }) |arm| {
         errdefer std.debug.print("order {}, behind the picks {}, gate {}\n", .{ arm[0], arm[1], arm[2] });
         attention.round_order, attention.behind_picks, attention.gate_beside = arm;
-        const was = .{ attention.ordered, attention.filled };
+        // The load ends in the first forward and starts the counts at none, too.
+        attention.ordered = 0;
+        attention.filled = 0;
         try p.both();
         for (&p.ranks) |*b| {
             want = want orelse b.seen.final();
             try testing.expectEqual(want, b.seen.final());
         }
         // Six of the groups are of several users.
-        try testing.expectEqual(@as(usize, if (arm[0]) 2 * 6 * fixture.layers else 0), attention.ordered - was[0]);
-        try testing.expectEqual(arm[1], attention.filled > was[1]);
+        try testing.expectEqual(@as(usize, if (arm[0]) 2 * 6 * fixture.layers else 0), attention.ordered);
+        try testing.expectEqual(arm[1], attention.filled > 0);
     }
 }
 
