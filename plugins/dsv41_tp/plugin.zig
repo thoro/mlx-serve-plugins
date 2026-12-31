@@ -2078,7 +2078,7 @@ test "dsv41_tp read trial: only grouped standalone rounds advance blocks, malfor
     _ = trial.begin("1");
     dist = .{ .rank = 0, .world_size = 2, .all_sum = &noCollective, .all_gather = fakeGather(0) };
     try trial.begins(&.{ 1, 90817, 7321, 2, 73, 2, 1, 0x8001 }, 0, checkTrial);
-    for ([_]u32{ 0, 2, 3, 5, 9, 17, 33, 65, 129, 257, 513, 1025, 2049, 4097, 8193, 16385, 0x8000, 0x20001, 0x10001 }) |bad| try trial.begins(&.{ 1, 90817, 7321, 1, 222, 2, 1, bad }, 0, checkTrial);
+    for ([_]u32{ 0, 2, 3, 4, 8, 17, 33, 65, 129, 257, 513, 1025, 2049, 4097, 8193, 16385, 0x8000, 0x20001, 0x10001 }) |bad| try trial.begins(&.{ 1, 90817, 7321, 1, 222, 2, 1, bad }, 0, checkTrial);
     for ([_]u32{ 0, 2, 513 }) |n| try trial.begins(&.{ 1, 90817, 7321, 1, 222, n, 1 }, 0, checkTrial);
     try trial.begins(&.{ 1, 90817, 7321, 1, 222, 1, 1 }, 1, checkTrial);
     try testing.expectEqual(73, trial.salt());
@@ -2613,6 +2613,10 @@ test "dsv41_tp group index: many users' index work by kind leaves the words and 
 
 test "dsv41_tp round forms: whole rounds with the forms that keep the words leave the logits and states of rounds without them" {
     try group_test.forms(Driven, fixture.v41ReleasePickFiles);
+}
+
+test "dsv41_tp round order: a pair's rounds with their launches side by side, and with the heads in front of the wait, leave the same logits and states" {
+    try group_test.order(Driven, fixture.v41ReleasePickFiles);
 }
 
 test "dsv41_tp group index: the same in many users' plain steps and the layers begun early" {
