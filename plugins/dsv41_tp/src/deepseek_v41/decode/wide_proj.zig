@@ -6,6 +6,7 @@ const std = @import("std");
 const mlx = @import("mlx_serve").mlx;
 const kernelSource = @import("../../kernel_text.zig").source;
 const dsv41 = @import("../deepseek_v41.zig");
+const decode = @import("decode.zig");
 const nax = @import("moe_nax.zig");
 const round_forms = @import("../round_forms.zig");
 const testing = std.testing;
@@ -283,9 +284,10 @@ pub const Kernel = struct {
 
     /// `axes`: 3 with the groups in front, 2 with their columns side by side.
     fn launch(kern: mlx.mlx_fast_metal_kernel, sc: *dsv41.Scope, ins: []const A, axes: usize, out: mlx.mlx_dtype, p: Shape) !A {
+        const shape = if (axes == 3) [_]c_int{ ci(p.groups), ci(p.rows), ci(p.n) } else [_]c_int{ ci(p.rows), ci(p.groups * p.n), 0 };
+        if (@import("builtin").is_test) if (decode.stand_in) |make| return sc.keep(try make(ins, "wide product", shape[0..axes], out, sc.s));
         const cfg = mlx.mlx_fast_metal_kernel_config_new();
         defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
-        const shape = if (axes == 3) [_]c_int{ ci(p.groups), ci(p.rows), ci(p.n) } else [_]c_int{ ci(p.rows), ci(p.groups * p.n), 0 };
         try mlx.check(mlx.mlx_fast_metal_kernel_config_add_output_arg(cfg, &shape, axes, out));
         const threads = 32 * p.split;
         try mlx.check(mlx.mlx_fast_metal_kernel_config_set_grid(cfg, ci(p.groups * (p.n / 32) * ((p.rows + 31) / 32) * threads), 1, 1));

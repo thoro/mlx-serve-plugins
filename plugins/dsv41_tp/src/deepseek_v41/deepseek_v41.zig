@@ -131,7 +131,8 @@ pub const Scope = struct {
     fn waitsInside(sc: *const Scope) bool {
         return sc.lone and !sc.patient and inside.waits();
     }
-    fn depends(sc: *Scope, comptime n: usize, xs: *const [n]A, first: []const A) ![n]A {
+    /// `xs`, their readers encoded behind the launches that make all of them and `first`.
+    pub fn depends(sc: *Scope, comptime n: usize, xs: *const [n]A, first: []const A) ![n]A {
         const iv = mlx.mlx_vector_array_new_data(xs, n);
         defer _ = mlx.mlx_vector_array_free(iv);
         const dv = mlx.mlx_vector_array_new_data(first.ptr, first.len);
@@ -4345,11 +4346,21 @@ fn roundRows(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !Proj {
 
 /// `roundRows` with the heads roped at `pos` inside their product; null where those launches do not serve the round.
 pub fn roundRowsRoped(sc: *Scope, m: *const Dsv41Model, li: usize, x: A, pos: A) !?Proj {
-    const ly = &m.layers[li];
+    const latent = try latentOf(sc, m, &m.layers[li], try roundProduct(sc, m, li, x) orelse return null);
+    return .{ .q = try headsRoped(sc, m, li, latent.qr, pos) orelse return null, .kv = latent.kv, .qr = latent.qr };
+}
+
+/// The query and window product of `roundRowsRoped`.
+pub fn roundProduct(sc: *Scope, m: *const Dsv41Model, li: usize, x: A) !?A {
     const k = m.batch.wide_proj orelse return null;
-    const latent = try latentOf(sc, m, ly, try k.kept(sc, if (ly.q_kv) |*l| l else return null, x) orelse return null);
-    const y = try k.roped(sc, &ly.wq_b, latent.qr, .{ .pos = pos, .periods = ropeFor(m, li).fwd, .head = m.cfg.head_dim, .last = @intCast(m.cfg.dsv4_rope_head_dim) }) orelse return null;
-    return .{ .q = try sc.reshape(y, &.{ ci(dim(y, 0)), -1, ci(m.cfg.head_dim) }), .kv = latent.kv, .qr = latent.qr };
+    return k.kept(sc, if (m.layers[li].q_kv) |*l| l else return null, x);
+}
+
+/// The heads of `roundRowsRoped` over the query latent `qr`.
+pub fn headsRoped(sc: *Scope, m: *const Dsv41Model, li: usize, qr: A, pos: A) !?A {
+    const k = m.batch.wide_proj orelse return null;
+    const y = try k.roped(sc, &m.layers[li].wq_b, qr, .{ .pos = pos, .periods = ropeFor(m, li).fwd, .head = m.cfg.head_dim, .last = @intCast(m.cfg.dsv4_rope_head_dim) }) orelse return null;
+    return try sc.reshape(y, &.{ ci(dim(y, 0)), -1, ci(m.cfg.head_dim) });
 }
 
 fn queryHeads(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, qr: A) !A {
@@ -4376,7 +4387,7 @@ fn qkvLatent(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !QkvLaten
 }
 
 /// The window row and query latent off the fused q_kv's output `y` (wq_a's columns, then wkv's).
-fn latentOf(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, y: A) !QkvLatent {
+pub fn latentOf(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, y: A) !QkvLatent {
     const c = &m.cfg;
     const n = dim(y, -1);
     const qa = try sc.slice(y, -1, 0, n - c.head_dim);
@@ -4538,9 +4549,10 @@ pub fn kvRow(sc: *Scope, m: *Dsv41Model, ly: *const Layer, periods: A, kv: A, po
 }
 
 /// `kvRow` on `kern`: `m.kv_row_kernel` with `pos` the first row's position, or `batch.Kernels.kv_row` with one a row.
-pub fn kvRowOn(sc: *Scope, m: *Dsv41Model, kern: mlx.mlx_fast_metal_kernel, ly: *const Layer, periods: A, kv: A, pos: A) !A {
+pub fn kvRowOn(sc: *Scope, m: *const Dsv41Model, kern: mlx.mlx_fast_metal_kernel, ly: *const Layer, periods: A, kv: A, pos: A) !A {
     const L = dim(kv, 0);
     const D = dim(kv, 1);
+    if (@import("builtin").is_test) if (dkern.stand_in) |make| return sc.keep(try make(&.{ kv, ly.kv_norm, periods, pos }, "window rows", &.{ ci(L), ci(D) }, mlx.mlx_array_dtype(kv), sc.s));
     const eps = try sc.keep(mlx.mlx_array_new_data(&[_]f32{m.cfg.rms_norm_eps}, &[_]c_int{1}, 1, .float32));
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
     defer _ = mlx.mlx_fast_metal_kernel_config_free(cfg);
@@ -6000,7 +6012,8 @@ pub const Beside = struct {
 
 /// A state's projected rows for `fusedReads`: the query heads, the window rows, and where the layer has
 /// them the compressor's rows, the index head weights and queries.
-pub const FusedRows = struct { q: A, kv: A, comp: ?A, iw: ?A, iq: ?A };
+/// `qr`: the latent of a wide round's heads `q` roped in their product, from which `headsRoped` makes them again.
+pub const FusedRows = struct { q: A, kv: A, comp: ?A, iw: ?A, iq: ?A, qr: ?A = null };
 
 /// What a state's rows attend past their window, and the window before their own rows went in.
 pub const FusedReads = struct {

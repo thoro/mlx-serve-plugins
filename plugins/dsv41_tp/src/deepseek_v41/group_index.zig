@@ -9,6 +9,7 @@ const mlx = kit.mlx;
 const dsv41 = @import("deepseek_v41.zig");
 const batch = @import("batch.zig");
 const dkern = @import("decode/decode.zig");
+const round_forms = @import("round_forms.zig");
 
 const A = mlx.mlx_array;
 const none: A = .{ .ctx = null };
@@ -36,6 +37,9 @@ const Reference = if (@import("builtin").is_test) struct {
 
 /// For tests: the layers whose index work went this way.
 pub var ran: u32 = 0;
+
+/// For tests: the layers whose heads were made in front of the wait for the other rank's picks.
+pub var heads_ran: u32 = 0;
 
 /// The layers with a long user that went this way.
 pub var long_ran: u32 = 0;
@@ -72,7 +76,7 @@ fn dim(x: A, axis: usize) usize {
 }
 
 /// The readers of any of `xs` wait for the launches that make all of them. Arrays that are not there stay so.
-fn behind(sc: *Scope, xs: []const *A) !void {
+pub fn behind(sc: *Scope, xs: []const *A) !void {
     var there: [2 * most_rows]A = undefined;
     var n: usize = 0;
     for (xs) |x| if (x.ctx != null) {
@@ -274,7 +278,8 @@ const Layer = struct {
         return if (r.n == 1 or x.ctx == null) x else l.sc.slice(x, 0, i, i + 1);
     }
 
-    fn picks(l: *const Layer, runs: []Run) !void {
+    /// What `join` gives back.
+    fn picks(l: *const Layer, runs: []Run) !?A {
         // The runs whose scores are looked at.
         var n: usize = 0;
         for (runs) |*r| {
@@ -290,6 +295,7 @@ const Layer = struct {
             n += 1;
         }
         const kept = runs[0..n];
+        var heads: ?A = null;
         if ((!@import("builtin").is_test or !Reference.replicated) and l.m.tp.size == ranks and deal(kept, l.g)) {
             // This rank's own to the front, in their order.
             const own = try l.sc.a.alloc(Run, n);
@@ -300,9 +306,10 @@ const Layer = struct {
                 k += 1;
             };
             try l.pickAll(own[0..k]);
-            try l.join(kept, own[0..k]);
+            heads = try l.join(kept, own[0..k]);
         } else try l.pickAll(kept);
         for (kept) |*r| try l.keep(r, r.out.picks, r.out.cand);
+        return heads;
     }
 
     fn pickAll(l: *const Layer, runs: []Run) !void {
@@ -326,7 +333,8 @@ const Layer = struct {
 
     /// Every run's picks and blocks from the rank that made them: one gather, the picks of a rank's rows in their order, then their blocks, filled up to
     /// the longer part. Behind this layer's queries, so that it stands behind the sums before them on both ranks, one without a run too.
-    fn join(l: *const Layer, runs: []Run, own: []const Run) !void {
+    /// Gives the heads anew where they were made in front of the wait (`headsBehind`).
+    fn join(l: *const Layer, runs: []Run, own: []const Run) !?A {
         const sc = l.sc;
         // Numbers in front of a run's picks, and of its blocks, in its rank's part.
         var picks_at: [ranks]usize = @splat(0);
@@ -351,15 +359,36 @@ const Layer = struct {
             n += 1;
         }
         const stream = l.all.iq.?;
-        const all = try dsv41.tpGather(sc, (try sc.beside(stream, try sc.concat(parts[0..n], 0)))[1]);
+        const sent = (try sc.beside(stream, try sc.concat(parts[0..n], 0)))[1];
+        const all = try dsv41.tpGather(sc, sent);
+        const heads = try l.headsBehind(sent);
+        // The reads take these beside the picks.
+        var early: [most_rows + 1]A = undefined;
+        n = 0;
+        if (heads) |q| {
+            early[0] = q;
+            for (l.users, early[1..][0..l.users.len]) |u, *w| w.* = l.cache(u).win.buf;
+            n = 1 + l.users.len;
+        }
         // One node of the GPU's reads it: a launch waits once for every input that comes from the link.
-        const both = (try sc.beside(stream, all))[1];
+        const both = (try sc.depends(2, &.{ stream, all }, early[0..n]))[1];
         blocks_at = .{ picks_at[0], len + picks_at[1] };
         picks_at = .{ 0, len };
         for (runs) |*r| {
             r.out = .{ .picks = try l.part(both, &picks_at[r.owner], r.n, l.g.k) };
             if (l.leaves(r)) r.out.cand = try l.part(both, &blocks_at[r.owner], r.n, l.g.kb);
         }
+        return heads;
+    }
+
+    /// The step's query heads made behind `sent`, this rank's part, so that they run while the other rank's is on its way. Null: those of `all` stand,
+    /// which MLX launches behind the wait.
+    fn headsBehind(l: *const Layer, sent: A) !?A {
+        if (!round_forms.on(.heads_in_wait)) return null;
+        const qr = l.all.qr orelse return null;
+        const heads = try dsv41.headsRoped(l.sc, l.m, l.li, try l.sc.after(qr, sent), try batch.positions(l.sc, l.b.at, null)) orelse return null;
+        heads_ran +%= 1;
+        return heads;
     }
 
     fn part(l: *const Layer, x: A, at: *usize, rows: usize, width: usize) !A {
@@ -396,19 +425,19 @@ const Layer = struct {
 };
 
 /// For tests: the picks of layer `li`, whose keys are there. False: the step's own loop does it.
-pub fn picksOf(sc: *Scope, m: *Model, b: *batch.Step, li: usize, all: *const dsv41.FusedRows) !bool {
+pub fn picksOf(sc: *Scope, m: *Model, b: *batch.Step, li: usize, all: *dsv41.FusedRows) !bool {
     var buf: [most_rows]User = undefined;
     const l: Layer = .{ .sc = sc, .m = m, .b = b, .li = li, .all = all, .users = usersOf(b, &buf), .g = .of(m), .ratio = @max(m.layers[li].ratio, 1) };
     const held = try sc.a.alloc(Run, b.states.len);
     defer sc.a.free(held);
-    try l.picks(try l.indexRuns(held) orelse return false);
+    if (try l.picks(try l.indexRuns(held) orelse return false)) |q| all.q = q;
     ran +%= 1;
     return true;
 }
 
-/// What the step's rows read in layer `li`: its pool steps, index picks and window writes, `all` their projections. False, with nothing moved: the
-/// step's own loop does it.
-pub fn reads(sc: *Scope, m: *Model, b: *batch.Step, li: usize, all: *const dsv41.FusedRows, out: []dsv41.FusedReads) !bool {
+/// What the step's rows read in layer `li`: its pool steps, index picks and window writes, `all` their projections, whose heads may be made anew. False,
+/// with nothing moved: the step's own loop does it.
+pub fn reads(sc: *Scope, m: *Model, b: *batch.Step, li: usize, all: *dsv41.FusedRows, out: []dsv41.FusedReads) !bool {
     if (!serves(b.slots) or !mlx.streamIsGpu(sc.s) or !kit.mlx_device.naxAvailable()) return false;
     var buf: [most_rows]User = undefined;
     const users = usersOf(b, &buf);
@@ -424,8 +453,9 @@ pub fn reads(sc: *Scope, m: *Model, b: *batch.Step, li: usize, all: *const dsv41
 
     // From here on states move.
     if (ly.comp != null) try l.takePooled(made[0..users.len]);
+    for (users) |u| try l.cache(u).win.write(try sc.slice(all.kv, 0, u.lo, u.lo + u.n), u.p0, sc.s);
     if (ly.idx != null) {
-        try l.picks(runs);
+        if (try l.picks(runs)) |q| all.q = q;
         ran +%= 1;
     }
     const latents = if (ly.ratio > 0) m.latest(li, Model.isKvSource) else 0;
@@ -440,7 +470,6 @@ pub fn reads(sc: *Scope, m: *Model, b: *batch.Step, li: usize, all: *const dsv41
         }
         const list = b.lists[u.lo];
         if (ly.ratio > 0 and list.ctx != null and dim(list, 0) == u.n) out[u.lo].list = list;
-        try l.cache(u).win.write(try sc.slice(all.kv, 0, u.lo, u.lo + u.n), u.p0, sc.s);
     }
     return true;
 }

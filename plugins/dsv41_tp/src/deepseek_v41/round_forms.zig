@@ -15,6 +15,8 @@ pub const Form = enum(u4) {
     step0 = 9,
     query_blocks = 10,
     output_blocks = 11, // Admission at load. Narrow calls check the resulting weight directly.
+    abreast = 12, // Launches that wait for the same rows stand side by side (`batch.abreast`).
+    heads_in_wait = 13, // What a layer's reads need beside the picks is made in front of the wait for the other Mac's (`group_index.Layer.join`).
 };
 
 pub fn bit(form: Form) u16 {
@@ -103,6 +105,6 @@ test "dsv41_tp round forms: one to four users keep the previous launches, even b
 test "dsv41_tp round forms: all released forms are admitted by default" {
     defer use(all);
     use(all);
-    try std.testing.expectEqual(0xffe, all);
+    try std.testing.expectEqual(0x3ffe, all);
     for (std.enums.values(Form)) |f| try std.testing.expect(on(f));
 }
