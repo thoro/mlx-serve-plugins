@@ -62,8 +62,6 @@ pub const Weights = struct {
     blocks: ?Blocks = null,
     /// The primary banks themselves are blocked. No second buffers.
     blocks_only: bool = false,
-    /// The other half will send its input between gate/up and down.
-    submit_gate: bool = false,
 };
 
 /// `gate_up` and `down` at 4 bits as `inBlocks` lays them out, in the same shapes. The matrix unit takes a tile of 32 rows, 64 inputs a step: in
@@ -491,7 +489,6 @@ fn sortedBlocks(g: *Graph, b: Blocks, w: *const Weights, d: Shape, input: Array,
         .biases = try tmp.reshape(b.gate_up.biases, &shape),
     };
     const act = (try single.sorted(&tmp, w.blocks_only, input, pair, by, row, table, limit)) orelse return null;
-    if (w.submit_gate) try kit.mlx_ops.asyncMany(&.{act});
     const parts = (try single.sorted(&tmp, w.blocks_only, act, b.down, by, null, table, 0)) orelse return null;
     return try g.keep(parts);
 }
