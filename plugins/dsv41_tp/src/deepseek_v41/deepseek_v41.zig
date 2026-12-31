@@ -8669,12 +8669,15 @@ fn sampleRows(m: *const Dsv41Model, hist: []const u32, ids: []const u32) ?[2]usi
 
 /// The rows of a prompt's chunk: past 16384 rows it runs as two wide halves.
 pub const prompt_chunk: usize = 32768;
+/// Short passes for the two-rank test pack.
+pub var test_chunk: usize = 0;
 
 /// Where the prompt chunk at `pos` ends, for a prompt whose first `prefix` ids run in chunks (its last id is a step of
 /// its own). A tail under `ride_rows` joins the last chunk, the first chunk takes a tail of up to half its width, and a
 /// tail too short for the router's regular GEMM runs alone where its chunk would be longer than `prompt_chunk`, or with
 /// `whole_tail` off anywhere. Both ranks cut by this rule alone, and the read-ahead asks it for the next chunk.
 pub fn chunkEnd(m: *const Dsv41Model, pos: usize, prefix: usize) usize {
+    if (builtin.is_test and test_chunk != 0) return @min(pos + test_chunk, prefix);
     const full = @min(pos + prompt_chunk, prefix);
     const merged = if (prefix - full < seq_split.ride_rows) prefix else full;
     const wide = wide_tail.end(pos, prefix, prompt_chunk, merged, wide_tail.Mode.first.bound(pos, prompt_chunk, 2 * seq_split.wide_half_rows));

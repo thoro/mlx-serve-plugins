@@ -93,6 +93,8 @@ const Model = struct {
     /// Split verifies awaiting rank zero's counts, in the order it sent them. A solo verify uses entry zero.
     open: [round.max_slots]Round = undefined,
     n_open: usize = 0,
+    /// A hosted round with no prompt rows of its own.
+    between: bool = false,
     look: row_steps.Look = .{},
     ahead: Ahead = .{},
     first: First = .{},
@@ -1369,7 +1371,8 @@ fn pickedAll(picks: A, out: []u32) !void {
 
 /// Evaluate all winner IDs together, then settle each slot to its own prefix in host order.
 fn stepRounds(m: *Model, fs: []const abi.Forward, outs: []abi.ForwardOut) !void {
-    if (m.mdl.chunk == null) trial.round(fs.len);
+    const hosted = m.between or m.mdl.chunk != null;
+    if (!hosted) trial.round(fs.len);
     const was_small = round_forms.enter(fs.len);
     defer round_forms.leave(was_small);
     const rounds = m.open[0..fs.len];
@@ -1377,7 +1380,7 @@ fn stepRounds(m: *Model, fs: []const abi.Forward, outs: []abi.ForwardOut) !void 
     const ids = picks[0..fs.len];
     round_gaps.begin();
     // A round timed with a prompt chunk would overprice its rows.
-    const many = m.mdl.chunk == null and row_steps.serves(fs.len);
+    const many = !hosted and row_steps.serves(fs.len);
     const t0 = if (many) round_gaps.now() else 0;
     var work: drawn.Work = .{};
     defer work.clear();
@@ -1454,7 +1457,7 @@ fn stepRounds(m: *Model, fs: []const abi.Forward, outs: []abi.ForwardOut) !void 
             round_gaps.load.tokens += 1 + n;
             if (r.drawing) round_gaps.load.kept += n;
         }
-        round_gaps.end(m.mdl.tp.rank, m.mdl.chunk != null);
+        round_gaps.end(m.mdl.tp.rank, hosted);
     }
 }
 
@@ -1607,7 +1610,7 @@ const source_low: u32 = @truncate(source_id);
 const plan_word = planFor(ride_rounds.available);
 
 fn planFor(comptime company: bool) u32 {
-    const shape = version ++ std.fmt.comptimePrint(" chunk={d} step={d} group={d} forward_company", .{ dsv41.prompt_chunk, batch.max_states, round.max_slots });
+    const shape = version ++ std.fmt.comptimePrint(" chunk={d} step={d} group={d} forward_company per_pass={any}", .{ dsv41.prompt_chunk, batch.max_states, round.max_slots, @hasDecl(ride_rounds.Company, "perPass") });
     const build = shape ++ std.fmt.comptimePrint(" clean {s} hooks={any}/{any}/{any}", .{ @tagName(@import("builtin").mode), early_work.hooked, early_work.samples, early_work.groups });
     const word: u32 = @truncate(std.hash.Wyhash.hash(source_id, build));
     return (word & ~@as(u32, 1)) | @as(u32, @intFromBool(company));
@@ -1690,10 +1693,26 @@ const LastChunk = struct {
     }
 };
 
-fn companyFor(m: *const Model, st: *const dsv41.State, company: ?*const ride_rounds.Company, rows: usize) ?*const ride_rounds.Company {
+/// Only the last pass can share its launches with the writers. Between passes the writers run alone.
+fn companyFor(m: *const Model, st: *const dsv41.State, company: ?*const ride_rounds.Company, last_size: ?usize) ?*const ride_rounds.Company {
     const c = company orelse return null;
-    if (st.ablation != null or m.n_open != 0 or m.mdl.chunk != null or !ride_rounds.asks(c.decoding, rows)) return null;
-    return c;
+    if (st.ablation != null or m.n_open != 0 or m.mdl.chunk != null or m.between) return null;
+    if (last_size) |n| return if (ride_rounds.asks(c.decoding, n)) c else null;
+    if (comptime !@hasDecl(ride_rounds.Company, "perPass")) return null;
+    return if (c.perPass() and c.decoding != 0 and ride_rounds.on()) c else null;
+}
+
+fn betweenPasses(m: *Model, c: *const ride_rounds.Company) !void {
+    // The pass has submitted all outputs, including any decoder replay. Its exchanges and the
+    // writers' drafts use the link on this thread's CPU stream. Drain it on both handovers.
+    const cpu = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(cpu);
+    try mlx.check(mlx.mlx_synchronize(cpu));
+    m.between = true;
+    defer m.between = false;
+    defer m.letGo();
+    if (!c.round(c.ctx).isOk() or m.n_open != 0) return error.Dsv41CompanyLost;
+    try mlx.check(mlx.mlx_synchronize(cpu));
 }
 
 /// One slot's rows at `pos`. A fresh prompt normally runs to the capture point in chunks, then the remaining ids
@@ -1712,6 +1731,7 @@ fn run(m: *Model, slot: u32, ids: []const u32, pos: usize, want: abi.Logits, who
     defer if (timing) table_back.promptLeave();
     const t0 = if (timing) round_gaps.now() else 0;
     const before = ride_rounds.ran[0];
+    var calls: usize = 0;
     var at: usize = 0;
     var left = pics;
     var joined: ?A = null;
@@ -1727,9 +1747,9 @@ fn run(m: *Model, slot: u32, ids: []const u32, pos: usize, want: abi.Logits, who
         while (at < chunked) {
             const end = dsv41.chunkEnd(mdl, pos + at, pos + chunked) - pos;
             const chunk, left = try left.split(&sc, if (left.keys.len > 0) mdl.imageRows(ids[at..end]) else 0);
+            const host = if (pics.keys.len == 0) companyFor(m, st, company, if (end == chunked) end - at else null) else null;
             if (end == chunked) {
                 var last: LastChunk = .{ .mdl = mdl, .st = st, .ids = ids[at..end], .cut = if (rode > 0) pos + prefix else null };
-                const host = if (pics.keys.len == 0) companyFor(m, st, company, end - at) else null;
                 if (host) |c| {
                     try last.inCompany(c, at != 0, m.ahead.picked);
                 } else try last.extend(chunk);
@@ -1737,6 +1757,10 @@ fn run(m: *Model, slot: u32, ids: []const u32, pos: usize, want: abi.Logits, who
             } else try dsv41.extendPrompt(mdl, gpa, st, ids[at..end], prefix + 1 - end, chunk);
             at = end;
             if (progress) |p| @atomicStore(u64, p, at, .monotonic);
+            if (at < chunked) if (host) |c| {
+                try betweenPasses(m, c);
+                calls += 1;
+            };
         }
         // A body of one token runs as a plain step does. What is saved of the prompt has its windows written.
         try dspark.catchUp(mdl, gpa, &.{st});
@@ -1754,11 +1778,11 @@ fn run(m: *Model, slot: u32, ids: []const u32, pos: usize, want: abi.Logits, who
         // Each table's reads since the last line: their time, the rows out of memory and the rows read from the file.
         const r1 = table_back.taken(0);
         const r2 = table_back.taken(1);
-        kit.log.info("[trial] prompt: {d} rows behind {d}, {d} rode, mask 0x{x}, {d:.1} ms, waited {d:.1} and {d:.1} ms for its table rows, took 0x{x}, {d} rows ahead, {d} rounds inside, read {d:.1} ms ({d} rows from memory, {d} by file) and {d:.1} ms ({d}, {d})\n", .{
+        kit.log.info("[trial] prompt: {d} rows behind {d}, {d} rode, mask 0x{x}, {d:.1} ms, waited {d:.1} and {d:.1} ms for its table rows, took 0x{x}, {d} rows ahead, {d} rounds inside, read {d:.1} ms ({d} rows from memory, {d} by file) and {d:.1} ms ({d}, {d}), {d} calls between passes\n", .{
             ids.len,                                     pos,                                         obs.rode, trial.mask(),                        @as(f64, @floatFromInt(round_gaps.now() - t0)) * ms,
             @as(f64, @floatFromInt(obs.waited[0])) * ms, @as(f64, @floatFromInt(obs.waited[1])) * ms, obs.took, obs.lead,                            ride_rounds.ran[0] -% before,
             @as(f64, @floatFromInt(r1.ns)) * ms,         r1.held,                                     r1.filed, @as(f64, @floatFromInt(r2.ns)) * ms, r2.held,
-            r2.filed,
+            r2.filed,                                    calls,
         });
     }
     return handOut(m, logits, want);
@@ -3568,4 +3592,8 @@ test "dsv41_tp last rows: the state cut out behind them is the one kept before t
 
 test "dsv41_tp pass head: early embeddings and first projections keep restored logits, state and every link call" {
     try pair_test.passHead(Driven, fixture.v41EngramDsparkFiles);
+}
+
+test "dsv41_tp writers between passes: both ranks keep every logit and each slot's state" {
+    try pair_test.passWriters(Driven, fixture.v41EngramDsparkFiles);
 }

@@ -4511,3 +4511,93 @@ pub fn passHead(comptime P: type, comptime pack: anytype) !void {
     }
     if (comptime answered) try testing.expectEqual(0, answers.strangers);
 }
+
+/// A prompt of three short passes and another slot taking one token at a time.
+/// The shortened offer ends before per_pass even though its backing storage says true.
+pub fn passWriters(comptime P: type, comptime pack: anytype) !void {
+    if (comptime !@hasDecl(ride_rounds.Company, "perPass")) return error.SkipZigTest;
+    if (comptime !answered) {
+        if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    }
+    const how: Arithmetic = if (answered) .exact else .metal;
+    how.begin();
+    defer Arithmetic.end();
+    how.form(0);
+    defer if (comptime answered) answers.forget();
+    var pair: Pair(P) = undefined;
+    try pair.open(pack, true);
+    defer pair.close();
+    how.begin();
+    dsv41.test_chunk = 32;
+    defer dsv41.test_chunk = 0;
+    last_rows.set(false);
+    defer last_rows.set(true);
+    ride_rounds.set(true);
+    ride_rounds.least_writers = 1;
+    defer ride_rounds.least_writers = 8;
+    const Program = struct {
+        const Self = @This();
+        form: enum { apart, legacy, passes },
+        logits: [2][4]A = @splat(@splat(.{})),
+        states: [2][2]u64 = undefined,
+
+        const Host = struct {
+            m: *P.Model,
+            p: *Self,
+            rank: usize,
+            calls: usize = 0,
+
+            fn round(ctx: ?*anyopaque) callconv(.c) abi.Verdict {
+                const h: *@This() = @ptrCast(@alignCast(ctx.?));
+                h.write(true) catch |e| return .named(.failed, @errorName(e));
+                return .ok;
+            }
+
+            fn write(h: *@This(), hosted: bool) !void {
+                try testing.expect(h.calls < 3);
+                if (hosted) {
+                    const last = h.p.form == .legacy or h.calls == 2;
+                    try testing.expectEqual(last, h.m.mdl.chunk != null);
+                    try testing.expectEqual(if (last) @as(usize, 64) else (h.calls + 1) * 32, h.m.slots.get(2).?.n);
+                }
+                const x = try P.forward(h.m, 1, &.{5}, 4 + h.calls, .last_row, null);
+                h.p.logits[h.rank][h.calls] = x;
+                try mlx.check(mlx.mlx_array_eval(x));
+                h.calls += 1;
+            }
+        };
+
+        fn run(p: *Self, rank: usize, m: *P.Model) !void {
+            var ids: [97]u32 = undefined;
+            for (&ids, 0..) |*id, i| id.* = @intCast((i * 37 + 11) % 96);
+            defer for ([_]u32{ 1, 2 }) |slot| P.table.release_slot.?(m, slot);
+            for (&p.logits[rank]) |*x| dsv41.hold(x, .{});
+            _ = mlx.mlx_array_free(try P.forward(m, 1, ids[0..4], 0, .last_row, null));
+            var host: Host = .{ .m = m, .p = p, .rank = rank };
+            var company: ride_rounds.Company = .{ .ctx = &host, .decoding = 1, .round = &Host.round, .per_pass = true };
+            if (p.form == .legacy) company.size = @offsetOf(ride_rounds.Company, "per_pass");
+            p.logits[rank][3] = try P.hosting(m, 2, &ids, 0, if (p.form == .apart) null else &company);
+            try mlx.check(mlx.mlx_array_eval(p.logits[rank][3]));
+            try testing.expectEqual(@as(usize, switch (p.form) {
+                .apart => 0,
+                .legacy => 1,
+                .passes => 3,
+            }), host.calls);
+            try testing.expect(m.mdl.chunk == null and m.mdl.rider == null);
+            while (host.calls < 3) try host.write(false);
+            for ([_]u32{ 1, 2 }, &p.states[rank]) |slot, *state| state.* = try digest(m.mdl, m.slots.get(slot).?);
+        }
+    };
+    var ps = [_]Program{ .{ .form = .apart }, .{ .form = .legacy }, .{ .form = .passes } };
+    defer for (&ps) |*p| for (&p.logits) |*xs| for (xs) |*x| dsv41.hold(x, .{});
+    for (&ps) |*p| {
+        errdefer std.debug.print("pass writers {t}\n", .{p.form});
+        try pair.settle(p);
+        try sameCalls();
+        for (0..2) |r| {
+            for (ps[0].logits[r], p.logits[r]) |want, got| try testing.expect(try same(want, got));
+            try testing.expectEqual(ps[0].states[r], p.states[r]);
+        }
+    }
+    if (comptime answered) try testing.expectEqual(0, answers.strangers);
+}
