@@ -28,10 +28,9 @@ pub const most_masks = 512;
 /// `bf16_head`: rounds, drafts and copies multiply the vocabulary head by the pack's BF16 numbers (`fast/plain.zig`).
 /// `expert_team`: a prompt's experts in tiles that stage their rows once, at the widths of `single.teamsAt`.
 /// `few_prices`: rounds of two to eight requests draft by prices of their own (`rounds.few_ms`).
-/// `latent_sum`: for an uncut pass of a prompt the ranks add the experts' latent rows, and each has the shared expert whole.
 /// `own_rows`: the two ranks share a long prompt's stream updates by row.
 /// `index_rounds`: each rank picks the groups for half of the rows of a round of long chats (`indexer.sharesRound`).
-pub const Lever = enum(u4) { bf16_head = 3, expert_team = 4, few_prices = 5, latent_sum = 7, own_rows = 8, index_rounds = 9 };
+pub const Lever = enum(u4) { bf16_head = 3, expert_team = 4, few_prices = 5, own_rows = 8, index_rounds = 9 };
 const every: u32 = blk: {
     var bits: u32 = 1 << 15; // Dummy.
     for (std.enums.values(Lever)) |lever| bits |= @as(u32, 1) << @backingInt(lever);
@@ -81,10 +80,9 @@ pub fn load(both: bool) void {
     indexer.round_least = null;
     own_rows.on = false;
     own_rows.ran = 0;
-    latent_sum.on = false;
     latent_sum.ran = 0;
     st = .{ .listens = both, .says = says() };
-    if (both) log.info("[trial] bf16_head=3 expert_team=4 few_prices=5 latent_sum=7 own_rows=8 index_rounds=9 dummy=15\n", .{});
+    if (both) log.info("[trial] bf16_head=3 expert_team=4 few_prices=5 own_rows=8 index_rounds=9 dummy=15\n", .{});
 }
 
 pub fn listening() bool {
@@ -107,7 +105,6 @@ fn apply() void {
     indexer.round_least = if (has(.index_rounds)) indexer.trial_round_least else null;
     single.teams = has(.expert_team);
     own_rows.on = has(.own_rows);
-    latent_sum.on = has(.latent_sum);
 }
 
 /// A pass begins that is no round: `at` its first position, `rows` all it reads. Whether it was a control prompt.
@@ -287,18 +284,17 @@ test "hy41_tp trial: the small group prices, the shared picks and the dummy are 
     try t.expect(!bf16Head() and !fewPrices() and indexer.round_least == null);
 }
 
-test "hy41_tp trial: bits 4, 7, 8 and 9 each switch their own part" {
+test "hy41_tp trial: bits 4, 8 and 9 each switch their own part" {
     const t = std.testing;
     defer load(false);
-    const ids = [_]u32{ 1, magic[0], magic[1], 1, 0, 5, 0, 1 << 4, 1 << 7, 1 << 8, 1 << 9, 1 };
+    const ids = [_]u32{ 1, magic[0], magic[1], 1, 0, 4, 0, 1 << 4, 1 << 8, 1 << 9, 1 };
     const many: [2]kit.abi.plugin.Forward = @splat(std.mem.zeroes(kit.abi.plugin.Forward));
     load(true);
     try t.expect(pass(&ids, 0, ids.len));
-    for (0..10) |i| {
+    for (0..8) |i| {
         round(&many);
-        try t.expectEqual(i % 5 == 1, single.teams);
-        try t.expectEqual(i % 5 == 2, latent_sum.on);
-        try t.expectEqual(i % 5 == 3, own_rows.on);
-        try t.expectEqual(i % 5 == 4, indexer.round_least != null);
+        try t.expectEqual(i % 4 == 1, single.teams);
+        try t.expectEqual(i % 4 == 2, own_rows.on);
+        try t.expectEqual(i % 4 == 3, indexer.round_least != null);
     }
 }

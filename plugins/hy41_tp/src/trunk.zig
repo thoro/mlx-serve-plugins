@@ -57,7 +57,7 @@ pub const Trunk = struct {
         turns: A,
         embed: A,
         layers: []const Layer,
-        /// For each layer, where a trial's load holds them (`holdWholes`).
+        /// For each layer, where the pair holds them (`holdWholes`).
         wholes: []const ?latent_sum.Whole = &.{},
         tables: []const engram.Table,
         head_site: streams.Site,
@@ -729,7 +729,7 @@ const Flow = struct {
 
     /// What expert layer `i` has for a pass whose ranks add the latent rows. Null: they add the finished ones.
     fn wholeOf(f: *const Flow, i: usize) ?*const latent_sum.Whole {
-        if (f.w.wholes.len == 0 or !latent_sum.on or f.rows.tokens.len < latent_sum.least or f.link == .hops or f.owner != null) return null;
+        if (f.w.wholes.len == 0 or f.rows.tokens.len < latent_sum.least or f.link == .hops or f.owner != null) return null;
         return if (f.w.wholes[i]) |*whole| whole else null;
     }
 
