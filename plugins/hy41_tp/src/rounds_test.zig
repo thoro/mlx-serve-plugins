@@ -1652,6 +1652,17 @@ test "hy41_tp gpu one row: a load of a rank makes the pick's kernels, with the h
     var g = b.g.scope();
     defer g.deinit();
     try testing.expectEqual(5, try own.makePick(&g));
+    {
+        // A head of BF16 numbers has kernels of its own for two of them.
+        const held = own.t;
+        defer own.t = held;
+        var numbers = held.head;
+        try numbers.expandHead(&g);
+        own.t.head = .{ .w = numbers.head_bf16.? };
+        own.t.upper = try .of(&g, own.t.head.codes());
+        try testing.expectEqual(5, try own.makePick(&g));
+        try testing.expect(fast.head4.kernels.rest_bf16.handle != null);
+    }
     own.t.upper = null;
     fast.small.pick_kernel.handle = null;
     try testing.expectEqual(2, try own.makePick(&g));

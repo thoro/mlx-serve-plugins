@@ -73,6 +73,8 @@ python3 tools/finish.py Hy4.1-flash lossless/rank1 --engram packs/rank1
 - A rank is 155 GB, 122 GB of it new beside the 4-bit pack, and holds 154 GB of weights in memory. Calculated: with two conversations of 1,048,576 tokens, a pass and
   20 GB of kept prompts it needs 243 of the 258 GB that the GPU may hold. The load prints this bill.
 - `config.json` names the kind (`hy41_pack.kind`). Both Macs need the same one; a kind the plugin does not know is refused by its name.
+- The load makes a copy of the head in 4 bits from its BF16 numbers, 105 MB a Mac. A greedy step of one row looks there first and scores in full only the columns
+  that can still win: the same word. Not timed on a pair yet.
 - The load's log says which launch the experts take at every number of rows, for both kinds, and what the 4-bit pack has that this one goes without.
 
 ## Install and start

@@ -138,7 +138,7 @@ pub const Copies = struct {
     }
 };
 
-/// Whether a load holds the upper halves of the head's codes a second time (`fast/head4.zig`), or why not. `unused`: no pair, no rounds, or another
+/// Whether a load holds the head a second time in 4 bits (`fast/head4.zig`), or why not. `unused`: no pair, no rounds, or another
 /// format. `scales_not_bf16`: a tool wrote the head's scales or biases in another type. `no_bound`: the load finds a column that has none.
 pub const HeadCopy = enum { on, unused, scales_not_bf16, no_matrix_unit, no_room, no_bound };
 
@@ -222,10 +222,11 @@ fn headerBytes(a: std.mem.Allocator, json: []const u8, p: *const abi.Parsed, ran
         if (unit and std.mem.eql(u8, t.dtype, "U32")) sum.all += keys.billed(name, part);
         if (rank != null and !sum.lossless) sum.all += latent_sum.billed(name, part);
         // A lone row of a pair's rounds reads the copy (`rounds.Rounds.picked`).
-        if (std.mem.eql(u8, name, "lm_head.weight") and t.shape.len == 2 and std.mem.eql(u8, t.dtype, "U32") and hidden > 0 and t.shape[1] * 4 == hidden) {
-            const n = part / hidden;
-            if (rank != null and config.drafter(p) != null) sum.head = Upper.bytes(n, hidden);
-            if (n >= 32 and n % 32 == 0 and hidden % 128 == 0) sum.expanded = 2 * part;
+        const coded = std.mem.eql(u8, t.dtype, "U32");
+        if (std.mem.eql(u8, name, "lm_head.weight") and t.shape.len == 2 and hidden > 0 and t.shape[1] * @as(u64, if (coded) 4 else 1) == hidden and (coded or std.mem.eql(u8, t.dtype, "BF16"))) {
+            const n = part / hidden / @as(u64, if (coded) 1 else 2);
+            if (rank != null and config.drafter(p) != null) sum.head = Upper.bytes(n, hidden, coded);
+            if (coded and n >= 32 and n % 32 == 0 and hidden % 128 == 0) sum.expanded = 2 * part;
         }
         if (std.mem.eql(u8, name, "lm_head.scales") or std.mem.eql(u8, name, "lm_head.biases")) sum.head_bf16 = sum.head_bf16 and std.mem.eql(u8, t.dtype, "BF16");
         if (!expert) continue;
@@ -290,13 +291,13 @@ test "hy41_tp lossless: two contexts of 1M tokens fit beside the release's rank,
     defer config.freeParsed(&p);
     const c = config.of(&p);
     // From the headers of the release's 132 files and the outliers of two banks, rounded up.
-    const h: Held = .{ .all = 154_400_000_000, .experts = 111_900_000_000, .lossless = true };
+    const h: Held = .{ .all = 154_400_000_000, .experts = 111_900_000_000, .lossless = true, .head = Upper.bytes(60416, 3072, false) };
     const ceiling: u64 = 240 << 30;
     const copies: Copies = .of(c, &h, true, ceiling);
-    try testing.expectEqual(Copies{ .blocks = .lossless, .head = .unused }, copies);
-    try testing.expectEqual(0, copies.bytes(&h));
+    try testing.expectEqual(Copies{ .blocks = .lossless, .head = .on }, copies);
+    try testing.expectEqual(h.head, copies.bytes(&h));
     // This pack has two of the release's twelve indexed layers.
-    try testing.expect(h.all + beside(c) + long_users * 5 * cached(c, longest, 0) < ceiling);
+    try testing.expect(h.all + h.head + beside(c) + long_users * 5 * cached(c, longest, 0) < ceiling);
     const room = (ceiling - h.all) / 4;
     try testing.expectEqual(2048, widest(c, room, longest, 0, 8192, true));
     try testing.expectEqual(4096, widest(c, withCopy(room, copies.given(c, &h, ceiling)), longest, 0, 8192, true));
@@ -480,7 +481,7 @@ test "hy41_tp one row: the head's second copy is billed to a rank whose rounds r
         try testing.expectEqual(1024 * x[1] / @as(u64, if (x[0] == null) 1 else 2), h.all);
     }
     // The release's rank: the experts' copy goes first, and where only that one fits the head goes without.
-    const h: Held = .{ .all = 80_086_314_760, .experts = 41_787_850_752, .four = true, .head = Upper.bytes(60416, 3072) };
+    const h: Held = .{ .all = 80_086_314_760, .experts = 41_787_850_752, .four = true, .head = Upper.bytes(60416, 3072, true) };
     const need = h.all + h.experts + beside(c);
     const reader = @import("fast/experts.zig");
     reader.test_one = false;
@@ -527,7 +528,9 @@ test "hy41_tp BF16 head: both copies fit to the byte, and only the original is c
     try headerBytes(arena.allocator(), json, &p, 1, &h);
     try testing.expectEqual(@as(u64, 371195904), h.all);
     try testing.expectEqual(0, h.expanded);
-    h = .{ .all = 80_086_314_760, .experts = 41_787_850_752, .four = true, .head = Upper.bytes(60416, 3072), .expanded = h.all };
+    // Such a pack's own numbers give the copy that a lone row reads.
+    try testing.expectEqual(Upper.bytes(60416, 3072, false), h.head);
+    h = .{ .all = 80_086_314_760, .experts = 41_787_850_752, .four = true, .head = Upper.bytes(60416, 3072, true), .expanded = h.all };
     const reader = @import("fast/experts.zig");
     reader.test_one = false;
     defer reader.test_one = null;
