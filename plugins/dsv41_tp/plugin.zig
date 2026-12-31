@@ -2610,6 +2610,10 @@ test "dsv41_tp round forms: whole rounds with the forms that keep the words leav
     try group_test.forms(Driven, fixture.v41ReleasePickFiles);
 }
 
+test "dsv41_tp round order: a pair's rounds with their launches side by side, and with the heads in front of the wait, leave the same logits and states" {
+    try group_test.order(Driven, fixture.v41ReleasePickFiles);
+}
+
 test "dsv41_tp group index: the same in many users' plain steps and the layers begun early" {
     try together_test.byKind(Driven, fixture.v41ReleasePickFiles);
 }
