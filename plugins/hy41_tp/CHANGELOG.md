@@ -33,8 +33,8 @@ token about 4 % earlier (31 December, [table of 0.4.0](#prompt-passes-of-at-most
 answered passes stay at 2,048 rows. `--prefill-chunk 4096` brings the old width back.
 
 With mac-20270101a a kept chat holds only the rows of its sliding layers that it needs. Before, it held the whole buffer of the pass that wrote it. With 32 agents
-most kept chats took 92 MB in place of 183, so more of them fit into `--prefix-cache-mem`: 140 tokens a second were read a second time, before 213
-(one load each, 32 GB, loads types-223930-a-1 and types-041857-a-1).
+most kept chats took 92 MB in place of 183, so more of them fit into `--prefix-cache-mem`. In four minutes with 32 GB the server dropped 10 and 12 of them for
+room, 21 with 0.4.0 (loads types-223930-a-1, types-232806-a-1 and types-041857-a-1).
 
 | Change | 500 new tokens, ms | 900 new tokens, ms | Words |
 |---|---|---|---|
