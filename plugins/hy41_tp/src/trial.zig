@@ -30,7 +30,8 @@ pub const most_masks = 512;
 /// `latent_sum`: for an uncut pass of a prompt the ranks add the experts' latent rows, and each has the shared expert whole.
 /// `own_rows`: the two ranks share a long prompt's stream updates by row.
 /// `read_wide`: both halves of a pass of more than 2,560 rows read the experts in one launch (`read_once.wide`); then `own_rows` has none.
-pub const Lever = enum(u4) { bf16_head = 3, few_prices = 5, latent_sum = 7, own_rows = 8, read_wide = 11 };
+/// `pass_4096`, `pass_2048`: a prompt that begins is read in passes of no more rows, where the load took wider ones.
+pub const Lever = enum(u4) { bf16_head = 3, few_prices = 5, latent_sum = 7, own_rows = 8, read_wide = 11, pass_4096 = 12, pass_2048 = 13 };
 const every: u32 = blk: {
     var bits: u32 = 1 << 15; // Dummy.
     for (std.enums.values(Lever)) |lever| bits |= @as(u32, 1) << @backingInt(lever);
@@ -60,6 +61,9 @@ const State = struct {
     small: usize = 0,
     /// Launches of a prompt when the last control prompt came: streams in place, experts in one buffer, sums sent before the other half's product, passes over 2,560 rows with one read of the experts a layer, queries by BF16 rows (rounds' too), index layers of rounds shared by the ranks, inputs gathered from the stream owners, sums of latent rows.
     prompts: [8]usize = @splat(0),
+    /// Prompt passes since the last control prompt, and the most rows of one.
+    passes: usize = 0,
+    longest: usize = 0,
     heads: forms.Heads = .{},
 };
 /// This load's. Requests come from one thread.
@@ -82,7 +86,7 @@ pub fn load(both: bool) void {
     latent_sum.on = false;
     latent_sum.ran = 0;
     st = .{ .listens = both, .says = says() };
-    if (both) log.info("[trial] bf16_head=3 few_prices=5 latent_sum=7 own_rows=8 read_wide=11 dummy=15\n", .{});
+    if (both) log.info("[trial] bf16_head=3 few_prices=5 latent_sum=7 own_rows=8 read_wide=11 pass_4096=12 pass_2048=13 dummy=15\n", .{});
 }
 
 pub fn listening() bool {
@@ -91,6 +95,11 @@ pub fn listening() bool {
 
 pub fn bf16Head() bool {
     return st.now & (1 << @backingInt(Lever.bf16_head)) != 0;
+}
+
+/// The most rows of a pass for the prompt that begins; `pinned` is the load's. Both ranks have the same mask.
+pub fn widest(pinned: u32) u32 {
+    return if (has(.pass_2048)) @min(pinned, 2048) else if (has(.pass_4096)) @min(pinned, 4096) else pinned;
 }
 
 pub fn fewPrices() bool {
@@ -112,6 +121,8 @@ pub fn pass(ids: []const u32, at: u32, rows: usize) bool {
     if (rows > 8) {
         st.read_rows += rows;
         st.reads += 1;
+        st.passes += 1;
+        st.longest = @max(st.longest, rows);
     }
     if (at != 0 or !st.listens or ids.len <= head or !std.mem.eql(u32, ids[1..3], &magic)) return false;
     const n = ids[5];
@@ -126,8 +137,10 @@ pub fn pass(ids: []const u32, at: u32, rows: usize) bool {
     const ran = [8]usize{ streams.placed, single.streamed_calls, read_once.sent_first, read_once.wide_ran, keys.ran, indexer.round_shares, own_rows.ran, latent_sum.ran };
     var since: [8]usize = undefined;
     for (&since, ran, st.prompts) |*o, x, was| o.* = x -% was;
-    log.info("[trial] before control {d}: placed={d} streamed={d} sent_first={d} read_wide={d} keyed={d} index_rounds={d} own_rows={d} latent_sum={d}\n", .{ st.controls, since[0], since[1], since[2], since[3], since[4], since[5], since[6], since[7] });
+    log.info("[trial] before control {d}: placed={d} streamed={d} sent_first={d} read_wide={d} keyed={d} index_rounds={d} own_rows={d} latent_sum={d} passes={d} longest={d}\n", .{ st.controls, since[0], since[1], since[2], since[3], since[4], since[5], since[6], since[7], st.passes, st.longest });
     st.prompts = ran;
+    st.passes = 0;
+    st.longest = 0;
     for (st.masks[0..n], ids[head..][0..n]) |*to, v| to.* = @intCast(v);
     st.len = n;
     st.a_block = ids[3];
@@ -238,14 +251,14 @@ test "hy41_tp trial: a mask holds for its rounds of several requests, then the n
         st = .{};
         apply();
     }
-    try t.expectEqual(@as(u32, 0x89a8), every);
+    try t.expectEqual(@as(u32, 0xb9a8), every);
     const F = kit.abi.plugin.Forward;
     const many: [2]F = @splat(std.mem.zeroes(F));
     st = .{ .listens = true };
     const ids = [_]u32{ 1, magic[0], magic[1], 2, 0, 2, 1 << 15, 1 << 11, 1 };
     try t.expect(pass(&ids, 0, ids.len));
     try t.expect(!read_once.wide);
-    for ([_]u4{ 0, 1, 2, 4, 6, 9, 10, 12, 13, 14 }) |bit| {
+    for ([_]u4{ 0, 1, 2, 4, 6, 9, 10, 14 }) |bit| {
         var retired = ids;
         retired[7] |= @as(u32, 1) << bit;
         try t.expect(!pass(&retired, 0, retired.len));
@@ -282,6 +295,21 @@ test "hy41_tp trial: the small group prices, the latent sum and the dummy are in
     }
     load(false);
     try t.expect(!bf16Head() and !fewPrices() and !latent_sum.on);
+}
+
+test "hy41_tp trial: a prompt's passes are as wide as the load's, or have no more than 4,096 or 2,048 rows" {
+    const t = std.testing;
+    defer load(false);
+    load(true);
+    for ([_]u32{ 0, 1 << 12, 1 << 13, 3 << 12, 1 << 15 }, [_][3]u32{ .{ 8192, 4096, 1024 }, .{ 4096, 4096, 1024 }, .{ 2048, 2048, 1024 }, .{ 2048, 2048, 1024 }, .{ 8192, 4096, 1024 } }) |mask, want| {
+        const ids = [_]u32{ 1, magic[0], magic[1], 1, 0, 1, mask };
+        try t.expect(pass(&ids, 0, ids.len));
+        for ([_]u32{ 8192, 4096, 1024 }, want) |pinned, rows| try t.expectEqual(rows, widest(pinned));
+        _ = pass(&.{}, 1, 4200);
+        _ = pass(&.{}, 4201, 2000);
+        _ = pass(&.{}, 6201, 1);
+        try t.expectEqual([2]usize{ 2, 4200 }, .{ st.passes, st.longest });
+    }
 }
 
 test "hy41_tp trial: bits 7, 8 and 11 each switch their own part, and a load takes them back" {

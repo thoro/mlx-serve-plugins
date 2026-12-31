@@ -90,7 +90,7 @@ fn widest(c: *const Config, room: u64, context: u64, explicit: u32, ladder: u32,
 }
 
 pub fn passRows(_: *const abi.Parsed, _: u64, pinned: u32) callconv(.c) u32 {
-    return pinned;
+    return trial.widest(pinned);
 }
 
 /// The bytes that rank `rank` of a pair holds of the pack in `dir`, and its second copies of the experts and the head where the load makes them.
