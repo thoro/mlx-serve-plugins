@@ -316,6 +316,17 @@ pub fn exchanged(g: *Graph, tp: Tp, x: A) !A {
     return g.adopt(.{ .ctx = out.ctx });
 }
 
+/// The bits that both ranks' `word` has.
+pub fn common(g: *Graph, tp: Tp, word: i32) !i32 {
+    var tmp = g.scope();
+    defer tmp.deinit();
+    const all = try exchanged(&tmp, tp, try tmp.fromSlice(i32, &.{word}, &.{1}));
+    try kit.mlx_ops.eval(all);
+    var both = word;
+    for ((mlx.mlx_array_data_int32(all) orelse return error.NoData)[0..mlx.mlx_array_size(all)]) |w| both &= w;
+    return both;
+}
+
 /// `gathered`, from what `exchanged` gave.
 pub fn joined(g: *Graph, all: A, axis: usize) !A {
     const n = @divExact(shape(all)[0], 2);

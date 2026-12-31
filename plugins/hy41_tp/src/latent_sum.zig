@@ -7,6 +7,7 @@
 
 const std = @import("std");
 const kit = @import("mlx_serve");
+const trunk = @import("trunk.zig");
 const weights = @import("weights.zig");
 
 const A = kit.mlx.mlx_array;
@@ -19,6 +20,9 @@ pub var ran: usize = 0;
 /// The fewest rows: more than any round has. Only a test moves it.
 pub var least: usize = @import("fast/fast.zig").experts.round_plan_rows + 1;
 
+/// A test's: the rank that cannot make its own matrices.
+pub var broken: ?u32 = null;
+
 /// What a rank multiplies by in an expert layer besides its own part of it.
 pub const Whole = struct {
     /// Whether this rank's half of the shared expert is the first.
@@ -30,23 +34,20 @@ pub const Whole = struct {
     /// From the routed experts' latent sum to the stream.
     up: Matrix,
 
-    /// From each rank's `shared`, its gate and up rows, and `close`: the columns of `up`, `k` of them, and its own of `down`. Both ranks ask for it
-    /// at the same place. `g` holds it.
-    pub fn of(g: *Graph, tp: weights.Tp, shared: Matrix, close: Matrix, k: c_int) !Whole {
+    /// From what both ranks sent, and `close`. Nothing in it waits for the link. `g` holds it.
+    fn of(g: *Graph, tp: weights.Tp, both: *const Both, close: Matrix) !Whole {
+        if (broken) |rank| if (rank == tp.rank) return error.Broken;
         var tmp = g.scope();
         defer tmp.deinit();
-        var out: Whole = .{ .first = tp.rank == 0, .other = .{ .w = .{}, .bits = shared.bits }, .down = .{ .w = .{}, .bits = close.bits }, .up = .{ .w = .{}, .bits = close.bits } };
-        const rows = shape(shared.w)[0];
-        const at: c_int = if (out.first) rows else 0;
-        inline for (.{ "w", "s", "b" }) |field| if (@field(shared, field).ctx != null) {
-            const both = try weights.exchanged(&tmp, tp, @field(shared, field));
-            @field(out.other, field) = try weights.owned(g, try tmp.sliceAxis(both, 0, at, at + rows));
+        var out: Whole = .{ .first = tp.rank == 0, .other = both.shared, .down = both.columns, .up = .{ .w = .{}, .bits = close.bits } };
+        inline for (.{ "w", "s", "b" }) |field| if (@field(both.shared, field).ctx != null) {
+            const shared = @field(both.shared, field);
+            const rows = @divExact(shape(shared)[0], 2);
+            const at: c_int = if (out.first) rows else 0;
+            @field(out.other, field) = try weights.owned(g, try tmp.sliceAxis(shared, 0, at, at + rows));
+            @field(out.down, field) = try weights.owned(g, try weights.joined(&tmp, @field(both.columns, field), 1));
             const joint = @field(close, field);
-            const end = shape(joint)[1];
-            const cut = @divExact(end * k, k + @divExact(rows, 2));
-            @field(out.up, field) = try weights.owned(g, try tmp.sliceAxis(joint, 1, 0, cut));
-            const columns = try tmp.contiguous(try tmp.sliceAxis(joint, 1, cut, end));
-            @field(out.down, field) = try weights.owned(g, try weights.joined(&tmp, try weights.exchanged(&tmp, tp, columns), 1));
+            @field(out.up, field) = try weights.owned(g, try tmp.sliceAxis(joint, 1, 0, shape(joint)[1] - @divExact(shape(@field(out.down, field))[1], 2)));
         };
         return out;
     }
@@ -56,6 +57,49 @@ pub const Whole = struct {
         return g.concat(&if (w.first) .{ own, other } else .{ other, own }, 1);
     }
 };
+
+/// One layer's halves from both ranks, one behind the other: each rank's `shared`, its gate and up rows, and the columns of its `close` behind
+/// the `k` that multiply the routed experts' sum.
+const Both = struct {
+    shared: Matrix,
+    columns: Matrix,
+
+    /// Both ranks ask for it at the same place.
+    fn of(g: *Graph, tp: weights.Tp, shared: Matrix, close: Matrix, k: c_int) !Both {
+        var out: Both = .{ .shared = .{ .w = .{}, .bits = shared.bits }, .columns = .{ .w = .{}, .bits = close.bits } };
+        inline for (.{ "w", "s", "b" }) |field| if (@field(shared, field).ctx != null) {
+            const joint = @field(close, field);
+            const end = shape(joint)[1];
+            const cut = @divExact(end * k, k + @divExact(shape(shared.w)[0], 2));
+            const columns = try g.contiguous(try g.sliceAxis(joint, 1, cut, end));
+            inline for (.{ &out.shared, &out.columns }, .{ @field(shared, field), columns }) |to, x| {
+                @field(to, field) = try weights.exchanged(g, tp, x);
+                try kit.mlx_ops.eval(@field(to, field));
+            }
+        };
+        return out;
+    }
+};
+
+/// Every expert layer's, null for a dense one; `a` and `g` hold them. Null if one of the ranks could not make its own: a rank that cannot goes on
+/// with the exchanges, so that the other one is not left waiting.
+pub fn hold(a: std.mem.Allocator, g: *Graph, tp: weights.Tp, w: *const trunk.Trunk.Weights) !?[]const ?Whole {
+    const wholes = try a.alloc(?Whole, w.layers.len);
+    @memset(wholes, null);
+    var made = true;
+    for (wholes, w.layers) |*to, *l| if (l.mlp == .experts) {
+        const e = &l.mlp.experts;
+        var tmp = g.scope();
+        defer tmp.deinit();
+        const both: Both = try .of(&tmp, tp, e.shared, e.close, @intCast(w.cfg.routed_expert_hidden_size));
+        if (made) to.* = Whole.of(g, tp, &both, e.close) catch |err| no: {
+            kit.log.warn("hy41_tp: the shared expert whole: {t}\n", .{err});
+            made = false;
+            break :no null;
+        };
+    };
+    return if (try weights.common(g, tp, @intFromBool(made)) != 0) wholes else null;
+}
 
 /// The bytes that a rank keeps for it beside the `part` bytes it has of the pack's tensor `name`.
 pub fn billed(name: []const u8, part: u64) u64 {

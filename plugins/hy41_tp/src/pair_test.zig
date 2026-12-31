@@ -1013,17 +1013,21 @@ test "hy41_tp latent sum: a prompt's pass adds the experts' latent rows and give
     }
 }
 
-test "hy41_tp latent sum: one rank without room keeps both from it, and the other gives its bytes back" {
+test "hy41_tp latent sum: one rank without room, or one that cannot make its matrices, keeps both from it, and the bytes are given back" {
     const latent_sum = @import("latent_sum.zig");
     const least = latent_sum.least;
-    defer latent_sum.least = least;
+    defer {
+        latent_sum.least = least;
+        latent_sum.broken = null;
+    }
     latent_sum.least = 9;
-    for (0..2) |roomy| {
+    for ([_][2]u64{ .{ 5, 0 }, .{ 0, 5 }, .{ 5, 5 }, .{ 5, 5 } }, [_]?u32{ null, null, 0, 1 }) |room, broken| {
+        latent_sum.broken = broken;
         var p: Pair = .{};
         try p.open(.{}, null);
         defer p.close();
-        for (&p.ranks, 0..) |*b, rank| @as(*plugin.Model, @ptrCast(@alignCast(b.t.model))).latent = if (rank == roomy) 5 else 0;
-        bill.copied.store(7, .monotonic);
+        for (&p.ranks, 0..) |*b, rank| @as(*plugin.Model, @ptrCast(@alignCast(b.t.model))).latent = room[rank];
+        bill.copied.store(2 + room[0] + room[1], .monotonic);
         try p.expectNear(&.{ 90, 1, 7 });
         try testing.expectEqual(2, bill.copied.load(.monotonic));
         try testing.expectEqual(0, latent_sum.ran);

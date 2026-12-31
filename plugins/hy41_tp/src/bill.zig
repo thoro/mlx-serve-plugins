@@ -90,7 +90,7 @@ fn widest(c: *const Config, room: u64, context: u64, explicit: u32, ladder: u32,
 }
 
 pub fn passRows(_: *const abi.Parsed, _: u64, pinned: u32) callconv(.c) u32 {
-    return pinned;
+    return trial.widest(pinned);
 }
 
 /// The bytes that rank `rank` of a pair holds of the pack in `dir`, and its second copies of the experts and the head where the load makes them.
@@ -212,7 +212,7 @@ fn headerBytes(a: std.mem.Allocator, json: []const u8, p: *const abi.Parsed, ran
         sum.all += if (config.wide(name) and std.mem.eql(u8, t.dtype, "BF16")) @as(u64, if (router) 3 else 2) * part else part;
         if (unit and t.shape.len == 2 and t.shape[1] * 4 == hidden and std.mem.eql(u8, t.dtype, "U32"))
             sum.all += small_wide.billed(name, part, hidden);
-        if (unit and std.mem.eql(u8, t.dtype, "U32")) sum.all += keys.billed(name, part);
+        if (unit and std.mem.eql(u8, t.dtype, "U32")) sum.all += keys.billed(name, part, 4 * t.shape[t.shape.len - 1]);
         if (rank != null) sum.latent += latent_sum.billed(name, part);
         // A lone row of a pair's rounds reads the copy (`rounds.Rounds.picked`).
         if (std.mem.eql(u8, name, "lm_head.weight") and t.shape.len == 2 and std.mem.eql(u8, t.dtype, "U32") and hidden > 0 and t.shape[1] * 4 == hidden) {

@@ -12,15 +12,24 @@ const Config = @import("../config.zig").Config;
 /// The most rows of a pass whose halves read the experts in one launch. Above, that launch lost 15.5 ms a prompt with one copy of the experts
 /// (30 December, both Macs), where each half's own had been slower in a bench on one.
 const most_rows = 2560;
+/// A trial's: the longest pass there is does so too. Since that loss the joint launch keeps its one weight tile a group past 4,127 rows, and each half
+/// has a sum launch of its own.
+pub var wide = false;
+/// Calls over more than `most_rows`.
+pub var wide_ran: usize = 0;
 
 /// The ranks follow the same order of sums even where a kernel declines.
 pub fn takes(rows: c_int) bool {
-    return rows <= most_rows;
+    return rows <= @as(c_int, if (wide) bank.max_rows - 1 else most_rows);
 }
 
-test "hy41_tp read once: a pass of up to 2,560 rows, whatever the sorted tile" {
+test "hy41_tp read once: a pass of up to 2,560 rows, whatever the sorted tile, and in a trial every one" {
+    defer wide = false;
     for ([_]c_int{ 960, 2048, 2560, 2561, 3071, 3072, 3840, 4096, 4127, 4128, 4200, 4528, 4607, 8703, 8704 }) |rows| {
+        wide = false;
         try std.testing.expectEqual(rows <= 2560, takes(rows));
+        wide = true;
+        try std.testing.expectEqual(rows <= 8703, takes(rows));
     }
 }
 
@@ -87,6 +96,7 @@ pub fn products(g: *Graph, cfg: *const Config, m: *const ff.Experts, x: A, y: A)
     try ops.asyncMany(&.{ a.low, a.shared, a.route.ids, a.route.weights });
     const b = (try Front.from(g, cfg, m, &w, y)) orelse return null;
     const pair = (try together(g, &w, .{ a, b })) orelse return null;
+    if (ops.shape(x)[0] + ops.shape(y)[0] > most_rows) wide_ran +%= 1;
     if (ff.watch) |watch| {
         try watch(a.route.ids);
         try watch(b.route.ids);

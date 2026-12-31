@@ -124,21 +124,20 @@ fn pooled(g: *Graph, w: *const fast.indexer.Weights, x: A, open: A, angles: A, e
     return g.sliceAxis(joined, 0, before, all);
 }
 
-/// From so many scores on, a round's rows times the groups before them, each rank of a pair makes half of the rows' picks. Null: both make all. A trial
-/// sets it.
-pub var round_least: ?usize = null;
-/// The trial's: below it twelve exchanges take more than half of what is saved (0.24 of 1.26 ms at 1.07 million, calculated from a recording).
-pub const trial_round_least = 300_000;
+/// From so many scores on, a round's rows times the groups before them, each rank of a pair makes half of the rows' picks; below, both make all, as
+/// the twelve exchanges would take more than half of what is saved (0.24 of 1.26 ms at 1.07 million, calculated from a recording).
+pub const least_scores = 300_000;
+/// Only a test changes it.
+pub var round_least: usize = least_scores;
 /// Layers whose picks crossed the link in a round.
 pub var round_shares: usize = 0;
 
 /// Whether the ranks share the picks of `rows`, a round of several requests. Both find the same: it hangs on the tokens' places alone.
 pub fn sharesRound(rows: *const Rows) bool {
-    const least = round_least orelse return false;
     if (rows.users < 2) return false;
     var scores: usize = 0;
     for (rows.tokens) |t| scores += t.at / pool;
-    return scores >= least;
+    return scores >= round_least;
 }
 
 /// The groups each row reads beside its own, i32 `[rows, best]`, ascending, -1 behind them where it has fewer; null while no row has more than

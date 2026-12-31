@@ -24,9 +24,9 @@ pub const timed_from = 28;
 pub var ran: usize = 0;
 pub var held: usize = 0;
 
-/// The bytes that a load keeps beside the `codes` bytes of the pack's 8-bit tensor `name`.
-pub fn billed(name: []const u8, codes: u64) u64 {
-    if (!std.mem.endsWith(u8, name, ".self_attn.kv_b_proj.weight")) return 0;
+/// The bytes that a load keeps beside the `codes` bytes of the pack's tensor `name`, 8-bit codes with `k` a row: of the matrices that `rowsOf` takes.
+pub fn billed(name: []const u8, codes: u64, k: u64) u64 {
+    if (k != latent or codes % (per_head * latent) != 0 or !std.mem.endsWith(u8, name, ".self_attn.kv_b_proj.weight")) return 0;
     return 2 * codes / per_head * key;
 }
 

@@ -261,14 +261,7 @@ pub fn sorted(g: *Graph, only: bool, x: Array, w: l.Packed, ids: Array, row: ?Ar
     const n = if (paired) @divExact(width, 2) else width;
     const k = kit.mlx_ops.shape(x)[2];
     const m = kit.mlx_ops.shape(ids)[0];
-    if (teams and teamsAt(m, e, k, n, paired)) {
-        team_calls += 1;
-        return try tiled(g, .{ .kernel = &team_kernel, .rows = 32, .outputs = 128, .line = 0 }, x, w, ids, row, table, limit);
-    }
-    if (streamsAt(m, e, k, n)) {
-        streamed_calls += 1;
-        return try tiled(g, .{ .kernel = &stream_kernel, .rows = stream_rows }, x, w, ids, row, table, limit);
-    }
+    if (streamsAt(m, e, k, n)) return try streamed(g, x, w, ids, row, table, limit);
     const p = mm.plan(m, e, k, n, paired);
     const key: Check = .{ .plan = p, .paired = paired, .tb = if (only) groups(k) else 1, .align_k = @rem(k, p.bk) == 0, .align_n = @rem(n, 64) == 0, .limit = limit };
     const ok = checked.get(key) orelse blk: {
@@ -309,17 +302,13 @@ test "hy41_tp prompt tiles: one weight tile a group from 28 slots an expert thro
         const m = 16 * c[0];
         try t.expectEqual(c[1], streamsAt(m, 512, 1536, 768));
         try t.expectEqual(c[1], streamsAt(m, 512, 768, 1536));
-        if (c[0] >= 4127) {
-            try t.expect(!teamsAt(m, 512, 1536, 768, true));
-            try t.expect(!teamsAt(m, 512, 768, 1536, false));
-        }
     }
     try t.expect(streamsAt(128 * 256, 256, 1536, 768));
     try t.expect(!streamsAt(129 * 256, 256, 1536, 768));
     try t.expect(!streamsAt(16 * 4200, 512, 1600, 768) and !streamsAt(16 * 4200, 512, 1536, 760));
     // The grid the kit's plan has: 32 tiles a line, or the outputs in a line.
-    try t.expectEqual(l.Grid{ .grid = .{ 32 * 32, 2 * 24 * 32, 2 }, .group = 32, .tall = 2, .deep = 2 }, tileGrid(1000, 1536, 32, 64, 64));
-    try t.expectEqual(l.Grid{ .grid = .{ 24 * 32, 2 * 1000, 3 }, .group = 32, .tall = 2, .deep = 3 }, tileGrid(1000, 1536, 0, 96, 64));
+    try t.expectEqual(l.Grid{ .grid = .{ 32 * 32, 2 * 24 * 32, 2 }, .group = 32, .tall = 2, .deep = 2 }, tileGrid(1000, 1536, 32, 64));
+    try t.expectEqual(l.Grid{ .grid = .{ 24 * 32, 2 * 1000, 3 }, .group = 32, .tall = 2, .deep = 3 }, tileGrid(1000, 1536, 0, 96));
 }
 
 test "hy41_tp gpu prompt tiles: 4200 rows stream both products with the words of the sorted blocks" {
@@ -345,9 +334,6 @@ test "hy41_tp gpu prompt tiles: 4200 rows stream both products with the words of
     defer by.deinit();
     const table = try kit.blocks.hc.hc_prefill.sigmoidTable(g.s);
     var x = try timing.normal(&g, &.{ rows, 1, 1536 }, .bfloat16, 0.4);
-    const was_teams = teams;
-    defer teams = was_teams;
-    teams = true;
     for ([_]bool{ true, false }) |paired| {
         const k: c_int = if (paired) 1536 else 768;
         const n: c_int = if (paired) 768 else 1536;
@@ -363,35 +349,11 @@ test "hy41_tp gpu prompt tiles: 4200 rows stream both products with the words of
             .align_n = true,
             .limit = limit,
         });
-        const before = .{ streamed_calls, team_calls };
+        const before = streamed_calls;
         x = (try sorted(&g, true, x, w, by.sorted, row, table, limit)) orelse return error.Declined;
         try t.expectEqualSlices(u16, try tk.words(&g, want), try tk.words(&g, x));
-        try t.expectEqual(before[0] + 1, streamed_calls);
-        try t.expectEqual(before[1], team_calls);
+        try t.expectEqual(before + 1, streamed_calls);
     }
-}
-
-/// Whether a prompt's sorted experts with few rows each run in tiles of 32 rows by 128 outputs that stage their rows once, codes in pairs. The kit's
-/// plan has 64 rows by 64 outputs there and reads the rows again for every 32 outputs. Same words. Set by a trial alone.
-pub var teams = false;
-/// Launches that did.
-pub var team_calls: usize = 0;
-
-/// From 385 rows of a prompt, below which the rounds' kernel runs, to 640 for gate and up and to 960 for down, which wins there over the one weight
-/// tile a group, too. Wider ones lose: a tile of 32 rows reads its weights again for every 32 rows of an expert.
-fn teamsAt(m: c_int, e: c_int, k: c_int, n: c_int, gated: bool) bool {
-    return tile_inputs == 64 and @rem(k, 64) == 0 and @rem(n, 128) == 0 and m >= 12 * e and m <= @as(c_int, if (gated) 20 else 30) * e;
-}
-
-test "hy41_tp prompt tiles: rows staged once from 385 rows on, for gate and up to 640, for down to 960" {
-    const t = std.testing;
-    for ([_]struct { c_int, bool, bool }{ .{ 383, false, false }, .{ 385, true, true }, .{ 640, true, true }, .{ 641, false, true }, .{ 960, false, true }, .{ 961, false, false }, .{ 2048, false, false } }) |c| {
-        try t.expectEqual(c[1], teamsAt(16 * c[0], 512, 1536, 768, true));
-        try t.expectEqual(c[2], teamsAt(16 * c[0], 512, 768, 1536, false));
-    }
-    try t.expect(!teamsAt(16 * 512, 512, 1536, 800, true) and !teamsAt(16 * 512, 512, 1568, 768, true));
-    // The outputs in a line, twelve groups of four times 32 threads for each tile.
-    try t.expectEqual(l.Grid{ .grid = .{ 12 * 32, 4 * 1000, 1 }, .group = 32, .tall = 4, .deep = 1 }, tileGrid(1000, 1536, 0, 32, 128));
 }
 
 var stream_kernel: l.Kernel = .{
@@ -402,37 +364,26 @@ var stream_kernel: l.Kernel = .{
     .body = @embedFile("kernels/expert_stream.metal"),
 };
 
-var team_kernel: l.Kernel = .{
-    .name = "hy41tp_expert_team",
-    .inputs = &.{ "x", "w", "scales", "biases", "tiles", "tile_count", "sigtab", "rmap" },
-    .outputs = &.{"y"},
-    .header = "#define HY_TB 1\n" ++ halves_header ++ source("kernels/moe/gather_qmm_nax_mapped_header.metal") ++ @embedFile("kernels/expert_held.metal"),
-    .body = @embedFile("kernels/expert_team.metal"),
-};
-
-/// Our own launches: tiles of `rows` rows by `outputs` outputs, `line` tiles in a line of the grid; 0: the outputs in a line.
-const Tiled = struct { kernel: *l.Kernel, rows: c_int, outputs: c_int = 64, line: c_int = 32 };
-
-fn tiled(g: *Graph, form: Tiled, x: Array, w: l.Packed, ids: Array, row: ?Array, table: Array, limit: c_int) !Array {
+fn streamed(g: *Graph, x: Array, w: l.Packed, ids: Array, row: ?Array, table: Array, limit: c_int) !Array {
     const e, const width, _ = kit.mlx_ops.shape(w.w)[0..3].*;
     const n = if (row != null) @divExact(width, 2) else width;
     const m = kit.mlx_ops.shape(ids)[0];
-    const t = try mm.scanTiles(ids, m, e, form.rows, g.s);
+    const t = try mm.scanTiles(ids, m, e, stream_rows, g.s);
     defer t.deinit();
-    const ints = [_]l.Int{ .{ "K", kit.mlx_ops.shape(x)[2] }, .{ "N", n }, .{ "GATED", @intFromBool(row != null) }, .{ "LIMIT", limit }, .{ "BM", form.rows }, .{ "GX", form.line } };
+    const ints = [_]l.Int{ .{ "K", kit.mlx_ops.shape(x)[2] }, .{ "N", n }, .{ "GATED", @intFromBool(row != null) }, .{ "LIMIT", limit }, .{ "BM", stream_rows }, .{ "GX", 32 } };
     // The down pass has its rows sorted already and does not read `rmap`.
     const args = [_]Array{ x, w.w, w.scales, w.biases, t.tiles, t.count, table, row orelse ids };
-    return (try l.launch(g, form.kernel, &args, tileGrid(t.max_tiles, width, form.line, form.rows, form.outputs), &ints, 1, .{.{ &.{ m, 1, n }, .bfloat16 }}))[0];
+    streamed_calls += 1;
+    return (try l.launch(g, &stream_kernel, &args, tileGrid(t.max_tiles, width, 32, stream_rows), &ints, 1, .{.{ &.{ m, 1, n }, .bfloat16 }}))[0];
 }
 
-/// A group of threads for each of `most` tiles of `bm` rows and each `outputs` of `width`, `gx` tiles in a line; 0: the outputs in a line.
-fn tileGrid(most: c_int, width: c_int, gx: c_int, bm: c_int, outputs: c_int) l.Grid {
-    const cols = @divTrunc(width + outputs - 1, outputs);
-    const side = @divExact(outputs, 32);
+/// A group of threads for each of `most` tiles of `bm` rows and each 64 of `width` outputs, `gx` tiles in a line; 0: the outputs in a line.
+fn tileGrid(most: c_int, width: c_int, gx: c_int, bm: c_int) l.Grid {
+    const cols = @divTrunc(width + 63, 64);
     const wide = if (gx == 0) cols else gx;
     const tall = if (gx == 0) most else @divTrunc(most + gx - 1, gx) * cols;
     const deep = @divExact(bm, 32);
-    return .{ .grid = .{ wide * 32, tall * side, deep }, .group = 32, .tall = side, .deep = deep };
+    return .{ .grid = .{ wide * 32, tall * 2, deep }, .group = 32, .tall = 2, .deep = deep };
 }
 
 // As the kit's mmConfig for affine 4-bit prompt calls. A paired bank has the up half behind the gate.
@@ -444,7 +395,7 @@ fn launch(g: *Graph, x: Array, w: l.Packed, ids: Array, row: ?Array, table: Arra
     const m = kit.mlx_ops.shape(ids)[0];
     const t = try mm.scanTiles(ids, m, e, p.bm, g.s);
     defer t.deinit();
-    const at = tileGrid(t.max_tiles, width, p.gx, p.bm, 64);
+    const at = tileGrid(t.max_tiles, width, p.gx, p.bm);
     const ints = [_]l.Int{
         .{ "GS", 64 },                                      .{ "BITS", 4 },                                   .{ "MX", 0 },    .{ "SCHED", @intFromBool(p.sched == .db) },
         .{ "ALIGN_N", @intFromBool(@rem(width, 64) == 0) }, .{ "ALIGN_K", @intFromBool(@rem(k, p.bk) == 0) }, .{ "BM", p.bm }, .{ "BK", p.bk },
