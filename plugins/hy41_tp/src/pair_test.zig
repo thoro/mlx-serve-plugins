@@ -577,6 +577,14 @@ test "hy41_tp BF16 head: a pair bills and holds just its own expanded rows, shar
     var p: Pair = .{};
     try p.open(.{ .bits = 4, .wide = true, .released = true, .drafts = true }, .{ 0, 1 });
     defer p.close();
+    // A trial's first forward makes `latent_sum`'s matrices, which the bill counts from the start.
+    p.job = &struct {
+        fn hold(b: *Bench) !void {
+            const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
+            try trunk.holdWholes(m.arena.allocator(), &m.weights, m.base.tp, &m.base.weights);
+        }
+    }.hold;
+    try p.both();
     for (&p.ranks, 0..) |*b, rank| {
         const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
         const head = m.base.weights.head;
