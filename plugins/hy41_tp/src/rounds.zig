@@ -1886,7 +1886,7 @@ test "hy41_tp BF16 head: a real pick and draft share the switch, a lone step kee
     const two = try g.zeros(&.{ 2, 3072 }, .bfloat16);
     const kv = try g.zeros(&.{ 1, 576 }, .bfloat16);
     const first = try g.fromSlice(i32, &.{7}, &.{1});
-    for ([_]u32{ 0, 1 << 3, 1 << 6, 0 }) |mask| {
+    for ([_]u32{ 0, 1 << 5, 1 << 6, 0 }) |mask| {
         try std.testing.expect(trial.pass(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, mask }, 0, 7));
         const before = forms.heads;
         try ops.eval(try r.picked(&g, &f, one));
