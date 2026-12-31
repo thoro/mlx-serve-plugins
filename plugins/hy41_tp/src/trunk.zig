@@ -12,7 +12,6 @@ const streams = @import("streams.zig");
 const attn = @import("attention.zig");
 const indexer = @import("indexer.zig");
 const ff = @import("experts.zig");
-const own_rows = @import("own_rows.zig");
 const latent_sum = @import("latent_sum.zig");
 const read_trial = @import("read_once.zig");
 const engram = @import("engram.zig");
@@ -93,11 +92,13 @@ pub const Trunk = struct {
             row = try g.take(try g.reshape(row, &.{ -1, @intCast(cfg.hidden_size) }), h, 0);
         }
         row = try g.reshape(row, &.{ n, 1, @intCast(cfg.hidden_size) });
-        const open = if (begun) |b| try g.a.dupe(A, b.open) else try indexer.openRows(cfg, &c, &rows);
-        defer g.a.free(open);
+        const prepared = if (w.side) |side| side.open_rows else null;
+        const histories = if (w.side) |side| side.histories else null;
+        const open = prepared orelse if (begun) |b| try g.a.dupe(A, b.open) else try indexer.openRows(cfg, &c, rows.starts);
+        defer if (prepared == null) g.a.free(open);
         const early = submits and c.tp.active() and w.tables.len > 0 and make != null;
-        if (submits and !early and begun == null) try facts.handOver(g, open, .{});
-        const found: A = if (begun) |b| b.found else if (w.tables.len > 0) try engram.lookup(g, cfg, &c, w.tables, every, taken, if (make) |b| b.past else null, if (early) open else null) else .{};
+        if (submits and !early and begun == null and prepared == null) try facts.handOver(g, open, .{});
+        const found: A = if (begun) |b| b.found else if (w.tables.len > 0) try engram.lookup(g, cfg, &c, w.tables, every, taken, if (make) |b| b.past else null, if (early) open else null, histories) else .{};
         // Nothing before the first table reads its vectors, and the ranks must exchange them ahead of the first sum. Handed over, they are ahead.
         if (c.tp.active() and w.tables.len > 0 and !early and begun == null) row = try facts.after(g, row, &.{found});
         const all: Input = .{ .flat = flat, .row = row, .found = found, .dt = dt };
@@ -124,12 +125,6 @@ pub const Trunk = struct {
             var b: Flow = try .init(g, w, &r, &ctx_b, rows_b, none, try all.part(g, cut, n), .hops);
             defer b.deinit();
             var sent: Sent = .{};
-            if (own_rows.on and !once and last_row and make == null and begun == null and
-                n >= own_rows.least and cut >= 2 and n - cut >= 2)
-            {
-                try a.divide(&b);
-                try b.divide(&a);
-            }
             // One half's sum crosses the link while the GPU has a part of the other half's work.
             for (0..w.layers.len) |i| {
                 const last = i + 1 == w.layers.len;
@@ -340,20 +335,10 @@ const Flow = struct {
     /// What becomes of the GPU's time while a sum is on the link: it waits, it reads what it needs next, or it has other rows' work.
     link: enum { waits, reads, hops },
     x: streams.Streams,
-    /// Separate halves only. Each rank carries just its rows of x, while the
-    /// sublayer input in ready.x has every row, in the original order.
-    owner: ?Owner = null,
     /// Takes what each layer's cache takes.
     made: ?*start.Begun = null,
     /// The next layer hands over what is built once it has the launch that reads the last sum; `late`, whose rows are written then.
     due: ?struct { late: ?*const start.Begun = null } = null,
-
-    const Owner = struct {
-        part: own_rows.Part,
-        peer: *Flow,
-        next: ?union(enum) { attention: usize, feed: usize } = .{ .attention = 0 },
-        ready: ?fast.hc.Entered = null,
-    };
 
     fn init(g: *Graph, w: *const Trunk.Weights, r: *const run.Run, c: *Ctx, rows: facts.Rows, open: []A, in: Input, link: @FieldType(Flow, "link")) !Flow {
         const cfg = w.cfg;
@@ -496,59 +481,7 @@ const Flow = struct {
         return engram.rowOf(lg, t, try lg.reshape(try lg.sliceAxis(f.found, 0, n, n + 1), shape(f.found)[1..]), f.dt);
     }
 
-    /// Keep every token id for the caches. Only the table vectors and the
-    /// silence mask that enter the residual streams follow the owner.
-    fn divide(f: *Flow, other: *Flow) !void {
-        const part = own_rows.Part.of(f.c.tp, @intCast(f.rows.tokens.len));
-        f.owner = .{ .part = part, .peer = other };
-        f.rows.own_rows = true;
-        if (f.found.ctx != null) f.found = try part.local(f.g, f.found, 1);
-        f.silent = try part.local(f.g, f.silent, 0);
-        var lg = f.g.scope();
-        defer lg.deinit();
-        // pass borrows the norm. Keep the one owned by the forward graph.
-        try f.pass(.{
-            .h = try part.local(&lg, f.x.h, 0),
-            .gates = try part.local(&lg, f.x.gates, 0),
-            .y = try part.local(&lg, f.x.y, 0),
-            .norm = f.x.norm,
-        });
-    }
-
-    /// The other half hands over its gate/up or attention values before
-    /// calling here. Start this half's exchange before that half's down or
-    /// out runs. Even if a local kernel declined, both ranks send in the same
-    /// order. At the ends of the pipeline a half may have to start itself.
-    fn prepare(f: *Flow) !void {
-        const o = f.owner orelse return;
-        const next = o.next orelse return;
-        std.debug.assert(o.ready == null);
-        var lg = f.g.scope();
-        defer lg.deinit();
-        var state = f.x;
-        const site = switch (next) {
-            .attention => |i| site: {
-                state = try f.attentionState(&lg, i);
-                break :site &f.w.layers[i].attn_site;
-            },
-            .feed => |i| &f.w.layers[i].mlp_site,
-        };
-        const e = try streams.enter(&lg, state, site, streams.epsOf(f.w.cfg));
-        const all = try o.part.input(&lg, e.x);
-        f.owner.?.ready = .{ .x = try f.g.keep(all), .h = try f.g.keep(e.h), .gates = try f.g.keep(e.gates), .own = e.own };
-        f.owner.?.next = null;
-    }
-
-    fn takeInput(f: *Flow, lg: *Graph) !fast.hc.Entered {
-        try f.prepare();
-        const e = f.owner.?.ready.?;
-        f.owner.?.ready = null;
-        const in: fast.hc.Entered = .{ .x = try lg.keep(e.x), .h = try lg.keep(e.h), .gates = try lg.keep(e.gates), .own = e.own };
-        for ([_]A{ e.x, e.h, e.gates }) |x| f.g.drop(x);
-        return in;
-    }
-
-    /// Apply this layer's Engram table to the stream rows held here.
+    /// The streams in front of layer `i`'s attention, with its Engram table's row where it has one.
     fn attentionState(f: *Flow, lg: *Graph, i: usize) !streams.Streams {
         const eps = streams.epsOf(f.w.cfg);
         // A table's launch waits itself for one row's sum, not for more.
@@ -574,9 +507,9 @@ const Flow = struct {
         const eps = streams.epsOf(cfg);
         f.c.g = lg;
         f.c.layer = @intCast(i);
-        const h = if (f.owner == null) try f.attentionState(lg, i) else f.x;
+        const h = try f.attentionState(lg, i);
         var early = try attn.begin(cfg, &l.attention, lg, &f.rows, h, &l.attn_site, eps);
-        var a = if (early) |*e| e.first.a else if (f.owner != null) try f.takeInput(lg) else try streams.enter(lg, h, &l.attn_site, eps);
+        var a = if (early) |*e| e.first.a else try streams.enter(lg, h, &l.attn_site, eps);
         if (f.due) |due| {
             f.due = null;
             var all: [most_first]A = undefined;
@@ -598,16 +531,17 @@ const Flow = struct {
         const begun = if (early) |*e| e else null;
         const q = try attn.firstQuery(cfg, &l.attention, lg, &f.rows, a.x, begun);
         const long = try attn.Long.of(cfg, &l.attention, lg, &f.rows, a.x);
+        var abreast = try attn.Abreast.of(cfg, &l.attention, lg, &f.rows, a.x);
         var absorbed: ?A = null;
         if (l.attention.index) |*index| {
-            var raw = try index.key.times(lg, a.x);
+            var raw = if (abreast) |*s| s.raw else try index.key.times(lg, a.x);
             if (long) |*s| raw = try facts.after(lg, raw, &s.raw);
             if (q) |x| absorbed = try attn.absorbed(&l.attention, lg, &f.rows, x, raw);
-            var row = try indexer.indexRows(cfg, index, f.c, &f.rows, f.open[i * f.rows.users ..][0..f.rows.users], raw, absorbed);
+            var row = try indexer.indexRows(cfg, index, f.c, &f.rows, f.open[i * f.rows.users ..][0..f.rows.users], raw, absorbed, if (abreast) |*s| s.besideRows() else &.{});
             if (long) |*s| row = try facts.after(lg, row, &.{ s.low, s.own });
             f.beside.index[i] = try f.g.keep(row);
         }
-        var held = try attn.append(cfg, &l.attention, f.c, &f.rows, &f.beside, a.x, begun, q, if (long) |*s| s else null);
+        var held = try attn.append(cfg, &l.attention, f.c, &f.rows, &f.beside, a.x, begun, q, if (long) |*s| s else null, if (abreast) |*s| s else null);
         held.absorbed = absorbed;
         if (f.made) |b| for (&b.row[i], held.row) |*o, x| {
             o.* = lg.escape(x);
@@ -625,12 +559,7 @@ const Flow = struct {
         if (!tail) forms.ran(.layers, f.rows.tokens.len);
         if (tail) {
             f.rows = try f.rows.last(f.g);
-            if (f.owner) |o| {
-                a = .{ .x = try facts.lastOf(lg, a.x), .h = try o.part.last(lg, a.h), .gates = try o.part.last(lg, a.gates) };
-                f.owner = null;
-            } else {
-                a = .{ .x = try facts.lastOf(lg, a.x), .h = try facts.lastOf(lg, a.h), .gates = try facts.lastOf(lg, a.gates) };
-            }
+            a = .{ .x = try facts.lastOf(lg, a.x), .h = try facts.lastOf(lg, a.h), .gates = try facts.lastOf(lg, a.gates) };
         }
         var picked: ?A = null;
         // Use the start of the entire pass for both halves. A tail reads only the last token.
@@ -645,7 +574,6 @@ const Flow = struct {
             to[k] = lg.escape(p);
         };
         try f.pass(.{ .h = a.h, .gates = a.gates, .y = read, .norm = l.attn_out, .waits = f.waits(), .own = a.own });
-        if (f.owner) |*o| o.next = .{ .feed = i };
     }
 
     fn feedForwardIn(f: *Flow, lg: *Graph, i: usize) !void {
@@ -653,7 +581,7 @@ const Flow = struct {
         const l = &f.w.layers[i];
         const eps = streams.epsOf(cfg);
         f.x.large = f.rows.large;
-        var m = if (f.owner != null) try f.takeInput(lg) else try streams.enter(lg, f.x, &l.mlp_site, eps);
+        var m = try streams.enter(lg, f.x, &l.mlp_site, eps);
         m.x = try f.withProduct(lg, i, 1, m.x);
         const next = if (i + 1 == f.w.layers.len) null else f.w.layers[i + 1].attention.next(f.rows.tokens.len);
         const y = switch (l.mlp) {
@@ -665,7 +593,6 @@ const Flow = struct {
         };
         const captured = std.mem.indexOfScalar(u32, f.r.capture_layers, @intCast(i)) != null;
         try f.pass(.{ .h = m.h, .gates = m.gates, .y = y, .norm = l.mlp_out, .waits = f.waits(), .own = m.own and !captured });
-        if (f.owner) |*o| o.next = .{ .attention = i + 1 };
         if (captured) {
             try f.r.capture(f.g, @intCast(i), try lg.reshape(try streams.settle(lg, f.x, streams.epsOf(cfg)), &.{ f.r.slots, f.r.rows, @intCast(cfg.hc_mult), @intCast(cfg.hidden_size) }));
         }
@@ -743,10 +670,6 @@ const Flow = struct {
     /// The ranks' sum of `part`, for the GPU, which makes `own`. `next` are the matrices it needs behind the sum.
     fn sum(f: *const Flow, g: *Graph, part: A, own: A, next: ?[3]A) !A {
         if (!f.c.tp.active()) return part;
-        if (f.owner) |o| {
-            try o.peer.prepare();
-            return o.part.sum(g, part);
-        }
         const full = try f.c.tp.allSum(g, part);
         if (f.link == .hops) return facts.hop(g, full);
         if (f.waits()) {
@@ -763,7 +686,7 @@ const Flow = struct {
 
     /// What expert layer `i` has for a pass whose ranks add the latent rows. Null: they add the finished ones.
     fn wholeOf(f: *const Flow, i: usize) ?*const latent_sum.Whole {
-        if (f.w.wholes.len == 0 or f.rows.tokens.len < latent_sum.least or f.link == .hops or f.owner != null) return null;
+        if (f.w.wholes.len == 0 or f.rows.tokens.len < latent_sum.least or f.link == .hops) return null;
         return if (f.w.wholes[i]) |*whole| whole else null;
     }
 

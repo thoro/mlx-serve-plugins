@@ -12,6 +12,8 @@ const drawing = @import("drawn.zig");
 const forms = @import("forms.zig");
 const fast = @import("fast/fast.zig");
 const gap = @import("gap.zig");
+const indexer = @import("indexer.zig");
+const engram = @import("engram.zig");
 const start = @import("start.zig");
 const trial = @import("trial.zig");
 const weights = @import("weights.zig");
@@ -292,9 +294,16 @@ fn draftsEach(requests: usize, most: u32) u32 {
     return @min(most, @as(u32, @intCast(draft_rows / requests)));
 }
 
+/// Behind a round's drafts the next round's cached index rows and Engram ids go to the GPU before the drafts are read (`Rounds.prepare`). Only
+/// tests turn them off.
+pub var open_ahead = true;
+pub var histories_ahead = true;
+
 pub const Rounds = struct {
     a: std.mem.Allocator,
     s: mlx.mlx_stream,
+    shared: *const kit.bases.block.Shared,
+    prepared: trial.Prepared = .{},
     d: drafter.Drafter,
     t: drafter.Target,
     /// The model and its table's forward, which calls `remember`.
@@ -1042,6 +1051,63 @@ pub const Rounds = struct {
         r.batch = .{ .round = r.counts.all.rounds, .left = asked.n, .saved = c.save(g) };
     }
 
+    /// The last round already submitted the drafts. These cache reads need only the new call's
+    /// slots and positions. The drafter's depth, stops and prices can only shorten each block.
+    fn prepare(r: *Rounds, g: *Graph, fs: []const abi.Forward, lanes: []const Lane, depth: usize) !void {
+        var caches: [max_users]abi.Handle = undefined;
+        var at: [max_users]u32 = undefined;
+        var starts: [max_users + 1]u32 = undefined;
+        starts[0] = 0;
+        var widest: u32 = 0;
+        for (fs, lanes, 0..) |*f, *l, u| {
+            caches[u] = f.caches.slice()[0];
+            at[u] = l.at;
+            const n = 1 + if (l.ahead) @min(l.n, @as(u32, @intCast(depth))) else l.n;
+            starts[u + 1] = starts[u] + n;
+            widest = @max(widest, n);
+        }
+        const c: kit.bases.block.Ctx = .{
+            .g = g,
+            .mode = .batched_rows,
+            .slots = @intCast(fs.len),
+            .rows = @intCast(widest),
+            .caches = caches[0..fs.len],
+            .positions = at[0..fs.len],
+            .cache_ops = fs[0].cache_ops,
+            .shared = r.shared,
+            .tp = r.t.tp,
+        };
+        if (open_ahead) {
+            const xs = try indexer.openRows(r.t.cfg, &c, starts[0 .. fs.len + 1]);
+            r.side.open_rows = xs;
+            try @import("rows.zig").handOver(g, xs, .{});
+            for (xs) |x| r.prepared.open_made += @intFromBool(x.ctx != null);
+        }
+        if (histories_ahead and r.t.cfg.engram_layer_ids.len > 0) {
+            const xs = try g.a.alloc(A, fs.len);
+            r.side.histories = xs;
+            for (xs, 0..) |*x, u| x.* = try engram.history(g, r.t.cfg, &c, u, null);
+            try ops.asyncMany(xs);
+            r.prepared.history_made = xs.len;
+        }
+    }
+
+    /// Release surplus rows before the first append. A contiguous slice can still share its cache.
+    fn trim(g: anytype, xs: []A, lanes: []const Lane) usize {
+        var dropped: usize = 0;
+        for (lanes, 0..) |*l, u| {
+            if (indexer.finishes(l.at, 1 + l.n)) continue;
+            var i = u;
+            while (i < xs.len) : (i += lanes.len) {
+                if (xs[i].ctx == null) continue;
+                g.drop(xs[i]);
+                xs[i] = .{};
+                dropped += 1;
+            }
+        }
+        return dropped;
+    }
+
     /// The greedy chain alone prices the width. Layer zero already reads
     /// the drawn words. Even with the start disabled keep its shape fixed:
     /// running it narrower can round the same row differently.
@@ -1050,7 +1116,8 @@ pub const Rounds = struct {
         defer g.deinit();
         var all: [max_users]Lane = undefined;
         const lanes = all[0..fs.len];
-        defer trial.ended(r.t.tp.rank, lanes, outs);
+        r.prepared = .{};
+        defer trial.ended(r.t.tp.rank, lanes, outs, r.prepared);
         const began = r.trace.begin(fs.len);
         var asked: Asked = .{};
         r.plan(fs, lanes, fs.len == 1 or !r.resting(fs), &asked);
@@ -1060,18 +1127,35 @@ pub const Rounds = struct {
         const before = if (fs.len > gap.most_users) try r.held(&g, &asked, &rows) else null;
         const draws = before orelse try r.proposals(&g, &asked, small);
         const early = gap.on(fs.len) and small;
-        var wide: [gap.most_users]Lane = undefined;
-        if (!early) {
-            if (small) @memcpy(wide[0..fs.len], lanes);
-            try r.settle(fs, lanes, &asked);
-            try draws.replace(asked.lanes[0..asked.n]);
-        }
-        const hidden = if (small) blk: {
+        const hidden = blk: {
+            var cache = g.scope();
+            defer cache.deinit();
+            defer {
+                if (r.side.open_rows) |xs| cache.a.free(xs);
+                if (r.side.histories) |xs| cache.a.free(xs);
+                r.side.open_rows = null;
+                r.side.histories = null;
+            }
+            if (before != null and @import("trunk.zig").submits and (open_ahead or histories_ahead))
+                try r.prepare(&cache, fs, lanes, draws.depth);
+            var wide: [gap.most_users]Lane = undefined;
+            if (!early) {
+                if (small) @memcpy(wide[0..fs.len], lanes);
+                try r.settle(fs, lanes, &asked);
+                try draws.replace(asked.lanes[0..asked.n]);
+            }
+            if (!small) {
+                const dropped = if (r.side.open_rows) |xs| trim(&cache, xs, lanes) else 0;
+                const x = try r.read(&g, fs, lanes, false, null);
+                r.prepared.open_used = r.prepared.open_made - dropped;
+                r.prepared.history_used = r.prepared.history_made;
+                break :blk x;
+            }
             var later: Later = .{ .r = r, .fs = fs, .lanes = lanes, .asked = &asked, .draws = &draws, .early = early };
             const x = try r.read(&g, fs, if (early) lanes else wide[0..fs.len], false, &later);
             r.counts.all.taken += @intFromBool(early);
             break :blk x;
-        } else try r.read(&g, fs, lanes, false, null);
+        };
         const picks = try drawing.verify(&g, r.t.tp, &draws, fs, lanes, try r.t.head.logits(&g, hidden));
         const reserve = small and for (fs) |*f| {
             if (f.draft_temperature == 0) break false;
@@ -1390,6 +1474,33 @@ pub fn Hooks(comptime of: fn (*anyopaque) ?*Rounds) type {
             return .ok;
         }
     };
+}
+
+test "hy41_tp prepared: every planned and settled width keeps exactly the required index rows" {
+    var graph = struct {
+        drops: usize = 0,
+        fn drop(self: *@This(), _: A) void {
+            self.drops += 1;
+        }
+    }{};
+    var cases: usize = 0;
+    for (0..config.pool) |p| {
+        const at: u32 = @intCast(p);
+        for (1..abi.max_round_tokens + 1) |planned| {
+            const made = indexer.finishes(at, @intCast(planned));
+            for (1..planned + 1) |actual| {
+                var xs = [_]A{if (made) .{ .ctx = &graph } else .{}};
+                const lane: Lane = .{ .slot = 0, .at = at, .n = @intCast(actual - 1) };
+                const dropped = Rounds.trim(&graph, &xs, &.{lane});
+                const want = p != 0 and p + actual >= config.pool;
+                try std.testing.expectEqual(want, xs[0].ctx != null);
+                try std.testing.expectEqual(@as(usize, @intFromBool(made and !want)), dropped);
+                cases += 1;
+            }
+        }
+    }
+    try std.testing.expectEqual(2112, cases);
+    try std.testing.expectEqual(91, graph.drops);
 }
 
 test "hy41_tp: a draft counts as its confidences say, a copied token as often as such have stayed" {
@@ -1775,7 +1886,7 @@ test "hy41_tp BF16 head: a real pick and draft share the switch, a lone step kee
     const two = try g.zeros(&.{ 2, 3072 }, .bfloat16);
     const kv = try g.zeros(&.{ 1, 576 }, .bfloat16);
     const first = try g.fromSlice(i32, &.{7}, &.{1});
-    for ([_]u32{ 0, 8, 0 }) |mask| {
+    for ([_]u32{ 0, 1 << 5, 1 << 6, 0 }) |mask| {
         try std.testing.expect(trial.pass(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, mask }, 0, 7));
         const before = forms.heads;
         try ops.eval(try r.picked(&g, &f, one));
@@ -1783,7 +1894,7 @@ test "hy41_tp BF16 head: a real pick and draft share the switch, a lone step kee
         try ops.eval(try r.picked(&g, &f, two));
         const d = try drafter.draft(&r.d, &r.t, &g, &.{.{ .past = 1, .hidden = one, .history = &.{kv} }}, first, 3);
         try ops.eval(d.ids);
-        const use = mask == 8 and fast.ready(g.s);
+        const use = mask == 1 << 6 and fast.ready(g.s);
         try std.testing.expectEqual(before.codes + @as(u64, if (use) 1 else 3), forms.heads.codes);
         try std.testing.expectEqual(before.expanded + @as(u64, if (use) 2 else 0), forms.heads.expanded);
     }

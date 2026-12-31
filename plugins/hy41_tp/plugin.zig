@@ -90,7 +90,7 @@ pub const Model = struct {
             if (once > 0) "in one launch" else "each for itself",
             if (once > 0) once else @as(c_int, fast.experts.max_rows),
         });
-        if (e.lossless != null) kit.log.info("hy41_tp: not on this pack: vectors for 5 rows of one request, latent rows on the link for a prompt of 385 to 959 (1.1 GB more a Mac); trial bits 3, 8 and 11 change nothing\n", .{});
+        if (e.lossless != null) kit.log.info("hy41_tp: not on this pack: vectors for 5 rows of one request, latent rows on the link for a prompt of 385 to 959 (1.1 GB more a Mac); the trial's bf16_head changes nothing\n", .{});
     }
 
     /// Has Metal compile the kernels that one row's step launches with its lengths as constants: here, and in no reply. Where it cannot, such steps keep
@@ -181,6 +181,7 @@ pub const Model = struct {
         m.rounds = .{
             .a = gpa,
             .s = m.base.s,
+            .shared = &m.base.shared,
             .d = d,
             .t = .{ .cfg = w.cfg, .embed = w.embed, .head = w.head, .turns = w.turns, .tp = m.base.tp },
             .model = m,
@@ -355,7 +356,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
     if (copies.latent != .unused and !held.lossless) kit.log.info("hy41_tp: the shared expert whole, for a prompt's sums of latent rows: {t}, {d} MB\n", .{ copies.latent, m.latent / 1_000_000 });
     if (m.base.weights.head.bits == 0 and kit.mlx_ops.dtype(m.base.weights.head.w) == .bfloat16) {
         kit.log.info("hy41_tp: BF16 vocabulary head from pack, +0 MB\n", .{});
-    } else kit.log.info("hy41_tp: BF16 vocabulary head beside codes (trial bit 3): {t}, +{d} MB\n", .{ copies.bf16, if (copies.bf16 == .on) held.expanded / 1_000_000 else 0 });
+    } else kit.log.info("hy41_tp: BF16 vocabulary head beside codes (trial bit 6): {t}, +{d} MB\n", .{ copies.bf16, if (copies.bf16 == .on) held.expanded / 1_000_000 else 0 });
     return m;
 }
 

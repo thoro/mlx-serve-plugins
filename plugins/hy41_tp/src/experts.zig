@@ -145,13 +145,12 @@ pub fn experts(g: *Graph, cfg: *const Config, m: *const Experts, x: A, batch: *c
     const to = try picksOf(g, cfg, m, x, batch);
     if (m.lossless) |*banks| {
         const in = try fast.experts.front(g, try m.latent.times(g, x), try m.shared.times(g, x), to);
-        if (try fast.expert12.joined(g, banks, in.low, in.beside, in.to, .{ .apart = apart, .limit = cfg.swiglu_limit, .submit_gate = batch.own_rows })) |sum|
+        if (try fast.expert12.joined(g, banks, in.low, in.beside, in.to, .{ .apart = apart, .limit = cfg.swiglu_limit })) |sum|
             return try m.close.codes().ringing(g, sum) orelse try m.close.times(g, sum);
         declined.note(.experts, fast.expert12.refusal(g.s, banks, in.low, in.to.ids, in.to.weights));
         return m.close.times(g, try unpackedSum(g, banks, &in, cfg.swiglu_limit));
     }
-    var w = m.codes(cfg.swiglu_limit);
-    w.submit_gate = batch.own_rows;
+    const w = m.codes(cfg.swiglu_limit);
     if (try fast.experts.half(g, &w, x, to, apart)) |y| return y;
     declined.note(.experts, fast.experts.refusal(g.s, &w, x, to.ids, to.weights));
     const beside = try m.shared.times(g, x);

@@ -57,32 +57,34 @@ pub fn finishes(at: u32, n: u32) bool {
 /// For each layer, for each user, the first index rows `[before, width]` of the group that was open and that the user's rows finish; nothing
 /// where they finish none. They are copies, for a forward to make before its first append: MLX writes a cache in place only once every read of
 /// it has ended, and the append comes many layers later. The slice is the graph's allocator's.
-pub fn openRows(cfg: *const Config, c: *const Ctx, rows: *const Rows) ![]A {
+/// `starts` gives the row boundaries, either planned or settled.
+pub fn openRows(cfg: *const Config, c: *const Ctx, starts: []const u32) ![]A {
     const g = c.g;
-    const out = try g.a.alloc(A, cfg.num_hidden_layers * rows.users);
+    const users = starts.len - 1;
+    const out = try g.a.alloc(A, cfg.num_hidden_layers * users);
     errdefer g.a.free(out);
     @memset(out, .{});
     var lg = g.scope();
     defer lg.deinit();
     const width: c_int = @intCast(cfg.index_head_dim);
-    for (c.caches[0..rows.users], c.positions, 0..) |cache, at, u| {
+    for (c.caches[0..users], c.positions, 0..) |cache, at, u| {
         const before: c_int = @intCast(at % pool);
-        if (!finishes(at, rows.count(u))) continue;
+        if (!finishes(at, starts[u + 1] - starts[u])) continue;
         for (0..cfg.num_hidden_layers) |i| if (cfg.indexed(i)) {
             var view = try kv.view(c, cache, @intCast(cfg.keeper(i)));
             defer kv.release(c, &view);
             const held: A = .{ .ctx = view.v.ctx };
             const sh = shape(held);
             const last = try lg.reshape(try lg.slice(held, &.{ 0, 0, sh[2] - before, sh[3] - width }, sh), &.{ before, width });
-            out[i * rows.users + u] = try g.keep(try lg.contiguous(last));
+            out[i * users + u] = try g.keep(try lg.contiguous(last));
         };
     }
     return out;
 }
 
 /// The index rows `[rows, width]` from `key`'s product `raw` of the layer input; `open` is this layer's part of `openRows`. The launch waits for
-/// `behind`.
-pub fn indexRows(cfg: *const Config, m: *const Indexer, c: *const Ctx, rows: *const Rows, open: []const A, raw: A, behind: ?A) !A {
+/// `behind`. Those of `abreast` and the launches run side by side, and each is there once all are.
+pub fn indexRows(cfg: *const Config, m: *const Indexer, c: *const Ctx, rows: *const Rows, open: []const A, raw: A, behind: ?A, abreast: []A) !A {
     const g = c.g;
     // A row's place counts from the first token of the group its user's rows begin in.
     const tokens = try rows.seated(g);
@@ -100,6 +102,13 @@ pub fn indexRows(cfg: *const Config, m: *const Indexer, c: *const Ctx, rows: *co
             for (each, opened, p.first..) |*e, before, u| e.* = try pooled(g, &m.pooling, try rows.of(g, raw, u), before, try rows.of(g, rows.group, u), cfg.rms_norm_eps);
             break :plain try g.concat(each, 0);
         };
+    }
+    if (abreast.len > 0) {
+        const all = try std.mem.concat(g.a, A, &.{ abreast, out });
+        defer g.a.free(all);
+        try facts.together(g, all, &.{});
+        @memcpy(abreast, all[0..abreast.len]);
+        @memcpy(out, all[abreast.len..]);
     }
     return g.concat(out, 0);
 }
@@ -140,15 +149,37 @@ pub fn sharesRound(rows: *const Rows) bool {
     return scores >= round_least;
 }
 
+/// What `picks` gives. With `own`, this rank's, both ranks' are on the link until `landed`.
+pub const Picks = struct {
+    ids: A,
+    own: ?A = null,
+    rows: usize,
+
+    /// The GPU waits for the other rank's only behind `first`.
+    pub fn landed(p: *const Picks, g: *Graph, first: []const A) !A {
+        const own = p.own orelse return p.ids;
+        return unpad(g, try facts.landedBehind(g, p.ids, own, if (first.len > 0) first else &.{own}), p.rows);
+    }
+};
+
+/// The products that the picks' scores read: of the normed query latents `q_low` and of the layer input `x`.
+pub const Asked = struct {
+    q: A,
+    share: A,
+
+    pub fn of(m: *const Indexer, g: *Graph, x: A, q_low: A) !Asked {
+        return .{ .q = try m.query.times(g, q_low), .share = try m.heads.times(g, x) };
+    }
+};
+
 /// The groups each row reads beside its own, i32 `[rows, best]`, ascending, -1 behind them where it has fewer; null while no row has more than
-/// it may read. `caches` hold the users' index rows, `q_low` the attention's normed query latents. `behind`: of one
-/// user, whose cache is read behind the two products, so that its append runs beside them (`attention.Long`).
+/// it may read. `caches` hold the users' index rows. `behind`: of one user, whose cache is read behind the two products, so that its append
+/// runs beside them (`attention.Long`).
 /// For one part of a long prompt, and for a round of long chats, `split` gives the pair that will pick its rows and exchange the IDs.
-pub fn picks(cfg: *const Config, m: *const Indexer, g: *Graph, rows: *const Rows, caches: []const A, x: A, q_low: A, behind: bool, split: ?weights.Tp) !?A {
+pub fn picks(cfg: *const Config, g: *Graph, rows: *const Rows, caches: []const A, asked: *const Asked, behind: bool, split: ?weights.Tp) !Picks {
     const best = cfg.index_topk / pool - 1;
-    if (!picking(cfg, rows)) return null;
-    const q = try m.query.times(g, q_low);
-    const share = try m.heads.times(g, x);
+    std.debug.assert(picking(cfg, rows));
+    const q, const share = .{ asked.q, asked.share };
     const tied = [1]A{if (behind) try facts.after(g, caches[0], &.{ q, share }) else .{}};
     const index = if (behind) &tied else caches;
     if (split) |tp| {
@@ -157,8 +188,7 @@ pub fn picks(cfg: *const Config, m: *const Indexer, g: *Graph, rows: *const Rows
         if (rows.users > 1) round_shares += 1;
         // This exchange is required on both ranks, even when the local kernel declined.
         // The attention sum depends on the returned IDs. No separate wait on the host.
-        const all = try weights.exchanged(g, tp, part);
-        return try unpad(g, try facts.landed(g, all, part, part), rows.tokens.len);
+        return .{ .ids = try weights.exchanged(g, tp, part), .own = part, .rows = rows.tokens.len };
     }
     const tokens = try rows.seated(g);
     defer g.a.free(tokens);
@@ -168,7 +198,7 @@ pub fn picks(cfg: *const Config, m: *const Indexer, g: *Graph, rows: *const Rows
         const p = rows.part(i);
         o.* = try together(g, try p.of(g, q), try p.of(g, share), index[p.first..p.last], tokens[p.from..p.to], try p.of(g, rows.indexed), best);
     }
-    return try g.concat(out, 0);
+    return .{ .ids = try g.concat(out, 0), .rows = rows.tokens.len };
 }
 
 /// The picks of the rows `tokens` of at most as many users as a launch reads. `index` holds those users' caches, and a token names its own there.
