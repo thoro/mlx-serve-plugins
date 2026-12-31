@@ -253,7 +253,7 @@ pub fn hashedAtOnce(g: *Graph, tables: []const Table, heads: [2]u32, id: A, past
 }
 
 /// This rank's bytes of every table for the tokens of `lookup`, `[tables, rows, own heads, width + 2]`.
-fn bytes(g: *Graph, cfg: *const Config, c: *const Ctx, tables: []const Table, ids: A, held: ?A, past: ?[back]u32, histories: ?[]const A) !A {
+fn bytes(g: *Graph, cfg: *const Config, c: *const Ctx, tables: []const Table, ids: A, held: ?A, past: ?[back]u32, histories: ?[]const A, hashes: []A) !A {
     const heads = ownHeads(c.tp, cfg.hashHeads());
     // Made once: a second slice of the cache would keep the layer's append from writing in place.
     const lone: ?A = if (held == null and shape(ids)[0] == 1 and shape(ids)[1] == 1) try history(g, cfg, c, 0, past) else null;
@@ -268,8 +268,9 @@ fn bytes(g: *Graph, cfg: *const Config, c: *const Ctx, tables: []const Table, id
     const all = try g.concat(lines, 0);
     const read = try g.a.alloc(A, tables.len);
     defer g.a.free(read);
-    for (tables, read) |*t, *x| {
+    for (tables, read, 0..) |*t, *x, i| {
         const every = try hashed(g, t, all);
+        if (hashes.len != 0) hashes[i] = every;
         x.* = try bytesOf(g, t, if (held) |h| try g.take(every, h, 0) else every, heads);
     }
     return g.concat(read, 0);
@@ -279,8 +280,8 @@ fn bytes(g: *Graph, cfg: *const Config, c: *const Ctx, tables: []const Table, id
 /// `past`: the ids of the two tokens before a single one, where the host knows them.
 /// With `open` the ranks begin to exchange them here, and `open` goes to the GPU in the same call.
 /// `histories` holds the previous ids for a sampled group in this forward's slot order.
-pub fn lookup(g: *Graph, cfg: *const Config, c: *const Ctx, tables: []const Table, ids: A, held: ?A, past: ?[back]u32, open: ?[]const A, histories: ?[]const A) !A {
-    const own = try bytes(g, cfg, c, tables, ids, held, past, histories);
+pub fn lookup(g: *Graph, cfg: *const Config, c: *const Ctx, tables: []const Table, ids: A, held: ?A, past: ?[back]u32, open: ?[]const A, histories: ?[]const A, hashes: []A) !A {
+    const own = try bytes(g, cfg, c, tables, ids, held, past, histories, hashes);
     const found = if (open) |xs| found: {
         const both = try weights.exchanged(g, c.tp, own);
         // Not what the GPU makes of them: its queue would wait there for the other rank.

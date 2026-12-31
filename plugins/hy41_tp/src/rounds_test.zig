@@ -202,7 +202,6 @@ const Run = struct {
             const x = try own.records.getOrPutValue(own.a, slot, .{});
             x.value_ptr.* = .{ .gain = .{ .read = 4e6, .kept = 3e6, .rounds = 1e6 } };
             x.value_ptr.other.gain = x.value_ptr.gain;
-            x.value_ptr.few.gain = x.value_ptr.gain;
         }
     }
 

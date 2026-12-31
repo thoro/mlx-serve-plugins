@@ -147,25 +147,15 @@ const Record = struct {
     broken: bool = false,
     tally: start.Tally = .{},
     rule: Prices = .classic,
-    other: History = .{},
-    few: History = .{},
+    other: struct { gain: Gain = .{}, rest: u32 = 0, wait: u32 = rest_rounds } = .{},
 
-    const History = struct { gain: Gain = .{}, rest: u32 = 0, wait: u32 = rest_rounds };
-
-    /// Only the draft history depends on prices. Keep the two alternatives' histories
-    /// separate when a mask changes on the same boundary as a move across eight users.
+    /// A request can cross the boundary in either direction. Only its draft history depends on the price table.
     fn turn(r: *Record, to: Prices) void {
         if (to == r.rule) return;
-        if (r.rule != .classic) r.swapHistory(r.rule);
-        if (to != .classic) r.swapHistory(to);
+        std.mem.swap(Gain, &r.gain, &r.other.gain);
+        std.mem.swap(u32, &r.rest, &r.other.rest);
+        std.mem.swap(u32, &r.wait, &r.other.wait);
         r.rule = to;
-    }
-
-    fn swapHistory(r: *Record, rule: Prices) void {
-        const saved = if (rule == .few) &r.few else &r.other;
-        std.mem.swap(Gain, &r.gain, &saved.gain);
-        std.mem.swap(u32, &r.rest, &saved.rest);
-        std.mem.swap(u32, &r.wait, &saved.wait);
     }
 
     fn offer(r: *const Record, l: *const Lane) budget.Offer {
@@ -213,18 +203,6 @@ const trunk_ms = line(
     &.{ 13.1, 15.3, 18.6, 26.8, 34.1, 47.3, 70, 96, 110.9, 131.2, 140.5, 157.6 },
 );
 
-/// Trial bit 5, two to eight requests. Median start-to-start ms of types-172633.
-/// Plain rounds anchor 2, 4 and 8 rows. Fit the rest with the drafter below,
-/// preserving the steps at 9 and 33. After 37 rows interpolate to the 64-row step price.
-const few_ms = blk: {
-    var ms = line(
-        &.{ 1, 2, 4, 8, 9, 21, 32, 33, 37, 64, max_rows },
-        &.{ 11.5, 13, 16, 22.1, 25.4, 33.6, 39.5, 41.4, 42.8, step_ms[64], step_ms[max_rows] },
-    );
-    @memcpy(ms[64..], step_ms[64..]);
-    break :blk ms;
-};
-
 /// At tile boundaries the next row costs more than its neighbours. These prices exclude the drafter and chat history.
 const step_ms = line(
     &.{ 1, 2, 4, 8, 16, 32, 33, 48, 64, 65, 80, 81, 96, 97, 128, 129, 144, 145, 160, 176, 192, 256, 320, 384 },
@@ -244,21 +222,15 @@ fn line(comptime at: []const f32, comptime ms: []const f32) [max_rows + 1]f32 {
 }
 
 fn prices(users: usize) Prices {
-    if (users > 8) return .steps;
-    return if (users >= 2 and trial.fewPrices()) .few else .classic;
+    return if (users > 8) .steps else .classic;
 }
 
 const Prices = enum {
     classic,
     steps,
-    few,
 
     fn table(p: Prices) *const [max_rows + 1]f32 {
-        return switch (p) {
-            .classic => &trunk_ms,
-            .steps => &step_ms,
-            .few => &few_ms,
-        };
+        return if (p == .steps) &step_ms else &trunk_ms;
     }
 
     fn trunkMs(p: Prices, rows: f32) f32 {
@@ -268,14 +240,12 @@ const Prices = enum {
     fn drafterMs(p: Prices, requests: usize) f32 {
         if (requests == 0) return 0;
         if (p == .steps) return 3;
-        // The fit gives 2.2 ms at two. Four and eight cost the same at 17 to 21 rows.
-        if (p == .few) return 0.9 + 0.65 * @as(f32, @floatFromInt(@min(requests, 4)));
         return 4 + 0.4 * @as(f32, @floatFromInt(@min(requests, draft_rows / 7) - 1));
     }
 
     /// The same history is read at every candidate width, even without drafts.
     fn chatsMs(p: Prices, lanes: []const Lane) f32 {
-        if (p != .steps) return 0;
+        if (p == .classic) return 0;
         var tokens: f32 = 0;
         for (lanes) |*l| tokens += @floatFromInt(l.at);
         return 12.5e-6 * tokens;
@@ -1053,10 +1023,9 @@ pub const Rounds = struct {
 
     /// The last round already submitted the drafts. These cache reads need only the new call's
     /// slots and positions. The drafter's depth, stops and prices can only shorten each block.
-    fn prepare(r: *Rounds, g: *Graph, fs: []const abi.Forward, lanes: []const Lane, depth: usize) !void {
+    fn prepare(r: *Rounds, g: *Graph, fs: []const abi.Forward, lanes: []const Lane, depth: usize, starts: []u32) !void {
         var caches: [max_users]abi.Handle = undefined;
         var at: [max_users]u32 = undefined;
-        var starts: [max_users + 1]u32 = undefined;
         starts[0] = 0;
         var widest: u32 = 0;
         for (fs, lanes, 0..) |*f, *l, u| {
@@ -1078,7 +1047,7 @@ pub const Rounds = struct {
             .tp = r.t.tp,
         };
         if (open_ahead) {
-            const xs = try indexer.openRows(r.t.cfg, &c, starts[0 .. fs.len + 1]);
+            const xs = try indexer.openRows(r.t.cfg, &c, starts);
             r.side.open_rows = xs;
             try @import("rows.zig").handOver(g, xs, .{});
             for (xs) |x| r.prepared.open_made += @intFromBool(x.ctx != null);
@@ -1093,9 +1062,11 @@ pub const Rounds = struct {
     }
 
     /// Release surplus rows before the first append. A contiguous slice can still share its cache.
-    fn trim(g: anytype, xs: []A, lanes: []const Lane) usize {
+    fn trim(g: anytype, xs: []A, lanes: []const Lane, starts: []const u32) usize {
         var dropped: usize = 0;
         for (lanes, 0..) |*l, u| {
+            // A longer settled block could finish a group whose open rows we never prepared.
+            std.debug.assert(1 + l.n <= starts[u + 1] - starts[u]);
             if (indexer.finishes(l.at, 1 + l.n)) continue;
             var i = u;
             while (i < xs.len) : (i += lanes.len) {
@@ -1136,8 +1107,9 @@ pub const Rounds = struct {
                 r.side.open_rows = null;
                 r.side.histories = null;
             }
+            var starts: [max_users + 1]u32 = undefined;
             if (before != null and @import("trunk.zig").submits and (open_ahead or histories_ahead))
-                try r.prepare(&cache, fs, lanes, draws.depth);
+                try r.prepare(&cache, fs, lanes, draws.depth, starts[0 .. fs.len + 1]);
             var wide: [gap.most_users]Lane = undefined;
             if (!early) {
                 if (small) @memcpy(wide[0..fs.len], lanes);
@@ -1145,7 +1117,7 @@ pub const Rounds = struct {
                 try draws.replace(asked.lanes[0..asked.n]);
             }
             if (!small) {
-                const dropped = if (r.side.open_rows) |xs| trim(&cache, xs, lanes) else 0;
+                const dropped = if (r.side.open_rows) |xs| trim(&cache, xs, lanes, starts[0 .. fs.len + 1]) else 0;
                 const x = try r.read(&g, fs, lanes, false, null);
                 r.prepared.open_used = r.prepared.open_made - dropped;
                 r.prepared.history_used = r.prepared.history_made;
@@ -1337,7 +1309,7 @@ pub const Rounds = struct {
             const own = r.records.getOrPutValue(r.a, f.slots.slice()[0], .{}) catch return no("out of memory");
             if (own.value_ptr.broken) return no("a draft round of this request broke off");
         }
-        // Advance the mask only after validation, before selecting either a history or a price.
+        // Only a valid round advances the trial mask.
         trial.round(fs);
         const rule = prices(fs.len);
         for (fs) |*f| r.records.getPtr(f.slots.slice()[0]).?.turn(rule);
@@ -1491,7 +1463,7 @@ test "hy41_tp prepared: every planned and settled width keeps exactly the requir
             for (1..planned + 1) |actual| {
                 var xs = [_]A{if (made) .{ .ctx = &graph } else .{}};
                 const lane: Lane = .{ .slot = 0, .at = at, .n = @intCast(actual - 1) };
-                const dropped = Rounds.trim(&graph, &xs, &.{lane});
+                const dropped = Rounds.trim(&graph, &xs, &.{lane}, &.{ 0, @intCast(planned) });
                 const want = p != 0 and p + actual >= config.pool;
                 try std.testing.expectEqual(want, xs[0].ctx != null);
                 try std.testing.expectEqual(@as(usize, @intFromBool(made and !want)), dropped);
@@ -1654,89 +1626,6 @@ test "hy41_tp step prices: exact takes on random offers with each group size, co
     try std.testing.expect(different > 0);
 }
 
-test "hy41_tp few prices: plain and drafted rounds fit the medians and leave the other tables alone" {
-    const t = std.testing;
-    trial.load(true);
-    defer trial.load(false);
-    const ids = [_]u32{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, 1 << 5 };
-    for (2..9) |users| try t.expectEqual(Prices.classic, prices(users));
-    try t.expect(trial.pass(&ids, 0, ids.len));
-    try t.expectEqual(Prices.classic, prices(1));
-    for (2..9) |users| try t.expectEqual(Prices.few, prices(users));
-    for (9..max_users + 1) |users| try t.expectEqual(Prices.steps, prices(users));
-    for ([_]struct { usize, f32 }{ .{ 2, 13 }, .{ 4, 16 }, .{ 8, 22.1 } }) |x| {
-        try t.expectEqual(x[1], few_ms[x[0]]);
-    }
-    try t.expectEqual(0, Prices.few.drafterMs(0));
-    try t.expectEqual(0, Prices.few.chatsMs(&.{.{ .slot = 1, .at = 90000 }}));
-    for ([_]struct { usize, usize, f32 }{
-        .{ 2, 4, 18.39 },  .{ 2, 7, 22.35 },  .{ 2, 9, 27.93 },  .{ 2, 14, 30.52 },
-        .{ 4, 11, 30.16 }, .{ 4, 16, 33.72 }, .{ 4, 21, 36.85 }, .{ 8, 17, 34.59 },
-        .{ 8, 21, 36.83 }, .{ 8, 31, 42.18 }, .{ 8, 33, 44.90 }, .{ 8, 37, 46.35 },
-    }) |x| {
-        const rule = prices(x[0]);
-        try t.expectApproxEqAbs(x[2], rule.table()[x[1]] + rule.drafterMs(x[0]), 0.55);
-    }
-    for (few_ms[0..max_rows], few_ms[1..]) |a, b| try t.expect(b > a);
-    try t.expectEqualSlices(f32, step_ms[64..], few_ms[64..]);
-    trial.load(false);
-    try t.expectEqual(&trunk_ms, prices(8).table());
-    try t.expectApproxEqAbs(@as(f32, 6.8), prices(8).drafterMs(8), 0.0001);
-}
-
-test "hy41_tp few prices: the new mask selects history and draft counts together, even across eight and nine users" {
-    const t = std.testing;
-    var run = try Trial.init(9);
-    defer run.deinit();
-    var cfg: config.Config = undefined;
-    cfg.vocab_size = 100;
-    run.r.t.cfg = &cfg;
-    var fs: [9]abi.Forward = undefined;
-    for (&fs, run.lanes[0..9]) |*f, *l| f.* = .{
-        .mode = .verify,
-        .tokens = .of(&.{1}),
-        .rows = 1,
-        .slots = .of(@as(*const [1]u32, @ptrCast(&l.slot))),
-        .caches = .of(&.{null}),
-        .cache_ops = &kit.testing.cache_ops.For(kit.testing.cache_ops.Entry).ops,
-        .positions = .of(&.{0}),
-        .settles_round = true,
-    };
-    trial.load(true);
-    defer trial.load(false);
-    const ids = [_]u32{ 1, trial.magic[0], trial.magic[1], 1, 0, 3, 0, 32, 32 };
-    try t.expect(trial.pass(&ids, 0, ids.len));
-    for ([_]Prices{ .classic, .few, .steps, .classic, .few, .steps }, 0..) |rule, i| {
-        const n: usize = if (rule == .steps) 9 else 8;
-        if (i == 1) {
-            fs[0].rows = 2;
-            try t.expect(!run.r.served(fs[0..n]).isOk());
-            fs[0].rows = 1;
-        }
-        try t.expect(run.r.served(fs[0..n]).isOk());
-        const rec = run.first();
-        try t.expectEqual(rule, rec.rule);
-        const mark: u32 = @intCast(1 + i % 3);
-        try t.expectEqual(if (i < 3) @as(u32, 0) else mark, rec.rest);
-        if (i >= 3) {
-            try t.expectEqual(rest_rounds + mark, rec.wait);
-            try t.expectEqual(@as(f32, @floatFromInt(mark)), rec.gain.kept);
-        }
-        rec.rest = mark;
-        rec.wait = rest_rounds + mark;
-        rec.gain.kept = @floatFromInt(mark);
-        if (n != 8) continue;
-        for (run.lanes[0..n]) |*l| {
-            l.from = .drafter;
-            l.n = 1;
-            l.ids[1] = 2;
-            l.sure[0] = 0.26;
-        }
-        run.r.allocate(fs[0..n], run.lanes[0..n], n);
-        for (run.lanes[0..n]) |*l| try t.expectEqual(@as(u32, @intFromBool(rule == .classic)), l.n);
-    }
-}
-
 test "hy41_tp step prices: 28 requests keeping one of three drafts keep drafting by default" {
     const each: [28][2]u32 = @splat(.{ 3, 1 });
     try std.testing.expectEqual(null, try untilRest(&each));
@@ -1886,7 +1775,7 @@ test "hy41_tp BF16 head: a real pick and draft share the switch, a lone step kee
     const two = try g.zeros(&.{ 2, 3072 }, .bfloat16);
     const kv = try g.zeros(&.{ 1, 576 }, .bfloat16);
     const first = try g.fromSlice(i32, &.{7}, &.{1});
-    for ([_]u32{ 0, 1 << 5, 1 << 6, 0 }) |mask| {
+    for ([_]u32{ 0, 1 << 15, 1 << 6, 0 }) |mask| {
         try std.testing.expect(trial.pass(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, mask }, 0, 7));
         const before = forms.heads;
         try ops.eval(try r.picked(&g, &f, one));

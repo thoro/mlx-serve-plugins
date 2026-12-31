@@ -69,7 +69,7 @@ test "hy41_tp gpu router_wide: every width gives the float64 sums to F32's round
     }
 }
 
-test "hy41_tp gpu router_wide: without the lever a pass has today's picks and weights word for word, with it the same experts" {
+test "hy41_tp gpu router_wide: picks and weights keep their words on the plain path and the same experts on the matrix units" {
     try tk.needNax();
     var host = tk.Host.init(22);
     defer host.deinit();
@@ -90,12 +90,13 @@ test "hy41_tp gpu router_wide: without the lever a pass has today's picks and we
         m.bias = try g.fromSlice(f32, bias, &.{bank});
         const row = try tk.bf16Array(&g, x[0 .. rows * hidden], &.{ r, hidden });
         const plain = (try experts.route(&g, try ff.affinities(&g, m.router, try g.astype(row, .float32)), m.bias, 3.998)) orelse return error.Declined;
-        const served = rows >= wide.least and rows <= wide.most;
-        for ([_]bool{ false, true }) |on| {
-            try t.expectEqual(on and served, wide.takes(rows, on));
-            const to = try ff.route(&g, &cfg, &m, row, on);
+        const served = rows >= 22 and rows <= 384;
+        for ([_]bool{ false, true }) |large| {
+            const on = served and (rows <= 32 or large);
+            try t.expectEqual(on, wide.takes(rows, large));
+            const to = try ff.route(&g, &cfg, &m, row, large);
             const ids = try numbers(u32, to.ids);
-            if (!(on and served)) {
+            if (!on) {
                 try t.expectEqualSlices(u32, try numbers(u32, plain.ids), ids);
                 try t.expectEqualSlices(f32, try numbers(f32, plain.weights), try numbers(f32, to.weights));
                 continue;
@@ -110,10 +111,11 @@ test "hy41_tp gpu router_wide: without the lever a pass has today's picks and we
     }
 }
 
-test "hy41_tp router_wide: only larger groups use it, from 33 to 384 rows, and declines other numbers" {
-    for ([_]usize{ 1, 33, 128, 384 }) |rows| try t.expect(!wide.takes(rows, false));
-    for (1..5) |users| try t.expect(!wide.takes(128, forms.large(users)));
-    for ([_]struct { usize, bool }{ .{ 0, false }, .{ 1, false }, .{ 32, false }, .{ 33, true }, .{ 384, true }, .{ 385, false }, .{ 2048, false } }) |c| try t.expectEqual(c[1], wide.takes(c[0], true));
+test "hy41_tp router_wide: 9 to 21 join, all groups use tiles at 22 to 32, larger groups through 384" {
+    for (0..386) |r| {
+        try t.expectEqual(r > 8 and r <= 21, experts.joinedRoute(r));
+        for (1..7) |users| try t.expectEqual(r >= 22 and r <= (if (users <= 4) @as(usize, 32) else 384), wide.takes(r, forms.large(users)));
+    }
     var g = l.Graph.init(t.allocator, tk.stream());
     defer g.deinit();
     const router = try g.zeros(&.{ bank, hidden }, .bfloat16);
@@ -121,6 +123,55 @@ test "hy41_tp router_wide: only larger groups use it, from 33 to 384 rows, and d
     const none: ?l.Array = null;
     try t.expectEqual(none, try wide.affinities(&g, try g.astype(router, .float32), rows));
     try t.expectEqual(none, try wide.affinities(&g, router, try g.astype(rows, .float32)));
-    try t.expectEqual(none, try wide.affinities(&g, router, try g.zeros(&.{ 32, hidden }, .bfloat16)));
+    try t.expectEqual(none, try wide.affinities(&g, router, try g.zeros(&.{ 21, hidden }, .bfloat16)));
     try t.expectEqual(none, try wide.affinities(&g, try g.zeros(&.{ bank, 320 }, .bfloat16), try g.zeros(&.{ 40, 320 }, .bfloat16)));
+}
+
+test "hy41_tp gpu router_wide: router words through 21 and matrix unit sums from 22, checked against float64" {
+    try tk.needNax();
+    const saved = forms.probe;
+    defer forms.probe = saved;
+    var host = tk.Host.init(197);
+    defer host.deinit();
+    const w = try host.normal(bank * hidden, 0.02);
+    const x = try host.normal(32 * hidden, 1);
+    const bias = try host.normal(bank, 0.05);
+    var cfg: @import("../../config.zig").Config = undefined;
+    cfg.num_experts_per_tok = experts.topk;
+    cfg.routed_scaling_factor = 3.998;
+    for (17..33) |rows| {
+        errdefer std.debug.print("router {d} rows\n", .{rows});
+        var g = l.Graph.init(t.allocator, tk.stream());
+        defer g.deinit();
+        var m: ff.Experts = undefined;
+        m.narrow = try tk.bf16Array(&g, w, &.{ bank, hidden });
+        m.router = try g.astype(m.narrow.?, .float32);
+        m.bias = try g.fromSlice(f32, bias, &.{bank});
+        const row = try tk.bf16Array(&g, x[0 .. rows * hidden], &.{ @intCast(rows), hidden });
+        forms.probe = .{ .old = if (rows <= 21) .route else .wide };
+        const plain = try ff.route(&g, &cfg, &m, row, true);
+        try t.expectEqual(0, forms.probe.route + forms.probe.wide);
+        const old = try numbers(u32, plain.ids);
+        forms.probe = .{};
+        const to = try ff.route(&g, &cfg, &m, row, true);
+        try t.expectEqual(@as(usize, @intFromBool(rows <= 21)), forms.probe.route);
+        try t.expectEqual(@as(usize, @intFromBool(rows >= 22)), forms.probe.wide);
+        const ids = try numbers(u32, to.ids);
+        if (rows <= 21) {
+            try t.expectEqualSlices(u32, old, ids);
+            try t.expectEqualSlices(f32, try numbers(f32, plain.weights), try numbers(f32, to.weights));
+            for (try numbers(u32, to.twice.?), ids) |twice, id| try t.expectEqual(2 * id, twice);
+        } else {
+            const logits = (try wide.affinities(&g, m.narrow.?, row)) orelse return error.Declined;
+            try t.expectEqual(0, off(try numbers(f32, logits), w, x, &.{ 0, 16, rows - 1 }));
+            const want = (try experts.route(&g, logits, m.bias, 3.998)) orelse return error.Declined;
+            try t.expectEqualSlices(u32, try numbers(u32, want.ids), ids);
+            try t.expectEqualSlices(f32, try numbers(f32, want.weights), try numbers(f32, to.weights));
+            var other: usize = 0;
+            for (0..rows) |i| for (ids[i * experts.topk ..][0..experts.topk]) |e| {
+                other += @intFromBool(std.mem.indexOfScalar(u32, old[i * experts.topk ..][0..experts.topk], e) == null);
+            };
+            try t.expect(other <= 1);
+        }
+    }
 }

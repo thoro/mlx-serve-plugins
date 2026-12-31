@@ -30,6 +30,17 @@ pub const Form = union(enum) {
     }
 };
 
+/// Let a small target round use the eight-gate mix of a larger group.
+/// Form.of chooses sixteen slices throughout this interval.
+pub fn smallPairs(users: usize, rows: usize) bool {
+    return users >= 2 and users <= 4 and rows >= 17 and rows <= 40;
+}
+
+/// Short prompt passes use pairs on the same slices as the ordinary mix.
+pub fn promptPairs(rows: usize) bool {
+    return rows >= 128 and rows <= round_most;
+}
+
 /// The rows' streams and what the last sublayer adds to them: `h[i] + gates[4 + i] * rms_norm(y, norm)`.
 pub const Streams = struct {
     /// F32 `[R, 4, D]`.
@@ -229,6 +240,7 @@ pub fn enterBy(g: *Graph, x: Streams, site: *const Site, eps: Eps, by: Form) !En
                 placed += 1;
                 break :placed .{ x.h, (try l.launch(g, &place_kernel, &args, at, &ints, 1, .{parts}))[0] };
             } else try l.launch(g, if (unrolled) &mix_pairs_kernel[@intFromBool(slices == 4)] else &mix_kernel, &args, at, &ints, 2, .{ .{ sh, .float32 }, parts });
+            if (unrolled and r <= round_most) forms.launched(.pairs);
             const out = try l.launch(g, &close_kernel, &.{ mixed[1], mixed[0], e, site.scale, site.base, site.norm }, .{ .grid = .{ l.filled(r, 1, l.gpuCores()) * 256, 1, 1 }, .group = 256 }, &ints, 2, .{ rows, gates });
             return .{ .x = out[0], .gates = out[1], .h = mixed[0], .own = true };
         },
@@ -246,7 +258,9 @@ fn rowLaunch(comptime five: bool, g: *Graph, x: Streams, site: *const Site, e: A
     const at: l.Grid = .{ .grid = .{ cut.slices * cut.threads, l.filled(r, cut.slices, l.gpuCores()), 1 }, .group = cut.threads };
     const few: usize = @intCast(r);
     std.debug.assert(!x.waits or (!five and r <= forms.most_rows));
-    const again = forms.few(few);
+    // The same sums as row_kernel. At 9..16 the sum has already landed.
+    const extra = !five and d == 3072 and forms.extended(few, .streams);
+    const again = forms.few(few) or extra;
     if (x.waits) forms.ran(.waited, few);
     if (again) forms.ran(.twice, few);
     const kernel = if (five)
@@ -258,9 +272,11 @@ fn rowLaunch(comptime five: bool, g: *Graph, x: Streams, site: *const Site, e: A
     else
         &row_kernel;
     const outs = [_]l.Out{ .{ &.{ r, d }, .bfloat16 }, .{ &.{ r, 2 * mult }, .float32 }, .{ sh, .float32 }, .{ &.{ r * cut.slices, mix + 1 }, .float32 } };
-    return l.launch(g, kernel, &.{ x.y, x.norm, x.gates, x.h, e, site.mixes, site.scale, site.base, site.norm, counter }, at, &.{
+    const result = try l.launch(g, kernel, &.{ x.y, x.norm, x.gates, x.h, e, site.mixes, site.scale, site.base, site.norm, counter }, at, &.{
         .{ "D", d }, .{ "MIX", mix }, .{ "NT", cut.slices }, .{ "TPG", cut.threads },
     }, if (five) 5 else 4, if (five) outs ++ [_]l.Out{.{ &.{8}, .float32 }} else outs);
+    if (extra) forms.launched(.streams);
+    return result;
 }
 
 /// `enter` for one row that `refusal` serves, and the numbers which join products of five rows to one of `x` (`five.zig`), F32 `[8]`.

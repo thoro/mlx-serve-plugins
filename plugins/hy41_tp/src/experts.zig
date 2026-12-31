@@ -89,7 +89,11 @@ pub const Experts = struct {
 
     /// The router's numbers that `rows` rows read.
     fn routerOf(m: *const Experts, rows: usize) A {
-        return if (rows == 1) m.narrow orelse m.router else m.router;
+        if (rows == 1) return m.narrow orelse m.router;
+        if (fast.experts.joinedRoute(rows)) if (m.narrow) |w| {
+            if (@import("fast/launch.zig").is(w, .bfloat16, &.{ 512, 3072 })) return w;
+        };
+        return m.router;
     }
 
     pub fn codes(m: *const Experts, limit: f32) fast.experts.Weights {
@@ -140,6 +144,13 @@ fn picksOf(g: *Graph, cfg: *const Config, m: *const Experts, x: A, batch: *const
     return to;
 }
 
+/// One row per request, or 6 to 8 mixed rows in the single 4-bit bank.
+/// The integer limit check stays in wayOf. Keep the five-row counter separate.
+pub fn vectorBatch(w: *const fast.experts.Weights, users: usize, rows: usize) bool {
+    return users == rows or (users > 1 and rows >= 6 and rows <= fast.experts.vector_requests and
+        w.bits == 4 and w.blocks_only);
+}
+
 pub fn experts(g: *Graph, cfg: *const Config, m: *const Experts, x: A, batch: *const Rows) !A {
     const apart = batch.users == batch.tokens.len;
     const to = try picksOf(g, cfg, m, x, batch);
@@ -150,8 +161,9 @@ pub fn experts(g: *Graph, cfg: *const Config, m: *const Experts, x: A, batch: *c
         declined.note(.experts, fast.expert12.refusal(g.s, banks, in.low, in.to.ids, in.to.weights));
         return m.close.times(g, try unpackedSum(g, banks, &in, cfg.swiglu_limit));
     }
-    const w = m.codes(cfg.swiglu_limit);
-    if (try fast.experts.half(g, &w, x, to, apart)) |y| return y;
+    var w = m.codes(cfg.swiglu_limit);
+    if (batch.prompt) |p| w.prompt_rank = p.wholeRank(batch.tokens.len);
+    if (try fast.experts.half(g, &w, x, to, vectorBatch(&w, batch.users, batch.tokens.len))) |y| return y;
     declined.note(.experts, fast.experts.refusal(g.s, &w, x, to.ids, to.weights));
     const beside = try m.shared.times(g, x);
     const low = try fast.experts.behindShared(g, try m.latent.times(g, x), beside);
@@ -163,7 +175,7 @@ pub fn experts(g: *Graph, cfg: *const Config, m: *const Experts, x: A, batch: *c
 pub fn latent(g: *Graph, cfg: *const Config, m: *const Experts, whole: *const latent_sum.Whole, x: A, batch: *const Rows) !struct { part: A, inner: A } {
     const to = try picksOf(g, cfg, m, x, batch);
     const w = m.codes(cfg.swiglu_limit);
-    if (try fast.experts.latentHalf(g, &w, whole.other.codes(), x, to, batch.users == batch.tokens.len)) |y| return .{ .part = y[0], .inner = try whole.inner(g, y[1], y[2]) };
+    if (try fast.experts.latentHalf(g, &w, whole.other.codes(), x, to, vectorBatch(&w, batch.users, batch.tokens.len))) |y| return .{ .part = y[0], .inner = try whole.inner(g, y[1], y[2]) };
     declined.note(.experts, fast.experts.refusal(g.s, &w, x, to.ids, to.weights));
     const part = try routed(g, cfg, m, try m.latent.times(g, x), to);
     return .{ .part = part, .inner = try whole.inner(g, try gated(g, try m.shared.times(g, x)), try gated(g, try whole.other.times(g, x))) };
@@ -233,7 +245,7 @@ fn many(g: *Graph, m: *const Experts, x: A, rows: usize, large: bool) !?A {
 pub fn route(g: *Graph, cfg: *const Config, m: *const Experts, x: A, large: bool) !fast.experts.Route {
     const k: c_int = @intCast(cfg.num_experts_per_tok);
     const rows: usize = @intCast(shape(x)[0]);
-    if (k == fast.experts.topk and forms.few(rows)) if (m.narrow) |narrow| if (try fast.experts.routeRows(g, narrow, x, m.bias, cfg.routed_scaling_factor)) |to| {
+    if (k == fast.experts.topk and (forms.few(rows) or fast.experts.joinedRoute(rows))) if (m.narrow) |narrow| if (try fast.experts.routeRows(g, narrow, x, m.bias, cfg.routed_scaling_factor)) |to| {
         forms.ran(.routed, rows);
         return to;
     };
@@ -289,7 +301,7 @@ test "hy41_tp lossless: the load's log names the launch that every number of row
     try t.expectEqual(8704, most);
     var buf: [256]u8 = undefined;
     for ([_]struct { *const Experts, []const u8, []const u8 }{
-        .{ &coded, "1 to 5 few, 6 to 384 plan, 385 to 895 sorted, 896 to 8703 stream, 8704 to 8704 sorted", "1 to 8 few, 9 to 192 plan" },
+        .{ &coded, "1 to 5 few, 6 to 128 plan, 129 to 895 sorted, 896 to 8703 stream, 8704 to 8704 sorted", "1 to 8 few, 9 to 192 plan" },
         .{ &rows, "1 to 5 few, 6 to 384 plan, 385 to 8704 sorted", "1 to 8 few, 9 to 192 plan" },
         .{ &five, "1 to 5 few, 6 to 192 plan, 193 to 8704 mlx", "1 to 8 few, 9 to 192 plan" },
         .{ &lossless, "1 to 4 few, 5 to 384 plan, 385 to 8703 stream, 8704 to 8704 sorted", "1 to 8 few, 9 to 192 plan" },
@@ -298,7 +310,7 @@ test "hy41_tp lossless: the load's log names the launch that every number of row
         try t.expectEqualStrings(x[2], try x[0].ways(10, true, true, fast.experts.decode_rows, &buf));
         try t.expectEqualStrings("1 to 8704 mlx", try x[0].ways(10, false, false, most, &buf));
         // Vectors need a limit that is a whole number.
-        try t.expect(std.mem.startsWith(u8, try x[0].ways(9.5, true, false, 192, &buf), "1 to 192 plan"));
+        try t.expectEqualStrings(if (x[0] == &coded) "1 to 128 plan, 129 to 192 sorted" else "1 to 192 plan", try x[0].ways(9.5, true, false, 192, &buf));
     }
     var cfg: Config = undefined;
     cfg.num_experts_per_tok = fast.experts.topk;

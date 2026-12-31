@@ -15,6 +15,39 @@ pub fn few(rows: usize) bool {
     return rows > 1 and rows <= most_rows;
 }
 
+/// The last tile of the small 8-bit products and stream sums.
+pub const tile_rows = 16;
+const Path = enum { product, route, streams, native, head, attention, lanes, kv, wide, vectors, pairs };
+
+/// Compare one launch at a time with the previous implementation.
+pub const Probe = struct {
+    old: ?Path = null,
+    product: usize = 0,
+    route: usize = 0,
+    streams: usize = 0,
+    native: usize = 0,
+    head: usize = 0,
+    attention: usize = 0,
+    lanes: usize = 0,
+    kv: usize = 0,
+    wide: usize = 0,
+    vectors: usize = 0,
+    pairs: usize = 0,
+};
+pub var probe: Probe = .{};
+
+pub inline fn enabled(comptime path: Path) bool {
+    return !@import("builtin").is_test or probe.old != path;
+}
+
+pub inline fn extended(rows: usize, comptime path: Path) bool {
+    return rows > most_rows and rows <= tile_rows and enabled(path);
+}
+
+pub inline fn launched(comptime path: Path) void {
+    if (@import("builtin").is_test) @field(probe, @tagName(path)) += 1;
+}
+
 /// What passes of 2 to 8 rows launched. Totals of the process, whose GPU calls come from one thread; a test with two ranks looks at each alone.
 pub const Count = struct {
     /// By the rows that go behind layer 0.
@@ -88,7 +121,8 @@ pub fn tell(slot: u32) void {
 }
 
 test "hy41_tp forms: few rows and larger groups have distinct boundaries" {
-    for (0..10) |n| {
+    for (0..19) |n| {
+        inline for ([_]Path{ .product, .streams }) |path| try std.testing.expectEqual(n >= 9 and n <= 16, extended(n, path));
         try std.testing.expectEqual(n >= 2 and n <= 8, few(n));
         try std.testing.expectEqual(n > 4, large(n));
     }

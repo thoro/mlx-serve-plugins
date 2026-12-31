@@ -138,12 +138,14 @@ fn pooled(g: *Graph, w: *const fast.indexer.Weights, x: A, open: A, angles: A, e
 pub const least_scores = 300_000;
 /// Only a test changes it.
 pub var round_least: usize = least_scores;
-/// Layers whose picks crossed the link in a round.
+/// Layers whose picks crossed the link in a round, and in a prompt pass or a half of one.
 pub var round_shares: usize = 0;
+pub var prompt_shares: usize = 0;
 
-/// Whether the ranks share the picks of `rows`, a round of several requests. Both find the same: it hangs on the tokens' places alone.
+/// Whether the ranks share the picks of `rows`. Both ranks decide from the
+/// tokens' places and the number of users. A pass of up to eight rows for one request stays local.
 pub fn sharesRound(rows: *const Rows) bool {
-    if (rows.users < 2) return false;
+    if (rows.users < 2 and rows.tokens.len <= 8) return false;
     var scores: usize = 0;
     for (rows.tokens) |t| scores += t.at / pool;
     return scores >= round_least;
@@ -185,7 +187,7 @@ pub fn picks(cfg: *const Config, g: *Graph, rows: *const Rows, caches: []const A
     if (split) |tp| {
         std.debug.assert(tp.world_size == 2 and rows.tokens.len >= 2);
         const part = try owned(g, q, share, index, rows.tokens, rows.indexed, best, tp.rank);
-        if (rows.users > 1) round_shares += 1;
+        if (rows.users > 1) round_shares += 1 else prompt_shares += 1;
         // This exchange is required on both ranks, even when the local kernel declined.
         // The attention sum depends on the returned IDs. No separate wait on the host.
         return .{ .ids = try weights.exchanged(g, tp, part), .own = part, .rows = rows.tokens.len };
@@ -303,6 +305,20 @@ fn chosen(g: *Graph, q: A, share: A, held: A, tokens: []const Token, angles: A, 
     const last = try g.fromSlice(i32, &.{groups}, &.{1});
     const sorted = try g.call(mlx.mlx_sort_axis, .{ try g.where(try g.less(try g.takeAlong(cost, top, 1), never), top, last), 1 });
     return g.where(try g.less(sorted, last), sorted, try g.fromSlice(i32, &.{-1}, &.{1}));
+}
+
+test "hy41_tp prompt picks: one request needs nine rows and 300,000 scores" {
+    var tokens: [9]Token = undefined;
+    var rows: Rows = .{ .users = 1, .tokens = &tokens, .starts = &.{ 0, 9 }, .indexed = .{}, .group = .{}, .window = .{} };
+    // Nine rows starting at 133,330 give 299,998 scores. One token later they give 300,000.
+    for (&tokens, 0..) |*token, i| token.* = .{ .user = 0, .at = @intCast(133_330 + i) };
+    try std.testing.expect(!sharesRound(&rows));
+    for (&tokens) |*token| token.at += 1;
+    try std.testing.expect(sharesRound(&rows));
+    rows.tokens = tokens[0..8];
+    rows.starts = &.{ 0, 8 };
+    for (&tokens) |*token| token.at += 100_000;
+    try std.testing.expect(!sharesRound(&rows));
 }
 
 test "hy41_tp index share: every portable pick including tied scores and short rows" {

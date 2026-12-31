@@ -3,6 +3,7 @@
 const std = @import("std");
 const kit = @import("mlx_serve");
 const hc = @import("hc.zig");
+const forms = @import("../forms.zig");
 const l = @import("launch.zig");
 const tk = @import("testkit.zig");
 
@@ -391,5 +392,79 @@ test "hy41_tp gpu streams: the new streams never lie in the old ones' buffer, th
         errdefer std.debug.print("round {d}\n", .{round});
         try t.expect(old != null and old != kit.mlx.mlx_array_data_float32(got.h));
         try t.expect(want.same(&(try Made.of(&g, got))));
+    }
+}
+
+test "hy41_tp streams: small groups use pairs only for 17 through 40 rows" {
+    for (1..385) |r| for (1..33) |u| {
+        const on = u >= 2 and u <= 4 and r >= 17 and r <= 40;
+        try t.expectEqual(on, hc.smallPairs(u, r));
+        if (on) try t.expectEqualDeep(hc.Form{ .eight = 16 }, hc.Form.of(@intCast(r)));
+    };
+}
+
+test "hy41_tp gpu streams: small groups keep every word of the eight-gate mix in pairs" {
+    try tk.needNax();
+    const saved = forms.probe;
+    defer forms.probe = saved;
+    for ([_]usize{ 16, 17, 20, 24, 27, 32, 40, 41 }) |rows| {
+        var c = try Case.init(rows, 8);
+        defer c.host.deinit();
+        var g = l.Graph.init(t.allocator, tk.stream());
+        defer g.deinit();
+        var x = try c.streams(&g);
+        const site = try c.site(&g);
+        forms.probe = .{};
+        const original = (try hc.enter(&g, x, &site, eps)) orelse return error.Declined;
+        try t.expectEqual(0, forms.probe.pairs);
+        x.large = hc.smallPairs(4, rows);
+        const got = (try hc.enter(&g, x, &site, eps)) orelse return error.Declined;
+        try t.expectEqual(@as(usize, @intFromBool(rows >= 17 and rows <= 40)), forms.probe.pairs);
+        try check(&c, &g, got);
+        try t.expectEqualSlices(u16, try tk.words(&g, original.x), try tk.words(&g, got.x));
+        for ([_][2]l.Array{ .{ original.gates, got.gates }, .{ original.h, got.h } }) |both| {
+            try t.expectEqualSlices(u8, std.mem.sliceAsBytes(try floats(&g, both[0])), std.mem.sliceAsBytes(try floats(&g, both[1])));
+        }
+    }
+}
+
+test "hy41_tp reading: short prompt pairs use the existing sixteen and four slices" {
+    for (1..2049) |r| {
+        try t.expectEqual(r >= 128 and r <= 384, hc.promptPairs(r));
+        if (hc.promptPairs(r)) try t.expectEqualDeep(hc.Form{ .eight = if (r == 128) 16 else 4 }, hc.Form.of(@intCast(r)));
+    }
+}
+
+test "hy41_tp gpu reading: only eight gates at 128 to 384 use short pairs, on the same slices" {
+    try tk.needNax();
+    const saved = forms.probe;
+    defer forms.probe = saved;
+    for ([_]usize{ 4, 8 }) |mix| {
+        var c = try Case.init(385, mix);
+        defer c.host.deinit();
+        var g = l.Graph.init(t.allocator, tk.stream());
+        defer g.deinit();
+        const x = try c.streams(&g);
+        const site = try c.site(&g);
+        for ([_]usize{ 127, 128, 129, 384, 385 }) |n| {
+            var few = g.scope();
+            defer few.deinit();
+            var rows = try rowsOf(&few, x, 0, n);
+            rows.large = hc.promptPairs(n);
+            forms.probe = .{};
+            const got = (try hc.enter(&few, rows, &site, eps)).?;
+            const paired = mix == 8 and n >= 128 and n <= 384;
+            try t.expectEqual(@as(usize, @intFromBool(paired)), forms.probe.pairs);
+            c.rows = n;
+            try check(&c, &few, got);
+            if (!paired) continue;
+            // A small group at the same width uses the ordinary mix.
+            rows.large = false;
+            const want = (try hc.enter(&few, rows, &site, eps)).?;
+            try t.expectEqual(1, forms.probe.pairs);
+            try t.expectEqualSlices(u16, try tk.words(&few, want.x), try tk.words(&few, got.x));
+            try t.expectEqualSlices(f32, try floats(&few, want.gates), try floats(&few, got.gates));
+            try t.expectEqualSlices(f32, try floats(&few, want.h), try floats(&few, got.h));
+        }
     }
 }

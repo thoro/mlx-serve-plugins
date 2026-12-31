@@ -33,6 +33,7 @@ pub const Pair = struct {
     gathers: usize = 0,
     /// The rows of each sum, in the order the ranks meet in.
     widths: [6 * fixture.layers]c_int = undefined,
+    operations: [128]bool = undefined,
     /// The parts the ids are read in; without any, 16 users read them, and two go on from a kept prompt.
     parts: ?[]const c_int = null,
     forwards: usize = 0,
@@ -42,6 +43,7 @@ pub const Pair = struct {
     done: bool = false,
 
     loading: bool = false,
+    gpu: bool = false,
 
     var current: *Pair = undefined;
 
@@ -51,7 +53,7 @@ pub const Pair = struct {
         defer p.loading = false;
         for (&p.ranks, 0..) |*b, rank| {
             errdefer if (rank == 1) p.ranks[0].close();
-            try b.open(format, &.{ .ctx = p, .rank = @intCast(rank), .world_size = 2, .all_sum = &sum, .all_gather = &gather }, if (parts) |r| .{ .rank = r[rank], .size = 2 } else null);
+            try b.openOn(if (p.gpu) mlx.gpuStream() else mlx.mlx_default_cpu_stream_new(), format, &.{ .ctx = p, .rank = @intCast(rank), .world_size = 2, .all_sum = &sum, .all_gather = &gather }, if (parts) |r| .{ .rank = r[rank], .size = 2 } else null);
         }
     }
 
@@ -79,6 +81,8 @@ pub const Pair = struct {
     fn join(p: *Pair, x: A, gathers: bool) !A {
         try ops.eval(x);
         if (p.at == 0) {
+            const op = p.sums + p.gathers;
+            if (op < p.operations.len) p.operations[op] = gathers;
             if (!gathers and p.sums < p.widths.len) p.widths[p.sums] = ops.shape(x)[0];
             (if (gathers) &p.gathers else &p.sums).* += 1;
             p.part = .{ .x = x, .gathers = gathers };
@@ -162,13 +166,15 @@ pub const Pair = struct {
 
     /// Both ranks read the reference's ids in `parts`, or as several users, each held to its numbers, and say the same to the last bit.
     fn expectNear(p: *Pair, parts: ?[]const c_int) !void {
+        const indexer = @import("indexer.zig");
         p.parts = parts;
         try p.agree();
+        const shared = indexer.prompt_shares + indexer.round_shares;
         try p.both();
         try testing.expectEqual(p.ranks[0].seen.final(), p.ranks[1].seen.final());
         try testing.expectEqual(2 * fixture.layers * p.forwards, p.sums);
-        // The Engram rows and the logits.
-        try testing.expectEqual(2 * p.forwards, p.gathers);
+        // The Engram rows, the logits, and the picks of each index layer that the ranks shared.
+        try testing.expectEqual(2 * p.forwards + (indexer.prompt_shares + indexer.round_shares - shared) / 2, p.gathers);
     }
 };
 
@@ -548,6 +554,50 @@ test "hy41_tp round order: users together say the same to the last bit with the 
         try testing.expectEqual(@as(usize, if (arm[0]) 2 * 6 * fixture.layers else 0), attention.ordered);
         try testing.expectEqual(arm[1], attention.filled > 0);
         try testing.expectEqual(arm[2], attention.gated > 0);
+    }
+}
+
+/// One request alone: passes that pick groups, an odd one among them, rows as a draft round has them, and steps. Every logit into `seen`.
+fn oneRequest(b: *Bench) !void {
+    b.seen = .init(0);
+    var caches = [_]driver.Cache{try reference.newCache()};
+    defer caches[0].deinit();
+    for ([_]u32{ 40, 33, 20, 5, 1, 2, 9, 1 }) |n| {
+        var g = b.g.scope();
+        defer g.deinit();
+        const y = try b.together(&g, &caches, &.{0}, n, &.{});
+        try ops.eval(y);
+        b.seen.update(std.mem.sliceAsBytes(mlx.mlx_array_data_float32(y).?[0..mlx.mlx_array_size(y)]));
+    }
+}
+
+test "hy41_tp prompt picks: both ranks keep every logit when they share one request's index search" {
+    const attention = @import("attention.zig");
+    const indexer = @import("indexer.zig");
+    defer indexer.round_least = indexer.least_scores;
+    var p: Pair = .{ .job = &oneRequest };
+    try p.open(.{}, null);
+    defer p.close();
+    var want: ?u64 = null;
+    var gathers: usize = 0;
+    // Warm up, then have both ranks search all rows and finally half each.
+    for ([_]bool{ false, false, true }, 0..) |share, i| {
+        indexer.round_least = if (share) 1 else std.math.maxInt(usize);
+        attention.filled = 0;
+        attention.gated = 0;
+        indexer.prompt_shares = 0;
+        try p.both();
+        for (&p.ranks) |*b| {
+            want = want orelse b.seen.final();
+            try testing.expectEqual(want, b.seen.final());
+        }
+        if (i == 0) continue;
+        try testing.expectEqual(share, indexer.prompt_shares > 0);
+        try testing.expectEqual(0, attention.filled);
+        try testing.expectEqual(0, attention.gated);
+        // Each exchange is counted by both ranks.
+        if (!share) gathers = p.gathers;
+        try testing.expectEqual(gathers + indexer.prompt_shares / 2, p.gathers);
     }
 }
 
@@ -1034,12 +1084,21 @@ const Answers = struct {
     var said: [2][2][256]f32 = undefined;
 
     fn job(b: *Bench) !void {
+        return read(b, 0, 90);
+    }
+
+    fn passHead(b: *Bench) !void {
+        return read(b, 23, 201);
+    }
+
+    fn read(b: *Bench, before: c_int, rows: c_int) !void {
         const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
         var g = b.g.scope();
         defer g.deinit();
         var cache = try reference.newCache();
         defer cache.deinit();
-        for (&said[m.base.tp.rank], [_]c_int{ 90, 1 }) |*to, n| {
+        if (before != 0) _ = try b.prompt(&g, &cache, before);
+        for (&said[m.base.tp.rank], [_]c_int{ rows, 1 }) |*to, n| {
             const logits = try g.astype(try b.prompt(&g, &cache, n), .float32);
             try ops.eval(logits);
             @memcpy(to, mlx.mlx_array_data_float32(logits).?[0..mlx.mlx_array_size(logits)]);
@@ -1119,4 +1178,101 @@ test "hy41_tp latent sum: one rank without room, or one that cannot make its mat
         try testing.expectEqual(0, latent_sum.ran);
         for (&p.ranks) |*b| try testing.expectEqual(0, @as(*plugin.Model, @ptrCast(@alignCast(b.t.model))).base.weights.wholes.len);
     }
+}
+
+test "hy41_tp pass head: tracing whole and halved prompts keeps every logit and the link order" {
+    var p: Pair = .{};
+    try p.open(.{ .bits = 4, .drafts = true }, null);
+    defer p.close();
+    try p.agree();
+    p.job = &Answers.passHead;
+    const leader: *plugin.Model = @ptrCast(@alignCast(p.ranks[0].t.model));
+    const saved = trunk.halves;
+    defer trunk.halves = saved;
+    for ([_]bool{ false, true }) |cut| {
+        trunk.halves = if (cut) .{ .from = 128, .tile = 4 } else saved;
+        leader.trace_prompts = false;
+        try p.both();
+        const want = Answers.said;
+        const order = p.operations;
+        const count = p.gathers + p.sums;
+        try testing.expect(count <= order.len);
+        leader.trace_prompts = true;
+        try p.both();
+        try testing.expect(leader.base.weights.pass_head == null);
+        try testing.expectEqualSlices(u8, std.mem.asBytes(&want), std.mem.asBytes(&Answers.said));
+        try testing.expectEqual(count, p.gathers + p.sums);
+        try testing.expectEqualSlices(bool, order[0..count], p.operations[0..count]);
+    }
+}
+
+fn readingPair(gpu: bool) !void {
+    const machine = kit.system.memoryOverrides();
+    const was = machine.*;
+    defer machine.* = was;
+    machine.device_working_set = 1 << 40;
+    bill.matrix_unit = true;
+    defer bill.matrix_unit = null;
+    defer fast.experts.test_one = null;
+    var want: @TypeOf(Answers.said) = undefined;
+    var order: [128]bool = undefined;
+    var sums: usize = undefined;
+    var gathers: usize = undefined;
+    const forms = @import("forms.zig");
+    const saved = forms.probe;
+    defer forms.probe = saved;
+    // The ordinary row layout uses the plan on Metal and MLX's direct gathers on CPU.
+    for ([_]bool{ false, true }) |one| {
+        fast.experts.test_one = one;
+        var p: Pair = .{ .gpu = gpu, .job = &struct {
+            fn run(b: *Bench) !void {
+                try Answers.read(b, 0, 192);
+            }
+        }.run };
+        try p.open(.{ .bits = 4, .released = true, .wide = gpu, .many = gpu }, .{ 0, 1 });
+        defer p.close();
+        try p.agree();
+        var bytes: [2]u64 = undefined;
+        for (&p.ranks, &bytes) |*b, *held| {
+            const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
+            held.* = try heldBytes(&m.weights);
+            for (m.base.weights.layers) |*layer| if (layer.mlp == .experts) {
+                try testing.expectEqual(one, layer.mlp.experts.blocks_only);
+                if (one) try testing.expect(layer.mlp.experts.blocks == null);
+            };
+        }
+        fast.experts.short_calls = .{ 0, 0 };
+        forms.probe = .{};
+        try p.both();
+        // Five eight-gate mixes of the three-layer pack on each rank.
+        try testing.expectEqual(@as(usize, if (gpu) 10 else 0), forms.probe.pairs);
+        // The last layer reads a single row after attention. One full sparse layer remains.
+        const count: usize = @intFromBool(gpu and one);
+        try testing.expectEqual([2]usize{ count, count }, fast.experts.short_calls);
+        for (&p.ranks, bytes) |*b, held| {
+            const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
+            try testing.expectEqual(held, try heldBytes(&m.weights));
+        }
+        if (!one) {
+            want = Answers.said;
+            sums = p.sums;
+            gathers = p.gathers;
+            order = p.operations;
+            try testing.expect(sums > 0 and gathers > 0 and sums + gathers <= order.len);
+        } else {
+            try testing.expectEqual(sums, p.sums);
+            try testing.expectEqual(gathers, p.gathers);
+            try testing.expectEqualSlices(bool, order[0 .. sums + gathers], p.operations[0 .. sums + gathers]);
+            try testing.expectEqual(@as(f32, 0), Answers.off(&want));
+        }
+    }
+}
+
+test "hy41_tp reading: a short prompt on both CPU ranks keeps link order, logits and held bytes on refusal" {
+    try readingPair(false);
+}
+
+test "hy41_tp gpu reading: a short prompt sorts once on each rank and keeps link order, logits and held bytes" {
+    try @import("fast/testkit.zig").needNax();
+    try readingPair(true);
 }

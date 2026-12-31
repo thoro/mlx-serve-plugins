@@ -462,7 +462,7 @@ const Beside = struct {
 
     fn round(x: *Beside, what: What, fault: bool, layers: usize, draw: usize, i: usize, out: *Far) !void {
         defer fast.small_wide.refuse = false;
-        defer fast.keys.least = fast.keys.timed_from;
+        defer fast.keys.test_from = null;
         const s = x.b[0].g.s;
         var g = x.b[0].g.scope();
         defer g.deinit();
@@ -479,7 +479,7 @@ const Beside = struct {
             if (fault and arm == 1) x.exchange(what);
             defer if (fault and arm == 1) x.exchange(what);
             fast.small_wide.refuse = what == .small and arm == 0;
-            if (what == .keys) fast.keys.least = if (arm == 1) 2 else std.math.maxInt(c_int);
+            if (what == .keys) fast.keys.test_from = if (arm == 1) 2 else std.math.maxInt(c_int);
             const made = fast.small_wide.ran;
             const keyed = fast.keys.ran;
             defer Shown.clear();
@@ -652,4 +652,47 @@ test "hy41_tp forms: at the release's widths, without a GPU: the sums a pair's r
     try b.open(.{ .bits = 4, .released = true, .wide = true }, &link, null);
     defer b.close();
     try expectForms(&b, false, 0);
+}
+
+test "hy41_tp gpu nine: routing and stream sums each keep every logit on a link" {
+    const tk = @import("fast/testkit.zig");
+    try tk.needNax();
+    const saved = forms.probe;
+    defer forms.probe = saved;
+    const forced = fast.waits.forced;
+    defer fast.waits.forced = forced;
+    fast.waits.forced = false;
+    const link = linked(0);
+    var b: Bench = undefined;
+    try b.openOn(tk.stream(), .{ .bits = 4, .released = true, .wide = true, .many = true }, &link, null);
+    defer b.close();
+    var first = try reference.newCache();
+    defer first.deinit();
+    try ops.eval(try b.g.adopt(try b.t.forward(&first, try b.g.zeros(&.{ 1, 1 }, .int32), .{ .hidden = false })));
+    const who = [_]usize{ 0, 1, 2, 3 };
+    for ([_]usize{ 1, 2, 4 }) |writers| {
+        for ([_]usize{ 8, 9, 12, 16, 17, 21, 22 }) |rows| {
+            var g = b.g.scope();
+            defer g.deinit();
+            var counts: [4]u32 = undefined;
+            for (counts[0..writers], 0..) |*c, i| c.* = @intCast(rows / writers + @as(usize, @intFromBool(i < rows % writers)));
+            // Keep the same 8-bit sums on both sides of each exact comparison.
+            var together: A = undefined;
+            for ([_]forms.Probe{ .{}, .{ .old = .route }, .{ .old = .streams } }) |arm| {
+                var caches: [4]driver.Cache = undefined;
+                for (&caches) |*c| c.* = try reference.newCache();
+                defer for (&caches) |*c| c.deinit();
+                forms.probe = arm;
+                const out = try b.together(&g, &caches, who[0..writers], counts[0], if (writers == 1) &.{} else counts[0..writers]);
+                try ops.eval(out);
+                if (arm.old == null) together = out else try testing.expect(try sameWords(&g, together, out));
+                const active = rows > 8 and rows <= 16;
+                try testing.expectEqual(active, forms.probe.product > 0);
+                try testing.expectEqual(@as(usize, if (rows > 8 and rows <= 21 and arm.old != .route) 2 else 0), forms.probe.route);
+                try testing.expectEqual(@as(usize, if (rows == 22) 2 else 0), forms.probe.wide);
+                try testing.expectEqual(@as(usize, if (writers > 1 and rows >= 17) 6 else 0), forms.probe.pairs);
+                try testing.expectEqual(@as(usize, if (active and arm.old != .streams) 7 else 0), forms.probe.streams);
+            }
+        }
+    }
 }

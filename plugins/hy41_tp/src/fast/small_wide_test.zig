@@ -29,7 +29,7 @@ test "hy41_tp small_wide: a block holds the numbers of 32 rows and 32 columns, e
         try t.expectEqual(null, try small.blocks(&g, try tk.blank(&g, &.{c[0]}, c[1], c[2])));
 }
 
-test "hy41_tp small_wide: a pass reads the blocks of 65 to 128 rows only" {
+test "hy41_tp small_wide: 65 to 128 rows read blocks of every shape" {
     var g = l.Graph.init(t.allocator, tk.stream());
     defer g.deinit();
     const m: Matrix = .{ .w = try g.zeros(&.{1}, .uint32), .bits = 8, .wide = try g.zeros(&.{2}, .bfloat16) };
@@ -43,7 +43,7 @@ test "hy41_tp small_wide: a pass reads the blocks of 65 to 128 rows only" {
     try t.expectEqual(m.wide.?.ctx, m.codes().wide.?.ctx);
 }
 
-test "hy41_tp gpu small_wide: 65 to 128 rows are as near to float64 as by the kit's kernel, other calls keep its words, and planted faults show" {
+test "hy41_tp gpu small_wide: 41 to 128 rows against float64 and the kit, with planted faults" {
     try tk.needNax();
     var h = tk.Host.init(144);
     defer h.deinit();
@@ -62,21 +62,21 @@ test "hy41_tp gpu small_wide: 65 to 128 rows are as near to float64 as by the ki
             for (want[r * n ..][0..n], 0..) |*o, i| o.* = m.dot(i, row);
         }
         const wide = (try small.blocks(&g, p)).?;
-        for ([_]usize{ 64, 65, 80, 81, 96, 97, 128, 129 }) |rows| {
+        for ([_]usize{ 40, 41, 64, 65, 80, 81, 96, 97, 128, 129 }) |rows| {
             errdefer std.debug.print("{d} outputs, {d} rows\n", .{ n, rows });
             const in = try tk.bf16Array(&g, x[0 .. rows * k], &.{ @intCast(rows), k });
-            p.wide = null;
-            const kits = try tk.words(&g, try p.times(&g, in, 8));
             p.wide = wide;
-            var ran = small.ran;
+            const ran = small.ran;
             const got = try tk.words(&g, try p.times(&g, in, 8));
-            if (!small.takes(rows)) {
-                try t.expectEqual(ran, small.ran);
-                try t.expectEqualSlices(u16, kits, got);
+            const active = rows >= 41 and rows <= 128;
+            try t.expectEqual(ran + @intFromBool(active), small.ran);
+            if (!active) {
+                try t.expect(tk.distance(got, want[0 .. rows * n]) < 0.006);
                 continue;
             }
-            ran += 1;
-            try t.expectEqual(ran, small.ran);
+            p.wide = null;
+            const kits = try tk.words(&g, try p.times(&g, in, 8));
+            try t.expectEqual(ran + 1, small.ran);
             const near = tk.distance(kits, want[0 .. rows * n]);
             const far = tk.distance(got, want[0 .. rows * n]);
             errdefer std.debug.print("{e} from float64, the kit's {e}\n", .{ far, near });
@@ -93,6 +93,19 @@ test "hy41_tp gpu small_wide: 65 to 128 rows are as near to float64 as by the ki
                 defer small.kernel = held;
                 try t.expect(tk.distance(try tk.words(&g, (try small.product(&g, wide, in)).?), want[0 .. rows * n]) > 10 * far);
             }
+        }
+    }
+}
+
+test "hy41_tp small_wide: only the measured matrices start at 41 rows, including prefetch" {
+    var g = l.Graph.init(t.allocator, tk.stream());
+    defer g.deinit();
+    for ([_][2]c_int{ .{ 576, 3072 }, .{ 1024, 3072 }, .{ 1536, 3072 }, .{ 1536, 1024 }, .{ 2048, 3072 } }, 0..) |sh, i| {
+        const m: Matrix = .{ .w = try g.zeros(&.{1}, .uint32), .bits = 8, .wide = try g.zeros(&sh, .bfloat16) };
+        for (1..385) |r| {
+            const wide = (r >= 65 and r <= 128) or (i < 3 and r >= 41 and r <= 64);
+            try t.expectEqual(wide, small.reads(r, m.wide.?));
+            try t.expectEqual((if (wide) m.wide.? else m.w).ctx, m.read(r).ctx);
         }
     }
 }

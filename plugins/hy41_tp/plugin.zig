@@ -16,6 +16,7 @@ const forms = @import("src/forms.zig");
 const latent_sum = @import("src/latent_sum.zig");
 const read_once = @import("src/read_once.zig");
 const trial = @import("src/trial.zig");
+const pass_trace = @import("src/pass_trace.zig");
 const waits = @import("src/fast/waits.zig");
 const fast = @import("src/fast/fast.zig");
 const decode_rows = fast.experts.decode_rows;
@@ -68,6 +69,7 @@ pub const Model = struct {
     split: kit.host.BufferSplit = .{},
     /// Whether both ranks reported their draw readiness and trial participation.
     asked: bool = false,
+    trace_prompts: bool = false,
     draw_ready: bool = false,
     /// The bytes that this rank has room for to add latent rows, until the first forward: 0 where it has none, or not the pack for it.
     latent: u64 = 0,
@@ -268,6 +270,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
     errdefer unload(m);
     m.split = .of(ctx.host, buffer_mb);
     m.base.tp = try .fromLoadCtx(ctx);
+    m.trace_prompts = m.base.tp.rank == 0 and pass_trace.wanted();
     if (m.base.tp.active() and !supportsTensor(ctx.parsed, m.base.tp.world_size)) return error.DistShardUneven;
     // Estimate before reading the tensors. Still exchange the load word on a header error
     // so the other rank can finish its vote.
@@ -417,6 +420,8 @@ fn unload(mp: *anyopaque) callconv(.c) void {
 
 fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv(.c) abi.Verdict {
     const m: *Model = @ptrCast(@alignCast(mp));
+    var head: pass_trace.Head = undefined;
+    const probe = head.begin(m.trace_prompts and f.mode == .prefill, if (f.cache_ops) |ops| pass_trace.from(ops) else null);
     if (!m.asked) agree(m) catch |e| return .named(.failed, @errorName(e));
     // Whatever comes in place of the step that was begun needs its caches at rest.
     if (m.rounds) |*r| if (r.side.make == null and r.side.take == null) r.let(f.slots.slice());
@@ -428,9 +433,14 @@ fn forward(mp: *anyopaque, f: *const abi.Forward, out: *abi.ForwardOut) callconv
     if (counts.len == 0) _ = trial.pass(if (f.mode != .batched_rows) f.tokens.slice() else &.{}, if (f.positions.len > 0) f.positions.slice()[0] else 1, rows);
     // Not for a prompt: a command buffer keeps the memory of all its launches until it is over.
     m.split.follow(counts.len > 0 or rows <= decode_rows);
+    if (probe) |h| m.base.weights.pass_head = h;
+    defer if (probe != null) {
+        m.base.weights.pass_head = null;
+    };
     const v = run.tableForward(trunk.Trunk, &m.base, f, out);
     // What only begins a step leaves nothing to draft from.
     if (m.rounds) |*r| if (r.side.make == null) r.remember(f, v.isOk()) catch |e| return .named(.failed, @errorName(e));
+    if (v.isOk()) if (probe) |h| h.finish(f.rows, if (f.positions.len > 0) f.positions.slice()[0] else 0);
     return v;
 }
 

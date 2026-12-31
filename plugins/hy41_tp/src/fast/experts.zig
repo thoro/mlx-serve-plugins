@@ -5,6 +5,7 @@ const std = @import("std");
 const kit = @import("mlx_serve");
 const l = @import("launch.zig");
 const single = @import("expert_blocks.zig");
+const short = @import("short.zig");
 const after = @import("../rows.zig").after;
 const forms = @import("../forms.zig");
 
@@ -13,6 +14,8 @@ const Graph = l.Graph;
 const nax_header = kit.blocks.qmm.lane_qmm.HEADER;
 
 pub var test_one: ?bool = null;
+/// Tests of the two ranks count a short pass only after both gathers succeeded.
+pub var short_calls: [2]usize = .{ 0, 0 };
 
 /// Whether a load holds the experts only as blocks. `HY41TP_ONE_EXPERTS=0` holds them as rows too, where there is room.
 pub fn oneExperts() bool {
@@ -23,7 +26,8 @@ pub fn oneExperts() bool {
 pub const max_rows = @import("attn.zig").max_rows;
 /// Up to so many rows a plan keeps the picks in the threadgroup's memory, and every number of bits has kernels.
 pub const decode_rows = 192;
-/// Calls of up to so many rows go through a plan, a prompt's too: `decode_rows`, or up to 384. More go through the kit's sorted gathers, whose
+/// A round's plan handles up to 384 rows. Short single-user prompts can already sort at 129.
+/// Longer prompts go through the kit's sorted gathers, whose
 /// tiles share a read among more slots of an expert than a pass here takes. The timing group `crowd` says from where on they are quicker.
 pub const round_plan_rows = 384;
 /// What `half` goes by. Only a timing or a test moves it.
@@ -62,6 +66,8 @@ pub const Weights = struct {
     blocks: ?Blocks = null,
     /// The primary banks themselves are blocked. No second buffers.
     blocks_only: bool = false,
+    /// Only set for a single user's whole prompt pass.
+    prompt_rank: ?u32 = null,
 };
 
 /// `gate_up` and `down` at 4 bits as `inBlocks` lays them out, in the same shapes. The matrix unit takes a tile of 32 rows, 64 inputs a step: in
@@ -236,7 +242,7 @@ pub var route_weights_kernel: l.Kernel = .{
 pub fn routeRow(g: *Graph, router: Array, x: Array, bias: Array, scale: f32) !?Route {
     if (!routes(g, router, x, bias, 1)) return null;
     const sh = kit.mlx_ops.shape(router);
-    const counter = try routeCounter(g);
+    const counter = try routeCounter(g, 1);
     const picks: [2]c_int = .{ 1, topk };
     const out = try l.launch(g, &row_route_kernel, &.{ x, router, bias, counter }, .{ .grid = .{ sh[0] * 16, 1, 1 }, .group = 128 }, &.{ .{ "E", sh[0] }, .{ "D", sh[1] } }, 4, .{
         .{ &picks, .uint32 }, .{ &picks, .float32 }, .{ &picks, .uint32 }, .{ sh[0..1], .float32 },
@@ -254,23 +260,34 @@ fn routes(g: *Graph, router: Array, x: Array, bias: Array, rows: c_int) bool {
     return l.is(router, .bfloat16, sh) and l.is(x, .bfloat16, &.{ rows, sh[1] }) and l.is(bias, .float32, sh[0..1]) and kit.mlx.metalKernelsAvailable() and kit.mlx.streamIsGpu(g.s);
 }
 
-/// Rows of a `routeRows`.
-pub const route_rows = 8;
+/// All routers support this many rows. One launch also warms the wider calls.
+pub const route_rows = forms.most_rows;
+
+/// The last width faster in the joined launch than on the matrix units.
+pub const route_limit = 21;
+
+pub fn joinedRoute(rows: usize) bool {
+    return rows > route_rows and rows <= route_limit and forms.enabled(.route);
+}
 
 /// The threadgroups of each row count themselves in here, so each launch needs its own. Under 8 numbers MLX would hand them over by value.
-fn routeCounter(g: *Graph) !Array {
+fn routeCounter(g: *Graph, rows: c_int) !Array {
+    if (rows > forms.tile_rows) return g.fromSlice(u32, &@as([route_limit]u32, @splat(0)), &.{route_limit});
+    if (rows > route_rows) return g.fromSlice(u32, &@as([forms.tile_rows]u32, @splat(0)), &.{forms.tile_rows});
     return g.fromSlice(u32, &@as([route_rows]u32, @splat(0)), &.{route_rows});
 }
 
-/// `routeRow` for 2 to 8 rows `x` BF16 `[R, D]`, all in one launch. Each row has the words it has alone. Null where it does not serve the call.
+/// `routeRow` for 2 to 8 rows (through 21 at D = 3072) `x` BF16 `[R, D]`, all in one launch. Each row has the words it has alone. Null where it does not serve the call.
 pub fn routeRows(g: *Graph, router: Array, x: Array, bias: Array, scale: f32) !?Route {
     const r = kit.mlx_ops.shape(x)[0];
-    if (r < 2 or r > route_rows or !routes(g, router, x, bias, r)) return null;
+    if (r < 2 or (r > route_rows and !joinedRoute(@intCast(r))) or !routes(g, router, x, bias, r)) return null;
+    if (r > route_rows and kit.mlx_ops.shape(router)[1] != 3072) return null;
     const sh = kit.mlx_ops.shape(router);
     const picks: [2]c_int = .{ r, topk };
-    const out = try l.launch(g, &rows_route_kernel, &.{ x, router, bias, try routeCounter(g), try g.fromSlice(f32, &.{scale}, &.{1}) }, .{ .grid = .{ sh[0] * 16, r, 1 }, .group = 128 }, &.{ .{ "E", sh[0] }, .{ "D", sh[1] } }, 4, .{
+    const out = try l.launch(g, &rows_route_kernel, &.{ x, router, bias, try routeCounter(g, r), try g.fromSlice(f32, &.{scale}, &.{1}) }, .{ .grid = .{ sh[0] * 16, r, 1 }, .group = 128 }, &.{ .{ "E", sh[0] }, .{ "D", sh[1] } }, 4, .{
         .{ &picks, .uint32 }, .{ &picks, .float32 }, .{ &picks, .uint32 }, .{ &.{ r, sh[0] }, .float32 },
     });
+    if (r > route_rows) forms.launched(.route);
     return .{ .ids = out[0], .weights = out[1], .twice = out[2] };
 }
 
@@ -496,11 +513,15 @@ fn sortedBlocks(g: *Graph, b: Blocks, w: *const Weights, d: Shape, input: Array,
 /// A prompt's picks `ids` `[r, 16]` of `bank` experts sorted by expert: each slot's place in that order, then in that order the experts and the slots'
 /// rows. Null where the kit declines. `expert12.zig` sorts by it too.
 pub fn sortOf(g: *Graph, ids: Array, r: c_int, bank: c_int) !?[3]Array {
+    return sortWithScan(g, ids, r, bank, r > planned);
+}
+
+fn sortWithScan(g: *Graph, ids: Array, r: c_int, bank: c_int, wide: bool) !?[3]Array {
     // Only the prompt sort uses the kit's wide scan. Restore its setting on refusal as well.
     const route_pack = kit.blocks.moe.verify_kernels;
     const was = route_pack.scan_wide;
     defer route_pack.scan_wide = was;
-    route_pack.scan_wide = r > planned;
+    route_pack.scan_wide = wide;
     const sort = (try route_pack.moePrefillRoutePack(g.s, try g.reshape(ids, &.{r * topk}), topk, bank)) orelse return null;
     return .{ try g.adopt(sort.inverse), try g.adopt(sort.sorted), try g.adopt(sort.lhs) };
 }
@@ -546,7 +567,10 @@ pub fn wayAt(w: *const Weights, rows: c_int, apart: bool) ?Way {
     const latent = sh(w.latent.w);
     if (bank.len != 4 or latent.len != 2) return null;
     const d: Shape = .{ .r = rows, .k = @divTrunc(bank[3] * 32, w.bits), .n = bank[2], .experts = bank[0] };
-    return if (misfit(w, d, latent[1] * 4) == null) wayOf(w, d, apart) else null;
+    if (misfit(w, d, latent[1] * 4) != null) return null;
+    const way = wayOf(w, d, apart);
+    // The single-request column describes a whole prompt.
+    return if (way == .plan and short.serves(w, d, apart)) .sorted else way;
 }
 
 fn partsOfRows(g: *Graph, w: *const Weights, d: Shape, x: Array, to: Route, apart: bool) !?Parts {
@@ -555,9 +579,21 @@ fn partsOfRows(g: *Graph, w: *const Weights, d: Shape, x: Array, to: Route, apar
         .stream, .sorted => return sorted(g, w, d, x, ids),
         .few => {
             if (!apart and d.r == vector_rows + 1) forms.ran(.nears, @intCast(d.r));
-            if (try vectors(g, w, x, ids, to.twice)) |parts| return .{ .parts = parts };
+            if (try vectors(g, w, x, ids, to.twice)) |parts| {
+                forms.launched(.vectors);
+                return .{ .parts = parts };
+            }
         },
-        .plan => {},
+        .plan => if (w.prompt_rank != null and short.serves(w, d, apart)) {
+            if (try sortWithScan(g, ids, d.r, d.experts, true)) |maps| {
+                const place, const by, const row = maps;
+                const lim = try g.fromSlice(f32, &.{w.limit}, &.{1});
+                const act = try short.product(g, x, w.gate_up, by, row, d.n, lim);
+                const parts = try short.product(g, act, w.down, by, null, d.k, lim);
+                if (@import("builtin").is_test) short_calls[w.prompt_rank.?] += 1;
+                return .{ .parts = parts, .place = place };
+            }
+        },
     }
     return .{ .parts = try passes(g, &expert_kernel, w, x, ids, try plan(g, ids, d.r, d.experts)) };
 }
@@ -610,7 +646,7 @@ pub fn behindShared(g: *Graph, latent: Array, shared: Array) !Array {
 }
 
 /// This rank's part of the block's output before its norm, BF16 `[R, hidden]`; the ranks' parts add up to it. `h` BF16 `[R, hidden]`, `to`
-/// names no expert twice in a row. `apart`: each row is another request's. Null where `refusal` names a reason.
+/// names no expert twice in a row. `apart`: eligible for up to eight vector rows (see `vectorBatch`). Null where `refusal` names a reason.
 pub fn half(g: *Graph, w: *const Weights, h: Array, to: Route, apart: bool) !?Array {
     if (refusal(g.s, w, h, to.ids, to.weights) != null) return null;
     const in = try front(g, try w.latent.times(g, h, 8), try w.shared.times(g, h, 8), to);

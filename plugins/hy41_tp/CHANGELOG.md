@@ -4,6 +4,45 @@ Newest first. "This version" and "now" mean the version in the chapter's heading
 with 256 GB each. Many of the settings named here are gone: the [README](README.md) has those the plugin still reads.
 Which release holds which version: [the table of releases](../../README.md#which-release-fits-which).
 
+## Changes after 0.4.0
+
+Rounds are faster for small groups, and so is reading long prompts. A row is one token, including a draft that the model checks.
+
+We now choose how to read the cache, multiply weights, pick experts and mix streams according to the number of rows in a round.
+For 2 to 4 users, we estimate that a round of up to 8 rows takes 2 to 3 % less time. With 4 users at 17 to 20 rows, the saving is about 9 %.
+With 8 users at 17 to 27 rows, it is about 3 to 5 %. We calculated these estimates by adding the time saved by each change measured separately
+in the same run on two M5 Ultra Macs (31 December, types-083442-a-1).
+
+At 41 to 64 rows, reading small matrices in BF16 blocks saved 0.27 to 0.31 ms per round of 44 to 48 ms in types-172025-a-1 and 0.53 to 0.55 ms in types-083442-a-1.
+
+### Rounds of 9 to 16 rows
+
+| Change | 2 users, ms a round | 4 users, ms a round | Words |
+|---|---|---|---|
+| Several 8-bit products now split each sum into more parts and work on all the rows together | -1.94 (-2.09 to -1.81) | -1.62 (-1.75 to -1.46) | Adding the parts in another order in F32 can change the last bit when rounded to BF16 |
+| One launch picks the experts and their weights for all the rows | -0.63 (-0.78 to -0.53) | -0.56 (-0.67 to -0.41) | same words |
+| Each layer computes the streams a second time instead of reading them back from memory | -1.13 (-1.29 to -0.97) | -1.36 (-1.51 to -1.18) | same words |
+
+Two M5 Ultra, 31 December, load types-064152-a-1, writing new code. The estimates use 262 rounds with two users and 389 with four.
+We measured the effect of each change separately within the same load. Parentheses give the 95 % ranges. A minus sign means time saved.
+
+### Reading prompts
+
+A load now chooses passes of up to 8,192 rows where the memory allows it, twice as many as 0.4.0. One user who sends 6,000 new tokens or more gets the first
+token about 4 % earlier (31 December, [table of 0.4.0](#prompt-passes-of-at-most-4096-rows)). The larger limit leaves passes of up to 4,200 new tokens unchanged. Beside users who are being
+answered passes stay at 2,048 rows. `--prefill-chunk 4096` brings the old width back.
+
+| Change | 500 new tokens, ms | 900 new tokens, ms | Words |
+|---|---|---|---|
+| Each Mac searches the index for half the rows when the prompt runs in one piece | -3.7 behind 100,000 kept tokens, 0.0 behind 33,000 | -5.1 behind 100,000 kept tokens, -1.3 behind 33,000 | same words |
+
+The Macs share the search from 9 rows and 300,000 scores on. Each row makes one score for every four tokens before it.
+Passes in two halves already shared the search.
+
+With 33,200 tokens already cached, we measured each change separately on two M5 Ultra Macs at 191, 255 and 383 new tokens (31 December, types-172025-a-1).
+- Sorting one user's expert requests at 129 to 384 rows with one copy of the 4-bit weights saved 1.3, 3.8 and 8.2 ms per prompt, respectively.
+- Mixing the eight gates in pairs at 128 to 384 rows saved 2.1, 2.2 and 2.6 ms per prompt, respectively.
+
 ## Changes from 0.3.18 to 0.4.0
 
 Faster rounds for many users, faster reading of prompts, and [a second kind of pack, without loss](#a-pack-without-loss). The forms that 0.3.18 could switch
@@ -97,7 +136,7 @@ One user, nobody writes, one load, 31 December, two M5 Ultra with 256 GB each, 3
 | **4,096 rows, the plugin's own choice** | **492** | **674** | **1,001** | **2,520** | **5,550** | **7,529** |
 | 8,192 rows, only with `--prefill-chunk 8192` | 499 | 672 | 961 | 2,417 | 5,370 | 7,259 |
 
-One to three prompts a cell behind a kept chat, three or four without one. A request that arrives while a pass runs waits for its end: up to about 0.8 s at 4,096 rows, 1.4 s at 8,192 (computed). Beside users who are being answered, passes stay at 2,048 rows.
+One to three prompts a cell behind a kept chat, three or four without one. With `--prefill-decode-share 0` a request that arrives meanwhile waits for the whole prompt, at every width. Beside users who are being answered, passes stay at 2,048 rows.
 
 ### A pack without loss
 

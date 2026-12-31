@@ -774,6 +774,9 @@ test "hy41_tp gpu forward: the kernels together give what the plain path does, f
     var b: Bench = undefined;
     try b.openOn(mlx.gpuStream(), .{ .bits = 4, .released = true, .wide = true }, null, null);
     defer b.close();
+    const forms = @import("forms.zig");
+    const saved = forms.probe;
+    defer forms.probe = saved;
     // Every kernel declines F32.
     var plain: Bench = undefined;
     try plain.openOn(mlx.gpuStream(), .{ .bits = 4, .wide = true }, null, null);
@@ -795,7 +798,9 @@ test "hy41_tp gpu forward: the kernels together give what the plain path does, f
         .{ .who = &.{ 2, 0, 1 }, .rows = 1 },
         .{ .who = &.{ 1, 0, 2 }, .rows = 8 },
         .{ .who = &.{ 0, 2 }, .rows = 1 },
+        .{ .who = &.{0}, .rows = 9 },
         .{ .who = &.{ 2, 0, 1 }, .rows = 8, .counts = &.{ 3, 8, 1 } },
+        .{ .who = &.{ 0, 2 }, .rows = 8 },
         .{ .who = &.{ 0, 2, 1 }, .rows = 1 },
         .{ .who = &every, .rows = 1 },
         // Rounds past the decode kernels' rows: 208 unlike blocks' and 288.
@@ -807,7 +812,10 @@ test "hy41_tp gpu forward: the kernels together give what the plain path does, f
         var g = b.g.scope();
         defer g.deinit();
         forgetDeclined();
+        forms.probe = .{};
         const got = try b.together(&g, &fast, call.who, call.rows, call.counts);
+        const rows = ops.shape(got)[0];
+        if (rows >= 9 and rows <= 16) try testing.expect(forms.probe.product > 0);
         inline for (comptime std.enums.values(declined.Kernel)) |k| if (declined.seen(k).kit or !declined.seen(k).why.eql(.empty)) {
             std.debug.print("call {d}: {t} took the plain path\n", .{ i, k });
             return error.KernelDeclined;

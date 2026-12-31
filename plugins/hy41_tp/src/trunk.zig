@@ -15,6 +15,7 @@ const ff = @import("experts.zig");
 const latent_sum = @import("latent_sum.zig");
 const read_trial = @import("read_once.zig");
 const engram = @import("engram.zig");
+const trace = @import("pass_trace.zig");
 const drafter = @import("drafter.zig");
 const config = @import("../config.zig");
 const Config = config.Config;
@@ -65,6 +66,7 @@ pub const Trunk = struct {
         head: weights.Matrix,
         /// What a forward and the drafter tell each other, if there is one.
         side: ?*drafter.Side = null,
+        pass_head: ?*trace.Head = null,
     };
 
     pub fn forward(w: *const Weights, shared: *const block.Shared, g: *Graph, ids: A, r: run.Run) !run.Out {
@@ -74,7 +76,8 @@ pub const Trunk = struct {
         const counts = if (w.side) |side| side.counts else &.{};
         const make: ?*start.Begun = if (w.side) |side| side.make else null;
         const begun: ?*const start.Begun = if (w.side) |side| side.take else null;
-        const rows: facts.Rows = try .init(g, w.turns, &c, counts);
+        var rows: facts.Rows = try .init(g, w.turns, &c, counts);
+        rows.prompt = facts.Prompt.of(c.mode, rows.users, counts, rows.tokens.len, c.tp.rank);
         defer rows.deinit(g);
         // A draft round is a step however many rows it reads.
         const prompt = counts.len == 0 and rows.tokens.len > fast.experts.decode_rows;
@@ -96,9 +99,18 @@ pub const Trunk = struct {
         const histories = if (w.side) |side| side.histories else null;
         const open = prepared orelse if (begun) |b| try g.a.dupe(A, b.open) else try indexer.openRows(cfg, &c, rows.starts);
         defer if (prepared == null) g.a.free(open);
+        const marks = if (w.pass_head) |h| &h.data else null;
+        const watch: ?trace.Watch = if (marks) |times| .{
+            .marks = times,
+            .hashes = if (times[0] == 0 and begun == null and n > 1) g.a.alloc(A, w.tables.len) catch &.{} else &.{},
+        } else null;
+        defer if (watch) |v| g.a.free(v.hashes);
         const early = submits and c.tp.active() and w.tables.len > 0 and make != null;
         if (submits and !early and begun == null and prepared == null) try facts.handOver(g, open, .{});
-        const found: A = if (begun) |b| b.found else if (w.tables.len > 0) try engram.lookup(g, cfg, &c, w.tables, every, taken, if (make) |b| b.past else null, if (early) open else null, histories) else .{};
+        if (w.pass_head) |h| h.point(&h.before);
+        const found: A = if (begun) |b| b.found else if (w.tables.len > 0) try engram.lookup(g, cfg, &c, w.tables, every, taken, if (make) |b| b.past else null, if (early) open else null, histories, if (watch) |v| v.hashes else &.{}) else .{};
+        if (w.pass_head) |h| h.point(&h.after);
+        if (watch) |v| v.poll(found);
         // Nothing before the first table reads its vectors, and the ranks must exchange them ahead of the first sum. Handed over, they are ahead.
         if (c.tp.active() and w.tables.len > 0 and !early and begun == null) row = try facts.after(g, row, &.{found});
         const all: Input = .{ .flat = flat, .row = row, .found = found, .dt = dt };
@@ -112,9 +124,11 @@ pub const Trunk = struct {
             ctx_a.rows = cut;
             ctx_b.rows = n - cut;
             ctx_b.positions = &second;
-            const rows_a: facts.Rows = try .init(g, w.turns, &ctx_a, &.{});
+            var rows_a: facts.Rows = try .init(g, w.turns, &ctx_a, &.{});
+            rows_a.prompt = rows.prompt;
             defer rows_a.deinit(g);
-            const rows_b: facts.Rows = try .init(g, w.turns, &ctx_b, &.{});
+            var rows_b: facts.Rows = try .init(g, w.turns, &ctx_b, &.{});
+            rows_b.prompt = rows.prompt;
             defer rows_b.deinit(g);
             // The first half ends a token group, so the second finds none open.
             const none = try g.a.alloc(A, w.layers.len);
@@ -128,18 +142,21 @@ pub const Trunk = struct {
             // One half's sum crosses the link while the GPU has a part of the other half's work.
             for (0..w.layers.len) |i| {
                 const last = i + 1 == w.layers.len;
+                defer if (watch) |v| v.poll(found);
                 // Of the last layer the second half reads only what the first one caches.
                 if (last) try a.cachesOnly(i) else try a.attention(i, false);
                 if (once) {
                     try b.attention(i, last and last_row);
                     if (!last) {
                         try a.feedTogether(&b, i);
+                        if (w.pass_head) |h| h.layer(i);
                         try sent.wait(g, i, b.x.y);
                     }
                     continue;
                 }
                 if (i > 0) {
                     try b.feedForward(i - 1);
+                    if (w.pass_head) |h| h.layer(i - 1);
                     try sent.wait(g, i - 1, b.x.y);
                 }
                 if (!last) try a.feedForward(i);
@@ -200,7 +217,9 @@ pub const Trunk = struct {
                     continue;
                 };
                 try kit.mlx_ops.asyncMany(&.{f.x.y});
+                if (w.pass_head) |h| h.layer(i);
                 if (prompt) try sent.wait(g, i, f.x.y);
+                if (watch) |v| v.poll(found);
             }
             if (late) |b| {
                 try f.land();
@@ -481,6 +500,12 @@ const Flow = struct {
         return engram.rowOf(lg, t, try lg.reshape(try lg.sliceAxis(f.found, 0, n, n + 1), shape(f.found)[1..]), f.dt);
     }
 
+    fn pairMix(f: *const Flow) bool {
+        const rows = f.rows.tokens.len;
+        return f.rows.large or (f.rows.prompt != null and fast.hc.promptPairs(rows)) or
+            (f.c.mode == .batched_rows and fast.hc.smallPairs(f.rows.users, rows));
+    }
+
     /// The streams in front of layer `i`'s attention, with its Engram table's row where it has one.
     fn attentionState(f: *Flow, lg: *Graph, i: usize) !streams.Streams {
         const eps = streams.epsOf(f.w.cfg);
@@ -496,7 +521,7 @@ const Flow = struct {
                 y.* = .{};
             };
         };
-        h.large = f.rows.large;
+        h.large = f.pairMix();
         return h;
     }
 
@@ -580,7 +605,7 @@ const Flow = struct {
         const cfg = f.w.cfg;
         const l = &f.w.layers[i];
         const eps = streams.epsOf(cfg);
-        f.x.large = f.rows.large;
+        f.x.large = f.pairMix();
         var m = try streams.enter(lg, f.x, &l.mlp_site, eps);
         m.x = try f.withProduct(lg, i, 1, m.x);
         const next = if (i + 1 == f.w.layers.len) null else f.w.layers[i + 1].attention.next(f.rows.tokens.len);
