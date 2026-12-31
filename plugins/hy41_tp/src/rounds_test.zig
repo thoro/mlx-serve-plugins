@@ -2425,6 +2425,126 @@ fn drawnLifetime(b: *Bench) !void {
     }
 }
 
+const PreparedPair = struct {
+    const trial = @import("trial.zig");
+    const turns = 5;
+    var mask: u32 = 0;
+    var counters: [2][turns]trial.Prepared = undefined;
+    var caches: [2]u64 = undefined;
+
+    fn job(b: *Bench) !void {
+        var r: Run = undefined;
+        try open(&r, b, 8, 1);
+        defer r.end();
+        try r.trust();
+        const engine = &r.m.rounds.?;
+        engine.d.sure_bias = try b.g.scalar(50, .float32);
+        const rank = r.m.base.tp.rank;
+        try testing.expect(trial.pass(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, mask }, 0, 7));
+        try testing.expect(!trial.bf16Head());
+        var layers: usize = 0;
+        for (0..engine.t.cfg.num_hidden_layers) |i| layers += @intFromBool(engine.t.cfg.indexed(i));
+        var refused: usize = 0;
+        var used: usize = 0;
+        var dropped: usize = 0;
+        for (0..turns) |turn| {
+            if (turn == 2) {
+                // Cancel a request after its drafts went out. The remaining requests change order.
+                r.users -= 1;
+                try testing.expect(engine.trails.get(r.slots[r.users]).?.proposal != null);
+                r.leave(r.users);
+            }
+            var fs: [8]abi.Forward = undefined;
+            var outs: [8]abi.ForwardOut = @splat(.{});
+            var handles: [8]abi.Handle = undefined;
+            var pos: [8]u32 = undefined;
+            var who: [8]usize = undefined;
+            const n = r.users;
+            for (fs[0..n], 0..) |*f, i| {
+                const u = (i + turn) % n;
+                who[i] = u;
+                pos[i] = @intCast(r.at[u]);
+                handles[i] = r.caches[u].slot.handle();
+                f.* = .{
+                    .mode = .verify,
+                    .settles_round = true,
+                    .rows = 1,
+                    .cache_ops = Host.real,
+                    .slots = .of(r.slots[u..][0..1]),
+                    .caches = .of(handles[i..][0..1]),
+                    .positions = .of(pos[i..][0..1]),
+                    .tokens = .of(r.texts[u].ids[r.at[u]..][0..1]),
+                    .accept_cap = if (u == 1) 1 else 3,
+                    .draft_seed = turn * 8 + u,
+                    .draft_temperature = 1,
+                    .suppress_mask = .{ .ctx = r.mask.ctx },
+                };
+                // At position two this copy could finish a group, but its first word is a stop.
+                if (u == 3) {
+                    f.draft_ids = .of(&.{ 17, 40, 17 });
+                    f.stop_ids = .of(&.{17});
+                }
+            }
+            const was = engine.counts.all.read;
+            try testing.expect(hooks.step_group.?(r.m, &fs, &outs, @intCast(n)).isOk());
+            try testing.expectEqual(turn > 0, engine.counts.all.read > was);
+            try testing.expect(engine.side.open_rows == null and engine.side.histories == null);
+            var need: usize = 0;
+            for (who[0..n], pos[0..n], outs[0..n]) |u, at, *out| {
+                const a = &out.round;
+                if (indexer.finishes(at, a.rows)) need += layers;
+                if (turn > 0 and u != 3 and a.n < a.rows) refused += 1;
+                b.seen.update(std.mem.sliceAsBytes(a.tokens[0..a.n]));
+                b.seen.update(std.mem.asBytes(&a.next_token));
+                b.seen.update(std.mem.asBytes(&a.rows));
+                b.seen.update(std.mem.asBytes(&a.accepted));
+                r.at[u] += a.n;
+                r.texts[u].ids[r.at[u]] = a.next_token;
+                try r.caches[u].kv.truncate(r.at[u], b.g.s);
+            }
+            const c = engine.prepared;
+            counters[rank][turn] = c;
+            if (turn == 0 or mask & 4 == 0) try testing.expectEqual(0, c.open_made);
+            try testing.expectEqual(if (turn > 0 and mask & 4 != 0) need else 0, c.open_used);
+            try testing.expectEqual(if (turn > 0 and mask & 8 != 0) n else 0, c.history_made);
+            try testing.expectEqual(c.history_made, c.history_used);
+            used += c.open_used;
+            dropped += c.open_made - c.open_used;
+        }
+        try testing.expect(refused > 0);
+        if (mask & 4 != 0) try testing.expect(used > 0 and dropped > 0);
+        caches[rank] = try Left.hash(&r);
+    }
+};
+
+test "hy41_tp prepared: both ranks keep the words and caches through refusals and cancellation with either or both bits" {
+    const trial = @import("trial.zig");
+    trial.test_wanted = true;
+    defer {
+        trial.test_wanted = null;
+        trial.load(false);
+    }
+    var first: ?u64 = null;
+    var caches: [2]u64 = undefined;
+    for ([_]u32{ 0, 4, 8, 12 }) |mask| {
+        PreparedPair.mask = mask;
+        var pair: Pair = .{ .job = &PreparedPair.job };
+        try pair.open(.{ .drafts = true }, null);
+        defer pair.close();
+        try pair.both();
+        try testing.expectEqualDeep(PreparedPair.counters[0], PreparedPair.counters[1]);
+        const hash = pair.ranks[0].seen.final();
+        try testing.expectEqual(hash, pair.ranks[1].seen.final());
+        if (first) |h| {
+            try testing.expectEqual(h, hash);
+            try testing.expectEqual(caches, PreparedPair.caches);
+        } else {
+            first = hash;
+            caches = PreparedPair.caches;
+        }
+    }
+}
+
 test "hy41_tp drawn: stop, limit, cancellation, prompt and reuse of a slot between rounds on both ranks" {
     {
         var pair: Pair = .{ .job = &drawnLifetime };

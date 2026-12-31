@@ -152,6 +152,9 @@ const Correction = struct {
 pub const Side = struct {
     /// How many of the forward's rows each user has, where they are unlike; the others count for nothing.
     counts: []const u32 = &.{},
+    /// Borrowed for this forward only, already submitted behind the previous round's drafts.
+    open_rows: ?[]A = null,
+    histories: ?[]const A = null,
     /// The target layers the drafter reads. What follows is what a forward leaves of its rows, one user's behind the other's.
     layers: []const u32,
     /// `[rows, hidden]`, behind the final norm.
