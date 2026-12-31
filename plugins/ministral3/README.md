@@ -8,37 +8,10 @@ The model is a Llama decoder with YaRN rope and Llama 4's query temperature: aft
 position `p` is multiplied by `1 + beta * ln(1 + floor(p / window))` (`llama_4_scaling_beta`, the window being
 `original_max_position_embeddings`). Inside the first window the factor is 1.
 
-## 0.1.9
+## Versions
 
-The same code as 0.1.8, built for the server [`mac-20261230c`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261230c). Use it only with that server.
-
-## 0.1.8
-
-The same code as 0.1.7, built for the server [`mac-20261230b`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261230b). Use it only with that server.
-
-## 0.1.7
-
-The same code as 0.1.6, built for the server [`mac-20261230a`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261230a). Use it only with that server.
-
-## 0.1.6
-
-The same code as 0.1.5, built for the server [`mac-20261229d`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261229d). Use it only with that server.
-
-## 0.1.5
-
-The same code as 0.1.4, built for the server [`mac-20261229c`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261229c). Use it only with that server.
-
-## 0.1.4
-
-The same code as 0.1.3, built for the server [`mac-20261229`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261229). Use it only with that server.
-
-## 0.1.3
-
-The same code as 0.1.2, built for the server [`mac-20261228`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261228). Use it only with that server.
-
-## 0.1.2
-
-The same code as 0.1.1, built for the server [`mac-20261227`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261227). Use it only with that server.
+0.1.2 to 0.1.9 hold the code of 0.1.1, each built for another server. Use a library only with its own: see
+[which release fits which](../../README.md#which-release-fits-which).
 
 ## Layout
 

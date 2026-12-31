@@ -51,12 +51,11 @@ experts, layer capture. The plugin has no settings of its own; for more than 16 
 
 ## What it needs
 
-- The library of [`pair-20261230c`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261230c) belongs to the server [`mac-20261230c`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261230c), commit `4112908f5`. Use it only there.
+- The server this version was built for: see [which release fits which](../../README.md#which-release-fits-which). Other servers can misread the plugin's abilities without an error.
 - An mlx-serve whose tensor ranks run a plugin's own drafter (`Caps.tensor_drafts`), ask it what a rank holds
-  (`DistHooks.rank_bytes`) and keep the prompts of models whose state is in the host's caches. mlx-serve main has none of
-  the three yet, and the plugin does not compile against its kit. Build the server and the kit from one tree, at the commit in
-  `MLX_SERVE_REF`. A server from before that commit's `folds_prompt_tail` for tensor groups does not save the prompts this version reads, and other
-  servers can misread the plugin's abilities without an error.
+  (`DistHooks.rank_bytes`) and keep the prompts of models whose state is in the host's caches. Build the server and the kit from one
+  tree, at the commit in `MLX_SERVE_REF`; no other server is tested. A server from before that commit's `folds_prompt_tail` for tensor
+  groups does not save the prompts this version reads.
 - Two Macs with 256 GB, joined over Thunderbolt. A rank holds about 161 GB of weights.
   Use the same chip and the same macOS on both: where Metal allows fewer than 1,024 threads a group, `hc_pre` adds its parts
   in another order, so two unlike Macs can round the same row differently, and no error says so.
@@ -104,35 +103,13 @@ Seconds to the first token, one user, 0.3.1 → 0.4.0:
 
 Prompts of 256K and 512K tokens were last measured for [`pair-20261227`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261227).
 
-## 0.4.6
+## 0.4.1 to 0.4.6
 
-The same code as 0.4.5, built for the server [`mac-20261230c`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261230c). Use it only with that server.
-
-## 0.4.5
-
-The same code as 0.4.4, built for the server [`mac-20261230b`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261230b). Use it only with that server.
-
-## 0.4.4
-
-The same code as 0.4.3, built for the server [`mac-20261230a`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261230a). Use it only with that server.
-
-## 0.4.3
-
-The same code as 0.4.2, built for the server [`mac-20261229d`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261229d). Use it only with that server.
-
-## 0.4.2
-
-The same code as 0.4.1, built for the server [`mac-20261229c`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261229c). Use it only with that server.
-
-## 0.4.1
-
-The same code as 0.4.0, built for the server [`mac-20261229`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261229). Use it only with that server. The tables above were measured with 0.4.0.
+The code of 0.4.0, each built for another server: see [which release fits which](../../README.md#which-release-fits-which). The tables above were measured with 0.4.0. One thing changed, in 0.4.1:
 
 - The number of drafts a round checks follows what earlier rounds kept. Those counts are now filed by the result of the round before; until now they were filed by the round's own result. The rule comes from the server's plugin kit.
 
 ## 0.4.0
-
-For the server [`mac-20261228`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261228). Use it only with that server.
 
 **32 users at once.** Start rank 0 with `--max-concurrent 32`; Mac 2 needs no flag. With 16, as before, requests 17 to 32
 wait until an answer has ended. More than 32 is not measured.
@@ -162,7 +139,7 @@ of one load of 0.3.1 and 82 those of another; those two loads agree with each ot
 
 ## 0.3.1
 
-The code of 0.3.0 with one change, built for the server [`mac-20261227`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261227). Use it only with that server.
+The code of 0.3.0 with one change.
 
 It keeps 8 GB of freed buffers for the next step, where that server gives a pair up to 16. `MLX_SERVE_CACHE_LIMIT` in the environment of both Macs sets another limit.
 
@@ -219,7 +196,7 @@ mlx-serve plugin install zig-out/lib/libglm53_tp.dylib
 
 `gpu-test` runs the kernel, split and pair tests on a Mac's GPU only; elsewhere they are skipped.
 
-Install on both Macs, set `"enabled": true` for `glm53_tp` in `~/.mlx-serve/plugins.json`, and put
+Install on both Macs, set `"enabled": true` in `~/.mlx-serve/plugins.json` (one switch for all outside plugins), and put
 `mlx-serve-glm53_tp.json` beside `config.json` in each Mac's pack. Then start the pair with `--dist tensor`.
 
 ## Layout

@@ -15,29 +15,37 @@ from a staged plugin kit linked at `.kit/kit`.
 
 ## Two Macs
 
-`dsv41_tp`, `nemochonk_tp`, `glm53_tp` and `hy41_tp` need server features that are partly still in open pull requests. The server
-builds in [thoro/mlx-serve](https://github.com/thoro/mlx-serve/releases) named `mac-<date>` have them, and the plugin
-release of the same date holds libraries built with that server's kit. Use both from one date, the same files on both
-Macs: a server whose plugin interface differs refuses the library or reads it wrongly. Each of these
-plugins names the server commit in its own `MLX_SERVE_REF`.
+`dsv41_tp`, `nemochonk_tp`, `glm53_tp` and `hy41_tp` run one model on two Macs that are joined over Thunderbolt 5. They are built for the
+server of [thoro/mlx-serve](https://github.com/thoro/mlx-serve/releases), a fork of mlx-serve, and use features that upstream does not
+have yet. To use them:
 
-| Server release | Plugin release that fits it |
-|---|---|
-| `mac-20261230c` | `pair-20261230c` |
-| `mac-20261230b` | `pair-20261230b` |
-| `mac-20261230a` | `pair-20261230a` |
-| `mac-20261229d` | `pair-20261229c` |
-| `mac-20261229c` | `pair-20261229b` |
-| `mac-20261229`, `mac-20261229b` | `pair-20261229` |
-| `mac-20261228` | `pair-20261228` |
-| `mac-20261227` | `pair-20261227` |
-| `mac-20261226` | `pair-20261226` |
-| `mac-20261225` | `hy41_tp-0.1.0` |
-| `mac-20261224`, `mac-20261224b` | `pair-20261224` |
+1. Take a server release and its plugin release from the table below, the same files on both Macs.
+2. Unpack the server, and keep `mlx-serve` and its `lib/` folder together. `SHA256SUMS` in the plugin release checks the libraries.
+3. Install the plugin and start the pair as its README says: [DeepSeek-V4.1](plugins/dsv41_tp#install-and-start),
+   [Hy4.1-flash](plugins/hy41_tp#install-and-start), [NemoChonk](plugins/nemochonk_tp#start), [GLM-5.3-Flash](plugins/glm53_tp#build-and-test).
 
-`pair-20261230c` holds `hy41_tp` 0.3.18, `dsv41_tp` 0.6.21, `nemochonk_tp` 0.2.9, `glm53_tp` 0.4.6 and `ministral3` 0.1.9.
+## Which release fits which
 
-Use only these pairs, and the same versions on both Macs. The server does not refuse a wrong library: it loads it and can misread what it can do.
+| Server (commit) | Plugins | `dsv41_tp` | `hy41_tp` | `nemochonk_tp` | `glm53_tp` | `ministral3` |
+|---|---|---|---|---|---|---|
+| [`mac-20261230c`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261230c) (4112908f5) | [`pair-20261230c`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261230c) | 0.6.21 | 0.3.18 | 0.2.9 | 0.4.6 | 0.1.9 |
+| [`mac-20261230b`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261230b) (81c96acad) | [`pair-20261230b`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261230b) | 0.6.20 | 0.3.17 | 0.2.8 | 0.4.5 | 0.1.8 |
+| [`mac-20261230a`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261230a) (133d472c1) | [`pair-20261230a`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261230a) | 0.6.19 | 0.3.16 | 0.2.7 | 0.4.4 | 0.1.7 |
+| [`mac-20261229d`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261229d) (966e768d2) | [`pair-20261229c`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261229c) | 0.6.16 | 0.3.15 | 0.2.6 | 0.4.3 | 0.1.6 |
+| [`mac-20261229c`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261229c) (6aa5dea30) | [`pair-20261229b`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261229b) | 0.6.14 | 0.3.14 | 0.2.5 | 0.4.2 | 0.1.5 |
+| [`mac-20261229b`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261229b) (a0c701d1f), [`mac-20261229`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261229) (e85f8b774) | [`pair-20261229`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261229) | 0.6.13 | 0.3.13 | 0.2.4 | 0.4.1 | 0.1.4 |
+| [`mac-20261228`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261228) (303236f18) | [`pair-20261228`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261228) | 0.6.3 | 0.3.3 | 0.2.3 | 0.4.0 | 0.1.3 |
+| [`mac-20261227`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261227) (3f07e3416) | [`pair-20261227`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261227) | 0.6.2 | 0.3.0 | 0.2.1 | 0.3.1 | 0.1.2 |
+| [`mac-20261226`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261226) (59d543af5) | [`pair-20261226`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261226) | 0.6.1 | 0.2.0 | 0.2.0 | 0.3.0 | 0.1.1 |
+| [`mac-20261225`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261225) (d264eceb8) | [`hy41_tp-0.1.0`](https://github.com/thoro/mlx-serve-plugins/releases/tag/hy41_tp-0.1.0) | – | 0.1.0 | – | – | – |
+| [`mac-20261224b`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261224b) (202796e18), [`mac-20261224`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261224) (8fd9b67d9) | [`pair-20261224`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261224) | 0.6.0 | – | 0.1.0 | 0.2.0 | 0.1.0 |
+
+**Use only the pairs of one row**, and the same versions on both Macs. Servers can number a plugin's abilities in another order under the same
+interface version. The server does not refuse such a library: it loads it without an error and misreads what it can do. That goes for
+every library in `~/.mlx-serve/plugins`. To build a plugin yourself, take the kit of the server commit in its `MLX_SERVE_REF`.
+
+What changed in each version is in the changelogs of [dsv41_tp](plugins/dsv41_tp/CHANGELOG.md) and [hy41_tp](plugins/hy41_tp/CHANGELOG.md),
+and in the READMEs of the others.
 
 ## The other plugins
 
