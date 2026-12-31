@@ -3158,7 +3158,15 @@ fn hcMixGWith(sc: *Scope, m: *const Dsv41Model, x: A, hc: *const Hc, eps: A, nor
 
 /// The split of a wide layer's mixes: made in the simdgroup sums' launch where that serves, else after `hcMixWide`.
 pub fn hcMixSplitWide(sc: *Scope, m: *const Dsv41Model, x: A, hc: *const Hc, eps: A) !Split {
-    if (hcMixByG(m, x, hc)) return (try hcMixGWith(sc, m, x, hc, eps, null, true)).sp.?;
+    // Only the standalone mix and split were timed here. A mix with the
+    // attention norm and the prompt's own crossover stay as they were.
+    const mid = trial.inTrunk(.mid_streams, dim(x, 0)) and m.hc_tg == 1024 and dim(x, 1) == 4 and
+        dim(x, 2) == 5120 and dim(hc.fn_w, 0) == 24 and mlx.mlx_array_dtype(x) == .bfloat16;
+    if (mid or hcMixByG(m, x, hc)) {
+        const r = try hcMixGWith(sc, m, x, hc, eps, null, true);
+        if (mid) trial.note(.mid_streams);
+        return r.sp.?;
+    }
     return hcSplitWide(sc, m, try hcMixWide(sc, m, x, hc, eps), eps);
 }
 
@@ -6226,6 +6234,14 @@ pub fn moeFused(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, h: A, idx: A
 fn moeFusedBehind(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, h: A, idx: A, wts: A, first: A, comptime grouped: bool) !?A {
     const kf = m.dec.moe_fp4;
     const R = dim(h, 0);
+    // Same words as a packed twin. Above 32 this may replace NAX, with
+    // different rounding. Declines leave the original choices in order.
+    if (grouped and trial.inTrunk(.expert_twin, R)) {
+        if (try dkern.moe_fp4.unpacked(sc, m, kf, ly, h, idx, wts, &m.tp_units[R - 1])) |y| {
+            trial.note(.expert_twin);
+            return y;
+        }
+    }
     if (m.batch.moe_nax) |nax| if (dkern.moe_nax.serves(R)) {
         if (try dkern.moe_nax.fused(sc, m, kf, nax, ly, h, idx, wts, &m.tp_units[R - 1], grouped)) |y| return y;
     };

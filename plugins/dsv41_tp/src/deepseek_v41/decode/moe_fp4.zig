@@ -167,10 +167,10 @@ pub const Few = struct {
 };
 
 /// Choose kernels and their matching scales together for this layer and row count.
-fn forCall(kern: Kernels, ly: *const dsv41.Layer, rows: usize) Kernels {
+fn forCall(kern: Kernels, ly: *const dsv41.Layer, use_nib: bool) Kernels {
     const few = kern.few;
     var k = kern;
-    k.nib = if (nibRows(rows)) ly.experts.nib else null;
+    k.nib = if (use_nib) ly.experts.nib else null;
     if (k.nib != null) inline for (Few.nib_names, 0..) |slot, i| {
         @field(k, slot) = few.nib[i];
     };
@@ -375,9 +375,9 @@ pub fn runDown(sc: *dsv41.Scope, kern: Kernels, R: usize, K: usize, N: usize, hc
 /// post) is the MoE output itself. The down is encoded behind what makes `first`, if set. Null where the launches decline.
 pub fn fused(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, own: Kernels, ly: *const dsv41.Layer, h: A, idx: A, wts: A, unit: *const dsv41.Split, first: A) !?A {
     const rows = dims(h, 0);
-    const kern = forCall(own, ly, rows);
+    const kern = forCall(own, ly, nibRows(rows));
     if (rows >= twin_from and rows <= twin_rows) {
-        if (try moeTwin(sc, m, kern, ly, h, idx, wts, unit)) |y| return try sc.reshape(y, &.{ ci(rows), ci(dims(h, 1)) });
+        if (try moeTwin(sc, m, kern, ly, h, idx, wts, unit, false)) |y| return try sc.reshape(y, &.{ ci(rows), ci(dims(h, 1)) });
     }
     var act = try moeUp(sc, m, kern, ly, h, idx, wts) orelse return null;
     if (first.ctx != null) {
@@ -388,13 +388,24 @@ pub fn fused(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, own: Kernels, ly: *co
     return try sc.reshape(y, &.{ ci(dims(h, 0)), ci(dims(h, 1)) });
 }
 
+/// The grouped expert trial. Above 32 the measured twin uses the
+/// admitted four-bit scale copy. Never displace NAX there without it.
+pub fn unpacked(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, own: Kernels, ly: *const dsv41.Layer, h: A, idx: A, wts: A, unit: *const dsv41.Split) !?A {
+    const rows = dims(h, 0);
+    const kern = forCall(own, ly, true);
+    if (rows > few_rows and kern.nib == null) return null;
+    const y = try moeTwin(sc, m, kern, ly, h, idx, wts, unit, true) orelse return null;
+    return try sc.reshape(y, &.{ ci(rows), ci(dims(h, 1)) });
+}
+
 var twin_logged = [_]bool{ false, false };
 
 /// The twin launches: gate/up passes of up to four slots, down passes of three. From sixteen rows on the down launch has a
 /// plan of its own and takes eight shared rows a pass.
-fn moeTwin(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: Kernels, ly: *const dsv41.Layer, h: A, idx: A, wts: A, unit: *const dsv41.Split) !?A {
+fn moeTwin(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: Kernels, ly: *const dsv41.Layer, h: A, idx: A, wts: A, unit: *const dsv41.Split, comptime plain: bool) !?A {
     if (!mlx.streamIsGpu(sc.s)) return null;
     var g = upArgs(m, ly, h, idx, wts, twin_rows) orelse return null;
+    if (plain and (g.k != 5120 or g.n != 1152 or g.topk != 6)) return null;
     var d = downArgs(ly, g.rows, g.n, g.topk, unit.pre, unit, twin_rows) orelse return null;
     if (kern.nib) |s| {
         g.s = s[0];
@@ -403,7 +414,7 @@ fn moeTwin(sc: *dsv41.Scope, m: *const dsv41.Dsv41Model, kern: Kernels, ly: *con
     const bank = ly.experts.down.w;
     if (g.experts == 0 or g.experts > 1024 or bank.ctx == null or dims(bank, 0) != g.experts) return null;
     const plan = try runTwinPlan(sc, kern, idx, g, 4);
-    const act = if (servesOnce(g.rows)) try runOnce(sc, kern, g, h, idx, wts) else try runTwinUp(sc, kern, g, h, idx, wts, plan);
+    const act = if (servesOnce(g.rows)) try runOnce(sc, kern, g, h, idx, wts) else try twinUp(sc, kern, g, h, idx, wts, plan, !plain and g.rows >= packed_from);
     const down = downPass(g.rows);
     const down_plan = if (down.span == 3) try runTwinPlan(sc, kern, idx, g, down.span) else plan;
     const parts = try runTwinDown(sc, kern, d, g, act, idx, down_plan, down, g.rows <= small_rows);
@@ -462,11 +473,14 @@ pub fn runTwinPlan(sc: *dsv41.Scope, kern: Kernels, idx: A, g: Up, span: usize) 
 }
 
 pub fn runTwinUp(sc: *dsv41.Scope, kern: Kernels, g: Up, x: A, idx: A, wts: A, plan: A) !A {
+    return twinUp(sc, kern, g, x, idx, wts, plan, g.rows >= packed_from);
+}
+
+fn twinUp(sc: *dsv41.Scope, kern: Kernels, g: Up, x: A, idx: A, wts: A, plan: A, pack: bool) !A {
     const shape = [_]c_int{ ci(g.rows), ci(g.topk + 1), ci(g.n) };
     const cs: usize = if (g.n % 2 == 0) 2 else 1;
     const groups = twinGroups(g, g.n / cs, .{ .span = 4, .shared = 4 }, twin_threads);
     var inputs = [_]A{ x, g.w, g.s, g.sw, g.ss, idx, wts, kern.lim, plan, undefined };
-    const pack = g.rows >= packed_from;
     if (pack) inputs[9] = try twinLaunch(sc, kern.pack, &.{x}, &.{ ci(g.rows), ci(g.k) }, .float32, .{ g.rows * g.k / 4, 1 }, twin_threads, &.{}, false);
     return twinLaunch(sc, if (pack) kern.packed_up else kern.twin_up, inputs[0..if (pack) @as(usize, 10) else 9], &shape, .bfloat16, .{ groups * twin_threads, 1 }, twin_threads, &.{
         .{ "K", g.k }, .{ "N", g.n }, .{ "TOPK", g.topk }, .{ "RG", 4 }, .{ "CS", cs }, .{ "SRG", 4 },

@@ -9,12 +9,22 @@ pub const Form = enum(u4) {
     base = 0, // Required marker in every trial mask.
     table_rows = 2, // Check a held table's pages before copying each prompt row.
     wide_parts = 7, // Four parts of K for selected wide trunk products.
+    route_eight = 8, // Eight parts of the router's dot product.
+    mid_streams = 9, // Stream mixes by simdgroup.
+    win_two = 10, // Two splits of a window without picks.
+    expert_twin = 11, // The twin gate/up without packing its input.
     dummy = 15,
 };
 
 pub fn bit(form: Form) u16 {
     return @as(u16, 1) << @backingInt(form);
 }
+
+/// Last width of the unpacked expert trial, including the range where
+/// the baseline is normally a matrix product.
+pub const twin_last = 37;
+
+const trunk_forms = bit(.route_eight) | bit(.mid_streams) | bit(.win_two) | bit(.expert_twin);
 
 const valid = blk: {
     var v: u16 = 0;
@@ -65,7 +75,7 @@ const Schedule = struct {
         };
         for (s.masks[0..n], ids[head..][0..n]) |*to, v| {
             to.* = @intCast(v);
-            if (to.* & bit(.wide_parts) != 0) s.groups = true;
+            if (to.* & (bit(.wide_parts) | trunk_forms) != 0) s.groups = true;
         }
         return true;
     }
@@ -98,6 +108,37 @@ pub fn enabled(form: Form, setting: bool) bool {
     return if (st.len == 0) setting else st.now & bit(form) != 0;
 }
 
+// These kernels also serve drafts, prompt pieces and cuts of a larger
+// batch. Only a whole launch in a standalone grouped trunk can take a bit.
+const Trunk = struct { rows: usize = 0, forms: u16 = 0, hosted: bool = false };
+threadlocal var trunk: Trunk = .{};
+
+pub fn enterTrunk(slots: usize, rows: usize, hosted: bool) Trunk {
+    const saved = trunk;
+    trunk = if (hosted or saved.hosted)
+        .{ .hosted = true }
+    else if (slots >= 2)
+        .{ .rows = rows, .forms = st.now & trunk_forms }
+    else
+        .{};
+    return saved;
+}
+
+pub fn leaveTrunk(saved: Trunk) void {
+    trunk = saved;
+}
+
+pub inline fn inTrunk(comptime form: Form, rows: usize) bool {
+    if (trunk.forms & bit(form) == 0 or rows != trunk.rows) return false;
+    return switch (form) {
+        .route_eight => (rows >= 56 and rows <= 95) or (rows >= 129 and rows <= 384),
+        .mid_streams => (rows >= 37 and rows <= 40) or (rows >= 45 and rows <= 48),
+        .win_two => rows >= 27 and rows <= 32,
+        .expert_twin => rows >= 32 and rows <= twin_last,
+        else => @compileError("not a grouped trunk trial"),
+    };
+}
+
 pub fn mask() u16 {
     return st.now;
 }
@@ -111,7 +152,7 @@ pub fn salt() u64 {
 }
 
 pub fn keeps(n: usize) bool {
-    return st.rounds_per_block != 0 or n <= st.fifth;
+    return st.rounds_per_block != 0 or st.fifth >= 100_000 or n <= st.fifth;
 }
 
 pub const Words = [8]i32;
@@ -150,7 +191,7 @@ pub fn round(n: usize) void {
 /// Calls outside stepRounds have no round-gaps line. Count one group per
 /// host call, even if the batch runs in pieces or retries its table read.
 pub fn otherGroup(slots: usize, hosted: bool) bool {
-    if (!st.groups or hosted or slots < 2) return false;
+    if (!st.groups or hosted or trunk.hosted or slots < 2) return false;
     round(slots);
     return true;
 }
@@ -202,6 +243,50 @@ pub fn finish() void {
 
 fn agreed(_: Words) anyerror!void {}
 
+pub fn testControl(forms: u16) !void {
+    if (!@import("builtin").is_test) @compileError("for tests only");
+    _ = begin("1");
+    try begins(&.{ 1, magic[0], magic[1], 1010, 0, 1, bit(.base) | forms }, 0, agreed);
+    try std.testing.expectEqual(bit(.base) | forms, mask());
+}
+
+test "dsv41_tp trial: four independent limits, whole grouped trunks only" {
+    const t = std.testing;
+    defer _ = begin(null);
+    try t.expectEqual(0x8f85, valid);
+    for ([_]u16{ 0, 1, 257, 513, 1025, 2049, 3841, 0x8001, 0x8f85 }) |control| {
+        if (control == 0) {
+            _ = begin(null);
+        } else try testControl(control);
+        for ([_]usize{ 1, 2, 4, 8, 28, 32 }) |writers| {
+            round(writers);
+            for (1..386) |r| {
+                const expected: u16 = if (writers == 1) 0 else control &
+                    ((if ((r >= 56 and r <= 95) or (r >= 129 and r <= 384)) @as(u16, 256) else 0) |
+                        (if ((r >= 37 and r <= 40) or (r >= 45 and r <= 48)) @as(u16, 512) else 0) |
+                        (if (r >= 27 and r <= 32) @as(u16, 1024) else 0) |
+                        (if (r >= 32 and r <= 37) @as(u16, 2048) else 0));
+                const saved = enterTrunk(writers, r, false);
+                defer leaveTrunk(saved);
+                inline for (.{ Form.route_eight, Form.mid_streams, Form.win_two, Form.expert_twin }) |form| {
+                    try t.expectEqual(expected & bit(form) != 0, inTrunk(form, r));
+                    try t.expect(!inTrunk(form, r - 1));
+                    const group = enterTrunk(writers, r, true);
+                    try t.expect(!inTrunk(form, r));
+                    const nested = enterTrunk(writers, r, false);
+                    try t.expect(!inTrunk(form, r));
+                    try t.expect(!otherGroup(writers, false));
+                    leaveTrunk(nested);
+                    leaveTrunk(group);
+                    try t.expectEqual(expected & bit(form) != 0, inTrunk(form, r));
+                }
+            }
+            try t.expectEqual(0, trunk.forms);
+            try t.expectEqual(0, observed.took);
+        }
+    }
+}
+
 test "dsv41_tp trial: only a control over 1,000 lets a lone writer's rounds turn the blocks" {
     const t = std.testing;
     defer _ = begin(null);
@@ -229,6 +314,23 @@ test "dsv41_tp trial: only a control over 1,000 lets a lone writer's rounds turn
     try t.expectEqual(1000, st.rounds_per_block);
 }
 
+test "dsv41_tp trial: 100,000 or more keeps chats longer than any length token" {
+    const t = std.testing;
+    defer _ = begin(null);
+    _ = begin("1");
+    for ([_]u32{ 0, 60, 99_999, 100_000, 129_279 }) |limit| {
+        try begins(&.{ 1, magic[0], magic[1], 0, limit, 1, 1 }, 0, agreed);
+        try t.expect(keeps(limit));
+        try t.expectEqual(limit >= 100_000, keeps(limit + 1));
+        try t.expectEqual(limit >= 100_000, keeps(250_000));
+        try t.expectEqual(0, salt());
+    }
+    // With rounds per block, even a small fifth word is a salt.
+    try begins(&.{ 1, magic[0], magic[1], 10, 60, 1, 1 }, 0, agreed);
+    try t.expect(keeps(250_000));
+    try t.expectEqual(60, salt());
+}
+
 test "dsv41_tp trial: table rows needs bit 2 and a launch" {
     const t = std.testing;
     defer _ = begin(null);
@@ -253,7 +355,7 @@ test "dsv41_tp trial: plain and split groups count the baseline too, only under 
     try t.expect(!otherGroup(8, false));
     try begins(&.{ 1, magic[0], magic[1], 1, 0, 2, 1, 0x8001 }, 0, agreed);
     try t.expect(!otherGroup(8, false));
-    inline for (.{Form.wide_parts}) |form| {
+    inline for (.{ Form.wide_parts, Form.route_eight, Form.mid_streams, Form.win_two, Form.expert_twin }) |form| {
         try begins(&.{ 1, magic[0], magic[1], 1010, 0, 2, 1, 1 | bit(form) }, 0, agreed);
         for (0..21) |i| {
             try t.expect(!otherGroup(1, false));

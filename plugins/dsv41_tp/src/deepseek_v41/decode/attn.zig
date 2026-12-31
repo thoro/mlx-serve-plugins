@@ -5,6 +5,7 @@
 const std = @import("std");
 const mlx = @import("mlx_serve").mlx;
 const device = @import("mlx_serve").mlx_device;
+const trial = @import("../trial.zig");
 const kernelSource = @import("../../kernel_text.zig").source;
 const dsv41 = @import("../deepseek_v41.zig");
 const decode = @import("decode.zig");
@@ -260,7 +261,10 @@ fn usersPartialsOn(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, m: *const dsv41.
     if (qs.len != 3 or qs[2] != HD or @mod(qs[1], 16) != 0 or mlx.mlx_array_dtype(q) != .bfloat16) return null;
     const K = picks(users[0].reads[0]);
     if (!servesPicks(K)) return null;
-    const S = splitsFor(m.cfg.sliding_window + K, mostSplits(step)) orelse return null;
+    // A group of eight users can be only a piece of the step. The trial
+    // covers one launch of all its rows, without compressed picks.
+    const two = K == 0 and m.cfg.sliding_window == 128 and qs[1] == 32 and qs[0] == step and trial.inTrunk(.win_two, step);
+    const S = splitsFor(m.cfg.sliding_window + K, if (two) 2 else mostSplits(step)) orelse return null;
     const width = 8;
     var meta_v: [USERS * dsv41.RING_SLACK][width]i32 = undefined;
     var inputs: [3 * USERS + 3]A = undefined;
@@ -300,7 +304,9 @@ fn usersPartialsOn(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, m: *const dsv41.
     }
     inputs[3 * USERS + 1] = meta;
     inputs[3 * USERS + 2] = try sc.keep(mlx.mlx_array_new_data(&[_]f32{scale}, &[_]c_int{1}, 1, .float32));
-    return try launch(sc, kern, &inputs, qs[0], qs[1], S, @intCast(K), psg orelse simdgroupsFor(step, qs[1], S));
+    const out = try launch(sc, kern, &inputs, qs[0], qs[1], S, @intCast(K), psg orelse simdgroupsFor(step, qs[1], S));
+    if (two) trial.note(.win_two);
+    return out;
 }
 
 test "dsv41_tp grouped attention: four and sixteen simdgroups a threadgroup give the same words" {

@@ -204,6 +204,14 @@ pub const Kernel = struct {
 
     /// The router's f32 logits of the bf16 rows `x` over the bf16 weight `w`, or null where the launch does not serve them.
     pub fn router(self: Kernel, sc: *dsv41.Scope, w: A, x: A) !?A {
+        const s = mlx.getShape(x);
+        if (s.len == 2 and s[1] == 5120 and trial.inTrunk(.route_eight, @intCast(s[0])) and std.mem.eql(c_int, mlx.getShape(w), &.{ 384, 5120 })) {
+            // Different f32 addition order. Keep the compressor and the
+            // existing eight-part interval independent of this trial.
+            const y = try denseRows(self.dense_slim, sc, w, x, 56, 8, .float32) orelse return null;
+            trial.note(.route_eight);
+            return y;
+        }
         const split = longSplit(x);
         return denseRows(self.bf16(split), sc, w, x, least_router, split, .float32);
     }
@@ -580,6 +588,73 @@ test "wide proj: the router's logits and the compressor's rows match an f32 prod
             try testing.expect(e.worst < 0.001);
         }
     };
+}
+
+test "wide proj: trial router at both limits, logits to rounding and six ordered picks" {
+    defer _ = trial.begin(null);
+    try trial.testControl(trial.bit(.route_eight));
+    const previous = round_forms.enter(28);
+    defer round_forms.leave(previous);
+    const metal = mlx.metalKernelsAvailable() and !mlx.virtualGpu() and @import("mlx_serve").mlx_device.naxAvailable();
+    const s = if (metal) mlx.gpuStream() else mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var m: dsv41.Dsv41Model = undefined;
+    m.batch = .{ .wide_proj = if (metal) try Kernel.build() else std.mem.zeroes(Kernel) };
+    defer if (metal) m.batch.wide_proj.?.deinit();
+    if (metal) {
+        m.gate_kernel = try dsv41.buildKernel("dsv41tp_gate", &.{ "x", "w" }, &.{"logits"}, dsv41.GATE_SOURCE, "");
+        m.route_kernel = try dsv41.buildKernel("dsv41tp_route", &.{ "logits", "bias", "scal" }, &.{ "idx", "wts" }, dsv41.ROUTE_SOURCE, "");
+    }
+    defer if (metal) {
+        _ = mlx.mlx_fast_metal_kernel_free(m.gate_kernel);
+        _ = mlx.mlx_fast_metal_kernel_free(m.route_kernel);
+    };
+    m.cfg.router_scaling_factor = 1.5;
+    m.cfg.moe_route_norm = true;
+    const old = decode.stand_in;
+    defer decode.stand_in = old;
+    decode.stand_in = if (metal) null else &struct {
+        fn stand(ins: []const A, _: []const u8, shape: []const c_int, dt: mlx.mlx_dtype, stream: mlx.mlx_stream) !A {
+            try testing.expectEqual(.float32, dt);
+            try testing.expectEqualSlices(c_int, &.{ 1, shape[0], 5120 }, mlx.getShape(ins[0]));
+            try testing.expectEqualSlices(c_int, &.{ 384, 5120 }, mlx.getShape(ins[1]));
+            try testing.expectEqual(384, shape[1]);
+            var sc = dsv41.Scope.init(testing.allocator, stream);
+            defer sc.deinit();
+            return sc.out(try sc.zeros(shape, dt));
+        }
+    }.stand;
+    var held = dsv41.Scope.init(testing.allocator, s);
+    defer held.deinit();
+    var ly: dsv41.Layer = undefined;
+    ly.top_k = 6;
+    ly.gate_w = if (metal) try held.astype(try held.mul(try inputs(&held, 1, 384, 5120), try held.f(0.03125)), .bfloat16) else try held.zeros(&.{ 384, 5120 }, .bfloat16);
+    ly.gate_bias = try held.zeros(&.{ 1, 384 }, .float32);
+    for ([_]usize{ 55, 56, 64, 80, 81, 82, 88, 95, 96, 128, 129, 193, 384, 385 }) |r| {
+        var sc = dsv41.Scope.init(testing.allocator, s);
+        defer sc.deinit();
+        const x = if (metal) try sc.op1(mlx.mlx_negative, try inputs(&sc, 1, r, 5120)) else try sc.zeros(&.{ ci(r), 5120 }, .bfloat16);
+        const k = m.batch.wide_proj.?;
+        trial.round(28);
+        const ref = if (metal) try dsv41.gateRows(&sc, &m, &ly, x) else A{ .ctx = null };
+        try testing.expectEqual(0, trial.observed.took);
+        const saved = trial.enterTrunk(28, r, false);
+        defer trial.leaveTrunk(saved);
+        const ran = (r >= 56 and r <= 95) or (r >= 129 and r <= 384);
+        try testing.expectEqual(null, try k.router(&sc, ly.gate_w, try sc.astype(x, .float32)));
+        try testing.expectEqual(0, trial.observed.took);
+        const got = try k.router(&sc, ly.gate_w, x);
+        try testing.expectEqual(ran or (r >= least_router and r <= most), got != null);
+        try testing.expectEqual(if (ran) trial.bit(.route_eight) else 0, trial.observed.took);
+        if (!metal or !ran) continue;
+        const want = try sc.matmul(try sc.astype(x, .float32), try sc.t2(try sc.astype(ly.gate_w, .float32)));
+        const err = try nax.compare(&sc, want, got.?, r, 384);
+        try testing.expect(err.worst < 0.0001 and err.control > 0.5);
+        const before = try dsv41.routeFrom(&sc, &m, &ly, ref);
+        const after = try dsv41.routeFrom(&sc, &m, &ly, got.?);
+        try checkWords(&sc, before.idx, after.idx);
+        try testing.expect((try nax.compare(&sc, before.wts, after.wts, r, 6)).worst < 0.0001);
+    }
 }
 
 fn agreeParts(_: trial.Words) !void {}

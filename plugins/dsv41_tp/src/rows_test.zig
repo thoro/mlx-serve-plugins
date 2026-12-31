@@ -6,6 +6,7 @@ const kit = @import("mlx_serve");
 const mlx = kit.mlx;
 const device = kit.mlx_device;
 const dsv41 = @import("deepseek_v41/deepseek_v41.zig");
+const trial = @import("deepseek_v41/trial.zig");
 const batch = @import("deepseek_v41/batch.zig");
 const narrow = @import("deepseek_v41/narrow.zig");
 const inside = @import("deepseek_v41/inside.zig");
@@ -174,7 +175,7 @@ pub fn packedExperts(comptime P: type, comptime pack: anytype) !void {
     const m = &b.m;
     const n_experts = 24;
     const k = 6;
-    const most = 33;
+    const most = trial.twin_last + 1;
     var banks = b.scope();
     defer banks.deinit();
     var ly = try expertLayer(&b, &banks, n_experts);
@@ -190,7 +191,13 @@ pub fn packedExperts(comptime P: type, comptime pack: anytype) !void {
         const up = std.mem.endsWith(u8, name, "up");
         faults[if (up) 0 else 1].few.nib[i] = wrong_half[i];
     }
-    for ([_]usize{ 2, 3, 4, 5, 6, 7, 8, 16, 32, most }) |n| for (std.enums.values(Picks)) |kind| {
+    defer _ = trial.begin(null);
+    try trial.testControl(trial.bit(.expert_twin));
+    const nax = try dkern.moe_nax.build();
+    defer nax.deinit();
+    m.batch.moe_nax = nax;
+    m.dec.moe_fp4 = kern;
+    for ([_]usize{ 2, 3, 4, 5, 6, 7, 8, 16, 31, 32, 33, trial.twin_last, most }) |n| for (std.enums.values(Picks)) |kind| {
         if (kind == .apart and n * k > n_experts) continue;
         errdefer std.debug.print("rows: packed experts at {d} rows, picks {t}\n", .{ n, kind });
         var sc = b.scope();
@@ -210,6 +217,26 @@ pub fn packedExperts(comptime P: type, comptime pack: anytype) !void {
             try testing.expectEqual(n <= 32, other != null);
         }
         try lone.expectSame(&want, &.{try fp4.fused(&sc, m, kern, &ly, x, idx, wts, &unit, .{ .ctx = null }) orelse return error.Declined});
+        if (n >= 31) {
+            m.tp_units[n - 1] = unit;
+            for ([_]bool{ false, true }) |copy| {
+                var layer = ly;
+                if (!copy) layer.experts.nib = null;
+                trial.round(8);
+                const ref = try dsv41.moeFused(&sc, m, &layer, x, idx, wts) orelse return error.Declined;
+                try testing.expectEqual(0, trial.observed.took);
+                const saved = trial.enterTrunk(8, n, false);
+                defer trial.leaveTrunk(saved);
+                const got = try dsv41.moeFused(&sc, m, &layer, x, idx, wts) orelse return error.Declined;
+                const changed = n == 32 or (copy and n > 32 and n <= trial.twin_last);
+                try testing.expectEqual(if (changed) trial.bit(.expert_twin) else 0, trial.observed.took);
+                if (changed) try lone.expectSame(&want, &.{got});
+                if (changed and n > 32) {
+                    const diff = try dkern.moe_nax.compare(&sc, ref, got, n, d);
+                    try testing.expect(diff.worst < 0.02 and diff.control > 0.5);
+                } else try lone.expectSame(&.{ref}, &.{got});
+            }
+        }
     };
 }
 

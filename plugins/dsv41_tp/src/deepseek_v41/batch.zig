@@ -33,6 +33,7 @@ const narrow = @import("narrow.zig");
 const few_forms = @import("few.zig");
 const group_index = @import("group_index.zig");
 const round_forms = @import("round_forms.zig");
+const trial = @import("trial.zig");
 const early_work = @import("start.zig");
 const late_rows = @import("late_rows.zig");
 const wob = @import("decode/wo_b.zig");
@@ -630,6 +631,8 @@ fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u
     const N = states.len;
     // The drafter and prompts share the projection handles. Select a layout
     // only during the eager trunk launches and restore it even on error.
+    const saved = trial.enterTrunk(slots, N, m.chunk != null);
+    defer trial.leaveTrunk(saved);
     const parts = if (m.batch.wide_proj) |*k| k.startParts(N, m.chunk != null) else null;
     defer if (parts) |k| k.endParts();
     m.ablation = try .rows(gpa, states);
@@ -1527,6 +1530,8 @@ pub fn checkMixWait(b: anytype) !void {
         .scale = try b.f32s(&pool, &.{24}),
         .base = try b.f32s(&pool, &.{24}),
     };
+    defer _ = trial.begin(null);
+    try trial.testControl(trial.bit(.mid_streams));
     // Exercise both the wide reference and every grid used by small groups.
     for (11..max_rows + 1) |n| for ([_]bool{ false, true }) |small| {
         const cols = if (small) few_forms.mixCols(2, n, true, false) else 0;
@@ -1538,6 +1543,14 @@ pub fn checkMixWait(b: anytype) !void {
         const ao = try sc.slice(attn, 0, 0, n);
         const eps = try dsv41.hcEps(&sc, m);
         const sf = try dsv41.hcMixSplitWide(&sc, m, x, &mixes[0], eps);
+        if (!small and n >= 36 and n <= 53) {
+            trial.round(8);
+            const saved = trial.enterTrunk(8, n, false);
+            defer trial.leaveTrunk(saved);
+            const by_g = try few_forms.mix(&sc, m, x, &mixes[0], eps, 0);
+            try same(&.{ sf.pre, sf.post, sf.comb }, &.{ by_g.pre, by_g.post, by_g.comb });
+            try std.testing.expectEqual(if ((n >= 37 and n <= 40) or (n >= 45 and n <= 48)) trial.bit(.mid_streams) else 0, trial.observed.took);
+        }
         const y = try dsv41.tpDecodeSum(&sc, m, ex);
         const xs = try dsv41.hcExpand(&sc, x, y, &sf);
         const pa = try dsv41.hcPreNormWide(&sc, m, xs, sf.pre, &mixes[1], wa);
@@ -2991,6 +3004,29 @@ fn checkFewSplits(picks: usize) !void {
     var out: [steps.len]A = undefined;
     for (&out, steps) |*o, total| o.* = try sc.astype(try Run.heads(&sc, &m, kern, q, &users, &at, total), .float32);
     try dsv41.evalAll(&out);
+    // Compare one grouped launch to the original cuts of those same rows,
+    // including the picked lists which must never take the window trial.
+    defer _ = trial.begin(null);
+    try trial.testControl(trial.bit(.win_two));
+    for (26..33) |rows| {
+        var scope = Scope.init(t.allocator, s);
+        defer scope.deinit();
+        const count = (rows + each - 1) / each;
+        var group = users[0..dkern.attn.USERS].*;
+        group[count - 1].reads = group[count - 1].reads[0 .. rows - (count - 1) * each];
+        trial.round(count);
+        const saved = trial.enterTrunk(count, rows, false);
+        defer trial.leaveTrunk(saved);
+        const p = try dkern.attn.usersPartials(&scope, kern, &m, try scope.slice(q, 0, 0, rows), group[0..count], 0.0442, rows) orelse return error.UsersDeclined;
+        const two = picks == 0 and rows >= 27;
+        try t.expectEqual(if (two) trial.bit(.win_two) else 0, trial.observed.took);
+        try t.expectEqual(@as(c_int, if (two) 2 else if (picks == 0) 4 else 8), p.splits);
+        var runs: [1]A = undefined;
+        const heads = (try mergeHeads(&scope, &m, 0, at[0..rows], &.{p}, &runs))[0];
+        const diff = try dkern.moe_nax.compare(&scope, try scope.slice(out[0], 0, 0, rows), heads, rows, 32 * 512);
+        try t.expect(diff.control > 0.5 and diff.worst < 0.01);
+        if (!two) try t.expectEqual(1, diff.equal);
+    }
     const size = slots * each * 32 * 512;
     const want = mlx.mlx_array_data_float32(out[0]).?[0..size];
     var top: f32 = 0;
