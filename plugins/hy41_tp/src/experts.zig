@@ -102,33 +102,33 @@ pub const Experts = struct {
             return .{ w, m.latent.read(rows), m.shared.read(rows) };
         return .{ m.routerOf(rows), m.latent.read(rows), m.shared.read(rows) };
     }
-};
 
-/// The launches that `m`'s experts take by the rows of a call, for the load's log: `1 to 5 few, 6 to 384 plan`, up to `most` rows. The names are
-/// `fast.experts.Way`'s; `mlx` where MLX multiplies in place of our kernels. `apart`: each row is another request's.
-pub fn ways(m: *const Experts, limit: f32, ready: bool, apart: bool, most: c_int, buf: []u8) ![]const u8 {
-    const w = m.codes(limit);
-    var text: std.ArrayList(u8) = .initBuffer(buf);
-    var from: c_int = 1;
-    var way = m.wayAt(&w, ready, from, apart);
-    while (from <= most) {
-        var next_from = from + 1;
-        var after = way;
-        while (next_from <= most) : (next_from += 1) {
-            after = m.wayAt(&w, ready, next_from, apart);
-            if (after != way) break;
+    /// The launches that `m`'s experts take by the rows of a call, for the load's log: `1 to 5 few, 6 to 384 plan`, up to `most` rows. The names are
+    /// `fast.experts.Way`'s; `mlx` where MLX multiplies in place of our kernels. `apart`: each row is another request's.
+    pub fn ways(m: *const Experts, limit: f32, ready: bool, apart: bool, most: c_int, buf: []u8) ![]const u8 {
+        const w = m.codes(limit);
+        var text: std.ArrayList(u8) = .initBuffer(buf);
+        var from: c_int = 1;
+        var way = m.wayAt(&w, ready, from, apart);
+        while (from <= most) {
+            var next_from = from + 1;
+            var after = way;
+            while (next_from <= most) : (next_from += 1) {
+                after = m.wayAt(&w, ready, next_from, apart);
+                if (after != way) break;
+            }
+            try text.printBounded("{s}{d} to {d} {s}", .{ if (from == 1) "" else ", ", from, next_from - 1, if (way) |x| @tagName(x) else "mlx" });
+            from = next_from;
+            way = after;
         }
-        try text.printBounded("{s}{d} to {d} {s}", .{ if (from == 1) "" else ", ", from, next_from - 1, if (way) |x| @tagName(x) else "mlx" });
-        from = next_from;
-        way = after;
+        return text.items;
     }
-    return text.items;
-}
 
-fn wayAt(m: *const Experts, w: *const fast.experts.Weights, ready: bool, rows: c_int, apart: bool) ?fast.experts.Way {
-    if (!ready) return null;
-    return if (m.lossless) |*b| fast.expert12.wayAt(b, rows, apart, w.limit) else fast.experts.wayAt(w, rows, apart);
-}
+    fn wayAt(m: *const Experts, w: *const fast.experts.Weights, ready: bool, rows: c_int, apart: bool) ?fast.experts.Way {
+        if (!ready) return null;
+        return if (m.lossless) |*b| fast.expert12.wayAt(b, rows, apart, w.limit) else fast.experts.wayAt(w, rows, apart);
+    }
+};
 
 /// For tests: is shown each call's picks.
 pub var watch: ?*const fn (A) anyerror!void = null;
