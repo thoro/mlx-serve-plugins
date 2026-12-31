@@ -1046,3 +1046,93 @@ test "hy41_tp gpu attention: absorb in fours keeps the exact query and rotary wo
         }
     }
 }
+
+test "hy41_tp gpu stairs: checks with several caches use the next tile and join, drafts and lone users keep their words" {
+    try tk.needNax();
+    const trial = @import("../trial.zig");
+    trial.load(true);
+    defer trial.load(false);
+    const Shape = struct { users: usize, per: usize, round: usize = 0 };
+    for ([_]Shape{
+        .{ .users = 1, .per = 8 },
+        .{ .users = 2, .per = 1 },
+        .{ .users = 2, .per = 3 },
+        .{ .users = 8, .per = 1 },
+        .{ .users = 3, .per = 3 },
+        .{ .users = 8, .per = 2 },
+        .{ .users = 3, .per = 6 },
+        .{ .users = 10, .per = 2, .round = 40 },
+        .{ .users = 8, .per = 3 },
+        .{ .users = 9, .per = 3 },
+        .{ .users = 7, .per = 4 },
+    }) |s| for ([_]bool{ false, true }) |indexed| {
+        errdefer std.debug.print("stairs attention {any}, indexed={any}\n", .{ s, indexed });
+        var x = if (indexed) try Inputs.indexed(16, s.users, s.per, 4096) else try Inputs.window(32, s.users, s.per, 512);
+        defer x.deinit();
+        var g = l.Graph.init(t.allocator, tk.stream());
+        defer g.deinit();
+        var kv: [attn.max_users]l.Array = undefined;
+        var c = try x.call(&g, kv[0..s.users]);
+        c.round = s.round;
+        try t.expect(trial.pass(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, 0 }, 0, 7));
+        const today = try wordsOf(&g, &c);
+        try t.expect(trial.pass(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, 8 }, 0, 7));
+        const Seen = struct {
+            var splits: c_int = 0;
+            fn read(gg: *l.Graph, cc: *const attn.Call, q: l.Array, r: c_int, h: c_int) anyerror![3]l.Array {
+                const out = try attn.partials(gg, cc, q, r, h);
+                splits = @import("mlx_serve").mlx_ops.shape(out[1])[2];
+                return out;
+            }
+        };
+        const got = try readBy(&g, &c, &Seen.read);
+        const n = x.rows.len;
+        const changed = s.users > 1 and (n <= 8 or (n >= 17 and n <= 27));
+        if (changed) {
+            try t.expectEqual(@as(c_int, if (indexed and n <= 8) 16 else 4), Seen.splits);
+        }
+        if (!changed or (n >= 17 and s.round == 0 and !indexed) or (s.round == 40 and indexed))
+            try t.expectEqualSlices(u16, today, got);
+        try expectNear(&x, &g, &.{ 0, n - 1 }, (try attn.attend(&g, &c)) orelse return error.Declined);
+    };
+}
+
+test "hy41_tp gpu stairs: KV words, key rows against float64, and both layouts at the tile boundaries" {
+    try tk.needNax();
+    const trial = @import("../trial.zig");
+    trial.load(true);
+    defer trial.load(false);
+    for ([_]usize{ 2, 5, 6, 7, 8, 9, 16, 17, 20, 27, 28, 79, 80, 81, 82 }) |rows| for ([_]usize{ 16, 32 }) |heads| {
+        errdefer std.debug.print("KV and keys {d} x {d}\n", .{ rows, heads });
+        const r: c_int = @intCast(rows);
+        const h: c_int = @intCast(heads);
+        var x = try Inputs.window(heads, 1, rows, 512);
+        defer x.deinit();
+        var g = l.Graph.init(t.allocator, tk.stream());
+        defer g.deinit();
+        var kv: [1]l.Array = undefined;
+        var c = try x.call(&g, &kv);
+        c.keys = (try key_rows.rowsOf(&g, c.kv_b)).?;
+        const raw = try tk.bf16Array(&g, try x.host.normal(rows * attn.row_width, 1), &.{ r, attn.row_width });
+        const norm = try g.fromSlice(f32, try x.host.normal(attn.latent, 1), &.{attn.latent});
+        var said: [2][]const u16 = undefined;
+        var cache: [2][]const u16 = undefined;
+        for ([_]u32{ 0, 256 }, 0..) |mask, i| {
+            try t.expect(trial.pass(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, mask }, 0, 7));
+            const before = key_rows.ran;
+            said[i] = try tk.words(&g, try attn.absorb(&g, &c, r, h));
+            try t.expectEqual(before + @intFromBool(r >= 28 or (mask == 256 and (r <= 8 or r >= 17))), key_rows.ran);
+            cache[i] = try tk.words(&g, (try attn.kvRows(&g, raw, norm, c.angles, 1e-5, false)) orelse return error.Declined);
+        }
+        try t.expectEqualSlices(u16, cache[0], cache[1]);
+        if (rows >= 28 or (rows > 8 and rows <= 16)) try t.expectEqualSlices(u16, said[0], said[1]);
+        var far: [2]f64 = @splat(0);
+        for ([_]usize{ 0, rows / 2, rows - 1 }) |row| for ([_]usize{ 0, heads / 2, heads - 1 }) |head| {
+            const want = x.absorbed(row, head);
+            const at = (row * heads + head) * attn.row_width;
+            for (&far, said) |*f, y| f.* = @max(f.*, tk.distance(y[at..][0..attn.latent], want[0..attn.latent]));
+            try t.expectEqualSlices(u16, said[0][at + attn.latent ..][0..attn.rotary], said[1][at + attn.latent ..][0..attn.rotary]);
+        };
+        try t.expect(far[1] < 1.5 * far[0] and far[1] < 5e-3);
+    };
+}

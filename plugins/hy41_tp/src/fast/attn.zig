@@ -288,13 +288,35 @@ pub fn facts(g: *Graph, rows: []const Row) !Array {
 /// From the queries `[R, H, 576]` in the KV rows' space: each split's unnormalised sum `[R, H, S, 512]`, largest score and weight sum `[R, H, S]`.
 pub const Read = fn (g: *Graph, c: *const Call, q: Array, r: c_int, h: c_int) anyerror![3]Array;
 
+/// Only the target with several caches. The drafter shares its own rows
+/// in fours and a single user's checks keep the same cuts as a lone row.
+fn stairs(c: *const Call) bool {
+    const r = c.rows.len;
+    if (!((r >= 2 and r <= 8) or (r >= 17 and r <= 27))) return false;
+    return c.kv.len > 1 and c.own == null and @import("../trial.zig").has(.stairs_attn);
+}
+
+fn readCut(c: *const Call, wide: usize, length: usize) Cut {
+    const r = c.rows.len;
+    const round = @max(c.round, r);
+    if (stairs(c)) {
+        const long = cut(9, length);
+        if (r <= 8) return long;
+        // A window of 20 to 25 rows took longer in two splits when
+        // encoded beside another one. Keep the larger round's other cuts.
+        if (round < 28 or (wide == 2 and r >= 20 and r <= 25 and round >= 40 and round < 80))
+            return fewer(28, wide, long);
+    }
+    const today = cut(r, length);
+    return if (c.large and c.kv.len > 1 and r <= decode_rows) fewer(round, wide, today) else today;
+}
+
 pub fn partials(g: *Graph, c: *const Call, q: Array, r: c_int, h: c_int) anyerror![3]Array {
     var most: usize = 0;
     for (c.rows) |x| most = @max(most, x.count);
     const groups: c_int = if (c.picks) |p| kit.mlx_ops.shape(p)[1] else 0;
     const wide = @divExact(h, 16);
-    var s = cut(c.rows.len, most + @as(usize, @intCast(groups)) * group);
-    if (c.large and c.kv.len > 1 and r <= decode_rows) s = fewer(@max(c.round, c.rows.len), @intCast(wide), s);
+    const s = readCut(c, @intCast(wide), most + @as(usize, @intCast(groups)) * group);
     const meta = try facts(g, c.rows);
     const args = inputs(c, q, c.picks orelse meta, meta);
     const at: l.Grid = .{ .grid = .{ wide * 32 * s.simdgroups, l.filled(r, wide * s.splits, l.gpuCores()), s.splits }, .group = 32 * s.simdgroups };
@@ -458,7 +480,7 @@ fn join(g: *Graph, c: *const Call, p: [3]Array, r: c_int, h: c_int) !Array {
     // Every threadgroup of a head joins all of its splits for itself, so one takes the head's 256 outputs and shares that work among 8 simdgroups.
     const nsg = 8;
     const at: l.Grid = .{ .grid = .{ value, h, @divTrunc(r + 15, 16) }, .group = 32 * nsg };
-    if (c.large and c.kv.len > 1 and r > 8 and r <= decode_rows) {
+    if (stairs(c) or (c.large and c.kv.len > 1 and r > 8 and r <= decode_rows)) {
         const splits = kit.mlx_ops.shape(p[1])[2];
         // Limit the compiled texts to the splits of long chats and those chosen by fewer.
         if (splits == 1 or splits == 2 or splits == 4 or splits == 16) {
@@ -536,7 +558,7 @@ pub fn kvRows(g: *Graph, x: Array, norm: Array, angles: Array, eps: f32, large: 
     const sh = kit.mlx_ops.shape(x);
     const alone = sh[0] == 1;
     // From 17 rows on, more than one user's round has. Timed at 28 and 98.
-    const wide = large and sh[0] > 16 and sh[0] <= 384;
+    const wide = (large and sh[0] > 16 and sh[0] <= 384) or (sh[0] >= 2 and sh[0] <= 8 and @import("../trial.zig").has(.stairs_keys));
     const at: l.Grid = if (alone or wide) .{ .grid = .{ sh[0] * 256, 1, 1 }, .group = 256 } else .{ .grid = .{ sh[0] * 32, 1, 1 }, .group = 32 };
     const out = try l.launch(g, if (alone) &row_one_kernel else if (wide) &row_wide_kernel else &row_kernel, &.{ x, norm, angles, try g.fromSlice(f32, &.{eps}, &.{1}) }, at, &.{}, 1, .{.{ sh, .bfloat16 }});
     return out[0];

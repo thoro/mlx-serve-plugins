@@ -128,7 +128,8 @@ pub const Matrix = struct {
 
     /// What a pass of `n` rows reads of it.
     pub fn read(m: Matrix, n: usize) A {
-        return if (fast.small_wide.takes(n)) m.wide orelse m.w else m.w;
+        if (m.wide) |w| if (fast.small_wide.reads(n, w)) return w;
+        return m.w;
     }
 
     fn turned(m: Matrix, g: *Graph) !A {

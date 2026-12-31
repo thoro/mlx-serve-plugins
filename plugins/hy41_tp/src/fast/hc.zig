@@ -30,6 +30,15 @@ pub const Form = union(enum) {
     }
 };
 
+/// The head has four mixes once a pass. The 84 other sites have eight.
+pub fn formFor(r: c_int, d: c_int, mix: c_int) Form {
+    if (mix == mult and d == 3072 and @import("../trial.zig").has(.stairs_stream)) {
+        if (r >= 17 and r <= 97) return .{ .row = .{} };
+        if (r > most_rows and r <= 192) return .{ .eight = 16 };
+    }
+    return .of(r);
+}
+
 /// The rows' streams and what the last sublayer adds to them: `h[i] + gates[4 + i] * rms_norm(y, norm)`.
 pub const Streams = struct {
     /// F32 `[R, 4, D]`.
@@ -200,7 +209,8 @@ fn epsArray(g: *Graph, e: Eps) !Array {
 /// The next sublayer's input, or the head's last hidden rows. Null where `refusal` names a reason.
 pub fn enter(g: *Graph, x: Streams, site: *const Site, eps: Eps) !?Entered {
     if (refusal(g.s, x, site) != null) return null;
-    return try enterBy(g, x, site, eps, .of(kit.mlx_ops.shape(x.h)[0]));
+    const sh = kit.mlx_ops.shape(x.h);
+    return try enterBy(g, x, site, eps, formFor(sh[0], sh[2], kit.mlx_ops.shape(site.mixes)[0]));
 }
 
 /// `enter` for a call that `refusal` serves, in the form `by`.
@@ -248,7 +258,7 @@ fn rowLaunch(comptime five: bool, g: *Graph, x: Streams, site: *const Site, e: A
     std.debug.assert(!x.waits or (!five and r <= forms.most_rows));
     // The same sums as row_kernel. At 9..16 the sum has already landed.
     const extra = !five and d == 3072 and forms.extended(few, .streams);
-    const again = forms.few(few) or extra;
+    const again = forms.few(few) or extra or (r > forms.tile_rows and mix == mult and formFor(r, d, mix) == .row);
     if (x.waits) forms.ran(.waited, few);
     if (again) forms.ran(.twice, few);
     const kernel = if (five)

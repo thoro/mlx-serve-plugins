@@ -257,16 +257,25 @@ fn routes(g: *Graph, router: Array, x: Array, bias: Array, rows: c_int) bool {
 /// All routers support this many rows. One launch also warms the wider calls.
 pub const route_rows = forms.most_rows;
 
+/// The last width faster in the joined launch than on the matrix units.
+const route_limit = 21;
+
+pub fn joinedRoute(rows: usize) bool {
+    return forms.extended(rows, .route) or
+        (rows > forms.tile_rows and rows <= route_limit and @import("../trial.zig").has(.stairs_route));
+}
+
 /// The threadgroups of each row count themselves in here, so each launch needs its own. Under 8 numbers MLX would hand them over by value.
 fn routeCounter(g: *Graph, rows: c_int) !Array {
+    if (rows > forms.tile_rows) return g.fromSlice(u32, &@as([route_limit]u32, @splat(0)), &.{route_limit});
     if (rows > route_rows) return g.fromSlice(u32, &@as([forms.tile_rows]u32, @splat(0)), &.{forms.tile_rows});
     return g.fromSlice(u32, &@as([route_rows]u32, @splat(0)), &.{route_rows});
 }
 
-/// `routeRow` for 2 to 8 rows (through 16 at D = 3072) `x` BF16 `[R, D]`, all in one launch. Each row has the words it has alone. Null where it does not serve the call.
+/// `routeRow` for 2 to 8 rows (through 16 at D = 3072, 21 on trial) `x` BF16 `[R, D]`, all in one launch. Each row has the words it has alone. Null where it does not serve the call.
 pub fn routeRows(g: *Graph, router: Array, x: Array, bias: Array, scale: f32) !?Route {
     const r = kit.mlx_ops.shape(x)[0];
-    if (r < 2 or (r > route_rows and !forms.extended(@intCast(r), .route)) or !routes(g, router, x, bias, r)) return null;
+    if (r < 2 or (r > route_rows and !joinedRoute(@intCast(r))) or !routes(g, router, x, bias, r)) return null;
     if (r > route_rows and kit.mlx_ops.shape(router)[1] != 3072) return null;
     const sh = kit.mlx_ops.shape(router);
     const picks: [2]c_int = .{ r, topk };
