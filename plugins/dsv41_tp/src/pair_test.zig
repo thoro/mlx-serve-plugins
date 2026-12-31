@@ -2397,6 +2397,12 @@ const Truth = struct {
     far: [3]std.StringHashMapUnmanaged([2]f64) = @splat(.empty),
     /// The requests that did not commit the exact run's tokens in every form.
     left_out: usize = 0,
+    /// One prompt alone is one draw of the rounding, and some part of its state then lies up to 1.57 times as far off (ten seeds of
+    /// `rideMergeRounded`, 1.72 on the chip). So its parts are held to `limit` together, up to 1.14 there and 1.19 on the chip, and each to `one_part`.
+    one_prompt: bool = false,
+
+    const one_part = 2.5;
+    const together = "prompt's state";
 
     /// How much further than today's a form may leave a part. Rounding alone comes to 1.36 (ten seeds of `lastRowsRounded` over both packs), a replay that
     /// is too short to 1.8 and more (5.3 on the Engram pack).
@@ -2466,12 +2472,16 @@ const Truth = struct {
                 try testing.expectEqual(n, own.len);
                 for (own, want) |x, w| {
                     const d = w.far(.of(x.x));
-                    const e = try sums.getOrPut(t.arena.allocator(), x.name);
-                    if (!e.found_existing) {
-                        e.key_ptr.* = try t.arena.allocator().dupe(u8, x.name);
-                        e.value_ptr.* = .{ 0, 0 };
+                    const of_state = t.one_prompt and k == 0 and !std.mem.eql(u8, x.name, "logits");
+                    const names = [_][]const u8{ x.name, together };
+                    for (names[0..if (of_state) 2 else 1]) |name| {
+                        const e = try sums.getOrPut(t.arena.allocator(), name);
+                        if (!e.found_existing) {
+                            e.key_ptr.* = try t.arena.allocator().dupe(u8, name);
+                            e.value_ptr.* = .{ 0, 0 };
+                        }
+                        e.value_ptr.* = .{ e.value_ptr[0] + d * d, e.value_ptr[1] + 1 };
                     }
-                    e.value_ptr.* = .{ e.value_ptr[0] + d * d, e.value_ptr[1] + 1 };
                 }
             };
         }
@@ -2497,13 +2507,19 @@ const Truth = struct {
                 if (own > logits_off) continue;
                 own = logits_off;
             }
-            times = @max(times, @sqrt(v.value_ptr[0] / n) / @max(own, 1e-6));
+            const alone = t.one_prompt and std.mem.startsWith(u8, v.key_ptr.*, "prompt's ") and !std.mem.eql(u8, v.key_ptr.*, together);
+            times = @max(times, @sqrt(v.value_ptr[0] / n) / @max(own, 1e-6) * @as(f64, if (alone) limit / one_part else 1));
         }
         return times;
     }
 
     /// Form 1 lies no further from the truth than today's form 0. `names`: the forms'.
     fn verdict(t: *const Truth, names: []const []const u8) !void {
+        try t.tell(names);
+        try testing.expect(t.most(1) <= limit);
+    }
+
+    fn tell(t: *const Truth, names: []const []const u8) !void {
         const a = testing.allocator;
         const parts = try a.alloc([]const u8, t.far[0].count());
         defer a.free(parts);
@@ -2521,7 +2537,6 @@ const Truth = struct {
             std.debug.print("\n", .{});
         }
         for (names[1..], 1..) |n, f| std.debug.print("AGAINST THE TRUTH: {s} leaves a part at most {d:.2} times as far off as {s}, limit {d:.1}\n", .{ n, t.most(f), names[0], limit });
-        try testing.expect(t.most(1) <= limit);
     }
 };
 
@@ -2600,16 +2615,18 @@ fn close(a: A, b: A, part: f32) !bool {
 /// Four histories from the first Engram ride, restored four times to exercise grouped launches without doing sixteen prefills.
 pub fn rideMerge(comptime P: type, comptime pack: anytype) !void {
     if (comptime !@hasField(abi.AuxHooks, "begin_prompt_at")) return error.SkipZigTest;
-    try rideMergeAs(P, pack, if (builtin.os.tag == .linux) .exact else .metal);
+    try testing.expect(try rideMergeAs(P, pack, if (builtin.os.tag == .linux) .exact else .metal, false) <= Truth.limit);
 }
 
-/// `rideMerge` itself without a chip, its rounding drawn from `seed`.
+/// `rideMerge` itself without a chip, its rounding drawn from `seed`: that passes, and the round inside a prompt whose last token is another does not.
 pub fn rideMergeRounded(comptime P: type, comptime pack: anytype, seed: u64) !void {
     if (comptime !answered or !@hasField(abi.AuxHooks, "begin_prompt_at")) return error.SkipZigTest;
-    try rideMergeAs(P, pack, .{ .rounded = seed });
+    try testing.expect(try rideMergeAs(P, pack, .{ .rounded = seed }, false) <= Truth.limit);
+    try testing.expect(try rideMergeAs(P, pack, .{ .rounded = seed }, true) > Truth.limit);
 }
 
-fn rideMergeAs(comptime P: type, comptime pack: anytype, how: Arithmetic) !void {
+/// How much further from the truth the merged round leaves a part. `wrong`: its prompt's last token is another.
+fn rideMergeAs(comptime P: type, comptime pack: anytype, how: Arithmetic, wrong: bool) !f64 {
     if (how == .metal and (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable())) return error.SkipZigTest;
     how.begin();
     how.form(0);
@@ -2662,6 +2679,7 @@ fn rideMergeAs(comptime P: type, comptime pack: anytype, how: Arithmetic) !void 
     try sameCalls();
     const Program = struct {
         seeds: *const Prefixes,
+        prompt: [21]u32 = ids[0..21].*,
         ride: bool,
         rounds: [2][2][slots.len]abi.Round = @splat(@splat(@splat(.{}))),
         arena: std.heap.ArenaAllocator = .init(testing.allocator),
@@ -2714,14 +2732,14 @@ fn rideMergeAs(comptime P: type, comptime pack: anytype, how: Arithmetic) !void 
             defer m.ahead.clear();
             ride_rounds.set(p.ride);
             for (slots, 0..) |slot, i| try testing.expect(h.restore_at(m, slot, p.seeds.snapshots[rank][i % 4], starts[i % 4]).isOk());
-            try testing.expect(h.begin_prompt_at.?(m, prompt, .of(ids[0..21]), .{}, 0, 17).isOk());
+            try testing.expect(h.begin_prompt_at.?(m, prompt, .of(&p.prompt), .{}, 0, 17).isOk());
             var host: Host = .{ .m = m, .rounds = &p.rounds[rank] };
             const company: ride_rounds.Company = .{ .ctx = &host, .decoding = slots.len, .round = &Host.round };
             const price = &m.mdl.batch.price;
             price.* = .{};
             price.ran(15, 41, 87000000);
             const pending = price.*;
-            const out = try P.hosting(m, prompt, ids[0..21], 0, &company);
+            const out = try P.hosting(m, prompt, &p.prompt, 0, &company);
             defer _ = mlx.mlx_array_free(out);
             try mlx.check(mlx.mlx_array_eval(out));
             try testing.expectEqual(@intFromBool(p.ride), host.calls);
@@ -2764,6 +2782,7 @@ fn rideMergeAs(comptime P: type, comptime pack: anytype, how: Arithmetic) !void 
     for (&ps, 0..) |*p, f| {
         Group.leave();
         how.form(f);
+        if (wrong and p.ride) p.prompt[p.prompt.len - 1] ^= 1;
         try pair.settle(p);
         // Only the settled pass needs to copy the windows back to the host.
         p.capture = true;
@@ -2784,6 +2803,7 @@ fn rideMergeAs(comptime P: type, comptime pack: anytype, how: Arithmetic) !void 
     }
     var truth = try Truth.open(pack, "fixtures/ride_rounds_engram.bin");
     defer truth.close();
+    truth.one_prompt = true;
     var most: f64 = 0;
     for (ps[0].parts[0], ps[1].parts[0]) |apart, hosted| {
         // Each quartet reuses the first prompt and the same four exact histories.
@@ -2792,10 +2812,14 @@ fn rideMergeAs(comptime P: type, comptime pack: anytype, how: Arithmetic) !void 
         if (how == .exact) most = @max(most, try furthestRide(apart, hosted));
     }
     if (comptime builtin.os.tag == .linux) try testing.expectEqual(0, answers.strangers);
-    if (how != .exact) return truth.verdict(&.{ "apart", "hosted" });
+    if (how != .exact) {
+        try truth.tell(&.{ "apart", "hosted" });
+        return truth.most(1);
+    }
     std.debug.print("RIDE MERGE at most {d:.7} apart, {d} writers excluded from reference\n", .{ most, truth.left_out });
     try testing.expectEqual(0, truth.left_out);
     try testing.expect(most < 0.005);
+    return truth.most(1);
 }
 
 /// A round of others inside a prompt's last chunk, against the same round behind the prompt: the prompt's logits and state, every writer's round and
@@ -3126,7 +3150,9 @@ pub fn prefixes(comptime P: type, comptime pack: anytype) !void {
     var pair: Pair(P) = undefined;
     try pair.open(pack, true);
     defer pair.close();
-    // The same launches leave the same words. Where the last rows ride, `prefixesExact` holds the limit and `lastRows` the chip's rounding.
+    // The same launches leave the same words. Where the last rows ride, `prefixesExact` holds both to the same numbers and `lastRows` the chip to the
+    // exact ones: over 96 prompts of 20 to 200 ids the state left by a riding prompt lay 0.999 times as far off as by a pass of its own (95 %
+    // 0.986 to 1.013), while one prompt's logits may turn with an expert's pick. So only the ranks and what is kept are compared here.
     try checkPrefixes(P, &pair, false, null);
     try checkPrefixes(P, &pair, true, std.math.inf(f64));
 }
@@ -3645,7 +3671,6 @@ pub fn pictures(comptime P: type, comptime pack: anytype, comptime tables: bool)
             try pair.settle(p);
             try testing.expect(try same(p.logits[0], p.logits[1]));
         }
-        std.debug.print("PICTURES {d}: resumed {d:.7} from cold with its last id riding\n", .{ n, try logitsGap(runs[0].logits[0], runs[1].logits[0]) });
         try testing.expect(try same(runs[4].logits[0], runs[5].logits[0]));
         try testing.expect(!try same(runs[0].logits[0], runs[2].logits[0]));
         try testing.expect(!try same(runs[0].logits[0], runs[3].logits[0]));
@@ -3666,19 +3691,6 @@ pub fn pictures(comptime P: type, comptime pack: anytype, comptime tables: bool)
         try pair.settle(&plain);
         try testing.expect(try same(plain.logits[0], runs[3].logits[0]));
     }
-}
-
-/// `gapOf` two outputs.
-fn logitsGap(a: A, b: A) !f64 {
-    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
-    defer arena.deinit();
-    const s = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(s);
-    var sc = dsv41.Scope.init(testing.allocator, s);
-    defer sc.deinit();
-    var parts: std.ArrayList(Part) = .empty;
-    for ([_]A{ a, b }) |x| try addRidePart(arena.allocator(), &parts, &sc, "logits", x);
-    return gapOf(parts.items[0].x, parts.items[1].x);
 }
 
 fn pictureStep(comptime P: type, m: *P.Model, slot: u32, ids: []const u32, pos: usize, media: ?A) !A {

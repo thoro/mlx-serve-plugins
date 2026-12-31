@@ -2453,15 +2453,9 @@ test "dsv41_tp ride merge: 16 writers times 3 on the Engram trunk with all forms
     try pair_test.rideMerge(Driven, fixture.v41EngramDsparkFiles);
 }
 
-test "dsv41_tp ride merge: TRACE rounding drawn from ten seeds" {
-    if (@import("builtin").os.tag != .linux) return error.SkipZigTest;
-    for (1..11) |seed| {
-        std.debug.print("SEED {d}\n", .{seed});
-        pair_test.rideMergeRounded(Driven, fixture.v41EngramDsparkFiles, seed) catch |e| switch (e) {
-            error.SkipZigTest => return e,
-            else => std.debug.print("SEED {d}: {t}\n", .{ seed, e }),
-        };
-    }
+test "dsv41_tp ride merge: the measure lets rounding pass and stops a prompt with another last token" {
+    // Of ten seeds the one with the part that lay furthest off.
+    try pair_test.rideMergeRounded(Driven, fixture.v41EngramDsparkFiles, 2);
 }
 
 test "dsv41_tp span sums: sent one by one they leave a pair's prompt the same numbers and the same exchanges" {
