@@ -3628,20 +3628,6 @@ pub fn attention(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, p0: us
     return if (pre != null) y else ablation.attn(sc, m, li, try tpSum(sc, m, y));
 }
 
-// Only the upper replay supplies a floor here. Check the pick width that
-// compressed will produce or reuse, so a short cache keeps plain QK when
-// the fragment reader cannot cover its last tile.
-fn turnReplay(m: *const Dsv41Model, ly: *const Layer, sh: *const Shared, rows: usize, p0: usize) bool {
-    if (!trial.inPrompt(.replay_turn) or sh.floor == null or rows != 128 or m.act != .bfloat16) return false;
-    const c = &m.cfg;
-    if (c.sliding_window != 128 or c.dsv4_rope_head_dim != 64) return false;
-    const picks = if (ly.ratio == 0) 0 else if (ly.idx != null and !sh.topk_ready)
-        @min(c.dsv4_index_topk, (p0 + rows) / ly.ratio)
-    else if (sh.topk.ctx != null) dim(sh.topk, 1) else 0;
-    return gatherServes(c.sliding_window, c.num_attention_heads, c.head_dim, picks) and
-        acore.fragServes(c.num_attention_heads, c.head_dim, c.sliding_window + picks, c.dsv4_o_groups, c.dsv4_rope_head_dim);
-}
-
 /// `attention` before the ranks' sum: this rank's groups of the output.
 pub fn attentionPart(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, p0: usize, sh: *Shared, pre: ?Proj) !A {
     const c = &m.cfg;
@@ -3657,7 +3643,7 @@ pub fn attentionPart(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, x: A, p0
         var a: [3]A = undefined;
         try runRegion(sc, m, li, .q_kv, &.{ x, pos }, &a);
         pj = .{ .q = a[0], .kv = a[1], .qr = a[2] };
-    } else pj = try qkvProjWith(sc, m, ly, ropeFor(m, li).fwd, x, pos, turnReplay(m, ly, sh, L, p0));
+    } else pj = try qkvProj(sc, m, ly, ropeFor(m, li).fwd, x, pos);
     var q = pj.q;
     const qr = pj.qr;
     const kv = pj.kv;
@@ -3766,10 +3752,10 @@ fn attnGather(sc: *Scope, m: *Dsv41Model, sink: A, q: A, qt: A, keys_w: A, wp: u
     var s: [1]A = undefined;
     if (qt.ctx == null)
         try runKernelAt(sc, g.qk, &.{ q, keys_w, comp, picks, meta }, &s_out, stock_ln, &stock, &bf16, &s)
-    else if (frag) |k| {
-        try runKernelAt(sc, k.qk, &.{ q, keys_w, comp, picks, meta, qt }, &s_out, acore.launchTgs(NK / acore.frag_tile, L), &.{}, &bf16, &s);
-        if (grouped == null and L == 128 and trial.inPrompt(.replay_turn)) trial.note(.replay_turn);
-    } else try runKernelAt(sc, g.qk_t, &.{ q, keys_w, comp, picks, meta, qt }, &s_out, stock_ln, &stock, &bf16, &s);
+    else if (frag) |k|
+        try runKernelAt(sc, k.qk, &.{ q, keys_w, comp, picks, meta, qt }, &s_out, acore.launchTgs(NK / acore.frag_tile, L), &.{}, &bf16, &s)
+    else
+        try runKernelAt(sc, g.qk_t, &.{ q, keys_w, comp, picks, meta, qt }, &s_out, stock_ln, &stock, &bf16, &s);
     var p: [1]A = undefined;
     try runKernelAt(sc, g.sm, &.{ s[0], picks, sink, meta, scal }, &.{.{ .shape = &.{ ci(L), ci(H), ci(NK) }, .dt = .float16 }}, .{ .grid = .{ ci(H * 32), ci(L), 1 }, .tg = .{ 128, 1, 1 } }, &.{.{ .name = "NJ", .v = ci((NK + 31) / 32) }}, &.{.{ "PT", .float16 }}, &p);
     if (g.stages) |stages| stages.keep(s[0], p[0]);
@@ -4622,32 +4608,11 @@ pub fn attnOutRoped(sc: *Scope, m: *Dsv41Model, ly: *const Layer, r: A) !A {
 
 /// The grouped `wo_a` of heads already grouped and inverse-roped `[og, L, in]`: `[L, og * o_lora]` in `m.act`.
 pub fn attnOutA(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, ob: A, dense_wo_a: ?A, words: bool) !A {
-    const grouped = try attnOutGrouped(sc, ly, ob, dense_wo_a);
-    // A one-span woa_piece has already put the groups in row order.
-    if (trial.inPrompt(.piece_bf) and dim(grouped, 0) == 1) return sc.astype(try sc.reshape(grouped, &.{ ci(dim(ob, 1)), -1 }), m.act);
-    return sc.astype(try regroupRows(sc, &.{grouped}, words), m.act);
+    return sc.astype(try regroupRows(sc, &.{try attnOutGrouped(sc, ly, ob, dense_wo_a)}, words), m.act);
 }
 
 /// Group-major projections for `regroupRows`. With column bands the leading axis enumerates group then band.
 fn attnOutGrouped(sc: *Scope, ly: *const Layer, ob: A, dense_wo_a: ?A) !A {
-    const a = &ly.wo_a;
-    if (trial.inPrompt(.piece_bf) and a.s.ctx != null and a.qp.mode == .mxfp8 and
-        mlx.mlx_array_dtype(ob) == .bfloat16 and dim(ob, 0) == 4 and dim(ob, 2) == 4096 and dim(a.w, 1) == 1024)
-    {
-        const rows = dim(ob, 1);
-        const w = dense_wo_a orelse a.kept;
-        if (rows == 256 and w.ctx != null and wpiece.fits(&.{ob}, w, wpiece.tile)) {
-            const y = try sc.keep(try wpiece.launch(sc.s, &.{ob}, w, wpiece.tile));
-            trial.note(.piece_bf);
-            // One group of 4096 columns also fits a later join for output B.
-            return sc.expand(y, 0);
-        }
-        if (rows > 0 and rows < 256 and dense_wo_a != null) {
-            const y = try a.quantized(sc, ob);
-            trial.note(.piece_bf);
-            return y;
-        }
-    }
     const wd = dense_wo_a orelse if (ly.wo_a.s.ctx == null) ly.wo_a.w else if (dim(ob, 1) >= DENSE_ROWS) try ly.wo_a.dense(sc, mlx.mlx_array_dtype(ob)) else none;
     if (dense_wo_a != null and mlx.mlx_array_dtype(ob) == .bfloat16 and mlx.mlx_array_dtype(wd) == .bfloat16) {
         const g = dim(ob, 0);
@@ -5301,7 +5266,7 @@ pub const Routes = struct { idx: A, wts: A };
 /// f32 router logits `x @ gate_w^T`: the GEMV kernel at decode width, one f32 matmul once the rows are many.
 pub fn gateLogits(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !A {
     if (dim(x, 0) > region_rows) {
-        // The regular NAX chain as one launch. Only the prompt trial can replace split K.
+        // The chain as one launch where MLX runs its regular NAX kernel (the same words).
         if (try ggemm.router(sc.s, x, ly.gate_w)) |y| return sc.keep(y);
         const w = try sc.astype(ly.gate_w, .float32);
         return try sc.matmul(try sc.astype(x, .float32), try sc.transpose(w, &.{ 1, 0 }));
@@ -5453,8 +5418,6 @@ const Joined = struct {
         const r = m.rider orelse return .{ .in = in };
         if (r.next == m.n_layers or &m.layers[r.next] != ly) return .{ .in = in };
         const own = dim(in.h, 0);
-        const saved = trial.pausePrompt();
-        defer trial.leavePrompt(saved);
         const more = try r.front(r.ctx, r.next);
         std.debug.assert(dim(more[0], 0) == r.rows);
         var all: [3]A = undefined;
@@ -5473,8 +5436,6 @@ const Joined = struct {
     /// The prompt's rows of the part `y`; the others end the round's layer, whose launches a skewed layer (`now` false) leaves for later.
     fn part(j: *const Joined, sc: *Scope, y: A, now: bool) !A {
         const r = j.rider orelse return y;
-        const saved = trial.pausePrompt();
-        defer trial.leavePrompt(saved);
         try r.back(r.ctx, r.next, try sc.slice(y, 0, j.own, j.own + r.rows), now);
         r.next += 1;
         return sc.slice(y, 0, 0, j.own);
@@ -7009,11 +6970,7 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const 
     if (late != null) flight.sent[0] = true;
     // Behind the begun layers the next one's table rows are the first thing the link carries.
     if (first > 0) try sp.sendEngram(first - 1);
-    {
-        const saved = trial.enterPrompt(L, null);
-        defer trial.leavePrompt(saved);
-        try runLayers(m, gpa, st, &sp, held, first, enc_hi);
-    }
+    try runLayers(m, gpa, st, &sp, held, first, enc_hi);
     if (want == .encode) {
         try cedCompressFrom(m, gpa, st, &sp, enc_hi, ced_rows);
         st.decoder_stale = true;
@@ -7033,8 +6990,6 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const 
         tsp.floor = tsp.p0;
         tsp.main = main;
         try cedReplayIn(m, gpa, st, &sp, &tsp, enc_hi, ced_rows, &replay_in);
-        const saved = trial.enterPrompt(L, tl);
-        defer trial.leavePrompt(saved);
         try runLayers(m, gpa, st, &tsp, held, enc_hi, m.n_layers);
         sp = tsp;
         st.decoder_stale = false;
@@ -7737,17 +7692,6 @@ pub fn seqSumInputJoined(m: *Dsv41Model, gpa: std.mem.Allocator, ly: *const Laye
         n += hi - lo;
     }
     const rows = if (woa_w) |w| try sc.keep(try wpiece.launch(sc.s, parts[0..n], w, wpiece.tile)) else try sc.astype(try regroupRows(&sc, parts[0..n], true), m.act);
-    // Only the joined output reads this copy below DENSE_ROWS. A missing
-    // copy leaves the quantized product in place, without a new allocation.
-    const b = &ly.wo_b;
-    if (trial.inPrompt(.joined_bf) and dim(rows, 0) == 512 and dim(rows, 1) == 4096 and m.act == .bfloat16 and
-        b.s.ctx != null and b.qp.mode == .mxfp8 and b.kept.ctx != null and mlx.mlx_array_dtype(b.kept) == .bfloat16 and
-        std.mem.eql(c_int, mlx.getShape(b.kept), &.{ 5120, 4096 }))
-    {
-        const y = try sc.matmul(rows, try sc.t2(b.kept));
-        trial.note(.joined_bf);
-        return sc.out(y);
-    }
     const dense = wob_dense != null and ly.wo_b.denseAt(dim(rows, 0), m.act);
     const sent = try sc.astype(if (dense) try sc.matmul(rows, try sc.t2(wob_dense.?)) else try ly.wo_b.apply(&sc, rows), m.act);
     return sc.out(sent);
@@ -9790,431 +9734,5 @@ test "dsv41_tp pairs: four last rows use the last of wide B's padding before the
             try t.expectEqual(4096, width);
             try t.expectEqual(!rides, width >= b.sp.L + 112);
         }
-    }
-}
-
-// Synthetic, independently seeded inputs. Keep the two arms on the same
-// arrays and compare the stored words before the next stage can hide a fault.
-const ReadTest = struct {
-    const same = @import("../pair_test.zig").same;
-
-    fn normal(sc: *Scope, shape: []const c_int, dt: mlx.mlx_dtype, scale: f32, seed: u64) !A {
-        var key = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(key);
-        try mlx.check(mlx.mlx_random_key(&key, seed));
-        var x = mlx.mlx_array_new();
-        return sc.res(mlx.mlx_random_normal(&x, shape.ptr, shape.len, dt, 0, scale, key, sc.s), &x);
-    }
-
-    fn mx8(sc: *Scope, shape: []const c_int, seed: u64) !Lin {
-        const w = try normal(sc, shape, .bfloat16, 0.02, seed);
-        var q = mlx.mlx_vector_array_new();
-        defer _ = mlx.mlx_vector_array_free(q);
-        try mlx.check(mlx.mlx_quantize(&q, w, mlx.mlx_optional_int.some(32), mlx.mlx_optional_int.some(8), "mxfp8", none, sc.s));
-        var codes = mlx.mlx_array_new();
-        var scales = mlx.mlx_array_new();
-        var l = Lin{
-            .w = try sc.res(mlx.mlx_vector_array_get(&codes, q, 0), &codes),
-            .s = try sc.res(mlx.mlx_vector_array_get(&scales, q, 1), &scales),
-            .qp = .{ .bits = 8, .group_size = 32, .mode = .mxfp8 },
-        };
-        l.kept = try l.dense(sc, .bfloat16);
-        return l;
-    }
-
-    fn floats(sc: *Scope, a: A) ![]const f32 {
-        const f = try sc.astype(a, .float32);
-        try mlx.check(mlx.mlx_array_eval(f));
-        return mlx.mlx_array_data_float32(f).?[0..mlx.mlx_array_size(f)];
-    }
-
-    // Independent scalar f32 dots, including the first and last column of
-    // every group. The dense weight is the exact unpacking of the FP8 codes.
-    fn errors(sc: *Scope, x: A, w: A, ref: A, got: A, dense: bool) !void {
-        const rows = dim(x, 1);
-        const xs = try floats(sc, x);
-        const ws = try floats(sc, w);
-        const before = try floats(sc, ref);
-        const after = try floats(sc, got);
-        var changed: usize = 0;
-        for (before, after) |a, b| {
-            if (!std.math.isFinite(a) or !std.math.isFinite(b)) return error.NonFiniteOutput;
-            if (@as(u32, @bitCast(a)) != @as(u32, @bitCast(b))) changed += 1;
-        }
-        var sum: f64 = 0;
-        var err = [_]f64{ 0, 0, 0 };
-        for (0..4) |g| for ([_]usize{ 0, rows / 2, rows - 1 }) |r| {
-            for ([_]usize{ 0, 37, 127, 256, 511, 777, 896, 1023 }) |c| {
-                const col = g * 1024 + c;
-                var dot: f32 = 0;
-                for (xs[(g * rows + r) * 4096 ..][0..4096], ws[col * 4096 ..][0..4096]) |a, b| dot += a * b;
-                sum += @as(f64, dot) * dot;
-                const at = r * 4096 + col;
-                for (&err, [_]f32{ before[at], after[at], after[at ^ 1024] }) |*e, v| {
-                    const d = @as(f64, v) - dot;
-                    e.* += d * d;
-                }
-            }
-        };
-        for (&err) |*e| e.* = @sqrt(e.* / sum);
-        std.debug.print("read A rows={d} dense={} changed={d}/{d} f32 relative L2 before={d:.6} after={d:.6} swapped={d:.6}\n", .{ rows, dense, changed, after.len, err[0], err[1], err[2] });
-        try std.testing.expect(err[0] < 0.01 and err[1] < 0.01 and err[2] > 0.2);
-    }
-
-    fn bank(sc: *Scope, n: c_int, k: c_int, seed: u64) !Bank {
-        var key = mlx.mlx_array_new();
-        defer _ = mlx.mlx_array_free(key);
-        try mlx.check(mlx.mlx_random_key(&key, seed));
-        var w = mlx.mlx_array_new();
-        return .{
-            .w = try sc.res(mlx.mlx_random_bits(&w, &.{ 384, n, @divExact(k, 8) }, 3, 4, key, sc.s), &w),
-            .s = try dkern.moe_nax.scaleBytes(sc, &.{ 384, n, @divExact(k, 32) }, seed + 1),
-            .qp = .{ .bits = 4, .group_size = 32, .mode = .mxfp4 },
-        };
-    }
-};
-
-test "dsv41_tp read experts: sorted gate/up and down match every word at the edges" {
-    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
-    const t = std.testing;
-    defer _ = trial.begin(null);
-    const s = mlx.gpuStream();
-    defer _ = mlx.mlx_stream_free(s);
-    var kept = Scope.init(t.allocator, s);
-    defer kept.deinit();
-    const e = Experts{
-        .gu = try ReadTest.bank(&kept, 2304, 5120, 922),
-        .gate = .{ .w = none },
-        .up = .{ .w = none },
-        .down = try ReadTest.bank(&kept, 5120, 1152, 924),
-    };
-    var m: Dsv41Model = undefined;
-    m.cfg = .{ .dsv4_swiglu_limit = 10 };
-    m.tp = .{ .rank = 0, .size = 2 };
-    for ([_]usize{ 767, 768, 1279, 1280, 2048, 2049, 2303, 2304, 3071, 3072 }) |rows| {
-        var sc = Scope.init(t.allocator, s);
-        defer sc.deinit();
-        const x = try ReadTest.normal(&sc, &.{ ci(rows), 5120 }, .bfloat16, 0.125, 122);
-        const ids = try t.allocator.alloc(i32, rows * 6);
-        defer t.allocator.free(ids);
-        // Long, short and absent runs, with several tile boundaries inside one expert.
-        for (ids, 0..) |*id, i| id.* = @intCast(if (i % 6 == 0) 0 else 1 + (i * 43) % 379);
-        const idx = try sc.ints(ids, &.{ ci(rows), 6 });
-        const wts = try ReadTest.normal(&sc, &.{ ci(rows), 6 }, .float32, 0.2, 123);
-        const which: u16 = if (rows < 2048) 4097 else 8193;
-        const ahead = rows >= 768 and rows <= 1279;
-        const tall = rows >= 2049 and rows <= 3071;
-        var ref: [2]A = undefined;
-        for ([_]u16{ 1, which }) |mask| {
-            try trial.testPrompt(mask);
-            const saved = trial.enterPrompt(4200, null);
-            defer trial.leavePrompt(saved);
-            const r = try promptRoutes(&sc, &m, &e, x, idx, wts);
-            const bm: c_int = if ((mask != 1 and tall) or rows == 3072) 96 else 64;
-            for ([_]?gather_nax.Tiles{ r.gate_tiles, r.down_tiles }) |tiles| {
-                try t.expectEqual(bm, tiles.?.bm);
-                try t.expectEqual(ci(rows * 6), tiles.?.pairs);
-            }
-            const up = (try gateUpPaired(&sc, &m, &e, r)) orelse return error.GateDeclined;
-            try t.expectEqual(if (ahead or tall) mask - 1 else 0, trial.observed.took);
-            trial.observed.took = 0;
-            const down = try sc.keep((try gather_nax.sortedGather(up, e.down.w, e.down.s, none, r.sidx, r.down_tiles, 4, 32, true, s)) orelse return error.DownDeclined);
-            try t.expectEqual(if (tall) mask - 1 else 0, trial.observed.took);
-            if (mask == 1) {
-                ref = .{ up, down };
-            } else {
-                try t.expect(try ReadTest.same(ref[0], up));
-                try t.expect(try ReadTest.same(ref[1], down));
-            }
-        }
-    }
-}
-
-test "dsv41_tp read joined B: only a kept 512-row projection, same words" {
-    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
-    const t = std.testing;
-    defer _ = trial.begin(null);
-    const s = mlx.gpuStream();
-    defer _ = mlx.mlx_stream_free(s);
-    var sc = Scope.init(t.allocator, s);
-    defer sc.deinit();
-    var m: Dsv41Model = undefined;
-    m.act = .bfloat16;
-    m.s = s;
-    var ly: Layer = undefined;
-    ly.wo_b = try ReadTest.mx8(&sc, &.{ 5120, 4096 }, 31);
-    const first = try ReadTest.normal(&sc, &.{ 4, 256, 1024 }, m.act, 0.25, 32);
-    const pc = seq_split.Pieces.init(512, 256, 256, 1);
-    for ([_]usize{ 511, 512, 513, 512 }, 0..) |rows, i| {
-        if (i == 3) ly.wo_b.kept = none;
-        const second = try ReadTest.normal(&sc, &.{ 4, ci(rows - 256), 1024 }, m.act, 0.25, 33);
-        const parts = [_]A{ first, second };
-        var ref: A = undefined;
-        for ([_]u16{ 1, 65 }) |mask| {
-            try trial.testPrompt(mask);
-            const saved = trial.enterPrompt(1000, null);
-            defer trial.leavePrompt(saved);
-            const out = try sc.keep(try seqSumInputJoined(&m, t.allocator, &ly, pc, 0, &parts, null, null));
-            try t.expectEqual(if (rows == 512 and i != 3) mask - 1 else 0, trial.observed.took);
-            if (mask == 1) ref = out else try t.expect(try ReadTest.same(ref, out));
-        }
-    }
-}
-
-test "dsv41_tp read piece A: full and ragged separate spans against f32, including a later B join" {
-    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
-    const t = std.testing;
-    defer _ = trial.begin(null);
-    const s = mlx.gpuStream();
-    defer _ = mlx.mlx_stream_free(s);
-    var kept = Scope.init(t.allocator, s);
-    defer kept.deinit();
-    var m: Dsv41Model = undefined;
-    m.act = .bfloat16;
-    var ly: Layer = undefined;
-    ly.wo_a = try ReadTest.mx8(&kept, &.{ 4, 1024, 4096 }, 41);
-    for ([_]usize{ 1, 104, 255, 256, 257 }) |rows| for ([_]bool{ false, true }) |dense| {
-        var sc = Scope.init(t.allocator, s);
-        defer sc.deinit();
-        const x = try ReadTest.normal(&sc, &.{ 4, ci(rows), 4096 }, m.act, 0.2, 42);
-        const wd: ?A = if (dense) ly.wo_a.kept else null;
-        const takes = rows == 256 or (dense and rows < 256);
-        var ref: A = undefined;
-        for ([_]u16{ 1, 9 }) |mask| {
-            try trial.testPrompt(mask);
-            const saved = trial.enterPrompt(if (dense) 2152 else 1000, null);
-            defer trial.leavePrompt(saved);
-            const y = try attnOutA(&sc, &m, &ly, x, wd, true);
-            try t.expectEqual(if (takes) mask - 1 else 0, trial.observed.took);
-            if (mask == 1) {
-                ref = y;
-            } else if (takes) {
-                try ReadTest.errors(&sc, x, ly.wo_a.kept, ref, y, dense);
-                if (rows == 256 and !dense) {
-                    const z = try ReadTest.normal(&sc, &.{ 4, 256, 4096 }, m.act, 0.2, 43);
-                    const parts = [_]A{ try attnOutGrouped(&sc, &ly, x, null), try attnOutGrouped(&sc, &ly, z, null) };
-                    const joined = try regroupRows(&sc, &parts, true);
-                    const expected = try sc.concat(&.{ y, try attnOutA(&sc, &m, &ly, z, null, true) }, 0);
-                    try t.expect(try ReadTest.same(expected, joined));
-                }
-            } else try t.expect(try ReadTest.same(ref, y));
-        }
-    };
-}
-
-test "dsv41_tp read replay: separate Q tail and fragment scores through ungrouped PV and inverse rotation" {
-    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
-    const t = std.testing;
-    defer _ = trial.begin(null);
-    const s = mlx.gpuStream();
-    defer _ = mlx.mlx_stream_free(s);
-    var kept = Scope.init(t.allocator, s);
-    defer kept.deinit();
-    var m: Dsv41Model = undefined;
-    m.act = .bfloat16;
-    m.cfg = .{ .num_attention_heads = 32, .head_dim = 512, .dsv4_rope_head_dim = 64, .sliding_window = 128, .dsv4_o_groups = 4, .dsv4_index_topk = 512, .rms_norm_eps = 1e-6 };
-    m.rope_kernel = try buildKernel("dsv41tp_rope_tail", &.{ "x", "periods", "off", "scal" }, &.{"out"}, ROPE_TAIL_SOURCE, FP8_HEADER);
-    defer _ = mlx.mlx_fast_metal_kernel_free(m.rope_kernel);
-    m.rope_tail_only_kernel = try buildKernel("dsv41tp_rope_tail_only", &.{ "x", "periods", "off", "scal" }, &.{"out"}, qtail.rope_tail_only_source, "");
-    defer _ = mlx.mlx_fast_metal_kernel_free(m.rope_tail_only_kernel);
-    m.kv_row_kernel = try buildKernel("dsv41tp_kv_row", &.{ "x", "w", "periods", "off", "eps" }, &.{"out"}, KV_ROW_SOURCE, FP8_HEADER);
-    defer _ = mlx.mlx_fast_metal_kernel_free(m.kv_row_kernel);
-    m.attn_gather = try .init();
-    defer m.attn_gather.deinit();
-    var ly: Layer = undefined;
-    ly.ratio = 1;
-    ly.idx = null;
-    ly.q_kv = .{ .w = try ReadTest.normal(&kept, &.{ 1792, 5120 }, m.act, 0.02, 75) };
-    ly.wq_b = .{ .w = try ReadTest.normal(&kept, &.{ 16384, 1280 }, m.act, 0.03, 76) };
-    ly.q_norm = try ReadTest.normal(&kept, &.{1280}, m.act, 1, 77);
-    ly.kv_norm = try ReadTest.normal(&kept, &.{512}, m.act, 1, 78);
-    ly.sink = try ReadTest.normal(&kept, &.{ 1, 32, 1 }, .float32, 0.5, 79);
-    const periods = try kept.add(try kept.arange(0, 32), try kept.f(1));
-    const inv = try kept.mul(periods, try kept.f(-1));
-    const p0 = 33000;
-    const pos = try kept.i(p0);
-    const comp = try ReadTest.normal(&kept, &.{ 1024, 512 }, m.act, 0.5, 80);
-    for ([_][2]usize{ .{ 383, 128 }, .{ 384, 127 }, .{ 384, 128 }, .{ 384, 129 }, .{ 385, 128 } }) |shape| {
-        var sc = Scope.init(t.allocator, s);
-        defer sc.deinit();
-        const pass, const rows = shape;
-        const x = try ReadTest.normal(&sc, &.{ ci(rows), 5120 }, m.act, 0.5, 81);
-        const ids = try t.allocator.alloc(i32, rows * 512);
-        defer t.allocator.free(ids);
-        for (ids, 0..) |*id, i| id.* = @intCast((i * 13 + i / 512) % 1024);
-        const sh = Shared{ .floor = p0, .topk = try sc.ints(ids, &.{ ci(rows), 512 }) };
-        var stages = try AttnStages.init(t.allocator, 2);
-        defer stages.deinit(t.allocator);
-        m.attn_gather.stages = &stages;
-        defer m.attn_gather.stages = null;
-        var ref: [3]A = undefined;
-        for ([_]u16{ 1, 17 }, 0..) |mask, i| {
-            try trial.testPrompt(mask);
-            const saved = trial.enterPrompt(pass, rows);
-            defer trial.leavePrompt(saved);
-            const turn = turnReplay(&m, &ly, &sh, rows, p0);
-            try t.expectEqual(i == 1 and rows == 128 and pass >= 384, turn);
-            const pj = try qkvProjWith(&sc, &m, &ly, periods, x, pos, turn);
-            try t.expectEqual(turn, pj.qt.ctx != null);
-            try t.expectEqual(0, trial.observed.took);
-            stages.k = i;
-            const y = (try attnGather(&sc, &m, ly.sink, pj.q, pj.qt, pj.kv, 0, comp, sh.topk, 1.0 / @sqrt(@as(f32, 512)), null)).?;
-            try t.expectEqual(if (turn) @as(u16, 16) else 0, trial.observed.took);
-            const out = try ropeTail(&sc, &m, y, inv, pos, 1);
-            if (i == 0) {
-                ref = .{ pj.kv, y, out };
-            } else {
-                for ([_]A{ pj.kv, y, out }, ref) |a, b| try t.expect(try ReadTest.same(a, b));
-                try t.expect(try ReadTest.same(stages.s[0], stages.s[1]));
-                try t.expect(try ReadTest.same(stages.p[0], stages.p[1]));
-            }
-        }
-    }
-}
-
-test "dsv41_tp read router: compare logits, weights and the rate of changed top-six slots" {
-    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
-    const t = std.testing;
-    defer _ = trial.begin(null);
-    const s = mlx.gpuStream();
-    defer _ = mlx.mlx_stream_free(s);
-    var m: Dsv41Model = undefined;
-    m.cfg = .{ .router_scaling_factor = 1, .moe_route_norm = true };
-    m.route_kernel = try buildKernel("dsv41tp_route", &.{ "logits", "bias", "scal" }, &.{ "idx", "wts" }, ROUTE_SOURCE, "");
-    defer _ = mlx.mlx_fast_metal_kernel_free(m.route_kernel);
-    for ([_]usize{ 1343, 1344, 1408, 1536, 1664, 1706, 1707 }) |rows| {
-        const takes = rows >= 1344 and rows <= 1706;
-        var changed: usize = 0;
-        var slots: usize = 0;
-        for (0..3) |seed| {
-            var sc = Scope.init(t.allocator, s);
-            defer sc.deinit();
-            var ly: Layer = undefined;
-            ly.top_k = 6;
-            ly.gate_w = try ReadTest.normal(&sc, &.{ 384, 5120 }, .float16, 0.02, 901 + seed);
-            ly.gate_bias = try ReadTest.normal(&sc, &.{ 1, 384 }, .float32, 0.2, 911 + seed);
-            const x = try ReadTest.normal(&sc, &.{ ci(rows), 5120 }, .bfloat16, 0.5, 921 + seed);
-            try trial.testPrompt(16385);
-            const ref = try gateLogits(&sc, &m, &ly, x);
-            const before = try routePrompt(&sc, &m, &ly, ref, none);
-            try t.expectEqual(0, trial.observed.took);
-            const saved = trial.enterPrompt(3000, null);
-            defer trial.leavePrompt(saved);
-            const got = try gateLogits(&sc, &m, &ly, x);
-            try t.expectEqual(if (takes) @as(u16, 16384) else 0, trial.observed.took);
-            const after = try routePrompt(&sc, &m, &ly, got, none);
-            const err = try dkern.moe_nax.compare(&sc, ref, got, rows, 384);
-            try t.expect(err.worst < 0.0003 and err.control > 0.5);
-            if (!takes) try t.expect(try ReadTest.same(ref, got));
-            const delta = try dkern.moe_nax.compare(&sc, before.wts, after.wts, 1, rows * 6);
-            try t.expect(delta.worst < 0.01);
-            try evalAll(&.{ before.idx, after.idx });
-            const a = mlx.mlx_array_data_uint32(before.idx).?[0 .. rows * 6];
-            const b = mlx.mlx_array_data_uint32(after.idx).?[0 .. rows * 6];
-            for (a, b) |i, j| changed += @intFromBool(i != j);
-            slots += a.len;
-        }
-        // Two in 27,648 at 1,536 in the isolated sweep. Allow rare ties
-        // while catching a bad launch even when most experts still match.
-        const rate = @as(f64, @floatFromInt(changed)) / @as(f64, @floatFromInt(slots));
-        std.debug.print("read router rows={d} changed={d}/{d} rate={d:.7}\n", .{ rows, changed, slots, rate });
-        try t.expect(rate <= 0.001);
-    }
-}
-
-test "dsv41_tp read experts: counting sort sees 3071, 3072 with the rider, 4096 padded" {
-    const linux = @import("builtin").os.tag == .linux;
-    if (!linux and !mlx.metalKernelsAvailable()) return error.SkipZigTest;
-    const t = std.testing;
-    const s = if (linux) mlx.mlx_default_cpu_stream_new() else mlx.gpuStream();
-    defer _ = mlx.mlx_stream_free(s);
-    defer if (comptime linux) @import("../cpu_metal.zig").forget();
-    var sc = Scope.init(t.allocator, s);
-    defer sc.deinit();
-    defer _ = trial.begin(null);
-    try trial.testPrompt(28761);
-    const saved = trial.enterPrompt(6200, null);
-    defer trial.leavePrompt(saved);
-    const Guest = struct {
-        fn front(ctx: *anyopaque, _: usize) anyerror![3]A {
-            const row: *SeqMoeIn = @ptrCast(@alignCast(ctx));
-            try std.testing.expect(!trial.inPrompt(.tall_mid));
-            return .{ row.h, row.idx, row.wts };
-        }
-        fn back(_: *anyopaque, _: usize, part: A, _: bool) anyerror!void {
-            try std.testing.expect(!trial.inPrompt(.piece_bf));
-            try std.testing.expectEqual(1, dim(part, 0));
-        }
-    };
-    const in = SeqMoeIn{
-        .h = try sc.zeros(&.{ 3071, 1 }, .bfloat16),
-        .idx = try sc.zeros(&.{ 3071, 6 }, .uint32),
-        .wts = try sc.zeros(&.{ 3071, 6 }, .float32),
-    };
-    var row = try in.slice(&sc, 0, 1);
-    var rider = ride_rounds.Rider{ .ctx = &row, .rows = 1, .front = Guest.front, .back = Guest.back };
-    var layer: [1]Layer = undefined;
-    var m: Dsv41Model = undefined;
-    m.n_layers = 1;
-    m.layers = &layer;
-    m.rider = &rider;
-    const j = try Joined.of(&sc, &m, &layer[0], in);
-    try t.expect(trial.inPrompt(.tall_mid));
-    const padded = halfExpertWidth(&m, 3071, SPAN);
-    try t.expectEqual(4096, padded);
-    for ([_]usize{ 3071, 3072, padded }, 0..) |rows, i| {
-        const part = if (i == 0) in else j.in;
-        const idx = try padRows(&sc, part.idx, rows);
-        const pairs: c_int = @intCast(mlx.mlx_array_size(idx));
-        const widths = csort.Widths.forBanks(pairs, 384, 5120, 1152, .{ .paired = true, .gate_mx = true, .down_mx = true });
-        const sorted = try csort.sort(&sc, try padRows(&sc, part.h, rows), idx, try padRows(&sc, part.wts, rows), 384, widths);
-        // All ids are zero, so a single long run fills every tile but the last.
-        for ([_]?gather_nax.Tiles{ sorted.gate_tiles, sorted.down_tiles }, [_]bool{ true, false }) |tiles, up| {
-            const n = if (up) dim(sorted.sidx, 0) else dim(sorted.x3, 0) * sorted.k;
-            const plan = gather_nax.promptPlan(ci(n), 384, if (up) 5120 else 1152, if (up) 1152 else 5120, up, true);
-            try t.expectEqual(rows * 6, n);
-            try t.expectEqual(ci(n), tiles.?.pairs);
-            try t.expectEqual(96, plan.bm);
-            try t.expectEqual(plan.bm, tiles.?.bm);
-            try evalAll(&.{ tiles.?.count, tiles.?.tiles });
-            const count = mlx.mlx_array_data_uint32(tiles.?.count).?[0];
-            try t.expectEqual((n + 95) / 96, count);
-            const list = mlx.mlx_array_data_uint32(tiles.?.tiles).?;
-            for (0..count) |k| {
-                try t.expectEqual(96 * k, list[k * 4]);
-                try t.expectEqual(@min(96, n - 96 * k), list[k * 4 + 2]);
-            }
-        }
-    }
-    _ = try j.part(&sc, j.in.h, false);
-    try t.expect(trial.inPrompt(.piece_bf));
-    try t.expectEqual(0, trial.observed.took);
-}
-
-test "dsv41_tp read piece A: both ragged products run on the CPU against scalar f32" {
-    const t = std.testing;
-    defer _ = trial.begin(null);
-    const s = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(s);
-    var kept = Scope.init(t.allocator, s);
-    defer kept.deinit();
-    var m: Dsv41Model = undefined;
-    m.act = .bfloat16;
-    var ly: Layer = undefined;
-    ly.wo_a = try ReadTest.mx8(&kept, &.{ 4, 1024, 4096 }, 41);
-    // 104 rows end the second half of a 4,200-row pass. Both alternatives
-    // are ordinary MLX operations here, independent of the Metal-only tile.
-    for ([_]usize{ 1, 104 }) |rows| {
-        var sc = Scope.init(t.allocator, s);
-        defer sc.deinit();
-        const x = try ReadTest.normal(&sc, &.{ 4, ci(rows), 4096 }, m.act, 0.2, 42);
-        try trial.testPrompt(9);
-        const ref = try attnOutA(&sc, &m, &ly, x, ly.wo_a.kept, true);
-        try t.expectEqual(0, trial.observed.took);
-        const saved = trial.enterPrompt(4200, null);
-        defer trial.leavePrompt(saved);
-        const got = try attnOutA(&sc, &m, &ly, x, ly.wo_a.kept, true);
-        try t.expectEqual(8, trial.observed.took);
-        try ReadTest.errors(&sc, x, ly.wo_a.kept, ref, got, true);
     }
 }

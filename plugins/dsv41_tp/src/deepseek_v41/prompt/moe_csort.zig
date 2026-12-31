@@ -85,7 +85,7 @@ pub fn sort(sc: *dz.Scope, x: A, idx: A, wts: A, experts: c_int, bm: Widths) !So
         .w_sorted = try sc.view(out[2], .float32),
         .inv = out[3],
         .k = @intCast(k),
-        .gate_tiles = .{ .tiles = out[4], .count = out[5], .max_tiles = gu, .pairs = n, .bm = bm.gate },
-        .down_tiles = .{ .tiles = out[6], .count = out[7], .max_tiles = dn, .pairs = n, .bm = bm.down },
+        .gate_tiles = .{ .tiles = out[4], .count = out[5], .max_tiles = gu, .bm = bm.gate },
+        .down_tiles = .{ .tiles = out[6], .count = out[7], .max_tiles = dn, .bm = bm.down },
     };
 }

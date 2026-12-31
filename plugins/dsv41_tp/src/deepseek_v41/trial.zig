@@ -8,17 +8,11 @@ const log = @import("mlx_serve").log;
 pub const Form = enum(u4) {
     base = 0, // Required marker in every trial mask.
     table_rows = 2, // Check a held table's pages before copying each prompt row.
-    piece_bf = 3, // Full and ragged unjoined output A spans.
-    replay_turn = 4, // Upper replay with a separate rotary tail.
-    joined_bf = 6, // The kept output B weight on a joined pair of spans.
     wide_parts = 7, // Four parts of K for selected wide trunk products.
     route_eight = 8, // Eight parts of the router's dot product.
     mid_streams = 9, // Stream mixes by simdgroup.
     win_two = 10, // Two splits of a window without picks.
     expert_twin = 11, // The twin gate/up without packing its input.
-    ahead_up = 12, // Read ahead in the paired expert gather only.
-    tall_mid = 13, // Taller tiles for both gathers and the sort.
-    route_one = 14, // Mixed-input router on local rows.
     dummy = 15,
 };
 
@@ -112,38 +106,6 @@ pub fn listens() bool {
 /// Until the first control, ordinary settings still apply.
 pub fn enabled(form: Form, setting: bool) bool {
     return if (st.len == 0) setting else st.now & bit(form) != 0;
-}
-
-const read_forms = bit(.ahead_up) | bit(.tall_mid) | bit(.joined_bf) | bit(.piece_bf) | bit(.route_one);
-
-// Confine the switches to the two calls of runLayers in a prompt. In particular
-// the draft catch-up on either side can reach the same experts and projections.
-threadlocal var reading: u16 = 0;
-
-pub fn enterPrompt(rows: usize, replay: ?usize) u16 {
-    const saved = reading;
-    const forms = if (replay) |n|
-        (if (rows >= 384 and n == 128) bit(.replay_turn) else 0)
-    else
-        read_forms;
-    reading = if (rows > 1 and st.rounds_per_block == 0 and st.fifth >= 100_000) st.now & forms else 0;
-    return saved;
-}
-
-// A hosted round runs its own attention and routing before its rows
-// join the prompt's expert call, and its own epilogue afterwards.
-pub fn pausePrompt() u16 {
-    const saved = reading;
-    reading = 0;
-    return saved;
-}
-
-pub fn leavePrompt(saved: u16) void {
-    reading = saved;
-}
-
-pub inline fn inPrompt(comptime form: Form) bool {
-    return reading & bit(form) != 0;
 }
 
 // These kernels also serve drafts, prompt pieces and cuts of a larger
@@ -288,44 +250,10 @@ pub fn testControl(forms: u16) !void {
     try std.testing.expectEqual(bit(.base) | forms, mask());
 }
 
-pub fn testPrompt(mask_: u16) !void {
-    if (!@import("builtin").is_test) @compileError("for tests only");
-    _ = begin("1");
-    try begins(&.{ 1, magic[0], magic[1], 0, 100_000, 1, mask_ }, 0, agreed);
-    try begins(&.{ 7, 8 }, 97, agreed);
-    try std.testing.expectEqual(mask_, mask());
-}
-
-test "dsv41_tp trial: prompt controls isolate the main pass and the 128-row upper replay" {
-    const t = std.testing;
-    defer _ = begin(null);
-    try t.expectEqual(28761, read_forms | bit(.replay_turn) | bit(.base));
-    for ([_]u16{ 1, 5, 9, 17, 25, 65, 4097, 8193, 16385, 28761, 0x8f85, 0xffdd }) |control| {
-        try testPrompt(control);
-        try t.expectEqual(control & (trunk_forms | bit(.wide_parts)) != 0, st.groups);
-        try t.expectEqual(0, reading);
-        const outer = enterPrompt(3000, null);
-        defer leavePrompt(outer);
-        try t.expectEqual(control & read_forms, reading);
-        for ([_]usize{ 383, 384, 385 }) |rows| for ([_]usize{ 127, 128, 129 }) |tail| {
-            const saved = enterPrompt(rows, tail);
-            defer leavePrompt(saved);
-            try t.expectEqual(rows >= 384 and tail == 128 and control & 16 != 0, inPrompt(.replay_turn));
-            try t.expectEqual(0, reading & read_forms);
-        };
-        try t.expectEqual(control & read_forms, reading);
-        try t.expectEqual(0, observed.took);
-    }
-    try testControl(28761);
-    const saved = enterPrompt(3000, null);
-    defer leavePrompt(saved);
-    try t.expectEqual(0, reading);
-}
-
 test "dsv41_tp trial: four independent limits, whole grouped trunks only" {
     const t = std.testing;
     defer _ = begin(null);
-    try t.expectEqual(0xffdd, valid);
+    try t.expectEqual(0x8f85, valid);
     for ([_]u16{ 0, 1, 257, 513, 1025, 2049, 3841, 0x8001, 0x8f85 }) |control| {
         if (control == 0) {
             _ = begin(null);

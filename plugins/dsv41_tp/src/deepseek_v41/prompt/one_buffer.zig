@@ -3,11 +3,10 @@
 //! depth order and the roundings are the same. Calls through 2,048 rows read the next 128 inputs' weights ahead.
 //! From 3,072 to 6,143 rows the two gathers and the counting sort all use 96 rows per tile.
 const std = @import("std");
-const trial = @import("../trial.zig");
 const log = @import("mlx_serve").log;
 
 /// The rows of a tile, and whether the next weights are read ahead.
-pub const Tile = struct { bm: c_int, look: bool, form: ?trial.Form = null };
+pub const Tile = struct { bm: c_int, look: bool };
 
 /// By the rows of a call, up to and with `last`. Both gathers and the counting sort before them ask here.
 const table = [_]struct { first: c_int, last: c_int, tile: Tile }{
@@ -17,11 +16,7 @@ const table = [_]struct { first: c_int, last: c_int, tile: Tile }{
 };
 
 /// Null where the double-buffered schedule stays.
-pub fn of(rows: c_int, paired: bool) ?Tile {
-    if (paired and rows >= 768 and rows <= 1279 and trial.inPrompt(.ahead_up))
-        return .{ .bm = 64, .look = true, .form = .ahead_up };
-    if (rows >= 2049 and rows <= 3071 and trial.inPrompt(.tall_mid))
-        return .{ .bm = 96, .look = false, .form = .tall_mid };
+pub fn of(rows: c_int) ?Tile {
     for (table) |l| if (rows >= l.first and rows <= l.last) return l.tile;
     return null;
 }
@@ -35,7 +30,7 @@ pub fn note(pairs: c_int) void {
 
 test "dsv41_tp one buffer: weights read ahead through 2,048 rows, 96 rows per tile from 3,072 through 6,143" {
     const t = std.testing;
-    for ([_]c_int{ 255, 256, 512, 1024, 1279, 6144 }) |rows| try t.expectEqual(null, of(rows, true));
+    for ([_]c_int{ 255, 256, 512, 1024, 1279, 6144 }) |rows| try t.expectEqual(null, of(rows));
     for ([_]c_int{ 1280, 1536, 1537, 2048, 2049, 3071, 3072, 6143 }) |rows|
-        try t.expectEqual(Tile{ .bm = if (rows < 3072) 64 else 96, .look = rows <= 2048 }, of(rows, true).?);
+        try t.expectEqual(Tile{ .bm = if (rows < 3072) 64 else 96, .look = rows <= 2048 }, of(rows).?);
 }
