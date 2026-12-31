@@ -87,10 +87,7 @@ pub const Model = struct {
             if (once > 0) "in one launch" else "each for itself",
             if (once > 0) once else fast.experts.max_rows,
         });
-        if (e.lossless != null) kit.log.info("hy41_tp: made for codes and not on this pack: {s}vectors for 5 rows of one request, a lone token's word by the head's upper 4 bits; trial bits {s} change nothing\n", .{
-            if (once > 0) "" else "one launch for the experts of two halves, ",
-            if (once > 0) "0, 3 and 4" else "0, 3, 4 and 6",
-        });
+        if (e.lossless != null) kit.log.info("hy41_tp: made for codes and not on this pack: vectors for 5 rows of one request, a lone token's word by the head's upper 4 bits; trial bits 0, 3, 4 and 6 change nothing\n", .{});
     }
 
     /// Has Metal compile the kernels that one row's step launches with its lengths as constants: here, and in no reply. Where it cannot, such steps keep
@@ -294,6 +291,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
     forms.agreed = false;
     forms.draw_ready = false;
     fast.expert12.load();
+    read_once.joined12 = 0;
     var pack = try kit.weights.load.loadWeightsOpt(std.Io.Threaded.global_single_threaded.io(), gpa, ctx.model_dir.slice(), .{ .shard_experts = true, .nocache = true });
     defer pack.deinit();
     const a = m.arena.allocator();

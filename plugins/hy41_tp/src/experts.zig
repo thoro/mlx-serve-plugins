@@ -142,12 +142,12 @@ pub fn experts(g: *Graph, cfg: *const Config, m: *const Experts, x: A, batch: *c
         if (try fast.expert12.joined(g, banks, in.low, in.beside, in.to, apart, cfg.swiglu_limit)) |sum|
             return try m.close.codes().ringing(g, sum) orelse try m.close.times(g, sum);
         declined.note(.experts, fast.expert12.refusal(g.s, banks, in.low, in.to.ids, in.to.weights));
-        return unpacked(g, cfg, m, banks, x, &in);
+        return m.close.times(g, try unpackedSum(g, banks, &in, cfg.swiglu_limit));
     }
     const w = m.codes(cfg.swiglu_limit);
     if (try fast.experts.half(g, &w, x, to, apart)) |y| return y;
     declined.note(.experts, fast.experts.refusal(g.s, &w, x, to.ids, to.weights));
-    if (!m.blocks_only) return picked(g, cfg, m, x, to, null);
+    if (!m.blocks_only) return picked(g, cfg, m, x, to);
 
     // MLX gathers accept only ordinary rows. Finish this layer here, before another inverse can be queued.
     var tmp = g.scope();
@@ -155,14 +155,14 @@ pub fn experts(g: *Graph, cfg: *const Config, m: *const Experts, x: A, batch: *c
     var native = m.*;
     native.gate_up = try rowsOf(&tmp, m.gate_up);
     native.down = try rowsOf(&tmp, m.down);
-    const y = try picked(&tmp, cfg, &native, x, to, null);
+    const y = try picked(&tmp, cfg, &native, x, to);
     try kit.mlx_ops.eval(y);
     return g.keep(y);
 }
 
-/// `picked` with the BF16 numbers of a pack without loss: those of the picked experts while they are fewer than all. Where all are made, 3.6 GB in the
-/// release's layer, this layer ends before the next begins.
-fn unpacked(g: *Graph, cfg: *const Config, m: *const Experts, banks: *const fast.packed12.Banks, x: A, in: *const fast.experts.Front) !A {
+/// What `expert12.joined` gives, by MLX from the BF16 numbers: those of the picked experts while they are fewer than all. Where all are made, 3.6 GB
+/// in the release's layer, the sum is done before the next layer can begin.
+pub fn unpackedSum(g: *Graph, banks: *const fast.packed12.Banks, in: *const fast.experts.Front, limit: f32) !A {
     var tmp = g.scope();
     defer tmp.deinit();
     const slots = shape(in.to.ids);
@@ -170,12 +170,11 @@ fn unpacked(g: *Graph, cfg: *const Config, m: *const Experts, banks: *const fast
     const picks = if (few) try tmp.astype(try tmp.reshape(in.to.ids, &.{-1}), .uint32) else null;
     const gate_up = try banks.gate_up.numbers(&tmp, picks);
     const sh = shape(gate_up);
-    var plain = m.*;
-    plain.gate_up = .{ .w = try tmp.reshape(gate_up, &.{ sh[0], 2, @divExact(sh[1], 2), sh[2] }) };
-    plain.down = .{ .w = try banks.down.numbers(&tmp, picks) };
-    var own = in.to;
-    if (few) own.ids = try tmp.reshape(try tmp.arange(0, @floatFromInt(slots[0] * slots[1]), 1, .uint32), slots);
-    const y = try picked(&tmp, cfg, &plain, x, own, in);
+    const up: Matrix = .{ .w = try tmp.reshape(gate_up, &.{ sh[0], 2, @divExact(sh[1], 2), sh[2] }) };
+    const down: Matrix = .{ .w = try banks.down.numbers(&tmp, picks) };
+    var own = in.*;
+    if (few) own.to.ids = try tmp.reshape(try tmp.arange(0, @floatFromInt(slots[0] * slots[1]), 1, .uint32), slots);
+    const y = try pickedSum(&tmp, up, down, &own, limit, dtype(in.low));
     if (!few) try kit.mlx_ops.eval(y);
     return g.keep(y);
 }
@@ -185,20 +184,25 @@ fn rowsOf(g: *Graph, b: Matrix) !Matrix {
     return .{ .w = p.w, .s = p.scales, .b = p.biases, .bits = 4 };
 }
 
-/// By MLX's gathers. `made`: the products of `x` that are there already.
-fn picked(g: *Graph, cfg: *const Config, m: *const Experts, x: A, to: fast.experts.Route, made: ?*const fast.experts.Front) !A {
-    const rows = shape(x)[0];
-    const beside = if (made) |in| in.beside else try m.shared.times(g, x);
-    const low = if (made) |in| in.low else try fast.experts.behindShared(g, try m.latent.times(g, x), beside);
-    const sh = shape(m.gate_up.w);
+/// By MLX's gathers.
+fn picked(g: *Graph, cfg: *const Config, m: *const Experts, x: A, to: fast.experts.Route) !A {
+    const beside = try m.shared.times(g, x);
+    const low = try fast.experts.behindShared(g, try m.latent.times(g, x), beside);
+    return m.close.times(g, try pickedSum(g, m.gate_up, m.down, &.{ .low = low, .beside = beside, .to = to }, cfg.swiglu_limit, dtype(x)));
+}
+
+fn pickedSum(g: *Graph, gate_up: Matrix, down: Matrix, in: *const fast.experts.Front, limit: f32, dt: kit.mlx_ops.Dtype) !A {
+    const to = in.to;
+    const rows = shape(in.low)[0];
+    const sh = shape(gate_up.w);
     const inner = sh[2];
-    const both = try (try m.gate_up.as(g, &.{ sh[0], 2 * inner })).picked(g, try g.reshape(low, &.{ rows, 1, 1, -1 }), to.ids);
-    const most = try g.scalarLike(both, cfg.swiglu_limit);
+    const both = try (try gate_up.as(g, &.{ sh[0], 2 * inner })).picked(g, try g.reshape(in.low, &.{ rows, 1, 1, -1 }), to.ids);
+    const most = try g.scalarLike(both, limit);
     const gate = try g.silu(try g.minimum(try g.sliceAxis(both, 3, 0, inner), most));
     const up = try g.call(mlx.mlx_clip, .{ try g.sliceAxis(both, 3, inner, 2 * inner), try g.neg(most), most });
-    const each = try m.down.picked(g, try g.mul(gate, up), to.ids);
+    const each = try down.picked(g, try g.mul(gate, up), to.ids);
     const routed = try g.sum(try g.mul(try g.reshape(each, &.{ rows, shape(to.ids)[1], -1 }), try g.expandDims(to.weights, 2)), 1, false);
-    return m.close.times(g, try g.concat(&.{ try g.astype(routed, dtype(x)), try gated(g, beside) }, 1));
+    return g.concat(&.{ try g.astype(routed, dt), try gated(g, in.beside) }, 1);
 }
 
 /// F32 `x @ router.T`. A few rows go as a batch of vectors: one launch in which each keeps the kernel, and so the words, that it has alone.
@@ -285,12 +289,12 @@ test "hy41_tp lossless: the load's log names the launch that every number of row
         // Vectors need a limit that is a whole number.
         try t.expect(std.mem.startsWith(u8, try x[0].ways(9.5, true, false, 192, &buf), "1 to 192 plan"));
     }
+    var cfg: Config = undefined;
+    cfg.num_experts_per_tok = fast.experts.topk;
+    for ([_]*const Experts{ &coded, &rows, &five, &lossless }, [_]c_int{ 2560, 2560, 0, 2560 }) |m, joint| try t.expectEqual(joint, read_once.most(&cfg, m));
     // Texts that Metal refused.
     fast.expert12.usable = false;
     defer fast.expert12.usable = true;
     try t.expectEqualStrings("1 to 8704 mlx", try lossless.ways(10, true, false, most, &buf));
-    var cfg: Config = undefined;
-    cfg.num_experts_per_tok = fast.experts.topk;
-    try t.expectEqual(2560, read_once.most(&cfg, &coded));
     try t.expectEqual(0, read_once.most(&cfg, &lossless));
 }

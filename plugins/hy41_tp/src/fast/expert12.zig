@@ -1,5 +1,5 @@
 //! The experts' products from a pack without loss, 12 bits a number: 1 to 8 rows by vectors, more by the round's plan, a prompt's by its sorted tiles.
-//! `joined` is what the model calls; where it declines, `experts.unpacked` has MLX make the BF16 numbers: the same words but for rounding, many times slower.
+//! `joined` is what the model calls; where it declines, `experts.unpackedSum` has MLX make the BF16 numbers: the same words but for rounding, many times slower.
 
 const std = @import("std");
 const kit = @import("mlx_serve");
@@ -18,7 +18,7 @@ pub const Banks = packed12.Banks;
 
 /// Calls since the load by the launch they took: a test and the log show that each width ran its own.
 pub var launched: struct { few: usize = 0, plan: usize = 0, stream: usize = 0, sorted: usize = 0 } = .{};
-/// False once Metal refused one of the texts at the load: every call until the next load then goes to `experts.unpacked`.
+/// False once Metal refused one of the texts at the load: every call until the next load then goes to `experts.unpackedSum`.
 pub var usable = true;
 
 /// A load begins. What the one before found out about its texts and ran is not this one's.
@@ -71,7 +71,7 @@ fn inStream(d: Dims, slots: c_int, limit: f32) bool {
     return streams(slots, d.experts, d.k, d.n, limit) and streams(slots, d.experts, d.n, d.k, limit);
 }
 
-/// Why a call is left to `experts.unpacked`, in `experts.refusal`'s words. `x` BF16 `[R, k]` latent rows, `ids` U32 and `weights` F32 `[R, 16]`.
+/// Why a call is left to `experts.unpackedSum`, in `experts.refusal`'s words. `x` BF16 `[R, k]` latent rows, `ids` U32 and `weights` F32 `[R, 16]`.
 pub fn refusal(s: kit.mlx_ops.Stream, b: *const Banks, x: Array, ids: Array, weights: Array) ?experts.Refusal {
     const d = dims(b, x) orelse return .formats;
     if (misfit(b, d)) |why| return why;

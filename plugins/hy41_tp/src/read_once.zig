@@ -6,6 +6,8 @@ const ops = kit.mlx_ops;
 const A = kit.mlx.mlx_array;
 const Graph = ops.Graph;
 const bank = @import("fast/experts.zig");
+const launch = @import("fast/launch.zig");
+const expert12 = @import("fast/expert12.zig");
 const ff = @import("experts.zig");
 const Config = @import("../config.zig").Config;
 
@@ -18,14 +20,53 @@ pub fn takes(rows: c_int) bool {
     return rows <= most_rows;
 }
 
-/// The most rows of such a pass over the experts of `m`, 0 where their pack has no joint launch: each half then reads them itself.
+/// The most rows of such a pass over the experts of `m`, 0 where they have no joint launch: each half then reads them itself.
 pub fn most(cfg: *const Config, m: *const ff.Experts) c_int {
-    return if (cfg.num_experts_per_tok == bank.topk and m.gate_up.bits == 4) most_rows else 0;
+    const has = if (m.lossless != null) expert12.usable else m.gate_up.bits == 4;
+    return if (has and cfg.num_experts_per_tok == bank.topk) most_rows else 0;
 }
 
 test "hy41_tp read once: a pass of up to 2,560 rows, whatever the sorted tile" {
     for ([_]c_int{ 960, 2048, 2560, 2561, 3071, 3072, 3840, 4096, 8704 }) |rows| try std.testing.expectEqual(rows <= 2560, takes(rows));
 }
+
+/// Passes of a pack without loss whose halves read a layer's experts together. `expert12.launched` counts the launches of every call.
+pub var joined12: usize = 0;
+
+/// A layer's experts in the format of their pack.
+const Layer = union(enum) {
+    codes: bank.Weights,
+    lossless: struct { banks: *const expert12.Banks, close: @import("weights.zig").Matrix, limit: f32 },
+
+    /// Null where this rank has no joint launch for them. The order of the sums, on which the ranks agreed, stays as it is.
+    fn of(g: *const Graph, cfg: *const Config, m: *const ff.Experts) ?Layer {
+        if (most(cfg, m) == 0) return null;
+        const metal = launch.ready(g.s);
+        if (m.lossless) |*banks| {
+            // On the CPU MLX multiplies, and it too makes the BF16 numbers once for both halves.
+            if (!metal and kit.mlx.streamIsGpu(g.s)) return null;
+            return .{ .lossless = .{ .banks = banks, .close = m.close, .limit = cfg.swiglu_limit } };
+        }
+        return if (metal) .{ .codes = m.codes(cfg.swiglu_limit) } else null;
+    }
+
+    fn joined(w: *const Layer, g: *Graph, in: bank.Front) !?A {
+        switch (w.*) {
+            .codes => |*c| return bank.joined(g, c, in.low, in.beside, in.to, false),
+            .lossless => |*c| {
+                if (!kit.mlx.streamIsGpu(g.s)) return try ff.unpackedSum(g, c.banks, &in, c.limit);
+                return expert12.joined(g, c.banks, in.low, in.beside, in.to, false, c.limit);
+            },
+        }
+    }
+
+    fn close(w: *const Layer, g: *Graph, sum: A) !A {
+        return switch (w.*) {
+            .codes => |*c| c.close.times(g, sum, 8),
+            .lossless => |*c| c.close.times(g, sum),
+        };
+    }
+};
 
 const Front = struct {
     low: A,
@@ -36,22 +77,25 @@ const Front = struct {
         return .{ .low = try w.latent.times(g, x, 8), .shared = try w.shared.times(g, x, 8), .route = route };
     }
 
-    fn from(g: *Graph, cfg: *const Config, m: *const ff.Experts, w: *const bank.Weights, x: A) !?Front {
+    fn from(g: *Graph, cfg: *const Config, m: *const ff.Experts, w: *const Layer, x: A) !?Front {
         const to = try ff.route(g, cfg, m, x, false);
-        if (bank.refusal(g.s, w, x, to.ids, to.weights) != null) return null;
-        return try project(g, w, x, to);
+        switch (w.*) {
+            .codes => |*c| return if (bank.refusal(g.s, c, x, to.ids, to.weights) == null) try project(g, c, x, to) else null,
+            .lossless => return .{ .low = try m.latent.times(g, x), .shared = try m.shared.times(g, x), .route = to },
+        }
     }
 };
 
 /// Whether each half has a sum launch of its own behind the joint products. The first half's sum then waits for nothing of the second's, whose
-/// shared product and sum run while the first one's crosses the link: the GPU had only the second close to do in that time. Set by a trial alone.
+/// shared product and sum run while the first one's crosses the link: the GPU had only the second close to do in that time. Set by a trial alone, for
+/// experts in codes.
 pub var behind_send = false;
 /// Calls that did.
 pub var sent_first: usize = 0;
 
 /// The rows returned to the close products stay in their original order. Sorting
 /// and the inverse use the same numbering because all arrays are the parts in turn.
-fn together(g: *Graph, w: *const bank.Weights, parts: [2]Front) !?[2]A {
+fn together(g: *Graph, w: *const Layer, parts: [2]Front) !?[2]A {
     var low: [2]A = undefined;
     var shared: [2]A = undefined;
     var ids: [2]A = undefined;
@@ -64,17 +108,21 @@ fn together(g: *Graph, w: *const bank.Weights, parts: [2]Front) !?[2]A {
     }
     const to: bank.Route = .{ .ids = try g.concat(&ids, 0), .weights = try g.concat(&weights, 0) };
     var out: [2]A = undefined;
-    if (behind_send) if (try bank.joinedEach(2, g, w, try g.concat(&low, 0), shared, to)) |middles| {
-        for (middles, &out) |x, *o| o.* = try w.close.times(g, x, 8);
+    if (behind_send and w.* == .codes) if (try bank.joinedEach(2, g, &w.codes, try g.concat(&low, 0), shared, to)) |middles| {
+        for (middles, &out) |x, *o| o.* = try w.close(g, x);
         sent_first +%= 1;
         return out;
     };
-    const middle = (try bank.joined(g, w, try g.concat(&low, 0), try g.concat(&shared, 0), to, false)) orelse return null;
+    const middle = (try w.joined(g, .{ .low = try g.concat(&low, 0), .beside = try g.concat(&shared, 0), .to = to })) orelse return null;
     var at: c_int = 0;
     for (parts, &out) |p, *o| {
         const rows = ops.shape(p.low)[0];
-        o.* = try w.close.times(g, try g.sliceAxis(middle, 0, at, at + rows), 8);
+        o.* = try w.close(g, try g.sliceAxis(middle, 0, at, at + rows));
         at += rows;
+    }
+    if (w.* == .lossless) {
+        if (joined12 == 0) kit.log.info("hy41_tp: experts at 12 bits: first read once for two halves, {d} rows\n", .{at});
+        joined12 += 1;
     }
     return out;
 }
@@ -82,8 +130,8 @@ fn together(g: *Graph, w: *const bank.Weights, parts: [2]Front) !?[2]A {
 /// Null asks the caller to keep the separate expert paths. No collective here:
 /// a rank that declines a kernel still meets the peer at exactly the same sums.
 pub fn products(g: *Graph, cfg: *const Config, m: *const ff.Experts, x: A, y: A) !?[2]A {
-    if (!takesHalves(g, cfg, m, x, y)) return null;
-    const w = m.codes(cfg.swiglu_limit);
+    if (!takesHalves(ops.shape(x)[0], ops.shape(y)[0])) return null;
+    const w = Layer.of(g, cfg, m) orelse return null;
     const a = (try Front.from(g, cfg, m, &w, x)) orelse return null;
     // Hand A over before a reader of B's sum can make the GPU wait for it.
     try ops.asyncMany(&.{ a.low, a.shared, a.route.ids, a.route.weights });
@@ -96,10 +144,15 @@ pub fn products(g: *Graph, cfg: *const Config, m: *const ff.Experts, x: A, y: A)
     return pair;
 }
 
-fn takesHalves(g: *const Graph, cfg: *const Config, m: *const ff.Experts, x: A, y: A) bool {
-    return ops.shape(x)[0] > bank.planned and ops.shape(y)[0] > bank.planned and
-        most(cfg, m) > 0 and
-        @import("fast/launch.zig").ready(g.s);
+fn takesHalves(a: c_int, b: c_int) bool {
+    return a > bank.planned and b > bank.planned;
+}
+
+test "hy41_tp read once: halves of a pass from 960 rows on are both past the round's plan" {
+    for ([_][2]c_int{ .{ 512, 448 }, .{ 512, 488 }, .{ 768, 732 }, .{ 1024, 976 }, .{ 1280, 1220 }, .{ 2048, 1952 } }) |cut| {
+        try std.testing.expect(takesHalves(cut[0], cut[1]) and takesHalves(cut[1], cut[0]));
+    }
+    try std.testing.expect(!takesHalves(bank.planned, 512) and !takesHalves(512, bank.planned));
 }
 
 test "hy41_tp gpu read once: combined sorted products keep every BF16 word of both closes" {
@@ -143,10 +196,85 @@ test "hy41_tp gpu read once: combined sorted products keep every BF16 word of bo
         for ([_]bool{ false, true }) |each| {
             behind_send = each;
             const before = sent_first;
-            const got = (try together(&g, source, front)) orelse return error.Declined;
+            const got = (try together(&g, &.{ .codes = source.* }, front)) orelse return error.Declined;
             try std.testing.expectEqual(before + @intFromBool(each), sent_first);
             // B's first: A must not lean on having been made before it.
             for ([_]usize{ 1, 0 }) |i| try std.testing.expectEqualSlices(u16, try tk.words(&g, want[i]), try tk.words(&g, got[i]));
         }
+    }
+}
+
+/// A rank's bank, with random signs and mantissas and one outlier (zero at input 0) in every row.
+fn testBank12(g: *Graph, comptime rows: c_int, comptime k: c_int) !expert12.Bank {
+    const blocks = [_]c_int{ 512, @divExact(rows, 32), @divExact(k, 64) };
+    const shape = blocks ++ [_]c_int{2048};
+    const count = 512 * rows;
+    var codes: [blocks[2] * 1024]u32 = @splat(0);
+    for (0..32) |i| codes[32 * i] = 15;
+    const exps = try g.astype(try g.fromSlice(u32, &codes, &.{ blocks[2], 1024 }), .uint8);
+    const b: expert12.Bank = .{
+        .sign_mant = try g.call(kit.mlx.mlx_random_bits, .{ &shape, shape.len, @as(c_int, 1), A{} }),
+        .exps = try g.contiguous(try g.broadcast(exps, &(blocks ++ [_]c_int{1024}))),
+        .offsets = try g.arange(0, @floatFromInt(count + 1), 1, .uint32),
+        .cols = try g.concat(&.{ try g.zeros(&.{count}, .uint32), try g.fromSlice(u32, &.{k}, &.{1}) }, 0),
+        .escapes = try g.zeros(&.{count + 1}, .bfloat16),
+        .base = 121,
+    };
+    try ops.evalMany(&.{ b.sign_mant, b.exps, b.offsets, b.cols, b.escapes });
+    return b;
+}
+
+test "hy41_tp gpu read once: one 12-bit stream launch keeps every BF16 word of both closes" {
+    const tk = @import("fast/testkit.zig");
+    const timing = @import("fast/timing.zig");
+    const order = @import("rows.zig");
+    try tk.needNax();
+    var root = Graph.init(std.testing.allocator, kit.mlx.gpuStream());
+    defer root.deinit();
+    var cfg: Config = undefined;
+    cfg.num_experts_per_tok = bank.topk;
+    cfg.routed_scaling_factor = 3.998;
+    cfg.swiglu_limit = 10;
+    const k = 1536;
+    const n = 768;
+    const hidden = 3072;
+    const narrow = try timing.normal(&root, &.{ 512, hidden }, .bfloat16, 0.02);
+    const m: ff.Experts = .{
+        .router = try root.astype(narrow, .float32),
+        .narrow = narrow,
+        .bias = try timing.normal(&root, &.{512}, .float32, 0.05),
+        .latent = .{ .w = try timing.normal(&root, &.{ k, hidden }, .bfloat16, 0.02) },
+        .shared = .{ .w = try timing.normal(&root, &.{ 2 * n, hidden }, .bfloat16, 0.02) },
+        .close = .{ .w = try timing.normal(&root, &.{ hidden, k + n }, .bfloat16, 0.02) },
+        .gate_up = .{ .w = .{} },
+        .down = .{ .w = .{} },
+        .blocks = null,
+        .lossless = .{ .gate_up = try testBank12(&root, 2 * n, k), .down = try testBank12(&root, k, n) },
+    };
+    // Smallest pass, both sides of the loader change, odd cuts, the largest pass that joins and the stream's last row.
+    const tokens: [2079]order.Token = undefined;
+    for ([_][2]c_int{ .{ 512, 448 }, .{ 767, 769 }, .{ 1021, 1027 }, .{ 1280, 1280 }, .{ 2048, 2079 } }) |sizes| {
+        errdefer std.debug.print("12-bit halves {d} + {d}\n", .{ sizes[0], sizes[1] });
+        var g = root.scope();
+        defer g.deinit();
+        const calls = expert12.launched.stream;
+        const joins = joined12;
+        var inputs: [2]A = undefined;
+        var want: [2]A = undefined;
+        for (sizes, &inputs, &want) |r, *x, *y| {
+            x.* = try timing.normal(&g, &.{ r, hidden }, .bfloat16, 1);
+            var batch: order.Rows = undefined;
+            batch.tokens = tokens[0..@intCast(r)];
+            batch.users = 1;
+            batch.large = false;
+            y.* = try ff.experts(&g, &cfg, &m, x.*, &batch);
+            try ops.eval(y.*);
+        }
+        try std.testing.expectEqual(calls + 2, expert12.launched.stream);
+        try std.testing.expectEqual(joins, joined12);
+        const pair = (try products(&g, &cfg, &m, inputs[0], inputs[1])) orelse return error.Declined;
+        for (want, pair) |old, new| try std.testing.expectEqualSlices(u16, try tk.words(&g, old), try tk.words(&g, new));
+        try std.testing.expectEqual(calls + 3, expert12.launched.stream);
+        try std.testing.expectEqual(joins + 1, joined12);
     }
 }
