@@ -3751,7 +3751,6 @@ pub fn cpuExchange(s: mlx.mlx_stream, program: anytype) !void {
 pub fn promptExchange(comptime P: type, comptime pack: anytype) !void {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     const forms = @import("deepseek_v41/prompt/forms.zig");
-    const trial = @import("deepseek_v41/trial.zig");
     defer forms.force(null);
     var pair: Pair(P) = undefined;
     try pair.open(pack, false);
@@ -3798,27 +3797,6 @@ pub fn promptExchange(comptime P: type, comptime pack: anytype) !void {
             try testing.expectEqualSlices(u64, &p.states, &other.states);
         }
 
-        /// Every span's attention sum sent as soon as it is built: the same exchanges, the same words.
-        fn early(p: *@This(), models: *Pair(P)) !void {
-            Group.leave();
-            errdefer std.debug.print("prompt exchange: {d} rows, sums sent span by span\n", .{p.prompt.len});
-            defer _ = trial.begin(null);
-            _ = trial.begin("1");
-            const both = struct {
-                fn agree(_: trial.Words) !void {}
-            };
-            try trial.begins(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, trial.bit(.base) | trial.bit(.span_sums) }, 0, both.agree);
-            trial.observed.took = 0;
-            var other: @This() = .{ .prompt = p.prompt };
-            defer other.free();
-            try models.settle(&other);
-            try testing.expectEqual(trial.bit(.span_sums), trial.observed.took);
-            try sameCalls();
-            try testing.expectEqual(p.baseline, bytes());
-            for (p.logits, other.logits) |a, b| try testing.expect(try same(a, b));
-            try testing.expectEqualSlices(u64, &p.states, &other.states);
-        }
-
         fn bytes() [3]usize {
             var n = [3]usize{ 0, 0, 0 };
             for (Group.calls[0].items, Group.parts[0].items) |op, x| {
@@ -3830,7 +3808,7 @@ pub fn promptExchange(comptime P: type, comptime pack: anytype) !void {
     };
     var ids: [4096]u32 = undefined;
     for (&ids, 0..) |*id, i| id.* = @intCast((37 * i + i / 17) % 251);
-    for ([_]usize{ 300, 600, 959, 1024, 2048, 4096 }) |n| {
+    for ([_]usize{ 1024, 2048, 4096 }) |n| {
         Group.leave();
         forms.force(.{});
         var base: Program = .{ .prompt = ids[0..n] };
@@ -3838,8 +3816,6 @@ pub fn promptExchange(comptime P: type, comptime pack: anytype) !void {
         try pair.settle(&base);
         try sameCalls();
         base.baseline = Program.bytes();
-        if (n <= 1024) try base.early(&pair);
-        if (n < 1024) continue;
         try base.compare(&pair, .{ .pipe = true });
         if (n >= 2048) {
             try base.compare(&pair, .{ .cut = true });
@@ -3927,51 +3903,6 @@ fn SharedPass(comptime P: type) type {
             return .{ logits, d[want.len / 2], d[want.len - 1] };
         }
     };
-}
-
-/// A prompt that both ranks run whole, its attention sums sent span by span (`trial.Form.span_sums`), against the same prompt with all of them behind its
-/// last span: the ranks exchange the same, and every number that a later step reads is the same.
-pub fn spanSums(comptime P: type, comptime pack: anytype) !void {
-    if (comptime builtin.os.tag == .linux and !answered) return error.SkipZigTest;
-    const how: Arithmetic = if (builtin.os.tag == .linux) .exact else .metal;
-    if (how == .metal and (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable())) return error.SkipZigTest;
-    const trial = @import("deepseek_v41/trial.zig");
-    how.begin();
-    how.form(0);
-    defer Arithmetic.end();
-    defer if (comptime builtin.os.tag == .linux) answers.forget();
-    defer _ = trial.begin(null);
-    var pair: Pair(P) = undefined;
-    try pair.open(pack, true);
-    defer pair.close();
-    how.begin();
-    const both = struct {
-        fn agree(_: trial.Words) !void {}
-    };
-    var ids: [130]u32 = undefined;
-    for (&ids, 0..) |*id, i| id.* = @intCast((i * 37 + 11) % 96);
-    // Two spans of 32 rows, four and five.
-    for ([_]usize{ 40, 97, 130 }) |n| {
-        errdefer std.debug.print("span sums: {d} rows\n", .{n});
-        var passes: [2]SharedPass(P) = .{ .init(ids[0..n], 0), .init(ids[0..n], 0) };
-        defer for (&passes) |*p| p.arena.deinit();
-        var calls: [2]SharedCalls = undefined;
-        for (&passes, &calls, [_]u16{ 0, trial.bit(.span_sums) }) |*p, *c, on| {
-            Group.leave();
-            _ = trial.begin("1");
-            try trial.begins(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, trial.bit(.base) | on }, 0, both.agree);
-            trial.observed.took = 0;
-            try pair.settle(p);
-            try testing.expectEqual(on, trial.observed.took);
-            try sameCalls();
-            c.* = .current();
-        }
-        try testing.expectEqual(calls[0], calls[1]);
-        for (passes[0].parts, passes[1].parts) |late, early| {
-            try testing.expectEqual(late.items.len, early.items.len);
-            for (late.items, early.items) |a, b| try testing.expectEqualSlices(f32, a, b);
-        }
-    }
 }
 
 pub const SharedCalls = struct {

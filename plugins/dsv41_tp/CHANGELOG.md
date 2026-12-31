@@ -4,6 +4,151 @@ Newest first. "This version" and "now" mean the version in the chapter's heading
 with 80 GPU cores and 256 GB each. Many of the settings named here are gone: the [README](README.md) has those the plugin still reads.
 Which release holds which version: [the table of releases](../../README.md#which-release-fits-which).
 
+## Changes from 0.6.21 to 0.7.0
+
+**Every token now comes from the pack's own numbers.** Up to 0.6.21 the load rounded the vocabulary head to 8 bits and chose every token with that copy. It was the only weight that
+the plugin rounded for choosing tokens. `DSV41TP_HEAD_8BIT=1` on both Macs brings the rounded head back. The expert vote stays off unless you ask for it.
+
+Prompts are read faster, most of all at lengths that end just past a multiple of 256 tokens. Rounds take a little less time.
+
+The settings that switched single forms are gone, their faster forms are always on. Three settings are left: `DSV41TP_EXPERT_VOTE`, `DSV41TP_RIDE_ROUNDS` and `DSV41TP_HEAD_8BIT`.
+Both Macs must have the same version and the same settings.
+
+A row is one token that a pass or a round computes. "Same words" means that the change rounds nothing otherwise.
+
+Whole loads of both versions side by side: [the page of the release](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261231a).
+
+### The vocabulary head
+
+The pack stores the head in BF16. Its sums now run in F32 and stay in F32 until the token is chosen. Error of a score against exact arithmetic, 384 recorded rows:
+
+| Scores from | Root mean square | Largest |
+|---|---:|---:|
+| The head rounded to 8 bits, up to 0.6.21 | 0.020 | 0.128 |
+| The pack's own head, 0.7.0 | 0.0000024 or less | 0.000048 |
+
+With the rounded head another token than in exact arithmetic was best in 4 of the 384 rows.
+
+What one use of the head costs, in µs, on one Mac and measured alone:
+
+| Rows | 1, greedy | 1, drawn | 8 | 32 | 60 | 96 | 128 | 192 | 384 |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| Rounded to 8 bits | 243 | 312 | 320 | 472 | 500 | 923 | 953 | 1,387 | 2,759 |
+| The pack's own | 273 | 594 | 582 | 624 | 646 | 741 | 921 | 1,323 | 2,197 |
+
+- One user with a temperature and no drafts pays 0.28 ms a token. Up to 60 rows the exact head costs time, from 96 rows on it saves some.
+- Greedy rounds of 33 rows and more pay more than the table shows, 0.28 to 0.70 ms a round. Up to 0.6.21 they chose the token with a still smaller copy.
+- With 32 agents no cost was seen: 97.9 ms a round and 616 tokens a second with the pack's head, 100.6 ms and 617 with the rounded one. These are two loads that differ in more than
+  the head, and two loads of one version already differ by up to 3 % in the work done.
+- One user's greedy steps without drafts still look at the head in 4 bits first. Every column that could be the best is then scored from the pack's head, so the token is the one that the whole
+  head gives.
+- The drafter reads a copy rounded to 8 bits. It only proposes tokens, and the model checks each one. In rounds of up to 32 rows this copy is rounder than before, so the drafts can differ.
+
+### Reading prompts
+
+| Change | Acts | Words |
+|---|---|---|
+| **Last rows:** a prompt's last tokens, four as a rule, run in the pass before them. Before, they were a pass of their own | prompts of nearly all lengths | rounds otherwise |
+| **Launches of a round:** the experts read each expert once for all rows | a prompt's pieces of 193 to 384 rows; up to 192 rows since 0.6.16 | rounds otherwise |
+| **Short last block:** a pass whose last block of 256 has 1 to 16 rows is shared between the Macs like its neighbors. Before, both Macs computed all of it | passes of 2,305 to 32,768 rows | rounds otherwise, see below |
+| **Codes in pairs:** the experts unpack their 4-bit codes two at a time | prompt passes of 385 rows and more | same words |
+| **Tiles of 96 rows** for the experts | expert launches of 3,072 to 6,143 rows | same words |
+| **Riding round:** a short prompt carries a round of the writers too | prompts of 17 to 255 rows beside 8 writers and more; from 256 rows on since 0.6.21 | rounds otherwise |
+
+Time to the first token, one user behind 33,200 kept tokens: what each change took off it, in ms (least to most of 4 pairs):
+
+| New tokens | Last rows ¹ | Launches of a round ¹ | Short last block ² | Codes in pairs ² | Tiles of 96 ³ |
+|---:|---:|---:|---:|---:|---:|
+| 256 | -40.1 (-43.8 to -35.5) | -5.0 (-6.4 to -2.2) | – | – | – |
+| 320 | -12.4 (-12.9 to -11.9) | -4.6 (-5.4 to -2.0) | – | – | – |
+| 384 | -14.8 (-16.7 to -14.1) | -2.8 (-7.3 to -1.8) | – | -1.5 (-2.3 to -1.0) | – |
+| 500 | -13.5 (-14.8 to -11.4) | – | – | -2.0 (-4.5 to -1.5) | – |
+| 1,000 | -16.5 (-17.0 to -16.2) | – | – | +1.0 (-2.2 to +3.0) | – |
+| 2,000 | -15.2 (-16.1 to -11.9) | – | – | -3.6 (-4.9 to -0.9) | – |
+| 2,315 | -15.4 (-20.1 to -14.3) | – | -28.4 (-31.3 to -20.5) | -3.0 (-5.0 to +0.4) | – |
+| 3,340 | -13.1 (-14.9 to -9.9) | – | -49.0 (-49.1 to -47.3) | -1.6 (-2.4 to -0.8) | -4.2 (-4.4 to -2.7) |
+| 3,850 | -14.8 (-19.1 to -12.5) | – | -78.3 (-82.0 to -69.2) | -4.8 (-5.0 to -4.4) | – |
+| 4,200 | -14.9 (-19.5 to -12.9) | – | – | -5.1 (-20.7 to -2.4) | – |
+| 6,200 | -16.0 (-18.8 to -10.4) | – | – | -3.7 (-8.9 to -1.8) | -7.7 (-11.4 to -6.7) |
+
+¹ ² ³ Three loads of trial builds, 30 December. "–": the change does not act at this length. A switch that changed nothing read between -1.2 and +2.4 ms in the first load, between -2.6 and
++2.8 in the second, and between -3.7 and +2.3 in the third. So the smallest numbers for the codes in pairs are no proof by themselves; from 2,000 tokens on they were faster at each of the six
+lengths. The gains were measured one at a time; nobody has measured their sum.
+
+**Long prompts with a short last block.** One length in 16 is now read 7 to 13 % sooner:
+
+| New tokens | Before | Change (least to most of 4 pairs) | A switch that changed nothing |
+|---:|---:|---:|---:|
+| 8,193 | 959 ms | -67 (-78 to -62) | +7 (-7 to +16) |
+| 16,000, no short last block | 1,643 ms | -2 (-61 to +18) | -4 (-63 to +11) |
+| 16,385 | 1,936 ms | -245 (-257 to -218) | +2 (-6 to +6) |
+| 30,721 | 3,525 ms | -393 (-409 to -368) | +13 (-16 to +37) |
+| 32,000, no short last block | 3,228 ms | +1 (-15 to +59) | -6 (-12 to +58) |
+
+One load, 31 December, one user behind 33,200 kept tokens.
+
+**Riding round:** a prompt's pass of 17 to 255 rows beside the writers took 12.8 ms less (7.0 to 19.0), with 54 such passes. The switch that changed nothing read -6.2 ms (-11.8 to -0.5) among
+them, so half of the gain can be chance.
+
+### The first lookup table comes back into memory
+
+DeepSeek reads two Engram tables. The first (49 GB a Mac) is served from the page cache. A full Mac pushes parts of it out, and a prompt whose rows are gone reads them from the drive.
+0.6.21 never read them back: in a run of 90 minutes on 30 December the share in memory fell from 84 and 91 % to 52 % on both Macs.
+
+Now a thread reads the lost pages back when a prompt has found rows gone. It never does so beside a prompt's own reads, and it reads only as many as fit beside the memory in use and a 64th of RAM.
+For this the buffer pool is 8 GiB while the model is loaded; `MLX_SERVE_CACHE_LIMIT` still chooses another size. Each look writes one line: MB gone, MB read again, memory in use, room.
+
+| 32 agents and long prompts | Prompts' time spent waiting for table rows | 8,192 to 16,383 new tokens | 24,000 to 39,999 |
+|---|---:|---:|---:|
+| Table in memory (30 December, 841 prompts) | 0.6 % | 10 ms a prompt | 12 ms |
+| 10 to 39 % of it gone, nothing read back (31 December, 1,128 prompts) | 3.4 % | 42 ms | 171 ms |
+
+Under 8,192 new tokens a lost table costs nothing we could measure. With a full prompt store of 32 GB the whole table no longer fits: 88 to 100 % of it does, calculated from eight looks of 31 December.
+<<table repair: long prompts in a load with it>>
+
+The rows that are not in memory are read by 24 threads, before by 32. The drive gives 5 to 21 % more reads a second that way:
+
+| Reads of 4 KB a second | 16 threads | 24 threads | 32 threads |
+|---|---:|---:|---:|
+| First Mac | 177,855 | 216,877 | 202,543 |
+| Second Mac | 180,843 | 226,477 | 187,105 |
+
+A test program without the model, 31 December, blocks that were not in the page cache. What it brings a prompt is not measured alone.
+
+### Rounds
+
+| Change | Acts | Effect on a round, 95 % range | Words |
+|---|---|---|---|
+| The router and the compressor add their long sums in eight parts, and the query and window weights lie in blocks | groups of five users and more, up to 128 rows | -0.47 ms (-0.78 to -0.17) ² | rounds otherwise |
+| The query heads read the pack's 8-bit codes, half the bytes of the BF16 copy | groups of five users and more, from 33 rows on | -0.31 ms (-0.62 to -0.03) ² | rounds otherwise |
+| The drafter's experts run on the model's launches, and one user's first output product reads its codes in blocks | one to four users, up to 32 rows; the product at 2 to 8 rows | one user, short chat: -0.52 ms (-0.59 to -0.46); chat of 300,000 tokens: -0.33 (-0.37 to -0.28) ³ | rounds otherwise |
+| The experts read their scales in 4 bits | 2 to 32 rows; from 33 rows on since 0.6.21 | one user, short chat: -0.15 ms (-0.21 to -0.09); chat of 300,000 tokens: -0.10 (-0.15 to -0.06) ³ | same words |
+
+² 30 December, 28 to 32 agents, 121 rows and 110.5 ms a round, one load. A switch that changed nothing read +0.14 ms (-0.19 to +0.43).
+³ 30 December, one user with drafts, 22.1 ms a round in the short chat and 19.2 in the long one, one load. A switch that changed nothing read -0.04 ms in both (-0.11 to +0.02, -0.08 to +0.01).
+
+### Where 0.7.0 rounds otherwise than 0.6.21
+
+A reply can have other words than with 0.6.21 where two tokens score almost the same:
+
+- **Every token,** because the head is the pack's own.
+- **Nearly every prompt,** because its last tokens run in the pass before them. On two small test packs 90 of 176 prompts lay farther from exact scores than before, 86 nearer.
+- **Prompts with a short last block.** Their halves hold other rows than the whole pass did, as at the neighboring lengths. A small test pack showed other rounding at 2,497 rows. Above 6,656
+  rows nobody has compared the words.
+- **Rounds,** where the table above says so.
+
+### Memory
+
+After loading each Mac holds about 1 GB more than with 0.6.21:
+
+| | MiB on each Mac |
+|---|---:|
+| Query and window weights in blocks | +700 |
+| One user's output codes in blocks | +640 |
+| The 8-bit codes of the head | -331 |
+
+The load counts these copies before it reads the weights. Where memory is short it leaves the copies in blocks out and says so in the log.
+
 ## Changes from 0.6.20 to 0.6.21
 
 Nine changes shorten rounds of five or more writers. Prompts and rounds of one to four writers keep the launches of 0.6.20.
