@@ -1096,9 +1096,12 @@ fn expectSameOrders(b: *Bench, comptime behind: u32) !void {
         attention.round_order = true;
         attention.behind_picks = true;
         attention.gate_beside = true;
+        attention.gate_rows = attention.gate_least;
         indexer.round_least = indexer.least_scores;
     }
     indexer.round_least = 1;
+    // Between the rounds of two requests and the others.
+    attention.gate_rows = 5;
     b.text = 3;
     const arms = [_][3]bool{ .{ false, false, false }, .{ true, false, false }, .{ false, true, false }, .{ false, false, true }, .{ true, true, true } };
     // More than a launch reads the caches of.
@@ -1140,7 +1143,7 @@ fn expectSameOrders(b: *Bench, comptime behind: u32) !void {
             try ops.eval(logits.*);
             try testing.expectEqual(@as(usize, if (arm[0]) layers else 0), attention.ordered);
             try testing.expectEqual(@as(usize, if (arm[1]) indexed else 0), attention.filled);
-            try testing.expectEqual(@as(usize, if (arm[2]) layers else 0), attention.gated);
+            try testing.expectEqual(@as(usize, if (arm[2] and x.users > 2) layers else 0), attention.gated);
         }
         for (arms[1..], caches[1..], said[1..]) |arm, *of, logits| {
             errdefer std.debug.print("OTHER WORDS: {any}, order {}, behind the picks {}, gate {}\n", .{ x, arm[0], arm[1], arm[2] });

@@ -2530,6 +2530,8 @@ const PreparedPair = struct {
 test "hy41_tp prepared: both ranks keep the words and caches through refusals and cancellation with either or both prepared, and with a round's order beside them" {
     const attention = @import("attention.zig");
     defer PreparedPair.set(0x1f);
+    defer attention.gate_rows = attention.gate_least;
+    attention.gate_rows = 2;
     var first: ?u64 = null;
     var caches: [2]u64 = undefined;
     for ([_]u32{ 0, 4, 8, 12, 0x13, 0x1f }) |mask| {
@@ -2539,8 +2541,10 @@ test "hy41_tp prepared: both ranks keep the words and caches through refusals an
         defer pair.close();
         // The load ends in the first forward and starts the count at none, too.
         attention.ordered = 0;
+        attention.gated = 0;
         try pair.both();
         try testing.expectEqual(mask & 1 != 0, attention.ordered > 0);
+        try testing.expectEqual(mask & 16 != 0, attention.gated > 0);
         try testing.expectEqualDeep(PreparedPair.counters[0], PreparedPair.counters[1]);
         const hash = pair.ranks[0].seen.final();
         try testing.expectEqual(hash, pair.ranks[1].seen.final());

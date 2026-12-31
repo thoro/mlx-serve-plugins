@@ -22,7 +22,7 @@ A row is one token that a pass computes. "Same words" means that the change roun
 | Attention's keys: four threads copy a row's query, each a part of it | 2 rows and more | -0.70 ms (-1.17 to -0.21) ¹ | same words |
 | Attention's keys from BF16 numbers, made from the codes. It takes the place of the line above | 28 rows and more | another -0.76 ms (-1.01 to -0.52) ² | rounds otherwise |
 | Long chats: each Mac searches the index for half of the rows | rounds of several users with 300,000 scores or more; a row makes one score for every four tokens before it, so 128 rows reach that behind 9,400 tokens each | -1.18 ms (-1.44 to -0.94) ² | same words |
-| Attention's gate runs beside the reading of the caches. Before, it ran in front of it | 2 users and more | -1.68 ms (-1.87 to -1.50) ³ | same words |
+| Attention's gate runs beside the reading of the caches. Before, it ran in front of it | several users with 32 rows and more; with 3 to 15 rows it cost up to 0.7 ms | -1.68 ms (-1.87 to -1.50) ³ | same words |
 | Attention's first products run side by side. Before, each stood behind the other, though none needs another's result | 2 users and more | -1.38 ms (-1.57 to -1.19) ³ | same words |
 | Long chats: while the other Mac's half of the index search is on its way, this one works on the gate and on the keys' side of the queries | rounds that share the index search, see above | -1.19 ms (-1.38 to -1.01) ³ | same words |
 | The index rows that the next round needs from the caches are copied while the drafter still runs | 5 users and more, with a temperature | -0.75 ms (-0.92 to -0.57) ³ | same words |
