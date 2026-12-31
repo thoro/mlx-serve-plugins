@@ -7,10 +7,7 @@ const log = @import("mlx_serve").log;
 
 pub const Form = enum(u4) {
     base = 0, // Required marker in every trial mask.
-    few_output = 1, // Grouped attention output A from the existing code blocks.
     table_rows = 2, // Check a held table's pages before copying each prompt row.
-    few_products = 5, // The other small grouped MXFP8 products.
-    few_streams = 6, // Two stream rows per group while a tensor sum is pending.
     wide_parts = 7, // Four parts of K for selected wide trunk products.
     dummy = 15,
 };
@@ -68,7 +65,7 @@ const Schedule = struct {
         };
         for (s.masks[0..n], ids[head..][0..n]) |*to, v| {
             to.* = @intCast(v);
-            if (to.* & (bit(.few_output) | bit(.few_products) | bit(.few_streams) | bit(.wide_parts)) != 0) s.groups = true;
+            if (to.* & bit(.wide_parts) != 0) s.groups = true;
         }
         return true;
     }
@@ -249,14 +246,14 @@ test "dsv41_tp trial: table rows needs bit 2 and a launch" {
     }
 }
 
-test "dsv41_tp trial: plain and split groups count the baseline too, only under a grouped product or stream schedule" {
+test "dsv41_tp trial: plain and split groups count the baseline too, only under a grouped schedule" {
     const t = std.testing;
     defer _ = begin(null);
     _ = begin("1");
     try t.expect(!otherGroup(8, false));
     try begins(&.{ 1, magic[0], magic[1], 1, 0, 2, 1, 0x8001 }, 0, agreed);
     try t.expect(!otherGroup(8, false));
-    inline for (.{ Form.few_output, Form.few_products, Form.few_streams, Form.wide_parts }) |form| {
+    inline for (.{Form.wide_parts}) |form| {
         try begins(&.{ 1, magic[0], magic[1], 1010, 0, 2, 1, 1 | bit(form) }, 0, agreed);
         for (0..21) |i| {
             try t.expect(!otherGroup(1, false));

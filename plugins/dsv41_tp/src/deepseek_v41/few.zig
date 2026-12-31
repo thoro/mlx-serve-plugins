@@ -1,5 +1,6 @@
-//! Trial launches for the grouped trunk only. Keep the choices outside compiled
-//! regions so the first control cannot select a later block's reductions.
+//! Small grouped steps and verifies. Keep the product choices outside the
+//! compiled regions. The optional block copy can be absent on either rank.
+const builtin = @import("builtin");
 const std = @import("std");
 const kit = @import("mlx_serve");
 const mlx = kit.mlx;
@@ -19,9 +20,9 @@ fn ci(n: usize) c_int {
     return @intCast(n);
 }
 
-fn control(comptime which: Kind) trial.Form {
-    return if (which == .oa) .few_output else .few_products;
-}
+// Only tests count the actual launches, independently for each rank.
+const Counts = struct { qkv: usize = 0, qb: usize = 0, oa: usize = 0, ob: usize = 0, mixes: usize = 0 };
+threadlocal var launches: if (builtin.is_test) Counts else void = if (builtin.is_test) .{} else {};
 
 /// Bare steps of five or more writers use the same path as verify. A lone
 /// writer has its own merge and projection. From 33 the wide path takes over.
@@ -38,7 +39,7 @@ fn split(comptime which: Kind, rows: usize) usize {
 }
 
 fn take(comptime which: Kind, slots: usize, rows: usize) bool {
-    return trial.enabled(control(which), false) and eligible(slots, rows) and split(which, rows) != 0;
+    return eligible(slots, rows) and split(which, rows) != 0;
 }
 
 /// The codes and scales are unchanged. Partial sums on the matrix units
@@ -50,17 +51,16 @@ fn product(comptime which: Kind, sc: *Scope, m: *const Model, l: *const Lin, x: 
     if (!take(which, slots, rows) or m.chunk != null or m.act != .bfloat16) return null;
     const kernel = if (which == .oa) (m.dec.wo_a_few orelse return null).product else (m.batch.wide_proj orelse return null).codes;
     const y = try Wide.few(sc, kernel, l, x, split(which, rows), which == .oa) orelse return null;
-    trial.note(control(which));
+    if (builtin.is_test) @field(launches, @tagName(which)) += 1;
     return y;
 }
 
 /// Same latent norm and head order as roundRows. Both calls can decline
 /// individually, e.g. if one product has a different weight format.
 pub fn queries(sc: *Scope, m: *const Model, li: usize, x: A, slots: usize) !?dsv41.Proj {
-    if (!trial.enabled(.few_products, false)) return null;
     const r: usize = @intCast(mlx.getShape(x)[0]);
     if (!take(.qkv, slots, r) and !take(.qb, slots, r)) return null;
-    if (m.chunk != null or m.batch.wide_proj == null) return null;
+    if (m.chunk != null or m.batch.wide_proj == null or m.act != .bfloat16) return null;
     const ly = &m.layers[li];
     const f = if (ly.q_kv) |*w| w else return null;
     const joined = try product(.qkv, sc, m, f, x, slots) orelse try f.apply(sc, x);
@@ -72,9 +72,9 @@ pub fn queries(sc: *Scope, m: *const Model, li: usize, x: A, slots: usize) !?dsv
 /// The blocked product accepts already merged, inverse-rotated heads. Its
 /// output is in row order, ready for wo_b without a separate regroup.
 pub fn output(sc: *Scope, m: *const Model, li: usize, heads: A, slots: usize, rows: usize) !?A {
-    const a = take(.oa, slots, rows);
-    const b = take(.ob, slots, rows);
-    if ((!a and !b) or m.chunk != null) return null;
+    const a = take(.oa, slots, rows) and m.dec.wo_a_few != null;
+    const b = take(.ob, slots, rows) and m.batch.wide_proj != null;
+    if ((!a and !b) or m.chunk != null or m.act != .bfloat16) return null;
     const ly = &m.layers[li];
     const groups = mlx.getShape(ly.wo_a.w)[0];
     const x = try sc.transpose(try sc.reshape(heads, &.{ ci(rows), groups, -1 }), &.{ 1, 0, 2 });
@@ -87,7 +87,7 @@ pub fn output(sc: *Scope, m: *const Model, li: usize, heads: A, slots: usize, ro
 /// Only the agreed Flash shape can start the next norm across a sum.
 /// A nonzero choice uses two stream rows per group.
 pub fn mixCols(slots: usize, rows: usize, agreed: bool, hosted: bool) usize {
-    if (!trial.enabled(.few_streams, false) or !agreed or hosted or !eligible(slots, rows)) return 0;
+    if (!agreed or hosted or !eligible(slots, rows)) return 0;
     return switch (rows) {
         11, 12 => 2,
         13, 14, 17...20, 26 => 3,
@@ -100,7 +100,7 @@ pub fn mix(sc: *Scope, m: *const Model, x: A, hc: *const dsv41.Hc, eps: A, cols:
     if (cols == 0) return dsv41.hcMixSplitWide(sc, m, x, hc, eps);
     const z = try dsv41.hcMixTiles(sc, m, x, hc, eps, 2, cols);
     const sp = try dsv41.hcSplitWide(sc, m, z, eps);
-    trial.note(.few_streams);
+    if (builtin.is_test) launches.mixes += 1;
     return sp;
 }
 
@@ -113,30 +113,30 @@ fn install(bits: u16) !void {
     try trial.begins(&.{ 1, trial.magic[0], trial.magic[1], 1010, 0, 1, trial.bit(.base) | bits }, 0, agree);
 }
 
-test "dsv41_tp few: no control, marker alone, separate bits, outside widths and hosted steps" {
+test "dsv41_tp few: the same widths without a control, under the marker and with unrelated trial bits" {
     defer _ = trial.begin(null);
-    _ = trial.begin("1");
-    try t.expect(!take(.oa, 2, 6) and !take(.ob, 4, 20) and mixCols(2, 12, true, false) == 0);
-    for ([_]u16{ 0, 2, 32, 64, 98 }) |bits| {
-        try install(bits);
+    for ([_]?u16{ null, 0, trial.bit(.table_rows), trial.bit(.wide_parts), trial.bit(.dummy) }) |bits| {
+        if (bits) |v| try install(v) else _ = trial.begin(null);
+        launches = .{};
         for ([_]usize{ 1, 2, 4, 5, 8, 9, 16, 26, 32 }) |slots| {
             trial.round(slots);
             for (1..385) |n| {
                 const group = slots > 1 and slots <= n and (slots <= 8 or slots == n);
-                try t.expectEqual(bits & 2 != 0 and group and n >= @as(usize, if (slots == 5) 5 else 6) and n <= 32, take(.oa, slots, n));
+                try t.expectEqual(group and n >= @as(usize, if (slots == 5) 5 else 6) and n <= 32, take(.oa, slots, n));
                 inline for (.{ Kind.qkv, Kind.qb, Kind.ob }) |kind| {
-                    try t.expectEqual(bits & 32 != 0 and group and n >= @as(usize, if (kind == .qkv) 26 else 17) and n <= 32, take(kind, slots, n));
+                    try t.expectEqual(group and n >= @as(usize, if (kind == .qkv) 26 else 17) and n <= 32, take(kind, slots, n));
                 }
                 try t.expectEqual(0, mixCols(slots, n, false, false));
                 try t.expectEqual(0, mixCols(slots, n, true, true));
                 const cols = mixCols(slots, n, true, false);
                 // Independent table indexed from eleven, including the gap at fifteen.
                 const widths = [_]usize{ 2, 2, 3, 3, 0, 4, 3, 3, 3, 3, 4, 4, 4, 4, 4, 3 };
-                const expected = if (bits & 64 != 0 and group and n >= 11 and n <= 26) widths[n - 11] else 0;
+                const expected = if (group and n >= 11 and n <= 26) widths[n - 11] else 0;
                 try t.expectEqual(expected, cols);
                 if (cols != 0) try t.expect(24 % cols == 0);
             }
-            // Looking at the control is not a launch.
+            // A shape check by itself must leave every count at zero.
+            try t.expectEqual(Counts{}, launches);
             try t.expectEqual(0, trial.observed.took);
         }
     }
@@ -188,7 +188,6 @@ fn checkProduct(comptime which: Kind, m: *Model) !void {
         .qkv => 26,
         .qb, .ob => 17,
     };
-    try install(trial.bit(control(which)));
     for ([_]usize{ first - 1, first, 4, 8, 9, 20, 26, 27, 32, 33 }) |r| {
         var sc = Scope.init(t.allocator, m.s);
         defer sc.deinit();
@@ -198,11 +197,13 @@ fn checkProduct(comptime which: Kind, m: *Model) !void {
         const normal = try dkern.moe_nax.compare(&sc, ref, plain, r, groups * n);
         try t.expect(normal.worst < 0.01 and normal.control > 0.5);
         for ([_]usize{ 1, 2, 4, 8, r }) |writers| {
-            trial.round(writers);
+            launches = .{};
             const got = try product(which, &sc, m, &l, x, writers);
             const ran = (r >= first or (which == .oa and writers == 5 and r == 5)) and r <= 32 and writers >= 2 and writers <= r;
             try t.expectEqual(ran, got != null);
-            try t.expectEqual(if (ran) trial.bit(control(which)) else 0, trial.observed.took);
+            var counts: Counts = .{};
+            @field(counts, @tagName(which)) = @intFromBool(ran);
+            try t.expectEqual(counts, launches);
             const y = got orelse continue;
             try t.expectEqualSlices(c_int, mlx.getShape(plain), mlx.getShape(y));
             const err = try dkern.moe_nax.compare(&sc, ref, y, r, groups * n);
@@ -212,15 +213,16 @@ fn checkProduct(comptime which: Kind, m: *Model) !void {
         }
     }
     if (which == .oa) {
-        trial.round(2);
+        launches = .{};
         l.blocks = .{ .ctx = null };
         const x = try dkern.wide_proj.inputs(&bank, groups, 6, k);
         try t.expect(try product(.oa, &bank, m, &l, x, 2) == null);
-        try t.expectEqual(0, trial.observed.took);
+        try t.expectEqual(Counts{}, launches);
     }
 }
 
 test "dsv41_tp few: grouped and plain products at both boundaries, counts and F32 reference with shifted row control" {
+    _ = trial.begin(null);
     defer _ = trial.begin(null);
     const metal = mlx.metalKernelsAvailable() and !mlx.virtualGpu() and kit.mlx_device.naxAvailable();
     const s = if (metal) mlx.gpuStream() else mlx.mlx_default_cpu_stream_new();
@@ -255,6 +257,9 @@ fn checkGrouped(m: *Model) !void {
     ly.wo_a = try dkern.wide_proj.weights(&bank, 2, 512, 1024);
     ly.wo_a.blocks = try dkern.wo_a.codeBlocks(&bank, ly.wo_a.w);
     ly.wo_b = try dkern.wide_proj.weights(&bank, 1, 1024, 1024);
+    const blocks = ly.wo_a.blocks;
+    const wide = m.batch.wide_proj;
+    var chunk: @import("prompt/ride_rounds.zig").Chunk = undefined;
     for ([_]usize{ 5, 6, 16, 17, 25, 26, 32 }) |r| {
         var sc = Scope.init(t.allocator, m.s);
         defer sc.deinit();
@@ -263,17 +268,35 @@ fn checkGrouped(m: *Model) !void {
         const heads = try dkern.wide_proj.inputs(&sc, 1, r, 2048);
         const p = try dsv41.qkvRows(&sc, m, ly, x);
         const y = try dsv41.attnOutRoped(&sc, m, ly, heads);
+        // With and without each optional handle, as well as a hosted round.
+        // An unrelated trial may change from block to block at the same width.
         _ = trial.begin("1");
-        // Exercise both halves independently, together and then off at this same shape.
-        try trial.begins(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 4, 3, 33, 35, 1 }, 0, agree);
-        for ([_]u16{ 2, 32, 34, 0 }) |bits| {
+        try trial.begins(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 2, 1, 129 }, 0, agree);
+        for ([_]bool{ true, false, true, false, true }, [_]bool{ false, true, true, false, true }, 0..) |has_blocks, has_wide, i| {
+            const hosted = i == 4;
+            ly.wo_a.blocks = if (has_blocks) blocks else .{ .ctx = null };
+            m.batch.wide_proj = if (has_wide) wide else null;
+            m.chunk = if (hosted) &chunk else null;
+            defer {
+                ly.wo_a.blocks = blocks;
+                m.batch.wide_proj = wide;
+                m.chunk = null;
+            }
             trial.round(slots);
+            launches = .{};
             const q = try queries(&sc, m, 0, x, slots);
             const a = try output(&sc, m, 0, heads, slots, r);
-            const want = if (r >= 17) bits else bits & 2;
-            try t.expectEqual(want, trial.observed.took);
-            try t.expectEqual(want & 32 != 0, q != null);
-            try t.expectEqual(want != 0, a != null);
+            const second = has_wide and r >= 17 and !hosted;
+            const first = has_blocks and !hosted;
+            try t.expectEqual(Counts{
+                .oa = @intFromBool(first),
+                .ob = @intFromBool(second),
+                .qkv = @intFromBool(second and r >= 26),
+                .qb = @intFromBool(second),
+            }, launches);
+            try t.expectEqual(0, trial.observed.took);
+            try t.expectEqual(second, q != null);
+            try t.expectEqual(first or second, a != null);
             if (q) |got| {
                 try close(&sc, p.q, got.q, r);
                 try close(&sc, p.kv, got.kv, r);
@@ -321,7 +344,7 @@ test "dsv41_tp few: two-row mixes, full F32 splits, controls and wrong scale" {
     const all = try dkern.wide_proj.inputs(&bank, 27, 4, 5120);
     const norm = try bank.ones(&.{5120}, .bfloat16);
     defer _ = trial.begin(null);
-    try install(trial.bit(.few_streams));
+    _ = trial.begin(null);
     for (10..28) |n| {
         var sc = Scope.init(t.allocator, s);
         defer sc.deinit();
@@ -331,11 +354,11 @@ test "dsv41_tp few: two-row mixes, full F32 splits, controls and wrong scale" {
         else
             try dsv41.hcMixSplitWide(&sc, &m, x, &hc, eps);
         for ([_]usize{ 1, 2, 4, 8 }) |writers| {
-            trial.round(writers);
+            launches = .{};
             const cols = mixCols(writers, n, true, false);
             const got = try mix(&sc, &m, x, &hc, eps, cols);
             const ran = writers > 1 and ((n >= 11 and n <= 14) or (n >= 16 and n <= 26));
-            try t.expectEqual(if (ran) trial.bit(.few_streams) else 0, trial.observed.took);
+            try t.expectEqual(Counts{ .mixes = @intFromBool(ran) }, launches);
             try words.expectSame(&.{ ref.pre, ref.post, ref.comb }, &.{ got.pre, got.post, got.comb });
             if (ran and writers == 2) {
                 const bad = try mix(&sc, &m, x, &fault, eps, cols);

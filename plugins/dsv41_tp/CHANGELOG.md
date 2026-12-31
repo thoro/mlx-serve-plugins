@@ -6,6 +6,10 @@ Which release holds which version: [the table of releases](../../README.md#which
 
 ## Changes after 0.7.0
 
+**Two to eight writers get their next tokens sooner.** Rounds of 11 to 26 rows take 6 to 9 % less time, those of 5 to 10 rows about 4 % less
+(measured with a trial build of 31 December, both forms in one load). The attention projections use the launches that fit each row count, and the streams
+can mix while the Macs add their answers. The products can round differently. A lone writer keeps the same launches.
+
 **A short question no longer stops the others.** A prompt of 17 to 255 tokens now carries a round of the writers through its pass, as longer prompts have done since 0.6.21, when 8 requests or more are
 writing. The writers get 3 to 5 % more tokens a second in chats of 16 and 32 users (calculated). The question itself is read 11 to 55 ms later (measured with a trial build of 31 December).
 `DSV41TP_RIDE_ROUNDS=0` on both Macs still switches all such rounds off.
