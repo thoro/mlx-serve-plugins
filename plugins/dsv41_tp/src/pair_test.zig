@@ -4433,3 +4433,81 @@ fn soloDraws(comptime P: type, pair: *Pair(P), mask: A) !void {
     try replayDrawn(pair, &p);
     try testing.expectEqualDeep(first, p.trace[0]);
 }
+
+/// An uncut wide pass, as at 900 new rows. Both ranks repeat it behind the same
+/// cut. The CPU answers the small pack's Metal kernels in Linux release tests.
+pub fn passHead(comptime P: type, comptime pack: anytype) !void {
+    const trial = @import("deepseek_v41/trial.zig");
+    if (comptime !answered) {
+        if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    }
+    const how: Arithmetic = if (answered) .exact else .metal;
+    how.begin();
+    defer Arithmetic.end();
+    how.form(0);
+    defer if (comptime answered) answers.forget();
+    var pair: Pair(P) = undefined;
+    try pair.open(pack, true);
+    defer pair.close();
+    how.begin();
+    defer _ = trial.begin(null);
+    const Program = struct {
+        logits: [2]A = @splat(.{}),
+        state: [2]u64 = undefined,
+        marks: [2]@import("deepseek_v41/pass_trace.zig").Head = @splat(.{}),
+
+        fn agree(_: trial.Words) !void {}
+
+        fn run(p: *@This(), rank: usize, m: *P.Model) !void {
+            const h = P.table.cache.aux.?;
+            var ids: [111]u32 = undefined;
+            for (&ids, 0..) |*id, i| id.* = @intCast((i * 37 + 11) % 96);
+            const from = 23;
+            try testing.expect(h.begin_prompt_at.?(m, 1, .of(ids[0 .. from + 1]), .{}, 0, from).isOk());
+            _ = mlx.mlx_array_free(try P.forward(m, 1, ids[0 .. from + 1], 0, .last_row, null));
+            var kept: abi.Handle = null;
+            defer h.free(m, kept);
+            try testing.expect(h.snapshot(m, 1, &kept).isOk() and kept != null);
+            P.table.release_slot.?(m, 1);
+            try testing.expect(h.restore_at(m, 2, kept, from).isOk());
+            defer P.table.release_slot.?(m, 2);
+            try testing.expect(h.begin_prompt_at.?(m, 2, .of(&ids), .{}, from, ids.len - 4).isOk());
+            const st = m.slots.get(2).?;
+            p.marks[rank] = .{};
+            st.pass_marks = &p.marks[rank];
+            defer st.pass_marks = null;
+            dsv41.hold(&p.logits[rank], .{});
+            p.logits[rank] = try P.forward(m, 2, ids[from..], from, .last_row, null);
+            try mlx.check(mlx.mlx_array_eval(p.logits[rank]));
+            p.state[rank] = try digest(m.mdl, st);
+        }
+
+        fn free(p: *@This()) void {
+            for (&p.logits) |*x| dsv41.hold(x, .{});
+        }
+    };
+    var want: Program = .{};
+    defer want.free();
+    try pair.settle(&want);
+    try sameCalls();
+    const order = try testing.allocator.dupe(u8, Group.calls[0].items);
+    defer testing.allocator.free(order);
+    for ([_]u16{ 1, 9, 17, 25 }) |mask| {
+        _ = trial.begin("1");
+        try trial.begins(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, mask }, 0, Program.agree);
+        var got: Program = .{};
+        defer got.free();
+        try pair.settle(&got);
+        try sameCalls();
+        try testing.expectEqualStrings(order, Group.calls[0].items);
+        try testing.expectEqual(mask & 24, trial.observed.took & 24);
+        for (0..2) |r| {
+            try testing.expect(try same(want.logits[r], got.logits[r]));
+            try testing.expectEqual(want.state[r], got.state[r]);
+            const stamps = got.marks[r].data;
+            for (stamps) |us| try testing.expect(us > 0);
+            try testing.expect(stamps[0] <= stamps[1] and stamps[1] <= stamps[3] and stamps[2] <= stamps[3]);
+        }
+    }
+    if (comptime answered) try testing.expectEqual(0, answers.strangers);
+}

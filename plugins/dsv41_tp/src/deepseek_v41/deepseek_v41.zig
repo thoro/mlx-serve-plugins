@@ -7,6 +7,7 @@
 //! copied_from: mlx-serve src/plugins/deepseek_v41/deepseek_v41.zig at 60ae12c3 (trimmed).
 const std = @import("std");
 const trial = @import("trial.zig");
+const pass_trace = @import("pass_trace.zig");
 const builtin = @import("builtin");
 const kernelSource = @import("../kernel_text.zig").source;
 const mlx = @import("mlx_serve").mlx;
@@ -2696,6 +2697,8 @@ pub const Verify = struct {
 const Late = struct { main: A, row: usize };
 
 pub const State = struct {
+    /// Borrowed for the prompt forward only, on the inference thread.
+    pass_marks: ?*pass_trace.Head = null,
     gpa: std.mem.Allocator,
     n: usize = 0,
     layers: []LState,
@@ -6851,8 +6854,8 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const 
     const eng_tables = try gpa.alloc(*const engram.Table, m.engrams.len);
     defer gpa.free(eng_tables);
     for (eng_tables, m.engrams) |*t, *e| t.* = &e.table;
-    // The chunk's Engram row ids are hashed and their read started first, before the phase change, the embedding and the
-    // spans' setup. The thread copies the ids and the tables it is handed, so nothing it reads depends on what follows.
+    // By default hash and start reading before embedding and span setup.
+    // The reader copies the ids and tables, independent of the embedding.
     if (L > region_rows) {
         // A prompt chunk's codes go past the page cache while the cache has no room for them.
         const tight = eng_on and engramCacheTight();
@@ -6864,7 +6867,20 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const 
         l.taken = true;
         try st.hist.append(st.gpa, m.compressedId(ids[0], false));
     }
+    // The embedding reads only text ids and local weights. Let its existing graph
+    // run beside compression, hashing and grid setup. No table or link operation moves.
+    var early_embed: A = none;
+    defer hold(&early_embed, none);
+    if (L > region_rows and solo == null and eng_on and pics.keys.len == 0 and st.armed != null and trial.enabled(.embed_first, false)) {
+        var sc = Scope.init(gpa, m.s);
+        defer sc.deinit();
+        const emb = try m.embed.rows(&sc, try sc.ints(@ptrCast(ids), &.{ci(L)}), m.act);
+        try asyncEval(emb);
+        early_embed = sc.out(emb);
+        trial.note(.embed_first);
+    }
     const eng_ids = if (late != null) try gpa.alloc(u32, 0) else try engramIds(m, gpa, st, ids, pics.keys.len > 0);
+    if (eng_ids.len > 0) if (st.pass_marks) |times| pass_trace.mark(&times.data, .hashes);
     defer gpa.free(eng_ids);
     const prefetch: ?*engram.Prefetch = if (eng_on and late == null) try engramPrefetch(m, gpa, st, eng_tables, ids, eng_ids, next, eng_owned) else null;
     defer if (prefetch) |pf| {
@@ -6896,7 +6912,8 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const 
     } else {
         var sc = Scope.init(gpa, m.s);
         defer sc.deinit();
-        var emb = try m.embed.rows(&sc, try sc.ints(@ptrCast(ids), &.{ci(L)}), m.act);
+        var emb = if (early_embed.ctx != null) early_embed else try m.embed.rows(&sc, try sc.ints(@ptrCast(ids), &.{ci(L)}), m.act);
+        defer hold(&early_embed, none);
         if (pics.keys.len > 0) {
             const spliced = try images.splice(&sc, emb, ids, c.image_token_id, pics);
             emb = spliced.emb;
@@ -6911,7 +6928,7 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const 
         }
     }
 
-    var flight: EngramFlight = .{ .layers = m.engrams };
+    var flight: EngramFlight = .{ .layers = m.engrams, .pass_marks = st.pass_marks };
     defer flight.deinit();
     sp.flight = &flight;
     sp.prefetch = prefetch;
@@ -7018,6 +7035,7 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const 
         try ev.append(gpa, to.*);
     };
     try asyncEvalAll(ev.items);
+    if (st.pass_marks) |times| pass_trace.mark(&times.data, .handed);
     return sc.out(logits);
 }
 
@@ -7074,11 +7092,13 @@ pub fn runLayers(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const 
                 const vec = mlx.mlx_vector_array_new_data(ev.items.ptr, ev.items.len);
                 defer _ = mlx.mlx_vector_array_free(vec);
                 try mlx.check(mlx.mlx_async_eval(vec));
+                if (st.pass_marks) |h| h.layer(li);
                 continue;
             }
             // A decode step's graph takes the host about as long as the GPU
             // takes to run it: hand the layers over as they are built (`handsOver`).
             if (decode) try asyncEvalAll(ev.items) else try evalAll(ev.items);
+            if (st.pass_marks) |h| h.layer(li);
         }
     }
 }
@@ -7263,6 +7283,7 @@ fn runHalfLayers(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const 
         // CED's pooling, the next pass up to its first commit) while the GPU runs it, and MLX orders every reader of
         // its arrays behind it.
         try asyncEvalAll(ev.items);
+        if (st.pass_marks) |h| h.layer(li);
     }
 }
 
@@ -7560,6 +7581,13 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
     const in = try wideInputAfter(&sc, m, sp, li, seq, ahead);
+    // Shared projections are already in flight. Without a split the first
+    // layer's Q and KV are local and can run before sendEngram waits for a packet.
+    if (li == 0 and seq == null and sp.floor == null and st.armed != null and trial.enabled(.project_first, false)) {
+        const first = in.src.pj;
+        try asyncEvalAll(if (first.qt.ctx != null) &.{ first.q, first.qt, first.kv } else &.{ first.q, first.kv });
+        trial.note(.project_first);
+    }
     try sp.sendEngram(li);
     const x = in.x;
     const pa = in.pa;
@@ -8089,6 +8117,7 @@ fn wideOut(sc: *Scope, m: *Dsv41Model, ly: *const Layer, ob: A, dense_wo_a: ?A, 
 
 /// Only the inference thread touches MLX. Submit in layer order, irrespective of either reader's readiness.
 pub const EngramFlight = struct {
+    pass_marks: ?*pass_trace.Head = null,
     layers: []const EngramLayer,
     all: [engram.MAX_LAYERS]A = @splat(none),
     sent: [engram.MAX_LAYERS]bool = @splat(false),
@@ -8101,7 +8130,9 @@ pub const EngramFlight = struct {
 
     fn send(f: *EngramFlight, pf: *engram.Prefetch, at: usize, ek: usize) !void {
         const gather = clusterHooks().tp_gather orelse return error.DsvTpNotJoined;
+        if (ek == 0) if (f.pass_marks) |h| h.point(&h.before);
         const bytes = try pf.packet(at, ek);
+        if (ek == 0) if (f.pass_marks) |h| h.point(&h.after);
         round_gaps.mark(.packet);
         if (ek == 0) if (f.price) |p| p.tell(bytes);
         const mine = mlx.mlx_array_new_data(bytes.ptr, &.{ci(bytes.len)}, 1, .uint8);
@@ -8216,7 +8247,9 @@ pub const Spans = struct {
     fn takeEngram(sp: *const Spans, pf: *engram.Prefetch, layer: usize, k: usize) !engram.Table.Raw {
         const at, const slot = if (sp.grid) |g| .{ g.at, g.slot + (k - g.first) } else .{ sp.p0, k };
         if (!try pf.received(at, layer)) try sp.flight.?.receive(pf, at, layer);
-        return pf.take(at, layer, slot);
+        const rows = try pf.take(at, layer, slot);
+        if (layer == 0) if (sp.flight) |flight| if (flight.pass_marks) |times| pass_trace.mark(&times.data, .table);
+        return rows;
     }
 
     fn bounds(sp: *const Spans, k: usize) [2]usize {

@@ -20,6 +20,7 @@ const prefix_cache = @import("src/deepseek_v41/prefix.zig");
 const dspark = @import("src/deepseek_v41/dspark.zig");
 const round = @import("src/deepseek_v41/round.zig");
 const trial = @import("src/deepseek_v41/trial.zig");
+const pass_trace = @import("src/deepseek_v41/pass_trace.zig");
 const table_back = @import("src/deepseek_v41/table_back.zig");
 const round_gaps = @import("src/deepseek_v41/round_gaps.zig");
 const row_steps = @import("src/deepseek_v41/row_steps.zig");
@@ -81,6 +82,7 @@ const A = mlx.mlx_array;
 const gpa = std.heap.c_allocator;
 
 const Model = struct {
+    trace_prompts: bool = false,
     cfg: config.Config,
     weights: kit.weights.resident.Weights,
     mdl: *dsv41.Dsv41Model,
@@ -641,6 +643,7 @@ fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream, rank: u32) !*Model {
     errdefer m.weights.deinit();
     m.dir = try gpa.dupeSentinel(u8, dir, 0);
     errdefer gpa.free(m.dir);
+    m.trace_prompts = rank == 0 and pass_trace.wanted();
     m.split = .of(ctx.host, tables.mb);
     const sh: kit.weights.shard.Shard = .{ .rank = rank, .size = 2, .stages = true };
     try shard.shardExperts(&m.weights, sh);
@@ -685,6 +688,8 @@ fn forwardCompany(mp: *anyopaque, f: *const abi.Forward, company: *const ride_ro
 
 fn forwardOne(mp: *anyopaque, f: *const abi.Forward, company: ?*const ride_rounds.Company, out: *abi.ForwardOut) Verdict {
     const m: *Model = @ptrCast(@alignCast(mp));
+    var head: pass_trace.Head = undefined;
+    const probe = head.begin(m.trace_prompts and f.mode == .prefill, if (f.cache_ops) |ops| pass_trace.from(ops) else null);
     const ids = f.tokens.slice();
     const served = unserved(f, if (f.media.ctx != null) m.mdl.imageRows(ids) else 0, m.cfg.hidden_size);
     if (!served.isOk()) return served;
@@ -718,13 +723,14 @@ fn forwardOne(mp: *anyopaque, f: *const abi.Forward, company: ?*const ride_round
         };
     } else false;
     const progress = if (f.size >= @offsetOf(abi.Forward, "progress") + @sizeOf(?*u64)) f.progress else null;
-    const logits = (if (f.mode == .batched_rows) runBatch(m, slots, ids, f.logits) else runArmed(m, f, slots[0], ids, positions[0], whole, progress, pics, company)) catch |e| {
+    const logits = (if (f.mode == .batched_rows) runBatch(m, slots, ids, f.logits) else runArmed(m, f, slots[0], ids, positions[0], whole, progress, pics, company, probe)) catch |e| {
         // Some layers hold the step's rows and some do not: a retry at the same position must not find these states.
         for (slots) |slot| m.fail(slot);
         std.log.err("dsv41_tp: the forward failed: {t}", .{e});
         return Verdict.named(.failed, @errorName(e));
     };
     out.logits = .{ .ctx = logits.ctx };
+    if (probe) |h| h.finish(f.rows, positions[0]);
     return .ok;
 }
 
@@ -1624,9 +1630,12 @@ fn checkRanksAgree(ids: []const u32, pics: []const u64, want: abi.Logits, whole:
 }
 
 /// `run` under `f`'s ablation, which the slot's state takes first.
-fn runArmed(m: *Model, f: *const abi.Forward, slot: u32, ids: []const u32, pos: usize, whole: bool, progress: ?*u64, pics: images.Rows, company: ?*const ride_rounds.Company) !A {
+fn runArmed(m: *Model, f: *const abi.Forward, slot: u32, ids: []const u32, pos: usize, whole: bool, progress: ?*u64, pics: images.Rows, company: ?*const ride_rounds.Company, probe: ?*pass_trace.Head) !A {
     const st = m.at(slot, pos) orelse if (pos == 0) try m.start(slot) else return error.Dsv41TpPosition;
     try ablation.arm(m.mdl, st, f, 0);
+    const previous = st.pass_marks;
+    st.pass_marks = probe;
+    defer st.pass_marks = previous;
     return run(m, slot, ids, pos, f.logits, whole, progress, pics, company);
 }
 
@@ -2080,7 +2089,7 @@ test "dsv41_tp read trial: only grouped standalone rounds advance blocks, malfor
     _ = trial.begin("1");
     dist = .{ .rank = 0, .world_size = 2, .all_sum = &noCollective, .all_gather = fakeGather(0) };
     try trial.begins(&.{ 1, 90817, 7321, 2, 73, 2, 1, 0x8001 }, 0, checkTrial);
-    for ([_]u32{ 0, 2, 3, 4, 9, 17, 33, 65, 129, 257, 513, 1025, 2049, 4097, 8193, 16385, 0x8000, 0x20001, 0x10001 }) |bad| try trial.begins(&.{ 1, 90817, 7321, 1, 222, 2, 1, bad }, 0, checkTrial);
+    for ([_]u32{ 0, 2, 3, 4, 8, 16, 24, 33, 65, 129, 257, 513, 1025, 2049, 4097, 8193, 16385, 0x8000, 0x20001, 0x10001 }) |bad| try trial.begins(&.{ 1, 90817, 7321, 1, 222, 2, 1, bad }, 0, checkTrial);
     for ([_]u32{ 0, 2, 513 }) |n| try trial.begins(&.{ 1, 90817, 7321, 1, 222, n, 1 }, 0, checkTrial);
     try trial.begins(&.{ 1, 90817, 7321, 1, 222, 1, 1 }, 1, checkTrial);
     try testing.expectEqual(73, trial.salt());
@@ -3555,4 +3564,8 @@ test "dsv41_tp last rows: the state cut out behind them is the one kept before t
             try testing.expect(!whole or found[0][1] == found[1][1]);
         }
     };
+}
+
+test "dsv41_tp pass head: early embeddings and first projections keep restored logits, state and every link call" {
+    try pair_test.passHead(Driven, fixture.v41EngramDsparkFiles);
 }

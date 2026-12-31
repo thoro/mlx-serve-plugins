@@ -8,6 +8,8 @@ const log = @import("mlx_serve").log;
 pub const Form = enum(u4) {
     base = 0, // Required marker in every trial mask.
     table_rows = 2, // Check a held table's pages before copying each prompt row.
+    embed_first = 3, // Hand over the embedding before the host hashes a prompt chunk.
+    project_first = 4, // Wide unsplit first layer, before sending the next layer's table.
     dummy = 15,
 };
 
