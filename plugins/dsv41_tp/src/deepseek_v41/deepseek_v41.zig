@@ -2632,6 +2632,8 @@ pub const IdxShare = struct {
     /// The chunk being scored (its first position) and whether its launches take the int8 scorer.
     chunk: ?usize = null,
     use8: bool = false,
+    /// Whether it takes it without counts (trial bit 8).
+    uncounted: bool = false,
 
     fn deinit(self: *IdxShare) void {
         for (&self.qe) |*e| holdOwned(e, none);
@@ -4065,12 +4067,15 @@ fn idxPlan(sc: *Scope, m: *const Dsv41Model, st: *State, li: usize, sp: *const S
         var use8 = false;
         // The last chunk's rows counted and coded, tiles and coded; zeros where no chunk ended here.
         var c: [4]u64 = @splat(0);
-        if (share.ke.ctx != null and share.end == st.n) {
+        const counted = share.ke.ctx != null and share.end == st.n;
+        if (counted) {
             c = try share.counts();
             use8 = idx8.worth(c[0], c[1], c[2], c[3]);
         }
+        // Trial bit 8: a chunk without counts takes the int8 scorer all the same.
+        const choice = idx8.takes(counted, use8, trial.enabled(.kept_int8, false));
         share.deinit();
-        share.* = .{ .chunk = st.n, .use8 = use8 };
+        share.* = .{ .chunk = st.n, .use8 = choice.use8, .uncounted = choice.uncounted };
     }
     return .{ .keys = keys, .share = share };
 }
@@ -4904,6 +4909,7 @@ fn indexerRows(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, w: A, q: A, p0
         }
         if (counted) plan.tally(qc.?);
         if (plan.share.use8) kc = .{ .c = try sc.slice(plan.keys.c, 0, 0, width), .e = try sc.slice(plan.keys.e, 0, 0, width), .n = width, .balance = plan.keys.balance };
+        if (plan.share.uncounted) trial.note(.kept_int8);
     };
     const after: ?A = if (sh.idx_chain) |last| (if (last.ctx != null) last.* else null) else null;
     var scores = try indexScoresCoded(sc, m, q_in, keys, kc, qc, after, w, wscale, p0, r); // [L, width]
@@ -8782,6 +8788,24 @@ test "dsv41_tp prompt tail: a pass that holds its tail keeps it, one longer than
         }
     }
     try t.expect(kept > 1000);
+}
+
+test "dsv41_tp idx int8: with trial bit 8 only a chunk without counts takes the int8 scorer uncounted" {
+    const t = std.testing;
+    const agreed = struct {
+        fn f(_: trial.Words) anyerror!void {}
+    }.f;
+    defer _ = trial.begin(null);
+    _ = trial.begin("1");
+    for ([_]bool{ false, true }) |on| {
+        try trial.begins(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, trial.bit(.base) | if (on) trial.bit(.kept_int8) else 0 }, 0, agreed);
+        const bit8 = trial.enabled(.kept_int8, false);
+        try t.expectEqual(on, bit8);
+        // A chunk that follows a chunk goes by its counts, with and without the bit.
+        for ([_]bool{ false, true }) |w| try t.expectEqual(idx8.Choice{ .use8 = w, .uncounted = false }, idx8.takes(true, w, bit8));
+        // A request's first chunk has none: bf16 as before, int8 with the bit.
+        try t.expectEqual(idx8.Choice{ .use8 = on, .uncounted = on }, idx8.takes(false, false, bit8));
+    }
 }
 
 test "dsv41_tp prompt cut: with trial bit 7 a cold first chunk runs whole where its lead and its rest run on its tiles" {

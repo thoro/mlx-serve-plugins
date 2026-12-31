@@ -13,6 +13,8 @@ pub const Form = enum(u4) {
     long_span = 5,
     /// A prompt's first chunk whose Engram rows the page cache lacks runs whole all the same (`dsv41.firstWhole`): prices the lead.
     no_lead = 7,
+    /// A chunk no chunk ended in front of, a later request's first, takes the int8 index scorer uncounted (`idx8.takes`).
+    kept_int8 = 8,
     dummy = 15,
 };
 

@@ -56,6 +56,14 @@ pub fn worth(rows: u64, rows_coded: u64, tiles: u64, tiles_coded: u64) bool {
     return 5 * @as(u128, rows_coded) * tiles_coded >= 3 * @as(u128, rows) * tiles;
 }
 
+/// A chunk's choice of scorer. `counted`: a chunk ended where this one starts and left its counts, `worth_it` what
+/// `worth` says of them. `uncounted` (trial bit 8): a chunk without counts, a later request's first, whose chat's keys
+/// the bf16 scorer would score, takes the int8 scorer all the same. Both scorers make the same words.
+pub const Choice = struct { use8: bool, uncounted: bool };
+pub fn takes(counted: bool, worth_it: bool, uncounted: bool) Choice {
+    return if (counted) .{ .use8 = worth_it, .uncounted = false } else .{ .use8 = uncounted, .uncounted = uncounted };
+}
+
 // ── The scorer's row order, as kernels/idx_nax_wide_i8.metal makes it ──────────────────────────────────────
 
 /// Eight simdgroups of two rows each. Neighboring groups read the same key tiles.
