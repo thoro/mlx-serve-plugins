@@ -373,6 +373,44 @@ test "hy41_tp read once: both halves reach the experts together and keep the pro
     try testing.expectEqualSlices(c_int, &.{ 1, 1 }, p.widths[p.sums - 2 .. p.sums]);
 }
 
+test "hy41_tp read once: both ranks join the 12-bit banks once per full expert layer and keep the next six rows" {
+    const once = @import("read_once.zig");
+    var p: Pair = .{};
+    try p.open(.{ .released = true, .rounded = true, .drafts = true, .lossless = true }, .{ 0, 1 });
+    defer p.close();
+    const own = trunk.halves;
+    defer trunk.halves = own;
+    const planned = fast.experts.planned;
+    defer fast.experts.planned = planned;
+    trunk.halves = .{ .from = 64, .tile = 4 };
+    for (&p.ranks) |*b| {
+        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
+        m.base.weights.read_once = true;
+    }
+    // Same 33 + 33 rows on both sides of the plan boundary, with a token group open. On the CPU
+    // the tiny banks use actual MLX gathers. Halved compares both ranks with two separate forwards.
+    const before = once.joined12;
+    p.job = &Halved(23, 66, 33).job;
+    fast.experts.planned = 33;
+    try p.both();
+    try testing.expectEqual(before, once.joined12);
+    fast.experts.planned = 32;
+    try p.both();
+    // The first layer is dense and the last reads only B's final row.
+    const per_pass = 2 * (fixture.layers - 2);
+    try testing.expectEqual(before + per_pass, once.joined12);
+    p.job = &Halved(0, 90, 48).alone;
+    try p.both();
+    try testing.expectEqual(before + 2 * per_pass, once.joined12);
+    for (&p.ranks) |*b| {
+        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
+        try testing.expect(m.base.weights.read_once and m.base.weights.read_wide);
+    }
+    for (0..fixture.layers - 1) |i| {
+        try testing.expectEqualSlices(c_int, &.{ 48, 42, 48, 42 }, p.widths[2 * fixture.layers + 4 * i ..][0..4]);
+    }
+}
+
 /// What a pass of 66 rows behind 23 kept ones and the six steps behind it say on each rank: kept with the tables' rows in their old place,
 /// held to with the rows sent off first.
 const Led = struct {
