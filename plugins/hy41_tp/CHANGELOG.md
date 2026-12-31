@@ -22,10 +22,16 @@ A row is one token that a pass computes. "Same words" means that the change roun
 | Attention's keys: four threads copy a row's query, each a part of it | 2 rows and more | -0.70 ms (-1.17 to -0.21) ¹ | same words |
 | Attention's keys from BF16 numbers, made from the codes. It takes the place of the line above | 28 rows and more | another -0.76 ms (-1.01 to -0.52) ² | rounds otherwise |
 | Long chats: each Mac searches the index for half of the rows | rounds of several users with 300,000 scores or more; a row makes one score for every four tokens before it, so 128 rows reach that behind 9,400 tokens each | -1.18 ms (-1.44 to -0.94) ² | same words |
+| Attention's gate runs beside the reading of the caches. Before, it ran in front of it | 2 users and more | -1.68 ms (-1.87 to -1.50) ³ | same words |
+| Attention's first products run side by side. Before, each stood behind the other, though none needs another's result | 2 users and more | -1.38 ms (-1.57 to -1.19) ³ | same words |
+| Long chats: while the other Mac's half of the index search is on its way, this one works on the gate and on the keys' side of the queries | rounds that share the index search, see above | -1.19 ms (-1.38 to -1.01) ³ | same words |
+| The index rows that the next round needs from the caches are copied while the drafter still runs | 5 users and more, with a temperature | -0.75 ms (-0.92 to -0.57) ³ | same words |
+| So are the last two tokens of each chat, by which the Engram tables are searched | as above | -0.36 ms (-0.54 to -0.18) ³ | same words |
 
 Two M5 Ultra with 256 GB each, 28 to 32 agents, about 128 rows a round, each change switched in turn within one load.
 ¹ 30 December, 83.8 ms from one round's begin to the next. ² 31 December, another load, 76.4 ms inside a round.
-A switch that changed nothing read -0.30 ms (-0.72 to +0.06) in the first load and +0.14 (-0.09 to +0.35) in the second.
+³ 31 December, a third load with the changes above, 72.3 ms inside a round; the five together -5.34 ms (-5.70 to -4.94).
+A switch that changed nothing read -0.30 ms (-0.72 to +0.06) in the first load, +0.14 (-0.09 to +0.35) in the second and +0.02 (-0.15 to +0.19) in the third.
 
 ### Reading prompts
 
