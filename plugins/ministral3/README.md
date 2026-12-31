@@ -10,7 +10,7 @@ position `p` is multiplied by `1 + beta * ln(1 + floor(p / window))` (`llama_4_s
 
 ## Versions
 
-0.1.2 to 0.1.10 hold the code of 0.1.1, each built for another server. Use a library only with its own: see
+0.1.2 to 0.1.11 hold the code of 0.1.1, each built for another server. Use a library only with its own: see
 [which release fits which](../../README.md#which-release-fits-which).
 
 ## Layout
