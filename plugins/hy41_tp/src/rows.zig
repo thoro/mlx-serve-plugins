@@ -226,7 +226,12 @@ pub fn beside(g: *Graph, x: A, other: A) !A {
 /// `x`, which came over the link, as an array of the stream that makes `own`, computed once `first` is. The GPU waits for the CPU by a fast
 /// fence where both are submitted together, by a shared event where the GPU's part comes in a later call: this is the GPU's part.
 pub fn landed(g: *Graph, x: A, own: A, first: A) !A {
-    return tied(g, &.{ own, x }, &.{first});
+    return landedBehind(g, x, own, &.{first});
+}
+
+/// `landed`, once all of `first` are: the GPU makes them before it waits.
+pub fn landedBehind(g: *Graph, x: A, own: A, first: []const A) !A {
+    return tied(g, &.{ own, x }, first);
 }
 
 /// `x`, the ranks' sum, on its way from now on. The GPU waits for it only where the first launch that reads the result begins, so what is handed

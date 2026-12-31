@@ -21,6 +21,7 @@ const config = @import("../config.zig");
 const bill = @import("bill.zig");
 const trunk = @import("trunk.zig");
 const attention = @import("attention.zig");
+const indexer = @import("indexer.zig");
 const drafter = @import("drafter.zig");
 
 const abi = kit.abi.plugin;
@@ -1082,6 +1083,105 @@ test "hy41_tp: a step alone ties the index rows of the layers that pick groups, 
         try b.expectNear(&cache, 0, &([_]c_int{ 3, 1, 83 } ++ @as([11]c_int, @splat(1))));
         try testing.expectEqual(@as(usize, if (ties) 11 * 3 else 0), attention.tied);
     }
+}
+
+/// Groups of requests whose texts of `behind` tokens make the indexed layers pick, on one rank of a pair over a link that runs when MLX evaluates
+/// the round: with each of the three trial orders and with all the logits and the caches must be those of neither, to the last bit.
+fn expectSameOrders(b: *Bench, comptime behind: u32) !void {
+    const cfg = config.of(&b.t.parsed);
+    const layers = cfg.num_hidden_layers;
+    var indexed: usize = 0;
+    for (0..layers) |i| indexed += @intFromBool(cfg.indexed(i));
+    defer {
+        attention.round_order = false;
+        attention.behind_picks = false;
+        attention.gate_beside = false;
+        indexer.round_least = indexer.least_scores;
+    }
+    indexer.round_least = 1;
+    b.text = 3;
+    const arms = [_][3]bool{ .{ false, false, false }, .{ true, false, false }, .{ false, true, false }, .{ false, false, true }, .{ true, true, true } };
+    // More than a launch reads the caches of.
+    const most = attn.max_users + 2;
+    var caches: [arms.len][most]driver.Cache = undefined;
+    for (&caches) |*of| for (of) |*c| {
+        c.* = try newCache();
+    };
+    defer for (&caches) |*of| for (of) |*c| c.deinit();
+    for (&caches) |*of| for (of, 0..) |*c, u| {
+        var g = b.g.scope();
+        defer g.deinit();
+        var ids: [behind]u32 = undefined;
+        try b.idsFrom(u, 0, &ids);
+        try ops.eval(try g.adopt(try b.t.forward(c, try g.fromSlice(u32, &ids, &.{ 1, behind }), .{ .hidden = false })));
+    };
+    // The link gives this rank's picks for the other's rows too, so all texts are as long.
+    for ([_]struct { users: usize, rows: u32, unlike: bool }{
+        .{ .users = most, .rows = 1, .unlike = false },
+        .{ .users = most, .rows = 4, .unlike = true },
+        .{ .users = 5, .rows = 4, .unlike = true },
+        .{ .users = 2, .rows = 1, .unlike = false },
+    }) |x| {
+        var g = b.g.scope();
+        defer g.deinit();
+        var who: [most]usize = undefined;
+        var counts: [most]u32 = undefined;
+        for (&who, &counts, 0..) |*u, *n, i| {
+            u.* = i;
+            n.* = @intCast(1 + (3 * i + 2) % x.rows);
+        }
+        var said: [arms.len]A = undefined;
+        for (arms, &caches, &said) |arm, *of, *logits| {
+            attention.round_order, attention.behind_picks, attention.gate_beside = arm;
+            attention.ordered = 0;
+            attention.filled = 0;
+            attention.gated = 0;
+            logits.* = try b.together(&g, of, who[0..x.users], x.rows, if (x.unlike) counts[0..x.users] else &.{});
+            try ops.eval(logits.*);
+            try testing.expectEqual(@as(usize, if (arm[0]) layers else 0), attention.ordered);
+            try testing.expectEqual(@as(usize, if (arm[1]) indexed else 0), attention.filled);
+            try testing.expectEqual(@as(usize, if (arm[2]) layers else 0), attention.gated);
+        }
+        for (arms[1..], caches[1..], said[1..]) |arm, *of, logits| {
+            errdefer std.debug.print("OTHER WORDS: {any}, order {}, behind the picks {}, gate {}\n", .{ x, arm[0], arm[1], arm[2] });
+            try testing.expect(try equal(&g, said[0], logits));
+            for (caches[0][0..x.users], of[0..x.users]) |*c, *d| for (c.kv.entries[0..layers], d.kv.entries[0..layers]) |*e, *f| {
+                try testing.expectEqual(c.pos, d.pos);
+                for ([_]A{ e.keys, e.values }, [_]A{ f.keys, f.values }) |y, z| {
+                    const n = @min(ops.shape(y)[2], @as(c_int, @intCast(c.pos)));
+                    try testing.expect(try equal(&g, try g.sliceAxis(y, 2, 0, n), try g.sliceAxis(z, 2, 0, n)));
+                }
+            };
+        }
+    }
+}
+
+fn equal(g: *ops.Graph, x: A, y: A) !bool {
+    const same = try g.call(mlx.mlx_array_equal, .{ x, y, false });
+    try ops.eval(same);
+    var yes: bool = undefined;
+    try mlx.check(mlx.mlx_array_item_bool(&yes, same));
+    return yes;
+}
+
+test "hy41_tp round order: launches side by side and work in front of the wait for picks change no word, on either rank" {
+    const Later = @import("pair_test.zig").Later;
+    for (0..2) |rank| {
+        errdefer std.debug.print("rank {d}\n", .{rank});
+        var b: Bench = undefined;
+        try b.open(.{}, &.{ .rank = @intCast(rank), .world_size = 2, .all_sum = &Later(false).exchange, .all_gather = &Later(true).exchange }, null);
+        defer b.close();
+        try expectSameOrders(&b, 44);
+    }
+}
+
+test "hy41_tp gpu round order: nor do they at the release's widths, behind 2,100 tokens a request" {
+    try @import("fast/testkit.zig").needNax();
+    const Later = @import("pair_test.zig").Later;
+    var b: Bench = undefined;
+    try b.openOn(mlx.gpuStream(), .{ .bits = 4, .released = true, .wide = true, .many = true }, &.{ .rank = 0, .world_size = 2, .all_sum = &Later(false).exchange, .all_gather = &Later(true).exchange }, null);
+    defer b.close();
+    try expectSameOrders(&b, 2100);
 }
 
 test "hy41_tp gpu one row: its own texts give single steps the words of the longer ones, after every layer, in the logits and the caches" {

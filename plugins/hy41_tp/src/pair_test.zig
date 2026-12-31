@@ -511,6 +511,42 @@ test "hy41_tp: a step's exchanges cross the link in one order, each behind the o
     }
 }
 
+test "hy41_tp round order: users together say the same to the last bit with the rounds' launches side by side and with the wait for the other rank's picks filled" {
+    const attention = @import("attention.zig");
+    const indexer = @import("indexer.zig");
+    defer {
+        attention.round_order = false;
+        attention.behind_picks = false;
+        attention.gate_beside = false;
+        indexer.round_least = indexer.least_scores;
+    }
+    indexer.round_least = 1;
+    var p: Pair = .{ .job = &struct {
+        fn job(b: *Bench) !void {
+            b.seen = .init(0);
+            _ = try b.expectUsers();
+        }
+    }.job };
+    try p.open(.{}, null);
+    defer p.close();
+    var want: ?u64 = null;
+    for ([_][3]bool{ .{ false, false, false }, .{ true, false, false }, .{ false, true, false }, .{ true, true, true } }) |arm| {
+        errdefer std.debug.print("order {}, behind the picks {}, gate {}\n", .{ arm[0], arm[1], arm[2] });
+        attention.round_order, attention.behind_picks, attention.gate_beside = arm;
+        // The load ends in the first forward and starts the counts at none, too.
+        attention.ordered = 0;
+        attention.filled = 0;
+        try p.both();
+        for (&p.ranks) |*b| {
+            want = want orelse b.seen.final();
+            try testing.expectEqual(want, b.seen.final());
+        }
+        // Six of the groups are of several users.
+        try testing.expectEqual(@as(usize, if (arm[0]) 2 * 6 * fixture.layers else 0), attention.ordered);
+        try testing.expectEqual(arm[1], attention.filled > 0);
+    }
+}
+
 test "hy41_tp: packs cut for the two ranks give what the whole pack does, and a rank refuses the other's" {
     const format: fixture.Format = .{ .bits = 4 };
     var whole: Bench = undefined;

@@ -92,11 +92,13 @@ pub const Trunk = struct {
             row = try g.take(try g.reshape(row, &.{ -1, @intCast(cfg.hidden_size) }), h, 0);
         }
         row = try g.reshape(row, &.{ n, 1, @intCast(cfg.hidden_size) });
-        const open = if (begun) |b| try g.a.dupe(A, b.open) else try indexer.openRows(cfg, &c, &rows);
-        defer g.a.free(open);
+        const prepared = if (w.side) |side| side.open_rows else null;
+        const histories = if (w.side) |side| side.histories else null;
+        const open = prepared orelse if (begun) |b| try g.a.dupe(A, b.open) else try indexer.openRows(cfg, &c, rows.starts);
+        defer if (prepared == null) g.a.free(open);
         const early = submits and c.tp.active() and w.tables.len > 0 and make != null;
-        if (submits and !early and begun == null) try facts.handOver(g, open, .{});
-        const found: A = if (begun) |b| b.found else if (w.tables.len > 0) try engram.lookup(g, cfg, &c, w.tables, every, taken, if (make) |b| b.past else null, if (early) open else null) else .{};
+        if (submits and !early and begun == null and prepared == null) try facts.handOver(g, open, .{});
+        const found: A = if (begun) |b| b.found else if (w.tables.len > 0) try engram.lookup(g, cfg, &c, w.tables, every, taken, if (make) |b| b.past else null, if (early) open else null, histories) else .{};
         // Nothing before the first table reads its vectors, and the ranks must exchange them ahead of the first sum. Handed over, they are ahead.
         if (c.tp.active() and w.tables.len > 0 and !early and begun == null) row = try facts.after(g, row, &.{found});
         const all: Input = .{ .flat = flat, .row = row, .found = found, .dt = dt };
@@ -529,16 +531,17 @@ const Flow = struct {
         const begun = if (early) |*e| e else null;
         const q = try attn.firstQuery(cfg, &l.attention, lg, &f.rows, a.x, begun);
         const long = try attn.Long.of(cfg, &l.attention, lg, &f.rows, a.x);
+        var abreast = try attn.Abreast.of(cfg, &l.attention, lg, &f.rows, a.x);
         var absorbed: ?A = null;
         if (l.attention.index) |*index| {
-            var raw = try index.key.times(lg, a.x);
+            var raw = if (abreast) |*s| s.raw else try index.key.times(lg, a.x);
             if (long) |*s| raw = try facts.after(lg, raw, &s.raw);
             if (q) |x| absorbed = try attn.absorbed(&l.attention, lg, &f.rows, x, raw);
-            var row = try indexer.indexRows(cfg, index, f.c, &f.rows, f.open[i * f.rows.users ..][0..f.rows.users], raw, absorbed);
+            var row = try indexer.indexRows(cfg, index, f.c, &f.rows, f.open[i * f.rows.users ..][0..f.rows.users], raw, absorbed, if (abreast) |*s| s.besideRows() else &.{});
             if (long) |*s| row = try facts.after(lg, row, &.{ s.low, s.own });
             f.beside.index[i] = try f.g.keep(row);
         }
-        var held = try attn.append(cfg, &l.attention, f.c, &f.rows, &f.beside, a.x, begun, q, if (long) |*s| s else null);
+        var held = try attn.append(cfg, &l.attention, f.c, &f.rows, &f.beside, a.x, begun, q, if (long) |*s| s else null, if (abreast) |*s| s else null);
         held.absorbed = absorbed;
         if (f.made) |b| for (&b.row[i], held.row) |*o, x| {
             o.* = lg.escape(x);
