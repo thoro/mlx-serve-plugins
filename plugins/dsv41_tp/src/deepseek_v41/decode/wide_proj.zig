@@ -11,6 +11,7 @@ const nax = @import("moe_nax.zig");
 const round_forms = @import("../round_forms.zig");
 const testing = std.testing;
 const trial = @import("../trial.zig");
+const trunk = @import("../trunk.zig");
 
 const A = mlx.mlx_array;
 
@@ -205,12 +206,9 @@ pub const Kernel = struct {
     /// The router's f32 logits of the bf16 rows `x` over the bf16 weight `w`, or null where the launch does not serve them.
     pub fn router(self: Kernel, sc: *dsv41.Scope, w: A, x: A) !?A {
         const s = mlx.getShape(x);
-        if (s.len == 2 and s[1] == 5120 and trial.inTrunk(.route_eight, @intCast(s[0])) and std.mem.eql(c_int, mlx.getShape(w), &.{ 384, 5120 })) {
-            // Different f32 addition order. Keep the compressor and the
-            // existing eight-part interval independent of this trial.
-            const y = try denseRows(self.dense_slim, sc, w, x, 56, 8, .float32) orelse return null;
-            trial.note(.route_eight);
-            return y;
+        if (s.len == 2 and s[1] == 5120 and trunk.routerInEight(@intCast(s[0])) and std.mem.eql(c_int, mlx.getShape(w), &.{ 384, 5120 })) {
+            // Rows that `longForm` leaves to four parts; the compressor stays there.
+            return denseRows(self.dense_slim, sc, w, x, 56, 8, .float32);
         }
         const split = longSplit(x);
         return denseRows(self.bf16(split), sc, w, x, least_router, split, .float32);
@@ -590,9 +588,7 @@ test "wide proj: the router's logits and the compressor's rows match an f32 prod
     };
 }
 
-test "wide proj: trial router at both limits, logits to rounding and six ordered picks" {
-    defer _ = trial.begin(null);
-    try trial.testControl(trial.bit(.route_eight));
+test "wide proj: a round's router in eight parts, logits to rounding and six ordered picks" {
     const previous = round_forms.enter(28);
     defer round_forms.leave(previous);
     const metal = mlx.metalKernelsAvailable() and !mlx.virtualGpu() and @import("mlx_serve").mlx_device.naxAvailable();
@@ -635,17 +631,13 @@ test "wide proj: trial router at both limits, logits to rounding and six ordered
         defer sc.deinit();
         const x = if (metal) try sc.op1(mlx.mlx_negative, try inputs(&sc, 1, r, 5120)) else try sc.zeros(&.{ ci(r), 5120 }, .bfloat16);
         const k = m.batch.wide_proj.?;
-        trial.round(28);
         const ref = if (metal) try dsv41.gateRows(&sc, &m, &ly, x) else A{ .ctx = null };
-        try testing.expectEqual(0, trial.observed.took);
-        const saved = trial.enterTrunk(28, r, false);
-        defer trial.leaveTrunk(saved);
-        const ran = (r >= 56 and r <= 95) or (r >= 129 and r <= 384);
+        const saved = trunk.enter(28, r, false);
+        defer trunk.leave(saved);
+        const ran = r >= 56 and r <= 95;
         try testing.expectEqual(null, try k.router(&sc, ly.gate_w, try sc.astype(x, .float32)));
-        try testing.expectEqual(0, trial.observed.took);
         const got = try k.router(&sc, ly.gate_w, x);
         try testing.expectEqual(ran or (r >= least_router and r <= most), got != null);
-        try testing.expectEqual(if (ran) trial.bit(.route_eight) else 0, trial.observed.took);
         if (!metal or !ran) continue;
         const want = try sc.matmul(try sc.astype(x, .float32), try sc.t2(try sc.astype(ly.gate_w, .float32)));
         const err = try nax.compare(&sc, want, got.?, r, 384);

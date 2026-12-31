@@ -31,6 +31,7 @@ const prompt_forms = @import("src/deepseek_v41/prompt/forms.zig");
 const tables = @import("src/deepseek_v41/tables.zig");
 const gap = @import("src/deepseek_v41/gap.zig");
 const round_forms = @import("src/deepseek_v41/round_forms.zig");
+const trunk = @import("src/deepseek_v41/trunk.zig");
 const inside = @import("src/deepseek_v41/inside.zig");
 const late_rows = @import("src/deepseek_v41/late_rows.zig");
 const drawn = @import("src/deepseek_v41/drawn.zig");
@@ -1723,8 +1724,8 @@ fn betweenPasses(m: *Model, c: *const ride_rounds.Company, timing: bool) !i64 {
     try mlx.check(mlx.mlx_synchronize(cpu));
     // Between passes there is no chunk pointer to tell a nested batch
     // that these are hosted writers.
-    const outer = trial.enterTrunk(0, 0, true);
-    defer trial.leaveTrunk(outer);
+    const outer = trunk.enter(0, 0, true);
+    defer trunk.leave(outer);
     m.between = true;
     defer m.between = false;
     defer m.letGo();
@@ -2143,7 +2144,7 @@ test "dsv41_tp read trial: only grouped standalone rounds advance blocks, malfor
     _ = trial.begin("1");
     dist = .{ .rank = 0, .world_size = 2, .all_sum = &noCollective, .all_gather = fakeGather(0) };
     try trial.begins(&.{ 1, 90817, 7321, 2, 73, 2, 1, 0x8001 }, 0, checkTrial);
-    for ([_]u32{ 0, 2, 3, 4, 9, 17, 25, 32, 33, 64, 65, 99, 128, 256, 512, 1025, 2049, 4097, 8193, 16385, 0x8000, 0x20001, 0x10001 }) |bad| try trial.begins(&.{ 1, 90817, 7321, 1, 222, 2, 1, bad }, 0, checkTrial);
+    for ([_]u32{ 0, 2, 3, 4, 9, 17, 25, 32, 33, 64, 65, 99, 128, 257, 513, 1025, 2049, 4097, 8193, 16385, 0x8000, 0x20001, 0x10001 }) |bad| try trial.begins(&.{ 1, 90817, 7321, 1, 222, 2, 1, bad }, 0, checkTrial);
     for ([_]u32{ 0, 2, 513 }) |n| try trial.begins(&.{ 1, 90817, 7321, 1, 222, n, 1 }, 0, checkTrial);
     try trial.begins(&.{ 1, 90817, 7321, 1, 222, 1, 1 }, 1, checkTrial);
     try testing.expectEqual(73, trial.salt());
@@ -2891,6 +2892,7 @@ test {
     _ = @import("src/deepseek_v41/expert_vote.zig");
     _ = trial;
     _ = @import("src/deepseek_v41/round_gaps.zig");
+    _ = @import("src/deepseek_v41/trunk.zig");
     _ = row_steps;
     _ = round_forms;
     _ = @import("src/deepseek_v41/group_index.zig");

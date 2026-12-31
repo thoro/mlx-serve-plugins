@@ -14,6 +14,12 @@ can mix while the Macs add their answers. The products can round differently. A 
 writing. The writers get 3 to 5 % more tokens a second in chats of 16 and 32 users (calculated). The question itself is read 11 to 55 ms later (measured with a trial build of 31 December).
 `DSV41TP_RIDE_ROUNDS=0` on both Macs still switches all such rounds off.
 
+**Rounds of 37 to 40 and of 56 to 95 rows take about 1 % less time**, as 8 to 16 writers with drafts make them (0.7 ms of 60 and 0.8 ms of 81, both forms in one load of 31 December).
+The router adds its products in eight parts instead of four, which can round differently. The stream mixes keep the same words.
+
+**The writers get a round after every pass of a long prompt.** A prompt of more than 32,768 tokens is read in several passes. Until now the writers went on only during the last one.
+With the server's `--boundary-admit` short questions start between these passes too.
+
 ## Changes from 0.6.21 to 0.7.0
 
 **Every token now comes from the pack's own numbers.** Up to 0.6.21 the load rounded the vocabulary head to 8 bits and chose every token with that copy. It was the only weight that

@@ -33,7 +33,7 @@ const narrow = @import("narrow.zig");
 const few_forms = @import("few.zig");
 const group_index = @import("group_index.zig");
 const round_forms = @import("round_forms.zig");
-const trial = @import("trial.zig");
+const trunk = @import("trunk.zig");
 const early_work = @import("start.zig");
 const late_rows = @import("late_rows.zig");
 const wob = @import("decode/wo_b.zig");
@@ -631,8 +631,8 @@ fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u
     const N = states.len;
     // The drafter and prompts share the projection handles. Select a layout
     // only during the eager trunk launches and restore it even on error.
-    const saved = trial.enterTrunk(slots, N, m.chunk != null);
-    defer trial.leaveTrunk(saved);
+    const saved = trunk.enter(slots, N, m.chunk != null);
+    defer trunk.leave(saved);
     const parts = if (m.batch.wide_proj) |*k| k.startParts(N, m.chunk != null) else null;
     defer if (parts) |k| k.endParts();
     m.ablation = try .rows(gpa, states);
@@ -1530,8 +1530,6 @@ pub fn checkMixWait(b: anytype) !void {
         .scale = try b.f32s(&pool, &.{24}),
         .base = try b.f32s(&pool, &.{24}),
     };
-    defer _ = trial.begin(null);
-    try trial.testControl(trial.bit(.mid_streams));
     // Exercise both the wide reference and every grid used by small groups.
     for (11..max_rows + 1) |n| for ([_]bool{ false, true }) |small| {
         const cols = if (small) few_forms.mixCols(2, n, true, false) else 0;
@@ -1544,12 +1542,13 @@ pub fn checkMixWait(b: anytype) !void {
         const eps = try dsv41.hcEps(&sc, m);
         const sf = try dsv41.hcMixSplitWide(&sc, m, x, &mixes[0], eps);
         if (!small and n >= 36 and n <= 53) {
-            trial.round(8);
-            const saved = trial.enterTrunk(8, n, false);
-            defer trial.leaveTrunk(saved);
+            const saved = trunk.enter(8, n, false);
+            defer trunk.leave(saved);
+            // Where a round takes the mixes by simdgroup, both ways give one set of words.
+            const own = try dsv41.hcMixSplitWide(&sc, m, x, &mixes[0], eps);
+            try same(&.{ sf.pre, sf.post, sf.comb }, &.{ own.pre, own.post, own.comb });
             const by_g = try few_forms.mix(&sc, m, x, &mixes[0], eps, 0);
             try same(&.{ sf.pre, sf.post, sf.comb }, &.{ by_g.pre, by_g.post, by_g.comb });
-            try std.testing.expectEqual(if ((n >= 37 and n <= 40) or (n >= 45 and n <= 48)) trial.bit(.mid_streams) else 0, trial.observed.took);
         }
         const y = try dsv41.tpDecodeSum(&sc, m, ex);
         const xs = try dsv41.hcExpand(&sc, x, y, &sf);
