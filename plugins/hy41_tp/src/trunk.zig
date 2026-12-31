@@ -249,6 +249,38 @@ fn cutOf(r: *const run.Run, c: *const Ctx, uneven: bool) ?c_int {
     return if (cut > 0 and cut < r.rows) cut else null;
 }
 
+test "hy41_tp read once: both ranks take one 12-bit stream through the longest merged tail" {
+    const t = std.testing;
+    const bank = fast.experts;
+    // The host may add a tail shorter than TAIL_MERGE_MAX. Exercise every starting group offset.
+    for (1..bank.max_rows) |length| {
+        const n: c_int = @intCast(length);
+        for (0..config.pool) |offset| {
+            const pos = [_]u32{@intCast(offset)};
+            const r: run.Run = .{ .mode = .prefill, .rows = n, .positions = &pos };
+            var first: ?c_int = null;
+            for ([_]u32{ 0, 1 }) |rank| {
+                var c: Ctx = undefined;
+                c.positions = r.positions;
+                c.tp = .{ .rank = rank, .world_size = 2, .ops = .{ .rank = rank, .world_size = 2, .all_sum = undefined, .all_gather = undefined } };
+                const cut = cutOf(&r, &c, false);
+                if (rank == 0) first = cut else try t.expectEqual(first, cut);
+                try t.expectEqual(n >= 960, cut != null);
+                if (cut) |a| {
+                    try t.expect(read_trial.takes(n, true));
+                    try t.expect(read_trial.takesHalves(a, n - a));
+                    // Both halves apart and the join must use the same activation and reduction.
+                    for ([_]c_int{ a, n - a, n }) |rows| {
+                        try t.expect(bank.pastPlan(rows, 512));
+                        try t.expect(fast.expert12.streams(rows * bank.topk, 512, 1536, 768, 10));
+                        try t.expect(fast.expert12.streams(rows * bank.topk, 512, 768, 1536, 10));
+                    }
+                }
+            }
+        }
+    }
+}
+
 /// The rows of a pass before its first layer, `[rows, ..]`, but `found` `[tables, rows, ..]`.
 const Input = struct {
     flat: A,

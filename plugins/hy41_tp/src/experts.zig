@@ -282,7 +282,7 @@ test "hy41_tp lossless: the load's log names the launch that every number of row
         .{ &coded, "1 to 5 few, 6 to 384 plan, 385 to 895 sorted, 896 to 4127 stream, 4128 to 8704 sorted", "1 to 8 few, 9 to 192 plan" },
         .{ &rows, "1 to 5 few, 6 to 384 plan, 385 to 8704 sorted", "1 to 8 few, 9 to 192 plan" },
         .{ &five, "1 to 5 few, 6 to 192 plan, 193 to 8704 mlx", "1 to 8 few, 9 to 192 plan" },
-        .{ &lossless, "1 to 4 few, 5 to 384 plan, 385 to 4127 stream, 4128 to 8704 sorted", "1 to 8 few, 9 to 192 plan" },
+        .{ &lossless, "1 to 4 few, 5 to 384 plan, 385 to 8703 stream, 8704 to 8704 sorted", "1 to 8 few, 9 to 192 plan" },
     }) |x| {
         try t.expectEqualStrings(x[1], try x[0].ways(10, true, false, most, &buf));
         try t.expectEqualStrings(x[2], try x[0].ways(10, true, true, fast.experts.decode_rows, &buf));
@@ -292,7 +292,7 @@ test "hy41_tp lossless: the load's log names the launch that every number of row
     }
     var cfg: Config = undefined;
     cfg.num_experts_per_tok = fast.experts.topk;
-    for ([_]*const Experts{ &coded, &rows, &five, &lossless }, [_]c_int{ 2560, 2560, 0, 4127 }) |m, joint| try t.expectEqual(joint, read_once.most(&cfg, m));
+    for ([_]*const Experts{ &coded, &rows, &five, &lossless }, [_]c_int{ 2560, 2560, 0, 8703 }) |m, joint| try t.expectEqual(joint, read_once.most(&cfg, m));
     // Texts that Metal refused.
     fast.expert12.usable = false;
     defer fast.expert12.usable = true;

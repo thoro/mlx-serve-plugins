@@ -14,9 +14,9 @@ const Config = @import("../config.zig").Config;
 /// The most rows of a pass whose halves read the experts in one launch. Above, that launch lost 15.5 ms a prompt with one copy of the experts
 /// (30 December, both Macs), where each half's own had been slower in a bench on one.
 const most_rows = 2560;
-/// The same for a pack without loss, whose experts are 2.7 times the bytes: as far as `expert12.streams` takes the joint call. At 4,000 rows it saved
-/// 2.0 ms of 8.8 a layer on one Mac, without the link (30 December).
-const most_lossless = 4127;
+/// The same for a pack without loss, whose experts are 2.7 times the bytes: the longest pass there is, which `expert12.streams` takes too. At 4,000
+/// rows it saved 2.0 ms of 8.8 a layer on one Mac, without the link (30 December).
+const most_lossless = bank.max_rows - 1;
 
 /// The ranks follow the same order of sums even where a kernel declines: this hangs on the kind of the pack alone, which they share.
 pub fn takes(rows: c_int, lossless: bool) bool {
@@ -32,7 +32,7 @@ pub fn most(cfg: *const Config, m: *const ff.Experts) c_int {
 
 test "hy41_tp read once: a pass of up to 2,560 rows, whatever the sorted tile, and without loss up to the stream's last" {
     const t = std.testing;
-    for ([_]c_int{ 960, 2048, 2560, 2561, 3071, 3072, 3840, 4096, 4127, 4128, 8704 }) |rows| {
+    for ([_]c_int{ 960, 2048, 2560, 2561, 3071, 3072, 3840, 4096, 4127, 4128, 8703, 8704 }) |rows| {
         try t.expectEqual(rows <= 2560, takes(rows, false));
         // The release's widths: the joint call takes both products by the stream, as each half's own would.
         try t.expectEqual(takes(rows, true), expert12.streams(rows * bank.topk, 512, 1536, 768, 10) and expert12.streams(rows * bank.topk, 512, 768, 1536, 10));
@@ -153,7 +153,7 @@ pub fn products(g: *Graph, cfg: *const Config, m: *const ff.Experts, x: A, y: A)
     return pair;
 }
 
-fn takesHalves(a: c_int, b: c_int) bool {
+pub fn takesHalves(a: c_int, b: c_int) bool {
     return a > bank.planned and b > bank.planned;
 }
 
@@ -260,9 +260,9 @@ test "hy41_tp gpu read once: one 12-bit stream launch keeps every BF16 word of b
         .blocks = null,
         .lossless = .{ .gate_up = try testBank12(&root, 2 * n, k), .down = try testBank12(&root, k, n) },
     };
-    // Smallest pass, both sides of the loader change, odd cuts, the largest pass that joins and the stream's last row.
-    const tokens: [2079]order.Token = undefined;
-    for ([_][2]c_int{ .{ 512, 448 }, .{ 767, 769 }, .{ 1021, 1027 }, .{ 1280, 1280 }, .{ 2048, 2079 } }) |sizes| {
+    // Smallest pass, both sides of the loader change, odd cuts, the 4-bit pack's last, past 128 slots an expert and the longest merged pass.
+    const tokens: [4352]order.Token = undefined;
+    for ([_][2]c_int{ .{ 512, 448 }, .{ 767, 769 }, .{ 1021, 1027 }, .{ 1280, 1280 }, .{ 2048, 2079 }, .{ 2112, 2088 }, .{ 4352, 4351 } }) |sizes| {
         errdefer std.debug.print("12-bit halves {d} + {d}\n", .{ sizes[0], sizes[1] });
         var g = root.scope();
         defer g.deinit();

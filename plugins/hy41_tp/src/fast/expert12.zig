@@ -340,14 +340,17 @@ pub fn sorted(g: *Graph, x: Array, b: *const Bank, ids: Array, row: ?Array, n: c
 /// Slots of a tile of `streamed`, as the 4-bit stream's.
 const stream_rows = 96;
 
-/// Whether a prompt's `m` sorted slots over `e` experts go by `streamed`: 12 to 128 slots an expert, which are 385 to 4,096 rows over 512
-/// experts, inputs in whole steps of 128, outputs in whole tiles of 64, and a whole `limit`, which that frame's activation holds as a
-/// constant. The 4-bit stream begins at 28 slots because the kit's small steps win below; this pack has only `sorted` there, and both
-/// launches of a layer took 28 to 29 % less than `sorted`'s at 400, 512, 640 and 768 rows as well (M5 Ultra, cold, 30 Dec). Past 2,048
-/// rows it has not been timed.
+/// The widest chunk (8192) can absorb strictly fewer than TAIL_MERGE_MAX rows. For 512 experts
+/// that is at most 139248 slots. scanTiles sizes its descriptor list by slots (1963 uint4s here).
+/// Its fixed MAXE counts experts. The old ceiling of 128 slots per expert was a timing boundary.
+const longest_pass = experts.max_rows - 1;
+
+/// At least 12 slots per expert, whole steps of 128 inputs, whole tiles of 64 outputs and a whole
+/// limit. Only the release's 512-expert banks have been checked beyond the original range.
 pub fn streams(m: c_int, e: c_int, k: c_int, n: c_int, limit: f32) bool {
     const each = @divTrunc(m, e);
-    return each >= 12 and each <= 128 and @rem(k, 128) == 0 and @rem(n, 64) == 0 and limit >= 1 and limit == @floor(limit);
+    const wide = e == 512 and m <= longest_pass * topk;
+    return each >= 12 and (each <= 128 or wide) and @rem(k, 128) == 0 and @rem(n, 64) == 0 and limit >= 1 and limit == @floor(limit);
 }
 
 /// `sorted` in `expert_stream.metal`'s frame, where `streams` says so: the same arguments, the same `[m, 1, n]`. The words are those of
@@ -540,9 +543,10 @@ test "hy41_tp lossless: every width has a launch of its own, and where there is 
         const vectors = @rem(wide, 256) == 0 and @rem(inner_n, 256) == 0;
         const missing: ?experts.Refusal = if (l.ready(g.s)) null else .no_matrix_unit;
         for ([_]struct { c_int, bool, Way }{
-            .{ 1, true, .few },        .{ 4, false, .few },    .{ 5, false, .plan },     .{ 8, true, .few },       .{ 8, false, .plan },      .{ 9, true, .plan },
-            .{ 192, false, .plan },    .{ 384, false, .plan }, .{ 385, false, .stream }, .{ 900, false, .stream }, .{ 2048, false, .stream }, .{ 4096, false, .stream },
-            .{ 4200, false, .sorted },
+            .{ 1, true, .few },                .{ 4, false, .few },                   .{ 5, false, .plan },      .{ 8, true, .few },        .{ 8, false, .plan },      .{ 9, true, .plan },
+            .{ 192, false, .plan },            .{ 384, false, .plan },                .{ 385, false, .stream },  .{ 900, false, .stream },  .{ 2048, false, .stream }, .{ 4096, false, .stream },
+            .{ 4127, false, .stream },         .{ 4128, false, .stream },             .{ 4200, false, .stream }, .{ 4528, false, .stream }, .{ 4607, false, .stream }, .{ 8192, false, .stream },
+            .{ longest_pass, false, .stream }, .{ experts.max_rows, false, .sorted },
         }) |call| {
             const r, const apart, const asked = call;
             // Over 17 experts a prompt gives each more slots than the stream takes.
@@ -761,11 +765,21 @@ test "hy41_tp gpu lossless: a prompt's sorted tiles from 12 bits give the BF16 n
     try t.expect(misses(bad, want) * 100 > bad.len);
 }
 
-test "hy41_tp lossless: a prompt of 385 to 4,096 rows takes the stream's frame, with a whole limit" {
-    for ([_]struct { c_int, bool }{ .{ 383, false }, .{ 385, true }, .{ 895, true }, .{ 2048, true }, .{ 4096, true }, .{ 4128, false } }) |c| {
+test "hy41_tp lossless: a prompt through the last merged tail takes the stream's frame, with a whole limit" {
+    try t.expectEqual(8703, longest_pass);
+    for ([_]struct { c_int, bool }{
+        .{ 383, false }, .{ 385, true },  .{ 895, true },   .{ 2048, true }, .{ 4096, true },
+        .{ 4127, true }, .{ 4128, true }, .{ 4200, true },  .{ 4528, true }, .{ 4607, true },
+        .{ 8192, true }, .{ 8703, true }, .{ 8704, false },
+    }) |c| {
         try t.expectEqual(c[1], streams(16 * c[0], 512, 1536, 768, 10));
         try t.expectEqual(c[1], streams(16 * c[0], 512, 768, 1536, 10));
     }
+    // A wide call still needs the two products to fit, and a whole limit.
+    try t.expect(!streams(topk * longest_pass, 512, 1536, 768, 9.5));
+    try t.expect(!streams(topk * longest_pass, 512, 1600, 768, 10));
+    try t.expect(!streams(topk * longest_pass, 512, 1536, 760, 10));
+    try t.expect(!streams(topk * 4200, 256, 1536, 768, 10));
     try t.expect(!streams(16 * 2048, 512, 1536, 768, 9.5) and !streams(16 * 2048, 512, 1536, 768, 0) and !streams(16 * 2048, 512, 1600, 768, 10) and !streams(16 * 2048, 512, 1536, 760, 10));
 }
 
