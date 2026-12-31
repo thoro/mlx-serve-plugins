@@ -133,7 +133,7 @@ pub fn products(g: *Graph, cfg: *const Config, m: *const ff.Experts, x: A, y: A)
 }
 
 /// Halves of a pass that was cut for its round alone have few rows each (`ride.short`): there the three parts' rows count, not a half's.
-fn takesHalves(a: c_int, b: c_int) bool {
+pub fn takesHalves(a: c_int, b: c_int) bool {
     return @import("ride.zig").short or (a > bank.planned and b > bank.planned);
 }
 
@@ -176,8 +176,8 @@ pub fn productsWith(g: *Graph, cfg: *const Config, m: *const ff.Experts, x: A, y
     return combine(g, cfg, m, x, y, z, large);
 }
 
-/// Only the middle sees the total row count. For the release's 12-bit banks, 385..4127 rows use the stream's
-/// BF16 SiLU table. A short part alone may use the plan's F32 SiLU, as do the sorted tiles past that range.
+/// Only the middle sees the total row count. For the release's 12-bit banks, 385..8703 rows use the stream's
+/// BF16 SiLU table, including a merged tail. A short part alone may use the plan's F32 SiLU.
 fn combine(g: *Graph, cfg: *const Config, m: *const ff.Experts, x: A, y: A, round: ?A, large: bool) !?With {
     if (!takesHalves(ops.shape(x)[0], ops.shape(y)[0])) return null;
     const w = Layer.of(g, cfg, m) orelse return null;
@@ -345,9 +345,12 @@ test "hy41_tp gpu read once: one 12-bit stream launch keeps every BF16 word of b
         .blocks = null,
         .lossless = .{ .gate_up = try testBank12(&root, 2 * n, k), .down = try testBank12(&root, k, n) },
     };
-    // Smallest pass, both sides of the loader change, odd cuts, ride boundary and last stream row.
-    const tokens: [2079]order.Token = undefined;
-    for ([_][2]c_int{ .{ 512, 448 }, .{ 767, 769 }, .{ 1021, 1027 }, .{ 1216, 1216 }, .{ 1216, 1217 }, .{ 2048, 2079 } }) |sizes| {
+    // Also cover the regression at 4200 rows and the longest merged pass, both cut on a 64-row tile.
+    const tokens: [4352]order.Token = undefined;
+    for ([_][2]c_int{
+        .{ 512, 448 },   .{ 767, 769 },   .{ 1021, 1027 }, .{ 1216, 1216 }, .{ 1216, 1217 }, .{ 2048, 2079 },
+        .{ 2112, 2088 }, .{ 4352, 4351 },
+    }) |sizes| {
         errdefer std.debug.print("12-bit halves {d} + {d}\\n", .{ sizes[0], sizes[1] });
         var g = root.scope();
         defer g.deinit();
