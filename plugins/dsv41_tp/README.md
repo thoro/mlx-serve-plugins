@@ -87,38 +87,36 @@ model's settings on both Macs. `--prefill-chunk` has no effect: the plugin cuts 
 
 ## Speed
 
-<<TABLES>>
-
-Version 0.6.21 on the server `mac-20261230c`, from its [release page](https://github.com/thoro/mlx-serve/releases/tag/mac-20261230c):
-two M5 Ultra with 80 GPU cores and 256 GB each, 30 December 2026, without the expert vote, one load. Two loads of one version
+Version 0.7.0 on the server `mac-20261231a`, from its [release page](https://github.com/thoro/mlx-serve/releases/tag/mac-20261231a), where 0.6.21 stands beside it:
+two M5 Ultra with 80 GPU cores and 256 GB each, 31 December 2026, without the expert vote, one load for each table. Two loads of one version
 differ by up to 3 % in the work done and 9 % in tokens written. Older versions are in the changelog.
 
 Usual chats: temperature 1.0, thinking on, short questions, up to 800 tokens an answer. Tokens a second of all users together:
 
 | Users | 1 | 2 | 4 | 8 | 16 | 32 |
 |---|---:|---:|---:|---:|---:|---:|
-| Prose | 105 | 145 | 211 | 319 | 499 | 702 |
-| New code | 160 | 214 | 301 | 459 | 634 | 894 |
+| Prose | <<dsagain: 1 users, prose>> | <<dsagain: 2 users, prose>> | <<dschat: 4 users, prose>> | <<dschat: 8 users, prose>> | <<dschat: 16 users, prose>> | <<dschat: 32 users, prose>> |
+| New code | <<dsagain: 1 users, new code>> | <<dsagain: 2 users, new code>> | <<dschat: 4 users, new code>> | <<dschat: 8 users, new code>> | <<dschat: 16 users, new code>> | <<dschat: 32 users, new code>> |
 
-The first word of a question that comes while the others write takes 102 to 216 ms, and 2.8 s when 32 questions come at once.
+The first word of a question that comes while the others write takes <<dschat, dsagain: first word, least to most>>, and <<dschat: first word, 32 at once>> when 32 questions come at once.
 
 | Greedy, tokens a second | Plain | New code | Copied code | Prose |
 |---|---:|---:|---:|---:|
-| One user | 102.7 | 200.1 | 313.9 | 102.0 |
-| 32 users, while all write | | 1,145 | | 767 |
+| One user | <<ds: one user, plain>> | <<ds: one user, new code>> | <<ds: one user, copied code>> | <<ds: one user, prose>> |
+| 32 users, while all write | | <<ds: 32 users, new code>> | | <<ds: 32 users, prose>> |
 
 32 agents, each with a chat of its own of 19,000 to 72,000 tokens and about 3,000 new tokens a turn, for 240 seconds:
 
 | Tokens a second | Tokens a round and agent | One round | Answers a minute | First word: median / 90 % below | Whole answer, median | Time in which a prompt is read |
 |---:|---:|---:|---:|---:|---:|---:|
-| 619 | 3.01 | 100.8 ms | 31.7 | 0.8 s / 1.5 s | 23.7 s | 34 % |
+| <<ds: agents, tokens a second>> | <<ds: agents, tokens a round>> | <<ds: agents, ms a round>> ms | <<ds: agents, answers a minute>> | <<ds: agents, first word>> | <<ds: agents, whole answer>> | <<ds: agents, share reading>> |
 
 One user and nothing else running, time to the first token:
 
 | New tokens | 500 | 1,000 | 2,000 | 3,000 | 4,200 | 6,200 |
 |---|---:|---:|---:|---:|---:|---:|
-| Behind a kept chat of 33,000 tokens | 194 ms | 252 ms | 352 ms | 462 ms | 563 ms | 755 ms |
-| A new prompt | 205 ms | 260 ms | 359 ms | 464 ms | 582 ms | 748 ms |
+| Behind a kept chat of 33,000 tokens | <<dsagain: 500 kept, ms>> | <<dsagain: 1000 kept, ms>> | <<dsagain: 2000 kept, ms>> | <<dsagain: 3000 kept, ms>> | <<dsagain: 4200 kept, ms>> | <<dsagain: 6200 kept, ms>> |
+| A new prompt | <<dsagain: 500 new, ms>> | <<dsagain: 1000 new, ms>> | <<dsagain: 2000 new, ms>> | <<dsagain: 3000 new, ms>> | <<dsagain: 4200 new, ms>> | <<dsagain: 6200 new, ms>> |
 
 ## Settings
 

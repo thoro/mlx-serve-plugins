@@ -16,7 +16,7 @@ Both Macs must have the same version and the same settings.
 
 A row is one token that a pass or a round computes. "Same words" means that the change rounds nothing otherwise.
 
-<<TABLES>>
+Whole loads of both versions side by side: [the page of the release](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261231a).
 
 ### The vocabulary head
 
@@ -90,7 +90,30 @@ One load, 31 December, one user behind 33,200 kept tokens.
 **Riding round:** a prompt's pass of 17 to 255 rows beside the writers took 12.8 ms less (7.0 to 19.0), with 54 such passes. The switch that changed nothing read -6.2 ms (-11.8 to -0.5) among
 them, so half of the gain can be chance.
 
-<<TABLE1>>
+### The first lookup table comes back into memory
+
+DeepSeek reads two Engram tables. The first (49 GB a Mac) is served from the page cache. A full Mac pushes parts of it out, and a prompt whose rows are gone reads them from the drive.
+0.6.21 never read them back: in a run of 90 minutes on 30 December the share in memory fell from 84 and 91 % to 52 % on both Macs.
+
+Now a thread reads the lost pages back when a prompt has found rows gone. It never does so beside a prompt's own reads, and it reads only as many as fit beside the memory in use and a 64th of RAM.
+For this the buffer pool is 8 GiB while the model is loaded; `MLX_SERVE_CACHE_LIMIT` still chooses another size. Each look writes one line: MB gone, MB read again, memory in use, room.
+
+| 32 agents and long prompts | Prompts' time spent waiting for table rows | 8,192 to 16,383 new tokens | 24,000 to 39,999 |
+|---|---:|---:|---:|
+| Table in memory (30 December, 841 prompts) | 0.6 % | 10 ms a prompt | 12 ms |
+| 10 to 39 % of it gone, nothing read back (31 December, 1,128 prompts) | 3.4 % | 42 ms | 171 ms |
+
+Under 8,192 new tokens a lost table costs nothing we could measure. With a full prompt store of 32 GB the whole table no longer fits: 88 to 100 % of it does, calculated from eight looks of 31 December.
+<<table repair: long prompts in a load with it>>
+
+The rows that are not in memory are read by 24 threads, before by 32. The drive gives 5 to 21 % more reads a second that way:
+
+| Reads of 4 KB a second | 16 threads | 24 threads | 32 threads |
+|---|---:|---:|---:|
+| First Mac | 177,855 | 216,877 | 202,543 |
+| Second Mac | 180,843 | 226,477 | 187,105 |
+
+A test program without the model, 31 December, blocks that were not in the page cache. What it brings a prompt is not measured alone.
 
 ### Rounds
 
