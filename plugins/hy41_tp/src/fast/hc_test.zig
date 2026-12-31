@@ -393,3 +393,37 @@ test "hy41_tp gpu streams: the new streams never lie in the old ones' buffer, th
         try t.expect(want.same(&(try Made.of(&g, got))));
     }
 }
+
+test "hy41_tp stairs: only the four head mixes move to rows or sixteen slices" {
+    const trial = @import("../trial.zig");
+    trial.load(true);
+    defer trial.load(false);
+    for ([_]u32{ 0, 128, 256, 0 }) |mask| {
+        try t.expect(trial.pass(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, mask }, 0, 7));
+        for (1..385) |i| {
+            const r: c_int = @intCast(i);
+            const expected = if (mask == 128 and r <= 97) hc.Form.of(1) else if (mask == 128 and r <= 192) hc.Form.of(128) else hc.Form.of(r);
+            try t.expectEqualDeep(expected, hc.formFor(r, width, 4));
+            try t.expectEqualDeep(hc.Form.of(r), hc.formFor(r, width, 8));
+        }
+    }
+}
+
+test "hy41_tp gpu stairs: four head mixes stay near float64 across both transitions" {
+    try tk.needNax();
+    const trial = @import("../trial.zig");
+    trial.load(true);
+    defer trial.load(false);
+    for ([_]usize{ 17, 24, 64, 97, 98, 129, 192, 193 }) |rows| {
+        var c = try Case.init(rows, 4);
+        defer c.host.deinit();
+        var g = l.Graph.init(t.allocator, tk.stream());
+        defer g.deinit();
+        const x = try c.streams(&g);
+        const site = try c.site(&g);
+        for ([_]u32{ 0, 128 }) |mask| {
+            try t.expect(trial.pass(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, mask }, 0, 7));
+            try check(&c, &g, (try hc.enter(&g, x, &site, eps)) orelse return error.Declined);
+        }
+    }
+}

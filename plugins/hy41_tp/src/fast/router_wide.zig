@@ -23,16 +23,20 @@ pub var kernel: l.Kernel = .{
     .header = kernel_header,
 };
 
+fn earlier(rows: usize) bool {
+    return rows >= 22 and rows < least and @import("../trial.zig").has(.stairs_route);
+}
+
 /// Whether a pass of `rows` asks for it.
 pub fn takes(rows: usize, large: bool) bool {
-    return large and rows >= least and rows <= most;
+    return earlier(rows) or (large and rows >= least and rows <= most);
 }
 
 /// Prefetch the BF16 matrix only when the product can use it.
 pub fn serves(g: *const l.Graph, router: l.Array, x: l.Array) bool {
     const w = kit.mlx_ops.shape(router);
     const r = kit.mlx_ops.shape(x)[0];
-    if (r < least or r > most or w.len != 2 or @rem(w[0], 32) != 0 or @rem(w[1], 128 * split) != 0) return false;
+    if (!takes(@intCast(r), true) or w.len != 2 or @rem(w[0], 32) != 0 or @rem(w[1], 128 * split) != 0) return false;
     return l.is(router, .bfloat16, w) and l.is(x, .bfloat16, &.{ r, w[1] }) and l.ready(g.s);
 }
 

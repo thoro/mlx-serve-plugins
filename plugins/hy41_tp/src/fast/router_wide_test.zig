@@ -124,3 +124,65 @@ test "hy41_tp router_wide: only larger groups use it, from 33 to 384 rows, and d
     try t.expectEqual(none, try wide.affinities(&g, router, try g.zeros(&.{ 32, hidden }, .bfloat16)));
     try t.expectEqual(none, try wide.affinities(&g, try g.zeros(&.{ bank, 320 }, .bfloat16), try g.zeros(&.{ 40, 320 }, .bfloat16)));
 }
+
+test "hy41_tp stairs: router of 17 to 21 rows joins, 22 to 32 take the matrix units" {
+    const trial = @import("../trial.zig");
+    trial.load(true);
+    defer trial.load(false);
+    for ([_]u32{ 0, 16, 32, 16, 0 }) |mask| {
+        try t.expect(trial.pass(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, mask }, 0, 7));
+        for (1..386) |r| {
+            const extra = mask == 16;
+            try t.expectEqual(r > 8 and r <= @as(usize, if (extra) 21 else 16), experts.joinedRoute(r));
+            try t.expectEqual(extra and r >= 22 and r <= 32, wide.takes(r, false));
+            try t.expectEqual(r >= @as(usize, if (extra) 22 else 33) and r <= 384, wide.takes(r, true));
+        }
+    }
+}
+
+test "hy41_tp gpu stairs: router words through 21 and matrix unit sums from 22, checked against float64" {
+    try tk.needNax();
+    const trial = @import("../trial.zig");
+    trial.load(true);
+    defer trial.load(false);
+    var host = tk.Host.init(197);
+    defer host.deinit();
+    const w = try host.normal(bank * hidden, 0.02);
+    const x = try host.normal(32 * hidden, 1);
+    const bias = try host.normal(bank, 0.05);
+    var cfg: @import("../../config.zig").Config = undefined;
+    cfg.num_experts_per_tok = experts.topk;
+    cfg.routed_scaling_factor = 3.998;
+    for (17..33) |rows| {
+        errdefer std.debug.print("router {d} rows\n", .{rows});
+        var g = l.Graph.init(t.allocator, tk.stream());
+        defer g.deinit();
+        var m: ff.Experts = undefined;
+        m.narrow = try tk.bf16Array(&g, w, &.{ bank, hidden });
+        m.router = try g.astype(m.narrow.?, .float32);
+        m.bias = try g.fromSlice(f32, bias, &.{bank});
+        const row = try tk.bf16Array(&g, x[0 .. rows * hidden], &.{ @intCast(rows), hidden });
+        try t.expect(trial.pass(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, 0 }, 0, 7));
+        const plain = try ff.route(&g, &cfg, &m, row, true);
+        const old = try numbers(u32, plain.ids);
+        try t.expect(trial.pass(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, 16 }, 0, 7));
+        const to = try ff.route(&g, &cfg, &m, row, true);
+        const ids = try numbers(u32, to.ids);
+        if (rows <= 21) {
+            try t.expectEqualSlices(u32, old, ids);
+            try t.expectEqualSlices(f32, try numbers(f32, plain.weights), try numbers(f32, to.weights));
+            for (try numbers(u32, to.twice.?), ids) |twice, id| try t.expectEqual(2 * id, twice);
+        } else {
+            const logits = (try wide.affinities(&g, m.narrow.?, row)) orelse return error.Declined;
+            try t.expectEqual(0, off(try numbers(f32, logits), w, x, &.{ 0, 16, rows - 1 }));
+            const want = (try experts.route(&g, logits, m.bias, 3.998)) orelse return error.Declined;
+            try t.expectEqualSlices(u32, try numbers(u32, want.ids), ids);
+            try t.expectEqualSlices(f32, try numbers(f32, want.weights), try numbers(f32, to.weights));
+            var other: usize = 0;
+            for (0..rows) |i| for (ids[i * experts.topk ..][0..experts.topk]) |e| {
+                other += @intFromBool(std.mem.indexOfScalar(u32, old[i * experts.topk ..][0..experts.topk], e) == null);
+            };
+            try t.expect(other <= 1);
+        }
+    }
+}

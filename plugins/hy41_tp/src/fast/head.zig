@@ -17,7 +17,10 @@ pub fn times(g: *l.Graph, w: l.Packed, x: Array, bits: c_int) !Array {
     const rows, const k = ops.shape(x)[0..2].*;
     if (rows == 1) if (try row(g, w, x, bits)) |y| return y;
     const wide = try g.astype(x, .float32);
-    if (rows <= l.Packed.few or rows >= least) return g.qmm(wide, w.w, w.scales, w.biases, l.Packed.group, bits);
+    // Padding avoided repeated reads of the codes. At six through eight
+    // rows this MLX's F32 vector sums are both faster and nearer to float64.
+    const native = rows >= 6 and rows <= 8 and bits == 8 and k == 3072 and @import("../trial.zig").has(.stairs_keys);
+    if (native or rows <= l.Packed.few or rows >= least) return g.qmm(wide, w.w, w.scales, w.biases, l.Packed.group, bits);
     const full = try g.concat(&.{ wide, try g.zeros(&.{ least - rows, k }, .float32) }, 0);
     return g.sliceAxis(try g.qmm(full, w.w, w.scales, w.biases, l.Packed.group, bits), 0, 0, rows);
 }
@@ -106,5 +109,19 @@ test "hy41_tp gpu head: the head's product of one row has the words of MLX's" {
         row_kernel = try h.faulty(&held, "(c >> 16) & 255u", "(c >> 8) & 255u");
         defer row_kernel = held;
         try t.expect(!std.mem.eql(u32, @ptrCast(long), @ptrCast(try floats(&g, (try row(&g, w, x, 8)) orelse return error.Declined))));
+    }
+}
+
+test "hy41_tp gpu stairs: six to eight unpadded head rows use the F32 vector bound" {
+    try tk.needNax();
+    const trial = @import("../trial.zig");
+    trial.load(true);
+    defer trial.load(false);
+    var h = tk.Host.init(5);
+    defer h.deinit();
+    const m = try h.matrix(60416, 3072, 8, 0.05);
+    for ([_]u32{ 0, 256 }) |mask| {
+        try t.expect(trial.pass(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, mask }, 0, 7));
+        for (6..9) |r| try check(&h, &m, r, 97, if (mask == 0) 1e-3 else 1e-5);
     }
 }

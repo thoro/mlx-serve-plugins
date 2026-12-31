@@ -26,7 +26,8 @@ pub const magic = [2]u32{ 90817, 7321 };
 const head = 6;
 pub const most_masks = 512;
 /// `bf16_head`: rounds, drafts and copies multiply the vocabulary head by the pack's BF16 numbers (`fast/plain.zig`).
-pub const Lever = enum(u4) { bf16_head = 6 };
+/// The three Q8 trials only move existing products across a row boundary.
+pub const Lever = enum(u4) { stairs_mlx = 0, stairs_blocks = 1, stairs_few = 2, stairs_attn = 3, stairs_route = 4, stairs_experts = 5, bf16_head = 6, stairs_stream = 7, stairs_keys = 8 };
 
 const every: u32 = blk: {
     var bits: u32 = 1 << 15; // Dummy.
@@ -82,7 +83,7 @@ pub fn load(both: bool) void {
     attention.gated = 0;
     indexer.prompt_shares = 0;
     st = .{ .listens = both, .says = says() };
-    if (both) log.info("[trial] bf16_head=6 dummy=15\n", .{});
+    if (both) log.info("[trial] stairs_mlx=0 stairs_blocks=1 stairs_few=2 stairs_attn=3 stairs_route=4 stairs_experts=5 bf16_head=6 stairs_stream=7 stairs_keys=8 dummy=15\n", .{});
 }
 
 pub fn listening() bool {
@@ -236,7 +237,7 @@ test "hy41_tp trial: the lanes' line counts the requests by the drafts they read
 test "hy41_tp trial: a mask holds for its rounds of several requests, then the next one" {
     const t = std.testing;
     defer st = .{};
-    try t.expectEqual(@as(u32, 0x8040), every);
+    try t.expectEqual(@as(u32, 0x81ff), every);
     const F = kit.abi.plugin.Forward;
     const many: [2]F = @splat(std.mem.zeroes(F));
     st = .{ .listens = true };
@@ -244,7 +245,7 @@ test "hy41_tp trial: a mask holds for its rounds of several requests, then the n
     try t.expect(pass(&ids, 0, ids.len));
     try t.expect(!bf16Head());
     for (0..32) |bit| {
-        if (bit == 6 or bit == 15) continue;
+        if (bit <= 8 or bit == 15) continue;
         var retired = ids;
         retired[7] |= @as(u32, 1) << @intCast(bit);
         try t.expect(!pass(&retired, 0, retired.len));
@@ -261,6 +262,21 @@ test "hy41_tp trial: a mask holds for its rounds of several requests, then the n
         const on = k / 2 % 2 == 1;
         try t.expectEqual(on, bf16Head());
     }
+}
+
+test "hy41_tp trial: stairs bits are independent and off after load" {
+    const t = std.testing;
+    defer load(false);
+    const many: [2]kit.abi.plugin.Forward = @splat(std.mem.zeroes(kit.abi.plugin.Forward));
+    load(true);
+    const ids = [_]u32{ 1, magic[0], magic[1], 1, 0, 10, 1, 2, 4, 8, 16, 32, 64, 128, 256, 0 };
+    try t.expect(pass(&ids, 0, ids.len));
+    for (0..20) |i| {
+        round(&many);
+        for (std.enums.values(Lever)) |lever| try t.expectEqual(i % 10 == @backingInt(lever), has(lever));
+    }
+    load(false);
+    try t.expectEqual(0, st.now);
 }
 
 test "hy41_tp trial: BF16 head and dummy are independent and reset on load" {

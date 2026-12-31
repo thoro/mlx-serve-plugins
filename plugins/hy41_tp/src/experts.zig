@@ -90,7 +90,7 @@ pub const Experts = struct {
     /// The router's numbers that `rows` rows read.
     fn routerOf(m: *const Experts, rows: usize) A {
         if (rows == 1) return m.narrow orelse m.router;
-        if (forms.extended(rows, .route)) if (m.narrow) |w| {
+        if (fast.experts.joinedRoute(rows)) if (m.narrow) |w| {
             if (@import("fast/launch.zig").is(w, .bfloat16, &.{ 512, 3072 })) return w;
         };
         return m.router;
@@ -144,6 +144,14 @@ fn picksOf(g: *Graph, cfg: *const Config, m: *const Experts, x: A, batch: *const
     return to;
 }
 
+/// The vectors already serve one row per user. On trial the same bank
+/// and grids serve a mixed batch at 6 to 8 rows. Leave a lone user and
+/// the other layouts alone. The integer limit check stays in wayOf.
+pub fn vectorBatch(w: *const fast.experts.Weights, users: usize, rows: usize) bool {
+    return users == rows or (users > 1 and rows >= 6 and rows <= fast.experts.vector_requests and
+        w.bits == 4 and w.blocks_only and @import("trial.zig").has(.stairs_experts));
+}
+
 pub fn experts(g: *Graph, cfg: *const Config, m: *const Experts, x: A, batch: *const Rows) !A {
     const apart = batch.users == batch.tokens.len;
     const to = try picksOf(g, cfg, m, x, batch);
@@ -155,7 +163,7 @@ pub fn experts(g: *Graph, cfg: *const Config, m: *const Experts, x: A, batch: *c
         return m.close.times(g, try unpackedSum(g, banks, &in, cfg.swiglu_limit));
     }
     const w = m.codes(cfg.swiglu_limit);
-    if (try fast.experts.half(g, &w, x, to, apart)) |y| return y;
+    if (try fast.experts.half(g, &w, x, to, vectorBatch(&w, batch.users, batch.tokens.len))) |y| return y;
     declined.note(.experts, fast.experts.refusal(g.s, &w, x, to.ids, to.weights));
     const beside = try m.shared.times(g, x);
     const low = try fast.experts.behindShared(g, try m.latent.times(g, x), beside);
@@ -167,7 +175,7 @@ pub fn experts(g: *Graph, cfg: *const Config, m: *const Experts, x: A, batch: *c
 pub fn latent(g: *Graph, cfg: *const Config, m: *const Experts, whole: *const latent_sum.Whole, x: A, batch: *const Rows) !struct { part: A, inner: A } {
     const to = try picksOf(g, cfg, m, x, batch);
     const w = m.codes(cfg.swiglu_limit);
-    if (try fast.experts.latentHalf(g, &w, whole.other.codes(), x, to, batch.users == batch.tokens.len)) |y| return .{ .part = y[0], .inner = try whole.inner(g, y[1], y[2]) };
+    if (try fast.experts.latentHalf(g, &w, whole.other.codes(), x, to, vectorBatch(&w, batch.users, batch.tokens.len))) |y| return .{ .part = y[0], .inner = try whole.inner(g, y[1], y[2]) };
     declined.note(.experts, fast.experts.refusal(g.s, &w, x, to.ids, to.weights));
     const part = try routed(g, cfg, m, try m.latent.times(g, x), to);
     return .{ .part = part, .inner = try whole.inner(g, try gated(g, try m.shared.times(g, x)), try gated(g, try whole.other.times(g, x))) };
@@ -237,7 +245,7 @@ fn many(g: *Graph, m: *const Experts, x: A, rows: usize, large: bool) !?A {
 pub fn route(g: *Graph, cfg: *const Config, m: *const Experts, x: A, large: bool) !fast.experts.Route {
     const k: c_int = @intCast(cfg.num_experts_per_tok);
     const rows: usize = @intCast(shape(x)[0]);
-    if (k == fast.experts.topk and (forms.few(rows) or forms.extended(rows, .route))) if (m.narrow) |narrow| if (try fast.experts.routeRows(g, narrow, x, m.bias, cfg.routed_scaling_factor)) |to| {
+    if (k == fast.experts.topk and (forms.few(rows) or fast.experts.joinedRoute(rows))) if (m.narrow) |narrow| if (try fast.experts.routeRows(g, narrow, x, m.bias, cfg.routed_scaling_factor)) |to| {
         forms.ran(.routed, rows);
         return to;
     };

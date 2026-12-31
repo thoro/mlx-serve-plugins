@@ -1119,3 +1119,55 @@ test "hy41_tp gpu few rows: both blocked products give the kit's words before an
         try t.expectEqualSlices(u16, try tk.words(&scope, expected), try tk.words(&scope, try single.down(&scope, got, c, slots)));
     }
 }
+
+test "hy41_tp stairs: only 6 to 8 mixed rows in a single 4 bit layout join the vector calls" {
+    const trial = @import("../trial.zig");
+    trial.load(true);
+    defer trial.load(false);
+    var w: experts.Weights = undefined;
+    w.bits = 4;
+    for ([_]u32{ 0, 16, 32, 63, 0 }) |mask| {
+        try t.expect(trial.pass(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, mask }, 0, 7));
+        for ([_]bool{ false, true }) |only| {
+            w.blocks_only = only;
+            for (2..12) |rows| {
+                try t.expect(!ff.vectorBatch(&w, 1, rows));
+                try t.expect(ff.vectorBatch(&w, rows, rows));
+                for (2..rows) |users| try t.expectEqual(only and mask & 32 != 0 and rows >= 6 and rows <= 8, ff.vectorBatch(&w, users, rows));
+            }
+        }
+    }
+}
+
+test "hy41_tp gpu stairs: mixed checks use the same vector words as separate rows and stay near float64" {
+    try tk.needNax();
+    const trial = @import("../trial.zig");
+    trial.load(true);
+    defer trial.load(false);
+    var b = try Block.init(4);
+    defer b.host.deinit();
+    var g = l.Graph.init(t.allocator, tk.stream());
+    defer g.deinit();
+    var w = try b.weights(&g);
+    w.gate_up = try experts.onlyBlocks(&g, w.gate_up);
+    w.down = try experts.onlyBlocks(&g, w.down);
+    w.blocks_only = true;
+    const h = try b.host.normal(8 * hidden, 1);
+    const ids = try picks(&b.host, 8, bank);
+    const wts = try b.host.alloc(f32, 8 * topk);
+    @memset(wts, 0.25);
+    for (6..9) |rows| {
+        try t.expect(trial.pass(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, 0 }, 0, 7));
+        const today = try some(&g, &w, h, ids, wts, 0, rows, ff.vectorBatch(&w, 2, rows));
+        try t.expect(trial.pass(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, 32 }, 0, 7));
+        const got = try some(&g, &w, h, ids, wts, 0, rows, ff.vectorBatch(&w, 2, rows));
+        try t.expectEqualSlices(u16, today, try some(&g, &w, h, ids, wts, 0, rows, ff.vectorBatch(&w, 1, rows)));
+        try t.expectEqualSlices(u16, got, try some(&g, &w, h, ids, wts, 0, rows, true));
+        try t.expect(!std.mem.eql(u16, today, got));
+        const i = rows - 1;
+        var want: [hidden]f64 = undefined;
+        b.want(h[i * hidden ..][0..hidden], ids[i * topk ..][0..topk], wts[i * topk ..][0..topk], &want);
+        const err = tk.distance(got[i * hidden ..][0..hidden], &want);
+        try t.expect(err <= 0.012 and err < 1.3 * tk.distance(today[i * hidden ..][0..hidden], &want));
+    }
+}
