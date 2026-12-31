@@ -7,6 +7,7 @@ const mlx = @import("mlx_serve").mlx;
 const log = @import("mlx_serve").log;
 const device = @import("mlx_serve").mlx_device;
 const fp4 = @import("mlx_serve").blocks.moe.moe_fp4;
+const trial = @import("deepseek_v41/trial.zig");
 const one_buffer = @import("deepseek_v41/prompt/one_buffer.zig");
 
 /// The gathers' shared header, after the one fp4 scale decode its `Fp4Q` reads.
@@ -58,12 +59,37 @@ pub fn plan(rows: c_int, experts: c_int, k: c_int, n: c_int, paired: bool) Plan 
 /// The plan a prompt's launch and its counting sort take: `plan`'s, or the one-buffer schedule for the pack's own experts (one_buffer.zig). Where a
 /// prompt is cut and which calls count as alike still follows `plan`.
 pub fn promptPlan(rows: c_int, experts: c_int, k: c_int, n: c_int, paired: bool, mxfp4: bool) Plan {
-    const base = plan(rows, experts, k, n, paired);
+    return choose(rows, experts, k, n, paired, mxfp4).plan;
+}
+
+const Choice = struct {
+    plan: Plan,
+    form: ?trial.Form = null,
+
+    // The sort and both launches see the final pair count. Do not mask a
+    // disagreement in this trial by silently rescanning at another height.
+    fn check(c: Choice, tiles: ?Tiles, pairs: c_int) !void {
+        if (tiles) |t| if (t.pairs != 0 and (trial.inPrompt(.ahead_up) or trial.inPrompt(.tall_mid)) and
+            (t.pairs != pairs or t.bm != c.plan.bm)) return error.ExpertTileMismatch;
+    }
+
+    fn launched(c: Choice) void {
+        switch (c.form orelse return) {
+            .ahead_up => trial.note(.ahead_up),
+            .tall_mid => trial.note(.tall_mid),
+            else => unreachable,
+        }
+    }
+};
+
+fn choose(rows: c_int, experts: c_int, k: c_int, n: c_int, paired: bool, mxfp4: bool) Choice {
+    const base = Choice{ .plan = plan(rows, experts, k, n, paired) };
     if (!mxfp4 or experts != 384 or @rem(rows, 6) != 0) return base;
     if (if (paired) k != 5120 or n != 1152 else k != 1152 or n != 5120) return base;
-    // All six experts of a token are in one call.
-    const tile = one_buffer.of(@divExact(rows, 6)) orelse return base;
-    return .{ .sched = .seg, .bm = tile.bm, .bk = 128, .gx = base.gx, .pad = 0, .look = tile.look };
+    const tile = one_buffer.of(@divExact(rows, 6), paired) orelse return base;
+    // The 96-row schedule needs GX 32 even below the usual 2,304-row crossover.
+    const gx = if (tile.bm == 96) 32 else base.plan.gx;
+    return .{ .plan = .{ .sched = .seg, .bm = tile.bm, .bk = 128, .gx = gx, .pad = 0, .look = tile.look }, .form = tile.form };
 }
 
 test "dsv41_tp one buffer: only the pack's experts at 1,280 to 6,143 rows take it" {
@@ -196,6 +222,7 @@ pub const Tiles = struct {
     count: mlx.mlx_array,
     max_tiles: c_int,
     bm: c_int = 0,
+    pairs: c_int = 0, // When supplied by the counting sort, including padding and riders.
 
     pub fn capacity(m: c_int, e: c_int, bm: c_int) c_int {
         return @divTrunc(m + bm - 1, bm) + @min(e, m);
@@ -491,11 +518,14 @@ pub fn sortedBands(x: mlx.mlx_array, w: mlx.mlx_array, sc: mlx.mlx_array, bi: ml
     const xs = mlx.getShape(x);
     const ws = mlx.getShape(w);
     if (bands == 2 and (@rem(ws[0], 2) != 0 or @rem(ws[1], 64) != 0)) return null;
-    const p = promptPlan(xs[0], @divExact(ws[0], bands), xs[2], ws[1] * bands, false, mx and group == 32 and bits == 4);
+    const choice = choose(xs[0], @divExact(ws[0], bands), xs[2], ws[1] * bands, false, mx and group == 32 and bits == 4);
+    try choice.check(pre_tiles, xs[0]);
+    const p = choice.plan;
     const key: CanaryKey = .{ .plan = p, .bits = bits, .group = group, .align_n = @rem(ws[1], 64) == 0, .align_k = @rem(xs[2], p.bk) == 0, .mx = mx };
     if (!armed(key, s)) return null;
     const use_tiles: ?Tiles = if (pre_tiles) |t| if (t.bm == p.bm) t else null else null;
     const out = try launchWithTiles(x, w, sc, bi, idx, use_tiles, bits, group, mx, p, s);
+    choice.launched();
     if (!fringe_logged and p.sched == .seg) {
         fringe_logged = true;
         log.info("[gather-nax] fringe engaged M={d} E={d} N={d} K={d}\n", .{ xs[0], ws[0], ws[1], xs[2] });
@@ -697,16 +727,60 @@ pub fn sortedGateUpFused(x: mlx.mlx_array, row_map: mlx.mlx_array, w: mlx.mlx_ar
     if (@rem(ws[1], 64) != 0) return null;
     const n = @divExact(ws[1], 2);
     const pairs = mlx.getShape(idx)[0];
-    const p = promptPlan(pairs, ws[0], xs[2], n, true, mx and group == 32 and bits == 4);
+    const choice = choose(pairs, ws[0], xs[2], n, true, mx and group == 32 and bits == 4);
+    try choice.check(pre_tiles, pairs);
+    const p = choice.plan;
     const key: CanaryKey = .{ .plan = p, .bits = bits, .group = group, .align_n = @rem(n, 64) == 0, .align_k = @rem(xs[2], p.bk) == 0, .mx = mx };
     var pk = key;
     pk.act = act;
     if (!armed(key, s) or !armedMapped(key, false, s) or !armedMapped(pk, true, s)) return null;
     const out = try launchMapped(x, row_map, w, sc, bi, idx, .{ .w = w, .sc = sc, .bi = bi, .sigtab = sigtab, .row_wt = row_wt, .limit = limit, .up_off = n, .act = act }, pre_tiles, bits, group, mx, p, s);
+    choice.launched();
     if (!std.meta.eql(p, plan(pairs, ws[0], xs[2], n, true))) one_buffer.note(pairs);
     if (!paired_engaged_logged) {
         paired_engaged_logged = true;
         log.info("[gather-nax] paired SwiGLU engaged (fused bank, {s} activation): M={d} E={d} N={d} K={d}\n", .{ @tagName(act), mlx.getShape(idx)[0], ws[0], n, xs[2] });
     }
     return out;
+}
+
+test "dsv41_tp read experts: final pairs set the sort and both launches, disagreement fails" {
+    const t = std.testing;
+    const Widths = @import("deepseek_v41/prompt/moe_csort.zig").Widths;
+    defer _ = trial.begin(null);
+    for ([_]u16{ 1, 4097, 8193, 28761 }) |mask| {
+        try trial.testPrompt(mask);
+        const saved = trial.enterPrompt(4200, null);
+        defer trial.leavePrompt(saved);
+        // 3071 real rows can also run with a rider, or padded up to 4096.
+        for ([_]c_int{ 767, 768, 1000, 1279, 1280, 2048, 2049, 2152, 2303, 2304, 3000, 3071, 3072, 4096 }) |rows| {
+            const pairs = rows * 6;
+            const widths = Widths.forBanks(pairs, 384, 5120, 1152, .{ .paired = true, .gate_mx = true, .down_mx = true });
+            const tall = mask & 8192 != 0 and rows >= 2049 and rows <= 3071;
+            const bm: c_int = if (tall or rows >= 3072) 96 else 64;
+            try t.expectEqual(Widths{ .gate = bm, .down = bm }, widths);
+            for ([_]bool{ true, false }) |up| {
+                const c = choose(pairs, 384, if (up) 5120 else 1152, if (up) 1152 else 5120, up, true);
+                const ahead = up and mask & 4096 != 0 and rows >= 768 and rows <= 1279;
+                const single = ahead or rows >= 1280;
+                try t.expectEqual(@as(?trial.Form, if (ahead) .ahead_up else if (tall) .tall_mid else null), c.form);
+                try t.expectEqual(Plan{
+                    .sched = if (single) .seg else .db,
+                    .bm = bm,
+                    .bk = if (single) 128 else 64,
+                    .gx = if (tall or rows >= 2304) 32 else 0,
+                    .look = single and rows <= 2048,
+                    .pad = 0,
+                }, c.plan);
+                var list = Tiles{ .tiles = .{ .ctx = null }, .count = .{ .ctx = null }, .max_tiles = 0, .bm = if (up) widths.gate else widths.down, .pairs = pairs };
+                try c.check(list, pairs);
+                if (tall) {
+                    try t.expectError(error.ExpertTileMismatch, c.check(list, pairs + 6));
+                    list.bm = 64;
+                    try t.expectError(error.ExpertTileMismatch, c.check(list, pairs));
+                }
+            }
+        }
+        try t.expectEqual(0, trial.observed.took);
+    }
 }

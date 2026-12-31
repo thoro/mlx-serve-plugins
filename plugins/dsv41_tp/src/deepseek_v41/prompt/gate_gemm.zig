@@ -5,7 +5,7 @@
 //! MLX 0.32.3: kernels/gate_gemm_nt.metal) and its gemm_loop (kernels/gate_gemm_loop.metal: verbatim but A's and B's memory
 //! types), reading x and gate_w as stored and widening each element as it loads. Every output's k order is MLX's whatever
 //! the tile, so the words are the chain's. A call is taken only where MLX runs its regular kernel on the NAX path;
-//! elsewhere (fewer rows, its split K, other shapes or types) the chain runs.
+//! elsewhere the chain runs. The route_one trial extends this into split K and can change near-tied picks.
 //! copied_from: mlx-serve src/plugins/deepseek_v41/prompt/gate_gemm.zig at 60ae12c3 (trimmed).
 
 const std = @import("std");
@@ -16,6 +16,7 @@ const steel = @import("mlx_steel_sources");
 const A = mlx.mlx_array;
 
 const dense = @import("dense_tiles.zig");
+const trial = @import("../trial.zig");
 pub const Tile = dense.Tile;
 
 /// The widening launch's tile.
@@ -217,6 +218,34 @@ pub fn router(s: mlx.mlx_stream, x: A, w: A) !?A {
 /// Where the original split K, the caller must gather before routing.
 pub fn routerForRows(s: mlx.mlx_stream, x: A, w: A, rows: ?u32) !?A {
     const mnk = shapeOf(x, w) orelse return null;
-    if (!mlxRegular(rows orelse mnk[0], mnk[1], mnk[2])) return null;
-    return try launchWith(s, try kernel(.gate), &.{ x, w }, .float32, .float32, tile, mnk, null);
+    const regular = mlxRegular(rows orelse mnk[0], mnk[1], mnk[2]);
+    if (!regular and !routeOne(rows, mnk, mlx.mlx_array_dtype(x), mlx.mlx_array_dtype(w))) return null;
+    const logits = try launchWith(s, try kernel(.gate), &.{ x, w }, .float32, .float32, tile, mnk, null);
+    if (!regular) trial.note(.route_one);
+    return logits;
+}
+
+// Midway between 1,280 (lost with selection) and 1,408 (won).
+// A cut preserving its parent's product must keep that decision.
+fn routeOne(parent: ?u32, mnk: [3]u32, x: mlx.mlx_dtype, w: mlx.mlx_dtype) bool {
+    return parent == null and trial.inPrompt(.route_one) and mnk[0] >= 1344 and mnk[0] <= 1706 and
+        mnk[1] == 384 and mnk[2] == 5120 and x == .bfloat16 and (w == .float16 or w == .bfloat16);
+}
+
+test "dsv41_tp read router: local split only, parent and regular widths stay put" {
+    const t = std.testing;
+    defer _ = trial.begin(null);
+    try trial.testPrompt(16385);
+    for ([_]u32{ 1280, 1343, 1344, 1408, 1536, 1664, 1706, 1707 }) |r| {
+        const mnk = [3]u32{ r, 384, 5120 };
+        try t.expect(!routeOne(null, mnk, .bfloat16, .float16));
+        const saved = trial.enterPrompt(3000, null);
+        defer trial.leavePrompt(saved);
+        try t.expectEqual(r >= 1707, mlxRegular(r, 384, 5120));
+        try t.expectEqual(r >= 1344 and r <= 1706, routeOne(null, mnk, .bfloat16, .float16));
+        try t.expect(!routeOne(6200, mnk, .bfloat16, .float16));
+        try t.expect(!routeOne(null, mnk, .float32, .float16));
+        try t.expect(!routeOne(null, .{ r, 192, 5120 }, .bfloat16, .float16));
+        try t.expectEqual(0, trial.observed.took);
+    }
 }
