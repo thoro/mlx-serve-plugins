@@ -6,6 +6,7 @@ const mlx = kit.mlx;
 const ops = kit.mlx_ops;
 const tk = @import("testkit.zig");
 const forms = @import("../forms.zig");
+const small_wide = @import("small_wide.zig");
 
 pub const Array = ops.Array;
 pub const Graph = ops.Graph;
@@ -103,6 +104,8 @@ pub const Packed = struct {
     w: Array,
     scales: Array,
     biases: Array,
+    /// The same numbers for wide rounds (`small_wide.blocks`), where a load made them.
+    wide: ?Array = null,
 
     /// Whether it is `[lead.., k]` at `bits`.
     pub fn has(p: Packed, lead: []const c_int, k: c_int, bits: c_int) bool {
@@ -115,18 +118,30 @@ pub const Packed = struct {
         return is(p.scales, .bfloat16, shape) and is(p.biases, .bfloat16, shape);
     }
 
-    /// `x` BF16 `[R, k]` times the matrix, up to 128 rows by the kit's kernel, more by MLX. That is also the quickest for a `few` rows, whose
+    /// `x` BF16 `[R, k]` times the matrix, by the kit's kernel within `inLanes` and otherwise by MLX. That is also the quickest for a `few` rows, whose
     /// words may then round otherwise than among more. Past 128 rows most words are others in their last places than among fewer, since MLX
     /// rounds every weight to BF16 there. Two calls of the kit's kernel would keep them; by its time for 128 rows they take twice MLX's.
     pub fn times(p: Packed, g: *Graph, x: Array, bits: c_int) !Array {
         if (bits == 8 and warms) try p.warm(x, g.s);
         const rows: usize = @intCast(ops.shape(x)[0]);
-        if (bits == 8 and forms.takes(.many, rows)) if (try p.many(g, x)) |y| {
+        if (bits == 8 and forms.few(rows)) if (try p.many(g, x)) |y| {
             forms.ran(.many, rows);
             return y;
         };
-        if (bits != 8 or ops.shape(x)[0] > few) if (try kit.blocks.qmm.lane_qmm.qmm(x, p.w, p.scales, p.biases, @intCast(bits), group, g.s)) |y| return g.adopt(y);
+        return p.fallback(g, x, bits);
+    }
+
+    /// The product for other widths and shapes declined by `many`.
+    pub fn fallback(p: Packed, g: *Graph, x: Array, bits: c_int) !Array {
+        const rows: usize = @intCast(ops.shape(x)[0]);
+        if (p.wide) |w| if (bits == 8) if (try small_wide.product(g, w, x)) |y| return y;
+        if (bits != 8 or inLanes(rows, @intCast(ops.shape(p.w)[0]))) if (try kit.blocks.qmm.lane_qmm.qmm(x, p.w, p.scales, p.biases, @intCast(bits), group, g.s)) |y| return g.adopt(y);
         return g.qmm(x, p.w, p.scales, p.biases, group, bits);
+    }
+
+    /// Whether the kit's kernel is asked for an 8-bit product of so many rows and outputs.
+    pub fn inLanes(rows: usize, outputs: usize) bool {
+        return rows > few and (rows < mlx_wide or (rows <= lane_rows and outputs < mlx_outputs));
     }
 
     /// `x` BF16 `[R, k]`, 2 to 8 rows, times the matrix at 8 bits: each row has the words MLX gives it alone. Null where it does not serve the call:
@@ -160,7 +175,6 @@ pub const Packed = struct {
             const y = (try kit.blocks.qmm.lane_qmm.qmm(try g.zeros(&.{ rows, k }, .bfloat16), p.w, p.scales, p.biases, 8, group, g.s)) orelse return;
             try ops.eval(try g.adopt(y));
         }
-        if (!forms.on(.many)) return;
         for (2..forms.most_rows + 1) |rows| {
             var g = Graph.init(std.heap.c_allocator, s);
             defer g.deinit();
@@ -175,6 +189,14 @@ pub var many_kernel: Kernel = .{
     .outputs = &.{"y"},
     .body = @embedFile("kernels/many_row.metal"),
 };
+
+/// The most rows that the kit's kernel takes.
+pub const lane_rows = 128;
+/// The fewest outputs of a product that MLX makes quicker inside a step: the heads' and the expert side's last. The latent query and the key/value
+/// row beside it take longer there, though each is quicker alone.
+pub const mlx_outputs = 3072;
+/// The fewest rows at which a step's products of `mlx_outputs` and more were timed, and quicker by MLX at each width above.
+pub const mlx_wide = 28;
 
 /// A load turns it on: tests and timings compile what they use.
 pub var warms = false;
@@ -305,4 +327,8 @@ test "hy41_tp: no kernel of the kit for 8 bits lies between the rows that a load
         for (warm_rows) |r| seen[kind(size * r)] = true;
         for (17..129) |r| try std.testing.expect(seen[kind(size * @as(i64, @intCast(r)))]);
     }
+}
+
+test {
+    _ = @import("plain.zig");
 }

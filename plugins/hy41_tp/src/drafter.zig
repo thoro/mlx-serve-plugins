@@ -2,8 +2,9 @@
 //! layers have cached. A block is the target's next token and mask tokens behind it, read in one pass; draft k comes from block row k. Its
 //! logits are corrected by the token drafted before it, so the drafts are picked one after the other, all on the GPU.
 //!
-//! Each rank of a pair holds the layers whole and reads the same block: the sums between halves would take as long as halves save. The head
-//! and the correction's last matrix are cut by rows, and the ranks compare their best tokens once a draft.
+//! Each rank of a pair holds the layers whole and reads the same block: the sums between halves would take as long as halves save. Of many
+//! blocks each rank can read half (`Share`). The head and the correction's last matrix are cut by rows, and the ranks compare their best tokens
+//! once a draft.
 //! After vLLM's vllm/models/hy_v4/nvidia/dfly.py at 77e128b7d (Apache-2.0), rewritten.
 
 const std = @import("std");
@@ -64,6 +65,7 @@ pub const Drafter = struct {
         for (layers, 0..) |*l, i| {
             const at = "model.dfly_layers.{d}.";
             const own = at ++ "self_attn.";
+            const kv_b = try r.matrix(own ++ "kv_b_proj", .{i});
             l.* = .{
                 .attn_norm = try r.get(at ++ "input_layernorm.weight", .{i}),
                 .attention = .{
@@ -72,7 +74,8 @@ pub const Drafter = struct {
                     .q_b = try r.matrix(own ++ "q_b_proj", .{i}),
                     .kv_a = try r.matrix(own ++ "kv_a_proj_with_mqa", .{i}),
                     .kv_norm = try r.get(own ++ "kv_a_layernorm.weight", .{i}),
-                    .kv_b = try r.matrix(own ++ "kv_b_proj", .{i}),
+                    .kv_b = kv_b,
+                    .keys = try r.keyed(kv_b),
                     .gate = try r.matrix(own ++ "linear_gate", .{i}),
                     .sinks = try r.get(own ++ "learnable_sink_param", .{i}),
                     .out = try r.matrix(own ++ "o_proj", .{i}),
@@ -230,12 +233,42 @@ pub const Drafts = struct { ids: A, sure: A };
 /// `depth` drafts behind each of the target's next tokens `first`, i32 `[blocks]`.
 pub fn draft(d: *const Drafter, t: *const Target, g: *Graph, from: []const Source, first: A, depth: usize) !Drafts {
     std.debug.assert(from.len > 0 and depth > 0 and depth < d.facts.block);
-    return draftWith(d, t, g, from, first, depth, null);
+    return draftWith(d, t, g, from, first, depth, null, null);
 }
 
-pub fn draftWith(d: *const Drafter, t: *const Target, g: *Graph, from: []const Source, first: A, depth: usize, draws: ?*drawn.Chain) !Drafts {
-    return pick(d, t, g, try block(d, t, g, from, first, depth), first, from.len, draws);
+/// With `share` the blocks `from` are this rank's part of those behind `first`.
+pub fn draftWith(d: *const Drafter, t: *const Target, g: *Graph, from: []const Source, first: A, depth: usize, share: ?Share, draws: ?*drawn.Chain) !Drafts {
+    const s = share orelse return pick(d, t, g, try block(d, t, g, from, first, depth), first, from.len, draws);
+    const own = try block(d, t, g, from, try g.sliceAxis(first, 0, @intCast(s.from), @intCast(s.to)), depth);
+    return pick(d, t, g, try s.whole(g, t.tp, own, depth), first, s.users, draws);
 }
+
+/// With fewer blocks a half has so few rows that it costs nearly as much as the whole.
+pub const many = 12;
+
+/// The part of many blocks that this rank of a pair reads: the first or the last half. Both read the middle one of an odd number, for the link
+/// takes parts of one size.
+pub const Share = struct {
+    from: usize,
+    to: usize,
+    users: usize,
+
+    pub fn of(tp: weights.Tp, users: usize) ?Share {
+        if (!tp.active() or users < many) return null;
+        const n = (users + 1) / 2;
+        const from = if (tp.rank == 0) 0 else users - n;
+        return .{ .from = from, .to = from + n, .users = users };
+    }
+
+    /// The rows of all blocks, the same words on both ranks.
+    fn whole(s: *const Share, g: *Graph, tp: weights.Tp, own: A, each: usize) !A {
+        // One array of the GPU's stream: else each launch that reads it would wait for the link by itself.
+        const all = try facts.landed(g, try weights.exchanged(g, tp, own), own, own);
+        if (s.users % 2 == 0) return all;
+        const n: c_int = @intCast((s.to - s.from) * each);
+        return g.concat(&.{ try g.sliceAxis(all, 0, 0, n), try g.sliceAxis(all, 0, n + @as(c_int, @intCast(each)), 2 * n) }, 0);
+    }
+};
 
 /// The blocks' rows `[blocks * each, hidden]` behind the drafter's last norm. A row reads its block up to itself, so rows past the last draft
 /// would change nothing.
@@ -304,6 +337,7 @@ fn attention(cfg: *const Config, m: *const attn.Attention, g: *Graph, from: []co
             .q = try p.of(g, q),
             .angles = try p.of(g, angles),
             .kv_b = m.kv_b.codes(),
+            .keys = m.keys,
             .kv = &.{},
             .large = forms.large(from.len),
             .rows = &.{},
@@ -375,9 +409,9 @@ fn pick(d: *const Drafter, t: *const Target, g: *Graph, h: A, first: A, blocks: 
     defer g.a.free(odds);
     var before = first;
     const chain: fast.small.Chain = .{ .embed = t.embed, .norm = c.token_norm, .token = c.token.codes(), .row = from_row, .down = c.down.codes(), .scale = try g.astype(c.scale, .bfloat16), .out = c.out.codes(), .logits = logits, .eps = eps };
-    // One block alone: `forms.Form.chain`.
+    // A lone block can use the chained draft picks.
     const fused = draws != null and t.tp.active() and draws.?.canFuse(g, logits);
-    const short = (draws == null or fused) and blocks == 1 and forms.on(.chain) and t.tp.active() and fast.small.chains(g, &chain);
+    const short = (draws == null or fused) and blocks == 1 and t.tp.active() and fast.small.chains(g, &chain);
     const joined = draws == null and short;
     if (blocks == 1) forms.count.drafts += @intCast(each);
     if (joined) forms.count.chained += @intCast(each);

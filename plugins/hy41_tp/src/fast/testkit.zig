@@ -139,6 +139,7 @@ pub fn blank(g: *l.Graph, lead: []const c_int, inputs: c_int, bits: c_int) !l.Pa
 }
 
 pub const fromBf16 = spec.fromBf16;
+pub const toBf16 = spec.toBf16;
 
 pub fn bf16(v: f32) f32 {
     return spec.fromBf16(spec.toBf16(v));

@@ -94,6 +94,8 @@ pub const Bench = struct {
     want: Numbers,
     /// Of every logit `expectNear` read.
     seen: std.hash.Wyhash,
+    /// Where set, `together` reads this in place of the reference's ids: a text of its own for every user.
+    text: ?u64,
     t: driver.Trunk,
 
     pub fn open(b: *Bench, format: fixture.Format, dist: ?*const abi.DistOps, part: ?kit.weights.shard.Shard) !void {
@@ -118,6 +120,7 @@ pub const Bench = struct {
         errdefer b.ref.deinit();
         b.want = .{ .streams = b.ref.get("streams").?, .logits = b.ref.get("logits").? };
         b.seen = .init(0);
+        b.text = null;
         b.t = try .parse(testing.io, a, dir, &.{&Host.served}, "{}");
         errdefer b.t.close(false);
         // Whatever the kit's host would ask for.
@@ -127,6 +130,7 @@ pub const Bench = struct {
         var why: abi.Verdict = .{};
         b.t.model = table.load(&.{ .model_dir = .of(dir), .dir = &mem.packDir(), .parsed = &b.t.parsed, .stream = .{ .ctx = b.g.s.ctx }, .dist = dist }, &why) orelse {
             if (std.mem.eql(u8, why.why.slice(), "WeightLayout")) return error.WeightLayout;
+            if (std.mem.eql(u8, why.why.slice(), "HY41TP_PluginBuild_Mismatch")) return error.HY41TP_PluginBuild_Mismatch;
             if (std.mem.eql(u8, why.why.slice(), "HY41TP_ONE_EXPERTS_Mismatch")) return error.HY41TP_ONE_EXPERTS_Mismatch;
             std.debug.print("the load failed: {s}\n", .{why.why.slice()});
             return error.LoadFailed;
@@ -191,8 +195,15 @@ pub const Bench = struct {
         try testing.expectEqual(ids_len, at);
     }
 
-    /// The ids behind the first `at`, from the first again behind the last.
-    fn idsFrom(b: *Bench, at: usize, out: []u32) !void {
+    /// The ids of `user` behind the first `at`, the reference's from the first again behind the last.
+    fn idsFrom(b: *Bench, user: usize, at: usize, out: []u32) !void {
+        if (b.text) |text| {
+            for (out, at..) |*t, k| {
+                var r: std.Random.SplitMix64 = .init((text * users + user) * 100_000 + k);
+                t.* = @intCast(r.next() % 240);
+            }
+            return;
+        }
         const ids = b.ref.get("ids").?;
         try ops.eval(ids);
         const id = mlx.mlx_array_data_int32(ids).?[0..ids_len];
@@ -204,7 +215,7 @@ pub const Bench = struct {
         const at = cache.pos;
         const tokens = try g.a.alloc(u32, @intCast(n));
         defer g.a.free(tokens);
-        try b.idsFrom(at, tokens);
+        try b.idsFrom(0, at, tokens);
         cache.slot = .{ .kv = &cache.kv, .ssm = cache.entries };
         cache.pos += tokens.len;
         var out: abi.ForwardOut = .{};
@@ -228,7 +239,7 @@ pub const Bench = struct {
         var slots: [users]u32 = undefined;
         var positions: [users]u32 = undefined;
         var handles: [users]abi.Handle = undefined;
-        for (who, 0..) |u, i| try b.idsFrom(caches[u].pos, tokens[i * n ..][0..n]);
+        for (who, 0..) |u, i| try b.idsFrom(u, caches[u].pos, tokens[i * n ..][0..n]);
         if (who.len == 1) {
             const row = try g.reshape(try g.fromSlice(u32, tokens, &.{@intCast(n)}), &.{ 1, -1 });
             return g.reshape(try g.adopt(try b.t.forward(&caches[who[0]], row, .{ .hidden = false })), &.{ @intCast(n), -1 });
@@ -368,6 +379,19 @@ pub const Bench = struct {
 
 pub fn newCache() !driver.Cache {
     return .init(gpa, fixture.layers);
+}
+
+/// Gives `to` the rows that `from` holds of the first `layers`, in `dt` or as they are: numbers of its own, for no cache may write into another's.
+pub fn copyRows(g: *ops.Graph, to: *driver.Cache, from: *const driver.Cache, layers: usize, dt: ?ops.Dtype) !void {
+    for (to.kv.entries[0..layers], from.kv.entries[0..layers]) |*o, *e| {
+        try testing.expectEqual(e.base, o.base);
+        for ([_]*A{ &o.keys, &o.values }, [_]A{ e.keys, e.values }) |own, v| {
+            try testing.expectEqualSlices(c_int, ops.shape(v), ops.shape(own.*));
+            const copy = try g.contiguous(try g.astype(try g.addScalar(try g.astype(v, .float32), 0), dt orelse ops.dtype(v)));
+            try ops.eval(copy);
+            try mlx.check(mlx.mlx_array_set(own, copy));
+        }
+    }
 }
 
 pub fn expectRow(g: *ops.Graph, got: A, want: A, what: []const u8, layer: usize, row: i32) !void {
@@ -524,6 +548,10 @@ test "hy41_tp: a pack in the release's types caches in BF16, and its streams and
 }
 
 test "hy41_tp: at the release's widths the kernels of attention, index, experts, streams and Engram tables miss only the GPU" {
+    // The way back from blocks computes at once; from ordinary rows it stays a graph.
+    const readers = @import("fast/experts.zig");
+    readers.test_one = false;
+    defer readers.test_one = null;
     var b: Bench = undefined;
     try b.open(.{ .bits = 4, .released = true, .wide = true }, null, null);
     defer b.close();
@@ -678,6 +706,53 @@ test "hy41_tp gpu forward: a load without room for the experts' blocks says the 
             var yes: bool = undefined;
             try mlx.check(mlx.mlx_array_item_bool(&yes, same));
             errdefer std.debug.print("{d} rows of {d} users\n", .{ call[1], call[0].len });
+            try testing.expect(yes);
+        }
+    }
+}
+
+test "hy41_tp gpu forward: a prompt whose streams are written over the old ones has every word of one with new streams, also behind captured layers" {
+    try @import("fast/testkit.zig").needNax();
+    defer hc.in_place = false;
+    var b: Bench = undefined;
+    try b.openOn(mlx.gpuStream(), .{ .bits = 4, .released = true, .wide = true }, null, null);
+    defer b.close();
+    const layers = config.of(&b.t.parsed).num_hidden_layers;
+    const all = [_]u32{ 0, 1, 2 };
+    var most: usize = 0;
+    for ([_][]const u32{ &.{}, &all }) |which| {
+        var g = b.g.scope();
+        defer g.deinit();
+        var tokens: [905]i32 = undefined;
+        for (&tokens, 0..) |*o, i| o.* = @intCast((i * i + 7 * i) % 251);
+        const ids = try g.fromSlice(i32, &tokens, &.{ 1, tokens.len });
+        var caches: [2]driver.Cache = undefined;
+        for (&caches) |*c| c.* = try newCache();
+        defer for (&caches) |*c| c.deinit();
+        var said: [2][1 + all.len + 2 * fixture.layers]A = undefined;
+        const n = 1 + which.len + 2 * layers;
+        for (&caches, &said, 0..) |*cache, *got, k| {
+            hc.in_place = k == 1;
+            const before = hc.placed;
+            var streams: [all.len]A = @splat(.{});
+            got[0] = try g.adopt(try b.t.forward(cache, ids, .{ .hidden = false, .capture_layers = which, .captured = streams[0..which.len] }));
+            for (streams[0..which.len], got[1..][0..which.len]) |x, *o| o.* = try g.adopt(x);
+            for (cache.kv.entries[0..layers], 0..) |*e, i| got[1 + which.len + 2 * i ..][0..2].* = .{ try g.sliceAxis(e.keys, 2, 0, @min(ops.shape(e.keys)[2], tokens.len)), try g.sliceAxis(e.values, 2, 0, @min(ops.shape(e.values)[2], tokens.len)) };
+            try ops.asyncMany(got[0..n]);
+            const placed = hc.placed - before;
+            errdefer std.debug.print("{d} layers captured, {d} launches wrote in place\n", .{ which.len, placed });
+            if (k == 0) try testing.expectEqual(@as(usize, 0), placed) else if (which.len == 0) {
+                // Not the first launch, nor one behind a table, nor the last row's alone.
+                try testing.expect(placed >= layers and placed < 2 * layers);
+                most = placed;
+            } else try testing.expect(placed > 0 and placed < most);
+        }
+        for (said[0][0..n], said[1][0..n], 0..) |x, y, i| {
+            const same = try g.call(mlx.mlx_array_equal, .{ x, y, false });
+            try ops.eval(same);
+            var yes: bool = undefined;
+            try mlx.check(mlx.mlx_array_item_bool(&yes, same));
+            errdefer std.debug.print("array {d} of {d}, {d} layers captured\n", .{ i, n, which.len });
             try testing.expect(yes);
         }
     }
@@ -1105,16 +1180,7 @@ const Nearer = struct {
     fn level(x: *Nearer) !void {
         var g = x.b[0].g.scope();
         defer g.deinit();
-        for (x.caches[1..], [_]ops.Dtype{ .bfloat16, .float32 }) |*c, dt| for (c.kv.entries[0..x.layers], x.caches[0].kv.entries[0..x.layers]) |*to, *from| {
-            try testing.expectEqual(from.base, to.base);
-            for ([_]*A{ &to.keys, &to.values }, [_]A{ from.keys, from.values }) |o, v| {
-                try testing.expectEqualSlices(c_int, ops.shape(v), ops.shape(o.*));
-                // Numbers of its own: no cache may write into another's.
-                const own = try g.contiguous(try g.astype(try g.addScalar(try g.astype(v, .float32), 0), dt));
-                try ops.eval(own);
-                try mlx.check(mlx.mlx_array_set(o, own));
-            }
-        };
+        for (x.caches[1..], [_]ops.Dtype{ .bfloat16, .float32 }) |*c, dt| try copyRows(&g, c, &x.caches[0], x.layers, dt);
     }
 
     fn step(x: *Nearer, g: *ops.Graph, which: usize, id: i32) !Seen {

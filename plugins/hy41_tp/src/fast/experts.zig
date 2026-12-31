@@ -62,6 +62,8 @@ pub const Weights = struct {
     blocks: ?Blocks = null,
     /// The primary banks themselves are blocked. No second buffers.
     blocks_only: bool = false,
+    /// The other half will send its input between gate/up and down.
+    submit_gate: bool = false,
 };
 
 /// `gate_up` and `down` at 4 bits as `inBlocks` lays them out, in the same shapes. The matrix unit takes a tile of 32 rows, 64 inputs a step: in
@@ -436,13 +438,6 @@ pub fn makeRow(g: *Graph, w: *const Weights) !usize {
     return 1;
 }
 
-// Local choice only: the loader preserves every word and neither path adds a link call.
-pub var prompt_blocks = true;
-
-pub fn loadPromptBlocks() void {
-    prompt_blocks = enabled(if (std.c.getenv("HY41TP_PROMPT_BLOCKS")) |v| std.mem.span(v) else null);
-}
-
 fn enabled(value: ?[]const u8) bool {
     return !std.mem.eql(u8, value orelse return true, "0");
 }
@@ -450,36 +445,28 @@ fn enabled(value: ?[]const u8) bool {
 fn promptBanks(w: *const Weights) ?Blocks {
     // A single-layout load has no native bank to select.
     if (w.blocks_only) return .{ .gate_up = w.gate_up, .down = w.down };
-    if (w.bits != 4 or !prompt_blocks) return null;
+    if (w.bits != 4) return null;
     return w.blocks;
 }
 
 test "hy41_tp prompt blocks: choose a sorted bank at each call, falling back without blocks" {
     const t = std.testing;
-    const was = prompt_blocks;
-    defer prompt_blocks = was;
     var w: Weights = undefined;
     w.bits = 4;
     w.blocks = null;
     w.blocks_only = false;
-    prompt_blocks = enabled(null);
-    try t.expect(prompt_blocks and promptBanks(&w) == null);
-    w.blocks = .{ .gate_up = undefined, .down = undefined };
-    try t.expect(promptBanks(&w) != null);
-    prompt_blocks = enabled("0");
     try t.expect(promptBanks(&w) == null);
-    prompt_blocks = enabled("1");
+    w.blocks = .{ .gate_up = undefined, .down = undefined };
     try t.expect(promptBanks(&w) != null);
     w.bits = 8;
     try t.expect(promptBanks(&w) == null);
     w.bits = 4;
     w.blocks = null;
     w.blocks_only = true;
-    prompt_blocks = false;
     try t.expect(promptBanks(&w) != null);
 }
 
-fn sortedBlocks(g: *Graph, b: Blocks, only: bool, d: Shape, input: Array, by: Array, row: Array, table: Array, limit: c_int) !?Array {
+fn sortedBlocks(g: *Graph, b: Blocks, w: *const Weights, d: Shape, input: Array, by: Array, row: Array, table: Array, limit: c_int) !?Array {
     var tmp = g.scope();
     defer tmp.deinit();
     const shape = [_]c_int{ d.experts, 2 * d.n, -1 };
@@ -488,8 +475,9 @@ fn sortedBlocks(g: *Graph, b: Blocks, only: bool, d: Shape, input: Array, by: Ar
         .scales = try tmp.reshape(b.gate_up.scales, &shape),
         .biases = try tmp.reshape(b.gate_up.biases, &shape),
     };
-    const act = (try single.sorted(&tmp, only, input, pair, by, row, table, limit)) orelse return null;
-    const parts = (try single.sorted(&tmp, only, act, b.down, by, null, table, 0)) orelse return null;
+    const act = (try single.sorted(&tmp, w.blocks_only, input, pair, by, row, table, limit)) orelse return null;
+    if (w.submit_gate) try kit.mlx_ops.asyncMany(&.{act});
+    const parts = (try single.sorted(&tmp, w.blocks_only, act, b.down, by, null, table, 0)) orelse return null;
     return try g.keep(parts);
 }
 
@@ -497,14 +485,21 @@ fn sortedBlocks(g: *Graph, b: Blocks, only: bool, d: Shape, input: Array, by: Ar
 fn sorted(g: *Graph, w: *const Weights, d: Shape, x: Array, ids: Array) !?Parts {
     const moe = kit.blocks.moe;
     const bits: u32 = @intCast(w.bits);
-    const sort = (try moe.verify_kernels.moePrefillRoutePack(g.s, try g.reshape(ids, &.{d.r * topk}), topk, d.experts)) orelse return null;
+    // Only the prompt sort uses the kit's wide scan. Restore its setting on refusal as well.
+    const sort = blk: {
+        const route_pack = moe.verify_kernels;
+        const was = route_pack.scan_wide;
+        defer route_pack.scan_wide = was;
+        route_pack.scan_wide = d.r > planned;
+        break :blk (try route_pack.moePrefillRoutePack(g.s, try g.reshape(ids, &.{d.r * topk}), topk, d.experts)) orelse return null;
+    };
     const place = try g.adopt(sort.inverse);
     const by = try g.adopt(sort.sorted);
     const row = try g.adopt(sort.lhs);
     const table = try kit.blocks.hc.hc_prefill.sigmoidTable(g.s);
     const input = try g.reshape(x, &.{ d.r, 1, d.k });
     if (promptBanks(w)) |b| {
-        if (try sortedBlocks(g, b, w.blocks_only, d, input, by, row, table, @intFromFloat(w.limit))) |parts| return .{ .parts = parts, .place = place };
+        if (try sortedBlocks(g, b, w, d, input, by, row, table, @intFromFloat(w.limit))) |parts| return .{ .parts = parts, .place = place };
         if (w.blocks_only) return null;
     }
     var bank: [3]Array = undefined;
@@ -517,7 +512,7 @@ fn sorted(g: *Graph, w: *const Weights, d: Shape, x: Array, ids: Array) !?Parts 
 fn partsOfRows(g: *Graph, w: *const Weights, d: Shape, x: Array, to: Route, apart: bool) !?Parts {
     const ids = to.ids;
     if (d.r > decode_rows and (d.r > planned or !planFits(d.r, d.experts))) return sorted(g, w, d, x, ids);
-    const near = !apart and d.r == vector_rows + 1 and forms.takes(.near, @intCast(d.r));
+    const near = !apart and d.r == vector_rows + 1 and forms.few(@intCast(d.r));
     if (near) forms.ran(.nears, @intCast(d.r));
     if (near or d.r <= @as(c_int, if (apart) vector_requests else vector_rows)) if (try vectors(g, w, x, ids, to.twice)) |parts| return .{ .parts = parts };
     return .{ .parts = try passes(g, &expert_kernel, w, x, ids, try plan(g, ids, d.r, d.experts)) };
@@ -528,10 +523,36 @@ fn partsOfRows(g: *Graph, w: *const Weights, d: Shape, x: Array, to: Route, apar
 pub fn joined(g: *Graph, w: *const Weights, x: Array, beside: Array, to: Route, apart: bool) !?Array {
     const d = shapeOf(w, x).?;
     const p = (try partsOfRows(g, w, d, x, to, apart)) orelse return null;
-    const out = try l.launch(g, &sum_kernel, &.{ p.parts, to.weights, beside, p.place orelse to.ids }, .{ .grid = .{ @divExact(d.k + d.n, 4), d.r, 1 }, .group = 32 }, &.{
-        .{ "N", d.k }, .{ "NS", d.n }, .{ "TOPK", topk }, .{ "SORTED", @intFromBool(p.place != null) },
-    }, 1, .{.{ &.{ d.r, d.k + d.n }, .bfloat16 }});
+    return try summed(g, .{ d.k, d.n }, p, to.weights, beside, p.place orelse to.ids);
+}
+
+/// The rows' sum launch: `widths[0]` latent numbers a row and `widths[1]` of the shared expert's behind them. `weights`, `beside` and `at` hold one row
+/// for each it makes, `p.parts` of a sorted call may hold more.
+fn summed(g: *Graph, widths: [2]c_int, p: Parts, weights: Array, beside: Array, at: Array) !Array {
+    const r = kit.mlx_ops.shape(beside)[0];
+    const width = widths[0] + widths[1];
+    const out = try l.launch(g, &sum_kernel, &.{ p.parts, weights, beside, at }, .{ .grid = .{ @divExact(width, 4), r, 1 }, .group = 32 }, &.{
+        .{ "N", widths[0] }, .{ "NS", widths[1] }, .{ "TOPK", topk }, .{ "SORTED", @intFromBool(p.place != null) },
+    }, 1, .{.{ &.{ r, width }, .bfloat16 }});
     return out[0];
+}
+
+/// `joined` of all rows of `besides`, which stand in turn in `x` and `to`, with a sum launch for each: what only the later ones need, their
+/// `beside` too, is then made behind the first one's end. Null as `joined`, or where the rows' parts lie by slot. Same words.
+pub fn joinedEach(comptime n: usize, g: *Graph, w: *const Weights, x: Array, besides: [n]Array, to: Route) !?[n]Array {
+    const d = shapeOf(w, x).?;
+    if (d.r <= planned) return null;
+    const p = (try partsOfRows(g, w, d, x, to, false)) orelse return null;
+    const place = try g.reshape(p.place.?, &.{ d.r, topk });
+    var out: [n]Array = undefined;
+    var from: c_int = 0;
+    for (besides, &out) |beside, *o| {
+        const end = from + kit.mlx_ops.shape(beside)[0];
+        o.* = try summed(g, .{ d.k, d.n }, p, try g.sliceAxis(to.weights, 0, from, end), beside, try g.sliceAxis(place, 0, from, end));
+        from = end;
+    }
+    std.debug.assert(from == d.r);
+    return out;
 }
 
 /// What the experts read, one row's behind the shared expert's product: that runs beside the router then, not beside the experts' gate/up.
@@ -543,8 +564,28 @@ pub fn behindShared(g: *Graph, latent: Array, shared: Array) !Array {
 /// names no expert twice in a row. `apart`: each row is another request's. Null where `refusal` names a reason.
 pub fn half(g: *Graph, w: *const Weights, h: Array, to: Route, apart: bool) !?Array {
     if (refusal(g.s, w, h, to.ids, to.weights) != null) return null;
-    const beside = try w.shared.times(g, h, 8);
-    const sum = (try joined(g, w, try behindShared(g, try w.latent.times(g, h, 8), beside), beside, to, apart)) orelse return null;
+    const in = try entered(g, w, h, to);
+    const sum = (try joined(g, w, try behindShared(g, in.low, in.beside), in.beside, in.to, apart)) orelse return null;
     if (try w.close.ringing(g, sum)) |y| return y;
     return try w.close.times(g, sum, 8);
+}
+
+/// The latent rows, the shared expert's inner numbers, the picks.
+fn entered(g: *Graph, w: *const Weights, h: Array, to: Route) !struct { low: Array, beside: Array, to: Route } {
+    var in: [3]Array = .{ try w.latent.times(g, h, 8), try w.shared.times(g, h, 8), to.ids };
+    if (kit.mlx_ops.shape(h)[0] > planned) try @import("../rows.zig").together(g, &in, &.{});
+    return .{ .low = in[0], .beside = in[1], .to = .{ .ids = in[2], .weights = to.weights, .twice = to.twice } };
+}
+
+/// For ranks that add the latent rows (`latent_sum.zig`): this rank's part of those, and its own and the other rank's inner numbers of the shared
+/// expert, both made once that part is. `other`: the other rank's `shared`. Null as `half`.
+pub fn latentHalf(g: *Graph, w: *const Weights, other: l.Packed, h: Array, to: Route, apart: bool) !?[3]Array {
+    if (refusal(g.s, w, h, to.ids, to.weights) != null) return null;
+    const in = try entered(g, w, h, to);
+    const d = shapeOf(w, h).?;
+    const p = (try partsOfRows(g, w, d, in.low, in.to, apart)) orelse return null;
+    const part = try summed(g, .{ d.k, 0 }, p, to.weights, in.low, p.place orelse in.to.ids);
+    var inner: [2]Array = .{ in.beside, try other.times(g, try after(g, h, &.{part}), 8) };
+    for (&inner) |*x| x.* = try summed(g, .{ 0, d.n }, .{ .parts = part }, to.weights, x.*, in.to.ids);
+    return .{ part, inner[0], inner[1] };
 }

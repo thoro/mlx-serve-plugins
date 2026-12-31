@@ -2,7 +2,6 @@
 
 const std = @import("std");
 const kit = @import("mlx_serve");
-const forms = @import("../forms.zig");
 const hc = @import("hc.zig");
 const l = @import("launch.zig");
 const tk = @import("testkit.zig");
@@ -185,8 +184,6 @@ test "hy41_tp gpu streams: a row has the same words at every count up to 16, and
 
 test "hy41_tp gpu streams: the unrolled mix gives the same words" {
     try tk.needNax();
-    const was = forms.own();
-    defer forms.set(was);
     var c = try Case.init(256, 8);
     defer c.host.deinit();
     var g = l.Graph.init(t.allocator, tk.stream());
@@ -201,7 +198,7 @@ test "hy41_tp gpu streams: the unrolled mix gives the same words" {
         var words: [2][]const u16 = undefined;
         var sums: [2][2][]const f32 = undefined;
         for (0..2) |k| {
-            forms.set(if (k == 1) was | forms.mask(&.{.mix_unroll}) else was & ~forms.mask(&.{.mix_unroll}));
+            rows.large = k == 1;
             const got = (try hc.enter(&few, rows, &site, eps)) orelse return error.Declined;
             words[k] = try tk.words(&few, got.x);
             sums[k][0] = try floats(&few, got.gates);
@@ -210,6 +207,80 @@ test "hy41_tp gpu streams: the unrolled mix gives the same words" {
         errdefer std.debug.print("{d} rows\n", .{n});
         try t.expectEqualSlices(u16, words[0], words[1]);
         for (0..2) |i| try t.expectEqualSlices(f32, sums[0][i], sums[1][i]);
+    }
+}
+
+test "hy41_tp gpu streams: the unrolled mix gives a prompt the same words" {
+    try tk.needNax();
+    const most = 905;
+    var c = try Case.init(most, 8);
+    defer c.host.deinit();
+    var g = l.Graph.init(t.allocator, tk.stream());
+    defer g.deinit();
+    const x = try c.streams(&g);
+    const site = try c.site(&g);
+    for ([_]usize{ 384, 385, 500, most }) |n| {
+        errdefer std.debug.print("{d} rows\n", .{n});
+        var few = g.scope();
+        defer few.deinit();
+        const rows = try rowsOf(&few, x, most - n, most);
+        const got = (try hc.enter(&few, rows, &site, eps)) orelse return error.Declined;
+        const words = try tk.words(&few, got.x);
+        const gates = try floats(&few, got.gates);
+        const state = try floats(&few, got.h);
+        // A shorter call with the prompt's four slices uses the ordinary mix.
+        var at: usize = 0;
+        while (at < n) : (at += 384) {
+            const end = @min(n, at + 384);
+            const want = try hc.enterBy(&few, try rowsOf(&few, rows, at, end), &site, eps, .{ .eight = 4 });
+            try t.expectEqualSlices(u16, try tk.words(&few, want.x), words[at * width .. end * width]);
+            try t.expectEqualSlices(f32, try floats(&few, want.gates), gates[at * 8 .. end * 8]);
+            try t.expectEqualSlices(f32, try floats(&few, want.h), state[at * 4 * width .. end * 4 * width]);
+        }
+    }
+}
+
+test "hy41_tp gpu streams: a prompt's streams written over the old ones have the words of new ones, and only those that a launch made" {
+    try tk.needNax();
+    defer hc.in_place = false;
+    const most = 1201;
+    var c = try Case.init(most, 8);
+    defer c.host.deinit();
+    var g = l.Graph.init(t.allocator, tk.stream());
+    defer g.deinit();
+    const x = try c.streams(&g);
+    const site = try c.site(&g);
+    for ([_]usize{ 384, 385, 905, most }) |n| {
+        errdefer std.debug.print("{d} rows\n", .{n});
+        var few = g.scope();
+        defer few.deinit();
+        const rows = try rowsOf(&few, x, most - n, most);
+        const before = try floats(&few, rows.h);
+        hc.in_place = false;
+        const want = try chain(&few, rows, &site);
+        hc.in_place = true;
+        for (0..4) |_| {
+            var one = few.scope();
+            defer one.deinit();
+            const was = hc.placed;
+            const got = try chain(&one, rows, &site);
+            for (&want, &got) |*a, *b| try t.expect(a.same(b));
+            // The first one's streams are the caller's.
+            try t.expectEqual(was + @as(usize, if (n > 384) 3 else 0), hc.placed);
+        }
+        try t.expectEqualSlices(f32, before, try floats(&few, rows.h));
+    }
+}
+
+test "hy41_tp streams: written in place, the gates stand for the launch, as the streams are an older launch's array" {
+    defer hc.in_place = false;
+    var g = l.Graph.init(t.allocator, tk.stream());
+    defer g.deinit();
+    var e: hc.Entered = .{ .x = try g.zeros(&.{1}, .float32), .h = try g.zeros(&.{2}, .float32), .gates = try g.zeros(&.{3}, .float32) };
+    for ([_][2]bool{ .{ false, false }, .{ false, true }, .{ true, false }, .{ true, true } }) |c| {
+        hc.in_place = c[0];
+        e.own = c[1];
+        try t.expectEqual(if (c[0] and c[1]) e.gates.ctx else e.h.ctx, e.made().ctx);
     }
 }
 
@@ -228,6 +299,22 @@ test "hy41_tp gpu streams: a row has the same words alone and among 16, over man
         const again = try tk.words(&g, ((try hc.enter(&g, x, &site, eps)) orelse return error.Declined).x);
         try t.expectEqualSlices(u16, first, again);
     }
+}
+
+/// Four launches of a prompt, each with the streams, the gates and, as its sublayer's output, the input of the one before: the words of the third and the
+/// last, all handed over at once.
+fn chain(g: *l.Graph, x: hc.Streams, site: *const hc.Site) ![2]Made {
+    var now = x;
+    var third: hc.Entered = undefined;
+    for (0..4) |i| {
+        const e = (try hc.enter(g, now, site, eps)) orelse return error.Declined;
+        now = .{ .h = e.h, .gates = e.gates, .y = e.x, .norm = x.norm, .own = e.own };
+        if (i == 2) third = e;
+    }
+    const last: hc.Entered = .{ .x = now.y, .gates = now.gates, .h = now.h };
+    try kit.mlx_ops.asyncMany(&.{last.x});
+    // The last launch may have written over the third's streams.
+    return .{ .{ .x = try tk.words(g, third.x), .gates = @ptrCast(try floats(g, third.gates)), .h = &.{} }, try .of(g, last) };
 }
 
 /// The words of all that `enter` made of one row: the input, the gates, the streams.

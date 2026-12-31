@@ -9,7 +9,6 @@ const declined = @import("declined.zig");
 const weights = @import("weights.zig");
 const indexer = @import("indexer.zig");
 const facts = @import("rows.zig");
-const forms = @import("forms.zig");
 const config = @import("../config.zig");
 const Config = config.Config;
 
@@ -31,6 +30,8 @@ pub const Attention = struct {
     kv_norm: A,
     /// Of each of this rank's heads the rows from a latent to its key, then those to its value.
     kv_b: Matrix,
+    /// `fast.keys.rowsOf` it, where the load made them.
+    keys: ?A = null,
     gate: Matrix,
     /// A head's score of a key that every row has and whose value is zero.
     sinks: A,
@@ -39,13 +40,15 @@ pub const Attention = struct {
 
     pub fn read(r: *const Reader, i: usize) !Attention {
         const at = "model.layers.{d}.self_attn.";
+        const kv_b = try r.matrix(at ++ "kv_b_proj", .{i});
         return .{
-            .q_a = try r.matrix(at ++ "q_a_proj", .{i}),
+            .q_a = try r.numbered(try r.matrix(at ++ "q_a_proj", .{i})),
             .q_norm = try r.get(at ++ "q_a_layernorm.weight", .{i}),
             .q_b = try r.matrix(at ++ "q_b_proj", .{i}),
-            .kv_a = try r.matrix(at ++ "kv_a_proj_with_mqa", .{i}),
+            .kv_a = try r.numbered(try r.matrix(at ++ "kv_a_proj_with_mqa", .{i})),
             .kv_norm = try r.get(at ++ "kv_a_layernorm.weight", .{i}),
-            .kv_b = try r.matrix(at ++ "kv_b_proj", .{i}),
+            .kv_b = kv_b,
+            .keys = try r.keyed(kv_b),
             .gate = try r.matrix(at ++ "linear_gate", .{i}),
             .sinks = try r.get(at ++ "learnable_sink_param", .{i}),
             .out = try r.matrix(at ++ "o_proj", .{i}),
@@ -53,9 +56,9 @@ pub const Attention = struct {
         };
     }
 
-    /// What a layer multiplies by first.
-    pub fn next(m: *const Attention) [3]A {
-        return .{ m.q_a.w, m.kv_a.w, m.gate.w };
+    /// What a layer multiplies `rows` rows by first.
+    pub fn next(m: *const Attention, rows: usize) [3]A {
+        return .{ m.q_a.read(rows), m.kv_a.read(rows), m.gate.w };
     }
 };
 
@@ -179,6 +182,9 @@ pub fn put(cfg: *const Config, m: *const Attention, c: *const Ctx, cache: kit.ab
     return kv.appendSliding(c, cache, try lone(c.g, own), try lone(c.g, extra), newest, window, ring);
 }
 
+/// For tests: is shown each layer's values, `[rows, heads * 256]`, that the output product takes.
+pub var watch: ?*const fn (A) anyerror!void = null;
+
 /// This rank's part of the attention over the rows `x` `[rows, hidden]`, before the ranks' sum. They are the newest of what `held` holds.
 /// `picked` takes the rows' `indexer.picks`.
 pub fn attention(cfg: *const Config, m: *const Attention, g: *Graph, rows: *const facts.Rows, held: *const Held, x: A, picked: *?A, share_index: bool) !A {
@@ -204,7 +210,7 @@ pub fn attention(cfg: *const Config, m: *const Attention, g: *Graph, rows: *cons
     const gate = try m.gate.times(g, x);
     const out = try g.a.alloc(A, rows.parts());
     defer g.a.free(out);
-    const together = rows.large and out.len > 1 and forms.on(.two_parts);
+    const together = rows.large and out.len > 1;
     const calls: []fast.attn.Call = if (together) try g.a.alloc(fast.attn.Call, out.len) else &.{};
     defer g.a.free(calls);
     for (out, 0..) |*o, i| {
@@ -214,6 +220,7 @@ pub fn attention(cfg: *const Config, m: *const Attention, g: *Graph, rows: *cons
             .q = try p.of(g, q),
             .angles = try p.of(g, angles),
             .kv_b = m.kv_b.codes(),
+            .keys = m.keys,
             .kv = keys[p.first..p.last],
             .rows = reads[p.from..p.to],
             .picks = if (picks) |all| try p.of(g, all) else null,
@@ -229,6 +236,9 @@ pub fn attention(cfg: *const Config, m: *const Attention, g: *Graph, rows: *cons
         o.* = try attend(cfg, g, c, m.kv_b.bits);
     };
     const values = try g.concat(out, 0);
+    // Leave the output projection behind the other half's input exchange.
+    if (rows.own_rows) try kit.mlx_ops.asyncMany(&.{values});
+    if (watch) |f| try f(values);
     // The cached rows are tied before this product: behind it the CPU would read their node and not the kernel's array.
     if (rows.tokens.len == 1 and m.out.bits == 8) if (try m.out.codes().ringing(g, try facts.after(g, values, beside))) |y| return y;
     // A cached row that no layer of this forward reads would wait, with all it is made of, until one does.

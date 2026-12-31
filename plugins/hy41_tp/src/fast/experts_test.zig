@@ -168,19 +168,20 @@ fn some(g: *l.Graph, w: *const experts.Weights, h: []const f32, ids: []const u32
     return tk.words(g, (try experts.half(g, w, x, .{ .ids = picked, .weights = by }, apart)) orelse return error.Declined);
 }
 
-/// `m` times the rows of `x` in calls of no more than the kit's kernel takes.
+/// `m` times the rows of `x` by the kit's kernel, whatever a round of so many rows has, in calls of no more than it takes.
 fn parted(g: *l.Graph, m: l.Packed, x: l.Array) !l.Array {
     const r = kit.mlx_ops.shape(x)[0];
     const calls = @divTrunc(r - 1, kit.blocks.qmm.lane_qmm.MAX_ROWS) + 1;
     var out: [4]l.Array = undefined;
     for (out[0..@intCast(calls)], 0..) |*o, i| {
         const at: c_int = @intCast(i);
-        o.* = try m.times(g, try g.sliceAxis(x, 0, @divTrunc(at * r, calls), @divTrunc((at + 1) * r, calls)), 8);
+        const some_rows = try g.sliceAxis(x, 0, @divTrunc(at * r, calls), @divTrunc((at + 1) * r, calls));
+        o.* = try g.adopt((try kit.blocks.qmm.lane_qmm.qmm(some_rows, m.w, m.scales, m.biases, 8, l.Packed.group, g.s)) orelse return error.Declined);
     }
     return g.concat(out[0..@intCast(calls)], 0);
 }
 
-/// The words of `half` for all rows, its three products cut into calls, so that the kit's kernel takes them at any number of rows.
+/// The words of `half` for all rows, its three products by the kit's kernel.
 fn inCalls(g: *l.Graph, w: *const experts.Weights, h: []const f32, ids: []const u32, wts: []const f32, rows: usize) ![]const u16 {
     const r: c_int = @intCast(rows);
     const x = try tk.bf16Array(g, h, &.{ r, hidden });
@@ -190,17 +191,14 @@ fn inCalls(g: *l.Graph, w: *const experts.Weights, h: []const f32, ids: []const 
     return tk.words(g, try parted(g, w.close, sum));
 }
 
-fn check(b: *Block, rows: usize, among: u32, look: []const usize) !void {
-    defer few_forms.set(few_forms.every);
-    // More rows than the forms are for run once: a second bank of weights costs memory.
-    for (@as([]const few_forms.Mask, if (rows <= few_forms.most_rows) &.{ 0, few_forms.every } else &.{0})) |mask| {
-        few_forms.set(mask);
-        errdefer std.debug.print("with the forms 0x{x}\n", .{mask});
-        try checkOnce(b, rows, among, look);
-    }
-}
+/// The fewest rows whose products all come from the kit's kernel. Fewer have kernels of their own.
+const least = @max(few_forms.most_rows, experts.vector_rows) + 1;
+/// How much further from the true sums than by the kit's product a row may be by MLX's, the worst of the rows looked at. The kit multiplies the codes
+/// as they are; MLX makes BF16 weights of them first, and that rounding comes on top of the output's own. On an M5 Ultra 1.10 to 1.47 at 128 to 384
+/// rows, and from 4.5 on with the scales blunt.
+const mlx_further = 2;
 
-fn checkOnce(b: *Block, rows: usize, among: u32, look: []const usize) !void {
+fn check(b: *Block, rows: usize, among: u32, look: []const usize) !void {
     var g = l.Graph.init(t.allocator, tk.stream());
     defer g.deinit();
     const w = try b.weights(&g);
@@ -225,9 +223,21 @@ fn checkOnce(b: *Block, rows: usize, among: u32, look: []const usize) !void {
         }
     }
     const got = try some(&g, &w, h, ids, wts, 0, rows, false);
-    // Past the rows the kit's kernel takes, MLX makes the three products and rounds their weights to BF16 first: `got` then has other words.
-    // The plugin's own kernels promise the same ones there too, which shows once the kit's kernel multiplies, in several calls.
-    const by_kit = if (decode and rows > kit.blocks.qmm.lane_qmm.MAX_ROWS) try inCalls(&g, &w, h, ids, wts, rows) else got;
+    // From 28 rows on MLX makes the last product, past 128 all three: `got` then has other words than a row among few. The plugin's own kernels
+    // promise the same ones there too, which shows once the kit's kernel multiplies.
+    const by_mlx = decode and rows >= l.mlx_wide;
+    const by_kit = if (by_mlx) try inCalls(&g, &w, h, ids, wts, rows) else got;
+    // The planted fault: the last product's scales with two of their seven bits cut off.
+    var blunt = w;
+    if (by_mlx) {
+        var close = b.close;
+        close.scales = try b.host.alloc(f32, b.close.scales.len);
+        for (close.scales, b.close.scales) |*o, s| o.* = @bitCast(@as(u32, @bitCast(s)) & 0xfffc0000);
+        blunt.close = try close.arrays(&g, &.{hidden});
+    }
+    const bad = if (by_mlx) try some(&g, &blunt, h, ids, wts, 0, rows, false) else got;
+    var further: [2]f64 = .{ 0, std.math.inf(f64) };
+    defer if (by_mlx) std.debug.print("[experts] {d} bits, {d} rows: by MLX up to {d:.3} times as far as by the kit, with blunt scales from {d:.3}\n", .{ b.bits, rows, further[0], further[1] });
     for (look) |i| {
         var want: [hidden]f64 = undefined;
         b.want(h[i * hidden ..][0..hidden], ids[i * topk ..][0..topk], wts[i * topk ..][0..topk], &want);
@@ -235,8 +245,13 @@ fn checkOnce(b: *Block, rows: usize, among: u32, look: []const usize) !void {
         if (d > 0.012) std.debug.print("{d} bits, row {d} of {d}: distance {d:.5}\n", .{ b.bits, i, rows, d });
         try t.expect(d <= 0.012);
         if (!decode) continue;
+        if (by_mlx) {
+            const kits = tk.distance(by_kit[i * hidden ..][0..hidden], &want);
+            further[0] = @max(further[0], d / kits);
+            further[1] = @min(further[1], tk.distance(bad[i * hidden ..][0..hidden], &want) / kits);
+            try t.expect(further[0] < mlx_further and further[1] > mlx_further);
+        }
         // From here on the same kernels multiply in `by_kit`, so a row's words are the same.
-        const least = @max(l.Packed.few, experts.vector_rows) + 1;
         if (rows > least) {
             const from = @min(i, rows - least);
             const fewer = try some(&g, &w, h, ids, wts, from, least, false);
@@ -286,23 +301,20 @@ test "hy41_tp gpu experts: 5 to 8 rows take other kernels where each is another 
     const ids = try picks(&b.host, 9, bank);
     const wts = try b.host.alloc(f32, 9 * topk);
     @memset(wts, 0.25);
-    defer few_forms.set(few_forms.every);
-    few_forms.set(0);
-    for ([_]usize{ 4, 5, 8, 9 }, [_]bool{ true, false, false, true }) |rows, same| {
+    for ([_]usize{ 4, 5, 8, 9 }, [_]bool{ true, true, false, true }) |rows, same| {
         const together = try some(&g, &w, h, ids, wts, 0, rows, false);
         try t.expectEqual(same, std.mem.eql(u16, together, try some(&g, &w, h, ids, wts, 0, rows, true)));
     }
-    // `forms.Form.near`: 5 rows of one request take them too, and each has the words it has among 4; 6 do not.
+    // 5 rows of one request take them too, and each has the words it has among 4; 6 do not.
     const among4 = try some(&g, &w, h, ids, wts, 0, 4, false);
-    for ([_]bool{ false, true }) |near| {
-        few_forms.set(if (near) few_forms.mask(&.{.near}) else 0);
+    {
         const was = few_forms.count;
         const five = try some(&g, &w, h, ids, wts, 0, 5, false);
-        try t.expectEqual(near, std.mem.eql(u16, five, try some(&g, &w, h, ids, wts, 0, 5, true)));
-        try t.expectEqual(near, std.mem.eql(u16, among4, five[0..among4.len]));
+        try t.expect(std.mem.eql(u16, five, try some(&g, &w, h, ids, wts, 0, 5, true)));
+        try t.expect(std.mem.eql(u16, among4, five[0..among4.len]));
         try t.expect(!std.mem.eql(u16, try some(&g, &w, h, ids, wts, 0, 6, false), try some(&g, &w, h, ids, wts, 0, 6, true)));
         const got = few_forms.count.since(was);
-        try t.expectEqual(@as(u64, @intFromBool(near)), got.nears);
+        try t.expectEqual(1, got.nears);
     }
 }
 
@@ -334,6 +346,7 @@ test "hy41_tp gpu experts: the vector kernels give the words of the passes on wh
             if (on_whole) for ([_]*const tk.Matrix{ &gate_up, &down }) |m| setWhole(&host, m, m == &gate_up);
             var w: experts.Weights = undefined;
             w.blocks = null;
+            w.blocks_only = false;
             w.gate_up = try gate_up.arrays(&g, &.{ bank, 2, n });
             w.down = try down.arrays(&g, &.{ bank, k });
             w.bits = bits;
@@ -404,6 +417,7 @@ test "hy41_tp gpu one row, experts: the second product has the words of the kit'
         const down = try host.matrix(bank * k, inner, bits, 0.02);
         var w: experts.Weights = undefined;
         w.blocks = null;
+        w.blocks_only = false;
         w.gate_up = try gate_up.arrays(&g, &.{ bank, 2, each });
         w.down = try down.arrays(&g, &.{ bank, k });
         w.bits = bits;
@@ -454,7 +468,7 @@ test "hy41_tp gpu experts: 5, 6 and 8 bits" {
     for ([_]u4{ 5, 6, 8 }) |bits| {
         var b = try Block.init(bits);
         defer b.host.deinit();
-        try check(&b, 9, 20, &.{ 0, 8 });
+        try check(&b, 12, 20, &.{ 0, 11 });
     }
 }
 
@@ -549,9 +563,6 @@ test "hy41_tp gpu experts: one or two layouts give the same words through vector
     try tk.needNax();
     var b = try Block.init(4);
     defer b.host.deinit();
-    const old = experts.prompt_blocks;
-    defer experts.prompt_blocks = old;
-    experts.prompt_blocks = true;
     const most = round_rows + 1;
     const h = try b.host.normal(most * hidden, 1);
     const ids = try picks(&b.host, most, bank);
@@ -584,20 +595,165 @@ test "hy41_tp gpu experts: one or two layouts give the same words through vector
                 const again = try some(&g, &w, h, ids, wts, 0, rows, apart);
                 try t.expectEqualSlices(u16, again, try some(&g, &only, h, ids, wts, 0, rows, apart));
             }
-            // 5 rows of one request go to the vector units too (`forms.Form.near`).
+            // 5 rows of one request go to the vector units too.
             const reads = rows > @as(usize, if (apart) 8 else experts.vector_rows + 1);
             try t.expectEqual(reads, std.mem.eql(u16, want, try some(&g, &hollow, h, ids, wts, 0, rows, apart)));
             if (rows == 193 or rows == most) {
                 defer experts.planned = experts.round_plan_rows;
-                defer experts.prompt_blocks = true;
                 experts.planned = experts.decode_rows;
                 const native = try some(&g, &w, h, ids, wts, 0, rows, apart);
                 try t.expectEqualSlices(u16, native, try some(&g, &hollow, h, ids, wts, 0, rows, apart));
-                experts.prompt_blocks = false;
                 try t.expectEqualSlices(u16, native, try some(&g, &both, h, ids, wts, 0, rows, apart));
-                try t.expect(!std.mem.eql(u16, native, try some(&g, &hollow, h, ids, wts, 0, rows, apart)));
+                // Recreate a load with no second layout. Only the hollow native bank remains.
+                var blank = hollow;
+                blank.blocks = null;
+                try t.expect(!std.mem.eql(u16, native, try some(&g, &blank, h, ids, wts, 0, rows, apart)));
             }
         }
+    }
+}
+
+test "hy41_tp gpu experts: a prompt's rows through one weight tile a group, staged once, or codes unpacked in pairs, keep the words of the kit's launch" {
+    try tk.needNax();
+    const single = @import("expert_blocks.zig");
+    var b = try Block.init(4);
+    defer b.host.deinit();
+    defer single.teams = false;
+    const most = 200;
+    const x = try b.host.normal(most * k, 1);
+    // One tile a group takes 28 to 128 rows an expert of the bank, 42 to 192 rows; rows staged once 12 to 20 for gate and up, 18 to 30 rows, and 12 to 30
+    // for down, 18 to 45 rows, there in front of the other; the kit's launch what is left, with the codes in pairs. With 17 of its 24 experts picked,
+    // some have no tile and some more than one.
+    for ([_]u32{ bank, 17 }) |among| for ([_]usize{ 16, 18, 20, 30, 31, 41, 42, 45, 46, 57, 72, 100, 143, 150, 192, most }) |rows| {
+        errdefer std.debug.print("{d} rows, {d} experts\n", .{ rows, among });
+        const by = try sortedOnHost(b.host.arena.allocator(), try picks(&b.host, rows, among), bank);
+        var g = l.Graph.init(t.allocator, tk.stream());
+        defer g.deinit();
+        const native = try b.weights(&g);
+        const banks = (try withBlocks(&g, native)).blocks.?;
+        const m: c_int = @intCast(rows * topk);
+        const ids = try g.fromSlice(u32, by[1], &.{m});
+        const row = try g.fromSlice(u32, by[2], &.{m});
+        const table = try kit.blocks.hc.hc_prefill.sigmoidTable(g.s);
+        const in = try tk.bf16Array(&g, x[0 .. rows * k], &.{ @intCast(rows), 1, k });
+        const shape = [_]c_int{ bank, 2 * n, -1 };
+        const pair: l.Packed = .{ .w = try g.reshape(banks.gate_up.w, &shape), .scales = try g.reshape(banks.gate_up.scales, &shape), .biases = try g.reshape(banks.gate_up.biases, &shape) };
+        const mm = kit.blocks.moe.gather_qmm_nax;
+        const gate = native.gate_up;
+        const down = native.down;
+        const want = try g.adopt((try mm.sortedGateUpFused(in, row, try g.reshape(gate.w, &shape), try g.reshape(gate.scales, &shape), try g.reshape(gate.biases, &shape), ids, table, limit, 4, 64, false, true, g.s)) orelse return error.Declined);
+        const ref = try g.adopt((try mm.sortedGatherPrompt(want, down.w, down.scales, down.biases, ids, 4, 64, false, true, g.s)) orelse return error.Declined);
+        for ([_]bool{ false, true }) |on| {
+            single.teams = on;
+            const before = .{ single.streamed_calls, single.team_calls };
+            const act = (try single.sorted(&g, false, in, pair, ids, row, table, limit)) orelse return error.Declined;
+            const got = (try single.sorted(&g, false, act, banks.down, ids, null, table, 0)) orelse return error.Declined;
+            try t.expectEqualSlices(u16, try tk.words(&g, want), try tk.words(&g, act));
+            try t.expectEqualSlices(u16, try tk.words(&g, ref), try tk.words(&g, got));
+            const teams = [2]bool{ on and rows >= 18 and rows <= 30, on and rows >= 18 and rows <= 45 };
+            const one = rows >= 42 and rows <= 192;
+            try t.expectEqual(before[0] + @intFromBool(one and !teams[0]) + @intFromBool(one and !teams[1]), single.streamed_calls);
+            try t.expectEqual(before[1] + @intFromBool(teams[0]) + @intFromBool(teams[1]), single.team_calls);
+        }
+    };
+}
+
+/// The stable sort of `ids` by expert: where each slot went, the experts in order, the row of each place.
+fn sortedOnHost(a: std.mem.Allocator, ids: []const u32, experts_n: usize) ![3][]u32 {
+    var out: [3][]u32 = undefined;
+    for (&out) |*o| o.* = try a.alloc(u32, ids.len);
+    var at: u32 = 0;
+    for (0..experts_n) |e| for (ids, 0..) |id, i| if (id == e) {
+        out[0][i] = at;
+        out[1][at] = id;
+        out[2][at] = @intCast(i / topk);
+        at += 1;
+    };
+    return out;
+}
+
+test "hy41_tp gpu experts: a prompt's picks are sorted the same by both scans of the kit, from one block of slots to 544" {
+    if (!kit.mlx.metalKernelsAvailable() or kit.mlx.noGpuBackend() or kit.mlx.virtualGpu()) return error.SkipZigTest;
+    const route = kit.blocks.moe.verify_kernels;
+    defer route.scan_wide = false;
+    var prng = std.Random.DefaultPrng.init(0x5CA7);
+    const rng = prng.random();
+    try t.expect(route.scanWideServes(512) and route.scanWideServes(384) and !route.scanWideServes(500) and !route.scanWideServes(1024));
+    for ([_]usize{ 128, 384, 512 }) |experts_n| for ([_]usize{ 33, 385, 500, 512, 513, 905, 1810, 2048, 4096, 8704 }) |rows| {
+        if (experts_n != 512 and rows > 2048) continue;
+        var g = l.Graph.init(t.allocator, tk.stream());
+        defer g.deinit();
+        const ids = try t.allocator.alloc(u32, rows * topk);
+        defer t.allocator.free(ids);
+        // Half of the slots on a few experts, the last one among them, as real routes are uneven.
+        for (ids) |*id| id.* = @intCast(if (rng.boolean()) experts_n - 1 - rng.uintLessThan(usize, 5) else rng.uintLessThan(usize, experts_n));
+        const want = try sortedOnHost(t.allocator, ids, experts_n);
+        defer for (want) |x| t.allocator.free(x);
+        const input = try g.fromSlice(u32, ids, &.{@intCast(ids.len)});
+        for ([_]bool{ false, true }) |wide| {
+            errdefer std.debug.print("{d} experts, {d} rows, wide {}\n", .{ experts_n, rows, wide });
+            route.scan_wide = wide;
+            var got = (try route.moePrefillRoutePack(g.s, input, topk, @intCast(experts_n))) orelse return error.Declined;
+            defer got.deinit();
+            for ([_]l.Array{ got.inverse, got.sorted, got.lhs }, want) |x, y| {
+                try kit.mlx_ops.eval(x);
+                try t.expectEqualSlices(u32, y, kit.mlx.mlx_array_data_uint32(x).?[0..y.len]);
+            }
+        }
+    };
+}
+
+test "hy41_tp gpu experts: a prompt's rows keep their words with the products made beside the router" {
+    try tk.needNax();
+    var b = try Block.init(4);
+    defer b.host.deinit();
+    const most = 700;
+    const h = try b.host.normal(most * hidden, 1);
+    const ids = try picks(&b.host, most, bank);
+    const wts = try b.host.alloc(f32, most * topk);
+    for (wts) |*v| v.* = 0.1 + 0.3 * b.host.prng.random().float(f32);
+    for ([_]usize{ round_rows, round_rows + 1, 500, most }) |rows| {
+        var g = l.Graph.init(t.allocator, tk.stream());
+        defer g.deinit();
+        const w = try b.weights(&g);
+        const r: c_int = @intCast(rows);
+        const x = try tk.bf16Array(&g, h[0 .. rows * hidden], &.{ r, hidden });
+        const picks_ref: experts.Route = .{
+            .ids = try g.fromSlice(u32, ids[0 .. rows * topk], &.{ r, topk }),
+            .weights = try g.fromSlice(f32, wts[0 .. rows * topk], &.{ r, topk }),
+        };
+        const mid = (try experts.joined(&g, &w, try w.latent.times(&g, x, 8), try w.shared.times(&g, x, 8), picks_ref, false)) orelse return error.Declined;
+        const want = try tk.words(&g, try w.close.times(&g, mid, 8));
+        try t.expectEqualSlices(u16, want, try some(&g, &w, h, ids, wts, 0, rows, false));
+    }
+}
+
+test "hy41_tp gpu latent sum: the latent rows and the inner numbers apart have the words they have in one launch" {
+    try tk.needNax();
+    var b = try Block.init(4);
+    defer b.host.deinit();
+    const most = 700;
+    const h = try b.host.normal(most * hidden, 1);
+    const ids = try picks(&b.host, most, bank);
+    const wts = try b.host.alloc(f32, most * topk);
+    for (wts) |*v| v.* = 0.1 + 0.3 * b.host.prng.random().float(f32);
+    // Plans, and the sorted gathers past them.
+    for ([_]usize{ least, 116, round_rows, round_rows + 1, most }) |rows| {
+        errdefer std.debug.print("{d} rows\n", .{rows});
+        var g = l.Graph.init(t.allocator, tk.stream());
+        defer g.deinit();
+        const w = try b.weights(&g);
+        const r: c_int = @intCast(rows);
+        const x = try tk.bf16Array(&g, h[0 .. rows * hidden], &.{ r, hidden });
+        const to: experts.Route = .{
+            .ids = try g.fromSlice(u32, ids[0 .. rows * topk], &.{ r, topk }),
+            .weights = try g.fromSlice(f32, wts[0 .. rows * topk], &.{ r, topk }),
+        };
+        const both = (try experts.joined(&g, &w, try w.latent.times(&g, x, 8), try w.shared.times(&g, x, 8), to, false)) orelse return error.Declined;
+        const got = (try experts.latentHalf(&g, &w, w.shared, x, to, false)) orelse return error.Declined;
+        const inner = try tk.words(&g, try g.sliceAxis(both, 1, k, k + n));
+        try t.expectEqualSlices(u16, try tk.words(&g, try g.sliceAxis(both, 1, 0, k)), try tk.words(&g, got[0]));
+        for (got[1..]) |x_inner| try t.expectEqualSlices(u16, inner, try tk.words(&g, x_inner));
     }
 }
 

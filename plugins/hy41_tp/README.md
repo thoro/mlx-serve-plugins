@@ -97,9 +97,11 @@ Both logs say `hy41_tp: kernels on; drafter on`. `--no-mtp` on the first Mac tur
 
 ### Prompt passes
 
-A pass of 960 rows and more runs in two halves, and up to 2,560 rows both read the experts in one launch. `HY41TP_READ_ONCE=0` on either Mac gives each half
-its own launch again, on both, and passes are cut from 1,536 rows on only; the log then says so. Each half keeps its attention, router and last expert product. If a kernel declines, the
-halves launch their experts apart, with the same order of sums on the link.
+An ordinary single prompt pass of 960 rows or more runs in two halves. Both halves read the experts in one launch, including a short
+tail merged into the widest pass. If a peer supports the joint launch only through 2,560 rows, both keep that upper limit.
+`HY41TP_READ_ONCE=0` on either Mac gives each half its own launch again on both Macs and raises the threshold for halves to 1,536 rows.
+Each half keeps its attention, router and last expert product. If a kernel declines, the halves launch their experts apart, with
+the agreed order of sums on the link.
 
 The sorted experts of a prompt read the weights in the same 64-input blocks as the rounds. Where a load holds the experts twice, `HY41TP_PROMPT_BLOCKS=0` goes
 back to the other copy; each Mac decides for itself. Words stay the same with both.

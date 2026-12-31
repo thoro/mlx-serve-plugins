@@ -157,25 +157,59 @@ pub const header = edits(mm.NAX_HEADER, &.{
     .{ 2, "q.params((kb * G::kBK + col + g * kGV) / Q::kGroup)", "q.params(((kb * G::kBK + col + g * kGV) / (64 * HY_TB)) * (32 * HY_TB) + ((kb * G::kBK + col + g * kGV) / 64) % HY_TB)" },
 });
 
-fn Readers(comptime tb: c_int) type {
-    return struct {
-        const prefix = std.fmt.comptimePrint("#define HY_TB {d}\n", .{tb});
-        var pair_kernel: l.Kernel = .{
-            .name = "hy41tp_blocks_sorted_pair" ++ std.fmt.comptimePrint("{d}", .{tb}),
-            .inputs = &.{ "x", "w", "scales", "biases", "up_w", "up_scales", "up_biases", "tiles", "tile_count", "params", "sigtab", "rmap", "gsc", "usc", "row_wt" },
-            .outputs = &.{"y"},
-            .header = prefix ++ header ++ source("kernels/moe/gather_qmm_nax_mapped_header.metal"),
-            .body = "typedef bfloat T;\n" ++ source("kernels/moe/gather_qmm_nax_mapped.metal"),
-        };
-        var sorted_kernel: l.Kernel = .{
-            .name = "hy41tp_blocks_sorted_down" ++ std.fmt.comptimePrint("{d}", .{tb}),
-            .inputs = &.{ "x", "w", "scales", "biases", "tiles", "tile_count", "params" },
-            .outputs = &.{"y"},
-            .header = prefix ++ header,
-            .body = "typedef bfloat T;\n" ++ source("kernels/moe/gather_qmm_nax.metal"),
-        };
-    };
+// The kit unpacks a 4-bit weight at a time: shift, mask, to a float, scale and bias. Here two codes of a packed word are the two halves of a half2 as
+// they lie: a code in the lowest bits of a half's mantissa is code * 2^-24, four bits higher code * 2^-20. The product with the scale stays exact, so
+// scale * code + bias is rounded once, as the kit's, to the same word.
+const halves_header = edits(header, &.{.{
+    1,
+    \\    STEEL_PRAGMA_UNROLL
+    \\    for (short i = 0; i < kWords; i++) {
+    \\      if (col + i * kPer < k_valid) {
+    \\        vec<WT, kPer> v;
+    \\        STEEL_PRAGMA_UNROLL
+    \\        for (short j = 0; j < kPer; j++) {
+    \\          v[j] = Q::dq(p[i / kWPG], (raw[i] >> (kBits * j)) & kMask);
+    \\        }
+    \\        *(threadgroup vec<WT, kPer>*)(dst + i * kPer) = v;
+    \\      }
+    \\    }
+    ,
+    \\    static_assert(kBits == 4, "codes of 4 bits");
+    \\    STEEL_PRAGMA_UNROLL
+    \\    for (short i = 0; i < kWords; i++) {
+    \\      if (col + i * kPer >= k_valid) continue;
+    \\      const uint low = raw[i], high = raw[i] >> 8;
+    \\      const half2 a = as_type<half2>(low & 0x000f000fu), b = as_type<half2>(low & 0x00f000f0u);
+    \\      const half2 c = as_type<half2>(high & 0x000f000fu), d = as_type<half2>(high & 0x00f000f0u);
+    \\      const float s0 = p[i / kWPG].s * 0x1p24f, s1 = p[i / kWPG].s * 0x1p20f, o = p[i / kWPG].b;
+    \\      vec<WT, 8> v;
+    \\      v[0] = WT(s0 * float(a.x) + o); v[1] = WT(s1 * float(b.x) + o); v[2] = WT(s0 * float(c.x) + o); v[3] = WT(s1 * float(d.x) + o);
+    \\      v[4] = WT(s0 * float(a.y) + o); v[5] = WT(s1 * float(b.y) + o); v[6] = WT(s0 * float(c.y) + o); v[7] = WT(s1 * float(d.y) + o);
+    \\      *(threadgroup vec<WT, 8>*)(dst + i * 8) = v;
+    \\    }
+}});
+
+comptime {
+    std.debug.assert(tile_inputs == 64); // one group a row of a block: HY_TB is 1
 }
+
+const Readers = struct {
+    const prefix = "#define HY_TB 1\n" ++ halves_header;
+    var pair_kernel: l.Kernel = .{
+        .name = "hy41tp_blocks_sorted_pair_halves",
+        .inputs = &.{ "x", "w", "scales", "biases", "up_w", "up_scales", "up_biases", "tiles", "tile_count", "params", "sigtab", "rmap", "gsc", "usc", "row_wt" },
+        .outputs = &.{"y"},
+        .header = prefix ++ source("kernels/moe/gather_qmm_nax_mapped_header.metal"),
+        .body = "typedef bfloat T;\n" ++ source("kernels/moe/gather_qmm_nax_mapped.metal"),
+    };
+    var sorted_kernel: l.Kernel = .{
+        .name = "hy41tp_blocks_sorted_down_halves",
+        .inputs = &.{ "x", "w", "scales", "biases", "tiles", "tile_count", "params" },
+        .outputs = &.{"y"},
+        .header = prefix,
+        .body = "typedef bfloat T;\n" ++ source("kernels/moe/gather_qmm_nax.metal"),
+    };
+};
 
 // The kit's guards are private. Exercise them through its public reader, comparing a small generated
 // bank against the new reader once per specialization. No part of a model or its graph is cached.
@@ -227,6 +261,14 @@ pub fn sorted(g: *Graph, only: bool, x: Array, w: l.Packed, ids: Array, row: ?Ar
     const n = if (paired) @divExact(width, 2) else width;
     const k = kit.mlx_ops.shape(x)[2];
     const m = kit.mlx_ops.shape(ids)[0];
+    if (teams and teamsAt(m, e, k, n, paired)) {
+        team_calls += 1;
+        return try tiled(g, .{ .kernel = &team_kernel, .rows = 32, .outputs = 128, .line = 0 }, x, w, ids, row, table, limit);
+    }
+    if (streamsAt(m, e, k, n)) {
+        streamed_calls += 1;
+        return try tiled(g, .{ .kernel = &stream_kernel, .rows = stream_rows }, x, w, ids, row, table, limit);
+    }
     const p = mm.plan(m, e, k, n, paired);
     const key: Check = .{ .plan = p, .paired = paired, .tb = if (only) groups(k) else 1, .align_k = @rem(k, p.bk) == 0, .align_n = @rem(n, 64) == 0, .limit = limit };
     const ok = checked.get(key) orelse blk: {
@@ -243,6 +285,156 @@ pub fn sorted(g: *Graph, only: bool, x: Array, w: l.Packed, ids: Array, row: ?Ar
     return try launch(g, x, w, ids, row, table, limit, key);
 }
 
+/// Launches with one unpacked weight tile a group. Other widths unpack in pairs on the kit's plan.
+pub var streamed_calls: usize = 0;
+
+/// The release's 512-expert banks can stream the widest chunk plus a tail strictly shorter
+/// than TAIL_MERGE_MAX. Keep the original timing range for other banks.
+fn streamsAt(m: c_int, e: c_int, k: c_int, n: c_int) bool {
+    const experts = @import("experts.zig");
+    const rows = @divTrunc(m, e);
+    const wide = e == 512 and m <= (experts.max_rows - 1) * experts.topk;
+    return tile_inputs == 64 and @rem(k, 128) == 0 and @rem(n, 64) == 0 and rows >= 28 and (rows <= 128 or wide);
+}
+/// Rows of a tile.
+const stream_rows = 96;
+
+test "hy41_tp prompt tiles: one weight tile a group from 28 slots an expert through the last merged tail" {
+    const t = std.testing;
+    for ([_]struct { c_int, bool }{
+        .{ 385, false }, .{ 895, false }, .{ 896, true },   .{ 2048, true }, .{ 4096, true },
+        .{ 4127, true }, .{ 4128, true }, .{ 4200, true },  .{ 4528, true }, .{ 4607, true },
+        .{ 8192, true }, .{ 8703, true }, .{ 8704, false },
+    }) |c| {
+        const m = 16 * c[0];
+        try t.expectEqual(c[1], streamsAt(m, 512, 1536, 768));
+        try t.expectEqual(c[1], streamsAt(m, 512, 768, 1536));
+        if (c[0] >= 4127) {
+            try t.expect(!teamsAt(m, 512, 1536, 768, true));
+            try t.expect(!teamsAt(m, 512, 768, 1536, false));
+        }
+    }
+    try t.expect(streamsAt(128 * 256, 256, 1536, 768));
+    try t.expect(!streamsAt(129 * 256, 256, 1536, 768));
+    try t.expect(!streamsAt(16 * 4200, 512, 1600, 768) and !streamsAt(16 * 4200, 512, 1536, 760));
+    // The grid the kit's plan has: 32 tiles a line, or the outputs in a line.
+    try t.expectEqual(l.Grid{ .grid = .{ 32 * 32, 2 * 24 * 32, 2 }, .group = 32, .tall = 2, .deep = 2 }, tileGrid(1000, 1536, 32, 64, 64));
+    try t.expectEqual(l.Grid{ .grid = .{ 24 * 32, 2 * 1000, 3 }, .group = 32, .tall = 2, .deep = 3 }, tileGrid(1000, 1536, 0, 96, 64));
+}
+
+test "hy41_tp gpu prompt tiles: 4200 rows stream both products with the words of the sorted blocks" {
+    const t = std.testing;
+    const tk = @import("testkit.zig");
+    const timing = @import("timing.zig");
+    const route = kit.blocks.moe.verify_kernels;
+    const topk = @import("experts.zig").topk;
+    try tk.needNax();
+    var g = Graph.init(t.allocator, mlx.gpuStream());
+    defer g.deinit();
+    const rows = 4200;
+    const slots = rows * topk;
+    var prng = std.Random.DefaultPrng.init(42);
+    const picks = try g.a.alloc([topk]u32, rows);
+    defer g.a.free(picks);
+    _ = timing.picks(prng.random(), picks, rows);
+    const ids = try g.fromSlice(u32, @as([*]const u32, @ptrCast(picks.ptr))[0..slots], &.{slots});
+    const was_wide = route.scan_wide;
+    defer route.scan_wide = was_wide;
+    route.scan_wide = true;
+    var by = (try route.moePrefillRoutePack(g.s, ids, topk, 512)) orelse return error.Declined;
+    defer by.deinit();
+    const table = try kit.blocks.hc.hc_prefill.sigmoidTable(g.s);
+    var x = try timing.normal(&g, &.{ rows, 1, 1536 }, .bfloat16, 0.4);
+    const was_teams = teams;
+    defer teams = was_teams;
+    teams = true;
+    for ([_]bool{ true, false }) |paired| {
+        const k: c_int = if (paired) 1536 else 768;
+        const n: c_int = if (paired) 768 else 1536;
+        const limit: c_int = if (paired) 10 else 0;
+        const row = if (paired) by.lhs else null;
+        // Both readers see the same random blocks. Call the old sorted kernel directly.
+        const w = try timing.matrix(&g, &.{ 512, 1536 }, k, 4);
+        const want = try launch(&g, x, w, by.sorted, row, table, limit, .{
+            .plan = mm.plan(slots, 512, k, n, paired),
+            .paired = paired,
+            .tb = 1,
+            .align_k = true,
+            .align_n = true,
+            .limit = limit,
+        });
+        const before = .{ streamed_calls, team_calls };
+        x = (try sorted(&g, true, x, w, by.sorted, row, table, limit)) orelse return error.Declined;
+        try t.expectEqualSlices(u16, try tk.words(&g, want), try tk.words(&g, x));
+        try t.expectEqual(before[0] + 1, streamed_calls);
+        try t.expectEqual(before[1], team_calls);
+    }
+}
+
+/// Whether a prompt's sorted experts with few rows each run in tiles of 32 rows by 128 outputs that stage their rows once, codes in pairs. The kit's
+/// plan has 64 rows by 64 outputs there and reads the rows again for every 32 outputs. Same words. Set by a trial alone.
+pub var teams = false;
+/// Launches that did.
+pub var team_calls: usize = 0;
+
+/// From 385 rows of a prompt, below which the rounds' kernel runs, to 640 for gate and up and to 960 for down, which wins there over the one weight
+/// tile a group, too. Wider ones lose: a tile of 32 rows reads its weights again for every 32 rows of an expert.
+fn teamsAt(m: c_int, e: c_int, k: c_int, n: c_int, gated: bool) bool {
+    return tile_inputs == 64 and @rem(k, 64) == 0 and @rem(n, 128) == 0 and m >= 12 * e and m <= @as(c_int, if (gated) 20 else 30) * e;
+}
+
+test "hy41_tp prompt tiles: rows staged once from 385 rows on, for gate and up to 640, for down to 960" {
+    const t = std.testing;
+    for ([_]struct { c_int, bool, bool }{ .{ 383, false, false }, .{ 385, true, true }, .{ 640, true, true }, .{ 641, false, true }, .{ 960, false, true }, .{ 961, false, false }, .{ 2048, false, false } }) |c| {
+        try t.expectEqual(c[1], teamsAt(16 * c[0], 512, 1536, 768, true));
+        try t.expectEqual(c[2], teamsAt(16 * c[0], 512, 768, 1536, false));
+    }
+    try t.expect(!teamsAt(16 * 512, 512, 1536, 800, true) and !teamsAt(16 * 512, 512, 1568, 768, true));
+    // The outputs in a line, twelve groups of four times 32 threads for each tile.
+    try t.expectEqual(l.Grid{ .grid = .{ 12 * 32, 4 * 1000, 1 }, .group = 32, .tall = 4, .deep = 1 }, tileGrid(1000, 1536, 0, 32, 128));
+}
+
+var stream_kernel: l.Kernel = .{
+    .name = "hy41tp_expert_stream",
+    .inputs = &.{ "x", "w", "scales", "biases", "tiles", "tile_count", "sigtab", "rmap" },
+    .outputs = &.{"y"},
+    .header = "#define HY_TB 1\n" ++ halves_header ++ source("kernels/moe/gather_qmm_nax_mapped_header.metal") ++ @embedFile("kernels/expert_feed.metal"),
+    .body = @embedFile("kernels/expert_stream.metal"),
+};
+
+var team_kernel: l.Kernel = .{
+    .name = "hy41tp_expert_team",
+    .inputs = &.{ "x", "w", "scales", "biases", "tiles", "tile_count", "sigtab", "rmap" },
+    .outputs = &.{"y"},
+    .header = "#define HY_TB 1\n" ++ halves_header ++ source("kernels/moe/gather_qmm_nax_mapped_header.metal") ++ @embedFile("kernels/expert_held.metal"),
+    .body = @embedFile("kernels/expert_team.metal"),
+};
+
+/// Our own launches: tiles of `rows` rows by `outputs` outputs, `line` tiles in a line of the grid; 0: the outputs in a line.
+const Tiled = struct { kernel: *l.Kernel, rows: c_int, outputs: c_int = 64, line: c_int = 32 };
+
+fn tiled(g: *Graph, form: Tiled, x: Array, w: l.Packed, ids: Array, row: ?Array, table: Array, limit: c_int) !Array {
+    const e, const width, _ = kit.mlx_ops.shape(w.w)[0..3].*;
+    const n = if (row != null) @divExact(width, 2) else width;
+    const m = kit.mlx_ops.shape(ids)[0];
+    const t = try mm.scanTiles(ids, m, e, form.rows, g.s);
+    defer t.deinit();
+    const ints = [_]l.Int{ .{ "K", kit.mlx_ops.shape(x)[2] }, .{ "N", n }, .{ "GATED", @intFromBool(row != null) }, .{ "LIMIT", limit }, .{ "BM", form.rows }, .{ "GX", form.line } };
+    // The down pass has its rows sorted already and does not read `rmap`.
+    const args = [_]Array{ x, w.w, w.scales, w.biases, t.tiles, t.count, table, row orelse ids };
+    return (try l.launch(g, form.kernel, &args, tileGrid(t.max_tiles, width, form.line, form.rows, form.outputs), &ints, 1, .{.{ &.{ m, 1, n }, .bfloat16 }}))[0];
+}
+
+/// A group of threads for each of `most` tiles of `bm` rows and each `outputs` of `width`, `gx` tiles in a line; 0: the outputs in a line.
+fn tileGrid(most: c_int, width: c_int, gx: c_int, bm: c_int, outputs: c_int) l.Grid {
+    const cols = @divTrunc(width + outputs - 1, outputs);
+    const side = @divExact(outputs, 32);
+    const wide = if (gx == 0) cols else gx;
+    const tall = if (gx == 0) most else @divTrunc(most + gx - 1, gx) * cols;
+    const deep = @divExact(bm, 32);
+    return .{ .grid = .{ wide * 32, tall * side, deep }, .group = 32, .tall = side, .deep = deep };
+}
+
 // As the kit's mmConfig for affine 4-bit prompt calls. A paired bank has the up half behind the gate.
 fn launch(g: *Graph, x: Array, w: l.Packed, ids: Array, row: ?Array, table: Array, limit: c_int, key: Check) !Array {
     const p = key.plan;
@@ -252,11 +444,7 @@ fn launch(g: *Graph, x: Array, w: l.Packed, ids: Array, row: ?Array, table: Arra
     const m = kit.mlx_ops.shape(ids)[0];
     const t = try mm.scanTiles(ids, m, e, p.bm, g.s);
     defer t.deinit();
-    const cols = @divTrunc(width + 63, 64);
-    const gx = if (p.gx == 0) cols else p.gx;
-    const gy = if (p.gx == 0) t.max_tiles else @divTrunc(t.max_tiles + gx - 1, gx) * cols;
-    const z = @divExact(p.bm, 32);
-    const at: l.Grid = .{ .grid = .{ gx * 32, gy * 2, z }, .group = 32, .tall = 2, .deep = z };
+    const at = tileGrid(t.max_tiles, width, p.gx, p.bm, 64);
     const ints = [_]l.Int{
         .{ "GS", 64 },                                      .{ "BITS", 4 },                                   .{ "MX", 0 },    .{ "SCHED", @intFromBool(p.sched == .db) },
         .{ "ALIGN_N", @intFromBool(@rem(width, 64) == 0) }, .{ "ALIGN_K", @intFromBool(@rem(k, p.bk) == 0) }, .{ "BM", p.bm }, .{ "BK", p.bk },
@@ -267,10 +455,10 @@ fn launch(g: *Graph, x: Array, w: l.Packed, ids: Array, row: ?Array, table: Arra
         const params = try g.fromSlice(i32, &.{ width, k, n }, &.{3});
         const args = [_]Array{ x, w.w, w.scales, w.biases, w.w, w.scales, w.biases, t.tiles, t.count, params, table, map, table, table, mm.wtArg(.{}) };
         const both = ints ++ [_]l.Int{ .{ "EPI", limit + 1 }, .{ "ESC", 0 }, .{ "WEIGHTED", 0 } };
-        return (try l.launch(g, if (key.tb == 1) &Readers(1).pair_kernel else &Readers(tile_inputs / 64).pair_kernel, &args, at, &both, 1, out))[0];
+        return (try l.launch(g, &Readers.pair_kernel, &args, at, &both, 1, out))[0];
     }
     const params = try g.fromSlice(i32, &.{ width, k }, &.{2});
-    return (try l.launch(g, if (key.tb == 1) &Readers(1).sorted_kernel else &Readers(tile_inputs / 64).sorted_kernel, &.{ x, w.w, w.scales, w.biases, t.tiles, t.count, params }, at, &ints, 1, out))[0];
+    return (try l.launch(g, &Readers.sorted_kernel, &.{ x, w.w, w.scales, w.biases, t.tiles, t.count, params }, at, &ints, 1, out))[0];
 }
 
 test "hy41_tp few rows: whole rank tiles cover every slot and leave other input strides alone" {

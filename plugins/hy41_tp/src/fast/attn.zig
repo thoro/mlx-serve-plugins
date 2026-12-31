@@ -6,7 +6,7 @@ const std = @import("std");
 const kit = @import("mlx_serve");
 const l = @import("launch.zig");
 const order = @import("../rows.zig");
-const forms = @import("../forms.zig");
+const keys = @import("keys.zig");
 
 const Array = l.Array;
 const Graph = l.Graph;
@@ -42,6 +42,8 @@ pub const Call = struct {
     /// The rows' rotary angles F32 `[R, 64]`: 32 cosines, then 32 sines.
     angles: Array,
     kv_b: l.Packed,
+    /// `keys.rowsOf` it, where a load made them. Those of one row's own form (`alone`) stay with the codes.
+    keys: ?Array = null,
     /// The users' KV rows, BF16 `[.., rows, 576]`.
     kv: []const Array,
     rows: []const Row,
@@ -118,11 +120,25 @@ pub fn userEnd(rows: []const Row, at: usize) usize {
     return end;
 }
 
-var absorb_kernel: l.Kernel = .{
+pub var absorb_kernel: l.Kernel = .{
     .name = "hy41tp_absorb",
     .inputs = &.{ "q", "w", "s", "b", "rot" },
     .outputs = &.{"out"},
     .body = @embedFile("kernels/absorb.metal"),
+    .header = nax_header,
+};
+
+pub var absorb_four_kernel: l.Kernel = .{
+    .name = "hy41tp_absorb_four",
+    .inputs = &.{ "q", "w", "s", "b", "rot" },
+    .outputs = &.{"out"},
+    .body = blk: {
+        @setEvalBranchQuota(200_000);
+        const base = @embedFile("kernels/absorb.metal");
+        const start = std.mem.indexOf(u8, base, "threadgroup bfloat piece").?;
+        const end = std.mem.indexOf(u8, base, "constexpr auto desc").?;
+        break :blk base[0..start] ++ @embedFile("kernels/absorb_four.metal") ++ "\n" ++ base[end..];
+    },
     .header = nax_header,
 };
 
@@ -181,15 +197,17 @@ pub fn absorbed(g: *Graph, q: Array, angles: Array, kv_b: l.Packed, sinks: Array
 }
 
 /// The queries in the KV rows' space, BF16 `[R, H, 576]`.
-fn absorb(g: *Graph, c: *const Call, r: c_int, h: c_int) !Array {
+pub fn absorb(g: *Graph, c: *const Call, r: c_int, h: c_int) !Array {
     const args = [_]Array{ c.q, c.kv_b.w, c.kv_b.scales, c.kv_b.biases, c.angles };
     const shape = [_]c_int{ r, h, row_width };
     if (vectorParts(c, r, h)) |parts| {
         const y = try l.launch(g, &absorb_vec_kernel, &args, .{ .grid = .{ parts * 256, h, 1 }, .group = 256 }, &.{ .{ "PC", parts }, .{ "ROWS", 1 } }, 1, .{.{ &shape, .bfloat16 }});
         return y[0];
     }
+    if (c.keys) |w| if (try keys.absorb(g, w, c.q, c.angles, h)) |y| return y;
     const at: l.Grid = .{ .grid = .{ latent / 64 * 64, h, @divTrunc(r + 15, 16) }, .group = 64 };
-    const out = try l.launch(g, &absorb_kernel, &args, at, &.{}, 1, .{.{ &shape, .bfloat16 }});
+    const kernel = if (r > 1) &absorb_four_kernel else &absorb_kernel;
+    const out = try l.launch(g, kernel, &args, at, &.{}, 1, .{.{ &shape, .bfloat16 }});
     return out[0];
 }
 
@@ -257,7 +275,7 @@ pub fn partials(g: *Graph, c: *const Call, q: Array, r: c_int, h: c_int) anyerro
     const groups: c_int = if (c.picks) |p| kit.mlx_ops.shape(p)[1] else 0;
     const wide = @divExact(h, 16);
     var s = cut(c.rows.len, most + @as(usize, @intCast(groups)) * group);
-    if (c.large and c.kv.len > 1 and r <= decode_rows and forms.on(.few_splits)) s = fewer(@max(c.round, c.rows.len), @intCast(wide), s);
+    if (c.large and c.kv.len > 1 and r <= decode_rows) s = fewer(@max(c.round, c.rows.len), @intCast(wide), s);
     const meta = try facts(g, c.rows);
     const args = inputs(c, q, c.picks orelse meta, meta);
     const at: l.Grid = .{ .grid = .{ wide * 32 * s.simdgroups, l.filled(r, wide * s.splits, l.gpuCores()), s.splits }, .group = 32 * s.simdgroups };
@@ -370,12 +388,20 @@ pub fn attendBy(g: *Graph, c: *const Call, read: *const Read) !?Array {
     return try join(g, c, try read(g, c, c.absorbed orelse try absorb(g, c, r, h), r, h), r, h);
 }
 
+/// Tests exercise the per-call reference on the same inputs as the batched kernel, in the batch's `fewer` splits: another cut rounds otherwise.
+pub var refuse_batch = false;
+
 /// `attend` of calls beside each other, whose heads are the same: every stage of all of them behind one barrier. MLX walks a layer of so many users
 /// depth first and encoded one call behind the other. The caches' appends go before the first read, or they would stand between two.
 /// False, and nothing in `outs`, where `refusal` names a reason for one of them.
 pub fn attendTogether(g: *Graph, calls: []Call, outs: []Array) !bool {
     var caches: usize = 0;
     var rows: usize = 0;
+    if (@import("builtin").is_test and refuse_batch) {
+        for (calls) |*c| rows += c.rows.len;
+        for (calls) |*c| c.round = rows;
+        return false;
+    }
     for (calls) |*c| {
         if (refusal(g.s, c) != null) return false;
         caches += c.kv.len;
@@ -409,7 +435,7 @@ fn join(g: *Graph, c: *const Call, p: [3]Array, r: c_int, h: c_int) !Array {
     // Every threadgroup of a head joins all of its splits for itself, so one takes the head's 256 outputs and shares that work among 8 simdgroups.
     const nsg = 8;
     const at: l.Grid = .{ .grid = .{ value, h, @divTrunc(r + 15, 16) }, .group = 32 * nsg };
-    if (c.large and c.kv.len > 1 and r > 8 and r <= decode_rows and forms.on(.short_path)) {
+    if (c.large and c.kv.len > 1 and r > 8 and r <= decode_rows) {
         const splits = kit.mlx_ops.shape(p[1])[2];
         // Limit the compiled texts to the splits of long chats and those chosen by fewer.
         if (splits == 1 or splits == 2 or splits == 4 or splits == 16) {
@@ -485,7 +511,7 @@ pub fn kvRows(g: *Graph, x: Array, norm: Array, angles: Array, eps: f32, large: 
     const sh = kit.mlx_ops.shape(x);
     const alone = sh[0] == 1;
     // From 17 rows on, more than one user's round has. Timed at 28 and 98.
-    const wide = large and sh[0] > 16 and sh[0] <= 384 and forms.on(.short_path);
+    const wide = large and sh[0] > 16 and sh[0] <= 384;
     const at: l.Grid = if (alone or wide) .{ .grid = .{ sh[0] * 256, 1, 1 }, .group = 256 } else .{ .grid = .{ sh[0] * 32, 1, 1 }, .group = 32 };
     const out = try l.launch(g, if (alone) &row_one_kernel else if (wide) &row_wide_kernel else &row_kernel, &.{ x, norm, angles, try g.fromSlice(f32, &.{eps}, &.{1}) }, at, &.{}, 1, .{.{ sh, .bfloat16 }});
     return out[0];

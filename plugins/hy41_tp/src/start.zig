@@ -1,7 +1,7 @@
 //! One request's plain step waits for the GPU once, and the first `layers` layers of the next one run behind it, from the pick on the GPU: while its
-//! queue runs empty the next hand-over begins about 0.2 ms late. `HY41TP_START=0` switches it off.
+//! queue runs empty the next hand-over begins about 0.2 ms late.
 //!
-//! It changes the order of the link's calls, so both ranks do it or neither (`Rounds.agreed`). `E`: the tables' rows (gather), `S`: a layer's two
+//! The two ranks use the same build and submit the same link calls. `E`: the tables' rows (gather), `S`: a layer's two
 //! sums, `H`: the pick (gather).
 //!   off:                   E S0 S1 .. H | wait | E S0 S1 .. H
 //!   with N layers begun:   SN .. H E' S0' .. S(N-1)' | wait | SN .. H E' S0' .. S(N-1)'     (': of the next step)
@@ -19,39 +19,11 @@ const mlx = kit.mlx;
 const A = mlx.mlx_array;
 
 /// Whether the server this library is built for asks the drafter for plain steps (`plain_rounds`). Without that they come as forwards, which
-/// begin nothing: it is then off whatever is set, and the ranks do not ask each other about it.
+/// begin nothing: these servers cannot start the next step early.
 pub const hooked = @hasField(kit.abi.plugin.NativeDrafter, "plain_rounds");
 
 /// Whether that server also hands its sampler to a step (`Forward.sampler`).
 pub const samples = hooked and @hasField(kit.abi.plugin.NativeDrafter, "plain_sampled");
-
-var setting: ?bool = null;
-
-/// On unless `text` says otherwise: `4` is on too, as builds before 0.3.11 had it, anything else is off. Never on a server without the hook.
-pub fn parse(text: ?[]const u8, with_hook: bool) bool {
-    return with_hook and if (text) |t| std.mem.eql(u8, t, "4") else true;
-}
-
-/// What the load says of the value `text`; null where it is on.
-pub fn note(text: ?[]const u8) ?[]const u8 {
-    if (parse(text, true)) return null;
-    if (std.mem.eql(u8, text.?, "0")) return "HY41TP_START is 0: no plain step begins early";
-    return "HY41TP_START has an unknown value, which counts as 0: no plain step begins early. Unset or 4 is on, 0 is off";
-}
-
-pub fn read() ?[]const u8 {
-    return if (std.c.getenv("HY41TP_START")) |v| std.mem.span(v) else null;
-}
-
-pub fn on() bool {
-    if (setting == null) setting = parse(read(), hooked);
-    return setting.?;
-}
-
-/// For tests; null reads the variable again.
-pub fn set(early: ?bool) void {
-    setting = early;
-}
 
 /// Whether the server that loaded this library asks for plain steps. Only what it does tells: one older than `plain_rounds` reads past the field,
 /// and nothing it hands to a load names its version. It sends each plain step as a forward.
@@ -77,22 +49,6 @@ const Forward = kit.abi.plugin.Forward;
 /// Whether `f` is a prompt's, as far as the server says it: the call of an older one ends before the field.
 fn ofPrompt(f: *const Forward) bool {
     return f.size >= @offsetOf(Forward, "prefill") + @sizeOf(bool) and f.prefill;
-}
-
-var draws: ?bool = null;
-
-/// Whether sampled requests' plain steps begin early too, where the greedy ones do: unless `HY41TP_SAMPLED=0`. Asked at the load.
-pub fn sampled() bool {
-    return draws orelse parseSampled(if (std.c.getenv("HY41TP_SAMPLED")) |v| std.mem.span(v) else null, samples);
-}
-
-fn parseSampled(text: ?[]const u8, with_sampler: bool) bool {
-    return with_sampler and if (text) |t| std.mem.eql(u8, t, "1") else true;
-}
-
-/// For tests; null reads the variable again.
-pub fn setSampled(to: ?bool) void {
-    draws = to;
 }
 
 /// The most layers of a plain step that begin ahead of it.
@@ -158,11 +114,6 @@ pub const Tally = struct {
     }
 };
 
-test "hy41_tp start: on unless set, off with 0 and with what no build knew as this alone" {
-    for ([_]?[]const u8{ null, "4" }) |x| try std.testing.expect(parse(x, true));
-    for ([_][]const u8{ "0", "", "1", "2", "3", "7", "8", "on", "-1" }) |x| try std.testing.expect(!parse(x, true));
-}
-
 test "hy41_tp start: a server that never asks for plain steps is told once, one that asked and the other rank never" {
     const t = std.testing;
     const f = oneRow;
@@ -200,21 +151,4 @@ test "hy41_tp start: only a step of one request and one row counts, not a prompt
     whole.mode = .prefill;
     _ = u.step(&whole, 0);
     try t.expectEqual(0, u.steps);
-}
-
-test "hy41_tp start: the load tells off from a value it does not know, and says nothing where it is on" {
-    const t = std.testing;
-    for ([_]?[]const u8{ null, "4" }) |x| try t.expectEqual(null, note(x));
-    try t.expect(std.mem.indexOf(u8, note("0").?, "unknown") == null);
-    for ([_][]const u8{ "", "1", "2", "8", "on", "00" }) |x| try t.expect(std.mem.indexOf(u8, note(x).?, "unknown") != null);
-}
-
-test "hy41_tp sampled: on unless set to anything but 1, and never on a server that hands no sampler" {
-    for ([_]?[]const u8{ null, "1" }) |x| try std.testing.expect(parseSampled(x, true));
-    for ([_][]const u8{ "0", "", "2", "on" }) |x| try std.testing.expect(!parseSampled(x, true));
-    for ([_]?[]const u8{ null, "0", "1" }) |x| try std.testing.expect(!parseSampled(x, false));
-}
-
-test "hy41_tp start: on a server without the hook no plain step begins early, whatever is set" {
-    for ([_]?[]const u8{ null, "0", "4" }) |x| try std.testing.expect(!parse(x, false));
 }

@@ -4,7 +4,6 @@ const std = @import("std");
 const kit = @import("mlx_serve");
 const l = @import("launch.zig");
 const tk = @import("testkit.zig");
-const forms = @import("../forms.zig");
 
 const t = std.testing;
 const lane = kit.blocks.qmm.lane_qmm;
@@ -68,9 +67,6 @@ test "hy41_tp gpu products: the kit's row kernel takes each at 1 to 128 rows of 
 
 test "hy41_tp gpu products: a few rows are as near to the true ones as by the kit's kernel, and the others are the kit's" {
     try tk.needNax();
-    // Without `forms.Form.many`, whose kernel has a test of its own beside it.
-    defer forms.set(forms.every);
-    forms.set(0);
     var h = tk.Host.init(9);
     defer h.deinit();
     var g = l.Graph.init(t.allocator, tk.stream());
@@ -90,7 +86,7 @@ test "hy41_tp gpu products: a few rows are as near to the true ones as by the ki
         }
         for (1..7) |rows| {
             const in = try tk.bf16Array(&g, x[0 .. rows * k], &.{ @intCast(rows), @intCast(k) });
-            const got = try tk.words(&g, try p.times(&g, in, 8));
+            const got = try tk.words(&g, try p.fallback(&g, in, 8));
             const kits = try tk.words(&g, try g.adopt((try lane.qmm(in, p.w, p.scales, p.biases, 8, l.Packed.group, g.s)).?));
             var differ: usize = 0;
             for (got, kits) |a, b| differ += @intFromBool(a != b);
@@ -104,6 +100,47 @@ test "hy41_tp gpu products: a few rows are as near to the true ones as by the ki
     }
     errdefer std.debug.print("{d} of {d} words differ from the kit's\n", .{ others, all });
     try t.expect(others * 500 < all);
+}
+
+test "hy41_tp products: MLX takes wide outputs from 28 rows and all products beyond the lane limit" {
+    for ([_]usize{ 576, 1024, 1536, 3071, 3072, 4096, 18432 }) |outputs| {
+        for ([_]usize{ 5, 129, 192 }) |rows| try t.expect(!l.Packed.inLanes(rows, outputs));
+        for ([_]usize{ 6, 27 }) |rows| try t.expect(l.Packed.inLanes(rows, outputs));
+        for ([_]usize{ 28, 64, 128 }) |rows| try t.expectEqual(outputs < 3072, l.Packed.inLanes(rows, outputs));
+    }
+}
+
+test "hy41_tp gpu products: from 28 rows on those of 3,072 outputs and more are MLX's, as near to the true ones as the kit's" {
+    try tk.needNax();
+    var h = tk.Host.init(13);
+    defer h.deinit();
+    const most = 128;
+    for ([_][2]usize{ .{ 1024, 3072 }, .{ 3072, 2304 }, .{ 192, 8192 } }) |s| {
+        const n, const k = s;
+        var g = l.Graph.init(t.allocator, tk.stream());
+        defer g.deinit();
+        const m = try h.matrix(n, k, 8, 0.05);
+        const p = try m.arrays(&g, &.{@intCast(n)});
+        const x = try h.normal(most * k, 1);
+        const want = try h.alloc(f64, most * n);
+        const row = try h.alloc(f64, k);
+        for (0..most) |r| {
+            for (row, x[r * k ..][0..k]) |*o, v| o.* = v;
+            for (want[r * n ..][0..n], 0..) |*o, i| o.* = m.dot(i, row);
+        }
+        for ([_]usize{ 27, 28, 40, 64, 65, 128 }) |rows| {
+            const in = try tk.bf16Array(&g, x[0 .. rows * k], &.{ @intCast(rows), @intCast(k) });
+            const kits = try tk.words(&g, try g.adopt((try lane.qmm(in, p.w, p.scales, p.biases, 8, l.Packed.group, g.s)).?));
+            const plain = try tk.words(&g, try g.qmm(in, p.w, p.scales, p.biases, l.Packed.group, 8));
+            var differ: usize = 0;
+            for (kits, plain) |a, b| differ += @intFromBool(a != b);
+            try t.expect(differ > 0);
+            try t.expectEqualSlices(u16, if (rows >= l.mlx_wide and n >= l.mlx_outputs) plain else kits, try tk.words(&g, try p.times(&g, in, 8)));
+            const far = [_]f64{ tk.distance(plain, want[0 .. rows * n]), tk.distance(kits, want[0 .. rows * n]) };
+            errdefer std.debug.print("{d} x {d}, {d} rows: MLX's {e}, the kit's {e} from the true ones\n", .{ n, k, rows, far[0], far[1] });
+            try t.expect(far[0] < 3 * far[1]);
+        }
+    }
 }
 
 test "hy41_tp launches: a few dozen large threadgroups are filled up to the cores, others stay as they are" {
