@@ -4,6 +4,11 @@ Newest first. "This version" and "now" mean the version in the chapter's heading
 with 256 GB each. Many of the settings named here are gone: the [README](README.md) has those the plugin still reads.
 Which release holds which version: [the table of releases](../../README.md#which-release-fits-which).
 
+## Changes after 0.4.0
+
+**Prompt passes of up to 8,192 rows.** A load now chooses up to 8,192 rows where the memory allows it, twice as many as 0.4.0. One user who sends 6,000 new tokens and more gets the first token about 4 %
+earlier (measured on 31 December, table below). Up to 4,200 new tokens nothing changes, and beside users who are being answered passes stay at 2,048 rows. `--prefill-chunk 4096` brings the old width back.
+
 ## Changes from 0.3.18 to 0.4.0
 
 Faster rounds for many users, faster reading of prompts, and [a second kind of pack, without loss](#a-pack-without-loss). The forms that 0.3.18 could switch
