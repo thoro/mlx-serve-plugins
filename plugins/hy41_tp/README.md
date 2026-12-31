@@ -142,38 +142,36 @@ user alone sees no difference. [Measured with 0.2.0](CHANGELOG.md#--prefill-deco
 
 ## Speed
 
-<<TABLES>>
-
-Version 0.3.18 on the server `mac-20261230c`, from its [release page](https://github.com/thoro/mlx-serve/releases/tag/mac-20261230c):
-two M5 Ultra with 80 GPU cores and 256 GB each, 30 December 2026, one load. Two loads of one version differ by up to 3 % in the
+Version 0.4.0 on the server `mac-20261231a`, from its [release page](https://github.com/thoro/mlx-serve/releases/tag/mac-20261231a), where 0.3.18 stands beside it:
+two M5 Ultra with 80 GPU cores and 256 GB each, 31 December 2026, one load for each table. Two loads of one version differ by up to 3 % in the
 work done and 9 % in tokens written. Older versions are in the changelog.
 
 Usual chats: temperature 1.0, thinking on, short questions, up to 800 tokens an answer. Tokens a second of all users together:
 
 | Users | 1 | 2 | 4 | 8 | 16 | 32 |
 |---|---:|---:|---:|---:|---:|---:|
-| Prose | 120 | 171 | 262 | 395 | 610 | 906 |
-| New code | 131 | 201 | 294 | 469 | 701 | 968 |
+| Prose | <<hychat: 1 users, prose>> | <<hychat: 2 users, prose>> | <<hychat: 4 users, prose>> | <<hychat: 8 users, prose>> | <<hychat: 16 users, prose>> | <<hychat: 32 users, prose>> |
+| New code | <<hychat: 1 users, new code>> | <<hychat: 2 users, new code>> | <<hychat: 4 users, new code>> | <<hychat: 8 users, new code>> | <<hychat: 16 users, new code>> | <<hychat: 32 users, new code>> |
 
-The first word of a question that comes while the others write takes 43 to 119 ms, and 1.1 s when 32 questions come at once.
+The first word of a question that comes while the others write takes <<hychat: first word, least to most>>, and <<hychat: first word, 32 at once>> when 32 questions come at once.
 
 | Greedy, tokens a second | Plain | New code | Copied code | Prose |
 |---|---:|---:|---:|---:|
-| One user | 119.7 | 189.0 | 419.8 | 116.4 |
-| 32 users, while all write | | 1,307 | | 866 |
+| One user | <<hy: one user, plain>> | <<hy: one user, new code>> | <<hy: one user, copied code>> | <<hy: one user, prose>> |
+| 32 users, while all write | | <<hy: 32 users, new code>> | | <<hy: 32 users, prose>> |
 
 32 agents, each with a chat of its own of 19,000 to 72,000 tokens and about 3,000 new tokens a turn, for 240 seconds:
 
 | Tokens a second | Tokens a round and agent | One round | Answers a minute | First word: median / 90 % below | Whole answer, median | Time in which a prompt is read |
 |---:|---:|---:|---:|---:|---:|---:|
-| 612 | 2.87 | 87.1 ms | 31.4 | 0.8 s / 1.9 s | 22.9 s | 41 % |
+| <<hyag: agents, tokens a second>> | <<hyag: agents, tokens a round>> | <<hyag: agents, ms a round>> ms | <<hyag: agents, answers a minute>> | <<hyag: agents, first word>> | <<hyag: agents, whole answer>> | <<hyag: agents, share reading>> |
 
 One user and nothing else running, time to the first token:
 
 | New tokens | 500 | 1,000 | 2,000 | 3,000 | 4,200 | 6,200 |
 |---|---:|---:|---:|---:|---:|---:|
-| Behind a kept chat of 33,000 tokens | 166 ms | 246 ms | 416 ms | 578 ms | 778 ms | 1,152 ms |
-| A new prompt | 148 ms | 228 ms | 383 ms | 553 ms | 748 ms | 1,123 ms |
+| Behind a kept chat of 33,000 tokens | <<hyag: 500 kept, ms>> | <<hyag: 1000 kept, ms>> | <<hyag: 2000 kept, ms>> | <<hyag: 3000 kept, ms>> | <<hyag: 4200 kept, ms>> | <<hyag: 6200 kept, ms>> |
+| A new prompt | <<hyag: 500 new, ms>> | <<hyag: 1000 new, ms>> | <<hyag: 2000 new, ms>> | <<hyag: 3000 new, ms>> | <<hyag: 4200 new, ms>> | <<hyag: 6200 new, ms>> |
 
 ## Settings
 
