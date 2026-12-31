@@ -39,7 +39,7 @@ it at a close call between two tokens.
 
 ## What it needs
 
-- The library of [`pair-20261230c`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261230c) belongs to the server [`mac-20261230c`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261230c), commit `4112908f5`. Use it only there.
+- The server this version was built for: see [which release fits which](../../README.md#which-release-fits-which).
 - Macs with an M5 or later for full speed. Older Macs take slower kernels with the same results.
 - Two Macs with the same chip, joined over Thunderbolt with RDMA. Groups of 4 or 8 load where the pack's head counts divide.
 - The server and its plugin kit at the commit in `MLX_SERVE_REF`, and the same build of this plugin on every Mac. Do not load it into another
@@ -114,42 +114,20 @@ Seconds to the first token, one user, 0.2.1 → 0.2.3:
 
 Prompts of 256K and 512K tokens were last measured for [`pair-20261227`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261227).
 
-## 0.2.9
+## 0.2.4 to 0.2.9
 
-The same code as 0.2.8, built for the server [`mac-20261230c`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261230c). Use it only with that server.
-
-## 0.2.8
-
-The same code as 0.2.7, built for the server [`mac-20261230b`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261230b). Use it only with that server.
-
-## 0.2.7
-
-The same code as 0.2.6, built for the server [`mac-20261230a`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261230a). Use it only with that server.
-
-## 0.2.6
-
-The same code as 0.2.5, built for the server [`mac-20261229d`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261229d). Use it only with that server.
-
-## 0.2.5
-
-The same code as 0.2.4, built for the server [`mac-20261229c`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261229c). Use it only with that server.
-
-## 0.2.4
-
-The model's code of 0.2.3, built for the server [`mac-20261229`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261229). Use it only with that server. The tables above were measured with 0.2.3.
+The model's code of 0.2.3, each built for another server: see [which release fits which](../../README.md#which-release-fits-which). The tables above were measured with 0.2.3. One thing changed, in 0.2.4:
 
 - The library names its version, and the two Macs compare it when the model loads. Before, two different versions of this plugin could pair without an error.
 
 ## Changes from 0.2.1 to 0.2.3
-
-For the server [`mac-20261228`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261228). Use it only with that server.
 
 - Decode steps no longer overlap. The server has no such switch any more, so `MLX_SERVE_TP_STEP_OVERLAP` does nothing.
 - With `--no-vision` the memory of the image tower is not counted.
 
 ## 0.2.1
 
-The code of 0.2.0 with one change, built for the server [`mac-20261227`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261227). Use it only with that server.
+The code of 0.2.0 with one change.
 
 It keeps 8 GB of freed buffers for the next step, where that server gives a pair up to 16. `MLX_SERVE_CACHE_LIMIT` in the environment of both Macs sets another limit.
 
@@ -180,5 +158,5 @@ mlx-serve plugin install zig-out/lib/libnemochonk_tp.dylib
 against a float64 reference. The kernel tests need a Mac's GPU and skip elsewhere. The reference comparisons with the
 PyTorch model skip without their fixture files.
 
-Install on every Mac, set `"enabled": true` for `nemochonk_tp` in `~/.mlx-serve/plugins.json`, and put
+Install on every Mac, set `"enabled": true` in `~/.mlx-serve/plugins.json` (one switch for all outside plugins), and put
 `mlx-serve-nemochonk_tp.json` into the pack folder there.
