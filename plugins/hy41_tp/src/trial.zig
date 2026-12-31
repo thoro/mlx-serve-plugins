@@ -25,13 +25,9 @@ pub const magic = [2]u32{ 90817, 7321 };
 /// Ids in front of the masks.
 const head = 6;
 pub const most_masks = 512;
-/// `round_order`: a round's layers launch side by side what waits for the same (`attention.Abreast`).
-/// `behind_picks`: where the ranks share a round's picks, the gate and the queries by keys go in front of the wait for the other rank's.
-/// `gate_beside`: a round's gate product goes beside the reads of the caches; nothing reads it before they end.
-/// `open_rows`, `histories`: submit cached index rows and Engram ids while the last round's drafts run.
 /// `bf16_head`: rounds, drafts and copies multiply the vocabulary head by the pack's BF16 numbers (`fast/plain.zig`).
 /// `few_prices`: rounds of two to eight requests draft by prices of their own (`rounds.few_ms`).
-pub const Lever = enum(u4) { round_order = 0, behind_picks = 1, open_rows = 2, histories = 3, gate_beside = 4, few_prices = 5, bf16_head = 6 };
+pub const Lever = enum(u4) { few_prices = 5, bf16_head = 6 };
 const every: u32 = blk: {
     var bits: u32 = 1 << 15; // Dummy.
     for (std.enums.values(Lever)) |lever| bits |= @as(u32, 1) << @backingInt(lever);
@@ -59,7 +55,7 @@ const State = struct {
     halved: u64 = 0,
     /// `small.ran` when the round began.
     small: usize = 0,
-    /// Launches of a prompt when the last control prompt came: streams in place, experts in one buffer, sums sent before the other half's product, queries by BF16 rows (rounds' too), index layers of rounds shared by the ranks, sums of latent rows; then the layers of rounds with `round_order`, `behind_picks` and `gate_beside`.
+    /// Launches of a prompt when the last control prompt came: streams in place, experts in one buffer, sums sent before the other half's product, queries by BF16 rows (rounds' too), index layers of rounds shared by the ranks, sums of latent rows; then the layers of rounds in the three orders of `attention.zig`.
     prompts: [9]usize = @splat(0),
     /// Prompt passes since the last control prompt, and the most rows of one.
     passes: usize = 0,
@@ -81,14 +77,11 @@ pub fn load(both: bool) void {
     if (small.held > 0) log.info("hy41_tp: {d} small matrices are held in BF16 blocks too\n", .{small.held});
     small.held = 0;
     latent_sum.ran = 0;
-    attention.round_order = false;
-    attention.behind_picks = false;
-    attention.gate_beside = false;
     attention.ordered = 0;
     attention.filled = 0;
     attention.gated = 0;
     st = .{ .listens = both, .says = says() };
-    if (both) log.info("[trial] round_order=0 behind_picks=1 open_rows=2 histories=3 gate_beside=4 few_prices=5 bf16_head=6 dummy=15\n", .{});
+    if (both) log.info("[trial] few_prices=5 bf16_head=6 dummy=15\n", .{});
 }
 
 pub fn listening() bool {
@@ -103,14 +96,8 @@ pub fn fewPrices() bool {
     return has(.few_prices);
 }
 
-pub fn has(lever: Lever) bool {
+fn has(lever: Lever) bool {
     return st.now & @as(u16, 1) << @backingInt(lever) != 0;
-}
-
-fn apply() void {
-    attention.round_order = has(.round_order);
-    attention.behind_picks = has(.behind_picks);
-    attention.gate_beside = has(.gate_beside);
 }
 
 /// A pass begins that is no round: `at` its first position, `rows` all it reads. Whether it was a control prompt.
@@ -143,7 +130,6 @@ pub fn pass(ids: []const u32, at: u32, rows: usize) bool {
     st.a_block = ids[3];
     st.rounds = 0;
     st.now = st.masks[0];
-    apply();
     log.info("[trial] control {d}: {d} masks from 0x{x}, {d} rounds a block\n", .{ st.controls, n, st.now, st.a_block });
     return true;
 }
@@ -161,7 +147,6 @@ pub fn round(fs: []const kit.abi.plugin.Forward) void {
     if (fs.len < 2) return;
     if (st.len > 0) {
         st.now = st.masks[st.rounds / st.a_block % st.len];
-        apply();
         st.rounds += 1;
     }
     if (!st.says) return;
@@ -253,18 +238,15 @@ test "hy41_tp trial: the lanes' line counts the requests by the drafts they read
 
 test "hy41_tp trial: a mask holds for its rounds of several requests, then the next one" {
     const t = std.testing;
-    defer {
-        st = .{};
-        apply();
-    }
-    try t.expectEqual(@as(u32, 0x807f), every);
+    defer st = .{};
+    try t.expectEqual(@as(u32, 0x8060), every);
     const F = kit.abi.plugin.Forward;
     const many: [2]F = @splat(std.mem.zeroes(F));
     st = .{ .listens = true };
     const ids = [_]u32{ 1, magic[0], magic[1], 2, 0, 2, 1 << 15, 1 << 5, 1 };
     try t.expect(pass(&ids, 0, ids.len));
     try t.expect(!fewPrices());
-    for ([_]u4{ 7, 8, 9, 10, 11, 12, 13, 14 }) |bit| {
+    for ([_]u4{ 0, 1, 2, 3, 4, 7, 8, 9, 10, 11, 12, 13, 14 }) |bit| {
         var retired = ids;
         retired[7] |= @as(u32, 1) << bit;
         try t.expect(!pass(&retired, 0, retired.len));
@@ -314,19 +296,4 @@ test "hy41_tp trial: the line at a control prompt counts the passes since the la
         _ = pass(&.{}, 6201, 1);
         try t.expectEqual([2]usize{ 2, 4200 }, .{ st.passes, st.longest });
     }
-}
-
-test "hy41_tp trial: the three bits of a round's order each switch their own part, and a load takes them back" {
-    const t = std.testing;
-    defer load(false);
-    const ids = [_]u32{ 1, magic[0], magic[1], 1, 0, 4, 0, 1 << 0, 1 << 1, 1 << 4, 1 };
-    const many: [2]kit.abi.plugin.Forward = @splat(std.mem.zeroes(kit.abi.plugin.Forward));
-    load(true);
-    try t.expect(pass(&ids, 0, ids.len));
-    for (0..8) |i| {
-        round(&many);
-        try t.expectEqual([3]bool{ i % 4 == 1, i % 4 == 2, i % 4 == 3 }, .{ attention.round_order, attention.behind_picks, attention.gate_beside });
-    }
-    load(false);
-    try t.expect(!attention.round_order and !attention.behind_picks and !attention.gate_beside);
 }

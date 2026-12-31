@@ -2428,9 +2428,21 @@ fn drawnLifetime(b: *Bench) !void {
 const PreparedPair = struct {
     const trial = @import("trial.zig");
     const turns = 5;
+    /// Bits 0, 1 and 4: the three orders of a round's launches. 2 and 3: the index rows and the Engram ids behind the drafts.
     var mask: u32 = 0;
     var counters: [2][turns]trial.Prepared = undefined;
     var caches: [2]u64 = undefined;
+
+    fn set(to: u32) void {
+        const attention = @import("attention.zig");
+        const engine = @import("rounds.zig");
+        mask = to;
+        attention.round_order = to & 1 != 0;
+        attention.behind_picks = to & 2 != 0;
+        engine.open_ahead = to & 4 != 0;
+        engine.histories_ahead = to & 8 != 0;
+        attention.gate_beside = to & 16 != 0;
+    }
 
     fn job(b: *Bench) !void {
         var r: Run = undefined;
@@ -2440,8 +2452,6 @@ const PreparedPair = struct {
         const engine = &r.m.rounds.?;
         engine.d.sure_bias = try b.g.scalar(50, .float32);
         const rank = r.m.base.tp.rank;
-        try testing.expect(trial.pass(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, mask }, 0, 7));
-        try testing.expect(!trial.bf16Head());
         var layers: usize = 0;
         for (0..engine.t.cfg.num_hidden_layers) |i| layers += @intFromBool(engine.t.cfg.indexed(i));
         var refused: usize = 0;
@@ -2517,18 +2527,13 @@ const PreparedPair = struct {
     }
 };
 
-test "hy41_tp prepared: both ranks keep the words and caches through refusals and cancellation with either or both bits, and with the bits of a round's order beside them" {
-    const trial = @import("trial.zig");
+test "hy41_tp prepared: both ranks keep the words and caches through refusals and cancellation with either or both prepared, and with a round's order beside them" {
     const attention = @import("attention.zig");
-    trial.test_wanted = true;
-    defer {
-        trial.test_wanted = null;
-        trial.load(false);
-    }
+    defer PreparedPair.set(0x1f);
     var first: ?u64 = null;
     var caches: [2]u64 = undefined;
     for ([_]u32{ 0, 4, 8, 12, 0x13, 0x1f }) |mask| {
-        PreparedPair.mask = mask;
+        PreparedPair.set(mask);
         var pair: Pair = .{ .job = &PreparedPair.job };
         try pair.open(.{ .drafts = true }, null);
         defer pair.close();

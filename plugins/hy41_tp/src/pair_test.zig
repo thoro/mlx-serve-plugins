@@ -515,9 +515,9 @@ test "hy41_tp round order: users together say the same to the last bit with the 
     const attention = @import("attention.zig");
     const indexer = @import("indexer.zig");
     defer {
-        attention.round_order = false;
-        attention.behind_picks = false;
-        attention.gate_beside = false;
+        attention.round_order = true;
+        attention.behind_picks = true;
+        attention.gate_beside = true;
         indexer.round_least = indexer.least_scores;
     }
     indexer.round_least = 1;

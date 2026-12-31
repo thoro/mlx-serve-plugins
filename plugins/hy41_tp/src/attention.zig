@@ -130,12 +130,15 @@ pub const Long = struct {
 pub var ties = true;
 pub var tied: usize = 0;
 
-/// Trial bits, see `trial.Lever`, and the layers that ran so.
-pub var round_order = false;
+/// Three orders of the launches of a round of several requests, and the layers that ran so. Only tests turn them off.
+/// What waits for the same is launched side by side (`Abreast`).
+pub var round_order = true;
 pub var ordered: usize = 0;
-pub var behind_picks = false;
+/// Where the ranks share the picks, the gate and the queries by keys go in front of the wait for the other rank's.
+pub var behind_picks = true;
 pub var filled: usize = 0;
-pub var gate_beside = false;
+/// The gate's product goes beside the reads of the caches; nothing reads it before they end.
+pub var gate_beside = true;
 pub var gated: usize = 0;
 
 /// What a layer makes of the rows of several requests before their caches are written, launches that wait for the same side by side.

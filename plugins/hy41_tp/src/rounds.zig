@@ -294,6 +294,11 @@ fn draftsEach(requests: usize, most: u32) u32 {
     return @min(most, @as(u32, @intCast(draft_rows / requests)));
 }
 
+/// Behind a round's drafts the next round's cached index rows and Engram ids go to the GPU before the drafts are read (`Rounds.prepare`). Only
+/// tests turn them off.
+pub var open_ahead = true;
+pub var histories_ahead = true;
+
 pub const Rounds = struct {
     a: std.mem.Allocator,
     s: mlx.mlx_stream,
@@ -1072,13 +1077,13 @@ pub const Rounds = struct {
             .shared = r.shared,
             .tp = r.t.tp,
         };
-        if (trial.has(.open_rows)) {
+        if (open_ahead) {
             const xs = try indexer.openRows(r.t.cfg, &c, starts[0 .. fs.len + 1]);
             r.side.open_rows = xs;
             try @import("rows.zig").handOver(g, xs, .{});
             for (xs) |x| r.prepared.open_made += @intFromBool(x.ctx != null);
         }
-        if (trial.has(.histories) and r.t.cfg.engram_layer_ids.len > 0) {
+        if (histories_ahead and r.t.cfg.engram_layer_ids.len > 0) {
             const xs = try g.a.alloc(A, fs.len);
             r.side.histories = xs;
             for (xs, 0..) |*x, u| x.* = try engram.history(g, r.t.cfg, &c, u, null);
@@ -1131,7 +1136,7 @@ pub const Rounds = struct {
                 r.side.open_rows = null;
                 r.side.histories = null;
             }
-            if (before != null and @import("trunk.zig").submits and (trial.has(.open_rows) or trial.has(.histories)))
+            if (before != null and @import("trunk.zig").submits and (open_ahead or histories_ahead))
                 try r.prepare(&cache, fs, lanes, draws.depth);
             var wide: [gap.most_users]Lane = undefined;
             if (!early) {

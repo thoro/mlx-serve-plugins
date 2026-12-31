@@ -1086,16 +1086,16 @@ test "hy41_tp: a step alone ties the index rows of the layers that pick groups, 
 }
 
 /// Groups of requests whose texts of `behind` tokens make the indexed layers pick, on one rank of a pair over a link that runs when MLX evaluates
-/// the round: with each of the three trial orders and with all the logits and the caches must be those of neither, to the last bit.
+/// the round: with each of the three orders and with all the logits and the caches must be those of neither, to the last bit.
 fn expectSameOrders(b: *Bench, comptime behind: u32) !void {
     const cfg = config.of(&b.t.parsed);
     const layers = cfg.num_hidden_layers;
     var indexed: usize = 0;
     for (0..layers) |i| indexed += @intFromBool(cfg.indexed(i));
     defer {
-        attention.round_order = false;
-        attention.behind_picks = false;
-        attention.gate_beside = false;
+        attention.round_order = true;
+        attention.behind_picks = true;
+        attention.gate_beside = true;
         indexer.round_least = indexer.least_scores;
     }
     indexer.round_least = 1;
