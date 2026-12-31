@@ -182,6 +182,9 @@ pub fn put(cfg: *const Config, m: *const Attention, c: *const Ctx, cache: kit.ab
     return kv.appendSliding(c, cache, try lone(c.g, own), try lone(c.g, extra), newest, window, ring);
 }
 
+/// For tests: is shown each layer's values, `[rows, heads * 256]`, that the output product takes.
+pub var watch: ?*const fn (A) anyerror!void = null;
+
 /// This rank's part of the attention over the rows `x` `[rows, hidden]`, before the ranks' sum. They are the newest of what `held` holds.
 /// `picked` takes the rows' `indexer.picks`.
 pub fn attention(cfg: *const Config, m: *const Attention, g: *Graph, rows: *const facts.Rows, held: *const Held, x: A, picked: *?A, share_index: bool) !A {
@@ -233,6 +236,7 @@ pub fn attention(cfg: *const Config, m: *const Attention, g: *Graph, rows: *cons
         o.* = try attend(cfg, g, c, m.kv_b.bits);
     };
     const values = try g.concat(out, 0);
+    if (watch) |f| try f(values);
     // The cached rows are tied before this product: behind it the CPU would read their node and not the kernel's array.
     if (rows.tokens.len == 1 and (m.out.bits == 8 or m.out.bits == 0)) if (try m.out.codes().ringing(g, try facts.after(g, values, beside))) |y| return y;
     // A cached row that no layer of this forward reads would wait, with all it is made of, until one does.

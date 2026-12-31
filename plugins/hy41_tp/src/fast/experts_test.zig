@@ -193,8 +193,10 @@ fn inCalls(g: *l.Graph, w: *const experts.Weights, h: []const f32, ids: []const 
 
 /// The fewest rows whose products all come from the kit's kernel. Fewer have kernels of their own.
 const least = @max(few_forms.most_rows, experts.vector_rows) + 1;
-/// How much further from the true sums than the kit's products those may be that MLX makes, which rounds their weights to BF16 first.
-const mlx_further = 1.3;
+/// How much further from the true sums than by the kit's product a row may be by MLX's, the worst of the rows looked at. The kit multiplies the codes
+/// as they are; MLX makes BF16 weights of them first, and that rounding comes on top of the output's own. On an M5 Ultra 1.10 to 1.34 at 128 to 320
+/// rows, and from 10.9 on with the scales blunt.
+const mlx_further = 1.5;
 
 fn check(b: *Block, rows: usize, among: u32, look: []const usize) !void {
     var g = l.Graph.init(t.allocator, tk.stream());

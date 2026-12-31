@@ -97,6 +97,8 @@ pub const Bench = struct {
     want: Numbers,
     /// Of every logit `expectNear` read.
     seen: std.hash.Wyhash,
+    /// Where set, `together` reads this in place of the reference's ids: a text of its own for every user.
+    text: ?u64,
     t: driver.Trunk,
 
     pub fn open(b: *Bench, format: fixture.Format, dist: ?*const abi.DistOps, part: ?kit.weights.shard.Shard) !void {
@@ -121,6 +123,7 @@ pub const Bench = struct {
         errdefer b.ref.deinit();
         b.want = .{ .streams = b.ref.get("streams").?, .logits = b.ref.get("logits").? };
         b.seen = .init(0);
+        b.text = null;
         b.t = try .parse(testing.io, a, dir, &.{&Host.served}, "{}");
         errdefer b.t.close(false);
         // Whatever the kit's host would ask for.
@@ -195,8 +198,15 @@ pub const Bench = struct {
         try testing.expectEqual(ids_len, at);
     }
 
-    /// The ids behind the first `at`, from the first again behind the last.
-    fn idsFrom(b: *Bench, at: usize, out: []u32) !void {
+    /// The ids of `user` behind the first `at`, the reference's from the first again behind the last.
+    fn idsFrom(b: *Bench, user: usize, at: usize, out: []u32) !void {
+        if (b.text) |text| {
+            for (out, at..) |*t, k| {
+                var r: std.Random.SplitMix64 = .init((text * users + user) * 100_000 + k);
+                t.* = @intCast(r.next() % 240);
+            }
+            return;
+        }
         const ids = b.ref.get("ids").?;
         try ops.eval(ids);
         const id = mlx.mlx_array_data_int32(ids).?[0..ids_len];
@@ -208,7 +218,7 @@ pub const Bench = struct {
         const at = cache.pos;
         const tokens = try g.a.alloc(u32, @intCast(n));
         defer g.a.free(tokens);
-        try b.idsFrom(at, tokens);
+        try b.idsFrom(0, at, tokens);
         cache.slot = .{ .kv = &cache.kv, .ssm = cache.entries };
         cache.pos += tokens.len;
         var out: abi.ForwardOut = .{};
@@ -232,7 +242,7 @@ pub const Bench = struct {
         var slots: [users]u32 = undefined;
         var positions: [users]u32 = undefined;
         var handles: [users]abi.Handle = undefined;
-        for (who, 0..) |u, i| try b.idsFrom(caches[u].pos, tokens[i * n ..][0..n]);
+        for (who, 0..) |u, i| try b.idsFrom(u, caches[u].pos, tokens[i * n ..][0..n]);
         if (who.len == 1) {
             const row = try g.reshape(try g.fromSlice(u32, tokens, &.{@intCast(n)}), &.{ 1, -1 });
             return g.reshape(try g.adopt(try b.t.forward(&caches[who[0]], row, .{ .hidden = false })), &.{ @intCast(n), -1 });
