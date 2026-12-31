@@ -1740,14 +1740,9 @@ fn run(m: *Model, slot: u32, ids: []const u32, pos: usize, want: abi.Logits, who
         try mlx.check(mlx.mlx_array_eval(logits));
         const obs = trial.observed;
         const ms = 1e-6;
-        // Each table's reads since the last line: their time, the rows out of memory and the rows read from the file.
-        const r1 = table_back.taken(0);
-        const r2 = table_back.taken(1);
-        kit.log.info("[trial] prompt: {d} rows behind {d}, {d} rode, mask 0x{x}, {d:.1} ms, waited {d:.1} and {d:.1} ms for its table rows, took 0x{x}, {d} rows ahead, {d} rounds inside, read {d:.1} ms ({d} rows from memory, {d} by file) and {d:.1} ms ({d}, {d})\n", .{
-            ids.len,                                     pos,                                         obs.rode, trial.mask(),                        @as(f64, @floatFromInt(round_gaps.now() - t0)) * ms,
-            @as(f64, @floatFromInt(obs.waited[0])) * ms, @as(f64, @floatFromInt(obs.waited[1])) * ms, obs.took, obs.lead,                            ride_rounds.ran[0] -% before,
-            @as(f64, @floatFromInt(r1.ns)) * ms,         r1.held,                                     r1.filed, @as(f64, @floatFromInt(r2.ns)) * ms, r2.held,
-            r2.filed,
+        kit.log.info("[trial] prompt: {d} rows behind {d}, {d} rode, mask 0x{x}, {d:.1} ms, waited {d:.1} and {d:.1} ms for its table rows, took 0x{x}, {d} rows ahead, {d} rounds inside\n", .{
+            ids.len,                                     pos,                                         obs.rode, trial.mask(), @as(f64, @floatFromInt(round_gaps.now() - t0)) * ms,
+            @as(f64, @floatFromInt(obs.waited[0])) * ms, @as(f64, @floatFromInt(obs.waited[1])) * ms, obs.took, obs.lead,     ride_rounds.ran[0] -% before,
         });
     }
     return handOut(m, logits, want);
