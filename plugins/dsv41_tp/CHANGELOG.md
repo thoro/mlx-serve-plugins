@@ -95,25 +95,16 @@ them, so half of the gain can be chance.
 DeepSeek reads two Engram tables. The first (49 GB a Mac) is served from the page cache. A full Mac pushes parts of it out, and a prompt whose rows are gone reads them from the drive.
 0.6.21 never read them back: in a run of 90 minutes on 30 December the share in memory fell from 84 and 91 % to 52 % on both Macs.
 
-Now a thread reads the lost pages back when a prompt has found rows gone. It never does so beside a prompt's own reads, and it reads only as many as fit beside the memory in use and a 64th of RAM.
-For this the buffer pool is 8 GiB while the model is loaded; `MLX_SERVE_CACHE_LIMIT` still chooses another size. Each look writes one line: MB gone, MB read again, memory in use, room.
+Now a thread reads the lost pages back when a prompt has found rows gone. It never does so beside a prompt's own reads, and only while the whole table fits beside the memory in use and a 64th of RAM.
+With 256 GB that is up to 221 GB in use. For this the buffer pool is 8 GiB while the model is loaded; `MLX_SERVE_CACHE_LIMIT` still chooses another size. Each look writes one line: MB gone, MB read again, memory in use.
 
 | 32 agents and long prompts | Prompts' time spent waiting for table rows | 8,192 to 16,383 new tokens | 24,000 to 39,999 |
 |---|---:|---:|---:|
 | Table in memory (30 December, 841 prompts) | 0.6 % | 10 ms a prompt | 12 ms |
 | 10 to 39 % of it gone, nothing read back (31 December, 1,128 prompts) | 3.4 % | 42 ms | 171 ms |
 
-Under 8,192 new tokens a lost table costs nothing we could measure. With a full prompt store of 32 GB the whole table no longer fits: 88 to 100 % of it does, calculated from eight looks of 31 December.
-<<table repair: long prompts in a load with it>>
-
-The rows that are not in memory are read by 24 threads, before by 32. The drive gives 5 to 21 % more reads a second that way:
-
-| Reads of 4 KB a second | 16 threads | 24 threads | 32 threads |
-|---|---:|---:|---:|
-| First Mac | 177,855 | 216,877 | 202,543 |
-| Second Mac | 180,843 | 226,477 | 187,105 |
-
-A test program without the model, 31 December, blocks that were not in the page cache. What it brings a prompt is not measured alone.
+Under 8,192 new tokens a lost table costs nothing we could measure. With a full prompt store of 32 GB the whole table no longer fits, and long prompts wait again. Reading back only what fits, together with 24 reading
+threads in place of 32, was tried on 31 December and is not in: the second Mac waited 228 ms a prompt of 16,384 tokens and more, against 160 in the load before with the same 67 prompts.
 
 ### Rounds
 
@@ -122,10 +113,12 @@ A test program without the model, 31 December, blocks that were not in the page 
 | The router and the compressor add their long sums in eight parts, and the query and window weights lie in blocks | groups of five users and more, up to 128 rows | -0.47 ms (-0.78 to -0.17) ² | rounds otherwise |
 | The query heads read the pack's 8-bit codes, half the bytes of the BF16 copy | groups of five users and more, from 33 rows on | -0.31 ms (-0.62 to -0.03) ² | rounds otherwise |
 | The drafter's experts run on the model's launches, and one user's first output product reads its codes in blocks | one to four users, up to 32 rows; the product at 2 to 8 rows | one user, short chat: -0.52 ms (-0.59 to -0.46); chat of 300,000 tokens: -0.33 (-0.37 to -0.28) ³ | rounds otherwise |
+| The first launches of attention run side by side where they wait for the same rows, and the query heads start in front of the wait for the other Mac's picks. Before, they stood in one line | groups of five users and more | both together -0.50 ms (-0.94 to -0.05) ⁴ | same words |
 | The experts read their scales in 4 bits | 2 to 32 rows; from 33 rows on since 0.6.21 | one user, short chat: -0.15 ms (-0.21 to -0.09); chat of 300,000 tokens: -0.10 (-0.15 to -0.06) ³ | same words |
 
 ² 30 December, 28 to 32 agents, 121 rows and 110.5 ms a round, one load. A switch that changed nothing read +0.14 ms (-0.19 to +0.43).
 ³ 30 December, one user with drafts, 22.1 ms a round in the short chat and 19.2 in the long one, one load. A switch that changed nothing read -0.04 ms in both (-0.11 to +0.02, -0.08 to +0.01).
+⁴ 31 December, 28 to 32 agents, 117 rows and 106.2 ms a round, one load. A switch that changed nothing read +0.03 ms (-0.26 to +0.33).
 
 ### Where 0.7.0 rounds otherwise than 0.6.21
 
