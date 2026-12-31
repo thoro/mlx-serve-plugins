@@ -7,6 +7,7 @@ const log = @import("mlx_serve").log;
 
 pub const Form = enum(u4) {
     base = 0, // Required marker in every trial mask.
+    table_rows = 2, // Check a held table's pages before copying each prompt row.
     dummy = 15,
 };
 
@@ -187,4 +188,21 @@ test "dsv41_tp trial: only a control over 1,000 lets a lone writer's rounds turn
     for (0..5) |_| round(1);
     try t.expectEqual(0, st.rounds);
     try t.expectEqual(1000, st.rounds_per_block);
+}
+
+test "dsv41_tp trial: table rows needs bit 2 and a launch" {
+    const t = std.testing;
+    defer _ = begin(null);
+    _ = begin("1");
+    try t.expect(!enabled(.table_rows, false));
+    try begins(&.{ 1, magic[0], magic[1], 0, 0, 2, 5, 1 }, 0, agreed);
+    const ids = [_]u32{ 21, 22 };
+    for ([_]u16{ 5, 1 }) |want| {
+        try begins(&ids, 0, agreed);
+        try t.expectEqual(want, mask());
+        try t.expectEqual(want == 5, enabled(.table_rows, false));
+        try t.expectEqual(0, observed.took);
+        note(.table_rows);
+        try t.expectEqual(want & 4, observed.took);
+    }
 }

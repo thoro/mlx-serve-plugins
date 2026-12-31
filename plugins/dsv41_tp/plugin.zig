@@ -1699,6 +1699,8 @@ fn run(m: *Model, slot: u32, ids: []const u32, pos: usize, want: abi.Logits, who
     var sc = dsv41.Scope.init(gpa, m.s);
     defer sc.deinit();
     const timing = trial.listens() and ids.len > 1;
+    if (timing) table_back.promptEnter();
+    defer if (timing) table_back.promptLeave();
     const t0 = if (timing) round_gaps.now() else 0;
     const before = ride_rounds.ran[0];
     var at: usize = 0;
@@ -1740,9 +1742,14 @@ fn run(m: *Model, slot: u32, ids: []const u32, pos: usize, want: abi.Logits, who
         try mlx.check(mlx.mlx_array_eval(logits));
         const obs = trial.observed;
         const ms = 1e-6;
-        kit.log.info("[trial] prompt: {d} rows behind {d}, {d} rode, mask 0x{x}, {d:.1} ms, waited {d:.1} and {d:.1} ms for its table rows, took 0x{x}, {d} rows ahead, {d} rounds inside\n", .{
-            ids.len,                                     pos,                                         obs.rode, trial.mask(), @as(f64, @floatFromInt(round_gaps.now() - t0)) * ms,
-            @as(f64, @floatFromInt(obs.waited[0])) * ms, @as(f64, @floatFromInt(obs.waited[1])) * ms, obs.took, obs.lead,     ride_rounds.ran[0] -% before,
+        // Each table's reads since the last line: their time, the rows out of memory and the rows read from the file.
+        const r1 = table_back.taken(0);
+        const r2 = table_back.taken(1);
+        kit.log.info("[trial] prompt: {d} rows behind {d}, {d} rode, mask 0x{x}, {d:.1} ms, waited {d:.1} and {d:.1} ms for its table rows, took 0x{x}, {d} rows ahead, {d} rounds inside, read {d:.1} ms ({d} rows from memory, {d} by file) and {d:.1} ms ({d}, {d})\n", .{
+            ids.len,                                     pos,                                         obs.rode, trial.mask(),                        @as(f64, @floatFromInt(round_gaps.now() - t0)) * ms,
+            @as(f64, @floatFromInt(obs.waited[0])) * ms, @as(f64, @floatFromInt(obs.waited[1])) * ms, obs.took, obs.lead,                            ride_rounds.ran[0] -% before,
+            @as(f64, @floatFromInt(r1.ns)) * ms,         r1.held,                                     r1.filed, @as(f64, @floatFromInt(r2.ns)) * ms, r2.held,
+            r2.filed,
         });
     }
     return handOut(m, logits, want);
@@ -2073,7 +2080,7 @@ test "dsv41_tp read trial: only grouped standalone rounds advance blocks, malfor
     _ = trial.begin("1");
     dist = .{ .rank = 0, .world_size = 2, .all_sum = &noCollective, .all_gather = fakeGather(0) };
     try trial.begins(&.{ 1, 90817, 7321, 2, 73, 2, 1, 0x8001 }, 0, checkTrial);
-    for ([_]u32{ 0, 2, 3, 5, 9, 17, 33, 65, 129, 257, 513, 1025, 2049, 4097, 8193, 16385, 0x8000, 0x20001, 0x10001 }) |bad| try trial.begins(&.{ 1, 90817, 7321, 1, 222, 2, 1, bad }, 0, checkTrial);
+    for ([_]u32{ 0, 2, 3, 4, 9, 17, 33, 65, 129, 257, 513, 1025, 2049, 4097, 8193, 16385, 0x8000, 0x20001, 0x10001 }) |bad| try trial.begins(&.{ 1, 90817, 7321, 1, 222, 2, 1, bad }, 0, checkTrial);
     for ([_]u32{ 0, 2, 513 }) |n| try trial.begins(&.{ 1, 90817, 7321, 1, 222, n, 1 }, 0, checkTrial);
     try trial.begins(&.{ 1, 90817, 7321, 1, 222, 1, 1 }, 1, checkTrial);
     try testing.expectEqual(73, trial.salt());
