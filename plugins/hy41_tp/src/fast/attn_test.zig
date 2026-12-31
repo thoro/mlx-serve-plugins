@@ -4,6 +4,7 @@ const std = @import("std");
 const attn = @import("attn.zig");
 const key_rows = @import("keys.zig");
 const l = @import("launch.zig");
+const small_wide = @import("small_wide.zig");
 const tk = @import("testkit.zig");
 const trials = @import("trials.zig");
 const forms = @import("../forms.zig");
@@ -282,9 +283,8 @@ test "hy41_tp gpu attention: fewer splits stay as near to float64, and have toda
     }
 }
 
-test "hy41_tp gpu attention: attn_out on lanes has the words of attn_out, and serves several users' calls of 1, 2, 4 and 16 splits" {
+test "hy41_tp gpu attention: attn_out on lanes has the words of attn_out, from codes and from BF16 rows, and serves several users' calls of 1, 2, 4 and 16 splits" {
     try tk.needNax();
-    const k = &attn.out_lanes_kernel;
     // Heads, users, rows of each, keys (0: picks), whether the lanes serve it.
     const Shape = struct { h: usize, users: usize, per: usize, count: usize, serves: bool = true };
     for ([_]Shape{
@@ -305,10 +305,7 @@ test "hy41_tp gpu attention: attn_out on lanes has the words of attn_out, and se
         var g = l.Graph.init(t.allocator, tk.stream());
         defer g.deinit();
         var kv: [attn.max_users]l.Array = undefined;
-        const c = try x.call(&g, kv[0..s.users]);
-        var plain = c;
-        plain.large = false;
-        const today = try wordsOf(&g, &plain);
+        const coded = try x.call(&g, kv[0..s.users]);
         // Feed identical partials to the long and short output kernels.
         const Plain = struct {
             fn read(gg: *l.Graph, cc: *const attn.Call, q: l.Array, r: c_int, h: c_int) anyerror![3]l.Array {
@@ -317,14 +314,23 @@ test "hy41_tp gpu attention: attn_out on lanes has the words of attn_out, and se
                 return attn.partials(gg, &base, q, r, h);
             }
         };
-        try t.expectEqualSlices(u16, today, try readBy(&g, &c, &Plain.read));
-        // The faults: the sink has no share; two values of each four change places in the sums of 64.
-        const own = k.*;
-        defer k.* = own;
-        k.* = try x.host.faulty(&own, "float total = metal::precise::exp(sink[h] - M);", "float total = 0.0f;");
-        try t.expectEqual(!s.serves, std.mem.eql(u16, today, try readBy(&g, &c, &Plain.read)));
-        k.* = try x.host.faulty(&own, "acc += float(v[3]);", "acc += float(v[2]);");
-        try t.expectEqual(!s.serves, std.mem.eql(u16, today, try readBy(&g, &c, &Plain.read)));
+        for ([_]bool{ false, true }) |bf16| {
+            errdefer std.debug.print("BF16 rows: {}\n", .{bf16});
+            var c = coded;
+            if (bf16) c.kv_b = .{ .w = try g.contiguous(try small_wide.numbers(&g, coded.kv_b)), .scales = .{}, .biases = .{} };
+            const k = if (bf16) &attn.out_lanes_bf.kernel else &attn.out_lanes_kernel;
+            var plain = c;
+            plain.large = false;
+            const today = try wordsOf(&g, &plain);
+            try t.expectEqualSlices(u16, today, try readBy(&g, &c, &Plain.read));
+            // The faults: the sink has no share; two values of each four change places in the sums of 64, or only the last 64 count.
+            const own = k.*;
+            defer k.* = own;
+            k.* = try x.host.faulty(&own, "float total = metal::precise::exp(sink[h] - M);", "float total = 0.0f;");
+            try t.expectEqual(!s.serves, std.mem.eql(u16, today, try readBy(&g, &c, &Plain.read)));
+            k.* = if (bf16) try x.host.faulty(&own, "C[e] += P[e];", "C[e] = P[e];") else try x.host.faulty(&own, "acc += float(v[3]);", "acc += float(v[2]);");
+            try t.expectEqual(!s.serves, std.mem.eql(u16, today, try readBy(&g, &c, &Plain.read)));
+        }
     }
 }
 
@@ -950,7 +956,9 @@ test "hy41_tp key rows: kept are each head's 192 rows in front, as code, scale a
 
 test "hy41_tp gpu key rows: absorb from them is as near to float64 as from the codes, with the same rotary words, a row the same in any company, and planted faults show" {
     try tk.needNax();
-    defer key_rows.on = false;
+    const least = key_rows.least;
+    defer key_rows.least = least;
+    key_rows.least = 2;
     for ([_][2]c_int{ .{ 2, 16 }, .{ 5, 32 }, .{ 16, 16 }, .{ 17, 32 }, .{ 96, 32 }, .{ 97, 16 }, .{ 116, 32 }, .{ 500, 16 }, .{ 905, 32 } }) |shape| {
         const r, const h = shape;
         var x = try Inputs.window(@intCast(h), 1, @intCast(r), 512);
@@ -959,13 +967,26 @@ test "hy41_tp gpu key rows: absorb from them is as near to float64 as from the c
         defer g.deinit();
         var kv: [1]l.Array = undefined;
         var c = try x.call(&g, &kv);
-        c.keys = (try key_rows.rowsOf(&g, c.kv_b)).?;
+        const held = (try key_rows.rowsOf(&g, c.kv_b)).?;
         var said: [2][]const u16 = undefined;
         for (&said, [_]bool{ false, true }) |*s, on| {
-            key_rows.on = on;
+            c.keys = if (on) held else null;
             const was = key_rows.ran;
             s.* = try tk.words(&g, try attn.absorb(&g, &c, r, h));
             try t.expectEqual(was + @intFromBool(on), key_rows.ran);
+        }
+        // A pack without loss: the rows where they lie in `kv_b`, by this launch and by the tiles of 16 that fewer rows take.
+        {
+            defer key_rows.least = 2;
+            var whole = c;
+            whole.keys = null;
+            whole.kv_b = .{ .w = try g.contiguous(try small_wide.numbers(&g, c.kv_b)), .scales = .{}, .biases = .{} };
+            for ([_]c_int{ 2, r + 1 }) |from| {
+                key_rows.least = from;
+                const was = key_rows.ran;
+                try t.expectEqualSlices(u16, said[1], try tk.words(&g, try attn.absorb(&g, &whole, r, h)));
+                try t.expectEqual(was + @intFromBool(from == 2), key_rows.ran);
+            }
         }
         // Rows and heads at both ends and in the middle.
         var far: [2]f64 = @splat(0);

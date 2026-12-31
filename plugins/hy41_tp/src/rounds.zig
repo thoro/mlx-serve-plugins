@@ -876,7 +876,7 @@ pub const Rounds = struct {
         const from = n * @as(c_int, @intCast(r.t.tp.rank));
         const blocked: ?A = if (mask.ctx != null) try g.sliceAxis(mask, 0, from, from + n) else null;
         if (r.t.upper) |upper| if (try fast.head4.pick(g, r.t.head.codes(), upper, hidden, blocked, @floatFromInt(from))) |own| {
-            forms.heads.codes += 1;
+            if (r.t.head.bits == 0) forms.heads.pack += 1 else forms.heads.codes += 1;
             return fast.small.pickOfTwo(g, try weights.exchanged(g, r.t.tp, own));
         };
         var logits = try r.t.head.logits(g, hidden);

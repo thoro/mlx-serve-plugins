@@ -42,7 +42,7 @@ pub const Call = struct {
     /// The rows' rotary angles F32 `[R, 64]`: 32 cosines, then 32 sines.
     angles: Array,
     kv_b: l.Packed,
-    /// `keys.rowsOf` it, where a load made them. Those of one row's own form (`alone`) stay with the codes.
+    /// `keys.rowsOf` it, where a load made them. Launches of fewer than `keys.least` rows stay with the codes.
     keys: ?Array = null,
     /// The users' KV rows, BF16 `[.., rows, 576]`.
     kv: []const Array,
@@ -81,7 +81,7 @@ pub fn refusal(s: kit.mlx_ops.Stream, c: *const Call) ?Refusal {
     const h: c_int = if (ops.shape(c.sinks).len == 1) ops.shape(c.sinks)[0] else return .heads;
     if (h < 16 or @rem(h, 16) != 0) return .heads;
     if (!l.is(c.q, .bfloat16, &.{ r, h * value }) or !l.is(c.gate, .bfloat16, &.{ r, h * value }) or !l.is(c.angles, .float32, &.{ r, rotary }) or
-        ops.dtype(c.sinks) != .float32 or !c.kv_b.has(&.{h * (key + value)}, latent, 8)) return .formats;
+        ops.dtype(c.sinks) != .float32 or !c.kv_b.supports(h * (key + value), latent)) return .formats;
     for (c.kv) |x| {
         const sh = ops.shape(x);
         if (ops.dtype(x) != .bfloat16 or sh.len < 2 or sh[sh.len - 1] != row_width) return .formats;
@@ -120,13 +120,15 @@ pub fn userEnd(rows: []const Row, at: usize) usize {
     return end;
 }
 
-pub var absorb_kernel: l.Kernel = .{
+const absorb_spec = l.Kernel{
     .name = "hy41tp_absorb",
     .inputs = &.{ "q", "w", "s", "b", "rot" },
     .outputs = &.{"out"},
     .body = @embedFile("kernels/absorb.metal"),
     .header = nax_header,
 };
+pub var absorb_kernel = absorb_spec;
+var absorb_bf = l.Projection.init(absorb_spec, 1);
 
 pub var absorb_four_kernel: l.Kernel = .{
     .name = "hy41tp_absorb_four",
@@ -135,27 +137,31 @@ pub var absorb_four_kernel: l.Kernel = .{
     .body = blk: {
         @setEvalBranchQuota(200_000);
         const base = @embedFile("kernels/absorb.metal");
-        const start = std.mem.indexOf(u8, base, "threadgroup bfloat piece").?;
+        const start = std.mem.indexOf(u8, base, "#ifdef HY_BF16").?;
         const end = std.mem.indexOf(u8, base, "constexpr auto desc").?;
         break :blk base[0..start] ++ @embedFile("kernels/absorb_four.metal") ++ "\n" ++ base[end..];
     },
     .header = nax_header,
 };
 
-pub var absorb_vec_kernel: l.Kernel = .{
+const absorb_vec_spec = l.Kernel{
     .name = "hy41tp_absorb_vec",
     .inputs = &.{ "q", "w", "s", "b", "rot" },
     .outputs = &.{"out"},
     .body = @embedFile("kernels/absorb_vec.metal"),
 };
+pub var absorb_vec_kernel = absorb_vec_spec;
+var absorb_vec_bf = l.Projection.init(absorb_vec_spec, 1);
 
 const out_inputs = [_][*:0]const u8{ "pacc", "pm", "pl", "sink", "w", "s", "b", "gate" };
-pub var out_vec_kernel: l.Kernel = .{
+const out_vec_spec = l.Kernel{
     .name = "hy41tp_out_vec",
     .inputs = &out_inputs,
     .outputs = &.{"out"},
     .body = @embedFile("kernels/out_vec.metal"),
 };
+pub var out_vec_kernel = out_vec_spec;
+var out_vec_bf = l.Projection.init(out_vec_spec, 4);
 
 /// Whether a read of 1 to 7 splits takes a text for just as many: not once a load could not make them. Then it takes the one for 8.
 pub var short_rows_ready = true;
@@ -163,14 +169,17 @@ pub var short_rows_ready = true;
 /// attn_out of one row. A lane for each split: a text for each number of them up to 8, and one of 32 lanes, shorter where all are there.
 fn outRow(g: *Graph, args: *const [out_inputs.len]Array, h: c_int, splits: c_int) !Array {
     const most: c_int = if (splits > 8) max_splits else if (short_rows_ready) splits else 8;
-    return (try l.launch(g, &out_vec_kernel, args, .{ .grid = .{ 8 * 256, h, 1 }, .group = 256 }, &.{ .{ "MAX_SPLITS", most }, .{ "FULL", @intFromBool(splits == most) } }, 1, .{.{ &.{ 1, h * value }, .bfloat16 }}))[0];
+    return (try out_vec_bf.run(g, &out_vec_kernel, args, .{ .grid = .{ 8 * 256, h, 1 }, .group = 256 }, &.{ .{ "MAX_SPLITS", most }, .{ "FULL", @intFromBool(splits == most) } }, 1, .{.{ &.{ 1, h * value }, .bfloat16 }}))[0];
 }
+
+/// The loader can also warm makeRow with plain BF16 weights.
+pub const makes_bf16 = true;
 
 /// Has Metal compile the texts of `outRow`, on a layer's own `kv_b` and `sinks`: one first launched in a reply would stop it. MLX makes a text of its
 /// arguments' types, so they are those of `attendBy`. How many it made; none for a layer that the kernel does not serve.
 pub fn makeRow(g: *Graph, kv_b: l.Packed, sinks: Array) !usize {
     const h = kit.mlx_ops.shape(sinks)[0];
-    if (h != 16 and h != 32) return 0;
+    if ((h != 16 and h != 32) or !kv_b.supports(h * (key + value), latent)) return 0;
     const gate = try g.zeros(&.{ 1, h * value }, .bfloat16);
     const splits = [_]c_int{ 1, 2, 3, 4, 5, 6, 7, 8, 9, max_splits };
     for (splits) |n| {
@@ -192,7 +201,7 @@ pub fn absorbed(g: *Graph, q: Array, angles: Array, kv_b: l.Packed, sinks: Array
     if (sh.len != 1) return null;
     const h = sh[0];
     const c: Call = .{ .q = q, .angles = angles, .kv_b = kv_b, .kv = &.{}, .rows = &.{}, .sinks = sinks, .gate = q, .alone = true };
-    if (vectorParts(&c, 1, h) == null or !l.is(q, .bfloat16, &.{ 1, h * value }) or !l.is(angles, .float32, &.{ 1, rotary }) or !kv_b.has(&.{h * (key + value)}, latent, 8) or !l.ready(g.s)) return null;
+    if (vectorParts(&c, 1, h) == null or !l.is(q, .bfloat16, &.{ 1, h * value }) or !l.is(angles, .float32, &.{ 1, rotary }) or !kv_b.supports(h * (key + value), latent) or !l.ready(g.s)) return null;
     return try absorb(g, &c, 1, h);
 }
 
@@ -201,13 +210,15 @@ pub fn absorb(g: *Graph, c: *const Call, r: c_int, h: c_int) !Array {
     const args = [_]Array{ c.q, c.kv_b.w, c.kv_b.scales, c.kv_b.biases, c.angles };
     const shape = [_]c_int{ r, h, row_width };
     if (vectorParts(c, r, h)) |parts| {
-        const y = try l.launch(g, &absorb_vec_kernel, &args, .{ .grid = .{ parts * 256, h, 1 }, .group = 256 }, &.{ .{ "PC", parts }, .{ "ROWS", 1 } }, 1, .{.{ &shape, .bfloat16 }});
+        const y = try absorb_vec_bf.run(g, &absorb_vec_kernel, &args, .{ .grid = .{ parts * 256, h, 1 }, .group = 256 }, &.{ .{ "PC", parts }, .{ "ROWS", 1 } }, 1, .{.{ &shape, .bfloat16 }});
         return y[0];
     }
-    if (c.keys) |w| if (try keys.absorb(g, w, c.q, c.angles, h)) |y| return y;
+    // A BF16 `kv_b` has those rows itself.
+    if (c.keys orelse if (c.kv_b.scales.ctx == null) c.kv_b.w else null) |w| if (try keys.absorb(g, w, c.q, c.angles, h)) |y| return y;
     const at: l.Grid = .{ .grid = .{ latent / 64 * 64, h, @divTrunc(r + 15, 16) }, .group = 64 };
-    const kernel = if (r > 1) &absorb_four_kernel else &absorb_kernel;
-    const out = try l.launch(g, kernel, &args, at, &.{}, 1, .{.{ &shape, .bfloat16 }});
+    // BF16 rows need no staging of a query in two pieces, so they have one text for every width.
+    const kernel = if (c.kv_b.scales.ctx != null and r > 1) &absorb_four_kernel else &absorb_kernel;
+    const out = try absorb_bf.run(g, kernel, &args, at, &.{}, 1, .{.{ &shape, .bfloat16 }});
     return out[0];
 }
 
@@ -353,21 +364,25 @@ fn blocks(g: *Graph, c: *const Call, q: Array, r: c_int, h: c_int) anyerror![3]A
     return shared(g, c, q, r, h, blockFours(c.rows, &fours), 128);
 }
 
-var out_kernel: l.Kernel = .{
+const out_spec = l.Kernel{
     .name = "hy41tp_attn_out",
     .inputs = &out_inputs,
     .outputs = &.{"out"},
     .body = @embedFile("kernels/attn_out.metal"),
     .header = nax_header,
 };
+var out_kernel = out_spec;
+var out_bf = l.Projection.init(out_spec, 4);
 
-pub var out_lanes_kernel: l.Kernel = .{
+const out_lanes_spec = l.Kernel{
     .name = "hy41tp_attn_out_lanes",
     .inputs = &out_inputs,
     .outputs = &.{"out"},
     .body = @embedFile("kernels/attn_out_lanes.metal"),
     .header = nax_header,
 };
+pub var out_lanes_kernel = out_lanes_spec;
+pub var out_lanes_bf = l.Projection.init(out_lanes_spec, 4);
 
 /// o_proj's input, BF16 `[R, H * 256]`: every head's values times its gate. Null where `refusal` names a reason.
 pub fn attend(g: *Graph, c: *const Call) !?Array {
@@ -439,20 +454,22 @@ fn join(g: *Graph, c: *const Call, p: [3]Array, r: c_int, h: c_int) !Array {
         const splits = kit.mlx_ops.shape(p[1])[2];
         // Limit the compiled texts to the splits of long chats and those chosen by fewer.
         if (splits == 1 or splits == 2 or splits == 4 or splits == 16) {
-            const out = try l.launch(g, &out_lanes_kernel, &args, at, &.{ .{ "NSG", nsg }, .{ "MAX_SPLITS", max_splits }, .{ "SPLITS", splits } }, 1, .{.{ &.{ r, h * value }, .bfloat16 }});
+            const out = try out_lanes_bf.run(g, &out_lanes_kernel, &args, at, &.{ .{ "NSG", nsg }, .{ "MAX_SPLITS", max_splits }, .{ "SPLITS", splits } }, 1, .{.{ &.{ r, h * value }, .bfloat16 }});
             return out[0];
         }
     }
-    const out = try l.launch(g, &out_kernel, &args, at, &.{ .{ "NSG", nsg }, .{ "MAX_SPLITS", max_splits } }, 1, .{.{ &.{ r, h * value }, .bfloat16 }});
+    const out = try out_bf.run(g, &out_kernel, &args, at, &.{ .{ "NSG", nsg }, .{ "MAX_SPLITS", max_splits } }, 1, .{.{ &.{ r, h * value }, .bfloat16 }});
     return out[0];
 }
 
-pub var norm_kernel: l.Kernel = .{
+const norm_spec = l.Kernel{
     .name = "hy41tp_q_norm_b",
     .inputs = &.{ "x", "norm", "w", "s", "b", "eps" },
     .outputs = &.{"out"},
     .body = @embedFile("kernels/q_norm_b.metal"),
 };
+pub var norm_kernel = norm_spec;
+var norm_bf = l.Projection.init(norm_spec, 2);
 
 /// The inputs of a `q_b` that `normedProduct`'s text takes with `norm`.
 pub fn normedWidth(norm: Array, q_b: l.Packed) ?c_int {
@@ -462,17 +479,17 @@ pub fn normedWidth(norm: Array, q_b: l.Packed) ?c_int {
     const n = kit.mlx_ops.shape(q_b.w)[0];
     // MLX norms a longer row with other threadgroups, and multiplies other shapes by another kernel.
     if (k > 4096 or @rem(k, 512) != 0 or @rem(n, 8) != 0) return null;
-    return if (l.is(norm, .bfloat16, sh) and q_b.has(&.{n}, k, 8)) k else null;
+    return if (l.is(norm, .bfloat16, sh) and q_b.supports(n, k)) k else null;
 }
 
 /// q_b's product of one row's normed latent query, both in one launch: `x` BF16 `[1, K]` as `q_a` gives it, `norm` BF16 `[K]`, `q_b` `[N, K]` at
-/// 8 bits. The words of MLX's norm and product. Null where it does not serve the call.
+/// 8 bits or BF16. At 8 bits the words are those of MLX's norm and product. Null where it does not serve the call.
 pub fn normedProduct(g: *Graph, x: Array, norm: Array, q_b: l.Packed, eps: f32) !?Array {
     const k = normedWidth(norm, q_b) orelse return null;
     const n = kit.mlx_ops.shape(q_b.w)[0];
     if (!l.is(x, .bfloat16, &.{ 1, k }) or !l.ready(g.s)) return null;
     const args = [_]Array{ x, norm, q_b.w, q_b.scales, q_b.biases, try g.fromSlice(f32, &.{eps}, &.{1}) };
-    const out = try l.launch(g, &norm_kernel, &args, .{ .grid = .{ n * 8, 1, 1 }, .group = 64 }, &.{.{ "K", k }}, 1, .{.{ &.{ 1, n }, .bfloat16 }});
+    const out = try norm_bf.run(g, &norm_kernel, &args, .{ .grid = .{ n * 8, 1, 1 }, .group = 64 }, &.{.{ "K", k }}, 1, .{.{ &.{ 1, n }, .bfloat16 }});
     return out[0];
 }
 

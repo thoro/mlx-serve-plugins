@@ -33,13 +33,13 @@ pub var planned: c_int = round_plan_rows;
 /// than among more.
 pub const vector_rows = 4;
 /// The same where no two rows are one request's, which share few experts: as many as the kernels take in a call.
-const vector_requests = 8;
+pub const vector_requests = 8;
 pub const topk = 16;
 /// The matrix unit's tile: slots of an expert a pass takes. Few slots share an expert in decode, and the unit works for a whole tile.
 pub const span = 8;
 /// Groups of 64 inputs that a simdgroup multiplies one after the other. With more of them the few passes of one row wait for their loads.
 const depth = 6;
-const max_experts = 1024;
+pub const max_experts = 1024;
 const plan_threads = 256;
 
 /// A layer's weights as a rank holds them: `n` of the experts' and of the shared expert's inner numbers, `k` latent ones, `hidden` of the stream.
@@ -116,7 +116,7 @@ fn planRows(rows: c_int) c_int {
 }
 
 /// Whether the plan fits the threadgroup's 32 KB: a bit a row and a place for each expert, and up to `decode_rows` rows the picks.
-fn planFits(rows: c_int, bank: c_int) bool {
+pub fn planFits(rows: c_int, bank: c_int) bool {
     const made = planRows(rows);
     const kept = if (made <= decode_rows) made * topk else 0;
     return rows <= made and 4 * (kept + bank * (1 + @divExact(made, 32)) + 2 * plan_threads / 32) <= 32 * 1024;
@@ -130,7 +130,7 @@ pub fn anyRows(bits: c_int, limit: f32) bool {
 pub const Refusal = enum { no_gpu, no_matrix_unit, rows, bits, formats };
 
 /// Each slot's part of the routed sum, `[R * 16, k]`, by slot or where `place` says.
-const Parts = struct { parts: Array, place: ?Array = null };
+pub const Parts = struct { parts: Array, place: ?Array = null };
 
 const Shape = struct { r: c_int, k: c_int, n: c_int, experts: c_int };
 
@@ -146,21 +146,31 @@ fn whole(limit: f32) bool {
 }
 
 pub fn refusal(s: kit.mlx_ops.Stream, w: *const Weights, h: Array, ids: Array, weights: Array) ?Refusal {
-    if (std.mem.indexOfScalar(c_int, &.{ 4, 5, 6, 8 }, w.bits) == null) return .bits;
+    if (!coded(w.bits)) return .bits;
     const d = shapeOf(w, h) orelse return .formats;
+    const hidden = kit.mlx_ops.shape(h)[1];
+    if (misfit(w, d, hidden)) |why| return why;
+    if (!l.is(h, .bfloat16, &.{ d.r, hidden }) or !l.is(ids, .uint32, &.{ d.r, topk }) or !l.is(weights, .float32, &.{ d.r, topk })) return .formats;
+    return if (l.ready(s)) null else .no_matrix_unit;
+}
+
+fn coded(bits: c_int) bool {
+    return std.mem.indexOfScalar(c_int, &.{ 4, 5, 6, 8 }, bits) != null;
+}
+
+/// What of the weights alone does not serve `d.r` rows of `hidden` numbers.
+fn misfit(w: *const Weights, d: Shape, hidden: c_int) ?Refusal {
     if (d.r < 1 or d.r > max_rows) return .rows;
     // The kit's sorted gathers know no others.
     if (d.r > decode_rows and !anyRows(w.bits, w.limit)) return .bits;
-    const hidden = kit.mlx_ops.shape(h)[1];
-    const fits = d.experts > topk and d.experts <= max_experts and l.is(h, .bfloat16, &.{ d.r, hidden }) and
-        l.is(ids, .uint32, &.{ d.r, topk }) and l.is(weights, .float32, &.{ d.r, topk }) and
+    const fits = d.experts > topk and d.experts <= max_experts and
         w.gate_up.has(&.{ d.experts, 2, d.n }, d.k, w.bits) and w.down.has(&.{ d.experts, d.k }, d.n, w.bits) and
         w.latent.has(&.{d.k}, hidden, 8) and w.shared.has(&.{2 * d.n}, hidden, 8) and w.close.has(&.{hidden}, d.k + d.n, 8);
     if (!fits) return .formats;
     if (d.r <= decode_rows and !planFits(d.r, d.experts)) return .formats;
     if (w.blocks_only and (w.bits != 4 or w.blocks != null)) return .formats;
     if (w.blocks) |b| if (w.bits != 4 or !b.gate_up.has(&.{ d.experts, 2, d.n }, d.k, 4) or !b.down.has(&.{ d.experts, d.k }, d.n, 4)) return .formats;
-    return if (l.ready(s)) null else .no_matrix_unit;
+    return null;
 }
 
 /// The router's picks, u32 and F32 `[R, 16]`. `twice`: the ids doubled, where the router made them too.
@@ -281,8 +291,13 @@ var plan_kernel: l.Kernel = .{
 };
 
 pub fn plan(g: *Graph, ids: Array, rows: c_int, experts: c_int) !Array {
+    return planOf(g, ids, rows, experts, span);
+}
+
+/// `plan` with passes of up to `slots` slots of an expert, for a kernel that reads `plan` as its text names the passes.
+pub fn planOf(g: *Graph, ids: Array, rows: c_int, experts: c_int, slots: c_int) !Array {
     const out = try l.launch(g, &plan_kernel, &.{ids}, .{ .grid = .{ plan_threads, 1, 1 }, .group = plan_threads }, &.{
-        .{ "E", experts }, .{ "TOPK", topk }, .{ "SPAN", span }, .{ "TPG", plan_threads }, .{ "ROWS", planRows(rows) },
+        .{ "E", experts }, .{ "TOPK", topk }, .{ "SPAN", slots }, .{ "TPG", plan_threads }, .{ "ROWS", planRows(rows) },
     }, 1, .{.{ &.{2 + 2 * rows * topk}, .uint32 }});
     return out[0];
 }
@@ -481,21 +496,23 @@ fn sortedBlocks(g: *Graph, b: Blocks, w: *const Weights, d: Shape, input: Array,
     return try g.keep(parts);
 }
 
+/// A prompt's picks `ids` `[r, 16]` of `bank` experts sorted by expert: each slot's place in that order, then in that order the experts and the slots'
+/// rows. Null where the kit declines. `expert12.zig` sorts by it too.
+pub fn sortOf(g: *Graph, ids: Array, r: c_int, bank: c_int) !?[3]Array {
+    // Only the prompt sort uses the kit's wide scan. Restore its setting on refusal as well.
+    const route_pack = kit.blocks.moe.verify_kernels;
+    const was = route_pack.scan_wide;
+    defer route_pack.scan_wide = was;
+    route_pack.scan_wide = r > planned;
+    const sort = (try route_pack.moePrefillRoutePack(g.s, try g.reshape(ids, &.{r * topk}), topk, bank)) orelse return null;
+    return .{ try g.adopt(sort.inverse), try g.adopt(sort.sorted), try g.adopt(sort.lhs) };
+}
+
 /// A prompt's, expert by expert. Null where one of the kit's kernels does not hold what it checks on its first use.
 fn sorted(g: *Graph, w: *const Weights, d: Shape, x: Array, ids: Array) !?Parts {
     const moe = kit.blocks.moe;
     const bits: u32 = @intCast(w.bits);
-    // Only the prompt sort uses the kit's wide scan. Restore its setting on refusal as well.
-    const sort = blk: {
-        const route_pack = moe.verify_kernels;
-        const was = route_pack.scan_wide;
-        defer route_pack.scan_wide = was;
-        route_pack.scan_wide = d.r > planned;
-        break :blk (try route_pack.moePrefillRoutePack(g.s, try g.reshape(ids, &.{d.r * topk}), topk, d.experts)) orelse return null;
-    };
-    const place = try g.adopt(sort.inverse);
-    const by = try g.adopt(sort.sorted);
-    const row = try g.adopt(sort.lhs);
+    const place, const by, const row = (try sortOf(g, ids, d.r, d.experts)) orelse return null;
     const table = try kit.blocks.hc.hc_prefill.sigmoidTable(g.s);
     const input = try g.reshape(x, &.{ d.r, 1, d.k });
     if (promptBanks(w)) |b| {
@@ -509,12 +526,42 @@ fn sorted(g: *Graph, w: *const Weights, d: Shape, x: Array, ids: Array) !?Parts 
     return .{ .parts = try g.adopt(parts), .place = place };
 }
 
+/// Whether a call of `rows` rows over `bank` experts is past the plan: its picks are sorted by expert then, as a prompt's.
+pub fn pastPlan(rows: c_int, bank: c_int) bool {
+    return rows > decode_rows and (rows > planned or !planFits(rows, bank));
+}
+
+/// The launch that a call's experts take, whatever numbers the pack holds them in: vectors for a few rows, a round's plan, and past it the sorted
+/// picks of a prompt, on one unpacked weight tile a group (`stream`) or on the tiles of narrower and wider calls.
+pub const Way = enum { few, plan, stream, sorted };
+
+/// By the rows alone. 5 rows of one request go as vectors too, 6 do not.
+fn wayOf(w: *const Weights, d: Shape, apart: bool) Way {
+    if (pastPlan(d.r, d.experts)) return if (promptBanks(w) != null and single.streams(d.r * topk, d.experts, d.k, d.n)) .stream else .sorted;
+    return if (whole(w.limit) and d.r <= @as(c_int, if (apart) vector_requests else vector_rows + 1)) .few else .plan;
+}
+
+/// The launch of `rows` rows, for the load's log; `apart` as in `half`. Null where `refusal` would name a reason of the weights'.
+pub fn wayAt(w: *const Weights, rows: c_int, apart: bool) ?Way {
+    if (!coded(w.bits)) return null;
+    const sh = kit.mlx_ops.shape;
+    const bank = sh(w.gate_up.w);
+    const latent = sh(w.latent.w);
+    if (bank.len != 4 or latent.len != 2) return null;
+    const d: Shape = .{ .r = rows, .k = @divTrunc(bank[3] * 32, w.bits), .n = bank[2], .experts = bank[0] };
+    return if (misfit(w, d, latent[1] * 4) == null) wayOf(w, d, apart) else null;
+}
+
 fn partsOfRows(g: *Graph, w: *const Weights, d: Shape, x: Array, to: Route, apart: bool) !?Parts {
     const ids = to.ids;
-    if (d.r > decode_rows and (d.r > planned or !planFits(d.r, d.experts))) return sorted(g, w, d, x, ids);
-    const near = !apart and d.r == vector_rows + 1 and forms.few(@intCast(d.r));
-    if (near) forms.ran(.nears, @intCast(d.r));
-    if (near or d.r <= @as(c_int, if (apart) vector_requests else vector_rows)) if (try vectors(g, w, x, ids, to.twice)) |parts| return .{ .parts = parts };
+    switch (wayOf(w, d, apart)) {
+        .stream, .sorted => return sorted(g, w, d, x, ids),
+        .few => {
+            if (!apart and d.r == vector_rows + 1) forms.ran(.nears, @intCast(d.r));
+            if (try vectors(g, w, x, ids, to.twice)) |parts| return .{ .parts = parts };
+        },
+        .plan => {},
+    }
     return .{ .parts = try passes(g, &expert_kernel, w, x, ids, try plan(g, ids, d.r, d.experts)) };
 }
 
@@ -528,7 +575,7 @@ pub fn joined(g: *Graph, w: *const Weights, x: Array, beside: Array, to: Route, 
 
 /// The rows' sum launch: `widths[0]` latent numbers a row and `widths[1]` of the shared expert's behind them. `weights`, `beside` and `at` hold one row
 /// for each it makes, `p.parts` of a sorted call may hold more.
-fn summed(g: *Graph, widths: [2]c_int, p: Parts, weights: Array, beside: Array, at: Array) !Array {
+pub fn summed(g: *Graph, widths: [2]c_int, p: Parts, weights: Array, beside: Array, at: Array) !Array {
     const r = kit.mlx_ops.shape(beside)[0];
     const width = widths[0] + widths[1];
     const out = try l.launch(g, &sum_kernel, &.{ p.parts, weights, beside, at }, .{ .grid = .{ @divExact(width, 4), r, 1 }, .group = 32 }, &.{
@@ -537,21 +584,26 @@ fn summed(g: *Graph, widths: [2]c_int, p: Parts, weights: Array, beside: Array, 
     return out[0];
 }
 
-/// `joined` of all rows of `besides`, which stand in turn in `x` and `to`, with a sum launch for each: what only the later ones need, their
-/// `beside` too, is then made behind the first one's end. Null as `joined`, or where the rows' parts lie by slot. Same words.
+/// `joined` of all rows of `besides`, which stand in turn in `x` and `to`, with a sum launch for each. Null as `joined`, or where the rows' parts lie by
+/// slot. Same words.
 pub fn joinedEach(comptime n: usize, g: *Graph, w: *const Weights, x: Array, besides: [n]Array, to: Route) !?[n]Array {
     const d = shapeOf(w, x).?;
     if (d.r <= planned) return null;
-    const p = (try partsOfRows(g, w, d, x, to, false)) orelse return null;
-    const place = try g.reshape(p.place.?, &.{ d.r, topk });
+    return try summedEach(n, g, .{ d.k, d.n }, (try partsOfRows(g, w, d, x, to, false)) orelse return null, besides, to);
+}
+
+/// `summed` for each of `besides`, from the parts `p` that a sorted call made of all their rows: what only the later ones need, their `beside` too, is
+/// then made behind the first one's end.
+pub fn summedEach(comptime n: usize, g: *Graph, widths: [2]c_int, p: Parts, besides: [n]Array, to: Route) ![n]Array {
+    const place = try g.reshape(p.place.?, kit.mlx_ops.shape(to.ids));
     var out: [n]Array = undefined;
     var from: c_int = 0;
     for (besides, &out) |beside, *o| {
         const end = from + kit.mlx_ops.shape(beside)[0];
-        o.* = try summed(g, .{ d.k, d.n }, p, try g.sliceAxis(to.weights, 0, from, end), beside, try g.sliceAxis(place, 0, from, end));
+        o.* = try summed(g, widths, p, try g.sliceAxis(to.weights, 0, from, end), beside, try g.sliceAxis(place, 0, from, end));
         from = end;
     }
-    std.debug.assert(from == d.r);
+    std.debug.assert(from == kit.mlx_ops.shape(to.ids)[0]);
     return out;
 }
 
@@ -564,16 +616,27 @@ pub fn behindShared(g: *Graph, latent: Array, shared: Array) !Array {
 /// names no expert twice in a row. `apart`: each row is another request's. Null where `refusal` names a reason.
 pub fn half(g: *Graph, w: *const Weights, h: Array, to: Route, apart: bool) !?Array {
     if (refusal(g.s, w, h, to.ids, to.weights) != null) return null;
-    const in = try entered(g, w, h, to);
-    const sum = (try joined(g, w, try behindShared(g, in.low, in.beside), in.beside, in.to, apart)) orelse return null;
+    const in = try front(g, try w.latent.times(g, h, 8), try w.shared.times(g, h, 8), to);
+    const sum = (try joined(g, w, in.low, in.beside, in.to, apart)) orelse return null;
     if (try w.close.ringing(g, sum)) |y| return y;
     return try w.close.times(g, sum, 8);
 }
 
-/// The latent rows, the shared expert's inner numbers, the picks.
-fn entered(g: *Graph, w: *const Weights, h: Array, to: Route) !struct { low: Array, beside: Array, to: Route } {
-    var in: [3]Array = .{ try w.latent.times(g, h, 8), try w.shared.times(g, h, 8), to.ids };
-    if (kit.mlx_ops.shape(h)[0] > planned) try @import("../rows.zig").together(g, &in, &.{});
+/// What the experts' launches of a call read: the latent rows, the shared expert's inner numbers, the picks.
+pub const Front = struct { low: Array, beside: Array, to: Route };
+
+/// The latent rows wait for the shared expert's product. Whatever format the experts have.
+pub fn front(g: *Graph, low: Array, beside: Array, to: Route) !Front {
+    var in = try entered(g, low, beside, to);
+    in.low = try behindShared(g, in.low, in.beside);
+    return in;
+}
+
+/// The two products of a prompt run beside the router's last launch. MLX alone would encode the latent one behind the sort of the picks and the shared
+/// one beside the experts' second product. Same words.
+fn entered(g: *Graph, low: Array, beside: Array, to: Route) !Front {
+    var in: [3]Array = .{ low, beside, to.ids };
+    if (kit.mlx_ops.shape(low)[0] > planned) try @import("../rows.zig").together(g, &in, &.{});
     return .{ .low = in[0], .beside = in[1], .to = .{ .ids = in[2], .weights = to.weights, .twice = to.twice } };
 }
 
@@ -581,7 +644,7 @@ fn entered(g: *Graph, w: *const Weights, h: Array, to: Route) !struct { low: Arr
 /// expert, both made once that part is. `other`: the other rank's `shared`. Null as `half`.
 pub fn latentHalf(g: *Graph, w: *const Weights, other: l.Packed, h: Array, to: Route, apart: bool) !?[3]Array {
     if (refusal(g.s, w, h, to.ids, to.weights) != null) return null;
-    const in = try entered(g, w, h, to);
+    const in = try entered(g, try w.latent.times(g, h, 8), try w.shared.times(g, h, 8), to);
     const d = shapeOf(w, h).?;
     const p = (try partsOfRows(g, w, d, in.low, in.to, apart)) orelse return null;
     const part = try summed(g, .{ d.k, 0 }, p, to.weights, in.low, p.place orelse in.to.ids);

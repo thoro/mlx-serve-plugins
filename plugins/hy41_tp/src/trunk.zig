@@ -54,10 +54,12 @@ pub const Trunk = struct {
         cfg: *const Config,
         /// Tokens the tables add nothing at.
         silent: [3]u32,
+        /// The experts are in 12 bits, on both ranks (`config.Kind.lossless`).
+        lossless: bool,
         turns: A,
         embed: A,
         layers: []const Layer,
-        /// For each layer, where a trial's load holds them (`holdWholes`).
+        /// For each layer, where the pair holds them (`latent_sum.hold`).
         wholes: []const ?latent_sum.Whole = &.{},
         tables: []const engram.Table,
         head_site: streams.Site,
@@ -101,7 +103,7 @@ pub const Trunk = struct {
         const all: Input = .{ .flat = flat, .row = row, .found = found, .dt = dt };
         const last_row = r.logits == .last_row and !r.want_hidden and r.slots == 1;
         var x: streams.Streams = undefined;
-        const once = read_trial.takes(n) and (!@import("builtin").is_test or n <= halves.through);
+        const once = read_trial.takes(n, w.lossless) and (!@import("builtin").is_test or n <= halves.through);
         if (cutOf(&r, &c, counts.len > 0)) |cut| {
             const second = [_]u32{c.positions[0] + @as(u32, @intCast(cut))};
             var ctx_a = c;
@@ -248,6 +250,38 @@ fn cutOf(r: *const run.Run, c: *const Ctx, uneven: bool) ?c_int {
     const before: c_int = @intCast(c.positions[0] % config.pool);
     const cut = @divFloor(@divFloor(r.rows, 2) + tile - 1, tile) * tile - before;
     return if (cut > 0 and cut < r.rows) cut else null;
+}
+
+test "hy41_tp read once: both ranks take one 12-bit stream through the longest merged tail" {
+    const t = std.testing;
+    const bank = fast.experts;
+    // The host may add a tail shorter than TAIL_MERGE_MAX. Exercise every starting group offset.
+    for (1..bank.max_rows) |length| {
+        const n: c_int = @intCast(length);
+        for (0..config.pool) |offset| {
+            const pos = [_]u32{@intCast(offset)};
+            const r: run.Run = .{ .mode = .prefill, .rows = n, .positions = &pos };
+            var first: ?c_int = null;
+            for ([_]u32{ 0, 1 }) |rank| {
+                var c: Ctx = undefined;
+                c.positions = r.positions;
+                c.tp = .{ .rank = rank, .world_size = 2, .ops = .{ .rank = rank, .world_size = 2, .all_sum = undefined, .all_gather = undefined } };
+                const cut = cutOf(&r, &c, false);
+                if (rank == 0) first = cut else try t.expectEqual(first, cut);
+                try t.expectEqual(n >= 960, cut != null);
+                if (cut) |a| {
+                    try t.expect(read_trial.takes(n, true));
+                    try t.expect(read_trial.takesHalves(a, n - a));
+                    // Both halves apart and the join must use the same activation and reduction.
+                    for ([_]c_int{ a, n - a, n }) |rows| {
+                        try t.expect(bank.pastPlan(rows, 512));
+                        try t.expect(fast.expert12.streams(rows * bank.topk, 512, 1536, 768, 10));
+                        try t.expect(fast.expert12.streams(rows * bank.topk, 512, 768, 1536, 10));
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// The rows of a pass before its first layer, `[rows, ..]`, but `found` `[tables, rows, ..]`.
@@ -729,7 +763,7 @@ const Flow = struct {
 
     /// What expert layer `i` has for a pass whose ranks add the latent rows. Null: they add the finished ones.
     fn wholeOf(f: *const Flow, i: usize) ?*const latent_sum.Whole {
-        if (f.w.wholes.len == 0 or !latent_sum.on or f.rows.tokens.len < latent_sum.least or f.link == .hops or f.owner != null) return null;
+        if (f.w.wholes.len == 0 or f.rows.tokens.len < latent_sum.least or f.link == .hops or f.owner != null) return null;
         return if (f.w.wholes[i]) |*whole| whole else null;
     }
 
@@ -753,16 +787,6 @@ const Head = struct {
     }
 };
 
-/// Every expert layer's matrices for `latent_sum`, made from both ranks' halves. `a` and `g` hold them.
-pub fn holdWholes(a: std.mem.Allocator, g: *Graph, tp: weights.Tp, w: *Trunk.Weights) !void {
-    const wholes = try a.alloc(?latent_sum.Whole, w.layers.len);
-    for (wholes, w.layers) |*to, *l| to.* = switch (l.mlp) {
-        .dense => null,
-        .experts => |*e| try .of(g, tp, e.shared, e.close, @intCast(w.cfg.routed_expert_hidden_size)),
-    };
-    w.wholes = wholes;
-}
-
 /// The target's weights; the slices are `a`'s.
 pub fn load(a: std.mem.Allocator, r: *const weights.Reader, silent: [3]u32) !Trunk.Weights {
     const cfg = r.cfg;
@@ -784,6 +808,7 @@ pub fn load(a: std.mem.Allocator, r: *const weights.Reader, silent: [3]u32) !Tru
     return .{
         .cfg = cfg,
         .silent = silent,
+        .lossless = r.lossless,
         .turns = try facts.turns(r.g, cfg),
         .embed = try r.get("model.embed_tokens.weight", .{}),
         .layers = layers,
