@@ -653,3 +653,48 @@ test "hy41_tp forms: at the release's widths, without a GPU: the sums a pair's r
     defer b.close();
     try expectForms(&b, false, 0);
 }
+
+test "hy41_tp gpu nine: route, stream and read-ahead bits separately keep all logits on a link" {
+    const tk = @import("fast/testkit.zig");
+    const trial = @import("trial.zig");
+    try tk.needNax();
+    const saved = trial.test_mask;
+    defer trial.test_mask = saved;
+    trial.test_mask = 0;
+    const forced = fast.waits.forced;
+    defer fast.waits.forced = forced;
+    fast.waits.forced = false;
+    const link = linked(0);
+    var b: Bench = undefined;
+    try b.openOn(tk.stream(), .{ .bits = 4, .released = true, .wide = true, .many = true }, &link, null);
+    defer b.close();
+    var first = try reference.newCache();
+    defer first.deinit();
+    try ops.eval(try b.g.adopt(try b.t.forward(&first, try b.g.zeros(&.{ 1, 1 }, .int32), .{ .hidden = false })));
+    const who = [_]usize{ 0, 1, 2, 3 };
+    for ([_]usize{ 1, 2, 4 }) |writers| {
+        for ([_]usize{ 8, 9, 12, 16, 17 }) |rows| {
+            var g = b.g.scope();
+            defer g.deinit();
+            var counts: [4]u32 = undefined;
+            for (counts[0..writers], 0..) |*c, i| c.* = @intCast(rows / writers + @as(usize, @intFromBool(i < rows % writers)));
+            var plain: A = undefined;
+            for ([_]u16{ 0, 1 << 7, 1 << 8, 1 << 13 }) |mask| {
+                var caches: [4]driver.Cache = undefined;
+                for (&caches) |*c| c.* = try reference.newCache();
+                defer for (&caches) |*c| c.deinit();
+                trial.test_mask = mask;
+                trial.nine = .{};
+                const out = try b.together(&g, &caches, who[0..writers], counts[0], if (writers == 1) &.{} else counts[0..writers]);
+                try ops.eval(out);
+                if (mask == 0) plain = out else try testing.expect(try sameWords(&g, plain, out));
+                const active = rows > 8 and rows <= 16;
+                try testing.expectEqual(trial.Nine{
+                    .route = if (active and mask == 1 << 7) 2 else 0,
+                    .stream = if (active and mask == 1 << 8) 7 else 0,
+                    .skip = if (active and mask == 1 << 13) 4 else 0,
+                }, trial.nine);
+            }
+        }
+    }
+}

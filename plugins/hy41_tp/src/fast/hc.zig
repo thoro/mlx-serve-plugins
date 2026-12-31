@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const kit = @import("mlx_serve");
+const trial = @import("../trial.zig");
 const forms = @import("../forms.zig");
 const l = @import("launch.zig");
 const waits = @import("waits.zig");
@@ -246,7 +247,9 @@ fn rowLaunch(comptime five: bool, g: *Graph, x: Streams, site: *const Site, e: A
     const at: l.Grid = .{ .grid = .{ cut.slices * cut.threads, l.filled(r, cut.slices, l.gpuCores()), 1 }, .group = cut.threads };
     const few: usize = @intCast(r);
     std.debug.assert(!x.waits or (!five and r <= forms.most_rows));
-    const again = forms.few(few);
+    // The same sums as row_kernel. At 9..16 the sum has already landed.
+    const extra = !five and d == 3072 and trial.between(few, .nine_stream);
+    const again = forms.few(few) or extra;
     if (x.waits) forms.ran(.waited, few);
     if (again) forms.ran(.twice, few);
     const kernel = if (five)
@@ -258,9 +261,11 @@ fn rowLaunch(comptime five: bool, g: *Graph, x: Streams, site: *const Site, e: A
     else
         &row_kernel;
     const outs = [_]l.Out{ .{ &.{ r, d }, .bfloat16 }, .{ &.{ r, 2 * mult }, .float32 }, .{ sh, .float32 }, .{ &.{ r * cut.slices, mix + 1 }, .float32 } };
-    return l.launch(g, kernel, &.{ x.y, x.norm, x.gates, x.h, e, site.mixes, site.scale, site.base, site.norm, counter }, at, &.{
+    const result = try l.launch(g, kernel, &.{ x.y, x.norm, x.gates, x.h, e, site.mixes, site.scale, site.base, site.norm, counter }, at, &.{
         .{ "D", d }, .{ "MIX", mix }, .{ "NT", cut.slices }, .{ "TPG", cut.threads },
     }, if (five) 5 else 4, if (five) outs ++ [_]l.Out{.{ &.{8}, .float32 }} else outs);
+    if (extra) trial.nine.stream += 1;
+    return result;
 }
 
 /// `enter` for one row that `refusal` serves, and the numbers which join products of five rows to one of `x` (`five.zig`), F32 `[8]`.

@@ -179,7 +179,25 @@ pub const Packed = struct {
             forms.ran(.many, rows);
             return y;
         };
+        if (bits == 8 and trial.between(rows, .nine_q8)) if (try p.tiled(g, x)) |y| {
+            trial.nine.q8 += 1;
+            return y;
+        };
         return p.fallback(g, x, bits);
+    }
+
+    /// Nine to sixteen rows as a single tile. Each 64-input affine step is the kit's.
+    /// More slices of K regroup the F32 additions and can change the last BF16 bit.
+    fn tiled(p: Packed, g: *Graph, x: Array) !?Array {
+        const r, const k = ops.shape(x)[0..2].*;
+        if (r <= 8 or r > trial.nine_max or ops.shape(p.w).len != 2) return null;
+        const n = ops.shape(p.w)[0];
+        const tile = tileOf(n, k) orelse return null;
+        if (!p.has(&.{n}, k, 8) or !is(x, .bfloat16, &.{ r, k }) or !ready(g.s)) return null;
+        const group_size = 32 * tile.slices;
+        const at = Grid{ .grid = .{ @divExact(n, tile.cols) * group_size, 1, 1 }, .group = group_size };
+        const ints = [_]Int{ .{ "COLS", tile.cols }, .{ "SLICES", tile.slices } };
+        return (try launch(g, &tile_kernel, &.{ x, p.w, p.scales, p.biases }, at, &ints, 1, .{.{ &.{ r, n }, .bfloat16 }}))[0];
     }
 
     /// The product for other widths and shapes declined by `many`.
@@ -243,12 +261,42 @@ pub const Packed = struct {
             const y = (try kit.blocks.qmm.lane_qmm.qmm(try g.zeros(&.{ rows, k }, .bfloat16), p.w, p.scales, p.biases, 8, group, g.s)) orelse return;
             try ops.eval(try g.adopt(y));
         }
+        // All widths of this trial have one text per (columns, slices).
+        if (trial.wanted() and tileOf(n, k) != null) {
+            var g = Graph.init(std.heap.c_allocator, s);
+            defer g.deinit();
+            if (try p.tiled(&g, try g.zeros(&.{ trial.nine_max, k }, .bfloat16))) |y| try ops.eval(y);
+        }
         for (2..forms.most_rows + 1) |rows| {
             var g = Graph.init(std.heap.c_allocator, s);
             defer g.deinit();
             try ops.eval(try p.manyRows(&g, try g.zeros(&.{ @intCast(rows), k }, .bfloat16), .warm) orelse return);
         }
     }
+};
+
+const Tile = struct { cols: c_int, slices: c_int };
+
+/// Only shapes faster on every paired cold turn at every width, M5 Ultra, 31 Dec.
+fn tileOf(n: c_int, k: c_int) ?Tile {
+    return switch (k) {
+        3072 => switch (n) {
+            576, 1024, 1536 => .{ .cols = 16, .slices = 16 },
+            4096 => .{ .cols = 32, .slices = 8 },
+            else => null,
+        },
+        1536, 2304 => if (n == 3072) .{ .cols = 16, .slices = 8 } else null,
+        1024 => if (n == 4096 or n == 8192) .{ .cols = 32, .slices = 8 } else null,
+        else => null,
+    };
+}
+
+var tile_kernel: Kernel = .{
+    .name = "hy41tp_nine_q8",
+    .inputs = &.{ "x", "w", "scales", "biases" },
+    .outputs = &.{"y"},
+    .header = kit.blocks.qmm.lane_qmm.HEADER,
+    .body = @embedFile("kernels/nine_q8.metal"),
 };
 
 /// Outputs per SIMD group under trial bit 9. On M5 Ultra (31 Dec), one saved 0.5 to 1.4 us on the two small
@@ -479,4 +527,83 @@ test {
     _ = dense;
     _ = @import("plain.zig");
     _ = @import("plain_test.zig");
+}
+
+test "hy41_tp nine: the Q8 shapes use whole groups and fit the threadgroup" {
+    var count: usize = 0;
+    for (release_shapes ++ [_][2]usize{ .{ 3072, 1536 }, .{ 13824, 3072 }, .{ 3072, 6912 } }) |shape| {
+        const n: c_int = @intCast(shape[0]);
+        const k: c_int = @intCast(shape[1]);
+        if (tileOf(n, k)) |tile| {
+            count += 1;
+            try std.testing.expectEqual(0, @rem(n, tile.cols));
+            try std.testing.expectEqual(0, @rem(k, 64));
+            try std.testing.expect(tile.slices > 1 and tile.slices <= @divExact(k, 64) and tile.slices * 32 <= 1024);
+            try std.testing.expect((tile.slices - 1) * 16 * tile.cols * 4 <= 32768);
+        }
+    }
+    try std.testing.expectEqual(8, count);
+    try std.testing.expect(tileOf(3072, 8192) == null and tileOf(8192, 3072) == null);
+}
+
+test "hy41_tp gpu nine: Q8 products for 1, 2 and 4 writers against the ordinary product and float64" {
+    try tk.needNax();
+    const t = std.testing;
+    const saved = trial.test_mask;
+    defer trial.test_mask = saved;
+    for (release_shapes ++ [_][2]usize{.{ 3072, 1536 }}) |shape| {
+        const n, const k = shape;
+        if (tileOf(@intCast(n), @intCast(k)) == null) continue;
+        var host = tk.Host.init(n * k);
+        defer host.deinit();
+        const m = try host.matrix(n, k, 8, 0.02);
+        const input = try host.normal(4 * 17 * k, 1);
+        var g = Graph.init(t.allocator, tk.stream());
+        defer g.deinit();
+        const w = try m.arrays(&g, &.{@intCast(n)});
+        for ([_]usize{ 1, 2, 4 }) |users| {
+            for ([_]usize{ 8, 9, 12, 16, 17 }) |rows| {
+                var scope = g.scope();
+                defer scope.deinit();
+                const data = try host.alloc(f32, rows * k);
+                for (0..rows) |i| {
+                    const u = i * users / rows;
+                    @memcpy(data[i * k ..][0..k], input[(u * 17 + i) * k ..][0..k]);
+                }
+                const x = try tk.bf16Array(&scope, data, &.{ @intCast(rows), @intCast(k) });
+                trial.nine = .{};
+                trial.test_mask = 0;
+                const plain = try tk.words(&scope, try w.times(&scope, x, 8));
+                try t.expectEqual(trial.Nine{}, trial.nine);
+                trial.test_mask = 1 << 4;
+                const got = try tk.words(&scope, try w.times(&scope, x, 8));
+                const active = rows > 8 and rows <= 16;
+                try t.expectEqual(trial.Nine{ .q8 = @intFromBool(active) }, trial.nine);
+                if (!active) {
+                    try t.expectEqualSlices(u16, plain, got);
+                    continue;
+                }
+                const ref = try host.alloc(f64, rows * n);
+                for (ref, plain) |*v, u| v.* = kit.testing.kernel_contract.spec.fromBf16(u);
+                try t.expect(tk.distance(got, ref) < 0.001);
+                // Stride through the outputs of every row including the last tile.
+                var xs: [3072]f64 = undefined;
+                var truth: [16 * 32]f64 = undefined;
+                var base: [16 * 32]u16 = undefined;
+                var sample: [16 * 32]u16 = undefined;
+                for (0..rows) |i| {
+                    for (xs[0..k], data[i * k ..][0..k]) |*v, a| v.* = a;
+                    for (0..32) |j| {
+                        const col = j * (n - 1) / 31;
+                        truth[i * 32 + j] = m.dot(col, xs[0..k]);
+                        base[i * 32 + j] = plain[i * n + col];
+                        sample[i * 32 + j] = got[i * n + col];
+                    }
+                }
+                const len = rows * 32;
+                const err = tk.distance(sample[0..len], truth[0..len]);
+                try t.expect(err < 0.0026 and err <= 1.05 * tk.distance(base[0..len], truth[0..len]));
+            }
+        }
+    }
 }

@@ -709,7 +709,7 @@ const Flow = struct {
 
     /// Reads `next` while the sum of `part` is on the link, if this pass does that.
     fn readAhead(f: *const Flow, g: *Graph, part: A, next: ?[3]A) !?A {
-        return if (f.link == .reads) if (next) |n| fast.ahead.read(g, &n, part) else null else null;
+        return if (f.link == .reads) if (next) |n| fast.ahead.readFor(g, &n, part, f.rows.tokens.len) else null else null;
     }
 
     /// What expert layer `i` has for a pass whose ranks add the latent rows. Null: they add the finished ones.

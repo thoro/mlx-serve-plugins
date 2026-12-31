@@ -4,6 +4,7 @@
 
 const std = @import("std");
 const kit = @import("mlx_serve");
+const trial = @import("../trial.zig");
 const l = @import("launch.zig");
 const order = @import("../rows.zig");
 const keys = @import("keys.zig");
@@ -288,20 +289,51 @@ pub fn facts(g: *Graph, rows: []const Row) !Array {
 /// From the queries `[R, H, 576]` in the KV rows' space: each split's unnormalised sum `[R, H, S, 512]`, largest score and weight sum `[R, H, S]`.
 pub const Read = fn (g: *Graph, c: *const Call, q: Array, r: c_int, h: c_int) anyerror![3]Array;
 
+/// Keep the cut experiments separate from the launches with identical sums.
+/// A different split count changes where softmax rescales and can change BF16 words.
+const TrialCut = enum { same, fewer_splits, indexed };
+
+fn trialCut(c: *const Call, h: c_int) TrialCut {
+    const n = c.rows.len;
+    if (n <= 8 or n > decode_rows or c.large or c.kv.len > 4 or c.own != null or c.kv_b.scales.ctx == null or !trial.has(.nine_fewer)) return .same;
+    if (c.picks) |p| {
+        if (h == 16 and kit.mlx_ops.shape(p)[1] == 511) return .indexed;
+    }
+    return if (c.kv.len >= 2 and n >= 17 and n <= 64) .fewer_splits else .same;
+}
+
+fn fourGroups(n: usize, h: c_int, splits: c_int, picked: bool) bool {
+    if (n < 12 or n > 64) return false;
+    if (picked) return h == 16 and splits == 16 and n <= 32;
+    return splits == 4 and ((h == 32 and n >= 20) or (h == 16 and n >= 48));
+}
+
 pub fn partials(g: *Graph, c: *const Call, q: Array, r: c_int, h: c_int) anyerror![3]Array {
     var most: usize = 0;
     for (c.rows) |x| most = @max(most, x.count);
     const groups: c_int = if (c.picks) |p| kit.mlx_ops.shape(p)[1] else 0;
     const wide = @divExact(h, 16);
     var s = cut(c.rows.len, most + @as(usize, @intCast(groups)) * group);
-    if (c.large and c.kv.len > 1 and r <= decode_rows) s = fewer(@max(c.round, c.rows.len), @intCast(wide), s);
+    const change = trialCut(c, h);
+    if (change == .indexed) {
+        s.splits = if (r <= 28) 8 else 4;
+        s.simdgroups = 4;
+    } else if ((c.large or change == .fewer_splits) and c.kv.len > 1 and r <= decode_rows) {
+        s = fewer(@max(c.round, c.rows.len), @intCast(wide), s);
+    }
+    // Same tile size and splits. Only four groups score the keys.
+    const four_groups = !c.large and c.own == null and s.simdgroups != 4 and trial.has(.nine_read) and fourGroups(c.rows.len, h, s.splits, groups > 0);
+    if (four_groups) s.simdgroups = 4;
     const meta = try facts(g, c.rows);
     const args = inputs(c, q, c.picks orelse meta, meta);
     const at: l.Grid = .{ .grid = .{ wide * 32 * s.simdgroups, l.filled(r, wide * s.splits, l.gpuCores()), s.splits }, .group = 32 * s.simdgroups };
     const parts = [_]c_int{ r, h, s.splits, latent };
-    return l.launch(g, &attn_kernel, &args, at, &.{ .{ "CHUNK", s.chunk }, .{ "GROUPS", groups }, .{ "GROUP", group }, .{ "PSG", s.simdgroups } }, 3, .{
+    const result = try l.launch(g, &attn_kernel, &args, at, &.{ .{ "CHUNK", s.chunk }, .{ "GROUPS", groups }, .{ "GROUP", group }, .{ "PSG", s.simdgroups } }, 3, .{
         .{ &parts, if (r > decode_rows) .bfloat16 else .float32 }, .{ parts[0..3], .float32 }, .{ parts[0..3], .float32 },
     });
+    if (four_groups) trial.nine.read += 1;
+    if (change == .indexed or (r >= 28 and change == .fewer_splits)) trial.nine.fewer += 1;
+    return result;
 }
 
 var shared_kernel: l.Kernel = .{
@@ -458,11 +490,16 @@ fn join(g: *Graph, c: *const Call, p: [3]Array, r: c_int, h: c_int) !Array {
     // Every threadgroup of a head joins all of its splits for itself, so one takes the head's 256 outputs and shares that work among 8 simdgroups.
     const nsg = 8;
     const at: l.Grid = .{ .grid = .{ value, h, @divTrunc(r + 15, 16) }, .group = 32 * nsg };
-    if (c.large and c.kv.len > 1 and r > 8 and r <= decode_rows) {
-        const splits = kit.mlx_ops.shape(p[1])[2];
+    const splits = kit.mlx_ops.shape(p[1])[2];
+    // The lane join keeps the sum order. Keep the existing policy for larger rounds.
+    const change = trialCut(c, h);
+    const extra = change == .same and !c.large and c.own == null and c.kv_b.scales.ctx != null and (splits == 4 or splits == 16) and r > 8 and r <= 64 and trial.has(.nine_join);
+    if (extra or change != .same or (c.large and c.kv.len > 1 and r > 8 and r <= decode_rows)) {
         // Limit the compiled texts to the splits of long chats and those chosen by fewer.
-        if (splits == 1 or splits == 2 or splits == 4 or splits == 16) {
+        if (splits == 1 or splits == 2 or splits == 4 or splits == 16 or change == .indexed) {
             const out = try out_lanes_bf.run(g, &out_lanes_kernel, &args, at, &.{ .{ "NSG", nsg }, .{ "MAX_SPLITS", max_splits }, .{ "SPLITS", splits } }, 1, .{.{ &.{ r, h * value }, .bfloat16 }});
+            if (extra) trial.nine.join += 1;
+            if (r < 28 and change == .fewer_splits) trial.nine.fewer += 1;
             return out[0];
         }
     }
@@ -540,4 +577,14 @@ pub fn kvRows(g: *Graph, x: Array, norm: Array, angles: Array, eps: f32, large: 
     const at: l.Grid = if (alone or wide) .{ .grid = .{ sh[0] * 256, 1, 1 }, .group = 256 } else .{ .grid = .{ sh[0] * 32, 1, 1 }, .group = 32 };
     const out = try l.launch(g, if (alone) &row_one_kernel else if (wide) &row_wide_kernel else &row_kernel, &.{ x, norm, angles, try g.fromSlice(f32, &.{eps}, &.{1}) }, at, &.{}, 1, .{.{ sh, .bfloat16 }});
     return out[0];
+}
+
+test "hy41_tp nine: four SIMD groups have distinct windows, short contexts and long-index limits" {
+    for (1..130) |n| {
+        try std.testing.expectEqual(n >= 20 and n <= 64, fourGroups(n, 32, 4, false));
+        try std.testing.expectEqual(n >= 48 and n <= 64, fourGroups(n, 16, 4, false));
+        try std.testing.expectEqual(n >= 12 and n <= 32, fourGroups(n, 16, 16, true));
+        try std.testing.expect(!fourGroups(n, 16, 8, true));
+        try std.testing.expect(!fourGroups(n, 32, 2, false));
+    }
 }

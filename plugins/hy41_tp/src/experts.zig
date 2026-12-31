@@ -6,6 +6,7 @@ const kit = @import("mlx_serve");
 const fast = @import("fast/fast.zig");
 const declined = @import("declined.zig");
 const forms = @import("forms.zig");
+const trial = @import("trial.zig");
 const latent_sum = @import("latent_sum.zig");
 const Rows = @import("rows.zig").Rows;
 const weights = @import("weights.zig");
@@ -89,7 +90,11 @@ pub const Experts = struct {
 
     /// The router's numbers that `rows` rows read.
     fn routerOf(m: *const Experts, rows: usize) A {
-        return if (rows == 1) m.narrow orelse m.router else m.router;
+        if (rows == 1) return m.narrow orelse m.router;
+        if (trial.between(rows, .nine_route)) if (m.narrow) |w| {
+            if (@import("fast/launch.zig").is(w, .bfloat16, &.{ 512, 3072 })) return w;
+        };
+        return m.router;
     }
 
     pub fn codes(m: *const Experts, limit: f32) fast.experts.Weights {
@@ -135,7 +140,8 @@ pub const Experts = struct {
 pub var watch: ?*const fn (A) anyerror!void = null;
 
 fn picksOf(g: *Graph, cfg: *const Config, m: *const Experts, x: A, batch: *const Rows) !fast.experts.Route {
-    const to = try route(g, cfg, m, x, batch.large);
+    var to = try route(g, cfg, m, x, batch.large);
+    to.users = batch.users;
     if (watch) |f| try f(to.ids);
     return to;
 }
@@ -233,7 +239,7 @@ fn many(g: *Graph, m: *const Experts, x: A, rows: usize, large: bool) !?A {
 pub fn route(g: *Graph, cfg: *const Config, m: *const Experts, x: A, large: bool) !fast.experts.Route {
     const k: c_int = @intCast(cfg.num_experts_per_tok);
     const rows: usize = @intCast(shape(x)[0]);
-    if (k == fast.experts.topk and forms.few(rows)) if (m.narrow) |narrow| if (try fast.experts.routeRows(g, narrow, x, m.bias, cfg.routed_scaling_factor)) |to| {
+    if (k == fast.experts.topk and (forms.few(rows) or trial.between(rows, .nine_route))) if (m.narrow) |narrow| if (try fast.experts.routeRows(g, narrow, x, m.bias, cfg.routed_scaling_factor)) |to| {
         forms.ran(.routed, rows);
         return to;
     };

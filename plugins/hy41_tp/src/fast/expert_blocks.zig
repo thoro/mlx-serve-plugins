@@ -88,8 +88,11 @@ fn downFold(slots: c_int) c_int {
     return if (slots >= 4 * 16) 4 else 1;
 }
 
+pub const extra_rows = 12;
+
 fn fewGrid(gated: bool, k: c_int, n: c_int, slots: c_int) ?l.Grid {
-    if (tile_inputs != 64 or slots < 16 or slots > 128 or @rem(slots, 16) != 0) return null;
+    if (tile_inputs != 64 or slots < 16 or @rem(slots, 16) != 0) return null;
+    if (slots > 128 and (slots > 16 * extra_rows or !@import("../trial.zig").has(.nine_experts))) return null;
     if (gated) {
         if (k != 1536 or n != 768) return null;
         const tall: c_int = if (slots == 16) 4 else if (slots == 32) 8 else 16;
@@ -437,6 +440,30 @@ test "hy41_tp few rows: whole rank tiles cover every slot and leave other input 
             try t.expect(at.tall > 0 and at.tall <= 32);
             try t.expect(fewGrid(gated, k - 64, n, slots) == null);
             try t.expect(fewGrid(gated, k, n - 32, slots) == null);
+        }
+    }
+}
+
+test "hy41_tp nine: extended vector grids cover both real bank shapes only with the expert bit" {
+    const trial = @import("../trial.zig");
+    const saved = trial.test_mask;
+    defer trial.test_mask = saved;
+    for ([_]u16{ 0, 1 << 4, 1 << 12 }) |mask| {
+        trial.test_mask = mask;
+        for (8..18) |r| {
+            const slots: c_int = @intCast(r * 16);
+            const gate = fewGrid(true, 1536, 768, slots);
+            const down_grid = fewGrid(false, 768, 1536, slots);
+            const active = r == 8 or (mask == 1 << 12 and r <= 12);
+            try std.testing.expectEqual(active, gate != null);
+            try std.testing.expectEqual(active, down_grid != null);
+            if (!active) continue;
+            try std.testing.expectEqual([3]c_int{ 32, 768, slots }, gate.?.grid);
+            try std.testing.expectEqual([3]c_int{ 32, 384, slots }, down_grid.?.grid);
+            try std.testing.expectEqual(16, gate.?.tall);
+            try std.testing.expectEqual(4, down_grid.?.tall);
+            try std.testing.expect(fewGrid(true, 128, 128, slots) == null);
+            try std.testing.expect(fewGrid(false, 768, 1536, slots - 1) == null);
         }
     }
 }

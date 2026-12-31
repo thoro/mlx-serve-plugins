@@ -1117,3 +1117,65 @@ test "hy41_tp gpu few rows: both blocked products give the kit's words before an
         try t.expectEqualSlices(u16, try tk.words(&scope, expected), try tk.words(&scope, try single.down(&scope, got, c, slots)));
     }
 }
+
+test "hy41_tp gpu nine: longer 1536 x 768 grids against the plan and two ordinary vector calls" {
+    try tk.needNax();
+    const trial = @import("../trial.zig");
+    const saved = trial.test_mask;
+    defer trial.test_mask = saved;
+    var b = try Block.init(4);
+    defer b.host.deinit();
+    var g = l.Graph.init(t.allocator, tk.stream());
+    defer g.deinit();
+    var w = try b.weights(&g);
+    w.gate_up = try experts.onlyBlocks(&g, w.gate_up);
+    w.down = try experts.onlyBlocks(&g, w.down);
+    w.blocks_only = true;
+    const all = try b.host.normal(16 * k, 1);
+    const shared = try b.host.normal(16 * 2 * n, 1);
+    const wts = try b.host.normal(16 * topk, 0.25);
+    for (wts) |*v| v.* = @abs(v.*);
+    for ([_]usize{ 1, 2, 4 }, [_]usize{ 9, 10, 12 }) |users, last| {
+        const ids = try picks(&b.host, 16, bank);
+        for ([_]usize{ 8, 9, 10, 11, 12, 13, 16 }) |rows| {
+            var scope = g.scope();
+            defer scope.deinit();
+            const r: c_int = @intCast(rows);
+            const low = try tk.bf16Array(&scope, all[0 .. rows * k], &.{ r, k });
+            const beside = try tk.bf16Array(&scope, shared[0 .. rows * 2 * n], &.{ r, 2 * n });
+            const chosen = try scope.fromSlice(u32, ids[0 .. rows * topk], &.{ r, topk });
+            const to = experts.Route{
+                .ids = chosen,
+                .twice = if (rows % 2 == 0) try scope.add(chosen, chosen) else null,
+                .weights = try scope.fromSlice(f32, wts[0 .. rows * topk], &.{ r, topk }),
+                .users = users,
+            };
+            const in = try experts.front(&scope, low, beside, to);
+            trial.test_mask = 0;
+            trial.nine = .{};
+            const plain = try tk.words(&scope, try experts.joined(&scope, &w, in.low, in.beside, in.to, false) orelse return error.Declined);
+            try t.expectEqual(trial.Nine{}, trial.nine);
+            trial.test_mask = 1 << 12;
+            const got = try tk.words(&scope, try experts.joined(&scope, &w, in.low, in.beside, in.to, false) orelse return error.Declined);
+            const active = rows > 8 and rows <= last;
+            try t.expectEqual(trial.Nine{ .experts = @intFromBool(active) }, trial.nine);
+            if (!active) {
+                try t.expectEqualSlices(u16, plain, got);
+                continue;
+            }
+            const ref = try b.host.alloc(f64, plain.len);
+            for (ref, plain) |*v, u| v.* = kit.testing.kernel_contract.spec.fromBf16(u);
+            try t.expect(tk.distance(got, ref) < 0.02);
+            // 4 to 6 rows per launch. Force the old vector path by asking for separate requests.
+            trial.test_mask = 0;
+            for ([_][2]c_int{ .{ 0, @divTrunc(r, 2) }, .{ @divTrunc(r, 2), r } }) |range| {
+                const from, const end = range;
+                const x = try scope.sliceAxis(low, 0, from, end);
+                const y = try scope.sliceAxis(beside, 0, from, end);
+                const picks_part = experts.Route{ .ids = try scope.sliceAxis(to.ids, 0, from, end), .weights = try scope.sliceAxis(to.weights, 0, from, end) };
+                const expected = try tk.words(&scope, try experts.joined(&scope, &w, x, y, picks_part, true) orelse return error.Declined);
+                try t.expectEqualSlices(u16, expected, got[@intCast(from * (k + n))..@intCast(end * (k + n))]);
+            }
+        }
+    }
+}
