@@ -911,3 +911,79 @@ test "hy41_tp own rows: bit 8 exchanges both owners' inputs and preserves the pr
     try testing.expectEqual(sums, p.sums);
     try testing.expectEqual(gathers, p.gathers);
 }
+
+/// Each rank's logits behind a prompt of 90 rows and one of its steps.
+const Answers = struct {
+    var said: [2][2][256]f32 = undefined;
+
+    fn job(b: *Bench) !void {
+        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
+        var g = b.g.scope();
+        defer g.deinit();
+        var cache = try reference.newCache();
+        defer cache.deinit();
+        for (&said[m.base.tp.rank], [_]c_int{ 90, 1 }) |*to, n| {
+            const logits = try g.astype(try b.prompt(&g, &cache, n), .float32);
+            try ops.eval(logits);
+            @memcpy(to, mlx.mlx_array_data_float32(logits).?[0..mlx.mlx_array_size(logits)]);
+        }
+    }
+
+    /// The largest difference between the two ranks' numbers and `want`, as a part of the largest number.
+    fn off(want: *const [2][2][256]f32) f32 {
+        var most: f32 = 0;
+        var far: f32 = 0;
+        for (want, &said) |*w, *s| for (w, s) |*a, *b| for (a, b) |x, y| {
+            most = @max(most, @abs(x));
+            far = @max(far, @abs(x - y));
+        };
+        return far / most;
+    }
+};
+
+test "hy41_tp latent sum: bit 7 adds the experts' latent rows and gives the reference's streams and logits, from floats and from codes" {
+    const trial = @import("trial.zig");
+    const latent_sum = @import("latent_sum.zig");
+    const least = latent_sum.least;
+    trial.test_wanted = true;
+    latent_sum.least = 9;
+    defer {
+        latent_sum.least = least;
+        trial.test_wanted = null;
+        trial.load(false);
+    }
+    const on = [_]u32{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, 1 << 7 };
+    for ([_]fixture.Format{ .{}, .{ .bits = 4 } }) |format| {
+        var p: Pair = .{};
+        try p.open(format, null);
+        defer p.close();
+        // The first forward makes the matrices from both ranks' halves.
+        p.job = &Answers.job;
+        try p.both();
+        const want = Answers.said;
+        const sums = p.sums;
+        try testing.expectEqual(0, latent_sum.ran);
+        try testing.expect(trial.pass(&on, 0, on.len));
+        try p.both();
+        // All layers but the dense one and the last, which reads the prompt's last row alone. A step keeps the finished rows' sum.
+        const layers = fixture.layers - 2;
+        try testing.expectEqual(2 * layers, latent_sum.ran);
+        try testing.expectEqual(sums, p.sums);
+        const far = Answers.off(&want);
+        if (far > 1e-4) std.debug.print("with {any}: {e} off\n", .{ format.bits, far });
+        try testing.expect(far <= 1e-4);
+        if (format.bits == null) {
+            p.job = null;
+            try p.expectNear(&.{ 37, 53, 1, 1, 1, 1, 1, 1, 1, 1 });
+            try testing.expectEqual(2 * layers + 2 * 2 * (fixture.layers - 1), latent_sum.ran);
+            p.job = &Answers.job;
+        }
+        // Another layer's shared expert shows.
+        for (&p.ranks) |*b| {
+            const wholes = @constCast(@as(*plugin.Model, @ptrCast(@alignCast(b.t.model))).base.weights.wholes);
+            wholes[1].?.other = wholes[2].?.other;
+        }
+        try p.both();
+        try testing.expect(Answers.off(&want) > 1e-2);
+    }
+}

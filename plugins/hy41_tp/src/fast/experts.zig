@@ -523,15 +523,17 @@ fn partsOfRows(g: *Graph, w: *const Weights, d: Shape, x: Array, to: Route, apar
 pub fn joined(g: *Graph, w: *const Weights, x: Array, beside: Array, to: Route, apart: bool) !?Array {
     const d = shapeOf(w, x).?;
     const p = (try partsOfRows(g, w, d, x, to, apart)) orelse return null;
-    return try summed(g, d, p, to.weights, beside, p.place orelse to.ids);
+    return try summed(g, .{ d.k, d.n }, p, to.weights, beside, p.place orelse to.ids);
 }
 
-/// The rows' sum launch: `weights`, `beside` and `at` hold one row for each it makes, `p.parts` of a sorted call may hold more.
-fn summed(g: *Graph, d: Shape, p: Parts, weights: Array, beside: Array, at: Array) !Array {
+/// The rows' sum launch: `widths[0]` latent numbers a row and `widths[1]` of the shared expert's behind them. `weights`, `beside` and `at` hold one row
+/// for each it makes, `p.parts` of a sorted call may hold more.
+fn summed(g: *Graph, widths: [2]c_int, p: Parts, weights: Array, beside: Array, at: Array) !Array {
     const r = kit.mlx_ops.shape(beside)[0];
-    const out = try l.launch(g, &sum_kernel, &.{ p.parts, weights, beside, at }, .{ .grid = .{ @divExact(d.k + d.n, 4), r, 1 }, .group = 32 }, &.{
-        .{ "N", d.k }, .{ "NS", d.n }, .{ "TOPK", topk }, .{ "SORTED", @intFromBool(p.place != null) },
-    }, 1, .{.{ &.{ r, d.k + d.n }, .bfloat16 }});
+    const width = widths[0] + widths[1];
+    const out = try l.launch(g, &sum_kernel, &.{ p.parts, weights, beside, at }, .{ .grid = .{ @divExact(width, 4), r, 1 }, .group = 32 }, &.{
+        .{ "N", widths[0] }, .{ "NS", widths[1] }, .{ "TOPK", topk }, .{ "SORTED", @intFromBool(p.place != null) },
+    }, 1, .{.{ &.{ r, width }, .bfloat16 }});
     return out[0];
 }
 
@@ -546,7 +548,7 @@ pub fn joinedEach(comptime n: usize, g: *Graph, w: *const Weights, x: Array, bes
     var from: c_int = 0;
     for (besides, &out) |beside, *o| {
         const end = from + kit.mlx_ops.shape(beside)[0];
-        o.* = try summed(g, d, p, try g.sliceAxis(to.weights, 0, from, end), beside, try g.sliceAxis(place, 0, from, end));
+        o.* = try summed(g, .{ d.k, d.n }, p, try g.sliceAxis(to.weights, 0, from, end), beside, try g.sliceAxis(place, 0, from, end));
         from = end;
     }
     std.debug.assert(from == d.r);
@@ -562,11 +564,28 @@ pub fn behindShared(g: *Graph, latent: Array, shared: Array) !Array {
 /// names no expert twice in a row. `apart`: each row is another request's. Null where `refusal` names a reason.
 pub fn half(g: *Graph, w: *const Weights, h: Array, to: Route, apart: bool) !?Array {
     if (refusal(g.s, w, h, to.ids, to.weights) != null) return null;
-    // The latent rows, the shared expert's inner numbers, the picks.
-    var in: [3]Array = .{ try w.latent.times(g, h, 8), try w.shared.times(g, h, 8), to.ids };
-    if (kit.mlx_ops.shape(h)[0] > planned) try @import("../rows.zig").together(g, &in, &.{});
-    const picks: Route = .{ .ids = in[2], .weights = to.weights, .twice = to.twice };
-    const sum = (try joined(g, w, try behindShared(g, in[0], in[1]), in[1], picks, apart)) orelse return null;
+    const in = try entered(g, w, h, to);
+    const sum = (try joined(g, w, try behindShared(g, in.low, in.beside), in.beside, in.to, apart)) orelse return null;
     if (try w.close.ringing(g, sum)) |y| return y;
     return try w.close.times(g, sum, 8);
+}
+
+/// The latent rows, the shared expert's inner numbers, the picks.
+fn entered(g: *Graph, w: *const Weights, h: Array, to: Route) !struct { low: Array, beside: Array, to: Route } {
+    var in: [3]Array = .{ try w.latent.times(g, h, 8), try w.shared.times(g, h, 8), to.ids };
+    if (kit.mlx_ops.shape(h)[0] > planned) try @import("../rows.zig").together(g, &in, &.{});
+    return .{ .low = in[0], .beside = in[1], .to = .{ .ids = in[2], .weights = to.weights, .twice = to.twice } };
+}
+
+/// For ranks that add the latent rows (`latent_sum.zig`): this rank's part of those, and its own and the other rank's inner numbers of the shared
+/// expert, both made once that part is. `other`: the other rank's `shared`. Null as `half`.
+pub fn latentHalf(g: *Graph, w: *const Weights, other: l.Packed, h: Array, to: Route, apart: bool) !?[3]Array {
+    if (refusal(g.s, w, h, to.ids, to.weights) != null) return null;
+    const in = try entered(g, w, h, to);
+    const d = shapeOf(w, h).?;
+    const p = (try partsOfRows(g, w, d, in.low, in.to, apart)) orelse return null;
+    const part = try summed(g, .{ d.k, 0 }, p, to.weights, in.low, p.place orelse in.to.ids);
+    var inner: [2]Array = .{ in.beside, try other.times(g, try after(g, h, &.{part}), 8) };
+    for (&inner) |*x| x.* = try summed(g, .{ 0, d.n }, .{ .parts = part }, to.weights, x.*, in.to.ids);
+    return .{ part, inner[0], inner[1] };
 }
