@@ -7,7 +7,7 @@
   "models": [
     "mistralai/Ministral-3-*-Instruct-2512-BF16 and its mlx-lm conversions (affine 4/8-bit, mxfp4/nvfp4/mxfp8); the FP8 release (quantization_config fp8) is refused"
   ],
-  "requires_mlx_serve": "the server release mac-20270101a of thoro/mlx-serve, commit d46d05cfe (MLX_SERVE_REF); no other server is tested",
+  "requires_mlx_serve": "the server release mac-20270101a of thoro/mlx-serve, commit 6954251a0 (MLX_SERVE_REF); no other server is tested",
   "fixture": "kit",
   "test_step": "test",
   "license": "MIT"
