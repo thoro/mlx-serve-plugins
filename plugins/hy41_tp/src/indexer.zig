@@ -11,6 +11,7 @@ const declined = @import("declined.zig");
 const weights = @import("weights.zig");
 const facts = @import("rows.zig");
 const config = @import("../config.zig");
+const trial = @import("trial.zig");
 const Config = config.Config;
 
 const mlx = kit.mlx;
@@ -138,12 +139,14 @@ fn pooled(g: *Graph, w: *const fast.indexer.Weights, x: A, open: A, angles: A, e
 pub const least_scores = 300_000;
 /// Only a test changes it.
 pub var round_least: usize = least_scores;
-/// Layers whose picks crossed the link in a round.
+/// Layers whose picks crossed the link in a round, and in a prompt pass or a half of one.
 pub var round_shares: usize = 0;
+pub var prompt_shares: usize = 0;
 
-/// Whether the ranks share the picks of `rows`, a round of several requests. Both find the same: it hangs on the tokens' places alone.
+/// Whether the ranks share the picks of `rows`, a round of several requests or, as a trial, an uncut prompt pass. Both find the same: it hangs on the
+/// tokens' places alone, and on the mask that both ranks have.
 pub fn sharesRound(rows: *const Rows) bool {
-    if (rows.users < 2) return false;
+    if (rows.users < 2 and !(rows.tokens.len > 8 and trial.promptPicks())) return false;
     var scores: usize = 0;
     for (rows.tokens) |t| scores += t.at / pool;
     return scores >= round_least;
@@ -185,7 +188,7 @@ pub fn picks(cfg: *const Config, g: *Graph, rows: *const Rows, caches: []const A
     if (split) |tp| {
         std.debug.assert(tp.world_size == 2 and rows.tokens.len >= 2);
         const part = try owned(g, q, share, index, rows.tokens, rows.indexed, best, tp.rank);
-        if (rows.users > 1) round_shares += 1;
+        if (rows.users > 1) round_shares += 1 else prompt_shares += 1;
         // This exchange is required on both ranks, even when the local kernel declined.
         // The attention sum depends on the returned IDs. No separate wait on the host.
         return .{ .ids = try weights.exchanged(g, tp, part), .own = part, .rows = rows.tokens.len };

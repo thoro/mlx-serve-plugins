@@ -10,6 +10,7 @@ const weights = @import("weights.zig");
 const indexer = @import("indexer.zig");
 const facts = @import("rows.zig");
 const config = @import("../config.zig");
+const trial = @import("trial.zig");
 const Config = config.Config;
 
 const mlx = kit.mlx;
@@ -140,6 +141,11 @@ pub var filled: usize = 0;
 /// The gate's product goes beside the reads of the caches; nothing reads it before they end.
 pub var gate_beside = true;
 pub var gated: usize = 0;
+
+/// Whether these rows take the last two orders.
+fn ordering(rows: *const facts.Rows) bool {
+    return rows.users > 1 or (rows.tokens.len > 1 and trial.promptOrder());
+}
 
 /// What a layer makes of the rows of several requests before their caches are written, launches that wait for the same side by side.
 ///
@@ -279,14 +285,15 @@ pub fn attention(cfg: *const Config, m: *const Attention, g: *Graph, rows: *cons
     }
     var q = ready orelse try m.q_b.times(g, q_low);
     // Between this rank's picks and the wait for the other's there is time for what reads neither.
-    const between = if (behind_picks and rows.users > 1) if (made) |p| p.own else null else null;
+    const between = if (behind_picks and ordering(rows)) if (made) |p| p.own else null else null;
     if (between) |own| q = try facts.after(g, q, &.{own});
     const gate = try m.gate.times(g, if (between) |own| try facts.after(g, x, &.{own}) else x);
     const out = try g.a.alloc(A, rows.parts());
     defer g.a.free(out);
     const calls = try g.a.alloc(fast.attn.Call, out.len);
     defer g.a.free(calls);
-    if (gate_beside and rows.users > 1) gated += 1;
+    const beside_reads = gate_beside and ordering(rows);
+    if (beside_reads) gated += 1;
     for (calls, 0..) |*call, i| {
         const p = rows.part(i);
         for (reads[p.from..p.to]) |*r| r.user -= @intCast(p.first);
@@ -300,7 +307,7 @@ pub fn attention(cfg: *const Config, m: *const Attention, g: *Graph, rows: *cons
             .sinks = m.sinks,
             .gate = try p.of(g, gate),
             .alone = rows.tokens.len == 1,
-            .gate_beside = gate_beside and rows.users > 1,
+            .gate_beside = beside_reads,
             .large = rows.large,
             .absorbed = held.absorbed,
         };
