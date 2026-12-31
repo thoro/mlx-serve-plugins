@@ -114,7 +114,7 @@ Seconds to the first token, one user, 0.2.1 → 0.2.3:
 
 Prompts of 256K and 512K tokens were last measured for [`pair-20261227`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261227).
 
-## 0.2.4 to 0.2.9
+## 0.2.4 to 0.2.10
 
 The model's code of 0.2.3, each built for another server: see [which release fits which](../../README.md#which-release-fits-which). The tables above were measured with 0.2.3. One thing changed, in 0.2.4:
 

@@ -147,16 +147,28 @@ pub const Pair = struct {
         try testing.expect(p.done);
     }
 
+    /// What the first forward does before it reads: each rank learns what the other can, and they make what both have room for.
+    fn agree(p: *Pair) !void {
+        const job = p.job;
+        defer p.job = job;
+        p.job = &struct {
+            fn ask(b: *Bench) !void {
+                const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
+                if (!m.asked) try plugin.agree(m);
+            }
+        }.ask;
+        try p.both();
+    }
+
     /// Both ranks read the reference's ids in `parts`, or as several users, each held to its numbers, and say the same to the last bit.
     fn expectNear(p: *Pair, parts: ?[]const c_int) !void {
         p.parts = parts;
-        const asks = @intFromBool(!@as(*plugin.Model, @ptrCast(@alignCast(p.ranks[0].t.model))).asked);
+        try p.agree();
         try p.both();
         try testing.expectEqual(p.ranks[0].seen.final(), p.ranks[1].seen.final());
         try testing.expectEqual(2 * fixture.layers * p.forwards, p.sums);
         // The Engram rows and the logits.
-        // The first forward asks once for the other rank's capabilities.
-        try testing.expectEqual(2 * p.forwards + asks, p.gathers);
+        try testing.expectEqual(2 * p.forwards, p.gathers);
     }
 };
 
@@ -276,9 +288,10 @@ test "hy41_tp index share: gather both odd parts and preserve prompt and next si
     defer trunk.halves = own;
     trunk.halves = .{ .from = 64, .tile = 4, .index_from = 24 };
     // The full pass begins at 23. Even its second part must stay local below the threshold.
+    try p.agree();
     p.job = &Halved(23, 66, 33).job;
     try p.both();
-    const base = p.gathers - 1; // First forward also asks the other rank.
+    const base = p.gathers;
     trunk.halves.index_from = 23;
     try p.both();
     // Two fully read indexed layers, two gathers each. The tail reads one row.
@@ -309,6 +322,39 @@ test "hy41_tp read once: both halves reach the experts together and keep the pro
         try testing.expectEqualSlices(c_int, &.{ 48, 42, 48, 42 }, p.widths[before + 4 * i ..][0..4]);
     }
     try testing.expectEqualSlices(c_int, &.{ 1, 1 }, p.widths[p.sums - 2 .. p.sums]);
+}
+
+test "hy41_tp read once: both ranks join the 12-bit banks once per full expert layer and keep the next six rows" {
+    const once = @import("read_once.zig");
+    var p: Pair = .{};
+    try p.open(.{ .released = true, .rounded = true, .drafts = true, .lossless = true }, .{ 0, 1 });
+    defer p.close();
+    const own = trunk.halves;
+    defer trunk.halves = own;
+    const planned = fast.experts.planned;
+    defer fast.experts.planned = planned;
+    trunk.halves = .{ .from = 64, .tile = 4 };
+    // Same 33 + 33 rows on both sides of the plan boundary, with a token group open. On the CPU
+    // the tiny banks use actual MLX gathers. Halved compares both ranks with two separate forwards.
+    const before = once.joined12;
+    p.job = &Halved(23, 66, 33).job;
+    fast.experts.planned = 33;
+    try p.both();
+    try testing.expectEqual(before, once.joined12);
+    fast.experts.planned = 32;
+    try p.both();
+    // The first layer is dense and the last reads only B's final row.
+    const per_pass = 2 * (fixture.layers - 2);
+    try testing.expectEqual(before + per_pass, once.joined12);
+    // Ranks whose kernels decline a sum launch for each half join them in one: the CPU does.
+    const sent = once.sent_first;
+    p.job = &Halved(0, 90, 48).alone;
+    try p.both();
+    try testing.expectEqual(sent, once.sent_first);
+    try testing.expectEqual(before + 2 * per_pass, once.joined12);
+    for (0..fixture.layers - 1) |i| {
+        try testing.expectEqualSlices(c_int, &.{ 48, 42, 48, 42 }, p.widths[2 * fixture.layers + 4 * i ..][0..4]);
+    }
 }
 
 test "hy41_tp: while one half's sum is on the link the GPU has the other half's work, and a narrow pass stays whole" {
@@ -491,6 +537,75 @@ test "hy41_tp: packs cut for the two ranks give what the whole pack does, and a 
     }
 }
 
+test "hy41_tp lossless: two ranks of a pack cut for them say what the BF16 numbers say, and each is billed what it holds" {
+    const machine = kit.system.memoryOverrides();
+    const was = machine.*;
+    defer machine.* = was;
+    machine.device_working_set = 1 << 40;
+    var said: [2]u64 = undefined;
+    for (&said, [_]bool{ false, true }) |*words, lossless| {
+        const format: fixture.Format = .{ .released = true, .rounded = true, .drafts = true, .lossless = lossless };
+        var p: Pair = .{ .job = &sayWords };
+        try p.open(format, .{ 0, 1 });
+        defer p.close();
+        try p.both();
+        words.* = p.ranks[0].seen.final();
+        try testing.expectEqual(words.*, p.ranks[1].seen.final());
+        for (&p.ranks, 0..) |*b, rank| {
+            var path: [std.fs.max_path_bytes]u8 = undefined;
+            const dir = path[0..try b.tmp.dir.realPath(testing.io, &path)];
+            const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
+            const c = config.of(&b.t.parsed);
+            const made = c.engram_layer_ids.len * (8 * (2 * c.hashHeads() + 3) + 4) + 3 * 4 * c.qk_rope_head_dim / 2;
+            try testing.expectEqual(try heldBytes(&m.weights), made + try bill.rankBytes(testing.io, testing.allocator, dir, &b.t.parsed, @intCast(rank)));
+            const h = try bill.held(testing.io, testing.allocator, dir, &b.t.parsed, @intCast(rank));
+            try testing.expectEqual(lossless, h.lossless);
+            // The rank opened last says what a pass gets back.
+            if (rank == 1) try testing.expectEqual(if (lossless) h.experts / 8 * 5 else 0, bill.copied.load(.monotonic));
+        }
+    }
+    try testing.expectEqual(said[0], said[1]);
+}
+
+/// A prompt and a few rows behind it, every logit into `seen`.
+fn sayWords(b: *Bench) !void {
+    var caches = [_]driver.Cache{try reference.newCache()};
+    defer caches[0].deinit();
+    for ([_]u32{ 60, 1, 2, 1, 5 }) |n| {
+        var g = b.g.scope();
+        defer g.deinit();
+        const y = try b.together(&g, &caches, &.{0}, n, &.{});
+        try ops.eval(y);
+        b.seen.update(std.mem.sliceAsBytes(mlx.mlx_array_data_float32(y).?[0..mlx.mlx_array_size(y)]));
+    }
+}
+
+test "hy41_tp lossless: a pair refuses a pack that is whole, a rank the other's, and two kinds of packs, each by name" {
+    const format: fixture.Format = .{ .released = true, .rounded = true, .lossless = true };
+    var p: Pair = .{};
+    try testing.expectError(error.WeightLayout, p.open(format, .{ 1, 0 }));
+    var b: Bench = undefined;
+    try testing.expectEqual(error.LoadFailed, named(&b, format, &.{ .world_size = 2, .all_sum = &Later(false).exchange, .all_gather = &Later(true).exchange }));
+    try testing.expectEqualStrings("LosslessPackNotCutForTwoRanks", reference.refused.slice());
+    // The other rank's word: experts once, of an affine pack.
+    const Other = struct {
+        fn gather(_: ?*anyopaque, x: abi.Array, out: *abi.Array) callconv(.c) abi.Verdict {
+            const mine: A = .{ .ctx = x.ctx };
+            ops.eval(mine) catch return .named(.failed, "eval");
+            out.ctx = mlx.mlx_array_new_data(&[_]i32{ mlx.mlx_array_data_int32(mine).?[0], plugin.loadWord(fast.experts.oneExperts(), .affine) }, &.{2}, 1, .int32).ctx;
+            return .ok;
+        }
+    };
+    try testing.expectEqual(error.LoadFailed, named(&b, format, &.{ .world_size = 2, .all_sum = &Later(false).exchange, .all_gather = &Other.gather }));
+    try testing.expectEqualStrings("HY41_PACK_KIND_Mismatch", reference.refused.slice());
+}
+
+fn named(b: *Bench, format: fixture.Format, dist: *const abi.DistOps) anyerror {
+    b.open(format, dist, null) catch |err| return err;
+    b.close();
+    return error.Accepted;
+}
+
 test "hy41_tp: a rank is billed what its load holds, every number once, from the whole pack and from its own" {
     var p: Pair = .{};
     const machine = kit.system.memoryOverrides();
@@ -506,6 +621,7 @@ test "hy41_tp: a rank is billed what its load holds, every number once, from the
         machine.device_working_set = if (room) 1 << 40 else 1 << 30;
         try p.open(.{ .bits = 4, .released = true, .wide = wide, .drafts = true }, parts);
         defer p.close();
+        try p.agree();
         for (&p.ranks, 0..) |*b, rank| {
             var path: [std.fs.max_path_bytes]u8 = undefined;
             const dir = path[0..try b.tmp.dir.realPath(testing.io, &path)];
@@ -519,6 +635,7 @@ test "hy41_tp: a rank is billed what its load holds, every number once, from the
             const made = c.engram_layer_ids.len * (8 * (2 * c.hashHeads() + 3) + 4) + 3 * 4 * c.qk_rope_head_dim / 2;
             try testing.expectEqual(try heldBytes(&m.weights), billed + made);
             try testing.expectEqual(room and wide, m.rounds.?.t.upper != null);
+            try testing.expectEqual(room, m.base.weights.wholes.len > 0);
             for (m.base.weights.layers) |*layer| if (layer.mlp == .experts) try testing.expectEqual(room, layer.mlp.experts.blocks != null);
         }
     }
@@ -577,6 +694,7 @@ test "hy41_tp BF16 head: a pair bills and holds just its own expanded rows, shar
     var p: Pair = .{};
     try p.open(.{ .bits = 4, .wide = true, .released = true, .drafts = true }, .{ 0, 1 });
     defer p.close();
+    try p.agree();
     for (&p.ranks, 0..) |*b, rank| {
         const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
         const head = m.base.weights.head;
@@ -596,10 +714,10 @@ test "hy41_tp BF16 head: a pair bills and holds just its own expanded rows, shar
         const dir = path[0..try b.tmp.dir.realPath(testing.io, &path)];
         const h = try bill.held(testing.io, testing.allocator, dir, &b.t.parsed, @intCast(rank));
         try testing.expectEqual(2 * n * k, h.expanded);
-        try testing.expectEqual(h.head + h.expanded, bill.copied.load(.monotonic));
+        try testing.expectEqual(h.head + h.expanded + h.latent, bill.copied.load(.monotonic));
         const c = config.of(&b.t.parsed);
         const made = c.engram_layer_ids.len * (8 * (2 * c.hashHeads() + 3) + 4) + 3 * 4 * c.qk_rope_head_dim / 2;
-        try testing.expectEqual(try heldBytes(&m.weights), h.all + h.head + h.expanded + made);
+        try testing.expectEqual(try heldBytes(&m.weights), h.all + h.head + h.expanded + h.latent + made);
     }
 }
 
@@ -612,7 +730,7 @@ test "hy41_tp BF16 head: a peer without room vetoes the copy on either side of t
             const a: A = .{ .ctx = x.ctx };
             ops.eval(a) catch |err| return .named(.failed, @errorName(err));
             const local = mlx.mlx_array_data_int32(a).?[0];
-            const peer = plugin.loadWord(fast.experts.oneExperts());
+            const peer = plugin.loadWord(fast.experts.oneExperts(), .affine);
             saw_vote = local != peer;
             var pair: [2]i32 = @splat(peer);
             pair[rank] = local;
@@ -791,13 +909,21 @@ test "hy41_tp one experts: both ranks reject another build or layout by name bef
     for ([_]bool{ false, true }) |one| for (0..2) |rank| {
         fast.experts.test_one = one;
         defer fast.experts.test_one = null;
-        const local = plugin.loadWord(one);
+        const local = plugin.loadWord(one, .affine);
         Different.words[rank] = local;
-        for ([_]i32{ plugin.loadWord(!one), local ^ 2, @intFromBool(one) }, 0..) |peer, i| {
-            Different.words[1 - rank] = peer;
+        for ([_]struct { i32, anyerror }{
+            .{ plugin.loadWord(!one, .affine), error.HY41TP_ONE_EXPERTS_Mismatch },
+            .{ plugin.loadWord(one, .lossless), error.LoadFailed },
+            .{ plugin.loadWord(!one, .lossless), error.LoadFailed },
+            // The lowest bit of the build's identity, and a word without the tag.
+            .{ local ^ 4, error.HY41TP_PluginBuild_Mismatch },
+            .{ @intFromBool(one), error.HY41TP_PluginBuild_Mismatch },
+        }) |x| {
+            Different.words[1 - rank] = x[0];
             var b: Bench = undefined;
             b.open(.{}, &.{ .rank = @intCast(rank), .world_size = 2, .all_sum = &Later(false).exchange, .all_gather = &Different.gather }, null) catch |err| {
-                try testing.expectEqual(if (i == 0) error.HY41TP_ONE_EXPERTS_Mismatch else error.HY41TP_PluginBuild_Mismatch, err);
+                try testing.expectEqual(x[1], @as(anyerror, err));
+                if (x[1] == error.LoadFailed) try testing.expectEqualStrings("HY41_PACK_KIND_Mismatch", reference.refused.slice());
                 continue;
             };
             b.close();
@@ -806,7 +932,7 @@ test "hy41_tp one experts: both ranks reject another build or layout by name bef
     };
 }
 
-test "hy41_tp one experts: without a setting a whole or cut rank holds and bills only blocks" {
+test "hy41_tp one experts: without a setting a whole or cut rank holds and bills the experts in blocks alone" {
     const machine = kit.system.memoryOverrides();
     const was = machine.*;
     defer machine.* = was;
@@ -817,17 +943,18 @@ test "hy41_tp one experts: without a setting a whole or cut rank holds and bills
         var p: Pair = .{};
         try p.open(.{ .bits = 4, .released = true }, parts);
         defer p.close();
+        try p.agree();
         for (&p.ranks, 0..) |*b, rank| {
             const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
             const parsed = &b.t.parsed;
             var path: [std.fs.max_path_bytes]u8 = undefined;
             const dir = path[0..try b.tmp.dir.realPath(testing.io, &path)];
             const h = try bill.held(testing.io, testing.allocator, dir, parsed, @intCast(rank));
-            try testing.expectEqual(0, bill.copied.load(.monotonic));
-            try testing.expectEqual(h.all, try bill.rankBytes(testing.io, testing.allocator, dir, parsed, @intCast(rank)));
+            try testing.expectEqual(h.latent, bill.copied.load(.monotonic));
+            try testing.expectEqual(h.all + h.latent, try bill.rankBytes(testing.io, testing.allocator, dir, parsed, @intCast(rank)));
             const c = config.of(parsed);
             const made = c.engram_layer_ids.len * (8 * (2 * c.hashHeads() + 3) + 4) + 3 * 4 * c.qk_rope_head_dim / 2;
-            try testing.expectEqual(h.all + made, try heldBytes(&m.weights));
+            try testing.expectEqual(h.all + h.latent + made, try heldBytes(&m.weights));
             for (m.base.weights.layers) |*layer| if (layer.mlp == .experts) {
                 try testing.expect(layer.mlp.experts.blocks_only);
                 try testing.expect(layer.mlp.experts.blocks == null);
@@ -873,10 +1000,18 @@ test "hy41_tp one experts: CPU refusal reads the original words from only blocks
 }
 
 test "hy41_tp own rows: bit 8 exchanges both owners' inputs and preserves the prompt and six following steps on each rank" {
+    try ownRows(.{ .bits = 4, .drafts = true }, null);
+}
+
+test "hy41_tp own rows: bit 8 does the same with a pack without loss" {
+    try ownRows(.{ .released = true, .rounded = true, .drafts = true, .lossless = true }, .{ 0, 1 });
+}
+
+fn ownRows(format: fixture.Format, parts: ?[2]u32) !void {
     const trial = @import("trial.zig");
     const owners = @import("own_rows.zig");
     var p: Pair = .{};
-    try p.open(.{ .bits = 4, .drafts = true }, null);
+    try p.open(format, parts);
     defer p.close();
     const saved = trunk.halves;
     defer {
@@ -955,29 +1090,23 @@ const Answers = struct {
     }
 };
 
-test "hy41_tp latent sum: bit 7 adds the experts' latent rows and gives the reference's streams and logits, from floats and from codes" {
-    const trial = @import("trial.zig");
+test "hy41_tp latent sum: a prompt's pass adds the experts' latent rows and gives the reference's streams and logits, from floats and from codes" {
     const latent_sum = @import("latent_sum.zig");
     const least = latent_sum.least;
-    trial.test_wanted = true;
-    latent_sum.least = 9;
-    defer {
-        latent_sum.least = least;
-        trial.test_wanted = null;
-        trial.load(false);
-    }
-    const on = [_]u32{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, 1 << 7 };
+    defer latent_sum.least = least;
     for ([_]fixture.Format{ .{}, .{ .bits = 4 } }) |format| {
         var p: Pair = .{};
         try p.open(format, null);
         defer p.close();
-        // The first forward makes the matrices from both ranks' halves.
+        // The first forward makes the matrices from both ranks' halves. The small pack has no bill for them.
+        for (&p.ranks) |*b| @as(*plugin.Model, @ptrCast(@alignCast(b.t.model))).latent = 1;
         p.job = &Answers.job;
+        latent_sum.least = least;
         try p.both();
         const want = Answers.said;
         const sums = p.sums;
         try testing.expectEqual(0, latent_sum.ran);
-        try testing.expect(trial.pass(&on, 0, on.len));
+        latent_sum.least = 9;
         try p.both();
         // All layers but the dense one and the last, which reads the prompt's last row alone. A step keeps the finished rows' sum.
         const layers = fixture.layers - 2;
@@ -999,5 +1128,27 @@ test "hy41_tp latent sum: bit 7 adds the experts' latent rows and gives the refe
         }
         try p.both();
         try testing.expect(Answers.off(&want) > 1e-2);
+    }
+}
+
+test "hy41_tp latent sum: one rank without room, or one that cannot make its matrices, keeps both from it, and the bytes are given back" {
+    const latent_sum = @import("latent_sum.zig");
+    const least = latent_sum.least;
+    defer {
+        latent_sum.least = least;
+        latent_sum.broken = null;
+    }
+    latent_sum.least = 9;
+    for ([_][2]u64{ .{ 5, 0 }, .{ 0, 5 }, .{ 5, 5 }, .{ 5, 5 } }, [_]?u32{ null, null, 0, 1 }) |room, broken| {
+        latent_sum.broken = broken;
+        var p: Pair = .{};
+        try p.open(.{}, null);
+        defer p.close();
+        for (&p.ranks, 0..) |*b, rank| @as(*plugin.Model, @ptrCast(@alignCast(b.t.model))).latent = room[rank];
+        bill.copied.store(2 + room[0] + room[1], .monotonic);
+        try p.expectNear(&.{ 90, 1, 7 });
+        try testing.expectEqual(2, bill.copied.load(.monotonic));
+        try testing.expectEqual(0, latent_sum.ran);
+        for (&p.ranks) |*b| try testing.expectEqual(0, @as(*plugin.Model, @ptrCast(@alignCast(b.t.model))).base.weights.wholes.len);
     }
 }

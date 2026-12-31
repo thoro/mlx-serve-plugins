@@ -357,9 +357,6 @@ const Call = struct {
     reads: ?u32 = null,
 };
 
-/// What `open` sets `indexer.round_least` to. A model's first forward takes back what a trial has set.
-var shared_picks: ?usize = null;
-
 const everyone = blk: {
     var out: [prompts.len]usize = undefined;
     for (&out, 0..) |*u, i| u.* = i;
@@ -435,7 +432,6 @@ fn open(r: *Run, b: *Bench, users: usize, most: usize) !void {
     // Rank 1 is less sure of the same drafts: how many rows a round reads must be rank 0's to say.
     if (tp.rank == 1) d.sure[0] = try b.g.mulScalar(d.sure[0], 0.2);
 
-    if (shared_picks) |n| indexer.round_least = n;
     var mask: [words]bool = @splat(false);
     mask[banned] = true;
     r.* = .{ .b = b, .m = m, .mask = try b.g.fromSlice(bool, &mask, &.{words}), .users = users };
@@ -942,6 +938,20 @@ test "hy41_tp: two ranks run the same draft rounds" {
     try p.both();
 }
 
+test "hy41_tp lossless: two ranks draft with a pack cut for them without loss, the drafter's matrices in BF16" {
+    var p: Pair = .{ .job = &rounds };
+    try p.open(.{ .released = true, .rounded = true, .drafts = true, .lossless = true }, .{ 0, 1 });
+    defer p.close();
+    // This fixture gives just 40 and 205 nonzero corrections. Separate their draft scores:
+    // on the Mac CPU, rounding a BF16 block alone or in a batch could reverse their order.
+    // Only the drafter on the second rank changes. The target and all exact checks stay the same.
+    const b = &p.ranks[1];
+    const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
+    const out = &m.rounds.?.d.correction.out;
+    out.w = try b.g.mulScalar(out.w, 1.0625);
+    try p.both();
+}
+
 test "hy41_tp: plain steps begun behind the one before say the same, whatever comes in place of the next" {
     if (!start.hooked) return error.SkipZigTest;
     defer unsetLayers();
@@ -1406,11 +1416,8 @@ test "hy41_tp: two ranks run the same draft rounds of 17, 24 and 32 requests tha
 }
 
 test "hy41_tp index share: so do they with each round's picks shared by the ranks" {
-    defer {
-        shared_picks = null;
-        indexer.round_least = null;
-    }
-    shared_picks = 1;
+    defer indexer.round_least = indexer.least_scores;
+    indexer.round_least = 1;
     const was = indexer.round_shares;
     var p: Pair = .{ .job = &crowd };
     try p.open(.{ .drafts = true }, null);
@@ -1638,6 +1645,17 @@ test "hy41_tp gpu one row: a load of a rank makes the pick's kernels, with the h
     var g = b.g.scope();
     defer g.deinit();
     try testing.expectEqual(5, try own.makePick(&g));
+    {
+        // A head of BF16 numbers has kernels of its own for two of them.
+        const held = own.t;
+        defer own.t = held;
+        var numbers = held.head;
+        try numbers.expandHead(&g);
+        own.t.head = .{ .w = numbers.head_bf16.? };
+        own.t.upper = try .of(&g, own.t.head.codes());
+        try testing.expectEqual(5, try own.makePick(&g));
+        try testing.expect(fast.head4.kernels.rest_bf16.handle != null);
+    }
     own.t.upper = null;
     fast.small.pick_kernel.handle = null;
     try testing.expectEqual(2, try own.makePick(&g));

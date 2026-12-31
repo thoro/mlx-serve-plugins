@@ -4,6 +4,140 @@ Newest first. "This version" and "now" mean the version in the chapter's heading
 with 256 GB each. Many of the settings named here are gone: the [README](README.md) has those the plugin still reads.
 Which release holds which version: [the table of releases](../../README.md#which-release-fits-which).
 
+## Changes from 0.3.18 to 0.4.0
+
+Faster rounds for many users, faster reading of prompts, and [a second kind of pack, without loss](#a-pack-without-loss). The forms that 0.3.18 could switch
+off one by one are always on now. One setting is left, `HY41TP_ONE_EXPERTS`. Both Macs must have
+the same build: two different ones end the load with `HY41TP_PluginBuild_Mismatch`.
+
+A row is one token that a pass computes. "Same words" means that the change rounds nothing otherwise.
+
+### Rounds of many users
+
+| Change | Acts | Effect on a round, 95 % range | Words |
+|---|---|---|---|
+| Products with 3,072 and more outputs use MLX's own kernel | 28 to 128 rows | -3.20 ms (-3.56 to -2.84) ¹ | rounds otherwise |
+| Each Mac drafts for half of the users. Before, both drafted for all | 12 users and more | -3.02 ms (-3.43 to -2.62) ¹ | the model checks every draft as before; the drafts themselves may round otherwise (a guess, not tested) |
+| Five small matrices a layer are kept as BF16 numbers too, made from the pack's 8-bit codes | 65 to 128 rows | -1.35 ms (-1.86 to -0.90) ¹ | rounds otherwise |
+| Attention's keys: four threads copy a row's query, each a part of it | 2 rows and more | -0.70 ms (-1.17 to -0.21) ¹ | same words |
+| Attention's keys from BF16 numbers, made from the codes. It takes the place of the line above | 28 rows and more | another -0.76 ms (-1.01 to -0.52) ² | rounds otherwise |
+| Long chats: each Mac searches the index for half of the rows | rounds of several users with 300,000 scores or more; a row makes one score for every four tokens before it, so 128 rows reach that behind 9,400 tokens each | -1.18 ms (-1.44 to -0.94) ² | same words |
+
+Two M5 Ultra with 256 GB each, 28 to 32 agents, about 128 rows a round, each change switched in turn within one load.
+¹ 30 December, 83.8 ms from one round's begin to the next. ² 31 December, another load, 76.4 ms inside a round.
+A switch that changed nothing read -0.30 ms (-0.72 to +0.06) in the first load and +0.14 (-0.09 to +0.35) in the second.
+
+### Reading prompts
+
+| Change | Acts | Words |
+|---|---|---|
+| **Keys:** attention's keys from BF16 numbers, as above | 28 rows and more | rounds otherwise |
+| **Early sum:** the first half of a pass sends its sum over the link before the second half's product with the shared expert | passes in two halves, from 960 rows on | same words |
+| **Latent sum:** the Macs add the experts' results before their last product. Up to 0.3.18 they added them behind it. Half the bytes cross the link | passes that run in one piece, from 385 rows on; a lone prompt has them up to 959 | rounds otherwise |
+| **In place:** new streams are written over the old ones | 385 rows and more | same words |
+
+Time to the first token in ms, one user behind 33,200 kept tokens, and what each change took off it (least to most of 2 or 3 pairs):
+
+| New tokens | All four off | Keys | Early sum | Latent sum | In place | A switch that changed nothing |
+|---:|---:|---:|---:|---:|---:|---:|
+| 500 | 153 | -1.6 (-2.7 to -0.4) | – | -3.7 (-3.9 to -3.5) | 0.0 (-2.9 to +2.9) | -1.4 (-1.9 to -0.9) |
+| 640 | 177 | -0.2 (-2.7 to +3.0) | – | -0.7 (-10.5 to -0.4) | -0.4 (-0.7 to +5.2) | +3.4 (-0.9 to +6.5) |
+| 900 | 224 | -3.3 (-4.1 to -2.6) | – | -6.7 (-7.2 to -6.2) | -1.4 (-3.0 to +0.3) | -0.1 (-0.4 to +0.2) |
+| 2,000 | 379 | -9.7 (-11.5 to -7.8) | -2.8 (-3.6 to -2.0) | – | -6.0 (-6.1 to +2.5) | -1.4 (-1.5 to -1.4) |
+| 4,200 | 769 | -30.3 (-36.2 to -18.6) | -12.3 (-12.3 to -8.6) | – | -17.0 (-23.6 to -10.6) | -7.9 (-11.1 to +5.7) |
+| 6,200 | 1,104 | -20.6 (-26.8 to -14.3) | -10.8 (-15.5 to -6.1) | – | -21.2 (-23.7 to -18.7) | +0.2 (-1.5 to +1.8) |
+| 16,000 | 2,811 | -77.1 (-80.5 to -73.7) | -38.9 (-40.0 to -37.7) | – | -38.4 (-49.1 to -14.8) | -1.4 (-2.8 to +4.5) |
+
+One load, 31 December, two M5 Ultra with 256 GB each, passes of 2,048 rows. "–": the change does not act at this length. The gains were measured one at a time; nobody has measured their sum.
+
+Also new for prompts, all with the same words and not part of this table: the experts unpack their codes two at a time, one launch serves the experts of passes up to
+8,703 rows, the sort of a pass's rows by expert takes one scan, the stream mix is unrolled, and an Engram table joins the streams of several rows in one launch.
+
+### Where 0.4.0 rounds otherwise than 0.3.18
+
+A reply can have other words than with 0.3.18 where two tokens score almost the same. There are four places:
+
+- **From 28 to 128 rows** MLX multiplies the matrices with 3,072 and more outputs. Up to 0.3.18 a kernel of the server did.
+- **From 65 to 128 rows** five small matrices are used as BF16 numbers. These are made from the pack's 8-bit codes and rounded to BF16. They are attention's query and cache matrices, the one
+  that makes the experts' latent rows, and the shared expert's gate and up.
+- **From 28 rows on** attention's keys come from BF16 numbers made in the same way.
+- **From 385 rows on, in passes that run in one piece,** the experts' results are added before their last product.
+
+One user who writes alone has at most 8 rows a round, so there only the reading of the prompt rounds otherwise.
+
+### Memory
+
+| More on each Mac than 0.3.18 | GB |
+|---|---:|
+| The five small matrices as BF16 | 1.2 |
+| Attention's keys as BF16 | 0.23 |
+| The shared expert whole, for the latent sum | 0.6 |
+
+Sizes are calculated from the pack. The load counts them before it reads the weights. Beside the weights it keeps room for two chats of 1,048,576 tokens, one pass and 20 GB of kept prompts.
+Where that does not fit, the 0.6 GB go first and short prompts are read as in 0.3.18. The 4-bit copy of the head goes next. If one Mac has no room for the 0.6 GB, neither uses them. The first two lines are always held.
+
+### Prompt passes of at most 4,096 rows
+
+A load chooses the width of its prompt passes by the free memory, and takes at most 4,096 rows. `--prefill-chunk` names another width; it holds up to 8,192 rows.
+
+The server of 0.3.18 could halve that width by mistake. It asks for the width twice. Before the weights it named the `--ctx-size` of the launch, behind them the model's longest chat, 1,048,576 tokens.
+A pass for so long a chat needs more memory. With `--ctx-size 262144` and 80 GB of kept prompts the log said 4,096 rows first and 2,048 behind the weights. The server of this version names `--ctx-size` both times.
+
+One user, nobody writes, one load, 31 December, two M5 Ultra with 256 GB each, 32 GB of prompt store. Milliseconds to the first token:
+
+| Passes of at most | 3,000 new behind 33,200 kept | 4,200 new | 6,200 new | 16,000 new | 36,200 new, nothing kept | 49,200 new, nothing kept |
+|---|---:|---:|---:|---:|---:|---:|
+| 2,048 rows | 546 | 715 | 1,049 | 2,668 | 5,877 | 7,977 |
+| **4,096 rows, the plugin's own choice** | **492** | **674** | **1,001** | **2,520** | **5,550** | **7,529** |
+| 8,192 rows, only with `--prefill-chunk 8192` | 499 | 672 | 961 | 2,417 | 5,370 | 7,259 |
+
+One to three prompts a cell behind a kept chat, three or four without one. A request that arrives while a pass runs waits for its end: up to about 0.8 s at 4,096 rows, 1.4 s at 8,192 (computed). Beside users who are being answered, passes stay at 2,048 rows.
+
+### A pack without loss
+
+`tools/cut.py --experts lossless` makes a pack with the release's own numbers. [The README](README.md#pack-without-loss) says how to make and start it.
+
+| Part | Stored as |
+|---|---|
+| Experts | 12 bits a number: sign and mantissa in one byte, the exponent in half a byte. The numbers whose exponent does not fit stand in a list: 47 to 327 in 10,000 in layers 1 to 3, 2.6 and less in all others |
+| All other matrices, the head and the drafter | BF16, as in the release |
+| Engram tables | FP8 rows with a scale, the same files as in the 4-bit pack. The release's own code rounds each row this way before it uses it |
+
+The load holds the experts once, in 12 bits. The kernels read them so and make the BF16 numbers inside each launch. Both Macs need the same kind of pack; two kinds end the load with `HY41_PACK_KIND_Mismatch`.
+
+**How near it is to the original.** 1,014 places of two texts, each asked as a prompt of its own. The original ran in F32 with the code of Hugging Face:
+
+| | Without loss | 4 bits |
+|---|---:|---:|
+| Same best token as the original | 97.5 % | 94.1 % |
+| Distance from the original's chances, mean of 190 places (KL, nats) | 0.015 | 0.057 |
+| The same, median | 0.0024 | 0.0136 |
+
+The pack without loss is nearer at 169 of the 190 places. Its rest comes from rounding in the arithmetic: the Macs compute in BF16 where the original ran in F32.
+
+**What it costs in speed.** Two M5 Ultra with 256 GB each, 31 December, trial builds between 0.3.18 and 0.4.0, 20 GB of kept prompts, one load a column:
+
+| Tokens a second | Without loss | 4 bits |
+|---|---:|---:|
+| One user, plain | 62.3 | 118.2 |
+| One user, new code / copied code / prose, mean of six answers | 115 / 240 / 62 | 189 / 420 / 116 ³ |
+| 32 users while all write, new code / prose | 876 / 564 | 1,307 / 866 ³ |
+
+| Time to the first token, ms | 500 | 1,000 | 2,000 | 3,000 | 4,200 | 6,200 |
+|---|---:|---:|---:|---:|---:|---:|
+| Behind 33,000 kept tokens, without loss | 229 | 318 | 489 | 660 | 855 | 1,301 |
+| Behind 33,000 kept tokens, 4 bits | 163 | 258 | 415 | 578 | 785 | 1,161 |
+| New prompt, without loss | 206 | 294 | 455 | 620 | 829 | 1,249 |
+| New prompt, 4 bits | 148 | 229 | 383 | 561 | 760 | 1,132 |
+
+³ Version 0.3.18, its release load of 30 December.
+Times are the median of 5. The six answers of one user come from another load of the pack without loss. In that load the first token came 2 to 5 % sooner at five of the six lengths behind kept tokens,
+and 1,244 ms at 4,200, because one launch did not yet serve so long a pass. Agents were not run with this pack. The keys, the early sum, the writing in place, the shared index search and a quicker choice of one user's next token came later and are not timed on it.
+The latent sum is not used here: it would take 1.1 GB on each Mac.
+
+**What it costs in memory.** 155.17 GB on each Mac's disk. In memory the weights take 154.8 GB, and the load counts 88.6 GB for two chats of 1,048,576 tokens, a pass and 20 GB of kept prompts, together 243.3 of the 257.7 GB
+that the GPU may hold. With 32 short chats and one kept chat of 33,000 tokens the peak was 180 GB in one load and 185 GB in another.
+
 ## Changes from 0.3.17 to 0.3.18
 
 Changes for long chats and for reading. Words stay the same, but passes of 960 to 1,535 rows run in halves now and round as two passes do. Two M5 Ultra with 256 GB each, each change switched in turn within one load. The first three with 32 agents (95 % range), the others with one user, 2 to 4 pairs a size (least to most):

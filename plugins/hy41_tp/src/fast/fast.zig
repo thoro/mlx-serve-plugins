@@ -4,6 +4,7 @@
 pub const ahead = @import("ahead.zig");
 pub const attn = @import("attn.zig");
 pub const engram = @import("engram.zig");
+pub const expert12 = @import("expert12.zig");
 pub const experts = @import("experts.zig");
 pub const five = @import("five.zig");
 pub const hc = @import("hc.zig");
@@ -11,6 +12,7 @@ pub const head = @import("head.zig");
 pub const head4 = @import("head4.zig");
 pub const indexer = @import("indexer.zig");
 pub const keys = @import("keys.zig");
+pub const packed12 = @import("packed12.zig");
 pub const router_wide = @import("router_wide.zig");
 pub const small = @import("small.zig");
 pub const small_wide = @import("small_wide.zig");
@@ -24,6 +26,7 @@ test {
     _ = @import("attn_test.zig");
     _ = engram;
     _ = @import("engram_test.zig");
+    _ = expert12;
     _ = experts;
     _ = @import("experts_test.zig");
     _ = five;
@@ -39,6 +42,7 @@ test {
     _ = @import("launch_test.zig");
     if (@import("launch.zig").rings) _ = @import("ring_test.zig");
     if (@import("launch.zig").rings) _ = @import("waits_test.zig");
+    _ = packed12;
     _ = router_wide;
     _ = @import("router_wide_test.zig");
     _ = small;

@@ -11,15 +11,16 @@ What changed in each version, with its measurements, is in [CHANGELOG.md](CHANGE
 - Text, for one request or for several together, with a prompt cache in memory.
 - Drafts with the release's own drafter, DFly2.1, greedy or sampled. It is on by default.
 
-**The weights are rounded.** The pack you make holds the experts in 4 bits. That is lossy: 9.1 % rms error against the BF16
+**The weights are rounded.** The usual pack holds the experts in 4 bits. That is lossy: 9.1 % rms error against the BF16
 release. The other matrices have 8 bits, and the Engram tables are exact. Replies are not those of the original weights word
-for word. A pack with lossless weights is planned and does not exist yet.
+for word. This pack is the default and the one we recommend. If you want the release's own numbers, there is a
+[pack without loss](#pack-without-loss): it takes twice the memory and writes at about half the speed for one user.
 
 ## What it needs
 
 - **Two Macs** joined over Thunderbolt 5 with RDMA. It ran on two M5 Ultra with 256 GB each. No other Mac was tried.
 - **macOS** 26.2 or later, for RDMA.
-- **Memory:** a rank holds 80 GB of weights, and 0.09 GB for a second copy of the head's upper four bits where there is room. With up to 32 short chats the peak was 89.7 GB on a Mac. Long contexts and the prompt
+- **Memory:** a rank holds 80 GB of weights. Copies that make it faster take 2 GB more since 0.4.0 ([calculated](CHANGELOG.md#memory)). With up to 32 short chats the peak of 0.3.18 was 89.7 GB on a Mac. Long contexts and the prompt
   cache come on top; [the changelog](CHANGELOG.md#memory-measured-with-033-and-older-versions) has older peaks with contexts of up to 1,048,576 tokens.
 - **Disk:** the release is 441 GB, both packs together are 162 GB. Each Mac needs only its own pack, 81 GB.
 - **The server** this version was built for: see [which release fits which](../../README.md#which-release-fits-which).
@@ -39,12 +40,46 @@ python3 tools/finish.py Hy4.1-flash packs/rank1
 
 - `cut.py` reads every shard back from the disk and compares it with the original. Start it again after a break: finished shards
   are skipped. It leaves 20 GB of the disk free (`--free-gb`) and waits when there is less.
-- `--experts 5`, `6` or `8` stores the experts with more bits. Only 4 bits, the default, ran on Macs.
+- `--experts 5`, `6` or `8` stores the experts with more bits. None of the three ran on Macs.
 - Our packs were cut on Linux, with 2 jobs in 8 GB of memory. Nobody has run the two scripts on macOS yet.
 
 Copy `packs/rank0` to the first Mac and `packs/rank1` to the second, under **the same folder name**, here `~/models/Hy4.1-flash-tp2`.
 `shasum -a 256 -c SHA256SUMS` in that folder checks the copy. The plugin claims a pack only by the file
 `mlx-serve-hy41_tp.json`, which `finish.py` writes. Do not edit `config.json`: the server pairs only Macs whose copies are the same.
+
+### Pack without loss
+
+For those who want the release's own numbers and can pay for them in memory and speed. The experts take 12 bits a number without
+loss, all other matrices stay BF16. The Engram tables are the same files as in the 4-bit pack.
+
+```sh
+python3 tools/cut.py Hy4.1-flash lossless --experts lossless --no-engram --jobs 2 --keep-gb 400
+python3 tools/finish.py Hy4.1-flash lossless/rank0 --engram packs/rank0
+python3 tools/finish.py Hy4.1-flash lossless/rank1 --engram packs/rank1
+```
+
+- `--no-engram` leaves the Engram tables out, and `--engram` links them from the finished 4-bit packs on the same disk (hard links).
+  Without a 4-bit pack leave both options away: the pack then gets tables of its own.
+- `--keep-gb` must be larger than both packs together. At a smaller number `cut.py` stops there and waits for shards to be carried away.
+- Copy and start it like the 4-bit pack, under a folder name of its own. Both Macs need the same kind.
+
+| On each Mac | Without loss | 4 bits |
+|---|---:|---:|
+| Disk | 155 GB, 123 GB of it beside a 4-bit pack | 81 GB |
+| Weights in memory | 155 GB | 80 GB |
+| Peak with 32 short chats | 180 to 185 GB | 89.7 GB |
+
+| Speed | Without loss | 4 bits |
+|---|---:|---:|
+| One user, plain, tokens a second | 62 | 118 |
+| One user, new code / copied code / prose | 115 / 240 / 62 | 189 / 420 / 116 |
+| 32 users while all write, new code / prose | 876 / 564 | 1,307 / 866 |
+| First token behind 33,000 kept tokens, 500 / 2,000 / 6,200 new | 229 / 489 / 1,301 ms | 163 / 415 / 1,161 ms |
+
+Two M5 Ultra with 256 GB each, 30 and 31 December 2026, several loads: without loss trial builds between 0.3.18 and 0.4.0, 4 bits
+the same for the first and the last line and 0.3.18 for the others. The peaks without loss include one kept chat of 33,000 tokens.
+Agents were not run with it. At 1,014 places of two texts it chose the original's best token 97.5 % of the time, the 4-bit pack
+94.1 %; [how that was measured](CHANGELOG.md#a-pack-without-loss).
 
 ### Licence
 
@@ -107,42 +142,42 @@ user alone sees no difference. [Measured with 0.2.0](CHANGELOG.md#--prefill-deco
 
 ## Speed
 
-Version 0.3.18 on the server `mac-20261230c`, from its [release page](https://github.com/thoro/mlx-serve/releases/tag/mac-20261230c):
-two M5 Ultra with 80 GPU cores and 256 GB each, 30 December 2026, one load. Two loads of one version differ by up to 3 % in the
+Version 0.4.0 on the server `mac-20261231a`, from its [release page](https://github.com/thoro/mlx-serve/releases/tag/mac-20261231a), where 0.3.18 stands beside it:
+two M5 Ultra with 80 GPU cores and 256 GB each, 31 December 2026, one load for each table. Two loads of one version differ by up to 3 % in the
 work done and 9 % in tokens written. Older versions are in the changelog.
 
 Usual chats: temperature 1.0, thinking on, short questions, up to 800 tokens an answer. Tokens a second of all users together:
 
 | Users | 1 | 2 | 4 | 8 | 16 | 32 |
 |---|---:|---:|---:|---:|---:|---:|
-| Prose | 120 | 171 | 262 | 395 | 610 | 906 |
-| New code | 131 | 201 | 294 | 469 | 701 | 968 |
+| Prose | <<hychat: 1 users, prose>> | <<hychat: 2 users, prose>> | <<hychat: 4 users, prose>> | <<hychat: 8 users, prose>> | <<hychat: 16 users, prose>> | <<hychat: 32 users, prose>> |
+| New code | <<hychat: 1 users, new code>> | <<hychat: 2 users, new code>> | <<hychat: 4 users, new code>> | <<hychat: 8 users, new code>> | <<hychat: 16 users, new code>> | <<hychat: 32 users, new code>> |
 
-The first word of a question that comes while the others write takes 43 to 119 ms, and 1.1 s when 32 questions come at once.
+The first word of a question that comes while the others write takes <<hychat: first word, least to most>>, and <<hychat: first word, 32 at once>> when 32 questions come at once.
 
 | Greedy, tokens a second | Plain | New code | Copied code | Prose |
 |---|---:|---:|---:|---:|
-| One user | 119.7 | 189.0 | 419.8 | 116.4 |
-| 32 users, while all write | | 1,307 | | 866 |
+| One user | <<hy: one user, plain>> | <<hy: one user, new code>> | <<hy: one user, copied code>> | <<hy: one user, prose>> |
+| 32 users, while all write | | <<hy: 32 users, new code>> | | <<hy: 32 users, prose>> |
 
 32 agents, each with a chat of its own of 19,000 to 72,000 tokens and about 3,000 new tokens a turn, for 240 seconds:
 
 | Tokens a second | Tokens a round and agent | One round | Answers a minute | First word: median / 90 % below | Whole answer, median | Time in which a prompt is read |
 |---:|---:|---:|---:|---:|---:|---:|
-| 612 | 2.87 | 87.1 ms | 31.4 | 0.8 s / 1.9 s | 22.9 s | 41 % |
+| <<hyag: agents, tokens a second>> | <<hyag: agents, tokens a round>> | <<hyag: agents, ms a round>> ms | <<hyag: agents, answers a minute>> | <<hyag: agents, first word>> | <<hyag: agents, whole answer>> | <<hyag: agents, share reading>> |
 
 One user and nothing else running, time to the first token:
 
 | New tokens | 500 | 1,000 | 2,000 | 3,000 | 4,200 | 6,200 |
 |---|---:|---:|---:|---:|---:|---:|
-| Behind a kept chat of 33,000 tokens | 166 ms | 246 ms | 416 ms | 578 ms | 778 ms | 1,152 ms |
-| A new prompt | 148 ms | 228 ms | 383 ms | 553 ms | 748 ms | 1,123 ms |
+| Behind a kept chat of 33,000 tokens | <<hyag: 500 kept, ms>> | <<hyag: 1000 kept, ms>> | <<hyag: 2000 kept, ms>> | <<hyag: 3000 kept, ms>> | <<hyag: 4200 kept, ms>> | <<hyag: 6200 kept, ms>> |
+| A new prompt | <<hyag: 500 new, ms>> | <<hyag: 1000 new, ms>> | <<hyag: 2000 new, ms>> | <<hyag: 3000 new, ms>> | <<hyag: 4200 new, ms>> | <<hyag: 6200 new, ms>> |
 
 ## Settings
 
 | Setting | Default | What it does |
 |---|---|---|
-| `HY41TP_ONE_EXPERTS` | `1` | A load holds the experts once. `0` on both Macs holds them twice, as versions before 0.3.18 did: 41.8 GB more on each, only where that fits beside two contexts of 1,048,576 tokens and 20 GB of kept prompts. Words stay the same. Two different values end the load with `HY41TP_ONE_EXPERTS_Mismatch` |
+| `HY41TP_ONE_EXPERTS` | `1` | A load holds the experts once. `0` on both Macs holds them twice, as versions before 0.3.18 did: 41.8 GB more on each, only where that fits beside two contexts of 1,048,576 tokens and 20 GB of kept prompts. Words stay the same. Two different values end the load with `HY41TP_ONE_EXPERTS_Mismatch`. A pack without loss holds them once with either value |
 
 ## Limits
 
@@ -167,8 +202,8 @@ The pack keeps the release's `config.json`, tokenizer files and tensor names. Wh
 
 | Tensors | Stored as |
 |---|---|
-| Matrices of attention, dense layer, shared expert, latent and Engram projections, head, drafter | MLX affine, 8 bits, groups of 64 |
-| Experts | MLX affine, 4 bits (5, 6 or 8 with `--experts`), groups of 64 |
+| Matrices of attention, dense layer, shared expert, latent and Engram projections, head, drafter | MLX affine, 8 bits, groups of 64. Without loss: BF16 |
+| Experts | MLX affine, 4 bits (5, 6 or 8 with `--experts`), groups of 64. Without loss: 12 bits a number |
 | Engram tables | One FP8 (E4M3) byte a number, one BF16 scale a row. The model rounds its table this way itself |
 
 `config.zig` says what each rank holds: half of the heads, inner widths and vocabulary, half of every expert, and the Engram rows

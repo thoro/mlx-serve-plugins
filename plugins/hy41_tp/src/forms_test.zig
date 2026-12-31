@@ -383,14 +383,12 @@ const Beside = struct {
     b: [2]Bench,
     caches: [3][crowd]driver.Cache,
 
-    fn open(x: *Beside, s: mlx.mlx_stream, format: fixture.Format, keys: bool) !void {
+    fn open(x: *Beside, s: mlx.mlx_stream, format: fixture.Format) !void {
         var f = format;
         f.rounded = true;
         try x.b[1].openOn(s, f, null, null);
         errdefer x.b[1].close();
         f.released = true;
-        fast.keys.asked = keys;
-        defer fast.keys.asked = false;
         try x.b[0].openOn(s, f, null, null);
     }
 
@@ -464,7 +462,7 @@ const Beside = struct {
 
     fn round(x: *Beside, what: What, fault: bool, layers: usize, draw: usize, i: usize, out: *Far) !void {
         defer fast.small_wide.refuse = false;
-        defer fast.keys.on = false;
+        defer fast.keys.least = fast.keys.timed_from;
         const s = x.b[0].g.s;
         var g = x.b[0].g.scope();
         defer g.deinit();
@@ -481,7 +479,7 @@ const Beside = struct {
             if (fault and arm == 1) x.exchange(what);
             defer if (fault and arm == 1) x.exchange(what);
             fast.small_wide.refuse = what == .small and arm == 0;
-            fast.keys.on = what == .keys and arm == 1;
+            if (what == .keys) fast.keys.least = if (arm == 1) 2 else std.math.maxInt(c_int);
             const made = fast.small_wide.ran;
             const keyed = fast.keys.ran;
             defer Shown.clear();
@@ -500,7 +498,7 @@ const Beside = struct {
             // Every kernel declines F32.
             try testing.expectEqual(if (arm == 2 or fast.small_wide.refuse) 0 else keptProducts(s, rows, layers), fast.small_wide.ran - made);
             // Twenty users are two calls of the attention.
-            try testing.expectEqual(if (fast.keys.on) 2 * layers else 0, fast.keys.ran - keyed);
+            if (what == .keys) try testing.expectEqual(if (arm == 1) 2 * layers else 0, fast.keys.ran - keyed);
         }
         // Kept blocks serve no round of 20 rows: both arms are one there.
         const one = what == .small and keptProducts(s, rows, layers) == 0;
@@ -554,7 +552,7 @@ const Beside = struct {
     fn check(what: What) !void {
         try @import("fast/testkit.zig").needNax();
         var x: Beside = undefined;
-        try x.open(@import("fast/testkit.zig").stream(), .{ .bits = 4, .wide = true, .many = true, .own = true }, what == .keys);
+        try x.open(@import("fast/testkit.zig").stream(), .{ .bits = 4, .wide = true, .many = true, .own = true });
         defer x.close();
         const got = try x.further(what, false, 16);
         const wrong = try x.further(what, true, 1);
@@ -567,7 +565,7 @@ const Beside = struct {
 
 test "hy41_tp forms: two equal arms of a round are equally far from F32, and one that reads another layer's matrix is further" {
     var x: Beside = undefined;
-    try x.open(mlx.mlx_default_cpu_stream_new(), .{ .bits = 4 }, false);
+    try x.open(mlx.mlx_default_cpu_stream_new(), .{ .bits = 4 });
     defer x.close();
     const same = try x.further(.nothing, false, 2);
     for (&same.rounds) |*m| try testing.expectEqual(Mean{ .n = 2 }, m.*);

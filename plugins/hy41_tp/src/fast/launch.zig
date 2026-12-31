@@ -4,6 +4,7 @@ const std = @import("std");
 const kit = @import("mlx_serve");
 const mlx = kit.mlx;
 const ops = kit.mlx_ops;
+const dense = @import("projections.zig");
 const tk = @import("testkit.zig");
 const forms = @import("../forms.zig");
 const small_wide = @import("small_wide.zig");
@@ -61,6 +62,42 @@ pub fn launch(g: *Graph, k: *Kernel, args: []const Array, at: Grid, ints: []cons
     return got;
 }
 
+/// A second text for a fused projection on a BF16 matrix. The two forms share the grid, outputs and all operations
+/// outside the weight loads and dot products. The plain form has no scale or bias arguments, even as placeholders.
+pub const Projection = struct {
+    kernel: Kernel,
+    weight: usize,
+
+    pub fn init(comptime source: Kernel, comptime weight: usize) Projection {
+        comptime {
+            const names = source.inputs;
+            std.debug.assert(std.mem.eql(u8, std.mem.span(names[weight]), "w"));
+            std.debug.assert(std.mem.eql(u8, std.mem.span(names[weight + 1]), "s"));
+            std.debug.assert(std.mem.eql(u8, std.mem.span(names[weight + 2]), "b"));
+            return .{ .weight = weight, .kernel = .{
+                .name = std.mem.span(source.name) ++ "_bf16",
+                .inputs = names[0 .. weight + 1] ++ names[weight + 3 ..],
+                .outputs = source.outputs,
+                .header = source.header,
+                .body = bf16 ++ source.body,
+            } };
+        }
+    }
+
+    /// The caller checks the matrix with `supports` before scheduling these kernels.
+    pub fn run(p: *Projection, g: *Graph, original: *Kernel, args: []const Array, at: Grid, ints: []const Int, comptime n: usize, outs: [n]Out) ![n]Array {
+        const i = p.weight + 1;
+        if (args[i].ctx != null) return launch(g, original, args, at, ints, n, outs);
+        std.debug.assert(ops.dtype(args[i - 1]) == .bfloat16 and args[i + 1].ctx == null);
+        var plain: [8]Array = undefined;
+        @memcpy(plain[0..i], args[0..i]);
+        @memcpy(plain[i .. args.len - 2], args[i + 2 ..]);
+        return launch(g, &p.kernel, plain[0 .. args.len - 2], at, ints, n, outs);
+    }
+};
+
+pub const bf16 = "#define HY_BF16 1\n";
+
 /// Whether the server this library is built for has products that ring for the CPU inside their own launch. Its MLX says once more at run time.
 pub const rings = @hasDecl(kit.blocks, "fence_inside");
 
@@ -95,7 +132,7 @@ pub fn is(x: Array, dt: ops.Dtype, shape: []const c_int) bool {
     return x.ctx != null and ops.dtype(x) == dt and std.mem.eql(c_int, ops.shape(x), shape);
 }
 
-/// A matrix packed in affine groups of 64 inputs: `w` u32 `[.., n, k * bits / 32]`, `scales` and `biases` BF16 `[.., n, k / 64]`.
+/// A BF16 matrix without scales or biases, or one packed in affine groups of 64 inputs: `w` u32 `[.., n, k * bits / 32]`, `scales` and `biases` BF16 `[.., n, k / 64]`.
 pub const Packed = struct {
     pub const group = 64;
     /// Rows that MLX multiplies by 8-bit codes in F32, with a vector kernel. From one more on it would round every weight to BF16 first.
@@ -106,6 +143,15 @@ pub const Packed = struct {
     biases: Array,
     /// The same numbers for wide rounds (`small_wide.blocks`), where a load made them.
     wide: ?Array = null,
+
+    /// A plain BF16 projection. A missing scale alone does not identify this layout.
+    pub fn plain(p: Packed, n: c_int, k: c_int) bool {
+        return p.scales.ctx == null and p.biases.ctx == null and is(p.w, .bfloat16, &.{ n, k });
+    }
+
+    pub fn supports(p: Packed, n: c_int, k: c_int) bool {
+        return p.has(&.{n}, k, 8) or p.plain(n, k);
+    }
 
     /// Whether it is `[lead.., k]` at `bits`.
     pub fn has(p: Packed, lead: []const c_int, k: c_int, bits: c_int) bool {
@@ -122,6 +168,10 @@ pub const Packed = struct {
     /// words may then round otherwise than among more. Past 128 rows most words are others in their last places than among fewer, since MLX
     /// rounds every weight to BF16 there. Two calls of the kit's kernel would keep them; by its time for 128 rows they take twice MLX's.
     pub fn times(p: Packed, g: *Graph, x: Array, bits: c_int) !Array {
+        if (bits == 0) {
+            if (try dense.product(g, x, p, .ordinary)) |y| return y;
+            return g.matmul(x, try g.transpose(p.w, &.{ 1, 0 }));
+        }
         if (bits == 8 and warms) try p.warm(x, g.s);
         const rows: usize = @intCast(ops.shape(x)[0]);
         if (bits == 8 and forms.few(rows)) if (try p.many(g, x)) |y| {
@@ -159,6 +209,7 @@ pub const Packed = struct {
     /// rows, and where the kit or this MLX has no such kernel.
     pub fn ringing(p: Packed, g: *Graph, x: Array) !?Array {
         if (!rings or ops.shape(x)[0] != 1) return null;
+        if (p.scales.ctx == null) return dense.product(g, x, p, .ring);
         return try g.adopt(try kit.blocks.qmm.rowqmv.ringing(x, p.w, p.scales, p.biases, 8, group, g.s) orelse return null);
     }
 
@@ -330,5 +381,7 @@ test "hy41_tp: no kernel of the kit for 8 bits lies between the rows that a load
 }
 
 test {
+    _ = dense;
     _ = @import("plain.zig");
+    _ = @import("plain_test.zig");
 }

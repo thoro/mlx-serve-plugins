@@ -25,16 +25,12 @@ pub const magic = [2]u32{ 90817, 7321 };
 /// Ids in front of the masks.
 const head = 6;
 pub const most_masks = 512;
-/// `key_rows`: attention's queries multiply BF16 rows of `kv_b` in place of its codes (`fast/keys.zig`).
 /// `bf16_head`: rounds, drafts and copies multiply the vocabulary head by the pack's BF16 numbers (`fast/plain.zig`).
-/// `expert_team`: a prompt's experts in tiles that stage their rows once, at the widths of `single.teamsAt`.
 /// `few_prices`: rounds of two to eight requests draft by prices of their own (`rounds.few_ms`).
-/// `behind_send`: the second half's shared product and its part of the sum go out behind the first half's sum (`read_once.behind_send`).
-/// `latent_sum`: for an uncut pass of a prompt the ranks add the experts' latent rows, and each has the shared expert whole.
 /// `own_rows`: the two ranks share a long prompt's stream updates by row.
-/// `stream_place`: a prompt's streams are written over the old ones (`streams.in_place`).
-/// `index_rounds`: each rank picks the groups for half of the rows of a round of long chats (`indexer.sharesRound`).
-pub const Lever = enum(u4) { key_rows = 0, bf16_head = 3, expert_team = 4, few_prices = 5, behind_send = 6, latent_sum = 7, own_rows = 8, index_rounds = 9, stream_place = 10 };
+/// `read_wide`: both halves of a pass of more than 2,560 rows read the experts in one launch (`read_once.wide`); then `own_rows` has none.
+/// `pass_4096`, `pass_2048`: a prompt that begins is read in passes of no more rows, where the load took wider ones.
+pub const Lever = enum(u4) { bf16_head = 3, few_prices = 5, own_rows = 8, read_wide = 11, pass_4096 = 12, pass_2048 = 13 };
 const every: u32 = blk: {
     var bits: u32 = 1 << 15; // Dummy.
     for (std.enums.values(Lever)) |lever| bits |= @as(u32, 1) << @backingInt(lever);
@@ -62,8 +58,11 @@ const State = struct {
     halved: u64 = 0,
     /// `small.ran` when the round began.
     small: usize = 0,
-    /// Launches of a prompt when the last control prompt came: streams in place, experts with rows staged once, experts in one buffer, sums sent before the other half's product, queries by BF16 rows (rounds' too), index layers of rounds shared by the ranks, inputs gathered from the stream owners, sums of latent rows.
+    /// Launches of a prompt when the last control prompt came: streams in place, experts in one buffer, sums sent before the other half's product, passes over 2,560 rows with one read of the experts a layer, queries by BF16 rows (rounds' too), index layers of rounds shared by the ranks, inputs gathered from the stream owners, sums of latent rows.
     prompts: [8]usize = @splat(0),
+    /// Prompt passes since the last control prompt, and the most rows of one.
+    passes: usize = 0,
+    longest: usize = 0,
     heads: forms.Heads = .{},
 };
 /// This load's. Requests come from one thread.
@@ -77,23 +76,15 @@ fn says() bool {
 
 /// Both ranks must listen or a control prompt could change collective order on only one.
 pub fn load(both: bool) void {
-    single.teams = false;
-    read_once.behind_send = false;
     small.ran = 0;
     if (small.held > 0) log.info("hy41_tp: {d} small matrices are held in BF16 blocks too\n", .{small.held});
     small.held = 0;
-    indexer.round_least = null;
-    keys.on = false;
-    keys.ran = 0;
-    if (keys.held > 0) log.info("hy41_tp: the key rows of {d} layers are held in BF16 too\n", .{keys.held});
-    keys.held = 0;
-    streams.in_place = false;
+    read_once.wide = false;
     own_rows.on = false;
     own_rows.ran = 0;
-    latent_sum.on = false;
     latent_sum.ran = 0;
     st = .{ .listens = both, .says = says() };
-    if (both) log.info("[trial] key_rows=0 bf16_head=3 expert_team=4 few_prices=5 behind_send=6 latent_sum=7 own_rows=8 index_rounds=9 stream_place=10 dummy=15\n", .{});
+    if (both) log.info("[trial] bf16_head=3 few_prices=5 own_rows=8 read_wide=11 pass_4096=12 pass_2048=13 dummy=15\n", .{});
 }
 
 pub fn listening() bool {
@@ -102,6 +93,11 @@ pub fn listening() bool {
 
 pub fn bf16Head() bool {
     return st.now & (1 << @backingInt(Lever.bf16_head)) != 0;
+}
+
+/// The most rows of a pass for the prompt that begins; `pinned` is the load's. Both ranks have the same mask.
+pub fn widest(pinned: u32) u32 {
+    return if (has(.pass_2048)) @min(pinned, 2048) else if (has(.pass_4096)) @min(pinned, 4096) else pinned;
 }
 
 pub fn fewPrices() bool {
@@ -113,13 +109,8 @@ fn has(lever: Lever) bool {
 }
 
 fn apply() void {
-    keys.on = has(.key_rows);
-    indexer.round_least = if (has(.index_rounds)) indexer.trial_round_least else null;
-    single.teams = has(.expert_team);
-    read_once.behind_send = has(.behind_send);
+    read_once.wide = has(.read_wide);
     own_rows.on = has(.own_rows);
-    latent_sum.on = has(.latent_sum);
-    streams.in_place = has(.stream_place);
 }
 
 /// A pass begins that is no round: `at` its first position, `rows` all it reads. Whether it was a control prompt.
@@ -127,6 +118,8 @@ pub fn pass(ids: []const u32, at: u32, rows: usize) bool {
     if (rows > 8) {
         st.read_rows += rows;
         st.reads += 1;
+        st.passes += 1;
+        st.longest = @max(st.longest, rows);
     }
     if (at != 0 or !st.listens or ids.len <= head or !std.mem.eql(u32, ids[1..3], &magic)) return false;
     const n = ids[5];
@@ -138,11 +131,13 @@ pub fn pass(ids: []const u32, at: u32, rows: usize) bool {
         return false;
     }
     st.controls += 1;
-    const ran = [8]usize{ streams.placed, single.team_calls, single.streamed_calls, read_once.sent_first, keys.ran, indexer.round_shares, own_rows.ran, latent_sum.ran };
+    const ran = [8]usize{ streams.placed, single.streamed_calls, read_once.sent_first, read_once.wide_ran, keys.ran, indexer.round_shares, own_rows.ran, latent_sum.ran };
     var since: [8]usize = undefined;
     for (&since, ran, st.prompts) |*o, x, was| o.* = x -% was;
-    log.info("[trial] before control {d}: placed={d} teams={d} streamed={d} sent_first={d} keyed={d} index_rounds={d} own_rows={d} latent_sum={d}\n", .{ st.controls, since[0], since[1], since[2], since[3], since[4], since[5], since[6], since[7] });
+    log.info("[trial] before control {d}: placed={d} streamed={d} sent_first={d} read_wide={d} keyed={d} index_rounds={d} own_rows={d} latent_sum={d} passes={d} longest={d}\n", .{ st.controls, since[0], since[1], since[2], since[3], since[4], since[5], since[6], since[7], st.passes, st.longest });
     st.prompts = ran;
+    st.passes = 0;
+    st.longest = 0;
     for (st.masks[0..n], ids[head..][0..n]) |*to, v| to.* = @intCast(v);
     st.len = n;
     st.a_block = ids[3];
@@ -253,14 +248,14 @@ test "hy41_tp trial: a mask holds for its rounds of several requests, then the n
         st = .{};
         apply();
     }
-    try t.expectEqual(@as(u32, 0x87f9), every);
+    try t.expectEqual(@as(u32, 0xb928), every);
     const F = kit.abi.plugin.Forward;
     const many: [2]F = @splat(std.mem.zeroes(F));
     st = .{ .listens = true };
-    const ids = [_]u32{ 1, magic[0], magic[1], 2, 0, 2, 1 << 15, 1 << 10, 1 };
+    const ids = [_]u32{ 1, magic[0], magic[1], 2, 0, 2, 1 << 15, 1 << 11, 1 };
     try t.expect(pass(&ids, 0, ids.len));
-    try t.expect(!streams.in_place);
-    for ([_]u4{ 1, 2, 11, 12, 13, 14 }) |bit| {
+    try t.expect(!read_once.wide);
+    for ([_]u4{ 0, 1, 2, 4, 6, 7, 9, 10, 14 }) |bit| {
         var retired = ids;
         retired[7] |= @as(u32, 1) << bit;
         try t.expect(!pass(&retired, 0, retired.len));
@@ -275,14 +270,14 @@ test "hy41_tp trial: a mask holds for its rounds of several requests, then the n
         round(many[0..1]);
         round(&many);
         const on = k / 2 % 2 == 1;
-        try t.expectEqual(on, streams.in_place);
+        try t.expectEqual(on, read_once.wide);
     }
 }
 
-test "hy41_tp trial: the small group prices, the streams in place and the dummy are independent and reset on load" {
+test "hy41_tp trial: the small group prices, the shared rows and the dummy are independent and reset on load" {
     const t = std.testing;
     defer load(false);
-    const ids = [_]u32{ 1, magic[0], magic[1], 1, 0, 4, 32, 1024, 1064, 32776 };
+    const ids = [_]u32{ 1, magic[0], magic[1], 1, 0, 4, 32, 256, 296, 32776 };
     const many: [2]kit.abi.plugin.Forward = @splat(std.mem.zeroes(kit.abi.plugin.Forward));
     load(false);
     try t.expect(!pass(&ids, 0, ids.len));
@@ -293,25 +288,39 @@ test "hy41_tp trial: the small group prices, the streams in place and the dummy 
         round(many[0..1]);
         try t.expectEqual(i % 2 == 0, fewPrices());
         try t.expectEqual(i % 4 >= 2, bf16Head());
-        try t.expectEqual(i % 4 == 1 or i % 4 == 2, streams.in_place);
+        try t.expectEqual(i % 4 == 1 or i % 4 == 2, own_rows.on);
     }
     load(false);
-    try t.expect(!bf16Head() and !fewPrices() and !streams.in_place);
+    try t.expect(!bf16Head() and !fewPrices() and !own_rows.on);
 }
 
-test "hy41_tp trial: bits 0, 4, 6, 9 and 10 each switch their own part" {
+test "hy41_tp trial: a prompt's passes are as wide as the load's, or have no more than 4,096 or 2,048 rows" {
     const t = std.testing;
     defer load(false);
-    const ids = [_]u32{ 1, magic[0], magic[1], 1, 0, 6, 0, 1 << 10, 1 << 4, 1 << 6, 1 << 0, 1 << 9, 1 };
+    load(true);
+    for ([_]u32{ 0, 1 << 12, 1 << 13, 3 << 12, 1 << 15 }, [_][3]u32{ .{ 8192, 4096, 1024 }, .{ 4096, 4096, 1024 }, .{ 2048, 2048, 1024 }, .{ 2048, 2048, 1024 }, .{ 8192, 4096, 1024 } }) |mask, want| {
+        const ids = [_]u32{ 1, magic[0], magic[1], 1, 0, 1, mask };
+        try t.expect(pass(&ids, 0, ids.len));
+        for ([_]u32{ 8192, 4096, 1024 }, want) |pinned, rows| try t.expectEqual(rows, widest(pinned));
+        _ = pass(&.{}, 1, 4200);
+        _ = pass(&.{}, 4201, 2000);
+        _ = pass(&.{}, 6201, 1);
+        try t.expectEqual([2]usize{ 2, 4200 }, .{ st.passes, st.longest });
+    }
+}
+
+test "hy41_tp trial: bits 8 and 11 each switch their own part, and a load takes them back" {
+    const t = std.testing;
+    defer load(false);
+    const ids = [_]u32{ 1, magic[0], magic[1], 1, 0, 3, 0, 1 << 8, 1 << 11, 1 };
     const many: [2]kit.abi.plugin.Forward = @splat(std.mem.zeroes(kit.abi.plugin.Forward));
     load(true);
     try t.expect(pass(&ids, 0, ids.len));
-    for (0..12) |i| {
+    for (0..6) |i| {
         round(&many);
-        try t.expectEqual(i % 6 == 1, streams.in_place);
-        try t.expectEqual(i % 6 == 2, single.teams);
-        try t.expectEqual(i % 6 == 3, read_once.behind_send);
-        try t.expectEqual(i % 6 == 4, keys.on);
-        try t.expectEqual(i % 6 == 5, indexer.round_least != null);
+        try t.expectEqual(i % 3 == 1, own_rows.on);
+        try t.expectEqual(i % 3 == 2, read_once.wide);
     }
+    load(false);
+    try t.expect(!own_rows.on and !read_once.wide);
 }

@@ -1,6 +1,7 @@
 // absorb from the rows of kv_b that make keys, in BF16: out[r, h] = [q[r, h, 0:192] @ W_k[h], rope(q[r, h, 192:])]. The numbers carry their scale, so
 // the query goes as it lies, in one piece, and one product takes the place of two. A threadgroup is ROWS rows of one head by NSG simdgroups of 32 of its
 // 512 columns each. Rows past the call's read as zero, so a row's words depend neither on the rows beside it nor on ROWS.
+// A head's rows begin APART rows behind those of the head before.
 constexpr int KEY = 192, HEAD = 256, LAT = 512, ROT = 64, OUT = LAT + ROT;
 const int R = q_shape[0], HQ = q_shape[1];
 const int h = int(threadgroup_position_in_grid.y);
@@ -16,7 +17,7 @@ threadgroup_barrier(mem_flags::mem_threadgroup);
 constexpr auto desc = matmul2d_descriptor(ROWS, 32, 64, false, false, false, matmul2d_descriptor::mode::multiply);
 matmul2d<desc, execution_simdgroup> op;
 tensor<threadgroup bfloat, dextents<int32_t, 2>, tensor_inline> qt((threadgroup bfloat*)piece, dextents<int32_t, 2>(KEY, ROWS));
-tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> wt((device bfloat*)w + size_t(h) * KEY * LAT + c0, dextents<int32_t, 2>(32, KEY), metal::array<int, 2>{1, LAT});
+tensor<device bfloat, dextents<int32_t, 2>, tensor_inline> wt((device bfloat*)w + size_t(h) * APART * LAT + c0, dextents<int32_t, 2>(32, KEY), metal::array<int, 2>{1, LAT});
 auto a0 = qt.template slice<64, ROWS>(0, 0);
 auto b0 = wt.template slice<32, 64>(0, 0);
 auto P = op.template get_destination_cooperative_tensor<decltype(a0), decltype(b0), float>();
