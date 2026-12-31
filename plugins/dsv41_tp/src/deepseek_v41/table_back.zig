@@ -101,6 +101,27 @@ pub fn fits(table: u64, used: u64, total: u64) bool {
     return used != 0 and total -| used >= table +| total / 64;
 }
 
+/// The bytes of the table that still fit beside the `used` bytes no file holds and a sixty-fourth of RAM, when the page cache holds `held` bytes of it
+/// already. No figure for the memory in use: none.
+pub fn room(held: u64, used: u64, total: u64) u64 {
+    return if (used == 0) 0 else (total -| used -| total / 64) -| held;
+}
+
+/// What the prompts' readers did since the last prompt's line, for each of the first two tables: the nanoseconds of their reads, the rows that came out of
+/// memory (the kept mapping, the row LRU) and the rows read from the file. A chunk read ahead counts for the line that comes next.
+pub const Reads = struct { ns: u64 = 0, held: u64 = 0, filed: u64 = 0 };
+var reads: [2][3]std.atomic.Value(u64) = @splat(@splat(std.atomic.Value(u64).init(0)));
+
+pub fn count(table: usize, ns: u64, held: u64, filed: u64) void {
+    if (table >= reads.len) return;
+    for (&reads[table], [_]u64{ ns, held, filed }) |*c, v| _ = c.fetchAdd(v, .monotonic);
+}
+
+pub fn taken(table: usize) Reads {
+    const r = &reads[table];
+    return .{ .ns = r[0].swap(0, .monotonic), .held = r[1].swap(0, .monotonic), .filed = r[2].swap(0, .monotonic) };
+}
+
 pub const least_ms: i64 = 30_000;
 pub const most_ms: i64 = 480_000;
 
@@ -122,6 +143,37 @@ test "dsv41_tp table back: leave room beside the memory in use and back off whil
         try std.testing.expectEqual(want, p);
     }
     try std.testing.expectEqual(least_ms, pause(p, 4 * p + 1));
+}
+
+test "dsv41_tp table back: at the eight looks of 31 December that read nothing, 4.4 to 16.9 GB of the table still fit" {
+    const mb = 1_000_000;
+    const table = 49_152 * mb;
+    const total = 274_877 * mb;
+    // MB gone and MB in use as the two Macs logged them (types-020152-a-1), and the MB of the lost pages that fit. The use is the one after the
+    // look: for one of the eight it had fallen under the line of the whole table again.
+    var over: usize = 0;
+    for ([_][3]u64{
+        .{ 5_057, 222_046, 4_441 }, .{ 11_239, 227_205, 5_464 }, .{ 19_098, 223_630, 16_898 }, .{ 18_396, 223_231, 16_595 },
+        .{ 8_902, 221_307, 8_902 }, .{ 10_108, 222_133, 9_405 }, .{ 12_414, 226_694, 7_150 },  .{ 10_955, 227_215, 5_170 },
+    }) |look| {
+        const lost = look[0] * mb;
+        over += @intFromBool(!fits(table, look[1] * mb, total));
+        try std.testing.expectEqual(look[2], @min(lost, room(table - lost, look[1] * mb, total)) / mb);
+    }
+    try std.testing.expectEqual(7, over);
+    // A whole table has room for nothing more, nor has one without a figure for the memory in use.
+    try std.testing.expectEqual(0, room(table, 227_215 * mb, total));
+    try std.testing.expectEqual(0, room(0, 0, total));
+}
+
+test "dsv41_tp table back: a prompt's reads are counted for each table and handed out once" {
+    // Other tests' prompts have read tables in this process.
+    _ = taken(1);
+    count(1, 5, 7, 9);
+    count(1, 1, 1, 1);
+    count(2, 1, 1, 1);
+    try std.testing.expectEqual(Reads{ .ns = 6, .held = 8, .filed = 10 }, taken(1));
+    try std.testing.expectEqual(Reads{}, taken(1));
 }
 
 test "dsv41_tp table back: reports coalesce and the last reader releases the worker" {
