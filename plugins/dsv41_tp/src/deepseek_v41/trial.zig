@@ -7,14 +7,6 @@ const log = @import("mlx_serve").log;
 
 pub const Form = enum(u4) {
     base = 0, // Required marker in every trial mask.
-    /// Each span's attention sum of a pass that runs whole on both Macs goes on the link as soon as the span is built (`dsv41.sendsSpanSums`).
-    span_sums = 1,
-    expert_owner = 4,
-    long_span = 5,
-    /// A prompt's first chunk whose Engram rows the page cache lacks runs whole all the same (`dsv41.firstWhole`): prices the lead.
-    no_lead = 7,
-    /// A chunk no chunk ended in front of, a later request's first, takes the int8 index scorer uncounted (`idx8.takes`).
-    kept_int8 = 8,
     dummy = 15,
 };
 
@@ -195,23 +187,4 @@ test "dsv41_tp trial: only a control over 1,000 lets a lone writer's rounds turn
     for (0..5) |_| round(1);
     try t.expectEqual(0, st.rounds);
     try t.expectEqual(1000, st.rounds_per_block);
-}
-
-test "dsv41_tp trial span sums: off by default, only bit 1, only from two spans on" {
-    const asks = @import("deepseek_v41.zig").sendsSpanSums;
-    const t = std.testing;
-    defer _ = begin(null);
-    _ = begin(null);
-    for (0..5) |spans| try t.expect(!asks(spans));
-    _ = begin("1");
-    for (0..5) |spans| try t.expect(!asks(spans));
-    for ([_]u16{ bit(.dummy), bit(.span_sums) }) |on| {
-        try begins(&.{ 1, magic[0], magic[1], 1, 0, 1, bit(.base) | on }, 0, agreed);
-        for (0..5) |spans| {
-            observed.took = 0;
-            const want = on == bit(.span_sums) and spans >= 2;
-            try t.expectEqual(want, asks(spans));
-            try t.expectEqual(if (want) bit(.span_sums) else 0, observed.took);
-        }
-    }
 }

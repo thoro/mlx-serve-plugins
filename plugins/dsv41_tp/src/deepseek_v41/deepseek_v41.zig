@@ -2632,8 +2632,6 @@ pub const IdxShare = struct {
     /// The chunk being scored (its first position) and whether its launches take the int8 scorer.
     chunk: ?usize = null,
     use8: bool = false,
-    /// Whether it takes it without counts (trial bit 8).
-    uncounted: bool = false,
 
     fn deinit(self: *IdxShare) void {
         for (&self.qe) |*e| holdOwned(e, none);
@@ -4067,15 +4065,12 @@ fn idxPlan(sc: *Scope, m: *const Dsv41Model, st: *State, li: usize, sp: *const S
         var use8 = false;
         // The last chunk's rows counted and coded, tiles and coded; zeros where no chunk ended here.
         var c: [4]u64 = @splat(0);
-        const counted = share.ke.ctx != null and share.end == st.n;
-        if (counted) {
+        if (share.ke.ctx != null and share.end == st.n) {
             c = try share.counts();
             use8 = idx8.worth(c[0], c[1], c[2], c[3]);
         }
-        // Trial bit 8: a chunk without counts takes the int8 scorer all the same.
-        const choice = idx8.takes(counted, use8, trial.enabled(.kept_int8, false));
         share.deinit();
-        share.* = .{ .chunk = st.n, .use8 = choice.use8, .uncounted = choice.uncounted };
+        share.* = .{ .chunk = st.n, .use8 = use8 };
     }
     return .{ .keys = keys, .share = share };
 }
@@ -4909,7 +4904,6 @@ fn indexerRows(sc: *Scope, m: *Dsv41Model, st: *State, li: usize, w: A, q: A, p0
         }
         if (counted) plan.tally(qc.?);
         if (plan.share.use8) kc = .{ .c = try sc.slice(plan.keys.c, 0, 0, width), .e = try sc.slice(plan.keys.e, 0, 0, width), .n = width, .balance = plan.keys.balance };
-        if (plan.share.uncounted) trial.note(.kept_int8);
     };
     const after: ?A = if (sh.idx_chain) |last| (if (last.ctx != null) last.* else null) else null;
     var scores = try indexScoresCoded(sc, m, q_in, keys, kc, qc, after, w, wscale, p0, r); // [L, width]
@@ -6410,10 +6404,10 @@ const HalfShape = struct {
 /// The least rows of a half that the table cuts (`forms.Form.cut`).
 const least_half = 1024;
 
-/// A short last span on the long BF16 pair. Only restore the ordinary wide
-/// halves where the whole pass, the table grid and both halves agree on a cut.
+/// Whether a pass past `WIDE_HALVES` rows ends in a span of 1 to 16 rows, on a pair with BF16 activations: it runs in halves as its neighbor lengths
+/// do. Whole on both Macs it took longer, ms to the first token behind 33,200 kept: 959 -> 892 at 8,193 rows, 1,936 -> 1,691 at 16,385, 3,525 -> 3,132 at 30,721.
 fn longSpan(m: *const Dsv41Model, rows: usize, span: usize) bool {
-    return trial.enabled(.long_span, false) and span == SPAN and rows > WIDE_HALVES and rows <= prompt_chunk and
+    return span == SPAN and rows > WIDE_HALVES and rows <= prompt_chunk and
         rows % span != 0 and rows % span <= region_rows and m.ced_split != null and m.tp.size == 2 and m.act == .bfloat16;
 }
 
@@ -7028,7 +7022,6 @@ pub fn runLayers(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const 
     if (seq != null and lo < hi and lo < (m.ced_split orelse 0)) if (promptHalfCut(m, sp.L, sp.span)) |cut| {
         first_layer = @min(hi, m.ced_split.?);
         try runHalfLayers(m, gpa, st, sp, held, lo, first_layer, cut);
-        if (longSpan(m, sp.L, sp.span)) trial.note(.long_span);
     };
     var ahead: ?Normed = null;
     defer if (ahead) |pa| freeNormed(pa);
@@ -7147,10 +7140,7 @@ const Half = struct {
     fn expertSum(h: *const Half, sc: *Scope, m: *Dsv41Model, part: A) !A {
         var tmp = Scope.init(sc.a, sc.s);
         defer tmp.deinit();
-        const owner = h.sp.wideOwner(m, .expert_owner);
-        const sum = try halfMoeSum(&tmp, m, h.rows, part, owner or h.sp.scatter());
-        if (owner) trial.note(.expert_owner);
-        return sc.keep(tmp.out(sum));
+        return sc.keep(tmp.out(try halfMoeSum(&tmp, m, h.rows, part, h.sp.scatter())));
     }
 };
 
@@ -7383,13 +7373,6 @@ fn wideInputAfter(sc: *Scope, m: *Dsv41Model, sp: *const Spans, li: usize, seq: 
     return .{ .x = x, .pa = pa, .src = src };
 }
 
-/// Whether a trial sends the attention sums of a pass of `spans` spans, whole on both ranks, one by one. The same on every rank.
-pub fn sendsSpanSums(spans: usize) bool {
-    if (spans < 2 or !trial.enabled(.span_sums, false)) return false;
-    trial.note(.span_sums);
-    return true;
-}
-
 /// A tensor rank gets its owned, summed rows. An ordinary layer gets its projected attention output.
 fn wideAttention(sc: *Scope, m: *Dsv41Model, st: *State, sp: *const Spans, li: usize, in: WideInput, seq: ?seq_split.Rows, under: ?*HalfUnder) !A {
     const gpa = sc.a;
@@ -7402,7 +7385,6 @@ fn wideAttention(sc: *Scope, m: *Dsv41Model, st: *State, sp: *const Spans, li: u
     const heads = try gpa.alloc(A, n_spans);
     defer gpa.free(heads);
     var n_heads: usize = 0;
-    const early = seq == null and (sp.pipelined(m) or sendsSpanSums(n_spans));
     const og: c_int = @intCast(m.cfg.dsv4_o_groups);
     // The chunk's spans share one dequantized `wo_a` (`DENSE_ROWS`).
     const dense_woa: ?A = if (ly.wo_a.s.ctx != null and sp.L >= DENSE_ROWS) try ly.wo_a.dense(sc, m.act) else null;
@@ -7512,9 +7494,9 @@ fn wideAttention(sc: *Scope, m: *Dsv41Model, st: *State, sp: *const Spans, li: u
             heads[n_heads] = if (piece_woa == null) try sc.keep(ssc.out(try attnOutGrouped(&ssc, ly, o_k, dense_woa))) else ssc.out(o_k);
         } else {
             const y = try sc.keep(try wideOut(&ssc, m, ly, o_k, dense_woa, seq == null));
-            // Left lazy, every span's sum would start behind the last span's work, and the GPU would wait for all of them.
-            // Sent now, one crosses while the next span is computed: the same launches in another order.
-            heads[n_heads] = if (early) try halfHop(sc, y) else y;
+            // Without sequence ownership these sums normally stay lazy
+            // until the FFN. Commit one per span before building the next.
+            heads[n_heads] = if (seq == null and sp.pipelined(m)) try halfHop(sc, y) else y;
         }
         n_heads += 1;
         // Each piece's scatter starts at its last span. A joined piece's `wo_b` was its own stage.
@@ -8189,15 +8171,6 @@ pub const Spans = struct {
         return forms.of(sp.L).share and sp.half == null and sp.floor == null and sp.span == SPAN and sp.L <= MOE_ROWS;
     }
 
-    /// Trial on the ordinary wide halves only. The pass length is common to both ranks
-    /// even when the last half has a partly filled span or an expert tail.
-    fn wideOwner(sp: *const Spans, m: *const Dsv41Model, comptime form: trial.Form) bool {
-        if (!trial.enabled(form, false)) return false;
-        const rows = sp.chunk_rows orelse return false;
-        return rows > MOE_ROWS and rows <= prompt_chunk and sp.half != null and sp.floor == null and
-            sp.span == SPAN and m.tp.size == 2 and m.act == .bfloat16;
-    }
-
     fn scatter(sp: *const Spans) bool {
         const rows = sp.chunk_rows orelse sp.L;
         return forms.of(rows).scatter and rows <= MOE_ROWS and sp.floor == null;
@@ -8595,13 +8568,8 @@ pub fn firstWhole(m: *const Dsv41Model, hist: []const u32, pos: usize, ids: []co
     const rows = chunkEnd(m, pos, pos + ids.len) - pos;
     const lead = leadRows(rows, false);
     if (lead == 0 or !wholeServes(m, rows, lead)) return false;
-    const warm = if (sampleRows(m, hist, ids[0..rows])) |held| chunk_plan.warm(held[0], held[1], rows) else false;
-    // Trial bit 7: a chunk that would send a lead runs whole although this rank's rows are cold.
-    if (!warm and trial.enabled(.no_lead, false)) {
-        trial.note(.no_lead);
-        return true;
-    }
-    return warm;
+    const held, const asked = sampleRows(m, hist, ids[0..rows]) orelse return false;
+    return chunk_plan.warm(held, asked, rows);
 }
 
 /// Whether a chunk of `rows` rows runs whole on the tiles its lead and its rest run on, so the cut moves no word. A chunk
@@ -8788,52 +8756,6 @@ test "dsv41_tp prompt tail: a pass that holds its tail keeps it, one longer than
         }
     }
     try t.expect(kept > 1000);
-}
-
-test "dsv41_tp idx int8: with trial bit 8 only a chunk without counts takes the int8 scorer uncounted" {
-    const t = std.testing;
-    const agreed = struct {
-        fn f(_: trial.Words) anyerror!void {}
-    }.f;
-    defer _ = trial.begin(null);
-    _ = trial.begin("1");
-    for ([_]bool{ false, true }) |on| {
-        try trial.begins(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, trial.bit(.base) | if (on) trial.bit(.kept_int8) else 0 }, 0, agreed);
-        const bit8 = trial.enabled(.kept_int8, false);
-        try t.expectEqual(on, bit8);
-        // A chunk that follows a chunk goes by its counts, with and without the bit.
-        for ([_]bool{ false, true }) |w| try t.expectEqual(idx8.Choice{ .use8 = w, .uncounted = false }, idx8.takes(true, w, bit8));
-        // A request's first chunk has none: bf16 as before, int8 with the bit.
-        try t.expectEqual(idx8.Choice{ .use8 = on, .uncounted = on }, idx8.takes(false, false, bit8));
-    }
-}
-
-test "dsv41_tp prompt cut: with trial bit 7 a cold first chunk runs whole where its lead and its rest run on its tiles" {
-    const t = std.testing;
-    var m: Dsv41Model = undefined;
-    m.cfg = .{ .hidden_size = 5120, .moe_intermediate_size = 768, .num_experts = 256, .num_experts_per_tok = 8 };
-    m.span = SPAN;
-    m.moe_rows = MOE_ROWS;
-    m.ced_split = 1;
-    m.tp = .{ .rank = 0, .size = 2 };
-    // No hash: the page cache cannot be asked, so every chunk counts as cold.
-    m.hash = null;
-    const ids: [32768]u32 = @splat(3);
-    const agreed = struct {
-        fn f(_: trial.Words) anyerror!void {}
-    }.f;
-    defer _ = trial.begin(null);
-    _ = trial.begin("1");
-    for ([_]bool{ false, true }) |on| {
-        const mask = trial.bit(.base) | if (on) trial.bit(.no_lead) else 0;
-        // 9,153 rows: the rest past an 8,192-row expert call has tiles of its own, so the cut would move words.
-        for ([_]usize{ 4000, 4739, 8192, 9153, 16384, 32768 }) |rows| {
-            try trial.begins(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, mask }, 0, agreed);
-            const whole = on and rows >= LEAD_MIN and rows != 9153;
-            try t.expectEqual(whole, firstWhole(&m, &.{}, 0, ids[0..rows]));
-            try t.expectEqual(if (whole) trial.bit(.no_lead) else 0, trial.observed.took);
-        }
-    }
 }
 
 test "dsv41_tp prompt cut: a chunk runs whole only at the position both ranks agreed on, and on one set of tiles" {
@@ -9256,7 +9178,8 @@ test "prompt exchange: short span keeps the table's row owners at the last 1 to 
             };
         }
         try t.expect(lastRide(&m, 33000, 2815, 2819));
-        try t.expectEqual(null, sequenceRows(&m, 6657, SPAN));
+        // Behind the table the wide halves serve such a pass.
+        try t.expect(sequenceRows(&m, 6657, SPAN) != null);
     }
 }
 
@@ -9372,66 +9295,8 @@ test "prompt exchange: a cut pass's halves write into the pass's own slots, each
     };
 }
 
-/// Exercise a trial mask through the normal control parser on the CPU pair.
-fn longReadMask(bits: u16) !void {
-    const Compare = struct {
-        fn agreed(_: trial.Words) anyerror!void {}
-    };
-    _ = trial.begin("1");
-    try trial.begins(&.{ 1, trial.magic[0], trial.magic[1], 0, 0, 1, trial.bit(.base) | bits }, 0, Compare.agreed);
-    try std.testing.expectEqual(trial.bit(.base) | bits, trial.mask());
-    try std.testing.expectEqual(0, trial.observed.took);
-}
-
-test "dsv41_tp long prompt: expert sums send only the peer's rows in both wide halves" {
-    const t = std.testing;
-    const pair = @import("../pair_test.zig");
-    const s = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(s);
-    defer _ = trial.begin(null);
-    const Case = struct {
-        s: S,
-        n: usize,
-        enabled: bool,
-
-        pub fn run(c: @This(), rank: u32, check: bool) !void {
-            try longReadMask(if (c.enabled) trial.bit(.expert_owner) else 0);
-            var m: Dsv41Model = undefined;
-            m.s = c.s;
-            m.tp = .{ .rank = rank, .size = 2 };
-            m.act = .bfloat16;
-            m.ced_split = 20;
-            m.cfg = rankConfig(&.{ .hidden_size = 5120, .num_experts = 384, .num_experts_per_tok = 6, .moe_intermediate_size = 2304, .num_attention_heads = 64, .dsv4_o_groups = 8 }, 2);
-            var sc = Scope.init(t.allocator, c.s);
-            defer sc.deinit();
-            var held: [4 * (prompt_chunk / SPAN)]A = @splat(none);
-            var whole: [4]A = @splat(none);
-            const sp = spansOf(&held, (c.n + SPAN - 1) / SPAN, SPAN, c.n, 0);
-            const cut = promptHalfCut(&m, c.n, SPAN).?;
-            const active = c.enabled and c.n > MOE_ROWS;
-            for (halfViews(&sp, cut, rank, &whole)) |h| {
-                const n = h.sp.L;
-                const data = try t.allocator.alloc(f32, n * 4);
-                defer t.allocator.free(data);
-                for (data, 0..) |*x, j| x.* = @floatFromInt((j * (11 + @as(usize, rank) * 6) + 37 * rank) % 97);
-                const x = try sc.astype(try sc.keep(mlx.mlx_array_new_data(data.ptr, &.{ ci(n), 4 }, 2, .float32)), m.act);
-                const want = try tpSum(&sc, &m, x);
-                const local = try h.expertSum(&sc, &m, x);
-                const calls = pair.Group.calls[rank].items;
-                try t.expectEqual(@as(u8, if (active) 'G' else 'S'), calls[calls.len - 1]);
-                try t.expectEqual(if (active) trial.bit(.expert_owner) else 0, trial.observed.took);
-                const got = try seqGatherOne(&sc, h.rows, n, local);
-                if (check) try t.expect(try pair.same(want, got));
-            }
-        }
-    };
-    for ([_]usize{ 8192, 16000, 32000, 32768 }) |n| for ([_]bool{ false, true }) |on|
-        try pair.cpuExchange(s, Case{ .s = s, .n = n, .enabled = on });
-}
-
 test "dsv41_tp long prompt: short final spans keep both Engram grids and replay on the owning rows" {
     const t = std.testing;
-    defer _ = trial.begin(null);
     var m: Dsv41Model = undefined;
     m.cfg = rankConfig(&.{ .hidden_size = 5120, .num_experts = 384, .num_experts_per_tok = 6, .moe_intermediate_size = 2304, .num_attention_heads = 64, .dsv4_o_groups = 8 }, 2);
     m.ced_split = 20;
@@ -9443,41 +9308,34 @@ test "dsv41_tp long prompt: short final spans keep both Engram grids and replay 
     var whole: [4]A = @splat(none);
     for ([_]u32{ 0, 1 }) |rank| {
         m.tp = .{ .rank = rank, .size = 2 };
-        for ([_]bool{ false, true }) |on| {
-            try longReadMask(if (on) trial.bit(.long_span) else 0);
-            try t.expect(!lastRide(&m, 33000, 32000, 32004));
-            try t.expect(lastRide(&m, 33000, 16000, 16004));
-            try t.expect(lastRide(&m, 33000, 6657, 6661));
-            for (WIDE_HALVES / SPAN..prompt_chunk / SPAN) |spans| for (1..region_rows + 1) |tail| {
-                const n = spans * SPAN + tail;
-                const owners = sequenceRows(&m, n, SPAN);
-                const cut = promptHalfCut(&m, n, SPAN);
-                try t.expectEqual(on, owners != null);
-                try t.expectEqual(on, cut != null);
-                if (!on) continue;
-                try t.expectEqual(0, cut.? % SPAN);
-                try t.expect(retainedExpertTail(&m, n) <= n - cut.?);
-                const spec = engramSpec(&m, 33000, n, &.{}, SPAN, rank, owners);
-                var sp = spansOf(&held, spans + 1, SPAN, n, spec.at);
-                sp.grid = .{ .at = spec.at, .first = 0 };
-                const halves = halfViews(&sp, cut.?, rank, &whole);
-                var count: usize = 0;
-                for (halves, spec.runs.?) |h, run| {
-                    try t.expectEqual(run[0] + spec.at, h.sp.p0 + h.rows.start);
-                    try t.expectEqual(run[1] + spec.at, h.sp.p0 + h.rows.end);
-                    try t.expectEqual(h.rows.start / SPAN, h.sp.grid.?.first);
-                    try t.expectEqual((count + SPAN - 1) / SPAN, h.sp.grid.?.slot);
-                    count += h.rows.len();
-                }
-                try t.expectEqual(spec.len, count);
-                const b = halves[1];
-                if (rank == 1) try t.expect(b.rows.len() >= 128 + RING_SLACK);
-                const pieces = seq_split.Pieces.init(b.sp.L, SPAN, b.rows.width, promptSumRun(b.sp.L, SPAN, true));
-                try t.expect(!pieces.full(pieces.pieceOf(pieces.spans - 1), b.sp.L));
-            };
-            // Planning, voting and reading ahead do not count as running a pass.
-            try t.expectEqual(0, trial.observed.took);
-        }
+        try t.expect(!lastRide(&m, 33000, 32000, 32004));
+        try t.expect(lastRide(&m, 33000, 16000, 16004));
+        try t.expect(lastRide(&m, 33000, 6657, 6661));
+        for (WIDE_HALVES / SPAN..prompt_chunk / SPAN) |spans| for (1..region_rows + 1) |tail| {
+            const n = spans * SPAN + tail;
+            const owners = sequenceRows(&m, n, SPAN);
+            const cut = promptHalfCut(&m, n, SPAN);
+            try t.expect(owners != null and cut != null);
+            try t.expectEqual(0, cut.? % SPAN);
+            try t.expect(retainedExpertTail(&m, n) <= n - cut.?);
+            const spec = engramSpec(&m, 33000, n, &.{}, SPAN, rank, owners);
+            var sp = spansOf(&held, spans + 1, SPAN, n, spec.at);
+            sp.grid = .{ .at = spec.at, .first = 0 };
+            const halves = halfViews(&sp, cut.?, rank, &whole);
+            var count: usize = 0;
+            for (halves, spec.runs.?) |h, run| {
+                try t.expectEqual(run[0] + spec.at, h.sp.p0 + h.rows.start);
+                try t.expectEqual(run[1] + spec.at, h.sp.p0 + h.rows.end);
+                try t.expectEqual(h.rows.start / SPAN, h.sp.grid.?.first);
+                try t.expectEqual((count + SPAN - 1) / SPAN, h.sp.grid.?.slot);
+                count += h.rows.len();
+            }
+            try t.expectEqual(spec.len, count);
+            const b = halves[1];
+            if (rank == 1) try t.expect(b.rows.len() >= 128 + RING_SLACK);
+            const pieces = seq_split.Pieces.init(b.sp.L, SPAN, b.rows.width, promptSumRun(b.sp.L, SPAN, true));
+            try t.expect(!pieces.full(pieces.pieceOf(pieces.spans - 1), b.sp.L));
+        };
     }
     for ([_]usize{ 6416, 6656, 6673, 16000, 32768, 32769 }) |n| try t.expect(!longSpan(&m, n, SPAN));
     try t.expect(!longSpan(&m, 6657, 128));
