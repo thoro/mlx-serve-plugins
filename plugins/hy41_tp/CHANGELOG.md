@@ -83,7 +83,15 @@ A load chooses the width of its prompt passes by the free memory, and takes at m
 The server of 0.3.18 could halve that width by mistake. It asks for the width twice. Before the weights it named the `--ctx-size` of the launch, behind them the model's longest chat, 1,048,576 tokens.
 A pass for so long a chat needs more memory. With `--ctx-size 262144` and 80 GB of kept prompts the log said 4,096 rows first and 2,048 behind the weights. The server of this version names `--ctx-size` both times.
 
-<<WIDTH>>
+One user, nobody writes, one load, 31 December, two M5 Ultra with 256 GB each, 32 GB of prompt store. Milliseconds to the first token:
+
+| Passes of at most | 3,000 new behind 33,200 kept | 4,200 new | 6,200 new | 16,000 new | 36,200 new, nothing kept | 49,200 new, nothing kept |
+|---|---:|---:|---:|---:|---:|---:|
+| 2,048 rows | 546 | 715 | 1,049 | 2,668 | 5,877 | 7,977 |
+| **4,096 rows, the plugin's own choice** | **492** | **674** | **1,001** | **2,520** | **5,550** | **7,529** |
+| 8,192 rows, only with `--prefill-chunk 8192` | 499 | 672 | 961 | 2,417 | 5,370 | 7,259 |
+
+One to three prompts a cell behind a kept chat, three or four without one. A request that arrives while a pass runs waits for its end: up to about 0.8 s at 4,096 rows, 1.4 s at 8,192 (computed). Beside users who are being answered, passes stay at 2,048 rows.
 
 ### A pack without loss
 
