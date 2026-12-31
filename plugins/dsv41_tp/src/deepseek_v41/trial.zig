@@ -178,6 +178,27 @@ pub fn note(comptime form: Form) void {
     if (listening) observed.took |= st.now & bit(form);
 }
 
+/// A guest can sample its own mask and counters. Resume the outer prompt with its original
+/// mask and cache salt, counting ordinary guest prompts for the next turn of the schedule.
+pub const Saved = struct {
+    const back = @import("table_back.zig");
+    schedule: Schedule,
+    obs: Observation,
+    reads: [2]back.Reads,
+
+    pub fn take() Saved {
+        return .{ .schedule = st, .obs = observed, .reads = .{ back.taken(0), back.taken(1) } };
+    }
+
+    pub fn restore(s: *const Saved) void {
+        const prompts = if (st.controls == s.schedule.controls) st.prompts else s.schedule.prompts;
+        st = s.schedule;
+        st.prompts = prompts;
+        observed = s.obs;
+        for (s.reads, 0..) |r, i| back.count(i, r.ns, r.held, r.filed);
+    }
+};
+
 pub fn finish() void {
     if (listening) observed = .{};
 }
@@ -247,4 +268,24 @@ test "dsv41_tp trial: plain and split groups count the baseline too, only under 
             try t.expectEqual(if (i / 10 == 1) bit(form) else 0, observed.took);
         }
     }
+}
+
+test "dsv41_tp admission between passes: the outer prompt resumes its mask and table reads" {
+    const t = std.testing;
+    defer _ = begin(null);
+    _ = begin("1");
+    try begins(&.{ 1, magic[0], magic[1], 0, 2048, 2, 1, 5 }, 0, agreed);
+    try begins(&.{ 1, 2, 3 }, 0, agreed);
+    _ = Saved.back.taken(0);
+    Saved.back.count(0, 14, 2, 5);
+    const outer = Saved.take();
+    try begins(&.{ 7, 8 }, 0, agreed);
+    try t.expectEqual(5, mask());
+    finish();
+    outer.restore();
+    try t.expectEqual(3, observed.rows);
+    try t.expectEqual(1, mask());
+    try t.expectEqual(14, Saved.back.taken(0).ns);
+    try begins(&.{ 5, 6 }, 0, agreed);
+    try t.expectEqual(1, mask());
 }
