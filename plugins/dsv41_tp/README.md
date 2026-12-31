@@ -27,7 +27,7 @@ Two settings give up exactness for speed, the expert vote and the 8-bit head. Bo
   two M5 Ultra with 256 GB each.
 - **macOS** 26.2 or later for RDMA, and 27 or later on both or an older one on both. From macOS 27 on, wide rounds also run
   the attention output projections and the drafter's int8 copy of the vocabulary head on the matrix units.
-- **Memory:** after loading, each Mac holds 160 GB. Contexts and the prompt cache come on top.
+- **Memory:** after loading, each Mac holds 167 GB. Contexts and the prompt cache come on top.
 - **Disk:** the pack [DeepSeek-V4.1-Flash-1214-MLX-Serve-Lossless](https://huggingface.co/ddalcu/DeepSeek-V4.1-Flash-1214-MLX-Serve-Lossless)
   has 512 GB of files. Each Mac needs it whole, or cut for its rank by `mlx-serve dist-cut`.
 - **The server** this version was built for: see [which release fits which](../../README.md#which-release-fits-which).
