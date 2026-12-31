@@ -150,7 +150,8 @@ var mix_pairs_kernel = [2]l.Kernel{ mixPairs("hy41tp_hc_mix_pairs16", "unroll(fu
 const round_most = 384;
 /// Whether such a call writes the new streams over the old where `Streams.own` lets it: those lines are in the cache, a new buffer's are not. Same words.
 /// MLX is not told of that write. The order holds without it: the close reads this launch's `parts`, and the next launch on these streams the close's gates.
-pub var in_place = false;
+/// Only a test turns it off.
+pub var in_place = true;
 /// Launches that did.
 pub var placed: usize = 0;
 var place_kernel: l.Kernel = .{ .name = "hy41tp_hc_place", .inputs = &(inputs ++ .{"fn"}), .outputs = &.{"parts"}, .body = place_text, .header = mix_header };

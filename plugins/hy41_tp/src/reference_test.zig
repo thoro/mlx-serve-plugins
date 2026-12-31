@@ -713,7 +713,7 @@ test "hy41_tp gpu forward: a load without room for the experts' blocks says the 
 
 test "hy41_tp gpu forward: a prompt whose streams are written over the old ones has every word of one with new streams, also behind captured layers" {
     try @import("fast/testkit.zig").needNax();
-    defer hc.in_place = false;
+    defer hc.in_place = true;
     var b: Bench = undefined;
     try b.openOn(mlx.gpuStream(), .{ .bits = 4, .released = true, .wide = true }, null, null);
     defer b.close();

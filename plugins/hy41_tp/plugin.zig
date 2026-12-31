@@ -301,6 +301,8 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
     if (fast.experts.oneExperts()) {
         kit.log.info("hy41_tp: experts once, as {s} ({t}), {d} MB\n", .{ if (r.blocks_only) "blocks" else "rows", copies.blocks, held.experts >> 20 });
     } else kit.log.info("hy41_tp: HY41TP_ONE_EXPERTS=0, experts a second time in blocks: {t}, {d} MB\n", .{ copies.blocks, if (copies.blocks == .on) held.experts >> 20 else 0 });
+    if (fast.keys.held > 0) kit.log.info("hy41_tp: the rows of {d} layers' kv_b that make keys a second time in BF16\n", .{fast.keys.held});
+    fast.keys.held = 0;
     if (copies.head == .on) {
         kit.log.info("hy41_tp: the head a second time in 4 bits: on, {d} MB, made in {d} ms\n", .{ held.head / 1_000_000, ms });
     } else kit.log.info("hy41_tp: the head a second time in 4 bits: {t}, every token comes from the whole head\n", .{copies.head});

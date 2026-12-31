@@ -950,7 +950,9 @@ test "hy41_tp key rows: kept are each head's 192 rows in front, as code, scale a
 
 test "hy41_tp gpu key rows: absorb from them is as near to float64 as from the codes, with the same rotary words, a row the same in any company, and planted faults show" {
     try tk.needNax();
-    defer key_rows.on = false;
+    const least = key_rows.least;
+    defer key_rows.least = least;
+    key_rows.least = 2;
     for ([_][2]c_int{ .{ 2, 16 }, .{ 5, 32 }, .{ 16, 16 }, .{ 17, 32 }, .{ 96, 32 }, .{ 97, 16 }, .{ 116, 32 }, .{ 500, 16 }, .{ 905, 32 } }) |shape| {
         const r, const h = shape;
         var x = try Inputs.window(@intCast(h), 1, @intCast(r), 512);
@@ -959,10 +961,10 @@ test "hy41_tp gpu key rows: absorb from them is as near to float64 as from the c
         defer g.deinit();
         var kv: [1]l.Array = undefined;
         var c = try x.call(&g, &kv);
-        c.keys = (try key_rows.rowsOf(&g, c.kv_b)).?;
+        const held = (try key_rows.rowsOf(&g, c.kv_b)).?;
         var said: [2][]const u16 = undefined;
         for (&said, [_]bool{ false, true }) |*s, on| {
-            key_rows.on = on;
+            c.keys = if (on) held else null;
             const was = key_rows.ran;
             s.* = try tk.words(&g, try attn.absorb(&g, &c, r, h));
             try t.expectEqual(was + @intFromBool(on), key_rows.ran);

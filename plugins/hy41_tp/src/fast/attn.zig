@@ -42,7 +42,7 @@ pub const Call = struct {
     /// The rows' rotary angles F32 `[R, 64]`: 32 cosines, then 32 sines.
     angles: Array,
     kv_b: l.Packed,
-    /// `keys.rowsOf` it, where a load made them. Those of one row's own form (`alone`) stay with the codes.
+    /// `keys.rowsOf` it, where a load made them. Launches of fewer than `keys.least` rows stay with the codes.
     keys: ?Array = null,
     /// The users' KV rows, BF16 `[.., rows, 576]`.
     kv: []const Array,

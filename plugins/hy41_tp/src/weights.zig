@@ -268,9 +268,9 @@ pub const Reader = struct {
         return out;
     }
 
-    /// `fast.keys.rowsOf` the `kv_b` `m` in a buffer of their own, where the load is a trial's.
+    /// `fast.keys.rowsOf` the `kv_b` `m` in a buffer of their own.
     pub fn keyed(r: *const Reader, m: Matrix) !?A {
-        if (m.bits != 8 or !fast.keys.wanted() or !r.unit()) return null;
+        if (m.bits != 8 or !r.unit()) return null;
         var g = r.g.scope();
         defer g.deinit();
         const rows = try r.own(try fast.keys.rowsOf(&g, m.codes()) orelse return null);

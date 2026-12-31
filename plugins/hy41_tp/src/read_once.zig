@@ -41,8 +41,9 @@ const Front = struct {
 };
 
 /// Whether each half has a sum launch of its own behind the joint products. The first half's sum then waits for nothing of the second's, whose
-/// shared product and sum run while the first one's crosses the link: the GPU had only the second close to do in that time. Set by a trial alone.
-pub var behind_send = false;
+/// shared product and sum run while the first one's crosses the link: the GPU had only the second close to do in that time. Same words. Only a
+/// test turns it off.
+pub var behind_send = true;
 /// Calls that did.
 pub var sent_first: usize = 0;
 
@@ -144,7 +145,7 @@ test "hy41_tp gpu read once: combined sorted products keep every BF16 word of bo
         }
         if (rows == 4200) try std.testing.expectEqual(calls + 4, single.streamed_calls);
         const source = if (rows > most_rows) &blocked else &w;
-        defer behind_send = false;
+        defer behind_send = true;
         for ([_]bool{ false, true }) |each| {
             behind_send = each;
             const before = sent_first;

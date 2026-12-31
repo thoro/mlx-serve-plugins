@@ -4,7 +4,6 @@
 //! 413 -> 183 at 2,048, in tiles of 16 rows. Those read the weights as fast as the caches give them, so tiles of 32 rows, which read half: another
 //! 14 to 21 % less (20.9 -> 17.7, 58 -> 46, 92 -> 73, 187 -> 151), the same words. They need groups of four simdgroups: with two they are 14 to 37 %
 //! slower than 16 rows. Against the codes another rounding: the unit's products of rounded weights, as far from float64 (1.73e-3 for 1.66e-3).
-//! For the trial's lever `key_rows`.
 
 const std = @import("std");
 const kit = @import("mlx_serve");
@@ -18,23 +17,16 @@ const key = 192;
 const per_head = 448;
 const latent = 512;
 
-/// Whether `absorb` asks for it. Set by a trial alone.
-pub var on = false;
+/// The fewest rows of a launch that reads them: fewer were not timed. Only a test moves it.
+pub var least: c_int = timed_from;
+pub const timed_from = 28;
 /// The launches made, and the layers whose rows are held.
 pub var ran: usize = 0;
 pub var held: usize = 0;
 
-/// For tests: a load keeps them without the environment's word.
-pub var asked = false;
-
-/// Whether a load keeps them.
-pub fn wanted() bool {
-    return asked or @import("../trial.zig").wanted();
-}
-
 /// The bytes that a load keeps beside the `codes` bytes of the pack's 8-bit tensor `name`.
 pub fn billed(name: []const u8, codes: u64) u64 {
-    if (!wanted() or !std.mem.endsWith(u8, name, ".self_attn.kv_b_proj.weight")) return 0;
+    if (!std.mem.endsWith(u8, name, ".self_attn.kv_b_proj.weight")) return 0;
     return 2 * codes / per_head * key;
 }
 
@@ -57,8 +49,8 @@ pub var kernel: l.Kernel = .{
 
 /// `attn.absorb` of the queries `q` `[R, H * 256]` with the rows `w`. Null where it does not serve the call.
 pub fn absorb(g: *l.Graph, w: Array, q: Array, angles: Array, h: c_int) !?Array {
-    if (!on or !l.is(w, .bfloat16, &.{ h * key, latent })) return null;
     const r = shape(q)[0];
+    if (r < least or !l.is(w, .bfloat16, &.{ h * key, latent })) return null;
     // Tiles of 32 rows were timed from 116 on. Fewer rows would leave much of one empty.
     const rows: c_int = if (r > 96) 32 else 16;
     const nsg = @divExact(rows, 8);
