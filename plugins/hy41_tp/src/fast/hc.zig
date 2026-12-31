@@ -57,6 +57,7 @@ pub const Streams = struct {
     /// `y` is the ranks' sum as the link gives it, and its one reader waits for it itself (`waits.zig`). One row, or a few.
     waits: bool = false,
     large: bool = false,
+    reading: ?*@import("../read_bits.zig").Prompt = null,
     /// `h` is a buffer that `enter` made and that no launch but the next `enter` reads. That one may write the new streams over it (`in_place`).
     own: bool = false,
 };
@@ -240,12 +241,14 @@ pub fn enterBy(g: *Graph, x: Streams, site: *const Site, eps: Eps, by: Form) !En
             const at: l.Grid = .{ .grid = .{ slices * 256, l.filled(eights, slices, l.gpuCores()), 1 }, .group = 256 };
             const args = [_]Array{ x.y, x.norm, x.gates, x.h, e, site.mixes };
             // Measured with Hy4.1's streams, in 16 slices and in 4.
-            const unrolled = (x.large or r > round_most) and (slices == 16 or slices == 4) and d == 3072 and mix == 2 * mult;
+            const short = @import("../read_bits.zig").Prompt.takes(x.reading, .hc8_short, r);
+            const unrolled = (x.large or short or r > round_most) and (slices == 16 or slices == 4) and d == 3072 and mix == 2 * mult;
             const mixed: [2]Array = if (in_place and x.own and r > round_most and slices == 4 and d == 3072 and mix == 2 * mult) placed: {
                 placed += 1;
                 break :placed .{ x.h, (try l.launch(g, &place_kernel, &args, at, &ints, 1, .{parts}))[0] };
             } else try l.launch(g, if (unrolled) &mix_pairs_kernel[@intFromBool(slices == 4)] else &mix_kernel, &args, at, &ints, 2, .{ .{ sh, .float32 }, parts });
             const out = try l.launch(g, &close_kernel, &.{ mixed[1], mixed[0], e, site.scale, site.base, site.norm }, .{ .grid = .{ l.filled(r, 1, l.gpuCores()) * 256, 1, 1 }, .group = 256 }, &ints, 2, .{ rows, gates });
+            if (short and unrolled) x.reading.?.hc8_short += 1;
             return .{ .x = out[0], .gates = out[1], .h = mixed[0], .own = true };
         },
     }

@@ -21,6 +21,7 @@ pub const Rows = struct {
     users: usize,
     /// A prompt and a small round can both be as wide as a large group.
     large: bool = false,
+    reading: ?*@import("read_bits.zig").Prompt = null,
     /// Where each user's rows start, and the end of the last one's.
     starts: []const u32,
     /// F32 `[rows, rotary]`, the cosines, then the sines: at each row's token on an indexed layer, at its group's first token there, and at

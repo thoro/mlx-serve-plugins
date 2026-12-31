@@ -5,6 +5,7 @@ const std = @import("std");
 const kit = @import("mlx_serve");
 const l = @import("launch.zig");
 const single = @import("expert_blocks.zig");
+const short = @import("short.zig");
 const after = @import("../rows.zig").after;
 const forms = @import("../forms.zig");
 
@@ -62,6 +63,7 @@ pub const Weights = struct {
     blocks: ?Blocks = null,
     /// The primary banks themselves are blocked. No second buffers.
     blocks_only: bool = false,
+    reading: ?*@import("../read_bits.zig").Prompt = null,
 };
 
 /// `gate_up` and `down` at 4 bits as `inBlocks` lays them out, in the same shapes. The matrix unit takes a tile of 32 rows, 64 inputs a step: in
@@ -508,11 +510,15 @@ fn sortedBlocks(g: *Graph, b: Blocks, w: *const Weights, d: Shape, input: Array,
 /// A prompt's picks `ids` `[r, 16]` of `bank` experts sorted by expert: each slot's place in that order, then in that order the experts and the slots'
 /// rows. Null where the kit declines. `expert12.zig` sorts by it too.
 pub fn sortOf(g: *Graph, ids: Array, r: c_int, bank: c_int) !?[3]Array {
+    return sortWithScan(g, ids, r, bank, r > planned);
+}
+
+fn sortWithScan(g: *Graph, ids: Array, r: c_int, bank: c_int, wide: bool) !?[3]Array {
     // Only the prompt sort uses the kit's wide scan. Restore its setting on refusal as well.
     const route_pack = kit.blocks.moe.verify_kernels;
     const was = route_pack.scan_wide;
     defer route_pack.scan_wide = was;
-    route_pack.scan_wide = r > planned;
+    route_pack.scan_wide = wide;
     const sort = (try route_pack.moePrefillRoutePack(g.s, try g.reshape(ids, &.{r * topk}), topk, bank)) orelse return null;
     return .{ try g.adopt(sort.inverse), try g.adopt(sort.sorted), try g.adopt(sort.lhs) };
 }
@@ -569,7 +575,16 @@ fn partsOfRows(g: *Graph, w: *const Weights, d: Shape, x: Array, to: Route, apar
             if (!apart and d.r == vector_rows + 1) forms.ran(.nears, @intCast(d.r));
             if (try vectors(g, w, x, ids, to.twice)) |parts| return .{ .parts = parts };
         },
-        .plan => {},
+        .plan => if (short.serves(w, d, apart)) {
+            if (try sortWithScan(g, ids, d.r, d.experts, true)) |maps| {
+                const place, const by, const row = maps;
+                const lim = try g.fromSlice(f32, &.{w.limit}, &.{1});
+                const act = try short.product(g, x, w.gate_up, by, row, d.n, lim);
+                const parts = try short.product(g, act, w.down, by, null, d.k, lim);
+                w.reading.?.sort_short += 1;
+                return .{ .parts = parts, .place = place };
+            }
+        },
     }
     return .{ .parts = try passes(g, &expert_kernel, w, x, ids, try plan(g, ids, d.r, d.experts)) };
 }

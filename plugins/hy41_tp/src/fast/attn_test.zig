@@ -1136,3 +1136,28 @@ test "hy41_tp gpu stairs: KV words, key rows against float64, and both layouts a
         try t.expect(far[1] < 1.5 * far[0] and far[1] < 5e-3);
     };
 }
+
+test "hy41_tp gpu reading: a single prompt's 256 threads keep every KV word from 128 through 2048" {
+    try tk.needNax();
+    var host = tk.Host.init(781);
+    defer host.deinit();
+    for ([_]c_int{ 127, 128, 129, 384, 385, 1024, 2048, 2049 }) |rows| {
+        var g = l.Graph.init(t.allocator, tk.stream());
+        defer g.deinit();
+        const n: usize = @intCast(rows);
+        const x = try tk.bf16Array(&g, try host.normal(n * attn.row_width, 3), &.{ rows, attn.row_width });
+        const norm = try g.fromSlice(f32, try host.normal(attn.latent, 1), &.{attn.latent});
+        const angles = try g.fromSlice(f32, try host.angles(n), &.{ rows, attn.rotary });
+        const want = try tk.words(&g, (try attn.kvRows(&g, x, norm, angles, 1e-5, false)).?);
+        var p: @import("../read_bits.zig").Prompt = .{ .mask = 1 << 11 };
+        const got = try tk.words(&g, (try attn.kvReading(&g, x, norm, angles, 1e-5, false, &p)).?);
+        try t.expectEqualSlices(u16, want, got);
+        const wide = n >= 128 and n <= 2048;
+        try t.expectEqual(@as(usize, @intFromBool(wide)), p.kv_wide);
+        const old = attn.row_wide_kernel;
+        defer attn.row_wide_kernel = old;
+        attn.row_wide_kernel = try host.faulty(&old, "sn = rr[ROT / 2 + lane]", "sn = rr[lane]");
+        const fault = try tk.words(&g, (try attn.kvReading(&g, x, norm, angles, 1e-5, false, &p)).?);
+        try t.expectEqual(!wide, std.mem.eql(u16, want, fault));
+    }
+}

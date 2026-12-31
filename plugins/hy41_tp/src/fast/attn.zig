@@ -554,12 +554,18 @@ pub fn kvRowsRefusal(s: kit.mlx_ops.Stream, x: Array, norm: Array, angles: Array
 /// The rows the KV keeps, BF16 `[R, 576]`, from kv_a's product `x` of that shape: the latent part normed by `norm` (F32 `[512]`), the rotary
 /// part turned by `angles` (`Call.angles`). Null where `kvRowsRefusal` names a reason.
 pub fn kvRows(g: *Graph, x: Array, norm: Array, angles: Array, eps: f32, large: bool) !?Array {
+    return kvReading(g, x, norm, angles, eps, large, null);
+}
+
+pub fn kvReading(g: *Graph, x: Array, norm: Array, angles: Array, eps: f32, large: bool, reading: ?*@import("../read_bits.zig").Prompt) !?Array {
     if (kvRowsRefusal(g.s, x, norm, angles) != null) return null;
     const sh = kit.mlx_ops.shape(x);
     const alone = sh[0] == 1;
     // From 17 rows on, more than one user's round has. Timed at 28 and 98.
-    const wide = (large and sh[0] > 16 and sh[0] <= 384) or (sh[0] >= 2 and sh[0] <= 8 and @import("../trial.zig").has(.stairs_keys));
+    const prompt = @import("../read_bits.zig").Prompt.takes(reading, .kv_wide, sh[0]);
+    const wide = prompt or (large and sh[0] > 16 and sh[0] <= 384) or (sh[0] >= 2 and sh[0] <= 8 and @import("../trial.zig").has(.stairs_keys));
     const at: l.Grid = if (alone or wide) .{ .grid = .{ sh[0] * 256, 1, 1 }, .group = 256 } else .{ .grid = .{ sh[0] * 32, 1, 1 }, .group = 32 };
     const out = try l.launch(g, if (alone) &row_one_kernel else if (wide) &row_wide_kernel else &row_kernel, &.{ x, norm, angles, try g.fromSlice(f32, &.{eps}, &.{1}) }, at, &.{}, 1, .{.{ sh, .bfloat16 }});
+    if (prompt) reading.?.kv_wide += 1;
     return out[0];
 }

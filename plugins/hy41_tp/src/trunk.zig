@@ -67,6 +67,7 @@ pub const Trunk = struct {
         /// What a forward and the drafter tell each other, if there is one.
         side: ?*drafter.Side = null,
         pass_head: ?*trace.Head = null,
+        reading: ?*@import("read_bits.zig").Prompt = null,
     };
 
     pub fn forward(w: *const Weights, shared: *const block.Shared, g: *Graph, ids: A, r: run.Run) !run.Out {
@@ -76,7 +77,8 @@ pub const Trunk = struct {
         const counts = if (w.side) |side| side.counts else &.{};
         const make: ?*start.Begun = if (w.side) |side| side.make else null;
         const begun: ?*const start.Begun = if (w.side) |side| side.take else null;
-        const rows: facts.Rows = try .init(g, w.turns, &c, counts);
+        var rows: facts.Rows = try .init(g, w.turns, &c, counts);
+        rows.reading = w.reading;
         defer rows.deinit(g);
         // A draft round is a step however many rows it reads.
         const prompt = counts.len == 0 and rows.tokens.len > fast.experts.decode_rows;
@@ -123,9 +125,11 @@ pub const Trunk = struct {
             ctx_a.rows = cut;
             ctx_b.rows = n - cut;
             ctx_b.positions = &second;
-            const rows_a: facts.Rows = try .init(g, w.turns, &ctx_a, &.{});
+            var rows_a: facts.Rows = try .init(g, w.turns, &ctx_a, &.{});
+            rows_a.reading = rows.reading;
             defer rows_a.deinit(g);
-            const rows_b: facts.Rows = try .init(g, w.turns, &ctx_b, &.{});
+            var rows_b: facts.Rows = try .init(g, w.turns, &ctx_b, &.{});
+            rows_b.reading = rows.reading;
             defer rows_b.deinit(g);
             // The first half ends a token group, so the second finds none open.
             const none = try g.a.alloc(A, w.layers.len);
@@ -517,6 +521,7 @@ const Flow = struct {
             };
         };
         h.large = f.pairMix();
+        h.reading = f.rows.reading;
         return h;
     }
 
@@ -601,6 +606,7 @@ const Flow = struct {
         const l = &f.w.layers[i];
         const eps = streams.epsOf(cfg);
         f.x.large = f.pairMix();
+        f.x.reading = f.rows.reading;
         var m = try streams.enter(lg, f.x, &l.mlp_site, eps);
         m.x = try f.withProduct(lg, i, 1, m.x);
         const next = if (i + 1 == f.w.layers.len) null else f.w.layers[i + 1].attention.next(f.rows.tokens.len);
