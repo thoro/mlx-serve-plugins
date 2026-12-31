@@ -401,7 +401,7 @@ test "hy41_tp small_wide: the bill counts the BF16 numbers of the target's small
     }
 }
 
-test "hy41_tp key rows: the bill counts those of the target's and of the drafter's layers where a trial's load keeps them" {
+test "hy41_tp key rows: the bill counts those of the target's and of the drafter's layers where there is a matrix unit" {
     const mem: kit.sdk.fixture.MemDir = .{ .files = &.{} };
     var p: abi.Parsed = .{};
     try testing.expect(config.parse(&mem.packDir(), .of(fixture.wide_json), .{}, null, true, &p).isOk());
@@ -410,20 +410,18 @@ test "hy41_tp key rows: the bill counts those of the target's and of the drafter
     defer arena.deinit();
     const was = matrix_unit;
     defer matrix_unit = was;
-    defer keys.asked = false;
     // Eight heads: 192 of each one's 448 rows, two bytes a number.
     for ([_][]const u8{ "model.layers.1.self_attn.kv_b_proj.weight", "model.dfly_layers.0.self_attn.kv_b_proj.weight" }) |name| {
         const json = try std.fmt.allocPrint(arena.allocator(), "{{\"{s}\":{{\"dtype\":\"U32\",\"shape\":[3584,128],\"data_offsets\":[0,{d}]}}}}", .{ name, 8 * 448 * 512 });
-        var bytes: [3]u64 = undefined;
-        for (&bytes, [_][2]bool{ .{ true, false }, .{ false, true }, .{ true, true } }) |*b, on| {
-            matrix_unit, keys.asked = on;
+        var bytes: [2]u64 = undefined;
+        for (&bytes, [_]bool{ false, true }) |*b, unit| {
+            matrix_unit = unit;
             var h: Held = .{};
             try headerBytes(arena.allocator(), json, &p, 1, &h);
             b.* = h.all;
         }
         try testing.expect(bytes[0] > 0);
-        try testing.expectEqual(bytes[0], bytes[1]);
-        try testing.expectEqual((448 + 2 * 192) * bytes[0], 448 * bytes[2]);
+        try testing.expectEqual((448 + 2 * 192) * bytes[0], 448 * bytes[1]);
     }
 }
 

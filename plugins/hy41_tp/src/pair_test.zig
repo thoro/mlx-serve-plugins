@@ -334,8 +334,6 @@ test "hy41_tp read once: both ranks join the 12-bit banks once per full expert l
     const per_pass = 2 * (fixture.layers - 2);
     try testing.expectEqual(before + per_pass, once.joined12);
     // Ranks whose kernels decline a sum launch for each half join them in one: the CPU does.
-    once.behind_send = true;
-    defer once.behind_send = false;
     const sent = once.sent_first;
     p.job = &Halved(0, 90, 48).alone;
     try p.both();

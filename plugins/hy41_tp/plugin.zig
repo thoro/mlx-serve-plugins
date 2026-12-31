@@ -87,7 +87,7 @@ pub const Model = struct {
             if (once > 0) "in one launch" else "each for itself",
             if (once > 0) once else @as(c_int, fast.experts.max_rows),
         });
-        if (e.lossless != null) kit.log.info("hy41_tp: not on this pack: vectors for 5 rows of one request, latent rows on the link for a prompt of 385 to 959 (1.1 GB more a Mac); trial bits 0, 3, 4 and 7 change nothing\n", .{});
+        if (e.lossless != null) kit.log.info("hy41_tp: not on this pack: vectors for 5 rows of one request, latent rows on the link for a prompt of 385 to 959 (1.1 GB more a Mac); trial bits 3, 4 and 7 change nothing\n", .{});
     }
 
     /// Has Metal compile the kernels that one row's step launches with its lengths as constants: here, and in no reply. Where it cannot, such steps keep
@@ -343,6 +343,8 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
         kit.log.info("hy41_tp: experts once, as {s} ({t}), {d} MB\n", .{ if (r.blocks_only) "blocks" else "rows", copies.blocks, held.experts >> 20 });
     } else kit.log.info("hy41_tp: HY41TP_ONE_EXPERTS=0, experts a second time in blocks: {t}, {d} MB\n", .{ copies.blocks, if (copies.blocks == .on) held.experts >> 20 else 0 });
     m.sayExperts();
+    if (fast.keys.held > 0) kit.log.info("hy41_tp: the rows of {d} layers' kv_b that make keys a second time in BF16\n", .{fast.keys.held});
+    fast.keys.held = 0;
     if (copies.head == .on) {
         kit.log.info("hy41_tp: the head a second time in 4 bits: on, {d} MB, made in {d} ms\n", .{ held.head / 1_000_000, ms });
     } else kit.log.info("hy41_tp: the head a second time in 4 bits: {t}, every token comes from the whole head\n", .{copies.head});
