@@ -1165,3 +1165,39 @@ test "hy41_tp gpu experts: mixed checks use the same vector words as separate ro
         try t.expect(err <= 0.012 and err < 1.3 * tk.distance(today[i * hidden ..][0..hidden], &want));
     }
 }
+
+test "hy41_tp gpu reading: sort_short keeps the release widths' four and two partial sums in order" {
+    try tk.needNax();
+    var b = try Block.init(4);
+    defer b.host.deinit();
+    var g = l.Graph.init(t.allocator, tk.stream());
+    defer g.deinit();
+    var w = try b.weights(&g);
+    // Expand the small test bank to a width served by the wide scan.
+    var banks: [128]u32 = undefined;
+    for (&banks, 0..) |*e, i| e.* = @intCast(i % bank);
+    const indices = try g.fromSlice(u32, &banks, &.{banks.len});
+    for ([_]*l.Packed{ &w.gate_up, &w.down }) |p| {
+        p.* = try experts.onlyBlocks(&g, .{
+            .w = try g.take(p.w, indices, 0),
+            .scales = try g.take(p.scales, indices, 0),
+            .biases = try g.take(p.biases, indices, 0),
+        });
+    }
+    w.blocks_only = true;
+    const h = try b.host.normal(384 * hidden, 1);
+    const ids = try picks(&b.host, 384, banks.len);
+    const wts = try b.host.alloc(f32, ids.len);
+    for (wts) |*v| v.* = 0.1 + 0.3 * b.host.prng.random().float(f32);
+    for ([_]usize{ 129, 192, 256, 384 }) |rows| {
+        var few = g.scope();
+        defer few.deinit();
+        var read: @import("../read_bits.zig").Prompt = .{ .mask = 1024, .rows = @intCast(rows) };
+        w.reading = null;
+        const want = try some(&few, &w, h, ids, wts, 0, rows, false);
+        w.reading = &read;
+        const got = try some(&few, &w, h, ids, wts, 0, rows, false);
+        try t.expectEqual(1, read.sort_short);
+        try t.expectEqualSlices(u16, want, got);
+    }
+}

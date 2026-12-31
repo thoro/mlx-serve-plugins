@@ -427,3 +427,29 @@ test "hy41_tp gpu streams: small groups keep every word of the eight-gate mix in
         }
     }
 }
+
+test "hy41_tp gpu reading: only eight gates at 128 to 384 use short pairs, on the same slices" {
+    try tk.needNax();
+    for ([_]usize{ 4, 8 }) |mix| {
+        var c = try Case.init(385, mix);
+        defer c.host.deinit();
+        var g = l.Graph.init(t.allocator, tk.stream());
+        defer g.deinit();
+        const x = try c.streams(&g);
+        const site = try c.site(&g);
+        for ([_]usize{ 127, 128, 129, 384, 385 }) |n| {
+            var few = g.scope();
+            defer few.deinit();
+            var rows = try rowsOf(&few, x, 0, n);
+            rows.own = false;
+            const want = (try hc.enter(&few, rows, &site, eps)).?;
+            var p: @import("../read_bits.zig").Prompt = .{ .mask = 1 << 12 };
+            rows.reading = &p;
+            const got = (try hc.enter(&few, rows, &site, eps)).?;
+            try t.expectEqual(@as(usize, @intFromBool(mix == 8 and n >= 128 and n <= 384)), p.hc8_short);
+            try t.expectEqualSlices(u16, try tk.words(&few, want.x), try tk.words(&few, got.x));
+            try t.expectEqualSlices(f32, try floats(&few, want.gates), try floats(&few, got.gates));
+            try t.expectEqualSlices(f32, try floats(&few, want.h), try floats(&few, got.h));
+        }
+    }
+}

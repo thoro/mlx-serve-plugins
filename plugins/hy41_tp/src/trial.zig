@@ -27,7 +27,7 @@ const head = 6;
 pub const most_masks = 512;
 /// `bf16_head`: rounds, drafts and copies multiply the vocabulary head by the pack's BF16 numbers (`fast/plain.zig`).
 /// `stairs_blocks`: use the kept BF16 blocks for small products at 41 to 64 rows.
-pub const Lever = enum(u4) { stairs_blocks = 1, bf16_head = 6 };
+pub const Lever = enum(u4) { stairs_blocks = 1, bf16_head = 6, sort_short = 10, kv_wide = 11, hc8_short = 12 };
 
 const every: u32 = blk: {
     var bits: u32 = 1 << 15; // Dummy.
@@ -83,7 +83,7 @@ pub fn load(both: bool) void {
     attention.gated = 0;
     indexer.prompt_shares = 0;
     st = .{ .listens = both, .says = says() };
-    if (both) log.info("[trial] stairs_blocks=1 bf16_head=6 dummy=15\n", .{});
+    if (both) log.info("[trial] stairs_blocks=1 bf16_head=6 sort_short=10 kv_wide=11 hc8_short=12 dummy=15\n", .{});
 }
 
 pub fn listening() bool {
@@ -237,7 +237,7 @@ test "hy41_tp trial: the lanes' line counts the requests by the drafts they read
 test "hy41_tp trial: a mask holds for its rounds of several requests, then the next one" {
     const t = std.testing;
     defer st = .{};
-    try t.expectEqual(@as(u32, 0x8042), every);
+    try t.expectEqual(@as(u32, 0x9c42), every);
     const F = kit.abi.plugin.Forward;
     const many: [2]F = @splat(std.mem.zeroes(F));
     st = .{ .listens = true };
@@ -245,7 +245,7 @@ test "hy41_tp trial: a mask holds for its rounds of several requests, then the n
     try t.expect(pass(&ids, 0, ids.len));
     try t.expect(!bf16Head());
     for (0..32) |bit| {
-        if (bit == 1 or bit == 6 or bit == 15) continue;
+        if (bit == 1 or bit == 6 or (bit >= 10 and bit <= 12) or bit == 15) continue;
         var retired = ids;
         retired[7] |= @as(u32, 1) << @intCast(bit);
         try t.expect(!pass(&retired, 0, retired.len));

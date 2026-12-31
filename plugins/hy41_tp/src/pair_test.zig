@@ -43,6 +43,7 @@ pub const Pair = struct {
     done: bool = false,
 
     loading: bool = false,
+    gpu: bool = false,
 
     var current: *Pair = undefined;
 
@@ -52,7 +53,7 @@ pub const Pair = struct {
         defer p.loading = false;
         for (&p.ranks, 0..) |*b, rank| {
             errdefer if (rank == 1) p.ranks[0].close();
-            try b.open(format, &.{ .ctx = p, .rank = @intCast(rank), .world_size = 2, .all_sum = &sum, .all_gather = &gather }, if (parts) |r| .{ .rank = r[rank], .size = 2 } else null);
+            try b.openOn(if (p.gpu) mlx.gpuStream() else mlx.mlx_default_cpu_stream_new(), format, &.{ .ctx = p, .rank = @intCast(rank), .world_size = 2, .all_sum = &sum, .all_gather = &gather }, if (parts) |r| .{ .rank = r[rank], .size = 2 } else null);
         }
     }
 
@@ -1203,4 +1204,66 @@ test "hy41_tp pass head: tracing whole and halved prompts keeps every logit and 
         try testing.expectEqual(count, p.gathers + p.sums);
         try testing.expectEqualSlices(bool, order[0..count], p.operations[0..count]);
     }
+}
+
+fn readingPair(gpu: bool) !void {
+    const trial = @import("trial.zig");
+    trial.test_wanted = true;
+    defer trial.test_wanted = null;
+    defer trial.load(false);
+    const machine = kit.system.memoryOverrides();
+    const was = machine.*;
+    defer machine.* = was;
+    machine.device_working_set = 1 << 40;
+    bill.matrix_unit = true;
+    defer bill.matrix_unit = null;
+    var p: Pair = .{ .gpu = gpu, .job = &struct {
+        fn run(b: *Bench) !void {
+            try Answers.read(b, 0, 192);
+        }
+    }.run };
+    try p.open(.{ .bits = 4, .released = true, .wide = gpu, .many = gpu }, .{ 0, 1 });
+    defer p.close();
+    try p.agree();
+    var bytes: [2]u64 = undefined;
+    for (&p.ranks, &bytes) |*b, *held| {
+        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
+        held.* = try heldBytes(&m.weights);
+        for (m.base.weights.layers) |*layer| if (layer.mlp == .experts) {
+            try testing.expect(layer.mlp.experts.blocks_only and layer.mlp.experts.blocks == null);
+        };
+    }
+    try testing.expect(trial.pass(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, 0 }, 0, 7));
+    try p.both();
+    const want = Answers.said;
+    const sums = p.sums;
+    const gathers = p.gathers;
+    const order = p.operations;
+    try testing.expect(sums > 0 and gathers > 0);
+    try testing.expect(trial.pass(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, 1024 }, 0, 7));
+    try p.both();
+    try testing.expectEqual(sums, p.sums);
+    try testing.expectEqual(gathers, p.gathers);
+    try testing.expectEqualSlices(bool, order[0 .. sums + gathers], p.operations[0 .. sums + gathers]);
+    try testing.expectEqual(@as(f32, 0), Answers.off(&want));
+    for (&p.ranks, bytes) |*b, held| {
+        const m: *plugin.Model = @ptrCast(@alignCast(b.t.model));
+        const read = m.reads.get(0) orelse return error.MissedPrompt;
+        try testing.expectEqual(1024, read.mask);
+        // The last layer reads a single row after attention. One full sparse layer remains.
+        try testing.expectEqual(@as(usize, @intFromBool(gpu)), read.sort_short);
+        try testing.expectEqual(held, try heldBytes(&m.weights));
+        try testing.expectEqual(null, m.base.weights.reading);
+        table.release_slot.?(b.t.model, 0);
+        try testing.expectEqual(0, m.reads.count());
+    }
+}
+
+test "hy41_tp reading: sort_short on both CPU ranks keeps link order and held bytes on refusal" {
+    try readingPair(false);
+}
+
+test "hy41_tp gpu reading: sort_short on both ranks runs once each and keeps link order, logits and held bytes" {
+    try @import("fast/testkit.zig").needNax();
+    try readingPair(true);
 }

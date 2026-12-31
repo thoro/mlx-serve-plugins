@@ -161,7 +161,8 @@ pub fn experts(g: *Graph, cfg: *const Config, m: *const Experts, x: A, batch: *c
         declined.note(.experts, fast.expert12.refusal(g.s, banks, in.low, in.to.ids, in.to.weights));
         return m.close.times(g, try unpackedSum(g, banks, &in, cfg.swiglu_limit));
     }
-    const w = m.codes(cfg.swiglu_limit);
+    var w = m.codes(cfg.swiglu_limit);
+    if (batch.users == 1) w.reading = batch.reading;
     if (try fast.experts.half(g, &w, x, to, vectorBatch(&w, batch.users, batch.tokens.len))) |y| return y;
     declined.note(.experts, fast.experts.refusal(g.s, &w, x, to.ids, to.weights));
     const beside = try m.shared.times(g, x);
