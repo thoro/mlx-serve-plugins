@@ -165,13 +165,15 @@ pub const Pair = struct {
 
     /// Both ranks read the reference's ids in `parts`, or as several users, each held to its numbers, and say the same to the last bit.
     fn expectNear(p: *Pair, parts: ?[]const c_int) !void {
+        const indexer = @import("indexer.zig");
         p.parts = parts;
         try p.agree();
+        const shared = indexer.prompt_shares + indexer.round_shares;
         try p.both();
         try testing.expectEqual(p.ranks[0].seen.final(), p.ranks[1].seen.final());
         try testing.expectEqual(2 * fixture.layers * p.forwards, p.sums);
-        // The Engram rows and the logits.
-        try testing.expectEqual(2 * p.forwards, p.gathers);
+        // The Engram rows, the logits, and the picks of each index layer that the ranks shared.
+        try testing.expectEqual(2 * p.forwards + (indexer.prompt_shares + indexer.round_shares - shared) / 2, p.gathers);
     }
 };
 
