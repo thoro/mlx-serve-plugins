@@ -19,7 +19,9 @@ pub fn takes(rows: c_int) bool {
 }
 
 test "hy41_tp read once: a pass of up to 2,560 rows, whatever the sorted tile" {
-    for ([_]c_int{ 960, 2048, 2560, 2561, 3071, 3072, 3840, 4096, 8704 }) |rows| try std.testing.expectEqual(rows <= 2560, takes(rows));
+    for ([_]c_int{ 960, 2048, 2560, 2561, 3071, 3072, 3840, 4096, 4127, 4128, 4200, 4528, 4607, 8703, 8704 }) |rows| {
+        try std.testing.expectEqual(rows <= 2560, takes(rows));
+    }
 }
 
 const Front = struct {
@@ -100,6 +102,7 @@ fn takesHalves(g: *const Graph, cfg: *const Config, m: *const ff.Experts, x: A, 
 test "hy41_tp gpu read once: combined sorted products keep every BF16 word of both closes" {
     const tk = @import("fast/testkit.zig");
     const timing = @import("fast/timing.zig");
+    const single = @import("fast/expert_blocks.zig");
     try tk.needNax();
     var root = Graph.init(std.testing.allocator, kit.mlx.gpuStream());
     defer root.deinit();
@@ -113,11 +116,17 @@ test "hy41_tp gpu read once: combined sorted products keep every BF16 word of bo
     // Include both changes of tile (3,072 gate/up, 3,840 down), odd cuts and a merged tail.
     for ([_][2]c_int{
         .{ 768, 768 },   .{ 1024, 1024 }, .{ 1021, 1027 }, .{ 1151, 1150 }, .{ 1280, 1280 },
-        .{ 1533, 1539 }, .{ 1853, 1860 }, .{ 1920, 1920 }, .{ 2048, 2048 }, .{ 3069, 3075 },
-        .{ 4096, 4096 }, .{ 4349, 4354 }, .{ 4352, 4352 },
+        .{ 1533, 1539 }, .{ 1853, 1860 }, .{ 1920, 1920 }, .{ 2048, 2048 }, .{ 2112, 2088 },
+        .{ 3069, 3075 }, .{ 4096, 4096 }, .{ 4349, 4354 }, .{ 4352, 4352 },
     }) |sizes| {
         var g = root.scope();
         defer g.deinit();
+        const rows = sizes[0] + sizes[1];
+        // At 4200 compare against two streamed halves, handing over gate/up as own_rows does.
+        // Elsewhere keep the native kit reference, including at the last merged tail.
+        var apart = if (rows == 4200) blocked else w;
+        apart.submit_gate = rows == 4200;
+        const calls = single.streamed_calls;
         var front: [2]Front = undefined;
         var want: [2]A = undefined;
         for (sizes, &front, &want) |n, *f, *ref| {
@@ -129,16 +138,19 @@ test "hy41_tp gpu read once: combined sorted products keep every BF16 word of bo
                 .weights = try timing.normal(&g, &.{ n, bank.topk }, .float32, 0.2),
             };
             const x = try timing.normal(&g, &.{ n, 3072 }, .bfloat16, 0.03);
-            ref.* = (try bank.half(&g, &w, x, to, false)) orelse return error.Declined;
+            ref.* = (try bank.half(&g, &apart, x, to, false)) orelse return error.Declined;
             try ops.eval(ref.*);
             f.* = try Front.project(&g, &w, x, to);
         }
-        const source = if (sizes[0] + sizes[1] > most_rows) &blocked else &w;
+        if (rows == 4200) try std.testing.expectEqual(calls + 4, single.streamed_calls);
+        const source = if (rows > most_rows) &blocked else &w;
         defer behind_send = false;
         for ([_]bool{ false, true }) |each| {
             behind_send = each;
             const before = sent_first;
+            const streams = single.streamed_calls;
             const got = (try together(&g, source, front)) orelse return error.Declined;
+            if (rows > most_rows) try std.testing.expectEqual(streams + @as(usize, if (rows <= 8703) 2 else 0), single.streamed_calls);
             try std.testing.expectEqual(before + @intFromBool(each), sent_first);
             // B's first: A must not lean on having been made before it.
             for ([_]usize{ 1, 0 }) |i| try std.testing.expectEqualSlices(u16, try tk.words(&g, want[i]), try tk.words(&g, got[i]));
