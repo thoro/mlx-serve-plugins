@@ -186,7 +186,9 @@ pub const Kernel = struct {
     fn outputFour(self: Kernel, p: Shape) bool {
         if (!self.four or p.k != 4096 or p.rows < 97 or p.rows > 193) return false;
         if (p.groups == 4 and p.n == 1024) return p.rows >= 129;
-        return p.groups == 1 and p.n == 5120;
+        // The 128-row B product loses 10 us at four parts. Keep two
+        // through that interval and again beyond the measured 160-row win.
+        return p.groups == 1 and p.n == 5120 and (p.rows <= 112 or (p.rows >= 129 and p.rows <= 160));
     }
 
     /// The kernel of a bf16 weight with K in `split` parts.
@@ -609,7 +611,7 @@ test "wide proj: trial four-part widths only in a standalone wide trunk with the
             try testing.expect(!k.queryFour(q, false));
             try testing.expectEqual(wide and r >= 129 and r <= 160, k.queryFour(q, true));
             try testing.expectEqual(wide and r >= 129 and r <= 193, k.outputFour(.{ .groups = 4, .n = 1024, .k = 4096, .rows = r, .split = 2 }));
-            try testing.expectEqual(wide and r >= 97 and r <= 193, k.outputFour(.{ .groups = 1, .n = 5120, .k = 4096, .rows = r, .split = 2 }));
+            try testing.expectEqual(wide and ((r >= 97 and r <= 112) or (r >= 129 and r <= 160)), k.outputFour(.{ .groups = 1, .n = 5120, .k = 4096, .rows = r, .split = 2 }));
             try testing.expect(!k.queryFour(.{ .groups = 1, .n = 16384, .k = 1280, .rows = r, .split = 1 }, true));
             try testing.expectEqual(0, trial.observed.took);
         }
@@ -648,7 +650,7 @@ test "wide proj: trial Q/KV and both outputs at the four-part boundaries against
             const active = k.startParts(r, false);
             defer if (active) |v| v.endParts();
             const got = (if (query) try k.kept(&sc, &l, x) else try k.apply(&sc, &l, x)) orelse return error.WideDeclined;
-            const ran = if (query) r >= 129 and r <= 160 else if (p.groups == 4) r >= 129 and r <= 193 else r >= 97 and r <= 193;
+            const ran = if (query) r >= 129 and r <= 160 else if (p.groups == 4) r >= 129 and r <= 193 else (r >= 97 and r <= 112) or (r >= 129 and r <= 160);
             try testing.expectEqual(if (ran) trial.bit(.wide_parts) else 0, trial.observed.took);
             if (!ran) try checkWords(&sc, plain, got);
             for ([_]A{ ref, plain }) |want| {
@@ -656,6 +658,53 @@ test "wide proj: trial Q/KV and both outputs at the four-part boundaries against
                 const e = try nax.compare(&sc, want, got, p.groups * r, p.n);
                 try testing.expect(e.control > 0.5 and e.worst < 0.01);
             }
+        }
+    }
+}
+
+test "wide proj: trial joined heads count only actual launches and match both products" {
+    defer _ = trial.begin(null);
+    try installParts();
+    const previous = round_forms.enter(32);
+    defer round_forms.leave(previous);
+    const metal = mlx.metalKernelsAvailable() and !mlx.virtualGpu() and @import("mlx_serve").mlx_device.naxAvailable();
+    const s = if (metal) mlx.gpuStream() else mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var k = if (metal) try Kernel.build() else std.mem.zeroes(Kernel);
+    defer if (metal) k.deinit();
+    const old = decode.stand_in;
+    defer decode.stand_in = old;
+    // On CPU take the real dispatch and validate its grid inputs and both output shapes.
+    decode.stand_in = if (metal) null else &struct {
+        fn stand(ins: []const A, text: []const u8, shape: []const c_int, dt: mlx.mlx_dtype, stream: mlx.mlx_stream) !A {
+            try testing.expectEqualStrings("wide product", text);
+            try testing.expectEqual(3, ins.len);
+            const joined = dt == .float16;
+            try testing.expectEqualSlices(c_int, &.{ if (joined) 4 else 1, shape[0], 4096 }, mlx.getShape(ins[0]));
+            try testing.expectEqualSlices(c_int, &.{ shape[0], if (joined) 4096 else 5120 }, shape);
+            var sc = dsv41.Scope.init(testing.allocator, stream);
+            defer sc.deinit();
+            return sc.out(try sc.zeros(shape, dt));
+        }
+    }.stand;
+    var bank = dsv41.Scope.init(testing.allocator, s);
+    defer bank.deinit();
+    const a = try weights(&bank, 4, 1024, 4096);
+    const b = try weights(&bank, 1, 5120, 4096);
+    for ([_]usize{ 96, 97, 112, 113, 128, 129, 160, 161, 192, 193, 194 }) |r| {
+        var sc = dsv41.Scope.init(testing.allocator, s);
+        defer sc.deinit();
+        trial.round(32);
+        const active = k.startParts(r, false);
+        defer if (active) |v| v.endParts();
+        const x = if (metal) try inputs(&sc, 4, r, 4096) else try sc.zeros(&.{ 4, ci(r), 4096 }, .bfloat16);
+        const y = try k.both(&sc, &a, &b, try sc.astype(x, .float16));
+        const ran = (r >= 97 and r <= 112) or (r >= 129 and r <= 193);
+        try testing.expectEqual(if (ran) trial.bit(.wide_parts) else 0, trial.observed.took);
+        if (metal) {
+            const oa = try k.apply(&sc, &a, x) orelse return error.WideDeclined;
+            const ob = try k.apply(&sc, &b, try dsv41.regroupRows(&sc, &.{oa}, false)) orelse return error.WideDeclined;
+            try checkWords(&sc, ob, y);
         }
     }
 }
