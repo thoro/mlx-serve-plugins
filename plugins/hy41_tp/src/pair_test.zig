@@ -200,6 +200,10 @@ fn readPart(b: *Bench, g: *ops.Graph, cache: *kit.bases.trunk.Cache, at: c_int, 
     return logits;
 }
 
+/// What `Halved` lets two numbers differ by, as a part of the largest. MLX picks a kernel by the rows of a small pack's product, and a rank with half the
+/// rows gets another one.
+var rounding: f32 = 0;
+
 /// From a kept start of `from` tokens a pass in two halves, cut behind `cut` rows, says to the last bit what two passes say, and so do the
 /// steps behind it, which read what it cached.
 fn Halved(comptime from: c_int, comptime n: c_int, comptime cut: c_int) type {
@@ -220,7 +224,14 @@ fn Halved(comptime from: c_int, comptime n: c_int, comptime cut: c_int) type {
             var at: c_int = from + n;
             while (true) : (at += 1) {
                 const size = mlx.mlx_array_size(want);
-                try testing.expectEqualSlices(f32, mlx.mlx_array_data_float32(want).?[0..size], mlx.mlx_array_data_float32(got).?[0..size]);
+                const w, const h = .{ mlx.mlx_array_data_float32(want).?[0..size], mlx.mlx_array_data_float32(got).?[0..size] };
+                if (rounding == 0) {
+                    try testing.expectEqualSlices(f32, w, h);
+                } else {
+                    var most: f32 = 0;
+                    for (w) |x| most = @max(most, @abs(x));
+                    for (w, h) |x, y| try testing.expect(@abs(x - y) <= rounding * most);
+                }
                 if (at == from + n + 6) return;
                 want = try readPart(b, &g, &caches[0], at, 1);
                 got = try readPart(b, &g, &caches[1], at, 1);
@@ -986,6 +997,7 @@ fn ownRows(format: fixture.Format, parts: ?[2]u32) !void {
     defer {
         trunk.halves = saved;
         owners.least = 3000;
+        rounding = 0;
         trial.load(false);
     }
     // A real first forward negotiates the trial. Warm it before switching.
@@ -999,6 +1011,7 @@ fn ownRows(format: fixture.Format, parts: ?[2]u32) !void {
     const ids = [_]u32{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, 1 << 8 };
     try testing.expect(trial.pass(&ids, 0, ids.len));
     try testing.expect(owners.on);
+    rounding = 1e-5;
     // Still too few rows, then a joint expert pass. Neither may split ownership.
     try p.both();
     const sums, const gathers = .{ p.sums, p.gathers };
