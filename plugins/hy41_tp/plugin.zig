@@ -85,7 +85,7 @@ pub const Model = struct {
             e.ways(w.cfg.swiglu_limit, ready, false, fast.experts.max_rows, &own) catch |err| @errorName(err),
             e.ways(w.cfg.swiglu_limit, ready, true, fast.experts.decode_rows, &each) catch |err| @errorName(err),
             if (once > 0) "in one launch" else "each for itself",
-            if (once > 0) once else fast.experts.max_rows,
+            if (once > 0) once else @as(c_int, fast.experts.max_rows),
         });
         if (e.lossless != null) kit.log.info("hy41_tp: made for codes and not on this pack: vectors for 5 rows of one request, a lone token's word by the head's upper 4 bits; trial bits 0, 3, 4 and 6 change nothing\n", .{});
     }
