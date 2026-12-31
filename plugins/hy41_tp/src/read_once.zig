@@ -49,10 +49,9 @@ const Layer = union(enum) {
 
     /// Null where this rank has no joint launch for them. The order of the sums, on which the ranks agreed, stays as it is.
     fn of(g: *const Graph, cfg: *const Config, m: *const ff.Experts) ?Layer {
-        if (most(cfg, m) == 0) return null;
-        const metal = launch.ready(g.s);
+        const metal = launch.ready(g.s) and most(cfg, m) > 0;
         if (m.lossless) |*banks| {
-            // On the CPU MLX multiplies, and it too makes the BF16 numbers once for both halves.
+            // On the CPU MLX multiplies, however many picks a row has, and it too makes the BF16 numbers once for both halves.
             if (!metal and kit.mlx.streamIsGpu(g.s)) return null;
             return .{ .lossless = .{ .banks = banks, .close = m.close, .limit = cfg.swiglu_limit } };
         }
