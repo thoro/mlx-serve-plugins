@@ -62,6 +62,8 @@ pub const Weights = struct {
     blocks: ?Blocks = null,
     /// The primary banks themselves are blocked. No second buffers.
     blocks_only: bool = false,
+    /// The other half will send its input between gate/up and down.
+    submit_gate: bool = false,
 };
 
 /// `gate_up` and `down` at 4 bits as `inBlocks` lays them out, in the same shapes. The matrix unit takes a tile of 32 rows, 64 inputs a step: in
@@ -479,7 +481,7 @@ test "hy41_tp prompt blocks: choose a sorted bank at each call, falling back wit
     try t.expect(promptBanks(&w) != null);
 }
 
-fn sortedBlocks(g: *Graph, b: Blocks, only: bool, d: Shape, input: Array, by: Array, row: Array, table: Array, limit: c_int) !?Array {
+fn sortedBlocks(g: *Graph, b: Blocks, w: *const Weights, d: Shape, input: Array, by: Array, row: Array, table: Array, limit: c_int) !?Array {
     var tmp = g.scope();
     defer tmp.deinit();
     const shape = [_]c_int{ d.experts, 2 * d.n, -1 };
@@ -488,8 +490,9 @@ fn sortedBlocks(g: *Graph, b: Blocks, only: bool, d: Shape, input: Array, by: Ar
         .scales = try tmp.reshape(b.gate_up.scales, &shape),
         .biases = try tmp.reshape(b.gate_up.biases, &shape),
     };
-    const act = (try single.sorted(&tmp, only, input, pair, by, row, table, limit)) orelse return null;
-    const parts = (try single.sorted(&tmp, only, act, b.down, by, null, table, 0)) orelse return null;
+    const act = (try single.sorted(&tmp, w.blocks_only, input, pair, by, row, table, limit)) orelse return null;
+    if (w.submit_gate) try kit.mlx_ops.asyncMany(&.{act});
+    const parts = (try single.sorted(&tmp, w.blocks_only, act, b.down, by, null, table, 0)) orelse return null;
     return try g.keep(parts);
 }
 
@@ -513,7 +516,7 @@ fn sorted(g: *Graph, w: *const Weights, d: Shape, x: Array, ids: Array) !?Parts 
     const table = try kit.blocks.hc.hc_prefill.sigmoidTable(g.s);
     const input = try g.reshape(x, &.{ d.r, 1, d.k });
     if (promptBanks(w)) |b| {
-        if (try sortedBlocks(g, b, w.blocks_only, d, input, by, row, table, @intFromFloat(w.limit))) |parts| return .{ .parts = parts, .place = place };
+        if (try sortedBlocks(g, b, w, d, input, by, row, table, @intFromFloat(w.limit))) |parts| return .{ .parts = parts, .place = place };
         if (w.blocks_only) return null;
     }
     var bank: [3]Array = undefined;

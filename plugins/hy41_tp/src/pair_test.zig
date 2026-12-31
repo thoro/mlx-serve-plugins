@@ -967,3 +967,62 @@ test "hy41_tp one experts: CPU refusal reads the original words from only blocks
         }
     }
 }
+
+test "hy41_tp own rows: bit 8 exchanges both owners' inputs and preserves the prompt and six following steps on each rank" {
+    try ownRows(.{ .bits = 4, .drafts = true }, null);
+}
+
+test "hy41_tp own rows: bit 8 does the same with a pack without loss" {
+    try ownRows(.{ .released = true, .rounded = true, .drafts = true, .lossless = true }, .{ 0, 1 });
+}
+
+fn ownRows(format: fixture.Format, parts: ?[2]u32) !void {
+    const trial = @import("trial.zig");
+    const owners = @import("own_rows.zig");
+    var p: Pair = .{};
+    try p.open(format, parts);
+    defer p.close();
+    const saved = trunk.halves;
+    defer {
+        trunk.halves = saved;
+        owners.least = 3000;
+        trial.load(false);
+    }
+    // A real first forward negotiates the trial. Warm it before switching.
+    try testing.expectEqual(3000, owners.least);
+    trunk.halves = .{ .from = 64, .through = 63, .tile = 4, .index_from = 20 };
+    p.job = &Halved(23, 66, 33).job;
+    try p.both();
+    trial.load(true);
+    try testing.expect(!owners.on);
+    const ids = [_]u32{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, 1 << 8 };
+    try testing.expect(trial.pass(&ids, 0, ids.len));
+    try testing.expect(owners.on);
+    // Still too few rows, then a joint expert pass. Neither may split ownership.
+    try p.both();
+    const sums, const gathers = .{ p.sums, p.gathers };
+    owners.least = 64;
+    trunk.halves.through = 66;
+    try p.both();
+    try testing.expectEqual(0, owners.ran);
+
+    // Every pre-tail site sends a partial instead of summing. The two
+    // cache entries need inputs too. Two gathers restore the tail's state.
+    trunk.halves.through = 63;
+    const sends = 4 * (fixture.layers - 1);
+    const inputs = sends + 2;
+    inline for (.{ .{ 20, 64, 32 }, .{ 23, 66, 33 } }) |sizes| {
+        p.job = &Halved(sizes[0], sizes[1], sizes[2]).job;
+        const before = owners.ran;
+        try p.both();
+        try testing.expectEqual(before + 2 * inputs, owners.ran);
+        try testing.expectEqual(sums - sends, p.sums);
+        try testing.expectEqual(gathers + sends + inputs + 2, p.gathers);
+    }
+    const before = owners.ran;
+    try testing.expect(trial.pass(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, 0 }, 0, 7));
+    try p.both();
+    try testing.expectEqual(before, owners.ran);
+    try testing.expectEqual(sums, p.sums);
+    try testing.expectEqual(gathers, p.gathers);
+}

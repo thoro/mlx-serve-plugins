@@ -88,13 +88,17 @@ fn misfit(b: *const Banks, d: Dims) ?experts.Refusal {
     return null;
 }
 
+/// `apart`: each row is another request's. `limit`: the gate's and up's clamp. `submit_gate` as in `experts.Weights`.
+pub const Call = struct { apart: bool = false, limit: f32, submit_gate: bool = false };
+
 /// What `close` multiplies, BF16 `[R, k + n]`, as `experts.joined` gives it for 4 bits: the routed sum of each row's 16 experts over the latent
 /// rows `x`, and the shared expert's inner numbers from its product `beside`. Null where `refusal` names a reason, or the kit's sort declines.
-pub fn joined(g: *Graph, b: *const Banks, x: Array, beside: Array, to: experts.Route, apart: bool, limit: f32) !?Array {
+pub fn joined(g: *Graph, b: *const Banks, x: Array, beside: Array, to: experts.Route, call: Call) !?Array {
     if (refusal(g.s, b, x, to.ids, to.weights) != null) return null;
     const d = dims(b, x).?;
     const slots = d.r * topk;
-    const way = wayOf(d, apart, limit);
+    const limit = call.limit;
+    const way = wayOf(d, call.apart, limit);
     // Once for each kind of launch: the log shows which widths ran on the kernels.
     const first = switch (way) {
         .few => launched.few,
@@ -107,6 +111,7 @@ pub fn joined(g: *Graph, b: *const Banks, x: Array, beside: Array, to: experts.R
         .stream, .sorted => {
             const place, const by, const row = (try experts.sortOf(g, to.ids, d.r, d.experts)) orelse return null;
             const act = try prompt(g, way, try g.reshape(x, &.{ d.r, 1, d.k }), &b.gate_up, by, row, d.n, limit);
+            if (call.submit_gate) try kit.mlx_ops.asyncMany(&.{act});
             const parts = try prompt(g, way, act, &b.down, by, null, d.k, limit);
             if (way == .stream) launched.stream += 1 else launched.sorted += 1;
             return try experts.summed(g, parts, true, to.weights, beside, place, d.k, d.n);

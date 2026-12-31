@@ -55,7 +55,7 @@ const Layer = union(enum) {
             .codes => |*c| return bank.joined(g, c, in.low, in.beside, in.to, false),
             .lossless => |*c| {
                 if (!kit.mlx.streamIsGpu(g.s)) return try ff.unpackedSum(g, c.banks, &in, c.limit);
-                return expert12.joined(g, c.banks, in.low, in.beside, in.to, false, c.limit);
+                return expert12.joined(g, c.banks, in.low, in.beside, in.to, .{ .limit = c.limit });
             },
         }
     }
@@ -267,6 +267,7 @@ test "hy41_tp gpu read once: one 12-bit stream launch keeps every BF16 word of b
             batch.tokens = tokens[0..@intCast(r)];
             batch.users = 1;
             batch.large = false;
+            batch.own_rows = false;
             y.* = try ff.experts(&g, &cfg, &m, x.*, &batch);
             try ops.eval(y.*);
         }
