@@ -415,7 +415,7 @@ pub const Table = struct {
         var at: usize = 0;
         while (at < len or !reads) : (at += back_block) {
             if (at >= len) {
-                back.fit = @min(back.gone, table_back.room(len - back.gone, in_use orelse system.getNonFileMemBytes(), total));
+                back.fit = @min(back.gone, table_back.room(len -| back.gone, in_use orelse system.getNonFileMemBytes(), total));
                 if (back.fit == 0) break;
                 reads = true;
                 at = 0;
@@ -1911,17 +1911,18 @@ test "dsv41_tp table back: only the lost pages of the rank's own codes are read 
     const room = std.math.maxInt(u64);
     if (!try shareOf(&t, 100)) return error.SkipZigTest;
     try testing.expectEqual(Table.Back{}, t.bringBack(room, null).?);
-    for ([_]usize{ 93, 40 }) |share| {
+    // With every page lost the count is in whole pages, more than the codes themselves.
+    for ([_]usize{ 93, 40, 0 }) |share| {
         if (!try shareOf(&t, share)) return error.SkipZigTest;
         const seen = t.bringBack(0, null).?;
         // The other rank's half of the file lost as much: it does not count.
         errdefer std.debug.print("table back: {d} in 100 kept, {d} of {d} bytes gone\n", .{ share, seen.gone, own });
-        const kept = 100 - 100 * seen.gone / own;
+        const kept = 100 -| 100 * seen.gone / own;
         try testing.expect(kept + 6 >= share and kept <= share + 6);
         try testing.expect(seen.read == 0 and seen.short);
         // A made-up Mac with room for half of what is gone: runs come back while they fit, then the look stops. The rest comes with room for all.
         const total: u64 = 64 << 30;
-        const part = t.bringBack(total, total - total / 64 - (own - seen.gone) - seen.gone / 2).?;
+        const part = t.bringBack(total, total - total / 64 - (own -| seen.gone) - seen.gone / 2).?;
         const left = t.bringBack(0, null).?;
         errdefer std.debug.print("table back: room for half of {d} bytes: {d} fit, {d} read, {d} still gone\n", .{ seen.gone, part.fit, part.read, left.gone });
         try testing.expect(part.gone == seen.gone and part.short and part.fit <= seen.gone / 2);
