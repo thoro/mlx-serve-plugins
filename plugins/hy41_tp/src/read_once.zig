@@ -68,6 +68,14 @@ const Layer = union(enum) {
         }
     }
 
+    /// `joined` of both halves' rows `low`, with a sum launch for each half.
+    fn each(w: *const Layer, g: *Graph, low: A, shared: [2]A, to: bank.Route) !?[2]A {
+        return switch (w.*) {
+            .codes => |*c| bank.joinedEach(2, g, c, low, shared, to),
+            .lossless => |*c| expert12.joinedEach(2, g, c.banks, low, shared, to, .{ .limit = c.limit }),
+        };
+    }
+
     fn close(w: *const Layer, g: *Graph, sum: A) !A {
         return switch (w.*) {
             .codes => |*c| c.close.times(g, sum, 8),
@@ -95,8 +103,7 @@ const Front = struct {
 };
 
 /// Whether each half has a sum launch of its own behind the joint products. The first half's sum then waits for nothing of the second's, whose
-/// shared product and sum run while the first one's crosses the link: the GPU had only the second close to do in that time. Set by a trial alone, for
-/// experts in codes.
+/// shared product and sum run while the first one's crosses the link: the GPU had only the second close to do in that time. Set by a trial alone.
 pub var behind_send = false;
 /// Calls that did.
 pub var sent_first: usize = 0;
@@ -115,21 +122,22 @@ fn together(g: *Graph, w: *const Layer, parts: [2]Front) !?[2]A {
         weights[i] = p.route.weights;
     }
     const to: bank.Route = .{ .ids = try g.concat(&ids, 0), .weights = try g.concat(&weights, 0) };
+    const rows = try g.concat(&low, 0);
     var out: [2]A = undefined;
-    if (behind_send and w.* == .codes) if (try bank.joinedEach(2, g, &w.codes, try g.concat(&low, 0), shared, to)) |middles| {
+    if (if (behind_send) try w.each(g, rows, shared, to) else null) |middles| {
         for (middles, &out) |x, *o| o.* = try w.close(g, x);
         sent_first +%= 1;
-        return out;
-    };
-    const middle = (try w.joined(g, .{ .low = try g.concat(&low, 0), .beside = try g.concat(&shared, 0), .to = to })) orelse return null;
-    var at: c_int = 0;
-    for (parts, &out) |p, *o| {
-        const rows = ops.shape(p.low)[0];
-        o.* = try w.close(g, try g.sliceAxis(middle, 0, at, at + rows));
-        at += rows;
+    } else {
+        const middle = (try w.joined(g, .{ .low = rows, .beside = try g.concat(&shared, 0), .to = to })) orelse return null;
+        var at: c_int = 0;
+        for (parts, &out) |p, *o| {
+            const end = at + ops.shape(p.low)[0];
+            o.* = try w.close(g, try g.sliceAxis(middle, 0, at, end));
+            at = end;
+        }
     }
     if (w.* == .lossless) {
-        if (joined12 == 0) kit.log.info("hy41_tp: experts at 12 bits: first read once for two halves, {d} rows\n", .{at});
+        if (joined12 == 0) kit.log.info("hy41_tp: experts at 12 bits: first read once for two halves, {d} rows\n", .{ops.shape(rows)[0]});
         joined12 += 1;
     }
     return out;
@@ -291,9 +299,16 @@ test "hy41_tp gpu read once: one 12-bit stream launch keeps every BF16 word of b
         }
         try std.testing.expectEqual(calls + 2, expert12.launched.stream);
         try std.testing.expectEqual(joins, joined12);
-        const pair = (try products(&g, &cfg, &m, inputs[0], inputs[1])) orelse return error.Declined;
-        for (want, pair) |old, new| try std.testing.expectEqualSlices(u16, try tk.words(&g, old), try tk.words(&g, new));
-        try std.testing.expectEqual(calls + 3, expert12.launched.stream);
-        try std.testing.expectEqual(joins + 1, joined12);
+        defer behind_send = false;
+        for ([_]bool{ false, true }, 1..) |each, times| {
+            behind_send = each;
+            const before = sent_first;
+            const pair = (try products(&g, &cfg, &m, inputs[0], inputs[1])) orelse return error.Declined;
+            // B's first: A must not lean on having been made before it.
+            for ([_]usize{ 1, 0 }) |i| try std.testing.expectEqualSlices(u16, try tk.words(&g, want[i]), try tk.words(&g, pair[i]));
+            try std.testing.expectEqual(before + @intFromBool(each), sent_first);
+            try std.testing.expectEqual(calls + 2 + times, expert12.launched.stream);
+            try std.testing.expectEqual(joins + times, joined12);
+        }
     }
 }

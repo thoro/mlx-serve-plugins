@@ -87,7 +87,7 @@ pub const Model = struct {
             if (once > 0) "in one launch" else "each for itself",
             if (once > 0) once else @as(c_int, fast.experts.max_rows),
         });
-        if (e.lossless != null) kit.log.info("hy41_tp: made for codes and not on this pack: vectors for 5 rows of one request; trial bits 0, 3, 4, 6 and 7 change nothing\n", .{});
+        if (e.lossless != null) kit.log.info("hy41_tp: not on this pack: vectors for 5 rows of one request, latent rows on the link for a prompt of 385 to 959 (1.1 GB more a Mac); trial bits 0, 3, 4 and 7 change nothing\n", .{});
     }
 
     /// Has Metal compile the kernels that one row's step launches with its lengths as constants: here, and in no reply. Where it cannot, such steps keep

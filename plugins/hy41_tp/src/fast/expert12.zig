@@ -94,6 +94,19 @@ pub const Call = struct { apart: bool = false, limit: f32, submit_gate: bool = f
 /// What `close` multiplies, BF16 `[R, k + n]`, as `experts.joined` gives it for 4 bits: the routed sum of each row's 16 experts over the latent
 /// rows `x`, and the shared expert's inner numbers from its product `beside`. Null where `refusal` names a reason, or the kit's sort declines.
 pub fn joined(g: *Graph, b: *const Banks, x: Array, beside: Array, to: experts.Route, call: Call) !?Array {
+    const p = (try partsOf(g, b, x, to, call)) orelse return null;
+    const d = dims(b, x).?;
+    return try experts.summed(g, .{ d.k, d.n }, p, to.weights, beside, p.place orelse to.ids);
+}
+
+/// `experts.joinedEach` for a prompt's rows from these banks.
+pub fn joinedEach(comptime n: usize, g: *Graph, b: *const Banks, x: Array, besides: [n]Array, to: experts.Route, call: Call) !?[n]Array {
+    const d = dims(b, x) orelse return null;
+    if (!experts.pastPlan(d.r, d.experts)) return null;
+    return try experts.summedEach(n, g, .{ d.k, d.n }, (try partsOf(g, b, x, to, call)) orelse return null, besides, to);
+}
+
+fn partsOf(g: *Graph, b: *const Banks, x: Array, to: experts.Route, call: Call) !?experts.Parts {
     if (refusal(g.s, b, x, to.ids, to.weights) != null) return null;
     const d = dims(b, x).?;
     const slots = d.r * topk;
@@ -114,18 +127,18 @@ pub fn joined(g: *Graph, b: *const Banks, x: Array, beside: Array, to: experts.R
             if (call.submit_gate) try kit.mlx_ops.asyncMany(&.{act});
             const parts = try prompt(g, way, act, &b.down, by, null, d.k, limit);
             if (way == .stream) launched.stream += 1 else launched.sorted += 1;
-            return try experts.summed(g, .{ d.k, d.n }, .{ .parts = parts, .place = place }, to.weights, beside, place);
+            return .{ .parts = parts, .place = place };
         },
         .few => {
             const act = (try fewGateUp(g, x, &b.gate_up, to.ids, d.n, @intFromFloat(limit))).?;
             const parts = (try fewDown(g, try g.reshape(act, &.{ slots, d.n }), &b.down, try g.reshape(to.ids, &.{slots}), d.k)).?;
             launched.few += 1;
-            return try experts.summed(g, .{ d.k, d.n }, .{ .parts = parts }, to.weights, beside, to.ids);
+            return .{ .parts = parts };
         },
         .plan => {
             const parts = try passes(g, x, &b.gate_up, &b.down, to.ids, try plan(g, to.ids, d.experts), d.n, limit);
             launched.plan += 1;
-            return try experts.summed(g, .{ d.k, d.n }, .{ .parts = parts }, to.weights, beside, to.ids);
+            return .{ .parts = parts };
         },
     }
 }

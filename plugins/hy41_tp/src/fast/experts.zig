@@ -130,7 +130,7 @@ pub fn anyRows(bits: c_int, limit: f32) bool {
 pub const Refusal = enum { no_gpu, no_matrix_unit, rows, bits, formats };
 
 /// Each slot's part of the routed sum, `[R * 16, k]`, by slot or where `place` says.
-const Parts = struct { parts: Array, place: ?Array = null };
+pub const Parts = struct { parts: Array, place: ?Array = null };
 
 const Shape = struct { r: c_int, k: c_int, n: c_int, experts: c_int };
 
@@ -584,21 +584,26 @@ pub fn summed(g: *Graph, widths: [2]c_int, p: Parts, weights: Array, beside: Arr
     return out[0];
 }
 
-/// `joined` of all rows of `besides`, which stand in turn in `x` and `to`, with a sum launch for each: what only the later ones need, their
-/// `beside` too, is then made behind the first one's end. Null as `joined`, or where the rows' parts lie by slot. Same words.
+/// `joined` of all rows of `besides`, which stand in turn in `x` and `to`, with a sum launch for each. Null as `joined`, or where the rows' parts lie by
+/// slot. Same words.
 pub fn joinedEach(comptime n: usize, g: *Graph, w: *const Weights, x: Array, besides: [n]Array, to: Route) !?[n]Array {
     const d = shapeOf(w, x).?;
     if (d.r <= planned) return null;
-    const p = (try partsOfRows(g, w, d, x, to, false)) orelse return null;
-    const place = try g.reshape(p.place.?, &.{ d.r, topk });
+    return try summedEach(n, g, .{ d.k, d.n }, (try partsOfRows(g, w, d, x, to, false)) orelse return null, besides, to);
+}
+
+/// `summed` for each of `besides`, from the parts `p` that a sorted call made of all their rows: what only the later ones need, their `beside` too, is
+/// then made behind the first one's end.
+pub fn summedEach(comptime n: usize, g: *Graph, widths: [2]c_int, p: Parts, besides: [n]Array, to: Route) ![n]Array {
+    const place = try g.reshape(p.place.?, kit.mlx_ops.shape(to.ids));
     var out: [n]Array = undefined;
     var from: c_int = 0;
     for (besides, &out) |beside, *o| {
         const end = from + kit.mlx_ops.shape(beside)[0];
-        o.* = try summed(g, .{ d.k, d.n }, p, try g.sliceAxis(to.weights, 0, from, end), beside, try g.sliceAxis(place, 0, from, end));
+        o.* = try summed(g, widths, p, try g.sliceAxis(to.weights, 0, from, end), beside, try g.sliceAxis(place, 0, from, end));
         from = end;
     }
-    std.debug.assert(from == d.r);
+    std.debug.assert(from == kit.mlx_ops.shape(to.ids)[0]);
     return out;
 }
 
