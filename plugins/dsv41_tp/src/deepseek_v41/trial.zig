@@ -11,8 +11,6 @@ pub const Form = enum(u4) {
     wide_parts = 7, // Four parts of K for selected wide trunk products.
     route_eight = 8, // Eight parts of the router's dot product.
     mid_streams = 9, // Stream mixes by simdgroup.
-    win_two = 10, // Two splits of a window without picks.
-    expert_twin = 11, // The twin gate/up without packing its input.
     dummy = 15,
 };
 
@@ -20,11 +18,7 @@ pub fn bit(form: Form) u16 {
     return @as(u16, 1) << @backingInt(form);
 }
 
-/// Last width of the unpacked expert trial, including the range where
-/// the baseline is normally a matrix product.
-pub const twin_last = 37;
-
-const trunk_forms = bit(.route_eight) | bit(.mid_streams) | bit(.win_two) | bit(.expert_twin);
+const trunk_forms = bit(.route_eight) | bit(.mid_streams);
 
 const valid = blk: {
     var v: u16 = 0;
@@ -133,8 +127,6 @@ pub inline fn inTrunk(comptime form: Form, rows: usize) bool {
     return switch (form) {
         .route_eight => (rows >= 56 and rows <= 95) or (rows >= 129 and rows <= 384),
         .mid_streams => (rows >= 37 and rows <= 40) or (rows >= 45 and rows <= 48),
-        .win_two => rows >= 27 and rows <= 32,
-        .expert_twin => rows >= 32 and rows <= twin_last,
         else => @compileError("not a grouped trunk trial"),
     };
 }
@@ -250,11 +242,11 @@ pub fn testControl(forms: u16) !void {
     try std.testing.expectEqual(bit(.base) | forms, mask());
 }
 
-test "dsv41_tp trial: four independent limits, whole grouped trunks only" {
+test "dsv41_tp trial: two independent limits, whole grouped trunks only" {
     const t = std.testing;
     defer _ = begin(null);
-    try t.expectEqual(0x8f85, valid);
-    for ([_]u16{ 0, 1, 257, 513, 1025, 2049, 3841, 0x8001, 0x8f85 }) |control| {
+    try t.expectEqual(0x8385, valid);
+    for ([_]u16{ 0, 1, 257, 513, 769, 0x8001, 0x8385 }) |control| {
         if (control == 0) {
             _ = begin(null);
         } else try testControl(control);
@@ -263,12 +255,10 @@ test "dsv41_tp trial: four independent limits, whole grouped trunks only" {
             for (1..386) |r| {
                 const expected: u16 = if (writers == 1) 0 else control &
                     ((if ((r >= 56 and r <= 95) or (r >= 129 and r <= 384)) @as(u16, 256) else 0) |
-                        (if ((r >= 37 and r <= 40) or (r >= 45 and r <= 48)) @as(u16, 512) else 0) |
-                        (if (r >= 27 and r <= 32) @as(u16, 1024) else 0) |
-                        (if (r >= 32 and r <= 37) @as(u16, 2048) else 0));
+                        (if ((r >= 37 and r <= 40) or (r >= 45 and r <= 48)) @as(u16, 512) else 0));
                 const saved = enterTrunk(writers, r, false);
                 defer leaveTrunk(saved);
-                inline for (.{ Form.route_eight, Form.mid_streams, Form.win_two, Form.expert_twin }) |form| {
+                inline for (.{ Form.route_eight, Form.mid_streams }) |form| {
                     try t.expectEqual(expected & bit(form) != 0, inTrunk(form, r));
                     try t.expect(!inTrunk(form, r - 1));
                     const group = enterTrunk(writers, r, true);
@@ -355,7 +345,7 @@ test "dsv41_tp trial: plain and split groups count the baseline too, only under 
     try t.expect(!otherGroup(8, false));
     try begins(&.{ 1, magic[0], magic[1], 1, 0, 2, 1, 0x8001 }, 0, agreed);
     try t.expect(!otherGroup(8, false));
-    inline for (.{ Form.wide_parts, Form.route_eight, Form.mid_streams, Form.win_two, Form.expert_twin }) |form| {
+    inline for (.{ Form.wide_parts, Form.route_eight, Form.mid_streams }) |form| {
         try begins(&.{ 1, magic[0], magic[1], 1010, 0, 2, 1, 1 | bit(form) }, 0, agreed);
         for (0..21) |i| {
             try t.expect(!otherGroup(1, false));

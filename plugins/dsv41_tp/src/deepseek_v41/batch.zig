@@ -3004,29 +3004,6 @@ fn checkFewSplits(picks: usize) !void {
     var out: [steps.len]A = undefined;
     for (&out, steps) |*o, total| o.* = try sc.astype(try Run.heads(&sc, &m, kern, q, &users, &at, total), .float32);
     try dsv41.evalAll(&out);
-    // Compare one grouped launch to the original cuts of those same rows,
-    // including the picked lists which must never take the window trial.
-    defer _ = trial.begin(null);
-    try trial.testControl(trial.bit(.win_two));
-    for (26..33) |rows| {
-        var scope = Scope.init(t.allocator, s);
-        defer scope.deinit();
-        const count = (rows + each - 1) / each;
-        var group = users[0..dkern.attn.USERS].*;
-        group[count - 1].reads = group[count - 1].reads[0 .. rows - (count - 1) * each];
-        trial.round(count);
-        const saved = trial.enterTrunk(count, rows, false);
-        defer trial.leaveTrunk(saved);
-        const p = try dkern.attn.usersPartials(&scope, kern, &m, try scope.slice(q, 0, 0, rows), group[0..count], 0.0442, rows) orelse return error.UsersDeclined;
-        const two = picks == 0 and rows >= 27;
-        try t.expectEqual(if (two) trial.bit(.win_two) else 0, trial.observed.took);
-        try t.expectEqual(@as(c_int, if (two) 2 else if (picks == 0) 4 else 8), p.splits);
-        var runs: [1]A = undefined;
-        const heads = (try mergeHeads(&scope, &m, 0, at[0..rows], &.{p}, &runs))[0];
-        const diff = try dkern.moe_nax.compare(&scope, try scope.slice(out[0], 0, 0, rows), heads, rows, 32 * 512);
-        try t.expect(diff.control > 0.5 and diff.worst < 0.01);
-        if (!two) try t.expectEqual(1, diff.equal);
-    }
     const size = slots * each * 32 * 512;
     const want = mlx.mlx_array_data_float32(out[0]).?[0..size];
     var top: f32 = 0;

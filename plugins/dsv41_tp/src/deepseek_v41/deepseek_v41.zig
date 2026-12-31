@@ -6234,14 +6234,6 @@ pub fn moeFused(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, h: A, idx: A
 fn moeFusedBehind(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, h: A, idx: A, wts: A, first: A, comptime grouped: bool) !?A {
     const kf = m.dec.moe_fp4;
     const R = dim(h, 0);
-    // Same words as a packed twin. Above 32 this may replace NAX, with
-    // different rounding. Declines leave the original choices in order.
-    if (grouped and trial.inTrunk(.expert_twin, R)) {
-        if (try dkern.moe_fp4.unpacked(sc, m, kf, ly, h, idx, wts, &m.tp_units[R - 1])) |y| {
-            trial.note(.expert_twin);
-            return y;
-        }
-    }
     if (m.batch.moe_nax) |nax| if (dkern.moe_nax.serves(R)) {
         if (try dkern.moe_nax.fused(sc, m, kf, nax, ly, h, idx, wts, &m.tp_units[R - 1], grouped)) |y| return y;
     };
