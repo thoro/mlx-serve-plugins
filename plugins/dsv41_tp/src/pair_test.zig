@@ -4492,15 +4492,14 @@ pub fn passHead(comptime P: type, comptime pack: anytype) !void {
     try sameCalls();
     const order = try testing.allocator.dupe(u8, Group.calls[0].items);
     defer testing.allocator.free(order);
-    for ([_]u16{ 1, 9, 17, 25 }) |mask| {
+    {
         _ = trial.begin("1");
-        try trial.begins(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, mask }, 0, Program.agree);
+        try trial.begins(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, 1 }, 0, Program.agree);
         var got: Program = .{};
         defer got.free();
         try pair.settle(&got);
         try sameCalls();
         try testing.expectEqualStrings(order, Group.calls[0].items);
-        try testing.expectEqual(mask & 24, trial.observed.took & 24);
         for (0..2) |r| {
             try testing.expect(try same(want.logits[r], got.logits[r]));
             try testing.expectEqual(want.state[r], got.state[r]);

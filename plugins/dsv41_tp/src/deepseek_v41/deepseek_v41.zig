@@ -6860,8 +6860,8 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const 
     const eng_tables = try gpa.alloc(*const engram.Table, m.engrams.len);
     defer gpa.free(eng_tables);
     for (eng_tables, m.engrams) |*t, *e| t.* = &e.table;
-    // By default hash and start reading before embedding and span setup.
-    // The reader copies the ids and tables, independent of the embedding.
+    // The chunk's Engram row ids are hashed and their read started first, before the phase change, the embedding and the
+    // spans' setup. The thread copies the ids and the tables it is handed, so nothing it reads depends on what follows.
     if (L > region_rows) {
         // A prompt chunk's codes go past the page cache while the cache has no room for them.
         const tight = eng_on and engramCacheTight();
@@ -6872,18 +6872,6 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const 
     if (late) |l| {
         l.taken = true;
         try st.hist.append(st.gpa, m.compressedId(ids[0], false));
-    }
-    // The embedding reads only text ids and local weights. Let its existing graph
-    // run beside compression, hashing and grid setup. No table or link operation moves.
-    var early_embed: A = none;
-    defer hold(&early_embed, none);
-    if (L > region_rows and solo == null and eng_on and pics.keys.len == 0 and st.armed != null and trial.enabled(.embed_first, false)) {
-        var sc = Scope.init(gpa, m.s);
-        defer sc.deinit();
-        const emb = try m.embed.rows(&sc, try sc.ints(@ptrCast(ids), &.{ci(L)}), m.act);
-        try asyncEval(emb);
-        early_embed = sc.out(emb);
-        trial.note(.embed_first);
     }
     const eng_ids = if (late != null) try gpa.alloc(u32, 0) else try engramIds(m, gpa, st, ids, pics.keys.len > 0);
     if (eng_ids.len > 0) if (st.pass_marks) |times| pass_trace.mark(&times.data, .hashes);
@@ -6918,8 +6906,7 @@ fn extendChunk(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, ids: []const 
     } else {
         var sc = Scope.init(gpa, m.s);
         defer sc.deinit();
-        var emb = if (early_embed.ctx != null) early_embed else try m.embed.rows(&sc, try sc.ints(@ptrCast(ids), &.{ci(L)}), m.act);
-        defer hold(&early_embed, none);
+        var emb = try m.embed.rows(&sc, try sc.ints(@ptrCast(ids), &.{ci(L)}), m.act);
         if (pics.keys.len > 0) {
             const spliced = try images.splice(&sc, emb, ids, c.image_token_id, pics);
             emb = spliced.emb;
@@ -7587,13 +7574,6 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
     const in = try wideInputAfter(&sc, m, sp, li, seq, ahead);
-    // Shared projections are already in flight. Without a split the first
-    // layer's Q and KV are local and can run before sendEngram waits for a packet.
-    if (li == 0 and seq == null and sp.floor == null and st.armed != null and trial.enabled(.project_first, false)) {
-        const first = in.src.pj;
-        try asyncEvalAll(if (first.qt.ctx != null) &.{ first.q, first.qt, first.kv } else &.{ first.q, first.kv });
-        trial.note(.project_first);
-    }
     try sp.sendEngram(li);
     const x = in.x;
     const pa = in.pa;
