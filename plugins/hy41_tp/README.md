@@ -150,28 +150,28 @@ Usual chats: temperature 1.0, thinking on, short questions, up to 800 tokens an 
 
 | Users | 1 | 2 | 4 | 8 | 16 | 32 |
 |---|---:|---:|---:|---:|---:|---:|
-| Prose | <<hychat: 1 users, prose>> | <<hychat: 2 users, prose>> | <<hychat: 4 users, prose>> | <<hychat: 8 users, prose>> | <<hychat: 16 users, prose>> | <<hychat: 32 users, prose>> |
-| New code | <<hychat: 1 users, new code>> | <<hychat: 2 users, new code>> | <<hychat: 4 users, new code>> | <<hychat: 8 users, new code>> | <<hychat: 16 users, new code>> | <<hychat: 32 users, new code>> |
+| Prose | 119 | 171 | 270 | 402 | 663 | 1,047 |
+| New code | 139 | 203 | 299 | 500 | 800 | 1,121 |
 
-The first word of a question that comes while the others write takes <<hychat: first word, least to most>>, and <<hychat: first word, 32 at once>> when 32 questions come at once.
+The first word of a question that comes while the others write takes 40 to 99 ms, and 1.0 s when 32 questions come at once.
 
 | Greedy, tokens a second | Plain | New code | Copied code | Prose |
 |---|---:|---:|---:|---:|
-| One user | <<hy: one user, plain>> | <<hy: one user, new code>> | <<hy: one user, copied code>> | <<hy: one user, prose>> |
-| 32 users, while all write | | <<hy: 32 users, new code>> | | <<hy: 32 users, prose>> |
+| One user | 119.1 | 186.9 | 426.9 | 116.2 |
+| 32 users, while all write | | 1,563 | | 985 |
 
 32 agents, each with a chat of its own of 19,000 to 72,000 tokens and about 3,000 new tokens a turn, for 240 seconds:
 
 | Tokens a second | Tokens a round and agent | One round | Answers a minute | First word: median / 90 % below | Whole answer, median | Time in which a prompt is read |
 |---:|---:|---:|---:|---:|---:|---:|
-| <<hyag: agents, tokens a second>> | <<hyag: agents, tokens a round>> | <<hyag: agents, ms a round>> ms | <<hyag: agents, answers a minute>> | <<hyag: agents, first word>> | <<hyag: agents, whole answer>> | <<hyag: agents, share reading>> |
+| 728 | 3.01 | 72.4 ms | 37.6 | 0.8 s / 1.7 s | 18.4 s | 44 % |
 
 One user and nothing else running, time to the first token:
 
 | New tokens | 500 | 1,000 | 2,000 | 3,000 | 4,200 | 6,200 |
 |---|---:|---:|---:|---:|---:|---:|
-| Behind a kept chat of 33,000 tokens | <<hyag: 500 kept, ms>> | <<hyag: 1000 kept, ms>> | <<hyag: 2000 kept, ms>> | <<hyag: 3000 kept, ms>> | <<hyag: 4200 kept, ms>> | <<hyag: 6200 kept, ms>> |
-| A new prompt | <<hyag: 500 new, ms>> | <<hyag: 1000 new, ms>> | <<hyag: 2000 new, ms>> | <<hyag: 3000 new, ms>> | <<hyag: 4200 new, ms>> | <<hyag: 6200 new, ms>> |
+| Behind a kept chat of 33,000 tokens | 149 ms | 226 ms | 366 ms | 520 ms | 689 ms | 1,021 ms |
+| A new prompt | 130 ms | 202 ms | 334 ms | 476 ms | 652 ms | 966 ms |
 
 ## Settings
 
