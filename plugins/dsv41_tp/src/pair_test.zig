@@ -4601,3 +4601,153 @@ pub fn passWriters(comptime P: type, comptime pack: anytype) !void {
     }
     if (comptime answered) try testing.expectEqual(0, answers.strangers);
 }
+
+/// Both ranks start the outer prompt on a restored prefix. The guest and writer run
+/// apart first, then in the gaps. A cancelled outer leaves both other slots usable.
+pub fn passGuests(comptime P: type, comptime pack: anytype) !void {
+    if (comptime !@hasDecl(ride_rounds.Company, "betweenOf")) return error.SkipZigTest;
+    if (comptime !answered) {
+        if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    }
+    const how: Arithmetic = if (answered) .exact else .metal;
+    how.begin();
+    defer Arithmetic.end();
+    how.form(0);
+    defer if (comptime answered) answers.forget();
+    var pair: Pair(P) = undefined;
+    try pair.open(pack, true);
+    defer pair.close();
+    how.begin();
+    dsv41.test_chunk = 32;
+    defer dsv41.test_chunk = 0;
+    last_rows.set(false);
+    defer last_rows.set(true);
+    ride_rounds.set(true);
+    const Program = struct {
+        const Self = @This();
+        const Form = enum { apart, short, guest, writing, held, cancel };
+        const from = 7;
+        const h = P.table.cache.aux.?;
+        const small = [_]u32{ 1, 3, 5, 2, 6, 4, 7 };
+        const start = [_]u32{ 3, 3, 2, 4 };
+        form: Form,
+        logits: [2][4]A = @splat(@splat(.{})),
+        states: [2][3][2]u64 = undefined,
+
+        const Host = struct {
+            m: *P.Model,
+            p: *Self,
+            rank: usize,
+            calls: usize = 0,
+            steps: usize = 0,
+
+            fn between(ctx: ?*anyopaque, writers: bool) callconv(.c) abi.Verdict {
+                const b: *@This() = @ptrCast(@alignCast(ctx.?));
+                b.visit(writers) catch |e| return .named(.failed, @errorName(e));
+                return .ok;
+            }
+
+            fn visit(b: *@This(), writers: bool) !void {
+                b.calls += 1;
+                try testing.expect(b.calls <= 2 and b.m.between and b.m.mdl.chunk == null);
+                try testing.expectEqual(from + 32 * b.calls, b.m.slots.get(1).?.n);
+                try testing.expectEqual(b.p.form == .writing or b.p.form == .cancel, writers);
+                if (writers) try b.write();
+                if (b.p.form == .held and b.calls == 1) {
+                    try testing.expect(h.begin_prompt_at.?(b.m, 2, .of(&small), .{}, 0, small.len - 1).isOk());
+                    P.table.release_slot.?(b.m, 2);
+                } else if (b.calls == 1 or b.p.form == .held) try b.read();
+                if (b.p.form == .cancel) return error.Cancelled;
+            }
+
+            fn round(ctx: ?*anyopaque) callconv(.c) abi.Verdict {
+                const b: *@This() = @ptrCast(@alignCast(ctx.?));
+                b.write() catch |e| return .named(.failed, @errorName(e));
+                return .ok;
+            }
+
+            fn write(b: *@This()) !void {
+                try testing.expect(b.steps < 2);
+                const x = try P.forward(b.m, 3, &.{5}, start.len + b.steps, .last_row, null);
+                b.p.logits[b.rank][2 + b.steps] = x;
+                try mlx.check(mlx.mlx_array_eval(x));
+                b.steps += 1;
+            }
+
+            fn read(b: *@This()) !void {
+                try testing.expect(b.p.logits[b.rank][1].ctx == null);
+                try testing.expect(h.begin_prompt_at.?(b.m, 2, .of(&small), .{}, 0, small.len - 1).isOk());
+                const x = try P.forward(b.m, 2, &small, 0, .last_row, null);
+                b.p.logits[b.rank][1] = x;
+                try mlx.check(mlx.mlx_array_eval(x));
+            }
+        };
+
+        fn check(m: *P.Model, slot: u32, ids: []const u32) ![2]u64 {
+            var snap: abi.Handle = null;
+            defer h.free(m, snap);
+            try testing.expect(h.snapshot(m, slot, &snap).isOk() and snap != null);
+            var info: abi.AuxSnapshotInfo = .{};
+            try testing.expect(h.describe(m, snap, &info).isOk());
+            try testing.expectEqualSlices(u32, ids, info.ids.slice());
+            try testing.expect(h.restore_at(m, 4, snap, ids.len).isOk());
+            defer P.table.release_slot.?(m, 4);
+            return .{ try digest(m.mdl, m.slots.get(slot).?), try digest(m.mdl, m.slots.get(4).?) };
+        }
+
+        fn run(p: *Self, rank: usize, m: *P.Model) !void {
+            var ids: [from + 97]u32 = undefined;
+            for (&ids, 0..) |*id, i| id.* = @intCast((i * 37 + 11) % 96);
+            for (&p.logits[rank]) |*x| dsv41.hold(x, .{});
+            defer for ([_]u32{ 1, 2, 3, 4 }) |slot| P.table.release_slot.?(m, slot);
+            try testing.expect(h.begin_prompt_at.?(m, 3, .of(&start), .{}, 0, start.len - 1).isOk());
+            _ = mlx.mlx_array_free(try P.forward(m, 3, &start, 0, .last_row, null));
+            try testing.expect(h.begin_prompt_at.?(m, 4, .of(ids[0 .. from + 1]), .{}, 0, from).isOk());
+            _ = mlx.mlx_array_free(try P.forward(m, 4, ids[0 .. from + 1], 0, .last_row, null));
+            var kept: abi.Handle = null;
+            defer h.free(m, kept);
+            try testing.expect(h.snapshot(m, 4, &kept).isOk() and kept != null);
+            P.table.release_slot.?(m, 4);
+            try testing.expect(h.restore_at(m, 1, kept, from).isOk());
+            try testing.expect(h.begin_prompt_at.?(m, 1, .of(&ids), .{}, from, ids.len - 1).isOk());
+            var b: Host = .{ .m = m, .p = p, .rank = rank };
+            const writing = p.form == .writing or p.form == .short or p.form == .cancel;
+            var company: ride_rounds.Company = .{ .ctx = &b, .decoding = @intFromBool(writing), .round = &Host.round, .per_pass = true, .between = &Host.between };
+            if (p.form == .short) company.size = @offsetOf(ride_rounds.Company, "between");
+            const f: abi.Forward = .{ .mode = .prefill, .prefill = true, .rows = ids.len - from, .tokens = .of(ids[from..]), .slots = .of(&.{1}), .positions = .of(&.{from}) };
+            var out: abi.ForwardOut = .{};
+            const v = if (p.form == .apart) P.table.forward(m, &f, &out) else P.table.forward_company.?(m, &f, &company, &out);
+            p.logits[rank][0] = .{ .ctx = out.logits.ctx };
+            const apart = p.form == .apart or p.form == .short;
+            const cancelled = p.form == .cancel;
+            try testing.expect(!m.between and m.mdl.chunk == null and m.n_open == 0);
+            try testing.expectEqual(@as(usize, if (apart) 0 else if (cancelled) 1 else 2), b.calls);
+            try testing.expectEqual(@as(usize, if (!writing) 0 else if (cancelled) 1 else 2), b.steps);
+            if (cancelled) {
+                try testing.expect(!v.isOk() and std.mem.eql(u8, v.why.slice(), "Cancelled") and !m.slots.contains(1));
+            } else {
+                try testing.expect(v.isOk());
+                try mlx.check(mlx.mlx_array_eval(p.logits[rank][0]));
+                p.states[rank][0] = try check(m, 1, ids[0 .. ids.len - 1]);
+            }
+            if (apart) try b.read();
+            while (b.steps < 2) try b.write();
+            p.states[rank][1] = try check(m, 2, small[0 .. small.len - 1]);
+            p.states[rank][2] = try check(m, 3, start[0 .. start.len - 1]);
+        }
+    };
+    var ps: [std.enums.values(Program.Form).len]Program = undefined;
+    for (&ps, std.enums.values(Program.Form)) |*p, form| p.* = .{ .form = form };
+    defer for (&ps) |*p| for (&p.logits) |*xs| for (xs) |*x| dsv41.hold(x, .{});
+    for (&ps) |*p| {
+        errdefer std.debug.print("pass guests {t}\n", .{p.form});
+        try pair.settle(p);
+        try sameCalls();
+        const first = @intFromBool(p.form == .cancel);
+        for (0..2) |r| {
+            for (ps[0].logits[r][first..], p.logits[r][first..]) |want, got| try testing.expect(try same(want, got));
+            for (ps[0].states[r][first..], p.states[r][first..]) |want, got| try testing.expectEqual(want, got);
+        }
+    }
+    if (comptime answered) try testing.expectEqual(0, answers.strangers);
+}
