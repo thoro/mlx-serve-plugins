@@ -428,7 +428,7 @@ const Beside = struct {
     }
 
     /// Row `r` of `rows` in `x`.
-    fn rowOf(T: type, x: []const T, rows: usize, r: usize) []const T {
+    fn rowOf(comptime T: type, x: []const T, rows: usize, r: usize) []const T {
         const wide = @divExact(x.len, rows);
         return x[r * wide ..][0..wide];
     }
@@ -513,15 +513,15 @@ const Beside = struct {
         defer testing.allocator.free(off);
         @memset(off, false);
         for (0..layers + 1) |layer| {
-            if (layer > 0 and layer < layers) out.picked(&said, layer, &counts, off);
             if (ratio(&said, if (layer < layers) .{ .values = layer } else .logits, rows, off)) |v| {
                 out.clean[layer].add(v.ratio);
                 for (&out.size[layer], v.size) |*m, d| m.add(d);
             }
+            if (layer > 0 and layer < layers) out.picked(&said, layer, &counts, off);
         }
     }
 
-    fn numbers(T: type, g: *ops.Graph, y: A) ![]const T {
+    fn numbers(comptime T: type, g: *ops.Graph, y: A) ![]const T {
         const flat = try g.contiguous(try g.astype(y, if (T == f32) .float32 else .int32));
         try ops.eval(flat);
         const p = if (T == f32) mlx.mlx_array_data_float32(flat) else mlx.mlx_array_data_int32(flat);
@@ -558,7 +558,7 @@ const Beside = struct {
         defer x.close();
         const got = try x.further(what, false, 16);
         const wrong = try x.further(what, true, 1);
-        for (got.rounds, wrong.rounds) |*a, *b| if (a.n > 0) {
+        for (&got.rounds, &wrong.rounds) |*a, *b| if (a.n > 0) {
             try testing.expect(a.of() <= @log(1.15));
             try testing.expect(b.of() > @log(2.0));
         };
@@ -570,11 +570,11 @@ test "hy41_tp forms: two equal arms of a round are equally far from F32, and one
     try x.open(mlx.mlx_default_cpu_stream_new(), .{ .bits = 4 }, false);
     defer x.close();
     const same = try x.further(.nothing, false, 2);
-    for (same.rounds) |*m| try testing.expectEqual(Mean{ .n = 2 }, m.*);
+    for (&same.rounds) |*m| try testing.expectEqual(Mean{ .n = 2 }, m.*);
     for (same.other) |n| try testing.expectEqual(n[0], n[1]);
     try testing.expect(same.clean[0].n == 2 * Beside.rounds and same.seen[1] > 0);
     const wrong = try x.further(.nothing, true, 1);
-    for (wrong.rounds) |*m| try testing.expect(m.of() > @log(2.0));
+    for (&wrong.rounds) |*m| try testing.expect(m.of() > @log(2.0));
 }
 
 test "hy41_tp gpu small_wide: rounds of 77 rows and more read each layer's own kept blocks, one of 20 rows none, and are no further from F32" {
