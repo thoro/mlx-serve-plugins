@@ -388,16 +388,20 @@ pub fn attendBy(g: *Graph, c: *const Call, read: *const Read) !?Array {
     return try join(g, c, try read(g, c, c.absorbed orelse try absorb(g, c, r, h), r, h), r, h);
 }
 
-/// Tests exercise the per-call reference on the same inputs as the batched kernel.
+/// Tests exercise the per-call reference on the same inputs as the batched kernel, in the batch's `fewer` splits: another cut rounds otherwise.
 pub var refuse_batch = false;
 
 /// `attend` of calls beside each other, whose heads are the same: every stage of all of them behind one barrier. MLX walks a layer of so many users
 /// depth first and encoded one call behind the other. The caches' appends go before the first read, or they would stand between two.
 /// False, and nothing in `outs`, where `refusal` names a reason for one of them.
 pub fn attendTogether(g: *Graph, calls: []Call, outs: []Array) !bool {
-    if (@import("builtin").is_test and refuse_batch) return false;
     var caches: usize = 0;
     var rows: usize = 0;
+    if (@import("builtin").is_test and refuse_batch) {
+        for (calls) |*c| rows += c.rows.len;
+        for (calls) |*c| c.round = rows;
+        return false;
+    }
     for (calls) |*c| {
         if (refusal(g.s, c) != null) return false;
         caches += c.kv.len;

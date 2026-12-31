@@ -9,6 +9,8 @@ const forms = @import("forms.zig");
 const plugin = @import("../plugin.zig");
 const fast = @import("fast/fast.zig");
 const launch = @import("fast/launch.zig");
+const attention = @import("attention.zig");
+const experts = @import("experts.zig");
 const Matrix = @import("weights.zig").Matrix;
 
 const mlx = kit.mlx;
@@ -233,7 +235,7 @@ fn keptProducts(s: mlx.mlx_stream, rows: usize, layers: usize) usize {
     return if (launch.ready(s) and fast.small_wide.takes(rows)) 4 * layers - 2 else 0;
 }
 
-/// Compare against serial attention.
+/// Compare against serial attention, cut like the batch.
 fn expectCrowd(b: *Bench, behind: c_int) !void {
     const layers = @as(*plugin.Model, @ptrCast(@alignCast(b.t.model))).base.weights.layers.len;
     defer fast.attn.refuse_batch = false;
@@ -278,18 +280,104 @@ test "hy41_tp forms: a round of 20 users, whose attention is two calls, has the 
     try expectCrowd(&b, 9);
 }
 
-/// Rounds of 20 users, 20, 77 and 100 rows, by two arms of one load, each time from the same caches, and beside the same numbers in F32. Two roundings
-/// lie as far apart as either lies from F32: some hundredths of the logits, for now and then another of the 512 experts is picked. So the arms are not
-/// held to each other: what counts is which one is further from F32.
+/// A mean and what chance leaves in it.
+const Mean = struct {
+    n: f64 = 0,
+    sum: f64 = 0,
+    squares: f64 = 0,
+
+    fn add(m: *Mean, x: f64) void {
+        m.* = .{ .n = m.n + 1, .sum = m.sum + x, .squares = m.squares + x * x };
+    }
+    fn of(m: *const Mean) f64 {
+        return m.sum / m.n;
+    }
+    fn chance(m: *const Mean) f64 {
+        return if (m.n < 2) 0 else @sqrt(@max(0, m.squares / m.n - m.of() * m.of()) / (m.n - 1));
+    }
+};
+
+/// Rounds of 20 users, each with a text of its own, of 20, about 80 and 80 to 120 rows, by two arms of one load, each time from the same caches, and
+/// beside the same numbers in F32. Two roundings lie as far apart as either lies from F32: some hundredths of the logits, for now and then another of
+/// the 512 experts is picked. So the arms are not held to each other: what counts is which one is further from F32, over many texts, for one
+/// expert decides a single row.
 const Beside = struct {
     const crowd = 20;
-    const counts = blk: {
-        var c: [crowd]u32 = undefined;
-        for (&c, 0..) |*n, i| n.* = 1 + i % 7;
-        break :blk c;
-    };
+    const rounds = 3;
     /// What the second arm has and the first has not: the kept blocks of the small matrices, the kept key rows, or nothing.
     const What = enum { small, keys, nothing };
+
+    /// What a round's forward showed: every layer's attention, and the picks of its sparse layers.
+    const Shown = struct {
+        var values: [fixture.layers]A = undefined;
+        var picks: [fixture.layers]A = undefined;
+        var n: [2]usize = @splat(0);
+
+        fn see(x: A) !void {
+            try keep(&values, 0, x);
+        }
+        fn pick(x: A) !void {
+            try keep(&picks, 1, x);
+        }
+        fn keep(to: *[fixture.layers]A, which: usize, x: A) !void {
+            to[n[which]] = mlx.mlx_array_new();
+            try mlx.check(mlx.mlx_array_set(&to[n[which]], x));
+            n[which] += 1;
+        }
+        fn clear() void {
+            for (values[0..n[0]]) |x| _ = mlx.mlx_array_free(x);
+            for (picks[0..n[1]]) |x| _ = mlx.mlx_array_free(x);
+            n = @splat(0);
+        }
+    };
+
+    /// One arm of a round.
+    const Said = struct {
+        logits: []const f32,
+        values: [fixture.layers][]const f32,
+        picks: [fixture.layers][]const i32,
+    };
+
+    /// Logarithms of the second arm's distance from F32 over the first's, each a mean over a draw's rows.
+    const Far = struct {
+        /// All rows, by round.
+        rounds: [rounds]Mean = @splat(.{}),
+        /// Rows behind no other expert than F32's in either arm: each layer's attention, then the logits.
+        clean: [fixture.layers + 1]Mean = @splat(.{}),
+        /// Of the same, the arms' distances themselves.
+        size: [fixture.layers + 1][2]Mean = @splat(@splat(.{})),
+        /// Such rows that a sparse layer saw, and in how many each arm then picked another expert than F32.
+        seen: [fixture.layers]usize = @splat(0),
+        other: [fixture.layers][2]usize = @splat(@splat(0)),
+
+        /// Counts sparse `layer`'s other experts, and marks the rows behind them, the later rows of the same user too, in `off`.
+        fn picked(x: *Far, said: *const [3]Said, layer: usize, counts: []const u32, off: []bool) void {
+            var from: usize = 0;
+            for (counts) |n| {
+                defer from += n;
+                var lost = false;
+                for (off[from..][0..n], from..) |*o, r| {
+                    if (!o.*) {
+                        x.seen[layer] += 1;
+                        for (&x.other[layer], said[0..2]) |*c, *s| if (otherExperts(rowOf(i32, s.picks[layer], off.len, r), rowOf(i32, said[2].picks[layer], off.len, r))) {
+                            c.* += 1;
+                            lost = true;
+                        };
+                    }
+                    o.* = o.* or lost;
+                }
+            }
+        }
+
+        fn print(x: *const Far, what: What, layers: usize) void {
+            for (x.rounds, 0..) |m, i| std.debug.print("[beside] {t}, round {d}: {d} texts, a row's ratio {d:.3}, chance {d:.3}\n", .{ what, i, m.n, @exp(m.of()), m.chance() });
+            for (0..layers + 1) |i| {
+                const m = &x.clean[i];
+                if (m.n > 0) std.debug.print("[beside] {t}, {s} {d}, same experts so far: from F32 {e:.3} without, {e:.3} with, ratio {d:.4}, chance {d:.4}\n", .{ what, if (i < layers) "attention" else "logits behind layer", i, x.size[i][0].of(), x.size[i][1].of(), @exp(m.of()), m.chance() });
+                if (i > 0 and i < layers) std.debug.print("[beside] {t}, layer {d}: of {d} rows other experts than F32 in {d} without, {d} with\n", .{ what, i, x.seen[i], x.other[i][0], x.other[i][1] });
+            }
+        }
+    };
 
     /// The release's types, and F32.
     b: [2]Bench,
@@ -339,60 +427,128 @@ const Beside = struct {
         return @sqrt(d / s);
     }
 
-    /// How much further from F32 the second arm's logits are than the first's: the mean logarithm over the 197 rows. `fault`: with `exchange`.
-    fn further(x: *Beside, what: What, fault: bool) !f64 {
-        const s = x.b[0].g.s;
+    /// Row `r` of `rows` in `x`.
+    fn rowOf(T: type, x: []const T, rows: usize, r: usize) []const T {
+        const wide = @divExact(x.len, rows);
+        return x[r * wide ..][0..wide];
+    }
+
+    fn otherExperts(x: []const i32, y: []const i32) bool {
+        for (x) |id| if (std.mem.indexOfScalar(i32, y, id) == null) return true;
+        return false;
+    }
+
+    /// The arms' rounds of `draws` sets of texts. `fault`: with `exchange`.
+    fn further(x: *Beside, what: What, fault: bool, draws: usize) !Far {
         const layers = x.model().base.weights.layers.len;
+        var out: Far = .{};
+        defer for (&x.b) |*b| {
+            b.text = null;
+        };
+        for (0..draws) |draw| {
+            for (&x.b) |*b| b.text = draw;
+            for (&x.caches) |*cs| for (cs) |*c| {
+                c.* = try reference.newCache();
+            };
+            defer for (&x.caches) |*cs| for (cs) |*c| c.deinit();
+            for (&x.caches, 0..) |*cs, arm| for (0..crowd) |u| {
+                var g = x.b[arm / 2].g.scope();
+                defer g.deinit();
+                try ops.eval(try x.b[arm / 2].together(&g, cs, &.{u}, @intCast(9 + u % 5), &.{}));
+            };
+            for (0..rounds) |i| try x.round(what, fault, layers, draw, i, &out);
+        }
+        out.print(what, layers);
+        return out;
+    }
+
+    fn round(x: *Beside, what: What, fault: bool, layers: usize, draw: usize, i: usize, out: *Far) !void {
         defer fast.small_wide.refuse = false;
         defer fast.keys.on = false;
-        for (&x.caches) |*cs| for (cs) |*c| {
-            c.* = try reference.newCache();
-        };
-        defer for (&x.caches) |*cs| for (cs) |*c| c.deinit();
-        for (&x.caches, 0..) |*cs, arm| for (cs, 0..) |*c, i| {
-            var g = x.b[arm / 2].g.scope();
-            defer g.deinit();
-            try ops.eval(try x.b[arm / 2].prompt(&g, c, @intCast(9 + i % 5)));
-        };
+        const s = x.b[0].g.s;
+        var g = x.b[0].g.scope();
+        defer g.deinit();
+        for (x.caches[1..], [_]?ops.Dtype{ null, .float32 }) |*cs, dt| for (cs, &x.caches[0]) |*to, *from| try reference.copyRows(&g, to, from, layers, dt);
         var who: [crowd]usize = undefined;
-        for (&who, 0..) |*u, i| u.* = i;
-        var sum: f64 = 0;
-        var count: f64 = 0;
-        for ([_]struct { u32, []const u32 }{ .{ 1, &.{} }, .{ 7, &counts }, .{ 5, &.{} } }) |round| {
-            var g = x.b[0].g.scope();
-            defer g.deinit();
-            for (x.caches[1..], [_]?ops.Dtype{ null, .float32 }) |*cs, dt| for (cs, &x.caches[0]) |*to, *from| try reference.copyRows(&g, to, from, layers, dt);
-            var said: [3][]const f32 = undefined;
-            var words: usize = undefined;
-            for (&said, &x.caches, 0..) |*o, *cs, arm| {
-                if (fault and arm == 1) x.exchange(what);
-                defer if (fault and arm == 1) x.exchange(what);
-                fast.small_wide.refuse = what == .small and arm == 0;
-                fast.keys.on = what == .keys and arm == 1;
-                const made = fast.small_wide.ran;
-                const keyed = fast.keys.ran;
-                const y = try g.contiguous(try g.astype(try x.b[arm / 2].together(&g, cs, &who, round[0], round[1]), .float32));
-                try ops.eval(y);
-                words = @intCast(ops.shape(y)[1]);
-                o.* = mlx.mlx_array_data_float32(y).?[0..mlx.mlx_array_size(y)];
-                // Every kernel declines F32.
-                try testing.expectEqual(if (arm == 2 or fast.small_wide.refuse) 0 else keptProducts(s, o.len / words, layers), fast.small_wide.ran - made);
-                // Twenty users are two calls of the attention.
-                try testing.expectEqual(if (fast.keys.on) 2 * layers else 0, fast.keys.ran - keyed);
-            }
-            const rows = said[2].len / words;
-            var here: f64 = 0;
-            for (0..rows) |r| {
-                const row = said[2][r * words ..][0..words];
-                here += @log(far(said[1][r * words ..][0..words], row) / far(said[0][r * words ..][0..words], row));
-            }
-            std.debug.print("[beside] {t}{s}, {d} rows: from F32 {e:.3} without, {e:.3} with, apart {e:.3}; a row's ratio {d:.3}\n", .{
-                what, if (fault) " exchanged" else "", rows, far(said[0], said[2]), far(said[1], said[2]), far(said[1], said[0]), @exp(here / @as(f64, @floatFromInt(rows))),
-            });
-            sum += here;
-            count += @floatFromInt(rows);
+        for (&who, 0..) |*u, k| u.* = k;
+        var counts: [crowd]u32 = undefined;
+        // 80, 100 or 120 rows in the last one.
+        const n: u32 = ([rounds]u32{ 1, 7, 4 + @as(u32, @intCast((draw + 1) % 3)) })[i];
+        for (&counts, draw..) |*c, k| c.* = if (i == 1) @intCast(1 + k % 7) else n;
+        var said: [3]Said = undefined;
+        var rows: usize = undefined;
+        for (&said, &x.caches, 0..) |*o, *cs, arm| {
+            if (fault and arm == 1) x.exchange(what);
+            defer if (fault and arm == 1) x.exchange(what);
+            fast.small_wide.refuse = what == .small and arm == 0;
+            fast.keys.on = what == .keys and arm == 1;
+            const made = fast.small_wide.ran;
+            const keyed = fast.keys.ran;
+            defer Shown.clear();
+            const y = blk: {
+                attention.watch = &Shown.see;
+                experts.watch = &Shown.pick;
+                defer attention.watch = null;
+                defer experts.watch = null;
+                break :blk try x.b[arm / 2].together(&g, cs, &who, n, if (i == 1) &counts else &.{});
+            };
+            rows = @intCast(ops.shape(y)[0]);
+            try testing.expectEqual([2]usize{ layers, layers - 1 }, Shown.n);
+            o.logits = try numbers(f32, &g, y);
+            for (o.values[0..layers], Shown.values[0..layers]) |*v, a| v.* = try numbers(f32, &g, a);
+            for (o.picks[1..layers], Shown.picks[0 .. layers - 1]) |*p, a| p.* = try numbers(i32, &g, a);
+            // Every kernel declines F32.
+            try testing.expectEqual(if (arm == 2 or fast.small_wide.refuse) 0 else keptProducts(s, rows, layers), fast.small_wide.ran - made);
+            // Twenty users are two calls of the attention.
+            try testing.expectEqual(if (fast.keys.on) 2 * layers else 0, fast.keys.ran - keyed);
         }
-        return sum / count;
+        // Kept blocks serve no round of 20 rows: both arms are one there.
+        const one = what == .small and keptProducts(s, rows, layers) == 0;
+        const got = ratio(&said, .logits, rows, null).?;
+        if (one) try testing.expectEqual(0, got.ratio) else out.rounds[i].add(got.ratio);
+        std.debug.print("[beside] {t}{s}, text {d}, {d} rows: from F32 {e:.3} without, {e:.3} with; a row's ratio {d:.3}\n", .{ what, if (fault) " exchanged" else "", draw, rows, got.size[0], got.size[1], @exp(got.ratio) });
+        if (one or fault) return;
+        // A user's rows behind another expert in an earlier layer, their own or an earlier row's of the round, say nothing about rounding.
+        const off = try testing.allocator.alloc(bool, rows);
+        defer testing.allocator.free(off);
+        @memset(off, false);
+        for (0..layers + 1) |layer| {
+            if (layer > 0 and layer < layers) out.picked(&said, layer, &counts, off);
+            if (ratio(&said, if (layer < layers) .{ .values = layer } else .logits, rows, off)) |v| {
+                out.clean[layer].add(v.ratio);
+                for (&out.size[layer], v.size) |*m, d| m.add(d);
+            }
+        }
+    }
+
+    fn numbers(T: type, g: *ops.Graph, y: A) ![]const T {
+        const flat = try g.contiguous(try g.astype(y, if (T == f32) .float32 else .int32));
+        try ops.eval(flat);
+        const p = if (T == f32) mlx.mlx_array_data_float32(flat) else mlx.mlx_array_data_int32(flat);
+        return p.?[0..mlx.mlx_array_size(flat)];
+    }
+
+    const Ratio = struct { ratio: f64, size: [2]f64 };
+
+    /// Over the rows that are not `off`: the mean logarithm of the arms' distances from F32, second over first, and their means. Null without a row.
+    fn ratio(said: *const [3]Said, of: union(enum) { logits, values: usize }, rows: usize, off: ?[]const bool) ?Ratio {
+        var all_three: [3][]const f32 = undefined;
+        for (&all_three, said) |*a, *s| a.* = switch (of) {
+            .logits => s.logits,
+            .values => |layer| s.values[layer],
+        };
+        var out: Ratio = .{ .ratio = 0, .size = @splat(0) };
+        var n: f64 = 0;
+        for (0..rows) |r| {
+            if (off) |o| if (o[r]) continue;
+            const want = rowOf(f32, all_three[2], rows, r);
+            const d = [2]f64{ far(rowOf(f32, all_three[0], rows, r), want), far(rowOf(f32, all_three[1], rows, r), want) };
+            out.ratio += if (d[0] == d[1]) 0 else @log(d[1] / d[0]);
+            for (&out.size, d) |*o, v| o.* += v;
+            n += 1;
+        }
+        if (n == 0) return null;
+        return .{ .ratio = out.ratio / n, .size = .{ out.size[0] / n, out.size[1] / n } };
     }
 
     fn check(what: What) !void {
@@ -400,11 +556,12 @@ const Beside = struct {
         var x: Beside = undefined;
         try x.open(@import("fast/testkit.zig").stream(), .{ .bits = 4, .wide = true, .many = true, .own = true }, what == .keys);
         defer x.close();
-        const got = try x.further(what, false);
-        const wrong = try x.further(what, true);
-        errdefer std.debug.print("\nerror: BESIDE: {t}: {d:.3} times as far from F32, with two layers' numbers exchanged {d:.3}\n", .{ what, @exp(got), @exp(wrong) });
-        try testing.expect(got <= @log(1.15));
-        try testing.expect(wrong > @log(2.0));
+        const got = try x.further(what, false, 16);
+        const wrong = try x.further(what, true, 1);
+        for (got.rounds, wrong.rounds) |*a, *b| if (a.n > 0) {
+            try testing.expect(a.of() <= @log(1.15));
+            try testing.expect(b.of() > @log(2.0));
+        };
     }
 };
 
@@ -412,15 +569,19 @@ test "hy41_tp forms: two equal arms of a round are equally far from F32, and one
     var x: Beside = undefined;
     try x.open(mlx.mlx_default_cpu_stream_new(), .{ .bits = 4 }, false);
     defer x.close();
-    try testing.expectEqual(0, try x.further(.nothing, false));
-    try testing.expect(try x.further(.nothing, true) > @log(2.0));
+    const same = try x.further(.nothing, false, 2);
+    for (same.rounds) |*m| try testing.expectEqual(Mean{ .n = 2 }, m.*);
+    for (same.other) |n| try testing.expectEqual(n[0], n[1]);
+    try testing.expect(same.clean[0].n == 2 * Beside.rounds and same.seen[1] > 0);
+    const wrong = try x.further(.nothing, true, 1);
+    for (wrong.rounds) |*m| try testing.expect(m.of() > @log(2.0));
 }
 
-test "hy41_tp gpu small_wide: rounds of 77 and 100 rows read each layer's own kept blocks, one of 20 rows none, and are no further from F32" {
+test "hy41_tp gpu small_wide: rounds of 77 rows and more read each layer's own kept blocks, one of 20 rows none, and are no further from F32" {
     try Beside.check(.small);
 }
 
-test "hy41_tp gpu key rows: rounds of 20, 77 and 100 rows read each layer's own kept rows, and are no further from F32" {
+test "hy41_tp gpu key rows: rounds of 20 to 120 rows read each layer's own kept rows, and are no further from F32" {
     try Beside.check(.keys);
 }
 
