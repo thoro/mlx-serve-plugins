@@ -7,10 +7,6 @@ const log = @import("mlx_serve").log;
 
 pub const Form = enum(u4) {
     base = 0, // Required marker in every trial mask.
-    /// A wide round's launches that wait for the same rows stand side by side (`batch.abreast`).
-    round_order = 2,
-    /// What a layer's reads need beside the picks is made in front of the wait for the other Mac's picks (`group_index.Layer.join`).
-    heads_in_wait = 3,
     dummy = 15,
 };
 
@@ -165,12 +161,6 @@ pub fn finish() void {
 }
 
 fn agreed(_: Words) anyerror!void {}
-
-/// For tests: `forms` alone are on from here to the next `begin`, on whichever rank runs.
-pub fn only(forms: u16) !void {
-    _ = begin("1");
-    try begins(&.{ 1, magic[0], magic[1], 1, 0, 1, bit(.base) | forms }, 0, agreed);
-}
 
 test "dsv41_tp trial: only a control over 1,000 lets a lone writer's rounds turn the blocks" {
     const t = std.testing;

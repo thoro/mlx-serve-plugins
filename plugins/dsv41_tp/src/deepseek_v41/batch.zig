@@ -32,7 +32,6 @@ const dkern = @import("decode/decode.zig");
 const narrow = @import("narrow.zig");
 const group_index = @import("group_index.zig");
 const round_forms = @import("round_forms.zig");
-const trial = @import("trial.zig");
 const early_work = @import("start.zig");
 const late_rows = @import("late_rows.zig");
 const wob = @import("decode/wo_b.zig");
@@ -930,7 +929,7 @@ fn qRows(sc: *Scope, m: *const Model, b: *const Step, li: usize, x: A, sa: *Spli
     sa.* = .{ .pre = a[0], .post = a[1], .comb = a[2] };
     // Layer 0 starts before its positions are made.
     if (li > 0 and b.at.len >= dkern.wide_proj.least_query) {
-        if (round_forms.on(.rope_in) and trial.enabled(.round_order, false)) if (try abreast(sc, m, li, a[3], try positions(sc, b.at, null))) |q| return q;
+        if (round_forms.on(.rope_in) and round_forms.on(.abreast)) if (try abreast(sc, m, li, a[3], try positions(sc, b.at, null))) |q| return q;
         const roped = if (round_forms.on(.rope_in)) try dsv41.roundRowsRoped(sc, m, li, a[3], try positions(sc, b.at, null)) else null;
         if (roped) |p| return .{ .h = a[3], .q = p.q, .kv = p.kv, .qr = p.qr, .roped = true };
     }
@@ -944,6 +943,9 @@ fn qRows(sc: *Scope, m: *const Model, b: *const Step, li: usize, x: A, sa: *Spli
     return .{ .h = a[3], .q = q[0], .kv = q[1], .qr = q[2] };
 }
 
+/// For tests: the layers whose launches stood side by side.
+pub var abreast_ran: u32 = 0;
+
 /// `dsv41.roundRowsRoped` with the launches that wait for the same rows side by side: the compressor's product beside the query's, the window row beside
 /// the query's norm. A group's caches are more arrays than MLX walks breadth first, so by itself it puts each of them behind the other.
 fn abreast(sc: *Scope, m: *const Model, li: usize, h: A, pos: A) !?Queries {
@@ -955,7 +957,7 @@ fn abreast(sc: *Scope, m: *const Model, li: usize, h: A, pos: A) !?Queries {
     var kv = try dsv41.kvRowOn(sc, m, m.batch.kv_row.?, ly, dsv41.ropeFor(m, li).fwd, p.kv, pos);
     try group_index.behind(sc, &.{ &kv, &p.qr });
     const q = try dsv41.headsRoped(sc, m, li, p.qr, pos) orelse return null;
-    trial.note(.round_order);
+    abreast_ran +%= 1;
     return .{ .h = h, .q = q, .kv = p.kv, .qr = p.qr, .roped = true, .row = kv, .comp = if (comp.ctx != null) comp else null };
 }
 
@@ -2568,7 +2570,7 @@ test "dsv41_tp round order: the compressor runs beside the query product and the
     dkern.stand_in = &LazyLaunch.make;
     defer dkern.stand_in = null;
     defer LazyLaunch.forget();
-    defer _ = trial.begin(null);
+    defer round_forms.use(round_forms.all);
     const s = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
     var sc = Scope.init(t.allocator, s);
@@ -2595,13 +2597,14 @@ test "dsv41_tp round order: the compressor runs beside the query product and the
         for (&words, [_]bool{ false, true }) |*w, on| {
             errdefer std.debug.print("pools {}, side by side {}\n", .{ pools, on });
             LazyLaunch.forget();
-            try trial.only(if (on) trial.bit(.round_order) else 0);
+            round_forms.use(if (on) round_forms.all else round_forms.all & ~round_forms.bit(.abreast));
+            const ran = abreast_ran;
             var b: Step = .{ .slots = 8, .states = &states, .sp = undefined, .at = &at };
             b.attn_h = try sc.add(try RoundLayer.noise(&sc, 4, &.{ n, 512 }), try sc.astype(try sc.f(0), .bfloat16));
             var sa: Split = undefined;
             const q = (try qRows(&sc, &m, &b, 1, b.attn_h, &sa)).?;
             try t.expect(q.roped);
-            try t.expectEqual(if (on) trial.bit(.round_order) else 0, trial.observed.took);
+            try t.expectEqual(@intFromBool(on), abreast_ran - ran);
             var rows: [n]dsv41.FusedRows = undefined;
             const all = try projectBlock(&sc, &m, 1, &at, q, &rows, true);
             try t.expectEqual(pools, all.comp != null);
@@ -2628,7 +2631,7 @@ test "dsv41_tp heads in the wait: a rank sends its picks first, then makes the h
     defer d.end();
     dkern.stand_in = &LazyLaunch.make;
     defer LazyLaunch.forget();
-    defer _ = trial.begin(null);
+    defer round_forms.use(round_forms.all);
     const s = mlx.mlx_default_cpu_stream_new();
     defer _ = mlx.mlx_stream_free(s);
     const users = RoundLayer.rows / 6;
@@ -2648,7 +2651,8 @@ test "dsv41_tp heads in the wait: a rank sends its picks first, then makes the h
         for (&picked, [_]bool{ false, true }) |*x, on| {
             errdefer std.debug.print("rank {d}, heads in the wait {}, its part first {}\n", .{ rank, on, part_first });
             LazyLaunch.forget();
-            try trial.only(if (on) trial.bit(.heads_in_wait) else 0);
+            round_forms.use(if (on) round_forms.all else round_forms.all & ~round_forms.bit(.heads_in_wait));
+            const ran = group_index.heads_ran;
             const zero = try r.sc.astype(try r.sc.f(0), .bfloat16);
             const kv = try r.sc.add(try RoundLayer.noise(&r.sc, 6, &.{ RoundLayer.rows, 4 }), zero);
             for (&r.caches, from, 0..) |*ls, p0, u| {
@@ -2666,7 +2670,7 @@ test "dsv41_tp heads in the wait: a rank sends its picks first, then makes the h
             defer r.m.tp = .{ .rank = 0, .size = 1 };
             TwoRanks.begin(rank, false);
             try t.expect(try group_index.picksOf(&r.sc, &r.m, &b, 0, &all));
-            try t.expectEqual(if (on) trial.bit(.heads_in_wait) else 0, trial.observed.took);
+            try t.expectEqual(@intFromBool(on), group_index.heads_ran - ran);
             try t.expectEqual(on, all.q.ctx != today.ctx);
             const sent = TwoRanks.sent[rank];
             if (part_first) {

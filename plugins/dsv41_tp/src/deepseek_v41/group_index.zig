@@ -9,7 +9,7 @@ const mlx = kit.mlx;
 const dsv41 = @import("deepseek_v41.zig");
 const batch = @import("batch.zig");
 const dkern = @import("decode/decode.zig");
-const trial = @import("trial.zig");
+const round_forms = @import("round_forms.zig");
 
 const A = mlx.mlx_array;
 const none: A = .{ .ctx = null };
@@ -37,6 +37,9 @@ const Reference = if (@import("builtin").is_test) struct {
 
 /// For tests: the layers whose index work went this way.
 pub var ran: u32 = 0;
+
+/// For tests: the layers whose heads were made in front of the wait for the other rank's picks.
+pub var heads_ran: u32 = 0;
 
 /// The layers with a long user that went this way.
 pub var long_ran: u32 = 0;
@@ -381,10 +384,10 @@ const Layer = struct {
     /// The step's query heads made behind `sent`, this rank's part, so that they run while the other rank's is on its way. Null: those of `all` stand,
     /// which MLX launches behind the wait.
     fn headsBehind(l: *const Layer, sent: A) !?A {
-        if (!trial.enabled(.heads_in_wait, false)) return null;
+        if (!round_forms.on(.heads_in_wait)) return null;
         const qr = l.all.qr orelse return null;
         const heads = try dsv41.headsRoped(l.sc, l.m, l.li, try l.sc.after(qr, sent), try batch.positions(l.sc, l.b.at, null)) orelse return null;
-        trial.note(.heads_in_wait);
+        heads_ran +%= 1;
         return heads;
     }
 

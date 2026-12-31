@@ -13,7 +13,7 @@ const round_forms = @import("deepseek_v41/round_forms.zig");
 const Rig = @import("batch_test.zig").Rig;
 const draft_test = @import("draft_test.zig");
 const pair_test = @import("pair_test.zig");
-const trial = @import("deepseek_v41/trial.zig");
+const batch = @import("deepseek_v41/batch.zig");
 const testing = std.testing;
 
 /// What a run leaves: each step's logits, and each user's state behind it.
@@ -254,21 +254,21 @@ pub fn forms(comptime P: type, comptime pack: anytype) !void {
     _ = try follow(P, &rig, true, .{ .n = 16, .rows = 6 });
 }
 
-/// Rounds of 16 users on a pair that deals their index work out, with the bits of a round's order (`trial.Form.round_order`, `.heads_in_wait`): the numbers
-/// and states of the rounds without them, and each bit ran on both ranks in every round.
+/// Rounds of 16 users on a pair that deals their index work out, with the forms of a round's order (`round_forms.Form.abreast`, `.heads_in_wait`): the numbers
+/// and states of the rounds without them, and each form ran in every round.
 pub fn order(comptime P: type, comptime pack: anytype) !void {
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     const Rounds = struct {
         const n = 16;
         const count = 2;
-        bits: u16,
+        abreast: bool,
+        in_wait: bool,
         /// Hashes by rank, round and user: the logits of the round, then the state behind it.
         logits: [2][count][n]u64 = undefined,
         states: [2][count][n]u64 = undefined,
 
         pub fn run(o: *@This(), rank: usize, m: *P.Model) !void {
             m.ahead.clear();
-            _ = trial.begin(null);
             const c: Case = .{ .n = n };
             for (0..n) |u| {
                 var ids: [64]u32 = undefined;
@@ -276,8 +276,6 @@ pub fn order(comptime P: type, comptime pack: anytype) !void {
                 _ = mlx.mlx_array_free(try P.forward(m, slotOf(u), ids[0..c.length(u)], 0, .last_row, null));
             }
             defer for (0..n) |u| P.table.release_slot.?(m, slotOf(u));
-            try trial.only(o.bits);
-            defer _ = trial.begin(null);
             for (0..count) |t| {
                 var slots: [n]u32 = undefined;
                 var pos: [n]u32 = undefined;
@@ -295,9 +293,11 @@ pub fn order(comptime P: type, comptime pack: anytype) !void {
                     keep[u] = @intCast((u + 2 * t) % (drafts + 1));
                 }
                 const dealt = group_index.shared_ran;
+                const ran = .{ batch.abreast_ran, group_index.heads_ran };
                 try testing.expect(P.drafter.verify_group.?(m, &fs, &outs, n).isOk());
                 try testing.expect(group_index.shared_ran > dealt);
-                try testing.expectEqual(o.bits, trial.observed.took);
+                try testing.expectEqual(o.abreast, batch.abreast_ran != ran[0]);
+                try testing.expectEqual(o.in_wait, group_index.heads_ran != ran[1]);
                 for (&outs, 0..) |*x, u| {
                     const y: mlx.mlx_array = .{ .ctx = x.logits.ctx };
                     defer _ = mlx.mlx_array_free(y);
@@ -315,15 +315,19 @@ pub fn order(comptime P: type, comptime pack: anytype) !void {
     defer pair.close();
     group_index.least_spared = 0;
     defer group_index.least_spared = group_index.least_spared_default;
-    var want: Rounds = .{ .bits = 0 };
+    defer round_forms.use(round_forms.all);
+    const both = round_forms.bit(.abreast) | round_forms.bit(.heads_in_wait);
+    round_forms.use(round_forms.all & ~both);
+    var want: Rounds = .{ .abreast = false, .in_wait = false };
     try pair.settle(&want);
     var bad: usize = 0;
-    for ([_]u16{ trial.bit(.round_order), trial.bit(.heads_in_wait), trial.bit(.round_order) | trial.bit(.heads_in_wait) }) |bits| {
-        errdefer std.debug.print("round order: bits 0x{x}\n", .{bits});
-        var got: Rounds = .{ .bits = bits };
+    for ([_]u16{ round_forms.bit(.abreast), round_forms.bit(.heads_in_wait), both }) |mask| {
+        errdefer std.debug.print("round order: forms 0x{x}\n", .{mask});
+        round_forms.use(round_forms.all & ~both | mask);
+        var got: Rounds = .{ .abreast = round_forms.on(.abreast), .in_wait = round_forms.on(.heads_in_wait) };
         try pair.settle(&got);
         const same = std.meta.eql(want.logits, got.logits) and std.meta.eql(want.states, got.states);
-        if (!same) std.debug.print("round order: bits 0x{x} leave other numbers\n", .{bits});
+        if (!same) std.debug.print("round order: forms 0x{x} leave other numbers\n", .{mask});
         bad += @intFromBool(!same);
     }
     try testing.expectEqual(0, bad);
