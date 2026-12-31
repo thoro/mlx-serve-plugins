@@ -94,6 +94,8 @@ pub const Format = struct {
     many: bool = false,
     /// A pack without loss: the experts' numbers in 12 bits, every other matrix BF16. Goes with `released` and `rounded`.
     lossless: bool = false,
+    /// With `wide`: each matrix has codes of its own. Otherwise two of one shape hold the same, and a layer that reads another's shows nowhere.
+    own: bool = false,
 };
 
 /// BF16 numbers in 12 bits as `tools/cut.py` writes them (`fast/packed12.zig`).
@@ -283,7 +285,7 @@ const Pack = struct {
             var count: u64 = 1;
             for (shape) |n| count *= n;
             const words = try p.a.alloc(u32, @intCast(count * bits / 32));
-            var r: std.Random.SplitMix64 = .init(count);
+            var r: std.Random.SplitMix64 = .init(if (p.format.own) std.hash.Fnv1a_64.hash(name) else count);
             for (words) |*w| w.* = @truncate(r.next() >> 20);
             const scales = try p.a.alloc(f32, @intCast(count / config.group));
             const biases = try p.a.alloc(f32, scales.len);

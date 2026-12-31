@@ -9,7 +9,6 @@ const table = plugin.table;
 const bill = @import("bill.zig");
 const config = @import("../config.zig");
 const trunk = @import("trunk.zig");
-const pieces = @import("pieces.zig");
 const fast = @import("fast/fast.zig");
 const five_test = @import("fast/five_test.zig");
 
@@ -33,7 +32,7 @@ pub const Pair = struct {
     sums: usize = 0,
     gathers: usize = 0,
     /// The rows of each sum, in the order the ranks meet in.
-    widths: [8 * fixture.layers]c_int = undefined,
+    widths: [6 * fixture.layers]c_int = undefined,
     /// The parts the ids are read in; without any, 16 users read them, and two go on from a kept prompt.
     parts: ?[]const c_int = null,
     forwards: usize = 0,
@@ -298,97 +297,6 @@ test "hy41_tp read once: both halves reach the experts together and keep the pro
     for (0..fixture.layers - 1) |i| {
         try testing.expectEqualSlices(c_int, &.{ 48, 42, 48, 42 }, p.widths[before + 4 * i ..][0..4]);
     }
-    try testing.expectEqualSlices(c_int, &.{ 1, 1 }, p.widths[p.sums - 2 .. p.sums]);
-}
-
-/// What a pass of 66 rows behind 23 kept ones and the six steps behind it say on each rank: kept, or with `hold` held to what was kept.
-const Led = struct {
-    var kept: [2][7][]f32 = undefined;
-    var hold = false;
-
-    fn job(b: *Bench) !void {
-        const rank = @intFromBool(b == &Pair.current.ranks[1]);
-        var g = b.g.scope();
-        defer g.deinit();
-        var cache = try reference.newCache();
-        defer cache.deinit();
-        // The driver's forward tells the host's cache calls.
-        _ = try b.numbers();
-        _ = try readPart(b, &g, &cache, 0, 23);
-        for (&kept[rank], 0..) |*to, k| {
-            const x = try readPart(b, &g, &cache, if (k == 0) 23 else 88 + @as(c_int, @intCast(k)), if (k == 0) 66 else 1);
-            const said = mlx.mlx_array_data_float32(x).?[0..mlx.mlx_array_size(x)];
-            if (hold) try testing.expectEqualSlices(f32, to.*, said) else to.* = try std.heap.c_allocator.dupe(f32, said);
-        }
-    }
-
-    fn forget() void {
-        for (kept) |rank| for (rank) |x| std.heap.c_allocator.free(x);
-    }
-};
-
-test "hy41_tp pieces: a pair's prompt pass whose sums cross in pieces says to the last bit what it says with whole ones, and so do six steps behind it" {
-    var p: Pair = .{};
-    try p.open(.{ .bits = 4, .drafts = true }, null);
-    defer p.close();
-    const own = pieces.tile;
-    defer pieces.tile = own;
-    defer pieces.least = null;
-    defer Led.hold = false;
-    pieces.tile = 4;
-    p.job = &Led.job;
-    try p.both();
-    defer Led.forget();
-    const whole = p.sums;
-    Led.hold = true;
-    // The kept start of 23 rows is one piece each time.
-    for ([_]c_int{ 33, 22, 16 }, 2..) |least, n| {
-        pieces.least = least;
-        const was = pieces.passes;
-        try p.both();
-        try testing.expectEqual(was + 2, pieces.passes);
-        // Of the last layer one row goes on.
-        try testing.expectEqual(whole + (n - 1) * (2 * fixture.layers - 2), p.sums);
-    }
-    pieces.least = 45;
-    p.job = &Halved(0, 90, 0).alone;
-    try p.both();
-    const before = 2 * fixture.layers;
-    try testing.expectEqual(before + 4 * (fixture.layers - 1) + 2, p.sums);
-    for (0..fixture.layers - 1) |i| try testing.expectEqualSlices(c_int, &.{ 44, 46, 44, 46 }, p.widths[before + 4 * i ..][0..4]);
-    try testing.expectEqualSlices(c_int, &.{ 1, 1 }, p.widths[p.sums - 2 .. p.sums]);
-}
-
-test "hy41_tp pieces: the first of two joint halves sends its sums in two pieces, with the index still shared, and keeps the prompt and six following rows bit for bit" {
-    var p: Pair = .{};
-    try p.open(.{ .bits = 4, .drafts = true }, null);
-    defer p.close();
-    const own = .{ trunk.halves, pieces.tile };
-    defer {
-        trunk.halves, pieces.tile = own;
-        pieces.half_least = null;
-    }
-    trunk.halves = .{ .from = 64, .tile = 4, .index_from = 20 };
-    pieces.tile = 4;
-    // The first forward alone asks for the other rank's forms, one gather more.
-    p.job = &Halved(20, 64, 32).job;
-    try p.both();
-    const sums, const gathers = .{ p.sums, p.gathers - 1 };
-    pieces.half_least = 16;
-    const cut, const whole = .{ pieces.halves, pieces.passes };
-    inline for (.{ .{ 20, 64, 32 }, .{ 23, 66, 33 } }) |x| {
-        p.job = &Halved(x[0], x[1], x[2]).job;
-        try p.both();
-        // One sum more for each of the first half's, which has none in the last layer.
-        try testing.expectEqual(sums + 2 * (fixture.layers - 1), p.sums);
-        try testing.expectEqual(gathers, p.gathers);
-    }
-    try testing.expectEqual(cut + 2 * 2, pieces.halves);
-    try testing.expectEqual(whole, pieces.passes);
-    p.job = &Halved(0, 90, 0).alone;
-    try p.both();
-    const before = 2 * fixture.layers;
-    for (0..fixture.layers - 1) |i| try testing.expectEqualSlices(c_int, &.{ 24, 24, 42, 24, 24, 42 }, p.widths[before + 6 * i ..][0..6]);
     try testing.expectEqualSlices(c_int, &.{ 1, 1 }, p.widths[p.sums - 2 .. p.sums]);
 }
 

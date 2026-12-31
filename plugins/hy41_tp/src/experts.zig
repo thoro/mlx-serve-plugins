@@ -6,7 +6,6 @@ const kit = @import("mlx_serve");
 const fast = @import("fast/fast.zig");
 const declined = @import("declined.zig");
 const forms = @import("forms.zig");
-const pieces = @import("pieces.zig");
 const Rows = @import("rows.zig").Rows;
 const weights = @import("weights.zig");
 const Config = @import("../config.zig").Config;
@@ -135,30 +134,20 @@ fn wayAt(m: *const Experts, w: *const fast.experts.Weights, ready: bool, rows: c
 pub var watch: ?*const fn (A) anyerror!void = null;
 
 pub fn experts(g: *Graph, cfg: *const Config, m: *const Experts, x: A, batch: *const Rows) !A {
-    return (try expertsIn(g, cfg, m, x, batch, &.{}))[0];
-}
-
-/// `experts` in `cut`'s pieces, its last product too where the fast path makes it. A rank that declines that path cuts the finished rows: the
-/// ranks' sums must stay the same ones.
-pub fn expertsIn(g: *Graph, cfg: *const Config, m: *const Experts, x: A, batch: *const Rows, cut: *const pieces.Cut) ![pieces.most]A {
     const apart = batch.users == batch.tokens.len;
     const to = try route(g, cfg, m, x, batch.large);
     if (watch) |f| try f(to.ids);
     if (m.lossless) |*banks| {
         const in = try fast.experts.front(g, try m.latent.times(g, x), try m.shared.times(g, x), to);
-        if (try fast.expert12.joined(g, banks, in.low, in.beside, in.to, apart, cfg.swiglu_limit)) |sum| {
-            if (cut.n == 1) if (try m.close.codes().ringing(g, sum)) |y| return cut.parts(g, y);
-            return cut.times(g, &m.close, sum);
-        }
+        if (try fast.expert12.joined(g, banks, in.low, in.beside, in.to, apart, cfg.swiglu_limit)) |sum|
+            return try m.close.codes().ringing(g, sum) orelse try m.close.times(g, sum);
         declined.note(.experts, fast.expert12.refusal(g.s, banks, in.low, in.to.ids, in.to.weights));
-        return cut.parts(g, try unpacked(g, cfg, m, banks, x, &in));
+        return unpacked(g, cfg, m, banks, x, &in);
     }
     const w = m.codes(cfg.swiglu_limit);
-    if (cut.n > 1) {
-        if (try fast.experts.beforeClose(g, &w, x, to, apart)) |sum| return cut.times(g, &m.close, sum);
-    } else if (try fast.experts.half(g, &w, x, to, apart)) |y| return cut.parts(g, y);
+    if (try fast.experts.half(g, &w, x, to, apart)) |y| return y;
     declined.note(.experts, fast.experts.refusal(g.s, &w, x, to.ids, to.weights));
-    if (!m.blocks_only) return cut.parts(g, try picked(g, cfg, m, x, to, null));
+    if (!m.blocks_only) return picked(g, cfg, m, x, to, null);
 
     // MLX gathers accept only ordinary rows. Finish this layer here, before another inverse can be queued.
     var tmp = g.scope();
@@ -168,7 +157,7 @@ pub fn expertsIn(g: *Graph, cfg: *const Config, m: *const Experts, x: A, batch: 
     native.down = try rowsOf(&tmp, m.down);
     const y = try picked(&tmp, cfg, &native, x, to, null);
     try kit.mlx_ops.eval(y);
-    return cut.parts(g, try g.keep(y));
+    return g.keep(y);
 }
 
 /// `picked` with the BF16 numbers of a pack without loss: those of the picked experts while they are fewer than all. Where all are made, 3.6 GB in the

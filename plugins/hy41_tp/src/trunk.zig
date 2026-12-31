@@ -13,7 +13,6 @@ const attn = @import("attention.zig");
 const indexer = @import("indexer.zig");
 const ff = @import("experts.zig");
 const read_trial = @import("read_once.zig");
-const pieces = @import("pieces.zig");
 const engram = @import("engram.zig");
 const drafter = @import("drafter.zig");
 const config = @import("../config.zig");
@@ -119,7 +118,6 @@ pub const Trunk = struct {
             var b: Flow = try .init(g, w, &r, &ctx_b, rows_b, none, try all.part(g, cut, n), .hops);
             defer b.deinit();
             var sent: Sent = .{};
-            if (once) try a.split(.ofHalf(cut));
             // One half's sum crosses the link while the GPU has a part of the other half's work.
             for (0..w.layers.len) |i| {
                 const last = i + 1 == w.layers.len;
@@ -149,7 +147,6 @@ pub const Trunk = struct {
                 try f.begin(b);
                 return .{};
             }
-            if (last_row and counts.len == 0 and submits and c.tp.active() and begun == null and r.capture_layers.len == 0) try f.split(.of(n));
             const first = if (begun) |b| b.layers else 0;
             if (begun) |b| try f.goOn(b);
             var late = begun;
@@ -175,11 +172,6 @@ pub const Trunk = struct {
                     forms.pass(wide);
                     continue;
                 };
-                if (f.cut.n > 1) {
-                    // Its sums are on their way.
-                    try sent.wait(g, i, f.more[f.cut.n - 2].y);
-                    continue;
-                }
                 if (!submits or !handsOver(wide, i - first)) continue;
                 forms.ran(.handed, wide);
                 // A sum handed over by itself is waited for as MLX does. So the launch that reads it goes too, which the next layer builds first. Not
@@ -301,13 +293,9 @@ const Flow = struct {
     made_early: [engram.most_early]A = @splat(.{}),
     silent: A,
     dt: kit.mlx_ops.Dtype,
-    /// What becomes of the GPU's time while a sum is on the link: it waits, it reads what it needs next, or it has other rows' work, the other
-    /// half's or only the next piece's.
-    link: enum { waits, reads, hops, pieces },
+    /// What becomes of the GPU's time while a sum is on the link: it waits, it reads what it needs next, or it has other rows' work.
+    link: enum { waits, reads, hops },
     x: streams.Streams,
-    /// The pieces the rows' sums cross in; `x` is the first one's, `more` the others'.
-    cut: pieces.Cut = .{},
-    more: [pieces.most - 1]streams.Streams = undefined,
     /// Takes what each layer's cache takes.
     made: ?*start.Begun = null,
     /// The next layer hands over what is built once it has the launch that reads the last sum; `late`, whose rows are written then.
@@ -372,7 +360,7 @@ const Flow = struct {
         if (n == was.tokens.len) return null;
         const now = try was.leading(g, counts);
         errdefer now.deinit(g);
-        try f.pass(0, .{ .h = try was.leadingOf(g, f.x.h, 0, counts), .gates = try was.leadingOf(g, f.x.gates, 0, counts), .y = try was.leadingOf(g, f.x.y, 0, counts), .norm = f.x.norm });
+        try f.pass(.{ .h = try was.leadingOf(g, f.x.h, 0, counts), .gates = try was.leadingOf(g, f.x.gates, 0, counts), .y = try was.leadingOf(g, f.x.y, 0, counts), .norm = f.x.norm });
         f.beside.ids = try was.leadingOf(g, f.beside.ids, 0, counts);
         if (f.w.layers[0].attention.index != null) f.beside.index[0] = try was.leadingOf(g, f.beside.index[0], 0, counts);
         f.silent = try was.leadingOf(g, f.silent, 0, counts);
@@ -397,7 +385,7 @@ const Flow = struct {
             if (o.*) |old| _ = mlx.mlx_array_free(old);
             o.* = f.g.escape(x);
         };
-        try f.pass(0, b.x);
+        try f.pass(b.x);
     }
 
     /// Writes the rows that `b`'s layers read into their caches for good: with `now`, of the layers built so far, in one hand-over, or with
@@ -421,7 +409,7 @@ const Flow = struct {
                 @memcpy(all[0..at], xs);
                 try kit.mlx_ops.asyncMany(all[0..n]);
             },
-            .last => try f.pass(0, .{ .h = f.x.h, .gates = f.x.gates, .y = try facts.after(&lg, f.x.y, all[0..n]), .norm = f.x.norm }),
+            .last => try f.pass(.{ .h = f.x.h, .gates = f.x.gates, .y = try facts.after(&lg, f.x.y, all[0..n]), .norm = f.x.norm }),
         }
     }
 
@@ -454,46 +442,8 @@ const Flow = struct {
         return engram.rowOf(lg, t, try lg.reshape(try lg.sliceAxis(f.found, 0, n, n + 1), shape(f.found)[1..]), f.dt);
     }
 
-    /// From here to the last layer's attention, which goes on with one row, the sums cross in `cut`'s pieces.
-    fn split(f: *Flow, cut: pieces.Cut) !void {
-        if (cut.n == 1) return;
-        const h = try cut.parts(f.g, f.x.h);
-        for (f.more[0 .. cut.n - 1], h[1..cut.n]) |*x, own| x.* = try streams.settled(f.g, own, f.dt);
-        try f.pass(0, try streams.settled(f.g, h[0], f.dt));
-        f.cut = cut;
-        if (f.link == .hops) {
-            pieces.halves += 1;
-            return;
-        }
-        f.link = .pieces;
-        pieces.passes += 1;
-    }
-
-    fn states(f: *const Flow) [pieces.most]streams.Streams {
-        return .{f.x} ++ f.more;
-    }
-
-    /// `streams.enter` of each piece. The first one's `x` is all rows'.
-    fn enter(f: *const Flow, lg: *Graph, xs: *const [pieces.most]streams.Streams, site: *const streams.Site) ![pieces.most]fast.hc.Entered {
-        const eps = streams.epsOf(f.w.cfg);
-        const n = f.cut.n;
-        var of: [pieces.most]fast.hc.Entered = undefined;
-        var rows: [pieces.most]A = undefined;
-        for (xs[0..n], of[0..n], rows[0..n]) |state, *e, *x| {
-            var own = state;
-            own.large = f.rows.large;
-            if (n > 1) own.pass = @intCast(f.rows.tokens.len);
-            e.* = try streams.enter(lg, own, site, eps);
-            x.* = e.x;
-            // Before a reader of the next piece's sum can make the GPU wait for it.
-            if (n > 1) try kit.mlx_ops.asyncMany(&.{e.x});
-        }
-        if (n > 1) of[0].x = try lg.concat(rows[0..n], 0);
-        return of;
-    }
-
     /// The row layer `i`'s attention reads, with what the layer keeps of all rows in the caches.
-    fn append(f: *Flow, lg: *Graph, i: usize) !struct { of: [pieces.most]fast.hc.Entered, held: attn.Held } {
+    fn append(f: *Flow, lg: *Graph, i: usize) !struct { a: fast.hc.Entered, held: attn.Held } {
         const cfg = f.w.cfg;
         const l = &f.w.layers[i];
         const eps = streams.epsOf(cfg);
@@ -501,23 +451,19 @@ const Flow = struct {
         f.c.layer = @intCast(i);
         // A table's launch waits itself for one row's sum, not for more.
         if (f.rows.tokens.len != 1) for (f.w.tables) |*t| if (t.at == i) try f.land();
-        var states_now = f.states();
+        var h = f.x;
         for (f.w.tables, 0..) |*t, k| if (t.at == i) {
             const row = try f.tableRow(lg, t, k);
-            for (states_now[0..f.cut.n], 0..) |*h, p| {
-                const sum_now = try engram.settledWith(lg, t, h.*, try f.cut.part(lg, row, p), &f.made_early, try f.cut.part(lg, f.silent, p), eps, f.c.mode == .prefill);
-                h.* = try streams.settled(lg, sum_now, f.dt);
-            }
+            h = try streams.settled(lg, try engram.settledWith(lg, t, h, row, &f.made_early, f.silent, eps, f.c.mode == .prefill), f.dt);
             for (&f.made_early) |*y| if (y.ctx != null) {
                 products_early += 1;
                 f.g.drop(y.*);
                 y.* = .{};
             };
         };
-        states_now[0].large = f.rows.large;
-        var early = try attn.begin(cfg, &l.attention, lg, &f.rows, states_now[0], &l.attn_site, eps);
-        var of = if (early) |*e| .{e.first.a} ++ @as([pieces.most - 1]fast.hc.Entered, undefined) else try f.enter(lg, &states_now, &l.attn_site);
-        const a = &of[0];
+        h.large = f.rows.large;
+        var early = try attn.begin(cfg, &l.attention, lg, &f.rows, h, &l.attn_site, eps);
+        var a = if (early) |*e| e.first.a else try streams.enter(lg, h, &l.attn_site, eps);
         if (f.due) |due| {
             f.due = null;
             var all: [most_first]A = undefined;
@@ -553,7 +499,7 @@ const Flow = struct {
         if (f.made) |b| for (&b.row[i], held.row) |*o, x| {
             o.* = lg.escape(x);
         };
-        return .{ .of = of, .held = held };
+        return .{ .a = a, .held = held };
     }
 
     /// Layer `i`'s attention; `f.x` is then what its feed-forward part begins with. `tail`: for the last row alone.
@@ -562,55 +508,48 @@ const Flow = struct {
         const l = &f.w.layers[i];
         const in = try f.append(lg, i);
         defer in.held.deinit();
-        var of = in.of;
-        const x = &of[0].x;
+        var a = in.a;
         if (!tail) forms.ran(.layers, f.rows.tokens.len);
         if (tail) {
             f.rows = try f.rows.last(f.g);
-            const end = of[f.cut.n - 1];
-            of[0] = .{ .x = try facts.lastOf(lg, x.*), .h = try facts.lastOf(lg, end.h), .gates = try facts.lastOf(lg, end.gates) };
-            for (f.more[0 .. f.cut.n - 1]) |o| for ([_]A{ o.h, o.gates, o.y }) |old| f.g.drop(old);
-            f.cut = .{};
+            a = .{ .x = try facts.lastOf(lg, a.x), .h = try facts.lastOf(lg, a.h), .gates = try facts.lastOf(lg, a.gates) };
         }
         var picked: ?A = null;
         // Use the start of the entire pass for both halves. A tail reads only the last token.
-        const share = f.link == .hops and !tail and f.r.positions[0] >= halves.index_from;
-        const own = try attn.attention(cfg, &l.attention, lg, &f.rows, &in.held, x.*, &picked, share, &f.cut);
-        const next: ?[3]A = switch (l.mlp) {
+        const share = !tail and if (f.link == .hops) f.r.positions[0] >= halves.index_from else f.c.tp.active() and indexer.sharesRound(&f.rows);
+        const read = try f.sum(lg, try attn.attention(cfg, &l.attention, lg, &f.rows, &in.held, a.x, &picked, share), a.made(), switch (l.mlp) {
             .dense => null,
-            .experts => |*e| e.next(lg, x.*, &f.rows),
-        };
-        for (own[0..f.cut.n], of[0..f.cut.n], 0..) |part, *a, k| {
-            const y = try f.sum(lg, part, a.made(), next);
-            try f.pass(k, .{ .h = a.h, .gates = a.gates, .y = y, .norm = l.attn_out, .waits = f.waits(), .own = a.own });
-        }
+            .experts => |*e| e.next(lg, a.x, &f.rows),
+        });
         if (f.w.side) |side| if (picked) |p| if (std.mem.indexOfScalar(u32, side.layers, f.c.layer)) |k| {
             const to = side.picks;
             if (to[k]) |old| _ = mlx.mlx_array_free(old);
             to[k] = lg.escape(p);
         };
+        try f.pass(.{ .h = a.h, .gates = a.gates, .y = read, .norm = l.attn_out, .waits = f.waits(), .own = a.own });
     }
 
     fn feedForwardIn(f: *Flow, lg: *Graph, i: usize) !void {
         const cfg = f.w.cfg;
         const l = &f.w.layers[i];
-        var of = try f.enter(lg, &f.states(), &l.mlp_site);
-        const x = &of[0].x;
-        x.* = try f.withProduct(lg, i, 1, x.*);
+        const eps = streams.epsOf(cfg);
+        f.x.large = f.rows.large;
+        var m = try streams.enter(lg, f.x, &l.mlp_site, eps);
+        m.x = try f.withProduct(lg, i, 1, m.x);
         const own = switch (l.mlp) {
-            .dense => |*d| try f.cut.parts(lg, try ff.dense(lg, d, x.*)),
-            .experts => |*e| try ff.expertsIn(lg, cfg, e, x.*, &f.rows, &f.cut),
+            .dense => |*d| try ff.dense(lg, d, m.x),
+            .experts => |*e| try ff.experts(lg, cfg, e, m.x, &f.rows),
         };
-        for (own[0..f.cut.n], of[0..f.cut.n], 0..) |part, m, k| try f.fedBy(lg, i, k, m, part);
+        try f.fedBy(lg, i, m, own);
     }
 
-    /// The feed-forward part's `own` becomes layer `i`'s end, for piece `k` of the rows.
-    fn fedBy(f: *Flow, lg: *Graph, i: usize, k: usize, m: fast.hc.Entered, own: A) !void {
+    /// The feed-forward part's `own` becomes layer `i`'s end.
+    fn fedBy(f: *Flow, lg: *Graph, i: usize, m: fast.hc.Entered, own: A) !void {
         const cfg = f.w.cfg;
         const l = &f.w.layers[i];
         const y = try f.sum(lg, own, m.made(), if (i + 1 == f.w.layers.len) null else f.w.layers[i + 1].attention.next(f.rows.tokens.len));
         const captured = std.mem.indexOfScalar(u32, f.r.capture_layers, @intCast(i)) != null;
-        try f.pass(k, .{ .h = m.h, .gates = m.gates, .y = y, .norm = l.mlp_out, .waits = f.waits(), .own = m.own and !captured });
+        try f.pass(.{ .h = m.h, .gates = m.gates, .y = y, .norm = l.mlp_out, .waits = f.waits(), .own = m.own and !captured });
         if (captured) {
             try f.r.capture(f.g, @intCast(i), try lg.reshape(try streams.settle(lg, f.x, streams.epsOf(cfg)), &.{ f.r.slots, f.r.rows, @intCast(cfg.hc_mult), @intCast(cfg.hidden_size) }));
         }
@@ -642,14 +581,17 @@ const Flow = struct {
         var g = a.g.scope();
         defer g.deinit();
         const cfg = a.w.cfg;
-        const first = try a.enter(&g, &a.states(), &layer.mlp_site);
-        const second = (try b.enter(&g, &b.states(), &layer.mlp_site))[0];
-        const own: read_trial.Both = try read_trial.products(&g, cfg, experts, first[0].x, second.x, &a.cut) orelse .{
-            .first = try ff.expertsIn(&g, cfg, experts, first[0].x, &a.rows, &a.cut),
-            .second = try ff.experts(&g, cfg, experts, second.x, &b.rows),
+        const eps = streams.epsOf(cfg);
+        const first = try streams.enter(&g, a.x, &layer.mlp_site, eps);
+        const second = try streams.enter(&g, b.x, &layer.mlp_site, eps);
+        const own = try read_trial.products(&g, cfg, experts, first.x, second.x) orelse [2]A{
+            try ff.experts(&g, cfg, experts, first.x, &a.rows),
+            try ff.experts(&g, cfg, experts, second.x, &b.rows),
         };
-        for (own.first[0..a.cut.n], first[0..a.cut.n], 0..) |part, m, k| try a.fedBy(&g, i, k, m, part);
-        try b.fedBy(&g, i, 0, second, own.second);
+        for ([_]*Flow{ a, b }, [_]fast.hc.Entered{ first, second }, own) |flow, m, part| {
+            const y = try flow.sum(&g, part, m.h, null);
+            try flow.pass(.{ .h = m.h, .gates = m.gates, .y = y, .norm = layer.mlp_out, .own = m.own });
+        }
     }
 
     /// Layer `i` as far as its caches. The rows go no further.
@@ -660,11 +602,10 @@ const Flow = struct {
         in.held.deinit();
     }
 
-    /// `x` becomes the state of the rows' piece `k`, and nothing holds the state before.
-    fn pass(f: *Flow, k: usize, x: streams.Streams) !void {
-        const at = if (k == 0) &f.x else &f.more[k - 1];
-        const old = at.*;
-        at.* = .{ .h = try f.g.keep(x.h), .gates = try f.g.keep(x.gates), .y = try f.g.keep(x.y), .norm = x.norm, .waits = x.waits, .own = x.own };
+    /// `x` becomes the rows' state, and nothing holds the state before.
+    fn pass(f: *Flow, x: streams.Streams) !void {
+        const old = f.x;
+        f.x = .{ .h = try f.g.keep(x.h), .gates = try f.g.keep(x.gates), .y = try f.g.keep(x.y), .norm = x.norm, .waits = x.waits, .own = x.own };
         for ([_]A{ old.h, old.gates, old.y }) |o| f.g.drop(o);
     }
 
@@ -687,7 +628,7 @@ const Flow = struct {
     fn sum(f: *const Flow, g: *Graph, part: A, own: A, next: ?[3]A) !A {
         if (!f.c.tp.active()) return part;
         const full = try f.c.tp.allSum(g, part);
-        if (f.link == .hops or f.link == .pieces) return facts.hop(g, full);
+        if (f.link == .hops) return facts.hop(g, full);
         if (f.waits()) {
             fast.waits.used.sums += 1;
             return full;

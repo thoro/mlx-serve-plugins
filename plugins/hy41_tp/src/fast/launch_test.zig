@@ -4,7 +4,6 @@ const std = @import("std");
 const kit = @import("mlx_serve");
 const l = @import("launch.zig");
 const tk = @import("testkit.zig");
-const pieces = @import("../pieces.zig");
 
 const t = std.testing;
 const lane = kit.blocks.qmm.lane_qmm;
@@ -101,35 +100,6 @@ test "hy41_tp gpu products: a few rows are as near to the true ones as by the ki
     }
     errdefer std.debug.print("{d} of {d} words differ from the kit's\n", .{ others, all });
     try t.expect(others * 500 < all);
-}
-
-test "hy41_tp gpu products: those of a prompt's pieces have the words of the whole pass's" {
-    try tk.needNax();
-    defer pieces.least = null;
-    pieces.least = pieces.trial_least;
-    var h = tk.Host.init(17);
-    defer h.deinit();
-    const most = 959;
-    for ([_][2]c_int{ products.o_proj, products.o_proj_indexed, products.experts_out_and_shared_down }) |s| {
-        const n: usize, const k: usize = .{ @intCast(s[0]), @intCast(s[1]) };
-        var g = l.Graph.init(t.allocator, tk.stream());
-        defer g.deinit();
-        const p = try (try h.matrix(n, k, 8, 0.05)).arrays(&g, &.{s[0]});
-        const x = try tk.bf16Array(&g, try h.normal(most * k, 1), &.{ most, s[1] });
-        for ([_]c_int{ 384, 385, 500, 640, most }) |rows| {
-            const in = try g.sliceAxis(x, 0, 0, rows);
-            const cut: pieces.Cut = .of(rows);
-            const whole = try tk.words(&g, try p.times(&g, in, 8));
-            var differ: usize = 0;
-            for (0..cut.n) |i| {
-                const words = try tk.words(&g, try p.times(&g, try cut.part(&g, in, i), 8));
-                for (words, whole[@as(usize, @intCast(cut.at[i])) * n ..][0..words.len]) |a, b| differ += @intFromBool(a != b);
-            }
-            errdefer std.debug.print("{d} x {d}, {d} rows in {d} pieces: {d} of {d} words differ\n", .{ n, k, rows, cut.n, differ, whole.len });
-            try t.expect(cut.n > 1);
-            try t.expectEqual(0, differ);
-        }
-    }
 }
 
 test "hy41_tp products: MLX takes wide outputs from 28 rows and all products beyond the lane limit" {

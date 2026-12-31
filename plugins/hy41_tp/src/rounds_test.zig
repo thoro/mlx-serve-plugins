@@ -14,6 +14,7 @@ const launch = @import("fast/launch.zig");
 const five_test = @import("fast/five_test.zig");
 const trunk = @import("trunk.zig");
 const Pair = @import("pair_test.zig").Pair;
+const indexer = @import("indexer.zig");
 
 const abi = kit.abi.plugin;
 const mlx = kit.mlx;
@@ -356,6 +357,9 @@ const Call = struct {
     reads: ?u32 = null,
 };
 
+/// What `open` sets `indexer.round_least` to. A model's first forward takes back what a trial has set.
+var shared_picks: ?usize = null;
+
 const everyone = blk: {
     var out: [prompts.len]usize = undefined;
     for (&out, 0..) |*u, i| u.* = i;
@@ -431,6 +435,7 @@ fn open(r: *Run, b: *Bench, users: usize, most: usize) !void {
     // Rank 1 is less sure of the same drafts: how many rows a round reads must be rank 0's to say.
     if (tp.rank == 1) d.sure[0] = try b.g.mulScalar(d.sure[0], 0.2);
 
+    if (shared_picks) |n| indexer.round_least = n;
     var mask: [words]bool = @splat(false);
     mask[banned] = true;
     r.* = .{ .b = b, .m = m, .mask = try b.g.fromSlice(bool, &mask, &.{words}), .users = users };
@@ -1412,6 +1417,22 @@ test "hy41_tp: two ranks run the same draft rounds of 17, 24 and 32 requests tha
     try p.open(.{ .drafts = true }, null);
     defer p.close();
     try p.both();
+}
+
+test "hy41_tp index share: so do they with each round's picks shared by the ranks" {
+    defer {
+        shared_picks = null;
+        indexer.round_least = null;
+    }
+    shared_picks = 1;
+    const was = indexer.round_shares;
+    var p: Pair = .{ .job = &crowd };
+    try p.open(.{ .drafts = true }, null);
+    defer p.close();
+    try p.both();
+    errdefer std.debug.print("\nerror: SHARES: {d} index layers of rounds\n", .{indexer.round_shares - was});
+    // Eleven rounds of several requests on each rank, with at least one indexed layer.
+    try testing.expect(indexer.round_shares >= was + 2 * 11);
 }
 
 /// Rounds of 5, 17 and 32 requests, texts with picks among them. What is begun behind each must be what the drafter guesses for one alone.

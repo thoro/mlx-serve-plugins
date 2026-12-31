@@ -168,19 +168,20 @@ fn some(g: *l.Graph, w: *const experts.Weights, h: []const f32, ids: []const u32
     return tk.words(g, (try experts.half(g, w, x, .{ .ids = picked, .weights = by }, apart)) orelse return error.Declined);
 }
 
-/// `m` times the rows of `x` in calls of no more than the kit's kernel takes.
+/// `m` times the rows of `x` by the kit's kernel, whatever a round of so many rows has, in calls of no more than it takes.
 fn parted(g: *l.Graph, m: l.Packed, x: l.Array) !l.Array {
     const r = kit.mlx_ops.shape(x)[0];
     const calls = @divTrunc(r - 1, kit.blocks.qmm.lane_qmm.MAX_ROWS) + 1;
     var out: [4]l.Array = undefined;
     for (out[0..@intCast(calls)], 0..) |*o, i| {
         const at: c_int = @intCast(i);
-        o.* = try m.times(g, try g.sliceAxis(x, 0, @divTrunc(at * r, calls), @divTrunc((at + 1) * r, calls)), 8);
+        const some_rows = try g.sliceAxis(x, 0, @divTrunc(at * r, calls), @divTrunc((at + 1) * r, calls));
+        o.* = try g.adopt((try kit.blocks.qmm.lane_qmm.qmm(some_rows, m.w, m.scales, m.biases, 8, l.Packed.group, g.s)) orelse return error.Declined);
     }
     return g.concat(out[0..@intCast(calls)], 0);
 }
 
-/// The words of `half` for all rows, its three products cut into calls, so that the kit's kernel takes them at any number of rows.
+/// The words of `half` for all rows, its three products by the kit's kernel.
 fn inCalls(g: *l.Graph, w: *const experts.Weights, h: []const f32, ids: []const u32, wts: []const f32, rows: usize) ![]const u16 {
     const r: c_int = @intCast(rows);
     const x = try tk.bf16Array(g, h, &.{ r, hidden });
@@ -189,6 +190,11 @@ fn inCalls(g: *l.Graph, w: *const experts.Weights, h: []const f32, ids: []const 
     const sum = (try experts.joined(g, w, try parted(g, w.latent, x), try parted(g, w.shared, x), .{ .ids = picked, .weights = by }, false)) orelse return error.Declined;
     return tk.words(g, try parted(g, w.close, sum));
 }
+
+/// The fewest rows whose products all come from the kit's kernel. Fewer have kernels of their own.
+const least = @max(few_forms.most_rows, experts.vector_rows) + 1;
+/// How much further from the true sums than the kit's products those may be that MLX makes, which rounds their weights to BF16 first.
+const mlx_further = 1.3;
 
 fn check(b: *Block, rows: usize, among: u32, look: []const usize) !void {
     var g = l.Graph.init(t.allocator, tk.stream());
@@ -215,9 +221,21 @@ fn check(b: *Block, rows: usize, among: u32, look: []const usize) !void {
         }
     }
     const got = try some(&g, &w, h, ids, wts, 0, rows, false);
-    // Past the rows the kit's kernel takes, MLX makes the three products and rounds their weights to BF16 first: `got` then has other words.
-    // The plugin's own kernels promise the same ones there too, which shows once the kit's kernel multiplies, in several calls.
-    const by_kit = if (decode and rows > kit.blocks.qmm.lane_qmm.MAX_ROWS) try inCalls(&g, &w, h, ids, wts, rows) else got;
+    // From 28 rows on MLX makes the last product, past 128 all three: `got` then has other words than a row among few. The plugin's own kernels
+    // promise the same ones there too, which shows once the kit's kernel multiplies.
+    const by_mlx = decode and rows >= l.mlx_wide;
+    const by_kit = if (by_mlx) try inCalls(&g, &w, h, ids, wts, rows) else got;
+    // The planted fault: the last product's scales with two of their seven bits cut off.
+    var blunt = w;
+    if (by_mlx) {
+        var close = b.close;
+        close.scales = try b.host.alloc(f32, b.close.scales.len);
+        for (close.scales, b.close.scales) |*o, s| o.* = @bitCast(@as(u32, @bitCast(s)) & 0xfffc0000);
+        blunt.close = try close.arrays(&g, &.{hidden});
+    }
+    const bad = if (by_mlx) try some(&g, &blunt, h, ids, wts, 0, rows, false) else got;
+    var further: [2]f64 = .{ 0, std.math.inf(f64) };
+    defer if (by_mlx) std.debug.print("[experts] {d} bits, {d} rows: by MLX up to {d:.3} times as far as by the kit, with blunt scales from {d:.3}\n", .{ b.bits, rows, further[0], further[1] });
     for (look) |i| {
         var want: [hidden]f64 = undefined;
         b.want(h[i * hidden ..][0..hidden], ids[i * topk ..][0..topk], wts[i * topk ..][0..topk], &want);
@@ -225,8 +243,13 @@ fn check(b: *Block, rows: usize, among: u32, look: []const usize) !void {
         if (d > 0.012) std.debug.print("{d} bits, row {d} of {d}: distance {d:.5}\n", .{ b.bits, i, rows, d });
         try t.expect(d <= 0.012);
         if (!decode) continue;
+        if (by_mlx) {
+            const kits = tk.distance(by_kit[i * hidden ..][0..hidden], &want);
+            further[0] = @max(further[0], d / kits);
+            further[1] = @min(further[1], tk.distance(bad[i * hidden ..][0..hidden], &want) / kits);
+            try t.expect(further[0] < mlx_further and further[1] > mlx_further);
+        }
         // From here on the same kernels multiply in `by_kit`, so a row's words are the same.
-        const least = @max(l.Packed.few, experts.vector_rows) + 1;
         if (rows > least) {
             const from = @min(i, rows - least);
             const fewer = try some(&g, &w, h, ids, wts, from, least, false);
@@ -443,7 +466,7 @@ test "hy41_tp gpu experts: 5, 6 and 8 bits" {
     for ([_]u4{ 5, 6, 8 }) |bits| {
         var b = try Block.init(bits);
         defer b.host.deinit();
-        try check(&b, 9, 20, &.{ 0, 8 });
+        try check(&b, 12, 20, &.{ 0, 11 });
     }
 }
 

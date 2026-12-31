@@ -374,6 +374,19 @@ pub fn newCache() !driver.Cache {
     return .init(gpa, fixture.layers);
 }
 
+/// Gives `to` the rows that `from` holds of the first `layers`, in `dt` or as they are: numbers of its own, for no cache may write into another's.
+pub fn copyRows(g: *ops.Graph, to: *driver.Cache, from: *const driver.Cache, layers: usize, dt: ?ops.Dtype) !void {
+    for (to.kv.entries[0..layers], from.kv.entries[0..layers]) |*o, *e| {
+        try testing.expectEqual(e.base, o.base);
+        for ([_]*A{ &o.keys, &o.values }, [_]A{ e.keys, e.values }) |own, v| {
+            try testing.expectEqualSlices(c_int, ops.shape(v), ops.shape(own.*));
+            const copy = try g.contiguous(try g.astype(try g.addScalar(try g.astype(v, .float32), 0), dt orelse ops.dtype(v)));
+            try ops.eval(copy);
+            try mlx.check(mlx.mlx_array_set(own, copy));
+        }
+    }
+}
+
 pub fn expectRow(g: *ops.Graph, got: A, want: A, what: []const u8, layer: usize, row: i32) !void {
     try testing.expectEqualSlices(c_int, ops.shape(want), ops.shape(got));
     const far = try g.max(try g.reshape(try g.abs(try g.sub(got, want)), &.{-1}), 0, false);
@@ -1310,16 +1323,7 @@ const Nearer = struct {
     fn level(x: *Nearer) !void {
         var g = x.b[0].g.scope();
         defer g.deinit();
-        for (x.caches[1..], [_]ops.Dtype{ .bfloat16, .float32 }) |*c, dt| for (c.kv.entries[0..x.layers], x.caches[0].kv.entries[0..x.layers]) |*to, *from| {
-            try testing.expectEqual(from.base, to.base);
-            for ([_]*A{ &to.keys, &to.values }, [_]A{ from.keys, from.values }) |o, v| {
-                try testing.expectEqualSlices(c_int, ops.shape(v), ops.shape(o.*));
-                // Numbers of its own: no cache may write into another's.
-                const own = try g.contiguous(try g.astype(try g.addScalar(try g.astype(v, .float32), 0), dt));
-                try ops.eval(own);
-                try mlx.check(mlx.mlx_array_set(o, own));
-            }
-        };
+        for (x.caches[1..], [_]ops.Dtype{ .bfloat16, .float32 }) |*c, dt| try copyRows(&g, c, &x.caches[0], x.layers, dt);
     }
 
     fn step(x: *Nearer, g: *ops.Graph, which: usize, id: i32) !Seen {

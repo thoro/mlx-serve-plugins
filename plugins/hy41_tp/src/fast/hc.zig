@@ -42,8 +42,6 @@ pub const Streams = struct {
     /// `y` is the ranks' sum as the link gives it, and its one reader waits for it itself (`waits.zig`). One row, or a few.
     waits: bool = false,
     large: bool = false,
-    /// Of a piece of a pass (`pieces.zig`): the pass's rows, whose form and texts it takes.
-    pass: c_int = 0,
     /// `h` is a buffer that `enter` made and that no launch but the next `enter` reads. That one may write the new streams over it (`in_place`).
     own: bool = false,
 };
@@ -201,7 +199,7 @@ fn epsArray(g: *Graph, e: Eps) !Array {
 /// The next sublayer's input, or the head's last hidden rows. Null where `refusal` names a reason.
 pub fn enter(g: *Graph, x: Streams, site: *const Site, eps: Eps) !?Entered {
     if (refusal(g.s, x, site) != null) return null;
-    return try enterBy(g, x, site, eps, .of(@max(x.pass, kit.mlx_ops.shape(x.h)[0])));
+    return try enterBy(g, x, site, eps, .of(kit.mlx_ops.shape(x.h)[0]));
 }
 
 /// `enter` for a call that `refusal` serves, in the form `by`.
@@ -224,10 +222,9 @@ pub fn enterBy(g: *Graph, x: Streams, site: *const Site, eps: Eps, by: Form) !En
             const parts: l.Out = .{ &.{ eights * slices, 72 }, .float32 };
             const at: l.Grid = .{ .grid = .{ slices * 256, l.filled(eights, slices, l.gpuCores()), 1 }, .group = 256 };
             const args = [_]Array{ x.y, x.norm, x.gates, x.h, e, site.mixes };
-            const prompt = @max(x.pass, r) > round_most;
             // Measured with Hy4.1's streams, in 16 slices and in 4.
-            const unrolled = (x.large or prompt) and (slices == 16 or slices == 4) and d == 3072 and mix == 2 * mult;
-            const mixed: [2]Array = if (in_place and x.own and prompt and slices == 4 and d == 3072 and mix == 2 * mult) placed: {
+            const unrolled = (x.large or r > round_most) and (slices == 16 or slices == 4) and d == 3072 and mix == 2 * mult;
+            const mixed: [2]Array = if (in_place and x.own and r > round_most and slices == 4 and d == 3072 and mix == 2 * mult) placed: {
                 placed += 1;
                 break :placed .{ x.h, (try l.launch(g, &place_kernel, &args, at, &ints, 1, .{parts}))[0] };
             } else try l.launch(g, if (unrolled) &mix_pairs_kernel[@intFromBool(slices == 4)] else &mix_kernel, &args, at, &ints, 2, .{ .{ sh, .float32 }, parts });
