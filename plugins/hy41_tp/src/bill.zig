@@ -80,12 +80,16 @@ fn withCopy(room: u64, copy: u64) u64 {
     return room + copy / 4;
 }
 
-/// The launch's chunk, or the engine's halved until a pass of it fits `room`; no kernel takes more rows than the limit here. The caches do
-/// not count: `room` is a share for what a pass allocates and frees again.
+/// The widest pass that a load chooses itself. A request that comes behind a lone prompt waits for one pass: 0.8 s at this width beside writers on
+/// two Macs (30 December), about 1.4 s at 8,192 rows (calculated).
+const own_most = 4096;
+
+/// The launch's chunk, or the engine's up to `own_most`, halved until a pass of it fits `room`; no kernel takes more rows than the limit here. The
+/// caches do not count: `room` is a share for what a pass allocates and frees again.
 fn widest(c: *const Config, room: u64, context: u64, explicit: u32, ladder: u32, fused: bool) u32 {
     const most = max_rows - rest;
     if (explicit != 0) return @min(explicit, most);
-    var rows: u32 = @min(ladder, most);
+    var rows: u32 = @min(ladder, own_most);
     while (rows > 64 and withMargin(passBytes(c, context, @min(context, rows + rest), fused)) > room) rows /= 2;
     return rows;
 }
@@ -576,7 +580,7 @@ test "hy41_tp: a long context narrows a pass, but no chunk that the launch names
     // A quarter of what the release's weights leave on a machine with 256 GB.
     const room = 30_000_000_000;
     const million = 1 << 20;
-    for ([_]struct { u64, u32 }{ .{ million / 8, 8192 }, .{ million / 4, 8192 }, .{ million, 2048 } }) |x| {
+    for ([_]struct { u64, u32 }{ .{ million / 8, 4096 }, .{ million / 4, 4096 }, .{ million, 2048 } }) |x| {
         errdefer std.debug.print("{d} tokens: {d} rows\n", .{ x[0], widest(c, room, x[0], 0, 16384, true) });
         try testing.expectEqual(x[1], widest(c, room, x[0], 0, 16384, true));
     }
