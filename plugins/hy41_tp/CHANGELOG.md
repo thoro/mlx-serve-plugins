@@ -6,8 +6,12 @@ Which release holds which version: [the table of releases](../../README.md#which
 
 ## Changes after 0.4.0
 
-Rounds of 9 to 16 rows are faster, and so is reading long prompts. A row is one token, including a draft that the model checks. Rounds of 2 to 8 rows and
-rounds of 17 rows or more run as before.
+Rounds are faster for small groups, and so is reading long prompts. A row is one token, including a draft that the model checks.
+
+We now choose how to read the cache, multiply weights, pick experts and mix streams according to the number of rows in a round.
+For 2 to 4 users, we estimate that a round of up to 8 rows takes 2 to 3 % less time. With 4 users at 17 to 20 rows, the saving is about 9 %.
+With 8 users at 17 to 27 rows, it is about 3 to 5 %. We calculated these estimates by adding the time saved by each change measured separately
+in the same run on two M5 Ultra Macs (31 December, types-083442-a-1).
 
 ### Rounds of 9 to 16 rows
 

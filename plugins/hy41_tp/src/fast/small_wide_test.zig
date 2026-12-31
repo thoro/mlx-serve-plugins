@@ -29,7 +29,7 @@ test "hy41_tp small_wide: a block holds the numbers of 32 rows and 32 columns, e
         try t.expectEqual(null, try small.blocks(&g, try tk.blank(&g, &.{c[0]}, c[1], c[2])));
 }
 
-test "hy41_tp small_wide: a pass reads the blocks of 65 to 128 rows only" {
+test "hy41_tp small_wide: by default only 65 to 128 rows read the blocks" {
     var g = l.Graph.init(t.allocator, tk.stream());
     defer g.deinit();
     const m: Matrix = .{ .w = try g.zeros(&.{1}, .uint32), .bits = 8, .wide = try g.zeros(&.{2}, .bfloat16) };
@@ -92,6 +92,25 @@ test "hy41_tp gpu small_wide: 65 to 128 rows are as near to float64 as by the ki
                 small.kernel = try h.faulty(&held, fault[0], fault[1]);
                 defer small.kernel = held;
                 try t.expect(tk.distance(try tk.words(&g, (try small.product(&g, wide, in)).?), want[0 .. rows * n]) > 10 * far);
+            }
+        }
+    }
+}
+
+test "hy41_tp small_wide: the trial adds 41 through 64 only for the measured matrices" {
+    const trial = @import("../trial.zig");
+    trial.load(true);
+    defer trial.load(false);
+    var g = l.Graph.init(t.allocator, tk.stream());
+    defer g.deinit();
+    for ([_][2]c_int{ .{ 576, 3072 }, .{ 1024, 3072 }, .{ 1536, 3072 }, .{ 1536, 1024 }, .{ 2048, 3072 } }, 0..) |sh, i| {
+        const m: Matrix = .{ .w = try g.zeros(&.{1}, .uint32), .bits = 8, .wide = try g.zeros(&sh, .bfloat16) };
+        for ([_]u32{ 0, 2, 64, 0x8042, 0 }) |mask| {
+            try t.expect(trial.pass(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, mask }, 0, 7));
+            for (1..385) |r| {
+                const wide = (r >= 65 and r <= 128) or (i < 3 and mask & 2 != 0 and r >= 41 and r <= 64);
+                try t.expectEqual(wide, small.reads(r, m.wide.?));
+                try t.expectEqual((if (wide) m.wide.? else m.w).ctx, m.read(r).ctx);
             }
         }
     }

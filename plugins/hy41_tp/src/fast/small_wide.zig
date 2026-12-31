@@ -43,14 +43,13 @@ pub fn takes(rows: usize) bool {
     return rows >= least and rows <= most;
 }
 
-/// Use only the copies already held at load. The prefetch and the product
-/// must pick the same layout, including the two 1536-output products past 128.
+/// The prefetch and the product read the same layout. Only the measured
+/// matrices can start earlier, and only in a trial load.
 pub fn reads(rows: usize, w: Array) bool {
     if (takes(rows)) return true;
-    if (rows < 17 or rows > 192 or !@import("../trial.zig").has(.stairs_blocks)) return false;
+    if (rows < 41 or rows >= least or !@import("../trial.zig").has(.stairs_blocks)) return false;
     const sh = shape(w);
-    if (sh.len != 2 or sh[1] != 3072) return false;
-    return sh[0] == 1536 or (rows < least and (sh[0] == 1024 or sh[0] == 576));
+    return sh.len == 2 and sh[1] == 3072 and (sh[0] == 576 or sh[0] == 1024 or sh[0] == 1536);
 }
 
 /// Tests compare a round with the same weights in their original packed layout.

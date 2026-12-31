@@ -102,15 +102,22 @@ test "hy41_tp gpu products: a few rows are as near to the true ones as by the ki
     try t.expect(others * 500 < all);
 }
 
-test "hy41_tp products: MLX takes wide outputs from 28 rows and all products beyond the lane limit" {
-    for ([_]usize{ 576, 1024, 1536, 3071, 3072, 4096, 18432 }) |outputs| {
-        for ([_]usize{ 5, 129, 192 }) |rows| try t.expect(!l.Packed.inLanes(rows, outputs));
-        for ([_]usize{ 6, 27 }) |rows| try t.expect(l.Packed.inLanes(rows, outputs));
-        for ([_]usize{ 28, 64, 128 }) |rows| try t.expectEqual(outputs < 3072, l.Packed.inLanes(rows, outputs));
+test "hy41_tp products: MLX takes selected shapes at 17 rows and all wide outputs at 28" {
+    for ([_][2]usize{
+        .{ 3072, 1536 }, .{ 3072, 2304 },  .{ 3072, 4096 },  .{ 3072, 8192 },
+        .{ 4096, 1024 }, .{ 4096, 3072 },  .{ 8192, 1024 },  .{ 8192, 3072 },
+        .{ 576, 3072 },  .{ 1024, 3072 },  .{ 1536, 3072 },  .{ 3071, 3072 },
+        .{ 3072, 6912 }, .{ 3072, 18432 }, .{ 13824, 3072 }, .{ 18432, 3072 },
+    }, 0..) |shape, i| {
+        const n, const k = shape;
+        for (1..385) |r| {
+            const lanes = r > 5 and r <= 128 and (n < 3072 or r < @as(usize, if (i < 8) 17 else 28));
+            try t.expectEqual(lanes, l.Packed.inLanes(r, n, k));
+        }
     }
 }
 
-test "hy41_tp gpu products: from 28 rows on those of 3,072 outputs and more are MLX's, as near to the true ones as the kit's" {
+test "hy41_tp gpu products: wide outputs use MLX at the right boundary and stay near float64" {
     try tk.needNax();
     var h = tk.Host.init(13);
     defer h.deinit();
@@ -128,14 +135,14 @@ test "hy41_tp gpu products: from 28 rows on those of 3,072 outputs and more are 
             for (row, x[r * k ..][0..k]) |*o, v| o.* = v;
             for (want[r * n ..][0..n], 0..) |*o, i| o.* = m.dot(i, row);
         }
-        for ([_]usize{ 27, 28, 40, 64, 65, 128 }) |rows| {
+        for ([_]usize{ 17, 27, 28, 40, 64, 65, 128 }) |rows| {
             const in = try tk.bf16Array(&g, x[0 .. rows * k], &.{ @intCast(rows), @intCast(k) });
             const kits = try tk.words(&g, try g.adopt((try lane.qmm(in, p.w, p.scales, p.biases, 8, l.Packed.group, g.s)).?));
             const plain = try tk.words(&g, try g.qmm(in, p.w, p.scales, p.biases, l.Packed.group, 8));
             var differ: usize = 0;
             for (kits, plain) |a, b| differ += @intFromBool(a != b);
             try t.expect(differ > 0);
-            try t.expectEqualSlices(u16, if (rows >= l.mlx_wide and n >= l.mlx_outputs) plain else kits, try tk.words(&g, try p.times(&g, in, 8)));
+            try t.expectEqualSlices(u16, if (n == 3072) plain else kits, try tk.words(&g, try p.times(&g, in, 8)));
             const far = [_]f64{ tk.distance(plain, want[0 .. rows * n]), tk.distance(kits, want[0 .. rows * n]) };
             errdefer std.debug.print("{d} x {d}, {d} rows: MLX's {e}, the kit's {e} from the true ones\n", .{ n, k, rows, far[0], far[1] });
             try t.expect(far[0] < 3 * far[1]);

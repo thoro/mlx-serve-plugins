@@ -144,12 +144,11 @@ fn picksOf(g: *Graph, cfg: *const Config, m: *const Experts, x: A, batch: *const
     return to;
 }
 
-/// The vectors already serve one row per user. On trial the same bank
-/// and grids serve a mixed batch at 6 to 8 rows. Leave a lone user and
-/// the other layouts alone. The integer limit check stays in wayOf.
+/// One row per request, or 6 to 8 mixed rows in the single 4-bit bank.
+/// The integer limit check stays in wayOf. Keep the five-row counter separate.
 pub fn vectorBatch(w: *const fast.experts.Weights, users: usize, rows: usize) bool {
     return users == rows or (users > 1 and rows >= 6 and rows <= fast.experts.vector_requests and
-        w.bits == 4 and w.blocks_only and @import("trial.zig").has(.stairs_experts));
+        w.bits == 4 and w.blocks_only);
 }
 
 pub fn experts(g: *Graph, cfg: *const Config, m: *const Experts, x: A, batch: *const Rows) !A {

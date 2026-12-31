@@ -252,7 +252,7 @@ test "hy41_tp gpu attention: fewer splits stay as near to float64, and have toda
         .{ .h = 32, .users = 16, .per = 8, .count = 129, .beside = 100, .splits = 1, .same = false },
         .{ .h = 16, .users = 14, .per = 2, .count = 0, .beside = 0, .splits = 4, .same = false },
         .{ .h = 16, .users = 16, .per = 4, .count = 0, .beside = 48, .splits = 2, .same = false },
-        // These keep today's cut: too few rows, one user, a call past 128 rows.
+        // Four splits at 27 rows, one user, a call past 128 rows.
         .{ .h = 32, .users = 9, .per = 3, .count = 512, .beside = 0, .splits = 4, .same = true },
         .{ .h = 32, .users = 1, .per = 40, .count = 512, .beside = 0, .splits = 4, .same = true },
         .{ .h = 32, .users = 13, .per = 10, .count = 512, .beside = 0, .splits = 1, .same = true },
@@ -285,6 +285,8 @@ test "hy41_tp gpu attention: fewer splits stay as near to float64, and have toda
 
 test "hy41_tp gpu attention: attn_out on lanes has the words of attn_out, from codes and from BF16 rows, and serves several users' calls of 1, 2, 4 and 16 splits" {
     try tk.needNax();
+    const saved = forms.probe;
+    defer forms.probe = saved;
     // Heads, users, rows of each, keys (0: picks), whether the lanes serve it.
     const Shape = struct { h: usize, users: usize, per: usize, count: usize, serves: bool = true };
     for ([_]Shape{
@@ -295,7 +297,7 @@ test "hy41_tp gpu attention: attn_out on lanes has the words of attn_out, from c
         .{ .h = 32, .users = 16, .per = 8, .count = 512 },
         .{ .h = 16, .users = 16, .per = 4, .count = 0 },
         .{ .h = 32, .users = 14, .per = 2, .count = 300, .serves = false },
-        .{ .h = 32, .users = 2, .per = 4, .count = 512, .serves = false },
+        .{ .h = 32, .users = 2, .per = 4, .count = 512 },
         .{ .h = 32, .users = 1, .per = 16, .count = 512, .serves = false },
         .{ .h = 32, .users = 13, .per = 10, .count = 512, .serves = false },
     }) |s| {
@@ -321,8 +323,12 @@ test "hy41_tp gpu attention: attn_out on lanes has the words of attn_out, from c
             const k = if (bf16) &attn.out_lanes_bf.kernel else &attn.out_lanes_kernel;
             var plain = c;
             plain.large = false;
+            forms.probe = .{ .old = .lanes };
             const today = try wordsOf(&g, &plain);
+            try t.expectEqual(0, forms.probe.lanes);
+            forms.probe = .{};
             try t.expectEqualSlices(u16, today, try readBy(&g, &c, &Plain.read));
+            try t.expectEqual(@as(usize, @intFromBool(s.serves)), forms.probe.lanes);
             // The faults: the sink has no share; two values of each four change places in the sums of 64, or only the last 64 count.
             const own = k.*;
             defer k.* = own;
@@ -334,12 +340,14 @@ test "hy41_tp gpu attention: attn_out on lanes has the words of attn_out, from c
     }
 }
 
-test "hy41_tp gpu attention: the KV's rows by 256 threads each have the words of 32, and serve 17 to 384 rows" {
+test "hy41_tp gpu attention: the KV's rows by 256 threads each have the words of 32, at 2 to 8 rows and larger groups of 17 to 384" {
     try tk.needNax();
+    const saved = forms.probe;
+    defer forms.probe = saved;
     var host = tk.Host.init(78);
     defer host.deinit();
     const k = &attn.row_wide_kernel;
-    for ([_]c_int{ 2, 16, 17, 28, 98, 384, 385 }) |rows| {
+    for ([_]c_int{ 2, 8, 9, 16, 17, 28, 98, 384, 385 }) |rows| {
         errdefer std.debug.print("{d} rows\n", .{rows});
         var g = l.Graph.init(t.allocator, tk.stream());
         defer g.deinit();
@@ -353,15 +361,19 @@ test "hy41_tp gpu attention: the KV's rows by 256 threads each have the words of
             }
         };
         const args = .{ x, norm, angles };
+        forms.probe = .{ .old = .kv };
         const today = try Kept.words(&g, args, 1);
+        try t.expectEqual(0, forms.probe.kv);
+        forms.probe = .{};
+        const serves = rows <= 8 or (rows > 16 and rows <= 384);
         try t.expectEqualSlices(u16, today, try Kept.words(&g, args, 16));
-        const serves = rows > 16 and rows <= 384;
+        try t.expectEqual(@as(usize, @intFromBool(serves)), forms.probe.kv);
         for ([_][2][]const u8{ .{ "scale[1] * (v[1] * norm)", "scale[1] * v[1]" }, .{ "sn = rr[ROT / 2 + lane]", "sn = rr[lane]" } }) |f| {
             const own = k.*;
             defer k.* = own;
             k.* = try host.faulty(&own, f[0], f[1]);
             try t.expectEqual(!serves, std.mem.eql(u16, today, try Kept.words(&g, args, 16)));
-            for ([_]usize{ 1, 4 }) |users| try t.expectEqualSlices(u16, today, try Kept.words(&g, args, users));
+            for ([_]usize{ 1, 4 }) |users| try t.expectEqual(rows > 8, std.mem.eql(u16, today, try Kept.words(&g, args, users)));
         }
     }
 }
@@ -907,6 +919,9 @@ fn readBy(g: *l.Graph, c: *const attn.Call, read: *const attn.Read) ![]const u16
 
 test "hy41_tp gpu attention: a cache row alone, by 256 threads, has the words of a row beside others, by 32" {
     try tk.needNax();
+    const saved = forms.probe;
+    defer forms.probe = saved;
+    forms.probe = .{ .old = .kv };
     var host = tk.Host.init(77);
     defer host.deinit();
     var g = l.Graph.init(t.allocator, tk.stream());
@@ -956,9 +971,8 @@ test "hy41_tp key rows: kept are each head's 192 rows in front, as code, scale a
 
 test "hy41_tp gpu key rows: absorb from them is as near to float64 as from the codes, with the same rotary words, a row the same in any company, and planted faults show" {
     try tk.needNax();
-    const least = key_rows.least;
-    defer key_rows.least = least;
-    key_rows.least = 2;
+    defer key_rows.test_from = null;
+    key_rows.test_from = 2;
     for ([_][2]c_int{ .{ 2, 16 }, .{ 5, 32 }, .{ 16, 16 }, .{ 17, 32 }, .{ 96, 32 }, .{ 97, 16 }, .{ 116, 32 }, .{ 500, 16 }, .{ 905, 32 } }) |shape| {
         const r, const h = shape;
         var x = try Inputs.window(@intCast(h), 1, @intCast(r), 512);
@@ -977,12 +991,12 @@ test "hy41_tp gpu key rows: absorb from them is as near to float64 as from the c
         }
         // A pack without loss: the rows where they lie in `kv_b`, by this launch and by the tiles of 16 that fewer rows take.
         {
-            defer key_rows.least = 2;
+            defer key_rows.test_from = 2;
             var whole = c;
             whole.keys = null;
             whole.kv_b = .{ .w = try g.contiguous(try small_wide.numbers(&g, c.kv_b)), .scales = .{}, .biases = .{} };
             for ([_]c_int{ 2, r + 1 }) |from| {
-                key_rows.least = from;
+                key_rows.test_from = from;
                 const was = key_rows.ran;
                 try t.expectEqualSlices(u16, said[1], try tk.words(&g, try attn.absorb(&g, &whole, r, h)));
                 try t.expectEqual(was + @intFromBool(from == 2), key_rows.ran);
@@ -1047,11 +1061,10 @@ test "hy41_tp gpu attention: absorb in fours keeps the exact query and rotary wo
     }
 }
 
-test "hy41_tp gpu stairs: checks with several caches use the next tile and join, drafts and lone users keep their words" {
+test "hy41_tp gpu attention: target checks with several caches use longer tiles or fewer splits and join on lanes" {
     try tk.needNax();
-    const trial = @import("../trial.zig");
-    trial.load(true);
-    defer trial.load(false);
+    const saved = forms.probe;
+    defer forms.probe = saved;
     const Shape = struct { users: usize, per: usize, round: usize = 0 };
     for ([_]Shape{
         .{ .users = 1, .per = 8 },
@@ -1066,7 +1079,7 @@ test "hy41_tp gpu stairs: checks with several caches use the next tile and join,
         .{ .users = 9, .per = 3 },
         .{ .users = 7, .per = 4 },
     }) |s| for ([_]bool{ false, true }) |indexed| {
-        errdefer std.debug.print("stairs attention {any}, indexed={any}\n", .{ s, indexed });
+        errdefer std.debug.print("attention {any}, indexed={any}\n", .{ s, indexed });
         var x = if (indexed) try Inputs.indexed(16, s.users, s.per, 4096) else try Inputs.window(32, s.users, s.per, 512);
         defer x.deinit();
         var g = l.Graph.init(t.allocator, tk.stream());
@@ -1074,9 +1087,10 @@ test "hy41_tp gpu stairs: checks with several caches use the next tile and join,
         var kv: [attn.max_users]l.Array = undefined;
         var c = try x.call(&g, kv[0..s.users]);
         c.round = s.round;
-        try t.expect(trial.pass(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, 0 }, 0, 7));
+        forms.probe = .{ .old = .attention };
         const today = try wordsOf(&g, &c);
-        try t.expect(trial.pass(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, 8 }, 0, 7));
+        try t.expectEqual(0, forms.probe.attention);
+        forms.probe = .{};
         const Seen = struct {
             var splits: c_int = 0;
             fn read(gg: *l.Graph, cc: *const attn.Call, q: l.Array, r: c_int, h: c_int) anyerror![3]l.Array {
@@ -1088,7 +1102,9 @@ test "hy41_tp gpu stairs: checks with several caches use the next tile and join,
         const got = try readBy(&g, &c, &Seen.read);
         const n = x.rows.len;
         const changed = s.users > 1 and (n <= 8 or (n >= 17 and n <= 27));
+        try t.expectEqual(@as(usize, @intFromBool(changed)), forms.probe.attention);
         if (changed) {
+            try t.expectEqual(1, forms.probe.lanes);
             try t.expectEqual(@as(c_int, if (indexed and n <= 8) 16 else 4), Seen.splits);
         }
         if (!changed or (n >= 17 and s.round == 0 and !indexed) or (s.round == 40 and indexed))
@@ -1097,12 +1113,12 @@ test "hy41_tp gpu stairs: checks with several caches use the next tile and join,
     };
 }
 
-test "hy41_tp gpu stairs: KV words, key rows against float64, and both layouts at the tile boundaries" {
+test "hy41_tp gpu key rows: KV words and key rows against float64 at the dispatch boundaries" {
     try tk.needNax();
-    const trial = @import("../trial.zig");
-    trial.load(true);
-    defer trial.load(false);
-    for ([_]usize{ 2, 5, 6, 7, 8, 9, 16, 17, 20, 27, 28, 79, 80, 81, 82 }) |rows| for ([_]usize{ 16, 32 }) |heads| {
+    const saved = forms.probe;
+    defer forms.probe = saved;
+    defer key_rows.test_from = null;
+    for ([_]usize{ 2, 5, 6, 7, 8, 9, 16, 17, 20, 27, 28 }) |rows| for ([_]usize{ 16, 32 }) |heads| {
         errdefer std.debug.print("KV and keys {d} x {d}\n", .{ rows, heads });
         const r: c_int = @intCast(rows);
         const h: c_int = @intCast(heads);
@@ -1117,12 +1133,14 @@ test "hy41_tp gpu stairs: KV words, key rows against float64, and both layouts a
         const norm = try g.fromSlice(f32, try x.host.normal(attn.latent, 1), &.{attn.latent});
         var said: [2][]const u16 = undefined;
         var cache: [2][]const u16 = undefined;
-        for ([_]u32{ 0, 256 }, 0..) |mask, i| {
-            try t.expect(trial.pass(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, mask }, 0, 7));
+        for (0..2) |i| {
+            key_rows.test_from = if (i == 0) 28 else null;
+            forms.probe = if (i == 0) .{ .old = .kv } else .{};
             const before = key_rows.ran;
             said[i] = try tk.words(&g, try attn.absorb(&g, &c, r, h));
-            try t.expectEqual(before + @intFromBool(r >= 28 or (mask == 256 and (r <= 8 or r >= 17))), key_rows.ran);
+            try t.expectEqual(before + @intFromBool(r >= 28 or (i == 1 and (r <= 8 or r >= 17))), key_rows.ran);
             cache[i] = try tk.words(&g, (try attn.kvRows(&g, raw, norm, c.angles, 1e-5, false)) orelse return error.Declined);
+            try t.expectEqual(@as(usize, @intFromBool(i == 1 and r <= 8)), forms.probe.kv);
         }
         try t.expectEqualSlices(u16, cache[0], cache[1]);
         if (rows >= 28 or (rows > 8 and rows <= 16)) try t.expectEqualSlices(u16, said[0], said[1]);

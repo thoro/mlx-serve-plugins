@@ -258,11 +258,10 @@ fn routes(g: *Graph, router: Array, x: Array, bias: Array, rows: c_int) bool {
 pub const route_rows = forms.most_rows;
 
 /// The last width faster in the joined launch than on the matrix units.
-const route_limit = 21;
+pub const route_limit = 21;
 
 pub fn joinedRoute(rows: usize) bool {
-    return forms.extended(rows, .route) or
-        (rows > forms.tile_rows and rows <= route_limit and @import("../trial.zig").has(.stairs_route));
+    return rows > route_rows and rows <= route_limit and forms.enabled(.route);
 }
 
 /// The threadgroups of each row count themselves in here, so each launch needs its own. Under 8 numbers MLX would hand them over by value.
@@ -272,7 +271,7 @@ fn routeCounter(g: *Graph, rows: c_int) !Array {
     return g.fromSlice(u32, &@as([route_rows]u32, @splat(0)), &.{route_rows});
 }
 
-/// `routeRow` for 2 to 8 rows (through 16 at D = 3072, 21 on trial) `x` BF16 `[R, D]`, all in one launch. Each row has the words it has alone. Null where it does not serve the call.
+/// `routeRow` for 2 to 8 rows (through 21 at D = 3072) `x` BF16 `[R, D]`, all in one launch. Each row has the words it has alone. Null where it does not serve the call.
 pub fn routeRows(g: *Graph, router: Array, x: Array, bias: Array, scale: f32) !?Route {
     const r = kit.mlx_ops.shape(x)[0];
     if (r < 2 or (r > route_rows and !joinedRoute(@intCast(r))) or !routes(g, router, x, bias, r)) return null;
@@ -567,7 +566,10 @@ fn partsOfRows(g: *Graph, w: *const Weights, d: Shape, x: Array, to: Route, apar
         .stream, .sorted => return sorted(g, w, d, x, ids),
         .few => {
             if (!apart and d.r == vector_rows + 1) forms.ran(.nears, @intCast(d.r));
-            if (try vectors(g, w, x, ids, to.twice)) |parts| return .{ .parts = parts };
+            if (try vectors(g, w, x, ids, to.twice)) |parts| {
+                forms.launched(.vectors);
+                return .{ .parts = parts };
+            }
         },
         .plan => {},
     }
@@ -622,7 +624,7 @@ pub fn behindShared(g: *Graph, latent: Array, shared: Array) !Array {
 }
 
 /// This rank's part of the block's output before its norm, BF16 `[R, hidden]`; the ranks' parts add up to it. `h` BF16 `[R, hidden]`, `to`
-/// names no expert twice in a row. `apart`: each row is another request's. Null where `refusal` names a reason.
+/// names no expert twice in a row. `apart`: eligible for up to eight vector rows (see `vectorBatch`). Null where `refusal` names a reason.
 pub fn half(g: *Graph, w: *const Weights, h: Array, to: Route, apart: bool) !?Array {
     if (refusal(g.s, w, h, to.ids, to.weights) != null) return null;
     const in = try front(g, try w.latent.times(g, h, 8), try w.shared.times(g, h, 8), to);

@@ -17,9 +17,14 @@ const key = 192;
 const per_head = 448;
 const latent = 512;
 
-/// The fewest rows of a launch that reads them: fewer were not timed. Only a test moves it.
-pub var least: c_int = timed_from;
-pub const timed_from = 28;
+/// Tests force the old code path, or include 9 to 16 rows for the rounding checks.
+pub var test_from: ?c_int = null;
+
+fn takes(rows: c_int) bool {
+    if (@import("builtin").is_test) if (test_from) |from| return rows >= from;
+    return (rows >= 2 and rows <= 8) or rows >= 17;
+}
+
 /// The launches made, and the layers whose rows are held.
 pub var ran: usize = 0;
 pub var held: usize = 0;
@@ -51,17 +56,19 @@ pub var kernel: l.Kernel = .{
 /// they lie 448 apart. Null where it does not serve the call.
 pub fn absorb(g: *l.Graph, w: Array, q: Array, angles: Array, h: c_int) !?Array {
     const r = shape(q)[0];
-    const stairs = @import("../trial.zig").has(.stairs_keys);
-    const earlier = stairs and ((r >= 2 and r <= 8) or (r >= 17 and r < timed_from));
-    if (r < least and !earlier) return null;
+    if (!takes(r)) return null;
     const apart: c_int = for ([_]c_int{ key, per_head }) |n| {
         if (l.is(w, .bfloat16, &.{ h * n, latent })) break n;
     } else return null;
     // Tiles of 32 rows were timed from 116 on. Fewer rows would leave much of one empty.
-    const rows: c_int = if (r > 96 or (stairs and h == 32 and (r == 80 or r == 81))) 32 else 16;
+    const rows: c_int = if (r > 96) 32 else 16;
     const nsg = @divExact(rows, 8);
     const at: l.Grid = .{ .grid = .{ latent, h, @divTrunc(r + rows - 1, rows) }, .group = 32 * nsg };
     const out = try l.launch(g, &kernel, &.{ q, w, angles }, at, &.{ .{ "ROWS", rows }, .{ "NSG", nsg }, .{ "APART", apart } }, 1, .{.{ &.{ r, h, latent + 64 }, .bfloat16 }});
     ran += 1;
     return out[0];
+}
+
+test "hy41_tp key rows: a single row and 9 to 16 rows keep the codes" {
+    for (1..385) |r| try std.testing.expectEqual(r != 1 and (r < 9 or r > 16), takes(@intCast(r)));
 }

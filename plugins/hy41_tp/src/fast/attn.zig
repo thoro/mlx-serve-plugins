@@ -7,6 +7,7 @@ const kit = @import("mlx_serve");
 const l = @import("launch.zig");
 const order = @import("../rows.zig");
 const keys = @import("keys.zig");
+const forms = @import("../forms.zig");
 
 const Array = l.Array;
 const Graph = l.Graph;
@@ -42,7 +43,7 @@ pub const Call = struct {
     /// The rows' rotary angles F32 `[R, 64]`: 32 cosines, then 32 sines.
     angles: Array,
     kv_b: l.Packed,
-    /// `keys.rowsOf` it, where a load made them. Launches of fewer than `keys.least` rows stay with the codes.
+    /// `keys.rowsOf` it, where a load made them. One row and 9 to 16 rows stay with the codes.
     keys: ?Array = null,
     /// The users' KV rows, BF16 `[.., rows, 576]`.
     kv: []const Array,
@@ -263,7 +264,7 @@ pub const Cut = struct { chunk: c_int, splits: c_int, simdgroups: c_int };
 
 /// `today` for a round of several users, whose `round` rows, `wide` threadgroups each and split, are read side by side: the fewest splits that leave two
 /// threadgroups a core of the 80, at most eight tiles each, and only the simdgroups that score. Fewer sums to write and to join.
-/// The best of those timed at 28, 56 and 98 rows, window and indexed; fewer rows were not, and keep `today`.
+/// `readCut` also uses the 28-row split for smaller rounds of 17 to 27 rows.
 pub fn fewer(round: usize, wide: usize, today: Cut) Cut {
     if (round < 28) return today;
     const tiles: usize = @intCast(today.splits);
@@ -288,27 +289,23 @@ pub fn facts(g: *Graph, rows: []const Row) !Array {
 /// From the queries `[R, H, 576]` in the KV rows' space: each split's unnormalised sum `[R, H, S, 512]`, largest score and weight sum `[R, H, S]`.
 pub const Read = fn (g: *Graph, c: *const Call, q: Array, r: c_int, h: c_int) anyerror![3]Array;
 
-/// Only the target with several caches. The drafter shares its own rows
-/// in fours and a single user's checks keep the same cuts as a lone row.
-fn stairs(c: *const Call) bool {
+/// A single cache and the drafter's own blocks keep their cuts and joins.
+fn shortTarget(c: *const Call) bool {
     const r = c.rows.len;
-    if (!((r >= 2 and r <= 8) or (r >= 17 and r <= 27))) return false;
-    return c.kv.len > 1 and c.own == null and @import("../trial.zig").has(.stairs_attn);
+    return c.kv.len > 1 and c.own == null and (forms.few(r) or (r >= 17 and r <= 27)) and forms.enabled(.attention);
 }
 
 fn readCut(c: *const Call, wide: usize, length: usize) Cut {
     const r = c.rows.len;
     const round = @max(c.round, r);
-    if (stairs(c)) {
-        const long = cut(9, length);
-        if (r <= 8) return long;
-        // A window of 20 to 25 rows took longer in two splits when
-        // encoded beside another one. Keep the larger round's other cuts.
+    if (shortTarget(c)) {
+        if (r <= 8) return cut(9, length); // 128 keys per tile.
+        // A 20 to 25 row window takes longer in two splits beside another one.
         if (round < 28 or (wide == 2 and r >= 20 and r <= 25 and round >= 40 and round < 80))
-            return fewer(28, wide, long);
+            return fewer(28, wide, cut(r, length));
     }
-    const today = cut(r, length);
-    return if (c.large and c.kv.len > 1 and r <= decode_rows) fewer(round, wide, today) else today;
+    const s = cut(r, length);
+    return if (c.large and c.kv.len > 1 and r <= decode_rows) fewer(round, wide, s) else s;
 }
 
 pub fn partials(g: *Graph, c: *const Call, q: Array, r: c_int, h: c_int) anyerror![3]Array {
@@ -321,9 +318,11 @@ pub fn partials(g: *Graph, c: *const Call, q: Array, r: c_int, h: c_int) anyerro
     const args = inputs(c, q, c.picks orelse meta, meta);
     const at: l.Grid = .{ .grid = .{ wide * 32 * s.simdgroups, l.filled(r, wide * s.splits, l.gpuCores()), s.splits }, .group = 32 * s.simdgroups };
     const parts = [_]c_int{ r, h, s.splits, latent };
-    return l.launch(g, &attn_kernel, &args, at, &.{ .{ "CHUNK", s.chunk }, .{ "GROUPS", groups }, .{ "GROUP", group }, .{ "PSG", s.simdgroups } }, 3, .{
+    const out = try l.launch(g, &attn_kernel, &args, at, &.{ .{ "CHUNK", s.chunk }, .{ "GROUPS", groups }, .{ "GROUP", group }, .{ "PSG", s.simdgroups } }, 3, .{
         .{ &parts, if (r > decode_rows) .bfloat16 else .float32 }, .{ parts[0..3], .float32 }, .{ parts[0..3], .float32 },
     });
+    if (shortTarget(c)) forms.launched(.attention);
+    return out;
 }
 
 var shared_kernel: l.Kernel = .{
@@ -480,11 +479,12 @@ fn join(g: *Graph, c: *const Call, p: [3]Array, r: c_int, h: c_int) !Array {
     // Every threadgroup of a head joins all of its splits for itself, so one takes the head's 256 outputs and shares that work among 8 simdgroups.
     const nsg = 8;
     const at: l.Grid = .{ .grid = .{ value, h, @divTrunc(r + 15, 16) }, .group = 32 * nsg };
-    if (stairs(c) or (c.large and c.kv.len > 1 and r > 8 and r <= decode_rows)) {
+    if (forms.enabled(.lanes) and (shortTarget(c) or (c.large and c.kv.len > 1 and r > 8 and r <= decode_rows))) {
         const splits = kit.mlx_ops.shape(p[1])[2];
         // Limit the compiled texts to the splits of long chats and those chosen by fewer.
         if (splits == 1 or splits == 2 or splits == 4 or splits == 16) {
             const out = try out_lanes_bf.run(g, &out_lanes_kernel, &args, at, &.{ .{ "NSG", nsg }, .{ "MAX_SPLITS", max_splits }, .{ "SPLITS", splits } }, 1, .{.{ &.{ r, h * value }, .bfloat16 }});
+            forms.launched(.lanes);
             return out[0];
         }
     }
@@ -557,9 +557,9 @@ pub fn kvRows(g: *Graph, x: Array, norm: Array, angles: Array, eps: f32, large: 
     if (kvRowsRefusal(g.s, x, norm, angles) != null) return null;
     const sh = kit.mlx_ops.shape(x);
     const alone = sh[0] == 1;
-    // From 17 rows on, more than one user's round has. Timed at 28 and 98.
-    const wide = (large and sh[0] > 16 and sh[0] <= 384) or (sh[0] >= 2 and sh[0] <= 8 and @import("../trial.zig").has(.stairs_keys));
+    const wide = (sh[0] >= 2 and sh[0] <= 8 and forms.enabled(.kv)) or (large and sh[0] > 16 and sh[0] <= 384);
     const at: l.Grid = if (alone or wide) .{ .grid = .{ sh[0] * 256, 1, 1 }, .group = 256 } else .{ .grid = .{ sh[0] * 32, 1, 1 }, .group = 32 };
     const out = try l.launch(g, if (alone) &row_one_kernel else if (wide) &row_wide_kernel else &row_kernel, &.{ x, norm, angles, try g.fromSlice(f32, &.{eps}, &.{1}) }, at, &.{}, 1, .{.{ sh, .bfloat16 }});
+    if (wide) forms.launched(.kv);
     return out[0];
 }

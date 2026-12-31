@@ -1,12 +1,13 @@
 //! The router's product of a round of many rows on the matrix units, from its BF16 numbers: MLX's takes them in F32, twice the bytes. Only the order
-//! of the sums differs. For the lever `wide_router`.
+//! of the sums differs.
 
 const l = @import("launch.zig");
 const kit = @import("mlx_serve");
 const experts = @import("experts.zig");
+const forms = @import("../forms.zig");
 
-/// Up to 32 rows keep the words that each has alone (`affinities`).
-pub const least = 33;
+/// From 22 through 32 for any group. Beyond that only for larger groups.
+pub const least = experts.route_limit + 1;
 pub const most = 2 * experts.decode_rows;
 /// Parts of K, a simdgroup each: `SPLIT` in the text.
 const split = 4;
@@ -23,13 +24,8 @@ pub var kernel: l.Kernel = .{
     .header = kernel_header,
 };
 
-fn earlier(rows: usize) bool {
-    return rows >= 22 and rows < least and @import("../trial.zig").has(.stairs_route);
-}
-
-/// Whether a pass of `rows` asks for it.
 pub fn takes(rows: usize, large: bool) bool {
-    return earlier(rows) or (large and rows >= least and rows <= most);
+    return rows >= least and rows <= (if (large) @as(usize, most) else 32) and forms.enabled(.wide);
 }
 
 /// Prefetch the BF16 matrix only when the product can use it.
@@ -48,5 +44,6 @@ pub fn affinities(g: *l.Graph, router: l.Array, x: l.Array) !?l.Array {
     const threads = 32 * split;
     const groups = @divExact(w[0], 32) * @divTrunc(r + 31, 32);
     const out = try l.launch(g, &kernel, &.{ x, router }, .{ .grid = .{ groups * threads, 1, 1 }, .group = threads }, &.{ .{ "K", w[1] }, .{ "N", w[0] } }, 1, .{.{ &.{ r, w[0] }, .float32 }});
+    forms.launched(.wide);
     return out[0];
 }

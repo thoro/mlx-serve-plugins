@@ -175,13 +175,6 @@ pub const Packed = struct {
         }
         if (bits == 8 and warms) try p.warm(x, g.s);
         const rows: usize = @intCast(ops.shape(x)[0]);
-        if (bits == 8 and moved(rows)) {
-            switch (change(rows, ops.shape(p.w)[0], ops.shape(x)[1])) {
-                .native => return g.qmm(x, p.w, p.scales, p.biases, group, bits),
-                .tile => if (try p.tiled(g, x)) |y| return y,
-                .same => {},
-            }
-        }
         if (bits == 8 and forms.few(rows)) if (try p.many(g, x)) |y| {
             forms.ran(.many, rows);
             return y;
@@ -193,11 +186,11 @@ pub const Packed = struct {
         return p.fallback(g, x, bits);
     }
 
-    /// Seven to sixteen rows as a single tile (seven and eight only on trial). Each 64-input affine step is the kit's.
+    /// Nine to sixteen rows as a single tile. Each 64-input affine step is the kit's.
     /// More slices of K regroup the F32 additions and can change the last BF16 bit.
     fn tiled(p: Packed, g: *Graph, x: Array) !?Array {
         const r, const k = ops.shape(x)[0..2].*;
-        if (r < 7 or r > forms.tile_rows or ops.shape(p.w).len != 2) return null;
+        if (r <= forms.most_rows or r > forms.tile_rows or ops.shape(p.w).len != 2) return null;
         const n = ops.shape(p.w)[0];
         const tile = tileOf(n, k) orelse return null;
         if (!p.has(&.{n}, k, 8) or !is(x, .bfloat16, &.{ r, k }) or !ready(g.s)) return null;
@@ -211,13 +204,25 @@ pub const Packed = struct {
     pub fn fallback(p: Packed, g: *Graph, x: Array, bits: c_int) !Array {
         const rows: usize = @intCast(ops.shape(x)[0]);
         if (p.wide) |w| if (bits == 8) if (try small_wide.product(g, w, x)) |y| return y;
-        if (bits != 8 or inLanes(rows, @intCast(ops.shape(p.w)[0]))) if (try kit.blocks.qmm.lane_qmm.qmm(x, p.w, p.scales, p.biases, @intCast(bits), group, g.s)) |y| return g.adopt(y);
-        return g.qmm(x, p.w, p.scales, p.biases, group, bits);
+        if (bits != 8 or inLanes(rows, @intCast(ops.shape(p.w)[0]), @intCast(ops.shape(x)[1]))) {
+            if (try kit.blocks.qmm.lane_qmm.qmm(x, p.w, p.scales, p.biases, @intCast(bits), group, g.s)) |y| return g.adopt(y);
+        }
+        const y = try g.qmm(x, p.w, p.scales, p.biases, group, bits);
+        if (bits == 8) forms.launched(.native);
+        return y;
     }
 
-    /// Whether the kit's kernel is asked for an 8-bit product of so many rows and outputs.
-    pub fn inLanes(rows: usize, outputs: usize) bool {
-        return rows > few and (rows < mlx_wide or (rows <= lane_rows and outputs < mlx_outputs));
+    /// At 17 to 27 rows only the measured query, gate, output, table and closing
+    /// products go to MLX early. The dense layer and drafter keep the kit's kernel.
+    pub fn inLanes(rows: usize, n: usize, k: usize) bool {
+        if (rows <= few or rows > lane_rows) return false;
+        if (rows >= mlx_wide) return n < mlx_outputs;
+        if (rows <= forms.tile_rows or !forms.enabled(.native)) return true;
+        return switch (n) {
+            3072 => k != 1536 and k != 2304 and k != 4096 and k != 8192,
+            4096, 8192 => k != 1024 and k != 3072,
+            else => true,
+        };
     }
 
     /// `x` BF16 `[R, k]`, 2 to 8 rows, times the matrix at 8 bits: each row has the words MLX gives it alone. Null where it does not serve the call:
@@ -266,31 +271,6 @@ pub const Packed = struct {
     }
 };
 
-const Change = enum { same, native, tile };
-
-fn moved(rows: usize) bool {
-    if (rows == 7 or rows == 8) return trial.has(.stairs_few);
-    return rows >= 17 and rows < mlx_wide and trial.has(.stairs_mlx);
-}
-
-/// Only the measured shapes. In particular neither dense layer nor the
-/// drafter's join should go to MLX early just because it has 3072 outputs.
-fn change(rows: usize, n: c_int, k: c_int) Change {
-    if (rows >= 17) {
-        const last = n == 3072 and (k == 1536 or k == 2304 or k == 4096 or k == 8192);
-        const first = (n == 4096 or n == 8192) and (k == 1024 or k == 3072);
-        return if (last or first) .native else .same;
-    }
-    if (n == 3072 and (k == 8192 or k == 4096)) return .native;
-    if (rows == 8) {
-        if ((n == 8192 and k == 3072) or (n == 3072 and k == 2304)) return .native;
-        if ((n == 4096 or n == 8192) and k == 1024) return .tile;
-    }
-    if (k == 3072 and (n == 576 or n == 1024 or n == 4096)) return .tile;
-    if (n == 3072 and k == 1536) return .tile;
-    return .same;
-}
-
 const Tile = struct { cols: c_int, slices: c_int };
 
 /// Only shapes faster on every paired cold turn at every width, M5 Ultra, 31 Dec.
@@ -327,7 +307,7 @@ pub const lane_rows = 128;
 /// The fewest outputs of a product that MLX makes quicker inside a step: the heads' and the expert side's last. The latent query and the key/value
 /// row beside it take longer there, though each is quicker alone.
 pub const mlx_outputs = 3072;
-/// The fewest rows at which a step's products of `mlx_outputs` and more were timed, and quicker by MLX at each width above.
+/// From here on MLX takes every product of `mlx_outputs` or more.
 pub const mlx_wide = 28;
 
 /// A load turns it on: tests and timings compile what they use.
@@ -545,30 +525,11 @@ test "hy41_tp gpu nine: Q8 products for 1, 2 and 4 writers against the ordinary 
     }
 }
 
-test "hy41_tp stairs: switches move only the measured Q8 shapes" {
-    const t = std.testing;
-    trial.load(true);
-    defer trial.load(false);
-    for ([_]u32{ 0, 1, 2, 4, 8, 15, 0 }) |mask| {
-        try t.expect(trial.pass(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, mask }, 0, 7));
-        for (1..385) |r| {
-            const few = mask & 4 != 0 and (r == 7 or r == 8);
-            try t.expectEqual(few or (mask & 1 != 0 and r >= 17 and r <= 27), moved(r));
-            if (!moved(r)) continue;
-            try t.expectEqual(.same, change(r, 3072, 18432));
-            try t.expectEqual(.same, change(r, 3072, 6912));
-            try t.expectEqual(.same, change(r, 13824, 3072));
-            try t.expectEqual(.same, change(r, 1536, 3072));
-            try t.expectEqual(.native, change(r, 3072, 8192));
-            try t.expectEqual(if (few) Change.tile else Change.native, change(r, 4096, 3072));
-            try t.expectEqual(if (r == 7) Change.same else Change.native, change(r, 8192, 3072));
-        }
-    }
-}
-
-test "hy41_tp gpu stairs: changed products against the old calls and float64, including prefetch layout" {
+test "hy41_tp gpu products: MLX and trial blocks against the old calls and float64, including prefetch layout" {
     try tk.needNax();
     const t = std.testing;
+    const saved = forms.probe;
+    defer forms.probe = saved;
     const Matrix = @import("../weights.zig").Matrix;
     trial.load(true);
     defer trial.load(false);
@@ -577,7 +538,7 @@ test "hy41_tp gpu stairs: changed products against the old calls and float64, in
         const out: c_int = @intCast(n);
         const cols: c_int = @intCast(k);
         const kept = n == 576 or n == 1024 or n == 1536;
-        const most: usize = if (kept) 193 else 64;
+        const most: usize = if (kept) 129 else 28;
         var host = tk.Host.init(n * k);
         defer host.deinit();
         const m = try host.matrix(n, k, 8, 0.02);
@@ -594,27 +555,27 @@ test "hy41_tp gpu stairs: changed products against the old calls and float64, in
             for (xs, input[i * k ..][0..k]) |*v, a| v.* = a;
             for (0..stride) |j| truth[i * stride + j] = m.dot(j * (n - 1) / (stride - 1), xs);
         }
-        for ([_]usize{ 7, 8, 17, 20, 27, 28, 64, 65, 128, 129, 192, 193 }) |r| {
+        for ([_]usize{ 17, 20, 27, 28, 40, 41, 48, 64, 65, 128, 129 }) |r| {
             if (r > most) continue;
-            errdefer std.debug.print("stairs {d} x {d}, {d} rows\n", .{ n, k, r });
+            errdefer std.debug.print("product {d} x {d}, {d} rows\n", .{ n, k, r });
             var scope = g.scope();
             defer scope.deinit();
             const x = try tk.bf16Array(&scope, input[0 .. r * k], &.{ @intCast(r), cols });
+            forms.probe = .{ .old = .native };
             try t.expect(trial.pass(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, 0 }, 0, 7));
             const today = try tk.words(&scope, try w.times(&scope, x, 8));
-            const mask: u32 = if (r <= 8) 4 else if (kept) 2 else 1;
-            try t.expect(trial.pass(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, mask }, 0, 7));
-            const blocks = kept and r >= 17 and (r <= 128 or (n == 1536 and r <= 192));
+            try t.expectEqual(@as(usize, @intFromBool(r > 128 or (!kept and r >= 28))), forms.probe.native);
+            forms.probe = .{};
+            try t.expect(trial.pass(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, 2 }, 0, 7));
+            const blocks = kept and r >= 41 and r <= 128;
             try t.expectEqual((if (blocks) w.wide.? else w.w).ctx, matrix.read(r).ctx);
             const before = small_wide.ran;
             const got = try tk.words(&scope, try w.times(&scope, x, 8));
             try t.expectEqual(@as(usize, @intFromBool(blocks)), small_wide.ran - before);
-            const shifted = if (moved(r)) change(r, out, cols) else Change.same;
-            switch (shifted) {
-                .native => try t.expectEqualSlices(u16, try tk.words(&scope, try scope.qmm(x, w.w, w.scales, w.biases, 64, 8)), got),
-                .tile => try t.expectEqualSlices(u16, try tk.words(&scope, (try w.tiled(&scope, x)).?), got),
-                .same => if (!blocks or small_wide.takes(r)) try t.expectEqualSlices(u16, today, got),
-            }
+            try t.expectEqual(@as(usize, @intFromBool(!kept or r > 128)), forms.probe.native);
+            if (!kept) {
+                try t.expectEqualSlices(u16, try tk.words(&scope, try scope.qmm(x, w.w, w.scales, w.biases, 64, 8)), got);
+            } else if (!blocks or r >= 65) try t.expectEqualSlices(u16, today, got);
             const base = try host.alloc(u16, r * stride);
             const sample = try host.alloc(u16, r * stride);
             for (0..r) |i| for (0..stride) |j| {
@@ -625,11 +586,7 @@ test "hy41_tp gpu stairs: changed products against the old calls and float64, in
             const old = tk.distance(base, truth[0..base.len]);
             const err = tk.distance(sample, truth[0..sample.len]);
             errdefer std.debug.print("distance {e} against {e}\n", .{ err, old });
-            // The product and small_wide tests use 3× for rounded weights.
-            // A tile only regroups the additions, so use the tighter nine bound.
-            if (shifted == .tile) {
-                try t.expect(err < 0.0026 and err <= 1.05 * old);
-            } else try t.expect(err < 3 * old);
+            try t.expect(err < 3 * old);
         }
     }
 }

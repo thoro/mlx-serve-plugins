@@ -3,6 +3,7 @@
 const std = @import("std");
 const kit = @import("mlx_serve");
 const hc = @import("hc.zig");
+const forms = @import("../forms.zig");
 const l = @import("launch.zig");
 const tk = @import("testkit.zig");
 
@@ -394,59 +395,18 @@ test "hy41_tp gpu streams: the new streams never lie in the old ones' buffer, th
     }
 }
 
-test "hy41_tp stairs: only the four head mixes move to rows or sixteen slices" {
-    const trial = @import("../trial.zig");
-    trial.load(true);
-    defer trial.load(false);
-    for ([_]u32{ 0, 128, 256, 0 }) |mask| {
-        try t.expect(trial.pass(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, mask }, 0, 7));
-        for (1..385) |i| {
-            const r: c_int = @intCast(i);
-            const expected = if (mask == 128 and r <= 97) hc.Form.of(1) else if (mask == 128 and r <= 192) hc.Form.of(128) else hc.Form.of(r);
-            try t.expectEqualDeep(expected, hc.formFor(r, width, 4));
-            try t.expectEqualDeep(hc.Form.of(r), hc.formFor(r, width, 8));
-        }
-    }
+test "hy41_tp streams: small groups use pairs only for 17 through 40 rows" {
+    for (1..385) |r| for (1..33) |u| {
+        const on = u >= 2 and u <= 4 and r >= 17 and r <= 40;
+        try t.expectEqual(on, hc.smallPairs(u, r));
+        if (on) try t.expectEqualDeep(hc.Form{ .eight = 16 }, hc.Form.of(@intCast(r)));
+    };
 }
 
-test "hy41_tp gpu stairs: four head mixes stay near float64 across both transitions" {
+test "hy41_tp gpu streams: small groups keep every word of the eight-gate mix in pairs" {
     try tk.needNax();
-    const trial = @import("../trial.zig");
-    trial.load(true);
-    defer trial.load(false);
-    for ([_]usize{ 17, 24, 64, 97, 98, 129, 192, 193 }) |rows| {
-        var c = try Case.init(rows, 4);
-        defer c.host.deinit();
-        var g = l.Graph.init(t.allocator, tk.stream());
-        defer g.deinit();
-        const x = try c.streams(&g);
-        const site = try c.site(&g);
-        for ([_]u32{ 0, 128 }) |mask| {
-            try t.expect(trial.pass(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, mask }, 0, 7));
-            try check(&c, &g, (try hc.enter(&g, x, &site, eps)) orelse return error.Declined);
-        }
-    }
-}
-
-test "hy41_tp stairs: small groups use pairs only for 17 through 40 rows on bit nine" {
-    const trial = @import("../trial.zig");
-    trial.load(true);
-    defer trial.load(false);
-    for ([_]u32{ 0, 128, 512, 0x83ff, 0 }) |mask| {
-        try t.expect(trial.pass(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, mask }, 0, 7));
-        for (1..385) |r| for (1..33) |u| {
-            const on = (mask & 512) != 0 and u >= 2 and u <= 4 and r >= 17 and r <= 40;
-            try t.expectEqual(on, hc.smallPairs(u, r));
-            if (on) try t.expectEqualDeep(hc.Form{ .eight = 16 }, hc.formFor(@intCast(r), width, 8));
-        };
-    }
-}
-
-test "hy41_tp gpu stairs: small groups on bit nine keep every word of the eight-gate mix" {
-    try tk.needNax();
-    const trial = @import("../trial.zig");
-    trial.load(true);
-    defer trial.load(false);
+    const saved = forms.probe;
+    defer forms.probe = saved;
     for ([_]usize{ 16, 17, 20, 24, 27, 32, 40, 41 }) |rows| {
         var c = try Case.init(rows, 8);
         defer c.host.deinit();
@@ -454,15 +414,16 @@ test "hy41_tp gpu stairs: small groups on bit nine keep every word of the eight-
         defer g.deinit();
         var x = try c.streams(&g);
         const site = try c.site(&g);
+        forms.probe = .{};
         const original = (try hc.enter(&g, x, &site, eps)) orelse return error.Declined;
-        try t.expect(trial.pass(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, 512 }, 0, 7));
+        try t.expectEqual(0, forms.probe.pairs);
         x.large = hc.smallPairs(4, rows);
         const got = (try hc.enter(&g, x, &site, eps)) orelse return error.Declined;
+        try t.expectEqual(@as(usize, @intFromBool(rows >= 17 and rows <= 40)), forms.probe.pairs);
         try check(&c, &g, got);
         try t.expectEqualSlices(u16, try tk.words(&g, original.x), try tk.words(&g, got.x));
         for ([_][2]l.Array{ .{ original.gates, got.gates }, .{ original.h, got.h } }) |both| {
             try t.expectEqualSlices(u8, std.mem.sliceAsBytes(try floats(&g, both[0])), std.mem.sliceAsBytes(try floats(&g, both[1])));
         }
-        try t.expect(trial.pass(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 1, 0 }, 0, 7));
     }
 }
