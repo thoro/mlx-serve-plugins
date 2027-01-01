@@ -2351,6 +2351,8 @@ const Stacked = struct {
             var slot: u32 = 5000;
         };
         S.slot += 100;
+        // What the run before taught the model would change how many drafts this one's first round reads.
+        own.stays = @splat(.{});
         var r: Run = .{ .b = b, .m = m, .mask = mask, .users = x.users, .next_slot = S.slot };
         var ids: [512]u32 = undefined;
         var word: [most_users]u32 = undefined;
