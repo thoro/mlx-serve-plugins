@@ -2999,6 +2999,7 @@ const ListDraw = struct {
 /// What a group's lists and their merge need of a model, at the release's sizes. The caller frees `m.batch`.
 fn listModel(sc: *Scope, m: *Model, ly: *[1]dsv41.Layer) !void {
     ly[0].sink = try sc.ones(&.{ 1, 32, 1 }, .float32);
+    m.s = sc.s;
     m.n_layers = 1;
     m.layers = ly;
     m.act = .bfloat16;
