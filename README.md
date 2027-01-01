@@ -28,7 +28,7 @@ have yet. To use them:
 
 | Server (commit) | Plugins | `dsv41_tp` | `hy41_tp` | `nemochonk_tp` | `glm53_tp` | `ministral3` |
 |---|---|---|---|---|---|---|
-| [`mac-20270102a`](https://github.com/thoro/mlx-serve/releases/tag/mac-20270102a) (a73df78a9) | [`pair-20270102a`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20270102a) | 0.7.2 | 0.4.2 | 0.2.12 | 0.4.9 | 0.1.12 |
+| [`mac-20270102a`](https://github.com/thoro/mlx-serve/releases/tag/mac-20270102a) (0a090273e) | [`pair-20270102a`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20270102a) | 0.7.2 | 0.4.2 | 0.2.12 | 0.4.9 | 0.1.12 |
 | [`mac-20270101a`](https://github.com/thoro/mlx-serve/releases/tag/mac-20270101a) (6954251a0) | [`pair-20270101a`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20270101a) | 0.7.1 | 0.4.1 | 0.2.11 | 0.4.8 | 0.1.11 |
 | [`mac-20261231a`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261231a) (0b40625b0) | [`pair-20261231a`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261231a) | 0.7.0 | 0.4.0 | 0.2.10 | 0.4.7 | 0.1.10 |
 | [`mac-20261230c`](https://github.com/thoro/mlx-serve/releases/tag/mac-20261230c) (4112908f5) | [`pair-20261230c`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261230c) | 0.6.21 | 0.3.18 | 0.2.9 | 0.4.6 | 0.1.9 |
