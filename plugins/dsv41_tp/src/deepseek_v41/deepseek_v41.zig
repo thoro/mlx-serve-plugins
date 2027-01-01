@@ -649,7 +649,7 @@ pub const Dsv41Model = struct {
     fn isIndexSource(self: *const Dsv41Model, l: usize) bool {
         return l < self.n_layers and (self.cfg.dsv41_index_sources >> @intCast(l)) & 1 != 0;
     }
-    fn ratio(self: *const Dsv41Model, l: usize) usize {
+    pub fn ratio(self: *const Dsv41Model, l: usize) usize {
         return if (l < self.n_layers) self.cfg.dsv4_compress_ratios[l] else 0;
     }
     /// The latest layer at or above `l` that matches `pred` (config parse
@@ -1907,6 +1907,7 @@ pub fn init(gpa: std.mem.Allocator, whole: *const Config, w: *Weights, s: S, opt
     try warmRows(m);
     keepRoundCopies(m);
     m.batch = try batch.Kernels.init(gpa, m);
+    try batch.warmSmall(m);
     holdFirstTable(m);
     log.info("deepseek_v41: {d} layers, engram {d} layers, tensor rank {d} of {d}\n", .{ n_layers, m.engrams.len, opts.tp.rank, opts.tp.size });
     return m;

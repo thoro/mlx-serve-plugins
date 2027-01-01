@@ -8,6 +8,11 @@ Which release holds which version: [the table of releases](../../README.md#which
 
 Both Macs can now fold a PEFT or mlx-lm adapter into the trunk’s `attn.wo_a` weights at load with `--lora`.
 
+**Two to eight writers get their next tokens sooner.** Rounds of 5 to 10 rows take 0.5 to 1.3 ms less (2 to 4 %), and those of exactly five rows another 1.5 ms. Rounds of 11 to 15 rows
+take 0.2 ms less, and with 8 writers those of 17 to 25 rows 0.4 ms (measured with a trial build of 1 January 2027, both forms in one load). Over all rounds that is about 3 % more tokens a second for
+2 writers of prose and 1 % for 4 and 8 (calculated). The streams mix while the Macs add their answers from five rows on, and the products and lists of these rounds are cut to fit their
+row counts. The sums can round differently; the stream mixes keep the same words. The load makes the launches of such rounds before the first request. A lone writer's rounds stay as they were.
+
 ## Changes from 0.7.0 to 0.7.1
 
 **Two to eight writers get their next tokens sooner.** Rounds of 11 to 26 rows take 6 to 9 % less time, those of 5 to 10 rows about 4 % less
