@@ -95,28 +95,28 @@ Usual chats: temperature 1.0, thinking on, short questions, up to 800 tokens an 
 
 | Users | 1 | 2 | 4 | 8 | 16 | 32 |
 |---|---:|---:|---:|---:|---:|---:|
-| Prose | <<dsagain: 1 users, prose>> | <<dsagain: 2 users, prose>> | <<dschat: 4 users, prose>> | <<dschat: 8 users, prose>> | <<dschat: 16 users, prose>> | <<dschat: 32 users, prose>> |
-| New code | <<dsagain: 1 users, new code>> | <<dsagain: 2 users, new code>> | <<dschat: 4 users, new code>> | <<dschat: 8 users, new code>> | <<dschat: 16 users, new code>> | <<dschat: 32 users, new code>> |
+| Prose | 107 | 146 | 224 | 338 | 518 | 771 |
+| New code | 172 | 218 | 318 | 470 | 696 | 939 |
 
-The first word of a question that comes while the others write takes <<dschat, dsagain: first word, least to most>>, and <<dschat: first word, 32 at once>> when 32 questions come at once.
+The first word of a question that comes while the others write takes 88 to 271 ms, and 2.7 s when 32 questions come at once.
 
 | Greedy, tokens a second | Plain | New code | Copied code | Prose |
 |---|---:|---:|---:|---:|
-| One user | <<ds: one user, plain>> | <<ds: one user, new code>> | <<ds: one user, copied code>> | <<ds: one user, prose>> |
-| 32 users, while all write | | <<ds: 32 users, new code>> | | <<ds: 32 users, prose>> |
+| One user | 102.4 | 198.3 | 315.8 | 105.9 |
+| 32 users, while all write | | 1,117 | | 776 |
 
 32 agents, each with a chat of its own of 19,000 to 72,000 tokens and about 3,000 new tokens a turn, for 240 seconds:
 
 | Tokens a second | Tokens a round and agent | One round | Answers a minute | First word: median / 90 % below | Whole answer, median | Time in which a prompt is read |
 |---:|---:|---:|---:|---:|---:|---:|
-| <<ds: agents, tokens a second>> | <<ds: agents, tokens a round>> | <<ds: agents, ms a round>> ms | <<ds: agents, answers a minute>> | <<ds: agents, first word>> | <<ds: agents, whole answer>> | <<ds: agents, share reading>> |
+| 642 | 2.99 | 98.8 ms | 31.4 | 0.8 s / 1.5 s | 23.8 s | 33 % |
 
 One user and nothing else running, time to the first token:
 
 | New tokens | 500 | 1,000 | 2,000 | 3,000 | 4,200 | 6,200 |
 |---|---:|---:|---:|---:|---:|---:|
-| Behind a kept chat of 33,000 tokens | <<dsagain: 500 kept, ms>> | <<dsagain: 1000 kept, ms>> | <<dsagain: 2000 kept, ms>> | <<dsagain: 3000 kept, ms>> | <<dsagain: 4200 kept, ms>> | <<dsagain: 6200 kept, ms>> |
-| A new prompt | <<dsagain: 500 new, ms>> | <<dsagain: 1000 new, ms>> | <<dsagain: 2000 new, ms>> | <<dsagain: 3000 new, ms>> | <<dsagain: 4200 new, ms>> | <<dsagain: 6200 new, ms>> |
+| Behind a kept chat of 33,000 tokens | 179 ms | 235 ms | 338 ms | 444 ms | 547 ms | 723 ms |
+| A new prompt | 192 ms | 244 ms | 338 ms | 448 ms | 552 ms | 715 ms |
 
 ## Settings
 
