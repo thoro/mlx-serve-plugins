@@ -108,7 +108,7 @@ pub const Trunk = struct {
         const early = submits and c.tp.active() and w.tables.len > 0 and make != null;
         if (submits and !early and begun == null and prepared == null) try facts.handOver(g, open, .{});
         if (w.pass_head) |h| h.point(&h.before);
-        const found: A = if (begun) |b| b.found else if (w.tables.len > 0) try engram.lookup(g, cfg, &c, w.tables, every, taken, if (make) |b| b.past else null, if (early) open else null, histories, if (watch) |v| v.hashes else &.{}) else .{};
+        const found: A = if (begun) |b| b.found else if (w.tables.len > 0) try engram.lookup(g, cfg, &c, w.tables, every, taken, if (make) |b| b.seats[0].past else null, if (early) open else null, histories, if (watch) |v| v.hashes else &.{}) else .{};
         if (w.pass_head) |h| h.point(&h.after);
         if (watch) |v| v.poll(found);
         // Nothing before the first table reads its vectors, and the ranks must exchange them ahead of the first sum. Handed over, they are ahead.
@@ -391,7 +391,7 @@ const Flow = struct {
                 try f.feedForwardIn(&lg, i);
             }
             if (f.w.layers[i].attention.index != null) b.index[i] = g.escape(f.beside.index[i]);
-            if (i > 0 and i + 1 < b.layers and !handsOver(1, i)) continue;
+            if (i > 0 and i + 1 < b.layers and !handsOver(f.rows.tokens.len, i)) continue;
             try f.land();
             // The tables' vectors last: the GPU would wait there for the other rank.
             var all: [7]A = undefined;
@@ -452,16 +452,19 @@ const Flow = struct {
         var lg = f.g.scope();
         defer lg.deinit();
         f.c.g = &lg;
-        var views: [start.most_layers]kit.abi.plugin.KvView = @splat(.{});
+        var views: [start.most_layers * start.most_users]kit.abi.plugin.KvView = @splat(.{});
         defer for (&views) |*v| kit.bases.kv.release(f.c, v);
-        var all: [most_first + 2 * start.most_layers]A = undefined;
-        const at = if (when == .now) when.now.len else 0;
-        for (views[0..b.layers], b.row[0..b.layers], 0..) |*v, row, i| {
+        var all: [most_first + 2 * start.most_layers * start.most_users]A = undefined;
+        var n = if (when == .now) when.now.len else 0;
+        const at = n;
+        for (b.row[0..b.layers], 0..) |row, i| {
             f.c.layer = @intCast(i);
-            v.* = try attn.put(f.w.cfg, &f.w.layers[i].attention, f.c, f.c.caches[0], f.c.positions[0], row[0], row[1]);
-            all[at + 2 * i ..][0..2].* = .{ .{ .ctx = v.k.ctx }, .{ .ctx = v.v.ctx } };
+            for (views[i * f.rows.users ..][0..f.rows.users], f.c.caches[0..f.rows.users], f.c.positions[0..f.rows.users], 0..) |*v, cache, from, u| {
+                v.* = try attn.put(f.w.cfg, &f.w.layers[i].attention, f.c, cache, from, try f.rows.of(&lg, row[0], u), try f.rows.of(&lg, row[1], u));
+                all[n..][0..2].* = .{ .{ .ctx = v.k.ctx }, .{ .ctx = v.v.ctx } };
+                n += 2;
+            }
         }
-        const n = at + 2 * b.layers;
         switch (when) {
             .now => |xs| {
                 @memcpy(all[0..at], xs);

@@ -309,10 +309,13 @@ pub fn rowsAtOnce(g: *Graph, tables: []const Table, found: A) !?A {
     return fast.engram.rows(g, found, norms[0..tables.len], eps);
 }
 
-/// The streams of `x` with what waits in it and what table `t` makes of its `row` added; the rest as `addedTo`. A single row or a prompt can take one launch.
+/// The most rows of a round that take one launch: it won 0.26 to 0.45 ms a round of 2 to 32 rows, and nothing at 33 to 64 (1 January, log types-164634).
+pub const most_round = 32;
+
+/// The streams of `x` with what waits in it and what table `t` makes of its `row` added; the rest as `addedTo`. In one launch where that serves and pays.
 pub fn settledWith(g: *Graph, t: *const Table, x: streams.Streams, row: A, made: *const [most_early]A, silent: A, hc_eps: fast.hc.Eps, prompt: bool) !A {
     var ready = made.*;
-    if (fast.engram.at_once and (shape(row)[0] == 1 or prompt) and t.products() == most_early) {
+    if (fast.engram.at_once and (prompt or shape(row)[0] <= most_round) and t.products() == most_early) {
         for (&ready, 0..) |*p, i| if (p.ctx == null) {
             p.* = try t.matrix(i).times(g, row);
         };

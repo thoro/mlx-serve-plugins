@@ -4,6 +4,13 @@ Newest first. "This version" and "now" mean the version in the chapter's heading
 with 256 GB each. Many of the settings named here are gone: the [README](README.md) has those the plugin still reads.
 Which release holds which version: [the table of releases](../../README.md#which-release-fits-which).
 
+## Changes after 0.4.1
+
+Rounds of small groups are faster: with 2 to 8 users a round without drafts begins the first four layers of the next one (-0.64 / -0.73 / -0.92 ms a round
+at 2 / 4 / 8 users), an Engram layer of up to 32 rows takes one launch (-0.3 to -0.5 ms with 2 and 4 users), and with 2 to 4 users the drafts are weighed by
+measured round times and by how often the drafter was right (+1.5 to +5.6 % tokens a second; the +1.5 %, 2 users writing new code, is inside the noise).
+Two M5 Ultra, 1 January 2027, load types-164634-a-1.
+
 ## Changes from 0.4.0 to 0.4.1
 
 Rounds are faster for small groups, and so is reading long prompts. A row is one token, including a draft that the model checks.

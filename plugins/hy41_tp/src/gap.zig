@@ -38,9 +38,12 @@ pub const Count = struct {
     read: u64 = 0,
     thrown: u64 = 0,
     left: u64 = 0,
+    /// Plain rounds of a group: those begun behind the one before, and those of them that a round took.
+    plain: u64 = 0,
+    led: u64 = 0,
 
     fn tell(n: *const Count, what: []const u8, id: u32) void {
-        kit.log.debug("[gap] {s}={d} rounds {d} begun {d} taken {d} thrown {d} ahead {d} cut {d} rows {d} drafted {d} read {d} unread {d} left {d}\n", .{ what, id, n.rounds, n.begun, n.taken, n.begun - n.taken, n.ahead, n.cut, n.rows, n.drafted, n.read, n.thrown, n.left });
+        kit.log.debug("[gap] {s}={d} rounds {d} begun {d} taken {d} thrown {d} ahead {d} cut {d} rows {d} drafted {d} read {d} unread {d} left {d} plain {d} led {d}\n", .{ what, id, n.rounds, n.begun, n.taken, n.begun - n.taken, n.ahead, n.cut, n.rows, n.drafted, n.read, n.thrown, n.left, n.plain, n.led });
     }
 
     fn since(n: Count, was: Count) Count {
@@ -58,11 +61,11 @@ pub const Counts = struct {
     pub fn request(c: *Counts, slot: u32) void {
         const n = c.all.since(c.told);
         c.told = c.all;
-        if (n.begun + n.drafted > 0) n.tell("slot", slot);
+        if (n.begun + n.drafted + n.plain > 0) n.tell("slot", slot);
     }
 
     pub fn load(c: *const Counts) void {
-        if (c.all.begun + c.all.drafted > 0) c.all.tell("load", 0);
+        if (c.all.begun + c.all.drafted + c.all.plain > 0) c.all.tell("load", 0);
     }
 };
 
@@ -93,19 +96,21 @@ pub const Trace = struct {
         var kept: usize = 0;
         var copies: usize = 0;
         var ahead: usize = 0;
+        var led: usize = 0;
         for (lanes, outs) |*l, *out| {
             rows += out.round.rows;
             tokens += out.round.n;
             copies += @intFromBool(l.from == .host);
             ahead += @intFromBool(l.ahead);
+            led = @intFromBool(l.before != null);
             if (l.draw_row != null) {
                 asked += 1;
                 offered += l.n;
                 kept += out.round.accepted;
             }
         }
-        kit.log.info("[hy-round] rank={d} seq={d} begin={d} us={d} slots={d} rows={d} tokens={d} asked={d} offered={d} kept={d} copy={d} ahead={d}\n", .{
-            rank, t.seq, began, end - began, lanes.len, rows, tokens, asked, offered, kept, copies, ahead,
+        kit.log.info("[hy-round] rank={d} seq={d} begin={d} us={d} slots={d} rows={d} tokens={d} asked={d} offered={d} kept={d} copy={d} ahead={d} led={d}\n", .{
+            rank, t.seq, began, end - began, lanes.len, rows, tokens, asked, offered, kept, copies, ahead, led,
         });
         t.seq += 1;
     }
