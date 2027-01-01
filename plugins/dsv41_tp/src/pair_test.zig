@@ -9,6 +9,7 @@ const kit = @import("mlx_serve");
 const abi = kit.abi.plugin;
 const mlx = kit.mlx;
 const device = kit.mlx_device;
+const crt = kit.util.crt;
 const dsv41 = @import("deepseek_v41/deepseek_v41.zig");
 const digest = @import("draft_test.zig").digest;
 const engram_parts = @import("deepseek_v41/engram_parts.zig");
@@ -21,6 +22,8 @@ const row_steps = @import("deepseek_v41/row_steps.zig");
 const round_forms = @import("deepseek_v41/round_forms.zig");
 const gaps = @import("deepseek_v41/round_gaps.zig");
 const drawn = @import("deepseek_v41/drawn.zig");
+const most_slots = @import("deepseek_v41/round.zig").max_slots;
+const moe_nax = @import("deepseek_v41/decode/moe_nax.zig");
 const testing = std.testing;
 
 const A = mlx.mlx_array;
@@ -81,18 +84,21 @@ pub const Group = struct {
         try mlx.check(mlx.mlx_array_set(&kept, x));
         try parts[rank].append(testing.allocator, kept);
         const k = parts[rank].items.len - 1;
+        if (Live.stream != null) try Live.pass(k);
         const there = parts[1 - rank].items;
         var both = [2]A{ mlx.mlx_array_new(), mlx.mlx_array_new() };
         try mlx.check(mlx.mlx_array_set(&both[rank], x));
         const other = &both[1 - rank];
         if (k < there.len and mlx.mlx_array_dtype(there[k]) == mlx.mlx_array_dtype(x) and std.mem.eql(c_int, mlx.getShape(there[k]), mlx.getShape(x)))
             try mlx.check(mlx.mlx_array_set(other, there[k]))
+        else if (Live.stream != null)
+            return error.RanksPart
         else if (echo or mlx.mlx_array_dtype(x) == .int32)
             // The words two ranks compare (`checkRanksAgree`) before the other one ran: zeros would be another prompt.
             try mlx.check(mlx.mlx_array_set(other, x))
         else {
             const sh = mlx.getShape(x);
-            try mlx.check(mlx.mlx_zeros(other, sh.ptr, sh.len, mlx.mlx_array_dtype(x), cpu orelse mlx.gpuStream()));
+            try mlx.check(mlx.mlx_zeros(other, sh.ptr, sh.len, mlx.mlx_array_dtype(x), Live.stream orelse cpu orelse mlx.gpuStream()));
         }
         return both;
     }
@@ -108,8 +114,8 @@ pub const Group = struct {
         if (gathers) {
             const vec = mlx.mlx_vector_array_new_data(&both, 2);
             defer _ = mlx.mlx_vector_array_free(vec);
-            try mlx.check(mlx.mlx_concatenate_axis(&o, vec, 0, cpu orelse mlx.gpuStream()));
-        } else try mlx.check(mlx.mlx_add(&o, both[0], both[1], cpu orelse mlx.gpuStream()));
+            try mlx.check(mlx.mlx_concatenate_axis(&o, vec, 0, Live.stream orelse cpu orelse mlx.gpuStream()));
+        } else try mlx.check(mlx.mlx_add(&o, both[0], both[1], Live.stream orelse cpu orelse mlx.gpuStream()));
         if (!crosses) try mlx.check(mlx.mlx_array_eval(o));
         // A missing peer can leave both residuals zero, or a wholly masked
         // rank with 0/0 for its target scale. Use a provisional word only in
@@ -135,6 +141,65 @@ pub const Group = struct {
         }
         return o;
     }
+
+    /// Both ranks at once (`Pair.live`), on two threads that take turns at each collective: one runs at a time, as a plugin's globals are one process's.
+    const Live = struct {
+        threadlocal var own: usize = 0;
+        threadlocal var stream: ?mlx.mlx_stream = null;
+        var holder: std.atomic.Value(usize) = .init(0);
+        /// This rank has ended, whole or not.
+        var over: [2]std.atomic.Value(bool) = @splat(.init(false));
+        var failed: [2]?anyerror = @splat(null);
+
+        /// The longest turn of a rank, its launches' compiling included. Behind it stands a launch that never ends.
+        const longest_ms = 45_000;
+
+        fn wait() void {
+            const start = crt.monotonicMs();
+            while (holder.load(.acquire) != own) {
+                if (crt.monotonicMs() - start > longest_ms) stands();
+                std.Thread.yield() catch {};
+            }
+            rank = own;
+        }
+
+        /// Ends the process, for nothing else ends a launch: names the collective the other rank is at or before. The gathers behind the last sum count a
+        /// draft's words.
+        fn stands() noreturn {
+            const theirs = calls[1 - own].items;
+            const at = parts[1 - own].items.len;
+            std.debug.panic("rank {d} has held its turn for {d} s: {s} collective {d}, its last ones {s}", .{
+                1 - own, longest_ms / 1000, if (theirs.len > at) "it evaluates its part of" else "it is before", at, theirs[theirs.len -| 24..],
+            });
+        }
+
+        /// Until the other rank is at its collective `k` too.
+        fn pass(k: usize) !void {
+            if (!over[1 - own].load(.acquire)) {
+                holder.store(1 - own, .release);
+                wait();
+            }
+            if (parts[1 - own].items.len <= k) return error.RanksPart;
+        }
+
+        fn thread(comptime P: type, program: anytype, r: usize, m: *P.Model, where: mlx.mlx_device_type) void {
+            own = r;
+            wait();
+            const dev = mlx.mlx_device_new_type(where, 0);
+            defer _ = mlx.mlx_device_free(dev);
+            // MLX's streams belong to the thread that made them.
+            stream = mlx.mlx_stream_new_device(dev);
+            m.s = stream.?;
+            m.mdl.s = stream.?;
+            program.run(r, m) catch |e| {
+                failed[r] = e;
+            };
+            // Nothing of this thread's stream may run on behind it.
+            _ = mlx.mlx_synchronize(stream.?);
+            over[r].store(true, .release);
+            holder.store(1 - r, .release);
+        }
+    };
 
     fn sum(_: ?*anyopaque, x: abi.Array, out: *abi.Array) callconv(.c) abi.Verdict {
         out.* = .{ .ctx = (combine(.{ .ctx = x.ctx }, false) catch |e| return .named(.failed, @errorName(e))).ctx };
@@ -266,6 +331,31 @@ pub fn Pair(comptime P: type) type {
                 try P.shareAs(m, if (r == rank) word else .shared, &out);
                 try testing.expect(out.isOk());
             };
+        }
+
+        /// Runs `program` once, both ranks together (`Group.Live`), on `where`. `settle` runs one as often as it has collectives, too long for many rounds.
+        pub fn live(self: *Self, program: anytype, where: mlx.mlx_device_type) !void {
+            const Live = Group.Live;
+            // What a load left to this thread's stream no other thread can run.
+            for (self.ranks) |m| for (m.mdl.owned.items) |x| try mlx.check(mlx.mlx_array_eval(x));
+            const was = self.ranks[0].s;
+            defer for (self.ranks) |m| {
+                m.s = was;
+                m.mdl.s = was;
+            };
+            for (0..2) |r| Group.begin(r);
+            Live.holder.store(0, .release);
+            Live.failed = @splat(null);
+            for (&Live.over) |*o| o.store(false, .release);
+            var threads: [2]std.Thread = undefined;
+            for (&threads, self.ranks, 0..) |*t, m, r| t.* = try std.Thread.spawn(.{ .stack_size = 64 << 20 }, Live.thread, .{ P, program, r, m, where });
+            for (threads) |t| t.join();
+            for (Live.failed, 0..) |e, r| if (e) |x| if (x != error.RanksPart) {
+                std.debug.print("rank {d} failed with {t}\n", .{ r, x });
+                return x;
+            };
+            for (Live.failed) |e| if (e) |x| return x;
+            try testing.expectEqual(Group.parts[0].items.len, Group.parts[1].items.len);
         }
 
         /// Runs `program` (`run(rank, model)`) on both ranks until no collective's part changes.
@@ -1247,13 +1337,13 @@ fn greedyGroups(comptime P: type, pair: *Pair(P), mask: A) !void {
     const Program = struct {
         n: u32,
         mask: abi.Array,
-        rounds: [2][32]abi.Round = undefined,
+        rounds: [2][most_slots]abi.Round = undefined,
 
         fn run(p: *@This(), rank: usize, m: *P.Model) !void {
             defer m.ahead.clear();
-            var slots: [32]u32 = undefined;
-            var fs: [32]abi.Forward = undefined;
-            var outs: [32]abi.ForwardOut = @splat(.{});
+            var slots: [most_slots]u32 = undefined;
+            var fs: [most_slots]abi.Forward = undefined;
+            var outs: [most_slots]abi.ForwardOut = @splat(.{});
             // What the matrix-unit experts allow.
             m.mdl.batch.group_slots = @max(16, p.n);
             m.mdl.batch.round_rows = if (p.n > 16) 384 else 64;
@@ -1297,7 +1387,8 @@ fn greedyGroups(comptime P: type, pair: *Pair(P), mask: A) !void {
             }
         }
     };
-    for ([_]u32{ 2, 10, 16, 32 }) |n| for ([_]bool{ false, true }) |masked| {
+    for ([_]u32{ 2, 10, 16, 32, 33, 48, 64, 65, 96, 128, 192 }) |n| for ([_]bool{ false, true }) |masked| {
+        errdefer std.debug.print("greedy group: {d} requests, masked {}\n", .{ n, masked });
         var p: Program = .{ .n = n, .mask = .{ .ctx = if (masked) mask.ctx else null } };
         try pair.settle(&p);
         var rows: c_int = 0;
@@ -1340,21 +1431,22 @@ fn greedyGroups(comptime P: type, pair: *Pair(P), mask: A) !void {
         if (n == 16) try testing.expectEqual(64, rows);
         if (n > 16) try testing.expect(rows > 128 and rows <= 384);
         for (Group.parts) |parts| {
-            // Three gathers of drafts, the trunk's, and three of the next round's drafts.
-            try testing.expectEqual(7, parts.items.len);
-            try testing.expectEqualSlices(c_int, &.{ rows, 2 }, mlx.getShape(parts.items[3]));
+            // Three gathers of drafts, the trunk's, and three of the next round's drafts. The stages draft less for more than 128 requests.
+            const width: usize = @min(3, 384 / n);
+            try testing.expectEqual(2 * width + 1, parts.items.len);
+            try testing.expectEqualSlices(c_int, &.{ rows, 2 }, mlx.getShape(parts.items[width]));
         }
     };
 }
 
 /// A round of `slots`: each brings six copied drafts, or with `copies` off three stage drafts. A request without a state starts at one token.
 fn manyRound(comptime P: type, m: *P.Model, mask: abi.Array, slots: []const u32, copies: bool, outs: []abi.ForwardOut) !void {
-    m.mdl.batch.group_slots = 32;
-    m.mdl.batch.round_rows = 384;
+    m.mdl.batch.group_slots = @max(32, slots.len);
+    m.mdl.batch.round_rows = moe_nax.max_rows;
     defer m.mdl.batch.group_slots = 16;
     defer m.mdl.batch.round_rows = 64;
-    var at: [32]u32 = undefined;
-    var fs: [32]abi.Forward = undefined;
+    var at: [most_slots]u32 = undefined;
+    var fs: [most_slots]abi.Forward = undefined;
     for (fs[0..slots.len], at[0..slots.len], slots, 0..) |*f, *n, *slot, i| {
         const st = m.slots.get(slot.*) orelse fresh: {
             const new = try P.start(m, slot.*);
@@ -1377,7 +1469,7 @@ fn manyRound(comptime P: type, m: *P.Model, mask: abi.Array, slots: []const u32,
 }
 
 const many_slots = blk: {
-    var s: [32]u32 = undefined;
+    var s: [most_slots]u32 = undefined;
     for (&s, 0..) |*x, i| x.* = 500 + i;
     break :blk s;
 };
@@ -1390,7 +1482,7 @@ fn stepRows(comptime P: type, pair: *Pair(P), mask: A) !void {
         price: row_steps.Price,
         copies: bool,
         rows: [2]u32 = @splat(0),
-        rounds: [2][32]abi.Round = undefined,
+        rounds: [2][most_slots]abi.Round = undefined,
 
         fn run(p: *@This(), rank: usize, m: *P.Model) !void {
             defer m.ahead.clear();
@@ -1398,7 +1490,7 @@ fn stepRows(comptime P: type, pair: *Pair(P), mask: A) !void {
             price.* = p.price;
             defer price.* = .{};
             for (many_slots) |s| m.drop(s);
-            var outs: [32]abi.ForwardOut = @splat(.{});
+            var outs: [most_slots]abi.ForwardOut = @splat(.{});
             try manyRound(P, m, p.mask, many_slots[0..p.n], p.copies, &outs);
             p.rows[rank] = 0;
             for (outs[0..p.n], p.rounds[rank][0..p.n]) |o, *r| {
@@ -1414,6 +1506,7 @@ fn stepRows(comptime P: type, pair: *Pair(P), mask: A) !void {
     defer round_forms.use(round_forms.all);
     // At 13 to 16 the extra stage drafts fit the same step. Copies at 16 already end there.
     // With no timing history the unpriced policy is the reference.
+    var wrong: usize = 0;
     for ([_]struct { u32, bool, bool, u32 }{
         .{ 28, true, true, 192 },  .{ 28, true, false, 196 },
         .{ 16, true, true, 112 },  .{ 16, true, false, 112 },
@@ -1422,6 +1515,14 @@ fn stepRows(comptime P: type, pair: *Pair(P), mask: A) !void {
         .{ 16, false, true, 31 },  .{ 16, false, false, 31 },
         .{ 15, false, true, 29 },  .{ 13, false, true, 25 },
         .{ 13, false, false, 25 }, .{ 12, false, true, 23 },
+        .{ 48, true, true, 336 },  .{ 48, true, false, 336 },
+        .{ 48, false, true, 96 },  .{ 48, false, false, 95 },
+        .{ 64, true, true, 384 },  .{ 64, true, false, 384 },
+        .{ 64, false, true, 128 }, .{ 64, false, false, 127 },
+        // With this price (127 ms at 128 rows, 0.53 ms a row) an even chance pays there: 0.5 x 127 > 0.53 x 112 words. By the constants it ended at 128.
+        .{ 96, true, true, 384 },  .{ 96, false, true, 192 },
+        .{ 96, false, false, 128 },
+        .{ 192, true, true, 384 }, .{ 192, false, true, 192 },
     }) |c| {
         const n, const copies, const known, const old = c;
         for ([_]bool{ true, false }) |low| {
@@ -1432,6 +1533,20 @@ fn stepRows(comptime P: type, pair: *Pair(P), mask: A) !void {
             errdefer std.debug.print("{d} requests, copies {}, known {}, low {}: {any} rows\n", .{ n, copies, known, low, p.rows });
             try pair.settle(&p);
             for (p.rounds[0][0..n], p.rounds[1][0..n]) |a, b| try testing.expectEqualDeep(a, b);
+            if (p.rows[0] == rows and p.rows[1] == rows) continue;
+            std.debug.print("{d} requests, copies {}, known {}, low {}: {any} rows, not {d}\n", .{ n, copies, known, low, p.rows, rows });
+            wrong += 1;
+        }
+    }
+    try testing.expectEqual(0, wrong);
+    // By hand: a copied draft is kept with 0.964, 52 ms and half a ms a row. Before the price tells, the constants take all drafts up to 384 rows; the
+    // price takes those of a place while 0.5 x words / ms stays under 0.964, 0.929, 0.895. Up to 32 requests it only moves the end to a step.
+    for ([_]struct { u32, u32, u32 }{ .{ 28, 196, 192 }, .{ 32, 224, 224 }, .{ 48, 336, 144 }, .{ 64, 384, 192 }, .{ 96, 384, 192 }, .{ 192, 384, 384 } }) |c| {
+        for ([_]row_steps.Price{ .{}, row_steps.stairs(52, 0.5, 0) }, [_]u32{ c[1], c[2] }) |price, rows| {
+            var p: Program = .{ .n = c[0], .mask = .{ .ctx = mask.ctx }, .copies = true, .price = price };
+            errdefer std.debug.print("{d} requests, price of {d} rounds: {any} rows, not {d}\n", .{ c[0], price.seen, p.rows, rows });
+            try pair.settle(&p);
+            for (p.rounds[0][0..p.n], p.rounds[1][0..p.n]) |a, b| try testing.expectEqualDeep(a, b);
             try testing.expectEqual([2]u32{ rows, rows }, p.rows);
         }
     }
@@ -2319,12 +2434,12 @@ fn furthestRide(want: []const Part, got: []const Part) !f64 {
 }
 
 /// The CPU's answers to the kernels (Linux test programs only).
-const answers = if (builtin.os.tag == .linux) @import("cpu_metal.zig") else struct {};
+pub const answers = if (builtin.os.tag == .linux) @import("cpu_metal.zig") else struct {};
 /// Whether the tests on these answers run: a debug build would take many minutes (`-Doptimize=ReleaseFast`).
-const answered = builtin.os.tag == .linux and builtin.mode != .debug;
+pub const answered = builtin.os.tag == .linux and builtin.mode != .debug;
 
 /// Who answers the kernels.
-const Arithmetic = union(enum) {
+pub const Arithmetic = union(enum) {
     /// The chip, bf16 activations.
     metal,
     /// The CPU in f64, f32 activations: a row's numbers do not depend on the rows beside it.
@@ -2332,17 +2447,17 @@ const Arithmetic = union(enum) {
     /// The same with activations rounded to bf16, each form with errors of its own from this seed: a chip's rounding, for a look at the test itself.
     rounded: u64,
 
-    fn begin(how: Arithmetic) void {
+    pub fn begin(how: Arithmetic) void {
         dsv41.load_act = if (how == .metal) .bfloat16 else .float32;
         if (comptime builtin.os.tag == .linux) answers.strangers = 0;
     }
 
-    fn end() void {
+    pub fn end() void {
         dsv41.load_act = .bfloat16;
     }
 
     /// From here on the launches are form `f`'s.
-    fn form(how: Arithmetic, f: usize) void {
+    pub fn form(how: Arithmetic, f: usize) void {
         if (comptime builtin.os.tag == .linux) answers.jitter = if (how == .rounded) .{ .seed = how.rounded *% 8 +% f, .size = 1e-4 } else null;
     }
 };

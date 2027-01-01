@@ -544,7 +544,8 @@ const LoadOptions = packed struct(u32) {
     ride: u2,
     trial_mode: u2,
     lora: bool,
-    _: u26 = 0,
+    group: u8,
+    _: u18 = 0,
 
     const names = .{
         .{ "ride", "DSV41TP_RIDE_ROUNDS" },
@@ -580,6 +581,7 @@ fn agreeToLoad(mine: Readiness, drafts: bool, armed: bool, out: *Verdict) !?usiz
         .ride = @truncate(ride_rounds.read()),
         .trial_mode = trial.read(),
         .lora = armed,
+        .group = round.read(),
     };
     const row = [check_words]i32{ check_magic, @bitCast(plan_word), @bitCast(options), expert_vote.Setting.requested().word(), kernels[0], kernels[1], @bitCast(source_low), @backingInt(mine) };
     var all: [2 * check_words]i32 = undefined;
@@ -604,6 +606,10 @@ fn agreeToLoad(mine: Readiness, drafts: bool, armed: bool, out: *Verdict) !?usiz
                 out.* = Verdict.refuse(.unsupported, "dsv41_tp: " ++ x[1] ++ expected);
                 return null;
             }
+        }
+        if (options.group == round.unknown_width or other.group != options.group) {
+            out.* = Verdict.refuse(.unsupported, std.fmt.comptimePrint("dsv41_tp: DSV41TP_GROUP must be {d} to {d}, the same on both Macs", .{ round.usual_slots, round.max_slots }));
+            return null;
         }
         if (other.lora != options.lora) {
             out.* = Verdict.refuse(.unsupported, "dsv41_tp: give the same --lora on both Macs");
@@ -826,7 +832,7 @@ fn unserved(f: *const abi.Forward, image_rows: usize, hidden: usize) Verdict {
     return .ok;
 }
 
-/// Every slot's next token, the logits `[slots, vocab]` in the host's order. Past `batch.max_states` slots the steps run one
+/// Every slot's next token, the logits `[slots, vocab]` in the host's order. Past `Kernels.stepSlots` slots the steps run one
 /// after another, cut alike on both ranks.
 fn runBatch(m: *Model, slots: []const u32, ids: []const u32, want: abi.Logits) !A {
     const tracked = trial.otherGroup(slots.len, m.mdl.chunk != null);
@@ -837,8 +843,8 @@ fn runBatch(m: *Model, slots: []const u32, ids: []const u32, want: abi.Logits) !
     defer parts.deinit(gpa);
     var lo: usize = 0;
     while (lo < slots.len) {
-        const hi = @min(slots.len, lo + batch.max_states);
-        var states: [batch.max_states]*dsv41.State = undefined;
+        const hi = @min(slots.len, lo + m.mdl.batch.stepSlots());
+        var states: [round.max_slots]*dsv41.State = undefined;
         for (slots[lo..hi], states[0 .. hi - lo]) |slot, *st| st.* = m.slots.get(slot).?;
         // A lone slot's step is the one-slot step.
         const y = if (hi - lo == 1) try dsv41.extendLast(m.mdl, gpa, states[0], ids[lo..hi], .{}) else try batch.step(m.mdl, gpa, states[0 .. hi - lo], ids[lo..hi]);
@@ -958,7 +964,7 @@ fn roundServed(m: *Model, f: *const abi.Forward) Verdict {
 
 /// How many tokens the stages draft for each of `slots` requests.
 fn draftWidth(m: *const Model, slots: usize) usize {
-    return round.stageWidth(m.mdl.dspark.?.block, slots, round.stageRows(m.mdl.batch.round_rows, dsv41.tp_moe_cap));
+    return round.draftWidth(m.mdl.dspark.?.block, slots, m.mdl.batch.round_rows, dsv41.tp_moe_cap);
 }
 
 /// The host can mix copies, stage drafts and plain tokens in one verify. Compact just the stage
@@ -1040,7 +1046,7 @@ fn openRounds(m: *Model, fs: []const abi.Forward, rounds: []Round, results: []A,
         for (rounds, offers[0..fs.len]) |*r, *o| {
             o.* = .from(&r.block, if (r.drafted) r.calibration() else null, &r.st.copies);
         }
-        round.fit(offers[0..fs.len], most, sure);
+        round.fit(offers[0..fs.len], most, sure, if (greedy_mask != null) round.learnedLevel(fs.len, &m.mdl.batch.price) else null);
         for (rounds, offers[0..fs.len]) |*r, o| r.block.n = o.keep;
     }
     if (greedy_mask != null and row_steps.serves(fs.len)) endOnStep(m, rounds, offered[0..fs.len], most);
@@ -1951,6 +1957,7 @@ const ahead_test = @import("src/ahead_test.zig");
 const together_test = @import("src/together_test.zig");
 const group_test = @import("src/group_test.zig");
 const law_test = @import("src/law_test.zig");
+const wide_test = @import("src/wide_test.zig");
 const inside_test = if (inside.known) @import("src/inside_test.zig") else struct {};
 
 fn noCollective(_: ?*anyopaque, _: abi.Array, _: *abi.Array) callconv(.c) Verdict {
@@ -2255,6 +2262,12 @@ test "dsv41_tp: one rank's refusal refuses the load on both, by name, before a w
     try testing.expectEqual(null, try agreeToLoad(.ok, false, false, &out));
     try testing.expectEqual(Verdict.Code.unsupported, out.code);
     try testing.expect(std.mem.indexOf(u8, out.why.slice(), "mtp setting") != null);
+    // The other asks for groups of 33.
+    out = .ok;
+    dist.all_gather = fakeGatherAt(check_words - 3, 1 << @bitOffsetOf(LoadOptions, "group"));
+    try testing.expectEqual(null, try agreeToLoad(.ok, false, false, &out));
+    try testing.expectEqual(Verdict.Code.unsupported, out.code);
+    try testing.expect(std.mem.indexOf(u8, out.why.slice(), "DSV41TP_GROUP") != null);
     // A changed source or build plan must be diagnosed even when all settings match.
     inline for (.{ 1, 6 }) |word| {
         out = .ok;
@@ -2559,11 +2572,15 @@ test "dsv41_tp drawn chat: registered step_group offers drafts under the shared 
 }
 
 test "dsv41_tp drawn replies: 1,500 rounds through step_group keep the model's own probabilities, the same words on both ranks" {
-    try law_test.replies(Driven, false);
+    try law_test.replies(Driven, .usual);
+}
+
+test "dsv41_tp wide group drawn: as many writers as a group takes keep the model's own probabilities, the same words on both ranks" {
+    try law_test.replies(Driven, .wide);
 }
 
 test "dsv41_tp drawn solo GPU: same replies as host settlement across two live ranks" {
-    try law_test.replies(Driven, true);
+    try law_test.replies(Driven, .solo);
 }
 
 test "dsv41_tp ride merge: 16 writers times 3 on the Engram trunk with all forms, then five ordinary writers" {
@@ -2617,6 +2634,14 @@ test "dsv41_tp ride rounds: the same in exact arithmetic on the release's pack" 
 
 test "dsv41_tp group: CPU ranks agree on mixed drafts and rewind each slot to its own prefix" {
     try pair_test.cpuGroups(Driven);
+}
+
+test "dsv41_tp wide group: both ranks give requests in one group of over 32 the words they have in smaller ones, in exact arithmetic" {
+    try wide_test.exact(Driven, fixture.v41EngramDsparkFiles);
+}
+
+test "dsv41_tp wide group: the same on the chip, on the release kernels" {
+    try wide_test.chip(Driven, fixture.v41ReleaseDsparkFiles);
 }
 
 test "dsv41_tp row steps: a model loaded again has no price of a round" {

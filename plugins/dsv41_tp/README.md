@@ -10,7 +10,7 @@ What changed in each version, with its measurements, is in [CHANGELOG.md](CHANGE
 
 - Text, for up to 32 requests in one decode step. More live requests run as several steps.
 - Images, where the pack has the vision tower.
-- Drafts with the pack's DSpark stages, for 1 to 32 requests in one round, greedy or sampled. The model checks every
+- Drafts with the pack's DSpark stages, for 1 to 32 requests in one round (up to 192 with `DSV41TP_GROUP`), greedy or sampled. The model checks every
   draft. A request that sets both top-k and top-p lets the server draw its tokens.
 - A prompt cache in memory.
 - Layered ablation profiles whose one site is the attention output. Such a request drafts outside the groups, and its
@@ -130,6 +130,7 @@ Set them in the environment of **both** processes, with the same value. A load w
 |---|---|---|
 | `DSV41TP_EXPERT_VOTE` | off | Trades quality for speed when many requests run together, see below |
 | `DSV41TP_RIDE_ROUNDS` | `1` | While someone else's long text prompt is being read, your reply can advance after each pass (about 3 seconds per full pass on our pair). Older servers can advance it only during the last pass. Set `0` on both Macs to disable this. |
+| `DSV41TP_GROUP` | `32` | The most requests that write in one round, 32 to 192, the same on both Macs. Set it to the server's `--max-concurrent` or higher, for that is how many write at once: when more write than a round holds, none of them drafts. The server says at load how the two fit. Above 32 it needs the server of the same release |
 | `DSV41TP_HEAD_8BIT` | off | `1` takes the tokens from a copy of the vocabulary head rounded to 8 bits. Lossy; the log says so |
 
 With `--prefill-decode-share 0 --boundary-admit` on the server, a short question can also start

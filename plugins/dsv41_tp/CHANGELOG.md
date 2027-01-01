@@ -8,6 +8,18 @@ Which release holds which version: [the table of releases](../../README.md#which
 
 Both Macs can now fold a PEFT or mlx-lm adapter into the trunk’s `attn.wo_a` weights at load with `--lora`.
 
+**Up to 192 requests write in one round.** Set `DSV41TP_GROUP` to the server's `--max-concurrent` on both Macs (32 to 192); unset, a round holds 32 as before. All in one load with a trial
+build of 1 January 2027:
+
+| Writers | Tokens a second | Best 10 seconds |
+|---|---|---|
+| 32 | 732 | 776 |
+| 64 | 903 | 1,005 |
+| 96 | 1,052 | 1,185 |
+| 128 | 1,145 | 1,280 |
+
+Above 32 writers a round takes its drafts by the round times that this load has measured: 1.5 % more tokens a ms with 64 writers, 2.4 % with 96 and 3.5 % with 128.
+
 **Two to eight writers get their next tokens sooner.** Rounds of 5 to 10 rows take 0.5 to 1.3 ms less (2 to 4 %), and those of exactly five rows another 1.5 ms. Rounds of 11 to 15 rows
 take 0.2 ms less, and with 8 writers those of 17 to 25 rows 0.4 ms (measured with a trial build of 1 January 2027, both forms in one load). Over all rounds that is about 3 % more tokens a second for
 2 writers of prose and 1 % for 4 and 8 (calculated). The streams mix while the Macs add their answers from five rows on, and the products and lists of these rounds are cut to fit their

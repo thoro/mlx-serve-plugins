@@ -46,7 +46,8 @@ const Scope = dsv41.Scope;
 const State = dsv41.State;
 const Split = dsv41.Split;
 
-/// The most requests one plain step takes. A group can have more rows, up to a ring's slack per slot.
+/// The most requests one plain step takes, where the load groups no more (`Kernels.stepSlots`). A group can have more rows, up to a ring's slack
+/// per slot.
 pub const max_states = 32;
 pub const verify_rows = dsv41.RING_SLACK;
 /// The most rows of a round the server scores itself: sixteen requests' longest blocks. More requests share them.
@@ -79,8 +80,9 @@ fn buildSplitMerge() !mlx.mlx_fast_metal_kernel {
     return dsv41.buildKernel("dsv41tp_split_merge", &.{ "left_acc", "left_m", "left_l", "right_acc", "right_m", "right_l", "sink", "meta", "periods" }, &.{"out"}, source, dsv41.UNROPE_HEADER);
 }
 
-/// The blocks `wholeOutput` merges at once: a group's.
-const whole_blocks = round.max_slots / dkern.attn.USERS;
+/// The blocks one launch of `wholeHeads` merges: those of a group of the usual width. A launch binds four buffers a block and four more, so Metal's
+/// 31 would end it at six.
+const whole_blocks = round.usual_slots / dkern.attn.USERS;
 
 /// `merge_rows` over `n` blocks of one split count, written as the half `[groups, rows, k]` that `wo_a`'s launch reads. The blocks' rows come from
 /// their shapes, so uneven drafts make no new kernel.
@@ -192,7 +194,7 @@ pub const Kernels = struct {
         if (nax) {
             k.moe_nax = try dkern.moe_nax.build();
             k.round_rows = dkern.moe_nax.max_rows;
-            k.group_slots = round.max_slots;
+            k.group_slots = round.groupWidth();
             k.votes = .requested();
             if (k.votes.best != 0) {
                 k.vote = try expert_vote.build();
@@ -223,9 +225,13 @@ pub const Kernels = struct {
         return k;
     }
 
-    /// The join covers all N greedy lanes and up to N sampled lanes in 64 threads.
+    /// The most requests one plain step takes: a wider group's all share its experts.
+    pub fn stepSlots(k: *const Kernels) usize {
+        return @max(max_states, k.group_slots);
+    }
+
     pub fn fusedDraw(k: *const Kernels, n: usize) ?*const FusedDraw {
-        if (n == 0 or n > round.max_slots or n > 32) return null;
+        if (n == 0 or n > round.max_slots) return null;
         return if (k.draw_fused) |*f| f else null;
     }
 
@@ -533,10 +539,10 @@ pub const Step = struct {
 };
 
 /// `ids[k]` forwarded at `states[k]`'s end, for each k: the rows' logits `[N, vocab]` f32 in that order (caller frees). N is
-/// 1..`max_states`, no state twice. After an error the states are not usable: some layers hold the token and some do not.
+/// 1..`Kernels.stepSlots`, no state twice. After an error the states are not usable: some layers hold the token and some do not.
 pub fn step(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u32) !A {
     const N = states.len;
-    if (N < 1 or N > max_states or ids.len != N) return error.Dsv41BatchWidth;
+    if (N < 1 or N > m.batch.stepSlots() or ids.len != N) return error.Dsv41BatchWidth;
     for (states, 0..) |st, k| {
         if (st.decoder_stale) return error.Dsv41DecodeOnStaleState;
         if (std.mem.indexOfScalar(*State, states[0..k], st) != null) return error.Dsv41BatchState;
@@ -1293,7 +1299,7 @@ fn joinedOut(sc: *Scope, m: *Model, b: *const Step, li: usize, rows: []const dsv
     // and sums wo_a in head order. A BF16 merge can change the next index picks.
     if (solo) return if (ready) |parts| try trunkOutput(sc, m, ly, b.at, parts) else null;
     var runs: [max_rows]A = undefined;
-    if (ready) |parts| return try wholeOutput(sc, m, li, b.at, parts) orelse try attnOutRows(sc, m, li, try mergeHeads(sc, m, li, b.at, parts, &runs), b.slots);
+    if (ready) |parts| return try wholeOutput(sc, m, li, b.at, parts, b.slots) orelse try attnOutRows(sc, m, li, try mergeHeads(sc, m, li, b.at, parts, &runs), b.slots);
     // Even when a split kernel declines, only the scores and inverse RoPE are per request.
     const heads = runs[0..b.states.len];
     for (heads, b.states, b.at, rows, reads, 0..) |*o, st, n, rw, rd, k|
@@ -1398,10 +1404,11 @@ pub fn mergeHeads(sc: *Scope, m: *const Model, li: usize, at: []const usize, par
 }
 
 /// `attnOutRows` of `mergeHeads`, the same words without the copies between the merge, `wo_a` and `wo_b`; null where today's launches run.
-fn wholeOutput(sc: *Scope, m: *const Model, li: usize, at: []const usize, parts: []const dkern.attn.Partials) !?A {
+fn wholeOutput(sc: *Scope, m: *const Model, li: usize, at: []const usize, parts: []const dkern.attn.Partials, slots: usize) !?A {
     if (at.len < dkern.wide_proj.least or !round_forms.on(.one_merge)) return null;
     const k = m.batch.wide_proj orelse return null;
-    if (parts.len == 0 or parts.len > whole_blocks or m.batch.whole_merge[parts.len - 1] == null) return null;
+    if (parts.len == 0 or m.batch.whole_merge[@min(parts.len, whole_blocks) - 1] == null) return null;
+    if (parts.len > whole_blocks and (slots <= round.usual_slots or !wholeRuns(parts))) return null;
     if (alikeRows(parts) != at.len) return null;
     const ly = &m.layers[li];
     const width = dkern.wide_proj.Kernel.bothServes(&ly.wo_a, &ly.wo_b, at.len) orelse return null;
@@ -1411,8 +1418,39 @@ fn wholeOutput(sc: *Scope, m: *const Model, li: usize, at: []const usize, parts:
     return try k.both(sc, &ly.wo_a, &ly.wo_b, try wholeHeads(sc, m, li, at, parts, groups));
 }
 
-/// The merged heads of `parts`, inverse-roped, as half `[groups, rows, k]`.
+/// Whether each launch of `wholeHeads` has the rows its positions need: MLX binds fewer than eight as constants, another text.
+fn wholeRuns(parts: []const dkern.attn.Partials) bool {
+    var i: usize = 0;
+    while (cut(parts.len, whole_blocks, i)) |r| : (i += 1) {
+        var rows: usize = 0;
+        for (parts[r[0]..r[1]]) |p| rows += dim(p.acc, 0);
+        if (rows < 8) return false;
+    }
+    return true;
+}
+
+/// Merges of more than one launch. Only tests read it.
+pub var joined_merges: u32 = 0;
+
+/// The merged heads of `parts`, inverse-roped, as half `[groups, rows, k]`. The blocks of a group past the usual width take several launches, whose
+/// heads are joined for the one product behind them: a second product would read its weights again.
 fn wholeHeads(sc: *Scope, m: *const Model, li: usize, at: []const usize, parts: []const dkern.attn.Partials, groups: usize) !A {
+    if (parts.len <= whole_blocks) return wholeLaunch(sc, m, li, at, parts, groups);
+    joined_merges +%= 1;
+    var runs: [max_rows / whole_blocks + 1]A = undefined;
+    var n: usize = 0;
+    var lo: usize = 0;
+    while (cut(parts.len, whole_blocks, n)) |r| : (n += 1) {
+        const mine = parts[r[0]..r[1]];
+        var hi = lo;
+        for (mine) |p| hi += dim(p.acc, 0);
+        runs[n] = try wholeLaunch(sc, m, li, at[lo..hi], mine, groups);
+        lo = hi;
+    }
+    return sc.concat(runs[0..n], 1);
+}
+
+fn wholeLaunch(sc: *Scope, m: *const Model, li: usize, at: []const usize, parts: []const dkern.attn.Partials, groups: usize) !A {
     const heads = dim(parts[0].acc, 1);
     const d = dim(parts[0].acc, 3);
     const cfg = mlx.mlx_fast_metal_kernel_config_new();
@@ -3327,14 +3365,18 @@ test "dsv41_tp batch: one merge for a whole group keeps the words of today's mer
         .split_merge = try buildSplitMerge(),
         .whole_merge = try buildWholeMerge(),
         .wide_proj = try dkern.wide_proj.Kernel.build(),
+        .round_rows = dkern.moe_nax.max_rows,
     };
     defer m.batch.deinit();
-    // One to four blocks, even and uneven, both sides of the steps in the products' parts.
-    for ([_][]const usize{ &.{33}, &.{ 8, 25 }, &.{ 31, 9, 24 }, &.{ 32, 32, 32, 32 }, &.{ 24, 40, 8, 25 }, &.{ 60, 1, 70, 61 } }, 0..) |blocks, i| {
+    // One to four blocks, even and uneven, both sides of the steps in the products' parts. More take several launches of the merge.
+    var many: [24]usize = undefined;
+    for (&many, 0..) |*rows, i| rows.* = ([_]usize{ 23, 9, 16 })[i % 3];
+    for ([_][]const usize{ &.{33}, &.{ 8, 25 }, &.{ 31, 9, 24 }, &.{ 32, 32, 32, 32 }, &.{ 24, 40, 8, 25 }, &.{ 60, 1, 70, 61 }, &.{ 24, 40, 8, 25, 33 }, many[0..8], many[0..12], &many }, 0..) |blocks, i| {
         var sc = Scope.init(t.allocator, s);
         defer sc.deinit();
         const splits: c_int = if (i % 2 == 0) 5 else 2;
-        var parts: [whole_blocks]dkern.attn.Partials = undefined;
+        var parts: [many.len]dkern.attn.Partials = undefined;
+        const slots: usize = if (blocks.len > whole_blocks) round.usual_slots + 1 else round.usual_slots;
         var rows: usize = 0;
         for (blocks, parts[0..blocks.len], 0..) |n, *p, b| {
             const seed = 10 * i + 100 * b;
@@ -3350,14 +3392,32 @@ test "dsv41_tp batch: one merge for a whole group keeps the words of today's mer
         try t.expect(try sameBytes(want, try wholeHeads(&sc, &m, 0, at[0..rows], ps, groups), &sc));
 
         round_forms.set(&.{});
-        try t.expectEqual(null, try wholeOutput(&sc, &m, 0, at[0..rows], ps));
+        try t.expectEqual(null, try wholeOutput(&sc, &m, 0, at[0..rows], ps, slots));
         round_forms.set(&.{.one_merge});
+        // Groups of the usual width keep their launches.
+        if (blocks.len > whole_blocks) try t.expectEqual(null, try wholeOutput(&sc, &m, 0, at[0..rows], ps, round.usual_slots));
         const out = try dsv41.attnOutRoped(&sc, &m, &ly[0], heads);
-        try t.expect(try sameBytes(out, try wholeOutput(&sc, &m, 0, at[0..rows], ps) orelse return error.WholeDeclined, &sc));
+        try t.expect(try sameBytes(out, try wholeOutput(&sc, &m, 0, at[0..rows], ps, slots) orelse return error.WholeDeclined, &sc));
         at[rows - 1] += 1;
-        try t.expect(!try sameBytes(out, try wholeOutput(&sc, &m, 0, at[0..rows], ps) orelse return error.WholeDeclined, &sc));
+        try t.expect(!try sameBytes(out, try wholeOutput(&sc, &m, 0, at[0..rows], ps, slots) orelse return error.WholeDeclined, &sc));
         ps[blocks.len - 1].splits += 1;
-        try t.expectEqual(null, try wholeOutput(&sc, &m, 0, at[0..rows], ps));
+        try t.expectEqual(null, try wholeOutput(&sc, &m, 0, at[0..rows], ps, slots));
+    }
+}
+
+test "dsv41_tp batch: a launch of the merge with fewer than eight rows leaves a wide group to the launches by block" {
+    const t = std.testing;
+    const s = mlx.mlx_default_cpu_stream_new();
+    defer _ = mlx.mlx_stream_free(s);
+    var sc = Scope.init(t.allocator, s);
+    defer sc.deinit();
+    for ([_]struct { []const usize, bool }{
+        .{ &.{ 2, 2, 2, 2, 8 }, false },       .{ &.{ 2, 6, 2, 2, 4 }, true },                .{ &.{ 8, 8, 8, 8, 8 }, true },
+        .{ &.{ 8, 8, 8, 1, 2, 3, 1 }, false }, .{ &.{ 1, 1, 7, 1, 1, 6, 1, 1, 1, 5 }, true },
+    }) |c| {
+        var parts: [10]dkern.attn.Partials = undefined;
+        for (c[0], parts[0..c[0].len]) |rows, *p| p.* = .{ .acc = try sc.zeros(&.{ ci(rows), 1, 1, 1 }, .float32), .m = undefined, .l = undefined, .splits = 1 };
+        try t.expectEqual(c[1], wholeRuns(parts[0..c[0].len]));
     }
 }
 

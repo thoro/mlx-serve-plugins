@@ -82,6 +82,17 @@ pub const Price = struct {
         return p.spread(x)[1] <= sure and p.ms(slots, @min(a, b)) > 0;
     }
 
+    /// What one row more costs, its share of the steps included.
+    pub fn row(p: *const Price) f64 {
+        return (@max(0, p.at[2]) + @max(0, p.at[3])) / tile;
+    }
+
+    /// Whether the rounds so far tell what a step of rows costs, and to a twentieth what so many requests take at `rows` rows.
+    pub fn tells(p: *const Price, slots: usize, rows: usize) bool {
+        const off = p.ms(slots, rows) / 20;
+        return p.knows(slots, rows + tile, rows) and p.spread(place(slots, rows))[1] <= off * off;
+    }
+
     pub fn learn(p: *Price, slots: usize, rows: usize, took: f64) void {
         p.seen +|= 1;
         if (p.seen <= first) {
@@ -128,7 +139,7 @@ pub const Price = struct {
 /// token `round-gaps`. A draft that was cut is compared with the words that came in its place.
 pub const Look = struct {
     const Ids = [rounds.MAX_DRAFTS]u32;
-    const most = 32;
+    const most = @import("round.zig").max_slots;
     /// Of a request: drafts that did not run, from the place `pos` on.
     const Left = struct { slot: u32 = 0, pos: usize = 0, n: u32 = 0, ids: Ids = undefined };
     pub const Lane = struct { slot: u32, rule: u32, new: u32, ids: Ids, chance: [rounds.MAX_DRAFTS]f32 };
