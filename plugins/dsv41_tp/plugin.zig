@@ -41,6 +41,7 @@ const bill_mod = @import("src/deepseek_v41/bill.zig");
 const images = @import("src/deepseek_v41/images.zig");
 const media = @import("src/deepseek_v41/media.zig");
 const shard = @import("src/shard.zig");
+const adapters = @import("src/lora.zig");
 const fixture = @import("src/deepseek_v4/fixture.zig");
 pub const config = @import("config.zig");
 
@@ -371,15 +372,22 @@ fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
     const s: mlx.mlx_stream = .{ .ctx = ctx.stream.ctx };
     expert_vote.Setting.logUnusable();
     round_forms.use(round_forms.all);
-    const refused = agreeToLoad(readiness(ctx, s, d.rank), drafting(ctx), out) catch |e| blk: {
+    const armed = kit.weights.lora.launchFor(ctx.model_dir.slice()).any();
+    const refused = agreeToLoad(readiness(ctx, s, d.rank), drafting(ctx), armed, out) catch |e| blk: {
         std.log.err("dsv41_tp: the ranks' load check failed: {t}", .{e});
         out.* = Verdict.named(.failed, @errorName(e));
         break :blk null;
     };
     if (refused) |r| std.log.warn("dsv41_tp: rank {d} refused the load: {s}", .{ r, out.why.slice() });
     if (!out.isOk()) return null;
+    var adapter = if (armed) prepareAdapter(ctx, out) catch |err| {
+        if (out.isOk()) out.* = Verdict.named(.failed, @errorName(err));
+        return null;
+    } else null;
+    defer if (adapter) |*ad| ad.deinit();
+    if (!out.isOk()) return null;
     bill_mod.admit(config.of(ctx.parsed).dsv41_admitted_copies, ctx.settings_json.slice());
-    const m = loadModel(ctx, s, d.rank) catch |e| {
+    const m = loadWithAdapter(ctx, s, d.rank, if (adapter) |*ad| ad else null) catch |e| {
         std.log.err("dsv41_tp: load failed: {t}", .{e});
         out.* = switch (@as(anyerror, e)) {
             error.OutOfMemory => Verdict.refuse(.failed, "dsv41_tp: out of memory"),
@@ -535,7 +543,8 @@ const LoadOptions = packed struct(u32) {
     drafts: bool,
     ride: u2,
     trial_mode: u2,
-    _: u27 = 0,
+    lora: bool,
+    _: u26 = 0,
 
     const names = .{
         .{ "ride", "DSV41TP_RIDE_ROUNDS" },
@@ -561,7 +570,7 @@ fn kernelWords() [2]i32 {
 
 /// Both ranks gather each other's readiness before either reads a weight, and refuse together by the first rank's name
 /// that is not ready: alone, one rank would load for minutes and then wait on a peer that refused. Returns that rank.
-fn agreeToLoad(mine: Readiness, drafts: bool, out: *Verdict) !?usize {
+fn agreeToLoad(mine: Readiness, drafts: bool, armed: bool, out: *Verdict) !?usize {
     const kernels = kernelWords();
     // A setting no build knows is gathered too: refused alone, it would leave the other rank waiting.
     early_work.unasked = .{};
@@ -570,6 +579,7 @@ fn agreeToLoad(mine: Readiness, drafts: bool, out: *Verdict) !?usize {
         .drafts = drafts,
         .ride = @truncate(ride_rounds.read()),
         .trial_mode = trial.read(),
+        .lora = armed,
     };
     const row = [check_words]i32{ check_magic, @bitCast(plan_word), @bitCast(options), expert_vote.Setting.requested().word(), kernels[0], kernels[1], @bitCast(source_low), @backingInt(mine) };
     var all: [2 * check_words]i32 = undefined;
@@ -594,6 +604,10 @@ fn agreeToLoad(mine: Readiness, drafts: bool, out: *Verdict) !?usize {
                 out.* = Verdict.refuse(.unsupported, "dsv41_tp: " ++ x[1] ++ expected);
                 return null;
             }
+        }
+        if (other.lora != options.lora) {
+            out.* = Verdict.refuse(.unsupported, "dsv41_tp: give the same --lora on both Macs");
+            return null;
         }
         if (peer[2] != row[2]) {
             out.* = Verdict.refuse(.unsupported, "dsv41_tp: one Mac loads the pack's drafter and the other does not: give the model the same mtp setting on both");
@@ -638,25 +652,52 @@ fn gatherWords(row: []const i32, all: []i32) !void {
     @memcpy(all, (mlx.mlx_array_data_int32(g) orelse return error.NoData)[0..all.len]);
 }
 
-fn loadModel(ctx: *const abi.LoadCtx, s: mlx.mlx_stream, rank: u32) !*Model {
+/// The first gather commits both ranks to this one, even if a local adapter
+/// cannot be opened. No rank goes on to read model weights alone.
+fn prepareAdapter(ctx: *const abi.LoadCtx, out: *Verdict) !?adapters.Adapter {
+    var adapter = adapters.Adapter.open(std.Io.Threaded.global_single_threaded.io(), gpa, ctx.model_dir.slice(), config.of(ctx.parsed), out) catch |err| blk: {
+        if (out.isOk()) out.* = Verdict.named(.unsupported, @errorName(err));
+        std.log.warn("dsv41_tp: --lora refused: {s}", .{out.why.slice()});
+        break :blk null;
+    };
+    errdefer if (adapter) |*ad| ad.deinit();
+    try agreeAdapter(if (adapter) |ad| ad.loaded.digest else null, out);
+    return adapter;
+}
+
+fn agreeAdapter(digest: ?u64, out: *Verdict) !void {
+    const words: [2]i32 = @bitCast(digest orelse @as(u64, 0));
+    const row = [_]i32{ @intFromBool(digest != null), words[0], words[1] };
+    var all: [2 * row.len]i32 = undefined;
+    try gatherWords(&row, &all);
+    if (!out.isOk()) return;
+    if (all[0] != 1 or all[row.len] != 1) {
+        out.* = Verdict.refuse(.unsupported, "dsv41_tp: one Mac refused --lora, check its adapter and log");
+    } else if (!std.mem.eql(i32, all[0..row.len], all[row.len..])) {
+        out.* = Verdict.refuse(.unsupported, "dsv41_tp: different --lora weights, config or scale on the two Macs");
+    }
+}
+
+fn loadWithAdapter(ctx: *const abi.LoadCtx, s: mlx.mlx_stream, rank: u32, adapter: ?*const adapters.Adapter) !*Model {
     const io = std.Io.Threaded.global_single_threaded.io();
     const dir = ctx.model_dir.slice();
     const m = try gpa.create(Model);
     errdefer gpa.destroy(m);
     const pool = table_back.Pool.limit();
     errdefer pool.restore();
-    m.* = .{ .pool = pool, .cfg = config.of(ctx.parsed).*, .s = s, .weights = try dsv41.loadPack(io, gpa, dir, drafting(ctx)), .mdl = undefined };
+    const sh: kit.weights.shard.Shard = .{ .rank = rank, .size = 2, .stages = true };
+    m.* = .{ .pool = pool, .cfg = config.of(ctx.parsed).*, .s = s, .weights = try adapters.loadPack(io, gpa, dir, drafting(ctx), sh, adapter), .mdl = undefined };
     errdefer m.weights.deinit();
     m.dir = try gpa.dupeSentinel(u8, dir, 0);
     errdefer gpa.free(m.dir);
     m.trace_prompts = rank == 0 and pass_trace.wanted();
     m.split = .of(ctx.host, tables.mb);
-    const sh: kit.weights.shard.Shard = .{ .rank = rank, .size = 2, .stages = true };
-    try shard.shardExperts(&m.weights, sh);
     dsv41.clusterHooks().tp_sum = collective(.sum);
     dsv41.clusterHooks().tp_gather = collective(.gather);
     errdefer dsv41.clusterHooks().* = .{};
     m.mdl = try dsv41.init(gpa, &m.cfg, &m.weights, s, .{ .act = dsv41.load_act, .tp = sh, .pack_dir = dir, .drafts = drafting(ctx) });
+    errdefer m.mdl.deinit();
+    if (adapter) |ad| try ad.publish(dir);
     kit.log.info("dsv41_tp: one row's launches that ring and wait for the link themselves: {s}\n", .{if (inside.counts() != null) "on; one that waits for about 2.7 s gives up and both servers end, but for the first 2,000 waits, the layers in front of a table the host waits for, and steps of several rows" else "off, this server's MLX has none"});
     return m;
 }
@@ -2190,7 +2231,7 @@ test "dsv41_tp: one rank's refusal refuses the load on both, by name, before a w
     defer ride_rounds.set(true);
     var out: Verdict = .ok;
     dist = .{ .rank = 0, .world_size = 2, .all_sum = &noCollective, .all_gather = fakeGather(0) };
-    try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
+    try testing.expectEqual(null, try agreeToLoad(.ok, false, false, &out));
     try testing.expect(out.isOk());
     // A worker that refused before loading the plugin answers with a host control message.
     try testing.expectEqual(8, check_words);
@@ -2199,54 +2240,54 @@ test "dsv41_tp: one rank's refusal refuses the load on both, by name, before a w
     try testing.expectEqual(planFor(ride_rounds.available), plan_word);
     if (comptime ride_rounds.available) try testing.expect(table.forwardCompanyOf() == &forwardCompany);
     dist.all_gather = fakeGatherAt(check_words - 2, if (ride_rounds.available) -1 else 1);
-    try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
+    try testing.expectEqual(null, try agreeToLoad(.ok, false, false, &out));
     try testing.expectEqual(Verdict.Code.unsupported, out.code);
     try testing.expect(std.mem.indexOf(u8, out.why.slice(), "forward_company") != null);
     out = .ok;
     // This rank is ready, the other's tables are cut for another rank.
     dist.all_gather = fakeGather(@backingInt(Readiness.wrong_part));
-    try testing.expectEqual(1, try agreeToLoad(.ok, false, &out));
+    try testing.expectEqual(1, try agreeToLoad(.ok, false, false, &out));
     try testing.expectEqual(Verdict.Code.unsupported, out.code);
     try testing.expect(std.mem.indexOf(u8, out.why.slice(), "EngramCutPartMismatch") != null);
     // Both are ready, and only the other loads the drafter.
     out = .ok;
     dist.all_gather = fakeGatherAt(check_words - 3, 1);
-    try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
+    try testing.expectEqual(null, try agreeToLoad(.ok, false, false, &out));
     try testing.expectEqual(Verdict.Code.unsupported, out.code);
     try testing.expect(std.mem.indexOf(u8, out.why.slice(), "mtp setting") != null);
     // A changed source or build plan must be diagnosed even when all settings match.
     inline for (.{ 1, 6 }) |word| {
         out = .ok;
         dist.all_gather = fakeGatherAt(check_words - 1 - word, 2);
-        try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
+        try testing.expectEqual(null, try agreeToLoad(.ok, false, false, &out));
         try testing.expectEqual(Verdict.Code.unsupported, out.code);
         try testing.expect(std.mem.indexOf(u8, out.why.slice(), "different builds of this plugin") != null);
     }
     inline for (LoadOptions.names) |x| {
         out = .ok;
         dist.all_gather = fakeGatherAt(check_words - 3, 1 << @bitOffsetOf(LoadOptions, x[0]));
-        try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
+        try testing.expectEqual(null, try agreeToLoad(.ok, false, false, &out));
         try testing.expectEqual(Verdict.Code.unsupported, out.code);
         try testing.expect(std.mem.indexOf(u8, out.why.slice(), x[1]) != null);
     }
     try testing.expectEqual(early_work.hooked, plainRounds(&out));
     out = .ok;
     dist.all_gather = fakeGatherAt(check_words - 4, 1);
-    try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
+    try testing.expectEqual(null, try agreeToLoad(.ok, false, false, &out));
     try testing.expectEqual(Verdict.Code.unsupported, out.code);
     try testing.expect(std.mem.indexOf(u8, out.why.slice(), "DSV41TP_EXPERT_VOTE") != null);
     // The other rank takes its tokens from the rounded head, or says something that no load takes.
     inline for (.{ 1 << 2, 3 << 2 }) |theirs| {
         out = .ok;
         dist.all_gather = fakeGatherAt(check_words - 6, theirs);
-        try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
+        try testing.expectEqual(null, try agreeToLoad(.ok, false, false, &out));
         try testing.expectEqual(Verdict.Code.unsupported, out.code);
         try testing.expect(std.mem.indexOf(u8, out.why.slice(), "DSV41TP_HEAD_8BIT must be 0 or 1, the same on both Macs") != null);
     }
     // Here it is this rank that refuses; its row is the first of the two.
     out = .ok;
     dist.all_gather = fakeGather(0);
-    try testing.expectEqual(0, try agreeToLoad(.no_nax, false, &out));
+    try testing.expectEqual(0, try agreeToLoad(.no_nax, false, false, &out));
     try testing.expect(std.mem.indexOf(u8, out.why.slice(), "M5 or later") != null);
 }
 
@@ -2402,7 +2443,7 @@ test "dsv41_tp: two Macs that would pick different kernels refuse the load by na
         device.device_override = mine;
         dist = .{ .ctx = &theirs, .rank = 0, .world_size = 2, .all_sum = &noCollective, .all_gather = &gatherKernels };
         var out: Verdict = .ok;
-        try testing.expectEqual(null, try agreeToLoad(.ok, false, &out));
+        try testing.expectEqual(null, try agreeToLoad(.ok, false, false, &out));
         try testing.expectEqual(c.why.len == 0, out.isOk());
         try testing.expect(std.mem.indexOf(u8, out.why.slice(), c.why) != null);
     }
@@ -2446,7 +2487,12 @@ const Driven = struct {
     pub const table = plugin_file.table;
     pub const drafter = plugin_file.native_drafter;
     pub const early = early_work;
-    pub const load = loadModel;
+    pub fn load(ctx: *const abi.LoadCtx, s: mlx.mlx_stream, rank: u32) !*plugin_file.Model {
+        var out: Verdict = .ok;
+        var adapter = try adapters.Adapter.open(testing.io, testing.allocator, ctx.model_dir.slice(), plugin_file.config.of(ctx.parsed), &out);
+        defer if (adapter) |*ad| ad.deinit();
+        return loadWithAdapter(ctx, s, rank, if (adapter) |*ad| ad else null);
+    }
     pub const Floors = plugin_file.Floors;
     pub const share = shareFloors;
     pub const shareAs = plugin_file.shareAs;
@@ -3632,4 +3678,30 @@ test "dsv41_tp writers between passes: both ranks keep every logit and each slot
 
 test "dsv41_tp admission between passes: nested prompts and writers keep their logits, states and saved prefixes" {
     try pair_test.passGuests(Driven, fixture.v41EngramDsparkFiles);
+}
+
+test "dsv41_tp LoRA: whole and pre-cut packs on both ranks match an independently folded pack, including scale and ties" {
+    try @import("src/lora_test.zig").compare();
+}
+
+test "dsv41_tp LoRA: both ranks require the same launch, digest and scale, even when only one could open the file" {
+    var out: Verdict = .ok;
+    dist = .{ .rank = 0, .world_size = 2, .all_sum = &noCollective, .all_gather = fakeGatherAt(check_words - 3, 1 << @bitOffsetOf(LoadOptions, "lora")) };
+    _ = try agreeToLoad(.ok, false, false, &out);
+    try testing.expect(std.mem.indexOf(u8, out.why.slice(), "--lora") != null);
+    out = .ok;
+    dist.all_gather = fakeGather(0);
+    try agreeAdapter(0x1234_5678_89ab_cdef, &out);
+    try testing.expect(out.isOk());
+    inline for (0..3) |back| {
+        out = .ok;
+        dist.all_gather = fakeGatherAt(back, if (back == 2) -1 else 1);
+        try agreeAdapter(0x1234_5678_89ab_cdef, &out);
+        try testing.expect(std.mem.indexOf(u8, out.why.slice(), "--lora") != null);
+    }
+}
+
+test "dsv41_tp LoRA: the registered load folds a marked fixture on both ranks and publishes only a folded adapter" {
+    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    try @import("src/lora_test.zig").registered(Driven, .{ .rank = 0, .world_size = 2, .all_sum = &noCollective, .all_gather = fakeGather(0) });
 }
