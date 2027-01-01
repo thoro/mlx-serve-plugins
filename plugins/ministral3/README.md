@@ -8,10 +8,8 @@ The model is a Llama decoder with YaRN rope and Llama 4's query temperature: aft
 position `p` is multiplied by `1 + beta * ln(1 + floor(p / window))` (`llama_4_scaling_beta`, the window being
 `original_max_position_embeddings`). Inside the first window the factor is 1.
 
-## Versions
-
-0.1.2 to 0.1.11 hold the code of 0.1.1, each built for another server. Use a library only with its own: see
-[which release fits which](../../README.md#which-release-fits-which).
+Use a library only with the server it was built for: see [which release fits which](../../README.md#which-release-fits-which).
+What changed in each version is in [CHANGELOG.md](CHANGELOG.md).
 
 ## Layout
 

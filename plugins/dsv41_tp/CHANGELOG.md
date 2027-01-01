@@ -4,26 +4,37 @@ Newest first. "This version" and "now" mean the version in the chapter's heading
 with 80 GPU cores and 256 GB each. Many of the settings named here are gone: the [README](README.md) has those the plugin still reads.
 Which release holds which version: [the table of releases](../../README.md#which-release-fits-which).
 
-## Unreleased
+## Changes from 0.7.1 to 0.7.2
 
-Both Macs can now fold a PEFT or mlx-lm adapter into the trunk’s `attn.wo_a` weights at load with `--lora`.
+Whole loads of both versions side by side: [the page of the release](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20270102a).
 
-**Up to 192 requests write in one round.** Set `DSV41TP_GROUP` to the server's `--max-concurrent` on both Macs (32 to 192); unset, a round holds 32 as before. All in one load with a trial
-build of 1 January 2027:
+**Up to 192 requests write in one round.** Set `DSV41TP_GROUP` to the server's `--max-concurrent` on both Macs (32 to 192); unset, a round holds 32 as before. Half prose and half new code at
+temperature 1.0 behind a text of 33,000 tokens, all in one load with a trial build of 1 January 2027:
 
-| Writers | Tokens a second | Best 10 seconds |
-|---|---|---|
-| 32 | 732 | 776 |
-| 64 | 903 | 1,005 |
-| 96 | 1,052 | 1,185 |
-| 128 | 1,145 | 1,280 |
+| Writers | Tokens a second | Best 10 seconds | Memory free with all writing, on the Mac with less |
+|---:|---:|---:|---:|
+| 32 | 732 | 776 | 26 % |
+| 48 | 875 | 914 | 23 % |
+| 64 | 903 | 1,005 | 18 % |
+| 96 | 1,052 | 1,185 | 17 % |
+| 128 | 1,145 | 1,280 | 15 % |
 
-Above 32 writers a round takes its drafts by the round times that this load has measured: 1.5 % more tokens a ms with 64 writers, 2.4 % with 96 and 3.5 % with 128.
+Above 32 writers a round chooses its drafts by the round times that this load has measured: 1.5 % more tokens a ms with 64 writers, 2.4 % with 96 and 3.5 % with 128.
 
-**Two to eight writers get their next tokens sooner.** Rounds of 5 to 10 rows take 0.5 to 1.3 ms less (2 to 4 %), and those of exactly five rows another 1.5 ms. Rounds of 11 to 15 rows
-take 0.2 ms less, and with 8 writers those of 17 to 25 rows 0.4 ms (measured with a trial build of 1 January 2027, both forms in one load). Over all rounds that is about 3 % more tokens a second for
-2 writers of prose and 1 % for 4 and 8 (calculated). The streams mix while the Macs add their answers from five rows on, and the products and lists of these rounds are cut to fit their
-row counts. The sums can round differently; the stream mixes keep the same words. The load makes the launches of such rounds before the first request. A lone writer's rounds stay as they were.
+**Two to eight writers get their next tokens sooner.** Measured with a trial build of 1 January 2027, both forms in one load:
+
+| Rounds of | Change | ms a round | Words |
+|---|---|---:|---|
+| 5 to 8 rows | the streams mix while the Macs add their answers | -0.5 to -0.7 of 27 to 29 | same |
+| 9 and 10 rows | the same | -1.1 to -1.3 of 32 | same |
+| exactly 5 rows | the matrix units make the products of attention | -1.5 of 26 | rounding |
+| 11 to 15 rows | the lists of picked keys are cut in fewer pieces | -0.2 of 35 | same at 12 rows, else rounding |
+| 17 to 25 rows, 8 writers of prose | query and key products in smaller tiles | -0.4 of 45 | rounding |
+
+Over all rounds that is about 3 % more tokens a second for 2 writers of prose, 2 % for 2 writers of new code and 1 % for 4 and 8 writers of prose (calculated). For 4 and 8 writers of new code it adds
+up to nothing. The load makes the launches of such rounds before the first request. A lone writer's rounds stay as they were.
+
+**LoRA adapters.** With `--lora` on both Macs the load folds a PEFT or mlx-lm adapter into the trunk's `attn.wo_a` weights. Without the option nothing changes.
 
 ## Changes from 0.7.0 to 0.7.1
 

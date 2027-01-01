@@ -8,6 +8,9 @@ draft rounds of its own.
 The plugin claims a NemoChonk pack only when the pack folder holds `mlx-serve-nemochonk_tp.json` (an empty `{}` is
 enough). Every other NemoChonk pack stays with the server's own plugin. A marked pack also loads on one Mac if it fits.
 
+Use a library only with the server it was built for: see [which release fits which](../../README.md#which-release-fits-which).
+What changed in each version is in [CHANGELOG.md](CHANGELOG.md).
+
 ## What it serves
 
 - Text, and images where the pack has the vision tower. Rank zero runs the tower and the host sends every rank the image
@@ -113,29 +116,6 @@ Seconds to the first token, one user, 0.2.1 → 0.2.3:
 <!-- /long-nemo -->
 
 Prompts of 256K and 512K tokens were last measured for [`pair-20261227`](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20261227).
-
-## 0.2.4 to 0.2.11
-
-The model's code of 0.2.3, each built for another server: see [which release fits which](../../README.md#which-release-fits-which). The tables above were measured with 0.2.3. One thing changed, in 0.2.4:
-
-- The library names its version, and the two Macs compare it when the model loads. Before, two different versions of this plugin could pair without an error.
-
-## Changes from 0.2.1 to 0.2.3
-
-- Decode steps no longer overlap. The server has no such switch any more, so `MLX_SERVE_TP_STEP_OVERLAP` does nothing.
-- With `--no-vision` the memory of the image tower is not counted.
-
-## 0.2.1
-
-The code of 0.2.0 with one change.
-
-It keeps 8 GB of freed buffers for the next step, where that server gives a pair up to 16. `MLX_SERVE_CACHE_LIMIT` in the environment of both Macs sets another limit.
-
-## Changes in 0.2.0, since 0.1.0
-
-- A prompt pass of fewer than 1,536 rows is no longer halved. Each half read nearly every expert's weights again.
-- A pass with an odd number of rows keeps the faster attention kernel. Before, all its rows ran on the older one, about 0.09 ms a row more
-  on two M5 Ultra.
 
 ## Build and test
 

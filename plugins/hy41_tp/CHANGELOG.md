@@ -4,12 +4,17 @@ Newest first. "This version" and "now" mean the version in the chapter's heading
 with 256 GB each. Many of the settings named here are gone: the [README](README.md) has those the plugin still reads.
 Which release holds which version: [the table of releases](../../README.md#which-release-fits-which).
 
-## Changes after 0.4.1
+## Changes from 0.4.1 to 0.4.2
 
-Rounds of small groups are faster: with 2 to 8 users a round without drafts begins the first four layers of the next one (-0.64 / -0.73 / -0.92 ms a round
-at 2 / 4 / 8 users), an Engram layer of up to 32 rows takes one launch (-0.3 to -0.5 ms with 2 and 4 users), and with 2 to 4 users the drafts are weighed by
-measured round times and by how often the drafter was right (+1.5 to +5.6 % tokens a second; the +1.5 %, 2 users writing new code, is inside the noise).
-Two M5 Ultra, 1 January 2027, load types-164634-a-1.
+Rounds of two to eight users are faster. Whole loads of both versions side by side: [the page of the release](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20270102a).
+
+| Change | 2 users | 4 users | 8 users | Words |
+|---|---|---|---|---|
+| A round without drafts begins the first four layers of the next one | -0.64 ms of 11.8 | -0.73 ms of 14.5 | -0.92 ms of 20.2 | same |
+| An Engram layer of up to 32 rows takes one launch | -0.3 and -0.4 ms of 15.7 and 21.0 | -0.3 and -0.5 ms of 15.7 and 28.7 | nothing sure with prose, -0.2 ms of 38.6 | same |
+| Drafts are weighed by round times measured on the pair and by how often the drafter was right | +5.6 % and +1.5 % tokens a second | +3.7 % and +3.8 % tokens a second | as before | other drafts |
+
+Two M5 Ultra, 1 January 2027, load types-164634-a-1. Where a cell has two numbers, the first is prose and the second new code. The +1.5 % is inside the noise.
 
 ## Changes from 0.4.0 to 0.4.1
 
