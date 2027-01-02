@@ -2,7 +2,7 @@
 
 Newest first. Which release holds which version: [the table of releases](../../README.md#which-release-fits-which).
 
-## 0.2.4 to 0.2.12
+## 0.2.4 to 0.2.13
 
 The model's code of 0.2.3, each built for another server. The tables of the README were measured with 0.2.3. One thing changed, in 0.2.4:
 

@@ -16,7 +16,7 @@ const attention = @import("src/decoder_attention.zig");
 pub const config = @import("config.zig");
 
 /// Shown at install and in Settings.
-pub const version = "0.1.12";
+pub const version = "0.1.13";
 
 pub const plugin = kit.sdk.Plugin{
     .name = "ministral3",

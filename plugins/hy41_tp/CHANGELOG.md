@@ -4,6 +4,11 @@ Newest first. "This version" and "now" mean the version in the chapter's heading
 with 256 GB each. Many of the settings named here are gone: the [README](README.md) has those the plugin still reads.
 Which release holds which version: [the table of releases](../../README.md#which-release-fits-which).
 
+## Changes from 0.4.2 to 0.4.3
+
+The same code, built for the server `mac-20270103a`. That server keeps its working memory for a minute after the last answer, so the next prompt starts sooner:
+[the page of the release](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20270103a) has the times.
+
 ## Changes from 0.4.1 to 0.4.2
 
 Rounds of two to eight users are faster. Whole loads of both versions side by side: [the page of the release](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20270102a).

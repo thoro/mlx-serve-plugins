@@ -144,7 +144,8 @@ user alone sees no difference. [Measured with 0.2.0](CHANGELOG.md#--prefill-deco
 
 Version 0.4.2 on the server `mac-20270102a`, from its [release page](https://github.com/thoro/mlx-serve/releases/tag/mac-20270102a), where 0.4.1 stands beside it:
 two M5 Ultra with 80 GPU cores and 256 GB each, 2 January 2027, one load for each table. Two loads of one version differ by up to 3 % in the
-work done and 9 % in tokens written. Older versions are in the changelog.
+work done and 9 % in tokens written. 0.4.3 is the same code for the server `mac-20270103a`; only its time to the first token was measured
+again, on [that page](https://github.com/thoro/mlx-serve/releases/tag/mac-20270103a). Older versions are in the changelog.
 
 Usual chats: temperature 1.0, thinking on, short questions, up to 800 tokens an answer. Tokens a second of all users together:
 

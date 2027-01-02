@@ -4,7 +4,7 @@ Newest first. "This version" and "now" mean the version in the chapter's heading
 with 80 GPU cores and 256 GB each. Many of the settings named here are gone: the [README](README.md) has those the plugin still reads.
 Which release holds which version: [the table of releases](../../README.md#which-release-fits-which).
 
-## Changes from 0.7.2 to the next version
+## Changes from 0.7.2 to 0.7.3
 
 **Prompts of 1,793 to 3,839 new tokens are read 5 to 16 ms sooner, with the same words.** In such a pass each Mac has half of the rows. They now run in two pieces:
 
