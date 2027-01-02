@@ -7117,7 +7117,8 @@ pub fn runLayers(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const 
     // Wide spans run a layer's row-wise stages over the whole chunk, attention's core per span.
     const wide = n_spans > 1 and sp.span > region_rows;
     const seq = if (wide and sp.floor == null) sequenceRows(m, sp.L, sp.span) else null;
-    if (wide and sp.floor == null) forms.note(sp.L);
+    // A pass that stays whole, or whose ablation keeps it in one piece, has another form than the table's.
+    if (seq != null and m.ablation.parts.len == 0) forms.note(sp.L);
     // The kept projection outputs: a kept set no wide layer of this pass took is let go at its end.
     defer tkeep.drop();
     var first_layer = lo;
@@ -7412,8 +7413,6 @@ const TwoIn = struct { cut: RowCut, x: [2]A, sp: [2]Split };
 /// What a wide layer hands the next one besides the spans' slots, held by a scope of its own until that layer has its input.
 const Ahead = struct {
     sc: Scope,
-    /// Every own row's mixes and normed rows (`pipeExperts`).
-    normed: ?Normed = null,
     /// The stream in two pieces, where no array holds it whole.
     two: ?struct { cut: RowCut, x: [2]A, pre: [2]A } = null,
     sums: ?CrossingSums = null,
@@ -7557,10 +7556,7 @@ fn wideInputAfter(sc: *Scope, m: *Dsv41Model, sp: *const Spans, li: usize, seq: 
     const input = try wideStream(sc, m, sp, li, seq);
     const x = input.x;
     const pres = input.pres;
-    const pa: Normed = if (if (ahead) |a| a.normed else null) |p| .{
-        .h = try sc.keep(sc.out(p.h)),
-        .sp = .{ .pre = try sc.keep(sc.out(p.sp.pre)), .post = try sc.keep(sc.out(p.sp.post)), .comb = try sc.keep(sc.out(p.sp.comb)) },
-    } else try attnHcWide(sc, m, x, pres, ly);
+    const pa = try attnHcWide(sc, m, x, pres, ly);
     const pos = try sc.i(ci(sp.p0));
     const q_tail = tailApart(m);
     // A split layer's packed gathers hand back the compressor's and the indexer's rows with the projections.
@@ -7691,10 +7687,8 @@ fn wideAttention(sc: *Scope, m: *Dsv41Model, st: *State, sp: *const Spans, li: u
             // joins and projects them.
             heads[n_heads] = if (piece_woa == null) try sc.keep(ssc.out(try attnOutGrouped(&ssc, ly, o_k, dense_woa))) else ssc.out(o_k);
         } else {
-            const y = try sc.keep(try wideOut(&ssc, m, ly, o_k, dense_woa, seq == null));
-            // Without sequence ownership these sums normally stay lazy
-            // until the FFN. Commit one per span before building the next.
-            heads[n_heads] = if (seq == null and sp.pipelined(m)) try halfHop(sc, y) else y;
+            // Without sequence ownership these sums stay lazy until the FFN.
+            heads[n_heads] = try sc.keep(try wideOut(&ssc, m, ly, o_k, dense_woa, seq == null));
         }
         n_heads += 1;
         // Each piece's scatter starts at its last span. A joined piece's `wo_b` was its own stage.
@@ -7764,11 +7758,6 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
     const y = try wideAttention(&sc, m, st, sp, li, in, seq, null, if (cut != null) &front else null);
     if (seq) |r| {
         const routed_in = if (cut != null) front.out.? else try seqRoutes(&sc, m, sp, li, r, x, y, &pa.sp);
-        if (sp.pipelined(m)) {
-            const next = try pipeExperts(&sc, m, sp, li, next_wide, r, routed_in);
-            tkeep.layerEnd(&.{ pj.q, pa.h, pj.qt }, next_wide);
-            return next;
-        }
         defer if (in.src.by_rank) |*b| {
             tkeep.layerEnd(&.{ b[0].q, b[1].q, pa.h, b[0].qt, b[1].qt }, next_wide);
         } else tkeep.layerEnd(&.{ pj.q, pa.h, pj.qt }, next_wide);
@@ -7797,15 +7786,6 @@ fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Span
         return null;
     }
     const pf = try ffnHcWide(&sc, m, x, y, &pa.sp, ly);
-    if (sp.pipelined(m)) {
-        const routes = try routePrompt(&sc, m, ly, try gateLogits(&sc, m, ly, pf.h), sp.img);
-        const next = try pipeExperts(&sc, m, sp, li, next_wide, null, .{
-            .pf = pf,
-            .in = .{ .h = pf.h, .idx = routes.idx, .wts = routes.wts },
-        });
-        tkeep.layerEnd(&.{ pj.q, pa.h, pj.qt }, next_wide);
-        return next;
-    }
     const group = @max(1, m.moe_rows / sp.span);
     var k0: usize = 0;
     var k1: usize = 0;
@@ -8000,166 +7980,6 @@ fn seqRoutes(sc: *Scope, m: *Dsv41Model, sp: *const Spans, li: usize, r: seq_spl
     const pf = try ffnHcWide(sc, m, x, y, sa, ly);
     const in = if (sp.half != null) try halfMoeIn(sc, m, sp, ly, r, &pf) else try seqMoeInPacked(sc, m, sp, ly, r, &pf);
     return .{ .pf = pf, .in = in };
-}
-
-/// The two halves of each expert's output matrix are adjacent, including
-/// the scales. View them as separate experts. The route and each live tile
-/// [start, expert, count, 0] change only in the expert field.
-fn bandTiles(sc: *Scope, t: gather_nax.Tiles, band: u32) !gather_nax.Tiles {
-    const factor = try sc.keep(mlx.mlx_array_new_data(&[_]u32{ 1, 2, 1, 1 }, &.{4}, 1, .uint32));
-    const offset = try sc.keep(mlx.mlx_array_new_data(&[_]u32{ 0, band, 0, 0 }, &.{4}, 1, .uint32));
-    const scaled = try sc.mul(try sc.reshape(t.tiles, &.{ -1, 4 }), factor);
-    var out = t;
-    out.tiles = try sc.reshape(if (band == 0) scaled else try sc.add(scaled, offset), &.{-1});
-    return out;
-}
-
-fn bandBank(sc: *Scope, b: *const Bank) !Bank {
-    const w = mlx.getShape(b.w);
-    return .{
-        .w = try sc.reshape(b.w, &.{ w[0] * 2, @divExact(w[1], 2), w[2] }),
-        .s = try sc.reshape(b.s, &.{ w[0] * 2, @divExact(w[1], 2), ci(dim(b.s, 2)) }),
-        .qp = b.qp,
-    };
-}
-
-const DownBands = struct {
-    r: Sorted,
-    act: A,
-    shared_act: A,
-    shared_w: A,
-    bank: Bank,
-
-    fn down(b: *const DownBands, sc: *Scope, band: u32) !A {
-        const ids = try sc.add(try sc.mul(b.r.sidx, try sc.u(2)), try sc.u(band));
-        const bank = &b.bank;
-        const tiles = if (b.r.down_tiles) |t| try bandTiles(sc, t, band) else null;
-        const out = if (verify_qmm_nax.verifyQmmNaxAvailable())
-            try gather_nax.sortedBands(b.act, bank.w, bank.s, bank.b, ids, tiles, bank.qp.bits, bank.qp.group_size, true, sc.s, 2)
-        else
-            null;
-        const dn = if (out) |y| try sc.keep(y) else try gatherMm(sc, b.act, bank, none, ids, true);
-        const rows = dim(b.shared_act, 0);
-        const n = dim(bank.w, 1);
-        const w = try sc.slice(b.shared_w, 0, band * n, (band + 1) * n);
-        return sc.keep(try ggemm.launchCombine(sc.s, b.shared_act, w, try sc.reshape(dn, &.{ -1, ci(n) }), b.r.inv, ggemm.combineTile(rows, n), .{ @intCast(rows), @intCast(n), @intCast(dim(w, 1)) }, @intCast(b.r.k)));
-    }
-};
-
-/// A local kernel decline must never change which collectives we issue.
-/// On other packs take the same three pieces from the stock product.
-const PipeDown = union(enum) {
-    bands: DownBands,
-    whole: A,
-
-    fn init(sc: *Scope, m: *Dsv41Model, ly: *const Layer, in: SeqMoeIn) !PipeDown {
-        const b = &ly.experts.down;
-        if (b.qp.mode == .mxfp4 and b.s.ctx != null and dim(b.w, 1) % 128 == 0 and
-            dim(b.w, 0) <= 1024) if (try combineEpiWeight(sc, m, ly, in.h)) |w|
-        {
-            const sh = (try sharedWideAct(sc, m, ly, in.h)).?;
-            const r, const act = try moeGateUp(sc, m, &ly.experts, in.h, in.idx, in.wts, null);
-            return .{ .bands = .{ .r = r, .act = act, .shared_act = sh, .shared_w = w, .bank = try bandBank(sc, b) } };
-        };
-        return .{ .whole = try moePartial(sc, m, ly, in.h, in.idx, in.wts) };
-    }
-
-    fn columns(p: *const PipeDown, sc: *Scope, band: u32) !A {
-        switch (p.*) {
-            .bands => |*b| return b.down(sc, band),
-            .whole => |y| {
-                const n = @divExact(dim(y, 1), 2);
-                const x = try sc.slice(y, 1, band * n, (band + 1) * n);
-                var o = mlx.mlx_array_new();
-                return sc.res(mlx.mlx_contiguous(&o, x, false, sc.s), &o);
-            },
-        }
-    }
-};
-
-/// A piece always consists of the same relative rows from both owners.
-/// Whole passes without ownership instead sum every real row once.
-fn pipeCross(sc: *Scope, m: *const Dsv41Model, seq: ?seq_split.Rows, scatter: bool, y: A, lo: usize, hi: usize) !A {
-    const part = try sc.astype(y, m.act);
-    if (seq) |r| {
-        const full = try padRows(sc, part, 2 * r.width);
-        const sent = if (hi - lo == r.width) full else try joinRows(sc, &.{
-            try sc.slice(full, 0, lo, hi), try sc.slice(full, 0, r.width + lo, r.width + hi),
-        });
-        return seqSumCross(sc, m, scatter, sent);
-    }
-    return halfHop(sc, try tpSum(sc, m, try sc.slice(part, 0, lo, hi)));
-}
-
-const PipeRows = struct {
-    cut: usize,
-    parts: [2]A,
-};
-
-/// Keep a large first piece above the pair's nominal four MiB
-/// striping threshold when two equal pieces would each fall below it.
-/// The prefix feeds only row-wise operations, so 64-row tiles suffice.
-fn pipeCut(n: usize, row_bytes: usize) usize {
-    const threshold = 4 << 20;
-    const half = n / 128 * 64;
-    const stripe = std.mem.alignForward(usize, threshold / row_bytes + 1, 64);
-    return if (half < stripe and stripe + 64 <= n) stripe else half;
-}
-
-fn pipeSums(sc: *Scope, m: *const Dsv41Model, seq: ?seq_split.Rows, scatter: bool, p: *const PipeDown, rows: usize) !PipeRows {
-    const n = if (seq) |r| r.width else rows;
-    // BF16 over half the hidden columns. A sum without scatter
-    // carries the two owners' rows together.
-    const owners: usize = if (seq != null and !scatter) 2 else 1;
-    const cut = pipeCut(n, m.cfg.hidden_size * owners);
-    // The first sum goes out before even building the second down.
-    const left = try pipeCross(sc, m, seq, scatter, try p.columns(sc, 0), 0, n);
-    const right = try p.columns(sc, 1);
-    var parts: [2]A = undefined;
-    for (&parts, [2]usize{ 0, cut }, [2]usize{ cut, n }) |*part, lo, hi| {
-        const sum = try pipeCross(sc, m, seq, scatter, right, lo, hi);
-        part.* = try sc.concat(&.{ try sc.slice(left, 0, lo, hi), sum }, 1);
-    }
-    return .{ .cut = cut, .parts = parts };
-}
-
-fn pipeExperts(sc: *Scope, m: *Dsv41Model, sp: *const Spans, li: usize, next: bool, seq: ?seq_split.Rows, input: ExpertInput) !?Ahead {
-    const pf = input.pf;
-    const p = try PipeDown.init(sc, m, &m.layers[li], input.in);
-    const sums = try pipeSums(sc, m, seq, sp.scatter(), &p, sp.L);
-    const n = dim(pf.x1, 0);
-    const early = plainNext(m, sp, li, next);
-    var xs: [2]A = undefined;
-    var pa: [2]Normed = undefined;
-    for (&xs, sums.parts, [2]usize{ 0, sums.cut }, [2]usize{ sums.cut, n }, 0..) |*x, sum, lo, hi, i| {
-        const split: Split = .{
-            .pre = try sc.slice(pf.sp.pre, 0, lo, hi),
-            .post = try sc.slice(pf.sp.post, 0, lo, hi),
-            .comb = try sc.slice(pf.sp.comb, 0, lo, hi),
-        };
-        x.* = try hcExpand(sc, try sc.slice(pf.x1, 0, lo, hi), sum, &split);
-        if (early) pa[i] = try attnHcWide(sc, m, x.*, split.pre, &m.layers[li + 1]);
-        // Commit the prefix alone before the first reader of the last
-        // sum. Its expansion and next-layer norm can run under that sum.
-        if (i == 0) {
-            if (early) try asyncEvalAll(&.{ pa[i].h, pa[i].sp.comb }) else try asyncEval(x.*);
-        }
-    }
-    const local = try joinRows(sc, &xs);
-    if (seq) |r| {
-        try finishWhole(sc, m, sp, li, next, r, pf, local);
-    } else {
-        try publishRows(sc, sp, .{ .start = 0, .end = n, .width = n }, pf, local, false);
-    }
-    if (!early) return null;
-    const h = try joinRows(sc, &.{ pa[0].h, pa[1].h });
-    const pre = try joinRows(sc, &.{ pa[0].sp.pre, pa[1].sp.pre });
-    const post = try joinRows(sc, &.{ pa[0].sp.post, pa[1].sp.post });
-    const comb = try joinRows(sc, &.{ pa[0].sp.comb, pa[1].sp.comb });
-    var to: Ahead = .{ .sc = .init(sc.a, sc.s) };
-    errdefer to.sc.deinit();
-    to.normed = .{ .h = try to.take(h), .sp = .{ .pre = try to.take(pre), .post = try to.take(post), .comb = try to.take(comb) } };
-    return to;
 }
 
 /// The experts' sum of this rank's rows on its way in two pieces, and what the stream's expansion adds it to.
@@ -8598,12 +8418,6 @@ pub const Spans = struct {
     lone: bool = false,
     /// A step begun ahead, and the one that takes it: the tables' rows, which come late.
     late: ?*late_rows.Late = null,
-
-    fn pipelined(sp: *const Spans, m: *const Dsv41Model) bool {
-        return forms.of(sp.L).pipe and sp.half == null and sp.floor == null and sp.span == SPAN and
-            sp.L >= DENSE_ROWS and sp.L <= @min(MOE_ROWS, m.moe_rows / SPAN * SPAN) and
-            sp.whole.len == 2 and m.cfg.hidden_size % 2 == 0;
-    }
 
     /// Whether a Mac's own rows run with the kernels their number gives.
     fn ownRows(sp: *const Spans) bool {
@@ -9763,13 +9577,6 @@ test "prompt exchange: router crossover, cuts, ragged spans and both Engram grid
     var m: Dsv41Model = undefined;
     m.cfg = rankConfig(&.{ .hidden_size = 5120, .num_experts = 384, .num_experts_per_tok = 6, .moe_intermediate_size = 2304, .num_attention_heads = 64, .dsv4_o_groups = 8 }, 2);
     m.ced_split = 20;
-    try t.expectEqual(832, pipeCut(1024, 5120));
-    try t.expectEqual(448, pipeCut(512, 10240));
-    try t.expectEqual(1024, pipeCut(2048, 10240));
-    for (512..8193) |n| for ([_]usize{ 1024, 5120, 10240 }) |bytes| {
-        const cut = pipeCut(n, bytes);
-        try t.expect(cut % 64 == 0 and cut >= 64 and n - cut >= 64);
-    };
     for ([_]u32{ 0, 1 }) |rank| {
         m.tp = .{ .rank = rank, .size = 2 };
         forms.force(.{});
@@ -9932,16 +9739,6 @@ test "prompt exchange: CPU pair compares every word and catches five bad exchang
                 }
                 actual = try joinRows(&sc, &all);
                 broken = try joinRows(&sc, &.{ all[1], all[0] });
-            } else if (c.form.pipe) {
-                const p: PipeDown = .{ .whole = part };
-                const result = try pipeSums(&sc, &m, seq, c.form.scatter, &p, n);
-                actual = try joinRows(&sc, &result.parts);
-                const left = try sc.slice(actual, 1, 0, 4);
-                broken = try sc.concat(&.{ left, left }, 1);
-                if (seq) |r| {
-                    actual = try seqGatherOne(&sc, r, n, actual);
-                    broken = try seqGatherOne(&sc, r, n, broken);
-                }
             } else if (c.form.ced) {
                 const r = seq.?;
                 const local = try sumStrip(&sc, &m, try padRows(&sc, part, 2 * r.width));
@@ -10003,47 +9800,9 @@ test "prompt exchange: CPU pair compares every word and catches five bad exchang
         .{ .s = s, .n = 1306, .form = .{ .share = true, .scatter = true } },
         .{ .s = s, .n = 2996, .form = .{ .share = true } },
         .{ .s = s, .n = 1596, .form = .{ .share = true, .ced = true } },
-        .{ .s = s, .n = 1024, .form = .{ .pipe = true } },
-        .{ .s = s, .n = 2048, .form = .{ .pipe = true } },
-        .{ .s = s, .n = 4096, .form = .{ .pipe = true } },
-        .{ .s = s, .n = 5183, .form = .{ .pipe = true, .scatter = true } },
         .{ .s = s, .n = 4096, .form = .{ .scatter = true } },
         .{ .s = s, .n = 4189, .form = .{ .ced = true } },
     }) |c| try pair.cpuExchange(s, c);
-}
-
-test "prompt exchange: down bands keep offsets, counts, scales and expert order" {
-    const t = std.testing;
-    const s = mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(s);
-    var sc = Scope.init(t.allocator, s);
-    defer sc.deinit();
-    const tags = [_]u32{ 0, 0, 3, 0, 3, 2, 1, 0, 4, 383, 17, 0 };
-    const bank = Bank{
-        .w = try sc.reshape(try sc.arange(0, 384 * 8 * 4), &.{ 384, 8, 4 }),
-        .s = try sc.reshape(try sc.arange(0, 384 * 8), &.{ 384, 8, 1 }),
-    };
-    const halves = try bandBank(&sc, &bank);
-    const t0 = gather_nax.Tiles{ .tiles = try sc.keep(mlx.mlx_array_new_data(&tags, &.{12}, 1, .uint32)), .count = try sc.u(3), .max_tiles = 3, .bm = 64 };
-    for ([_]u32{ 0, 1 }) |band| {
-        const tt = try bandTiles(&sc, t0, band);
-        try mlx.check(mlx.mlx_array_eval(tt.tiles));
-        const values = mlx.mlx_array_data_uint32(tt.tiles) orelse return error.NoData;
-        for (0..3) |i| {
-            const at = i * 4;
-            const e = tags[at + 1];
-            const id = values[at + 1];
-            try t.expectEqual(2 * e + band, id);
-            try t.expectEqual(tags[at], values[at]);
-            try t.expectEqual(tags[at + 2], values[at + 2]);
-            try t.expectEqual(0, values[at + 3]);
-            for ([_]A{ bank.w, bank.s }, [_]A{ halves.w, halves.s }) |full, half| {
-                const expected = try sc.slice(try sc.slice(full, 0, e, e + 1), 1, band * 4, band * 4 + 4);
-                const found = try sc.slice(half, 0, id, id + 1);
-                try t.expect(try @import("../pair_test.zig").same(expected, found));
-            }
-        }
-    }
 }
 
 test "prompt exchange: an owner's rows take their own router without the other's, and a span finds its heads in either Mac's rows" {
@@ -10106,29 +9865,6 @@ test "prompt exchange: NAX router words at 512, 1024 and 1536 owner rows" {
             try t.expect(try @import("../pair_test.zig").same(ref, out));
         }
     }
-}
-
-/// Check every expert output before any sum, with both ranks' real
-/// fixture banks. Also reject a repeated left half of the down product.
-pub fn checkPipeDown(m: *Dsv41Model) !void {
-    const t = std.testing;
-    const same = @import("../pair_test.zig").same;
-    var sc = Scope.init(t.allocator, m.s);
-    defer sc.deinit();
-    const ly = &m.layers[0];
-    const data = try t.allocator.alloc(f32, 1024 * m.cfg.hidden_size);
-    defer t.allocator.free(data);
-    var prng: std.Random.DefaultPrng = .init(4107);
-    for (data) |*x| x.* = prng.random().float(f32) - 0.5;
-    const h = try sc.astype(try sc.keep(mlx.mlx_array_new_data(data.ptr, &.{ 1024, ci(m.cfg.hidden_size) }, 2, .float32)), m.act);
-    const routes = try routePrompt(&sc, m, ly, try gateLogits(&sc, m, ly, h), none);
-    const ref = try moePartial(&sc, m, ly, h, routes.idx, routes.wts);
-    const p = try PipeDown.init(&sc, m, ly, .{ .h = h, .idx = routes.idx, .wts = routes.wts });
-    try t.expect(p == .bands);
-    const left = try p.columns(&sc, 0);
-    const right = try p.columns(&sc, 1);
-    try t.expect(try same(ref, try sc.concat(&.{ left, right }, 1)));
-    try t.expect(!try same(ref, try sc.concat(&.{ left, left }, 1)));
 }
 
 test "dsv41_tp last rows: they ride only where the chunks stay the same and none changes its class, and are read ahead with the last one" {

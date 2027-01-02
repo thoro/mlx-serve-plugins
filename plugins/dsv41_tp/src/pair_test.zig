@@ -2,6 +2,7 @@
 
 const std = @import("std");
 const builtin = @import("builtin");
+const ablation = @import("deepseek_v41/ablation.zig");
 const dspark = @import("deepseek_v41/dspark.zig");
 const last_rows = @import("deepseek_v41/prompt/last_rows.zig");
 const ride_rounds = @import("deepseek_v41/prompt/ride_rounds.zig");
@@ -2972,6 +2973,9 @@ fn Riding(comptime P: type, comptime writers: usize) type {
         const Form = enum { apart, inside };
         const forms = std.enums.values(Form).len;
         len: usize,
+        from: usize = 0,
+        /// The request ablates every layer's attention.
+        ablated: bool = false,
         /// Which ids the writers have.
         text: usize,
         rides: bool,
@@ -3031,12 +3035,14 @@ fn Riding(comptime P: type, comptime writers: usize) type {
             defer for (slots) |slot| P.table.release_slot.?(m, slot);
             const slot: u32 = 200;
             defer P.table.release_slot.?(m, slot);
-            try testing.expect(h.begin_prompt_at.?(m, slot, .of(ids[0..p.len]), .{}, 0, p.len - 4).isOk());
+            if (p.from > 0) _ = mlx.mlx_array_free(try P.forward(m, slot, ids[0..p.from], 0, .last_row, null));
+            try testing.expect(h.begin_prompt_at.?(m, slot, .of(ids[0 .. p.from + p.len]), .{}, p.from, p.from + p.len - 4).isOk());
+            if (p.ablated) m.slots.get(slot).?.ablation = try unitArm(m.mdl);
             var host: Host = .{ .m = m, .outs = &p.rounds[rank][f] };
             const company: ride_rounds.Company = .{ .ctx = &host, .decoding = writers, .round = &Host.round };
             const out = &p.logits[rank][f];
             dsv41.hold(out, .{ .ctx = null });
-            out.* = try P.hosting(m, slot, ids[0..p.len], 0, &company);
+            out.* = try P.hosting(m, slot, ids[p.from..][0..p.len], p.from, &company);
             try mlx.check(mlx.mlx_array_eval(out.*));
             try testing.expectEqual(@intFromBool(p.form != .apart), host.calls);
             if (p.form == .apart) try testing.expect(Host.round(&host).isOk());
@@ -3168,6 +3174,30 @@ fn piecesRan(want: [2]usize) !void {
     try testing.expectEqual(want, [2]usize{ prompt_forms.ran.inputs, prompt_forms.ran.sums });
 }
 
+/// How many layers rank `r`'s last run sent in the order that `forms.Form.pieces` gains from: a piece of the experts' input (packed words, one axis)
+/// between the sums of two spans, and both pieces of the experts' sum, the shorter first, ahead of the next layer's first two packs.
+fn piecesAhead(r: usize, hidden: usize) [2]usize {
+    const sent = Group.parts[r].items;
+    var n = [2]usize{ 0, 0 };
+    for (1..sent.len -| 3) |i| {
+        const spans = [2]usize{ rowsOf(sent[i - 1], hidden), rowsOf(sent[i + 1], hidden) };
+        if (isPack(sent[i]) and spans[0] == dsv41.SPAN and spans[1] == dsv41.SPAN) n[0] += 1;
+        const first = rowsOf(sent[i], hidden);
+        if (first > dsv41.SPAN and rowsOf(sent[i + 1], hidden) >= first and isPack(sent[i + 2]) and isPack(sent[i + 3])) n[1] += 1;
+    }
+    return n;
+}
+
+/// The rows of a sum of whole rows; 0 for anything else.
+fn rowsOf(x: A, hidden: usize) usize {
+    const sh = mlx.getShape(x);
+    return if (sh.len == 2 and sh[1] == @as(c_int, @intCast(hidden))) @intCast(sh[0]) else 0;
+}
+
+fn isPack(x: A) bool {
+    return mlx.getShape(x).len == 1;
+}
+
 /// Every pass's rows in one piece, or in two where the table says so.
 fn inPieces(on: bool) void {
     prompt_forms.whole = !on;
@@ -3177,6 +3207,7 @@ fn inPieces(on: bool) void {
 /// A pass whose form has each Mac's rows in two pieces, against the same pass in one piece: the logits and all that the prompt and four writers' round
 /// leave, alone and with the round inside. What a piece computes in other launches rounds alike to about 1e-6 in exact arithmetic. Planted at 2,048 rows,
 /// where both Macs have as many: the two Macs' heads, or shared rows, of the first piece in each other's place. On the chip (`.metal`) no word moves.
+/// An ablation changes a layer's attention sum whole, so such a request's rows stay in one piece.
 pub fn rowPieces(comptime P: type, comptime pack: anytype, how: Arithmetic, lengths: []const Lengths) !void {
     if (comptime !@hasField(abi.AuxHooks, "begin_prompt_at")) return error.SkipZigTest;
     if (how == .metal) {
@@ -3205,7 +3236,7 @@ pub fn rowPieces(comptime P: type, comptime pack: anytype, how: Arithmetic, leng
         if (!runs) continue;
         defer if (comptime builtin.os.tag == .linux) answers.forget();
         const f: usize = @backingInt(form);
-        var base: Program = .{ .len = x.len, .text = text, .rides = true, .how = how, .form = form, .arena = .init(testing.allocator) };
+        var base: Program = .{ .len = x.len, .from = x.from, .ablated = x.ablated, .text = text, .rides = true, .how = how, .form = form, .arena = .init(testing.allocator) };
         defer base.deinit();
         inPieces(false);
         try pair.live(&base, where);
@@ -3215,16 +3246,18 @@ pub fn rowPieces(comptime P: type, comptime pack: anytype, how: Arithmetic, leng
             // The CPU has no answer to the attention's launch over halves, so heads show nothing there.
             if (planted != .none and (x.len != 2048 or planted == .heads and how == .halves)) continue;
             errdefer std.debug.print("row pieces: {d} rows, {t}, planted {t}\n", .{ x.len, form, planted });
-            var p: Program = .{ .len = x.len, .text = text, .rides = true, .how = how, .form = form, .arena = .init(testing.allocator) };
+            var p: Program = .{ .len = x.len, .from = x.from, .ablated = x.ablated, .text = text, .rides = true, .how = how, .form = form, .arena = .init(testing.allocator) };
             defer p.deinit();
             inPieces(true);
             prompt_forms.swapped = planted;
             defer prompt_forms.swapped = .none;
             try pair.live(&p, where);
             try sameCalls();
-            const want = piecesOf(pair.ranks[0].mdl, x.len, form == .inside);
+            const want = if (x.ablated) [2]usize{ 0, 0 } else piecesOf(pair.ranks[0].mdl, x.len, form == .inside);
             try piecesRan(want);
-            try testing.expectEqual(x.len >= 1793 and x.len < 3840, want[0] > 0);
+            try testing.expectEqual(x.len >= 1793 and x.len < 3840 and !x.ablated, want[0] > 0);
+            // The halves of a cut pass overlap, so there a pack stands between two sums anyway.
+            if (want[0] > 0) for (0..2) |r| try testing.expectEqual([2]usize{ want[0] / 2, want[1] / 2 }, piecesAhead(r, pair.ranks[r].mdl.cfg.hidden_size));
             // A layer's input to the experts crosses in two, and so do its sum and the heads' rows of the layer behind it.
             try testing.expectEqual(exchanges + want[0] / 2 + want[1], Group.calls[0].items.len);
             try testing.expect(form == .apart or p.ran[f] > 0);
@@ -3246,7 +3279,7 @@ pub fn rowPieces(comptime P: type, comptime pack: anytype, how: Arithmetic, leng
 }
 
 /// A pass's rows, and whether it runs alone, with a round inside, or both.
-pub const Lengths = struct { len: usize, apart: bool = false, inside: bool = false };
+pub const Lengths = struct { len: usize, from: usize = 0, apart: bool = false, inside: bool = false, ablated: bool = false };
 
 /// `rowPieces` of a pass with pictures, two of them over a cut: its router takes other biases for their rows.
 pub fn rowPiecesSeen(comptime P: type, comptime pack: anytype, comptime token: u32, lengths: []const usize) !void {
@@ -3455,6 +3488,33 @@ pub fn prefixesExact(comptime P: type, comptime pack: anytype) !void {
     try testing.expectEqual(0, answers.strangers);
 }
 
+/// A row of length 1 for each of `rows`, always the same ones.
+fn unitRows(rows: usize, hidden: usize) ![]f32 {
+    const out = try testing.allocator.alloc(f32, rows * hidden);
+    var rng = std.Random.DefaultPrng.init(41);
+    for (0..rows) |l| {
+        const row = out[l * hidden ..][0..hidden];
+        var norm: f32 = 0;
+        for (row) |*x| {
+            x.* = rng.random().floatNorm(f32);
+            norm += x.* * x.*;
+        }
+        for (row) |*x| x.* /= @sqrt(norm);
+    }
+    return out;
+}
+
+/// An ablation of every layer's attention, as `ablation.arm` leaves a request's on its state.
+fn unitArm(mdl: *const dsv41.Dsv41Model) !ablation.Arm {
+    const rows = mdl.n_layers + 1;
+    const words = try unitRows(rows, mdl.cfg.hidden_size);
+    defer testing.allocator.free(words);
+    const table = mlx.mlx_array_new_data(words.ptr, &.{ @intCast(rows), @intCast(mdl.cfg.hidden_size) }, 2, .float32);
+    defer _ = mlx.mlx_array_free(table);
+    const arm: ablation.Arm = .{ .write = table, .read = table, .rows = rows, .strength = 8, .key = 5, .shared = false };
+    return arm.retain();
+}
+
 /// Every path a request's rows take ablates alike on both ranks: a prompt in one span and in several, a step alone and beside
 /// another request, draft rounds and a restored prefix. A profile that writes nothing leaves the plain words, and a row
 /// beside an ablated one keeps its bytes. How far the paths round apart is printed.
@@ -3467,21 +3527,11 @@ pub fn ablations(comptime P: type, comptime pack: anytype) !void {
         const cfg = P.config.of(&pair.parsed);
         const rows: usize = cfg.num_hidden_layers + 1;
         const size = rows * cfg.hidden_size;
-        const write = try testing.allocator.alloc(f32, size);
+        const write = try unitRows(rows, cfg.hidden_size);
         defer testing.allocator.free(write);
         const none = try testing.allocator.alloc(f32, size);
         defer testing.allocator.free(none);
         @memset(none, 0);
-        var rng = std.Random.DefaultPrng.init(41);
-        for (0..rows) |l| {
-            const row = write[l * cfg.hidden_size ..][0..cfg.hidden_size];
-            var norm: f32 = 0;
-            for (row) |*x| {
-                x.* = rng.random().floatNorm(f32);
-                norm += x.* * x.*;
-            }
-            for (row) |*x| x.* /= @sqrt(norm);
-        }
         const Program = struct {
             const Run = enum { plain, nothing, plain_whole, whole, spans, alone, plain_step, beside, beside_written, beside_plain, restored };
             const kept = std.enums.values(Run).len;
@@ -4040,7 +4090,6 @@ pub fn promptExchange(comptime P: type, comptime pack: anytype) !void {
         m.mdl.span = dsv41.SPAN;
         try testing.expectEqual(3, m.mdl.ced_split.?);
         try testing.expect(m.mdl.layers[3].comp != null);
-        try dsv41.checkPipeDown(m.mdl);
     }
     const Program = struct {
         prompt: []const u32,
@@ -4089,7 +4138,7 @@ pub fn promptExchange(comptime P: type, comptime pack: anytype) !void {
     };
     var ids: [4096]u32 = undefined;
     for (&ids, 0..) |*id, i| id.* = @intCast((37 * i + i / 17) % 251);
-    for ([_]usize{ 1024, 2048, 4096 }) |n| {
+    for ([_]usize{ 2048, 4096 }) |n| {
         Group.leave();
         forms.force(.{});
         var base: Program = .{ .prompt = ids[0..n] };
@@ -4097,15 +4146,11 @@ pub fn promptExchange(comptime P: type, comptime pack: anytype) !void {
         try pair.settle(&base);
         try sameCalls();
         base.baseline = Program.bytes();
-        try base.compare(&pair, .{ .pipe = true });
-        if (n >= 2048) {
-            try base.compare(&pair, .{ .cut = true });
-            try base.compare(&pair, .{ .cut = true, .scatter = true });
-            try base.compare(&pair, .{ .scatter = true });
-            try base.compare(&pair, .{ .ced = true });
-            try base.compare(&pair, .{ .scatter = true, .ced = true });
-            try base.compare(&pair, .{ .pipe = true, .scatter = true, .ced = true });
-        }
+        try base.compare(&pair, .{ .cut = true });
+        try base.compare(&pair, .{ .cut = true, .scatter = true });
+        try base.compare(&pair, .{ .scatter = true });
+        try base.compare(&pair, .{ .ced = true });
+        try base.compare(&pair, .{ .scatter = true, .ced = true });
     }
 }
 

@@ -6,7 +6,7 @@ Which release holds which version: [the table of releases](../../README.md#which
 
 ## Changes from 0.7.2 to 0.7.3
 
-**Prompts of 1,793 to 3,839 new tokens are read 5 to 16 ms sooner, with the same words.** In such a pass each Mac has half of the rows. They now run in two pieces:
+**Prompts of 2,000 to 3,700 new tokens are read 5 to 16 ms sooner, with the same words.** In such a pass each Mac has half of the rows. They now run in two pieces:
 
 - The first piece goes on to the experts while the attention of the last rows still runs.
 - The experts' sum crosses in two pieces too, and the next layer starts on the first. This part rests while a round of the writers rides in the pass: there it made the pass 7 ms longer.
@@ -16,7 +16,8 @@ Which release holds which version: [the table of releases](../../README.md#which
 | One user's first word behind 33,200 kept tokens, 314 to 336 and 409 to 487 before | -5.4 | -15.7 (-17.8 to -13.6) |
 | What a prompt of 3,000 new tokens costs 28 writers, 422 before | – | -10.3 (-18.1 to -4.0) |
 
-Shorter prompts keep the launches they had: a piece of 256 rows or fewer can round otherwise than the whole.
+Nothing was timed between 2,100 and 2,900. The two pieces run in passes of 1,809 to 3,839 rows. Passes of 1,793 to 1,808 and of 2,049 to 2,064 rows run whole on both Macs
+as before, and a request with an ablation keeps its rows in one piece. Shorter prompts keep the launches they had: a piece of 256 rows or fewer can round otherwise than the whole.
 
 ## Changes from 0.7.1 to 0.7.2
 
