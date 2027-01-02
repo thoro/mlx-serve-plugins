@@ -254,7 +254,7 @@ const Layer = struct {
             const ls = l.cache(u);
             if (p.idx_k.ctx != null) try ls.idx_k.?.append(p.idx_k, l.sc.s);
             if (p.comp.ctx != null) try ls.comp.?.append(p.comp, l.sc.s);
-            for ([_]*const dsv41.Rows{ &ls.comp.?, &ls.idx_k.? }) |r| if (r.place()) |x| {
+            for ([_]*dsv41.Rows{ &ls.comp.?, &ls.idx_k.? }) |r| if (r.place()) |x| {
                 at[n] = x;
                 n += 1;
             };

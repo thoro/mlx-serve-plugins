@@ -209,10 +209,8 @@ test "hy41_tp gpu reading: a short sort counts both sorted products and their in
         .bits = 4,
         .limit = 10,
     };
-    const route = kit.blocks.moe.verify_kernels;
-    const was = route.scan_wide;
-    defer route.scan_wide = was;
-    route.scan_wide = false;
+    const was = experts.wideScan(false);
+    defer _ = experts.wideScan(was);
     for ([_]usize{ 128, 129, 192, 256, 384, 385 }) |rows| {
         var few = g.scope();
         defer few.deinit();
@@ -226,7 +224,7 @@ test "hy41_tp gpu reading: a short sort counts both sorted products and their in
         const y = (try experts.joined(&few, &w, x, beside, to, false)) orelse return error.Declined;
         const got = try host.alloc(f32, rows * k);
         for (got, try tk.words(&few, try few.sliceAxis(y, 1, 0, k))) |*v, u| v.* = tk.fromBf16(u);
-        try t.expect(!route.scan_wide);
+        try t.expect(!experts.wideScan(false));
         try t.expectEqual([2]usize{ @intFromBool(active), 0 }, experts.short_calls);
         if (!active) {
             // At 128 the plan still serves. At 385 the long prompt sort serves.

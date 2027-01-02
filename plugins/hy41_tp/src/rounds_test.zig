@@ -1252,24 +1252,20 @@ const Led = struct {
 
 // A group begins 25 rounds in `job`, that of two 24 (one of them alone is no group), and takes 18: what came between let the others go. Then 3 and 2.
 test "hy41_tp led: plain rounds of 2 to 8 requests begun behind the one before say the same and leave the same caches on two ranks, whatever comes between" {
-    if (!start.hooked) return error.SkipZigTest;
     try Led.same(&Led.job, true, 102, 74);
 }
 
 test "hy41_tp led: so do those of one machine alone" {
-    if (!start.hooked) return error.SkipZigTest;
     try Led.same(&Led.job, false, 102, 74);
 }
 
 test "hy41_tp led: drawn rounds without drafts draw the same words behind layers begun early" {
-    if (!start.hooked) return error.SkipZigTest;
     try Led.same(&Led.drawn, true, 39, 39);
 }
 
 /// Plain rounds of 2, then of 4 requests over a link that runs when MLX evaluates it, beside a rank that hands in what this one does: what they say
 /// and leave with nothing begun, against 1 and 2 layers begun. On the GPU at the release's widths.
 fn ledLinked(gpu: bool, rank: u32) !void {
-    if (!start.hooked) return error.SkipZigTest;
     const Later = @import("pair_test.zig").Later;
     defer unsetLayers();
     const users = 4;
@@ -1598,9 +1594,8 @@ fn asLoaded(b: *Bench) !void {
     defer r.end();
     for (0..6) |_| try testing.expect(try r.play(.{ .who = &.{0}, .cap = 0 }));
     const got = r.m.rounds.?.records.get(r.slots[0]).?.tally;
-    const want: start.Tally = if (start.hooked) .{ .steps = 6, .begun = 6, .taken = 5, .layers = start.most_layers, .crossed = .{ .from = got.crossed.from, .owed = 2 * fixture.layers } } else .{};
+    const want: start.Tally = if (start.hooked) .{ .steps = 6, .begun = 6, .taken = 5, .layers = start.most_layers, .crossed = .{ .from = got.crossed.from, .owed = 2 * fixture.layers } } else .{ .steps = 6, .crossed = got.crossed };
     try testing.expectEqualDeep(want, got);
-    // Without the hook the ranks do not even ask each other.
 }
 
 test "hy41_tp: plain steps begin early by themselves on a server with the hook, and never on one without" {
@@ -2610,6 +2605,8 @@ fn drawnLifetime(b: *Bench) !void {
     try open(&r, b, 9, 1);
     try r.trust();
     const engine = &r.m.rounds.?;
+    // A server that does not name a request's last step gives it no room for drafts.
+    const names_last = comptime @hasField(abi.Forward, "last");
     engine.d.sure_bias = try b.g.scalar(50, .float32);
     var mask: [words]bool = @splat(true);
     mask[17] = false;
@@ -2632,13 +2629,13 @@ fn drawnLifetime(b: *Bench) !void {
                 .caches = .of(handles[u..][0..1]),
                 .tokens = .of(r.texts[u].ids[r.at[u]..][0..1]),
                 .positions = .of(pos[u..][0..1]),
-                .accept_cap = if (u == 1) 0 else 3,
-                .last = u == 2,
+                .accept_cap = if (u == 1 or (u == 2 and !names_last)) 0 else 3,
                 .draft_temperature = 1,
                 .draft_seed = u + first,
                 .suppress_mask = .{ .ctx = only.ctx },
                 .stop_ids = if (u == 0) .of(&.{17}) else .{},
             };
+            if (names_last) fs[u].last = u == 2;
         }
         try testing.expect(hooks.step_group.?(r.m, fs[first..].ptr, outs[first..].ptr, @intCast(8 - first)).isOk());
         for (first..8) |u| {

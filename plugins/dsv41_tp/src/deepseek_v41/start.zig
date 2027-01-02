@@ -54,9 +54,17 @@ pub fn together() bool {
     return groups and on() and (!@import("builtin").is_test or testing_host.grouped);
 }
 
-pub fn note(with_hook: bool) ?[]const u8 {
-    return if (with_hook) null else "this library is built for a server without plain_rounds: no plain step begins early, whatever server loads it";
-}
+/// What this library goes without, as the server it is built for does not have it, for one line of the log. Empty: nothing.
+pub const without: []const u8 = blk: {
+    const abi = kit.abi.plugin;
+    var s: []const u8 = "";
+    if (!hooked) s = s ++ ", plain_rounds (no plain step begins early)" else if (!groups) s = s ++ ", plain_group (plain steps of several requests do not begin early)";
+    if (!@hasField(abi.ModelTable, "forward_company")) s = s ++ ", forward_company (nobody writes while a prompt is read)";
+    if (!@hasField(abi.AuxHooks, "begin_prompt_at")) s = s ++ ", begin_prompt_at (a prompt is kept up to its last token only)";
+    if (!@hasDecl(kit, "shared_rows")) s = s ++ ", shared_rows (every kept prompt has a copy of its rows)" else if (!@hasField(abi.AuxHooks, "held_bytes")) s = s ++ ", held_bytes (rows that kept prompts share are billed to each)";
+    if (!inside.known) s = s ++ ", fence_inside (MLX waits for the link between two launches)";
+    break :blk if (s.len > 0) s[2..] else s;
+};
 
 pub fn set(to: bool) void {
     testing_host.plain = to;
@@ -156,8 +164,8 @@ test "dsv41_tp start: only a step of one request and one row counts, not a promp
     try t.expectEqual(0, u.steps);
 }
 
-test "dsv41_tp start: the load says why no plain step begins early, and nothing where they do" {
+test "dsv41_tp start: the load names each hook that its server lacks, and nothing where all are there" {
     const t = std.testing;
-    try t.expectEqual(null, note(true));
-    try t.expect(std.mem.indexOf(u8, note(false).?, "built for a server without") != null);
+    try t.expectEqual(hooked and groups and inside.known, std.mem.indexOf(u8, without, "plain_") == null and std.mem.indexOf(u8, without, "fence_inside") == null);
+    if (@hasField(kit.abi.plugin.ModelTable, "forward_company") and hooked and groups and inside.known) try t.expectEqual(0, without.len);
 }

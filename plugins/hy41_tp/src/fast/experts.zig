@@ -516,12 +516,22 @@ pub fn sortOf(g: *Graph, ids: Array, r: c_int, bank: c_int) !?[3]Array {
     return sortWithScan(g, ids, r, bank, r > planned);
 }
 
+/// Whether the kit has a scan for many slots (`scan_wide`). Without it the other one finds the same places, later.
+pub const has_wide_scan = @hasDecl(kit.blocks.moe.verify_kernels, "scan_wide");
+
+/// Turns the kit's wide scan on or off, where it has one. Returns what it was.
+pub fn wideScan(on: bool) bool {
+    if (comptime !has_wide_scan) return false;
+    const route_pack = kit.blocks.moe.verify_kernels;
+    defer route_pack.scan_wide = on;
+    return route_pack.scan_wide;
+}
+
 fn sortWithScan(g: *Graph, ids: Array, r: c_int, bank: c_int, wide: bool) !?[3]Array {
     // Only the prompt sort uses the kit's wide scan. Restore its setting on refusal as well.
     const route_pack = kit.blocks.moe.verify_kernels;
-    const was = route_pack.scan_wide;
-    defer route_pack.scan_wide = was;
-    route_pack.scan_wide = wide;
+    const was = wideScan(wide);
+    defer _ = wideScan(was);
     const sort = (try route_pack.moePrefillRoutePack(g.s, try g.reshape(ids, &.{r * topk}), topk, bank)) orelse return null;
     return .{ try g.adopt(sort.inverse), try g.adopt(sort.sorted), try g.adopt(sort.lhs) };
 }

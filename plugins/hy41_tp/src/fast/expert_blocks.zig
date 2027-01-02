@@ -320,7 +320,8 @@ test "hy41_tp gpu prompt tiles: 4200 rows stream both products with the words of
     const tk = @import("testkit.zig");
     const timing = @import("timing.zig");
     const route = kit.blocks.moe.verify_kernels;
-    const topk = @import("experts.zig").topk;
+    const experts = @import("experts.zig");
+    const topk = experts.topk;
     try tk.needNax();
     var g = Graph.init(t.allocator, mlx.gpuStream());
     defer g.deinit();
@@ -331,9 +332,8 @@ test "hy41_tp gpu prompt tiles: 4200 rows stream both products with the words of
     defer g.a.free(picks);
     _ = timing.picks(prng.random(), picks, rows);
     const ids = try g.fromSlice(u32, @as([*]const u32, @ptrCast(picks.ptr))[0..slots], &.{slots});
-    const was_wide = route.scan_wide;
-    defer route.scan_wide = was_wide;
-    route.scan_wide = true;
+    const was_wide = experts.wideScan(true);
+    defer _ = experts.wideScan(was_wide);
     var by = (try route.moePrefillRoutePack(g.s, ids, topk, 512)) orelse return error.Declined;
     defer by.deinit();
     const table = try kit.blocks.hc.hc_prefill.sigmoidTable(g.s);

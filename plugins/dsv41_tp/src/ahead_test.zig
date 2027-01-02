@@ -297,6 +297,7 @@ fn promptOf(out: []u32) void {
 /// `most`: the layers the pack lets a step begin. Two ranks, whose link needs a pass for each call behind the first that is new,
 /// so the steps are few. `lazy` has them all.
 pub fn steps(comptime P: type, comptime pack: anytype, most: usize, events: Events, layers: []const usize) !void {
+    if (comptime !P.early.hooked) return error.SkipZigTest;
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     var pair: pair_test.Pair(P) = undefined;
     try pair.open(pack, true);
@@ -331,6 +332,7 @@ pub const each: Events = .{ .count = 6, .wrong = 2, .other = 4, .stop = 4 };
 /// request and a stop in between. It ends by a round with drafts, or as a request that is cancelled: let go with layers begun, whose rows
 /// are still to come. The next run then starts behind it. Tokens and states of a drive that is never slow, and the same calls on both ranks.
 pub fn stuck(comptime P: type, comptime pack: anytype) !void {
+    if (comptime !P.early.hooked) return error.SkipZigTest;
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     var pair: pair_test.Pair(P) = undefined;
     try pair.open(pack, true);
@@ -442,6 +444,7 @@ pub const Echo = struct {
 /// layers with every event, also with the host held until the begun layers have run, as MLX may hold it in a submission. `brakes`: behind a late
 /// row the pack's step may have more tasks than MLX lets wait, so that its brake may hold the host until the row is there.
 pub fn lazy(comptime P: type, comptime pack: anytype, most: usize, brakes: bool) !void {
+    if (comptime !P.early.hooked) return error.SkipZigTest;
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     var pair: pair_test.Pair(P) = undefined;
     try pair.open(pack, true);
@@ -597,6 +600,7 @@ pub fn floors(comptime P: type, comptime pack: anytype, most: usize) !void {
 /// Plain steps over `Echo` on the release's wo_a and lists: with wo_a that asks for the splits first, without the splits that hold no key, and with both,
 /// the tokens and state of the same steps without them; every layer of a row alone counted, those thrown away too.
 pub fn splits(comptime P: type, comptime pack: anytype, most: usize) !void {
+    if (comptime !P.early.hooked) return error.SkipZigTest;
     if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
     var pair: pair_test.Pair(P) = undefined;
     try pair.open(pack, true);

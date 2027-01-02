@@ -669,10 +669,10 @@ fn sortedOnHost(a: std.mem.Allocator, ids: []const u32, experts_n: usize) ![3][]
 test "hy41_tp gpu experts: a prompt's picks are sorted the same by both scans of the kit, from one block of slots to 544" {
     if (!kit.mlx.metalKernelsAvailable() or kit.mlx.noGpuBackend() or kit.mlx.virtualGpu()) return error.SkipZigTest;
     const route = kit.blocks.moe.verify_kernels;
-    defer route.scan_wide = false;
+    defer _ = experts.wideScan(false);
     var prng = std.Random.DefaultPrng.init(0x5CA7);
     const rng = prng.random();
-    try t.expect(route.scanWideServes(512) and route.scanWideServes(384) and !route.scanWideServes(500) and !route.scanWideServes(1024));
+    if (comptime experts.has_wide_scan) try t.expect(route.scanWideServes(512) and route.scanWideServes(384) and !route.scanWideServes(500) and !route.scanWideServes(1024));
     for ([_]usize{ 128, 384, 512 }) |experts_n| for ([_]usize{ 33, 385, 500, 512, 513, 905, 1810, 2048, 4096, 8704 }) |rows| {
         if (experts_n != 512 and rows > 2048) continue;
         var g = l.Graph.init(t.allocator, tk.stream());
@@ -686,7 +686,7 @@ test "hy41_tp gpu experts: a prompt's picks are sorted the same by both scans of
         const input = try g.fromSlice(u32, ids, &.{@intCast(ids.len)});
         for ([_]bool{ false, true }) |wide| {
             errdefer std.debug.print("{d} experts, {d} rows, wide {}\n", .{ experts_n, rows, wide });
-            route.scan_wide = wide;
+            _ = experts.wideScan(wide);
             var got = (try route.moePrefillRoutePack(g.s, input, topk, @intCast(experts_n))) orelse return error.Declined;
             defer got.deinit();
             for ([_]l.Array{ got.inverse, got.sorted, got.lhs }, want) |x, y| {

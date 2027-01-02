@@ -2553,7 +2553,8 @@ fn initEngram(m: *Dsv41Model, w: *Weights, dir: []const u8, split: ?Shard) !void
 
 /// Append-only rows on the GPU, growing by a quarter; a rollback is offset-only. The states of one chat hold them together
 /// (`prefix.zig`).
-pub const Rows = @import("mlx_serve").shared_rows.Rows;
+pub const Rows = if (shares_rows) @import("mlx_serve").shared_rows.Rows else @import("own_rows.zig").Rows;
+pub const shares_rows = @hasDecl(@import("mlx_serve"), "shared_rows");
 
 /// The window's rows by absolute position in a ring of window + slack rows.
 pub const Ring = struct {
@@ -2860,7 +2861,7 @@ pub const State = struct {
 /// Whether rows that several states hold count in each of them, or in one alone (`Rows.billed`).
 pub const Bill = enum { whole, once };
 
-fn arrayBytes(a: A) u64 {
+pub fn arrayBytes(a: A) u64 {
     if (a.ctx == null) return 0;
     return @as(u64, mlx.mlx_array_size(a)) * @as(u64, mlx.mlx_array_itemsize(a));
 }
@@ -9218,6 +9219,7 @@ test "dsv41_tp solo verify: a pooled projection restores every pending prefix at
 }
 
 test "dsv41_tp prefix: index keys that another request's failed step may have spoiled are not coded" {
+    if (!shares_rows) return error.SkipZigTest;
     const t = std.testing;
     mlx.installErrorHandler();
     defer mlx.dropLatchedErrorUnless(false);
