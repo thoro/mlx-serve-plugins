@@ -19,6 +19,8 @@ Which release holds which version: [the table of releases](../../README.md#which
 Nothing was timed between 2,100 and 2,900. The two pieces run in passes of 1,809 to 3,839 rows. Passes of 1,793 to 1,808 and of 2,049 to 2,064 rows run whole on both Macs
 as before, and a request with an ablation keeps its rows in one piece. Shorter prompts keep the launches they had: a piece of 256 rows or fewer can round otherwise than the whole.
 
+**The same source builds for the official mlx-serve v27.1.1 too.** What that server's kit lacks is asked for when the library is compiled, and one line of the log names it at load. The library of this release is for our server.
+
 ## Changes from 0.7.1 to 0.7.2
 
 Whole loads of both versions side by side: [the page of the release](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20270102a).

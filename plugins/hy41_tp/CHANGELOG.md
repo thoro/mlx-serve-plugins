@@ -6,8 +6,10 @@ Which release holds which version: [the table of releases](../../README.md#which
 
 ## Changes from 0.4.2 to 0.4.3
 
-The same code, built for the server `mac-20270103a`. That server keeps its working memory for a minute after the last answer, so the next prompt starts sooner:
+The same code on our server, built for `mac-20270103a`. That server keeps its working memory for a minute after the last answer, so the next prompt starts sooner:
 [the page of the release](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20270103a) has the times.
+
+**The same source builds for the official mlx-serve v27.1.1 too.** What that server's kit lacks is asked for when the library is compiled, and one line of the log names it at load. The library of this release is for our server.
 
 ## Changes from 0.4.1 to 0.4.2
 
