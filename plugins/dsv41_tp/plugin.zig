@@ -403,7 +403,7 @@ fn load(ctx: *const abi.LoadCtx, out: *Verdict) callconv(.c) ?*anyopaque {
         out.* = Verdict.named(.failed, @errorName(e));
     };
     if (out.isOk()) {
-        if (m.mdl.dspark != null) if (early_work.note(early_work.hooked)) |x| std.log.warn("dsv41_tp: {s}", .{x});
+        if (early_work.without.len > 0) std.log.warn("dsv41_tp: built for a server without {s}", .{early_work.without});
         return m;
     }
     std.log.warn("dsv41_tp: the load is refused: {s}", .{out.why.slice()});
@@ -2423,7 +2423,8 @@ test "dsv41_tp: of two heads the lesser one's way holds for both ranks, whicheve
 }
 
 test "dsv41_tp lone row, head: a pair where one rank has no copy of the head, or cannot share it, serves with what both can" {
-    if (comptime inside.known) try ahead_test.unlikeHeads(Driven, fixture.v41ReleaseHeadFiles);
+    if (comptime !inside.known) return error.SkipZigTest;
+    try ahead_test.unlikeHeads(Driven, fixture.v41ReleaseHeadFiles);
 }
 
 /// A gather whose other rank sends this one's row with the kernel words at `ctx`.
@@ -2553,6 +2554,10 @@ test "dsv41_tp drafts: requests draft after plain batched steps as if their wind
 
 test "dsv41_tp drafts: both ranks of a pair with Engram tables run the same rounds, whatever drafts they refuse" {
     try pair_test.drafts(Driven, fixture.v41EngramDsparkFiles);
+}
+
+test "dsv41_tp drafts: a round of one row leaves the state of a plain step" {
+    try pair_test.oneRow(Driven, fixture.v41EngramDsparkFiles);
 }
 
 test "dsv41_tp ablation: both ranks of a pair ablate every path a request's rows take" {
@@ -2719,7 +2724,8 @@ test "dsv41_tp sampled: a pair's steps with the host's sampler say and leave wha
 }
 
 test "dsv41_tp sampled: the same on the release kernels and a head that shares its floors, for a lone row" {
-    if (comptime inside.known) try ahead_test.drawn(Driven, fixture.v41ReleaseHeadFiles, 3);
+    if (comptime !inside.known) return error.SkipZigTest;
+    try ahead_test.drawn(Driven, fixture.v41ReleaseHeadFiles, 3);
 }
 
 test "dsv41_tp sampled: the same on a link that runs with the GPU and a host held until the begun layers have run, for a lone row" {
@@ -3085,17 +3091,20 @@ test "dsv41_tp lone row, head: planted faults in its launches show" {
 }
 
 test "dsv41_tp lone row, head: a pair whose halves share their floors gives the whole head's token whenever the other's floor comes, and scores fewer columns" {
-    if (comptime inside.known) try head4_test.shared(Driven, fixture.v41ReleaseFiles, false);
-    if (comptime inside.known) try head4_test.shared(Driven, fixture.v41ReleaseFiles, true);
+    if (comptime !inside.known) return error.SkipZigTest;
+    try head4_test.shared(Driven, fixture.v41ReleaseFiles, false);
+    try head4_test.shared(Driven, fixture.v41ReleaseFiles, true);
 }
 
 test "dsv41_tp lone row, head: a floor of the last step, one too high, one of a rank without a leader and another column's bound show" {
-    if (comptime inside.known) try head4_test.sharedFaults(Driven, fixture.v41ReleaseFiles, false);
-    if (comptime inside.known) try head4_test.sharedFaults(Driven, fixture.v41ReleaseFiles, true);
+    if (comptime !inside.known) return error.SkipZigTest;
+    try head4_test.sharedFaults(Driven, fixture.v41ReleaseFiles, false);
+    try head4_test.sharedFaults(Driven, fixture.v41ReleaseFiles, true);
 }
 
 test "dsv41_tp lone row, head: a pair's steps share their floors once each, also with layers thrown away and when run again, and rounds and other users do not" {
-    if (comptime inside.known) try ahead_test.floors(Driven, fixture.v41ReleaseHeadFiles, 3);
+    if (comptime !inside.known) return error.SkipZigTest;
+    try ahead_test.floors(Driven, fixture.v41ReleaseHeadFiles, 3);
 }
 
 test "dsv41_tp lone row, head: every column of a rank's half lies within the bound, and two faults break it" {
@@ -3104,11 +3113,13 @@ test "dsv41_tp lone row, head: every column of a rank's half lies within the bou
 }
 
 test "dsv41_tp lone row, inside: wo_b in groups of 32 outputs gives the words of the kit's groups of four" {
-    if (comptime inside.known) try lone_test.ringOutput(Driven, fixture.v41ReleaseFiles);
+    if (comptime !inside.known) return error.SkipZigTest;
+    try lone_test.ringOutput(Driven, fixture.v41ReleaseFiles);
 }
 
 test "dsv41_tp lone row, inside: a ring by too few of a launch's groups shows" {
-    if (comptime inside.known) try inside_test.faults(Driven, fixture.v41ReleaseFiles, .short_count);
+    if (comptime !inside.known) return error.SkipZigTest;
+    try inside_test.faults(Driven, fixture.v41ReleaseFiles, .short_count);
 }
 
 test "dsv41_tp lone row: wq_b on twice the threadgroups gives the words of the launch that more rows take" {
@@ -3156,35 +3167,43 @@ test "dsv41_tp lone row: the Engram halves on a CPU pair give the whole product 
 }
 
 test "dsv41_tp lone row, inside: the ringing and waiting kernels give the plain ones' words across the CPU" {
-    if (comptime inside.known) try inside_test.chains(Driven, fixture.v41ReleaseFiles);
+    if (comptime !inside.known) return error.SkipZigTest;
+    try inside_test.chains(Driven, fixture.v41ReleaseFiles);
 }
 
 test "dsv41_tp lone row, inside: a value rung before it is written shows" {
-    if (comptime inside.known) try inside_test.faults(Driven, fixture.v41ReleaseFiles, .rung_first);
+    if (comptime !inside.known) return error.SkipZigTest;
+    try inside_test.faults(Driven, fixture.v41ReleaseFiles, .rung_first);
 }
 
 test "dsv41_tp lone row, inside: values that go out through the caches show" {
-    if (comptime inside.known) try inside_test.faults(Driven, fixture.v41ReleaseFiles, .cached);
+    if (comptime !inside.known) return error.SkipZigTest;
+    try inside_test.faults(Driven, fixture.v41ReleaseFiles, .cached);
 }
 
 test "dsv41_tp lone row, inside: a sum read through the caches changes words, or the log says that this chip does not show it" {
-    if (comptime inside.known) try inside_test.faults(Driven, fixture.v41ReleaseFiles, .read_cached);
+    if (comptime !inside.known) return error.SkipZigTest;
+    try inside_test.faults(Driven, fixture.v41ReleaseFiles, .read_cached);
 }
 
 test "dsv41_tp lone row, inside: a sum read before the wait shows" {
-    if (comptime inside.known) try inside_test.faults(Driven, fixture.v41ReleaseFiles, .read_first);
+    if (comptime !inside.known) return error.SkipZigTest;
+    try inside_test.faults(Driven, fixture.v41ReleaseFiles, .read_first);
 }
 
 test "dsv41_tp lone row, inside: steps begun ahead, thrown away and behind refused drafts keep tokens and state, and every sum crosses so" {
-    if (comptime inside.known) try ahead_test.inside(Driven, fixture.v41ReleaseHeadFiles, 3);
+    if (comptime !inside.known) return error.SkipZigTest;
+    try ahead_test.inside(Driven, fixture.v41ReleaseHeadFiles, 3);
 }
 
 test "dsv41_tp lone row, inside: a pair whose sums cross the CPU ends on the logits of MLX's launches" {
-    if (comptime inside.known) try pair_test.crossing(Driven, fixture.v41ReleaseHeadFiles);
+    if (comptime !inside.known) return error.SkipZigTest;
+    try pair_test.crossing(Driven, fixture.v41ReleaseHeadFiles);
 }
 
 test "dsv41_tp lone row, inside: soak, off unless DSV41TP_SOAK_S names its seconds" {
-    if (comptime inside.known) try inside_test.soak(Driven, fixture.v41ReleaseFiles);
+    if (comptime !inside.known) return error.SkipZigTest;
+    try inside_test.soak(Driven, fixture.v41ReleaseFiles);
 }
 
 test "dsv41_tp prefix: module-owned text cache is available to the tensor host" {
@@ -3247,8 +3266,8 @@ test "dsv41_tp prefix: both pool parities survive wrap, row growth, donor releas
         const bill = h.bytes(&m, snap);
         try testing.expect(bill > @sizeOf(dsv41.State));
         // The live request answers for the rows both hold.
-        const own = h.held_bytes.?(&m, snap);
-        try testing.expect(own < bill);
+        const own = prefix_cache.Hooks(Model).heldBytes(&m, snap);
+        try testing.expectEqual(dsv41.shares_rows, own < bill);
         try testing.expectEqual(held - own, stateBytes(&m));
         var again: abi.Handle = snap;
         try testing.expect(h.snapshot(&m, 1, &again).isOk() and again == null);
@@ -3328,12 +3347,13 @@ const Chat = struct {
     /// What the states are billed: the live ones, and the kept ones as the server asks for them.
     fn billed(c: *const Chat) u64 {
         var sum = stateBytes(c.m);
-        for (c.kept) |k| sum += h.held_bytes.?(c.m, k);
+        for (c.kept) |k| sum += prefix_cache.Hooks(Model).heldBytes(c.m, k);
         return sum;
     }
 
     /// The rows are what MLX holds, `rows` of them; the windows and open groups of every state are small beside them.
     fn expectRows(c: *const Chat, rows: usize) !void {
+        if (!dsv41.shares_rows) return;
         // Metal rounds each buffer up to a page of 16 KB, which nobody is billed for. One copy of the rows is seven times this.
         const pages: usize = if (mlx.metalKernelsAvailable()) 4 * 16384 else 0;
         for (0..200) |_| {
@@ -3529,7 +3549,7 @@ test "rv dsv41_tp prefix: a saved prompt keeps its rows whatever other requests 
     releaseSlot(&m, 3);
 }
 
-test "dsv41_tp prefix: what a chat keeps is not restored once a step broke off in its rows" {
+test "dsv41_tp prefix: what a chat keeps is not restored once a step broke off in its rows, and is as it was where it has its own" {
     var p: abi.Parsed = .{};
     try parsedFixture(&p);
     defer config.freeParsed(&p);
@@ -3542,7 +3562,7 @@ test "dsv41_tp prefix: what a chat keeps is not restored once a step broke off i
     var chat: Chat = .{ .m = &m, .base = 0 };
     var text: [80]u32 = undefined;
     for (&text, 0..) |*v, i| v.* = @intCast(i);
-    _ = try chat.turn(1, null, &text, 0);
+    const was = try draft_test.digest(&mdl, try chat.turn(1, null, &text, 0));
     var other = text;
     other[0] = 9;
     _ = try chat.turn(2, null, &other, 1);
@@ -3550,7 +3570,11 @@ test "dsv41_tp prefix: what a chat keeps is not restored once a step broke off i
     m.fail(1);
     try testing.expectEqual(1, m.slots.count());
     releaseSlot(&m, 2);
-    try testing.expect(!Chat.h.restore_at(&m, 3, chat.kept[0], 79).isOk());
+    try testing.expectEqual(!dsv41.shares_rows, Chat.h.restore_at(&m, 3, chat.kept[0], 79).isOk());
+    if (!dsv41.shares_rows) {
+        try testing.expectEqual(was, try draft_test.digest(&mdl, m.at(3, 79).?));
+        releaseSlot(&m, 3);
+    }
     try testing.expect(Chat.h.restore_at(&m, 3, chat.kept[1], 79).isOk());
     releaseSlot(&m, 3);
 }
@@ -3649,7 +3673,7 @@ test "dsv41_tp last rows: the state cut out behind them is the one kept before t
         var ends: [2]u64 = undefined;
         for (&kept, &ends, 0..) |*k, *end, rides| {
             const slot: u32 = @intCast(1 + rides);
-            try testing.expect(h.begin_prompt_at.?(&m, slot, .of(text), .{}, 0, at).isOk());
+            try testing.expect(prefix_cache.Hooks(Model).beginPromptAt(&m, slot, .of(text), .{}, 0, at).isOk());
             const st = m.at(slot, 0).?;
             if (rides == 1) try st.cutAt(&mdl, at);
             for (text, 0..) |id, i| {

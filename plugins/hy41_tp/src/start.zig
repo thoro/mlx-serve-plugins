@@ -25,6 +25,20 @@ pub const hooked = @hasField(kit.abi.plugin.NativeDrafter, "plain_rounds");
 /// Whether that server also hands its sampler to a step (`Forward.sampler`).
 pub const samples = hooked and @hasField(kit.abi.plugin.NativeDrafter, "plain_sampled");
 
+/// What this library goes without, as the server it is built for does not have it, for one line of the log. Empty: nothing.
+pub const without: []const u8 = blk: {
+    var s: []const u8 = "";
+    if (!hooked) s = s ++ ", plain_rounds (no plain step begins early)" else if (!samples) s = s ++ ", plain_sampled (only greedy plain steps begin early)";
+    if (!@hasField(kit.abi.plugin.PassHooks, "keeps_pool")) s = s ++ ", keeps_pool (each pass of a prompt makes its buffers anew)";
+    if (!@hasDecl(kit.blocks, "fence_inside")) s = s ++ ", fence_inside (MLX waits for the link between two launches)";
+    break :blk if (s.len > 0) s[2..] else s;
+};
+
+/// Whether no step follows from this request's pick.
+pub fn endsHere(f: *const Forward) bool {
+    return if (comptime @hasDecl(Forward, "endsHere")) f.endsHere() else false;
+}
+
 /// Whether the server that loaded this library asks for plain steps. Only what it does tells: one older than `plain_rounds` reads past the field,
 /// and nothing it hands to a load names its version. It sends each plain step as a forward.
 pub const Unasked = struct {

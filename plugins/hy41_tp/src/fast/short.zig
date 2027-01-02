@@ -15,7 +15,7 @@ var kernel: l.Kernel = .{
 
 pub fn serves(w: *const experts.Weights, d: anytype, apart: bool) bool {
     return d.r >= 129 and d.r <= experts.round_plan_rows and !apart and w.blocks_only and w.blocks == null and w.bits == 4 and
-        kit.blocks.moe.verify_kernels.scanWideServes(d.experts) and experts.planFits(d.r, d.experts) and
+        d.experts <= 512 and @rem(d.experts, 128) == 0 and experts.planFits(d.r, d.experts) and
         @import("expert_blocks.zig").tile_inputs == 64 and @rem(d.k, 64) == 0 and @rem(d.n, 64) == 0 and
         experts.partsOf(d.k) <= 4 and experts.partsOf(d.n) <= 4;
 }

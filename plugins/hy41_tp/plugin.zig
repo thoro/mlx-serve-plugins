@@ -326,7 +326,7 @@ fn loadModel(ctx: *const abi.LoadCtx) !*Model {
     // The wholes that halves were cut from stay in MLX's pool otherwise, at sizes no forward asks for.
     try mlx.check(mlx.mlx_clear_cache());
     kit.log.info("hy41_tp: kernels {s}; drafter {s}\n", .{ if (launch.ready(s)) "on" else "off, no GPU with a matrix unit", config.draftState(ctx.parsed) });
-    if (!start.hooked and m.rounds != null) kit.log.warn("[hy41_tp] built for a server without plain_rounds: no plain step begins early, whatever server loads it\n", .{});
+    if (start.without.len > 0) kit.log.warn("hy41_tp: built for a server without {s}\n", .{start.without});
     m.makeTexts();
     if (m.base.tp.active()) {
         if (m.rounds) |*x| {

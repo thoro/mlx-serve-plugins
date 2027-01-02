@@ -152,8 +152,9 @@ pub fn Hooks(comptime Model: type) type {
     return struct {
         pub const table: abi.AuxHooks = blk: {
             var t = required;
-            // A server built before it captures before the last token alone.
+            // A server built before it captures before the last token alone, and bills the rows that kept states share to each of them.
             if (@hasField(abi.AuxHooks, "begin_prompt_at")) t.begin_prompt_at = &beginPromptAt;
+            if (@hasField(abi.AuxHooks, "held_bytes")) t.held_bytes = &heldBytes;
             break :blk t;
         };
         const required: abi.AuxHooks = .{
@@ -172,7 +173,6 @@ pub fn Hooks(comptime Model: type) type {
             .import_plan = &importPlan,
             .export_arrays = &exportArrays,
             .import_arrays = &importArrays,
-            .held_bytes = &heldBytes,
         };
 
         fn enabled(_: *anyopaque) callconv(.c) bool {
@@ -197,7 +197,7 @@ pub fn Hooks(comptime Model: type) type {
             return begin(mp, slot, prompt.slice(), pos, prompt.len -| 1, capture);
         }
 
-        fn beginPromptAt(mp: *anyopaque, slot: u32, prompt: abi.Span(u32), _: abi.Array, pos: u64, at: u64) callconv(.c) Verdict {
+        pub fn beginPromptAt(mp: *anyopaque, slot: u32, prompt: abi.Span(u32), _: abi.Array, pos: u64, at: u64) callconv(.c) Verdict {
             return begin(mp, slot, prompt.slice(), pos, at, true);
         }
 
@@ -314,7 +314,7 @@ pub fn Hooks(comptime Model: type) type {
             return if (get(mp, handle)) |sn| sn.bytes(.whole) else 0;
         }
 
-        fn heldBytes(mp: *anyopaque, handle: abi.Handle) callconv(.c) u64 {
+        pub fn heldBytes(mp: *anyopaque, handle: abi.Handle) callconv(.c) u64 {
             return if (get(mp, handle)) |sn| sn.bytes(.once) else 0;
         }
 

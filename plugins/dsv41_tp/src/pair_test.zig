@@ -458,6 +458,23 @@ fn checkWidths(comptime P: type, pair: *Pair(P)) !void {
     }
 }
 
+fn bestToken(logits: A) !u32 {
+    return (try bestTokens(logits))[0];
+}
+
+/// Each row's first best token; zeros past the last row.
+fn bestTokens(logits: A) ![4]u32 {
+    defer _ = mlx.mlx_array_free(logits);
+    var ids = mlx.mlx_array_new();
+    defer _ = mlx.mlx_array_free(ids);
+    try mlx.check(mlx.mlx_argmax_axis(&ids, logits, -1, false, mlx.gpuStream()));
+    try mlx.check(mlx.mlx_array_eval(ids));
+    var out: [4]u32 = @splat(0);
+    const n = mlx.mlx_array_size(ids);
+    @memcpy(out[0..n], (mlx.mlx_array_data_uint32(ids) orelse return error.NoData)[0..n]);
+    return out;
+}
+
 /// One request by draft rounds on both ranks: the drafter's own blocks and a copy of the host's that goes wrong. Every rank
 /// ends every round on the same tokens and its own state, whether the drafts were submitted ahead or not, and whatever
 /// the drafts are that a round refuses.
@@ -485,9 +502,9 @@ pub fn drafts(comptime P: type, comptime pack: anytype) !void {
             const n: u32 = p.prompt.len;
             m.ahead.clear();
             const mine = &p.plain[r];
-            mine[0] = try pick(try P.forward(m, 1, &p.prompt, 0, .last_row, null));
-            for (1..steps) |t| mine[t] = try pick(try P.forward(m, 1, mine[t - 1 ..][0..1], n + t - 1, .last_row, null));
-            var t1 = try pick(try P.forward(m, 2, &p.prompt, 0, .last_row, null));
+            mine[0] = try bestToken(try P.forward(m, 1, &p.prompt, 0, .last_row, null));
+            for (1..steps) |t| mine[t] = try bestToken(try P.forward(m, 1, mine[t - 1 ..][0..1], n + t - 1, .last_row, null));
+            var t1 = try bestToken(try P.forward(m, 2, &p.prompt, 0, .last_row, null));
             var pos = n;
             for (&p.rounds[r], 0..) |*o, k| {
                 // Tokens of the plain steps where there are any, then one that is not.
@@ -502,7 +519,7 @@ pub fn drafts(comptime P: type, comptime pack: anytype) !void {
                     f.mode = .verify;
                     f.draft_ids = .of(ids[0 .. o.rows - 1]);
                     try testing.expect(P.drafter.verify.?(m, &f, &out).isOk());
-                    p.best[r][k] = try picks(.{ .ctx = out.logits.ctx });
+                    p.best[r][k] = try bestTokens(.{ .ctx = out.logits.ctx });
                     try testing.expectEqual(o.rows, out.round.n);
                     try testing.expect(P.drafter.finish.?(m, o.accepted, &out).isOk());
                     try testing.expectEqual(o.position, out.round.position);
@@ -522,23 +539,6 @@ pub fn drafts(comptime P: type, comptime pack: anytype) !void {
                 pos = @intCast(o.position);
             }
         }
-
-        fn pick(logits: A) !u32 {
-            return (try picks(logits))[0];
-        }
-
-        /// Each row's first best token; zeros past the last row.
-        fn picks(logits: A) ![4]u32 {
-            defer _ = mlx.mlx_array_free(logits);
-            var ids = mlx.mlx_array_new();
-            defer _ = mlx.mlx_array_free(ids);
-            try mlx.check(mlx.mlx_argmax_axis(&ids, logits, -1, false, mlx.gpuStream()));
-            try mlx.check(mlx.mlx_array_eval(ids));
-            var out: [4]u32 = @splat(0);
-            const n = mlx.mlx_array_size(ids);
-            @memcpy(out[0..n], (mlx.mlx_array_data_uint32(ids) orelse return error.NoData)[0..n]);
-            return out;
-        }
     };
     var p: Program = .{ .prompt = undefined };
     for (&p.prompt, 0..) |*t, i| t.* = @intCast((i * 37 + 11) % 96);
@@ -557,7 +557,7 @@ pub fn drafts(comptime P: type, comptime pack: anytype) !void {
     try pair.settle(&early);
     try testing.expectEqualDeep(p.rounds, early.rounds);
     try testing.expectEqual(p.left, early.left);
-    try startSteps(P, &pair, &p.prompt);
+    if (comptime P.early.hooked) try startSteps(P, &pair, &p.prompt);
     var split: Program = .{ .prompt = p.prompt, .was = &p };
     try pair.settle(&split);
     try testing.expectEqual(p.left, split.left);
@@ -651,6 +651,83 @@ fn startSteps(comptime P: type, pair: *Pair(P), prompt: []const u32) !void {
         try testing.expectEqualDeep(P.early.Tally.Count{}, off);
         try testing.expectEqualDeep(P.early.Tally.Count{ .ran = Program.steps, .begun = Program.steps, .taken = Program.steps - 3 }, on);
     }
+}
+
+/// A round of one row, as a server without `plain_rounds` asks for a reply's last token: its picks and its state are a plain step's. It writes its row
+/// into the drafter's windows at once, where that step lets the row wait, so the states are compared with every row written. They are equal in exact
+/// arithmetic, and within `near` on the chip, whose products of one and of several rows round apart. A round for another token must show in every window.
+pub fn oneRow(comptime P: type, comptime pack: anytype) !void {
+    if (comptime !answered) {
+        if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    }
+    // Rounding moves a part by up to 0.20 (eight seeds of `Arithmetic.rounded`), a round for another token moves every window by 0.50 or more.
+    const near = 0.3;
+    const how: Arithmetic = if (answered) .exact else .metal;
+    how.begin();
+    defer Arithmetic.end();
+    how.form(0);
+    defer if (comptime answered) answers.forget();
+    var pair: Pair(P) = undefined;
+    try pair.open(pack, true);
+    defer pair.close();
+    how.begin();
+    P.early.set(false);
+    defer P.early.set(true);
+    const Program = struct {
+        /// The small pack's window.
+        const steps = 8;
+        picks: [2][3][steps]u32 = undefined,
+
+        /// Slot 1 goes on by forwards, 2 by rounds, 3 by rounds of which the last is for another token. A forward ends each.
+        fn run(p: *@This(), r: usize, m: *P.Model) !void {
+            var prompt: [97]u32 = undefined;
+            for (&prompt, 0..) |*id, i| id.* = @intCast((i * 37 + 11) % 96);
+            m.ahead.clear();
+            for (&p.picks[r], [_]u32{ 1, 2, 3 }) |*mine, slot| {
+                _ = mlx.mlx_array_free(try P.forward(m, slot, &prompt, 0, .last_row, null));
+                for (mine, 0..) |*best, t| {
+                    // Slot 1's picks, once another token.
+                    var id = if (t == 0) 5 else p.picks[r][0][t - 1];
+                    if (t == 4 or (slot == 3 and t == steps - 2)) id = (id + 9) % 96;
+                    const pos: u32 = @intCast(prompt.len + t);
+                    if (slot == 1 or t == steps - 1) {
+                        best.* = try bestToken(try P.forward(m, slot, &.{id}, pos, .last_row, null));
+                        continue;
+                    }
+                    const f: abi.Forward = .{ .mode = .decode, .rows = 1, .tokens = .of(&.{id}), .slots = .of(&.{slot}), .positions = .of(&.{pos}), .accept_cap = 0 };
+                    var out: abi.ForwardOut = .{};
+                    try testing.expect(P.drafter.step(m, &f, &out).isOk());
+                    try testing.expectEqual(pos + 1, out.round.position);
+                    best.* = out.round.next_token;
+                }
+            }
+        }
+    };
+    var p: Program = .{};
+    try pair.settle(&p);
+    try testing.expectEqual(p.picks[0], p.picks[1]);
+    try testing.expectEqual(p.picks[0][0], p.picks[0][1]);
+    var arena: std.heap.ArenaAllocator = .init(testing.allocator);
+    defer arena.deinit();
+    for (pair.ranks) |m| {
+        var parts: [3]std.ArrayList(Part) = @splat(.empty);
+        for (&parts, [_]u32{ 1, 2, 3 }, [_]usize{ Program.steps, 1, 1 }) |*to, slot, late| {
+            const st = m.slots.get(slot).?;
+            try testing.expectEqual(late, st.late.items.len);
+            try testing.expectEqualSlices(u32, if (slot == 3) st.hist.items else m.slots.get(1).?.hist.items, st.hist.items);
+            try dspark.catchUp(m.mdl, std.heap.c_allocator, &.{st});
+            try stateParts(arena.allocator(), to, "left", m.mdl, st);
+        }
+        const far = try furthestRide(parts[0].items, parts[1].items);
+        var wrong: f64 = std.math.inf(f64);
+        for (parts[0].items, parts[2].items) |x, y| {
+            if (std.mem.indexOf(u8, x.name, "window") != null or std.mem.indexOf(u8, x.name, "drafter") != null) wrong = @min(wrong, try gapOf(x.x, y.x));
+        }
+        std.debug.print("ONE ROW: a round leaves a part at most {d:.7} from a plain step's, one for another token every window at least {d:.3}\n", .{ far, wrong });
+        try testing.expect(far <= if (how == .exact) 0 else near);
+        if (wrong <= near) return error.FaultNotSeen;
+    }
+    if (comptime answered) try testing.expectEqual(0, answers.strangers);
 }
 
 /// Whether a lone row's steps split and start as wider ones do.
@@ -752,6 +829,8 @@ pub fn loneSteps(comptime P: type, comptime pack: anytype) !void {
     try pair.open(pack, true);
     defer pair.close();
     for ([_]bool{ false, true }) |early| {
+        // Without `plain_rounds` no step begins early, and the last token's round runs the batch's launches.
+        if (early and !P.early.hooked) continue;
         forgetLone();
         var want: PlainSteps(P) = .{ .early = early, .wider = true };
         defer want.free();
@@ -870,9 +949,9 @@ pub fn engramSteps(comptime P: type, comptime pack: anytype) !void {
     try pair.settle(&early);
     try testing.expect(try early.alike(&want_early));
     try testing.expectEqualStrings(Group.calls[0].items, Group.calls[1].items);
-    // The last step begins the first table's layer once more.
+    // Where steps begin early, the last one begins the first table's layer once more.
     try testing.expect(dsv41.aheadLayers(pair.ranks[0].mdl) > pair.ranks[0].mdl.engrams[0].layer);
-    try testing.expectEqual(want_early.gathers + 2 * Program.steps + 1, early.gathers);
+    try testing.expectEqual(want_early.gathers + 2 * Program.steps + @intFromBool(P.early.hooked), early.gathers);
     for ([_]usize{ 2, 3, 5, 8, 9 }) |rows| try fewRows(P, &pair, halves, rows);
     const e = &pair.ranks[1].mdl.engrams[1];
     e.half = halves[0][1];
@@ -1870,7 +1949,7 @@ fn startRounds(comptime P: type, pair: *Pair(P), mask: A) !void {
     for (got.calls) |c| try testing.expectEqualSlices(u32, want.calls[0].items, c.items);
     try testing.expectEqualDeep(want.rounds, got.rounds);
     // Four of this request's calls are plain. No layer here to begin.
-    for (got.tally) |t| try testing.expectEqualDeep(P.early.Tally.Count{ .ran = 4 }, t.step);
+    for (got.tally) |t| try testing.expectEqualDeep(P.early.Tally.Count{ .ran = if (P.early.hooked) 4 else 0 }, t.step);
 }
 
 /// A sampler like the server's: its mask, a temperature, a key of its own for each draw. As the server's on rank 1 it only
@@ -4552,6 +4631,7 @@ fn soloDraws(comptime P: type, pair: *Pair(P), mask: A) !void {
 /// An uncut wide pass, as at 900 new rows. Both ranks repeat it behind the same
 /// cut. The CPU answers the small pack's Metal kernels in Linux release tests.
 pub fn passHead(comptime P: type, comptime pack: anytype) !void {
+    if (comptime !@hasField(abi.AuxHooks, "begin_prompt_at")) return error.SkipZigTest;
     const trial = @import("deepseek_v41/trial.zig");
     if (comptime !answered) {
         if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;

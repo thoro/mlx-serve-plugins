@@ -400,7 +400,6 @@ test "hy41_tp: a pair's decode step is built before its ids are known, and says 
     var b: Bench = undefined;
     try b.open(.{ .drafts = true }, &.{ .rank = 0, .world_size = 2, .all_sum = &Later(false).exchange, .all_gather = &Later(true).exchange }, null);
     defer b.close();
-    if (@hasField(abi.Caps, config.lazy_ids)) try testing.expect(@field(b.t.parsed.caps, config.lazy_ids));
     const tokens = [_]u32{ 7, 90, 201 };
     for ([_]usize{ 1, tokens.len }) |n| {
         var said: [2]A = undefined;

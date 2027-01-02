@@ -1088,7 +1088,7 @@ pub const Rounds = struct {
         var next: [max_users]Lane = undefined;
         var asked: Asked = .{};
         for (fs, lanes, outs) |*f, *l, *out| {
-            if (f.accept_cap == 0 or f.endsHere()) continue;
+            if (f.accept_cap == 0 or start.endsHere(f)) continue;
             if (l.from == .host and out.round.accepted == l.n) continue;
             if (std.mem.indexOfScalar(u32, f.stop_ids.slice(), out.round.next_token) != null) continue;
             const own = &next[asked.n];
@@ -1274,7 +1274,7 @@ pub const Rounds = struct {
     /// Whole rounds of greedy requests. The ranks exchange their best tokens, not their logits.
     fn step(r: *Rounds, fs: []const abi.Forward, outs: []abi.ForwardOut) !void {
         if (fs.len == 1 and fs[0].accept_cap == 0 and fs[0].draft_ids.len == 0) {
-            return r.plainStep(&fs[0], &outs[0], start.layers);
+            return r.plainStep(&fs[0], &outs[0], if (start.hooked) start.layers else 0);
         }
         var g: Graph = .init(r.a, r.s);
         defer g.deinit();
