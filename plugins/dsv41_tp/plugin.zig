@@ -3625,6 +3625,15 @@ test "dsv41_tp row pieces: the same where every next layer starts on the first s
     try pair_test.rowPieces(Driven, fixture.v41DsparkFiles, .exact, &.{ .{ .len = 2100, .inside = true }, .{ .len = 2908, .apart = true } });
 }
 
+test "dsv41_tp row pieces: behind a kept chat" {
+    try pair_test.rowPieces(Driven, fixture.v41EngramDsparkFiles, .exact, &.{ .{ .len = 1809, .from = 301, .apart = true }, .{ .len = 2908, .from = 1003, .apart = true, .inside = true } });
+    try pair_test.rowPieces(Driven, fixture.v41DsparkFiles, .exact, &.{.{ .len = 2100, .from = 1003, .apart = true }});
+}
+
+test "dsv41_tp row pieces: a request with an ablation keeps its rows in one piece" {
+    try pair_test.rowPieces(Driven, fixture.v41DsparkFiles, .exact, &.{.{ .len = 1809, .apart = true, .ablated = true }});
+}
+
 test "dsv41_tp row pieces: the same with the chip's bf16 activations, its combine launch and a last span of one row" {
     try pair_test.rowPieces(Driven, fixture.v41EngramDsparkFiles, .halves, &.{ .{ .len = 2305, .apart = true }, .{ .len = 3001, .inside = true } });
 }
@@ -3633,6 +3642,7 @@ test "dsv41_tp row pieces: on the chip no word moves from the first size on" {
     try pair_test.rowPieces(Driven, fixture.v41ReleaseDsparkFiles, .metal, &.{
         .{ .len = 1792, .inside = true }, .{ .len = 1809, .apart = true, .inside = true }, .{ .len = 2048, .apart = true },
         .{ .len = 2305, .inside = true }, .{ .len = 3000, .apart = true },                 .{ .len = 3839, .apart = true, .inside = true },
+        .{ .len = 3000, .from = 1003, .apart = true },
     });
 }
 

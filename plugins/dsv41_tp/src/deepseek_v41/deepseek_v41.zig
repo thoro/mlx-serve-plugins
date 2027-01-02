@@ -7117,7 +7117,8 @@ pub fn runLayers(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const 
     // Wide spans run a layer's row-wise stages over the whole chunk, attention's core per span.
     const wide = n_spans > 1 and sp.span > region_rows;
     const seq = if (wide and sp.floor == null) sequenceRows(m, sp.L, sp.span) else null;
-    if (wide and sp.floor == null) forms.note(sp.L);
+    // A pass that stays whole, or whose ablation keeps it in one piece, has another form than the table's.
+    if (seq != null and m.ablation.parts.len == 0) forms.note(sp.L);
     // The kept projection outputs: a kept set no wide layer of this pass took is let go at its end.
     defer tkeep.drop();
     var first_layer = lo;
