@@ -100,7 +100,7 @@ Usual chats: temperature 1.0, thinking on, short questions, up to 800 tokens an 
 | Prose | 106 | 147 | 225 | 342 | 519 | 765 |
 | New code | 161 | 237 | 322 | 451 | 677 | 952 |
 
-The first word of a question that comes while the others write takes 87 to 691 ms, and 2.7 s when 32 questions come at once.
+The first word of a question that comes alone while the others write takes 88 ms with one user and 269 ms with 32, and 2.7 s when 32 questions come at once.
 
 | Greedy, tokens a second | Plain | New code | Copied code | Prose |
 |---|---:|---:|---:|---:|
