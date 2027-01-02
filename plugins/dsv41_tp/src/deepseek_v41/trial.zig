@@ -8,7 +8,6 @@ const log = @import("mlx_serve").log;
 pub const Form = enum(u4) {
     base = 0, // Required marker in every trial mask.
     table_rows = 2, // Check a held table's pages before copying each prompt row.
-    wide_parts = 7, // Four parts of K for selected wide trunk products.
     dummy = 15,
 };
 
@@ -34,8 +33,6 @@ const Schedule = struct {
     rounds_per_block: u32 = 1,
     /// Whether one writer's rounds turn the blocks too.
     lone: bool = false,
-    /// This schedule measures plain and split groups too, including its baseline blocks.
-    groups: bool = false,
     fifth: u32 = 0,
     rounds: u32 = 0,
     prompts: u32 = 0,
@@ -63,10 +60,7 @@ const Schedule = struct {
             .key = std.hash.Wyhash.hash(0, std.mem.sliceAsBytes(ids[3..][0 .. n + 3])),
             .now = @intCast(ids[head]),
         };
-        for (s.masks[0..n], ids[head..][0..n]) |*to, v| {
-            to.* = @intCast(v);
-            if (to.* & bit(.wide_parts) != 0) s.groups = true;
-        }
+        for (s.masks[0..n], ids[head..][0..n]) |*to, v| to.* = @intCast(v);
         return true;
     }
 };
@@ -145,18 +139,6 @@ pub fn round(n: usize) void {
     if (st.len == 0 or st.rounds_per_block == 0 or n < @as(usize, if (st.lone) 1 else 2)) return;
     st.now = st.masks[st.rounds / st.rounds_per_block % st.len];
     st.rounds +%= 1;
-}
-
-/// Calls outside stepRounds have no round-gaps line. Count one group per
-/// host call, even if the batch runs in pieces or retries its table read.
-pub fn otherGroup(slots: usize, hosted: bool) bool {
-    if (!st.groups or hosted or @import("trunk.zig").hosted() or slots < 2) return false;
-    round(slots);
-    return true;
-}
-
-pub fn reportGroup(rank: u32, kind: []const u8, slots: usize) void {
-    log.info("[trial] group: rank={d} kind={s} slots={d} mask=0x{x} block={d} took=0x{x}\n", .{ rank, kind, slots, mask(), block(), observed.took });
 }
 
 /// Actual launches only. A hosted round contributes to the same prompt.
@@ -260,27 +242,6 @@ test "dsv41_tp trial: table rows needs bit 2 and a launch" {
         try t.expectEqual(0, observed.took);
         note(.table_rows);
         try t.expectEqual(want & 4, observed.took);
-    }
-}
-
-test "dsv41_tp trial: plain and split groups count the baseline too, only under a grouped schedule" {
-    const t = std.testing;
-    defer _ = begin(null);
-    _ = begin("1");
-    try t.expect(!otherGroup(8, false));
-    try begins(&.{ 1, magic[0], magic[1], 1, 0, 2, 1, 0x8001 }, 0, agreed);
-    try t.expect(!otherGroup(8, false));
-    inline for (.{Form.wide_parts}) |form| {
-        try begins(&.{ 1, magic[0], magic[1], 1010, 0, 2, 1, 1 | bit(form) }, 0, agreed);
-        for (0..21) |i| {
-            try t.expect(!otherGroup(1, false));
-            try t.expect(!otherGroup(8, true));
-            try t.expect(otherGroup(if (i % 2 == 0) 8 else 16, false));
-            try t.expectEqual(i / 10, block());
-            try t.expectEqual(0, observed.took);
-            note(form);
-            try t.expectEqual(if (i / 10 == 1) bit(form) else 0, observed.took);
-        }
     }
 }
 

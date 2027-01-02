@@ -324,15 +324,20 @@ pub const Lin = struct {
     blocks: A = none,
 
     pub fn apply(self: *const Lin, sc: *Scope, x: A) !A {
-        const w = try self.denseFor(sc, x) orelse return self.quantized(sc, x);
+        return self.applyAs(sc, x, mlx.mlx_array_size(x) / dim(x, -1));
+    }
+
+    /// `x` by the product that `apply` picks for `n` rows: a piece of them keeps the kernel of the whole.
+    fn applyAs(self: *const Lin, sc: *Scope, x: A, n: usize) !A {
+        const w = try self.denseFor(sc, x, n) orelse return self.quantized(sc, x);
         return sc.matmul(x, try sc.t2(w));
     }
 
-    /// The dense weight `apply` multiplies `x` by; null: the quantized product.
-    fn denseFor(self: *const Lin, sc: *Scope, x: A) !?A {
+    /// The dense weight `applyAs` multiplies `x` by; null: the quantized product.
+    fn denseFor(self: *const Lin, sc: *Scope, x: A, n: usize) !?A {
         if (self.s.ctx == null) return self.w;
         const dt = mlx.mlx_array_dtype(x);
-        return if (self.denseAt(mlx.mlx_array_size(x) / dim(x, -1), dt)) try self.dense(sc, dt) else null;
+        return if (self.denseAt(n, dt)) try self.dense(sc, dt) else null;
     }
 
     fn quantized(self: *const Lin, sc: *Scope, x: A) !A {
@@ -4356,7 +4361,7 @@ pub fn qkvProjWith(sc: *Scope, m: *Dsv41Model, ly: *const Layer, periods: A, x: 
 /// `qkvProj` before the rope: the query heads `[L, H, hd]`, the window row unnormed, the query latent.
 pub fn qkvRows(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !Proj {
     const latent = try qkvLatent(sc, m, ly, x);
-    return .{ .q = try queryHeads(sc, m, ly, latent.qr), .kv = latent.kv, .qr = latent.qr };
+    return .{ .q = try queryHeads(sc, m, ly, latent.qr, dim(latent.qr, 0)), .kv = latent.kv, .qr = latent.qr };
 }
 
 /// `qkvRows` of a grouped round: a wide one's products run on the bf16 weights the load keeps (`keepDense`), which round
@@ -4365,7 +4370,7 @@ fn roundRows(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !Proj {
     const k = m.batch.wide_proj orelse return qkvRows(sc, m, ly, x);
     const f = if (ly.q_kv) |*l| l else return qkvRows(sc, m, ly, x);
     const latent = try latentOf(sc, m, ly, try k.kept(sc, f, x) orelse return qkvRows(sc, m, ly, x));
-    const q = if (try k.kept(sc, &ly.wq_b, latent.qr)) |y| try sc.reshape(y, &.{ ci(dim(y, 0)), -1, ci(m.cfg.head_dim) }) else try queryHeads(sc, m, ly, latent.qr);
+    const q = if (try k.kept(sc, &ly.wq_b, latent.qr)) |y| try sc.reshape(y, &.{ ci(dim(y, 0)), -1, ci(m.cfg.head_dim) }) else try queryHeads(sc, m, ly, latent.qr, dim(latent.qr, 0));
     return .{ .q = q, .kv = latent.kv, .qr = latent.qr };
 }
 
@@ -4388,9 +4393,10 @@ pub fn headsRoped(sc: *Scope, m: *const Dsv41Model, li: usize, qr: A, pos: A) !?
     return try sc.reshape(y, &.{ ci(dim(y, 0)), -1, ci(m.cfg.head_dim) });
 }
 
-fn queryHeads(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, qr: A) !A {
+/// `n`: the rows whose product they take (`Lin.applyAs`).
+fn queryHeads(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, qr: A, n: usize) !A {
     const l = &ly.wq_b;
-    const y = if (try l.denseFor(sc, qr)) |w| try queryGemm(sc, qr, w) else try l.quantized(sc, qr);
+    const y = if (try l.denseFor(sc, qr, n)) |w| try queryGemm(sc, qr, w) else try l.quantized(sc, qr);
     return sc.reshape(y, &.{ ci(dim(qr, 0)), -1, ci(m.cfg.head_dim) });
 }
 
@@ -4405,9 +4411,14 @@ fn queryGemm(sc: *Scope, x: A, w: A) !A {
 const QkvLatent = struct { kv: A, qr: A };
 
 fn qkvLatent(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !QkvLatent {
-    if (ly.q_kv) |*f| return latentOf(sc, m, ly, try f.apply(sc, x));
-    const qa = try ly.wq_a.apply(sc, x);
-    const kv = try ly.wkv.apply(sc, x);
+    return qkvLatentAs(sc, m, ly, x, dim(x, 0));
+}
+
+/// `qkvLatent` by the products of `n` rows (`Lin.applyAs`).
+fn qkvLatentAs(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, n: usize) !QkvLatent {
+    if (ly.q_kv) |*f| return latentOf(sc, m, ly, try f.applyAs(sc, x, n));
+    const qa = try ly.wq_a.applyAs(sc, x, n);
+    const kv = try ly.wkv.applyAs(sc, x, n);
     return .{ .kv = kv, .qr = try sc.rms(qa, ly.q_norm, m.cfg.rms_norm_eps) };
 }
 
@@ -4444,7 +4455,11 @@ fn ownedQkvLatent(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, tota
 
 /// This rank's query heads of every row, from the gathered latent `qr` and window rows `kv`.
 fn seqHeads(sc: *Scope, m: *Dsv41Model, ly: *const Layer, periods: A, qr: A, kv: A, p0: usize, tail: bool) !Proj {
-    const heads = try queryHeads(sc, m, ly, qr);
+    return seqHeadsAs(sc, m, ly, periods, qr, kv, p0, tail, dim(qr, 0));
+}
+
+fn seqHeadsAs(sc: *Scope, m: *Dsv41Model, ly: *const Layer, periods: A, qr: A, kv: A, p0: usize, tail: bool, n: usize) !Proj {
+    const heads = try queryHeads(sc, m, ly, qr, n);
     const pos = try sc.i(ci(p0));
     return if (tail)
         .{ .q = heads, .qt = try ropeQTail(sc, m, heads, periods, pos), .kv = kv, .qr = qr }
@@ -4455,18 +4470,25 @@ fn seqHeads(sc: *Scope, m: *Dsv41Model, ly: *const Layer, periods: A, qr: A, kv:
 /// What a split layer's attention reads of every row: the projections, and where the layer has them the compressor's
 /// input rows and the indexer's head weights.
 /// `by_rank`: the query heads as two arrays, rank 0's rows and rank 1's, in place of `pj.q` and `pj.qt`; rank 0 has `cut` rows.
+/// `late`: each rank's rows from its row `at` on, where `by_rank` ends there (`RowCut`).
 const SeqAttnIn = struct {
     pj: Proj,
     comp: A = none,
     idx_w: A = none,
     by_rank: ?[2]Proj = null,
     cut: usize = 0,
+    late: ?[2]Proj = null,
+    at: usize = 0,
 
     /// A span's rows `[lo, hi)` of the heads and of their roped tail (none: roped in place).
     fn heads(in: *const SeqAttnIn, sc: *Scope, lo: usize, hi: usize) ![2]A {
         const r: usize = if (in.by_rank != null and lo >= in.cut) 1 else 0;
-        const pj = if (in.by_rank) |*b| &b[r] else &in.pj;
-        const at = r * in.cut;
+        var pj = if (in.by_rank) |*b| &b[r] else &in.pj;
+        var at = r * in.cut;
+        if (in.late) |*b| if (lo - at >= in.at) {
+            pj = &b[r];
+            at += in.at;
+        };
         return .{ try sc.slice(pj.q, 0, lo - at, hi - at), if (pj.qt.ctx != null) try sc.slice(pj.qt, 0, lo - at, hi - at) else none };
     }
 };
@@ -5257,6 +5279,33 @@ fn moePrefillEpi(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, idx: 
 
 var combine_epi_logged = false;
 
+/// An expert call's part of some of its rows at a time: the combine is a product of the shared expert's rows that adds each row's routed ones, so
+/// it runs over any of them with the same words. Where it does not serve, the rows are cut from the whole part.
+const PartRows = struct {
+    whole: A = none,
+    act: A = none,
+    w: A = none,
+    dn: A = none,
+    inv: A = none,
+    k: usize = 0,
+
+    fn of(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, in: SeqMoeIn) !PartRows {
+        if (in.act.ctx == null) return .{ .whole = try moePartial(sc, m, ly, in.h, in.idx, in.wts) };
+        const w = try combineEpiWeight(sc, m, ly, in.h) orelse
+            return .{ .whole = try moePrefillHeads(sc, m, ly, in.h, in.idx, in.wts, try ly.shared[2].apply(sc, in.act), null) };
+        const e = &ly.experts;
+        const r, const act = try moeGateUp(sc, m, e, in.h, in.idx, in.wts, null);
+        const dn = try sortedBank(sc, act, null, &e.down, r.sidx, r.down_tiles);
+        return .{ .act = in.act, .w = w, .dn = try sc.reshape(dn, &.{ ci(dim(in.act, 0) * r.k), ci(dim(w, 0)) }), .inv = try sc.reshape(r.inv, &.{-1}), .k = r.k };
+    }
+
+    fn rows(p: *const PartRows, sc: *Scope, lo: usize, hi: usize) !A {
+        if (p.whole.ctx != null) return sc.slice(p.whole, 0, lo, hi);
+        const n = dim(p.w, 0);
+        return sc.keep(try ggemm.launchCombine(sc.s, try sc.slice(p.act, 0, lo, hi), p.w, p.dn, try sc.slice(p.inv, 0, lo * p.k, hi * p.k), ggemm.combineTile(hi - lo, n), .{ @intCast(hi - lo), @intCast(n), @intCast(dim(p.w, 1)) }, @intCast(p.k)));
+    }
+};
+
 /// The shared expert's dense bf16 down weight where a prompt MoE call over `x` takes the
 /// combine in its GEMM (`moePrefillEpi`): only where `shared` runs MLX's regular NAX kernel (a dense weight, more than
 /// 64 rows, no split K), so the stored row keeps its words. Null: the stock order.
@@ -5385,9 +5434,14 @@ pub fn routeOn(sc: *Scope, kern: mlx.mlx_fast_metal_kernel, g: Gate, logits: A, 
 /// A prompt's shared expert activation, `shared`'s down projection's input: the routed experts' activation kernel
 /// (weight 1), one pass, not the f32 op chain's five. Null where its rows do not take it.
 fn sharedWideAct(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A) !?A {
+    return sharedWideActAs(sc, m, ly, x, dim(x, 0));
+}
+
+/// `sharedWideAct` by the product of `rows` rows (`Lin.applyAs`).
+fn sharedWideActAs(sc: *Scope, m: *const Dsv41Model, ly: *const Layer, x: A, rows: usize) !?A {
     const gu = if (ly.shared_gu) |*g| g else return null;
     if (dim(x, 0) <= region_rows) return null;
-    const y = try gu.apply(sc, x);
+    const y = try gu.applyAs(sc, x, rows);
     const L = dim(y, 0);
     const n = dim(y, -1) / 2;
     const lim = try sc.keep(mlx.mlx_array_new_data(&[_]f32{m.cfg.dsv4_swiglu_limit}, &[_]c_int{1}, 1, .float32));
@@ -5759,6 +5813,14 @@ fn seqPack(sc: *Scope, r: seq_split.Rows, parts: []const A) !SeqPack {
     } else @memcpy(send[0..n], flat[0..n]);
     pk.send = try sc.concat(send[0..n], 0);
     return pk;
+}
+
+/// Part 0 of `pk` off the packed rows themselves, padded as they are sent. Work that reads it waits for the pack, so the pack leaves first. Read
+/// from the array the pack copies, the work may start ahead of the copy, and both ranks then wait for the rows it holds up.
+fn sentFirst(sc: *Scope, r: seq_split.Rows, pk: *const SeqPack) !A {
+    const at = if (r.start == 0) dim(pk.send, 0) - pk.words[0] else 0;
+    const flat = try sc.view(try sc.slice(pk.send, 0, at, at + pk.words[0]), mlx.mlx_array_dtype(pk.parts[0]));
+    return sc.reshape(flat, &.{ ci(r.width), -1 });
 }
 
 /// The all-gather of `pk`: `outs[j]` is part `j` over the chunk's `total` rows, in row order, part 0 read in place.
@@ -7063,14 +7125,12 @@ pub fn runLayers(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const 
         first_layer = @min(hi, m.ced_split.?);
         try runHalfLayers(m, gpa, st, sp, held, lo, first_layer, cut);
     };
-    var ahead: ?Normed = null;
-    defer if (ahead) |pa| freeNormed(pa);
+    var ahead: ?Ahead = null;
+    defer if (ahead) |*a| a.sc.deinit();
     for (first_layer..hi) |li| {
         if (!wide) try sp.sendEngram(li);
         if (wide) {
-            const next = try wideLayer(m, gpa, st, sp, li, li + 1 < hi, seq, ahead);
-            if (ahead) |pa| freeNormed(pa);
-            ahead = next;
+            ahead = try wideLayer(m, gpa, st, sp, li, li + 1 < hi, seq, &ahead);
         } else for (0..n_spans) |k| {
             // A span's intermediates are dropped as soon as it is built, so the
             // layer's evaluation frees each one when its consumers are done.
@@ -7168,7 +7228,7 @@ const Half = struct {
     fn attention(h: *const Half, sc: *Scope, m: *Dsv41Model, st: *State, li: usize, in: WideInput, under: ?*HalfUnder) !A {
         var tmp = Scope.init(sc.a, sc.s);
         defer tmp.deinit();
-        const sum = try wideAttention(&tmp, m, st, &h.sp, li, in, h.rows, under);
+        const sum = try wideAttention(&tmp, m, st, &h.sp, li, in, h.rows, under, null);
         return sc.keep(tmp.out(sum));
     }
 
@@ -7296,7 +7356,79 @@ fn runHalfLayers(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const 
     }
 }
 
-const WideInput = struct { x: A, pa: Normed, src: SeqAttnIn };
+/// `two`: this rank's stream and mixes in two pieces of rows (`RowCut`), in place of `x` and `pa`.
+const WideInput = struct { x: A, pa: Normed, src: SeqAttnIn, two: ?TwoIn = null };
+
+const no_normed: Normed = .{ .h = none, .sp = no_split };
+const no_split: Split = .{ .pre = none, .post = none, .comb = none };
+
+/// A rank's padded rows `[0, width)` in two pieces of whole spans, `[0, at)` and `[at, width)`. A piece's arrays have one shape on both ranks, so each can
+/// cross. A piece takes the kernel of all its rank's rows (`Lin.applyAs`), and every piece must have more than `SPAN` rows: from there on MLX adds an FP8
+/// product of 1,792 outputs or more in one run over K, of fewer rows in up to four, which rounds otherwise.
+const RowCut = struct {
+    at: usize,
+    width: usize,
+
+    /// Of a pass of `total` rows.
+    fn of(total: usize) RowCut {
+        const width = seq_split.Rows.init(total, SPAN, 0).width;
+        return .{ .at = width / (2 * SPAN) * SPAN, .width = width };
+    }
+
+    /// Piece `i`'s rows from the rank's first, padded and, of a rank that holds `len`, real.
+    fn rows(c: RowCut, i: usize, len: usize) struct { lo: usize, hi: usize, end: usize } {
+        const lo, const hi = if (i == 0) .{ 0, c.at } else .{ c.at, c.width };
+        return .{ .lo = lo, .hi = hi, .end = @min(hi, len) };
+    }
+
+    /// The rows of a gather of piece `i` alone, rank `rank`'s.
+    fn owner(c: RowCut, i: usize, rank: usize) seq_split.Rows {
+        const n = if (i == 0) c.at else c.width - c.at;
+        return .{ .start = rank * n, .end = (rank + 1) * n, .width = n };
+    }
+
+    /// Two gathered pieces `xs` (rank 0's rows of the piece, then rank 1's) as the pass's first `total` rows.
+    fn join(c: RowCut, sc: *Scope, xs: [2]A, total: usize) !A {
+        const b = c.width - c.at;
+        const all = try joinRows(sc, &.{ try sc.slice(xs[0], 0, 0, c.at), try sc.slice(xs[1], 0, 0, b), try sc.slice(xs[0], 0, c.at, 2 * c.at), try sc.slice(xs[1], 0, b, 2 * b) });
+        return if (total == 2 * c.width) all else sc.slice(all, 0, 0, total);
+    }
+
+    fn split(c: RowCut, sc: *Scope, x: A) ![2]A {
+        return .{ try sc.slice(x, 0, 0, c.at), try sc.slice(x, 0, c.at, c.width) };
+    }
+
+    fn splits(c: RowCut, sc: *Scope, s: Split) ![2]Split {
+        const pre = try c.split(sc, s.pre);
+        const post = try c.split(sc, s.post);
+        const comb = try c.split(sc, s.comb);
+        return .{ .{ .pre = pre[0], .post = post[0], .comb = comb[0] }, .{ .pre = pre[1], .post = post[1], .comb = comb[1] } };
+    }
+};
+
+/// The two pieces of a layer's input: the stream, and the attention side's mixes.
+const TwoIn = struct { cut: RowCut, x: [2]A, sp: [2]Split };
+
+/// What a wide layer hands the next one besides the spans' slots, held by a scope of its own until that layer has its input.
+const Ahead = struct {
+    sc: Scope,
+    /// Every own row's mixes and normed rows (`pipeExperts`).
+    normed: ?Normed = null,
+    /// The stream in two pieces, where no array holds it whole.
+    two: ?struct { cut: RowCut, x: [2]A, pre: [2]A } = null,
+    sums: ?CrossingSums = null,
+
+    fn take(a: *Ahead, x: A) !A {
+        return a.sc.keep(a.sc.out(x));
+    }
+};
+
+/// Whether layer `li + 1` reads the stream as layer `li` leaves it, by rows: a table's layer or a target of the drafter needs `wideStream`.
+fn plainNext(m: *const Dsv41Model, sp: *const Spans, li: usize, next: bool) bool {
+    return next and !targetOf(m, sp, li + 1) and for (m.engrams) |e| {
+        if (e.layer == li + 1) break false;
+    } else true;
+}
 
 /// GPU work of a skewed layer that does not read a half's index picks, built by that half once
 /// its first picks are on the link (`wideAttention`), so it runs under the gather: half B's input under A's picks, half
@@ -7399,15 +7531,38 @@ fn wideInput(sc: *Scope, m: *Dsv41Model, sp: *const Spans, li: usize, seq: ?seq_
     return wideInputAfter(sc, m, sp, li, seq, null);
 }
 
-fn wideInputAfter(sc: *Scope, m: *Dsv41Model, sp: *const Spans, li: usize, seq: ?seq_split.Rows, ahead: ?Normed) !WideInput {
+/// Whether a layer's heads stay unroped and their roped tail goes apart, where the gather reads them.
+fn tailApart(m: *const Dsv41Model) bool {
+    return m.cfg.dsv4_rope_head_dim == 64 and m.cfg.head_dim % 64 == 0;
+}
+
+fn wideInputAfter(sc: *Scope, m: *Dsv41Model, sp: *const Spans, li: usize, seq: ?seq_split.Rows, ahead: ?*const Ahead) !WideInput {
     const ly = &m.layers[li];
+    if (ahead) |a| {
+        if (a.sums) |*s| return s.next(sc, m, sp, li, seq.?);
+        if (a.two) |t| {
+            var h: [2]A = undefined;
+            var two: TwoIn = .{ .cut = t.cut, .x = undefined, .sp = undefined };
+            for (t.x, t.pre, &h, &two.x, &two.sp) |x, pre, *hp, *kept, *s| {
+                kept.* = try sc.keep(sc.out(x));
+                const pa = try attnHcWide(sc, m, x, pre, ly);
+                hp.* = pa.h;
+                s.* = pa.sp;
+            }
+            const all = try joinRows(sc, &h);
+            const src = try seqQkvPacked(sc, m, li, sp, ropeFor(m, li).fwd, all, seq.?, tailApart(m), ly.comp != null and sp.floor == null);
+            return .{ .x = none, .pa = no_normed, .src = src, .two = two };
+        }
+    }
     const input = try wideStream(sc, m, sp, li, seq);
     const x = input.x;
     const pres = input.pres;
-    const pa = ahead orelse try attnHcWide(sc, m, x, pres, ly);
+    const pa: Normed = if (if (ahead) |a| a.normed else null) |p| .{
+        .h = try sc.keep(sc.out(p.h)),
+        .sp = .{ .pre = try sc.keep(sc.out(p.sp.pre)), .post = try sc.keep(sc.out(p.sp.post)), .comb = try sc.keep(sc.out(p.sp.comb)) },
+    } else try attnHcWide(sc, m, x, pres, ly);
     const pos = try sc.i(ci(sp.p0));
-    // The heads unroped and their roped tail apart, where the gather reads them.
-    const q_tail = m.cfg.dsv4_rope_head_dim == 64 and m.cfg.head_dim % 64 == 0;
+    const q_tail = tailApart(m);
     // A split layer's packed gathers hand back the compressor's and the indexer's rows with the projections.
     const src: SeqAttnIn = if (seq) |r| blk: {
         if (sp.half != null) break :blk try halfQkv(sc, m, li, sp, pa.h, r, q_tail);
@@ -7417,7 +7572,7 @@ fn wideInputAfter(sc: *Scope, m: *Dsv41Model, sp: *const Spans, li: usize, seq: 
 }
 
 /// A tensor rank gets its owned, summed rows. An ordinary layer gets its projected attention output.
-fn wideAttention(sc: *Scope, m: *Dsv41Model, st: *State, sp: *const Spans, li: usize, in: WideInput, seq: ?seq_split.Rows, under: ?*HalfUnder) !A {
+fn wideAttention(sc: *Scope, m: *Dsv41Model, st: *State, sp: *const Spans, li: usize, in: WideInput, seq: ?seq_split.Rows, under: ?*HalfUnder, front: ?*SpanFront) !A {
     const gpa = sc.a;
     const ly = &m.layers[li];
     const n_spans = sp.xs.len;
@@ -7556,6 +7711,8 @@ fn wideAttention(sc: *Scope, m: *Dsv41Model, st: *State, sp: *const Spans, li: u
                 for (heads[first..end]) |*h| holdOwned(h, none);
             };
         };
+        // One span runs while the last sum that the first piece reads crosses.
+        if (front) |f| if (!f.begun and n_sums > f.spans()) try f.start(0, sums[0..f.spans()]);
         hold(&sp.topks[k], sh.topk);
         hold(&sp.cands[k], sh.cand);
         if (igroup.endsGroup(k, ig_g, n_spans)) {
@@ -7573,6 +7730,10 @@ fn wideAttention(sc: *Scope, m: *Dsv41Model, st: *State, sp: *const Spans, li: u
         }
     }
     if (plan) |p| p.finish(sp.p0 + sp.L);
+    if (front) |f| {
+        try f.finish(sums[f.spans()..n_sums]);
+        return none;
+    }
     // The split's pieces hold these rows summed already: nothing joins them here.
     const y = try if (pieces != null) joinRows(sc, sums[0..n_sums]) else sc.concat(heads[0..n_heads], 0);
     return ablation.attn(sc, m, li, y);
@@ -7582,31 +7743,57 @@ fn wideAttention(sc: *Scope, m: *Dsv41Model, st: *State, sp: *const Spans, li: u
 /// once over all of the chunk's rows, attention's state-bound core per span, the MoE over `moe_rows` at a
 /// time. A span-wide linear fills a few threadgroups per GPU core; the chunk's rows fill the GPU. New streams and mixes land in `sp.xs` / `sp.pres`.
 /// `next_wide`: layer `li + 1` runs wide over the same spans next.
-fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Spans, li: usize, next_wide: bool, seq: ?seq_split.Rows, ahead: ?Normed) !?Normed {
+fn wideLayer(m: *Dsv41Model, gpa: std.mem.Allocator, st: *State, sp: *const Spans, li: usize, next_wide: bool, seq: ?seq_split.Rows, ahead: *?Ahead) !?Ahead {
     // The kept projection outputs: the last wide layer's kept projection outputs to MLX's cache, for this layer's.
     tkeep.release();
     const n_spans = sp.xs.len;
     const ly = &m.layers[li];
     var sc = Scope.init(gpa, m.s);
     defer sc.deinit();
-    const in = try wideInputAfter(&sc, m, sp, li, seq, ahead);
+    const in = try wideInputAfter(&sc, m, sp, li, seq, if (ahead.*) |*a| a else null);
+    if (ahead.*) |*a| a.sc.deinit();
+    ahead.* = null;
     try sp.sendEngram(li);
     const x = in.x;
     const pa = in.pa;
     const pj = in.src.pj;
-    const y = try wideAttention(&sc, m, st, sp, li, in, seq, null);
+    // The experts' rows in one call, as the pair runs them up to 8,192. An ablation changes attention's sum whole.
+    const cut = if (seq != null and sp.L <= m.moe_rows and m.ablation.parts.len == 0) sp.rowCut() else null;
+    var front: SpanFront = undefined;
+    if (cut) |c| front = try .init(&sc, m, sp, li, seq.?, c, &in);
+    const y = try wideAttention(&sc, m, st, sp, li, in, seq, null, if (cut != null) &front else null);
     if (seq) |r| {
-        const routed_in = try seqRoutes(&sc, m, sp, li, r, x, y, &pa.sp);
+        const routed_in = if (cut != null) front.out.? else try seqRoutes(&sc, m, sp, li, r, x, y, &pa.sp);
         if (sp.pipelined(m)) {
             const next = try pipeExperts(&sc, m, sp, li, next_wide, r, routed_in);
             tkeep.layerEnd(&.{ pj.q, pa.h, pj.qt }, next_wide);
             return next;
         }
-        const mo = try seqScatter(&sc, m, r, try seqExpertGroups(&sc, m, sp, ly, routed_in.in), sp.scatter());
-        try finishWhole(&sc, m, sp, li, next_wide, r, routed_in.pf, try hcExpand(&sc, routed_in.pf.x1, mo, &routed_in.pf.sp));
-        if (in.src.by_rank) |*b| {
+        defer if (in.src.by_rank) |*b| {
             tkeep.layerEnd(&.{ b[0].q, b[1].q, pa.h, b[0].qt, b[1].qt }, next_wide);
         } else tkeep.layerEnd(&.{ pj.q, pa.h, pj.qt }, next_wide);
+        const plain = plainNext(m, sp, li, next_wide);
+        // A round that rides runs the pass inside itself, on both Macs the same one (`ride_rounds.Chunk`). Its own sums would wait behind the pieces'.
+        if (cut) |c| if (plain and m.rider == null) return try sumRows(&sc, m, sp, li, r, c, &routed_in);
+        const mo = try seqScatter(&sc, m, r, try seqExpertGroups(&sc, m, sp, ly, routed_in.in), sp.scatter());
+        if (cut) |c| {
+            const two = &routed_in.two.?;
+            var xs: [2]A = undefined;
+            for (&xs, two, try c.split(&sc, mo)) |*to, *pf, s| to.* = try hcExpand(&sc, pf.x1, s, &pf.sp);
+            const pres = [2]A{ two[0].sp.pre, two[1].sp.pre };
+            if (plain) {
+                try asyncEvalAll(&xs);
+                var next: Ahead = .{ .sc = .init(gpa, m.s) };
+                errdefer next.sc.deinit();
+                next.two = .{ .cut = c, .x = .{ try next.take(xs[0]), try next.take(xs[1]) }, .pre = .{ try next.take(pres[0]), try next.take(pres[1]) } };
+                sp.emptied();
+                return next;
+            }
+            const pf: Staged = .{ .x1 = none, .h = none, .sp = .{ .pre = try sc.concat(&pres, 0), .post = none, .comb = none } };
+            try finishWhole(&sc, m, sp, li, next_wide, r, pf, try joinRows(&sc, &xs));
+            return null;
+        }
+        try finishWhole(&sc, m, sp, li, next_wide, r, routed_in.pf, try hcExpand(&sc, routed_in.pf.x1, mo, &routed_in.pf.sp));
         return null;
     }
     const pf = try ffnHcWide(&sc, m, x, y, &pa.sp, ly);
@@ -7805,7 +7992,8 @@ fn halfMoeIn(sc: *Scope, m: *Dsv41Model, sp: *const Spans, ly: *const Layer, r: 
     return .{ .h = h[0], .idx = both[0], .wts = both[1] };
 }
 
-const ExpertInput = struct { pf: Staged, in: SeqMoeIn };
+/// `two`: the FFN side in two pieces of rows (`RowCut`), in place of `pf`.
+const ExpertInput = struct { pf: Staged, in: SeqMoeIn, two: ?[2]Staged = null };
 
 fn seqRoutes(sc: *Scope, m: *Dsv41Model, sp: *const Spans, li: usize, r: seq_split.Rows, x: A, y: A, sa: *const Split) !ExpertInput {
     const ly = &m.layers[li];
@@ -7935,20 +8123,12 @@ fn pipeSums(sc: *Scope, m: *const Dsv41Model, seq: ?seq_split.Rows, scatter: boo
     return .{ .cut = cut, .parts = parts };
 }
 
-fn freeNormed(pa: Normed) void {
-    for ([_]A{ pa.h, pa.sp.pre, pa.sp.post, pa.sp.comb }) |x| _ = mlx.mlx_array_free(x);
-}
-
-fn pipeExperts(sc: *Scope, m: *Dsv41Model, sp: *const Spans, li: usize, next: bool, seq: ?seq_split.Rows, input: ExpertInput) !?Normed {
+fn pipeExperts(sc: *Scope, m: *Dsv41Model, sp: *const Spans, li: usize, next: bool, seq: ?seq_split.Rows, input: ExpertInput) !?Ahead {
     const pf = input.pf;
     const p = try PipeDown.init(sc, m, &m.layers[li], input.in);
     const sums = try pipeSums(sc, m, seq, sp.scatter(), &p, sp.L);
     const n = dim(pf.x1, 0);
-    // Only a plain next layer reads the expanded rows unchanged. An
-    // Engram or drafter target needs wideStream's normal preparation.
-    const early = next and !targetOf(m, sp, li + 1) and (for (m.engrams) |e| {
-        if (e.layer == li + 1) break false;
-    } else true);
+    const early = plainNext(m, sp, li, next);
     var xs: [2]A = undefined;
     var pa: [2]Normed = undefined;
     for (&xs, sums.parts, [2]usize{ 0, sums.cut }, [2]usize{ sums.cut, n }, 0..) |*x, sum, lo, hi, i| {
@@ -7976,8 +8156,226 @@ fn pipeExperts(sc: *Scope, m: *Dsv41Model, sp: *const Spans, li: usize, next: bo
     const pre = try joinRows(sc, &.{ pa[0].sp.pre, pa[1].sp.pre });
     const post = try joinRows(sc, &.{ pa[0].sp.post, pa[1].sp.post });
     const comb = try joinRows(sc, &.{ pa[0].sp.comb, pa[1].sp.comb });
-    return .{ .h = sc.out(h), .sp = .{ .pre = sc.out(pre), .post = sc.out(post), .comb = sc.out(comb) } };
+    var to: Ahead = .{ .sc = .init(sc.a, sc.s) };
+    errdefer to.sc.deinit();
+    to.normed = .{ .h = try to.take(h), .sp = .{ .pre = try to.take(pre), .post = try to.take(post), .comb = try to.take(comb) } };
+    return to;
 }
+
+/// The experts' sum of this rank's rows on its way in two pieces, and what the stream's expansion adds it to.
+const CrossingSums = struct {
+    cut: RowCut,
+    x1: [2]A,
+    side: [2]Split,
+    /// This rank's part of its own rows, padded.
+    own: A,
+    /// Each piece of the other's part of them, as the gather brings it: both ranks' sent rows.
+    crossed: [2]A,
+
+    /// The next layer up to its attention: what is made of the rows alone runs on the first piece while the second crosses.
+    fn next(s: *const CrossingSums, sc: *Scope, m: *Dsv41Model, sp: *const Spans, li: usize, r: seq_split.Rows) !WideInput {
+        const rank = m.tp.rank;
+        var front: TwoFront = .init(sc, m, li, sp, r, s.cut);
+        for (s.crossed, try s.cut.split(sc, s.own), s.x1, &s.side, 0..) |all, mine, x1, *side, i| {
+            const n = dim(mine, 0);
+            const theirs = try sc.slice(all, 0, (1 - rank) * n, (2 - rank) * n);
+            const mo = if (rank == 0) try sc.add(mine, theirs) else try sc.add(theirs, mine);
+            try front.start(i, try hcExpand(sc, x1, mo, side), side.pre);
+        }
+        return front.finish();
+    }
+};
+
+/// The experts' part and its exchange in two pieces of rows: the other Mac's rows are made and sent first, piece by piece, and this one's under the
+/// link. The next layer starts on the first piece (`CrossingSums.next`), so it must be a plain one (`plainNext`). Two exchanges more a layer. No round
+/// rides in the launch.
+fn sumRows(sc: *Scope, m: *Dsv41Model, sp: *const Spans, li: usize, r: seq_split.Rows, c: RowCut, input: *const ExpertInput) !Ahead {
+    const ly = &m.layers[li];
+    const rank = m.tp.rank;
+    const other = seq_split.Rows.init(sp.L, sp.span, 1 - rank);
+    const part: PartRows = try .of(sc, m, ly, input.in);
+    var crossed: [2]A = undefined;
+    for (&crossed, 0..) |*to, i| {
+        const p = c.rows(i, other.len());
+        const sent = try sc.astype(try part.rows(sc, other.start + p.lo, other.start + p.end), m.act);
+        to.* = try halfHop(sc, try tpGather(sc, try padRows(sc, sent, p.hi - p.lo)));
+    }
+    const own = try padRows(sc, try sc.astype(try part.rows(sc, r.start, r.end), m.act), r.width);
+    try asyncEval(own);
+
+    var next: Ahead = .{ .sc = .init(sc.a, sc.s) };
+    errdefer next.sc.deinit();
+    var s: CrossingSums = .{ .cut = c, .x1 = undefined, .side = undefined, .own = try next.take(own), .crossed = undefined };
+    for (0..2) |i| {
+        const pf = &input.two.?[i];
+        s.x1[i] = try next.take(pf.x1);
+        s.side[i] = .{ .pre = try next.take(pf.sp.pre), .post = try next.take(pf.sp.post), .comb = try next.take(pf.sp.comb) };
+        s.crossed[i] = try next.take(crossed[i]);
+    }
+    next.sums = s;
+    sp.emptied();
+    forms.count(.sums);
+    return next;
+}
+
+/// `seqQkvUnder` of a layer whose stream comes in two pieces of rows: each piece's mix, latent, window rows and own heads are built as it arrives.
+/// The products are the ones the rank's rows take whole (`Lin.applyAs`).
+const TwoFront = struct {
+    sc: *Scope,
+    m: *Dsv41Model,
+    li: usize,
+    sp: *const Spans,
+    r: seq_split.Rows,
+    other: seq_split.Rows,
+    in: TwoIn,
+    h: [2]A = undefined,
+    packs: [2]SeqPack = undefined,
+    all: [2]A = undefined,
+    /// By piece, then by rank.
+    heads: [2][2]Proj = undefined,
+
+    fn init(sc: *Scope, m: *Dsv41Model, li: usize, sp: *const Spans, r: seq_split.Rows, c: RowCut) TwoFront {
+        return .{ .sc = sc, .m = m, .li = li, .sp = sp, .r = r, .other = .init(sp.L, sp.span, 1 - m.tp.rank), .in = .{ .cut = c, .x = undefined, .sp = undefined } };
+    }
+
+    fn ownHeads(f: *TwoFront, i: usize, rank: usize, qr: A) !void {
+        const of = if (rank == f.m.tp.rank) f.r else f.other;
+        const p = f.in.cut.rows(i, of.len());
+        const ly = &f.m.layers[f.li];
+        const latent = try f.sc.slice(qr, 0, 0, p.end - p.lo);
+        f.heads[i][rank] = try seqHeadsAs(f.sc, f.m, ly, ropeFor(f.m, f.li).fwd, latent, none, f.sp.p0 + of.start + p.lo, tailApart(f.m), of.len());
+        try commitHeads(&f.heads[i][rank]);
+    }
+
+    fn start(f: *TwoFront, i: usize, x: A, pre: A) !void {
+        const sc = f.sc;
+        const ly = &f.m.layers[f.li];
+        const rank = f.m.tp.rank;
+        const pa = try attnHcWide(sc, f.m, x, pre, ly);
+        f.in.x[i] = x;
+        f.in.sp[i] = pa.sp;
+        f.h[i] = pa.h;
+        const local = try qkvLatentAs(sc, f.m, ly, pa.h, f.r.width);
+        const at = f.sp.p0 + f.r.start + f.in.cut.rows(i, f.r.len()).lo;
+        const owner = f.in.cut.owner(i, rank);
+        f.packs[i] = try seqPack(sc, owner, &.{ local.qr, try kvRow(sc, f.m, ly, ropeFor(f.m, f.li).fwd, local.kv, try sc.i(ci(at))) });
+        f.all[i] = try seqGatherStart(sc, &f.packs[i]);
+        try f.ownHeads(i, rank, try sentFirst(sc, owner, &f.packs[i]));
+    }
+
+    fn finish(f: *TwoFront) !WideInput {
+        const sc = f.sc;
+        const ly = &f.m.layers[f.li];
+        const rank = f.m.tp.rank;
+        const comp = ly.comp != null and f.sp.floor == null;
+        var parts: [2]A = undefined;
+        // The compressor's and the index's rows go by spans, off every own row.
+        const n = if (comp or ly.idx != null) try seqSources(sc, f.m, f.li, f.sp, try joinRows(sc, &f.h), f.r, comp, &parts) else 0;
+        const sources = if (n > 0) try seqPack(sc, f.r, parts[0..n]) else undefined;
+        const source_rows = if (n > 0) try seqGatherStart(sc, &sources) else none;
+        var qr: [2]A = undefined;
+        var kv: [2]A = undefined;
+        for (0..2) |i| {
+            const owner = f.in.cut.owner(i, rank);
+            var got: [2]A = undefined;
+            try seqUnpack(sc, owner, 2 * owner.width, &f.packs[i], f.all[i], &got);
+            qr[i], kv[i] = got;
+            try f.ownHeads(i, 1 - rank, try sc.slice(qr[i], 0, (1 - rank) * owner.width, (2 - rank) * owner.width));
+        }
+        // The first piece has as many rows of both.
+        if (forms.swapped == .heads) std.mem.swap(Proj, &f.heads[0][0], &f.heads[0][1]);
+        const pj: Proj = .{ .q = none, .qr = try f.in.cut.join(sc, qr, f.sp.L), .kv = try f.in.cut.join(sc, kv, f.sp.L) };
+        try asyncEvalAll(&.{ pj.qr, pj.kv });
+        var outs: [2]A = undefined;
+        if (n > 0) try seqGatherRead(sc, f.r, f.sp.L, &sources, source_rows, outs[0..n]);
+        return .{ .x = none, .pa = no_normed, .two = f.in, .src = .{
+            .pj = pj,
+            .comp = if (comp) outs[0] else none,
+            .idx_w = if (ly.idx != null) outs[n - 1] else none,
+            .by_rank = f.heads[0],
+            .cut = f.r.width,
+            .late = f.heads[1],
+            .at = f.in.cut.at,
+        } };
+    }
+};
+
+/// The experts' input in two pieces of rows. The sums of the first spans of each Mac arrive while the attention's last spans run: their rows take the
+/// FFN side's mix there, and their exchange runs under those spans. One more exchange a layer. The router reads every own row at once, since the
+/// matrix units add its products in an order that the row count picks.
+const SpanFront = struct {
+    sc: *Scope,
+    m: *Dsv41Model,
+    sp: *const Spans,
+    ly: *const Layer,
+    r: seq_split.Rows,
+    other: seq_split.Rows,
+    in: TwoIn,
+    begun: bool = false,
+    pf: [2]Staged = undefined,
+    packs: [2]SeqPack = undefined,
+    all: [2]A = undefined,
+    out: ?ExpertInput = null,
+
+    fn init(sc: *Scope, m: *Dsv41Model, sp: *const Spans, li: usize, r: seq_split.Rows, c: RowCut, in: *const WideInput) !SpanFront {
+        const two: TwoIn = in.two orelse .{ .cut = c, .x = try c.split(sc, in.x), .sp = try c.splits(sc, in.pa.sp) };
+        return .{ .sc = sc, .m = m, .sp = sp, .ly = &m.layers[li], .r = r, .other = .init(sp.L, sp.span, 1 - m.tp.rank), .in = two };
+    }
+
+    /// The sums the first piece reads.
+    fn spans(f: *const SpanFront) usize {
+        return f.in.cut.at / f.sp.span;
+    }
+
+    fn start(f: *SpanFront, i: usize, sums: []const A) !void {
+        f.begun = true;
+        f.pf[i] = try ffnHcWide(f.sc, f.m, f.in.x[i], try joinRows(f.sc, sums), &f.in.sp[i], f.ly);
+        f.packs[i] = try seqPack(f.sc, f.in.cut.owner(i, f.m.tp.rank), &.{f.pf[i].h});
+        f.all[i] = try seqGatherStart(f.sc, &f.packs[i]);
+    }
+
+    /// The shared expert's activation of `of`'s rows of piece `i`, in `h` padded.
+    fn act(f: *SpanFront, i: usize, of: seq_split.Rows, h: A) !?A {
+        const p = f.in.cut.rows(i, of.len());
+        return sharedWideActAs(f.sc, f.m, f.ly, try f.sc.slice(h, 0, 0, p.end - p.lo), of.len());
+    }
+
+    fn finish(f: *SpanFront, sums: []const A) !void {
+        const sc = f.sc;
+        const c = f.in.cut;
+        const rank = f.m.tp.rank;
+        // By rank, then by piece. Without the activation's kernel the experts' call makes it.
+        var acts: [2][2]A = undefined;
+        const serves = try f.act(0, f.r, f.pf[0].h);
+        if (serves) |a| acts[rank][0] = a;
+        try asyncEvalAll(if (serves) |a| &.{ a, f.pf[0].sp.comb } else &.{f.pf[0].sp.comb});
+        try f.start(1, sums);
+        const local = try joinRows(sc, &.{ f.pf[0].h, f.pf[1].h });
+        const logits = (try seqLogits(sc, f.m, f.ly, f.sp.L, f.r, local, null, true)).?;
+        const routes = try routePrompt(sc, f.m, f.ly, logits, try f.sp.imgOf(sc, f.r.start, f.r.end));
+        const pair = try seqPack(sc, f.r, &.{ routes.idx, routes.wts });
+        const routes_rows = try seqGatherStart(sc, &pair);
+        if (serves != null) acts[rank][1] = try f.act(1, f.r, f.pf[1].h) orelse return error.Dsv41SharedRows;
+        try asyncEvalAll(if (serves != null) &.{ acts[rank][1], f.pf[1].sp.comb } else &.{f.pf[1].sp.comb});
+        var h: [2]A = undefined;
+        for (&h, 0..) |*x, i| {
+            const owner = c.owner(i, rank);
+            try seqUnpack(sc, owner, 2 * owner.width, &f.packs[i], f.all[i], x[0..1]);
+            if (serves == null) continue;
+            const a = try f.act(i, f.other, try sc.slice(x.*, 0, (1 - rank) * owner.width, (2 - rank) * owner.width)) orelse return error.Dsv41SharedRows;
+            acts[1 - rank][i] = a;
+            try asyncEval(a);
+        }
+        if (serves != null and forms.swapped == .act) std.mem.swap(A, &acts[0][0], &acts[1][0]);
+        const all = try c.join(sc, h, f.sp.L);
+        try asyncEval(all);
+        var both: [2]A = undefined;
+        try seqGatherRead(sc, f.r, f.sp.L, &pair, routes_rows, &both);
+        const act_rows = if (serves != null) try joinRows(sc, &.{ acts[0][0], acts[0][1], acts[1][0], acts[1][1] }) else none;
+        f.out = .{ .pf = undefined, .two = f.pf, .in = .{ .h = all, .idx = both[0], .wts = both[1], .act = act_rows } };
+        forms.count(.inputs);
+    }
+};
 
 /// Join one partial per MoE group, in prompt order, for a single scatter.
 fn seqExpertGroups(sc: *Scope, m: *const Dsv41Model, sp: *const Spans, ly: *const Layer, in: SeqMoeIn) !A {
@@ -8215,6 +8613,16 @@ pub const Spans = struct {
     /// Whether own rows' work runs under the gathers of a pass that is shared as one piece.
     fn underGather(sp: *const Spans) bool {
         return forms.of(sp.L).share and sp.half == null and sp.floor == null and sp.span == SPAN and sp.L <= MOE_ROWS;
+    }
+
+    /// The next layer has the stream from the layer before it (`Ahead`), not from the slots.
+    fn emptied(sp: *const Spans) void {
+        for ([_][]A{ sp.xs, sp.pres, sp.whole }) |slots| for (slots) |*x| hold(x, none);
+    }
+
+    /// Where each Mac's own rows fall in two pieces (`forms.Form.pieces`); null: they stay whole.
+    fn rowCut(sp: *const Spans) ?RowCut {
+        return if (forms.of(sp.L).pieces and sp.underGather()) .of(sp.L) else null;
     }
 
     fn scatter(sp: *const Spans) bool {
@@ -9159,7 +9567,9 @@ test "prompt exchange: release fixture short spans choose the expected exchanges
             for ([_]?forms.Form{ null, .{}, sharing, cut }) |force| {
                 if (force) |v| if (v.share and n >= 3840) continue;
                 forms.force(force);
-                const plan = force orelse if (n < 3840) sharing else cut;
+                // What a pass in pieces adds to these exchanges is counted where it runs (`pair_test.rowPieces`).
+                const in_pieces: forms.Form = .{ .share = true, .scatter = true, .ced = true, .pieces = true };
+                const plan = force orelse if (n < 3840) in_pieces else cut;
                 try t.expectEqual(plan, forms.of(n));
                 const rows = sequenceRows(&m, n, m.span);
                 const split = promptHalfCut(&m, n, m.span);
@@ -9231,6 +9641,84 @@ test "prompt exchange: short span keeps the table's row owners at the last 1 to 
         try t.expect(lastRide(&m, 33000, 2815, 2819));
         // Behind the table the wide halves serve such a pass.
         try t.expect(sequenceRows(&m, 6657, SPAN) != null);
+    }
+}
+
+test "prompt exchange: a pass of 1,793 to 3,839 shared rows falls in two pieces of whole spans on both ranks, no other pass does" {
+    const t = std.testing;
+    defer forms.force(null);
+    for (1..6000) |n| {
+        var held: [4 * 24]A = @splat(none);
+        const sp = spansOf(&held, (n + SPAN - 1) / SPAN, SPAN, n, 0);
+        try t.expectEqual(n >= 1793 and n < 3840, sp.rowCut() != null);
+        const cut = sp.rowCut() orelse continue;
+        try t.expect(cut.at % SPAN == 0 and 2 * cut.at <= cut.width);
+        for (0..2) |rank| {
+            const r = seq_split.Rows.init(n, SPAN, rank);
+            try t.expectEqual(r.width, cut.width);
+            const a, const b = .{ cut.rows(0, r.len()), cut.rows(1, r.len()) };
+            try t.expectEqual([2]usize{ 0, cut.at }, [2]usize{ a.lo, a.end });
+            try t.expectEqual([2]usize{ cut.at, r.len() }, [2]usize{ b.lo, b.end });
+            for (0..2) |i| try t.expectEqual(cut.rows(i, r.len()).hi - cut.rows(i, r.len()).lo, cut.owner(i, rank).width);
+        }
+    }
+    var held: [4 * 16]A = @splat(none);
+    var sp = spansOf(&held, 12, SPAN, 3000, 0);
+    try t.expectEqual(RowCut{ .at = 768, .width = 1536 }, sp.rowCut().?);
+    sp.half = .a;
+    try t.expectEqual(null, sp.rowCut());
+    sp.half = null;
+    sp.floor = 0;
+    try t.expectEqual(null, sp.rowCut());
+    sp.floor = null;
+    forms.force(.{});
+    try t.expectEqual(null, sp.rowCut());
+}
+
+test "prompt exchange: from 1,793 rows on every piece of a rank's rows adds its products in the order of all of them" {
+    const Product = struct {
+        n: usize,
+        k: usize,
+
+        /// The parts of K that MLX 0.33 adds on their own for `rows` rows of an FP8 weight on the M5 Ultra (`use_qmm_nax_splitk` and
+        /// `qmm_nax_k_partitions` in its quantized.cpp, at most 256 threadgroups).
+        fn parts(p: @This(), rows: usize) usize {
+            const tiles = p.n / 64 * ((rows + 63) / 64);
+            var of: usize = 1;
+            while (of < 4 and tiles * of * 2 <= 256 and p.k % (of * 2 * 64) == 0 and p.k / (of * 2) >= 256) of *= 2;
+            return of;
+        }
+
+        /// `rows` of a rank's `all` rows. From `DENSE_ROWS` of them on the weight is dense, and MLX's regular kernel takes K in order.
+        fn alike(p: @This(), rows: usize, all: usize) bool {
+            if (all < DENSE_ROWS) return p.parts(rows) == p.parts(all);
+            return ggemm.mlxRegular(@intCast(rows), @intCast(p.n), @intCast(p.k)) and ggemm.mlxRegular(@intCast(all), @intCast(p.n), @intCast(p.k));
+        }
+    };
+    // Q and KV over the padded rows, a Mac's query heads and its gate and up of the shared expert over the real ones.
+    const Pack = struct { latent: Product, heads: Product, gate_up: Product, from: usize };
+    const shipped: Pack = .{ .latent = .{ .n = 1280 + 512, .k = 5120 }, .heads = .{ .n = 32 * 512, .k = 1280 }, .gate_up = .{ .n = 2304, .k = 5120 }, .from = 1729 };
+    // The pack of the chip's test, whose narrower expert asks for more rows.
+    const tested: Pack = .{ .latent = .{ .n = 1280 + 512, .k = 1024 }, .heads = .{ .n = 16 * 512, .k = 1280 }, .gate_up = .{ .n = 2048, .k = 1024 }, .from = 1793 };
+    const t = std.testing;
+    for ([_]Pack{ shipped, tested }) |pack| {
+        var last: usize = 0;
+        for (1116..3840) |n| {
+            const cut: RowCut = .of(n);
+            const held = [2]usize{ cut.width, n - cut.width };
+            var same = true;
+            for (0..2) |i| {
+                const p = cut.rows(i, cut.width);
+                same = same and pack.latent.alike(p.hi - p.lo, cut.width);
+                for (held) |own| {
+                    const rows = @min(p.hi, own) -| p.lo;
+                    same = same and rows > 0 and pack.heads.alike(rows, own) and pack.gate_up.alike(rows, own);
+                }
+            }
+            if (!same) last = n;
+            if (forms.of(n).pieces) try t.expect(same);
+        }
+        try t.expectEqual(pack.from, last + 1);
     }
 }
 

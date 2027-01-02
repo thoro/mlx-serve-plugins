@@ -4,6 +4,20 @@ Newest first. "This version" and "now" mean the version in the chapter's heading
 with 80 GPU cores and 256 GB each. Many of the settings named here are gone: the [README](README.md) has those the plugin still reads.
 Which release holds which version: [the table of releases](../../README.md#which-release-fits-which).
 
+## Changes from 0.7.2 to the next version
+
+**Prompts of 1,793 to 3,839 new tokens are read 5 to 16 ms sooner, with the same words.** In such a pass each Mac has half of the rows. They now run in two pieces:
+
+- The first piece goes on to the experts while the attention of the last rows still runs.
+- The experts' sum crosses in two pieces too, and the next layer starts on the first. This part rests while a round of the writers rides in the pass: there it made the pass 7 ms longer.
+
+| ms (M, one load of a trial build, 2 January 2027; in brackets the 95 % range) | 2,000 and 2,100 new tokens | 2,900 to 3,700 |
+|---|---:|---:|
+| One user's first word behind 33,200 kept tokens, 314 to 336 and 409 to 487 before | -5.4 | -15.7 (-17.8 to -13.6) |
+| What a prompt of 3,000 new tokens costs 28 writers, 422 before | – | -10.3 (-18.1 to -4.0) |
+
+Shorter prompts keep the launches they had: a piece of 256 rows or fewer can round otherwise than the whole.
+
 ## Changes from 0.7.1 to 0.7.2
 
 Whole loads of both versions side by side: [the page of the release](https://github.com/thoro/mlx-serve-plugins/releases/tag/pair-20270102a).

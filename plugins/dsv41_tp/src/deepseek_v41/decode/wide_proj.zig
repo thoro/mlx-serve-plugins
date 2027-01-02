@@ -10,7 +10,6 @@ const decode = @import("decode.zig");
 const nax = @import("moe_nax.zig");
 const round_forms = @import("../round_forms.zig");
 const testing = std.testing;
-const trial = @import("../trial.zig");
 const trunk = @import("../trunk.zig");
 
 const A = mlx.mlx_array;
@@ -191,7 +190,6 @@ pub const Kernel = struct {
     blocks: mlx.mlx_fast_metal_kernel,
     blocks_roped: mlx.mlx_fast_metal_kernel,
     codes_roped: mlx.mlx_fast_metal_kernel,
-    four: bool = false,
     // The exact layout test compares the kept weight's two layouts with the same product.
     reference_kept: if (@import("builtin").is_test) bool else void = if (@import("builtin").is_test) false else {},
 
@@ -218,29 +216,6 @@ pub const Kernel = struct {
 
     pub fn deinit(self: Kernel) void {
         for ([_]mlx.mlx_fast_metal_kernel{ self.codes, self.codes16, self.codes_joined, self.dense, self.dense_roped, self.blocks, self.blocks_roped, self.dense_slim, self.codes_roped }) |k| _ = mlx.mlx_fast_metal_kernel_free(k);
-    }
-
-    /// Standalone wide trunk only. Four sums instead of two can change BF16 rounding.
-    pub fn startParts(self: *Kernel, rows: usize, hosted: bool) ?*Kernel {
-        if (!trial.enabled(.wide_parts, false) or hosted or !round_forms.wide() or rows < 97 or rows > 193) return null;
-        self.four = true;
-        return self;
-    }
-
-    pub fn endParts(self: *Kernel) void {
-        self.four = false;
-    }
-
-    fn queryFour(self: Kernel, p: Shape, copied: bool) bool {
-        return self.four and copied and p.k == 5120 and p.n == 1792 and p.rows >= 129 and p.rows <= 160;
-    }
-
-    fn outputFour(self: Kernel, p: Shape) bool {
-        if (!self.four or p.k != 4096 or p.rows < 97 or p.rows > 193) return false;
-        if (p.groups == 4 and p.n == 1024) return p.rows >= 129;
-        // The 128-row B product loses 10 us at four parts. Keep two
-        // through that interval and again beyond the measured 160-row win.
-        return p.groups == 1 and p.n == 5120 and (p.rows <= 112 or (p.rows >= 129 and p.rows <= 160));
     }
 
     /// The kernel of a bf16 weight with K in `split` parts.
@@ -277,11 +252,6 @@ pub const Kernel = struct {
         const s = mlx.getShape(x);
         if (s.len != 2) return null;
         const p = shapeOf(l.kept, x, least_query, keptSplit(@intCast(s[1]), @intCast(s[0]))) orelse return null;
-        if (self.queryFour(p, l.blocks.ctx != null)) {
-            const y = try denseRows(self.blocks, sc, l.blocks, x, least_query, 4, .bfloat16) orelse return null;
-            trial.note(.wide_parts);
-            return y;
-        }
         const new = inBlocks(l, p.k, p.rows);
         return denseRows(if (new) self.blocks else self.dense, sc, if (new) l.blocks else l.kept, x, least_query, p.split, .bfloat16);
     }
@@ -329,13 +299,9 @@ pub const Kernel = struct {
     pub fn apply(self: Kernel, sc: *dsv41.Scope, l: *const dsv41.Lin, x: A) !?A {
         const s = mlx.getShape(x);
         if (mlx.mlx_array_dtype(x) != .bfloat16) return null;
-        var p = codesShape(l, s) orelse return null;
-        const four = self.outputFour(p);
-        if (four) p.split = 4;
+        const p = codesShape(l, s) orelse return null;
         const h = try sc.astype(try sc.reshape(x, &.{ ci(p.groups), ci(p.rows), ci(p.k) }), .float16);
-        const y = try launch(self.codes, sc, &.{ h, l.w, l.s }, s.len, .bfloat16, p);
-        if (four) trial.note(.wide_parts);
-        return y;
+        return try launch(self.codes, sc, &.{ h, l.w, l.s }, s.len, .bfloat16, p);
     }
 
     /// The numbers `both` reads a row and group of `a`, or null where it does not serve `rows` rows of `a` and then `b`.
@@ -350,17 +316,11 @@ pub const Kernel = struct {
 
     /// `b` over `a` over the half rows `x` `[groups, rows, k]` (`bothServes`): `apply` twice, without the copies between the two.
     pub fn both(self: Kernel, sc: *dsv41.Scope, a: *const dsv41.Lin, b: *const dsv41.Lin, x: A) !A {
-        var p = codesShape(a, mlx.getShape(x)) orelse return error.WideDeclined;
+        const p = codesShape(a, mlx.getShape(x)) orelse return error.WideDeclined;
         const n = p.groups * p.n;
-        var q = codesShape(b, &.{ ci(p.rows), ci(n) }) orelse return error.WideDeclined;
-        const first = self.outputFour(p);
-        const second = self.outputFour(q);
-        if (first) p.split = 4;
-        if (second) q.split = 4;
+        const q = codesShape(b, &.{ ci(p.rows), ci(n) }) orelse return error.WideDeclined;
         const y = try launch(self.codes_joined, sc, &.{ x, a.w, a.s }, 2, .float16, p);
-        const out = try launch(self.codes, sc, &.{ try sc.reshape(y, &.{ 1, ci(p.rows), ci(n) }), b.w, b.s }, 2, .bfloat16, q);
-        if (first or second) trial.note(.wide_parts);
-        return out;
+        return launch(self.codes, sc, &.{ try sc.reshape(y, &.{ 1, ci(p.rows), ci(n) }), b.w, b.s }, 2, .bfloat16, q);
     }
 
     /// One tile of a grouped step. A blocked kernel writes all groups side by side,
@@ -701,132 +661,5 @@ test "wide proj: a round's router in eight parts, logits to rounding and six ord
         const after = try dsv41.routeFrom(&sc, &m, &ly, got.?);
         try checkWords(&sc, before.idx, after.idx);
         try testing.expect((try nax.compare(&sc, before.wts, after.wts, r, 6)).worst < 0.0001);
-    }
-}
-
-fn agreeParts(_: trial.Words) !void {}
-
-fn installParts() !void {
-    _ = trial.begin("1");
-    try trial.begins(&.{ 1, trial.magic[0], trial.magic[1], 1010, 0, 1, trial.bit(.base) | trial.bit(.wide_parts) }, 0, agreeParts);
-}
-
-test "wide proj: trial four-part widths only in a standalone wide trunk with the right copy" {
-    defer _ = trial.begin(null);
-    const previous = round_forms.enter(32);
-    defer round_forms.leave(previous);
-    var k = std.mem.zeroes(Kernel);
-    _ = trial.begin("1");
-    try testing.expect(k.startParts(144, false) == null);
-    try installParts();
-    for ([_]usize{ 1, 2, 4, 8, 28, 32 }) |writers| {
-        const old = round_forms.enter(writers);
-        defer round_forms.leave(old);
-        trial.round(writers);
-        for (1..most + 1) |r| {
-            try testing.expect(k.startParts(r, true) == null);
-            try testing.expect(!k.four);
-            const entered = k.startParts(r, false);
-            defer if (entered) |v| v.endParts();
-            const wide = writers > 4;
-            const q: Kernel.Shape = .{ .groups = 1, .n = 1792, .k = 5120, .rows = r, .split = 2 };
-            try testing.expect(!k.queryFour(q, false));
-            try testing.expectEqual(wide and r >= 129 and r <= 160, k.queryFour(q, true));
-            try testing.expectEqual(wide and r >= 129 and r <= 193, k.outputFour(.{ .groups = 4, .n = 1024, .k = 4096, .rows = r, .split = 2 }));
-            try testing.expectEqual(wide and ((r >= 97 and r <= 112) or (r >= 129 and r <= 160)), k.outputFour(.{ .groups = 1, .n = 5120, .k = 4096, .rows = r, .split = 2 }));
-            try testing.expect(!k.queryFour(.{ .groups = 1, .n = 16384, .k = 1280, .rows = r, .split = 1 }, true));
-            try testing.expectEqual(0, trial.observed.took);
-        }
-    }
-}
-
-test "wide proj: trial Q/KV and both outputs at the four-part boundaries against release and F32 with displaced rows" {
-    if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !@import("mlx_serve").mlx_device.naxAvailable()) return error.SkipZigTest;
-    defer _ = trial.begin(null);
-    try installParts();
-    const previous = round_forms.enter(32);
-    defer round_forms.leave(previous);
-    const s = mlx.gpuStream();
-    defer _ = mlx.mlx_stream_free(s);
-    var k = try Kernel.build();
-    defer k.deinit();
-    for ([_]Case{ .{ .n = 1792, .k = 5120 }, .{ .groups = 4, .n = 1024, .k = 4096 }, .{ .n = 5120, .k = 4096 } }) |p| {
-        var pool = dsv41.Scope.init(testing.allocator, s);
-        defer pool.deinit();
-        var l = try weights(&pool, p.groups, p.n, p.k);
-        const query = p.k == 5120;
-        if (query) {
-            l.kept = try l.dense(&pool, .bfloat16);
-            l.blocks = try blocksOf(&pool, l.kept);
-        }
-        const dense = try l.dense(&pool, .float32);
-        const wt = if (p.groups > 1) try pool.transpose(dense, &.{ 0, 2, 1 }) else try pool.t2(dense);
-        for ([_]usize{ 96, 97, 112, 113, 116, 128, 129, 160, 161, 192, 193, 194 }) |r| {
-            var sc = dsv41.Scope.init(testing.allocator, s);
-            defer sc.deinit();
-            trial.round(32);
-            const x = try inputs(&sc, p.groups, r, p.k);
-            const ref = try sc.matmul(try sc.astype(x, .float32), wt);
-            const plain = (if (query) try k.kept(&sc, &l, x) else try k.apply(&sc, &l, x)) orelse return error.WideDeclined;
-            try testing.expectEqual(0, trial.observed.took);
-            const active = k.startParts(r, false);
-            defer if (active) |v| v.endParts();
-            const got = (if (query) try k.kept(&sc, &l, x) else try k.apply(&sc, &l, x)) orelse return error.WideDeclined;
-            const ran = if (query) r >= 129 and r <= 160 else if (p.groups == 4) r >= 129 and r <= 193 else (r >= 97 and r <= 112) or (r >= 129 and r <= 160);
-            try testing.expectEqual(if (ran) trial.bit(.wide_parts) else 0, trial.observed.took);
-            if (!ran) try checkWords(&sc, plain, got);
-            for ([_]A{ ref, plain }) |want| {
-                try testing.expectEqualSlices(c_int, mlx.getShape(want), mlx.getShape(got));
-                const e = try nax.compare(&sc, want, got, p.groups * r, p.n);
-                try testing.expect(e.control > 0.5 and e.worst < 0.01);
-            }
-        }
-    }
-}
-
-test "wide proj: trial joined heads count only actual launches and match both products" {
-    defer _ = trial.begin(null);
-    try installParts();
-    const previous = round_forms.enter(32);
-    defer round_forms.leave(previous);
-    const metal = mlx.metalKernelsAvailable() and !mlx.virtualGpu() and @import("mlx_serve").mlx_device.naxAvailable();
-    const s = if (metal) mlx.gpuStream() else mlx.mlx_default_cpu_stream_new();
-    defer _ = mlx.mlx_stream_free(s);
-    var k = if (metal) try Kernel.build() else std.mem.zeroes(Kernel);
-    defer if (metal) k.deinit();
-    const old = decode.stand_in;
-    defer decode.stand_in = old;
-    // On CPU take the real dispatch and validate its grid inputs and both output shapes.
-    decode.stand_in = if (metal) null else &struct {
-        fn stand(ins: []const A, text: []const u8, shape: []const c_int, dt: mlx.mlx_dtype, stream: mlx.mlx_stream) !A {
-            try testing.expectEqualStrings("wide product", text);
-            try testing.expectEqual(3, ins.len);
-            const joined = dt == .float16;
-            try testing.expectEqualSlices(c_int, &.{ if (joined) 4 else 1, shape[0], 4096 }, mlx.getShape(ins[0]));
-            try testing.expectEqualSlices(c_int, &.{ shape[0], if (joined) 4096 else 5120 }, shape);
-            var sc = dsv41.Scope.init(testing.allocator, stream);
-            defer sc.deinit();
-            return sc.out(try sc.zeros(shape, dt));
-        }
-    }.stand;
-    var bank = dsv41.Scope.init(testing.allocator, s);
-    defer bank.deinit();
-    const a = try weights(&bank, 4, 1024, 4096);
-    const b = try weights(&bank, 1, 5120, 4096);
-    for ([_]usize{ 96, 97, 112, 113, 128, 129, 160, 161, 192, 193, 194 }) |r| {
-        var sc = dsv41.Scope.init(testing.allocator, s);
-        defer sc.deinit();
-        trial.round(32);
-        const active = k.startParts(r, false);
-        defer if (active) |v| v.endParts();
-        const x = if (metal) try inputs(&sc, 4, r, 4096) else try sc.zeros(&.{ 4, ci(r), 4096 }, .bfloat16);
-        const y = try k.both(&sc, &a, &b, try sc.astype(x, .float16));
-        const ran = (r >= 97 and r <= 112) or (r >= 129 and r <= 193);
-        try testing.expectEqual(if (ran) trial.bit(.wide_parts) else 0, trial.observed.took);
-        if (metal) {
-            const oa = try k.apply(&sc, &a, x) orelse return error.WideDeclined;
-            const ob = try k.apply(&sc, &b, try dsv41.regroupRows(&sc, &.{oa}, false)) orelse return error.WideDeclined;
-            try checkWords(&sc, ob, y);
-        }
     }
 }

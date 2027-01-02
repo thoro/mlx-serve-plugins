@@ -16,10 +16,6 @@ pub fn leave(saved: Round) void {
     now = saved;
 }
 
-pub fn hosted() bool {
-    return now.hosted;
-}
-
 /// A complete small trunk, never a draft, a prompt guest or a piece of a larger round.
 pub fn small(rows: usize) bool {
     return now.slots >= 2 and now.slots <= 8 and now.slots <= rows and rows == now.rows and rows <= 32;
@@ -48,10 +44,10 @@ test "dsv41_tp trunk: only a whole launch of a group's own round takes the forms
         // A prompt's guests, and what they start.
         const guest = enter(slots, rows, true);
         const nested = enter(slots, rows, false);
-        try t.expect(hosted() and !small(rows) and !routerInEight(rows) and !mixesBySimdgroup(rows));
+        try t.expect(now.hosted and !small(rows) and !routerInEight(rows) and !mixesBySimdgroup(rows));
         leave(nested);
         leave(guest);
         try t.expectEqual(slots > 1 and rows >= 56 and rows <= 95, routerInEight(rows));
     };
-    try t.expect(!hosted());
+    try t.expect(!now.hosted);
 }

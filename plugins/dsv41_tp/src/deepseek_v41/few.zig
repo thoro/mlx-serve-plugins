@@ -143,7 +143,7 @@ fn install(bits: u16) !void {
 
 test "dsv41_tp few: the widths of a small group's round, and of every other launch; a lone writer takes none" {
     defer _ = trial.begin(null);
-    for ([_]?u16{ null, 0, trial.bit(.table_rows), trial.bit(.wide_parts), trial.bit(.dummy) }) |bits| {
+    for ([_]?u16{ null, 0, trial.bit(.table_rows), trial.bit(.dummy) }) |bits| {
         if (bits) |v| try install(v) else _ = trial.begin(null);
         launches = .{};
         for ([_]usize{ 1, 2, 3, 4, 5, 7, 8, 9, 10, 15, 16, 26, 32 }) |slots| for (1..385) |n| for ([_]bool{ true, false }) |own| {
@@ -369,7 +369,7 @@ fn checkGrouped(m: *Model) !void {
         // With and without each optional handle, as well as a hosted round.
         // An unrelated trial may change from block to block at the same width.
         _ = trial.begin("1");
-        try trial.begins(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 2, 1, 129 }, 0, agree);
+        try trial.begins(&.{ 1, trial.magic[0], trial.magic[1], 1, 0, 2, 1, trial.bit(.base) | trial.bit(.table_rows) }, 0, agree);
         for ([_]bool{ true, false, true, false, true }, [_]bool{ false, true, true, false, true }, 0..) |has_blocks, has_wide, i| {
             const hosted = i == 4;
             ly.wo_a.blocks = if (has_blocks) blocks else .{ .ctx = null };

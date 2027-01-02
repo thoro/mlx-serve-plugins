@@ -691,8 +691,6 @@ fn run(m: *Model, gpa: std.mem.Allocator, states: []const *State, ids: []const u
     // only during the eager trunk launches and restore it even on error.
     const saved = trunk.enter(slots, N, m.chunk != null);
     defer trunk.leave(saved);
-    const parts = if (m.batch.wide_proj) |*k| k.startParts(N, m.chunk != null) else null;
-    defer if (parts) |k| k.endParts();
     m.ablation = try .rows(gpa, states);
     defer m.ablation.close(gpa);
     var at: [max_rows]usize = undefined;

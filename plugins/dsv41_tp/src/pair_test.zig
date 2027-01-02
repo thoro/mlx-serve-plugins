@@ -14,6 +14,7 @@ const dsv41 = @import("deepseek_v41/deepseek_v41.zig");
 const digest = @import("draft_test.zig").digest;
 const engram_parts = @import("deepseek_v41/engram_parts.zig");
 const batch = @import("deepseek_v41/batch.zig");
+const prompt_forms = @import("deepseek_v41/prompt/forms.zig");
 const dkern = @import("deepseek_v41/decode/decode.zig");
 const inside = @import("deepseek_v41/inside.zig");
 const inside_test = @import("inside_test.zig");
@@ -2446,10 +2447,15 @@ pub const Arithmetic = union(enum) {
     exact,
     /// The same with activations rounded to bf16, each form with errors of its own from this seed: a chip's rounding, for a look at the test itself.
     rounded: u64,
+    /// The CPU in f64 with the chip's bf16 activations, for the experts' combine, which takes no others. What it has no answer to gives zeros.
+    halves,
 
     pub fn begin(how: Arithmetic) void {
-        dsv41.load_act = if (how == .metal) .bfloat16 else .float32;
-        if (comptime builtin.os.tag == .linux) answers.strangers = 0;
+        dsv41.load_act = if (how == .metal or how == .halves) .bfloat16 else .float32;
+        if (comptime builtin.os.tag == .linux) {
+            answers.strangers = 0;
+            answers.combined = 0;
+        }
     }
 
     pub fn end() void {
@@ -3015,7 +3021,7 @@ fn Riding(comptime P: type, comptime writers: usize) type {
 
         fn run(p: *Self, rank: usize, m: *P.Model) !void {
             const h = P.table.cache.aux.?;
-            var ids: [800]u32 = undefined;
+            var ids: [4400]u32 = undefined;
             for (&ids, 0..) |*id, i| id.* = @intCast((i * 37 + 11) % 96);
             last_rows.set(p.rides);
             const f: usize = @backingInt(p.form);
@@ -3113,6 +3119,166 @@ fn rideRoundsAs(comptime P: type, comptime pack: anytype, comptime truth: []cons
     try t.verdict(&.{ "apart", "inside" });
     // A near tie of two tokens may go either way: drawn rounding leaves half of the release pack's rounds the same, a broken one hardly any.
     try testing.expect(4 * alike >= rounds);
+}
+
+/// What a pass with pictures leaves, on both ranks.
+fn Seen(comptime P: type, comptime token: u32) type {
+    return struct {
+        len: usize,
+        arena: std.heap.ArenaAllocator,
+        parts: [2]std.ArrayList(Part) = @splat(.empty),
+
+        fn run(p: *@This(), rank: usize, m: *P.Model) !void {
+            var ids: [4400]u32 = undefined;
+            for (&ids, 0..) |*id, i| id.* = @intCast((i * 37 + 11) % 96);
+            // Inside a span, over the cut of the first Mac's pieces and over the cut of both Macs' rows.
+            const shown = [_][2]usize{ .{ 3, 9 }, .{ 506, 518 }, .{ 1020, 1030 } };
+            for (shown) |x| @memset(ids[x[0]..x[1]], token);
+            var sc = dsv41.Scope.init(testing.allocator, m.s);
+            defer sc.deinit();
+            var of: [28]i32 = undefined;
+            for (&of, 0..) |*x, i| x.* = @intCast(40 + i * 11 % 50);
+            const media = try sc.astype(try m.mdl.embed.rows(&sc, try sc.ints(&of, &.{of.len}), m.mdl.act), .float32);
+            const slot = 2;
+            defer P.table.release_slot.?(m, slot);
+            try testing.expect(P.table.cache.aux.?.begin_prompt(m, slot, .of(ids[0..p.len]), .{}, 0, true).isOk());
+            const y = try P.seen(m, slot, ids[0..p.len], 0, media);
+            defer _ = mlx.mlx_array_free(y);
+            const a = p.arena.allocator();
+            try addRidePart(a, &p.parts[rank], &sc, "logits", y);
+            try stateParts(a, &p.parts[rank], "prompt's", m.mdl, m.slots.get(slot).?);
+        }
+    };
+}
+
+/// How often a pass of `len` rows runs each half of `forms.Form.pieces`, both ranks: the experts' input in every encoder layer, and their sum ahead of each
+/// layer that reads the stream as it is, unless a round rides in the pass.
+fn piecesOf(mdl: *const dsv41.Dsv41Model, len: usize, ridden: bool) [2]usize {
+    if (!prompt_forms.of(len).pieces) return .{ 0, 0 };
+    var plain: usize = 0;
+    for (1..mdl.ced_split.?) |li| {
+        for (mdl.engrams) |e| {
+            if (e.layer == li) break;
+        } else plain += 1;
+    }
+    return .{ 2 * mdl.ced_split.?, if (ridden) 0 else 2 * plain };
+}
+
+fn piecesRan(want: [2]usize) !void {
+    try testing.expectEqual(want, [2]usize{ prompt_forms.ran.inputs, prompt_forms.ran.sums });
+}
+
+/// Every pass's rows in one piece, or in two where the table says so.
+fn inPieces(on: bool) void {
+    prompt_forms.whole = !on;
+    prompt_forms.ran = .{};
+}
+
+/// A pass whose form has each Mac's rows in two pieces, against the same pass in one piece: the logits and all that the prompt and four writers' round
+/// leave, alone and with the round inside. What a piece computes in other launches rounds alike to about 1e-6 in exact arithmetic. Planted at 2,048 rows,
+/// where both Macs have as many: the two Macs' heads, or shared rows, of the first piece in each other's place. On the chip (`.metal`) no word moves.
+pub fn rowPieces(comptime P: type, comptime pack: anytype, how: Arithmetic, lengths: []const Lengths) !void {
+    if (comptime !@hasField(abi.AuxHooks, "begin_prompt_at")) return error.SkipZigTest;
+    if (how == .metal) {
+        if (!mlx.metalKernelsAvailable() or mlx.virtualGpu() or !device.naxAvailable()) return error.SkipZigTest;
+    } else if (comptime !answered) return error.SkipZigTest;
+    const where: mlx.mlx_device_type = if (how == .metal) .gpu else .cpu;
+    how.begin();
+    defer Arithmetic.end();
+    var pair: Pair(P) = undefined;
+    try pair.open(pack, true);
+    defer pair.close();
+    how.begin();
+    for (pair.ranks) |m| {
+        m.mdl.ced_min_skip = m.mdl.cfg.sliding_window;
+        m.mdl.span = dsv41.SPAN;
+    }
+    const was = ride_rounds.least_writers;
+    ride_rounds.least_writers = 3;
+    defer ride_rounds.least_writers = was;
+    defer ride_rounds.set(true);
+    defer last_rows.set(true);
+    defer inPieces(true);
+    defer prompt_forms.swapped = .none;
+    const Program = Riding(P, 4);
+    for (lengths, 0..) |x, text| for ([_]Program.Form{ .apart, .inside }, [_]bool{ x.apart, x.inside }) |form, runs| {
+        if (!runs) continue;
+        defer if (comptime builtin.os.tag == .linux) answers.forget();
+        const f: usize = @backingInt(form);
+        var base: Program = .{ .len = x.len, .text = text, .rides = true, .how = how, .form = form, .arena = .init(testing.allocator) };
+        defer base.deinit();
+        inPieces(false);
+        try pair.live(&base, where);
+        try piecesRan(.{ 0, 0 });
+        const exchanges = Group.calls[0].items.len;
+        for (std.enums.values(@TypeOf(prompt_forms.swapped))) |planted| {
+            // The CPU has no answer to the attention's launch over halves, so heads show nothing there.
+            if (planted != .none and (x.len != 2048 or planted == .heads and how == .halves)) continue;
+            errdefer std.debug.print("row pieces: {d} rows, {t}, planted {t}\n", .{ x.len, form, planted });
+            var p: Program = .{ .len = x.len, .text = text, .rides = true, .how = how, .form = form, .arena = .init(testing.allocator) };
+            defer p.deinit();
+            inPieces(true);
+            prompt_forms.swapped = planted;
+            defer prompt_forms.swapped = .none;
+            try pair.live(&p, where);
+            try sameCalls();
+            const want = piecesOf(pair.ranks[0].mdl, x.len, form == .inside);
+            try piecesRan(want);
+            try testing.expectEqual(x.len >= 1793 and x.len < 3840, want[0] > 0);
+            // A layer's input to the experts crosses in two, and so do its sum and the heads' rows of the layer behind it.
+            try testing.expectEqual(exchanges + want[0] / 2 + want[1], Group.calls[0].items.len);
+            try testing.expect(form == .apart or p.ran[f] > 0);
+            try testing.expect(try same(p.logits[0][f], p.logits[1][f]));
+            for (p.parts[0][f].items, p.parts[1][f].items) |a, b| try testing.expectEqualSlices(f32, a.x, b.x);
+            const far = try furthestRide(base.parts[0][f].items, p.parts[0][f].items);
+            std.debug.print("ROW PIECES {d} rows, {t}, planted {t}: {e:.1} from one piece\n", .{ x.len, form, planted, far });
+            const limit: f64 = switch (how) {
+                .exact => 1e-4,
+                .metal => 0,
+                else => 1.0 / 256.0,
+            };
+            try testing.expect(if (planted == .none) far <= limit else far > 1e-2);
+        }
+    };
+    if (comptime builtin.os.tag == .linux) {
+        if (how == .halves) try testing.expect(answers.combined > 0) else try testing.expectEqual(0, answers.strangers);
+    }
+}
+
+/// A pass's rows, and whether it runs alone, with a round inside, or both.
+pub const Lengths = struct { len: usize, apart: bool = false, inside: bool = false };
+
+/// `rowPieces` of a pass with pictures, two of them over a cut: its router takes other biases for their rows.
+pub fn rowPiecesSeen(comptime P: type, comptime pack: anytype, comptime token: u32, lengths: []const usize) !void {
+    if (comptime !answered) return error.SkipZigTest;
+    const how: Arithmetic = .exact;
+    how.begin();
+    defer Arithmetic.end();
+    var pair: Pair(P) = undefined;
+    try pair.open(pack, false);
+    defer pair.close();
+    how.begin();
+    for (pair.ranks) |m| {
+        m.mdl.ced_min_skip = m.mdl.cfg.sliding_window;
+        m.mdl.span = dsv41.SPAN;
+    }
+    defer inPieces(true);
+    for (lengths) |len| {
+        defer answers.forget();
+        var runs: [2]Seen(P, token) = undefined;
+        for (&runs) |*p| p.* = .{ .len = len, .arena = .init(testing.allocator) };
+        defer for (&runs) |*p| p.arena.deinit();
+        for (&runs, [_]bool{ false, true }) |*p, on| {
+            inPieces(on);
+            try pair.live(p, .cpu);
+            try sameCalls();
+            try piecesRan(piecesOf(pair.ranks[0].mdl, len, false));
+            for (p.parts[0].items, p.parts[1].items) |x, y| try testing.expectEqualSlices(f32, x.x, y.x);
+        }
+        const far = try furthestRide(runs[0].parts[0].items, runs[1].parts[0].items);
+        std.debug.print("ROW PIECES {d} rows with pictures: {e:.1} from one piece\n", .{ len, far });
+        try testing.expect(far < 1e-4);
+    }
 }
 
 /// A prompt read with each form of its last rows, on both ranks.

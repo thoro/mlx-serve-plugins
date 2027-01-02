@@ -835,8 +835,6 @@ fn unserved(f: *const abi.Forward, image_rows: usize, hidden: usize) Verdict {
 /// Every slot's next token, the logits `[slots, vocab]` in the host's order. Past `Kernels.stepSlots` slots the steps run one
 /// after another, cut alike on both ranks.
 fn runBatch(m: *Model, slots: []const u32, ids: []const u32, want: abi.Logits) !A {
-    const tracked = trial.otherGroup(slots.len, m.mdl.chunk != null);
-    defer if (tracked) trial.reportGroup(dist.rank, "batch", slots.len);
     var sc = dsv41.Scope.init(gpa, m.s);
     defer sc.deinit();
     var parts: std.ArrayList(A) = .empty;
@@ -1306,8 +1304,6 @@ fn plainOnly(fs: []const abi.Forward) bool {
 /// `plainRound` for several requests: the step `runBatch` runs, its picks on both ranks, one wait. The first layers of the step after
 /// it go out behind the head for the requests that go on.
 fn plainTogether(m: *Model, fs: []const abi.Forward, outs: []abi.ForwardOut) !void {
-    const tracked = trial.otherGroup(fs.len, m.mdl.chunk != null);
-    defer if (tracked) trial.reportGroup(dist.rank, "plain", fs.len);
     const n = fs.len;
     // What the stages drafted ahead for others stays, as beside a batched forward.
     m.first.clear();
@@ -1618,8 +1614,6 @@ fn draftVerifyGroup(mp: *anyopaque, fs: [*]const abi.Forward, outs: [*]abi.Forwa
     m.discard();
     const served = groupServed(m, fs[0..n]);
     if (!served.isOk()) return served;
-    const tracked = trial.otherGroup(n, m.mdl.chunk != null);
-    defer if (tracked) trial.reportGroup(dist.rank, "split", n);
     const was_small = round_forms.enter(n);
     defer round_forms.leave(was_small);
     const rounds = m.open[0..n];
@@ -2192,7 +2186,7 @@ test "dsv41_tp read trial: only grouped standalone rounds advance blocks, malfor
     _ = trial.begin("1");
     dist = .{ .rank = 0, .world_size = 2, .all_sum = &noCollective, .all_gather = fakeGather(0) };
     try trial.begins(&.{ 1, 90817, 7321, 2, 73, 2, 1, 0x8001 }, 0, checkTrial);
-    for ([_]u32{ 0, 2, 3, 4, 9, 17, 25, 32, 33, 64, 65, 99, 128, 257, 513, 1025, 2049, 4097, 8193, 16385, 0x8000, 0x20001, 0x10001 }) |bad| try trial.begins(&.{ 1, 90817, 7321, 1, 222, 2, 1, bad }, 0, checkTrial);
+    for ([_]u32{ 0, 2, 3, 4, 9, 17, 25, 32, 33, 64, 65, 99, 128, 129, 257, 513, 1025, 2049, 4097, 8193, 16385, 0x8000, 0x20001, 0x10001 }) |bad| try trial.begins(&.{ 1, 90817, 7321, 1, 222, 2, 1, bad }, 0, checkTrial);
     for ([_]u32{ 0, 2, 513 }) |n| try trial.begins(&.{ 1, 90817, 7321, 1, 222, n, 1 }, 0, checkTrial);
     try trial.begins(&.{ 1, 90817, 7321, 1, 222, 1, 1 }, 1, checkTrial);
     try testing.expectEqual(73, trial.salt());
@@ -3618,6 +3612,32 @@ test "dsv41_tp prefix: real Engram and DSpark ranks replay exact and extended bo
 
 test "dsv41_tp prefix: in exact arithmetic a restored prompt leaves what a cold one leaves whose last rows ride" {
     try pair_test.prefixesExact(Driven, fixture.v41EngramDsparkFiles);
+}
+
+test "dsv41_tp row pieces: a pass whose rows run in two pieces leaves what it leaves in one, from the first size to the last, with Engram tables and a round inside" {
+    try pair_test.rowPieces(Driven, fixture.v41EngramDsparkFiles, .exact, &.{
+        .{ .len = 1792, .apart = true },                  .{ .len = 1809, .apart = true, .inside = true }, .{ .len = 2048, .apart = true },
+        .{ .len = 3839, .apart = true, .inside = true }, .{ .len = 3840, .inside = true },
+    });
+}
+
+test "dsv41_tp row pieces: the same where every next layer starts on the first sum" {
+    try pair_test.rowPieces(Driven, fixture.v41DsparkFiles, .exact, &.{ .{ .len = 2100, .inside = true }, .{ .len = 2908, .apart = true } });
+}
+
+test "dsv41_tp row pieces: the same with the chip's bf16 activations, its combine launch and a last span of one row" {
+    try pair_test.rowPieces(Driven, fixture.v41EngramDsparkFiles, .halves, &.{ .{ .len = 2305, .apart = true }, .{ .len = 3001, .inside = true } });
+}
+
+test "dsv41_tp row pieces: on the chip no word moves from the first size on" {
+    try pair_test.rowPieces(Driven, fixture.v41ReleaseDsparkFiles, .metal, &.{
+        .{ .len = 1792, .inside = true }, .{ .len = 1809, .apart = true, .inside = true }, .{ .len = 2048, .apart = true },
+        .{ .len = 2305, .inside = true }, .{ .len = 3000, .apart = true },                 .{ .len = 3839, .apart = true, .inside = true },
+    });
+}
+
+test "dsv41_tp row pieces: the same with pictures in the prompt" {
+    try pair_test.rowPiecesSeen(Driven, fixture.v41EngramImageFiles, fixture.v41_image_token, &.{ 2000, 3700 });
 }
 
 test "prompt exchange: NAX release pair logits and state" {
