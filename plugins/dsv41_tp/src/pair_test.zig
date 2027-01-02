@@ -4090,7 +4090,6 @@ pub fn promptExchange(comptime P: type, comptime pack: anytype) !void {
         m.mdl.span = dsv41.SPAN;
         try testing.expectEqual(3, m.mdl.ced_split.?);
         try testing.expect(m.mdl.layers[3].comp != null);
-        try dsv41.checkPipeDown(m.mdl);
     }
     const Program = struct {
         prompt: []const u32,
@@ -4139,7 +4138,7 @@ pub fn promptExchange(comptime P: type, comptime pack: anytype) !void {
     };
     var ids: [4096]u32 = undefined;
     for (&ids, 0..) |*id, i| id.* = @intCast((37 * i + i / 17) % 251);
-    for ([_]usize{ 1024, 2048, 4096 }) |n| {
+    for ([_]usize{ 2048, 4096 }) |n| {
         Group.leave();
         forms.force(.{});
         var base: Program = .{ .prompt = ids[0..n] };
@@ -4147,15 +4146,11 @@ pub fn promptExchange(comptime P: type, comptime pack: anytype) !void {
         try pair.settle(&base);
         try sameCalls();
         base.baseline = Program.bytes();
-        try base.compare(&pair, .{ .pipe = true });
-        if (n >= 2048) {
-            try base.compare(&pair, .{ .cut = true });
-            try base.compare(&pair, .{ .cut = true, .scatter = true });
-            try base.compare(&pair, .{ .scatter = true });
-            try base.compare(&pair, .{ .ced = true });
-            try base.compare(&pair, .{ .scatter = true, .ced = true });
-            try base.compare(&pair, .{ .pipe = true, .scatter = true, .ced = true });
-        }
+        try base.compare(&pair, .{ .cut = true });
+        try base.compare(&pair, .{ .cut = true, .scatter = true });
+        try base.compare(&pair, .{ .scatter = true });
+        try base.compare(&pair, .{ .ced = true });
+        try base.compare(&pair, .{ .scatter = true, .ced = true });
     }
 }
 

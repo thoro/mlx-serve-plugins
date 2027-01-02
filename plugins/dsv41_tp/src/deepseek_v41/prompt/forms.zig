@@ -13,8 +13,6 @@ pub const Form = struct {
     /// the kernels their number gives, so the pass rounds unlike a whole one. Its own query heads and its rows of the shared expert run under the
     /// exchange that brings the other's. Acts in an uncut pass of more than 256 rows, normally excluding the first 16 past a multiple of 256.
     share: bool = false,
-    /// The experts' sum crosses in pieces, and the next layer starts on the first. Acts from 1,024 to 8,192 rows in an uncut pass.
-    pipe: bool = false,
     /// Each Mac sends only the rows the other one owns. Acts up to 8,192 rows where the Macs share the rows.
     scatter: bool = false,
     /// Behind the encoder only the compressor's rows and the replayed ones cross. Acts in an uncut pass whose rows the Macs share.
@@ -92,13 +90,13 @@ pub fn count(comptime half: enum { inputs, sums }) void {
 pub fn note(rows: usize) void {
     const f = of(rows);
     if (logged or std.meta.eql(f, .{})) return;
-    log.info("[dsv41-prompt-forms] a pass of {d} rows: cut {}, share {}, pipe {}, scatter {}, ced {}, pieces {}\n", .{ rows, f.cut, f.share, f.pipe, f.scatter, f.ced, f.pieces });
+    log.info("[dsv41-prompt-forms] a pass of {d} rows: cut {}, share {}, scatter {}, ced {}, pieces {}\n", .{ rows, f.cut, f.share, f.scatter, f.ced, f.pieces });
     logged = true;
 }
 
 test "dsv41_tp prompt forms: a line holds up to the next one, with plain rows before the first" {
     const t = std.testing;
-    const lines = [_]Line{ .{ .from = 1024, .form = .{ .pipe = true } }, .{ .from = 2048, .form = .{ .cut = true, .scatter = true } }, .{ .from = 6417, .form = .{} } };
+    const lines = [_]Line{ .{ .from = 1024, .form = .{ .share = true } }, .{ .from = 2048, .form = .{ .cut = true, .scatter = true } }, .{ .from = 6417, .form = .{} } };
     for ([_]usize{ 1, 1023, 1024, 2047, 2048, 6416, 6417, 32768 }, [_]Form{ .{}, .{}, lines[0].form, lines[0].form, lines[1].form, lines[1].form, .{}, .{} }) |rows, want| {
         try t.expectEqual(want, pick(&lines, rows));
     }
@@ -123,8 +121,8 @@ test "dsv41_tp prompt forms: the table's lines ascend, and none asks for what it
     var last: usize = 0;
     for (table) |l| {
         try std.testing.expect(l.from > last);
-        try std.testing.expect(!l.form.cut or !l.form.pipe and !l.form.ced and !l.form.share);
-        try std.testing.expect(!l.form.pieces or l.form.share and l.form.scatter and !l.form.pipe);
+        try std.testing.expect(!l.form.cut or !l.form.ced and !l.form.share);
+        try std.testing.expect(!l.form.pieces or l.form.share and l.form.scatter);
         last = l.from;
     }
 }
