@@ -7,7 +7,7 @@
   "models": [
     "tencent/Hy4.1-flash in this plugin's own weight layout (README), marked with mlx-serve-hy41_tp.json: affine matrices and FP8 Engram rows, cut for one rank by tools/cut.py; the release's INT4 pack and EXL3 packs are not claimed"
   ],
-  "requires_mlx_serve": "the server release mac-20270102a of thoro/mlx-serve, commit 0a090273e (MLX_SERVE_REF); no other server is tested",
+  "requires_mlx_serve": "the server release mac-20270103a of thoro/mlx-serve, commit d6516f9e9 (MLX_SERVE_REF); no other server is tested",
   "fixture": "kit",
   "test_step": "test",
   "license": "MIT"
